@@ -3,7 +3,7 @@
 //!
 //! Built on the shared `tests/gpu_gate_harness.zig` (`GuardedTensor`, `OutputPair`,
 //! `verifyAllOutputsExact`, `runGpuMutantSuite`, `BranchTracker`, `fillRouterLogitsF32`,
-//! `fillRouteInds`, `SpeedGateTracker`).
+//! `fillRouteInds`, `SpeedGate`).
 //!
 //! Covers all 12 recorded served Qwen4 prefill router/sort pipeline rows across 3 sub-families
 //! directly from `tests/generated_served_dispatch_table.zig` (100% in-tree v1 sources, zero external kit):
@@ -59,19 +59,12 @@ const MutantExpectation = harness.MutantExpectation;
 const BranchTracker = harness.BranchTracker;
 const RouterLogitBranch = harness.RouterLogitBranch;
 const RouteIndsBranch = harness.RouteIndsBranch;
-const SpeedGateTracker = harness.SpeedGateTracker;
 
 const allocGuardedTensor = harness.allocGuardedTensor;
 const verifyAllOutputsExact = harness.verifyAllOutputsExact;
 const runGpuMutantSuite = harness.runGpuMutantSuite;
 const bf16BitsToF32 = harness.bf16BitsToF32;
 const splitmix64 = harness.splitmix64;
-const medianUs = harness.medianUs;
-
-const ABBA_WARMUP = harness.ABBA_WARMUP;
-const ABBA_ROUNDS = harness.ABBA_ROUNDS;
-const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
-const ABBA_CALLS_PER_ARM = harness.ABBA_CALLS_PER_ARM;
 
 fn i32d(v: anytype) i32 {
     return @intCast(v);
@@ -1140,41 +1133,19 @@ fn verifyParRouteCpuOracle(
 }
 
 // ---------------------------------------------------------------------------
-// Paired Interleaved A/B/B/A Runner Helper
+// Standard Per-Row Speed Gate Helper
 // ---------------------------------------------------------------------------
 
-const AbbaTiming = struct {
-    v1_med_us: f64,
-    v2_med_us: f64,
-};
-
-fn runPairedAbba(
-    comptime ContextT: type,
-    ctx_p: *const ContextT,
-    comptime runV1: fn (*const ContextT) anyerror!f64,
-    comptime runV2: fn (*const ContextT) anyerror!f64,
-) !AbbaTiming {
-    for (0..ABBA_WARMUP) |_| {
-        _ = try runV1(ctx_p);
-        _ = try runV2(ctx_p);
-    }
-    var v1_s: [ABBA_CALLS_PER_ARM]f64 = undefined;
-    var v2_s: [ABBA_CALLS_PER_ARM]f64 = undefined;
-    var k1: usize = 0;
-    var k2: usize = 0;
-    for (0..ABBA_ROUNDS) |_| {
-        for (0..ABBA_ITERS_PER_ROUND) |_| {
-            v1_s[k1] = try runV1(ctx_p);
-            k1 += 1;
-            v2_s[k2] = try runV2(ctx_p);
-            k2 += 1;
-            v2_s[k2] = try runV2(ctx_p);
-            k2 += 1;
-            v1_s[k1] = try runV1(ctx_p);
-            k1 += 1;
-        }
-    }
-    return .{ .v1_med_us = medianUs(&v1_s), .v2_med_us = medianUs(&v2_s) };
+fn runStandardRow(
+    allocator: std.mem.Allocator,
+    speed_gate: *harness.SpeedGate,
+    qs_ctx: *qs.Context,
+    row_label: []const u8,
+    ctx_val: anytype,
+    comptime encOld: fn (@TypeOf(ctx_val), *qs.Encoder) anyerror!void,
+    comptime encNew: fn (@TypeOf(ctx_val), *qs.Encoder) anyerror!void,
+) !void {
+    _ = try harness.runStandardSpeedRow(allocator, speed_gate, qs_ctx, row_label, ctx_val, encOld, encNew, &.{}, .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,9 +1162,10 @@ fn compareL132Shape(
     seed: u64,
     want_grid: ?[3]u32,
     want_tg: ?[3]u32,
-    run_timing: bool,
+    speed_gate: ?*harness.SpeedGate,
+    row_label: []const u8,
     tracker: *BranchTracker(PrefillRouterI8Branch),
-) !?AbbaTiming {
+) !void {
     const pri8 = nax_int8.prefill_router_i8;
     const spec = row.prefill_router_i8.?;
     const v2_graph_want = row.v2_graph.?;
@@ -1267,27 +1239,19 @@ fn compareL132Shape(
         try runPrefillRouterF64OracleCheck(allocator, m_rows, xq.hostSlice(i8).?, xs.hostSlice(f32).?, wr_q.hostSlice(i8).?, wr_s.hostSlice(f32).?, wsg.hostSlice(f32).?, inds2.view.hostSlice(u32).?, sc2.view.hostSlice(u16).?, sg2.view.hostSlice(u16).?, "L132");
     }
 
-    if (!run_timing) return null;
+    const sg = speed_gate orelse return;
     const Ctx = struct { c: *qs.Context, v1p: *const V1Compiled, ins: [5]qs.Tensor, outs1: [3]qs.Tensor, outs2: [3]qs.Tensor, grid: [3]u32, tg: [3]u32 };
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ inds2.view, sc2.view, sg2.view }, .grid = grid_v1, .tg = tg_v1 };
-    return try runPairedAbba(Ctx, &tc, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, &enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
+    try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            _ = try nax_int8.prefill_router_i8.encodeMoeRouterTopkGatePrefillI8(x.c.dev, &x.c.pipelines, &enc_t, .{
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            _ = try nax_int8.prefill_router_i8.encodeMoeRouterTopkGatePrefillI8(x.c.dev, &x.c.pipelines, enc_t, .{
                 .xq = x.ins[0], .xs = x.ins[1], .wr_q = x.ins[2], .wr_s = x.ins[3], .wsg_rot = x.ins[4],
                 .inds = x.outs2[0], .scores = x.outs2[1], .sg_logit = x.outs2[2],
             });
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
         }
     }.f);
 }
@@ -1302,8 +1266,9 @@ fn compareSplitNGemmShape(
     seed: u64,
     want_grid: ?[3]u32,
     want_tg: ?[3]u32,
-    run_timing: bool,
-) !?AbbaTiming {
+    speed_gate: ?*harness.SpeedGate,
+    row_label: []const u8,
+) !void {
     const pri8 = nax_int8.prefill_router_i8;
     const spec = row.prefill_router_i8.?;
     const v2_graph_want = row.v2_graph.?;
@@ -1362,26 +1327,18 @@ fn compareSplitNGemmShape(
     try std.testing.expectEqual(tg_v1, res.tg);
     try verifyAllOutputsExact(&.{.{ .name = "splitn_gemm.logits", .v1 = log1, .v2 = log2 }}, "splitn_gemm");
 
-    if (!run_timing) return null;
+    const sg = speed_gate orelse return;
     const Ctx = struct { c: *qs.Context, v1p: *const V1Compiled, ins: [4]qs.Tensor, out1: [1]qs.Tensor, out2: qs.Tensor, split_k: u32, grid: [3]u32, tg: [3]u32 };
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .out1 = v1_outs, .out2 = log2.view, .split_k = spec.split_k, .grid = grid_v1, .tg = tg_v1 };
-    return try runPairedAbba(Ctx, &tc, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, &enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.out1, x.grid, x.tg, null);
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
+    try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.out1, x.grid, x.tg, null);
         }
     }.f, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            _ = try nax_int8.prefill_router_i8.encodeMoeRouterSplitNGemmI8(x.c.dev, &x.c.pipelines, &enc_t, .{
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            _ = try nax_int8.prefill_router_i8.encodeMoeRouterSplitNGemmI8(x.c.dev, &x.c.pipelines, enc_t, .{
                 .xq = x.ins[0], .xs = x.ins[1], .wr_q = x.ins[2], .wr_s = x.ins[3], .logits = x.out2, .split_k = x.split_k,
             });
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
         }
     }.f);
 }
@@ -1396,9 +1353,10 @@ fn compareSplitNSoftmaxShape(
     seed: u64,
     want_grid: ?[3]u32,
     want_tg: ?[3]u32,
-    run_timing: bool,
+    speed_gate: ?*harness.SpeedGate,
+    row_label: []const u8,
     tracker: *BranchTracker(RouterLogitBranch),
-) !?AbbaTiming {
+) !void {
     const pri8 = nax_int8.prefill_router_i8;
     const spec = row.prefill_router_i8.?;
     const v2_graph_want = row.v2_graph.?;
@@ -1475,27 +1433,19 @@ fn compareSplitNSoftmaxShape(
     try std.testing.expectEqual(@as(u32, 17), got_i[24 + 2]);
     try std.testing.expectEqual(@as(u32, 0), got_i[24 + 3]);
 
-    if (!run_timing) return null;
+    const sg = speed_gate orelse return;
     const Ctx = struct { c: *qs.Context, v1p: *const V1Compiled, ins: [4]qs.Tensor, outs1: [3]qs.Tensor, outs2: [3]qs.Tensor, split_k: u32, grid: [3]u32, tg: [3]u32 };
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ inds2.view, sc2.view, sg2.view }, .split_k = spec.split_k, .grid = grid_v1, .tg = tg_v1 };
-    return try runPairedAbba(Ctx, &tc, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, &enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
+    try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            _ = try nax_int8.prefill_router_i8.encodeMoeRouterSplitNSoftmaxI8(x.c.dev, &x.c.pipelines, &enc_t, .{
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            _ = try nax_int8.prefill_router_i8.encodeMoeRouterSplitNSoftmaxI8(x.c.dev, &x.c.pipelines, enc_t, .{
                 .logits = x.ins[0], .xq = x.ins[1], .xs = x.ins[2], .wsg_rot = x.ins[3],
                 .inds = x.outs2[0], .scores = x.outs2[1], .sg_logit = x.outs2[2], .split_k = x.split_k,
             });
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
         }
     }.f);
 }
@@ -1509,9 +1459,10 @@ fn compareB256TilesShape(
     seed: u64,
     want_grid: ?[3]u32,
     want_tg: ?[3]u32,
-    run_timing: bool,
+    speed_gate: ?*harness.SpeedGate,
+    row_label: []const u8,
     tracker: *BranchTracker(RouteIndsBranch),
-) !?AbbaTiming {
+) !void {
     const prs = nax_int8.prefill_route_sort;
     const spec = row.route_b256.?;
     const v2_graph_want = row.v2_graph.?;
@@ -1570,30 +1521,22 @@ fn compareB256TilesShape(
     }, "L369");
     try verifyB256TilesCpuOracle(inds.hostSlice(u32).?, t2.view.hostSlice(u32).?, used_t, "L369");
     const repro = try verifyB256ScatterAgainstV1(allocator, inds.hostSlice(u32).?, 1, rm1_a, ord1_a, rm1_b, ord1_b, rm2, ord2, "L369");
-    if (!run_timing and want_grid != null) {
+    if (speed_gate == null and want_grid != null) {
         std.debug.print("  [L369] route_tiles_b256 P={d} v1_reproducible={} EXACT\n", .{ p, repro });
     }
 
-    if (!run_timing) return null;
+    const sg = speed_gate orelse return;
     const Ctx = struct { c: *qs.Context, v1p: *const V1Compiled, ins: [1]qs.Tensor, outs1: [4]qs.Tensor, outs2: [4]qs.Tensor, grid: [3]u32, tg: [3]u32 };
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs_a, .outs2 = .{ t2.view, tc2.view, rm2.view, ord2.view }, .grid = grid_v1, .tg = tg_v1 };
-    return try runPairedAbba(Ctx, &tc, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, &enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
+    try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            _ = try nax_int8.prefill_route_sort.encodeMoeRouteTilesB256(x.c.dev, &x.c.pipelines, &enc_t, .{
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            _ = try nax_int8.prefill_route_sort.encodeMoeRouteTilesB256(x.c.dev, &x.c.pipelines, enc_t, .{
                 .inds = x.ins[0], .tiles = x.outs2[0], .tcount = x.outs2[1], .rmap = x.outs2[2], .order = x.outs2[3],
             });
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
         }
     }.f);
 }
@@ -1607,9 +1550,10 @@ fn compareB256HistShape(
     seed: u64,
     want_grid: ?[3]u32,
     want_tg: ?[3]u32,
-    run_timing: bool,
+    speed_gate: ?*harness.SpeedGate,
+    row_label: []const u8,
     tracker: *BranchTracker(RouteIndsBranch),
-) !?AbbaTiming {
+) !void {
     const prs = nax_int8.prefill_route_sort;
     const spec = row.route_b256.?;
     const v2_graph_want = row.v2_graph.?;
@@ -1654,26 +1598,18 @@ fn compareB256HistShape(
         .{ .name = "L159.sg_off", .v1 = sgo1, .v2 = sgo2 },
     }, "L159");
 
-    if (!run_timing) return null;
+    const sg = speed_gate orelse return;
     const Ctx = struct { c: *qs.Context, v1p: *const V1Compiled, ins: [1]qs.Tensor, outs1: [2]qs.Tensor, outs2: [2]qs.Tensor, grid: [3]u32, tg: [3]u32 };
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ tgc2.view, sgo2.view }, .grid = grid_v1, .tg = tg_v1 };
-    return try runPairedAbba(Ctx, &tc, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, &enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
+    try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            _ = try nax_int8.prefill_route_sort.encodeMoeRouteHistB256(x.c.dev, &x.c.pipelines, &enc_t, .{
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            _ = try nax_int8.prefill_route_sort.encodeMoeRouteHistB256(x.c.dev, &x.c.pipelines, enc_t, .{
                 .inds = x.ins[0], .tg_cnt = x.outs2[0], .sg_off = x.outs2[1],
             });
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
         }
     }.f);
 }
@@ -1687,9 +1623,10 @@ fn compareB256ScanShape(
     seed: u64,
     want_grid: ?[3]u32,
     want_tg: ?[3]u32,
-    run_timing: bool,
+    speed_gate: ?*harness.SpeedGate,
+    row_label: []const u8,
     tracker: *BranchTracker(RouteIndsBranch),
-) !?AbbaTiming {
+) !void {
     const prs = nax_int8.prefill_route_sort;
     const spec = row.route_b256.?;
     const v2_graph_want = row.v2_graph.?;
@@ -1750,26 +1687,18 @@ fn compareB256ScanShape(
     }, "L160");
     try verifyB256TilesCpuOracle(inds.hostSlice(u32).?, t2.view.hostSlice(u32).?, used_t, "L160");
 
-    if (!run_timing) return null;
+    const sg = speed_gate orelse return;
     const Ctx = struct { c: *qs.Context, v1p: *const V1Compiled, p_pair: u32, ins: [1]qs.Tensor, outs1: [3]qs.Tensor, outs2: [3]qs.Tensor, grid: [3]u32, tg: [3]u32 };
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .p_pair = p_pair, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ t2.view, tc2.view, tb2.view }, .grid = grid_v1, .tg = tg_v1 };
-    return try runPairedAbba(Ctx, &tc, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, &enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
+    try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            _ = try nax_int8.prefill_route_sort.encodeMoeRouteScanB256(x.c.dev, &x.c.pipelines, &enc_t, .{
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            _ = try nax_int8.prefill_route_sort.encodeMoeRouteScanB256(x.c.dev, &x.c.pipelines, enc_t, .{
                 .total_pairs = x.p_pair, .tg_cnt = x.ins[0], .tiles = x.outs2[0], .tcount = x.outs2[1], .tg_base = x.outs2[2],
             });
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
         }
     }.f);
 }
@@ -1783,9 +1712,10 @@ fn compareB256ScatterShape(
     seed: u64,
     want_grid: ?[3]u32,
     want_tg: ?[3]u32,
-    run_timing: bool,
+    speed_gate: ?*harness.SpeedGate,
+    row_label: []const u8,
     tracker: *BranchTracker(RouteIndsBranch),
-) !?AbbaTiming {
+) !void {
     const prs = nax_int8.prefill_route_sort;
     const spec = row.route_b256.?;
     const v2_graph_want = row.v2_graph.?;
@@ -1846,30 +1776,22 @@ fn compareB256ScatterShape(
     try std.testing.expectEqual(grid_v1[0], res.grid[0] * res.tg[0]);
     try std.testing.expectEqual(tg_v1, res.tg);
     const repro = try verifyB256ScatterAgainstV1(allocator, inds.hostSlice(u32).?, 16, rm1_a, ord1_a, rm1_b, ord1_b, rm2, ord2, "L161");
-    if (!run_timing and want_grid != null) {
+    if (speed_gate == null and want_grid != null) {
         std.debug.print("  [L161] route_scatter_b256 P={d} v1_reproducible={} EXACT\n", .{ p, repro });
     }
 
-    if (!run_timing) return null;
+    const sg = speed_gate orelse return;
     const Ctx = struct { c: *qs.Context, v1p: *const V1Compiled, ins: [3]qs.Tensor, outs1: [2]qs.Tensor, outs2: [2]qs.Tensor, grid: [3]u32, tg: [3]u32 };
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs_a, .outs2 = .{ rm2.view, ord2.view }, .grid = grid_v1, .tg = tg_v1 };
-    return try runPairedAbba(Ctx, &tc, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, &enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
+    try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            _ = try nax_int8.prefill_route_sort.encodeMoeRouteScatterB256(x.c.dev, &x.c.pipelines, &enc_t, .{
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            _ = try nax_int8.prefill_route_sort.encodeMoeRouteScatterB256(x.c.dev, &x.c.pipelines, enc_t, .{
                 .inds = x.ins[0], .tg_base = x.ins[1], .sg_off = x.ins[2], .rmap = x.outs2[0], .order = x.outs2[1],
             });
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
         }
     }.f);
 }
@@ -1883,9 +1805,10 @@ fn compareParFastInvShape(
     seed: u64,
     want_grid: ?[3]u32,
     want_tg: ?[3]u32,
-    run_timing: bool,
+    speed_gate: ?*harness.SpeedGate,
+    row_label: []const u8,
     tracker: *BranchTracker(ParRouteBranch),
-) !?AbbaTiming {
+) !void {
     const prs = nax_int8.prefill_route_sort;
     const spec = row.route_par.?;
     const v2_graph_want = row.v2_graph.?;
@@ -1961,26 +1884,18 @@ fn compareParFastInvShape(
     }, "L303");
     try verifyParRouteCpuOracle(ind_s, sp2.view.hostSlice(u32).?, rm2.view.hostSlice(u32).?, t2.view.hostSlice(u32).?, tm2.view.hostSlice(u32).?, ip2.view.hostSlice(u32).?, "L303");
 
-    if (!run_timing) return null;
+    const sg = speed_gate orelse return;
     const Ctx = struct { c: *qs.Context, v1p: *const V1Compiled, ins: [1]qs.Tensor, outs1: [5]qs.Tensor, outs2: [5]qs.Tensor, grid: [3]u32, tg: [3]u32 };
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ sp2.view, rm2.view, t2.view, tm2.view, ip2.view }, .grid = grid_v1, .tg = tg_v1 };
-    return try runPairedAbba(Ctx, &tc, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, &enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
+    try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            _ = try nax_int8.prefill_route_sort.encodeMoeRouteParFastInv(x.c.dev, &x.c.pipelines, &enc_t, .{
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            _ = try nax_int8.prefill_route_sort.encodeMoeRouteParFastInv(x.c.dev, &x.c.pipelines, enc_t, .{
                 .inds = x.ins[0], .sorted_pair = x.outs2[0], .rmap = x.outs2[1], .tiles = x.outs2[2], .tile_meta = x.outs2[3], .inv_pair = x.outs2[4],
             });
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
         }
     }.f);
 }
@@ -1994,9 +1909,10 @@ fn compareParPass1Shape(
     seed: u64,
     want_grid: ?[3]u32,
     want_tg: ?[3]u32,
-    run_timing: bool,
+    speed_gate: ?*harness.SpeedGate,
+    row_label: []const u8,
     tracker: *BranchTracker(ParRouteBranch),
-) !?AbbaTiming {
+) !void {
     const prs = nax_int8.prefill_route_sort;
     const spec = row.route_par.?;
     const v2_graph_want = row.v2_graph.?;
@@ -2044,26 +1960,18 @@ fn compareParPass1Shape(
         .{ .name = "L313.block_hist", .v1 = bh1, .v2 = bh2 },
     }, "L313");
 
-    if (!run_timing) return null;
+    const sg = speed_gate orelse return;
     const Ctx = struct { c: *qs.Context, v1p: *const V1Compiled, ins: [1]qs.Tensor, outs1: [2]qs.Tensor, outs2: [2]qs.Tensor, grid: [3]u32, tg: [3]u32 };
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ lr2.view, bh2.view }, .grid = grid_v1, .tg = tg_v1 };
-    return try runPairedAbba(Ctx, &tc, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, &enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
+    try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            _ = try nax_int8.prefill_route_sort.encodeMoeRouteParPass1(x.c.dev, &x.c.pipelines, &enc_t, .{
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            _ = try nax_int8.prefill_route_sort.encodeMoeRouteParPass1(x.c.dev, &x.c.pipelines, enc_t, .{
                 .inds = x.ins[0], .local_rank = x.outs2[0], .block_hist = x.outs2[1],
             });
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
         }
     }.f);
 }
@@ -2077,9 +1985,10 @@ fn compareParPass2InvShape(
     seed: u64,
     want_grid: ?[3]u32,
     want_tg: ?[3]u32,
-    run_timing: bool,
+    speed_gate: ?*harness.SpeedGate,
+    row_label: []const u8,
     tracker: *BranchTracker(ParRouteBranch),
-) !?AbbaTiming {
+) !void {
     const prs = nax_int8.prefill_route_sort;
     const spec = row.route_par.?;
     const v2_graph_want = row.v2_graph.?;
@@ -2163,27 +2072,19 @@ fn compareParPass2InvShape(
     }, "L314");
     try verifyParRouteCpuOracle(ind_s, sp2.view.hostSlice(u32).?, rm2.view.hostSlice(u32).?, t2.view.hostSlice(u32).?, tm2.view.hostSlice(u32).?, ip2.view.hostSlice(u32).?, "L314");
 
-    if (!run_timing) return null;
+    const sg = speed_gate orelse return;
     const Ctx = struct { c: *qs.Context, v1p: *const V1Compiled, ins: [3]qs.Tensor, outs1: [5]qs.Tensor, outs2: [5]qs.Tensor, grid: [3]u32, tg: [3]u32 };
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ sp2.view, rm2.view, t2.view, tm2.view, ip2.view }, .grid = grid_v1, .tg = tg_v1 };
-    return try runPairedAbba(Ctx, &tc, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, &enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
+    try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
-        fn f(x: *const Ctx) !f64 {
-            var cb_t = try x.c.beginCommandBuffer(true);
-            var enc_t = try cb_t.beginCompute();
-            _ = try nax_int8.prefill_route_sort.encodeMoeRouteParPass2Inv(x.c.dev, &x.c.pipelines, &enc_t, .{
+        fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
+            _ = try nax_int8.prefill_route_sort.encodeMoeRouteParPass2Inv(x.c.dev, &x.c.pipelines, enc_t, .{
                 .inds = x.ins[0], .local_rank = x.ins[1], .block_hist = x.ins[2],
                 .sorted_pair = x.outs2[0], .rmap = x.outs2[1], .tiles = x.outs2[2], .tile_meta = x.outs2[3], .inv_pair = x.outs2[4],
             });
-            enc_t.end();
-            return (try cb_t.commitAndWait()).elapsedMs() * 1000.0;
         }
     }.f);
 }
@@ -3313,6 +3214,10 @@ fn runAllCoreMathGpuMutants(
 // ---------------------------------------------------------------------------
 
 pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (run_timing and !speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = qs.Context.init(allocator) catch |err| {
         std.debug.print("[PR8-GATE] Metal context unavailable: {}\n", .{err});
@@ -3324,7 +3229,8 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
     var arena = try ctx.createArena(192 * 1024 * 1024);
     defer arena.deinit();
 
-    var speed_tracker: SpeedGateTracker = .{};
+    var speed_gate: harness.SpeedGate = .{};
+    const sg_ptr: ?*harness.SpeedGate = if (run_timing) &speed_gate else null;
     var ri8_branches: BranchTracker(PrefillRouterI8Branch) = .{};
     var rlog_branches: BranchTracker(RouterLogitBranch) = .{};
     var b256_branches: BranchTracker(RouteIndsBranch) = .{};
@@ -3332,6 +3238,7 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
 
     var rows_checked: usize = 0;
     var shapes_checked: usize = 0;
+    var timed_rows: usize = 0;
 
     // ── 1. Recorded Served Rows (12 rows, 31 shapes) ────────────────────────
     for (table.ROWS) |row| {
@@ -3344,56 +3251,36 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
                 try allocator.dupe(u8, spec.v1_defines);
             defer allocator.free(hdr_full);
 
-            var row_w_v1: f64 = 0.0;
-            var row_w_v2: f64 = 0.0;
-            var row_calls: f64 = 0.0;
             for (row.shapes, 0..) |sh, sh_i| {
-                const abba = if (std.mem.eql(u8, spec.kind, "fused"))
-                    try compareL132Shape(allocator, &ctx, &arena, row, hdr_full, sh.n_dim, 81001 + sh_i, sh.grid, sh.tg, run_timing, &ri8_branches)
+                var lbl_buf: [160]u8 = undefined;
+                const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:M{d}", .{ row.record_line, v2_graph_want, sh.n_dim }) catch v2_graph_want;
+                if (std.mem.eql(u8, spec.kind, "fused"))
+                    try compareL132Shape(allocator, &ctx, &arena, row, hdr_full, sh.n_dim, 81001 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &ri8_branches)
                 else if (std.mem.eql(u8, spec.kind, "splitn_gemm"))
-                    try compareSplitNGemmShape(allocator, &ctx, &arena, row, hdr_full, sh.n_dim, 82001 + sh_i, sh.grid, sh.tg, run_timing)
+                    try compareSplitNGemmShape(allocator, &ctx, &arena, row, hdr_full, sh.n_dim, 82001 + sh_i, sh.grid, sh.tg, sg_ptr, lbl)
                 else
-                    try compareSplitNSoftmaxShape(allocator, &ctx, &arena, row, hdr_full, sh.n_dim, 83001 + sh_i, sh.grid, sh.tg, run_timing, &rlog_branches);
-                if (abba) |t| {
-                    const c = @as(f64, @floatFromInt(sh.count));
-                    row_w_v1 += c * t.v1_med_us;
-                    row_w_v2 += c * t.v2_med_us;
-                    row_calls += c;
-                    std.debug.print("  [L{d}] {s} sk={d} M={d:<5} cnt={d:<3} v1={d:7.2}us v2={d:7.2}us ratio={d:.3}x EXACT\n", .{ row.record_line, spec.kind, spec.split_k, sh.n_dim, sh.count, t.v1_med_us, t.v2_med_us, harness.computeSpeedRatio(t.v1_med_us, t.v2_med_us) });
+                    try compareSplitNSoftmaxShape(allocator, &ctx, &arena, row, hdr_full, sh.n_dim, 83001 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &rlog_branches);
+                if (run_timing) {
+                    timed_rows += 1;
                 } else {
                     std.debug.print("  [L{d}] {s} sk={d} M={d:<5} cnt={d:<3} v1==v2 0-ULP EXACT\n", .{ row.record_line, spec.kind, spec.split_k, sh.n_dim, sh.count });
                 }
                 shapes_checked += 1;
             }
-            if (run_timing) {
-                _ = speed_tracker.recordRow(row.record_line, row.base_name, v2_graph_want, row_w_v1 / row_calls, row_w_v2 / row_calls, row_calls);
-            }
             rows_checked += 1;
         } else if (row.family == .moe_route_b256) {
             const spec = row.route_b256 orelse return error.MissingRouteB256Spec;
             const v2_graph_want = row.v2_graph orelse return error.MissingV2Graph;
-            var row_w_v1: f64 = 0.0;
-            var row_w_v2: f64 = 0.0;
-            var row_calls: f64 = 0.0;
             for (row.shapes, 0..) |sh, sh_i| {
+                var lbl_buf: [160]u8 = undefined;
                 if (std.mem.eql(u8, spec.stage, "tiles")) {
-                    const abba = try compareB256TilesShape(allocator, &ctx, &arena, row, sh.n_dim, 84001 + sh_i, sh.grid, sh.tg, run_timing, &b256_branches);
-                    if (abba) |t| {
-                        const c = @as(f64, @floatFromInt(sh.count));
-                        row_w_v1 += c * t.v1_med_us;
-                        row_w_v2 += c * t.v2_med_us;
-                        row_calls += c;
-                        std.debug.print("  [L{d}] route_tiles_b256 P={d:<6} cnt={d:<3} v1={d:7.2}us v2={d:7.2}us ratio={d:.3}x EXACT\n", .{ row.record_line, sh.n_dim, sh.count, t.v1_med_us, t.v2_med_us, harness.computeSpeedRatio(t.v1_med_us, t.v2_med_us) });
-                    }
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:P{d}", .{ row.record_line, v2_graph_want, sh.n_dim }) catch v2_graph_want;
+                    try compareB256TilesShape(allocator, &ctx, &arena, row, sh.n_dim, 84001 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &b256_branches);
+                    if (run_timing) timed_rows += 1;
                 } else if (std.mem.eql(u8, spec.stage, "hist")) {
-                    const abba = try compareB256HistShape(allocator, &ctx, &arena, row, sh.n_dim, 85001 + sh_i, sh.grid, sh.tg, run_timing, &b256_branches);
-                    if (abba) |t| {
-                        const c = @as(f64, @floatFromInt(sh.count));
-                        row_w_v1 += c * t.v1_med_us;
-                        row_w_v2 += c * t.v2_med_us;
-                        row_calls += c;
-                        std.debug.print("  [L{d}] route_hist_b256 P={d:<6} cnt={d:<3} v1={d:7.2}us v2={d:7.2}us ratio={d:.3}x EXACT\n", .{ row.record_line, sh.n_dim, sh.count, t.v1_med_us, t.v2_med_us, harness.computeSpeedRatio(t.v1_med_us, t.v2_med_us) });
-                    }
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:P{d}", .{ row.record_line, v2_graph_want, sh.n_dim }) catch v2_graph_want;
+                    try compareB256HistShape(allocator, &ctx, &arena, row, sh.n_dim, 85001 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &b256_branches);
+                    if (run_timing) timed_rows += 1;
                 } else if (std.mem.eql(u8, spec.stage, "scan")) {
                     // Explicitly cover BOTH paired endpoints (`P=8200 -> 385` AND `P=10232 -> 416` for bucket 0;
                     // `P=141792 -> 2472` for bucket 1) with exact paired counts (2 and 80; 40)!
@@ -3402,55 +3289,32 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
                     else
                         &.{.{ .p = 141792, .cnt = 40 }};
                     for (pairs, 0..) |pr, pi| {
-                        const abba = try compareB256ScanShape(allocator, &ctx, &arena, row, pr.p, 86001 + sh_i * 10 + pi, sh.grid, sh.tg, run_timing, &b256_branches);
-                        if (abba) |t| {
-                            const c = @as(f64, @floatFromInt(pr.cnt));
-                            row_w_v1 += c * t.v1_med_us;
-                            row_w_v2 += c * t.v2_med_us;
-                            row_calls += c;
-                            std.debug.print("  [L{d}] route_scan_b256 P={d:<6} mt={d:<4} cnt={d:<3} v1={d:7.2}us v2={d:7.2}us ratio={d:.3}x EXACT\n", .{ row.record_line, pr.p, nax_int8.prefill_route_sort.b256MaxTiles(pr.p), pr.cnt, t.v1_med_us, t.v2_med_us, harness.computeSpeedRatio(t.v1_med_us, t.v2_med_us) });
-                        }
+                        const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:P{d}", .{ row.record_line, v2_graph_want, pr.p }) catch v2_graph_want;
+                        try compareB256ScanShape(allocator, &ctx, &arena, row, pr.p, 86001 + sh_i * 10 + pi, sh.grid, sh.tg, sg_ptr, lbl, &b256_branches);
+                        if (run_timing) timed_rows += 1;
                     }
                 } else {
-                    const abba = try compareB256ScatterShape(allocator, &ctx, &arena, row, sh.n_dim, 87001 + sh_i, sh.grid, sh.tg, run_timing, &b256_branches);
-                    if (abba) |t| {
-                        const c = @as(f64, @floatFromInt(sh.count));
-                        row_w_v1 += c * t.v1_med_us;
-                        row_w_v2 += c * t.v2_med_us;
-                        row_calls += c;
-                        std.debug.print("  [L{d}] route_scatter_b256 P={d:<6} cnt={d:<3} v1={d:7.2}us v2={d:7.2}us ratio={d:.3}x EXACT\n", .{ row.record_line, sh.n_dim, sh.count, t.v1_med_us, t.v2_med_us, harness.computeSpeedRatio(t.v1_med_us, t.v2_med_us) });
-                    }
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:P{d}", .{ row.record_line, v2_graph_want, sh.n_dim }) catch v2_graph_want;
+                    try compareB256ScatterShape(allocator, &ctx, &arena, row, sh.n_dim, 87001 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &b256_branches);
+                    if (run_timing) timed_rows += 1;
                 }
                 shapes_checked += 1;
-            }
-            if (run_timing) {
-                _ = speed_tracker.recordRow(row.record_line, row.base_name, v2_graph_want, row_w_v1 / row_calls, row_w_v2 / row_calls, row_calls);
             }
             rows_checked += 1;
         } else if (row.family == .moe_route_par) {
             const spec = row.route_par orelse return error.MissingRouteParSpec;
             const v2_graph_want = row.v2_graph orelse return error.MissingV2Graph;
-            var row_w_v1: f64 = 0.0;
-            var row_w_v2: f64 = 0.0;
-            var row_calls: f64 = 0.0;
             for (row.shapes, 0..) |sh, sh_i| {
-                const abba = if (std.mem.eql(u8, spec.stage, "fast_inv"))
-                    try compareParFastInvShape(allocator, &ctx, &arena, row, sh.n_dim, 88001 + sh_i, sh.grid, sh.tg, run_timing, &par_branches)
+                var lbl_buf: [160]u8 = undefined;
+                const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:P{d}", .{ row.record_line, v2_graph_want, sh.n_dim }) catch v2_graph_want;
+                if (std.mem.eql(u8, spec.stage, "fast_inv"))
+                    try compareParFastInvShape(allocator, &ctx, &arena, row, sh.n_dim, 88001 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &par_branches)
                 else if (std.mem.eql(u8, spec.stage, "pass1"))
-                    try compareParPass1Shape(allocator, &ctx, &arena, row, sh.n_dim, 88101 + sh_i, sh.grid, sh.tg, run_timing, &par_branches)
+                    try compareParPass1Shape(allocator, &ctx, &arena, row, sh.n_dim, 88101 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &par_branches)
                 else
-                    try compareParPass2InvShape(allocator, &ctx, &arena, row, sh.n_dim, 88201 + sh_i, sh.grid, sh.tg, run_timing, &par_branches);
-                if (abba) |t| {
-                    const c = @as(f64, @floatFromInt(sh.count));
-                    row_w_v1 += c * t.v1_med_us;
-                    row_w_v2 += c * t.v2_med_us;
-                    row_calls += c;
-                    std.debug.print("  [L{d}] route_par_{s} P={d:<5} cnt={d:<3} v1={d:7.2}us v2={d:7.2}us ratio={d:.3}x EXACT\n", .{ row.record_line, spec.stage, sh.n_dim, sh.count, t.v1_med_us, t.v2_med_us, harness.computeSpeedRatio(t.v1_med_us, t.v2_med_us) });
-                }
+                    try compareParPass2InvShape(allocator, &ctx, &arena, row, sh.n_dim, 88201 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &par_branches);
+                if (run_timing) timed_rows += 1;
                 shapes_checked += 1;
-            }
-            if (run_timing) {
-                _ = speed_tracker.recordRow(row.record_line, row.base_name, v2_graph_want, row_w_v1 / row_calls, row_w_v2 / row_calls, row_calls);
             }
             rows_checked += 1;
         }
@@ -3466,7 +3330,7 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
         const hdr132 = try std.mem.concat(allocator, u8, &.{ row132.prefill_router_i8.?.v1_defines, v1_mpp_header, "\n" });
         defer allocator.free(hdr132);
         for ([_]u32{ 1, 7, 16, 31, 33 }) |m| {
-            _ = compareL132Shape(allocator, &ctx, &arena, row132, hdr132, m, 91000 + m, null, null, false, &ri8_branches) catch |err| {
+            compareL132Shape(allocator, &ctx, &arena, row132, hdr132, m, 91000 + m, null, null, null, "", &ri8_branches) catch |err| {
                 std.debug.print("[PR8-SYN FAIL] L132 M={d}: {}\n", .{ m, err });
                 return err;
             };
@@ -3478,11 +3342,11 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
         defer allocator.free(hdr300);
         const row301 = try findRowByLine(301);
         for ([_]u32{ 16, 17, 31, 32, 33 }) |m| {
-            _ = compareSplitNGemmShape(allocator, &ctx, &arena, row300, hdr300, m, 91100 + m, null, null, false) catch |err| {
+            compareSplitNGemmShape(allocator, &ctx, &arena, row300, hdr300, m, 91100 + m, null, null, null, "") catch |err| {
                 std.debug.print("[PR8-SYN FAIL] L300 M={d}: {}\n", .{ m, err });
                 return err;
             };
-            _ = compareSplitNSoftmaxShape(allocator, &ctx, &arena, row301, row301.prefill_router_i8.?.v1_defines, m, 91200 + m, null, null, false, &rlog_branches) catch |err| {
+            compareSplitNSoftmaxShape(allocator, &ctx, &arena, row301, row301.prefill_router_i8.?.v1_defines, m, 91200 + m, null, null, null, "", &rlog_branches) catch |err| {
                 std.debug.print("[PR8-SYN FAIL] L301 M={d}: {}\n", .{ m, err });
                 return err;
             };
@@ -3494,11 +3358,11 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
         defer allocator.free(hdr751);
         const row752 = try findRowByLine(752);
         for ([_]u32{ 16, 17, 31, 33, 100, 1024 }) |m| {
-            _ = compareSplitNGemmShape(allocator, &ctx, &arena, row751, hdr751, m, 91300 + m, null, null, false) catch |err| {
+            compareSplitNGemmShape(allocator, &ctx, &arena, row751, hdr751, m, 91300 + m, null, null, null, "") catch |err| {
                 std.debug.print("[PR8-SYN FAIL] L751 M={d}: {}\n", .{ m, err });
                 return err;
             };
-            _ = compareSplitNSoftmaxShape(allocator, &ctx, &arena, row752, row752.prefill_router_i8.?.v1_defines, m, 91400 + m, null, null, false, &rlog_branches) catch |err| {
+            compareSplitNSoftmaxShape(allocator, &ctx, &arena, row752, row752.prefill_router_i8.?.v1_defines, m, 91400 + m, null, null, null, "", &rlog_branches) catch |err| {
                 std.debug.print("[PR8-SYN FAIL] L752 M={d}: {}\n", .{ m, err });
                 return err;
             };
@@ -3507,7 +3371,7 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
         // L369 synthetic boundaries: P in {1, 2, 255, 256, 512, 1024, 8192}
         const row369 = try findRowByLine(369);
         for ([_]u32{ 1, 2, 255, 256, 512, 1024, 8192 }) |p| {
-            _ = compareB256TilesShape(allocator, &ctx, &arena, row369, p, 92000 + p, null, null, false, &b256_branches) catch |err| {
+            compareB256TilesShape(allocator, &ctx, &arena, row369, p, 92000 + p, null, null, null, "", &b256_branches) catch |err| {
                 std.debug.print("[PR8-SYN FAIL] L369 P={d}: {}\n", .{ p, err });
                 return err;
             };
@@ -3517,15 +3381,15 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
         const row159 = try findRowByLine(159);
         const row160 = try findRowByLine(160);
         const row161 = try findRowByLine(161);
-        _ = compareB256HistShape(allocator, &ctx, &arena, row159, 8193, 92159, null, null, false, &b256_branches) catch |err| {
+        compareB256HistShape(allocator, &ctx, &arena, row159, 8193, 92159, null, null, null, "", &b256_branches) catch |err| {
             std.debug.print("[PR8-SYN FAIL] L159 P=8193: {}\n", .{err});
             return err;
         };
-        _ = compareB256ScanShape(allocator, &ctx, &arena, row160, 8193, 92160, null, null, false, &b256_branches) catch |err| {
+        compareB256ScanShape(allocator, &ctx, &arena, row160, 8193, 92160, null, null, null, "", &b256_branches) catch |err| {
             std.debug.print("[PR8-SYN FAIL] L160 P=8193: {}\n", .{err});
             return err;
         };
-        _ = compareB256ScatterShape(allocator, &ctx, &arena, row161, 8193, 92161, null, null, false, &b256_branches) catch |err| {
+        compareB256ScatterShape(allocator, &ctx, &arena, row161, 8193, 92161, null, null, null, "", &b256_branches) catch |err| {
             std.debug.print("[PR8-SYN FAIL] L161 P=8193: {}\n", .{err});
             return err;
         };
@@ -3533,7 +3397,7 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
         // L303 synthetic boundaries: P in {1, 2, 31, 255, 256, 511}
         const row303 = try findRowByLine(303);
         for ([_]u32{ 1, 2, 31, 255, 256, 511 }) |p| {
-            _ = compareParFastInvShape(allocator, &ctx, &arena, row303, p, 93000 + p, null, null, false, &par_branches) catch |err| {
+            compareParFastInvShape(allocator, &ctx, &arena, row303, p, 93000 + p, null, null, null, "", &par_branches) catch |err| {
                 std.debug.print("[PR8-SYN FAIL] L303 P={d}: {}\n", .{ p, err });
                 return err;
             };
@@ -3543,11 +3407,11 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
         const row313 = try findRowByLine(313);
         const row314 = try findRowByLine(314);
         for ([_]u32{ 513, 514, 1025, 8192 }) |p| {
-            _ = compareParPass1Shape(allocator, &ctx, &arena, row313, p, 93100 + p, null, null, false, &par_branches) catch |err| {
+            compareParPass1Shape(allocator, &ctx, &arena, row313, p, 93100 + p, null, null, null, "", &par_branches) catch |err| {
                 std.debug.print("[PR8-SYN FAIL] L313 P={d}: {}\n", .{ p, err });
                 return err;
             };
-            _ = compareParPass2InvShape(allocator, &ctx, &arena, row314, p, 93200 + p, null, null, false, &par_branches) catch |err| {
+            compareParPass2InvShape(allocator, &ctx, &arena, row314, p, 93200 + p, null, null, null, "", &par_branches) catch |err| {
                 std.debug.print("[PR8-SYN FAIL] L314 P={d}: {}\n", .{ p, err });
                 return err;
             };
@@ -3567,7 +3431,9 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
     };
 
     if (run_timing) {
-        try speed_tracker.finish(12, "PR8.prefill_router_sort");
+        try speed_gate.finish(timed_rows, "PR8.prefill_router_sort");
+        try harness.doneSpeedGate();
+        speed_done = true;
     } else {
         std.debug.print("[PR8-PARITY] 12/12 rows (31/31 served + 35 synthetic v1-compared boundaries) + all audited branches + 12/12 kernel core-math GPU mutants PASS\n", .{});
     }

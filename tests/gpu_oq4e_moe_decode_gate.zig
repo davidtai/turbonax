@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Live GPU 0-ULP Parity, Red-First, Row-Invariance (`M = 1..16`), 6 Compiled GPU Mutants,
-//! AOT `rt_jit == 0`, and M5 Ultra Paired A/B/B/A Speed Gate for MLX-Exact Two-Launch
+//! AOT `rt_jit == 0`, and Standard Speed Gate for MLX-Exact Two-Launch
 //! oQ4e MoE Decode (`turbonax_nax_bf16.moe_decode`).
 //!
 //! Reference oracle: Apple MLX 0.33.0's own vendored Metal kernels (`qs.metal_units`:
@@ -12,6 +12,7 @@ const qs = @import("quicksilver");
 const bf16 = @import("turbonax_nax_bf16");
 const int8 = @import("turbonax_nax_int8");
 const stock_fx = @import("oq4e_decode_fixture.zig");
+const harness = @import("gpu_gate_harness.zig");
 
 const moe_dec = bf16.moe_decode;
 const sigtab = bf16.sigtab_gates;
@@ -1051,18 +1052,14 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
     }
 }
 
-fn medianF64(samples: []f64) f64 {
-    std.mem.sort(f64, samples, {}, std.sort.asc(f64));
-    const mid = samples.len / 2;
-    if ((samples.len & 1) == 1) return samples[mid];
-    return 0.5 * (samples[mid - 1] + samples[mid]);
-}
-
-test "oq4e moe decode speed: paired A/B/B/A sweep M=1..16 vs old NAX BF16 MoE path (boxtest M5 Ultra)" {
+test "oq4e moe decode speed: standard speed gate M=1..16 vs old NAX BF16 MoE path" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
 
     var w_arena = try ctx.createArena(640 * 1024 * 1024);
     defer w_arena.deinit();
@@ -1115,12 +1112,7 @@ test "oq4e moe decode speed: paired A/B/B/A sweep M=1..16 vs old NAX BF16 MoE pa
     const q8_g128: bf16.AffineFormat = .{ .bits = 8, .group_size = 128 };
     const q8_g64: bf16.AffineFormat = .{ .bits = 8, .group_size = 64 };
 
-    std.debug.print("\n| M  | Old (us/L) | New (us/L) | Old 40L (ms) | New 40L (ms) | Speedup |\n", .{});
-    std.debug.print("|----|------------|------------|--------------|--------------|---------|\n", .{});
-
-    const N_REPS: usize = 16;
-    const N_ROUNDS: usize = 5;
-
+    var gate: harness.SpeedGate = .{};
     for (1..17) |m_usize| {
         const m: u32 = @intCast(m_usize);
         const ta: u32 = m * 8;
@@ -1176,162 +1168,133 @@ test "oq4e moe decode speed: paired A/B/B/A sweep M=1..16 vs old NAX BF16 MoE pa
         const y2_acc_u32 = try qs.Tensor.initContiguous(y2_acc.mtlBuf(), y2_acc.byteOffset(), y2_acc.hostPtr(), &.{@intCast(m * 2048)}, .uint32);
         const y2_hi_u32 = try qs.Tensor.initContiguous(y2_hi.mtlBuf(), y2_hi.byteOffset(), y2_hi.hostPtr(), &.{@intCast(m * 2048)}, .uint32);
 
-        const runNew = struct {
-            fn go(
-                c: *qs.Context,
-                fx: MoeFixture,
-                xm: qs.Tensor,
-                rhsm: qs.Tensor,
-                scm: qs.Tensor,
-                hm: qs.Tensor,
-                ym: qs.Tensor,
-                reps: usize,
-            ) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..reps) |_| {
-                    _ = try moe_dec.encodeGateUp(c.dev, &c.pipelines, &enc, .{
-                        .x_in = xm,
-                        .rhs = rhsm,
-                        .routed_gu = .{ .w_q = fx.w_gu_q, .scales = fx.w_gu_s, .biases = fx.w_gu_b },
-                        .shared = .{ .folded_q8g128_gate_q8g64 = .{
-                            .shared_gate = .{ .w_q = fx.sg_q, .scales = fx.sg_s, .biases = fx.sg_b },
-                            .shared_up = .{ .w_q = fx.su_q, .scales = fx.su_s, .biases = fx.su_b },
-                            .shared_expert_gate = .{ .w_q = fx.g_q, .scales = fx.g_s, .biases = fx.g_b },
-                        } },
-                        .y_out = hm,
-                        .num_experts = 256,
-                        .ni_dim = 512,
-                        .ns_dim = 512,
-                        .topk = 8,
-                    });
-                    enc.memoryBarrierBuffers();
-                    _ = try moe_dec.encodeDownCombine(c.dev, &c.pipelines, &enc, .{
-                        .x_in = hm,
-                        .rhs = rhsm,
-                        .scores = scm,
-                        .routed_dn = .{ .w_q = fx.w_dn_q, .scales = fx.w_dn_s, .biases = fx.w_dn_b },
-                        .shared = .{ .folded_q8g128 = .{ .w_q = fx.sd_q, .scales = fx.sd_s, .biases = fx.sd_b } },
-                        .y_out = ym,
-                        .num_experts = 256,
-                        .ni_dim = 512,
-                        .ns_dim = 512,
-                        .topk = 8,
-                    });
-                    enc.memoryBarrierBuffers();
-                }
-                enc.end();
-                const timing = try cb.commitAndWait();
-                return (timing.elapsedMs() * 1000.0) / @as(f64, @floatFromInt(reps));
+        const MoeDecodeTimingCtx = struct {
+            ctx: *qs.Context,
+            fx: MoeFixture,
+            xm: qs.Tensor,
+            rhsm: qs.Tensor,
+            scm: qs.Tensor,
+            hm: qs.Tensor,
+            ym: qs.Tensor,
+            of: qs.Tensor,
+            tk: qs.Tensor,
+            itk: qs.Tensor,
+            rw: qs.Tensor,
+            w1f: qs.Tensor,
+            s1f: qs.Tensor,
+            b1f: qs.Tensor,
+            w2f: qs.Tensor,
+            s2f: qs.Tensor,
+            b2f: qs.Tensor,
+            y1m: qs.Tensor,
+            midm: qs.Tensor,
+            y2a: qs.Tensor,
+            y2h: qs.Tensor,
+            y2au: qs.Tensor,
+            y2hu: qs.Tensor,
+            y2o: qs.Tensor,
+            y2ro: qs.Tensor,
+            y2b: qs.Tensor,
+            shgm: qs.Tensor,
+            shum: qs.Tensor,
+            sham: qs.Tensor,
+            shdm: qs.Tensor,
+            sgm: qs.Tensor,
+            sg1m: qs.Tensor,
+            sgsig: qs.Tensor,
+            sgsig2: qs.Tensor,
+            shgat: qs.Tensor,
+            yom: qs.Tensor,
+            sksc: qs.Tensor,
+            st: qs.Tensor,
+            mt: u32,
+            q8_g128: bf16.AffineFormat,
+            q8_g64: bf16.AffineFormat,
+
+            fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                _ = try bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.q8_g64, self.xm, self.fx.g_q, self.fx.g_s, self.fx.g_b, self.sgm, self.sksc);
+                _ = try bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.q8_g128, self.xm, self.fx.sg_q, self.fx.sg_s, self.fx.sg_b, self.shgm, self.sksc);
+                _ = try bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.q8_g128, self.xm, self.fx.su_q, self.fx.su_s, self.fx.su_b, self.shum, self.sksc);
+                enc.memoryBarrierBuffers();
+                try qs.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.shgm, self.shum, self.sham, .silu_mul);
+                enc.memoryBarrierBuffers();
+                _ = try bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.q8_g128, self.sham, self.fx.sd_q, self.fx.sd_s, self.fx.sd_b, self.shdm, self.sksc);
+                _ = try bf16.moe_dispatch.encodeMoe(self.ctx.dev, &self.ctx.pipelines, enc, .{ .expert_offsets = self.of, .token_indices = self.tk }, self.xm, .{ .mlx_q4_g64 = .{ .qweight = self.w1f, .scales = self.s1f, .biases = self.b1f } }, .grouped_bf16, self.y1m, self.mt);
+                enc.memoryBarrierBuffers();
+                _ = try sigtab.encodeSwigluJoined(self.ctx.dev, &self.ctx.pipelines, enc, .{ .both = self.y1m, .sigtab = self.st, .y_out = self.midm });
+                try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2au, 0);
+                try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2hu, 0);
+                try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2o, 0);
+                try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2ro, 0);
+                enc.memoryBarrierBuffers();
+                _ = try bf16.moe_dispatch.encodeMoe(self.ctx.dev, &self.ctx.pipelines, enc, .{ .expert_offsets = self.of, .token_indices = self.itk }, self.midm, .{ .mlx_q4_g64 = .{ .qweight = self.w2f, .scales = self.s2f, .biases = self.b2f } }, .{ .det_i32_scatter = .{
+                    .scatter_indices = self.tk,
+                    .route_weights = self.rw,
+                    .y_hi = self.y2h,
+                    .y_ovf = self.y2o,
+                    .y_row_ovf = self.y2ro,
+                } }, self.y2a, self.mt);
+                enc.memoryBarrierBuffers();
+                _ = try int8.moe_det_i32.encodeDetI32FinalizePlain(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    .y_acc = self.y2a,
+                    .y_hi = self.y2h,
+                    .y_ovf = self.y2o,
+                    .y_row_ovf = self.y2ro,
+                    .y_out = self.y2b,
+                });
+                try qs.ops.sigmoid(self.ctx.dev, &self.ctx.pipelines, enc, self.sg1m, self.sgsig, .mlx);
+                enc.memoryBarrierBuffers();
+                try qs.ops.elemwiseBroadcast(self.ctx.dev, &self.ctx.pipelines, enc, self.shdm, self.sgsig2, self.shgat, .mul);
+                enc.memoryBarrierBuffers();
+                try qs.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.y2b, self.shgat, self.yom, .add);
             }
-        }.go;
-
-        const runOld = struct {
-            fn go(
-                c: *qs.Context,
-                fx: MoeFixture,
-                xm: qs.Tensor,
-                of: qs.Tensor,
-                tk: qs.Tensor,
-                itk: qs.Tensor,
-                rw: qs.Tensor,
-                w1f: qs.Tensor,
-                s1f: qs.Tensor,
-                b1f: qs.Tensor,
-                w2f: qs.Tensor,
-                s2f: qs.Tensor,
-                b2f: qs.Tensor,
-                y1m: qs.Tensor,
-                midm: qs.Tensor,
-                y2a: qs.Tensor,
-                y2h: qs.Tensor,
-                y2au: qs.Tensor,
-                y2hu: qs.Tensor,
-                y2o: qs.Tensor,
-                y2ro: qs.Tensor,
-                y2b: qs.Tensor,
-                shgm: qs.Tensor,
-                shum: qs.Tensor,
-                sham: qs.Tensor,
-                shdm: qs.Tensor,
-                sgm: qs.Tensor,
-                sg1m: qs.Tensor,
-                sgsig: qs.Tensor,
-                sgsig2: qs.Tensor,
-                shgat: qs.Tensor,
-                yom: qs.Tensor,
-                sksc: qs.Tensor,
-                st: qs.Tensor,
-                mt: u32,
-                reps: usize,
-            ) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..reps) |_| {
-                    _ = try bf16.affine_matmul.encodeAffineMatmul(&c.dev, &c.pipelines, &enc, q8_g64, xm, fx.g_q, fx.g_s, fx.g_b, sgm, sksc);
-                    _ = try bf16.affine_matmul.encodeAffineMatmul(&c.dev, &c.pipelines, &enc, q8_g128, xm, fx.sg_q, fx.sg_s, fx.sg_b, shgm, sksc);
-                    _ = try bf16.affine_matmul.encodeAffineMatmul(&c.dev, &c.pipelines, &enc, q8_g128, xm, fx.su_q, fx.su_s, fx.su_b, shum, sksc);
-                    enc.memoryBarrierBuffers();
-                    try qs.ops.elemwiseBf16(c.dev, &c.pipelines, &enc, shgm, shum, sham, .silu_mul);
-                    enc.memoryBarrierBuffers();
-                    _ = try bf16.affine_matmul.encodeAffineMatmul(&c.dev, &c.pipelines, &enc, q8_g128, sham, fx.sd_q, fx.sd_s, fx.sd_b, shdm, sksc);
-                    _ = try bf16.moe_dispatch.encodeMoe(c.dev, &c.pipelines, &enc, .{ .expert_offsets = of, .token_indices = tk }, xm, .{ .mlx_q4_g64 = .{ .qweight = w1f, .scales = s1f, .biases = b1f } }, .grouped_bf16, y1m, mt);
-                    enc.memoryBarrierBuffers();
-                    _ = try sigtab.encodeSwigluJoined(c.dev, &c.pipelines, &enc, .{ .both = y1m, .sigtab = st, .y_out = midm });
-                    try qs.ops.fillU32(c.dev, &c.pipelines, &enc, y2au, 0);
-                    try qs.ops.fillU32(c.dev, &c.pipelines, &enc, y2hu, 0);
-                    try qs.ops.fillU32(c.dev, &c.pipelines, &enc, y2o, 0);
-                    try qs.ops.fillU32(c.dev, &c.pipelines, &enc, y2ro, 0);
-                    enc.memoryBarrierBuffers();
-                    _ = try bf16.moe_dispatch.encodeMoe(c.dev, &c.pipelines, &enc, .{ .expert_offsets = of, .token_indices = itk }, midm, .{ .mlx_q4_g64 = .{ .qweight = w2f, .scales = s2f, .biases = b2f } }, .{ .det_i32_scatter = .{
-                        .scatter_indices = tk,
-                        .route_weights = rw,
-                        .y_hi = y2h,
-                        .y_ovf = y2o,
-                        .y_row_ovf = y2ro,
-                    } }, y2a, mt);
-                    enc.memoryBarrierBuffers();
-                    _ = try int8.moe_det_i32.encodeDetI32FinalizePlain(c.dev, &c.pipelines, &enc, .{
-                        .y_acc = y2a,
-                        .y_hi = y2h,
-                        .y_ovf = y2o,
-                        .y_row_ovf = y2ro,
-                        .y_out = y2b,
-                    });
-                    try qs.ops.sigmoid(c.dev, &c.pipelines, &enc, sg1m, sgsig, .mlx);
-                    enc.memoryBarrierBuffers();
-                    try qs.ops.elemwiseBroadcast(c.dev, &c.pipelines, &enc, shdm, sgsig2, shgat, .mul);
-                    enc.memoryBarrierBuffers();
-                    try qs.ops.elemwiseBf16(c.dev, &c.pipelines, &enc, y2b, shgat, yom, .add);
-                    enc.memoryBarrierBuffers();
-                }
-                enc.end();
-                const timing = try cb.commitAndWait();
-                return (timing.elapsedMs() * 1000.0) / @as(f64, @floatFromInt(reps));
+            fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                _ = try moe_dec.encodeGateUp(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    .x_in = self.xm,
+                    .rhs = self.rhsm,
+                    .routed_gu = .{ .w_q = self.fx.w_gu_q, .scales = self.fx.w_gu_s, .biases = self.fx.w_gu_b },
+                    .shared = .{ .folded_q8g128_gate_q8g64 = .{
+                        .shared_gate = .{ .w_q = self.fx.sg_q, .scales = self.fx.sg_s, .biases = self.fx.sg_b },
+                        .shared_up = .{ .w_q = self.fx.su_q, .scales = self.fx.su_s, .biases = self.fx.su_b },
+                        .shared_expert_gate = .{ .w_q = self.fx.g_q, .scales = self.fx.g_s, .biases = self.fx.g_b },
+                    } },
+                    .y_out = self.hm,
+                    .num_experts = 256,
+                    .ni_dim = 512,
+                    .ns_dim = 512,
+                    .topk = 8,
+                });
+                enc.memoryBarrierBuffers();
+                _ = try moe_dec.encodeDownCombine(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    .x_in = self.hm,
+                    .rhs = self.rhsm,
+                    .scores = self.scm,
+                    .routed_dn = .{ .w_q = self.fx.w_dn_q, .scales = self.fx.w_dn_s, .biases = self.fx.w_dn_b },
+                    .shared = .{ .folded_q8g128 = .{ .w_q = self.fx.sd_q, .scales = self.fx.sd_s, .biases = self.fx.sd_b } },
+                    .y_out = self.ym,
+                    .num_experts = 256,
+                    .ni_dim = 512,
+                    .ns_dim = 512,
+                    .topk = 8,
+                });
             }
-        }.go;
-
-        // Warmup
-        _ = try runOld(&ctx, fix, x_m, offs, toks_m, id_toks_m, rws_m, w1_flat, s1_flat, b1_flat, w2_flat, s2_flat, b2_flat, y1_m, mid_m, y2_acc_m, y2_hi_m, y2_acc_u32, y2_hi_u32, y2_ovf, y2_rovf, y2_bf16_m, sh_g_m, sh_u_m, sh_act_m, sh_dn_m, sg_m, sg_1d_m, sg_sig_m, sg_sig_2d, sh_gated_m, y_old_m, splitk_sc, sigtab_t, max_tiles, 2);
-        _ = try runNew(&ctx, fix, x_m, rhs_m, sc_m, h_m, y_new_m, 2);
-
-        var old_samples: [N_ROUNDS * 2]f64 = undefined;
-        var new_samples: [N_ROUNDS * 2]f64 = undefined;
-        for (0..N_ROUNDS) |rd| {
-            // Paired A B B A
-            old_samples[rd * 2 + 0] = try runOld(&ctx, fix, x_m, offs, toks_m, id_toks_m, rws_m, w1_flat, s1_flat, b1_flat, w2_flat, s2_flat, b2_flat, y1_m, mid_m, y2_acc_m, y2_hi_m, y2_acc_u32, y2_hi_u32, y2_ovf, y2_rovf, y2_bf16_m, sh_g_m, sh_u_m, sh_act_m, sh_dn_m, sg_m, sg_1d_m, sg_sig_m, sg_sig_2d, sh_gated_m, y_old_m, splitk_sc, sigtab_t, max_tiles, N_REPS);
-            new_samples[rd * 2 + 0] = try runNew(&ctx, fix, x_m, rhs_m, sc_m, h_m, y_new_m, N_REPS);
-            new_samples[rd * 2 + 1] = try runNew(&ctx, fix, x_m, rhs_m, sc_m, h_m, y_new_m, N_REPS);
-            old_samples[rd * 2 + 1] = try runOld(&ctx, fix, x_m, offs, toks_m, id_toks_m, rws_m, w1_flat, s1_flat, b1_flat, w2_flat, s2_flat, b2_flat, y1_m, mid_m, y2_acc_m, y2_hi_m, y2_acc_u32, y2_hi_u32, y2_ovf, y2_rovf, y2_bf16_m, sh_g_m, sh_u_m, sh_act_m, sh_dn_m, sg_m, sg_1d_m, sg_sig_m, sg_sig_2d, sh_gated_m, y_old_m, splitk_sc, sigtab_t, max_tiles, N_REPS);
-        }
-
-        const old_us = medianF64(&old_samples);
-        const new_us = medianF64(&new_samples);
-        const speedup = old_us / new_us;
-        std.debug.print("| {d:>2} | {d:>10.2} | {d:>10.2} | {d:>12.3} | {d:>12.3} | {d:>6.2}x |\n", .{
-            m, old_us, new_us, old_us * 40.0 / 1000.0, new_us * 40.0 / 1000.0, speedup,
-        });
-        // Gate: never slower at any row count from 1 to 16!
-        try std.testing.expect(new_us <= old_us);
+        };
+        const tctx: MoeDecodeTimingCtx = .{
+            .ctx = &ctx, .fx = fix, .xm = x_m, .rhsm = rhs_m, .scm = sc_m, .hm = h_m, .ym = y_new_m,
+            .of = offs, .tk = toks_m, .itk = id_toks_m, .rw = rws_m,
+            .w1f = w1_flat, .s1f = s1_flat, .b1f = b1_flat, .w2f = w2_flat, .s2f = s2_flat, .b2f = b2_flat,
+            .y1m = y1_m, .midm = mid_m, .y2a = y2_acc_m, .y2h = y2_hi_m, .y2au = y2_acc_u32, .y2hu = y2_hi_u32,
+            .y2o = y2_ovf, .y2ro = y2_rovf, .y2b = y2_bf16_m,
+            .shgm = sh_g_m, .shum = sh_u_m, .sham = sh_act_m, .shdm = sh_dn_m,
+            .sgm = sg_m, .sg1m = sg_1d_m, .sgsig = sg_sig_m, .sgsig2 = sg_sig_2d, .shgat = sh_gated_m,
+            .yom = y_old_m, .sksc = splitk_sc, .st = sigtab_t, .mt = max_tiles,
+            .q8_g128 = q8_g128, .q8_g64 = q8_g64,
+        };
+        var lbuf: [64]u8 = undefined;
+        const lbl = std.fmt.bufPrint(&lbuf, "oq4e_moe_decode_M{d}", .{m}) catch "oq4e_moe_decode";
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, lbl, &tctx, MoeDecodeTimingCtx.runOld, MoeDecodeTimingCtx.runNew, &.{}, .{});
     }
+    try gate.finish(16, "oq4e_moe_decode");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }

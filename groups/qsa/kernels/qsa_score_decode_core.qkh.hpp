@@ -278,8 +278,32 @@ struct QsaScoreDecodeCore {
                 float v2 = float(bfloat(acc2 * 0.25f));
                 float v3 = float(bfloat(acc3 * 0.25f));
 
-                const float ss = simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
-                const float inv_rms = rsqrt(ss * (1.0f / 128.0f) + eps);
+                // Exact `qs_rms_norm_bf16` H=128 vec8 grouping (matches `qsa_pool_k_prep` 0-ULP).
+                const float v0_hi = simd_shuffle_down(v0, ushort(4));
+                const float v1_hi = simd_shuffle_down(v1, ushort(4));
+                const float v2_hi = simd_shuffle_down(v2, ushort(4));
+                const float v3_hi = simd_shuffle_down(v3, ushort(4));
+                float sq0 = fma(v0_hi, v0_hi, v0 * v0);
+                float sq1 = fma(v1_hi, v1_hi, v1 * v1);
+                float sq2 = fma(v2_hi, v2_hi, v2 * v2);
+                float sq3 = fma(v3_hi, v3_hi, v3 * v3);
+                sq0 = sq0 + simd_shuffle_down(sq0, ushort(1));
+                sq1 = sq1 + simd_shuffle_down(sq1, ushort(1));
+                sq2 = sq2 + simd_shuffle_down(sq2, ushort(1));
+                sq3 = sq3 + simd_shuffle_down(sq3, ushort(1));
+                sq0 = sq0 + simd_shuffle_down(sq0, ushort(2));
+                sq1 = sq1 + simd_shuffle_down(sq1, ushort(2));
+                sq2 = sq2 + simd_shuffle_down(sq2, ushort(2));
+                sq3 = sq3 + simd_shuffle_down(sq3, ushort(2));
+                const ushort src_l = ushort((lane & 3u) << 3);
+                const float g0 = simd_shuffle(sq0, src_l);
+                const float g1 = simd_shuffle(sq1, src_l);
+                const float g2 = simd_shuffle(sq2, src_l);
+                const float g3 = simd_shuffle(sq3, src_l);
+                const uint quad = lane >> 2;
+                const float lane_ss = (quad == 0u) ? g0 : ((quad == 1u) ? g1 : ((quad == 2u) ? g2 : ((quad == 3u) ? g3 : 0.0f)));
+                const float ss = simd_sum(lane_ss);
+                const float inv_rms = rsqrt(ss / 128.0f + eps);
                 v0 = float(bfloat((v0 * inv_rms) * kn0));
                 v1 = float(bfloat((v1 * inv_rms) * kn1));
                 v2 = float(bfloat((v2 * inv_rms) * kn2));
@@ -288,26 +312,56 @@ struct QsaScoreDecodeCore {
                 if (rope_dims == 64u) {
                     if (!rope_ready) {
                         const float pos = float(abs_blk0 + int(b_idx) * RATIO);
-                        const float inv_freq = pow(rope_theta, -float(2u * lane) / 64.0f);
+                        // Match `qsa_pool_k_prep` (quicksilver RoPE BF16) bit-for-bit:
+                        // `exp2(-(lane / 32.0f) * log2(theta))` + `metal::fast::cos`/`sin` + BF16 store rounding.
+                        const float d_f = float(lane) / 32.0f;
+                        const float inv_freq = metal::exp2(-d_f * metal::precise::log2(rope_theta));
                         const float ang = pos * inv_freq;
-                        cs_cached = cos(ang);
-                        sn_cached = sin(ang);
+                        cs_cached = metal::fast::cos(ang);
+                        sn_cached = metal::fast::sin(ang);
                         rope_ready = true;
                     }
                     const float r0 = v0 * cs_cached - v1 * sn_cached;
                     const float r1 = v0 * sn_cached + v1 * cs_cached;
-                    v0 = r0;
-                    v1 = r1;
+                    v0 = float(bfloat(r0));
+                    v1 = float(bfloat(r1));
                 }
 
+                // Repack `k[0..127]` into the exact 16-lane x 8-contiguous layout used by the
+                // history path (`lk = lane & 15`, `pk0..pk7 = k[8*lk .. 8*lk+7]`) so even/odd FMA
+                // + xor-butterfly reduction matches `QsaScoreDecode` 0-ULP bit-for-bit.
+                const uint lk = lane & 15u;
+                const uint blk32 = lk >> 2;
+                auto get_pk = [&](uint j) __attribute__((always_inline)) -> float {
+                    const ushort sl = ushort(((lk & 3u) << 3) + j);
+                    const float s0_v = simd_shuffle(v0, sl);
+                    const float s1_v = simd_shuffle(v1, sl);
+                    const float s2_v = simd_shuffle(v2, sl);
+                    const float s3_v = simd_shuffle(v3, sl);
+                    return (blk32 == 0u) ? s0_v : ((blk32 == 1u) ? s1_v : ((blk32 == 2u) ? s2_v : s3_v));
+                };
+                const float pk0 = get_pk(0u);
+                const float pk1 = get_pk(1u);
+                const float pk2 = get_pk(2u);
+                const float pk3 = get_pk(3u);
+                const float pk4 = get_pk(4u);
+                const float pk5 = get_pk(5u);
+                const float pk6 = get_pk(6u);
+                const float pk7 = get_pk(7u);
+
                 float total = 0.0f;
-                const device bfloat* q_h0 = q_buf + size_t(r) * 128u + lane;
+                const device bfloat* q_h0 = q_buf + size_t(r) * 128u + size_t(lk) * 8u;
                 auto accum_head = [&](const device bfloat* qp) __attribute__((always_inline)) {
-                    const float q0 = float(qp[0]);
-                    const float q1 = float(qp[32u]);
-                    const float q2 = float(qp[64u]);
-                    const float q3 = float(qp[96u]);
-                    const float dh = simd_sum(fma(q0, v0, fma(q1, v1, fma(q2, v2, q3 * v3))));
+                    float d0 = float(qp[0]) * pk0;
+                    float d1 = float(qp[1]) * pk1;
+                    d0 = fma(float(qp[2]), pk2, d0); d1 = fma(float(qp[3]), pk3, d1);
+                    d0 = fma(float(qp[4]), pk4, d0); d1 = fma(float(qp[5]), pk5, d1);
+                    d0 = fma(float(qp[6]), pk6, d0); d1 = fma(float(qp[7]), pk7, d1);
+                    float dh = d0 + d1;
+                    dh += simd_shuffle_xor(dh, ushort(1));
+                    dh += simd_shuffle_xor(dh, ushort(2));
+                    dh += simd_shuffle_xor(dh, ushort(4));
+                    dh += simd_shuffle_xor(dh, ushort(8));
                     total += max(0.0f, dh);
                 };
                 accum_head(q_h0);

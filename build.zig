@@ -492,6 +492,33 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite and GDN L16 gate steps") orelse false;
+    const microbench_dir = b.option([]const u8, "microbench", "Path to external microbench core directory containing SHA-256 pinned core.zig, gputime.zig, pipeinfo_core.zig (required for GPU speed gates)");
+    const mb_core_mod: *std.Build.Module = if (microbench_dir) |mb_dir| blk: {
+        if (microbenchPinRefusal(b, mb_dir)) |why| {
+            std.process.fatal("{s}", .{why});
+        }
+        const mod = b.createModule(.{
+            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ mb_dir, "core.zig" }) },
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        if (target.result.os.tag == .macos) {
+            for ([_][]const u8{ "CoreFoundation", "Metal", "Foundation" }) |fw| mod.linkFramework(fw, .{});
+        }
+        break :blk mod;
+    } else blk: {
+        const mb_wf = b.addWriteFiles();
+        const mb_stub = mb_wf.add("microbench_core_stub.zig",
+            \\pub const available = false;
+            \\
+        );
+        break :blk b.createModule(.{
+            .root_source_file = mb_stub,
+            .target = target,
+            .optimize = optimize,
+        });
+    };
     const v1_kit_dir = b.option([]const u8, "v1-kit", "Optional local path to the pinned mlx_serve_kit directory for offline GDN L16 decode_replay gating (SHA-256 verified against kit digests.txt)");
     const v1_dflash2_path_opt = b.option([]const u8, "v1-dflash2", "Path to verbatim served v1 dflash2.zig for PR #15 DFlash2 GPU parity/gate (SHA-256 verified)");
     const v1_draft_overlap_path_opt = b.option([]const u8, "v1-draft-overlap", "Path to verbatim served v1 draft_overlap.zig for PR #15 overlap_verdict GPU parity/gate (SHA-256 verified)");
@@ -620,14 +647,17 @@ pub fn build(b: *std.Build) void {
         .root_source_file = v1_kit_digests_path,
     });
 
-    // Shared GPU gate harness host unit tests (mutant runner, guarded sentinels, branch tracker, speed gate).
+    // Shared GPU gate harness host unit tests (mutant runner, guarded sentinels, branch tracker, standard speed gate interface).
     const gate_harness_test = addStrictTest(b, .{
         .name = "turbonax-gate-harness-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_gate_harness.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "microbench_core", .module = mb_core_mod },
+            },
         }),
         .filters = &.{"host:"},
     });
@@ -753,11 +783,26 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
         },
     });
+    const hc_affine_q8g64_parity_test = addStrictTest(b, .{
+        .name = "turbonax-hc-affine-q8g64-parity",
+        .root_module = hc_affine_q8g64_gate_mod,
+        .filters = &.{"gpu-hc-affine-q8g64-parity:"},
+    });
     const hc_affine_q8g64_gate_test = addStrictTest(b, .{
         .name = "turbonax-hc-affine-q8g64-gate",
         .root_module = hc_affine_q8g64_gate_mod,
+        .filters = &.{"gpu-hc-affine-q8g64-speed:"},
     });
-    const gpu_hc_affine_q8g64_gate_step = b.step("gpu-hc-affine-q8g64-gate", "Run affine Q8-G64 2-launch HC Stock MLX 0.33.0 0-ULP parity + M-sweep A/B/B/A GPU gate");
+    const gpu_hc_affine_q8g64_compile_step = b.step("gpu-hc-affine-q8g64-compile", "Compile affine Q8-G64 2-launch HC parity and speed gates");
+    gpu_hc_affine_q8g64_compile_step.dependOn(&hc_affine_q8g64_parity_test.step);
+    gpu_hc_affine_q8g64_compile_step.dependOn(&hc_affine_q8g64_gate_test.step);
+
+    const gpu_hc_affine_q8g64_parity_step = b.step("gpu-hc-affine-q8g64-parity", "Run affine Q8-G64 2-launch HC Stock MLX 0.33.0 0-ULP parity (no timing)");
+    const run_hc_affine_q8g64_parity = b.addRunArtifact(hc_affine_q8g64_parity_test);
+    run_hc_affine_q8g64_parity.has_side_effects = true;
+    gpu_hc_affine_q8g64_parity_step.dependOn(&run_hc_affine_q8g64_parity.step);
+
+    const gpu_hc_affine_q8g64_gate_step = b.step("gpu-hc-affine-q8g64-gate", "Run affine Q8-G64 2-launch HC standard speed gate");
     const run_hc_affine_q8g64_gate = b.addRunArtifact(hc_affine_q8g64_gate_test);
     run_hc_affine_q8g64_gate.has_side_effects = true;
     gpu_hc_affine_q8g64_gate_step.dependOn(&run_hc_affine_q8g64_gate.step);
@@ -772,11 +817,26 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
         },
     });
+    const hc_affine_prefill_parity_test = addStrictTest(b, .{
+        .name = "turbonax-hc-affine-prefill-parity",
+        .root_module = hc_affine_prefill_gate_mod,
+        .filters = &.{"gpu-hc-affine-prefill-parity:"},
+    });
     const hc_affine_prefill_gate_test = addStrictTest(b, .{
         .name = "turbonax-hc-affine-prefill-gate",
         .root_module = hc_affine_prefill_gate_mod,
+        .filters = &.{"gpu-hc-affine-prefill-speed:"},
     });
-    const gpu_hc_affine_prefill_gate_step = b.step("gpu-hc-affine-prefill-gate", "Run affine Q8-G64 prefill HC 0-ULP parity, live shader mutants, and shared-harness A/B/B/A GPU gate");
+    const gpu_hc_affine_prefill_compile_step = b.step("gpu-hc-affine-prefill-compile", "Compile affine Q8-G64 prefill HC parity and speed gates");
+    gpu_hc_affine_prefill_compile_step.dependOn(&hc_affine_prefill_parity_test.step);
+    gpu_hc_affine_prefill_compile_step.dependOn(&hc_affine_prefill_gate_test.step);
+
+    const gpu_hc_affine_prefill_parity_step = b.step("gpu-hc-affine-prefill-parity", "Run affine Q8-G64 prefill HC 0-ULP parity and live shader mutants (no timing)");
+    const run_hc_affine_prefill_parity = b.addRunArtifact(hc_affine_prefill_parity_test);
+    run_hc_affine_prefill_parity.has_side_effects = true;
+    gpu_hc_affine_prefill_parity_step.dependOn(&run_hc_affine_prefill_parity.step);
+
+    const gpu_hc_affine_prefill_gate_step = b.step("gpu-hc-affine-prefill-gate", "Run affine Q8-G64 prefill HC standard speed gate");
     const run_hc_affine_prefill_gate = b.addRunArtifact(hc_affine_prefill_gate_test);
     run_hc_affine_prefill_gate.has_side_effects = true;
     gpu_hc_affine_prefill_gate_step.dependOn(&run_hc_affine_prefill_gate.step);
@@ -791,11 +851,26 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
         },
     });
+    const nax_bf16_moe_prefill_parity_test = addStrictTest(b, .{
+        .name = "turbonax-nax-bf16-moe-prefill-parity",
+        .root_module = nax_bf16_moe_prefill_gate_mod,
+        .filters = &.{"gpu-nax-bf16-moe-prefill-parity:"},
+    });
     const nax_bf16_moe_prefill_gate_test = addStrictTest(b, .{
         .name = "turbonax-nax-bf16-moe-prefill-gate",
         .root_module = nax_bf16_moe_prefill_gate_mod,
+        .filters = &.{"gpu-nax-bf16-moe-prefill-speed:"},
     });
-    const gpu_nax_bf16_moe_prefill_gate_step = b.step("gpu-nax-bf16-moe-prefill-gate", "Run compact active-tile Q4-G64 MoE prefill parity, determinism, mutants, and shared-harness A/B/B/A GPU gate");
+    const gpu_nax_bf16_moe_prefill_compile_step = b.step("gpu-nax-bf16-moe-prefill-compile", "Compile compact active-tile Q4-G64 MoE prefill parity and speed gates");
+    gpu_nax_bf16_moe_prefill_compile_step.dependOn(&nax_bf16_moe_prefill_parity_test.step);
+    gpu_nax_bf16_moe_prefill_compile_step.dependOn(&nax_bf16_moe_prefill_gate_test.step);
+
+    const gpu_nax_bf16_moe_prefill_parity_step = b.step("gpu-nax-bf16-moe-prefill-parity", "Run compact active-tile Q4-G64 MoE prefill parity, determinism, and mutants (no timing)");
+    const run_nax_bf16_moe_prefill_parity = b.addRunArtifact(nax_bf16_moe_prefill_parity_test);
+    run_nax_bf16_moe_prefill_parity.has_side_effects = true;
+    gpu_nax_bf16_moe_prefill_parity_step.dependOn(&run_nax_bf16_moe_prefill_parity.step);
+
+    const gpu_nax_bf16_moe_prefill_gate_step = b.step("gpu-nax-bf16-moe-prefill-gate", "Run compact active-tile Q4-G64 MoE prefill standard speed gate");
     const run_nax_bf16_moe_prefill_gate = b.addRunArtifact(nax_bf16_moe_prefill_gate_test);
     run_nax_bf16_moe_prefill_gate.has_side_effects = true;
     gpu_nax_bf16_moe_prefill_gate_step.dependOn(&run_nax_bf16_moe_prefill_gate.step);
@@ -1085,6 +1160,31 @@ pub fn build(b: *std.Build) void {
     run_pr14_gpu.has_side_effects = true;
     gpu_pr14_gate_step.dependOn(&run_pr14_gpu.step);
 
+    // Issue #38 speculative-verify vs sequential M=1 0-ULP GPU parity gate
+    const issue38_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_issue38_draft_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_quant", .module = quant_mod },
+        },
+    });
+    const issue38_parity_test = addStrictTest(b, .{
+        .name = "turbonax-issue38-draft-parity",
+        .root_module = issue38_gate_mod,
+        .filters = &.{"gpu-issue38-parity:"},
+    });
+    const gpu_issue38_compile_step = b.step("gpu-issue38-compile", "Compile Issue #38 speculative-verify vs sequential M=1 0-ULP GPU parity gate without running it");
+    gpu_issue38_compile_step.dependOn(&b.addInstallArtifact(issue38_parity_test, .{}).step);
+    const gpu_issue38_parity_step = b.step("gpu-issue38-parity", "Run Issue #38 speculative-verify vs sequential M=1 0-ULP GPU parity gate");
+    const run_issue38_parity = b.addRunArtifact(issue38_parity_test);
+    run_issue38_parity.has_side_effects = true;
+    gpu_issue38_parity_step.dependOn(&run_issue38_parity.step);
+
     // PR #15 DFlash2 + M=4..8 MoE + GDN linear/tree verify + Q2 LM-head GPU gate
     const v1_dflash2_wf = b.addWriteFiles();
     const v1_dflash2_lazy: std.Build.LazyPath = if (v1_dflash2_path_opt) |p|
@@ -1302,24 +1402,13 @@ pub fn build(b: *std.Build) void {
         .root_module = moe_inline_crossover_gate_mod,
         .filters = &.{"gpu-moe-inline-crossover-parity:"},
     });
-    const moe_inline_crossover_abba_test = addStrictTest(b, .{
-        .name = "turbonax-moe-inline-crossover-gate",
-        .root_module = moe_inline_crossover_gate_mod,
-        .filters = &.{"gpu-moe-inline-crossover-gate:"},
-    });
-    const gpu_moe_inline_crossover_compile_step = b.step("gpu-moe-inline-crossover-compile", "Compile inline 4-bit S1 (dual-wb) & S2 (bm64) parity and crossover gate");
+    const gpu_moe_inline_crossover_compile_step = b.step("gpu-moe-inline-crossover-compile", "Compile inline 4-bit S1 (dual-wb) & S2 (bm64) parity test");
     gpu_moe_inline_crossover_compile_step.dependOn(&moe_inline_crossover_parity_test.step);
-    gpu_moe_inline_crossover_compile_step.dependOn(&moe_inline_crossover_abba_test.step);
 
     const gpu_moe_inline_crossover_parity_step = b.step("gpu-moe-inline-crossover-parity", "Run inline 4-bit S1 (dual-wb) & S2 (bm64) 0-ULP parity + boundaries + 3 S1 mutants (no timing)");
     const run_moe_inline_crossover_parity = b.addRunArtifact(moe_inline_crossover_parity_test);
     run_moe_inline_crossover_parity.has_side_effects = true;
     gpu_moe_inline_crossover_parity_step.dependOn(&run_moe_inline_crossover_parity.step);
-
-    const gpu_moe_inline_crossover_gate_step = b.step("gpu-moe-inline-crossover-gate", "Run inline 4-bit S1 (dual-wb) & S2 (bm64) M5 Ultra crossover sweep (3402..8192 + captured 40L routing)");
-    const run_moe_inline_crossover_gpu = b.addRunArtifact(moe_inline_crossover_abba_test);
-    run_moe_inline_crossover_gpu.has_side_effects = true;
-    gpu_moe_inline_crossover_gate_step.dependOn(&run_moe_inline_crossover_gpu.step);
 
     const no_float_atomics_test = addStrictTest(b, .{
         .name = "turbonax-no-float-atomics-test",
@@ -1400,7 +1489,7 @@ pub fn build(b: *std.Build) void {
     run_bf16_moe_det_parity.has_side_effects = true;
     gpu_bf16_moe_det_parity_step.dependOn(&run_bf16_moe_det_parity.step);
 
-    const gpu_bf16_moe_det_gate_step = b.step("gpu-bf16-moe-det-gate", "Run deterministic BF16/Q4_G64 MoE scatter 20x repeatability + positive control + speed report");
+    const gpu_bf16_moe_det_gate_step = b.step("gpu-bf16-moe-det-gate", "Run deterministic BF16/Q4_G64 MoE scatter 20x repeatability + positive control");
     const run_bf16_moe_det_gate = b.addRunArtifact(bf16_moe_det_gate_test);
     run_bf16_moe_det_gate.has_side_effects = true;
     gpu_bf16_moe_det_gate_step.dependOn(&run_bf16_moe_det_gate.step);
@@ -1436,7 +1525,7 @@ pub fn build(b: *std.Build) void {
     run_oq4e_moe_decode_parity.has_side_effects = true;
     gpu_oq4e_moe_decode_parity_step.dependOn(&run_oq4e_moe_decode_parity.step);
 
-    const gpu_oq4e_moe_decode_speed_step = b.step("gpu-oq4e-moe-decode-speed", "Run MLX-exact two-launch oQ4e MoE decode paired A/B/B/A M=1..16 speed sweep (boxtest M5 Ultra)");
+    const gpu_oq4e_moe_decode_speed_step = b.step("gpu-oq4e-moe-decode-speed", "Run MLX-exact two-launch oQ4e MoE decode standard speed gate (M=1..16)");
     const run_oq4e_moe_decode_speed = b.addRunArtifact(oq4e_moe_decode_speed_test);
     run_oq4e_moe_decode_speed.has_side_effects = true;
     gpu_oq4e_moe_decode_speed_step.dependOn(&run_oq4e_moe_decode_speed.step);
@@ -1563,6 +1652,29 @@ pub fn build(b: *std.Build) void {
     run_qsa_decode_tree_parity.has_side_effects = true;
     gpu_qsa_decode_tree_parity_step.dependOn(&run_qsa_decode_tree_parity.step);
 
+    // 16-Way Split Radix QSA Select 0-ULP Parity, Auto-Routing & Live Shader Mutant Gate
+    const qsa_split_select_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_split_select_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const qsa_split_select_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-split-select-parity",
+        .root_module = qsa_split_select_mod,
+        .filters = &.{"gpu-qsa-split-select-parity:"},
+    });
+    const gpu_qsa_split_select_compile_step = b.step("gpu-qsa-split-select-compile", "Compile 16-way split QSA select parity gate without touching GPU");
+    gpu_qsa_split_select_compile_step.dependOn(&b.addInstallArtifact(qsa_split_select_parity_test, .{}).step);
+
+    const gpu_qsa_split_select_parity_step = b.step("gpu-qsa-split-select-parity", "Run 16-way split QSA select 0-ULP parity vs packed + auto-routing + 3 live shader mutants");
+    const run_qsa_split_select_parity = b.addRunArtifact(qsa_split_select_parity_test);
+    run_qsa_split_select_parity.has_side_effects = true;
+    gpu_qsa_split_select_parity_step.dependOn(&run_qsa_split_select_parity.step);
+
     // oQ4e Decode GDN + Full Attention + LM Head KGDAG Reference Parity & Speed Gate
     const oq4e_gdn_attn_lm_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_oq4e_gdn_attn_lm_gate.zig"),
@@ -1617,6 +1729,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .imports = &.{
                     .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "microbench_core", .module = mb_core_mod },
                     .{ .name = "turbonax_quant", .module = quant_mod },
                     .{ .name = "turbonax_gdn", .module = gdn_mod },
                     .{ .name = "turbonax_hc", .module = hc_mod },
@@ -1681,7 +1794,7 @@ pub fn build(b: *std.Build) void {
     run_oq4e_verify_parity.has_side_effects = true;
     gpu_oq4e_verify_parity_step.dependOn(&run_oq4e_verify_parity.step);
 
-    // Package C (`groups/gemm_gather/`) GPU 0-ULP Parity, f64 Oracle, GPU Mutants, & Paired A/B/B/A Gate
+    // Package C (`groups/gemm_gather/`) GPU 0-ULP Parity, f64 Oracle, GPU Mutants, & Standard Speed Gate
     const pkg_c_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_pkg_c_gemm_gather_gate.zig"),
         .target = target,
@@ -1723,19 +1836,51 @@ pub fn build(b: *std.Build) void {
         .root_module = pkg_c_gate_mod,
         .filters = &.{"gpu-pkg-c-gate:"},
     });
-    const gpu_pkg_c_compile_step = b.step("gpu-pkg-c-compile", "Compile Package C (gemm_gather) GPU parity and paired A/B/B/A gate");
-    gpu_pkg_c_compile_step.dependOn(&pkg_c_parity_test.step);
-    gpu_pkg_c_compile_step.dependOn(&pkg_c_abba_test.step);
+    const gpu_pkg_c_compile_step = b.step("gpu-pkg-c-compile", "Compile Package C (gemm_gather) GPU parity and standard speed gate");
+    gpu_pkg_c_compile_step.dependOn(&b.addInstallArtifact(pkg_c_parity_test, .{}).step);
+    gpu_pkg_c_compile_step.dependOn(&b.addInstallArtifact(pkg_c_abba_test, .{}).step);
 
-    const gpu_pkg_c_parity_step = b.step("gpu-pkg-c-parity", "Run Package C (gemm_gather) GPU 0-ULP parity + f64 oracle + 8 GPU mutants");
+    const gpu_pkg_c_parity_step = b.step("gpu-pkg-c-parity", "Run Package C (gemm_gather) GPU 0-ULP parity + f64 oracle + 24 GPU mutants");
     const run_pkg_c_parity = b.addRunArtifact(pkg_c_parity_test);
     run_pkg_c_parity.has_side_effects = true;
     gpu_pkg_c_parity_step.dependOn(&run_pkg_c_parity.step);
 
-    const gpu_pkg_c_gate_step = b.step("gpu-pkg-c-gate", "Run Package C (gemm_gather) paired A/B/B/A speed gate vs verbatim v1");
+    const gpu_pkg_c_gate_step = b.step("gpu-pkg-c-gate", "Run Package C (gemm_gather) standard microbench speed gate vs verbatim v1");
     const run_pkg_c_abba = b.addRunArtifact(pkg_c_abba_test);
     run_pkg_c_abba.has_side_effects = true;
     gpu_pkg_c_gate_step.dependOn(&run_pkg_c_abba.step);
+
+    // Attach canonical `microbench_core` (or fail-closed stub when `-Dmicrobench` is omitted)
+    // to every GPU gate test module so all speed gates share one timer interface.
+    for ([_]*std.Build.Module{
+        pr1_gate_mod,
+        hc_affine_q8g64_gate_mod,
+        hc_affine_prefill_gate_mod,
+        nax_bf16_moe_prefill_gate_mod,
+        quant_gate_mod,
+        hint8_convert_gate_mod,
+        bf16_lmhead_gate_mod,
+        generic_gemv_parity_mod,
+        prefill_shared_attn_gate_mod,
+        pr14_gate_mod,
+        pr15_gate_mod,
+        hybrid_moe_gate_mod,
+        moe_inline_s1_gate_mod,
+        moe_inline_s2_gate_mod,
+        moe_inline_crossover_gate_mod,
+        nax_bf16_affine_gate_mod,
+        bf16_moe_det_gate_mod,
+        oq4e_moe_decode_gate_mod,
+        splitk_w8a16_gate_mod,
+        qsa_1m_gate_mod,
+        qsa_decode_batched_mod,
+        qsa_decode_tree_mod,
+        oq4e_gdn_attn_lm_mod,
+        oq4e_verify_parity_mod,
+        pkg_c_gate_mod,
+    }) |gate_mod| {
+        gate_mod.addImport("microbench_core", mb_core_mod);
+    }
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
@@ -1835,6 +1980,31 @@ fn stampField(stamp: []const u8, key: []const u8) ?[]const u8 {
     while (it.next()) |kv| {
         const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
         if (std.mem.eql(u8, kv[0..eq], key)) return kv[eq + 1 ..];
+    }
+    return null;
+}
+
+const MICROBENCH_PINNED_FILES = [_]struct { name: []const u8, sha256: [64]u8 }{
+    .{ .name = "core.zig", .sha256 = "248f3f08e2e1f92210fe1c154cc0d8e57716669bac23ec61f6b6637cd3739c1a".* },
+    .{ .name = "gputime.zig", .sha256 = "298b0a49c659761041c9e207cc6bcf299718457aad68cd6301387ab398e18d81".* },
+    .{ .name = "pipeinfo_core.zig", .sha256 = "9ce42f42d19d875032d125f7d18ccced6c8e36ca09931daf948b8064723d1e76".* },
+};
+
+fn microbenchPinRefusal(b: *std.Build, mb_dir: []const u8) ?[]const u8 {
+    const io = b.graph.io;
+    for (MICROBENCH_PINNED_FILES) |entry| {
+        const full_path = b.pathJoin(&.{ mb_dir, entry.name });
+        b.dependOnFileContents(.{ .cwd_relative = full_path });
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, full_path, b.allocator, .limited(4 * 1024 * 1024)) catch |e|
+            return b.fmt("-Dmicrobench={s}: cannot read pinned file {s}: {t}", .{ mb_dir, entry.name, e });
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        const got_hex = std.fmt.bytesToHex(digest, .lower);
+        if (!std.mem.eql(u8, &got_hex, &entry.sha256)) {
+            return b.fmt("-Dmicrobench={s}: SHA-256 mismatch for {s}: got {s}, expected {s}", .{
+                mb_dir, entry.name, &got_hex, &entry.sha256,
+            });
+        }
     }
     return null;
 }

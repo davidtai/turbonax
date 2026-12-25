@@ -85,21 +85,24 @@ struct Q2G64GemvBm3Lse0Loader { typedef Q2G64GemvTop32LoaderBase<3, false> Impl;
 struct Q2G64GemvBm3Lse1Loader { typedef Q2G64GemvTop32LoaderBase<3, true> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
 
 // ── 4. Q2Top32RerankBlk loaders / stores ──
-template <bool kNeedLseVal, int kRerankKVal>
+template <bool kNeedLseVal, int kRerankKVal, bool kIsBf16Val = false>
 struct Q2Top32RerankBlkLoaderBase {
     static_assert(kRerankKVal == 16 || kRerankKVal == 32, "RERANK_K must be 16 or 32");
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool kNeedLse = kNeedLseVal;
     QS_STATIC_CONSTEXPR int kRerankK = kRerankKVal;
+    QS_STATIC_CONSTEXPR bool kIsBf16 = kIsBf16Val;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) {
         return ctx.qs__op_x_rot[(size_t)ctx.row_idx * 2048u + (size_t)ctx.col_idx];
     }
 };
 
-struct Q2Top32RerankBlkLseLoader { typedef Q2Top32RerankBlkLoaderBase<true, 32> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
-struct Q2Top32RerankBlkNoLseK16Loader { typedef Q2Top32RerankBlkLoaderBase<false, 16> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Q2Top32RerankBlkLseLoader { typedef Q2Top32RerankBlkLoaderBase<true, 32, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Q2Top32RerankBlkNoLseK16Loader { typedef Q2Top32RerankBlkLoaderBase<false, 16, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Q2Top32RerankBlkLseBf16Loader { typedef Q2Top32RerankBlkLoaderBase<true, 32, true> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return ctx.qs__op_x_rot[(size_t)ctx.row_idx * 2048u + (size_t)ctx.col_idx]; } };
+struct Q2Top32RerankBlkNoLseK16Bf16Loader { typedef Q2Top32RerankBlkLoaderBase<false, 16, true> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return ctx.qs__op_x_rot[(size_t)ctx.row_idx * 2048u + (size_t)ctx.col_idx]; } };
 
 struct Q2Top32RerankStore {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
@@ -780,6 +783,7 @@ struct Q2Top32RerankBlkCore {
         using namespace metal;
         constexpr bool NEED_LSE = Binding::in_t::Impl::kNeedLse;
         constexpr uint TOPK32 = uint(Binding::in_t::Impl::kRerankK); // 32 or 16
+        constexpr bool IS_BF16 = Binding::in_t::Impl::kIsBf16;
         constexpr uint TG_SIZE = 256u;
         constexpr uint SIMD_SIZE = 32u;
         constexpr uint NSIMD = TG_SIZE / SIMD_SIZE; // 8
@@ -991,7 +995,6 @@ struct Q2Top32RerankBlkCore {
         const int nb = K / 256;
         const int row_in_sg = int(lane) / LPR;
         const int lk = int(lane) & (LPR - 1);
-        const device half* x_rot = reinterpret_cast<const device half*>(b.qs__op_x_rot);
 
         constexpr int N_PASSES = int(TOPK32 / 16u);
         for (int pass = 0; pass < N_PASSES; ++pass) {
@@ -1011,10 +1014,20 @@ struct Q2Top32RerankBlkCore {
                     const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
                     const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
                     const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
-                    const device half4* xp = reinterpret_cast<const device half4*>(
-                        x_rot + size_t(m) * size_t(K) + size_t(k));
-                    const float d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1)
-                                  + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+                    float d;
+                    if constexpr (IS_BF16) {
+                        const device bfloat* x_rot_bf = reinterpret_cast<const device bfloat*>(b.qs__op_x_rot);
+                        const device metal::vec<bfloat, 4>* xp = reinterpret_cast<const device metal::vec<bfloat, 4>*>(
+                            x_rot_bf + size_t(m) * size_t(K) + size_t(k));
+                        d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1)
+                          + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+                    } else {
+                        const device half* x_rot = reinterpret_cast<const device half*>(b.qs__op_x_rot);
+                        const device half4* xp = reinterpret_cast<const device half4*>(
+                            x_rot + size_t(m) * size_t(K) + size_t(k));
+                        d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1)
+                          + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+                    }
                     const float ws_cur = float(b.qs__op_ws[size_t(blk) * size_t(N_TOT) + size_t(cand_id)]);
                     acc = fma(d, ws_cur, acc);
                 }

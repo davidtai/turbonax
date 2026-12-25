@@ -140,6 +140,7 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "groups/qsa/kernels/qsa_qk_norm_rope_256_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/qsa/kernels/qsa_select_packed_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/qsa/kernels/qsa_select_split_core.qkh.hpp", .class = .original_matches_order },
 };
 
 fn lookupMlxClass(rel_path: []const u8) ?MlxClassification {

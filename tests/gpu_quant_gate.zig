@@ -21,8 +21,7 @@
 //!   3. Independent `f64`/`w8a8_block_f64` oracle parity across all 5 cores.
 //!   4. Compiled core-math GPU mutant suite via `harness.runGpuMutantSuite` (dual-sentinel
 //!      unmutated controls + distinct `MutantSiteClass` core-math mutations across all 5 cores).
-//!   5. Count-weighted paired `A/B/B/A` speed gate via `harness.SpeedGateTracker` (with >=50 ms
-//!      GPU warmup before first timed sample; hard fail on any row < 0.95x or incomplete count).
+//!   5. Per-shape paired speed gate via `harness.SpeedGate` (`microbench_core`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -240,8 +239,8 @@ fn runV1VsV2Once(
     k: u32,
     seed: u64,
     zero_first_row: bool,
-    run_timing: bool,
-) !struct { v1_us: f64, v2_us: f64 } {
+    gate: ?*harness.SpeedGate,
+) !void {
     try arena.reset();
     const m_i: i32 = @intCast(m);
     const k_i: i32 = @intCast(k);
@@ -325,61 +324,60 @@ fn runV1VsV2Once(
         for (q_sl[0..k]) |qv| try std.testing.expectEqual(@as(i8, 0), qv);
     }
 
-    if (!run_timing) return .{ .v1_us = 0.0, .v2_us = 0.0 };
-
-    // Warmup both arms for at least 60 ms wall-clock (>= 50 ms governor settle per #1389)
-    // and at least ABBA_WARMUP + 2 dispatches before the first timed sample.
-    const monoNs = struct {
-        fn now() i128 {
-            var ts: std.c.timespec = undefined;
-            _ = std.c.clock_gettime(.MONOTONIC, &ts);
-            return @as(i128, ts.sec) * 1_000_000_000 + @as(i128, ts.nsec);
-        }
-    }.now;
-    const warm_start_ns = monoNs();
-    var warm_iters: usize = 0;
-    while (warm_iters < harness.ABBA_WARMUP + 2 or (monoNs() - warm_start_ns) < 60 * 1_000_000) : (warm_iters += 1) {
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, launch.grid, launch.tg, null);
-        try encodeV2QuantRot(ctx, &enc, sp.kind, x, g2_0.view, if (g2_1) |s2| s2.view else null);
-        enc.end();
-        _ = try cb.commitAndWait();
-    }
-
-    var v1_samples: [harness.ABBA_CALLS_PER_ARM]f64 = undefined;
-    var v2_samples: [harness.ABBA_CALLS_PER_ARM]f64 = undefined;
-    var n1: usize = 0;
-    var n2: usize = 0;
-
-    for (0..harness.ABBA_ROUNDS) |_| {
-        // A, B, B, A
-        const order = [_]bool{ false, true, true, false };
-        for (order) |is_v2| {
-            for (0..harness.ABBA_ITERS_PER_ROUND) |_| {
-                var cb = try ctx.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                if (is_v2) {
-                    try encodeV2QuantRot(ctx, &enc, sp.kind, x, g2_0.view, if (g2_1) |s2| s2.view else null);
-                } else {
-                    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, launch.grid, launch.tg, null);
-                }
-                enc.end();
-                const us = (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                if (is_v2) {
-                    v2_samples[n2] = us;
-                    n2 += 1;
-                } else {
-                    v1_samples[n1] = us;
-                    n1 += 1;
-                }
-            }
-        }
-    }
-    return .{
-        .v1_us = harness.medianUs(v1_samples[0..n1]),
-        .v2_us = harness.medianUs(v2_samples[0..n2]),
+    const g = gate orelse return;
+    var shared_outs_buf: [2]qs.Tensor = undefined;
+    const shared_outs: []const qs.Tensor = if (g2_1) |s2| blk: {
+        shared_outs_buf = .{ g2_0.view, s2.view };
+        break :blk shared_outs_buf[0..2];
+    } else blk: {
+        shared_outs_buf[0] = g2_0.view;
+        break :blk shared_outs_buf[0..1];
     };
+    const Ctx = struct {
+        ctx: *qs.Context,
+        v1: *const V1Compiled,
+        v1_ins: []const qs.Tensor,
+        shared_outs: []const qs.Tensor,
+        grid: [3]u32,
+        tg: [3]u32,
+        kind: table.QuantRotKind,
+        x: qs.Tensor,
+        out0: qs.Tensor,
+        out1: ?qs.Tensor,
+    };
+    var rc: Ctx = .{
+        .ctx = ctx,
+        .v1 = &v1,
+        .v1_ins = v1_ins,
+        .shared_outs = shared_outs,
+        .grid = launch.grid,
+        .tg = launch.tg,
+        .kind = sp.kind,
+        .x = x,
+        .out0 = g2_0.view,
+        .out1 = if (g2_1) |s2| s2.view else null,
+    };
+    const encOld = struct {
+        fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(s.ctx.dev, &s.ctx.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, s.v1_ins, s.shared_outs, s.grid, s.tg, null);
+        }
+    }.f;
+    const encNew = struct {
+        fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+            try encodeV2QuantRot(s.ctx, enc, s.kind, s.x, s.out0, s.out1);
+        }
+    }.f;
+    var label_buf: [128]u8 = undefined;
+    const label = std.fmt.bufPrint(&label_buf, "{s} M={d} K={d}", .{ base_name, m, k }) catch base_name;
+    var parity_buf: [2]harness.ParityBuffer = undefined;
+    const parity: []const harness.ParityBuffer = if (g2_1) |s2| blk: {
+        parity_buf = .{ harness.parityBuffer("q", g2_0.view), harness.parityBuffer("s", s2.view) };
+        break :blk parity_buf[0..2];
+    } else blk: {
+        parity_buf[0] = harness.parityBuffer("x_rot", g2_0.view);
+        break :blk parity_buf[0..1];
+    };
+    _ = try harness.runStandardSpeedRow(allocator, g, ctx, label, &rc, encOld, encNew, parity, .{});
 }
 
 fn runF64Oracles(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena) !void {
@@ -529,7 +527,7 @@ fn runEdgeAndDomainTests(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
         .{ .label = "[QUANT-EDGE 6/6] QuantMoeRot256Fast2 RPS=8 tail M=65 K=512 + zero-row FLOOR_S", .base = "hint8_moe_rot_quant256_fast2", .sp = .{ .kind = .quant_moe_rot256_fast2, .out_dtype = "int8", .k_tpl = moe_k, .v1_source = "src/w8a8/hint8_moe_fused.metal", .v1_defines = "#define FUSED_MOE_MODE 26\n#define RQ_FAST 2\n", .v1_needs_sign_lut = true }, .m = 65, .k = moe_k, .zero_r0 = true },
     };
     for (cases, 0..) |ec, ci| {
-        _ = try runV1VsV2Once(allocator, ctx, arena, ec.base, null, ec.sp, ec.m, ec.k, 0xED6E00 + ci, ec.zero_r0, false);
+        try runV1VsV2Once(allocator, ctx, arena, ec.base, null, ec.sp, ec.m, ec.k, 0xED6E00 + ci, ec.zero_r0, null);
         std.debug.print("{s} 0-ULP PASS\n", .{ec.label});
     }
 }
@@ -856,6 +854,10 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
 }
 
 pub fn runQuantPerRowVerification(run_timing: bool) !void {
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = !run_timing;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = qs.Context.init(allocator) catch |err| {
         std.debug.print("SKIP: Metal Context init failed: {s}\n", .{@errorName(err)});
@@ -869,7 +871,7 @@ pub fn runQuantPerRowVerification(run_timing: bool) !void {
 
     var covered_rows: usize = 0;
     var total_shapes: usize = 0;
-    var tracker: harness.SpeedGateTracker = .{};
+    var gate: harness.SpeedGate = .{};
 
     for (table.ROWS) |row| {
         if (row.family != .quant_rot) continue;
@@ -877,9 +879,6 @@ pub fn runQuantPerRowVerification(run_timing: bool) !void {
         const v2_id = row.v2_graph orelse return error.MissingV2Graph;
         covered_rows += 1;
 
-        var row_w_v1: f64 = 0.0;
-        var row_w_v2: f64 = 0.0;
-        var row_calls: f64 = 0.0;
         for (row.shapes, 0..) |sh, si| {
             const m = sh.n_dim;
             const k = sh.k_dim;
@@ -891,7 +890,7 @@ pub fn runQuantPerRowVerification(run_timing: bool) !void {
                 .quant_moe_rot256_fast2 => quant.quant_b256.MOE_FAST2_DOMAIN.accepts(m, k),
             };
             try std.testing.expect(in_domain);
-            const t = try runV1VsV2Once(
+            try runV1VsV2Once(
                 allocator,
                 &ctx,
                 &arena,
@@ -902,21 +901,11 @@ pub fn runQuantPerRowVerification(run_timing: bool) !void {
                 k,
                 @as(u64, row.record_line) * 1009 + si,
                 false,
-                run_timing,
+                if (run_timing) &gate else null,
             );
             total_shapes += 1;
-            if (run_timing) {
-                const w: f64 = @floatFromInt(sh.count);
-                row_w_v1 += t.v1_us * w;
-                row_w_v2 += t.v2_us * w;
-                row_calls += w;
-            }
         }
-        if (run_timing) {
-            const avg_v1 = row_w_v1 / row_calls;
-            const avg_v2 = row_w_v2 / row_calls;
-            _ = tracker.recordRow(row.record_line, row.base_name, v2_id, avg_v1, avg_v2, row_calls);
-        } else {
+        if (!run_timing) {
             std.debug.print("[QUANT-PARITY] L{d:<3} shapes={d:<2} {s:<28} 0-ULP PASS\n", .{ row.record_line, row.shapes.len, v2_id });
         }
     }
@@ -927,7 +916,9 @@ pub fn runQuantPerRowVerification(run_timing: bool) !void {
     try runGpuMutants(allocator, &ctx, &arena);
 
     if (run_timing) {
-        try tracker.finish(8, "turbonax_quant");
+        try gate.finish(total_shapes, "turbonax_quant");
+        try harness.doneSpeedGate();
+        speed_done = true;
     }
     std.debug.print("[QUANT-SUMMARY] covered_rows={d}/8 shapes={d} edges=6/6 oracle=5/5 mutants=5/5 PASS\n", .{ covered_rows, total_shapes });
 }

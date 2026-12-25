@@ -14,7 +14,7 @@ For documentation, put family behavior and examples in the family guide, file ma
 
 1. During iteration, run the smallest relevant check. For an exact path, compare against the named oracle and repeat the candidate. Matching repeated runs alone cannot establish reference parity.
 2. At the code commit gate or before benchmarking, run the full applicable suite. `zig build test` covers the MLX-free tests. For GPU coverage, a consumer links MLX and Metal using [the GPU test instructions](README.md#tests). Report skipped tests separately.
-3. Benchmark only after targeted and full checks pass. Hold the machine, model, inputs, concurrency and runtime settings fixed. Alternate control and candidate order. Record revisions, raw samples and output checks. For concurrent serving, include elapsed time from first submission through last completion and report steady decode separately.
+3. Benchmark only after targeted and full checks pass. Use the standard external benchmark harness (`-Dmicrobench=<dir>` for per-kernel speed gates, standard A/B harness for end-to-end serving) rather than hand-written timing loops or clocks inside this repository.
 
 ## Submit for review
 

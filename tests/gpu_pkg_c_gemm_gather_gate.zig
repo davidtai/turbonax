@@ -23,7 +23,7 @@
 //!        weighted SwiGLU, `gx={0, 16, 32}` including `max_tiles > gx` wraparound —
 //!        0-ULP vs v1 `gather_qmm_nax_staged.metal` (and v1 `mapped` for weighted) + f64 oracle.
 //!   5. 24 compiled GPU mutants across all 4 sub-families + TileScan/SegDb/Staged/Scatter + NVFP4 e4m3 subnormal mutant.
-//!   6. 12-row paired `A/B/B/A` speed gate vs verbatim v1 Metal via `harness.SpeedGateTracker`.
+//!   6. 12-row standard per-row speed gate vs verbatim v1 Metal via `harness.SpeedGate` (`-Dmicrobench=<dir>`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -3079,8 +3079,8 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 .patch = .{
                     .name = "staged_nvfp4_e4m3_subnormal_2m11",
                     .site_class = .quantization,
-                    .needle = "0x00000000u, 0x3b000000u,",
-                    .replacement = "0x00000000u, 0x3a000000u,",
+                    .needle = "return float(as_type<half>(ushort((v << 7) | (((v + 1u) >> 7) << 14) | ((b & 0x80u) << 8)))) * 256.0f;",
+                    .replacement = "const float r = float(as_type<half>(ushort((v << 7) | (((v + 1u) >> 7) << 14) | ((b & 0x80u) << 8)))) * 256.0f; return (v > 0u && v < 8u) ? (r * 0.25f) : r;",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
             },
@@ -3286,22 +3286,14 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
 }
 
 // ============================================================================
-// 6. Paired A/B/B/A Speed Gate vs Verbatim v1 Metal (for M5 Ultra Box Run)
+// 6. Standard Microbench Speed Gate vs Verbatim v1 Metal (`-Dmicrobench=<dir>`)
 // ============================================================================
 
-fn runPairedAbba(ctx: *qs.Context, comptime Runner: type, r: Runner) !struct { v1_us: f64, v2_us: f64 } {
-    for (0..3) |_| {
-        _ = try r.timeV1(ctx);
-        _ = try r.timeV2(ctx);
-    }
-    const a1 = try r.timeV1(ctx);
-    const b1 = try r.timeV2(ctx);
-    const b2 = try r.timeV2(ctx);
-    const a2 = try r.timeV1(ctx);
-    return .{ .v1_us = 0.5 * (a1 + a2), .v2_us = 0.5 * (b1 + b2) };
-}
+test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Package C sub-families" {
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
 
-test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Package C sub-families" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -3315,29 +3307,26 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
     const v1_staged_hdr = try std.fmt.allocPrint(allocator, "{s}\n#define GQMM_SCAT 0\n{s}\n", .{ v1_mapped_hdr, v1_gqmm_staged_hdr_metal });
     defer allocator.free(v1_staged_hdr);
 
-    var tracker: harness.SpeedGateTracker = .{};
-    const BATCH_ITERS: usize = 20;
-    var row_id: u32 = 0;
+    var gate: harness.SpeedGate = .{};
 
     // Rows 1-2: NarrowGemmN32 — decode (L=1, K=5120, bf16) & prefill (L=2048, K=5120, f32)
     {
-        const NarrowRow = struct { name: []const u8, kern: []const u8, l: u32, k: u32, ot: qs.DType };
+        const NarrowRow = struct { name: []const u8, l: u32, k: u32, ot: qs.DType };
         const narrow_rows = [_]NarrowRow{
-            .{ .name = "narrow_n32_decode_L1_K5120_bf16", .kern = "gemm_gather_narrow_n32_bf16", .l = 1, .k = 5120, .ot = .bfloat16 },
-            .{ .name = "narrow_n32_prefill_L2048_K5120_f32", .kern = "gemm_gather_narrow_n32_f32", .l = 2048, .k = 5120, .ot = .float32 },
+            .{ .name = "narrow_n32_decode_L1_K5120_bf16", .l = 1, .k = 5120, .ot = .bfloat16 },
+            .{ .name = "narrow_n32_prefill_L2048_K5120_f32", .l = 2048, .k = 5120, .ot = .float32 },
         };
         for (narrow_rows, 0..) |nr, nri| {
             var arena = try ctx.createArena(64 * 1024 * 1024);
             defer arena.deinit();
             const x = try arena.allocTensor(&.{ @intCast(nr.l), @intCast(nr.k) }, .bfloat16);
             const w = try arena.allocTensor(&.{ 32, @intCast(nr.k) }, .bfloat16);
-            const y1 = try arena.allocTensor(&.{ @intCast(nr.l), 32 }, nr.ot);
-            const y2 = try arena.allocTensor(&.{ @intCast(nr.l), 32 }, nr.ot);
+            const y_shared = try arena.allocTensor(&.{ @intCast(nr.l), 32 }, nr.ot);
             harness.fillDeterministicBf16(x.hostSlice(u16).?, 0xE101 +% nri * 10, 0.4);
             harness.fillDeterministicBf16(w.hostSlice(u16).?, 0xE102 +% nri * 10, 0.25);
 
             const ins = [_]qs.Tensor{ x, w };
-            const outs = [_]qs.Tensor{y1};
+            const outs = [_]qs.Tensor{y_shared};
             const targs = [_]qs.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "OT", .value = .{ .dtype = nr.ot } },
@@ -3355,37 +3344,29 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
             defer v1.deinit(allocator);
 
             const gy = (nr.l + 15) / 16;
-            const R = struct {
+            const Ctx = struct {
+                qs_ctx: *qs.Context,
                 v1: *const V1Compiled,
                 ins: []const qs.Tensor,
                 outs: []const qs.Tensor,
                 gy: u32,
                 x: qs.Tensor,
                 w: qs.Tensor,
-                y2: qs.Tensor,
-                pub fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| try encodeV1(c, &enc, self.v1, self.ins, self.outs, .{ 1, self.gy, 1 }, .{ 256, 1, 1 });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
-                pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| _ = try gg.encodeNarrowGemmN32(c.dev, &c.pipelines, &enc, .{ .x = self.x, .w = self.w, .y = self.y2 });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
+                y: qs.Tensor,
             };
-            const abba = try runPairedAbba(&ctx, R, .{ .v1 = &v1, .ins = &ins, .outs = &outs, .gy = gy, .x = x, .w = w, .y2 = y2 });
-            if (nr.ot == .float32) {
-                try expectExactU32(y1.hostSlice(u32).?, y2.hostSlice(u32).?, nr.name);
-            } else {
-                try expectExactU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?, nr.name);
-            }
-            row_id += 1;
-            _ = tracker.recordRow(row_id, nr.name, nr.kern, abba.v1_us, abba.v2_us, 100.0);
+            var rc: Ctx = .{ .qs_ctx = &ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .gy = gy, .x = x, .w = w, .y = y_shared };
+            const encOld = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    try encodeV1(s.qs_ctx, enc, s.v1, s.ins, s.outs, .{ 1, s.gy, 1 }, .{ 256, 1, 1 });
+                }
+            }.f;
+            const encNew = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    _ = try gg.encodeNarrowGemmN32(s.qs_ctx.dev, &s.qs_ctx.pipelines, enc, .{ .x = s.x, .w = s.w, .y = s.y });
+                }
+            }.f;
+            const parity = [_]harness.ParityBuffer{harness.parityBuffer("y", y_shared)};
+            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, nr.name, &rc, encOld, encNew, &parity, .{});
         }
     }
 
@@ -3393,7 +3374,6 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
     {
         const MlxRow = struct {
             name: []const u8,
-            kern: []const u8,
             m: u32,
             n: u32,
             k: u32,
@@ -3404,17 +3384,16 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
             blocked: bool,
         };
         const mlx_rows = [_]MlxRow{
-            .{ .name = "mlx_gemm_router_40x384x5120_f32_single", .kern = "gemm_gather_mlx_nt_f32_f32_mma_f32_single", .m = 40, .n = 384, .k = 5120, .ta = .float32, .tb = .float32, .mma = .float32, .out_r = .float32, .blocked = false },
-            .{ .name = "mlx_gemm_router_200x384x5120_f32_blk", .kern = "gemm_gather_mlx_nt_f32_f32_mma_f32_blk", .m = 200, .n = 384, .k = 5120, .ta = .float32, .tb = .float32, .mma = .float32, .out_r = .float32, .blocked = true },
-            .{ .name = "mlx_gemm_woa_256x1024x4096_bf16_single", .kern = "gemm_gather_mlx_nt_bf16_bf16_mma_bf16_single", .m = 256, .n = 1024, .k = 4096, .ta = .bfloat16, .tb = .bfloat16, .mma = .bfloat16, .out_r = .bfloat16, .blocked = false },
+            .{ .name = "mlx_gemm_router_40x384x5120_f32_single", .m = 40, .n = 384, .k = 5120, .ta = .float32, .tb = .float32, .mma = .float32, .out_r = .float32, .blocked = false },
+            .{ .name = "mlx_gemm_router_200x384x5120_f32_blk", .m = 200, .n = 384, .k = 5120, .ta = .float32, .tb = .float32, .mma = .float32, .out_r = .float32, .blocked = true },
+            .{ .name = "mlx_gemm_woa_256x1024x4096_bf16_single", .m = 256, .n = 1024, .k = 4096, .ta = .bfloat16, .tb = .bfloat16, .mma = .bfloat16, .out_r = .bfloat16, .blocked = false },
         };
         for (mlx_rows, 0..) |mr, mri| {
             var arena = try ctx.createArena(64 * 1024 * 1024);
             defer arena.deinit();
             const a = try arena.allocTensor(&.{ @intCast(mr.m), @intCast(mr.k) }, mr.ta);
             const b = try arena.allocTensor(&.{ @intCast(mr.n), @intCast(mr.k) }, mr.tb);
-            const y1 = try arena.allocTensor(&.{ @intCast(mr.m), @intCast(mr.n) }, .float32);
-            const y2 = try arena.allocTensor(&.{ @intCast(mr.m), @intCast(mr.n) }, .float32);
+            const y_shared = try arena.allocTensor(&.{ @intCast(mr.m), @intCast(mr.n) }, .float32);
             if (mr.ta == .float32) {
                 harness.fillDeterministicF32(a.hostSlice(f32).?, 0xE201 +% mri * 10, 0.35);
                 harness.fillDeterministicF32(b.hostSlice(f32).?, 0xE202 +% mri * 10, 0.25);
@@ -3424,7 +3403,7 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
             }
 
             const ins = [_]qs.Tensor{ a, b };
-            const outs = [_]qs.Tensor{y1};
+            const outs = [_]qs.Tensor{y_shared};
             const targs = [_]qs.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = mr.mma } },
                 .{ .name = "TA", .value = .{ .dtype = mr.ta } },
@@ -3454,7 +3433,8 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
 
             const tiles_m = (mr.m + 63) / 64;
             const tiles_n = (mr.n + 127) / 128;
-            const R = struct {
+            const Ctx = struct {
+                qs_ctx: *qs.Context,
                 v1: *const V1Compiled,
                 ins: []const qs.Tensor,
                 outs: []const qs.Tensor,
@@ -3462,33 +3442,13 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
                 gy: u32,
                 a: qs.Tensor,
                 b: qs.Tensor,
-                y2: qs.Tensor,
+                y: qs.Tensor,
                 mma: qs.DType,
                 out_r: qs.DType,
                 blocked: bool,
-                pub fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| try encodeV1(c, &enc, self.v1, self.ins, self.outs, .{ self.gx, self.gy, 1 }, .{ 32, 4, 2 });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
-                pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| _ = try gg.encodeMlxGemmNt(c.dev, &c.pipelines, &enc, .{
-                        .a = self.a,
-                        .b = self.b,
-                        .y = self.y2,
-                        .mma_dtype = self.mma,
-                        .out_round = self.out_r,
-                        .blocked = self.blocked,
-                    });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
             };
-            const abba = try runPairedAbba(&ctx, R, .{
+            var rc: Ctx = .{
+                .qs_ctx = &ctx,
                 .v1 = &v1,
                 .ins = &ins,
                 .outs = &outs,
@@ -3496,14 +3456,30 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
                 .gy = (tiles_m + 1) / 2,
                 .a = a,
                 .b = b,
-                .y2 = y2,
+                .y = y_shared,
                 .mma = mr.mma,
                 .out_r = mr.out_r,
                 .blocked = mr.blocked,
-            });
-            try expectExactU32(y1.hostSlice(u32).?, y2.hostSlice(u32).?, mr.name);
-            row_id += 1;
-            _ = tracker.recordRow(row_id, mr.name, mr.kern, abba.v1_us, abba.v2_us, 100.0);
+            };
+            const encOld = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    try encodeV1(s.qs_ctx, enc, s.v1, s.ins, s.outs, .{ s.gx, s.gy, 1 }, .{ 32, 4, 2 });
+                }
+            }.f;
+            const encNew = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    _ = try gg.encodeMlxGemmNt(s.qs_ctx.dev, &s.qs_ctx.pipelines, enc, .{
+                        .a = s.a,
+                        .b = s.b,
+                        .y = s.y,
+                        .mma_dtype = s.mma,
+                        .out_round = s.out_r,
+                        .blocked = s.blocked,
+                    });
+                }
+            }.f;
+            const parity = [_]harness.ParityBuffer{harness.parityBuffer("y", y_shared)};
+            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, mr.name, &rc, encOld, encNew, &parity, .{});
         }
     }
 
@@ -3522,8 +3498,7 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
         const tiles = try arena.allocTensor(&.{E + 1}, .int32);
         const wts = try arena.allocTensor(&.{P}, .float32);
         const lim = try arena.allocTensor(&.{1}, .float32);
-        const y1 = try arena.allocTensor(&.{ P, N }, .bfloat16);
-        const y2 = try arena.allocTensor(&.{ P, N }, .bfloat16);
+        const y_shared = try arena.allocTensor(&.{ P, N }, .bfloat16);
         harness.fillDeterministicBf16(x.hostSlice(u16).?, 0xE301, 0.4);
         harness.fillDeterministicF32(wts.hostSlice(f32).?, 0xE302, 0.8);
         lim.hostSlice(f32).?[0] = 7.0;
@@ -3547,7 +3522,7 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
         // Row 6: DecodedGather plain
         {
             const ins = [_]qs.Tensor{ x, wg, offs, tiles };
-            const outs = [_]qs.Tensor{y1};
+            const outs = [_]qs.Tensor{y_shared};
             var v1 = try compileV1(allocator, &ctx, .{
                 .name = "tnx_v1_decoded_plain_bench",
                 .input_names = &.{ "x", "w", "offs", "tiles" },
@@ -3559,7 +3534,8 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
             }, &ins, &outs, &targs);
             defer v1.deinit(allocator);
 
-            const R = struct {
+            const Ctx = struct {
+                qs_ctx: *qs.Context,
                 v1: *const V1Compiled,
                 ins: []const qs.Tensor,
                 outs: []const qs.Tensor,
@@ -3567,32 +3543,27 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
                 wg: qs.Tensor,
                 offs: qs.Tensor,
                 tiles: qs.Tensor,
-                y2: qs.Tensor,
-                pub fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| try encodeV1(c, &enc, self.v1, self.ins, self.outs, .{ N / 128, E, 1 }, .{ 128, 1, 1 });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
-                pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| _ = try gg.encodeDecodedGather(c.dev, &c.pipelines, &enc, .{ .x = self.x, .w = self.wg, .offs = self.offs, .tiles = self.tiles, .out = self.y2, .groups = E });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
+                y: qs.Tensor,
             };
-            const abba = try runPairedAbba(&ctx, R, .{ .v1 = &v1, .ins = &ins, .outs = &outs, .x = x, .wg = wg, .offs = offs, .tiles = tiles, .y2 = y2 });
-            try expectExactU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?, "gate_decoded_plain");
-            row_id += 1;
-            _ = tracker.recordRow(row_id, "decoded_gather_plain_E8_P512_512x512", "gemm_gather_decoded_f16u32_bf16", abba.v1_us, abba.v2_us, 100.0);
+            var rc: Ctx = .{ .qs_ctx = &ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .x = x, .wg = wg, .offs = offs, .tiles = tiles, .y = y_shared };
+            const encOld = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    try encodeV1(s.qs_ctx, enc, s.v1, s.ins, s.outs, .{ N / 128, E, 1 }, .{ 128, 1, 1 });
+                }
+            }.f;
+            const encNew = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    _ = try gg.encodeDecodedGather(s.qs_ctx.dev, &s.qs_ctx.pipelines, enc, .{ .x = s.x, .w = s.wg, .offs = s.offs, .tiles = s.tiles, .out = s.y, .groups = E });
+                }
+            }.f;
+            const parity = [_]harness.ParityBuffer{harness.parityBuffer("y", y_shared)};
+            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "decoded_gather_plain_E8_P512_512x512", &rc, encOld, encNew, &parity, .{});
         }
 
         // Row 7: DecodedGather GU
         {
             const ins = [_]qs.Tensor{ x, wg, wu, offs, tiles, wts, lim };
-            const outs = [_]qs.Tensor{y1};
+            const outs = [_]qs.Tensor{y_shared};
             var v1 = try compileV1(allocator, &ctx, .{
                 .name = "tnx_v1_decoded_gu_bench",
                 .input_names = &.{ "x", "wg", "wu", "offs", "tiles", "wts", "lim" },
@@ -3604,7 +3575,8 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
             }, &ins, &outs, &targs);
             defer v1.deinit(allocator);
 
-            const R = struct {
+            const Ctx = struct {
+                qs_ctx: *qs.Context,
                 v1: *const V1Compiled,
                 ins: []const qs.Tensor,
                 outs: []const qs.Tensor,
@@ -3615,26 +3587,21 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
                 tiles: qs.Tensor,
                 wts: qs.Tensor,
                 lim: qs.Tensor,
-                y2: qs.Tensor,
-                pub fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| try encodeV1(c, &enc, self.v1, self.ins, self.outs, .{ N / 64, E, 1 }, .{ 128, 1, 1 });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
-                pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| _ = try gg.encodeDecodedGatherGu(c.dev, &c.pipelines, &enc, .{ .x = self.x, .wg = self.wg, .wu = self.wu, .offs = self.offs, .tiles = self.tiles, .wts = self.wts, .lim = self.lim, .out = self.y2, .groups = E });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
+                y: qs.Tensor,
             };
-            const abba = try runPairedAbba(&ctx, R, .{ .v1 = &v1, .ins = &ins, .outs = &outs, .x = x, .wg = wg, .wu = wu, .offs = offs, .tiles = tiles, .wts = wts, .lim = lim, .y2 = y2 });
-            try expectExactU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?, "gate_decoded_gu");
-            row_id += 1;
-            _ = tracker.recordRow(row_id, "decoded_gather_gu_E8_P512_512x512", "gemm_gather_decoded_gu_f16u32_bf16", abba.v1_us, abba.v2_us, 100.0);
+            var rc: Ctx = .{ .qs_ctx = &ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .x = x, .wg = wg, .wu = wu, .offs = offs, .tiles = tiles, .wts = wts, .lim = lim, .y = y_shared };
+            const encOld = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    try encodeV1(s.qs_ctx, enc, s.v1, s.ins, s.outs, .{ N / 64, E, 1 }, .{ 128, 1, 1 });
+                }
+            }.f;
+            const encNew = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    _ = try gg.encodeDecodedGatherGu(s.qs_ctx.dev, &s.qs_ctx.pipelines, enc, .{ .x = s.x, .wg = s.wg, .wu = s.wu, .offs = s.offs, .tiles = s.tiles, .wts = s.wts, .lim = s.lim, .out = s.y, .groups = E });
+                }
+            }.f;
+            const parity = [_]harness.ParityBuffer{harness.parityBuffer("y", y_shared)};
+            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "decoded_gather_gu_E8_P512_512x512", &rc, encOld, encNew, &parity, .{});
         }
     }
 
@@ -3654,11 +3621,12 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
         params_t.hostSlice(i32).?[2] = @intCast(max_tiles);
         const t1 = try arena.allocTensor(&.{@intCast(max_tiles * 4)}, .uint32);
         const c1 = try arena.allocTensor(&.{1}, .uint32);
-        const t2 = try arena.allocTensor(&.{@intCast(max_tiles * 4)}, .uint32);
-        const c2 = try arena.allocTensor(&.{1}, .uint32);
+        const t_shared = try arena.allocTensor(&.{@intCast(max_tiles * 4)}, .uint32);
+        const c_shared = try arena.allocTensor(&.{1}, .uint32);
 
         const ins = [_]qs.Tensor{ idx, params_t };
-        const outs = [_]qs.Tensor{ t1, c1 };
+        const outs_p = [_]qs.Tensor{ t1, c1 };
+        const outs_shared = [_]qs.Tensor{ t_shared, c_shared };
         const targs = [_]qs.custom_kernel.TemplateBinding{
             .{ .name = "BM", .value = .{ .int = BM } },
             .{ .name = "MAXE", .value = .{ .int = 2048 } },
@@ -3671,37 +3639,45 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
             .header = v1_nax_hdr,
             .atomic_outputs = false,
             .math_mode = .mlx_safe,
-        }, &ins, &outs, &targs);
+        }, &ins, &outs_p, &targs);
         defer v1.deinit(allocator);
 
-        const R = struct {
+        // Verify exact prefix of `tiles[0 .. n_tiles * 4]` + `tile_count` before timing
+        // (unwritten suffix of `tiles` past `n_tiles * 4` is intentionally untouched by both arms).
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try encodeV1(&ctx, &enc, &v1, &ins, &outs_p, .{ 1, 1, 1 }, .{ 1024, 1, 1 });
+            _ = try gg.encodeTileScan(ctx.dev, &ctx.pipelines, &enc, .{ .idx = idx, .tiles = t_shared, .tile_count = c_shared, .n_experts = E, .bm = BM });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const n_tiles = c1.hostSlice(u32).?[0];
+            try std.testing.expectEqual(n_tiles, c_shared.hostSlice(u32).?[0]);
+            try expectExactU32(t1.hostSlice(u32).?[0 .. n_tiles * 4], t_shared.hostSlice(u32).?[0 .. n_tiles * 4], "gate_tile_scan");
+        }
+
+        const Ctx = struct {
+            qs_ctx: *qs.Context,
             v1: *const V1Compiled,
             ins: []const qs.Tensor,
             outs: []const qs.Tensor,
             idx: qs.Tensor,
-            t2: qs.Tensor,
-            c2: qs.Tensor,
-            pub fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| try encodeV1(c, &enc, self.v1, self.ins, self.outs, .{ 1, 1, 1 }, .{ 1024, 1, 1 });
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-            }
-            pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| _ = try gg.encodeTileScan(c.dev, &c.pipelines, &enc, .{ .idx = self.idx, .tiles = self.t2, .tile_count = self.c2, .n_experts = E, .bm = BM });
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-            }
+            t: qs.Tensor,
+            c: qs.Tensor,
         };
-        const abba = try runPairedAbba(&ctx, R, .{ .v1 = &v1, .ins = &ins, .outs = &outs, .idx = idx, .t2 = t2, .c2 = c2 });
-        const n_tiles = c1.hostSlice(u32).?[0];
-        try std.testing.expectEqual(n_tiles, c2.hostSlice(u32).?[0]);
-        try expectExactU32(t1.hostSlice(u32).?[0 .. n_tiles * 4], t2.hostSlice(u32).?[0 .. n_tiles * 4], "gate_tile_scan");
-        row_id += 1;
-        _ = tracker.recordRow(row_id, "gather_qmm_tile_scan_M2048_E128_bm64", "gemm_gather_qmm_tile_scan", abba.v1_us, abba.v2_us, 100.0);
+        var rc: Ctx = .{ .qs_ctx = &ctx, .v1 = &v1, .ins = &ins, .outs = &outs_shared, .idx = idx, .t = t_shared, .c = c_shared };
+        const encOld = struct {
+            fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                try encodeV1(s.qs_ctx, enc, s.v1, s.ins, s.outs, .{ 1, 1, 1 }, .{ 1024, 1, 1 });
+            }
+        }.f;
+        const encNew = struct {
+            fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                _ = try gg.encodeTileScan(s.qs_ctx.dev, &s.qs_ctx.pipelines, enc, .{ .idx = s.idx, .tiles = s.t, .tile_count = s.c, .n_experts = E, .bm = BM });
+            }
+        }.f;
+        const parity = [_]harness.ParityBuffer{harness.parityBuffer("tile_count", c_shared)};
+        _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "gather_qmm_tile_scan_M2048_E128_bm64", &rc, encOld, encNew, &parity, .{});
     }
 
     // Rows 9-12: GatherQmm SegDb (MXFP4 plain, NVFP4 paired routed) & Staged (NVFP4 w4x1 paired routed, MXFP4 tg_a plain)
@@ -3724,8 +3700,7 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
         const rw = try arena.allocTensor(&.{M}, .float32);
         const dummy_f32 = try arena.allocTensor(&.{16}, .float32);
         const dummy_bf16 = try arena.allocTensor(&.{16}, .bfloat16);
-        const y1 = try arena.allocTensor(&.{ M, 1, N }, .bfloat16);
-        const y2 = try arena.allocTensor(&.{ M, 1, N }, .bfloat16);
+        const y_shared = try arena.allocTensor(&.{ M, 1, N }, .bfloat16);
 
         harness.fillDeterministicBf16(x.hostSlice(u16).?, 0xE401, 0.25);
         fillPackedWeights(w_plain.hostSlice(u32).?, 0xE402);
@@ -3754,6 +3729,7 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
         }
 
         const db64_plan: gg.gather_qmm.Plan = .{ .sched = .db, .bm = 64, .bk = 64, .gx = 32, .pad = 0 };
+        const parity = [_]harness.ParityBuffer{harness.parityBuffer("y", y_shared)};
 
         // Row 9: GatherQmm SegDb MXFP4 db64 plain (E=16, M=1024, N=512, K=1024)
         {
@@ -3763,7 +3739,7 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
             v1_params.hostSlice(i32).?[2] = 0;
             v1_params.hostSlice(i32).?[3] = 0;
             const ins = [_]qs.Tensor{ x, w_plain, sc_mx_plain, dummy_bf16, tiles, tile_count, v1_params };
-            const outs = [_]qs.Tensor{y1};
+            const outs = [_]qs.Tensor{y_shared};
             const targs = [_]qs.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "GS", .value = .{ .int = 32 } },
@@ -3790,7 +3766,8 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
 
             const cols = N / 64;
             const grid_y = ((max_tiles + 31) / 32) * cols;
-            const R = struct {
+            const Ctx = struct {
+                qs_ctx: *qs.Context,
                 v1: *const V1Compiled,
                 ins: []const qs.Tensor,
                 outs: []const qs.Tensor,
@@ -3800,33 +3777,11 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
                 sc: qs.Tensor,
                 tiles: qs.Tensor,
                 tile_count: qs.Tensor,
-                y2: qs.Tensor,
+                y: qs.Tensor,
                 p: gg.gather_qmm.Plan,
-                pub fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| try encodeV1(c, &enc, self.v1, self.ins, self.outs, .{ 32, self.gy, 1 }, .{ 32, 2, 2 });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
-                pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| _ = try gg.encodeGatherQmm(c.dev, &c.pipelines, &enc, .{
-                        .format = .{ .bits = 4, .group = 32, .mx = true },
-                        .x = self.x,
-                        .w = self.w,
-                        .scales = self.sc,
-                        .tiles = self.tiles,
-                        .tile_count = self.tile_count,
-                        .y = self.y2,
-                        .override_plan = self.p,
-                    });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
             };
-            const abba = try runPairedAbba(&ctx, R, .{
+            var rc: Ctx = .{
+                .qs_ctx = &ctx,
                 .v1 = &v1,
                 .ins = &ins,
                 .outs = &outs,
@@ -3836,12 +3791,29 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
                 .sc = sc_mx_plain,
                 .tiles = tiles,
                 .tile_count = tile_count,
-                .y2 = y2,
+                .y = y_shared,
                 .p = db64_plan,
-            });
-            try expectExactU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?, "gate_segdb_mxfp4_plain");
-            row_id += 1;
-            _ = tracker.recordRow(row_id, "gather_qmm_segdb_mxfp4_db64_plain_E16_M1024", "gemm_gather_segdb_mxfp4_db64_plain", abba.v1_us, abba.v2_us, 100.0);
+            };
+            const encOld = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    try encodeV1(s.qs_ctx, enc, s.v1, s.ins, s.outs, .{ 32, s.gy, 1 }, .{ 32, 2, 2 });
+                }
+            }.f;
+            const encNew = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    _ = try gg.encodeGatherQmm(s.qs_ctx.dev, &s.qs_ctx.pipelines, enc, .{
+                        .format = .{ .bits = 4, .group = 32, .mx = true },
+                        .x = s.x,
+                        .w = s.w,
+                        .scales = s.sc,
+                        .tiles = s.tiles,
+                        .tile_count = s.tile_count,
+                        .y = s.y,
+                        .override_plan = s.p,
+                    });
+                }
+            }.f;
+            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "gather_qmm_segdb_mxfp4_db64_plain_E16_M1024", &rc, encOld, encNew, &parity, .{});
         }
 
         // Row 10: GatherQmm SegDb NVFP4 db64 paired routed (E=16, M=1024, N=512, K=1024)
@@ -3852,7 +3824,7 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
             v1_params.hostSlice(i32).?[2] = N;
             v1_params.hostSlice(i32).?[3] = @bitCast(@as(f32, 7.0));
             const ins = [_]qs.Tensor{ x, w_fused, sc_nv_fused, dummy_bf16, w_fused, sc_nv_fused, dummy_bf16, tiles, tile_count, v1_params, dummy_bf16, rmap, gsc, usc, rw, dummy_f32 };
-            const outs = [_]qs.Tensor{y1};
+            const outs = [_]qs.Tensor{y_shared};
             const targs = [_]qs.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "GS", .value = .{ .int = 16 } },
@@ -3882,7 +3854,8 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
 
             const cols = (2 * N) / 64;
             const grid_y = ((max_tiles + 31) / 32) * cols;
-            const R = struct {
+            const Ctx = struct {
+                qs_ctx: *qs.Context,
                 v1: *const V1Compiled,
                 ins: []const qs.Tensor,
                 outs: []const qs.Tensor,
@@ -3897,40 +3870,11 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
                 usc: qs.Tensor,
                 rw: qs.Tensor,
                 dummy_f32: qs.Tensor,
-                y2: qs.Tensor,
+                y: qs.Tensor,
                 p: gg.gather_qmm.Plan,
-                pub fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| try encodeV1(c, &enc, self.v1, self.ins, self.outs, .{ 32, self.gy, 1 }, .{ 32, 2, 2 });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
-                pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| _ = try gg.encodeGatherQmmPaired(c.dev, &c.pipelines, &enc, .{
-                        .format = .{ .bits = 4, .group = 16, .mx = true },
-                        .x = self.x,
-                        .w = self.w,
-                        .scales = self.sc,
-                        .up_w = self.w,
-                        .up_scales = self.sc,
-                        .fused_bank = true,
-                        .tiles = self.tiles,
-                        .tile_count = self.tile_count,
-                        .rmap = self.rmap,
-                        .epilogue = .{ .routed = .{ .rw = self.rw, .limit = 7.0 } },
-                        .expert_scales = .{ .gate = self.gsc, .up = self.usc },
-                        .y = self.y2,
-                        .dummy_f32 = self.dummy_f32,
-                        .override_plan = self.p,
-                    });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
             };
-            const abba = try runPairedAbba(&ctx, R, .{
+            var rc: Ctx = .{
+                .qs_ctx = &ctx,
                 .v1 = &v1,
                 .ins = &ins,
                 .outs = &outs,
@@ -3945,12 +3889,36 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
                 .usc = usc,
                 .rw = rw,
                 .dummy_f32 = dummy_f32,
-                .y2 = y2,
+                .y = y_shared,
                 .p = db64_plan,
-            });
-            try expectExactU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?, "gate_segdb_nvfp4_paired");
-            row_id += 1;
-            _ = tracker.recordRow(row_id, "gather_qmm_segdb_nvfp4_db64_paired_E16_M1024", "gemm_gather_segdb_nvfp4_db64_paired", abba.v1_us, abba.v2_us, 100.0);
+            };
+            const encOld = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    try encodeV1(s.qs_ctx, enc, s.v1, s.ins, s.outs, .{ 32, s.gy, 1 }, .{ 32, 2, 2 });
+                }
+            }.f;
+            const encNew = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    _ = try gg.encodeGatherQmmPaired(s.qs_ctx.dev, &s.qs_ctx.pipelines, enc, .{
+                        .format = .{ .bits = 4, .group = 16, .mx = true },
+                        .x = s.x,
+                        .w = s.w,
+                        .scales = s.sc,
+                        .up_w = s.w,
+                        .up_scales = s.sc,
+                        .fused_bank = true,
+                        .tiles = s.tiles,
+                        .tile_count = s.tile_count,
+                        .rmap = s.rmap,
+                        .epilogue = .{ .routed = .{ .rw = s.rw, .limit = 7.0 } },
+                        .expert_scales = .{ .gate = s.gsc, .up = s.usc },
+                        .y = s.y,
+                        .dummy_f32 = s.dummy_f32,
+                        .override_plan = s.p,
+                    });
+                }
+            }.f;
+            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "gather_qmm_segdb_nvfp4_db64_paired_E16_M1024", &rc, encOld, encNew, &parity, .{});
         }
 
         // Row 11: GatherQmmStaged NVFP4 paired routed (E=16, M=1024, N=512, K=1024, bm=64 wm=4 wn=1)
@@ -3962,7 +3930,7 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
             v1_params.hostSlice(i32).?[2] = N;
             v1_params.hostSlice(i32).?[3] = @bitCast(@as(f32, 7.0));
             const ins = [_]qs.Tensor{ x, w_fused, sc_nv_fused, dummy_bf16, w_fused, sc_nv_fused, dummy_bf16, tiles, tile_count, v1_params, dummy_bf16, rmap, gsc, usc, rw };
-            const outs = [_]qs.Tensor{y1};
+            const outs = [_]qs.Tensor{y_shared};
             const targs = [_]qs.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "GS", .value = .{ .int = 16 } },
@@ -3996,7 +3964,8 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
             const grid_x = tile.gx;
             const grid_y = ((max_tiles + tile.gx - 1) / tile.gx) * cols;
 
-            const R = struct {
+            const Ctx = struct {
+                qs_ctx: *qs.Context,
                 v1: *const V1Compiled,
                 ins: []const qs.Tensor,
                 outs: []const qs.Tensor,
@@ -4011,39 +3980,11 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
                 usc: qs.Tensor,
                 rw: qs.Tensor,
                 dummy_f32: qs.Tensor,
-                y2: qs.Tensor,
+                y: qs.Tensor,
                 tile: gg.gather_qmm.StagedTile,
-                pub fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| try encodeV1(c, &enc, self.v1, self.ins, self.outs, .{ self.gx, self.gy, 1 }, .{ 32, 1, 4 });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
-                pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| _ = try gg.encodeGatherQmmStagedPaired(c.dev, &c.pipelines, &enc, .{
-                        .format = .{ .bits = 4, .group = 16, .mx = true },
-                        .x = self.x,
-                        .w = self.w,
-                        .scales = self.sc,
-                        .up_w = self.w,
-                        .up_scales = self.sc,
-                        .fused_bank = true,
-                        .tiles = self.tiles,
-                        .tile_count = self.tile_count,
-                        .epilogue = .{ .routed = .{ .rw = self.rw, .limit = 7.0 } },
-                        .expert_scales = .{ .gate = self.gsc, .up = self.usc },
-                        .y = self.y2,
-                        .dummy_f32 = self.dummy_f32,
-                        .override_tile = self.tile,
-                    });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
             };
-            const abba = try runPairedAbba(&ctx, R, .{
+            var rc: Ctx = .{
+                .qs_ctx = &ctx,
                 .v1 = &v1,
                 .ins = &ins,
                 .outs = &outs,
@@ -4058,12 +3999,35 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
                 .usc = usc,
                 .rw = rw,
                 .dummy_f32 = dummy_f32,
-                .y2 = y2,
+                .y = y_shared,
                 .tile = tile,
-            });
-            try expectExactU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?, "gate_staged_nvfp4");
-            row_id += 1;
-            _ = tracker.recordRow(row_id, "gather_qmm_staged_nvfp4_E16_M1024", "gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_paired", abba.v1_us, abba.v2_us, 100.0);
+            };
+            const encOld = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    try encodeV1(s.qs_ctx, enc, s.v1, s.ins, s.outs, .{ s.gx, s.gy, 1 }, .{ 32, 1, 4 });
+                }
+            }.f;
+            const encNew = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    _ = try gg.encodeGatherQmmStagedPaired(s.qs_ctx.dev, &s.qs_ctx.pipelines, enc, .{
+                        .format = .{ .bits = 4, .group = 16, .mx = true },
+                        .x = s.x,
+                        .w = s.w,
+                        .scales = s.sc,
+                        .up_w = s.w,
+                        .up_scales = s.sc,
+                        .fused_bank = true,
+                        .tiles = s.tiles,
+                        .tile_count = s.tile_count,
+                        .epilogue = .{ .routed = .{ .rw = s.rw, .limit = 7.0 } },
+                        .expert_scales = .{ .gate = s.gsc, .up = s.usc },
+                        .y = s.y,
+                        .dummy_f32 = s.dummy_f32,
+                        .override_tile = s.tile,
+                    });
+                }
+            }.f;
+            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "gather_qmm_staged_nvfp4_E16_M1024", &rc, encOld, encNew, &parity, .{});
         }
 
         // Row 12: GatherQmmStaged MXFP4 plain tg_a=true (E=16, M=1024, N=512, K=1024, bm=64 wm=2 wn=2)
@@ -4075,7 +4039,7 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
             v1_params.hostSlice(i32).?[2] = 0;
             v1_params.hostSlice(i32).?[3] = 0;
             const ins = [_]qs.Tensor{ x, w_plain, sc_mx_plain, dummy_bf16, w_plain, sc_mx_plain, dummy_bf16, tiles, tile_count, v1_params, dummy_bf16, rmap, gsc, usc, rw };
-            const outs = [_]qs.Tensor{y1};
+            const outs = [_]qs.Tensor{y_shared};
             const targs = [_]qs.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "GS", .value = .{ .int = 32 } },
@@ -4108,7 +4072,8 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
             const cols = N / tile.bn;
             const grid_x = tile.gx;
             const grid_y = ((max_tiles + tile.gx - 1) / tile.gx) * cols;
-            const R = struct {
+            const Ctx = struct {
+                qs_ctx: *qs.Context,
                 v1: *const V1Compiled,
                 ins: []const qs.Tensor,
                 outs: []const qs.Tensor,
@@ -4119,33 +4084,11 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
                 sc: qs.Tensor,
                 tiles: qs.Tensor,
                 tile_count: qs.Tensor,
-                y2: qs.Tensor,
+                y: qs.Tensor,
                 tile: gg.gather_qmm.StagedTile,
-                pub fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| try encodeV1(c, &enc, self.v1, self.ins, self.outs, .{ self.gx, self.gy, 1 }, .{ 32, 2, 2 });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
-                pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..BATCH_ITERS) |_| _ = try gg.encodeGatherQmmStaged(c.dev, &c.pipelines, &enc, .{
-                        .format = .{ .bits = 4, .group = 32, .mx = true },
-                        .x = self.x,
-                        .w = self.w,
-                        .scales = self.sc,
-                        .tiles = self.tiles,
-                        .tile_count = self.tile_count,
-                        .y = self.y2,
-                        .override_tile = self.tile,
-                    });
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
-                }
             };
-            const abba = try runPairedAbba(&ctx, R, .{
+            var rc: Ctx = .{
+                .qs_ctx = &ctx,
                 .v1 = &v1,
                 .ins = &ins,
                 .outs = &outs,
@@ -4156,14 +4099,33 @@ test "gpu-pkg-c-gate: paired A/B/B/A speed gate vs verbatim v1 across all 4 Pack
                 .sc = sc_mx_plain,
                 .tiles = tiles,
                 .tile_count = tile_count,
-                .y2 = y2,
+                .y = y_shared,
                 .tile = tile,
-            });
-            try expectExactU16(y1.hostSlice(u16).?, y2.hostSlice(u16).?, "gate_staged_mxfp4_tga");
-            row_id += 1;
-            _ = tracker.recordRow(row_id, "gather_qmm_staged_mxfp4_tga_E16_M1024", "gemm_gather_staged_mxfp4_b64_w2x2_n64_k64_tga_plain", abba.v1_us, abba.v2_us, 100.0);
+            };
+            const encOld = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    try encodeV1(s.qs_ctx, enc, s.v1, s.ins, s.outs, .{ s.gx, s.gy, 1 }, .{ 32, 2, 2 });
+                }
+            }.f;
+            const encNew = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    _ = try gg.encodeGatherQmmStaged(s.qs_ctx.dev, &s.qs_ctx.pipelines, enc, .{
+                        .format = .{ .bits = 4, .group = 32, .mx = true },
+                        .x = s.x,
+                        .w = s.w,
+                        .scales = s.sc,
+                        .tiles = s.tiles,
+                        .tile_count = s.tile_count,
+                        .y = s.y,
+                        .override_tile = s.tile,
+                    });
+                }
+            }.f;
+            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "gather_qmm_staged_mxfp4_tga_E16_M1024", &rc, encOld, encNew, &parity, .{});
         }
     }
 
-    try tracker.finish(12, "pkg_c_gemm_gather");
+    try gate.finish(12, "pkg_c_gemm_gather");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }

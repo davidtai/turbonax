@@ -247,11 +247,14 @@ test "gpu-qsa-decode-batched-parity: 0-ULP vs sequential M=1 across 2048 straddl
     try std.testing.expect(d_mut > 0);
 }
 
-test "gpu-qsa-decode-batched-speed: paired A/B/B/A M=1..8 vs TreeDecSoloMultiq at kv=17725 and 1M (258048 blocks)" {
+test "gpu-qsa-decode-batched-speed: standard speed gate M=1..8 vs TreeDecSoloMultiq at kv=17725 and 1M (258048 blocks)" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
 
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HD)));
     const CtxCase = struct { tag: []const u8, kv_base: u32, kv_cap: u32 };
@@ -260,8 +263,7 @@ test "gpu-qsa-decode-batched-speed: paired A/B/B/A M=1..8 vs TreeDecSoloMultiq a
         .{ .tag = "1m", .kv_base = 1_032_193, .kv_cap = 1_032_256 },
     };
     const ms = [_]u32{ 1, 2, 4, 5, 8 };
-    var tracker: harness.SpeedGateTracker = .{};
-    var row_id: u32 = 0;
+    var gate: harness.SpeedGate = .{};
 
     for (ctx_cases) |cc| {
         const kv_base = cc.kv_base;
@@ -277,7 +279,6 @@ test "gpu-qsa-decode-batched-speed: paired A/B/B/A M=1..8 vs TreeDecSoloMultiq a
         @memset(ancb.hostSlice(u32).?, 0);
 
         for (ms) |m| {
-            row_id += 1;
             const q = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(m), @intCast(HD) }, .bfloat16);
             const nk = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(m), @intCast(HD) }, .bfloat16);
             const nv = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(m), @intCast(HD) }, .bfloat16);
@@ -294,68 +295,53 @@ test "gpu-qsa-decode-batched-speed: paired A/B/B/A M=1..8 vs TreeDecSoloMultiq a
             fillKvCacheFast(v_cache.hostSlice(u16).?, kv_cap, blocks.hostSlice(i32).?, m, kv_base, 0x6666 + m, 0.5);
 
             const bplan = try turbonax_qsa.QsaDecodeBatchedSplitPlan.init(kv_base, m, KB, RATIO);
-            const iters: usize = harness.ABBA_ITERS_PER_ROUND;
-            const warm: usize = harness.ABBA_WARMUP;
-
-            const runBatched = struct {
-                fn go(c: *qs.Context, qt: qs.Tensor, kt: qs.Tensor, vt: qs.Tensor, bl: qs.Tensor, pa: qs.Tensor, pm: qs.Tensor, ot: qs.Tensor, sc: f32, pl: turbonax_qsa.QsaDecodeBatchedSplitPlan, n: usize) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    for (0..n) |_| {
-                        _ = try turbonax_qsa.encodeDecodePartsBatched(c.dev, &c.pipelines, &enc, .{
-                            .q = qt, .k = kt, .v = vt, .blocks = bl, .pacc = pa, .pml = pm, .scale = sc, .plan = pl,
-                        });
-                        enc.memoryBarrierBuffers();
-                        _ = try turbonax_qsa.encodeDecodeMergeBatched(c.dev, &c.pipelines, &enc, .{
-                            .pacc = pa, .pml = pm, .out = ot, .plan = pl,
-                        });
-                        enc.memoryBarrierBuffers();
-                    }
-                    enc.end();
-                    const tm = try cb.commitAndWait();
-                    return tm.elapsedMs() * 1000.0 / @as(f64, @floatFromInt(n));
-                }
-            }.go;
-
-            _ = try runBatched(&ctx, q, k_cache, v_cache, blocks, pacc_b, pml_b, out_b, scale, bplan, warm);
-            var a_samps: [harness.ABBA_ROUNDS * 2]f64 = undefined;
-            var b_samps: [harness.ABBA_ROUNDS * 2]f64 = undefined;
             var name_buf: [64]u8 = undefined;
 
             if (m == 1) {
                 const plan1 = try turbonax_qsa.QsaDecodeSplitPlan.init(kv_base, KB, RATIO);
                 const pacc1 = try arena.allocTensor(&.{ @intCast(HQ), @intCast(plan1.n_splits), @intCast(HD) }, .float32);
                 const pml1 = try arena.allocTensor(&.{ @intCast(HQ), @intCast(plan1.n_splits), 2 }, .float32);
-                const runM1 = struct {
-                    fn go(c: *qs.Context, qt: qs.Tensor, kt: qs.Tensor, vt: qs.Tensor, bl: qs.Tensor, pa: qs.Tensor, pm: qs.Tensor, ot: qs.Tensor, sc: f32, pl: turbonax_qsa.QsaDecodeSplitPlan, n: usize) !f64 {
-                        var cb = try c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        for (0..n) |_| {
-                            _ = try turbonax_qsa.encodeDecodeParts(c.dev, &c.pipelines, &enc, .{
-                                .q = qt, .k = kt, .v = vt, .blocks = bl, .pacc = pa, .pml = pm, .scale = sc, .plan = pl,
-                            });
-                            enc.memoryBarrierBuffers();
-                            _ = try turbonax_qsa.encodeDecodeMerge(c.dev, &c.pipelines, &enc, .{
-                                .pacc = pa, .pml = pm, .out = ot, .plan = pl,
-                            });
-                            enc.memoryBarrierBuffers();
-                        }
-                        enc.end();
-                        const tm = try cb.commitAndWait();
-                        return tm.elapsedMs() * 1000.0 / @as(f64, @floatFromInt(n));
+                const M1Ctx = struct {
+                    ctx: *qs.Context,
+                    q: qs.Tensor,
+                    k: qs.Tensor,
+                    v: qs.Tensor,
+                    bl: qs.Tensor,
+                    pacc1: qs.Tensor,
+                    pml1: qs.Tensor,
+                    pacc_b: qs.Tensor,
+                    pml_b: qs.Tensor,
+                    out: qs.Tensor,
+                    scale: f32,
+                    plan1: turbonax_qsa.QsaDecodeSplitPlan,
+                    bplan: turbonax_qsa.QsaDecodeBatchedSplitPlan,
+
+                    fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                        _ = try turbonax_qsa.encodeDecodeParts(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                            .q = self.q, .k = self.k, .v = self.v, .blocks = self.bl, .pacc = self.pacc1, .pml = self.pml1, .scale = self.scale, .plan = self.plan1,
+                        });
+                        enc.memoryBarrierBuffers();
+                        _ = try turbonax_qsa.encodeDecodeMerge(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                            .pacc = self.pacc1, .pml = self.pml1, .out = self.out, .plan = self.plan1,
+                        });
                     }
-                }.go;
-                _ = try runM1(&ctx, q, k_cache, v_cache, blocks, pacc1, pml1, out_b, scale, plan1, warm);
-                for (0..harness.ABBA_ROUNDS) |ri| {
-                    a_samps[ri * 2] = try runM1(&ctx, q, k_cache, v_cache, blocks, pacc1, pml1, out_b, scale, plan1, iters);
-                    b_samps[ri * 2] = try runBatched(&ctx, q, k_cache, v_cache, blocks, pacc_b, pml_b, out_b, scale, bplan, iters);
-                    b_samps[ri * 2 + 1] = try runBatched(&ctx, q, k_cache, v_cache, blocks, pacc_b, pml_b, out_b, scale, bplan, iters);
-                    a_samps[ri * 2 + 1] = try runM1(&ctx, q, k_cache, v_cache, blocks, pacc1, pml1, out_b, scale, plan1, iters);
-                }
-                const old_us = harness.medianUs(&a_samps);
-                const new_us = harness.medianUs(&b_samps);
-                const row_name = std.fmt.bufPrint(&name_buf, "qsa_decode_batched_{s}_m{d}_vs_m1", .{ cc.tag, m }) catch unreachable;
-                _ = tracker.recordRow(row_id, row_name, "qsa_decode_parts_batched+merge", old_us, new_us, 1.0);
+                    fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                        _ = try turbonax_qsa.encodeDecodePartsBatched(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                            .q = self.q, .k = self.k, .v = self.v, .blocks = self.bl, .pacc = self.pacc_b, .pml = self.pml_b, .scale = self.scale, .plan = self.bplan,
+                        });
+                        enc.memoryBarrierBuffers();
+                        _ = try turbonax_qsa.encodeDecodeMergeBatched(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                            .pacc = self.pacc_b, .pml = self.pml_b, .out = self.out, .plan = self.bplan,
+                        });
+                    }
+                };
+                const tctx: M1Ctx = .{
+                    .ctx = &ctx, .q = q, .k = k_cache, .v = v_cache, .bl = blocks,
+                    .pacc1 = pacc1, .pml1 = pml1, .pacc_b = pacc_b, .pml_b = pml_b,
+                    .out = out_b, .scale = scale, .plan1 = plan1, .bplan = bplan,
+                };
+                const row_name = std.fmt.bufPrint(&name_buf, "qsa_decode_batched_{s}_m{d}_vs_m1", .{ cc.tag, m }) catch "qsa_decode_batched_m1";
+                _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row_name, &tctx, M1Ctx.runOld, M1Ctx.runNew, &.{}, .{});
             } else {
                 const p0 = kv_base - 1;
                 const ns_solo = try turbonax_qsa.planTreeDecSoloSplits(p0, m, m, KB, RATIO, 0);
@@ -366,41 +352,61 @@ test "gpu-qsa-decode-batched-speed: paired A/B/B/A M=1..8 vs TreeDecSoloMultiq a
                 var hv_act = v_cache;
                 hv_act.shape[2] = @intCast(p0);
 
-                const runTree = struct {
-                    fn go(c: *qs.Context, qt: qs.Tensor, nkt: qs.Tensor, nvt: qs.Tensor, bl: qs.Tensor, anc: qs.Tensor, hk: qs.Tensor, hv: qs.Tensor, pa: qs.Tensor, pm: qs.Tensor, ot: qs.Tensor, sc: f32, mv: u32, p0v: u32, n: usize) !f64 {
-                        var cb = try c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        for (0..n) |_| {
-                            _ = try turbonax_qsa.encodeTreeDecSoloMultiq(c.dev, &c.pipelines, &enc, .{
-                                .qb = qt, .nkb = nkt, .nvb = nvt, .blkb = bl, .ancb = anc,
-                                .hk0 = hk, .hv0 = hv, .pacc = pa, .pml = pm,
-                                .ratio = RATIO, .scale = sc, .m_chunk = mv, .q_len = mv,
-                                .p0 = p0v, .nb_blk_limit = 0, .nk_len = mv, .tree_mode = false, .kb = KB,
-                            });
-                            enc.memoryBarrierBuffers();
-                            _ = try turbonax_qsa.encodeSmallSMerge(c.dev, &c.pipelines, &enc, .{
-                                .pacc = pa, .pml = pm, .out = ot,
-                            });
-                            enc.memoryBarrierBuffers();
-                        }
-                        enc.end();
-                        const tm = try cb.commitAndWait();
-                        return tm.elapsedMs() * 1000.0 / @as(f64, @floatFromInt(n));
+                const TreeCtx = struct {
+                    ctx: *qs.Context,
+                    q: qs.Tensor,
+                    nk: qs.Tensor,
+                    nv: qs.Tensor,
+                    k_cache: qs.Tensor,
+                    v_cache: qs.Tensor,
+                    hk: qs.Tensor,
+                    hv: qs.Tensor,
+                    bl: qs.Tensor,
+                    anc: qs.Tensor,
+                    pacc_t: qs.Tensor,
+                    pml_t: qs.Tensor,
+                    pacc_b: qs.Tensor,
+                    pml_b: qs.Tensor,
+                    out: qs.Tensor,
+                    scale: f32,
+                    m: u32,
+                    p0: u32,
+                    bplan: turbonax_qsa.QsaDecodeBatchedSplitPlan,
+
+                    fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                        _ = try turbonax_qsa.encodeTreeDecSoloMultiq(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                            .qb = self.q, .nkb = self.nk, .nvb = self.nv, .blkb = self.bl, .ancb = self.anc,
+                            .hk0 = self.hk, .hv0 = self.hv, .pacc = self.pacc_t, .pml = self.pml_t,
+                            .ratio = RATIO, .scale = self.scale, .m_chunk = self.m, .q_len = self.m,
+                            .p0 = self.p0, .nb_blk_limit = 0, .nk_len = self.m, .tree_mode = false, .kb = KB,
+                        });
+                        enc.memoryBarrierBuffers();
+                        _ = try turbonax_qsa.encodeSmallSMerge(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                            .pacc = self.pacc_t, .pml = self.pml_t, .out = self.out,
+                        });
                     }
-                }.go;
-                _ = try runTree(&ctx, q, nk, nv, blocks, ancb, hk_act, hv_act, pacc_t, pml_t, out_b, scale, m, p0, warm);
-                for (0..harness.ABBA_ROUNDS) |ri| {
-                    a_samps[ri * 2] = try runTree(&ctx, q, nk, nv, blocks, ancb, hk_act, hv_act, pacc_t, pml_t, out_b, scale, m, p0, iters);
-                    b_samps[ri * 2] = try runBatched(&ctx, q, k_cache, v_cache, blocks, pacc_b, pml_b, out_b, scale, bplan, iters);
-                    b_samps[ri * 2 + 1] = try runBatched(&ctx, q, k_cache, v_cache, blocks, pacc_b, pml_b, out_b, scale, bplan, iters);
-                    a_samps[ri * 2 + 1] = try runTree(&ctx, q, nk, nv, blocks, ancb, hk_act, hv_act, pacc_t, pml_t, out_b, scale, m, p0, iters);
-                }
-                const tree_us = harness.medianUs(&a_samps);
-                const bat_us = harness.medianUs(&b_samps);
-                const row_name = std.fmt.bufPrint(&name_buf, "qsa_decode_batched_{s}_m{d}_vs_tree_solo", .{ cc.tag, m }) catch unreachable;
-                _ = tracker.recordRow(row_id, row_name, "qsa_decode_parts_batched+merge", tree_us, bat_us, 1.0);
+                    fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                        _ = try turbonax_qsa.encodeDecodePartsBatched(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                            .q = self.q, .k = self.k_cache, .v = self.v_cache, .blocks = self.bl, .pacc = self.pacc_b, .pml = self.pml_b, .scale = self.scale, .plan = self.bplan,
+                        });
+                        enc.memoryBarrierBuffers();
+                        _ = try turbonax_qsa.encodeDecodeMergeBatched(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                            .pacc = self.pacc_b, .pml = self.pml_b, .out = self.out, .plan = self.bplan,
+                        });
+                    }
+                };
+                const tctx: TreeCtx = .{
+                    .ctx = &ctx, .q = q, .nk = nk, .nv = nv, .k_cache = k_cache, .v_cache = v_cache,
+                    .hk = hk_act, .hv = hv_act, .bl = blocks, .anc = ancb,
+                    .pacc_t = pacc_t, .pml_t = pml_t, .pacc_b = pacc_b, .pml_b = pml_b,
+                    .out = out_b, .scale = scale, .m = m, .p0 = p0, .bplan = bplan,
+                };
+                const row_name = std.fmt.bufPrint(&name_buf, "qsa_decode_batched_{s}_m{d}_vs_tree_solo", .{ cc.tag, m }) catch "qsa_decode_batched_tree";
+                _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row_name, &tctx, TreeCtx.runOld, TreeCtx.runNew, &.{}, .{});
             }
         }
     }
-    try tracker.finish(ctx_cases.len * ms.len, "qsa-decode-batched");
+    try gate.finish(ctx_cases.len * ms.len, "qsa-decode-batched");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }

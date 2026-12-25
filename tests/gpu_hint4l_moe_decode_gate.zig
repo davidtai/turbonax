@@ -20,12 +20,6 @@ const h4dec = nax_int8.hint4l_moe_decode;
 const allocGuardedTensor = harness.allocGuardedTensor;
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const splitmix64 = harness.splitmix64;
-const medianUs = harness.medianUs;
-
-const ABBA_WARMUP = harness.ABBA_WARMUP;
-const ABBA_ROUNDS = harness.ABBA_ROUNDS;
-const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
-const ABBA_CALLS_PER_ARM = harness.ABBA_CALLS_PER_ARM;
 
 const v1_hint4l_moe_src = @embedFile("v1_hint4l_moe_metal");
 const v1_hint4l_lut_src = @embedFile("v1_hint4l_lut_metal");
@@ -352,9 +346,8 @@ fn dispatchS1V1(
     w_sgu: qs.Tensor,
     ws_sgu: qs.Tensor,
     y: qs.Tensor,
-    timed: bool,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(timed);
+) !void {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     const ins = [_]qs.Tensor{ x_rot, w, ms, ws, inds, w_sgu, ws_sgu };
     const outs = [_]qs.Tensor{y};
@@ -371,7 +364,7 @@ fn dispatchS1V1(
         null,
     );
     enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+    _ = try cb.commitAndWait();
 }
 
 fn dispatchS1V2(
@@ -384,9 +377,8 @@ fn dispatchS1V2(
     w_sgu: qs.Tensor,
     ws_sgu: qs.Tensor,
     y: qs.Tensor,
-    timed: bool,
-) !struct { us: f64, res: nax_int8.DispatchResult } {
-    var cb = try ctx.beginCommandBuffer(timed);
+) !nax_int8.DispatchResult {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     const res = try h4dec.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, &enc, .{
         .x_rot = x_rot,
@@ -399,8 +391,8 @@ fn dispatchS1V2(
         .y = y,
     });
     enc.end();
-    const us = (try cb.commitAndWait()).elapsedMs() * 1000.0;
-    return .{ .us = us, .res = res };
+    _ = try cb.commitAndWait();
+    return res;
 }
 
 fn dispatchS2V1(
@@ -416,9 +408,8 @@ fn dispatchS2V1(
     ws_sdn: qs.Tensor,
     gate: qs.Tensor,
     out: qs.Tensor,
-    timed: bool,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(timed);
+) !void {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     const ins = [_]qs.Tensor{ act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate };
     const outs = [_]qs.Tensor{out};
@@ -435,7 +426,7 @@ fn dispatchS2V1(
         null,
     );
     enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+    _ = try cb.commitAndWait();
 }
 
 fn dispatchS2V2(
@@ -450,9 +441,8 @@ fn dispatchS2V2(
     ws_sdn: qs.Tensor,
     gate: qs.Tensor,
     out: qs.Tensor,
-    timed: bool,
-) !struct { us: f64, res: nax_int8.DispatchResult } {
-    var cb = try ctx.beginCommandBuffer(timed);
+) !nax_int8.DispatchResult {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     const res = try h4dec.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, &ctx.pipelines, &enc, .{
         .act_rot = act_rot,
@@ -467,8 +457,8 @@ fn dispatchS2V2(
         .out = out,
     });
     enc.end();
-    const us = (try cb.commitAndWait()).elapsedMs() * 1000.0;
-    return .{ .us = us, .res = res };
+    _ = try cb.commitAndWait();
+    return res;
 }
 
 // ── GPU Core-Math Mutant Suite (6 mutants covering all 6 graphs + shared/routed) ─
@@ -508,7 +498,7 @@ fn runS1MutantForM(
 
     var v1 = try compileV1Stage1(allocator, ctx, row, fast_hdr, m, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y1.view);
     defer v1.deinit(allocator);
-    _ = try dispatchS1V1(ctx, &v1, m, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y1.view, false);
+    try dispatchS1V1(ctx, &v1, m, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y1.view);
 
     const S1MutCtx = struct {
         x_rot: qs.Tensor,
@@ -674,7 +664,7 @@ fn runHint4lDecodeGpuMutants(
 
         var v1 = try compileV1Stage2(allocator, ctx, s2_rows[mi], m, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out1.view);
         defer v1.deinit(allocator);
-        _ = try dispatchS2V1(ctx, &v1, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out1.view, false);
+        try dispatchS2V1(ctx, &v1, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out1.view);
 
         const S2MutCtx = struct {
             act_rot: qs.Tensor,
@@ -746,7 +736,7 @@ fn verifySingleS1Row(
     row: table.DispatchRow,
     m: u32,
     run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     const m_i: i32 = @intCast(m);
     const tp_i: i32 = @intCast(m * S1_TOPK);
@@ -776,13 +766,13 @@ fn verifySingleS1Row(
 
         var v1 = try compileV1Stage1(allocator, ctx, row, fast_hdr, m, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y1.view);
         defer v1.deinit(allocator);
-        _ = try dispatchS1V1(ctx, &v1, m, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y1.view, false);
-        _ = try dispatchS1V2(ctx, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y2.view, false);
+        try dispatchS1V1(ctx, &v1, m, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y1.view);
+        _ = try dispatchS1V2(ctx, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y2.view);
         const outs = [_]harness.OutputPair{.{ .name = "y_s1_syn", .v1 = y1, .v2 = y2 }};
         try harness.verifyAllOutputsExact(&outs, "h4_s1_syn");
     }
 
-    // Full served E=256 parity + optional A/B/B/A (>= 60 ms warmup to lock GPU boost clocks after CPU fills)
+    // Full served E=256 parity + optional standard per-row speed gate
     try arena.reset();
     const e_full: i32 = @intCast(h4dec.HINT4L_DECODE_S1_DOMAIN.max_e);
     const x_rot = try arena.allocTensor(&.{ m_i, S1_K }, .bfloat16);
@@ -805,48 +795,52 @@ fn verifySingleS1Row(
 
     var v1 = try compileV1Stage1(allocator, ctx, row, fast_hdr, m, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y1.view);
     defer v1.deinit(allocator);
-    _ = try dispatchS1V1(ctx, &v1, m, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y1.view, false);
-    const r2 = try dispatchS1V2(ctx, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y2.view, false);
-    try std.testing.expectEqualStrings(row.v2_graph.?, r2.res.graph_name);
+    try dispatchS1V1(ctx, &v1, m, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y1.view);
+    const r2 = try dispatchS1V2(ctx, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y2.view);
+    try std.testing.expectEqualStrings(row.v2_graph.?, r2.graph_name);
 
     const outs = [_]harness.OutputPair{.{ .name = "y_s1_rec", .v1 = y1, .v2 = y2 }};
     try harness.verifyAllOutputsExact(&outs, "h4_s1_rec");
 
     if (run_timing) {
-        var warm_us: f64 = 0.0;
-        var warm_n: usize = 0;
-        while (warm_us < 60_000.0 or warm_n < ABBA_WARMUP) : (warm_n += 1) {
-            warm_us += try dispatchS1V1(ctx, &v1, m, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y1.view, true);
-            warm_us += (try dispatchS1V2(ctx, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y2.view, true)).us;
-        }
-        var t_v1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-        var t_v2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-        var idx_s: usize = 0;
-        for (0..ABBA_ROUNDS) |_| {
-            for (0..ABBA_ITERS_PER_ROUND) |_| {
-                t_v1[idx_s] = try dispatchS1V1(ctx, &v1, m, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y1.view, true);
-                t_v2[idx_s] = (try dispatchS1V2(ctx, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y2.view, true)).us;
-                idx_s += 1;
+        var lbl_buf: [160]u8 = undefined;
+        const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:M{d}_E{d}", .{ row.record_line, row.v2_graph.?, m, e_full }) catch row.v2_graph.?;
+        const Arm = struct {
+            c: *qs.Context,
+            v1p: *const CompiledV1,
+            m_tok: u32,
+            x_rot: qs.Tensor,
+            w: qs.Tensor,
+            ms: qs.Tensor,
+            ws: qs.Tensor,
+            inds: qs.Tensor,
+            w_sgu: qs.Tensor,
+            ws_sgu: qs.Tensor,
+            y1: qs.Tensor,
+            y2: qs.Tensor,
+            fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                const ins = [_]qs.Tensor{ a.x_rot, a.w, a.ms, a.ws, a.inds, a.w_sgu, a.ws_sgu };
+                const outs_a = [_]qs.Tensor{a.y1};
+                try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins, &outs_a, .{ 32, h4dec.S1_N_BLOCKS * h4dec.S1_SGS, a.m_tok * (h4dec.S1_TOPK + 1) }, .{ 32, h4dec.S1_SGS, 1 }, null);
             }
-            for (0..ABBA_ITERS_PER_ROUND) |_| {
-                t_v2[idx_s] = (try dispatchS1V2(ctx, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y2.view, true)).us;
-                t_v1[idx_s] = try dispatchS1V1(ctx, &v1, m, x_rot, w, ms, ws, inds, w_sgu, ws_sgu, y1.view, true);
-                idx_s += 1;
+            fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                _ = try h4dec.encodeHint4lMoeDecodeS1SharedFast(a.c.dev, &a.c.pipelines, enc, .{
+                    .x_rot = a.x_rot, .w = a.w, .ms = a.ms, .ws = a.ws, .inds = a.inds, .w_sgu = a.w_sgu, .ws_sgu = a.ws_sgu, .y = a.y2,
+                });
             }
-        }
-        const med1 = medianUs(&t_v1);
-        const med2 = medianUs(&t_v2);
-        const calls: f64 = @floatFromInt(row.p01_cnt + row.short_cnt);
-        std.debug.print(
-            "    [H4DEC-SHAPE] L{d} M={d} E={d} calls={d} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x (0-ULP)\n",
-            .{ row.record_line, m, e_full, row.p01_cnt + row.short_cnt, med1, med2, med1 / med2 },
-        );
-        _ = speed_gate.recordRow(row.record_line, row.base_name, row.v2_graph.?, med1, med2, calls);
+        };
+        _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, lbl, Arm{
+            .c = ctx, .v1p = &v1, .m_tok = m, .x_rot = x_rot, .w = w, .ms = ms, .ws = ws, .inds = inds, .w_sgu = w_sgu, .ws_sgu = ws_sgu, .y1 = y1.view, .y2 = y2.view,
+        }, Arm.encOld, Arm.encNew, &.{}, .{});
     }
 }
 
-/// Focused L35 (`M=3` Stage-1) parity + mutant + optional A/B/B/A entry for PR #12 combined gate.
-pub fn runL35OnlyVerification(run_timing: bool, external_speed_gate: ?*harness.SpeedGateTracker) !void {
+/// Focused L35 (`M=3` Stage-1) parity + mutant + optional standard speed gate entry for PR #12 combined gate.
+pub fn runL35OnlyVerification(run_timing: bool, external_speed_gate: ?*harness.SpeedGate) !void {
+    if (run_timing and external_speed_gate == null) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (run_timing and external_speed_gate == null and !speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -866,18 +860,24 @@ pub fn runL35OnlyVerification(run_timing: bool, external_speed_gate: ?*harness.S
         }
     }
     const l35 = l35_opt orelse return error.MissingS1M3Row;
-    var local_gate: harness.SpeedGateTracker = .{};
+    var local_gate: harness.SpeedGate = .{};
     const gate = external_speed_gate orelse &local_gate;
     try verifySingleS1Row(allocator, &ctx, &arena, fast_hdr, l35, 3, run_timing, gate);
     try runS1MutantForM(allocator, &ctx, &arena, fast_hdr, l35, 3, "L35_s1_m3", S1_MUTANT_M3);
     if (run_timing and external_speed_gate == null) {
         try local_gate.finish(1, "PR12-L35");
+        try harness.doneSpeedGate();
+        speed_done = true;
     }
 }
 
-// ── Main Per-Row Verification & 1-Process A/B/B/A Entry ─────────────────────
+// ── Main Per-Row Verification & Standard Speed Gate Entry ───────────────────
 
 pub fn runHint4lDecodePerRowVerification(run_timing: bool) !void {
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (run_timing and !speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -911,7 +911,7 @@ pub fn runHint4lDecodePerRowVerification(run_timing: bool) !void {
         s2_rows_opt[2] orelse return error.MissingS2M3Row,
     };
 
-    var speed_gate: harness.SpeedGateTracker = .{};
+    var speed_gate: harness.SpeedGate = .{};
 
     // ── A. Stage-1 Rows: L79 (M=1), L95 (M=2), L35 (M=3) at full E=256 + min E=1 ─
     for (s1_rows, 0..) |row, mi| {
@@ -961,13 +961,13 @@ pub fn runHint4lDecodePerRowVerification(run_timing: bool) !void {
 
             var v1 = try compileV1Stage2(allocator, &ctx, row, m, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out1.view);
             defer v1.deinit(allocator);
-            _ = try dispatchS2V1(&ctx, &v1, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out1.view, false);
-            _ = try dispatchS2V2(&ctx, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out2.view, false);
+            try dispatchS2V1(&ctx, &v1, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out1.view);
+            _ = try dispatchS2V2(&ctx, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out2.view);
             const outs = [_]harness.OutputPair{.{ .name = "out_s2_syn", .v1 = out1, .v2 = out2 }};
             try harness.verifyAllOutputsExact(&outs, "h4_s2_syn");
         }
 
-        // Full served E=256 parity + optional A/B/B/A
+        // Full served E=256 parity + optional standard speed gate
         try arena.reset();
         const e_full: i32 = @intCast(h4dec.HINT4L_DECODE_S2_DOMAIN.max_e);
         const act_rot = try arena.allocTensor(&.{ tr_i, S2_INTER }, .bfloat16);
@@ -994,43 +994,46 @@ pub fn runHint4lDecodePerRowVerification(run_timing: bool) !void {
 
         var v1 = try compileV1Stage2(allocator, &ctx, row, m, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out1.view);
         defer v1.deinit(allocator);
-        _ = try dispatchS2V1(&ctx, &v1, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out1.view, false);
-        const r2 = try dispatchS2V2(&ctx, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out2.view, false);
-        try std.testing.expectEqualStrings(row.v2_graph.?, r2.res.graph_name);
+        try dispatchS2V1(&ctx, &v1, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out1.view);
+        const r2 = try dispatchS2V2(&ctx, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out2.view);
+        try std.testing.expectEqualStrings(row.v2_graph.?, r2.graph_name);
 
         const outs = [_]harness.OutputPair{.{ .name = "out_s2_rec", .v1 = out1, .v2 = out2 }};
         try harness.verifyAllOutputsExact(&outs, "h4_s2_rec");
 
         if (run_timing) {
-            var warm_us: f64 = 0.0;
-            var warm_n: usize = 0;
-            while (warm_us < 60_000.0 or warm_n < ABBA_WARMUP) : (warm_n += 1) {
-                warm_us += try dispatchS2V1(&ctx, &v1, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out1.view, true);
-                warm_us += (try dispatchS2V2(&ctx, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out2.view, true)).us;
-            }
-            var t_v1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-            var t_v2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-            var idx_s: usize = 0;
-            for (0..ABBA_ROUNDS) |_| {
-                for (0..ABBA_ITERS_PER_ROUND) |_| {
-                    t_v1[idx_s] = try dispatchS2V1(&ctx, &v1, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out1.view, true);
-                    t_v2[idx_s] = (try dispatchS2V2(&ctx, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out2.view, true)).us;
-                    idx_s += 1;
+            var lbl_buf: [160]u8 = undefined;
+            const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:M{d}_E{d}", .{ row.record_line, row.v2_graph.?, m, e_full }) catch row.v2_graph.?;
+            const Arm = struct {
+                c: *qs.Context,
+                v1p: *const CompiledV1,
+                act_rot: qs.Tensor,
+                w_dn: qs.Tensor,
+                ms_dn: qs.Tensor,
+                ws_dn: qs.Tensor,
+                inds: qs.Tensor,
+                scores: qs.Tensor,
+                w_sdn: qs.Tensor,
+                ws_sdn: qs.Tensor,
+                gate: qs.Tensor,
+                out1: qs.Tensor,
+                out2: qs.Tensor,
+                fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                    const ins = [_]qs.Tensor{ a.act_rot, a.w_dn, a.ms_dn, a.ws_dn, a.inds, a.scores, a.w_sdn, a.ws_sdn, a.gate };
+                    const outs_a = [_]qs.Tensor{a.out1};
+                    try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins, &outs_a, .{ h4dec.S2_N_BLOCKS * h4dec.S2_NT, 1, 1 }, .{ h4dec.S2_NT, 1, 1 }, null);
                 }
-                for (0..ABBA_ITERS_PER_ROUND) |_| {
-                    t_v2[idx_s] = (try dispatchS2V2(&ctx, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out2.view, true)).us;
-                    t_v1[idx_s] = try dispatchS2V1(&ctx, &v1, act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate, out1.view, true);
-                    idx_s += 1;
+                fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try h4dec.encodeHint4lMoeDecodeS2WsumInlineShared(a.c.dev, &a.c.pipelines, enc, .{
+                        .act_rot = a.act_rot, .w_dn = a.w_dn, .ms_dn = a.ms_dn, .ws_dn = a.ws_dn,
+                        .inds = a.inds, .scores = a.scores, .w_sdn = a.w_sdn, .ws_sdn = a.ws_sdn, .gate = a.gate, .out = a.out2,
+                    });
                 }
-            }
-            const med1 = medianUs(&t_v1);
-            const med2 = medianUs(&t_v2);
-            const calls: f64 = @floatFromInt(row.p01_cnt + row.short_cnt);
-            std.debug.print(
-                "    [H4DEC-SHAPE] L{d} M={d} E={d} calls={d} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x (0-ULP)\n",
-                .{ row.record_line, m, e_full, row.p01_cnt + row.short_cnt, med1, med2, med1 / med2 },
-            );
-            _ = speed_gate.recordRow(row.record_line, row.base_name, row.v2_graph.?, med1, med2, calls);
+            };
+            _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, lbl, Arm{
+                .c = &ctx, .v1p = &v1, .act_rot = act_rot, .w_dn = w_dn, .ms_dn = ms_dn, .ws_dn = ws_dn,
+                .inds = inds, .scores = scores, .w_sdn = w_sdn, .ws_sdn = ws_sdn, .gate = gate, .out1 = out1.view, .out2 = out2.view,
+            }, Arm.encOld, Arm.encNew, &.{}, .{});
         }
     }
 
@@ -1039,6 +1042,8 @@ pub fn runHint4lDecodePerRowVerification(run_timing: bool) !void {
 
     if (run_timing) {
         try speed_gate.finish(6, "PR11-HINT4L-DECODE");
+        try harness.doneSpeedGate();
+        speed_done = true;
     } else {
         std.debug.print("[HINT4L-DECODE-PARITY] PASS 6/6 served rows (L79, L95, L35, L80, L96, L36), full E=256 + synthetic edges + 6/6 GPU mutants (0-ULP)\n", .{});
     }

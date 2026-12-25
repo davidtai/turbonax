@@ -73,6 +73,12 @@ pub const GROUPED_S2_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.nax_int8_hint4l_moe_s2_reuse2_bf16_metal_math_mode,
 };
 
+pub const GROUPED_S2_F32_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint4l_moe_s2_reuse2_f32_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint4l_moe_s2_reuse2_f32_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint4l_moe_s2_reuse2_f32_metal_math_mode,
+};
+
 fn bufSlot(comptime root: fusion.tree.Root, comptime name: []const u8) u32 {
     const abi = comptime blk: {
         @setEvalBranchQuota(200_000);
@@ -423,6 +429,25 @@ pub const HINT4L_GROUPED_S2_CONTRACT: op_contract.OpContract(Hint4lGroupedS2Arg,
     .dims = validateHint4lGroupedS2Dims,
 };
 
+pub const HINT4L_GROUPED_S2_F32_CONTRACT: op_contract.OpContract(Hint4lGroupedS2Arg, dispatch.Route, void, Hint4lGroupedS2Dims) = .{
+    .args = .init(.{
+        .x_rot = roArg(op_contract.Rank.exact(2), DT_BF16),
+        .w = roArg(op_contract.Rank.exact(3), DT_U8),
+        .ms = roArg(op_contract.Rank.exact(3), DT_U64),
+        .ws = roArg(op_contract.Rank.exact(3), DT_F32),
+        .active_exp = roArg(op_contract.Rank.exact(1), DT_U32),
+        .exp_off = roArg(op_contract.Rank.exact(1), DT_U32),
+        .num_active = roArg(op_contract.Rank.exact(1), DT_U32),
+        .sorted_pair = roArg(op_contract.Rank.exact(1), DT_U32),
+        .scores = roArg(op_contract.Rank.range(1, 2), DT_BF16),
+        .y = woArg(op_contract.Rank.exact(2), DT_F32),
+    }),
+    .kernels = .init(.{
+        .metal = &.{GROUPED_S2_F32_BUNDLE.fn_name_z},
+    }),
+    .dims = validateHint4lGroupedS2Dims,
+};
+
 pub fn encodeHint4lMoeGroupedS2WithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -475,6 +500,58 @@ pub fn encodeHint4lMoeGroupedS2WithPso(
     };
 }
 
+pub fn encodeHint4lMoeGroupedS2F32WithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Hint4lGroupedS2Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const facts: op_contract.Facts(Hint4lGroupedS2Arg) = .init(.{
+        .x_rot = spec.x_rot.facts(),
+        .w = spec.w.facts(),
+        .ms = spec.ms.facts(),
+        .ws = spec.ws.facts(),
+        .active_exp = spec.active_exp.facts(),
+        .exp_off = spec.exp_off.facts(),
+        .num_active = spec.num_active.facts(),
+        .sorted_pair = spec.sorted_pair.facts(),
+        .scores = spec.scores.facts(),
+        .y = spec.y.facts(),
+    });
+    const v = try op_contract.validate(&HINT4L_GROUPED_S2_F32_CONTRACT, .metal, &facts, {});
+    if (pso.kernel_id != op_contract.kernelId(GROUPED_S2_F32_BUNDLE.fn_name_z)) return error.UnvalidatedDispatch;
+    if (pso.simd_width != 32) return error.OccupancyFloorFailed;
+    if (pso.max_tg_threads < 32 * S2_SGS) return error.OccupancyFloorFailed;
+
+    const root = graphs.graph_nax_int8_hint4l_moe_s2_reuse2_f32.single;
+    comptime assertZeroParams(root);
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.x_rot, comptime bufSlot(root, "x_rot"));
+    try enc.setTensorReadOnly(spec.w, comptime bufSlot(root, "w"));
+    try enc.setTensorReadOnly(spec.ms, comptime bufSlot(root, "ms"));
+    try enc.setTensorReadOnly(spec.ws, comptime bufSlot(root, "ws"));
+    try enc.setTensorReadOnly(spec.active_exp, comptime bufSlot(root, "active_exp"));
+    try enc.setTensorReadOnly(spec.exp_off, comptime bufSlot(root, "exp_off"));
+    try enc.setTensorReadOnly(spec.num_active, comptime bufSlot(root, "num_active"));
+    try enc.setTensorReadOnly(spec.sorted_pair, comptime bufSlot(root, "sorted_pair"));
+    try enc.setTensorReadOnly(spec.scores, comptime bufSlot(root, "scores"));
+    try enc.setTensor(spec.y, comptime bufSlot(root, "y"));
+
+    const grid: [3]u32 = .{ 1, S2_N_BLOCKS, v.dims.max_u };
+    const tg: [3]u32 = .{ 32, S2_SGS, 1 };
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = "nax_int8_hint4l_moe_s2_reuse2_f32",
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = 0,
+        },
+    };
+}
+
 pub fn encodeHint4lMoeGroupedS2(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -483,6 +560,16 @@ pub fn encodeHint4lMoeGroupedS2(
 ) dispatch.DispatchError!dispatch.DispatchResult {
     const pso = try cache.getOrCompileBundle(dev, GROUPED_S2_BUNDLE);
     return encodeHint4lMoeGroupedS2WithPso(enc, pso, spec);
+}
+
+pub fn encodeHint4lMoeGroupedS2F32(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint4lGroupedS2Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const pso = try cache.getOrCompileBundle(dev, GROUPED_S2_F32_BUNDLE);
+    return encodeHint4lMoeGroupedS2F32WithPso(enc, pso, spec);
 }
 
 fn fakeFacts(shape: []const i32, dtype: op_contract.DType, buf_id: usize, byte_offset: usize) op_contract.ArgFacts {

@@ -980,13 +980,7 @@ pub fn gemmI8NarrowMulti3(
     return gemmI8NarrowMulti3WithOpts(xq0, xs0, xq1, xs1, xq2, xs2, wq, ws, n0, n01, out, 64, narrow_nsg, s);
 }
 
-// ── Parity & Microbench for TNX_H8_GEMV_FAST (`1`, `2`, `3`, `4`) ──
-
-fn nowMsGemv() f64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
-}
+// ── Parity for TNX_H8_GEMV_FAST (`1`, `2`, `3`, `4`) ──
 
 const DiffStats = struct {
     max_abs: f64,
@@ -1028,12 +1022,11 @@ fn compareGemvOutputs(a_arr: mlx.mlx_array, b_arr: mlx.mlx_array, out_dt: mlx.ml
     return .{ .max_abs = max_abs, .bit_diffs = bit_diffs };
 }
 
-fn benchFastGemvShape(
+fn checkFastGemvShape(
     n_cnt: usize,
     k_cnt: usize,
     out_dt: mlx.mlx_dtype,
     ms_list: []const usize,
-    run_bench: bool,
     seed: u64,
     s: mlx.mlx_stream,
 ) !bool {
@@ -1059,7 +1052,6 @@ fn benchFastGemvShape(
         .bfloat16 => "bf16",
         else => "f16",
     };
-    const out_elem_bytes: f64 = if (out_dt == .float32) 4.0 else 2.0;
 
     var all_ok = true;
     for (ms_list) |m_cnt| {
@@ -1083,43 +1075,15 @@ fn benchFastGemvShape(
         defer _ = mlx.mlx_array_free(y_ref);
         try mlx.check(mlx.mlx_array_eval(y_ref));
 
-        const bytes: f64 = @as(f64, @floatFromInt(n_cnt * k_cnt)) +
-            @as(f64, @floatFromInt(nb * n_cnt * 4)) +
-            @as(f64, @floatFromInt(m_cnt * k_cnt * 2)) +
-            @as(f64, @floatFromInt(m_cnt * n_cnt)) * out_elem_bytes;
-
-        for ([_]u8{ 0, 1, 2, 3, 4 }) |mode| {
-            var stats = DiffStats{ .max_abs = 0.0, .bit_diffs = 0 };
-            if (mode != 0) {
-                const y_got = try gemvHint8PreRotatedWithFastMode(x_rot, wq_arr, ws_arr, out_dt, 4, mode, s);
-                defer _ = mlx.mlx_array_free(y_got);
-                try mlx.check(mlx.mlx_array_eval(y_got));
-                stats = try compareGemvOutputs(y_ref, y_got, out_dt, m_cnt * n_cnt);
-                if (stats.max_abs > 1e-5 or (mode == 4 and stats.bit_diffs != 0)) {
-                    all_ok = false;
-                    std.debug.print("[hint8_gemv] PARITY FAIL M={d} {d}x{d} ({s}) mode={d}: max_abs={e:.3} bit_diffs={d}\n", .{
-                        m_cnt, n_cnt, k_cnt, dt_label, mode, stats.max_abs, stats.bit_diffs,
-                    });
-                }
-            }
-            if (run_bench) {
-                const warm: usize = 2;
-                const iters: usize = 5;
-                for (0..warm) |_| {
-                    const yw = try gemvHint8PreRotatedWithFastMode(x_rot, wq_arr, ws_arr, out_dt, 4, mode, s);
-                    try mlx.check(mlx.mlx_array_eval(yw));
-                    _ = mlx.mlx_array_free(yw);
-                }
-                const t0 = nowMsGemv();
-                for (0..iters) |_| {
-                    const yt = try gemvHint8PreRotatedWithFastMode(x_rot, wq_arr, ws_arr, out_dt, 4, mode, s);
-                    try mlx.check(mlx.mlx_array_eval(yt));
-                    _ = mlx.mlx_array_free(yt);
-                }
-                const ms = (nowMsGemv() - t0) / @as(f64, @floatFromInt(iters));
-                const gb_s = bytes / (ms * 1_000_000.0);
-                std.debug.print("[hint8_gemv] M={d} {d}x{d} ({s}) mode={d}: {d:.3} ms ({d:.1} GB/s, {d:.1}% 819GB/s) max_abs={e:.2} bit_diffs={d}\n", .{
-                    m_cnt, n_cnt, k_cnt, dt_label, mode, ms, gb_s, 100.0 * gb_s / 819.0, stats.max_abs, stats.bit_diffs,
+        for ([_]u8{ 1, 2, 3, 4 }) |mode| {
+            const y_got = try gemvHint8PreRotatedWithFastMode(x_rot, wq_arr, ws_arr, out_dt, 4, mode, s);
+            defer _ = mlx.mlx_array_free(y_got);
+            try mlx.check(mlx.mlx_array_eval(y_got));
+            const stats = try compareGemvOutputs(y_ref, y_got, out_dt, m_cnt * n_cnt);
+            if (stats.max_abs > 1e-5 or (mode == 4 and stats.bit_diffs != 0)) {
+                all_ok = false;
+                std.debug.print("[hint8_gemv] PARITY FAIL M={d} {d}x{d} ({s}) mode={d}: max_abs={e:.3} bit_diffs={d}\n", .{
+                    m_cnt, n_cnt, k_cnt, dt_label, mode, stats.max_abs, stats.bit_diffs,
                 });
             }
         }
@@ -1132,19 +1096,19 @@ pub fn suiteParity() !void {
     return runParityTests(mlx.gpuStream());
 }
 
-/// Parity + microbench for `TNX_H8_GEMV_FAST=1,2,3,4` on Qwen4 dense trunk & card LM-head shapes
+/// Parity for `TNX_H8_GEMV_FAST=1,2,3,4` on Qwen4 dense trunk & card LM-head shapes
 /// (`248320x2048` f32, `12288x2048` bf16, `2048x4096` bf16 at `M = 1, 4, 8`, plus odd-N edge tail).
 pub fn runParityTests(s: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     var ok = true;
     const ms_all = [_]usize{ 1, 4, 8 };
     const ms_edge = [_]usize{ 1, 4 };
-    ok = (try benchFastGemvShape(2053, 2048, .float32, &ms_edge, false, 0xF101, s)) and ok;
-    ok = (try benchFastGemvShape(2053, 2048, .bfloat16, &ms_edge, false, 0xF102, s)) and ok;
-    ok = (try benchFastGemvShape(12288, 2048, .bfloat16, &ms_all, true, 0xF201, s)) and ok;
-    ok = (try benchFastGemvShape(2048, 4096, .bfloat16, &ms_all, true, 0xF202, s)) and ok;
-    ok = (try benchFastGemvShape(248320, 2048, .float32, &ms_all, true, 0xF203, s)) and ok;
-    std.debug.print("gpu-nax hint8_gemv: TNX_H8_GEMV_FAST=1,2,3,4 parity & bench -> {s}\n", .{
+    ok = (try checkFastGemvShape(2053, 2048, .float32, &ms_edge, 0xF101, s)) and ok;
+    ok = (try checkFastGemvShape(2053, 2048, .bfloat16, &ms_edge, 0xF102, s)) and ok;
+    ok = (try checkFastGemvShape(12288, 2048, .bfloat16, &ms_all, 0xF201, s)) and ok;
+    ok = (try checkFastGemvShape(2048, 4096, .bfloat16, &ms_all, 0xF202, s)) and ok;
+    ok = (try checkFastGemvShape(248320, 2048, .float32, &ms_all, 0xF203, s)) and ok;
+    std.debug.print("gpu-nax hint8_gemv: TNX_H8_GEMV_FAST=1,2,3,4 parity -> {s}\n", .{
         if (ok) "ok" else "FAIL",
     });
     if (!ok) return error.ParityTestFailed;

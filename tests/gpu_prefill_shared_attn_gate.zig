@@ -8,7 +8,7 @@
 //! Compiles verbatim v1 Metal sources directly (zero copies, zero edits to `src/`), runs
 //! distinct-sentinel guarded 0-ULP bit-exact verification across served & boundary shapes
 //! (including joined `qkvi` + direct KV cache write at non-zero `kv_write_off`), kills GPU
-//! kernel mutants, and runs paired 1-process A/B/B/A timing on `m512-2`.
+//! kernel mutants, and runs standard speed gating via `gpu_gate_harness.zig`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -24,12 +24,6 @@ const assertGuardedEqualAndUntouched = harness.assertGuardedEqualAndUntouched;
 const fillDeterministicBf16 = harness.fillDeterministicBf16;
 const fillDeterministicF32 = harness.fillDeterministicF32;
 const splitmix64 = harness.splitmix64;
-const medianUs = harness.medianUs;
-
-const ABBA_WARMUP = harness.ABBA_WARMUP;
-const ABBA_ROUNDS = harness.ABBA_ROUNDS;
-const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
-const ABBA_CALLS_PER_ARM = harness.ABBA_CALLS_PER_ARM;
 
 const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
 const v1_epilogue_src = @embedFile("v1_epilogue_metal");
@@ -166,7 +160,7 @@ fn verifyDenseStage1(
     ctx: *qs.Context,
     arena: *qs.Arena,
     run_abba: bool,
-    tracker: *harness.SpeedGateTracker,
+    gate: *harness.SpeedGate,
 ) !void {
     const v1_msl = try buildV1DenseStage1Msl(allocator);
     defer allocator.free(v1_msl);
@@ -215,8 +209,8 @@ fn verifyDenseStage1(
         const tg = [3]u32{ 256, 1, 1 };
 
         const runV1 = struct {
-            fn f(c: *qs.Context, pso: qs.Pipeline, t_xq: qs.Tensor, sh_p: *const [2]i32, t_w: qs.Tensor, t_xs: qs.Tensor, t_ws: qs.Tensor, t_aq: qs.Tensor, t_as: qs.Tensor, g: [3]u32, b: [3]u32) !f64 {
-                var cb = try c.beginCommandBuffer(true);
+            fn f(c: *qs.Context, pso: qs.Pipeline, t_xq: qs.Tensor, sh_p: *const [2]i32, t_w: qs.Tensor, t_xs: qs.Tensor, t_ws: qs.Tensor, t_aq: qs.Tensor, t_as: qs.Tensor, g: [3]u32, b: [3]u32) !void {
+                var cb = try c.beginCommandBuffer(false);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
                 try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
@@ -229,14 +223,13 @@ fn verifyDenseStage1(
                 try enc.setTensor(t_as, 6);
                 try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, g, b);
                 enc.end();
-                const tm = try cb.commitAndWait();
-                return tm.elapsedMs() * 1000.0;
+                _ = try cb.commitAndWait();
             }
         }.f;
 
         const runV2 = struct {
-            fn f(c: *qs.Context, t_xq: qs.Tensor, t_w: qs.Tensor, t_xs: qs.Tensor, t_ws: qs.Tensor, t_aq: qs.Tensor, t_as: qs.Tensor) !f64 {
-                var cb = try c.beginCommandBuffer(true);
+            fn f(c: *qs.Context, t_xq: qs.Tensor, t_w: qs.Tensor, t_xs: qs.Tensor, t_ws: qs.Tensor, t_aq: qs.Tensor, t_as: qs.Tensor) !void {
+                var cb = try c.beginCommandBuffer(false);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
                 _ = try nax_int8.encodeMoeDenseStage1SwigluQuantB256(c.dev, &c.pipelines, &enc, .{
@@ -248,35 +241,72 @@ fn verifyDenseStage1(
                     .act_s = t_as,
                 });
                 enc.end();
-                const tm = try cb.commitAndWait();
-                return tm.elapsedMs() * 1000.0;
+                _ = try cb.commitAndWait();
             }
         }.f;
 
-        _ = try runV1(ctx, v1_pso, xq, &xq_shape, w_gu, xs, ws_gu, aq_v1.view, as_v1.view, grid, tg);
-        _ = try runV2(ctx, xq, w_gu, xs, ws_gu, aq_v2.view, as_v2.view);
+        try runV1(ctx, v1_pso, xq, &xq_shape, w_gu, xs, ws_gu, aq_v1.view, as_v1.view, grid, tg);
+        try runV2(ctx, xq, w_gu, xs, ws_gu, aq_v2.view, as_v2.view);
 
         try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(aq_v1, aq_v2, "L129 dense_stage1 act_q"));
         try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(as_v1, as_v2, "L129 dense_stage1 act_s"));
 
         if (run_abba) {
-            for (0..ABBA_WARMUP) |_| {
-                _ = try runV1(ctx, v1_pso, xq, &xq_shape, w_gu, xs, ws_gu, aq_v1.view, as_v1.view, grid, tg);
-                _ = try runV2(ctx, xq, w_gu, xs, ws_gu, aq_v2.view, as_v2.view);
-            }
-            var s_v1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-            var s_v2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-            var k1: usize = 0;
-            var k2: usize = 0;
-            for (0..ABBA_ROUNDS) |_| {
-                for (0..ABBA_ITERS_PER_ROUND) |_| { s_v1[k1] = try runV1(ctx, v1_pso, xq, &xq_shape, w_gu, xs, ws_gu, aq_v1.view, as_v1.view, grid, tg); k1 += 1; }
-                for (0..ABBA_ITERS_PER_ROUND) |_| { s_v2[k2] = try runV2(ctx, xq, w_gu, xs, ws_gu, aq_v2.view, as_v2.view); k2 += 1; }
-                for (0..ABBA_ITERS_PER_ROUND) |_| { s_v2[k2] = try runV2(ctx, xq, w_gu, xs, ws_gu, aq_v2.view, as_v2.view); k2 += 1; }
-                for (0..ABBA_ITERS_PER_ROUND) |_| { s_v1[k1] = try runV1(ctx, v1_pso, xq, &xq_shape, w_gu, xs, ws_gu, aq_v1.view, as_v1.view, grid, tg); k1 += 1; }
-            }
-            const m1 = medianUs(&s_v1);
-            const m2 = medianUs(&s_v2);
-            _ = tracker.recordRow(129, "hint8_moe_dense_stage1_swiglu_quant_b256", "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", m1, m2, @floatFromInt(sh.calls));
+            const Ctx = struct {
+                ctx: *qs.Context,
+                v1_pso: qs.Pipeline,
+                xq: qs.Tensor,
+                xq_shape: [2]i32,
+                w_gu: qs.Tensor,
+                xs: qs.Tensor,
+                ws_gu: qs.Tensor,
+                aq: qs.Tensor,
+                as_t: qs.Tensor,
+                grid: [3]u32,
+                tg: [3]u32,
+            };
+            var rc: Ctx = .{
+                .ctx = ctx,
+                .v1_pso = v1_pso,
+                .xq = xq,
+                .xq_shape = xq_shape,
+                .w_gu = w_gu,
+                .xs = xs,
+                .ws_gu = ws_gu,
+                .aq = aq_v2.view,
+                .as_t = as_v2.view,
+                .grid = grid,
+                .tg = tg,
+            };
+            const encOld = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    enc.setPipeline(s.v1_pso);
+                    try enc.setTensor(s.xq, 0);
+                    try enc.setValue([2]i32, &s.xq_shape, 1);
+                    try enc.setTensor(s.w_gu, 2);
+                    try enc.setTensor(s.xs, 3);
+                    try enc.setTensor(s.ws_gu, 4);
+                    try enc.setTensor(s.aq, 5);
+                    try enc.setTensor(s.as_t, 6);
+                    try enc.dispatchThreadgroups(s.grid, s.tg);
+                }
+            }.f;
+            const encNew = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    _ = try nax_int8.encodeMoeDenseStage1SwigluQuantB256(s.ctx.dev, &s.ctx.pipelines, enc, .{
+                        .xq = s.xq,
+                        .w_gu = s.w_gu,
+                        .xs = s.xs,
+                        .ws_gu = s.ws_gu,
+                        .act_q = s.aq,
+                        .act_s = s.as_t,
+                    });
+                }
+            }.f;
+            var label_buf: [96]u8 = undefined;
+            const label = std.fmt.bufPrint(&label_buf, "L129 dense_stage1 M={d}", .{sh.m}) catch "L129 dense_stage1";
+            const parity = [_]harness.ParityBuffer{ harness.parityBuffer("act_q", aq_v2.view), harness.parityBuffer("act_s", as_v2.view) };
+            _ = try harness.runStandardSpeedRow(allocator, gate, ctx, label, &rc, encOld, encNew, &parity, .{});
         }
     }
 
@@ -380,7 +410,7 @@ fn verifyAttnGateMulQuant(
     ctx: *qs.Context,
     arena: *qs.Arena,
     run_abba: bool,
-    tracker: *harness.SpeedGateTracker,
+    gate: *harness.SpeedGate,
 ) !void {
     for ([_]struct { line: u32, q_stride: u32 }{
         .{ .line = 215, .q_stride = 9856 },
@@ -431,8 +461,8 @@ fn verifyAttnGateMulQuant(
             const tg = [3]u32{ 256, 1, 1 };
 
             const runV1 = struct {
-                fn f(c: *qs.Context, pso: qs.Pipeline, t_a: qs.Tensor, sh_p: *const [4]i32, t_q: qs.Tensor, t_xq: qs.Tensor, t_xs: qs.Tensor, g: [3]u32, b: [3]u32) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
+                fn f(c: *qs.Context, pso: qs.Pipeline, t_a: qs.Tensor, sh_p: *const [4]i32, t_q: qs.Tensor, t_xq: qs.Tensor, t_xs: qs.Tensor, g: [3]u32, b: [3]u32) !void {
+                    var cb = try c.beginCommandBuffer(false);
                     defer cb.release();
                     var enc = try cb.beginComputeConcurrent();
                     try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
@@ -443,14 +473,13 @@ fn verifyAttnGateMulQuant(
                     try enc.setTensor(t_xs, 4);
                     try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, g, b);
                     enc.end();
-                    const tm = try cb.commitAndWait();
-                    return tm.elapsedMs() * 1000.0;
+                    _ = try cb.commitAndWait();
                 }
             }.f;
 
             const runV2 = struct {
-                fn f(c: *qs.Context, t_a: qs.Tensor, t_q: qs.Tensor, t_xq: qs.Tensor, t_xs: qs.Tensor) !f64 {
-                    var cb = try c.beginCommandBuffer(true);
+                fn f(c: *qs.Context, t_a: qs.Tensor, t_q: qs.Tensor, t_xq: qs.Tensor, t_xs: qs.Tensor) !void {
+                    var cb = try c.beginCommandBuffer(false);
                     defer cb.release();
                     var enc = try cb.beginComputeConcurrent();
                     _ = try qsa.encodeAttnGateMulQuantPrefill(c.dev, &c.pipelines, &enc, .{
@@ -460,33 +489,64 @@ fn verifyAttnGateMulQuant(
                         .xs = t_xs,
                     });
                     enc.end();
-                    const tm = try cb.commitAndWait();
-                    return tm.elapsedMs() * 1000.0;
+                    _ = try cb.commitAndWait();
                 }
             }.f;
 
-            _ = try runV1(ctx, v1_pso, attn_out, &attn_shape, q_proj, xq_v1.view, xs_v1.view, grid, tg);
-            _ = try runV2(ctx, attn_out, q_proj, xq_v2.view, xs_v2.view);
+            try runV1(ctx, v1_pso, attn_out, &attn_shape, q_proj, xq_v1.view, xs_v1.view, grid, tg);
+            try runV2(ctx, attn_out, q_proj, xq_v2.view, xs_v2.view);
 
             try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(xq_v1, xq_v2, "L215/L729 attn_gate_mul_quant xq"));
             try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(xs_v1, xs_v2, "L215/L729 attn_gate_mul_quant xs"));
 
             if (run_abba) {
-                for (0..ABBA_WARMUP) |_| {
-                    _ = try runV1(ctx, v1_pso, attn_out, &attn_shape, q_proj, xq_v1.view, xs_v1.view, grid, tg);
-                    _ = try runV2(ctx, attn_out, q_proj, xq_v2.view, xs_v2.view);
-                }
-                var s_v1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                var s_v2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                var k1: usize = 0;
-                var k2: usize = 0;
-                for (0..ABBA_ROUNDS) |_| {
-                    for (0..ABBA_ITERS_PER_ROUND) |_| { s_v1[k1] = try runV1(ctx, v1_pso, attn_out, &attn_shape, q_proj, xq_v1.view, xs_v1.view, grid, tg); k1 += 1; }
-                    for (0..ABBA_ITERS_PER_ROUND) |_| { s_v2[k2] = try runV2(ctx, attn_out, q_proj, xq_v2.view, xs_v2.view); k2 += 1; }
-                    for (0..ABBA_ITERS_PER_ROUND) |_| { s_v2[k2] = try runV2(ctx, attn_out, q_proj, xq_v2.view, xs_v2.view); k2 += 1; }
-                    for (0..ABBA_ITERS_PER_ROUND) |_| { s_v1[k1] = try runV1(ctx, v1_pso, attn_out, &attn_shape, q_proj, xq_v1.view, xs_v1.view, grid, tg); k1 += 1; }
-                }
-                _ = tracker.recordRow(cfg.line, "tnx_attn_gate_mul_quant_prefill", "qsa_attn_gate_mul_quant_prefill_bf16", medianUs(&s_v1), medianUs(&s_v2), @floatFromInt(sh.calls));
+                const Ctx = struct {
+                    ctx: *qs.Context,
+                    v1_pso: qs.Pipeline,
+                    attn_out: qs.Tensor,
+                    attn_shape: [4]i32,
+                    q_proj: qs.Tensor,
+                    xq: qs.Tensor,
+                    xs: qs.Tensor,
+                    grid: [3]u32,
+                    tg: [3]u32,
+                };
+                var rc: Ctx = .{
+                    .ctx = ctx,
+                    .v1_pso = v1_pso,
+                    .attn_out = attn_out,
+                    .attn_shape = attn_shape,
+                    .q_proj = q_proj,
+                    .xq = xq_v2.view,
+                    .xs = xs_v2.view,
+                    .grid = grid,
+                    .tg = tg,
+                };
+                const encOld = struct {
+                    fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                        enc.setPipeline(s.v1_pso);
+                        try enc.setTensor(s.attn_out, 0);
+                        try enc.setValue([4]i32, &s.attn_shape, 1);
+                        try enc.setTensor(s.q_proj, 2);
+                        try enc.setTensor(s.xq, 3);
+                        try enc.setTensor(s.xs, 4);
+                        try enc.dispatchThreadgroups(s.grid, s.tg);
+                    }
+                }.f;
+                const encNew = struct {
+                    fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                        _ = try qsa.encodeAttnGateMulQuantPrefill(s.ctx.dev, &s.ctx.pipelines, enc, .{
+                            .attn_out = s.attn_out,
+                            .q_proj = s.q_proj,
+                            .xq = s.xq,
+                            .xs = s.xs,
+                        });
+                    }
+                }.f;
+                var label_buf: [96]u8 = undefined;
+                const label = std.fmt.bufPrint(&label_buf, "L{d} attn_gate_mul_quant M={d} qs={d}", .{ cfg.line, sh.m, cfg.q_stride }) catch "attn_gate_mul_quant";
+                const parity = [_]harness.ParityBuffer{ harness.parityBuffer("xq", xq_v2.view), harness.parityBuffer("xs", xs_v2.view) };
+                _ = try harness.runStandardSpeedRow(allocator, gate, ctx, label, &rc, encOld, encNew, &parity, .{});
             }
         }
     }
@@ -583,7 +643,7 @@ fn verifyAttnPrefillQkvPrepQuant(
     ctx: *qs.Context,
     arena: *qs.Arena,
     run_abba: bool,
-    tracker: *harness.SpeedGateTracker,
+    gate: *harness.SpeedGate,
 ) !void {
     const v1_msl = try buildV1AttnQkvPrepQuantFastMsl(allocator);
     defer allocator.free(v1_msl);
@@ -663,8 +723,8 @@ fn verifyAttnPrefillQkvPrepQuant(
         const tg = [3]u32{ 256, 1, 1 };
 
         const runV1 = struct {
-            fn f(c: *qs.Context, pso: qs.Pipeline, tq: qs.Tensor, sq: *const [3]i64, tk: qs.Tensor, sk: *const [3]i64, tv: qs.Tensor, sv: *const [3]i64, tqn: qs.Tensor, tkn: qs.Tensor, sw: *const [1]i64, tp: qs.Tensor, oqq: qs.Tensor, oqs: qs.Tensor, ook: qs.Tensor, oov: qs.Tensor, g: [3]u32, b: [3]u32) !f64 {
-                var cb = try c.beginCommandBuffer(true);
+            fn f(c: *qs.Context, pso: qs.Pipeline, tq: qs.Tensor, sq: *const [3]i64, tk: qs.Tensor, sk: *const [3]i64, tv: qs.Tensor, sv: *const [3]i64, tqn: qs.Tensor, tkn: qs.Tensor, sw: *const [1]i64, tp: qs.Tensor, oqq: qs.Tensor, oqs: qs.Tensor, ook: qs.Tensor, oov: qs.Tensor, g: [3]u32, b: [3]u32) !void {
+                var cb = try c.beginCommandBuffer(false);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
                 try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
@@ -685,20 +745,18 @@ fn verifyAttnPrefillQkvPrepQuant(
                 try enc.setTensor(oov, 14);
                 try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, g, b);
                 enc.end();
-                const tm = try cb.commitAndWait();
-                return tm.elapsedMs() * 1000.0;
+                _ = try cb.commitAndWait();
             }
         }.f;
 
         const runV2 = struct {
-            fn f(c: *qs.Context, spec: qsa.AttnPrefillQkvPrepSpec) !f64 {
-                var cb = try c.beginCommandBuffer(true);
+            fn f(c: *qs.Context, spec: qsa.AttnPrefillQkvPrepSpec) !void {
+                var cb = try c.beginCommandBuffer(false);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
                 _ = try qsa.encodeAttnPrefillQkvPrepQuant(c.dev, &c.pipelines, &enc, spec);
                 enc.end();
-                const tm = try cb.commitAndWait();
-                return tm.elapsedMs() * 1000.0;
+                _ = try cb.commitAndWait();
             }
         }.f;
 
@@ -720,8 +778,8 @@ fn verifyAttnPrefillQkvPrepQuant(
             .kv_write_off = sh.kv_off,
         };
 
-        _ = try runV1(ctx, v1_pso, q_proj, &q_st, v1_k_view, &k_st, v1_v_view, &v_st, q_norm, k_norm, &w_st, params_buf, qq_v1.view, qs_v1.view, ok_v1.view, ov_v1.view, grid, tg);
-        _ = try runV2(ctx, v2_spec);
+        try runV1(ctx, v1_pso, q_proj, &q_st, v1_k_view, &k_st, v1_v_view, &v_st, q_norm, k_norm, &w_st, params_buf, qq_v1.view, qs_v1.view, ok_v1.view, ov_v1.view, grid, tg);
+        try runV2(ctx, v2_spec);
 
         try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(qq_v1, qq_v2, "L267 qkv_prep_quant q_q"));
         try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(qs_v1, qs_v2, "L267 qkv_prep_quant q_s"));
@@ -762,21 +820,83 @@ fn verifyAttnPrefillQkvPrepQuant(
         }
 
         if (run_abba) {
-            for (0..ABBA_WARMUP) |_| {
-                _ = try runV1(ctx, v1_pso, q_proj, &q_st, v1_k_view, &k_st, v1_v_view, &v_st, q_norm, k_norm, &w_st, params_buf, qq_v1.view, qs_v1.view, ok_v1.view, ov_v1.view, grid, tg);
-                _ = try runV2(ctx, v2_spec);
-            }
-            var s_v1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-            var s_v2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-            var k1: usize = 0;
-            var k2: usize = 0;
-            for (0..ABBA_ROUNDS) |_| {
-                for (0..ABBA_ITERS_PER_ROUND) |_| { s_v1[k1] = try runV1(ctx, v1_pso, q_proj, &q_st, v1_k_view, &k_st, v1_v_view, &v_st, q_norm, k_norm, &w_st, params_buf, qq_v1.view, qs_v1.view, ok_v1.view, ov_v1.view, grid, tg); k1 += 1; }
-                for (0..ABBA_ITERS_PER_ROUND) |_| { s_v2[k2] = try runV2(ctx, v2_spec); k2 += 1; }
-                for (0..ABBA_ITERS_PER_ROUND) |_| { s_v2[k2] = try runV2(ctx, v2_spec); k2 += 1; }
-                for (0..ABBA_ITERS_PER_ROUND) |_| { s_v1[k1] = try runV1(ctx, v1_pso, q_proj, &q_st, v1_k_view, &k_st, v1_v_view, &v_st, q_norm, k_norm, &w_st, params_buf, qq_v1.view, qs_v1.view, ok_v1.view, ov_v1.view, grid, tg); k1 += 1; }
-            }
-            _ = tracker.recordRow(267, "tnx_attn_prefill_qkv_prep_quant_fast", "qsa_attn_prefill_qkv_prep_quant_bf16", medianUs(&s_v1), medianUs(&s_v2), @floatFromInt(sh.calls));
+            const Ctx = struct {
+                ctx: *qs.Context,
+                v1_pso: qs.Pipeline,
+                q_proj: qs.Tensor,
+                q_st: [3]i64,
+                v1_k_view: qs.Tensor,
+                k_st: [3]i64,
+                v1_v_view: qs.Tensor,
+                v_st: [3]i64,
+                q_norm: qs.Tensor,
+                k_norm: qs.Tensor,
+                w_st: [1]i64,
+                params_buf: qs.Tensor,
+                qq: qs.Tensor,
+                qs_t: qs.Tensor,
+                ok: qs.Tensor,
+                ov: qs.Tensor,
+                grid: [3]u32,
+                tg: [3]u32,
+                v2_spec: qsa.AttnPrefillQkvPrepSpec,
+            };
+            var rc: Ctx = .{
+                .ctx = ctx,
+                .v1_pso = v1_pso,
+                .q_proj = q_proj,
+                .q_st = q_st,
+                .v1_k_view = v1_k_view,
+                .k_st = k_st,
+                .v1_v_view = v1_v_view,
+                .v_st = v_st,
+                .q_norm = q_norm,
+                .k_norm = k_norm,
+                .w_st = w_st,
+                .params_buf = params_buf,
+                .qq = qq_v2.view,
+                .qs_t = qs_v2.view,
+                .ok = ok_v2.view,
+                .ov = ov_v2.view,
+                .grid = grid,
+                .tg = tg,
+                .v2_spec = v2_spec,
+            };
+            const encOld = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    enc.setPipeline(s.v1_pso);
+                    try enc.setTensor(s.q_proj, 0);
+                    try enc.setValue([3]i64, &s.q_st, 1);
+                    try enc.setTensor(s.v1_k_view, 2);
+                    try enc.setValue([3]i64, &s.k_st, 3);
+                    try enc.setTensor(s.v1_v_view, 4);
+                    try enc.setValue([3]i64, &s.v_st, 5);
+                    try enc.setTensor(s.q_norm, 6);
+                    try enc.setValue([1]i64, &s.w_st, 7);
+                    try enc.setTensor(s.k_norm, 8);
+                    try enc.setValue([1]i64, &s.w_st, 9);
+                    try enc.setTensor(s.params_buf, 10);
+                    try enc.setTensor(s.qq, 11);
+                    try enc.setTensor(s.qs_t, 12);
+                    try enc.setTensor(s.ok, 13);
+                    try enc.setTensor(s.ov, 14);
+                    try enc.dispatchThreadgroups(s.grid, s.tg);
+                }
+            }.f;
+            const encNew = struct {
+                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    _ = try qsa.encodeAttnPrefillQkvPrepQuant(s.ctx.dev, &s.ctx.pipelines, enc, s.v2_spec);
+                }
+            }.f;
+            var label_buf: [96]u8 = undefined;
+            const label = std.fmt.bufPrint(&label_buf, "L267 qkv_prep_quant S={d}", .{sh.s}) catch "L267 qkv_prep_quant";
+            const parity = [_]harness.ParityBuffer{
+                harness.parityBuffer("q_q", qq_v2.view),
+                harness.parityBuffer("q_s", qs_v2.view),
+                harness.parityBuffer("ok", ok_v2.view),
+                harness.parityBuffer("ov", ov_v2.view),
+            };
+            _ = try harness.runStandardSpeedRow(allocator, gate, ctx, label, &rc, encOld, encNew, &parity, .{});
         }
     }
     // Core-math GPU mutant suite via shared `harness.runGpuMutantSuite` covering BOTH Q path and K path (served S=64).
@@ -920,6 +1040,10 @@ fn verifyAttnPrefillQkvPrepQuant(
 }
 
 pub fn runPrefillSharedAttnVerification(run_abba: bool) !void {
+    if (run_abba) try harness.initSpeedGate();
+    var speed_done = !run_abba;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -929,13 +1053,15 @@ pub fn runPrefillSharedAttnVerification(run_abba: bool) !void {
     var arena = try ctx.createArena(arena_bytes);
     defer arena.deinit();
 
-    var tracker: harness.SpeedGateTracker = .{};
-    try verifyDenseStage1(allocator, &ctx, &arena, run_abba, &tracker);
-    try verifyAttnGateMulQuant(allocator, &ctx, &arena, run_abba, &tracker);
-    try verifyAttnPrefillQkvPrepQuant(allocator, &ctx, &arena, run_abba, &tracker);
+    var gate: harness.SpeedGate = .{};
+    try verifyDenseStage1(allocator, &ctx, &arena, run_abba, &gate);
+    try verifyAttnGateMulQuant(allocator, &ctx, &arena, run_abba, &gate);
+    try verifyAttnPrefillQkvPrepQuant(allocator, &ctx, &arena, run_abba, &gate);
 
     if (run_abba) {
-        try tracker.finish(12, "prefill_shared_attn");
+        try gate.finish(12, "prefill_shared_attn");
+        try harness.doneSpeedGate();
+        speed_done = true;
     }
 }
 
