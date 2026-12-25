@@ -1005,7 +1005,8 @@ fn runAll(do_timing: bool) !void {
     }
 
     // Also verify raised GROUPED_MAX_M = 16 (M=13..16 grouped S1/S2 0-ULP vs verbatim v1 MODE 17)
-    for ([_]u32{ 13, 14, 15, 16 }) |gm| {
+    const grouped_ms = [_]u32{ 13, 14, 15, 16 };
+    for (grouped_ms) |gm| {
         const tp: u32 = gm * 8;
         const mu: u32 = @min(tp, 256);
         var g_inds = try allocInput(&ctx, &.{@intCast(tp)}, .uint32);
@@ -1145,7 +1146,14 @@ fn runAll(do_timing: bool) !void {
         }
     }
     if (do_timing) {
-        try served_gate.finish(served_gate.rows_recorded, "pr62_hybrid_served_L165_L168");
+        const EXPECTED_HYBRID_TIMED_ROWS: usize = comptime blk: {
+            var n: usize = grouped_ms.len;
+            for (cases) |cs| {
+                if (cs.served) n += 1;
+            }
+            break :blk n;
+        };
+        try served_gate.finish(EXPECTED_HYBRID_TIMED_ROWS, "pr62_hybrid_served_L165_L168");
         try harness.doneSpeedGate();
         speed_done = true;
     }

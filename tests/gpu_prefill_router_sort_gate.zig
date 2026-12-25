@@ -3238,7 +3238,6 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
 
     var rows_checked: usize = 0;
     var shapes_checked: usize = 0;
-    var timed_rows: usize = 0;
 
     // ── 1. Recorded Served Rows (12 rows, 31 shapes) ────────────────────────
     for (table.ROWS) |row| {
@@ -3260,9 +3259,7 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
                     try compareSplitNGemmShape(allocator, &ctx, &arena, row, hdr_full, sh.n_dim, 82001 + sh_i, sh.grid, sh.tg, sg_ptr, lbl)
                 else
                     try compareSplitNSoftmaxShape(allocator, &ctx, &arena, row, hdr_full, sh.n_dim, 83001 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &rlog_branches);
-                if (run_timing) {
-                    timed_rows += 1;
-                } else {
+                if (!run_timing) {
                     std.debug.print("  [L{d}] {s} sk={d} M={d:<5} cnt={d:<3} v1==v2 0-ULP EXACT\n", .{ row.record_line, spec.kind, spec.split_k, sh.n_dim, sh.count });
                 }
                 shapes_checked += 1;
@@ -3276,11 +3273,9 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
                 if (std.mem.eql(u8, spec.stage, "tiles")) {
                     const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:P{d}", .{ row.record_line, v2_graph_want, sh.n_dim }) catch v2_graph_want;
                     try compareB256TilesShape(allocator, &ctx, &arena, row, sh.n_dim, 84001 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &b256_branches);
-                    if (run_timing) timed_rows += 1;
                 } else if (std.mem.eql(u8, spec.stage, "hist")) {
                     const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:P{d}", .{ row.record_line, v2_graph_want, sh.n_dim }) catch v2_graph_want;
                     try compareB256HistShape(allocator, &ctx, &arena, row, sh.n_dim, 85001 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &b256_branches);
-                    if (run_timing) timed_rows += 1;
                 } else if (std.mem.eql(u8, spec.stage, "scan")) {
                     // Explicitly cover BOTH paired endpoints (`P=8200 -> 385` AND `P=10232 -> 416` for bucket 0;
                     // `P=141792 -> 2472` for bucket 1) with exact paired counts (2 and 80; 40)!
@@ -3291,12 +3286,10 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
                     for (pairs, 0..) |pr, pi| {
                         const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:P{d}", .{ row.record_line, v2_graph_want, pr.p }) catch v2_graph_want;
                         try compareB256ScanShape(allocator, &ctx, &arena, row, pr.p, 86001 + sh_i * 10 + pi, sh.grid, sh.tg, sg_ptr, lbl, &b256_branches);
-                        if (run_timing) timed_rows += 1;
                     }
                 } else {
                     const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:P{d}", .{ row.record_line, v2_graph_want, sh.n_dim }) catch v2_graph_want;
                     try compareB256ScatterShape(allocator, &ctx, &arena, row, sh.n_dim, 87001 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &b256_branches);
-                    if (run_timing) timed_rows += 1;
                 }
                 shapes_checked += 1;
             }
@@ -3313,7 +3306,6 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
                     try compareParPass1Shape(allocator, &ctx, &arena, row, sh.n_dim, 88101 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &par_branches)
                 else
                     try compareParPass2InvShape(allocator, &ctx, &arena, row, sh.n_dim, 88201 + sh_i, sh.grid, sh.tg, sg_ptr, lbl, &par_branches);
-                if (run_timing) timed_rows += 1;
                 shapes_checked += 1;
             }
             rows_checked += 1;
@@ -3431,7 +3423,26 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
     };
 
     if (run_timing) {
-        try speed_gate.finish(timed_rows, "PR8.prefill_router_sort");
+        const EXPECTED_PR8_TIMED_ROWS: usize = comptime blk: {
+            @setEvalBranchQuota(200_000);
+            var n: usize = 0;
+            for (table.ROWS) |row| {
+                if (row.family == .moe_prefill_router_i8 or row.family == .moe_route_par) {
+                    n += row.shapes.len;
+                } else if (row.family == .moe_route_b256) {
+                    const spec = row.route_b256.?;
+                    for (row.shapes) |sh| {
+                        if (std.mem.eql(u8, spec.stage, "scan") and sh.k_dim == 385) {
+                            n += 2;
+                        } else {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            break :blk n;
+        };
+        try speed_gate.finish(EXPECTED_PR8_TIMED_ROWS, "PR8.prefill_router_sort");
         try harness.doneSpeedGate();
         speed_done = true;
     } else {

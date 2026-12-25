@@ -916,7 +916,15 @@ pub fn runQuantPerRowVerification(run_timing: bool) !void {
     try runGpuMutants(allocator, &ctx, &arena);
 
     if (run_timing) {
-        try gate.finish(total_shapes, "turbonax_quant");
+        const EXPECTED_QUANT_TIMED_ROWS: usize = comptime blk: {
+            @setEvalBranchQuota(200_000);
+            var n: usize = 0;
+            for (table.ROWS) |row| {
+                if (row.family == .quant_rot) n += row.shapes.len;
+            }
+            break :blk n;
+        };
+        try gate.finish(EXPECTED_QUANT_TIMED_ROWS, "turbonax_quant");
         try harness.doneSpeedGate();
         speed_done = true;
     }
