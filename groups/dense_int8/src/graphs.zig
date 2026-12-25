@@ -29,6 +29,12 @@ pub const FOLD_MAX_M: u32 = 70_892; // max recorded served M (L354)
 pub fn foldSmemBytes(k_dim: u32) u32 {
     return (k_dim / FB_BLOCK) * (128 + 64) * 4;
 }
+pub fn foldSplitSmemBytes(k_dim: u32, n_splits: u32) u32 {
+    return ((k_dim / n_splits) / FB_BLOCK) * (128 + 64) * 4;
+}
+pub const SPLITK_REDUCE_TG_THREADS: u32 = 256;
+pub const SPLITK_MIN_SPLITS: u32 = 2;
+pub const SPLITK_MAX_SPLITS: u32 = 16;
 /// Single-owner served `(N, K)` domain for `DenseInt8FoldCore` (all 16 recorded served rows).
 pub const FOLD_SUPPORTED_SHAPES = [_]DenseShapeNk{
     .{ .n = 1664, .k = 2048 },
@@ -96,7 +102,9 @@ const ROOT_OPERAND_CONSTRAINTS: c.OperandConstraints = .{
 const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
+const VT_F16: c.ValueType = .{ .dtype = .float16 };
 const VT_I8: c.ValueType = .{ .dtype = .int8 };
+const VT_I32: c.ValueType = .{ .dtype = .int32 };
 
 const METAL_ONLY_BACKEND: c.BackendImpls = .{
     .metal = .{ .entry_symbol = "qs_fusion_metal", .source_file = "fusion_metal.qk.hpp" },
@@ -173,6 +181,12 @@ pub const DenseNarrowParams = extern struct {
     k_dim: u32,
 };
 
+pub const DenseSplitKReduceParams = extern struct {
+    m_rows: u32,
+    n_cols: u32,
+    n_splits: u32,
+};
+
 const TILES_DENSE = [_]c.TileShape{.{ .m = 1, .n = FB_BLOCK, .k = FB_BLOCK }};
 
 const DENSE_MAP_SLOTS: tree.MapSlotContracts = .{
@@ -189,7 +203,64 @@ const DENSE_MAP_SLOTS: tree.MapSlotContracts = .{
     .store = .{
         .accepted_granularity = .row_segment,
         .accepted_tiles = &TILES_DENSE,
-        .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .accepted_type_pairs = &.{
+            .{ .in = VT_F32, .out = VT_BF16 },
+            .{ .in = VT_F32, .out = VT_F32 },
+        },
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+};
+
+const SPLITK_REDUCE_F32_SLOTS: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_DENSE,
+        .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_DENSE,
+        .accepted_type_pairs = &.{
+            .{ .in = VT_F32, .out = VT_BF16 },
+            .{ .in = VT_F32, .out = VT_F16 },
+            .{ .in = VT_F32, .out = VT_F32 },
+        },
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+};
+
+const SPLITK_REDUCE_I32_SLOTS: tree.MapSlotContracts = .{
+    .in = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_DENSE,
+        .accepted_type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+        .accepted_width_ratio = RATIO_1_1,
+        .accepted_transforms = c.TransformSet.only_none,
+        .available_context = FULL_CONTEXT,
+        .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+        .supports_load_before_prologue = false,
+    },
+    .store = .{
+        .accepted_granularity = .row_segment,
+        .accepted_tiles = &TILES_DENSE,
+        .accepted_type_pairs = &.{
+            .{ .in = VT_I32, .out = VT_BF16 },
+            .{ .in = VT_I32, .out = VT_F16 },
+            .{ .in = VT_I32, .out = VT_F32 },
+        },
         .accepted_width_ratio = RATIO_1_1,
         .accepted_transforms = c.TransformSet.only_none,
         .available_context = FULL_CONTEXT,
@@ -284,6 +355,123 @@ pub const node_fold_64x128_s4_2d_k2048 = makeLoaderNode("dense_fold_64x128_s4_2d
 pub const node_fold_64x128_s0_k1024 = makeLoaderNode("dense_fold_64x128_s0_k1024_loader", "DenseFold64x128S0K1024Loader", &FOLD_IN_OPS);
 pub const node_fold_64x128_s0_k2048 = makeLoaderNode("dense_fold_64x128_s0_k2048_loader", "DenseFold64x128S0K2048Loader", &FOLD_IN_OPS);
 pub const node_fold_store_bf16 = makeStoreNode("dense_fold_bf16_store", "DenseFoldBf16Store");
+
+pub const node_fold_128x64_s3_k2048_sp2 = makeLoaderNode("dense_fold_128x64_s3_k2048_sp2_loader", "DenseFold128x64S3K2048Sp2Loader", &FOLD_IN_OPS);
+pub const node_fold_128x64_s3_k4096_sp2 = makeLoaderNode("dense_fold_128x64_s3_k4096_sp2_loader", "DenseFold128x64S3K4096Sp2Loader", &FOLD_IN_OPS);
+pub const node_fold_128x64_s3_k2048_sp4 = makeLoaderNode("dense_fold_128x64_s3_k2048_sp4_loader", "DenseFold128x64S3K2048Sp4Loader", &FOLD_IN_OPS);
+pub const node_fold_128x64_s3_k4096_sp4 = makeLoaderNode("dense_fold_128x64_s3_k4096_sp4_loader", "DenseFold128x64S3K4096Sp4Loader", &FOLD_IN_OPS);
+pub const node_fold_64x128_s3_2d_k1024_sp2 = makeLoaderNode("dense_fold_64x128_s3_2d_k1024_sp2_loader", "DenseFold64x128S3_2DK1024Sp2Loader", &FOLD_IN_OPS);
+pub const node_fold_64x128_s3_2d_k2048_sp2 = makeLoaderNode("dense_fold_64x128_s3_2d_k2048_sp2_loader", "DenseFold64x128S3_2DK2048Sp2Loader", &FOLD_IN_OPS);
+pub const node_fold_64x128_s3_2d_k4096_sp2 = makeLoaderNode("dense_fold_64x128_s3_2d_k4096_sp2_loader", "DenseFold64x128S3_2DK4096Sp2Loader", &FOLD_IN_OPS);
+pub const node_fold_64x128_s3_2d_k2048_sp4 = makeLoaderNode("dense_fold_64x128_s3_2d_k2048_sp4_loader", "DenseFold64x128S3_2DK2048Sp4Loader", &FOLD_IN_OPS);
+pub const node_fold_64x128_s3_2d_k4096_sp4 = makeLoaderNode("dense_fold_64x128_s3_2d_k4096_sp4_loader", "DenseFold64x128S3_2DK4096Sp4Loader", &FOLD_IN_OPS);
+pub const node_fold_64x128_s0_k1024_sp2 = makeLoaderNode("dense_fold_64x128_s0_k1024_sp2_loader", "DenseFold64x128S0K1024Sp2Loader", &FOLD_IN_OPS);
+pub const node_fold_64x128_s0_k2048_sp2 = makeLoaderNode("dense_fold_64x128_s0_k2048_sp2_loader", "DenseFold64x128S0K2048Sp2Loader", &FOLD_IN_OPS);
+pub const node_fold_64x128_s0_k2048_sp4 = makeLoaderNode("dense_fold_64x128_s0_k2048_sp4_loader", "DenseFold64x128S0K2048Sp4Loader", &FOLD_IN_OPS);
+
+pub const node_fold_store_split_f32: tree.KernelNode = tree.KernelNode.init(
+    "dense_fold_split_f32_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_DENSE,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{woBuf("part", VT_F32)},
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = FB_BLOCK,
+        .cpp_symbol = "DenseFoldSplitF32Store",
+        .cpp_header = "dense_int8/dense_int8_hooks.qkh.hpp",
+    },
+    refStub("dense_fold_split_f32_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+fn makeSplitKReduceLoaderNode(
+    comptime id: []const u8,
+    comptime cpp_symbol: []const u8,
+    comptime vt: c.ValueType,
+) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_DENSE,
+            .type_pairs = &.{.{ .in = vt, .out = vt }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{roBuf("part", vt)},
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = FB_BLOCK,
+            .cpp_symbol = cpp_symbol,
+            .cpp_header = "dense_int8/dense_splitk_reduce_core.qkh.hpp",
+        },
+        refStub(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+fn makeSplitKReduceStoreNode(
+    comptime id: []const u8,
+    comptime cpp_symbol: []const u8,
+    comptime in_vt: c.ValueType,
+    comptime out_vt: c.ValueType,
+    comptime operands: []const c.OperandDecl,
+) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_DENSE,
+            .type_pairs = &.{.{ .in = in_vt, .out = out_vt }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = operands,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = FB_BLOCK,
+            .cpp_symbol = cpp_symbol,
+            .cpp_header = "dense_int8/dense_splitk_reduce_core.qkh.hpp",
+        },
+        refStub(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_splitk_part_f32_loader = makeSplitKReduceLoaderNode("dense_splitk_part_f32_loader", "SplitKPartF32Loader", VT_F32);
+pub const node_splitk_part_i32_loader = makeSplitKReduceLoaderNode("dense_splitk_part_i32_loader", "SplitKPartI32Loader", VT_I32);
+
+pub const node_splitk_plain_bf16_store = makeSplitKReduceStoreNode("dense_splitk_plain_bf16_store", "SplitKReducePlainBf16Store", VT_F32, VT_BF16, &.{woBuf("y", VT_BF16)});
+pub const node_splitk_plain_f16_store = makeSplitKReduceStoreNode("dense_splitk_plain_f16_store", "SplitKReducePlainF16Store", VT_F32, VT_F16, &.{woBuf("y", VT_F16)});
+pub const node_splitk_plain_f32_store = makeSplitKReduceStoreNode("dense_splitk_plain_f32_store", "SplitKReducePlainF32Store", VT_F32, VT_F32, &.{woBuf("y", VT_F32)});
+
+pub const node_splitk_wrow_bf16_store = makeSplitKReduceStoreNode("dense_splitk_wrow_bf16_store", "SplitKReduceWrowBf16Store", VT_F32, VT_BF16, &.{ roBuf("ws", VT_F32), woBuf("y", VT_BF16) });
+pub const node_splitk_wrow_f16_store = makeSplitKReduceStoreNode("dense_splitk_wrow_f16_store", "SplitKReduceWrowF16Store", VT_F32, VT_F16, &.{ roBuf("ws", VT_F32), woBuf("y", VT_F16) });
+pub const node_splitk_wrow_f32_store = makeSplitKReduceStoreNode("dense_splitk_wrow_f32_store", "SplitKReduceWrowF32Store", VT_F32, VT_F32, &.{ roBuf("ws", VT_F32), woBuf("y", VT_F32) });
+
+pub const node_splitk_i32_scale_bf16_store = makeSplitKReduceStoreNode("dense_splitk_i32_scale_bf16_store", "SplitKReduceI32ScaleBf16Store", VT_I32, VT_BF16, &.{ roBuf("xs", VT_F32), roBuf("ws", VT_F32), woBuf("y", VT_BF16) });
+pub const node_splitk_i32_scale_f16_store = makeSplitKReduceStoreNode("dense_splitk_i32_scale_f16_store", "SplitKReduceI32ScaleF16Store", VT_I32, VT_F16, &.{ roBuf("xs", VT_F32), roBuf("ws", VT_F32), woBuf("y", VT_F16) });
+pub const node_splitk_i32_scale_f32_store = makeSplitKReduceStoreNode("dense_splitk_i32_scale_f32_store", "SplitKReduceI32ScaleF32Store", VT_I32, VT_F32, &.{ roBuf("xs", VT_F32), roBuf("ws", VT_F32), woBuf("y", VT_F32) });
 
 pub const node_narrow_row_xs = makeLoaderNode("dense_narrow_row_xs_loader", "DenseNarrowRowXsLoader", &NARROW_IN_OPS);
 pub const node_narrow_blk_xs = makeLoaderNode("dense_narrow_blk_xs_loader", "DenseNarrowBlkXsLoader", &NARROW_IN_OPS);
@@ -437,6 +625,153 @@ pub const graph_dense_i8_narrow_16x64_sg4_xsbm_bf16 = makeDenseGraph(
     &node_narrow_store_bf16,
 );
 
+// Split-K (`SPLIT in {2, 4}`) B256F producer graphs writing `[SPLIT * M, N]` f32 partials.
+pub const graph_dense_i8_fold_128x64_sg8_s3_k2048_sp2_f32 = makeDenseGraph(
+    "dense_i8_fold_128x64_sg8_s3_k2048_sp2_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSplitSmemBytes(2048, 2),
+    &node_fold_128x64_s3_k2048_sp2,
+    &node_fold_store_split_f32,
+);
+pub const graph_dense_i8_fold_128x64_sg8_s3_k4096_sp2_f32 = makeDenseGraph(
+    "dense_i8_fold_128x64_sg8_s3_k4096_sp2_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSplitSmemBytes(4096, 2),
+    &node_fold_128x64_s3_k4096_sp2,
+    &node_fold_store_split_f32,
+);
+pub const graph_dense_i8_fold_128x64_sg8_s3_k2048_sp4_f32 = makeDenseGraph(
+    "dense_i8_fold_128x64_sg8_s3_k2048_sp4_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSplitSmemBytes(2048, 4),
+    &node_fold_128x64_s3_k2048_sp4,
+    &node_fold_store_split_f32,
+);
+pub const graph_dense_i8_fold_128x64_sg8_s3_k4096_sp4_f32 = makeDenseGraph(
+    "dense_i8_fold_128x64_sg8_s3_k4096_sp4_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSplitSmemBytes(4096, 4),
+    &node_fold_128x64_s3_k4096_sp4,
+    &node_fold_store_split_f32,
+);
+pub const graph_dense_i8_fold_64x128_sg8_s3_2d_k1024_sp2_f32 = makeDenseGraph(
+    "dense_i8_fold_64x128_sg8_s3_2d_k1024_sp2_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSplitSmemBytes(1024, 2),
+    &node_fold_64x128_s3_2d_k1024_sp2,
+    &node_fold_store_split_f32,
+);
+pub const graph_dense_i8_fold_64x128_sg8_s3_2d_k2048_sp2_f32 = makeDenseGraph(
+    "dense_i8_fold_64x128_sg8_s3_2d_k2048_sp2_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSplitSmemBytes(2048, 2),
+    &node_fold_64x128_s3_2d_k2048_sp2,
+    &node_fold_store_split_f32,
+);
+pub const graph_dense_i8_fold_64x128_sg8_s3_2d_k4096_sp2_f32 = makeDenseGraph(
+    "dense_i8_fold_64x128_sg8_s3_2d_k4096_sp2_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSplitSmemBytes(4096, 2),
+    &node_fold_64x128_s3_2d_k4096_sp2,
+    &node_fold_store_split_f32,
+);
+pub const graph_dense_i8_fold_64x128_sg8_s3_2d_k2048_sp4_f32 = makeDenseGraph(
+    "dense_i8_fold_64x128_sg8_s3_2d_k2048_sp4_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSplitSmemBytes(2048, 4),
+    &node_fold_64x128_s3_2d_k2048_sp4,
+    &node_fold_store_split_f32,
+);
+pub const graph_dense_i8_fold_64x128_sg8_s3_2d_k4096_sp4_f32 = makeDenseGraph(
+    "dense_i8_fold_64x128_sg8_s3_2d_k4096_sp4_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSplitSmemBytes(4096, 4),
+    &node_fold_64x128_s3_2d_k4096_sp4,
+    &node_fold_store_split_f32,
+);
+pub const graph_dense_i8_fold_64x128_sg8_s0_k1024_sp2_f32 = makeDenseGraph(
+    "dense_i8_fold_64x128_sg8_s0_k1024_sp2_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSplitSmemBytes(1024, 2),
+    &node_fold_64x128_s0_k1024_sp2,
+    &node_fold_store_split_f32,
+);
+pub const graph_dense_i8_fold_64x128_sg8_s0_k2048_sp2_f32 = makeDenseGraph(
+    "dense_i8_fold_64x128_sg8_s0_k2048_sp2_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSplitSmemBytes(2048, 2),
+    &node_fold_64x128_s0_k2048_sp2,
+    &node_fold_store_split_f32,
+);
+pub const graph_dense_i8_fold_64x128_sg8_s0_k2048_sp4_f32 = makeDenseGraph(
+    "dense_i8_fold_64x128_sg8_s0_k2048_sp4_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSplitSmemBytes(2048, 4),
+    &node_fold_64x128_s0_k2048_sp4,
+    &node_fold_store_split_f32,
+);
+
+fn makeSplitKReduceGraph(
+    comptime id: []const u8,
+    comptime acc_vt: c.ValueType,
+    comptime in_node: *const tree.KernelNode,
+    comptime store_node: *const tree.KernelNode,
+    comptime slots: tree.MapSlotContracts,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_DENSE,
+                    .type_pairs = &.{.{ .in = acc_vt, .out = acc_vt }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{ scalarU32("m_rows"), scalarU32("n_cols"), scalarU32("n_splits") },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = FB_BLOCK,
+                    .cpp_symbol = "DenseSplitKReduceCore",
+                    .cpp_header = "dense_int8/dense_splitk_reduce_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                0,
+                refStub(id),
+                METAL_ONLY_BACKEND,
+                .{ .in = in_node, .store = store_node },
+                slots,
+            ),
+        },
+    };
+}
+
+pub const graph_dense_splitk_reduce_f32_bf16 = makeSplitKReduceGraph("dense_splitk_reduce_f32_bf16", VT_F32, &node_splitk_part_f32_loader, &node_splitk_plain_bf16_store, SPLITK_REDUCE_F32_SLOTS);
+pub const graph_dense_splitk_reduce_f32_f16 = makeSplitKReduceGraph("dense_splitk_reduce_f32_f16", VT_F32, &node_splitk_part_f32_loader, &node_splitk_plain_f16_store, SPLITK_REDUCE_F32_SLOTS);
+pub const graph_dense_splitk_reduce_f32_f32 = makeSplitKReduceGraph("dense_splitk_reduce_f32_f32", VT_F32, &node_splitk_part_f32_loader, &node_splitk_plain_f32_store, SPLITK_REDUCE_F32_SLOTS);
+pub const graph_dense_splitk_reduce_wrow_f32_bf16 = makeSplitKReduceGraph("dense_splitk_reduce_wrow_f32_bf16", VT_F32, &node_splitk_part_f32_loader, &node_splitk_wrow_bf16_store, SPLITK_REDUCE_F32_SLOTS);
+pub const graph_dense_splitk_reduce_wrow_f32_f16 = makeSplitKReduceGraph("dense_splitk_reduce_wrow_f32_f16", VT_F32, &node_splitk_part_f32_loader, &node_splitk_wrow_f16_store, SPLITK_REDUCE_F32_SLOTS);
+pub const graph_dense_splitk_reduce_wrow_f32_f32 = makeSplitKReduceGraph("dense_splitk_reduce_wrow_f32_f32", VT_F32, &node_splitk_part_f32_loader, &node_splitk_wrow_f32_store, SPLITK_REDUCE_F32_SLOTS);
+pub const graph_dense_splitk_reduce_i32_scale_bf16 = makeSplitKReduceGraph("dense_splitk_reduce_i32_scale_bf16", VT_I32, &node_splitk_part_i32_loader, &node_splitk_i32_scale_bf16_store, SPLITK_REDUCE_I32_SLOTS);
+pub const graph_dense_splitk_reduce_i32_scale_f16 = makeSplitKReduceGraph("dense_splitk_reduce_i32_scale_f16", VT_I32, &node_splitk_part_i32_loader, &node_splitk_i32_scale_f16_store, SPLITK_REDUCE_I32_SLOTS);
+pub const graph_dense_splitk_reduce_i32_scale_f32 = makeSplitKReduceGraph("dense_splitk_reduce_i32_scale_f32", VT_I32, &node_splitk_part_i32_loader, &node_splitk_i32_scale_f32_store, SPLITK_REDUCE_I32_SLOTS);
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dense_i8_fold_128x64_sg8_s3_k512_bf16 },
     .{ .graph = graph_dense_i8_fold_128x64_sg8_s3_k2048_bf16 },
@@ -450,13 +785,43 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dense_i8_fold_64x128_sg8_s0_k2048_bf16 },
     .{ .graph = graph_dense_i8_narrow_16x64_sg4_bf16 },
     .{ .graph = graph_dense_i8_narrow_16x64_sg4_xsbm_bf16 },
+    .{ .graph = graph_dense_i8_fold_128x64_sg8_s3_k2048_sp2_f32 },
+    .{ .graph = graph_dense_i8_fold_128x64_sg8_s3_k4096_sp2_f32 },
+    .{ .graph = graph_dense_i8_fold_128x64_sg8_s3_k2048_sp4_f32 },
+    .{ .graph = graph_dense_i8_fold_128x64_sg8_s3_k4096_sp4_f32 },
+    .{ .graph = graph_dense_i8_fold_64x128_sg8_s3_2d_k1024_sp2_f32 },
+    .{ .graph = graph_dense_i8_fold_64x128_sg8_s3_2d_k2048_sp2_f32 },
+    .{ .graph = graph_dense_i8_fold_64x128_sg8_s3_2d_k4096_sp2_f32 },
+    .{ .graph = graph_dense_i8_fold_64x128_sg8_s3_2d_k2048_sp4_f32 },
+    .{ .graph = graph_dense_i8_fold_64x128_sg8_s3_2d_k4096_sp4_f32 },
+    .{ .graph = graph_dense_i8_fold_64x128_sg8_s0_k1024_sp2_f32 },
+    .{ .graph = graph_dense_i8_fold_64x128_sg8_s0_k2048_sp2_f32 },
+    .{ .graph = graph_dense_i8_fold_64x128_sg8_s0_k2048_sp4_f32 },
+    .{ .graph = graph_dense_splitk_reduce_f32_bf16 },
+    .{ .graph = graph_dense_splitk_reduce_f32_f16 },
+    .{ .graph = graph_dense_splitk_reduce_f32_f32 },
+    .{ .graph = graph_dense_splitk_reduce_wrow_f32_bf16 },
+    .{ .graph = graph_dense_splitk_reduce_wrow_f32_f16 },
+    .{ .graph = graph_dense_splitk_reduce_wrow_f32_f32 },
+    .{ .graph = graph_dense_splitk_reduce_i32_scale_bf16 },
+    .{ .graph = graph_dense_splitk_reduce_i32_scale_f16 },
+    .{ .graph = graph_dense_splitk_reduce_i32_scale_f32 },
 };
 
-test "dense_int8/graphs: all 12 graphs validate comptime ABI layout" {
+test "dense_int8/graphs: all 33 graphs validate comptime ABI layout" {
     @setEvalBranchQuota(200_000);
     inline for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = comptime params.deriveRootAbiLayout(root, .metal);
-        try std.testing.expectEqual(@as(u32, 5), abi.params_buffer_index);
+        const rid = root.id();
+        const expected_slot: u32 = if (std.mem.startsWith(u8, rid, "dense_splitk_reduce_i32_scale_"))
+            4
+        else if (std.mem.startsWith(u8, rid, "dense_splitk_reduce_wrow_"))
+            3
+        else if (std.mem.startsWith(u8, rid, "dense_splitk_reduce_f32_"))
+            2
+        else
+            5;
+        try std.testing.expectEqual(expected_slot, abi.params_buffer_index);
     }
 }

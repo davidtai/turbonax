@@ -175,6 +175,7 @@ pub const GemvTileSpec = struct {
 };
 
 const generic_graphs = @import("generic_graphs.zig");
+const w8a16_graphs = @import("w8a16_graphs.zig");
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
@@ -5159,8 +5160,8 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_q2_top32_rerank_blk_nolse_k16_f16, .served_base_name = "tnx_q2_top32_rerank_blk_nolse_k16" },
 };
 
-pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len]GraphEntry = blk: {
-    var entries: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len]GraphEntry = undefined;
+pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len]GraphEntry = blk: {
+    var entries: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len]GraphEntry = undefined;
     var idx: usize = 0;
     // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
     for (0..MAX_COMPILED_BM) |i| {
@@ -5219,6 +5220,15 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.
                 .out_f32 = false,
             } else null,
             .unserved_math_mode = gg.math_mode,
+        };
+        idx += 1;
+    }
+    for (w8a16_graphs.GRAPHS) |wg| {
+        entries[idx] = .{
+            .graph = wg.graph,
+            .gemv_tile = null,
+            .served_base_name = wg.served_base_name,
+            .unserved_math_mode = wg.unserved_math_mode,
         };
         idx += 1;
     }
@@ -5298,6 +5308,11 @@ comptime {
             @sizeOf(generic_graphs.MoeRouterParams)
         else if (std.mem.startsWith(u8, rid, "nax_int8_moe_det_i32_finalize_"))
             @sizeOf(generic_graphs.MoeDetI32FinalizeParams)
+        else if (std.mem.startsWith(u8, rid, "nax_int8_w8a16_b256_m3_") or
+            std.mem.startsWith(u8, rid, "nax_int8_w8a16_hw_m3_"))
+            @sizeOf(w8a16_graphs.W8A16Multi3Params)
+        else if (std.mem.startsWith(u8, rid, "nax_int8_w8a16_"))
+            @sizeOf(w8a16_graphs.W8A16Params)
         else switch (root) {
             .gemv => @sizeOf(GemvParams),
             .map => @sizeOf(SumTopkParams),

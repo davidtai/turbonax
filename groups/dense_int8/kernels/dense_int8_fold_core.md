@@ -76,5 +76,5 @@ The slot contracts are in `DENSE_MAP_SLOTS` in `groups/dense_int8/src/graphs.zig
 - `xs` must be block-major `[K/256, M]`; a row-major `xs [M, K/256]` is refused.
 - `xs` and `ws` must be 4-byte aligned and `y` 2-byte aligned; `y` must not alias an input.
 - An explicit `schedule` must have a graph for the given `K` (for example `.m2_64x128_sg8_s4_2d` only exists for `K = 2048`).
-- The store is plain BF16 only; there is no residual or bias epilogue in this core.
+- The store is plain BF16 (`DenseFoldBf16Store`) for `SPLIT = 1`, or FP32 slice partials `part [n_splits * M, N]` (`DenseFoldSplitF32Store`) for `SPLIT in {2, 4}` (`encodeDenseFoldSplitK` / `encodeDenseFoldSplitKAndReduce` in `groups/dense_int8/src/dense_splitk.zig`, paired with `DenseSplitKReduceCore`). There is no residual or bias epilogue in this core.
 - Metal only: another backend returns `error.UnsupportedOperation`; a SIMD width other than 32 or a threadgroup limit below 256 returns `error.OccupancyFloorFailed`.
