@@ -9232,7 +9232,7 @@ fn evalSlice(arrs: []const mlx.mlx_array) !void {
 
 /// The kit's router with equal logits given to the highest expert index, as in stock MLX and in this file's
 /// routers. The kit gives them to the lowest, so it runs on the reversed experts.
-fn stockRouterRef(st: mlx.mlx_stream, logits: mlx.mlx_array, topk: c_int, out_dt: mlx.mlx_dtype) !sdk.blocks.moe.routing.MoeRouting {
+pub fn stockRouterRef(st: mlx.mlx_stream, logits: mlx.mlx_array, topk: c_int, out_dt: mlx.mlx_dtype) !sdk.blocks.moe.routing.MoeRouting {
     const shape = mlx.getShape(logits);
     const last = shape[shape.len - 1] - 1;
     var order = mlx.mlx_array_new();
@@ -9248,6 +9248,25 @@ fn stockRouterRef(st: mlx.mlx_stream, logits: mlx.mlx_array, topk: c_int, out_dt
     _ = mlx.mlx_array_free(out.inds);
     out.inds = inds;
     return out;
+}
+
+/// Gives the experts of a router `[K, E]` equal weights in threes (`e`, `e + E/3`, `e + 2 (E/3)`), so that their
+/// logits are equal and a top 4 or top 8 cuts through equal ones.
+pub fn tieExperts(w_r: *mlx.mlx_array, st: mlx.mlx_stream) !void {
+    const e_cnt = mlx.getShape(w_r.*)[1];
+    var idx = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(idx);
+    try mlx.check(mlx.mlx_arange(&idx, 0, @floatFromInt(e_cnt), 1, .int32, st));
+    const period = mlx.mlx_array_new_int(@divTrunc(e_cnt, 3));
+    defer _ = mlx.mlx_array_free(period);
+    var from = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(from);
+    try mlx.check(mlx.mlx_remainder(&from, idx, period, st));
+    var tied = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(tied);
+    try mlx.check(mlx.mlx_take_axis(&tied, w_r.*, from, 1, st));
+    _ = mlx.mlx_array_free(w_r.*);
+    w_r.* = tied;
 }
 
 fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
@@ -9881,6 +9900,7 @@ fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
         var wr_bf = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(wr_bf);
         try mlx.check(mlx.mlx_astype(&wr_bf, wr_f32, .bfloat16, st));
+        try tieExperts(&wr_bf, st);
 
         const wsg_f32 = mlx.mlx_array_new_data(wsg_buf.ptr, &[_]c_int{ @intCast(k_dim), 1 }, 2, .float32);
         defer _ = mlx.mlx_array_free(wsg_f32);
@@ -10830,6 +10850,7 @@ fn checkRouterTopKGatePrefillParity(
     var wr_bf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wr_bf);
     try mlx.check(mlx.mlx_astype(&wr_bf, wr_f, .bfloat16, st));
+    try tieExperts(&wr_bf, st);
     var wsg_bf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wsg_bf);
     try mlx.check(mlx.mlx_astype(&wsg_bf, wsg_f, .bfloat16, st));
@@ -10932,6 +10953,7 @@ fn checkRouterTopKGateParity(
     var wr_bf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wr_bf);
     try mlx.check(mlx.mlx_astype(&wr_bf, wr_f, .bfloat16, st));
+    try tieExperts(&wr_bf, st);
     var wsg_bf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wsg_bf);
     try mlx.check(mlx.mlx_astype(&wsg_bf, wsg_f, .bfloat16, st));
@@ -11053,6 +11075,7 @@ fn checkRotRouterTopKGateParity(
     var wr_bf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wr_bf);
     try mlx.check(mlx.mlx_astype(&wr_bf, wr_f, .bfloat16, st));
+    try tieExperts(&wr_bf, st);
     var wsg_bf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wsg_bf);
     try mlx.check(mlx.mlx_astype(&wsg_bf, wsg_f, .bfloat16, st));
@@ -13004,6 +13027,7 @@ fn checkRouterTopKGatePrefillI8Case(
     var wr_ke_bf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wr_ke_bf);
     try mlx.check(mlx.mlx_astype(&wr_ke_bf, wr_f, .bfloat16, st));
+    try tieExperts(&wr_ke_bf, st);
     var wsg_k1_bf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wsg_k1_bf);
     try mlx.check(mlx.mlx_astype(&wsg_k1_bf, wsg_f, .bfloat16, st));
@@ -13061,6 +13085,18 @@ fn checkRouterTopKGatePrefillI8Case(
 
     const ig_ptr = mlx.mlx_array_data_int32(inds_g_i32).?;
     const ir_ptr = mlx.mlx_array_data_int32(inds_r_i32).?;
+
+    // Equal experts keep equal INT8 scores, so a picked expert needs its higher twin picked too.
+    for (0..m_rows) |r| {
+        const row = ig_ptr[r * topk ..][0..topk];
+        for (row) |e| {
+            const twin = e + @as(i32, @intCast(e_cnt / 3));
+            if (twin < e_cnt and std.mem.indexOfScalar(i32, row, twin) == null) {
+                std.debug.print("RouterPrefillI8 M={d} E={d} row={d}: picked {d} without its equal {d} -> FAIL\n", .{ m_rows, e_cnt, r, e, twin });
+                return false;
+            }
+        }
+    }
 
     var overlap_hits: usize = 0;
     var top1_hits: usize = 0;
@@ -13423,6 +13459,14 @@ fn checkRouterTopKGatePrefillI8All(st: mlx.mlx_stream) !bool {
     var ok = true;
     for ([_]usize{ 17, 64, 1340, 8192 }) |m_rows| {
         ok = (try checkRouterTopKGatePrefillI8Case(m_rows, 2048, 256, 8, .bfloat16, "32", 0x75B0 + m_rows, st)) and ok;
+    }
+    {
+        const sv = try SavedEnv.save("TNX_ROUTER_SMALLM_1TG");
+        defer sv.restore();
+        _ = setenv("TNX_ROUTER_SMALLM_1TG", "1", 1);
+        for ([_]usize{ 16, 128 }) |m_rows| {
+            ok = (try checkRouterTopKGatePrefillI8Case(m_rows, 2048, 256, 8, .bfloat16, "32", 0x75D0 + m_rows, st)) and ok;
+        }
     }
     ok = (try checkRouterTopKGatePrefillI8BmConsistency(77, 2048, 256, 8, .bfloat16, 0x75C1, st)) and ok;
     ok = (try checkRouterTopKGatePrefillI8Case(64, 1024, 200, 8, .float32, "32", 0x75C2, st)) and ok;
