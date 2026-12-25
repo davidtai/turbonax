@@ -92,6 +92,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/quant/kernels/quant_h256_hooks.qkh.hpp",
     "groups/quant/kernels/hint8_rot_core.qkh.hpp",
     "groups/quant/kernels/quant_b256_core.qkh.hpp",
+    "groups/quant/kernels/hint8_convert_core.qkh.hpp",
     "groups/dflash2/kernels/dflash2_map_hooks.qkh.hpp",
     "groups/dflash2/kernels/dflash2_kv_norm_rope_core.qkh.hpp",
     "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp",
@@ -769,6 +770,57 @@ pub fn build(b: *std.Build) void {
     const run_quant_gpu = b.addRunArtifact(quant_gpu_abba_test);
     run_quant_gpu.has_side_effects = true;
     gpu_quant_gate_step.dependOn(&run_quant_gpu.step);
+
+    // Retrofit HINT8 converters GPU parity, mutant, and paired A/B/B/A speed gate
+    const pack_root_mod = b.createModule(.{
+        .root_source_file = b.path("src/pack_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const hint8_convert_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_hint8_convert_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_quant", .module = quant_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "pack_root", .module = pack_root_mod },
+        },
+    });
+    hint8_convert_gate_mod.addAnonymousImport("v1_convert_bank_metal", .{
+        .root_source_file = b.path("src/w8a8/hint8_convert_bank.metal"),
+    });
+    hint8_convert_gate_mod.addAnonymousImport("v1_convert_linear_metal", .{
+        .root_source_file = b.path("src/w8a8/hint8_convert_linear.metal"),
+    });
+
+    const hint8_convert_parity_test = b.addTest(.{
+        .name = "turbonax-hint8-convert-parity",
+        .root_module = hint8_convert_gate_mod,
+        .filters = &.{"gpu-hint8-convert-parity:"},
+    });
+    const hint8_convert_abba_test = b.addTest(.{
+        .name = "turbonax-hint8-convert-gate",
+        .root_module = hint8_convert_gate_mod,
+        .filters = &.{"gpu-hint8-convert-abba:"},
+    });
+
+    const install_hint8_convert_parity = b.addInstallArtifact(hint8_convert_parity_test, .{});
+    const gpu_hint8_convert_compile_step = b.step("gpu-hint8-convert-compile", "Compile retrofit HINT8 converter GPU parity and A/B/B/A gate");
+    gpu_hint8_convert_compile_step.dependOn(&install_hint8_convert_parity.step);
+    gpu_hint8_convert_compile_step.dependOn(&hint8_convert_abba_test.step);
+
+    const gpu_hint8_convert_parity_step = b.step("gpu-hint8-convert-parity", "Run retrofit HINT8 converter GPU 0-ULP parity + oracle + 6 GPU mutants (no timing)");
+    const run_hint8_convert_parity = b.addRunArtifact(hint8_convert_parity_test);
+    run_hint8_convert_parity.has_side_effects = true;
+    gpu_hint8_convert_parity_step.dependOn(&run_hint8_convert_parity.step);
+
+    const gpu_hint8_convert_gate_step = b.step("gpu-hint8-convert-gate", "Run retrofit HINT8 converter GPU gate (0-ULP + paired A/B/B/A vs v1)");
+    const run_hint8_convert_gpu = b.addRunArtifact(hint8_convert_abba_test);
+    run_hint8_convert_gpu.has_side_effects = true;
+    gpu_hint8_convert_gate_step.dependOn(&run_hint8_convert_gpu.step);
 
     const dense_int8_gpu_parity_test = b.addTest(.{
         .name = "turbonax-dense-int8-served-parity",
