@@ -92,24 +92,68 @@ struct Hint4lGroupedS2Bf16Store {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_out_sorted = false;
+    QS_STATIC_CONSTEXPR bool is_f32_out = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
         ctx.qs__op_y[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S2_K_OUT + (size_t)ctx.col_idx] = v;
         return v;
     }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_elem(QS_CONST_REF(Bindings) b, size_t idx, float v) {
+        reinterpret_cast<device bfloat*>(b.qs__op_y)[idx] = bfloat(v);
+    }
+#endif
+};
+
+/// FP32 output store for `Hint4lMoeGroupedS2Core` (`nax_int8_hint4l_moe_s2_reuse2_f32`):
+/// preserves exact FP32 per-expert products before `MoeSumTopkCore` (`ContigTopk8F32Loader`)
+/// so `M=4..8` grouped S2 is 0-ULP bit-exact with `M=1..3` `Hint4lMoeDecodeS2ExactCore`.
+struct Hint4lGroupedS2F32Store {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_out_sorted = false;
+    QS_STATIC_CONSTEXPR bool is_f32_out = true;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_y[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S2_K_OUT + (size_t)ctx.col_idx] = v;
+        return v;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_elem(QS_CONST_REF(Bindings) b, size_t idx, float v) {
+        reinterpret_cast<device float*>(b.qs__op_y)[idx] = v;
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_pair(QS_CONST_REF(Bindings) b, size_t idx0, float v0, float v1) {
+        *reinterpret_cast<device float2*>(reinterpret_cast<device float*>(b.qs__op_y) + idx0) = float2(v0, v1);
+    }
+#endif
 };
 
 struct Hint4lColdS2Bf16Store {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool is_out_sorted = true;
+    QS_STATIC_CONSTEXPR bool is_f32_out = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
         ctx.qs__op_y[(size_t)ctx.row_idx * (size_t)TNX_H4_DECODE_S2_K_OUT + (size_t)ctx.col_idx] = v;
         return v;
     }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_elem(QS_CONST_REF(Bindings) b, size_t idx, float v) {
+        reinterpret_cast<device bfloat*>(b.qs__op_y)[idx] = bfloat(v);
+    }
+#endif
 };
 
 } // namespace qs_hooks
@@ -221,7 +265,6 @@ struct Hint4lMoeGroupedS2Core {
 
         const device bfloat* X_ROT = reinterpret_cast<const device bfloat*>(b.qs__op_x_rot);
         const device bfloat* SCORES = reinterpret_cast<const device bfloat*>(b.qs__op_scores);
-        device bfloat* Y = reinterpret_cast<device bfloat*>(b.qs__op_y);
         const device uchar* W = b.qs__op_w;
         const device ulong* MS = b.qs__op_ms;
         const device float* WS = b.qs__op_ws;
@@ -265,13 +308,20 @@ struct Hint4lMoeGroupedS2Core {
                             const float sc_ = float(SCORES[SORTED_PAIR[p_cur_]]);   \
                             const float o0_ = v_ * sc_;                             \
                             const float o1_ = v1_ * sc_;                            \
-                            *reinterpret_cast<device uint*>(Y + size_t(p_cur_) * size_t(N) + size_t(n0)) = \
+                            device bfloat* Y_ = reinterpret_cast<device bfloat*>(b.qs__op_y); \
+                            *reinterpret_cast<device uint*>(Y_ + size_t(p_cur_) * size_t(N) + size_t(n0)) = \
                                 as_type<uint>(vec<bfloat, 2>(bfloat(o0_), bfloat(o1_))); \
+                        }                                                           \
+                    } else if constexpr (Store::is_f32_out) {                       \
+                        const float v1_ = simd_shuffle(v_, ushort(16));             \
+                        if (lane == 0u) {                                           \
+                            const float sc_ = float(SCORES[id_]);                   \
+                            Store::store_pair(b, size_t(id_) * size_t(N) + size_t(n0), v_ * sc_, v1_ * sc_); \
                         }                                                           \
                     } else {                                                        \
                         if (sub16 == 0u) {                                          \
                             v_ *= float(SCORES[id_]);                               \
-                            Y[size_t(id_) * size_t(N) + size_t(n0) + size_t(half_sg)] = bfloat(v_); \
+                            Store::store_elem(b, size_t(id_) * size_t(N) + size_t(n0) + size_t(half_sg), v_); \
                         }                                                           \
                     }                                                               \
                 } while (0)
@@ -308,13 +358,20 @@ struct Hint4lMoeGroupedS2Core {
                         const float sc = float(SCORES[SORTED_PAIR[p_idx]]);
                         const float o0 = tot * sc;
                         const float o1 = tot1 * sc;
-                        *reinterpret_cast<device uint*>(Y + size_t(p_idx) * size_t(N) + size_t(n0)) =
+                        device bfloat* Y_ = reinterpret_cast<device bfloat*>(b.qs__op_y);
+                        *reinterpret_cast<device uint*>(Y_ + size_t(p_idx) * size_t(N) + size_t(n0)) =
                             as_type<uint>(vec<bfloat, 2>(bfloat(o0), bfloat(o1)));
+                    }
+                } else if constexpr (Store::is_f32_out) {
+                    const float tot1 = simd_shuffle(tot, ushort(16));
+                    if (lane == 0u) {
+                        const float sc = float(SCORES[id]);
+                        Store::store_pair(b, size_t(id) * size_t(N) + size_t(n0), tot * sc, tot1 * sc);
                     }
                 } else {
                     if (sub16 == 0u) {
                         tot *= float(SCORES[id]);
-                        Y[size_t(id) * size_t(N) + size_t(n0) + size_t(half_sg)] = bfloat(tot);
+                        Store::store_elem(b, size_t(id) * size_t(N) + size_t(n0) + size_t(half_sg), tot);
                     }
                 }
             }

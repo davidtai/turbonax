@@ -39,6 +39,27 @@ static_assert(TNX_H4_DECODE_S2_SMEM_BYTES == 1536u, "HINT4L S2 decode inline-sha
 
 #include "nax_int8/hint4l_lut_g16.qkh.hpp"
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+constant float TNX_H4_DEC_S2_EXACT_LUT_G16_F32[256] = {
+  -36.0f, -27.0f, -21.0f, -16.0f, -12.0f,  -9.0f,  -5.0f,  -2.0f,   2.0f,   5.0f,   9.0f,  12.0f,  16.0f,  21.0f,  27.0f,  36.0f,
+  -42.0f, -32.0f, -25.0f, -19.0f, -14.0f, -10.0f,  -6.0f,  -2.0f,   2.0f,   6.0f,  10.0f,  14.0f,  19.0f,  25.0f,  32.0f,  42.0f,
+  -48.0f, -36.0f, -28.0f, -22.0f, -16.0f, -11.0f,  -7.0f,  -2.0f,   2.0f,   7.0f,  11.0f,  16.0f,  22.0f,  28.0f,  36.0f,  48.0f,
+  -54.0f, -41.0f, -32.0f, -25.0f, -19.0f, -13.0f,  -8.0f,  -3.0f,   3.0f,   8.0f,  13.0f,  19.0f,  25.0f,  32.0f,  41.0f,  54.0f,
+  -60.0f, -45.0f, -35.0f, -28.0f, -21.0f, -14.0f,  -9.0f,  -3.0f,   3.0f,   9.0f,  14.0f,  21.0f,  28.0f,  35.0f,  45.0f,  60.0f,
+  -66.0f, -50.0f, -39.0f, -30.0f, -23.0f, -16.0f,  -9.0f,  -3.0f,   3.0f,   9.0f,  16.0f,  23.0f,  30.0f,  39.0f,  50.0f,  66.0f,
+  -72.0f, -55.0f, -43.0f, -33.0f, -25.0f, -17.0f, -10.0f,  -3.0f,   3.0f,  10.0f,  17.0f,  25.0f,  33.0f,  43.0f,  55.0f,  72.0f,
+  -78.0f, -59.0f, -46.0f, -36.0f, -27.0f, -19.0f, -11.0f,  -4.0f,   4.0f,  11.0f,  19.0f,  27.0f,  36.0f,  46.0f,  59.0f,  78.0f,
+  -83.0f, -64.0f, -50.0f, -39.0f, -29.0f, -20.0f, -12.0f,  -4.0f,   4.0f,  12.0f,  20.0f,  29.0f,  39.0f,  50.0f,  64.0f,  83.0f,
+  -90.0f, -68.0f, -54.0f, -42.0f, -31.0f, -22.0f, -13.0f,  -4.0f,   4.0f,  13.0f,  22.0f,  31.0f,  42.0f,  54.0f,  68.0f,  90.0f,
+ -100.0f, -71.0f, -57.0f, -44.0f, -33.0f, -23.0f, -14.0f,  -5.0f,   5.0f,  14.0f,  23.0f,  33.0f,  44.0f,  57.0f,  71.0f, 100.0f,
+  -94.0f, -78.0f, -61.0f, -47.0f, -35.0f, -25.0f, -15.0f,  -5.0f,   5.0f,  15.0f,  25.0f,  35.0f,  47.0f,  61.0f,  78.0f,  94.0f,
+ -110.0f, -76.0f, -64.0f, -50.0f, -37.0f, -26.0f, -15.0f,  -5.0f,   5.0f,  15.0f,  26.0f,  37.0f,  50.0f,  64.0f,  76.0f, 110.0f,
+ -104.0f, -84.0f, -68.0f, -53.0f, -40.0f, -28.0f, -16.0f,  -5.0f,   5.0f,  16.0f,  28.0f,  40.0f,  53.0f,  68.0f,  84.0f, 104.0f,
+ -117.0f, -88.0f, -73.0f, -56.0f, -42.0f, -29.0f, -17.0f,  -6.0f,   6.0f,  17.0f,  29.0f,  42.0f,  56.0f,  73.0f,  88.0f, 117.0f,
+ -127.0f, -91.0f, -75.0f, -58.0f, -44.0f, -31.0f, -18.0f,  -6.0f,   6.0f,  18.0f,  31.0f,  44.0f,  58.0f,  75.0f,  91.0f, 127.0f
+};
+#endif
+
 namespace qs_hooks {
 
 /// Compile-time M-batch policy hooks (`L80` M=1, `L96` M=2, `L36` M=3) -> 0 stack allocas, 0 scalar params.
@@ -237,7 +258,7 @@ struct Hint4lMoeDecodeS2WsumInlineSharedCore {
             const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
             const float ws_s = b.qs__op_ws_sdn[size_t(g) * size_t(K_OUT) + size_t(n)];
 
-            if constexpr (M_TOK >= 1) {
+            {
                 const device bfloat* sx0 = act_rot + size_t(M_TOK * TOPK + 0) * size_t(INTER) + k0_s;
                 const float4 x0 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx0));
                 const float4 x1 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx0 + 4u));
@@ -286,6 +307,148 @@ struct Hint4lMoeDecodeS2WsumInlineSharedCore {
 #else
         (void)b;
         (void)smem;
+#endif
+    }
+};
+
+/// Zero-SMEM, zero-barrier parity-exact Decode Stage-2 + Inline Shared Expert Core (`M=1..3`).
+/// Uses 16 lanes per output row (2 rows/SG, TG=(128,1,1), 8 rows/TG, Grid=(256,1,1)) with:
+///   - Routed experts: exact 16-lane `Hint4lMoeGroupedS2Core` arithmetic (`(lo+hi)*ws -> xor(8,4,2,1) -> *score`,
+///     summed in exact `t=0..7` FP32 order) -> 0-ULP identical to `GroupedS2F32` + `MoeSumTopkSharedF32`.
+///   - Shared expert: exact 16-lane `NaxInt8GemvCore` arithmetic (`blk=0..1`, `dot(x,w)`, `xor(1,2,4,8)`)
+///     -> 0-ULP identical to `encodeGemv` + `SharedSigmoidGateAddHook`.
+struct Hint4lMoeDecodeS2ExactCore {
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() {
+        return 0u;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE float dot16_const_f32_dev(
+        uint2 pw, uint m4, const device bfloat* xp
+    ) {
+        constant float* row = TNX_H4_DEC_S2_EXACT_LUT_G16_F32 + (m4 << 4);
+        const uint w0 = pw.x;
+        const uint w1 = pw.y;
+        const device uint4* xu = reinterpret_cast<const device uint4*>(xp);
+        const uint4 u0 = xu[0];
+        const uint4 u1 = xu[1];
+        const float4 x0 = float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
+        const float4 x1 = float4(as_type<metal::vec<bfloat, 4>>(u0.zw));
+        const float d0 = metal::dot(float4(row[w0 & 0xFu], row[(w0 >> 4) & 0xFu], row[(w0 >> 8) & 0xFu], row[(w0 >> 12) & 0xFu]), x0)
+                       + metal::dot(float4(row[(w0 >> 16) & 0xFu], row[(w0 >> 20) & 0xFu], row[(w0 >> 24) & 0xFu], row[w0 >> 28]), x1);
+        const float4 x2 = float4(as_type<metal::vec<bfloat, 4>>(u1.xy));
+        const float4 x3 = float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
+        const float d1 = metal::dot(float4(row[w1 & 0xFu], row[(w1 >> 4) & 0xFu], row[(w1 >> 8) & 0xFu], row[(w1 >> 12) & 0xFu]), x2)
+                       + metal::dot(float4(row[(w1 >> 16) & 0xFu], row[(w1 >> 20) & 0xFu], row[(w1 >> 24) & 0xFu], row[w1 >> 28]), x3);
+        return d0 + d1;
+    }
+#endif
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+        (void)p;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        typedef typename qs_h4_s2_unwrap_in<typename Binding::in_t>::loader_t Loader;
+        typedef typename qs_h4_s2_unwrap_in<typename Binding::in_t>::policy_t Policy;
+        typedef typename Binding::store_t Store;
+
+        constexpr int K_OUT = Loader::kKOut;
+        constexpr int INTER = Loader::kInter;
+        constexpr int TOPK = Loader::kTopk;
+        constexpr int M_TOK = Policy::kMTok;
+        constexpr int NB = INTER / 256;
+        static_assert(M_TOK >= 1 && M_TOK <= 3, "Hint4lMoeDecodeS2ExactCore expects M_TOK in 1..3");
+        static_assert(NB == 2 && INTER == 512 && K_OUT == 2048 && TOPK == 8, "Hint4lMoeDecodeS2ExactCore expects K_OUT=2048, INTER=512, TOPK=8");
+
+        const uint sgid = qs_sgi;
+        const uint lane = qs_lane;
+        const uint half_sg = lane >> 4;
+        const uint sub16 = lane & 15u;
+        const int n0 = int(qs_tgid3.x) * 8 + int(sgid) * 2;
+        const int n = n0 + int(half_sg);
+        const int tok = int(qs_tgid3.y);
+        if (n >= K_OUT || tok >= M_TOK) return;
+
+        const device bfloat* act_rot = reinterpret_cast<const device bfloat*>(b.qs__op_act_rot);
+        const device bfloat* scores = reinterpret_cast<const device bfloat*>(b.qs__op_scores);
+        const device int8_t* ws_dn_row = b.qs__op_w_sdn + size_t(n) * size_t(INTER);
+
+        // 1. Shared expert down-proj: exact 16-lane NaxInt8GemvCore order (blk=0..1, xor(1,2,4,8)).
+        float sh_acc = 0.0f;
+#pragma clang loop unroll(full)
+        for (int blk = 0; blk < NB; ++blk) {
+            const uint k0_s = uint(blk) * 256u + sub16 * 16u;
+            const uint4 wqs = *reinterpret_cast<const device uint4*>(ws_dn_row + k0_s);
+            const float4 w0 = float4(as_type<char4>(wqs.x));
+            const float4 w1 = float4(as_type<char4>(wqs.y));
+            const float4 w2 = float4(as_type<char4>(wqs.z));
+            const float4 w3 = float4(as_type<char4>(wqs.w));
+            const float ws_s = b.qs__op_ws_sdn[size_t(blk) * size_t(K_OUT) + size_t(n)];
+            const device uint4* xu = reinterpret_cast<const device uint4*>(act_rot + size_t(M_TOK * TOPK + tok) * size_t(INTER) + k0_s);
+            const uint4 u0 = xu[0], u1 = xu[1];
+            const float d = metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u0.xy)), w0) +
+                            metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u0.zw)), w1) +
+                            metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u1.xy)), w2) +
+                            metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u1.zw)), w3);
+            sh_acc = metal::fma(d, ws_s, sh_acc);
+        }
+#pragma clang loop unroll(full)
+        for (ushort off = 1u; off < 16u; off <<= 1u) {
+            sh_acc += metal::simd_shuffle_xor(sh_acc, off);
+        }
+
+        // 2. Routed experts: exact 16-lane Hint4lMoeGroupedS2Core arithmetic + exact t=0..7 FP32 sum.
+        const uint g = sub16 >> 3;
+        const uint chunk32 = sub16 & 7u;
+        const uint w_off = sub16 * 16u;
+        const uint x_off = sub16 * 32u;
+        const uint m_sh0 = chunk32 * 8u;
+        const uint m_sh1 = m_sh0 + 4u;
+        const device uchar* W = b.qs__op_w_dn;
+        const device ulong* MS = b.qs__op_ms_dn;
+        const device float* WS = b.qs__op_ws_dn;
+        const constant bfloat* gate = reinterpret_cast<const constant bfloat*>(b.qs__op_gate);
+        device bfloat* out = Store::out_ptr(b);
+
+        float tok_acc = 0.0f;
+        for (int t = 0; t < TOPK; ++t) {
+            const int pair = tok * TOPK + t;
+            const uint ex = uint(b.qs__op_inds[pair]);
+            const size_t row_my = size_t(ex) * size_t(K_OUT) + size_t(n);
+            const uint4 pw = *reinterpret_cast<const device uint4*>(W + row_my * 256u + w_off);
+            const size_t ms_idx = row_my * 2u + size_t(g);
+            const ulong m64 = MS[ms_idx];
+            const float ws = WS[ms_idx];
+            const uint m0 = uint((m64 >> m_sh0) & 0xFul);
+            const uint m1 = uint((m64 >> m_sh1) & 0xFul);
+            const device bfloat* xp = act_rot + size_t(pair) * size_t(INTER) + x_off;
+            const float d0 = dot16_const_f32_dev(pw.xy, m0, xp);
+            const float d1 = dot16_const_f32_dev(pw.zw, m1, xp + 16u);
+            float v = (d0 + d1) * ws;
+            v += metal::simd_shuffle_xor(v, ushort(8));
+            v += metal::simd_shuffle_xor(v, ushort(4));
+            v += metal::simd_shuffle_xor(v, ushort(2));
+            v += metal::simd_shuffle_xor(v, ushort(1));
+            v *= float(scores[pair]);
+            {
+#pragma clang fp reassociate(off)
+                tok_acc += v;
+            }
+        }
+        const float sg = qs_h4_s2_sigmoid_gate(float(gate[tok]));
+        const float res = metal::fma(float(bfloat(sh_acc)), sg, tok_acc);
+        const float res1 = metal::simd_shuffle(res, ushort(16u));
+        if (lane == 0u) {
+            *reinterpret_cast<device uint*>(out + size_t(tok) * size_t(K_OUT) + size_t(n0)) =
+                as_type<uint>(metal::vec<bfloat, 2>(bfloat(res), bfloat(res1)));
+        }
+#else
+        (void)b;
 #endif
     }
 };

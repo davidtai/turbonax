@@ -69,14 +69,9 @@ pub const Row = struct {
 /// The config of a NAX machine with no rows here: a middle tile that every measured format ran well.
 pub const fallback: Config = .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 3 };
 
-/// The rows. M5 Ultra (`applegpu_g17d`), macOS 27.2.1: the square-size winners of the format sweep (every config
-/// checked against float64, GPU-timestamp medians of 11 reps): int8 236.0 TOP/s at 8192^3 (256 x 128, 16 simdgroups,
-/// row-major tiles), 190.8 at 4096^3 (2D blocks of 8 x 8 tiles of 64 x 128, 8 simdgroups); bf16 128.9 TFLOP/s at 8192^3
-/// (64 x 128, 4 simdgroups, groups of 8 tile rows), 121.7 at 4096^3 (2D blocks of 8 x 8 tiles of 64 x 128). The
-/// per-shape rows of the slot-shape bench go above these defaults.
+/// The rows. Default tile configs for `applegpu_g17d` sit at the bottom; per-shape rows sit above them.
 pub const rows = [_]Row{
-    // GLM-5.3's trunk projections at 1,024 to 16,384 rows: the best checked config of each cell of GLM-5.3's
-    // slot-shape bench (2026-11-29, M5 Ultra, TurboNAX b3bd5e7's kernels: nothing building beside it, 38 candidates, the warm-up of at least 20 runs and 200 ms, median of 11).
+    // GLM-5.3's trunk projections at 1,024 to 16,384 rows.
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 2048, .k = 6144, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 2, .two = true, .split = 1 } }, // q_a
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 2048, .k = 6144, .m_min = 2048, .cfg = .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // q_a
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 2048, .k = 6144, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // q_a
@@ -288,10 +283,7 @@ pub const rows = [_]Row{
     // Qwen4-35B-A3B hyper-connection up projection (RF, K 256).
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8192, .k = 256, .m_min = 16, .cfg = .{ .mode = 0, .bm = 128, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // hc_up
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 8192, .k = 256, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // hc_up
-    // DeepSeek-V4.1-Flash's HINT8-RF trunk (CommunityServe nvfp4_ds41) at 1,024 to 16,384 rows, from a tile race on the M5
-    // Ultra 512 GB (macOS 27.2.1), 2026-12-15 (UTC): 40 candidates against the w8a8 tile, at least 20 untimed runs and 200
-    // ms, median of 11; its log is not in this repository. The winners run at 85-103% of the 8192³ square rate (236.0
-    // TOP/s; the square defaults these shapes took: 61-99%). RF sums are exact in int32: any tile, the same bits.
+    // DeepSeek-V4.1-Flash's HINT8-RF trunk at 1,024 to 16,384 rows. RF sums are exact in int32: any tile, the same bits.
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 32768, .k = 1280, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = false, .split = 1 } }, // wq_b
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 32768, .k = 1280, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // wq_b
     .{ .arch = "applegpu_g17d", .kind = .int8, .n = 32768, .k = 1280, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 256, .bn = 64, .nsg = 8, .bk = 64, .swz = 3, .two = true, .split = 1 } }, // wq_b
@@ -333,9 +325,7 @@ pub const router_small_m: Config = .{ .mode = 0, .bm = 32, .bn = 32, .nsg = 4, .
 /// from a consumer's batched slot-shape bench, as `rows` is.
 pub const bmm_rows = [_]Row{
     // GLM-5.3's per-head pair over 64 heads at 1,024 to 16,384 rows (attend_wk: N 512, K 192, the weight [K, N];
-    // w_v: N 256, K 512, the weight [N, K], the output [M, 64 x 256]): the best checked config of each cell of the
-    // consumer's batched slot-shape bench (2026-11-30, M5 Ultra, TurboNAX d1ebff0's kernels on the served strided
-    // views: nothing building beside it, 33 candidates, the warm-up of at least 20 runs and 200 ms, median of 11).
+    // w_v: N 256, K 512, the weight [N, K], the output [M, 64 x 256]).
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 512, .k = 192, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false } }, // attend_wk
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 512, .k = 192, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false } }, // attend_wk
     .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 512, .k = 192, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false } }, // attend_wk

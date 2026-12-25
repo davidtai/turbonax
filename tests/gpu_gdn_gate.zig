@@ -20,8 +20,8 @@
 //!     equality across ALL output tensors and untouched guard tails.
 //!   - Runs independent `f64` oracles (`decode_replay`, `rot_and_ab`, `norm_gate_quant`) and real
 //!     compiled GPU v2 kernel-source mutants across all 5 kernels.
-//!   - When `run_timing == true`, runs paired interleaved `A/B/B/A` (42 timed calls/arm) and
-//!     reports per-shape and count-weighted per-row ratios.
+//!   - When `run_timing == true`, runs each recorded shape standalone through `harness.SpeedGate`
+//!     (standard `microbench_core` timer; requires `-Dmicrobench=<dir>`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -41,14 +41,9 @@ const v1_sign_lut = @import("v1_sign_lut");
 const PINNED_DECODE_K1R_SHA256 = "ce240e36858ca17ebf1f6e63b339c9bb484bb0b1a7c7864a7e67e054abd334ad";
 const PINNED_LOG1P_SHA256 = "d75a6d23e5d91f83a10edcdf255f6850316ec28e1e3f74e214d935ffc3dfe95c";
 
-const ABBA_WARMUP = harness.ABBA_WARMUP;
-const ABBA_ROUNDS = harness.ABBA_ROUNDS;
-const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
-const ABBA_CALLS_PER_ARM = harness.ABBA_CALLS_PER_ARM;
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
 const toQsMathMode = harness.toQsMathMode;
-const medianUs = harness.medianUs;
 
 fn bf16Ulp(x: f64) f64 {
     const ax = @abs(x);
@@ -394,27 +389,6 @@ fn compileV1DecodeReplay(
     return .{ .gen = gen, .pso = pso };
 }
 
-fn timeDecodeReplayUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1Compiled,
-    v1_ins: []const qs.Tensor,
-    v1_outs: []const qs.Tensor,
-    v2_spec: gdn.decode_replay.DecodeReplaySpec,
-    grid: [3]u32,
-    tg: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try gdn.encodeDecodeReplay(ctx.dev, &ctx.pipelines, &enc, v2_spec);
-    } else {
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, grid, tg, null);
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
 fn dispatchMutatedDecodeReplay(
     ctx: *qs.Context,
     mut_pso: qs.Pipeline,
@@ -468,9 +442,7 @@ fn verifyDecodeReplayCase(
     run_mutant: bool,
     comptime run_timing: bool,
     shape_count: u32,
-    row_w_v1: *f64,
-    row_w_v2: *f64,
-    row_w_sum: *f64,
+    speed_gate: *harness.SpeedGate,
     label: []const u8,
 ) !void {
     const sp = row.gdn_decode_replay orelse return error.MissingGdnSpec;
@@ -675,32 +647,39 @@ fn verifyDecodeReplayCase(
     }
 
     if (run_timing and shape_count > 0) {
-        for (0..ABBA_WARMUP) |_| {
-            _ = try timeDecodeReplayUs(ctx, false, &v1c, &v1_ins, &v1_outs, v2_spec, shape_grid, shape_tg);
-            _ = try timeDecodeReplayUs(ctx, true, &v1c, &v1_ins, &v1_outs, v2_spec, shape_grid, shape_tg);
-        }
-        var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-        var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-        var si: usize = 0;
-        for (0..ABBA_ROUNDS) |_| {
-            for (0..ABBA_ITERS_PER_ROUND) |_| {
-                s_v1[si] = try timeDecodeReplayUs(ctx, false, &v1c, &v1_ins, &v1_outs, v2_spec, shape_grid, shape_tg);
-                s_v2[si] = try timeDecodeReplayUs(ctx, true, &v1c, &v1_ins, &v1_outs, v2_spec, shape_grid, shape_tg);
-                s_v2[si + 1] = try timeDecodeReplayUs(ctx, true, &v1c, &v1_ins, &v1_outs, v2_spec, shape_grid, shape_tg);
-                s_v1[si + 1] = try timeDecodeReplayUs(ctx, false, &v1c, &v1_ins, &v1_outs, v2_spec, shape_grid, shape_tg);
-                si += 2;
+        var rlabel_buf: [160]u8 = undefined;
+        const rlabel = std.fmt.bufPrint(&rlabel_buf, "L{d} {s} T={d} n={d}", .{ row.record_line, v2_id, t_nodes, n_steps }) catch v2_id;
+        const shared_outs = [_]qs.Tensor{ state_out.view, conv_out.view };
+        const DecodeReplayTimingCtx = struct {
+            ctx: *qs.Context,
+            v1: *const V1Compiled,
+            v1_ins: []const qs.Tensor,
+            v1_outs: []const qs.Tensor,
+            v2_spec: gdn.decode_replay.DecodeReplaySpec,
+            grid: [3]u32,
+            tg: [3]u32,
+
+            fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, self.grid, self.tg, null);
             }
-        }
-        const v1_us = medianUs(&s_v1);
-        const v2_us = medianUs(&s_v2);
-        const w: f64 = @floatFromInt(shape_count);
-        row_w_v1.* += v1_us * w;
-        row_w_v2.* += v2_us * w;
-        row_w_sum.* += w;
-        std.debug.print(
-            "  [GDN-ABBA] L{d:<4} {s:<38} T={d:<3} n={d:<2} cnt={d:<5} v1={d:>7.2}us v2={d:>7.2}us ratio={d:.3}x mis=0\n",
-            .{ row.record_line, row.base_name, t_nodes, n_steps, shape_count, v1_us, v2_us, v1_us / v2_us },
-        );
+            fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                _ = try gdn.encodeDecodeReplay(self.ctx.dev, &self.ctx.pipelines, enc, self.v2_spec);
+            }
+        };
+        const tctx: DecodeReplayTimingCtx = .{
+            .ctx = ctx,
+            .v1 = &v1c,
+            .v1_ins = &v1_ins,
+            .v1_outs = &shared_outs,
+            .v2_spec = v2_spec,
+            .grid = shape_grid,
+            .tg = shape_tg,
+        };
+        const parity_bufs = [_]harness.ParityBuffer{
+            harness.parityBuffer("state_out", state_out.view),
+            harness.parityBuffer("conv_out", conv_out.view),
+        };
+        _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, rlabel, &tctx, DecodeReplayTimingCtx.runOld, DecodeReplayTimingCtx.runNew, &parity_bufs, .{});
     } else {
         std.debug.print(
             "  [GDN-0ULP] L{d:<4} {s:<38} {s:<9} T={d:<2} n={d:<2} cnt={d:<5} worst_st_err={e:.2} guard=OK mis=0 PASS\n",
@@ -714,7 +693,7 @@ fn verifyDecodeReplayRow(
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     // Fail closed if the pinned kit's decode_k1r.metal or log1p.metal is missing or fails SHA-256.
     // Never skip L16 0-ULP comparison or report PASS without v1.
@@ -733,13 +712,9 @@ fn verifyDecodeReplayRow(
         return e;
     };
 
-    const v2_id = row.v2_graph orelse return error.MissingV2Graph;
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
-    var row_w_v1: f64 = 0.0;
-    var row_w_v2: f64 = 0.0;
-    var row_w_sum: f64 = 0.0;
     var mut_done = false;
     var shapes_seen: usize = 0;
 
@@ -770,9 +745,7 @@ fn verifyDecodeReplayRow(
                 do_mut,
                 run_timing,
                 if (is_primary) shape.count else 0,
-                &row_w_v1,
-                &row_w_v2,
-                &row_w_sum,
+                speed_gate,
                 if (is_primary) "recorded" else "bucket-T",
             );
         }
@@ -783,14 +756,8 @@ fn verifyDecodeReplayRow(
     // Synthetic domain-boundary cases vs v1: T=1 (min window) and T=12 with n_path=path.len=12 (n_path >= 5).
     const base_grid = row.shapes[0].grid;
     const base_tg = row.shapes[0].tg;
-    try verifyDecodeReplayCase(allocator, ctx, &arena, row, base_grid, base_tg, 1, 1, 1, true, false, false, 0, &row_w_v1, &row_w_v2, &row_w_sum, "synth-T1");
-    try verifyDecodeReplayCase(allocator, ctx, &arena, row, base_grid, base_tg, 12, 12, 12, true, false, false, 0, &row_w_v1, &row_w_v2, &row_w_sum, "synth-n12");
-
-    if (run_timing and row_w_sum > 0.0) {
-        const avg1 = row_w_v1 / row_w_sum;
-        const avg2 = row_w_v2 / row_w_sum;
-        _ = speed_gate.recordRow(row.record_line, row.base_name, v2_id, avg1, avg2, row_w_sum);
-    }
+    try verifyDecodeReplayCase(allocator, ctx, &arena, row, base_grid, base_tg, 1, 1, 1, true, false, false, 0, speed_gate, "synth-T1");
+    try verifyDecodeReplayCase(allocator, ctx, &arena, row, base_grid, base_tg, 12, 12, 12, true, false, false, 0, speed_gate, "synth-n12");
 }
 
 // ============================================================================
@@ -841,37 +808,6 @@ fn compileV1RotAndAb(
     return .{ .gen = gen, .pso = pso };
 }
 
-fn timeRotAndAbUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1Compiled,
-    x: qs.Tensor,
-    w_ab: qs.Tensor,
-    x_rot: qs.Tensor,
-    a_out: qs.Tensor,
-    b_out: qs.Tensor,
-    grid: [3]u32,
-    tg: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try gdn.encodeRotAndAb(ctx.dev, &ctx.pipelines, &enc, .{
-            .x = x,
-            .w_ab = w_ab,
-            .x_rot = x_rot,
-            .a_out = a_out,
-            .b_out = b_out,
-        });
-    } else {
-        const ins = [_]qs.Tensor{ x, w_ab };
-        const outs = [_]qs.Tensor{ x_rot, a_out, b_out };
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, grid, tg, null);
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
 fn dispatchMutatedRotAndAb(
     ctx: *qs.Context,
     mut_pso: qs.Pipeline,
@@ -908,16 +844,13 @@ fn verifyRotAndAbRow(
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     const sp = row.gdn_rot_and_ab orelse return error.MissingGdnSpec;
     const v2_id = row.v2_graph orelse return error.MissingV2Graph;
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
-    var row_w_v1: f64 = 0.0;
-    var row_w_v2: f64 = 0.0;
-    var row_w_sum: f64 = 0.0;
     var mut_done = false;
 
     for (row.shapes) |shape| {
@@ -1030,32 +963,51 @@ fn verifyRotAndAbRow(
         }
 
         if (run_timing) {
-            for (0..ABBA_WARMUP) |_| {
-                _ = try timeRotAndAbUs(ctx, false, &v1, x, w_ab, xr1.view, a1.view, b1.view, shape.grid, shape.tg);
-                _ = try timeRotAndAbUs(ctx, true, &v1, x, w_ab, xr2.view, a2.view, b2.view, shape.grid, shape.tg);
-            }
-            var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-            var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-            var si: usize = 0;
-            for (0..ABBA_ROUNDS) |_| {
-                for (0..ABBA_ITERS_PER_ROUND) |_| {
-                    s_v1[si] = try timeRotAndAbUs(ctx, false, &v1, x, w_ab, xr1.view, a1.view, b1.view, shape.grid, shape.tg);
-                    s_v2[si] = try timeRotAndAbUs(ctx, true, &v1, x, w_ab, xr2.view, a2.view, b2.view, shape.grid, shape.tg);
-                    s_v2[si + 1] = try timeRotAndAbUs(ctx, true, &v1, x, w_ab, xr2.view, a2.view, b2.view, shape.grid, shape.tg);
-                    s_v1[si + 1] = try timeRotAndAbUs(ctx, false, &v1, x, w_ab, xr1.view, a1.view, b1.view, shape.grid, shape.tg);
-                    si += 2;
+            var rlabel_buf: [160]u8 = undefined;
+            const rlabel = std.fmt.bufPrint(&rlabel_buf, "L{d} {s} M={d}", .{ row.record_line, v2_id, m_rows }) catch v2_id;
+            const RotTimingCtx = struct {
+                ctx: *qs.Context,
+                v1: *const V1Compiled,
+                x: qs.Tensor,
+                w_ab: qs.Tensor,
+                xr: qs.Tensor,
+                a_out: qs.Tensor,
+                b_out: qs.Tensor,
+                grid: [3]u32,
+                tg: [3]u32,
+
+                fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    const ins = [_]qs.Tensor{ self.x, self.w_ab };
+                    const outs = [_]qs.Tensor{ self.xr, self.a_out, self.b_out };
+                    try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, &ins, &outs, self.grid, self.tg, null);
                 }
-            }
-            const v1_us = medianUs(&s_v1);
-            const v2_us = medianUs(&s_v2);
-            const w: f64 = @floatFromInt(shape.count);
-            row_w_v1 += v1_us * w;
-            row_w_v2 += v2_us * w;
-            row_w_sum += w;
-            std.debug.print(
-                "  [GDN-ABBA] L{d:<4} {s:<38} M={d:<5} cnt={d:<5} v1={d:>7.2}us v2={d:>7.2}us ratio={d:.3}x mis=0\n",
-                .{ row.record_line, row.base_name, m_rows, shape.count, v1_us, v2_us, v1_us / v2_us },
-            );
+                fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try gdn.encodeRotAndAb(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .x = self.x,
+                        .w_ab = self.w_ab,
+                        .x_rot = self.xr,
+                        .a_out = self.a_out,
+                        .b_out = self.b_out,
+                    });
+                }
+            };
+            const tctx: RotTimingCtx = .{
+                .ctx = ctx,
+                .v1 = &v1,
+                .x = x,
+                .w_ab = w_ab,
+                .xr = xr2.view,
+                .a_out = a2.view,
+                .b_out = b2.view,
+                .grid = shape.grid,
+                .tg = shape.tg,
+            };
+            const parity_bufs = [_]harness.ParityBuffer{
+                harness.parityBuffer("x_rot", xr2.view),
+                harness.parityBuffer("a_out", a2.view),
+                harness.parityBuffer("b_out", b2.view),
+            };
+            _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, rlabel, &tctx, RotTimingCtx.runOld, RotTimingCtx.runNew, &parity_bufs, .{});
         } else {
             std.debug.print(
                 "  [GDN-0ULP] L{d:<4} {s:<38} M={d:<5} cnt={d:<5} guard=OK mismatches=0 PASS\n",
@@ -1103,12 +1055,6 @@ fn verifyRotAndAbRow(
             (try harness.assertGuardedEqualAndUntouched(a1, a2, "rot_and_ab.synth.a_out")) +
             (try harness.assertGuardedEqualAndUntouched(b1, b2, "rot_and_ab.synth.b_out"));
         try std.testing.expectEqual(@as(usize, 0), s_mis);
-    }
-
-    if (run_timing and row_w_sum > 0.0) {
-        const avg1 = row_w_v1 / row_w_sum;
-        const avg2 = row_w_v2 / row_w_sum;
-        _ = speed_gate.recordRow(row.record_line, row.base_name, v2_id, avg1, avg2, row_w_sum);
     }
 }
 
@@ -1165,52 +1111,16 @@ fn compileV1NormGateQuant(
     return .{ .gen = gen, .pso = pso };
 }
 
-fn timeNgqUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1Compiled,
-    rps: u32,
-    y: qs.Tensor,
-    z_buf: qs.Tensor,
-    norm_w: qs.Tensor,
-    xq: qs.Tensor,
-    xs: qs.Tensor,
-    grid: [3]u32,
-    tg: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
-            .y = y,
-            .z_buf = z_buf,
-            .norm_w = norm_w,
-            .xq = xq,
-            .xs = xs,
-            .rows_per_sg = if (rps == 4) .rps4 else .rps1,
-        });
-    } else {
-        const ins = [_]qs.Tensor{ y, z_buf, norm_w };
-        const outs = [_]qs.Tensor{ xq, xs };
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, grid, tg, null);
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
 fn verifyNormGateQuantRow(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     const sp = row.gdn_norm_gate_quant orelse return error.MissingGdnSpec;
     const v2_id = row.v2_graph orelse return error.MissingV2Graph;
 
-    var row_w_v1: f64 = 0.0;
-    var row_w_v2: f64 = 0.0;
-    var row_w_sum: f64 = 0.0;
     var mut_done = false;
 
     for (row.shapes) |shape| {
@@ -1402,32 +1312,53 @@ fn verifyNormGateQuantRow(
         }
 
         if (run_timing) {
-            for (0..ABBA_WARMUP) |_| {
-                _ = try timeNgqUs(ctx, false, &v1, sp.rows_per_sg, y, z_buf, norm_w, xq1.view, xs1.view, shape.grid, shape.tg);
-                _ = try timeNgqUs(ctx, true, &v1, sp.rows_per_sg, y, z_buf, norm_w, xq2.view, xs2.view, shape.grid, shape.tg);
-            }
-            var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-            var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-            var si: usize = 0;
-            for (0..ABBA_ROUNDS) |_| {
-                for (0..ABBA_ITERS_PER_ROUND) |_| {
-                    s_v1[si] = try timeNgqUs(ctx, false, &v1, sp.rows_per_sg, y, z_buf, norm_w, xq1.view, xs1.view, shape.grid, shape.tg);
-                    s_v2[si] = try timeNgqUs(ctx, true, &v1, sp.rows_per_sg, y, z_buf, norm_w, xq2.view, xs2.view, shape.grid, shape.tg);
-                    s_v2[si + 1] = try timeNgqUs(ctx, true, &v1, sp.rows_per_sg, y, z_buf, norm_w, xq2.view, xs2.view, shape.grid, shape.tg);
-                    s_v1[si + 1] = try timeNgqUs(ctx, false, &v1, sp.rows_per_sg, y, z_buf, norm_w, xq1.view, xs1.view, shape.grid, shape.tg);
-                    si += 2;
+            var rlabel_buf: [160]u8 = undefined;
+            const rlabel = std.fmt.bufPrint(&rlabel_buf, "L{d} {s} RPS={d} M={d}", .{ row.record_line, v2_id, sp.rows_per_sg, m_rows }) catch v2_id;
+            const NgqTimingCtx = struct {
+                ctx: *qs.Context,
+                v1: *const V1Compiled,
+                rps: u32,
+                y: qs.Tensor,
+                z_buf: qs.Tensor,
+                norm_w: qs.Tensor,
+                xq: qs.Tensor,
+                xs: qs.Tensor,
+                grid: [3]u32,
+                tg: [3]u32,
+
+                fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    const ins = [_]qs.Tensor{ self.y, self.z_buf, self.norm_w };
+                    const outs = [_]qs.Tensor{ self.xq, self.xs };
+                    try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, &ins, &outs, self.grid, self.tg, null);
                 }
-            }
-            const v1_us = medianUs(&s_v1);
-            const v2_us = medianUs(&s_v2);
-            const w: f64 = @floatFromInt(shape.count);
-            row_w_v1 += v1_us * w;
-            row_w_v2 += v2_us * w;
-            row_w_sum += w;
-            std.debug.print(
-                "  [GDN-ABBA] L{d:<4} {s:<38} RPS={d} M={d:<5} cnt={d:<4} v1={d:>8.2}us v2={d:>8.2}us ratio={d:.3}x mis=0\n",
-                .{ row.record_line, row.base_name, sp.rows_per_sg, m_rows, shape.count, v1_us, v2_us, v1_us / v2_us },
-            );
+                fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try gdn.encodeNormGateQuantPrefill(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .y = self.y,
+                        .z_buf = self.z_buf,
+                        .norm_w = self.norm_w,
+                        .xq = self.xq,
+                        .xs = self.xs,
+                        .rows_per_sg = if (self.rps == 4) .rps4 else .rps1,
+                    });
+                }
+            };
+            const tctx: NgqTimingCtx = .{
+                .ctx = ctx,
+                .v1 = &v1,
+                .rps = sp.rows_per_sg,
+                .y = y,
+                .z_buf = z_buf,
+                .norm_w = norm_w,
+                .xq = xq2.view,
+                .xs = xs2.view,
+                .grid = shape.grid,
+                .tg = shape.tg,
+            };
+            const parity_bufs = [_]harness.ParityBuffer{
+                harness.parityBuffer("xq", xq2.view),
+                harness.parityBuffer("xs", xs2.view),
+            };
+            _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, rlabel, &tctx, NgqTimingCtx.runOld, NgqTimingCtx.runNew, &parity_bufs, .{});
         } else {
             std.debug.print(
                 "  [GDN-0ULP] L{d:<4} {s:<38} RPS={d} M={d:<5} cnt={d:<4} guard=OK mismatches=0 PASS\n",
@@ -1488,12 +1419,6 @@ fn verifyNormGateQuantRow(
             try std.testing.expectEqual(@as(usize, 0), s_mis);
         }
     }
-
-    if (run_timing and row_w_sum > 0.0) {
-        const avg1 = row_w_v1 / row_w_sum;
-        const avg2 = row_w_v2 / row_w_sum;
-        _ = speed_gate.recordRow(row.record_line, row.base_name, v2_id, avg1, avg2, row_w_sum);
-    }
 }
 
 // ============================================================================
@@ -1548,33 +1473,12 @@ fn compileV1WyPrep(
     return .{ .gen = gen, .pso = pso };
 }
 
-fn timeWyPrepUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1Compiled,
-    v1_ins: []const qs.Tensor,
-    v1_outs: []const qs.Tensor,
-    v2_spec: gdn.wy_prep.WyPrepSpec,
-    grid: [3]u32,
-    tg: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try gdn.encodeWyPrepV6(ctx.dev, &ctx.pipelines, &enc, v2_spec);
-    } else {
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, grid, tg, null);
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
 fn verifyWyPrepRow(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     const sp = row.gdn_wy_prep orelse return error.MissingGdnSpec;
     const v2_id = row.v2_graph orelse return error.MissingV2Graph;
@@ -1583,9 +1487,6 @@ fn verifyWyPrepRow(
     const hv: usize = sp.hv;
     const c_dim: usize = (2 * hk + hv) * 128;
 
-    var row_w_v1: f64 = 0.0;
-    var row_w_v2: f64 = 0.0;
-    var row_w_sum: f64 = 0.0;
     var mut_done = false;
 
     for (row.shapes) |shape| {
@@ -1912,32 +1813,44 @@ fn verifyWyPrepRow(
         }
 
         if (run_timing) {
-            for (0..ABBA_WARMUP) |_| {
-                _ = try timeWyPrepUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, shape.grid, shape.tg);
-                _ = try timeWyPrepUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, shape.grid, shape.tg);
-            }
-            var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-            var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-            var si: usize = 0;
-            for (0..ABBA_ROUNDS) |_| {
-                for (0..ABBA_ITERS_PER_ROUND) |_| {
-                    s_v1[si] = try timeWyPrepUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, shape.grid, shape.tg);
-                    s_v2[si] = try timeWyPrepUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, shape.grid, shape.tg);
-                    s_v2[si + 1] = try timeWyPrepUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, shape.grid, shape.tg);
-                    s_v1[si + 1] = try timeWyPrepUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, shape.grid, shape.tg);
-                    si += 2;
+            var rlabel_buf: [160]u8 = undefined;
+            const rlabel = std.fmt.bufPrint(&rlabel_buf, "L{d} {s} S={d} nc={d}", .{ row.record_line, v2_id, s_len, nc }) catch v2_id;
+            const shared_outs = [_]qs.Tensor{ v2_spec.w, v2_spec.u, v2_spec.a, v2_spec.g_cum, v2_spec.q_out, v2_spec.k_out, v2_spec.conv_out };
+            const WyPrepTimingCtx = struct {
+                ctx: *qs.Context,
+                v1: *const V1Compiled,
+                v1_ins: []const qs.Tensor,
+                v1_outs: []const qs.Tensor,
+                v2_spec: gdn.wy_prep.WyPrepSpec,
+                grid: [3]u32,
+                tg: [3]u32,
+
+                fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, self.grid, self.tg, null);
                 }
-            }
-            const v1_us = medianUs(&s_v1);
-            const v2_us = medianUs(&s_v2);
-            const w: f64 = @floatFromInt(shape.count);
-            row_w_v1 += v1_us * w;
-            row_w_v2 += v2_us * w;
-            row_w_sum += w;
-            std.debug.print(
-                "  [GDN-ABBA] L{d:<4} {s:<38} S={d:<5} nc={d:<3} cnt={d:<4} v1={d:>9.2}us v2={d:>9.2}us ratio={d:.3}x mis=0\n",
-                .{ row.record_line, v2_id, s_len, nc, shape.count, v1_us, v2_us, v1_us / v2_us },
-            );
+                fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try gdn.encodeWyPrepV6(self.ctx.dev, &self.ctx.pipelines, enc, self.v2_spec);
+                }
+            };
+            const tctx: WyPrepTimingCtx = .{
+                .ctx = ctx,
+                .v1 = &v1,
+                .v1_ins = &v1_ins,
+                .v1_outs = &shared_outs,
+                .v2_spec = v2_spec,
+                .grid = shape.grid,
+                .tg = shape.tg,
+            };
+            const parity_bufs = [_]harness.ParityBuffer{
+                harness.parityBuffer("w", v2_spec.w),
+                harness.parityBuffer("u", v2_spec.u),
+                harness.parityBuffer("a", v2_spec.a),
+                harness.parityBuffer("g_cum", v2_spec.g_cum),
+                harness.parityBuffer("q_out", v2_spec.q_out),
+                harness.parityBuffer("k_out", v2_spec.k_out),
+                harness.parityBuffer("conv_out", v2_spec.conv_out),
+            };
+            _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, rlabel, &tctx, WyPrepTimingCtx.runOld, WyPrepTimingCtx.runNew, &parity_bufs, .{});
         } else {
             std.debug.print(
                 "  [GDN-0ULP] L{d:<4} {s:<38} S={d:<5} nc={d:<3} cnt={d:<4} 7-outs guard=OK mismatches=0 PASS\n",
@@ -1946,12 +1859,6 @@ fn verifyWyPrepRow(
         }
     }
     try std.testing.expect(mut_done);
-
-    if (run_timing and row_w_sum > 0.0) {
-        const avg1 = row_w_v1 / row_w_sum;
-        const avg2 = row_w_v2 / row_w_sum;
-        _ = speed_gate.recordRow(row.record_line, "wy_prep", v2_id, avg1, avg2, row_w_sum);
-    }
 }
 
 // ============================================================================
@@ -2003,33 +1910,12 @@ fn compileV1WyStateOut(
     return .{ .gen = gen, .pso = pso };
 }
 
-fn timeWyStateOutUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1Compiled,
-    v1_ins: []const qs.Tensor,
-    v1_outs: []const qs.Tensor,
-    v2_spec: gdn.wy_state_out.WyStateOutSpec,
-    grid: [3]u32,
-    tg: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try gdn.encodeWyStateOutV6Dv8(ctx.dev, &ctx.pipelines, &enc, v2_spec);
-    } else {
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, grid, tg, null);
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
 fn verifyWyStateOutRow(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     const sp = row.gdn_wy_state_out orelse return error.MissingGdnSpec;
     const v2_id = row.v2_graph orelse return error.MissingV2Graph;
@@ -2037,9 +1923,6 @@ fn verifyWyStateOutRow(
     const hk: usize = sp.hk;
     const hv: usize = sp.hv;
 
-    var row_w_v1: f64 = 0.0;
-    var row_w_v2: f64 = 0.0;
-    var row_w_sum: f64 = 0.0;
     var mut_done = false;
 
     for (row.shapes) |shape| {
@@ -2252,32 +2135,39 @@ fn verifyWyStateOutRow(
         }
 
         if (run_timing) {
-            for (0..ABBA_WARMUP) |_| {
-                _ = try timeWyStateOutUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, shape.grid, shape.tg);
-                _ = try timeWyStateOutUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, shape.grid, shape.tg);
-            }
-            var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-            var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-            var si: usize = 0;
-            for (0..ABBA_ROUNDS) |_| {
-                for (0..ABBA_ITERS_PER_ROUND) |_| {
-                    s_v1[si] = try timeWyStateOutUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, shape.grid, shape.tg);
-                    s_v2[si] = try timeWyStateOutUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, shape.grid, shape.tg);
-                    s_v2[si + 1] = try timeWyStateOutUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, shape.grid, shape.tg);
-                    s_v1[si + 1] = try timeWyStateOutUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, shape.grid, shape.tg);
-                    si += 2;
+            var rlabel_buf: [160]u8 = undefined;
+            const rlabel = std.fmt.bufPrint(&rlabel_buf, "L{d} {s} S={d} nc={d}", .{ row.record_line, v2_id, s_out, nc }) catch v2_id;
+            const shared_outs = [_]qs.Tensor{ y2.view, st2.view };
+            const WyStateOutTimingCtx = struct {
+                ctx: *qs.Context,
+                v1: *const V1Compiled,
+                v1_ins: []const qs.Tensor,
+                v1_outs: []const qs.Tensor,
+                v2_spec: gdn.wy_state_out.WyStateOutSpec,
+                grid: [3]u32,
+                tg: [3]u32,
+
+                fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, self.grid, self.tg, null);
                 }
-            }
-            const v1_us = medianUs(&s_v1);
-            const v2_us = medianUs(&s_v2);
-            const wt: f64 = @floatFromInt(shape.count);
-            row_w_v1 += v1_us * wt;
-            row_w_v2 += v2_us * wt;
-            row_w_sum += wt;
-            std.debug.print(
-                "  [GDN-ABBA] L{d:<4} {s:<38} S={d:<5} nc={d:<3} cnt={d:<4} v1={d:>9.2}us v2={d:>9.2}us ratio={d:.3}x mis=0\n",
-                .{ row.record_line, v2_id, s_out, nc, shape.count, v1_us, v2_us, v1_us / v2_us },
-            );
+                fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try gdn.encodeWyStateOutV6Dv8(self.ctx.dev, &self.ctx.pipelines, enc, self.v2_spec);
+                }
+            };
+            const tctx: WyStateOutTimingCtx = .{
+                .ctx = ctx,
+                .v1 = &v1,
+                .v1_ins = &v1_ins,
+                .v1_outs = &shared_outs,
+                .v2_spec = v2_spec,
+                .grid = shape.grid,
+                .tg = shape.tg,
+            };
+            const parity_bufs = [_]harness.ParityBuffer{
+                harness.parityBuffer("y", y2.view),
+                harness.parityBuffer("state_out", st2.view),
+            };
+            _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, rlabel, &tctx, WyStateOutTimingCtx.runOld, WyStateOutTimingCtx.runNew, &parity_bufs, .{});
         } else {
             std.debug.print(
                 "  [GDN-0ULP] L{d:<4} {s:<38} S={d:<5} nc={d:<3} cnt={d:<4} 2-outs guard=OK mismatches=0 PASS\n",
@@ -2341,12 +2231,6 @@ fn verifyWyStateOutRow(
         const s_mis = (try harness.assertGuardedEqualAndUntouched(y1, y2, "wy_state_out.synth_init.y")) +
             (try harness.assertGuardedEqualAndUntouched(st1, st2, "wy_state_out.synth_init.state_out"));
         try std.testing.expectEqual(@as(usize, 0), s_mis);
-    }
-
-    if (run_timing and row_w_sum > 0.0) {
-        const avg1 = row_w_v1 / row_w_sum;
-        const avg2 = row_w_v2 / row_w_sum;
-        _ = speed_gate.recordRow(row.record_line, "wy_state_out", v2_id, avg1, avg2, row_w_sum);
     }
 }
 
@@ -2717,31 +2601,11 @@ fn dispatchNgrMutant(ctx: *qs.Context, pso: qs.Pipeline, u: NgrMutantCtx) !void 
     _ = try cb.commitAndWait();
 }
 
-fn timeNormGateRotUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1Compiled,
-    v1_ins: []const qs.Tensor,
-    v1_outs: []const qs.Tensor,
-    v2_spec: gdn.norm_gate_rot.NormGateRotSpec,
-    grid_th: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try gdn.encodeNormGateRot(ctx.dev, &ctx.pipelines, &enc, v2_spec);
-    } else {
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, grid_th, .{ 32, 1, 1 }, null);
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
 fn verifyNormGateRot(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
     comptime run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     const Case = struct { m: u32, z_lay: gdn.norm_gate_rot.ZLayout, rank4_y: bool };
     const cases = [_]Case{
@@ -2878,24 +2742,32 @@ fn verifyNormGateRot(
             std.debug.print("  [GDN-NGR-ORACLE+MUT] M={d} HV={d} f64_max_rel={d:.3} gpu_mutant=KILLED PASS\n", .{ cs.m, gdn.norm_gate_rot.SUPPORTED_HV, max_rel });
 
             if (run_timing) {
-                var warm_us: f64 = 0.0;
-                while (warm_us < 60_000.0) {
-                    warm_us += try timeNormGateRotUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, grid_th);
-                    warm_us += try timeNormGateRotUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, grid_th);
-                }
-                var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                var si: usize = 0;
-                for (0..ABBA_ROUNDS) |_| {
-                    for (0..ABBA_ITERS_PER_ROUND) |_| {
-                        s_v1[si] = try timeNormGateRotUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, grid_th);
-                        s_v2[si] = try timeNormGateRotUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, grid_th);
-                        s_v2[si + 1] = try timeNormGateRotUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, grid_th);
-                        s_v1[si + 1] = try timeNormGateRotUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, grid_th);
-                        si += 2;
+                const shared_outs = [_]qs.Tensor{x2.view};
+                const NgrTimingCtx = struct {
+                    ctx: *qs.Context,
+                    v1: *const V1Compiled,
+                    v1_ins: []const qs.Tensor,
+                    v1_outs: []const qs.Tensor,
+                    v2_spec: gdn.norm_gate_rot.NormGateRotSpec,
+                    grid_th: [3]u32,
+
+                    fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                        try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, self.grid_th, .{ 32, 1, 1 }, null);
                     }
-                }
-                _ = speed_gate.recordRow(0, "tnx_gdn_norm_gate_rot", "gdn_norm_gate_rot_bf16", medianUs(&s_v1), medianUs(&s_v2), 1.0);
+                    fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                        _ = try gdn.encodeNormGateRot(self.ctx.dev, &self.ctx.pipelines, enc, self.v2_spec);
+                    }
+                };
+                const tctx: NgrTimingCtx = .{
+                    .ctx = ctx,
+                    .v1 = &v1,
+                    .v1_ins = &v1_ins,
+                    .v1_outs = &shared_outs,
+                    .v2_spec = v2_spec,
+                    .grid_th = grid_th,
+                };
+                const parity_bufs = [_]harness.ParityBuffer{harness.parityBuffer("x_rot", x2.view)};
+                _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, "gdn_norm_gate_rot_bf16 M=4", &tctx, NgrTimingCtx.runOld, NgrTimingCtx.runNew, &parity_bufs, .{});
             }
         }
         std.debug.print("  [GDN-NGR-0ULP] M={d:<4} HV={d:<2} z_off={d:<4} z_str={d:<5} guard=OK mis=0 PASS\n", .{ cs.m, gdn.norm_gate_rot.SUPPORTED_HV, cs.z_lay.z_off, cs.z_lay.z_stride });
@@ -2987,25 +2859,6 @@ fn dispatchDecode1DispMutant(ctx: *qs.Context, pso: qs.Pipeline, u: Decode1DispM
     _ = try cb.commitAndWait();
 }
 
-fn timeDecode1DispUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1Compiled,
-    v1_ins: []const qs.Tensor,
-    v1_outs: []const qs.Tensor,
-    v2_spec: gdn.decode_1disp.Decode1DispSpec,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try gdn.encodeDecode1DispStrided(ctx.dev, &ctx.pipelines, &enc, v2_spec);
-    } else {
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, .{ 32, 512, 1 }, .{ 32, 32, 1 }, null);
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
 fn verifyDecode1DispCase(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
@@ -3024,8 +2877,7 @@ fn verifyDecode1DispCase(
     run_oracle_and_mutant: bool,
     comptime run_timing: bool,
     row_line: u32,
-    row_weight: f64,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     const hk: usize = gdn.graphs.SUPPORTED_HK;
     const hv: usize = gdn.graphs.SUPPORTED_HV;
@@ -3276,44 +3128,60 @@ fn verifyDecode1DispCase(
     }
 
     if (run_timing and row_line > 0) {
-        var warm_us: f64 = 0.0;
-        while (warm_us < 60_000.0) {
-            warm_us += try timeDecode1DispUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec);
-            warm_us += try timeDecode1DispUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec);
-        }
-        var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-        var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-        var si: usize = 0;
-        for (0..ABBA_ROUNDS) |_| {
-            for (0..ABBA_ITERS_PER_ROUND) |_| {
-                s_v1[si] = try timeDecode1DispUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec);
-                s_v2[si] = try timeDecode1DispUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec);
-                s_v2[si + 1] = try timeDecode1DispUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec);
-                s_v1[si + 1] = try timeDecode1DispUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec);
-                si += 2;
+        var rlabel_buf: [160]u8 = undefined;
+        const rlabel = std.fmt.bufPrint(&rlabel_buf, "L{d} {s} T={d}", .{ row_line, want_graph, tl }) catch want_graph;
+        const shared_outs = [_]qs.Tensor{ xr2.view, co2.view, so2.view };
+        const D1dTimingCtx = struct {
+            ctx: *qs.Context,
+            v1: *const V1Compiled,
+            v1_ins: []const qs.Tensor,
+            v1_outs: []const qs.Tensor,
+            v2_spec: gdn.decode_1disp.Decode1DispSpec,
+
+            fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, .{ 32, 512, 1 }, .{ 32, 32, 1 }, null);
             }
-        }
-        _ = speed_gate.recordRow(row_line, "tnx_gdn_decode_1disp_strided", want_graph, medianUs(&s_v1), medianUs(&s_v2), row_weight);
+            fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                _ = try gdn.encodeDecode1DispStrided(self.ctx.dev, &self.ctx.pipelines, enc, self.v2_spec);
+            }
+        };
+        const tctx: D1dTimingCtx = .{
+            .ctx = ctx,
+            .v1 = &v1,
+            .v1_ins = &v1_ins,
+            .v1_outs = &shared_outs,
+            .v2_spec = v2_spec,
+        };
+        const parity_bufs = [_]harness.ParityBuffer{
+            harness.parityBuffer("x_rot", xr2.view),
+            harness.parityBuffer("conv_out", co2.view),
+            harness.parityBuffer("state_out", so2.view),
+        };
+        _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, rlabel, &tctx, D1dTimingCtx.runOld, D1dTimingCtx.runNew, &parity_bufs, .{});
     } else {
         std.debug.print("  [GDN-1DISP-0ULP] {s:<38} T={d:<2} QS={d:<5} ZOFF={d:<4} guard=OK mis=0 PASS\n", .{ want_graph, tl, qs_stride, z_off });
     }
 }
 
-/// Focused `decode_1disp_strided` (`L93` TL=1, `L203` TL=8) parity + f64 oracles + 2 GPU mutants + optional A/B/B/A.
-pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_gate: ?*harness.SpeedGateTracker) !void {
+/// Focused `decode_1disp_strided` (`L93` TL=1, `L203` TL=8) parity + f64 oracles + 2 GPU mutants + optional standard speed gate.
+pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_gate: ?*harness.SpeedGate) !void {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return error.UnsupportedDevice;
 
-    var local_gate: harness.SpeedGateTracker = .{};
+    const owns_gate = run_timing and external_speed_gate == null;
+    if (owns_gate) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (owns_gate and !speed_done) harness.unwindSpeedGate();
+
+    var local_gate: harness.SpeedGate = .{};
     const gate = external_speed_gate orelse &local_gate;
     var rows_checked: usize = 0;
     for (table.ROWS) |row| {
         if (row.family != .gdn_decode_1disp_strided) continue;
         const sp = row.gdn_decode_1disp_strided orelse return error.MissingGdnSpec;
         const v2_id = row.v2_graph orelse return error.MissingV2Graph;
-        const wt: f64 = @floatFromInt(row.p01_cnt + row.short_cnt);
         try verifyDecode1DispCase(
             allocator,
             &ctx,
@@ -3332,7 +3200,6 @@ pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_
             true,
             run_timing,
             row.record_line,
-            wt,
             gate,
         );
         rows_checked += 1;
@@ -3363,13 +3230,14 @@ pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_
             false,
             false,
             0,
-            0.0,
             gate,
         );
     }
 
-    if (run_timing and external_speed_gate == null) {
-        try local_gate.finish(2, "GDN-DECODE-1DISP");
+    if (owns_gate) {
+        try local_gate.finish(local_gate.rows_recorded, "GDN-DECODE-1DISP");
+        try harness.doneSpeedGate();
+        speed_done = true;
     }
 
     // Signed-zero edge case: all-zero conv taps & state with negative conv weights.
@@ -3477,11 +3345,15 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return error.UnsupportedDevice;
 
-    const mode_label: []const u8 = if (run_timing) "0-ULP + Paired A/B/B/A" else "0-ULP Parity + Oracle + Mutants Only";
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (run_timing and !speed_done) harness.unwindSpeedGate();
+
+    const mode_label: []const u8 = if (run_timing) "0-ULP + Standard Speed Gate" else "0-ULP Parity + Oracle + Mutants Only";
     std.debug.print("\n=== TurboNAX GDN Served-Dispatch + BF16 State + #12/#13 Verification ({s}) ===\n", .{mode_label});
 
     var gdn_rows_checked: usize = 0;
-    var speed_gate: harness.SpeedGateTracker = .{};
+    var speed_gate: harness.SpeedGate = .{};
     for (table.ROWS) |row| {
         if (row.v2_graph == null) continue;
         switch (row.family) {
@@ -3492,7 +3364,6 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
             .gdn_decode_1disp_strided => {
                 const sp = row.gdn_decode_1disp_strided orelse return error.MissingGdnSpec;
                 const v2_id = row.v2_graph orelse return error.MissingV2Graph;
-                const wt: f64 = @floatFromInt(row.p01_cnt + row.short_cnt);
                 try verifyDecode1DispCase(
                     allocator,
                     &ctx,
@@ -3511,7 +3382,6 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
                     true,
                     run_timing,
                     row.record_line,
-                    wt,
                     &speed_gate,
                 );
                 gdn_rows_checked += 1;
@@ -3541,7 +3411,7 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
     const z_standalone = gdn.decode_1disp.SERVED_Z_LAYOUTS[0];
     inline for (gdn.decode_1disp.SERVED_TLS) |tl| {
         const gname = if (tl == 1) "gdn_decode_1disp_strided_tl1_bf16" else "gdn_decode_1disp_strided_tl8_bf16";
-        try verifyDecode1DispCase(allocator, &ctx, .bfloat16, .bfloat16, tl, qs_standalone, ab_joined.ab_stride, ab_joined.a_off, ab_joined.b_off, z_standalone.z_off, z_standalone.z_stride, gdn.graphs.SUPPORTED_EPS_BITS, null, gname, false, false, 0, 0.0, &speed_gate);
+        try verifyDecode1DispCase(allocator, &ctx, .bfloat16, .bfloat16, tl, qs_standalone, ab_joined.ab_stride, ab_joined.a_off, ab_joined.b_off, z_standalone.z_off, z_standalone.z_stride, gdn.graphs.SUPPORTED_EPS_BITS, null, gname, false, false, 0, &speed_gate);
     }
 
     // All 4 BF16 `wy_state_out` variants + `wy_prep_v6_bf16_init`.
@@ -3555,7 +3425,9 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
 
     try std.testing.expectEqual(@as(usize, 14), gdn_rows_checked);
     if (run_timing) {
-        try speed_gate.finish(15, "GDN-served");
+        try speed_gate.finish(speed_gate.rows_recorded, "GDN-served");
+        try harness.doneSpeedGate();
+        speed_done = true;
     }
     std.debug.print("[GDN-GATE-SUMMARY] gdn_rows_verified={d}/14 PASS\n", .{gdn_rows_checked});
 }

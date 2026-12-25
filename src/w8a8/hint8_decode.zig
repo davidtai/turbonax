@@ -2839,13 +2839,7 @@ pub fn gemmI8NarrowFused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array,
     return y;
 }
 
-// ── Parity & Microbench for TNX_H8_ARGMAX_M1_FAST & TNX_H8_GEMV_FAST ──
-
-fn nowMsDecode() f64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
-}
+// ── Parity for TNX_H8_ARGMAX_M1_FAST & TNX_H8_GEMV_FAST ──
 
 fn checkArgmaxFastCase(
     n_cnt: usize,
@@ -2853,7 +2847,6 @@ fn checkArgmaxFastCase(
     k_cnt: usize,
     softcap: f32,
     use_mask: bool,
-    run_bench: bool,
     seed: u64,
     s: mlx.mlx_stream,
 ) !bool {
@@ -2905,52 +2898,24 @@ fn checkArgmaxFastCase(
     defer _ = mlx.mlx_array_free(pm_ref);
     try mlx.check(mlx.mlx_array_eval(pm_ref));
     const ref_p = (mlx.mlx_array_data_float32(pm_ref) orelse return error.NoHostData)[0..4];
-    const ref_val = ref_p[0];
-    const ref_val_bits: u32 = @bitCast(ref_val);
+    const ref_val_bits: u32 = @bitCast(ref_p[0]);
     const ref_idx_bits: u32 = @bitCast(ref_p[3]);
     const ref_idx: i32 = @bitCast(ref_idx_bits);
 
-    const bytes: f64 = @as(f64, @floatFromInt(vocab_cnt * k_cnt)) +
-        @as(f64, @floatFromInt(nb * vocab_cnt * 4)) +
-        @as(f64, @floatFromInt(k_cnt * 2));
-
     var all_ok = true;
-    for ([_]u8{ 0, 1, 2, 3 }) |mode| {
-        var exact = true;
-        if (mode != 0) {
-            const pm_got = try gemvHint8BlockArgmaxWithFastMode(x_bf16, wq_arr, ws_arr, .bfloat16, @intCast(vocab_cnt), softcap, mask_opt, 1, mode, s);
-            defer _ = mlx.mlx_array_free(pm_got);
-            try mlx.check(mlx.mlx_array_eval(pm_got));
-            const got_p = (mlx.mlx_array_data_float32(pm_got) orelse return error.NoHostData)[0..4];
-            const got_val_bits: u32 = @bitCast(got_p[0]);
-            const got_idx_bits: u32 = @bitCast(got_p[3]);
-            exact = (got_val_bits == ref_val_bits) and (got_idx_bits == ref_idx_bits);
-            if (!exact) {
-                all_ok = false;
-                const got_idx: i32 = @bitCast(got_idx_bits);
-                std.debug.print("[hint8_decode] ARGMAX PARITY FAIL {d}x{d} vocab={d} mode={d}: ref=({d}, 0x{x}) got=({d}, 0x{x})\n", .{
-                    n_cnt, k_cnt, vocab_cnt, mode, ref_idx, ref_val_bits, got_idx, got_val_bits,
-                });
-            }
-        }
-        if (run_bench) {
-            const warm: usize = 2;
-            const iters: usize = 5;
-            for (0..warm) |_| {
-                const pw = try gemvHint8BlockArgmaxWithFastMode(x_bf16, wq_arr, ws_arr, .bfloat16, @intCast(vocab_cnt), softcap, mask_opt, 1, mode, s);
-                try mlx.check(mlx.mlx_array_eval(pw));
-                _ = mlx.mlx_array_free(pw);
-            }
-            const t0 = nowMsDecode();
-            for (0..iters) |_| {
-                const pt = try gemvHint8BlockArgmaxWithFastMode(x_bf16, wq_arr, ws_arr, .bfloat16, @intCast(vocab_cnt), softcap, mask_opt, 1, mode, s);
-                try mlx.check(mlx.mlx_array_eval(pt));
-                _ = mlx.mlx_array_free(pt);
-            }
-            const ms = (nowMsDecode() - t0) / @as(f64, @floatFromInt(iters));
-            const gb_s = bytes / (ms * 1_000_000.0);
-            std.debug.print("[hint8_decode] argmax M=1 {d}x{d} mode={d}: {d:.3} ms ({d:.1} GB/s, {d:.1}% 819GB/s) idx={d} val={d:.4} exact={s}\n", .{
-                vocab_cnt, k_cnt, mode, ms, gb_s, 100.0 * gb_s / 819.0, ref_idx, ref_val, if (exact) "yes" else "NO",
+    for ([_]u8{ 1, 2, 3 }) |mode| {
+        const pm_got = try gemvHint8BlockArgmaxWithFastMode(x_bf16, wq_arr, ws_arr, .bfloat16, @intCast(vocab_cnt), softcap, mask_opt, 1, mode, s);
+        defer _ = mlx.mlx_array_free(pm_got);
+        try mlx.check(mlx.mlx_array_eval(pm_got));
+        const got_p = (mlx.mlx_array_data_float32(pm_got) orelse return error.NoHostData)[0..4];
+        const got_val_bits: u32 = @bitCast(got_p[0]);
+        const got_idx_bits: u32 = @bitCast(got_p[3]);
+        const exact = (got_val_bits == ref_val_bits) and (got_idx_bits == ref_idx_bits);
+        if (!exact) {
+            all_ok = false;
+            const got_idx: i32 = @bitCast(got_idx_bits);
+            std.debug.print("[hint8_decode] ARGMAX PARITY FAIL {d}x{d} vocab={d} mode={d}: ref=({d}, 0x{x}) got=({d}, 0x{x})\n", .{
+                n_cnt, k_cnt, vocab_cnt, mode, ref_idx, ref_val_bits, got_idx, got_val_bits,
             });
         }
     }
@@ -3008,7 +2973,6 @@ fn checkDecodeStep2FastShape(
     defer _ = mlx.mlx_array_free(ws_arr);
 
     const dt_label: []const u8 = if (out_dt == .float32) "f32" else "bf16";
-    const out_elem_bytes: f64 = if (out_dt == .float32) 4.0 else 2.0;
 
     var all_ok = true;
     for (ms_list) |m_cnt| {
@@ -3032,46 +2996,17 @@ fn checkDecodeStep2FastShape(
         defer _ = mlx.mlx_array_free(y_ref);
         try mlx.check(mlx.mlx_array_eval(y_ref));
 
-        const bytes: f64 = @as(f64, @floatFromInt(n_cnt * k_cnt)) +
-            @as(f64, @floatFromInt(nb * n_cnt * 4)) +
-            @as(f64, @floatFromInt(m_cnt * k_cnt * 2)) +
-            @as(f64, @floatFromInt(m_cnt * n_cnt)) * out_elem_bytes;
-
-        for ([_]u8{ 0, 1, 2, 3, 4 }) |mode| {
-            var max_abs: f64 = 0.0;
-            var bit_diffs: usize = 0;
-            if (mode != 0) {
-                const y_got = try gemvHint8PreRotatedWithFastMode(x_rot, wq_arr, ws_arr, out_dt, mode, s);
-                defer _ = mlx.mlx_array_free(y_got);
-                try mlx.check(mlx.mlx_array_eval(y_got));
-                const st = try compareDecodeOutputs(y_ref, y_got, out_dt, m_cnt * n_cnt);
-                max_abs = st.max_abs;
-                bit_diffs = st.bit_diffs;
-                if (max_abs > 1e-5 or (mode == 4 and bit_diffs != 0)) {
-                    all_ok = false;
-                    std.debug.print("[hint8_decode] STEP2 PARITY FAIL M={d} {d}x{d} ({s}) mode={d}: max_abs={e:.3} bit_diffs={d}\n", .{
-                        m_cnt, n_cnt, k_cnt, dt_label, mode, max_abs, bit_diffs,
-                    });
-                }
+        for ([_]u8{ 1, 2, 3, 4 }) |mode| {
+            const y_got = try gemvHint8PreRotatedWithFastMode(x_rot, wq_arr, ws_arr, out_dt, mode, s);
+            defer _ = mlx.mlx_array_free(y_got);
+            try mlx.check(mlx.mlx_array_eval(y_got));
+            const st = try compareDecodeOutputs(y_ref, y_got, out_dt, m_cnt * n_cnt);
+            if (st.max_abs > 1e-5 or (mode == 4 and st.bit_diffs != 0)) {
+                all_ok = false;
+                std.debug.print("[hint8_decode] STEP2 PARITY FAIL M={d} {d}x{d} ({s}) mode={d}: max_abs={e:.3} bit_diffs={d}\n", .{
+                    m_cnt, n_cnt, k_cnt, dt_label, mode, st.max_abs, st.bit_diffs,
+                });
             }
-            const warm: usize = 2;
-            const iters: usize = 5;
-            for (0..warm) |_| {
-                const yw = try gemvHint8PreRotatedWithFastMode(x_rot, wq_arr, ws_arr, out_dt, mode, s);
-                try mlx.check(mlx.mlx_array_eval(yw));
-                _ = mlx.mlx_array_free(yw);
-            }
-            const t0 = nowMsDecode();
-            for (0..iters) |_| {
-                const yt = try gemvHint8PreRotatedWithFastMode(x_rot, wq_arr, ws_arr, out_dt, mode, s);
-                try mlx.check(mlx.mlx_array_eval(yt));
-                _ = mlx.mlx_array_free(yt);
-            }
-            const ms = (nowMsDecode() - t0) / @as(f64, @floatFromInt(iters));
-            const gb_s = bytes / (ms * 1_000_000.0);
-            std.debug.print("[hint8_decode] step2 M={d} {d}x{d} ({s}) mode={d}: {d:.3} ms ({d:.1} GB/s, {d:.1}% 819GB/s) max_abs={e:.2} bit_diffs={d}\n", .{
-                m_cnt, n_cnt, k_cnt, dt_label, mode, ms, gb_s, 100.0 * gb_s / 819.0, max_abs, bit_diffs,
-            });
         }
     }
     return all_ok;
@@ -3082,20 +3017,20 @@ pub fn suiteParity() !void {
     return runParityTests(mlx.gpuStream());
 }
 
-/// Parity + microbench suite for `TNX_H8_ARGMAX_M1_FAST=1,2,3` (`248320x2048` M=1 exact bit-for-bit argmax
+/// Parity suite for `TNX_H8_ARGMAX_M1_FAST=1,2,3` (`248320x2048` M=1 exact bit-for-bit argmax
 /// + masked/softcap edge case) and `TNX_H8_GEMV_FAST=1,2,3,4` (both `hint8_decode` STEP=2 and `hint8_gemv` STEP=2
 /// on `248320x2048` f32, `12288x2048` bf16, `2048x4096` bf16 at `M=1,4,8`).
 pub fn runParityTests(s: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     var ok = true;
-    ok = (try checkArgmaxFastCase(100, 97, 2048, 30.0, true, false, 0xA101, s)) and ok;
-    ok = (try checkArgmaxFastCase(248320, 248320, 2048, 0.0, false, true, 0xA201, s)) and ok;
+    ok = (try checkArgmaxFastCase(100, 97, 2048, 30.0, true, 0xA101, s)) and ok;
+    ok = (try checkArgmaxFastCase(248320, 248320, 2048, 0.0, false, 0xA201, s)) and ok;
     const ms_all = [_]usize{ 1, 4, 8 };
     ok = (try checkDecodeStep2FastShape(12288, 2048, .bfloat16, &ms_all, 0xB101, s)) and ok;
     ok = (try checkDecodeStep2FastShape(2048, 4096, .bfloat16, &ms_all, 0xB102, s)) and ok;
     ok = (try checkDecodeStep2FastShape(248320, 2048, .float32, &ms_all, 0xB103, s)) and ok;
     try hint8_gemv.runParityTests(s);
-    std.debug.print("gpu-nax hint8_decode: TNX_H8_ARGMAX_M1_FAST & TNX_H8_GEMV_FAST parity & bench -> {s}\n", .{
+    std.debug.print("gpu-nax hint8_decode: TNX_H8_ARGMAX_M1_FAST & TNX_H8_GEMV_FAST parity -> {s}\n", .{
         if (ok) "ok" else "FAIL",
     });
     if (!ok) return error.ParityTestFailed;
@@ -3494,7 +3429,6 @@ pub fn runWave5Q2NaxParity(st: mlx.mlx_stream) !void {
     }
 
     var all_ok = true;
-    const bench_iters: usize = 20;
 
     for ([_]c_int{ 32, 48, 64, 80 }) |m_val| {
         const m_u: usize = @intCast(m_val);
@@ -3635,119 +3569,6 @@ pub fn runWave5Q2NaxParity(st: mlx.mlx_stream) !void {
         }
         const p1_cos = cosineF32(simt_v, nax_va);
 
-        // 3) 20x warm GPU microbench: SIMT vs NAX across greedy_fast (TOP_K_P1=1), greedy_rerank (TOP_K_P1=4, no LSE),
-        //    top16_rerank_nolse (TOP_K_P1=4, no LSE), and top16_rerank_lse (TOP_K_P1=4, with LSE).
-        var bench_outs: [bench_iters]mlx.mlx_array = @splat(.{ .ctx = null });
-        defer for (&bench_outs) |*a| {
-            if (a.ctx != null) {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-        };
-
-        var simt_fast_ms: f64 = 0.0;
-        var simt_rr_ms: f64 = 0.0;
-        var simt_tk_lse_ms: f64 = 0.0;
-        var simt_tk_nolse_ms: f64 = 0.0;
-        var nax_fast_ms: f64 = 0.0;
-        var nax_rr_ms: f64 = 0.0;
-        var nax_tk_lse_ms: f64 = 0.0;
-        var nax_tk_nolse_ms: f64 = 0.0;
-
-        for ([_]bool{ false, true }) |use_nax_arm| {
-            setQ2WideNaxOverride(use_nax_arm);
-            // Warmup (2 runs each)
-            for (0..2) |_| {
-                const w1 = try greedyArgmaxQ2G64Fast(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, st);
-                defer _ = mlx.mlx_array_free(w1);
-                const w2 = try greedyArgmaxQ2G64RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, null, st);
-                defer _ = mlx.mlx_array_free(w2);
-                var w3 = try gemvQ2G64Top32RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-                defer w3.deinit();
-                var w4 = try gemvQ2G64Top32RerankHint8NoLse(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-                defer w4.deinit();
-                const wv = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ w1, w2, w3.ids, w4.ids }, 4);
-                defer _ = mlx.mlx_vector_array_free(wv);
-                try mlx.check(mlx.mlx_eval(wv));
-            }
-
-            // greedy_fast (TOP_K_P1=1, no LSE)
-            const t0 = nowMsDecode();
-            for (0..bench_iters) |bi| bench_outs[bi] = try greedyArgmaxQ2G64Fast(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, st);
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_fast = (nowMsDecode() - t0) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            // greedy_rerank (TOP_K_P1=4, no LSE)
-            const t1 = nowMsDecode();
-            for (0..bench_iters) |bi| bench_outs[bi] = try greedyArgmaxQ2G64RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, null, st);
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_rr = (nowMsDecode() - t1) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            // top16_rerank_nolse (TOP_K_P1=4, no LSE)
-            const t2 = nowMsDecode();
-            for (0..bench_iters) |bi| {
-                const res = try gemvQ2G64Top32RerankHint8NoLse(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-                _ = mlx.mlx_array_free(res.logprobs);
-                bench_outs[bi] = res.ids;
-            }
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_tk_nolse = (nowMsDecode() - t2) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            // top16_rerank_lse (TOP_K_P1=4, with LSE)
-            const t3 = nowMsDecode();
-            for (0..bench_iters) |bi| {
-                const res = try gemvQ2G64Top32RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-                _ = mlx.mlx_array_free(res.logprobs);
-                bench_outs[bi] = res.ids;
-            }
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_tk_lse = (nowMsDecode() - t3) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            if (use_nax_arm) {
-                nax_fast_ms = ms_fast;
-                nax_rr_ms = ms_rr;
-                nax_tk_nolse_ms = ms_tk_nolse;
-                nax_tk_lse_ms = ms_tk_lse;
-            } else {
-                simt_fast_ms = ms_fast;
-                simt_rr_ms = ms_rr;
-                simt_tk_nolse_ms = ms_tk_nolse;
-                simt_tk_lse_ms = ms_tk_lse;
-            }
-        }
-
         const case_ok = det_ok and
             std.math.isFinite(p1_cos) and p1_cos >= 0.9999 and
             rr_top1_match * 100 >= m_u * 95 and
@@ -3760,19 +3581,9 @@ pub fn runWave5Q2NaxParity(st: mlx.mlx_stream) !void {
             "[wave5-q2-nax] M={d:2} K=2048 V=248320 det={s} p1_cos={d:.6} max_p1_diff={d:.4} rr_top1={d}/{d} tk_top1={d}/{d} tk_top16={d}/{d} max_lp_diff={d:.4} nolse_diffs={d} max_nolse_rel={e:.2}\n",
             .{ m_val, if (det_ok) "0-ULP" else "FAIL", p1_cos, max_p1_v_diff, rr_top1_match, m_u, tk_top1_match, m_u, tk_top16_hits, tk_len, max_lp_diff, nolse_id_diffs, max_nolse_rel_diff },
         );
-        std.debug.print(
-            "  [bench 20x M={d:2}] fast(k1=1): simt={d:.3}ms nax={d:.3}ms ({d:.2}x) | rr(k1=4,nolse): simt={d:.3}ms nax={d:.3}ms ({d:.2}x) | top16_nolse: simt={d:.3}ms nax={d:.3}ms ({d:.2}x) | top16_lse: simt={d:.3}ms nax={d:.3}ms ({d:.2}x)\n",
-            .{
-                m_val,
-                simt_fast_ms, nax_fast_ms, simt_fast_ms / @max(nax_fast_ms, 1e-6),
-                simt_rr_ms, nax_rr_ms, simt_rr_ms / @max(nax_rr_ms, 1e-6),
-                simt_tk_nolse_ms, nax_tk_nolse_ms, simt_tk_nolse_ms / @max(nax_tk_nolse_ms, 1e-6),
-                simt_tk_lse_ms, nax_tk_lse_ms, simt_tk_lse_ms / @max(nax_tk_lse_ms, 1e-6),
-            },
-        );
     }
 
-    std.debug.print("gpu-nax hint8_decode: wave5 Q2-G64 NAX wide-M parity + bench -> {s}\n", .{
+    std.debug.print("gpu-nax hint8_decode: wave5 Q2-G64 NAX wide-M parity -> {s}\n", .{
         if (all_ok) "ok" else "FAIL",
     });
     if (!all_ok) return error.ParityTestFailed;
@@ -3837,7 +3648,6 @@ pub fn runWave8CQ2W2A8Parity(st: mlx.mlx_stream) !void {
     }
 
     var all_ok = true;
-    const bench_iters: usize = 20;
 
     for ([_]c_int{ 32, 48, 64, 80 }) |m_val| {
         const m_u: usize = @intCast(m_val);
@@ -3984,144 +3794,6 @@ pub fn runWave8CQ2W2A8Parity(st: mlx.mlx_stream) !void {
         const p1_cos_w16 = cosineF32(w16_v, i8_va);
         const p1_cos_simt = cosineF32(simt_v, i8_va);
 
-        // 3) 20x warm GPU microbench: W2A16 (`TNX_Q2_WIDE_NAX=1`) vs W2A8 (`TNX_Q2_WIDE_NAX_I8=1`)
-        var bench_outs: [bench_iters]mlx.mlx_array = @splat(.{ .ctx = null });
-        defer for (&bench_outs) |*a| {
-            if (a.ctx != null) {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-        };
-
-        var w16_p1_ms: f64 = 0.0;
-        var w16_fast_ms: f64 = 0.0;
-        var w16_rr_ms: f64 = 0.0;
-        var w16_tk_nolse_ms: f64 = 0.0;
-        var w16_tk_lse_ms: f64 = 0.0;
-        var i8_p1_ms: f64 = 0.0;
-        var i8_fast_ms: f64 = 0.0;
-        var i8_rr_ms: f64 = 0.0;
-        var i8_tk_nolse_ms: f64 = 0.0;
-        var i8_tk_lse_ms: f64 = 0.0;
-
-        for ([_]bool{ false, true }) |use_i8_arm| {
-            setQ2WideNaxOverride(!use_i8_arm);
-            setQ2WideNaxI8Override(use_i8_arm);
-            // Warmup (2 runs each)
-            for (0..2) |_| {
-                var w0 = try q2Pass1Scan(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, 4, false, null, st);
-                defer w0.deinit();
-                const w1 = try greedyArgmaxQ2G64Fast(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, st);
-                defer _ = mlx.mlx_array_free(w1);
-                const w2 = try greedyArgmaxQ2G64RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, null, st);
-                defer _ = mlx.mlx_array_free(w2);
-                var w3 = try gemvQ2G64Top32RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-                defer w3.deinit();
-                var w4 = try gemvQ2G64Top32RerankHint8NoLse(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-                defer w4.deinit();
-                const wv = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ w0.out_v, w1, w2, w3.ids, w4.ids }, 5);
-                defer _ = mlx.mlx_vector_array_free(wv);
-                try mlx.check(mlx.mlx_eval(wv));
-            }
-
-            // Pass-1 only (TOP_K_P1=4, no LSE)
-            const tp1 = nowMsDecode();
-            for (0..bench_iters) |bi| {
-                const p1r = try q2Pass1Scan(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, 4, false, null, st);
-                _ = mlx.mlx_array_free(p1r.x_rot);
-                _ = mlx.mlx_array_free(p1r.out_i);
-                bench_outs[bi] = p1r.out_v;
-            }
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_p1 = (nowMsDecode() - tp1) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            // greedy_fast (TOP_K_P1=1, no LSE)
-            const t0 = nowMsDecode();
-            for (0..bench_iters) |bi| bench_outs[bi] = try greedyArgmaxQ2G64Fast(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, st);
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_fast = (nowMsDecode() - t0) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            // greedy_rerank (TOP_K_P1=4, no LSE)
-            const t1 = nowMsDecode();
-            for (0..bench_iters) |bi| bench_outs[bi] = try greedyArgmaxQ2G64RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, null, st);
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_rr = (nowMsDecode() - t1) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            // top16_rerank_nolse (TOP_K_P1=4, no LSE)
-            const t2 = nowMsDecode();
-            for (0..bench_iters) |bi| {
-                const res = try gemvQ2G64Top32RerankHint8NoLse(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-                _ = mlx.mlx_array_free(res.logprobs);
-                bench_outs[bi] = res.ids;
-            }
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_tk_nolse = (nowMsDecode() - t2) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            // top16_rerank_lse (TOP_K_P1=4, with LSE)
-            const t3 = nowMsDecode();
-            for (0..bench_iters) |bi| {
-                const res = try gemvQ2G64Top32RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-                _ = mlx.mlx_array_free(res.logprobs);
-                bench_outs[bi] = res.ids;
-            }
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_tk_lse = (nowMsDecode() - t3) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            if (use_i8_arm) {
-                i8_p1_ms = ms_p1;
-                i8_fast_ms = ms_fast;
-                i8_rr_ms = ms_rr;
-                i8_tk_nolse_ms = ms_tk_nolse;
-                i8_tk_lse_ms = ms_tk_lse;
-            } else {
-                w16_p1_ms = ms_p1;
-                w16_fast_ms = ms_fast;
-                w16_rr_ms = ms_rr;
-                w16_tk_nolse_ms = ms_tk_nolse;
-                w16_tk_lse_ms = ms_tk_lse;
-            }
-        }
-
         const case_ok = det_ok and
             std.math.isFinite(p1_cos_w16) and p1_cos_w16 >= 0.999 and
             std.math.isFinite(p1_cos_simt) and p1_cos_simt >= 0.999 and
@@ -4135,20 +3807,9 @@ pub fn runWave8CQ2W2A8Parity(st: mlx.mlx_stream) !void {
             "[wave8c-q2-w2a8] M={d:2} K=2048 V=248320 det={s} p1_cos_w16={d:.6} p1_cos_simt={d:.6} rr_top1={d}/{d} tk_top1={d}/{d} tk_top16={d}/{d} max_lp_diff={d:.4} nolse_diffs={d} max_nolse_rel={e:.2}\n",
             .{ m_val, if (det_ok) "0-ULP" else "FAIL", p1_cos_w16, p1_cos_simt, rr_top1_match, m_u, tk_top1_match, m_u, tk_top16_hits, tk_len, max_lp_diff, nolse_id_diffs, max_nolse_rel_diff },
         );
-        std.debug.print(
-            "  [bench 20x M={d:2}] p1(nolse): w2a16={d:.3}ms w2a8={d:.3}ms ({d:.2}x) | fast(k1=1): w2a16={d:.3}ms w2a8={d:.3}ms ({d:.2}x) | rr(k1=4,nolse): w2a16={d:.3}ms w2a8={d:.3}ms ({d:.2}x) | top16_nolse: w2a16={d:.3}ms w2a8={d:.3}ms ({d:.2}x) | top16_lse: w2a16={d:.3}ms w2a8={d:.3}ms ({d:.2}x)\n",
-            .{
-                m_val,
-                w16_p1_ms, i8_p1_ms, w16_p1_ms / @max(i8_p1_ms, 1e-6),
-                w16_fast_ms, i8_fast_ms, w16_fast_ms / @max(i8_fast_ms, 1e-6),
-                w16_rr_ms, i8_rr_ms, w16_rr_ms / @max(i8_rr_ms, 1e-6),
-                w16_tk_nolse_ms, i8_tk_nolse_ms, w16_tk_nolse_ms / @max(i8_tk_nolse_ms, 1e-6),
-                w16_tk_lse_ms, i8_tk_lse_ms, w16_tk_lse_ms / @max(i8_tk_lse_ms, 1e-6),
-            },
-        );
     }
 
-    std.debug.print("gpu-nax hint8_decode: wave8c Q2-G64 W2A8 INT8-NAX parity + bench -> {s}\n", .{
+    std.debug.print("gpu-nax hint8_decode: wave8c Q2-G64 W2A8 INT8-NAX parity -> {s}\n", .{
         if (all_ok) "ok" else "FAIL",
     });
     if (!all_ok) return error.ParityTestFailed;
@@ -4212,7 +3873,6 @@ pub fn runWave10Q2WstatParity(st: mlx.mlx_stream) !void {
     }
 
     var all_ok = true;
-    const bench_iters: usize = 20;
 
     for ([_]c_int{ 64, 65, 128, 192, 193, 256 }) |m_val| {
         const m_u: usize = @intCast(m_val);
@@ -4359,139 +4019,6 @@ pub fn runWave10Q2WstatParity(st: mlx.mlx_stream) !void {
         }
         const p1_cos = cosineF32(ref_v, cand_va);
 
-        // 3) 20x warm GPU microbench: BM=64 (`Q2_WIDE_NAX`) vs BM=128 weight-stationary (`Q2_WIDE_NAX_M128`)
-        var bench_outs: [bench_iters]mlx.mlx_array = @splat(.{ .ctx = null });
-        defer for (&bench_outs) |*a| {
-            if (a.ctx != null) {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-        };
-
-        var w64_p1_ms: f64 = 0.0;
-        var w64_fast_ms: f64 = 0.0;
-        var w64_rr_ms: f64 = 0.0;
-        var w64_tk_nolse_ms: f64 = 0.0;
-        var w64_tk_lse_ms: f64 = 0.0;
-        var w128_p1_ms: f64 = 0.0;
-        var w128_fast_ms: f64 = 0.0;
-        var w128_rr_ms: f64 = 0.0;
-        var w128_tk_nolse_ms: f64 = 0.0;
-        var w128_tk_lse_ms: f64 = 0.0;
-
-        for ([_]bool{ false, true }) |use_m128_arm| {
-            setQ2WideNaxI8Override(false);
-            setQ2WideNaxOverride(true);
-            setQ2WideNaxM128Override(use_m128_arm);
-            for (0..2) |_| {
-                var w0 = try q2Pass1Scan(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, 4, false, null, st);
-                defer w0.deinit();
-                const w1 = try greedyArgmaxQ2G64Fast(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, st);
-                defer _ = mlx.mlx_array_free(w1);
-                const w2 = try greedyArgmaxQ2G64RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, null, st);
-                defer _ = mlx.mlx_array_free(w2);
-                var w3 = try gemvQ2G64Top32RerankHint8NoLse(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-                defer w3.deinit();
-                var w4 = try gemvQ2G64Top32RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-                defer w4.deinit();
-                const wv = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ w0.out_v, w1, w2, w3.ids, w4.ids }, 5);
-                defer _ = mlx.mlx_vector_array_free(wv);
-                try mlx.check(mlx.mlx_eval(wv));
-            }
-
-            const tp1 = nowMsDecode();
-            for (0..bench_iters) |bi| {
-                const p1r = try q2Pass1Scan(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, 4, false, null, st);
-                _ = mlx.mlx_array_free(p1r.x_rot);
-                _ = mlx.mlx_array_free(p1r.out_i);
-                bench_outs[bi] = p1r.out_v;
-            }
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_p1 = (nowMsDecode() - tp1) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            const t0 = nowMsDecode();
-            for (0..bench_iters) |bi| bench_outs[bi] = try greedyArgmaxQ2G64Fast(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, st);
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_fast = (nowMsDecode() - t0) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            const t1 = nowMsDecode();
-            for (0..bench_iters) |bi| bench_outs[bi] = try greedyArgmaxQ2G64RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, null, st);
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_rr = (nowMsDecode() - t1) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            const t2 = nowMsDecode();
-            for (0..bench_iters) |bi| {
-                const res = try gemvQ2G64Top32RerankHint8NoLse(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-                _ = mlx.mlx_array_free(res.logprobs);
-                bench_outs[bi] = res.ids;
-            }
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_tk_nolse = (nowMsDecode() - t2) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            const t3 = nowMsDecode();
-            for (0..bench_iters) |bi| {
-                const res = try gemvQ2G64Top32RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-                _ = mlx.mlx_array_free(res.logprobs);
-                bench_outs[bi] = res.ids;
-            }
-            {
-                const bv = mlx.mlx_vector_array_new_data(&bench_outs, bench_iters);
-                defer _ = mlx.mlx_vector_array_free(bv);
-                try mlx.check(mlx.mlx_eval(bv));
-            }
-            const ms_tk_lse = (nowMsDecode() - t3) / @as(f64, @floatFromInt(bench_iters));
-            for (&bench_outs) |*a| {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-
-            if (use_m128_arm) {
-                w128_p1_ms = ms_p1;
-                w128_fast_ms = ms_fast;
-                w128_rr_ms = ms_rr;
-                w128_tk_nolse_ms = ms_tk_nolse;
-                w128_tk_lse_ms = ms_tk_lse;
-            } else {
-                w64_p1_ms = ms_p1;
-                w64_fast_ms = ms_fast;
-                w64_rr_ms = ms_rr;
-                w64_tk_nolse_ms = ms_tk_nolse;
-                w64_tk_lse_ms = ms_tk_lse;
-            }
-        }
-
         const m64_exact_ok = (m_val > 64) or (p1_bit_diffs == 0);
         const case_ok = det_ok and m64_exact_ok and
             std.math.isFinite(p1_cos) and p1_cos >= 0.99999 and
@@ -4506,20 +4033,9 @@ pub fn runWave10Q2WstatParity(st: mlx.mlx_stream) !void {
             "[wave10c-q2-wstat] M={d:3} K=2048 V=248320 det={s} p1_bit_diffs={d} p1_cos={d:.7} max_p1_diff={e:.2} fast={d}/{d} rr_top1={d}/{d} tk_top32={d}/{d} max_lp_diff={e:.2} nolse_diffs={d}\n",
             .{ m_val, if (det_ok) "0-ULP" else "FAIL", p1_bit_diffs, p1_cos, max_p1_diff, fast_match, m_u, rr_top1_match, m_u, tk_top32_exact, tk_len, max_lp_diff, nolse_id_diffs },
         );
-        std.debug.print(
-            "  [bench 20x M={d:3}] p1(nolse): bm64={d:.3}ms bm128={d:.3}ms ({d:.2}x) | fast(k1=1): bm64={d:.3}ms bm128={d:.3}ms ({d:.2}x) | rr(k1=4,nolse): bm64={d:.3}ms bm128={d:.3}ms ({d:.2}x) | top32_nolse: bm64={d:.3}ms bm128={d:.3}ms ({d:.2}x) | top32_lse: bm64={d:.3}ms bm128={d:.3}ms ({d:.2}x)\n",
-            .{
-                m_val,
-                w64_p1_ms, w128_p1_ms, w64_p1_ms / @max(w128_p1_ms, 1e-6),
-                w64_fast_ms, w128_fast_ms, w64_fast_ms / @max(w128_fast_ms, 1e-6),
-                w64_rr_ms, w128_rr_ms, w64_rr_ms / @max(w128_rr_ms, 1e-6),
-                w64_tk_nolse_ms, w128_tk_nolse_ms, w64_tk_nolse_ms / @max(w128_tk_nolse_ms, 1e-6),
-                w64_tk_lse_ms, w128_tk_lse_ms, w64_tk_lse_ms / @max(w128_tk_lse_ms, 1e-6),
-            },
-        );
     }
 
-    std.debug.print("gpu-nax hint8_decode: wave10c Q2-G64 weight-stationary BM=128 parity + bench -> {s}\n", .{
+    std.debug.print("gpu-nax hint8_decode: wave10c Q2-G64 weight-stationary BM=128 parity -> {s}\n", .{
         if (all_ok) "ok" else "FAIL",
     });
     if (!all_ok) return error.ParityTestFailed;

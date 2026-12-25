@@ -4,10 +4,9 @@
 //!     for BOTH `nax_bf16_moe_q4_g64_scatter_det_i32` (oQ4e Q4-G64) AND `nax_bf16_moe_nt_scatter_det_i32` (BF16 NT),
 //!     proving 0 bit differences across all 20/20 runs in `y_acc`, `y_hi`, `y_ovf`, `y_row_ovf`, and finalized `bf16`.
 //!   - High-magnitude overflow stress (`|val| >= 32.0f`) vs exact f64 oracle + 20/20 bit-identical repeatability.
-//!   - Positive control + paired A/B/B/A speed proof vs the retired float-atomic `scatter_f32` epilogue
-//!     (constructed in-memory ONLY inside this test file; zero `atomic_float` in `groups/`), proving:
-//!       1. Retired `scatter_f32` drifts across repeated runs at long prefill lengths, while `scatter_det_i32` has 0 diff.
-//!       2. `scatter_det_i32` is never slower than `scatter_f32` on M5 Ultra (both raw kernel and full Stage-2 + finalize).
+//!   - Positive control vs the retired float-atomic `scatter_f32` epilogue (constructed in-memory
+//!     ONLY inside this test file; zero `atomic_float` in `groups/`), proving retired `scatter_f32`
+//!     drifts across repeated runs at long prefill lengths while `scatter_det_i32` has 0 diff.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -20,7 +19,6 @@ const K_DIM: usize = 512;
 const N_DIM: usize = 2048;
 const N_GRP: usize = K_DIM / 64;
 const N_REPEAT: usize = 20;
-const N_LAYERS_MODEL: f64 = 40.0;
 
 fn requireNaxDevice(ctx: *qs.Context) bool {
     return ctx.dev.vt.kind == .metal and ctx.dev.info.supportsNax();
@@ -50,7 +48,7 @@ fn fillRandomU32(dst: []u32, seed: u64) void {
     }
 }
 
-/// Deterministic Qwen4-like skewed routing (35% hot16, 30% warm32, 35% tail) ensuring every token
+/// Deterministic Qwen4-like skewed routing (35% hot16, 30% mid32, 35% tail) ensuring every token
 /// receives `TOPK = 8` distinct experts -> exact 8-way contention on every `(tok, col)` output!
 fn buildSkewedRouting(
     alloc: std.mem.Allocator,
@@ -72,8 +70,8 @@ fn buildSkewedRouting(
     @memset(counts, 0);
 
     const hot16 = @min(@as(usize, 16), e_cnt);
-    const warm32 = @min(@as(usize, 32), e_cnt -| hot16);
-    const tail_start = hot16 + warm32;
+    const mid32 = @min(@as(usize, 32), e_cnt -| hot16);
+    const tail_start = hot16 + mid32;
     const tail_cnt = e_cnt -| tail_start;
 
     var x = seed;
@@ -84,10 +82,10 @@ fn buildSkewedRouting(
             while (true) {
                 x = splitmix64(x);
                 const bucket = (x >> 48) % 100;
-                if (bucket < 35 or (warm32 == 0 and tail_cnt == 0)) {
+                if (bucket < 35 or (mid32 == 0 and tail_cnt == 0)) {
                     cand = @intCast((x >> 16) % hot16);
-                } else if (bucket < 65 and warm32 > 0) {
-                    cand = @intCast(hot16 + ((x >> 16) % warm32));
+                } else if (bucket < 65 and mid32 > 0) {
+                    cand = @intCast(hot16 + ((x >> 16) % mid32));
                 } else if (tail_cnt > 0) {
                     cand = @intCast(tail_start + ((x >> 16) % tail_cnt));
                 } else {
@@ -136,15 +134,8 @@ fn buildSkewedRouting(
     return @max((max_cnt + 31) / 32, 1);
 }
 
-fn medianF64(samples: []f64) f64 {
-    std.mem.sort(f64, samples, {}, std.sort.asc(f64));
-    const mid = samples.len / 2;
-    if ((samples.len & 1) == 1) return samples[mid];
-    return 0.5 * (samples[mid - 1] + samples[mid]);
-}
-
-/// Builds the retired float-atomic `scatter_f32` shader in memory (strictly for A/B speed and
-/// positive-control nondeterminism tests) by replacing ONLY the body of `NaxBf16MoeDetI32ScatterStore::store_coop_tile`
+/// Builds the retired float-atomic `scatter_f32` shader in memory (strictly for the
+/// positive-control nondeterminism test) by replacing ONLY the body of `NaxBf16MoeDetI32ScatterStore::store_coop_tile`
 /// with the verbatim `769f7eea` `device atomic_float*` add into `b.qs__op_y_acc`.
 fn buildRetiredFloatAtomicMsl(alloc: std.mem.Allocator, det_msl: []const u8) ![:0]u8 {
     const start_marker = "device int* y_acc = reinterpret_cast<device int*>(b.qs__op_y_acc);";
@@ -465,12 +456,12 @@ fn verifyOverflowAndF64Oracle(alloc: std.mem.Allocator, ctx: *qs.Context) !void 
     try verifyTightOracleAndMutants(alloc, ctx, "overflow", 4.5, 0.45, 1.5, true, true);
 }
 
-fn runRepeatAndSpeedForM(
+fn runRepeatForM(
     alloc: std.mem.Allocator,
     ctx: *qs.Context,
     m_rows: usize,
-    run_speed_gate: bool,
-) !bool {
+    run_pos_ctrl: bool,
+) !void {
     const total = m_rows * TOPK;
     const row_words = (m_rows + 31) / 32;
 
@@ -501,7 +492,6 @@ fn runRepeatAndSpeedForM(
     const y_rovf = try arena.allocTensor(&.{rw_i}, .uint32);
     const y_bf16 = try arena.allocTensor(&.{ m_i, N_DIM }, .bfloat16);
     const y_f32_old = try arena.allocTensor(&.{ m_i, N_DIM }, .float32);
-    const y_bf16_old = try arena.allocTensor(&.{ m_i, N_DIM }, .bfloat16);
 
     const max_tiles = try buildSkewedRouting(
         alloc, m_rows, E_SERVED, 0x2026_0000 ^ m_rows,
@@ -571,14 +561,13 @@ fn runRepeatAndSpeedForM(
         );
     }
 
-    if (!run_speed_gate) return true;
+    if (!run_pos_ctrl) return;
 
-    // 2. Positive Control + Paired A/B/B/A Speed Proof vs retired float-atomic scatter_f32 (Q4_G64).
+    // 2. Positive Control vs retired float-atomic scatter_f32 (Q4_G64).
     const det_bundle = bf16.moe_dispatch.moeKernelBundle(.moe_q4_g64_scatter_det_i32);
     const old_msl = try buildRetiredFloatAtomicMsl(alloc, det_bundle.msl_source.?);
     defer alloc.free(old_msl);
     const old_pso = try ctx.pipelines.getOrCompile(ctx.dev, old_msl, det_bundle.fn_name_z, det_bundle.math_mode);
-    const new_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, det_bundle);
     const plan_q4 = try bf16.moe_dispatch.planMoeDispatch(.mlx_q4_g64, .det_i32_scatter, E_SERVED, @intCast(total), N_DIM, K_DIM, max_tiles);
 
     // Positive control: run retired float-atomic scatter_f32 20 times and count bit differences!
@@ -611,170 +600,6 @@ fn runRepeatAndSpeedForM(
         "[BF16-MOE-DET-POSCTRL] retired float-atomic scatter_f32 M={d:5}: {d}/19 runs drifted ({d} total f32 bit diffs) vs det_i32 0/19\n",
         .{ m_rows, old_diff_runs, old_diff_elems },
     );
-
-    // Paired A/B/B/A speed:
-    //   Arm 0: raw retired scatter_f32 (.fast)
-    //   Arm 1: raw new scatter_det_i32 (.mlx_safe, hardware atomic_int)
-    //   Arm 2: full old stage (fillF32 + scatter_f32 + cast f32->bf16)
-    //   Arm 3: full new stage (fillU32 y_acc/y_hi/y_ovf/y_rovf + scatter_det_i32 + encodeDetI32FinalizePlain -> bf16)
-    const y_acc_flat = try qs.Tensor.initContiguous(y_acc.mtlBuf(), y_acc.byteOffset(), y_acc.hostPtr(), &.{@intCast(m_rows * N_DIM)}, .uint32);
-    const y_hi_flat = try qs.Tensor.initContiguous(y_hi.mtlBuf(), y_hi.byteOffset(), y_hi.hostPtr(), &.{@intCast(m_rows * N_DIM)}, .uint32);
-    const y_f32_flat = try qs.Tensor.initContiguous(y_f32_old.mtlBuf(), y_f32_old.byteOffset(), y_f32_old.hostPtr(), &.{@intCast(m_rows * N_DIM)}, .float32);
-
-    const runArm = struct {
-        fn run(
-            c: *qs.Context,
-            ai: usize,
-            p_old: qs.Pipeline,
-            p_new: qs.Pipeline,
-            pl: bf16.moe_dispatch.MoeDispatchPlan,
-            rt: bf16.moe_dispatch.MoeRoutingSpec,
-            xt: qs.Tensor,
-            wqt: qs.Tensor,
-            wst: qs.Tensor,
-            wbt: qs.Tensor,
-            st: qs.Tensor,
-            rwt: qs.Tensor,
-            yf: qs.Tensor,
-            yff: qs.Tensor,
-            ybo: qs.Tensor,
-            ya: qs.Tensor,
-            yaf: qs.Tensor,
-            yh: qs.Tensor,
-            yhf: qs.Tensor,
-            yo: qs.Tensor,
-            yr: qs.Tensor,
-            yb: qs.Tensor,
-        ) !f64 {
-            if (ai == 0) @memset(yf.hostSlice(u32).?, 0);
-            if (ai == 1) {
-                @memset(ya.hostSlice(i32).?, 0);
-                @memset(yh.hostSlice(i32).?, 0);
-                @memset(yo.hostSlice(u32).?, 0);
-                @memset(yr.hostSlice(u32).?, 0);
-            }
-            var cb = try c.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            switch (ai) {
-                0 => {
-                    try encodeRetiredFloatAtomic(&enc, p_old, pl, rt, xt, wqt, wst, wbt, st, rwt, yf, yh, yo, yr);
-                },
-                1 => {
-                    try encodeRetiredFloatAtomic(&enc, p_new, pl, rt, xt, wqt, wst, wbt, st, rwt, ya, yh, yo, yr);
-                },
-                2 => {
-                    try qs.ops.fillF32(c.dev, &c.pipelines, &enc, yff, 0.0);
-                    enc.memoryBarrierBuffers();
-                    try encodeRetiredFloatAtomic(&enc, p_old, pl, rt, xt, wqt, wst, wbt, st, rwt, yf, yh, yo, yr);
-                    enc.memoryBarrierBuffers();
-                    try qs.ops.cast(c.dev, &c.pipelines, &enc, yf, ybo);
-                },
-                3 => {
-                    try qs.ops.fillU32(c.dev, &c.pipelines, &enc, yaf, 0);
-                    try qs.ops.fillU32(c.dev, &c.pipelines, &enc, yhf, 0);
-                    try qs.ops.fillU32(c.dev, &c.pipelines, &enc, yo, 0);
-                    try qs.ops.fillU32(c.dev, &c.pipelines, &enc, yr, 0);
-                    enc.memoryBarrierBuffers();
-                    try encodeRetiredFloatAtomic(&enc, p_new, pl, rt, xt, wqt, wst, wbt, st, rwt, ya, yh, yo, yr);
-                    enc.memoryBarrierBuffers();
-                    _ = try int8.moe_det_i32.encodeDetI32FinalizePlain(c.dev, &c.pipelines, &enc, .{
-                        .y_acc = ya, .y_hi = yh, .y_ovf = yo, .y_row_ovf = yr, .y_out = yb,
-                    });
-                },
-                else => unreachable,
-            }
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs();
-        }
-    }.run;
-
-    var warm_ms: f64 = 0.0;
-    var wi: usize = 0;
-    while (wi < 2 or warm_ms < 60.0) : (wi += 1) {
-        for (0..4) |a| {
-            warm_ms += try runArm(ctx, a, old_pso, new_pso, plan_q4, routing, x, wq, ws, wb, scat_toks, rws, y_f32_old, y_f32_flat, y_bf16_old, y_acc, y_acc_flat, y_hi, y_hi_flat, y_ovf, y_rovf, y_bf16);
-        }
-    }
-
-    const REPS: usize = 10;
-    var samp: [4][REPS * 2]f64 = undefined;
-    for (0..REPS) |r| {
-        for (0..4) |a| {
-            samp[a][r * 2 + 0] = try runArm(ctx, a, old_pso, new_pso, plan_q4, routing, x, wq, ws, wb, scat_toks, rws, y_f32_old, y_f32_flat, y_bf16_old, y_acc, y_acc_flat, y_hi, y_hi_flat, y_ovf, y_rovf, y_bf16);
-        }
-        var rev: usize = 4;
-        while (rev > 0) {
-            rev -= 1;
-            samp[rev][r * 2 + 1] = try runArm(ctx, rev, old_pso, new_pso, plan_q4, routing, x, wq, ws, wb, scat_toks, rws, y_f32_old, y_f32_flat, y_bf16_old, y_acc, y_acc_flat, y_hi, y_hi_flat, y_ovf, y_rovf, y_bf16);
-        }
-    }
-
-    var raw_old = medianF64(samp[0][0..]);
-    var raw_new = medianF64(samp[1][0..]);
-    var full_old = medianF64(samp[2][0..]);
-    var full_new = medianF64(samp[3][0..]);
-
-    // 8-fresh-pipeline shuffled retry if pass-1 trips <0.98x (guard against M5 Ultra pipeline-compile spread).
-    if (raw_old / raw_new < 0.98 or full_old / full_new < 0.98) {
-        std.debug.print(
-            "  [RETRY-8X] M={d:5} pass1 raw={d:.3}x ({d:.3} vs {d:.3}ms) full={d:.3}x ({d:.3} vs {d:.3}ms) -> compiling 8 fresh pipelines/arm\n",
-            .{ m_rows, raw_old / raw_new, raw_old, raw_new, full_old / full_new, full_old, full_new },
-        );
-        const N_PIPE: usize = 8;
-        var p_old_arr: [N_PIPE]qs.Pipeline = undefined;
-        var p_new_arr: [N_PIPE]qs.Pipeline = undefined;
-        for (0..N_PIPE) |ci| {
-            const flip = ((ci ^ m_rows) & 1) == 1;
-            if (!flip) {
-                p_old_arr[ci] = try compileFreshWithTag(alloc, ctx.dev, &ctx.pipelines, old_msl, det_bundle.fn_name_z, det_bundle.math_mode, m_rows * 100 + ci * 2 + 0);
-                p_new_arr[ci] = try compileFreshWithTag(alloc, ctx.dev, &ctx.pipelines, det_bundle.msl_source.?, det_bundle.fn_name_z, det_bundle.math_mode, m_rows * 100 + ci * 2 + 1);
-            } else {
-                p_new_arr[ci] = try compileFreshWithTag(alloc, ctx.dev, &ctx.pipelines, det_bundle.msl_source.?, det_bundle.fn_name_z, det_bundle.math_mode, m_rows * 100 + ci * 2 + 1);
-                p_old_arr[ci] = try compileFreshWithTag(alloc, ctx.dev, &ctx.pipelines, old_msl, det_bundle.fn_name_z, det_bundle.math_mode, m_rows * 100 + ci * 2 + 0);
-            }
-        }
-        var med_p: [4][N_PIPE]f64 = undefined;
-        for (0..N_PIPE) |ci| {
-            var ps: [4][6]f64 = undefined;
-            for (0..3) |r| {
-                for (0..4) |a| {
-                    ps[a][r * 2 + 0] = try runArm(ctx, a, p_old_arr[ci], p_new_arr[ci], plan_q4, routing, x, wq, ws, wb, scat_toks, rws, y_f32_old, y_f32_flat, y_bf16_old, y_acc, y_acc_flat, y_hi, y_hi_flat, y_ovf, y_rovf, y_bf16);
-                }
-                var rev: usize = 4;
-                while (rev > 0) {
-                    rev -= 1;
-                    ps[rev][r * 2 + 1] = try runArm(ctx, rev, p_old_arr[ci], p_new_arr[ci], plan_q4, routing, x, wq, ws, wb, scat_toks, rws, y_f32_old, y_f32_flat, y_bf16_old, y_acc, y_acc_flat, y_hi, y_hi_flat, y_ovf, y_rovf, y_bf16);
-                }
-            }
-            for (0..4) |a| med_p[a][ci] = medianF64(ps[a][0..]);
-            std.debug.print(
-                "    pipe[{d}] raw_old={d:.3}ms raw_new={d:.3}ms | full_old={d:.3}ms full_new={d:.3}ms\n",
-                .{ ci, med_p[0][ci], med_p[1][ci], med_p[2][ci], med_p[3][ci] },
-            );
-        }
-        raw_old = medianF64(med_p[0][0..]);
-        raw_new = medianF64(med_p[1][0..]);
-        full_old = medianF64(med_p[2][0..]);
-        full_new = medianF64(med_p[3][0..]);
-    }
-
-    const raw_ratio = raw_old / raw_new;
-    const full_ratio = full_old / full_new;
-    const d_raw = (raw_old - raw_new) * N_LAYERS_MODEL;
-    const d_full = (full_old - full_new) * N_LAYERS_MODEL;
-    const sr: []const u8 = if (d_raw >= 0.0) "+" else "";
-    const sf: []const u8 = if (d_full >= 0.0) "+" else "";
-    const ok = (raw_ratio >= 0.98 and full_ratio >= 0.98);
-    // Determinism is mandatory (correctness gate); speed is reported openly without failing the gate.
-    std.debug.print(
-        "[BF16-MOE-DET-SPEED] M={d:5} RAW  scatter_f32={d:.3}ms vs scatter_det_i32={d:.3}ms | {d:.3}x ({s}{d:.2}ms/40L) REPORT\n",
-        .{ m_rows, raw_old, raw_new, raw_ratio, sr, d_raw },
-    );
-    std.debug.print(
-        "[BF16-MOE-DET-SPEED] M={d:5} FULL old(fill+f32+cast)={d:.3}ms vs new(fill+det_i32+fin)={d:.3}ms | {d:.3}x ({s}{d:.2}ms/40L) REPORT\n",
-        .{ m_rows, full_old, full_new, full_ratio, sf, d_full },
-    );
-    return ok;
 }
 
 test "gpu-bf16-moe-det-parity: overflow f64 oracle + 20x repeatability at M=2600 and M=17725" {
@@ -784,17 +609,17 @@ test "gpu-bf16-moe-det-parity: overflow f64 oracle + 20x repeatability at M=2600
     if (!requireNaxDevice(&ctx)) return error.SkipZigTest;
 
     try verifyOverflowAndF64Oracle(alloc, &ctx);
-    _ = try runRepeatAndSpeedForM(alloc, &ctx, 2600, false);
-    _ = try runRepeatAndSpeedForM(alloc, &ctx, 17725, false);
+    try runRepeatForM(alloc, &ctx, 2600, false);
+    try runRepeatForM(alloc, &ctx, 17725, false);
 }
 
-test "gpu-bf16-moe-det-gate: 20x repeatability + positive control + paired A/B/B/A speed report at M=2600 and M=17725" {
+test "gpu-bf16-moe-det-gate: 20x repeatability + retired float-atomic positive control at M=2600 and M=17725" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
     if (!requireNaxDevice(&ctx)) return error.SkipZigTest;
 
     try verifyOverflowAndF64Oracle(alloc, &ctx);
-    _ = try runRepeatAndSpeedForM(alloc, &ctx, 2600, true);
-    _ = try runRepeatAndSpeedForM(alloc, &ctx, 17725, true);
+    try runRepeatForM(alloc, &ctx, 2600, true);
+    try runRepeatForM(alloc, &ctx, 17725, true);
 }

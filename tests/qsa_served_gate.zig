@@ -15,19 +15,9 @@ const harness = @import("gpu_gate_harness.zig");
 const v1_qsa_src = @embedFile("v1_qsa_metal");
 
 const QSA_SENTINEL: i32 = 0x7fffffff;
-const ABBA_WARMUP = harness.ABBA_WARMUP;
-const ABBA_ROUNDS = harness.ABBA_ROUNDS;
-const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
 const toQsMathMode = harness.toQsMathMode;
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
-
-pub const RowTimingAccum = struct {
-    weighted_v1: f64 = 0.0,
-    weighted_v2: f64 = 0.0,
-    weight_sum: f64 = 0.0,
-    failed: bool = false,
-};
 
 const V1Compiled = struct {
     gen: qs.custom_kernel.GeneratedKernel,
@@ -299,32 +289,26 @@ fn compileVerbatimV1Qsa(
     return .{ .gen = gen, .pso = pso };
 }
 
-fn timePairAbba(
+fn runParityPair(
     ctx: *qs.Context,
-    comptime runFn: anytype,
     state: anytype,
-) !struct { v1_med: f64, v2_med: f64 } {
-    for (0..ABBA_WARMUP) |_| {
-        _ = try runFn(ctx, false, state);
-        _ = try runFn(ctx, true, state);
+    comptime encOld: fn (@TypeOf(state), *qs.Encoder) anyerror!void,
+    comptime encNew: fn (@TypeOf(state), *qs.Encoder) anyerror!void,
+) !void {
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try encOld(state, &enc);
+        enc.end();
+        _ = try cb.commitAndWait();
     }
-    var t1: [ABBA_ROUNDS * ABBA_ITERS_PER_ROUND * 2]f64 = undefined;
-    var t2: [ABBA_ROUNDS * ABBA_ITERS_PER_ROUND * 2]f64 = undefined;
-    var idx: usize = 0;
-    for (0..ABBA_ROUNDS) |_| {
-        for (0..ABBA_ITERS_PER_ROUND) |_| {
-            t1[idx] = try runFn(ctx, false, state);
-            t2[idx] = try runFn(ctx, true, state);
-            idx += 1;
-            t2[idx] = try runFn(ctx, true, state);
-            t1[idx] = try runFn(ctx, false, state);
-            idx += 1;
-        }
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try encNew(state, &enc);
+        enc.end();
+        _ = try cb.commitAndWait();
     }
-    return .{
-        .v1_med = harness.medianUs(&t1),
-        .v2_med = harness.medianUs(&t2),
-    };
 }
 
 fn expectBytesEqual(a: qs.Tensor, b: qs.Tensor) !void {
@@ -355,9 +339,10 @@ pub fn runQsaRow(
     row: table.DispatchRow,
     v2_id: []const u8,
     comptime run_timing: bool,
-) !RowTimingAccum {
+    speed_gate: ?*harness.SpeedGate,
+) !usize {
     const q = row.qsa orelse return error.MissingQsaSpec;
-    var acc: RowTimingAccum = .{};
+    var timed_rows: usize = 0;
 
     switch (row.family) {
         .qsa_prep_idx_q => {
@@ -366,7 +351,6 @@ pub fn runQsaRow(
                 // Production recorded p01 shapes (`n_q in {1, 17724}`) pass wide projection views `C ~ 10240`;
                 // short-run shapes (`n_q in {64, 3}`) fit `C = 512`.
                 const c_dim: u32 = if (n_q == 1 or n_q == 17724) 10240 else 512;
-                const w: f64 = @floatFromInt(shape.count);
                 try arena.reset();
                 const qk = try arena.allocTensor(&.{ 1, @intCast(n_q), @intCast(c_dim) }, .bfloat16);
                 const q_norm = try arena.allocTensor(&.{128}, .bfloat16);
@@ -398,6 +382,7 @@ pub fn runQsaRow(
                 defer v1.deinit(allocator);
 
                 const State = struct {
+                    c: *qs.Context,
                     v1: *const V1Compiled,
                     ins: [4]qs.Tensor,
                     o1: qs.Tensor,
@@ -407,46 +392,36 @@ pub fn runQsaRow(
                     theta: f32,
                     eps: f32,
                     offset: i32,
-                };
-                const st: State = .{ .v1 = &v1, .ins = ins, .o1 = o1.view, .o2 = o2.view, .shape = shape, .v2_id = v2_id, .theta = theta, .eps = eps, .offset = offset };
-                const runner = struct {
-                    fn run(c: *qs.Context, is_v2: bool, s: State) !f64 {
-                        var cb = try c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        if (is_v2) {
-                            const res = try qsa.prep.encodePrepIdxQ(c.dev, &c.pipelines, &enc, .{
-                                .qk = s.ins[0],
-                                .q_norm = s.ins[1],
-                                .pos = s.ins[2],
-                                .out = s.o2,
-                                .rope_dims = 64,
-                                .rope_theta = s.theta,
-                                .eps = s.eps,
-                                .use_offset = true,
-                                .offset = s.offset,
-                            });
-                            try assertServedDispatchMeta(res, s.v2_id, s.shape);
-                        } else {
-                            const o = [_]qs.Tensor{s.o1};
-                            try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
-                        }
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                    fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const o = [_]qs.Tensor{s.o1};
+                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
                     }
-                }.run;
-
-                _ = try runner(ctx, false, st);
-                _ = try runner(ctx, true, st);
+                    fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const res = try qsa.prep.encodePrepIdxQ(s.c.dev, &s.c.pipelines, enc, .{
+                            .qk = s.ins[0],
+                            .q_norm = s.ins[1],
+                            .pos = s.ins[2],
+                            .out = s.o2,
+                            .rope_dims = 64,
+                            .rope_theta = s.theta,
+                            .eps = s.eps,
+                            .use_offset = true,
+                            .offset = s.offset,
+                        });
+                        try assertServedDispatchMeta(res, s.v2_id, s.shape);
+                    }
+                };
+                const st: State = .{ .c = ctx, .v1 = &v1, .ins = ins, .o1 = o1.view, .o2 = o2.view, .shape = shape, .v2_id = v2_id, .theta = theta, .eps = eps, .offset = offset };
+                try runParityPair(ctx, st, State.encOld, State.encNew);
                 try expectBytesEqual(o1.view, o2.view);
                 try assertGuardUntouched(o1.raw, @as(usize, 4) * n_q * 128, 1);
                 try assertGuardUntouched(o2.raw, @as(usize, 4) * n_q * 128, 2);
 
                 if (run_timing) {
-                    const tm = try timePairAbba(ctx, runner, st);
-                    acc.weighted_v1 += w * tm.v1_med;
-                    acc.weighted_v2 += w * tm.v2_med;
-                    acc.weight_sum += w;
-                    std.debug.print("L{d:<5} | {s:<26} | {s:<3} | {d:<6} | {d:<5} | {d:>8} | {d:>8.2} | {d:>8.2} | {d:>5.3}x | {d:>4}\n", .{ row.record_line, row.base_name, "-", n_q, c_dim, shape.count, tm.v1_med, tm.v2_med, tm.v1_med / tm.v2_med, 0 });
+                    var lbl_buf: [160]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:nq{d}_C{d}", .{ row.record_line, v2_id, n_q, c_dim }) catch v2_id;
+                    _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
+                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} n_q={d:<6} C={d:<5} guard=OK PASS\n", .{ row.record_line, row.base_name, n_q, c_dim });
                 }
@@ -458,7 +433,6 @@ pub fn runQsaRow(
                 const kv_len = shape.n_dim;
                 const n_splits = shape.k_dim;
                 const hkv: u32 = shape.grid[1] / 16;
-                const w: f64 = @floatFromInt(shape.count);
                 try arena.reset();
                 const k_t = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_len), 256 }, .bfloat16);
                 const v_t = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_len), 256 }, .bfloat16);
@@ -480,37 +454,35 @@ pub fn runQsaRow(
                 var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &in_names, &out_names, &ins, &outs1, &targs, true);
                 defer v1.deinit(allocator);
 
-                const State = struct { v1: *const V1Compiled, ins: [3]qs.Tensor, p1: qs.Tensor, p2: qs.Tensor, shape: table.RecordedShape, v2_id: []const u8 };
-                const st: State = .{ .v1 = &v1, .ins = ins, .p1 = p1.view, .p2 = p2.view, .shape = shape, .v2_id = v2_id };
-                const runner = struct {
-                    fn run(c: *qs.Context, is_v2: bool, s: State) !f64 {
-                        var cb = try c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        if (is_v2) {
-                            const res = try qsa.prep.encodeKvStatsPart(c.dev, &c.pipelines, &enc, .{ .k = s.ins[0], .v = s.ins[1], .part = s.p2 });
-                            try assertServedDispatchMeta(res, s.v2_id, s.shape);
-                        } else {
-                            const o = [_]qs.Tensor{s.p1};
-                            try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
-                        }
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                const State = struct {
+                    c: *qs.Context,
+                    v1: *const V1Compiled,
+                    ins: [3]qs.Tensor,
+                    p1: qs.Tensor,
+                    p2: qs.Tensor,
+                    shape: table.RecordedShape,
+                    v2_id: []const u8,
+                    fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const o = [_]qs.Tensor{s.p1};
+                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
                     }
-                }.run;
-
-                _ = try runner(ctx, false, st);
-                _ = try runner(ctx, true, st);
+                    fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const res = try qsa.prep.encodeKvStatsPart(s.c.dev, &s.c.pipelines, enc, .{ .k = s.ins[0], .v = s.ins[1], .part = s.p2 });
+                        try assertServedDispatchMeta(res, s.v2_id, s.shape);
+                    }
+                };
+                const st: State = .{ .c = ctx, .v1 = &v1, .ins = ins, .p1 = p1.view, .p2 = p2.view, .shape = shape, .v2_id = v2_id };
+                try runParityPair(ctx, st, State.encOld, State.encNew);
                 try expectBytesEqual(p1.view, p2.view);
                 const elems = @as(usize, 2) * hkv * n_splits * 256;
                 try assertGuardUntouched(p1.raw, elems, 1);
                 try assertGuardUntouched(p2.raw, elems, 2);
 
                 if (run_timing) {
-                    const tm = try timePairAbba(ctx, runner, st);
-                    acc.weighted_v1 += w * tm.v1_med;
-                    acc.weighted_v2 += w * tm.v2_med;
-                    acc.weight_sum += w;
-                    std.debug.print("L{d:<5} | {s:<26} | {s:<3} | {d:<6} | {d:<5} | {d:>8} | {d:>8.2} | {d:>8.2} | {d:>5.3}x | {d:>4}\n", .{ row.record_line, row.base_name, "-", kv_len, n_splits, shape.count, tm.v1_med, tm.v2_med, tm.v1_med / tm.v2_med, 0 });
+                    var lbl_buf: [160]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:kv{d}_sp{d}", .{ row.record_line, v2_id, kv_len, n_splits }) catch v2_id;
+                    _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
+                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} kv_len={d:<6} splits={d:<3} guard=OK PASS\n", .{ row.record_line, row.base_name, kv_len, n_splits });
                 }
@@ -540,7 +512,6 @@ pub fn runQsaRow(
                 }
                 try std.testing.expect(kv_lens_len > 0);
                 const kv_lens = kv_lens_buf[0..kv_lens_len];
-                const w: f64 = @floatFromInt(shape.count);
                 for (kv_lens, 0..) |kv_len, ki| {
                     try arena.reset();
                     const part = try arena.allocTensor(&.{ 2, @intCast(hkv), @intCast(n_splits), 256 }, .float32);
@@ -563,25 +534,26 @@ pub fn runQsaRow(
                     var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &in_names, &out_names, &ins, &outs1, &targs, true);
                     defer v1.deinit(allocator);
 
-                    const State = struct { v1: *const V1Compiled, ins: [2]qs.Tensor, outs1: [2]qs.Tensor, km2: qs.Tensor, vm2: qs.Tensor, kv_len: u32, shape: table.RecordedShape, v2_id: []const u8 };
-                    const st: State = .{ .v1 = &v1, .ins = ins, .outs1 = outs1, .km2 = km2.view, .vm2 = vm2.view, .kv_len = kv_len, .shape = shape, .v2_id = v2_id };
-                    const runner = struct {
-                        fn run(c: *qs.Context, is_v2: bool, s: State) !f64 {
-                            var cb = try c.beginCommandBuffer(true);
-                            var enc = try cb.beginCompute();
-                            if (is_v2) {
-                                const res = try qsa.prep.encodeKvStatsMerge(c.dev, &c.pipelines, &enc, .{ .part = s.ins[0], .k_mu = s.km2, .vm = s.vm2, .k_len = s.kv_len });
-                                try assertServedDispatchMeta(res, s.v2_id, s.shape);
-                            } else {
-                                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &s.outs1, s.shape.grid, s.shape.tg, null);
-                            }
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                    const State = struct {
+                        c: *qs.Context,
+                        v1: *const V1Compiled,
+                        ins: [2]qs.Tensor,
+                        outs1: [2]qs.Tensor,
+                        km2: qs.Tensor,
+                        vm2: qs.Tensor,
+                        kv_len: u32,
+                        shape: table.RecordedShape,
+                        v2_id: []const u8,
+                        fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
+                            try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &s.outs1, s.shape.grid, s.shape.tg, null);
                         }
-                    }.run;
-
-                    _ = try runner(ctx, false, st);
-                    _ = try runner(ctx, true, st);
+                        fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
+                            const res = try qsa.prep.encodeKvStatsMerge(s.c.dev, &s.c.pipelines, enc, .{ .part = s.ins[0], .k_mu = s.km2, .vm = s.vm2, .k_len = s.kv_len });
+                            try assertServedDispatchMeta(res, s.v2_id, s.shape);
+                        }
+                    };
+                    const st: State = .{ .c = ctx, .v1 = &v1, .ins = ins, .outs1 = outs1, .km2 = km2.view, .vm2 = vm2.view, .kv_len = kv_len, .shape = shape, .v2_id = v2_id };
+                    try runParityPair(ctx, st, State.encOld, State.encNew);
                     try expectBytesEqual(km1.view, km2.view);
                     try expectBytesEqual(vm1.view, vm2.view);
                     const elems = @as(usize, hkv) * 256;
@@ -591,11 +563,10 @@ pub fn runQsaRow(
                     try assertGuardUntouched(vm2.raw, elems, 2);
 
                     if (run_timing and ki == 0) {
-                        const tm = try timePairAbba(ctx, runner, st);
-                        acc.weighted_v1 += w * tm.v1_med;
-                        acc.weighted_v2 += w * tm.v2_med;
-                        acc.weight_sum += w;
-                        std.debug.print("L{d:<5} | {s:<26} | {s:<3} | {d:<6} | {d:<5} | {d:>8} | {d:>8.2} | {d:>8.2} | {d:>5.3}x | {d:>4}\n", .{ row.record_line, row.base_name, "-", hkv, n_splits, shape.count, tm.v1_med, tm.v2_med, tm.v1_med / tm.v2_med, 0 });
+                        var lbl_buf: [160]u8 = undefined;
+                        const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:hkv{d}_sp{d}", .{ row.record_line, v2_id, hkv, n_splits }) catch v2_id;
+                        _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
+                        timed_rows += 1;
                     } else if (!run_timing) {
                         std.debug.print("  [0-ULP] L{d:<4} {s:<30} hkv={d:<3} splits={d:<3} kv_len={d:<5} guard=OK PASS\n", .{ row.record_line, row.base_name, hkv, n_splits, kv_len });
                     }
@@ -608,7 +579,6 @@ pub fn runQsaRow(
                 const kv_len = shape.n_dim;
                 const hkv = shape.k_dim;
                 const kv_pad: u32 = if (q.blk_kv) ((kv_len + 3) / 4) * 4 else kv_len;
-                const w: f64 = @floatFromInt(shape.count);
                 try arena.reset();
                 const k_t = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_len), 256 }, .bfloat16);
                 const v_t = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_len), 256 }, .bfloat16);
@@ -638,34 +608,36 @@ pub fn runQsaRow(
                 var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &in_names, &out_names, &ins, &outs1, &targs, true);
                 defer v1.deinit(allocator);
 
-                const State = struct { v1: *const V1Compiled, ins: [4]qs.Tensor, outs1: [3]qs.Tensor, kq2: qs.Tensor, ks2: qs.Tensor, vq2: qs.Tensor, blk_kv: bool, shape: table.RecordedShape, v2_id: []const u8 };
-                const st: State = .{ .v1 = &v1, .ins = ins, .outs1 = outs1, .kq2 = kq2.view, .ks2 = ks2.view, .vq2 = vq2.view, .blk_kv = q.blk_kv, .shape = shape, .v2_id = v2_id };
-                const runner = struct {
-                    fn run(c: *qs.Context, is_v2: bool, s: State) !f64 {
-                        var cb = try c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        if (is_v2) {
-                            const res = try qsa.prep.encodeKvPrep256(c.dev, &c.pipelines, &enc, .{
-                                .k = s.ins[0],
-                                .v = s.ins[1],
-                                .k_mu = s.ins[2],
-                                .vm = s.ins[3],
-                                .kq = s.kq2,
-                                .ks = s.ks2,
-                                .vq = s.vq2,
-                                .blk_kv = s.blk_kv,
-                            });
-                            try assertServedDispatchMeta(res, s.v2_id, s.shape);
-                        } else {
-                            try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &s.outs1, s.shape.grid, s.shape.tg, null);
-                        }
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                const State = struct {
+                    c: *qs.Context,
+                    v1: *const V1Compiled,
+                    ins: [4]qs.Tensor,
+                    outs1: [3]qs.Tensor,
+                    kq2: qs.Tensor,
+                    ks2: qs.Tensor,
+                    vq2: qs.Tensor,
+                    blk_kv: bool,
+                    shape: table.RecordedShape,
+                    v2_id: []const u8,
+                    fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &s.outs1, s.shape.grid, s.shape.tg, null);
                     }
-                }.run;
-
-                _ = try runner(ctx, false, st);
-                _ = try runner(ctx, true, st);
+                    fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const res = try qsa.prep.encodeKvPrep256(s.c.dev, &s.c.pipelines, enc, .{
+                            .k = s.ins[0],
+                            .v = s.ins[1],
+                            .k_mu = s.ins[2],
+                            .vm = s.ins[3],
+                            .kq = s.kq2,
+                            .ks = s.ks2,
+                            .vq = s.vq2,
+                            .blk_kv = s.blk_kv,
+                        });
+                        try assertServedDispatchMeta(res, s.v2_id, s.shape);
+                    }
+                };
+                const st: State = .{ .c = ctx, .v1 = &v1, .ins = ins, .outs1 = outs1, .kq2 = kq2.view, .ks2 = ks2.view, .vq2 = vq2.view, .blk_kv = q.blk_kv, .shape = shape, .v2_id = v2_id };
+                try runParityPair(ctx, st, State.encOld, State.encNew);
                 try expectBytesEqual(kq1.view, kq2.view);
                 try expectBytesEqual(ks1.view, ks2.view);
                 try expectBytesEqual(vq1.view, vq2.view);
@@ -679,11 +651,10 @@ pub fn runQsaRow(
                 try assertGuardUntouched(vq2.raw, q_elems, 2);
 
                 if (run_timing) {
-                    const tm = try timePairAbba(ctx, runner, st);
-                    acc.weighted_v1 += w * tm.v1_med;
-                    acc.weighted_v2 += w * tm.v2_med;
-                    acc.weight_sum += w;
-                    std.debug.print("L{d:<5} | {s:<26} | {s:<3} | {d:<6} | {d:<5} | {d:>8} | {d:>8.2} | {d:>8.2} | {d:>5.3}x | {d:>4}\n", .{ row.record_line, row.base_name, if (q.blk_kv) "blk" else "flt", kv_len, hkv, shape.count, tm.v1_med, tm.v2_med, tm.v1_med / tm.v2_med, 0 });
+                    var lbl_buf: [160]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:kv{d}_hkv{d}", .{ row.record_line, v2_id, kv_len, hkv }) catch v2_id;
+                    _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
+                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} kv_len={d:<6} blk={d} guard=OK PASS\n", .{ row.record_line, row.base_name, kv_len, @intFromBool(q.blk_kv) });
                 }
@@ -695,7 +666,6 @@ pub fn runQsaRow(
                 const rows_q = shape.n_dim;
                 const nb = shape.k_dim;
                 const nsh: u32 = shape.grid[0] / shape.tg[0];
-                const w: f64 = @floatFromInt(shape.count);
                 // Fresh prefill `(17724, 4431)` runs at `causal_off = 0`; chunked 128-row shapes run at
                 // served `causal_off = nb * 4 - rows_q` so all slabs and `half4` vec stores at `n0 >= 32` execute.
                 const causal_off: i32 = if (rows_q == 128 and nb * 4 >= rows_q)
@@ -735,36 +705,36 @@ pub fn runQsaRow(
                 var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &in_names, &out_names, &ins, &outs1, &targs, true);
                 defer v1.deinit(allocator);
 
-                const State = struct { v1: *const V1Compiled, ins: [5]qs.Tensor, o1: qs.Tensor, o2: qs.Tensor, causal_off: i32, shape: table.RecordedShape, v2_id: []const u8 };
-                const st: State = .{ .v1 = &v1, .ins = ins, .o1 = o1.view, .o2 = o2.view, .causal_off = causal_off, .shape = shape, .v2_id = v2_id };
-                const runner = struct {
-                    fn run(c: *qs.Context, is_v2: bool, s: State) !f64 {
-                        var cb = try c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        if (is_v2) {
-                            const res = try qsa.score_select.encodeScoreI8(c.dev, &c.pipelines, &enc, .{
-                                .q_q = s.ins[0],
-                                .q_s = s.ins[1],
-                                .pool_q = s.ins[2],
-                                .pool_s = s.ins[3],
-                                .out = s.o2,
-                                .q_row_off = 0,
-                                .causal_off = s.causal_off,
-                                .causal_ratio = 4,
-                                .nsh_override = 0,
-                            });
-                            try assertServedDispatchMeta(res, s.v2_id, s.shape);
-                        } else {
-                            const o = [_]qs.Tensor{s.o1};
-                            try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
-                        }
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                const State = struct {
+                    c: *qs.Context,
+                    v1: *const V1Compiled,
+                    ins: [5]qs.Tensor,
+                    o1: qs.Tensor,
+                    o2: qs.Tensor,
+                    causal_off: i32,
+                    shape: table.RecordedShape,
+                    v2_id: []const u8,
+                    fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const o = [_]qs.Tensor{s.o1};
+                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
                     }
-                }.run;
-
-                _ = try runner(ctx, false, st);
-                _ = try runner(ctx, true, st);
+                    fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const res = try qsa.score_select.encodeScoreI8(s.c.dev, &s.c.pipelines, enc, .{
+                            .q_q = s.ins[0],
+                            .q_s = s.ins[1],
+                            .pool_q = s.ins[2],
+                            .pool_s = s.ins[3],
+                            .out = s.o2,
+                            .q_row_off = 0,
+                            .causal_off = s.causal_off,
+                            .causal_ratio = 4,
+                            .nsh_override = 0,
+                        });
+                        try assertServedDispatchMeta(res, s.v2_id, s.shape);
+                    }
+                };
+                const st: State = .{ .c = ctx, .v1 = &v1, .ins = ins, .o1 = o1.view, .o2 = o2.view, .causal_off = causal_off, .shape = shape, .v2_id = v2_id };
+                try runParityPair(ctx, st, State.encOld, State.encNew);
                 // Exact 32-column slab-level verification of EVERY cell in [0..rows_q, 0..nb):
                 // both v1 and v2 write whole 32-block slabs where `n0 * 4 < causal_off + qrow0 + 16`,
                 // and MUST leave all slabs past that frontier strictly untouched (`0x5A5A` / `0xA5A5`).
@@ -793,11 +763,10 @@ pub fn runQsaRow(
                 try assertGuardUntouched(o2.raw, @as(usize, rows_q) * nb, 2);
 
                 if (run_timing) {
-                    const tm = try timePairAbba(ctx, runner, st);
-                    acc.weighted_v1 += w * tm.v1_med;
-                    acc.weighted_v2 += w * tm.v2_med;
-                    acc.weight_sum += w;
-                    std.debug.print("L{d:<5} | {s:<26} | {s:<3} | {d:<6} | {d:<5} | {d:>8} | {d:>8.2} | {d:>8.2} | {d:>5.3}x | {d:>4}\n", .{ row.record_line, row.base_name, "i8", rows_q, nb, shape.count, tm.v1_med, tm.v2_med, tm.v1_med / tm.v2_med, 0 });
+                    var lbl_buf: [160]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:r{d}_nb{d}", .{ row.record_line, v2_id, rows_q, nb }) catch v2_id;
+                    _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
+                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} rows={d:<6} nb={d:<5} off={d:<5} nsh={d:<3} guard=OK PASS\n", .{ row.record_line, row.base_name, rows_q, nb, causal_off, nsh });
                 }
@@ -811,7 +780,6 @@ pub fn runQsaRow(
                 const seq_len = shape.n_dim;
                 const nb = shape.k_dim;
                 const kb = q.topk;
-                const w: f64 = @floatFromInt(shape.count);
                 try arena.reset();
                 const scores = try arena.allocTensor(&.{ 1, @intCast(seq_len), @intCast(nb) }, elem_dt);
                 const params = try arena.allocTensor(&.{8}, .int32);
@@ -855,44 +823,42 @@ pub fn runQsaRow(
                 var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &in_names, &out_names, &ins, &outs1, &targs, true);
                 defer v1.deinit(allocator);
 
-                const State = struct { v1: *const V1Compiled, ins: [2]qs.Tensor, o1: qs.Tensor, o2: qs.Tensor, policy: qsa.score_select.SelectPackedPolicy, q_off: i32, shape: table.RecordedShape, v2_id: []const u8 };
-                const st: State = .{ .v1 = &v1, .ins = ins, .o1 = o1.view, .o2 = o2.view, .policy = policy, .q_off = q_off, .shape = shape, .v2_id = v2_id };
-                const runner = struct {
-                    fn run(c: *qs.Context, is_v2: bool, s: State) !f64 {
-                        var cb = try c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        if (is_v2) {
-                            const res = try qsa.score_select.encodeSelectPacked(c.dev, &c.pipelines, &enc, .{
-                                .scores = s.ins[0],
-                                .ids = s.o2,
-                                .policy = s.policy,
-                                .q_offset = s.q_off,
-                                .ratio = 4,
-                            });
-                            try assertServedDispatchMeta(res, s.v2_id, s.shape);
-                        } else {
-                            const o = [_]qs.Tensor{s.o1};
-                            try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
-                        }
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                const State = struct {
+                    c: *qs.Context,
+                    v1: *const V1Compiled,
+                    ins: [2]qs.Tensor,
+                    o1: qs.Tensor,
+                    o2: qs.Tensor,
+                    policy: qsa.score_select.SelectPackedPolicy,
+                    q_off: i32,
+                    shape: table.RecordedShape,
+                    v2_id: []const u8,
+                    fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const o = [_]qs.Tensor{s.o1};
+                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
                     }
-                }.run;
-
-                _ = try runner(ctx, false, st);
-                _ = try runner(ctx, true, st);
+                    fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const res = try qsa.score_select.encodeSelectPacked(s.c.dev, &s.c.pipelines, enc, .{
+                            .scores = s.ins[0],
+                            .ids = s.o2,
+                            .policy = s.policy,
+                            .q_offset = s.q_off,
+                            .ratio = 4,
+                        });
+                        try assertServedDispatchMeta(res, s.v2_id, s.shape);
+                    }
+                };
+                const st: State = .{ .c = ctx, .v1 = &v1, .ins = ins, .o1 = o1.view, .o2 = o2.view, .policy = policy, .q_off = q_off, .shape = shape, .v2_id = v2_id };
+                try runParityPair(ctx, st, State.encOld, State.encNew);
                 try expectBytesEqual(o1.view, o2.view);
                 try assertGuardUntouched(o1.raw, @as(usize, seq_len) * kb, 1);
                 try assertGuardUntouched(o2.raw, @as(usize, seq_len) * kb, 2);
 
                 if (run_timing) {
-                    const tm = try timePairAbba(ctx, runner, st);
-                    acc.weighted_v1 += w * tm.v1_med;
-                    acc.weighted_v2 += w * tm.v2_med;
-                    acc.weight_sum += w;
-                    if (si < 6 or row.shapes.len <= 8) {
-                        std.debug.print("L{d:<5} | {s:<26} | {s:<3} | {d:<6} | {d:<5} | {d:>8} | {d:>8.2} | {d:>8.2} | {d:>5.3}x | {d:>4}\n", .{ row.record_line, row.base_name, if (elem_dt == .float16) "f16" else "f32", seq_len, nb, shape.count, tm.v1_med, tm.v2_med, tm.v1_med / tm.v2_med, 0 });
-                    }
+                    var lbl_buf: [160]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:s{d}_nb{d}", .{ row.record_line, v2_id, seq_len, nb }) catch v2_id;
+                    _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
+                    timed_rows += 1;
                 } else if (si < 4 or si + 1 == row.shapes.len) {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} seq={d:<5} nb={d:<5} K={d:<3} ({d}/{d}) guard=OK PASS\n", .{ row.record_line, row.base_name, seq_len, nb, kb, si + 1, row.shapes.len });
                 }
@@ -908,7 +874,6 @@ pub fn runQsaRow(
                 const kv_pad: u32 = ((kv_len + 3) / 4) * 4;
                 const n_blk: u32 = kv_pad / 4;
                 const kb: u32 = q.topk;
-                const w: f64 = @floatFromInt(shape.count);
                 try arena.reset();
 
                 const q_q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(q_len), 256 }, .int8);
@@ -961,50 +926,52 @@ pub fn runQsaRow(
                 var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &in_names, &out_names, &ins, &outs1, &targs, true);
                 defer v1.deinit(allocator);
 
-                const State = struct { v1: *const V1Compiled, ins: [8]qs.Tensor, o1: qs.Tensor, o2: qs.Tensor, q_off: i32, kv_len: u32, n_blk: u32, scale: f32, shape: table.RecordedShape, v2_id: []const u8 };
-                const st: State = .{ .v1 = &v1, .ins = ins, .o1 = o1.view, .o2 = o2.view, .q_off = q_off, .kv_len = kv_len, .n_blk = n_blk, .scale = scale, .shape = shape, .v2_id = v2_id };
-                const runner = struct {
-                    fn run(c: *qs.Context, is_v2: bool, s: State) !f64 {
-                        var cb = try c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        if (is_v2) {
-                            const res = try qsa.prefill.encodePrefillNaxI8Paired(c.dev, &c.pipelines, &enc, .{
-                                .q_q = s.ins[0],
-                                .q_s = s.ins[1],
-                                .k_q = s.ins[2],
-                                .k_s = s.ins[3],
-                                .v_q = s.ins[4],
-                                .blocks = s.ins[6],
-                                .vm = s.ins[5],
-                                .out = s.o2,
-                                .offset = s.q_off,
-                                .k_len = s.kv_len,
-                                .scale = s.scale,
-                                .h_blk_stride = s.n_blk,
-                            });
-                            try assertServedDispatchMeta(res, s.v2_id, s.shape);
-                        } else {
-                            const o = [_]qs.Tensor{s.o1};
-                            try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
-                        }
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                const State = struct {
+                    c: *qs.Context,
+                    v1: *const V1Compiled,
+                    ins: [8]qs.Tensor,
+                    o1: qs.Tensor,
+                    o2: qs.Tensor,
+                    q_off: i32,
+                    kv_len: u32,
+                    n_blk: u32,
+                    scale: f32,
+                    shape: table.RecordedShape,
+                    v2_id: []const u8,
+                    fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const o = [_]qs.Tensor{s.o1};
+                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
                     }
-                }.run;
-
-                _ = try runner(ctx, false, st);
-                _ = try runner(ctx, true, st);
+                    fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const res = try qsa.prefill.encodePrefillNaxI8Paired(s.c.dev, &s.c.pipelines, enc, .{
+                            .q_q = s.ins[0],
+                            .q_s = s.ins[1],
+                            .k_q = s.ins[2],
+                            .k_s = s.ins[3],
+                            .v_q = s.ins[4],
+                            .blocks = s.ins[6],
+                            .vm = s.ins[5],
+                            .out = s.o2,
+                            .offset = s.q_off,
+                            .k_len = s.kv_len,
+                            .scale = s.scale,
+                            .h_blk_stride = s.n_blk,
+                        });
+                        try assertServedDispatchMeta(res, s.v2_id, s.shape);
+                    }
+                };
+                const st: State = .{ .c = ctx, .v1 = &v1, .ins = ins, .o1 = o1.view, .o2 = o2.view, .q_off = q_off, .kv_len = kv_len, .n_blk = n_blk, .scale = scale, .shape = shape, .v2_id = v2_id };
+                try runParityPair(ctx, st, State.encOld, State.encNew);
                 try expectBytesEqual(o1.view, o2.view);
                 const elems = @as(usize, hq) * q_len * 256;
                 try assertGuardUntouched(o1.raw, elems, 1);
                 try assertGuardUntouched(o2.raw, elems, 2);
 
                 if (run_timing) {
-                    const tm = try timePairAbba(ctx, runner, st);
-                    acc.weighted_v1 += w * tm.v1_med;
-                    acc.weighted_v2 += w * tm.v2_med;
-                    acc.weight_sum += w;
-                    std.debug.print("L{d:<5} | {s:<26} | {s:<3} | {d:<6} | {d:<5} | {d:>8} | {d:>8.2} | {d:>8.2} | {d:>5.3}x | {d:>4}\n", .{ row.record_line, row.base_name, "m11", q_len, kv_len, shape.count, tm.v1_med, tm.v2_med, tm.v1_med / tm.v2_med, 0 });
+                    var lbl_buf: [160]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:q{d}_kv{d}", .{ row.record_line, v2_id, q_len, kv_len }) catch v2_id;
+                    _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
+                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} q_len={d:<6} kv_len={d:<6} guard=OK PASS\n", .{ row.record_line, row.base_name, q_len, kv_len });
                 }
@@ -1018,7 +985,6 @@ pub fn runQsaRow(
                 const hq: u32 = hkv * q.gqa;
                 const kb: u32 = 512;
                 const kv_len: u32 = if (ns == 65) 17725 else 3072; // 65 splits needs tail > 0; 64 splits exact multiple
-                const w: f64 = @floatFromInt(shape.count);
                 try arena.reset();
 
                 const q_t = try arena.allocTensor(&.{ 1, @intCast(hq), 1, 256 }, .bfloat16);
@@ -1062,34 +1028,36 @@ pub fn runQsaRow(
 
                 const plan = try qsa.decode.QsaDecodeSplitPlan.init(kv_len, kb, 4);
                 try std.testing.expectEqual(ns, plan.n_splits);
-                const State = struct { v1: *const V1Compiled, ins: [5]qs.Tensor, outs1: [2]qs.Tensor, pa2: qs.Tensor, pm2: qs.Tensor, plan: qsa.decode.QsaDecodeSplitPlan, scale: f32, shape: table.RecordedShape, v2_id: []const u8 };
-                const st: State = .{ .v1 = &v1, .ins = ins, .outs1 = outs1, .pa2 = pa2.view, .pm2 = pm2.view, .plan = plan, .scale = scale, .shape = shape, .v2_id = v2_id };
-                const runner = struct {
-                    fn run(c: *qs.Context, is_v2: bool, s: State) !f64 {
-                        var cb = try c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        if (is_v2) {
-                            const res = try qsa.decode.encodeDecodeParts(c.dev, &c.pipelines, &enc, .{
-                                .q = s.ins[0],
-                                .k = s.ins[1],
-                                .v = s.ins[2],
-                                .blocks = s.ins[3],
-                                .pacc = s.pa2,
-                                .pml = s.pm2,
-                                .plan = s.plan,
-                                .scale = s.scale,
-                            });
-                            try assertServedDispatchMeta(res, s.v2_id, s.shape);
-                        } else {
-                            try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &s.outs1, s.shape.grid, s.shape.tg, null);
-                        }
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                const State = struct {
+                    c: *qs.Context,
+                    v1: *const V1Compiled,
+                    ins: [5]qs.Tensor,
+                    outs1: [2]qs.Tensor,
+                    pa2: qs.Tensor,
+                    pm2: qs.Tensor,
+                    plan: qsa.decode.QsaDecodeSplitPlan,
+                    scale: f32,
+                    shape: table.RecordedShape,
+                    v2_id: []const u8,
+                    fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &s.outs1, s.shape.grid, s.shape.tg, null);
                     }
-                }.run;
-
-                _ = try runner(ctx, false, st);
-                _ = try runner(ctx, true, st);
+                    fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const res = try qsa.decode.encodeDecodeParts(s.c.dev, &s.c.pipelines, enc, .{
+                            .q = s.ins[0],
+                            .k = s.ins[1],
+                            .v = s.ins[2],
+                            .blocks = s.ins[3],
+                            .pacc = s.pa2,
+                            .pml = s.pm2,
+                            .plan = s.plan,
+                            .scale = s.scale,
+                        });
+                        try assertServedDispatchMeta(res, s.v2_id, s.shape);
+                    }
+                };
+                const st: State = .{ .c = ctx, .v1 = &v1, .ins = ins, .outs1 = outs1, .pa2 = pa2.view, .pm2 = pm2.view, .plan = plan, .scale = scale, .shape = shape, .v2_id = v2_id };
+                try runParityPair(ctx, st, State.encOld, State.encNew);
                 try expectBytesEqual(pa1.view, pa2.view);
                 try expectBytesEqual(pm1.view, pm2.view);
                 try assertGuardUntouched(pa1.raw, @as(usize, hq) * ns * 256, 1);
@@ -1098,11 +1066,10 @@ pub fn runQsaRow(
                 try assertGuardUntouched(pm2.raw, @as(usize, hq) * ns * 2, 2);
 
                 if (run_timing) {
-                    const tm = try timePairAbba(ctx, runner, st);
-                    acc.weighted_v1 += w * tm.v1_med;
-                    acc.weighted_v2 += w * tm.v2_med;
-                    acc.weight_sum += w;
-                    std.debug.print("L{d:<5} | {s:<26} | {s:<3} | {d:<6} | {d:<5} | {d:>8} | {d:>8.2} | {d:>8.2} | {d:>5.3}x | {d:>4}\n", .{ row.record_line, row.base_name, "dec", ns, hkv, shape.count, tm.v1_med, tm.v2_med, tm.v1_med / tm.v2_med, 0 });
+                    var lbl_buf: [160]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:ns{d}_hkv{d}", .{ row.record_line, v2_id, ns, hkv }) catch v2_id;
+                    _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
+                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} ns={d:<3} hkv={d:<2} guard=OK PASS\n", .{ row.record_line, row.base_name, ns, hkv });
                 }
@@ -1113,7 +1080,6 @@ pub fn runQsaRow(
             for (row.shapes) |shape| {
                 const hq = shape.n_dim;
                 const ns = shape.k_dim;
-                const w: f64 = @floatFromInt(shape.count);
                 try arena.reset();
 
                 const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), 256 }, .float32);
@@ -1146,41 +1112,40 @@ pub fn runQsaRow(
 
                 const plan = try qsa.decode.QsaDecodeSplitPlan.init(if (ns == 65) 2051 else 2048, 512, 4);
                 try std.testing.expectEqual(ns, plan.n_splits);
-                const State = struct { v1: *const V1Compiled, ins: [2]qs.Tensor, o1: qs.Tensor, o2: qs.Tensor, plan: qsa.decode.QsaDecodeSplitPlan, shape: table.RecordedShape, v2_id: []const u8 };
-                const st: State = .{ .v1 = &v1, .ins = ins, .o1 = o1.view, .o2 = o2.view, .plan = plan, .shape = shape, .v2_id = v2_id };
-                const runner = struct {
-                    fn run(c: *qs.Context, is_v2: bool, s: State) !f64 {
-                        var cb = try c.beginCommandBuffer(true);
-                        var enc = try cb.beginCompute();
-                        if (is_v2) {
-                            const res = try qsa.decode.encodeDecodeMerge(c.dev, &c.pipelines, &enc, .{
-                                .pacc = s.ins[0],
-                                .pml = s.ins[1],
-                                .out = s.o2,
-                                .plan = s.plan,
-                            });
-                            try assertServedDispatchMeta(res, s.v2_id, s.shape);
-                        } else {
-                            const o = [_]qs.Tensor{s.o1};
-                            try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
-                        }
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                const State = struct {
+                    c: *qs.Context,
+                    v1: *const V1Compiled,
+                    ins: [2]qs.Tensor,
+                    o1: qs.Tensor,
+                    o2: qs.Tensor,
+                    plan: qsa.decode.QsaDecodeSplitPlan,
+                    shape: table.RecordedShape,
+                    v2_id: []const u8,
+                    fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const o = [_]qs.Tensor{s.o1};
+                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
                     }
-                }.run;
-
-                _ = try runner(ctx, false, st);
-                _ = try runner(ctx, true, st);
+                    fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
+                        const res = try qsa.decode.encodeDecodeMerge(s.c.dev, &s.c.pipelines, enc, .{
+                            .pacc = s.ins[0],
+                            .pml = s.ins[1],
+                            .out = s.o2,
+                            .plan = s.plan,
+                        });
+                        try assertServedDispatchMeta(res, s.v2_id, s.shape);
+                    }
+                };
+                const st: State = .{ .c = ctx, .v1 = &v1, .ins = ins, .o1 = o1.view, .o2 = o2.view, .plan = plan, .shape = shape, .v2_id = v2_id };
+                try runParityPair(ctx, st, State.encOld, State.encNew);
                 try expectBytesEqual(o1.view, o2.view);
                 try assertGuardUntouched(o1.raw, @as(usize, hq) * 256, 1);
                 try assertGuardUntouched(o2.raw, @as(usize, hq) * 256, 2);
 
                 if (run_timing) {
-                    const tm = try timePairAbba(ctx, runner, st);
-                    acc.weighted_v1 += w * tm.v1_med;
-                    acc.weighted_v2 += w * tm.v2_med;
-                    acc.weight_sum += w;
-                    std.debug.print("L{d:<5} | {s:<26} | {s:<3} | {d:<6} | {d:<5} | {d:>8} | {d:>8.2} | {d:>8.2} | {d:>5.3}x | {d:>4}\n", .{ row.record_line, row.base_name, "mrg", hq, ns, shape.count, tm.v1_med, tm.v2_med, tm.v1_med / tm.v2_med, 0 });
+                    var lbl_buf: [160]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:hq{d}_ns{d}", .{ row.record_line, v2_id, hq, ns }) catch v2_id;
+                    _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
+                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} hq={d:<3} ns={d:<3} guard=OK PASS\n", .{ row.record_line, row.base_name, hq, ns });
                 }
@@ -1190,23 +1155,16 @@ pub fn runQsaRow(
         else => return error.UnexpectedFamily,
     }
 
-    if (run_timing and acc.weight_sum > 0.0) {
-        const rv1 = acc.weighted_v1 / acc.weight_sum;
-        const rv2 = acc.weighted_v2 / acc.weight_sum;
-        const rratio = harness.computeSpeedRatio(rv1, rv2);
-        const cls = harness.classifyRowSpeed(rv1, rv2, acc.weight_sum);
-        acc.failed = (cls == .fail_row_loss_over_1ms or cls == .fail_invalid_timing);
-        std.debug.print(
-            "  [ROW-WEIGHTED] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-            .{ row.record_line, row.base_name, v2_id, acc.weight_sum, rv1, rv2, rratio, harness.speedClassTag(cls) },
-        );
-    }
-    return acc;
+    return timed_rows;
 }
 
 /// Standalone 15-row QSA served-dispatch verification, f64/domain/mutant suite, and
-/// shared-harness `SpeedGateTracker` summary (`gpu-qsa-parity:` / `gpu-qsa-abba:`).
+/// standard per-row speed gate (`gpu-qsa-parity:` / `gpu-qsa-abba:`).
 pub fn runQsaPerRowVerification(comptime run_timing: bool) !void {
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (run_timing and !speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -1214,29 +1172,27 @@ pub fn runQsaPerRowVerification(comptime run_timing: bool) !void {
     var arena = try ctx.createArena(768 * 1024 * 1024);
     defer arena.deinit();
 
-    const mode_label: []const u8 = if (run_timing) "0-ULP + Count-Weighted A/B/B/A" else "0-ULP Parity Only";
+    const mode_label: []const u8 = if (run_timing) "0-ULP + standard per-row speed gate" else "0-ULP Parity Only";
     std.debug.print(
         "\n=== TurboNAX QSA Served-Dispatch 15-Row Verification ({s}; qs.custom_kernel.generateSource over verbatim src/attention/qsa.metal) ===\n",
         .{mode_label},
     );
 
-    var gate: harness.SpeedGateTracker = .{};
+    var gate: harness.SpeedGate = .{};
     var qsa_rows: usize = 0;
+    var timed_rows: usize = 0;
     for (table.ROWS) |row| {
         if (!isQsaFamily(row.family)) continue;
         const v2_id = row.v2_graph orelse return error.MissingQsaV2Graph;
-        const qres = try runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing);
+        timed_rows += try runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing, if (run_timing) &gate else null);
         qsa_rows += 1;
-        if (run_timing) {
-            const rv1 = if (qres.weight_sum > 0.0) qres.weighted_v1 / qres.weight_sum else std.math.nan(f64);
-            const rv2 = if (qres.weight_sum > 0.0) qres.weighted_v2 / qres.weight_sum else std.math.nan(f64);
-            _ = gate.recordRow(row.record_line, row.base_name, v2_id, rv1, rv2, qres.weight_sum);
-        }
     }
     try std.testing.expectEqual(@as(usize, 15), qsa_rows);
     try runQsaSyntheticAndOracleTests(allocator, &ctx, &arena);
     if (run_timing) {
-        try gate.finish(15, "QSA-15ROW");
+        try gate.finish(timed_rows, "QSA-15ROW");
+        try harness.doneSpeedGate();
+        speed_done = true;
     }
     std.debug.print("[QSA-SERVED-COMPLETE] qsa_rows_verified={d}/15 PASS\n", .{qsa_rows});
 }

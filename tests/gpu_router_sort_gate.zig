@@ -35,12 +35,6 @@ const assertGuardedEqualAndUntouched = harness.assertGuardedEqualAndUntouched;
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
 const fillDeterministicBf16 = harness.fillDeterministicBf16;
-const medianUs = harness.medianUs;
-
-const ABBA_WARMUP = harness.ABBA_WARMUP;
-const ABBA_ROUNDS = harness.ABBA_ROUNDS;
-const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
-const ABBA_CALLS_PER_ARM = harness.ABBA_CALLS_PER_ARM;
 
 const v1_hint4l_moe_src = @embedFile("v1_hint4l_moe_metal");
 const v1_router_fmt_src = @embedFile("v1_router_fmt_metal");
@@ -469,48 +463,6 @@ fn verifyRouterCpuOracle(
     }
 }
 
-fn timeRouterSoftmaxUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1Compiled,
-    has_gate: bool,
-    v1_ins: []const qs.Tensor,
-    v1_outs: []const qs.Tensor,
-    logits: qs.Tensor,
-    gx: ?qs.Tensor,
-    gw: ?qs.Tensor,
-    inds: qs.Tensor,
-    scores: qs.Tensor,
-    glogit: ?qs.Tensor,
-    grid: [3]u32,
-    tg: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        if (has_gate) {
-            _ = try nax_int8.encodeMoeRouterSoftmaxGate(ctx.dev, &ctx.pipelines, &enc, .{
-                .logits = logits,
-                .gx = gx.?,
-                .gw = gw.?,
-                .inds = inds,
-                .scores = scores,
-                .glogit = glogit.?,
-            });
-        } else {
-            _ = try nax_int8.encodeMoeRouterSoftmax(ctx.dev, &ctx.pipelines, &enc, .{
-                .logits = logits,
-                .inds = inds,
-                .scores = scores,
-            });
-        }
-    } else {
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, grid, tg, null);
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
 fn dispatchMutatedRouterSoftmax(
     ctx: *qs.Context,
     pso: qs.Pipeline,
@@ -581,7 +533,8 @@ fn verifyRouterSoftmaxRow(
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
+    timed_rows: *usize,
 ) !void {
     try verifyAllKitRouterSources();
     const sp = row.router_softmax orelse return error.MissingRouterSoftmaxSpec;
@@ -589,9 +542,6 @@ fn verifyRouterSoftmaxRow(
     var arena = try ctx.createArena(32 * 1024 * 1024);
     defer arena.deinit();
 
-    var row_w_v1: f64 = 0.0;
-    var row_w_v2: f64 = 0.0;
-    var row_w_sum: f64 = 0.0;
     var mut_done = false;
     var router_branches: harness.BranchTracker(harness.RouterLogitBranch) = .{};
 
@@ -781,32 +731,60 @@ fn verifyRouterSoftmaxRow(
         }
 
         if (run_timing) {
-            for (0..ABBA_WARMUP) |_| {
-                _ = try timeRouterSoftmaxUs(ctx, false, &v1, sp.has_gate, v1_ins, v1_outs, logits, gx, gw, inds1.view, scores1.view, if (glogit1) |g| g.view else null, shape.grid, shape.tg);
-                _ = try timeRouterSoftmaxUs(ctx, true, &v1, sp.has_gate, v1_ins, v1_outs, logits, gx, gw, inds2.view, scores2.view, if (glogit2) |g| g.view else null, shape.grid, shape.tg);
-            }
-            var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-            var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-            var si: usize = 0;
-            for (0..ABBA_ROUNDS) |_| {
-                for (0..ABBA_ITERS_PER_ROUND) |_| {
-                    s_v1[si] = try timeRouterSoftmaxUs(ctx, false, &v1, sp.has_gate, v1_ins, v1_outs, logits, gx, gw, inds1.view, scores1.view, if (glogit1) |g| g.view else null, shape.grid, shape.tg);
-                    s_v2[si] = try timeRouterSoftmaxUs(ctx, true, &v1, sp.has_gate, v1_ins, v1_outs, logits, gx, gw, inds2.view, scores2.view, if (glogit2) |g| g.view else null, shape.grid, shape.tg);
-                    s_v2[si + 1] = try timeRouterSoftmaxUs(ctx, true, &v1, sp.has_gate, v1_ins, v1_outs, logits, gx, gw, inds2.view, scores2.view, if (glogit2) |g| g.view else null, shape.grid, shape.tg);
-                    s_v1[si + 1] = try timeRouterSoftmaxUs(ctx, false, &v1, sp.has_gate, v1_ins, v1_outs, logits, gx, gw, inds1.view, scores1.view, if (glogit1) |g| g.view else null, shape.grid, shape.tg);
-                    si += 2;
+            var lbl_buf: [160]u8 = undefined;
+            const row_label = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:M{d}", .{ row.record_line, v2_id, m_rows }) catch v2_id;
+            const Arm = struct {
+                ctx: *qs.Context,
+                v1: *const V1Compiled,
+                has_gate: bool,
+                v1_ins: []const qs.Tensor,
+                v1_outs: []const qs.Tensor,
+                logits: qs.Tensor,
+                gx: ?qs.Tensor,
+                gw: ?qs.Tensor,
+                inds: qs.Tensor,
+                scores: qs.Tensor,
+                glogit: ?qs.Tensor,
+                grid: [3]u32,
+                tg: [3]u32,
+                fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                    try qs.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, enc, a.v1.pso, a.v1.gen.shape_infos, a.v1_ins, a.v1_outs, a.grid, a.tg, null);
                 }
-            }
-            const v1_us = medianUs(&s_v1);
-            const v2_us = medianUs(&s_v2);
-            const wt: f64 = @floatFromInt(shape.count);
-            row_w_v1 += v1_us * wt;
-            row_w_v2 += v2_us * wt;
-            row_w_sum += wt;
-            std.debug.print(
-                "  [RS-ABBA] L{d:<4} {s:<38} M={d:<3} cnt={d:<5} v1={d:>7.2}us v2={d:>7.2}us ratio={d:.3}x mis=0\n",
-                .{ row.record_line, row.base_name, m_rows, shape.count, v1_us, v2_us, v1_us / v2_us },
-            );
+                fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                    if (a.has_gate) {
+                        _ = try nax_int8.encodeMoeRouterSoftmaxGate(a.ctx.dev, &a.ctx.pipelines, enc, .{
+                            .logits = a.logits,
+                            .gx = a.gx.?,
+                            .gw = a.gw.?,
+                            .inds = a.inds,
+                            .scores = a.scores,
+                            .glogit = a.glogit.?,
+                        });
+                    } else {
+                        _ = try nax_int8.encodeMoeRouterSoftmax(a.ctx.dev, &a.ctx.pipelines, enc, .{
+                            .logits = a.logits,
+                            .inds = a.inds,
+                            .scores = a.scores,
+                        });
+                    }
+                }
+            };
+            _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, row_label, Arm{
+                .ctx = ctx,
+                .v1 = &v1,
+                .has_gate = sp.has_gate,
+                .v1_ins = v1_ins,
+                .v1_outs = v1_outs,
+                .logits = logits,
+                .gx = gx,
+                .gw = gw,
+                .inds = inds2.view,
+                .scores = scores2.view,
+                .glogit = if (glogit2) |g| g.view else null,
+                .grid = shape.grid,
+                .tg = shape.tg,
+            }, Arm.encOld, Arm.encNew, &.{}, .{});
+            timed_rows.* += 1;
         } else {
             std.debug.print(
                 "  [RS-0ULP] L{d:<4} {s:<38} M={d:<3} cnt={d:<5} oracle=OK guard=OK mismatches=0 PASS\n",
@@ -894,12 +872,6 @@ fn verifyRouterSoftmaxRow(
         }
     }
     try router_branches.assertAllReached(if (sp.has_gate) "L12.router_softmax_gate" else "L29.router_softmax");
-
-    if (run_timing and row_w_sum > 0.0) {
-        const avg1 = row_w_v1 / row_w_sum;
-        const avg2 = row_w_v2 / row_w_sum;
-        _ = speed_gate.recordRow(row.record_line, row.base_name, v2_id, avg1, avg2, row_w_sum);
-    }
 }
 
 // ============================================================================
@@ -1010,27 +982,6 @@ fn verifyHybridCpuOracle(
     }
 }
 
-fn timeGroupSmallMHybridUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1Compiled,
-    v1_ins: []const qs.Tensor,
-    v1_outs: []const qs.Tensor,
-    v2_spec: nax_int8.GroupSmallMHybridSpec,
-    grid: [3]u32,
-    tg: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try nax_int8.encodeMoeGroupSmallMHybrid(ctx.dev, &ctx.pipelines, &enc, v2_spec);
-    } else {
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, grid, tg, null);
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
 fn dispatchMutatedGroupHybrid(
     ctx: *qs.Context,
     pso: qs.Pipeline,
@@ -1096,9 +1047,8 @@ fn verifyGroupSmallMHybridCase(
     shape_count: u32,
     run_mutant: bool,
     comptime run_timing: bool,
-    row_w_v1: *f64,
-    row_w_v2: *f64,
-    row_w_sum: *f64,
+    speed_gate: ?*harness.SpeedGate,
+    timed_rows: ?*usize,
     label: []const u8,
     route_branches: *harness.BranchTracker(harness.RouteIndsBranch),
 ) !void {
@@ -1268,32 +1218,33 @@ fn verifyGroupSmallMHybridCase(
     }
 
     if (run_timing and shape_count > 0) {
-        for (0..ABBA_WARMUP) |_| {
-            _ = try timeGroupSmallMHybridUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, grid, tg);
-            _ = try timeGroupSmallMHybridUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, grid, tg);
-        }
-        var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-        var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-        var si: usize = 0;
-        for (0..ABBA_ROUNDS) |_| {
-            for (0..ABBA_ITERS_PER_ROUND) |_| {
-                s_v1[si] = try timeGroupSmallMHybridUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, grid, tg);
-                s_v2[si] = try timeGroupSmallMHybridUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, grid, tg);
-                s_v2[si + 1] = try timeGroupSmallMHybridUs(ctx, true, &v1, &v1_ins, &v1_outs, v2_spec, grid, tg);
-                s_v1[si + 1] = try timeGroupSmallMHybridUs(ctx, false, &v1, &v1_ins, &v1_outs, v2_spec, grid, tg);
-                si += 2;
+        var lbl_buf: [160]u8 = undefined;
+        const row_label = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:P{d}", .{ row.record_line, v2_id, total_pairs }) catch v2_id;
+        const Arm = struct {
+            ctx: *qs.Context,
+            v1: *const V1Compiled,
+            v1_ins: []const qs.Tensor,
+            v1_outs: []const qs.Tensor,
+            v2_spec: nax_int8.GroupSmallMHybridSpec,
+            grid: [3]u32,
+            tg: [3]u32,
+            fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                try qs.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, enc, a.v1.pso, a.v1.gen.shape_infos, a.v1_ins, a.v1_outs, a.grid, a.tg, null);
             }
-        }
-        const v1_us = medianUs(&s_v1);
-        const v2_us = medianUs(&s_v2);
-        const wt: f64 = @floatFromInt(shape_count);
-        row_w_v1.* += v1_us * wt;
-        row_w_v2.* += v2_us * wt;
-        row_w_sum.* += wt;
-        std.debug.print(
-            "  [RS-ABBA] L{d:<4} {s:<38} P={d:<4} cnt={d:<5} v1={d:>7.2}us v2={d:>7.2}us ratio={d:.3}x mis=0\n",
-            .{ row.record_line, row.base_name, total_pairs, shape_count, v1_us, v2_us, v1_us / v2_us },
-        );
+            fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                _ = try nax_int8.encodeMoeGroupSmallMHybrid(a.ctx.dev, &a.ctx.pipelines, enc, a.v2_spec);
+            }
+        };
+        _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, row_label, Arm{
+            .ctx = ctx,
+            .v1 = &v1,
+            .v1_ins = &v1_ins,
+            .v1_outs = &v1_outs,
+            .v2_spec = v2_spec,
+            .grid = grid,
+            .tg = tg,
+        }, Arm.encOld, Arm.encNew, &.{}, .{});
+        timed_rows.?.* += 1;
     } else {
         std.debug.print(
             "  [RS-0ULP] L{d:<4} {s:<38} {s:<9} P={d:<4} active={d:<3} hot={d:<2}/{d:<2} oracle=OK guard=OK mis=0 PASS\n",
@@ -1307,15 +1258,13 @@ fn verifyGroupSmallMHybridRow(
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
+    timed_rows: *usize,
 ) !void {
-    const v2_id = row.v2_graph orelse return error.MissingV2Graph;
+    _ = row.v2_graph orelse return error.MissingV2Graph;
     var arena = try ctx.createArena(16 * 1024 * 1024);
     defer arena.deinit();
 
-    var row_w_v1: f64 = 0.0;
-    var row_w_v2: f64 = 0.0;
-    var row_w_sum: f64 = 0.0;
     var mut_done = false;
     var route_branches: harness.BranchTracker(harness.RouteIndsBranch) = .{};
 
@@ -1329,9 +1278,8 @@ fn verifyGroupSmallMHybridRow(
             shape.count,
             !mut_done,
             run_timing,
-            &row_w_v1,
-            &row_w_v2,
-            &row_w_sum,
+            if (run_timing) speed_gate else null,
+            if (run_timing) timed_rows else null,
             "recorded",
             &route_branches,
         );
@@ -1353,44 +1301,42 @@ fn verifyGroupSmallMHybridRow(
             0,
             false,
             false,
-            &row_w_v1,
-            &row_w_v2,
-            &row_w_sum,
+            null,
+            null,
             "synth",
             &route_branches,
         );
     }
     try route_branches.assertAllReached("L164.group_small_m_hybrid");
-
-    if (run_timing and row_w_sum > 0.0) {
-        const avg1 = row_w_v1 / row_w_sum;
-        const avg2 = row_w_v2 / row_w_sum;
-        _ = speed_gate.recordRow(row.record_line, row.base_name, v2_id, avg1, avg2, row_w_sum);
-    }
 }
 
 pub fn runRouterSortPerRowVerification(comptime run_timing: bool) !void {
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (run_timing and !speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
 
-    const mode_label: []const u8 = if (run_timing) "0-ULP + Paired A/B/B/A" else "0-ULP Parity + Oracle + Mutants Only";
+    const mode_label: []const u8 = if (run_timing) "0-ULP + standard per-row speed gate" else "0-ULP Parity + Oracle + Mutants Only";
     std.debug.print("\n=== TurboNAX PR #7 Decode Router/Sort Served-Dispatch Verification ({s}) ===\n", .{mode_label});
 
     try verifyStockTies(&ctx);
 
     var checked: usize = 0;
-    var speed_gate: harness.SpeedGateTracker = .{};
+    var timed_rows: usize = 0;
+    var speed_gate: harness.SpeedGate = .{};
     for (table.ROWS) |row| {
         if (row.v2_graph == null) continue;
         switch (row.family) {
             .moe_router_softmax => {
-                try verifyRouterSoftmaxRow(allocator, &ctx, row, run_timing, &speed_gate);
+                try verifyRouterSoftmaxRow(allocator, &ctx, row, run_timing, &speed_gate, &timed_rows);
                 checked += 1;
             },
             .moe_group_small_m_hybrid => {
-                try verifyGroupSmallMHybridRow(allocator, &ctx, row, run_timing, &speed_gate);
+                try verifyGroupSmallMHybridRow(allocator, &ctx, row, run_timing, &speed_gate, &timed_rows);
                 checked += 1;
             },
             else => {},
@@ -1398,7 +1344,9 @@ pub fn runRouterSortPerRowVerification(comptime run_timing: bool) !void {
     }
     try std.testing.expectEqual(@as(usize, 3), checked);
     if (run_timing) {
-        try speed_gate.finish(3, "router_sort");
+        try speed_gate.finish(timed_rows, "router_sort");
+        try harness.doneSpeedGate();
+        speed_done = true;
     } else {
         std.debug.print("[RS-GATE-SUMMARY] router_sort_rows_verified={d}/3 PASS\n", .{checked});
     }

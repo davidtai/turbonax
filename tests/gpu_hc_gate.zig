@@ -43,11 +43,6 @@ const SENTINEL_F32_V1: u32 = 0x5A5A5A5A;
 const SENTINEL_F32_V2: u32 = 0xA5A5A5A5;
 const GUARD_ELEMS: usize = 256;
 
-const ABBA_WARMUP: usize = 2;
-const ABBA_ROUNDS: usize = 3;
-const ABBA_ITERS_PER_ROUND: usize = 7;
-const ABBA_CALLS_PER_ARM: usize = ABBA_ROUNDS * ABBA_ITERS_PER_ROUND * 2; // 42 timed calls/arm
-
 fn f32ToBf16Bits(x: f32) u16 {
     const bits: u32 = @bitCast(x);
     const lsb: u32 = (bits >> 16) & 1;
@@ -75,12 +70,6 @@ fn toQsMathMode(m: table.MathMode) qs.MathMode {
         .fast => .fast,
         .precise => .precise,
     };
-}
-
-fn medianUs(samples: []f64) f64 {
-    std.mem.sort(f64, samples, {}, std.sort.asc(f64));
-    const mid = samples.len / 2;
-    return if (samples.len % 2 == 1) samples[mid] else 0.5 * (samples[mid - 1] + samples[mid]);
 }
 
 fn fillDeterministicBf16Scale(dst: []u16, seed: u64, scale: f32) void {
@@ -319,105 +308,7 @@ fn isHcFamily(f: table.Family) bool {
     };
 }
 
-pub const ABBA_HARD_FLOOR: f64 = 0.95;
-pub const ABBA_WARN_FLOOR: f64 = 0.98;
-
-pub const AbbaRowVerdict = enum {
-    pass,
-    warn_under_98,
-    fail_under_95,
-
-    pub fn label(self: AbbaRowVerdict) []const u8 {
-        return switch (self) {
-            .pass => "PASS",
-            .warn_under_98 => "WARN(<0.98x)",
-            .fail_under_95 => "FAIL(<0.95x)",
-        };
-    }
-};
-
-pub const AbbaRowRecord = struct {
-    record_line: u32,
-    v1_us: f64,
-    v2_us: f64,
-    weight: f64,
-
-    pub fn ratio(self: AbbaRowRecord) f64 {
-        return self.v1_us / self.v2_us;
-    }
-
-    pub fn verdict(self: AbbaRowRecord) AbbaRowVerdict {
-        if (!std.math.isFinite(self.v1_us) or !std.math.isFinite(self.v2_us) or self.v1_us <= 0.0 or self.v2_us <= 0.0) {
-            return .fail_under_95;
-        }
-        const r = self.ratio();
-        if (!std.math.isFinite(r) or r < ABBA_HARD_FLOOR) return .fail_under_95;
-        if (r < ABBA_WARN_FLOOR) return .warn_under_98;
-        return .pass;
-    }
-};
-
-pub const AbbaGateSummary = struct {
-    total_rows: usize,
-    warn_rows: usize,
-    failed_rows: usize,
-    weighted_ratio: f64,
-};
-
-/// Evaluates every per-row A/B/B/A ratio and fails closed (`error.SpeedRegressionBelowFloor`)
-/// whenever ANY single row falls below `0.95x`, regardless of count-weighted average.
-pub fn enforceAbbaGateRows(rows: []const AbbaRowRecord) error{SpeedRegressionBelowFloor}!AbbaGateSummary {
-    var w1: f64 = 0.0;
-    var w2: f64 = 0.0;
-    var warn_rows: usize = 0;
-    var failed_rows: usize = 0;
-    for (rows) |rec| {
-        w1 += rec.v1_us * rec.weight;
-        w2 += rec.v2_us * rec.weight;
-        switch (rec.verdict()) {
-            .pass => {},
-            .warn_under_98 => warn_rows += 1,
-            .fail_under_95 => failed_rows += 1,
-        }
-    }
-    if (failed_rows > 0) return error.SpeedRegressionBelowFloor;
-    return .{
-        .total_rows = rows.len,
-        .warn_rows = warn_rows,
-        .failed_rows = failed_rows,
-        .weighted_ratio = if (w2 > 0.0) w1 / w2 else 0.0,
-    };
-}
-
 pub fn runHcHostContractTests() !void {
-    // Self-test: ABBA gate MUST fail closed when ANY single row is <0.95x even if weighted average is >1.05x!
-    {
-        const one_slow_row = [_]AbbaRowRecord{
-            .{ .record_line = 4, .v1_us = 30.0, .v2_us = 25.0, .weight = 50000.0 }, // 1.20x
-            .{ .record_line = 48, .v1_us = 37.6, .v2_us = 40.0, .weight = 100.0 }, // 0.94x (< 0.95x)
-        };
-        try std.testing.expectError(error.SpeedRegressionBelowFloor, enforceAbbaGateRows(&one_slow_row));
-        try std.testing.expectEqual(AbbaRowVerdict.fail_under_95, one_slow_row[1].verdict());
-        try std.testing.expectEqualStrings("FAIL(<0.95x)", one_slow_row[1].verdict().label());
-
-        const warn_only_rows = [_]AbbaRowRecord{
-            .{ .record_line = 4, .v1_us = 30.0, .v2_us = 27.0, .weight = 50000.0 }, // 1.11x
-            .{ .record_line = 32, .v1_us = 36.0, .v2_us = 37.5, .weight = 7000.0 }, // 0.96x (WARN)
-        };
-        const sum = try enforceAbbaGateRows(&warn_only_rows);
-        try std.testing.expectEqual(@as(usize, 2), sum.total_rows);
-        try std.testing.expectEqual(@as(usize, 1), sum.warn_rows);
-        try std.testing.expectEqual(@as(usize, 0), sum.failed_rows);
-        try std.testing.expectEqualStrings("WARN(<0.98x)", warn_only_rows[1].verdict().label());
-
-        // Non-finite (NaN / Inf) or non-positive timings MUST fail closed too!
-        const nan_row = [_]AbbaRowRecord{.{ .record_line = 1, .v1_us = std.math.nan(f64), .v2_us = 10.0, .weight = 1.0 }};
-        try std.testing.expectError(error.SpeedRegressionBelowFloor, enforceAbbaGateRows(&nan_row));
-        const inf_row = [_]AbbaRowRecord{.{ .record_line = 2, .v1_us = std.math.inf(f64), .v2_us = 10.0, .weight = 1.0 }};
-        try std.testing.expectError(error.SpeedRegressionBelowFloor, enforceAbbaGateRows(&inf_row));
-        const zero_row = [_]AbbaRowRecord{.{ .record_line = 3, .v1_us = 10.0, .v2_us = 0.0, .weight = 1.0 }};
-        try std.testing.expectError(error.SpeedRegressionBelowFloor, enforceAbbaGateRows(&zero_row));
-    }
     var hc_rows: usize = 0;
     var covered_hc_rows: usize = 0;
     var validated_shapes: usize = 0;
@@ -882,42 +773,6 @@ fn compileV1HcUpMixPrefillFromH(
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
-}
-
-// =============================================================================
-// Paired A/B/B/A Timing Helper
-// =============================================================================
-
-fn runPairedAbba(
-    ctx: *qs.Context,
-    comptime Runner: type,
-    runner: Runner,
-) !struct { v1_us: f64, v2_us: f64, ratio: f64 } {
-    for (0..ABBA_WARMUP) |_| {
-        try runner.runV1(ctx);
-        try runner.runV2(ctx);
-    }
-    var t1_buf: [ABBA_CALLS_PER_ARM]f64 = undefined;
-    var t2_buf: [ABBA_CALLS_PER_ARM]f64 = undefined;
-    var idx1: usize = 0;
-    var idx2: usize = 0;
-    for (0..ABBA_ROUNDS) |_| {
-        for (0..ABBA_ITERS_PER_ROUND) |_| {
-            t1_buf[idx1] = try runner.timeV1(ctx);
-            idx1 += 1;
-            t2_buf[idx2] = try runner.timeV2(ctx);
-            idx2 += 1;
-        }
-        for (0..ABBA_ITERS_PER_ROUND) |_| {
-            t2_buf[idx2] = try runner.timeV2(ctx);
-            idx2 += 1;
-            t1_buf[idx1] = try runner.timeV1(ctx);
-            idx1 += 1;
-        }
-    }
-    const v1_us = medianUs(&t1_buf);
-    const v2_us = medianUs(&t2_buf);
-    return .{ .v1_us = v1_us, .v2_us = v2_us, .ratio = v1_us / v2_us };
 }
 
 // =============================================================================
@@ -2011,6 +1866,10 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
 // =============================================================================
 
 pub fn runHcPerRowVerification(run_timing: bool) !void {
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (run_timing and !speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = qs.Context.init(allocator) catch |err| {
         std.debug.print("Metal init failed: {s}\n", .{@errorName(err)});
@@ -2024,26 +1883,20 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
 
     var covered_rows: usize = 0;
     var total_shapes: usize = 0;
-    var weighted_v1: f64 = 0.0;
-    var weighted_v2: f64 = 0.0;
-    var weight_sum: f64 = 0.0;
-    var abba_rows_buf: [64]AbbaRowRecord = undefined;
-    var abba_row_count: usize = 0;
+    var speed_gate: harness.SpeedGate = .{};
 
     for (table.ROWS) |row| {
         if (!isHcFamily(row.family)) continue;
         const v2_id = row.v2_graph orelse return error.UncoveredHcRow;
         covered_rows += 1;
 
-        var row_w_v1: f64 = 0.0;
-        var row_w_v2: f64 = 0.0;
-        var row_w_sum: f64 = 0.0;
-
         for (row.shapes) |shape| {
             total_shapes += 1;
             const m: u32 = shape.n_dim;
             const m_i: i32 = @intCast(m);
             const seed: u64 = @as(u64, row.record_line) * 10007 + m;
+            var lbl_buf: [160]u8 = undefined;
+            const row_label = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:M{d}", .{ row.record_line, v2_id, m }) catch v2_id;
             try arena.reset();
 
             switch (row.family) {
@@ -2134,46 +1987,21 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                     try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ip1, ip2, .float32, "hc_l1.inj_part"));
 
                     if (run_timing) {
-                        const Runner = struct {
+                        const Arm = struct {
+                            c: *qs.Context,
                             v1p: *const V1Compiled,
                             ins_: []const qs.Tensor,
                             outs_: []const qs.Tensor,
                             sh: table.RecordedShape,
                             v2s: hc.HcL1FastSpec,
-                            fn runV1(self: @This(), c: *qs.Context) !void {
-                                var cb = try c.beginCommandBuffer(false);
-                                var enc = try cb.beginCompute();
-                                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
-                                enc.end();
-                                _ = try cb.commitAndWait();
+                            fn encOld(self: @This(), enc: *qs.Encoder) anyerror!void {
+                                try qs.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
                             }
-                            fn runV2(self: @This(), c: *qs.Context) !void {
-                                var cb = try c.beginCommandBuffer(false);
-                                var enc = try cb.beginCompute();
-                                _ = try hc.encodeHcL1Fast(c.dev, &c.pipelines, &enc, self.v2s);
-                                enc.end();
-                                _ = try cb.commitAndWait();
-                            }
-                            fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                                var cb = try c.beginCommandBuffer(true);
-                                var enc = try cb.beginCompute();
-                                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                            }
-                            fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                                var cb = try c.beginCommandBuffer(true);
-                                var enc = try cb.beginCompute();
-                                _ = try hc.encodeHcL1Fast(c.dev, &c.pipelines, &enc, self.v2s);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                            fn encNew(self: @This(), enc: *qs.Encoder) anyerror!void {
+                                _ = try hc.encodeHcL1Fast(self.c.dev, &self.c.pipelines, enc, self.v2s);
                             }
                         };
-                        const t = try runPairedAbba(&ctx, Runner, .{ .v1p = &v1, .ins_ = ins, .outs_ = outs, .sh = shape, .v2s = v2_spec });
-                        const w: f64 = @floatFromInt(shape.count);
-                        row_w_v1 += t.v1_us * w;
-                        row_w_v2 += t.v2_us * w;
-                        row_w_sum += w;
+                        _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, row_label, Arm{ .c = &ctx, .v1p = &v1, .ins_ = ins, .outs_ = outs, .sh = shape, .v2s = v2_spec }, Arm.encOld, Arm.encNew, &.{}, .{});
                     }
                 },
 
@@ -2242,46 +2070,21 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                     if (s.with_inj) try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ij1.?, ij2.?, .bfloat16, "hc_l2.inj"));
 
                     if (run_timing) {
-                        const Runner = struct {
+                        const Arm = struct {
+                            c: *qs.Context,
                             v1p: *const V1Compiled,
                             ins_: []const qs.Tensor,
                             outs_: []const qs.Tensor,
                             sh: table.RecordedShape,
                             v2s: hc.HcL2U2vSpec,
-                            fn runV1(self: @This(), c: *qs.Context) !void {
-                                var cb = try c.beginCommandBuffer(false);
-                                var enc = try cb.beginCompute();
-                                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
-                                enc.end();
-                                _ = try cb.commitAndWait();
+                            fn encOld(self: @This(), enc: *qs.Encoder) anyerror!void {
+                                try qs.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
                             }
-                            fn runV2(self: @This(), c: *qs.Context) !void {
-                                var cb = try c.beginCommandBuffer(false);
-                                var enc = try cb.beginCompute();
-                                _ = try hc.encodeHcL2U2v(c.dev, &c.pipelines, &enc, self.v2s);
-                                enc.end();
-                                _ = try cb.commitAndWait();
-                            }
-                            fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                                var cb = try c.beginCommandBuffer(true);
-                                var enc = try cb.beginCompute();
-                                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                            }
-                            fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                                var cb = try c.beginCommandBuffer(true);
-                                var enc = try cb.beginCompute();
-                                _ = try hc.encodeHcL2U2v(c.dev, &c.pipelines, &enc, self.v2s);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                            fn encNew(self: @This(), enc: *qs.Encoder) anyerror!void {
+                                _ = try hc.encodeHcL2U2v(self.c.dev, &self.c.pipelines, enc, self.v2s);
                             }
                         };
-                        const t = try runPairedAbba(&ctx, Runner, .{ .v1p = &v1, .ins_ = ins, .outs_ = outs, .sh = shape, .v2s = v2_spec });
-                        const w: f64 = @floatFromInt(shape.count);
-                        row_w_v1 += t.v1_us * w;
-                        row_w_v2 += t.v2_us * w;
-                        row_w_sum += w;
+                        _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, row_label, Arm{ .c = &ctx, .v1p = &v1, .ins_ = ins, .outs_ = outs, .sh = shape, .v2s = v2_spec }, Arm.encOld, Arm.encNew, &.{}, .{});
                     }
                 },
 
@@ -2363,46 +2166,21 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                     try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ip1, ip2, .float32, "hc_pd.inj_part"));
 
                     if (run_timing) {
-                        const Runner = struct {
+                        const Arm = struct {
+                            c: *qs.Context,
                             v1p: *const V1Compiled,
                             ins_: []const qs.Tensor,
                             outs_: []const qs.Tensor,
                             sh: table.RecordedShape,
                             v2s: hc.HcPrefillDownSpec,
-                            fn runV1(self: @This(), c: *qs.Context) !void {
-                                var cb = try c.beginCommandBuffer(false);
-                                var enc = try cb.beginCompute();
-                                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
-                                enc.end();
-                                _ = try cb.commitAndWait();
+                            fn encOld(self: @This(), enc: *qs.Encoder) anyerror!void {
+                                try qs.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
                             }
-                            fn runV2(self: @This(), c: *qs.Context) !void {
-                                var cb = try c.beginCommandBuffer(false);
-                                var enc = try cb.beginCompute();
-                                _ = try hc.encodeHcPrefillDown(c.dev, &c.pipelines, &enc, self.v2s);
-                                enc.end();
-                                _ = try cb.commitAndWait();
-                            }
-                            fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                                var cb = try c.beginCommandBuffer(true);
-                                var enc = try cb.beginCompute();
-                                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                            }
-                            fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                                var cb = try c.beginCommandBuffer(true);
-                                var enc = try cb.beginCompute();
-                                _ = try hc.encodeHcPrefillDown(c.dev, &c.pipelines, &enc, self.v2s);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                            fn encNew(self: @This(), enc: *qs.Encoder) anyerror!void {
+                                _ = try hc.encodeHcPrefillDown(self.c.dev, &self.c.pipelines, enc, self.v2s);
                             }
                         };
-                        const t = try runPairedAbba(&ctx, Runner, .{ .v1p = &v1, .ins_ = ins, .outs_ = outs, .sh = shape, .v2s = v2_spec });
-                        const w: f64 = @floatFromInt(shape.count);
-                        row_w_v1 += t.v1_us * w;
-                        row_w_v2 += t.v2_us * w;
-                        row_w_sum += w;
+                        _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, row_label, Arm{ .c = &ctx, .v1p = &v1, .ins_ = ins, .outs_ = outs, .sh = shape, .v2s = v2_spec }, Arm.encOld, Arm.encNew, &.{}, .{});
                     }
                 },
 
@@ -2449,46 +2227,21 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                     try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ij1, ij2, .bfloat16, "hc_sq.inj"));
 
                     if (run_timing) {
-                        const Runner = struct {
+                        const Arm = struct {
+                            c: *qs.Context,
                             v1p: *const V1Compiled,
                             ins_: []const qs.Tensor,
                             outs_: []const qs.Tensor,
                             sh: table.RecordedShape,
                             v2s: hc.HcSiluQuantRfPartSpec,
-                            fn runV1(self: @This(), c: *qs.Context) !void {
-                                var cb = try c.beginCommandBuffer(false);
-                                var enc = try cb.beginCompute();
-                                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
-                                enc.end();
-                                _ = try cb.commitAndWait();
+                            fn encOld(self: @This(), enc: *qs.Encoder) anyerror!void {
+                                try qs.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
                             }
-                            fn runV2(self: @This(), c: *qs.Context) !void {
-                                var cb = try c.beginCommandBuffer(false);
-                                var enc = try cb.beginCompute();
-                                _ = try hc.encodeHcSiluQuantRfPart(c.dev, &c.pipelines, &enc, self.v2s);
-                                enc.end();
-                                _ = try cb.commitAndWait();
-                            }
-                            fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                                var cb = try c.beginCommandBuffer(true);
-                                var enc = try cb.beginCompute();
-                                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                            }
-                            fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                                var cb = try c.beginCommandBuffer(true);
-                                var enc = try cb.beginCompute();
-                                _ = try hc.encodeHcSiluQuantRfPart(c.dev, &c.pipelines, &enc, self.v2s);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                            fn encNew(self: @This(), enc: *qs.Encoder) anyerror!void {
+                                _ = try hc.encodeHcSiluQuantRfPart(self.c.dev, &self.c.pipelines, enc, self.v2s);
                             }
                         };
-                        const t = try runPairedAbba(&ctx, Runner, .{ .v1p = &v1, .ins_ = &ins, .outs_ = &outs, .sh = shape, .v2s = v2_spec });
-                        const w: f64 = @floatFromInt(shape.count);
-                        row_w_v1 += t.v1_us * w;
-                        row_w_v2 += t.v2_us * w;
-                        row_w_sum += w;
+                        _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, row_label, Arm{ .c = &ctx, .v1p = &v1, .ins_ = &ins, .outs_ = &outs, .sh = shape, .v2s = v2_spec }, Arm.encOld, Arm.encNew, &.{}, .{});
                     }
                 },
 
@@ -2545,46 +2298,21 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                     try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(mx1, mx2, .bfloat16, "hc_um.mixed"));
 
                     if (run_timing) {
-                        const Runner = struct {
+                        const Arm = struct {
+                            c: *qs.Context,
                             v1p: *const V1Compiled,
                             ins_: []const qs.Tensor,
                             outs_: []const qs.Tensor,
                             sh: table.RecordedShape,
                             v2s: hc.HcUpMixPrefillFromHSpec,
-                            fn runV1(self: @This(), c: *qs.Context) !void {
-                                var cb = try c.beginCommandBuffer(false);
-                                var enc = try cb.beginCompute();
-                                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
-                                enc.end();
-                                _ = try cb.commitAndWait();
+                            fn encOld(self: @This(), enc: *qs.Encoder) anyerror!void {
+                                try qs.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
                             }
-                            fn runV2(self: @This(), c: *qs.Context) !void {
-                                var cb = try c.beginCommandBuffer(false);
-                                var enc = try cb.beginCompute();
-                                _ = try hc.encodeHcUpMixPrefillFromH(c.dev, &c.pipelines, &enc, self.v2s);
-                                enc.end();
-                                _ = try cb.commitAndWait();
-                            }
-                            fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                                var cb = try c.beginCommandBuffer(true);
-                                var enc = try cb.beginCompute();
-                                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                            }
-                            fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                                var cb = try c.beginCommandBuffer(true);
-                                var enc = try cb.beginCompute();
-                                _ = try hc.encodeHcUpMixPrefillFromH(c.dev, &c.pipelines, &enc, self.v2s);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+                            fn encNew(self: @This(), enc: *qs.Encoder) anyerror!void {
+                                _ = try hc.encodeHcUpMixPrefillFromH(self.c.dev, &self.c.pipelines, enc, self.v2s);
                             }
                         };
-                        const t = try runPairedAbba(&ctx, Runner, .{ .v1p = &v1, .ins_ = &ins, .outs_ = &outs, .sh = shape, .v2s = v2_spec });
-                        const w: f64 = @floatFromInt(shape.count);
-                        row_w_v1 += t.v1_us * w;
-                        row_w_v2 += t.v2_us * w;
-                        row_w_sum += w;
+                        _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, row_label, Arm{ .c = &ctx, .v1p = &v1, .ins_ = &ins, .outs_ = &outs, .sh = shape, .v2s = v2_spec }, Arm.encOld, Arm.encNew, &.{}, .{});
                     }
                 },
 
@@ -2592,29 +2320,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
             }
         }
 
-        if (run_timing and row_w_sum > 0.0) {
-            const r_v1 = row_w_v1 / row_w_sum;
-            const r_v2 = row_w_v2 / row_w_sum;
-            const rec: AbbaRowRecord = .{
-                .record_line = row.record_line,
-                .v1_us = r_v1,
-                .v2_us = r_v2,
-                .weight = row_w_sum,
-            };
-            const ratio = rec.ratio();
-            const verdict = rec.verdict();
-            if (abba_row_count < abba_rows_buf.len) {
-                abba_rows_buf[abba_row_count] = rec;
-                abba_row_count += 1;
-            }
-            weighted_v1 += row_w_v1;
-            weighted_v2 += row_w_v2;
-            weight_sum += row_w_sum;
-            std.debug.print(
-                "[HC-ABBA] L{d:<3} calls={d:<6} {s:<38} v1={d:>7.2}us v2={d:>7.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-                .{ row.record_line, row.p01_cnt + row.short_cnt, v2_id, r_v1, r_v2, ratio, verdict.label() },
-            );
-        } else {
+        if (!run_timing) {
             std.debug.print(
                 "[HC-PARITY] L{d:<3} shapes={d:<2} {s:<38} 0-ULP PASS\n",
                 .{ row.record_line, row.shapes.len, v2_id },
@@ -2628,23 +2334,9 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
     try runHcGpuKernelMutants(allocator, &ctx, &arena);
 
     if (run_timing) {
-        try std.testing.expectEqual(@as(usize, 29), abba_row_count);
-        try std.testing.expect(weight_sum > 0.0);
-        const tot_ratio = weighted_v1 / weighted_v2;
-        var warn_n: usize = 0;
-        var fail_n: usize = 0;
-        for (abba_rows_buf[0..abba_row_count]) |rec| {
-            switch (rec.verdict()) {
-                .pass => {},
-                .warn_under_98 => warn_n += 1,
-                .fail_under_95 => fail_n += 1,
-            }
-        }
-        std.debug.print(
-            "\n[HC-ABBA SUMMARY] covered_rows={d}/29 shapes={d} count_weighted_ratio={d:.3}x warn_rows={d} failed_rows={d} (v1_sum={d:.1}us v2_sum={d:.1}us)\n",
-            .{ covered_rows, total_shapes, tot_ratio, warn_n, fail_n, weighted_v1, weighted_v2 },
-        );
-        _ = try enforceAbbaGateRows(abba_rows_buf[0..abba_row_count]);
+        try speed_gate.finish(total_shapes, "hc");
+        try harness.doneSpeedGate();
+        speed_done = true;
     } else {
         std.debug.print(
             "\n[HC-PARITY SUMMARY] covered_rows={d}/29 shapes={d} f64_oracles=2/2 gpu_mutants=5/5 PASS\n",

@@ -4,15 +4,13 @@ case, the same for both sides). Box only.
 
     gpu_rounding_parity.py cpu --data D --out O [--cases a,b,..]   the numpy references -> O/cpu/<case>.npz (CPU only)
     gpu_rounding_parity.py gpu --data D --out O [--cases a,b,..]   the GPU rounders, compared with O/cpu -> O/gpu/report.json
-    gpu_rounding_parity.py time --data D --out O [--cases a,b,..]  the GPU rounders only: their seconds, no comparison
 
 D holds nemochonk/tensors.safetensors + nemochonk/h1/<site>.npy (H256-rotated input Hessians, f32) and
 qwen4/ple.safetensors (the PLE projections and n-gram table rows). Both sides round the same rotated weights
 (block_lut.rotate_h256_f32). Per case: the fraction of decoded codes (int8 levels) that match, the selectors that match,
 the Hessian-weighted proxy of each side (tr(E H E^T) / tr(W H W^T), E = W - dequant, the undamped H, float64; YAQA:
-the two-sided tr(D^T H_O D H_I) / tr(W^T H_O W H_I)), SQNR, and the seconds of each side (GPU: the factor alone, and
-the whole call). The verdict fails a case whose GPU proxy exceeds its CPU proxy by more than 1% (rounding noise of the
-float32 path: the bound the HINT8 GPU check uses).
+the two-sided tr(D^T H_O D H_I) / tr(W^T H_O W H_I)), and SQNR. The verdict fails a case whose GPU proxy exceeds its CPU
+proxy by more than 1% (rounding noise of the float32 path: the bound the HINT8 GPU check uses).
 """
 from __future__ import annotations
 
@@ -20,7 +18,6 @@ import argparse
 import json
 import struct
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
@@ -159,7 +156,6 @@ def run_cpu(data: Data, name: str) -> dict:
     kind, _ = CASES[name]
     x = case_inputs(data, name)
     lut = default_lut_for_group(16)
-    t0 = time.time()
     if kind == "hint8":
         from tests.reference.rounders import quantize_hint8_gptq_from_rot
 
@@ -189,31 +185,16 @@ def run_cpu(data: Data, name: str) -> dict:
 
         packed = gptq_rows(x["W"], HeadFactor(x["gram"]), fmt)
         out = {"packed": packed}
-    out["seconds"] = time.time() - t0
     return out
 
 
 def run_gpu(data: Data, name: str) -> dict:
     from formats import gpu_lut as gl
-    from formats.mlx_f32 import mx
 
     kind, _ = CASES[name]
     x = case_inputs(data, name)
     lut = default_lut_for_group(16)
     W = x["W"]
-    # the factor alone, timed (the rounders below make their own)
-    t0 = time.time()
-    if kind == "ngram":
-        fac = gl.gpu_gptq_factors(np.asarray(x["gram"])[None], 16, 128, 0.01, True, 1)
-    elif kind == "hint8":
-        fac = {"r": gl.hint8_gptq_plan_gpu(x["H"], W.shape[-1], 0.01, True)[0][1]}
-    else:
-        fac = gl.gpu_gptq_factors(x["H"], 16, 256, 0.01, True, W.shape[-1] // 256)
-    mx.eval(fac["r"])
-    t_factor = time.time() - t0
-    del fac
-    mx.clear_cache()
-    t0 = time.time()
     if kind == "hint8":
         q, sc = gl.round_tensor(W, x["H"], gl.RoundForm("hint8", damp=0.01))
         out = {"q": q, "sc": sc.T}
@@ -235,8 +216,6 @@ def run_gpu(data: Data, name: str) -> dict:
         fmt = qp.fmt_of(x["fmt"])
         idx, sel, sc = gl.gptq_rows_b128f_gpu(W, x["gram"], fmt.lut, fmt.alphas, qp.DAMP)
         out = {"packed": fmt.pack(idx, sel, sc)}
-    out["seconds"] = time.time() - t0
-    out["factor_seconds"] = t_factor
     return out
 
 
@@ -278,7 +257,7 @@ def metrics(data: Data, name: str, r: dict) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("cpu", "gpu", "time"))
+    ap.add_argument("mode", choices=("cpu", "gpu"))
     ap.add_argument("--data", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--cases", default=",".join(CASES))
@@ -297,18 +276,13 @@ def main() -> int:
                 continue
             r = run_cpu(data, n)
             np.savez(f, **r)
-            print(f"cpu {n}: {r['seconds']:.1f} s", flush=True)
+            print(f"cpu {n}: ok", flush=True)
         return 0
 
     from formats.gpu_lut import is_gpu_available
 
     if not is_gpu_available():
         raise SystemExit("no MLX Metal GPU")
-    if a.mode == "time":
-        for n in names:
-            g = run_gpu(data, n)
-            print(f"time {n}: gpu {g['seconds']:.2f} s (factor alone {g['factor_seconds']:.2f} s)", flush=True)
-        return 0
     (a.out / "gpu").mkdir(parents=True, exist_ok=True)
     rows, bad = [], []
     for n in names:
@@ -328,9 +302,7 @@ def main() -> int:
             bad.append(n)
         r = {"case": n, "kind": CASES[n][0], "codes_match": match, "selectors_match": sel_match,
              "proxy_cpu": mc["proxy"], "proxy_gpu": mg["proxy"], "proxy_gpu_over_cpu": ratio,
-             "sqnr_cpu_db": mc["sqnr_db"], "sqnr_gpu_db": mg["sqnr_db"],
-             "cpu_seconds": float(ref["seconds"]), "gpu_seconds": float(g["seconds"]),
-             "gpu_factor_seconds": float(g["factor_seconds"]), "ok": ok}
+             "sqnr_cpu_db": mc["sqnr_db"], "sqnr_gpu_db": mg["sqnr_db"], "ok": ok}
         for k in ("proxy_input_side",):
             if k in mc:
                 r[k + "_cpu"], r[k + "_gpu"] = mc[k], mg[k]
@@ -338,8 +310,7 @@ def main() -> int:
         print(f"{n}: codes match {match:.5f}"
               + (f", selectors {sel_match:.5f}" if sel_match is not None else "")
               + f"; proxy cpu {mc['proxy']:.6e} gpu {mg['proxy']:.6e} (x{ratio:.5f}); SQNR cpu {mc['sqnr_db']:.3f} gpu "
-              f"{mg['sqnr_db']:.3f} dB; cpu {r['cpu_seconds']:.1f} s, gpu {r['gpu_seconds']:.2f} s (factor alone "
-              f"{r['gpu_factor_seconds']:.2f} s); {'ok' if ok else 'FAIL'}", flush=True)
+              f"{mg['sqnr_db']:.3f} dB; {'ok' if ok else 'FAIL'}", flush=True)
         (a.out / "gpu" / "report.json").write_text(json.dumps(rows, indent=1) + "\n")
     print("gpu_rounding_parity:", ("FAIL " + " ".join(bad)) if bad else "ok", flush=True)
     return 1 if bad else 0

@@ -162,6 +162,19 @@ pub const SUM_TOPK_CONTRACT: op_contract.OpContract(SumTopkArg, dispatch.Route, 
     .dims = validateSumTopkDims,
 };
 
+pub const SUM_TOPK_F32_CONTRACT: op_contract.OpContract(SumTopkArg, dispatch.Route, void, SumTopkDims) = .{
+    .args = .init(.{
+        .y_pairs = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .shared = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .gate = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{
+        .metal = &.{fusion_gen.nax_int8_moe_sum_topk_shared_v4_f32_metal_fn},
+    }),
+    .dims = validateSumTopkDims,
+};
+
 /// Contract for `nax_int8_moe_sum_topk_shared_inv_v4_bf16` (covers both
 /// `hint8_moe_sum_topk_shared_inv_v4` and `hint8_moe_sum_topk_shared_inv_dep_v4`).
 /// Ordering contract: `encodeSumTopkSharedInv` takes no dummy `DEP` buffer; callers migrating from
@@ -214,6 +227,51 @@ pub fn encodeSumTopkShared(
     if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
 
     const root = graphs.graph_nax_int8_moe_sum_topk_shared_v4_bf16.single;
+    const p: graphs.SumTopkParams = .{ .m_tokens = v.dims.m_tokens };
+    const grid: [3]u32 = .{ ceilDiv(v.dims.k_out / VEC_ELEMS, TG_THREADS), v.dims.m_tokens, 1 };
+    const tg: [3]u32 = .{ SIMD_WIDTH, TG_THREADS / SIMD_WIDTH, 1 };
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.y_pairs, comptime bufSlot(root, "y_pairs"));
+    try enc.setTensorReadOnly(spec.shared, comptime bufSlot(root, "shared"));
+    try enc.setTensorReadOnly(spec.gate, comptime bufSlot(root, "gate"));
+    try enc.setTensor(spec.out, comptime bufSlot(root, "out"));
+    try enc.setValue(graphs.SumTopkParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{ .graph_name = graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
+}
+
+/// Encode contiguous FP32 `nax_int8_moe_sum_topk_shared_v4_f32` (exact `k=0..7` FP32 sum over
+/// `Hint4lGroupedS2F32Store` outputs + `SharedSigmoidGateAddHook` -> `Bf16Vec8Store`).
+pub fn encodeSumTopkSharedF32(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SumTopkSpec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts: op_contract.Facts(SumTopkArg) = .init(.{
+        .y_pairs = spec.y_pairs.facts(),
+        .shared = spec.shared.facts(),
+        .gate = spec.gate.facts(),
+        .out = spec.out.facts(),
+    });
+    const v = try op_contract.validate(&SUM_TOPK_F32_CONTRACT, .metal, &facts, {});
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = fusion_gen.nax_int8_moe_sum_topk_shared_v4_f32_metal_fn,
+        .msl_source = fusion_gen.nax_int8_moe_sum_topk_shared_v4_f32_metal_msl,
+        .math_mode = fusion_gen.nax_int8_moe_sum_topk_shared_v4_f32_metal_math_mode,
+    };
+    const pso = try cache.getOrCompileBundle(dev, bundle);
+    const metrics: dispatch.PsoMetrics = .{
+        .max_total_threads_per_threadgroup = pso.max_tg_threads,
+        .thread_execution_width = pso.simd_width,
+        .static_tg_memory_bytes = 0,
+    };
+    if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
+    if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
+
+    const root = graphs.graph_nax_int8_moe_sum_topk_shared_v4_f32.single;
     const p: graphs.SumTopkParams = .{ .m_tokens = v.dims.m_tokens };
     const grid: [3]u32 = .{ ceilDiv(v.dims.k_out / VEC_ELEMS, TG_THREADS), v.dims.m_tokens, 1 };
     const tg: [3]u32 = .{ SIMD_WIDTH, TG_THREADS / SIMD_WIDTH, 1 };

@@ -63,7 +63,6 @@ const EXPECTED_TIMED_ROWS: usize = 18 + 10 + FAMILY_C_EXPECTED_TIMED_ROWS + 55; 
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
 const splitmix64 = harness.splitmix64;
-const medianUs = harness.medianUs;
 
 // ── Guarded Tensor Wrapper (owns qs.Buffer, interoperates natively with harness.runGpuMutantSuite) ──
 
@@ -158,25 +157,6 @@ fn allocInput(ctx: *qs.Context, shape: []const i32, dt: qs.DType) !OwnedGuarded 
     return allocGuarded(ctx, shape, dt, false);
 }
 
-fn recordGateRow(
-    tracker: ?*harness.SpeedGateTracker,
-    row_line: u32,
-    name: []const u8,
-    v2_id: []const u8,
-    calls: u64,
-    v1_us: f64,
-    v2_us: f64,
-) void {
-    if (tracker) |tr| {
-        _ = tr.recordRow(row_line, name, v2_id, v1_us, v2_us, @floatFromInt(calls));
-    }
-}
-
-const ABBA_WARMUP = harness.ABBA_WARMUP;
-const ABBA_ROUNDS = harness.ABBA_ROUNDS;
-const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
-const MIN_WARMUP_US: f64 = 60_000.0;
-
 // ── Deterministic Data Generators ──
 
 fn fillBf16(dst: []u16, seed: u64, mag: f32) void {
@@ -247,21 +227,19 @@ const CompiledV1 = struct {
     }
 };
 
-fn dispatchV1Custom(
+fn encodeV1Custom(
     ctx: *qs.Context,
+    enc: *qs.Encoder,
     v1: *const CompiledV1,
     ins: []const qs.Tensor,
     outs: []const qs.Tensor,
     grid_threads: [3]u32,
     tg: [3]u32,
-    timed: bool,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(timed);
-    var enc = try cb.beginCompute();
+) !void {
     try qs.custom_kernel.dispatchPsoRw(
         ctx.dev,
         &ctx.pipelines,
-        &enc,
+        enc,
         v1.pso,
         v1.gen.shape_infos,
         ins,
@@ -270,288 +248,47 @@ fn dispatchV1Custom(
         tg,
         null,
     );
+}
+
+fn dispatchV1Custom(
+    ctx: *qs.Context,
+    v1: *const CompiledV1,
+    ins: []const qs.Tensor,
+    outs: []const qs.Tensor,
+    grid_threads: [3]u32,
+    tg: [3]u32,
+) !void {
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    try encodeV1Custom(ctx, &enc, v1, ins, outs, grid_threads, tg);
     enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+    _ = try cb.commitAndWait();
 }
 
-const AbbaTiming = struct { v1_us: f64, v2_us: f64 };
-
-fn runAbbaPairWithWarmup(
-    v1_ctx: anytype,
-    comptime runV1: fn (@TypeOf(v1_ctx), bool) anyerror!f64,
-    v2_ctx: anytype,
-    comptime runV2: fn (@TypeOf(v2_ctx), bool) anyerror!f64,
-    min_warmup_us: f64,
-) !AbbaTiming {
-    var warm_us: f64 = 0.0;
-    var warm_iters: usize = 0;
-    while (warm_iters < ABBA_WARMUP or warm_us < min_warmup_us) : (warm_iters += 1) {
-        warm_us += try runV1(v1_ctx, true);
-        warm_us += try runV2(v2_ctx, true);
-        if (warm_iters >= 4000) break;
-    }
-    var v1_samples: [ABBA_ROUNDS * ABBA_ITERS_PER_ROUND * 2]f64 = undefined;
-    var v2_samples: [ABBA_ROUNDS * ABBA_ITERS_PER_ROUND * 2]f64 = undefined;
-    var n1: usize = 0;
-    var n2: usize = 0;
-    for (0..ABBA_ROUNDS) |_| {
-        for (0..ABBA_ITERS_PER_ROUND) |_| { v1_samples[n1] = try runV1(v1_ctx, true); n1 += 1; }
-        for (0..ABBA_ITERS_PER_ROUND) |_| { v2_samples[n2] = try runV2(v2_ctx, true); n2 += 1; }
-        for (0..ABBA_ITERS_PER_ROUND) |_| { v2_samples[n2] = try runV2(v2_ctx, true); n2 += 1; }
-        for (0..ABBA_ITERS_PER_ROUND) |_| { v1_samples[n1] = try runV1(v1_ctx, true); n1 += 1; }
-    }
-    return .{ .v1_us = medianUs(v1_samples[0..n1]), .v2_us = medianUs(v2_samples[0..n2]) };
-}
-
-fn runAbbaPair(
-    v1_ctx: anytype,
-    comptime runV1: fn (@TypeOf(v1_ctx), bool) anyerror!f64,
-    v2_ctx: anytype,
-    comptime runV2: fn (@TypeOf(v2_ctx), bool) anyerror!f64,
-) !AbbaTiming {
-    return runAbbaPairWithWarmup(v1_ctx, runV1, v2_ctx, runV2, MIN_WARMUP_US);
-}
-
-const RETRY_COPIES_PER_ARM: usize = 8;
-const RETRY_PALINDROME_ROUNDS: usize = 6;
-const RETRY_PALINDROME_ITERS: usize = 4;
-
-fn fnv1a64(bytes: []const u8) u64 {
-    var h: u64 = 0xcbf29ce484222325;
-    for (bytes) |b| {
-        h ^= b;
-        h *%= 0x100000001b3;
-    }
-    return h;
-}
-
-/// Compile a fresh pipeline with a symmetric, uncalled dummy kernel appended so the timed kernel
-/// body and `fn_name_z` stay untouched (all `op_contract` encoders run unmodified) while Metal
-/// produces a genuinely distinct `MTLLibrary` & `MTLComputePipelineState`.
-fn compileFreshRetryPipeline(
-    allocator: std.mem.Allocator,
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    base_src: []const u8,
-    fn_name_z: [:0]const u8,
-    math_mode: qs.MathMode,
-    use_static: bool,
-    row_name: []const u8,
-    arm_tag: []const u8,
-    copy_idx: usize,
-    order_idx: usize,
-) !qs.Pipeline {
-    const src_k = try std.fmt.allocPrint(
-        allocator,
-        "{s}\n// retry8x row={s} arm={s} copy={d} order={d}\nkernel void _qs_retry8x_pad_c{d}_o{d}(device int* p [[buffer(0)]]) {{ p[0] = {d}; }}\n",
-        .{ base_src, row_name, arm_tag, copy_idx, order_idx, copy_idx, order_idx, order_idx },
-    );
-    defer allocator.free(src_k);
-    if (use_static) {
-        return cache.getOrCompileStatic(dev, .msl, src_k, fn_name_z, math_mode);
-    }
-    return cache.getOrCompile(dev, src_k, fn_name_z, math_mode);
-}
-
-/// First-pass ABBA timing, followed by an unbiased 8-compile-per-arm shuffled retry ONLY when pass 1
-/// trips the single-row failure rule (`<0.98x` AND `>1.0ms` loss). Prints every single compiled
-/// pipeline's median/p10/p90 and decides on the median-of-8 per arm under the exact same 0.98x / 1ms limits.
-fn runAbbaOrRetry8xWithWarmup(
+fn runStandardGateRow(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
-    tracker: ?*harness.SpeedGateTracker,
-    record_line: u32,
+    gate: ?*harness.SpeedGate,
     row_name: []const u8,
-    calls: u64,
-    v2_bundle: qs.KernelBundle,
-    output_pairs: []const harness.OutputPair,
     v1_ctx: anytype,
-    comptime runV1: fn (@TypeOf(v1_ctx), bool) anyerror!f64,
+    comptime encV1: fn (@TypeOf(v1_ctx), *qs.Encoder) anyerror!void,
     v2_ctx: anytype,
-    comptime runV2: fn (@TypeOf(v2_ctx), bool) anyerror!f64,
-    min_warmup_us: f64,
+    comptime encV2: fn (@TypeOf(v2_ctx), *qs.Encoder) anyerror!void,
 ) !void {
-    const r1 = try runAbbaPairWithWarmup(v1_ctx, runV1, v2_ctx, runV2, min_warmup_us);
-    const weight: f64 = @floatFromInt(calls);
-    const cls1 = harness.classifyRowSpeed(r1.v1_us, r1.v2_us, weight);
-    if (cls1 != .fail_row_loss_over_1ms) {
-        recordGateRow(tracker, record_line, row_name, v2_bundle.fn_name_z, calls, r1.v1_us, r1.v2_us);
-        return;
-    }
-
-    const ratio1 = harness.computeSpeedRatio(r1.v1_us, r1.v2_us);
-    const delta1_ms = (r1.v2_us - r1.v1_us) * weight / 1000.0;
-    std.debug.print(
-        "[GATE-RETRY-8X] L{d} {s} pass1 FAIL v1={d:.2}us v2={d:.2}us ratio={d:.3}x delta={d:.3}ms -> compiling {d} fresh v1 + {d} fresh v2 pipelines in shuffled order\n",
-        .{ record_line, row_name, r1.v1_us, r1.v2_us, ratio1, delta1_ms, RETRY_COPIES_PER_ARM, RETRY_COPIES_PER_ARM },
-    );
-
-    const TOTAL: usize = RETRY_COPIES_PER_ARM * 2;
-    const Job = struct { is_v2: bool, copy_idx: usize };
-    var jobs: [TOTAL]Job = undefined;
-    for (0..RETRY_COPIES_PER_ARM) |c| {
-        jobs[c] = .{ .is_v2 = false, .copy_idx = c };
-        jobs[RETRY_COPIES_PER_ARM + c] = .{ .is_v2 = true, .copy_idx = c };
-    }
-    var rng = splitmix64((@as(u64, record_line) *% 0x9E3779B97F4A7C15) ^ fnv1a64(row_name));
-    var sh_i: usize = TOTAL;
-    while (sh_i > 1) {
-        sh_i -= 1;
-        rng = splitmix64(rng +% 0x9E3779B97F4A7C15);
-        const sh_j: usize = @intCast(rng % (sh_i + 1));
-        const tmp = jobs[sh_i];
-        jobs[sh_i] = jobs[sh_j];
-        jobs[sh_j] = tmp;
-    }
-
-    var retry_caches: [TOTAL]qs.PipelineCache = undefined;
-    for (0..TOTAL) |ci| retry_caches[ci] = qs.PipelineCache.init(allocator);
-    defer for (&retry_caches) |*rc| rc.deinit();
-
-    const Inst = struct {
-        is_v2: bool,
-        copy_idx: usize,
-        order_idx: usize,
-        pso: qs.Pipeline,
-        med_us: f64 = 0.0,
-        p10_us: f64 = 0.0,
-        p90_us: f64 = 0.0,
-    };
-    var insts: [TOTAL]Inst = undefined;
-    for (jobs, 0..) |job, ord| {
-        const pso = if (job.is_v2)
-            try compileFreshRetryPipeline(allocator, ctx.dev, &retry_caches[ord], v2_bundle.msl_source.?, v2_bundle.fn_name_z, v2_bundle.math_mode, true, row_name, "v2", job.copy_idx, ord)
-        else
-            try compileFreshRetryPipeline(allocator, ctx.dev, &retry_caches[ord], v1_ctx.v1.gen.source, v1_ctx.v1.gen.fn_name_z, v1_ctx.v1.math_mode, false, row_name, "v1", job.copy_idx, ord);
-        insts[ord] = .{ .is_v2 = job.is_v2, .copy_idx = job.copy_idx, .order_idx = ord, .pso = pso };
-    }
-
-    // Assert every compiled pipeline handle is pairwise distinct (no silent Metal cache dedup)
-    for (0..TOTAL) |i| {
-        for (i + 1..TOTAL) |j| {
-            if (@intFromPtr(insts[i].pso.raw) == @intFromPtr(insts[j].pso.raw)) {
-                return error.DuplicateRetryPipelineHandle;
-            }
+    const g = gate orelse return;
+    const Pair = struct { v1: @TypeOf(v1_ctx), v2: @TypeOf(v2_ctx) };
+    var p: Pair = .{ .v1 = v1_ctx, .v2 = v2_ctx };
+    const encOld = struct {
+        fn f(s: *Pair, enc: *qs.Encoder) anyerror!void {
+            return encV1(s.v1, enc);
         }
-    }
-
-    const runInst = struct {
-        fn call(inst: Inst, c1_in: @TypeOf(v1_ctx), c2_in: @TypeOf(v2_ctx)) !f64 {
-            if (inst.is_v2) {
-                var c2 = c2_in;
-                c2.pso = inst.pso;
-                return runV2(c2, true);
-            } else {
-                var v1_tmp = c1_in.v1.*;
-                v1_tmp.pso = inst.pso;
-                var c1 = c1_in;
-                c1.v1 = &v1_tmp;
-                return runV1(c1, true);
-            }
+    }.f;
+    const encNew = struct {
+        fn f(s: *Pair, enc: *qs.Encoder) anyerror!void {
+            return encV2(s.v2, enc);
         }
-    }.call;
-
-    // Verify 0-ULP output parity on all 16 freshly compiled retry pipelines (8 v1 + 8 v2)
-    // before collecting timing samples.
-    for (insts) |inst| {
-        for (output_pairs) |op| {
-            if (inst.is_v2) {
-                try op.v2.resetSentinel();
-            } else {
-                try op.v1.resetSentinel();
-            }
-        }
-        _ = try runInst(inst, v1_ctx, v2_ctx);
-        try harness.verifyAllOutputsExact(output_pairs, row_name);
-    }
-
-    // Symmetric warmup across all 16 pipelines
-    var warm_us: f64 = 0.0;
-    var warm_iters: usize = 0;
-    while (warm_iters < ABBA_WARMUP or warm_us < min_warmup_us) : (warm_iters += 1) {
-        for (insts) |inst| warm_us += try runInst(inst, v1_ctx, v2_ctx);
-        if (warm_iters >= 1000) break;
-    }
-
-    // Symmetric palindrome rounds across all 16 pipelines
-    const N_SAMP: usize = RETRY_PALINDROME_ROUNDS * RETRY_PALINDROME_ITERS * 2;
-    var samples: [TOTAL][N_SAMP]f64 = undefined;
-    var counts: [TOTAL]usize = @splat(0);
-    for (0..RETRY_PALINDROME_ROUNDS) |_| {
-        for (insts, 0..) |inst, idx| {
-            for (0..RETRY_PALINDROME_ITERS) |_| {
-                samples[idx][counts[idx]] = try runInst(inst, v1_ctx, v2_ctx);
-                counts[idx] += 1;
-            }
-        }
-        var rev: usize = TOTAL;
-        while (rev > 0) {
-            rev -= 1;
-            for (0..RETRY_PALINDROME_ITERS) |_| {
-                samples[rev][counts[rev]] = try runInst(insts[rev], v1_ctx, v2_ctx);
-                counts[rev] += 1;
-            }
-        }
-    }
-
-    var v1_meds: [RETRY_COPIES_PER_ARM]f64 = undefined;
-    var v2_meds: [RETRY_COPIES_PER_ARM]f64 = undefined;
-    var n_v1: usize = 0;
-    var n_v2: usize = 0;
-    for (&insts, 0..) |*inst, idx| {
-        const sl = samples[idx][0..N_SAMP];
-        std.mem.sort(f64, sl, {}, std.sort.asc(f64));
-        inst.med_us = 0.5 * (sl[N_SAMP / 2 - 1] + sl[N_SAMP / 2]);
-        inst.p10_us = sl[N_SAMP / 10];
-        inst.p90_us = sl[(N_SAMP * 9) / 10];
-        if (inst.is_v2) {
-            v2_meds[n_v2] = inst.med_us;
-            n_v2 += 1;
-        } else {
-            v1_meds[n_v1] = inst.med_us;
-            n_v1 += 1;
-        }
-    }
-
-    // Print every single pipeline's time (all 8 v1 and all 8 v2) so no lucky pick is possible
-    for (0..2) |arm_i| {
-        const want_v2 = (arm_i == 1);
-        for (insts) |inst| {
-            if (inst.is_v2 != want_v2) continue;
-            std.debug.print(
-                "  [RETRY-PIPE] {s} {s}[{d}] order={d:<2} ptr=0x{x} med={d:7.2}us (p10={d:6.2} p90={d:6.2})\n",
-                .{ row_name, if (want_v2) "v2" else "v1", inst.copy_idx, inst.order_idx, @intFromPtr(inst.pso.raw), inst.med_us, inst.p10_us, inst.p90_us },
-            );
-        }
-    }
-
-    const v1_med8 = medianUs(&v1_meds);
-    const v2_med8 = medianUs(&v2_meds);
-    const v1_spread = (v1_meds[RETRY_COPIES_PER_ARM - 1] - v1_meds[0]) / v1_meds[0] * 100.0;
-    const v2_spread = (v2_meds[RETRY_COPIES_PER_ARM - 1] - v2_meds[0]) / v2_meds[0] * 100.0;
-    std.debug.print(
-        "  [RETRY-SUMMARY] {s} v1_med8={d:.2}us (min={d:.2} max={d:.2} spread={d:.1}%) | v2_med8={d:.2}us (min={d:.2} max={d:.2} spread={d:.1}%) | ratio={d:.3}x\n",
-        .{ row_name, v1_med8, v1_meds[0], v1_meds[RETRY_COPIES_PER_ARM - 1], v1_spread, v2_med8, v2_meds[0], v2_meds[RETRY_COPIES_PER_ARM - 1], v2_spread, harness.computeSpeedRatio(v1_med8, v2_med8) },
-    );
-
-    recordGateRow(tracker, record_line, row_name, v2_bundle.fn_name_z, calls, v1_med8, v2_med8);
-}
-
-fn runAbbaOrRetry8x(
-    allocator: std.mem.Allocator,
-    ctx: *qs.Context,
-    tracker: ?*harness.SpeedGateTracker,
-    record_line: u32,
-    row_name: []const u8,
-    calls: u64,
-    v2_bundle: qs.KernelBundle,
-    output_pairs: []const harness.OutputPair,
-    v1_ctx: anytype,
-    comptime runV1: fn (@TypeOf(v1_ctx), bool) anyerror!f64,
-    v2_ctx: anytype,
-    comptime runV2: fn (@TypeOf(v2_ctx), bool) anyerror!f64,
-) !void {
-    return runAbbaOrRetry8xWithWarmup(allocator, ctx, tracker, record_line, row_name, calls, v2_bundle, output_pairs, v1_ctx, runV1, v2_ctx, runV2, MIN_WARMUP_US);
+    }.f;
+    _ = try harness.runStandardSpeedRow(allocator, g, ctx, row_name, &p, encOld, encNew, &.{}, .{});
 }
 
 fn checkExactU16(name: []const u8, v1: []const u16, v2: []const u16) !void {
@@ -789,7 +526,7 @@ fn runFamilyA(
     ctx: *qs.Context,
     h4l_hdr: []const u8,
     do_timing: bool,
-    tracker: ?*harness.SpeedGateTracker,
+    tracker: ?*harness.SpeedGate,
 ) !void {
     const grp = nax_int8.hint4l_moe_grouped;
     const pso_s1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, grp.GROUPED_S1_BUNDLE);
@@ -897,7 +634,7 @@ fn runFamilyA(
         };
         const grid_th = [3]u32{ 32, 64 * 8, max_u };
         const tg = [3]u32{ 32, 8, 1 };
-        _ = try dispatchV1Custom(ctx, &v1_s1, &s1_ins, &s1_outs_v1, grid_th, tg, false);
+        try dispatchV1Custom(ctx, &v1_s1, &s1_ins, &s1_outs_v1, grid_th, tg);
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -928,7 +665,7 @@ fn runFamilyA(
             .x_rot = x2.t, .w = w2.t, .ms = ms2.t, .ws = ws2.t,
             .active_exp = active_exp.t, .exp_off = exp_off.t, .num_active = num_active.t, .sorted_pair = sorted_pair.t, .scores = scores_bf16.t, .y = y2_v2.t,
         };
-        _ = try dispatchV1Custom(ctx, &v1_s2, &s2_ins, &s2_outs_v1, grid_th, tg, false);
+        try dispatchV1Custom(ctx, &v1_s2, &s2_ins, &s2_outs_v1, grid_th, tg);
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -943,7 +680,7 @@ fn runFamilyA(
             try buildBalancedGroupedRouting(allocator, m, e_cnt, active_exp.slice(u32), exp_off.slice(u32), num_active.slice(u32), sorted_pair.slice(u32), 0xA700 + m);
             try y1_v1.gt.resetSentinel();
             try y1_v2.gt.resetSentinel();
-            _ = try dispatchV1Custom(ctx, &v1_s1, &s1_ins, &s1_outs_v1, grid_th, tg, false);
+            try dispatchV1Custom(ctx, &v1_s1, &s1_ins, &s1_outs_v1, grid_th, tg);
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
@@ -954,7 +691,7 @@ fn runFamilyA(
             try harness.verifyAllOutputsExact(&s1_pairs, "L9_grouped_s1_balanced");
             try y2_v1.gt.resetSentinel();
             try y2_v2.gt.resetSentinel();
-            _ = try dispatchV1Custom(ctx, &v1_s2, &s2_ins, &s2_outs_v1, grid_th, tg, false);
+            try dispatchV1Custom(ctx, &v1_s2, &s2_ins, &s2_outs_v1, grid_th, tg);
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
@@ -968,7 +705,7 @@ fn runFamilyA(
             try buildGroupedRouting(allocator, m, e_cnt, active_exp.slice(u32), exp_off.slice(u32), num_active.slice(u32), sorted_pair.slice(u32), 0xA600 + m);
             try y1_v1.gt.resetSentinel();
             try y1_v2.gt.resetSentinel();
-            _ = try dispatchV1Custom(ctx, &v1_s1, &s1_ins, &s1_outs_v1, grid_th, tg, false);
+            try dispatchV1Custom(ctx, &v1_s1, &s1_ins, &s1_outs_v1, grid_th, tg);
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
@@ -978,7 +715,7 @@ fn runFamilyA(
             }
             try y2_v1.gt.resetSentinel();
             try y2_v2.gt.resetSentinel();
-            _ = try dispatchV1Custom(ctx, &v1_s2, &s2_ins, &s2_outs_v1, grid_th, tg, false);
+            try dispatchV1Custom(ctx, &v1_s2, &s2_ins, &s2_outs_v1, grid_th, tg);
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
@@ -1076,65 +813,24 @@ fn runFamilyA(
             );
         }
 
-        if (m == 4 and !do_timing) {
-            // Parity-mode smoke check of fresh retry pipeline compilation + distinct handles + 0-ULP dispatch on all 4 copies
-            var rcs: [4]qs.PipelineCache = undefined;
-            for (0..4) |ri| rcs[ri] = qs.PipelineCache.init(allocator);
-            defer for (&rcs) |*rc| rc.deinit();
-            const pv1_a = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[0], v1_s1.gen.source, v1_s1.gen.fn_name_z, v1_s1.math_mode, false, "smoke_s1", "v1", 0, 0);
-            const pv1_b = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[1], v1_s1.gen.source, v1_s1.gen.fn_name_z, v1_s1.math_mode, false, "smoke_s1", "v1", 1, 1);
-            const pv2_a = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[2], grp.GROUPED_S1_BUNDLE.msl_source.?, grp.GROUPED_S1_BUNDLE.fn_name_z, grp.GROUPED_S1_BUNDLE.math_mode, true, "smoke_s1", "v2", 0, 2);
-            const pv2_b = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[3], grp.GROUPED_S1_BUNDLE.msl_source.?, grp.GROUPED_S1_BUNDLE.fn_name_z, grp.GROUPED_S1_BUNDLE.math_mode, true, "smoke_s1", "v2", 1, 3);
-            const ptrs = [_]usize{ @intFromPtr(pv1_a.raw), @intFromPtr(pv1_b.raw), @intFromPtr(pv2_a.raw), @intFromPtr(pv2_b.raw) };
-            for (0..4) |pi| for (pi + 1..4) |pj| try std.testing.expect(ptrs[pi] != ptrs[pj]);
-            for ([_]qs.Pipeline{ pv2_a, pv2_b }) |p_v2| {
-                try y1_v2.gt.resetSentinel();
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                _ = try grp.encodeHint4lMoeGroupedS1WithPso(&enc, p_v2, s1_spec);
-                enc.end();
-                _ = try cb.commitAndWait();
-                try harness.verifyAllOutputsExact(&s1_pairs, "retry8x_smoke_v2_s1");
-            }
-            for ([_]qs.Pipeline{ pv1_a, pv1_b }) |p_v1| {
-                var v1_tmp = v1_s1;
-                v1_tmp.pso = p_v1;
-                try y1_v1.gt.resetSentinel();
-                _ = try dispatchV1Custom(ctx, &v1_tmp, &s1_ins, &s1_outs_v1, grid_th, tg, false);
-                try harness.verifyAllOutputsExact(&s1_pairs, "retry8x_smoke_v1_s1");
-            }
-        }
-
         if (do_timing) {
             const V1Ctx = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
-            const V2S1Ctx = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: grp.Hint4lGroupedS1Spec };
-            const V2S2Ctx = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: grp.Hint4lGroupedS2Spec };
-            try runAbbaOrRetry8x(
-                allocator, ctx, tracker, 9, mc.s1_tag, mc.calls, grp.GROUPED_S1_BUNDLE, &s1_pairs,
+            const V2S1Ctx = struct { pso: qs.Pipeline, spec: grp.Hint4lGroupedS1Spec };
+            const V2S2Ctx = struct { pso: qs.Pipeline, spec: grp.Hint4lGroupedS2Spec };
+            try runStandardGateRow(
+                allocator, ctx, tracker, mc.s1_tag,
                 V1Ctx{ .ctx = ctx, .v1 = &v1_s1, .ins = &s1_ins, .outs = &s1_outs_v1, .g = grid_th, .tg = tg },
-                struct { fn f(c: V1Ctx, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                V2S1Ctx{ .ctx = ctx, .pso = pso_s1, .spec = s1_spec },
-                struct { fn f(c: V2S1Ctx, t: bool) !f64 {
-                    var cb = try c.ctx.beginCommandBuffer(t);
-                    var enc = try cb.beginCompute();
-                    _ = try grp.encodeHint4lMoeGroupedS1WithPso(&enc, c.pso, c.spec);
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                } }.f,
+                struct { fn f(c: V1Ctx, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, c.g, c.tg); } }.f,
+                V2S1Ctx{ .pso = pso_s1, .spec = s1_spec },
+                struct { fn f(c: V2S1Ctx, enc: *qs.Encoder) anyerror!void { _ = try grp.encodeHint4lMoeGroupedS1WithPso(enc, c.pso, c.spec); } }.f,
             );
 
-            try runAbbaOrRetry8x(
-                allocator, ctx, tracker, 10, mc.s2_tag, mc.calls, grp.GROUPED_S2_BUNDLE, &s2_pairs,
+            try runStandardGateRow(
+                allocator, ctx, tracker, mc.s2_tag,
                 V1Ctx{ .ctx = ctx, .v1 = &v1_s2, .ins = &s2_ins, .outs = &s2_outs_v1, .g = grid_th, .tg = tg },
-                struct { fn f(c: V1Ctx, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                V2S2Ctx{ .ctx = ctx, .pso = pso_s2, .spec = s2_spec },
-                struct { fn f(c: V2S2Ctx, t: bool) !f64 {
-                    var cb = try c.ctx.beginCommandBuffer(t);
-                    var enc = try cb.beginCompute();
-                    _ = try grp.encodeHint4lMoeGroupedS2WithPso(&enc, c.pso, c.spec);
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                } }.f,
+                struct { fn f(c: V1Ctx, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, c.g, c.tg); } }.f,
+                V2S2Ctx{ .pso = pso_s2, .spec = s2_spec },
+                struct { fn f(c: V2S2Ctx, enc: *qs.Encoder) anyerror!void { _ = try grp.encodeHint4lMoeGroupedS2WithPso(enc, c.pso, c.spec); } }.f,
             );
         }
     }
@@ -1194,12 +890,10 @@ fn runOneGdnVerify(
     ctx: *qs.Context,
     tl: u32,
     is_tree: bool,
-    record_line: u32,
     row_name: []const u8,
-    calls: u64,
     do_mutant: bool,
     do_timing: bool,
-    tracker: ?*harness.SpeedGateTracker,
+    tracker: ?*harness.SpeedGate,
 ) !void {
     const k_dim: u32 = 2048;
     const c_dim: u32 = 8192;
@@ -1333,7 +1027,7 @@ fn runOneGdnVerify(
 
     const grid_th = [3]u32{ 32, 16 * 32, 1 };
     const tg = [3]u32{ 32, 32, 1 };
-    _ = try dispatchV1Custom(ctx, &v1_k, &v1_ins, if (is_tree) &v1_outs_tree else &v1_outs_lin, grid_th, tg, false);
+    try dispatchV1Custom(ctx, &v1_k, &v1_ins, if (is_tree) &v1_outs_tree else &v1_outs_lin, grid_th, tg);
 
     const bundle = if (is_tree) try gdn.verify_1disp.treeBundleForTl(tl) else try gdn.verify_1disp.bundleForTl(tl);
     const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
@@ -1377,7 +1071,7 @@ fn runOneGdnVerify(
                 try op.v1.resetSentinel();
                 try op.v2.resetSentinel();
             }
-            _ = try dispatchV1Custom(ctx, &v1_k, &v1_ins, &v1_outs_tree, grid_th, tg, false);
+            try dispatchV1Custom(ctx, &v1_k, &v1_ins, &v1_outs_tree, grid_th, tg);
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
@@ -1395,7 +1089,7 @@ fn runOneGdnVerify(
             try op.v1.resetSentinel();
             try op.v2.resetSentinel();
         }
-        _ = try dispatchV1Custom(ctx, &v1_k, &v1_ins, &v1_outs_tree, grid_th, tg, false);
+        try dispatchV1Custom(ctx, &v1_k, &v1_ins, &v1_outs_tree, grid_th, tg);
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -1439,19 +1133,13 @@ fn runOneGdnVerify(
 
         if (do_timing) {
             const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
-            const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: gdn.verify_1disp.Verify1DispTreeSpec };
-            try runAbbaOrRetry8x(
-                allocator, ctx, tracker, record_line, row_name, calls, bundle, &tree_pairs,
+            const V2C = struct { pso: qs.Pipeline, spec: gdn.verify_1disp.Verify1DispTreeSpec };
+            try runStandardGateRow(
+                allocator, ctx, tracker, row_name,
                 V1C{ .ctx = ctx, .v1 = &v1_k, .ins = &v1_ins, .outs = &v1_outs_tree, .g = grid_th, .tg = tg },
-                struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec },
-                struct { fn f(c: V2C, t: bool) !f64 {
-                    var cb = try c.ctx.beginCommandBuffer(t);
-                    var enc = try cb.beginCompute();
-                    _ = try gdn.verify_1disp.encodeVerify1DispTreeWithPso(&enc, c.pso, c.spec);
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                } }.f,
+                struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, c.g, c.tg); } }.f,
+                V2C{ .pso = pso_v2, .spec = spec },
+                struct { fn f(c: V2C, enc: *qs.Encoder) anyerror!void { _ = try gdn.verify_1disp.encodeVerify1DispTreeWithPso(enc, c.pso, c.spec); } }.f,
             );
         }
     } else {
@@ -1517,25 +1205,19 @@ fn runOneGdnVerify(
 
         if (do_timing) {
             const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
-            const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: gdn.verify_1disp.Verify1DispSpec };
-            try runAbbaOrRetry8x(
-                allocator, ctx, tracker, record_line, row_name, calls, bundle, &lin_pairs,
+            const V2C = struct { pso: qs.Pipeline, spec: gdn.verify_1disp.Verify1DispSpec };
+            try runStandardGateRow(
+                allocator, ctx, tracker, row_name,
                 V1C{ .ctx = ctx, .v1 = &v1_k, .ins = &v1_ins, .outs = &v1_outs_lin, .g = grid_th, .tg = tg },
-                struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec },
-                struct { fn f(c: V2C, t: bool) !f64 {
-                    var cb = try c.ctx.beginCommandBuffer(t);
-                    var enc = try cb.beginCompute();
-                    _ = try gdn.verify_1disp.encodeVerify1DispWithPso(&enc, c.pso, c.spec);
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                } }.f,
+                struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, c.g, c.tg); } }.f,
+                V2C{ .pso = pso_v2, .spec = spec },
+                struct { fn f(c: V2C, enc: *qs.Encoder) anyerror!void { _ = try gdn.verify_1disp.encodeVerify1DispWithPso(enc, c.pso, c.spec); } }.f,
             );
         }
     }
 }
 
-fn runFamilyB(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, tracker: ?*harness.SpeedGateTracker) !void {
+fn runFamilyB(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, tracker: ?*harness.SpeedGate) !void {
     const GdnCase = struct { tl: u32, is_tree: bool, line: u32, name: []const u8, calls: u64, do_mutant: bool };
     const cases = [_]GdnCase{
         .{ .tl = 5, .is_tree = false, .line = 70, .name = "gdn_verify_lin_tl5", .calls = 1832, .do_mutant = true },
@@ -1551,7 +1233,7 @@ fn runFamilyB(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
     };
     var first_err: ?anyerror = null;
     for (cases) |cs| {
-        runOneGdnVerify(allocator, ctx, cs.tl, cs.is_tree, cs.line, cs.name, cs.calls, cs.do_mutant, do_timing, tracker) catch |err| {
+        runOneGdnVerify(allocator, ctx, cs.tl, cs.is_tree, cs.name, cs.do_mutant, do_timing, tracker) catch |err| {
             std.debug.print("[PR15-B] ROW FAIL {s}: {s}\n", .{ cs.name, @errorName(err) });
             if (first_err == null) first_err = err;
         };
@@ -1616,7 +1298,7 @@ fn parseOverlapServedCases(allocator: std.mem.Allocator) ![]OvServedCase {
     return list.toOwnedSlice(allocator);
 }
 
-fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, tracker: ?*harness.SpeedGateTracker) !void {
+fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, tracker: ?*harness.SpeedGate) !void {
     try verifyServedPluginDigests();
 
     const attn_hdr = "#include <metal_simdgroup>\n#include <metal_simdgroup_matrix>\n";
@@ -1670,7 +1352,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 const tag = if (st == 0) cs.s0_tag else cs.s1_tag;
                 try y_v1.gt.resetSentinel();
                 try y_v2.gt.resetSentinel();
-                _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ cs.l * 2048, 1, 1 }, .{ 256, 1, 1 }, false);
+                try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ cs.l * 2048, 1, 1 }, .{ 256, 1, 1 });
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
@@ -1715,20 +1397,13 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
                 if (do_timing) {
                     const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, l: u32 };
-                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.DynConvSpec, x: qs.Tensor, d: qs.Tensor, b: qs.Tensor, r: ?qs.Tensor, y: qs.Tensor };
-                    const y_pairs = [_]harness.OutputPair{.{ .name = tag, .v1 = y_v1.gt, .v2 = y_v2.gt }};
-                    try runAbbaOrRetry8x(
-                        allocator, ctx, tracker, if (st == 0) 38 else 39, tag, cs.calls, bundle, &y_pairs,
+                    const V2C = struct { pso: qs.Pipeline, spec: dflash2.DynConvSpec, x: qs.Tensor, d: qs.Tensor, b: qs.Tensor, r: ?qs.Tensor, y: qs.Tensor };
+                    try runStandardGateRow(
+                        allocator, ctx, tracker, tag,
                         V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .l = cs.l },
-                        struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.l * 2048, 1, 1 }, .{ 256, 1, 1 }, t); } }.f,
-                        V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .x = x.t, .d = dyn.t, .b = base.t, .r = res_opt, .y = y_v2.t },
-                        struct { fn f(c: V2C, t: bool) !f64 {
-                            var cb = try c.ctx.beginCommandBuffer(t);
-                            var enc = try cb.beginCompute();
-                            try dflash2.encodeDynConvWithPso(&enc, c.pso, c.spec, c.x, c.d, c.b, c.r, c.y);
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        } }.f,
+                        struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ c.l * 2048, 1, 1 }, .{ 256, 1, 1 }); } }.f,
+                        V2C{ .pso = pso_v2, .spec = spec, .x = x.t, .d = dyn.t, .b = base.t, .r = res_opt, .y = y_v2.t },
+                        struct { fn f(c: V2C, enc: *qs.Encoder) anyerror!void { try dflash2.encodeDynConvWithPso(enc, c.pso, c.spec, c.x, c.d, c.b, c.r, c.y); } }.f,
                     );
                 }
             }
@@ -1736,8 +1411,6 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
         // Unserved adaptive draft widths L in {5, 6, 7} + multi-block (L=10, LB=5 generic & L=8, LB=4 fixed):
         // Exercises both generic and fixed-L `lb_len < l_len` MapCore bundles (0-ULP vs v1).
-        // When `do_timing == true`, prints informational v1 vs v2_generic timings (NOT booked in SpeedGateTracker)
-        // so M5 Ultra data decides whether fixed-L {5,6,7} specializations are warranted.
         const GenericCase = struct { l: u32, lb: u32, tag: []const u8 };
         const generic_cases = [_]GenericCase{
             .{ .l = 5, .lb = 5, .tag = "dyn_gen_l5" },
@@ -1780,7 +1453,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 const res_opt: ?qs.Tensor = if (st == 1) res.t else null;
                 try y_v1.gt.resetSentinel();
                 try y_v2.gt.resetSentinel();
-                _ = try dispatchV1Custom(ctx, &v1, &ins_mb, &outs, .{ gc.lb * 2048, gc.l / gc.lb, 1 }, .{ 256, 1, 1 }, false);
+                try dispatchV1Custom(ctx, &v1, &ins_mb, &outs, .{ gc.lb * 2048, gc.l / gc.lb, 1 }, .{ 256, 1, 1 });
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
@@ -1789,23 +1462,6 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     _ = try cb.commitAndWait();
                 }
                 try harness.verifyAllOutputsExact(&.{.{ .name = gc.tag, .v1 = y_v1.gt, .v2 = y_v2.gt }}, gc.tag);
-                if (do_timing and gc.l == gc.lb) {
-                    const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, l: u32 };
-                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.DynConvSpec, x: qs.Tensor, d: qs.Tensor, b: qs.Tensor, r: ?qs.Tensor, y: qs.Tensor };
-                    const t = try runAbbaPair(
-                        V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins_mb, .outs = &outs, .l = gc.l },
-                        struct { fn f(c: V1C, tm: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.l * 2048, 1, 1 }, .{ 256, 1, 1 }, tm); } }.f,
-                        V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .x = x.t, .d = dyn.t, .b = base.t, .r = res_opt, .y = y_v2.t },
-                        struct { fn f(c: V2C, tm: bool) !f64 {
-                            var cb = try c.ctx.beginCommandBuffer(tm);
-                            var enc = try cb.beginCompute();
-                            try dflash2.encodeDynConvWithPso(&enc, c.pso, c.spec, c.x, c.d, c.b, c.r, c.y);
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        } }.f,
-                    );
-                    std.debug.print("  [DYN-CONV-GENERIC-PROBE] {s} stage={d} | v1={d:.2}us v2_gen={d:.2}us ratio={d:.3}x (unbooked info)\n", .{ gc.tag, st, t.v1_us, t.v2_us, t.v1_us / t.v2_us });
-                }
             }
         }
     }
@@ -1882,7 +1538,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             defer v1.deinit(allocator);
 
             const spec: dflash2.KvNormRopeSpec = .{ .b_len = b_len, .eps = eps, .rope_theta = theta };
-            _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, b_len, 4 }, .{ 32, 1, 1 }, false);
+            try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, b_len, 4 }, .{ 32, 1, 1 });
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
@@ -1932,19 +1588,13 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
             if (do_timing) {
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, b: u32 };
-                const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.KvNormRopeSpec, kv: qs.Tensor, kn: qs.Tensor, pa: qs.Tensor, ko: qs.Tensor, vo: qs.Tensor };
-                try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, 24, kc.tag, kc.calls, dflash2.kv_norm_rope_bundle, &pairs,
+                const V2C = struct { pso: qs.Pipeline, spec: dflash2.KvNormRopeSpec, kv: qs.Tensor, kn: qs.Tensor, pa: qs.Tensor, ko: qs.Tensor, vo: qs.Tensor };
+                try runStandardGateRow(
+                    allocator, ctx, tracker, kc.tag,
                     V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .b = b_len },
-                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 32, c.b, 4 }, .{ 32, 1, 1 }, t); } }.f,
-                    V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .kv = kv.t, .kn = kn.t, .pa = pos_arr.t, .ko = ko_v2.t, .vo = vo_v2.t },
-                    struct { fn f(c: V2C, t: bool) !f64 {
-                        var cb = try c.ctx.beginCommandBuffer(t);
-                        var enc = try cb.beginCompute();
-                        try dflash2.encodeKvNormRopeWithPso(&enc, c.pso, c.spec, c.kv, c.kn, c.pa, c.ko, c.vo);
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    } }.f,
+                    struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ 32, c.b, 4 }, .{ 32, 1, 1 }); } }.f,
+                    V2C{ .pso = pso_v2, .spec = spec, .kv = kv.t, .kn = kn.t, .pa = pos_arr.t, .ko = ko_v2.t, .vo = vo_v2.t },
+                    struct { fn f(c: V2C, enc: *qs.Encoder) anyerror!void { try dflash2.encodeKvNormRopeWithPso(enc, c.pso, c.spec, c.kv, c.kn, c.pa, c.ko, c.vo); } }.f,
                 );
             }
         }
@@ -2013,7 +1663,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             defer v1.deinit(allocator);
 
             const spec: dflash2.QkvNormRopeSpec = .{ .q_len = q_len, .eps = eps, .rope_theta = theta };
-            _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, q_len, 20 }, .{ 32, 1, 1 }, false);
+            try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, q_len, 20 }, .{ 32, 1, 1 });
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
@@ -2064,19 +1714,13 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
             if (do_timing) {
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, q: u32 };
-                const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.QkvNormRopeSpec, qkv: qs.Tensor, qn: qs.Tensor, kn: qs.Tensor, pa: qs.Tensor, qo: qs.Tensor, ko: qs.Tensor, vo: qs.Tensor };
-                try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, 65, qc.tag, qc.calls, dflash2.qkv_norm_rope_bundle, &pairs,
+                const V2C = struct { pso: qs.Pipeline, spec: dflash2.QkvNormRopeSpec, qkv: qs.Tensor, qn: qs.Tensor, kn: qs.Tensor, pa: qs.Tensor, qo: qs.Tensor, ko: qs.Tensor, vo: qs.Tensor };
+                try runStandardGateRow(
+                    allocator, ctx, tracker, qc.tag,
                     V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .q = q_len },
-                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 32, c.q, 20 }, .{ 32, 1, 1 }, t); } }.f,
-                    V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .qkv = qkv.t, .qn = qn.t, .kn = kn.t, .pa = pos_arr.t, .qo = qo_v2.t, .ko = ko_v2.t, .vo = vo_v2.t },
-                    struct { fn f(c: V2C, t: bool) !f64 {
-                        var cb = try c.ctx.beginCommandBuffer(t);
-                        var enc = try cb.beginCompute();
-                        try dflash2.encodeQkvNormRopeWithPso(&enc, c.pso, c.spec, c.qkv, c.qn, c.kn, c.pa, c.qo, c.ko, c.vo);
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    } }.f,
+                    struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ 32, c.q, 20 }, .{ 32, 1, 1 }); } }.f,
+                    V2C{ .pso = pso_v2, .spec = spec, .qkv = qkv.t, .qn = qn.t, .kn = kn.t, .pa = pos_arr.t, .qo = qo_v2.t, .ko = ko_v2.t, .vo = vo_v2.t },
+                    struct { fn f(c: V2C, enc: *qs.Encoder) anyerror!void { try dflash2.encodeQkvNormRopeWithPso(enc, c.pso, c.spec, c.qkv, c.qn, c.kn, c.pa, c.qo, c.ko, c.vo); } }.f,
                 );
             }
         }
@@ -2110,7 +1754,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 .{ .name = "I", .value = .{ .int = 6144 } },
             }, &ins, &outs);
             defer v1.deinit(allocator);
-            _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ b_len * 6144, 1, 1 }, .{ 256, 1, 1 }, false);
+            try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ b_len * 6144, 1, 1 }, .{ 256, 1, 1 });
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
@@ -2155,20 +1799,13 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
             if (do_timing) {
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, b: u32 };
-                const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, b: u32, gu: qs.Tensor, act: qs.Tensor };
-                const a_pairs = [_]harness.OutputPair{.{ .name = sc.tag, .v1 = a_v1.gt, .v2 = a_v2.gt }};
-                try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, 66, sc.tag, sc.calls, dflash2.swiglu_bundle, &a_pairs,
+                const V2C = struct { pso: qs.Pipeline, b: u32, gu: qs.Tensor, act: qs.Tensor };
+                try runStandardGateRow(
+                    allocator, ctx, tracker, sc.tag,
                     V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .b = b_len },
-                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.b * 6144, 1, 1 }, .{ 256, 1, 1 }, t); } }.f,
-                    V2C{ .ctx = ctx, .pso = pso_v2, .b = b_len, .gu = gu.t, .act = a_v2.t },
-                    struct { fn f(c: V2C, t: bool) !f64 {
-                        var cb = try c.ctx.beginCommandBuffer(t);
-                        var enc = try cb.beginCompute();
-                        try dflash2.encodeSwigluWithPso(&enc, c.pso, c.b, c.gu, c.act);
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    } }.f,
+                    struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ c.b * 6144, 1, 1 }, .{ 256, 1, 1 }); } }.f,
+                    V2C{ .pso = pso_v2, .b = b_len, .gu = gu.t, .act = a_v2.t },
+                    struct { fn f(c: V2C, enc: *qs.Encoder) anyerror!void { try dflash2.encodeSwigluWithPso(enc, c.pso, c.b, c.gu, c.act); } }.f,
                 );
             }
         }
@@ -2243,7 +1880,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             defer v1_sp.deinit(allocator);
 
             const spec: dflash2.AttnPartSpec = .{ .q_len = q_len, .cap = cap, .splits = 1, .is_causal = true };
-            _ = try dispatchV1Custom(ctx, &v1_sp, &ins, &outs, .{ 256, 2, 1 }, .{ 256, 1, 1 }, false);
+            try dispatchV1Custom(ctx, &v1_sp, &ins, &outs, .{ 256, 2, 1 }, .{ 256, 1, 1 });
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
@@ -2316,20 +1953,13 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
             if (do_timing) {
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
-                const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.AttnPartSpec, q: qs.Tensor, kb: qs.Tensor, vb: qs.Tensor, kc: qs.Tensor, vc: qs.Tensor, m: qs.Tensor, o: qs.Tensor };
-                const sp_pairs = [_]harness.OutputPair{.{ .name = "L371_attn_sp", .v1 = out_v1.gt, .v2 = out_v2.gt }};
-                try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, 371, "L371_attn_sp_q8", 2, dflash2.attn_part_sp_bundle, &sp_pairs,
+                const V2C = struct { pso: qs.Pipeline, spec: dflash2.AttnPartSpec, q: qs.Tensor, kb: qs.Tensor, vb: qs.Tensor, kc: qs.Tensor, vc: qs.Tensor, m: qs.Tensor, o: qs.Tensor };
+                try runStandardGateRow(
+                    allocator, ctx, tracker, "L371_attn_sp_q8",
                     V1C{ .ctx = ctx, .v1 = &v1_sp, .ins = &ins, .outs = &outs },
-                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 256, 2, 1 }, .{ 256, 1, 1 }, t); } }.f,
-                    V2C{ .ctx = ctx, .pso = pso_sp, .spec = spec, .q = q.t, .kb = kb.t, .vb = vb.t, .kc = k_ctx.t, .vc = v_ctx.t, .m = meta.t, .o = out_v2.t },
-                    struct { fn f(c: V2C, t: bool) !f64 {
-                        var cb = try c.ctx.beginCommandBuffer(t);
-                        var enc = try cb.beginCompute();
-                        try dflash2.encodeAttnPartSpWithPso(&enc, c.pso, c.spec, c.q, c.kb, c.vb, c.kc, c.vc, c.m, c.o);
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    } }.f,
+                    struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ 256, 2, 1 }, .{ 256, 1, 1 }); } }.f,
+                    V2C{ .pso = pso_sp, .spec = spec, .q = q.t, .kb = kb.t, .vb = vb.t, .kc = k_ctx.t, .vc = v_ctx.t, .m = meta.t, .o = out_v2.t },
+                    struct { fn f(c: V2C, enc: *qs.Encoder) anyerror!void { try dflash2.encodeAttnPartSpWithPso(enc, c.pso, c.spec, c.q, c.kb, c.vb, c.kc, c.vc, c.m, c.o); } }.f,
                 );
             }
         }
@@ -2412,8 +2042,8 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
             const p_spec: dflash2.AttnPartSpec = .{ .q_len = ac.q, .cap = ac.cap, .splits = sk.splits, .is_causal = true };
             const m_spec: dflash2.AttnMergeSpec = .{ .splits = sk.splits, .rows = rows };
-            _ = try dispatchV1Custom(ctx, &v1_part, &p_ins, &p_outs, .{ sk.splits * 256, 2, 1 }, .{ 256, 1, 1 }, false);
-            _ = try dispatchV1Custom(ctx, &v1_merge, &m_ins, &m_outs, .{ 128, rows, 1 }, .{ 128, 1, 1 }, false);
+            try dispatchV1Custom(ctx, &v1_part, &p_ins, &p_outs, .{ sk.splits * 256, 2, 1 }, .{ 256, 1, 1 });
+            try dispatchV1Custom(ctx, &v1_merge, &m_ins, &m_outs, .{ 128, rows, 1 }, .{ 128, 1, 1 });
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
@@ -2508,35 +2138,22 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
             if (do_timing) {
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
-                const V2PC = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.AttnPartSpec, q: qs.Tensor, kb: qs.Tensor, vb: qs.Tensor, kc: qs.Tensor, vc: qs.Tensor, m: qs.Tensor, p: qs.Tensor, ml: qs.Tensor };
-                const V2MC = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.AttnMergeSpec, p: qs.Tensor, ml: qs.Tensor, o: qs.Tensor };
-                const m_pairs = [_]harness.OutputPair{.{ .name = ac.m_tag, .v1 = out_v1.gt, .v2 = out_v2.gt }};
-                try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, 64, ac.p_tag, ac.calls, dflash2.attn_part_bundle, &p_pairs,
+                const V2PC = struct { pso: qs.Pipeline, spec: dflash2.AttnPartSpec, q: qs.Tensor, kb: qs.Tensor, vb: qs.Tensor, kc: qs.Tensor, vc: qs.Tensor, m: qs.Tensor, p: qs.Tensor, ml: qs.Tensor };
+                const V2MC = struct { pso: qs.Pipeline, spec: dflash2.AttnMergeSpec, p: qs.Tensor, ml: qs.Tensor, o: qs.Tensor };
+                try runStandardGateRow(
+                    allocator, ctx, tracker, ac.p_tag,
                     V1C{ .ctx = ctx, .v1 = &v1_part, .ins = &p_ins, .outs = &p_outs, .g = .{ sk.splits * 256, 2, 1 }, .tg = .{ 256, 1, 1 } },
-                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                    V2PC{ .ctx = ctx, .pso = pso_part, .spec = p_spec, .q = q.t, .kb = kb.t, .vb = vb.t, .kc = k_ctx.t, .vc = v_ctx.t, .m = meta.t, .p = part_v2.t, .ml = ml_v2.t },
-                    struct { fn f(c: V2PC, t: bool) !f64 {
-                        var cb = try c.ctx.beginCommandBuffer(t);
-                        var enc = try cb.beginCompute();
-                        try dflash2.encodeAttnPartWithPso(&enc, c.pso, c.spec, c.q, c.kb, c.vb, c.kc, c.vc, c.m, c.p, c.ml);
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    } }.f,
+                    struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, c.g, c.tg); } }.f,
+                    V2PC{ .pso = pso_part, .spec = p_spec, .q = q.t, .kb = kb.t, .vb = vb.t, .kc = k_ctx.t, .vc = v_ctx.t, .m = meta.t, .p = part_v2.t, .ml = ml_v2.t },
+                    struct { fn f(c: V2PC, enc: *qs.Encoder) anyerror!void { try dflash2.encodeAttnPartWithPso(enc, c.pso, c.spec, c.q, c.kb, c.vb, c.kc, c.vc, c.m, c.p, c.ml); } }.f,
                 );
 
-                try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, 63, ac.m_tag, ac.calls, dflash2.attn_merge_bundle, &m_pairs,
+                try runStandardGateRow(
+                    allocator, ctx, tracker, ac.m_tag,
                     V1C{ .ctx = ctx, .v1 = &v1_merge, .ins = &m_ins, .outs = &m_outs, .g = .{ 128, rows, 1 }, .tg = .{ 128, 1, 1 } },
-                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                    V2MC{ .ctx = ctx, .pso = pso_merge, .spec = m_spec, .p = part_v2.t, .ml = ml_v2.t, .o = out_v2.t },
-                    struct { fn f(c: V2MC, t: bool) !f64 {
-                        var cb = try c.ctx.beginCommandBuffer(t);
-                        var enc = try cb.beginCompute();
-                        try dflash2.encodeAttnMergeWithPso(&enc, c.pso, c.spec, c.p, c.ml, c.o);
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    } }.f,
+                    struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, c.g, c.tg); } }.f,
+                    V2MC{ .pso = pso_merge, .spec = m_spec, .p = part_v2.t, .ml = ml_v2.t, .o = out_v2.t },
+                    struct { fn f(c: V2MC, enc: *qs.Encoder) anyerror!void { try dflash2.encodeAttnMergeWithPso(enc, c.pso, c.spec, c.p, c.ml, c.o); } }.f,
                 );
             }
         }
@@ -2615,7 +2232,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         const spec: dflash2.EdgesProbsSpec = .{ .r = ec.r, .k_sel = k_sel, .vocab_size = cb_vocab, .true_mass = tm };
                         try probs_v1.gt.resetSentinel();
                         try probs_v2.gt.resetSentinel();
-                        _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ k_sel * 32, ec.r, 1 }, .{ 32, 1, 1 }, false);
+                        try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ k_sel * 32, ec.r, 1 }, .{ 32, 1, 1 });
                         {
                             var cb = try ctx.beginCommandBuffer(false);
                             var enc = try cb.beginCompute();
@@ -2671,20 +2288,13 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
                         if (!tm and do_timing) {
                             const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, r: u32 };
-                            const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.EdgesProbsSpec, c: qs.Tensor, u: qs.Tensor, hp: qs.Tensor, pr: qs.Tensor, su: qs.Tensor, an: qs.Tensor, out: qs.Tensor };
-                            const pr_pairs = [_]harness.OutputPair{.{ .name = ec.tag, .v1 = probs_v1.gt, .v2 = probs_v2.gt }};
-                            try runAbbaOrRetry8x(
-                                allocator, ctx, tracker, 117, ec.tag, ec.calls, dflash2.edges_probs_bundle, &pr_pairs,
+                            const V2C = struct { pso: qs.Pipeline, spec: dflash2.EdgesProbsSpec, c: qs.Tensor, u: qs.Tensor, hp: qs.Tensor, pr: qs.Tensor, su: qs.Tensor, an: qs.Tensor, out: qs.Tensor };
+                            try runStandardGateRow(
+                                allocator, ctx, tracker, ec.tag,
                                 V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .r = ec.r },
-                                struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 16 * 32, c.r, 1 }, .{ 32, 1, 1 }, t); } }.f,
-                                V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .c = cands.t, .u = unary.t, .hp = hp.t, .pr = pred.t, .su = succ.t, .an = anchor.t, .out = probs_v2.t },
-                                struct { fn f(c: V2C, t: bool) !f64 {
-                                    var cb = try c.ctx.beginCommandBuffer(t);
-                                    var enc = try cb.beginCompute();
-                                    try dflash2.encodeEdgesProbsWithPso(&enc, c.pso, c.spec, c.c, c.u, c.hp, c.pr, c.su, c.an, c.out);
-                                    enc.end();
-                                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                                } }.f,
+                                struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ 16 * 32, c.r, 1 }, .{ 32, 1, 1 }); } }.f,
+                                V2C{ .pso = pso_v2, .spec = spec, .c = cands.t, .u = unary.t, .hp = hp.t, .pr = pred.t, .su = succ.t, .an = anchor.t, .out = probs_v2.t },
+                                struct { fn f(c: V2C, enc: *qs.Encoder) anyerror!void { try dflash2.encodeEdgesProbsWithPso(enc, c.pso, c.spec, c.c, c.u, c.hp, c.pr, c.su, c.an, c.out); } }.f,
                             );
                         }
                     }
@@ -2725,7 +2335,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 }, &ins, &outs);
                 defer v1.deinit(allocator);
                 const spec: dflash2.ScatterProbsSpec = .{ .rows = sc.rows, .k_sel = k_sel, .vocab_size = vocab_s };
-                _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ vocab_s, sc.rows, 1 }, .{ 256, 1, 1 }, false);
+                try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ vocab_s, sc.rows, 1 }, .{ 256, 1, 1 });
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
@@ -2770,20 +2380,13 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
                 if (do_timing) {
                     const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, rows: u32 };
-                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.ScatterProbsSpec, ids: qs.Tensor, pr: qs.Tensor, out: qs.Tensor };
-                    const sc_pairs = [_]harness.OutputPair{.{ .name = sc.tag, .v1 = sc_v1.gt, .v2 = sc_v2.gt }};
-                    try runAbbaOrRetry8x(
-                        allocator, ctx, tracker, 172, sc.tag, sc.calls, dflash2.scatter_probs_bundle, &sc_pairs,
+                    const V2C = struct { pso: qs.Pipeline, spec: dflash2.ScatterProbsSpec, ids: qs.Tensor, pr: qs.Tensor, out: qs.Tensor };
+                    try runStandardGateRow(
+                        allocator, ctx, tracker, sc.tag,
                         V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .rows = sc.rows },
-                        struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 248320, c.rows, 1 }, .{ 256, 1, 1 }, t); } }.f,
-                        V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .ids = sc_ids.t, .pr = sc_pr.t, .out = sc_v2.t },
-                        struct { fn f(c: V2C, t: bool) !f64 {
-                            var cb = try c.ctx.beginCommandBuffer(t);
-                            var enc = try cb.beginCompute();
-                            try dflash2.encodeScatterProbsWithPso(&enc, c.pso, c.spec, c.ids, c.pr, c.out);
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        } }.f,
+                        struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ 248320, c.rows, 1 }, .{ 256, 1, 1 }); } }.f,
+                        V2C{ .pso = pso_v2, .spec = spec, .ids = sc_ids.t, .pr = sc_pr.t, .out = sc_v2.t },
+                        struct { fn f(c: V2C, enc: *qs.Encoder) anyerror!void { try dflash2.encodeScatterProbsWithPso(enc, c.pso, c.spec, c.ids, c.pr, c.out); } }.f,
                     );
                 }
             }
@@ -2865,7 +2468,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 defer v1.deinit(allocator);
 
                 const spec: dflash2.SampledSelectSpec = .{ .batch = b, .eff = eff, .k_sel = k_sel, .top_k = cs.top_k, .vocab_size = cb_vocab, .true_mass = cs.tm };
-                _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 256, b, 1 }, .{ 256, 1, 1 }, false);
+                try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 256, b, 1 }, .{ 256, 1, 1 });
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
@@ -2926,19 +2529,13 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
                 if (do_timing and cs.calls > 0) {
                     const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, b: u32 };
-                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.SampledSelectSpec, ins: [9]qs.Tensor, outs: [3]qs.Tensor };
-                    try runAbbaOrRetry8x(
-                        allocator, ctx, tracker, 174, cs.tag, cs.calls, dflash2.sampled_select_bundle, &pairs,
+                    const V2C = struct { pso: qs.Pipeline, spec: dflash2.SampledSelectSpec, ins: [9]qs.Tensor, outs: [3]qs.Tensor };
+                    try runStandardGateRow(
+                        allocator, ctx, tracker, cs.tag,
                         V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .b = b },
-                        struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 256, c.b, 1 }, .{ 256, 1, 1 }, t); } }.f,
-                        V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .ins = ins, .outs = .{ pk_v2.t, op_v2.t, cq_v2.t } },
-                        struct { fn f(c: V2C, t: bool) !f64 {
-                            var cb = try c.ctx.beginCommandBuffer(t);
-                            var enc = try cb.beginCompute();
-                            try dflash2.encodeSampledSelectWithPso(&enc, c.pso, c.spec, c.ins[0], c.ins[1], c.ins[2], c.ins[3], c.ins[4], c.ins[5], c.ins[6], c.ins[7], c.ins[8], c.outs[0], c.outs[1], c.outs[2]);
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        } }.f,
+                        struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ 256, c.b, 1 }, .{ 256, 1, 1 }); } }.f,
+                        V2C{ .pso = pso_v2, .spec = spec, .ins = ins, .outs = .{ pk_v2.t, op_v2.t, cq_v2.t } },
+                        struct { fn f(c: V2C, enc: *qs.Encoder) anyerror!void { try dflash2.encodeSampledSelectWithPso(enc, c.pso, c.spec, c.ins[0], c.ins[1], c.ins[2], c.ins[3], c.ins[4], c.ins[5], c.ins[6], c.ins[7], c.ins[8], c.outs[0], c.outs[1], c.outs[2]); } }.f,
                     );
                 }
             }
@@ -2999,7 +2596,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 defer v1.deinit(allocator);
 
                 const spec: dflash2.SampledSelectSpec = .{ .batch = 1, .eff = 1, .k_sel = k_sel, .top_k = 0, .vocab_size = cb_vocab, .true_mass = false };
-                _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 256, 1, 1 }, .{ 256, 1, 1 }, false);
+                try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 256, 1, 1 }, .{ 256, 1, 1 });
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
@@ -3168,7 +2765,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     .n_chains = n_chains,
                     .cur_ctx_len = cur_ctx_len_raw,
                 };
-                _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, 1, 1 }, .{ 32, 1, 1 }, false);
+                try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, 1, 1 }, .{ 32, 1, 1 });
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
@@ -3225,21 +2822,13 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
                 if (do_timing) {
                     const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
-                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.OverlapVerdictSpec, ins: [2]qs.Tensor, outs: [7]qs.Tensor };
-                    const warm_target: f64 = if (oi == 0) MIN_WARMUP_US else 2_000.0;
-                    runAbbaOrRetry8xWithWarmup(
-                        allocator, ctx, tracker, oc.line, tag, oc.calls, dflash2.overlap_verdict_bundle, &pairs,
+                    const V2C = struct { pso: qs.Pipeline, spec: dflash2.OverlapVerdictSpec, ins: [2]qs.Tensor, outs: [7]qs.Tensor };
+                    runStandardGateRow(
+                        allocator, ctx, tracker, tag,
                         V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs },
-                        struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 32, 1, 1 }, .{ 32, 1, 1 }, t); } }.f,
-                        V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .ins = .{ want.t, tree.t }, .outs = .{ path2.t, info2.t, pos2.t, meta2.t, ids2.t, aid2.t, vidx2.t } },
-                        struct { fn f(c: V2C, t: bool) !f64 {
-                            var cb = try c.ctx.beginCommandBuffer(t);
-                            var enc = try cb.beginCompute();
-                            try dflash2.encodeOverlapVerdictWithPso(&enc, c.pso, c.spec, c.ins[0], c.ins[1], c.outs[0], c.outs[1], c.outs[2], c.outs[3], c.outs[4], c.outs[5], c.outs[6]);
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        } }.f,
-                        warm_target,
+                        struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ 32, 1, 1 }, .{ 32, 1, 1 }); } }.f,
+                        V2C{ .pso = pso_v2, .spec = spec, .ins = .{ want.t, tree.t }, .outs = .{ path2.t, info2.t, pos2.t, meta2.t, ids2.t, aid2.t, vidx2.t } },
+                        struct { fn f(c: V2C, enc: *qs.Encoder) anyerror!void { try dflash2.encodeOverlapVerdictWithPso(enc, c.pso, c.spec, c.ins[0], c.ins[1], c.outs[0], c.outs[1], c.outs[2], c.outs[3], c.outs[4], c.outs[5], c.outs[6]); } }.f,
                     ) catch |err| {
                         std.debug.print("[PR15-C] OVERLAP TIMING FAIL {s}: {s}\n", .{ tag, @errorName(err) });
                         if (ov_first_err == null) ov_first_err = err;
@@ -3367,7 +2956,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         .p0 = 1000, .head = 512, .cap = 2048, .kps = 48, .window = 2048,
                         .mask_token = 248319, .n_chains = ec_ov.n_chains, .cur_ctx_len = 128,
                     };
-                    _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, 1, 1 }, .{ 32, 1, 1 }, false);
+                    try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, 1, 1 }, .{ 32, 1, 1 });
                     {
                         var cb = try ctx.beginCommandBuffer(false);
                         var enc = try cb.beginCompute();
@@ -3412,7 +3001,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 // Family D: Q2-G64 LM-Head + HINT8 Top-32 Rerank (FULL VOCAB=248320, 55 Timed Rows)
 // =============================================================================
 
-fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, tracker: ?*harness.SpeedGateTracker) !void {
+fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, tracker: ?*harness.SpeedGate) !void {
     const q2 = nax_int8.q2_lm_head;
     const vocab: u32 = 248320; // Full served vocab in BOTH parity and timing!
     const k_dim: u32 = 2048;
@@ -3448,7 +3037,7 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
         const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.hint8_to_q2_bundle);
         const spec: q2.Hint8ToQ2Spec = .{ .n_rows = vocab, .k_dim = k_dim };
         const total_g: u32 = vocab * ng64;
-        _ = try dispatchV1Custom(ctx, &v1, &q2_ins, &q2_outs, .{ total_g, 1, 1 }, .{ 256, 1, 1 }, false);
+        try dispatchV1Custom(ctx, &v1, &q2_ins, &q2_outs, .{ total_g, 1, 1 }, .{ 256, 1, 1 });
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -3496,19 +3085,13 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
         if (do_timing) {
             const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: u32 };
-            const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Hint8ToQ2Spec, wq: qs.Tensor, ws: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor };
-            try runAbbaOrRetry8x(
-                allocator, ctx, tracker, 750, "L750_hint8_to_q2_g64", 2, q2.hint8_to_q2_bundle, &pairs,
+            const V2C = struct { pso: qs.Pipeline, spec: q2.Hint8ToQ2Spec, wq: qs.Tensor, ws: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor };
+            try runStandardGateRow(
+                allocator, ctx, tracker, "L750_hint8_to_q2_g64",
                 V1C{ .ctx = ctx, .v1 = &v1, .ins = &q2_ins, .outs = &q2_outs, .g = total_g },
-                struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.g, 1, 1 }, .{ 256, 1, 1 }, t); } }.f,
-                V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .wq = wq.t, .ws = ws.t, .wqq = wq_q2_v2.t, .wsq = ws_q2_v2.t, .wbq = wb_q2_v2.t },
-                struct { fn f(c: V2C, t: bool) !f64 {
-                    var cb = try c.ctx.beginCommandBuffer(t);
-                    var enc = try cb.beginCompute();
-                    try q2.encodeHint8ToQ2WithPso(&enc, c.pso, c.spec, c.wq, c.ws, c.wqq, c.wsq, c.wbq);
-                    enc.end();
-                    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                } }.f,
+                struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ c.g, 1, 1 }, .{ 256, 1, 1 }); } }.f,
+                V2C{ .pso = pso_v2, .spec = spec, .wq = wq.t, .ws = ws.t, .wqq = wq_q2_v2.t, .wsq = ws_q2_v2.t, .wbq = wb_q2_v2.t },
+                struct { fn f(c: V2C, enc: *qs.Encoder) anyerror!void { try q2.encodeHint8ToQ2WithPso(enc, c.pso, c.spec, c.wq, c.ws, c.wqq, c.wsq, c.wbq); } }.f,
             );
         }
     }
@@ -3608,7 +3191,7 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
             const p1_spec: q2.Q2Pass1Spec = .{ .m_rows = cs.m, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = cs.has_mask, .need_lse = cs.lse };
             const pso_p1 = if (cs.lse) pso_nax_lse1 else pso_nax_lse0;
-            _ = try dispatchV1Custom(ctx, &v1_p1, &p1_ins, if (cs.lse) &p1_outs_l1 else &p1_outs_l0, .{ ntgs * 128, 1, 1 }, .{ 128, 1, 1 }, false);
+            try dispatchV1Custom(ctx, &v1_p1, &p1_ins, if (cs.lse) &p1_outs_l1 else &p1_outs_l0, .{ ntgs * 128, 1, 1 }, .{ 128, 1, 1 });
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
@@ -3667,19 +3250,13 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
             if (do_timing and cs.p1_calls > 0) {
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
-                const V2P1 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
-                try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, cs.p1_line, cs.p1_tag, cs.p1_calls, if (cs.lse) q2.q2_nax_smallm_lse1_bundle else q2.q2_nax_smallm_lse0_bundle, if (cs.lse) &p1_pairs_l1 else p1_pairs_l0,
+                const V2P1 = struct { pso: qs.Pipeline, spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
+                try runStandardGateRow(
+                    allocator, ctx, tracker, cs.p1_tag,
                     V1C{ .ctx = ctx, .v1 = &v1_p1, .ins = &p1_ins, .outs = if (cs.lse) &p1_outs_l1 else &p1_outs_l0, .g = .{ ntgs * 128, 1, 1 }, .tg = .{ 128, 1, 1 } },
-                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                    V2P1{ .ctx = ctx, .pso = pso_p1, .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t, .om = if (cs.lse) om2.t else null, .os = if (cs.lse) os2.t else null },
-                    struct { fn f(c: V2P1, t: bool) !f64 {
-                        var cb = try c.ctx.beginCommandBuffer(t);
-                        var enc = try cb.beginCompute();
-                        try q2.encodeQ2NaxSmallMWithPso(&enc, c.pso, c.spec, c.xr, c.wqq, c.wsq, c.wbq, c.m, c.ov, c.oi, c.om, c.os);
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    } }.f,
+                    struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, c.g, c.tg); } }.f,
+                    V2P1{ .pso = pso_p1, .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t, .om = if (cs.lse) om2.t else null, .os = if (cs.lse) os2.t else null },
+                    struct { fn f(c: V2P1, enc: *qs.Encoder) anyerror!void { try q2.encodeQ2NaxSmallMWithPso(enc, c.pso, c.spec, c.xr, c.wqq, c.wsq, c.wbq, c.m, c.ov, c.oi, c.om, c.os); } }.f,
                 );
             }
 
@@ -3721,7 +3298,7 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
                 const p2_spec: q2.Q2RerankBlkSpec = .{ .m_rows = cs.m, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .num_tgs = ntgs, .topk = topk, .need_lse = cs.lse };
                 const pso_p2 = if (cs.lse) pso_rr_lse else pso_rr_k16;
-                _ = try dispatchV1Custom(ctx, &v1_p2, if (cs.lse) &p2_ins_l1 else &p2_ins_l0, if (cs.lse) &p2_outs_l1 else &p2_outs_l0, .{ 256, cs.m, 1 }, .{ 256, 1, 1 }, false);
+                try dispatchV1Custom(ctx, &v1_p2, if (cs.lse) &p2_ins_l1 else &p2_ins_l0, if (cs.lse) &p2_outs_l1 else &p2_outs_l0, .{ 256, cs.m, 1 }, .{ 256, 1, 1 });
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
@@ -3772,19 +3349,13 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
                 if (do_timing and cs.p2_calls > 0) {
                     const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
-                    const V2P2 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2RerankBlkSpec, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, tid: qs.Tensor, tlp: ?qs.Tensor };
-                    try runAbbaOrRetry8x(
-                        allocator, ctx, tracker, cs.p2_line, cs.p2_tag, cs.p2_calls, if (cs.lse) q2.q2_rerank_blk_lse_bundle else q2.q2_rerank_blk_nolse_k16_bundle, if (cs.lse) &p2_pairs_l1 else p2_pairs_l0,
+                    const V2P2 = struct { pso: qs.Pipeline, spec: q2.Q2RerankBlkSpec, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, tid: qs.Tensor, tlp: ?qs.Tensor };
+                    try runStandardGateRow(
+                        allocator, ctx, tracker, cs.p2_tag,
                         V1C{ .ctx = ctx, .v1 = &v1_p2, .ins = if (cs.lse) &p2_ins_l1 else &p2_ins_l0, .outs = if (cs.lse) &p2_outs_l1 else &p2_outs_l0, .g = .{ 256, cs.m, 1 }, .tg = .{ 256, 1, 1 } },
-                        struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                        V2P2{ .ctx = ctx, .pso = pso_p2, .spec = p2_spec, .xr = x_rot.t, .wq = wq.t, .ws = ws.t, .ov = ov2.t, .oi = oi2.t, .om = if (cs.lse) om2.t else null, .os = if (cs.lse) os2.t else null, .tid = tid2.t, .tlp = if (cs.lse) tlp2.t else null },
-                        struct { fn f(c: V2P2, t: bool) !f64 {
-                            var cb = try c.ctx.beginCommandBuffer(t);
-                            var enc = try cb.beginCompute();
-                            try q2.encodeQ2RerankBlkWithPso(&enc, c.pso, c.spec, c.xr, c.wq, c.ws, c.ov, c.oi, c.om, c.os, c.tid, c.tlp);
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        } }.f,
+                        struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, c.g, c.tg); } }.f,
+                        V2P2{ .pso = pso_p2, .spec = p2_spec, .xr = x_rot.t, .wq = wq.t, .ws = ws.t, .ov = ov2.t, .oi = oi2.t, .om = if (cs.lse) om2.t else null, .os = if (cs.lse) os2.t else null, .tid = tid2.t, .tlp = if (cs.lse) tlp2.t else null },
+                        struct { fn f(c: V2P2, enc: *qs.Encoder) anyerror!void { try q2.encodeQ2RerankBlkWithPso(enc, c.pso, c.spec, c.xr, c.wq, c.ws, c.ov, c.oi, c.om, c.os, c.tid, c.tlp); } }.f,
                     );
                 }
             }
@@ -3859,7 +3430,7 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             const bundle = try q2.q2GemvBundleFor(gc.bm, gc.lse);
             const pso_p1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
             const p1_spec: q2.Q2Pass1Spec = .{ .m_rows = gc.bm, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = gc.has_mask, .need_lse = gc.lse };
-            _ = try dispatchV1Custom(ctx, &v1_p1, &p1_ins, if (gc.lse) &p1_outs_l1 else &p1_outs_l0, .{ ntgs * 256, 1, 1 }, .{ 256, 1, 1 }, false);
+            try dispatchV1Custom(ctx, &v1_p1, &p1_ins, if (gc.lse) &p1_outs_l1 else &p1_outs_l0, .{ ntgs * 256, 1, 1 }, .{ 256, 1, 1 });
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
@@ -3924,19 +3495,13 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
             if (do_timing) {
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
-                const V2P1 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
-                try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, gc.p1_line, gc.p1_tag, gc.p1_calls, bundle, if (gc.lse) &p1_pairs_l1 else p1_pairs_l0,
+                const V2P1 = struct { pso: qs.Pipeline, spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
+                try runStandardGateRow(
+                    allocator, ctx, tracker, gc.p1_tag,
                     V1C{ .ctx = ctx, .v1 = &v1_p1, .ins = &p1_ins, .outs = if (gc.lse) &p1_outs_l1 else &p1_outs_l0, .g = .{ ntgs * 256, 1, 1 }, .tg = .{ 256, 1, 1 } },
-                    struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                    V2P1{ .ctx = ctx, .pso = pso_p1, .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t, .om = if (gc.lse) om2.t else null, .os = if (gc.lse) os2.t else null },
-                    struct { fn f(c: V2P1, t: bool) !f64 {
-                        var cb = try c.ctx.beginCommandBuffer(t);
-                        var enc = try cb.beginCompute();
-                        try q2.encodeQ2GemvTop32WithPso(&enc, c.pso, c.spec, c.xr, c.wqq, c.wsq, c.wbq, c.m, c.ov, c.oi, c.om, c.os);
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    } }.f,
+                    struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, c.g, c.tg); } }.f,
+                    V2P1{ .pso = pso_p1, .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t, .om = if (gc.lse) om2.t else null, .os = if (gc.lse) os2.t else null },
+                    struct { fn f(c: V2P1, enc: *qs.Encoder) anyerror!void { try q2.encodeQ2GemvTop32WithPso(enc, c.pso, c.spec, c.xr, c.wqq, c.wsq, c.wbq, c.m, c.ov, c.oi, c.om, c.os); } }.f,
                 );
             }
 
@@ -3978,7 +3543,7 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
                 const p2_spec: q2.Q2RerankBlkSpec = .{ .m_rows = gc.bm, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .num_tgs = ntgs, .topk = topk, .need_lse = gc.lse };
                 const pso_p2 = if (gc.lse) pso_rr_lse else pso_rr_k16;
-                _ = try dispatchV1Custom(ctx, &v1_p2, if (gc.lse) &p2_ins_l1 else &p2_ins_l0, if (gc.lse) &p2_outs_l1 else &p2_outs_l0, .{ 256, gc.bm, 1 }, .{ 256, 1, 1 }, false);
+                try dispatchV1Custom(ctx, &v1_p2, if (gc.lse) &p2_ins_l1 else &p2_ins_l0, if (gc.lse) &p2_outs_l1 else &p2_outs_l0, .{ 256, gc.bm, 1 }, .{ 256, 1, 1 });
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
@@ -3995,19 +3560,13 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
                 if (do_timing) {
                     const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
-                    const V2P2 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2RerankBlkSpec, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, tid: qs.Tensor, tlp: ?qs.Tensor };
-                    try runAbbaOrRetry8x(
-                        allocator, ctx, tracker, gc.p2_line, gc.p2_tag, gc.p2_calls, if (gc.lse) q2.q2_rerank_blk_lse_bundle else q2.q2_rerank_blk_nolse_k16_bundle, if (gc.lse) &p2_pairs_l1 else p2_pairs_l0,
+                    const V2P2 = struct { pso: qs.Pipeline, spec: q2.Q2RerankBlkSpec, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, tid: qs.Tensor, tlp: ?qs.Tensor };
+                    try runStandardGateRow(
+                        allocator, ctx, tracker, gc.p2_tag,
                         V1C{ .ctx = ctx, .v1 = &v1_p2, .ins = if (gc.lse) &p2_ins_l1 else &p2_ins_l0, .outs = if (gc.lse) &p2_outs_l1 else &p2_outs_l0, .g = .{ 256, gc.bm, 1 }, .tg = .{ 256, 1, 1 } },
-                        struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
-                        V2P2{ .ctx = ctx, .pso = pso_p2, .spec = p2_spec, .xr = x_rot.t, .wq = wq.t, .ws = ws.t, .ov = ov2.t, .oi = oi2.t, .om = if (gc.lse) om2.t else null, .os = if (gc.lse) os2.t else null, .tid = tid2.t, .tlp = if (gc.lse) tlp2.t else null },
-                        struct { fn f(c: V2P2, t: bool) !f64 {
-                            var cb = try c.ctx.beginCommandBuffer(t);
-                            var enc = try cb.beginCompute();
-                            try q2.encodeQ2RerankBlkWithPso(&enc, c.pso, c.spec, c.xr, c.wq, c.ws, c.ov, c.oi, c.om, c.os, c.tid, c.tlp);
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        } }.f,
+                        struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, c.g, c.tg); } }.f,
+                        V2P2{ .pso = pso_p2, .spec = p2_spec, .xr = x_rot.t, .wq = wq.t, .ws = ws.t, .ov = ov2.t, .oi = oi2.t, .om = if (gc.lse) om2.t else null, .os = if (gc.lse) os2.t else null, .tid = tid2.t, .tlp = if (gc.lse) tlp2.t else null },
+                        struct { fn f(c: V2P2, enc: *qs.Encoder) anyerror!void { try q2.encodeQ2RerankBlkWithPso(enc, c.pso, c.spec, c.xr, c.wq, c.ws, c.ov, c.oi, c.om, c.os, c.tid, c.tlp); } }.f,
                     );
                 }
             }
@@ -4022,6 +3581,9 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
 fn runAll(do_timing: bool) !void {
     try verifyServedPluginDigests();
+    if (do_timing) try harness.initSpeedGate();
+    var speed_done = !do_timing;
+    defer if (!speed_done) harness.unwindSpeedGate();
 
     const allocator = std.heap.c_allocator;
     var ctx = try qs.Context.init(allocator);
@@ -4030,8 +3592,8 @@ fn runAll(do_timing: bool) !void {
     const h4l_hdr = try extractH4lFastHeader(allocator);
     defer allocator.free(h4l_hdr);
 
-    var tracker: harness.SpeedGateTracker = .{};
-    const tr_opt: ?*harness.SpeedGateTracker = if (do_timing) &tracker else null;
+    var tracker: harness.SpeedGate = .{};
+    const tr_opt: ?*harness.SpeedGate = if (do_timing) &tracker else null;
 
     // Run every family before failing so a single gate run always reports all four families' results.
     var first_err: ?anyerror = null;
@@ -4056,23 +3618,32 @@ fn runAll(do_timing: bool) !void {
         tracker.finish(EXPECTED_TIMED_ROWS, "pr15_dflash2_verify") catch |err| {
             if (first_err == null) first_err = err;
         };
+        harness.doneSpeedGate() catch |err| {
+            if (first_err == null) first_err = err;
+        };
+        speed_done = true;
     }
     if (first_err) |err| return err;
 }
 
 fn runFamilyCOnly(do_timing: bool) !void {
     try verifyServedPluginDigests();
+    if (do_timing) try harness.initSpeedGate();
+    var speed_done = !do_timing;
+    defer if (!speed_done) harness.unwindSpeedGate();
 
     const allocator = std.heap.c_allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    var tracker: harness.SpeedGateTracker = .{};
-    const tr_opt: ?*harness.SpeedGateTracker = if (do_timing) &tracker else null;
+    var tracker: harness.SpeedGate = .{};
+    const tr_opt: ?*harness.SpeedGate = if (do_timing) &tracker else null;
 
     try runFamilyC(allocator, &ctx, do_timing, tr_opt);
     if (do_timing) {
         try tracker.finish(FAMILY_C_EXPECTED_TIMED_ROWS, "dflash2_kgdag");
+        try harness.doneSpeedGate();
+        speed_done = true;
     }
 }
 
