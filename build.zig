@@ -1610,6 +1610,29 @@ pub fn build(b: *std.Build) void {
     run_qsa_decode_tree_parity.has_side_effects = true;
     gpu_qsa_decode_tree_parity_step.dependOn(&run_qsa_decode_tree_parity.step);
 
+    // 16-Way Split Radix QSA Select 0-ULP Parity, Auto-Routing & Live Shader Mutant Gate
+    const qsa_split_select_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_split_select_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const qsa_split_select_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-split-select-parity",
+        .root_module = qsa_split_select_mod,
+        .filters = &.{"gpu-qsa-split-select-parity:"},
+    });
+    const gpu_qsa_split_select_compile_step = b.step("gpu-qsa-split-select-compile", "Compile 16-way split QSA select parity gate without touching GPU");
+    gpu_qsa_split_select_compile_step.dependOn(&b.addInstallArtifact(qsa_split_select_parity_test, .{}).step);
+
+    const gpu_qsa_split_select_parity_step = b.step("gpu-qsa-split-select-parity", "Run 16-way split QSA select 0-ULP parity vs packed + auto-routing + 3 live shader mutants");
+    const run_qsa_split_select_parity = b.addRunArtifact(qsa_split_select_parity_test);
+    run_qsa_split_select_parity.has_side_effects = true;
+    gpu_qsa_split_select_parity_step.dependOn(&run_qsa_split_select_parity.step);
+
     // oQ4e Decode GDN + Full Attention + LM Head KGDAG Reference Parity & Speed Gate
     const oq4e_gdn_attn_lm_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_oq4e_gdn_attn_lm_gate.zig"),

@@ -693,6 +693,67 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_qsa_select_packed_dir.metal",
         .file_mut = "air_qsa_select_packed_mut.metal",
     },
+    // Proof 11b: QSA 16-Way Split Select Local (`QsaSelectSplitLocalCore`, 0 stack allocas).
+    .{
+        .name = "qsa_select_split_local_f32_g16_t512_k512_d8",
+        .filename = "qsa_select_split_local_f32_g16_t512_k512_d8_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_select_split_local_f32_g16_t512_k512_d8(",
+        .gen_fn = "qs_fus__qsa_select_split_local_f32_g16_t512_k512_d8",
+        .dir_fn = "qs_direct__qsa_select_split_local_f32_g16_t512_k512_d8",
+        .direct_tail =
+        \\struct QsDirectQsaSelectSplitLocalBinding {
+        \\    typedef ::qs_hooks::QsaSelectSplitLocalF32G16T512K512D8Loader in_t;
+        \\    typedef ::qs_hooks::QsaSelectSplitLocalStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_select_split_local_f32_g16_t512_k512_d8(
+        \\    QS_BUF_IN(float, qs__op_scores, 0),
+        \\    QS_BUF_OUT(qs_i32, qs__op_local_ids, 1),
+        \\    QS_PARAM(::qs_gen__qsa_select_split_local_f32_g16_t512_k512_d8__metal::Params, qs__params, 2)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::QsaSelectSplitLocalCore::template smem_bytes<QsDirectQsaSelectSplitLocalBinding>()];
+        \\    ::qs_gen__qsa_select_split_local_f32_g16_t512_k512_d8__metal::Bindings qs__b = { qs__op_scores, qs__op_local_ids };
+        \\    ::qs_cores::QsaSelectSplitLocalCore::template run<QsDirectQsaSelectSplitLocalBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "Store::write_id(outp, pos, int(base_t + k));",
+        .mut_replacement = "Store::write_id(outp, pos, int(base_t + k) + 1);",
+        .file_gen = "air_qsa_select_split_local_gen.metal",
+        .file_dir = "air_qsa_select_split_local_dir.metal",
+        .file_mut = "air_qsa_select_split_local_mut.metal",
+    },
+    // Proof 11c: QSA 16-Way Split Select Merge (`QsaSelectSplitMergeCore`, 0 stack allocas).
+    .{
+        .name = "qsa_select_split_merge_f32_g16_t1024_k512_d8",
+        .filename = "qsa_select_split_merge_f32_g16_t1024_k512_d8_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_select_split_merge_f32_g16_t1024_k512_d8(",
+        .gen_fn = "qs_fus__qsa_select_split_merge_f32_g16_t1024_k512_d8",
+        .dir_fn = "qs_direct__qsa_select_split_merge_f32_g16_t1024_k512_d8",
+        .direct_tail =
+        \\struct QsDirectQsaSelectSplitMergeBinding {
+        \\    typedef ::qs_hooks::QsaSelectSplitMergeF32G16T1024K512D8Loader in_t;
+        \\    typedef ::qs_hooks::QsaSelectSplitMergeStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_select_split_merge_f32_g16_t1024_k512_d8(
+        \\    QS_BUF_IN(float, qs__op_scores, 0),
+        \\    QS_BUF_IN(qs_i32, qs__op_local_ids, 1),
+        \\    QS_BUF_OUT(qs_i32, qs__op_ids, 2),
+        \\    QS_PARAM(::qs_gen__qsa_select_split_merge_f32_g16_t1024_k512_d8__metal::Params, qs__params, 3)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::QsaSelectSplitMergeCore::template smem_bytes<QsDirectQsaSelectSplitMergeBinding>()];
+        \\    ::qs_gen__qsa_select_split_merge_f32_g16_t1024_k512_d8__metal::Bindings qs__b = { qs__op_scores, qs__op_local_ids, qs__op_ids };
+        \\    ::qs_cores::QsaSelectSplitMergeCore::template run<QsDirectQsaSelectSplitMergeBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "Store::write_id(outp, pos, bid);",
+        .mut_replacement = "Store::write_id(outp, pos, bid + 1);",
+        .file_gen = "air_qsa_select_split_merge_gen.metal",
+        .file_dir = "air_qsa_select_split_merge_dir.metal",
+        .file_mut = "air_qsa_select_split_merge_mut.metal",
+    },
     // Proof 12: QSA Paired NAX INT8 Prefill (`QsaPrefillNaxI8PairedCore`, `K21_MODE=11`, `src/mpp.metal`).
     .{
         .name = "qsa_prefill_nax_i8_paired_m11_bf16",
