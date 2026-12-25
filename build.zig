@@ -815,7 +815,7 @@ pub fn build(b: *std.Build) void {
     gpu_hint8_convert_compile_step.dependOn(&install_hint8_convert_parity.step);
     gpu_hint8_convert_compile_step.dependOn(&hint8_convert_abba_test.step);
 
-    const gpu_hint8_convert_parity_step = b.step("gpu-hint8-convert-parity", "Run retrofit HINT8 converter GPU 0-ULP parity + oracle + 6 GPU mutants (no timing)");
+    const gpu_hint8_convert_parity_step = b.step("gpu-hint8-convert-parity", "Run retrofit HINT8 converter GPU 0-ULP parity + oracle + 9 GPU mutants (no timing)");
     const run_hint8_convert_parity = b.addRunArtifact(hint8_convert_parity_test);
     run_hint8_convert_parity.has_side_effects = true;
     gpu_hint8_convert_parity_step.dependOn(&run_hint8_convert_parity.step);
