@@ -34,6 +34,7 @@ pub const Error = error{
 pub const DynConvParams = graphs.DynConvGenericParams;
 pub const DynConvFixedParams = graphs.DynConvFixedParams;
 pub const KvNormRopeParams = graphs.KvNormRopeHostParams;
+pub const KvNormRopeRingParams = graphs.KvNormRopeRingHostParams;
 pub const QkvNormRopeParams = graphs.QkvNormRopeHostParams;
 pub const SwigluParams = graphs.SwigluHostParams;
 pub const AttnPartParams = graphs.AttnPartHostParams;
@@ -58,6 +59,7 @@ fn assertParamsAbiMatches(comptime T: type, comptime root: fusion.tree.Root) voi
 
 comptime {
     assertParamsAbiMatches(KvNormRopeParams, graphs.graph_dflash2_kv_norm_rope_bf16.single);
+    assertParamsAbiMatches(KvNormRopeRingParams, graphs.graph_dflash2_kv_norm_rope_ring_bf16.single);
     assertParamsAbiMatches(AttnPartParams, graphs.graph_dflash2_attn_part_bf16.single);
     assertParamsAbiMatches(AttnPartParams, graphs.graph_dflash2_attn_part_sp_bf16.single);
     assertParamsAbiMatches(EdgesProbsParams, graphs.graph_dflash2_edges_probs_bf16.single);
@@ -163,6 +165,11 @@ pub const kv_norm_rope_bundle: qs.KernelBundle = .{
     .fn_name_z = gen.dflash2_kv_norm_rope_bf16_metal_fn,
     .msl_source = gen.dflash2_kv_norm_rope_bf16_metal_msl,
     .math_mode = gen.dflash2_kv_norm_rope_bf16_metal_math_mode,
+};
+pub const kv_norm_rope_ring_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.dflash2_kv_norm_rope_ring_bf16_metal_fn,
+    .msl_source = gen.dflash2_kv_norm_rope_ring_bf16_metal_msl,
+    .math_mode = gen.dflash2_kv_norm_rope_ring_bf16_metal_math_mode,
 };
 pub const qkv_norm_rope_bundle: qs.KernelBundle = .{
     .fn_name_z = gen.dflash2_qkv_norm_rope_bf16_metal_fn,
@@ -490,6 +497,86 @@ pub fn encodeKvNormRopeWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: KvNormR
     try enc.setTensor(k_out, comptime bufSlot(root, "k_out"));
     try enc.setTensor(v_out, comptime bufSlot(root, "v_out"));
     try enc.setValue(KvNormRopeParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), .{ 1, spec.b_len, 2 * graphs.SUPPORTED_HKV }, .{ 32, 1, 1 });
+}
+
+// ── 2b. KV Norm+RoPE Circular Ring Store (writes directly into k_ring/v_ring [HKV, ring_cap, 128]) ──
+
+pub const KvNormRopeRingSpec = struct {
+    b_len: u32,
+    write_start: u32,
+    ring_cap: u32,
+    eps: f32,
+    rope_theta: f32,
+};
+const KvNormRopeRingArg = enum { kv, k_norm, pos_arr, k_ring, v_ring };
+const KV_NORM_ROPE_RING_CONTRACT = makeDummyContract(KvNormRopeRingArg, gen.dflash2_kv_norm_rope_ring_bf16_metal_fn, .init(.{
+    .kv = roArg(.bfloat16), .k_norm = roArg(.bfloat16), .pos_arr = roArg(.int32), .k_ring = woArg(.bfloat16), .v_ring = woArg(.bfloat16),
+}));
+
+comptime {
+    const ring_root = graphs.graph_dflash2_kv_norm_rope_ring_bf16.single;
+    if (bufSlot(ring_root, "kv") != 0 or
+        bufSlot(ring_root, "k_norm") != 1 or
+        bufSlot(ring_root, "pos_arr") != 2 or
+        bufSlot(ring_root, "k_ring") != 3 or
+        bufSlot(ring_root, "v_ring") != 4 or
+        paramsSlot(ring_root) != 5)
+    {
+        @compileError("unexpected ABI slots for dflash2_kv_norm_rope_ring_bf16");
+    }
+}
+
+pub fn validateKvNormRopeRing(spec: KvNormRopeRingSpec, kv: Tensor, k_norm: Tensor, pos_arr: Tensor, k_ring: Tensor, v_ring: Tensor) Error!void {
+    const max_i32: u32 = @intCast(std.math.maxInt(i32));
+    if (spec.b_len == 0 or spec.ring_cap == 0 or spec.ring_cap > max_i32 or
+        spec.b_len > spec.ring_cap or spec.write_start >= spec.ring_cap or
+        !std.math.isFinite(spec.eps) or spec.eps < 0.0 or
+        !std.math.isFinite(spec.rope_theta) or spec.rope_theta <= 0.0)
+    {
+        return error.InvalidShape;
+    }
+    const b: usize = spec.b_len;
+    const cap: usize = spec.ring_cap;
+    const hkv: usize = graphs.SUPPORTED_HKV;
+    const d: usize = graphs.SUPPORTED_HEAD_DIM;
+    const kv_bytes = std.math.mul(usize, b, 2 * hkv * d * 2) catch return error.InvalidShape;
+    const ring_bytes = std.math.mul(usize, cap, hkv * d * 2) catch return error.InvalidShape;
+    try checkBuf(kv, .bfloat16, kv_bytes, 2);
+    try checkBuf(k_norm, .bfloat16, d * 2, 2);
+    try checkBuf(pos_arr, .int32, 2 * 4, 4);
+    try checkBuf(k_ring, .bfloat16, ring_bytes, 2);
+    try checkBuf(v_ring, .bfloat16, ring_bytes, 2);
+    try checkNoAlias(k_ring, ring_bytes, &.{ kv, k_norm, pos_arr, v_ring });
+    try checkNoAlias(v_ring, ring_bytes, &.{ kv, k_norm, pos_arr, k_ring });
+}
+
+pub fn encodeKvNormRopeRingWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: KvNormRopeRingSpec, kv: Tensor, k_norm: Tensor, pos_arr: Tensor, k_ring: Tensor, v_ring: Tensor) Error!void {
+    try validateKvNormRopeRing(spec, kv, k_norm, pos_arr, k_ring, v_ring);
+    try checkPso(pso, kv_norm_rope_ring_bundle, 32);
+    const facts: op_contract.Facts(KvNormRopeRingArg) = .init(.{
+        .kv = kv.facts(),
+        .k_norm = k_norm.facts(),
+        .pos_arr = pos_arr.facts(),
+        .k_ring = k_ring.facts(),
+        .v_ring = v_ring.facts(),
+    });
+    const v = try op_contract.validate(&KV_NORM_ROPE_RING_CONTRACT, .metal, &facts, {});
+    const log_theta: f32 = @floatCast(@log(@as(f64, spec.rope_theta)));
+    const p: KvNormRopeRingParams = .{
+        .eps_bits = @bitCast(spec.eps),
+        .log_theta_bits = @bitCast(log_theta),
+        .write_start = spec.write_start,
+        .ring_cap = spec.ring_cap,
+    };
+    const root = graphs.graph_dflash2_kv_norm_rope_ring_bf16.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(kv, comptime bufSlot(root, "kv"));
+    try enc.setTensorReadOnly(k_norm, comptime bufSlot(root, "k_norm"));
+    try enc.setTensorReadOnly(pos_arr, comptime bufSlot(root, "pos_arr"));
+    try enc.setTensor(k_ring, comptime bufSlot(root, "k_ring"));
+    try enc.setTensor(v_ring, comptime bufSlot(root, "v_ring"));
+    try enc.setValue(KvNormRopeRingParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), .{ 1, spec.b_len, 2 * graphs.SUPPORTED_HKV }, .{ 32, 1, 1 });
 }
 
@@ -1124,4 +1211,26 @@ test "dflash2: fail-closed domain, alignment, and alias checks" {
     // Aliasing checks
     try std.testing.expectError(error.AliasedOutput, validateOverlapVerdict(ov_ok, ov_want, ov_tree, ov_want, ov_info, ov_pos, ov_meta, ov_ids, ov_aid, ov_vidx));
     try std.testing.expectError(error.AliasedOutput, validateOverlapVerdict(ov_ok, ov_want, ov_tree, ov_path, ov_info, ov_aid, ov_meta, ov_ids, ov_aid, ov_vidx));
+
+    // KV Norm+RoPE circular ring store validation (non-wrap, wrap, full-ring, and fail-closed refusals)
+    const rk_kv = dummyTensor(50, 0, 8 * 512, .bfloat16);
+    const rk_kn = dummyTensor(51, 0, 128, .bfloat16);
+    const rk_pos = dummyTensor(52, 0, 2, .int32);
+    const rk_kr = dummyTensor(53, 0, 2 * 64 * 128, .bfloat16);
+    const rk_vr = dummyTensor(54, 0, 2 * 64 * 128, .bfloat16);
+    try validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000_000.0 }, rk_kv, rk_kn, rk_pos, rk_kr, rk_vr);
+    try validateKvNormRopeRing(.{ .b_len = 8, .write_start = 60, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000_000.0 }, rk_kv, rk_kn, rk_pos, rk_kr, rk_vr);
+    try validateKvNormRopeRing(.{ .b_len = 64, .write_start = 63, .ring_cap = 64, .eps = 0.0, .rope_theta = 10_000.0 }, dummyTensor(55, 0, 64 * 512, .bfloat16), rk_kn, rk_pos, rk_kr, rk_vr);
+    try std.testing.expectError(error.InvalidShape, validateKvNormRopeRing(.{ .b_len = 0, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, rk_pos, rk_kr, rk_vr));
+    try std.testing.expectError(error.InvalidShape, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 0, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, rk_pos, rk_kr, rk_vr));
+    try std.testing.expectError(error.InvalidShape, validateKvNormRopeRing(.{ .b_len = 65, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, dummyTensor(55, 0, 65 * 512, .bfloat16), rk_kn, rk_pos, rk_kr, rk_vr));
+    try std.testing.expectError(error.InvalidShape, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 64, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, rk_pos, rk_kr, rk_vr));
+    try std.testing.expectError(error.InvalidShape, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = -1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, rk_pos, rk_kr, rk_vr));
+    try std.testing.expectError(error.InvalidShape, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = std.math.nan(f32), .rope_theta = 10_000.0 }, rk_kv, rk_kn, rk_pos, rk_kr, rk_vr));
+    try std.testing.expectError(error.InvalidShape, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 0.0 }, rk_kv, rk_kn, rk_pos, rk_kr, rk_vr));
+    try std.testing.expectError(error.BufferTooSmall, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, rk_pos, dummyTensor(53, 0, 2 * 63 * 128, .bfloat16), rk_vr));
+    try std.testing.expectError(error.UnsupportedDtype, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, rk_pos, dummyTensor(53, 0, 2 * 64 * 128, .float32), rk_vr));
+    try std.testing.expectError(error.UnalignedBuffer, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, dummyTensor(52, 2, 2, .int32), rk_kr, rk_vr));
+    try std.testing.expectError(error.AliasedOutput, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, rk_pos, rk_kr, rk_kr));
+    try std.testing.expectError(error.AliasedOutput, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, rk_pos, rk_kv, rk_vr));
 }

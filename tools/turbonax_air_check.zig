@@ -2162,6 +2162,106 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_pf_red_dir.metal",
         .file_mut = "air_moe_pf_red_mut.metal",
     },
+    // Proof 44: Dense Prefill Attention Q/K/V Prep BF16 Store (`QsaAttnPrefillQkvPrepQuantCore` + `AttnQkvPrepBf16Store`).
+    .{
+        .name = "qsa_attn_prefill_qkv_prep_bf16",
+        .filename = "qsa_attn_prefill_qkv_prep_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_attn_prefill_qkv_prep_bf16(",
+        .gen_fn = "qs_fus__qsa_attn_prefill_qkv_prep_bf16",
+        .dir_fn = "qs_direct__qsa_attn_prefill_qkv_prep_bf16",
+        .direct_tail =
+        \\struct QsDirectAttnQkvPrepBf16Binding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::AttnQkvStridedLoader, ::qs_hooks::AttnRmsNormRope64Hook> in_t;
+        \\    typedef ::qs_hooks::AttnQkvPrepBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_attn_prefill_qkv_prep_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_proj, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_proj, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_v_proj, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_norm, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_norm, 4),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_oq, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_ok, 6),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_ov, 7),
+        \\    QS_PARAM(::qs_gen__qsa_attn_prefill_qkv_prep_bf16__metal::Params, qs__params, 8)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__qsa_attn_prefill_qkv_prep_bf16__metal::Bindings qs__b = { qs__op_q_proj, qs__op_k_proj, qs__op_v_proj, qs__op_q_norm, qs__op_k_norm, qs__op_oq, qs__op_ok, qs__op_ov };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, 512u) __attribute__((aligned(16)));
+        \\    ::qs_cores::QsaAttnPrefillQkvPrepQuantCore::template run<QsDirectAttnQkvPrepBf16Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "*(device uint4*)(q_bf_dst + base) = q8_bf;",
+        .mut_replacement = "*(device uint4*)(q_bf_dst + base) = q8_bf + uint4(1u);",
+        .file_gen = "air_attn_qkv_prep_bf16_gen.metal",
+        .file_dir = "air_attn_qkv_prep_bf16_dir.metal",
+        .file_mut = "air_attn_qkv_prep_bf16_mut.metal",
+    },
+    // Proof 45: DFlash2 KV Norm+RoPE Contiguous Store (`Dflash2KvNormRopeCore` + `Dflash2KvNormRopeStore`).
+    .{
+        .name = "dflash2_kv_norm_rope_bf16",
+        .filename = "dflash2_kv_norm_rope_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__dflash2_kv_norm_rope_bf16(",
+        .gen_fn = "qs_fus__dflash2_kv_norm_rope_bf16",
+        .dir_fn = "qs_direct__dflash2_kv_norm_rope_bf16",
+        .direct_tail =
+        \\struct QsDirectDflash2KvNormRopeBinding {
+        \\    typedef ::qs_hooks::Dflash2KvNormRopeLoader in_t;
+        \\    typedef ::qs_hooks::Dflash2KvNormRopeStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__dflash2_kv_norm_rope_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_kv, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_norm, 1),
+        \\    QS_BUF_IN(qs_i32, qs__op_pos_arr, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_k_out, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_v_out, 4),
+        \\    QS_PARAM(::qs_gen__dflash2_kv_norm_rope_bf16__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__dflash2_kv_norm_rope_bf16__metal::Bindings qs__b = { qs__op_kv, qs__op_k_norm, qs__op_pos_arr, qs__op_k_out, qs__op_v_out };
+        \\    ::qs_cores::Dflash2KvNormRopeCore::template run<QsDirectDflash2KvNormRopeBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "dst[i] = bfloat(a * ca - bv * sa);",
+        .mut_replacement = "dst[i] = bfloat(a * ca - bv * sa + 1.0f);",
+        .file_gen = "air_df2_kv_norm_rope_gen.metal",
+        .file_dir = "air_df2_kv_norm_rope_dir.metal",
+        .file_mut = "air_df2_kv_norm_rope_mut.metal",
+    },
+    // Proof 46: DFlash2 KV Norm+RoPE Circular Ring Store (`Dflash2KvNormRopeCore` + `Dflash2KvNormRopeRingStore`).
+    .{
+        .name = "dflash2_kv_norm_rope_ring_bf16",
+        .filename = "dflash2_kv_norm_rope_ring_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__dflash2_kv_norm_rope_ring_bf16(",
+        .gen_fn = "qs_fus__dflash2_kv_norm_rope_ring_bf16",
+        .dir_fn = "qs_direct__dflash2_kv_norm_rope_ring_bf16",
+        .direct_tail =
+        \\struct QsDirectDflash2KvNormRopeRingBinding {
+        \\    typedef ::qs_hooks::Dflash2KvNormRopeLoader in_t;
+        \\    typedef ::qs_hooks::Dflash2KvNormRopeRingStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__dflash2_kv_norm_rope_ring_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_kv, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_norm, 1),
+        \\    QS_BUF_IN(qs_i32, qs__op_pos_arr, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_k_ring, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_v_ring, 4),
+        \\    QS_PARAM(::qs_gen__dflash2_kv_norm_rope_ring_bf16__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__dflash2_kv_norm_rope_ring_bf16__metal::Bindings qs__b = { qs__op_kv, qs__op_k_norm, qs__op_pos_arr, qs__op_k_ring, qs__op_v_ring };
+        \\    ::qs_cores::Dflash2KvNormRopeCore::template run<QsDirectDflash2KvNormRopeRingBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "const uint dst_row = (raw >= ring_cap) ? (raw - ring_cap) : raw;",
+        .mut_replacement = "const uint dst_row = ((raw >= ring_cap) ? (raw - ring_cap) : raw) ^ 1u;",
+        .file_gen = "air_df2_kv_norm_rope_ring_gen.metal",
+        .file_dir = "air_df2_kv_norm_rope_ring_dir.metal",
+        .file_mut = "air_df2_kv_norm_rope_ring_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {
