@@ -320,6 +320,8 @@ private:
         QS_STATIC_ASSERT(BM >= 1u && BM <= 12u, "NaxInt8GemvCore requires BM in 1..12");
         QS_STATIC_ASSERT(!PAIR || (BM == 1u && RPT == 1u), "NaxInt8GemvCore PAIR path requires BM == 1 and RPT == 1");
         QS_STATIC_ASSERT(RPT == 1u || BM <= 6u, "NaxInt8GemvCore RPT == 2 path requires BM in 1..6");
+        QS_STATIC_ASSERT(!ActLoader::uses_tgp_staging || (RPT == 1u && !PAIR && BM >= 2u && BM <= 8u),
+                         "NaxInt8GemvCore Bf16SmemXActLoader requires RPT == 1, PAIR == false, and BM in 2..8");
         QS_STATIC_ASSERT(FG == 256u, "NaxInt8GemvCore requires FG == 256");
         QS_STATIC_ASSERT(WeightLoader::k_quantum == FG,
                          "NaxInt8GemvCore requires WeightLoader::k_quantum == FG");

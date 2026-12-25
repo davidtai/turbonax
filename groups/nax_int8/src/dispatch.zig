@@ -21,8 +21,6 @@ pub const GEMV_NSG: u32 = 4;
 pub const GEMV_BN: u32 = 8;
 pub const GEMV_FAST1_BN: u32 = 16;
 pub const GEMV_FG: u32 = graphs.ALIGN_GEMV_K;
-pub const SMEMX_MIN_BM: u32 = 2;
-pub const SMEMX_MAX_BM: u32 = 8;
 pub const MAX_STATIC_TG_SRAM_BYTES: u32 = 16384;
 
 pub const GemvServedShape = graphs.GemvServedShape;
@@ -245,6 +243,21 @@ const SelectedGemv = struct {
     smem_bytes: u32,
 };
 
+const GEMV_NSG4_BF16_SMEM_BYTES: [MAX_COMPILED_BM]u32 = blk: {
+    var smem: [MAX_COMPILED_BM]u32 = @splat(0);
+    for (graphs.GRAPHS) |entry| {
+        const tile = entry.gemv_tile orelse continue;
+        const rid = entry.graph.single.id();
+        if (!std.mem.startsWith(u8, rid, "nax_int8_gemv_i8_b256f_")) continue;
+        if (tile.rpt == 1 and !tile.out_f32) {
+            const uses_smemx = entry.graph.single.gemv.slots.act != null and
+                std.mem.eql(u8, entry.graph.single.gemv.slots.act.?.contract.cpp_symbol, "Bf16SmemXActLoader");
+            smem[tile.bm - 1] = if (uses_smemx) 2 * tile.bm * tile.fg * 2 else 0;
+        }
+    }
+    break :blk smem;
+};
+
 fn selectGemv(bm: u32, n: u32, y_dtype: op_contract.DType) SelectedGemv {
     std.debug.assert(bm >= MIN_GEMV_M and bm <= MAX_COMPILED_BM);
     if (y_dtype == .float32) {
@@ -257,8 +270,7 @@ fn selectGemv(bm: u32, n: u32, y_dtype: op_contract.DType) SelectedGemv {
         std.debug.assert(bm == 1);
         return .{ .bundle = GEMV_FAST1_M1_BF16_BUNDLE, .bn = GEMV_FAST1_BN, .smem_bytes = 0 };
     }
-    const smem_b: u32 = if (bm >= SMEMX_MIN_BM and bm <= SMEMX_MAX_BM) 2 * bm * GEMV_FG * 2 else 0;
-    return .{ .bundle = GEMV_NSG4_BF16_BUNDLES[bm - 1], .bn = GEMV_BN, .smem_bytes = smem_b };
+    return .{ .bundle = GEMV_NSG4_BF16_BUNDLES[bm - 1], .bn = GEMV_BN, .smem_bytes = GEMV_NSG4_BF16_SMEM_BYTES[bm - 1] };
 }
 
 fn graphNameFromBundle(bundle: qs.KernelBundle) []const u8 {
