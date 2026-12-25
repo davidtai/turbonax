@@ -85,6 +85,62 @@ struct DenseInt8FoldCore {
 
         Store::template store_tile<BM, BN, CAP>(b, op, a0, b0, hm, all_held, over, acc, m0, n0, rows, cols, m_rows, n_cols);
     }
+
+    template <int BM, int BN, int FB, int NB, int CAP, typename Store, typename Bindings, typename OpT, typename TA, typename TB>
+    static QS_DEVICE QS_FORCEINLINE void run_body_split(
+        QS_CONST_REF(Bindings) b,
+        thread OpT& op,
+        thread TA& tA,
+        thread TB& tB,
+        threadgroup float* sx,
+        threadgroup float* sw,
+        int ks,
+        int m0,
+        int n0,
+        int rows,
+        int cols,
+        int m_rows,
+        int n_cols
+    ) {
+        auto a0 = tA.template slice<FB, BM>(0, 0);
+        auto b0 = tB.template slice<FB, BN>(0, 0);
+        auto c0 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
+
+        bool over = false;
+        const ulong hm = ::qs_hooks::qs_dense_i8_held_mask<CAP>(c0, over);
+        const bool all_held = (hm == TNX_FULL_MASK(CAP));
+
+        ::qs_hooks::qs_dense_i8_acc<CAP> acc;
+        ::qs_hooks::qs_dense_i8_acc_zero<CAP>(acc);
+
+        if (all_held) {
+            for (int bi = 0; bi < NB; ++bi) {
+                auto sa = tA.template slice<FB, BM>(bi * FB, 0);
+                auto sb = tB.template slice<FB, BN>(bi * FB, 0);
+                op.run(sa, sb, c0);
+                const threadgroup float* sxb = sx + bi * BM;
+                const threadgroup float* swb = sw + bi * BN;
+#pragma clang loop unroll(full)
+                TNX_FOR_ALL_IN(CAP, c0, i_, r_, n_) {
+                    acc[i_] = metal::fma(float(c0[i_]), sxb[r_] * swb[n_], acc[i_]);
+                }
+            }
+        } else {
+            for (int bi = 0; bi < NB; ++bi) {
+                auto sa = tA.template slice<FB, BM>(bi * FB, 0);
+                auto sb = tB.template slice<FB, BN>(bi * FB, 0);
+                op.run(sa, sb, c0);
+                const threadgroup float* sxb = sx + bi * BM;
+                const threadgroup float* swb = sw + bi * BN;
+#pragma clang loop unroll(full)
+                TNX_FOR_HELD_IN(hm, CAP, c0, i_, r_, n_) {
+                    acc[i_] = metal::fma(float(c0[i_]), sxb[r_] * swb[n_], acc[i_]);
+                }
+            }
+        }
+
+        Store::template store_tile_split<BM, BN, CAP>(b, op, a0, b0, hm, all_held, over, acc, ks, m0, n0, rows, cols, m_rows, n_cols);
+    }
 #endif
 
     template <typename Binding, typename Bindings, typename Params>
@@ -103,8 +159,10 @@ struct DenseInt8FoldCore {
         constexpr int BN = Loader::kBn;
         constexpr int NSG = Loader::kNsg;
         constexpr int K_DIM = Loader::kK;
+        constexpr int SPLIT = Loader::kSplit;
+        constexpr int KL = Loader::kKl;
         constexpr int FB = Loader::kFb;     // 256
-        constexpr int NB = Loader::kNb;     // K_DIM / 256 (always even: 2, 4, 8, 16)
+        constexpr int NB = Loader::kNb;     // KL / 256 (always even: 2, 4, 8, 16)
         constexpr int SG_B = Loader::kSgB;  // == NB
         constexpr int NT = NSG * 32;
         constexpr int CAP = (BM * BN) / NT; // 32
@@ -116,53 +174,104 @@ struct DenseInt8FoldCore {
         const int n_cols = int(p.qs__op_n_cols);
         (void)p.qs__op_k_dim;
 
-        int tm = 0;
-        int tn = 0;
-        if (!Loader::decode_tile(int(QS_BLOCK_IDX_X()), m_rows, n_cols, tm, tn)) return;
+        if constexpr (SPLIT == 1) {
+            int tm = 0;
+            int tn = 0;
+            if (!Loader::decode_tile(int(QS_BLOCK_IDX_X()), m_rows, n_cols, tm, tn)) return;
 
-        const int m0 = tm * BM;
-        const int n0 = tn * BN;
-        const int rows = metal::min(BM, m_rows - m0);
-        const int cols = metal::min(BN, n_cols - n0);
-        const int tid = int(QS_HW_WARP_ID()) * 32 + int(QS_HW_LANE_ID());
+            const int m0 = tm * BM;
+            const int n0 = tn * BN;
+            const int rows = metal::min(BM, m_rows - m0);
+            const int cols = metal::min(BN, n_cols - n0);
+            const int tid = int(QS_HW_WARP_ID()) * 32 + int(QS_HW_LANE_ID());
 
-        threadgroup float* sx = reinterpret_cast<threadgroup float*>(smem_raw);
-        threadgroup float* sw = sx + SG_B * BM;
+            threadgroup float* sx = reinterpret_cast<threadgroup float*>(smem_raw);
+            threadgroup float* sw = sx + SG_B * BM;
 
-        // Single prologue stage (SG_B == NB for all served K in {512, 1024, 2048, 4096}), 0 in-loop barriers.
-        Loader::stage_scales(b, tid, m0, n0, m_rows, n_cols, sx, sw);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Single prologue stage (SG_B == NB for all served K in {512, 1024, 2048, 4096}), 0 in-loop barriers.
+            Loader::stage_scales(b, tid, m0, n0, m_rows, n_cols, sx, sw);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        constexpr auto desc = matmul2d_descriptor(
-            BM, BN, FB, false, true, false,
-            matmul2d_descriptor::mode::multiply
-        );
-        matmul2d<desc, execution_simdgroups<NSG>> op;
-
-        if (rows == BM && cols == BN) {
-            tensor<device int8_t, extents<int32_t, K_DIM, BM>, tensor_inline> tA(
-                Loader::x_tile_ptr(b, m0),
-                extents<int32_t, K_DIM, BM>(),
-                array<int32_t, 2>({1, K_DIM})
+            constexpr auto desc = matmul2d_descriptor(
+                BM, BN, FB, false, true, false,
+                matmul2d_descriptor::mode::multiply
             );
-            tensor<device int8_t, extents<int32_t, K_DIM, BN>, tensor_inline> tB(
-                Loader::w_tile_ptr(b, n0),
-                extents<int32_t, K_DIM, BN>(),
-                array<int32_t, 2>({1, K_DIM})
-            );
-            run_body<BM, BN, FB, NB, CAP, Store>(b, op, tA, tB, sx, sw, m0, n0, BM, BN, m_rows, n_cols);
+            matmul2d<desc, execution_simdgroups<NSG>> op;
+
+            if (rows == BM && cols == BN) {
+                tensor<device int8_t, extents<int32_t, K_DIM, BM>, tensor_inline> tA(
+                    Loader::x_tile_ptr(b, m0),
+                    extents<int32_t, K_DIM, BM>(),
+                    array<int32_t, 2>({1, K_DIM})
+                );
+                tensor<device int8_t, extents<int32_t, K_DIM, BN>, tensor_inline> tB(
+                    Loader::w_tile_ptr(b, n0),
+                    extents<int32_t, K_DIM, BN>(),
+                    array<int32_t, 2>({1, K_DIM})
+                );
+                run_body<BM, BN, FB, NB, CAP, Store>(b, op, tA, tB, sx, sw, m0, n0, BM, BN, m_rows, n_cols);
+            } else {
+                tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+                    Loader::x_tile_ptr(b, m0),
+                    dextents<int32_t, 2>(K_DIM, rows),
+                    array<int32_t, 2>({1, K_DIM})
+                );
+                tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
+                    Loader::w_tile_ptr(b, n0),
+                    dextents<int32_t, 2>(K_DIM, cols),
+                    array<int32_t, 2>({1, K_DIM})
+                );
+                run_body<BM, BN, FB, NB, CAP, Store>(b, op, tA, tB, sx, sw, m0, n0, rows, cols, m_rows, n_cols);
+            }
         } else {
-            tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
-                Loader::x_tile_ptr(b, m0),
-                dextents<int32_t, 2>(K_DIM, rows),
-                array<int32_t, 2>({1, K_DIM})
+            int ks = 0;
+            int tm = 0;
+            int tn = 0;
+            if (!Loader::decode_tile_split(int(QS_BLOCK_IDX_X()), m_rows, n_cols, ks, tm, tn)) return;
+
+            const int m0 = tm * BM;
+            const int n0 = tn * BN;
+            const int rows = metal::min(BM, m_rows - m0);
+            const int cols = metal::min(BN, n_cols - n0);
+            const int tid = int(QS_HW_WARP_ID()) * 32 + int(QS_HW_LANE_ID());
+
+            threadgroup float* sx = reinterpret_cast<threadgroup float*>(smem_raw);
+            threadgroup float* sw = sx + SG_B * BM;
+
+            Loader::stage_scales_split(b, tid, ks, m0, n0, m_rows, n_cols, sx, sw);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            constexpr auto desc = matmul2d_descriptor(
+                BM, BN, FB, false, true, false,
+                matmul2d_descriptor::mode::multiply
             );
-            tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
-                Loader::w_tile_ptr(b, n0),
-                dextents<int32_t, 2>(K_DIM, cols),
-                array<int32_t, 2>({1, K_DIM})
-            );
-            run_body<BM, BN, FB, NB, CAP, Store>(b, op, tA, tB, sx, sw, m0, n0, rows, cols, m_rows, n_cols);
+            matmul2d<desc, execution_simdgroups<NSG>> op;
+
+            if (rows == BM && cols == BN) {
+                tensor<device int8_t, extents<int32_t, KL, BM>, tensor_inline> tA(
+                    Loader::x_tile_ptr_split(b, m0, ks),
+                    extents<int32_t, KL, BM>(),
+                    array<int32_t, 2>({1, K_DIM})
+                );
+                tensor<device int8_t, extents<int32_t, KL, BN>, tensor_inline> tB(
+                    Loader::w_tile_ptr_split(b, n0, ks),
+                    extents<int32_t, KL, BN>(),
+                    array<int32_t, 2>({1, K_DIM})
+                );
+                run_body_split<BM, BN, FB, NB, CAP, Store>(b, op, tA, tB, sx, sw, ks, m0, n0, BM, BN, m_rows, n_cols);
+            } else {
+                tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+                    Loader::x_tile_ptr_split(b, m0, ks),
+                    dextents<int32_t, 2>(KL, rows),
+                    array<int32_t, 2>({1, K_DIM})
+                );
+                tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
+                    Loader::w_tile_ptr_split(b, n0, ks),
+                    dextents<int32_t, 2>(KL, cols),
+                    array<int32_t, 2>({1, K_DIM})
+                );
+                run_body_split<BM, BN, FB, NB, CAP, Store>(b, op, tA, tB, sx, sw, ks, m0, n0, rows, cols, m_rows, n_cols);
+            }
         }
 #else
         (void)b; (void)p; (void)smem_raw;

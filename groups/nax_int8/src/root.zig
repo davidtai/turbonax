@@ -18,6 +18,8 @@ pub const q2_lm_head = @import("q2_lm_head.zig");
 pub const generic_dispatch = @import("generic_dispatch.zig");
 pub const moe_det_i32 = @import("moe_det_i32.zig");
 pub const moe_router = @import("moe_router_decode.zig");
+pub const w8a16_graphs = @import("w8a16_graphs.zig");
+pub const w8a16 = @import("w8a16.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
 pub const GemvSpec = dispatch.GemvSpec;
@@ -107,6 +109,19 @@ pub const STAGE2_HINT4L_BM32_DOMAIN = moe_coop_b256.STAGE2_HINT4L_BM32_DOMAIN;
 pub const STAGE2_HINT4L_BM64_DOMAIN = moe_coop_b256.STAGE2_HINT4L_BM64_DOMAIN;
 pub const encodeMoeDenseStage1SwigluQuantB256 = moe_dense_stage1.encodeMoeDenseStage1SwigluQuantB256;
 pub const DenseStage1Spec = moe_dense_stage1.DenseStage1Spec;
+pub const encodeW8A16B256PreRotated = w8a16.encodeW8A16B256PreRotated;
+pub const encodeW8A16B256PreRotatedMulti3 = w8a16.encodeW8A16B256PreRotatedMulti3;
+pub const encodeW8A16B256RotX = w8a16.encodeW8A16B256RotX;
+pub const encodeW8A16HwPreRotated = w8a16.encodeW8A16HwPreRotated;
+pub const encodeW8A16HwPreRotatedMulti3 = w8a16.encodeW8A16HwPreRotatedMulti3;
+pub const W8A16B256Spec = w8a16.W8A16B256Spec;
+pub const W8A16B256Multi3Spec = w8a16.W8A16B256Multi3Spec;
+pub const W8A16B256RotXSpec = w8a16.W8A16B256RotXSpec;
+pub const W8A16HwSpec = w8a16.W8A16HwSpec;
+pub const W8A16HwMulti3Spec = w8a16.W8A16HwMulti3Spec;
+pub const W8A16Bm = w8a16.W8A16Bm;
+pub const W8A16Cfg = w8a16.W8A16Cfg;
+pub const W8A16HwCfg = w8a16.W8A16HwCfg;
 pub const DispatchResult = dispatch.DispatchResult;
 pub const DispatchError = dispatch.DispatchError;
 
@@ -128,4 +143,5 @@ test {
     _ = generic_dispatch;
     _ = moe_det_i32;
     _ = moe_router;
+    _ = w8a16;
 }

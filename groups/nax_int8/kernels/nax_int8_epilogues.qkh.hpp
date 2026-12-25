@@ -378,18 +378,27 @@ struct NaxSwigluFwhtQuantStore {
                     v[r] = (((smask >> (qs_u32)r) & 1u) != 0u) ? -raw : raw;
                 }
                 qs_fwht::fwht256_in_reg(v, lane);
-                const qs_fwht::Block256QuantScale q = qs_fwht::block256_quant_scale(v, floor_s, hover);
+                // Explicit metal::fast ops matching 1ff1b38 (FUSED_MOE_MODE == 20 quant epilogue);
+                // metal::precise::divide is intentionally preserved untouched.
+                float t = 0.0f;
+#pragma clang loop unroll(full)
+                for (int r = 0; r < 8; ++r) {
+                    t = metal::fast::max(t, metal::fast::abs(v[r]));
+                }
+                const float a = metal::simd_max(t);
+                const float sv = hover ? qnan : metal::fast::max(metal::precise::divide(a, 127.0f), floor_s);
+                const float inv = metal::precise::divide(1.0f, sv);
                 char4 q0, q1;
 #pragma clang loop unroll(full)
                 for (int r = 0; r < 4; ++r) {
-                    q0[r] = qs_fwht::quant_i8_elem(v[r] * q.inv);
-                    q1[r] = qs_fwht::quant_i8_elem(v[4 + r] * q.inv);
+                    q0[r] = char(metal::fast::clamp(metal::fast::rint(v[r] * inv), -127.0f, 127.0f));
+                    q1[r] = char(metal::fast::clamp(metal::fast::rint(v[4 + r] * inv), -127.0f, 127.0f));
                 }
                 const int out_row = m0 + row;
                 *reinterpret_cast<device uint2*>(b.qs__op_act_q + (size_t)out_row * (size_t)INTER + (size_t)k0) =
                     uint2(as_type<uint>(q0), as_type<uint>(q1));
                 if (lane == 0u) {
-                    b.qs__op_act_s[(size_t)g_inter * (size_t)M + (size_t)out_row] = q.sv;
+                    b.qs__op_act_s[(size_t)g_inter * (size_t)M + (size_t)out_row] = sv;
                 }
             }
         }

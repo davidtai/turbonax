@@ -294,6 +294,12 @@ const PrefixAllocaBudget = struct { prefix: []const u8, count: usize, pinned_typ
 const PREFIX_ALLOCA_BUDGETS = [_]PrefixAllocaBudget{
     .{ .prefix = "hc_l1_fast_", .count = 1, .pinned_type = " = alloca [8 x float]," },
     .{ .prefix = "hc_l2_u2v_", .count = 1, .pinned_type = " = alloca [8 x float]," },
+    // Split-K DenseInt8FoldCore producers keep the exact 2 `float[32]` fold accumulators (full + edge) as SPLIT=1.
+    .{ .prefix = "dense_i8_fold_", .count = 2, .pinned_type = " = alloca [32 x float]," },
+    // NaxW8A16Core B256F keeps the exact 1 `float[16]` accumulator matching v1 `hint8_w8a16_b256.metal`
+    // (HW RF row-scale variants `nax_int8_w8a16_hw_*` and `dense_splitk_reduce_*` enforce 0 allocas).
+    .{ .prefix = "nax_int8_w8a16_b256_", .count = 1, .pinned_type = " = alloca [16 x float]," },
+    .{ .prefix = "nax_int8_w8a16_rot_", .count = 1, .pinned_type = " = alloca [16 x float]," },
 };
 
 fn prefixAllocaBudget(id: []const u8) ?PrefixAllocaBudget {
@@ -1784,6 +1790,99 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_hc_affine_q8g64_l2_gen.metal",
         .file_dir = "air_hc_affine_q8g64_l2_dir.metal",
         .file_mut = "air_hc_affine_q8g64_l2_mut.metal",
+    },
+    // Proof 40: Split-K Dense Reduction (`DenseSplitKReduceCore`, `src/kernels/reduce.metal` counterpart).
+    .{
+        .name = "dense_splitk_reduce_f32_bf16",
+        .filename = "dense_splitk_reduce_f32_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__dense_splitk_reduce_f32_bf16(",
+        .gen_fn = "qs_fus__dense_splitk_reduce_f32_bf16",
+        .dir_fn = "qs_direct__dense_splitk_reduce_f32_bf16",
+        .direct_tail =
+        \\struct QsDirectSplitKReduceBinding {
+        \\    typedef ::qs_hooks::SplitKPartF32Loader in_t;
+        \\    typedef ::qs_hooks::SplitKReducePlainBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__dense_splitk_reduce_f32_bf16(
+        \\    QS_BUF_IN(float, qs__op_part, 0),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y, 1),
+        \\    QS_PARAM(::qs_gen__dense_splitk_reduce_f32_bf16__metal::Params, qs__params, 2)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__dense_splitk_reduce_f32_bf16__metal::Bindings qs__b = { qs__op_part, qs__op_y };
+        \\    ::qs_cores::DenseSplitKReduceCore::template run<QsDirectSplitKReduceBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "acc += b.qs__op_part[size_t(s) * total + size_t(idx)];",
+        .mut_replacement = "acc += b.qs__op_part[size_t(s) * total + size_t(idx)] + 1.0f;",
+        .file_gen = "air_splitk_reduce_gen.metal",
+        .file_dir = "air_splitk_reduce_dir.metal",
+        .file_mut = "air_splitk_reduce_mut.metal",
+    },
+    // Proof 41: Hardware NAX W8A16 B256F (`NaxW8A16Core`, served TSV row L248 `tnx_hint8_w8a16_b256_bn32_ks4`).
+    .{
+        .name = "nax_int8_w8a16_b256_bm16_bn32_ks4_bf16",
+        .filename = "nax_int8_w8a16_b256_bm16_bn32_ks4_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_w8a16_b256_bm16_bn32_ks4_bf16(",
+        .gen_fn = "qs_fus__nax_int8_w8a16_b256_bm16_bn32_ks4_bf16",
+        .dir_fn = "qs_direct__nax_int8_w8a16_b256_bm16_bn32_ks4_bf16",
+        .direct_tail =
+        \\struct QsDirectW8A16B256Binding {
+        \\    typedef ::qs_hooks::W8A16B256Bm16Bn32Ks4Loader in_t;
+        \\    typedef ::qs_hooks::W8A16Bf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_w8a16_b256_bm16_bn32_ks4_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_rot, 0),
+        \\    QS_BUF_IN(qs_i8, qs__op_wq, 1),
+        \\    QS_BUF_IN(float, qs__op_ws, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y, 3),
+        \\    QS_PARAM(::qs_gen__nax_int8_w8a16_b256_bm16_bn32_ks4_bf16__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_w8a16_b256_bm16_bn32_ks4_bf16__metal::Bindings qs__b = { qs__op_x_rot, qs__op_wq, qs__op_ws, qs__op_y };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::NaxW8A16Core::template smem_bytes<QsDirectW8A16B256Binding>()) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxW8A16Core::template run<QsDirectW8A16B256Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "acc[idx_] = metal::fma(ct_c[idx_], wsv, acc[idx_]);",
+        .mut_replacement = "acc[idx_] = metal::fma(ct_c[idx_], wsv, acc[idx_] + 1.0f);",
+        .file_gen = "air_w8a16_b256_gen.metal",
+        .file_dir = "air_w8a16_b256_dir.metal",
+        .file_mut = "air_w8a16_b256_mut.metal",
+    },
+    // Proof 42: Hardware NAX W8A16 HW RF (`NaxW8A16Core`, `hint8_w8a16_hw.metal` counterpart, 0 allocas).
+    .{
+        .name = "nax_int8_w8a16_hw_bn64_ks2_bf16",
+        .filename = "nax_int8_w8a16_hw_bn64_ks2_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_w8a16_hw_bn64_ks2_bf16(",
+        .gen_fn = "qs_fus__nax_int8_w8a16_hw_bn64_ks2_bf16",
+        .dir_fn = "qs_direct__nax_int8_w8a16_hw_bn64_ks2_bf16",
+        .direct_tail =
+        \\struct QsDirectW8A16HwBinding {
+        \\    typedef ::qs_hooks::W8A16HwBn64Ks2Loader in_t;
+        \\    typedef ::qs_hooks::W8A16Bf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_w8a16_hw_bn64_ks2_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_rot, 0),
+        \\    QS_BUF_IN(qs_i8, qs__op_wq, 1),
+        \\    QS_BUF_IN(float, qs__op_ws, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y, 3),
+        \\    QS_PARAM(::qs_gen__nax_int8_w8a16_hw_bn64_ks2_bf16__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_w8a16_hw_bn64_ks2_bf16__metal::Bindings qs__b = { qs__op_x_rot, qs__op_wq, qs__op_ws, qs__op_y };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::NaxW8A16Core::template smem_bytes<QsDirectW8A16HwBinding>()) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxW8A16Core::template run<QsDirectW8A16HwBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "ct_c[idx_] += red[base + int(idx_) * 32 + int(lane)];",
+        .mut_replacement = "ct_c[idx_] += red[base + int(idx_) * 32 + int(lane)] + 1.0f;",
+        .file_gen = "air_w8a16_hw_gen.metal",
+        .file_dir = "air_w8a16_hw_dir.metal",
+        .file_mut = "air_w8a16_hw_mut.metal",
     },
 };
 

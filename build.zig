@@ -43,6 +43,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/nax_int8_moe_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_moe_det_i32_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_moe_router_core.qkh.hpp",
+    "groups/nax_int8/kernels/nax_w8a16_core.qkh.hpp",
     "groups/qsa/kernels/qsa_prep_idx_q_core.qkh.hpp",
     "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp",
     "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp",
@@ -80,6 +81,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/dense_int8/kernels/dense_int8_hooks.qkh.hpp",
     "groups/dense_int8/kernels/dense_int8_fold_core.qkh.hpp",
     "groups/dense_int8/kernels/dense_int8_narrow_core.qkh.hpp",
+    "groups/dense_int8/kernels/dense_splitk_reduce_core.qkh.hpp",
     "groups/quant/kernels/quant_h256_hooks.qkh.hpp",
     "groups/quant/kernels/hint8_rot_core.qkh.hpp",
     "groups/quant/kernels/quant_b256_core.qkh.hpp",
@@ -1267,6 +1269,48 @@ pub fn build(b: *std.Build) void {
     const run_oq4e_moe_decode_speed = b.addRunArtifact(oq4e_moe_decode_speed_test);
     run_oq4e_moe_decode_speed.has_side_effects = true;
     gpu_oq4e_moe_decode_speed_step.dependOn(&run_oq4e_moe_decode_speed.step);
+
+    // Split-K dense_int8 + NaxW8A16Core GPU Parity, Mutant & Paired A/B/B/A Gate
+    const splitk_w8a16_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_splitk_w8a16_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    splitk_w8a16_gate_mod.addAnonymousImport("v1_gemm_metal", .{ .root_source_file = b.path("src/kernels/gemm.metal") });
+    splitk_w8a16_gate_mod.addAnonymousImport("v1_reduce_metal", .{ .root_source_file = b.path("src/kernels/reduce.metal") });
+    splitk_w8a16_gate_mod.addAnonymousImport("v1_w8a16_b256_metal", .{ .root_source_file = b.path("src/w8a8/hint8_w8a16_b256.metal") });
+    splitk_w8a16_gate_mod.addAnonymousImport("v1_w8a16_hw_metal", .{ .root_source_file = b.path("src/w8a8/hint8_w8a16_hw.metal") });
+    splitk_w8a16_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
+    splitk_w8a16_gate_mod.addAnonymousImport("v1_sign_lut", .{ .root_source_file = b.path("src/w8a8/sign_lut.zig") });
+    const splitk_w8a16_parity_test = b.addTest(.{
+        .name = "turbonax-splitk-w8a16-parity",
+        .root_module = splitk_w8a16_gate_mod,
+        .filters = &.{"gpu-splitk-w8a16-parity:"},
+    });
+    const splitk_w8a16_gate_test = b.addTest(.{
+        .name = "turbonax-splitk-w8a16-gate",
+        .root_module = splitk_w8a16_gate_mod,
+        .filters = &.{"gpu-splitk-w8a16-abba:"},
+    });
+    const gpu_splitk_w8a16_compile_step = b.step("gpu-splitk-w8a16-compile", "Compile split-K dense_int8 and NaxW8A16Core GPU parity and speed gate");
+    gpu_splitk_w8a16_compile_step.dependOn(&splitk_w8a16_parity_test.step);
+    gpu_splitk_w8a16_compile_step.dependOn(&splitk_w8a16_gate_test.step);
+
+    const gpu_splitk_w8a16_parity_step = b.step("gpu-splitk-w8a16-parity", "Run split-K dense_int8 and NaxW8A16Core 0-ULP GPU parity + f64 oracle + 4 GPU mutants");
+    const run_splitk_w8a16_parity = b.addRunArtifact(splitk_w8a16_parity_test);
+    run_splitk_w8a16_parity.has_side_effects = true;
+    gpu_splitk_w8a16_parity_step.dependOn(&run_splitk_w8a16_parity.step);
+
+    const gpu_splitk_w8a16_gate_step = b.step("gpu-splitk-w8a16-gate", "Run split-K dense_int8 and NaxW8A16Core paired A/B/B/A speed gate vs v1 Metal");
+    const run_splitk_w8a16_gate = b.addRunArtifact(splitk_w8a16_gate_test);
+    run_splitk_w8a16_gate.has_side_effects = true;
+    gpu_splitk_w8a16_gate_step.dependOn(&run_splitk_w8a16_gate.step);
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");

@@ -5,6 +5,7 @@ pub const common = @import("common.zig");
 pub const graphs = @import("graphs.zig");
 pub const dense_fold = @import("dense_fold.zig");
 pub const dense_narrow = @import("dense_narrow.zig");
+pub const dense_splitk = @import("dense_splitk.zig");
 
 pub const DenseFoldSchedule = dense_fold.DenseFoldSchedule;
 pub const DenseFoldSpec = dense_fold.DenseFoldSpec;
@@ -15,8 +16,19 @@ pub const DenseNarrowSpec = dense_narrow.DenseNarrowSpec;
 pub const encodeDenseNarrow = dense_narrow.encodeDenseNarrow;
 pub const narrowGridTgs = dense_narrow.narrowGridTgs;
 
+pub const DenseFoldSplitKSchedule = dense_splitk.DenseFoldSplitKSchedule;
+pub const DenseFoldSplitKSpec = dense_splitk.DenseFoldSplitKSpec;
+pub const encodeDenseFoldSplitK = dense_splitk.encodeDenseFoldSplitK;
+pub const foldSplitKGridTgs = dense_splitk.foldSplitKGridTgs;
+pub const SplitKReduceMode = dense_splitk.SplitKReduceMode;
+pub const DenseSplitKReduceSpec = dense_splitk.DenseSplitKReduceSpec;
+pub const encodeDenseSplitKReduce = dense_splitk.encodeDenseSplitKReduce;
+pub const DenseFoldSplitKAndReduceResult = dense_splitk.DenseFoldSplitKAndReduceResult;
+pub const encodeDenseFoldSplitKAndReduce = dense_splitk.encodeDenseFoldSplitKAndReduce;
+
 test {
     _ = graphs;
     _ = dense_fold;
     _ = dense_narrow;
+    _ = dense_splitk;
 }
