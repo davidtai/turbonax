@@ -717,21 +717,21 @@ fn runHcSmallMNormQuant(
     var n_sp: usize = 0;
     if (with_write) {
         sp_outs_buf[n_sp] = h_next_v2.?.view;
-        sp_pbufs[n_sp] = harness.parityBuffer(h_next_v2.?.view, "hc21.h_next");
+        sp_pbufs[n_sp] = harness.parityBuffer("hc21.h_next", h_next_v2.?.view);
         n_sp += 1;
     }
     sp_outs_buf[n_sp] = inv_v2.view;
-    sp_pbufs[n_sp] = harness.parityBuffer(inv_v2.view, "hc21.inv_rms");
+    sp_pbufs[n_sp] = harness.parityBuffer("hc21.inv_rms", inv_v2.view);
     n_sp += 1;
     sp_outs_buf[n_sp] = xq_v2.view;
-    sp_pbufs[n_sp] = harness.parityBuffer(xq_v2.view, "hc21.xq");
+    sp_pbufs[n_sp] = harness.parityBuffer("hc21.xq", xq_v2.view);
     n_sp += 1;
     sp_outs_buf[n_sp] = xs_v2.view;
-    sp_pbufs[n_sp] = harness.parityBuffer(xs_v2.view, "hc21.xs");
+    sp_pbufs[n_sp] = harness.parityBuffer("hc21.xs", xs_v2.view);
     n_sp += 1;
     if (with_inj) {
         sp_outs_buf[n_sp] = injp_v2.?.view;
-        sp_pbufs[n_sp] = harness.parityBuffer(injp_v2.?.view, "hc21.inj_part");
+        sp_pbufs[n_sp] = harness.parityBuffer("hc21.inj_part", injp_v2.?.view);
         n_sp += 1;
     }
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = ins_buf[0..n_in], .outs = sp_outs_buf[0..n_sp], .grid = grid, .tg = tg };
@@ -807,7 +807,7 @@ fn runHcSmallMDownSplitK(
 
     const sp = speed orelse return;
     const sp_outs = [_]qs.Tensor{dp_v2.view};
-    const sp_pbufs = [_]harness.ParityBuffer{harness.parityBuffer(dp_v2.view, "hc22.down_part")};
+    const sp_pbufs = [_]harness.ParityBuffer{harness.parityBuffer("hc22.down_part", dp_v2.view)};
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &sp_outs, .grid = grid, .tg = tg };
     try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: hc.legacy_hc.HcSmallMDownSplitKF16Spec) !void {
@@ -893,13 +893,13 @@ fn runHcSmallMSiluQuantRf(
     const sp_outs_1 = [_]qs.Tensor{ aq_v2.view, as_v2.view, if (inj_v2) |g| g.view else as_v2.view };
     const sp_outs: []const qs.Tensor = if (with_inj) &sp_outs_1 else &sp_outs_0;
     const sp_pbufs_0 = [_]harness.ParityBuffer{
-        harness.parityBuffer(aq_v2.view, "hc23.act_q"),
-        harness.parityBuffer(as_v2.view, "hc23.act_s"),
+        harness.parityBuffer("hc23.act_q", aq_v2.view),
+        harness.parityBuffer("hc23.act_s", as_v2.view),
     };
     const sp_pbufs_1 = [_]harness.ParityBuffer{
-        harness.parityBuffer(aq_v2.view, "hc23.act_q"),
-        harness.parityBuffer(as_v2.view, "hc23.act_s"),
-        harness.parityBuffer(if (inj_v2) |g| g.view else as_v2.view, "hc23.inj"),
+        harness.parityBuffer("hc23.act_q", aq_v2.view),
+        harness.parityBuffer("hc23.act_s", as_v2.view),
+        harness.parityBuffer("hc23.inj", if (inj_v2) |g| g.view else as_v2.view),
     };
     const sp_pbufs: []const harness.ParityBuffer = if (with_inj) &sp_pbufs_1 else &sp_pbufs_0;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = ins, .outs = sp_outs, .grid = grid, .tg = tg };
@@ -1023,15 +1023,15 @@ fn runHcNormRotDown(
     const sp_outs_1 = [_]qs.Tensor{ if (h_next_v2) |g| g.view else n4_v2.view, n4_v2.view, dp_v2.view, ip_v2.view };
     const sp_outs: []const qs.Tensor = if (with_write) &sp_outs_1 else &sp_outs_0;
     const sp_pbufs_0 = [_]harness.ParityBuffer{
-        harness.parityBuffer(n4_v2.view, "hc8.n4"),
-        harness.parityBuffer(dp_v2.view, "hc8.down_part"),
-        harness.parityBuffer(ip_v2.view, "hc8.inj_part"),
+        harness.parityBuffer("hc8.n4", n4_v2.view),
+        harness.parityBuffer("hc8.down_part", dp_v2.view),
+        harness.parityBuffer("hc8.inj_part", ip_v2.view),
     };
     const sp_pbufs_1 = [_]harness.ParityBuffer{
-        harness.parityBuffer(if (h_next_v2) |g| g.view else n4_v2.view, "hc8.h_next"),
-        harness.parityBuffer(n4_v2.view, "hc8.n4"),
-        harness.parityBuffer(dp_v2.view, "hc8.down_part"),
-        harness.parityBuffer(ip_v2.view, "hc8.inj_part"),
+        harness.parityBuffer("hc8.h_next", if (h_next_v2) |g| g.view else n4_v2.view),
+        harness.parityBuffer("hc8.n4", n4_v2.view),
+        harness.parityBuffer("hc8.down_part", dp_v2.view),
+        harness.parityBuffer("hc8.inj_part", ip_v2.view),
     };
     const sp_pbufs: []const harness.ParityBuffer = if (with_write) &sp_pbufs_1 else &sp_pbufs_0;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = ins, .outs = sp_outs, .grid = grid, .tg = tg };
@@ -1140,10 +1140,10 @@ fn runHcSiluRotUpMix2(
     const sp_outs_0 = [_]qs.Tensor{mix_v2.view};
     const sp_outs_1 = [_]qs.Tensor{ mix_v2.view, if (inj_v2) |g| g.view else mix_v2.view };
     const sp_outs: []const qs.Tensor = if (with_inj) &sp_outs_1 else &sp_outs_0;
-    const sp_pbufs_0 = [_]harness.ParityBuffer{harness.parityBuffer(mix_v2.view, "hc3.mixed")};
+    const sp_pbufs_0 = [_]harness.ParityBuffer{harness.parityBuffer("hc3.mixed", mix_v2.view)};
     const sp_pbufs_1 = [_]harness.ParityBuffer{
-        harness.parityBuffer(mix_v2.view, "hc3.mixed"),
-        harness.parityBuffer(if (inj_v2) |g| g.view else mix_v2.view, "hc3.inj"),
+        harness.parityBuffer("hc3.mixed", mix_v2.view),
+        harness.parityBuffer("hc3.inj", if (inj_v2) |g| g.view else mix_v2.view),
     };
     const sp_pbufs: []const harness.ParityBuffer = if (with_inj) &sp_pbufs_1 else &sp_pbufs_0;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = ins, .outs = sp_outs, .grid = grid, .tg = tg };
@@ -1235,7 +1235,7 @@ fn runHcUpMixPrefillFromHDbRule7(
 
     const sp = speed orelse return;
     const sp_outs = [_]qs.Tensor{mix_v2.view};
-    const sp_pbufs = [_]harness.ParityBuffer{harness.parityBuffer(mix_v2.view, "hc6_db_L270.mixed")};
+    const sp_pbufs = [_]harness.ParityBuffer{harness.parityBuffer("hc6_db_L270.mixed", mix_v2.view)};
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &sp_outs, .grid = grid, .tg = tg };
     try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: hc.up_mix_prefill.HcUpMixPrefillFromHSpec) !void {
@@ -1397,9 +1397,9 @@ fn runQsaPrefillQkvPrep(
     const sp = speed orelse return;
     const sp_outs = [_]qs.Tensor{ oq_v2.view, ok_v2.view, ov_v2.view };
     const sp_pbufs = [_]harness.ParityBuffer{
-        harness.parityBuffer(oq_v2.view, "qsa26.oq"),
-        harness.parityBuffer(ok_v2.view, "qsa26.ok"),
-        harness.parityBuffer(ov_v2.view, "qsa26.ov"),
+        harness.parityBuffer("qsa26.oq", oq_v2.view),
+        harness.parityBuffer("qsa26.ok", ok_v2.view),
+        harness.parityBuffer("qsa26.ov", ov_v2.view),
     };
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &sp_outs, .grid = grid, .tg = tg };
     try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
@@ -1564,8 +1564,8 @@ fn runQsaSmallSParts(
     const sp = speed orelse return;
     const sp_outs = [_]qs.Tensor{ pacc_v2.view, pml_v2.view };
     const sp_pbufs = [_]harness.ParityBuffer{
-        harness.parityBuffer(pacc_v2.view, "qsa9.pacc"),
-        harness.parityBuffer(pml_v2.view, "qsa9.pml"),
+        harness.parityBuffer("qsa9.pacc", pacc_v2.view),
+        harness.parityBuffer("qsa9.pml", pml_v2.view),
     };
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &sp_outs, .grid = grid, .tg = tg };
     try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
@@ -1765,8 +1765,8 @@ fn runQsaTreeDecodeParts(
     const sp = speed orelse return;
     const sp_outs = [_]qs.Tensor{ pacc_v2.view, pml_v2.view };
     const sp_pbufs = [_]harness.ParityBuffer{
-        harness.parityBuffer(pacc_v2.view, "qsa16.pacc"),
-        harness.parityBuffer(pml_v2.view, "qsa16.pml"),
+        harness.parityBuffer("qsa16.pacc", pacc_v2.view),
+        harness.parityBuffer("qsa16.pml", pml_v2.view),
     };
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &sp_outs, .grid = grid, .tg = tg };
     try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
@@ -1882,7 +1882,7 @@ fn runQsaSelectSplitPair(
 
     const sp = speed orelse return;
     const sp_loc_outs = [_]qs.Tensor{loc_v2.view};
-    const sp_loc_pbufs = [_]harness.ParityBuffer{harness.parityBuffer(loc_v2.view, "qsa3.local_ids")};
+    const sp_loc_pbufs = [_]harness.ParityBuffer{harness.parityBuffer("qsa3.local_ids", loc_v2.view)};
     const loc_v1d: V1DispatchCtx = .{ .v1 = &v1_loc, .ins = &loc_ins, .outs = &sp_loc_outs, .grid = loc_grid, .tg = loc_tg };
     try runStandardRow(allocator, ctx, .{ .gate = sp.gate, .label = sp.local_label }, loc_v1d, v1DispatchCb, loc_spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: qsa.SelectSplitLocalSpec) !void {
@@ -1892,7 +1892,7 @@ fn runQsaSelectSplitPair(
 
     const sp_mrg_ins = [_]qs.Tensor{ scores, loc_v2.view };
     const sp_mrg_outs = [_]qs.Tensor{mrg_v2.view};
-    const sp_mrg_pbufs = [_]harness.ParityBuffer{harness.parityBuffer(mrg_v2.view, "qsa4.ids")};
+    const sp_mrg_pbufs = [_]harness.ParityBuffer{harness.parityBuffer("qsa4.ids", mrg_v2.view)};
     const mrg_v1d: V1DispatchCtx = .{ .v1 = &v1_mrg, .ins = &sp_mrg_ins, .outs = &sp_mrg_outs, .grid = mrg_grid, .tg = mrg_tg };
     try runStandardRow(allocator, ctx, .{ .gate = sp.gate, .label = sp.merge_label }, mrg_v1d, v1DispatchCb, mrg_spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: qsa.SelectSplitMergeSpec) !void {
@@ -1990,7 +1990,7 @@ fn runQsaDenseCausalNaxI8Paired(
 
     const sp = speed orelse return;
     const sp_outs = [_]qs.Tensor{out_v2.view};
-    const sp_pbufs = [_]harness.ParityBuffer{harness.parityBuffer(out_v2.view, "qsa27.out")};
+    const sp_pbufs = [_]harness.ParityBuffer{harness.parityBuffer("qsa27.out", out_v2.view)};
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &sp_outs, .grid = grid, .tg = tg };
     try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: qsa.legacy_qsa.DenseCausalNaxI8PairedSpec) !void {
@@ -2062,7 +2062,7 @@ fn runMoeAddSharedGate(
 
     const sp = speed orelse return;
     const sp_outs = [_]qs.Tensor{out_v2.view};
-    const sp_pbufs = [_]harness.ParityBuffer{harness.parityBuffer(out_v2.view, "moe14.out")};
+    const sp_pbufs = [_]harness.ParityBuffer{harness.parityBuffer("moe14.out", out_v2.view)};
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &sp_outs, .grid = grid, .tg = tg };
     try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: nax_int8.legacy_moe.MoeAddSharedGateSpec) !void {
@@ -2132,8 +2132,8 @@ fn runMoeGatherX(
     const sp = speed orelse return;
     const sp_outs = [_]qs.Tensor{ xqs_v2.view, xss_v2.view };
     const sp_pbufs = [_]harness.ParityBuffer{
-        harness.parityBuffer(xqs_v2.view, "moe19.xq_s"),
-        harness.parityBuffer(xss_v2.view, "moe19.xs_s"),
+        harness.parityBuffer("moe19.xq_s", xqs_v2.view),
+        harness.parityBuffer("moe19.xs_s", xss_v2.view),
     };
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &sp_outs, .grid = grid, .tg = tg };
     try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
@@ -2205,8 +2205,8 @@ fn runMoeSwigluQuant(
     const sp = speed orelse return;
     const sp_outs = [_]qs.Tensor{ aq_v2.view, as_v2.view };
     const sp_pbufs = [_]harness.ParityBuffer{
-        harness.parityBuffer(aq_v2.view, "moe3.act_q"),
-        harness.parityBuffer(as_v2.view, "moe3.act_s"),
+        harness.parityBuffer("moe3.act_q", aq_v2.view),
+        harness.parityBuffer("moe3.act_s", as_v2.view),
     };
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &sp_outs, .grid = grid, .tg = tg };
     try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
@@ -2315,8 +2315,8 @@ fn runMoeCoopStage1PreB256(
     const sp = speed orelse return;
     const sp_outs = [_]qs.Tensor{ aq_v2.view, as_v2.view };
     const sp_pbufs = [_]harness.ParityBuffer{
-        harness.parityBuffer(aq_v2.view, "moe20.act_q"),
-        harness.parityBuffer(as_v2.view, "moe20.act_s"),
+        harness.parityBuffer("moe20.act_q", aq_v2.view),
+        harness.parityBuffer("moe20.act_s", as_v2.view),
     };
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &sp_outs, .grid = grid, .tg = tg };
     try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
@@ -2425,7 +2425,7 @@ fn runHint4lRegdirectS1(
 
     const sp = speed orelse return;
     const sp_outs = [_]qs.Tensor{out_v2.view};
-    const sp_pbufs = [_]harness.ParityBuffer{harness.parityBuffer(out_v2.view, "h4_36.act_sw")};
+    const sp_pbufs = [_]harness.ParityBuffer{harness.parityBuffer("h4_36.act_sw", out_v2.view)};
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &sp_outs, .grid = grid, .tg = tg };
     try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: nax_int8.legacy_moe.Hint4lMoeRegdirectS1Spec) !void {
@@ -2536,7 +2536,7 @@ fn runHint4lRegdirectS2(
 
     const sp = speed orelse return;
     const sp_outs = [_]qs.Tensor{out_v2.view};
-    const sp_pbufs = [_]harness.ParityBuffer{harness.parityBuffer(out_v2.view, "h4_37.y2_sorted")};
+    const sp_pbufs = [_]harness.ParityBuffer{harness.parityBuffer("h4_37.y2_sorted", out_v2.view)};
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &sp_outs, .grid = grid, .tg = tg };
     try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: nax_int8.legacy_moe.Hint4lMoeRegdirectS2Spec) !void {
