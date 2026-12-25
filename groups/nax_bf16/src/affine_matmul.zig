@@ -636,7 +636,8 @@ pub fn planAffineMatmul(
     // run stock's thin NAX BF16 GEMM (`0` split-K scratch). 0-ULP vs stock `affine_dequantize` +
     // `bf16GemmMlxNax`.
     if (fmt.bits == 8 and (fmt.group_size == 64 or fmt.group_size == 128) and
-        m >= DQ_THIN_MIN_M and n <= DQ_THIN_MAX_N and (w_offset % 16) == 0)
+        m >= DQ_THIN_MIN_M and n <= DQ_THIN_MAX_N and (w_offset % 16) == 0 and
+        qs.mlx_nax_gemm.selectKind(m, n, k, true) == .thin)
     {
         const w_elems = std.math.mul(usize, @as(usize, n), @as(usize, k)) catch return error.InvalidShape;
         const scratch_bytes = std.math.mul(usize, w_elems, 2) catch return error.InvalidShape;
