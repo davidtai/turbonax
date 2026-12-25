@@ -574,16 +574,17 @@ test "gpu-qsa-split-select-parity: 0-ULP f32+f16 parity, causal/-inf/ties, auto 
     }
 
     // 2. Single-owner `encodeSelectAuto` routing verification:
-    //    - 64K M=12 stays single-TG;
-    //    - float32 with 24,576 <= nb <= 262,144 and M=1..15 uses split;
+    //    - below 64K (`nb < 16,384`) stays single-TG;
+    //    - float32 with 16,384 <= nb <= 262,144 and M=1..15 uses split;
     //    - float16 stays on single-TG (unraced dtype) and invalid packed policies fail closed before routing!
-    try runAutoRoutingCase(&ctx, .float32, 12, 16_384, 16_384 * RATIO, false);
-    try runAutoRoutingCase(&ctx, .float32, 1, 24_575, 24_575 * RATIO, false);
-    try runAutoRoutingCase(&ctx, .float32, 1, 24_576, 24_576 * RATIO, true);
-    try runAutoRoutingCase(&ctx, .float32, 15, 24_576, 24_576 * RATIO, true);
-    try runAutoRoutingCase(&ctx, .float32, 16, 24_576, 24_576 * RATIO, false);
-    try runAutoRoutingCase(&ctx, .float16, 8, 24_576, 24_576 * RATIO, false);
-    try runAutoRoutingCase(&ctx, .float16, 16, 24_576, 24_576 * RATIO, false);
+    try runAutoRoutingCase(&ctx, .float32, 1, 16_383, 16_383 * RATIO, false);
+    try runAutoRoutingCase(&ctx, .float32, 12, 16_383, 16_383 * RATIO, false);
+    try runAutoRoutingCase(&ctx, .float32, 1, 16_384, 16_384 * RATIO, true);
+    try runAutoRoutingCase(&ctx, .float32, 12, 16_384, 16_384 * RATIO, true);
+    try runAutoRoutingCase(&ctx, .float32, 15, 16_384, 16_384 * RATIO, true);
+    try runAutoRoutingCase(&ctx, .float32, 16, 16_384, 16_384 * RATIO, false);
+    try runAutoRoutingCase(&ctx, .float16, 8, 16_384, 16_384 * RATIO, false);
+    try runAutoRoutingCase(&ctx, .float16, 16, 16_384, 16_384 * RATIO, false);
 
     // Fail-closed policy check before routing: `.f16_t128_k512_d8` with nb=24,576 MUST return error.InvalidShape.
     {

@@ -1,6 +1,6 @@
 # qsa_select_split_core
 
-Two-stage 16-way split MSD-radix top-K block selector (`QsaSelectSplitLocalCore` + `QsaSelectSplitMergeCore`) for long-context QSA decode (`M = 1`), tree/linear verify (`M = 2..15`), and small-M prefill/follow-up chunks (`1 <= M <= 15`, `nb >= 24,576`, `K = 512`). Both cores support `float32` and `float16` scores via swappable loader hooks, enforce zero stack allocas (`allocas = 0`), and produce 0-ULP bit-exact output matching `QsaSelectPackedCore` (lowest block index wins ties, ascending output order, `2147483647` sentinel padding).
+Two-stage 16-way split MSD-radix top-K block selector (`QsaSelectSplitLocalCore` + `QsaSelectSplitMergeCore`) for long-context QSA decode (`M = 1`), tree/linear verify (`M = 2..15`), and small-M prefill/follow-up chunks (`1 <= M <= 15`, `nb >= 16,384`, `K = 512`). Both cores support `float32` and `float16` scores via swappable loader hooks, enforce zero stack allocas (`allocas = 0`), and produce 0-ULP bit-exact output matching `QsaSelectPackedCore` (lowest block index wins ties, ascending output order, `2147483647` sentinel padding).
 
 ## Graph
 
@@ -40,7 +40,7 @@ flowchart LR
 - **Stage 1 (`encodeSelectSplitLocal`):** Grid `(16, seq_len, 1)`, TG `(512, 1, 1)`, SMEM `2,208 B` (`selectSplitLocalSmemBytes(512)`).
 - **Stage 2 (`encodeSelectSplitMerge`):** Grid `(1, seq_len, 1)`, TG `(1024, 1, 1)`, SMEM `2,336 B` (`selectSplitMergeSmemBytes(1024)`).
 - **Barrier:** `encodeSelectSplit` issues `enc.memoryBarrierBuffers()` between Stage 1 and Stage 2; caller issues barriers before reading `ids` or reusing `scores`/`local_ids`.
-- **Switch rule (`shouldUseSplitSelect` in `groups/qsa/src/score_select.zig`):** selects split iff `topk == 512 and 1 <= seq_len <= 15 and nb >= 24,576` (96K tokens). Backed by M5 Ultra `race: qsa select` (`1.13x–3.54x` across `96K..1M` for all `M = 1..15`; keeps `64K, M = 12` at `0.94x` on single-TG `encodeSelectPacked`).
+- **Switch rule (`shouldUseSplitSelect` in `groups/qsa/src/score_select.zig`):** selects split iff `dtype == .float32 and topk == 512 and 1 <= seq_len <= 15 and 16,384 <= nb <= 262,144` (64K..1M tokens). Backed by M5 Ultra KGDAG `race: qsa select` (`> 1.0x` at 64K and `1.6x–6.0x` across `128K..1M` for all `M = 1..15`; `< 64K` stays on single-TG `encodeSelectPacked`).
 
 ## Exactness
 
