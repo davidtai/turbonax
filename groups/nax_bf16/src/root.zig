@@ -19,6 +19,9 @@ pub const q4_row_inv = @import("q4_row_inv_dispatch.zig");
 pub const sigtab_gates = @import("sigtab_gates_dispatch.zig");
 pub const row_exact_qmv_graphs = @import("row_exact_qmv_graphs.zig");
 pub const row_exact_qmv = @import("row_exact_qmv_dispatch.zig");
+pub const row_exact_bf16_gemv_graphs = @import("row_exact_bf16_gemv_graphs.zig");
+pub const row_exact_bf16_gemv = @import("row_exact_bf16_gemv_dispatch.zig");
+pub const encodeRowExactBf16Gemv = row_exact_bf16_gemv.encodeRowExactBf16Gemv;
 
 pub const AffineFormat = graphs.AffineFormat;
 
@@ -92,14 +95,16 @@ pub fn allServedBundles() []const qs.KernelBundle {
         const emb = embed_gather.allServedBundles();
         const md = moe_decode.allServedBundles();
         const rq = row_exact_qmv.allServedBundles();
+        const rb = row_exact_bf16_gemv.allServedBundles();
         const combined = blk: {
-            var arr: [mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len + rq.len]qs.KernelBundle = undefined;
+            var arr: [mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len + rq.len + rb.len]qs.KernelBundle = undefined;
             @memcpy(arr[0..mm.len], mm);
             @memcpy(arr[mm.len .. mm.len + dq.len], dq);
             @memcpy(arr[mm.len + dq.len .. mm.len + dq.len + emb.len], emb);
             @memcpy(arr[mm.len + dq.len + emb.len .. mm.len + dq.len + emb.len + md.len], md);
             @memcpy(arr[mm.len + dq.len + emb.len + md.len .. mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len], &OQ4E_BUNDLES);
-            @memcpy(arr[mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len ..], rq);
+            @memcpy(arr[mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len .. mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len + rq.len], rq);
+            @memcpy(arr[mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len + rq.len ..], rb);
             break :blk arr;
         };
     };
@@ -120,4 +125,6 @@ test {
     std.testing.refAllDecls(sigtab_gates);
     std.testing.refAllDecls(row_exact_qmv_graphs);
     std.testing.refAllDecls(row_exact_qmv);
+    std.testing.refAllDecls(row_exact_bf16_gemv_graphs);
+    std.testing.refAllDecls(row_exact_bf16_gemv);
 }

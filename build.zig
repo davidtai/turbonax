@@ -1449,6 +1449,30 @@ pub fn build(b: *std.Build) void {
         gpu_staging_ports_gate_step.dependOn(&fail.step);
     }
 
+    // oQ4e Verify Parity Gate (M=2..8 vs M=1, RED on old path)
+    const oq4e_verify_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_oq4e_verify_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const oq4e_verify_parity_test = b.addTest(.{
+        .name = "gpu-oq4e-verify-parity",
+        .root_module = oq4e_verify_parity_mod,
+    });
+    const gpu_oq4e_verify_parity_compile_step = b.step("gpu-oq4e-verify-parity-compile", "Compile oQ4e M=2..8 verify parity GPU gate without running");
+    gpu_oq4e_verify_parity_compile_step.dependOn(&oq4e_verify_parity_test.step);
+
+    const gpu_oq4e_verify_parity_step = b.step("gpu-oq4e-verify-parity", "Run oQ4e M=2..8 vs M=1 GPU verify parity gate (RED on old path)");
+    const run_oq4e_verify_parity = b.addRunArtifact(oq4e_verify_parity_test);
+    run_oq4e_verify_parity.has_side_effects = true;
+    gpu_oq4e_verify_parity_step.dependOn(&run_oq4e_verify_parity.step);
+
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
     const check_step = b.step("suite-check", "Compile the GPU suite over the pinned kit, no binary and no MLX: -Dsuite");

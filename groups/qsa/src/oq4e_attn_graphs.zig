@@ -20,6 +20,8 @@ pub const AttnOq4eDenseSdpaChainsParams = params.HostParamsType(graph_qsa_oq4e_d
 
 pub const AttnOq4eDenseSdpaCombineParams = params.HostParamsType(graph_qsa_oq4e_dense_sdpa_p1_combine_bf16.single);
 
+pub const AttnOq4eGateMulParams = params.HostParamsType(graph_qsa_oq4e_attn_gate_mul_bf16.single);
+
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
@@ -497,3 +499,93 @@ fn makeCombineGraph(
 
 pub const graph_qsa_oq4e_dense_sdpa_p1_combine_bf16 = makeCombineGraph("qsa_oq4e_dense_sdpa_p1_combine_bf16", &node_p1_combine_in, 0);
 pub const graph_qsa_oq4e_dense_sdpa_p2_combine_bf16 = makeCombineGraph("qsa_oq4e_dense_sdpa_p2_combine_bf16", &node_p2_combine_in, P2_COMBINE_SMEM_BYTES);
+
+// ── Unrotated BF16 Attention Transpose + Sigmoid-Gate Graph (Sparse QSA / MTP) ─
+
+const node_gate_mul_in = tree.KernelNode.init(
+    "qsa_oq4e_attn_gate_mul_in",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "attn_out", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "gate_sig", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 256,
+        .cpp_symbol = "AttnOq4eGateMulLoader",
+        .cpp_header = CORE_HDR,
+    },
+    refStub("AttnOq4eGateMulLoader"),
+    METAL_ONLY,
+    null,
+    null,
+);
+
+const node_gate_mul_store = tree.KernelNode.init(
+    "qsa_oq4e_attn_gate_mul_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 256,
+        .cpp_symbol = "AttnOq4eGateMulStore",
+        .cpp_header = CORE_HDR,
+    },
+    refStub("AttnOq4eGateMulStore"),
+    METAL_ONLY,
+    null,
+    null,
+);
+
+pub const graph_qsa_oq4e_attn_gate_mul_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_oq4e_attn_gate_mul_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 256,
+                .cpp_symbol = "QsaOq4eAttnGateMulCore",
+                .cpp_header = CORE_HDR,
+            },
+            CONSTRAINTS,
+            0,
+            refStub("QsaOq4eAttnGateMulCore"),
+            METAL_ONLY,
+            .{ .in = &node_gate_mul_in, .store = &node_gate_mul_store },
+            makeSlots(VT_BF16, VT_BF16, VT_F32, VT_BF16),
+        ),
+    },
+};

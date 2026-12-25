@@ -237,6 +237,21 @@ struct AttnDenseSdpaPlan2ChainsStore {
     }
 };
 
+struct AttnOq4eGateMulLoader {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_attn_out[ctx.col_idx];
+    }
+};
+
+struct AttnOq4eGateMulStore {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        (void)ctx;
+        return qs_f32_to_bf16(v);
+    }
+};
+
 } // namespace qs_hooks
 
 namespace qs_cores {
@@ -721,6 +736,48 @@ struct AttnOq4eDenseSdpaCombineCore {
         (void)b;
         (void)p;
         (void)qs_smem;
+#endif
+    }
+};
+
+// Unrotated BF16 Attention Transpose + Sigmoid-Gate Core (`QsaOq4eAttnGateMulCore`):
+// Reads `[1, HQ=16, M, 256]` bf16 SDPA output (e.g. from `QsaSmallSMergeCore`) and
+// pre-sigmoided `gate_sig [M, 4096]` bf16 (from `AttnOq4ePrepQkCore`), writes unrotated
+// `out [M, 4096]` bf16 using exact `bfloat(a) * gate_sig` (0 B SMEM, 0 stack allocas).
+// Grid: `(16, M, 1)`, Threadgroup: `(32, 1, 1)`.
+struct QsaOq4eAttnGateMulCore {
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__)
+        const uint head = QS_BLOCK_IDX_X();
+        const uint row = QS_BLOCK_IDX_Y();
+        const uint m_rows = p.qs__op_m_rows;
+        if (head >= 16u || row >= m_rows) return;
+
+        const uint lane = QS_HW_LANE_ID();
+        const uint d_off = lane * 8u;
+        const size_t a_base = (size_t(head) * size_t(m_rows) + size_t(row)) * 256u + size_t(d_off);
+        const size_t o_base = (size_t(row) * 16u + size_t(head)) * 256u + size_t(d_off);
+
+        const device bfloat* attn_out = reinterpret_cast<const device bfloat*>(b.qs__op_attn_out);
+        const device bfloat* gate = reinterpret_cast<const device bfloat*>(b.qs__op_gate_sig);
+        device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_out);
+
+        out[o_base + 0u] = attn_out[a_base + 0u] * gate[o_base + 0u];
+        out[o_base + 1u] = attn_out[a_base + 1u] * gate[o_base + 1u];
+        out[o_base + 2u] = attn_out[a_base + 2u] * gate[o_base + 2u];
+        out[o_base + 3u] = attn_out[a_base + 3u] * gate[o_base + 3u];
+        out[o_base + 4u] = attn_out[a_base + 4u] * gate[o_base + 4u];
+        out[o_base + 5u] = attn_out[a_base + 5u] * gate[o_base + 5u];
+        out[o_base + 6u] = attn_out[a_base + 6u] * gate[o_base + 6u];
+        out[o_base + 7u] = attn_out[a_base + 7u] * gate[o_base + 7u];
+#else
+        (void)b;
+        (void)p;
 #endif
     }
 };
