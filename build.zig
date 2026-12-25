@@ -945,6 +945,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_quant", .module = quant_mod },
         },
     });
     const issue38_parity_test = b.addTest(.{
@@ -956,6 +957,30 @@ pub fn build(b: *std.Build) void {
     const run_issue38_parity = b.addRunArtifact(issue38_parity_test);
     run_issue38_parity.has_side_effects = true;
     gpu_issue38_parity_step.dependOn(&run_issue38_parity.step);
+
+    // Issue #38 paired GPU kernel timing benchmark (GDN verify, QSA extra, HINT4L M=4..8 vs grouped)
+    const issue38_bench_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_issue38_draft_parity_bench.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    const issue38_bench_exe = b.addExecutable(.{
+        .name = "turbonax-issue38-bench",
+        .root_module = issue38_bench_mod,
+    });
+    const build_issue38_bench_step = b.step("build-issue38-bench", "Compile Issue #38 paired GPU timing benchmark without running it");
+    const install_issue38_bench = b.addInstallArtifact(issue38_bench_exe, .{});
+    build_issue38_bench_step.dependOn(&install_issue38_bench.step);
+    const gpu_issue38_bench_step = b.step("gpu-issue38-bench", "Run Issue #38 paired GPU kernel timing benchmark");
+    const run_issue38_bench = b.addRunArtifact(issue38_bench_exe);
+    run_issue38_bench.has_side_effects = true;
+    gpu_issue38_bench_step.dependOn(&run_issue38_bench.step);
 
     // PR #15 DFlash2 + M=4..8 MoE + GDN linear/tree verify + Q2 LM-head GPU gate
     const v1_dflash2_wf = b.addWriteFiles();
