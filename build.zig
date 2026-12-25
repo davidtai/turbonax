@@ -34,6 +34,14 @@ const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/hint4l_moe_hot_s2_ws_bf16_core.qkh.hpp",
     "groups/nax_int8/kernels/moe_dense_stage1_b256_core.qkh.hpp",
     "groups/nax_int8/kernels/q2_lm_head_core.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_luts.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_moe_core.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_moe_det_i32_core.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_moe_router_core.qkh.hpp",
     "groups/qsa/kernels/qsa_prep_idx_q_core.qkh.hpp",
     "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp",
     "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp",
@@ -48,6 +56,9 @@ const v2_kernel_units = [_][]const u8{
     "groups/qsa/kernels/qsa_score_decode_core.qkh.hpp",
     "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp",
     "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_bf16_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp",
+    "groups/qsa/kernels/qsa_int8_row_quant_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_replay_core.qkh.hpp",
     "groups/gdn/kernels/gdn_decode_1disp_core.qkh.hpp",
     "groups/gdn/kernels/gdn_verify_1disp_core.qkh.hpp",
@@ -75,6 +86,11 @@ const v2_kernel_units = [_][]const u8{
     "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp",
     "groups/nax_bf16/kernels/nax_bf16_embed_gather_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_narrow_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_moe_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_q4_row_invariant_core.qkh.hpp",
+    "groups/nax_bf16/kernels/nax_bf16_sigtab_gates_core.qkh.hpp",
 };
 
 const qs_fusion_kernel_units = [_][]const u8{
@@ -1108,6 +1124,19 @@ pub fn build(b: *std.Build) void {
     run_moe_inline_crossover_gpu.has_side_effects = true;
     gpu_moe_inline_crossover_gate_step.dependOn(&run_moe_inline_crossover_gpu.step);
 
+    const no_float_atomics_test = b.addTest(.{
+        .name = "turbonax-no-float-atomics-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/no_float_atomics_test.zig"),
+            .target = host_target,
+            .optimize = optimize,
+        }),
+    });
+    const run_no_float_atomics = b.addRunArtifact(no_float_atomics_test);
+    run_no_float_atomics.setCwd(b.path("."));
+    v2_step.dependOn(&run_no_float_atomics.step);
+    step.dependOn(&run_no_float_atomics.step);
+
     // Parameterized MLX Affine BF16 Matmul + Row-Selective Embedding Gather GPU Parity & Speed Gate
     const nax_bf16_affine_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_nax_bf16_affine_gate.zig"),
@@ -1141,6 +1170,42 @@ pub fn build(b: *std.Build) void {
     const run_nax_bf16_affine_gpu = b.addRunArtifact(nax_bf16_affine_abba_test);
     run_nax_bf16_affine_gpu.has_side_effects = true;
     gpu_nax_bf16_affine_gate_step.dependOn(&run_nax_bf16_affine_gpu.step);
+
+    // Deterministic BF16/Q4_G64 MoE Stage-2 Scatter Gate (#77: 20x repeatability + overflow f64 oracle + report-only speed)
+    const bf16_moe_det_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_bf16_moe_det_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    const bf16_moe_det_parity_test = b.addTest(.{
+        .name = "turbonax-bf16-moe-det-parity",
+        .root_module = bf16_moe_det_gate_mod,
+        .filters = &.{"gpu-bf16-moe-det-parity:"},
+    });
+    const bf16_moe_det_gate_test = b.addTest(.{
+        .name = "turbonax-bf16-moe-det-gate",
+        .root_module = bf16_moe_det_gate_mod,
+        .filters = &.{"gpu-bf16-moe-det-gate:"},
+    });
+    const gpu_bf16_moe_det_compile_step = b.step("gpu-bf16-moe-det-compile", "Compile deterministic BF16/Q4_G64 MoE scatter parity and repeatability gate");
+    gpu_bf16_moe_det_compile_step.dependOn(&bf16_moe_det_parity_test.step);
+    gpu_bf16_moe_det_compile_step.dependOn(&bf16_moe_det_gate_test.step);
+
+    const gpu_bf16_moe_det_parity_step = b.step("gpu-bf16-moe-det-parity", "Run deterministic BF16/Q4_G64 MoE scatter overflow f64 oracle & repeatability parity");
+    const run_bf16_moe_det_parity = b.addRunArtifact(bf16_moe_det_parity_test);
+    run_bf16_moe_det_parity.has_side_effects = true;
+    gpu_bf16_moe_det_parity_step.dependOn(&run_bf16_moe_det_parity.step);
+
+    const gpu_bf16_moe_det_gate_step = b.step("gpu-bf16-moe-det-gate", "Run deterministic BF16/Q4_G64 MoE scatter 20x repeatability + positive control + speed report");
+    const run_bf16_moe_det_gate = b.addRunArtifact(bf16_moe_det_gate_test);
+    run_bf16_moe_det_gate.has_side_effects = true;
+    gpu_bf16_moe_det_gate_step.dependOn(&run_bf16_moe_det_gate.step);
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");

@@ -15,6 +15,9 @@ pub const hint4l_moe_grouped = @import("hint4l_moe_grouped.zig");
 pub const hint4l_moe_hybrid = @import("hint4l_moe_hybrid.zig");
 pub const moe_dense_stage1 = @import("moe_dense_stage1.zig");
 pub const q2_lm_head = @import("q2_lm_head.zig");
+pub const generic_dispatch = @import("generic_dispatch.zig");
+pub const moe_det_i32 = @import("moe_det_i32.zig");
+pub const moe_router = @import("moe_router_decode.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
 pub const GemvSpec = dispatch.GemvSpec;
@@ -117,4 +120,7 @@ test {
     _ = hint4l_moe_hybrid;
     _ = moe_dense_stage1;
     _ = q2_lm_head;
+    _ = generic_dispatch;
+    _ = moe_det_i32;
+    _ = moe_router;
 }

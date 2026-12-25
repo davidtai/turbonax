@@ -47,6 +47,15 @@ fn resolveGraphMathMode(rid: []const u8, entry: anytype) !served_table.MathMode 
             }
         }
     }
+    if (@hasField(@TypeOf(entry), "unserved_math_mode")) {
+        if (entry.unserved_math_mode) |um| {
+            if (resolved != null) return error.ConflictingServedMathMode;
+            if (std.mem.eql(u8, um, "fast")) return .fast;
+            if (std.mem.eql(u8, um, "mlx_safe")) return .mlx_safe;
+            if (std.mem.eql(u8, um, "precise")) return .precise;
+            return error.InvalidUnservedMathMode;
+        }
+    }
     return resolved orelse .mlx_safe;
 }
 
@@ -121,6 +130,43 @@ fn resolveLocalIncludes(
     return out.toOwnedSlice(allocator);
 }
 
+fn injectBf16TileLayout(
+    allocator: std.mem.Allocator,
+    hdr: []const u8,
+    layout: nax_bf16_graphs.Bf16TileLayout,
+) ![]u8 {
+    if (std.mem.indexOf(u8, hdr, "TRANSPOSE_B") != null) {
+        return allocator.dupe(u8, hdr);
+    }
+    const anchor = "    struct Tile {\n";
+    const start = std.mem.indexOf(u8, hdr, anchor) orelse return error.MissingTileStruct;
+    const end_rel = std.mem.indexOf(u8, hdr[start..], "    };\n") orelse return error.MissingTileStructEnd;
+    const insert_at = start + end_rel;
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll(hdr[0..insert_at]);
+    try w.print(
+        "        QS_STATIC_CONSTEXPR bool TRANSPOSE_B = {s};\n" ++
+            "        QS_STATIC_CONSTEXPR bool ALIGN_M = {s};\n" ++
+            "        QS_STATIC_CONSTEXPR bool ALIGN_N = {s};\n" ++
+            "        QS_STATIC_CONSTEXPR bool ALIGN_K = {s};\n" ++
+            "        QS_STATIC_CONSTEXPR qs_u32 WM = {d}u;\n" ++
+            "        QS_STATIC_CONSTEXPR qs_u32 WN = {d}u;\n",
+        .{
+            if (layout.transpose_b) "true" else "false",
+            if (layout.align_m) "true" else "false",
+            if (layout.align_n) "true" else "false",
+            if (layout.align_k) "true" else "false",
+            layout.wm,
+            layout.wn,
+        },
+    );
+    try w.writeAll(hdr[insert_at..]);
+    return aw.toOwnedSlice();
+}
+
 fn injectGemvTile(
     allocator: std.mem.Allocator,
     hdr: []const u8,
@@ -176,7 +222,12 @@ fn emitOneGraph(
     };
     const hdr_raw = try codegen.emitRootHeaderBody(allocator, root, abi, .fast_lossless, .metal);
     defer allocator.free(hdr_raw);
-    const hdr = if (comptime @hasField(@TypeOf(entry), "gemv_tile")) blk_hdr: {
+    const hdr = if (comptime @hasField(@TypeOf(entry), "layout")) blk_lay: {
+        if (entry.layout) |lay| {
+            break :blk_lay try injectBf16TileLayout(allocator, hdr_raw, lay);
+        }
+        break :blk_lay try allocator.dupe(u8, hdr_raw);
+    } else if (comptime @hasField(@TypeOf(entry), "gemv_tile")) blk_hdr: {
         if (entry.gemv_tile) |gt| {
             break :blk_hdr try injectGemvTile(allocator, hdr_raw, gt);
         }

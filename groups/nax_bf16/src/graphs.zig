@@ -67,8 +67,36 @@ pub const AffineFormat = struct {
     }
 };
 
+const oq4e = @import("oq4e_graphs.zig");
+
+pub const Bf16TileLayout = oq4e.Bf16TileLayout;
+pub const graph_nax_bf16_gemm_nt_bf16 = oq4e.graph_nax_bf16_gemm_nt_bf16;
+pub const graph_nax_bf16_gemm_q4_g64_bf16 = oq4e.graph_nax_bf16_gemm_q4_g64_bf16;
+pub const graph_nax_bf16_narrow_nt_bf16 = oq4e.graph_nax_bf16_narrow_nt_bf16;
+pub const graph_nax_bf16_moe_nt_bf16 = oq4e.graph_nax_bf16_moe_nt_bf16;
+pub const graph_nax_bf16_moe_nt_scatter_det_i32 = oq4e.graph_nax_bf16_moe_nt_scatter_det_i32;
+pub const graph_nax_bf16_moe_q4_g64_bf16 = oq4e.graph_nax_bf16_moe_q4_g64_bf16;
+pub const graph_nax_bf16_moe_q4_g64_scatter_det_i32 = oq4e.graph_nax_bf16_moe_q4_g64_scatter_det_i32;
+pub const graph_nax_bf16_q4_g64_row_inv_bf16 = oq4e.graph_nax_bf16_q4_g64_row_inv_bf16;
+pub const graph_nax_bf16_q4_g64_row_inv_f16 = oq4e.graph_nax_bf16_q4_g64_row_inv_f16;
+pub const graph_nax_bf16_q4_g64_row_inv_f32 = oq4e.graph_nax_bf16_q4_g64_row_inv_f32;
+pub const graph_nax_bf16_sigtab_sigmoid_gate_mul_bf16 = oq4e.graph_nax_bf16_sigtab_sigmoid_gate_mul_bf16;
+pub const graph_nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16 = oq4e.graph_nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16;
+pub const graph_nax_bf16_sigtab_swiglu_bf16 = oq4e.graph_nax_bf16_sigtab_swiglu_bf16;
+pub const graph_nax_bf16_sigtab_swiglu_joined_bf16 = oq4e.graph_nax_bf16_sigtab_swiglu_joined_bf16;
+
+pub const NaxBf16GemmParams = oq4e.NaxBf16GemmParams;
+pub const NaxBf16MoeParams = oq4e.NaxBf16MoeParams;
+pub const Q4RowInvParams = oq4e.Q4RowInvParams;
+pub const SigtabGateMulParams = oq4e.SigtabGateMulParams;
+pub const SigtabStridedGateMulParams = oq4e.SigtabStridedGateMulParams;
+pub const SigtabSwigluParams = oq4e.SigtabSwigluParams;
+pub const SigtabSwigluJoinedParams = oq4e.SigtabSwigluJoinedParams;
+
 pub const GraphEntry = struct {
     graph: tree.Graph,
+    layout: ?Bf16TileLayout = null,
+    unserved_math_mode: ?[]const u8 = null,
 };
 
 const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .int32, .uint32 };
@@ -341,11 +369,23 @@ pub const graph_embed_q8_g128_bf16 = makeEmbedGatherGraph(8, 128);
 pub const graph_embed_q6_g64_bf16 = makeEmbedGatherGraph(6, 64);
 pub const graph_embed_q4_g32_bf16 = makeEmbedGatherGraph(4, 32);
 
-pub const GRAPHS = [_]GraphEntry{
+const EMBED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_embed_q8_g64_bf16 },
     .{ .graph = graph_embed_q8_g128_bf16 },
     .{ .graph = graph_embed_q6_g64_bf16 },
     .{ .graph = graph_embed_q4_g32_bf16 },
+};
+
+pub const GRAPHS = EMBED_GRAPHS ++ blk: {
+    var out: [oq4e.GRAPHS.len]GraphEntry = undefined;
+    for (oq4e.GRAPHS, 0..) |e, i| {
+        out[i] = .{
+            .graph = e.graph,
+            .layout = e.layout,
+            .unserved_math_mode = e.math_mode,
+        };
+    }
+    break :blk out;
 };
 
 // Comptime graph validation & ABI layout checks.

@@ -227,6 +227,30 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "dense_i8_fold_64x128_sg8_s0_k2048_bf16", 2 },
     .{ "dense_i8_narrow_16x64_sg4_bf16", 1 },
     .{ "dense_i8_narrow_16x64_sg4_xsbm_bf16", 1 },
+    // Migrated oQ4e / generic NAX BF16, BF16 QSA, and generic NAX INT8 kernels from
+    // `feat/v2-composable-qwen4` (exact measured AGX-deferred mid-end allocas; all other
+    // migrated kernels — including `nax_bf16_gemm_nt_bf16`, `nax_bf16_narrow_nt_bf16`,
+    // `nax_bf16_moe_nt_*`, `nax_bf16_q4_row_inv_*`, `nax_bf16_sigtab_*`, `qsa_score_bf16`,
+    // `qsa_int8_row_quant*`, `nax_int8_gemv_hint4l_g16_m1_bf16`, `nax_int8_moe_det_i32_finalize*`
+    // — enforce 0 stack allocas).
+    .{ "nax_bf16_gemm_q4_g64_bf16", 4 },
+    .{ "nax_bf16_moe_q4_g64_bf16", 7 },
+    .{ "nax_bf16_moe_q4_g64_scatter_det_i32", 4 },
+    .{ "nax_int8_gemm_hint4l_g16_bf16", 2 },
+    .{ "nax_int8_gemm_i8_b256f_bf16", 2 },
+    .{ "nax_int8_moe_hint4l_g16_bf16", 2 },
+    .{ "nax_int8_moe_hint4l_g16_scatter_det5", 2 },
+    .{ "nax_int8_moe_hint4l_g16_scatter_det_i32", 2 },
+    .{ "nax_int8_moe_i8_b256f_bf16", 2 },
+    .{ "nax_int8_moe_i8_b256f_scatter_det5", 2 },
+    .{ "nax_int8_moe_i8_b256f_scatter_det_i32", 2 },
+    .{ "nax_int8_moe_router_decode_bf16", 4 },
+    .{ "nax_int8_moe_router_decode_f32", 4 },
+    .{ "nax_int8_narrow_m16_bn64_bf16", 1 },
+    .{ "qsa_gather_decode_merge_bf16", 3 },
+    .{ "qsa_gather_decode_partial_bf16", 12 },
+    .{ "qsa_gather_prefill_bf16", 2 },
+    .{ "qsa_select_topk", 6 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a

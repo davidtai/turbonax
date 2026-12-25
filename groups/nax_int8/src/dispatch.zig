@@ -164,6 +164,7 @@ const GEMV_METAL_KERNELS: [TOTAL_GEMV_KERNELS][:0]const u8 = blk: {
     for (graphs.GRAPHS) |entry| {
         if (entry.gemv_tile == null) continue;
         const rid = entry.graph.single.id();
+        if (!std.mem.startsWith(u8, rid, "nax_int8_gemv_i8_b256f_")) continue;
         fns[i] = @field(fusion_gen, rid ++ "_metal_fn");
         i += 1;
     }
@@ -183,8 +184,10 @@ const GEMV_NSG4_BF16_BUNDLES: [MAX_COMPILED_BM]qs.KernelBundle = blk: {
     var bundles: [MAX_COMPILED_BM]qs.KernelBundle = undefined;
     for (graphs.GRAPHS) |entry| {
         const tile = entry.gemv_tile orelse continue;
+        const rid = entry.graph.single.id();
+        if (!std.mem.startsWith(u8, rid, "nax_int8_gemv_i8_b256f_")) continue;
         if (tile.rpt == 1 and !tile.out_f32) {
-            bundles[tile.bm - 1] = makeBundle(entry.graph.single.id());
+            bundles[tile.bm - 1] = makeBundle(rid);
         }
     }
     break :blk bundles;
@@ -196,8 +199,10 @@ const GEMV_FAST1_F32_BUNDLES: [FAST1_MAX_BM]qs.KernelBundle = blk: {
     var bundles: [FAST1_MAX_BM]qs.KernelBundle = undefined;
     for (graphs.GRAPHS) |entry| {
         const tile = entry.gemv_tile orelse continue;
+        const rid = entry.graph.single.id();
+        if (!std.mem.startsWith(u8, rid, "nax_int8_gemv_i8_b256f_")) continue;
         if (tile.rpt == 2 and tile.out_f32) {
-            bundles[tile.bm - 1] = makeBundle(entry.graph.single.id());
+            bundles[tile.bm - 1] = makeBundle(rid);
         }
     }
     break :blk bundles;
@@ -207,8 +212,10 @@ const GEMV_NSG4_F32_BUNDLES: [MAX_COMPILED_BM - FAST1_MAX_BM]qs.KernelBundle = b
     var bundles: [MAX_COMPILED_BM - FAST1_MAX_BM]qs.KernelBundle = undefined;
     for (graphs.GRAPHS) |entry| {
         const tile = entry.gemv_tile orelse continue;
+        const rid = entry.graph.single.id();
+        if (!std.mem.startsWith(u8, rid, "nax_int8_gemv_i8_b256f_")) continue;
         if (tile.rpt == 1 and tile.out_f32) {
-            bundles[tile.bm - FAST1_MAX_BM - 1] = makeBundle(entry.graph.single.id());
+            bundles[tile.bm - FAST1_MAX_BM - 1] = makeBundle(rid);
         }
     }
     break :blk bundles;
@@ -320,10 +327,11 @@ pub fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usi
 }
 
 test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain bounds" {
-    // All compiled BM/RPT/dtype graphs share the exact same buffer & params ABI layout.
+    // All compiled BM/RPT/dtype INT8 B256F GEMV graphs share the exact same buffer & params ABI layout.
     inline for (graphs.GRAPHS) |entry| {
         const root = entry.graph.single;
         if (root != .gemv) continue;
+        if (comptime !std.mem.startsWith(u8, root.id(), "nax_int8_gemv_i8_b256f_")) continue;
         try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(root, "x_in"));
         try std.testing.expectEqual(@as(u32, 1), comptime bufSlot(root, "w_q"));
         try std.testing.expectEqual(@as(u32, 2), comptime bufSlot(root, "w_s"));
