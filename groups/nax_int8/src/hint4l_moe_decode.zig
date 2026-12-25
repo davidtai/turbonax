@@ -589,7 +589,8 @@ fn encodeHint4lMoeDecodeS2Impl(
     const v = try op_contract.validate(&HINT4L_DECODE_S2_CONTRACT, .metal, &facts, {});
     if (exact_grouped) {
         if (!op_contract.isByteOffsetAligned(facts.get(.act_rot).?, 16) or
-            !op_contract.isByteOffsetAligned(facts.get(.w_dn).?, 16))
+            !op_contract.isByteOffsetAligned(facts.get(.w_dn).?, 16) or
+            !op_contract.isByteOffsetAligned(facts.get(.w_sdn).?, 16))
             return error.InvalidShape;
     }
     const tg: [3]u32 = if (exact_grouped) .{ 128, 1, 1 } else .{ S2_NT, 1, 1 };

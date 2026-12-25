@@ -655,155 +655,84 @@ test "gpu-issue38-parity: Hint4lMoeDecode S1+S2 M=4..8 matches per-token M=1 0-U
     defer step_arena.deinit();
 
     // Test ALL M=2..8 against per-token M=1 (DecodeS1Exact + DecodeS2Exact):
-    //   - M=2..3: DecodeS1Exact + DecodeS2Exact
+    //   - M=2..3: DecodeS1Exact + DecodeS2Exact (distinct experts)
     //   - M=4..8: GroupedS1 + encodeGemv(shared S1) + GroupedS2F32 + encodeGemv(shared S2) + SumTopkSharedF32
-    for ([_]u32{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
-        try step_arena.reset();
-        const x_rot = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s1_k) }, .bfloat16);
-        const inds = try step_arena.allocTensor(&.{@intCast(m * topk)}, .uint32);
-        const scores = try step_arena.allocTensor(&.{@intCast(m * topk)}, .bfloat16);
-        const gate = try step_arena.allocTensor(&.{@intCast(m)}, .bfloat16);
-        const act_m = try step_arena.allocTensor(&.{ @intCast(m * (topk + 1)), @intCast(s2_inter) }, .bfloat16);
-        const out_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s2_kout) }, .bfloat16);
+    //             under BOTH distinct experts (p_hi - p_lo == 1) AND shared multi-pair experts
+    //             hitting every multiplicity 1..M (at M=8: exact counts {1,2,3,4,5,6,7,8}, exercising
+    //             single-pair, 2-pair tail, 2+1 tail, 4-pair loop, 4+1, 4+2, 4+2+1, and 2x4-pair loops).
+    const shared_table_m8 = [8][8]u32{
+        .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+        .{ 0, 1, 2, 3, 4, 5, 6, 8 },
+        .{ 0, 1, 2, 3, 4, 5, 9, 10 },
+        .{ 0, 1, 2, 3, 4, 11, 12, 13 },
+        .{ 0, 1, 2, 3, 14, 15, 16, 17 },
+        .{ 0, 1, 2, 18, 19, 20, 21, 22 },
+        .{ 0, 1, 23, 24, 25, 26, 27, 28 },
+        .{ 0, 29, 30, 31, 32, 33, 34, 35 },
+    };
 
-        fillBf16(x_rot.hostSlice(u16).?, 0x3804_1000 ^ m, 1.5);
-        fillBf16(scores.hostSlice(u16).?, 0x3804_2000 ^ m, 0.5);
-        fillBf16(gate.hostSlice(u16).?, 0x3804_3000 ^ m, 1.0);
-        fillBf16(act_m.hostSlice(u16).?, 0x3804_4000 ^ m, 1.5);
-        for (inds.hostSlice(u32).?, 0..) |*dst, idx| {
-            dst.* = @intCast((idx * 5 + m) % e_cnt);
-        }
+    for ([_]bool{ false, true }) |shared_multi_pair| {
+        for ([_]u32{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
+            if (shared_multi_pair and m < 4) continue;
+            try step_arena.reset();
+            const x_rot = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s1_k) }, .bfloat16);
+            const inds = try step_arena.allocTensor(&.{@intCast(m * topk)}, .uint32);
+            const scores = try step_arena.allocTensor(&.{@intCast(m * topk)}, .bfloat16);
+            const gate = try step_arena.allocTensor(&.{@intCast(m)}, .bfloat16);
+            const act_m = try step_arena.allocTensor(&.{ @intCast(m * (topk + 1)), @intCast(s2_inter) }, .bfloat16);
+            const out_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s2_kout) }, .bfloat16);
 
-        const y1_routed_m = try step_arena.allocTensor(&.{ @intCast(m * topk), @intCast(s1_n) }, .bfloat16);
-        const y1_shared_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s1_n) }, .bfloat16);
+            const seed_salt: u64 = if (shared_multi_pair) 0x55AA_0000 else 0;
+            fillBf16(x_rot.hostSlice(u16).?, 0x3804_1000 ^ m ^ seed_salt, 1.5);
+            fillBf16(scores.hostSlice(u16).?, 0x3804_2000 ^ m ^ seed_salt, 0.5);
+            fillBf16(gate.hostSlice(u16).?, 0x3804_3000 ^ m ^ seed_salt, 1.0);
+            fillBf16(act_m.hostSlice(u16).?, 0x3804_4000 ^ m ^ seed_salt, 1.5);
+            if (shared_multi_pair) {
+                const inds_s = inds.hostSlice(u32).?;
+                for (0..m) |tok| {
+                    for (0..topk) |t| {
+                        inds_s[tok * topk + t] = shared_table_m8[tok][t];
+                    }
+                }
+            } else {
+                for (inds.hostSlice(u32).?, 0..) |*dst, idx| {
+                    dst.* = @intCast((idx * 5 + m) % e_cnt);
+                }
+            }
 
-        if (m <= 3) {
-            const y1_m = try step_arena.allocTensor(&.{ @intCast(m * (topk + 1)), @intCast(s1_n) }, .bfloat16);
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            _ = try nax_int8.encodeHint4lMoeDecodeS1Exact(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_rot = x_rot, .w = w_s1, .ms = ms_s1, .ws = ws_s1, .inds = inds, .w_sgu = w_sgu, .ws_sgu = ws_sgu, .y = y1_m,
-            });
-            _ = try nax_int8.encodeHint4lMoeDecodeS2Exact(ctx.dev, &ctx.pipelines, &enc, .{
-                .act_rot = act_m, .w_dn = w_dn, .ms_dn = ms_dn, .ws_dn = ws_dn, .inds = inds, .scores = scores,
-                .w_sdn = w_sdn, .ws_sdn = ws_sdn, .gate = gate, .out = out_m,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-            @memcpy(y1_routed_m.hostSlice(u16).?, y1_m.hostSlice(u16).?[0 .. m * topk * s1_n]);
-            @memcpy(y1_shared_m.hostSlice(u16).?, y1_m.hostSlice(u16).?[m * topk * s1_n .. m * (topk + 1) * s1_n]);
-        } else {
-            const max_u: u32 = @min(m * topk, e_cnt);
-            const active_exp = try step_arena.allocTensor(&.{@intCast(max_u)}, .uint32);
-            const exp_off = try step_arena.allocTensor(&.{@intCast(max_u + 1)}, .uint32);
-            const num_active = try step_arena.allocTensor(&.{1}, .uint32);
-            const sorted_pair = try step_arena.allocTensor(&.{@intCast(m * topk)}, .uint32);
-            const y2_f32 = try step_arena.allocTensor(&.{ @intCast(m * topk), @intCast(s2_kout) }, .float32);
-            const sh_act_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s2_inter) }, .bfloat16);
-            const sh_down_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s2_kout) }, .bfloat16);
-            const act_routed_m = try step_arena.allocTensor(&.{ @intCast(m * topk), @intCast(s2_inter) }, .bfloat16);
-            @memcpy(act_routed_m.hostSlice(u16).?, act_m.hostSlice(u16).?[0 .. m * topk * s2_inter]);
-            @memcpy(sh_act_m.hostSlice(u16).?, act_m.hostSlice(u16).?[m * topk * s2_inter .. m * (topk + 1) * s2_inter]);
-            const scores_2d = try qs.Tensor.initContiguous(scores.mtlBuf(), scores.byteOffset(), scores.hostPtr(), &.{ @intCast(m), @intCast(topk) }, .bfloat16);
+            const y1_routed_m = try step_arena.allocTensor(&.{ @intCast(m * topk), @intCast(s1_n) }, .bfloat16);
+            const y1_shared_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s1_n) }, .bfloat16);
 
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            _ = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
-                .inds = inds, .active_exp = active_exp, .exp_off = exp_off, .num_active = num_active, .sorted_pair = sorted_pair,
-            });
-            _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_in = x_rot, .w_q = w_sgu, .w_s = ws_sgu, .y_out = y1_shared_m,
-            });
-            _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_in = sh_act_m, .w_q = w_sdn, .w_s = ws_sdn, .y_out = sh_down_m,
-            });
-            enc.memoryBarrierBuffers();
-            _ = try nax_int8.encodeHint4lMoeGroupedS1(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_rot = x_rot, .w = w_s1, .ms = ms_s1, .ws = ws_s1,
-                .active_exp = active_exp, .exp_off = exp_off, .num_active = num_active, .sorted_pair = sorted_pair,
-                .y = y1_routed_m,
-            });
-            _ = try nax_int8.encodeHint4lMoeGroupedS2F32(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_rot = act_routed_m, .w = w_dn, .ms = ms_dn, .ws = ws_dn,
-                .active_exp = active_exp, .exp_off = exp_off, .num_active = num_active, .sorted_pair = sorted_pair,
-                .scores = scores_2d, .y = y2_f32,
-            });
-            enc.memoryBarrierBuffers();
-            _ = try nax_int8.encodeSumTopkSharedF32(ctx.dev, &ctx.pipelines, &enc, .{
-                .y_pairs = y2_f32, .shared = sh_down_m, .gate = gate, .out = out_m,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
+            if (m <= 3) {
+                const y1_m = try step_arena.allocTensor(&.{ @intCast(m * (topk + 1)), @intCast(s1_n) }, .bfloat16);
+                var cb = try ctx.beginCommandBuffer(false);
+                defer cb.release();
+                var enc = try cb.beginComputeConcurrent();
+                _ = try nax_int8.encodeHint4lMoeDecodeS1Exact(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_rot = x_rot, .w = w_s1, .ms = ms_s1, .ws = ws_s1, .inds = inds, .w_sgu = w_sgu, .ws_sgu = ws_sgu, .y = y1_m,
+                });
+                _ = try nax_int8.encodeHint4lMoeDecodeS2Exact(ctx.dev, &ctx.pipelines, &enc, .{
+                    .act_rot = act_m, .w_dn = w_dn, .ms_dn = ms_dn, .ws_dn = ws_dn, .inds = inds, .scores = scores,
+                    .w_sdn = w_sdn, .ws_sdn = ws_sdn, .gate = gate, .out = out_m,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+                @memcpy(y1_routed_m.hostSlice(u16).?, y1_m.hostSlice(u16).?[0 .. m * topk * s1_n]);
+                @memcpy(y1_shared_m.hostSlice(u16).?, y1_m.hostSlice(u16).?[m * topk * s1_n .. m * (topk + 1) * s1_n]);
+            } else {
+                const max_u: u32 = @min(m * topk, e_cnt);
+                const active_exp = try step_arena.allocTensor(&.{@intCast(max_u)}, .uint32);
+                const exp_off = try step_arena.allocTensor(&.{@intCast(max_u + 1)}, .uint32);
+                const num_active = try step_arena.allocTensor(&.{1}, .uint32);
+                const sorted_pair = try step_arena.allocTensor(&.{@intCast(m * topk)}, .uint32);
+                const y2_f32 = try step_arena.allocTensor(&.{ @intCast(m * topk), @intCast(s2_kout) }, .float32);
+                const sh_act_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s2_inter) }, .bfloat16);
+                const sh_down_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s2_kout) }, .bfloat16);
+                const act_routed_m = try step_arena.allocTensor(&.{ @intCast(m * topk), @intCast(s2_inter) }, .bfloat16);
+                @memcpy(act_routed_m.hostSlice(u16).?, act_m.hostSlice(u16).?[0 .. m * topk * s2_inter]);
+                @memcpy(sh_act_m.hostSlice(u16).?, act_m.hostSlice(u16).?[m * topk * s2_inter .. m * (topk + 1) * s2_inter]);
+                const scores_2d = try qs.Tensor.initContiguous(scores.mtlBuf(), scores.byteOffset(), scores.hostPtr(), &.{ @intCast(m), @intCast(topk) }, .bfloat16);
 
-        // Reference per-token M=1 S1Exact + S2Exact
-        const x1 = try step_arena.allocTensor(&.{ 1, @intCast(s1_k) }, .bfloat16);
-        const inds1 = try step_arena.allocTensor(&.{@intCast(topk)}, .uint32);
-        const sc1 = try step_arena.allocTensor(&.{@intCast(topk)}, .bfloat16);
-        const gate1 = try step_arena.allocTensor(&.{1}, .bfloat16);
-        const y1_1 = try step_arena.allocTensor(&.{ @intCast(topk + 1), @intCast(s1_n) }, .bfloat16);
-        const act1 = try step_arena.allocTensor(&.{ @intCast(topk + 1), @intCast(s2_inter) }, .bfloat16);
-        const out1 = try step_arena.allocTensor(&.{ 1, @intCast(s2_kout) }, .bfloat16);
-
-        for (0..m) |tok| {
-            @memcpy(x1.hostSlice(u16).?, x_rot.hostSlice(u16).?[tok * s1_k .. (tok + 1) * s1_k]);
-            @memcpy(inds1.hostSlice(u32).?, inds.hostSlice(u32).?[tok * topk .. (tok + 1) * topk]);
-            @memcpy(sc1.hostSlice(u16).?, scores.hostSlice(u16).?[tok * topk .. (tok + 1) * topk]);
-            gate1.hostSlice(u16).?[0] = gate.hostSlice(u16).?[tok];
-            @memcpy(act1.hostSlice(u16).?[0 .. topk * s2_inter], act_m.hostSlice(u16).?[tok * topk * s2_inter .. (tok + 1) * topk * s2_inter]);
-            const sh_src = (m * topk + tok) * s2_inter;
-            @memcpy(act1.hostSlice(u16).?[topk * s2_inter .. (topk + 1) * s2_inter], act_m.hostSlice(u16).?[sh_src .. sh_src + s2_inter]);
-
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            _ = try nax_int8.encodeHint4lMoeDecodeS1Exact(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_rot = x1, .w = w_s1, .ms = ms_s1, .ws = ws_s1, .inds = inds1, .w_sgu = w_sgu, .ws_sgu = ws_sgu, .y = y1_1,
-            });
-            _ = try nax_int8.encodeHint4lMoeDecodeS2Exact(ctx.dev, &ctx.pipelines, &enc, .{
-                .act_rot = act1, .w_dn = w_dn, .ms_dn = ms_dn, .ws_dn = ws_dn, .inds = inds1, .scores = sc1,
-                .w_sdn = w_sdn, .ws_sdn = ws_sdn, .gate = gate1, .out = out1,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-
-            // Check S1 routed [0..8) + shared [8] and S2 output 0-ULP!
-            try expectExactU16(
-                "hint4l_s1.routed",
-                y1_1.hostSlice(u16).?[0 .. topk * s1_n],
-                y1_routed_m.hostSlice(u16).?[tok * topk * s1_n .. (tok + 1) * topk * s1_n],
-            );
-            try expectExactU16(
-                "hint4l_s1.shared",
-                y1_1.hostSlice(u16).?[topk * s1_n .. (topk + 1) * s1_n],
-                y1_shared_m.hostSlice(u16).?[tok * s1_n .. (tok + 1) * s1_n],
-            );
-            try expectExactU16(
-                "hint4l_s2.out",
-                out1.hostSlice(u16).?,
-                out_m.hostSlice(u16).?[tok * s2_kout .. (tok + 1) * s2_kout],
-            );
-        }
-
-        // Negative control (M >= 4): old BF16 GroupedS2 + BF16 SumTopkShared differs from M=1
-        // because GroupedS2 rounds each expert output to BF16 before weighted summation.
-        if (m >= 4) {
-            const max_u: u32 = @min(m * topk, e_cnt);
-            const active_exp = try step_arena.allocTensor(&.{@intCast(max_u)}, .uint32);
-            const exp_off = try step_arena.allocTensor(&.{@intCast(max_u + 1)}, .uint32);
-            const num_active = try step_arena.allocTensor(&.{1}, .uint32);
-            const sorted_pair = try step_arena.allocTensor(&.{@intCast(m * topk)}, .uint32);
-            const hyb_y2 = try step_arena.allocTensor(&.{ @intCast(m * topk), @intCast(s2_kout) }, .bfloat16);
-            const sh_act_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s2_inter) }, .bfloat16);
-            const sh_down_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s2_kout) }, .bfloat16);
-            const old_out_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s2_kout) }, .bfloat16);
-            const act_routed_m = try step_arena.allocTensor(&.{ @intCast(m * topk), @intCast(s2_inter) }, .bfloat16);
-            @memcpy(act_routed_m.hostSlice(u16).?, act_m.hostSlice(u16).?[0 .. m * topk * s2_inter]);
-            @memcpy(sh_act_m.hostSlice(u16).?, act_m.hostSlice(u16).?[m * topk * s2_inter .. m * (topk + 1) * s2_inter]);
-            const scores_2d = try qs.Tensor.initContiguous(scores.mtlBuf(), scores.byteOffset(), scores.hostPtr(), &.{ @intCast(m), @intCast(topk) }, .bfloat16);
-            {
                 var cb = try ctx.beginCommandBuffer(false);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
@@ -811,29 +740,140 @@ test "gpu-issue38-parity: Hint4lMoeDecode S1+S2 M=4..8 matches per-token M=1 0-U
                     .inds = inds, .active_exp = active_exp, .exp_off = exp_off, .num_active = num_active, .sorted_pair = sorted_pair,
                 });
                 _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = x_rot, .w_q = w_sgu, .w_s = ws_sgu, .y_out = y1_shared_m,
+                });
+                _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
                     .x_in = sh_act_m, .w_q = w_sdn, .w_s = ws_sdn, .y_out = sh_down_m,
                 });
                 enc.memoryBarrierBuffers();
-                _ = try nax_int8.encodeHint4lMoeGroupedS2(ctx.dev, &ctx.pipelines, &enc, .{
+                _ = try nax_int8.encodeHint4lMoeGroupedS1(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_rot = x_rot, .w = w_s1, .ms = ms_s1, .ws = ws_s1,
+                    .active_exp = active_exp, .exp_off = exp_off, .num_active = num_active, .sorted_pair = sorted_pair,
+                    .y = y1_routed_m,
+                });
+                _ = try nax_int8.encodeHint4lMoeGroupedS2F32(ctx.dev, &ctx.pipelines, &enc, .{
                     .x_rot = act_routed_m, .w = w_dn, .ms = ms_dn, .ws = ws_dn,
                     .active_exp = active_exp, .exp_off = exp_off, .num_active = num_active, .sorted_pair = sorted_pair,
-                    .scores = scores_2d, .y = hyb_y2,
+                    .scores = scores_2d, .y = y2_f32,
                 });
                 enc.memoryBarrierBuffers();
-                _ = try nax_int8.encodeSumTopkShared(ctx.dev, &ctx.pipelines, &enc, .{
-                    .y_pairs = hyb_y2, .shared = sh_down_m, .gate = gate, .out = old_out_m,
+                _ = try nax_int8.encodeSumTopkSharedF32(ctx.dev, &ctx.pipelines, &enc, .{
+                    .y_pairs = y2_f32, .shared = sh_down_m, .gate = gate, .out = out_m,
                 });
                 enc.end();
                 _ = try cb.commitAndWait();
+
+                // Prove every multi-pair count 1..M actually executed on GPU for shared_multi_pair.
+                if (shared_multi_pair) {
+                    const na = num_active.hostSlice(u32).?[0];
+                    const eo = exp_off.hostSlice(u32).?;
+                    var seen_mask: u32 = 0;
+                    for (0..na) |u| {
+                        const cnt = eo[u + 1] - eo[u];
+                        if (cnt >= 1 and cnt <= 8) seen_mask |= (@as(u32, 1) << @intCast(cnt - 1));
+                    }
+                    const want_mask: u32 = (@as(u32, 1) << @intCast(m)) - 1;
+                    try std.testing.expectEqual(want_mask, seen_mask);
+                }
             }
-            var old_s2_diffs: usize = 0;
-            for (out_m.hostSlice(u16).?, old_out_m.hostSlice(u16).?) |a, b| {
-                if (a != b) old_s2_diffs += 1;
+
+            // Reference per-token M=1 S1Exact + S2Exact
+            const x1 = try step_arena.allocTensor(&.{ 1, @intCast(s1_k) }, .bfloat16);
+            const inds1 = try step_arena.allocTensor(&.{@intCast(topk)}, .uint32);
+            const sc1 = try step_arena.allocTensor(&.{@intCast(topk)}, .bfloat16);
+            const gate1 = try step_arena.allocTensor(&.{1}, .bfloat16);
+            const y1_1 = try step_arena.allocTensor(&.{ @intCast(topk + 1), @intCast(s1_n) }, .bfloat16);
+            const act1 = try step_arena.allocTensor(&.{ @intCast(topk + 1), @intCast(s2_inter) }, .bfloat16);
+            const out1 = try step_arena.allocTensor(&.{ 1, @intCast(s2_kout) }, .bfloat16);
+
+            for (0..m) |tok| {
+                @memcpy(x1.hostSlice(u16).?, x_rot.hostSlice(u16).?[tok * s1_k .. (tok + 1) * s1_k]);
+                @memcpy(inds1.hostSlice(u32).?, inds.hostSlice(u32).?[tok * topk .. (tok + 1) * topk]);
+                @memcpy(sc1.hostSlice(u16).?, scores.hostSlice(u16).?[tok * topk .. (tok + 1) * topk]);
+                gate1.hostSlice(u16).?[0] = gate.hostSlice(u16).?[tok];
+                @memcpy(act1.hostSlice(u16).?[0 .. topk * s2_inter], act_m.hostSlice(u16).?[tok * topk * s2_inter .. (tok + 1) * topk * s2_inter]);
+                const sh_src = (m * topk + tok) * s2_inter;
+                @memcpy(act1.hostSlice(u16).?[topk * s2_inter .. (topk + 1) * s2_inter], act_m.hostSlice(u16).?[sh_src .. sh_src + s2_inter]);
+
+                var cb = try ctx.beginCommandBuffer(false);
+                defer cb.release();
+                var enc = try cb.beginComputeConcurrent();
+                _ = try nax_int8.encodeHint4lMoeDecodeS1Exact(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_rot = x1, .w = w_s1, .ms = ms_s1, .ws = ws_s1, .inds = inds1, .w_sgu = w_sgu, .ws_sgu = ws_sgu, .y = y1_1,
+                });
+                _ = try nax_int8.encodeHint4lMoeDecodeS2Exact(ctx.dev, &ctx.pipelines, &enc, .{
+                    .act_rot = act1, .w_dn = w_dn, .ms_dn = ms_dn, .ws_dn = ws_dn, .inds = inds1, .scores = sc1,
+                    .w_sdn = w_sdn, .ws_sdn = ws_sdn, .gate = gate1, .out = out1,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                // Check S1 routed [0..8) + shared [8] and S2 output 0-ULP!
+                try expectExactU16(
+                    "hint4l_s1.routed",
+                    y1_1.hostSlice(u16).?[0 .. topk * s1_n],
+                    y1_routed_m.hostSlice(u16).?[tok * topk * s1_n .. (tok + 1) * topk * s1_n],
+                );
+                try expectExactU16(
+                    "hint4l_s1.shared",
+                    y1_1.hostSlice(u16).?[topk * s1_n .. (topk + 1) * s1_n],
+                    y1_shared_m.hostSlice(u16).?[tok * s1_n .. (tok + 1) * s1_n],
+                );
+                try expectExactU16(
+                    "hint4l_s2.out",
+                    out1.hostSlice(u16).?,
+                    out_m.hostSlice(u16).?[tok * s2_kout .. (tok + 1) * s2_kout],
+                );
             }
-            std.debug.print("[issue38-neg-ctrl hint4l M={d}] old_grouped_bf16_diffs={d}/{d} new_grouped_f32_diffs=0\n", .{
-                m, old_s2_diffs, @as(usize, m) * s2_kout,
-            });
-            try std.testing.expect(old_s2_diffs > 0);
+
+            // Negative control (M >= 4): old BF16 GroupedS2 + BF16 SumTopkShared differs from M=1
+            // because GroupedS2 rounds each expert output to BF16 before weighted summation.
+            if (m >= 4) {
+                const max_u: u32 = @min(m * topk, e_cnt);
+                const active_exp = try step_arena.allocTensor(&.{@intCast(max_u)}, .uint32);
+                const exp_off = try step_arena.allocTensor(&.{@intCast(max_u + 1)}, .uint32);
+                const num_active = try step_arena.allocTensor(&.{1}, .uint32);
+                const sorted_pair = try step_arena.allocTensor(&.{@intCast(m * topk)}, .uint32);
+                const hyb_y2 = try step_arena.allocTensor(&.{ @intCast(m * topk), @intCast(s2_kout) }, .bfloat16);
+                const sh_act_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s2_inter) }, .bfloat16);
+                const sh_down_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s2_kout) }, .bfloat16);
+                const old_out_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s2_kout) }, .bfloat16);
+                const act_routed_m = try step_arena.allocTensor(&.{ @intCast(m * topk), @intCast(s2_inter) }, .bfloat16);
+                @memcpy(act_routed_m.hostSlice(u16).?, act_m.hostSlice(u16).?[0 .. m * topk * s2_inter]);
+                @memcpy(sh_act_m.hostSlice(u16).?, act_m.hostSlice(u16).?[m * topk * s2_inter .. m * (topk + 1) * s2_inter]);
+                const scores_2d = try qs.Tensor.initContiguous(scores.mtlBuf(), scores.byteOffset(), scores.hostPtr(), &.{ @intCast(m), @intCast(topk) }, .bfloat16);
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    defer cb.release();
+                    var enc = try cb.beginComputeConcurrent();
+                    _ = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
+                        .inds = inds, .active_exp = active_exp, .exp_off = exp_off, .num_active = num_active, .sorted_pair = sorted_pair,
+                    });
+                    _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x_in = sh_act_m, .w_q = w_sdn, .w_s = ws_sdn, .y_out = sh_down_m,
+                    });
+                    enc.memoryBarrierBuffers();
+                    _ = try nax_int8.encodeHint4lMoeGroupedS2(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x_rot = act_routed_m, .w = w_dn, .ms = ms_dn, .ws = ws_dn,
+                        .active_exp = active_exp, .exp_off = exp_off, .num_active = num_active, .sorted_pair = sorted_pair,
+                        .scores = scores_2d, .y = hyb_y2,
+                    });
+                    enc.memoryBarrierBuffers();
+                    _ = try nax_int8.encodeSumTopkShared(ctx.dev, &ctx.pipelines, &enc, .{
+                        .y_pairs = hyb_y2, .shared = sh_down_m, .gate = gate, .out = old_out_m,
+                    });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                var old_s2_diffs: usize = 0;
+                for (out_m.hostSlice(u16).?, old_out_m.hostSlice(u16).?) |a, b| {
+                    if (a != b) old_s2_diffs += 1;
+                }
+                std.debug.print("[issue38-neg-ctrl hint4l M={d} mode={s}] old_grouped_bf16_diffs={d}/{d} new_grouped_f32_diffs=0\n", .{
+                    m, if (shared_multi_pair) "shared_1..M" else "distinct_1", old_s2_diffs, @as(usize, m) * s2_kout,
+                });
+                try std.testing.expect(old_s2_diffs > 0);
+            }
         }
     }
 }
