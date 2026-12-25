@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Live GPU 0-ULP Stock MLX 0.33.0 Parity, Mutant Kill, and M-Sweep A/B/B/A Timing Gate
+//! Live GPU 0-ULP Stock MLX 0.33.0 Parity, Mutant Kill, and Standard M-Sweep Speed Gate
 //! for `HcAffineQ8G64L1Core` + `HcAffineQ8G64L2Core` (`turbonax_hc`, 1 <= M <= 16).
 //!
 //! Verifies:
@@ -11,15 +11,16 @@
 //!   4. Pre-scaled weights (`down`/`inject` scales & biases *= 0.25, `inv_hc = 1.0`): 0-ULP match.
 //!   5. Row-invariance: `M = 16` row 0 and row 15 match `M = 1` 0-ULP.
 //!   6. GPU mutant kills: 1-bit perturbation in `down_s` and `up_s` caught loudly.
-//!   7. Paired A/B/B/A timing sweep across `M = 1, 2, 3, 4, 6, 8, 12, 16` against the
-//!      13-launch unfused affine Q8-G64 baseline (`encodeHcWrite` + `encodeHcRead`), proving
-//!      the 2-launch KGDAG core is never slower at any row count `1..16`.
+//!   7. Standard per-row speed gate via `harness.SpeedGate` (`microbench_core`; requires
+//!      `-Dmicrobench=<dir>`) across `M = 1, 2, 3, 4, 5, 6, 7, 8, 12, 16` against the
+//!      13-launch unfused affine Q8-G64 baseline (`encodeHcWrite` + `encodeHcRead`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
 const hc = @import("turbonax_hc");
 const nax_bf16 = @import("turbonax_nax_bf16");
 const ref = @import("hc_affine_q8g64_mlx_ref.zig");
+const harness = @import("gpu_gate_harness.zig");
 
 const HC: usize = 4;
 const H: usize = 2048;
@@ -142,12 +143,6 @@ fn viewSlice(t: qs.Tensor, shape: []const i32, dt: qs.DType) !qs.Tensor {
     return qs.Tensor.initContiguous(t.mtlBuf(), t.byteOffset(), t.hostPtr(), shape, dt);
 }
 
-fn medianUs(samples: []f64) f64 {
-    std.mem.sort(f64, samples, {}, std.sort.asc(f64));
-    const mid = samples.len / 2;
-    return if (samples.len % 2 == 1) samples[mid] else 0.5 * (samples[mid - 1] + samples[mid]);
-}
-
 const BaselineScratch = struct {
     add4: qs.Tensor,
     n4_unit: qs.Tensor,
@@ -247,7 +242,7 @@ fn encodeUnfusedBaseline(
     enc.memoryBarrierBuffers();
 }
 
-test "gpu-hc-affine-q8g64: Stock MLX 0.33.0 0-ULP parity, variant invariance, mutant kill, and M-sweep A/B/B/A" {
+fn runHcAffineQ8G64Gate(comptime run_timing: bool) !void {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -650,8 +645,13 @@ test "gpu-hc-affine-q8g64: Stock MLX 0.33.0 0-ULP parity, variant invariance, mu
         try std.testing.expect(!std.mem.eql(u8, ref_m4_wi.mixed_sha256, &sha256Hex(mx_bytes[0 .. 4 * H * 2])));
     }
     std.debug.print("[hc-affine-q8g64] GPU mutant kills (down_s, inj_s, up_s) PASS\n", .{});
+    if (!run_timing) return;
 
-    // 7. Paired A/B/B/A timing sweep across M in {1, 2, 3, 4, 6, 8, 12, 16} vs 13-launch unfused baseline.
+    // 7. Standard per-row speed gate across M in {1, 2, 3, 4, 5, 6, 7, 8, 12, 16} vs 13-launch unfused baseline.
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
     const base_sc: BaselineScratch = .{
         .add4 = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16),
         .n4_unit = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16),
@@ -678,12 +678,9 @@ test "gpu-hc-affine-q8g64: Stock MLX 0.33.0 0-ULP parity, variant invariance, mu
         dst.* = f32ToBf16Bits(bf16BitsToF32(src) + 1.0);
     }
 
-    const REPS_PER_CB: usize = 8; // amortize CB submit overhead cleanly (81 layers share 1 CB in real serving)
-    const SAMPLES: usize = 9;
-    std.debug.print("\n[hc-affine-q8g64] Paired A/B/B/A sweep (per-HC-step GPU us, {d} steps/CB, write+inj):\n", .{REPS_PER_CB});
-    std.debug.print("   M | unfused_13 |  fused_2 (auto) | speedup | rps1_no32 | rps2_no64 | rps4_no128\n", .{});
-
-    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16 }) |m| {
+    var speed_gate: harness.SpeedGate = .{};
+    const ms = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16 };
+    for (ms) |m| {
         const mi: i32 = @intCast(m);
         const h_in_sl = try viewSlice(h_in_all, &.{ mi, K }, .bfloat16);
         const po_sl = try viewSlice(prev_out_all, &.{ mi, H }, .bfloat16);
@@ -694,99 +691,101 @@ test "gpu-hc-affine-q8g64: Stock MLX 0.33.0 0-ULP parity, variant invariance, mu
         const mx_sl = try viewSlice(mixed_buf, &.{ mi, H }, .bfloat16);
         const ij_sl = try viewSlice(inj_buf, &.{ mi, HC }, .bfloat16);
 
-        const timeUnfused = struct {
-            fn f(c: *qs.Context, mm: u32, hi: qs.Tensor, po: qs.Tensor, pi: qs.Tensor, hn: qs.Tensor, dw: qs.Tensor, uw: qs.Tensor, us: qs.Tensor, ub: qs.Tensor, iw: qs.Tensor, mx: qs.Tensor, ij: qs.Tensor, sc: BaselineScratch) !f64 {
-                var cmd = try c.beginCommandBuffer(false);
-                defer cmd.release();
-                var enc = try cmd.beginComputeConcurrent();
-                for (0..REPS_PER_CB) |_| {
-                    try encodeUnfusedBaseline(c.dev, &c.pipelines, &enc, mm, hi, po, pi, hn, dw, uw, us, ub, iw, mx, ij, sc);
-                }
-                enc.end();
-                const timing = try cmd.commitAndWait();
-                return timing.elapsedMs() * 1000.0 / @as(f64, @floatFromInt(REPS_PER_CB));
-            }
-        }.f;
+        var label_buf: [64]u8 = undefined;
+        const label = std.fmt.bufPrint(&label_buf, "hc_affine_q8g64_m{d}", .{m}) catch "hc_affine_q8g64";
+        const HcTimingCtx = struct {
+            ctx: *qs.Context,
+            m: u32,
+            hi: qs.Tensor,
+            nw: qs.Tensor,
+            po: qs.Tensor,
+            pi: qs.Tensor,
+            hn: qs.Tensor,
+            xn: qs.Tensor,
+            pp: qs.Tensor,
+            dw: qs.Tensor,
+            ds: qs.Tensor,
+            db: qs.Tensor,
+            iw: qs.Tensor,
+            is_: qs.Tensor,
+            ib: qs.Tensor,
+            uw: qs.Tensor,
+            us: qs.Tensor,
+            ub: qs.Tensor,
+            mx: qs.Tensor,
+            ij: qs.Tensor,
+            sc: BaselineScratch,
 
-        const timeFused = struct {
-            fn f(c: *qs.Context, hi: qs.Tensor, nw: qs.Tensor, po: qs.Tensor, pi: qs.Tensor, hn: qs.Tensor, xn: qs.Tensor, pp: qs.Tensor, dw: qs.Tensor, ds: qs.Tensor, db: qs.Tensor, iw: qs.Tensor, is_: qs.Tensor, ib: qs.Tensor, uw: qs.Tensor, us: qs.Tensor, ub: qs.Tensor, mx: qs.Tensor, ij: qs.Tensor, rps_ov: ?u32, no_ov: ?u32) !f64 {
-                var cmd = try c.beginCommandBuffer(false);
-                defer cmd.release();
-                var enc = try cmd.beginComputeConcurrent();
-                for (0..REPS_PER_CB) |_| {
-                    _ = try hc.encodeHcAffineQ8G64L1(c.dev, &c.pipelines, &enc, .{
-                        .h_in = hi,
-                        .norm_w = nw,
-                        .down_w = dw,
-                        .down_s = ds,
-                        .down_b = db,
-                        .inject_w = iw,
-                        .inject_s = is_,
-                        .inject_b = ib,
-                        .prev_out = po,
-                        .prev_inj = pi,
-                        .h_next = hn,
-                        .xn = xn,
-                        .parts = pp,
-                        .eps = ref.EPS_F32,
-                        .norm_add = 1.0,
-                        .rps_override = rps_ov,
-                    });
-                    enc.memoryBarrierBuffers();
-                    _ = try hc.encodeHcAffineQ8G64L2(c.dev, &c.pipelines, &enc, .{
-                        .xn = xn,
-                        .parts = pp,
-                        .up_w = uw,
-                        .up_s = us,
-                        .up_b = ub,
-                        .mixed = mx,
-                        .inj = ij,
-                        .inv_hc = 0.25,
-                        .no_override = no_ov,
-                    });
-                    enc.memoryBarrierBuffers();
-                }
-                enc.end();
-                const timing = try cmd.commitAndWait();
-                return timing.elapsedMs() * 1000.0 / @as(f64, @floatFromInt(REPS_PER_CB));
+            fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                try encodeUnfusedBaseline(self.ctx.dev, &self.ctx.pipelines, enc, self.m, self.hi, self.po, self.pi, self.hn, self.dw, self.uw, self.us, self.ub, self.iw, self.mx, self.ij, self.sc);
             }
-        }.f;
-
-        // Warmup all paths for this M.
-        _ = try timeUnfused(&ctx, m, h_in_sl, po_sl, pi_sl, hn_sl, down_w, up_w, up_s, up_b, inj_w, mx_sl, ij_sl, base_sc);
-        _ = try timeFused(&ctx, h_in_sl, norm_w, po_sl, pi_sl, hn_sl, xn_sl, p_sl, down_w, down_s, down_b, inj_w, inj_s, inj_b, up_w, up_s, up_b, mx_sl, ij_sl, null, null);
-        _ = try timeFused(&ctx, h_in_sl, norm_w, po_sl, pi_sl, hn_sl, xn_sl, p_sl, down_w, down_s, down_b, inj_w, inj_s, inj_b, up_w, up_s, up_b, mx_sl, ij_sl, 1, 32);
-        _ = try timeFused(&ctx, h_in_sl, norm_w, po_sl, pi_sl, hn_sl, xn_sl, p_sl, down_w, down_s, down_b, inj_w, inj_s, inj_b, up_w, up_s, up_b, mx_sl, ij_sl, 2, 64);
-        _ = try timeFused(&ctx, h_in_sl, norm_w, po_sl, pi_sl, hn_sl, xn_sl, p_sl, down_w, down_s, down_b, inj_w, inj_s, inj_b, up_w, up_s, up_b, mx_sl, ij_sl, 4, 128);
-
-        var t_unf: [SAMPLES]f64 = undefined;
-        var t_auto: [SAMPLES]f64 = undefined;
-        var t_1_32: [SAMPLES]f64 = undefined;
-        var t_2_64: [SAMPLES]f64 = undefined;
-        var t_4_128: [SAMPLES]f64 = undefined;
-        for (0..SAMPLES) |i| {
-            if ((i & 1) == 0) {
-                t_unf[i] = try timeUnfused(&ctx, m, h_in_sl, po_sl, pi_sl, hn_sl, down_w, up_w, up_s, up_b, inj_w, mx_sl, ij_sl, base_sc);
-                t_auto[i] = try timeFused(&ctx, h_in_sl, norm_w, po_sl, pi_sl, hn_sl, xn_sl, p_sl, down_w, down_s, down_b, inj_w, inj_s, inj_b, up_w, up_s, up_b, mx_sl, ij_sl, null, null);
-            } else {
-                t_auto[i] = try timeFused(&ctx, h_in_sl, norm_w, po_sl, pi_sl, hn_sl, xn_sl, p_sl, down_w, down_s, down_b, inj_w, inj_s, inj_b, up_w, up_s, up_b, mx_sl, ij_sl, null, null);
-                t_unf[i] = try timeUnfused(&ctx, m, h_in_sl, po_sl, pi_sl, hn_sl, down_w, up_w, up_s, up_b, inj_w, mx_sl, ij_sl, base_sc);
+            fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                _ = try hc.encodeHcAffineQ8G64L1(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    .h_in = self.hi,
+                    .norm_w = self.nw,
+                    .down_w = self.dw,
+                    .down_s = self.ds,
+                    .down_b = self.db,
+                    .inject_w = self.iw,
+                    .inject_s = self.is_,
+                    .inject_b = self.ib,
+                    .prev_out = self.po,
+                    .prev_inj = self.pi,
+                    .h_next = self.hn,
+                    .xn = self.xn,
+                    .parts = self.pp,
+                    .eps = ref.EPS_F32,
+                    .norm_add = 1.0,
+                    .rps_override = null,
+                });
+                enc.memoryBarrierBuffers();
+                _ = try hc.encodeHcAffineQ8G64L2(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    .xn = self.xn,
+                    .parts = self.pp,
+                    .up_w = self.uw,
+                    .up_s = self.us,
+                    .up_b = self.ub,
+                    .mixed = self.mx,
+                    .inj = self.ij,
+                    .inv_hc = 0.25,
+                    .no_override = null,
+                });
             }
-            t_1_32[i] = try timeFused(&ctx, h_in_sl, norm_w, po_sl, pi_sl, hn_sl, xn_sl, p_sl, down_w, down_s, down_b, inj_w, inj_s, inj_b, up_w, up_s, up_b, mx_sl, ij_sl, 1, 32);
-            t_2_64[i] = try timeFused(&ctx, h_in_sl, norm_w, po_sl, pi_sl, hn_sl, xn_sl, p_sl, down_w, down_s, down_b, inj_w, inj_s, inj_b, up_w, up_s, up_b, mx_sl, ij_sl, 2, 64);
-            t_4_128[i] = try timeFused(&ctx, h_in_sl, norm_w, po_sl, pi_sl, hn_sl, xn_sl, p_sl, down_w, down_s, down_b, inj_w, inj_s, inj_b, up_w, up_s, up_b, mx_sl, ij_sl, 4, 128);
-        }
-        const m_unf = medianUs(&t_unf);
-        const m_auto = medianUs(&t_auto);
-        const m_1_32 = medianUs(&t_1_32);
-        const m_2_64 = medianUs(&t_2_64);
-        const m_4_128 = medianUs(&t_4_128);
-        const ratio = m_unf / m_auto;
-        std.debug.print(
-            "  {d:>2} | {d:>8.2}us | {d:>13.2}us | {d:>6.2}x | {d:>7.2}us | {d:>7.2}us | {d:>8.2}us\n",
-            .{ m, m_unf, m_auto, ratio, m_1_32, m_2_64, m_4_128 },
-        );
-        // Never slower than unfused baseline at any row count 1..16.
-        try std.testing.expect(m_auto < m_unf);
+        };
+        const tctx: HcTimingCtx = .{
+            .ctx = &ctx,
+            .m = m,
+            .hi = h_in_sl,
+            .nw = norm_w,
+            .po = po_sl,
+            .pi = pi_sl,
+            .hn = hn_sl,
+            .xn = xn_sl,
+            .pp = p_sl,
+            .dw = down_w,
+            .ds = down_s,
+            .db = down_b,
+            .iw = inj_w,
+            .is_ = inj_s,
+            .ib = inj_b,
+            .uw = up_w,
+            .us = up_s,
+            .ub = up_b,
+            .mx = mx_sl,
+            .ij = ij_sl,
+            .sc = base_sc,
+        };
+        _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, label, &tctx, HcTimingCtx.runOld, HcTimingCtx.runNew, &.{}, .{});
     }
+    try speed_gate.finish(ms.len, "HC-AFFINE-Q8G64");
+    try harness.doneSpeedGate();
+    speed_done = true;
+}
+
+test "gpu-hc-affine-q8g64-parity: Stock MLX 0.33.0 0-ULP parity, variant invariance, and mutant kill" {
+    try runHcAffineQ8G64Gate(false);
+}
+
+test "gpu-hc-affine-q8g64-speed: M-sweep standard speed gate vs 13-launch unfused baseline" {
+    try runHcAffineQ8G64Gate(true);
 }

@@ -8,4 +8,4 @@ List the checks run, results and skips. For documentation, link sources and desc
 
 ## Performance and risks
 
-If claiming a speedup, include matched control and candidate samples, elapsed time and output checks. Describe remaining risks and follow-up work.
+If claiming a speedup, attach standard external harness results (do not add ad-hoc timers to tests or source files). Describe remaining risks and follow-up work.

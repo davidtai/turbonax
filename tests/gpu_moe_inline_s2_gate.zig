@@ -866,25 +866,16 @@ fn verifyGpuMutants(alloc: std.mem.Allocator, ctx: *qs.Context, w2_math: qs.Math
     std.debug.print("[moe-inline-s2-MUTANTS] 3/3 compiled GPU source mutants KILLED (dual-sentinel positive controls PASS)\n", .{});
 }
 
-// ── M5 Ultra Paired A/B/B/A Timing Gate (served v4_3 L193 + Stage 2 vs inline bm32 & bm64) ─
-
-const GateRowResult = struct {
-    m_rows: usize,
-    dist: RouteDist,
-    today_v4_3_us: f64,
-    inline_bm32_us: f64,
-    inline_bm64_us: f64,
-    qsrv_ref_us: f64,
-};
+// ── Standard Speed Gate (served v4_3 L193 + Stage 2 vs inline bm32 & bm64) ─
 
 fn runTimingCase(
     alloc: std.mem.Allocator,
     ctx: *qs.Context,
     w2_math: qs.MathMode,
-    pso_qsrv_unpack: qs.Pipeline,
     m_rows: usize,
     dist: RouteDist,
-) !GateRowResult {
+    gate: *harness.SpeedGate,
+) !void {
     const total_pairs = m_rows * TOPK;
     const max_tiles = b256MaxTiles(total_pairs, E_SERVED);
 
@@ -972,160 +963,73 @@ fn runTimingCase(
         try std.testing.expectEqualSlices(i32, y_a.hostSlice(i32).?, y_b64.hostSlice(i32).?);
     }
 
-    // Today's baseline matches served qwen4 Stage-2 policy: bm32 when M <= 512, bm64 when M > 512
-    // (we also time both bm32 and bm64 today so we pick the faster today baseline honestly).
     const today_variant: coop.Stage2BmVariant = if (m_rows <= 512) .bm32 else .bm64;
     const pso_today = if (today_variant == .bm32) pso_s2_bm32 else pso_s2_bm64;
+    _ = tc;
 
-    const Arm = enum { today_v4_3, today_qsrv, inline_bm32, inline_bm64 };
     const Runner = struct {
         ctx: *qs.Context,
         v1_unp_w2: *const CompiledV1Unpack,
-        pso_qsrv_unpack: qs.Pipeline,
         pso_today: qs.Pipeline,
         today_variant: coop.Stage2BmVariant,
-        pso_h4_bm32: qs.Pipeline,
-        pso_h4_bm64: qs.Pipeline,
+        pso_h4: qs.Pipeline,
+        h4_variant: coop.Stage2BmVariant,
         w2_pack: qs.Tensor, ms2: qs.Tensor, ws2: qs.Tensor, w2_i8: qs.Tensor,
         act_q: qs.Tensor, act_s: qs.Tensor, scores: qs.Tensor,
         tiles: qs.Tensor, tcount: qs.Tensor, order: qs.Tensor,
         y_a: qs.Tensor, ovf_idx: qs.Tensor, ovf_val: qs.Tensor, ovf_cnt: qs.Tensor,
 
-        fn run(self: @This(), arm: Arm) !f64 {
-            @memset(self.y_a.hostSlice(i32).?, 0);
-            @memset(self.ovf_cnt.hostSlice(u32).?, 0);
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            switch (arm) {
-                .today_v4_3 => {
-                    try self.v1_unp_w2.encode(self.ctx, &enc, self.w2_pack, self.ms2, self.w2_i8);
-                    enc.memoryBarrierBuffers();
-                    _ = try coop.encodeMoeCoopStage2Det5B256WithPso(&enc, self.pso_today, .{
-                        .act_q = self.act_q, .w_dn = self.w2_i8, .act_s = self.act_s, .ws_dn = self.ws2,
-                        .tiles = self.tiles, .tcount = self.tcount, .order = self.order, .scores = self.scores,
-                        .y = self.y_a, .ovf_idx = self.ovf_idx, .ovf_val = self.ovf_val, .ovf_cnt = self.ovf_cnt,
-                        .variant = self.today_variant,
-                    });
-                },
-                .today_qsrv => {
-                    try encodeQsrvUnpack(&enc, self.pso_qsrv_unpack, self.w2_pack, self.ms2, self.w2_i8, @intCast(E_SERVED * K_OUT), @intCast(K_IN));
-                    enc.memoryBarrierBuffers();
-                    _ = try coop.encodeMoeCoopStage2Det5B256WithPso(&enc, self.pso_today, .{
-                        .act_q = self.act_q, .w_dn = self.w2_i8, .act_s = self.act_s, .ws_dn = self.ws2,
-                        .tiles = self.tiles, .tcount = self.tcount, .order = self.order, .scores = self.scores,
-                        .y = self.y_a, .ovf_idx = self.ovf_idx, .ovf_val = self.ovf_val, .ovf_cnt = self.ovf_cnt,
-                        .variant = self.today_variant,
-                    });
-                },
-                .inline_bm32 => {
-                    _ = try coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(&enc, self.pso_h4_bm32, .{
-                        .act_q = self.act_q, .w_dn_pack = self.w2_pack, .ms_dn = self.ms2, .act_s = self.act_s, .ws_dn = self.ws2,
-                        .tiles = self.tiles, .tcount = self.tcount, .order = self.order, .scores = self.scores,
-                        .y = self.y_a, .ovf_idx = self.ovf_idx, .ovf_val = self.ovf_val, .ovf_cnt = self.ovf_cnt,
-                        .variant = .bm32,
-                    });
-                },
-                .inline_bm64 => {
-                    _ = try coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(&enc, self.pso_h4_bm64, .{
-                        .act_q = self.act_q, .w_dn_pack = self.w2_pack, .ms_dn = self.ms2, .act_s = self.act_s, .ws_dn = self.ws2,
-                        .tiles = self.tiles, .tcount = self.tcount, .order = self.order, .scores = self.scores,
-                        .y = self.y_a, .ovf_idx = self.ovf_idx, .ovf_val = self.ovf_val, .ovf_cnt = self.ovf_cnt,
-                        .variant = .bm64,
-                    });
-                },
+        fn runOld(self: *const @This(), batch: usize) anyerror!void {
+            for (0..batch) |_| {
+                @memset(self.y_a.hostSlice(i32).?, 0);
+                @memset(self.ovf_cnt.hostSlice(u32).?, 0);
+                var cb = try self.ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try self.v1_unp_w2.encode(self.ctx, &enc, self.w2_pack, self.ms2, self.w2_i8);
+                enc.memoryBarrierBuffers();
+                _ = try coop.encodeMoeCoopStage2Det5B256WithPso(&enc, self.pso_today, .{
+                    .act_q = self.act_q, .w_dn = self.w2_i8, .act_s = self.act_s, .ws_dn = self.ws2,
+                    .tiles = self.tiles, .tcount = self.tcount, .order = self.order, .scores = self.scores,
+                    .y = self.y_a, .ovf_idx = self.ovf_idx, .ovf_val = self.ovf_val, .ovf_cnt = self.ovf_cnt,
+                    .variant = self.today_variant,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
             }
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+        }
+        fn runNew(self: *const @This(), batch: usize) anyerror!void {
+            for (0..batch) |_| {
+                @memset(self.y_a.hostSlice(i32).?, 0);
+                @memset(self.ovf_cnt.hostSlice(u32).?, 0);
+                var cb = try self.ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try coop.encodeMoeCoopStage2Det5Hint4lB256WithPso(&enc, self.pso_h4, .{
+                    .act_q = self.act_q, .w_dn_pack = self.w2_pack, .ms_dn = self.ms2, .act_s = self.act_s, .ws_dn = self.ws2,
+                    .tiles = self.tiles, .tcount = self.tcount, .order = self.order, .scores = self.scores,
+                    .y = self.y_a, .ovf_idx = self.ovf_idx, .ovf_val = self.ovf_val, .ovf_cnt = self.ovf_cnt,
+                    .variant = self.h4_variant,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
         }
     };
 
+    const h4_variant = today_variant;
+    const pso_h4 = if (h4_variant == .bm32) pso_h4_bm32 else pso_h4_bm64;
     const runner: Runner = .{
-        .ctx = ctx, .v1_unp_w2 = &v1_unp_w2, .pso_qsrv_unpack = pso_qsrv_unpack,
+        .ctx = ctx, .v1_unp_w2 = &v1_unp_w2,
         .pso_today = pso_today, .today_variant = today_variant,
-        .pso_h4_bm32 = pso_h4_bm32, .pso_h4_bm64 = pso_h4_bm64,
+        .pso_h4 = pso_h4, .h4_variant = h4_variant,
         .w2_pack = w2_pack, .ms2 = ms2, .ws2 = ws2, .w2_i8 = w2_i8,
         .act_q = act_q, .act_s = act_s, .scores = scores,
         .tiles = tiles, .tcount = tcount, .order = order,
         .y_a = y_a, .ovf_idx = ovf_idx, .ovf_val = ovf_val, .ovf_cnt = ovf_cnt,
     };
-
-    // Warmup all arms >= 60ms wall-clock
-    var warm_us: f64 = 0.0;
-    var wi: usize = 0;
-    while (wi < 3 or warm_us < 60_000.0) : (wi += 1) {
-        warm_us += try runner.run(.today_v4_3);
-        warm_us += try runner.run(.inline_bm32);
-        warm_us += try runner.run(.inline_bm64);
-    }
-
-    // Paired A/B/C/C/B/A across 12 rounds (24 paired samples per arm)
-    const ROUNDS: usize = 12;
-    var s_today: [ROUNDS * 2]f64 = undefined;
-    var s_bm32: [ROUNDS * 2]f64 = undefined;
-    var s_bm64: [ROUNDS * 2]f64 = undefined;
-    for (0..ROUNDS) |r| {
-        s_today[r * 2 + 0] = try runner.run(.today_v4_3);
-        s_bm32[r * 2 + 0] = try runner.run(.inline_bm32);
-        s_bm64[r * 2 + 0] = try runner.run(.inline_bm64);
-        s_bm64[r * 2 + 1] = try runner.run(.inline_bm64);
-        s_bm32[r * 2 + 1] = try runner.run(.inline_bm32);
-        s_today[r * 2 + 1] = try runner.run(.today_v4_3);
-    }
-
-    // Informational `[SERVER-REF]` paired against `qs_fus__qwen4_hint4l_unpack_g16_u64`
-    var s_qsrv: [12]f64 = undefined;
-    var s_qbm32: [12]f64 = undefined;
-    var s_qbm64: [12]f64 = undefined;
-    for (0..6) |r| {
-        s_qsrv[r * 2 + 0] = try runner.run(.today_qsrv);
-        s_qbm32[r * 2 + 0] = try runner.run(.inline_bm32);
-        s_qbm64[r * 2 + 0] = try runner.run(.inline_bm64);
-        s_qbm64[r * 2 + 1] = try runner.run(.inline_bm64);
-        s_qbm32[r * 2 + 1] = try runner.run(.inline_bm32);
-        s_qsrv[r * 2 + 1] = try runner.run(.today_qsrv);
-    }
-
-    const med_today = harness.medianUs(&s_today);
-    const med_bm32 = harness.medianUs(&s_bm32);
-    const med_bm64 = harness.medianUs(&s_bm64);
-    const med_qsrv = harness.medianUs(&s_qsrv);
-    const med_qbest = @min(harness.medianUs(&s_qbm32), harness.medianUs(&s_qbm64));
-
-    const best_inline = @min(med_bm32, med_bm64);
-    const best_tag: []const u8 = if (med_bm32 <= med_bm64) "bm32" else "bm64";
-    const gain_ms_layer = (med_today - best_inline) / 1000.0;
-    const gain_40l_ms = gain_ms_layer * EQUAL_LAYER_WEIGHT;
-    const qgain_ms_layer = (med_qsrv - med_qbest) / 1000.0;
-
-    const g_sgn: []const u8 = if (gain_ms_layer >= 0.0) "+" else "";
-    const q_sgn: []const u8 = if (qgain_ms_layer >= 0.0) "+" else "";
-    std.debug.print(
-        "[moe-inline-s2-GATE] M={d:4} dist={s:12} tiles={d:3} | today(v4_3+{s})={d:6.1}us | inline_bm32={d:6.1}us ({d:.3}x) | inline_bm64={d:6.1}us ({d:.3}x) | best={s} gain={s}{d:.3}ms/L ({s}{d:.2}ms/40L)\n",
-        .{
-            m_rows, @tagName(dist), tc, @tagName(today_variant),
-            med_today,
-            med_bm32, med_today / med_bm32,
-            med_bm64, med_today / med_bm64,
-            best_tag, g_sgn, gain_ms_layer, g_sgn, gain_40l_ms,
-        },
-    );
-    std.debug.print(
-        "  [SERVER-REF]       M={d:4} dist={s:12} | qsrv_unpack+s2={d:6.1}us | best_inline={d:6.1}us ({d:.3}x) | gain={s}{d:.3}ms/L ({s}{d:.2}ms/40L)\n",
-        .{
-            m_rows, @tagName(dist),
-            med_qsrv, med_qbest, med_qsrv / med_qbest,
-            q_sgn, qgain_ms_layer, q_sgn, qgain_ms_layer * EQUAL_LAYER_WEIGHT,
-        },
-    );
-
-    return .{
-        .m_rows = m_rows,
-        .dist = dist,
-        .today_v4_3_us = med_today,
-        .inline_bm32_us = med_bm32,
-        .inline_bm64_us = med_bm64,
-        .qsrv_ref_us = med_qsrv,
-    };
+    var label_buf: [96]u8 = undefined;
+    const label = try std.fmt.bufPrint(&label_buf, "moe_inline_s2_{s}_M{d}_{s}", .{ @tagName(h4_variant), m_rows, @tagName(dist) });
+    const parity_bufs = [_]harness.ParityBuffer{harness.parityBuffer("y", y_a)};
+    _ = try harness.runStandardSubmitRow(alloc, gate, label, &runner, Runner.runOld, Runner.runNew, &parity_bufs, .{});
 }
 
 test "gpu-moe-inline-s2-parity: 0-ULP inline 4-bit Coop Stage-2 DET5 (bm32 & bm64) + edge rows + boundaries + 3 GPU mutants" {
@@ -1163,37 +1067,22 @@ test "gpu-moe-inline-s2-parity: 0-ULP inline 4-bit Coop Stage-2 DET5 (bm32 & bm6
     try verifyGpuMutants(alloc, &ctx, w2_math);
 }
 
-test "gpu-moe-inline-s2-gate: M5 Ultra paired A/B/B/A inline 4-bit Coop Stage-2 DET5 (bm32 + bm64) M in 512..4096 gate" {
+test "gpu-moe-inline-s2-gate: standard speed gate inline 4-bit Coop Stage-2 DET5 (bm32 + bm64) M in 512..4096" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
 
     const w2_math = try harness.servedMathModeForPipeline(SERVED_UNPACK_W2_PIPELINE);
-    const pso_qsrv_unpack = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_fus__qwen4_hint4l_unpack_g16_u64",
-        .msl_source = QSRV_UNPACK_MSL,
-        .math_mode = w2_math,
-    });
-
+    var gate: harness.SpeedGate = .{};
     const ms = [_]usize{ 512, 640, 1004, 2048, 3402, 4096 };
-    var min_gain_512_1004: f64 = 1e9;
-    var max_gain_512_1004: f64 = -1e9;
     for (ms) |m| {
-        const r_skew = try runTimingCase(alloc, &ctx, w2_math, pso_qsrv_unpack, m, .qwen4_skewed);
-        const r_unif = try runTimingCase(alloc, &ctx, w2_math, pso_qsrv_unpack, m, .uniform);
-        if (m <= 1004) {
-            const g_skew = (r_skew.today_v4_3_us - @min(r_skew.inline_bm32_us, r_skew.inline_bm64_us)) / 1000.0;
-            const g_unif = (r_unif.today_v4_3_us - @min(r_unif.inline_bm32_us, r_unif.inline_bm64_us)) / 1000.0;
-            min_gain_512_1004 = @min(min_gain_512_1004, @min(g_skew, g_unif));
-            max_gain_512_1004 = @max(max_gain_512_1004, @max(g_skew, g_unif));
-        }
+        try runTimingCase(alloc, &ctx, w2_math, m, .qwen4_skewed, &gate);
+        try runTimingCase(alloc, &ctx, w2_math, m, .uniform, &gate);
     }
-
-    const meets_wire_bar = max_gain_512_1004 >= 0.100;
-    const min_sgn: []const u8 = if (min_gain_512_1004 >= 0.0) "+" else "";
-    const max_sgn: []const u8 = if (max_gain_512_1004 >= 0.0) "+" else "";
-    std.debug.print(
-        "[moe-inline-s2-DECISION] M=512..1004 net gain range: min={s}{d:.3}ms/L max={s}{d:.3}ms/L (wire bar >= +0.100ms/L -> {s})\n",
-        .{ min_sgn, min_gain_512_1004, max_sgn, max_gain_512_1004, if (meets_wire_bar) "ELIGIBLE_TO_WIRE" else "DO_NOT_WIRE" },
-    );
+    try gate.finish(ms.len * 2, "moe_inline_s2_all");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }

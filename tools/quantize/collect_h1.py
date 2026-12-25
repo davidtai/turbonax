@@ -3,15 +3,11 @@
 
     collect_h1.py selftest
     collect_h1.py collect --model <bf16 dir> --tokens <calib.npy> --out <dir> [--split-at 1536 --split-layers 0,20,39]
-                          [--forward omlx|e2e] [--batch 1]
+                          [--forward omlx] [--batch 1]
     collect_h1.py compare <new H1 dir> <reference H1 dir> [--json <out.json>]
 
 The defaults are the standard recipe's (README.md, "Standard recipe"): --forward omlx and --batch 1, run in the oMLX
 0.8.5 venv.
-
---forward e2e (experimental, only when named) is e2e_kld_scale_ft.py's Qwen4 with BF16 routed experts (the model
-yaqa_sketch.py ran when it summed the per-expert H1 of the HINT4L-GPTQ-RP pack, on the same calibration file), forward
-only, one layer at a time. The model calls a tap with each quantized linear's input (Qwen4TrainableModel.tap).
 
 --forward omlx (the default) is oMLX's own model (run it in oMLX's Python): oMLX's loader (its pre-load patches, which put oMLX's
 vendored mlx_vlm.models.qwen4_exp in place of mlx-vlm's, then mlx_vlm.load's model half, lazy, trust_remote_code off), and
@@ -21,7 +17,7 @@ hyper-connections' stream norm (hc_fused's _kernel_norm / _kernel_write_norm, wh
 input_mix_weight_down in oMLX's BF16 path). Each forward is checked: every site tapped exactly once with every row,
 every consumer of a site handed the same input, every expert bank's gate, up and down seen once.
 
-Either forward, this tool sums x^T x per input:
+This tool sums x^T x per input:
 
   - trunk inputs, the full K x K: the attention input (q, k, v, the QSA indexer's index_qk_proj; GDN in_proj_qkv and
     in_proj_z), o_proj's and out_proj's inputs, the shared expert's two inputs, each hyper-connection's down and up
@@ -259,45 +255,6 @@ class Sums:
         self.pend_nax, self.pend_f32 = [], []
 
 
-# ── the model ──
-
-
-def make_model_class(e2e):
-    class Qwen4H1Model(e2e.Qwen4TrainableModel):
-        """e2e's Qwen4 with BF16 routed experts (yaqa_sketch.py's Qwen4SketchModel forward), unwrapped layers, taps on."""
-
-        checkpoint_layers = False
-        sums: Optional[Sums] = None
-
-        def _load_experts(self, st, lb: str) -> dict:
-            out = {}
-            for proj, key in (("gate_up_proj", "gu_w"), ("down_proj", "dn_w")):
-                name = f"{lb}.mlp.experts.{proj}"
-                if not st.has(name):
-                    raise KeyError(f"{name}: not in the source; H1 needs the BF16 checkpoint's expert banks")
-                if st.get_dtype(name) not in ("BF16", "F16", "F32"):
-                    raise ValueError(f"{name} is {st.get_dtype(name)}: collect from the 16-bit source only")
-                w = st.read_mx(name).astype(mx.bfloat16)
-                mx.eval(w)
-                out[key] = w  # [E, N, K]
-            return out
-
-        def _routed_experts(self, moe_w, x2d, inds_sorted, tok_idx_sorted, inv_order, scores, a_gu, a_dn):
-            n_slots = inds_sorted.shape[0]
-            xs = x2d[tok_idx_sorted]
-            y1 = mx.gather_mm(xs[:, None, :], moe_w["gu_w"].swapaxes(-1, -2), rhs_indices=inds_sorted, sorted_indices=True)
-            y1 = y1.reshape(n_slots, 2 * self.inter)
-            g1, u1 = mx.split(y1, 2, axis=-1)
-            act = (g1 * mx.sigmoid(g1)) * u1
-            y2 = mx.gather_mm(act[:, None, :], moe_w["dn_w"].swapaxes(-1, -2), rhs_indices=inds_sorted, sorted_indices=True)
-            y2 = y2.reshape(n_slots, self.hidden)[inv_order].reshape(x2d.shape[0], self.topk, self.hidden)
-            if self.sums is not None:
-                self.sums.tap_experts(moe_w["name"], xs, act, inds_sorted)
-            return mx.sum(y2 * scores[..., None], axis=1), ()
-
-    return Qwen4H1Model
-
-
 # ── oMLX's forward ──
 
 # the trunk sites by the consumer's name below its owner (a layer, or the model for lm_head), each site's consumers in
@@ -532,26 +489,6 @@ def forward_batch_omlx(model, taps: OmlxTaps, toks: np.ndarray, sums: Sums, want
     return logits
 
 
-def forward_batch(model, toks: np.ndarray, ple_u16: np.ndarray, sums: Sums, want_logits: bool):
-    """One forward of b sequences, evaluating and summing layer by layer; returns the logits [b * s, vocab] or None."""
-    tokens = mx.array(np.asarray(toks, dtype=np.int32))
-    b, s = tokens.shape
-    ple = mx.array(ple_u16).view(mx.bfloat16).reshape(b, s, -1)
-    h = mx.tile(model.embed_w[tokens].reshape(b, s, model.hidden), (1, 1, model.hc))
-    for li, fn in enumerate(model.ckpt_fns):
-        h = fn(h, ple if li == model.ple_idx else None, None, None)
-        mx.eval(h)
-        sums.flush()
-    mixed, _ = model._hc_read(h, model.mixer)
-    sums.tap("lm_head.in", mixed, ("lm_head",))
-    logits = mx.matmul(mixed.reshape(b * s, model.hidden), model.lm_head_t) if want_logits else None
-    mx.eval(mixed)
-    sums.flush()
-    if logits is not None:
-        mx.eval(logits)
-    return logits
-
-
 def mem_guard(limit_gib: Optional[float], cache_gib: Optional[float]) -> None:
     """MLX's cache and memory limits and a 1 s thread that ends the process past limit_gib (yaqa_sketch.py's guard)."""
     if cache_gib is not None:
@@ -617,27 +554,16 @@ def collect(args: argparse.Namespace) -> int:
     sums.n_experts = int(tc["num_experts"])
     sums.topk = int(tc["num_experts_per_tok"])
     log(f"loading the BF16 model {args.model} (forward {args.forward})")
-    if args.forward == "omlx":
-        model, fwd_rec = load_omlx(args.model)
-        taps = OmlxTaps(model, sums)
-        log(f"oMLX forward: {fwd_rec}; {len(taps.consumers)} trunk sites, {taps.n_banks} expert layers tapped")
-    else:
-        import e2e_kld_scale_ft as e2e
-        model = make_model_class(e2e)(args.model, cfg)
-        model.tap = sums.tap
-        model.sums = sums
-        fwd_rec = {"forward": "e2e", "model": "e2e_kld_scale_ft.Qwen4TrainableModel, BF16 routed experts"}
+    model, fwd_rec = load_omlx(args.model)
+    taps = OmlxTaps(model, sums)
+    log(f"oMLX forward: {fwd_rec}; {len(taps.consumers)} trunk sites, {taps.n_banks} expert layers tapped")
     t_start = time.perf_counter()
     nll0 = None
     for b0 in range(0, n_seq, B):
         b1 = min(n_seq, b0 + B)
         sums.cur_split = "fit" if b0 < split_at else "held"
         toks = np.asarray(tok_all[b0:b1])
-        if args.forward == "omlx":
-            logits = forward_batch_omlx(model, taps, toks, sums, want_logits=(b0 == 0))
-        else:
-            ple = e2e.precompute_ple_embeddings(args.model, tc, model.ple_idx, [np.ascontiguousarray(toks, dtype=np.int64)])[0]
-            logits = forward_batch(model, toks, ple, sums, want_logits=(b0 == 0))
+        logits = forward_batch_omlx(model, taps, toks, sums, want_logits=(b0 == 0))
         if b0 == 0:
             lg = logits[: ctx - 1].astype(mx.float32)
             t0 = mx.array(np.asarray(toks[0, 1:], dtype=np.int32))
@@ -1025,9 +951,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="write only each routed expert's routed-token counts (h1/<bank>.tokens.npy) and meta.json, no H1")
     c.add_argument("--mem-limit-gib", type=float, default=None)
     c.add_argument("--cache-limit-gib", type=float, default=None)
-    c.add_argument("--forward", choices=("e2e", "omlx"), default="omlx",
-                   help="omlx (the default, the standard recipe) = oMLX's own model (run in oMLX's Python), the forward "
-                        "every shipped pack's H1 came from; e2e (experimental, named only) = e2e_kld_scale_ft.py's Qwen4")
+    c.add_argument("--forward", choices=("omlx",), default="omlx",
+                   help="omlx (the standard recipe) = oMLX's own model (run in oMLX's Python)")
     p = sub.add_parser("compare")
     p.add_argument("new", type=Path)
     p.add_argument("ref", type=Path)

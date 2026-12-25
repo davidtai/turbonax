@@ -10,10 +10,8 @@ path at its boundary. Every case was red on 3d2c6fd (the audited tree) and is gr
                  --rtn-without-hessian mtp, and recorded; without --hessians (an RTN build) nothing is refused
   expert-dtype   collect_h1's per-expert blocks are exact for inputs that are not exactly bf16 (f32 activations are
                  summed outside the matrix units' scope); needs MLX
-  forward        collect_h1.py collect without --forward never takes e2e: it resolves to omlx (oMLX's forward, the one
-                 every shipped pack's H1 came from), and e2e runs only when named. Until the standard recipe made omlx
-                 the default (quantize/standard-recipe), --forward was required and this case checked that a bare
-                 collect stopped at the argument parser; the case now parses through collect_h1.build_parser
+  forward        collect_h1.py collect resolves to omlx (oMLX's forward, the one every shipped pack's H1 came from),
+                 and refuses the removed --forward e2e option.
   hint8-actorder HINT8 GPTQ orders columns one at a time by descending Hessian diagonal (GPTQ's act-order; HINT8 has
                  no selector groups): its codes equal a textbook per-column GPTQ (Frantar et al. 2023, Algorithm 1,
                  act-order, no lazy batch) on a planted W and H, full and block form
@@ -142,9 +140,13 @@ def forward():
 
     base = ["collect", "--model", "/nonexistent", "--tokens", "/nonexistent.npy", "--out", "/nonexistent-out"]
     bare = ch.build_parser().parse_args(base).forward
-    named = ch.build_parser().parse_args(base + ["--forward", "e2e"]).forward
-    case("forward", bare == "omlx" and named == "e2e",
-         f"a bare collect resolves to {bare!r} (want 'omlx', never 'e2e'); --forward e2e resolves to {named!r}")
+    refused_e2e = False
+    try:
+        ch.build_parser().parse_args(base + ["--forward", "e2e"])
+    except SystemExit:
+        refused_e2e = True
+    case("forward", bare == "omlx" and refused_e2e,
+         f"a bare collect resolves to {bare!r} (want 'omlx'); --forward e2e refused={refused_e2e}")
 
 
 def ref_gptq_int8(W, H, damp):

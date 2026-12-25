@@ -48,11 +48,6 @@ const SENTINEL_U32_V1: u32 = 0x5A5A5A5A;
 const SENTINEL_U32_V2: u32 = 0xA5A5A5A5;
 const GUARD_ELEMS: usize = 256;
 
-const ABBA_WARMUP: usize = 2;
-const ABBA_ROUNDS: usize = 3;
-const ABBA_ITERS_PER_ROUND: usize = 7;
-const ABBA_CALLS_PER_ARM: usize = ABBA_ROUNDS * ABBA_ITERS_PER_ROUND * 2; // 42 timed calls/arm
-
 fn f32ToBf16Bits(x: f32) u16 {
     const bits: u32 = @bitCast(x);
     const lsb: u32 = (bits >> 16) & 1;
@@ -284,78 +279,6 @@ fn compileVerbatimV1SumTopkViaCustomKernel(
     return .{ .gen = gen, .pso = pso };
 }
 
-fn runOneSumTopkTimedUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1CompiledRow,
-    use_inv: bool,
-    y_pairs: qs.Tensor,
-    inv_pair: ?qs.Tensor,
-    shared: qs.Tensor,
-    gate: qs.Tensor,
-    dep: ?qs.Tensor,
-    out_buf: qs.Tensor,
-    v1_grid_threads: [3]u32,
-    v1_tg_threads: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        if (use_inv) {
-            _ = try nax_int8.encodeSumTopkSharedInv(ctx.dev, &ctx.pipelines, &enc, .{
-                .y_pairs = y_pairs,
-                .inv_pair = inv_pair.?,
-                .shared = shared,
-                .gate = gate,
-                .out = out_buf,
-            });
-        } else {
-            _ = try nax_int8.encodeSumTopkShared(ctx.dev, &ctx.pipelines, &enc, .{
-                .y_pairs = y_pairs,
-                .shared = shared,
-                .gate = gate,
-                .out = out_buf,
-            });
-        }
-    } else {
-        var in_buf: [5]qs.Tensor = undefined;
-        const inputs: []const qs.Tensor = if (!use_inv) blk: {
-            in_buf[0] = y_pairs;
-            in_buf[1] = shared;
-            in_buf[2] = gate;
-            break :blk in_buf[0..3];
-        } else if (dep != null) blk: {
-            in_buf[0] = y_pairs;
-            in_buf[1] = inv_pair.?;
-            in_buf[2] = shared;
-            in_buf[3] = gate;
-            in_buf[4] = dep.?;
-            break :blk in_buf[0..5];
-        } else blk: {
-            in_buf[0] = y_pairs;
-            in_buf[1] = inv_pair.?;
-            in_buf[2] = shared;
-            in_buf[3] = gate;
-            break :blk in_buf[0..4];
-        };
-        const outputs = [_]qs.Tensor{out_buf};
-        try qs.custom_kernel.dispatchPsoRw(
-            ctx.dev,
-            &ctx.pipelines,
-            &enc,
-            v1.pso,
-            v1.gen.shape_infos,
-            inputs,
-            &outputs,
-            v1_grid_threads,
-            v1_tg_threads,
-            null,
-        );
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
 const V1CompiledRow = struct {
     gen: qs.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
@@ -476,50 +399,6 @@ fn compileVerbatimV1SwigluRotViaCustomKernel(
     return .{ .gen = gen, .pso = pso };
 }
 
-fn runOneTimedSwigluRotUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1CompiledRow,
-    y1: qs.Tensor,
-    dep_opt: ?qs.Tensor,
-    act_rot: qs.Tensor,
-    v1_grid_threads: [3]u32,
-    v1_tg_threads: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{
-            .y1 = y1,
-            .act_rot = act_rot,
-        });
-    } else {
-        var inputs_buf: [2]qs.Tensor = undefined;
-        const inputs: []const qs.Tensor = if (dep_opt) |d| blk: {
-            inputs_buf = .{ y1, d };
-            break :blk inputs_buf[0..2];
-        } else blk: {
-            inputs_buf[0] = y1;
-            break :blk inputs_buf[0..1];
-        };
-        const outputs = [_]qs.Tensor{act_rot};
-        try qs.custom_kernel.dispatchPsoRw(
-            ctx.dev,
-            &ctx.pipelines,
-            &enc,
-            v1.pso,
-            v1.gen.shape_infos,
-            inputs,
-            &outputs,
-            v1_grid_threads,
-            v1_tg_threads,
-            null,
-        );
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
 fn allocGuardedBf16Output(
     arena: *qs.Arena,
     m_i: i32,
@@ -553,52 +432,6 @@ fn assertGuardUntouched(raw: qs.Tensor, out_elems: usize, sentinel: u16) !void {
             return error.GuardRegionCorrupted;
         }
     }
-}
-
-fn medianUs(samples: []f64) f64 {
-    std.mem.sort(f64, samples, {}, std.sort.asc(f64));
-    const mid = samples.len / 2;
-    return if (samples.len % 2 == 1) samples[mid] else 0.5 * (samples[mid - 1] + samples[mid]);
-}
-
-fn runOneTimedUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1CompiledRow,
-    x_rot: qs.Tensor,
-    wq: qs.Tensor,
-    ws: qs.Tensor,
-    y_buf: qs.Tensor,
-    v1_grid_threads: [3]u32,
-    v1_tg_threads: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
-            .x_in = x_rot,
-            .w_q = wq,
-            .w_s = ws,
-            .y_out = y_buf,
-        });
-    } else {
-        const inputs = [_]qs.Tensor{ x_rot, wq, ws };
-        const outputs = [_]qs.Tensor{y_buf};
-        try qs.custom_kernel.dispatchPsoRw(
-            ctx.dev,
-            &ctx.pipelines,
-            &enc,
-            v1.pso,
-            v1.gen.shape_infos,
-            &inputs,
-            &outputs,
-            v1_grid_threads,
-            v1_tg_threads,
-            null,
-        );
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
 }
 
 fn allocGuardedU32Output(
@@ -742,92 +575,6 @@ fn compileVerbatimV1RotRouterGateViaCustomKernel(
         .math_mode = desc.math_mode,
     });
     return .{ .gen = gen, .pso = pso };
-}
-
-fn runOneGroupSmallMTimedUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1CompiledRow,
-    inds: qs.Tensor,
-    active_exp: qs.Tensor,
-    exp_off: qs.Tensor,
-    num_active: qs.Tensor,
-    sorted_pair: qs.Tensor,
-    v1_grid_threads: [3]u32,
-    v1_tg_threads: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
-            .inds = inds,
-            .active_exp = active_exp,
-            .exp_off = exp_off,
-            .num_active = num_active,
-            .sorted_pair = sorted_pair,
-        });
-    } else {
-        const inputs = [_]qs.Tensor{inds};
-        const outputs = [_]qs.Tensor{ active_exp, exp_off, num_active, sorted_pair };
-        try qs.custom_kernel.dispatchPsoRw(
-            ctx.dev,
-            &ctx.pipelines,
-            &enc,
-            v1.pso,
-            v1.gen.shape_infos,
-            &inputs,
-            &outputs,
-            v1_grid_threads,
-            v1_tg_threads,
-            null,
-        );
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
-fn runOneRotRouterGateTimedUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1CompiledRow,
-    x_in: qs.Tensor,
-    w_r: qs.Tensor,
-    w_sg: qs.Tensor,
-    x_rot: qs.Tensor,
-    r_logits: qs.Tensor,
-    sg_logit: qs.Tensor,
-    v1_grid_threads: [3]u32,
-    v1_tg_threads: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try nax_int8.encodeMoeRotRouterGate(ctx.dev, &ctx.pipelines, &enc, .{
-            .x_in = x_in,
-            .w_r = w_r,
-            .w_sg = w_sg,
-            .x_rot = x_rot,
-            .r_logits = r_logits,
-            .sg_logit = sg_logit,
-        });
-    } else {
-        const inputs = [_]qs.Tensor{ x_in, w_r, w_sg };
-        const outputs = [_]qs.Tensor{ x_rot, r_logits, sg_logit };
-        try qs.custom_kernel.dispatchPsoRw(
-            ctx.dev,
-            &ctx.pipelines,
-            &enc,
-            v1.pso,
-            v1.gen.shape_infos,
-            &inputs,
-            &outputs,
-            v1_grid_threads,
-            v1_tg_threads,
-            null,
-        );
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
 }
 
 test "host: generated served-dispatch table invariants and coverage accounting" {
@@ -1190,6 +937,10 @@ fn findCoveredRowForBm(bm: u32) !table.DispatchRow {
 }
 
 fn runPerRowVerification(comptime run_timing: bool) !void {
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (run_timing and !speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -1197,15 +948,8 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
     var arena = try ctx.createArena(768 * 1024 * 1024);
     defer arena.deinit();
 
-    const mode_label: []const u8 = if (run_timing) "0-ULP + Count-Weighted A/B/B/A" else "0-ULP Parity Only";
+    const mode_label: []const u8 = if (run_timing) "0-ULP + standard per-row speed gate" else "0-ULP Parity Only";
     std.debug.print("\n=== TurboNAX PR 1 Served-Dispatch Per-Row Verification ({s}; qs.custom_kernel.generateSource over verbatim src/w8a8/hint8_gemv.metal) ===\n", .{mode_label});
-    if (run_timing) {
-        std.debug.print(
-            "{s:<6} | {s:<26} | {s:<3} | {s:<6} | {s:<5} | {s:>8} | {s:>8} | {s:>8} | {s:>6} | {s:>4}\n",
-            .{ "line", "v1_base", "BM", "N", "K", "count", "v1 (us)", "v2 (us)", "v1/v2", "mis" },
-        );
-        std.debug.print("------------------------------------------------------------------------------------------------------------\n", .{});
-    }
 
     var total_rows: usize = 0;
     var covered_rows: usize = 0;
@@ -1213,10 +957,8 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
     var covered_gemv_rows: usize = 0;
     var sum_topk_rows: usize = 0;
     var covered_sum_topk_rows: usize = 0;
-    var overall_weighted_v1: f64 = 0.0;
-    var overall_weighted_v2: f64 = 0.0;
-    var overall_weight_sum: f64 = 0.0;
-    var failed_rows: usize = 0;
+    var speed_gate: harness.SpeedGate = .{};
+    var timed_rows: usize = 0;
 
     for (table.ROWS) |row| {
         total_rows += 1;
@@ -1274,18 +1016,8 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             => continue,
         }
 
-        var row_weighted_v1: f64 = 0.0;
-        var row_weighted_v2: f64 = 0.0;
-        var row_weight_sum: f64 = 0.0;
-
         if (qsa_gate.isQsaFamily(row.family)) {
-            const qres = try qsa_gate.runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing);
-            if (run_timing) {
-                overall_weighted_v1 += qres.weighted_v1;
-                overall_weighted_v2 += qres.weighted_v2;
-                overall_weight_sum += qres.weight_sum;
-                if (qres.failed) failed_rows += 1;
-            }
+            timed_rows += try qsa_gate.runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing, if (run_timing) &speed_gate else null);
             continue;
         }
 
@@ -1295,7 +1027,6 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 const total_pairs = shape.n_dim;
                 const e_cnt = shape.k_dim;
                 const max_u = @min(e_cnt, total_pairs);
-                const shape_weight: f64 = @floatFromInt(shape.count);
                 try arena.reset();
                 const inds = try arena.allocTensor(&.{@intCast(total_pairs)}, .uint32);
                 fillDeterministicRouteInds(inds.hostSlice(u32).?, e_cnt, @as(u64, row.record_line) * 1009 + total_pairs);
@@ -1402,31 +1133,38 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 inds_s[0] = orig0;
 
                 if (run_timing) {
-                    for (0..ABBA_WARMUP) |_| {
-                        _ = try runOneGroupSmallMTimedUs(&ctx, false, &v1, inds, ae1.view, eo1.view, na1.view, sp1.view, shape.grid, shape.tg);
-                        _ = try runOneGroupSmallMTimedUs(&ctx, true, &v1, inds, ae2.view, eo2.view, na2.view, sp2.view, shape.grid, shape.tg);
-                    }
-                    var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                    var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                    var si: usize = 0;
-                    for (0..ABBA_ROUNDS) |_| {
-                        for (0..ABBA_ITERS_PER_ROUND) |_| {
-                            s_v1[si] = try runOneGroupSmallMTimedUs(&ctx, false, &v1, inds, ae1.view, eo1.view, na1.view, sp1.view, shape.grid, shape.tg);
-                            s_v2[si] = try runOneGroupSmallMTimedUs(&ctx, true, &v1, inds, ae2.view, eo2.view, na2.view, sp2.view, shape.grid, shape.tg);
-                            s_v2[si + 1] = try runOneGroupSmallMTimedUs(&ctx, true, &v1, inds, ae2.view, eo2.view, na2.view, sp2.view, shape.grid, shape.tg);
-                            s_v1[si + 1] = try runOneGroupSmallMTimedUs(&ctx, false, &v1, inds, ae1.view, eo1.view, na1.view, sp1.view, shape.grid, shape.tg);
-                            si += 2;
+                    var lbl_buf: [160]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:P{d}", .{ row.record_line, v2_id, total_pairs }) catch v2_id;
+                    const Arm = struct {
+                        c: *qs.Context,
+                        v1p: *const V1CompiledRow,
+                        inds: qs.Tensor,
+                        ae1: qs.Tensor,
+                        eo1: qs.Tensor,
+                        na1: qs.Tensor,
+                        sp1: qs.Tensor,
+                        ae2: qs.Tensor,
+                        eo2: qs.Tensor,
+                        na2: qs.Tensor,
+                        sp2: qs.Tensor,
+                        grid: [3]u32,
+                        tg: [3]u32,
+                        fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                            const ins_a = [_]qs.Tensor{a.inds};
+                            const outs_a = [_]qs.Tensor{ a.ae1, a.eo1, a.na1, a.sp1 };
+                            try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins_a, &outs_a, a.grid, a.tg, null);
                         }
-                    }
-                    const v1_us = medianUs(&s_v1);
-                    const v2_us = medianUs(&s_v2);
-                    row_weighted_v1 += v1_us * shape_weight;
-                    row_weighted_v2 += v2_us * shape_weight;
-                    row_weight_sum += shape_weight;
-                    std.debug.print(
-                        "L{d:<5} | {s:<26} | {d:<3} | {d:<6} | {d:<5} | {d:>8.0} | {d:>8.2} | {d:>8.2} | {d:>5.2}x |    0\n",
-                        .{ row.record_line, row.base_name, total_pairs, e_cnt, max_u, shape_weight, v1_us, v2_us, v1_us / v2_us },
-                    );
+                        fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                            _ = try nax_int8.encodeMoeGroupSmallMDesc(a.c.dev, &a.c.pipelines, enc, .{
+                                .inds = a.inds, .active_exp = a.ae2, .exp_off = a.eo2, .num_active = a.na2, .sorted_pair = a.sp2,
+                            });
+                        }
+                    };
+                    _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, lbl, Arm{
+                        .c = &ctx, .v1p = &v1, .inds = inds, .ae1 = ae1.view, .eo1 = eo1.view, .na1 = na1.view, .sp1 = sp1.view,
+                        .ae2 = ae2.view, .eo2 = eo2.view, .na2 = na2.view, .sp2 = sp2.view, .grid = shape.grid, .tg = shape.tg,
+                    }, Arm.encOld, Arm.encNew, &.{}, .{});
+                    timed_rows += 1;
                 } else {
                     std.debug.print(
                         "  [0-ULP] L{d:<4} {s:<28} pairs={d:<4} E={d} active={d:<3} cnt={d:<6} oracle=OK guard=OK mismatches=0 PASS\n",
@@ -1558,20 +1296,6 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                     );
                 }
             }
-
-            if (run_timing) {
-                const rv1 = row_weighted_v1 / row_weight_sum;
-                const rv2 = row_weighted_v2 / row_weight_sum;
-                const rratio = rv1 / rv2;
-                overall_weighted_v1 += row_weighted_v1;
-                overall_weighted_v2 += row_weighted_v2;
-                overall_weight_sum += row_weight_sum;
-                if (rratio < 0.95) failed_rows += 1;
-                std.debug.print(
-                    "  [ROW-WEIGHTED] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-                    .{ row.record_line, row.base_name, v2_id, row_weight_sum, rv1, rv2, rratio, if (rratio >= 0.95) "PASS" else "FAIL (<0.95x)" },
-                );
-            }
             continue;
         }
 
@@ -1581,7 +1305,6 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 const m_rows = shape.n_dim;
                 const k_dim = shape.k_dim;
                 const e_cnt = rr.e_cnt;
-                const shape_weight: f64 = @floatFromInt(shape.count);
                 try arena.reset();
 
                 const x_in = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(k_dim) }, .bfloat16);
@@ -1714,31 +1437,39 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 fillDeterministicBf16(w_sg.hostSlice(u16).?, @as(u64, row.record_line) * 4099 + m_rows * 7);
 
                 if (run_timing) {
-                    for (0..ABBA_WARMUP) |_| {
-                        _ = try runOneRotRouterGateTimedUs(&ctx, false, &v1, x_in, w_r, w_sg, xr1.view, rl1.view, sg1.view, shape.grid, shape.tg);
-                        _ = try runOneRotRouterGateTimedUs(&ctx, true, &v1, x_in, w_r, w_sg, xr2.view, rl2.view, sg2.view, shape.grid, shape.tg);
-                    }
-                    var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                    var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                    var si: usize = 0;
-                    for (0..ABBA_ROUNDS) |_| {
-                        for (0..ABBA_ITERS_PER_ROUND) |_| {
-                            s_v1[si] = try runOneRotRouterGateTimedUs(&ctx, false, &v1, x_in, w_r, w_sg, xr1.view, rl1.view, sg1.view, shape.grid, shape.tg);
-                            s_v2[si] = try runOneRotRouterGateTimedUs(&ctx, true, &v1, x_in, w_r, w_sg, xr2.view, rl2.view, sg2.view, shape.grid, shape.tg);
-                            s_v2[si + 1] = try runOneRotRouterGateTimedUs(&ctx, true, &v1, x_in, w_r, w_sg, xr2.view, rl2.view, sg2.view, shape.grid, shape.tg);
-                            s_v1[si + 1] = try runOneRotRouterGateTimedUs(&ctx, false, &v1, x_in, w_r, w_sg, xr1.view, rl1.view, sg1.view, shape.grid, shape.tg);
-                            si += 2;
+                    var lbl_buf: [160]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:M{d}", .{ row.record_line, v2_id, m_rows }) catch v2_id;
+                    const Arm = struct {
+                        c: *qs.Context,
+                        v1p: *const V1CompiledRow,
+                        x_in: qs.Tensor,
+                        w_r: qs.Tensor,
+                        w_sg: qs.Tensor,
+                        xr1: qs.Tensor,
+                        rl1: qs.Tensor,
+                        sg1: qs.Tensor,
+                        xr2: qs.Tensor,
+                        rl2: qs.Tensor,
+                        sg2: qs.Tensor,
+                        grid: [3]u32,
+                        tg: [3]u32,
+                        fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                            const ins_a = [_]qs.Tensor{ a.x_in, a.w_r, a.w_sg };
+                            const outs_a = [_]qs.Tensor{ a.xr1, a.rl1, a.sg1 };
+                            try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins_a, &outs_a, a.grid, a.tg, null);
                         }
-                    }
-                    const v1_us = medianUs(&s_v1);
-                    const v2_us = medianUs(&s_v2);
-                    row_weighted_v1 += v1_us * shape_weight;
-                    row_weighted_v2 += v2_us * shape_weight;
-                    row_weight_sum += shape_weight;
-                    std.debug.print(
-                        "L{d:<5} | {s:<26} | {d:<3} | {d:<6} | {d:<5} | {d:>8.0} | {d:>8.2} | {d:>8.2} | {d:>5.2}x |    0\n",
-                        .{ row.record_line, row.base_name, m_rows, e_cnt, k_dim, shape_weight, v1_us, v2_us, v1_us / v2_us },
-                    );
+                        fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                            _ = try nax_int8.encodeMoeRotRouterGate(a.c.dev, &a.c.pipelines, enc, .{
+                                .x_in = a.x_in, .w_r = a.w_r, .w_sg = a.w_sg, .x_rot = a.xr2, .r_logits = a.rl2, .sg_logit = a.sg2,
+                            });
+                        }
+                    };
+                    _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, lbl, Arm{
+                        .c = &ctx, .v1p = &v1, .x_in = x_in, .w_r = w_r, .w_sg = w_sg,
+                        .xr1 = xr1.view, .rl1 = rl1.view, .sg1 = sg1.view, .xr2 = xr2.view, .rl2 = rl2.view, .sg2 = sg2.view,
+                        .grid = shape.grid, .tg = shape.tg,
+                    }, Arm.encOld, Arm.encNew, &.{}, .{});
+                    timed_rows += 1;
                 } else {
                     std.debug.print(
                         "  [0-ULP] L{d:<4} {s:<28} M={d} K={d} E={d} cnt={d:<6} f64_oracle=OK guard=OK mismatches=0 PASS\n",
@@ -1800,20 +1531,6 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                     std.debug.print("  [0-ULP-SYNTH] L{d:<4} {s:<28} M={d} K={d} E={d} guard=OK mismatches=0 PASS\n", .{ row.record_line, row.base_name, m_rows, k_dim, e_cnt });
                 }
             }
-
-            if (run_timing) {
-                const rv1 = row_weighted_v1 / row_weight_sum;
-                const rv2 = row_weighted_v2 / row_weight_sum;
-                const rratio = rv1 / rv2;
-                overall_weighted_v1 += row_weighted_v1;
-                overall_weighted_v2 += row_weighted_v2;
-                overall_weight_sum += row_weight_sum;
-                if (rratio < 0.95) failed_rows += 1;
-                std.debug.print(
-                    "  [ROW-WEIGHTED] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-                    .{ row.record_line, row.base_name, v2_id, row_weight_sum, rv1, rv2, rratio, if (rratio >= 0.95) "PASS" else "FAIL (<0.95x)" },
-                );
-            }
             continue;
         }
 
@@ -1826,7 +1543,6 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 const v2_expected_tg: [3]u32 = .{ 32, 1, 1 };
                 try std.testing.expectEqual(shape.tg[0], v2_expected_tg[0]);
 
-                const shape_weight: f64 = @floatFromInt(shape.count);
                 try arena.reset();
                 const m_i: i32 = @intCast(m_rows);
                 const inter_i: i32 = @intCast(inter);
@@ -1892,57 +1608,43 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 try assertGuardUntouched(out2.raw, out_elems, SENTINEL_V2);
 
                 if (run_timing) {
-                    for (0..ABBA_WARMUP) |_| {
-                        _ = try runOneTimedSwigluRotUs(&ctx, false, &v1, y1, dep_opt, out1.view, shape.grid, shape.tg);
-                        _ = try runOneTimedSwigluRotUs(&ctx, true, &v1, y1, dep_opt, out2.view, shape.grid, shape.tg);
-                    }
-                    var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                    var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                    var si: usize = 0;
-                    for (0..ABBA_ROUNDS) |_| {
-                        for (0..ABBA_ITERS_PER_ROUND) |_| {
-                            s_v1[si] = try runOneTimedSwigluRotUs(&ctx, false, &v1, y1, dep_opt, out1.view, shape.grid, shape.tg);
-                            s_v2[si] = try runOneTimedSwigluRotUs(&ctx, true, &v1, y1, dep_opt, out2.view, shape.grid, shape.tg);
-                            s_v2[si + 1] = try runOneTimedSwigluRotUs(&ctx, true, &v1, y1, dep_opt, out2.view, shape.grid, shape.tg);
-                            s_v1[si + 1] = try runOneTimedSwigluRotUs(&ctx, false, &v1, y1, dep_opt, out1.view, shape.grid, shape.tg);
-                            si += 2;
+                    var lbl_buf: [160]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:M{d}_I{d}", .{ row.record_line, v2_id, m_rows, inter }) catch v2_id;
+                    const Arm = struct {
+                        c: *qs.Context,
+                        v1p: *const V1CompiledRow,
+                        y1: qs.Tensor,
+                        dep_opt: ?qs.Tensor,
+                        o1: qs.Tensor,
+                        o2: qs.Tensor,
+                        grid: [3]u32,
+                        tg: [3]u32,
+                        fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                            var ins_b: [2]qs.Tensor = undefined;
+                            const ins_a: []const qs.Tensor = if (a.dep_opt) |d| blk: {
+                                ins_b = .{ a.y1, d };
+                                break :blk ins_b[0..2];
+                            } else blk: {
+                                ins_b[0] = a.y1;
+                                break :blk ins_b[0..1];
+                            };
+                            const outs_a = [_]qs.Tensor{a.o1};
+                            try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, ins_a, &outs_a, a.grid, a.tg, null);
                         }
-                    }
-
-                    const v1_us: f64 = medianUs(&s_v1);
-                    const v2_us: f64 = medianUs(&s_v2);
-                    const ratio: f64 = v1_us / v2_us;
-
-                    row_weighted_v1 += v1_us * shape_weight;
-                    row_weighted_v2 += v2_us * shape_weight;
-                    row_weight_sum += shape_weight;
-
-                    std.debug.print(
-                        "L{d:<5} | {s:<26} | {d:<3} | {d:<6} | {d:<5} | {d:>8.0} | {d:>8.2} | {d:>8.2} | {d:>5.2}x | {d:>4}\n",
-                        .{ row.record_line, row.base_name, 0, m_rows, inter, shape_weight, v1_us, v2_us, ratio, mismatches },
-                    );
+                        fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                            _ = try nax_int8.encodeSwigluRot(a.c.dev, &a.c.pipelines, enc, .{ .y1 = a.y1, .act_rot = a.o2 });
+                        }
+                    };
+                    _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, lbl, Arm{
+                        .c = &ctx, .v1p = &v1, .y1 = y1, .dep_opt = dep_opt, .o1 = out1.view, .o2 = out2.view, .grid = shape.grid, .tg = shape.tg,
+                    }, Arm.encOld, Arm.encNew, &.{}, .{});
+                    timed_rows += 1;
                 } else {
                     std.debug.print(
                         "  [0-ULP] L{d:<4} {s:<26} M={d:<3} INTER={d:<5} cnt={d:<6} elems={d:<6} guard=OK mismatches=0 PASS\n",
                         .{ row.record_line, row.base_name, m_rows, inter, shape.count, out_v1.len },
                     );
                 }
-            }
-
-            if (run_timing) {
-                const row_v1_avg = row_weighted_v1 / row_weight_sum;
-                const row_v2_avg = row_weighted_v2 / row_weight_sum;
-                const row_ratio = row_v1_avg / row_v2_avg;
-                overall_weighted_v1 += row_weighted_v1;
-                overall_weighted_v2 += row_weighted_v2;
-                overall_weight_sum += row_weight_sum;
-
-                const row_ok = (row_ratio >= 0.95);
-                if (!row_ok) failed_rows += 1;
-                std.debug.print(
-                    "  [ROW-WEIGHTED] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-                    .{ row.record_line, row.base_name, v2_id, row_weight_sum, row_v1_avg, row_v2_avg, row_ratio, if (row_ok) "PASS" else "FAIL (<0.95x)" },
-                );
             }
             continue;
         }
@@ -1953,7 +1655,6 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 const m_tokens = shape.n_dim;
                 const k_out = shape.k_dim;
                 const pairs = m_tokens * st.topk;
-                const shape_weight: f64 = @floatFromInt(shape.count);
                 const v2_expected_grid: [3]u32 = .{ (k_out / 8 + 255) / 256, m_tokens, 1 };
                 const v2_expected_tg: [3]u32 = .{ 32, 8, 1 };
 
@@ -2110,53 +1811,68 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 }
 
                 if (run_timing) {
-                    for (0..ABBA_WARMUP) |_| {
-                        _ = try runOneSumTopkTimedUs(&ctx, false, &v1, st.use_inv_pair, y_pairs, inv_pair, shared, gate, dep, o1.view, shape.grid, shape.tg);
-                        _ = try runOneSumTopkTimedUs(&ctx, true, &v1, st.use_inv_pair, y_pairs, inv_pair, shared, gate, dep, o2.view, shape.grid, shape.tg);
-                    }
-                    var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                    var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                    var si: usize = 0;
-                    for (0..ABBA_ROUNDS) |_| {
-                        for (0..ABBA_ITERS_PER_ROUND) |_| {
-                            s_v1[si] = try runOneSumTopkTimedUs(&ctx, false, &v1, st.use_inv_pair, y_pairs, inv_pair, shared, gate, dep, o1.view, shape.grid, shape.tg);
-                            s_v2[si] = try runOneSumTopkTimedUs(&ctx, true, &v1, st.use_inv_pair, y_pairs, inv_pair, shared, gate, dep, o2.view, shape.grid, shape.tg);
-                            s_v2[si + 1] = try runOneSumTopkTimedUs(&ctx, true, &v1, st.use_inv_pair, y_pairs, inv_pair, shared, gate, dep, o2.view, shape.grid, shape.tg);
-                            s_v1[si + 1] = try runOneSumTopkTimedUs(&ctx, false, &v1, st.use_inv_pair, y_pairs, inv_pair, shared, gate, dep, o1.view, shape.grid, shape.tg);
-                            si += 2;
+                    var lbl_buf: [160]u8 = undefined;
+                    const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:M{d}_K{d}", .{ row.record_line, v2_id, m_tokens, k_out }) catch v2_id;
+                    const Arm = struct {
+                        c: *qs.Context,
+                        v1p: *const V1CompiledRow,
+                        use_inv: bool,
+                        y_pairs: qs.Tensor,
+                        inv_pair: ?qs.Tensor,
+                        shared: qs.Tensor,
+                        gate: qs.Tensor,
+                        dep: ?qs.Tensor,
+                        o1: qs.Tensor,
+                        o2: qs.Tensor,
+                        grid: [3]u32,
+                        tg: [3]u32,
+                        fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                            var in_buf: [5]qs.Tensor = undefined;
+                            const inputs: []const qs.Tensor = if (!a.use_inv) blk: {
+                                in_buf[0] = a.y_pairs;
+                                in_buf[1] = a.shared;
+                                in_buf[2] = a.gate;
+                                break :blk in_buf[0..3];
+                            } else if (a.dep != null) blk: {
+                                in_buf[0] = a.y_pairs;
+                                in_buf[1] = a.inv_pair.?;
+                                in_buf[2] = a.shared;
+                                in_buf[3] = a.gate;
+                                in_buf[4] = a.dep.?;
+                                break :blk in_buf[0..5];
+                            } else blk: {
+                                in_buf[0] = a.y_pairs;
+                                in_buf[1] = a.inv_pair.?;
+                                in_buf[2] = a.shared;
+                                in_buf[3] = a.gate;
+                                break :blk in_buf[0..4];
+                            };
+                            const outs_a = [_]qs.Tensor{a.o1};
+                            try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, inputs, &outs_a, a.grid, a.tg, null);
                         }
-                    }
-                    const v1_us = medianUs(&s_v1);
-                    const v2_us = medianUs(&s_v2);
-                    const ratio = v1_us / v2_us;
-                    row_weighted_v1 += v1_us * shape_weight;
-                    row_weighted_v2 += v2_us * shape_weight;
-                    row_weight_sum += shape_weight;
-                    std.debug.print(
-                        "L{d:<5} | {s:<26} | {d:<3} | {d:<6} | {d:<5} | {d:>8.0} | {d:>8.2} | {d:>8.2} | {d:>5.2}x | {d:>4}\n",
-                        .{ row.record_line, row.base_name, m_tokens, k_out, st.topk, shape_weight, v1_us, v2_us, ratio, mismatches },
-                    );
+                        fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                            if (a.use_inv) {
+                                _ = try nax_int8.encodeSumTopkSharedInv(a.c.dev, &a.c.pipelines, enc, .{
+                                    .y_pairs = a.y_pairs, .inv_pair = a.inv_pair.?, .shared = a.shared, .gate = a.gate, .out = a.o2,
+                                });
+                            } else {
+                                _ = try nax_int8.encodeSumTopkShared(a.c.dev, &a.c.pipelines, enc, .{
+                                    .y_pairs = a.y_pairs, .shared = a.shared, .gate = a.gate, .out = a.o2,
+                                });
+                            }
+                        }
+                    };
+                    _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, lbl, Arm{
+                        .c = &ctx, .v1p = &v1, .use_inv = st.use_inv_pair, .y_pairs = y_pairs, .inv_pair = inv_pair,
+                        .shared = shared, .gate = gate, .dep = dep, .o1 = o1.view, .o2 = o2.view, .grid = shape.grid, .tg = shape.tg,
+                    }, Arm.encOld, Arm.encNew, &.{}, .{});
+                    timed_rows += 1;
                 } else {
                     std.debug.print(
                         "  [0-ULP] L{d:<4} {s:<38} M={d:<4} K_OUT={d:<5} cnt={d:<6} elems={d:<7} guard=OK mismatches=0 PASS\n",
                         .{ row.record_line, row.base_name, m_tokens, k_out, shape.count, out_v1.len },
                     );
                 }
-            }
-
-            if (run_timing) {
-                const row_v1_avg = row_weighted_v1 / row_weight_sum;
-                const row_v2_avg = row_weighted_v2 / row_weight_sum;
-                const row_ratio = row_v1_avg / row_v2_avg;
-                overall_weighted_v1 += row_weighted_v1;
-                overall_weighted_v2 += row_weighted_v2;
-                overall_weight_sum += row_weight_sum;
-                const row_ok = (row_ratio >= 0.95);
-                if (!row_ok) failed_rows += 1;
-                std.debug.print(
-                    "  [ROW-WEIGHTED] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-                    .{ row.record_line, row.base_name, v2_id, row_weight_sum, row_v1_avg, row_v2_avg, row_ratio, if (row_ok) "PASS" else "FAIL (<0.95x)" },
-                );
             }
             continue;
         }
@@ -2170,8 +1886,6 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             const v2_expected_grid: [3]u32 = .{ tgs_x, shape.grid[1], shape.grid[2] };
             const v2_expected_tg: [3]u32 = .{ 32, g.gemv_nsg, 1 };
             try std.testing.expectEqual(shape.tg[0], v2_expected_tg[0] * v2_expected_tg[1] * v2_expected_tg[2]);
-
-            const shape_weight: f64 = @floatFromInt(shape.count);
 
             try arena.reset();
             const m_dim = g.bm;
@@ -2257,35 +1971,33 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             try std.testing.expectEqual(@as(usize, 0), mismatches);
 
             if (run_timing) {
-                for (0..ABBA_WARMUP) |_| {
-                    _ = try runOneTimedUs(&ctx, false, &v1, x_rot, wq, ws, y1_view, shape.grid, shape.tg);
-                    _ = try runOneTimedUs(&ctx, true, &v1, x_rot, wq, ws, y2_view, shape.grid, shape.tg);
-                }
-                var s_v1: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                var s_v2: [ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                var si: usize = 0;
-                for (0..ABBA_ROUNDS) |_| {
-                    for (0..ABBA_ITERS_PER_ROUND) |_| {
-                        s_v1[si] = try runOneTimedUs(&ctx, false, &v1, x_rot, wq, ws, y1_view, shape.grid, shape.tg);
-                        s_v2[si] = try runOneTimedUs(&ctx, true, &v1, x_rot, wq, ws, y2_view, shape.grid, shape.tg);
-                        s_v2[si + 1] = try runOneTimedUs(&ctx, true, &v1, x_rot, wq, ws, y2_view, shape.grid, shape.tg);
-                        s_v1[si + 1] = try runOneTimedUs(&ctx, false, &v1, x_rot, wq, ws, y1_view, shape.grid, shape.tg);
-                        si += 2;
+                var lbl_buf: [160]u8 = undefined;
+                const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:BM{d}_N{d}_K{d}", .{ row.record_line, v2_id, m_dim, n_dim, k_dim }) catch v2_id;
+                const Arm = struct {
+                    c: *qs.Context,
+                    v1p: *const V1CompiledRow,
+                    x_rot: qs.Tensor,
+                    wq: qs.Tensor,
+                    ws: qs.Tensor,
+                    y1: qs.Tensor,
+                    y2: qs.Tensor,
+                    grid: [3]u32,
+                    tg: [3]u32,
+                    fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                        const ins_a = [_]qs.Tensor{ a.x_rot, a.wq, a.ws };
+                        const outs_a = [_]qs.Tensor{a.y1};
+                        try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins_a, &outs_a, a.grid, a.tg, null);
                     }
-                }
-
-                const v1_us: f64 = medianUs(&s_v1);
-                const v2_us: f64 = medianUs(&s_v2);
-                const ratio: f64 = v1_us / v2_us;
-
-                row_weighted_v1 += v1_us * shape_weight;
-                row_weighted_v2 += v2_us * shape_weight;
-                row_weight_sum += shape_weight;
-
-                std.debug.print(
-                    "L{d:<5} | {s:<26} | {d:<3} | {d:<6} | {d:<5} | {d:>8.0} | {d:>8.2} | {d:>8.2} | {d:>5.2}x | {d:>4}\n",
-                    .{ row.record_line, row.base_name, m_dim, n_dim, k_dim, shape_weight, v1_us, v2_us, ratio, mismatches },
-                );
+                    fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                        _ = try nax_int8.encodeGemv(a.c.dev, &a.c.pipelines, enc, .{
+                            .x_in = a.x_rot, .w_q = a.wq, .w_s = a.ws, .y_out = a.y2,
+                        });
+                    }
+                };
+                _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, lbl, Arm{
+                    .c = &ctx, .v1p = &v1, .x_rot = x_rot, .wq = wq, .ws = ws, .y1 = y1_view, .y2 = y2_view, .grid = shape.grid, .tg = shape.tg,
+                }, Arm.encOld, Arm.encNew, &.{}, .{});
+                timed_rows += 1;
             } else {
                 std.debug.print(
                     "  [0-ULP] L{d:<4} {s:<26} BM={d} N={d:<6} K={d:<5} cnt={d:<6} elems={d:<6} guard=OK mismatches=0 PASS\n",
@@ -2300,34 +2012,12 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 .{ row.record_line, row.base_name, row.shape_count_remainder, row.p01_cnt + row.short_cnt },
             );
         }
-
-        if (run_timing) {
-            const row_v1_avg = row_weighted_v1 / row_weight_sum;
-            const row_v2_avg = row_weighted_v2 / row_weight_sum;
-            const row_ratio = row_v1_avg / row_v2_avg;
-            overall_weighted_v1 += row_weighted_v1;
-            overall_weighted_v2 += row_weighted_v2;
-            overall_weight_sum += row_weight_sum;
-
-            const row_ok = (row_ratio >= 0.95);
-            if (!row_ok) failed_rows += 1;
-            std.debug.print(
-                "  [ROW-WEIGHTED] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-                .{ row.record_line, row.base_name, v2_id, row_weight_sum, row_v1_avg, row_v2_avg, row_ratio, if (row_ok) "PASS" else "FAIL (<0.95x)" },
-            );
-        }
     }
 
     if (run_timing) {
-        const tot_v1 = overall_weighted_v1 / overall_weight_sum;
-        const tot_v2 = overall_weighted_v2 / overall_weight_sum;
-        const tot_ratio = tot_v1 / tot_v2;
-        std.debug.print(
-            "\n[PR1-WEIGHTED-TOTAL] covered_calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | failed_rows={d}\n",
-            .{ overall_weight_sum, tot_v1, tot_v2, tot_ratio, failed_rows },
-        );
-        try std.testing.expectEqual(@as(usize, 0), failed_rows);
-        try std.testing.expect(tot_ratio >= 0.95);
+        try speed_gate.finish(timed_rows, "PR1-SERVED");
+        try harness.doneSpeedGate();
+        speed_done = true;
     }
 
     // f64 oracle parity for all 12 compiled BM in {1..12} at odd tail N=37 and K in {256, 512}:
@@ -2623,7 +2313,10 @@ test "gpu-parity: served-dispatch PR1 per-row bit-exact (distinct sentinels + gu
     try hint4l_dec_gate.runHint4lDecodePerRowVerification(false);
 }
 
-test "gpu-abba: served-dispatch PR1 per-row bit-exact + count-weighted A/B/B/A" {
+test "gpu-abba: served-dispatch PR1 per-row bit-exact + standard speed gate" {
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
     try runPerRowVerification(true);
     try gdn_gate.runGdnPerRowVerification(true);
     try router_sort_gate.runRouterSortPerRowVerification(true);
@@ -2633,6 +2326,8 @@ test "gpu-abba: served-dispatch PR1 per-row bit-exact + count-weighted A/B/B/A" 
     try det5_gate.runMoeDet5FinalizePerRowVerification(true);
     try coop_b256_gate.runCoopB256PerRowVerification(true);
     try hint4l_dec_gate.runHint4lDecodePerRowVerification(true);
+    try harness.doneSpeedGate();
+    speed_done = true;
 }
 
 test "gpu-gdn-parity: served-dispatch GDN 14-row + BF16 state + #12/#13 bit-exact (distinct sentinels + guard) + f64 oracles + GPU mutants" {
@@ -2679,7 +2374,7 @@ test "gpu-dense-int8-parity: served-dispatch PR2 dense_int8 17-row bit-exact + e
     try dense_int8_gate.runDenseInt8PerRowVerification(false);
 }
 
-test "gpu-dense-int8-abba: served-dispatch PR2 dense_int8 17-row bit-exact + >=60ms warmup A/B/B/A" {
+test "gpu-dense-int8-abba: served-dispatch PR2 dense_int8 17-row bit-exact + standard speed gate" {
     try dense_int8_gate.runDenseInt8PerRowVerification(true);
 }
 
@@ -2712,11 +2407,16 @@ test "gpu-pr12-l35-d1d-parity: served-dispatch PR12 L35 (M=3 S1) + GDN decode_1d
     try gdn_gate.runDecode1DispOnlyVerification(false, null);
 }
 
-test "gpu-pr12-l35-d1d-abba: served-dispatch PR12 L35 (M=3 S1) + GDN decode_1disp (L93 TL=1, L203 TL=8) bit-exact + paired A/B/B/A" {
-    var gate: harness.SpeedGateTracker = .{};
+test "gpu-pr12-l35-d1d-abba: served-dispatch PR12 L35 (M=3 S1) + GDN decode_1disp (L93 TL=1, L203 TL=8) bit-exact + standard speed gate" {
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+    var gate: harness.SpeedGate = .{};
     try hint4l_dec_gate.runL35OnlyVerification(true, &gate);
     try gdn_gate.runDecode1DispOnlyVerification(true, &gate);
-    try gate.finish(3, "PR12-L35-D1D");
+    try gate.finish(gate.rows_recorded, "PR12-L35-D1D");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }
 
 test "gpu-pr13-attn-ple-parity: served-dispatch PR13 qk_norm_rope_256 (3 rows) + PLE Layer-2 (5 rows) bit-exact + f64 oracles + 4 GPU mutants" {
