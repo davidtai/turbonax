@@ -17,6 +17,8 @@ pub const moe_dispatch = @import("moe_dispatch.zig");
 pub const moe_decode = @import("moe_decode_dispatch.zig");
 pub const q4_row_inv = @import("q4_row_inv_dispatch.zig");
 pub const sigtab_gates = @import("sigtab_gates_dispatch.zig");
+pub const row_exact_qmv_graphs = @import("row_exact_qmv_graphs.zig");
+pub const row_exact_qmv = @import("row_exact_qmv_dispatch.zig");
 
 pub const AffineFormat = graphs.AffineFormat;
 
@@ -89,13 +91,15 @@ pub fn allServedBundles() []const qs.KernelBundle {
         const dq = affine_dequant.allServedBundles();
         const emb = embed_gather.allServedBundles();
         const md = moe_decode.allServedBundles();
+        const rq = row_exact_qmv.allServedBundles();
         const combined = blk: {
-            var arr: [mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len]qs.KernelBundle = undefined;
+            var arr: [mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len + rq.len]qs.KernelBundle = undefined;
             @memcpy(arr[0..mm.len], mm);
             @memcpy(arr[mm.len .. mm.len + dq.len], dq);
             @memcpy(arr[mm.len + dq.len .. mm.len + dq.len + emb.len], emb);
             @memcpy(arr[mm.len + dq.len + emb.len .. mm.len + dq.len + emb.len + md.len], md);
-            @memcpy(arr[mm.len + dq.len + emb.len + md.len ..], &OQ4E_BUNDLES);
+            @memcpy(arr[mm.len + dq.len + emb.len + md.len .. mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len], &OQ4E_BUNDLES);
+            @memcpy(arr[mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len ..], rq);
             break :blk arr;
         };
     };
@@ -114,4 +118,6 @@ test {
     std.testing.refAllDecls(moe_decode);
     std.testing.refAllDecls(q4_row_inv);
     std.testing.refAllDecls(sigtab_gates);
+    std.testing.refAllDecls(row_exact_qmv_graphs);
+    std.testing.refAllDecls(row_exact_qmv);
 }

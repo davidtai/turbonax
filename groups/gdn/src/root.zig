@@ -11,6 +11,7 @@ pub const decode_1disp = @import("decode_1disp.zig");
 pub const verify_1disp = @import("verify_1disp.zig");
 pub const wy_prep = @import("wy_prep.zig");
 pub const wy_state_out = @import("wy_state_out.zig");
+pub const oq4e_decode_step = @import("oq4e_decode_step.zig");
 
 pub const encodeDecodeReplay = decode_replay.encodeDecodeReplay;
 pub const DecodeReplaySpec = decode_replay.DecodeReplaySpec;
@@ -33,6 +34,8 @@ pub const encodeWyPrepV6 = wy_prep.encodeWyPrepV6;
 pub const WyPrepSpec = wy_prep.WyPrepSpec;
 pub const encodeWyStateOutV6Dv8 = wy_state_out.encodeWyStateOutV6Dv8;
 pub const WyStateOutSpec = wy_state_out.WyStateOutSpec;
+pub const encodeOq4eDecodeStep = oq4e_decode_step.encodeOq4eDecodeStep;
+pub const Oq4eDecodeStepSpec = oq4e_decode_step.Oq4eDecodeStepSpec;
 pub const DispatchResult = common.DispatchResult;
 pub const DispatchError = common.DispatchError;
 
@@ -47,4 +50,5 @@ test {
     _ = norm_gate_rot;
     _ = wy_prep;
     _ = wy_state_out;
+    _ = oq4e_decode_step;
 }

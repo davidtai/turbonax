@@ -14,6 +14,8 @@ pub const verify_score_decode = @import("verify_score_decode.zig");
 pub const verify_tree_sdpa = @import("verify_tree_sdpa.zig");
 pub const bf16 = @import("bf16_qsa.zig");
 pub const int8 = @import("int8_row_quant.zig");
+pub const oq4e_attn_graphs = @import("oq4e_attn_graphs.zig");
+pub const oq4e_attn_decode = @import("oq4e_attn_decode.zig");
 
 pub const encodePrepIdxQ = prep.encodePrepIdxQ;
 pub const PrepIdxQSpec = prep.PrepIdxQSpec;
@@ -76,6 +78,14 @@ pub const encodeSmallSMerge = verify_tree_sdpa.encodeSmallSMerge;
 pub const encodeSmallSMergeWithPso = verify_tree_sdpa.encodeSmallSMergeWithPso;
 pub const SmallSMergeSpec = verify_tree_sdpa.SmallSMergeSpec;
 
+pub const encodeOq4ePrepQk = oq4e_attn_decode.encodeOq4ePrepQk;
+pub const encodeOq4eDenseSdpaGate = oq4e_attn_decode.encodeOq4eDenseSdpaGate;
+pub const selectDenseSdpaPlan = oq4e_attn_decode.selectDenseSdpaPlan;
+pub const Oq4ePrepQkSpec = oq4e_attn_decode.PrepQkSpec;
+pub const Oq4eDenseSdpaGateSpec = oq4e_attn_decode.DenseSdpaGateSpec;
+pub const Oq4eDenseSdpaScratch = oq4e_attn_decode.DenseSdpaScratch;
+pub const Oq4eDenseSdpaPlan = oq4e_attn_decode.DenseSdpaPlan;
+
 test {
     _ = graphs;
     _ = prep;
@@ -90,4 +100,6 @@ test {
     _ = verify_tree_sdpa;
     _ = bf16;
     _ = int8;
+    _ = oq4e_attn_graphs;
+    _ = oq4e_attn_decode;
 }
