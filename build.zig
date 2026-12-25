@@ -129,9 +129,11 @@ pub fn build(b: *std.Build) void {
     const fusion_mod = qs_dep.module("quickgroup_fusion");
 
     const host_target = b.graph.host;
+    // Build turbonax-fusion-gen and its graph modules in debug mode: it runs once for <1s,
+    // while ReleaseFast spends minutes optimizing 400+ comptime-instantiated graph writers.
     const qs_host_dep = b.dependency("quicksilver", .{
         .target = host_target,
-        .optimize = .ReleaseFast,
+        .optimize = .debug,
         .@"precompile-metal" = false,
     });
     const fusion_host_mod = qs_host_dep.module("quickgroup_fusion");
@@ -139,62 +141,62 @@ pub fn build(b: *std.Build) void {
     const nax_int8_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/nax_int8/src/graphs.zig"),
         .target = host_target,
-        .optimize = .ReleaseFast,
+        .optimize = .debug,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
     const qsa_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/qsa/src/graphs.zig"),
         .target = host_target,
-        .optimize = .ReleaseFast,
+        .optimize = .debug,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
     const gdn_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/gdn/src/graphs.zig"),
         .target = host_target,
-        .optimize = .ReleaseFast,
+        .optimize = .debug,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
     const hc_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/hc/src/graphs.zig"),
         .target = host_target,
-        .optimize = .ReleaseFast,
+        .optimize = .debug,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
     const dense_int8_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/dense_int8/src/graphs.zig"),
         .target = host_target,
-        .optimize = .ReleaseFast,
+        .optimize = .debug,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
     const quant_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/quant/src/graphs.zig"),
         .target = host_target,
-        .optimize = .ReleaseFast,
+        .optimize = .debug,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
     const dflash2_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/dflash2/src/graphs.zig"),
         .target = host_target,
-        .optimize = .ReleaseFast,
+        .optimize = .debug,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
     const nax_bf16_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/nax_bf16/src/graphs.zig"),
         .target = host_target,
-        .optimize = .ReleaseFast,
+        .optimize = .debug,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
 
     const sign_lut_host_mod = b.createModule(.{
         .root_source_file = b.path("src/w8a8/sign_lut.zig"),
         .target = host_target,
-        .optimize = .ReleaseFast,
+        .optimize = .debug,
     });
 
     const served_table_host_mod = b.createModule(.{
         .root_source_file = b.path("tests/generated_served_dispatch_table.zig"),
         .target = host_target,
-        .optimize = .ReleaseFast,
+        .optimize = .debug,
     });
 
     const fusion_gen_exe = b.addExecutable(.{
@@ -202,7 +204,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/turbonax_fusion_gen.zig"),
             .target = host_target,
-            .optimize = .ReleaseFast,
+            .optimize = .debug,
             .imports = &.{
                 .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
                 .{ .name = "nax_int8_graphs", .module = nax_int8_host_graphs },

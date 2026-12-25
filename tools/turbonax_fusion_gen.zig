@@ -24,7 +24,7 @@ const served_table = @import("served_dispatch_table");
 /// Resolve the served `MATH_MODE` for a v2 graph exclusively from the TSV-generated
 /// `tests/generated_served_dispatch_table.zig` (zero hand-written per-graph modes).
 /// Unserved helper/boundary graphs not recorded in the TSV default to `.mlx_safe`.
-fn resolveGraphMathMode(rid: []const u8, entry: anytype) !served_table.MathMode {
+noinline fn resolveGraphMathMode(rid: []const u8, entry: anytype) !served_table.MathMode {
     const by_v2 = try served_table.mathModeForV2Graph(rid);
     var resolved: ?served_table.MathMode = by_v2;
     if (@hasField(@TypeOf(entry), "served_base_name")) {
@@ -219,7 +219,9 @@ fn findUnit(units: []const LoadedUnit, include_name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn emitOneGraph(
+// Instantiated once per graph inside an unrolled loop in `main`; `noinline` keeps LLVM
+// from merging 400+ graph writers into one huge function.
+noinline fn emitOneGraph(
     allocator: std.mem.Allocator,
     io: std.Io,
     cwd: std.Io.Dir,
