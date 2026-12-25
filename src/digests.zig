@@ -118,6 +118,7 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "groups/gdn/kernels/gdn_oq4e_decode_step_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_affine_dequant_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_embed_gather_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/nax_bf16/kernels/nax_bf16_row_exact_bf16_gemv_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_sigtab_gates_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/fwht256_row_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/moe_dense_stage1_b256_core.qkh.hpp", .class = .original_matches_order },

@@ -2224,6 +2224,7 @@ const OQ4E_ATTN_GRAPHS = [_]GraphEntry{
     .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p1_combine_bf16 },
     .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p2_chains_bf16 },
     .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p2_combine_bf16 },
+    .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_attn_gate_mul_bf16 },
 };
 
 pub const GRAPHS = SERVED_GRAPHS ++ OQ4E_ATTN_GRAPHS ++ blk: {
@@ -2295,6 +2296,7 @@ comptime {
         .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p1_combine_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4eDenseSdpaCombineParams) },
         .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p2_chains_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4eDenseSdpaChainsParams) },
         .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p2_combine_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4eDenseSdpaCombineParams) },
+        .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_attn_gate_mul_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4eGateMulParams) },
     };
     for (checks) |ck| {
         @setEvalBranchQuota(200_000);

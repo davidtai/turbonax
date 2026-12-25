@@ -80,9 +80,11 @@ pub const SmallSMergeSpec = verify_tree_sdpa.SmallSMergeSpec;
 
 pub const encodeOq4ePrepQk = oq4e_attn_decode.encodeOq4ePrepQk;
 pub const encodeOq4eDenseSdpaGate = oq4e_attn_decode.encodeOq4eDenseSdpaGate;
+pub const encodeOq4eAttnGateMul = oq4e_attn_decode.encodeOq4eAttnGateMul;
 pub const selectDenseSdpaPlan = oq4e_attn_decode.selectDenseSdpaPlan;
 pub const Oq4ePrepQkSpec = oq4e_attn_decode.PrepQkSpec;
 pub const Oq4eDenseSdpaGateSpec = oq4e_attn_decode.DenseSdpaGateSpec;
+pub const Oq4eAttnGateMulSpec = oq4e_attn_decode.AttnGateMulSpec;
 pub const Oq4eDenseSdpaScratch = oq4e_attn_decode.DenseSdpaScratch;
 pub const Oq4eDenseSdpaPlan = oq4e_attn_decode.DenseSdpaPlan;
 

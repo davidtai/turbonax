@@ -85,6 +85,12 @@ pub fn selectDenseSdpaPlan(first_keys: u32, last_keys: u32) ?DenseSdpaPlan {
     return null;
 }
 
+pub const AttnGateMulSpec = struct {
+    attn_out: qs.Tensor, // [1, HQ, M, D] bf16
+    gate_sig: qs.Tensor, // [M, HQ * D] bf16
+    out: qs.Tensor, // [M, HQ * D] bf16
+};
+
 pub fn allServedBundles() []const qs.KernelBundle {
     const S = struct {
         const list = [_]qs.KernelBundle{
@@ -93,6 +99,7 @@ pub fn allServedBundles() []const qs.KernelBundle {
             .{ .fn_name_z = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_fn, .msl_source = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_msl, .math_mode = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_math_mode },
             .{ .fn_name_z = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_fn, .msl_source = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_msl, .math_mode = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_math_mode },
             .{ .fn_name_z = gen.qsa_oq4e_dense_sdpa_p2_combine_bf16_metal_fn, .msl_source = gen.qsa_oq4e_dense_sdpa_p2_combine_bf16_metal_msl, .math_mode = gen.qsa_oq4e_dense_sdpa_p2_combine_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.qsa_oq4e_attn_gate_mul_bf16_metal_fn, .msl_source = gen.qsa_oq4e_attn_gate_mul_bf16_metal_msl, .math_mode = gen.qsa_oq4e_attn_gate_mul_bf16_metal_math_mode },
         };
     };
     return &S.list;
@@ -542,4 +549,67 @@ pub fn encodeOq4eDenseSdpaGate(
             break :blk .{ .grid = r2.grid, .tg = r2.tg, .max_tg_threads = @min(r1.max_tg_threads, r2.max_tg_threads) };
         },
     };
+}
+
+// ── Unrotated BF16 Attention Gate-Mul OpContract (Sparse QSA / MTP) ─────────
+
+const GateMulArg = enum(u8) { attn_out, gate_sig, out };
+const GateMulDims = struct { rows: u32 };
+
+fn validateGateMul(facts: *const op_contract.Facts(GateMulArg), _: void) op_contract.Error!op_contract.Need(GateMulArg, GateMulDims) {
+    const af = facts.get(.attn_out) orelse return error.InvalidShape;
+    const gf = facts.get(.gate_sig) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+    const rows = try op_contract.checkedPosDimU32(af.shape[2]);
+    if (rows > 32 or af.shape[0] != 1 or af.shape[1] != HQ or af.shape[3] != HEAD_DIM) return error.InvalidShape;
+    if (gf.shape[0] != rows or gf.shape[1] != HQ * HEAD_DIM) return error.InvalidShape;
+    if (of.shape[0] != rows or of.shape[1] != HQ * HEAD_DIM) return error.InvalidShape;
+    const elems: u64 = @as(u64, rows) * HQ * HEAD_DIM;
+    return .{
+        .dims = .{ .rows = rows },
+        .elems = .init(.{ .attn_out = elems, .gate_sig = elems, .out = elems }),
+    };
+}
+
+const GATE_MUL_CONTRACT: op_contract.OpContract(GateMulArg, Route, void, GateMulDims) = .{
+    .args = .init(.{
+        .attn_out = roArg(.bfloat16, 4),
+        .gate_sig = roArg(.bfloat16, 2),
+        .out = woArg(.bfloat16, 2),
+    }),
+    .kernels = .init(.{ .metal = &.{gen.qsa_oq4e_attn_gate_mul_bf16_metal_fn} }),
+    .dims = validateGateMul,
+};
+
+/// Encodes unrotated BF16 `[1, 16, M, 256] * gate_sig[M, 4096] -> out[M, 4096]` for sparse QSA / MTP.
+pub fn encodeOq4eAttnGateMul(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: AttnGateMulSpec,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(GateMulArg) = .init(.{
+        .attn_out = spec.attn_out.facts(),
+        .gate_sig = spec.gate_sig.facts(),
+        .out = spec.out.facts(),
+    });
+    const v = try op_contract.validate(&GATE_MUL_CONTRACT, .metal, &facts, {});
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = gen.qsa_oq4e_attn_gate_mul_bf16_metal_fn,
+        .msl_source = gen.qsa_oq4e_attn_gate_mul_bf16_metal_msl,
+        .math_mode = gen.qsa_oq4e_attn_gate_mul_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 32) return error.OccupancyFloorViolated;
+
+    const root = og.graph_qsa_oq4e_attn_gate_mul_bf16.single;
+    const p: og.AttnOq4eGateMulParams = .{ .m_rows = v.dims.rows };
+    const grid: [3]u32 = .{ HQ, v.dims.rows, 1 };
+    const tg: [3]u32 = .{ 32, 1, 1 };
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.attn_out, comptime bufSlot(root, "attn_out"));
+    try enc.setTensorReadOnly(spec.gate_sig, comptime bufSlot(root, "gate_sig"));
+    try enc.setTensor(spec.out, comptime bufSlot(root, "out"));
+    try enc.setValue(og.AttnOq4eGateMulParams, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
