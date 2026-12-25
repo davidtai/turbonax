@@ -10,6 +10,7 @@ const harness = @import("gpu_gate_harness.zig");
 
 const AffineFormat = nax_bf16.AffineFormat;
 const affine_matmul = nax_bf16.affine_matmul;
+const affine_dequant = nax_bf16.affine_dequant;
 const embed_gather = nax_bf16.embed_gather;
 
 const MIN_WARMUP_US: f64 = 60_000.0;
@@ -168,6 +169,7 @@ fn stockSpecForPlan(plan: affine_matmul.AffineMatmulPlan) StockKernelSpec {
         .qmv_nax, .qmm_tgp_bm64, .qmm_tgp_bm32 => {},
         .qmm_staged, .qmm_splitk => spec.tg = .{ 128, 1, 1 },
         .qmm_splitk_stock => spec.unit = .kg_gather_quantized_qmm,
+        .qmm_dq_thin => unreachable,
     }
     return spec;
 }
@@ -725,6 +727,129 @@ fn runCoreMutants(allocator: std.mem.Allocator, ctx: *qs.Context) !void {
         .needle = "out[0] = (b0 & 0x3fu) * scale + bias;",
         .replacement = "out[0] = (b0 & 0x3fu) * scale - bias;",
     });
+
+    // 3. MlxAffineDequantCore Q8-G64 (16-elem uint4 unpack branch)
+    {
+        const n: u32 = 32;
+        const k: u32 = 2048;
+        var w_q = try allocInput(ctx, &.{ @intCast(n), @intCast(q8_g64.packedWordsPerRow(k)) }, .uint32);
+        defer w_q.deinit();
+        var w_s = try allocInput(ctx, &.{ @intCast(n), @intCast(q8_g64.groupsPerRow(k)) }, .bfloat16);
+        defer w_s.deinit();
+        var w_b = try allocInput(ctx, &.{ @intCast(n), @intCast(q8_g64.groupsPerRow(k)) }, .bfloat16);
+        defer w_b.deinit();
+        fillDeterministicU32(w_q.slice(u32), 0x8901);
+        harness.fillDeterministicBf16(w_s.slice(u16), 0x8902, 0.02);
+        harness.fillDeterministicBf16(w_b.slice(u16), 0x8903, 0.05);
+
+        var o1 = try allocGuarded(ctx, &.{ @intCast(n), @intCast(k) }, .bfloat16, false);
+        defer o1.deinit();
+        var o2 = try allocGuarded(ctx, &.{ @intCast(n), @intCast(k) }, .bfloat16, true);
+        defer o2.deinit();
+
+        const dq_pso = try compileStockDequantPso(ctx, q8_g64);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try encodeStockDequantWithPso(&enc, dq_pso, q8_g64, w_q.t, w_s.t, w_b.t, o1.t, n, k);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const Ctx = struct { fmt: AffineFormat, w_q: qs.Tensor, w_s: qs.Tensor, w_b: qs.Tensor, out: qs.Tensor };
+        const dispatch = struct {
+            fn run(cx: *qs.Context, pso: qs.Pipeline, u: Ctx) !void {
+                var cb = try cx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try affine_dequant.encodeAffineDequantWithPso(&enc, pso, u.fmt, u.w_q, u.w_s, u.w_b, u.out);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+        }.run;
+        const bundle = try affine_dequant.bundleForFormat(q8_g64);
+        const outputs = [_]harness.OutputPair{.{ .name = "out", .v1 = o1.gt, .v2 = o2.gt }};
+        try harness.runGpuMutantSuite(
+            Ctx,
+            allocator,
+            ctx,
+            "nax_bf16_affine_dequant_core_q8_g64",
+            bundle.fn_name_z,
+            bundle.msl_source.?,
+            bundle.math_mode,
+            &outputs,
+            &.{.{
+                .patch = .{
+                    .name = "affine_dequant_q8_bias_sign",
+                    .site_class = .sign_or_scale,
+                    .needle = "scale * d0.x + bias,",
+                    .replacement = "scale * d0.x - bias,",
+                },
+                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+            }},
+            .{ .fmt = q8_g64, .w_q = w_q.t, .w_s = w_s.t, .w_b = w_b.t, .out = o2.t },
+            dispatch,
+        );
+        std.debug.print("  [MUTANT PASS] nax_bf16_affine_dequant_core_q8_g64 killed\n", .{});
+    }
+}
+
+fn runDqThinParityCase(ctx: *qs.Context, label: []const u8, fmt: AffineFormat, m: u32, n: u32, k: u32, seed: u64) !void {
+    const w_cols = fmt.packedWordsPerRow(k);
+    const g_cols = fmt.groupsPerRow(k);
+
+    var x = try allocInput(ctx, &.{ @intCast(m), @intCast(k) }, .bfloat16);
+    defer x.deinit();
+    var w_q = try allocInput(ctx, &.{ @intCast(n), @intCast(w_cols) }, .uint32);
+    defer w_q.deinit();
+    var w_s = try allocInput(ctx, &.{ @intCast(n), @intCast(g_cols) }, .bfloat16);
+    defer w_s.deinit();
+    var w_b = try allocInput(ctx, &.{ @intCast(n), @intCast(g_cols) }, .bfloat16);
+    defer w_b.deinit();
+
+    harness.fillDeterministicBf16(x.slice(u16), seed ^ 0x1111, 0.5);
+    fillDeterministicU32(w_q.slice(u32), seed ^ 0x2222);
+    harness.fillDeterministicBf16(w_s.slice(u16), seed ^ 0x3333, 0.02);
+    harness.fillDeterministicBf16(w_b.slice(u16), seed ^ 0x4444, 0.05);
+
+    var dq_ref = try allocGuarded(ctx, &.{ @intCast(n), @intCast(k) }, .bfloat16, false);
+    defer dq_ref.deinit();
+    var sc_f32 = try allocGuarded(ctx, &.{@intCast((@as(usize, n) * @as(usize, k) + 1) / 2)}, .float32, true);
+    defer sc_f32.deinit();
+    var y_v1 = try allocGuarded(ctx, &.{ @intCast(m), @intCast(n) }, .bfloat16, false);
+    defer y_v1.deinit();
+    var y_v2 = try allocGuarded(ctx, &.{ @intCast(m), @intCast(n) }, .bfloat16, true);
+    defer y_v2.deinit();
+
+    // Reference arm: Stock MLX affine_dequantize + Stock MLX thin NAX BF16 GEMM (`prefillDqGemm`)
+    const dq_pso = try compileStockDequantPso(ctx, fmt);
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try encodeStockDequantWithPso(&enc, dq_pso, fmt, w_q.t, w_s.t, w_b.t, dq_ref.t, n, k);
+        enc.memoryBarrierBuffers();
+        try qs.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, x.t, dq_ref.t, y_v1.t, null, true, .mlx);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // Production arm: `affine_matmul.encodeAffineMatmul` selecting `.qmm_dq_thin` with `rt_jit == 0`
+    const jit_before = ctx.dev.runtimeCompileCount();
+    var plan: affine_matmul.AffineMatmulPlan = undefined;
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        plan = try affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, fmt, x.t, w_q.t, w_s.t, w_b.t, y_v2.t, sc_f32.t);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const jit_after = ctx.dev.runtimeCompileCount();
+    if (plan.kind != .qmm_dq_thin) return error.UnexpectedScheduleKind;
+    if (jit_after != jit_before) return error.UnexpectedRuntimeJit;
+
+    const mis = try harness.assertGuardedEqualAndUntouched(y_v1.gt, y_v2.gt, label);
+    if (mis != 0) return error.ParityMismatch;
+    try verifyMatmulF64Oracle(fmt, x.slice(u16), w_q.slice(u32), w_s.slice(u16), w_b.slice(u16), y_v2.slice(u16), m, n, k);
+    std.debug.print("  [DQ-THIN PARITY OK] {s}: 0-ULP vs stock prefillDqGemm, f64=OK, rt_jit=0\n", .{label});
 }
 
 // ── Paired A/B/B/A Timing with >= 60 ms Balanced Warmup + 8-Fresh-Pipeline Shuffled Retry ──
@@ -1271,10 +1396,16 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
     try runEmbedGatherParityCase(&ctx, q6_g64, 1024, 8, 2048, true, 0xE006);
     try runEmbedGatherParityCase(&ctx, q4_g32, 1024, 8, 2048, true, 0xE007);
 
-    // Compiled GPU source mutants for MlxAffineEmbedGatherCore (Q8-G64 + Q6-G64)
+    // Small-N long-prefill `.qmm_dq_thin` switch rows (0-ULP vs stock affine_dequantize + bf16GemmMlxNax)
+    try runDqThinParityCase(&ctx, "q8_g64_in_proj_ab_m4096", q8_g64, 4096, 32, 2048, 0xD001);
+    try runDqThinParityCase(&ctx, "q8_g64_hc_block_inject_m4096", q8_g64, 4096, 4, 8192, 0xD002);
+    try runDqThinParityCase(&ctx, "q8_g64_shared_exp_gate_m4096", q8_g64, 4096, 1, 2048, 0xD003);
+    try runDqThinParityCase(&ctx, "q8_g128_tiny_n32_m4096", q8_g128, 4096, 32, 2048, 0xD004);
+
+    // Compiled GPU source mutants for MlxAffineEmbedGatherCore (Q8-G64 + Q6-G64) & MlxAffineDequantCore (Q8-G64)
     try runCoreMutants(allocator, &ctx);
 
-    std.debug.print("[NAX-BF16 AFFINE PARITY] ALL {d} matmul + 7 embed_gather + 2 embed GPU mutants PASS (0-ULP, rt_jit=0)\n", .{matmul_cases.len});
+    std.debug.print("[NAX-BF16 AFFINE PARITY] ALL {d} matmul + 4 dq_thin + 7 embed_gather + 3 GPU mutants PASS (0-ULP, rt_jit=0)\n", .{matmul_cases.len});
 }
 
 /// oQ4e affine linears (Qwen4-35B-A3B-oQ4e pack safetensors headers): `(N, K)` and the number of
