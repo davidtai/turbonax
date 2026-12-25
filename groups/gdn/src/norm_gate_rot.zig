@@ -210,6 +210,174 @@ pub fn encodeNormGateRot(
     return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
 }
 
+fn validateNormGateRotGenericDims(
+    facts: *const op_contract.Facts(NormGateRotArg),
+    cfg: NormGateRotConfig,
+) op_contract.Error!op_contract.Need(NormGateRotArg, NormGateRotDims) {
+    const yf = facts.get(.y) orelse return error.InvalidShape;
+    const zf = facts.get(.z_buf) orelse return error.InvalidShape;
+    const nf = facts.get(.norm_w) orelse return error.InvalidShape;
+    const xf = facts.get(.x_rot) orelse return error.InvalidShape;
+
+    if (!std.math.isFinite(cfg.eps) or cfg.eps < 0.0) return error.InvalidShape;
+
+    var m_i: i32 = 0;
+    var hv_i: i32 = 0;
+    if (yf.ndim == 3) {
+        m_i = yf.shape[0];
+        hv_i = yf.shape[1];
+        if (yf.shape[2] != SUPPORTED_DV) return error.InvalidShape;
+    } else if (yf.ndim == 4) {
+        if (yf.shape[0] != 1 or yf.shape[3] != SUPPORTED_DV) return error.InvalidShape;
+        m_i = yf.shape[1];
+        hv_i = yf.shape[2];
+    } else return error.InvalidShape;
+
+    const m = try op_contract.checkedPosDimU32(m_i);
+    const hv = try op_contract.checkedPosDimU32(hv_i);
+    if ((hv & 1) != 0) return error.InvalidShape;
+    const row_dim_u64 = try op_contract.checkedMulU64(hv, SUPPORTED_DV);
+    const row_dim: u32 = std.math.cast(u32, row_dim_u64) orelse return error.InvalidShape;
+
+    var z_stride: u32 = 0;
+    if (zf.ndim == 2) {
+        if (zf.shape[0] != m_i) return error.InvalidShape;
+        z_stride = try op_contract.checkedPosDimU32(zf.shape[1]);
+    } else if (zf.ndim == 3) {
+        if (zf.shape[0] == 1 and zf.shape[1] == m_i) {
+            z_stride = try op_contract.checkedPosDimU32(zf.shape[2]);
+        } else if (zf.shape[0] == m_i and zf.shape[1] == hv_i and zf.shape[2] == SUPPORTED_DV) {
+            z_stride = row_dim;
+        } else return error.InvalidShape;
+    } else return error.InvalidShape;
+
+    if ((cfg.z_off & 3) != 0 or (z_stride & 3) != 0) return error.InvalidShape;
+    if (@as(u64, z_stride) < @as(u64, cfg.z_off) + row_dim_u64) return error.InvalidShape;
+    if (nf.shape[0] != SUPPORTED_DV) return error.InvalidShape;
+    if (xf.shape[0] != m_i or xf.shape[1] != @as(i32, @intCast(row_dim))) return error.InvalidShape;
+
+    if (!op_contract.isByteOffsetAligned(yf, 8) or
+        !op_contract.isByteOffsetAligned(zf, 8) or
+        !op_contract.isByteOffsetAligned(nf, 8) or
+        !op_contract.isByteOffsetAligned(xf, 8))
+    {
+        return error.InvalidShape;
+    }
+
+    const y_elems = try op_contract.checkedMulU64(m, row_dim);
+    const z_elems = try op_contract.checkedMulU64(m, z_stride);
+    if (y_elems > std.math.maxInt(u32) or z_elems > std.math.maxInt(u32)) return error.InvalidShape;
+
+    return .{
+        .dims = .{
+            .m_rows = m,
+            .hv = hv,
+            .z_off = cfg.z_off,
+            .z_stride = z_stride,
+            .eps_bits = @bitCast(cfg.eps),
+        },
+        .elems = .init(.{
+            .y = y_elems,
+            .z_buf = z_elems,
+            .norm_w = SUPPORTED_DV,
+            .x_rot = y_elems,
+        }),
+    };
+}
+
+/// Fail-closed runtime-shape contract for `gdn_norm_gate_rot_bf16` (arbitrary even `HV >= 2`,
+/// `M >= 1`, `z_stride >= z_off + HV * 128`, 8-byte aligned).
+pub const NORM_GATE_ROT_GENERIC_CONTRACT: op_contract.OpContract(NormGateRotArg, common.Route, NormGateRotConfig, NormGateRotDims) = .{
+    .args = NORM_GATE_ROT_CONTRACT.args,
+    .kernels = NORM_GATE_ROT_CONTRACT.kernels,
+    .dims = validateNormGateRotGenericDims,
+};
+
+/// Encodes `gdn_norm_gate_rot_bf16` for arbitrary even `HV >= 2`, `M >= 1`, and `z_off`/`z_stride`.
+pub fn encodeNormGateRotGeneric(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: NormGateRotSpec,
+) common.DispatchError!common.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts: op_contract.Facts(NormGateRotArg) = .init(.{
+        .y = spec.y_in.facts(),
+        .z_buf = spec.z_buf.facts(),
+        .norm_w = spec.norm_w.facts(),
+        .x_rot = spec.x_rot_out.facts(),
+    });
+    const v = try op_contract.validate(&NORM_GATE_ROT_GENERIC_CONTRACT, .metal, &facts, .{
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    });
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = fusion_gen.gdn_norm_gate_rot_bf16_metal_fn,
+        .msl_source = fusion_gen.gdn_norm_gate_rot_bf16_metal_msl,
+        .math_mode = fusion_gen.gdn_norm_gate_rot_bf16_metal_math_mode,
+    };
+    const pso = try cache.getOrCompileBundle(dev, bundle);
+    const metrics: common.PsoMetrics = .{
+        .max_total_threads_per_threadgroup = pso.max_tg_threads,
+        .thread_execution_width = pso.simd_width,
+        .static_tg_memory_bytes = 0,
+    };
+    if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
+    if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
+
+    const root = graphs.graph_gdn_norm_gate_rot_bf16.single;
+    const p: graphs.NormGateRotParams = .{
+        .hv = v.dims.hv,
+        .z_off = v.dims.z_off,
+        .z_stride = v.dims.z_stride,
+        .eps_bits = v.dims.eps_bits,
+    };
+    const grid: [3]u32 = .{ v.dims.hv / 2, v.dims.m_rows, 1 };
+    const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.y_in, comptime common.bufSlot(root, "y"));
+    try enc.setTensorReadOnly(spec.z_buf, comptime common.bufSlot(root, "z_buf"));
+    try enc.setTensorReadOnly(spec.norm_w, comptime common.bufSlot(root, "norm_w"));
+    try enc.setTensor(spec.x_rot_out, comptime common.bufSlot(root, "x_rot"));
+    try enc.setValue(graphs.NormGateRotParams, &p, comptime common.paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
+}
+
+test "gdn/norm_gate_rot: generic runtime-shape contract accepts arbitrary even HV and M" {
+    for ([_]u32{ 2, 4, 8, 32 }) |hv| {
+        const row_dim = hv * SUPPORTED_DV;
+        const ok: op_contract.Facts(NormGateRotArg) = .init(.{
+            .y = common.makeFakeFacts(&.{ 32, hv, SUPPORTED_DV }, .bfloat16, 1),
+            .z_buf = common.makeFakeFacts(&.{ 32, row_dim }, .bfloat16, 2),
+            .norm_w = common.makeFakeFacts(&.{SUPPORTED_DV}, .bfloat16, 3),
+            .x_rot = common.makeFakeFacts(&.{ 32, row_dim }, .bfloat16, 4),
+        });
+        const v = try op_contract.validate(&NORM_GATE_ROT_GENERIC_CONTRACT, .metal, &ok, .{});
+        try std.testing.expectEqual(hv, v.dims.hv);
+        try std.testing.expectEqual(@as(u32, 32), v.dims.m_rows);
+    }
+
+    // Odd HV refused
+    const odd_hv: op_contract.Facts(NormGateRotArg) = .init(.{
+        .y = common.makeFakeFacts(&.{ 4, 3, SUPPORTED_DV }, .bfloat16, 1),
+        .z_buf = common.makeFakeFacts(&.{ 4, 3 * SUPPORTED_DV }, .bfloat16, 2),
+        .norm_w = common.makeFakeFacts(&.{SUPPORTED_DV}, .bfloat16, 3),
+        .x_rot = common.makeFakeFacts(&.{ 4, 3 * SUPPORTED_DV }, .bfloat16, 4),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&NORM_GATE_ROT_GENERIC_CONTRACT, .metal, &odd_hv, .{}));
+
+    // Unaligned z_off refused (vec<bfloat,4> requires z_off % 4 == 0)
+    const bad_zoff: op_contract.Facts(NormGateRotArg) = .init(.{
+        .y = common.makeFakeFacts(&.{ 4, 4, SUPPORTED_DV }, .bfloat16, 1),
+        .z_buf = common.makeFakeFacts(&.{ 4, 4 * SUPPORTED_DV + 8 }, .bfloat16, 2),
+        .norm_w = common.makeFakeFacts(&.{SUPPORTED_DV}, .bfloat16, 3),
+        .x_rot = common.makeFakeFacts(&.{ 4, 4 * SUPPORTED_DV }, .bfloat16, 4),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&NORM_GATE_ROT_GENERIC_CONTRACT, .metal, &bad_zoff, .{ .z_off = 2 }));
+}
+
 test "gdn/norm_gate_rot: comptime ABI slots and fail-closed contract" {
     const root = graphs.graph_gdn_norm_gate_rot_bf16.single;
     try std.testing.expectEqual(@as(u32, 0), comptime common.bufSlot(root, "y"));

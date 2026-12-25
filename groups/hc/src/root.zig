@@ -11,6 +11,8 @@ pub const prefill_down = @import("prefill_down.zig");
 pub const silu_quant_rf_part = @import("silu_quant_rf_part.zig");
 pub const up_mix_prefill = @import("up_mix_prefill.zig");
 pub const ple = @import("ple.zig");
+pub const ple_conv = @import("ple_conv.zig");
+pub const hc_mix = @import("hc_mix.zig");
 
 pub const encodeHcL1Fast = l1_fast.encodeHcL1Fast;
 pub const HcL1FastSpec = l1_fast.HcL1FastSpec;
@@ -38,6 +40,10 @@ pub const pleGateNormConvAddV2Bundle = ple.pleGateNormConvAddV2Bundle;
 pub const encodePleGateNormConvAddV2 = ple.encodePleGateNormConvAddV2;
 pub const encodePleGateNormConvAddV2WithPso = ple.encodePleGateNormConvAddV2WithPso;
 pub const PleGateNormConvAddV2Spec = ple.PleGateNormConvAddV2Spec;
+pub const encodePleConv = ple_conv.encodePleConv;
+pub const PleConvSpec = ple_conv.PleConvSpec;
+pub const encodeHcMix = hc_mix.encodeHcMix;
+pub const HcMixSpec = hc_mix.HcMixSpec;
 pub const DispatchResult = common.DispatchResult;
 pub const DispatchError = common.DispatchError;
 
@@ -52,4 +58,6 @@ test {
     _ = silu_quant_rf_part;
     _ = up_mix_prefill;
     _ = ple;
+    _ = ple_conv;
+    _ = hc_mix;
 }

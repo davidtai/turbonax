@@ -559,7 +559,7 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
                     .s = o1.facts(),
                 });
                 if (u.variant) |variant| {
-                    const v = try qs.op_contract.validate(&quant.quant_b256.QUANT_B256_CONTRACT, .metal, &facts, variant);
+                    const v = try qs.op_contract.validate(&quant.quant_b256.QUANT_B256_CONTRACT, .metal, &facts, .{ .variant = variant });
                     try enc.bindPipeline(v.ticket(), pso);
                     try enc.setTensorReadOnly(u.x, u.x_slot);
                     try enc.setTensor(u.out0, u.out0_slot);

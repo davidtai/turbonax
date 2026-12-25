@@ -281,6 +281,64 @@ struct QuantMoeRot256Fast2Core {
     }
 };
 
+/// Runtime-K H=256 block-256 symmetric int8 quantizer (4 SGs/TG, 1 `(blk, row)` per SG,
+/// arbitrary `K >= 256` with `K % 256 == 0`, configurable `floor_s`, zero stack allocas).
+struct QuantB256GenericCore {
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() {
+        return 0u;
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        typedef typename qs_quant_b256_unwrap_in<typename Binding::in_t>::loader_t InT;
+        typedef typename qs_quant_b256_unwrap_in<typename Binding::in_t>::rot_t RotT;
+        typedef typename Binding::store_t StoreT;
+
+        const qs_u32 m_rows = p.qs__op_m_rows;
+        const qs_u32 k_dim = p.qs__op_k_dim;
+        const qs_u32 n_blocks = k_dim >> 8u;
+        const qs_u32 sgi = QS_HW_WARP_ID();
+        const qs_u32 lane = QS_HW_LANE_ID();
+        const qs_u32 seg = QS_BLOCK_IDX_X();
+        const qs_u32 m = QS_BLOCK_IDX_Y() * 4u + sgi;
+        if (seg >= n_blocks || m >= m_rows) return;
+
+        const size_t row_off = (size_t)m * (size_t)k_dim;
+        const uint col_off = seg * 256u + lane * 8u;
+
+        float v0, v1, v2, v3, v4, v5, v6, v7;
+        InT::load8(b, row_off, (size_t)col_off, v0, v1, v2, v3, v4, v5, v6, v7);
+        const uint mask8 = RotT::sign_mask8_for(col_off);
+        RotT::apply_sign_mask8(mask8, v0, v1, v2, v3, v4, v5, v6, v7);
+        RotT::fwht256_unscaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+        v0 *= 0.0625f;
+        v1 *= 0.0625f;
+        v2 *= 0.0625f;
+        v3 *= 0.0625f;
+        v4 *= 0.0625f;
+        v5 *= 0.0625f;
+        v6 *= 0.0625f;
+        v7 *= 0.0625f;
+
+        const float a = metal::simd_max(quant_b256_detail::max_abs8(v0, v1, v2, v3, v4, v5, v6, v7));
+        const float sv = metal::max(metal::precise::divide(a, 127.0f), p.qs__op_floor_s);
+        const float inv = metal::precise::divide(1.0f, sv);
+        StoreT::store_q8(b, row_off, (size_t)col_off, inv, v0, v1, v2, v3, v4, v5, v6, v7);
+        if (lane == 0u) {
+            StoreT::store_scale(b, seg, m, m_rows, n_blocks, sv);
+        }
+#else
+        (void)b; (void)p;
+#endif
+    }
+};
+
 } // namespace qs_cores
 
 #endif // QS_QUANT_B256_CORE_QKH_HPP

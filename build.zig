@@ -67,7 +67,10 @@ const v2_kernel_units = [_][]const u8{
     "groups/gdn/kernels/gdn_verify_1disp_core.qkh.hpp",
     "groups/gdn/kernels/gdn_rot_and_ab_core.qkh.hpp",
     "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp",
+    "groups/gdn/kernels/gdn_norm_gate_quant_generic_core.qkh.hpp",
     "groups/gdn/kernels/gdn_norm_gate_rot_core.qkh.hpp",
+    "groups/gdn/kernels/gdn_bf16_norm_gate_core.qkh.hpp",
+    "groups/gdn/kernels/gdn_chunk_inplace_core.qkh.hpp",
     "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp",
     "groups/gdn/kernels/gdn_wy_state_out_v6_dv8_core.qkh.hpp",
     "groups/gdn/kernels/gdn_oq4e_decode_step_core.qkh.hpp",
@@ -80,6 +83,8 @@ const v2_kernel_units = [_][]const u8{
     "groups/hc/kernels/hc_silu_quant_rf_part_core.qkh.hpp",
     "groups/hc/kernels/hc_up_mix_prefill_from_h_core.qkh.hpp",
     "groups/hc/kernels/ple_core.qkh.hpp",
+    "groups/hc/kernels/ple_conv_core.qkh.hpp",
+    "groups/hc/kernels/hc_mix_core.qkh.hpp",
     "groups/dense_int8/kernels/dense_int8_hooks.qkh.hpp",
     "groups/dense_int8/kernels/dense_int8_fold_core.qkh.hpp",
     "groups/dense_int8/kernels/dense_int8_narrow_core.qkh.hpp",
@@ -1374,6 +1379,62 @@ pub fn build(b: *std.Build) void {
     const run_oq4e_gdn_attn_lm_gate = b.addRunArtifact(oq4e_gdn_attn_lm_gate_test);
     run_oq4e_gdn_attn_lm_gate.has_side_effects = true;
     gpu_oq4e_gdn_attn_lm_gate_step.dependOn(&run_oq4e_gdn_attn_lm_gate.step);
+
+    // Qwen4 Staging-Retirement Ports GPU Parity & Core-Math Mutant Gate (8 functions across quant/gdn/hc)
+    // Lazy test-only `-Dstaging-ab` pulls the real `b07cbc0f` `turbonax_qwen4` module for 0-ULP A/B & speed gates.
+    const fetch_staging = b.option(bool, "staging-ab", "Fetch lazy b07cbc0f turbonax_staging baseline for gpu-qwen4-staging-ports-* 0-ULP A/B and speed gates") orelse false;
+    const gpu_staging_ports_compile_step = b.step("gpu-qwen4-staging-ports-compile", "Compile Qwen4 staging-retirement ports GPU parity, mutant, and A/B/B/A gate (-Dstaging-ab)");
+    const gpu_staging_ports_parity_step = b.step("gpu-qwen4-staging-ports-parity", "Run Qwen4 staging-retirement ports GPU 0-ULP A/B vs b07cbc0f, f64 oracle, and 7 core-math mutants (-Dstaging-ab)");
+    const gpu_staging_ports_gate_step = b.step("gpu-qwen4-staging-ports-gate", "Run Qwen4 staging-retirement ports paired A/B/B/A speed gate vs b07cbc0f (-Dstaging-ab)");
+    if (fetch_staging) {
+        if (b.lazyDependency("turbonax_staging", .{
+            .target = target,
+            .optimize = optimize,
+            .@"precompile-metal" = precompile_metal,
+        })) |staging_dep| {
+            const staging_ports_gate_mod = b.createModule(.{
+                .root_source_file = b.path("tests/gpu_qwen4_staging_ports_gate.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "turbonax_quant", .module = quant_mod },
+                    .{ .name = "turbonax_gdn", .module = gdn_mod },
+                    .{ .name = "turbonax_hc", .module = hc_mod },
+                    .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+                    .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
+                    .{ .name = "turbonax_staging", .module = staging_dep.module("turbonax_qwen4") },
+                },
+            });
+            const staging_ports_parity_test = b.addTest(.{
+                .name = "turbonax-qwen4-staging-ports-parity",
+                .root_module = staging_ports_gate_mod,
+                .filters = &.{"gpu-qwen4-staging-ports-parity:"},
+            });
+            const staging_ports_abba_test = b.addTest(.{
+                .name = "turbonax-qwen4-staging-ports-gate",
+                .root_module = staging_ports_gate_mod,
+                .filters = &.{"gpu-qwen4-staging-ports-abba:"},
+            });
+            const install_staging_ports_parity = b.addInstallArtifact(staging_ports_parity_test, .{});
+            const install_staging_ports_abba = b.addInstallArtifact(staging_ports_abba_test, .{});
+            gpu_staging_ports_compile_step.dependOn(&install_staging_ports_parity.step);
+            gpu_staging_ports_compile_step.dependOn(&install_staging_ports_abba.step);
+
+            const run_staging_ports_parity = b.addRunArtifact(staging_ports_parity_test);
+            run_staging_ports_parity.has_side_effects = true;
+            gpu_staging_ports_parity_step.dependOn(&run_staging_ports_parity.step);
+
+            const run_staging_ports_abba = b.addRunArtifact(staging_ports_abba_test);
+            run_staging_ports_abba.has_side_effects = true;
+            gpu_staging_ports_gate_step.dependOn(&run_staging_ports_abba.step);
+        }
+    } else {
+        const fail = b.addFail("gpu-qwen4-staging-ports-* requires -Dstaging-ab to load the b07cbc0f turbonax_staging baseline");
+        gpu_staging_ports_compile_step.dependOn(&fail.step);
+        gpu_staging_ports_parity_step.dependOn(&fail.step);
+        gpu_staging_ports_gate_step.dependOn(&fail.step);
+    }
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");

@@ -190,6 +190,51 @@ QS_DEFINE_QUANT_FWHT_HOOK(QuantFwht256K1024Hook, 1024u);
 QS_DEFINE_QUANT_FWHT_HOOK(QuantFwht256K2048Hook, 2048u);
 #undef QS_DEFINE_QUANT_FWHT_HOOK
 
+/// Runtime-K FWHT-256 hook (`kDim == 0`, any `K >= 256` with `K % 256 == 0`).
+/// Uses `tnx_sign_mask8(col_off)` (2 KiB constant LUT for `col_off < 16384`, SplitMix64 fallback beyond).
+struct QuantFwht256RuntimeKHook {
+    using Impl = QuantFwht256FixedKHook<256u>;
+    enum : qs_u32 {
+        kDim = 0u,
+        kNumBlocks = 0u,
+    };
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
+        return Impl::apply(v, ctx);
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE uint sign_mask8_for(uint col_off) {
+        return tnx_sign_mask8((size_t)col_off);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void apply_sign_mask8(
+        uint mask8,
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3,
+        thread float& v4, thread float& v5, thread float& v6, thread float& v7
+    ) {
+        Impl::apply_sign_mask8(mask8, v0, v1, v2, v3, v4, v5, v6, v7);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void fwht256_unscaled(
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3,
+        thread float& v4, thread float& v5, thread float& v6, thread float& v7,
+        qs_u32 lane
+    ) {
+        Impl::fwht256_unscaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void fwht256_scaled(
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3,
+        thread float& v4, thread float& v5, thread float& v6, thread float& v7,
+        qs_u32 lane
+    ) {
+        Impl::fwht256_scaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+    }
+#endif
+};
+
 /// Vectorized BF16 input loader (`uint4` = 8 BF16 elements = 16 B) reading from `qs__op_x`.
 struct QuantBf16Vec8Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
