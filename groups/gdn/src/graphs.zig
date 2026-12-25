@@ -1560,6 +1560,35 @@ pub const node_gdn_bf16_norm_gate_loader: tree.KernelNode = tree.KernelNode.init
     null,
 );
 
+pub const node_gdn_bf16_norm_gate_strided_z_loader: tree.KernelNode = tree.KernelNode.init(
+    "gdn_bf16_norm_gate_strided_z_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_REPLAY,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            roBuf("y_in", VT_BF16),
+            roBuf("z_buf", VT_BF16),
+            roBuf("norm_w", VT_BF16),
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_DK,
+        .cpp_symbol = "GdnBf16NormGateStridedZLoader",
+        .cpp_header = "gdn/gdn_bf16_norm_gate_core.qkh.hpp",
+    },
+    refStub("gdn_bf16_norm_gate_strided_z_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 pub const node_gdn_bf16_norm_gate_store: tree.KernelNode = tree.KernelNode.init(
     "gdn_bf16_norm_gate_store",
     .{
@@ -1587,44 +1616,69 @@ pub const node_gdn_bf16_norm_gate_store: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
-pub const graph_gdn_bf16_norm_gate_bf16: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "gdn_bf16_norm_gate_bf16",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES_REPLAY,
-                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{
-                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
-                    .{ .name = "hv", .spec = .scalar_u32, .required = true },
-                    .{ .name = "head_dim", .spec = .scalar_u32, .required = true },
-                    .{ .name = "eps", .spec = .scalar_f32, .required = true },
+fn makeBf16NormGateGraph(
+    comptime id: []const u8,
+    comptime loader: *const tree.KernelNode,
+    comptime core_operands: []const c.OperandDecl,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_REPLAY,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = core_operands,
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_DK,
+                    .cpp_symbol = "GdnBf16NormGateCore",
+                    .cpp_header = "gdn/gdn_bf16_norm_gate_core.qkh.hpp",
                 },
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = SUPPORTED_DK,
-                .cpp_symbol = "GdnBf16NormGateCore",
-                .cpp_header = "gdn/gdn_bf16_norm_gate_core.qkh.hpp",
-            },
-            ROOT_OPERAND_CONSTRAINTS,
-            0,
-            refStub("gdn_bf16_norm_gate_core"),
-            METAL_ONLY_BACKEND,
-            .{
-                .in = &node_gdn_bf16_norm_gate_loader,
-                .store = &node_gdn_bf16_norm_gate_store,
-            },
-            makeMapSlots(&TILES_REPLAY, VT_BF16, VT_BF16),
-        ),
+                ROOT_OPERAND_CONSTRAINTS,
+                0,
+                refStub("gdn_bf16_norm_gate_core"),
+                METAL_ONLY_BACKEND,
+                .{
+                    .in = loader,
+                    .store = &node_gdn_bf16_norm_gate_store,
+                },
+                makeMapSlots(&TILES_REPLAY, VT_BF16, VT_BF16),
+            ),
+        },
+    };
+}
+
+pub const graph_gdn_bf16_norm_gate_bf16: tree.Graph = makeBf16NormGateGraph(
+    "gdn_bf16_norm_gate_bf16",
+    &node_gdn_bf16_norm_gate_loader,
+    &.{
+        .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+        .{ .name = "hv", .spec = .scalar_u32, .required = true },
+        .{ .name = "head_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "eps", .spec = .scalar_f32, .required = true },
     },
-};
+);
+
+pub const graph_gdn_bf16_norm_gate_strided_z_bf16: tree.Graph = makeBf16NormGateGraph(
+    "gdn_bf16_norm_gate_strided_z_bf16",
+    &node_gdn_bf16_norm_gate_strided_z_loader,
+    &.{
+        .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+        .{ .name = "hv", .spec = .scalar_u32, .required = true },
+        .{ .name = "head_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "eps", .spec = .scalar_f32, .required = true },
+        .{ .name = "z_stride", .spec = .scalar_u32, .required = true },
+        .{ .name = "z_off", .spec = .scalar_u32, .required = true },
+    },
+);
 
 pub const node_gdn_chunk_inplace_loader: tree.KernelNode = tree.KernelNode.init(
     "gdn_chunk_inplace_loader",
@@ -1911,6 +1965,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_oq4e_decode_step_s16_f32 },
     .{ .graph = graph_gdn_norm_gate_quant_generic_bf16 },
     .{ .graph = graph_gdn_bf16_norm_gate_bf16, .unserved_math_mode = "fast" },
+    .{ .graph = graph_gdn_bf16_norm_gate_strided_z_bf16, .unserved_math_mode = "fast" },
     .{ .graph = graph_gdn_chunk_inplace_bf16, .unserved_math_mode = "fast" },
 };
 
@@ -1923,6 +1978,8 @@ pub const WyPrepParams = params.HostParamsType(graph_gdn_wy_prep_v6_bf16.single)
 pub const NormGateQuantGenericParams = params.HostParamsType(graph_gdn_norm_gate_quant_generic_bf16.single);
 
 pub const Bf16GdnNormGateParams = params.HostParamsType(graph_gdn_bf16_norm_gate_bf16.single);
+
+pub const Bf16GdnNormGateStridedZParams = params.HostParamsType(graph_gdn_bf16_norm_gate_strided_z_bf16.single);
 
 pub const GdnChunkParams = params.HostParamsType(graph_gdn_chunk_inplace_bf16.single);
 
@@ -1953,6 +2010,8 @@ comptime {
             @sizeOf(NormGateQuantGenericParams)
         else if (std.mem.eql(u8, rid, "gdn_bf16_norm_gate_bf16"))
             @sizeOf(Bf16GdnNormGateParams)
+        else if (std.mem.eql(u8, rid, "gdn_bf16_norm_gate_strided_z_bf16"))
+            @sizeOf(Bf16GdnNormGateStridedZParams)
         else if (std.mem.eql(u8, rid, "gdn_chunk_inplace_bf16"))
             @sizeOf(GdnChunkParams)
         else if (std.mem.startsWith(u8, rid, "gdn_decode_1disp_strided_"))
