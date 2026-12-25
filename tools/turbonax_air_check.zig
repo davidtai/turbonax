@@ -360,7 +360,12 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__nax_int8_gemv_i8_b256f_m1_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_w_s, qs__op_y_out };
-        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM1Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\    const ::qs_gen__nax_int8_gemv_i8_b256f_m1_bf16__metal::Params qs__p_eff = {
+        \\        qs__params.qs__op_m_dim,
+        \\        is_function_constant_defined(qs__fc__nax_int8_gemv_i8_b256f_m1_bf16__n_dim) ? qs__fc__nax_int8_gemv_i8_b256f_m1_bf16__n_dim : qs__params.qs__op_n_dim,
+        \\        is_function_constant_defined(qs__fc__nax_int8_gemv_i8_b256f_m1_bf16__k_dim) ? qs__fc__nax_int8_gemv_i8_b256f_m1_bf16__k_dim : qs__params.qs__op_k_dim
+        \\    };
+        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM1Binding>(qs__b, qs__p_eff QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,
@@ -394,7 +399,12 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__nax_int8_gemv_i8_b256f_m4_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_w_s, qs__op_y_out };
-        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM4Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\    const ::qs_gen__nax_int8_gemv_i8_b256f_m4_bf16__metal::Params qs__p_eff = {
+        \\        qs__params.qs__op_m_dim,
+        \\        is_function_constant_defined(qs__fc__nax_int8_gemv_i8_b256f_m4_bf16__n_dim) ? qs__fc__nax_int8_gemv_i8_b256f_m4_bf16__n_dim : qs__params.qs__op_n_dim,
+        \\        is_function_constant_defined(qs__fc__nax_int8_gemv_i8_b256f_m4_bf16__k_dim) ? qs__fc__nax_int8_gemv_i8_b256f_m4_bf16__k_dim : qs__params.qs__op_k_dim
+        \\    };
+        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM4Binding>(qs__b, qs__p_eff QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,
@@ -428,7 +438,12 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__nax_int8_gemv_i8_b256f_m12_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_w_s, qs__op_y_out };
-        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM12Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\    const ::qs_gen__nax_int8_gemv_i8_b256f_m12_bf16__metal::Params qs__p_eff = {
+        \\        qs__params.qs__op_m_dim,
+        \\        is_function_constant_defined(qs__fc__nax_int8_gemv_i8_b256f_m12_bf16__n_dim) ? qs__fc__nax_int8_gemv_i8_b256f_m12_bf16__n_dim : qs__params.qs__op_n_dim,
+        \\        is_function_constant_defined(qs__fc__nax_int8_gemv_i8_b256f_m12_bf16__k_dim) ? qs__fc__nax_int8_gemv_i8_b256f_m12_bf16__k_dim : qs__params.qs__op_k_dim
+        \\    };
+        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM12Binding>(qs__b, qs__p_eff QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,
@@ -2820,7 +2835,9 @@ fn lintShaderAir(
                 entry_end = ir_text.len;
             } else {
                 in_entry = false;
-                if (!isAllowedStdlibDefine(sym)) {
+                const is_fc_static_init = std.mem.startsWith(u8, sym, "_GLOBAL__sub_I_") and
+                    std.mem.indexOf(u8, line, "section \"air.static_init\"") != null;
+                if (!isAllowedStdlibDefine(sym) and !is_fc_static_init) {
                     if (diag_out) |d| {
                         d.metrics = metrics;
                         d.setDetail(sym);
@@ -4067,5 +4084,33 @@ test "turbonax-air-check: red-first mutant catches scratch cooperative_tensor_ge
     try std.testing.expectError(
         error.ScratchCoopTensorInLoop,
         lintShaderAir("dense_i8_narrow_16x64_sg4_bf16", "qs_fus__dense_i8_narrow_16x64_sg4_bf16", .mlx_safe, former_pin_ir, null),
+    );
+}
+
+test "turbonax-air-check: allows Metal function_constant air.static_init stub and rejects non-static-init _GLOBAL__sub_I_" {
+    const ok_fc_ir =
+        \\define void @qs_fus__demo_fc(i8 addrspace(1)* %x) #0 {
+        \\  ret void
+        \\}
+        \\define internal void @_GLOBAL__sub_I_demo_fc_metal.metal() #3 section "air.static_init" {
+        \\  ret void
+        \\}
+        \\
+    ;
+    const m = try lintShaderAir("demo_fc", "qs_fus__demo_fc", .mlx_safe, ok_fc_ir, null);
+    try std.testing.expectEqual(@as(usize, 1), m.stdlib_define_count);
+
+    const bad_outlined_ir =
+        \\define void @qs_fus__demo_fc(i8 addrspace(1)* %x) #0 {
+        \\  ret void
+        \\}
+        \\define internal void @_GLOBAL__sub_I_demo_fc_metal.metal() #3 {
+        \\  ret void
+        \\}
+        \\
+    ;
+    try std.testing.expectError(
+        error.UnintendedOutlinedFunction,
+        lintShaderAir("demo_fc", "qs_fus__demo_fc", .mlx_safe, bad_outlined_ir, null),
     );
 }

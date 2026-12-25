@@ -22,6 +22,8 @@ pub const w8a16_graphs = @import("w8a16_graphs.zig");
 pub const w8a16 = @import("w8a16.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
+pub const prewarmGemvFc = dispatch.prewarmGemvFc;
+pub const buildGemvFnConstants = dispatch.buildGemvFnConstants;
 pub const GemvSpec = dispatch.GemvSpec;
 pub const encodeSwigluRot = swiglu_rot.encodeSwigluRot;
 pub const SwigluRotSpec = swiglu_rot.SwigluRotSpec;

@@ -275,6 +275,7 @@ fn makeSingleGraph(
     comptime loader: *const tree.KernelNode,
     comptime store: *const tree.KernelNode,
     comptime out_vt: c.ValueType,
+    comptime fn_const_params: []const []const u8,
 ) tree.Graph {
     return .{
         .single = .{
@@ -308,7 +309,7 @@ fn makeSingleGraph(
                 METAL_ONLY,
                 .{ .in = loader, .store = store },
                 makeSlots(out_vt),
-            ),
+            ).withFnConstParams(fn_const_params),
         },
     };
 }
@@ -316,6 +317,7 @@ fn makeSingleGraph(
 fn makeGroup4Graph(
     comptime id: []const u8,
     comptime loader: *const tree.KernelNode,
+    comptime fn_const_params: []const []const u8,
 ) tree.Graph {
     return .{
         .single = .{
@@ -355,7 +357,7 @@ fn makeGroup4Graph(
                 METAL_ONLY,
                 .{ .in = loader, .store = &node_group4_store_bf16 },
                 makeSlots(VT_BF16),
-            ),
+            ).withFnConstParams(fn_const_params),
         },
     };
 }
@@ -374,27 +376,30 @@ const node_g4_q8_r1_rps2 = makeGroup4Loader("re_g4_q8_g64_r1_rps2", "RowExactGro
 const node_g4_q8_r2_rps4 = makeGroup4Loader("re_g4_q8_g64_r2_rps4", "RowExactGroup4Q8G64R2Rps4Loader");
 const node_g4_q8_r4_rps4 = makeGroup4Loader("re_g4_q8_g64_r4_rps4", "RowExactGroup4Q8G64R4Rps4Loader");
 
-// Single Q8-G64 BF16 graphs
-pub const graph_q8_g64_r1_rps1_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r1_rps1_bf16", &node_q8_r1_rps1, &node_store_bf16, VT_BF16);
-pub const graph_q8_g64_r2_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r2_rps2_bf16", &node_q8_r2_rps2, &node_store_bf16, VT_BF16);
-pub const graph_q8_g64_r4_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r4_rps2_bf16", &node_q8_r4_rps2, &node_store_bf16, VT_BF16);
+const SINGLE_Q8_FN_CONSTS = [_][]const u8{ "n_dim", "k_dim" };
+const GROUP4_M1_FN_CONSTS = [_][]const u8{ "k_dim", "n0_dim", "n1_dim", "n2_dim", "n3_dim" };
 
-// Group4 Q8-G64 BF16 graphs
-pub const graph_group4_q8_g64_r1_rps2_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16", &node_g4_q8_r1_rps2);
-pub const graph_group4_q8_g64_r2_rps4_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16", &node_g4_q8_r2_rps4);
-pub const graph_group4_q8_g64_r4_rps4_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16", &node_g4_q8_r4_rps4);
+// Single Q8-G64 BF16 graphs (all widths specialized via optional Metal function constants; qwen4#73 proof: -17.9%/-2.0%/-1.4%).
+pub const graph_q8_g64_r1_rps1_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r1_rps1_bf16", &node_q8_r1_rps1, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
+pub const graph_q8_g64_r2_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r2_rps2_bf16", &node_q8_r2_rps2, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
+pub const graph_q8_g64_r4_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r4_rps2_bf16", &node_q8_r4_rps2, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
+
+// Group4 Q8-G64 BF16 graphs: M=1 pipeline specialized (-1.6%); M=2..16 kept runtime (M5 Ultra qwen4#73 proof measured +5.8% at M=4 / +2.4% at M=8 regression with compile-time dims).
+pub const graph_group4_q8_g64_r1_rps2_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16", &node_g4_q8_r1_rps2, &GROUP4_M1_FN_CONSTS);
+pub const graph_group4_q8_g64_r2_rps4_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16", &node_g4_q8_r2_rps4, &.{});
+pub const graph_group4_q8_g64_r4_rps4_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16", &node_g4_q8_r4_rps4, &.{});
 
 // Single Q6-G64 BF16 graphs
-pub const graph_q6_g64_r1_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r1_rps4_bf16", &node_q6_r1_rps4, &node_store_bf16, VT_BF16);
-pub const graph_q6_g64_r2_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r2_rps4_bf16", &node_q6_r2_rps4, &node_store_bf16, VT_BF16);
-pub const graph_q6_g64_r3_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r3_rps4_bf16", &node_q6_r3_rps4, &node_store_bf16, VT_BF16);
-pub const graph_q6_g64_r4_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r4_rps4_bf16", &node_q6_r4_rps4, &node_store_bf16, VT_BF16);
+pub const graph_q6_g64_r1_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r1_rps4_bf16", &node_q6_r1_rps4, &node_store_bf16, VT_BF16, &.{});
+pub const graph_q6_g64_r2_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r2_rps4_bf16", &node_q6_r2_rps4, &node_store_bf16, VT_BF16, &.{});
+pub const graph_q6_g64_r3_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r3_rps4_bf16", &node_q6_r3_rps4, &node_store_bf16, VT_BF16, &.{});
+pub const graph_q6_g64_r4_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r4_rps4_bf16", &node_q6_r4_rps4, &node_store_bf16, VT_BF16, &.{});
 
 // Single Q6-G64 BF16-rounded F32 graphs (direct logits_f32 without separate cast)
-pub const graph_q6_g64_r1_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r1_rps4_f32", &node_q6_r1_rps4, &node_store_bf16_as_f32, VT_F32);
-pub const graph_q6_g64_r2_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r2_rps4_f32", &node_q6_r2_rps4, &node_store_bf16_as_f32, VT_F32);
-pub const graph_q6_g64_r3_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r3_rps4_f32", &node_q6_r3_rps4, &node_store_bf16_as_f32, VT_F32);
-pub const graph_q6_g64_r4_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r4_rps4_f32", &node_q6_r4_rps4, &node_store_bf16_as_f32, VT_F32);
+pub const graph_q6_g64_r1_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r1_rps4_f32", &node_q6_r1_rps4, &node_store_bf16_as_f32, VT_F32, &.{});
+pub const graph_q6_g64_r2_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r2_rps4_f32", &node_q6_r2_rps4, &node_store_bf16_as_f32, VT_F32, &.{});
+pub const graph_q6_g64_r3_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r3_rps4_f32", &node_q6_r3_rps4, &node_store_bf16_as_f32, VT_F32, &.{});
+pub const graph_q6_g64_r4_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r4_rps4_f32", &node_q6_r4_rps4, &node_store_bf16_as_f32, VT_F32, &.{});
 
 pub const ALL_GRAPHS = [_]tree.Graph{
     graph_q8_g64_r1_rps1_bf16,

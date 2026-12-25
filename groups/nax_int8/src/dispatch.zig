@@ -262,6 +262,51 @@ fn graphNameFromBundle(bundle: qs.KernelBundle) []const u8 {
     return if (std.mem.startsWith(u8, fn_name, prefix)) fn_name[prefix.len..] else fn_name;
 }
 
+pub fn buildGemvFnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
+    const root = graphs.graph_nax_int8_gemv_i8_b256f_m1_bf16.single;
+    comptime {
+        if (fusion.params.hasFnConst(root, "m_dim")) {
+            @compileError("NaxInt8GemvCore must never mark token count m_dim as a function constant");
+        }
+        const n_slot = fusion.params.fnConstSlot(root, "n_dim");
+        const k_slot = fusion.params.fnConstSlot(root, "k_dim");
+        for (graphs.GRAPHS) |entry| {
+            const r = entry.graph.single;
+            if (r != .gemv) continue;
+            if (!std.mem.startsWith(u8, r.id(), "nax_int8_gemv_i8_b256f_")) continue;
+            if (fusion.params.fnConstSlot(r, "n_dim") != n_slot or fusion.params.fnConstSlot(r, "k_dim") != k_slot) {
+                @compileError("NaxInt8GemvCore fn_const_params slot mismatch on " ++ r.id());
+            }
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "n_dim", &fc, n_dim);
+    try fusion.params.putFnConst(root, "k_dim", &fc, k_dim);
+    return fc;
+}
+
+/// Pre-compiles and caches the `(n_dim, k_dim)`-specialized `NaxInt8GemvCore` Metal pipeline at
+/// model load so subsequent `encodeGemv` calls hit `findBundleFc` with zero request-time compilation.
+pub fn prewarmGemvFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    bm: u32,
+    n_dim: u32,
+    k_dim: u32,
+    y_dtype: op_contract.DType,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (bm < MIN_GEMV_M or bm > MAX_COMPILED_BM) return error.InvalidShape;
+    if (n_dim < MIN_GEMV_N or k_dim < MIN_GEMV_K or k_dim > MAX_GEMV_K or (k_dim % ALIGN_GEMV_K) != 0) {
+        return error.InvalidShape;
+    }
+    if (y_dtype != .bfloat16 and y_dtype != .float32) return error.InvalidDType;
+    if (y_dtype == .bfloat16 and n_dim >= LARGE_N_FAST1_THRESHOLD and bm != 1) return error.InvalidShape;
+    const sel = selectGemv(bm, n_dim, y_dtype);
+    const fc = try buildGemvFnConstants(n_dim, k_dim);
+    return cache.getOrCompileBundleFc(dev, sel.bundle, &fc);
+}
+
 pub fn encodeGemv(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -277,7 +322,8 @@ pub fn encodeGemv(
     });
     const v = try op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {});
     const sel = selectGemv(v.dims.m, v.dims.n, v.dims.y_dtype);
-    const pso = try cache.getOrCompileBundle(dev, sel.bundle);
+    const fc = try buildGemvFnConstants(v.dims.n, v.dims.k);
+    const pso = cache.findBundleFc(dev, sel.bundle, &fc) orelse try cache.getOrCompileBundle(dev, sel.bundle);
     const metrics: PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
@@ -337,6 +383,9 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain 
         try std.testing.expectEqual(@as(u32, 2), comptime bufSlot(root, "w_s"));
         try std.testing.expectEqual(@as(u32, 3), comptime bufSlot(root, "y_out"));
         try std.testing.expectEqual(@as(u32, 4), comptime paramsSlot(root));
+        try std.testing.expect(!comptime fusion.params.hasFnConst(root, "m_dim"));
+        try std.testing.expectEqual(@as(u16, 0), comptime fusion.params.fnConstSlot(root, "n_dim"));
+        try std.testing.expectEqual(@as(u16, 1), comptime fusion.params.fnConstSlot(root, "k_dim"));
     }
 
     // Valid single-owner boundary shapes:

@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
 const graphs = @import("graphs.zig");
 const common = @import("common.zig");
@@ -447,6 +448,47 @@ pub fn encodeDecode1DispStridedWithPso(
     return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
 }
 
+pub const Decode1DispFcKey = struct {
+    qs_stride: u32,
+    ab_stride: u32,
+    a_off: u32,
+    b_off: u32,
+    z_off: u32,
+    z_stride: u32,
+    eps_bits: u32,
+};
+
+pub fn buildDecode1DispTl1FnConstants(key: Decode1DispFcKey) qs.Error!qs.FnConstants {
+    const root = graphs.graph_gdn_decode_1disp_strided_tl1_bf16.single;
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "qs_stride", &fc, key.qs_stride);
+    try fusion.params.putFnConst(root, "ab_stride", &fc, key.ab_stride);
+    try fusion.params.putFnConst(root, "a_off", &fc, key.a_off);
+    try fusion.params.putFnConst(root, "b_off", &fc, key.b_off);
+    try fusion.params.putFnConst(root, "z_off", &fc, key.z_off);
+    try fusion.params.putFnConst(root, "z_stride", &fc, key.z_stride);
+    try fusion.params.putFnConst(root, "eps_bits", &fc, key.eps_bits);
+    return fc;
+}
+
+/// Pre-compiles and caches the `tl=1` `GdnDecode1DispCore` Metal pipeline specialized for the
+/// model's fixed stride/offset/eps layout at model load.
+pub fn prewarmDecode1DispTl1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    key: Decode1DispFcKey,
+) common.DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (!isServedQsStride(key.qs_stride)) return error.InvalidShape;
+    if (!isServedAbLayout(key.ab_stride, key.a_off, key.b_off)) return error.InvalidShape;
+    if (!isServedZLayout(key.z_stride, key.z_off)) return error.InvalidShape;
+    const eps: f32 = @bitCast(key.eps_bits);
+    if (!std.math.isFinite(eps) or eps <= 0.0) return error.InvalidShape;
+    const bundle = try bundleForTl(1);
+    const fc = try buildDecode1DispTl1FnConstants(key);
+    return cache.getOrCompileBundleFc(dev, bundle, &fc);
+}
+
 pub fn encodeDecode1DispStrided(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -457,7 +499,21 @@ pub fn encodeDecode1DispStrided(
     const qkv_rc = try extract2dOr3d(spec.qkv.facts());
     const tl = try op_contract.checkedPosDimU32(qkv_rc.rows);
     const bundle = try bundleForTl(tl);
-    const pso = try cache.getOrCompileBundle(dev, bundle);
+    const pso = if (tl == 1) blk: {
+        const a_rc = try extract2dOr3d(spec.a_in.facts());
+        const z_rc = try extract2dOr3d(spec.z_buf.facts());
+        const key: Decode1DispFcKey = .{
+            .qs_stride = try op_contract.checkedPosDimU32(qkv_rc.cols),
+            .ab_stride = try op_contract.checkedPosDimU32(a_rc.cols),
+            .a_off = spec.a_off,
+            .b_off = spec.b_off,
+            .z_off = spec.z_off,
+            .z_stride = try op_contract.checkedPosDimU32(z_rc.cols),
+            .eps_bits = @bitCast(spec.eps),
+        };
+        const fc = try buildDecode1DispTl1FnConstants(key);
+        break :blk cache.findBundleFc(dev, bundle, &fc) orelse try cache.getOrCompileBundle(dev, bundle);
+    } else try cache.getOrCompileBundle(dev, bundle);
     return encodeDecode1DispStridedWithPso(enc, pso, spec);
 }
 

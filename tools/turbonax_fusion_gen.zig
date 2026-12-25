@@ -662,6 +662,15 @@ noinline fn emitOneGraph(
     }
     try msl.appendSlice(allocator, qs_kernel_h);
     try msl.append(allocator, '\n');
+    if (abi.fn_consts.len > 0) {
+        try msl.appendSlice(
+            allocator,
+            "#if defined(__METAL_VERSION__)\n" ++
+                "#undef QS_PARAM_REF\n" ++
+                "#define QS_PARAM_REF(T) const thread T&\n" ++
+                "#endif\n",
+        );
+    }
     if (needs_mpp) {
         try msl.appendSlice(allocator, "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400\n");
         try msl.appendSlice(allocator, mpp_metal);

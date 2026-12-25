@@ -171,6 +171,64 @@ const SINGLE_Q6_CONTRACT: op_contract.OpContract(SingleArg, Route, void, SingleD
     .dims = validateSingle(6),
 };
 
+pub fn buildQ8G64FnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
+    const root = rq.graph_q8_g64_r1_rps1_bf16.single;
+    comptime {
+        const roots = [_]fusion.tree.Root{
+            rq.graph_q8_g64_r1_rps1_bf16.single,
+            rq.graph_q8_g64_r2_rps2_bf16.single,
+            rq.graph_q8_g64_r4_rps2_bf16.single,
+        };
+        for (roots) |r| {
+            if (fusion.params.hasFnConst(r, "m_dim")) {
+                @compileError("RowExactAffineQmvCore must never mark m_dim as a function constant");
+            }
+            if (fusion.params.fnConstSlot(r, "n_dim") != 0 or fusion.params.fnConstSlot(r, "k_dim") != 1) {
+                @compileError("RowExactAffineQmvCore Q8 fn_const_params slot mismatch");
+            }
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "n_dim", &fc, n_dim);
+    try fusion.params.putFnConst(root, "k_dim", &fc, k_dim);
+    return fc;
+}
+
+/// Pre-compiles and caches the `(n_dim, k_dim)`-specialized single Q8-G64 Metal pipeline for
+/// `m_rows` at model load so `encodeQ8G64` hits `findBundleFc` with zero request-time compilation.
+pub fn prewarmQ8G64Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    m_rows: u32,
+    n_dim: u32,
+    k_dim: u32,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (m_rows == 0 or m_rows > 16 or n_dim == 0 or k_dim == 0 or (k_dim % 256) != 0) {
+        return error.UnsupportedShape;
+    }
+    const bundle: qs.KernelBundle = if (m_rows == 1)
+        .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_math_mode,
+        }
+    else if (m_rows == 2)
+        .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_math_mode,
+        }
+    else
+        .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_math_mode,
+        };
+    const fc = try buildQ8G64FnConstants(n_dim, k_dim);
+    return cache.getOrCompileBundleFc(dev, bundle, &fc);
+}
+
 fn launchSingle(
     comptime root: fusion.tree.Root,
     comptime rows_per_tg: u32,
@@ -182,7 +240,10 @@ fn launchSingle(
     v: anytype,
     spec: SingleSpec,
 ) DispatchError!DispatchResult {
-    const pso = try cache.getOrCompileBundle(dev, bundle);
+    const pso = if (comptime fusion.params.hasFnConst(root, "n_dim")) blk: {
+        const fc = try buildQ8G64FnConstants(v.dims.n, v.dims.k);
+        break :blk cache.findBundleFc(dev, bundle, &fc) orelse try cache.getOrCompileBundle(dev, bundle);
+    } else try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     const p: RowExactSingleParams = .{ .m_dim = v.dims.m, .n_dim = v.dims.n, .k_dim = v.dims.k };
     const grid: [3]u32 = .{ 1, ceilDiv(v.dims.m, rows_per_tg), ceilDiv(v.dims.n, 2 * rps) };
@@ -421,6 +482,51 @@ const GROUP4_Q8_CONTRACT: op_contract.OpContract(Group4Arg, Route, void, Group4D
     .dims = validateGroup4,
 };
 
+pub fn buildGroup4M1FnConstants(k_dim: u32, n0: u32, n1: u32, n2: u32, n3: u32) qs.Error!qs.FnConstants {
+    const root = rq.graph_group4_q8_g64_r1_rps2_bf16.single;
+    comptime {
+        if (fusion.params.hasFnConst(root, "m_dim")) {
+            @compileError("RowExactAffineQmvCore Group4 must never mark m_dim as a function constant");
+        }
+        if (fusion.params.hasFnConst(rq.graph_group4_q8_g64_r2_rps4_bf16.single, "k_dim") or
+            fusion.params.hasFnConst(rq.graph_group4_q8_g64_r4_rps4_bf16.single, "k_dim"))
+        {
+            @compileError("RowExactAffineQmvCore Group4 r2/r4 must stay runtime params");
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "k_dim", &fc, k_dim);
+    try fusion.params.putFnConst(root, "n0_dim", &fc, n0);
+    try fusion.params.putFnConst(root, "n1_dim", &fc, n1);
+    try fusion.params.putFnConst(root, "n2_dim", &fc, n2);
+    try fusion.params.putFnConst(root, "n3_dim", &fc, n3);
+    return fc;
+}
+
+/// Pre-compiles and caches the `M=1` Group4 Q8-G64 Metal pipeline for `(k_dim, n0..n3)` at model
+/// load (`r2_rps4` / `r4_rps4` stay runtime per qwen4#73 M5 Ultra proof).
+pub fn prewarmGroup4Q8G64M1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    k_dim: u32,
+    n0: u32,
+    n1: u32,
+    n2: u32,
+    n3: u32,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (k_dim == 0 or (k_dim % 256) != 0 or n0 == 0 or n1 == 0 or n2 == 0 or n3 == 0) {
+        return error.UnsupportedShape;
+    }
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_fn,
+        .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_msl,
+        .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_math_mode,
+    };
+    const fc = try buildGroup4M1FnConstants(k_dim, n0, n1, n2, n3);
+    return cache.getOrCompileBundleFc(dev, bundle, &fc);
+}
+
 fn launchGroup4(
     comptime root: fusion.tree.Root,
     comptime rows_per_tg: u32,
@@ -432,7 +538,10 @@ fn launchGroup4(
     v: anytype,
     spec: Group4Spec,
 ) DispatchError!DispatchResult {
-    const pso = try cache.getOrCompileBundle(dev, bundle);
+    const pso = if (comptime fusion.params.hasFnConst(root, "k_dim")) blk: {
+        const fc = try buildGroup4M1FnConstants(v.dims.k, v.dims.n0, v.dims.n1, v.dims.n2, v.dims.n3);
+        break :blk cache.findBundleFc(dev, bundle, &fc) orelse try cache.getOrCompileBundle(dev, bundle);
+    } else try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     const p: RowExactGroup4Params = .{
         .m_dim = v.dims.m,

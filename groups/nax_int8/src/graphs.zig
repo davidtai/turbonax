@@ -2112,7 +2112,7 @@ fn makeGemvGraph(
                     .store = store_node,
                 },
                 GEMV_SLOTS_BF16,
-            ),
+            ).withFnConstParams(&.{ "n_dim", "k_dim" }),
         },
     };
 }
