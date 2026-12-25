@@ -736,6 +736,25 @@ pub fn build(b: *std.Build) void {
     const run_hc_affine_prefill_gate = b.addRunArtifact(hc_affine_prefill_gate_test);
     run_hc_affine_prefill_gate.has_side_effects = true;
     gpu_hc_affine_prefill_gate_step.dependOn(&run_hc_affine_prefill_gate.step);
+
+    const nax_bf16_moe_prefill_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_nax_bf16_moe_prefill_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    const nax_bf16_moe_prefill_gate_test = addStrictTest(b, .{
+        .name = "turbonax-nax-bf16-moe-prefill-gate",
+        .root_module = nax_bf16_moe_prefill_gate_mod,
+    });
+    const gpu_nax_bf16_moe_prefill_gate_step = b.step("gpu-nax-bf16-moe-prefill-gate", "Run compact active-tile Q4-G64 MoE prefill parity, determinism, mutants, and shared-harness A/B/B/A GPU gate");
+    const run_nax_bf16_moe_prefill_gate = b.addRunArtifact(nax_bf16_moe_prefill_gate_test);
+    run_nax_bf16_moe_prefill_gate.has_side_effects = true;
+    gpu_nax_bf16_moe_prefill_gate_step.dependOn(&run_nax_bf16_moe_prefill_gate.step);
     const w8a8_f64_mod = b.createModule(.{
         .root_source_file = b.path("src/w8a8/w8a8_block_f64.zig"),
         .target = target,
