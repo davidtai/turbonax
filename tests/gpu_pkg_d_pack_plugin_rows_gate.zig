@@ -1750,7 +1750,7 @@ fn runQsaTreeDecodeParts(
         .{ .name = "NS", .value = .{ .int = @intCast(ns) } },
         .{ .name = "TREE_MODE", .value = .{ .int = @intFromBool(tree_mode) } },
     };
-    const v2_mode = if (tree_mode) fusion_gen.qsa_tree_decode_parts_bf16_gqa8_tree_metal_math_mode else fusion_gen.qsa_tree_decode_parts_bf16_gqa8_lin_metal_math_mode;
+    const v2_mode = if (tree_mode) fusion_gen.qsa_tree_decode_parts_tree_bf16_metal_math_mode else fusion_gen.qsa_tree_decode_parts_linear_bf16_metal_math_mode;
     const math_mode = try servedMathModeChecked("tnx_qsa_tree_decode_parts", v2_mode);
     var v1 = try compileV1(allocator, ctx, "tnx_qsa_tree_decode_parts", math_mode, &.{ "q", "hk", "hv", "nk", "nv", "blocks", "anc_mask", "params" }, &.{ "pacc", "pml" }, src_v1, hdr_v1, &ins, &outs, &targs);
     defer v1.deinit(allocator);
