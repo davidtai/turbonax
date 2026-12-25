@@ -136,6 +136,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                         break :s .fail;
                     },
                     else => s: {
+                        std.debug.print("error: '{s}' failed: {t}\n", .{ test_fn.name, err });
                         if (@errorReturnTrace()) |trace| {
                             std.debug.dumpErrorReturnTrace(trace);
                         }
