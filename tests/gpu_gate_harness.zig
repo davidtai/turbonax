@@ -2090,11 +2090,16 @@ test "host: float16 GuardedTensor checks exactness, mismatches, guard tails, and
 
 test "host: standard speed gate interface fails closed without -Dmicrobench and enforces per-row rules with it" {
     // Structural compile-time contract: SpeedGate.finish's expected_rows parameter MUST be comptime
-    // so finish(rows_recorded) / finish(timed_rows) cannot compile.
-    const finish_params = @typeInfo(@TypeOf(SpeedGate.finish)).@"fn".params;
+    // so finish(rows_recorded) / finish(timed_rows) cannot compile. In Zig 0.17.1, a function with
+    // all concrete param_types is generic iff at least one parameter is comptime.
+    const finish_fn = @typeInfo(@TypeOf(SpeedGate.finish)).@"fn";
     comptime {
-        if (finish_params.len != 3 or !finish_params[1].is_comptime) {
-            @compileError("SpeedGate.finish expected_rows parameter must be comptime");
+        if (!finish_fn.is_generic or finish_fn.param_types.len != 3 or
+            finish_fn.param_types[0] != *const SpeedGate or
+            finish_fn.param_types[1] != usize or
+            finish_fn.param_types[2] != []const u8)
+        {
+            @compileError("SpeedGate.finish expected_rows parameter must be comptime usize");
         }
     }
 
