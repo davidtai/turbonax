@@ -133,26 +133,26 @@ test "gpu-q2-nonfinite: Pass-1 Q2G64NaxSmallMCore propagates partial NaN/+Inf/-I
         const num_tgs = q2.numTgsForNaxSmallM(vocab); // 8 or 9 (tail rem=1)
         for ([_]bool{ false, true }) |need_lse| {
             try arena.reset();
-            const x_rot = try arena.allocTensor(&.{ m_rows, k_dim }, .float16);
-            const wq_q2 = try arena.allocTensor(&.{ vocab, k_dim / 4 }, .uint8);
-            const ws_q2 = try arena.allocTensor(&.{ vocab, ng64 }, .float16);
-            const wb_q2 = try arena.allocTensor(&.{ vocab, ng64 }, .float16);
-            const mask = try arena.allocTensor(&.{vocab}, .uint8);
+            const x_rot = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(k_dim) }, .float16);
+            const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
+            const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
+            const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
+            const mask = try arena.allocTensor(&.{ @intCast(vocab) }, .uint8);
             fillF16Deterministic(x_rot.hostSlice(u16).?, 0x127A_0001 + vocab, 0.5);
             fillU8Deterministic(wq_q2.hostSlice(u8).?, 0x127A_0002 + vocab);
             fillPositiveF16(ws_q2.hostSlice(u16).?, 0x127A_0003 + vocab, 0.02, 0.2);
             fillF16Deterministic(wb_q2.hostSlice(u16).?, 0x127A_0004 + vocab, 0.2);
             @memset(mask.hostSlice(u8).?, 0);
 
-            const ov_base = try arena.allocTensor(&.{ m_rows, num_tgs, 4 }, .float32);
-            const oi_base = try arena.allocTensor(&.{ m_rows, num_tgs, 4 }, .int32);
-            const om_base = try arena.allocTensor(&.{ m_rows, num_tgs }, .float32);
-            const os_base = try arena.allocTensor(&.{ m_rows, num_tgs }, .float32);
+            const ov_base = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs), 4 }, .float32);
+            const oi_base = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs), 4 }, .int32);
+            const om_base = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs) }, .float32);
+            const os_base = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs) }, .float32);
 
-            const ov_nf = try arena.allocTensor(&.{ m_rows, num_tgs, 4 }, .float32);
-            const oi_nf = try arena.allocTensor(&.{ m_rows, num_tgs, 4 }, .int32);
-            const om_nf = try arena.allocTensor(&.{ m_rows, num_tgs }, .float32);
-            const os_nf = try arena.allocTensor(&.{ m_rows, num_tgs }, .float32);
+            const ov_nf = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs), 4 }, .float32);
+            const oi_nf = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs), 4 }, .int32);
+            const om_nf = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs) }, .float32);
+            const os_nf = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs) }, .float32);
 
             const bundle = if (need_lse) q2.q2_nax_smallm_lse1_bundle else q2.q2_nax_smallm_lse0_bundle;
             const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
@@ -286,26 +286,26 @@ test "gpu-q2-nonfinite: Pass-1 Q2G64GemvTop32Core propagates partial NaN/+Inf/-I
             const num_tgs = q2.numTgsForGemv(vocab); // 8 or 9 (tail rem=1)
             for ([_]bool{ false, true }) |need_lse| {
                 try arena.reset();
-                const x_rot = try arena.allocTensor(&.{ bm, k_dim }, .float16);
-                const wq_q2 = try arena.allocTensor(&.{ vocab, k_dim / 4 }, .uint8);
-                const ws_q2 = try arena.allocTensor(&.{ vocab, ng64 }, .float16);
-                const wb_q2 = try arena.allocTensor(&.{ vocab, ng64 }, .float16);
-                const mask = try arena.allocTensor(&.{vocab}, .uint8);
+                const x_rot = try arena.allocTensor(&.{ @intCast(bm), @intCast(k_dim) }, .float16);
+                const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
+                const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
+                const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
+                const mask = try arena.allocTensor(&.{ @intCast(vocab) }, .uint8);
                 fillF16Deterministic(x_rot.hostSlice(u16).?, 0x127B_0001 + bm * 17 + vocab, 0.5);
                 fillU8Deterministic(wq_q2.hostSlice(u8).?, 0x127B_0002 + vocab);
                 fillPositiveF16(ws_q2.hostSlice(u16).?, 0x127B_0003 + vocab, 0.02, 0.2);
                 fillF16Deterministic(wb_q2.hostSlice(u16).?, 0x127B_0004 + vocab, 0.2);
                 @memset(mask.hostSlice(u8).?, 0);
 
-                const ov_base = try arena.allocTensor(&.{ bm, num_tgs, 4 }, .float32);
-                const oi_base = try arena.allocTensor(&.{ bm, num_tgs, 4 }, .int32);
-                const om_base = try arena.allocTensor(&.{ bm, num_tgs }, .float32);
-                const os_base = try arena.allocTensor(&.{ bm, num_tgs }, .float32);
+                const ov_base = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs), 4 }, .float32);
+                const oi_base = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs), 4 }, .int32);
+                const om_base = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs) }, .float32);
+                const os_base = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs) }, .float32);
 
-                const ov_nf = try arena.allocTensor(&.{ bm, num_tgs, 4 }, .float32);
-                const oi_nf = try arena.allocTensor(&.{ bm, num_tgs, 4 }, .int32);
-                const om_nf = try arena.allocTensor(&.{ bm, num_tgs }, .float32);
-                const os_nf = try arena.allocTensor(&.{ bm, num_tgs }, .float32);
+                const ov_nf = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs), 4 }, .float32);
+                const oi_nf = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs), 4 }, .int32);
+                const om_nf = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs) }, .float32);
+                const os_nf = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs) }, .float32);
 
                 const bundle = try q2.q2GemvBundleFor(bm, need_lse);
                 const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, bundle);
@@ -451,14 +451,14 @@ test "gpu-q2-nonfinite: Pass-2 Q2Top32RerankBlkCore propagates Pass-1 and Pass-2
 
     for ([_]qs.DType{ .float16, .bfloat16 }) |x_dt| {
         try arena.reset();
-        const x_p1 = try arena.allocTensor(&.{ m_rows, k_dim }, .float16);
-        const x_p2 = try arena.allocTensor(&.{ m_rows, k_dim }, x_dt);
-        const wq_q2 = try arena.allocTensor(&.{ vocab, k_dim / 4 }, .uint8);
-        const ws_q2 = try arena.allocTensor(&.{ vocab, ng64 }, .float16);
-        const wb_q2 = try arena.allocTensor(&.{ vocab, ng64 }, .float16);
-        const mask = try arena.allocTensor(&.{vocab}, .uint8);
-        const wq_h8 = try arena.allocTensor(&.{ vocab, k_dim }, .int8);
-        const ws_h8 = try arena.allocTensor(&.{ k_dim / 256, vocab }, .float32);
+        const x_p1 = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(k_dim) }, .float16);
+        const x_p2 = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(k_dim) }, x_dt);
+        const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
+        const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
+        const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
+        const mask = try arena.allocTensor(&.{ @intCast(vocab) }, .uint8);
+        const wq_h8 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim) }, .int8);
+        const ws_h8 = try arena.allocTensor(&.{ @intCast(k_dim / 256), @intCast(vocab) }, .float32);
 
         fillF16Deterministic(x_p1.hostSlice(u16).?, 0x127C_0001, 0.5);
         if (x_dt == .float16) {
@@ -473,13 +473,13 @@ test "gpu-q2-nonfinite: Pass-2 Q2Top32RerankBlkCore propagates Pass-1 and Pass-2
         fillI8Deterministic(wq_h8.hostSlice(i8).?, 0x127C_0005);
         fillF32PosDeterministic(ws_h8.hostSlice(f32).?, 0x127C_0006, 0.005, 0.05);
 
-        const ov = try arena.allocTensor(&.{ m_rows, num_tgs, 4 }, .float32);
-        const oi = try arena.allocTensor(&.{ m_rows, num_tgs, 4 }, .int32);
-        const om = try arena.allocTensor(&.{ m_rows, num_tgs }, .float32);
-        const os = try arena.allocTensor(&.{ m_rows, num_tgs }, .float32);
-        const top_ids = try arena.allocTensor(&.{ m_rows, topk }, .int32);
-        const top_lps = try arena.allocTensor(&.{ m_rows, topk }, .float32);
-        const top_ids_nolse = try arena.allocTensor(&.{m_rows}, .int32);
+        const ov = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs), 4 }, .float32);
+        const oi = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs), 4 }, .int32);
+        const om = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs) }, .float32);
+        const os = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs) }, .float32);
+        const top_ids = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(topk) }, .int32);
+        const top_lps = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(topk) }, .float32);
+        const top_ids_nolse = try arena.allocTensor(&.{ @intCast(m_rows) }, .int32);
 
         const p1_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, try q2.q2GemvBundleFor(m_rows, true));
         const p2_lse_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, try q2.q2RerankBlkBundleFor(true, x_dt));
@@ -572,13 +572,13 @@ test "gpu-q2-nonfinite: revert-mutants prove all 4 fix sites fail red when rever
         const vocab: u32 = 512;
         const m_rows: u32 = 4;
         const num_tgs = q2.numTgsForNaxSmallM(vocab);
-        const x_rot = try arena.allocTensor(&.{ m_rows, k_dim }, .float16);
-        const wq_q2 = try arena.allocTensor(&.{ vocab, k_dim / 4 }, .uint8);
-        const ws_q2 = try arena.allocTensor(&.{ vocab, ng64 }, .float16);
-        const wb_q2 = try arena.allocTensor(&.{ vocab, ng64 }, .float16);
-        const mask = try arena.allocTensor(&.{vocab}, .uint8);
-        const ov = try arena.allocTensor(&.{ m_rows, num_tgs, 4 }, .float32);
-        const oi = try arena.allocTensor(&.{ m_rows, num_tgs, 4 }, .int32);
+        const x_rot = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(k_dim) }, .float16);
+        const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
+        const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
+        const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
+        const mask = try arena.allocTensor(&.{ @intCast(vocab) }, .uint8);
+        const ov = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs), 4 }, .float32);
+        const oi = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs), 4 }, .int32);
         fillF16Deterministic(x_rot.hostSlice(u16).?, 0x127D_0001, 0.5);
         fillU8Deterministic(wq_q2.hostSlice(u8).?, 0x127D_0002);
         fillPositiveF16(ws_q2.hostSlice(u16).?, 0x127D_0003, 0.02, 0.2);
@@ -594,7 +594,7 @@ test "gpu-q2-nonfinite: revert-mutants prove all 4 fix sites fail red when rever
             "row_nf = 0u;",
         );
         defer allocator.free(patched);
-        const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, q2.q2_nax_smallm_lse0_bundle.fn_name_z, .mlx_safe);
+        const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, q2.q2_nax_smallm_lse0_bundle.fn_name_z, q2.q2_nax_smallm_lse0_bundle.math_mode);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         try q2.encodeQ2NaxSmallMWithPso(&enc, mut_pso, .{ .m_rows = m_rows, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = false }, x_rot, wq_q2, ws_q2, wb_q2, mask, ov, oi, null, null);
@@ -610,13 +610,13 @@ test "gpu-q2-nonfinite: revert-mutants prove all 4 fix sites fail red when rever
         const vocab: u32 = 1024;
         const bm: u32 = 1;
         const num_tgs = q2.numTgsForGemv(vocab);
-        const x_rot = try arena.allocTensor(&.{ bm, k_dim }, .float16);
-        const wq_q2 = try arena.allocTensor(&.{ vocab, k_dim / 4 }, .uint8);
-        const ws_q2 = try arena.allocTensor(&.{ vocab, ng64 }, .float16);
-        const wb_q2 = try arena.allocTensor(&.{ vocab, ng64 }, .float16);
-        const mask = try arena.allocTensor(&.{vocab}, .uint8);
-        const ov = try arena.allocTensor(&.{ bm, num_tgs, 4 }, .float32);
-        const oi = try arena.allocTensor(&.{ bm, num_tgs, 4 }, .int32);
+        const x_rot = try arena.allocTensor(&.{ @intCast(bm), @intCast(k_dim) }, .float16);
+        const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
+        const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
+        const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
+        const mask = try arena.allocTensor(&.{ @intCast(vocab) }, .uint8);
+        const ov = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs), 4 }, .float32);
+        const oi = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs), 4 }, .int32);
         fillF16Deterministic(x_rot.hostSlice(u16).?, 0x127D_0011, 0.5);
         fillU8Deterministic(wq_q2.hostSlice(u8).?, 0x127D_0012);
         fillPositiveF16(ws_q2.hostSlice(u16).?, 0x127D_0013, 0.02, 0.2);
@@ -632,7 +632,7 @@ test "gpu-q2-nonfinite: revert-mutants prove all 4 fix sites fail red when rever
             "idx_ = VOCAB;",
         );
         defer allocator.free(patched);
-        const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, q2.q2_gemv_bm1_lse0_bundle.fn_name_z, .mlx_safe);
+        const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, q2.q2_gemv_bm1_lse0_bundle.fn_name_z, q2.q2_gemv_bm1_lse0_bundle.math_mode);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         try q2.encodeQ2GemvTop32WithPso(&enc, mut_pso, .{ .m_rows = bm, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = false }, x_rot, wq_q2, ws_q2, wb_q2, mask, ov, oi, null, null);
@@ -648,19 +648,19 @@ test "gpu-q2-nonfinite: revert-mutants prove all 4 fix sites fail red when rever
         const m_rows: u32 = 1;
         const num_tgs = q2.numTgsForGemv(vocab);
         const topk: u32 = 4;
-        const x_rot = try arena.allocTensor(&.{ m_rows, k_dim }, .float16);
-        const wq_q2 = try arena.allocTensor(&.{ vocab, k_dim / 4 }, .uint8);
-        const ws_q2 = try arena.allocTensor(&.{ vocab, ng64 }, .float16);
-        const wb_q2 = try arena.allocTensor(&.{ vocab, ng64 }, .float16);
-        const mask = try arena.allocTensor(&.{vocab}, .uint8);
-        const wq_h8 = try arena.allocTensor(&.{ vocab, k_dim }, .int8);
-        const ws_h8 = try arena.allocTensor(&.{ k_dim / 256, vocab }, .float32);
-        const ov = try arena.allocTensor(&.{ m_rows, num_tgs, 4 }, .float32);
-        const oi = try arena.allocTensor(&.{ m_rows, num_tgs, 4 }, .int32);
-        const om = try arena.allocTensor(&.{ m_rows, num_tgs }, .float32);
-        const os = try arena.allocTensor(&.{ m_rows, num_tgs }, .float32);
-        const top_ids = try arena.allocTensor(&.{ m_rows, topk }, .int32);
-        const top_lps = try arena.allocTensor(&.{ m_rows, topk }, .float32);
+        const x_rot = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(k_dim) }, .float16);
+        const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
+        const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
+        const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(ng64) }, .float16);
+        const mask = try arena.allocTensor(&.{ @intCast(vocab) }, .uint8);
+        const wq_h8 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim) }, .int8);
+        const ws_h8 = try arena.allocTensor(&.{ @intCast(k_dim / 256), @intCast(vocab) }, .float32);
+        const ov = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs), 4 }, .float32);
+        const oi = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs), 4 }, .int32);
+        const om = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs) }, .float32);
+        const os = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(num_tgs) }, .float32);
+        const top_ids = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(topk) }, .int32);
+        const top_lps = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(topk) }, .float32);
 
         fillF16Deterministic(x_rot.hostSlice(u16).?, 0x127D_0021, 0.5);
         fillU8Deterministic(wq_q2.hostSlice(u8).?, 0x127D_0022);
@@ -699,7 +699,7 @@ test "gpu-q2-nonfinite: revert-mutants prove all 4 fix sites fail red when rever
                 "tg_h8_v[r] = qs_q2_lm_detail::Q2FiniteBits::is_finite(cval) ? cval : -INFINITY;",
             );
             defer allocator.free(patched);
-            const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, q2.q2_rerank_blk_lse_bundle.fn_name_z, .mlx_safe);
+            const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, q2.q2_rerank_blk_lse_bundle.fn_name_z, q2.q2_rerank_blk_lse_bundle.math_mode);
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             try q2.encodeQ2RerankBlkWithPso(&enc, mut_pso, p2_spec, x_rot, wq_h8, ws_h8, ov, oi, om, os, top_ids, top_lps);
@@ -720,7 +720,7 @@ test "gpu-q2-nonfinite: revert-mutants prove all 4 fix sites fail red when rever
                 "const bool any_nf = simd_any(p2_lane_nf);",
             );
             defer allocator.free(patched);
-            const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, q2.q2_rerank_blk_lse_bundle.fn_name_z, .mlx_safe);
+            const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, q2.q2_rerank_blk_lse_bundle.fn_name_z, q2.q2_rerank_blk_lse_bundle.math_mode);
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             try q2.encodeQ2GemvTop32WithPso(&enc, p1_pso, p1_spec, x_rot, wq_q2, ws_q2, wb_q2, mask, ov, oi, om, os);
