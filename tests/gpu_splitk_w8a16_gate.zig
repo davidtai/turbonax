@@ -996,8 +996,8 @@ fn runMutantChecks(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Ar
             .patch = .{
                 .name = "dense_splitk_reduce_add_bias",
                 .site_class = .reduction,
-                .needle = "acc += b.qs__op_part[size_t(s) * total + size_t(idx)];",
-                .replacement = "acc += b.qs__op_part[size_t(s) * total + size_t(idx)] + 1.0f;",
+                .needle = "float acc = b.qs__op_part[size_t(idx)];\n        for (uint32_t s = 1u; s < n_splits; ++s) {\n            acc += b.qs__op_part[size_t(s) * total + size_t(idx)];",
+                .replacement = "float acc = b.qs__op_part[size_t(idx)];\n        for (uint32_t s = 1u; s < n_splits; ++s) {\n            acc += b.qs__op_part[size_t(s) * total + size_t(idx)] + 1.0f;",
             },
             .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
         }};
@@ -1045,8 +1045,8 @@ fn runMutantChecks(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Ar
             .patch = .{
                 .name = "w8a16_b256_fold_bias",
                 .site_class = .sign_or_scale,
-                .needle = "acc[idx_] = metal::fma(ct_c[idx_], wsv, acc[idx_]);",
-                .replacement = "acc[idx_] = metal::fma(ct_c[idx_], wsv, acc[idx_] + 1.0f);",
+                .needle = "gemm_op.run(tA, tB, ct_c);\n#pragma clang loop unroll(full)\n                        TNX_FOR_HELD_IN(hm, CAP, ct_c, idx_, row_, col_) {\n                            (void)row_;\n                            const float wsv = Loader::load_ws_b256(b, g, safe_col0 + col_, n_cols);\n                            acc[idx_] = metal::fma(ct_c[idx_], wsv, acc[idx_]);",
+                .replacement = "gemm_op.run(tA, tB, ct_c);\n#pragma clang loop unroll(full)\n                        TNX_FOR_HELD_IN(hm, CAP, ct_c, idx_, row_, col_) {\n                            (void)row_;\n                            const float wsv = Loader::load_ws_b256(b, g, safe_col0 + col_, n_cols);\n                            acc[idx_] = metal::fma(ct_c[idx_], wsv, acc[idx_] + 1.0f);",
             },
             .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
         }};
