@@ -186,6 +186,12 @@ pub fn build(b: *std.Build) void {
         .optimize = .debug,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
+    const gemm_gather_host_graphs = b.createModule(.{
+        .root_source_file = b.path("groups/gemm_gather/src/graphs.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
 
     const sign_lut_host_mod = b.createModule(.{
         .root_source_file = b.path("src/w8a8/sign_lut.zig"),
@@ -215,6 +221,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quant_graphs", .module = quant_host_graphs },
                 .{ .name = "dflash2_graphs", .module = dflash2_host_graphs },
                 .{ .name = "nax_bf16_graphs", .module = nax_bf16_host_graphs },
+                .{ .name = "gemm_gather_graphs", .module = gemm_gather_host_graphs },
                 .{ .name = "sign_lut", .module = sign_lut_host_mod },
                 .{ .name = "served_dispatch_table", .module = served_table_host_mod },
             },
@@ -320,6 +327,16 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
     });
+    const gemm_gather_mod = b.addModule("turbonax_gemm_gather", .{
+        .root_source_file = b.path("groups/gemm_gather/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
 
     // v2 host unit tests (fail-closed BM/N/K/dtype contracts + comptime ABI).
     const group_test_runner: ?std.Build.Step.Compile.TestRunner = if (v2_filters.len == 0)
@@ -405,6 +422,16 @@ pub fn build(b: *std.Build) void {
     const run_nax_bf16_unit = b.addRunArtifact(nax_bf16_unit_test);
     v2_step.dependOn(&run_nax_bf16_unit.step);
     step.dependOn(&run_nax_bf16_unit.step);
+
+    const gemm_gather_unit_test = b.addTest(.{
+        .name = "turbonax-gemm-gather-test",
+        .root_module = gemm_gather_mod,
+        .filters = v2_filters,
+        .test_runner = group_test_runner,
+    });
+    const run_gemm_gather_unit = b.addRunArtifact(gemm_gather_unit_test);
+    v2_step.dependOn(&run_gemm_gather_unit.step);
+    step.dependOn(&run_gemm_gather_unit.step);
 
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{
@@ -1638,6 +1665,55 @@ pub fn build(b: *std.Build) void {
     const run_oq4e_verify_parity = b.addRunArtifact(oq4e_verify_parity_test);
     run_oq4e_verify_parity.has_side_effects = true;
     gpu_oq4e_verify_parity_step.dependOn(&run_oq4e_verify_parity.step);
+
+    // Package C (`groups/gemm_gather/`) GPU 0-ULP Parity, f64 Oracle, 8 GPU Mutants, & Paired A/B/B/A Gate
+    const pkg_c_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_pkg_c_gemm_gather_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_gemm_gather", .module = gemm_gather_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    pkg_c_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
+    pkg_c_gate_mod.addAnonymousImport("v1_gemm_n32_metal", .{ .root_source_file = b.path("src/narrow/gemm_n32.metal") });
+    pkg_c_gate_mod.addAnonymousImport("v1_mlx_gemm_loop_metal", .{ .root_source_file = b.path("src/mlx_gemm/mlx_gemm_loop.metal") });
+    pkg_c_gate_mod.addAnonymousImport("v1_mlx_gemm_nt_metal", .{ .root_source_file = b.path("src/mlx_gemm/mlx_gemm_nt.metal") });
+    pkg_c_gate_mod.addAnonymousImport("v1_gather_nax_metal", .{ .root_source_file = b.path("src/decoded_gather/gather_nax.metal") });
+    pkg_c_gate_mod.addAnonymousImport("v1_gather_nax_gu_metal", .{ .root_source_file = b.path("src/decoded_gather/gather_nax_gu.metal") });
+    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_hdr_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax_header.metal") });
+    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_mapped_hdr_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax_mapped_header.metal") });
+    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_staged_hdr_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax_staged_header.metal") });
+    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_scan_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax_scan.metal") });
+    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_plain_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax.metal") });
+    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_mapped_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax_mapped.metal") });
+    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_staged_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax_staged.metal") });
+
+    const pkg_c_parity_test = addStrictTest(b, .{
+        .name = "turbonax-pkg-c-parity",
+        .root_module = pkg_c_gate_mod,
+        .filters = &.{"gpu-pkg-c-parity:"},
+    });
+    const pkg_c_abba_test = addStrictTest(b, .{
+        .name = "turbonax-pkg-c-gate",
+        .root_module = pkg_c_gate_mod,
+        .filters = &.{"gpu-pkg-c-gate:"},
+    });
+    const gpu_pkg_c_compile_step = b.step("gpu-pkg-c-compile", "Compile Package C (gemm_gather) GPU parity and paired A/B/B/A gate");
+    gpu_pkg_c_compile_step.dependOn(&pkg_c_parity_test.step);
+    gpu_pkg_c_compile_step.dependOn(&pkg_c_abba_test.step);
+
+    const gpu_pkg_c_parity_step = b.step("gpu-pkg-c-parity", "Run Package C (gemm_gather) GPU 0-ULP parity + f64 oracle + 8 GPU mutants");
+    const run_pkg_c_parity = b.addRunArtifact(pkg_c_parity_test);
+    run_pkg_c_parity.has_side_effects = true;
+    gpu_pkg_c_parity_step.dependOn(&run_pkg_c_parity.step);
+
+    const gpu_pkg_c_gate_step = b.step("gpu-pkg-c-gate", "Run Package C (gemm_gather) paired A/B/B/A speed gate vs verbatim v1");
+    const run_pkg_c_abba = b.addRunArtifact(pkg_c_abba_test);
+    run_pkg_c_abba.has_side_effects = true;
+    gpu_pkg_c_gate_step.dependOn(&run_pkg_c_abba.step);
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");

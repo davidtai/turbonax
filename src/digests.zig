@@ -90,10 +90,13 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "src/qmm/lane_qmm_int8_head.metal", .class = .mlx_derived },
     .{ .path = "src/qmm/lane_qmm_int8.metal", .class = .mlx_derived },
     .{ .path = "src/qmm/lane_qmm_int8_quant.metal", .class = .mlx_derived },
-    // MLX-derived files under groups/ (3 files)
+    // MLX-derived files under groups/ (6 files)
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_row_exact_qmv_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp", .class = .mlx_derived },
+    .{ .path = "groups/gemm_gather/kernels/gemm_gather_nax_common.qkh.hpp", .class = .mlx_derived },
+    .{ .path = "groups/gemm_gather/kernels/mlx_gemm_nt_core.qkh.hpp", .class = .mlx_derived },
+    .{ .path = "groups/gemm_gather/kernels/gather_qmm_nax_core.qkh.hpp", .class = .mlx_derived },
     // Original kernels under src/ mentioning MLX only for runtime binding, oMLX namespace, or matching order
     .{ .path = "src/attention/nax_attention_256q8_entry.metal", .class = .original_matches_order },
     .{ .path = "src/attention/nax_attention_entry.metal", .class = .original_matches_order },
