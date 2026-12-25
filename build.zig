@@ -557,6 +557,11 @@ pub fn build(b: *std.Build) void {
     var v1_router_gate_store_path: std.Build.LazyPath = v1_kit_wf.add("empty_router_gate_store.metal", "");
     var v1_qk_norm_rope_256_path: std.Build.LazyPath = v1_kit_wf.add("empty_qk_norm_rope_256.metal", "");
     var v1_kit_digests_path: std.Build.LazyPath = v1_kit_wf.add("empty_kit_digests.txt", "");
+    var v1_fp4_scale_path: std.Build.LazyPath = v1_kit_wf.add("empty_fp4_scale.metal", "");
+    var v1_steel_defines_path: std.Build.LazyPath = v1_kit_wf.add("empty_steel_defines.h", "");
+    var v1_steel_type_traits_path: std.Build.LazyPath = v1_kit_wf.add("empty_steel_type_traits.h", "");
+    var v1_steel_integral_constant_path: std.Build.LazyPath = v1_kit_wf.add("empty_steel_integral_constant.h", "");
+    var v1_steel_nax_path: std.Build.LazyPath = v1_kit_wf.add("empty_steel_nax.h", "");
     if (v1_kit_dir) |dir| {
         v1_decode_k1r_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/gdn/decode_k1r.metal" }) };
         v1_log1p_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/gdn/log1p.metal" }) };
@@ -566,6 +571,11 @@ pub fn build(b: *std.Build) void {
         v1_router_gate_store_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/moe/router_gate_store.metal" }) };
         v1_qk_norm_rope_256_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/rope/qk_norm_rope_256.metal" }) };
         v1_kit_digests_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/digests.txt" }) };
+        v1_fp4_scale_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "src/kernels/common/fp4_scale.metal" }) };
+        v1_steel_defines_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "lib/mlx-src/mlx/backend/metal/kernels/steel/defines.h" }) };
+        v1_steel_type_traits_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "lib/mlx-src/mlx/backend/metal/kernels/steel/utils/type_traits.h" }) };
+        v1_steel_integral_constant_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "lib/mlx-src/mlx/backend/metal/kernels/steel/utils/integral_constant.h" }) };
+        v1_steel_nax_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "lib/mlx-src/mlx/backend/metal/kernels/steel/gemm/nax.h" }) };
     } else if (fetch) {
         const kit = b.dependencyLazy("mlx_serve_kit", .{}) catch return;
         v1_decode_k1r_path = kit.path("src/kernels/gdn/decode_k1r.metal");
@@ -576,6 +586,11 @@ pub fn build(b: *std.Build) void {
         v1_router_gate_store_path = kit.path("src/kernels/moe/router_gate_store.metal");
         v1_qk_norm_rope_256_path = kit.path("src/kernels/rope/qk_norm_rope_256.metal");
         v1_kit_digests_path = kit.path("src/kernels/digests.txt");
+        v1_fp4_scale_path = kit.path("src/kernels/common/fp4_scale.metal");
+        v1_steel_defines_path = kit.path("lib/mlx-src/mlx/backend/metal/kernels/steel/defines.h");
+        v1_steel_type_traits_path = kit.path("lib/mlx-src/mlx/backend/metal/kernels/steel/utils/type_traits.h");
+        v1_steel_integral_constant_path = kit.path("lib/mlx-src/mlx/backend/metal/kernels/steel/utils/integral_constant.h");
+        v1_steel_nax_path = kit.path("lib/mlx-src/mlx/backend/metal/kernels/steel/gemm/nax.h");
     }
     pr1_gate_mod.addAnonymousImport("v1_mpp_metal", .{
         .root_source_file = b.path("src/mpp.metal"),
@@ -1666,7 +1681,7 @@ pub fn build(b: *std.Build) void {
     run_oq4e_verify_parity.has_side_effects = true;
     gpu_oq4e_verify_parity_step.dependOn(&run_oq4e_verify_parity.step);
 
-    // Package C (`groups/gemm_gather/`) GPU 0-ULP Parity, f64 Oracle, 8 GPU Mutants, & Paired A/B/B/A Gate
+    // Package C (`groups/gemm_gather/`) GPU 0-ULP Parity, f64 Oracle, GPU Mutants, & Paired A/B/B/A Gate
     const pkg_c_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_pkg_c_gemm_gather_gate.zig"),
         .target = target,
@@ -1674,9 +1689,16 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_gemm_gather", .module = gemm_gather_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
     });
+    pkg_c_gate_mod.addAnonymousImport("v1_kit_digests_txt", .{ .root_source_file = v1_kit_digests_path });
+    pkg_c_gate_mod.addAnonymousImport("v1_fp4_scale_metal", .{ .root_source_file = v1_fp4_scale_path });
+    pkg_c_gate_mod.addAnonymousImport("v1_steel_defines_h", .{ .root_source_file = v1_steel_defines_path });
+    pkg_c_gate_mod.addAnonymousImport("v1_steel_type_traits_h", .{ .root_source_file = v1_steel_type_traits_path });
+    pkg_c_gate_mod.addAnonymousImport("v1_steel_integral_constant_h", .{ .root_source_file = v1_steel_integral_constant_path });
+    pkg_c_gate_mod.addAnonymousImport("v1_steel_nax_h", .{ .root_source_file = v1_steel_nax_path });
     pkg_c_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
     pkg_c_gate_mod.addAnonymousImport("v1_gemm_n32_metal", .{ .root_source_file = b.path("src/narrow/gemm_n32.metal") });
     pkg_c_gate_mod.addAnonymousImport("v1_mlx_gemm_loop_metal", .{ .root_source_file = b.path("src/mlx_gemm/mlx_gemm_loop.metal") });

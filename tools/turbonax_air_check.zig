@@ -126,6 +126,7 @@ const AirLintError = error{
     StackAllocaBudgetExceeded,
     StackAllocaTypeMismatch,
     ScratchCoopTensorInLoop,
+    CoopTensorAnalysisCapacityExceeded,
     FastMathLeakInPreciseShader,
     FastMathMissingInFastShader,
 };
@@ -2566,7 +2567,8 @@ fn analyzeCoopTensorsInEntry(
     entry_body: []const u8,
     metrics: *AirLintMetrics,
     first_scratch_out: *[]const u8,
-) void {
+    overflow_detail_out: *[]const u8,
+) AirLintError!void {
     const MAX_BBS = 2048;
     const MAX_CTS = 512;
     const MAX_HW_TOKENS = 2048;
@@ -2584,6 +2586,7 @@ fn analyzeCoopTensorsInEntry(
     // `cooperative_tensor_load`, `cooperative_tensor_store`) plus any bitcast sources feeding
     // them, so unrolled NAX GEMMs with thousands of element `get_element_pointer` calls do not
     // overflow before the whole-tensor `-1` operand pointers are reached.
+    // Every fixed table fails closed with `CoopTensorAnalysisCapacityExceeded` on overflow.
     var hw_tokens: [MAX_HW_TOKENS][]const u8 = undefined;
     var hw_token_count: usize = 0;
 
@@ -2593,11 +2596,13 @@ fn analyzeCoopTensorsInEntry(
     while (it1.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (extractBbLabel(line)) |lbl| {
-            if (bb_count < MAX_BBS) {
-                cur_bb = bb_count;
-                bb_labels[bb_count] = lbl;
-                bb_count += 1;
+            if (bb_count >= MAX_BBS) {
+                overflow_detail_out.* = "MAX_BBS";
+                return error.CoopTensorAnalysisCapacityExceeded;
             }
+            cur_bb = bb_count;
+            bb_labels[bb_count] = lbl;
+            bb_count += 1;
             continue;
         }
         const trimmed = std.mem.trimStart(u8, line, " \t");
@@ -2626,7 +2631,11 @@ fn analyzeCoopTensorsInEntry(
                         break;
                     }
                 }
-                if (!found and ct_count < MAX_CTS) {
+                if (!found) {
+                    if (ct_count >= MAX_CTS) {
+                        overflow_detail_out.* = "MAX_CTS";
+                        return error.CoopTensorAnalysisCapacityExceeded;
+                    }
                     ct_vars[ct_count] = ct;
                     ct_count += 1;
                 }
@@ -2647,7 +2656,11 @@ fn analyzeCoopTensorsInEntry(
                         break;
                     }
                 }
-                if (!seen and hw_token_count < MAX_HW_TOKENS) {
+                if (!seen) {
+                    if (hw_token_count >= MAX_HW_TOKENS) {
+                        overflow_detail_out.* = "MAX_HW_TOKENS";
+                        return error.CoopTensorAnalysisCapacityExceeded;
+                    }
                     hw_tokens[hw_token_count] = tok;
                     hw_token_count += 1;
                 }
@@ -2682,7 +2695,11 @@ fn analyzeCoopTensorsInEntry(
                                 break;
                             }
                         }
-                        if (!src_seen and hw_token_count < MAX_HW_TOKENS) {
+                        if (!src_seen) {
+                            if (hw_token_count >= MAX_HW_TOKENS) {
+                                overflow_detail_out.* = "MAX_HW_TOKENS";
+                                return error.CoopTensorAnalysisCapacityExceeded;
+                            }
                             hw_tokens[hw_token_count] = src;
                             hw_token_count += 1;
                             added = true;
@@ -2863,7 +2880,14 @@ fn lintShaderAir(
     }
 
     if (entry_start < entry_end) {
-        analyzeCoopTensorsInEntry(ir_text[entry_start..entry_end], &metrics, &first_scratch_coop);
+        var overflow_detail: []const u8 = "";
+        analyzeCoopTensorsInEntry(ir_text[entry_start..entry_end], &metrics, &first_scratch_coop, &overflow_detail) catch |err| {
+            if (diag_out) |d| {
+                d.metrics = metrics;
+                d.setDetail(overflow_detail);
+            }
+            return err;
+        };
     }
 
     if (metrics.user_alloca_count > metrics.user_alloca_budget) {
@@ -3514,6 +3538,10 @@ fn runAllShaderAirLint(
                         outcome.diag.detail(),
                     },
                 ),
+                error.CoopTensorAnalysisCapacityExceeded => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): cooperative_tensor analysis exceeded fixed cap {s} (fail-closed; raise cap before skipping blocks/tensors)\n",
+                    .{ spec.id, spec.math_mode.name(), outcome.diag.detail() },
+                ),
                 error.FastMathLeakInPreciseShader => std.debug.print(
                     "[turbonax-air-check] FAIL ({s}, {s}): fast-math op leaked into precise/safe shader (fp_fast={d}, first: {s})\n",
                     .{ spec.id, spec.math_mode.name(), outcome.diag.metrics.fp_fast, outcome.diag.detail() },
@@ -4108,4 +4136,95 @@ test "turbonax-air-check: high-unroll cooperative_tensor matmul2d::run_cooperati
         lintShaderAir("demo_unrolled_nax", "qs_fus__demo_unrolled_nax", .mlx_safe, bad.items, &diag),
     );
     try std.testing.expectEqualStrings("%ct_scratch", diag.detail());
+}
+
+test "turbonax-air-check: cooperative_tensor analysis fails closed on MAX_CTS, MAX_BBS, and MAX_HW_TOKENS overflow" {
+    const allocator = std.testing.allocator;
+
+    // Control: the same scratch tensor inside a small function is rejected as ScratchCoopTensorInLoop.
+    {
+        const ctrl_ir =
+            \\define void @qs_fus__demo_cap_ctrl(i8 addrspace(1)* %x) #0 {
+            \\  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch)
+            \\  br label %loop
+            \\loop:
+            \\  %ps = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch, i16 0)
+            \\  br label %loop
+            \\}
+            \\
+        ;
+        try std.testing.expectError(
+            error.ScratchCoopTensorInLoop,
+            lintShaderAir("demo_cap_ctrl", "qs_fus__demo_cap_ctrl", .mlx_safe, ctrl_ir, null),
+        );
+    }
+
+    // 1. 513th cooperative_tensor (> MAX_CTS = 512) with an in-loop scratch access must fail closed.
+    {
+        var ir: std.ArrayList(u8) = .empty;
+        defer ir.deinit(allocator);
+        try ir.appendSlice(allocator, "define void @qs_fus__demo_ct_cap(i8 addrspace(1)* %x) #0 {\n");
+        for (0..513) |i| {
+            try ir.print(
+                allocator,
+                "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_{d})\n",
+                .{i},
+            );
+        }
+        try ir.appendSlice(allocator, "  br label %loop\nloop:\n");
+        try ir.appendSlice(allocator, "  %ps = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_512, i16 0)\n");
+        try ir.appendSlice(allocator, "  br label %loop\n}\n");
+
+        var diag: AirLintDiagnostic = .{};
+        try std.testing.expectError(
+            error.CoopTensorAnalysisCapacityExceeded,
+            lintShaderAir("demo_ct_cap", "qs_fus__demo_ct_cap", .mlx_safe, ir.items, &diag),
+        );
+        try std.testing.expectEqualStrings("MAX_CTS", diag.detail());
+    }
+
+    // 2. Loop placed after 2048 basic blocks (> MAX_BBS = 2048) with a scratch tensor must fail closed.
+    {
+        var ir: std.ArrayList(u8) = .empty;
+        defer ir.deinit(allocator);
+        try ir.appendSlice(allocator, "define void @qs_fus__demo_bb_cap(i8 addrspace(1)* %x) #0 {\n");
+        try ir.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch)\n");
+        try ir.appendSlice(allocator, "  br label %bb0\n");
+        for (0..2048) |i| {
+            try ir.print(allocator, "bb{d}:\n  br label %bb{d}\n", .{ i, i + 1 });
+        }
+        try ir.appendSlice(allocator, "bb2048:\n");
+        try ir.appendSlice(allocator, "  %ps = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch, i16 0)\n");
+        try ir.appendSlice(allocator, "  br label %bb2048\n}\n");
+
+        var diag: AirLintDiagnostic = .{};
+        try std.testing.expectError(
+            error.CoopTensorAnalysisCapacityExceeded,
+            lintShaderAir("demo_bb_cap", "qs_fus__demo_bb_cap", .mlx_safe, ir.items, &diag),
+        );
+        try std.testing.expectEqualStrings("MAX_BBS", diag.detail());
+    }
+
+    // 3. > MAX_HW_TOKENS (2048) distinct SSA operands on run_cooperative lines must fail closed.
+    {
+        var ir: std.ArrayList(u8) = .empty;
+        defer ir.deinit(allocator);
+        try ir.appendSlice(allocator, "define void @qs_fus__demo_hw_cap(i8 addrspace(1)* %x) #0 {\n");
+        try ir.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_0)\n");
+        for (0..2049) |i| {
+            try ir.print(
+                allocator,
+                "  call void @__tensorops_impl_matmul2d_op_run_cooperative_b16_b16_f32_v2(i8* %hw_{d})\n",
+                .{i},
+            );
+        }
+        try ir.appendSlice(allocator, "  ret void\n}\n");
+
+        var diag: AirLintDiagnostic = .{};
+        try std.testing.expectError(
+            error.CoopTensorAnalysisCapacityExceeded,
+            lintShaderAir("demo_hw_cap", "qs_fus__demo_hw_cap", .mlx_safe, ir.items, &diag),
+        );
+        try std.testing.expectEqualStrings("MAX_HW_TOKENS", diag.detail());
+    }
 }

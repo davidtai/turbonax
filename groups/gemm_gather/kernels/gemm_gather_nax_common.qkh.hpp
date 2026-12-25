@@ -27,20 +27,44 @@ constant constexpr float k_gemm_gather_e2m1[16] = {
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
 
+constant constexpr uint32_t k_gemm_gather_e4m3_bits[256] = {
+    0x00000000u, 0x3b000000u, 0x3b800000u, 0x3bc00000u, 0x3c000000u, 0x3c200000u, 0x3c400000u, 0x3c600000u,
+    0x3c800000u, 0x3c900000u, 0x3ca00000u, 0x3cb00000u, 0x3cc00000u, 0x3cd00000u, 0x3ce00000u, 0x3cf00000u,
+    0x3d000000u, 0x3d100000u, 0x3d200000u, 0x3d300000u, 0x3d400000u, 0x3d500000u, 0x3d600000u, 0x3d700000u,
+    0x3d800000u, 0x3d900000u, 0x3da00000u, 0x3db00000u, 0x3dc00000u, 0x3dd00000u, 0x3de00000u, 0x3df00000u,
+    0x3e000000u, 0x3e100000u, 0x3e200000u, 0x3e300000u, 0x3e400000u, 0x3e500000u, 0x3e600000u, 0x3e700000u,
+    0x3e800000u, 0x3e900000u, 0x3ea00000u, 0x3eb00000u, 0x3ec00000u, 0x3ed00000u, 0x3ee00000u, 0x3ef00000u,
+    0x3f000000u, 0x3f100000u, 0x3f200000u, 0x3f300000u, 0x3f400000u, 0x3f500000u, 0x3f600000u, 0x3f700000u,
+    0x3f800000u, 0x3f900000u, 0x3fa00000u, 0x3fb00000u, 0x3fc00000u, 0x3fd00000u, 0x3fe00000u, 0x3ff00000u,
+    0x40000000u, 0x40100000u, 0x40200000u, 0x40300000u, 0x40400000u, 0x40500000u, 0x40600000u, 0x40700000u,
+    0x40800000u, 0x40900000u, 0x40a00000u, 0x40b00000u, 0x40c00000u, 0x40d00000u, 0x40e00000u, 0x40f00000u,
+    0x41000000u, 0x41100000u, 0x41200000u, 0x41300000u, 0x41400000u, 0x41500000u, 0x41600000u, 0x41700000u,
+    0x41800000u, 0x41900000u, 0x41a00000u, 0x41b00000u, 0x41c00000u, 0x41d00000u, 0x41e00000u, 0x41f00000u,
+    0x42000000u, 0x42100000u, 0x42200000u, 0x42300000u, 0x42400000u, 0x42500000u, 0x42600000u, 0x42700000u,
+    0x42800000u, 0x42900000u, 0x42a00000u, 0x42b00000u, 0x42c00000u, 0x42d00000u, 0x42e00000u, 0x42f00000u,
+    0x43000000u, 0x43100000u, 0x43200000u, 0x43300000u, 0x43400000u, 0x43500000u, 0x43600000u, 0x43700000u,
+    0x43800000u, 0x43900000u, 0x43a00000u, 0x43b00000u, 0x43c00000u, 0x43d00000u, 0x43e00000u, 0x7fc00000u,
+    0x80000000u, 0xbb000000u, 0xbb800000u, 0xbbc00000u, 0xbc000000u, 0xbc200000u, 0xbc400000u, 0xbc600000u,
+    0xbc800000u, 0xbc900000u, 0xbca00000u, 0xbcb00000u, 0xbcc00000u, 0xbcd00000u, 0xbce00000u, 0xbcf00000u,
+    0xbd000000u, 0xbd100000u, 0xbd200000u, 0xbd300000u, 0xbd400000u, 0xbd500000u, 0xbd600000u, 0xbd700000u,
+    0xbd800000u, 0xbd900000u, 0xbda00000u, 0xbdb00000u, 0xbdc00000u, 0xbdd00000u, 0xbde00000u, 0xbdf00000u,
+    0xbe000000u, 0xbe100000u, 0xbe200000u, 0xbe300000u, 0xbe400000u, 0xbe500000u, 0xbe600000u, 0xbe700000u,
+    0xbe800000u, 0xbe900000u, 0xbea00000u, 0xbeb00000u, 0xbec00000u, 0xbed00000u, 0xbee00000u, 0xbef00000u,
+    0xbf000000u, 0xbf100000u, 0xbf200000u, 0xbf300000u, 0xbf400000u, 0xbf500000u, 0xbf600000u, 0xbf700000u,
+    0xbf800000u, 0xbf900000u, 0xbfa00000u, 0xbfb00000u, 0xbfc00000u, 0xbfd00000u, 0xbfe00000u, 0xbff00000u,
+    0xc0000000u, 0xc0100000u, 0xc0200000u, 0xc0300000u, 0xc0400000u, 0xc0500000u, 0xc0600000u, 0xc0700000u,
+    0xc0800000u, 0xc0900000u, 0xc0a00000u, 0xc0b00000u, 0xc0c00000u, 0xc0d00000u, 0xc0e00000u, 0xc0f00000u,
+    0xc1000000u, 0xc1100000u, 0xc1200000u, 0xc1300000u, 0xc1400000u, 0xc1500000u, 0xc1600000u, 0xc1700000u,
+    0xc1800000u, 0xc1900000u, 0xc1a00000u, 0xc1b00000u, 0xc1c00000u, 0xc1d00000u, 0xc1e00000u, 0xc1f00000u,
+    0xc2000000u, 0xc2100000u, 0xc2200000u, 0xc2300000u, 0xc2400000u, 0xc2500000u, 0xc2600000u, 0xc2700000u,
+    0xc2800000u, 0xc2900000u, 0xc2a00000u, 0xc2b00000u, 0xc2c00000u, 0xc2d00000u, 0xc2e00000u, 0xc2f00000u,
+    0xc3000000u, 0xc3100000u, 0xc3200000u, 0xc3300000u, 0xc3400000u, 0xc3500000u, 0xc3600000u, 0xc3700000u,
+    0xc3800000u, 0xc3900000u, 0xc3a00000u, 0xc3b00000u, 0xc3c00000u, 0xc3d00000u, 0xc3e00000u, 0xffc00000u
+};
+
 struct GemmGatherFp4 {
     static QS_DEVICE QS_FORCEINLINE float e4m3_to_float(uint b) {
-        const uint s = (b & 0x80u) << 24;
-        const uint e = (b >> 3) & 0xfu;
-        const uint m = b & 0x7u;
-        if (e == 15u && m == 7u) return as_type<float>(s | 0x7fc00000u);
-        if (e == 0u) {
-            if (m == 0u) return as_type<float>(s);
-            const int lz = 2 - int(31u - metal::clz(m));
-            const uint ne = uint(121 - 3 - lz);
-            const uint nm = (m << uint(lz + 1)) & 0x7u;
-            return as_type<float>(s | (ne << 23) | (nm << 20));
-        }
-        return as_type<float>(s | ((e + 120u) << 23) | (m << 20));
+        return as_type<float>(k_gemm_gather_e4m3_bits[b & 255u]);
     }
 
     static QS_DEVICE QS_FORCEINLINE float e8m0_to_float(uint b) {
@@ -95,21 +119,20 @@ struct GemmGatherBaseNaxFrag {
             metal::remove_addrspace_t<decltype(b)>,
             CType
         >();
-        a[0] = A[0]; a[1] = A[1]; a[2] = A[2]; a[3] = A[3];
-        a[4] = A[4]; a[5] = A[5]; a[6] = A[6]; a[7] = A[7];
-        b[0] = Bn0[0]; b[1] = Bn0[1]; b[2] = Bn0[2]; b[3] = Bn0[3];
-        b[4] = Bn0[4]; b[5] = Bn0[5]; b[6] = Bn0[6]; b[7] = Bn0[7];
-        b[8] = Bn1[0]; b[9] = Bn1[1]; b[10] = Bn1[2]; b[11] = Bn1[3];
-        b[12] = Bn1[4]; b[13] = Bn1[5]; b[14] = Bn1[6]; b[15] = Bn1[7];
-        c[0] = Cn0[0]; c[1] = Cn0[1]; c[2] = Cn0[2]; c[3] = Cn0[3];
-        c[4] = Cn0[4]; c[5] = Cn0[5]; c[6] = Cn0[6]; c[7] = Cn0[7];
-        c[8] = Cn1[0]; c[9] = Cn1[1]; c[10] = Cn1[2]; c[11] = Cn1[3];
-        c[12] = Cn1[4]; c[13] = Cn1[5]; c[14] = Cn1[6]; c[15] = Cn1[7];
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 8; ++i) {
+            a[i] = A[i];
+            b[i] = Bn0[i];
+            b[8 + i] = Bn1[i];
+            c[i] = Cn0[i];
+            c[8 + i] = Cn1[i];
+        }
         op.run(a, b, c);
-        Cn0[0] = c[0]; Cn0[1] = c[1]; Cn0[2] = c[2]; Cn0[3] = c[3];
-        Cn0[4] = c[4]; Cn0[5] = c[5]; Cn0[6] = c[6]; Cn0[7] = c[7];
-        Cn1[0] = c[8]; Cn1[1] = c[9]; Cn1[2] = c[10]; Cn1[3] = c[11];
-        Cn1[4] = c[12]; Cn1[5] = c[13]; Cn1[6] = c[14]; Cn1[7] = c[15];
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 8; ++i) {
+            Cn0[i] = c[i];
+            Cn1[i] = c[8 + i];
+        }
     }
 
     template <typename T, typename U, int LD, int STRIDE>

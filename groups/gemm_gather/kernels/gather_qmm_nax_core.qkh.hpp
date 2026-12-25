@@ -143,7 +143,15 @@ struct GatherQmmTileLoader {
 
     QS_DEVICE QS_FORCEINLINE void fetch(const int kb) thread {
         const device uint32_t* ptr = src + size_t(kb) * size_t((BK * kBits) / 32);
-        FetchWordsRec<0>::run(raw, ptr);
+        if constexpr (kWords == 4 && kBits >= 4 && ((BK * kBits) % 128 == 0)) {
+            const uint4 w4 = *reinterpret_cast<const device uint4*>(ptr);
+            raw[0] = w4.x;
+            raw[1] = w4.y;
+            raw[2] = w4.z;
+            raw[3] = w4.w;
+        } else {
+            FetchWordsRec<0>::run(raw, ptr);
+        }
         FetchGroupsRec<0>::run(p, q, kb * BK + int(col));
     }
 
