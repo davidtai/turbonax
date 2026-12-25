@@ -359,31 +359,83 @@ fn applyUniquePatch(
 }
 
 const DroppedWriteReport = struct {
-    mut_written: usize = 0,
-    ref_written_mut_dropped: usize = 0,
+    provably_written: usize = 0,
+    provably_unwritten: usize = 0,
 };
 
-fn countDroppedWritesSlice(comptime T: type, ref_raw: []const T, mut_raw: []const T, elems: usize, s_ref: T, s_mut: T) DroppedWriteReport {
+fn countDualSentinelDroppedSlice(
+    comptime T: type,
+    run1: []const T,
+    run2: []const T,
+    elems: usize,
+    s_pri: T,
+    s_alt: T,
+) !DroppedWriteReport {
+    for (run2[elems..]) |v| {
+        if (v != s_alt) return error.GuardTailCorrupted;
+    }
     var rep: DroppedWriteReport = .{};
     for (0..elems) |i| {
-        const rw = (ref_raw[i] != s_ref);
-        const mw = (mut_raw[i] != s_mut);
-        if (mw) rep.mut_written += 1;
-        if (rw and !mw) rep.ref_written_mut_dropped += 1;
+        if (run1[i] == s_pri and run2[i] == s_alt) {
+            rep.provably_unwritten += 1;
+        } else {
+            rep.provably_written += 1;
+        }
     }
     return rep;
 }
 
-fn countDroppedWrites(ref: harness.GuardedTensor, mut: harness.GuardedTensor) !DroppedWriteReport {
-    try harness.assertGuardTailUntouched(ref);
-    try harness.assertGuardTailUntouched(mut);
-    return switch (ref.dtype) {
-        .bfloat16, .float16 => countDroppedWritesSlice(u16, ref.raw.hostSlice(u16).?, mut.raw.hostSlice(u16).?, ref.elems, harness.SENTINEL_BF16_V1, harness.SENTINEL_BF16_V2),
-        .uint32 => countDroppedWritesSlice(u32, ref.raw.hostSlice(u32).?, mut.raw.hostSlice(u32).?, ref.elems, harness.SENTINEL_U32_V1, harness.SENTINEL_U32_V2),
-        .int32 => countDroppedWritesSlice(i32, ref.raw.hostSlice(i32).?, mut.raw.hostSlice(i32).?, ref.elems, harness.SENTINEL_I32_V1, harness.SENTINEL_I32_V2),
-        .float32 => countDroppedWritesSlice(u32, ref.raw.hostSlice(u32).?, mut.raw.hostSlice(u32).?, ref.elems, harness.SENTINEL_F32_BITS_V1, harness.SENTINEL_F32_BITS_V2),
-        .int8 => countDroppedWritesSlice(i8, ref.raw.hostSlice(i8).?, mut.raw.hostSlice(i8).?, ref.elems, harness.SENTINEL_I8_V1, harness.SENTINEL_I8_V2),
-        .uint8 => countDroppedWritesSlice(u8, ref.raw.hostSlice(u8).?, mut.raw.hostSlice(u8).?, ref.elems, harness.SENTINEL_U8_V1, harness.SENTINEL_U8_V2),
+fn countDualSentinelDropped(run1_bytes: []align(4) const u8, run2_gt: harness.GuardedTensor) !DroppedWriteReport {
+    const elems = run2_gt.elems;
+    return switch (run2_gt.dtype) {
+        .bfloat16, .float16 => try countDualSentinelDroppedSlice(
+            u16,
+            std.mem.bytesAsSlice(u16, run1_bytes)[0..elems],
+            run2_gt.raw.hostSlice(u16).?,
+            elems,
+            harness.SENTINEL_BF16_V2,
+            harness.SENTINEL_BF16_V2_ALT,
+        ),
+        .uint32 => try countDualSentinelDroppedSlice(
+            u32,
+            std.mem.bytesAsSlice(u32, run1_bytes)[0..elems],
+            run2_gt.raw.hostSlice(u32).?,
+            elems,
+            harness.SENTINEL_U32_V2,
+            harness.SENTINEL_U32_V2_ALT,
+        ),
+        .int32 => try countDualSentinelDroppedSlice(
+            i32,
+            std.mem.bytesAsSlice(i32, run1_bytes)[0..elems],
+            run2_gt.raw.hostSlice(i32).?,
+            elems,
+            harness.SENTINEL_I32_V2,
+            harness.SENTINEL_I32_V2_ALT,
+        ),
+        .float32 => try countDualSentinelDroppedSlice(
+            u32,
+            std.mem.bytesAsSlice(u32, run1_bytes)[0..elems],
+            run2_gt.raw.hostSlice(u32).?,
+            elems,
+            harness.SENTINEL_F32_BITS_V2,
+            harness.SENTINEL_F32_BITS_V2_ALT,
+        ),
+        .int8 => try countDualSentinelDroppedSlice(
+            i8,
+            std.mem.bytesAsSlice(i8, run1_bytes)[0..elems],
+            run2_gt.raw.hostSlice(i8).?,
+            elems,
+            harness.SENTINEL_I8_V2,
+            harness.SENTINEL_I8_V2_ALT,
+        ),
+        .uint8 => try countDualSentinelDroppedSlice(
+            u8,
+            std.mem.bytesAsSlice(u8, run1_bytes)[0..elems],
+            run2_gt.raw.hostSlice(u8).?,
+            elems,
+            harness.SENTINEL_U8_V2,
+            harness.SENTINEL_U8_V2_ALT,
+        ),
         else => error.UnsupportedDType,
     };
 }
@@ -407,14 +459,27 @@ fn assertDroppedWriteCaught(
     const patched = try applyUniquePatch(allocator, msl_source, name, needle, replacement);
     defer allocator.free(patched);
     const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, fn_name_z, math_mode);
-    try mut.resetSentinel();
+
+    // Run 1 with primary sentinel: confirm parity comparator catches unwritten cells RED.
+    try mut.resetSentinelWith(.primary);
     try dispatch_fn(ctx, mut_pso, user_ctx);
-    const rep = try countDroppedWrites(ref, mut);
-    const diffs = try harness.assertGuardedEqualAndUntouched(ref, mut, name);
-    if (rep.mut_written == 0 or rep.ref_written_mut_dropped < min_dropped or diffs < min_dropped) {
+    const diffs_pri = try harness.assertGuardedEqualAndUntouched(ref, mut, name);
+    const byte_len = mut.elems * mut.dtype.byteSize();
+    const run1_copy = try allocator.alignedAlloc(u8, .@"4", byte_len);
+    defer allocator.free(run1_copy);
+    const raw_bytes: [*]const u8 = @ptrCast(mut.raw.hostPtr().?);
+    @memcpy(run1_copy, raw_bytes[0..byte_len]);
+
+    // Run 2 with alt sentinel: cells matching (S_PRI, S_ALT) across both runs are provably unwritten
+    // with zero sentinel-collision ambiguity on int8/bf16/f16/f32/i32.
+    try mut.resetSentinelWith(.alt);
+    try dispatch_fn(ctx, mut_pso, user_ctx);
+    const rep = try countDualSentinelDropped(run1_copy, mut);
+
+    if (rep.provably_written == 0 or rep.provably_unwritten < min_dropped or diffs_pri == 0) {
         std.debug.print(
-            "[DROPPED-WRITE-MUTANT {s}] FAIL: mut_written={d} dropped={d} diffs={d} (need >= {d})\n",
-            .{ name, rep.mut_written, rep.ref_written_mut_dropped, diffs, min_dropped },
+            "[DROPPED-WRITE-MUTANT {s}] FAIL: written={d} unwritten={d} (need >= {d}) diffs_pri={d}\n",
+            .{ name, rep.provably_written, rep.provably_unwritten, min_dropped, diffs_pri },
         );
         return error.MutantSurvived;
     }
@@ -3702,12 +3767,8 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const s_len: u32 = 4;
         const nb: u32 = 4096;
         const ng: u32 = 4;
-        // Fill scores with bit-patterns in 1..nb-1 (strictly ordered positive subnormals AND valid in-bounds indices < nb!)
         const scores = try arena.allocTensor(&.{ 1, s_len, nb }, .float32);
-        const sc_sl = scores.hostSlice(u32).?;
-        for (sc_sl, 0..) |*x, i| {
-            x.* = @intCast(((i * 37 + 11) % (nb - 1)) + 1);
-        }
+        fillF32(scores, rnd, -10.0, 10.0);
         const loc_ref = try harness.allocGuardedTensor(&arena, &.{ 1, s_len, ng * 512 }, .int32, false);
         const loc_m = try harness.allocGuardedTensor(&arena, &.{ 1, s_len, ng * 512 }, .int32, true);
         const mrg_ref = try harness.allocGuardedTensor(&arena, &.{ 1, s_len, 512 }, .int32, false);
@@ -3731,10 +3792,10 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             enc.end();
             _ = try cb.commitAndWait();
         }
-        // Core 10: Local (swap scores <-> ids slots safely with equal-size alt buffer, drop last row)
+        // Core 10: Local (swap scores slot with negated scores buffer of same backing size, drop last row)
         const loc_root = qsa.legacy_qsa_graphs.graph_qsa_select_split_local_f32_t512_k512_d8.single;
-        const alt_scores = try allocPaddedTensor(&arena, &.{ 1, s_len, ng * 512 }, .int32, @as(usize, s_len) * nb * 4);
-        for (alt_scores.hostSlice(i32).?, 0..) |*v, i| v.* = @intCast((i * 13) % 1000);
+        const alt_scores = try arena.allocTensor(&.{ 1, s_len, nb }, .float32);
+        for (alt_scores.hostSlice(f32).?, scores.hostSlice(f32).?) |*dst, src| dst.* = -src;
         const Ctx10 = struct { sc: qs.Tensor, alt: qs.Tensor, ids: qs.Tensor, swap: bool };
         const disp10 = struct {
             fn f(c: *qs.Context, pso: qs.Pipeline, x: Ctx10) !void {
@@ -3770,8 +3831,8 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             fusion_gen.qsa_select_split_local_f32_t512_k512_d8_metal_fn,
             fusion_gen.qsa_select_split_local_f32_t512_k512_d8_metal_msl,
             .mlx_safe,
-            "if (row >= p.qs__op_seq_len) return;",
-            "if (row + 1u >= p.qs__op_seq_len) return;",
+            "constexpr int SENTINEL = 2147483647;\n\n        const uint row = QS_BLOCK_IDX_Y();\n        if (row >= p.qs__op_seq_len) return;",
+            "constexpr int SENTINEL = 2147483647;\n\n        const uint row = QS_BLOCK_IDX_Y();\n        if (row + 1u >= p.qs__op_seq_len) return;",
             loc_ref,
             loc_m,
             ng * 512,
@@ -3779,11 +3840,11 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             disp10,
         );
 
-        // Core 11: Merge (swap scores <-> local_ids safely because scores holds valid in-bounds indices 1..nb-1, drop last row)
+        // Core 11: Merge (swap local_ids <-> ids slots safely with SENTINEL-filled buffer + wrong scores slot, drop last row)
         const mrg_root = qsa.legacy_qsa_graphs.graph_qsa_select_split_merge_f32_t1024_k512_d8.single;
-        const loc_pad = try allocPaddedTensor(&arena, &.{ 1, s_len, ng * 512 }, .int32, @as(usize, s_len) * nb * 4);
-        @memcpy(loc_pad.hostSlice(i32).?, loc_ref.view.hostSlice(i32).?);
-        const Ctx11 = struct { sc: qs.Tensor, loc: qs.Tensor, ids: qs.Tensor, swap: bool };
+        const ids_as_loc = try arena.allocTensor(&.{ 1, s_len, ng * 512 }, .int32);
+        @memset(ids_as_loc.hostSlice(i32).?, std.math.maxInt(i32));
+        const Ctx11 = struct { sc: qs.Tensor, loc: qs.Tensor, ids_as_loc: qs.Tensor, ids: qs.Tensor, swap: bool };
         const disp11 = struct {
             fn f(c: *qs.Context, pso: qs.Pipeline, x: Ctx11) !void {
                 const facts = qs.op_contract.Facts(qsa.legacy_qsa.SelectSplitMergeArg).init(.{
@@ -3795,8 +3856,8 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
                 var cb = try c.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
                 try enc.bindPipeline(ticket, pso);
-                try enc.setTensorReadOnly(if (x.swap) x.loc else x.sc, comptime hc.common.bufSlot(mrg_root, "scores"));
-                try enc.setTensorReadOnly(if (x.swap) x.sc else x.loc, comptime hc.common.bufSlot(mrg_root, "local_ids"));
+                try enc.setTensorReadOnly(x.sc, comptime hc.common.bufSlot(mrg_root, "scores"));
+                try enc.setTensorReadOnly(if (x.swap) x.ids_as_loc else x.loc, comptime hc.common.bufSlot(mrg_root, "local_ids"));
                 try enc.setTensor(x.ids, comptime hc.common.bufSlot(mrg_root, "ids"));
                 const prm: qsa.legacy_qsa_graphs.SelectSplitParams = .{ .seq_len = s_len, .nb = nb, .offset = 0, .ratio = 1, .n_groups = 1, .nc = ng * 512 };
                 try enc.setValue(qsa.legacy_qsa_graphs.SelectSplitParams, &prm, comptime hc.common.paramsSlot(mrg_root));
@@ -3810,7 +3871,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             .msl_source = fusion_gen.qsa_select_split_merge_f32_t1024_k512_d8_metal_msl,
             .math_mode = .mlx_safe,
         });
-        try disp11(&ctx, pso11, .{ .sc = scores, .loc = loc_pad, .ids = mrg_m.view, .swap = true });
+        try disp11(&ctx, pso11, .{ .sc = scores, .loc = loc_ref.view, .ids_as_loc = ids_as_loc, .ids = mrg_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(mrg_ref, mrg_m, "c11.swap")) > 0);
         try assertDroppedWriteCaught(
             Ctx11,
@@ -3820,12 +3881,12 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             fusion_gen.qsa_select_split_merge_f32_t1024_k512_d8_metal_fn,
             fusion_gen.qsa_select_split_merge_f32_t1024_k512_d8_metal_msl,
             .mlx_safe,
-            "if (row >= p.qs__op_seq_len) return;",
-            "if (row + 1u >= p.qs__op_seq_len) return;",
+            "constexpr int SENTINEL = 2147483647;\n\n        const uint row = QS_BLOCK_IDX_Y();\n        if (row >= p.qs__op_seq_len) return;",
+            "constexpr int SENTINEL = 2147483647;\n\n        const uint row = QS_BLOCK_IDX_Y();\n        if (row + 1u >= p.qs__op_seq_len) return;",
             mrg_ref,
             mrg_m,
             512,
-            .{ .sc = scores, .loc = loc_pad, .ids = mrg_m.view, .swap = false },
+            .{ .sc = scores, .loc = loc_ref.view, .ids_as_loc = ids_as_loc, .ids = mrg_m.view, .swap = false },
             disp11,
         );
     }
