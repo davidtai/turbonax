@@ -452,8 +452,10 @@ pub fn build(b: *std.Build) void {
     run_air_check.setName("turbonax-air-check");
     run_air_check.addDirectoryArg(gen_out_dir);
     _ = run_air_check.addOutputFileArg("turbonax_air_check.ok");
-    v2_step.dependOn(&run_air_check.step);
-    step.dependOn(&run_air_check.step);
+    if (host_target.result.os.tag == .macos) {
+        v2_step.dependOn(&run_air_check.step);
+        step.dependOn(&run_air_check.step);
+    }
 
     // Verbatim v1 Metal source (exposes `src/w8a8/hint8_gemv.metal` directly with zero copy & zero edits to `src/`).
     const sign_lut_mod = b.createModule(.{
