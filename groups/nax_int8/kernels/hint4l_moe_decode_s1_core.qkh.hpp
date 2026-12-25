@@ -94,7 +94,7 @@ struct Hint4lDecodeS1SharedHook {
         d1 += metal::dot(float4(as_type<char4>(wq1.z)), x2) + metal::dot(float4(as_type<char4>(wq1.w)), x3);
     }
 
-    template <typename Bindings>
+    template <bool kGemvExactShared, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE bool maybe_run_shared(
         QS_CONST_REF(Bindings) b,
         uint pair,
@@ -110,6 +110,46 @@ struct Hint4lDecodeS1SharedHook {
         if (pair < total_pairs) return false;
         const uint tok = pair - total_pairs;
         if (tok >= m_tok) return true;
+        if constexpr (kGemvExactShared) {
+            // Exact 16-lane-per-row NaxInt8GemvCore reduction order (blk=0..nb-1, xor(1,2,4,8))
+            // so M=1..3 inline shared S1 is 0-ULP bit-exact with M=4..8 encodeGemv shared S1.
+            const uint half_sg_s = lane >> 4;
+            const uint lk = lane & 15u;
+            const int n_my = n0 + int(half_sg_s);
+            if (n_my < n && (half_sg_s == 0u || has_n1)) {
+                const device int8_t* w_srow = b.qs__op_w_sgu + size_t(n_my) * size_t(k);
+                const device bfloat* sx_row = reinterpret_cast<const device bfloat*>(b.qs__op_x_rot) + size_t(tok) * size_t(k);
+                float s_acc = 0.0f;
+                for (int blk = 0; blk < nb; ++blk) {
+                    const uint k0_s = uint(blk) * 256u + lk * 16u;
+                    const uint4 wq = *reinterpret_cast<const device uint4*>(w_srow + k0_s);
+                    const float ws_s = b.qs__op_ws_sgu[size_t(blk) * size_t(n) + size_t(n_my)];
+                    const device uint4* xu = reinterpret_cast<const device uint4*>(sx_row + k0_s);
+                    const uint4 u0 = xu[0];
+                    const uint4 u1 = xu[1];
+                    const float4 x0 = float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
+                    const float4 x1 = float4(as_type<metal::vec<bfloat, 4>>(u0.zw));
+                    const float4 x2 = float4(as_type<metal::vec<bfloat, 4>>(u1.xy));
+                    const float4 x3 = float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
+                    const float4 w0 = float4(as_type<char4>(wq.x));
+                    const float4 w1 = float4(as_type<char4>(wq.y));
+                    const float4 w2 = float4(as_type<char4>(wq.z));
+                    const float4 w3 = float4(as_type<char4>(wq.w));
+                    const float d = metal::dot(x0, w0) + metal::dot(x1, w1) +
+                                    metal::dot(x2, w2) + metal::dot(x3, w3);
+                    s_acc = metal::fma(d, ws_s, s_acc);
+                }
+#pragma clang loop unroll(full)
+                for (ushort off = 1u; off < 16u; off <<= 1u) {
+                    s_acc += metal::simd_shuffle_xor(s_acc, off);
+                }
+                if (lk == 0u) {
+                    device bfloat* y = reinterpret_cast<device bfloat*>(b.qs__op_y);
+                    y[(size_t(total_pairs) + size_t(tok)) * size_t(n) + size_t(n_my)] = bfloat(s_acc);
+                }
+            }
+            return true;
+        }
         const uint half_sg_s = lane >> 4;
         const uint sub_s = lane & 15u;
         const device int8_t* w_srow0 = b.qs__op_w_sgu + size_t(n0) * size_t(k);
@@ -146,30 +186,31 @@ struct Hint4lDecodeS1SharedHook {
 #endif
 };
 
-/// Compile-time M-batch policy hooks (`L79` M=1, `L95` M=2, `L35` M=3, plus M=4..8 decode parity) -> 0 scalar params, 0 setBytes.
+/// Compile-time M-batch policy hooks (`L79` M=1, `L95` M=2, `L35` M=3) -> 0 scalar params, 0 setBytes.
 struct Stage1DecodeSharedM1Hook {
     QS_STATIC_CONSTEXPR int kMTok = 1;
+    QS_STATIC_CONSTEXPR bool kGemvExactShared = false;
 };
 struct Stage1DecodeSharedM2Hook {
     QS_STATIC_CONSTEXPR int kMTok = 2;
+    QS_STATIC_CONSTEXPR bool kGemvExactShared = false;
 };
 struct Stage1DecodeSharedM3Hook {
     QS_STATIC_CONSTEXPR int kMTok = 3;
+    QS_STATIC_CONSTEXPR bool kGemvExactShared = false;
 };
-struct Stage1DecodeSharedM4Hook {
-    QS_STATIC_CONSTEXPR int kMTok = 4;
+/// Parity-exact M=1..3 hooks whose inline shared S1 matches `NaxInt8GemvCore` 0-ULP (for M=4..8 grouped parity).
+struct Stage1DecodeSharedExactM1Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 1;
+    QS_STATIC_CONSTEXPR bool kGemvExactShared = true;
 };
-struct Stage1DecodeSharedM5Hook {
-    QS_STATIC_CONSTEXPR int kMTok = 5;
+struct Stage1DecodeSharedExactM2Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 2;
+    QS_STATIC_CONSTEXPR bool kGemvExactShared = true;
 };
-struct Stage1DecodeSharedM6Hook {
-    QS_STATIC_CONSTEXPR int kMTok = 6;
-};
-struct Stage1DecodeSharedM7Hook {
-    QS_STATIC_CONSTEXPR int kMTok = 7;
-};
-struct Stage1DecodeSharedM8Hook {
-    QS_STATIC_CONSTEXPR int kMTok = 8;
+struct Stage1DecodeSharedExactM3Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 3;
+    QS_STATIC_CONSTEXPR bool kGemvExactShared = true;
 };
 
 /// Input loader for decode HINT4L-G16 Stage-1 + shared expert (`L79`, `L95`, `L35`).
@@ -280,7 +321,7 @@ struct Hint4lMoeDecodeS1SharedFastCore {
         constexpr int M_TOK = SharedHook::kMTok;
         constexpr int NB = K / 256;
         constexpr int NB4 = NB & ~3;
-        static_assert(M_TOK >= 1 && M_TOK <= 8, "Served HINT4L S1 decode fast core expects M_TOK in 1..8");
+        static_assert(M_TOK >= 1 && M_TOK <= 3, "Served HINT4L S1 decode fast core expects M_TOK in 1..3");
 
         // Under TG=(32, SGS, 1): thread_position_in_grid.y == tgid.y * SGS + sgi, .z == tgid.z.
         const uint lane = qs_lane;
@@ -294,7 +335,7 @@ struct Hint4lMoeDecodeS1SharedFastCore {
         constexpr uint m_tok = uint(M_TOK);
         constexpr uint total_pairs = m_tok * uint(K_TOP);
 
-        if (::qs_hooks::Hint4lDecodeS1SharedHook::maybe_run_shared(b, pair, total_pairs, m_tok, lane, n0, has_n1, K, N, NB)) {
+        if (::qs_hooks::Hint4lDecodeS1SharedHook::template maybe_run_shared<SharedHook::kGemvExactShared>(b, pair, total_pairs, m_tok, lane, n0, has_n1, K, N, NB)) {
             return;
         }
 

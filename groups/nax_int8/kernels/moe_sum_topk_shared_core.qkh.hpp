@@ -39,6 +39,7 @@ namespace qs_hooks {
 struct ContigTopk8Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_f32_pairs = false;
     QS_STATIC_CONSTEXPR size_t kOut = (size_t)TNX_SUPPORTED_K_OUT;
 
     template <typename CtxT>
@@ -109,6 +110,7 @@ struct ContigTopk8Bf16Loader {
 struct InvPairTopk8Bf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_f32_pairs = false;
     QS_STATIC_CONSTEXPR size_t kOut = (size_t)TNX_SUPPORTED_K_OUT;
 
     template <typename CtxT>
@@ -187,6 +189,78 @@ struct InvPairTopk8Bf16Loader {
         raw5 = load_row(rs.r5);
         raw6 = load_row(rs.r6);
         raw7 = load_row(rs.r7);
+    }
+#endif
+};
+
+/// FP32 contiguous top-k=8 pair loader (`nax_int8_moe_sum_topk_shared_v4_f32`):
+/// sums exact FP32 per-expert outputs from `Hint4lGroupedS2F32Store` in `k = 0..7` order
+/// (matching `Hint4lMoeDecodeS2ExactCore` 0-ULP).
+struct ContigTopk8F32Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_f32_pairs = true;
+    QS_STATIC_CONSTEXPR size_t kOut = (size_t)TNX_SUPPORTED_K_OUT;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        const size_t base = (size_t)ctx.row_idx * 8u * kOut + (size_t)ctx.col_idx;
+        float acc = 0.0f;
+        for (size_t k = 0u; k < 8u; ++k) {
+            acc += ctx.qs__op_y_pairs[base + k * kOut];
+        }
+        return acc;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    struct RowState {};
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE RowState preload_indices(
+        QS_CONST_REF(Bindings) b,
+        qs_u32 tok,
+        qs_u32 lane
+    ) {
+        (void)b; (void)tok; (void)lane;
+        return RowState{};
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void load_and_sum_topk8_f32(
+        QS_CONST_REF(Bindings) b,
+        qs_u32 tok,
+        size_t col8,
+        size_t k_out,
+        thread float4& acc0,
+        thread float4& acc1
+    ) {
+        const device float* y_pairs = reinterpret_cast<const device float*>(b.qs__op_y_pairs);
+        const bool yp_aligned = (reinterpret_cast<ulong>(y_pairs) & 15ul) == 0ul;
+        const size_t tok_pair_base = (size_t)tok * 8u * k_out + col8;
+
+        auto load_pair = [&](size_t k, thread float4& v0, thread float4& v1) __attribute__((always_inline)) {
+            const device float* yp_ptr = y_pairs + tok_pair_base + k * k_out;
+            if (yp_aligned) {
+                v0 = *reinterpret_cast<const device float4*>(yp_ptr);
+                v1 = *reinterpret_cast<const device float4*>(yp_ptr + 4u);
+            } else {
+                v0 = float4(yp_ptr[0], yp_ptr[1], yp_ptr[2], yp_ptr[3]);
+                v1 = float4(yp_ptr[4], yp_ptr[5], yp_ptr[6], yp_ptr[7]);
+            }
+        };
+
+        acc0 = float4(0.0f);
+        acc1 = float4(0.0f);
+#pragma clang loop unroll(full)
+        for (size_t k = 0u; k < 8u; ++k) {
+            float4 v0, v1;
+            load_pair(k, v0, v1);
+            {
+#pragma clang fp reassociate(off)
+                acc0 += v0;
+                acc1 += v1;
+            }
+        }
     }
 #endif
 };
@@ -407,33 +481,39 @@ struct MoeSumTopkCore {
         const size_t col8 = (size_t)tid_x * 8u;
         if (col8 >= k_out) return;
 
-        uint4 raw0, raw1, raw2, raw3, raw4, raw5, raw6, raw7;
-        InLoader::load_topk8(b, tok, col8, k_out, row_st, raw0, raw1, raw2, raw3, raw4, raw5, raw6, raw7);
-
-        // Overlap shared-expert 16B load with the 8 Y_PAIRS loads (exact v1 schedule).
-        const typename PreTraits::State pre_st = PreTraits::preload_shared(b, tok, col8, k_out, sg);
-
-        // Exact k = 0..7 accumulation order (0-ULP bit-exact with FUSED_MOE_MODE == 43).
         float4 acc0 = float4(0.0f);
         float4 acc1 = float4(0.0f);
-        {
-            #pragma clang fp reassociate(off)
-            acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw0.xy));
-            acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw0.zw));
-            acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw1.xy));
-            acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw1.zw));
-            acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw2.xy));
-            acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw2.zw));
-            acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw3.xy));
-            acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw3.zw));
-            acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw4.xy));
-            acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw4.zw));
-            acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw5.xy));
-            acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw5.zw));
-            acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw6.xy));
-            acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw6.zw));
-            acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw7.xy));
-            acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw7.zw));
+        typename PreTraits::State pre_st;
+        if constexpr (InLoader::is_f32_pairs) {
+            pre_st = PreTraits::preload_shared(b, tok, col8, k_out, sg);
+            InLoader::load_and_sum_topk8_f32(b, tok, col8, k_out, acc0, acc1);
+        } else {
+            uint4 raw0, raw1, raw2, raw3, raw4, raw5, raw6, raw7;
+            InLoader::load_topk8(b, tok, col8, k_out, row_st, raw0, raw1, raw2, raw3, raw4, raw5, raw6, raw7);
+
+            // Overlap shared-expert 16B load with the 8 Y_PAIRS loads (exact v1 schedule).
+            pre_st = PreTraits::preload_shared(b, tok, col8, k_out, sg);
+
+            // Exact k = 0..7 accumulation order (0-ULP bit-exact with FUSED_MOE_MODE == 43).
+            {
+                #pragma clang fp reassociate(off)
+                acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw0.xy));
+                acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw0.zw));
+                acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw1.xy));
+                acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw1.zw));
+                acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw2.xy));
+                acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw2.zw));
+                acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw3.xy));
+                acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw3.zw));
+                acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw4.xy));
+                acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw4.zw));
+                acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw5.xy));
+                acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw5.zw));
+                acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw6.xy));
+                acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw6.zw));
+                acc0 += float4(as_type<metal::vec<bfloat, 4>>(raw7.xy));
+                acc1 += float4(as_type<metal::vec<bfloat, 4>>(raw7.zw));
+            }
         }
 
         float4 out0, out1;

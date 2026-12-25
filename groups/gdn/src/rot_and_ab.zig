@@ -82,16 +82,17 @@ pub const ROT_AND_AB_CONTRACT: op_contract.OpContract(RotAndAbArg, common.Route,
         .b_out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
     .kernels = .init(.{
-        .metal = &.{fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_fn},
+        .metal = &.{
+            fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_fn,
+            fusion_gen.gdn_rot_and_ab_parity_2048_32_bf16_metal_fn,
+        },
     }),
     .dims = validateRotAndAbDims,
 };
 
-/// Encodes `gdn_rot_and_ab_2048_32_bf16` on a caller-owned `qs.Encoder`.
-/// Caller MUST issue `enc.memoryBarrierBuffers()` before this call whenever `x` or `w_ab` was
-/// produced earlier in the same compute encoder, and again before any downstream kernel reads
-/// `x_rot`, `a_out`, or `b_out`.
-pub fn encodeRotAndAb(
+fn encodeRotAndAbImpl(
+    comptime root: @TypeOf(graphs.graph_gdn_rot_and_ab_2048_32_bf16.single),
+    bundle: qs.KernelBundle,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -106,11 +107,6 @@ pub fn encodeRotAndAb(
         .b_out = spec.b_out.facts(),
     });
     const v = try op_contract.validate(&ROT_AND_AB_CONTRACT, .metal, &facts, {});
-    const bundle: qs.KernelBundle = .{
-        .fn_name_z = fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_fn,
-        .msl_source = fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_msl,
-        .math_mode = fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_math_mode,
-    };
     const pso = try cache.getOrCompileBundle(dev, bundle);
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
@@ -120,7 +116,6 @@ pub fn encodeRotAndAb(
     if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
     if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
 
-    const root = graphs.graph_gdn_rot_and_ab_2048_32_bf16.single;
     const p: graphs.RotAndAbParams = .{ .m_rows = v.dims.m_rows };
     const grid: [3]u32 = .{ 1 + (2 * SUPPORTED_HV) / 16, v.dims.m_rows, 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
@@ -134,6 +129,52 @@ pub fn encodeRotAndAb(
     try enc.setValue(graphs.RotAndAbParams, &p, comptime common.paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
+}
+
+/// Encodes `gdn_rot_and_ab_2048_32_bf16` on a caller-owned `qs.Encoder`.
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before this call whenever `x` or `w_ab` was
+/// produced earlier in the same compute encoder, and again before any downstream kernel reads
+/// `x_rot`, `a_out`, or `b_out`.
+pub fn encodeRotAndAb(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: RotAndAbSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeRotAndAbImpl(
+        graphs.graph_gdn_rot_and_ab_2048_32_bf16.single,
+        .{
+            .fn_name_z = fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_fn,
+            .msl_source = fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_msl,
+            .math_mode = fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_math_mode,
+        },
+        dev,
+        cache,
+        enc,
+        spec,
+    );
+}
+
+/// Encodes `gdn_rot_and_ab_parity_2048_32_bf16` (128-chunk balanced binary-tree A/B reduction
+/// matching `GdnVerify1DispCore` 0-ULP across `TL=2..8` with full `N_K_SG` parallelism).
+pub fn encodeRotAndAbParity(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: RotAndAbSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeRotAndAbImpl(
+        graphs.graph_gdn_rot_and_ab_parity_2048_32_bf16.single,
+        .{
+            .fn_name_z = fusion_gen.gdn_rot_and_ab_parity_2048_32_bf16_metal_fn,
+            .msl_source = fusion_gen.gdn_rot_and_ab_parity_2048_32_bf16_metal_msl,
+            .math_mode = fusion_gen.gdn_rot_and_ab_parity_2048_32_bf16_metal_math_mode,
+        },
+        dev,
+        cache,
+        enc,
+        spec,
+    );
 }
 
 test "gdn/rot_and_ab: comptime ABI slots and fail-closed contract" {

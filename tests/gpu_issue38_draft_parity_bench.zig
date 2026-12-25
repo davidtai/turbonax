@@ -42,6 +42,42 @@ pub fn main() !void {
     const ITERS: usize = 30;
     const REPS_IN_CB: usize = 8;
 
+    // ── 0. GDN RotAndAb M=1 (encodeRotAndAb vs encodeRotAndAbParity) ────────
+    {
+        var arena = try ctx.createArena(16 * 1024 * 1024);
+        defer arena.deinit();
+        const x1 = try arena.allocTensor(&.{ 1, 2048 }, .bfloat16);
+        const w_ab = try arena.allocTensor(&.{ 2048, 64 }, .bfloat16);
+        const x_rot = try arena.allocTensor(&.{ 1, 2048 }, .bfloat16);
+        const a_out = try arena.allocTensor(&.{ 1, 1, 32 }, .bfloat16);
+        const b_out = try arena.allocTensor(&.{ 1, 1, 32 }, .bfloat16);
+        fillBf16(x1.hostSlice(u16).?, 0x051, 0.3);
+        fillBf16(w_ab.hostSlice(u16).?, 0x052, 0.08);
+        var samples: [ITERS]f64 = undefined;
+        for (0..WARMUP + ITERS) |it| {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            for (0..REPS_IN_CB) |_| {
+                if (comptime @hasDecl(gdn, "encodeRotAndAbParity")) {
+                    _ = try gdn.encodeRotAndAbParity(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x = x1, .w_ab = w_ab, .x_rot = x_rot, .a_out = a_out, .b_out = b_out,
+                    });
+                } else {
+                    _ = try gdn.encodeRotAndAb(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x = x1, .w_ab = w_ab, .x_rot = x_rot, .a_out = a_out, .b_out = b_out,
+                    });
+                }
+                enc.memoryBarrierBuffers();
+            }
+            enc.end();
+            const timing = try cb.commitAndWait();
+            if (it >= WARMUP) samples[it - WARMUP] = (timing.elapsedMs() * 1000.0) / @as(f64, @floatFromInt(REPS_IN_CB));
+        }
+        const med = medianUs(&samples);
+        std.debug.print("BENCH gdn_rot_ab m=1 us={d:.2} ms_30L={d:.3}\n", .{ med, med * 30.0 / 1000.0 });
+    }
+
     // ── 1. GDN Verify 1-Disp (linear TL=2,3,4,6,8 + tree TL=8) ──────────────
     {
         var arena = try ctx.createArena(64 * 1024 * 1024);
@@ -201,7 +237,7 @@ pub fn main() !void {
         }
     }
 
-    // ── 3. HINT4L MoE M=4..8: New Decode S1+SwiGLU+S2 vs Old Grouped Route ──
+    // ── 3. HINT4L MoE M=1..3 (DecodeS1/S2 Exact vs Legacy) & M=4..8 (GroupedS2 F32 vs BF16) ──
     {
         var arena = try ctx.createArena(640 * 1024 * 1024);
         defer arena.deinit();
@@ -237,7 +273,8 @@ pub fn main() !void {
         const sorted_pair = try arena.allocTensor(&.{ 8 * topk }, .uint32);
         const y1_grp = try arena.allocTensor(&.{ 8 * topk, @intCast(s1_n) }, .bfloat16);
         const act_grp = try arena.allocTensor(&.{ 8 * topk, @intCast(s2_inter) }, .bfloat16);
-        const y2_grp = try arena.allocTensor(&.{ 8 * topk, @intCast(s2_kout) }, .bfloat16);
+        const y2_grp_bf16 = try arena.allocTensor(&.{ 8 * topk, @intCast(s2_kout) }, .bfloat16);
+        const y2_grp_f32 = try arena.allocTensor(&.{ 8 * topk, @intCast(s2_kout) }, .float32);
         const sh_y1 = try arena.allocTensor(&.{ 8, @intCast(s1_n) }, .bfloat16);
         const sh_act = try arena.allocTensor(&.{ 8, @intCast(s2_inter) }, .bfloat16);
         const sh_dn = try arena.allocTensor(&.{ 8, @intCast(s2_kout) }, .bfloat16);
@@ -247,69 +284,33 @@ pub fn main() !void {
         fillBf16(gate.hostSlice(u16).?, 0x303, 0.5);
         for (inds.hostSlice(u32).?, 0..) |*dst, idx| dst.* = @intCast((idx * 17 + 3) % e_cnt);
 
-        for ([_]u32{ 4, 5, 6, 7, 8 }) |m| {
+        // M=1..3 decode MoE (base vs exact)
+        for ([_]u32{ 1, 2, 3 }) |m| {
             const xv = try qs.Tensor.initContiguous(x_rot.mtlBuf(), x_rot.byteOffset(), x_rot.hostPtr(), &.{ @intCast(m), @intCast(s1_k) }, .bfloat16);
             const iv = try qs.Tensor.initContiguous(inds.mtlBuf(), inds.byteOffset(), inds.hostPtr(), &.{@intCast(m * topk)}, .uint32);
             const sc1d = try qs.Tensor.initContiguous(scores.mtlBuf(), scores.byteOffset(), scores.hostPtr(), &.{@intCast(m * topk)}, .bfloat16);
-            const sc2d = try qs.Tensor.initContiguous(scores.mtlBuf(), scores.byteOffset(), scores.hostPtr(), &.{ @intCast(m), @intCast(topk) }, .bfloat16);
             const gv = try qs.Tensor.initContiguous(gate.mtlBuf(), gate.byteOffset(), gate.hostPtr(), &.{@intCast(m)}, .bfloat16);
             const y1dv = try qs.Tensor.initContiguous(y1_dec.mtlBuf(), y1_dec.byteOffset(), y1_dec.hostPtr(), &.{ @intCast(m * (topk + 1)), @intCast(s1_n) }, .bfloat16);
             const actdv = try qs.Tensor.initContiguous(act_dec.mtlBuf(), act_dec.byteOffset(), act_dec.hostPtr(), &.{ @intCast(m * (topk + 1)), @intCast(s2_inter) }, .bfloat16);
             const outv = try qs.Tensor.initContiguous(out_dec.mtlBuf(), out_dec.byteOffset(), out_dec.hostPtr(), &.{ @intCast(m), @intCast(s2_kout) }, .bfloat16);
 
-            const aev = try qs.Tensor.initContiguous(active_exp.mtlBuf(), active_exp.byteOffset(), active_exp.hostPtr(), &.{@intCast(m * topk)}, .uint32);
-            const eov = try qs.Tensor.initContiguous(exp_off.mtlBuf(), exp_off.byteOffset(), exp_off.hostPtr(), &.{@intCast(m * topk + 1)}, .uint32);
-            const spv = try qs.Tensor.initContiguous(sorted_pair.mtlBuf(), sorted_pair.byteOffset(), sorted_pair.hostPtr(), &.{@intCast(m * topk)}, .uint32);
-            const y1gv = try qs.Tensor.initContiguous(y1_grp.mtlBuf(), y1_grp.byteOffset(), y1_grp.hostPtr(), &.{ @intCast(m * topk), @intCast(s1_n) }, .bfloat16);
-            const actgv = try qs.Tensor.initContiguous(act_grp.mtlBuf(), act_grp.byteOffset(), act_grp.hostPtr(), &.{ @intCast(m * topk), @intCast(s2_inter) }, .bfloat16);
-            const y2gv = try qs.Tensor.initContiguous(y2_grp.mtlBuf(), y2_grp.byteOffset(), y2_grp.hostPtr(), &.{ @intCast(m * topk), @intCast(s2_kout) }, .bfloat16);
-            const shy1v = try qs.Tensor.initContiguous(sh_y1.mtlBuf(), sh_y1.byteOffset(), sh_y1.hostPtr(), &.{ @intCast(m), @intCast(s1_n) }, .bfloat16);
-            const shav = try qs.Tensor.initContiguous(sh_act.mtlBuf(), sh_act.byteOffset(), sh_act.hostPtr(), &.{ @intCast(m), @intCast(s2_inter) }, .bfloat16);
-            const shdv = try qs.Tensor.initContiguous(sh_dn.mtlBuf(), sh_dn.byteOffset(), sh_dn.hostPtr(), &.{ @intCast(m), @intCast(s2_kout) }, .bfloat16);
-
-            var old_s: [ITERS]f64 = undefined;
-            var new_s: [ITERS]f64 = undefined;
+            var samples: [ITERS]f64 = undefined;
             for (0..WARMUP + ITERS) |it| {
-                // Old grouped route
-                {
-                    var cb = try ctx.beginCommandBuffer(false);
-                    defer cb.release();
-                    var enc = try cb.beginComputeConcurrent();
-                    _ = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
-                        .inds = iv, .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv,
-                    });
-                    _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
-                        .x_in = xv, .w_q = w_sgu, .w_s = ws_sgu, .y_out = shy1v,
+                var cb = try ctx.beginCommandBuffer(false);
+                defer cb.release();
+                var enc = try cb.beginComputeConcurrent();
+                if (comptime @hasDecl(nax_int8, "encodeHint4lMoeDecodeS1Exact")) {
+                    _ = try nax_int8.encodeHint4lMoeDecodeS1Exact(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x_rot = xv, .w = w_s1, .ms = ms_s1, .ws = ws_s1, .inds = iv, .w_sgu = w_sgu, .ws_sgu = ws_sgu, .y = y1dv,
                     });
                     enc.memoryBarrierBuffers();
-                    _ = try nax_int8.encodeHint4lMoeGroupedS1(ctx.dev, &ctx.pipelines, &enc, .{
-                        .x_rot = xv, .w = w_s1, .ms = ms_s1, .ws = ws_s1,
-                        .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv, .y = y1gv,
-                    });
-                    _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = shy1v, .act_rot = shav });
+                    _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = y1dv, .act_rot = actdv });
                     enc.memoryBarrierBuffers();
-                    _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = y1gv, .act_rot = actgv });
-                    _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
-                        .x_in = shav, .w_q = w_sdn, .w_s = ws_sdn, .y_out = shdv,
+                    _ = try nax_int8.encodeHint4lMoeDecodeS2Exact(ctx.dev, &ctx.pipelines, &enc, .{
+                        .act_rot = actdv, .w_dn = w_dn, .ms_dn = ms_dn, .ws_dn = ws_dn, .inds = iv, .scores = sc1d,
+                        .w_sdn = w_sdn, .ws_sdn = ws_sdn, .gate = gv, .out = outv,
                     });
-                    enc.memoryBarrierBuffers();
-                    _ = try nax_int8.encodeHint4lMoeGroupedS2(ctx.dev, &ctx.pipelines, &enc, .{
-                        .x_rot = actgv, .w = w_dn, .ms = ms_dn, .ws = ws_dn,
-                        .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv, .scores = sc2d, .y = y2gv,
-                    });
-                    enc.memoryBarrierBuffers();
-                    _ = try nax_int8.encodeSumTopkShared(ctx.dev, &ctx.pipelines, &enc, .{
-                        .y_pairs = y2gv, .shared = shdv, .gate = gv, .out = outv,
-                    });
-                    enc.end();
-                    const t_old = try cb.commitAndWait();
-                    if (it >= WARMUP) old_s[it - WARMUP] = t_old.elapsedMs() * 1000.0;
-                }
-                // New decode M=4..8 route
-                if (m <= nax_int8.hint4l_moe_decode.HINT4L_DECODE_S1_DOMAIN.max_m) {
-                    var cb = try ctx.beginCommandBuffer(false);
-                    defer cb.release();
-                    var enc = try cb.beginComputeConcurrent();
+                } else {
                     _ = try nax_int8.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, &enc, .{
                         .x_rot = xv, .w = w_s1, .ms = ms_s1, .ws = ws_s1, .inds = iv, .w_sgu = w_sgu, .ws_sgu = ws_sgu, .y = y1dv,
                     });
@@ -320,18 +321,82 @@ pub fn main() !void {
                         .act_rot = actdv, .w_dn = w_dn, .ms_dn = ms_dn, .ws_dn = ws_dn, .inds = iv, .scores = sc1d,
                         .w_sdn = w_sdn, .ws_sdn = ws_sdn, .gate = gv, .out = outv,
                     });
-                    enc.end();
-                    const t_new = try cb.commitAndWait();
-                    if (it >= WARMUP) new_s[it - WARMUP] = t_new.elapsedMs() * 1000.0;
-                } else {
-                    if (it >= WARMUP) new_s[it - WARMUP] = 0.0;
                 }
+                enc.end();
+                const t = try cb.commitAndWait();
+                if (it >= WARMUP) samples[it - WARMUP] = t.elapsedMs() * 1000.0;
             }
-            const med_old = medianUs(&old_s);
-            const med_new = medianUs(&new_s);
-            std.debug.print("BENCH hint4l_moe m={d} old_grouped_us={d:.2} new_decode_us={d:.2} delta_40L_ms={d:.3}\n", .{
-                m, med_old, med_new, (med_new - med_old) * 40.0 / 1000.0,
-            });
+            const med = medianUs(&samples);
+            std.debug.print("BENCH hint4l_moe m={d} us={d:.2} ms_40L={d:.3}\n", .{ m, med, med * 40.0 / 1000.0 });
+        }
+
+        // M=4..8 grouped MoE (base GroupedS2 BF16 vs new GroupedS2 F32 + SumTopk F32)
+        for ([_]u32{ 4, 5, 6, 7, 8 }) |m| {
+            const xv = try qs.Tensor.initContiguous(x_rot.mtlBuf(), x_rot.byteOffset(), x_rot.hostPtr(), &.{ @intCast(m), @intCast(s1_k) }, .bfloat16);
+            const iv = try qs.Tensor.initContiguous(inds.mtlBuf(), inds.byteOffset(), inds.hostPtr(), &.{@intCast(m * topk)}, .uint32);
+            const sc2d = try qs.Tensor.initContiguous(scores.mtlBuf(), scores.byteOffset(), scores.hostPtr(), &.{ @intCast(m), @intCast(topk) }, .bfloat16);
+            const gv = try qs.Tensor.initContiguous(gate.mtlBuf(), gate.byteOffset(), gate.hostPtr(), &.{@intCast(m)}, .bfloat16);
+            const outv = try qs.Tensor.initContiguous(out_dec.mtlBuf(), out_dec.byteOffset(), out_dec.hostPtr(), &.{ @intCast(m), @intCast(s2_kout) }, .bfloat16);
+
+            const aev = try qs.Tensor.initContiguous(active_exp.mtlBuf(), active_exp.byteOffset(), active_exp.hostPtr(), &.{@intCast(m * topk)}, .uint32);
+            const eov = try qs.Tensor.initContiguous(exp_off.mtlBuf(), exp_off.byteOffset(), exp_off.hostPtr(), &.{@intCast(m * topk + 1)}, .uint32);
+            const spv = try qs.Tensor.initContiguous(sorted_pair.mtlBuf(), sorted_pair.byteOffset(), sorted_pair.hostPtr(), &.{@intCast(m * topk)}, .uint32);
+            const y1gv = try qs.Tensor.initContiguous(y1_grp.mtlBuf(), y1_grp.byteOffset(), y1_grp.hostPtr(), &.{ @intCast(m * topk), @intCast(s1_n) }, .bfloat16);
+            const actgv = try qs.Tensor.initContiguous(act_grp.mtlBuf(), act_grp.byteOffset(), act_grp.hostPtr(), &.{ @intCast(m * topk), @intCast(s2_inter) }, .bfloat16);
+            const y2bf16v = try qs.Tensor.initContiguous(y2_grp_bf16.mtlBuf(), y2_grp_bf16.byteOffset(), y2_grp_bf16.hostPtr(), &.{ @intCast(m * topk), @intCast(s2_kout) }, .bfloat16);
+            const y2f32v = try qs.Tensor.initContiguous(y2_grp_f32.mtlBuf(), y2_grp_f32.byteOffset(), y2_grp_f32.hostPtr(), &.{ @intCast(m * topk), @intCast(s2_kout) }, .float32);
+            const shy1v = try qs.Tensor.initContiguous(sh_y1.mtlBuf(), sh_y1.byteOffset(), sh_y1.hostPtr(), &.{ @intCast(m), @intCast(s1_n) }, .bfloat16);
+            const shav = try qs.Tensor.initContiguous(sh_act.mtlBuf(), sh_act.byteOffset(), sh_act.hostPtr(), &.{ @intCast(m), @intCast(s2_inter) }, .bfloat16);
+            const shdv = try qs.Tensor.initContiguous(sh_dn.mtlBuf(), sh_dn.byteOffset(), sh_dn.hostPtr(), &.{ @intCast(m), @intCast(s2_kout) }, .bfloat16);
+
+            var samples: [ITERS]f64 = undefined;
+            for (0..WARMUP + ITERS) |it| {
+                var cb = try ctx.beginCommandBuffer(false);
+                defer cb.release();
+                var enc = try cb.beginComputeConcurrent();
+                _ = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
+                    .inds = iv, .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv,
+                });
+                _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = xv, .w_q = w_sgu, .w_s = ws_sgu, .y_out = shy1v,
+                });
+                enc.memoryBarrierBuffers();
+                _ = try nax_int8.encodeHint4lMoeGroupedS1(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_rot = xv, .w = w_s1, .ms = ms_s1, .ws = ws_s1,
+                    .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv, .y = y1gv,
+                });
+                _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = shy1v, .act_rot = shav });
+                enc.memoryBarrierBuffers();
+                _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = y1gv, .act_rot = actgv });
+                _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = shav, .w_q = w_sdn, .w_s = ws_sdn, .y_out = shdv,
+                });
+                enc.memoryBarrierBuffers();
+                if (comptime @hasDecl(nax_int8, "encodeHint4lMoeGroupedS2F32")) {
+                    _ = try nax_int8.encodeHint4lMoeGroupedS2F32(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x_rot = actgv, .w = w_dn, .ms = ms_dn, .ws = ws_dn,
+                        .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv, .scores = sc2d, .y = y2f32v,
+                    });
+                    enc.memoryBarrierBuffers();
+                    _ = try nax_int8.encodeSumTopkSharedF32(ctx.dev, &ctx.pipelines, &enc, .{
+                        .y_pairs = y2f32v, .shared = shdv, .gate = gv, .out = outv,
+                    });
+                } else {
+                    _ = try nax_int8.encodeHint4lMoeGroupedS2(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x_rot = actgv, .w = w_dn, .ms = ms_dn, .ws = ws_dn,
+                        .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv, .scores = sc2d, .y = y2bf16v,
+                    });
+                    enc.memoryBarrierBuffers();
+                    _ = try nax_int8.encodeSumTopkShared(ctx.dev, &ctx.pipelines, &enc, .{
+                        .y_pairs = y2bf16v, .shared = shdv, .gate = gv, .out = outv,
+                    });
+                }
+                enc.end();
+                const t = try cb.commitAndWait();
+                if (it >= WARMUP) samples[it - WARMUP] = t.elapsedMs() * 1000.0;
+            }
+            const med = medianUs(&samples);
+            std.debug.print("BENCH hint4l_moe m={d} us={d:.2} ms_40L={d:.3}\n", .{ m, med, med * 40.0 / 1000.0 });
         }
     }
 }

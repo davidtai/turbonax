@@ -130,12 +130,12 @@ pub const H4_DECODE_S1_N: u32 = 1024;
 pub const H4_DECODE_S1_TOPK: u32 = 8;
 pub const H4_DECODE_S1_FAST_ROWS_SG: u32 = 2;
 pub const H4_DECODE_S1_SGS: u32 = 2;
-pub const H4_DECODE_S1_MAX_M: u32 = 8;
+pub const H4_DECODE_S1_MAX_M: u32 = 3;
 pub const H4_DECODE_S2_K_OUT: u32 = 2048;
 pub const H4_DECODE_S2_INTER: u32 = 512;
 pub const H4_DECODE_S2_TOPK: u32 = 8;
 pub const H4_DECODE_S2_SMEM_BYTES: u32 = 1536;
-pub const H4_DECODE_MAX_M: u32 = 8;
+pub const H4_DECODE_MAX_M: u32 = 3;
 
 comptime {
     if (SUPPORTED_INTER == 0 or (SUPPORTED_INTER % 256) != 0 or SUPPORTED_INTER > 16384)
@@ -532,6 +532,37 @@ pub const node_contig_topk8_bf16_loader: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const node_contig_topk8_f32_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_contig_topk8_f32_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_SUM_TOPK,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{
+                .name = "y_pairs",
+                .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } },
+                .required = true,
+            },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 8,
+        .cpp_symbol = "ContigTopk8F32Loader",
+        .cpp_header = "nax_int8/moe_sum_topk_shared_core.qkh.hpp",
+    },
+    refContigTopkLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 pub const node_inv_pair_topk8_bf16_loader: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_inv_pair_topk8_bf16_loader",
     .{
@@ -639,7 +670,10 @@ const MAP_SLOTS_SUM_TOPK: tree.MapSlotContracts = .{
     .in = .{
         .accepted_granularity = .row_segment,
         .accepted_tiles = &TILES_SUM_TOPK,
-        .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .accepted_type_pairs = &.{
+            .{ .in = VT_BF16, .out = VT_F32 },
+            .{ .in = VT_F32, .out = VT_F32 },
+        },
         .accepted_width_ratio = RATIO_1_1,
         .accepted_transforms = c.TransformSet.only_none,
         .available_context = FULL_CONTEXT,
@@ -701,6 +735,8 @@ fn makeSumTopkGraph(comptime id: []const u8, comptime loader: *const tree.Kernel
 
 pub const graph_nax_int8_moe_sum_topk_shared_v4_bf16 =
     makeSumTopkGraph("nax_int8_moe_sum_topk_shared_v4_bf16", &node_contig_topk8_bf16_loader);
+pub const graph_nax_int8_moe_sum_topk_shared_v4_f32 =
+    makeSumTopkGraph("nax_int8_moe_sum_topk_shared_v4_f32", &node_contig_topk8_f32_loader);
 pub const graph_nax_int8_moe_sum_topk_shared_inv_v4_bf16 =
     makeSumTopkGraph("nax_int8_moe_sum_topk_shared_inv_v4_bf16", &node_inv_pair_topk8_bf16_loader);
 
@@ -3789,11 +3825,6 @@ const TILES_H4_DECODE_S2 = [_]c.TileShape{
     .{ .m = 1, .n = 8, .k = H4_DECODE_S2_INTER },
     .{ .m = 2, .n = 8, .k = H4_DECODE_S2_INTER },
     .{ .m = 3, .n = 8, .k = H4_DECODE_S2_INTER },
-    .{ .m = 4, .n = 8, .k = H4_DECODE_S2_INTER },
-    .{ .m = 5, .n = 8, .k = H4_DECODE_S2_INTER },
-    .{ .m = 6, .n = 8, .k = H4_DECODE_S2_INTER },
-    .{ .m = 7, .n = 8, .k = H4_DECODE_S2_INTER },
-    .{ .m = 8, .n = 8, .k = H4_DECODE_S2_INTER },
 };
 
 fn makeH4DecodeS1SharedHook(comptime id: []const u8, comptime cpp_sym: []const u8, comptime m_tok: u32) tree.KernelNode {
@@ -3826,11 +3857,9 @@ fn makeH4DecodeS1SharedHook(comptime id: []const u8, comptime cpp_sym: []const u
 pub const node_h4_decode_s1_m1_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_m1_hook", "Stage1DecodeSharedM1Hook", 1);
 pub const node_h4_decode_s1_m2_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_m2_hook", "Stage1DecodeSharedM2Hook", 2);
 pub const node_h4_decode_s1_m3_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_m3_hook", "Stage1DecodeSharedM3Hook", 3);
-pub const node_h4_decode_s1_m4_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_m4_hook", "Stage1DecodeSharedM4Hook", 4);
-pub const node_h4_decode_s1_m5_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_m5_hook", "Stage1DecodeSharedM5Hook", 5);
-pub const node_h4_decode_s1_m6_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_m6_hook", "Stage1DecodeSharedM6Hook", 6);
-pub const node_h4_decode_s1_m7_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_m7_hook", "Stage1DecodeSharedM7Hook", 7);
-pub const node_h4_decode_s1_m8_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_m8_hook", "Stage1DecodeSharedM8Hook", 8);
+pub const node_h4_decode_s1_exact_m1_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_exact_m1_hook", "Stage1DecodeSharedExactM1Hook", 1);
+pub const node_h4_decode_s1_exact_m2_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_exact_m2_hook", "Stage1DecodeSharedExactM2Hook", 2);
+pub const node_h4_decode_s1_exact_m3_hook = makeH4DecodeS1SharedHook("nax_int8_h4_decode_s1_exact_m3_hook", "Stage1DecodeSharedExactM3Hook", 3);
 
 fn makeH4DecodeS1Loader(comptime id: []const u8, comptime hook: *const tree.KernelNode, comptime m_tok: u32) tree.KernelNode {
     return tree.KernelNode.init(
@@ -3870,11 +3899,9 @@ fn makeH4DecodeS1Loader(comptime id: []const u8, comptime hook: *const tree.Kern
 pub const node_h4_decode_s1_m1_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_m1_loader", &node_h4_decode_s1_m1_hook, 1);
 pub const node_h4_decode_s1_m2_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_m2_loader", &node_h4_decode_s1_m2_hook, 2);
 pub const node_h4_decode_s1_m3_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_m3_loader", &node_h4_decode_s1_m3_hook, 3);
-pub const node_h4_decode_s1_m4_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_m4_loader", &node_h4_decode_s1_m4_hook, 4);
-pub const node_h4_decode_s1_m5_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_m5_loader", &node_h4_decode_s1_m5_hook, 5);
-pub const node_h4_decode_s1_m6_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_m6_loader", &node_h4_decode_s1_m6_hook, 6);
-pub const node_h4_decode_s1_m7_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_m7_loader", &node_h4_decode_s1_m7_hook, 7);
-pub const node_h4_decode_s1_m8_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_m8_loader", &node_h4_decode_s1_m8_hook, 8);
+pub const node_h4_decode_s1_exact_m1_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_exact_m1_loader", &node_h4_decode_s1_exact_m1_hook, 1);
+pub const node_h4_decode_s1_exact_m2_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_exact_m2_loader", &node_h4_decode_s1_exact_m2_hook, 2);
+pub const node_h4_decode_s1_exact_m3_loader = makeH4DecodeS1Loader("nax_int8_h4_decode_s1_exact_m3_loader", &node_h4_decode_s1_exact_m3_hook, 3);
 
 pub const node_h4_decode_s1_store: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_h4_decode_s1_bf16_store",
@@ -3965,16 +3992,12 @@ pub const graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16 =
     makeH4DecodeS1Graph("nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16", &node_h4_decode_s1_m2_loader, 2);
 pub const graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16 =
     makeH4DecodeS1Graph("nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16", &node_h4_decode_s1_m3_loader, 3);
-pub const graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m4_bf16 =
-    makeH4DecodeS1Graph("nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m4_bf16", &node_h4_decode_s1_m4_loader, 4);
-pub const graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m5_bf16 =
-    makeH4DecodeS1Graph("nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m5_bf16", &node_h4_decode_s1_m5_loader, 5);
-pub const graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m6_bf16 =
-    makeH4DecodeS1Graph("nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m6_bf16", &node_h4_decode_s1_m6_loader, 6);
-pub const graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m7_bf16 =
-    makeH4DecodeS1Graph("nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m7_bf16", &node_h4_decode_s1_m7_loader, 7);
-pub const graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m8_bf16 =
-    makeH4DecodeS1Graph("nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m8_bf16", &node_h4_decode_s1_m8_loader, 8);
+pub const graph_nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m1_bf16 =
+    makeH4DecodeS1Graph("nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m1_bf16", &node_h4_decode_s1_exact_m1_loader, 1);
+pub const graph_nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m2_bf16 =
+    makeH4DecodeS1Graph("nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m2_bf16", &node_h4_decode_s1_exact_m2_loader, 2);
+pub const graph_nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m3_bf16 =
+    makeH4DecodeS1Graph("nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m3_bf16", &node_h4_decode_s1_exact_m3_loader, 3);
 
 fn makeH4DecodeS2PolicyHook(comptime id: []const u8, comptime cpp_sym: []const u8, comptime m_tok: u32) tree.KernelNode {
     return tree.KernelNode.init(
@@ -4006,11 +4029,6 @@ fn makeH4DecodeS2PolicyHook(comptime id: []const u8, comptime cpp_sym: []const u
 pub const node_h4_decode_s2_m1_hook = makeH4DecodeS2PolicyHook("nax_int8_h4_decode_s2_m1_hook", "Stage2DecodeM1Hook", 1);
 pub const node_h4_decode_s2_m2_hook = makeH4DecodeS2PolicyHook("nax_int8_h4_decode_s2_m2_hook", "Stage2DecodeM2Hook", 2);
 pub const node_h4_decode_s2_m3_hook = makeH4DecodeS2PolicyHook("nax_int8_h4_decode_s2_m3_hook", "Stage2DecodeM3Hook", 3);
-pub const node_h4_decode_s2_m4_hook = makeH4DecodeS2PolicyHook("nax_int8_h4_decode_s2_m4_hook", "Stage2DecodeM4Hook", 4);
-pub const node_h4_decode_s2_m5_hook = makeH4DecodeS2PolicyHook("nax_int8_h4_decode_s2_m5_hook", "Stage2DecodeM5Hook", 5);
-pub const node_h4_decode_s2_m6_hook = makeH4DecodeS2PolicyHook("nax_int8_h4_decode_s2_m6_hook", "Stage2DecodeM6Hook", 6);
-pub const node_h4_decode_s2_m7_hook = makeH4DecodeS2PolicyHook("nax_int8_h4_decode_s2_m7_hook", "Stage2DecodeM7Hook", 7);
-pub const node_h4_decode_s2_m8_hook = makeH4DecodeS2PolicyHook("nax_int8_h4_decode_s2_m8_hook", "Stage2DecodeM8Hook", 8);
 
 fn makeH4DecodeS2Loader(comptime id: []const u8, comptime hook: *const tree.KernelNode, comptime m_tok: u32) tree.KernelNode {
     return tree.KernelNode.init(
@@ -4052,11 +4070,6 @@ fn makeH4DecodeS2Loader(comptime id: []const u8, comptime hook: *const tree.Kern
 pub const node_h4_decode_s2_m1_loader = makeH4DecodeS2Loader("nax_int8_h4_decode_s2_m1_loader", &node_h4_decode_s2_m1_hook, 1);
 pub const node_h4_decode_s2_m2_loader = makeH4DecodeS2Loader("nax_int8_h4_decode_s2_m2_loader", &node_h4_decode_s2_m2_hook, 2);
 pub const node_h4_decode_s2_m3_loader = makeH4DecodeS2Loader("nax_int8_h4_decode_s2_m3_loader", &node_h4_decode_s2_m3_hook, 3);
-pub const node_h4_decode_s2_m4_loader = makeH4DecodeS2Loader("nax_int8_h4_decode_s2_m4_loader", &node_h4_decode_s2_m4_hook, 4);
-pub const node_h4_decode_s2_m5_loader = makeH4DecodeS2Loader("nax_int8_h4_decode_s2_m5_loader", &node_h4_decode_s2_m5_hook, 5);
-pub const node_h4_decode_s2_m6_loader = makeH4DecodeS2Loader("nax_int8_h4_decode_s2_m6_loader", &node_h4_decode_s2_m6_hook, 6);
-pub const node_h4_decode_s2_m7_loader = makeH4DecodeS2Loader("nax_int8_h4_decode_s2_m7_loader", &node_h4_decode_s2_m7_hook, 7);
-pub const node_h4_decode_s2_m8_loader = makeH4DecodeS2Loader("nax_int8_h4_decode_s2_m8_loader", &node_h4_decode_s2_m8_hook, 8);
 
 pub const node_h4_decode_s2_store: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_h4_decode_s2_bf16_store",
@@ -4141,22 +4154,51 @@ fn makeH4DecodeS2Graph(comptime id: []const u8, comptime loader: *const tree.Ker
     };
 }
 
+fn makeH4DecodeS2ExactGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime m_tok: u32) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_H4_DECODE_S2,
+                    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = m_tok,
+                    .block_k = H4_DECODE_S2_INTER,
+                    .cpp_symbol = "Hint4lMoeDecodeS2ExactCore",
+                    .cpp_header = "nax_int8/hint4l_moe_decode_s2_core.qkh.hpp",
+                },
+                H4_DECODE_OPERAND_CONSTRAINTS,
+                0,
+                refHint4lDecode,
+                METAL_ONLY_BACKEND,
+                .{ .in = loader, .store = &node_h4_decode_s2_store },
+                MAP_SLOTS_H4_DECODE_S2,
+            ),
+        },
+    };
+}
+
 pub const graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16 =
     makeH4DecodeS2Graph("nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16", &node_h4_decode_s2_m1_loader, 1);
 pub const graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16 =
     makeH4DecodeS2Graph("nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16", &node_h4_decode_s2_m2_loader, 2);
 pub const graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16 =
     makeH4DecodeS2Graph("nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16", &node_h4_decode_s2_m3_loader, 3);
-pub const graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16 =
-    makeH4DecodeS2Graph("nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16", &node_h4_decode_s2_m4_loader, 4);
-pub const graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m5_bf16 =
-    makeH4DecodeS2Graph("nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m5_bf16", &node_h4_decode_s2_m5_loader, 5);
-pub const graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m6_bf16 =
-    makeH4DecodeS2Graph("nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m6_bf16", &node_h4_decode_s2_m6_loader, 6);
-pub const graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m7_bf16 =
-    makeH4DecodeS2Graph("nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m7_bf16", &node_h4_decode_s2_m7_loader, 7);
-pub const graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m8_bf16 =
-    makeH4DecodeS2Graph("nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m8_bf16", &node_h4_decode_s2_m8_loader, 8);
+pub const graph_nax_int8_hint4l_moe_decode_s2_exact_m1_bf16 =
+    makeH4DecodeS2ExactGraph("nax_int8_hint4l_moe_decode_s2_exact_m1_bf16", &node_h4_decode_s2_m1_loader, 1);
+pub const graph_nax_int8_hint4l_moe_decode_s2_exact_m2_bf16 =
+    makeH4DecodeS2ExactGraph("nax_int8_hint4l_moe_decode_s2_exact_m2_bf16", &node_h4_decode_s2_m2_loader, 2);
+pub const graph_nax_int8_hint4l_moe_decode_s2_exact_m3_bf16 =
+    makeH4DecodeS2ExactGraph("nax_int8_hint4l_moe_decode_s2_exact_m3_bf16", &node_h4_decode_s2_m3_loader, 3);
 
 // ── Grouped HINT4L-G16 MoE Stage-1 (`L9`) and Stage-2 Reuse-2 (`L10`) (`M >= 4`) ──
 
@@ -4433,6 +4475,33 @@ pub const node_h4_grouped_s2_store: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const node_h4_grouped_s2_f32_store: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_h4_grouped_s2_f32_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_H4_GROUPED_S2,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = H4_DECODE_S2_K_OUT,
+        .cpp_symbol = "Hint4lGroupedS2F32Store",
+        .cpp_header = "nax_int8/hint4l_moe_grouped_s2_core.qkh.hpp",
+    },
+    refHint4lDecode,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 const MAP_SLOTS_H4_GROUPED_S2: tree.MapSlotContracts = .{
     .in = .{
         .accepted_granularity = .row_segment,
@@ -4447,7 +4516,10 @@ const MAP_SLOTS_H4_GROUPED_S2: tree.MapSlotContracts = .{
     .store = .{
         .accepted_granularity = .row_segment,
         .accepted_tiles = &TILES_H4_GROUPED_S2,
-        .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .accepted_type_pairs = &.{
+            .{ .in = VT_BF16, .out = VT_BF16 },
+            .{ .in = VT_BF16, .out = VT_F32 },
+        },
         .accepted_width_ratio = RATIO_1_1,
         .accepted_transforms = c.TransformSet.only_none,
         .available_context = FULL_CONTEXT,
@@ -4482,6 +4554,37 @@ pub const graph_nax_int8_hint4l_moe_s2_reuse2_bf16: tree.Graph = .{
             refHint4lDecode,
             METAL_ONLY_BACKEND,
             .{ .in = &node_h4_grouped_s2_loader, .store = &node_h4_grouped_s2_store },
+            MAP_SLOTS_H4_GROUPED_S2,
+        ),
+    },
+};
+
+pub const graph_nax_int8_hint4l_moe_s2_reuse2_f32: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "nax_int8_hint4l_moe_s2_reuse2_f32",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_H4_GROUPED_S2,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = H4_DECODE_S2_INTER,
+                .cpp_symbol = "Hint4lMoeGroupedS2Core",
+                .cpp_header = "nax_int8/hint4l_moe_grouped_s2_core.qkh.hpp",
+            },
+            H4_DECODE_OPERAND_CONSTRAINTS,
+            0,
+            refHint4lDecode,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_h4_grouped_s2_loader, .store = &node_h4_grouped_s2_f32_store },
             MAP_SLOTS_H4_GROUPED_S2,
         ),
     },
@@ -5161,6 +5264,7 @@ const ExtraGraphSpec = struct {
 const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_moe_swiglu_rot_512_bf16 },
     .{ .graph = graph_nax_int8_moe_sum_topk_shared_v4_bf16 },
+    .{ .graph = graph_nax_int8_moe_sum_topk_shared_v4_f32 },
     .{ .graph = graph_nax_int8_moe_sum_topk_shared_inv_v4_bf16 },
     .{ .graph = graph_nax_int8_moe_group_small_m_desc_e256 },
     .{ .graph = graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16 },
@@ -5193,21 +5297,18 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16 },
-    .{ .graph = graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m4_bf16 },
-    .{ .graph = graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m5_bf16 },
-    .{ .graph = graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m6_bf16 },
-    .{ .graph = graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m7_bf16 },
-    .{ .graph = graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m8_bf16 },
+    .{ .graph = graph_nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m1_bf16 },
+    .{ .graph = graph_nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m2_bf16 },
+    .{ .graph = graph_nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m3_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16 },
-    .{ .graph = graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16 },
-    .{ .graph = graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m5_bf16 },
-    .{ .graph = graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m6_bf16 },
-    .{ .graph = graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m7_bf16 },
-    .{ .graph = graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m8_bf16 },
+    .{ .graph = graph_nax_int8_hint4l_moe_decode_s2_exact_m1_bf16 },
+    .{ .graph = graph_nax_int8_hint4l_moe_decode_s2_exact_m2_bf16 },
+    .{ .graph = graph_nax_int8_hint4l_moe_decode_s2_exact_m3_bf16 },
     .{ .graph = graph_nax_int8_hint4l_moe_grouped_gemv_fast_bf16, .served_base_name = "hint4l_moe_grouped_gemv_fast" },
     .{ .graph = graph_nax_int8_hint4l_moe_s2_reuse2_bf16, .served_base_name = "hint4l_moe_s2_reuse2" },
+    .{ .graph = graph_nax_int8_hint4l_moe_s2_reuse2_f32 },
     .{ .graph = graph_nax_int8_hint4l_moe_s1_sorted_out_cold_bf16, .served_base_name = "hint4l_moe_s1_sorted_out_cold" },
     .{ .graph = graph_nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16, .served_base_name = "hint4l_moe_s2_reuse2_sorted_io_cold" },
     .{ .graph = graph_nax_int8_hint4l_moe_hot_s1_ws_bf16, .served_base_name = "hint4l_moe_hot_s1_ws_bf16" },
@@ -5326,9 +5427,12 @@ comptime {
         const rid = root.id();
         if (std.mem.startsWith(u8, rid, "nax_int8_moe_router_softmax") or
             std.mem.startsWith(u8, rid, "nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_") or
+            std.mem.startsWith(u8, rid, "nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_") or
             std.mem.startsWith(u8, rid, "nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_") or
+            std.mem.startsWith(u8, rid, "nax_int8_hint4l_moe_decode_s2_exact_") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_grouped_gemv_fast_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s2_reuse2_bf16") or
+            std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s2_reuse2_f32") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16") or
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s1_ws_bf16") or

@@ -422,6 +422,34 @@ pub const node_gdn_rot_ab_bf16_store: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const node_gdn_rot_ab_parity_bf16_loader: tree.KernelNode = tree.KernelNode.init(
+    "gdn_rot_ab_parity_bf16_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_ROT_AB,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            roBuf("x", VT_BF16),
+            roBuf("w_ab", VT_BF16),
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = SUPPORTED_ROT_K,
+        .cpp_symbol = "GdnRotAbParityBf16Loader",
+        .cpp_header = "gdn/gdn_rot_and_ab_core.qkh.hpp",
+    },
+    refStub("gdn_rot_ab_parity_bf16_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 pub const graph_gdn_rot_and_ab_2048_32_bf16: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(
@@ -451,6 +479,42 @@ pub const graph_gdn_rot_and_ab_2048_32_bf16: tree.Graph = .{
             METAL_ONLY_BACKEND,
             .{
                 .in = &node_gdn_rot_ab_bf16_loader,
+                .store = &node_gdn_rot_ab_bf16_store,
+            },
+            makeMapSlots(&TILES_ROT_AB, VT_BF16, VT_BF16),
+        ),
+    },
+};
+
+pub const graph_gdn_rot_and_ab_parity_2048_32_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "gdn_rot_and_ab_parity_2048_32_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_ROT_AB,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = SUPPORTED_ROT_K,
+                .cpp_symbol = "GdnRotAndAbCore",
+                .cpp_header = "gdn/gdn_rot_and_ab_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            ROT_AND_AB_SMEM_BYTES,
+            refStub("gdn_rot_and_ab_core"),
+            METAL_ONLY_BACKEND,
+            .{
+                .in = &node_gdn_rot_ab_parity_bf16_loader,
                 .store = &node_gdn_rot_ab_bf16_store,
             },
             makeMapSlots(&TILES_ROT_AB, VT_BF16, VT_BF16),
@@ -1826,6 +1890,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_verify_1disp_fused_ab_tree_tl7_bf16, .served_pipeline_prefix = "qs_ck_tnx_gdn_verify_1disp_fused_ab_bfloat16_t_" },
     .{ .graph = graph_gdn_verify_1disp_fused_ab_tree_tl8_bf16, .served_pipeline_prefix = "qs_ck_tnx_gdn_verify_1disp_fused_ab_bfloat16_t_" },
     .{ .graph = graph_gdn_rot_and_ab_2048_32_bf16 },
+    .{ .graph = graph_gdn_rot_and_ab_parity_2048_32_bf16 },
     .{ .graph = graph_gdn_norm_gate_quant_prefill_rps1_bf16 },
     .{ .graph = graph_gdn_norm_gate_quant_prefill_rps4_bf16 },
     .{ .graph = graph_gdn_wy_prep_v6_bf16 },

@@ -37,6 +37,7 @@ namespace qs_hooks {
 struct GdnRotAbBf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kParityAb = false;
     QS_STATIC_CONSTEXPR int kK = TNX_GDN_ROT_K;
     QS_STATIC_CONSTEXPR int kHv = TNX_GDN_HV;
 
@@ -65,6 +66,41 @@ struct GdnRotAbBf16Loader {
     ) {
         const device bfloat* w_ab = reinterpret_cast<const device bfloat*>(b.qs__op_w_ab);
         return w_ab + size_t(gcol);
+    }
+#endif
+};
+
+/// Parity-exact loader selecting the 128-chunk balanced binary-tree A/B reduction shared 0-ULP
+/// with `GdnVerify1DispCore` (`N_K_SG=8` for `TL=2..4`, `N_K_SG=4` for `TL=5..8`).
+struct GdnRotAbParityBf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kParityAb = true;
+    QS_STATIC_CONSTEXPR int kK = TNX_GDN_ROT_K;
+    QS_STATIC_CONSTEXPR int kHv = TNX_GDN_HV;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return GdnRotAbBf16Loader::apply(ctx);
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void loadX8(
+        QS_CONST_REF(Bindings) b,
+        size_t off,
+        thread metal::vec<bfloat, 4>& x0,
+        thread metal::vec<bfloat, 4>& x1
+    ) {
+        GdnRotAbBf16Loader::loadX8(b, off, x0, x1);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE const device bfloat* wAbColPtr(
+        QS_CONST_REF(Bindings) b,
+        int gcol
+    ) {
+        return GdnRotAbBf16Loader::wAbColPtr(b, gcol);
     }
 #endif
 };
@@ -258,21 +294,76 @@ struct GdnRotAndAbCore {
             const int k_end = k_start + K_CHUNK;
             const int w_stride = 2 * HV;
             const device bfloat* w_col = InLoader::wAbColPtr(b, col0 + int(col));
-            float acc = 0.0f;
-            for (int k = k_start; k < k_end; k += 4) {
-                acc = metal::fma(float(x_tg[k + 0]), float(w_col[size_t(k + 0) * size_t(w_stride)]), acc);
-                acc = metal::fma(float(x_tg[k + 1]), float(w_col[size_t(k + 1) * size_t(w_stride)]), acc);
-                acc = metal::fma(float(x_tg[k + 2]), float(w_col[size_t(k + 2) * size_t(w_stride)]), acc);
-                acc = metal::fma(float(x_tg[k + 3]), float(w_col[size_t(k + 3) * size_t(w_stride)]), acc);
-            }
-            red_ab[int(slot_k) * 16 + int(col)] = acc;
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            if constexpr (InLoader::kParityAb) {
+                constexpr int SUB_CHUNK = K_CHUNK / 8; // 16 for K=2048 (128 chunks across K)
+                static_assert((K_CHUNK % 8) == 0 && (SUB_CHUNK % 4) == 0, "GdnRotAbParityBf16Loader requires K % 512 == 0");
+                auto run_sub = [&](int base_k) __attribute__((always_inline)) -> float {
+                    float a = 0.0f;
+                    for (int k = base_k; k < base_k + SUB_CHUNK; k += 4) {
+                        a = metal::fma(float(x_tg[k + 0]), float(w_col[size_t(k + 0) * size_t(w_stride)]), a);
+                        a = metal::fma(float(x_tg[k + 1]), float(w_col[size_t(k + 1) * size_t(w_stride)]), a);
+                        a = metal::fma(float(x_tg[k + 2]), float(w_col[size_t(k + 2) * size_t(w_stride)]), a);
+                        a = metal::fma(float(x_tg[k + 3]), float(w_col[size_t(k + 3) * size_t(w_stride)]), a);
+                    }
+                    return a;
+                };
+                const float c0 = run_sub(k_start + 0 * SUB_CHUNK);
+                const float c1 = run_sub(k_start + 1 * SUB_CHUNK);
+                const float c2 = run_sub(k_start + 2 * SUB_CHUNK);
+                const float c3 = run_sub(k_start + 3 * SUB_CHUNK);
+                const float c4 = run_sub(k_start + 4 * SUB_CHUNK);
+                const float c5 = run_sub(k_start + 5 * SUB_CHUNK);
+                const float c6 = run_sub(k_start + 6 * SUB_CHUNK);
+                const float c7 = run_sub(k_start + 7 * SUB_CHUNK);
+                float r_sum;
+                {
+#pragma clang fp reassociate(off)
+                    const float p0 = c0 + c1;
+                    const float p1 = c2 + c3;
+                    const float p2 = c4 + c5;
+                    const float p3 = c6 + c7;
+                    r_sum = (p0 + p1) + (p2 + p3);
+                }
+                red_ab[int(slot_k) * 16 + int(col)] = r_sum;
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            if (sgid == 0u && lane < 16u) {
-                float sum = 0.0f;
+                if (sgid == 0u && lane < 16u) {
+                    float sum;
+                    {
+#pragma clang fp reassociate(off)
+                        const float s0 = red_ab[0 * 16 + int(col)] + red_ab[1 * 16 + int(col)];
+                        const float s1 = red_ab[2 * 16 + int(col)] + red_ab[3 * 16 + int(col)];
+                        const float s2 = red_ab[4 * 16 + int(col)] + red_ab[5 * 16 + int(col)];
+                        const float s3 = red_ab[6 * 16 + int(col)] + red_ab[7 * 16 + int(col)];
+                        const float s4 = red_ab[8 * 16 + int(col)] + red_ab[9 * 16 + int(col)];
+                        const float s5 = red_ab[10 * 16 + int(col)] + red_ab[11 * 16 + int(col)];
+                        const float s6 = red_ab[12 * 16 + int(col)] + red_ab[13 * 16 + int(col)];
+                        const float s7 = red_ab[14 * 16 + int(col)] + red_ab[15 * 16 + int(col)];
+                        const float u0 = s0 + s1;
+                        const float u1 = s2 + s3;
+                        const float u2 = s4 + s5;
+                        const float u3 = s6 + s7;
+                        sum = (u0 + u1) + (u2 + u3);
+                    }
+                    Store::storeAb(b, m, col0 + int(col), HV, sum);
+                }
+            } else {
+                float acc = 0.0f;
+                for (int k = k_start; k < k_end; k += 4) {
+                    acc = metal::fma(float(x_tg[k + 0]), float(w_col[size_t(k + 0) * size_t(w_stride)]), acc);
+                    acc = metal::fma(float(x_tg[k + 1]), float(w_col[size_t(k + 1) * size_t(w_stride)]), acc);
+                    acc = metal::fma(float(x_tg[k + 2]), float(w_col[size_t(k + 2) * size_t(w_stride)]), acc);
+                    acc = metal::fma(float(x_tg[k + 3]), float(w_col[size_t(k + 3) * size_t(w_stride)]), acc);
+                }
+                red_ab[int(slot_k) * 16 + int(col)] = acc;
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+                if (sgid == 0u && lane < 16u) {
+                    float sum = 0.0f;
 #pragma clang loop unroll(full)
-                for (int g = 0; g < NSG * 2; ++g) sum += red_ab[g * 16 + int(col)];
-                Store::storeAb(b, m, col0 + int(col), HV, sum);
+                    for (int g = 0; g < NSG * 2; ++g) sum += red_ab[g * 16 + int(col)];
+                    Store::storeAb(b, m, col0 + int(col), HV, sum);
+                }
             }
         }
 #else
