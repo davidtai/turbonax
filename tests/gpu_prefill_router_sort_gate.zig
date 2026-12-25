@@ -168,7 +168,7 @@ fn fillPrefillRouterI8Inputs(
         for (0..kg) |g| wr_s[g * e_cnt + e] = wr_s[g * e_cnt + 0];
     }
 
-    // Row 1 (when M >= 2): all-zero activations -> 256-way exact tie at 0.0 (must pick 0..7).
+    // Row 1 (when M >= 2): all-zero activations -> 256-way exact tie at 0.0 (must pick 255..248).
     if (m_rows >= 2) {
         @memset(xq[k_dim .. 2 * k_dim], 0);
     }
@@ -806,7 +806,7 @@ fn runPrefillRouterF64OracleCheck(
             var best_v: f64 = -std.math.inf(f64);
             var best_e: usize = 0;
             for (0..e_cnt) |e| {
-                if (!used[e] and logits[e] > best_v) {
+                if (!used[e] and logits[e] >= best_v) {
                     best_v = logits[e];
                     best_e = e;
                 }
@@ -1256,12 +1256,12 @@ fn compareL132Shape(
 
     // Verify planted deterministic tie-break on row 0 ({0, 17, 49, 255}) and row 1 ({0..7}).
     const got_i = inds2.view.hostSlice(u32).?;
-    try std.testing.expectEqual(@as(u32, 0), got_i[0]);
-    try std.testing.expectEqual(@as(u32, 17), got_i[1]);
-    try std.testing.expectEqual(@as(u32, 49), got_i[2]);
-    try std.testing.expectEqual(@as(u32, 255), got_i[3]);
+    try std.testing.expectEqual(@as(u32, 255), got_i[0]);
+    try std.testing.expectEqual(@as(u32, 49), got_i[1]);
+    try std.testing.expectEqual(@as(u32, 17), got_i[2]);
+    try std.testing.expectEqual(@as(u32, 0), got_i[3]);
     if (m_rows >= 2) {
-        for (0..8) |k_i| try std.testing.expectEqual(@as(u32, @intCast(k_i)), got_i[8 + k_i]);
+        for (0..8) |k_i| try std.testing.expectEqual(@as(u32, @intCast(255 - k_i)), got_i[8 + k_i]);
     }
     if (m_rows <= 64) {
         try runPrefillRouterF64OracleCheck(allocator, m_rows, xq.hostSlice(i8).?, xs.hostSlice(f32).?, wr_q.hostSlice(i8).?, wr_s.hostSlice(f32).?, wsg.hostSlice(f32).?, inds2.view.hostSlice(u32).?, sc2.view.hostSlice(u16).?, sg2.view.hostSlice(u16).?, "L132");
@@ -1463,17 +1463,17 @@ fn compareSplitNSoftmaxShape(
     };
     try verifyAllOutputsExact(&outs, "splitn_softmax");
 
-    // Verify adversarial rows on M >= 4: row 0 = -50 tie (0..7), row 1 = -inf clamp tail (E-1),
-    // row 2 = all-NaN clamp (E-1), row 3 = 4-way tie ({0, 17, 49, 255}).
+    // Verify adversarial rows on M >= 4: row 0 = -50 tie (255..248), row 1 = -inf clamp tail (E-1),
+    // row 2 = all-NaN clamp (E-1), row 3 = 4-way tie ({255, 49, 17, 0}).
     const got_i = inds2.view.hostSlice(u32).?;
-    for (0..8) |k_i| try std.testing.expectEqual(@as(u32, @intCast(k_i)), got_i[k_i]);
+    for (0..8) |k_i| try std.testing.expectEqual(@as(u32, @intCast(255 - k_i)), got_i[k_i]);
     try std.testing.expectEqual(@as(u32, 255), got_i[8 + 6]);
     try std.testing.expectEqual(@as(u32, 255), got_i[8 + 7]);
     for (0..8) |k_i| try std.testing.expectEqual(@as(u32, 255), got_i[16 + k_i]);
-    try std.testing.expectEqual(@as(u32, 0), got_i[24 + 0]);
-    try std.testing.expectEqual(@as(u32, 17), got_i[24 + 1]);
-    try std.testing.expectEqual(@as(u32, 49), got_i[24 + 2]);
-    try std.testing.expectEqual(@as(u32, 255), got_i[24 + 3]);
+    try std.testing.expectEqual(@as(u32, 255), got_i[24 + 0]);
+    try std.testing.expectEqual(@as(u32, 49), got_i[24 + 1]);
+    try std.testing.expectEqual(@as(u32, 17), got_i[24 + 2]);
+    try std.testing.expectEqual(@as(u32, 0), got_i[24 + 3]);
 
     if (!run_timing) return null;
     const Ctx = struct { c: *qs.Context, v1p: *const V1Compiled, ins: [4]qs.Tensor, outs1: [3]qs.Tensor, outs2: [3]qs.Tensor, split_k: u32, grid: [3]u32, tg: [3]u32 };
@@ -2271,8 +2271,8 @@ fn runAllCoreMathGpuMutants(
                     .patch = .{
                         .name = "L132_topk_tie_break",
                         .site_class = .tie_break,
-                        .needle = "        if (m1 > best) { best = m1; bslot = 1u; }",
-                        .replacement = "        if (m1 >= best) { best = m1; bslot = 1u; }",
+                        .needle = "        if (m7 >= best) { best = m7; bslot = 7u; }",
+                        .replacement = "        if (m7 > best) { best = m7; bslot = 7u; }",
                     },
                     .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 4 }},
                     .unchanged_outputs = &.{2},
@@ -2505,8 +2505,8 @@ fn runAllCoreMathGpuMutants(
                 .patch = .{
                     .name = "L301_topk_tie_break",
                     .site_class = .tie_break,
-                    .needle = "        if (m1 > best) { best = m1; bslot = 1u; }",
-                    .replacement = "        if (m1 >= best) { best = m1; bslot = 1u; }",
+                    .needle = "        if (m7 >= best) { best = m7; bslot = 7u; }",
+                    .replacement = "        if (m7 > best) { best = m7; bslot = 7u; }",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 4 }},
                 .unchanged_outputs = &.{2},
@@ -2527,8 +2527,8 @@ fn runAllCoreMathGpuMutants(
                 .patch = .{
                     .name = "L752_topk_tie_break",
                     .site_class = .tie_break,
-                    .needle = "        if (m1 > best) { best = m1; bslot = 1u; }",
-                    .replacement = "        if (m1 >= best) { best = m1; bslot = 1u; }",
+                    .needle = "        if (m7 >= best) { best = m7; bslot = 7u; }",
+                    .replacement = "        if (m7 > best) { best = m7; bslot = 7u; }",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 4 }},
                 .unchanged_outputs = &.{2},

@@ -9230,6 +9230,26 @@ fn evalSlice(arrs: []const mlx.mlx_array) !void {
     try mlx.check(mlx.mlx_eval(v));
 }
 
+/// The kit's router with equal logits given to the highest expert index, as in stock MLX and in this file's
+/// routers. The kit gives them to the lowest, so it runs on the reversed experts.
+fn stockRouterRef(st: mlx.mlx_stream, logits: mlx.mlx_array, topk: c_int, out_dt: mlx.mlx_dtype) !sdk.blocks.moe.routing.MoeRouting {
+    const shape = mlx.getShape(logits);
+    const last = shape[shape.len - 1] - 1;
+    var order = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(order);
+    try mlx.check(mlx.mlx_arange(&order, @floatFromInt(last), -1.0, -1.0, .int32, st));
+    var flipped = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flipped);
+    try mlx.check(mlx.mlx_take_axis(&flipped, logits, order, -1, st));
+    var out = (try sdk.blocks.moe.router_kernel.moeRouterTopK(st, flipped, .{ .ctx = null }, topk, .softmax, true, 1.0, out_dt, 0, 0, null)) orelse return error.FusedRouterDeclined;
+    var inds = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(inds);
+    try mlx.check(mlx.mlx_take(&inds, order, out.inds, st));
+    _ = mlx.mlx_array_free(out.inds);
+    out.inds = inds;
+    return out;
+}
+
 fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
     const root = @import("../root.zig");
     const alloc = std.heap.c_allocator;
@@ -9880,19 +9900,7 @@ fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
         var rl_pf_ref = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(rl_pf_ref);
         try mlx.check(mlx.mlx_matmul(&rl_pf_ref, x_bf16, wr_bf, st));
-        const rt_pf_ref = (try sdk.blocks.moe.router_kernel.moeRouterTopK(
-            st,
-            rl_pf_ref,
-            .{ .ctx = null },
-            @intCast(topk),
-            .softmax,
-            true,
-            1.0,
-            .bfloat16,
-            0,
-            0,
-            null,
-        )) orelse return error.FusedRouterDeclined;
+        const rt_pf_ref = try stockRouterRef(st, rl_pf_ref, @intCast(topk), .bfloat16);
         defer _ = mlx.mlx_array_free(rt_pf_ref.inds);
         defer _ = mlx.mlx_array_free(rt_pf_ref.norm_scores);
         defer if (rt_pf_ref.gate_logit.ctx != null) {
@@ -10833,19 +10841,7 @@ fn checkRouterTopKGatePrefillParity(
     var rl_ref = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(rl_ref);
     try mlx.check(mlx.mlx_matmul(&rl_ref, x_bf, wr_bf, st));
-    const rt_ref = (try sdk.blocks.moe.router_kernel.moeRouterTopK(
-        st,
-        rl_ref,
-        .{ .ctx = null },
-        @intCast(topk),
-        .softmax,
-        true,
-        1.0,
-        out_dt,
-        0,
-        0,
-        null,
-    )) orelse return error.FusedRouterDeclined;
+    const rt_ref = try stockRouterRef(st, rl_ref, @intCast(topk), out_dt);
     defer _ = mlx.mlx_array_free(rt_ref.inds);
     defer _ = mlx.mlx_array_free(rt_ref.norm_scores);
     defer if (rt_ref.gate_logit.ctx != null) {
@@ -10952,19 +10948,7 @@ fn checkRouterTopKGateParity(
     var rl_ref = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(rl_ref);
     try mlx.check(mlx.mlx_matmul(&rl_ref, x_bf, wr_bf, st));
-    const rt_ref = (try sdk.blocks.moe.router_kernel.moeRouterTopK(
-        st,
-        rl_ref,
-        .{ .ctx = null },
-        @intCast(topk),
-        .softmax,
-        true,
-        1.0,
-        out_dt,
-        0,
-        0,
-        null,
-    )) orelse return error.FusedRouterDeclined;
+    const rt_ref = try stockRouterRef(st, rl_ref, @intCast(topk), out_dt);
     defer _ = mlx.mlx_array_free(rt_ref.inds);
     defer _ = mlx.mlx_array_free(rt_ref.norm_scores);
     defer if (rt_ref.gate_logit.ctx != null) {
@@ -11079,19 +11063,7 @@ fn checkRotRouterTopKGateParity(
 
     var ref_rrg = try moeRotRouterGate(x_bf, wr_bf, wsg_bf, rot_dt, st);
     defer ref_rrg.deinit();
-    const rt_ref = (try sdk.blocks.moe.router_kernel.moeRouterTopK(
-        st,
-        ref_rrg.r_logits,
-        .{ .ctx = null },
-        @intCast(topk),
-        .softmax,
-        true,
-        1.0,
-        out_dt,
-        0,
-        0,
-        null,
-    )) orelse return error.FusedRouterDeclined;
+    const rt_ref = try stockRouterRef(st, ref_rrg.r_logits, @intCast(topk), out_dt);
     defer _ = mlx.mlx_array_free(rt_ref.inds);
     defer _ = mlx.mlx_array_free(rt_ref.norm_scores);
     defer if (rt_ref.gate_logit.ctx != null) {
@@ -13068,19 +13040,7 @@ fn checkRouterTopKGatePrefillI8Case(
     var rl_ref = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(rl_ref);
     try mlx.check(mlx.mlx_matmul(&rl_ref, x_bf, wr_ke_bf, st));
-    const rt_ref = (try sdk.blocks.moe.router_kernel.moeRouterTopK(
-        st,
-        rl_ref,
-        .{ .ctx = null },
-        @intCast(topk),
-        .softmax,
-        true,
-        1.0,
-        out_dt,
-        0,
-        0,
-        null,
-    )) orelse return error.FusedRouterDeclined;
+    const rt_ref = try stockRouterRef(st, rl_ref, @intCast(topk), out_dt);
     defer _ = mlx.mlx_array_free(rt_ref.inds);
     defer _ = mlx.mlx_array_free(rt_ref.norm_scores);
     defer if (rt_ref.gate_logit.ctx != null) {

@@ -9227,11 +9227,11 @@ if (tid < 32u) {
     float best = -INFINITY;
     uint bslot = 0xFFFFFFFFu;
     for (uint i = 0; i < EPL; ++i) {
-      if (mine[i] > best) { best = mine[i]; bslot = i; }
+      if (mine[i] >= best) { best = mine[i]; bslot = i; }
     }
     const float gmax = simd_max(best);
-    const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
-    const uint gidx = metal::min(simd_min(cand), uint(E - 1));
+    const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
+    const uint gidx = metal::min(simd_max(cand), uint(E - 1));
     if ((gidx % 32u) == lane) mine[gidx / 32u] = -INFINITY;
     if (lane == 0u) sel[r] = gidx;
   }

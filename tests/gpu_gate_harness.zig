@@ -1048,7 +1048,7 @@ pub const RouterFillMode = enum {
     adversarial_all_edges,
 };
 
-/// Audits one decoded f32 router logit row using exact lowest-index-wins top-K selection so
+/// Audits one decoded f32 router logit row using exact highest-index-wins top-K selection so
 /// `boundary_expert_zero`/`boundary_expert_last` fire ONLY when expert 0 or NE-1 actually wins
 /// a finite rank `< nk`, and `exact_tie_top_k` fires ONLY on a non-uniform row with >= 4 tied maxes.
 fn auditRouterRowF32(
@@ -1100,14 +1100,14 @@ fn auditRouterRowF32(
             if (tie_at_max >= 4) tracker.record(.exact_tie_top_k);
         }
 
-        // Exact lowest-index-wins top-K selection (rank < nk) for finite candidates.
+        // Exact highest-index-wins top-K selection (rank < nk) for finite candidates.
         var used: [256]bool = @splat(false);
         for (0..nk) |_| {
             var best_v: f32 = -std.math.inf(f32);
             var best_i: ?usize = null;
             for (row, 0..) |v, e| {
                 if (used[e] or std.math.isNan(v) or std.math.isNegativeInf(v)) continue;
-                if (best_i == null or v > best_v) {
+                if (best_i == null or v >= best_v) {
                     best_v = v;
                     best_i = e;
                 }
@@ -1183,7 +1183,7 @@ pub fn fillRouterLogitsBf16(
             dst[140 % ne] = sub_val;
         },
         .adversarial_all_edges => {
-            // Row 0: all-equal -50.0 (extreme negative, 256-way tie -> lowest IDs 0..NK-1).
+            // Row 0: all-equal -50.0 (extreme negative, 256-way tie -> highest IDs NE-1..NE-NK).
             @memset(dst[0..ne], f32ToBf16Bits(-50.0));
             // Row 1: (NE - 6) experts at -inf + 6 finite experts -> tail slots clamp to NE-1.
             if (m_rows >= 2) {
@@ -1847,14 +1847,14 @@ test "host: prefix and masked unwritten-slot checks catch unwritten writes and g
 }
 
 test "host: strict buffer auditors refuse missing branches and generators reach all branches cleanly in Debug" {
-    // 1. Router auditor negative tests: all-equal -50 row must NOT fire boundary_expert_last
+    // 1. Router auditor negative tests: all-equal -50 row must NOT fire boundary_expert_zero
     //    (rank 255 >= 8) or exact_tie_top_k (uniform row), so assertAllReached fails!
     var neg_r: BranchTracker(RouterLogitBranch) = .{};
     var uniform_row: [256]f32 = @splat(-50.0);
     auditRouterLogitsF32(&uniform_row, 1, 256, 8, &neg_r);
     try std.testing.expectEqual(@as(usize, 1), neg_r.get(.extreme_negative_tie));
-    try std.testing.expectEqual(@as(usize, 1), neg_r.get(.boundary_expert_zero));
-    try std.testing.expectEqual(@as(usize, 0), neg_r.get(.boundary_expert_last));
+    try std.testing.expectEqual(@as(usize, 0), neg_r.get(.boundary_expert_zero));
+    try std.testing.expectEqual(@as(usize, 1), neg_r.get(.boundary_expert_last));
     try std.testing.expectEqual(@as(usize, 0), neg_r.get(.exact_tie_top_k));
     try std.testing.expectError(error.UncoveredGateBranch, neg_r.assertAllReached("neg_router_uniform"));
 

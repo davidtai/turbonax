@@ -6189,11 +6189,11 @@ if (tid < 32u) {
     float best = -INFINITY;
     uint bslot = 0xFFFFFFFFu;
     for (uint i = 0; i < EPL; ++i) {
-      if (mine[i] > best) { best = mine[i]; bslot = i; }
+      if (mine[i] >= best) { best = mine[i]; bslot = i; }
     }
     const float gmax = simd_max(best);
-    const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
-    const uint gidx = metal::min(simd_min(cand), uint(E - 1));
+    const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
+    const uint gidx = metal::min(simd_max(cand), uint(E - 1));
     if ((gidx % 32u) == lane) mine[gidx / 32u] = -INFINITY;
     if (lane == 0u) sel[r] = gidx;
   }
@@ -8748,11 +8748,11 @@ for (int r = int(sgid); r < rows; r += NSG) {
     float best = -INFINITY;
     uint bslot = 0xFFFFFFFFu;
     for (uint i = 0; i < EPL; ++i) {
-      if (mine[i] > best) { best = mine[i]; bslot = i; }
+      if (mine[i] >= best) { best = mine[i]; bslot = i; }
     }
     const float gmax = simd_max(best);
-    const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
-    const uint gidx = metal::min(simd_min(cand), uint(E - 1));
+    const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
+    const uint gidx = metal::min(simd_max(cand), uint(E - 1));
     if ((gidx % 32u) == lane) mine[gidx / 32u] = -INFINITY;
     if (int(lane) == k_r) {
       my_sel_idx = gidx;
@@ -9013,11 +9013,11 @@ for (int h = 0; h < N_CH; ++h) {
       float best = -INFINITY;
       uint bslot = 0xFFFFFFFFu;
       for (uint i = 0; i < EPL; ++i) {
-        if (mine[i] > best) { best = mine[i]; bslot = i; }
+        if (mine[i] >= best) { best = mine[i]; bslot = i; }
       }
       const float gmax = simd_max(best);
-      const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
-      const uint gidx = metal::min(simd_min(cand), uint(E - 1));
+      const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
+      const uint gidx = metal::min(simd_max(cand), uint(E - 1));
       if ((gidx % 32u) == lane) mine[gidx / 32u] = -INFINITY;
       if (int(lane) == k_r) {
         my_sel_idx = gidx;
@@ -10981,11 +10981,11 @@ if (tid < 32u) {
     float best = -INFINITY;
     uint bslot = 0xFFFFFFFFu;
     for (uint i = 0; i < EPL; ++i) {
-      if (mine[i] > best) { best = mine[i]; bslot = i; }
+      if (mine[i] >= best) { best = mine[i]; bslot = i; }
     }
     const float gmax = simd_max(best);
-    const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
-    const uint gidx = metal::min(simd_min(cand), uint(E - 1));
+    const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
+    const uint gidx = metal::min(simd_max(cand), uint(E - 1));
     if ((gidx % 32u) == lane) mine[gidx / 32u] = -INFINITY;
     if (int(lane) == r) {
       my_sel_idx = gidx;
@@ -11565,11 +11565,11 @@ if (sgid == 0u) {
     float best = -INFINITY;
     uint bslot = 0xFFFFFFFFu;
     for (uint i = 0; i < EPL; ++i) {
-      if (mine[i] > best) { best = mine[i]; bslot = i; }
+      if (mine[i] >= best) { best = mine[i]; bslot = i; }
     }
     const float gmax = simd_max(best);
-    const uint cand = (bslot != 0xFFFFFFFFu && best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
-    const uint gidx = metal::min(simd_min(cand), uint(E - 1));
+    const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
+    const uint gidx = metal::min(simd_max(cand), uint(E - 1));
     if ((gidx % 32u) == lane) mine[gidx / 32u] = -INFINITY;
     if (int(lane) == k_r) {
       my_sel_idx = gidx;
@@ -11855,11 +11855,11 @@ for (int k_r = 0; k_r < NK; ++k_r) {
   float best = -INFINITY;
   uint bslot = 0xFFFFFFFFu;
   for (uint i = 0; i < EPL; ++i) {
-    if (mine[i] > best) { best = mine[i]; bslot = i; }
+    if (mine[i] >= best) { best = mine[i]; bslot = i; }
   }
   const float gmax = simd_max(best);
-  const uint cand = (bslot != 0xFFFFFFFFu && best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
-  const uint gidx = metal::min(simd_min(cand), uint(E - 1));
+  const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
+  const uint gidx = metal::min(simd_max(cand), uint(E - 1));
   float sel_val = 0.0f;
   (void)sel_val;
   if constexpr (SPLIT_K > 1) {

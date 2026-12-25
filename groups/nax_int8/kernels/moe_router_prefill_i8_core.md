@@ -111,7 +111,7 @@ All graphs take `MoeRotRouterGateParams { m_rows }`. Core tile: `m = 32, n = 256
 - Math mode: `mlx_safe` via `resolveGraphMathMode` in `tools/turbonax_fusion_gen.zig`.
 - Logits: INT8 products on the NAX matrix units per 256-block, each block scaled by `xs[r] * wr_s[col]` and accumulated in FP32 in ascending block order (`fma` after the first block).
 - Shared gate dot: per stored element `fma(q, wsg_rot, acc)`, multiplied by `xs` per block, reduced with `simd_shuffle_xor` across the `TPR = NT / BM` lanes; `TNX_NAN` on tensor overflow.
-- Softmax and top-8 (`qs_prefill_router_topk8_softmax_sg`): `metal::fast::exp(v - smax)` for the softmax sum, lowest-index tie-break in top-8 (`simd_min` of candidates, clamped to `E - 1`), `metal::exp(my_sel_val - smax) * snorm`, then division by the plain sum of the 8 `simd_shuffle` values and a BF16 round for the store. No per-expert BF16 rounding before the sum (unlike `MoeRouterSoftmaxCore`).
+- Softmax and top-8 (`qs_prefill_router_topk8_softmax_sg`): `metal::fast::exp(v - smax)` for the softmax sum, highest-index tie-break in top-8, as stock MLX (`simd_max` of candidates, clamped to `E - 1`), `metal::exp(my_sel_val - smax) * snorm`, then division by the plain sum of the 8 `simd_shuffle` values and a BF16 round for the store. No per-expert BF16 rounding before the sum (unlike `MoeRouterSoftmaxCore`).
 - Split-K fold: the 4 slices are added in fixed order `sk = 1..3` per lane before top-8. The header states 0-ULP equivalence with `src/w8a8/hint8_moe_fused.metal`: `L132` `MODE 35`, `L300`/`L751` `MODE 51`, `L301`/`L752` `MODE 52`.
 
 ## Tests

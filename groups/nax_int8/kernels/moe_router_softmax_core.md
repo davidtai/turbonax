@@ -1,6 +1,6 @@
 # moe_router_softmax_core
 
-`MoeRouterSoftmaxCore` runs softmax over 256 router logits for each token, selects the top 8 experts with a lowest-index tie-break, and writes the expert indices and BF16 routing weights. An optional shared-expert gate dot runs in the same launch on simdgroups 1 to 7. It is a KGDAG map core. The same file holds the two logit loaders, the two gate hooks and the two stores that fill its slots.
+`MoeRouterSoftmaxCore` runs softmax over 256 router logits for each token, selects the top 8 experts with a highest-index tie-break (as stock MLX), and writes the expert indices and BF16 routing weights. An optional shared-expert gate dot runs in the same launch on simdgroups 1 to 7. It is a KGDAG map core. The same file holds the two logit loaders, the two gate hooks and the two stores that fill its slots.
 
 ## Graph
 
@@ -73,7 +73,7 @@ Neither graph declares scalar operands (`.operands = &.{}`), and the dispatchers
 
 - Math mode: `mlx_safe` (`resolveGraphMathMode` in `tools/turbonax_fusion_gen.zig`). The core header states `allocas = 0`, no outlined helpers, and 0-ULP equivalence with `mlxserve_moe_router_softmax` (`L29`) and `mlxserve_moe_router_softmax_gate` (`L12`).
 - Softmax uses `metal::fast::exp` over `v - smax`, matching stock MLX `softmax_single_row` (`VT = 64`, `SIMDS = 2`). The sum is one `1.0f / simd_sum` division.
-- Top-K runs 8 rounds of register max then mask. The tie-break is the lowest expert index (`simd_min` of candidates, clamped to `NE - 1`).
+- Top-K runs 8 rounds of register max then mask. The tie-break is the highest expert index, as in stock MLX (`simd_max` of candidates, clamped to `NE - 1`).
 - Each weight is rounded to BF16 first (`static_cast<bfloat>(exp(logit - smax) * snorm)`), summed in ascending lane order with BF16 rounding, then divided by the BF16-rounded total.
 - The gate dot sums `gx * gw` on threads 32 to 255 with stride 224, uses `simd_sum`, and folds `gp[1]` to `gp[7]` in ascending order before casting to BF16.
 
