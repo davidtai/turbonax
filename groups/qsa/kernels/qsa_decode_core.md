@@ -52,9 +52,9 @@ The core calls hook helpers on `Bindings` and the loader constants (`kGqa`, `kCh
 
 | Slot | What a part must provide | Owner of the list |
 |---|---|---|
-| parts `in` | Loader over `q`, `k`, `v`, `blocks` with `kGqa`, `kCh`, `kRatioDivCh`. | `groups/qsa/src/graphs.zig` (`node_qsa_decode_kv_bf16_loader`) |
+| parts `in` | Loader over `q`, `k`, `v`, `blocks` (and `nk`, `nv`, `ancb` for tree verify) with `kGqa`, `kCh`, `kRatioDivCh`, `kHasTree`. | `groups/qsa/src/graphs.zig` (`node_qsa_decode_kv_bf16_loader`, `node_qsa_decode_kv_bf16_batched_loader`, `node_qsa_decode_kv_bf16_tree_loader`) |
 | parts `store` | Store hook over `pacc`, `pml`. | Same file (`node_qsa_decode_partial_store`) |
-| merge `in` | Loader over `pacc`, `pml` with `kNs`. | Same file (`node_qsa_decode_merge_ns65_loader`, `node_qsa_decode_merge_ns64_loader`) |
+| merge `in` | Loader over `pacc`, `pml` with `kNs`. | Same file (`node_qsa_decode_merge_ns65_loader`, `node_qsa_decode_merge_ns64_loader`, `node_qsa_decode_merge_ns65_batched_loader`) |
 | merge `store` | Store hook over `out`. | Same file (`node_qsa_decode_merge_bf16_store`) |
 
 `QsaDecodeSplitPlan` in `groups/qsa/src/decode.zig` is the single owner of `ns` that ties `encodeDecodeParts` and `encodeDecodeMerge` together.
