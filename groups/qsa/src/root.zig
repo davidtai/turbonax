@@ -12,6 +12,8 @@ pub const qk_norm_rope_256 = @import("qk_norm_rope_256.zig");
 pub const verify_attn_epi = @import("verify_attn_epi.zig");
 pub const verify_score_decode = @import("verify_score_decode.zig");
 pub const verify_tree_sdpa = @import("verify_tree_sdpa.zig");
+pub const bf16 = @import("bf16_qsa.zig");
+pub const int8 = @import("int8_row_quant.zig");
 
 pub const encodePrepIdxQ = prep.encodePrepIdxQ;
 pub const PrepIdxQSpec = prep.PrepIdxQSpec;
@@ -86,4 +88,6 @@ test {
     _ = verify_attn_epi;
     _ = verify_score_decode;
     _ = verify_tree_sdpa;
+    _ = bf16;
+    _ = int8;
 }

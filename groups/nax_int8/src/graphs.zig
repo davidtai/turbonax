@@ -162,10 +162,13 @@ pub const GemvTileSpec = struct {
     out_f32: bool = false,
 };
 
+const generic_graphs = @import("generic_graphs.zig");
+
 pub const GraphEntry = struct {
     graph: tree.Graph,
     gemv_tile: ?GemvTileSpec = null,
     served_base_name: ?[]const u8 = null,
+    unserved_math_mode: ?[]const u8 = null,
 };
 
 const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .uint8, .uint32, .int32, .uint64 };
@@ -5085,8 +5088,8 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_q2_top32_rerank_blk_nolse_k16_f16, .served_base_name = "tnx_q2_top32_rerank_blk_nolse_k16" },
 };
 
-pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len]GraphEntry = blk: {
-    var entries: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len]GraphEntry = undefined;
+pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len]GraphEntry = blk: {
+    var entries: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len]GraphEntry = undefined;
     var idx: usize = 0;
     // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
     for (0..MAX_COMPILED_BM) |i| {
@@ -5129,6 +5132,22 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len]GraphEntry = blk: {
             .graph = eg.graph,
             .gemv_tile = null,
             .served_base_name = eg.served_base_name,
+        };
+        idx += 1;
+    }
+    for (generic_graphs.GRAPHS) |gg| {
+        entries[idx] = .{
+            .graph = gg.graph,
+            .gemv_tile = if (gg.gemv_tile) |gt| .{
+                .bm = gt.bm,
+                .bn = gt.bn,
+                .fg = gt.fg,
+                .nsg = gt.nsg,
+                .rpt = 1,
+                .pair = false,
+                .out_f32 = false,
+            } else null,
+            .unserved_math_mode = gg.math_mode,
         };
         idx += 1;
     }
@@ -5198,6 +5217,16 @@ comptime {
             @sizeOf(Q2GemvTop32Params)
         else if (std.mem.startsWith(u8, rid, "nax_int8_q2_top32_rerank_blk_"))
             @sizeOf(Q2RerankBlkParams)
+        else if (std.mem.startsWith(u8, rid, "nax_int8_gemm_") or
+            std.mem.startsWith(u8, rid, "nax_int8_narrow_"))
+            @sizeOf(generic_graphs.NaxInt8GemmParams)
+        else if (std.mem.startsWith(u8, rid, "nax_int8_moe_i8_b256f_") or
+            std.mem.startsWith(u8, rid, "nax_int8_moe_hint4l_g16_"))
+            @sizeOf(generic_graphs.NaxInt8MoeParams)
+        else if (std.mem.startsWith(u8, rid, "nax_int8_moe_router_decode_"))
+            @sizeOf(generic_graphs.MoeRouterParams)
+        else if (std.mem.startsWith(u8, rid, "nax_int8_moe_det_i32_finalize_"))
+            @sizeOf(generic_graphs.MoeDetI32FinalizeParams)
         else switch (root) {
             .gemv => @sizeOf(GemvParams),
             .map => @sizeOf(SumTopkParams),

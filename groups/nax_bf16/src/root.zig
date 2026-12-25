@@ -1,14 +1,83 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Composable Metal 4.0 MLX-affine quantized BF16 kernel group (`turbonax_nax_bf16`).
+//! Composable Metal 4.0 MLX-affine quantized BF16 & MoE kernel group (`turbonax_nax_bf16`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
+const gen = @import("turbonax_fusion_generated");
 
 pub const graphs = @import("graphs.zig");
+pub const oq4e_graphs = @import("oq4e_graphs.zig");
 pub const affine_matmul = @import("affine_matmul.zig");
 pub const embed_gather = @import("embed_gather.zig");
+pub const dispatch = @import("dispatch.zig");
+pub const moe_dispatch = @import("moe_dispatch.zig");
+pub const q4_row_inv = @import("q4_row_inv_dispatch.zig");
+pub const sigtab_gates = @import("sigtab_gates_dispatch.zig");
 
 pub const AffineFormat = graphs.AffineFormat;
+
+pub const NaxBf16GemmParams = oq4e_graphs.NaxBf16GemmParams;
+pub const NaxBf16MoeParams = oq4e_graphs.NaxBf16MoeParams;
+pub const Q4RowInvParams = oq4e_graphs.Q4RowInvParams;
+pub const SigtabGateMulParams = oq4e_graphs.SigtabGateMulParams;
+pub const SigtabStridedGateMulParams = oq4e_graphs.SigtabStridedGateMulParams;
+pub const SigtabSwigluParams = oq4e_graphs.SigtabSwigluParams;
+pub const SigtabSwigluJoinedParams = oq4e_graphs.SigtabSwigluJoinedParams;
+
+pub const LaunchGeometry = struct {
+    grid_x: u32,
+    grid_y: u32,
+    grid_z: u32,
+    tg_x: u32,
+    tg_y: u32,
+    tg_z: u32,
+};
+
+fn ceilDiv(a: u32, b: u32) u32 {
+    return (a + b - 1) / b;
+}
+
+pub fn launchGeometry(tile: fusion.contract.MatmulTileConfig, m: u32, n: u32) LaunchGeometry {
+    const tm = ceilDiv(m, @as(u32, tile.bm));
+    const tn = ceilDiv(n, @as(u32, tile.bn));
+    const tg_x: u32 = @as(u32, tile.nsg) * 32;
+    if (tile.swz > 0) {
+        return .{
+            .grid_x = tm * tn * @as(u32, tile.split_k),
+            .grid_y = 1,
+            .grid_z = 1,
+            .tg_x = tg_x,
+            .tg_y = 1,
+            .tg_z = 1,
+        };
+    }
+    return .{
+        .grid_x = tn,
+        .grid_y = tm,
+        .grid_z = @as(u32, tile.split_k),
+        .tg_x = tg_x,
+        .tg_y = 1,
+        .tg_z = 1,
+    };
+}
+
+const OQ4E_BUNDLES = [_]qs.KernelBundle{
+    .{ .fn_name_z = gen.nax_bf16_gemm_nt_bf16_metal_fn, .msl_source = gen.nax_bf16_gemm_nt_bf16_metal_msl, .math_mode = gen.nax_bf16_gemm_nt_bf16_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_gemm_q4_g64_bf16_metal_fn, .msl_source = gen.nax_bf16_gemm_q4_g64_bf16_metal_msl, .math_mode = gen.nax_bf16_gemm_q4_g64_bf16_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_narrow_nt_bf16_metal_fn, .msl_source = gen.nax_bf16_narrow_nt_bf16_metal_msl, .math_mode = gen.nax_bf16_narrow_nt_bf16_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_moe_nt_bf16_metal_fn, .msl_source = gen.nax_bf16_moe_nt_bf16_metal_msl, .math_mode = gen.nax_bf16_moe_nt_bf16_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_moe_nt_scatter_det_i32_metal_fn, .msl_source = gen.nax_bf16_moe_nt_scatter_det_i32_metal_msl, .math_mode = gen.nax_bf16_moe_nt_scatter_det_i32_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_moe_q4_g64_bf16_metal_fn, .msl_source = gen.nax_bf16_moe_q4_g64_bf16_metal_msl, .math_mode = gen.nax_bf16_moe_q4_g64_bf16_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_moe_q4_g64_scatter_det_i32_metal_fn, .msl_source = gen.nax_bf16_moe_q4_g64_scatter_det_i32_metal_msl, .math_mode = gen.nax_bf16_moe_q4_g64_scatter_det_i32_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_q4_g64_row_inv_bf16_metal_fn, .msl_source = gen.nax_bf16_q4_g64_row_inv_bf16_metal_msl, .math_mode = gen.nax_bf16_q4_g64_row_inv_bf16_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_q4_g64_row_inv_f16_metal_fn, .msl_source = gen.nax_bf16_q4_g64_row_inv_f16_metal_msl, .math_mode = gen.nax_bf16_q4_g64_row_inv_f16_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_q4_g64_row_inv_f32_metal_fn, .msl_source = gen.nax_bf16_q4_g64_row_inv_f32_metal_msl, .math_mode = gen.nax_bf16_q4_g64_row_inv_f32_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_sigtab_sigmoid_gate_mul_bf16_metal_fn, .msl_source = gen.nax_bf16_sigtab_sigmoid_gate_mul_bf16_metal_msl, .math_mode = gen.nax_bf16_sigtab_sigmoid_gate_mul_bf16_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16_metal_fn, .msl_source = gen.nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16_metal_msl, .math_mode = gen.nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_sigtab_swiglu_bf16_metal_fn, .msl_source = gen.nax_bf16_sigtab_swiglu_bf16_metal_msl, .math_mode = gen.nax_bf16_sigtab_swiglu_bf16_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_sigtab_swiglu_joined_bf16_metal_fn, .msl_source = gen.nax_bf16_sigtab_swiglu_joined_bf16_metal_msl, .math_mode = gen.nax_bf16_sigtab_swiglu_joined_bf16_metal_math_mode },
+};
 
 /// Complete list of AOT-precompiled bundles in `turbonax_nax_bf16` (zero runtime JIT).
 pub fn allServedBundles() []const qs.KernelBundle {
@@ -16,9 +85,10 @@ pub fn allServedBundles() []const qs.KernelBundle {
         const mm = affine_matmul.allServedBundles();
         const emb = embed_gather.allServedBundles();
         const combined = blk: {
-            var arr: [mm.len + emb.len]qs.KernelBundle = undefined;
+            var arr: [mm.len + emb.len + OQ4E_BUNDLES.len]qs.KernelBundle = undefined;
             @memcpy(arr[0..mm.len], mm);
-            @memcpy(arr[mm.len..], emb);
+            @memcpy(arr[mm.len .. mm.len + emb.len], emb);
+            @memcpy(arr[mm.len + emb.len ..], &OQ4E_BUNDLES);
             break :blk arr;
         };
     };
@@ -30,4 +100,8 @@ test {
     std.testing.refAllDecls(graphs);
     std.testing.refAllDecls(affine_matmul);
     std.testing.refAllDecls(embed_gather);
+    std.testing.refAllDecls(dispatch);
+    std.testing.refAllDecls(moe_dispatch);
+    std.testing.refAllDecls(q4_row_inv);
+    std.testing.refAllDecls(sigtab_gates);
 }

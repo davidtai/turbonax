@@ -64,9 +64,12 @@ comptime {
     }
 }
 
+const bf16_qsa_graphs = @import("bf16_qsa_graphs.zig");
+
 pub const GraphEntry = struct {
     graph: tree.Graph,
     served_base_name: ?[]const u8 = null,
+    unserved_math_mode: ?[]const u8 = null,
 };
 
 const ALL_DTYPES = [_]c.DType{ .float32, .float16, .bfloat16, .int8, .int32, .uint32 };
@@ -2181,7 +2184,7 @@ pub const graph_qsa_tree_dec_solo_multiq_w5_bf16 = makeTreeSoloGraph("qsa_tree_d
 pub const graph_qsa_tree_dec_solo_multiq_w6_bf16 = makeTreeSoloGraph("qsa_tree_dec_solo_multiq_w6_bf16", &node_qsa_tree_solo_w6_loader, 6);
 pub const graph_qsa_tree_dec_solo_multiq_w8_bf16 = makeTreeSoloGraph("qsa_tree_dec_solo_multiq_w8_bf16", &node_qsa_tree_solo_w8_loader, 8);
 
-pub const GRAPHS = [_]GraphEntry{
+const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_prep_idx_q_bf16 },
     .{ .graph = graph_qsa_kvstats_part_bf16 },
     .{ .graph = graph_qsa_kvstats_merge_f32 },
@@ -2212,6 +2215,17 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_tree_dec_solo_multiq_w5_bf16, .served_base_name = "tnx_qsa_tree_dec_solo_multiq" },
     .{ .graph = graph_qsa_tree_dec_solo_multiq_w6_bf16, .served_base_name = "tnx_qsa_tree_dec_solo_multiq" },
     .{ .graph = graph_qsa_tree_dec_solo_multiq_w8_bf16, .served_base_name = "tnx_qsa_tree_dec_solo_multiq" },
+};
+
+pub const GRAPHS = SERVED_GRAPHS ++ blk: {
+    var out: [bf16_qsa_graphs.GRAPHS.len]GraphEntry = undefined;
+    for (bf16_qsa_graphs.GRAPHS, 0..) |e, i| {
+        out[i] = .{
+            .graph = e.graph,
+            .unserved_math_mode = e.math_mode,
+        };
+    }
+    break :blk out;
 };
 
 // ── Comptime ABI Param Structs (exact match to derived root ABI) ─────────────
