@@ -36,6 +36,56 @@ static QS_DEVICE QS_FORCEINLINE void tnx_hc_fwht256_scaled(thread float (&v)[8],
     #pragma clang loop unroll(full)
     for (int r = 0; r < 8; ++r) v[r] *= inv_s256;
 }
+
+/// Pure-register `float4` pair overload of `tnx_hc_fwht256_scaled` (0 stack allocas,
+/// identical butterfly + shuffle + 1/16 scale order).
+static QS_DEVICE QS_FORCEINLINE void tnx_hc_fwht256_scaled_f4(
+    thread float4& v0,
+    thread float4& v1,
+    uint lane
+) {
+    // bit = 1
+    {
+        const float4 t0 = float4(v0.x + v0.y, v0.x - v0.y, v0.z + v0.w, v0.z - v0.w);
+        const float4 t1 = float4(v1.x + v1.y, v1.x - v1.y, v1.z + v1.w, v1.z - v1.w);
+        v0 = t0;
+        v1 = t1;
+    }
+    // bit = 2
+    {
+        const float4 t0 = float4(v0.x + v0.z, v0.y + v0.w, v0.x - v0.z, v0.y - v0.w);
+        const float4 t1 = float4(v1.x + v1.z, v1.y + v1.w, v1.x - v1.z, v1.y - v1.w);
+        v0 = t0;
+        v1 = t1;
+    }
+    // bit = 4
+    {
+        const float4 p = v0;
+        const float4 q = v1;
+        v0 = p + q;
+        v1 = p - q;
+    }
+    // bits = 8, 16, 32, 64, 128 -> lb = 1, 2, 4, 8, 16
+    #pragma clang loop unroll(full)
+    for (ushort lb = 1u; lb <= 16u; lb <<= 1u) {
+        const bool hi = (lane & lb) != 0u;
+        const float4 o0 = float4(
+            metal::simd_shuffle_xor(v0.x, lb),
+            metal::simd_shuffle_xor(v0.y, lb),
+            metal::simd_shuffle_xor(v0.z, lb),
+            metal::simd_shuffle_xor(v0.w, lb));
+        const float4 o1 = float4(
+            metal::simd_shuffle_xor(v1.x, lb),
+            metal::simd_shuffle_xor(v1.y, lb),
+            metal::simd_shuffle_xor(v1.z, lb),
+            metal::simd_shuffle_xor(v1.w, lb));
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+    }
+    const float inv_s256 = as_type<float>(0x3D800000u);
+    v0 *= inv_s256;
+    v1 *= inv_s256;
+}
 #endif
 
 } // namespace qs_hooks

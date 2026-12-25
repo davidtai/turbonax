@@ -183,9 +183,11 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", 1 },
-    // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`): verbatim-v1-matched
-    // MPP accumulators (`acc_g[32]`, `acc_u[32]`, BM=32, BN=256, NSG=8 -> CAP=32).
+    // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`) & Pre-allocated Coop
+    // Stage-1 (`L369`, `FUSED_MOE_MODE==2`): verbatim-v1-matched MPP accumulators
+    // (`BM=32, BN=256, NSG=8 -> CAP=32`).
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
+    .{ "nax_int8_moe_coop_stage1_pre_b256", 1 },
     // Grouped & Cold HINT4L MoE Stage-1 (`L9`/`L167`, `HINT4_MOE_MODE==17`): verbatim-v1-matched
     // lane-0 store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6699-6701`).
     .{ "nax_int8_hint4l_moe_grouped_gemv_fast_bf16", 3 },
@@ -213,6 +215,8 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "hc_prefill_write_down_split_inj_f16", 8 },
     .{ "hc_prefill_down_split_inj_f16", 7 },
     .{ "hc_prefill_down_split_noinj_f16", 3 },
+    .{ "hc_smallm_down_splitk_f16_bm32", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm64", 1 },
     .{ "hc_silu_quant_rf_part_inj_f16", 1 },
     .{ "hc_silu_quant_rf_part_f16", 1 },
     .{ "hc_up_mix_prefill_from_h_bn128_swz1", 2 },

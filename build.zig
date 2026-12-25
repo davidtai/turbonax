@@ -290,6 +290,12 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
     });
+    const pack_mod = b.addModule("turbonax_pack", .{
+        .root_source_file = b.path("groups/quant/src/pack/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const quant_mod = b.addModule("turbonax_quant", .{
         .root_source_file = b.path("groups/quant/src/root.zig"),
         .target = target,
@@ -298,6 +304,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "turbonax_pack", .module = pack_mod },
         },
     });
     const dflash2_mod = b.addModule("turbonax_dflash2", .{
@@ -375,6 +382,17 @@ pub fn build(b: *std.Build) void {
     const run_quant_unit = b.addRunArtifact(quant_unit_test);
     v2_step.dependOn(&run_quant_unit.step);
     step.dependOn(&run_quant_unit.step);
+
+    const pack_unit_test = b.addTest(.{
+        .name = "turbonax-pack-test",
+        .root_module = pack_mod,
+        .filters = v2_filters,
+        .test_runner = group_test_runner,
+    });
+    const run_pack_unit = b.addRunArtifact(pack_unit_test);
+    run_pack_unit.setCwd(b.path("."));
+    v2_step.dependOn(&run_pack_unit.step);
+    step.dependOn(&run_pack_unit.step);
 
     const dense_int8_unit_test = b.addTest(.{
         .name = "turbonax-dense-int8-test",
@@ -1615,6 +1633,50 @@ pub fn build(b: *std.Build) void {
     const run_oq4e_verify_parity = b.addRunArtifact(oq4e_verify_parity_test);
     run_oq4e_verify_parity.has_side_effects = true;
     gpu_oq4e_verify_parity_step.dependOn(&run_oq4e_verify_parity.step);
+
+    // Package D: 29 legacy plugin rows (17 HC + 6 QSA + 6 MoE) 0-ULP parity, GPU mutants, & A/B/B/A gate.
+    const pkg_d_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_pkg_d_pack_plugin_rows_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "sign_lut", .module = sign_lut_mod },
+        },
+    });
+    pkg_d_gate_mod.addAnonymousImport("v1_hc_metal", .{ .root_source_file = b.path("src/qwen4/hc.metal") });
+    pkg_d_gate_mod.addAnonymousImport("v1_qsa_metal", .{ .root_source_file = b.path("src/attention/qsa.metal") });
+    pkg_d_gate_mod.addAnonymousImport("v1_hint8_moe_fused_metal", .{ .root_source_file = b.path("src/w8a8/hint8_moe_fused.metal") });
+    pkg_d_gate_mod.addAnonymousImport("v1_hint4l_moe_metal", .{ .root_source_file = b.path("src/hint4l/moe.metal") });
+    pkg_d_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
+
+    const pkg_d_parity_test = addStrictTest(b, .{
+        .name = "turbonax-pkg-d-parity",
+        .root_module = pkg_d_gate_mod,
+        .filters = &.{v2_filter orelse "gpu-pkg-d-parity:"},
+    });
+    const pkg_d_abba_test = addStrictTest(b, .{
+        .name = "turbonax-pkg-d-abba",
+        .root_module = pkg_d_gate_mod,
+        .filters = &.{v2_filter orelse "gpu-pkg-d-abba:"},
+    });
+    const gpu_pkg_d_compile_step = b.step("gpu-pkg-d-compile", "Compile Package D 29-row GPU parity & A/B/B/A binaries without running");
+    gpu_pkg_d_compile_step.dependOn(&b.addInstallArtifact(pkg_d_parity_test, .{}).step);
+    gpu_pkg_d_compile_step.dependOn(&b.addInstallArtifact(pkg_d_abba_test, .{}).step);
+
+    const gpu_pkg_d_parity_step = b.step("gpu-pkg-d-parity", "Run Package D 29-row 0-ULP GPU parity & mutant suite");
+    const run_pkg_d_parity = b.addRunArtifact(pkg_d_parity_test);
+    run_pkg_d_parity.has_side_effects = true;
+    gpu_pkg_d_parity_step.dependOn(&run_pkg_d_parity.step);
+
+    const gpu_pkg_d_gate_step = b.step("gpu-pkg-d-gate", "Run Package D 29-row paired A/B/B/A GPU speed gate");
+    const run_pkg_d_abba = b.addRunArtifact(pkg_d_abba_test);
+    run_pkg_d_abba.has_side_effects = true;
+    gpu_pkg_d_gate_step.dependOn(&run_pkg_d_abba.step);
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");

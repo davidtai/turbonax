@@ -1921,6 +1921,524 @@ pub const graph_hc_affine_q8g64_prefill_norm_write_noinj = makeHcAffineQ8G64Pref
 pub const graph_hc_affine_q8g64_prefill_norm_write_inj = makeHcAffineQ8G64PrefillNormGraph(true, true);
 pub const graph_hc_affine_q8g64_prefill_upmix = makeHcAffineQ8G64PrefillUpMixGraph();
 
+
+// ── Package D legacy HC plugin cores (`HC_MODE 21, 22, 23, 8, 3`) ─────────
+pub const SMALLM_NORM_QUANT_NOINJ_SMEM_BYTES: u32 = 32;
+pub const SMALLM_NORM_QUANT_INJ_SMEM_BYTES: u32 = 160;
+pub const SMALLM_DOWN_BM32_SMEM_BYTES: u32 = (4 * 32 + 4 * 32) * 4; // 1024
+pub const SMALLM_DOWN_BM64_SMEM_BYTES: u32 = (4 * 64 + 4 * 32) * 4; // 1536
+pub const NORM_ROT_DOWN_BM1_SMEM_BYTES: u32 = 1 * 4 * 4 + 1 * SUPPORTED_HIDDEN * 2; // 4112
+pub const NORM_ROT_DOWN_BM2_SMEM_BYTES: u32 = 2 * 4 * 4 + 2 * SUPPORTED_HIDDEN * 2; // 8224
+pub const SILU_ROT_UP_MIX2_BM1_SMEM_BYTES: u32 = 1 * 256 * 2; // 512
+pub const SILU_ROT_UP_MIX2_BM4_SMEM_BYTES: u32 = 4 * 256 * 2; // 2048
+
+fn makeHcSmallMNormQuantGraph(comptime with_write: bool, comptime with_inj: bool) tree.Graph {
+    const id_str = if (with_write)
+        (if (with_inj) "hc_smallm_norm_quant_write_inj_bf16" else "hc_smallm_norm_quant_write_bf16")
+    else
+        (if (with_inj) "hc_smallm_norm_quant_inj_bf16" else "hc_smallm_norm_quant_bf16");
+    const loader_sym = if (with_write)
+        (if (with_inj) "HcSmallMNormQuantWriteInjLoader" else "HcSmallMNormQuantWriteNoInjLoader")
+    else
+        (if (with_inj) "HcSmallMNormQuantNoWriteInjLoader" else "HcSmallMNormQuantNoWriteNoInjLoader");
+    const store_sym = if (with_write)
+        (if (with_inj) "HcSmallMNormQuantWriteInjStore" else "HcSmallMNormQuantWriteNoInjStore")
+    else
+        (if (with_inj) "HcSmallMNormQuantNoWriteInjStore" else "HcSmallMNormQuantNoWriteNoInjStore");
+    const in_ops_00 = [_]c.OperandDecl{ roBuf("h_in", VT_BF16), roBuf("norm_w", VT_BF16) };
+    const in_ops_01 = [_]c.OperandDecl{ roBuf("h_in", VT_BF16), roBuf("norm_w", VT_BF16), roBuf("inj_w", VT_BF16) };
+    const in_ops_10 = [_]c.OperandDecl{ roBuf("h_in", VT_BF16), roBuf("norm_w", VT_BF16), roBuf("prev_out", VT_BF16), roBuf("prev_inj", VT_BF16) };
+    const in_ops_11 = [_]c.OperandDecl{ roBuf("h_in", VT_BF16), roBuf("norm_w", VT_BF16), roBuf("inj_w", VT_BF16), roBuf("prev_out", VT_BF16), roBuf("prev_inj", VT_BF16) };
+    const out_ops_00 = [_]c.OperandDecl{ woBuf("inv_rms", VT_F32), woBuf("xq", VT_I8), woBuf("xs", VT_F32) };
+    const out_ops_01 = [_]c.OperandDecl{ woBuf("inv_rms", VT_F32), woBuf("xq", VT_I8), woBuf("xs", VT_F32), woBuf("inj_part", VT_F32) };
+    const out_ops_10 = [_]c.OperandDecl{ woBuf("h_next", VT_BF16), woBuf("inv_rms", VT_F32), woBuf("xq", VT_I8), woBuf("xs", VT_F32) };
+    const out_ops_11 = [_]c.OperandDecl{ woBuf("h_next", VT_BF16), woBuf("inv_rms", VT_F32), woBuf("xq", VT_I8), woBuf("xs", VT_F32), woBuf("inj_part", VT_F32) };
+    const in_ops: []const c.OperandDecl = if (with_write) (if (with_inj) &in_ops_11 else &in_ops_10) else (if (with_inj) &in_ops_01 else &in_ops_00);
+    const out_ops: []const c.OperandDecl = if (with_write) (if (with_inj) &out_ops_11 else &out_ops_10) else (if (with_inj) &out_ops_01 else &out_ops_00);
+    const loader_node = comptime tree.KernelNode.init(
+        id_str ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = in_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_K,
+            .cpp_symbol = loader_sym,
+            .cpp_header = "hc/hc_smallm_norm_quant_core.qkh.hpp",
+        },
+        refStub(id_str ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const store_node = comptime tree.KernelNode.init(
+        id_str ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = out_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_K,
+            .cpp_symbol = store_sym,
+            .cpp_header = "hc/hc_smallm_norm_quant_core.qkh.hpp",
+        },
+        refStub(id_str ++ "_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id_str,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_PLE,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{scalarU32("m_rows")},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_K,
+                    .cpp_symbol = "HcSmallMNormQuantCore",
+                    .cpp_header = "hc/hc_smallm_norm_quant_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                if (with_inj) SMALLM_NORM_QUANT_INJ_SMEM_BYTES else SMALLM_NORM_QUANT_NOINJ_SMEM_BYTES,
+                refStub("hc_smallm_norm_quant_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&TILES_PLE, VT_BF16, VT_F32),
+            ),
+        },
+    };
+}
+
+fn makeHcSmallMDownSplitKF16Graph(comptime bm: u32) tree.Graph {
+    const id_str = if (bm == 32) "hc_smallm_down_splitk_f16_bm32" else "hc_smallm_down_splitk_f16_bm64";
+    const loader_sym = if (bm == 32) "HcSmallMDownSplitKBm32Bn32Nsg4Loader" else "HcSmallMDownSplitKBm64Bn32Nsg4Loader";
+    const store_sym = if (bm == 32) "HcSmallMDownSplitKBm32Bn32F16Store" else "HcSmallMDownSplitKBm64Bn32F16Store";
+    const in_ops = [_]c.OperandDecl{
+        roBuf("xq", VT_I8),
+        roBuf("xs", VT_F32),
+        roBuf("down_q", VT_I8),
+        roBuf("down_s", VT_F32),
+    };
+    const out_ops = [_]c.OperandDecl{woBuf("down_part", VT_F16)};
+    const loader_node = comptime tree.KernelNode.init(
+        id_str ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_I8, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &in_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = bm,
+            .block_k = SUPPORTED_K,
+            .cpp_symbol = loader_sym,
+            .cpp_header = "hc/hc_smallm_down_splitk_core.qkh.hpp",
+        },
+        refStub(id_str ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const store_node = comptime tree.KernelNode.init(
+        id_str ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_F16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &out_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = bm,
+            .block_k = SUPPORTED_N_DOWN,
+            .cpp_symbol = store_sym,
+            .cpp_header = "hc/hc_smallm_down_splitk_core.qkh.hpp",
+        },
+        refStub(id_str ++ "_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id_str,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_PLE,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{ scalarU32("m_rows"), scalarU32("split_k") },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = bm,
+                    .block_k = SUPPORTED_K,
+                    .cpp_symbol = "HcSmallMDownSplitKCore",
+                    .cpp_header = "hc/hc_smallm_down_splitk_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                if (bm == 32) SMALLM_DOWN_BM32_SMEM_BYTES else SMALLM_DOWN_BM64_SMEM_BYTES,
+                refStub("hc_smallm_down_splitk_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&TILES_PLE, VT_I8, VT_F16),
+            ),
+        },
+    };
+}
+
+fn makeHcSmallMSiluQuantRfF16Graph(comptime with_inj: bool) tree.Graph {
+    const id_str = if (with_inj) "hc_smallm_silu_quant_rf_inj_f16" else "hc_smallm_silu_quant_rf_f16";
+    const loader_sym = if (with_inj) "HcSmallMSiluQuantRfInjLoader" else "HcSmallMSiluQuantRfNoInjLoader";
+    const store_sym = if (with_inj) "HcSmallMSiluQuantRfInjStore" else "HcSmallMSiluQuantRfNoInjStore";
+    const in_ops_0 = [_]c.OperandDecl{roBuf("down_part", VT_F16)};
+    const in_ops_1 = [_]c.OperandDecl{ roBuf("down_part", VT_F16), roBuf("inj_part", VT_F32) };
+    const out_ops_0 = [_]c.OperandDecl{ woBuf("act_q", VT_I8), woBuf("act_s", VT_F32) };
+    const out_ops_1 = [_]c.OperandDecl{ woBuf("act_q", VT_I8), woBuf("act_s", VT_F32), woBuf("inj", VT_BF16) };
+    const loader_node = comptime tree.KernelNode.init(
+        id_str ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_F16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = if (with_inj) &in_ops_1 else &in_ops_0,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_N_DOWN,
+            .cpp_symbol = loader_sym,
+            .cpp_header = "hc/hc_smallm_silu_quant_rf_core.qkh.hpp",
+        },
+        refStub(id_str ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const store_node = comptime tree.KernelNode.init(
+        id_str ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = if (with_inj) &out_ops_1 else &out_ops_0,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_N_DOWN,
+            .cpp_symbol = store_sym,
+            .cpp_header = "hc/hc_smallm_silu_quant_rf_core.qkh.hpp",
+        },
+        refStub(id_str ++ "_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id_str,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_PLE,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{ scalarU32("m_rows"), scalarU32("sk_cnt") },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_N_DOWN,
+                    .cpp_symbol = "HcSmallMSiluQuantRfCore",
+                    .cpp_header = "hc/hc_smallm_silu_quant_rf_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                0,
+                refStub("hc_smallm_silu_quant_rf_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&TILES_PLE, VT_F16, VT_F32),
+            ),
+        },
+    };
+}
+
+fn makeHcNormRotDownGraph(comptime bm: u32, comptime with_write: bool) tree.Graph {
+    const id_str = if (with_write)
+        (if (bm == 1) "hc_norm_rot_down_write_bm1_bf16" else "hc_norm_rot_down_write_bm2_bf16")
+    else
+        (if (bm == 1) "hc_norm_rot_down_bm1_bf16" else "hc_norm_rot_down_bm2_bf16");
+    const loader_sym = if (with_write)
+        (if (bm == 1) "HcNormRotDownBm1WriteLoader" else "HcNormRotDownBm2WriteLoader")
+    else
+        (if (bm == 1) "HcNormRotDownBm1NoWriteLoader" else "HcNormRotDownBm2NoWriteLoader");
+    const store_sym = if (with_write) "HcNormRotDownWriteStore" else "HcNormRotDownNoWriteStore";
+    const in_ops_0 = [_]c.OperandDecl{
+        roBuf("h_in", VT_BF16),
+        roBuf("norm_w", VT_BF16),
+        roBuf("down_q", VT_I8),
+        roBuf("down_s", VT_F32),
+        roBuf("inj_w", VT_BF16),
+    };
+    const in_ops_1 = [_]c.OperandDecl{
+        roBuf("h_in", VT_BF16),
+        roBuf("norm_w", VT_BF16),
+        roBuf("down_q", VT_I8),
+        roBuf("down_s", VT_F32),
+        roBuf("inj_w", VT_BF16),
+        roBuf("prev_out", VT_BF16),
+        roBuf("prev_inj", VT_BF16),
+    };
+    const out_ops_0 = [_]c.OperandDecl{ woBuf("n4", VT_BF16), woBuf("down_part", VT_F32), woBuf("inj_part", VT_F32) };
+    const out_ops_1 = [_]c.OperandDecl{ woBuf("h_next", VT_BF16), woBuf("n4", VT_BF16), woBuf("down_part", VT_F32), woBuf("inj_part", VT_F32) };
+    const loader_node = comptime tree.KernelNode.init(
+        id_str ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = if (with_write) &in_ops_1 else &in_ops_0,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = bm,
+            .block_k = SUPPORTED_K,
+            .cpp_symbol = loader_sym,
+            .cpp_header = "hc/hc_norm_rot_down_core.qkh.hpp",
+        },
+        refStub(id_str ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const store_node = comptime tree.KernelNode.init(
+        id_str ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = if (with_write) &out_ops_1 else &out_ops_0,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = bm,
+            .block_k = SUPPORTED_N_DOWN,
+            .cpp_symbol = store_sym,
+            .cpp_header = "hc/hc_norm_rot_down_core.qkh.hpp",
+        },
+        refStub(id_str ++ "_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id_str,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_PLE,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{scalarU32("m_rows")},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = bm,
+                    .block_k = SUPPORTED_K,
+                    .cpp_symbol = "HcNormRotDownCore",
+                    .cpp_header = "hc/hc_norm_rot_down_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                if (bm == 1) NORM_ROT_DOWN_BM1_SMEM_BYTES else NORM_ROT_DOWN_BM2_SMEM_BYTES,
+                refStub("hc_norm_rot_down_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&TILES_PLE, VT_BF16, VT_F32),
+            ),
+        },
+    };
+}
+
+fn makeHcSiluRotUpMix2Graph(comptime bm: u32, comptime with_inj: bool) tree.Graph {
+    const id_str = if (with_inj)
+        (if (bm == 1) "hc_silu_rot_up_mix2_inj_bm1_bf16" else "hc_silu_rot_up_mix2_inj_bm4_bf16")
+    else
+        (if (bm == 1) "hc_silu_rot_up_mix2_bm1_bf16" else "hc_silu_rot_up_mix2_bm4_bf16");
+    const loader_sym = if (with_inj)
+        (if (bm == 1) "HcSiluRotUpMix2Bm1InjLoader" else "HcSiluRotUpMix2Bm4InjLoader")
+    else
+        (if (bm == 1) "HcSiluRotUpMix2Bm1NoInjLoader" else "HcSiluRotUpMix2Bm4NoInjLoader");
+    const store_sym = if (with_inj) "HcSiluRotUpMix2InjStore" else "HcSiluRotUpMix2NoInjStore";
+    const in_ops_0 = [_]c.OperandDecl{ roBuf("down_part", VT_F32), roBuf("up_q", VT_I8), roBuf("up_s", VT_F32), roBuf("n4", VT_BF16) };
+    const in_ops_1 = [_]c.OperandDecl{ roBuf("down_part", VT_F32), roBuf("up_q", VT_I8), roBuf("up_s", VT_F32), roBuf("n4", VT_BF16), roBuf("inj_part", VT_F32) };
+    const out_ops_0 = [_]c.OperandDecl{woBuf("mixed", VT_BF16)};
+    const out_ops_1 = [_]c.OperandDecl{ woBuf("mixed", VT_BF16), woBuf("inj", VT_BF16) };
+    const loader_node = comptime tree.KernelNode.init(
+        id_str ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = if (with_inj) &in_ops_1 else &in_ops_0,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = bm,
+            .block_k = SUPPORTED_N_DOWN,
+            .cpp_symbol = loader_sym,
+            .cpp_header = "hc/hc_silu_rot_up_mix2_core.qkh.hpp",
+        },
+        refStub(id_str ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const store_node = comptime tree.KernelNode.init(
+        id_str ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = if (with_inj) &out_ops_1 else &out_ops_0,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = bm,
+            .block_k = SUPPORTED_HIDDEN,
+            .cpp_symbol = store_sym,
+            .cpp_header = "hc/hc_silu_rot_up_mix2_core.qkh.hpp",
+        },
+        refStub(id_str ++ "_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id_str,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_PLE,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{ scalarU32("m_rows"), scalarU32("n_parts"), scalarU32("inj_dim2") },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = bm,
+                    .block_k = SUPPORTED_N_DOWN,
+                    .cpp_symbol = "HcSiluRotUpMix2Core",
+                    .cpp_header = "hc/hc_silu_rot_up_mix2_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                if (bm == 1) SILU_ROT_UP_MIX2_BM1_SMEM_BYTES else SILU_ROT_UP_MIX2_BM4_SMEM_BYTES,
+                refStub("hc_silu_rot_up_mix2_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&TILES_PLE, VT_F32, VT_BF16),
+            ),
+        },
+    };
+}
+
+pub const graph_hc_smallm_norm_quant_bf16 = makeHcSmallMNormQuantGraph(false, false);
+pub const graph_hc_smallm_norm_quant_inj_bf16 = makeHcSmallMNormQuantGraph(false, true);
+pub const graph_hc_smallm_norm_quant_write_bf16 = makeHcSmallMNormQuantGraph(true, false);
+pub const graph_hc_smallm_norm_quant_write_inj_bf16 = makeHcSmallMNormQuantGraph(true, true);
+pub const graph_hc_smallm_down_splitk_f16_bm32 = makeHcSmallMDownSplitKF16Graph(32);
+pub const graph_hc_smallm_down_splitk_f16_bm64 = makeHcSmallMDownSplitKF16Graph(64);
+pub const graph_hc_smallm_silu_quant_rf_f16 = makeHcSmallMSiluQuantRfF16Graph(false);
+pub const graph_hc_smallm_silu_quant_rf_inj_f16 = makeHcSmallMSiluQuantRfF16Graph(true);
+pub const graph_hc_norm_rot_down_bm1_bf16 = makeHcNormRotDownGraph(1, false);
+pub const graph_hc_norm_rot_down_bm2_bf16 = makeHcNormRotDownGraph(2, false);
+pub const graph_hc_norm_rot_down_write_bm1_bf16 = makeHcNormRotDownGraph(1, true);
+pub const graph_hc_norm_rot_down_write_bm2_bf16 = makeHcNormRotDownGraph(2, true);
+pub const graph_hc_silu_rot_up_mix2_bm1_bf16 = makeHcSiluRotUpMix2Graph(1, false);
+pub const graph_hc_silu_rot_up_mix2_bm4_bf16 = makeHcSiluRotUpMix2Graph(4, false);
+pub const graph_hc_silu_rot_up_mix2_inj_bm1_bf16 = makeHcSiluRotUpMix2Graph(1, true);
+pub const graph_hc_silu_rot_up_mix2_inj_bm4_bf16 = makeHcSiluRotUpMix2Graph(4, true);
+
+pub const HcSmallMNormQuantParams = params.HostParamsType(graph_hc_smallm_norm_quant_bf16.single);
+pub const HcSmallMDownSplitKParams = params.HostParamsType(graph_hc_smallm_down_splitk_f16_bm32.single);
+pub const HcSmallMSiluQuantRfParams = params.HostParamsType(graph_hc_smallm_silu_quant_rf_f16.single);
+pub const HcNormRotDownParams = params.HostParamsType(graph_hc_norm_rot_down_bm1_bf16.single);
+pub const HcSiluRotUpMix2Params = params.HostParamsType(graph_hc_silu_rot_up_mix2_bm1_bf16.single);
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_l1_fast_noinj_row0 },
     .{ .graph = graph_hc_l1_fast_noinj_row1 },
@@ -1983,6 +2501,22 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_affine_q8g64_prefill_norm_write_noinj },
     .{ .graph = graph_hc_affine_q8g64_prefill_norm_write_inj },
     .{ .graph = graph_hc_affine_q8g64_prefill_upmix },
+    .{ .graph = graph_hc_smallm_norm_quant_bf16 },
+    .{ .graph = graph_hc_smallm_norm_quant_inj_bf16 },
+    .{ .graph = graph_hc_smallm_norm_quant_write_bf16 },
+    .{ .graph = graph_hc_smallm_norm_quant_write_inj_bf16 },
+    .{ .graph = graph_hc_smallm_down_splitk_f16_bm32 },
+    .{ .graph = graph_hc_smallm_down_splitk_f16_bm64 },
+    .{ .graph = graph_hc_smallm_silu_quant_rf_f16 },
+    .{ .graph = graph_hc_smallm_silu_quant_rf_inj_f16 },
+    .{ .graph = graph_hc_norm_rot_down_bm1_bf16 },
+    .{ .graph = graph_hc_norm_rot_down_bm2_bf16 },
+    .{ .graph = graph_hc_norm_rot_down_write_bm1_bf16 },
+    .{ .graph = graph_hc_norm_rot_down_write_bm2_bf16 },
+    .{ .graph = graph_hc_silu_rot_up_mix2_bm1_bf16 },
+    .{ .graph = graph_hc_silu_rot_up_mix2_bm4_bf16 },
+    .{ .graph = graph_hc_silu_rot_up_mix2_inj_bm1_bf16 },
+    .{ .graph = graph_hc_silu_rot_up_mix2_inj_bm4_bf16 },
 };
 
 comptime {
@@ -2017,6 +2551,22 @@ comptime {
         .{ .g = graph_hc_affine_q8g64_prefill_norm_write_noinj, .sz = @sizeOf(HcAffineQ8G64PrefillNormParams) },
         .{ .g = graph_hc_affine_q8g64_prefill_norm_write_inj, .sz = @sizeOf(HcAffineQ8G64PrefillNormParams) },
         .{ .g = graph_hc_affine_q8g64_prefill_upmix, .sz = @sizeOf(HcAffineQ8G64PrefillUpMixParams) },
+        .{ .g = graph_hc_smallm_norm_quant_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },
+        .{ .g = graph_hc_smallm_norm_quant_inj_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },
+        .{ .g = graph_hc_smallm_norm_quant_write_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },
+        .{ .g = graph_hc_smallm_norm_quant_write_inj_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },
+        .{ .g = graph_hc_smallm_down_splitk_f16_bm32, .sz = @sizeOf(HcSmallMDownSplitKParams) },
+        .{ .g = graph_hc_smallm_down_splitk_f16_bm64, .sz = @sizeOf(HcSmallMDownSplitKParams) },
+        .{ .g = graph_hc_smallm_silu_quant_rf_f16, .sz = @sizeOf(HcSmallMSiluQuantRfParams) },
+        .{ .g = graph_hc_smallm_silu_quant_rf_inj_f16, .sz = @sizeOf(HcSmallMSiluQuantRfParams) },
+        .{ .g = graph_hc_norm_rot_down_bm1_bf16, .sz = @sizeOf(HcNormRotDownParams) },
+        .{ .g = graph_hc_norm_rot_down_bm2_bf16, .sz = @sizeOf(HcNormRotDownParams) },
+        .{ .g = graph_hc_norm_rot_down_write_bm1_bf16, .sz = @sizeOf(HcNormRotDownParams) },
+        .{ .g = graph_hc_norm_rot_down_write_bm2_bf16, .sz = @sizeOf(HcNormRotDownParams) },
+        .{ .g = graph_hc_silu_rot_up_mix2_bm1_bf16, .sz = @sizeOf(HcSiluRotUpMix2Params) },
+        .{ .g = graph_hc_silu_rot_up_mix2_bm4_bf16, .sz = @sizeOf(HcSiluRotUpMix2Params) },
+        .{ .g = graph_hc_silu_rot_up_mix2_inj_bm1_bf16, .sz = @sizeOf(HcSiluRotUpMix2Params) },
+        .{ .g = graph_hc_silu_rot_up_mix2_inj_bm4_bf16, .sz = @sizeOf(HcSiluRotUpMix2Params) },
     };
     for (param_checks) |ck| {
         @setEvalBranchQuota(200_000);
@@ -2027,7 +2577,7 @@ comptime {
     }
 }
 
-test "hc graphs: all 61 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
+test "hc graphs: all 77 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
     inline for (GRAPHS) |entry| {
         const abi = comptime blk: {
             @setEvalBranchQuota(200_000);

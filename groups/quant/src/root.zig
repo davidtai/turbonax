@@ -6,6 +6,7 @@ pub const common = @import("common.zig");
 pub const hint8_rot = @import("hint8_rot.zig");
 pub const quant_b256 = @import("quant_b256.zig");
 pub const hint8_convert = @import("hint8_convert.zig");
+pub const pack = @import("turbonax_pack");
 
 pub const encodeHint8Rot = hint8_rot.encodeHint8Rot;
 pub const Hint8RotSpec = hint8_rot.Hint8RotSpec;
