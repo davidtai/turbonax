@@ -207,6 +207,9 @@ pub const HINT4L_DECODE_S1_CONTRACT: op_contract.OpContract(Hint4lDecodeS1Arg, d
         fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m1_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m2_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m3_bf16_metal_fn,
     } }),
     .dims = validateHint4lDecodeS1Dims,
 };
@@ -229,26 +232,56 @@ pub const HINT4L_DECODE_S1_BUNDLES: [3]qs.KernelBundle = .{
     },
 };
 
+pub const HINT4L_DECODE_S1_EXACT_BUNDLES: [3]qs.KernelBundle = .{
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m1_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m1_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m1_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m2_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m2_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m2_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m3_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m3_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m3_bf16_metal_math_mode,
+    },
+};
+
 pub fn stage1BundleForM(m_tok: u32) op_contract.Error!qs.KernelBundle {
     if (m_tok < HINT4L_DECODE_S1_DOMAIN.min_m or m_tok > HINT4L_DECODE_S1_DOMAIN.max_m) return error.InvalidShape;
     return HINT4L_DECODE_S1_BUNDLES[m_tok - 1];
 }
 
-pub fn encodeHint4lMoeDecodeS1SharedFastWithPso(
+pub fn stage1ExactBundleForM(m_tok: u32) op_contract.Error!qs.KernelBundle {
+    if (m_tok < HINT4L_DECODE_S1_DOMAIN.min_m or m_tok > HINT4L_DECODE_S1_DOMAIN.max_m) return error.InvalidShape;
+    return HINT4L_DECODE_S1_EXACT_BUNDLES[m_tok - 1];
+}
+
+fn encodeHint4lMoeDecodeS1Impl(
+    comptime exact_shared: bool,
     enc: *qs.Encoder,
     pso: qs.Pipeline,
     spec: Hint4lDecodeS1Spec,
 ) dispatch.DispatchError!dispatch.DispatchResult {
     comptime {
-        const r1 = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16.single;
-        const r2 = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16.single;
-        const r3 = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16.single;
-        assertZeroParams(r1);
-        assertZeroParams(r2);
-        assertZeroParams(r3);
-        for ([_][]const u8{ "x_rot", "w", "ms", "ws", "inds", "w_sgu", "ws_sgu", "y" }) |nm| {
-            if (bufSlot(r1, nm) != bufSlot(r2, nm) or bufSlot(r1, nm) != bufSlot(r3, nm))
-                @compileError("Stage-1 m1/m2/m3 buffer slot mismatch: " ++ nm);
+        const s1_roots = [_]fusion.tree.Root{
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m1_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m2_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_m3_bf16.single,
+        };
+        const r1 = s1_roots[0];
+        for (s1_roots) |ri| {
+            assertZeroParams(ri);
+            for ([_][]const u8{ "x_rot", "w", "ms", "ws", "inds", "w_sgu", "ws_sgu", "y" }) |nm| {
+                if (bufSlot(r1, nm) != bufSlot(ri, nm))
+                    @compileError("Stage-1 m1..m3 buffer slot mismatch: " ++ nm);
+            }
         }
     }
     const facts: op_contract.Facts(Hint4lDecodeS1Arg) = .init(.{
@@ -265,7 +298,7 @@ pub fn encodeHint4lMoeDecodeS1SharedFastWithPso(
     const tg: [3]u32 = .{ 32, S1_SGS, 1 };
     if (pso.max_tg_threads < tg[0] * tg[1]) return error.InvalidShape;
     const grid: [3]u32 = .{ 1, S1_N_BLOCKS, v.dims.total_rows };
-    const bundle = try stage1BundleForM(v.dims.m_tok);
+    const bundle = if (exact_shared) try stage1ExactBundleForM(v.dims.m_tok) else try stage1BundleForM(v.dims.m_tok);
     if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.UnvalidatedDispatch;
     const root = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16.single;
 
@@ -292,6 +325,22 @@ pub fn encodeHint4lMoeDecodeS1SharedFastWithPso(
     };
 }
 
+pub fn encodeHint4lMoeDecodeS1SharedFastWithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Hint4lDecodeS1Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    return encodeHint4lMoeDecodeS1Impl(false, enc, pso, spec);
+}
+
+pub fn encodeHint4lMoeDecodeS1ExactWithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Hint4lDecodeS1Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    return encodeHint4lMoeDecodeS1Impl(true, enc, pso, spec);
+}
+
 pub fn encodeHint4lMoeDecodeS1SharedFast(
     dev: qs.Device,
     pipelines: *qs.PipelineCache,
@@ -304,6 +353,20 @@ pub fn encodeHint4lMoeDecodeS1SharedFast(
     const bundle = try stage1BundleForM(m);
     const pso = try pipelines.getOrCompileBundle(dev, bundle);
     return encodeHint4lMoeDecodeS1SharedFastWithPso(enc, pso, spec);
+}
+
+pub fn encodeHint4lMoeDecodeS1Exact(
+    dev: qs.Device,
+    pipelines: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint4lDecodeS1Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const xf = spec.x_rot.facts();
+    const m = try op_contract.checkedPosDimU32(xf.shape[0]);
+    const bundle = try stage1ExactBundleForM(m);
+    const pso = try pipelines.getOrCompileBundle(dev, bundle);
+    return encodeHint4lMoeDecodeS1ExactWithPso(enc, pso, spec);
 }
 
 // ── 2. Stage-2 Decode HINT4L-G16 WSum + Inline Shared (`L80`, `L96`, `L36`) ──
@@ -434,6 +497,9 @@ pub const HINT4L_DECODE_S2_CONTRACT: op_contract.OpContract(Hint4lDecodeS2Arg, d
         fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m1_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m2_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m3_bf16_metal_fn,
     } }),
     .dims = validateHint4lDecodeS2Dims,
 };
@@ -456,26 +522,56 @@ pub const HINT4L_DECODE_S2_BUNDLES: [3]qs.KernelBundle = .{
     },
 };
 
+pub const HINT4L_DECODE_S2_EXACT_BUNDLES: [3]qs.KernelBundle = .{
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m1_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m1_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m1_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m2_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m2_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m2_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m3_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m3_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m3_bf16_metal_math_mode,
+    },
+};
+
 pub fn stage2BundleForM(m_tok: u32) op_contract.Error!qs.KernelBundle {
     if (m_tok < HINT4L_DECODE_S2_DOMAIN.min_m or m_tok > HINT4L_DECODE_S2_DOMAIN.max_m) return error.InvalidShape;
     return HINT4L_DECODE_S2_BUNDLES[m_tok - 1];
 }
 
-pub fn encodeHint4lMoeDecodeS2WsumInlineSharedWithPso(
+pub fn stage2ExactBundleForM(m_tok: u32) op_contract.Error!qs.KernelBundle {
+    if (m_tok < HINT4L_DECODE_S2_DOMAIN.min_m or m_tok > HINT4L_DECODE_S2_DOMAIN.max_m) return error.InvalidShape;
+    return HINT4L_DECODE_S2_EXACT_BUNDLES[m_tok - 1];
+}
+
+fn encodeHint4lMoeDecodeS2Impl(
+    comptime exact_grouped: bool,
     enc: *qs.Encoder,
     pso: qs.Pipeline,
     spec: Hint4lDecodeS2Spec,
 ) dispatch.DispatchError!dispatch.DispatchResult {
     comptime {
-        const r1 = graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16.single;
-        const r2 = graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16.single;
-        const r3 = graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16.single;
-        assertZeroParams(r1);
-        assertZeroParams(r2);
-        assertZeroParams(r3);
-        for ([_][]const u8{ "act_rot", "w_dn", "ms_dn", "ws_dn", "inds", "scores", "w_sdn", "ws_sdn", "gate", "out" }) |nm| {
-            if (bufSlot(r1, nm) != bufSlot(r2, nm) or bufSlot(r1, nm) != bufSlot(r3, nm))
-                @compileError("Stage-2 m1/m2/m3 buffer slot mismatch: " ++ nm);
+        const s2_roots = [_]fusion.tree.Root{
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_decode_s2_exact_m1_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_decode_s2_exact_m2_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_decode_s2_exact_m3_bf16.single,
+        };
+        const r1 = s2_roots[0];
+        for (s2_roots) |ri| {
+            assertZeroParams(ri);
+            for ([_][]const u8{ "act_rot", "w_dn", "ms_dn", "ws_dn", "inds", "scores", "w_sdn", "ws_sdn", "gate", "out" }) |nm| {
+                if (bufSlot(r1, nm) != bufSlot(ri, nm))
+                    @compileError("Stage-2 m1..m3 buffer slot mismatch: " ++ nm);
+            }
         }
     }
     const facts: op_contract.Facts(Hint4lDecodeS2Arg) = .init(.{
@@ -491,10 +587,16 @@ pub fn encodeHint4lMoeDecodeS2WsumInlineSharedWithPso(
         .out = spec.out.facts(),
     });
     const v = try op_contract.validate(&HINT4L_DECODE_S2_CONTRACT, .metal, &facts, {});
-    const tg: [3]u32 = .{ S2_NT, 1, 1 };
+    if (exact_grouped) {
+        if (!op_contract.isByteOffsetAligned(facts.get(.act_rot).?, 16) or
+            !op_contract.isByteOffsetAligned(facts.get(.w_dn).?, 16) or
+            !op_contract.isByteOffsetAligned(facts.get(.w_sdn).?, 16))
+            return error.InvalidShape;
+    }
+    const tg: [3]u32 = if (exact_grouped) .{ 128, 1, 1 } else .{ S2_NT, 1, 1 };
     if (pso.max_tg_threads < tg[0]) return error.InvalidShape;
-    const grid: [3]u32 = .{ S2_N_BLOCKS, 1, 1 };
-    const bundle = try stage2BundleForM(v.dims.m_tok);
+    const grid: [3]u32 = if (exact_grouped) .{ S2_N_BLOCKS, v.dims.m_tok, 1 } else .{ S2_N_BLOCKS, 1, 1 };
+    const bundle = if (exact_grouped) try stage2ExactBundleForM(v.dims.m_tok) else try stage2BundleForM(v.dims.m_tok);
     if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.UnvalidatedDispatch;
     const root = graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16.single;
 
@@ -518,9 +620,25 @@ pub fn encodeHint4lMoeDecodeS2WsumInlineSharedWithPso(
         .metrics = .{
             .max_total_threads_per_threadgroup = pso.max_tg_threads,
             .thread_execution_width = pso.simd_width,
-            .static_tg_memory_bytes = S2_SMEM_BYTES,
+            .static_tg_memory_bytes = if (exact_grouped) 0 else S2_SMEM_BYTES,
         },
     };
+}
+
+pub fn encodeHint4lMoeDecodeS2WsumInlineSharedWithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Hint4lDecodeS2Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    return encodeHint4lMoeDecodeS2Impl(false, enc, pso, spec);
+}
+
+pub fn encodeHint4lMoeDecodeS2ExactWithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Hint4lDecodeS2Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    return encodeHint4lMoeDecodeS2Impl(true, enc, pso, spec);
 }
 
 pub fn encodeHint4lMoeDecodeS2WsumInlineShared(
@@ -535,6 +653,20 @@ pub fn encodeHint4lMoeDecodeS2WsumInlineShared(
     const bundle = try stage2BundleForM(m);
     const pso = try pipelines.getOrCompileBundle(dev, bundle);
     return encodeHint4lMoeDecodeS2WsumInlineSharedWithPso(enc, pso, spec);
+}
+
+pub fn encodeHint4lMoeDecodeS2Exact(
+    dev: qs.Device,
+    pipelines: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint4lDecodeS2Spec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const of = spec.out.facts();
+    const m = try op_contract.checkedPosDimU32(of.shape[0]);
+    const bundle = try stage2ExactBundleForM(m);
+    const pso = try pipelines.getOrCompileBundle(dev, bundle);
+    return encodeHint4lMoeDecodeS2ExactWithPso(enc, pso, spec);
 }
 
 // ── Host Contract Boundary Tests (driven from single-owner Domains) ─────────

@@ -27,6 +27,7 @@ pub const encodeVerify1DispTree = verify_1disp.encodeVerify1DispTree;
 pub const encodeVerify1DispTreeWithPso = verify_1disp.encodeVerify1DispTreeWithPso;
 pub const Verify1DispTreeSpec = verify_1disp.Verify1DispTreeSpec;
 pub const encodeRotAndAb = rot_and_ab.encodeRotAndAb;
+pub const encodeRotAndAbParity = rot_and_ab.encodeRotAndAbParity;
 pub const RotAndAbSpec = rot_and_ab.RotAndAbSpec;
 pub const encodeNormGateQuantPrefill = norm_gate_quant.encodeNormGateQuantPrefill;
 pub const NormGateQuantSpec = norm_gate_quant.NormGateQuantSpec;

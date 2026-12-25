@@ -44,7 +44,7 @@ struct GdnVerify1DispLoader {
     QS_STATIC_CONSTEXPR int kConvDim = TNX_GDN_CONV_DIM;
     QS_STATIC_CONSTEXPR int kTl = kTlVal;
     QS_STATIC_CONSTEXPR bool kIsTree = kIsTreeVal;
-    QS_STATIC_CONSTEXPR int kNKSg = (kTlVal <= 4) ? 8 : 4;
+    QS_STATIC_CONSTEXPR int kNKSg = (kTlVal == 2) ? 16 : ((kTlVal <= 4) ? 8 : 4);
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -166,52 +166,104 @@ struct GdnVerify1DispCore {
         device bfloat* conv_in_b = reinterpret_cast<device bfloat*>(b.qs__op_conv_in) +
             size_t(b_idx) * size_t(3 + TL) * size_t(C_DIM);
 
-        // Stage 0: Fused A/B dot product from (x_in, w_ab) across TL * 8 SGs (matches EPI_MODE 11 FUSE_AB=1).
+        // Stage 0: Fused A/B dot product from (x_in, w_ab) across TL * N_K_SG SGs using the exact
+        // 128-chunk balanced binary-tree reduction shared 0-ULP with GdnRotAbParityBf16Loader:
+        //   - TL == 2 (N_K_SG = 16): all 32 SGs active; 8 octant SGs per head (head_bit = k_sg >> 3),
+        //     1 chunk of k_dim/128 (16) elements per lane (half the loads & FMAs per SG).
+        //   - TL = 3..4 (N_K_SG = 8): 24..32 active SGs, 1 chunk/lane, 2 heads/SG.
+        //   - TL = 5..8 (N_K_SG = 4): 20..32 active SGs, 2 consecutive chunks/lane summed in pairs.
         if (sgid < uint(TL * N_K_SG)) {
             const uint sg_t = sgid / uint(N_K_SG);
             const uint k_sg = sgid % uint(N_K_SG);
-            float acc_a0 = 0.0f;
-            float acc_b0 = 0.0f;
-            float acc_a1 = 0.0f;
-            float acc_b1 = 0.0f;
+            const uint slot16 = lane & 15u;
+            const uint is_b = lane >> 4;
+            const uint sub_chunk = k_dim >> 7; // 16 for k_dim=2048
             const device bfloat* xr = x_in_b + size_t(sg_t) * size_t(k_dim);
             const size_t w_str = size_t(2 * HV);
-            for (uint k = (k_sg * 32u + lane) * 8u; k < k_dim; k += uint(N_K_SG) * 256u) {
-                const uint4 xu = *reinterpret_cast<const device uint4*>(xr + k);
-                const vec<bfloat, 4> x0 = as_type<vec<bfloat, 4>>(xu.xy);
-                const vec<bfloat, 4> x1 = as_type<vec<bfloat, 4>>(xu.zw);
+            const size_t col_off = size_t(hv0) + (is_b != 0u ? size_t(HV) : 0ul);
+
+            if constexpr (N_K_SG == 16) {
+                const uint head_bit = k_sg >> 3;
+                const uint k_oct = k_sg & 7u;
+                const uint c_idx = k_oct * 16u + slot16;
+                const uint k_start = c_idx * sub_chunk;
+                const uint k_end = k_start + sub_chunk;
+                const size_t h_col = col_off + size_t(head_bit);
+                float acc = 0.0f;
+                for (uint k = k_start; k < k_end; k += 4u) {
+                    const vec<bfloat, 4> x4 = *reinterpret_cast<const device vec<bfloat, 4>*>(xr + k);
 #pragma clang loop unroll(full)
-                for (int r = 0; r < 4; ++r) {
-                    const float xv0 = float(x0[r]);
-                    const size_t wr0 = size_t(k + uint(r)) * w_str;
-                    const vec<bfloat, 2> wa = *reinterpret_cast<const device vec<bfloat, 2>*>(w_ab + wr0 + size_t(hv0));
-                    const vec<bfloat, 2> wb = *reinterpret_cast<const device vec<bfloat, 2>*>(w_ab + wr0 + size_t(HV) + size_t(hv0));
-                    acc_a0 = fma(xv0, float(wa[0]), acc_a0);
-                    acc_a1 = fma(xv0, float(wa[1]), acc_a1);
-                    acc_b0 = fma(xv0, float(wb[0]), acc_b0);
-                    acc_b1 = fma(xv0, float(wb[1]), acc_b1);
+                    for (int r = 0; r < 4; ++r) {
+                        const float xv = float(x4[r]);
+                        const float wv = float(w_ab[size_t(k + uint(r)) * w_str + h_col]);
+                        acc = fma(xv, wv, acc);
+                    }
                 }
+                {
+#pragma clang fp reassociate(off)
+                    acc += simd_shuffle_xor(acc, ushort(1u));
+                    acc += simd_shuffle_xor(acc, ushort(2u));
+                    acc += simd_shuffle_xor(acc, ushort(4u));
+                    acc += simd_shuffle_xor(acc, ushort(8u));
+                }
+                const float tot_b = simd_shuffle(acc, ushort(16u));
+                if (lane == 0u) {
+                    smem.red_ab[sgid][0] = acc;
+                    smem.red_ab[sgid][1] = tot_b;
+                }
+            } else {
+                auto run_sub_pair = [&](uint k_start, thread float& a0, thread float& a1) __attribute__((always_inline)) {
+                    a0 = 0.0f;
+                    a1 = 0.0f;
+                    const uint k_end = k_start + sub_chunk;
+                    for (uint k = k_start; k < k_end; k += 4u) {
+                        const vec<bfloat, 4> x4 = *reinterpret_cast<const device vec<bfloat, 4>*>(xr + k);
 #pragma clang loop unroll(full)
-                for (int r = 0; r < 4; ++r) {
-                    const float xv1 = float(x1[r]);
-                    const size_t wr1 = size_t(k + 4u + uint(r)) * w_str;
-                    const vec<bfloat, 2> wa = *reinterpret_cast<const device vec<bfloat, 2>*>(w_ab + wr1 + size_t(hv0));
-                    const vec<bfloat, 2> wb = *reinterpret_cast<const device vec<bfloat, 2>*>(w_ab + wr1 + size_t(HV) + size_t(hv0));
-                    acc_a0 = fma(xv1, float(wa[0]), acc_a0);
-                    acc_a1 = fma(xv1, float(wa[1]), acc_a1);
-                    acc_b0 = fma(xv1, float(wb[0]), acc_b0);
-                    acc_b1 = fma(xv1, float(wb[1]), acc_b1);
+                        for (int r = 0; r < 4; ++r) {
+                            const float xv = float(x4[r]);
+                            const vec<bfloat, 2> w2 = *reinterpret_cast<const device vec<bfloat, 2>*>(
+                                w_ab + size_t(k + uint(r)) * w_str + col_off);
+                            a0 = fma(xv, float(w2[0]), a0);
+                            a1 = fma(xv, float(w2[1]), a1);
+                        }
+                    }
+                };
+
+                float acc0 = 0.0f;
+                float acc1 = 0.0f;
+                if constexpr (N_K_SG == 8) {
+                    const uint c_idx = k_sg * 16u + slot16;
+                    run_sub_pair(c_idx * sub_chunk, acc0, acc1);
+                } else {
+                    const uint c_even = (k_sg * 16u + slot16) * 2u;
+                    float e0, e1, o0, o1;
+                    run_sub_pair(c_even * sub_chunk, e0, e1);
+                    run_sub_pair((c_even + 1u) * sub_chunk, o0, o1);
+                    {
+#pragma clang fp reassociate(off)
+                        acc0 = e0 + o0;
+                        acc1 = e1 + o1;
+                    }
                 }
-            }
-            const float sa0 = simd_sum(acc_a0);
-            const float sb0 = simd_sum(acc_b0);
-            const float sa1 = simd_sum(acc_a1);
-            const float sb1 = simd_sum(acc_b1);
-            if (lane == 0u) {
-                smem.red_ab[sgid][0] = sa0;
-                smem.red_ab[sgid][1] = sb0;
-                smem.red_ab[sgid][2] = sa1;
-                smem.red_ab[sgid][3] = sb1;
+                {
+#pragma clang fp reassociate(off)
+                    acc0 += simd_shuffle_xor(acc0, ushort(1u));
+                    acc1 += simd_shuffle_xor(acc1, ushort(1u));
+                    acc0 += simd_shuffle_xor(acc0, ushort(2u));
+                    acc1 += simd_shuffle_xor(acc1, ushort(2u));
+                    acc0 += simd_shuffle_xor(acc0, ushort(4u));
+                    acc1 += simd_shuffle_xor(acc1, ushort(4u));
+                    acc0 += simd_shuffle_xor(acc0, ushort(8u));
+                    acc1 += simd_shuffle_xor(acc1, ushort(8u));
+                }
+                const float tot_b0 = simd_shuffle(acc0, ushort(16u));
+                const float tot_b1 = simd_shuffle(acc1, ushort(16u));
+                if (lane == 0u) {
+                    smem.red_ab[sgid][0] = acc0;
+                    smem.red_ab[sgid][1] = tot_b0;
+                    smem.red_ab[sgid][2] = acc1;
+                    smem.red_ab[sgid][3] = tot_b1;
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -311,17 +363,49 @@ struct GdnVerify1DispCore {
             }
         }
 
-        // Stage 2: A/B reduction -> decay g & beta + replay pg_b write.
+        // Stage 2: A/B binary-tree reduction across N_K_SG -> decay g & beta + replay pg_b write.
         if (lane == 0u && sgid < uint(2 * TL)) {
             const int t_ab = int(sgid >> 1);
             const uint h_loc = sgid & 1u;
             const uint h_ab = hv0 + h_loc;
-            float tot_a = 0.0f;
-            float tot_b = 0.0f;
-#pragma clang loop unroll(full)
-            for (int ks = 0; ks < N_K_SG; ++ks) {
-                tot_a += smem.red_ab[t_ab * N_K_SG + ks][h_loc * 2u];
-                tot_b += smem.red_ab[t_ab * N_K_SG + ks][h_loc * 2u + 1u];
+            const uint base = uint(t_ab * N_K_SG);
+            const uint ch_a = h_loc * 2u;
+            const uint ch_b = ch_a + 1u;
+            float tot_a;
+            float tot_b;
+            if constexpr (N_K_SG == 16) {
+#pragma clang fp reassociate(off)
+                const uint h_base = base + h_loc * 8u;
+                const float ua0 = smem.red_ab[h_base + 0u][0] + smem.red_ab[h_base + 1u][0];
+                const float ua1 = smem.red_ab[h_base + 2u][0] + smem.red_ab[h_base + 3u][0];
+                const float ua2 = smem.red_ab[h_base + 4u][0] + smem.red_ab[h_base + 5u][0];
+                const float ua3 = smem.red_ab[h_base + 6u][0] + smem.red_ab[h_base + 7u][0];
+                tot_a = (ua0 + ua1) + (ua2 + ua3);
+                const float ub0 = smem.red_ab[h_base + 0u][1] + smem.red_ab[h_base + 1u][1];
+                const float ub1 = smem.red_ab[h_base + 2u][1] + smem.red_ab[h_base + 3u][1];
+                const float ub2 = smem.red_ab[h_base + 4u][1] + smem.red_ab[h_base + 5u][1];
+                const float ub3 = smem.red_ab[h_base + 6u][1] + smem.red_ab[h_base + 7u][1];
+                tot_b = (ub0 + ub1) + (ub2 + ub3);
+            } else if constexpr (N_K_SG == 8) {
+#pragma clang fp reassociate(off)
+                const float ua0 = smem.red_ab[base + 0u][ch_a] + smem.red_ab[base + 1u][ch_a];
+                const float ua1 = smem.red_ab[base + 2u][ch_a] + smem.red_ab[base + 3u][ch_a];
+                const float ua2 = smem.red_ab[base + 4u][ch_a] + smem.red_ab[base + 5u][ch_a];
+                const float ua3 = smem.red_ab[base + 6u][ch_a] + smem.red_ab[base + 7u][ch_a];
+                tot_a = (ua0 + ua1) + (ua2 + ua3);
+                const float ub0 = smem.red_ab[base + 0u][ch_b] + smem.red_ab[base + 1u][ch_b];
+                const float ub1 = smem.red_ab[base + 2u][ch_b] + smem.red_ab[base + 3u][ch_b];
+                const float ub2 = smem.red_ab[base + 4u][ch_b] + smem.red_ab[base + 5u][ch_b];
+                const float ub3 = smem.red_ab[base + 6u][ch_b] + smem.red_ab[base + 7u][ch_b];
+                tot_b = (ub0 + ub1) + (ub2 + ub3);
+            } else {
+#pragma clang fp reassociate(off)
+                const float va0 = smem.red_ab[base + 0u][ch_a] + smem.red_ab[base + 1u][ch_a];
+                const float va1 = smem.red_ab[base + 2u][ch_a] + smem.red_ab[base + 3u][ch_a];
+                tot_a = va0 + va1;
+                const float vb0 = smem.red_ab[base + 0u][ch_b] + smem.red_ab[base + 1u][ch_b];
+                const float vb1 = smem.red_ab[base + 2u][ch_b] + smem.red_ab[base + 3u][ch_b];
+                tot_b = vb0 + vb1;
             }
             const bfloat av = bfloat(tot_a);
             const bfloat bv = bfloat(tot_b);
