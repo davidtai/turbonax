@@ -17,84 +17,6 @@
 
 namespace qs_hooks {
 
-/// Weighted atomic f32 scatter-add cooperative-tensor store epilogue (`.store` slot, `f32 -> f32`).
-/// For each valid cooperative-tensor element `(r, c)` at grouped row `sorted_row = m0 + r`,
-/// accumulates `y_out[scatter_indices[sorted_row], n0 + c] += route_weights[sorted_row] * acc`.
-struct NaxInt8MoeWeightedScatterStore {
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 dst = ctx.qs__op_scatter_indices[ctx.row_idx];
-        const float weighted = v * ctx.qs__op_route_weights[ctx.row_idx];
-        ctx.qs__op_y_out[(qs_u64)dst + (qs_u64)ctx.col_idx] += weighted;
-        return weighted;
-    }
-
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    template <qs_u32 BM, qs_u32 BN, qs_u32 CAP, typename Op, typename A0, typename B0, typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void store_tile(
-        thread Op&,
-        thread A0&,
-        thread B0&,
-        const thread float (&acc)[CAP],
-        const thread ushort (&rn_pack)[CAP],
-        ulong hm,
-        bool all_held,
-        bool over,
-        QS_CONST_REF(Bindings) b,
-        int row_end,
-        int N,
-        int m0,
-        int n0,
-        int rows,
-        int cols,
-        int /*ks*/
-    ) {
-        const float qnan = as_type<float>(0x7fc00000u);
-        device float* y_ptr = b.qs__op_y_out;
-        if (all_held) {
-#pragma clang loop unroll(full)
-            for (short i = 0; i < (short)CAP; ++i) {
-                const int r = (int)(rn_pack[i] >> 8u);
-                const int c = (int)(rn_pack[i] & 0xFFu);
-                if (r < rows && c < cols) {
-                    const qs_u32 sorted_row = (qs_u32)(m0 + r);
-                    const qs_u32 dst_tok = b.qs__op_scatter_indices[sorted_row];
-                    const float rw = b.qs__op_route_weights[sorted_row];
-                    const float val = over ? qnan : (acc[i] * rw);
-                    const size_t off = (size_t)dst_tok * (size_t)N + (size_t)(n0 + c);
-                    atomic_fetch_add_explicit(
-                        reinterpret_cast<device atomic_float*>(y_ptr + off),
-                        val,
-                        memory_order_relaxed
-                    );
-                }
-            }
-        } else {
-#pragma clang loop unroll(full)
-            for (short i = 0; i < (short)CAP; ++i) {
-                if (((hm >> i) & 1ul) != 0ul) {
-                    const int r = (int)(rn_pack[i] >> 8u);
-                    const int c = (int)(rn_pack[i] & 0xFFu);
-                    if (r < rows && c < cols) {
-                        const qs_u32 sorted_row = (qs_u32)(m0 + r);
-                        const qs_u32 dst_tok = b.qs__op_scatter_indices[sorted_row];
-                        const float rw = b.qs__op_route_weights[sorted_row];
-                        const float val = over ? qnan : (acc[i] * rw);
-                        const size_t off = (size_t)dst_tok * (size_t)N + (size_t)(n0 + c);
-                        atomic_fetch_add_explicit(
-                            reinterpret_cast<device atomic_float*>(y_ptr + off),
-                            val,
-                            memory_order_relaxed
-                        );
-                    }
-                }
-            }
-        }
-        (void)row_end;
-    }
-#endif
-};
-
 /// Overflow-flag companion node (`VT_F32 -> VT_U32`) chained ahead of `NaxInt8MoeDetI32ScatterStore`
 /// so `y_ovf` (`[1] u32`) and `y_row_ovf` (`[ceil(num_tokens / 32)] u32`) satisfy strict writable-buffer
 /// dtype typing alongside `y_acc` / `y_hi` (`i32`).
@@ -480,7 +402,7 @@ struct qs_i8_moe_unwrap_store<::QsChain<Pro, Mid, Epi>> {
 ///   for `is_direct_tensor` `int8_t` weights) into double-buffered padded `w_tg` (`6,144B`).
 /// - Folds per-block scales via `KFold::stage_moe_scales` + `KFold::fold_elem` with `WeightLoader::k_quantum == T::FG`.
 /// - Stores grouped `[total_assignments, N]` BF16 via `NaxStoreBf16` (clamped to `row_end`) or
-///   accumulates weighted `[num_tokens, N]` f32 via `NaxInt8MoeWeightedScatterStore`.
+///   accumulates deterministic Q31.22 `[num_tokens, N]` i32 via `NaxInt8MoeDetI32ScatterStore` / `NaxInt8MoeDet5ScatterStore`.
 struct NaxInt8MoeCore {
     template <typename Binding>
     static constexpr qs_u32 eff_sg_b() {

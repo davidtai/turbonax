@@ -33,14 +33,17 @@ pub const MoeWeightFormat = enum(u8) {
 
 pub const MoeEpilogueKind = enum(u8) {
     grouped_bf16,
+    /// Retired nondeterministic float-atomic scatter (always refused fail-closed with `error.UnsupportedComposition`).
     weighted_scatter_f32,
+    /// Unbounded deterministic Q31.22 (`DET_I32=2`, zero float atomics) hardware integer-atomic scatter.
+    det_i32_scatter,
 };
 
 pub const MoeGraphId = enum(u8) {
     moe_nt_bf16,
-    moe_nt_scatter_f32,
+    moe_nt_scatter_det_i32,
     moe_q4_g64_bf16,
-    moe_q4_g64_scatter_f32,
+    moe_q4_g64_scatter_det_i32,
 };
 
 pub const MoeWeightSpec = union(MoeWeightFormat) {
@@ -59,9 +62,18 @@ pub const MoeScatterEpilogue = struct {
     route_weights: qs.Tensor,
 };
 
+pub const MoeDetI32ScatterEpilogue = struct {
+    scatter_indices: qs.Tensor,
+    route_weights: qs.Tensor,
+    y_hi: qs.Tensor,
+    y_ovf: qs.Tensor,
+    y_row_ovf: qs.Tensor,
+};
+
 pub const MoeEpilogueSpec = union(MoeEpilogueKind) {
     grouped_bf16: void,
     weighted_scatter_f32: MoeScatterEpilogue,
+    det_i32_scatter: MoeDetI32ScatterEpilogue,
 
     pub fn kind(self: MoeEpilogueSpec) MoeEpilogueKind {
         return std.meta.activeTag(self);
@@ -134,9 +146,9 @@ fn makeMoeSelection(
 /// Complete static table of all 4 supported composable NAX BF16 MoE grouped-GEMM graphs.
 pub const SUPPORTED_MOE_COMPOSITIONS = [_]MoeGraphSelection{
     makeMoeSelection(.moe_nt_bf16, .dense_bf16_nt, .grouped_bf16, fusion_gen.nax_bf16_moe_nt_bf16_metal_fn, graphs.graph_nax_bf16_moe_nt_bf16, 1, false),
-    makeMoeSelection(.moe_nt_scatter_f32, .dense_bf16_nt, .weighted_scatter_f32, fusion_gen.nax_bf16_moe_nt_scatter_f32_metal_fn, graphs.graph_nax_bf16_moe_nt_scatter_f32, 1, false),
+    makeMoeSelection(.moe_nt_scatter_det_i32, .dense_bf16_nt, .det_i32_scatter, fusion_gen.nax_bf16_moe_nt_scatter_det_i32_metal_fn, graphs.graph_nax_bf16_moe_nt_scatter_det_i32, 1, false),
     makeMoeSelection(.moe_q4_g64_bf16, .mlx_q4_g64, .grouped_bf16, fusion_gen.nax_bf16_moe_q4_g64_bf16_metal_fn, graphs.graph_nax_bf16_moe_q4_g64_bf16, 64, true),
-    makeMoeSelection(.moe_q4_g64_scatter_f32, .mlx_q4_g64, .weighted_scatter_f32, fusion_gen.nax_bf16_moe_q4_g64_scatter_f32_metal_fn, graphs.graph_nax_bf16_moe_q4_g64_scatter_f32, 64, true),
+    makeMoeSelection(.moe_q4_g64_scatter_det_i32, .mlx_q4_g64, .det_i32_scatter, fusion_gen.nax_bf16_moe_q4_g64_scatter_det_i32_metal_fn, graphs.graph_nax_bf16_moe_q4_g64_scatter_det_i32, 64, true),
 };
 
 comptime {
@@ -161,11 +173,13 @@ pub fn selectMoeGraph(weight_format: MoeWeightFormat, epilogue: MoeEpilogueKind)
     return switch (weight_format) {
         .dense_bf16_nt => switch (epilogue) {
             .grouped_bf16 => SUPPORTED_MOE_COMPOSITIONS[0],
-            .weighted_scatter_f32 => SUPPORTED_MOE_COMPOSITIONS[1],
+            .det_i32_scatter => SUPPORTED_MOE_COMPOSITIONS[1],
+            .weighted_scatter_f32 => error.UnsupportedComposition,
         },
         .mlx_q4_g64 => switch (epilogue) {
             .grouped_bf16 => SUPPORTED_MOE_COMPOSITIONS[2],
-            .weighted_scatter_f32 => SUPPORTED_MOE_COMPOSITIONS[3],
+            .det_i32_scatter => SUPPORTED_MOE_COMPOSITIONS[3],
+            .weighted_scatter_f32 => error.UnsupportedComposition,
         },
         .fp8_block128, .mxfp4 => error.UnsupportedComposition,
     };
@@ -221,20 +235,20 @@ pub fn moeKernelBundle(graph_id: MoeGraphId) qs.KernelBundle {
             .msl_source = fusion_gen.nax_bf16_moe_nt_bf16_metal_msl,
             .math_mode = fusion_gen.nax_bf16_moe_nt_bf16_metal_math_mode,
         },
-        .moe_nt_scatter_f32 => .{
-            .fn_name_z = fusion_gen.nax_bf16_moe_nt_scatter_f32_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_moe_nt_scatter_f32_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_moe_nt_scatter_f32_metal_math_mode,
+        .moe_nt_scatter_det_i32 => .{
+            .fn_name_z = fusion_gen.nax_bf16_moe_nt_scatter_det_i32_metal_fn,
+            .msl_source = fusion_gen.nax_bf16_moe_nt_scatter_det_i32_metal_msl,
+            .math_mode = fusion_gen.nax_bf16_moe_nt_scatter_det_i32_metal_math_mode,
         },
         .moe_q4_g64_bf16 => .{
             .fn_name_z = fusion_gen.nax_bf16_moe_q4_g64_bf16_metal_fn,
             .msl_source = fusion_gen.nax_bf16_moe_q4_g64_bf16_metal_msl,
             .math_mode = fusion_gen.nax_bf16_moe_q4_g64_bf16_metal_math_mode,
         },
-        .moe_q4_g64_scatter_f32 => .{
-            .fn_name_z = fusion_gen.nax_bf16_moe_q4_g64_scatter_f32_metal_fn,
-            .msl_source = fusion_gen.nax_bf16_moe_q4_g64_scatter_f32_metal_msl,
-            .math_mode = fusion_gen.nax_bf16_moe_q4_g64_scatter_f32_metal_math_mode,
+        .moe_q4_g64_scatter_det_i32 => .{
+            .fn_name_z = fusion_gen.nax_bf16_moe_q4_g64_scatter_det_i32_metal_fn,
+            .msl_source = fusion_gen.nax_bf16_moe_q4_g64_scatter_det_i32_metal_msl,
+            .math_mode = fusion_gen.nax_bf16_moe_q4_g64_scatter_det_i32_metal_math_mode,
         },
     };
 }
@@ -268,6 +282,9 @@ pub const MoeArg = enum(u8) {
     scatter_indices = 6,
     route_weights = 7,
     y_out = 8,
+    y_hi = 9,
+    y_ovf = 10,
+    y_row_ovf = 11,
 };
 
 pub const MoeRoute = enum(u8) {
@@ -382,21 +399,44 @@ fn moeDims(
 
     var scat_elems: u64 = 0;
     var rw_elems: u64 = 0;
+    var y_hi_elems: u64 = 0;
+    var y_ovf_elems: u64 = 0;
+    var y_row_ovf_elems: u64 = 0;
     switch (scalars.epilogue) {
         .grouped_bf16 => {
-            if (facts.get(.scatter_indices) != null or facts.get(.route_weights) != null) return error.InvalidShape;
+            if (facts.get(.scatter_indices) != null or facts.get(.route_weights) != null or
+                facts.get(.y_hi) != null or facts.get(.y_ovf) != null or facts.get(.y_row_ovf) != null)
+            {
+                return error.InvalidShape;
+            }
             if (yf.dtype != .bfloat16) return error.InvalidDType;
             if (y_rows != total_assignments) return error.InvalidShape;
         },
-        .weighted_scatter_f32 => {
+        .weighted_scatter_f32 => return error.InvalidShape,
+        .det_i32_scatter => {
             const scf = facts.get(.scatter_indices) orelse return error.InvalidShape;
             const rwf = facts.get(.route_weights) orelse return error.InvalidShape;
-            if (yf.dtype != .float32) return error.InvalidDType;
+            const yhf = facts.get(.y_hi) orelse return error.InvalidShape;
+            const yof = facts.get(.y_ovf) orelse return error.InvalidShape;
+            const yrf = facts.get(.y_row_ovf) orelse return error.InvalidShape;
+            if (yf.dtype != .int32) return error.InvalidDType;
+            // Q31.22 int32 fast-path headroom: each term < 2^27, so <= 15 terms per output row guarantees
+            // |y_acc| < 15 * 2^27 < 2^31 (no signed int32 wrap).
+            if (@as(u64, total_assignments) > @as(u64, y_rows) * 15) return error.InvalidShape;
             if (scf.ndim != 1 or rwf.ndim != 1) return error.InvalidShape;
             if (try op_contract.checkedPosDimU32(scf.shape[0]) != total_assignments) return error.InvalidShape;
             if (try op_contract.checkedPosDimU32(rwf.shape[0]) != total_assignments) return error.InvalidShape;
+            if (yhf.ndim != 2 or try op_contract.checkedPosDimU32(yhf.shape[0]) != y_rows or try op_contract.checkedPosDimU32(yhf.shape[1]) != n) {
+                return error.InvalidShape;
+            }
+            if (yof.ndim != 1 or try op_contract.checkedPosDimU32(yof.shape[0]) < 1) return error.InvalidShape;
+            const row_words: u32 = ceilDivPos(y_rows, 32);
+            if (yrf.ndim != 1 or try op_contract.checkedPosDimU32(yrf.shape[0]) < row_words) return error.InvalidShape;
             scat_elems = @as(u64, total_assignments);
             rw_elems = @as(u64, total_assignments);
+            y_hi_elems = y_elems;
+            y_ovf_elems = 1;
+            y_row_ovf_elems = @as(u64, row_words);
         },
     }
 
@@ -418,6 +458,9 @@ fn moeDims(
             .scatter_indices = scat_elems,
             .route_weights = rw_elems,
             .y_out = y_elems,
+            .y_hi = y_hi_elems,
+            .y_ovf = y_ovf_elems,
+            .y_row_ovf = y_row_ovf_elems,
         }),
     };
 }
@@ -507,10 +550,40 @@ const SHARED_MOE_CONTRACT_ARGS: std.enums.EnumArray(MoeArg, op_contract.ArgContr
         .role = .buffer_rw,
         .required = true,
         .rank = op_contract.Rank.exact(2),
-        .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+        .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .int32 }),
         .dtype_as = null,
         .layout = .init(.{ .metal = .row_contiguous }),
         .extent = .exact,
+        .in_place_with = null,
+    },
+    .y_hi = .{
+        .role = .buffer_rw,
+        .required = false,
+        .rank = op_contract.Rank.exact(2),
+        .dtypes = op_contract.DTypeSet.only(.int32),
+        .dtype_as = null,
+        .layout = .init(.{ .metal = .row_contiguous }),
+        .extent = .exact,
+        .in_place_with = null,
+    },
+    .y_ovf = .{
+        .role = .buffer_rw,
+        .required = false,
+        .rank = op_contract.Rank.exact(1),
+        .dtypes = op_contract.DTypeSet.only(.uint32),
+        .dtype_as = null,
+        .layout = .init(.{ .metal = .row_contiguous }),
+        .extent = .at_least,
+        .in_place_with = null,
+    },
+    .y_row_ovf = .{
+        .role = .buffer_rw,
+        .required = false,
+        .rank = op_contract.Rank.exact(1),
+        .dtypes = op_contract.DTypeSet.only(.uint32),
+        .dtype_as = null,
+        .layout = .init(.{ .metal = .row_contiguous }),
+        .extent = .at_least,
         .in_place_with = null,
     },
 });
@@ -612,13 +685,19 @@ fn encodeMoeGraph(
         },
     }
     switch (epilogue) {
-        .grouped_bf16 => {},
-        .weighted_scatter_f32 => |sc| {
+        .grouped_bf16 => {
+            if (comptime optBufSlot(root, "y_out")) |slot| try enc.setTensor(y_out, slot);
+        },
+        .weighted_scatter_f32 => unreachable,
+        .det_i32_scatter => |sc| {
             if (comptime optBufSlot(root, "scatter_indices")) |slot| try enc.setTensorReadOnly(sc.scatter_indices, slot);
             if (comptime optBufSlot(root, "route_weights")) |slot| try enc.setTensorReadOnly(sc.route_weights, slot);
+            if (comptime optBufSlot(root, "y_hi")) |slot| try enc.setTensor(sc.y_hi, slot);
+            if (comptime optBufSlot(root, "y_ovf")) |slot| try enc.setTensor(sc.y_ovf, slot);
+            if (comptime optBufSlot(root, "y_row_ovf")) |slot| try enc.setTensor(sc.y_row_ovf, slot);
+            if (comptime optBufSlot(root, "y_acc")) |slot| try enc.setTensor(y_out, slot);
         },
     }
-    try enc.setTensor(y_out, comptime bufSlot(root, "y_out"));
     try enc.setValue(NaxBf16MoeParams, &plan.params, comptime paramsSlot(root));
     try enc.launchThreadgroups(ticket, plan.grid, plan.tg);
 }
@@ -660,10 +739,24 @@ pub fn encodeMoe(
     const scat_facts: ?op_contract.ArgFacts = switch (epilogue) {
         .grouped_bf16 => null,
         .weighted_scatter_f32 => |sc| sc.scatter_indices.facts(),
+        .det_i32_scatter => |sc| sc.scatter_indices.facts(),
     };
     const rw_facts: ?op_contract.ArgFacts = switch (epilogue) {
         .grouped_bf16 => null,
         .weighted_scatter_f32 => |sc| sc.route_weights.facts(),
+        .det_i32_scatter => |sc| sc.route_weights.facts(),
+    };
+    const y_hi_facts: ?op_contract.ArgFacts = switch (epilogue) {
+        .det_i32_scatter => |sc| sc.y_hi.facts(),
+        else => null,
+    };
+    const y_ovf_facts: ?op_contract.ArgFacts = switch (epilogue) {
+        .det_i32_scatter => |sc| sc.y_ovf.facts(),
+        else => null,
+    };
+    const y_row_ovf_facts: ?op_contract.ArgFacts = switch (epilogue) {
+        .det_i32_scatter => |sc| sc.y_row_ovf.facts(),
+        else => null,
     };
 
     const facts: op_contract.Facts(MoeArg) = .init(.{
@@ -676,6 +769,9 @@ pub fn encodeMoe(
         .scatter_indices = scat_facts,
         .route_weights = rw_facts,
         .y_out = y_out.facts(),
+        .y_hi = y_hi_facts,
+        .y_ovf = y_ovf_facts,
+        .y_row_ovf = y_row_ovf_facts,
     });
     const v = try validateForMoeGraph(selection.graph_id, &facts, .{
         .weight_format = weight.format(),
@@ -707,8 +803,8 @@ pub fn encodeMoe(
             epilogue,
             y_out,
         ),
-        .moe_nt_scatter_f32 => try encodeMoeGraph(
-            graphs.graph_nax_bf16_moe_nt_scatter_f32.single,
+        .moe_nt_scatter_det_i32 => try encodeMoeGraph(
+            graphs.graph_nax_bf16_moe_nt_scatter_det_i32.single,
             enc,
             v,
             compiled.pso,
@@ -731,8 +827,8 @@ pub fn encodeMoe(
             epilogue,
             y_out,
         ),
-        .moe_q4_g64_scatter_f32 => try encodeMoeGraph(
-            graphs.graph_nax_bf16_moe_q4_g64_scatter_f32.single,
+        .moe_q4_g64_scatter_det_i32 => try encodeMoeGraph(
+            graphs.graph_nax_bf16_moe_q4_g64_scatter_det_i32.single,
             enc,
             v,
             compiled.pso,
@@ -756,6 +852,7 @@ pub fn encodeMoe(
 test "nax_bf16 moe dispatch: zero defaults on all public MoE descriptor and contract structs" {
     inline for (.{
         MoeScatterEpilogue,
+        MoeDetI32ScatterEpilogue,
         MoeRoutingSpec,
         MoeGraphSelection,
         MoeDispatchPlan,
@@ -771,7 +868,7 @@ test "nax_bf16 moe dispatch: zero defaults on all public MoE descriptor and cont
     }
 }
 
-test "nax_bf16 moe dispatch: selectMoeGraph covers all 4 compositions and fails closed on unsupported pairs" {
+test "nax_bf16 moe dispatch: selectMoeGraph covers all 4 deterministic compositions and refuses float atomics" {
     var supported: usize = 0;
     var unsupported: usize = 0;
     for (std.enums.values(MoeWeightFormat)) |wf| {
@@ -788,12 +885,14 @@ test "nax_bf16 moe dispatch: selectMoeGraph covers all 4 compositions and fails 
         }
     }
     try std.testing.expectEqual(@as(usize, 4), supported);
-    try std.testing.expectEqual(@as(usize, 4), unsupported);
-    try std.testing.expectError(error.UnsupportedComposition, selectMoeGraph(.fp8_block128, .weighted_scatter_f32));
+    try std.testing.expectEqual(@as(usize, 8), unsupported);
+    try std.testing.expectError(error.UnsupportedComposition, selectMoeGraph(.mlx_q4_g64, .weighted_scatter_f32));
+    try std.testing.expectError(error.UnsupportedComposition, selectMoeGraph(.dense_bf16_nt, .weighted_scatter_f32));
+    try std.testing.expectError(error.UnsupportedComposition, selectMoeGraph(.fp8_block128, .det_i32_scatter));
 }
 
 test "nax_bf16 moe dispatch: planMoeDispatch grid math and op_contract headless validation" {
-    const plan = try planMoeDispatch(.mlx_q4_g64, .weighted_scatter_f32, 4, 24, 135, 128, 2);
+    const plan = try planMoeDispatch(.mlx_q4_g64, .det_i32_scatter, 4, 24, 135, 128, 2);
     try std.testing.expectEqual([3]u32{ 3, 2, 4 }, plan.grid);
     try std.testing.expectEqual([3]u32{ 32, 4, 1 }, plan.tg);
     try std.testing.expectEqual(@as(u32, 4), plan.params.num_experts);
@@ -824,6 +923,9 @@ test "nax_bf16 moe dispatch: planMoeDispatch grid math and op_contract headless 
         .scatter_indices = null,
         .route_weights = null,
         .y_out = y_t.facts(),
+        .y_hi = null,
+        .y_ovf = null,
+        .y_row_ovf = null,
     });
     const c_q4 = comptime moeGraphContract(.moe_q4_g64_bf16);
     const v = try op_contract.validate(&c_q4, .metal, &facts, .{
@@ -840,4 +942,52 @@ test "nax_bf16 moe dispatch: planMoeDispatch grid math and op_contract headless 
         error.UnvalidatedDispatch,
         op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.nax_bf16_moe_nt_bf16_metal_fn)),
     );
+
+    // Headless op_contract check for MoE Q4_G64 det_i32_scatter (incl. non-aliasing & dtype refusal)
+    const scat_t = try qs.Tensor.initContiguous(@ptrFromInt(0x7000), 0, null, &.{18}, .uint32);
+    const rw_t = try qs.Tensor.initContiguous(@ptrFromInt(0x8000), 0, null, &.{18}, .float32);
+    const y_acc_t = try qs.Tensor.initContiguous(@ptrFromInt(0x9000), 0, null, &.{ 10, 135 }, .int32);
+    const y_hi_t = try qs.Tensor.initContiguous(@ptrFromInt(0xA000), 0, null, &.{ 10, 135 }, .int32);
+    const y_ovf_t = try qs.Tensor.initContiguous(@ptrFromInt(0xB000), 0, null, &.{1}, .uint32);
+    const y_rovf_t = try qs.Tensor.initContiguous(@ptrFromInt(0xC000), 0, null, &.{1}, .uint32);
+    const det_facts: op_contract.Facts(MoeArg) = .init(.{
+        .expert_offsets = off_t.facts(),
+        .token_indices = tok_t.facts(),
+        .x_in = x_t.facts(),
+        .w0 = wq_t.facts(),
+        .w1 = ws_t.facts(),
+        .w2 = wb_t.facts(),
+        .scatter_indices = scat_t.facts(),
+        .route_weights = rw_t.facts(),
+        .y_out = y_acc_t.facts(),
+        .y_hi = y_hi_t.facts(),
+        .y_ovf = y_ovf_t.facts(),
+        .y_row_ovf = y_rovf_t.facts(),
+    });
+    const c_q4_det = comptime moeGraphContract(.moe_q4_g64_scatter_det_i32);
+    const vd = try op_contract.validate(&c_q4_det, .metal, &det_facts, .{
+        .weight_format = .mlx_q4_g64,
+        .epilogue = .det_i32_scatter,
+        .max_m_tiles_per_expert = 1,
+    });
+    try op_contract.checkBind(vd.ticket(), op_contract.pipelineKernelId(fusion_gen.nax_bf16_moe_q4_g64_scatter_det_i32_metal_fn));
+    var alias_facts = det_facts;
+    alias_facts.set(.y_hi, y_acc_t.facts());
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&c_q4_det, .metal, &alias_facts, .{
+        .weight_format = .mlx_q4_g64,
+        .epilogue = .det_i32_scatter,
+        .max_m_tiles_per_expert = 1,
+    }));
+
+    // Q31.22 headroom guard: refuse total_assignments > y_rows * 15 (e.g. 16 assignments for 1 token).
+    const y_acc_1 = try qs.Tensor.initContiguous(@ptrFromInt(0xD000), 0, null, &.{ 1, 135 }, .int32);
+    const y_hi_1 = try qs.Tensor.initContiguous(@ptrFromInt(0xE000), 0, null, &.{ 1, 135 }, .int32);
+    var ovf_topk_facts = det_facts;
+    ovf_topk_facts.set(.y_out, y_acc_1.facts());
+    ovf_topk_facts.set(.y_hi, y_hi_1.facts());
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&c_q4_det, .metal, &ovf_topk_facts, .{
+        .weight_format = .mlx_q4_g64,
+        .epilogue = .det_i32_scatter,
+        .max_m_tiles_per_expert = 1,
+    }));
 }

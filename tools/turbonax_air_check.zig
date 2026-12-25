@@ -132,7 +132,7 @@ const AirLintError = error{
 const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_bf16_gemm_q4_g64_bf16", 4 },
     .{ "nax_bf16_moe_q4_g64_bf16", 7 },
-    .{ "nax_bf16_moe_q4_g64_scatter_f32", 4 },
+    .{ "nax_bf16_moe_q4_g64_scatter_det_i32", 4 },
     .{ "nax_int8_gemm_hint4l_g16_bf16", 2 },
     .{ "nax_int8_gemm_i8_b256f_bf16", 2 },
     .{ "nax_int8_gemv_i8_b256f_m4_bf16", 1 },
