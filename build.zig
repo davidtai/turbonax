@@ -465,8 +465,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite and GDN L16 gate steps") orelse false;
-    const microbench_dir = b.option([]const u8, "microbench", "Path to external microbench core directory containing core.zig (required for GPU speed gates)");
+    const microbench_dir = b.option([]const u8, "microbench", "Path to external microbench core directory containing SHA-256 pinned core.zig, gputime.zig, pipeinfo_core.zig (required for GPU speed gates)");
     const mb_core_mod: *std.Build.Module = if (microbench_dir) |mb_dir| blk: {
+        if (microbenchPinRefusal(b, mb_dir)) |why| {
+            std.process.fatal("{s}", .{why});
+        }
         const mod = b.createModule(.{
             .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ mb_dir, "core.zig" }) },
             .target = target,
@@ -1830,6 +1833,31 @@ fn stampField(stamp: []const u8, key: []const u8) ?[]const u8 {
     while (it.next()) |kv| {
         const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
         if (std.mem.eql(u8, kv[0..eq], key)) return kv[eq + 1 ..];
+    }
+    return null;
+}
+
+const MICROBENCH_PINNED_FILES = [_]struct { name: []const u8, sha256: [64]u8 }{
+    .{ .name = "core.zig", .sha256 = "248f3f08e2e1f92210fe1c154cc0d8e57716669bac23ec61f6b6637cd3739c1a".* },
+    .{ .name = "gputime.zig", .sha256 = "298b0a49c659761041c9e207cc6bcf299718457aad68cd6301387ab398e18d81".* },
+    .{ .name = "pipeinfo_core.zig", .sha256 = "9ce42f42d19d875032d125f7d18ccced6c8e36ca09931daf948b8064723d1e76".* },
+};
+
+fn microbenchPinRefusal(b: *std.Build, mb_dir: []const u8) ?[]const u8 {
+    const io = b.graph.io;
+    for (MICROBENCH_PINNED_FILES) |entry| {
+        const full_path = b.pathJoin(&.{ mb_dir, entry.name });
+        b.dependOnFileContents(.{ .cwd_relative = full_path });
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, full_path, b.allocator, .limited(4 * 1024 * 1024)) catch |e|
+            return b.fmt("-Dmicrobench={s}: cannot read pinned file {s}: {t}", .{ mb_dir, entry.name, e });
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        const got_hex = std.fmt.bytesToHex(digest, .lower);
+        if (!std.mem.eql(u8, &got_hex, &entry.sha256)) {
+            return b.fmt("-Dmicrobench={s}: SHA-256 mismatch for {s}: got {s}, expected {s}", .{
+                mb_dir, entry.name, &got_hex, &entry.sha256,
+            });
+        }
     }
     return null;
 }

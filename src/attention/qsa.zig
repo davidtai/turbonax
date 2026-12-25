@@ -10866,11 +10866,10 @@ fn makeLaneOverlapBlocks(
     return mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ 1, @intCast(m_tot_u), kb }, 3, .int32);
 }
 
-/// Wave 3 parity & microbenchmark for `qsaGatherSdpaTreeBatch` (`TNX_QSA_TREE_MULTIQ=1` CH=256 and `=2` Multi-Q K37):
-///   a) Verifies 0-ULP repeat determinism + `max_abs < 1e-3` parity vs `MULTIQ=0` (`QSA_KERNEL == 34`) at
-///      `B=16, W=3, 4, 5` (`hq=16, hkv=2, hd=256, hist_len=4096, sel_k=2048`), covering tree & chain modes,
-///      mixed `p0 % 4`, `nb_blk_limit > 0`, shared + partial-overlap blocks, and zero-stride + strided paths.
-///   b) Runs a 20x warm GPU microbench at `B=16, W=4` and `B=16, W=5`, printing per-layer ms and 10-layer projected ms.
+/// Wave 3 parity for `qsaGatherSdpaTreeBatch` (`TNX_QSA_TREE_MULTIQ=1` CH=256 and `=2` Multi-Q K37):
+///   Verifies 0-ULP repeat determinism + `max_abs < 1e-3` parity vs `MULTIQ=0` (`QSA_KERNEL == 34`) at
+///   `B=16, W=3, 4, 5` (`hq=16, hkv=2, hd=256, hist_len=4096, sel_k=2048`), covering tree & chain modes,
+///   mixed `p0 % 4`, `nb_blk_limit > 0`, shared + partial-overlap blocks, and zero-stride + strided paths.
 pub fn runWave3QsaMultiQParity(st: mlx.mlx_stream) !void {
     if (!mlx.streamIsGpu(st)) return;
     const alloc = std.heap.c_allocator;
@@ -11038,11 +11037,10 @@ test "gpu-nax: wave3 qsa multiq parity" {
     try runWave3QsaMultiQParity(mlx.gpuStream());
 }
 
-/// Wave 7D parity & microbenchmark for `QSA_KERNEL == 37` balanced `8+8` chunking + `TNX_QSA_K37_FAST=1/2`
+/// Wave 7D parity for `QSA_KERNEL == 37` balanced `8+8` chunking + `TNX_QSA_K37_FAST=1/2`
 /// (`MAX_W` template + hoisted Q regs) + CPU `gids`/`vflags` pack in `qsaScoreDecodeWithExtraBatch`:
-///   a) Verifies 0-ULP bit-exact match of `8+8` + `K37_FAST=1` and `K37_FAST=2` vs `11+5` `K37` baseline
-///      at `B=16, W=4` and `B=16, W=5` (tree `ov85`/`same100`/`ov25`, chain mode, and strided fallback).
-///   b) Runs a 20x warm GPU microbench at `B=16, W=4` and `B=16, W=5`, printing per-layer ms and 10L projected ms.
+///   Verifies 0-ULP bit-exact match of `8+8` + `K37_FAST=1` and `K37_FAST=2` vs `11+5` `K37` baseline
+///   at `B=16, W=4` and `B=16, W=5` (tree `ov85`/`same100`/`ov25`, chain mode, and strided fallback).
 pub fn runWave7DQsaK37FastParity(st: mlx.mlx_stream) !void {
     if (!mlx.streamIsGpu(st)) return;
     const alloc = std.heap.c_allocator;

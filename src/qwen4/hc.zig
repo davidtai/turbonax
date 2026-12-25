@@ -9143,6 +9143,390 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             std.debug.print("gpu-nax hint8_hc: wave4b auto-scope L1_FAST=4 (M<=4) + L2_U2V=3 (M<=8, fallback M=16,32) parity -> ok\n", .{});
         }
 
+        // Wave 4B-1b rot_out parity: hcSiluRotUpMix2RotWithInj (rot_out_mode=1) & hcSiluRotUpMix2RotJhsWithInj (rot_out_mode=2)
+        // with TNX_HC_L2_U2V=1,2,3 (HC_MODE=17 + HC_MODE=19) across M=1,4,8 and rot_dt=bf16/f32.
+        for ([_]c_int{ 1, 4, 8 }) |m_rot| {
+            const h_r = try makeBf(alloc, 0x6B0 + @as(u64, @intCast(m_rot)), &.{ 1, m_rot, k_w }, 0.3, st);
+            defer _ = mlx.mlx_array_free(h_r);
+            const po_r = try makeBf(alloc, 0x6C0 + @as(u64, @intCast(m_rot)), &.{ 1, m_rot, hidden }, 0.25, st);
+            defer _ = mlx.mlx_array_free(po_r);
+            const pi_r = try makeBf(alloc, 0x6D0 + @as(u64, @intCast(m_rot)), &.{ 1, m_rot, hc, 1 }, 0.5, st);
+            defer _ = mlx.mlx_array_free(pi_r);
+
+            var nd_r = try launchNormRotDownFast(h_r, nw, q_dn.q, q_dn.s, iw_t, po_r, pi_r, hc, hidden, low, m_rot, eps, 8, false, st);
+            defer nd_r.deinit();
+
+            for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |rot_dt_t| {
+                for ([_]bool{ false, true }) |with_inj_r| {
+                    const injp_r: ?mlx.mlx_array = if (with_inj_r) nd_r.inj_part else null;
+                    // Legacy HC_MODE=3 reference: rot_out_mode=1 (non-JHS) & rot_out_mode=2 (JHS) via nsg_opt=8 bypass
+                    var ref_rot1 = try launchUpMixCoreWithNsg(nd_r.down_part, q_up.q, q_up.s, nd_r.n4, injp_r, hc, hidden, m_rot, true, 1, false, rot_dt_t, 8, st);
+                    defer ref_rot1.deinit();
+                    var ref_rot2 = try launchUpMixCoreWithNsg(nd_r.down_part, uq_jhs, us_jhs, nd_r.n4, injp_r, hc, hidden, m_rot, true, 2, true, rot_dt_t, 8, st);
+                    defer ref_rot2.deinit();
+
+                    for ([_]bool{ false, true }) |jhs_r| {
+                        const ref_r = if (jhs_r) ref_rot2 else ref_rot1;
+                        const uq_r = if (jhs_r) uq_jhs else q_up.q;
+                        const us_r = if (jhs_r) us_jhs else q_up.s;
+                        for ([_]c_int{ 1, 2, 3 }) |u2v_m| {
+                            var cand_r = try launchUpMixU2vWithRot(nd_r.down_part, uq_r, us_r, nd_r.n4, injp_r, hc, hidden, m_rot, true, jhs_r, rot_dt_t, u2v_m, false, st);
+                            defer cand_r.deinit();
+
+                            var ev_r_arr: [6]mlx.mlx_array = undefined;
+                            var n_ev_r: usize = 0;
+                            ev_r_arr[n_ev_r] = cand_r.mixed;
+                            n_ev_r += 1;
+                            ev_r_arr[n_ev_r] = ref_r.mixed;
+                            n_ev_r += 1;
+                            ev_r_arr[n_ev_r] = cand_r.mixed_rot;
+                            n_ev_r += 1;
+                            ev_r_arr[n_ev_r] = ref_r.mixed_rot;
+                            n_ev_r += 1;
+                            if (with_inj_r) {
+                                ev_r_arr[n_ev_r] = cand_r.inj;
+                                n_ev_r += 1;
+                                ev_r_arr[n_ev_r] = ref_r.inj;
+                                n_ev_r += 1;
+                            }
+                            const ev_r = mlx.mlx_vector_array_new_data(&ev_r_arr, n_ev_r);
+                            defer _ = mlx.mlx_vector_array_free(ev_r);
+                            try mlx.check(mlx.mlx_eval(ev_r));
+
+                            var dot_mr: f64 = 0;
+                            var na_mr: f64 = 0;
+                            var nb_mr: f64 = 0;
+                            var max_mr: f64 = 0;
+                            var dot_rr: f64 = 0;
+                            var na_rr: f64 = 0;
+                            var nb_rr: f64 = 0;
+                            var max_rr: f64 = 0;
+                            var has_nf = false;
+                            for (0..@intCast(m_rot * hidden)) |idx_r| {
+                                const ma: f64 = arrays.outAt(cand_r.mixed, .bfloat16, idx_r);
+                                const mb: f64 = arrays.outAt(ref_r.mixed, .bfloat16, idx_r);
+                                const ra: f64 = arrays.outAt(cand_r.mixed_rot, rot_dt_t, idx_r);
+                                const rb: f64 = arrays.outAt(ref_r.mixed_rot, rot_dt_t, idx_r);
+                                if (!std.math.isFinite(ma) or !std.math.isFinite(mb) or !std.math.isFinite(ra) or !std.math.isFinite(rb)) has_nf = true;
+                                dot_mr += ma * mb;
+                                na_mr += ma * ma;
+                                nb_mr += mb * mb;
+                                max_mr = @max(max_mr, @abs(ma - mb));
+                                dot_rr += ra * rb;
+                                na_rr += ra * ra;
+                                nb_rr += rb * rb;
+                                max_rr = @max(max_rr, @abs(ra - rb));
+                            }
+                            const cos_mr = dot_mr / (@sqrt(na_mr * nb_mr) + 1e-30);
+                            const cos_rr = dot_rr / (@sqrt(na_rr * nb_rr) + 1e-30);
+                            var max_ir: f64 = 0;
+                            if (with_inj_r) {
+                                for (0..@intCast(m_rot * hc)) |idx_i| {
+                                    const ia = arrays.outAt(cand_r.inj, .bfloat16, idx_i);
+                                    const ib = arrays.outAt(ref_r.inj, .bfloat16, idx_i);
+                                    if (!std.math.isFinite(ia) or !std.math.isFinite(ib)) has_nf = true;
+                                    max_ir = @max(max_ir, @abs(ia - ib));
+                                }
+                            }
+                            if (has_nf or !std.math.isFinite(cos_mr) or !std.math.isFinite(cos_rr) or cos_mr < 0.99999 or cos_rr < 0.99999 or max_mr > 1e-2 or max_rr > 1e-2 or max_ir > 0.0) {
+                                std.debug.print("hint8_hc wave4b rot_out parity M={d} dt={s} inj={any} jhs={any} u2v={d}: nf={any} cos_m={d:.6} max_m={e:.3} cos_r={d:.6} max_r={e:.3} inj_d={e:.3} -> FAIL\n", .{
+                                    m_rot, @tagName(rot_dt_t), with_inj_r, jhs_r, u2v_m, has_nf, cos_mr, max_mr, cos_rr, max_rr, max_ir,
+                                });
+                                return error.ParityTestFailed;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std.debug.print("gpu-nax hint8_hc: wave4b-1b rot_out (hcSiluRotUpMix2Rot* & Jhs*, U2V=1|2|3 + HC_MODE=19, M=1,4,8, bf16/f32) parity -> ok\n", .{});
+
+        // Wave 4B-2 parity & 8x repeat determinism:
+        //   1) TNX_HC_L1_FAST=3 (FAST3=1, [M, 4, 32] inj_part) paired with L2_NTG=0, L2_NTG=80, and U2V=1|2|3 across M=1,4,8,16,32,48,64
+        //   2) TNX_HC_L2_NTG=80 + hcNormRotDown / hcSiluRotUpMix2* M=1..64 parity
+        //   3) hcSiluRotUpMix2JhsWithInjRouterParts + hcReduceRouterPartsTopKGate parity vs hcSiluRotUpMix2JhsWithInj + stockRouterRef
+        {
+            const fused_moe = @import("../w8a8/hint8_moe_fused.zig");
+            const e_cnt_rp: c_int = 256;
+            const topk_rp: c_int = 8;
+            var wr_rp = try makeBf(alloc, 0x7A1, &.{ hidden, e_cnt_rp }, 0.08, st);
+            defer _ = mlx.mlx_array_free(wr_rp);
+            try fused_moe.tieExperts(&wr_rp, st);
+            const wsg_rp = try makeBf(alloc, 0x7A2, &.{ hidden, 1 }, 0.08, st);
+            defer _ = mlx.mlx_array_free(wsg_rp);
+            try mlx.check(mlx.mlx_array_eval(wr_rp));
+            try mlx.check(mlx.mlx_array_eval(wsg_rp));
+
+            for ([_]c_int{ 1, 4, 8, 16, 32, 48, 64 }) |m_ext| {
+                const h_e = try makeBf(alloc, 0x7B0 + @as(u64, @intCast(m_ext)), &.{ 1, m_ext, k_w }, 0.3, st);
+                defer _ = mlx.mlx_array_free(h_e);
+                const po_e = try makeBf(alloc, 0x7C0 + @as(u64, @intCast(m_ext)), &.{ 1, m_ext, hidden }, 0.25, st);
+                defer _ = mlx.mlx_array_free(po_e);
+                const pi_e = try makeBf(alloc, 0x7D0 + @as(u64, @intCast(m_ext)), &.{ 1, m_ext, hc, 1 }, 0.5, st);
+                defer _ = mlx.mlx_array_free(pi_e);
+
+                // Reference: default L1 (HC_MODE=8) + L2 (L2_NTG=0, NSG=4)
+                var nd_ref = try hcNormRotDownWithCfg(h_e, nw, q_dn.q, q_dn.s, iw_t, po_e, pi_e, hc, hidden, low, m_ext, eps, 8, 1, 2, st);
+                defer nd_ref.deinit();
+                var um_ref = try launchUpMixCoreWithCfg(nd_ref.down_part, uq_jhs, us_jhs, nd_ref.n4, nd_ref.inj_part, hc, hidden, m_ext, true, 0, true, .bfloat16, 4, 0, st);
+                defer um_ref.deinit();
+
+                // Public API M=1..64 sanity (default env)
+                var nd_pub = try hcNormRotDown(h_e, nw, q_dn.q, q_dn.s, iw_t, po_e, pi_e, hc, hidden, low, m_ext, eps, st);
+                defer nd_pub.deinit();
+                var um_pub = try hcSiluRotUpMix2JhsWithInj(nd_pub.down_part, uq_jhs, us_jhs, nd_pub.n4, nd_pub.inj_part, hc, hidden, m_ext, st);
+                defer um_pub.deinit();
+
+                // L1 FAST=3 + L2_NTG=80
+                var nd_f3 = try launchNormRotDownFastCore(h_e, nw, q_dn.q, q_dn.s, iw_t, po_e, pi_e, hc, hidden, low, m_ext, eps, 8, true, false, false, st);
+                defer nd_f3.deinit();
+                var um_ntg80 = try launchUpMixCoreWithCfg(nd_f3.down_part, uq_jhs, us_jhs, nd_f3.n4, nd_f3.inj_part, hc, hidden, m_ext, true, 0, true, .bfloat16, 4, 80, st);
+                defer um_ntg80.deinit();
+
+                // L1 FAST=3 + L2_NTG=0 & L1 FAST=3 + U2V=1,2,3 (M<=8 only)
+                var um_f3_l20 = try launchUpMixCoreWithCfg(nd_f3.down_part, uq_jhs, us_jhs, nd_f3.n4, nd_f3.inj_part, hc, hidden, m_ext, true, 0, true, .bfloat16, 4, 0, st);
+                defer um_f3_l20.deinit();
+
+                // L1 FAST=3 + hcSiluRotUpMix2JhsWithInjRouterParts + hcReduceRouterPartsTopKGate
+                var um_rp = try hcSiluRotUpMix2JhsWithInjRouterParts(nd_f3.down_part, uq_jhs, us_jhs, nd_f3.n4, nd_f3.inj_part, wr_rp, wsg_rp, hc, hidden, e_cnt_rp, m_ext, st);
+                defer um_rp.deinit();
+                var rt_rp = try hcReduceRouterPartsTopKGate(um_rp.r_part, um_rp.sg_part, topk_rp, .bfloat16, st);
+                defer rt_rp.deinit();
+
+                const ev_ext = mlx.mlx_vector_array_new_data(&.{
+                    um_ref.mixed,    um_ref.inj,      nd_ref.h_next,
+                    um_pub.mixed,    um_pub.inj,      nd_pub.h_next,
+                    um_ntg80.mixed,  um_ntg80.inj,    nd_f3.h_next,
+                    um_f3_l20.mixed, um_f3_l20.inj,
+                    um_rp.mixed,     um_rp.inj,
+                    rt_rp.inds_u32,  rt_rp.scores,    rt_rp.sg_logit,
+                }, 16);
+                defer _ = mlx.mlx_vector_array_free(ev_ext);
+                try mlx.check(mlx.mlx_eval(ev_ext));
+
+                const cand_pairs = [_]struct { name: []const u8, mx: mlx.mlx_array, ij: mlx.mlx_array }{
+                    .{ .name = "pub", .mx = um_pub.mixed, .ij = um_pub.inj },
+                    .{ .name = "f3+ntg80", .mx = um_ntg80.mixed, .ij = um_ntg80.inj },
+                    .{ .name = "f3+l2_0", .mx = um_f3_l20.mixed, .ij = um_f3_l20.inj },
+                    .{ .name = "f3+rp", .mx = um_rp.mixed, .ij = um_rp.inj },
+                };
+                for (cand_pairs) |cp| {
+                    var dot_e: f64 = 0;
+                    var na_e: f64 = 0;
+                    var nb_e: f64 = 0;
+                    var max_e: f64 = 0;
+                    var has_nf_e = false;
+                    for (0..@intCast(m_ext * hidden)) |idx_m| {
+                        const va: f64 = arrays.outAt(cp.mx, .bfloat16, idx_m);
+                        const vb: f64 = arrays.outAt(um_ref.mixed, .bfloat16, idx_m);
+                        if (!std.math.isFinite(va) or !std.math.isFinite(vb)) has_nf_e = true;
+                        dot_e += va * vb;
+                        na_e += va * va;
+                        nb_e += vb * vb;
+                        max_e = @max(max_e, @abs(va - vb));
+                    }
+                    const cos_e = dot_e / (@sqrt(na_e * nb_e) + 1e-30);
+                    var max_ie: f64 = 0;
+                    for (0..@intCast(m_ext * hc)) |idx_i| {
+                        const ia = arrays.outAt(cp.ij, .bfloat16, idx_i);
+                        const ib = arrays.outAt(um_ref.inj, .bfloat16, idx_i);
+                        if (!std.math.isFinite(ia) or !std.math.isFinite(ib)) has_nf_e = true;
+                        max_ie = @max(max_ie, @abs(ia - ib));
+                    }
+                    if (has_nf_e or !std.math.isFinite(cos_e) or cos_e < 0.99999 or max_e > 1e-2 or max_ie > 1e-3) {
+                        std.debug.print("hint8_hc wave4b2 M={d} {s}: nf={any} cos={d:.6} max_m={e:.3} max_inj={e:.3} -> FAIL\n", .{
+                            m_ext, cp.name, has_nf_e, cos_e, max_e, max_ie,
+                        });
+                        return error.ParityTestFailed;
+                    }
+                }
+                if (m_ext <= 8) {
+                    var um_f3_u1 = try launchUpMixU2v(nd_f3.down_part, uq_jhs, us_jhs, nd_f3.n4, nd_f3.inj_part, hc, hidden, m_ext, true, true, 1, false, st);
+                    defer um_f3_u1.deinit();
+                    var um_f3_u2 = try launchUpMixU2v(nd_f3.down_part, uq_jhs, us_jhs, nd_f3.n4, nd_f3.inj_part, hc, hidden, m_ext, true, true, 2, false, st);
+                    defer um_f3_u2.deinit();
+                    var um_f3_u3 = try launchUpMixU2v(nd_f3.down_part, uq_jhs, us_jhs, nd_f3.n4, nd_f3.inj_part, hc, hidden, m_ext, true, true, 3, false, st);
+                    defer um_f3_u3.deinit();
+                    const ev_u2v = mlx.mlx_vector_array_new_data(&.{
+                        um_f3_u1.mixed, um_f3_u1.inj,
+                        um_f3_u2.mixed, um_f3_u2.inj,
+                        um_f3_u3.mixed, um_f3_u3.inj,
+                    }, 6);
+                    defer _ = mlx.mlx_vector_array_free(ev_u2v);
+                    try mlx.check(mlx.mlx_eval(ev_u2v));
+                    for ([_]struct { name: []const u8, mx: mlx.mlx_array, ij: mlx.mlx_array }{
+                        .{ .name = "f3+u2v1", .mx = um_f3_u1.mixed, .ij = um_f3_u1.inj },
+                        .{ .name = "f3+u2v2", .mx = um_f3_u2.mixed, .ij = um_f3_u2.inj },
+                        .{ .name = "f3+u2v3", .mx = um_f3_u3.mixed, .ij = um_f3_u3.inj },
+                    }) |cp| {
+                        var dot_e: f64 = 0;
+                        var na_e: f64 = 0;
+                        var nb_e: f64 = 0;
+                        var max_e: f64 = 0;
+                        var has_nf_e = false;
+                        for (0..@intCast(m_ext * hidden)) |idx_m| {
+                            const va: f64 = arrays.outAt(cp.mx, .bfloat16, idx_m);
+                            const vb: f64 = arrays.outAt(um_ref.mixed, .bfloat16, idx_m);
+                            if (!std.math.isFinite(va) or !std.math.isFinite(vb)) has_nf_e = true;
+                            dot_e += va * vb;
+                            na_e += va * va;
+                            nb_e += vb * vb;
+                            max_e = @max(max_e, @abs(va - vb));
+                        }
+                        const cos_e = dot_e / (@sqrt(na_e * nb_e) + 1e-30);
+                        var max_ie: f64 = 0;
+                        for (0..@intCast(m_ext * hc)) |idx_i| {
+                            const ia = arrays.outAt(cp.ij, .bfloat16, idx_i);
+                            const ib = arrays.outAt(um_ref.inj, .bfloat16, idx_i);
+                            if (!std.math.isFinite(ia) or !std.math.isFinite(ib)) has_nf_e = true;
+                            max_ie = @max(max_ie, @abs(ia - ib));
+                        }
+                        if (has_nf_e or !std.math.isFinite(cos_e) or cos_e < 0.99999 or max_e > 1e-2 or max_ie > 1e-3) {
+                            std.debug.print("hint8_hc wave4b2 M={d} {s}: nf={any} cos={d:.6} max_m={e:.3} max_inj={e:.3} -> FAIL\n", .{
+                                m_ext, cp.name, has_nf_e, cos_e, max_e, max_ie,
+                            });
+                            return error.ParityTestFailed;
+                        }
+                    }
+                } else {
+                    if (canUseUpMixU2v(hc, hidden, m_ext, 1) or canUseUpMixU2v(hc, hidden, m_ext, 2) or canUseUpMixU2v(hc, hidden, m_ext, 3)) {
+                        return error.ParityTestFailed;
+                    }
+                }
+                for (0..@intCast(m_ext * k_w)) |idx_h| {
+                    if (arrays.outAt(nd_f3.h_next, .bfloat16, idx_h) != arrays.outAt(nd_ref.h_next, .bfloat16, idx_h) or
+                        arrays.outAt(nd_pub.h_next, .bfloat16, idx_h) != arrays.outAt(nd_ref.h_next, .bfloat16, idx_h))
+                    {
+                        std.debug.print("hint8_hc wave4b2 h_next bit mismatch M={d} idx={d} -> FAIL\n", .{ m_ext, idx_h });
+                        return error.ParityTestFailed;
+                    }
+                }
+
+                // Router parity vs stockRouterRef on um_ntg80.mixed (in <=16 row chunks for M > 16)
+                var mx_2d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(mx_2d);
+                try mlx.check(mlx.mlx_reshape(&mx_2d, um_ntg80.mixed, &.{ m_ext, hidden }, 2, st));
+                var r_off: c_int = 0;
+                while (r_off < m_ext) {
+                    const r_cnt: c_int = @as(c_int, @min(16, m_ext - r_off));
+                    var x_sl = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(x_sl);
+                    try mlx.check(mlx.mlx_slice(&x_sl, mx_2d, &[_]c_int{ r_off, 0 }, 2, &[_]c_int{ r_off + r_cnt, hidden }, 2, &[_]c_int{ 1, 1 }, 2, st));
+                    var logits_ref = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(logits_ref);
+                    try mlx.check(mlx.mlx_matmul(&logits_ref, x_sl, wr_rp, st));
+                    const rt_ref = try fused_moe.stockRouterRef(st, logits_ref, topk_rp, .bfloat16);
+                    defer _ = mlx.mlx_array_free(rt_ref.inds);
+                    defer _ = mlx.mlx_array_free(rt_ref.norm_scores);
+                    var inds_ref = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(inds_ref);
+                    try mlx.check(mlx.mlx_astype(&inds_ref, rt_ref.inds, .uint32, st));
+                    var sg_ref = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sg_ref);
+                    try mlx.check(mlx.mlx_matmul(&sg_ref, x_sl, wsg_rp, st));
+                    const ev_rt = mlx.mlx_vector_array_new_data(&.{ inds_ref, rt_ref.norm_scores, sg_ref }, 3);
+                    defer _ = mlx.mlx_vector_array_free(ev_rt);
+                    try mlx.check(mlx.mlx_eval(ev_rt));
+
+                    const inds_rp_ptr = mlx.mlx_array_data_uint32(rt_rp.inds_u32) orelse return error.ParityTestFailed;
+                    const inds_ref_ptr = mlx.mlx_array_data_uint32(inds_ref) orelse return error.ParityTestFailed;
+                    var ri: c_int = 0;
+                    while (ri < r_cnt) : (ri += 1) {
+                        const g_row: usize = @intCast(r_off + ri);
+                        const l_row: usize = @intCast(ri);
+                        const sg_a: f64 = arrays.outAt(rt_rp.sg_logit, .bfloat16, g_row);
+                        const sg_b: f64 = arrays.outAt(sg_ref, .bfloat16, l_row);
+                        if (!std.math.isFinite(sg_a) or @abs(sg_a - sg_b) > 2e-2) {
+                            std.debug.print("hint8_hc router_parts sg_logit M={d} row={d}: got={d:.4} ref={d:.4} -> FAIL\n", .{ m_ext, g_row, sg_a, sg_b });
+                            return error.ParityTestFailed;
+                        }
+                        var ki: usize = 0;
+                        while (ki < @as(usize, @intCast(topk_rp))) : (ki += 1) {
+                            const gi = g_row * @as(usize, @intCast(topk_rp)) + ki;
+                            const li = l_row * @as(usize, @intCast(topk_rp)) + ki;
+                            const sc_a: f64 = arrays.outAt(rt_rp.scores, .bfloat16, gi);
+                            const sc_b: f64 = arrays.outAt(rt_ref.norm_scores, .bfloat16, li);
+                            if (inds_rp_ptr[gi] != inds_ref_ptr[li] or !std.math.isFinite(sc_a) or @abs(sc_a - sc_b) > 2e-2) {
+                                std.debug.print("hint8_hc router_parts topk M={d} row={d} k={d}: idx=({d},{d}) sc=({d:.4},{d:.4}) -> FAIL\n", .{
+                                    m_ext, g_row, ki, inds_rp_ptr[gi], inds_ref_ptr[li], sc_a, sc_b,
+                                });
+                                return error.ParityTestFailed;
+                            }
+                        }
+                    }
+                    r_off += r_cnt;
+                }
+            }
+
+            // 8x repeat bit-for-bit determinism gate across M=1,4,8,16,32,48,64
+            for ([_]c_int{ 1, 4, 8, 16, 32, 48, 64 }) |m_det8| {
+                const h_d8 = try makeBf(alloc, 0x7E0 + @as(u64, @intCast(m_det8)), &.{ 1, m_det8, k_w }, 0.3, st);
+                defer _ = mlx.mlx_array_free(h_d8);
+                const po_d8 = try makeBf(alloc, 0x7E8 + @as(u64, @intCast(m_det8)), &.{ 1, m_det8, hidden }, 0.25, st);
+                defer _ = mlx.mlx_array_free(po_d8);
+                const pi_d8 = try makeBf(alloc, 0x7F0 + @as(u64, @intCast(m_det8)), &.{ 1, m_det8, hc, 1 }, 0.5, st);
+                defer _ = mlx.mlx_array_free(pi_d8);
+
+                var base_nd = try launchNormRotDownFastCore(h_d8, nw, q_dn.q, q_dn.s, iw_t, po_d8, pi_d8, hc, hidden, low, m_det8, eps, 8, true, false, false, st);
+                defer base_nd.deinit();
+                var base_rp = try hcSiluRotUpMix2JhsWithInjRouterParts(base_nd.down_part, uq_jhs, us_jhs, base_nd.n4, base_nd.inj_part, wr_rp, wsg_rp, hc, hidden, e_cnt_rp, m_det8, st);
+                defer base_rp.deinit();
+                var base_rt = try hcReduceRouterPartsTopKGate(base_rp.r_part, base_rp.sg_part, topk_rp, .bfloat16, st);
+                defer base_rt.deinit();
+                const ev_b8 = mlx.mlx_vector_array_new_data(&.{ base_nd.h_next, base_rp.mixed, base_rp.inj, base_rt.inds_u32, base_rt.scores, base_rt.sg_logit }, 6);
+                defer _ = mlx.mlx_vector_array_free(ev_b8);
+                try mlx.check(mlx.mlx_eval(ev_b8));
+                const base_inds = mlx.mlx_array_data_uint32(base_rt.inds_u32) orelse return error.ParityTestFailed;
+
+                for (0..8) |rep_i| {
+                    var r_nd = try launchNormRotDownFastCore(h_d8, nw, q_dn.q, q_dn.s, iw_t, po_d8, pi_d8, hc, hidden, low, m_det8, eps, 8, true, false, false, st);
+                    defer r_nd.deinit();
+                    var r_rp = try hcSiluRotUpMix2JhsWithInjRouterParts(r_nd.down_part, uq_jhs, us_jhs, r_nd.n4, r_nd.inj_part, wr_rp, wsg_rp, hc, hidden, e_cnt_rp, m_det8, st);
+                    defer r_rp.deinit();
+                    var r_rt = try hcReduceRouterPartsTopKGate(r_rp.r_part, r_rp.sg_part, topk_rp, .bfloat16, st);
+                    defer r_rt.deinit();
+                    const ev_r8 = mlx.mlx_vector_array_new_data(&.{ r_nd.h_next, r_rp.mixed, r_rp.inj, r_rt.inds_u32, r_rt.scores, r_rt.sg_logit }, 6);
+                    defer _ = mlx.mlx_vector_array_free(ev_r8);
+                    try mlx.check(mlx.mlx_eval(ev_r8));
+                    const r_inds = mlx.mlx_array_data_uint32(r_rt.inds_u32) orelse return error.ParityTestFailed;
+
+                    for (0..@intCast(m_det8 * k_w)) |idx_h| {
+                        if (arrays.outAt(r_nd.h_next, .bfloat16, idx_h) != arrays.outAt(base_nd.h_next, .bfloat16, idx_h)) {
+                            std.debug.print("hint8_hc 8x det FAIL h_next M={d} rep={d} idx={d}\n", .{ m_det8, rep_i, idx_h });
+                            return error.ParityTestFailed;
+                        }
+                    }
+                    for (0..@intCast(m_det8 * hidden)) |idx_m| {
+                        if (arrays.outAt(r_rp.mixed, .bfloat16, idx_m) != arrays.outAt(base_rp.mixed, .bfloat16, idx_m)) {
+                            std.debug.print("hint8_hc 8x det FAIL mixed M={d} rep={d} idx={d}\n", .{ m_det8, rep_i, idx_m });
+                            return error.ParityTestFailed;
+                        }
+                    }
+                    for (0..@intCast(m_det8 * hc)) |idx_i| {
+                        if (arrays.outAt(r_rp.inj, .bfloat16, idx_i) != arrays.outAt(base_rp.inj, .bfloat16, idx_i)) {
+                            std.debug.print("hint8_hc 8x det FAIL inj M={d} rep={d} idx={d}\n", .{ m_det8, rep_i, idx_i });
+                            return error.ParityTestFailed;
+                        }
+                    }
+                    for (0..@intCast(m_det8 * topk_rp)) |idx_k| {
+                        if (r_inds[idx_k] != base_inds[idx_k] or
+                            arrays.outAt(r_rt.scores, .bfloat16, idx_k) != arrays.outAt(base_rt.scores, .bfloat16, idx_k))
+                        {
+                            std.debug.print("hint8_hc 8x det FAIL topk M={d} rep={d} idx={d}\n", .{ m_det8, rep_i, idx_k });
+                            return error.ParityTestFailed;
+                        }
+                    }
+                    for (0..@intCast(m_det8)) |idx_s| {
+                        if (arrays.outAt(r_rt.sg_logit, .bfloat16, idx_s) != arrays.outAt(base_rt.sg_logit, .bfloat16, idx_s)) {
+                            std.debug.print("hint8_hc 8x det FAIL sg_logit M={d} rep={d} idx={d}\n", .{ m_det8, rep_i, idx_s });
+                            return error.ParityTestFailed;
+                        }
+                    }
+                }
+            }
+            std.debug.print("gpu-nax hint8_hc: wave4b2 FAST3 + L2_NTG=80 + RouterParts (M=1..64, 8x repeat det) -> ok\n", .{});
+        }
+
     }
 
     // BF16 2-launch decode HC parity (`bf16HcNormDown` + `bf16HcSiluUpMix` at M=1,4 with/without write and with/without inject)
@@ -10461,12 +10845,10 @@ test "gpu-nax: qwen4/hc: bugfix HC and QSA parity" {
     try runBugfixHcQsaParity(mlx.gpuStream());
 }
 
-/// Wave 7D parity & microbenchmark for `hcSmallMDownSplitK` (`HC_MODE == 22`) with `TNX_HC_SMALLM_DOWN_BN=32`
+/// Wave 7D parity for `hcSmallMDownSplitK` (`HC_MODE == 22`) with `TNX_HC_SMALLM_DOWN_BN=32`
 /// (128 TGs: `BN=32, NSG=4, SPLIT_K=16`) vs default `BN=64` (64 TGs: `BN=64, NSG=8, SPLIT_K=16`):
-///   a) Verifies 0-ULP bit-exact `down_part` and full `hcSmallMNax` (`h_next`, `mixed`, `inj`) at `M=32` and `M=64`,
-///      including a non-contiguous sliced `h_in` view to confirm safe elision of redundant `mlx_contiguous` nodes.
-///   b) Measures 20x warm timing at `M=64` for both Launch 2 (`hcSmallMDownSplitK`) and full `hcSmallMNax`,
-///      printing per-site ms and 81-site projected ms.
+///   Verifies 0-ULP bit-exact `down_part` and full `hcSmallMNax` (`h_next`, `mixed`, `inj`) at `M=32` and `M=64`,
+///   including a non-contiguous sliced `h_in` view to confirm safe elision of redundant `mlx_contiguous` nodes.
 pub fn runWave7DHcDownBn32Parity(st: mlx.mlx_stream) !void {
     if (!mlx.streamIsGpu(st) or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -10560,14 +10942,12 @@ test "gpu-nax: qwen4/hc: wave7d smallm down bn32 parity" {
     try runWave7DHcDownBn32Parity(mlx.gpuStream());
 }
 
-/// Wave 9 HC 4->3->2 launch fusion parity + 81-site pipelined async benchmark:
-///   a) Across M in {32, 48, 64, 80, 128} and all 4 (with_write, with_inj) combos:
-///      - 3-launch (`TNX_HC_SMALLM_FUSE_L34=1`, `HC_MODE == 24`): 0-ULP bit-exact `h_next`, `mixed`, `inj` vs 4-launch baseline.
-///      - 2-launch (`TNX_HC_SMALLM_FUSE_L12=1|2` + `FUSE_L34=1`, `HC_MODE == 25 + 24`):
-///        0-ULP `h_next` & `inj`, `cos >= 0.99999` & `max_abs <= 1e-2` on `mixed`, plus 4x 0-ULP bit-exact repeat.
-///      - Non-contiguous strided `h_in` view (with_write=true/false) -> 0-ULP vs contiguous.
-///   b) Pipelined 81-site async GPU benchmark at M=64 (4-layer weight ring buffer, 81 chained sites, ONE `mlx_eval` at end;
-///      3x warmup, 10x timed average) comparing 4-launch vs 3-launch vs 2-launch (BM=16/128TG & BM=32/64TG).
+/// Wave 9 HC 4->3->2 launch fusion parity:
+///   Across M in {32, 48, 64, 80, 128} and all 4 (with_write, with_inj) combos:
+///   - 3-launch (`TNX_HC_SMALLM_FUSE_L34=1`, `HC_MODE == 24`): 0-ULP bit-exact `h_next`, `mixed`, `inj` vs 4-launch baseline.
+///   - 2-launch (`TNX_HC_SMALLM_FUSE_L12=1|2` + `FUSE_L34=1`, `HC_MODE == 25 + 24`):
+///     0-ULP `h_next` & `inj`, `cos >= 0.99999` & `max_abs <= 1e-2` on `mixed`, plus 4x 0-ULP bit-exact repeat.
+///   - Non-contiguous strided `h_in` view (with_write=true/false) -> 0-ULP vs contiguous.
 pub fn runWave9HcFusionParity(st: mlx.mlx_stream) !void {
     if (!mlx.streamIsGpu(st) or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -10769,13 +11149,11 @@ test "gpu-nax: qwen4/hc: wave9 hc fusion parity" {
     try runWave9HcFusionParity(mlx.gpuStream());
 }
 
-/// Wave 10A: Law-3 `HC_MODE == 6` `UP_BN=32` weight-read amortization + native `M<=256` `hcSmallMNax` parity & benchmark:
+/// Wave 10A: Law-3 `HC_MODE == 6` `UP_BN=32` weight-read amortization + native `M<=256` `hcSmallMNax` parity:
 ///   a) Verifies `MLX_SERVE_QWEN4_HC_SMALLM_MAX_M` gating (default 128, opt-in 256).
 ///   b) Across `M in {17, 32, 48, 64, 80, 128, 256}` and all 4 `(with_write, with_inj)` combos:
 ///      0-ULP bit-exact parity of `(UP_BN=32, UP_BM=32)` and `(UP_BN=32, UP_BM=64)` vs baseline `(UP_BN=64, UP_BM=16)`,
 ///      plus safe `UP_BM=16` clamp -> `BM=32` when `UP_BN=32`, and `DOWN_BN=32` vs `DOWN_BN=64` at `M=128, 256`.
-///   c) Pipelined 81-site async GPU benchmark at `M=64`, `M=128`, and `M=256` (4-layer weight ring buffer,
-///      ONE `mlx_eval` per 81-site chain; 3x warmup, 10x avg) comparing `(BN=64, BM=16)` vs `(BN=32, BM=32)` vs `(BN=32, BM=64)`.
 pub fn runWave10HcBn32Parity(st: mlx.mlx_stream) !void {
     if (!mlx.streamIsGpu(st) or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;

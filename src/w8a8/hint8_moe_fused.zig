@@ -13988,10 +13988,10 @@ pub fn runWave5yMoeParityAndBench(st: mlx.mlx_stream) !bool {
                 if (q_mm != 0 or s_mm != 0) {
                     std.debug.print("[Wave5Y] S1 MODE36 PIPE_T={s} M36_OVERLAP={s} parity FAIL: q_mm={d} s_mm={d}\n", .{ s1arm.pipe, s1arm.ov, q_mm, s_mm });
                     ok = false;
+                } else {
+                    std.debug.print("  [Wave5Y] S1 MODE36 PIPE_T={s} M36_OVERLAP={s} (E=256,K=2048,INTER=512,M=8192): 0-ULP exact\n", .{ s1arm.pipe, s1arm.ov });
                 }
             }
-
-            std.debug.print("  [Wave5Y] S1 MODE36 PIPE_T={s} M36_OVERLAP={s} (E=256,K=2048,INTER=512,M=8192): 0-ULP exact\n", .{ s1arm.pipe, s1arm.ov });
         }
         _ = setenv("TNX_MOE_S1_DIRECT_PIPE", "1", 1);
         _ = setenv("TNX_MOE_S1_M36_OVERLAP", "0", 1);
@@ -14027,9 +14027,9 @@ pub fn runWave5yMoeParityAndBench(st: mlx.mlx_stream) !bool {
             if (mm != 0) {
                 std.debug.print("[Wave5Y] S2 MODE2 {s} parity FAIL: mismatches={d}\n", .{ arm.label, mm });
                 ok = false;
+            } else {
+                std.debug.print("  [Wave5Y] S2 MODE2 DET5 {s} (E=256,K=2048,INTER=512,M=8192): 0-ULP exact\n", .{arm.label});
             }
-
-            std.debug.print("  [Wave5Y] S2 MODE2 DET5 {s} (E=256,K=2048,INTER=512,M=8192): 0-ULP exact\n", .{arm.label});
         }
     }
 

@@ -11107,10 +11107,256 @@ pub fn runParityTests(s: mlx.mlx_stream) !void {
     ok = (try checkNlut16FastDecodeParity(s)) and ok;
     try runWave5bMoeS2Parity(s);
     try runWave5dMoeParity(s);
+    try runNlut16DecodeParity(s);
     std.debug.print("gpu-nax hint4_moe: unpack, decode GEMV, Stage2 wsum, prefill coop NAX & scatter parity (G16, G32 & G16-M8) -> {s}\n", .{
         if (ok) "ok" else "FAIL",
     });
     if (!ok) return error.ParityTestFailed;
+}
+
+/// E=256 NLUT16 decode & grouped parity checks:
+///   1. V0 and V1 unpack 0-ULP parity against host LUT (`checkUnpackParityFullU8`) for GU and DN banks.
+///   2. Fused `SwigluRot+InlineShared` vs 2-dispatch baseline across `M=1,4,8` and `fm=0..3` on zero-copy views.
+///   3. `M=32` grouped MODE 17 parity vs MODE 7 ref (`mod_exp=256,160`), 8x 0-ULP repeat determinism,
+///      and `s2_iters=2,4` exact match.
+fn runNlut16DecodeParity(s: mlx.mlx_stream) !void {
+    const alloc = std.heap.c_allocator;
+    const n_exp: usize = 256;
+    const k_dim: usize = 2048;
+    const inter: usize = 512;
+    const topk: usize = 8;
+
+    var prng = std.Random.DefaultPrng.init(0x517cc1b727220a99);
+    const w_gu_buf = try alloc.alloc(u8, n_exp * (2 * inter) * (k_dim / 2));
+    defer alloc.free(w_gu_buf);
+    prng.fill(w_gu_buf);
+    const ms_gu_buf = try alloc.alloc(u64, n_exp * (2 * inter) * (k_dim / 256));
+    defer alloc.free(ms_gu_buf);
+    prng.fill(std.mem.sliceAsBytes(ms_gu_buf));
+    const ws_gu_buf = try alloc.alloc(f32, n_exp * (2 * inter) * (k_dim / 256));
+    defer alloc.free(ws_gu_buf);
+    @memset(ws_gu_buf, 0.01);
+
+    const w_dn_buf = try alloc.alloc(u8, n_exp * k_dim * (inter / 2));
+    defer alloc.free(w_dn_buf);
+    prng.fill(w_dn_buf);
+    const ms_dn_buf = try alloc.alloc(u64, n_exp * k_dim * (inter / 256));
+    defer alloc.free(ms_dn_buf);
+    prng.fill(std.mem.sliceAsBytes(ms_dn_buf));
+    const ws_dn_buf = try alloc.alloc(f32, n_exp * k_dim * (inter / 256));
+    defer alloc.free(ws_dn_buf);
+    @memset(ws_dn_buf, 0.01);
+
+    const w_gu = mlx.mlx_array_new_data(w_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(2 * inter), @intCast(k_dim / 2) }, 3, .uint8);
+    defer _ = mlx.mlx_array_free(w_gu);
+    const ms_gu = mlx.mlx_array_new_data(ms_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(2 * inter), @intCast(k_dim / 256) }, 3, .uint64);
+    defer _ = mlx.mlx_array_free(ms_gu);
+    const ws_gu = mlx.mlx_array_new_data(ws_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(2 * inter), @intCast(k_dim / 256) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(ws_gu);
+
+    const w_dn = mlx.mlx_array_new_data(w_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(inter / 2) }, 3, .uint8);
+    defer _ = mlx.mlx_array_free(w_dn);
+    const ms_dn = mlx.mlx_array_new_data(ms_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(inter / 256) }, 3, .uint64);
+    defer _ = mlx.mlx_array_free(ms_dn);
+    const ws_dn = mlx.mlx_array_new_data(ws_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(inter / 256) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(ws_dn);
+
+    const w_sdn_b = try alloc.alloc(i8, k_dim * inter);
+    defer alloc.free(w_sdn_b);
+    prng.fill(std.mem.sliceAsBytes(w_sdn_b));
+    const ws_sdn_b = try alloc.alloc(f32, (inter / 256) * k_dim);
+    defer alloc.free(ws_sdn_b);
+    @memset(ws_sdn_b, 0.004);
+
+    const w_sdn_a = mlx.mlx_array_new_data(w_sdn_b.ptr, &[_]c_int{ @intCast(k_dim), @intCast(inter) }, 2, .int8);
+    defer _ = mlx.mlx_array_free(w_sdn_a);
+    const ws_sdn_a = mlx.mlx_array_new_data(ws_sdn_b.ptr, &[_]c_int{ @intCast(inter / 256), @intCast(k_dim) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(ws_sdn_a);
+
+    const banks = [_]mlx.mlx_array{ w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, w_sdn_a, ws_sdn_a };
+    const ev_banks = mlx.mlx_vector_array_new_data(&banks, banks.len);
+    try mlx.check(mlx.mlx_eval(ev_banks));
+    _ = mlx.mlx_vector_array_free(ev_banks);
+
+    const w_gu_v = try zeroCopyOneExpertView(w_gu, 2 * inter, k_dim / 2, s);
+    defer _ = mlx.mlx_array_free(w_gu_v);
+    const ms_gu_v = try zeroCopyOneExpertView(ms_gu, 2 * inter, k_dim / 256, s);
+    defer _ = mlx.mlx_array_free(ms_gu_v);
+    const ws_gu_v = try zeroCopyOneExpertView(ws_gu, 2 * inter, k_dim / 256, s);
+    defer _ = mlx.mlx_array_free(ws_gu_v);
+    const w_dn_v = try zeroCopyOneExpertView(w_dn, k_dim, inter / 2, s);
+    defer _ = mlx.mlx_array_free(w_dn_v);
+    const ms_dn_v = try zeroCopyOneExpertView(ms_dn, k_dim, inter / 256, s);
+    defer _ = mlx.mlx_array_free(ms_dn_v);
+    const ws_dn_v = try zeroCopyOneExpertView(ws_dn, k_dim, inter / 256, s);
+    defer _ = mlx.mlx_array_free(ws_dn_v);
+    const views = [_]mlx.mlx_array{ w_gu_v, ms_gu_v, ws_gu_v, w_dn_v, ms_dn_v, ws_dn_v };
+    const ev_views = mlx.mlx_vector_array_new_data(&views, views.len);
+    try mlx.check(mlx.mlx_eval(ev_views));
+    _ = mlx.mlx_vector_array_free(ev_views);
+
+    // 1. 0-ULP unpack parity against host LUT (GS=16, N_LUT=16) for both V0 and V1 at E=256
+    for ([_]bool{ false, true }) |use_v1| {
+        if (!(try checkUnpackParityFullU8(w_gu, ms_gu, w_gu_buf, ms_gu_buf, n_exp, 2 * inter, k_dim, use_v1, s))) {
+            return error.ParityTestFailed;
+        }
+        if (!(try checkUnpackParityFullU8(w_dn, ms_dn, w_dn_buf, ms_dn_buf, n_exp, k_dim, inter, use_v1, s))) {
+            return error.ParityTestFailed;
+        }
+    }
+
+    // 2. Fused SwigluRot+InlineShared vs 2-dispatch baseline across M=1,4,8 on zero-copy views
+    for ([_]usize{ 1, 4, 8 }) |m_dec| {
+        const total_pairs = m_dec * topk;
+
+        const gu_all_buf = try alloc.alloc(f32, (total_pairs + m_dec) * (2 * inter));
+        defer alloc.free(gu_all_buf);
+        fillNormal(gu_all_buf, 0x8350 + m_dec, true);
+        for (gu_all_buf) |*gp| gp.* *= 0.05;
+        const gu_all_f32 = mlx.mlx_array_new_data(gu_all_buf.ptr, &[_]c_int{ @intCast(total_pairs + m_dec), @intCast(2 * inter) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(gu_all_f32);
+        var gu_all_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gu_all_bf);
+        try mlx.check(mlx.mlx_astype(&gu_all_bf, gu_all_f32, .bfloat16, s));
+
+        const gate_buf = try alloc.alloc(f32, m_dec);
+        defer alloc.free(gate_buf);
+        @memset(gate_buf, 0.25);
+        const gate_f32 = mlx.mlx_array_new_data(gate_buf.ptr, &[_]c_int{ @intCast(m_dec), 1 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(gate_f32);
+        var gate_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gate_bf);
+        try mlx.check(mlx.mlx_astype(&gate_bf, gate_f32, .bfloat16, s));
+
+        const scores_buf = try alloc.alloc(f32, total_pairs);
+        defer alloc.free(scores_buf);
+        @memset(scores_buf, 1.0 / @as(f32, @floatFromInt(topk)));
+        const scores_f32 = mlx.mlx_array_new_data(scores_buf.ptr, &[_]c_int{@intCast(total_pairs)}, 1, .float32);
+        defer _ = mlx.mlx_array_free(scores_f32);
+        var scores_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(scores_bf);
+        try mlx.check(mlx.mlx_astype(&scores_bf, scores_f32, .bfloat16, s));
+
+        const idx_tmp = try alloc.alloc(u32, total_pairs);
+        defer alloc.free(idx_tmp);
+        for (0..total_pairs) |pi| idx_tmp[pi] = @intCast(pi % n_exp);
+        const inds_0 = mlx.mlx_array_new_data(idx_tmp.ptr, &[_]c_int{@intCast(total_pairs)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(inds_0);
+
+        const pre_eval = [_]mlx.mlx_array{ gu_all_bf, gate_bf, scores_bf, inds_0 };
+        const ev_pre = mlx.mlx_vector_array_new_data(&pre_eval, pre_eval.len);
+        try mlx.check(mlx.mlx_eval(ev_pre));
+        _ = mlx.mlx_vector_array_free(ev_pre);
+
+        const rot_ref = try hint8_moe_fused.swigluRotHint8(gu_all_bf, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(rot_ref);
+        const y2_2d_ref = try moeGemvHint4lStage2WeightedSumInlineSharedMode(rot_ref, w_dn_v, ms_dn_v, ws_dn_v, inds_0, scores_bf, w_sdn_a, ws_sdn_a, gate_bf, @intCast(m_dec), @intCast(k_dim), @intCast(inter), @intCast(topk), 16, .bfloat16, 0, s);
+        defer _ = mlx.mlx_array_free(y2_2d_ref);
+        for ([_]u8{ 0, 1, 2, 3 }) |fm_chk| {
+            const y2_f_chk = try moeGemvHint4lStage2SwigluRotInlineSharedMode(gu_all_bf, w_dn_v, ms_dn_v, ws_dn_v, inds_0, scores_bf, w_sdn_a, ws_sdn_a, gate_bf, @intCast(m_dec), @intCast(k_dim), @intCast(inter), @intCast(topk), 16, .bfloat16, fm_chk, s);
+            defer _ = mlx.mlx_array_free(y2_f_chk);
+            const d_chk = try checkMaxDiff(y2_f_chk, y2_2d_ref, m_dec * k_dim, .bfloat16, s);
+            if (!fastDiffOk("S2-swrot-inline-shared", fm_chk, k_dim, m_dec, .bfloat16, d_chk.max_abs)) {
+                return error.ParityTestFailed;
+            }
+        }
+    }
+
+    // 3. M=32 Grouped HINT4L-G16 (MODE 17) parity + 8x 0-ULP repeat vs MODE 7 ref
+    {
+        const m_g: usize = 32;
+        const g_pairs: usize = m_g * topk;
+        const x_g_buf = try alloc.alloc(f32, m_g * k_dim);
+        defer alloc.free(x_g_buf);
+        fillNormal(x_g_buf, 0x9100, true);
+        const x_g_f32 = mlx.mlx_array_new_data(x_g_buf.ptr, &[_]c_int{ @intCast(m_g), @intCast(k_dim) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x_g_f32);
+        var x_g_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_g_bf);
+        try mlx.check(mlx.mlx_astype(&x_g_bf, x_g_f32, .bfloat16, s));
+
+        const act_g_buf = try alloc.alloc(f32, g_pairs * inter);
+        defer alloc.free(act_g_buf);
+        fillNormal(act_g_buf, 0x9200, true);
+        const act_g_f32 = mlx.mlx_array_new_data(act_g_buf.ptr, &[_]c_int{ @intCast(g_pairs), @intCast(inter) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(act_g_f32);
+        var act_g_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(act_g_bf);
+        try mlx.check(mlx.mlx_astype(&act_g_bf, act_g_f32, .bfloat16, s));
+
+        const sc_g_buf = try alloc.alloc(f32, g_pairs);
+        defer alloc.free(sc_g_buf);
+        @memset(sc_g_buf, 1.0 / @as(f32, @floatFromInt(topk)));
+        const sc_g_f32 = mlx.mlx_array_new_data(sc_g_buf.ptr, &[_]c_int{@intCast(g_pairs)}, 1, .float32);
+        defer _ = mlx.mlx_array_free(sc_g_f32);
+        var sc_g_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc_g_bf);
+        try mlx.check(mlx.mlx_astype(&sc_g_bf, sc_g_f32, .bfloat16, s));
+
+        const ind_g_buf = try alloc.alloc(u32, g_pairs);
+        defer alloc.free(ind_g_buf);
+        for ([_]usize{ n_exp, 160 }) |mod_exp| {
+            for (0..g_pairs) |pi| ind_g_buf[pi] = @intCast((pi * 37 + 13) % mod_exp);
+            const ind_g_arr = mlx.mlx_array_new_data(ind_g_buf.ptr, &[_]c_int{@intCast(g_pairs)}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(ind_g_arr);
+
+            var grp32 = try hint8_moe_fused.moeGroupSmallM(ind_g_arr, @intCast(g_pairs), @intCast(n_exp), s);
+            defer grp32.deinit();
+
+            const y1_ref = try moeGroupedGemvHint4lB256Mode(x_g_bf, w_gu_v, ms_gu_v, ws_gu_v, &grp32, null, @intCast(g_pairs), @intCast(2 * inter), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, false, s);
+            defer _ = mlx.mlx_array_free(y1_ref);
+            const y1_fst = try moeGroupedGemvHint4lB256Mode(x_g_bf, w_gu_v, ms_gu_v, ws_gu_v, &grp32, null, @intCast(g_pairs), @intCast(2 * inter), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, s);
+            defer _ = mlx.mlx_array_free(y1_fst);
+            const d_g1 = try checkMaxDiff(y1_fst, y1_ref, g_pairs * 2 * inter, .bfloat16, s);
+            if (!(d_g1.max_abs <= 1e-2 or d_g1.rel_l2 <= 5e-3)) {
+                std.debug.print("h4l-grp32 S1 parity fail mod_exp={d} max={e:.3} rel={e:.3}\n", .{ mod_exp, d_g1.max_abs, d_g1.rel_l2 });
+                return error.ParityTestFailed;
+            }
+
+            const y2_ref = try moeGroupedGemvHint4lB256Mode(act_g_bf, w_dn_v, ms_dn_v, ws_dn_v, &grp32, sc_g_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, false, s);
+            defer _ = mlx.mlx_array_free(y2_ref);
+            const y2_fst = try moeGroupedGemvHint4lB256Mode(act_g_bf, w_dn_v, ms_dn_v, ws_dn_v, &grp32, sc_g_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, s);
+            defer _ = mlx.mlx_array_free(y2_fst);
+            const d_g2 = try checkMaxDiff(y2_fst, y2_ref, g_pairs * k_dim, .bfloat16, s);
+            if (!(d_g2.max_abs <= 1e-2 or d_g2.rel_l2 <= 5e-3)) {
+                std.debug.print("h4l-grp32 S2 parity fail mod_exp={d} max={e:.3} rel={e:.3}\n", .{ mod_exp, d_g2.max_abs, d_g2.rel_l2 });
+                return error.ParityTestFailed;
+            }
+
+            for (0..8) |_| {
+                const y1_d = try moeGroupedGemvHint4lB256Mode(x_g_bf, w_gu_v, ms_gu_v, ws_gu_v, &grp32, null, @intCast(g_pairs), @intCast(2 * inter), @intCast(k_dim), @intCast(topk), true, 16, .bfloat16, true, s);
+                defer _ = mlx.mlx_array_free(y1_d);
+                const dd1 = try checkMaxDiff(y1_d, y1_fst, g_pairs * 2 * inter, .bfloat16, s);
+                if (dd1.max_abs != 0.0) {
+                    std.debug.print("h4l-grp32 det fail S1 mod_exp={d} dd1={e:.3}\n", .{ mod_exp, dd1.max_abs });
+                    return error.ParityTestFailed;
+                }
+                const y2_d = try moeGroupedGemvHint4lB256Mode(act_g_bf, w_dn_v, ms_dn_v, ws_dn_v, &grp32, sc_g_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, s);
+                defer _ = mlx.mlx_array_free(y2_d);
+                const dd2 = try checkMaxDiff(y2_d, y2_fst, g_pairs * k_dim, .bfloat16, s);
+                if (dd2.max_abs != 0.0) {
+                    std.debug.print("h4l-grp32 det fail S2 mod_exp={d} dd2={e:.3}\n", .{ mod_exp, dd2.max_abs });
+                    return error.ParityTestFailed;
+                }
+            }
+
+            for ([_]c_int{ 2, 4 }) |s2i_chk| {
+                const y2_si = try moeGroupedGemvHint4lB256ModeWithIters(act_g_bf, w_dn_v, ms_dn_v, ws_dn_v, &grp32, sc_g_bf, @intCast(g_pairs), @intCast(k_dim), @intCast(inter), @intCast(topk), false, 16, .bfloat16, true, s2i_chk, s);
+                defer _ = mlx.mlx_array_free(y2_si);
+                const d_si = try checkMaxDiff(y2_si, y2_ref, g_pairs * k_dim, .bfloat16, s);
+                if (!(d_si.max_abs <= 1e-2 or d_si.rel_l2 <= 5e-3)) {
+                    std.debug.print("h4l-grp32 S2 s2_iters={d} parity fail mod_exp={d} max={e:.3} rel={e:.3}\n", .{ s2i_chk, mod_exp, d_si.max_abs, d_si.rel_l2 });
+                    return error.ParityTestFailed;
+                }
+                const d_si_exact = try checkMaxDiff(y2_si, y2_fst, g_pairs * k_dim, .bfloat16, s);
+                if (d_si_exact.max_abs != 0.0) {
+                    std.debug.print("h4l-grp32 S2 s2_iters={d} mismatch vs s2_iters=1 mod_exp={d} max={e:.3}\n", .{ s2i_chk, mod_exp, d_si_exact.max_abs });
+                    return error.ParityTestFailed;
+                }
+            }
+        }
+    }
+    std.debug.print("gpu-nax hint4_moe: E=256 V0/V1 unpack 0-ULP + SwigluRot+InlineShared + M=32 grouped MODE 17 (8x det) parity -> ok\n", .{});
 }
 
 fn verifyArraysBitExactU8(tag: []const u8, got_arr: mlx.mlx_array, ref_arr: mlx.mlx_array, elems: usize, st: mlx.mlx_stream) !bool {

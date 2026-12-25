@@ -8136,7 +8136,7 @@ pub fn runBugfixEpilogueParity(st: mlx.mlx_stream) !void {
     std.debug.print("gpu-nax epilogue: bugfix parity (softplus a=+100 M6/M11 + gdnDecodeBatch + EPIQ_FAST=2 0-ULP + idx_q RD32/64/128) -> ok\n", .{});
 }
 
-/// GPU parity + 30-layer warm microbenchmark for Wave 4 GDN batch optimizations (`B=16, W=4` and `B=16, W=5`):
+/// GPU parity for Wave 4 GDN batch optimizations (`B=16, W=4` and `B=16, W=5`):
 ///   1. `gdnCommitBatchFromIn` (`STATE_OUT == 2` + `FROM_IN == 1`) vs `gdnCommitBatch` (`STATE_OUT == 3` + `FROM_IN == 0`):
 ///      0-ULP bit-for-bit across mixed `path_lens` (including `L_safe == 1` and `L_safe == W`), all-root `L_safe == 1`, and 0-ULP repeat.
 ///   2. `gdnVerifyTreeBatchSingleDispatchI8` (`OUT_I8 == 1`) vs `OUT_I8 == 0 -> quantizeI8(h=0)`:
