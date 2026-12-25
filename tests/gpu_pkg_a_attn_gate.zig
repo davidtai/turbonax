@@ -58,11 +58,42 @@ fn makeStridedView4(base: qs.Tensor, shape: [4]i32, strides: [4]i64) qs.Tensor {
     return v;
 }
 
+fn rintF32(x: f32) i32 {
+    const fl = @floor(x);
+    const diff = x - fl;
+    if (diff > 0.5) return @intFromFloat(fl + 1.0);
+    if (diff < 0.5) return @intFromFloat(fl);
+    const i: i32 = @intFromFloat(fl);
+    return if (@mod(i, 2) == 0) i else i + 1;
+}
+
+/// Counts exact host-predicted int8 code flips between `v / sc` and `v * (1 / sc)` on contiguous bf16 blocks.
+fn countHostDivideFlips(bf16_vals: []const u16, block_elems: usize, eps: f32) usize {
+    var flips: usize = 0;
+    const n_blocks = bf16_vals.len / block_elems;
+    for (0..n_blocks) |bi| {
+        const blk = bf16_vals[bi * block_elems ..][0..block_elems];
+        var amax: f32 = 0.0;
+        for (blk) |b| amax = @max(amax, @abs(bf16ToF32(b)));
+        const sc = @max(amax, eps) / 127.0;
+        const inv = 1.0 / sc;
+        for (blk) |b| {
+            const v = bf16ToF32(b);
+            const q_div = std.math.clamp(rintF32(v / sc), -127, 127);
+            const q_mul = std.math.clamp(rintF32(v * inv), -127, 127);
+            if (q_div != q_mul) flips += 1;
+        }
+    }
+    return flips;
+}
+
 /// Ported verbatim from `src/attention/nax_attention.zig:tieBlocks`:
 /// fills `block`-element chunks with bf16 values whose int8 codes differ between `x / sc` and
-/// `x * (1 / sc)`, followed by one block below the `1e-6` scale floor.
-fn tieBlocks(rnd: std.Random, v: []f32, block: usize) void {
+/// `x * (1 / sc)` (`blk[0] = a` is each block's absmax), followed by one block below the `1e-6`
+/// scale floor. Returns the planted tie count (sum of `at - 1` across non-floor blocks).
+fn tieBlocks(rnd: std.Random, v: []f32, block: usize) usize {
     const n = v.len / block;
+    var planted_ties: usize = 0;
     for (0..n - 1) |bi| {
         const a: f32 = 1.0 + @as(f32, @floatFromInt(rnd.uintLessThan(u32, 64))) / 64.0;
         const sc = a / 127.0;
@@ -78,25 +109,33 @@ fn tieBlocks(rnd: std.Random, v: []f32, block: usize) void {
             blk[at] = if (at % 2 == 0) x else -x;
             at += 1;
         }
+        planted_ties += at - 1;
     }
     for (v[(n - 1) * block ..][0..block]) |*x| x.* = rnd.floatNorm(f32) * 1e-8;
+    return planted_ties;
 }
 
+const QuantPinData = struct {
+    vals: []f32,
+    planted_ties: usize,
+};
+
 /// Ported verbatim from `src/attention/nax_attention.zig:quantPinInput`.
-fn quantPinInput(allocator: std.mem.Allocator, rnd: std.Random, h: usize, l: usize, d: usize, rows: usize, key: bool) ![]f32 {
+fn quantPinInput(allocator: std.mem.Allocator, rnd: std.Random, h: usize, l: usize, d: usize, rows: usize, key: bool) !QuantPinData {
     const v = try allocator.alloc(f32, h * l * d);
     for (v) |*x| x.* = rnd.floatNorm(f32) * 0.4;
     const head = l * d;
+    var planted_ties: usize = 0;
     if (!key) {
-        for (0..h) |hh| tieBlocks(rnd, v[hh * head ..][0 .. l / rows * rows * d], rows * d);
-        return v;
+        for (0..h) |hh| planted_ties += tieBlocks(rnd, v[hh * head ..][0 .. l / rows * rows * d], rows * d);
+        return .{ .vals = v, .planted_ties = planted_ties };
     }
     for (v[0..head], 0..) |*x, i| x.* += 2.0 * @as(f32, @floatFromInt(i % d)) / @as(f32, @floatFromInt(d)) - 1.0;
     const half = v[head..][0 .. l / 2 * d];
-    tieBlocks(rnd, half[0 .. half.len / (rows * d) * rows * d], rows * d);
+    planted_ties += tieBlocks(rnd, half[0 .. half.len / (rows * d) * rows * d], rows * d);
     for (v[head + half.len ..][0..half.len], half) |*m, x| m.* = -x;
     for (v[2 * head ..][0..head]) |*x| x.* = rnd.floatNorm(f32) * 1e-8;
-    return v;
+    return .{ .vals = v, .planted_ties = planted_ties };
 }
 
 /// FNV-1a 64-bit hash over `(i32(codes), f32(scales))` matching `src/attention/nax_attention.zig:quantHash`.
@@ -487,7 +526,7 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         const root = attn.graphs.graph_attn_dense_nax_dk192_dv128_wn2_bf16.single;
-        enc.setPipeline(mut_pso);
+        try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mut_pso);
         try enc.setTensorReadOnly(q, comptime attn.common.bufSlot(root, "q"));
         try enc.setTensorReadOnly(k, comptime attn.common.bufSlot(root, "k"));
         try enc.setTensorReadOnly(v, comptime attn.common.bufSlot(root, "v"));
@@ -496,7 +535,7 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
         try enc.setTensor(y_mut_g.view, comptime attn.common.bufSlot(root, "out"));
         try enc.setTensor(st_out, comptime attn.common.bufSlot(root, "state_out"));
         try enc.setValue(attn.AttnDenseNaxParams, &p, comptime attn.common.paramsSlot(root));
-        try enc.dispatchThreadgroups(.{ 2, 4, 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 2, 4, 1 }, .{ 128, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -777,7 +816,7 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + HKV>1 + stride
             const root = attn.graphs.graph_attn_dense_nax_256q8_wm4_bf16.single;
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            enc.setPipeline(mut_pso);
+            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mut_pso);
             try enc.setTensorReadOnly(qi, comptime attn.common.bufSlot(root, "qi"));
             try enc.setTensorReadOnly(ki, comptime attn.common.bufSlot(root, "ki"));
             try enc.setTensorReadOnly(qs_t, comptime attn.common.bufSlot(root, "qs"));
@@ -788,7 +827,7 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + HKV>1 + stride
             try enc.setTensor(y_mut_g.view, comptime attn.common.bufSlot(root, "out"));
             try enc.setTensor(st_out, comptime attn.common.bufSlot(root, "state_out"));
             try enc.setValue(attn.AttnDenseNax256Q8Params, &p, comptime attn.common.paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ 1, 6, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 1, 6, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1075,7 +1114,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            enc.setPipeline(mp_pso);
+            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mp_pso);
             try enc.setTensorReadOnly(q, comptime attn.common.bufSlot(root, "q"));
             try enc.setTensorReadOnly(k, comptime attn.common.bufSlot(root, "k"));
             try enc.setTensorReadOnly(v, comptime attn.common.bufSlot(root, "v"));
@@ -1083,7 +1122,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             try enc.setTensor(pma_m, comptime attn.common.bufSlot(root, "pm"));
             try enc.setTensor(pla_m, comptime attn.common.bufSlot(root, "pl"));
             try enc.setValue(attn.AttnLanePartialParams, &pp, comptime attn.common.paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ 4, plan.ca, attn.common.ceilDivPos(plan.sga, plan.sg) }, .{ 32 * plan.sg, 1, 1 });
+            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 4, plan.ca, attn.common.ceilDivPos(plan.sga, plan.sg) }, .{ 32 * plan.sg, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1105,7 +1144,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            enc.setPipeline(mt_pso);
+            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mt_pso);
             try enc.setTensorReadOnly(q, comptime attn.common.bufSlot(root, "q"));
             try enc.setTensorReadOnly(k, comptime attn.common.bufSlot(root, "k"));
             try enc.setTensorReadOnly(v, comptime attn.common.bufSlot(root, "v"));
@@ -1118,7 +1157,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             try enc.setTensor(pmb_m, comptime attn.common.bufSlot(root, "pm"));
             try enc.setTensor(plb_m, comptime attn.common.bufSlot(root, "pl"));
             try enc.setValue(attn.AttnLaneTailParams, &pt, comptime attn.common.paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ 4, plan.ncb, plan.w }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 4, plan.ncb, plan.w }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1150,7 +1189,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            enc.setPipeline(mm_pso);
+            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mm_pso);
             try enc.setTensorReadOnly(poa_ok, comptime attn.common.bufSlot(root, "poa"));
             try enc.setTensorReadOnly(pma_ok, comptime attn.common.bufSlot(root, "pma"));
             try enc.setTensorReadOnly(pla_ok, comptime attn.common.bufSlot(root, "pla"));
@@ -1159,7 +1198,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             try enc.setTensorReadOnly(plb_ok, comptime attn.common.bufSlot(root, "plb"));
             try enc.setTensor(out_m_g.view, comptime attn.common.bufSlot(root, "out"));
             try enc.setValue(attn.AttnLaneMergeParams, &pm, comptime attn.common.paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ 4, plan.w * plan.gqa, 1 }, .{ 32, 1, 1 });
+            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 4, plan.w * plan.gqa, 1 }, .{ 32, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1370,7 +1409,7 @@ test "gpu-pkg-a-attn-parity: 4. qkv_mpp packed affine KV (all 28/28 graphs + str
             };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            enc.setPipeline(mq_pso);
+            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mq_pso);
             try enc.setTensorReadOnly(q, comptime attn.common.bufSlot(root, "q"));
             try enc.setTensorReadOnly(kq, comptime attn.common.bufSlot(root, "kq"));
             try enc.setTensorReadOnly(ksc, comptime attn.common.bufSlot(root, "ksc"));
@@ -1382,7 +1421,7 @@ test "gpu-pkg-a-attn-parity: 4. qkv_mpp packed affine KV (all 28/28 graphs + str
             try enc.setTensor(l_m, comptime attn.common.bufSlot(root, "l_out"));
             try enc.setTensor(o_m_g.view, comptime attn.common.bufSlot(root, "o_out"));
             try enc.setValue(attn.AttnQkvMppParams, &pq, comptime attn.common.paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ 1, 4, 2 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 1, 4, 2 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1542,11 +1581,13 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
             .{ .kind = .q64_d256, .d = 256, .h = 4, .l = 200, .rows = 64, .key = false, .strided = true, .eps = 1e-6, .expected_hash = 17875194357197419973 },
             .{ .kind = .k32_d256_mean, .d = 256, .h = 3, .l = 600, .rows = 32, .key = true, .strided = true, .eps = 1e-6, .expected_hash = null },
         };
+        var arm0_div_diffs_saved: usize = 0;
         var div_diffs_saved: usize = 0;
         var fl_diffs_saved: usize = 0;
         for (pin_arms, 0..) |pa, ai| {
             try arena.reset();
-            const vals = try quantPinInput(alloc, rnd, pa.h, pa.l, pa.d, pa.rows, pa.key);
+            const pin_data = try quantPinInput(alloc, rnd, pa.h, pa.l, pa.d, pa.rows, pa.key);
+            const vals = pin_data.vals;
             defer alloc.free(vals);
             const contig = !pa.strided;
             const sg: u32 = if (contig) 8 else 1;
@@ -1629,18 +1670,54 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
                 try std.testing.expectEqual(want_h, got_h);
             }
 
-            // Targeted DIVIDE-flip mutant (`y0 / sc` -> `y0 * inv`) on a `tieBlocks` input sized
-            // (H=8, L=256, D=128) so >100 tie elements actually flip between `x / sc` and `x * (1 / sc)`.
+            // Targeted DIVIDE-flip mutant (`DIVIDE ? (y0/sc) : (y0*inv)` -> `(!DIVIDE) ? ...`):
+            // 1. On arm 0's exact pinned input (H=4, L=96), must flip EXACTLY `pin_data.planted_ties` codes.
+            // 2. On an H=8, L=256 `tieBlocks` input, must flip EXACTLY `mdata.planted_ties` (> 100) codes.
             if (ai == 0) {
+                const m_div_src = try patchSingleOccurrence(alloc, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_msl, "const float4 s0 = DIVIDE ? (y0 / sc) : (y0 * inv);", "const float4 s0 = (!DIVIDE) ? (y0 / sc) : (y0 * inv);");
+                defer alloc.free(m_div_src);
+                const m_div_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_int8_quant_q1_d128_bf16_metal_fn, .msl_source = m_div_src, .math_mode = .mlx_safe });
+                const root = attn.graphs.graph_attn_int8_quant_q1_d128_bf16.single;
+
+                // (1) Arm 0 exact planted tie count
+                {
+                    const q_arm0_m = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(pa.h), @intCast(pa.l), @intCast(pa.d) }, .int8, true);
+                    const s_arm0_m = try harness.allocGuardedTensor(&arena, &.{@intCast(blocks)}, .float32, true);
+                    const pq0: attn.AttnInt8QuantParams = .{
+                        .B = 1, .H = pa.h, .L = pa.l, .sg_per_tg = 8, .contig = 1, .eps = pa.eps,
+                        .s0_lo = attn.common.packI64Lo(x.strides[0]), .s0_hi = attn.common.packI64Hi(x.strides[0]),
+                        .s1_lo = attn.common.packI64Lo(x.strides[1]), .s1_hi = attn.common.packI64Hi(x.strides[1]),
+                        .s2_lo = attn.common.packI64Lo(x.strides[2]), .s2_hi = attn.common.packI64Hi(x.strides[2]),
+                        .s3_lo = 1, .s3_hi = 0,
+                    };
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_div_pso);
+                    try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "x"));
+                    try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "mean"));
+                    try enc.setTensor(q_arm0_m.view, comptime attn.common.bufSlot(root, "q"));
+                    try enc.setTensor(s_arm0_m.view, comptime attn.common.bufSlot(root, "scales"));
+                    try enc.setValue(attn.AttnInt8QuantParams, &pq0, comptime attn.common.paramsSlot(root));
+                    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ attn.common.ceilDivPos(blocks, 8), 1, 1 }, .{ 256, 1, 1 });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                    const arm0_diffs = try harness.assertGuardedEqualAndUntouched(q_v1, q_arm0_m, "quant_pin_arm0_divide_mut");
+                    const arm0_want = countHostDivideFlips(x.hostSlice(u16).?, pa.d, pa.eps);
+                    try std.testing.expect(pin_data.planted_ties > 0);
+                    try std.testing.expectEqual(arm0_want, arm0_diffs);
+                    arm0_div_diffs_saved = arm0_diffs;
+                }
+
+                // (2) Larger H=8, L=256 `tieBlocks` input: exact planted tie count AND > 100
                 const mh: u32 = 8;
                 const ml: u32 = 256;
                 const mblocks: u32 = mh * ml;
                 var mprng = std.Random.DefaultPrng.init(8128256);
                 const mrnd = mprng.random();
-                const mvals = try quantPinInput(alloc, mrnd, mh, ml, 128, 1, false);
-                defer alloc.free(mvals);
+                const mdata = try quantPinInput(alloc, mrnd, mh, ml, 128, 1, false);
+                defer alloc.free(mdata.vals);
                 const mx = try arena.allocTensor(&.{ 1, @intCast(mh), @intCast(ml), 128 }, .bfloat16);
-                for (mvals, mx.hostSlice(u16).?) |vf, *slot| slot.* = harness.f32ToBf16Bits(vf);
+                for (mdata.vals, mx.hostSlice(u16).?) |vf, *slot| slot.* = harness.f32ToBf16Bits(vf);
                 const q_div_ok = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(mh), @intCast(ml), 128 }, .int8, false);
                 const s_div_ok = try harness.allocGuardedTensor(&arena, &.{@intCast(mblocks)}, .float32, false);
                 const q_div_m = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(mh), @intCast(ml), 128 }, .int8, true);
@@ -1657,10 +1734,6 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
-                const m_div_src = try patchSingleOccurrence(alloc, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_msl, "const float4 s0 = DIVIDE ? (y0 / sc) : (y0 * inv);", "const float4 s0 = (!DIVIDE) ? (y0 / sc) : (y0 * inv);");
-                defer alloc.free(m_div_src);
-                const m_div_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_int8_quant_q1_d128_bf16_metal_fn, .msl_source = m_div_src, .math_mode = .mlx_safe });
-                const root = attn.graphs.graph_attn_int8_quant_q1_d128_bf16.single;
                 const pq: attn.AttnInt8QuantParams = .{
                     .B = 1, .H = mh, .L = ml, .sg_per_tg = 8, .contig = 1, .eps = pa.eps,
                     .s0_lo = attn.common.packI64Lo(mx.strides[0]), .s0_hi = attn.common.packI64Hi(mx.strides[0]),
@@ -1670,16 +1743,19 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
                 };
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                enc.setPipeline(m_div_pso);
+                try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_div_pso);
                 try enc.setTensorReadOnly(mx, comptime attn.common.bufSlot(root, "x"));
                 try enc.setTensorReadOnly(mx, comptime attn.common.bufSlot(root, "mean"));
                 try enc.setTensor(q_div_m.view, comptime attn.common.bufSlot(root, "q"));
                 try enc.setTensor(s_div_m.view, comptime attn.common.bufSlot(root, "scales"));
                 try enc.setValue(attn.AttnInt8QuantParams, &pq, comptime attn.common.paramsSlot(root));
-                try enc.dispatchThreadgroups(.{ attn.common.ceilDivPos(mblocks, 8), 1, 1 }, .{ 256, 1, 1 });
+                try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ attn.common.ceilDivPos(mblocks, 8), 1, 1 }, .{ 256, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
                 const div_diffs = try harness.assertGuardedEqualAndUntouched(q_div_ok, q_div_m, "quant_pin_divide_mut");
+                const m_want = countHostDivideFlips(mx.hostSlice(u16).?, 128, pa.eps);
+                try std.testing.expect(mdata.planted_ties > 100);
+                try std.testing.expectEqual(m_want, div_diffs);
                 try std.testing.expect(div_diffs > 100);
                 div_diffs_saved = div_diffs;
             }
@@ -1700,13 +1776,13 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
                 };
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                enc.setPipeline(m_fl_pso);
+                try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_fl_pso);
                 try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "x"));
                 try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "mean"));
                 try enc.setTensor(q_fl_m.view, comptime attn.common.bufSlot(root, "q"));
                 try enc.setTensor(s_fl_m.view, comptime attn.common.bufSlot(root, "scales"));
                 try enc.setValue(attn.AttnInt8QuantParams, &pq, comptime attn.common.paramsSlot(root));
-                try enc.dispatchThreadgroups(.{ blocks, 1, 1 }, .{ 32, 1, 1 });
+                try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ blocks, 1, 1 }, .{ 32, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
                 const fl_diffs = try harness.assertGuardedEqualAndUntouched(s_v1, s_fl_m, "quant_pin_floor_mut");
@@ -1714,7 +1790,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
                 fl_diffs_saved = fl_diffs;
             }
         }
-        std.debug.print("[pkg-a] 5a-2. quantPinInput 4/4 0-ULP + pinned FNV-1a PASS (div_mut={d} diffs, floor_mut={d} scale diffs)\n", .{ div_diffs_saved, fl_diffs_saved });
+        std.debug.print("[pkg-a] 5a-2. quantPinInput 4/4 0-ULP + pinned FNV-1a PASS (arm0_div_mut={d}, h8_div_mut={d} diffs, floor_mut={d} scale diffs)\n", .{ arm0_div_diffs_saved, div_diffs_saved, fl_diffs_saved });
     }
 
     // 5b. V-prep (bf16 + f16) with actual per-channel `vm = max_t |v|` plus a planted zero channel
@@ -1839,13 +1915,13 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
             };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            enc.setPipeline(m_q_pso);
+            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_q_pso);
             try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "x"));
             try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "mean"));
             try enc.setTensor(q_mut_g.view, comptime attn.common.bufSlot(root, "q"));
             try enc.setTensor(s_mut, comptime attn.common.bufSlot(root, "scales"));
             try enc.setValue(attn.AttnInt8QuantParams, &pq, comptime attn.common.paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ 32, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 32, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1872,12 +1948,12 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
             const pv: attn.AttnInt8VprepParams = .{ .kvh = 4, .L = 64 };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            enc.setPipeline(m_v_pso);
+            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_v_pso);
             try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "v"));
             try enc.setTensorReadOnly(vm, comptime attn.common.bufSlot(root, "vm"));
             try enc.setTensor(vp_mut_g.view, comptime attn.common.bufSlot(root, "vi"));
             try enc.setValue(attn.AttnInt8VprepParams, &pv, comptime attn.common.paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ 32, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 32, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1913,7 +1989,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
             const pf: attn.AttnFlashInt8D128Params = .{ .H = 4, .KVH = 4, .LQ = 64, .L = 128, .scale_log2e = sc * std.math.log2e };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            enc.setPipeline(m_f_pso);
+            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_f_pso);
             try enc.setTensorReadOnly(qi, comptime attn.common.bufSlot(root, "qi"));
             try enc.setTensorReadOnly(ki, comptime attn.common.bufSlot(root, "ki"));
             try enc.setTensorReadOnly(vi, comptime attn.common.bufSlot(root, "vi"));
@@ -1922,7 +1998,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
             try enc.setTensorReadOnly(vm, comptime attn.common.bufSlot(root, "vm"));
             try enc.setTensor(fo_mut_g.view, comptime attn.common.bufSlot(root, "out"));
             try enc.setValue(attn.AttnFlashInt8D128Params, &pf, comptime attn.common.paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ 1, 4, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 1, 4, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1933,110 +2009,16 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// 6. Null-Validated Paired A/B/B/A GPU Speed Gate (ALL 10 Package A Entry Points)
+// 6. Canonical Microbench Per-Row Speed Gate (ALL 10 Package A Entry Points)
+//    Delegates 100% of GPU timing, auto-batching, A-A noise checks, and same-
+//    buffer 0-ULP parity to `-Dmicrobench=<dir>` via `gpu_gate_harness.zig`.
 // ══════════════════════════════════════════════════════════════════════════════
 
-const AbbaTimingStats = struct {
-    v1_us: f64,
-    v2_us: f64,
-    null_pct: f64,
-    delta_pct: f64,
-    adj_pct: f64,
-    v1_iqr_pct: f64,
-    v2_iqr_pct: f64,
-};
+test "gpu-pkg-a-attn-abba: standard per-row speed gate (all 10 entry points)" {
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
 
-fn iqrPct(sorted: []const f64, med: f64) f64 {
-    if (sorted.len < 4 or med <= 0.0) return 0.0;
-    const q1 = sorted[sorted.len / 4];
-    const q3 = sorted[(3 * sorted.len) / 4];
-    return 100.0 * (q3 - q1) / med;
-}
-
-fn measureBatchedLegUs(
-    comptime CtxT: type,
-    ctx: *qs.Context,
-    batch: usize,
-    user: CtxT,
-    comptime enc_fn: fn (*qs.Context, *qs.Encoder, CtxT) anyerror!void,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    for (0..batch) |i| {
-        if (i > 0) enc.memoryBarrierBuffers();
-        try enc_fn(ctx, &enc, user);
-    }
-    enc.end();
-    const total_us = (try cb.commitAndWait()).elapsedMs() * 1000.0;
-    return total_us / @as(f64, @floatFromInt(batch));
-}
-
-fn runNullValidatedAbba(
-    comptime CtxT: type,
-    label: []const u8,
-    ctx: *qs.Context,
-    batch: usize,
-    user: CtxT,
-    comptime enc_v1: fn (*qs.Context, *qs.Encoder, CtxT) anyerror!void,
-    comptime enc_v2: fn (*qs.Context, *qs.Encoder, CtxT) anyerror!void,
-) !AbbaTimingStats {
-    const N_SAMP: usize = 31;
-    // Warmup both arms
-    for (0..4) |_| {
-        _ = try measureBatchedLegUs(CtxT, ctx, batch, user, enc_v1);
-        _ = try measureBatchedLegUs(CtxT, ctx, batch, user, enc_v2);
-    }
-
-    // 1. Old-vs-old null row (retry once on transient OS noise)
-    var null_pct: f64 = 999.0;
-    for (0..2) |_| {
-        var na: [N_SAMP]f64 = undefined;
-        var nb: [N_SAMP]f64 = undefined;
-        for (0..N_SAMP) |i| {
-            if (i % 2 == 0) {
-                na[i] = try measureBatchedLegUs(CtxT, ctx, batch, user, enc_v1);
-                nb[i] = try measureBatchedLegUs(CtxT, ctx, batch, user, enc_v1);
-            } else {
-                nb[i] = try measureBatchedLegUs(CtxT, ctx, batch, user, enc_v1);
-                na[i] = try measureBatchedLegUs(CtxT, ctx, batch, user, enc_v1);
-            }
-        }
-        const ma = harness.medianUs(&na);
-        const mb = harness.medianUs(&nb);
-        null_pct = 100.0 * (mb - ma) / ma;
-        if (@abs(null_pct) <= 0.5) break;
-    }
-
-    // 2. Paired A/B/B/A measurement on identical buffers
-    var va: [N_SAMP]f64 = undefined;
-    var vb: [N_SAMP]f64 = undefined;
-    for (0..N_SAMP) |i| {
-        if (i % 2 == 0) {
-            va[i] = try measureBatchedLegUs(CtxT, ctx, batch, user, enc_v1);
-            vb[i] = try measureBatchedLegUs(CtxT, ctx, batch, user, enc_v2);
-        } else {
-            vb[i] = try measureBatchedLegUs(CtxT, ctx, batch, user, enc_v2);
-            va[i] = try measureBatchedLegUs(CtxT, ctx, batch, user, enc_v1);
-        }
-    }
-    const v1_med = harness.medianUs(&va);
-    const v2_med = harness.medianUs(&vb);
-    const delta_pct = 100.0 * (v2_med - v1_med) / v1_med;
-    const adj_pct = delta_pct - null_pct;
-    const v1_iqr = iqrPct(&va, v1_med);
-    const v2_iqr = iqrPct(&vb, v2_med);
-
-    std.debug.print(
-        "  [PKG-A ABBA] {s: <34} | batch={d: >3} | v1={d: >7.2}us (iqr {d:.2}%) v2={d: >7.2}us (iqr {d:.2}%) | null={d:.2}% delta={d:.2}% adj={d:.2}%\n",
-        .{ label, batch, v1_med, v1_iqr, v2_med, v2_iqr, null_pct, delta_pct, adj_pct },
-    );
-    return .{
-        .v1_us = v1_med, .v2_us = v2_med, .null_pct = null_pct,
-        .delta_pct = delta_pct, .adj_pct = adj_pct, .v1_iqr_pct = v1_iqr, .v2_iqr_pct = v2_iqr,
-    };
-}
-
-test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entry points)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!nax(&ctx)) return error.SkipZigTest;
@@ -2047,15 +2029,15 @@ test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entr
 
     var arena = try ctx.createArena(128 * 1024 * 1024);
     defer arena.deinit();
-    var tracker: harness.SpeedGateTracker = .{};
-    var row_id: u32 = 1;
+    var gate: harness.SpeedGate = .{};
+    const cfg: harness.GateConfig = .{};
 
     // 1. msv_nax_attn_dk_128: dk128/192 x wn1/2 at 512x1024 BF16 (H=32, HKV=4)
-    const dense_shapes = [_]struct { label: []const u8, dk: u32, wn: u32, ql: u32, kl: u32, batch: usize }{
-        .{ .label = "nax_dense_dk128_wn1_512x1024", .dk = 128, .wn = 1, .ql = 512, .kl = 1024, .batch = 4 },
-        .{ .label = "nax_dense_dk128_wn2_512x1024", .dk = 128, .wn = 2, .ql = 512, .kl = 1024, .batch = 4 },
-        .{ .label = "nax_dense_dk192_wn1_512x1024", .dk = 192, .wn = 1, .ql = 512, .kl = 1024, .batch = 4 },
-        .{ .label = "nax_dense_dk192_wn2_512x1024", .dk = 192, .wn = 2, .ql = 512, .kl = 1024, .batch = 4 },
+    const dense_shapes = [_]struct { label: []const u8, dk: u32, wn: u32, ql: u32, kl: u32 }{
+        .{ .label = "nax_dense_dk128_wn1_512x1024", .dk = 128, .wn = 1, .ql = 512, .kl = 1024 },
+        .{ .label = "nax_dense_dk128_wn2_512x1024", .dk = 128, .wn = 2, .ql = 512, .kl = 1024 },
+        .{ .label = "nax_dense_dk192_wn1_512x1024", .dk = 192, .wn = 1, .ql = 512, .kl = 1024 },
+        .{ .label = "nax_dense_dk192_wn2_512x1024", .dk = 192, .wn = 2, .ql = 512, .kl = 1024 },
     };
     for (dense_shapes) |ds| {
         try arena.reset();
@@ -2090,17 +2072,17 @@ test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entr
         var v1c = try compileV1(alloc, &ctx, "msv_nax_attn_dk_128", &.{ "q", "k", "v", "sinks", "state", "params" }, &.{ "out", "state_out" }, v1_nax_entry, v1_hdr, &ins_v1, &outs_v1, &targs);
         defer v1c.deinit(alloc);
         const U = struct {
-            v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
+            c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
             bufs: attn.nax_attention.DenseNaxBuffers, meta: attn.nax_attention.DenseNaxMeta,
-            fn runV1(c: *qs.Context, e: *qs.Encoder, u: @This()) !void {
-                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 128, 1, 1 }, null);
+            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void {
+                try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 128, 1, 1 }, null);
             }
-            fn runV2(c: *qs.Context, e: *qs.Encoder, u: @This()) !void {
-                _ = try attn.nax_attention.encodeDenseNax(c.dev, &c.pipelines, e, u.bufs, u.meta);
+            fn runV2(u: @This(), e: *qs.Encoder) anyerror!void {
+                _ = try attn.nax_attention.encodeDenseNax(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta);
             }
         };
-        const st = try runNullValidatedAbba(U, ds.label, &ctx, ds.batch, .{
-            .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ nq * 128, h, 1 },
+        const u: U = .{
+            .c = &ctx, .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ nq * 128, h, 1 },
             .bufs = .{ .q = q, .k = k, .v = v, .sinks = sk, .state_in = sti, .out = out, .state_out = sto },
             .meta = .{
                 .B = 1, .H = h, .HKV = hk, .DK = ds.dk, .qL = ds.ql, .kL = ds.kl, .wn = ds.wn, .scale = scale, .window = 0,
@@ -2110,9 +2092,8 @@ test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entr
                 .v_strides = .{ @intCast(hk * ds.kl * 128), @intCast(ds.kl * 128), 128 },
                 .o_strides = .{ @intCast(ds.ql * h * 128), 128, @intCast(h * 128) },
             },
-        }, U.runV1, U.runV2);
-        _ = tracker.recordRow(row_id, ds.label, "attn_dense_nax", st.v1_us, st.v2_us, 10.0);
-        row_id += 1;
+        };
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, ds.label, u, U.runV1, U.runV2, &.{harness.parityBuffer("out", out)}, cfg);
     }
 
     // 2. msv_nax_attn_256_q8: 512x1024 BF16 (H=24, HKV=4)
@@ -2152,22 +2133,21 @@ test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entr
         var v1c = try compileV1(alloc, &ctx, "msv_nax_attn_256_q8", &.{ "q", "k", "v", "sinks", "state", "params", "qi", "ki", "qs", "ks" }, &.{ "out", "state_out" }, v1_nax_256q8_entry, v1_hdr, &ins_v1, &outs_v1, &targs);
         defer v1c.deinit(alloc);
         const U = struct {
-            v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
+            c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
             bufs: attn.nax_attention.DenseNax256Q8Buffers, meta: attn.nax_attention.DenseNax256Q8Meta,
-            fn runV1(c: *qs.Context, e: *qs.Encoder, u: @This()) !void {
-                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 256, 1, 1 }, null);
+            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void {
+                try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 256, 1, 1 }, null);
             }
-            fn runV2(c: *qs.Context, e: *qs.Encoder, u: @This()) !void {
-                _ = try attn.nax_attention.encodeDenseNax256Q8(c.dev, &c.pipelines, e, u.bufs, u.meta);
+            fn runV2(u: @This(), e: *qs.Encoder) anyerror!void {
+                _ = try attn.nax_attention.encodeDenseNax256Q8(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta);
             }
         };
-        const st = try runNullValidatedAbba(U, "nax_256q8_wm4_512x1024", &ctx, 4, .{
-            .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ nq * 256, h, 1 },
+        const u: U = .{
+            .c = &ctx, .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ nq * 256, h, 1 },
             .bufs = .{ .qi = qi, .ki = ki, .qs_buf = qs_b, .ks = ks_b, .v = v, .sinks = sk, .state_in = sti, .out = out, .state_out = sto },
             .meta = .{ .B = 1, .H = h, .HKV = hk, .qL = ql, .kL = kl, .scale = scale, .v_strides = .{ hk * kl * 256, kl * 256, 256 }, .o_strides = .{ ql * h * 256, 256, h * 256 } },
-        }, U.runV1, U.runV2);
-        _ = tracker.recordRow(row_id, "nax_256q8_wm4_512x1024", "attn_dense_nax_256q8_wm4_bf16", st.v1_us, st.v2_us, 10.0);
-        row_id += 1;
+        };
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "nax_256q8_wm4_512x1024", u, U.runV1, U.runV2, &.{harness.parityBuffer("out", out)}, cfg);
     }
 
     // 3, 4, 5. msv_lane_attn_{partial,tail,merge} at H=24, HKV=4, W=16, L=4096
@@ -2213,19 +2193,20 @@ test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entr
             });
             defer v1c.deinit(alloc);
             const U = struct {
-                v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, tg: [3]u32,
+                c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, tg: [3]u32,
                 bufs: attn.lane_attn.LanePartialBuffers, meta: attn.lane_attn.LanePartialMeta,
-                fn runV1(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, u.tg, null); }
-                fn runV2(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { _ = try attn.lane_attn.encodeLanePartial(c.dev, &c.pipelines, e, u.bufs, u.meta); }
+                fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, u.tg, null); }
+                fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.lane_attn.encodeLanePartial(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta); }
             };
-            const st = try runNullValidatedAbba(U, "lane_partial_d256_w16_l4096", &ctx, 16, .{
-                .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1,
+            const u: U = .{
+                .c = &ctx, .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1,
                 .grid = .{ 4 * 32 * plan.sg, plan.ca, (plan.sga + plan.sg - 1) / plan.sg }, .tg = .{ 32 * plan.sg, 1, 1 },
                 .bufs = .{ .q = q, .k = k, .v = v, .po = poa, .pm = pma, .pl = pla },
                 .meta = .{ .plan = plan, .scale = 1.0 / 16.0, .k_sh = sh, .k_ss = 256, .v_sh = sh, .v_ss = 256 },
-            }, U.runV1, U.runV2);
-            _ = tracker.recordRow(row_id, "lane_partial_d256_w16_l4096", "attn_lane_partial_d256_bf16", st.v1_us, st.v2_us, 10.0);
-            row_id += 1;
+            };
+            _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "lane_partial_d256_w16_l4096", u, U.runV1, U.runV2, &.{
+                harness.parityBuffer("poa", poa), harness.parityBuffer("pma", pma), harness.parityBuffer("pla", pla),
+            }, cfg);
         }
         // 4. lane_tail
         {
@@ -2238,18 +2219,19 @@ test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entr
             });
             defer v1c.deinit(alloc);
             const U = struct {
-                v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
+                c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
                 bufs: attn.lane_attn.LaneTailBuffers, meta: attn.lane_attn.LaneTailMeta,
-                fn runV1(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 128, 1, 1 }, null); }
-                fn runV2(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { _ = try attn.lane_attn.encodeLaneTail(c.dev, &c.pipelines, e, u.bufs, u.meta); }
+                fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 128, 1, 1 }, null); }
+                fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.lane_attn.encodeLaneTail(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta); }
             };
-            const st = try runNullValidatedAbba(U, "lane_tail_d256_w16_l4096", &ctx, 16, .{
-                .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ 4 * 128, plan.ncb, 16 },
+            const u: U = .{
+                .c = &ctx, .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ 4 * 128, plan.ncb, 16 },
                 .bufs = .{ .q = q, .k = k, .v = v, .paths = paths_t, .depths = depths_t, .poa = poa, .pma = pma, .pla = pla, .po = pob, .pm = pmb, .pl = plb },
                 .meta = .{ .plan = plan, .scale = 1.0 / 16.0, .k_sh = sh, .k_ss = 256, .v_sh = sh, .v_ss = 256 },
-            }, U.runV1, U.runV2);
-            _ = tracker.recordRow(row_id, "lane_tail_d256_w16_l4096", "attn_lane_tail_d256_bf16", st.v1_us, st.v2_us, 10.0);
-            row_id += 1;
+            };
+            _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "lane_tail_d256_w16_l4096", u, U.runV1, U.runV2, &.{
+                harness.parityBuffer("pob", pob), harness.parityBuffer("pmb", pmb), harness.parityBuffer("plb", plb),
+            }, cfg);
         }
         // 5. lane_merge
         {
@@ -2261,24 +2243,23 @@ test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entr
             });
             defer v1c.deinit(alloc);
             const U = struct {
-                v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
+                c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
                 bufs: attn.lane_attn.LaneMergeBuffers, plan_v: attn.lane_attn.LanePlan,
-                fn runV1(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 32, 1, 1 }, null); }
-                fn runV2(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { _ = try attn.lane_attn.encodeLaneMerge(c.dev, &c.pipelines, e, u.bufs, u.plan_v); }
+                fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 32, 1, 1 }, null); }
+                fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.lane_attn.encodeLaneMerge(u.c.dev, &u.c.pipelines, e, u.bufs, u.plan_v); }
             };
-            const st = try runNullValidatedAbba(U, "lane_merge_d256_w16_l4096", &ctx, 64, .{
-                .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ 4 * 32, 16 * 6, 1 },
+            const u: U = .{
+                .c = &ctx, .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ 4 * 32, 16 * 6, 1 },
                 .bufs = .{ .poa = poa, .pma = pma, .pla = pla, .pob = pob, .pmb = pmb, .plb = plb, .out = out }, .plan_v = plan,
-            }, U.runV1, U.runV2);
-            _ = tracker.recordRow(row_id, "lane_merge_d256_w16_l4096", "attn_lane_merge_d256_bf16", st.v1_us, st.v2_us, 10.0);
-            row_id += 1;
+            };
+            _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "lane_merge_d256_w16_l4096", u, U.runV1, U.runV2, &.{harness.parityBuffer("out", out)}, cfg);
         }
     }
 
     // 6. msv_qkv_mpp: b8_m24 (Tk=2048, GS=64) & b4_m16 (Tk=3000, GS=32)
-    const qkv_shapes = [_]struct { label: []const u8, hkv: u32, gqa: u32, tq: u32, tk: u32, bits: u8, gs: u32, batch: usize }{
-        .{ .label = "qkv_mpp_b8_m24_tk2048_gs64", .hkv = 4, .gqa = 6, .tq = 4, .tk = 2048, .bits = 8, .gs = 64, .batch = 16 },
-        .{ .label = "qkv_mpp_b4_m16_tk3000_gs32", .hkv = 8, .gqa = 2, .tq = 8, .tk = 3000, .bits = 4, .gs = 32, .batch = 16 },
+    const qkv_shapes = [_]struct { label: []const u8, hkv: u32, gqa: u32, tq: u32, tk: u32, bits: u8, gs: u32 }{
+        .{ .label = "qkv_mpp_b8_m24_tk2048_gs64", .hkv = 4, .gqa = 6, .tq = 4, .tk = 2048, .bits = 8, .gs = 64 },
+        .{ .label = "qkv_mpp_b4_m16_tk3000_gs32", .hkv = 8, .gqa = 2, .tq = 8, .tk = 3000, .bits = 4, .gs = 32 },
     };
     for (qkv_shapes) |qs_sh| {
         try arena.reset();
@@ -2318,13 +2299,13 @@ test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entr
         });
         defer v1c.deinit(alloc);
         const U = struct {
-            v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
+            c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
             bufs: attn.qkv_mpp.QkvMppBuffers, meta: attn.qkv_mpp.QkvMppMeta,
-            fn runV1(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 256, 1, 1 }, null); }
-            fn runV2(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { _ = try attn.qkv_mpp.encodeQkvMpp(c.dev, &c.pipelines, e, u.bufs, u.meta); }
+            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 256, 1, 1 }, null); }
+            fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.qkv_mpp.encodeQkvMpp(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta); }
         };
-        const st = try runNullValidatedAbba(U, qs_sh.label, &ctx, qs_sh.batch, .{
-            .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ 256, qs_sh.hkv, nsplit },
+        const u: U = .{
+            .c = &ctx, .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ 256, qs_sh.hkv, nsplit },
             .bufs = .{ .q = q, .kq = kq, .ksc = ksc, .kbi = kbi, .vq = vq, .vsc = vsc, .vbi = vbi, .m_out = mo, .l_out = lo, .o_out = oo },
             .meta = .{
                 .h_kv = qs_sh.hkv, .gqa = qs_sh.gqa, .t_q = qs_sh.tq, .t_k = qs_sh.tk, .bits = qs_sh.bits, .gs = qs_sh.gs, .nsplit = nsplit, .scale = 1.0 / 16.0,
@@ -2333,16 +2314,17 @@ test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entr
                 .vq_sh = @intCast(@as(usize, qs_sh.tk) * qw), .vq_ss = @intCast(qw),
                 .vs_sh = @intCast(@as(usize, qs_sh.tk) * ng), .vs_ss = @intCast(ng),
             },
-        }, U.runV1, U.runV2);
-        _ = tracker.recordRow(row_id, qs_sh.label, "attn_qkv_mpp", st.v1_us, st.v2_us, 10.0);
-        row_id += 1;
+        };
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, qs_sh.label, u, U.runV1, U.runV2, &.{
+            harness.parityBuffer("m_out", mo), harness.parityBuffer("l_out", lo), harness.parityBuffer("o_out", oo),
+        }, cfg);
     }
 
-    // 7, 8. msv_int8_quant_rows_contig & msv_int8_quant_rows
-    const q_bench = [_]struct { label: []const u8, kind: attn.int8_attn.QuantKind, h: u32, l: u32, contig: bool, eps: f32, batch: usize }{
-        .{ .label = "int8_quant_q1_d128_contig", .kind = .q1_d128, .h = 24, .l = 2048, .contig = true, .eps = 1e-20, .batch = 32 },
-        .{ .label = "int8_quant_k32_d128_mean_contig", .kind = .k32_d128_mean, .h = 24, .l = 2048, .contig = true, .eps = 1e-20, .batch = 32 },
-        .{ .label = "int8_quant_q64_d256_strided", .kind = .q64_d256, .h = 24, .l = 2048, .contig = false, .eps = 1e-6, .batch = 16 },
+    // 7, 8. msv_int8_quant_rows_contig & msv_int8_quant_rows (strided uses genuine transposed [1,L,H,D] view)
+    const q_bench = [_]struct { label: []const u8, kind: attn.int8_attn.QuantKind, h: u32, l: u32, contig: bool, eps: f32 }{
+        .{ .label = "int8_quant_q1_d128_contig", .kind = .q1_d128, .h = 24, .l = 2048, .contig = true, .eps = 1e-20 },
+        .{ .label = "int8_quant_k32_d128_mean_contig", .kind = .k32_d128_mean, .h = 24, .l = 2048, .contig = true, .eps = 1e-20 },
+        .{ .label = "int8_quant_q64_d256_strided", .kind = .q64_d256, .h = 24, .l = 2048, .contig = false, .eps = 1e-6 },
     };
     for (q_bench) |qb| {
         try arena.reset();
@@ -2352,12 +2334,23 @@ test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entr
         const blocks = qb.h * nb;
         const sg: u32 = if (qb.contig) 8 else 1;
         const divide = (qb.kind == .q1_d128 or qb.kind == .k32_d128_mean);
-        const x = try arena.allocTensor(&.{ 1, @intCast(qb.h), @intCast(qb.l), @intCast(d) }, .bfloat16);
+        const x = if (!qb.contig) blk: {
+            const raw = try arena.allocTensor(&.{ 1, @intCast(qb.l), @intCast(qb.h), @intCast(d) }, .bfloat16);
+            fillBf16(raw.hostSlice(u16).?, 7401, 1.0);
+            break :blk makeStridedView4(
+                raw,
+                .{ 1, @intCast(qb.h), @intCast(qb.l), @intCast(d) },
+                .{ @intCast(@as(usize, qb.l) * qb.h * d), @intCast(d), @intCast(@as(usize, qb.h) * d), 1 },
+            );
+        } else blk: {
+            const raw = try arena.allocTensor(&.{ 1, @intCast(qb.h), @intCast(qb.l), @intCast(d) }, .bfloat16);
+            fillBf16(raw.hostSlice(u16).?, 7401, 1.0);
+            break :blk raw;
+        };
         const mean = try arena.allocTensor(&.{ 1, @intCast(qb.h), 1, @intCast(d) }, .bfloat16);
         const eps_t = try allocScalarF32(&arena, qb.eps);
         const qo = try arena.allocTensor(&.{ 1, @intCast(qb.h), @intCast(qb.l), @intCast(d) }, .int8);
         const so = try arena.allocTensor(&.{@intCast(blocks)}, .float32);
-        fillBf16(x.hostSlice(u16).?, 7401, 1.0);
         fillBf16(mean.hostSlice(u16).?, 7402, 0.5);
         const ins_v1 = [_]qs.Tensor{ x, if (qb.kind.hasMean()) mean else x, eps_t };
         const outs_v1 = [_]qs.Tensor{ qo, so };
@@ -2370,19 +2363,20 @@ test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entr
         });
         defer v1c.deinit(alloc);
         const U = struct {
-            v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, tg: [3]u32,
+            c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, tg: [3]u32,
             bufs: attn.int8_attn.Int8QuantBuffers, meta: attn.int8_attn.Int8QuantMeta,
-            fn runV1(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, u.tg, null); }
-            fn runV2(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { _ = try attn.int8_attn.encodeInt8Quant(c.dev, &c.pipelines, e, u.bufs, u.meta); }
+            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, u.tg, null); }
+            fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.int8_attn.encodeInt8Quant(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta); }
         };
-        const st = try runNullValidatedAbba(U, qb.label, &ctx, qb.batch, .{
-            .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1,
+        const u: U = .{
+            .c = &ctx, .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1,
             .grid = .{ ((blocks + sg - 1) / sg) * 32 * sg, 1, 1 }, .tg = .{ 32 * sg, 1, 1 },
             .bufs = .{ .x = x, .mean = if (qb.kind.hasMean()) mean else x, .q = qo, .scales = so },
-            .meta = .{ .kind = qb.kind, .B = 1, .H = qb.h, .L = qb.l, .contig = qb.contig, .eps = qb.eps, .strides = .{ @intCast(qb.h * qb.l * d), @intCast(qb.l * d), @intCast(d), 1 } },
-        }, U.runV1, U.runV2);
-        _ = tracker.recordRow(row_id, qb.label, "attn_int8_quant", st.v1_us, st.v2_us, 10.0);
-        row_id += 1;
+            .meta = .{ .kind = qb.kind, .B = 1, .H = qb.h, .L = qb.l, .contig = qb.contig, .eps = qb.eps, .strides = .{ x.strides[0], x.strides[1], x.strides[2], x.strides[3] } },
+        };
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, qb.label, u, U.runV1, U.runV2, &.{
+            harness.parityBuffer("q", qo), harness.parityBuffer("scales", so),
+        }, cfg);
     }
 
     // 9. msv_i8attn_vprep: KVH=24, L=2048 BF16
@@ -2400,17 +2394,16 @@ test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entr
         var v1c = try compileV1(alloc, &ctx, "msv_i8attn_vprep", &.{ "v", "vm" }, &.{"vi"}, v1_i8_vprep, "", &ins_v1, &outs_v1, &.{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }});
         defer v1c.deinit(alloc);
         const U = struct {
-            v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
+            c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
             bufs: attn.int8_attn.Int8VprepBuffers, meta: attn.int8_attn.Int8VprepMeta,
-            fn runV1(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 256, 1, 1 }, null); }
-            fn runV2(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { _ = try attn.int8_attn.encodeInt8Vprep(c.dev, &c.pipelines, e, u.bufs, u.meta); }
+            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 256, 1, 1 }, null); }
+            fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.int8_attn.encodeInt8Vprep(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta); }
         };
-        const st = try runNullValidatedAbba(U, "int8_vprep_d128_kvh24_l2048", &ctx, 32, .{
-            .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ 256 * ((kvh * l + 7) / 8), 1, 1 },
+        const u: U = .{
+            .c = &ctx, .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ 256 * ((kvh * l + 7) / 8), 1, 1 },
             .bufs = .{ .v = v, .vm = vm, .vi = vi }, .meta = .{ .kvh = kvh, .L = l },
-        }, U.runV1, U.runV2);
-        _ = tracker.recordRow(row_id, "int8_vprep_d128_kvh24_l2048", "attn_int8_vprep_d128_bf16", st.v1_us, st.v2_us, 10.0);
-        row_id += 1;
+        };
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "int8_vprep_d128_kvh24_l2048", u, U.runV1, U.runV2, &.{harness.parityBuffer("vi", vi)}, cfg);
     }
 
     // 10. msv_i8attn: H=24, KVH=24, LQ=2048, L=2048 BF16
@@ -2439,19 +2432,20 @@ test "gpu-pkg-a-attn-abba: null-validated paired A/B/B/A speed gate (all 10 entr
         var v1c = try compileV1(alloc, &ctx, "msv_i8attn", &.{ "qi", "qs", "ki", "ks", "vi", "vm", "scale" }, &.{"o"}, v1_i8_attn, v1_mpp, &ins_v1, &outs_v1, &.{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }});
         defer v1c.deinit(alloc);
         const U = struct {
-            v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
+            c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
             bufs: attn.int8_attn.FlashInt8Buffers, meta: attn.int8_attn.FlashInt8Meta,
-            fn runV1(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 128, 1, 1 }, null); }
-            fn runV2(c: *qs.Context, e: *qs.Encoder, u: @This()) !void { _ = try attn.int8_attn.encodeFlashInt8D128(c.dev, &c.pipelines, e, u.bufs, u.meta); }
+            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 128, 1, 1 }, null); }
+            fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.int8_attn.encodeFlashInt8D128(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta); }
         };
-        const st = try runNullValidatedAbba(U, "flash_int8_d128_h24_l2048", &ctx, 4, .{
-            .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ (l / 64) * 128, h, 1 },
+        const u: U = .{
+            .c = &ctx, .v1 = &v1c, .ins = &ins_v1, .outs = &outs_v1, .grid = .{ (l / 64) * 128, h, 1 },
             .bufs = .{ .qi = qi, .ki = ki, .vi = vi, .qs_buf = qs_b, .ks = ks_b, .vm = vm, .out = out },
             .meta = .{ .H = h, .KVH = h, .LQ = l, .L = l, .scale = scale },
-        }, U.runV1, U.runV2);
-        _ = tracker.recordRow(row_id, "flash_int8_d128_h24_l2048", "attn_flash_int8_d128_bf16", st.v1_us, st.v2_us, 10.0);
-        row_id += 1;
+        };
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "flash_int8_d128_h24_l2048", u, U.runV1, U.runV2, &.{harness.parityBuffer("out", out)}, cfg);
     }
 
-    try tracker.finish(15, "PKG-A-ATTN-15ROW");
+    try gate.finish(15, "PKG-A-ATTN-15ROW");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }
