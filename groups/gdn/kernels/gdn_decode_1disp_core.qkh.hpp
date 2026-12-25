@@ -17,12 +17,18 @@
 //
 // Swappable KGDAG slots (zero direct buffer accesses in core):
 //   - `Binding::in_t`:
-//       * `GdnDecode1DispBf16Tl1Loader` (`StT=bfloat, ALogT=bfloat, TL=1`, served row L93)
-//       * `GdnDecode1DispBf16Tl8Loader` (`StT=bfloat, ALogT=bfloat, TL=8`, served row L203)
+//       * `GdnDecode1DispBf16Tl1Loader`       (`StT=bfloat, ALogT=bfloat, TL=1, DV_SPLIT=1`, served row L93)
+//       * `GdnDecode1DispBf16Tl8Loader`       (`StT=bfloat, ALogT=bfloat, TL=8, DV_SPLIT=1`, served row L203)
+//       * `GdnDecode1DispSplit4Bf16Tl1Loader` (`StT=bfloat, ALogT=bfloat, TL=1, DV_SPLIT=4`, 128-TG split-DV)
+//       * `GdnDecode1DispSplit4Bf16Tl8Loader` (`StT=bfloat, ALogT=bfloat, TL=8, DV_SPLIT=4`, 128-TG split-DV)
 //   - `Binding::store_t`:
-//       * `GdnDecode1DispBf16Store`     (`StT=bfloat`)
+//       * `GdnDecode1DispBf16Store`           (`StT=bfloat`, 1-disp `x_rot` + `conv_out` + `state_out`)
+//       * `GdnDecode1DispSplitYBf16Store`     (`StT=bfloat`, split-DV `y_out` + `conv_out` + `state_out`)
 //
-// Grid: `(1, HV / 2, B)` = `(1, 16, B)` threadgroups, Threadgroup: `(32, 32, 1)` (32 SGs/TG).
+// Grid:
+//   - `DV_SPLIT == 1`: `(1, HV / 2, B)` = `(1, 16, B)`, TG: `(32, 32, 1)` (32 SGs/TG)
+//   - `DV_SPLIT == 4`: `(4, HV, B)` = `(4, 32, B)` (128 TGs), TG: `(32, 8, 1)` (8 SGs/TG, 4 DV rows/SG)
+//     followed by `GdnNormGateRotCore` for 0-ULP bit-exact Stage 4 (`x_rot`).
 // Requires `qs_kernel.h` and `SIGN_LUT_HEADER` (`tnx_sign_mask8`) prepended at build time.
 
 #ifndef QS_GDN_DECODE_1DISP_CORE_QKH_HPP
@@ -42,15 +48,17 @@ static_assert(TNX_GDN_DECODE_1DISP_ROW_SMEM_BYTES == 1040u, "GdnDecode1DispCore 
 
 namespace qs_hooks {
 
-template <bool StateIsF32, bool ALogIsF32, int kTlVal>
+template <bool StateIsF32, bool ALogIsF32, int kTlVal, int kDvSplitVal = 1>
 struct GdnDecode1DispLoader {
     static_assert(kTlVal >= 1 && kTlVal <= 16, "GdnDecode1DispLoader requires kTl in 1..16");
+    static_assert(kDvSplitVal == 1 || kDvSplitVal == 4, "GdnDecode1DispLoader requires kDvSplit in {1, 4}");
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR int kHk = TNX_GDN_HK;
     QS_STATIC_CONSTEXPR int kHv = TNX_GDN_HV;
     QS_STATIC_CONSTEXPR int kConvDim = TNX_GDN_CONV_DIM;
     QS_STATIC_CONSTEXPR int kTl = kTlVal;
+    QS_STATIC_CONSTEXPR int kDvSplit = kDvSplitVal;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -194,6 +202,18 @@ struct GdnDecode1DispBf16Tl8Loader {
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
 
+struct GdnDecode1DispSplit4Bf16Tl1Loader {
+    typedef GdnDecode1DispLoader<false, false, 1, 4> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
+struct GdnDecode1DispSplit4Bf16Tl8Loader {
+    typedef GdnDecode1DispLoader<false, false, 8, 4> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
 template <bool StateIsF32>
 struct GdnDecode1DispStore {
     template <typename CtxT>
@@ -279,6 +299,62 @@ struct GdnDecode1DispBf16Store {
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) { return Impl::apply(v, ctx); }
 };
 
+struct GdnDecode1DispSplitYBf16Store {
+    struct Impl {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        static QS_DEVICE QS_FORCEINLINE float4 roundState4(float4 s) {
+            return GdnDecode1DispStore<false>::roundState4(s);
+        }
+
+        template <typename Bindings>
+        static QS_DEVICE QS_FORCEINLINE void storeConvOut4(
+            QS_CONST_REF(Bindings) b,
+            uint b_idx,
+            int r,
+            uint ch_base,
+            metal::vec<bfloat, 4> val
+        ) {
+            GdnDecode1DispStore<false>::storeConvOut4(b, b_idx, r, ch_base, val);
+        }
+
+        template <typename Bindings>
+        static QS_DEVICE QS_FORCEINLINE void storeState4(
+            QS_CONST_REF(Bindings) b,
+            uint b_idx,
+            uint hv_idx,
+            uint dv_row,
+            uint lane,
+            float4 s
+        ) {
+            GdnDecode1DispStore<false>::storeState4(b, b_idx, hv_idx, dv_row, lane, s);
+        }
+
+        template <typename Bindings>
+        static QS_DEVICE QS_FORCEINLINE void storeYOut4(
+            QS_CONST_REF(Bindings) b,
+            uint b_idx,
+            int tl,
+            int t,
+            uint hv_idx,
+            uint dv_base,
+            metal::vec<bfloat, 4> y4
+        ) {
+            device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out) +
+                size_t(b_idx) * size_t(tl) * size_t(TNX_GDN_HV * 128);
+            const size_t off = (size_t(t) * size_t(TNX_GDN_HV) + size_t(hv_idx)) * 128u + size_t(dv_base);
+            *reinterpret_cast<device metal::vec<bfloat, 4>*>(y_out + off) = y4;
+        }
+#endif
+    };
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        const qs_bf16 out = qs_f32_to_bf16_rne(v);
+        ctx.qs__op_y_out[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx] = out;
+        return out;
+    }
+};
+
 } // namespace qs_hooks
 
 namespace qs_cores {
@@ -297,7 +373,13 @@ struct GdnDecode1DispCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
         typedef typename Binding::in_t::Impl InLoader;
-        return qs_u32(InLoader::kTl) * TNX_GDN_DECODE_1DISP_ROW_SMEM_BYTES;
+        if constexpr (InLoader::kDvSplit == 1) {
+            return qs_u32(InLoader::kTl) * TNX_GDN_DECODE_1DISP_ROW_SMEM_BYTES;
+        } else {
+            constexpr qs_u32 dv_tile = qs_u32(TNX_GDN_DV / InLoader::kDvSplit);
+            constexpr qs_u32 row_bytes = qs_u32(TNX_GDN_DK) * 2u + qs_u32(TNX_GDN_DK) * 2u + dv_tile * 2u + 8u;
+            return ((qs_u32(InLoader::kTl) * row_bytes + 15u) / 16u) * 16u;
+        }
     }
 
     template <typename Binding, typename Bindings, typename Params>
@@ -311,6 +393,7 @@ struct GdnDecode1DispCore {
         typedef typename Binding::in_t::Impl InLoader;
         typedef typename qs_gdn_d1d_unwrap_store<typename Binding::store_t>::type::Impl Store;
 
+        if constexpr (InLoader::kDvSplit == 1) {
         constexpr int HK = InLoader::kHk; // 16
         constexpr int HV = InLoader::kHv; // 32
         constexpr int GRP = HV / HK; // 2
@@ -643,6 +726,227 @@ struct GdnDecode1DispCore {
             for (int m = int(sgid); m < TL; m += TG_SG) {
                 run_stage4_row(m);
             }
+        }
+        } else {
+            // Split-DV state recurrence (`DV_SPLIT == 4`, Grid `(4, HV, B)` = 128 TGs, TG `(32, 8, 1)` = 256).
+            // Writes `y_out [TL, HV, 128]`, `conv_out [1, 3, 8192]`, `state_out [1, HV, 128, 128]`.
+            // Paired with `GdnNormGateRotCore` for 0-ULP bit-exact Stage 4 (`x_rot`).
+            constexpr int HK = InLoader::kHk; // 16
+            constexpr int HV = InLoader::kHv; // 32
+            constexpr int GRP = HV / HK; // 2
+            constexpr int TL = InLoader::kTl; // 1 or 8
+            constexpr int DV_SPLIT = InLoader::kDvSplit; // 4
+            constexpr int DV_TILE = TNX_GDN_DV / DV_SPLIT; // 32
+            constexpr int TG_SG = 8;
+            constexpr int ROWS_PER_SG = DV_TILE / TG_SG; // 4
+            static_assert(DV_TILE == 32 && ROWS_PER_SG == 4, "Split-DV GdnDecode1DispCore requires DV_TILE=32, ROWS_PER_SG=4");
+
+            const uint lane = QS_HW_LANE_ID();
+            const uint sgid = QS_HW_WARP_ID();
+            const uint dv_tile = QS_BLOCK_IDX_X();
+            const uint hv_idx = QS_BLOCK_IDX_Y();
+            const uint b_idx = QS_BLOCK_IDX_Z();
+            const uint hk_idx = hv_idx / uint(GRP);
+            const uint dv_base = dv_tile * uint(DV_TILE) + sgid * uint(ROWS_PER_SG);
+
+            const uint qs_stride = p.qs__op_qs_stride;
+            const uint ab_stride = p.qs__op_ab_stride;
+            const uint a_off = p.qs__op_a_off;
+            const uint b_off = p.qs__op_b_off;
+
+            struct Decode1DispSplitSmem {
+                bfloat q_smem[TL][128];
+                bfloat k_smem[TL][128];
+                bfloat v_smem[TL][DV_TILE];
+                float g_smem[TL];
+                float b_smem[TL];
+            };
+            static_assert(sizeof(Decode1DispSplitSmem) <= smem_bytes<Binding>(), "Decode1DispSplitSmem exceeds smem_bytes");
+            threadgroup Decode1DispSplitSmem& smem = *reinterpret_cast<threadgroup Decode1DispSplitSmem*>(qs__tg_smem);
+
+            auto run_stage1_job = [&](int t, int jc) __attribute__((always_inline)) {
+                if (jc < 2) {
+                    const uint cb = (jc == 0) ? (hk_idx * 128u) : (uint(HK * 128) + hk_idx * 128u);
+                    const uint ch_base = cb + lane * 4u;
+                    const metal::vec<bfloat, 4> tap0 = InLoader::loadConvTap4(b, b_idx, qs_stride, t + 0, ch_base);
+                    const metal::vec<bfloat, 4> tap1 = InLoader::loadConvTap4(b, b_idx, qs_stride, t + 1, ch_base);
+                    const metal::vec<bfloat, 4> tap2 = InLoader::loadConvTap4(b, b_idx, qs_stride, t + 2, ch_base);
+                    const metal::vec<bfloat, 4> tap3 = InLoader::loadConvTap4(b, b_idx, qs_stride, t + 3, ch_base);
+
+                    if (t == 0 && dv_tile == 0u && (hv_idx & 1u) == 0u) {
+                        if constexpr (TL == 1) {
+                            Store::storeConvOut4(b, b_idx, 0, ch_base, tap1);
+                            Store::storeConvOut4(b, b_idx, 1, ch_base, tap2);
+                            Store::storeConvOut4(b, b_idx, 2, ch_base, tap3);
+                        } else {
+                            Store::storeConvOut4(b, b_idx, 0, ch_base, InLoader::loadConvTap4(b, b_idx, qs_stride, TL + 0, ch_base));
+                            Store::storeConvOut4(b, b_idx, 1, ch_base, InLoader::loadConvTap4(b, b_idx, qs_stride, TL + 1, ch_base));
+                            Store::storeConvOut4(b, b_idx, 2, ch_base, InLoader::loadConvTap4(b, b_idx, qs_stride, TL + 2, ch_base));
+                        }
+                    }
+
+                    float sumsq = 0.0f;
+                    auto conv_silu_lane = [&](uint i) __attribute__((always_inline)) -> bfloat {
+                        const metal::vec<bfloat, 4> cw = InLoader::loadConvW4(b, ch_base + i);
+                        float acc = 0.0f;
+                        acc += float(tap0[i]) * float(cw[0]);
+                        acc += float(tap1[i]) * float(cw[1]);
+                        acc += float(tap2[i]) * float(cw[2]);
+                        acc += float(tap3[i]) * float(cw[3]);
+                        const bfloat conv = bfloat(acc);
+                        const bfloat ac = bfloat(metal::fabs(float(conv)));
+                        const bfloat sy = bfloat(1) / (bfloat(1) + bfloat(metal::exp(float(ac))));
+                        const bfloat sig = (conv < bfloat(0)) ? sy : (bfloat(1) - sy);
+                        const bfloat act_v = conv * sig;
+                        const float vf = float(act_v);
+                        sumsq += vf * vf;
+                        return act_v;
+                    };
+                    const bfloat act0 = conv_silu_lane(0u);
+                    const bfloat act1 = conv_silu_lane(1u);
+                    const bfloat act2 = conv_silu_lane(2u);
+                    const bfloat act3 = conv_silu_lane(3u);
+
+                    sumsq = metal::simd_sum(sumsq);
+                    const float inv = metal::precise::rsqrt(sumsq / 128.0f + 1e-6f);
+                    const bfloat scale = (jc == 0) ? InLoader::loadQScale(b) : InLoader::loadKScale(b);
+                    const metal::vec<bfloat, 4> qkv_v = metal::vec<bfloat, 4>(
+                        scale * bfloat(1) * bfloat(float(act0) * inv),
+                        scale * bfloat(1) * bfloat(float(act1) * inv),
+                        scale * bfloat(1) * bfloat(float(act2) * inv),
+                        scale * bfloat(1) * bfloat(float(act3) * inv));
+                    threadgroup bfloat* sm = (jc == 0) ? smem.q_smem[t] : smem.k_smem[t];
+                    *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(sm + lane * 4u) = qkv_v;
+                } else if (lane < uint(DV_TILE / 4)) {
+                    const uint ch_base = uint(2 * HK * 128) + hv_idx * 128u + dv_tile * uint(DV_TILE) + lane * 4u;
+                    const metal::vec<bfloat, 4> tap0 = InLoader::loadConvTap4(b, b_idx, qs_stride, t + 0, ch_base);
+                    const metal::vec<bfloat, 4> tap1 = InLoader::loadConvTap4(b, b_idx, qs_stride, t + 1, ch_base);
+                    const metal::vec<bfloat, 4> tap2 = InLoader::loadConvTap4(b, b_idx, qs_stride, t + 2, ch_base);
+                    const metal::vec<bfloat, 4> tap3 = InLoader::loadConvTap4(b, b_idx, qs_stride, t + 3, ch_base);
+
+                    if (t == 0) {
+                        if constexpr (TL == 1) {
+                            Store::storeConvOut4(b, b_idx, 0, ch_base, tap1);
+                            Store::storeConvOut4(b, b_idx, 1, ch_base, tap2);
+                            Store::storeConvOut4(b, b_idx, 2, ch_base, tap3);
+                        } else {
+                            Store::storeConvOut4(b, b_idx, 0, ch_base, InLoader::loadConvTap4(b, b_idx, qs_stride, TL + 0, ch_base));
+                            Store::storeConvOut4(b, b_idx, 1, ch_base, InLoader::loadConvTap4(b, b_idx, qs_stride, TL + 1, ch_base));
+                            Store::storeConvOut4(b, b_idx, 2, ch_base, InLoader::loadConvTap4(b, b_idx, qs_stride, TL + 2, ch_base));
+                        }
+                    }
+
+                    auto conv_silu_v = [&](uint i) __attribute__((always_inline)) -> bfloat {
+                        const metal::vec<bfloat, 4> cw = InLoader::loadConvW4(b, ch_base + i);
+                        float acc = 0.0f;
+                        acc += float(tap0[i]) * float(cw[0]);
+                        acc += float(tap1[i]) * float(cw[1]);
+                        acc += float(tap2[i]) * float(cw[2]);
+                        acc += float(tap3[i]) * float(cw[3]);
+                        const bfloat conv = bfloat(acc);
+                        const bfloat ac = bfloat(metal::fabs(float(conv)));
+                        const bfloat sy = bfloat(1) / (bfloat(1) + bfloat(metal::exp(float(ac))));
+                        const bfloat sig = (conv < bfloat(0)) ? sy : (bfloat(1) - sy);
+                        return conv * sig;
+                    };
+                    *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(smem.v_smem[t] + lane * 4u) =
+                        metal::vec<bfloat, 4>(conv_silu_v(0u), conv_silu_v(1u), conv_silu_v(2u), conv_silu_v(3u));
+                }
+            };
+
+            if constexpr (TL == 1) {
+                if (sgid < 3u) {
+                    run_stage1_job(0, int(sgid));
+                }
+            } else {
+                for (int job = int(sgid); job < TL * 3; job += TG_SG) {
+                    run_stage1_job(job / 3, job % 3);
+                }
+            }
+
+            if (lane == 0u) {
+                auto run_stage2_ab = [&](int t_ab) __attribute__((always_inline)) {
+                    const bfloat av = InLoader::loadAIn(b, b_idx, ab_stride, a_off, t_ab, hv_idx);
+                    const bfloat bv = InLoader::loadBIn(b, b_idx, ab_stride, b_off, t_ab, hv_idx);
+                    const float ea = metal::precise::exp(InLoader::loadALog(b, hv_idx));
+                    const bfloat abv = bfloat(metal::fabs(float(bv)));
+                    const bfloat by = bfloat(1) / (bfloat(1) + bfloat(metal::exp(float(abv))));
+                    const bfloat bsig = (bv < bfloat(0)) ? by : (bfloat(1) - by);
+                    const float apd = float(av) + InLoader::loadDtBias(b, hv_idx);
+                    float sp;
+                    if (apd > 20.0f) {
+                        sp = apd;
+                    } else {
+                        const float ex = metal::precise::exp(apd);
+                        const float xp1 = 1.0f + ex;
+                        if (xp1 == 1.0f) {
+                            sp = ex;
+                        } else {
+                            sp = ex * (metal::log(xp1) / (xp1 - 1.0f));
+                        }
+                    }
+                    smem.g_smem[t_ab] = metal::precise::exp(-(ea * sp));
+                    smem.b_smem[t_ab] = float(bsig);
+                };
+                if constexpr (TL == 1) {
+                    if (sgid == 3u) {
+                        run_stage2_ab(0);
+                    }
+                } else {
+                    if (sgid < uint(TL)) {
+                        run_stage2_ab(int(sgid));
+                    }
+                }
+            }
+
+            // Prefetch 4 state rows (16 float regs/thread) while Stages 1-2 settle.
+            float4 st0 = InLoader::loadState4(b, b_idx, hv_idx, dv_base + 0u, lane);
+            float4 st1 = InLoader::loadState4(b, b_idx, hv_idx, dv_base + 1u, lane);
+            float4 st2 = InLoader::loadState4(b, b_idx, hv_idx, dv_base + 2u, lane);
+            float4 st3 = InLoader::loadState4(b, b_idx, hv_idx, dv_base + 3u, lane);
+
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            for (int t = 0; t < TL; ++t) {
+                const metal::vec<bfloat, 4> kt = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(smem.k_smem[t] + lane * 4u);
+                const metal::vec<bfloat, 4> qt = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(smem.q_smem[t] + lane * 4u);
+                const float4 kk = float4(float(kt[0]), float(kt[1]), float(kt[2]), float(kt[3]));
+                const float4 qq = float4(float(qt[0]), float(qt[1]), float(qt[2]), float(qt[3]));
+                const float g = smem.g_smem[t];
+                const float beta = smem.b_smem[t];
+                const metal::vec<bfloat, 4> vn0 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(smem.v_smem[t] + sgid * 4u);
+
+                auto step_row = [&](thread float4& st, float vt_r) __attribute__((always_inline)) -> bfloat {
+                    float kv_mem = 0.0f;
+                    st.x = st.x * g; kv_mem += st.x * kk.x;
+                    st.y = st.y * g; kv_mem += st.y * kk.y;
+                    st.z = st.z * g; kv_mem += st.z * kk.z;
+                    st.w = st.w * g; kv_mem += st.w * kk.w;
+                    kv_mem = metal::simd_sum(kv_mem);
+                    const float delta = (vt_r - kv_mem) * beta;
+                    float out = 0.0f;
+                    st.x = st.x + kk.x * delta; out += st.x * qq.x;
+                    st.y = st.y + kk.y * delta; out += st.y * qq.y;
+                    st.z = st.z + kk.z * delta; out += st.z * qq.z;
+                    st.w = st.w + kk.w * delta; out += st.w * qq.w;
+                    out = metal::simd_sum(out);
+                    st = Store::roundState4(st);
+                    return bfloat(out);
+                };
+
+                const bfloat y0 = step_row(st0, float(vn0[0]));
+                const bfloat y1 = step_row(st1, float(vn0[1]));
+                const bfloat y2 = step_row(st2, float(vn0[2]));
+                const bfloat y3 = step_row(st3, float(vn0[3]));
+                if (lane == 0u) {
+                    Store::storeYOut4(b, b_idx, TL, t, hv_idx, dv_base, metal::vec<bfloat, 4>(y0, y1, y2, y3));
+                }
+            }
+
+            Store::storeState4(b, b_idx, hv_idx, dv_base + 0u, lane, st0);
+            Store::storeState4(b, b_idx, hv_idx, dv_base + 1u, lane, st1);
+            Store::storeState4(b, b_idx, hv_idx, dv_base + 2u, lane, st2);
+            Store::storeState4(b, b_idx, hv_idx, dv_base + 3u, lane, st3);
         }
 #else
         (void)b;

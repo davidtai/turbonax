@@ -12,8 +12,11 @@
 //   + per-head RMSNorm(128) * norm_w * sigmoid(z) + SplitMix64 + H=256 FWHT -> x_rot [TL, 4096],
 //   read-only replay prework (pk, pv, pg, conv_in), and (linear only) full-accept (conv_out, state_out).
 //
-// Live `conv_state` and `state_in` are strictly read-only. Zero user stack allocas.
-// Grid: `(1, HV / 2, B)` = `(1, 16, B)` threadgroups, Threadgroup: `(32, 32, 1)` (32 SGs/TG).
+// Live `conv_state` and `state_in` are strictly read-only. Zero user stack allocas on linear and split4.
+// Grid:
+//   - `DV_SPLIT == 1`: `(1, HV / 2, B)` = `(1, 16, B)`, TG: `(32, 32, 1)` (32 SGs/TG)
+//   - `DV_SPLIT == 4`: `(4, HV, B)` = `(4, 32, B)` (128 TGs), TG: `(32, 8, 1)` (8 SGs/TG, 4 DV rows/SG)
+//     followed by `GdnNormGateRotCore` for 0-ULP bit-exact Stage 4 (`x_rot`).
 // Requires `qs_kernel.h` and `SIGN_LUT_HEADER` (`tnx_sign_mask8`) prepended at build time.
 
 #ifndef QS_GDN_VERIFY_1DISP_CORE_QKH_HPP
@@ -33,10 +36,11 @@ static_assert(TNX_GDN_DECODE_1DISP_ROW_SMEM_BYTES == 1040u && TNX_GDN_VERIFY_AB_
 
 namespace qs_hooks {
 
-template <int kTlVal, bool kIsTreeVal = false>
+template <int kTlVal, bool kIsTreeVal = false, int kDvSplitVal = 1>
 struct GdnVerify1DispLoader {
     static_assert(kTlVal >= 2 && kTlVal <= 8, "GdnVerify1DispLoader specializes kTl in 2..8");
     static_assert(!kIsTreeVal || kTlVal >= 3, "GdnVerify1DispLoader tree mode requires kTl in 3..8");
+    static_assert(kDvSplitVal == 1 || (kDvSplitVal == 4 && !kIsTreeVal), "GdnVerify1DispLoader requires kDvSplit in {1, 4} (linear only for split4)");
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR int kHk = TNX_GDN_HK;
@@ -44,7 +48,10 @@ struct GdnVerify1DispLoader {
     QS_STATIC_CONSTEXPR int kConvDim = TNX_GDN_CONV_DIM;
     QS_STATIC_CONSTEXPR int kTl = kTlVal;
     QS_STATIC_CONSTEXPR bool kIsTree = kIsTreeVal;
-    QS_STATIC_CONSTEXPR int kNKSg = (kTlVal == 2) ? 16 : ((kTlVal <= 4) ? 8 : 4);
+    QS_STATIC_CONSTEXPR int kDvSplit = kDvSplitVal;
+    QS_STATIC_CONSTEXPR int kNKSg = (kDvSplitVal == 1)
+        ? ((kTlVal == 2) ? 16 : ((kTlVal <= 4) ? 8 : 4))
+        : ((kTlVal == 2) ? 4 : ((kTlVal <= 4) ? 2 : 1));
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -67,6 +74,14 @@ struct GdnVerify1DispTreeBf16Tl6Loader { typedef GdnVerify1DispLoader<6, true> I
 struct GdnVerify1DispTreeBf16Tl7Loader { typedef GdnVerify1DispLoader<7, true> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
 struct GdnVerify1DispTreeBf16Tl8Loader { typedef GdnVerify1DispLoader<8, true> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
 
+struct GdnVerify1DispSplit4Bf16Tl2Loader { typedef GdnVerify1DispLoader<2, false, 4> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispSplit4Bf16Tl3Loader { typedef GdnVerify1DispLoader<3, false, 4> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispSplit4Bf16Tl4Loader { typedef GdnVerify1DispLoader<4, false, 4> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispSplit4Bf16Tl5Loader { typedef GdnVerify1DispLoader<5, false, 4> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispSplit4Bf16Tl6Loader { typedef GdnVerify1DispLoader<6, false, 4> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispSplit4Bf16Tl7Loader { typedef GdnVerify1DispLoader<7, false, 4> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct GdnVerify1DispSplit4Bf16Tl8Loader { typedef GdnVerify1DispLoader<8, false, 4> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+
 struct GdnVerify1DispBf16Store {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
@@ -79,6 +94,18 @@ struct GdnVerify1DispBf16Store {
     }
 };
 
+struct GdnVerify1DispSplitYBf16Store {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        const qs_bf16 out = qs_f32_to_bf16_rne(v);
+        ctx.qs__op_y_out[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx] = out;
+        return out;
+    }
+};
+
 } // namespace qs_hooks
 
 namespace qs_cores {
@@ -87,7 +114,14 @@ struct GdnVerify1DispCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
         typedef typename Binding::in_t::Impl InLoader;
-        return qs_u32(InLoader::kTl) * TNX_GDN_DECODE_1DISP_ROW_SMEM_BYTES + TNX_GDN_VERIFY_AB_SMEM_BYTES;
+        if constexpr (InLoader::kDvSplit == 1) {
+            return qs_u32(InLoader::kTl) * TNX_GDN_DECODE_1DISP_ROW_SMEM_BYTES + TNX_GDN_VERIFY_AB_SMEM_BYTES;
+        } else {
+            constexpr qs_u32 dv_tile = qs_u32(TNX_GDN_DV / InLoader::kDvSplit);
+            constexpr qs_u32 row_bytes = qs_u32(TNX_GDN_DK) * 2u + qs_u32(TNX_GDN_DK) * 2u + dv_tile * 2u + 8u;
+            constexpr qs_u32 ab_bytes = 8u * 2u * 4u; // red_ab[8][2] floats
+            return ((qs_u32(InLoader::kTl) * row_bytes + ab_bytes + 15u) / 16u) * 16u;
+        }
     }
 
     template <typename Binding, typename Bindings, typename Params>
@@ -101,6 +135,7 @@ struct GdnVerify1DispCore {
         using namespace metal;
         typedef typename Binding::in_t::Impl InLoader;
 
+        if constexpr (InLoader::kDvSplit == 1) {
         constexpr int HK = InLoader::kHk; // 16
         constexpr int HV = InLoader::kHv; // 32
         constexpr int GRP = HV / HK; // 2
@@ -683,6 +718,377 @@ struct GdnVerify1DispCore {
                 vec<bfloat, 4>(bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3));
             *reinterpret_cast<device vec<bfloat, 4>*>(x_rot_b + out_off + 4u) =
                 vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
+        }
+        } else {
+            // Split-DV read-only linear verify (`DV_SPLIT == 4`, Grid `(4, HV, B)` = 128 TGs, TG `(32, 8, 1)` = 256).
+            // Emits `y_out [TL, HV, 128]`, replay prework `(pk, pv, pg, conv_in)`, and full-accept `(conv_out, state_out)`.
+            // Paired with `GdnNormGateRotCore` for 0-ULP bit-exact Stage 4 (`x_rot`). Zero user stack allocas.
+            constexpr int HK = InLoader::kHk; // 16
+            constexpr int HV = InLoader::kHv; // 32
+            constexpr int GRP = HV / HK; // 2
+            constexpr int TL = InLoader::kTl; // 2..8
+            constexpr int DV_SPLIT = InLoader::kDvSplit; // 4
+            constexpr int DV_TILE = TNX_GDN_DV / DV_SPLIT; // 32
+            constexpr int TG_SG = 8;
+            constexpr int ROWS_PER_SG = DV_TILE / TG_SG; // 4
+            constexpr int N_K_SG = InLoader::kNKSg; // 4 (TL=2), 2 (TL=3..4), 1 (TL=5..8)
+            constexpr uint C_DIM = TNX_GDN_CONV_DIM; // 8192
+            static_assert(DV_TILE == 32 && ROWS_PER_SG == 4, "Split-DV GdnVerify1DispCore requires DV_TILE=32, ROWS_PER_SG=4");
+
+            const uint lane = QS_HW_LANE_ID();
+            const uint sgid = QS_HW_WARP_ID();
+            const uint dv_tile = QS_BLOCK_IDX_X();
+            const uint hv_idx = QS_BLOCK_IDX_Y();
+            const uint b_idx = QS_BLOCK_IDX_Z();
+            const uint hk_idx = hv_idx / uint(GRP);
+            const uint dv_base = dv_tile * uint(DV_TILE) + sgid * uint(ROWS_PER_SG);
+
+            const uint qs_stride = p.qs__op_qs_stride;
+            const uint k_dim = p.qs__op_k_dim;
+
+            struct Verify1DispSplitSmem {
+                bfloat q_smem[TL][128];
+                bfloat k_smem[TL][128];
+                bfloat v_smem[TL][DV_TILE];
+                float g_smem[TL];
+                float b_smem[TL];
+                float red_ab[TG_SG][2];
+            };
+            static_assert(sizeof(Verify1DispSplitSmem) <= smem_bytes<Binding>(), "Verify1DispSplitSmem exceeds smem_bytes");
+            threadgroup Verify1DispSplitSmem& smem = *reinterpret_cast<threadgroup Verify1DispSplitSmem*>(qs__tg_smem);
+
+            const device bfloat* qkv_b = reinterpret_cast<const device bfloat*>(b.qs__op_qkv) +
+                size_t(b_idx) * size_t(TL) * size_t(qs_stride);
+            const device bfloat* x_in_b = reinterpret_cast<const device bfloat*>(b.qs__op_x_in) +
+                size_t(b_idx) * size_t(TL) * size_t(k_dim);
+            const device bfloat* w_ab = reinterpret_cast<const device bfloat*>(b.qs__op_w_ab);
+            const device bfloat* conv_state_b = reinterpret_cast<const device bfloat*>(b.qs__op_conv_state) +
+                size_t(b_idx) * size_t(3) * size_t(C_DIM);
+            const device bfloat* state_in_b = reinterpret_cast<const device bfloat*>(b.qs__op_state_in) +
+                size_t(b_idx) * size_t(HV) * 128u * 128u;
+            const device bfloat* conv_w = reinterpret_cast<const device bfloat*>(b.qs__op_conv_w);
+            const device bfloat* a_log = reinterpret_cast<const device bfloat*>(b.qs__op_a_log);
+            const device bfloat* dt_bias = reinterpret_cast<const device bfloat*>(b.qs__op_dt_bias);
+            const bfloat q_scale = reinterpret_cast<const device bfloat*>(b.qs__op_q_scale)[0];
+            const bfloat k_scale = reinterpret_cast<const device bfloat*>(b.qs__op_k_scale)[0];
+
+            device bfloat* y_out_b = reinterpret_cast<device bfloat*>(b.qs__op_y_out) +
+                size_t(b_idx) * size_t(TL) * size_t(HV * 128);
+            device float* pk_b = b.qs__op_pk + size_t(b_idx) * size_t(TL) * size_t(HK * 128);
+            device float* pv_b = b.qs__op_pv + size_t(b_idx) * size_t(TL) * size_t(HV * 128);
+            device float* pg_b = b.qs__op_pg + size_t(b_idx) * size_t(TL) * size_t(HV * 2);
+            device bfloat* conv_in_b = reinterpret_cast<device bfloat*>(b.qs__op_conv_in) +
+                size_t(b_idx) * size_t(3 + TL) * size_t(C_DIM);
+            device bfloat* conv_out_b = reinterpret_cast<device bfloat*>(b.qs__op_conv_out) +
+                size_t(b_idx) * size_t(3) * size_t(C_DIM);
+
+            // Stage 0: Exact 128-chunk balanced binary-tree A/B dot product for head `hv_idx`.
+            if (sgid < uint(TL * N_K_SG)) {
+                const uint sg_t = sgid / uint(N_K_SG);
+                const uint k_sg = sgid % uint(N_K_SG);
+                const uint slot16 = lane & 15u;
+                const uint is_b = lane >> 4;
+                const uint sub_chunk = k_dim >> 7;
+                const device bfloat* xr = x_in_b + size_t(sg_t) * size_t(k_dim);
+                const size_t w_str = size_t(2 * HV);
+                const size_t h_col = size_t(hv_idx) + (is_b != 0u ? size_t(HV) : 0ul);
+
+                auto run_sub = [&](uint c_idx) __attribute__((always_inline)) -> float {
+                    float acc = 0.0f;
+                    const uint k_start = c_idx * sub_chunk;
+                    const uint k_end = k_start + sub_chunk;
+                    for (uint k = k_start; k < k_end; k += 4u) {
+                        const vec<bfloat, 4> x4 = *reinterpret_cast<const device vec<bfloat, 4>*>(xr + k);
+#pragma clang loop unroll(full)
+                        for (int r = 0; r < 4; ++r) {
+                            const float xv = float(x4[r]);
+                            const float wv = float(w_ab[size_t(k + uint(r)) * w_str + h_col]);
+                            acc = fma(xv, wv, acc);
+                        }
+                    }
+                    return acc;
+                };
+
+                float acc = 0.0f;
+                if constexpr (N_K_SG == 4) {
+                    const uint c0 = (k_sg * 16u + slot16) * 2u;
+                    const float e0 = run_sub(c0 + 0u);
+                    const float e1 = run_sub(c0 + 1u);
+                    {
+#pragma clang fp reassociate(off)
+                        acc = e0 + e1;
+                    }
+                } else if constexpr (N_K_SG == 2) {
+                    const uint c0 = (k_sg * 16u + slot16) * 4u;
+                    const float p0 = run_sub(c0 + 0u);
+                    const float p1 = run_sub(c0 + 1u);
+                    const float p2 = run_sub(c0 + 2u);
+                    const float p3 = run_sub(c0 + 3u);
+                    {
+#pragma clang fp reassociate(off)
+                        acc = (p0 + p1) + (p2 + p3);
+                    }
+                } else {
+                    const uint c0 = slot16 * 8u;
+                    const float p0 = run_sub(c0 + 0u);
+                    const float p1 = run_sub(c0 + 1u);
+                    const float p2 = run_sub(c0 + 2u);
+                    const float p3 = run_sub(c0 + 3u);
+                    const float p4 = run_sub(c0 + 4u);
+                    const float p5 = run_sub(c0 + 5u);
+                    const float p6 = run_sub(c0 + 6u);
+                    const float p7 = run_sub(c0 + 7u);
+                    {
+#pragma clang fp reassociate(off)
+                        acc = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+                    }
+                }
+                {
+#pragma clang fp reassociate(off)
+                    acc += simd_shuffle_xor(acc, ushort(1u));
+                    acc += simd_shuffle_xor(acc, ushort(2u));
+                    acc += simd_shuffle_xor(acc, ushort(4u));
+                    acc += simd_shuffle_xor(acc, ushort(8u));
+                }
+                const float tot_b = simd_shuffle(acc, ushort(16u));
+                if (lane == 0u) {
+                    smem.red_ab[sgid][0] = acc;
+                    smem.red_ab[sgid][1] = tot_b;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Stage 1: Conv1d(k=4) + SiLU + Q/K RMSNorm + replay prework (conv_in, pk, pv) + final conv_out.
+            const bool write_hk = (dv_tile == 0u) && ((hv_idx & 1u) == 0u);
+            for (int job = int(sgid); job < TL * 3; job += TG_SG) {
+                const int t = job / 3;
+                const int jc = job % 3;
+                if (jc < 2) {
+                    const uint cb = (jc == 0) ? (hk_idx * 128u) : (uint(HK * 128) + hk_idx * 128u);
+                    const uint ch_base = cb + lane * 4u;
+                    auto load_tap = [&](int w_row) __attribute__((always_inline)) -> vec<bfloat, 4> {
+                        return (w_row < 3)
+                            ? *reinterpret_cast<const device vec<bfloat, 4>*>(conv_state_b + size_t(w_row) * size_t(C_DIM) + ch_base)
+                            : *reinterpret_cast<const device vec<bfloat, 4>*>(qkv_b + size_t(w_row - 3) * size_t(qs_stride) + ch_base);
+                    };
+                    const vec<bfloat, 4> tap0 = load_tap(t + 0);
+                    const vec<bfloat, 4> tap1 = load_tap(t + 1);
+                    const vec<bfloat, 4> tap2 = load_tap(t + 2);
+                    const vec<bfloat, 4> tap3 = load_tap(t + 3);
+                    const vec<bfloat, 4> cur_qkv = *reinterpret_cast<const device vec<bfloat, 4>*>(
+                        qkv_b + size_t(t) * size_t(qs_stride) + ch_base);
+
+                    if (write_hk) {
+                        if (t == 0) {
+                            *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(0) * size_t(C_DIM) + ch_base) = load_tap(TL + 0);
+                            *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(1) * size_t(C_DIM) + ch_base) = load_tap(TL + 1);
+                            *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(2) * size_t(C_DIM) + ch_base) = load_tap(TL + 2);
+                        }
+                        *reinterpret_cast<device vec<bfloat, 4>*>(conv_in_b + size_t(3 + t) * size_t(C_DIM) + ch_base) = cur_qkv;
+                        for (int r = t; r < 3; r += TL) {
+                            *reinterpret_cast<device vec<bfloat, 4>*>(conv_in_b + size_t(r) * size_t(C_DIM) + ch_base) =
+                                *reinterpret_cast<const device vec<bfloat, 4>*>(conv_state_b + size_t(r) * size_t(C_DIM) + ch_base);
+                        }
+                    }
+
+                    float sumsq = 0.0f;
+                    auto conv_silu_lane = [&](uint i) __attribute__((always_inline)) -> bfloat {
+                        const vec<bfloat, 4> cw = *reinterpret_cast<const device vec<bfloat, 4>*>(conv_w + size_t(ch_base + i) * 4u);
+                        float acc = 0.0f;
+                        acc += float(tap0[i]) * float(cw[0]);
+                        acc += float(tap1[i]) * float(cw[1]);
+                        acc += float(tap2[i]) * float(cw[2]);
+                        acc += float(tap3[i]) * float(cw[3]);
+                        const bfloat conv = bfloat(acc);
+                        const bfloat ac = bfloat(fabs(float(conv)));
+                        const bfloat sy = bfloat(1) / (bfloat(1) + bfloat(exp(float(ac))));
+                        const bfloat sig = (conv < bfloat(0)) ? sy : (bfloat(1) - sy);
+                        const bfloat act_v = conv * sig;
+                        const float vf = float(act_v);
+                        sumsq += vf * vf;
+                        return act_v;
+                    };
+                    const bfloat act0 = conv_silu_lane(0u);
+                    const bfloat act1 = conv_silu_lane(1u);
+                    const bfloat act2 = conv_silu_lane(2u);
+                    const bfloat act3 = conv_silu_lane(3u);
+
+                    sumsq = simd_sum(sumsq);
+                    const float inv = precise::rsqrt(sumsq / 128.0f + 1e-6f);
+                    const bfloat scale = (jc == 0) ? q_scale : k_scale;
+                    const vec<bfloat, 4> qkv_v = vec<bfloat, 4>(
+                        scale * bfloat(1) * bfloat(float(act0) * inv),
+                        scale * bfloat(1) * bfloat(float(act1) * inv),
+                        scale * bfloat(1) * bfloat(float(act2) * inv),
+                        scale * bfloat(1) * bfloat(float(act3) * inv));
+                    threadgroup bfloat* sm = (jc == 0) ? smem.q_smem[t] : smem.k_smem[t];
+                    *reinterpret_cast<threadgroup vec<bfloat, 4>*>(sm + lane * 4u) = qkv_v;
+                    if (jc == 1 && write_hk) {
+                        *reinterpret_cast<device float4*>(pk_b + (size_t(t) * size_t(HK) + hk_idx) * 128u + lane * 4u) =
+                            float4(float(qkv_v[0]), float(qkv_v[1]), float(qkv_v[2]), float(qkv_v[3]));
+                    }
+                } else if (lane < uint(DV_TILE / 4)) {
+                    const uint ch_base = uint(2 * HK * 128) + hv_idx * 128u + dv_tile * uint(DV_TILE) + lane * 4u;
+                    auto load_tap = [&](int w_row) __attribute__((always_inline)) -> vec<bfloat, 4> {
+                        return (w_row < 3)
+                            ? *reinterpret_cast<const device vec<bfloat, 4>*>(conv_state_b + size_t(w_row) * size_t(C_DIM) + ch_base)
+                            : *reinterpret_cast<const device vec<bfloat, 4>*>(qkv_b + size_t(w_row - 3) * size_t(qs_stride) + ch_base);
+                    };
+                    const vec<bfloat, 4> tap0 = load_tap(t + 0);
+                    const vec<bfloat, 4> tap1 = load_tap(t + 1);
+                    const vec<bfloat, 4> tap2 = load_tap(t + 2);
+                    const vec<bfloat, 4> tap3 = load_tap(t + 3);
+                    const vec<bfloat, 4> cur_qkv = *reinterpret_cast<const device vec<bfloat, 4>*>(
+                        qkv_b + size_t(t) * size_t(qs_stride) + ch_base);
+
+                    if (t == 0) {
+                        *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(0) * size_t(C_DIM) + ch_base) = load_tap(TL + 0);
+                        *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(1) * size_t(C_DIM) + ch_base) = load_tap(TL + 1);
+                        *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(2) * size_t(C_DIM) + ch_base) = load_tap(TL + 2);
+                    }
+                    *reinterpret_cast<device vec<bfloat, 4>*>(conv_in_b + size_t(3 + t) * size_t(C_DIM) + ch_base) = cur_qkv;
+                    for (int r = t; r < 3; r += TL) {
+                        *reinterpret_cast<device vec<bfloat, 4>*>(conv_in_b + size_t(r) * size_t(C_DIM) + ch_base) =
+                            *reinterpret_cast<const device vec<bfloat, 4>*>(conv_state_b + size_t(r) * size_t(C_DIM) + ch_base);
+                    }
+
+                    auto conv_silu_v = [&](uint i) __attribute__((always_inline)) -> bfloat {
+                        const vec<bfloat, 4> cw = *reinterpret_cast<const device vec<bfloat, 4>*>(conv_w + size_t(ch_base + i) * 4u);
+                        float acc = 0.0f;
+                        acc += float(tap0[i]) * float(cw[0]);
+                        acc += float(tap1[i]) * float(cw[1]);
+                        acc += float(tap2[i]) * float(cw[2]);
+                        acc += float(tap3[i]) * float(cw[3]);
+                        const bfloat conv = bfloat(acc);
+                        const bfloat ac = bfloat(fabs(float(conv)));
+                        const bfloat sy = bfloat(1) / (bfloat(1) + bfloat(exp(float(ac))));
+                        const bfloat sig = (conv < bfloat(0)) ? sy : (bfloat(1) - sy);
+                        return conv * sig;
+                    };
+                    const bfloat act0 = conv_silu_v(0u);
+                    const bfloat act1 = conv_silu_v(1u);
+                    const bfloat act2 = conv_silu_v(2u);
+                    const bfloat act3 = conv_silu_v(3u);
+                    *reinterpret_cast<threadgroup vec<bfloat, 4>*>(smem.v_smem[t] + lane * 4u) = vec<bfloat, 4>(act0, act1, act2, act3);
+                    *reinterpret_cast<device float4*>(pv_b + (size_t(t) * size_t(HV) + hv_idx) * 128u + dv_tile * uint(DV_TILE) + lane * 4u) =
+                        float4(float(act0), float(act1), float(act2), float(act3));
+                }
+            }
+
+            // Stage 2: A/B reduction across N_K_SG -> decay g & beta + replay pg_b write.
+            if (lane == 0u && sgid < uint(TL)) {
+                const int t_ab = int(sgid);
+                const uint base = uint(t_ab * N_K_SG);
+                float tot_a;
+                float tot_b;
+                if constexpr (N_K_SG == 4) {
+#pragma clang fp reassociate(off)
+                    const float va0 = smem.red_ab[base + 0u][0] + smem.red_ab[base + 1u][0];
+                    const float va1 = smem.red_ab[base + 2u][0] + smem.red_ab[base + 3u][0];
+                    tot_a = va0 + va1;
+                    const float vb0 = smem.red_ab[base + 0u][1] + smem.red_ab[base + 1u][1];
+                    const float vb1 = smem.red_ab[base + 2u][1] + smem.red_ab[base + 3u][1];
+                    tot_b = vb0 + vb1;
+                } else if constexpr (N_K_SG == 2) {
+#pragma clang fp reassociate(off)
+                    tot_a = smem.red_ab[base + 0u][0] + smem.red_ab[base + 1u][0];
+                    tot_b = smem.red_ab[base + 0u][1] + smem.red_ab[base + 1u][1];
+                } else {
+                    tot_a = smem.red_ab[base][0];
+                    tot_b = smem.red_ab[base][1];
+                }
+                const bfloat av = bfloat(tot_a);
+                const bfloat bv = bfloat(tot_b);
+                const float ea = precise::exp(float(a_log[hv_idx]));
+                const bfloat abv = bfloat(fabs(float(bv)));
+                const bfloat by = bfloat(1) / (bfloat(1) + bfloat(exp(float(abv))));
+                const bfloat bsig = (bv < bfloat(0)) ? by : (bfloat(1) - by);
+                const float apd = float(av) + float(dt_bias[hv_idx]);
+                float sp;
+                if (apd > 20.0f) {
+                    sp = apd;
+                } else {
+                    const float ex = precise::exp(apd);
+                    const float xp1 = 1.0f + ex;
+                    if (xp1 == 1.0f) {
+                        sp = ex;
+                    } else {
+                        sp = ex * (log(xp1) / (xp1 - 1.0f));
+                    }
+                }
+                const float gf = precise::exp(-(ea * sp));
+                const float bf = float(bsig);
+                smem.g_smem[t_ab] = gf;
+                smem.b_smem[t_ab] = bf;
+                if (dv_tile == 0u) {
+                    pg_b[(size_t(t_ab) * size_t(HV) + hv_idx) * 2u] = gf;
+                    pg_b[(size_t(t_ab) * size_t(HV) + hv_idx) * 2u + 1u] = bf;
+                }
+            }
+
+            // Stage 3: Prefetch 4 state rows (16 float regs/thread), barrier, linear recurrence -> y_out & state_out.
+            auto load_st4 = [&](uint r_off) __attribute__((always_inline)) -> float4 {
+                const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + r_off)) * 128u + size_t(lane) * 4u;
+                const vec<bfloat, 4> s4 = *reinterpret_cast<const device vec<bfloat, 4>*>(state_in_b + base);
+                return float4(float(s4[0]), float(s4[1]), float(s4[2]), float(s4[3]));
+            };
+            float4 st0 = load_st4(0u);
+            float4 st1 = load_st4(1u);
+            float4 st2 = load_st4(2u);
+            float4 st3 = load_st4(3u);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma clang loop unroll(disable)
+            for (int t = 0; t < TL; ++t) {
+                const vec<bfloat, 4> kt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.k_smem[t] + lane * 4u);
+                const vec<bfloat, 4> qt = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.q_smem[t] + lane * 4u);
+                const float4 kk = float4(float(kt[0]), float(kt[1]), float(kt[2]), float(kt[3]));
+                const float4 qq = float4(float(qt[0]), float(qt[1]), float(qt[2]), float(qt[3]));
+                const float g = smem.g_smem[t];
+                const float beta = smem.b_smem[t];
+                const vec<bfloat, 4> vn0 = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.v_smem[t] + sgid * 4u);
+
+                auto step_row = [&](thread float4& st, float vt_r) __attribute__((always_inline)) -> bfloat {
+                    float kv_mem = 0.0f;
+                    st.x = st.x * g; kv_mem += st.x * kk.x;
+                    st.y = st.y * g; kv_mem += st.y * kk.y;
+                    st.z = st.z * g; kv_mem += st.z * kk.z;
+                    st.w = st.w * g; kv_mem += st.w * kk.w;
+                    kv_mem = simd_sum(kv_mem);
+                    const float delta = (vt_r - kv_mem) * beta;
+                    float out = 0.0f;
+                    st.x = st.x + kk.x * delta; out += st.x * qq.x;
+                    st.y = st.y + kk.y * delta; out += st.y * qq.y;
+                    st.z = st.z + kk.z * delta; out += st.z * qq.z;
+                    st.w = st.w + kk.w * delta; out += st.w * qq.w;
+                    out = simd_sum(out);
+                    const vec<bfloat, 4> sr = vec<bfloat, 4>(bfloat(st.x), bfloat(st.y), bfloat(st.z), bfloat(st.w));
+                    st = float4(float(sr[0]), float(sr[1]), float(sr[2]), float(sr[3]));
+                    return bfloat(out);
+                };
+
+                const bfloat y0 = step_row(st0, float(vn0[0]));
+                const bfloat y1 = step_row(st1, float(vn0[1]));
+                const bfloat y2 = step_row(st2, float(vn0[2]));
+                const bfloat y3 = step_row(st3, float(vn0[3]));
+                if (lane == 0u) {
+                    const size_t y_off = (size_t(t) * size_t(HV) + size_t(hv_idx)) * 128u + size_t(dv_base);
+                    *reinterpret_cast<device vec<bfloat, 4>*>(y_out_b + y_off) = vec<bfloat, 4>(y0, y1, y2, y3);
+                }
+            }
+
+            device bfloat* state_out_b = reinterpret_cast<device bfloat*>(b.qs__op_state_out) +
+                size_t(b_idx) * size_t(HV) * 128u * 128u;
+            auto store_st4 = [&](uint r_off, float4 st) __attribute__((always_inline)) {
+                const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + r_off)) * 128u + size_t(lane) * 4u;
+                *reinterpret_cast<device vec<bfloat, 4>*>(state_out_b + base) =
+                    vec<bfloat, 4>(bfloat(st.x), bfloat(st.y), bfloat(st.z), bfloat(st.w));
+            };
+            store_st4(0u, st0);
+            store_st4(1u, st1);
+            store_st4(2u, st2);
+            store_st4(3u, st3);
         }
 #else
         (void)b;
