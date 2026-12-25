@@ -1,3 +1,5 @@
+// Copyright © 2023-2024 Apple Inc.
+// From MLX mlx/backend/metal/kernels/quantized_nax.h (MIT, see LICENSE-MIT and NOTICE). Changes: adapted `QuantizedBlockLoaderInt` for tiled weights with group-major scale/bias tables.
 // MLX's `QuantizedBlockLoaderInt` (quantized_nax.h, MIT) over a tiled weight
 // (`lane_qmm.tileInPlace`): column c's group g is GB bytes at
 // (c / NT_) * KG_ * NT_ * GB + g * NT_ * GB + (c % NT_) * GB, and its (s, b)

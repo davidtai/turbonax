@@ -1,3 +1,5 @@
+// Copyright © 2025 Apple Inc.
+// From MLX v0.32.3 mlx/backend/metal/kernels/steel/gemm/gemm_nax.h (MIT, see LICENSE-MIT and NOTICE). Changes: renamed to f3_gemm_loop with separate TA/TB load types and optional kBlocked BK-block accumulation (via mlx-serve/TurboEXL3).
 // MLX steel's gemm_loop (mlx/backend/metal/kernels/steel/gemm/gemm_nax.h, MLX 0.32.3; turboexl3's pg2 copy,
 // kernels/pg2/gemm_loop.metal) verbatim but for its name (f3_gemm_loop) and A's and B's memory types (TA, TB): the A and
 // B tiles in the MMA's type T, each element static_cast to T as it loads (NAXFrag::load), SK 32, the 16 x 32 x 16 MMA,

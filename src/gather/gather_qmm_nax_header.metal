@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
-// Copyright © 2025 Apple Inc. Adapted from MLX steel/gemm/nax.h.
+// Copyright © 2025 Apple Inc.
+// From MLX mlx/backend/metal/kernels/steel/gemm/nax.h (MIT, see LICENSE-MIT and NOTICE), ported via oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92. Changes: adapted BaseNAXFrag/NAXTile helpers and added segmented sorted gather_qmm tile scan and affine/fp4 schedules.
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #define STEEL_CONST static constant constexpr const
 #define STEEL_PRAGMA_UNROLL _Pragma("clang loop unroll(full)")

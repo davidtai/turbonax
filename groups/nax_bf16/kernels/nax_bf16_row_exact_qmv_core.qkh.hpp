@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Portions adapted from Apple MLX quantized.h (6-bit/8-bit load_vector / qdot / qmv_fast_impl),
+// Copyright © 2023-2026 Apple Inc. (MIT License, see LICENSE-MIT).
 // Composable Row-Exact Affine Quantized Mat-Vec Core (`RowExactAffineQmvCore`) and Hooks.
 //
 // Produces bit-identical outputs to single-row affine `qmv_fast` for every row `m` in `1..16`

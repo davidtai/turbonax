@@ -1,3 +1,5 @@
+    // Copyright © 2025 Apple Inc.
+    // From MLX v0.32.3 mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_fused_nax.h (MIT, see LICENSE-MIT and NOTICE). Changes: specialized for nt without batch/C using f3_gemm_loop and OUT_R rounding before float store (via mlx-serve).
     // KBLK (MLX_SERVE_DSV41_PF_COMP_BF16): f3_gemm_loop's blocked sum over K; 0, MLX's single running sum.
     // MLX's fused NAX GEMM kernel (steel/gemm/kernels/steel_gemm_fused_nax.h `gemm`, MLX 0.32.3) at transpose_a
     // false and transpose_b true (a [M, K] and b [N, K], both row-major: MLX's `matmul(a, transpose(b))`), no batch and no

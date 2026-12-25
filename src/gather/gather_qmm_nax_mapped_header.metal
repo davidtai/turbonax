@@ -1,5 +1,7 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
 // Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
+// Incorporates Apple MLX NAX steel/gemm tile schedules (steel/gemm/nax.h, fp_quantized_nax.h),
+// Copyright © 2024-2025 Apple Inc. (MIT License, see LICENSE-MIT).
 namespace omlx_gqmm {
 template <typename T, short R>
 METAL_FUNC void load_a_map(
