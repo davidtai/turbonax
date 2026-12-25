@@ -33,29 +33,15 @@ pub const Error = error{
 
 pub const DynConvParams = graphs.DynConvGenericParams;
 pub const DynConvFixedParams = graphs.DynConvFixedParams;
-pub const KvNormRopeParams = extern struct { eps_bits: u32, log_theta_bits: u32 };
+pub const KvNormRopeParams = graphs.KvNormRopeHostParams;
 pub const QkvNormRopeParams = graphs.QkvNormRopeHostParams;
 pub const SwigluParams = graphs.SwigluHostParams;
-pub const AttnPartParams = extern struct { q_len: u32, is_causal: u32 };
+pub const AttnPartParams = graphs.AttnPartHostParams;
 pub const AttnMergeParams = graphs.AttnMergeHostParams;
-pub const EdgesProbsParams = extern struct { k_sel: u32, true_mass: u32 };
-pub const ScatterProbsParams = extern struct { k_sel: u32, vocab_size: u32 };
-pub const SampledSelectParams = extern struct { eff: u32, k_sel: u32, top_k: u32, true_mass: u32 };
-pub const OverlapVerdictParams = extern struct {
-    w_len: u32,
-    p_len: u32,
-    q_len: u32,
-    max_accept: i32,
-    vocab: i32,
-    p0: i32,
-    head: i32,
-    cap: i32,
-    kps: i32,
-    window: i32,
-    mask_token: i32,
-    n_chains: i32,
-    cur_ctx_len: i32,
-};
+pub const EdgesProbsParams = graphs.EdgesProbsHostParams;
+pub const ScatterProbsParams = graphs.ScatterProbsHostParams;
+pub const SampledSelectParams = graphs.SampledSelectHostParams;
+pub const OverlapVerdictParams = graphs.OverlapVerdictHostParams;
 
 pub const AttnSplitPlan = struct {
     kps: u32,

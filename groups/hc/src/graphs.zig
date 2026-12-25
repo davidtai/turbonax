@@ -224,9 +224,7 @@ fn makeMapSlots(
 // 1. Core 1: HcL1FastCore (HC_MODE 18, 8 graphs: {no_write,write} x {no_inj,inj} x {row0,row1})
 // =============================================================================
 
-pub const HcL1Params = extern struct {
-    m_rows: u32,
-};
+pub const HcL1Params = params.HostParamsType(graph_hc_l1_fast_noinj_row0.single);
 
 const TILES_L1 = [_]c.TileShape{.{ .m = 1, .n = SUPPORTED_N_DOWN, .k = SUPPORTED_K }};
 
@@ -364,10 +362,7 @@ pub const graph_hc_l1_fast_write_inj_row1 = makeHcL1Graph("hc_l1_fast_write_inj_
 // 2. Core 2: HcL2U2vCore (HC_MODE 17 U2V=3, 16 graphs: BM=1..8 x {no_inj, inj})
 // =============================================================================
 
-pub const HcL2U2vParams = extern struct {
-    n_parts: u32,
-    inj_dim2: u32,
-};
+pub const HcL2U2vParams = params.HostParamsType(graph_hc_l2_u2v_bm1.single);
 
 fn makeHcL2Graph(comptime bm: u32, comptime with_inj: bool) tree.Graph {
     const tiles = [_]c.TileShape{.{ .m = bm, .n = SUPPORTED_HIDDEN, .k = SUPPORTED_N_DOWN }};
@@ -488,9 +483,7 @@ pub const graph_hc_l2_u2v_bm8_inj = makeHcL2Graph(8, true);
 // 3. Core 3: HcPrefillDownCore (HC_MODE 15 split f16, 3 graphs)
 // =============================================================================
 
-pub const HcPrefillDownParams = extern struct {
-    m_rows: u32,
-};
+pub const HcPrefillDownParams = params.HostParamsType(graph_hc_prefill_down_split_inj_f16.single);
 
 const TILES_PREFILL_DOWN = [_]c.TileShape{.{ .m = SUPPORTED_PREFILL_BM, .n = SUPPORTED_N_DOWN, .k = SUPPORTED_K }};
 
@@ -622,10 +615,7 @@ pub const graph_hc_prefill_down_split_noinj_f16 = makeHcPrefillDownGraph("hc_pre
 // 4. Core 4: HcSiluQuantRfPartCore (HC_MODE 5 split f16, 2 graphs)
 // =============================================================================
 
-pub const HcSiluQuantRfPartParams = extern struct {
-    m_rows: u32,
-    sk_cnt: u32,
-};
+pub const HcSiluQuantRfPartParams = params.HostParamsType(graph_hc_silu_quant_rf_part_inj_f16.single);
 
 const TILES_SILU_QUANT = [_]c.TileShape{.{ .m = 4, .n = SUPPORTED_N_DOWN, .k = SUPPORTED_N_DOWN }};
 
@@ -727,9 +717,7 @@ pub const graph_hc_silu_quant_rf_part_f16 = makeHcSiluQuantGraph("hc_silu_quant_
 // 5. Core 5: HcUpMixPrefillFromHCore (HC_MODE 6 FROM_H=1, 2 graphs: BN=128 SWZ=1 & BN=32 SWZ=0)
 // =============================================================================
 
-pub const HcUpMixPrefillParams = extern struct {
-    m_rows: u32,
-};
+pub const HcUpMixPrefillParams = params.HostParamsType(graph_hc_up_mix_prefill_from_h_bn128_swz1.single);
 
 fn makeHcUpMixGraph(
     comptime id: []const u8,
@@ -851,17 +839,11 @@ pub const graph_hc_up_mix_prefill_from_h_bn32_swz0 = makeHcUpMixGraph(
 // 6. PLE Layer-2 Cores (`PLE_MODE` 1, 2, 5 — 5 graphs covering L103, L110, L296, L311, L753)
 // =============================================================================
 
-pub const PleGateNormParams = extern struct {
-    m_rows: u32,
-};
+pub const PleGateNormParams = params.HostParamsType(graph_ple_gate_norm_joined_bf16.single);
 
-pub const PleDilatedConvAddParams = extern struct {
-    seq_len: u32,
-};
+pub const PleDilatedConvAddParams = params.HostParamsType(graph_ple_dilated_conv_add_bf16.single);
 
-pub const PleGateNormConvAddV2Params = extern struct {
-    seq_len: u32,
-};
+pub const PleGateNormConvAddV2Params = params.HostParamsType(graph_ple_gate_norm_conv_add_v2_bf16.single);
 
 const TILES_PLE = [_]c.TileShape{.{ .m = 1, .n = SUPPORTED_K, .k = SUPPORTED_HIDDEN }};
 
@@ -1186,14 +1168,9 @@ pub const graph_ple_gate_norm_conv_add_v2_write_bf16 = makePleV2Graph(
 // 7. Affine Q8-G64 2-Launch Decode HC Cores (12 L1 + 6 L2 = 18 graphs, 1 <= M <= 16)
 // =============================================================================
 
-pub const HcAffineQ8G64L1Params = extern struct {
-    eps: f32,
-    norm_add: f32,
-};
+pub const HcAffineQ8G64L1Params = params.HostParamsType(graph_hc_affine_q8g64_l1_noinj_rps1.single);
 
-pub const HcAffineQ8G64L2Params = extern struct {
-    inv_hc: f32,
-};
+pub const HcAffineQ8G64L2Params = params.HostParamsType(graph_hc_affine_q8g64_l2_noinj_no32.single);
 
 const SMEM_AFFINE_Q8G64_L1 = [_]c.SmemArrayDecl{
     .{ .name = "xs", .elem_type = .bf16, .count = SUPPORTED_HIDDEN },

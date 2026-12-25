@@ -126,12 +126,15 @@ pub const splitk_accum_bundle: qs.KernelBundle = .{
     .math_mode = .mlx_safe,
 };
 
-const StockSplitKAccumParams = extern struct {
-    k_partitions: i32,
-    partition_stride: i32,
-    ldd: i32,
-    m: i32,
-};
+const StockSplitKAccumParams = if (@hasDecl(qs.mlx_nax_gemm, "QsMlxSplitKAccumParams"))
+    qs.mlx_nax_gemm.QsMlxSplitKAccumParams
+else
+    extern struct {
+        k_partitions: i32,
+        partition_stride: i32,
+        ldd: i32,
+        M: i32,
+    };
 
 fn stockQmvFastBundle(comptime fmt: AffineFormat, comptime partial_rows: u1) qs.KernelBundle {
     @setEvalBranchQuota(100_000);
@@ -861,7 +864,7 @@ fn encodeSplitKAccum(enc: *qs.Encoder, plan: AffineMatmulPlan, apso: qs.Pipeline
         .k_partitions = std.math.cast(i32, plan.split_k) orelse return error.InvalidShape,
         .partition_stride = p_stride,
         .ldd = std.math.cast(i32, plan.n) orelse return error.InvalidShape,
-        .m = std.math.cast(i32, plan.m) orelse return error.InvalidShape,
+        .M = std.math.cast(i32, plan.m) orelse return error.InvalidShape,
     };
     try enc.bindPipeline(va.ticket(), apso);
     try enc.setTensorReadOnly(sc, 0);

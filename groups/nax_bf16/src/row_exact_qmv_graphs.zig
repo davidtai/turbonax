@@ -8,21 +8,11 @@
 const fusion = @import("quickgroup_fusion");
 const c = fusion.contract;
 const tree = fusion.tree;
+const params = fusion.params;
 
-pub const RowExactSingleParams = extern struct {
-    m_dim: u32,
-    n_dim: u32,
-    k_dim: u32,
-};
+pub const RowExactSingleParams = params.HostParamsType(graph_q8_g64_r1_rps1_bf16.single);
 
-pub const RowExactGroup4Params = extern struct {
-    m_dim: u32,
-    k_dim: u32,
-    n0_dim: u32,
-    n1_dim: u32,
-    n2_dim: u32,
-    n3_dim: u32,
-};
+pub const RowExactGroup4Params = params.HostParamsType(graph_group4_q8_g64_r1_rps2_bf16.single);
 
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };

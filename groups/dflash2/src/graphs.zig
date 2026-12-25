@@ -461,12 +461,18 @@ pub const graph_dflash2_attn_merge_bf16 = makeSharedMapGraph(
     VT_F32,
 );
 
-// Single-source ABI-derived host Params types for all shared-core DFlash2 graphs.
+// Single-source ABI-derived host Params types for all DFlash2 graphs.
 pub const DynConvGenericParams = params.HostParamsType(graph_dflash2_dyn_conv_v2_s0_bf16.single);
 pub const DynConvFixedParams = params.HostParamsType(graph_dflash2_dyn_conv_v2_s0_lb2_bf16.single);
+pub const KvNormRopeHostParams = params.HostParamsType(graph_dflash2_kv_norm_rope_bf16.single);
 pub const QkvNormRopeHostParams = params.HostParamsType(graph_dflash2_qkv_norm_rope_bf16.single);
 pub const SwigluHostParams = params.HostParamsType(graph_dflash2_swiglu_bf16.single);
+pub const AttnPartHostParams = params.HostParamsType(graph_dflash2_attn_part_bf16.single);
 pub const AttnMergeHostParams = params.HostParamsType(graph_dflash2_attn_merge_bf16.single);
+pub const EdgesProbsHostParams = params.HostParamsType(graph_dflash2_edges_probs_bf16.single);
+pub const ScatterProbsHostParams = params.HostParamsType(graph_dflash2_scatter_probs_f32.single);
+pub const SampledSelectHostParams = params.HostParamsType(graph_dflash2_sampled_select_bf16.single);
+pub const OverlapVerdictHostParams = params.HostParamsType(graph_dflash2_overlap_verdict_i32.single);
 
 // ── 6. Selector Kernels: Edges Probs (L117), Scatter Probs (L172), Sampled Select (L174) ──
 pub const graph_dflash2_edges_probs_bf16 = makeSimpleMapGraph(

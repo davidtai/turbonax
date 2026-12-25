@@ -9,31 +9,16 @@
 const fusion = @import("quickgroup_fusion");
 const c = fusion.contract;
 const tree = fusion.tree;
+const params = fusion.params;
 
 pub const PREP_QK_SMEM_BYTES: u32 = 656; // 16 + 128 + 512 (16B aligned)
 pub const P2_COMBINE_SMEM_BYTES: u32 = 32 * 32 * 4; // 4096 B
 
-pub const AttnOq4ePrepQkParams = extern struct {
-    q_len: u32,
-    kv_pos: u32,
-    kv_max_seq: u32,
-    eps: f32,
-};
+pub const AttnOq4ePrepQkParams = params.HostParamsType(graph_qsa_oq4e_prep_qk_bf16.single);
 
-pub const AttnOq4eDenseSdpaChainsParams = extern struct {
-    rows: u32,
-    n_keys: u32,
-    kv_max_seq: u32,
-    h_total: u32,
-    scale: f32,
-    q_row_off: u32,
-    q_total_rows: u32,
-};
+pub const AttnOq4eDenseSdpaChainsParams = params.HostParamsType(graph_qsa_oq4e_dense_sdpa_p1_chains_bf16.single);
 
-pub const AttnOq4eDenseSdpaCombineParams = extern struct {
-    h_total: u32,
-    out_row_off: u32,
-};
+pub const AttnOq4eDenseSdpaCombineParams = params.HostParamsType(graph_qsa_oq4e_dense_sdpa_p1_combine_bf16.single);
 
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
