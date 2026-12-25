@@ -447,6 +447,23 @@ fn validateGatherPlainDims(
     if (p.sched == .db and ((k % 64) != 0 or (n % 64) != 0)) return error.InvalidShape;
     if (max_tiles < maxTilesFor(m, e, p.bm)) return error.InvalidShape;
 
+    if (!op_contract.isByteOffsetAligned(xf, 16) or
+        !op_contract.isByteOffsetAligned(wf, 16) or
+        !op_contract.isByteOffsetAligned(tilesf, 16) or
+        !op_contract.isByteOffsetAligned(yf, 8) or
+        !op_contract.isByteOffsetAligned(cntf, 4))
+    {
+        return error.InvalidShape;
+    }
+    if (!cp.format.mx) {
+        if (!op_contract.isByteOffsetAligned(scf, 2) or !op_contract.isByteOffsetAligned(facts.get(.biases).?, 2)) {
+            return error.InvalidShape;
+        }
+    }
+    if (facts.get(.rmap)) |rf| {
+        if (!op_contract.isByteOffsetAligned(rf, 4)) return error.InvalidShape;
+    }
+
     const w_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(e, n), w_cols);
     const sc_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(e, n), n_groups);
     return .{
@@ -751,6 +768,43 @@ fn validateGatherPairedDims(
     if (p.sched == .db and ((k % 64) != 0 or ((2 * n) % 64) != 0)) return error.InvalidShape;
     if (max_tiles < maxTilesFor(m, e, p.bm)) return error.InvalidShape;
 
+    if (!op_contract.isByteOffsetAligned(xf, 16) or
+        !op_contract.isByteOffsetAligned(wf, 16) or
+        !op_contract.isByteOffsetAligned(uwf, 16) or
+        !op_contract.isByteOffsetAligned(tilesf, 16) or
+        !op_contract.isByteOffsetAligned(yf, 8) or
+        !op_contract.isByteOffsetAligned(cntf, 4))
+    {
+        return error.InvalidShape;
+    }
+    if (!cp.format.mx) {
+        if (!op_contract.isByteOffsetAligned(scf, 2) or
+            !op_contract.isByteOffsetAligned(usf, 2) or
+            !op_contract.isByteOffsetAligned(facts.get(.biases).?, 2) or
+            !op_contract.isByteOffsetAligned(facts.get(.up_biases).?, 2))
+        {
+            return error.InvalidShape;
+        }
+    }
+    if (facts.get(.rmap)) |rf| {
+        if (!op_contract.isByteOffsetAligned(rf, 4)) return error.InvalidShape;
+    }
+    if (facts.get(.sigtab)) |stf| {
+        if (!op_contract.isByteOffsetAligned(stf, 2)) return error.InvalidShape;
+    }
+    if (facts.get(.gsc)) |gf| {
+        if (!op_contract.isByteOffsetAligned(gf, 2)) return error.InvalidShape;
+    }
+    if (facts.get(.usc)) |uf| {
+        if (!op_contract.isByteOffsetAligned(uf, 2)) return error.InvalidShape;
+    }
+    if (facts.get(.rw)) |rwf| {
+        if (!op_contract.isByteOffsetAligned(rwf, 4)) return error.InvalidShape;
+    }
+    if (facts.get(.row_wt)) |wtf| {
+        if (!op_contract.isByteOffsetAligned(wtf, 4)) return error.InvalidShape;
+    }
+
     const w_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(e, w_n), w_cols);
     const sc_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(e, w_n), n_groups);
     return .{
@@ -1021,6 +1075,21 @@ fn validateStagedPlainDims(
     const max_tiles = tiles_u32 / 4;
     if (max_tiles < maxTilesFor(m, e, tile.bm)) return error.InvalidShape;
 
+    if (!op_contract.isByteOffsetAligned(xf, 16) or
+        !op_contract.isByteOffsetAligned(wf, 16) or
+        !op_contract.isByteOffsetAligned(tilesf, 16) or
+        !op_contract.isByteOffsetAligned(yf, 8) or
+        !op_contract.isByteOffsetAligned(cntf, 4))
+    {
+        return error.InvalidShape;
+    }
+    if (facts.get(.rmap)) |rf| {
+        if (!op_contract.isByteOffsetAligned(rf, 4)) return error.InvalidShape;
+    }
+    if (facts.get(.ridx)) |rxf| {
+        if (!op_contract.isByteOffsetAligned(rxf, 4)) return error.InvalidShape;
+    }
+
     return .{
         .dims = .{
             .m_rows = m,
@@ -1286,6 +1355,34 @@ fn validateStagedPairedDims(
     const max_tiles = tiles_u32 / 4;
     if (max_tiles < maxTilesFor(m, e, tile.bm)) return error.InvalidShape;
 
+    if (!op_contract.isByteOffsetAligned(xf, 16) or
+        !op_contract.isByteOffsetAligned(wf, 16) or
+        !op_contract.isByteOffsetAligned(uwf, 16) or
+        !op_contract.isByteOffsetAligned(tilesf, 16) or
+        !op_contract.isByteOffsetAligned(yf, 8) or
+        !op_contract.isByteOffsetAligned(cntf, 4))
+    {
+        return error.InvalidShape;
+    }
+    if (facts.get(.rmap)) |rf| {
+        if (!op_contract.isByteOffsetAligned(rf, 4)) return error.InvalidShape;
+    }
+    if (facts.get(.sigtab)) |stf| {
+        if (!op_contract.isByteOffsetAligned(stf, 2)) return error.InvalidShape;
+    }
+    if (facts.get(.gsc)) |gf| {
+        if (!op_contract.isByteOffsetAligned(gf, 2)) return error.InvalidShape;
+    }
+    if (facts.get(.usc)) |uf| {
+        if (!op_contract.isByteOffsetAligned(uf, 2)) return error.InvalidShape;
+    }
+    if (facts.get(.rw)) |rwf| {
+        if (!op_contract.isByteOffsetAligned(rwf, 4)) return error.InvalidShape;
+    }
+    if (facts.get(.row_wt)) |wtf| {
+        if (!op_contract.isByteOffsetAligned(wtf, 4)) return error.InvalidShape;
+    }
+
     const w_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(e, w_n), w_cols);
     const sc_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(e, w_n), n_groups);
     return .{
@@ -1488,4 +1585,169 @@ test "gemm_gather/gather_qmm: planner, staged gate-up schedule, and contracts ma
     });
     _ = try op_contract.validate(&GATHER_PLAIN_CONTRACT, .metal, &ok_plain, .{ .format = .{ .bits = 4, .group = 64, .mx = false }, .override_plan = null });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&GATHER_PLAIN_CONTRACT, .metal, &ok_plain, .{ .format = .{ .bits = 4, .group = 32, .mx = true }, .override_plan = null }));
+
+    // Alignment negative tests across ALL 5 gather_qmm contracts:
+    // aligned non-zero view control passes; view offset by one element fails closed with error.InvalidShape.
+    {
+        var aligned_scan = ok_scan;
+        aligned_scan.set(.tiles, common.makeFakeFactsAt(&.{max_t * 4}, .uint32, 2, 16));
+        _ = try op_contract.validate(&TILE_SCAN_CONTRACT, .metal, &aligned_scan, .{ .n_experts = 8, .bm = 64 });
+        var bad_scan = ok_scan;
+        bad_scan.set(.tiles, common.makeFakeFactsAt(&.{max_t * 4}, .uint32, 2, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&TILE_SCAN_CONTRACT, .metal, &bad_scan, .{ .n_experts = 8, .bm = 64 }));
+    }
+
+    // 1. GATHER_PLAIN_CONTRACT (tiles/w/x: 16 B, y: 8 B)
+    {
+        const plain_check: GatherPlainCheck = .{ .format = .{ .bits = 4, .group = 64, .mx = false }, .override_plan = null };
+        const aligned_plain: op_contract.Facts(GatherPlainArg) = .init(.{
+            .x = common.makeFakeFactsAt(&.{ 340, 1, 256 }, .bfloat16, 10, 16),
+            .w = common.makeFakeFactsAt(&.{ 8, 128, 32 }, .uint32, 11, 16),
+            .scales = common.makeFakeFactsAt(&.{ 8, 128, 4 }, .bfloat16, 12, 2),
+            .biases = common.makeFakeFactsAt(&.{ 8, 128, 4 }, .bfloat16, 13, 2),
+            .tiles = common.makeFakeFactsAt(&.{max_t * 4}, .uint32, 14, 16),
+            .tile_count = common.makeFakeFactsAt(&.{1}, .uint32, 15, 4),
+            .rmap = null,
+            .y = common.makeFakeFactsAt(&.{ 340, 1, 128 }, .bfloat16, 16, 8),
+        });
+        _ = try op_contract.validate(&GATHER_PLAIN_CONTRACT, .metal, &aligned_plain, plain_check);
+
+        var bad_x = ok_plain;
+        bad_x.set(.x, common.makeFakeFactsAt(&.{ 340, 1, 256 }, .bfloat16, 10, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GATHER_PLAIN_CONTRACT, .metal, &bad_x, plain_check));
+        var bad_w = ok_plain;
+        bad_w.set(.w, common.makeFakeFactsAt(&.{ 8, 128, 32 }, .uint32, 11, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GATHER_PLAIN_CONTRACT, .metal, &bad_w, plain_check));
+        var bad_t = ok_plain;
+        bad_t.set(.tiles, common.makeFakeFactsAt(&.{max_t * 4}, .uint32, 14, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GATHER_PLAIN_CONTRACT, .metal, &bad_t, plain_check));
+        var bad_y = ok_plain;
+        bad_y.set(.y, common.makeFakeFactsAt(&.{ 340, 1, 128 }, .bfloat16, 16, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GATHER_PLAIN_CONTRACT, .metal, &bad_y, plain_check));
+    }
+
+    // 2. GATHER_PAIRED_CONTRACT (tiles/w/up_w/x: 16 B, y: 8 B)
+    {
+        const paired_check: GatherPairedCheck = .{
+            .format = .{ .bits = 4, .group = 16, .mx = true },
+            .fused_bank = false,
+            .epi_mode = 2,
+            .limit_u32 = @bitCast(@as(f32, 7.0)),
+            .override_plan = .{ .sched = .db, .bm = 64, .bk = 64, .gx = 32, .pad = 0 },
+        };
+        const ok_paired: op_contract.Facts(GatherPairedArg) = .init(.{
+            .x = common.makeFakeFactsAt(&.{ 340, 1, 256 }, .bfloat16, 20, 16),
+            .w = common.makeFakeFactsAt(&.{ 8, 128, 32 }, .uint32, 21, 16),
+            .scales = common.makeFakeFactsAt(&.{ 8, 128, 16 }, .uint8, 22, 1),
+            .biases = null,
+            .up_w = common.makeFakeFactsAt(&.{ 8, 128, 32 }, .uint32, 23, 16),
+            .up_scales = common.makeFakeFactsAt(&.{ 8, 128, 16 }, .uint8, 24, 1),
+            .up_biases = null,
+            .tiles = common.makeFakeFactsAt(&.{max_t * 4}, .uint32, 25, 16),
+            .tile_count = common.makeFakeFactsAt(&.{1}, .uint32, 26, 4),
+            .rmap = null,
+            .sigtab = null,
+            .gsc = null,
+            .usc = null,
+            .rw = common.makeFakeFactsAt(&.{340}, .float32, 27, 4),
+            .row_wt = null,
+            .y = common.makeFakeFactsAt(&.{ 340, 1, 128 }, .bfloat16, 28, 8),
+        });
+        _ = try op_contract.validate(&GATHER_PAIRED_CONTRACT, .metal, &ok_paired, paired_check);
+
+        var bad_x = ok_paired;
+        bad_x.set(.x, common.makeFakeFactsAt(&.{ 340, 1, 256 }, .bfloat16, 20, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GATHER_PAIRED_CONTRACT, .metal, &bad_x, paired_check));
+        var bad_w = ok_paired;
+        bad_w.set(.w, common.makeFakeFactsAt(&.{ 8, 128, 32 }, .uint32, 21, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GATHER_PAIRED_CONTRACT, .metal, &bad_w, paired_check));
+        var bad_uw = ok_paired;
+        bad_uw.set(.up_w, common.makeFakeFactsAt(&.{ 8, 128, 32 }, .uint32, 23, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GATHER_PAIRED_CONTRACT, .metal, &bad_uw, paired_check));
+        var bad_t = ok_paired;
+        bad_t.set(.tiles, common.makeFakeFactsAt(&.{max_t * 4}, .uint32, 25, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GATHER_PAIRED_CONTRACT, .metal, &bad_t, paired_check));
+        var bad_y = ok_paired;
+        bad_y.set(.y, common.makeFakeFactsAt(&.{ 340, 1, 128 }, .bfloat16, 28, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GATHER_PAIRED_CONTRACT, .metal, &bad_y, paired_check));
+    }
+
+    // 3. STAGED_PLAIN_CONTRACT (tiles/w/x: 16 B, y: 8 B)
+    {
+        const tile: StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .tg_a = false, .bn = 64, .bk = 64 };
+        const stg_plain_check: StagedPlainCheck = .{
+            .format = .{ .bits = 4, .group = 16, .mx = true },
+            .scat_k = 0,
+            .override_tile = tile,
+        };
+        const ok_stg_plain: op_contract.Facts(StagedPlainArg) = .init(.{
+            .x = common.makeFakeFactsAt(&.{ 340, 1, 256 }, .bfloat16, 30, 16),
+            .w = common.makeFakeFactsAt(&.{ 8, 128, 32 }, .uint32, 31, 16),
+            .scales = common.makeFakeFactsAt(&.{ 8, 128, 16 }, .uint8, 32, 1),
+            .tiles = common.makeFakeFactsAt(&.{max_t * 4}, .uint32, 33, 16),
+            .tile_count = common.makeFakeFactsAt(&.{1}, .uint32, 34, 4),
+            .rmap = null,
+            .ridx = null,
+            .y = common.makeFakeFactsAt(&.{ 340, 1, 128 }, .bfloat16, 35, 8),
+        });
+        _ = try op_contract.validate(&STAGED_PLAIN_CONTRACT, .metal, &ok_stg_plain, stg_plain_check);
+
+        var bad_x = ok_stg_plain;
+        bad_x.set(.x, common.makeFakeFactsAt(&.{ 340, 1, 256 }, .bfloat16, 30, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&STAGED_PLAIN_CONTRACT, .metal, &bad_x, stg_plain_check));
+        var bad_w = ok_stg_plain;
+        bad_w.set(.w, common.makeFakeFactsAt(&.{ 8, 128, 32 }, .uint32, 31, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&STAGED_PLAIN_CONTRACT, .metal, &bad_w, stg_plain_check));
+        var bad_t = ok_stg_plain;
+        bad_t.set(.tiles, common.makeFakeFactsAt(&.{max_t * 4}, .uint32, 33, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&STAGED_PLAIN_CONTRACT, .metal, &bad_t, stg_plain_check));
+        var bad_y = ok_stg_plain;
+        bad_y.set(.y, common.makeFakeFactsAt(&.{ 340, 1, 128 }, .bfloat16, 35, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&STAGED_PLAIN_CONTRACT, .metal, &bad_y, stg_plain_check));
+    }
+
+    // 4. STAGED_PAIRED_CONTRACT (tiles/w/up_w/x: 16 B, y: 8 B)
+    {
+        const tile: StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .tg_a = false, .bn = 64, .bk = 64 };
+        const stg_paired_check: StagedPairedCheck = .{
+            .format = .{ .bits = 4, .group = 16, .mx = true },
+            .fused_bank = false,
+            .epi_mode = 2,
+            .limit_u32 = @bitCast(@as(f32, 7.0)),
+            .override_tile = tile,
+        };
+        const ok_stg_paired: op_contract.Facts(StagedPairedArg) = .init(.{
+            .x = common.makeFakeFactsAt(&.{ 340, 1, 256 }, .bfloat16, 40, 16),
+            .w = common.makeFakeFactsAt(&.{ 8, 128, 32 }, .uint32, 41, 16),
+            .scales = common.makeFakeFactsAt(&.{ 8, 128, 16 }, .uint8, 42, 1),
+            .up_w = common.makeFakeFactsAt(&.{ 8, 128, 32 }, .uint32, 43, 16),
+            .up_scales = common.makeFakeFactsAt(&.{ 8, 128, 16 }, .uint8, 44, 1),
+            .tiles = common.makeFakeFactsAt(&.{max_t * 4}, .uint32, 45, 16),
+            .tile_count = common.makeFakeFactsAt(&.{1}, .uint32, 46, 4),
+            .rmap = null,
+            .sigtab = null,
+            .gsc = null,
+            .usc = null,
+            .rw = common.makeFakeFactsAt(&.{340}, .float32, 47, 4),
+            .row_wt = null,
+            .y = common.makeFakeFactsAt(&.{ 340, 1, 128 }, .bfloat16, 48, 8),
+        });
+        _ = try op_contract.validate(&STAGED_PAIRED_CONTRACT, .metal, &ok_stg_paired, stg_paired_check);
+
+        var bad_x = ok_stg_paired;
+        bad_x.set(.x, common.makeFakeFactsAt(&.{ 340, 1, 256 }, .bfloat16, 40, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&STAGED_PAIRED_CONTRACT, .metal, &bad_x, stg_paired_check));
+        var bad_w = ok_stg_paired;
+        bad_w.set(.w, common.makeFakeFactsAt(&.{ 8, 128, 32 }, .uint32, 41, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&STAGED_PAIRED_CONTRACT, .metal, &bad_w, stg_paired_check));
+        var bad_uw = ok_stg_paired;
+        bad_uw.set(.up_w, common.makeFakeFactsAt(&.{ 8, 128, 32 }, .uint32, 43, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&STAGED_PAIRED_CONTRACT, .metal, &bad_uw, stg_paired_check));
+        var bad_t = ok_stg_paired;
+        bad_t.set(.tiles, common.makeFakeFactsAt(&.{max_t * 4}, .uint32, 45, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&STAGED_PAIRED_CONTRACT, .metal, &bad_t, stg_paired_check));
+        var bad_y = ok_stg_paired;
+        bad_y.set(.y, common.makeFakeFactsAt(&.{ 340, 1, 128 }, .bfloat16, 48, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&STAGED_PAIRED_CONTRACT, .metal, &bad_y, stg_paired_check));
+    }
 }

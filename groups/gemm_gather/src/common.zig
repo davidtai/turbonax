@@ -53,6 +53,10 @@ pub fn graphNameFromBundle(bundle: qs.KernelBundle) []const u8 {
 }
 
 pub fn makeFakeFacts(shape: []const usize, dtype: qs.op_contract.DType, buf_id: usize) qs.op_contract.ArgFacts {
+    return makeFakeFactsAt(shape, dtype, buf_id, 0);
+}
+
+pub fn makeFakeFactsAt(shape: []const usize, dtype: qs.op_contract.DType, buf_id: usize, byte_offset: usize) qs.op_contract.ArgFacts {
     var sh: [qs.op_contract.MAX_DIMS]i32 = @splat(0);
     var st: [qs.op_contract.MAX_DIMS]i64 = @splat(0);
     var stride: i64 = 1;
@@ -69,6 +73,6 @@ pub fn makeFakeFacts(shape: []const usize, dtype: qs.op_contract.DType, buf_id: 
         .shape = sh,
         .strides = st,
         .buffer_id = buf_id,
-        .byte_offset = 0,
+        .byte_offset = byte_offset,
     };
 }

@@ -88,7 +88,12 @@ fn validatePlainDims(
     if (offsf.shape[0] != @as(i32, @intCast(e + 1)) or tilesf.shape[0] != @as(i32, @intCast(e + 1))) return error.InvalidShape;
     if (outf.dtype != xf.dtype) return error.InvalidDType;
     if (outf.shape[0] != xf.shape[0] or outf.shape[1] != wf.shape[1]) return error.InvalidShape;
-    if (!op_contract.isByteOffsetAligned(xf, 2) or !op_contract.isByteOffsetAligned(wf, 2) or !op_contract.isByteOffsetAligned(outf, 2)) {
+    if (!op_contract.isByteOffsetAligned(xf, 2) or
+        !op_contract.isByteOffsetAligned(wf, 8) or
+        !op_contract.isByteOffsetAligned(offsf, 4) or
+        !op_contract.isByteOffsetAligned(tilesf, 4) or
+        !op_contract.isByteOffsetAligned(outf, 2))
+    {
         return error.InvalidShape;
     }
 
@@ -132,7 +137,15 @@ fn validateGuDims(
     if (wtsf.shape[0] != xf.shape[0] or limf.shape[0] != 1) return error.InvalidShape;
     if (outf.dtype != xf.dtype) return error.InvalidDType;
     if (outf.shape[0] != xf.shape[0] or outf.shape[1] != wgf.shape[1]) return error.InvalidShape;
-    if (!op_contract.isByteOffsetAligned(xf, 2) or !op_contract.isByteOffsetAligned(wgf, 2) or !op_contract.isByteOffsetAligned(wuf, 2) or !op_contract.isByteOffsetAligned(outf, 2)) {
+    if (!op_contract.isByteOffsetAligned(xf, 2) or
+        !op_contract.isByteOffsetAligned(wgf, 8) or
+        !op_contract.isByteOffsetAligned(wuf, 8) or
+        !op_contract.isByteOffsetAligned(offsf, 4) or
+        !op_contract.isByteOffsetAligned(tilesf, 4) or
+        !op_contract.isByteOffsetAligned(wtsf, 4) or
+        !op_contract.isByteOffsetAligned(limf, 4) or
+        !op_contract.isByteOffsetAligned(outf, 2))
+    {
         return error.InvalidShape;
     }
 
@@ -362,4 +375,40 @@ test "gemm_gather/decoded_gather: contracts validate valid runs and refuse pairs
         .out = common.makeFakeFacts(&.{ 274, 256 }, .bfloat16, 8),
     });
     _ = try op_contract.validate(&DECODED_GU_CONTRACT, .metal, &ok_gu, {});
+
+    // Alignment negative tests (`half4` = 8 B on `w`/`wg`/`wu`): aligned non-zero offset passes, one-element / <8 B offset fails closed.
+    const aligned_p: op_contract.Facts(PlainArg) = .init(.{
+        .x = common.makeFakeFactsAt(&.{ 274, 256 }, .bfloat16, 1, 2),
+        .w = common.makeFakeFactsAt(&.{ 6, 256, 512 }, .uint8, 2, 8),
+        .offs = common.makeFakeFactsAt(&.{7}, .int32, 3, 4),
+        .tiles = common.makeFakeFactsAt(&.{7}, .int32, 4, 4),
+        .out = common.makeFakeFactsAt(&.{ 274, 256 }, .bfloat16, 5, 2),
+    });
+    _ = try op_contract.validate(&DECODED_PLAIN_CONTRACT, .metal, &aligned_p, {});
+    for ([_]usize{ 1, 2, 4, 6 }) |bad_off| {
+        var bad_p = ok_p;
+        bad_p.set(.w, common.makeFakeFactsAt(&.{ 6, 256, 512 }, .uint8, 2, bad_off));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODED_PLAIN_CONTRACT, .metal, &bad_p, {}));
+    }
+
+    const aligned_gu: op_contract.Facts(GuArg) = .init(.{
+        .x = common.makeFakeFactsAt(&.{ 274, 256 }, .bfloat16, 1, 2),
+        .wg = common.makeFakeFactsAt(&.{ 6, 256, 512 }, .uint8, 2, 8),
+        .wu = common.makeFakeFactsAt(&.{ 6, 256, 512 }, .uint8, 3, 8),
+        .offs = common.makeFakeFactsAt(&.{7}, .int32, 4, 4),
+        .tiles = common.makeFakeFactsAt(&.{7}, .int32, 5, 4),
+        .wts = common.makeFakeFactsAt(&.{274}, .float32, 6, 4),
+        .lim = common.makeFakeFactsAt(&.{1}, .float32, 7, 4),
+        .out = common.makeFakeFactsAt(&.{ 274, 256 }, .bfloat16, 8, 2),
+    });
+    _ = try op_contract.validate(&DECODED_GU_CONTRACT, .metal, &aligned_gu, {});
+    for ([_]usize{ 1, 2, 4, 6 }) |bad_off| {
+        var bad_wg = ok_gu;
+        bad_wg.set(.wg, common.makeFakeFactsAt(&.{ 6, 256, 512 }, .uint8, 2, bad_off));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODED_GU_CONTRACT, .metal, &bad_wg, {}));
+
+        var bad_wu = ok_gu;
+        bad_wu.set(.wu, common.makeFakeFactsAt(&.{ 6, 256, 512 }, .uint8, 3, bad_off));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODED_GU_CONTRACT, .metal, &bad_wu, {}));
+    }
 }

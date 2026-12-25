@@ -465,6 +465,9 @@ test "gpu-pkg-c-parity: 2/5 mlx_gemm NT 0-ULP vs v1 + f64 oracle across DeepSeek
         .{ .name = "bf16_f16_mma_f32_blk", .m = 37, .n = 96, .k = 288, .ta = .bfloat16, .tb = .float16, .mma = .float32, .out_r = .float32, .blocked = true },
         .{ .name = "f16_bf16_mma_f32_single", .m = 37, .n = 96, .k = 160, .ta = .float16, .tb = .bfloat16, .mma = .float32, .out_r = .float32, .blocked = false },
         .{ .name = "f16_bf16_mma_f32_blk", .m = 37, .n = 96, .k = 288, .ta = .float16, .tb = .bfloat16, .mma = .float32, .out_r = .float32, .blocked = true },
+        // Sub-fragment edge shapes (M < 16 and N < 16, single & KBLK)
+        .{ .name = "subfrag_7x11_bf16_f32_single", .m = 7, .n = 11, .k = 256, .ta = .bfloat16, .tb = .bfloat16, .mma = .float32, .out_r = .float32, .blocked = false },
+        .{ .name = "subfrag_9x13_f32_blk", .m = 9, .n = 13, .k = 288, .ta = .float32, .tb = .float32, .mma = .float32, .out_r = .float32, .blocked = true },
     };
 
     for (cases, 0..) |c, ci| {
@@ -801,7 +804,92 @@ test "gpu-pkg-c-parity: 3/5 decoded_gather plain & GU 0-ULP vs v1 + f64 oracle (
             }
         }
     }
-    std.debug.print("[PKG-C] 3/5 decoded_gather plain & GU (bf16/f16, lim=0/0.5) 0-ULP vs v1 + f64 oracle: PASS\n", .{});
+    // Single-expert (`E=1`) edge case for both decoded_gather plain and GU (verifies binary search with lo == hi == 0).
+    {
+        var e1_arena = try ctx.createArena(16 * 1024 * 1024);
+        defer e1_arena.deinit();
+        const E1: u32 = 1;
+        const P1: u32 = 70;
+        const x1 = try e1_arena.allocTensor(&.{ P1, K }, .bfloat16);
+        const wg1 = try e1_arena.allocTensor(&.{ E1, N, 2 * K }, .uint8);
+        const wu1 = try e1_arena.allocTensor(&.{ E1, N, 2 * K }, .uint8);
+        const offs1 = try e1_arena.allocTensor(&.{E1 + 1}, .int32);
+        const tiles1 = try e1_arena.allocTensor(&.{E1 + 1}, .int32);
+        const wts1 = try e1_arena.allocTensor(&.{P1}, .float32);
+        const lim1 = try e1_arena.allocTensor(&.{1}, .float32);
+        harness.fillDeterministicBf16(x1.hostSlice(u16).?, 0xC3E1, 0.45);
+        harness.fillDeterministicF32(wts1.hostSlice(f32).?, 0xC3E2, 0.8);
+        lim1.hostSlice(f32).?[0] = 0.5;
+        offs1.hostSlice(i32).?[0] = 0;
+        offs1.hostSlice(i32).?[1] = @intCast(P1);
+        tiles1.hostSlice(i32).?[0] = 0;
+        tiles1.hostSlice(i32).?[1] = 2; // ceil(70/64) = 2
+        for ([_]qs.Tensor{ wg1, wu1 }, 0..) |bank, bi| {
+            const hs: []u16 = @alignCast(std.mem.bytesAsSlice(u16, bank.hostSlice(u8).?));
+            for (hs, 0..) |*v, i| v.* = f32ToF16(@as(f32, @floatFromInt(@as(i32, @intCast((i *% 31 +% bi *% 17) % 101)) - 50)) * 0.0025);
+        }
+        const targs1 = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "K", .value = .{ .int = K } },
+            .{ .name = "N", .value = .{ .int = N } },
+            .{ .name = "E", .value = .{ .int = E1 } },
+            .{ .name = "ROWB", .value = .{ .int = 2 * K } },
+        };
+
+        // E=1 Plain
+        {
+            const o1 = try harness.allocGuardedTensor(&e1_arena, &.{ P1, N }, .bfloat16, false);
+            const o2 = try harness.allocGuardedTensor(&e1_arena, &.{ P1, N }, .bfloat16, true);
+            const ins = [_]qs.Tensor{ x1, wg1, offs1, tiles1 };
+            const outs = [_]qs.Tensor{o1.view};
+            var v1 = try compileV1(allocator, &ctx, .{
+                .name = "tnx_v1_decoded_e1_plain",
+                .input_names = &.{ "x", "w", "offs", "tiles" },
+                .output_names = &.{"out"},
+                .source = v1_plain_src,
+                .header = V1_DECODED_HEADER,
+                .atomic_outputs = false,
+                .math_mode = .mlx_safe,
+            }, &ins, &outs, &targs1);
+            defer v1.deinit(allocator);
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try encodeV1(&ctx, &enc, &v1, &ins, &outs, .{ N / 128, 2, 1 }, .{ 128, 1, 1 });
+            _ = try gg.encodeDecodedGather(ctx.dev, &ctx.pipelines, &enc, .{ .x = x1, .w = wg1, .offs = offs1, .tiles = tiles1, .out = o2.view, .groups = 2 });
+            enc.end();
+            _ = try cb.commitAndWait();
+            try checkGuardTail(o1);
+            try checkGuardTail(o2);
+            try expectExactU16(o1.view.hostSlice(u16).?, o2.view.hostSlice(u16).?, "decoded_gather_e1_plain");
+        }
+        // E=1 GU
+        {
+            const o1 = try harness.allocGuardedTensor(&e1_arena, &.{ P1, N }, .bfloat16, false);
+            const o2 = try harness.allocGuardedTensor(&e1_arena, &.{ P1, N }, .bfloat16, true);
+            const ins = [_]qs.Tensor{ x1, wg1, wu1, offs1, tiles1, wts1, lim1 };
+            const outs = [_]qs.Tensor{o1.view};
+            var v1 = try compileV1(allocator, &ctx, .{
+                .name = "tnx_v1_decoded_e1_gu",
+                .input_names = &.{ "x", "wg", "wu", "offs", "tiles", "wts", "lim" },
+                .output_names = &.{"out"},
+                .source = v1_gu_src,
+                .header = V1_DECODED_HEADER,
+                .atomic_outputs = false,
+                .math_mode = .mlx_safe,
+            }, &ins, &outs, &targs1);
+            defer v1.deinit(allocator);
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try encodeV1(&ctx, &enc, &v1, &ins, &outs, .{ N / 64, 2, 1 }, .{ 128, 1, 1 });
+            _ = try gg.encodeDecodedGatherGu(ctx.dev, &ctx.pipelines, &enc, .{ .x = x1, .wg = wg1, .wu = wu1, .offs = offs1, .tiles = tiles1, .wts = wts1, .lim = lim1, .out = o2.view, .groups = 2 });
+            enc.end();
+            _ = try cb.commitAndWait();
+            try checkGuardTail(o1);
+            try checkGuardTail(o2);
+            try expectExactU16(o1.view.hostSlice(u16).?, o2.view.hostSlice(u16).?, "decoded_gather_e1_gu");
+        }
+    }
+    std.debug.print("[PKG-C] 3/5 decoded_gather plain & GU (bf16/f16, lim=0/0.5, incl. E=1) 0-ULP vs v1 + f64 oracle: PASS\n", .{});
 }
 
 // ============================================================================
@@ -2113,8 +2201,150 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
                 try expectExactU16(y1.view.hostSlice(u16).?, y2.view.hostSlice(u16).?, "staged_gx_wrap");
             }
         }
+
+        // (e) Single-expert (`E=1`) edge case for TileScan + SegDb + Staged (plain & paired)
+        {
+            var e1_arena = try ctx.createArena(16 * 1024 * 1024);
+            defer e1_arena.deinit();
+            const E1: u32 = 1;
+            const M1: u32 = 70;
+            const N1: u32 = 128;
+            const K1: u32 = 128;
+            const x1 = try e1_arena.allocTensor(&.{ M1, 1, K1 }, .bfloat16);
+            const w1 = try e1_arena.allocTensor(&.{ E1, N1, K1 / 8 }, .uint32);
+            const sc1 = try e1_arena.allocTensor(&.{ E1, N1, K1 / 16 }, .uint8);
+            const idx1 = try e1_arena.allocTensor(&.{M1}, .uint32);
+            const rmap1 = try e1_arena.allocTensor(&.{M1}, .uint32);
+            harness.fillDeterministicBf16(x1.hostSlice(u16).?, 0xCE01, 0.3);
+            fillPackedWeights(w1.hostSlice(u32).?, 0xCE02);
+            fillNvfp4FiniteScales(sc1.hostSlice(u8).?, 0xCE03);
+            @memset(idx1.hostSlice(u32).?, 0);
+            for (0..M1) |i| rmap1.hostSlice(u32).?[i] = @intCast(i);
+            const mt1 = gg.gather_qmm.maxTilesFor(M1, E1, 64);
+            const t1 = try e1_arena.allocTensor(&.{@intCast(mt1 * 4)}, .uint32);
+            const tc1 = try e1_arena.allocTensor(&.{1}, .uint32);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try gg.encodeTileScan(ctx.dev, &ctx.pipelines, &enc, .{ .idx = idx1, .tiles = t1, .tile_count = tc1, .n_experts = E1, .bm = 64 });
+                enc.end();
+                _ = try cb.commitAndWait();
+                try std.testing.expectEqual(@as(u32, 2), tc1.hostSlice(u32).?[0]);
+            }
+            const v1_p1 = try e1_arena.allocTensor(&.{4}, .int32);
+            v1_p1.hostSlice(i32).?[0] = N1;
+            v1_p1.hostSlice(i32).?[1] = K1;
+            v1_p1.hostSlice(i32).?[2] = 0;
+            v1_p1.hostSlice(i32).?[3] = 0;
+            // E=1 SegDb NVFP4 plain
+            {
+                const y1 = try harness.allocGuardedTensor(&e1_arena, &.{ M1, 1, N1 }, .bfloat16, false);
+                const y2 = try harness.allocGuardedTensor(&e1_arena, &.{ M1, 1, N1 }, .bfloat16, true);
+                const ins_v1 = [_]qs.Tensor{ x1, w1, sc1, dummy_bf16, t1, tc1, v1_p1 };
+                const outs_v1 = [_]qs.Tensor{y1.view};
+                const targs = [_]qs.custom_kernel.TemplateBinding{
+                    .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                    .{ .name = "GS", .value = .{ .int = 16 } },
+                    .{ .name = "BITS", .value = .{ .int = 4 } },
+                    .{ .name = "MX", .value = .{ .int = 1 } },
+                    .{ .name = "SCHED", .value = .{ .int = 1 } },
+                    .{ .name = "ALIGN_N", .value = .{ .bool_ = true } },
+                    .{ .name = "ALIGN_K", .value = .{ .bool_ = true } },
+                    .{ .name = "BM", .value = .{ .int = 64 } },
+                    .{ .name = "BK", .value = .{ .int = 64 } },
+                    .{ .name = "GX", .value = .{ .int = 32 } },
+                    .{ .name = "PAD", .value = .{ .int = 0 } },
+                };
+                var v1 = try compileV1(allocator, &ctx, .{
+                    .name = "msv_gqmm_e1_segdb_v1",
+                    .input_names = &.{ "x", "w", "scales", "biases", "tiles", "tile_count", "params" },
+                    .output_names = &.{"y"},
+                    .source = v1_gqmm_plain_metal,
+                    .header = v1_nax_hdr,
+                    .atomic_outputs = false,
+                    .math_mode = .mlx_safe,
+                }, &ins_v1, &outs_v1, &targs);
+                defer v1.deinit(allocator);
+                const cols = N1 / 64;
+                const grid_y = ((mt1 + 31) / 32) * cols;
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try encodeV1(&ctx, &enc, &v1, &ins_v1, &outs_v1, .{ 32, grid_y, 1 }, .{ 32, 2, 2 });
+                _ = try gg.encodeGatherQmm(ctx.dev, &ctx.pipelines, &enc, .{
+                    .format = .{ .bits = 4, .group = 16, .mx = true },
+                    .x = x1,
+                    .w = w1,
+                    .scales = sc1,
+                    .tiles = t1,
+                    .tile_count = tc1,
+                    .y = y2.view,
+                    .override_plan = .{ .sched = .db, .bm = 64, .bk = 64, .gx = 32, .pad = 0 },
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+                try checkGuardTail(y1);
+                try checkGuardTail(y2);
+                try expectExactU16(y1.view.hostSlice(u16).?, y2.view.hostSlice(u16).?, "gather_qmm_e1_segdb");
+            }
+            // E=1 Staged NVFP4 plain
+            {
+                const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .tg_a = false, .bn = 64, .bk = 64 };
+                const y1 = try harness.allocGuardedTensor(&e1_arena, &.{ M1, 1, N1 }, .bfloat16, false);
+                const y2 = try harness.allocGuardedTensor(&e1_arena, &.{ M1, 1, N1 }, .bfloat16, true);
+                const ins_v1 = [_]qs.Tensor{ x1, w1, sc1, dummy_bf16, w1, sc1, dummy_bf16, t1, tc1, v1_p1, dummy_bf16, rmap1, dummy_bf16, dummy_bf16, dummy_f32 };
+                const outs_v1 = [_]qs.Tensor{y1.view};
+                const targs = [_]qs.custom_kernel.TemplateBinding{
+                    .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                    .{ .name = "GS", .value = .{ .int = 16 } },
+                    .{ .name = "BITS", .value = .{ .int = 4 } },
+                    .{ .name = "MX", .value = .{ .int = 1 } },
+                    .{ .name = "BM", .value = .{ .int = 64 } },
+                    .{ .name = "WM", .value = .{ .int = 4 } },
+                    .{ .name = "WN", .value = .{ .int = 1 } },
+                    .{ .name = "BN", .value = .{ .int = 64 } },
+                    .{ .name = "BK", .value = .{ .int = 64 } },
+                    .{ .name = "GX", .value = .{ .int = 32 } },
+                    .{ .name = "AS", .value = .{ .int = 0 } },
+                    .{ .name = "NW", .value = .{ .int = N1 } },
+                    .{ .name = "KD", .value = .{ .int = K1 } },
+                    .{ .name = "EPI", .value = .{ .int = 0 } },
+                    .{ .name = "MAP", .value = .{ .bool_ = false } },
+                    .{ .name = "ESC", .value = .{ .int = 0 } },
+                };
+                var v1 = try compileV1(allocator, &ctx, .{
+                    .name = "msv_gqmm_e1_staged_v1",
+                    .input_names = &.{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "gsc", "usc", "rw" },
+                    .output_names = &.{"y"},
+                    .source = v1_gqmm_staged_metal,
+                    .header = v1_staged_plain_hdr,
+                    .atomic_outputs = false,
+                    .math_mode = .mlx_safe,
+                }, &ins_v1, &outs_v1, &targs);
+                defer v1.deinit(allocator);
+                const cols = N1 / tile.bn;
+                const grid_y = ((mt1 + tile.gx - 1) / tile.gx) * cols;
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try encodeV1(&ctx, &enc, &v1, &ins_v1, &outs_v1, .{ tile.gx, grid_y, 1 }, .{ 32, tile.wn, tile.wm });
+                _ = try gg.encodeGatherQmmStaged(ctx.dev, &ctx.pipelines, &enc, .{
+                    .format = .{ .bits = 4, .group = 16, .mx = true },
+                    .x = x1,
+                    .w = w1,
+                    .scales = sc1,
+                    .tiles = t1,
+                    .tile_count = tc1,
+                    .y = y2.view,
+                    .override_tile = tile,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+                try checkGuardTail(y1);
+                try checkGuardTail(y2);
+                try expectExactU16(y1.view.hostSlice(u16).?, y2.view.hostSlice(u16).?, "gather_qmm_e1_staged");
+            }
+        }
     }
-    std.debug.print("[PKG-C] 4/5 gather_qmm TileScan(6 BMs) + 17 SegDb + 88/88 Staged + SwiGLU/weighted + scatter k={{1,2,4,6,8}} + gx={{0,16,32}} wrap + f64 oracle: PASS\n", .{});
+    std.debug.print("[PKG-C] 4/5 gather_qmm TileScan(6 BMs) + 17 SegDb + 88/88 Staged + SwiGLU/weighted + scatter k={{1,2,4,6,8}} + gx={{0,16,32}} wrap + E=1 + f64 oracle: PASS\n", .{});
 }
 
 // ============================================================================
