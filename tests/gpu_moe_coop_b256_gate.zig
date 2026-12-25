@@ -172,7 +172,7 @@ fn fillCoopRouting(
     defer allocator.free(pair_exp);
 
     for (0..total_pairs) |p| {
-        const h = splitmix64(seed ^ (@as(u64, p) * 0xBF58476D1CE4E5B9));
+        const h = splitmix64(seed ^ (@as(u64, p) *% 0xBF58476D1CE4E5B9));
         // Skewed mix: ~50% hot experts (0..min(E,16)-1) so full BM=64 tiles appear even at small M,
         // ~50% uniform across all E experts so partial tiles and all experts (incl. W_LO & W_HI) fire.
         const ex: u32 = if (e_cnt == 2) blk: {
