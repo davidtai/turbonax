@@ -424,12 +424,18 @@ pub fn encodeSelectPacked(
 //   512K     131,072  1.81x – 2.92x      16-way split
 //   1M       258,048  2.78x – 3.54x      16-way split (M=1: 0.189 -> 0.055 ms/layer)
 //
-// Rule: enable 16-way split iff `topk == 512`, `1 <= seq_len <= 15`, and `nb >= 24,576`.
-// Never slower on any measured shape; `64K, M=12` remains on the served single-TG kernel.
+// Rule: enable 16-way split iff `dtype == .float32`, `topk == 512`, `1 <= seq_len <= 15`, and
+// `24,576 <= nb <= 262,144` (`MAX_NB_HIST`, 1M tokens).
+//   - `M in {1, 2, 4, 5, 8, 12, 15}` were directly raced; `M in {3, 6, 7, 9, 10, 11, 13, 14}`
+//     are interpolated between adjacent measured `M` rows (all winning `1.13x–3.54x` at `nb >= 24,576`).
+//   - `float16` policies are NOT routed to split by `shouldUseSplitSelect` because the race above
+//     measured `float32` only (keeping `float16` on single-TG until raced).
+//   - `64K, M=12` (`nb = 16,384`, `0.94x`) stays on the served single-TG kernel.
 
 pub const SELECT_SPLIT_G: u32 = graphs.SELECT_SPLIT_G;
 pub const SELECT_SPLIT_TOPK: u32 = graphs.SELECT_SPLIT_TOPK;
 pub const SELECT_SPLIT_MIN_NB: u32 = 24_576;
+pub const SELECT_SPLIT_MAX_NB: u32 = 262_144;
 pub const SELECT_SPLIT_MAX_ROWS: u32 = 15;
 
 /// Number of `int32` scratch elements required for `local_ids` (`[1, seq_len, 16 * 512]`).
@@ -439,11 +445,14 @@ pub fn splitLocalScratchElems(seq_len: u32) u64 {
 
 /// Single-owner switch rule: returns `true` iff 16-way split radix select strictly beats
 /// single-TG `encodeSelectPacked` per the M5 Ultra `race: qsa select` table above.
-pub fn shouldUseSplitSelect(seq_len: u32, nb: u32, topk: u32) bool {
-    return topk == SELECT_SPLIT_TOPK and
+/// Restricted to `.float32` (the raced score dtype) and `nb <= SELECT_SPLIT_MAX_NB` (1M context).
+pub fn shouldUseSplitSelect(dtype: op_contract.DType, seq_len: u32, nb: u32, topk: u32) bool {
+    return dtype == .float32 and
+        topk == SELECT_SPLIT_TOPK and
         seq_len >= 1 and
         seq_len <= SELECT_SPLIT_MAX_ROWS and
-        nb >= SELECT_SPLIT_MIN_NB;
+        nb >= SELECT_SPLIT_MIN_NB and
+        nb <= SELECT_SPLIT_MAX_NB;
 }
 
 pub const SelectSplitDType = enum {
@@ -760,8 +769,13 @@ fn encodeSelectSplitMergeInner(
 }
 
 /// Encodes Stage 2 (`qsa_select_split_merge_*`, 1024 threads per query row).
-/// Caller MUST issue `enc.memoryBarrierBuffers()` after `encodeSelectSplitLocal` before this call,
-/// and again before any downstream SDPA kernel reads `ids`.
+///
+/// Precondition: `local_ids` MUST have been populated by a preceding `encodeSelectSplitLocal` for
+/// the exact same `(seq_len, nb)` separated by `enc.memoryBarrierBuffers()`. Stage 2 gathers
+/// `scores[local_ids[i]]` directly for non-sentinel entries without re-checking bounds on stale
+/// scratch contents. Callers should prefer `encodeSelectSplit` or `encodeSelectAuto`.
+/// Caller MUST also issue `enc.memoryBarrierBuffers()` after this call before any downstream SDPA
+/// kernel reads `ids`.
 pub fn encodeSelectSplitMerge(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -834,24 +848,30 @@ pub const SelectAutoResult = struct {
 };
 
 /// Single-owner QSA block selection entrypoint for decode, tree verify, and prefill.
-/// Consults `shouldUseSplitSelect(seq_len, nb, policy.topK())`:
-///   - When true (`topk == 512`, `1 <= seq_len <= 15`, `nb >= 24,576`): dispatches 16-way split
-///     select (`encodeSelectSplit`, failing closed if `local_ids == null` or dtype mismatches).
-///   - Otherwise (including `64K, M=12` and all `seq_len >= 16` prefill chunks): dispatches the
-///     served single-TG `encodeSelectPacked`.
+/// Always validates `SELECT_PACKED_CONTRACT` first (fail-closed on bad policy/dtype/window such as
+/// `.f16_t128_k512_d8` with `nb > 4096`), then consults `shouldUseSplitSelect`:
+///   - When true (`dtype == .float32`, `topk == 512`, `1 <= seq_len <= 15`, `24,576 <= nb <= 262,144`):
+///     dispatches 16-way split select (`encodeSelectSplit`, failing closed if `local_ids == null`).
+///   - Otherwise (including `64K, M=12`, all `float16` policies, and all `seq_len >= 16` prefill
+///     chunks): dispatches the served single-TG `encodeSelectPacked`.
 pub fn encodeSelectAuto(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     spec: SelectAutoSpec,
 ) prep.DispatchError!SelectAutoResult {
-    const sf = spec.scores.facts();
-    if (sf.ndim != 3 or sf.shape[0] != 1) return error.InvalidShape;
-    if (sf.dtype != spec.policy.dtype()) return error.InvalidDType;
-    const seq_len = try op_contract.checkedPosDimU32(sf.shape[1]);
-    const nb = try op_contract.checkedPosDimU32(sf.shape[2]);
+    // Validate the packed contract FIRST so routing can never fail-open past a packed policy check.
+    const packed_facts: op_contract.Facts(SelectPackedArg) = .init(.{
+        .scores = spec.scores.facts(),
+        .ids = spec.ids.facts(),
+    });
+    const pv = try op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &packed_facts, .{
+        .policy = spec.policy,
+        .q_offset = spec.q_offset,
+        .ratio = spec.ratio,
+    });
 
-    if (shouldUseSplitSelect(seq_len, nb, spec.policy.topK())) {
+    if (shouldUseSplitSelect(spec.policy.dtype(), pv.dims.seq_len, pv.dims.nb, spec.policy.topK())) {
         const local_ids = spec.local_ids orelse return error.InvalidShape;
         const disp = try encodeSelectSplit(dev, cache, enc, .{
             .scores = spec.scores,
@@ -1001,19 +1021,23 @@ test "qsa/score_select: 16-way split ABI slots, switch-point boundaries, and fai
     try std.testing.expectEqual(@as(u32, 2), comptime prep.bufSlot(r_mrg_f16, "ids"));
     try std.testing.expectEqual(@as(u32, 3), comptime prep.paramsSlot(r_mrg_f16));
 
-    // Exact switch-point rule: 64K (nb=16384, incl. M=12) stays on single-TG; >= 96K (24,576) with M=1..15 uses split.
-    try std.testing.expect(!shouldUseSplitSelect(1, 16_384, 512));
-    try std.testing.expect(!shouldUseSplitSelect(12, 16_384, 512));
-    try std.testing.expect(!shouldUseSplitSelect(1, 24_575, 512));
-    try std.testing.expect(shouldUseSplitSelect(1, 24_576, 512));
-    try std.testing.expect(shouldUseSplitSelect(12, 24_576, 512));
-    try std.testing.expect(shouldUseSplitSelect(15, 24_576, 512));
-    try std.testing.expect(shouldUseSplitSelect(1, 258_048, 512));
-    try std.testing.expect(shouldUseSplitSelect(8, 262_144, 512));
-    try std.testing.expect(!shouldUseSplitSelect(0, 24_576, 512));
-    try std.testing.expect(!shouldUseSplitSelect(16, 24_576, 512));
-    try std.testing.expect(!shouldUseSplitSelect(16, 258_048, 512));
-    try std.testing.expect(!shouldUseSplitSelect(1, 24_576, 64));
+    // Exact switch-point rule: 64K (nb=16384, incl. M=12), float16 policies, and nb > 262,144 stay on single-TG;
+    // float32 with 24,576 <= nb <= 262,144 and M=1..15 uses 16-way split.
+    try std.testing.expect(!shouldUseSplitSelect(.float32, 1, 16_384, 512));
+    try std.testing.expect(!shouldUseSplitSelect(.float32, 12, 16_384, 512));
+    try std.testing.expect(!shouldUseSplitSelect(.float32, 1, 24_575, 512));
+    try std.testing.expect(shouldUseSplitSelect(.float32, 1, 24_576, 512));
+    try std.testing.expect(shouldUseSplitSelect(.float32, 12, 24_576, 512));
+    try std.testing.expect(shouldUseSplitSelect(.float32, 15, 24_576, 512));
+    try std.testing.expect(shouldUseSplitSelect(.float32, 1, 258_048, 512));
+    try std.testing.expect(shouldUseSplitSelect(.float32, 8, 262_144, 512));
+    try std.testing.expect(!shouldUseSplitSelect(.float32, 1, 262_145, 512));
+    try std.testing.expect(!shouldUseSplitSelect(.float16, 1, 24_576, 512));
+    try std.testing.expect(!shouldUseSplitSelect(.float16, 8, 258_048, 512));
+    try std.testing.expect(!shouldUseSplitSelect(.float32, 0, 24_576, 512));
+    try std.testing.expect(!shouldUseSplitSelect(.float32, 16, 24_576, 512));
+    try std.testing.expect(!shouldUseSplitSelect(.float32, 16, 258_048, 512));
+    try std.testing.expect(!shouldUseSplitSelect(.float32, 1, 24_576, 64));
     try std.testing.expectEqual(@as(u64, 15 * 16 * 512), splitLocalScratchElems(15));
 
     // Local contract: valid f32 and f16 at 1M context.

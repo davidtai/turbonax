@@ -36,6 +36,7 @@ pub const SelectPackedPolicy = score_select.SelectPackedPolicy;
 pub const SELECT_SPLIT_G = score_select.SELECT_SPLIT_G;
 pub const SELECT_SPLIT_TOPK = score_select.SELECT_SPLIT_TOPK;
 pub const SELECT_SPLIT_MIN_NB = score_select.SELECT_SPLIT_MIN_NB;
+pub const SELECT_SPLIT_MAX_NB = score_select.SELECT_SPLIT_MAX_NB;
 pub const SELECT_SPLIT_MAX_ROWS = score_select.SELECT_SPLIT_MAX_ROWS;
 pub const splitLocalScratchElems = score_select.splitLocalScratchElems;
 pub const shouldUseSplitSelect = score_select.shouldUseSplitSelect;

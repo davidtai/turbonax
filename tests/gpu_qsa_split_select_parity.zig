@@ -17,11 +17,13 @@
 //! 2. `encodeSelectAuto` routing checks:
 //!    - `nb = 16,384 (64K), M = 12` stays on single-TG (`used_split == false`, 0-ULP match);
 //!    - `nb = 24,575, M = 1` stays on single-TG (`used_split == false`);
-//!    - `nb = 24,576, M = 1..15` uses 16-way split (`used_split == true`, 0-ULP match);
-//!    - `nb = 24,576, M = 16` stays on single-TG (`used_split == false`);
-//!    - `nb = 24,576, M = 1` with `local_ids == null` fails closed (`error.InvalidShape`).
-//! 3. Three live GPU shader mutants via `gpu_gate_harness.runGpuMutantSuite`:
+//!    - `nb = 24,576, M = 1..15` (`float32`) uses 16-way split (`used_split == true`, 0-ULP match);
+//!    - `nb = 24,576, M = 16` and `float16` policies stay on single-TG (`used_split == false`);
+//!    - `.f16_t128_k512_d8` with `nb = 24,576` fails closed (`error.InvalidShape`) before routing;
+//!    - `nb = 24,576, M = 1` (`float32`) with `local_ids == null` fails closed (`error.InvalidShape`).
+//! 3. Four live GPU shader mutants via `gpu_gate_harness.runGpuMutantSuite`:
 //!    - Dropped slice in `QsaSelectSplitLocalCore` (`g == 15` forced empty);
+//!    - Tie-break order corruption in `QsaSelectSplitLocalCore` 1M streaming path (`nsl > 8192`);
 //!    - Tie-break order corruption in `QsaSelectSplitMergeCore` (picks `[1..need_eq]` instead of `[0..need_eq)`);
 //!    - Output merge order corruption in `QsaSelectSplitMergeCore` (reverses output indices).
 
@@ -362,28 +364,32 @@ fn runLocalShaderMutant(
     ctx: *qs.Context,
     alloc: std.mem.Allocator,
     label: []const u8,
+    nb: u32,
+    row_kind: RowKind,
+    plant_slice15: bool,
     patch: harness.MutantPatch,
 ) !void {
     const seq_len: u32 = 2;
-    const nb: u32 = 24_576;
     const q_offset: i32 = @intCast(nb * RATIO);
 
-    var arena = try ctx.createArena(64 * 1024 * 1024);
+    const arena_bytes = @max(@as(usize, 64 * 1024 * 1024), @as(usize, seq_len) * @as(usize, nb) * 4 + 32 * 1024 * 1024);
+    var arena = try ctx.createArena(arena_bytes);
     defer arena.deinit();
 
-    const scores = try arena.allocTensor(&.{ 1, seq_len, nb }, .float32);
+    const scores = try arena.allocTensor(&.{ 1, seq_len, @intCast(nb) }, .float32);
     const local_ids = try arena.allocTensor(&.{ 1, seq_len, NC }, .int32);
     const out_ref = try harness.allocGuardedTensor(&arena, &.{ 1, seq_len, TOPK }, .int32, false);
     const out_mut = try harness.allocGuardedTensor(&arena, &.{ 1, seq_len, TOPK }, .int32, true);
 
-    // Place top scores specifically in slice 15 (`[15*1536, 16*1536)`) so dropping slice 15 MUST change output.
     const sc = scores.hostSlice(f32).?;
     for (0..seq_len) |r| {
         const row = sc[r * nb .. (r + 1) * nb];
-        fillRowF32(row, .random, 0x1010 +% r, null);
-        const slice15_lo = (15 * nb) / SPLIT_G;
-        for (0..32) |j| {
-            row[slice15_lo + j] = 100.0 + @as(f32, @floatFromInt(j));
+        fillRowF32(row, row_kind, 0x1010 +% r, null);
+        if (plant_slice15) {
+            const slice15_lo = (15 * nb) / SPLIT_G;
+            for (0..32) |j| {
+                row[slice15_lo + j] = 100.0 + @as(f32, @floatFromInt(j));
+            }
         }
     }
 
@@ -461,7 +467,7 @@ fn runMergeShaderMutant(
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
-    const scores = try arena.allocTensor(&.{ 1, seq_len, nb }, .float32);
+    const scores = try arena.allocTensor(&.{ 1, seq_len, @intCast(nb) }, .float32);
     const local_ids = try arena.allocTensor(&.{ 1, seq_len, NC }, .int32);
     const out_ref = try harness.allocGuardedTensor(&arena, &.{ 1, seq_len, TOPK }, .int32, false);
     const out_mut = try harness.allocGuardedTensor(&arena, &.{ 1, seq_len, TOPK }, .int32, true);
@@ -531,7 +537,7 @@ fn runMergeShaderMutant(
     );
 }
 
-test "gpu-qsa-split-select-parity: 0-ULP f32+f16 parity, causal/-inf/ties, auto routing, and 3 live shader mutants" {
+test "gpu-qsa-split-select-parity: 0-ULP f32+f16 parity, causal/-inf/ties, auto routing, and 4 live shader mutants" {
     const alloc = std.testing.allocator;
     var ctx = qs.Context.init(alloc) catch |err| switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
@@ -567,22 +573,59 @@ test "gpu-qsa-split-select-parity: 0-ULP f32+f16 parity, causal/-inf/ties, auto 
         std.debug.print("[qsa-split-select-parity] dt={s}: 14 shape+causal matrices 0-ULP PASS\n", .{@tagName(dt)});
     }
 
-    // 2. Single-owner `encodeSelectAuto` routing verification (64K M=12 stays single-TG; >=96K M=1..15 uses split).
+    // 2. Single-owner `encodeSelectAuto` routing verification:
+    //    - 64K M=12 stays single-TG;
+    //    - float32 with 24,576 <= nb <= 262,144 and M=1..15 uses split;
+    //    - float16 stays on single-TG (unraced dtype) and invalid packed policies fail closed before routing!
     try runAutoRoutingCase(&ctx, .float32, 12, 16_384, 16_384 * RATIO, false);
     try runAutoRoutingCase(&ctx, .float32, 1, 24_575, 24_575 * RATIO, false);
     try runAutoRoutingCase(&ctx, .float32, 1, 24_576, 24_576 * RATIO, true);
     try runAutoRoutingCase(&ctx, .float32, 15, 24_576, 24_576 * RATIO, true);
     try runAutoRoutingCase(&ctx, .float32, 16, 24_576, 24_576 * RATIO, false);
-    try runAutoRoutingCase(&ctx, .float16, 8, 24_576, 24_576 * RATIO, true);
+    try runAutoRoutingCase(&ctx, .float16, 8, 24_576, 24_576 * RATIO, false);
     try runAutoRoutingCase(&ctx, .float16, 16, 24_576, 24_576 * RATIO, false);
-    std.debug.print("[qsa-split-select-parity] encodeSelectAuto routing + fail-closed checks PASS\n", .{});
 
-    // 3. Three live GPU shader mutants (dropped slice, merge tie order, merge output order).
-    try runLocalShaderMutant(&ctx, alloc, "split_local_drop_slice15", .{
+    // Fail-closed policy check before routing: `.f16_t128_k512_d8` with nb=24,576 MUST return error.InvalidShape.
+    {
+        var arena = try ctx.createArena(16 * 1024 * 1024);
+        defer arena.deinit();
+        const sc_f16 = try arena.allocTensor(&.{ 1, 1, 24_576 }, .float16);
+        const loc_i32 = try arena.allocTensor(&.{ 1, 1, NC }, .int32);
+        const ids_i32 = try arena.allocTensor(&.{ 1, 1, TOPK }, .int32);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(
+            error.InvalidShape,
+            turbonax_qsa.encodeSelectAuto(ctx.dev, &ctx.pipelines, &enc, .{
+                .scores = sc_f16,
+                .ids = ids_i32,
+                .local_ids = loc_i32,
+                .q_offset = 24_576 * RATIO,
+                .ratio = RATIO,
+                .policy = .f16_t128_k512_d8,
+            }),
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    std.debug.print("[qsa-split-select-parity] encodeSelectAuto routing + fail-closed policy checks PASS\n", .{});
+
+    // 3. Four live GPU shader mutants:
+    //    - Local fast path: dropped slice 15;
+    //    - Local 1M streaming path (nsl=16128 > 8192): corrupted lowest-index tie-break order;
+    //    - Merge path: corrupted tie-break order;
+    //    - Merge path: reversed output order.
+    try runLocalShaderMutant(&ctx, alloc, "split_local_drop_slice15", 24_576, .random, true, .{
         .name = "drop_slice_15",
         .site_class = .indexing,
         .needle = "const uint nsl = hi - lo;",
         .replacement = "const uint nsl = (g == 15u) ? 0u : (hi - lo);",
+    });
+    try runLocalShaderMutant(&ctx, alloc, "split_local_streaming_tie_order", 258_048, .all_equal, false, .{
+        .name = "corrupt_local_streaming_tie_order",
+        .site_class = .tie_break,
+        .needle = "} else if (eq_f[k] != 0u) {\n                    if (eb < need_eq) {\n                        const uint pos = gb + eb;\n                        if (pos < KTOP) Store::write_id(outp, pos, out_idx[k]);\n                    }",
+        .replacement = "} else if (eq_f[k] != 0u) {\n                    if (eb > 0u && eb <= need_eq) {\n                        const uint pos = gb + (eb - 1u);\n                        if (pos < KTOP) Store::write_id(outp, pos, out_idx[k]);\n                    }",
     });
     try runMergeShaderMutant(&ctx, alloc, "split_merge_corrupt_tie_order", .{
         .name = "corrupt_merge_tie_order",
@@ -596,5 +639,5 @@ test "gpu-qsa-split-select-parity: 0-ULP f32+f16 parity, causal/-inf/ties, auto 
         .needle = "const uint pos = gb + metal::min(eb, need_eq);\n                if (pos < KTOP) Store::write_id(outp, pos, bid);",
         .replacement = "const uint pos = (KTOP - 1u) - (gb + metal::min(eb, need_eq));\n                if (pos < KTOP) Store::write_id(outp, pos, bid);",
     });
-    std.debug.print("[qsa-split-select-parity] 3/3 live GPU shader mutants KILLED\n", .{});
+    std.debug.print("[qsa-split-select-parity] 4/4 live GPU shader mutants KILLED\n", .{});
 }
