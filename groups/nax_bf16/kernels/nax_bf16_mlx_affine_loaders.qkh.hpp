@@ -66,6 +66,217 @@ struct MlxAffineLoaderImpl {
             out[3] = scale * d.w + bias;
         }
     }
+
+    // Exact MLX 0.33.0 `quantized.h` `load_vector` + `qdot` + `qmv_fast_impl`/`qmv_loop`
+    // row traversal (`FAST = true` for K % (pack_factor * 2 * 32) == 0, `FAST = false` otherwise).
+    // Rows `[0, NA)` read `(wa, sa, ba)` starting at `row_a`; rows `[NA, NA + NB)` read
+    // `(wb, sb, bb)` starting at `row_b`. Leaves each row's `simd_sum` in `result[row]`.
+    struct QmvVec {
+        float4 v0;
+        float4 v1;
+        float4 v2;
+        float4 v3;
+    };
+
+    static QS_DEVICE QS_FORCEINLINE void qmv_load_chunk4(
+        const device bfloat* x,
+        thread float4& v,
+        thread float& sum
+    ) {
+        const float x0 = float(x[0]);
+        const float x1 = float(x[1]);
+        const float x2 = float(x[2]);
+        const float x3 = float(x[3]);
+        if constexpr (BITS == 4u) {
+            sum += x0 + x1 + x2 + x3;
+            v = float4(x0, x1 / 16.0f, x2 / 256.0f, x3 / 4096.0f);
+        } else if constexpr (BITS == 8u) {
+            sum += x0;
+            sum += x1;
+            sum += x2;
+            sum += x3;
+            v = float4(x0, x1, x2, x3);
+        }
+    }
+
+    template <int VPT>
+    static QS_DEVICE QS_FORCEINLINE float qmv_load_vector(
+        const device bfloat* x,
+        thread QmvVec& xv
+    ) {
+        QS_STATIC_ASSERT(VPT == 4 || VPT == 8 || VPT == 16, "qmv_load_vector supports VPT in {4, 8, 16}");
+        float sum = 0.0f;
+        qmv_load_chunk4(x, xv.v0, sum);
+        if constexpr (VPT >= 8) {
+            qmv_load_chunk4(x + 4, xv.v1, sum);
+        }
+        if constexpr (VPT >= 16) {
+            qmv_load_chunk4(x + 8, xv.v2, sum);
+            qmv_load_chunk4(x + 12, xv.v3, sum);
+        }
+        return sum;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void qmv_qdot_chunk4(
+        const device uint8_t* w,
+        float4 v,
+        thread float& accum
+    ) {
+        if constexpr (BITS == 4u) {
+            const uint16_t w0 = *reinterpret_cast<const device uint16_t*>(w);
+            accum += (v.x * (w0 & 0x000fu) +
+                      v.y * (w0 & 0x00f0u) +
+                      v.z * (w0 & 0x0f00u) +
+                      v.w * (w0 & 0xf000u));
+        } else if constexpr (BITS == 8u) {
+            accum += v.x * w[0];
+            accum += v.y * w[1];
+            accum += v.z * w[2];
+            accum += v.w * w[3];
+        }
+    }
+
+    template <int VPT>
+    static QS_DEVICE QS_FORCEINLINE float qmv_qdot(
+        const device uint8_t* w,
+        const thread QmvVec& xv,
+        float scale,
+        float bias,
+        float sum
+    ) {
+        constexpr int CHUNK_BYTES = (BITS == 4u) ? 2 : 4;
+        float accum = 0.0f;
+        qmv_qdot_chunk4(w, xv.v0, accum);
+        if constexpr (VPT >= 8) {
+            qmv_qdot_chunk4(w + CHUNK_BYTES, xv.v1, accum);
+        }
+        if constexpr (VPT >= 16) {
+            qmv_qdot_chunk4(w + 2 * CHUNK_BYTES, xv.v2, accum);
+            qmv_qdot_chunk4(w + 3 * CHUNK_BYTES, xv.v3, accum);
+        }
+        return scale * accum + sum * bias;
+    }
+
+    template <int VPT, int NA, int NB>
+    static QS_DEVICE QS_FORCEINLINE void qmv_step_rows(
+        const device uint8_t* wa,
+        const device bfloat* sa,
+        const device bfloat* ba,
+        const device uint8_t* wb,
+        const device bfloat* sb,
+        const device bfloat* bb,
+        size_t in_vec_size_w,
+        size_t in_vec_size_g,
+        const thread QmvVec& xv,
+        float sum,
+        thread float& r0,
+        thread float& r1,
+        thread float& r2,
+        thread float& r3
+    ) {
+        if constexpr (NA >= 1) {
+            r0 += qmv_qdot<VPT>(wa, xv, float(sa[0]), float(ba[0]), sum);
+        }
+        if constexpr (NA >= 2) {
+            r1 += qmv_qdot<VPT>(wa + in_vec_size_w, xv, float(sa[in_vec_size_g]), float(ba[in_vec_size_g]), sum);
+        }
+        if constexpr (NA >= 3) {
+            r2 += qmv_qdot<VPT>(wa + 2u * in_vec_size_w, xv, float(sa[2u * in_vec_size_g]), float(ba[2u * in_vec_size_g]), sum);
+        }
+        if constexpr (NA >= 4) {
+            r3 += qmv_qdot<VPT>(wa + 3u * in_vec_size_w, xv, float(sa[3u * in_vec_size_g]), float(ba[3u * in_vec_size_g]), sum);
+        }
+        if constexpr (NB >= 1) {
+            const float val = qmv_qdot<VPT>(wb, xv, float(sb[0]), float(bb[0]), sum);
+            if constexpr (NA == 1) r1 += val;
+            else if constexpr (NA == 2) r2 += val;
+            else if constexpr (NA == 3) r3 += val;
+        }
+        if constexpr (NB >= 2) {
+            const float val = qmv_qdot<VPT>(wb + in_vec_size_w, xv, float(sb[in_vec_size_g]), float(bb[in_vec_size_g]), sum);
+            if constexpr (NA == 1) r2 += val;
+            else if constexpr (NA == 2) r3 += val;
+        }
+    }
+
+    template <bool FAST, int NA, int NB>
+    static QS_DEVICE QS_FORCEINLINE float4 qmv_rows(
+        const device uint8_t* wa,
+        const device bfloat* sa,
+        const device bfloat* ba,
+        size_t row_a,
+        const device uint8_t* wb,
+        const device bfloat* sb,
+        const device bfloat* bb,
+        size_t row_b,
+        const device bfloat* x,
+        int K,
+        uint simd_lid
+    ) {
+        QS_STATIC_ASSERT(BITS == 4u || BITS == 8u, "qmv_rows supports 4-bit and 8-bit affine loaders");
+        QS_STATIC_ASSERT(NA >= 1 && NB >= 0 && (NA + NB) <= 4, "qmv_rows supports 1..4 total output rows");
+        constexpr int PACK_FACTOR = static_cast<int>(pack_factor_32);
+        constexpr int BYTES_PER_PACK = static_cast<int>(bytes_per_pack_32);
+        constexpr int GS = static_cast<int>(GROUP_SIZE);
+        constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;
+        constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;
+        constexpr int BLOCK_SIZE = VALUES_PER_THREAD * 32;
+        constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;
+        QS_STATIC_ASSERT((GS % VALUES_PER_THREAD) == 0, "GROUP_SIZE must be divisible by VALUES_PER_THREAD");
+
+        const size_t in_vec_size_w = static_cast<size_t>(K) * static_cast<size_t>(BYTES_PER_PACK) / static_cast<size_t>(PACK_FACTOR);
+        const size_t in_vec_size_g = static_cast<size_t>(K) / static_cast<size_t>(GS);
+        const size_t lane_w = static_cast<size_t>(simd_lid) * static_cast<size_t>(PACKS_PER_THREAD * BYTES_PER_PACK);
+        const size_t lane_g = static_cast<size_t>(simd_lid) / static_cast<size_t>(SCALE_STEP_PER_THREAD);
+
+        wa += row_a * in_vec_size_w + lane_w;
+        sa += row_a * in_vec_size_g + lane_g;
+        ba += row_a * in_vec_size_g + lane_g;
+        if constexpr (NB > 0) {
+            wb += row_b * in_vec_size_w + lane_w;
+            sb += row_b * in_vec_size_g + lane_g;
+            bb += row_b * in_vec_size_g + lane_g;
+        }
+        x += static_cast<size_t>(simd_lid) * static_cast<size_t>(VALUES_PER_THREAD);
+
+        float r0 = 0.0f;
+        float r1 = 0.0f;
+        float r2 = 0.0f;
+        float r3 = 0.0f;
+
+        int k = 0;
+        const int full_limit = FAST ? K : (K - BLOCK_SIZE + 1);
+        for (; k < full_limit; k += BLOCK_SIZE) {
+            QmvVec xv;
+            const float sum = qmv_load_vector<VALUES_PER_THREAD>(x, xv);
+            qmv_step_rows<VALUES_PER_THREAD, NA, NB>(
+                wa, sa, ba, wb, sb, bb, in_vec_size_w, in_vec_size_g, xv, sum, r0, r1, r2, r3
+            );
+            wa += static_cast<size_t>(BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR);
+            sa += static_cast<size_t>(BLOCK_SIZE / GS);
+            ba += static_cast<size_t>(BLOCK_SIZE / GS);
+            if constexpr (NB > 0) {
+                wb += static_cast<size_t>(BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR);
+                sb += static_cast<size_t>(BLOCK_SIZE / GS);
+                bb += static_cast<size_t>(BLOCK_SIZE / GS);
+            }
+            x += BLOCK_SIZE;
+        }
+        if constexpr (!FAST) {
+            if (k < K && static_cast<int>(simd_lid) * VALUES_PER_THREAD < (K - k)) {
+                QmvVec xv;
+                const float sum = qmv_load_vector<VALUES_PER_THREAD>(x, xv);
+                qmv_step_rows<VALUES_PER_THREAD, NA, NB>(
+                    wa, sa, ba, wb, sb, bb, in_vec_size_w, in_vec_size_g, xv, sum, r0, r1, r2, r3
+                );
+            }
+        }
+        r0 = metal::simd_sum(r0);
+        if constexpr (NA + NB >= 2) r1 = metal::simd_sum(r1);
+        if constexpr (NA + NB >= 3) r2 = metal::simd_sum(r2);
+        if constexpr (NA + NB >= 4) r3 = metal::simd_sum(r3);
+        return float4(r0, r1, r2, r3);
+    }
 #endif
 };
 
@@ -305,6 +516,22 @@ struct MlxAffineG64LoaderImpl {
         device bfloat* out                                                                             \
     ) {                                                                                                \
         ImplT::dequant_embed_pack(w_byte, scale, bias, out);                                           \
+    }                                                                                                  \
+    template <bool FAST, int NA, int NB>                                                               \
+    static QS_DEVICE QS_FORCEINLINE float4 qmv_rows(                                                   \
+        const device uint8_t* wa,                                                                      \
+        const device bfloat* sa,                                                                       \
+        const device bfloat* ba,                                                                       \
+        size_t row_a,                                                                                  \
+        const device uint8_t* wb,                                                                      \
+        const device bfloat* sb,                                                                       \
+        const device bfloat* bb,                                                                       \
+        size_t row_b,                                                                                  \
+        const device bfloat* x,                                                                        \
+        int K,                                                                                         \
+        uint simd_lid                                                                                  \
+    ) {                                                                                                \
+        return ImplT::template qmv_rows<FAST, NA, NB>(wa, sa, ba, row_a, wb, sb, bb, row_b, x, K, simd_lid); \
     }
 
 #define QS_MLX_AFFINE_G64_METAL4_METHODS(ImplT)                                                        \
