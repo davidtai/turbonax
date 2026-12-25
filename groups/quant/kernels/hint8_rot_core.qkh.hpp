@@ -45,23 +45,43 @@ struct Hint8RotCore {
         typedef typename qs_hint8_rot_unwrap_in<typename Binding::in_t>::rot_t RotT;
         typedef typename Binding::store_t StoreT;
 
-        constexpr qs_u32 K_DIM = RotT::kDim;
-        constexpr qs_u32 N_BLOCKS = RotT::kNumBlocks;
-        const qs_u32 sgi = QS_HW_WARP_ID();
-        const qs_u32 lane = QS_HW_LANE_ID();
-        const qs_u32 seg = QS_BLOCK_IDX_X() * 4u + sgi;
-        const qs_u32 m = QS_BLOCK_IDX_Y();
-        if (seg >= N_BLOCKS || m >= p.qs__op_m_rows) return;
+        if constexpr (RotT::kDim != 0u) {
+            constexpr qs_u32 K_DIM = RotT::kDim;
+            constexpr qs_u32 N_BLOCKS = RotT::kNumBlocks;
+            const qs_u32 sgi = QS_HW_WARP_ID();
+            const qs_u32 lane = QS_HW_LANE_ID();
+            const qs_u32 seg = QS_BLOCK_IDX_X() * 4u + sgi;
+            const qs_u32 m = QS_BLOCK_IDX_Y();
+            if (seg >= N_BLOCKS || m >= p.qs__op_m_rows) return;
 
-        const size_t row_off = (size_t)m * (size_t)K_DIM;
-        const uint col_off = seg * 256u + lane * 8u;
+            const size_t row_off = (size_t)m * (size_t)K_DIM;
+            const uint col_off = seg * 256u + lane * 8u;
 
-        float v0, v1, v2, v3, v4, v5, v6, v7;
-        InT::load8(b, row_off, (size_t)col_off, v0, v1, v2, v3, v4, v5, v6, v7);
-        const uint mask8 = RotT::sign_mask8_for(col_off);
-        RotT::apply_sign_mask8(mask8, v0, v1, v2, v3, v4, v5, v6, v7);
-        RotT::fwht256_scaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-        StoreT::store8(b, row_off, (size_t)col_off, v0, v1, v2, v3, v4, v5, v6, v7);
+            float v0, v1, v2, v3, v4, v5, v6, v7;
+            InT::load8(b, row_off, (size_t)col_off, v0, v1, v2, v3, v4, v5, v6, v7);
+            const uint mask8 = RotT::sign_mask8_for(col_off);
+            RotT::apply_sign_mask8(mask8, v0, v1, v2, v3, v4, v5, v6, v7);
+            RotT::fwht256_scaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+            StoreT::store8(b, row_off, (size_t)col_off, v0, v1, v2, v3, v4, v5, v6, v7);
+        } else {
+            const qs_u32 k_dim = p.qs__op_k_dim;
+            const qs_u32 n_blocks = k_dim >> 8u;
+            const qs_u32 sgi = QS_HW_WARP_ID();
+            const qs_u32 lane = QS_HW_LANE_ID();
+            const qs_u32 seg = QS_BLOCK_IDX_X() * 4u + sgi;
+            const qs_u32 m = QS_BLOCK_IDX_Y();
+            if (seg >= n_blocks || m >= p.qs__op_m_rows) return;
+
+            const size_t row_off = (size_t)m * (size_t)k_dim;
+            const uint col_off = seg * 256u + lane * 8u;
+
+            float v0, v1, v2, v3, v4, v5, v6, v7;
+            InT::load8(b, row_off, (size_t)col_off, v0, v1, v2, v3, v4, v5, v6, v7);
+            const uint mask8 = RotT::sign_mask8_for(col_off);
+            RotT::apply_sign_mask8(mask8, v0, v1, v2, v3, v4, v5, v6, v7);
+            RotT::fwht256_scaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+            StoreT::store8(b, row_off, (size_t)col_off, v0, v1, v2, v3, v4, v5, v6, v7);
+        }
 #else
         (void)b; (void)p;
 #endif

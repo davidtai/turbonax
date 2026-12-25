@@ -21,6 +21,8 @@ pub const ROT_NSG: u32 = 4;
 pub const ROT_TG_THREADS: u32 = ROT_NSG * 32; // 128
 pub const QUANT_NSG: u32 = 8;
 pub const QUANT_TG_THREADS: u32 = QUANT_NSG * 32; // 256
+pub const QUANT_GENERIC_NSG: u32 = 4;
+pub const QUANT_GENERIC_TG_THREADS: u32 = QUANT_GENERIC_NSG * 32; // 128
 pub const QUANT_SMALLM_TG_THREADS: u32 = 32; // 1 SG
 pub const QUANT_FAST_RPT: u32 = 8;
 pub const QUANT_FAST_MIN_M: u32 = 512;
@@ -40,6 +42,7 @@ comptime {
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
+    unserved_math_mode: ?[]const u8 = null,
 };
 
 const ALL_DTYPES = [_]c.DType{ .float32, .float16, .bfloat16, .int8 };
@@ -137,6 +140,14 @@ fn scalarU32(comptime name: []const u8) c.OperandDecl {
     };
 }
 
+fn scalarF32(comptime name: []const u8) c.OperandDecl {
+    return .{
+        .name = name,
+        .spec = .scalar_f32,
+        .required = true,
+    };
+}
+
 fn refStub(comptime tag: []const u8) tree.CpuRefFn {
     return struct {
         fn run(ctx: *tree.CpuRefContext) anyerror!void {
@@ -146,6 +157,10 @@ fn refStub(comptime tag: []const u8) tree.CpuRefFn {
 }
 
 pub const QuantParams = params.HostParamsType(graph_quant_hint8_rot_bf16.single);
+
+pub const QuantRotGenericParams = params.HostParamsType(graph_quant_hint8_rot_generic_bf16.single);
+
+pub const QuantB256GenericParams = params.HostParamsType(graph_quant_b256_generic_bf16.single);
 
 const TILES_QUANT = [_]c.TileShape{.{ .m = 1, .n = FWHT_BLOCK, .k = FWHT_BLOCK }};
 
@@ -233,10 +248,12 @@ fn makeLoaderFixedKNode(comptime id: []const u8, comptime fwht_node: *const tree
 pub const node_fwht256_k512 = makeFwhtFixedKNode("quant_fwht256_k512_hook", "QuantFwht256K512Hook");
 pub const node_fwht256_k1024 = makeFwhtFixedKNode("quant_fwht256_k1024_hook", "QuantFwht256K1024Hook");
 pub const node_fwht256_k2048 = makeFwhtFixedKNode("quant_fwht256_k2048_hook", "QuantFwht256K2048Hook");
+pub const node_fwht256_runtime_k = makeFwhtFixedKNode("quant_fwht256_runtime_k_hook", "QuantFwht256RuntimeKHook");
 
 pub const node_in_bf16_k512 = makeLoaderFixedKNode("quant_bf16_vec8_k512_loader", &node_fwht256_k512);
 pub const node_in_bf16_k1024 = makeLoaderFixedKNode("quant_bf16_vec8_k1024_loader", &node_fwht256_k1024);
 pub const node_in_bf16_k2048 = makeLoaderFixedKNode("quant_bf16_vec8_k2048_loader", &node_fwht256_k2048);
+pub const node_in_bf16_runtime_k = makeLoaderFixedKNode("quant_bf16_vec8_runtime_k_loader", &node_fwht256_runtime_k);
 
 fn makeRotOutStoreNode(comptime id: []const u8, comptime cpp_symbol: []const u8, comptime out_vt: c.ValueType) tree.KernelNode {
     return tree.KernelNode.init(
@@ -298,13 +315,14 @@ pub const node_store_rot_f32 = makeRotOutStoreNode("rot_out_f32_store", "RotOutF
 pub const node_store_quant_bm = makeQuantStoreNode("quant_block_major_store", "QuantBlockMajorStore");
 pub const node_store_quant_rm = makeQuantStoreNode("quant_row_major_store", "QuantRowMajorStore");
 
-fn makeQuantGraph(
+fn makeQuantGraphWithOperands(
     comptime id: []const u8,
     comptime cpp_symbol: []const u8,
     comptime cpp_header: []const u8,
     comptime in_node: *const tree.KernelNode,
     comptime store_node: *const tree.KernelNode,
     comptime store_vt: c.ValueType,
+    comptime core_operands: []const c.OperandDecl,
 ) tree.Graph {
     return .{
         .single = .{
@@ -319,7 +337,7 @@ fn makeQuantGraph(
                     .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
                     .width_ratio = RATIO_1_1,
                     .output_transform = .none,
-                    .operands = &.{scalarU32("m_rows")},
+                    .operands = core_operands,
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
                     .block_m = 1,
@@ -338,6 +356,25 @@ fn makeQuantGraph(
     };
 }
 
+fn makeQuantGraph(
+    comptime id: []const u8,
+    comptime cpp_symbol: []const u8,
+    comptime cpp_header: []const u8,
+    comptime in_node: *const tree.KernelNode,
+    comptime store_node: *const tree.KernelNode,
+    comptime store_vt: c.ValueType,
+) tree.Graph {
+    return makeQuantGraphWithOperands(
+        id,
+        cpp_symbol,
+        cpp_header,
+        in_node,
+        store_node,
+        store_vt,
+        &.{scalarU32("m_rows")},
+    );
+}
+
 // ── 8 Compile-Time-K Registered Graphs (1:1 with all 8 served rows) ──
 
 pub const graph_quant_hint8_rot_bf16 = makeQuantGraph("quant_hint8_rot_bf16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_k2048, &node_store_rot_bf16, VT_BF16);
@@ -349,6 +386,13 @@ pub const graph_quant_b256_fast_bf16 = makeQuantGraph("quant_b256_fast_bf16", "Q
 pub const graph_quant_smallm_b256_bf16 = makeQuantGraph("quant_smallm_b256_bf16", "QuantSmallMB256Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k2048, &node_store_quant_rm, VT_I8);
 pub const graph_quant_moe_rot256_fast2_bf16 = makeQuantGraph("quant_moe_rot256_fast2_bf16", "QuantMoeRot256Fast2Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k512, &node_store_quant_bm, VT_I8);
 
+// ── 4 Runtime-K Generic Graphs (arbitrary K >= 256, K % 256 == 0) ──
+
+pub const graph_quant_hint8_rot_generic_bf16 = makeQuantGraphWithOperands("quant_hint8_rot_generic_bf16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_rot_bf16, VT_BF16, &.{ scalarU32("m_rows"), scalarU32("k_dim") });
+pub const graph_quant_hint8_rot_generic_f16 = makeQuantGraphWithOperands("quant_hint8_rot_generic_f16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_rot_f16, VT_F16, &.{ scalarU32("m_rows"), scalarU32("k_dim") });
+pub const graph_quant_hint8_rot_generic_f32 = makeQuantGraphWithOperands("quant_hint8_rot_generic_f32", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_rot_f32, VT_F32, &.{ scalarU32("m_rows"), scalarU32("k_dim") });
+pub const graph_quant_b256_generic_bf16 = makeQuantGraphWithOperands("quant_b256_generic_bf16", "QuantB256GenericCore", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_quant_bm, VT_I8, &.{ scalarU32("m_rows"), scalarU32("k_dim"), scalarF32("floor_s") });
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_quant_hint8_rot_bf16 },
     .{ .graph = graph_quant_hint8_rot_f16 },
@@ -358,13 +402,25 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_quant_b256_fast_bf16 },
     .{ .graph = graph_quant_smallm_b256_bf16 },
     .{ .graph = graph_quant_moe_rot256_fast2_bf16 },
+    .{ .graph = graph_quant_hint8_rot_generic_bf16 },
+    .{ .graph = graph_quant_hint8_rot_generic_f16 },
+    .{ .graph = graph_quant_hint8_rot_generic_f32 },
+    .{ .graph = graph_quant_b256_generic_bf16, .unserved_math_mode = "fast" },
 };
 
-test "quant/graphs: all 7 graphs validate comptime ABI layout" {
+test "quant/graphs: all 12 graphs validate comptime ABI layout" {
     @setEvalBranchQuota(200_000);
     inline for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = comptime params.deriveRootAbiLayout(root, .metal);
         try std.testing.expect(abi.params_buffer_index >= 2);
+        const rid = root.id();
+        const expected_sz: usize = if (std.mem.startsWith(u8, rid, "quant_hint8_rot_generic_"))
+            @sizeOf(QuantRotGenericParams)
+        else if (std.mem.eql(u8, rid, "quant_b256_generic_bf16"))
+            @sizeOf(QuantB256GenericParams)
+        else
+            @sizeOf(QuantParams);
+        try std.testing.expectEqual(expected_sz, abi.params_size);
     }
 }

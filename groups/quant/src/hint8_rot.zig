@@ -68,12 +68,13 @@ fn validateHint8RotDims(
 
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
-    if (!Domain.accepts(m, k)) return error.InvalidShape;
+    if (k < FWHT_BLOCK or (k % FWHT_BLOCK) != 0) return error.InvalidShape;
     if (xrf.shape[0] != xf.shape[0] or xrf.shape[1] != xf.shape[1]) return error.InvalidShape;
     if ((xf.byte_offset & (Domain.x_align_bytes - 1)) != 0) return error.InvalidShape;
     if ((xrf.byte_offset & (Domain.out_align_bytes - 1)) != 0) return error.InvalidShape;
 
     const elems = try op_contract.checkedMulU64(m, k);
+    if (elems > std.math.maxInt(u32)) return error.InvalidShape;
     return .{
         .dims = .{ .m_rows = m, .k_dim = k, .out_dtype = xrf.dtype },
         .elems = .init(.{
@@ -89,7 +90,8 @@ const ROT_OUT_DTYPES: op_contract.DTypeSet = op_contract.DTypeSet.fromSlice(&.{
     .float32,
 });
 
-/// Fail-closed contract for `quant_hint8_rot_{bf16,f16,f32}`.
+/// Fail-closed contract for `quant_hint8_rot_{bf16,f16,f32}` (compile-time K=2048)
+/// and `quant_hint8_rot_generic_{bf16,f16,f32}` (runtime K >= 256, K % 256 == 0).
 pub const HINT8_ROT_CONTRACT: op_contract.OpContract(Hint8RotArg, common.Route, void, Hint8RotDims) = .{
     .args = .init(.{
         .x = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -100,6 +102,9 @@ pub const HINT8_ROT_CONTRACT: op_contract.OpContract(Hint8RotArg, common.Route, 
             fusion_gen.quant_hint8_rot_bf16_metal_fn,
             fusion_gen.quant_hint8_rot_f16_metal_fn,
             fusion_gen.quant_hint8_rot_f32_metal_fn,
+            fusion_gen.quant_hint8_rot_generic_bf16_metal_fn,
+            fusion_gen.quant_hint8_rot_generic_f16_metal_fn,
+            fusion_gen.quant_hint8_rot_generic_f32_metal_fn,
         },
     }),
     .dims = validateHint8RotDims,
@@ -107,6 +112,7 @@ pub const HINT8_ROT_CONTRACT: op_contract.OpContract(Hint8RotArg, common.Route, 
 
 fn dispatchHint8RotGraph(
     comptime root: @import("quickgroup_fusion").tree.Root,
+    comptime ParamsT: type,
     bundle: qs.KernelBundle,
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -114,6 +120,7 @@ fn dispatchHint8RotGraph(
     ticket: anytype,
     spec: Hint8RotSpec,
     dims: Hint8RotDims,
+    p: ParamsT,
 ) common.DispatchError!common.DispatchResult {
     const pso = try cache.getOrCompileBundle(dev, bundle);
     const metrics: common.PsoMetrics = .{
@@ -127,17 +134,17 @@ fn dispatchHint8RotGraph(
     const nb = dims.k_dim / FWHT_BLOCK;
     const grid: [3]u32 = .{ common.ceilDiv(nb, graphs.ROT_NSG), dims.m_rows, 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
-    const p: graphs.QuantParams = .{ .m_rows = dims.m_rows };
 
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
     try enc.setTensor(spec.x_rot, comptime common.bufSlot(root, "x_rot"));
-    try enc.setValue(graphs.QuantParams, &p, comptime common.paramsSlot(root));
+    try enc.setValue(ParamsT, &p, comptime common.paramsSlot(root));
     try enc.launchThreadgroups(ticket, grid, tg);
     return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
 }
 
-/// Encodes `quant_hint8_rot_{bf16,f16,f32}` on a caller-owned `qs.Encoder`.
+/// Encodes `quant_hint8_rot_{bf16,f16,f32}` (compile-time K=2048 fast path) or
+/// `quant_hint8_rot_generic_{bf16,f16,f32}` (runtime K >= 256, K % 256 == 0).
 pub fn encodeHint8Rot(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -150,13 +157,70 @@ pub fn encodeHint8Rot(
         .x_rot = spec.x_rot.facts(),
     });
     const v = try op_contract.validate(&HINT8_ROT_CONTRACT, .metal, &facts, {});
+    if (Domain.acceptsK(v.dims.k_dim)) {
+        const p: graphs.QuantParams = .{ .m_rows = v.dims.m_rows };
+        return switch (v.dims.out_dtype) {
+            .bfloat16 => dispatchHint8RotGraph(
+                graphs.graph_quant_hint8_rot_bf16.single,
+                graphs.QuantParams,
+                .{
+                    .fn_name_z = fusion_gen.quant_hint8_rot_bf16_metal_fn,
+                    .msl_source = fusion_gen.quant_hint8_rot_bf16_metal_msl,
+                    .math_mode = fusion_gen.quant_hint8_rot_bf16_metal_math_mode,
+                },
+                dev,
+                cache,
+                enc,
+                v.ticket(),
+                spec,
+                v.dims,
+                p,
+            ),
+            .float16 => dispatchHint8RotGraph(
+                graphs.graph_quant_hint8_rot_f16.single,
+                graphs.QuantParams,
+                .{
+                    .fn_name_z = fusion_gen.quant_hint8_rot_f16_metal_fn,
+                    .msl_source = fusion_gen.quant_hint8_rot_f16_metal_msl,
+                    .math_mode = fusion_gen.quant_hint8_rot_f16_metal_math_mode,
+                },
+                dev,
+                cache,
+                enc,
+                v.ticket(),
+                spec,
+                v.dims,
+                p,
+            ),
+            .float32 => dispatchHint8RotGraph(
+                graphs.graph_quant_hint8_rot_f32.single,
+                graphs.QuantParams,
+                .{
+                    .fn_name_z = fusion_gen.quant_hint8_rot_f32_metal_fn,
+                    .msl_source = fusion_gen.quant_hint8_rot_f32_metal_msl,
+                    .math_mode = fusion_gen.quant_hint8_rot_f32_metal_math_mode,
+                },
+                dev,
+                cache,
+                enc,
+                v.ticket(),
+                spec,
+                v.dims,
+                p,
+            ),
+            else => error.UnsupportedDType,
+        };
+    }
+
+    const gp: graphs.QuantRotGenericParams = .{ .m_rows = v.dims.m_rows, .k_dim = v.dims.k_dim };
     return switch (v.dims.out_dtype) {
         .bfloat16 => dispatchHint8RotGraph(
-            graphs.graph_quant_hint8_rot_bf16.single,
+            graphs.graph_quant_hint8_rot_generic_bf16.single,
+            graphs.QuantRotGenericParams,
             .{
-                .fn_name_z = fusion_gen.quant_hint8_rot_bf16_metal_fn,
-                .msl_source = fusion_gen.quant_hint8_rot_bf16_metal_msl,
-                .math_mode = fusion_gen.quant_hint8_rot_bf16_metal_math_mode,
+                .fn_name_z = fusion_gen.quant_hint8_rot_generic_bf16_metal_fn,
+                .msl_source = fusion_gen.quant_hint8_rot_generic_bf16_metal_msl,
+                .math_mode = fusion_gen.quant_hint8_rot_generic_bf16_metal_math_mode,
             },
             dev,
             cache,
@@ -164,13 +228,15 @@ pub fn encodeHint8Rot(
             v.ticket(),
             spec,
             v.dims,
+            gp,
         ),
         .float16 => dispatchHint8RotGraph(
-            graphs.graph_quant_hint8_rot_f16.single,
+            graphs.graph_quant_hint8_rot_generic_f16.single,
+            graphs.QuantRotGenericParams,
             .{
-                .fn_name_z = fusion_gen.quant_hint8_rot_f16_metal_fn,
-                .msl_source = fusion_gen.quant_hint8_rot_f16_metal_msl,
-                .math_mode = fusion_gen.quant_hint8_rot_f16_metal_math_mode,
+                .fn_name_z = fusion_gen.quant_hint8_rot_generic_f16_metal_fn,
+                .msl_source = fusion_gen.quant_hint8_rot_generic_f16_metal_msl,
+                .math_mode = fusion_gen.quant_hint8_rot_generic_f16_metal_math_mode,
             },
             dev,
             cache,
@@ -178,13 +244,15 @@ pub fn encodeHint8Rot(
             v.ticket(),
             spec,
             v.dims,
+            gp,
         ),
         .float32 => dispatchHint8RotGraph(
-            graphs.graph_quant_hint8_rot_f32.single,
+            graphs.graph_quant_hint8_rot_generic_f32.single,
+            graphs.QuantRotGenericParams,
             .{
-                .fn_name_z = fusion_gen.quant_hint8_rot_f32_metal_fn,
-                .msl_source = fusion_gen.quant_hint8_rot_f32_metal_msl,
-                .math_mode = fusion_gen.quant_hint8_rot_f32_metal_math_mode,
+                .fn_name_z = fusion_gen.quant_hint8_rot_generic_f32_metal_fn,
+                .msl_source = fusion_gen.quant_hint8_rot_generic_f32_metal_msl,
+                .math_mode = fusion_gen.quant_hint8_rot_generic_f32_metal_math_mode,
             },
             dev,
             cache,
@@ -192,15 +260,21 @@ pub fn encodeHint8Rot(
             v.ticket(),
             spec,
             v.dims,
+            gp,
         ),
         else => error.UnsupportedDType,
     };
 }
 
-test "quant/hint8_rot: single-owner Domain min/max/one-past, served K, alignment, and aliasing" {
+test "quant/hint8_rot: single-owner Domain, runtime-K generic path, overflow, alignment, and aliasing" {
     const k_ok: usize = Domain.allowed_ks[0];
+    try std.testing.expect(Domain.accepts(Domain.min_m, @intCast(k_ok)));
+    try std.testing.expect(Domain.accepts(Domain.max_m, @intCast(k_ok)));
+    try std.testing.expect(!Domain.accepts(Domain.max_m + 1, @intCast(k_ok)));
+    try std.testing.expect(!Domain.accepts(1, 512));
+
     inline for ([_]op_contract.DType{ .bfloat16, .float16, .float32 }) |dt| {
-        // min_m and max_m accepted
+        // Compile-time K=2048 min_m and max_m accepted
         inline for ([_]usize{ Domain.min_m, Domain.max_m }) |m_val| {
             const ok: op_contract.Facts(Hint8RotArg) = .init(.{
                 .x = common.makeFakeFacts(&.{ m_val, k_ok }, .bfloat16, 1),
@@ -211,17 +285,27 @@ test "quant/hint8_rot: single-owner Domain min/max/one-past, served K, alignment
             try std.testing.expectEqual(@as(u32, @intCast(k_ok)), v.dims.k_dim);
             try std.testing.expectEqual(dt, v.dims.out_dtype);
         }
+        // Generic runtime-K multiples of 256 accepted (including K > 16384 SplitMix64 fallback)
+        for ([_]usize{ 256, 512, 1024, 4096, 16640 }) |gen_k| {
+            const ok_gen: op_contract.Facts(Hint8RotArg) = .init(.{
+                .x = common.makeFakeFacts(&.{ 4, gen_k }, .bfloat16, 1),
+                .x_rot = common.makeFakeFacts(&.{ 4, gen_k }, dt, 2),
+            });
+            const v = try op_contract.validate(&HINT8_ROT_CONTRACT, .metal, &ok_gen, {});
+            try std.testing.expectEqual(@as(u32, @intCast(gen_k)), v.dims.k_dim);
+            try std.testing.expectEqual(dt, v.dims.out_dtype);
+        }
     }
 
-    // One past max_m refused
+    // One past max_m at K=2048 refused (m * k > maxInt(u32))
     const over_m: op_contract.Facts(Hint8RotArg) = .init(.{
         .x = common.makeFakeFacts(&.{ Domain.max_m + 1, k_ok }, .bfloat16, 1),
         .x_rot = common.makeFakeFacts(&.{ Domain.max_m + 1, k_ok }, .bfloat16, 2),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_ROT_CONTRACT, .metal, &over_m, {}));
 
-    // Unserved K refused (even if multiple of 256)
-    for ([_]usize{ 256, 384, 1024, 4096, 65792 }) |bad_k_val| {
+    // Non-multiples of 256 refused
+    for ([_]usize{ 1, 128, 255, 384, 513 }) |bad_k_val| {
         const bad_k: op_contract.Facts(Hint8RotArg) = .init(.{
             .x = common.makeFakeFacts(&.{ Domain.min_m, bad_k_val }, .bfloat16, 1),
             .x_rot = common.makeFakeFacts(&.{ Domain.min_m, bad_k_val }, .bfloat16, 2),

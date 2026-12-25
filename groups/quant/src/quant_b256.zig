@@ -75,7 +75,8 @@ pub const SMALLM_DOMAIN: QuantDomain = .{
 };
 
 pub const QuantB256Variant = enum(u8) {
-    /// Selects `fast` when `K == 2048` and `M >= FAST_M_THRESHOLD`, else `r1` (`K in {1024, 2048}`).
+    /// Selects compile-time specialized `fast`/`r1`/`moe_fast2` when matching `FLOOR_S` and served `K`,
+    /// otherwise routes to runtime-K `generic` (`K >= 256`, `K % 256 == 0`, arbitrary `floor_s > 0`).
     auto,
     /// `QuantB256R1Core` (1 row / TG, `K in {1024, 2048}`, L127 & L782).
     r1,
@@ -83,12 +84,19 @@ pub const QuantB256Variant = enum(u8) {
     fast,
     /// `QuantMoeRot256Fast2Core` (64 rows / TG, `K == 512`, L149).
     moe_fast2,
+    /// `QuantB256GenericCore` (4 SGs / TG, runtime `K >= 256`, `K % 256 == 0`, configurable `floor_s`).
+    generic,
 
     pub fn domain(self: QuantB256Variant) QuantDomain {
         return switch (self) {
             .auto, .r1 => R1_DOMAIN,
             .fast => FAST_DOMAIN,
             .moe_fast2 => MOE_FAST2_DOMAIN,
+            .generic => .{
+                .min_m = 1,
+                .max_m = std.math.maxInt(u32) / FWHT_BLOCK,
+                .allowed_ks = &.{},
+            },
         };
     }
 };
@@ -102,6 +110,13 @@ pub const QuantB256Spec = struct {
     s: qs.Tensor,
     /// Scheduling core selector.
     variant: QuantB256Variant = .auto,
+    /// Scale floor (`> 0`, finite; default `1e-20` matches served compile-time cores).
+    floor_s: f32 = graphs.FLOOR_S,
+};
+
+pub const QuantB256Config = struct {
+    variant: QuantB256Variant = .auto,
+    floor_s: f32 = graphs.FLOOR_S,
 };
 
 pub const QuantSmallMB256Spec = struct {
@@ -120,38 +135,62 @@ pub const QuantDims = struct {
     k_dim: u32,
     n_blocks: u32,
     resolved_variant: QuantB256Variant = .r1,
+    floor_s: f32 = graphs.FLOOR_S,
 };
 
 pub fn resolveVariant(variant: QuantB256Variant, m_rows: u32, k_dim: u32) QuantB256Variant {
     return switch (variant) {
-        .auto => if (k_dim == 2048 and m_rows >= FAST_M_THRESHOLD) .fast else .r1,
+        .auto => if (k_dim == 2048 and m_rows >= FAST_M_THRESHOLD)
+            .fast
+        else if (k_dim == 2048 or k_dim == 1024)
+            .r1
+        else if (k_dim == 512 and m_rows >= graphs.MOE_ROT_QUANT_TG_ROWS)
+            .moe_fast2
+        else
+            .generic,
         else => variant,
     };
 }
 
+pub fn resolveVariantWithFloor(variant: QuantB256Variant, m_rows: u32, k_dim: u32, floor_s: f32) QuantB256Variant {
+    if (variant == .auto and floor_s != graphs.FLOOR_S) return .generic;
+    return resolveVariant(variant, m_rows, k_dim);
+}
+
 fn validateQuantBlockMajorDims(
     facts: *const op_contract.Facts(QuantArg),
-    variant: QuantB256Variant,
+    cfg: QuantB256Config,
 ) op_contract.Error!op_contract.Need(QuantArg, QuantDims) {
+    if (!std.math.isFinite(cfg.floor_s) or !(cfg.floor_s > 0.0)) return error.InvalidShape;
     const xf = facts.get(.x) orelse return error.InvalidShape;
     const qf = facts.get(.q) orelse return error.InvalidShape;
     const sf = facts.get(.s) orelse return error.InvalidShape;
 
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
-    const dom = variant.domain();
-    if (!dom.accepts(m, k)) return error.InvalidShape;
+    const resolved = resolveVariantWithFloor(cfg.variant, m, k, cfg.floor_s);
+    const elems = try op_contract.checkedMulU64(m, k);
+    switch (cfg.variant) {
+        .r1, .fast, .moe_fast2 => {
+            if (cfg.floor_s != graphs.FLOOR_S) return error.InvalidShape;
+            const dom = cfg.variant.domain();
+            if (!dom.accepts(m, k)) return error.InvalidShape;
+        },
+        .auto, .generic => {
+            if (k < FWHT_BLOCK or (k % FWHT_BLOCK) != 0) return error.InvalidShape;
+            if (elems > std.math.maxInt(u32)) return error.InvalidShape;
+        },
+    }
     const nb = k / FWHT_BLOCK;
 
     if (qf.shape[0] != xf.shape[0] or qf.shape[1] != xf.shape[1]) return error.InvalidShape;
     if (sf.shape[0] != @as(i32, @intCast(nb)) or sf.shape[1] != xf.shape[0]) return error.InvalidShape;
-    if ((xf.byte_offset & (dom.x_align_bytes - 1)) != 0) return error.InvalidShape;
-    if ((qf.byte_offset & (dom.q_align_bytes - 1)) != 0) return error.InvalidShape;
+    if ((xf.byte_offset & (R1_DOMAIN.x_align_bytes - 1)) != 0) return error.InvalidShape;
+    if ((qf.byte_offset & (R1_DOMAIN.q_align_bytes - 1)) != 0) return error.InvalidShape;
 
-    const elems = try op_contract.checkedMulU64(m, k);
     const s_elems = try op_contract.checkedMulU64(nb, m);
     return .{
-        .dims = .{ .m_rows = m, .k_dim = k, .n_blocks = nb, .resolved_variant = resolveVariant(variant, m, k) },
+        .dims = .{ .m_rows = m, .k_dim = k, .n_blocks = nb, .resolved_variant = resolved, .floor_s = cfg.floor_s },
         .elems = .init(.{
             .x = elems,
             .q = elems,
@@ -190,8 +229,8 @@ fn validateQuantRowMajorDims(
     };
 }
 
-/// Fail-closed contract for block-major `s [K / 256, M]` quantizers (`r1`, `fast`, `moe_fast2`).
-pub const QUANT_B256_CONTRACT: op_contract.OpContract(QuantArg, common.Route, QuantB256Variant, QuantDims) = .{
+/// Fail-closed contract for block-major `s [K / 256, M]` quantizers (`r1`, `fast`, `moe_fast2`, `generic`).
+pub const QUANT_B256_CONTRACT: op_contract.OpContract(QuantArg, common.Route, QuantB256Config, QuantDims) = .{
     .args = .init(.{
         .x = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .q = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -203,6 +242,7 @@ pub const QUANT_B256_CONTRACT: op_contract.OpContract(QuantArg, common.Route, Qu
             fusion_gen.quant_b256_k1024_bf16_metal_fn,
             fusion_gen.quant_b256_fast_bf16_metal_fn,
             fusion_gen.quant_moe_rot256_fast2_bf16_metal_fn,
+            fusion_gen.quant_b256_generic_bf16_metal_fn,
         },
     }),
     .dims = validateQuantBlockMajorDims,
@@ -225,6 +265,7 @@ pub const QUANT_SMALLM_B256_CONTRACT: op_contract.OpContract(QuantArg, common.Ro
 
 fn dispatchQuantGraph(
     comptime root: @import("quickgroup_fusion").tree.Root,
+    comptime ParamsT: type,
     bundle: qs.KernelBundle,
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -233,7 +274,7 @@ fn dispatchQuantGraph(
     x: qs.Tensor,
     q: qs.Tensor,
     s: qs.Tensor,
-    dims: QuantDims,
+    p: ParamsT,
     grid: [3]u32,
     tg_threads: u32,
 ) common.DispatchError!common.DispatchResult {
@@ -247,13 +288,12 @@ fn dispatchQuantGraph(
     if (metrics.max_total_threads_per_threadgroup < tg_threads) return error.OccupancyFloorFailed;
 
     const tg: [3]u32 = .{ tg_threads, 1, 1 };
-    const p: graphs.QuantParams = .{ .m_rows = dims.m_rows };
 
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, comptime common.bufSlot(root, "x"));
     try enc.setTensor(q, comptime common.bufSlot(root, "q"));
     try enc.setTensor(s, comptime common.bufSlot(root, "s"));
-    try enc.setValue(graphs.QuantParams, &p, comptime common.paramsSlot(root));
+    try enc.setValue(ParamsT, &p, comptime common.paramsSlot(root));
     try enc.launchThreadgroups(ticket, grid, tg);
     return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
 }
@@ -271,11 +311,16 @@ pub fn encodeQuantB256(
         .q = spec.q.facts(),
         .s = spec.s.facts(),
     });
-    const v = try op_contract.validate(&QUANT_B256_CONTRACT, .metal, &facts, spec.variant);
+    const v = try op_contract.validate(&QUANT_B256_CONTRACT, .metal, &facts, .{
+        .variant = spec.variant,
+        .floor_s = spec.floor_s,
+    });
+    const p_fixed: graphs.QuantParams = .{ .m_rows = v.dims.m_rows };
     return switch (v.dims.resolved_variant) {
         .r1 => switch (v.dims.k_dim) {
             2048 => dispatchQuantGraph(
                 graphs.graph_quant_b256_k2048_bf16.single,
+                graphs.QuantParams,
                 .{
                     .fn_name_z = fusion_gen.quant_b256_k2048_bf16_metal_fn,
                     .msl_source = fusion_gen.quant_b256_k2048_bf16_metal_msl,
@@ -288,12 +333,13 @@ pub fn encodeQuantB256(
                 spec.x,
                 spec.q,
                 spec.s,
-                v.dims,
+                p_fixed,
                 .{ v.dims.m_rows, common.ceilDiv(v.dims.n_blocks, graphs.QUANT_NSG), 1 },
                 graphs.QUANT_TG_THREADS,
             ),
             1024 => dispatchQuantGraph(
                 graphs.graph_quant_b256_k1024_bf16.single,
+                graphs.QuantParams,
                 .{
                     .fn_name_z = fusion_gen.quant_b256_k1024_bf16_metal_fn,
                     .msl_source = fusion_gen.quant_b256_k1024_bf16_metal_msl,
@@ -306,7 +352,7 @@ pub fn encodeQuantB256(
                 spec.x,
                 spec.q,
                 spec.s,
-                v.dims,
+                p_fixed,
                 .{ v.dims.m_rows, common.ceilDiv(v.dims.n_blocks, graphs.QUANT_NSG), 1 },
                 graphs.QUANT_TG_THREADS,
             ),
@@ -314,6 +360,7 @@ pub fn encodeQuantB256(
         },
         .fast => dispatchQuantGraph(
             graphs.graph_quant_b256_fast_bf16.single,
+            graphs.QuantParams,
             .{
                 .fn_name_z = fusion_gen.quant_b256_fast_bf16_metal_fn,
                 .msl_source = fusion_gen.quant_b256_fast_bf16_metal_msl,
@@ -326,12 +373,13 @@ pub fn encodeQuantB256(
             spec.x,
             spec.q,
             spec.s,
-            v.dims,
+            p_fixed,
             .{ common.ceilDiv(v.dims.m_rows, graphs.QUANT_FAST_RPT), common.ceilDiv(v.dims.n_blocks, graphs.QUANT_NSG), 1 },
             graphs.QUANT_TG_THREADS,
         ),
         .moe_fast2 => dispatchQuantGraph(
             graphs.graph_quant_moe_rot256_fast2_bf16.single,
+            graphs.QuantParams,
             .{
                 .fn_name_z = fusion_gen.quant_moe_rot256_fast2_bf16_metal_fn,
                 .msl_source = fusion_gen.quant_moe_rot256_fast2_bf16_metal_msl,
@@ -344,9 +392,28 @@ pub fn encodeQuantB256(
             spec.x,
             spec.q,
             spec.s,
-            v.dims,
+            p_fixed,
             .{ common.ceilDiv(v.dims.m_rows, graphs.MOE_ROT_QUANT_TG_ROWS), v.dims.n_blocks, 1 },
             graphs.QUANT_TG_THREADS,
+        ),
+        .generic => dispatchQuantGraph(
+            graphs.graph_quant_b256_generic_bf16.single,
+            graphs.QuantB256GenericParams,
+            .{
+                .fn_name_z = fusion_gen.quant_b256_generic_bf16_metal_fn,
+                .msl_source = fusion_gen.quant_b256_generic_bf16_metal_msl,
+                .math_mode = fusion_gen.quant_b256_generic_bf16_metal_math_mode,
+            },
+            dev,
+            cache,
+            enc,
+            v.ticket(),
+            spec.x,
+            spec.q,
+            spec.s,
+            .{ .m_rows = v.dims.m_rows, .k_dim = v.dims.k_dim, .floor_s = v.dims.floor_s },
+            .{ v.dims.n_blocks, common.ceilDiv(v.dims.m_rows, graphs.QUANT_GENERIC_NSG), 1 },
+            graphs.QUANT_GENERIC_TG_THREADS,
         ),
         .auto => unreachable,
     };
@@ -368,6 +435,7 @@ pub fn encodeQuantSmallMB256(
     const v = try op_contract.validate(&QUANT_SMALLM_B256_CONTRACT, .metal, &facts, {});
     return dispatchQuantGraph(
         graphs.graph_quant_smallm_b256_bf16.single,
+        graphs.QuantParams,
         .{
             .fn_name_z = fusion_gen.quant_smallm_b256_bf16_metal_fn,
             .msl_source = fusion_gen.quant_smallm_b256_bf16_metal_msl,
@@ -380,14 +448,14 @@ pub fn encodeQuantSmallMB256(
         spec.x,
         spec.q,
         spec.s,
-        v.dims,
+        .{ .m_rows = v.dims.m_rows },
         .{ v.dims.n_blocks, v.dims.m_rows, 1 },
         graphs.QUANT_SMALLM_TG_THREADS,
     );
 }
 
-test "quant/quant_b256: single-owner domains (min/max/one-past, served K, scales, alignment)" {
-    // Block-major variants: accept min_m, max_m for every allowed K; refuse max_m + 1 and unserved K
+test "quant/quant_b256: single-owner domains (min/max/one-past, served K, generic K, scales, alignment)" {
+    // Block-major specialized variants: accept min_m, max_m for every allowed K; refuse max_m + 1 and unserved K
     inline for ([_]QuantB256Variant{ .r1, .fast, .moe_fast2 }) |variant| {
         const dom = variant.domain();
         for (dom.allowed_ks) |k_u| {
@@ -399,7 +467,7 @@ test "quant/quant_b256: single-owner domains (min/max/one-past, served K, scales
                     .q = common.makeFakeFacts(&.{ m_val, k }, .int8, 2),
                     .s = common.makeFakeFacts(&.{ nb, m_val }, .float32, 3),
                 });
-                const v = try op_contract.validate(&QUANT_B256_CONTRACT, .metal, &ok, variant);
+                const v = try op_contract.validate(&QUANT_B256_CONTRACT, .metal, &ok, .{ .variant = variant });
                 try std.testing.expectEqual(@as(u32, @intCast(m_val)), v.dims.m_rows);
                 try std.testing.expectEqual(k_u, v.dims.k_dim);
             }
@@ -409,17 +477,47 @@ test "quant/quant_b256: single-owner domains (min/max/one-past, served K, scales
                 .q = common.makeFakeFacts(&.{ dom.max_m + 1, k }, .int8, 2),
                 .s = common.makeFakeFacts(&.{ nb, dom.max_m + 1 }, .float32, 3),
             });
-            try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &over_m, variant));
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &over_m, .{ .variant = variant }));
         }
-        // Unserved K refused
+        // Unserved K refused on explicit specialized variant
         const bad_k: usize = if (variant == .moe_fast2) 2048 else 512;
         const bad_k_facts: op_contract.Facts(QuantArg) = .init(.{
             .x = common.makeFakeFacts(&.{ 4, bad_k }, .bfloat16, 1),
             .q = common.makeFakeFacts(&.{ 4, bad_k }, .int8, 2),
             .s = common.makeFakeFacts(&.{ bad_k / FWHT_BLOCK, 4 }, .float32, 3),
         });
-        try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &bad_k_facts, variant));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &bad_k_facts, .{ .variant = variant }));
     }
+
+    // Generic & auto variants accept arbitrary K % 256 == 0 (including K=256, 512, 4096, 16640) and custom floor_s
+    for ([_]usize{ 256, 512, 1024, 2048, 4096, 16640 }) |k| {
+        const nb = k / FWHT_BLOCK;
+        const ok_gen: op_contract.Facts(QuantArg) = .init(.{
+            .x = common.makeFakeFacts(&.{ 5, k }, .bfloat16, 1),
+            .q = common.makeFakeFacts(&.{ 5, k }, .int8, 2),
+            .s = common.makeFakeFacts(&.{ nb, 5 }, .float32, 3),
+        });
+        const v_gen = try op_contract.validate(&QUANT_B256_CONTRACT, .metal, &ok_gen, .{ .variant = .generic, .floor_s = 1e-12 });
+        try std.testing.expectEqual(QuantB256Variant.generic, v_gen.dims.resolved_variant);
+        const v_auto = try op_contract.validate(&QUANT_B256_CONTRACT, .metal, &ok_gen, .{ .variant = .auto, .floor_s = 1e-12 });
+        try std.testing.expectEqual(QuantB256Variant.generic, v_auto.dims.resolved_variant);
+    }
+
+    // Refuse non-256 K and non-positive/NaN floor_s
+    const bad_k_gen: op_contract.Facts(QuantArg) = .init(.{
+        .x = common.makeFakeFacts(&.{ 4, 384 }, .bfloat16, 1),
+        .q = common.makeFakeFacts(&.{ 4, 384 }, .int8, 2),
+        .s = common.makeFakeFacts(&.{ 1, 4 }, .float32, 3),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &bad_k_gen, .{ .variant = .auto }));
+    const ok_256: op_contract.Facts(QuantArg) = .init(.{
+        .x = common.makeFakeFacts(&.{ 4, 256 }, .bfloat16, 1),
+        .q = common.makeFakeFacts(&.{ 4, 256 }, .int8, 2),
+        .s = common.makeFakeFacts(&.{ 1, 4 }, .float32, 3),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &ok_256, .{ .variant = .auto, .floor_s = 0.0 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &ok_256, .{ .variant = .auto, .floor_s = -1e-20 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &ok_256, .{ .variant = .auto, .floor_s = std.math.nan(f32) }));
 
     // SmallM row-major domain: min_m, max_m=64 accepted; max_m+1=65 and unserved K refused
     const sm_k: usize = SMALLM_DOMAIN.allowed_ks[0];
@@ -452,7 +550,7 @@ test "quant/quant_b256: single-owner domains (min/max/one-past, served K, scales
         .q = common.makeFakeFacts(&.{ 32, 2048 }, .int8, 2),
         .s = common.makeFakeFacts(&.{ 32, 8 }, .float32, 3),
     });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &bm_bad_s, .r1));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &bm_bad_s, .{ .variant = .r1 }));
     const rm_bad_s: op_contract.Facts(QuantArg) = .init(.{
         .x = common.makeFakeFacts(&.{ 32, 2048 }, .bfloat16, 1),
         .q = common.makeFakeFacts(&.{ 32, 2048 }, .int8, 2),
@@ -468,10 +566,15 @@ test "quant/quant_b256: single-owner domains (min/max/one-past, served K, scales
         .q = unaligned_q,
         .s = common.makeFakeFacts(&.{ 8, 32 }, .float32, 3),
     });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &bad_q_align, .r1));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &bad_q_align, .{ .variant = .r1 }));
 
-    // Auto threshold
+    // Auto routing
     try std.testing.expectEqual(QuantB256Variant.r1, resolveVariant(.auto, 511, 2048));
     try std.testing.expectEqual(QuantB256Variant.fast, resolveVariant(.auto, 512, 2048));
     try std.testing.expectEqual(QuantB256Variant.r1, resolveVariant(.auto, 1024, 1024));
+    try std.testing.expectEqual(QuantB256Variant.generic, resolveVariant(.auto, 8, 512));
+    try std.testing.expectEqual(QuantB256Variant.moe_fast2, resolveVariant(.auto, 64, 512));
+    try std.testing.expectEqual(QuantB256Variant.generic, resolveVariant(.auto, 16, 256));
+    try std.testing.expectEqual(QuantB256Variant.generic, resolveVariant(.auto, 16, 4096));
+    try std.testing.expectEqual(QuantB256Variant.generic, resolveVariantWithFloor(.auto, 512, 2048, 1e-12));
 }

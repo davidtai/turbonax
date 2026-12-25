@@ -62,6 +62,7 @@ pub const PLE_JOINED_COLS: u32 = (SUPPORTED_HC + 1) * SUPPORTED_HIDDEN; // 10240
 pub const PLE_GATE_NORM_SMEM_BYTES: u32 = 128; // 4 * NSG * sizeof(float)
 pub const PLE_CONV_ADD_SMEM_BYTES: u32 = 0;
 pub const PLE_V2_SMEM_BYTES: u32 = 128;
+pub const HC_MIX_SMEM_BYTES: u32 = 64;
 pub const PLE_JOINED_MIN_M: u32 = 1;
 pub const PLE_JOINED_MAX_M: u32 = 64;
 pub const PLE_CONV_MIN_S: u32 = 1;
@@ -85,6 +86,7 @@ comptime {
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
+    unserved_math_mode: ?[]const u8 = null,
 };
 
 const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .int32, .uint32 };
@@ -1453,6 +1455,213 @@ pub const graph_hc_affine_q8g64_l2_inj_no32 = makeHcAffineQ8G64L2Graph(true, 32)
 pub const graph_hc_affine_q8g64_l2_inj_no64 = makeHcAffineQ8G64L2Graph(true, 64);
 pub const graph_hc_affine_q8g64_l2_inj_no128 = makeHcAffineQ8G64L2Graph(true, 128);
 
+// =============================================================================
+// 9. Generic Runtime-Shape PLE Conv & HC Mix Cores (`ple_conv_bf16`, `hc_mix_bf16`)
+// =============================================================================
+
+pub const PleConvParams = params.HostParamsType(graph_ple_conv_bf16.single);
+
+pub const HcMixParams = params.HostParamsType(graph_hc_mix_bf16.single);
+
+fn makePleConvGraph() tree.Graph {
+    const in_ops = [_]c.OperandDecl{
+        roBuf("gvn_in", VT_BF16),
+        roBuf("prev_state", VT_BF16),
+        roBuf("conv_w", VT_BF16),
+        roBuf("gv_in", VT_BF16),
+        roBuf("stream_in", VT_BF16),
+    };
+    const out_ops = [_]c.OperandDecl{
+        woBuf("out", VT_BF16),
+        woBuf("next_state", VT_BF16),
+    };
+    const loader_node = comptime tree.KernelNode.init(
+        "ple_conv_bf16_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &in_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_HIDDEN,
+            .cpp_symbol = "PleConvLoader",
+            .cpp_header = "hc/ple_conv_core.qkh.hpp",
+        },
+        refStub("ple_conv_bf16_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const store_node = comptime tree.KernelNode.init(
+        "ple_conv_bf16_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &out_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_HIDDEN,
+            .cpp_symbol = "PleConvStore",
+            .cpp_header = "hc/ple_conv_core.qkh.hpp",
+        },
+        refStub("ple_conv_bf16_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                "ple_conv_bf16",
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_PLE,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        scalarU32("b_cnt"),
+                        scalarU32("seq_len"),
+                        scalarU32("c_tot"),
+                        scalarU32("k_size"),
+                        scalarU32("dilation"),
+                        scalarU32("has_prev"),
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_HIDDEN,
+                    .cpp_symbol = "PleConvCore",
+                    .cpp_header = "hc/ple_conv_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                0,
+                refStub("ple_conv_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&TILES_PLE, VT_BF16, VT_BF16),
+            ),
+        },
+    };
+}
+
+fn makeHcMixGraph() tree.Graph {
+    const in_ops = [_]c.OperandDecl{
+        roBuf("h_in", VT_BF16),
+        roBuf("branch_out", VT_BF16),
+        roBuf("inj_w", VT_BF16),
+        roBuf("mix_w", VT_F32),
+        roBuf("norm_w", VT_BF16),
+    };
+    const out_ops = [_]c.OperandDecl{
+        woBuf("h_next", VT_BF16),
+        woBuf("mixed_out", VT_BF16),
+    };
+    const loader_node = comptime tree.KernelNode.init(
+        "hc_mix_bf16_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &in_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_HIDDEN,
+            .cpp_symbol = "HcMixLoader",
+            .cpp_header = "hc/hc_mix_core.qkh.hpp",
+        },
+        refStub("hc_mix_bf16_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    const store_node = comptime tree.KernelNode.init(
+        "hc_mix_bf16_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_PLE,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &out_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_HIDDEN,
+            .cpp_symbol = "HcMixStore",
+            .cpp_header = "hc/hc_mix_core.qkh.hpp",
+        },
+        refStub("hc_mix_bf16_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                "hc_mix_bf16",
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_PLE,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        scalarU32("m_rows"),
+                        scalarU32("hc"),
+                        scalarU32("hidden"),
+                        scalarF32("eps"),
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_HIDDEN,
+                    .cpp_symbol = "HcMixCore",
+                    .cpp_header = "hc/hc_mix_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                HC_MIX_SMEM_BYTES,
+                refStub("hc_mix_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&TILES_PLE, VT_BF16, VT_BF16),
+            ),
+        },
+    };
+}
+
+pub const graph_ple_conv_bf16 = makePleConvGraph();
+pub const graph_hc_mix_bf16 = makeHcMixGraph();
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_l1_fast_noinj_row0 },
     .{ .graph = graph_hc_l1_fast_noinj_row1 },
@@ -1508,6 +1717,8 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_affine_q8g64_l2_inj_no32 },
     .{ .graph = graph_hc_affine_q8g64_l2_inj_no64 },
     .{ .graph = graph_hc_affine_q8g64_l2_inj_no128 },
+    .{ .graph = graph_ple_conv_bf16, .unserved_math_mode = "fast" },
+    .{ .graph = graph_hc_mix_bf16, .unserved_math_mode = "fast" },
 };
 
 comptime {
@@ -1535,6 +1746,8 @@ comptime {
         .{ .g = graph_hc_affine_q8g64_l2_inj_no32, .sz = @sizeOf(HcAffineQ8G64L2Params) },
         .{ .g = graph_hc_affine_q8g64_l2_inj_no64, .sz = @sizeOf(HcAffineQ8G64L2Params) },
         .{ .g = graph_hc_affine_q8g64_l2_inj_no128, .sz = @sizeOf(HcAffineQ8G64L2Params) },
+        .{ .g = graph_ple_conv_bf16, .sz = @sizeOf(PleConvParams) },
+        .{ .g = graph_hc_mix_bf16, .sz = @sizeOf(HcMixParams) },
     };
     for (param_checks) |ck| {
         @setEvalBranchQuota(200_000);
@@ -1545,7 +1758,7 @@ comptime {
     }
 }
 
-test "hc graphs: all 54 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
+test "hc graphs: all 56 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
     inline for (GRAPHS) |entry| {
         const abi = comptime blk: {
             @setEvalBranchQuota(200_000);
