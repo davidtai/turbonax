@@ -135,13 +135,13 @@ const GemvMutCtx = struct {
 fn dispatchGemvMut(ctx: *qs.Context, pso: qs.Pipeline, u: GemvMutCtx) !void {
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    enc.setPipeline(pso);
+    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
     try enc.setTensorReadOnly(u.x_rot, 0);
     try enc.setTensorReadOnly(u.wq, 1);
     try enc.setTensorReadOnly(u.ws, 2);
     try enc.setTensor(u.y_v2, 3);
     try enc.setValue(nax_int8.graphs.GemvParams, &u.params, 4);
-    try enc.dispatchThreadgroups(u.grid, u.tg);
+    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, u.grid, u.tg);
     enc.end();
     _ = try cb.commitAndWait();
 }

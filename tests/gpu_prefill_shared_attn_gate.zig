@@ -219,7 +219,7 @@ fn verifyDenseStage1(
                 var cb = try c.beginCommandBuffer(true);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
-                enc.setPipeline(pso);
+                try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
                 try enc.setTensor(t_xq, 0);
                 try enc.setValue([2]i32, sh_p, 1);
                 try enc.setTensor(t_w, 2);
@@ -227,7 +227,7 @@ fn verifyDenseStage1(
                 try enc.setTensor(t_ws, 4);
                 try enc.setTensor(t_aq, 5);
                 try enc.setTensor(t_as, 6);
-                try enc.dispatchThreadgroups(g, b);
+                try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, g, b);
                 enc.end();
                 const tm = try cb.commitAndWait();
                 return tm.elapsedMs() * 1000.0;
@@ -302,7 +302,7 @@ fn verifyDenseStage1(
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            enc.setPipeline(v1_pso);
+            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, v1_pso);
             try enc.setTensor(xq, 0);
             try enc.setValue([2]i32, &xq_shape, 1);
             try enc.setTensor(w_gu, 2);
@@ -310,7 +310,7 @@ fn verifyDenseStage1(
             try enc.setTensor(ws_gu, 4);
             try enc.setTensor(aq_v1.view, 5);
             try enc.setTensor(as_v1.view, 6);
-            try enc.dispatchThreadgroups(.{ 2, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 2, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -329,7 +329,7 @@ fn verifyDenseStage1(
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
                 const p = nax_int8.graphs.SwigluRotParams{ .m_rows = 32 };
-                enc.setPipeline(pso);
+                try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
                 try enc.setTensor(mc.xq, 0);
                 try enc.setTensor(mc.w_gu, 1);
                 try enc.setTensor(mc.xs, 2);
@@ -337,7 +337,7 @@ fn verifyDenseStage1(
                 try enc.setTensor(mc.act_q, 4);
                 try enc.setTensor(mc.act_s, 5);
                 try enc.setValue(nax_int8.graphs.SwigluRotParams, &p, 6);
-                try enc.dispatchThreadgroups(.{ 2, 1, 1 }, .{ 256, 1, 1 });
+                try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 2, 1, 1 }, .{ 256, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -435,13 +435,13 @@ fn verifyAttnGateMulQuant(
                     var cb = try c.beginCommandBuffer(true);
                     defer cb.release();
                     var enc = try cb.beginComputeConcurrent();
-                    enc.setPipeline(pso);
+                    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
                     try enc.setTensor(t_a, 0);
                     try enc.setValue([4]i32, sh_p, 1);
                     try enc.setTensor(t_q, 2);
                     try enc.setTensor(t_xq, 3);
                     try enc.setTensor(t_xs, 4);
-                    try enc.dispatchThreadgroups(g, b);
+                    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, g, b);
                     enc.end();
                     const tm = try cb.commitAndWait();
                     return tm.elapsedMs() * 1000.0;
@@ -511,13 +511,13 @@ fn verifyAttnGateMulQuant(
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            enc.setPipeline(v1_pso);
+            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, v1_pso);
             try enc.setTensor(attn_out, 0);
             try enc.setValue([4]i32, &attn_shape, 1);
             try enc.setTensor(q_proj, 2);
             try enc.setTensor(xq_v1.view, 3);
             try enc.setTensor(xs_v1.view, 4);
-            try enc.dispatchThreadgroups(.{ 16, 2, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 16, 2, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -534,13 +534,13 @@ fn verifyAttnGateMulQuant(
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
                 const p = qsa.graphs.AttnGateMulQuantPrefillParams{ .m_rows = 16, .q_stride = 9856 };
-                enc.setPipeline(pso);
+                try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
                 try enc.setTensor(mc.attn_out, 0);
                 try enc.setTensor(mc.q_proj, 1);
                 try enc.setTensor(mc.xq, 2);
                 try enc.setTensor(mc.xs, 3);
                 try enc.setValue(qsa.graphs.AttnGateMulQuantPrefillParams, &p, 4);
-                try enc.dispatchThreadgroups(.{ 16, 2, 1 }, .{ 256, 1, 1 });
+                try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 16, 2, 1 }, .{ 256, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -667,7 +667,7 @@ fn verifyAttnPrefillQkvPrepQuant(
                 var cb = try c.beginCommandBuffer(true);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
-                enc.setPipeline(pso);
+                try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
                 try enc.setTensor(tq, 0);
                 try enc.setValue([3]i64, sq, 1);
                 try enc.setTensor(tk, 2);
@@ -683,7 +683,7 @@ fn verifyAttnPrefillQkvPrepQuant(
                 try enc.setTensor(oqs, 12);
                 try enc.setTensor(ook, 13);
                 try enc.setTensor(oov, 14);
-                try enc.dispatchThreadgroups(g, b);
+                try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, g, b);
                 enc.end();
                 const tm = try cb.commitAndWait();
                 return tm.elapsedMs() * 1000.0;
@@ -819,7 +819,7 @@ fn verifyAttnPrefillQkvPrepQuant(
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            enc.setPipeline(v1_pso);
+            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, v1_pso);
             try enc.setTensor(qkvi, 0);
             try enc.setValue([3]i64, &q_st, 1);
             try enc.setTensor(v1_k_view, 2);
@@ -835,7 +835,7 @@ fn verifyAttnPrefillQkvPrepQuant(
             try enc.setTensor(qs_v1.view, 12);
             try enc.setTensor(ok_v1.view, 13);
             try enc.setTensor(ov_v1.view, 14);
-            try enc.dispatchThreadgroups(.{ total_tgs, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ total_tgs, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -859,7 +859,7 @@ fn verifyAttnPrefillQkvPrepQuant(
                     .hq = 16, .hk = 2, .q_s1 = 9856, .q_s2 = 1, .k_s1 = 9856, .k_s2 = 1, .k_col_off = 8192,
                     .v_s1 = 9856, .v_s2 = 1, .v_col_off = 8704, .kv_cap = 64, .kv_write_off = 0,
                 };
-                enc.setPipeline(pso);
+                try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
                 try enc.setTensor(mc.qkvi, 0);
                 try enc.setTensor(mc.qkvi, 1);
                 try enc.setTensor(mc.qkvi, 2);
@@ -870,7 +870,7 @@ fn verifyAttnPrefillQkvPrepQuant(
                 try enc.setTensor(mc.ok, 7);
                 try enc.setTensor(mc.ov, 8);
                 try enc.setValue(qsa.graphs.AttnPrefillQkvPrepQuantParams, &p, 9);
-                try enc.dispatchThreadgroups(.{ total_tgs, 1, 1 }, .{ 256, 1, 1 });
+                try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ total_tgs, 1, 1 }, .{ 256, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }

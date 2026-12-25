@@ -167,7 +167,7 @@ pub fn encodeHcSiluQuantRfPart(
         try enc.setTensor(spec.act_s, comptime common.bufSlot(root, "act_s"));
         try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime common.paramsSlot(root));
     }
-    try enc.dispatchThreadgroups(grid, tg);
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
 
     return .{
         .graph_name = common.graphNameFromBundle(bundle),
