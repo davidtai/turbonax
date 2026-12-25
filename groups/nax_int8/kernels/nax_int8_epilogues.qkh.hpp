@@ -382,8 +382,8 @@ struct NaxSwigluFwhtQuantStore {
                 char4 q0, q1;
 #pragma clang loop unroll(full)
                 for (int r = 0; r < 4; ++r) {
-                    q0[r] = qs_fwht::quant_i8_elem(v[r] * q.inv);
-                    q1[r] = qs_fwht::quant_i8_elem(v[4 + r] * q.inv);
+                    q0[r] = qs_round_rne_clamp_i8_turbonax(v[r] * q.inv);
+                    q1[r] = qs_round_rne_clamp_i8_turbonax(v[4 + r] * q.inv);
                 }
                 const int out_row = m0 + row;
                 *reinterpret_cast<device uint2*>(b.qs__op_act_q + (size_t)out_row * (size_t)INTER + (size_t)k0) =

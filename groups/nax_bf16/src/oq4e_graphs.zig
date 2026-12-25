@@ -22,17 +22,17 @@ fn initMatmulCore(
     slots: tree.GemvSlots,
     slot_contracts: tree.GemvSlotContracts,
 ) tree.MatmulCore {
-    return .{
-        .id = id,
-        .contract = contract,
-        .operand_constraints = operand_constraints,
-        .tile_config = tile_config,
-        .weight_value_type = weight_value_type,
-        .cpu_ref = cpu_ref,
-        .impls = impls,
-        .slots = slots,
-        .slot_contracts = slot_contracts,
-    };
+    return tree.MatmulCore.init(
+        id,
+        contract,
+        operand_constraints,
+        tile_config,
+        weight_value_type,
+        cpu_ref,
+        impls,
+        slots,
+        slot_contracts,
+    );
 }
 
 pub const Bf16TileLayout = struct {

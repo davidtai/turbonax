@@ -1516,6 +1516,29 @@ pub fn build(b: *std.Build) void {
     run_qsa_decode_batched_speed.has_side_effects = true;
     gpu_qsa_decode_batched_speed_step.dependOn(&run_qsa_decode_batched_speed.step);
 
+    // Batched Tree/Linear Separate-KV Verify Sparse QSA Decode 0-ULP Parity Gate (M=2..8)
+    const qsa_decode_tree_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_decode_tree_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const qsa_decode_tree_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-decode-tree-parity",
+        .root_module = qsa_decode_tree_mod,
+        .filters = &.{"gpu-qsa-decode-tree-parity:"},
+    });
+    const gpu_qsa_decode_tree_compile_step = b.step("gpu-qsa-decode-tree-compile", "Compile batched tree QSA decode parity gate without touching GPU");
+    gpu_qsa_decode_tree_compile_step.dependOn(&b.addInstallArtifact(qsa_decode_tree_parity_test, .{}).step);
+
+    const gpu_qsa_decode_tree_parity_step = b.step("gpu-qsa-decode-tree-parity", "Run batched tree/linear separate-KV sparse QSA decode 0-ULP parity vs M=1 + live shader mutants");
+    const run_qsa_decode_tree_parity = b.addRunArtifact(qsa_decode_tree_parity_test);
+    run_qsa_decode_tree_parity.has_side_effects = true;
+    gpu_qsa_decode_tree_parity_step.dependOn(&run_qsa_decode_tree_parity.step);
+
     // oQ4e Decode GDN + Full Attention + LM Head KGDAG Reference Parity & Speed Gate
     const oq4e_gdn_attn_lm_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_oq4e_gdn_attn_lm_gate.zig"),

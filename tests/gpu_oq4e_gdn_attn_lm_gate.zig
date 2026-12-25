@@ -955,7 +955,7 @@ test "gpu-oq4e-gdn-attn-lm-gate: M5 Ultra A/B/B/A micro-speed gate across 1..16 
                             const kv_k_act = sliceKvActive(kv_k_cache, total_kv_i);
                             const kv_v_act = sliceKvActive(kv_v_cache, total_kv_i);
                             if (m_u32 >= 9) {
-                                try qs.ops.sdpaMlxBf16(ctx.dev, &ctx.pipelines, &enc, .full_nax_stock, q_rot, kv_k_act, kv_v_act, .{ null, null, null }, a_sdpa_bhsd, sdpa_scale, true, .mlx);
+                                try qs.mlx_sdpa_stock.dispatchFull(ctx.dev, &ctx.pipelines, &enc, q_rot, kv_k_act, kv_v_act, null, .{ 0, 0, 0 }, null, a_sdpa_bhsd, sdpa_scale, true, -1, true, 64, 32, 4, 2, .mlx_abi);
                             } else {
                                 try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q_rot, kv_k_act, kv_v_act, a_sdpa_bhsd, sdpa_scale, true, past_u32, .mlx);
                             }

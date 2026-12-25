@@ -208,7 +208,7 @@ fn encodeStockMatmulWithPso(
     const n_i32: i32 = @intCast(n);
     const m_i32: i32 = @intCast(m);
 
-    enc.setPipeline(pso);
+    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
     try enc.setTensorReadOnly(w_q, 0);
     try enc.setTensorReadOnly(w_scales, 1);
     try enc.setTensorReadOnly(w_biases, 2);
@@ -223,7 +223,7 @@ fn encodeStockMatmulWithPso(
         try enc.setValue(i32, &k_part, 8);
         try enc.setValue(i32, &p_stride, 9);
     }
-    try enc.dispatchThreadgroups(spec.grid, spec.tg);
+    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, spec.grid, spec.tg);
 
     if (spec.split_k > 1) {
         enc.memoryBarrierBuffers();
@@ -234,11 +234,11 @@ fn encodeStockMatmulWithPso(
             .ldd = @intCast(n),
             .M = @intCast(m),
         };
-        enc.setPipeline(apso);
+        try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, apso);
         try enc.setTensorReadOnly(dst, 0);
         try enc.setTensor(y_out, 1);
         try enc.setValue(StockSplitKAccumParams, &ap, 2);
-        try enc.dispatchThreads(.{ n, m, 1 }, getBlockDims2d(n, m, apso.max_tg_threads));
+        try enc.launchThreads(.{ .dispatch_ticket_kernels = null }, .{ n, m, 1 }, getBlockDims2d(n, m, apso.max_tg_threads));
     }
 }
 
@@ -288,7 +288,7 @@ fn encodeStockDequantWithPso(
     const pf: u32 = fmt.packFactor8();
     const nt_total: u64 = (@as(u64, rows) * @as(u64, k)) / pf;
     const gx: u32 = k / pf;
-    enc.setPipeline(pso);
+    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
     try enc.setTensorReadOnly(w_q, 0);
     try enc.setTensorReadOnly(w_scales, 1);
     try enc.setTensorReadOnly(w_biases, 2);
@@ -296,10 +296,10 @@ fn encodeStockDequantWithPso(
     if (nt_total <= std.math.maxInt(u32)) {
         const nt: u32 = @intCast(nt_total);
         const tg_x: u32 = @min(pso.max_tg_threads, nt);
-        try enc.dispatchThreads(.{ nt, 1, 1 }, .{ tg_x, 1, 1 });
+        try enc.launchThreads(.{ .dispatch_ticket_kernels = null }, .{ nt, 1, 1 }, .{ tg_x, 1, 1 });
     } else {
         const tg_x: u32 = @min(pso.max_tg_threads, gx);
-        try enc.dispatchThreads(.{ gx, rows, 1 }, .{ tg_x, 1, 1 });
+        try enc.launchThreads(.{ .dispatch_ticket_kernels = null }, .{ gx, rows, 1 }, .{ tg_x, 1, 1 });
     }
 }
 

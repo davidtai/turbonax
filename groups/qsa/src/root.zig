@@ -49,6 +49,13 @@ pub const encodeDecodePartsBatched = decode.encodeDecodePartsBatched;
 pub const DecodePartsBatchedSpec = decode.DecodePartsBatchedSpec;
 pub const encodeDecodeMergeBatched = decode.encodeDecodeMergeBatched;
 pub const DecodeMergeBatchedSpec = decode.DecodeMergeBatchedSpec;
+pub const QsaDecodeTreeSplitPlan = decode.QsaDecodeTreeSplitPlan;
+pub const DECODE_PARTS_TREE_BUNDLE = decode.DECODE_PARTS_TREE_BUNDLE;
+pub const encodeDecodePartsTree = decode.encodeDecodePartsTree;
+pub const encodeDecodePartsTreeWithPso = decode.encodeDecodePartsTreeWithPso;
+pub const DecodePartsTreeSpec = decode.DecodePartsTreeSpec;
+pub const encodeDecodeMergeTree = decode.encodeDecodeMergeTree;
+pub const DecodeMergeTreeSpec = decode.DecodeMergeTreeSpec;
 
 pub const encodeAttnGateMulQuantPrefill = attn_prefill_epilogue.encodeAttnGateMulQuantPrefill;
 pub const AttnGateMulQuantPrefillSpec = attn_prefill_epilogue.AttnGateMulQuantPrefillSpec;

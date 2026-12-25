@@ -238,12 +238,12 @@ fn encodeQsrvUnpack(
     const total_chunks16: u64 = @as(u64, total_rows) * @as(u64, k_dim / 16);
     const chunks_per_tg: u64 = 256 * 32;
     const n_tg: u32 = @intCast((total_chunks16 + chunks_per_tg - 1) / chunks_per_tg);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
     try enc.setTensorReadOnly(w_pack, 0);
     try enc.setTensorReadOnly(ms, 1);
     try enc.setTensor(q_out, 2);
     try enc.setValue([2]u32, &p, 3);
-    try enc.dispatchThreadgroups(.{ n_tg, 1, 1 }, .{ 256, 1, 1 });
+    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ n_tg, 1, 1 }, .{ 256, 1, 1 });
 }
 
 fn b256MaxTiles(total_pairs: usize, e_cnt: usize) usize {
@@ -956,7 +956,7 @@ fn encodeL157NInner(
     const grid: [3]u32 = .{ coop.S1_N_TILES, max_tiles, 1 };
     const tg: [3]u32 = .{ coop.S1_NT, 1, 1 };
     const p: nax_int8.graphs.MoeRotRouterGateParams = .{ .m_rows = m_rows };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
     try enc.setTensorReadOnly(spec.xq, 0);
     try enc.setTensorReadOnly(spec.w_gu, 1);
     try enc.setTensorReadOnly(spec.xs, 2);
@@ -966,7 +966,7 @@ fn encodeL157NInner(
     try enc.setTensorReadOnly(spec.rmap, 6);
     try enc.setTensor(spec.act_sw, 7);
     try enc.setValue(nax_int8.graphs.MoeRotRouterGateParams, &p, 8);
-    try enc.dispatchThreadgroups(grid, tg);
+    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, grid, tg);
 }
 
 // ── M5 Ultra Stage-1 K-Outer Crossover Sweep (512..8192 + 17724 L157 grid-swap) ──

@@ -336,7 +336,7 @@ fn dispatchVariant(
     try enc.setTensor(spec.xn, comptime common.bufSlot(root, "xn"));
     try enc.setTensor(spec.parts, comptime common.bufSlot(root, "parts"));
     try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime common.paramsSlot(root));
-    try enc.dispatchThreadgroups(grid, tg);
+    try enc.launchThreadgroups(ticket, grid, tg);
 
     return .{
         .graph_name = common.graphNameFromBundle(bundle),

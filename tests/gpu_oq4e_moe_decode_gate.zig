@@ -130,7 +130,7 @@ fn encodeStockQmv1Row(
     const k_i32: i32 = @intCast(k);
     const n_i32: i32 = @intCast(n);
     const grid_y: u32 = (n + 7) / 8;
-    enc.setPipeline(pso);
+    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
     try enc.setTensorReadOnly(w_q, 0);
     try enc.setTensorReadOnly(w_s, 1);
     try enc.setTensorReadOnly(w_b, 2);
@@ -138,7 +138,7 @@ fn encodeStockQmv1Row(
     try enc.setTensor(y, 4);
     try enc.setValue(i32, &k_i32, 5);
     try enc.setValue(i32, &n_i32, 6);
-    try enc.dispatchThreadgroups(.{ 1, grid_y, 1 }, .{ 32, 2, 1 });
+    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 1, grid_y, 1 }, .{ 32, 2, 1 });
 }
 
 const StockQmvPsos = struct {

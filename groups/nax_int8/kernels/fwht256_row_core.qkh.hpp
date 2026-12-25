@@ -156,7 +156,7 @@ struct SwigluBf16PairLoader {
         const size_t base = (size_t)ctx.row_idx * (size_t)(2 * kInter);
         const float gv = qs_bf16_to_f32(ctx.qs__op_y1[base + (size_t)ctx.col_idx]);
         const float uv = qs_bf16_to_f32(ctx.qs__op_y1[base + (size_t)kInter + (size_t)ctx.col_idx]);
-        return qs_silu_f32(gv) * uv;
+        return qs_silu_precise_f32(gv) * uv;
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400

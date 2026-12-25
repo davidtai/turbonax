@@ -214,7 +214,7 @@ pub fn encodeHcUpMixPrefillFromH(
     try enc.setTensorReadOnly(spec.inv_rms, comptime common.bufSlot(root, "inv_rms"));
     try enc.setTensor(spec.mixed, comptime common.bufSlot(root, "mixed"));
     try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime common.paramsSlot(root));
-    try enc.dispatchThreadgroups(grid, tg);
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
 
     return .{
         .graph_name = common.graphNameFromBundle(bundle),
