@@ -2666,7 +2666,7 @@ fn hcTieF32RoundBf16(x: f32) f32 {
 
 test "gpu-hc-parity: 1ff1b38 HC_MODE 6 1000 adversarial tie sets are bit-equal across all 32 rows" {
     const allocator = std.testing.allocator;
-    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+    var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
     const n_sets: usize = 1000;

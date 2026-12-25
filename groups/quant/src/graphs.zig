@@ -31,7 +31,7 @@ pub const MOE_ROT_QUANT_TG_ROWS: u32 = QUANT_NSG * MOE_ROT_QUANT_RPS; // 64
 pub const FLOOR_S: f32 = 1e-20;
 pub const CONVERT_NSG: u32 = 8;
 pub const CONVERT_TG_THREADS: u32 = CONVERT_NSG * 32; // 256
-pub const CONVERT_ROW_SMEM_BYTES: u32 = 32 + 4096 * 4; // 16,416 B (sg_max[8] + rot[4096])
+pub const CONVERT_ROW_SMEM_BYTES: u32 = 32; // sg_max[8] only (rotates stay in registers for K <= 4096)
 pub const CONVERT_MAX_K: u32 = 65_536;
 
 comptime {
@@ -168,13 +168,7 @@ pub const QuantRotGenericParams = params.HostParamsType(graph_quant_hint8_rot_ge
 
 pub const QuantB256GenericParams = params.HostParamsType(graph_quant_b256_generic_bf16.single);
 
-pub const ConvertParams = extern struct {
-    n_rows: u32,
-    k_dim: u32,
-    g_dim: u32,
-    n_groups: u32,
-    has_bias: u32,
-};
+pub const ConvertParams = params.HostParamsType(graph_quant_convert_nvfp4_block_h256.single);
 
 const TILES_QUANT = [_]c.TileShape{.{ .m = 1, .n = FWHT_BLOCK, .k = FWHT_BLOCK }};
 
@@ -535,7 +529,7 @@ fn makeConvertGraph(
                     .operands = &.{
                         scalarU32("n_rows"),
                         scalarU32("k_dim"),
-                        scalarU32("g_dim"),
+                        scalarU32("g_mul"),
                         scalarU32("n_groups"),
                         scalarU32("has_bias"),
                     },

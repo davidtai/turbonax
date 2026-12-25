@@ -365,6 +365,13 @@ pub const CONVERT_LINEAR_CONTRACT: op_contract.OpContract(ConvertArg, common.Rou
     .dims = validateConvertLinearDims,
 };
 
+/// Precomputed 32-bit unsigned reciprocal multiplier `ceil(2^32 / g_dim)` for exact branchless
+/// `metal::mulhi(k0, g_mul) == k0 / g_dim` over all `k0 < 65536` and `g_dim in [16, 65536]`.
+pub fn computeGroupDivMul(g_dim: u32) u32 {
+    std.debug.assert(g_dim >= 16 and g_dim <= MAX_K);
+    return @intCast(((@as(u64, 1) << 32) + @as(u64, g_dim) - 1) / @as(u64, g_dim));
+}
+
 fn rowsPerTgForRowCore(k_dim: u32) u32 {
     if (k_dim <= 512) return 8;
     if (k_dim <= 1024) return 4;
@@ -406,20 +413,18 @@ fn dispatchConvert(
     const p: graphs.ConvertParams = .{
         .n_rows = dims.n_rows,
         .k_dim = dims.k_dim,
-        .g_dim = dims.g_dim,
+        .g_mul = computeGroupDivMul(dims.g_dim),
         .n_groups = dims.n_groups,
         .has_bias = @intFromBool(dims.has_bias),
     };
 
-    const n_tgs: u32 = if (dims.use_row_core) blk: {
+    const grid: [3]u32 = if (dims.use_row_core) blk: {
         const rpt = rowsPerTgForRowCore(dims.k_dim);
-        break :blk (dims.n_rows + rpt - 1) / rpt;
+        break :blk .{ (dims.n_rows + rpt - 1) / rpt, 1, 1 };
     } else blk: {
         const nseg = dims.k_dim / dims.h_dim;
-        const total_slices: u64 = @as(u64, dims.n_rows) * @as(u64, nseg);
-        const tgs64 = (total_slices + graphs.CONVERT_NSG - 1) / graphs.CONVERT_NSG;
-        if (tgs64 > std.math.maxInt(u32)) return error.InvalidShape;
-        break :blk @intCast(tgs64);
+        const row_tgs = (dims.n_rows + graphs.CONVERT_NSG - 1) / graphs.CONVERT_NSG;
+        break :blk .{ nseg, row_tgs, 1 };
     };
 
     try enc.bindPipeline(ticket, pso);
@@ -432,7 +437,6 @@ fn dispatchConvert(
     try enc.setTensor(s, comptime common.bufSlot(root, "s"));
     try enc.setValue(graphs.ConvertParams, &p, comptime common.paramsSlot(root));
 
-    const grid: [3]u32 = .{ n_tgs, 1, 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
     try enc.launchThreadgroups(ticket, grid, tg);
     return .{
@@ -581,6 +585,17 @@ test "quant/hint8_convert: comptime ABI slots and invSqrt bit constants" {
     try std.testing.expectEqual(ConvertScaleKind.row, f256.scale);
     try std.testing.expect(linearFormat(32, .block) == null);
     try std.testing.expect(linearFormat(96, .row) == null);
+
+    // Exhaustively verify branchless `mulhi(k0, computeGroupDivMul(g)) == k0 / g` over k0 < 65536.
+    const test_gs = [_]u32{ 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 4096, 65536 };
+    for (test_gs) |g| {
+        const m = computeGroupDivMul(g);
+        var k0: u32 = 0;
+        while (k0 < MAX_K) : (k0 += 1) {
+            const q: u32 = @intCast((@as(u64, k0) * @as(u64, m)) >> 32);
+            try std.testing.expectEqual(k0 / g, q);
+        }
+    }
 }
 
 test "quant/hint8_convert: fail-closed contract refusals (bank and linear)" {

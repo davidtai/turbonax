@@ -184,8 +184,20 @@ fn compileV1ConvertLinear(
         .{ .name = "HAS_BIAS", .value = .{ .int = @intFromBool(has_bias) } },
         .{ .name = "INVB", .value = .{ .int = invb_bits } },
     };
+    const row_slot: usize = if (row_flag == 2) (if (rot_smem) 3 else 2) else @intCast(row_flag);
+    const name_idx: usize = (if (is_mxfp8) @as(usize, 4) else 0) + row_slot;
+    const linear_ref_names = [8][]const u8{
+        "tnx_linear8_to_hint8_v1ref_v0",
+        "tnx_linear8_to_hint8_v1ref_v1",
+        "tnx_linear8_to_hint8_v1ref_v2",
+        "tnx_linear8_to_hint8_v1ref_v3",
+        "tnx_linear8_to_hint8_v1ref_v4",
+        "tnx_linear8_to_hint8_v1ref_v5",
+        "tnx_linear8_to_hint8_v1ref_v6",
+        "tnx_linear8_to_hint8_v1ref_v7",
+    };
     const desc: qs.custom_kernel.KernelDesc = .{
-        .name = "tnx_linear8_to_hint8_v1ref",
+        .name = linear_ref_names[name_idx],
         .input_names = &in_names,
         .output_names = &out_names,
         .source = v1_convert_linear_src,
@@ -568,7 +580,7 @@ fn verifyLinearCase(
 
 test "gpu-hint8-convert-parity: 1/3 bank converters (NVFP4, MXFP8, affine8 bf16/f16) 0-ULP vs oracle and v1" {
     const allocator = std.testing.allocator;
-    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+    var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
@@ -597,7 +609,9 @@ test "gpu-hint8-convert-parity: 1/3 bank converters (NVFP4, MXFP8, affine8 bf16/
         .{ .src = .nvfp4, .e = 1, .n = 3, .k = 1536, .h = 256, .g = 16, .dt = .uint8, .bias = false },
         .{ .src = .nvfp4, .e = 2, .n = 3, .k = 2048, .h = 256, .g = 16, .dt = .uint8, .bias = false },
         .{ .src = .nvfp4, .e = 1, .n = 3, .k = 4096, .h = 256, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 1, .n = 2, .k = 4352, .h = 256, .g = 16, .dt = .uint8, .bias = false },
         .{ .src = .nvfp4, .e = 1, .n = 2, .k = 8192, .h = 256, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 1, .n = 2, .k = 16640, .h = 256, .g = 16, .dt = .uint8, .bias = false },
         .{ .src = .mxfp8, .e = 2, .n = 3, .k = 192, .h = 64, .g = 32, .dt = .uint8, .bias = false },
         .{ .src = .mxfp8, .e = 2, .n = 3, .k = 1152, .h = 128, .g = 32, .dt = .uint8, .bias = false },
         .{ .src = .mxfp8, .e = 2, .n = 5, .k = 512, .h = 256, .g = 32, .dt = .uint8, .bias = false },
@@ -618,7 +632,7 @@ test "gpu-hint8-convert-parity: 1/3 bank converters (NVFP4, MXFP8, affine8 bf16/
 
 test "gpu-hint8-convert-parity: 2/3 linear converters (MXFP8, affine8 bf16/f16 x block/row) 0-ULP vs oracle and v1" {
     const allocator = std.testing.allocator;
-    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+    var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
@@ -654,17 +668,19 @@ test "gpu-hint8-convert-parity: 2/3 linear converters (MXFP8, affine8 bf16/f16 x
         .{ .src = .affine8, .lay = .row, .n = 9, .k = 1024, .g = 32, .dt = .float16, .bias = true, .zero0 = false },
         .{ .src = .affine8, .lay = .row, .n = 7, .k = 2048, .g = 64, .dt = .bfloat16, .bias = false, .zero0 = false },
         .{ .src = .affine8, .lay = .row, .n = 5, .k = 4096, .g = 64, .dt = .float16, .bias = true, .zero0 = false },
+        .{ .src = .affine8, .lay = .row, .n = 3, .k = 4352, .g = 64, .dt = .bfloat16, .bias = true, .zero0 = false },
         .{ .src = .affine8, .lay = .row, .n = 3, .k = 8192, .g = 64, .dt = .bfloat16, .bias = true, .zero0 = false },
+        .{ .src = .mxfp8, .lay = .block, .n = 3, .k = 16640, .g = 32, .dt = .uint8, .bias = false, .zero0 = false },
     };
     for (cases) |tc| {
         try verifyLinearCase(allocator, &ctx, &arena, rnd, tc.src, tc.lay, tc.n, tc.k, tc.g, tc.dt, tc.bias, tc.zero0);
     }
-    std.debug.print("[HINT8-CONVERT] 2/3 linear converters ({d} cases across MXFP8/affine8 x block/row x K=64..8192 + zero-row): PASS\n", .{cases.len});
+    std.debug.print("[HINT8-CONVERT] 2/3 linear converters ({d} cases across MXFP8/affine8 x block/row x K=64..16640 + zero-row): PASS\n", .{cases.len});
 }
 
 test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)" {
     const allocator = std.testing.allocator;
-    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+    var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     var arena = try ctx.createArena(16 * 1024 * 1024);
     defer arena.deinit();
@@ -677,6 +693,8 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
         bank_src: quant.ConvertBankSource,
         lin_src: quant.ConvertLinearSource,
         lin_lay: quant.ConvertLayout,
+        group_size: u32,
+        grid: [3]u32,
         w: qs.Tensor,
         sc: qs.Tensor,
         bi: ?qs.Tensor,
@@ -702,7 +720,7 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
             const ticket = if (u.is_bank)
                 (try qs.op_contract.validate(&quant.hint8_convert.CONVERT_BANK_CONTRACT, .metal, &facts, .{ .source = u.bank_src, .h = 256 })).ticket()
             else
-                (try qs.op_contract.validate(&quant.hint8_convert.CONVERT_LINEAR_CONTRACT, .metal, &facts, .{ .source = u.lin_src, .layout = u.lin_lay, .group_size = u.params.g_dim })).ticket();
+                (try qs.op_contract.validate(&quant.hint8_convert.CONVERT_LINEAR_CONTRACT, .metal, &facts, .{ .source = u.lin_src, .layout = u.lin_lay, .group_size = u.group_size })).ticket();
             var cb = try c.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             try enc.bindPipeline(ticket, pso);
@@ -712,7 +730,7 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
             try enc.setTensor(u.q, u.q_slot);
             try enc.setTensor(u.s, u.s_slot);
             try enc.setValue(quant.graphs.ConvertParams, &u.params, u.p_slot);
-            try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, u.grid, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -750,7 +768,7 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
                 .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
             },
             .{
-                .patch = .{ .name = "splitmix_sign_flip", .site_class = .indexing, .needle = "return ((z & 1ul) == 0ul) ? 1.0f : -1.0f;", .replacement = "return ((z & 1ul) == 0ul) ? -1.0f : 1.0f;" },
+                .patch = .{ .name = "sign_mask_flip", .site_class = .indexing, .needle = "return (((smask >> r) & 1u) != 0u) ? -x : x;", .replacement = "return (((smask >> r) & 1u) != 0u) ? x : -x;" },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
             },
             .{
@@ -777,6 +795,8 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
                 .bank_src = .nvfp4,
                 .lin_src = .mxfp8,
                 .lin_lay = .row,
+                .group_size = 16,
+                .grid = .{ 1, 1, 1 },
                 .w = w_t,
                 .sc = sc_t,
                 .bi = null,
@@ -788,7 +808,7 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
                 .q_slot = comptime quant.common.bufSlot(root, "q"),
                 .s_slot = comptime quant.common.bufSlot(root, "s"),
                 .p_slot = comptime quant.common.paramsSlot(root),
-                .params = .{ .n_rows = n_rows, .k_dim = k, .g_dim = 16, .n_groups = k / 16, .has_bias = 0 },
+                .params = .{ .n_rows = n_rows, .k_dim = k, .g_mul = quant.hint8_convert.computeGroupDivMul(16), .n_groups = k / 16, .has_bias = 0 },
             },
             dispatchMut,
         );
@@ -841,6 +861,8 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
                 .bank_src = .mxfp8,
                 .lin_src = .mxfp8,
                 .lin_lay = .block,
+                .group_size = 32,
+                .grid = .{ k / 256, 1, 1 },
                 .w = w_t,
                 .sc = sc_t,
                 .bi = null,
@@ -852,7 +874,7 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
                 .q_slot = comptime quant.common.bufSlot(root, "q"),
                 .s_slot = comptime quant.common.bufSlot(root, "s"),
                 .p_slot = comptime quant.common.paramsSlot(root),
-                .params = .{ .n_rows = n_rows, .k_dim = k, .g_dim = 32, .n_groups = k / 32, .has_bias = 0 },
+                .params = .{ .n_rows = n_rows, .k_dim = k, .g_mul = quant.hint8_convert.computeGroupDivMul(32), .n_groups = k / 32, .has_bias = 0 },
             },
             dispatchMut,
         );
@@ -912,6 +934,8 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
                 .bank_src = .affine8,
                 .lin_src = .affine8,
                 .lin_lay = .block,
+                .group_size = 32,
+                .grid = .{ k / 256, 1, 1 },
                 .w = w_t,
                 .sc = sc_t,
                 .bi = bi_t,
@@ -923,7 +947,7 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
                 .q_slot = comptime quant.common.bufSlot(root, "q"),
                 .s_slot = comptime quant.common.bufSlot(root, "s"),
                 .p_slot = comptime quant.common.paramsSlot(root),
-                .params = .{ .n_rows = n_rows, .k_dim = k, .g_dim = 32, .n_groups = k / 32, .has_bias = 1 },
+                .params = .{ .n_rows = n_rows, .k_dim = k, .g_mul = quant.hint8_convert.computeGroupDivMul(32), .n_groups = k / 32, .has_bias = 1 },
             },
             dispatchMut,
         );
@@ -961,7 +985,7 @@ fn runPairedAbbaLocal(ctx: *qs.Context, comptime Runner: type, r: Runner) !AbbaT
 
 test "gpu-hint8-convert-abba: paired A/B/B/A speed gate vs v1 convert_bank and convert_linear" {
     const allocator = std.testing.allocator;
-    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+    var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     var arena = try ctx.createArena(512 * 1024 * 1024);
     defer arena.deinit();
