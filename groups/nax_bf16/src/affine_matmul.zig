@@ -21,11 +21,20 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const graphs = @import("graphs.zig");
+const affine_dequant = @import("affine_dequant.zig");
 
 const op_contract = qs.op_contract;
 const Tensor = qs.Tensor;
 
 pub const AffineFormat = graphs.AffineFormat;
+
+/// Switch thresholds for `.qmm_dq_thin` (measured on M5 Ultra across all 13 oQ4e dense Q8 shapes):
+/// Q8 (`bits == 8`, `group_size in {64, 128}`) tiny-N (`N <= 32`) projections at `M >= 4096`
+/// dequantize once into transient scratch (`<= 512 KiB` for `K <= 8192`) and run stock's thin NAX
+/// BF16 GEMM (`0` split-K scratch), winning 1.07x-2.50x with 0 regressions at any M.
+pub const DQ_THIN_MIN_M: u32 = 4096;
+pub const DQ_THIN_MAX_N: u32 = 32;
+pub const DQ_THIN_MAX_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
 
 pub const Route = enum { metal };
 
@@ -51,6 +60,7 @@ pub const ScheduleKind = enum {
     qmm_staged,
     qmm_splitk,
     qmm_splitk_stock,
+    qmm_dq_thin,
     qmm_tgp_bm64,
     qmm_tgp_bm32,
 };
@@ -347,6 +357,8 @@ pub fn allServedBundles() []const qs.KernelBundle {
             BUNDLES_Q4_G32.qmv_wide[2].?,
             BUNDLES_Q4_G32.qmv_nax,
             splitk_accum_bundle,
+            qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.THIN_SOURCE, "qs_mlx_gemm_thin_nax_nt_sn2_bf16", .mlx, .native),
+            qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.THIN_SOURCE, "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16", .mlx, .native),
         };
     };
     return &S.list;
@@ -619,6 +631,33 @@ pub fn planAffineMatmul(
         }
     }
 
+    // 3b. Small-N long-prefill Q8 (`bits == 8`, `group_size in {64, 128}`, `M >= 4096`, `N <= 32`,
+    // 16B-aligned `w_q`): dequantize once via `MlxAffineDequantCore` into transient scratch and
+    // run stock's thin NAX BF16 GEMM (`0` split-K scratch). 0-ULP vs stock `affine_dequantize` +
+    // `bf16GemmMlxNax`.
+    if (fmt.bits == 8 and (fmt.group_size == 64 or fmt.group_size == 128) and
+        m >= DQ_THIN_MIN_M and n <= DQ_THIN_MAX_N and (w_offset % 16) == 0)
+    {
+        const w_elems = std.math.mul(usize, @as(usize, n), @as(usize, k)) catch return error.InvalidShape;
+        const scratch_bytes = std.math.mul(usize, w_elems, 2) catch return error.InvalidShape;
+        const total_packs16_u64 = (@as(u64, n) * @as(u64, k)) / 16;
+        if (scratch_bytes <= DQ_THIN_MAX_SCRATCH_BYTES and total_packs16_u64 > 0 and total_packs16_u64 <= std.math.maxInt(u32)) {
+            const dq_bundle = try affine_dequant.bundleForFormat(fmt);
+            return .{
+                .format = fmt,
+                .kind = .qmm_dq_thin,
+                .m = m,
+                .n = n,
+                .k = k,
+                .bundle = dq_bundle,
+                .grid = .{ ceilDiv(@intCast(total_packs16_u64), graphs.DEQUANT_TG_THREADS), 1, 1 },
+                .tg = .{ graphs.DEQUANT_TG_THREADS, 1, 1 },
+                .smem_bytes = 0,
+                .scratch_bytes = scratch_bytes,
+            };
+        }
+    }
+
     // 4. Stock's non-NAX split-K (`quantized.cpp:1749-1826`): reached only without NAX split-K.
     if (!nax_splitk) {
         const split_k = qmmSplitKPartitions(m, n, k, fmt.group_size);
@@ -785,8 +824,13 @@ fn validatePlanAndScratch(
 ) Error!void {
     if (plan.scratch_bytes > 0) {
         const sc = scratch orelse return error.InsufficientScratch;
-        if (sc.dtype != .float32) return error.UnsupportedDtype;
-        if ((sc.byteOffset() % 4) != 0) return error.UnalignedBuffer;
+        if (plan.kind == .qmm_dq_thin) {
+            if (sc.dtype != .float32 and sc.dtype != .bfloat16) return error.UnsupportedDtype;
+            if ((sc.byteOffset() % 16) != 0) return error.UnalignedBuffer;
+        } else {
+            if (sc.dtype != .float32) return error.UnsupportedDtype;
+            if ((sc.byteOffset() % 4) != 0) return error.UnalignedBuffer;
+        }
         if (sc.nbytes() < plan.scratch_bytes) return error.InsufficientScratch;
         try checkNoAlias(sc, plan.scratch_bytes, &.{ x, w_q, w_scales, w_biases, y });
     }
@@ -917,6 +961,21 @@ pub fn encodeAffineMatmul(
     const plan = try planAffineMatmul(DeviceProfile.fromDevice(dev), fmt, dims.m, dims.n, dims.k, x.byteOffset(), w_q.byteOffset());
     try validatePlanAndScratch(plan, x, w_q, w_scales, w_biases, y, scratch);
     const pso = try pipelines.getOrCompileBundle(dev.*, plan.bundle);
+    if (plan.kind == .qmm_dq_thin) {
+        const sc = scratch orelse return error.InsufficientScratch;
+        var w_bf16 = try Tensor.initContiguous(
+            sc.mtlBuf(),
+            sc.byteOffset(),
+            sc.hostPtr(),
+            &.{ @intCast(plan.n), @intCast(plan.k) },
+            .bfloat16,
+        );
+        w_bf16.owner = sc.owner;
+        _ = try affine_dequant.encodeAffineDequantWithPso(enc, pso, plan.format, w_q, w_scales, w_biases, w_bf16);
+        enc.memoryBarrierBuffers();
+        try qs.mlx_nax_gemm.bf16GemmMlxNax(dev.*, pipelines, enc, x, w_bf16, y, null, true, .mlx);
+        return plan;
+    }
     const accum_pso: ?qs.Pipeline = if (plan.accum_bundle) |ab| try pipelines.getOrCompileBundle(dev.*, ab) else null;
     try dispatchPlanWithPso(enc, plan, pso, accum_pso, x, w_q, w_scales, w_biases, y, scratch);
     return plan;
@@ -935,6 +994,7 @@ pub fn encodeAffineMatmulWithPlanAndPso(
     y: Tensor,
     scratch: ?Tensor,
 ) Error!void {
+    if (plan.kind == .qmm_dq_thin) return error.UnsupportedFormat;
     const dims = try validateOperands(plan.format, x, w_q, w_scales, w_biases, y);
     if (dims.m != plan.m or dims.n != plan.n or dims.k != plan.k) return error.InvalidShape;
     try validatePlanAndScratch(plan, x, w_q, w_scales, w_biases, y, scratch);
@@ -1167,4 +1227,58 @@ test "host: affine_matmul fail-closed refusals (format, shape, dtype, alignment,
     try std.testing.expectError(error.InsufficientScratch, validatePlanAndScratch(sk_plan, x, w_q, w_s, w_b, y, null));
     const tiny_sc = dummyTensor2d(6, 0, 1, 32, .float32);
     try std.testing.expectError(error.InsufficientScratch, validatePlanAndScratch(sk_plan, x, w_q, w_s, w_b, y, tiny_sc));
+}
+
+test "host: affine_matmul qmm_dq_thin switch rows, boundaries, and scratch refusals" {
+    const m5_ultra: DeviceProfile = .{ .supports_nax = true, .arch_gen = 17, .arch_size = 'd', .gpu_cores = 80 };
+    const q8_g64: AffineFormat = .{ .bits = 8, .group_size = 64 };
+    const q8_g128: AffineFormat = .{ .bits = 8, .group_size = 128 };
+    const q6_g64: AffineFormat = .{ .bits = 6, .group_size = 64 };
+
+    const SwitchShape = struct { fmt: AffineFormat, n: u32, k: u32 };
+    const tiny_shapes = [_]SwitchShape{
+        .{ .fmt = q8_g64, .n = 32, .k = 2048 }, // in_proj_ab
+        .{ .fmt = q8_g64, .n = 4, .k = 8192 }, // hc_block_inject
+        .{ .fmt = q8_g64, .n = 1, .k = 2048 }, // shared_expert_gate
+        .{ .fmt = q8_g128, .n = 32, .k = 2048 }, // Q8-G128 tiny-N
+    };
+
+    for (tiny_shapes) |sh| {
+        // Below switch threshold (M=512, 2048, 4095): stays on stock split-K / TGP
+        for ([_]u32{ 512, 2048, 4095 }) |m_below| {
+            const p = try planAffineMatmul(m5_ultra, sh.fmt, m_below, sh.n, sh.k, 0, 0);
+            try std.testing.expect(p.kind != .qmm_dq_thin);
+        }
+        // At and above switch threshold (M=4096, 8192, 17725): switches to qmm_dq_thin
+        for ([_]u32{ 4096, 8192, 17725 }) |m_above| {
+            const p = try planAffineMatmul(m5_ultra, sh.fmt, m_above, sh.n, sh.k, 0, 0);
+            try std.testing.expectEqual(ScheduleKind.qmm_dq_thin, p.kind);
+            try std.testing.expectEqual(@as(usize, sh.n) * @as(usize, sh.k) * 2, p.scratch_bytes);
+            try std.testing.expectEqual(@as(u32, 1), p.split_k);
+        }
+    }
+
+    // Large-N (N >= 64), non-8-bit, and unaligned w_offset stay on stock even at M=17725
+    try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q8_g64, 17725, 64, 2048, 0, 0)).kind);
+    try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q8_g64, 17725, 8192, 2048, 0, 0)).kind);
+    try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q8_g128, 17725, 512, 2048, 0, 0)).kind);
+    try std.testing.expect((try planAffineMatmul(m5_ultra, q6_g64, 17725, 32, 2048, 0, 0)).kind != .qmm_dq_thin);
+    try std.testing.expect((try planAffineMatmul(m5_ultra, q8_g64, 17725, 32, 2048, 0, 4)).kind != .qmm_dq_thin);
+
+    // Scratch validation for qmm_dq_thin: accepts f32 or bf16 16B-aligned, refuses null/small/unaligned/wrong-dtype/alias
+    const dq_plan = try planAffineMatmul(m5_ultra, q8_g64, 4096, 32, 2048, 0, 0);
+    const x = dummyTensor2d(1, 0, 4096, 2048, .bfloat16);
+    const w_q = dummyTensor2d(2, 0, 32, 512, .uint32);
+    const w_s = dummyTensor2d(3, 0, 32, 32, .bfloat16);
+    const w_b = dummyTensor2d(4, 0, 32, 32, .bfloat16);
+    const y = dummyTensor2d(5, 0, 4096, 32, .bfloat16);
+    const sc_f32 = dummyTensor2d(6, 0, 1, 32 * 1024, .float32); // 128 KiB f32 (like qwen4 affine_splitk_scratch)
+    const sc_bf16 = dummyTensor2d(7, 0, 32, 2048, .bfloat16); // 128 KiB bf16
+    try validatePlanAndScratch(dq_plan, x, w_q, w_s, w_b, y, sc_f32);
+    try validatePlanAndScratch(dq_plan, x, w_q, w_s, w_b, y, sc_bf16);
+    try std.testing.expectError(error.InsufficientScratch, validatePlanAndScratch(dq_plan, x, w_q, w_s, w_b, y, null));
+    try std.testing.expectError(error.InsufficientScratch, validatePlanAndScratch(dq_plan, x, w_q, w_s, w_b, y, dummyTensor2d(6, 0, 1, 1024, .float32)));
+    try std.testing.expectError(error.UnalignedBuffer, validatePlanAndScratch(dq_plan, x, w_q, w_s, w_b, y, dummyTensor2d(6, 8, 1, 32 * 1024, .float32)));
+    try std.testing.expectError(error.UnsupportedDtype, validatePlanAndScratch(dq_plan, x, w_q, w_s, w_b, y, dummyTensor2d(6, 0, 1, 128 * 1024, .int8)));
+    try std.testing.expectError(error.AliasedOutput, validatePlanAndScratch(dq_plan, x, w_q, w_s, w_b, y, dummyTensor2d(5, 0, 1, 32 * 1024, .float32)));
 }

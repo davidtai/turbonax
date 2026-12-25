@@ -10,6 +10,7 @@ pub const graphs = @import("graphs.zig");
 pub const oq4e_graphs = @import("oq4e_graphs.zig");
 pub const moe_decode_graphs = @import("moe_decode_graphs.zig");
 pub const affine_matmul = @import("affine_matmul.zig");
+pub const affine_dequant = @import("affine_dequant.zig");
 pub const embed_gather = @import("embed_gather.zig");
 pub const dispatch = @import("dispatch.zig");
 pub const moe_dispatch = @import("moe_dispatch.zig");
@@ -85,14 +86,16 @@ const OQ4E_BUNDLES = [_]qs.KernelBundle{
 pub fn allServedBundles() []const qs.KernelBundle {
     const S = struct {
         const mm = affine_matmul.allServedBundles();
+        const dq = affine_dequant.allServedBundles();
         const emb = embed_gather.allServedBundles();
         const md = moe_decode.allServedBundles();
         const combined = blk: {
-            var arr: [mm.len + emb.len + md.len + OQ4E_BUNDLES.len]qs.KernelBundle = undefined;
+            var arr: [mm.len + dq.len + emb.len + md.len + OQ4E_BUNDLES.len]qs.KernelBundle = undefined;
             @memcpy(arr[0..mm.len], mm);
-            @memcpy(arr[mm.len .. mm.len + emb.len], emb);
-            @memcpy(arr[mm.len + emb.len .. mm.len + emb.len + md.len], md);
-            @memcpy(arr[mm.len + emb.len + md.len ..], &OQ4E_BUNDLES);
+            @memcpy(arr[mm.len .. mm.len + dq.len], dq);
+            @memcpy(arr[mm.len + dq.len .. mm.len + dq.len + emb.len], emb);
+            @memcpy(arr[mm.len + dq.len + emb.len .. mm.len + dq.len + emb.len + md.len], md);
+            @memcpy(arr[mm.len + dq.len + emb.len + md.len ..], &OQ4E_BUNDLES);
             break :blk arr;
         };
     };
@@ -104,6 +107,7 @@ test {
     std.testing.refAllDecls(graphs);
     std.testing.refAllDecls(moe_decode_graphs);
     std.testing.refAllDecls(affine_matmul);
+    std.testing.refAllDecls(affine_dequant);
     std.testing.refAllDecls(embed_gather);
     std.testing.refAllDecls(dispatch);
     std.testing.refAllDecls(moe_dispatch);

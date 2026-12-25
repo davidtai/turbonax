@@ -28,6 +28,7 @@ pub const QMV_NAX_WK: u32 = 8;
 pub const QMV_NAX_BN: u32 = 32;
 
 pub const EMBED_TG_THREADS: u32 = 128;
+pub const DEQUANT_TG_THREADS: u32 = 256;
 
 pub const AffineFormat = struct {
     bits: u32,
@@ -201,11 +202,15 @@ fn refStub(comptime tag: []const u8) tree.CpuRefFn {
     }.run;
 }
 
-// ── Host parameter struct (ABI-verified at comptime in embed_gather.zig) ──
+// ── Host parameter struct (ABI-verified at comptime in embed_gather.zig / affine_dequant.zig) ──
 pub const EmbedGatherParams = extern struct {
     m_dim: u32,
     vocab_dim: u32,
     k_dim: u32,
+};
+
+pub const AffineDequantParams = extern struct {
+    total_packs16: u32,
 };
 
 const TILE_ROW = [_]c.TileShape{
@@ -370,11 +375,109 @@ pub const graph_embed_q8_g128_bf16 = makeEmbedGatherGraph(8, 128);
 pub const graph_embed_q6_g64_bf16 = makeEmbedGatherGraph(6, 64);
 pub const graph_embed_q4_g32_bf16 = makeEmbedGatherGraph(4, 32);
 
+// ── Vectorized Flat 1D Affine Dequantization (`MlxAffineDequantCore`) ──
+
+const node_dequant_store_bf16: tree.KernelNode = tree.KernelNode.init(
+    "mlx_affine_dequant_store_bf16",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_ROW,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{woBuf("out", VT_BF16, .row)},
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 64,
+        .cpp_symbol = "MlxAffineDequantStoreBf16",
+        .cpp_header = "nax_bf16/nax_bf16_affine_dequant_core.qkh.hpp",
+    },
+    refStub("mlx_affine_dequant_store_bf16"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+fn makeAffineDequantGraph(comptime bits: u32, comptime gs: u32) tree.Graph {
+    const id = std.fmt.comptimePrint("nax_bf16_affine_dequant_q{d}_g{d}_bf16", .{ bits, gs });
+    const InHolder = struct {
+        const loader_id = std.fmt.comptimePrint("dequant_w_q{d}_g{d}_loader", .{ bits, gs });
+        const node = tree.KernelNode.init(
+            loader_id,
+            .{
+                .role = .source_loader,
+                .in_arity = 0,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_ROW,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    roBuf("w_q", VT_U32, .row),
+                    roBuf("w_scales", VT_BF16, .group),
+                    roBuf("w_biases", VT_BF16, .group),
+                },
+                .needs_context = ROW_COL_CONTEXT,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = @intCast(gs),
+                .cpp_symbol = loaderCppSymbol(bits, gs),
+                .cpp_header = "nax_bf16/nax_bf16_mlx_affine_loaders.qkh.hpp",
+            },
+            refStub(loader_id),
+            METAL_ONLY_BACKEND,
+            null,
+            null,
+        );
+    };
+    return .{ .single = .{ .map = tree.MapCore.initMinimalMetal(
+        id,
+        .{
+            .role = .core_map,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILE_ROW,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                scalarU32("total_packs16"),
+            },
+            .needs_context = c.ContextMask.empty,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = @intCast(gs),
+            .cpp_symbol = "MlxAffineDequantCore",
+            .cpp_header = "nax_bf16/nax_bf16_affine_dequant_core.qkh.hpp",
+        },
+        ROOT_OPERAND_CONSTRAINTS,
+        0,
+        refStub(id),
+        METAL_ONLY_BACKEND,
+        .{
+            .in = &InHolder.node,
+            .store = &node_dequant_store_bf16,
+        },
+        EMBED_MAP_SLOTS,
+    ) } };
+}
+
+pub const graph_dequant_q8_g64_bf16 = makeAffineDequantGraph(8, 64);
+pub const graph_dequant_q8_g128_bf16 = makeAffineDequantGraph(8, 128);
+
 const EMBED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_embed_q8_g64_bf16 },
     .{ .graph = graph_embed_q8_g128_bf16 },
     .{ .graph = graph_embed_q6_g64_bf16 },
     .{ .graph = graph_embed_q4_g32_bf16 },
+    .{ .graph = graph_dequant_q8_g64_bf16 },
+    .{ .graph = graph_dequant_q8_g128_bf16 },
 };
 
 pub const GRAPHS = EMBED_GRAPHS ++ blk: {
