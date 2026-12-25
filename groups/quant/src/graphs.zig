@@ -29,6 +29,10 @@ pub const QUANT_FAST_MIN_M: u32 = 512;
 pub const MOE_ROT_QUANT_RPS: u32 = 8;
 pub const MOE_ROT_QUANT_TG_ROWS: u32 = QUANT_NSG * MOE_ROT_QUANT_RPS; // 64
 pub const FLOOR_S: f32 = 1e-20;
+pub const CONVERT_NSG: u32 = 8;
+pub const CONVERT_TG_THREADS: u32 = CONVERT_NSG * 32; // 256
+pub const CONVERT_ROW_SMEM_BYTES: u32 = 32 + 4096 * 4; // 16,416 B (sg_max[8] + rot[4096])
+pub const CONVERT_MAX_K: u32 = 65_536;
 
 comptime {
     if (FWHT_BLOCK != 256) @compileError("turbonax_quant cores require FWHT_BLOCK == 256");
@@ -45,7 +49,7 @@ pub const GraphEntry = struct {
     unserved_math_mode: ?[]const u8 = null,
 };
 
-const ALL_DTYPES = [_]c.DType{ .float32, .float16, .bfloat16, .int8 };
+const ALL_DTYPES = [_]c.DType{ .float32, .float16, .bfloat16, .int8, .uint8, .uint32 };
 const ALL_QUANTS = [_]c.QuantFormat{ .bf16, .fp16 };
 
 const ALL_VT: c.ValueTypeSet = .{
@@ -84,6 +88,8 @@ const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_F16: c.ValueType = .{ .dtype = .float16 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_I8: c.ValueType = .{ .dtype = .int8 };
+const VT_U8: c.ValueType = .{ .dtype = .uint8 };
+const VT_U32: c.ValueType = .{ .dtype = .uint32 };
 
 const METAL_ONLY_BACKEND: c.BackendImpls = .{
     .metal = .{ .entry_symbol = "qs_fusion_metal", .source_file = "fusion_metal.qk.hpp" },
@@ -161,6 +167,14 @@ pub const QuantParams = params.HostParamsType(graph_quant_hint8_rot_bf16.single)
 pub const QuantRotGenericParams = params.HostParamsType(graph_quant_hint8_rot_generic_bf16.single);
 
 pub const QuantB256GenericParams = params.HostParamsType(graph_quant_b256_generic_bf16.single);
+
+pub const ConvertParams = extern struct {
+    n_rows: u32,
+    k_dim: u32,
+    g_dim: u32,
+    n_groups: u32,
+    has_bias: u32,
+};
 
 const TILES_QUANT = [_]c.TileShape{.{ .m = 1, .n = FWHT_BLOCK, .k = FWHT_BLOCK }};
 
@@ -393,6 +407,184 @@ pub const graph_quant_hint8_rot_generic_f16 = makeQuantGraphWithOperands("quant_
 pub const graph_quant_hint8_rot_generic_f32 = makeQuantGraphWithOperands("quant_hint8_rot_generic_f32", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_rot_f32, VT_F32, &.{ scalarU32("m_rows"), scalarU32("k_dim") });
 pub const graph_quant_b256_generic_bf16 = makeQuantGraphWithOperands("quant_b256_generic_bf16", "QuantB256GenericCore", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_quant_bm, VT_I8, &.{ scalarU32("m_rows"), scalarU32("k_dim"), scalarF32("floor_s") });
 
+// ── 24 Retrofit HINT8 Weight Converter Graphs (`Hint8ConvertBlockCore` & `Hint8ConvertRowCore`) ──
+
+fn makeConvertMapSlots() tree.MapSlotContracts {
+    return .{
+        .in = .{
+            .accepted_granularity = .row_segment,
+            .accepted_tiles = &TILES_QUANT,
+            .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_F32 }},
+            .accepted_width_ratio = RATIO_1_1,
+            .accepted_transforms = c.TransformSet.only_none,
+            .available_context = FULL_CONTEXT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .supports_load_before_prologue = false,
+        },
+        .store = .{
+            .accepted_granularity = .row_segment,
+            .accepted_tiles = &TILES_QUANT,
+            .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_I8 }},
+            .accepted_width_ratio = RATIO_1_1,
+            .accepted_transforms = c.TransformSet.only_none,
+            .available_context = FULL_CONTEXT,
+            .operand_constraints = ROOT_OPERAND_CONSTRAINTS,
+            .supports_load_before_prologue = false,
+        },
+    };
+}
+
+fn makeConvertLoaderNode(
+    comptime id: []const u8,
+    comptime cpp_symbol: []const u8,
+    comptime operands: []const c.OperandDecl,
+) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_QUANT,
+            .type_pairs = &.{.{ .in = VT_U32, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = operands,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = FWHT_BLOCK,
+            .cpp_symbol = cpp_symbol,
+            .cpp_header = "quant/hint8_convert_core.qkh.hpp",
+        },
+        refStub(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+fn makeConvertStoreNode(comptime id: []const u8, comptime cpp_symbol: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_QUANT,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_I8 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{ woBuf("q", VT_I8), woBuf("s", VT_F32) },
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = FWHT_BLOCK,
+            .cpp_symbol = cpp_symbol,
+            .cpp_header = "quant/hint8_convert_core.qkh.hpp",
+        },
+        refStub(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+const OPS_CONVERT_U8 = [_]c.OperandDecl{ roBuf("w", VT_U32), roBuf("sc", VT_U8) };
+const OPS_CONVERT_A8_BF16 = [_]c.OperandDecl{ roBuf("w", VT_U32), roBuf("sc", VT_BF16), roBuf("bi", VT_BF16) };
+const OPS_CONVERT_A8_F16 = [_]c.OperandDecl{ roBuf("w", VT_U32), roBuf("sc", VT_F16), roBuf("bi", VT_F16) };
+
+pub const node_conv_nvfp4_h64 = makeConvertLoaderNode("convert_nvfp4_h64_loader", "ConvertNvfp4H64Loader", &OPS_CONVERT_U8);
+pub const node_conv_nvfp4_h128 = makeConvertLoaderNode("convert_nvfp4_h128_loader", "ConvertNvfp4H128Loader", &OPS_CONVERT_U8);
+pub const node_conv_nvfp4_h256 = makeConvertLoaderNode("convert_nvfp4_h256_loader", "ConvertNvfp4H256Loader", &OPS_CONVERT_U8);
+pub const node_conv_mxfp8_h64 = makeConvertLoaderNode("convert_mxfp8_h64_loader", "ConvertMxfp8H64Loader", &OPS_CONVERT_U8);
+pub const node_conv_mxfp8_h128 = makeConvertLoaderNode("convert_mxfp8_h128_loader", "ConvertMxfp8H128Loader", &OPS_CONVERT_U8);
+pub const node_conv_mxfp8_h256 = makeConvertLoaderNode("convert_mxfp8_h256_loader", "ConvertMxfp8H256Loader", &OPS_CONVERT_U8);
+pub const node_conv_a8_bf16_h64 = makeConvertLoaderNode("convert_a8_bf16_h64_loader", "ConvertAffine8Bf16H64Loader", &OPS_CONVERT_A8_BF16);
+pub const node_conv_a8_bf16_h128 = makeConvertLoaderNode("convert_a8_bf16_h128_loader", "ConvertAffine8Bf16H128Loader", &OPS_CONVERT_A8_BF16);
+pub const node_conv_a8_bf16_h256 = makeConvertLoaderNode("convert_a8_bf16_h256_loader", "ConvertAffine8Bf16H256Loader", &OPS_CONVERT_A8_BF16);
+pub const node_conv_a8_f16_h64 = makeConvertLoaderNode("convert_a8_f16_h64_loader", "ConvertAffine8F16H64Loader", &OPS_CONVERT_A8_F16);
+pub const node_conv_a8_f16_h128 = makeConvertLoaderNode("convert_a8_f16_h128_loader", "ConvertAffine8F16H128Loader", &OPS_CONVERT_A8_F16);
+pub const node_conv_a8_f16_h256 = makeConvertLoaderNode("convert_a8_f16_h256_loader", "ConvertAffine8F16H256Loader", &OPS_CONVERT_A8_F16);
+
+pub const node_store_convert_block = makeConvertStoreNode("convert_block_store", "ConvertBlockStore");
+pub const node_store_convert_row = makeConvertStoreNode("convert_row_store", "ConvertRowStore");
+
+fn makeConvertGraph(
+    comptime id: []const u8,
+    comptime cpp_symbol: []const u8,
+    comptime smem_bytes: u32,
+    comptime in_node: *const tree.KernelNode,
+    comptime store_node: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_QUANT,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        scalarU32("n_rows"),
+                        scalarU32("k_dim"),
+                        scalarU32("g_dim"),
+                        scalarU32("n_groups"),
+                        scalarU32("has_bias"),
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = FWHT_BLOCK,
+                    .cpp_symbol = cpp_symbol,
+                    .cpp_header = "quant/hint8_convert_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                smem_bytes,
+                refStub(id),
+                METAL_ONLY_BACKEND,
+                .{ .in = in_node, .store = store_node },
+                makeConvertMapSlots(),
+            ),
+        },
+    };
+}
+
+pub const graph_quant_convert_nvfp4_block_h64 = makeConvertGraph("quant_convert_nvfp4_block_h64", "Hint8ConvertBlockCore", 0, &node_conv_nvfp4_h64, &node_store_convert_block);
+pub const graph_quant_convert_nvfp4_block_h128 = makeConvertGraph("quant_convert_nvfp4_block_h128", "Hint8ConvertBlockCore", 0, &node_conv_nvfp4_h128, &node_store_convert_block);
+pub const graph_quant_convert_nvfp4_block_h256 = makeConvertGraph("quant_convert_nvfp4_block_h256", "Hint8ConvertBlockCore", 0, &node_conv_nvfp4_h256, &node_store_convert_block);
+pub const graph_quant_convert_nvfp4_row_h64 = makeConvertGraph("quant_convert_nvfp4_row_h64", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_nvfp4_h64, &node_store_convert_row);
+pub const graph_quant_convert_nvfp4_row_h128 = makeConvertGraph("quant_convert_nvfp4_row_h128", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_nvfp4_h128, &node_store_convert_row);
+pub const graph_quant_convert_nvfp4_row_h256 = makeConvertGraph("quant_convert_nvfp4_row_h256", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_nvfp4_h256, &node_store_convert_row);
+
+pub const graph_quant_convert_mxfp8_block_h64 = makeConvertGraph("quant_convert_mxfp8_block_h64", "Hint8ConvertBlockCore", 0, &node_conv_mxfp8_h64, &node_store_convert_block);
+pub const graph_quant_convert_mxfp8_block_h128 = makeConvertGraph("quant_convert_mxfp8_block_h128", "Hint8ConvertBlockCore", 0, &node_conv_mxfp8_h128, &node_store_convert_block);
+pub const graph_quant_convert_mxfp8_block_h256 = makeConvertGraph("quant_convert_mxfp8_block_h256", "Hint8ConvertBlockCore", 0, &node_conv_mxfp8_h256, &node_store_convert_block);
+pub const graph_quant_convert_mxfp8_row_h64 = makeConvertGraph("quant_convert_mxfp8_row_h64", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_mxfp8_h64, &node_store_convert_row);
+pub const graph_quant_convert_mxfp8_row_h128 = makeConvertGraph("quant_convert_mxfp8_row_h128", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_mxfp8_h128, &node_store_convert_row);
+pub const graph_quant_convert_mxfp8_row_h256 = makeConvertGraph("quant_convert_mxfp8_row_h256", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_mxfp8_h256, &node_store_convert_row);
+
+pub const graph_quant_convert_affine8_bf16_block_h64 = makeConvertGraph("quant_convert_affine8_bf16_block_h64", "Hint8ConvertBlockCore", 0, &node_conv_a8_bf16_h64, &node_store_convert_block);
+pub const graph_quant_convert_affine8_bf16_block_h128 = makeConvertGraph("quant_convert_affine8_bf16_block_h128", "Hint8ConvertBlockCore", 0, &node_conv_a8_bf16_h128, &node_store_convert_block);
+pub const graph_quant_convert_affine8_bf16_block_h256 = makeConvertGraph("quant_convert_affine8_bf16_block_h256", "Hint8ConvertBlockCore", 0, &node_conv_a8_bf16_h256, &node_store_convert_block);
+pub const graph_quant_convert_affine8_bf16_row_h64 = makeConvertGraph("quant_convert_affine8_bf16_row_h64", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_a8_bf16_h64, &node_store_convert_row);
+pub const graph_quant_convert_affine8_bf16_row_h128 = makeConvertGraph("quant_convert_affine8_bf16_row_h128", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_a8_bf16_h128, &node_store_convert_row);
+pub const graph_quant_convert_affine8_bf16_row_h256 = makeConvertGraph("quant_convert_affine8_bf16_row_h256", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_a8_bf16_h256, &node_store_convert_row);
+
+pub const graph_quant_convert_affine8_f16_block_h64 = makeConvertGraph("quant_convert_affine8_f16_block_h64", "Hint8ConvertBlockCore", 0, &node_conv_a8_f16_h64, &node_store_convert_block);
+pub const graph_quant_convert_affine8_f16_block_h128 = makeConvertGraph("quant_convert_affine8_f16_block_h128", "Hint8ConvertBlockCore", 0, &node_conv_a8_f16_h128, &node_store_convert_block);
+pub const graph_quant_convert_affine8_f16_block_h256 = makeConvertGraph("quant_convert_affine8_f16_block_h256", "Hint8ConvertBlockCore", 0, &node_conv_a8_f16_h256, &node_store_convert_block);
+pub const graph_quant_convert_affine8_f16_row_h64 = makeConvertGraph("quant_convert_affine8_f16_row_h64", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_a8_f16_h64, &node_store_convert_row);
+pub const graph_quant_convert_affine8_f16_row_h128 = makeConvertGraph("quant_convert_affine8_f16_row_h128", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_a8_f16_h128, &node_store_convert_row);
+pub const graph_quant_convert_affine8_f16_row_h256 = makeConvertGraph("quant_convert_affine8_f16_row_h256", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_a8_f16_h256, &node_store_convert_row);
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_quant_hint8_rot_bf16 },
     .{ .graph = graph_quant_hint8_rot_f16 },
@@ -406,9 +598,33 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_quant_hint8_rot_generic_f16 },
     .{ .graph = graph_quant_hint8_rot_generic_f32 },
     .{ .graph = graph_quant_b256_generic_bf16, .unserved_math_mode = "fast" },
+    .{ .graph = graph_quant_convert_nvfp4_block_h64 },
+    .{ .graph = graph_quant_convert_nvfp4_block_h128 },
+    .{ .graph = graph_quant_convert_nvfp4_block_h256 },
+    .{ .graph = graph_quant_convert_nvfp4_row_h64 },
+    .{ .graph = graph_quant_convert_nvfp4_row_h128 },
+    .{ .graph = graph_quant_convert_nvfp4_row_h256 },
+    .{ .graph = graph_quant_convert_mxfp8_block_h64 },
+    .{ .graph = graph_quant_convert_mxfp8_block_h128 },
+    .{ .graph = graph_quant_convert_mxfp8_block_h256 },
+    .{ .graph = graph_quant_convert_mxfp8_row_h64 },
+    .{ .graph = graph_quant_convert_mxfp8_row_h128 },
+    .{ .graph = graph_quant_convert_mxfp8_row_h256 },
+    .{ .graph = graph_quant_convert_affine8_bf16_block_h64 },
+    .{ .graph = graph_quant_convert_affine8_bf16_block_h128 },
+    .{ .graph = graph_quant_convert_affine8_bf16_block_h256 },
+    .{ .graph = graph_quant_convert_affine8_bf16_row_h64 },
+    .{ .graph = graph_quant_convert_affine8_bf16_row_h128 },
+    .{ .graph = graph_quant_convert_affine8_bf16_row_h256 },
+    .{ .graph = graph_quant_convert_affine8_f16_block_h64 },
+    .{ .graph = graph_quant_convert_affine8_f16_block_h128 },
+    .{ .graph = graph_quant_convert_affine8_f16_block_h256 },
+    .{ .graph = graph_quant_convert_affine8_f16_row_h64 },
+    .{ .graph = graph_quant_convert_affine8_f16_row_h128 },
+    .{ .graph = graph_quant_convert_affine8_f16_row_h256 },
 };
 
-test "quant/graphs: all 12 graphs validate comptime ABI layout" {
+test "quant/graphs: all 36 graphs validate comptime ABI layout" {
     @setEvalBranchQuota(200_000);
     inline for (GRAPHS) |entry| {
         const root = entry.graph.single;
@@ -419,6 +635,8 @@ test "quant/graphs: all 12 graphs validate comptime ABI layout" {
             @sizeOf(QuantRotGenericParams)
         else if (std.mem.eql(u8, rid, "quant_b256_generic_bf16"))
             @sizeOf(QuantB256GenericParams)
+        else if (std.mem.startsWith(u8, rid, "quant_convert_"))
+            @sizeOf(ConvertParams)
         else
             @sizeOf(QuantParams);
         try std.testing.expectEqual(expected_sz, abi.params_size);

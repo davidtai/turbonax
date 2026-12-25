@@ -1,0 +1,1193 @@
+// SPDX-License-Identifier: Apache-2.0
+//! GPU 0-ULP Parity, Mutant, and Paired A/B/B/A Speed Gate for `turbonax_quant` Retrofit HINT8
+//! Weight Converters (`encodeConvertBank` & `encodeConvertLinear`).
+//!
+//! Verifies:
+//!   1. All 3 bank sources (`nvfp4`, `mxfp8`, `affine8` bf16/f16 with & without bias) across
+//!      `H in {64, 128, 256}` and all `K` regimes (`K == H`, `K <= 512`, `K == 1024`, `K == 2048`,
+//!      `K == 4096`, `K == 8192`, non-power-of-2 `K = 384/768/1152/1536`, partial tail TGs) —
+//!      0-ULP bit-exact against BOTH `src/pack/retrofit.zig` + `w8a8_block_f64.quantize` AND
+//!      verbatim v1 `src/w8a8/hint8_convert_bank.metal`.
+//!   2. Both linear sources (`mxfp8`, `affine8` bf16/f16 with & without bias) across `.block`
+//!      (`I8-H<H>-B<H>F`) and `.row` (`I8-H<H>-RF`) and all `K` regimes — 0-ULP bit-exact against
+//!      BOTH `src/pack/retrofit.zig` + `w8a8_block_f64.quantize` AND verbatim v1
+//!      `src/w8a8/hint8_convert_linear.metal`, plus zero-row `FLOOR_S=1e-20f`.
+//!   3. Compiled core-math GPU mutants killed (6/6) via `harness.runGpuMutantSuite` (with
+//!      dual-sentinel unmutated positive controls and strict non-sentinel kill counts).
+//!   4. Paired `A/B/B/A` speed gate vs verbatim v1 `hint8_convert_{bank,linear}.metal` via
+//!      `harness.SpeedGateTracker` (for M5 Ultra execution).
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const quant = @import("turbonax_quant");
+const fusion_gen = @import("turbonax_fusion_generated");
+const harness = @import("gpu_gate_harness.zig");
+const f64_ref = @import("pack_root").w8a8_block_f64;
+const retrofit = @import("pack_root").retrofit;
+const v1_convert_bank_src = @embedFile("v1_convert_bank_metal");
+const v1_convert_linear_src = @embedFile("v1_convert_linear_metal");
+
+const E2M1_HEADER =
+    "constant constexpr float k_h8m_e2m1[16] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };\n";
+
+fn f32ToBf16U16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    if ((bits & 0x7f800000) == 0x7f800000) return @intCast(bits >> 16);
+    const lsb: u32 = (bits >> 16) & 1;
+    return @truncate((bits +% (0x7fff + lsb)) >> 16);
+}
+
+fn bf16U16ToF32(v: u16) f32 {
+    return @bitCast(@as(u32, v) << 16);
+}
+
+fn f32ToF16U16(x: f32) u16 {
+    const h: f16 = @floatCast(x);
+    return @bitCast(h);
+}
+
+fn f16U16ToF32(v: u16) f32 {
+    const h: f16 = @bitCast(v);
+    return @floatCast(h);
+}
+
+fn randNonNanE4M3(rnd: std.Random) u8 {
+    var b = rnd.int(u8);
+    if ((b & 0x7f) == 0x7f) b ^= 1;
+    return b;
+}
+
+const V1Compiled = struct {
+    gen: qs.custom_kernel.GeneratedKernel,
+    pso: qs.Pipeline,
+
+    fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
+        self.gen.deinit(allocator);
+    }
+};
+
+fn compileV1ConvertBank(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    src: quant.ConvertBankSource,
+    k_dim: u32,
+    h_dim: u32,
+    row_nsg: u32,
+    g_dim: u32,
+    sc_dt: qs.DType,
+    has_bias: bool,
+    ins: []const qs.Tensor,
+    outs: []const qs.Tensor,
+) !V1Compiled {
+    const mode_def = switch (src) {
+        .nvfp4 => "#define KERNEL_MODE 1\n",
+        .mxfp8 => "#define KERNEL_MODE 2\n",
+        .affine8 => "#define KERNEL_MODE 4\n",
+    };
+    const full_src = try std.fmt.allocPrint(allocator, "{s}{s}", .{ mode_def, v1_convert_bank_src });
+    defer allocator.free(full_src);
+
+    const in_nv = [_][]const u8{ "W", "SC", "GS", "SIGNS" };
+    const in_mx = [_][]const u8{ "W", "SC" };
+    const in_a8 = [_][]const u8{ "W", "SC", "BI" };
+    const out_names = [_][]const u8{ "Q", "S" };
+    const in_names: []const []const u8 = switch (src) {
+        .nvfp4 => &in_nv,
+        .mxfp8 => &in_mx,
+        .affine8 => &in_a8,
+    };
+
+    const invb_bits: i32 = @bitCast(f64_ref.invSqrt(h_dim));
+    var targs_buf: [9]qs.custom_kernel.TemplateBinding = undefined;
+    var n_targs: usize = 0;
+    targs_buf[n_targs] = .{ .name = "K", .value = .{ .int = @intCast(k_dim) } };
+    n_targs += 1;
+    targs_buf[n_targs] = .{ .name = "H", .value = .{ .int = @intCast(h_dim) } };
+    n_targs += 1;
+    targs_buf[n_targs] = .{ .name = "B", .value = .{ .int = @intCast(h_dim) } };
+    n_targs += 1;
+    targs_buf[n_targs] = .{ .name = "ROW_NSG", .value = .{ .int = @intCast(row_nsg) } };
+    n_targs += 1;
+    targs_buf[n_targs] = .{ .name = "INVB", .value = .{ .int = invb_bits } };
+    n_targs += 1;
+    switch (src) {
+        .nvfp4 => {
+            targs_buf[n_targs] = .{ .name = "HAS_GS", .value = .{ .int = 0 } };
+            n_targs += 1;
+        },
+        .mxfp8 => {},
+        .affine8 => {
+            targs_buf[n_targs] = .{ .name = "T", .value = .{ .dtype = sc_dt } };
+            n_targs += 1;
+            targs_buf[n_targs] = .{ .name = "G", .value = .{ .int = @intCast(g_dim) } };
+            n_targs += 1;
+            targs_buf[n_targs] = .{ .name = "HAS_BIAS", .value = .{ .int = @intFromBool(has_bias) } };
+            n_targs += 1;
+        },
+    }
+
+    const desc: qs.custom_kernel.KernelDesc = .{
+        .name = switch (src) {
+            .nvfp4 => "tnx_h8_nvfp4_to_rf",
+            .mxfp8 => "tnx_h8_mxfp8_to_rf",
+            .affine8 => "tnx_h8_affine8_to_rf",
+        },
+        .input_names = in_names,
+        .output_names = &out_names,
+        .source = full_src,
+        .header = if (src == .nvfp4) E2M1_HEADER else "",
+        .atomic_outputs = false,
+        .math_mode = .mlx_safe,
+    };
+    var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, targs_buf[0..n_targs]);
+    errdefer gen.deinit(allocator);
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = gen.fn_name_z,
+        .msl_source = gen.source,
+        .math_mode = .mlx_safe,
+    });
+    return .{ .gen = gen, .pso = pso };
+}
+
+fn compileV1ConvertLinear(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    is_mxfp8: bool,
+    row_flag: u32,
+    rot_smem: bool,
+    n_rows: u32,
+    k_dim: u32,
+    g_dim: u32,
+    h_dim: u32,
+    sc_dt: qs.DType,
+    has_bias: bool,
+    ins: []const qs.Tensor,
+    outs: []const qs.Tensor,
+) !V1Compiled {
+    const hdr = try std.fmt.allocPrint(
+        allocator,
+        "#define IS_MXFP8_MODE {d}\n#define IS_ROW_MODE {d}\n#define USE_ROT_SMEM {d}\n",
+        .{ @intFromBool(is_mxfp8), row_flag, @intFromBool(rot_smem) },
+    );
+    defer allocator.free(hdr);
+
+    const in_names = [_][]const u8{ "W", "S", "BI" };
+    const out_names = [_][]const u8{ "Q", "WS" };
+    const invb_bits: i32 = @bitCast(f64_ref.invSqrt(h_dim));
+    const targs = [_]qs.custom_kernel.TemplateBinding{
+        .{ .name = "T", .value = .{ .dtype = if (is_mxfp8) .uint8 else sc_dt } },
+        .{ .name = "N", .value = .{ .int = @intCast(n_rows) } },
+        .{ .name = "K", .value = .{ .int = @intCast(k_dim) } },
+        .{ .name = "G", .value = .{ .int = @intCast(g_dim) } },
+        .{ .name = "H", .value = .{ .int = @intCast(h_dim) } },
+        .{ .name = "B", .value = .{ .int = @intCast(h_dim) } },
+        .{ .name = "HAS_BIAS", .value = .{ .int = @intFromBool(has_bias) } },
+        .{ .name = "INVB", .value = .{ .int = invb_bits } },
+    };
+    const desc: qs.custom_kernel.KernelDesc = .{
+        .name = "tnx_linear8_to_hint8_v1ref",
+        .input_names = &in_names,
+        .output_names = &out_names,
+        .source = v1_convert_linear_src,
+        .header = hdr,
+        .atomic_outputs = false,
+        .math_mode = .mlx_safe,
+    };
+    var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
+    errdefer gen.deinit(allocator);
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = gen.fn_name_z,
+        .msl_source = gen.source,
+        .math_mode = .mlx_safe,
+    });
+    return .{ .gen = gen, .pso = pso };
+}
+
+fn verifyBankCase(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    arena: *qs.Arena,
+    rnd: std.Random,
+    src: quant.ConvertBankSource,
+    e: u32,
+    n: u32,
+    k: u32,
+    h: u32,
+    g_dim: u32,
+    sc_dt: qs.DType,
+    has_bias: bool,
+) !void {
+    try arena.reset();
+    const total_rows: usize = @as(usize, e) * @as(usize, n);
+    const w_cols: u32 = if (src == .nvfp4) k / 8 else k / 4;
+    const sc_cols: u32 = k / g_dim;
+
+    const w_t = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(w_cols) }, .uint32);
+    const sc_t = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(sc_cols) }, sc_dt);
+    const bi_t: ?qs.Tensor = if (has_bias) try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(sc_cols) }, sc_dt) else null;
+
+    const q_v1 = try harness.allocGuardedTensor(arena, &.{ @intCast(e), @intCast(n), @intCast(k) }, .int8, false);
+    const s_v1 = try harness.allocGuardedTensor(arena, &.{ @intCast(e), @intCast(n) }, .float32, false);
+    const q_v2 = try harness.allocGuardedTensor(arena, &.{ @intCast(e), @intCast(n), @intCast(k) }, .int8, true);
+    const s_v2 = try harness.allocGuardedTensor(arena, &.{ @intCast(e), @intCast(n) }, .float32, true);
+
+    const w_sl = w_t.hostSlice(u32).?;
+    switch (src) {
+        .nvfp4 => {
+            for (w_sl) |*x| x.* = rnd.int(u32);
+            const sc_sl = sc_t.hostSlice(u8).?;
+            for (sc_sl) |*x| x.* = randNonNanE4M3(rnd);
+        },
+        .mxfp8 => {
+            for (w_sl) |*x| {
+                const b0 = randNonNanE4M3(rnd);
+                const b1 = randNonNanE4M3(rnd);
+                const b2 = randNonNanE4M3(rnd);
+                const b3 = randNonNanE4M3(rnd);
+                x.* = @as(u32, b0) | (@as(u32, b1) << 8) | (@as(u32, b2) << 16) | (@as(u32, b3) << 24);
+            }
+            const sc_sl = sc_t.hostSlice(u8).?;
+            for (sc_sl) |*x| {
+                const pick = rnd.uintLessThan(u32, 32);
+                x.* = if (pick == 0) 0 else @intCast(120 + (pick % 14));
+            }
+        },
+        .affine8 => {
+            for (w_sl) |*x| x.* = rnd.int(u32);
+            const sc_sl = sc_t.hostSlice(u16).?;
+            for (sc_sl) |*x| {
+                const fv = (rnd.float(f32) - 0.5) * 0.25;
+                x.* = if (sc_dt == .bfloat16) f32ToBf16U16(fv) else f32ToF16U16(fv);
+            }
+            if (bi_t) |bt| {
+                const bi_sl = bt.hostSlice(u16).?;
+                for (bi_sl) |*x| {
+                    const fv = (rnd.float(f32) - 0.5) * 4.0;
+                    x.* = if (sc_dt == .bfloat16) f32ToBf16U16(fv) else f32ToF16U16(fv);
+                }
+            }
+        },
+    }
+
+    // 1. Run v2 KGDAG kernel
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try quant.encodeConvertBank(ctx.dev, &ctx.pipelines, &enc, .{
+            .source = src,
+            .w = w_t,
+            .sc = sc_t,
+            .bi = bi_t,
+            .q = q_v2.view,
+            .s = s_v2.view,
+            .h = h,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // 2. CPU golden oracle (`src/pack/retrofit.zig` + `w8a8_block_f64.quantize`)
+    const deq_f32 = try allocator.alloc(f32, total_rows * k);
+    defer allocator.free(deq_f32);
+    const sc_f32_tmp = try allocator.alloc(f32, sc_cols);
+    defer allocator.free(sc_f32_tmp);
+    const bi_f32_tmp = try allocator.alloc(f32, sc_cols);
+    defer allocator.free(bi_f32_tmp);
+
+    for (0..total_rows) |r| {
+        const w_row = w_sl[r * w_cols ..][0..w_cols];
+        const out_row = deq_f32[r * k ..][0..k];
+        switch (src) {
+            .nvfp4 => {
+                const sc_sl = sc_t.hostSlice(u8).?;
+                try retrofit.nvfp4Row(w_row, sc_sl[r * sc_cols ..][0..sc_cols], out_row);
+            },
+            .mxfp8 => {
+                const sc_sl = sc_t.hostSlice(u8).?;
+                try retrofit.mxfp8Row(w_row, sc_sl[r * sc_cols ..][0..sc_cols], out_row);
+            },
+            .affine8 => {
+                const sc_sl = sc_t.hostSlice(u16).?;
+                for (0..sc_cols) |gi| {
+                    const raw = sc_sl[r * sc_cols + gi];
+                    sc_f32_tmp[gi] = if (sc_dt == .bfloat16) bf16U16ToF32(raw) else f16U16ToF32(raw);
+                }
+                if (bi_t) |bt| {
+                    const bi_sl = bt.hostSlice(u16).?;
+                    for (0..sc_cols) |gi| {
+                        const raw = bi_sl[r * sc_cols + gi];
+                        bi_f32_tmp[gi] = if (sc_dt == .bfloat16) bf16U16ToF32(raw) else f16U16ToF32(raw);
+                    }
+                    try retrofit.affine8Row(w_row, sc_f32_tmp, bi_f32_tmp, g_dim, out_row);
+                } else {
+                    try retrofit.affine8Row(w_row, sc_f32_tmp, null, g_dim, out_row);
+                }
+            },
+        }
+    }
+
+    var ref_q = try retrofit.reference(allocator, deq_f32, total_rows, k, h);
+    defer ref_q.deinit(allocator);
+
+    const got_q = q_v2.view.hostSlice(i8).?;
+    const got_s = s_v2.view.hostSlice(u32).?;
+    for (0..total_rows * k) |i| {
+        if (got_q[i] != @as(i8, @intCast(ref_q.q[i]))) {
+            std.debug.print("[CONVERT-BANK] Q mismatch vs oracle src={s} H={d} K={d} idx={d} got={d} want={d}\n", .{ @tagName(src), h, k, i, got_q[i], ref_q.q[i] });
+            return error.ParityMismatch;
+        }
+    }
+    for (0..total_rows) |r| {
+        const want_bits: u32 = @bitCast(ref_q.s[r]);
+        if (got_s[r] != want_bits) {
+            std.debug.print("[CONVERT-BANK] S mismatch vs oracle src={s} H={d} K={d} row={d} got=0x{x:0>8} want=0x{x:0>8}\n", .{ @tagName(src), h, k, r, got_s[r], want_bits });
+            return error.ParityMismatch;
+        }
+    }
+
+    // 3. Verbatim v1 `hint8_convert_bank.metal` 0-ULP comparison + guard tail check on both arms
+    const nseg_rr = k / 32;
+    const row_nsg: u32 = if (nseg_rr > 36 and k <= 4096) @max(@as(u32, 1), @min(@as(u32, 8), 32768 / (k * 4))) else 8;
+    const n_tgs: u32 = (@as(u32, @intCast(total_rows)) + row_nsg - 1) / row_nsg;
+    const tg_threads: u32 = row_nsg * 32;
+
+    var ins_buf: [4]qs.Tensor = undefined;
+    var n_ins: usize = 0;
+    ins_buf[0] = w_t;
+    ins_buf[1] = sc_t;
+    switch (src) {
+        .nvfp4 => {
+            const gs_t = try arena.allocTensor(&.{16}, .float32);
+            @memset(gs_t.hostSlice(f32).?, 1.0);
+            const sgn_t = try arena.allocTensor(&.{@intCast(k)}, .float32);
+            for (sgn_t.hostSlice(f32).?, 0..) |*sv, ki| sv.* = f64_ref.sign(ki);
+            ins_buf[2] = gs_t;
+            ins_buf[3] = sgn_t;
+            n_ins = 4;
+        },
+        .mxfp8 => n_ins = 2,
+        .affine8 => {
+            ins_buf[2] = bi_t orelse sc_t;
+            n_ins = 3;
+        },
+    }
+    const outs_v1 = [_]qs.Tensor{ q_v1.view, s_v1.view };
+    var v1 = try compileV1ConvertBank(allocator, ctx, src, k, h, row_nsg, g_dim, sc_dt, has_bias, ins_buf[0..n_ins], &outs_v1);
+    defer v1.deinit(allocator);
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins_buf[0..n_ins], &outs_v1, .{ n_tgs * tg_threads, 1, 1 }, .{ tg_threads, 1, 1 }, null);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(q_v1, q_v2, "bank.q"));
+    try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(s_v1, s_v2, "bank.s"));
+}
+
+fn verifyLinearCase(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    arena: *qs.Arena,
+    rnd: std.Random,
+    src: quant.ConvertLinearSource,
+    layout: quant.ConvertLayout,
+    n: u32,
+    k: u32,
+    g_dim: u32,
+    sc_dt: qs.DType,
+    has_bias: bool,
+    force_zero_row0: bool,
+) !void {
+    try arena.reset();
+    const fmt = quant.linearFormat(k, layout) orelse return error.InvalidShape;
+    const h = fmt.h;
+    const w_cols: u32 = k / 4;
+    const sc_cols: u32 = k / g_dim;
+
+    const w_t = try arena.allocTensor(&.{ @intCast(n), @intCast(w_cols) }, .uint32);
+    const sc_t = try arena.allocTensor(&.{ @intCast(n), @intCast(sc_cols) }, sc_dt);
+    const bi_t: ?qs.Tensor = if (has_bias) try arena.allocTensor(&.{ @intCast(n), @intCast(sc_cols) }, sc_dt) else null;
+
+    const q_v1 = try harness.allocGuardedTensor(arena, &.{ @intCast(n), @intCast(k) }, .int8, false);
+    const s_v1 = if (fmt.scale == .row)
+        try harness.allocGuardedTensor(arena, &.{@intCast(n)}, .float32, false)
+    else
+        try harness.allocGuardedTensor(arena, &.{ @intCast(k / h), @intCast(n) }, .float32, false);
+    const q_v2 = try harness.allocGuardedTensor(arena, &.{ @intCast(n), @intCast(k) }, .int8, true);
+    const s_v2 = if (fmt.scale == .row)
+        try harness.allocGuardedTensor(arena, &.{@intCast(n)}, .float32, true)
+    else
+        try harness.allocGuardedTensor(arena, &.{ @intCast(k / h), @intCast(n) }, .float32, true);
+
+    const w_sl = w_t.hostSlice(u32).?;
+    switch (src) {
+        .mxfp8 => {
+            for (w_sl) |*x| {
+                const b0 = randNonNanE4M3(rnd);
+                const b1 = randNonNanE4M3(rnd);
+                const b2 = randNonNanE4M3(rnd);
+                const b3 = randNonNanE4M3(rnd);
+                x.* = @as(u32, b0) | (@as(u32, b1) << 8) | (@as(u32, b2) << 16) | (@as(u32, b3) << 24);
+            }
+            const sc_sl = sc_t.hostSlice(u8).?;
+            for (sc_sl) |*x| {
+                const pick = rnd.uintLessThan(u32, 32);
+                x.* = if (pick == 0) 0 else @intCast(120 + (pick % 14));
+            }
+            if (force_zero_row0) {
+                @memset(w_sl[0..w_cols], 0);
+            }
+        },
+        .affine8 => {
+            for (w_sl) |*x| x.* = rnd.int(u32);
+            const sc_sl = sc_t.hostSlice(u16).?;
+            for (sc_sl) |*x| {
+                const fv = (rnd.float(f32) - 0.5) * 0.25;
+                x.* = if (sc_dt == .bfloat16) f32ToBf16U16(fv) else f32ToF16U16(fv);
+            }
+            if (bi_t) |bt| {
+                const bi_sl = bt.hostSlice(u16).?;
+                for (bi_sl) |*x| {
+                    const fv = (rnd.float(f32) - 0.5) * 4.0;
+                    x.* = if (sc_dt == .bfloat16) f32ToBf16U16(fv) else f32ToF16U16(fv);
+                }
+            }
+            if (force_zero_row0) {
+                @memset(w_sl[0..w_cols], 0);
+                @memset(sc_sl[0..sc_cols], 0);
+                if (bi_t) |bt| {
+                    @memset(bt.hostSlice(u16).?[0..sc_cols], 0);
+                }
+            }
+        },
+    }
+
+    // 1. Run v2 KGDAG kernel
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try quant.encodeConvertLinear(ctx.dev, &ctx.pipelines, &enc, .{
+            .source = src,
+            .layout = layout,
+            .w = w_t,
+            .sc = sc_t,
+            .bi = bi_t,
+            .q = q_v2.view,
+            .s = s_v2.view,
+            .group_size = g_dim,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // 2. CPU golden oracle (`src/pack/retrofit.zig` + `w8a8_block_f64.quantize`)
+    const deq_f32 = try allocator.alloc(f32, @as(usize, n) * k);
+    defer allocator.free(deq_f32);
+    const sc_f32_tmp = try allocator.alloc(f32, sc_cols);
+    defer allocator.free(sc_f32_tmp);
+    const bi_f32_tmp = try allocator.alloc(f32, sc_cols);
+    defer allocator.free(bi_f32_tmp);
+
+    for (0..n) |r| {
+        const w_row = w_sl[r * w_cols ..][0..w_cols];
+        const out_row = deq_f32[r * k ..][0..k];
+        switch (src) {
+            .mxfp8 => {
+                const sc_sl = sc_t.hostSlice(u8).?;
+                try retrofit.mxfp8Row(w_row, sc_sl[r * sc_cols ..][0..sc_cols], out_row);
+            },
+            .affine8 => {
+                const sc_sl = sc_t.hostSlice(u16).?;
+                for (0..sc_cols) |gi| {
+                    const raw = sc_sl[r * sc_cols + gi];
+                    sc_f32_tmp[gi] = if (sc_dt == .bfloat16) bf16U16ToF32(raw) else f16U16ToF32(raw);
+                }
+                if (bi_t) |bt| {
+                    const bi_sl = bt.hostSlice(u16).?;
+                    for (0..sc_cols) |gi| {
+                        const raw = bi_sl[r * sc_cols + gi];
+                        bi_f32_tmp[gi] = if (sc_dt == .bfloat16) bf16U16ToF32(raw) else f16U16ToF32(raw);
+                    }
+                    try retrofit.affine8Row(w_row, sc_f32_tmp, bi_f32_tmp, g_dim, out_row);
+                } else {
+                    try retrofit.affine8Row(w_row, sc_f32_tmp, null, g_dim, out_row);
+                }
+            },
+        }
+    }
+
+    const bf64_fmt: f64_ref.Format = if (fmt.scale == .row)
+        .{ .h = h, .scale = .row }
+    else
+        .{ .h = h, .scale = .block, .b = h };
+    var ref_q = try f64_ref.quantize(allocator, bf64_fmt, .w, deq_f32, n, k, true);
+    defer ref_q.deinit(allocator);
+
+    const got_q = q_v2.view.hostSlice(i8).?;
+    const got_s = s_v2.view.hostSlice(u32).?;
+    for (0..@as(usize, n) * k) |i| {
+        if (got_q[i] != @as(i8, @intCast(ref_q.q[i]))) {
+            std.debug.print("[CONVERT-LIN] Q mismatch vs oracle src={s} lay={s} H={d} K={d} idx={d} got={d} want={d}\n", .{ @tagName(src), @tagName(layout), h, k, i, got_q[i], ref_q.q[i] });
+            return error.ParityMismatch;
+        }
+    }
+    const n_scales: usize = if (fmt.scale == .row) n else (k / h) * n;
+    for (0..n_scales) |i| {
+        const want_bits: u32 = @bitCast(ref_q.s[i]);
+        if (got_s[i] != want_bits) {
+            std.debug.print("[CONVERT-LIN] S mismatch vs oracle src={s} lay={s} H={d} K={d} idx={d} got=0x{x:0>8} want=0x{x:0>8}\n", .{ @tagName(src), @tagName(layout), h, k, i, got_s[i], want_bits });
+            return error.ParityMismatch;
+        }
+    }
+    if (force_zero_row0) {
+        const floor_bits: u32 = @bitCast(@as(f32, 1e-20));
+        try std.testing.expectEqual(floor_bits, got_s[0]);
+    }
+
+    // 3. Verbatim v1 `hint8_convert_linear.metal` 0-ULP comparison + guard tail check
+    const row_flag: u32 = if (fmt.scale == .row) (if (k > h) 2 else 1) else 0;
+    const rot_smem = (row_flag == 2 and k <= 4096);
+    const nseg = k / h;
+    const n_tgs: u32 = if (row_flag == 2) n else (n * nseg + 7) / 8;
+
+    const ins_v1 = [_]qs.Tensor{ w_t, sc_t, bi_t orelse sc_t };
+    const outs_v1 = [_]qs.Tensor{ q_v1.view, s_v1.view };
+    var v1 = try compileV1ConvertLinear(allocator, ctx, src == .mxfp8, row_flag, rot_smem, n, k, g_dim, h, sc_dt, has_bias, &ins_v1, &outs_v1);
+    defer v1.deinit(allocator);
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ n_tgs * 256, 1, 1 }, .{ 256, 1, 1 }, null);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(q_v1, q_v2, "lin.q"));
+    try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(s_v1, s_v2, "lin.s"));
+}
+
+test "gpu-hint8-convert-parity: 1/3 bank converters (NVFP4, MXFP8, affine8 bf16/f16) 0-ULP vs oracle and v1" {
+    const allocator = std.testing.allocator;
+    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x7480_c0a1_1001);
+    const rnd = prng.random();
+
+    const BankCase = struct {
+        src: quant.ConvertBankSource,
+        e: u32,
+        n: u32,
+        k: u32,
+        h: u32,
+        g: u32,
+        dt: qs.DType,
+        bias: bool,
+    };
+    const cases = [_]BankCase{
+        .{ .src = .nvfp4, .e = 2, .n = 3, .k = 64, .h = 64, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 2, .n = 5, .k = 256, .h = 256, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 2, .n = 5, .k = 512, .h = 256, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 2, .n = 3, .k = 256, .h = 64, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 1, .n = 5, .k = 384, .h = 128, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 1, .n = 5, .k = 768, .h = 256, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 2, .n = 3, .k = 1024, .h = 256, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 1, .n = 3, .k = 1536, .h = 256, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 2, .n = 3, .k = 2048, .h = 256, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 1, .n = 3, .k = 4096, .h = 256, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 1, .n = 2, .k = 8192, .h = 256, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .mxfp8, .e = 2, .n = 3, .k = 192, .h = 64, .g = 32, .dt = .uint8, .bias = false },
+        .{ .src = .mxfp8, .e = 2, .n = 3, .k = 1152, .h = 128, .g = 32, .dt = .uint8, .bias = false },
+        .{ .src = .mxfp8, .e = 2, .n = 5, .k = 512, .h = 256, .g = 32, .dt = .uint8, .bias = false },
+        .{ .src = .mxfp8, .e = 2, .n = 3, .k = 2048, .h = 256, .g = 32, .dt = .uint8, .bias = false },
+        .{ .src = .mxfp8, .e = 1, .n = 2, .k = 8192, .h = 256, .g = 32, .dt = .uint8, .bias = false },
+        .{ .src = .affine8, .e = 2, .n = 3, .k = 256, .h = 64, .g = 16, .dt = .bfloat16, .bias = false },
+        .{ .src = .affine8, .e = 2, .n = 5, .k = 512, .h = 256, .g = 64, .dt = .bfloat16, .bias = true },
+        .{ .src = .affine8, .e = 2, .n = 3, .k = 1152, .h = 128, .g = 32, .dt = .bfloat16, .bias = true },
+        .{ .src = .affine8, .e = 1, .n = 3, .k = 2048, .h = 256, .g = 128, .dt = .float16, .bias = false },
+        .{ .src = .affine8, .e = 1, .n = 3, .k = 4096, .h = 256, .g = 64, .dt = .float16, .bias = true },
+        .{ .src = .affine8, .e = 1, .n = 2, .k = 8192, .h = 256, .g = 64, .dt = .bfloat16, .bias = true },
+    };
+    for (cases) |tc| {
+        try verifyBankCase(allocator, &ctx, &arena, rnd, tc.src, tc.e, tc.n, tc.k, tc.h, tc.g, tc.dt, tc.bias);
+    }
+    std.debug.print("[HINT8-CONVERT] 1/3 bank converters ({d} cases across NVFP4/MXFP8/affine8 x H={{64,128,256}} x K=64..8192): PASS\n", .{cases.len});
+}
+
+test "gpu-hint8-convert-parity: 2/3 linear converters (MXFP8, affine8 bf16/f16 x block/row) 0-ULP vs oracle and v1" {
+    const allocator = std.testing.allocator;
+    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x7480_c0a1_2002);
+    const rnd = prng.random();
+
+    const LinCase = struct {
+        src: quant.ConvertLinearSource,
+        lay: quant.ConvertLayout,
+        n: u32,
+        k: u32,
+        g: u32,
+        dt: qs.DType,
+        bias: bool,
+        zero0: bool,
+    };
+    const cases = [_]LinCase{
+        .{ .src = .mxfp8, .lay = .block, .n = 13, .k = 64, .g = 32, .dt = .uint8, .bias = false, .zero0 = false },
+        .{ .src = .mxfp8, .lay = .block, .n = 13, .k = 192, .g = 32, .dt = .uint8, .bias = false, .zero0 = false },
+        .{ .src = .mxfp8, .lay = .block, .n = 11, .k = 1152, .g = 32, .dt = .uint8, .bias = false, .zero0 = true },
+        .{ .src = .mxfp8, .lay = .block, .n = 17, .k = 2048, .g = 32, .dt = .uint8, .bias = false, .zero0 = false },
+        .{ .src = .mxfp8, .lay = .row, .n = 13, .k = 192, .g = 32, .dt = .uint8, .bias = false, .zero0 = false },
+        .{ .src = .mxfp8, .lay = .row, .n = 9, .k = 1152, .g = 32, .dt = .uint8, .bias = false, .zero0 = true },
+        .{ .src = .mxfp8, .lay = .row, .n = 7, .k = 2048, .g = 32, .dt = .uint8, .bias = false, .zero0 = false },
+        .{ .src = .mxfp8, .lay = .row, .n = 3, .k = 8192, .g = 32, .dt = .uint8, .bias = false, .zero0 = false },
+        .{ .src = .affine8, .lay = .block, .n = 13, .k = 128, .g = 32, .dt = .bfloat16, .bias = true, .zero0 = false },
+        .{ .src = .affine8, .lay = .block, .n = 11, .k = 256, .g = 64, .dt = .bfloat16, .bias = false, .zero0 = false },
+        .{ .src = .affine8, .lay = .block, .n = 15, .k = 384, .g = 32, .dt = .float16, .bias = true, .zero0 = true },
+        .{ .src = .affine8, .lay = .block, .n = 17, .k = 2048, .g = 64, .dt = .bfloat16, .bias = true, .zero0 = false },
+        .{ .src = .affine8, .lay = .block, .n = 9, .k = 4096, .g = 128, .dt = .float16, .bias = false, .zero0 = false },
+        .{ .src = .affine8, .lay = .row, .n = 13, .k = 512, .g = 64, .dt = .bfloat16, .bias = true, .zero0 = true },
+        .{ .src = .affine8, .lay = .row, .n = 9, .k = 1024, .g = 32, .dt = .float16, .bias = true, .zero0 = false },
+        .{ .src = .affine8, .lay = .row, .n = 7, .k = 2048, .g = 64, .dt = .bfloat16, .bias = false, .zero0 = false },
+        .{ .src = .affine8, .lay = .row, .n = 5, .k = 4096, .g = 64, .dt = .float16, .bias = true, .zero0 = false },
+        .{ .src = .affine8, .lay = .row, .n = 3, .k = 8192, .g = 64, .dt = .bfloat16, .bias = true, .zero0 = false },
+    };
+    for (cases) |tc| {
+        try verifyLinearCase(allocator, &ctx, &arena, rnd, tc.src, tc.lay, tc.n, tc.k, tc.g, tc.dt, tc.bias, tc.zero0);
+    }
+    std.debug.print("[HINT8-CONVERT] 2/3 linear converters ({d} cases across MXFP8/affine8 x block/row x K=64..8192 + zero-row): PASS\n", .{cases.len});
+}
+
+test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)" {
+    const allocator = std.testing.allocator;
+    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x7480_c0a1_3003);
+    const rnd = prng.random();
+
+    const MutCtx = struct {
+        is_bank: bool,
+        bank_src: quant.ConvertBankSource,
+        lin_src: quant.ConvertLinearSource,
+        lin_lay: quant.ConvertLayout,
+        w: qs.Tensor,
+        sc: qs.Tensor,
+        bi: ?qs.Tensor,
+        q: qs.Tensor,
+        s: qs.Tensor,
+        w_slot: u32,
+        sc_slot: u32,
+        bi_slot: ?u32,
+        q_slot: u32,
+        s_slot: u32,
+        p_slot: u32,
+        params: quant.graphs.ConvertParams,
+    };
+    const dispatchMut = struct {
+        fn run(c: *qs.Context, pso: qs.Pipeline, u: MutCtx) anyerror!void {
+            const facts: qs.op_contract.Facts(quant.hint8_convert.ConvertArg) = .init(.{
+                .w = u.w.facts(),
+                .sc = u.sc.facts(),
+                .bi = if (u.bi) |b| b.facts() else null,
+                .q = u.q.facts(),
+                .s = u.s.facts(),
+            });
+            const ticket = if (u.is_bank)
+                (try qs.op_contract.validate(&quant.hint8_convert.CONVERT_BANK_CONTRACT, .metal, &facts, .{ .source = u.bank_src, .h = 256 })).ticket()
+            else
+                (try qs.op_contract.validate(&quant.hint8_convert.CONVERT_LINEAR_CONTRACT, .metal, &facts, .{ .source = u.lin_src, .layout = u.lin_lay, .group_size = u.params.g_dim })).ticket();
+            var cb = try c.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, pso);
+            try enc.setTensorReadOnly(u.w, u.w_slot);
+            try enc.setTensorReadOnly(u.sc, u.sc_slot);
+            if (u.bi_slot) |bs| try enc.setTensorReadOnly(u.bi orelse u.sc, bs);
+            try enc.setTensor(u.q, u.q_slot);
+            try enc.setTensor(u.s, u.s_slot);
+            try enc.setValue(quant.graphs.ConvertParams, &u.params, u.p_slot);
+            try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+    }.run;
+
+    // A. NVFP4 row H=256 (K=512): kills scale, sign, FWHT, and quant-div mutants (4 mutants).
+    {
+        try arena.reset();
+        const n_rows: u32 = 4;
+        const k: u32 = 512;
+        const w_t = try arena.allocTensor(&.{ 1, @intCast(n_rows), @intCast(k / 8) }, .uint32);
+        const sc_t = try arena.allocTensor(&.{ 1, @intCast(n_rows), @intCast(k / 16) }, .uint8);
+        for (w_t.hostSlice(u32).?) |*x| x.* = rnd.int(u32);
+        for (sc_t.hostSlice(u8).?) |*x| x.* = randNonNanE4M3(rnd);
+
+        const q_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(n_rows), @intCast(k) }, .int8, false);
+        const s_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(n_rows) }, .float32, false);
+        const q_mut = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(n_rows), @intCast(k) }, .int8, true);
+        const s_mut = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(n_rows) }, .float32, true);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try quant.encodeConvertBank(ctx.dev, &ctx.pipelines, &enc, .{ .source = .nvfp4, .w = w_t, .sc = sc_t, .q = q_ref.view, .s = s_ref.view, .h = 256 });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const root = quant.graphs.graph_quant_convert_nvfp4_row_h256.single;
+        const outputs = [_]harness.OutputPair{
+            .{ .name = "q", .v1 = q_ref, .v2 = q_mut },
+            .{ .name = "s", .v1 = s_ref, .v2 = s_mut },
+        };
+        const cases = [_]harness.MutantExpectation{
+            .{
+                .patch = .{ .name = "nvfp4_e4m3_scale", .site_class = .sign_or_scale, .needle = "return float(as_type<half>(su)) * 256.0f;", .replacement = "return float(as_type<half>(su)) * 128.0f;" },
+                .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
+            },
+            .{
+                .patch = .{ .name = "splitmix_sign_flip", .site_class = .indexing, .needle = "return ((z & 1ul) == 0ul) ? 1.0f : -1.0f;", .replacement = "return ((z & 1ul) == 0ul) ? -1.0f : 1.0f;" },
+                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+            },
+            .{
+                .patch = .{ .name = "fwht_butterfly", .site_class = .reduction, .needle = "a = p + q;\n        b = p - q;", .replacement = "a = p + q;\n        b = p + q;" },
+                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+            },
+            .{
+                .patch = .{ .name = "quant_scale_div", .site_class = .quantization, .needle = "metal::precise::divide(row_amax, 127.0f)", .replacement = "metal::precise::divide(row_amax, 63.0f)" },
+                .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
+            },
+        };
+        try harness.runGpuMutantSuite(
+            MutCtx,
+            allocator,
+            &ctx,
+            "convert_nvfp4_row_h256",
+            fusion_gen.quant_convert_nvfp4_row_h256_metal_fn,
+            fusion_gen.quant_convert_nvfp4_row_h256_metal_msl,
+            .mlx_safe,
+            &outputs,
+            &cases,
+            .{
+                .is_bank = true,
+                .bank_src = .nvfp4,
+                .lin_src = .mxfp8,
+                .lin_lay = .row,
+                .w = w_t,
+                .sc = sc_t,
+                .bi = null,
+                .q = q_mut.view,
+                .s = s_mut.view,
+                .w_slot = comptime quant.common.bufSlot(root, "w"),
+                .sc_slot = comptime quant.common.bufSlot(root, "sc"),
+                .bi_slot = null,
+                .q_slot = comptime quant.common.bufSlot(root, "q"),
+                .s_slot = comptime quant.common.bufSlot(root, "s"),
+                .p_slot = comptime quant.common.paramsSlot(root),
+                .params = .{ .n_rows = n_rows, .k_dim = k, .g_dim = 16, .n_groups = k / 16, .has_bias = 0 },
+            },
+            dispatchMut,
+        );
+    }
+
+    // B. MXFP8 block H=256 (K=512): kills ue8m0 exponent decode mutant (1 mutant).
+    {
+        try arena.reset();
+        const n_rows: u32 = 4;
+        const k: u32 = 512;
+        const w_t = try arena.allocTensor(&.{ @intCast(n_rows), @intCast(k / 4) }, .uint32);
+        const sc_t = try arena.allocTensor(&.{ @intCast(n_rows), @intCast(k / 32) }, .uint8);
+        for (w_t.hostSlice(u32).?) |*x| x.* = 0x38383838;
+        for (sc_t.hostSlice(u8).?) |*x| x.* = 127;
+
+        const q_ref = try harness.allocGuardedTensor(&arena, &.{ @intCast(n_rows), @intCast(k) }, .int8, false);
+        const s_ref = try harness.allocGuardedTensor(&arena, &.{ @intCast(k / 256), @intCast(n_rows) }, .float32, false);
+        const q_mut = try harness.allocGuardedTensor(&arena, &.{ @intCast(n_rows), @intCast(k) }, .int8, true);
+        const s_mut = try harness.allocGuardedTensor(&arena, &.{ @intCast(k / 256), @intCast(n_rows) }, .float32, true);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try quant.encodeConvertLinear(ctx.dev, &ctx.pipelines, &enc, .{ .source = .mxfp8, .layout = .block, .w = w_t, .sc = sc_t, .q = q_ref.view, .s = s_ref.view, .group_size = 32 });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const root = quant.graphs.graph_quant_convert_mxfp8_block_h256.single;
+        const outputs = [_]harness.OutputPair{
+            .{ .name = "q", .v1 = q_ref, .v2 = q_mut },
+            .{ .name = "s", .v1 = s_ref, .v2 = s_mut },
+        };
+        const cases = [_]harness.MutantExpectation{
+            .{
+                .patch = .{ .name = "mxfp8_ue8m0_shift", .site_class = .sign_or_scale, .needle = "return as_type<float>((eb == 0u) ? 0x400000u : (eb << 23));", .replacement = "return as_type<float>((eb == 0u) ? 0x400000u : ((eb + 1u) << 23));" },
+                .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
+            },
+        };
+        try harness.runGpuMutantSuite(
+            MutCtx,
+            allocator,
+            &ctx,
+            "convert_mxfp8_block_h256",
+            fusion_gen.quant_convert_mxfp8_block_h256_metal_fn,
+            fusion_gen.quant_convert_mxfp8_block_h256_metal_msl,
+            .mlx_safe,
+            &outputs,
+            &cases,
+            .{
+                .is_bank = false,
+                .bank_src = .mxfp8,
+                .lin_src = .mxfp8,
+                .lin_lay = .block,
+                .w = w_t,
+                .sc = sc_t,
+                .bi = null,
+                .q = q_mut.view,
+                .s = s_mut.view,
+                .w_slot = comptime quant.common.bufSlot(root, "w"),
+                .sc_slot = comptime quant.common.bufSlot(root, "sc"),
+                .bi_slot = null,
+                .q_slot = comptime quant.common.bufSlot(root, "q"),
+                .s_slot = comptime quant.common.bufSlot(root, "s"),
+                .p_slot = comptime quant.common.paramsSlot(root),
+                .params = .{ .n_rows = n_rows, .k_dim = k, .g_dim = 32, .n_groups = k / 32, .has_bias = 0 },
+            },
+            dispatchMut,
+        );
+    }
+
+    // C. Affine-8 bf16 block H=256 (K=512, has_bias=1): kills bias-drop mutant (1 mutant).
+    {
+        try arena.reset();
+        const n_rows: u32 = 4;
+        const k: u32 = 512;
+        const w_t = try arena.allocTensor(&.{ @intCast(n_rows), @intCast(k / 4) }, .uint32);
+        const sc_t = try arena.allocTensor(&.{ @intCast(n_rows), @intCast(k / 32) }, .bfloat16);
+        const bi_t = try arena.allocTensor(&.{ @intCast(n_rows), @intCast(k / 32) }, .bfloat16);
+        for (w_t.hostSlice(u32).?) |*x| x.* = rnd.int(u32);
+        for (sc_t.hostSlice(u16).?) |*x| x.* = f32ToBf16U16(0.05);
+        for (bi_t.hostSlice(u16).?) |*x| x.* = f32ToBf16U16(-3.5);
+
+        const q_ref = try harness.allocGuardedTensor(&arena, &.{ @intCast(n_rows), @intCast(k) }, .int8, false);
+        const s_ref = try harness.allocGuardedTensor(&arena, &.{ @intCast(k / 256), @intCast(n_rows) }, .float32, false);
+        const q_mut = try harness.allocGuardedTensor(&arena, &.{ @intCast(n_rows), @intCast(k) }, .int8, true);
+        const s_mut = try harness.allocGuardedTensor(&arena, &.{ @intCast(k / 256), @intCast(n_rows) }, .float32, true);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try quant.encodeConvertLinear(ctx.dev, &ctx.pipelines, &enc, .{ .source = .affine8, .layout = .block, .w = w_t, .sc = sc_t, .bi = bi_t, .q = q_ref.view, .s = s_ref.view, .group_size = 32 });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const root = quant.graphs.graph_quant_convert_affine8_bf16_block_h256.single;
+        const outputs = [_]harness.OutputPair{
+            .{ .name = "q", .v1 = q_ref, .v2 = q_mut },
+            .{ .name = "s", .v1 = s_ref, .v2 = s_mut },
+        };
+        const cases = [_]harness.MutantExpectation{
+            .{
+                .patch = .{
+                    .name = "affine8_drop_bias",
+                    .site_class = .rounding,
+                    .needle = "const device bfloat* bi_p = reinterpret_cast<const device bfloat*>(b.qs__op_bi);\n            sa = float(sc_p[sb]);\n            ba = (p.qs__op_has_bias != 0u) ? float(bi_p[sb]) : 0.0f;",
+                    .replacement = "const device bfloat* bi_p = reinterpret_cast<const device bfloat*>(b.qs__op_bi);\n            sa = float(sc_p[sb]);\n            ba = 0.0f;",
+                },
+                .killed_outputs = &.{ .{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 } },
+            },
+        };
+        try harness.runGpuMutantSuite(
+            MutCtx,
+            allocator,
+            &ctx,
+            "convert_affine8_bf16_block_h256",
+            fusion_gen.quant_convert_affine8_bf16_block_h256_metal_fn,
+            fusion_gen.quant_convert_affine8_bf16_block_h256_metal_msl,
+            .mlx_safe,
+            &outputs,
+            &cases,
+            .{
+                .is_bank = false,
+                .bank_src = .affine8,
+                .lin_src = .affine8,
+                .lin_lay = .block,
+                .w = w_t,
+                .sc = sc_t,
+                .bi = bi_t,
+                .q = q_mut.view,
+                .s = s_mut.view,
+                .w_slot = comptime quant.common.bufSlot(root, "w"),
+                .sc_slot = comptime quant.common.bufSlot(root, "sc"),
+                .bi_slot = comptime quant.common.bufSlot(root, "bi"),
+                .q_slot = comptime quant.common.bufSlot(root, "q"),
+                .s_slot = comptime quant.common.bufSlot(root, "s"),
+                .p_slot = comptime quant.common.paramsSlot(root),
+                .params = .{ .n_rows = n_rows, .k_dim = k, .g_dim = 32, .n_groups = k / 32, .has_bias = 1 },
+            },
+            dispatchMut,
+        );
+    }
+
+    std.debug.print("[HINT8-CONVERT] 3/3 compiled core-math GPU mutants killed (6/6): PASS\n", .{});
+}
+
+const AbbaTiming = struct { v1_us: f64, v2_us: f64 };
+
+fn runPairedAbbaLocal(ctx: *qs.Context, comptime Runner: type, r: Runner) !AbbaTiming {
+    var warm_ms: f64 = 0.0;
+    var warm_iters: usize = 0;
+    while (warm_ms < 50.0 and warm_iters < 100) : (warm_iters += 1) {
+        warm_ms += (try r.timeV1(ctx)) / 1000.0;
+        warm_ms += (try r.timeV2(ctx)) / 1000.0;
+    }
+    const N_PAIRS = 9;
+    var v1_samples: [N_PAIRS]f64 = undefined;
+    var v2_samples: [N_PAIRS]f64 = undefined;
+    for (0..N_PAIRS) |i| {
+        if ((i & 1) == 0) {
+            v1_samples[i] = try r.timeV1(ctx);
+            v2_samples[i] = try r.timeV2(ctx);
+        } else {
+            v2_samples[i] = try r.timeV2(ctx);
+            v1_samples[i] = try r.timeV1(ctx);
+        }
+    }
+    return .{
+        .v1_us = harness.medianUs(&v1_samples),
+        .v2_us = harness.medianUs(&v2_samples),
+    };
+}
+
+test "gpu-hint8-convert-abba: paired A/B/B/A speed gate vs v1 convert_bank and convert_linear" {
+    const allocator = std.testing.allocator;
+    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    var arena = try ctx.createArena(512 * 1024 * 1024);
+    defer arena.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x7480_c0a1_abba);
+    const rnd = prng.random();
+    var tracker: harness.SpeedGateTracker = .{};
+
+    // 1..3: Expert bank shapes `[64, 512, 2048]` (32,768 rows x K=2048, H=256)
+    const bank_cases = [_]struct {
+        line: u32,
+        name: []const u8,
+        v2_name: []const u8,
+        src: quant.ConvertBankSource,
+        g: u32,
+        dt: qs.DType,
+        bias: bool,
+    }{
+        .{ .line = 1, .name = "bank_nvfp4_64x512x2048", .v2_name = "quant_convert_nvfp4_row_h256", .src = .nvfp4, .g = 16, .dt = .uint8, .bias = false },
+        .{ .line = 2, .name = "bank_mxfp8_64x512x2048", .v2_name = "quant_convert_mxfp8_row_h256", .src = .mxfp8, .g = 32, .dt = .uint8, .bias = false },
+        .{ .line = 3, .name = "bank_a8bf16_64x512x2048", .v2_name = "quant_convert_affine8_bf16_row_h256", .src = .affine8, .g = 64, .dt = .bfloat16, .bias = true },
+    };
+
+    for (bank_cases) |bc| {
+        try arena.reset();
+        const e: u32 = 64;
+        const n: u32 = 512;
+        const k: u32 = 2048;
+        const h: u32 = 256;
+        const w_cols: u32 = if (bc.src == .nvfp4) k / 8 else k / 4;
+        const sc_cols: u32 = k / bc.g;
+
+        const w_t = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(w_cols) }, .uint32);
+        const sc_t = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(sc_cols) }, bc.dt);
+        const bi_t: ?qs.Tensor = if (bc.bias) try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(sc_cols) }, bc.dt) else null;
+        const q_v1 = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(k) }, .int8);
+        const s_v1 = try arena.allocTensor(&.{ @intCast(e), @intCast(n) }, .float32);
+        const q_v2 = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(k) }, .int8);
+        const s_v2 = try arena.allocTensor(&.{ @intCast(e), @intCast(n) }, .float32);
+
+        for (w_t.hostSlice(u32).?) |*x| x.* = if (bc.src == .mxfp8) 0x38B838B8 else rnd.int(u32);
+        if (bc.dt == .uint8) {
+            for (sc_t.hostSlice(u8).?) |*x| x.* = if (bc.src == .nvfp4) 0x38 else 127;
+        } else {
+            for (sc_t.hostSlice(u16).?) |*x| x.* = f32ToBf16U16(0.02);
+            if (bi_t) |bt| for (bt.hostSlice(u16).?) |*x| {
+                x.* = f32ToBf16U16(-0.5);
+            };
+        }
+
+        const total_rows: u32 = e * n;
+        const row_nsg: u32 = 4; // 32768 / (2048 * 4) = 4 (exact v1 rule)
+        const n_tgs: u32 = (total_rows + row_nsg - 1) / row_nsg;
+        const tg_threads: u32 = row_nsg * 32;
+
+        var ins_buf: [4]qs.Tensor = undefined;
+        var n_ins: usize = 0;
+        ins_buf[0] = w_t;
+        ins_buf[1] = sc_t;
+        switch (bc.src) {
+            .nvfp4 => {
+                const gs_t = try arena.allocTensor(&.{16}, .float32);
+                @memset(gs_t.hostSlice(f32).?, 1.0);
+                const sgn_t = try arena.allocTensor(&.{@intCast(k)}, .float32);
+                for (sgn_t.hostSlice(f32).?, 0..) |*sv, ki| sv.* = f64_ref.sign(ki);
+                ins_buf[2] = gs_t;
+                ins_buf[3] = sgn_t;
+                n_ins = 4;
+            },
+            .mxfp8 => n_ins = 2,
+            .affine8 => {
+                ins_buf[2] = bi_t orelse sc_t;
+                n_ins = 3;
+            },
+        }
+        const outs_v1 = [_]qs.Tensor{ q_v1, s_v1 };
+        var v1 = try compileV1ConvertBank(allocator, &ctx, bc.src, k, h, row_nsg, bc.g, bc.dt, bc.bias, ins_buf[0..n_ins], &outs_v1);
+        defer v1.deinit(allocator);
+
+        const v2_spec: quant.ConvertBankSpec = .{ .source = bc.src, .w = w_t, .sc = sc_t, .bi = bi_t, .q = q_v2, .s = s_v2, .h = h };
+        const Runner = struct {
+            v1p: *const V1Compiled,
+            ins_: []const qs.Tensor,
+            outs_: []const qs.Tensor,
+            grid: [3]u32,
+            tg: [3]u32,
+            v2s: quant.ConvertBankSpec,
+            pub fn runV1(self: @This(), c: *qs.Context) !void {
+                var cb = try c.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, self.tg, null);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            pub fn runV2(self: @This(), c: *qs.Context) !void {
+                var cb = try c.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try quant.encodeConvertBank(c.dev, &c.pipelines, &enc, self.v2s);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            pub fn timeV1(self: @This(), c: *qs.Context) !f64 {
+                var cb = try c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, self.tg, null);
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+            pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
+                var cb = try c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try quant.encodeConvertBank(c.dev, &c.pipelines, &enc, self.v2s);
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+        };
+        const r = Runner{ .v1p = &v1, .ins_ = ins_buf[0..n_ins], .outs_ = &outs_v1, .grid = .{ n_tgs * tg_threads, 1, 1 }, .tg = .{ tg_threads, 1, 1 }, .v2s = v2_spec };
+        try r.runV1(&ctx);
+        try r.runV2(&ctx);
+        try std.testing.expectEqualSlices(i8, q_v1.hostSlice(i8).?, q_v2.hostSlice(i8).?);
+        try std.testing.expectEqualSlices(u32, s_v1.hostSlice(u32).?, s_v2.hostSlice(u32).?);
+
+        const abba = try runPairedAbbaLocal(&ctx, Runner, r);
+        _ = tracker.recordRow(bc.line, bc.name, bc.v2_name, abba.v1_us, abba.v2_us, 100.0);
+    }
+
+    // 4..7: Linear shapes (`[4096, 2048]` block/row, `[4096, 4096]` block/row, `[2048, 8192]` row)
+    const lin_cases = [_]struct {
+        line: u32,
+        name: []const u8,
+        v2_name: []const u8,
+        src: quant.ConvertLinearSource,
+        lay: quant.ConvertLayout,
+        n: u32,
+        k: u32,
+        g: u32,
+        dt: qs.DType,
+        bias: bool,
+    }{
+        .{ .line = 4, .name = "lin_mxfp8_blk_4096x2048", .v2_name = "quant_convert_mxfp8_block_h256", .src = .mxfp8, .lay = .block, .n = 4096, .k = 2048, .g = 32, .dt = .uint8, .bias = false },
+        .{ .line = 5, .name = "lin_mxfp8_row_4096x2048", .v2_name = "quant_convert_mxfp8_row_h256", .src = .mxfp8, .lay = .row, .n = 4096, .k = 2048, .g = 32, .dt = .uint8, .bias = false },
+        .{ .line = 6, .name = "lin_a8bf16_blk_4096x4096", .v2_name = "quant_convert_affine8_bf16_block_h256", .src = .affine8, .lay = .block, .n = 4096, .k = 4096, .g = 64, .dt = .bfloat16, .bias = true },
+        .{ .line = 7, .name = "lin_a8f16_row_2048x8192", .v2_name = "quant_convert_affine8_f16_row_h256", .src = .affine8, .lay = .row, .n = 2048, .k = 8192, .g = 64, .dt = .float16, .bias = true },
+    };
+
+    for (lin_cases) |lc| {
+        try arena.reset();
+        const w_cols: u32 = lc.k / 4;
+        const sc_cols: u32 = lc.k / lc.g;
+        const w_t = try arena.allocTensor(&.{ @intCast(lc.n), @intCast(w_cols) }, .uint32);
+        const sc_t = try arena.allocTensor(&.{ @intCast(lc.n), @intCast(sc_cols) }, lc.dt);
+        const bi_t: ?qs.Tensor = if (lc.bias) try arena.allocTensor(&.{ @intCast(lc.n), @intCast(sc_cols) }, lc.dt) else null;
+        const q_v1 = try arena.allocTensor(&.{ @intCast(lc.n), @intCast(lc.k) }, .int8);
+        const q_v2 = try arena.allocTensor(&.{ @intCast(lc.n), @intCast(lc.k) }, .int8);
+        const s_v1 = if (lc.lay == .row)
+            try arena.allocTensor(&.{@intCast(lc.n)}, .float32)
+        else
+            try arena.allocTensor(&.{ @intCast(lc.k / 256), @intCast(lc.n) }, .float32);
+        const s_v2 = if (lc.lay == .row)
+            try arena.allocTensor(&.{@intCast(lc.n)}, .float32)
+        else
+            try arena.allocTensor(&.{ @intCast(lc.k / 256), @intCast(lc.n) }, .float32);
+
+        for (w_t.hostSlice(u32).?) |*x| x.* = if (lc.src == .mxfp8) 0x38B838B8 else rnd.int(u32);
+        if (lc.dt == .uint8) {
+            for (sc_t.hostSlice(u8).?) |*x| x.* = 127;
+        } else {
+            for (sc_t.hostSlice(u16).?) |*x| x.* = if (lc.dt == .bfloat16) f32ToBf16U16(0.02) else f32ToF16U16(0.02);
+            if (bi_t) |bt| for (bt.hostSlice(u16).?) |*x| {
+                x.* = if (lc.dt == .bfloat16) f32ToBf16U16(-0.5) else f32ToF16U16(-0.5);
+            };
+        }
+
+        const row_flag: u32 = if (lc.lay == .row) 2 else 0;
+        const rot_smem = (row_flag == 2 and lc.k <= 4096);
+        const n_tgs: u32 = if (row_flag == 2) lc.n else (lc.n * (lc.k / 256) + 7) / 8;
+        const ins_v1 = [_]qs.Tensor{ w_t, sc_t, bi_t orelse sc_t };
+        const outs_v1 = [_]qs.Tensor{ q_v1, s_v1 };
+        var v1 = try compileV1ConvertLinear(allocator, &ctx, lc.src == .mxfp8, row_flag, rot_smem, lc.n, lc.k, lc.g, 256, lc.dt, lc.bias, &ins_v1, &outs_v1);
+        defer v1.deinit(allocator);
+
+        const v2_spec: quant.ConvertLinearSpec = .{ .source = lc.src, .layout = lc.lay, .w = w_t, .sc = sc_t, .bi = bi_t, .q = q_v2, .s = s_v2, .group_size = lc.g };
+        const Runner = struct {
+            v1p: *const V1Compiled,
+            ins_: []const qs.Tensor,
+            outs_: []const qs.Tensor,
+            grid: [3]u32,
+            v2s: quant.ConvertLinearSpec,
+            pub fn runV1(self: @This(), c: *qs.Context) !void {
+                var cb = try c.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, .{ 256, 1, 1 }, null);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            pub fn runV2(self: @This(), c: *qs.Context) !void {
+                var cb = try c.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try quant.encodeConvertLinear(c.dev, &c.pipelines, &enc, self.v2s);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            pub fn timeV1(self: @This(), c: *qs.Context) !f64 {
+                var cb = try c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, .{ 256, 1, 1 }, null);
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+            pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
+                var cb = try c.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try quant.encodeConvertLinear(c.dev, &c.pipelines, &enc, self.v2s);
+                enc.end();
+                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            }
+        };
+        const r = Runner{ .v1p = &v1, .ins_ = &ins_v1, .outs_ = &outs_v1, .grid = .{ n_tgs * 256, 1, 1 }, .v2s = v2_spec };
+        try r.runV1(&ctx);
+        try r.runV2(&ctx);
+        try std.testing.expectEqualSlices(i8, q_v1.hostSlice(i8).?, q_v2.hostSlice(i8).?);
+        try std.testing.expectEqualSlices(u32, s_v1.hostSlice(u32).?, s_v2.hostSlice(u32).?);
+
+        const abba = try runPairedAbbaLocal(&ctx, Runner, r);
+        _ = tracker.recordRow(lc.line, lc.name, lc.v2_name, abba.v1_us, abba.v2_us, 100.0);
+    }
+
+    try tracker.finish(7, "hint8_convert");
+}

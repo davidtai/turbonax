@@ -5,6 +5,7 @@ pub const graphs = @import("graphs.zig");
 pub const common = @import("common.zig");
 pub const hint8_rot = @import("hint8_rot.zig");
 pub const quant_b256 = @import("quant_b256.zig");
+pub const hint8_convert = @import("hint8_convert.zig");
 
 pub const encodeHint8Rot = hint8_rot.encodeHint8Rot;
 pub const Hint8RotSpec = hint8_rot.Hint8RotSpec;
@@ -13,6 +14,15 @@ pub const QuantB256Spec = quant_b256.QuantB256Spec;
 pub const QuantB256Variant = quant_b256.QuantB256Variant;
 pub const encodeQuantSmallMB256 = quant_b256.encodeQuantSmallMB256;
 pub const QuantSmallMB256Spec = quant_b256.QuantSmallMB256Spec;
+pub const encodeConvertBank = hint8_convert.encodeConvertBank;
+pub const ConvertBankSpec = hint8_convert.ConvertBankSpec;
+pub const ConvertBankSource = hint8_convert.ConvertBankSource;
+pub const encodeConvertLinear = hint8_convert.encodeConvertLinear;
+pub const ConvertLinearSpec = hint8_convert.ConvertLinearSpec;
+pub const ConvertLinearSource = hint8_convert.ConvertLinearSource;
+pub const ConvertLayout = hint8_convert.ConvertLayout;
+pub const ConvertFormat = hint8_convert.ConvertFormat;
+pub const linearFormat = hint8_convert.linearFormat;
 pub const DispatchResult = common.DispatchResult;
 pub const DispatchError = common.DispatchError;
 
@@ -21,4 +31,5 @@ test {
     _ = common;
     _ = hint8_rot;
     _ = quant_b256;
+    _ = hint8_convert;
 }

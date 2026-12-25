@@ -2652,3 +2652,174 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
         );
     }
 }
+
+fn hcTieF32ToBf16U16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    if ((bits & 0x7f800000) == 0x7f800000) return @intCast(bits >> 16);
+    const lsb: u32 = (bits >> 16) & 1;
+    return @truncate((bits +% (0x7fff + lsb)) >> 16);
+}
+
+fn hcTieF32RoundBf16(x: f32) f32 {
+    return @bitCast(@as(u32, hcTieF32ToBf16U16(x)) << 16);
+}
+
+test "gpu-hc-parity: 1ff1b38 HC_MODE 6 1000 adversarial tie sets are bit-equal across all 32 rows" {
+    const allocator = std.testing.allocator;
+    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+
+    const n_sets: usize = 1000;
+    const n_pat: usize = 16;
+    const m_rows: usize = 32;
+    const hc_dim: usize = 4;
+    const hidden: usize = 2048;
+    const ak: usize = 256;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const up_q = try arena.allocTensor(&.{ @intCast(hc_dim * hidden), @intCast(ak) }, .int8);
+    const up_s = try arena.allocTensor(&.{@intCast(hc_dim * hidden)}, .float32);
+    const norm_w = try arena.allocTensor(&.{ @intCast(hc_dim), @intCast(hidden) }, .bfloat16);
+    const inv_rms = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hc_dim) }, .float32);
+    const act_q = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(ak) }, .int8);
+    const act_s = try arena.allocTensor(&.{@intCast(m_rows)}, .float32);
+    const h_cur = try arena.allocTensor(&.{ 1, @intCast(m_rows), @intCast(hc_dim * hidden) }, .bfloat16);
+    const mixed = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hidden) }, .bfloat16);
+
+    var prng = std.Random.DefaultPrng.init(0x51a7_2026_beef);
+    const rnd = prng.random();
+
+    const up_q_sl = up_q.hostSlice(i8).?;
+    const up_s_sl = up_s.hostSlice(f32).?;
+    for (up_q_sl) |*v| v.* = @intCast(rnd.intRangeAtMost(i32, -120, 120));
+    for (up_s_sl) |*v| v.* = 0.0005 + 0.02 * rnd.float(f32);
+
+    const nw_sl = norm_w.hostSlice(u16).?;
+    @memset(nw_sl, hcTieF32ToBf16U16(1.0));
+    const ir_sl = inv_rms.hostSlice(f32).?;
+    @memset(ir_sl, 1.0);
+
+    const pat_aq = try allocator.alloc(i8, n_pat * ak);
+    defer allocator.free(pat_aq);
+    const pat_as = try allocator.alloc(f32, n_pat);
+    defer allocator.free(pat_as);
+    const pat_sig = try allocator.alloc(f32, n_pat * hc_dim * hidden);
+    defer allocator.free(pat_sig);
+    for (0..n_pat) |pi| {
+        pat_as[pi] = 0.015 + 0.04 * rnd.float(f32);
+        for (0..ak) |k| pat_aq[pi * ak + k] = @intCast(rnd.intRangeAtMost(i32, -120, 120));
+        for (0..hc_dim) |si| {
+            for (0..hidden) |col| {
+                const w_row = (si * hidden + col) * ak;
+                var dot: i32 = 0;
+                for (0..ak) |k| dot += @as(i32, pat_aq[pi * ak + k]) * @as(i32, up_q_sl[w_row + k]);
+                const u = (@as(f32, @floatFromInt(dot)) * pat_as[pi]) * up_s_sl[si * hidden + col];
+                pat_sig[(pi * hc_dim + si) * hidden + col] = 1.0 / (1.0 + @exp(-u));
+            }
+        }
+    }
+
+    const aq_sl = act_q.hostSlice(i8).?;
+    const as_sl = act_s.hostSlice(f32).?;
+    const h_sl = h_cur.hostSlice(u16).?;
+    const out_sl = mixed.hostSlice(u16).?;
+
+    const spec: hc.HcUpMixPrefillFromHSpec = .{
+        .act_q = act_q,
+        .act_s = act_s,
+        .up_q = up_q,
+        .up_s = up_s,
+        .h_cur = h_cur,
+        .norm_w = norm_w,
+        .inv_rms = inv_rms,
+        .mixed = mixed,
+        .variant = .bn32_swz0,
+    };
+
+    var fail_sets: usize = 0;
+    var fail_cols: usize = 0;
+    var first_set: usize = 0;
+    var first_col: usize = 0;
+    var first_row: usize = 0;
+    var first_r0_bits: u16 = 0;
+    var first_rk_bits: u16 = 0;
+
+    for (0..n_sets) |set_i| {
+        const pi = set_i % n_pat;
+        const is_cancel = (set_i >= n_sets / 2);
+        for (0..m_rows) |r| {
+            @memcpy(aq_sl[r * ak ..][0..ak], pat_aq[pi * ak ..][0..ak]);
+            as_sl[r] = pat_as[pi];
+        }
+        for (0..hidden) |col| {
+            const sig0 = pat_sig[(pi * hc_dim + 0) * hidden + col];
+            const sig1 = pat_sig[(pi * hc_dim + 1) * hidden + col];
+            const sig2 = pat_sig[(pi * hc_dim + 2) * hidden + col];
+            const sig3 = pat_sig[(pi * hc_dim + 3) * hidden + col];
+            const h0 = hcTieF32RoundBf16((rnd.float(f32) - 0.5) * 0.8);
+            const h1 = hcTieF32RoundBf16((rnd.float(f32) - 0.5) * 0.8);
+            const h2 = hcTieF32RoundBf16((rnd.float(f32) - 0.5) * 0.8);
+            var acc = @mulAdd(f32, sig0, h0, 0.0);
+            acc = @mulAdd(f32, sig1, h1, acc);
+            acc = @mulAdd(f32, sig2, h2, acc);
+            const h3: f32 = if (is_cancel)
+                (if (sig3 > 1e-4) hcTieF32RoundBf16(-acc / sig3) else hcTieF32RoundBf16((rnd.float(f32) - 0.5) * 0.4))
+            else blk_mid: {
+                const raw_t = acc + sig3 * hcTieF32RoundBf16((rnd.float(f32) - 0.5) * 0.4);
+                const bits: u32 = @bitCast(raw_t);
+                const mid_f: f32 = @bitCast((bits & 0xffff0000) | 0x00008000);
+                break :blk_mid if (sig3 > 1e-3) hcTieF32RoundBf16((mid_f - acc) / sig3) else hcTieF32RoundBf16((rnd.float(f32) - 0.5) * 0.4);
+            };
+            h_sl[0 * hidden + col] = hcTieF32ToBf16U16(h0);
+            h_sl[1 * hidden + col] = hcTieF32ToBf16U16(h1);
+            h_sl[2 * hidden + col] = hcTieF32ToBf16U16(h2);
+            h_sl[3 * hidden + col] = hcTieF32ToBf16U16(h3);
+        }
+        for (1..m_rows) |r| {
+            @memcpy(h_sl[r * hc_dim * hidden ..][0 .. hc_dim * hidden], h_sl[0 .. hc_dim * hidden]);
+        }
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try hc.encodeHcUpMixPrefillFromH(ctx.dev, &ctx.pipelines, &enc, spec);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        var set_failed = false;
+        for (0..hidden) |col| {
+            const ref = out_sl[col];
+            var col_diff = false;
+            for (1..m_rows) |r| {
+                const got = out_sl[r * hidden + col];
+                if (got != ref) {
+                    if (!col_diff) {
+                        fail_cols += 1;
+                        col_diff = true;
+                    }
+                    if (!set_failed) {
+                        set_failed = true;
+                        if (fail_sets == 0) {
+                            first_set = set_i;
+                            first_col = col;
+                            first_row = r;
+                            first_r0_bits = ref;
+                            first_rk_bits = got;
+                        }
+                    }
+                }
+            }
+        }
+        if (set_failed) fail_sets += 1;
+    }
+
+    if (fail_sets != 0) {
+        std.debug.print(
+            "[HC-TIE1000] FAIL: fail_sets={d}/{d} fail_cols={d}/{d} first=(set={d} col={d} row={d} r0=0x{x:0>4} rk=0x{x:0>4})\n",
+            .{ fail_sets, n_sets, fail_cols, n_sets * hidden, first_set, first_col, first_row, first_r0_bits, first_rk_bits },
+        );
+        return error.ParityMismatch;
+    }
+    std.debug.print("[HC-TIE1000] 1000 adversarial tie sets (32 identical rows x 2048 cols) on hc_up_mix_prefill_from_h_bn32_swz0: PASS\n", .{});
+}
