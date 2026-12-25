@@ -187,7 +187,7 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // MPP accumulators (`acc_g[32]`, `acc_u[32]`, BM=32, BN=256, NSG=8 -> CAP=32).
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
     // Grouped & Cold HINT4L MoE Stage-1 (`L9`/`L167`, `HINT4_MOE_MODE==17`): verbatim-v1-matched
-    // lane-0 store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6703-6705`).
+    // lane-0 store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6699-6701`).
     .{ "nax_int8_hint4l_moe_grouped_gemv_fast_bf16", 3 },
     .{ "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16", 3 },
     // Wave 11 Hot BF16 NAX MoE Stage-1 (`MODE 24`) & Stage-2 (`MODE 25`): verbatim-v1-matched

@@ -362,6 +362,10 @@ fn checkGuardTailSlice(comptime T: type, full_raw: []const T, logical_elems: usi
     }
 }
 
+pub fn assertGuardTailUntouched(gt: GuardedTensor) !void {
+    return assertGuardTailUntouchedWith(gt, .primary);
+}
+
 fn assertGuardTailUntouchedWith(gt: GuardedTensor, v2_kind: SentinelKind) !void {
     switch (gt.dtype) {
         .bfloat16, .float16 => try checkGuardTailSlice(u16, gt.raw.hostSlice(u16).?, gt.elems, if (!gt.is_v2) SENTINEL_BF16_V1 else if (v2_kind == .alt) SENTINEL_BF16_V2_ALT else SENTINEL_BF16_V2),

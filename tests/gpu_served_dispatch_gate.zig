@@ -2643,6 +2643,14 @@ test "gpu-gdn-abba: served-dispatch GDN 14-row + BF16 state + #12/#13 bit-exact 
     try gdn_gate.runGdnPerRowVerification(true);
 }
 
+test "gpu-qsa-parity: served-dispatch QSA 15-row bit-exact (distinct sentinels + guard) + f64 oracles + 9 GPU mutants" {
+    try qsa_gate.runQsaPerRowVerification(false);
+}
+
+test "gpu-qsa-abba: served-dispatch QSA 15-row bit-exact + count-weighted A/B/B/A + f64 oracles + 9 GPU mutants" {
+    try qsa_gate.runQsaPerRowVerification(true);
+}
+
 test "gpu-router-sort-parity: served-dispatch PR7 decode router/sort 3-row bit-exact (distinct sentinels + guard) + oracles + GPU mutants" {
     try router_sort_gate.runRouterSortPerRowVerification(false);
 }
