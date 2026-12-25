@@ -5869,78 +5869,6 @@ pub fn runNgqParityTests(st: mlx.mlx_stream) !void {
     std.debug.print("gpu-nax epilogue: gdnNormGateQuantPrefill parity (M=77,257,1025,8192; NGQ_FAST=0/1; RPS=1,2,4,8; aligned+unaligned z_off) -> ok\n", .{});
 }
 
-/// Microbenchmark for `gdnNormGateQuantPrefill` at `S=8192, hv=32, dv=128` across `NGQ_FAST` & `RPS=1/2/4/8`.
-pub fn runNgqBench(st: mlx.mlx_stream) !void {
-    if (!sdk.mlx_device.naxAvailable()) return;
-    const alloc = std.heap.c_allocator;
-    const m_rows: c_int = 8192;
-    const hv: c_int = 32;
-    const dv: c_int = 128;
-    const z_stride: c_int = 12288;
-    const m_u: usize = @intCast(m_rows);
-    const cols: usize = @intCast(hv * dv);
-    const z_str_u: usize = @intCast(z_stride);
-
-    const nw_raw = try alloc.alloc(u16, @intCast(dv));
-    defer alloc.free(nw_raw);
-    @memset(nw_raw, host.bf16Bits(1.0));
-    const nw_arr = mlx.mlx_array_new_data(nw_raw.ptr, &[_]c_int{dv}, 1, .bfloat16);
-    defer _ = mlx.mlx_array_free(nw_arr);
-
-    const y_raw = try alloc.alloc(u16, m_u * cols);
-    defer alloc.free(y_raw);
-    @memset(y_raw, host.bf16Bits(0.25));
-    const y_arr = mlx.mlx_array_new_data(y_raw.ptr, &[_]c_int{ 1, m_rows, hv, dv }, 4, .bfloat16);
-    defer _ = mlx.mlx_array_free(y_arr);
-
-    const z_raw = try alloc.alloc(u16, m_u * z_str_u);
-    defer alloc.free(z_raw);
-    @memset(z_raw, host.bf16Bits(0.35));
-    const z_arr = mlx.mlx_array_new_data(z_raw.ptr, &[_]c_int{ 1, m_rows, z_stride }, 3, .bfloat16);
-    defer _ = mlx.mlx_array_free(z_arr);
-
-    const nowMs = struct {
-        fn get() f64 {
-            var ts: std.c.timespec = undefined;
-            _ = std.c.clock_gettime(.MONOTONIC, &ts);
-            return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
-        }
-    }.get;
-
-    const benchArm = struct {
-        fn run(y_a: mlx.mlx_array, z_a: mlx.mlx_array, nw_a: mlx.mlx_array, rps: c_int, fast: bool, stream: mlx.mlx_stream) !f64 {
-            for (0..3) |_| {
-                var q0 = try gdnNormGateQuantPrefillMode(y_a, z_a, 8192, 12288, nw_a, 1e-6, 32, 128, 8192, rps, fast, stream);
-                const ev = mlx.mlx_vector_array_new_data(&.{ q0.q, q0.s }, 2);
-                try mlx.check(mlx.mlx_eval(ev));
-                _ = mlx.mlx_vector_array_free(ev);
-                q0.deinit();
-            }
-            const t0 = nowMs();
-            for (0..10) |_| {
-                var q1 = try gdnNormGateQuantPrefillMode(y_a, z_a, 8192, 12288, nw_a, 1e-6, 32, 128, 8192, rps, fast, stream);
-                const ev = mlx.mlx_vector_array_new_data(&.{ q1.q, q1.s }, 2);
-                try mlx.check(mlx.mlx_eval(ev));
-                _ = mlx.mlx_vector_array_free(ev);
-                q1.deinit();
-            }
-            return (nowMs() - t0) / 10.0;
-        }
-    }.run;
-
-    const base_r4 = try benchArm(y_arr, z_arr, nw_arr, 4, false, st);
-    const base_r2 = try benchArm(y_arr, z_arr, nw_arr, 2, false, st);
-    const base_r1 = try benchArm(y_arr, z_arr, nw_arr, 1, false, st);
-    const fast_r1 = try benchArm(y_arr, z_arr, nw_arr, 1, true, st);
-    const fast_r2 = try benchArm(y_arr, z_arr, nw_arr, 2, true, st);
-    const fast_r4 = try benchArm(y_arr, z_arr, nw_arr, 4, true, st);
-    const fast_r8 = try benchArm(y_arr, z_arr, nw_arr, 8, true, st);
-    std.debug.print("[gdn-ngq S=8192 hv=32 dv=128] base(RPS=4/2/1)={d:.3}/{d:.3}/{d:.3}ms | NGQ_FAST=1(RPS=1/2/4/8)={d:.3}/{d:.3}/{d:.3}/{d:.3}ms (30L: {d:.1}ms -> {d:.1}ms)\n", .{
-        base_r4,        base_r2,                                                     base_r1, fast_r1, fast_r2, fast_r4, fast_r8,
-        base_r4 * 30.0, @min(fast_r1, @min(fast_r2, @min(fast_r4, fast_r8))) * 30.0,
-    });
-}
-
 /// Finite parity check for `attnGateMulQuantPrefill` (baseline vs `EPIQ_FAST=1` across `RPS=1,2,4,8` and `M=77..17724`).
 pub fn runAttnEpiqParityTests(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
@@ -6031,80 +5959,13 @@ pub fn runAttnEpiqParityTests(st: mlx.mlx_stream) !void {
     std.debug.print("gpu-nax epilogue: attnGateMulQuantPrefill parity (M=77,257,1025,17724; EPIQ_FAST=1 RPS=1..8; cos >= 0.99999) -> ok\n", .{});
 }
 
-/// Microbenchmark for `attnGateMulQuantPrefill` at `S=17724, h_count=16, q_stride=8192` across `EPIQ_FAST` & `RPS=1/2/4/8`.
-pub fn runAttnEpiqBench(st: mlx.mlx_stream) !void {
-    if (!sdk.mlx_device.naxAvailable()) return;
-    const alloc = std.heap.c_allocator;
-    const m_rows: c_int = 17724;
-    const h_count: c_int = 16;
-    const q_stride: c_int = 8192;
-    const m_u: usize = @intCast(m_rows);
-    const cols: usize = @intCast(h_count * 256);
-    const q_str_u: usize = @intCast(q_stride);
-
-    const a_raw = try alloc.alloc(u16, m_u * cols);
-    defer alloc.free(a_raw);
-    @memset(a_raw, host.bf16Bits(0.25));
-    const a_arr = mlx.mlx_array_new_data(a_raw.ptr, &[_]c_int{ 1, h_count, m_rows, 256 }, 4, .bfloat16);
-    defer _ = mlx.mlx_array_free(a_arr);
-
-    const q_raw = try alloc.alloc(u16, m_u * q_str_u);
-    defer alloc.free(q_raw);
-    @memset(q_raw, host.bf16Bits(0.35));
-    const q_arr = mlx.mlx_array_new_data(q_raw.ptr, &[_]c_int{ 1, m_rows, q_stride }, 3, .bfloat16);
-    defer _ = mlx.mlx_array_free(q_arr);
-
-    const nowMs = struct {
-        fn get() f64 {
-            var ts: std.c.timespec = undefined;
-            _ = std.c.clock_gettime(.MONOTONIC, &ts);
-            return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
-        }
-    }.get;
-
-    const benchArm = struct {
-        fn run(a_a: mlx.mlx_array, q_a: mlx.mlx_array, rps: c_int, fast: bool, stream: mlx.mlx_stream) !f64 {
-            for (0..3) |_| {
-                var q0 = try attnGateMulQuantPrefillMode(a_a, q_a, 16, 17724, 8192, rps, fast, stream);
-                const ev = mlx.mlx_vector_array_new_data(&.{ q0.q, q0.s }, 2);
-                try mlx.check(mlx.mlx_eval(ev));
-                _ = mlx.mlx_vector_array_free(ev);
-                q0.deinit();
-            }
-            const t0 = nowMs();
-            for (0..10) |_| {
-                var q1 = try attnGateMulQuantPrefillMode(a_a, q_a, 16, 17724, 8192, rps, fast, stream);
-                const ev = mlx.mlx_vector_array_new_data(&.{ q1.q, q1.s }, 2);
-                try mlx.check(mlx.mlx_eval(ev));
-                _ = mlx.mlx_vector_array_free(ev);
-                q1.deinit();
-            }
-            return (nowMs() - t0) / 10.0;
-        }
-    }.run;
-
-    const base_r1 = try benchArm(a_arr, q_arr, 1, false, st);
-    const fast_r1 = try benchArm(a_arr, q_arr, 1, true, st);
-    const fast_r2 = try benchArm(a_arr, q_arr, 2, true, st);
-    const fast_r4 = try benchArm(a_arr, q_arr, 4, true, st);
-    const fast_r8 = try benchArm(a_arr, q_arr, 8, true, st);
-    std.debug.print("[attn-epiq S=17724 H=16 Q_STRIDE=8192] base(RPS=1)={d:.3}ms | EPIQ_FAST=1(RPS=1/2/4/8)={d:.3}/{d:.3}/{d:.3}/{d:.3}ms\n", .{
-        base_r1, fast_r1, fast_r2, fast_r4, fast_r8,
-    });
-}
-
 /// GPU parity test comparing `gdnNormGateQuantPrefill` against CPU float64 reference
 /// across `ROWS_PER_SG = 1, 2, 4, 8` (`M = 77, 257, 1025, 8192`) and both `z_off % 8 == 0` and `z_off % 8 == 4`.
 pub fn runParityTests(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     try runNgqParityTests(st);
     try runAttnEpiqParityTests(st);
-    const run_bench = (if (std.c.getenv("TNX_GDN_BENCH")) |gb| gb[0] == '1' else false) or
-        (if (std.c.getenv("QWEN4_ROOFLINE")) |rf| rf[0] == '1' else false);
-    if (run_bench) try runNgqBench(st);
-    if (run_bench) try runAttnEpiqBench(st);
     try runGdnAbNaxParityTests(st);
-    if (run_bench) try runGdnAbNaxBench(st);
     try runGdnVerifyTreeParityTests(st);
     try runAttnPrepAndNormRotParityTests(st);
 }
@@ -6183,86 +6044,6 @@ fn runGdnAbNaxParityTests(st: mlx.mlx_stream) !void {
         }
     }
     std.debug.print("gpu-nax epilogue: gdnAbPrefillNax parity (M=17,64,1340,8192; K=2048; hv=32; BM=32/64/128; NSG=4/8; BK=0/256; cos >= 0.99999, max_diff <= 6.5e-2) -> ok\n", .{});
-}
-
-fn runGdnAbNaxBench(st: mlx.mlx_stream) !void {
-    if (!sdk.mlx_device.naxAvailable()) return;
-    const alloc = std.heap.c_allocator;
-    const m_rows: c_int = 8192;
-    const k_dim: c_int = 2048;
-    const hv: c_int = 32;
-    const m_u: usize = @intCast(m_rows);
-    const k_u: usize = @intCast(k_dim);
-    const n_u: usize = @intCast(2 * hv);
-
-    const x_raw = try alloc.alloc(u16, m_u * k_u);
-    defer alloc.free(x_raw);
-    @memset(x_raw, host.bf16Bits(0.15));
-    const x_arr = mlx.mlx_array_new_data(x_raw.ptr, &[_]c_int{ 1, m_rows, k_dim }, 3, .bfloat16);
-    defer _ = mlx.mlx_array_free(x_arr);
-
-    const w_raw = try alloc.alloc(u16, k_u * n_u);
-    defer alloc.free(w_raw);
-    @memset(w_raw, host.bf16Bits(0.08));
-    const w_arr = mlx.mlx_array_new_data(w_raw.ptr, &[_]c_int{ k_dim, 2 * hv }, 2, .bfloat16);
-    defer _ = mlx.mlx_array_free(w_arr);
-
-    const nowMs = struct {
-        fn get() f64 {
-            var ts: std.c.timespec = undefined;
-            _ = std.c.clock_gettime(.MONOTONIC, &ts);
-            return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
-        }
-    }.get;
-
-    for (0..2) |_| {
-        var ab0 = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_matmul(&ab0, x_arr, w_arr, st));
-        try mlx.check(mlx.mlx_array_eval(ab0));
-        _ = mlx.mlx_array_free(ab0);
-    }
-    const t_mlx0 = nowMs();
-    for (0..10) |_| {
-        var ab1 = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_matmul(&ab1, x_arr, w_arr, st));
-        try mlx.check(mlx.mlx_array_eval(ab1));
-        _ = mlx.mlx_array_free(ab1);
-    }
-    const mlx_ms = (nowMs() - t_mlx0) / 10.0;
-
-    const arms = [_]struct { bm: c_int, nsg: c_int, bk: c_int }{
-        .{ .bm = 32, .nsg = 4, .bk = 0 },
-        .{ .bm = 32, .nsg = 8, .bk = 0 },
-        .{ .bm = 64, .nsg = 4, .bk = 0 },
-        .{ .bm = 64, .nsg = 8, .bk = 0 },
-        .{ .bm = 128, .nsg = 4, .bk = 0 },
-        .{ .bm = 128, .nsg = 8, .bk = 0 },
-        .{ .bm = 64, .nsg = 8, .bk = 256 },
-    };
-    var arm_ms: [arms.len]f64 = undefined;
-    var best_ms: f64 = mlx_ms;
-    for (arms, 0..) |tc, idx| {
-        for (0..2) |_| {
-            const a0 = try gdnAbPrefillNaxWithCfg(x_arr, w_arr, m_rows, k_dim, hv, tc.bm, tc.nsg, tc.bk, st);
-            try mlx.check(mlx.mlx_array_eval(a0));
-            _ = mlx.mlx_array_free(a0);
-        }
-        const t0 = nowMs();
-        for (0..10) |_| {
-            const a1 = try gdnAbPrefillNaxWithCfg(x_arr, w_arr, m_rows, k_dim, hv, tc.bm, tc.nsg, tc.bk, st);
-            try mlx.check(mlx.mlx_array_eval(a1));
-            _ = mlx.mlx_array_free(a1);
-        }
-        arm_ms[idx] = (nowMs() - t0) / 10.0;
-        if (arm_ms[idx] < best_ms) best_ms = arm_ms[idx];
-    }
-    std.debug.print("[gdn-ab-nax M=8192 K=2048 N=64] mlx_matmul={d:.3}ms (30L={d:.1}ms) | BM32(4/8)={d:.3}/{d:.3}ms BM64(4/8)={d:.3}/{d:.3}ms BM128(4/8)={d:.3}/{d:.3}ms BM64_NSG8_BK256={d:.3}ms (best 30L={d:.1}ms)\n", .{
-        mlx_ms,    mlx_ms * 30.0,
-        arm_ms[0], arm_ms[1],
-        arm_ms[2], arm_ms[3],
-        arm_ms[4], arm_ms[5],
-        arm_ms[6], best_ms * 30.0,
-    });
 }
 
 fn runAttnPrepAndNormRotParityTests(st: mlx.mlx_stream) !void {
@@ -8007,73 +7788,6 @@ fn checkGdnVerifyTreeFusedAbParity(
             }
         }
         std.debug.print("gpu-nax epilogue gdnQuantAndAb parity (M=17..2048, BM=16/32; bit-exact xq/xs, ab cos >= 0.99999) -> ok\n", .{});
-
-        const run_bench = (if (std.c.getenv("TNX_GDN_BENCH")) |gb| gb[0] == '1' else false) or
-            (if (std.c.getenv("QWEN4_ROOFLINE")) |rf| rf[0] == '1' else false);
-        if (run_bench) {
-            const nowMs = struct {
-                fn get() f64 {
-                    var ts: std.c.timespec = undefined;
-                    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-                    return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
-                }
-            }.get;
-            const b_m: c_int = 8192;
-            const b_m_u: usize = @intCast(b_m);
-            const xb_raw = try alloc.alloc(u16, b_m_u * k_qab_u);
-            defer alloc.free(xb_raw);
-            @memset(xb_raw, host.bf16Bits(0.15));
-            const xb_arr = mlx.mlx_array_new_data(xb_raw.ptr, &[_]c_int{ 1, b_m, k_qab }, 3, .bfloat16);
-            defer _ = mlx.mlx_array_free(xb_arr);
-            const xb_2d = mlx.mlx_array_new_data(xb_raw.ptr, &[_]c_int{ b_m, k_qab }, 2, .bfloat16);
-            defer _ = mlx.mlx_array_free(xb_2d);
-
-            for (0..2) |_| {
-                var q0 = try tnx_root.quantizeI8(xb_2d, fmt_qab, .x, st);
-                var ab0 = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_matmul(&ab0, xb_arr, w_qab_arr, st));
-                const ev = mlx.mlx_vector_array_new_data(&.{ q0.q, q0.s, ab0 }, 3);
-                try mlx.check(mlx.mlx_eval(ev));
-                _ = mlx.mlx_vector_array_free(ev);
-                _ = mlx.mlx_array_free(ab0);
-                q0.deinit();
-            }
-            const t_unf0 = nowMs();
-            for (0..10) |_| {
-                var q1 = try tnx_root.quantizeI8(xb_2d, fmt_qab, .x, st);
-                var ab1 = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_matmul(&ab1, xb_arr, w_qab_arr, st));
-                const ev = mlx.mlx_vector_array_new_data(&.{ q1.q, q1.s, ab1 }, 3);
-                try mlx.check(mlx.mlx_eval(ev));
-                _ = mlx.mlx_vector_array_free(ev);
-                _ = mlx.mlx_array_free(ab1);
-                q1.deinit();
-            }
-            const unf_ms = (nowMs() - t_unf0) / 10.0;
-
-            var bm_ms: [2]f64 = .{ 0.0, 0.0 };
-            for ([_]c_int{ 16, 32 }, 0..) |bm_t, idx| {
-                for (0..2) |_| {
-                    var o0 = try gdnQuantAndAbWithBm(xb_arr, w_qab_arr, b_m, k_qab, hv_qab, bm_t, st);
-                    const ev = mlx.mlx_vector_array_new_data(&.{ o0.xq, o0.xs, o0.ab_out }, 3);
-                    try mlx.check(mlx.mlx_eval(ev));
-                    _ = mlx.mlx_vector_array_free(ev);
-                    o0.deinit();
-                }
-                const tb0 = nowMs();
-                for (0..10) |_| {
-                    var o1 = try gdnQuantAndAbWithBm(xb_arr, w_qab_arr, b_m, k_qab, hv_qab, bm_t, st);
-                    const ev = mlx.mlx_vector_array_new_data(&.{ o1.xq, o1.xs, o1.ab_out }, 3);
-                    try mlx.check(mlx.mlx_eval(ev));
-                    _ = mlx.mlx_vector_array_free(ev);
-                    o1.deinit();
-                }
-                bm_ms[idx] = (nowMs() - tb0) / 10.0;
-            }
-            std.debug.print("[gdn-quant-ab S=8192 K=2048] unfused(quantizeI8+matmul)={d:.3}ms | fused(BM=16)={d:.3}ms fused(BM=32)={d:.3}ms\n", .{
-                unf_ms, bm_ms[0], bm_ms[1],
-            });
-        }
     }
 }
 
@@ -8427,20 +8141,10 @@ pub fn runBugfixEpilogueParity(st: mlx.mlx_stream) !void {
 ///      0-ULP bit-for-bit across mixed `path_lens` (including `L_safe == 1` and `L_safe == W`), all-root `L_safe == 1`, and 0-ULP repeat.
 ///   2. `gdnVerifyTreeBatchSingleDispatchI8` (`OUT_I8 == 1`) vs `OUT_I8 == 0 -> quantizeI8(h=0)`:
 ///      dequantized `cosine > 0.9999`, `STATE_OUT=2` vs `STATE_OUT=3` 0-ULP, and 0-ULP repeat.
-///   3. 30-layer warm GPU microbenchmark at `B=16, W=4` and `B=16, W=5`:
-///      `STATE_OUT=3 bf16` vs `STATE_OUT=2 bf16` vs `STATE_OUT=2 OUT_I8=1` (plus `STATE_OUT=3 bf16 + quantizeI8(h=0)`).
 pub fn runWave4GdnBatchParity(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const tnx_root = @import("../root.zig");
     const alloc = std.heap.c_allocator;
-
-    const nowMs = struct {
-        fn get() f64 {
-            var ts: std.c.timespec = undefined;
-            _ = std.c.clock_gettime(.MONOTONIC, &ts);
-            return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
-        }
-    }.get;
 
     const hk: c_int = 16;
     const hv: c_int = 32;
@@ -8673,162 +8377,19 @@ pub fn runWave4GdnBatchParity(st: mlx.mlx_stream) !void {
             std.debug.print("gpu-nax epilogue wave4 OUT_I8 B=16 W={d}: cos={d:.6} -> FAIL\n", .{ t_len, cos_i8 });
             return error.ParityTestFailed;
         }
-
-        // (3) 30-layer warm GPU microbenchmark: STATE_OUT=3 bf16 vs STATE_OUT=2 bf16 vs STATE_OUT=2 OUT_I8=1 vs S3+qI8
-        var mode_ms: [4]f64 = .{ 0.0, 0.0, 0.0, 0.0 };
-        for (0..4) |mode| {
-            const n_waves: usize = 3;
-            var sum_ms: f64 = 0.0;
-            for (0..(1 + n_waves)) |wave| {
-                const t0 = nowMs();
-                var cur_ssm = ssm_arr;
-                var cur_ssm_owned = false;
-                defer if (cur_ssm_owned) {
-                    _ = mlx.mlx_array_free(cur_ssm);
-                };
-                var cur_conv = cs_arr;
-                var cur_conv_owned = false;
-                defer if (cur_conv_owned) {
-                    _ = mlx.mlx_array_free(cur_conv);
-                };
-                var keep_arrs: [62]mlx.mlx_array = @splat(.{ .ctx = null });
-                var keep_n: usize = 0;
-                defer for (0..keep_n) |ki| {
-                    if (keep_arrs[ki].ctx != null) _ = mlx.mlx_array_free(keep_arrs[ki]);
-                };
-
-                for (0..30) |li| {
-                    switch (mode) {
-                        0 => {
-                            var rec = try gdnVerifyTreeBatchSingleDispatchWithRootAndFinalState(
-                                j_arr, x_arr, wab_arr, cur_conv, cur_ssm, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, .bfloat16, st,
-                            );
-                            defer rec.deinit();
-                            if (cur_ssm_owned) _ = mlx.mlx_array_free(cur_ssm);
-                            cur_ssm = rec.state_out;
-                            rec.state_out = .{ .ctx = null };
-                            cur_ssm_owned = true;
-                            if (cur_conv_owned) _ = mlx.mlx_array_free(cur_conv);
-                            cur_conv = rec.conv_out;
-                            rec.conv_out = .{ .ctx = null };
-                            cur_conv_owned = true;
-                            if (li == 29) {
-                                keep_arrs[keep_n] = rec.x_rot;
-                                rec.x_rot = .{ .ctx = null };
-                                keep_n += 1;
-                                keep_arrs[keep_n] = rec.state_root;
-                                rec.state_root = .{ .ctx = null };
-                                keep_n += 1;
-                            }
-                        },
-                        1 => {
-                            var rec = try gdnVerifyTreeBatchSingleDispatchWithFinalState(
-                                j_arr, x_arr, wab_arr, cur_conv, cur_ssm, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, .bfloat16, st,
-                            );
-                            defer rec.deinit();
-                            if (cur_ssm_owned) _ = mlx.mlx_array_free(cur_ssm);
-                            cur_ssm = rec.state_out;
-                            rec.state_out = .{ .ctx = null };
-                            cur_ssm_owned = true;
-                            if (cur_conv_owned) _ = mlx.mlx_array_free(cur_conv);
-                            cur_conv = rec.conv_out;
-                            rec.conv_out = .{ .ctx = null };
-                            cur_conv_owned = true;
-                            if (li == 29) {
-                                keep_arrs[keep_n] = rec.x_rot;
-                                rec.x_rot = .{ .ctx = null };
-                                keep_n += 1;
-                            }
-                        },
-                        2 => {
-                            var rec = try gdnVerifyTreeBatchSingleDispatchI8(
-                                j_arr, x_arr, wab_arr, cur_conv, cur_ssm, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, 2, st,
-                            );
-                            defer rec.deinit();
-                            if (cur_ssm_owned) _ = mlx.mlx_array_free(cur_ssm);
-                            cur_ssm = rec.state_out;
-                            rec.state_out = .{ .ctx = null };
-                            cur_ssm_owned = true;
-                            if (cur_conv_owned) _ = mlx.mlx_array_free(cur_conv);
-                            cur_conv = rec.conv_out;
-                            rec.conv_out = .{ .ctx = null };
-                            cur_conv_owned = true;
-                            if (li == 29) {
-                                keep_arrs[keep_n] = rec.out_q;
-                                rec.out_q = .{ .ctx = null };
-                                keep_n += 1;
-                                keep_arrs[keep_n] = rec.out_s;
-                                rec.out_s = .{ .ctx = null };
-                                keep_n += 1;
-                            }
-                        },
-                        else => {
-                            var rec = try gdnVerifyTreeBatchSingleDispatchWithRootAndFinalState(
-                                j_arr, x_arr, wab_arr, cur_conv, cur_ssm, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, t_len, .bfloat16, st,
-                            );
-                            defer rec.deinit();
-                            var qa_l = try tnx_root.quantizeI8(rec.x_rot, fmt_h0, .x, st);
-                            defer qa_l.deinit();
-                            keep_arrs[keep_n] = qa_l.q;
-                            qa_l.q = .{ .ctx = null };
-                            keep_n += 1;
-                            keep_arrs[keep_n] = qa_l.s;
-                            qa_l.s = .{ .ctx = null };
-                            keep_n += 1;
-                            if (cur_ssm_owned) _ = mlx.mlx_array_free(cur_ssm);
-                            cur_ssm = rec.state_out;
-                            rec.state_out = .{ .ctx = null };
-                            cur_ssm_owned = true;
-                            if (cur_conv_owned) _ = mlx.mlx_array_free(cur_conv);
-                            cur_conv = rec.conv_out;
-                            rec.conv_out = .{ .ctx = null };
-                            cur_conv_owned = true;
-                            if (li == 29) {
-                                keep_arrs[keep_n] = rec.state_root;
-                                rec.state_root = .{ .ctx = null };
-                                keep_n += 1;
-                            }
-                        },
-                    }
-                }
-                var ev_arrs: [64]mlx.mlx_array = undefined;
-                ev_arrs[0] = cur_ssm;
-                ev_arrs[1] = cur_conv;
-                for (0..keep_n) |ki| ev_arrs[2 + ki] = keep_arrs[ki];
-                const ev_w = mlx.mlx_vector_array_new_data(&ev_arrs, 2 + keep_n);
-                defer _ = mlx.mlx_vector_array_free(ev_w);
-                try mlx.check(mlx.mlx_eval(ev_w));
-                const dt_ms = nowMs() - t0;
-                if (wave > 0) sum_ms += dt_ms;
-            }
-            mode_ms[mode] = sum_ms / @as(f64, @floatFromInt(n_waves));
-        }
-
-        std.debug.print("[wave4-gdn-30L B=16 W={d}] S3_bf16={d:.2}ms | S2_bf16={d:.2}ms | S2_i8={d:.2}ms | S3_bf16+qI8={d:.2}ms | cos_i8={d:.6}\n", .{
-            t_len, mode_ms[0], mode_ms[1], mode_ms[2], mode_ms[3], cos_i8,
-        });
     }
 
-    std.debug.print("gpu-nax epilogue: wave4 GDN batch parity (B=16 W=4,5; FROM_IN 0-ULP + OUT_I8 cos>0.9999 + 0-ULP repeat + 30L bench) -> ok\n", .{});
+    std.debug.print("gpu-nax epilogue: wave4 GDN batch parity (B=16 W=4,5; FROM_IN 0-ULP + OUT_I8 cos>0.9999 + 0-ULP repeat) -> ok\n", .{});
 }
 
-/// GPU parity + 30-layer warm microbenchmark for Wave 7C Fused GDN Lazy-Commit (`B=16, W=4`, plus `prev_W=5 -> W=4`):
+/// GPU parity for Wave 7C Fused GDN Lazy-Commit (`B=16, W=4`, plus `prev_W=5 -> W=4`):
 ///   1. `gdnCommitBatchFromInOnly` (`FROM_IN == 2`) vs `gdnCommitBatchFromIn` (`FROM_IN == 1`): 0-ULP bit-exact.
 ///   2. 2-round sequence with heterogeneous `prev_path_lens`: `(EPI_MODE=14 -> EPI_MODE=11)` vs single fused
 ///      `gdnVerifyTreeBatchLazyCommitI8` (`LAZY_COMMIT == 1`): 0-ULP bit-exact on `committed_state`, `out_q`, `out_s`,
 ///      `k`, `v`, `gb`, `conv_input` (for both `StT = f32` and `StT = bf16`, plus 0-ULP repeat).
-///   3. 30-layer warm timing comparison at `B=16, W=4`: `separate` (`EPI_MODE=14 + EPI_MODE=11`) vs `fused_lazy`.
 pub fn runWave7CGdnLazyCommitParity(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
-
-    const nowMs = struct {
-        fn get() f64 {
-            var ts: std.c.timespec = undefined;
-            _ = std.c.clock_gettime(.MONOTONIC, &ts);
-            return @as(f64, @floatFromInt(ts.sec)) * 1000.0 + @as(f64, @floatFromInt(ts.nsec)) / 1_000_000.0;
-        }
-    }.get;
 
     const hk: c_int = 16;
     const hv: c_int = 32;
@@ -9068,81 +8629,9 @@ pub fn runWave7CGdnLazyCommitParity(st: mlx.mlx_stream) !void {
                 }
             }
         }
-
-        // 30-layer warm timing comparison at W=4 -> W=4
-        if (tc.prev_w == 4 and tc.curr_w == 4) {
-            const n_waves: usize = 3;
-            var mode_ms: [2]f64 = .{ 0.0, 0.0 };
-            for (0..2) |mode_i| {
-                var sum_ms: f64 = 0.0;
-                for (0..(1 + n_waves)) |wave| {
-                    const t0 = nowMs();
-                    var cur_ssm = ssm_in;
-                    var cur_ssm_owned = false;
-                    defer if (cur_ssm_owned) {
-                        _ = mlx.mlx_array_free(cur_ssm);
-                    };
-                    var keep_q: mlx.mlx_array = .{ .ctx = null };
-                    var keep_s: mlx.mlx_array = .{ .ctx = null };
-                    defer if (keep_q.ctx != null) {
-                        _ = mlx.mlx_array_free(keep_q);
-                    };
-                    defer if (keep_s.ctx != null) {
-                        _ = mlx.mlx_array_free(keep_s);
-                    };
-                    for (0..30) |li| {
-                        if (mode_i == 0) {
-                            var cb = try gdnCommitBatchFromIn(
-                                cur_ssm, r0.state_out, r0.k, r0.v, r0.gb, r0.conv_input, pl_arr, hk, hv, dk, dv, st,
-                            );
-                            defer cb.deinit();
-                            var rec = try gdnVerifyTreeBatchSingleDispatchI8(
-                                j1_arr, x1_arr, wab_arr, cb.next_conv, cb.next_state, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, tc.curr_w, 2, st,
-                            );
-                            defer rec.deinit();
-                            if (cur_ssm_owned) _ = mlx.mlx_array_free(cur_ssm);
-                            cur_ssm = rec.state_out;
-                            rec.state_out = .{ .ctx = null };
-                            cur_ssm_owned = true;
-                            if (li == 29) {
-                                keep_q = rec.out_q;
-                                rec.out_q = .{ .ctx = null };
-                                keep_s = rec.out_s;
-                                rec.out_s = .{ .ctx = null };
-                            }
-                        } else {
-                            var rec = try gdnVerifyTreeBatchLazyCommitI8(
-                                j1_arr, x1_arr, wab_arr, cur_ssm, r0.k, r0.v, r0.gb, r0.conv_input, pl_arr, cw_arr, alog_arr, dtb_arr, qs_arr, ks_arr, nw_arr, 1e-6, hk, hv, dk, dv, batch, tc.curr_w, st,
-                            );
-                            defer rec.deinit();
-                            if (cur_ssm_owned) _ = mlx.mlx_array_free(cur_ssm);
-                            cur_ssm = rec.committed_state;
-                            rec.committed_state = .{ .ctx = null };
-                            cur_ssm_owned = true;
-                            if (li == 29) {
-                                keep_q = rec.out_q;
-                                rec.out_q = .{ .ctx = null };
-                                keep_s = rec.out_s;
-                                rec.out_s = .{ .ctx = null };
-                            }
-                        }
-                    }
-                    const ev_w = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ cur_ssm, keep_q, keep_s }, 3);
-                    defer _ = mlx.mlx_vector_array_free(ev_w);
-                    try mlx.check(mlx.mlx_eval(ev_w));
-                    const dt_ms = nowMs() - t0;
-                    if (wave > 0) sum_ms += dt_ms;
-                }
-                mode_ms[mode_i] = sum_ms / @as(f64, @floatFromInt(n_waves));
-            }
-            const dt_label: []const u8 = if (tc.is_bf16) "bf16" else "f32";
-            std.debug.print("[wave7c-gdn-lazy-30L B=16 W=4 st={s}] separate={d:.2}ms | fused_lazy={d:.2}ms | delta={d:.2}ms ({d:.2}x)\n", .{
-                dt_label, mode_ms[0], mode_ms[1], mode_ms[1] - mode_ms[0], mode_ms[0] / @max(mode_ms[1], 1e-6),
-            });
-        }
     }
 
-    std.debug.print("gpu-nax epilogue: wave7c GDN lazy-commit parity (B=16 W=4,5->4; f32+bf16 StT; 0-ULP all 7 outputs + repeat + 30L bench) -> ok\n", .{});
+    std.debug.print("gpu-nax epilogue: wave7c GDN lazy-commit parity (B=16 W=4,5->4; f32+bf16 StT; 0-ULP all 7 outputs + repeat) -> ok\n", .{});
 }
 
 /// Wave 12B GPU parity test for Persistent Tombstoned GDN `ROW_MAP=1` (`EPI_MODE=11` + `EPI_MODE=14`):

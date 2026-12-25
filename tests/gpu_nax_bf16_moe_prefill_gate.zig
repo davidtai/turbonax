@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Live GPU 0-ULP Parity, Determinism, Mutant Kill, and Paired A/B/B/A Timing Gate
+//! Live GPU 0-ULP Parity, Determinism, Mutant Kill, and Standard Speed Gate
 //! for Compact Active-Tile Affine Q4-G64 MoE Prefill (`turbonax_nax_bf16`):
 //!   - `encodeMoePrefillRoutePack` (`hist -> scan_tiles -> scatter`)
 //!   - `encodeMoeCompactQ4G64GateUpSwiglu` (NAX `64x64x64`, mapped `x`, fused `sigtab` SwiGLU)
@@ -22,11 +22,11 @@
 //!   4. 5/5 GPU mutant kills: 3 input perturbations (`gu_s`, `dn_s`, `gate_logit`) PLUS 2 live
 //!      truncating-BF16-store shader mutants (`compact_q4_g64_gateup_swiglu` and `compact_q4_g64_down`)
 //!      that drift by at most 1 ULP (`max_ulp == 1`, passing `<= 1 ULP`) and are caught by 0-ULP `expectEqualSlices`.
-//!   5. Paired A/B/B/A hardware GPU timing sweep on Qwen4-35B-A3B-oQ4e dimensions
+//!   5. Standard per-row speed gate on Qwen4-35B-A3B-oQ4e dimensions
 //!      (`E=256, K=2048, I=512, H=2048, TOPK=8`, `M in {64, 256, 512, 1024, 2048, 4096}`)
-//!      comparing the 6-dispatch compact KGDAG pipeline (BF16 gather-reduce matching Stock MLX
-//!      `Multiply` + `Sum` over `e = 0..topk-1`) against the 12-dispatch served `DET_I32=2` baseline,
-//!      reporting exact per-`M` differing element counts and max BF16 ULP difference.
+//!      via `harness.SpeedGate` (`microbench_core`; requires `-Dmicrobench=<dir>`), comparing the
+//!      6-dispatch compact KGDAG pipeline against the 12-dispatch served `DET_I32=2` baseline,
+//!      plus exact per-`M` differing element counts and max BF16 ULP difference.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -346,7 +346,7 @@ fn cpuGatherReduceExact(
 }
 
 
-test "gpu-nax-bf16-moe-prefill: route pack, 0-ULP parity, determinism, mutants, and A/B/B/A sweep" {
+fn runMoePrefillGate(comptime run_timing: bool) !void {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -991,9 +991,13 @@ test "gpu-nax-bf16-moe-prefill: route pack, 0-ULP parity, determinism, mutants, 
             .biases = viewSlice(dn_b, &.{ E_Q * H_Q, I_Q / 64 }, .bfloat16),
         } };
 
+        if (run_timing) try harness.initSpeedGate();
+        var speed_done = false;
+        defer if (run_timing and !speed_done) harness.unwindSpeedGate();
+
         const sweep_ms = [_]usize{ 64, 256, 512, 1024, 2048, 4096 };
-        var speed_tracker: harness.SpeedGateTracker = .{};
-        for (sweep_ms, 0..) |m, row_i| {
+        var speed_gate: harness.SpeedGate = .{};
+        for (sweep_ms) |m| {
             const mi: i32 = @intCast(m);
             const ta = m * TOPK_Q;
             const tai: i32 = @intCast(ta);
@@ -1015,176 +1019,209 @@ test "gpu-nax-bf16-moe-prefill: route pack, 0-ULP parity, determinism, mutants, 
             const ri_v = viewSlice(r_inds_all, &.{tai}, .uint32);
             const sc_v = viewSlice(scores_all, &.{tai}, .bfloat16);
 
-            const runA = struct {
-                fn go(
-                    c: *qs.Context,
-                    m_u: usize,
-                    ta_u: usize,
-                    max_mt: u32,
-                    xv: qs.Tensor,
-                    shv: qs.Tensor,
-                    glv: qs.Tensor,
-                    w1: nax_bf16.moe_dispatch.MoeWeightSpec,
-                    w2: nax_bf16.moe_dispatch.MoeWeightSpec,
-                    offs_t: qs.Tensor,
-                    toks_t: qs.Tensor,
-                    id_toks_t: qs.Tensor,
-                    rws_t: qs.Tensor,
-                    y1_t: qs.Tensor,
-                    mid_t: qs.Tensor,
-                    y2_acc_t: qs.Tensor,
-                    y2_hi_t: qs.Tensor,
-                    y2_ovf_t: qs.Tensor,
-                    y2_rovf_t: qs.Tensor,
-                    y2_bf_t: qs.Tensor,
-                    sg_sig_t: qs.Tensor,
-                    sh_gated_t: qs.Tensor,
-                    y_t: qs.Tensor,
-                    sig_t: qs.Tensor,
-                ) !f64 {
-                    const m_i: i32 = @intCast(m_u);
-                    const ta_i: i32 = @intCast(ta_u);
-                    const rw_words: i32 = @intCast((m_u + 31) / 32);
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    _ = try nax_bf16.moe_dispatch.encodeMoe(c.dev, &c.pipelines, &enc, .{ .expert_offsets = offs_t, .token_indices = viewSlice(toks_t, &.{ta_i}, .uint32) }, xv, w1, .grouped_bf16, viewSlice(y1_t, &.{ ta_i, 2 * I_Q }, .bfloat16), max_mt);
+            const MoePairCtx = struct {
+                ctx: *qs.Context,
+                m_u: usize,
+                ta_u: usize,
+                nb_u: usize,
+                max_mt: u32,
+                mt_u: u32,
+                xv: qs.Tensor,
+                shv: qs.Tensor,
+                glv: qs.Tensor,
+                riv: qs.Tensor,
+                scv: qs.Tensor,
+                w1: nax_bf16.moe_dispatch.MoeWeightSpec,
+                w2: nax_bf16.moe_dispatch.MoeWeightSpec,
+                offs_t: qs.Tensor,
+                toks_t: qs.Tensor,
+                id_toks_t: qs.Tensor,
+                rws_t: qs.Tensor,
+                y1_t: qs.Tensor,
+                mid_t: qs.Tensor,
+                y2_acc_t: qs.Tensor,
+                y2_hi_t: qs.Tensor,
+                y2_ovf_t: qs.Tensor,
+                y2_rovf_t: qs.Tensor,
+                y2_bf_t: qs.Tensor,
+                sg_sig_t: qs.Tensor,
+                sh_gated_t: qs.Tensor,
+                a_y_t: qs.Tensor,
+                gu_w_t: qs.Tensor,
+                gu_s_t: qs.Tensor,
+                gu_b_t: qs.Tensor,
+                dn_w_t: qs.Tensor,
+                dn_s_t: qs.Tensor,
+                dn_b_t: qs.Tensor,
+                sig_t: qs.Tensor,
+                cnt_t: qs.Tensor,
+                off_t: qs.Tensor,
+                tls_t: qs.Tensor,
+                tc_t: qs.Tensor,
+                inv_t: qs.Tensor,
+                rmp_t: qs.Tensor,
+                act_t: qs.Tensor,
+                dn_t: qs.Tensor,
+                b_y_t: qs.Tensor,
+
+                fn encodeOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    const m_i: i32 = @intCast(self.m_u);
+                    const ta_i: i32 = @intCast(self.ta_u);
+                    const rw_words: i32 = @intCast((self.m_u + 31) / 32);
+                    _ = try nax_bf16.moe_dispatch.encodeMoe(self.ctx.dev, &self.ctx.pipelines, enc, .{ .expert_offsets = self.offs_t, .token_indices = viewSlice(self.toks_t, &.{ta_i}, .uint32) }, self.xv, self.w1, .grouped_bf16, viewSlice(self.y1_t, &.{ ta_i, 2 * I_Q }, .bfloat16), self.max_mt);
                     enc.memoryBarrierBuffers();
-                    _ = try nax_bf16.sigtab_gates.encodeSwigluJoined(c.dev, &c.pipelines, &enc, .{
-                        .both = viewSlice(y1_t, &.{ ta_i, 2 * I_Q }, .bfloat16),
-                        .sigtab = sig_t,
-                        .y_out = viewSlice(mid_t, &.{ ta_i, I_Q }, .bfloat16),
+                    _ = try nax_bf16.sigtab_gates.encodeSwigluJoined(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .both = viewSlice(self.y1_t, &.{ ta_i, 2 * I_Q }, .bfloat16),
+                        .sigtab = self.sig_t,
+                        .y_out = viewSlice(self.mid_t, &.{ ta_i, I_Q }, .bfloat16),
                     });
-                    try qs.ops.fillU32(c.dev, &c.pipelines, &enc, viewSlice(y2_acc_t, &.{@intCast(m_u * H_Q)}, .uint32), 0);
-                    try qs.ops.fillU32(c.dev, &c.pipelines, &enc, viewSlice(y2_hi_t, &.{@intCast(m_u * H_Q)}, .uint32), 0);
-                    try qs.ops.fillU32(c.dev, &c.pipelines, &enc, y2_ovf_t, 0);
-                    try qs.ops.fillU32(c.dev, &c.pipelines, &enc, viewSlice(y2_rovf_t, &.{rw_words}, .uint32), 0);
+                    try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, viewSlice(self.y2_acc_t, &.{@intCast(self.m_u * H_Q)}, .uint32), 0);
+                    try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, viewSlice(self.y2_hi_t, &.{@intCast(self.m_u * H_Q)}, .uint32), 0);
+                    try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2_ovf_t, 0);
+                    try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, viewSlice(self.y2_rovf_t, &.{rw_words}, .uint32), 0);
                     enc.memoryBarrierBuffers();
-                    _ = try nax_bf16.moe_dispatch.encodeMoe(c.dev, &c.pipelines, &enc, .{ .expert_offsets = offs_t, .token_indices = viewSlice(id_toks_t, &.{ta_i}, .uint32) }, viewSlice(mid_t, &.{ ta_i, I_Q }, .bfloat16), w2, .{ .det_i32_scatter = .{
-                        .scatter_indices = viewSlice(toks_t, &.{ta_i}, .uint32),
-                        .route_weights = viewSlice(rws_t, &.{ta_i}, .float32),
-                        .y_hi = viewSlice(y2_hi_t, &.{ m_i, H_Q }, .int32),
-                        .y_ovf = y2_ovf_t,
-                        .y_row_ovf = viewSlice(y2_rovf_t, &.{rw_words}, .uint32),
-                    } }, viewSlice(y2_acc_t, &.{ m_i, H_Q }, .int32), max_mt);
+                    _ = try nax_bf16.moe_dispatch.encodeMoe(self.ctx.dev, &self.ctx.pipelines, enc, .{ .expert_offsets = self.offs_t, .token_indices = viewSlice(self.id_toks_t, &.{ta_i}, .uint32) }, viewSlice(self.mid_t, &.{ ta_i, I_Q }, .bfloat16), self.w2, .{ .det_i32_scatter = .{
+                        .scatter_indices = viewSlice(self.toks_t, &.{ta_i}, .uint32),
+                        .route_weights = viewSlice(self.rws_t, &.{ta_i}, .float32),
+                        .y_hi = viewSlice(self.y2_hi_t, &.{ m_i, H_Q }, .int32),
+                        .y_ovf = self.y2_ovf_t,
+                        .y_row_ovf = viewSlice(self.y2_rovf_t, &.{rw_words}, .uint32),
+                    } }, viewSlice(self.y2_acc_t, &.{ m_i, H_Q }, .int32), self.max_mt);
                     enc.memoryBarrierBuffers();
-                    _ = try nax_int8.moe_det_i32.encodeDetI32FinalizePlain(c.dev, &c.pipelines, &enc, .{
-                        .y_acc = viewSlice(y2_acc_t, &.{ m_i, H_Q }, .int32),
-                        .y_hi = viewSlice(y2_hi_t, &.{ m_i, H_Q }, .int32),
-                        .y_ovf = y2_ovf_t,
-                        .y_row_ovf = viewSlice(y2_rovf_t, &.{rw_words}, .uint32),
-                        .y_out = viewSlice(y2_bf_t, &.{ m_i, H_Q }, .bfloat16),
+                    _ = try nax_int8.moe_det_i32.encodeDetI32FinalizePlain(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .y_acc = viewSlice(self.y2_acc_t, &.{ m_i, H_Q }, .int32),
+                        .y_hi = viewSlice(self.y2_hi_t, &.{ m_i, H_Q }, .int32),
+                        .y_ovf = self.y2_ovf_t,
+                        .y_row_ovf = viewSlice(self.y2_rovf_t, &.{rw_words}, .uint32),
+                        .y_out = viewSlice(self.y2_bf_t, &.{ m_i, H_Q }, .bfloat16),
                     });
-                    try qs.ops.sigmoid(c.dev, &c.pipelines, &enc, glv, viewSlice(sg_sig_t, &.{m_i}, .bfloat16), .mlx);
+                    try qs.ops.sigmoid(self.ctx.dev, &self.ctx.pipelines, enc, self.glv, viewSlice(self.sg_sig_t, &.{m_i}, .bfloat16), .mlx);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.elemwiseBroadcast(c.dev, &c.pipelines, &enc, shv, viewSlice(sg_sig_t, &.{ m_i, 1 }, .bfloat16), viewSlice(sh_gated_t, &.{ m_i, H_Q }, .bfloat16), .mul);
+                    try qs.ops.elemwiseBroadcast(self.ctx.dev, &self.ctx.pipelines, enc, self.shv, viewSlice(self.sg_sig_t, &.{ m_i, 1 }, .bfloat16), viewSlice(self.sh_gated_t, &.{ m_i, H_Q }, .bfloat16), .mul);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.elemwiseBf16(c.dev, &c.pipelines, &enc, viewSlice(y2_bf_t, &.{ m_i, H_Q }, .bfloat16), viewSlice(sh_gated_t, &.{ m_i, H_Q }, .bfloat16), viewSlice(y_t, &.{ m_i, H_Q }, .bfloat16), .add);
-                    enc.end();
-                    const timing = try cb.commitAndWait();
-                    return timing.elapsedMs() * 1000.0;
+                    try qs.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, viewSlice(self.y2_bf_t, &.{ m_i, H_Q }, .bfloat16), viewSlice(self.sh_gated_t, &.{ m_i, H_Q }, .bfloat16), viewSlice(self.a_y_t, &.{ m_i, H_Q }, .bfloat16), .add);
                 }
-            }.go;
 
-            const runB = struct {
-                fn go(
-                    c: *qs.Context,
-                    m_u: usize,
-                    ta_u: usize,
-                    nb_u: usize,
-                    mt_u: u32,
-                    xv: qs.Tensor,
-                    shv: qs.Tensor,
-                    glv: qs.Tensor,
-                    riv: qs.Tensor,
-                    scv: qs.Tensor,
-                    gu_w_t: qs.Tensor,
-                    gu_s_t: qs.Tensor,
-                    gu_b_t: qs.Tensor,
-                    dn_w_t: qs.Tensor,
-                    dn_s_t: qs.Tensor,
-                    dn_b_t: qs.Tensor,
-                    sig_t: qs.Tensor,
-                    cnt_t: qs.Tensor,
-                    off_t: qs.Tensor,
-                    tls_t: qs.Tensor,
-                    tc_t: qs.Tensor,
-                    inv_t: qs.Tensor,
-                    rmp_t: qs.Tensor,
-                    act_t: qs.Tensor,
-                    dn_t: qs.Tensor,
-                    y_t: qs.Tensor,
-                ) !f64 {
-                    const m_i: i32 = @intCast(m_u);
-                    const ta_i: i32 = @intCast(ta_u);
-                    const cnt_v = viewSlice(cnt_t, &.{@intCast(nb_u * E_Q)}, .uint32);
-                    const off_v = viewSlice(off_t, &.{@intCast(nb_u * E_Q)}, .uint32);
-                    const tls_v = viewSlice(tls_t, &.{ @intCast(mt_u), 4 }, .uint32);
-                    const inv_v = viewSlice(inv_t, &.{ta_i}, .uint32);
-                    const rmp_v = viewSlice(rmp_t, &.{ta_i}, .uint32);
-                    const act_v = viewSlice(act_t, &.{ ta_i, I_Q }, .bfloat16);
-                    const dn_v = viewSlice(dn_t, &.{ ta_i, H_Q }, .bfloat16);
-                    const y_v = viewSlice(y_t, &.{ m_i, H_Q }, .bfloat16);
+                fn encodeNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    const m_i: i32 = @intCast(self.m_u);
+                    const ta_i: i32 = @intCast(self.ta_u);
+                    const cnt_v = viewSlice(self.cnt_t, &.{@intCast(self.nb_u * E_Q)}, .uint32);
+                    const off_v = viewSlice(self.off_t, &.{@intCast(self.nb_u * E_Q)}, .uint32);
+                    const tls_v = viewSlice(self.tls_t, &.{ @intCast(self.mt_u), 4 }, .uint32);
+                    const inv_v = viewSlice(self.inv_t, &.{ta_i}, .uint32);
+                    const rmp_v = viewSlice(self.rmp_t, &.{ta_i}, .uint32);
+                    const act_v = viewSlice(self.act_t, &.{ ta_i, I_Q }, .bfloat16);
+                    const dn_v = viewSlice(self.dn_t, &.{ ta_i, H_Q }, .bfloat16);
+                    const y_v = viewSlice(self.b_y_t, &.{ m_i, H_Q }, .bfloat16);
 
-                    var cb = try c.beginCommandBuffer(true);
-                    var enc = try cb.beginCompute();
-                    const plan_q = try mpf.encodeMoePrefillRoutePack(c.dev, &c.pipelines, &enc, .{
-                        .r_inds = riv,
+                    const plan_q = try mpf.encodeMoePrefillRoutePack(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .r_inds = self.riv,
                         .counts = cnt_v,
                         .offsets = off_v,
                         .tiles = tls_v,
-                        .tile_count = tc_t,
+                        .tile_count = self.tc_t,
                         .inv_order = inv_v,
                         .row_map = rmp_v,
                         .num_experts = E_Q,
                         .topk = TOPK_Q,
                     });
                     enc.memoryBarrierBuffers();
-                    try mpf.encodeMoeCompactQ4G64GateUpSwiglu(c.dev, &c.pipelines, &enc, .{
-                        .x = xv,
-                        .w_q = gu_w_t,
-                        .w_s = gu_s_t,
-                        .w_b = gu_b_t,
+                    try mpf.encodeMoeCompactQ4G64GateUpSwiglu(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .x = self.xv,
+                        .w_q = self.gu_w_t,
+                        .w_s = self.gu_s_t,
+                        .w_b = self.gu_b_t,
                         .tiles = tls_v,
-                        .tile_count = tc_t,
+                        .tile_count = self.tc_t,
                         .row_map = rmp_v,
-                        .sigtab = sig_t,
+                        .sigtab = self.sig_t,
                         .act_out = act_v,
                         .plan = plan_q,
                     });
                     enc.memoryBarrierBuffers();
-                    try mpf.encodeMoeCompactQ4G64Down(c.dev, &c.pipelines, &enc, .{
+                    try mpf.encodeMoeCompactQ4G64Down(self.ctx.dev, &self.ctx.pipelines, enc, .{
                         .act = act_v,
-                        .w_q = dn_w_t,
-                        .w_s = dn_s_t,
-                        .w_b = dn_b_t,
+                        .w_q = self.dn_w_t,
+                        .w_s = self.dn_s_t,
+                        .w_b = self.dn_b_t,
                         .tiles = tls_v,
-                        .tile_count = tc_t,
+                        .tile_count = self.tc_t,
                         .down_out = dn_v,
                         .plan = plan_q,
                     });
                     enc.memoryBarrierBuffers();
-                    try mpf.encodeMoeGatherReduce(c.dev, &c.pipelines, &enc, .{
+                    try mpf.encodeMoeGatherReduce(self.ctx.dev, &self.ctx.pipelines, enc, .{
                         .down_out = dn_v,
                         .inv_order = inv_v,
-                        .scores = scv,
-                        .shared = .{ .shared_down = shv, .gate_logit = glv, .sigtab = sig_t },
+                        .scores = self.scv,
+                        .shared = .{ .shared_down = self.shv, .gate_logit = self.glv, .sigtab = self.sig_t },
                         .y_out = y_v,
                         .plan = plan_q,
                     });
-                    enc.end();
-                    const timing = try cb.commitAndWait();
-                    return timing.elapsedMs() * 1000.0;
                 }
-            }.go;
+            };
+            const pctx: MoePairCtx = .{
+                .ctx = &ctx,
+                .m_u = m,
+                .ta_u = ta,
+                .nb_u = nb,
+                .max_mt = ref.max_m_tiles_bm32,
+                .mt_u = max_tiles,
+                .xv = x_v,
+                .shv = sh_v,
+                .glv = gl_v,
+                .riv = ri_v,
+                .scv = sc_v,
+                .w1 = w1_a,
+                .w2 = w2_a,
+                .offs_t = a_offs,
+                .toks_t = a_toks,
+                .id_toks_t = a_id_toks,
+                .rws_t = a_rws,
+                .y1_t = a_y1,
+                .mid_t = a_mid,
+                .y2_acc_t = a_y2_acc,
+                .y2_hi_t = a_y2_hi,
+                .y2_ovf_t = a_y2_ovf,
+                .y2_rovf_t = a_y2_rovf,
+                .y2_bf_t = a_y2_bf16,
+                .sg_sig_t = a_sg_sig,
+                .sh_gated_t = a_sh_gated,
+                .a_y_t = a_y,
+                .gu_w_t = gu_w,
+                .gu_s_t = gu_s,
+                .gu_b_t = gu_b,
+                .dn_w_t = dn_w,
+                .dn_s_t = dn_s,
+                .dn_b_t = dn_b,
+                .sig_t = sigtab,
+                .cnt_t = b_counts,
+                .off_t = b_offsets,
+                .tls_t = b_tiles,
+                .tc_t = b_tc,
+                .inv_t = b_inv,
+                .rmp_t = b_rmap,
+                .act_t = b_act,
+                .dn_t = b_dn,
+                .b_y_t = b_y,
+            };
 
-            // Warmup both A and B
-            for (0..harness.ABBA_WARMUP) |_| {
-                _ = try runA(&ctx, m, ta, ref.max_m_tiles_bm32, x_v, sh_v, gl_v, w1_a, w2_a, a_offs, a_toks, a_id_toks, a_rws, a_y1, a_mid, a_y2_acc, a_y2_hi, a_y2_ovf, a_y2_rovf, a_y2_bf16, a_sg_sig, a_sh_gated, a_y, sigtab);
-                _ = try runB(&ctx, m, ta, nb, max_tiles, x_v, sh_v, gl_v, ri_v, sc_v, gu_w, gu_s, gu_b, dn_w, dn_s, dn_b, sigtab, b_counts, b_offsets, b_tiles, b_tc, b_inv, b_rmap, b_act, b_dn, b_y);
+            // Run both once untimed to check exact BF16 ULP & differing-element statistics between the
+            // compact BF16 gather-reduce path and the served 12-dispatch DET_I32 path.
+            {
+                var cb_a = try ctx.beginCommandBuffer(false);
+                var enc_a = try cb_a.beginCompute();
+                try pctx.encodeOld(&enc_a);
+                enc_a.end();
+                _ = try cb_a.commitAndWait();
+
+                var cb_b = try ctx.beginCommandBuffer(false);
+                var enc_b = try cb_b.beginCompute();
+                try pctx.encodeNew(&enc_b);
+                enc_b.end();
+                _ = try cb_b.commitAndWait();
             }
 
-            // Measure exact BF16 ULP & differing-element statistics between the compact BF16 gather-reduce
-            // path (matching Stock MLX BF16 Multiply+Sum over experts) and the served 12-dispatch DET_I32 path.
             const a_out_sl = a_y.hostSlice(u16).?[0 .. m * H_Q];
             const b_out_sl = b_y.hostSlice(u16).?[0 .. m * H_Q];
             var diff_elems: usize = 0;
@@ -1209,28 +1246,30 @@ test "gpu-nax-bf16-moe-prefill: route pack, 0-ULP parity, determinism, mutants, 
             }
             const diff_pct: f64 = 100.0 * @as(f64, @floatFromInt(diff_elems)) / @as(f64, @floatFromInt(a_out_sl.len));
             const gt1_pct: f64 = 100.0 * @as(f64, @floatFromInt(gt1_ulp_elems)) / @as(f64, @floatFromInt(a_out_sl.len));
-
-            // Paired A/B/B/A trials using shared harness rounds + medianUs + SpeedGateTracker
-            var a_samples: [harness.ABBA_ROUNDS * 2]f64 = undefined;
-            var b_samples: [harness.ABBA_ROUNDS * 2]f64 = undefined;
-            for (0..harness.ABBA_ROUNDS) |r| {
-                a_samples[2 * r + 0] = try runA(&ctx, m, ta, ref.max_m_tiles_bm32, x_v, sh_v, gl_v, w1_a, w2_a, a_offs, a_toks, a_id_toks, a_rws, a_y1, a_mid, a_y2_acc, a_y2_hi, a_y2_ovf, a_y2_rovf, a_y2_bf16, a_sg_sig, a_sh_gated, a_y, sigtab);
-                b_samples[2 * r + 0] = try runB(&ctx, m, ta, nb, max_tiles, x_v, sh_v, gl_v, ri_v, sc_v, gu_w, gu_s, gu_b, dn_w, dn_s, dn_b, sigtab, b_counts, b_offsets, b_tiles, b_tc, b_inv, b_rmap, b_act, b_dn, b_y);
-                b_samples[2 * r + 1] = try runB(&ctx, m, ta, nb, max_tiles, x_v, sh_v, gl_v, ri_v, sc_v, gu_w, gu_s, gu_b, dn_w, dn_s, dn_b, sigtab, b_counts, b_offsets, b_tiles, b_tc, b_inv, b_rmap, b_act, b_dn, b_y);
-                a_samples[2 * r + 1] = try runA(&ctx, m, ta, ref.max_m_tiles_bm32, x_v, sh_v, gl_v, w1_a, w2_a, a_offs, a_toks, a_id_toks, a_rws, a_y1, a_mid, a_y2_acc, a_y2_hi, a_y2_ovf, a_y2_rovf, a_y2_bf16, a_sg_sig, a_sh_gated, a_y, sigtab);
-            }
-            const med_a = harness.medianUs(&a_samples);
-            const med_b = harness.medianUs(&b_samples);
-            const speedup = med_a / med_b;
             std.debug.print(
-                "  M={d:4} (tiles={d:3}/{d:3}): baseline_12disp={d:8.1} us  compact_6disp={d:8.1} us  speedup={d:.2}x  diffs={d}/{d} ({d:.2}%) gt1_ulp={d} ({d:.2}%) max_ulp_all={d} max_ulp(|x|>=0.1)={d} max|A-B|={d:.4}\n",
-                .{ m, ref.tile_count, max_tiles, med_a, med_b, speedup, diff_elems, a_out_sl.len, diff_pct, gt1_ulp_elems, gt1_pct, max_ab_ulp, max_ab_ulp_ge01, max_ab_diff },
+                "  M={d:4} (tiles={d:3}/{d:3}): diffs={d}/{d} ({d:.2}%) gt1_ulp={d} ({d:.2}%) max_ulp_all={d} max_ulp(|x|>=0.1)={d} max|A-B|={d:.4}\n",
+                .{ m, ref.tile_count, max_tiles, diff_elems, a_out_sl.len, diff_pct, gt1_ulp_elems, gt1_pct, max_ab_ulp, max_ab_ulp_ge01, max_ab_diff },
             );
             try std.testing.expect(max_ab_ulp_ge01 <= 4 and max_ab_diff <= 0.005 and diff_pct <= 30.0 and gt1_pct <= 10.0);
-            var name_buf: [32]u8 = undefined;
-            const row_name = std.fmt.bufPrint(&name_buf, "moe_compact_q4g64_m{d}", .{m}) catch unreachable;
-            _ = speed_tracker.recordRow(@intCast(row_i + 1), row_name, "nax_bf16_moe_compact_q4_g64", med_a, med_b, 40.0);
+
+            if (run_timing) {
+                var name_buf: [64]u8 = undefined;
+                const row_name = std.fmt.bufPrint(&name_buf, "moe_compact_q4g64_m{d}", .{m}) catch "moe_compact_q4g64";
+                _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, row_name, &pctx, MoePairCtx.encodeOld, MoePairCtx.encodeNew, &.{}, .{});
+            }
         }
-        try speed_tracker.finish(sweep_ms.len, "MOE-COMPACT-Q4G64-PREFILL");
+        if (run_timing) {
+            try speed_gate.finish(sweep_ms.len, "MOE-COMPACT-Q4G64-PREFILL");
+            try harness.doneSpeedGate();
+            speed_done = true;
+        }
     }
+}
+
+test "gpu-nax-bf16-moe-prefill-parity: route pack, 0-ULP parity, determinism, and mutants" {
+    try runMoePrefillGate(false);
+}
+
+test "gpu-nax-bf16-moe-prefill-speed: Qwen4 M-sweep standard speed gate" {
+    try runMoePrefillGate(true);
 }

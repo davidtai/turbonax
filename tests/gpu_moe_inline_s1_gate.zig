@@ -434,27 +434,6 @@ fn buildCoopTiles(
     return tc;
 }
 
-fn compileFreshRetryPipeline(
-    allocator: std.mem.Allocator,
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    base_src: []const u8,
-    fn_name_z: [:0]const u8,
-    math_mode: qs.MathMode,
-    row_name: []const u8,
-    arm_tag: []const u8,
-    copy_idx: usize,
-    order_idx: usize,
-) !qs.Pipeline {
-    const src_k = try std.fmt.allocPrint(
-        allocator,
-        "{s}\n// retry8x row={s} arm={s} copy={d} order={d}\nkernel void _qs_retry8x_pad_c{d}_o{d}(device int* p [[buffer(0)]]) {{ p[0] = {d}; }}\n",
-        .{ base_src, row_name, arm_tag, copy_idx, order_idx, copy_idx, order_idx, order_idx },
-    );
-    defer allocator.free(src_k);
-    return cache.getOrCompile(dev, src_k, fn_name_z, math_mode);
-}
-
 // ── 0-ULP Parity Verification (guarded dual-sentinel outputs, served v1 unpack) ─
 
 fn verifyInlineStage1Case(
@@ -699,7 +678,7 @@ fn runTimingCase(
     pso_qsrv_unpack: qs.Pipeline,
     m_rows: usize,
     dist: RouteDist,
-    tracker: *harness.SpeedGateTracker,
+    gate: *harness.SpeedGate,
 ) !void {
     const total_pairs = m_rows * TOPK;
     const max_tiles = b256MaxTiles(total_pairs, E_SERVED);
@@ -813,13 +792,10 @@ fn runTimingCase(
         try std.testing.expectEqualSlices(u16, act_sw_a.hostSlice(u16).?, act_sw_b.hostSlice(u16).?);
     }
 
-    const UnpackKind = enum { served_v4_3, qsrv_g16_u64 };
-
     const ArmRunner = struct {
         ctx: *qs.Context,
         v1_unp_w13: *const CompiledV1Unpack,
         v1_unp_w2: *const CompiledV1Unpack,
-        pso_qsrv_unpack: qs.Pipeline,
         pso_s1_i8: qs.Pipeline,
         pso_s1_h4: qs.Pipeline,
         pso_s2_i8: qs.Pipeline,
@@ -828,174 +804,64 @@ fn runTimingCase(
         xq: qs.Tensor, xs: qs.Tensor, act_q2: qs.Tensor, act_s2: qs.Tensor,
         scores: qs.Tensor,
         b256_tiles: qs.Tensor, b256_tcount: qs.Tensor, b256_rmap: qs.Tensor, b256_order: qs.Tensor,
-        act_sw_a: qs.Tensor, act_sw_b: qs.Tensor,
+        act_sw: qs.Tensor,
         y_i32: qs.Tensor, ovf_idx: qs.Tensor, ovf_val: qs.Tensor, ovf_cnt: qs.Tensor,
 
-        fn runArm(
-            self: @This(),
-            is_v2: bool,
-            unpack_kind: UnpackKind,
-            s1_i8_override: ?qs.Pipeline,
-            s1_h4_override: ?qs.Pipeline,
-        ) !f64 {
-            const use_s1_i8 = s1_i8_override orelse self.pso_s1_i8;
-            const use_s1_h4 = s1_h4_override orelse self.pso_s1_h4;
-            @memset(self.y_i32.hostSlice(i32).?, 0);
-            @memset(self.ovf_cnt.hostSlice(u32).?, 0);
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            if (!is_v2) {
-                // Today (B+): unpack_w13 -> CoopS1_i8 + unpack_w2 -> CoopS2_det5
-                switch (unpack_kind) {
-                    .served_v4_3 => try self.v1_unp_w13.encode(self.ctx, &enc, self.w13_pack, self.ms13, self.w13_i8),
-                    .qsrv_g16_u64 => try encodeQsrvUnpack(&enc, self.pso_qsrv_unpack, self.w13_pack, self.ms13, self.w13_i8, @intCast(E_SERVED * S1_N), @intCast(K_DIM)),
+        fn runArm(self: *const @This(), comptime is_v2: bool, batch: usize) anyerror!void {
+            for (0..batch) |_| {
+                @memset(self.y_i32.hostSlice(i32).?, 0);
+                @memset(self.ovf_cnt.hostSlice(u32).?, 0);
+                var cb = try self.ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                if (!is_v2) {
+                    try self.v1_unp_w13.encode(self.ctx, &enc, self.w13_pack, self.ms13, self.w13_i8);
+                    enc.memoryBarrierBuffers();
+                    _ = try coop.encodeMoeCoopStage1DirectB256WithPso(&enc, self.pso_s1_i8, .{
+                        .xq = self.xq, .w_gu = self.w13_i8, .xs = self.xs, .ws_gu = self.ws13,
+                        .tiles = self.b256_tiles, .tcount = self.b256_tcount, .rmap = self.b256_rmap, .act_sw = self.act_sw,
+                    });
+                } else {
+                    _ = try coop.encodeMoeCoopStage1Hint4lB256WithPso(&enc, self.pso_s1_h4, .{
+                        .xq = self.xq, .w_gu_pack = self.w13_pack, .ms_gu = self.ms13, .xs = self.xs, .ws_gu = self.ws13,
+                        .tiles = self.b256_tiles, .tcount = self.b256_tcount, .rmap = self.b256_rmap, .act_sw = self.act_sw,
+                    });
                 }
+                try self.v1_unp_w2.encode(self.ctx, &enc, self.w2_pack, self.ms2, self.w2_i8);
                 enc.memoryBarrierBuffers();
-                _ = try coop.encodeMoeCoopStage1DirectB256WithPso(&enc, use_s1_i8, .{
-                    .xq = self.xq, .w_gu = self.w13_i8, .xs = self.xs, .ws_gu = self.ws13,
-                    .tiles = self.b256_tiles, .tcount = self.b256_tcount, .rmap = self.b256_rmap, .act_sw = self.act_sw_a,
+                _ = try coop.encodeMoeCoopStage2Det5B256WithPso(&enc, self.pso_s2_i8, .{
+                    .act_q = self.act_q2, .w_dn = self.w2_i8, .act_s = self.act_s2, .ws_dn = self.ws2,
+                    .tiles = self.b256_tiles, .tcount = self.b256_tcount, .order = self.b256_order, .scores = self.scores,
+                    .y = self.y_i32, .ovf_idx = self.ovf_idx, .ovf_val = self.ovf_val, .ovf_cnt = self.ovf_cnt,
+                    .variant = .bm64,
                 });
-            } else {
-                // Path 3 (bit-identical): inline 4-bit CoopS1_hint4l(f1) + unpack_w2 -> CoopS2_det5
-                _ = try coop.encodeMoeCoopStage1Hint4lB256WithPso(&enc, use_s1_h4, .{
-                    .xq = self.xq, .w_gu_pack = self.w13_pack, .ms_gu = self.ms13, .xs = self.xs, .ws_gu = self.ws13,
-                    .tiles = self.b256_tiles, .tcount = self.b256_tcount, .rmap = self.b256_rmap, .act_sw = self.act_sw_b,
-                });
+                enc.end();
+                _ = try cb.commitAndWait();
             }
-            switch (unpack_kind) {
-                .served_v4_3 => try self.v1_unp_w2.encode(self.ctx, &enc, self.w2_pack, self.ms2, self.w2_i8),
-                .qsrv_g16_u64 => try encodeQsrvUnpack(&enc, self.pso_qsrv_unpack, self.w2_pack, self.ms2, self.w2_i8, @intCast(E_SERVED * K_DIM), @intCast(INTER_DIM)),
-            }
-            enc.memoryBarrierBuffers();
-            _ = try coop.encodeMoeCoopStage2Det5B256WithPso(&enc, self.pso_s2_i8, .{
-                .act_q = self.act_q2, .w_dn = self.w2_i8, .act_s = self.act_s2, .ws_dn = self.ws2,
-                .tiles = self.b256_tiles, .tcount = self.b256_tcount, .order = self.b256_order, .scores = self.scores,
-                .y = self.y_i32, .ovf_idx = self.ovf_idx, .ovf_val = self.ovf_val, .ovf_cnt = self.ovf_cnt,
-                .variant = .bm64,
-            });
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+        }
+        fn runOld(self: *const @This(), batch: usize) anyerror!void {
+            return self.runArm(false, batch);
+        }
+        fn runNew(self: *const @This(), batch: usize) anyerror!void {
+            return self.runArm(true, batch);
         }
     };
 
     const runner: ArmRunner = .{
-        .ctx = ctx, .v1_unp_w13 = &v1_unp_w13, .v1_unp_w2 = &v1_unp_w2, .pso_qsrv_unpack = pso_qsrv_unpack,
+        .ctx = ctx, .v1_unp_w13 = &v1_unp_w13, .v1_unp_w2 = &v1_unp_w2,
         .pso_s1_i8 = pso_s1_i8, .pso_s1_h4 = pso_s1_h4, .pso_s2_i8 = pso_s2_i8,
         .w13_pack = w13_pack, .ms13 = ms13, .ws13 = ws13, .w13_i8 = w13_i8,
         .w2_pack = w2_pack, .ms2 = ms2, .ws2 = ws2, .w2_i8 = w2_i8,
         .xq = xq, .xs = xs, .act_q2 = act_q2, .act_s2 = act_s2,
         .scores = scores,
         .b256_tiles = b256_tiles, .b256_tcount = b256_tcount, .b256_rmap = b256_rmap, .b256_order = b256_order,
-        .act_sw_a = act_sw_a, .act_sw_b = act_sw_b,
+        .act_sw = act_sw_b,
         .y_i32 = y_i32, .ovf_idx = ovf_idx, .ovf_val = ovf_val, .ovf_cnt = ovf_cnt,
     };
 
-    // Warmup both primary arms >= 60ms wall-clock
-    var warm_us: f64 = 0.0;
-    var wi: usize = 0;
-    while (wi < 3 or warm_us < 60_000.0) : (wi += 1) {
-        warm_us += try runner.runArm(false, .served_v4_3, null, null);
-        warm_us += try runner.runArm(true, .served_v4_3, null, null);
-    }
-
-    // 1. Primary Gate: True paired A/B/B/A vs served v1 `hint4l_moe_unpack_i8_v4_3` (24 paired calls/arm)
-    const ROUNDS: usize = 3;
-    const ITERS: usize = 4;
-    var s_a: [ROUNDS * ITERS * 2]f64 = undefined;
-    var s_b: [ROUNDS * ITERS * 2]f64 = undefined;
-    var ia: usize = 0;
-    var ib: usize = 0;
-    for (0..ROUNDS) |_| {
-        for (0..ITERS) |_| {
-            for ([_]bool{ false, true, true, false }) |is_v2| {
-                const us = try runner.runArm(is_v2, .served_v4_3, null, null);
-                if (!is_v2) {
-                    s_a[ia] = us;
-                    ia += 1;
-                } else {
-                    s_b[ib] = us;
-                    ib += 1;
-                }
-            }
-        }
-    }
-
-    var med_a = harness.medianUs(&s_a);
-    var med_b = harness.medianUs(&s_b);
-
     var name_buf: [64]u8 = undefined;
     const row_name = try std.fmt.bufPrint(&name_buf, "moe_inline_s1_M{d}_{s}", .{ m_rows, @tagName(dist) });
-    const arm_tag = "inline_s1_f1";
-
-    // 8-fresh-pipeline shuffled retry if pass-1 trips the speed rule
-    if (harness.classifyRowSpeed(med_a, med_b, EQUAL_LAYER_WEIGHT) == .fail_row_loss_over_1ms) {
-        std.debug.print("  [RETRY-8X] {s} pass1 v4_3={d:.1}us inline={d:.1}us -> compiling 8 fresh pipelines/arm\n", .{ row_name, med_a, med_b });
-        var fresh_a: [RETRY_COPIES_PER_ARM]qs.Pipeline = undefined;
-        var fresh_b: [RETRY_COPIES_PER_ARM]qs.Pipeline = undefined;
-        var order_idx: usize = 0;
-        for (0..RETRY_COPIES_PER_ARM) |ci| {
-            const first_v2 = ((ci ^ m_rows) & 1) == 1;
-            if (!first_v2) {
-                fresh_a[ci] = try compileFreshRetryPipeline(alloc, ctx.dev, &ctx.pipelines, coop.COOP_STAGE1_BUNDLE.msl_source.?, coop.COOP_STAGE1_BUNDLE.fn_name_z, coop.COOP_STAGE1_BUNDLE.math_mode, row_name, "v4_3", ci, order_idx);
-                order_idx += 1;
-                fresh_b[ci] = try compileFreshRetryPipeline(alloc, ctx.dev, &ctx.pipelines, s1_h4_bundle.msl_source.?, s1_h4_bundle.fn_name_z, s1_h4_bundle.math_mode, row_name, arm_tag, ci, order_idx);
-                order_idx += 1;
-            } else {
-                fresh_b[ci] = try compileFreshRetryPipeline(alloc, ctx.dev, &ctx.pipelines, s1_h4_bundle.msl_source.?, s1_h4_bundle.fn_name_z, s1_h4_bundle.math_mode, row_name, arm_tag, ci, order_idx);
-                order_idx += 1;
-                fresh_a[ci] = try compileFreshRetryPipeline(alloc, ctx.dev, &ctx.pipelines, coop.COOP_STAGE1_BUNDLE.msl_source.?, coop.COOP_STAGE1_BUNDLE.fn_name_z, coop.COOP_STAGE1_BUNDLE.math_mode, row_name, "v4_3", ci, order_idx);
-                order_idx += 1;
-            }
-        }
-        var pipe_a: [RETRY_COPIES_PER_ARM]f64 = undefined;
-        var pipe_b: [RETRY_COPIES_PER_ARM]f64 = undefined;
-        for (0..RETRY_COPIES_PER_ARM) |ci| {
-            var ra: [6]f64 = undefined;
-            var rb: [6]f64 = undefined;
-            for (0..3) |r| {
-                ra[r * 2 + 0] = try runner.runArm(false, .served_v4_3, fresh_a[ci], fresh_b[ci]);
-                rb[r * 2 + 0] = try runner.runArm(true, .served_v4_3, fresh_a[ci], fresh_b[ci]);
-                rb[r * 2 + 1] = try runner.runArm(true, .served_v4_3, fresh_a[ci], fresh_b[ci]);
-                ra[r * 2 + 1] = try runner.runArm(false, .served_v4_3, fresh_a[ci], fresh_b[ci]);
-            }
-            pipe_a[ci] = harness.medianUs(&ra);
-            pipe_b[ci] = harness.medianUs(&rb);
-            std.debug.print("    [RETRY-8X copy {d}] v4_3={d:.1}us inline={d:.1}us\n", .{ ci, pipe_a[ci], pipe_b[ci] });
-        }
-        med_a = harness.medianUs(&pipe_a);
-        med_b = harness.medianUs(&pipe_b);
-    }
-
-    _ = tracker.recordRow(@intCast(m_rows), row_name, arm_tag, med_a, med_b, EQUAL_LAYER_WEIGHT);
-
-    // 2. Second Informational Reference: paired A/B/B/A against `qs_fus__qwen4_hint4l_unpack_g16_u64`
-    var q_a: [12]f64 = undefined;
-    var q_b: [12]f64 = undefined;
-    var qi_a: usize = 0;
-    var qi_b: usize = 0;
-    for (0..3) |_| {
-        for (0..2) |_| {
-            for ([_]bool{ false, true, true, false }) |is_v2| {
-                const us = try runner.runArm(is_v2, .qsrv_g16_u64, null, null);
-                if (!is_v2) {
-                    q_a[qi_a] = us;
-                    qi_a += 1;
-                } else {
-                    q_b[qi_b] = us;
-                    qi_b += 1;
-                }
-            }
-        }
-    }
-    const q_med_a = harness.medianUs(&q_a);
-    const q_med_b = harness.medianUs(&q_b);
-    const q_ratio = q_med_a / q_med_b;
-    const q_delta_40l_ms = (q_med_b - q_med_a) * EQUAL_LAYER_WEIGHT / 1000.0;
-    const q_sign: []const u8 = if (q_delta_40l_ms >= 0.0) "+" else "";
-    std.debug.print(
-        "  [SERVER-REF] {s} | qsrv_unpack_g16_u64={d:.1}us vs inline_s1_f1={d:.1}us | ratio={d:.3}x | 40L_delta={s}{d:.2}ms\n",
-        .{ row_name, q_med_a, q_med_b, q_ratio, q_sign, q_delta_40l_ms },
-    );
+    const parity_bufs = [_]harness.ParityBuffer{harness.parityBuffer("act_sw", act_sw_b)};
+    _ = try harness.runStandardSubmitRow(alloc, gate, row_name, &runner, ArmRunner.runOld, ArmRunner.runNew, &parity_bufs, .{});
 }
 
 fn verifyQsrvUnpackBitExact(
@@ -1074,10 +940,13 @@ test "gpu-moe-inline-s1-parity: 0-ULP inline 4-bit Coop Stage-1 (f1) M in 512..4
     try verifyGpuMutants(alloc, &ctx, w13_math);
 }
 
-test "gpu-moe-inline-s1-gate: M5 Ultra paired A/B/B/A inline 4-bit Coop Stage-1 (f1) M in 512..4096 gate" {
+test "gpu-moe-inline-s1-gate: standard speed gate inline 4-bit Coop Stage-1 (f1) M in 512..4096" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
 
     const w13_math = try harness.servedMathModeForPipeline(SERVED_UNPACK_W13_PIPELINE);
     const w2_math = try harness.servedMathModeForPipeline(SERVED_UNPACK_W2_PIPELINE);
@@ -1087,12 +956,14 @@ test "gpu-moe-inline-s1-gate: M5 Ultra paired A/B/B/A inline 4-bit Coop Stage-1 
         .math_mode = w13_math,
     });
 
-    var tracker: harness.SpeedGateTracker = .{};
+    var gate: harness.SpeedGate = .{};
     const ms = [_]usize{ 512, 523, 640, 1004, 1872, 2560, 3072, 4096 };
     for (ms) |m| {
-        try runTimingCase(alloc, &ctx, w13_math, w2_math, pso_qsrv_unpack, m, .zipf, &tracker);
-        try runTimingCase(alloc, &ctx, w13_math, w2_math, pso_qsrv_unpack, m, .uniform, &tracker);
+        try runTimingCase(alloc, &ctx, w13_math, w2_math, pso_qsrv_unpack, m, .zipf, &gate);
+        try runTimingCase(alloc, &ctx, w13_math, w2_math, pso_qsrv_unpack, m, .uniform, &gate);
     }
 
-    try tracker.finish(ms.len * 2, "moe_inline_s1_all");
+    try gate.finish(ms.len * 2, "moe_inline_s1_all");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }

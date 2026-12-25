@@ -1143,34 +1143,6 @@ test "gpu-qwen4-staging-ports-parity: 7 compiled core-math GPU mutants killed" {
     std.debug.print("[STAGING-PORTS] 7/7 compiled core-math GPU mutants killed (7/7): PASS\n", .{});
 }
 
-const AbbaTiming = struct { v1_us: f64, v2_us: f64 };
-
-fn runPairedAbbaLocal(ctx: *qs.Context, comptime Runner: type, r: Runner) !AbbaTiming {
-    // >= 50 ms GPU warmup before first timed sample
-    var warm_ms: f64 = 0.0;
-    var warm_iters: usize = 0;
-    while (warm_ms < 50.0 and warm_iters < 200) : (warm_iters += 1) {
-        warm_ms += (try r.timeRef(ctx)) / 1000.0;
-        warm_ms += (try r.timeV2(ctx)) / 1000.0;
-    }
-    const N_PAIRS = 9;
-    var ref_samples: [N_PAIRS]f64 = undefined;
-    var v2_samples: [N_PAIRS]f64 = undefined;
-    for (0..N_PAIRS) |i| {
-        if ((i & 1) == 0) {
-            ref_samples[i] = try r.timeRef(ctx);
-            v2_samples[i] = try r.timeV2(ctx);
-        } else {
-            v2_samples[i] = try r.timeV2(ctx);
-            ref_samples[i] = try r.timeRef(ctx);
-        }
-    }
-    return .{
-        .v1_us = harness.medianUs(&ref_samples),
-        .v2_us = harness.medianUs(&v2_samples),
-    };
-}
-
 test "gpu-qwen4-staging-ports-parity: 10/10 0-ULP GPU A/B vs real b07cbc0f turbonax_staging module on Qwen4 call shapes (all 8 functions)" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
@@ -1651,7 +1623,11 @@ test "gpu-qwen4-staging-ports-parity: 10/10 0-ULP GPU A/B vs real b07cbc0f turbo
     std.debug.print("[STAGING-PORTS] 11/11 0-ULP GPU A/B vs real b07cbc0f turbonax_staging on Qwen4 call shapes (all 8 functions + det5 generic): PASS\n", .{});
 }
 
-test "gpu-qwen4-staging-ports-abba: paired A/B/B/A speed gate vs real b07cbc0f turbonax_staging on Qwen4 shapes" {
+test "gpu-qwen4-staging-ports-abba: paired speed gate vs real b07cbc0f turbonax_staging on Qwen4 shapes" {
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -1660,8 +1636,7 @@ test "gpu-qwen4-staging-ports-abba: paired A/B/B/A speed gate vs real b07cbc0f t
     var arena = try ctx.createArena(128 * 1024 * 1024);
     defer arena.deinit();
 
-    var tracker: harness.SpeedGateTracker = .{};
-    const BATCH_ITERS: usize = 20;
+    var gate: harness.SpeedGate = .{};
 
     // 1. GdnChunk prefill T=64 (HK=16, HV=32, DK=128, DV=128)
     {
@@ -1676,50 +1651,53 @@ test "gpu-qwen4-staging-ports-abba: paired A/B/B/A speed gate vs real b07cbc0f t
         const v = try arena.allocTensor(&.{ 1, t, hv, dv }, .bfloat16);
         const g = try arena.allocTensor(&.{ 1, t, hv }, .float32);
         const beta = try arena.allocTensor(&.{ 1, t, hv }, .float32);
-        const st1 = try arena.allocTensor(&.{ 1, hv, dv, dk }, .float32);
-        const st2 = try arena.allocTensor(&.{ 1, hv, dv, dk }, .float32);
-        const y1 = try arena.allocTensor(&.{ 1, t, hv, dv }, .bfloat16);
-        const y2 = try arena.allocTensor(&.{ 1, t, hv, dv }, .bfloat16);
+        const st0 = try arena.allocTensor(&.{ 1, hv, dv, dk }, .float32);
+        const st = try arena.allocTensor(&.{ 1, hv, dv, dk }, .float32);
+        const y = try arena.allocTensor(&.{ 1, t, hv, dv }, .bfloat16);
         harness.fillDeterministicBf16(q.hostSlice(u16).?, 0xA101, 0.3);
         harness.fillDeterministicBf16(k.hostSlice(u16).?, 0xA102, 0.3);
         harness.fillDeterministicBf16(v.hostSlice(u16).?, 0xA103, 0.3);
         for (g.hostSlice(f32).?) |*gv| gv.* = -0.1;
         for (beta.hostSlice(f32).?) |*bv| bv.* = 0.2;
-        harness.fillDeterministicF32(st1.hostSlice(f32).?, 0xA104, 0.2);
-        @memcpy(st2.hostSlice(f32).?, st1.hostSlice(f32).?);
+        harness.fillDeterministicF32(st0.hostSlice(f32).?, 0xA104, 0.2);
 
         const R = struct {
+            ctx: *qs.Context,
             sc: *qs.PipelineCache,
             q: qs.Tensor,
             k: qs.Tensor,
             v: qs.Tensor,
             g: qs.Tensor,
             beta: qs.Tensor,
-            st1: qs.Tensor,
-            y1: qs.Tensor,
-            st2: qs.Tensor,
-            y2: qs.Tensor,
-            pub fn timeRef(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
+            st0: qs.Tensor,
+            st: qs.Tensor,
+            y: qs.Tensor,
+            fn submitOld(self: *@This(), batch: usize) anyerror!void {
+                @memcpy(self.st.hostSlice(f32).?, self.st0.hostSlice(f32).?);
+                var cb = try self.ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| {
-                    _ = try stg.shared.encodeGdnChunk(c.dev, self.sc, &enc, .{ .q_in = self.q, .k_in = self.k, .v_in = self.v, .g_in = self.g, .beta_in = self.beta, .state_io = self.st1, .y_out = self.y1 });
+                for (0..batch) |ki| {
+                    _ = try stg.shared.encodeGdnChunk(self.ctx.dev, self.sc, &enc, .{ .q_in = self.q, .k_in = self.k, .v_in = self.v, .g_in = self.g, .beta_in = self.beta, .state_io = self.st, .y_out = self.y });
+                    if (ki + 1 < batch) enc.memoryBarrierBuffers();
                 }
                 enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
+                _ = try cb.commitAndWait();
             }
-            pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
+            fn submitNew(self: *@This(), batch: usize) anyerror!void {
+                @memcpy(self.st.hostSlice(f32).?, self.st0.hostSlice(f32).?);
+                var cb = try self.ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| {
-                    _ = try gdn.encodeGdnChunk(c.dev, &c.pipelines, &enc, .{ .q_in = self.q, .k_in = self.k, .v_in = self.v, .g_in = self.g, .beta_in = self.beta, .state_io = self.st2, .y_out = self.y2 });
+                for (0..batch) |ki| {
+                    _ = try gdn.encodeGdnChunk(self.ctx.dev, &self.ctx.pipelines, &enc, .{ .q_in = self.q, .k_in = self.k, .v_in = self.v, .g_in = self.g, .beta_in = self.beta, .state_io = self.st, .y_out = self.y });
+                    if (ki + 1 < batch) enc.memoryBarrierBuffers();
                 }
                 enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
+                _ = try cb.commitAndWait();
             }
         };
-        const abba = try runPairedAbbaLocal(&ctx, R, .{ .sc = &stg_cache, .q = q, .k = k, .v = v, .g = g, .beta = beta, .st1 = st1, .y1 = y1, .st2 = st2, .y2 = y2 });
-        _ = tracker.recordRow(1, "gdn_chunk_T64", "gdn_chunk_inplace_bf16", abba.v1_us, abba.v2_us, 100.0);
+        var rc: R = .{ .ctx = &ctx, .sc = &stg_cache, .q = q, .k = k, .v = v, .g = g, .beta = beta, .st0 = st0, .st = st, .y = y };
+        const parity = [_]harness.ParityBuffer{ harness.parityBuffer("state", st), harness.parityBuffer("y", y) };
+        _ = try harness.runStandardSubmitRow(allocator, &gate, "gdn_chunk_T64", &rc, R.submitOld, R.submitNew, &parity, .{});
     }
 
     // 2. PleConv M=64, C=8192, k=4, dil=3
@@ -1733,47 +1711,33 @@ test "gpu-qwen4-staging-ports-abba: paired A/B/B/A speed gate vs real b07cbc0f t
         const cw = try arena.allocTensor(&.{ c_tot, 4 }, .bfloat16);
         const gv = try arena.allocTensor(&.{ 1, m, c_tot }, .bfloat16);
         const stm = try arena.allocTensor(&.{ 1, m, c_tot }, .bfloat16);
-        const o1 = try arena.allocTensor(&.{ 1, m, c_tot }, .bfloat16);
-        const n1 = try arena.allocTensor(&.{ 1, sl, c_tot }, .bfloat16);
-        const o2 = try arena.allocTensor(&.{ 1, m, c_tot }, .bfloat16);
-        const n2 = try arena.allocTensor(&.{ 1, sl, c_tot }, .bfloat16);
+        const out_t = try arena.allocTensor(&.{ 1, m, c_tot }, .bfloat16);
+        const next_t = try arena.allocTensor(&.{ 1, sl, c_tot }, .bfloat16);
         harness.fillDeterministicBf16(gvn.hostSlice(u16).?, 0xA201, 1.0);
         harness.fillDeterministicBf16(prev.hostSlice(u16).?, 0xA202, 1.0);
         harness.fillDeterministicBf16(cw.hostSlice(u16).?, 0xA203, 0.7);
         harness.fillDeterministicBf16(gv.hostSlice(u16).?, 0xA204, 0.5);
         harness.fillDeterministicBf16(stm.hostSlice(u16).?, 0xA205, 0.5);
         const R = struct {
+            ctx: *qs.Context,
             sc: *qs.PipelineCache,
             gvn: qs.Tensor,
             prev: qs.Tensor,
             cw: qs.Tensor,
             gv: qs.Tensor,
             stm: qs.Tensor,
-            o1: qs.Tensor,
-            n1: qs.Tensor,
-            o2: qs.Tensor,
-            n2: qs.Tensor,
-            pub fn timeRef(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| {
-                    _ = try stg.shared.encodePleConv(c.dev, self.sc, &enc, .{ .gvn_in = self.gvn, .prev_state = self.prev, .conv_w = self.cw, .gv_in = self.gv, .stream_in = self.stm, .out = self.o1, .next_state = self.n1, .dilation = 3, .has_prev = true });
-                }
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
+            out_t: qs.Tensor,
+            next_t: qs.Tensor,
+            fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
+                _ = try stg.shared.encodePleConv(self.ctx.dev, self.sc, enc, .{ .gvn_in = self.gvn, .prev_state = self.prev, .conv_w = self.cw, .gv_in = self.gv, .stream_in = self.stm, .out = self.out_t, .next_state = self.next_t, .dilation = 3, .has_prev = true });
             }
-            pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| {
-                    _ = try hc.encodePleConv(c.dev, &c.pipelines, &enc, .{ .gvn_in = self.gvn, .prev_state = self.prev, .conv_w = self.cw, .gv_in = self.gv, .stream_in = self.stm, .out = self.o2, .next_state = self.n2, .dilation = 3, .has_prev = true });
-                }
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
+            fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
+                _ = try hc.encodePleConv(self.ctx.dev, &self.ctx.pipelines, enc, .{ .gvn_in = self.gvn, .prev_state = self.prev, .conv_w = self.cw, .gv_in = self.gv, .stream_in = self.stm, .out = self.out_t, .next_state = self.next_t, .dilation = 3, .has_prev = true });
             }
         };
-        const abba = try runPairedAbbaLocal(&ctx, R, .{ .sc = &stg_cache, .gvn = gvn, .prev = prev, .cw = cw, .gv = gv, .stm = stm, .o1 = o1, .n1 = n1, .o2 = o2, .n2 = n2 });
-        _ = tracker.recordRow(2, "ple_conv_M64_C8192", "ple_conv_bf16", abba.v1_us, abba.v2_us, 100.0);
+        var rc: R = .{ .ctx = &ctx, .sc = &stg_cache, .gvn = gvn, .prev = prev, .cw = cw, .gv = gv, .stm = stm, .out_t = out_t, .next_t = next_t };
+        const parity = [_]harness.ParityBuffer{ harness.parityBuffer("out", out_t), harness.parityBuffer("next", next_t) };
+        _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "ple_conv_M64_C8192", &rc, R.encOld, R.encNew, &parity, .{});
     }
 
     // 3. HcMix M=64, HC=4, H=2048
@@ -1785,47 +1749,33 @@ test "gpu-qwen4-staging-ports-abba: paired A/B/B/A speed gate vs real b07cbc0f t
         const inj = try arena.allocTensor(&.{ m, 4 }, .bfloat16);
         const mix = try arena.allocTensor(&.{ m, 4 }, .float32);
         const nw = try arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
-        const hn1 = try arena.allocTensor(&.{ m, 4, 2048 }, .bfloat16);
-        const mx1 = try arena.allocTensor(&.{ m, 2048 }, .bfloat16);
-        const hn2 = try arena.allocTensor(&.{ m, 4, 2048 }, .bfloat16);
-        const mx2 = try arena.allocTensor(&.{ m, 2048 }, .bfloat16);
+        const hn = try arena.allocTensor(&.{ m, 4, 2048 }, .bfloat16);
+        const mx = try arena.allocTensor(&.{ m, 2048 }, .bfloat16);
         harness.fillDeterministicBf16(h_in.hostSlice(u16).?, 0xA301, 1.0);
         harness.fillDeterministicBf16(br.hostSlice(u16).?, 0xA302, 0.8);
         harness.fillDeterministicBf16(inj.hostSlice(u16).?, 0xA303, 0.5);
         harness.fillDeterministicF32(mix.hostSlice(f32).?, 0xA304, 0.5);
         harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0xA305, 1.0);
         const R = struct {
+            ctx: *qs.Context,
             sc: *qs.PipelineCache,
             h_in: qs.Tensor,
             br: qs.Tensor,
             inj: qs.Tensor,
             mix: qs.Tensor,
             nw: qs.Tensor,
-            hn1: qs.Tensor,
-            mx1: qs.Tensor,
-            hn2: qs.Tensor,
-            mx2: qs.Tensor,
-            pub fn timeRef(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| {
-                    _ = try stg.shared.encodeHcMix(c.dev, self.sc, &enc, .{ .h_in = self.h_in, .branch_out = self.br, .inj_w = self.inj, .mix_w = self.mix, .norm_w = self.nw, .h_next = self.hn1, .mixed_out = self.mx1, .eps = 1e-6 });
-                }
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
+            hn: qs.Tensor,
+            mx: qs.Tensor,
+            fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
+                _ = try stg.shared.encodeHcMix(self.ctx.dev, self.sc, enc, .{ .h_in = self.h_in, .branch_out = self.br, .inj_w = self.inj, .mix_w = self.mix, .norm_w = self.nw, .h_next = self.hn, .mixed_out = self.mx, .eps = 1e-6 });
             }
-            pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| {
-                    _ = try hc.encodeHcMix(c.dev, &c.pipelines, &enc, .{ .h_in = self.h_in, .branch_out = self.br, .inj_w = self.inj, .mix_w = self.mix, .norm_w = self.nw, .h_next = self.hn2, .mixed_out = self.mx2, .eps = 1e-6 });
-                }
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
+            fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
+                _ = try hc.encodeHcMix(self.ctx.dev, &self.ctx.pipelines, enc, .{ .h_in = self.h_in, .branch_out = self.br, .inj_w = self.inj, .mix_w = self.mix, .norm_w = self.nw, .h_next = self.hn, .mixed_out = self.mx, .eps = 1e-6 });
             }
         };
-        const abba = try runPairedAbbaLocal(&ctx, R, .{ .sc = &stg_cache, .h_in = h_in, .br = br, .inj = inj, .mix = mix, .nw = nw, .hn1 = hn1, .mx1 = mx1, .hn2 = hn2, .mx2 = mx2 });
-        _ = tracker.recordRow(3, "hc_mix_M64_H2048", "hc_mix_bf16", abba.v1_us, abba.v2_us, 100.0);
+        var rc: R = .{ .ctx = &ctx, .sc = &stg_cache, .h_in = h_in, .br = br, .inj = inj, .mix = mix, .nw = nw, .hn = hn, .mx = mx };
+        const parity = [_]harness.ParityBuffer{ harness.parityBuffer("h_next", hn), harness.parityBuffer("mixed_out", mx) };
+        _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "hc_mix_M64_H2048", &rc, R.encOld, R.encNew, &parity, .{});
     }
 
     // 4. Bf16GdnNormGate M=64, HV=32, D=128
@@ -1835,89 +1785,58 @@ test "gpu-qwen4-staging-ports-abba: paired A/B/B/A speed gate vs real b07cbc0f t
         const y_in = try arena.allocTensor(&.{ m, 32, 128 }, .bfloat16);
         const z_in = try arena.allocTensor(&.{ m, 32, 128 }, .bfloat16);
         const nw = try arena.allocTensor(&.{128}, .bfloat16);
-        const y1 = try arena.allocTensor(&.{ m, 32, 128 }, .bfloat16);
-        const y2 = try arena.allocTensor(&.{ m, 32, 128 }, .bfloat16);
+        const y_out = try arena.allocTensor(&.{ m, 32, 128 }, .bfloat16);
         harness.fillDeterministicBf16(y_in.hostSlice(u16).?, 0xA401, 1.3);
         harness.fillDeterministicBf16(z_in.hostSlice(u16).?, 0xA402, 1.7);
         harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0xA403, 0.9);
         const R = struct {
+            ctx: *qs.Context,
             sc: *qs.PipelineCache,
             y_in: qs.Tensor,
             z_in: qs.Tensor,
             nw: qs.Tensor,
-            y1: qs.Tensor,
-            y2: qs.Tensor,
-            pub fn timeRef(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| {
-                    _ = try stg.bf16.encodeBf16GdnNormGate(c.dev, self.sc, &enc, .{ .y_in = self.y_in, .z_in = self.z_in, .norm_w = self.nw, .y_out = self.y1, .eps = 1e-6 });
-                }
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
+            y_out: qs.Tensor,
+            fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
+                _ = try stg.bf16.encodeBf16GdnNormGate(self.ctx.dev, self.sc, enc, .{ .y_in = self.y_in, .z_in = self.z_in, .norm_w = self.nw, .y_out = self.y_out, .eps = 1e-6 });
             }
-            pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| {
-                    _ = try gdn.encodeBf16GdnNormGate(c.dev, &c.pipelines, &enc, .{ .y_in = self.y_in, .z_in = self.z_in, .norm_w = self.nw, .y_out = self.y2, .eps = 1e-6 });
-                }
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
+            fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
+                _ = try gdn.encodeBf16GdnNormGate(self.ctx.dev, &self.ctx.pipelines, enc, .{ .y_in = self.y_in, .z_in = self.z_in, .norm_w = self.nw, .y_out = self.y_out, .eps = 1e-6 });
             }
         };
-        const abba = try runPairedAbbaLocal(&ctx, R, .{ .sc = &stg_cache, .y_in = y_in, .z_in = z_in, .nw = nw, .y1 = y1, .y2 = y2 });
-        _ = tracker.recordRow(4, "bf16_gdn_norm_gate_M64", "gdn_bf16_norm_gate_bf16", abba.v1_us, abba.v2_us, 100.0);
+        var rc: R = .{ .ctx = &ctx, .sc = &stg_cache, .y_in = y_in, .z_in = z_in, .nw = nw, .y_out = y_out };
+        const parity = [_]harness.ParityBuffer{harness.parityBuffer("y", y_out)};
+        _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "bf16_gdn_norm_gate_M64", &rc, R.encOld, R.encNew, &parity, .{});
     }
 
     // 5..7, 9..10. QuantB256 (.auto) vs real b07cbc0f stg.int8.encodeH256RotQuant across all auto routes:
-    //   M=512 K=2048 -> .r1 (512 TGs, 1 row/SG)
-    //   M=64 K=512   -> .generic (32 TGs, 1 row/SG)
-    //   M=64 K=4096  -> .generic (256 TGs, 1 row/SG)
-    //   M=2048 K=2048 -> .fast (256 TGs, RPT=8)
-    //   M=8192 K=512  -> .moe_fast2 (256 TGs, 64 rows/TG)
-    for ([_]struct { row: u32, name: []const u8, v2n: []const u8, m: u32, k: u32 }{
-        .{ .row = 5, .name = "h256_rot_quant_M512_K2048", .v2n = "quant_b256_k2048_bf16", .m = 512, .k = 2048 },
-        .{ .row = 6, .name = "h256_rot_quant_M64_K512", .v2n = "quant_b256_generic_bf16", .m = 64, .k = 512 },
-        .{ .row = 7, .name = "h256_rot_quant_M64_K4096", .v2n = "quant_b256_generic_bf16", .m = 64, .k = 4096 },
-        .{ .row = 9, .name = "h256_rot_quant_M2048_K2048", .v2n = "quant_b256_fast_bf16", .m = 2048, .k = 2048 },
-        .{ .row = 10, .name = "h256_rot_quant_M8192_K512", .v2n = "quant_moe_rot256_fast2_bf16", .m = 8192, .k = 512 },
+    for ([_]struct { row: u32, name: []const u8, m: u32, k: u32 }{
+        .{ .row = 5, .name = "h256_rot_quant_M512_K2048", .m = 512, .k = 2048 },
+        .{ .row = 6, .name = "h256_rot_quant_M64_K512", .m = 64, .k = 512 },
+        .{ .row = 7, .name = "h256_rot_quant_M64_K4096", .m = 64, .k = 4096 },
+        .{ .row = 9, .name = "h256_rot_quant_M2048_K2048", .m = 2048, .k = 2048 },
+        .{ .row = 10, .name = "h256_rot_quant_M8192_K512", .m = 8192, .k = 512 },
     }) |sh| {
         try arena.reset();
         const x = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.k) }, .bfloat16);
-        const q1 = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.k) }, .int8);
-        const s1 = try arena.allocTensor(&.{ @intCast(sh.k / 256), @intCast(sh.m) }, .float32);
-        const q2 = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.k) }, .int8);
-        const s2 = try arena.allocTensor(&.{ @intCast(sh.k / 256), @intCast(sh.m) }, .float32);
+        const q_out = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.k) }, .int8);
+        const s_out = try arena.allocTensor(&.{ @intCast(sh.k / 256), @intCast(sh.m) }, .float32);
         harness.fillDeterministicBf16(x.hostSlice(u16).?, 0xA500 + sh.row, 1.5);
         const R = struct {
+            ctx: *qs.Context,
             sc: *qs.PipelineCache,
             x: qs.Tensor,
-            q1: qs.Tensor,
-            s1: qs.Tensor,
-            q2: qs.Tensor,
-            s2: qs.Tensor,
-            pub fn timeRef(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| {
-                    _ = try stg.int8.encodeH256RotQuant(c.dev, self.sc, &enc, .{ .x_in = self.x, .q_out = self.q1, .s_out = self.s1, .floor_s = 1e-20 });
-                }
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
+            q_out: qs.Tensor,
+            s_out: qs.Tensor,
+            fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
+                _ = try stg.int8.encodeH256RotQuant(self.ctx.dev, self.sc, enc, .{ .x_in = self.x, .q_out = self.q_out, .s_out = self.s_out, .floor_s = 1e-20 });
             }
-            pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| {
-                    _ = try quant.encodeQuantB256(c.dev, &c.pipelines, &enc, .{ .x = self.x, .q = self.q2, .s = self.s2, .variant = .auto, .floor_s = 1e-20 });
-                }
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
+            fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
+                _ = try quant.encodeQuantB256(self.ctx.dev, &self.ctx.pipelines, enc, .{ .x = self.x, .q = self.q_out, .s = self.s_out, .variant = .auto, .floor_s = 1e-20 });
             }
         };
-        const abba = try runPairedAbbaLocal(&ctx, R, .{ .sc = &stg_cache, .x = x, .q1 = q1, .s1 = s1, .q2 = q2, .s2 = s2 });
-        _ = tracker.recordRow(sh.row, sh.name, sh.v2n, abba.v1_us, abba.v2_us, 100.0);
+        var rc: R = .{ .ctx = &ctx, .sc = &stg_cache, .x = x, .q_out = q_out, .s_out = s_out };
+        const parity = [_]harness.ParityBuffer{ harness.parityBuffer("q", q_out), harness.parityBuffer("s", s_out) };
+        _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, sh.name, &rc, R.encOld, R.encNew, &parity, .{});
     }
 
     // 8. GdnNormGateQuant M=64, HV=32
@@ -1927,44 +1846,32 @@ test "gpu-qwen4-staging-ports-abba: paired A/B/B/A speed gate vs real b07cbc0f t
         const y = try arena.allocTensor(&.{ m, 32, 128 }, .bfloat16);
         const z = try arena.allocTensor(&.{ m, 4096 }, .bfloat16);
         const nw = try arena.allocTensor(&.{128}, .bfloat16);
-        const q1 = try arena.allocTensor(&.{ m, 4096 }, .int8);
-        const s1 = try arena.allocTensor(&.{ 16, m }, .float32);
-        const q2 = try arena.allocTensor(&.{ m, 4096 }, .int8);
-        const s2 = try arena.allocTensor(&.{ 16, m }, .float32);
+        const q_out = try arena.allocTensor(&.{ m, 4096 }, .int8);
+        const s_out = try arena.allocTensor(&.{ 16, m }, .float32);
         harness.fillDeterministicBf16(y.hostSlice(u16).?, 0xA801, 1.2);
         harness.fillDeterministicBf16(z.hostSlice(u16).?, 0xA802, 1.5);
         harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0xA803, 0.8);
         const R = struct {
+            ctx: *qs.Context,
             sc: *qs.PipelineCache,
             y: qs.Tensor,
             z: qs.Tensor,
             nw: qs.Tensor,
-            q1: qs.Tensor,
-            s1: qs.Tensor,
-            q2: qs.Tensor,
-            s2: qs.Tensor,
-            pub fn timeRef(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| {
-                    _ = try stg.int8.encodeGdnNormGateQuant(c.dev, self.sc, &enc, .{ .y_in = self.y, .z_buf = self.z, .norm_w = self.nw, .q_out = self.q1, .s_out = self.s1, .z_off = 0, .eps = 1e-6, .floor_s = 1e-20 });
-                }
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
+            q_out: qs.Tensor,
+            s_out: qs.Tensor,
+            fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
+                _ = try stg.int8.encodeGdnNormGateQuant(self.ctx.dev, self.sc, enc, .{ .y_in = self.y, .z_buf = self.z, .norm_w = self.nw, .q_out = self.q_out, .s_out = self.s_out, .z_off = 0, .eps = 1e-6, .floor_s = 1e-20 });
             }
-            pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..BATCH_ITERS) |_| {
-                    _ = try gdn.encodeNormGateQuant(c.dev, &c.pipelines, &enc, .{ .y_in = self.y, .z_buf = self.z, .norm_w = self.nw, .q_out = self.q2, .s_out = self.s2, .z_off = 0, .eps = 1e-6, .floor_s = 1e-20 });
-                }
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0 / @as(f64, BATCH_ITERS);
+            fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
+                _ = try gdn.encodeNormGateQuant(self.ctx.dev, &self.ctx.pipelines, enc, .{ .y_in = self.y, .z_buf = self.z, .norm_w = self.nw, .q_out = self.q_out, .s_out = self.s_out, .z_off = 0, .eps = 1e-6, .floor_s = 1e-20 });
             }
         };
-        const abba = try runPairedAbbaLocal(&ctx, R, .{ .sc = &stg_cache, .y = y, .z = z, .nw = nw, .q1 = q1, .s1 = s1, .q2 = q2, .s2 = s2 });
-        _ = tracker.recordRow(8, "gdn_norm_gate_quant_M64", "gdn_norm_gate_quant_generic_bf16", abba.v1_us, abba.v2_us, 100.0);
+        var rc: R = .{ .ctx = &ctx, .sc = &stg_cache, .y = y, .z = z, .nw = nw, .q_out = q_out, .s_out = s_out };
+        const parity = [_]harness.ParityBuffer{ harness.parityBuffer("q", q_out), harness.parityBuffer("s", s_out) };
+        _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "gdn_norm_gate_quant_M64", &rc, R.encOld, R.encNew, &parity, .{});
     }
 
-    try tracker.finish(10, "qwen4_staging_ports");
+    try gate.finish(10, "qwen4_staging_ports");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }

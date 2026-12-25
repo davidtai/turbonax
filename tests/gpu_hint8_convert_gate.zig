@@ -16,7 +16,7 @@
 //!      dual-sentinel unmutated positive controls and strict non-sentinel kill counts) plus
 //!      explicit dropped-row verification for the bank block-core grid stride (`* 8u -> * 4u`).
 //!   4. Paired `A/B/B/A` speed gate vs verbatim v1 `hint8_convert_{bank,linear}.metal` via
-//!      `harness.SpeedGateTracker` (for M5 Ultra execution).
+//!      `harness.SpeedGate` (standard `microbench_core` timer; requires `-Dmicrobench=<dir>`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -1233,57 +1233,32 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (9/9)"
     std.debug.print("[HINT8-CONVERT] 3/3 compiled core-math GPU mutants killed (9/9): PASS\n", .{});
 }
 
-const AbbaTiming = struct { v1_us: f64, v2_us: f64 };
-
-fn runPairedAbbaLocal(ctx: *qs.Context, comptime Runner: type, r: Runner) !AbbaTiming {
-    var warm_ms: f64 = 0.0;
-    var warm_iters: usize = 0;
-    while (warm_ms < 50.0 and warm_iters < 100) : (warm_iters += 1) {
-        warm_ms += (try r.timeV1(ctx)) / 1000.0;
-        warm_ms += (try r.timeV2(ctx)) / 1000.0;
-    }
-    const N_PAIRS = 9;
-    var v1_samples: [N_PAIRS]f64 = undefined;
-    var v2_samples: [N_PAIRS]f64 = undefined;
-    for (0..N_PAIRS) |i| {
-        if ((i & 1) == 0) {
-            v1_samples[i] = try r.timeV1(ctx);
-            v2_samples[i] = try r.timeV2(ctx);
-        } else {
-            v2_samples[i] = try r.timeV2(ctx);
-            v1_samples[i] = try r.timeV1(ctx);
-        }
-    }
-    return .{
-        .v1_us = harness.medianUs(&v1_samples),
-        .v2_us = harness.medianUs(&v2_samples),
-    };
-}
-
-test "gpu-hint8-convert-abba: paired A/B/B/A speed gate vs v1 convert_bank and convert_linear" {
+test "gpu-hint8-convert-abba: standard speed gate vs v1 convert_bank and convert_linear" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
     var arena = try ctx.createArena(512 * 1024 * 1024);
     defer arena.deinit();
 
     var prng = std.Random.DefaultPrng.init(0x7480_c0a1_abba);
     const rnd = prng.random();
-    var tracker: harness.SpeedGateTracker = .{};
+    var gate: harness.SpeedGate = .{};
 
     // 1..3: Expert bank shapes `[64, 512, 2048]` (32,768 rows x K=2048, H=256)
     const bank_cases = [_]struct {
-        line: u32,
         name: []const u8,
-        v2_name: []const u8,
         src: quant.ConvertBankSource,
         g: u32,
         dt: qs.DType,
         bias: bool,
     }{
-        .{ .line = 1, .name = "bank_nvfp4_64x512x2048", .v2_name = "quant_convert_nvfp4_row_h256", .src = .nvfp4, .g = 16, .dt = .uint8, .bias = false },
-        .{ .line = 2, .name = "bank_mxfp8_64x512x2048", .v2_name = "quant_convert_mxfp8_row_h256", .src = .mxfp8, .g = 32, .dt = .uint8, .bias = false },
-        .{ .line = 3, .name = "bank_a8bf16_64x512x2048", .v2_name = "quant_convert_affine8_bf16_row_h256", .src = .affine8, .g = 64, .dt = .bfloat16, .bias = true },
+        .{ .name = "bank_nvfp4_64x512x2048", .src = .nvfp4, .g = 16, .dt = .uint8, .bias = false },
+        .{ .name = "bank_mxfp8_64x512x2048", .src = .mxfp8, .g = 32, .dt = .uint8, .bias = false },
+        .{ .name = "bank_a8bf16_64x512x2048", .src = .affine8, .g = 64, .dt = .bfloat16, .bias = true },
     };
 
     for (bank_cases) |bc| {
@@ -1298,10 +1273,8 @@ test "gpu-hint8-convert-abba: paired A/B/B/A speed gate vs v1 convert_bank and c
         const w_t = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(w_cols) }, .uint32);
         const sc_t = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(sc_cols) }, bc.dt);
         const bi_t: ?qs.Tensor = if (bc.bias) try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(sc_cols) }, bc.dt) else null;
-        const q_v1 = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(k) }, .int8);
-        const s_v1 = try arena.allocTensor(&.{ @intCast(e), @intCast(n) }, .float32);
-        const q_v2 = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(k) }, .int8);
-        const s_v2 = try arena.allocTensor(&.{ @intCast(e), @intCast(n) }, .float32);
+        const q_out = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(k) }, .int8);
+        const s_out = try arena.allocTensor(&.{ @intCast(e), @intCast(n) }, .float32);
 
         for (w_t.hostSlice(u32).?) |*x| x.* = if (bc.src == .mxfp8) 0x38B838B8 else rnd.int(u32);
         if (bc.dt == .uint8) {
@@ -1338,62 +1311,46 @@ test "gpu-hint8-convert-abba: paired A/B/B/A speed gate vs v1 convert_bank and c
                 n_ins = 3;
             },
         }
-        const outs_v1 = [_]qs.Tensor{ q_v1, s_v1 };
-        var v1 = try compileV1ConvertBank(allocator, &ctx, bc.src, k, h, row_nsg, bc.g, bc.dt, bc.bias, ins_buf[0..n_ins], &outs_v1);
+        const outs = [_]qs.Tensor{ q_out, s_out };
+        var v1 = try compileV1ConvertBank(allocator, &ctx, bc.src, k, h, row_nsg, bc.g, bc.dt, bc.bias, ins_buf[0..n_ins], &outs);
         defer v1.deinit(allocator);
 
-        const v2_spec: quant.ConvertBankSpec = .{ .source = bc.src, .w = w_t, .sc = sc_t, .bi = bi_t, .q = q_v2, .s = s_v2, .h = h };
-        const Runner = struct {
+        const v2_spec: quant.ConvertBankSpec = .{ .source = bc.src, .w = w_t, .sc = sc_t, .bi = bi_t, .q = q_out, .s = s_out, .h = h };
+        const BankTimingCtx = struct {
+            ctx: *qs.Context,
             v1p: *const V1Compiled,
             ins_: []const qs.Tensor,
             outs_: []const qs.Tensor,
             grid: [3]u32,
             tg: [3]u32,
             v2s: quant.ConvertBankSpec,
-            pub fn runV1(self: @This(), c: *qs.Context) !void {
-                var cb = try c.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, self.tg, null);
-                enc.end();
-                _ = try cb.commitAndWait();
+
+            fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, self.tg, null);
             }
-            pub fn runV2(self: @This(), c: *qs.Context) !void {
-                var cb = try c.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                _ = try quant.encodeConvertBank(c.dev, &c.pipelines, &enc, self.v2s);
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-            pub fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, self.tg, null);
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-            }
-            pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                _ = try quant.encodeConvertBank(c.dev, &c.pipelines, &enc, self.v2s);
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                _ = try quant.encodeConvertBank(self.ctx.dev, &self.ctx.pipelines, enc, self.v2s);
             }
         };
-        const r = Runner{ .v1p = &v1, .ins_ = ins_buf[0..n_ins], .outs_ = &outs_v1, .grid = .{ n_tgs * tg_threads, 1, 1 }, .tg = .{ tg_threads, 1, 1 }, .v2s = v2_spec };
-        try r.runV1(&ctx);
-        try r.runV2(&ctx);
-        try std.testing.expectEqualSlices(i8, q_v1.hostSlice(i8).?, q_v2.hostSlice(i8).?);
-        try std.testing.expectEqualSlices(u32, s_v1.hostSlice(u32).?, s_v2.hostSlice(u32).?);
-
-        const abba = try runPairedAbbaLocal(&ctx, Runner, r);
-        _ = tracker.recordRow(bc.line, bc.name, bc.v2_name, abba.v1_us, abba.v2_us, 100.0);
+        const tctx: BankTimingCtx = .{
+            .ctx = &ctx,
+            .v1p = &v1,
+            .ins_ = ins_buf[0..n_ins],
+            .outs_ = &outs,
+            .grid = .{ n_tgs * tg_threads, 1, 1 },
+            .tg = .{ tg_threads, 1, 1 },
+            .v2s = v2_spec,
+        };
+        const parity_bufs = [_]harness.ParityBuffer{
+            harness.parityBuffer("q", q_out),
+            harness.parityBuffer("s", s_out),
+        };
+        _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, bc.name, &tctx, BankTimingCtx.runOld, BankTimingCtx.runNew, &parity_bufs, .{});
     }
 
     // 4..7: Linear shapes (`[4096, 2048]` block/row, `[4096, 4096]` block/row, `[2048, 8192]` row)
     const lin_cases = [_]struct {
-        line: u32,
         name: []const u8,
-        v2_name: []const u8,
         src: quant.ConvertLinearSource,
         lay: quant.ConvertLayout,
         n: u32,
@@ -1402,10 +1359,10 @@ test "gpu-hint8-convert-abba: paired A/B/B/A speed gate vs v1 convert_bank and c
         dt: qs.DType,
         bias: bool,
     }{
-        .{ .line = 4, .name = "lin_mxfp8_blk_4096x2048", .v2_name = "quant_convert_mxfp8_block_h256", .src = .mxfp8, .lay = .block, .n = 4096, .k = 2048, .g = 32, .dt = .uint8, .bias = false },
-        .{ .line = 5, .name = "lin_mxfp8_row_4096x2048", .v2_name = "quant_convert_mxfp8_row_h256", .src = .mxfp8, .lay = .row, .n = 4096, .k = 2048, .g = 32, .dt = .uint8, .bias = false },
-        .{ .line = 6, .name = "lin_a8bf16_blk_4096x4096", .v2_name = "quant_convert_affine8_bf16_block_h256", .src = .affine8, .lay = .block, .n = 4096, .k = 4096, .g = 64, .dt = .bfloat16, .bias = true },
-        .{ .line = 7, .name = "lin_a8f16_row_2048x8192", .v2_name = "quant_convert_affine8_f16_row_h256", .src = .affine8, .lay = .row, .n = 2048, .k = 8192, .g = 64, .dt = .float16, .bias = true },
+        .{ .name = "lin_mxfp8_blk_4096x2048", .src = .mxfp8, .lay = .block, .n = 4096, .k = 2048, .g = 32, .dt = .uint8, .bias = false },
+        .{ .name = "lin_mxfp8_row_4096x2048", .src = .mxfp8, .lay = .row, .n = 4096, .k = 2048, .g = 32, .dt = .uint8, .bias = false },
+        .{ .name = "lin_a8bf16_blk_4096x4096", .src = .affine8, .lay = .block, .n = 4096, .k = 4096, .g = 64, .dt = .bfloat16, .bias = true },
+        .{ .name = "lin_a8f16_row_2048x8192", .src = .affine8, .lay = .row, .n = 2048, .k = 8192, .g = 64, .dt = .float16, .bias = true },
     };
 
     for (lin_cases) |lc| {
@@ -1415,13 +1372,8 @@ test "gpu-hint8-convert-abba: paired A/B/B/A speed gate vs v1 convert_bank and c
         const w_t = try arena.allocTensor(&.{ @intCast(lc.n), @intCast(w_cols) }, .uint32);
         const sc_t = try arena.allocTensor(&.{ @intCast(lc.n), @intCast(sc_cols) }, lc.dt);
         const bi_t: ?qs.Tensor = if (lc.bias) try arena.allocTensor(&.{ @intCast(lc.n), @intCast(sc_cols) }, lc.dt) else null;
-        const q_v1 = try arena.allocTensor(&.{ @intCast(lc.n), @intCast(lc.k) }, .int8);
-        const q_v2 = try arena.allocTensor(&.{ @intCast(lc.n), @intCast(lc.k) }, .int8);
-        const s_v1 = if (lc.lay == .row)
-            try arena.allocTensor(&.{@intCast(lc.n)}, .float32)
-        else
-            try arena.allocTensor(&.{ @intCast(lc.k / 256), @intCast(lc.n) }, .float32);
-        const s_v2 = if (lc.lay == .row)
+        const q_out = try arena.allocTensor(&.{ @intCast(lc.n), @intCast(lc.k) }, .int8);
+        const s_out = if (lc.lay == .row)
             try arena.allocTensor(&.{@intCast(lc.n)}, .float32)
         else
             try arena.allocTensor(&.{ @intCast(lc.k / 256), @intCast(lc.n) }, .float32);
@@ -1440,55 +1392,42 @@ test "gpu-hint8-convert-abba: paired A/B/B/A speed gate vs v1 convert_bank and c
         const rot_smem = (row_flag == 2 and lc.k <= 4096);
         const n_tgs: u32 = if (row_flag == 2) lc.n else (lc.n * (lc.k / 256) + 7) / 8;
         const ins_v1 = [_]qs.Tensor{ w_t, sc_t, bi_t orelse sc_t };
-        const outs_v1 = [_]qs.Tensor{ q_v1, s_v1 };
-        var v1 = try compileV1ConvertLinear(allocator, &ctx, lc.src == .mxfp8, row_flag, rot_smem, lc.n, lc.k, lc.g, 256, lc.dt, lc.bias, &ins_v1, &outs_v1);
+        const outs = [_]qs.Tensor{ q_out, s_out };
+        var v1 = try compileV1ConvertLinear(allocator, &ctx, lc.src == .mxfp8, row_flag, rot_smem, lc.n, lc.k, lc.g, 256, lc.dt, lc.bias, &ins_v1, &outs);
         defer v1.deinit(allocator);
 
-        const v2_spec: quant.ConvertLinearSpec = .{ .source = lc.src, .layout = lc.lay, .w = w_t, .sc = sc_t, .bi = bi_t, .q = q_v2, .s = s_v2, .group_size = lc.g };
-        const Runner = struct {
+        const v2_spec: quant.ConvertLinearSpec = .{ .source = lc.src, .layout = lc.lay, .w = w_t, .sc = sc_t, .bi = bi_t, .q = q_out, .s = s_out, .group_size = lc.g };
+        const LinTimingCtx = struct {
+            ctx: *qs.Context,
             v1p: *const V1Compiled,
             ins_: []const qs.Tensor,
             outs_: []const qs.Tensor,
             grid: [3]u32,
             v2s: quant.ConvertLinearSpec,
-            pub fn runV1(self: @This(), c: *qs.Context) !void {
-                var cb = try c.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, .{ 256, 1, 1 }, null);
-                enc.end();
-                _ = try cb.commitAndWait();
+
+            fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, .{ 256, 1, 1 }, null);
             }
-            pub fn runV2(self: @This(), c: *qs.Context) !void {
-                var cb = try c.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                _ = try quant.encodeConvertLinear(c.dev, &c.pipelines, &enc, self.v2s);
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-            pub fn timeV1(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                try qs.custom_kernel.dispatchPsoRw(c.dev, &c.pipelines, &enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, .{ 256, 1, 1 }, null);
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-            }
-            pub fn timeV2(self: @This(), c: *qs.Context) !f64 {
-                var cb = try c.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                _ = try quant.encodeConvertLinear(c.dev, &c.pipelines, &enc, self.v2s);
-                enc.end();
-                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                _ = try quant.encodeConvertLinear(self.ctx.dev, &self.ctx.pipelines, enc, self.v2s);
             }
         };
-        const r = Runner{ .v1p = &v1, .ins_ = &ins_v1, .outs_ = &outs_v1, .grid = .{ n_tgs * 256, 1, 1 }, .v2s = v2_spec };
-        try r.runV1(&ctx);
-        try r.runV2(&ctx);
-        try std.testing.expectEqualSlices(i8, q_v1.hostSlice(i8).?, q_v2.hostSlice(i8).?);
-        try std.testing.expectEqualSlices(u32, s_v1.hostSlice(u32).?, s_v2.hostSlice(u32).?);
-
-        const abba = try runPairedAbbaLocal(&ctx, Runner, r);
-        _ = tracker.recordRow(lc.line, lc.name, lc.v2_name, abba.v1_us, abba.v2_us, 100.0);
+        const tctx: LinTimingCtx = .{
+            .ctx = &ctx,
+            .v1p = &v1,
+            .ins_ = &ins_v1,
+            .outs_ = &outs,
+            .grid = .{ n_tgs * 256, 1, 1 },
+            .v2s = v2_spec,
+        };
+        const parity_bufs = [_]harness.ParityBuffer{
+            harness.parityBuffer("q", q_out),
+            harness.parityBuffer("s", s_out),
+        };
+        _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, lc.name, &tctx, LinTimingCtx.runOld, LinTimingCtx.runNew, &parity_bufs, .{});
     }
 
-    try tracker.finish(7, "hint8_convert");
+    try gate.finish(7, "hint8_convert");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }

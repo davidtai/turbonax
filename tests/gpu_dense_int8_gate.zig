@@ -7,7 +7,7 @@
 //!     `src/w8a8/hint8_decode_narrow.metal`)
 //! Plus served-domain edge shapes (tail N=1664 on BN=128, MIN_M=1, M=17, MAX_M=32, xs_blk_major=true, max served K=4096),
 //! independent CPU `w8a8_block_f64` oracle (0-ULP on both cores), 1 compiled GPU mutant per core
-//! via `gpu_gate_harness.runGpuMutantSuite`, and >=60 ms warmup paired A/B/B/A speed gate.
+//! via `gpu_gate_harness.runGpuMutantSuite`, and standard per-row speed gating via `gpu_gate_harness`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -20,17 +20,6 @@ const bf64 = @import("v1_w8a8_block_f64");
 const v1_gemm_src = @embedFile("v1_gemm_metal");
 const v1_narrow_src = @embedFile("v1_hint8_decode_narrow_metal");
 const v1_mpp_header = @embedFile("v1_mpp_metal");
-
-const ABBA_ROUNDS = harness.ABBA_ROUNDS;
-const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
-const ABBA_CALLS_PER_ARM = harness.ABBA_CALLS_PER_ARM;
-const WARMUP_MIN_NS: i128 = 60 * std.time.ns_per_ms;
-
-fn monotonicNs() i128 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * std.time.ns_per_s + @as(i128, ts.nsec);
-}
 
 fn toQsMathMode(m: table.MathMode) qs.MathMode {
     return switch (m) {
@@ -226,72 +215,6 @@ pub fn runDenseInt8HostContractTests() !void {
     try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&dn.DENSE_NARROW_CONTRACT, .metal, &bad_narrow, false));
 }
 
-fn timeFoldOnceUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1Compiled,
-    sched: dense.DenseFoldSchedule,
-    x: qs.Tensor,
-    w: qs.Tensor,
-    xs: qs.Tensor,
-    ws: qs.Tensor,
-    y: qs.Tensor,
-    grid_th: [3]u32,
-    tg_th: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try dense.encodeDenseFold(ctx.dev, &ctx.pipelines, &enc, .{
-            .x = x,
-            .w = w,
-            .xs = xs,
-            .ws = ws,
-            .y = y,
-            .schedule = sched,
-        });
-    } else {
-        const ins = [_]qs.Tensor{ x, w, xs, ws };
-        const outs = [_]qs.Tensor{y};
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, grid_th, tg_th, null);
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
-fn timeNarrowOnceUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1Compiled,
-    xs_blk_major: bool,
-    xq: qs.Tensor,
-    wq: qs.Tensor,
-    xs: qs.Tensor,
-    ws: qs.Tensor,
-    y: qs.Tensor,
-    grid_th: [3]u32,
-    tg_th: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try dense.encodeDenseNarrow(ctx.dev, &ctx.pipelines, &enc, .{
-            .xq = xq,
-            .wq = wq,
-            .xs = xs,
-            .ws = ws,
-            .y = y,
-            .xs_blk_major = xs_blk_major,
-        });
-    } else {
-        const ins = [_]qs.Tensor{ xq, wq, xs, ws };
-        const outs = [_]qs.Tensor{y};
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, grid_th, tg_th, null);
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
 const FoldMutCtx = struct {
     x: qs.Tensor,
     w: qs.Tensor,
@@ -383,8 +306,8 @@ fn verifyFoldShape(
     math_mode: qs.MathMode,
     seed: u64,
     comptime run_timing: bool,
-    out_v1_us: ?*f64,
-    out_v2_us: ?*f64,
+    speed_gate: ?*harness.SpeedGate,
+    row_label: []const u8,
 ) !void {
     try arena.reset();
     const nb: u32 = k_dim / dense.dense_fold.FB_BLOCK;
@@ -427,25 +350,57 @@ fn verifyFoldShape(
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(y1, y2, "dense_fold.y"));
 
     if (run_timing) {
-        const t0 = monotonicNs();
-        while (monotonicNs() - t0 < WARMUP_MIN_NS) {
-            _ = try timeFoldOnceUs(ctx, false, &v1, sched, x, w, xs, ws, y1.view, grid_th, tg_th);
-            _ = try timeFoldOnceUs(ctx, true, &v1, sched, x, w, xs, ws, y2.view, grid_th, tg_th);
-        }
-        var s_v1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-        var s_v2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-        var si: usize = 0;
-        for (0..ABBA_ROUNDS) |_| {
-            for (0..ABBA_ITERS_PER_ROUND) |_| {
-                s_v1[si] = try timeFoldOnceUs(ctx, false, &v1, sched, x, w, xs, ws, y1.view, grid_th, tg_th);
-                s_v2[si] = try timeFoldOnceUs(ctx, true, &v1, sched, x, w, xs, ws, y2.view, grid_th, tg_th);
-                s_v2[si + 1] = try timeFoldOnceUs(ctx, true, &v1, sched, x, w, xs, ws, y2.view, grid_th, tg_th);
-                s_v1[si + 1] = try timeFoldOnceUs(ctx, false, &v1, sched, x, w, xs, ws, y1.view, grid_th, tg_th);
-                si += 2;
+        const Arm = struct {
+            ctx: *qs.Context,
+            v1: *const V1Compiled,
+            sched: dense.DenseFoldSchedule,
+            x: qs.Tensor,
+            w: qs.Tensor,
+            xs: qs.Tensor,
+            ws: qs.Tensor,
+            y: qs.Tensor,
+            grid_th: [3]u32,
+            tg_th: [3]u32,
+
+            fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                const a_ins = [_]qs.Tensor{ a.x, a.w, a.xs, a.ws };
+                const a_outs = [_]qs.Tensor{a.y};
+                try qs.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, enc, a.v1.pso, a.v1.gen.shape_infos, &a_ins, &a_outs, a.grid_th, a.tg_th, null);
             }
-        }
-        out_v1_us.?.* = harness.medianUs(&s_v1);
-        out_v2_us.?.* = harness.medianUs(&s_v2);
+            fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                _ = try dense.encodeDenseFold(a.ctx.dev, &a.ctx.pipelines, enc, .{
+                    .x = a.x,
+                    .w = a.w,
+                    .xs = a.xs,
+                    .ws = a.ws,
+                    .y = a.y,
+                    .schedule = a.sched,
+                });
+            }
+        };
+        const pbufs = [_]harness.ParityBuffer{.{ .name = "dense_fold.y", .bytes = std.mem.sliceAsBytes(y2.view.hostSlice(u16).?) }};
+        _ = try harness.runStandardSpeedRow(
+            allocator,
+            speed_gate.?,
+            ctx,
+            row_label,
+            Arm{
+                .ctx = ctx,
+                .v1 = &v1,
+                .sched = sched,
+                .x = x,
+                .w = w,
+                .xs = xs,
+                .ws = ws,
+                .y = y2.view,
+                .grid_th = grid_th,
+                .tg_th = tg_th,
+            },
+            Arm.encOld,
+            Arm.encNew,
+            &pbufs,
+            .{},
+        );
     }
 }
 
@@ -466,8 +421,8 @@ fn verifyNarrowShape(
     math_mode: qs.MathMode,
     seed: u64,
     comptime run_timing: bool,
-    out_v1_us: ?*f64,
-    out_v2_us: ?*f64,
+    speed_gate: ?*harness.SpeedGate,
+    row_label: []const u8,
 ) !void {
     try arena.reset();
     const nb: u32 = k_dim / dense.dense_narrow.FB_BLOCK;
@@ -513,25 +468,57 @@ fn verifyNarrowShape(
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(y1, y2, "dense_narrow.y"));
 
     if (run_timing) {
-        const t0 = monotonicNs();
-        while (monotonicNs() - t0 < WARMUP_MIN_NS) {
-            _ = try timeNarrowOnceUs(ctx, false, &v1, xs_blk_major, xq, wq, xs, ws, y1.view, grid_th, tg_th);
-            _ = try timeNarrowOnceUs(ctx, true, &v1, xs_blk_major, xq, wq, xs, ws, y2.view, grid_th, tg_th);
-        }
-        var s_v1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-        var s_v2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-        var si: usize = 0;
-        for (0..ABBA_ROUNDS) |_| {
-            for (0..ABBA_ITERS_PER_ROUND) |_| {
-                s_v1[si] = try timeNarrowOnceUs(ctx, false, &v1, xs_blk_major, xq, wq, xs, ws, y1.view, grid_th, tg_th);
-                s_v2[si] = try timeNarrowOnceUs(ctx, true, &v1, xs_blk_major, xq, wq, xs, ws, y2.view, grid_th, tg_th);
-                s_v2[si + 1] = try timeNarrowOnceUs(ctx, true, &v1, xs_blk_major, xq, wq, xs, ws, y2.view, grid_th, tg_th);
-                s_v1[si + 1] = try timeNarrowOnceUs(ctx, false, &v1, xs_blk_major, xq, wq, xs, ws, y1.view, grid_th, tg_th);
-                si += 2;
+        const Arm = struct {
+            ctx: *qs.Context,
+            v1: *const V1Compiled,
+            xs_blk_major: bool,
+            xq: qs.Tensor,
+            wq: qs.Tensor,
+            xs: qs.Tensor,
+            ws: qs.Tensor,
+            y: qs.Tensor,
+            grid_th: [3]u32,
+            tg_th: [3]u32,
+
+            fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                const a_ins = [_]qs.Tensor{ a.xq, a.wq, a.xs, a.ws };
+                const a_outs = [_]qs.Tensor{a.y};
+                try qs.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, enc, a.v1.pso, a.v1.gen.shape_infos, &a_ins, &a_outs, a.grid_th, a.tg_th, null);
             }
-        }
-        out_v1_us.?.* = harness.medianUs(&s_v1);
-        out_v2_us.?.* = harness.medianUs(&s_v2);
+            fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                _ = try dense.encodeDenseNarrow(a.ctx.dev, &a.ctx.pipelines, enc, .{
+                    .xq = a.xq,
+                    .wq = a.wq,
+                    .xs = a.xs,
+                    .ws = a.ws,
+                    .y = a.y,
+                    .xs_blk_major = a.xs_blk_major,
+                });
+            }
+        };
+        const pbufs = [_]harness.ParityBuffer{.{ .name = "dense_narrow.y", .bytes = std.mem.sliceAsBytes(y2.view.hostSlice(u16).?) }};
+        _ = try harness.runStandardSpeedRow(
+            allocator,
+            speed_gate.?,
+            ctx,
+            row_label,
+            Arm{
+                .ctx = ctx,
+                .v1 = &v1,
+                .xs_blk_major = xs_blk_major,
+                .xq = xq,
+                .wq = wq,
+                .xs = xs,
+                .ws = ws,
+                .y = y2.view,
+                .grid_th = grid_th,
+                .tg_th = tg_th,
+            },
+            Arm.encOld,
+            Arm.encNew,
+            &pbufs,
+            .{},
+        );
     }
 }
 
@@ -736,7 +723,7 @@ fn runEdgeCases(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena
             8000 + idx * 17,
             false,
             null,
-            null,
+            "",
         );
     }
 
@@ -770,13 +757,17 @@ fn runEdgeCases(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena
             9000 + idx * 19,
             false,
             null,
-            null,
+            "",
         );
     }
     std.debug.print("  [DENSE-EDGE] fold(MIN_M=1/tail-N=1664/K=4096) + narrow(MIN_M=1/M=17/MAX_M=32/xs_blk_major=true) 0-ULP PASS\n", .{});
 }
 
 pub fn runDenseInt8PerRowVerification(comptime run_timing: bool) !void {
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (run_timing and !speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -785,11 +776,12 @@ pub fn runDenseInt8PerRowVerification(comptime run_timing: bool) !void {
     var arena = try ctx.createArena(1280 * 1024 * 1024);
     defer arena.deinit();
 
-    var speed_gate: harness.SpeedGateTracker = .{};
+    var speed_gate: harness.SpeedGate = .{};
     var rows_tested: usize = 0;
+    var timed_rows: usize = 0;
 
     std.debug.print("\n=== TurboNAX PR #2 Dense INT8 Served-Dispatch Verification (17 rows; {s}) ===\n", .{
-        if (run_timing) "0-ULP + >=60ms warmup A/B/B/A" else "0-ULP Parity + Edge + Oracle + Mutants",
+        if (run_timing) "0-ULP + standard per-row speed gate" else "0-ULP Parity + Edge + Oracle + Mutants",
     });
 
     for (table.ROWS) |row| {
@@ -797,13 +789,11 @@ pub fn runDenseInt8PerRowVerification(comptime run_timing: bool) !void {
         const v2_id = row.v2_graph orelse return error.MissingV2Graph;
         rows_tested += 1;
 
-        var row_w_v1: f64 = 0.0;
-        var row_w_v2: f64 = 0.0;
-        var row_w_sum: f64 = 0.0;
-
         for (row.shapes) |sh| {
-            var v1_us: f64 = 0.0;
-            var v2_us: f64 = 0.0;
+            var lbl_buf: [160]u8 = undefined;
+            const row_label = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:M{d}xN{d}xK{d}", .{
+                row.record_line, v2_id, sh.m_dim, sh.n_dim, sh.k_dim,
+            }) catch v2_id;
             const seed = @as(u64, row.record_line) * 1009 + @as(u64, sh.m_dim) * 17 + sh.n_dim;
             if (row.family == .dense_i8_fold) {
                 const s = row.dense_i8_fold orelse return error.MissingDenseFoldSpec;
@@ -825,8 +815,8 @@ pub fn runDenseInt8PerRowVerification(comptime run_timing: bool) !void {
                     toQsMathMode(row.math_mode),
                     seed,
                     run_timing,
-                    if (run_timing) &v1_us else null,
-                    if (run_timing) &v2_us else null,
+                    if (run_timing) &speed_gate else null,
+                    row_label,
                 );
             } else {
                 const s = row.dense_i8_narrow orelse return error.MissingDenseNarrowSpec;
@@ -847,29 +837,25 @@ pub fn runDenseInt8PerRowVerification(comptime run_timing: bool) !void {
                     toQsMathMode(row.math_mode),
                     seed,
                     run_timing,
-                    if (run_timing) &v1_us else null,
-                    if (run_timing) &v2_us else null,
+                    if (run_timing) &speed_gate else null,
+                    row_label,
                 );
             }
             if (run_timing) {
-                const wt: f64 = @floatFromInt(sh.count);
-                row_w_v1 += v1_us * wt;
-                row_w_v2 += v2_us * wt;
-                row_w_sum += wt;
+                timed_rows += 1;
             } else {
                 std.debug.print("  [DENSE-0ULP] L{d:<3} {s:<44} M={d:<5} N={d:<5} K={d:<4} cnt={d:<3} PASS\n", .{
                     row.record_line, row.base_name, sh.m_dim, sh.n_dim, sh.k_dim, sh.count,
                 });
             }
         }
-        if (run_timing) {
-            _ = speed_gate.recordRow(row.record_line, row.base_name, v2_id, row_w_v1 / row_w_sum, row_w_v2 / row_w_sum, row_w_sum);
-        }
     }
     try std.testing.expectEqual(@as(usize, 17), rows_tested);
     try runEdgeCases(allocator, &ctx, &arena);
     try runOracleAndMutants(allocator, &ctx, &arena);
     if (run_timing) {
-        try speed_gate.finish(17, "dense_int8");
+        try speed_gate.finish(timed_rows, "dense_int8");
+        try harness.doneSpeedGate();
+        speed_done = true;
     }
 }

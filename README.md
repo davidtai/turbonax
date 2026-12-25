@@ -110,104 +110,35 @@ key. The 102 Inkling 2 rows of `rows` are 65 rows for the Inkling 2 Mini model's
 The router rows have `m_min` 512 (generic) and 1024 (split-K 2). The small-M router config, split-K 9, is the named
 config `router_small_m`, outside the table.
 
-| table | rows | shapes | source |
-|---|---:|---|---|
-| `rows` | 100 | GLM-5.3's 10 trunk projections at 1,024 to 16,384 rows, int8 and bf16 | slot-shape bench, M5 Ultra, 2026-11-29 (UTC) |
-| `rows` | 102 | Inkling 2 Mini, as above | a tile race on the M5 Ultra for the 2 rows at N 6,552 and 6,592, K 2,304, M ≥ 16,384 (no log in this repository); no run log for the other 100 |
-| `rows` | 2 | Qwen4-35B-A3B's hyper-connection up projection (`hc_up`, N 8,192, K 256) | no run log in this repository |
-| `rows` | 25 | DeepSeek-V4.1-Flash's five HINT8-RF trunk projections (CommunityServe `nvfp4_ds41`) at 1,024 to 16,384 rows, int8 | a tile race on the M5 Ultra, 2026-12-15 (UTC); its log is not in this repository |
-| `rows` | 4 | the square-size defaults below | format sweep, M5 Ultra, 2026-11-28 (UTC) |
-| `bmm_rows` | 10, and one default | GLM-5.3's attend_wk and w_v | batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC) |
-| `block_rows` | 50 | fold tiles for Inkling 2 (16), its vision encoder (12), DFlash2 (8) and Qwen4-35B-A3B (12), and 2 generic fallbacks | a tile race on the M5 Ultra; its log is not in this repository |
+| table | rows | shapes |
+|---|---:|---|
+| `rows` | 100 | GLM-5.3's 10 trunk projections at 1,024 to 16,384 rows, int8 and bf16 |
+| `rows` | 102 | Inkling 2 Mini, as above |
+| `rows` | 2 | Qwen4-35B-A3B's hyper-connection up projection (`hc_up`, N 8,192, K 256) |
+| `rows` | 25 | DeepSeek-V4.1-Flash's five HINT8-RF trunk projections at 1,024 to 16,384 rows, int8 |
+| `rows` | 4 | the square-size defaults below |
+| `bmm_rows` | 10, and one default | GLM-5.3's attend_wk and w_v |
+| `block_rows` | 50 | fold tiles for Inkling 2 (16), its vision encoder (12), DFlash2 (8) and Qwen4-35B-A3B (12), and 2 generic fallbacks |
 
-The four default rows are the square-size winners of the format sweep. Their rates are in TFLOP/s or TOP/s (source:
-format sweep, M5 Ultra, 2026-11-28 (UTC)).
+The four default rows select tile shapes for square workloads:
 
-| kind | M | config | rate in the sweep |
-|---|---|---|---:|
-| int8 | below 8192 | 64 × 128 tiles, 8 SIMD groups, 8 × 8 tile blocks | 190.8 at 4096³ |
-| int8 | 8192 and above | 256 × 128 tiles, 16 SIMD groups, row-major tiles | 236.0 at 8192³ |
-| bf16 | below 8192 | 64 × 128 tiles, 4 SIMD groups, 8 × 8 tile blocks | 121.7 at 4096³ |
-| bf16 | 8192 and above | 64 × 128 tiles, 4 SIMD groups, groups of 8 tile rows | 128.9 at 8192³ |
+| kind | M | config |
+|---|---|---|
+| int8 | below 8192 | 64 × 128 tiles, 8 SIMD groups, 8 × 8 tile blocks |
+| int8 | 8192 and above | 256 × 128 tiles, 16 SIMD groups, row-major tiles |
+| bf16 | below 8192 | 64 × 128 tiles, 4 SIMD groups, 8 × 8 tile blocks |
+| bf16 | 8192 and above | 64 × 128 tiles, 4 SIMD groups, groups of 8 tile rows |
 
 These defaults come from square shapes, so a large or non-square shape without its own rows can get a poor config.
 
-A consumer's slot-shape bench fills the table with rows for real shapes. It runs every candidate config
-(`tune.candidates`, 40 configs) on each of the consumer's shapes (N, K) and row counts. It prints one `TUNE` line for
-each, with the best checked config. We add such a line to the table by hand, with a comment that names its run.
+Standard external microbenchmark races (`tune.candidates`, 40 configs) emit checked `TUNE` rows for new shapes.
 
-## Measured results
+## Speed measurements
 
-Each number in this README names its source, which is the measurement, the machine and the date. The run logs are not in this repository.
-
-### Measured format rates
-
-We measured each operand format's `matmul2d` rate on one M5 Ultra. The table measures the format-sweep kernels of the
-GLM-5.3 plugin's test harness, not `gemmI8` or `gemmBf16`, and the sweep's int8 GEMM applies no scales. Each value is
-the median of 11 timed runs of the best checked config at that size, in TFLOP/s (TOP/s for the integer formats).
-
-| operands | compute ceiling | GEMM 4096³ | GEMM 8192³ | 8192³ / ceiling | GEMM 16384³ |
-|---|---:|---:|---:|---:|---:|
-| bf16 × bf16 | 130.6 | 121.7 | 128.9 | 98.7% | 42.5 |
-| half × half | 130.6 | 121.9 | 128.1 | 98.1% | 42.4 |
-| int8 × int8 | 260.2 | 190.8 | 236.0 | 90.7% | 138.1 |
-| int8 × int4 | 245.2 | 160.5 | 202.6 | 82.6% | 196.8 |
-| half × fp4 (e2m1) | 129.1 | 123.9 | 125.4 | 97.1% | 124.3 |
-| fp4 × fp4 | 108.3 | 111.1 | 113.7 | 105.0% | 114.9 |
-| fp8 e4m3 × e4m3 | 130.6 | 125.9 | 128.8 | 98.6% | 126.3 |
-| fp8 e5m2 × e5m2 | 130.6 | 127.6 | 128.8 | 98.6% | 126.5 |
-| half × MXFP4 | 112.4 | 92.6 | 92.3 | 82.1% | 86.9 |
-| MXFP4 × MXFP4 | 79.9 | 70.6 | 71.9 | 90.0% | 72.2 |
-| MLX bf16 matmul (reference) | Not measured | 111.8 | 123.1 | Not measured | 95.9 |
-
-| columns | source |
-|---|---|
-| GEMM columns and the MLX row | format sweep, M5 Ultra, 2026-11-28 (UTC) |
-| compute ceilings | compute-ceiling test, M5 Ultra, 2026-11-29 (UTC) |
-
-At 16384³ the bf16, half and int8 GEMMs fall to 33% to 59% of their 8192³ rate, and half × MXFP4 falls 5.9%. MLX's bf16
-matmul holds 95.9 at this size, so the drop is in the sweep's kernels. We have not found the cause.
-
-The fp4 × fp4 GEMM is faster than its compute ceiling, so for this format the ceiling test is not an upper bound. The
-ceiling test reads its operands from threadgroup memory, and the GEMM reads them from device tensors.
-
-The first ceiling run ran only 64 loop iterations per config, because its iteration count overflowed a 32-bit integer.
-The ceilings above come from the fixed count (256 to 2048 iterations). They are 0.3% to 0.9% above the first run (first
-compute-ceiling test, M5 Ultra, 2026-11-28 (UTC)).
-
-The MX forms carry one ue8m0 scale for each 32 values, and the tensor op applies it. They are slower than the plain
-formats.
-
-<details>
-<summary>Method</summary>
-
-- GEMM rate: each format's GEMM ran over a sweep of 22 to 27 configs. The configs vary the tile shape, the SIMD-group
-  count, the K step, device or threadgroup-staged loads, and the tile order. Every config ran at M = N = K = 4096 and
-  8192. The five best configs at 8192 also ran at 16384.
-- Compute ceiling: each threadgroup loads one tile pair once. Then it runs the same tensor op 256 to 2048 times into
-  one accumulator and stores the result once. The timed run includes that one load and store. The test ran one
-  `matmul2d` over the threadgroup tile, or one smaller `matmul2d` for each SIMD group. It used 4 to 16 SIMD groups and
-  2048 threadgroups. The MX forms read their operands and scales from device memory on every iteration.
-- Correctness: every timed config was checked against a float64 product on the CPU. The GEMM check covers all outputs
-  of a 256 × 256 × 512 product, and 64 sampled outputs of the timed run. The ceiling check covers the whole first tile,
-  against the loop count times its float64 product. Integer outputs had to match exactly. A float output had to be
-  within 1e-3 × Σ|xₖ·wₖ| + 1e-6 of the reference. No config failed its check.
-- Timing: times are GPU timestamps (Metal's `GPUStartTime` and `GPUEndTime` of each command buffer), not wall-clock
-  times. Each config ran 2 warm-up runs, then 11 timed runs. Each run was a separate `mlx_array_eval`, with its own
-  command buffers.
-- Operands: bf16 and half values were normal random values. int8 values were from -127 to 127 (from -8 to 8 for the
-  ceiling). The 4-bit formats were random bytes. fp8 values were random bytes below 0x70, which are finite and not
-  negative. MX scales were from 2^-7 to 2^7.
-
-</details>
-
-### Against mlx-serve's W8A8 GEMM
-
-`gemmI8` applies one scale per row of x and one per row of w, once, after the int32 sum. mlx-serve's W8A8 GEMM uses the
-same formula and the same order. A consumer's GPU test compared the two on the same int8 operands at GLM-5.3's 10
-projection shapes and 5 row counts from 1,024 to 16,384. Every bf16 output had the same bits in all 50 cells. With
-this table, `gemmI8` was faster in 40 cells and ran at 0.940× to 0.995× in the other 10 (W8A8 comparison, M5 Ultra,
-2026-11-29 (UTC)). [docs/kernels/bf16-gemms.md](docs/kernels/bf16-gemms.md) gives the batched GEMM's measured speeds.
+This repository does not ship standalone timing harnesses or ad-hoc speed tables. Speed gates (`tests/gpu_*_gate.zig`)
+delegate timing, auto-batching, multi-round A-A noise checks, and per-row regression verdicts to the standard external
+microbenchmark timer supplied via `-Dmicrobench=<dir>` (and fail closed if omitted). Published speed numbers come only
+from standard harness runs.
 
 ## Tests
 
@@ -236,12 +167,7 @@ Type any @min/@max result before arithmetic: a comptime bound narrows it.
 | item | what closes it |
 |---|---|
 | The converters have no check against a real model layer in this repository. | A consumer test that calls `suite.retrofitDiff` on one real layer of each converter, with a logged run. |
-| No speed of `gemvHint8`, `gemmI8Narrow`, `gemmI8NarrowMulti3` or `quantizeActSmallM` is recorded in this README. | A bench run with a named log. |
-| The 102 Inkling 2 rows and the 2 Qwen4 rows of `tune.rows`, and the 50 rows of `tune.block_rows`, name no run log. | A bench rerun for those shapes, with its log named in the comments. |
-| `gemmI8` is slower than mlx-serve's W8A8 GEMM in 10 of GLM-5.3's 50 cells. | A kernel change for those 10 cells; more table rows do not close them. |
-| The sweep's bf16, half and int8 GEMMs fall at 16384³. | A tile order that keeps the operands in cache; then the library takes it. |
-| fp4 × fp4 beats its compute ceiling. | A ceiling test for fp4 that reads device tensors, as the GEMM does. |
-| Only the M5 Ultra was measured. Other M5-class GPUs use the fallback config. | Bench runs on those GPUs, and their table rows. |
+| Table rows in `src/tune.zig` only cover `applegpu_g17d`; other M5-class GPUs use the fallback config. | Standard harness tile races on those GPUs, adding rows to `src/tune.zig`. |
 
 ## Credits
 

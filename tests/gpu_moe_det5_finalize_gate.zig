@@ -20,8 +20,8 @@
 //!   5. Runs `harness.runGpuMutantSuite` dual-sentinel positive controls + real compiled core-math
 //!      GPU mutants across ALL 3 kernels (`L154`: 4 mutants killing all 4 outputs; `L158`: 5 mutants;
 //!      `L316`: 4 mutants).
-//!   6. Paired interleaved A/B/B/A timing via `harness.SpeedGateTracker` (hard fail `< 0.95x`,
-//!      `WARN(<0.98x)` reported without aborting Process 2).
+//!   6. Per-row speed gate via `harness.SpeedGate` (standard `microbench_core` timer; requires
+//!      `-Dmicrobench=<dir>`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -36,12 +36,6 @@ const allocGuardedTensor = harness.allocGuardedTensor;
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
 const splitmix64 = harness.splitmix64;
-const medianUs = harness.medianUs;
-
-const ABBA_WARMUP = harness.ABBA_WARMUP;
-const ABBA_ROUNDS = harness.ABBA_ROUNDS;
-const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
-const ABBA_CALLS_PER_ARM = harness.ABBA_CALLS_PER_ARM;
 
 const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
 
@@ -736,6 +730,34 @@ fn fillHashCollisionChainLog(
 // 5. GPU Dispatch Helpers (v1 & v2)
 // ============================================================================
 
+fn encodeBuildTableV1(
+    ctx: *qs.Context,
+    enc: *qs.Encoder,
+    v1: *const V1Compiled,
+    ovf_idx: qs.Tensor,
+    ovf_val: qs.Tensor,
+    ovf_cnt: qs.Tensor,
+    ht_key: qs.Tensor,
+    ht_val: qs.Tensor,
+    ovf_bloom: qs.Tensor,
+    ht_stat: qs.Tensor,
+) !void {
+    const ins = [_]qs.Tensor{ ovf_idx, ovf_val, ovf_cnt };
+    const outs = [_]qs.Tensor{ ht_key, ht_val, ovf_bloom, ht_stat };
+    try qs.custom_kernel.dispatchPsoRw(
+        ctx.dev,
+        &ctx.pipelines,
+        enc,
+        v1.pso,
+        v1.gen.shape_infos,
+        &ins,
+        &outs,
+        .{ det5.DET5_MAX_OVF, 1, 1 },
+        .{ 256, 1, 1 },
+        null,
+    );
+}
+
 fn dispatchBuildTableV1(
     ctx: *qs.Context,
     v1: *const V1Compiled,
@@ -746,27 +768,12 @@ fn dispatchBuildTableV1(
     ht_val: qs.Tensor,
     ovf_bloom: qs.Tensor,
     ht_stat: qs.Tensor,
-    timed: bool,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(timed);
+) !void {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    const ins = [_]qs.Tensor{ ovf_idx, ovf_val, ovf_cnt };
-    const outs = [_]qs.Tensor{ ht_key, ht_val, ovf_bloom, ht_stat };
-    try qs.custom_kernel.dispatchPsoRw(
-        ctx.dev,
-        &ctx.pipelines,
-        &enc,
-        v1.pso,
-        v1.gen.shape_infos,
-        &ins,
-        &outs,
-        .{ det5.DET5_MAX_OVF, 1, 1 },
-        .{ 256, 1, 1 },
-        null,
-    );
+    try encodeBuildTableV1(ctx, &enc, v1, ovf_idx, ovf_val, ovf_cnt, ht_key, ht_val, ovf_bloom, ht_stat);
     enc.end();
-    const r = try cb.commitAndWait();
-    return if (timed) r.elapsedMs() * 1000.0 else 0.0;
+    _ = try cb.commitAndWait();
 }
 
 fn dispatchBuildTableV2(
@@ -778,9 +785,8 @@ fn dispatchBuildTableV2(
     ht_val: qs.Tensor,
     ovf_bloom: qs.Tensor,
     ht_stat: qs.Tensor,
-    timed: bool,
-) !struct { us: f64, res: nax_int8.dispatch.DispatchResult } {
-    var cb = try ctx.beginCommandBuffer(timed);
+) !nax_int8.dispatch.DispatchResult {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     const res = try det5.encodeMoeDet5BuildTable(ctx.dev, &ctx.pipelines, &enc, .{
         .ovf_idx = ovf_idx,
@@ -792,12 +798,13 @@ fn dispatchBuildTableV2(
         .ht_stat = ht_stat,
     });
     enc.end();
-    const r = try cb.commitAndWait();
-    return .{ .us = if (timed) r.elapsedMs() * 1000.0 else 0.0, .res = res };
+    _ = try cb.commitAndWait();
+    return res;
 }
 
-fn dispatchFinV1(
+fn encodeFinV1(
     ctx: *qs.Context,
+    enc: *qs.Encoder,
     v1: *const V1Compiled,
     with_shared: bool,
     m_rows: u32,
@@ -809,10 +816,7 @@ fn dispatchFinV1(
     shared: ?qs.Tensor,
     gate: ?qs.Tensor,
     y_out: qs.Tensor,
-    timed: bool,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(timed);
-    var enc = try cb.beginCompute();
+) !void {
     var in_buf: [7]qs.Tensor = undefined;
     const ins: []const qs.Tensor = if (with_shared) blk: {
         in_buf[0] = y_acc;
@@ -835,7 +839,7 @@ fn dispatchFinV1(
     try qs.custom_kernel.dispatchPsoRw(
         ctx.dev,
         &ctx.pipelines,
-        &enc,
+        enc,
         v1.pso,
         v1.gen.shape_infos,
         ins,
@@ -844,9 +848,62 @@ fn dispatchFinV1(
         .{ det5.DET5_K_OUT / det5.DET5_VEC_W, 1, 1 },
         null,
     );
+}
+
+fn dispatchFinV1(
+    ctx: *qs.Context,
+    v1: *const V1Compiled,
+    with_shared: bool,
+    m_rows: u32,
+    y_acc: qs.Tensor,
+    ht_key: qs.Tensor,
+    ht_val: qs.Tensor,
+    ovf_bloom: qs.Tensor,
+    ht_stat: qs.Tensor,
+    shared: ?qs.Tensor,
+    gate: ?qs.Tensor,
+    y_out: qs.Tensor,
+) !void {
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    try encodeFinV1(ctx, &enc, v1, with_shared, m_rows, y_acc, ht_key, ht_val, ovf_bloom, ht_stat, shared, gate, y_out);
     enc.end();
-    const r = try cb.commitAndWait();
-    return if (timed) r.elapsedMs() * 1000.0 else 0.0;
+    _ = try cb.commitAndWait();
+}
+
+fn encodeFinV2(
+    ctx: *qs.Context,
+    enc: *qs.Encoder,
+    with_shared: bool,
+    y_acc: qs.Tensor,
+    ht_key: qs.Tensor,
+    ht_val: qs.Tensor,
+    ovf_bloom: qs.Tensor,
+    ht_stat: qs.Tensor,
+    shared: ?qs.Tensor,
+    gate: ?qs.Tensor,
+    y_out: qs.Tensor,
+) !nax_int8.dispatch.DispatchResult {
+    return if (with_shared)
+        try det5.encodeMoeDetI32FinDet5SharedBf16(ctx.dev, &ctx.pipelines, enc, .{
+            .y_acc = y_acc,
+            .ht_key = ht_key,
+            .ht_val = ht_val,
+            .ovf_bloom = ovf_bloom,
+            .ht_stat = ht_stat,
+            .shared = shared.?,
+            .gate = gate.?,
+            .y = y_out,
+        })
+    else
+        try det5.encodeMoeDetI32FinDet5F32(ctx.dev, &ctx.pipelines, enc, .{
+            .y_acc = y_acc,
+            .ht_key = ht_key,
+            .ht_val = ht_val,
+            .ovf_bloom = ovf_bloom,
+            .ht_stat = ht_stat,
+            .y = y_out,
+        });
 }
 
 fn dispatchFinV2(
@@ -860,33 +917,13 @@ fn dispatchFinV2(
     shared: ?qs.Tensor,
     gate: ?qs.Tensor,
     y_out: qs.Tensor,
-    timed: bool,
-) !struct { us: f64, res: nax_int8.dispatch.DispatchResult } {
-    var cb = try ctx.beginCommandBuffer(timed);
+) !nax_int8.dispatch.DispatchResult {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    const res = if (with_shared)
-        try det5.encodeMoeDetI32FinDet5SharedBf16(ctx.dev, &ctx.pipelines, &enc, .{
-            .y_acc = y_acc,
-            .ht_key = ht_key,
-            .ht_val = ht_val,
-            .ovf_bloom = ovf_bloom,
-            .ht_stat = ht_stat,
-            .shared = shared.?,
-            .gate = gate.?,
-            .y = y_out,
-        })
-    else
-        try det5.encodeMoeDetI32FinDet5F32(ctx.dev, &ctx.pipelines, &enc, .{
-            .y_acc = y_acc,
-            .ht_key = ht_key,
-            .ht_val = ht_val,
-            .ovf_bloom = ovf_bloom,
-            .ht_stat = ht_stat,
-            .y = y_out,
-        });
+    const res = try encodeFinV2(ctx, &enc, with_shared, y_acc, ht_key, ht_val, ovf_bloom, ht_stat, shared, gate, y_out);
     enc.end();
-    const r = try cb.commitAndWait();
-    return .{ .us = if (timed) r.elapsedMs() * 1000.0 else 0.0, .res = res };
+    _ = try cb.commitAndWait();
+    return res;
 }
 
 // ============================================================================
@@ -1045,7 +1082,7 @@ fn runAllDet5GpuMutants(
 
     var v1_bt = try compileV1BuildTable(allocator, ctx, row_bt, ovf_idx, ovf_val, ovf_cnt, ht_key_v1.view, ht_val_v1.view, bloom_v1.view, stat_v1.view);
     defer v1_bt.deinit(allocator);
-    _ = try dispatchBuildTableV1(ctx, &v1_bt, ovf_idx, ovf_val, ovf_cnt, ht_key_v1.view, ht_val_v1.view, bloom_v1.view, stat_v1.view, false);
+    try dispatchBuildTableV1(ctx, &v1_bt, ovf_idx, ovf_val, ovf_cnt, ht_key_v1.view, ht_val_v1.view, bloom_v1.view, stat_v1.view);
 
     // 1. L154 build_table mutant suite (4 mutants killing all 4 outputs independently).
     const bt_outs = [_]harness.OutputPair{
@@ -1132,7 +1169,7 @@ fn runAllDet5GpuMutants(
     const y_sh_v2 = try allocGuardedTensor(arena, &.{ @intCast(m_mut), @intCast(DET5_K_OUT) }, .bfloat16, true);
     var v1_sh = try compileV1Fin(allocator, ctx, row_sh, y_acc, ht_key_v1.view, ht_val_v1.view, bloom_v1.view, stat_v1.view, shared, gate, y_sh_v1.view, true);
     defer v1_sh.deinit(allocator);
-    _ = try dispatchFinV1(ctx, &v1_sh, true, m_mut, y_acc, ht_key_v1.view, ht_val_v1.view, bloom_v1.view, stat_v1.view, shared, gate, y_sh_v1.view, false);
+    try dispatchFinV1(ctx, &v1_sh, true, m_mut, y_acc, ht_key_v1.view, ht_val_v1.view, bloom_v1.view, stat_v1.view, shared, gate, y_sh_v1.view);
 
     const sh_outs = [_]harness.OutputPair{.{ .name = "y_bf16", .v1 = y_sh_v1, .v2 = y_sh_v2 }};
     const sh_cases = [_]harness.MutantExpectation{
@@ -1216,7 +1253,7 @@ fn runAllDet5GpuMutants(
     const y_f32_v2 = try allocGuardedTensor(arena, &.{ @intCast(m_mut), @intCast(DET5_K_OUT) }, .float32, true);
     var v1_f32 = try compileV1Fin(allocator, ctx, row_f32, y_acc, ht_key_v1.view, ht_val_v1.view, bloom_v1.view, stat_v1.view, null, null, y_f32_v1.view, true);
     defer v1_f32.deinit(allocator);
-    _ = try dispatchFinV1(ctx, &v1_f32, false, m_mut, y_acc, ht_key_v1.view, ht_val_v1.view, bloom_v1.view, stat_v1.view, null, null, y_f32_v1.view, false);
+    try dispatchFinV1(ctx, &v1_f32, false, m_mut, y_acc, ht_key_v1.view, ht_val_v1.view, bloom_v1.view, stat_v1.view, null, null, y_f32_v1.view);
 
     const f32_outs = [_]harness.OutputPair{.{ .name = "y_f32", .v1 = y_f32_v1, .v2 = y_f32_v2 }};
     const f32_cases = [_]harness.MutantExpectation{
@@ -1311,8 +1348,12 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
     const row_sh = row_sh_opt orelse return error.MissingDet5FinSharedRow;
     const row_f32 = row_f32_opt orelse return error.MissingDet5FinF32Row;
 
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (run_timing and !speed_done) harness.unwindSpeedGate();
+
     var tracker: harness.BranchTracker(Det5Branch) = .{};
-    var speed_gate: harness.SpeedGateTracker = .{};
+    var speed_gate: harness.SpeedGate = .{};
 
     // ------------------------------------------------------------------------
     // A. L154 `hint8_moe_det5_build_table` — exactness, boundaries, collisions, & timing
@@ -1360,11 +1401,11 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
             try bl_v2.resetZeroPrefixWith(.primary);
             try st_v2.resetZeroPrefixWith(.primary);
 
-            _ = try dispatchBuildTableV1(&ctx, &v1_bt, ovf_idx, ovf_val, ovf_cnt, hk_v1.view, hv_v1.view, bl_v1.view, st_v1.view, false);
-            const r2 = try dispatchBuildTableV2(&ctx, ovf_idx, ovf_val, ovf_cnt, hk_v2.view, hv_v2.view, bl_v2.view, st_v2.view, false);
-            try std.testing.expectEqualStrings(row_bt.v2_graph.?, r2.res.graph_name);
-            try std.testing.expectEqual([3]u32{ 1024, 1, 1 }, r2.res.grid);
-            try std.testing.expectEqual([3]u32{ 256, 1, 1 }, r2.res.tg);
+            try dispatchBuildTableV1(&ctx, &v1_bt, ovf_idx, ovf_val, ovf_cnt, hk_v1.view, hv_v1.view, bl_v1.view, st_v1.view);
+            const r2 = try dispatchBuildTableV2(&ctx, ovf_idx, ovf_val, ovf_cnt, hk_v2.view, hv_v2.view, bl_v2.view, st_v2.view);
+            try std.testing.expectEqualStrings(row_bt.v2_graph.?, r2.graph_name);
+            try std.testing.expectEqual([3]u32{ 1024, 1, 1 }, r2.grid);
+            try std.testing.expectEqual([3]u32{ 256, 1, 1 }, r2.tg);
 
             const outs = [_]harness.OutputPair{
                 .{ .name = "ht_key", .v1 = hk_v1, .v2 = hk_v2, .written_mask = cpu_or.occupied_mask, .zero_init_prefix = true },
@@ -1400,8 +1441,8 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
             try bl_v2.resetZeroPrefixWith(.primary);
             try st_v2.resetZeroPrefixWith(.primary);
 
-            _ = try dispatchBuildTableV1(&ctx, &v1_bt, ovf_idx, ovf_val, ovf_cnt, hk_v1.view, hv_v1.view, bl_v1.view, st_v1.view, false);
-            _ = try dispatchBuildTableV2(&ctx, ovf_idx, ovf_val, ovf_cnt, hk_v2.view, hv_v2.view, bl_v2.view, st_v2.view, false);
+            try dispatchBuildTableV1(&ctx, &v1_bt, ovf_idx, ovf_val, ovf_cnt, hk_v1.view, hv_v1.view, bl_v1.view, st_v1.view);
+            _ = try dispatchBuildTableV2(&ctx, ovf_idx, ovf_val, ovf_cnt, hk_v2.view, hv_v2.view, bl_v2.view, st_v2.view);
 
             // Bloom & ht_stat are always bit-exact even under concurrent slot probing.
             const det_outs = [_]harness.OutputPair{
@@ -1423,8 +1464,8 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
             const y2 = try allocGuardedTensor(&arena, &.{ @intCast(m_e2e), @intCast(DET5_K_OUT) }, .bfloat16, true);
             var v1_sh_e2e = try compileV1Fin(allocator, &ctx, row_sh, y_acc, hk_v1.view, hv_v1.view, bl_v1.view, st_v1.view, sh, gt, y1.view, true);
             defer v1_sh_e2e.deinit(allocator);
-            _ = try dispatchFinV1(&ctx, &v1_sh_e2e, true, m_e2e, y_acc, hk_v1.view, hv_v1.view, bl_v1.view, st_v1.view, sh, gt, y1.view, false);
-            _ = try dispatchFinV2(&ctx, true, y_acc, hk_v2.view, hv_v2.view, bl_v2.view, st_v2.view, sh, gt, y2.view, false);
+            try dispatchFinV1(&ctx, &v1_sh_e2e, true, m_e2e, y_acc, hk_v1.view, hv_v1.view, bl_v1.view, st_v1.view, sh, gt, y1.view);
+            _ = try dispatchFinV2(&ctx, true, y_acc, hk_v2.view, hv_v2.view, bl_v2.view, st_v2.view, sh, gt, y2.view);
             const e2e_outs = [_]harness.OutputPair{.{ .name = "y_e2e_bf16", .v1 = y1, .v2 = y2 }};
             try harness.verifyAllOutputsExact(&e2e_outs, "L154_to_L158_e2e");
             try verifyFinalizeF64Oracle(
@@ -1443,57 +1484,87 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
             );
         }
 
-        // A3. Paired A/B/B/A timing for L154 (realistic sparse overflow count = 2048, cold-zeroed outside GPU timer).
+        // A3. Standard per-row speed gate for L154 (realistic sparse overflow count = 2048).
         if (run_timing) {
             const cnt_t = try fillCollisionFreeOvfLog(allocator, ovf_idx.hostSlice(u32).?, ovf_val.hostSlice(i32).?, 1279 * DET5_K_OUT, 2048, 0xBEEF154, null);
             ovf_cnt.hostSlice(u32).?[0] = cnt_t;
-            var t_v1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-            var t_v2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-            for (0..ABBA_WARMUP) |_| {
-                try hk_v1.resetZeroPrefixWith(.primary);
-                try hv_v1.resetZeroPrefixWith(.primary);
-                try bl_v1.resetZeroPrefixWith(.primary);
-                try st_v1.resetZeroPrefixWith(.primary);
-                _ = try dispatchBuildTableV1(&ctx, &v1_bt, ovf_idx, ovf_val, ovf_cnt, hk_v1.view, hv_v1.view, bl_v1.view, st_v1.view, true);
-                try hk_v2.resetZeroPrefixWith(.primary);
-                try hv_v2.resetZeroPrefixWith(.primary);
-                try bl_v2.resetZeroPrefixWith(.primary);
-                try st_v2.resetZeroPrefixWith(.primary);
-                _ = try dispatchBuildTableV2(&ctx, ovf_idx, ovf_val, ovf_cnt, hk_v2.view, hv_v2.view, bl_v2.view, st_v2.view, true);
-            }
-            var idx_s: usize = 0;
-            for (0..ABBA_ROUNDS) |_| {
-                for (0..ABBA_ITERS_PER_ROUND) |_| {
-                    try hk_v1.resetZeroPrefixWith(.primary);
-                    try hv_v1.resetZeroPrefixWith(.primary);
-                    try bl_v1.resetZeroPrefixWith(.primary);
-                    try st_v1.resetZeroPrefixWith(.primary);
-                    t_v1[idx_s] = try dispatchBuildTableV1(&ctx, &v1_bt, ovf_idx, ovf_val, ovf_cnt, hk_v1.view, hv_v1.view, bl_v1.view, st_v1.view, true);
+            var label_buf: [128]u8 = undefined;
+            const label = std.fmt.bufPrint(&label_buf, "L{d} {s}", .{ row_bt.record_line, row_bt.v2_graph.? }) catch row_bt.v2_graph.?;
+            const BtTimingCtx = struct {
+                ctx: *qs.Context,
+                v1: *const V1Compiled,
+                ovf_idx: qs.Tensor,
+                ovf_val: qs.Tensor,
+                ovf_cnt: qs.Tensor,
+                hk: GuardedTensor,
+                hv: GuardedTensor,
+                bl: GuardedTensor,
+                st: GuardedTensor,
 
-                    try hk_v2.resetZeroPrefixWith(.primary);
-                    try hv_v2.resetZeroPrefixWith(.primary);
-                    try bl_v2.resetZeroPrefixWith(.primary);
-                    try st_v2.resetZeroPrefixWith(.primary);
-                    t_v2[idx_s] = (try dispatchBuildTableV2(&ctx, ovf_idx, ovf_val, ovf_cnt, hk_v2.view, hv_v2.view, bl_v2.view, st_v2.view, true)).us;
-                    idx_s += 1;
+                fn resetZero(self: *const @This()) !void {
+                    try self.hk.resetZeroPrefixWith(.primary);
+                    try self.hv.resetZeroPrefixWith(.primary);
+                    try self.bl.resetZeroPrefixWith(.primary);
+                    try self.st.resetZeroPrefixWith(.primary);
                 }
-                for (0..ABBA_ITERS_PER_ROUND) |_| {
-                    try hk_v2.resetZeroPrefixWith(.primary);
-                    try hv_v2.resetZeroPrefixWith(.primary);
-                    try bl_v2.resetZeroPrefixWith(.primary);
-                    try st_v2.resetZeroPrefixWith(.primary);
-                    t_v2[idx_s] = (try dispatchBuildTableV2(&ctx, ovf_idx, ovf_val, ovf_cnt, hk_v2.view, hv_v2.view, bl_v2.view, st_v2.view, true)).us;
 
-                    try hk_v1.resetZeroPrefixWith(.primary);
-                    try hv_v1.resetZeroPrefixWith(.primary);
-                    try bl_v1.resetZeroPrefixWith(.primary);
-                    try st_v1.resetZeroPrefixWith(.primary);
-                    t_v1[idx_s] = try dispatchBuildTableV1(&ctx, &v1_bt, ovf_idx, ovf_val, ovf_cnt, hk_v1.view, hv_v1.view, bl_v1.view, st_v1.view, true);
-                    idx_s += 1;
+                fn runOld(self: *const @This(), batch: usize) anyerror!void {
+                    for (0..batch) |_| {
+                        try self.resetZero();
+                        var cb = try self.ctx.beginCommandBuffer(true);
+                        var enc = try cb.beginCompute();
+                        try encodeBuildTableV1(self.ctx, &enc, self.v1, self.ovf_idx, self.ovf_val, self.ovf_cnt, self.hk.view, self.hv.view, self.bl.view, self.st.view);
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
                 }
-            }
-            const weight: f64 = @floatFromInt(row_bt.p01_cnt + row_bt.short_cnt);
-            _ = speed_gate.recordRow(row_bt.record_line, row_bt.base_name, row_bt.v2_graph.?, medianUs(&t_v1), medianUs(&t_v2), weight);
+
+                fn runNew(self: *const @This(), batch: usize) anyerror!void {
+                    for (0..batch) |_| {
+                        try self.resetZero();
+                        var cb = try self.ctx.beginCommandBuffer(true);
+                        var enc = try cb.beginCompute();
+                        _ = try det5.encodeMoeDet5BuildTable(self.ctx.dev, &self.ctx.pipelines, &enc, .{
+                            .ovf_idx = self.ovf_idx,
+                            .ovf_val = self.ovf_val,
+                            .ovf_cnt = self.ovf_cnt,
+                            .ht_key = self.hk.view,
+                            .ht_val = self.hv.view,
+                            .ovf_bloom = self.bl.view,
+                            .ht_stat = self.st.view,
+                        });
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
+                }
+            };
+            const bt_tctx: BtTimingCtx = .{
+                .ctx = &ctx,
+                .v1 = &v1_bt,
+                .ovf_idx = ovf_idx,
+                .ovf_val = ovf_val,
+                .ovf_cnt = ovf_cnt,
+                .hk = hk_v2,
+                .hv = hv_v2,
+                .bl = bl_v2,
+                .st = st_v2,
+            };
+            const parity_bufs = [_]harness.ParityBuffer{
+                harness.parityBuffer("ht_key", hk_v2.view),
+                harness.parityBuffer("ht_val", hv_v2.view),
+                harness.parityBuffer("ovf_bloom", bl_v2.view),
+                harness.parityBuffer("ht_stat", st_v2.view),
+            };
+            _ = try harness.runStandardSubmitRow(
+                allocator,
+                &speed_gate,
+                label,
+                &bt_tctx,
+                BtTimingCtx.runOld,
+                BtTimingCtx.runNew,
+                &parity_bufs,
+                .{},
+            );
         }
     }
 
@@ -1548,11 +1619,11 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
 
                 try y_v1.resetSentinel();
                 try y_v2.resetSentinel();
-                _ = try dispatchFinV1(&ctx, &v1_fin, sp.with_shared, m_syn, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v1.view, false);
-                const r2 = try dispatchFinV2(&ctx, sp.with_shared, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v2.view, false);
-                try std.testing.expectEqualStrings(row.v2_graph.?, r2.res.graph_name);
-                try std.testing.expectEqual([3]u32{ 1, m_syn, 1 }, r2.res.grid);
-                try std.testing.expectEqual([3]u32{ 256, 1, 1 }, r2.res.tg);
+                try dispatchFinV1(&ctx, &v1_fin, sp.with_shared, m_syn, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v1.view);
+                const r2 = try dispatchFinV2(&ctx, sp.with_shared, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v2.view);
+                try std.testing.expectEqualStrings(row.v2_graph.?, r2.graph_name);
+                try std.testing.expectEqual([3]u32{ 1, m_syn, 1 }, r2.grid);
+                try std.testing.expectEqual([3]u32{ 256, 1, 1 }, r2.tg);
 
                 const outs = [_]harness.OutputPair{.{ .name = "y", .v1 = y_v1, .v2 = y_v2 }};
                 try harness.verifyAllOutputsExact(&outs, "fin_syn");
@@ -1573,11 +1644,7 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
             }
         }
 
-        // B2. All recorded served shapes (exactness + count-weighted A/B/B/A timing per row).
-        var row_w_v1: f64 = 0.0;
-        var row_w_v2: f64 = 0.0;
-        var row_w_calls: f64 = 0.0;
-
+        // B2. All recorded served shapes (exactness + standalone standard per-row speed gate).
         for (row.shapes, 0..) |sh_rec, s_idx| {
             const m_rec: u32 = sh_rec.n_dim;
             try arena.reset();
@@ -1613,57 +1680,67 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
             var v1_fin = try compileV1Fin(allocator, &ctx, row, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v1.view, true);
             defer v1_fin.deinit(allocator);
 
-            _ = try dispatchFinV1(&ctx, &v1_fin, sp.with_shared, m_rec, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v1.view, false);
-            const r2 = try dispatchFinV2(&ctx, sp.with_shared, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v2.view, false);
-            try std.testing.expectEqualStrings(row.v2_graph.?, r2.res.graph_name);
-            try std.testing.expectEqual([3]u32{ 1, m_rec, 1 }, r2.res.grid);
-            try std.testing.expectEqual([3]u32{ 256, 1, 1 }, r2.res.tg);
+            try dispatchFinV1(&ctx, &v1_fin, sp.with_shared, m_rec, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v1.view);
+            const r2 = try dispatchFinV2(&ctx, sp.with_shared, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v2.view);
+            try std.testing.expectEqualStrings(row.v2_graph.?, r2.graph_name);
+            try std.testing.expectEqual([3]u32{ 1, m_rec, 1 }, r2.grid);
+            try std.testing.expectEqual([3]u32{ 256, 1, 1 }, r2.tg);
 
             const outs = [_]harness.OutputPair{.{ .name = "y_rec", .v1 = y_v1, .v2 = y_v2 }};
             try harness.verifyAllOutputsExact(&outs, "fin_rec");
 
             if (run_timing) {
-                var t_v1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                var t_v2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                for (0..ABBA_WARMUP) |_| {
-                    _ = try dispatchFinV1(&ctx, &v1_fin, sp.with_shared, m_rec, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v1.view, true);
-                    _ = try dispatchFinV2(&ctx, sp.with_shared, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v2.view, true);
-                }
-                var idx_s: usize = 0;
-                for (0..ABBA_ROUNDS) |_| {
-                    for (0..ABBA_ITERS_PER_ROUND) |_| {
-                        t_v1[idx_s] = try dispatchFinV1(&ctx, &v1_fin, sp.with_shared, m_rec, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v1.view, true);
-                        t_v2[idx_s] = (try dispatchFinV2(&ctx, sp.with_shared, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v2.view, true)).us;
-                        idx_s += 1;
+                var label_buf: [160]u8 = undefined;
+                const label = std.fmt.bufPrint(&label_buf, "L{d} {s} M={d}", .{ row.record_line, row.v2_graph.?, m_rec }) catch row.v2_graph.?;
+                const FinTimingCtx = struct {
+                    ctx: *qs.Context,
+                    v1: *const V1Compiled,
+                    with_shared: bool,
+                    m_rows: u32,
+                    y_acc: qs.Tensor,
+                    hk: qs.Tensor,
+                    hv: qs.Tensor,
+                    bl: qs.Tensor,
+                    st: qs.Tensor,
+                    sh_opt: ?qs.Tensor,
+                    gt_opt: ?qs.Tensor,
+                    y_out: qs.Tensor,
+
+                    fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                        return encodeFinV1(self.ctx, enc, self.v1, self.with_shared, self.m_rows, self.y_acc, self.hk, self.hv, self.bl, self.st, self.sh_opt, self.gt_opt, self.y_out);
                     }
-                    for (0..ABBA_ITERS_PER_ROUND) |_| {
-                        t_v2[idx_s] = (try dispatchFinV2(&ctx, sp.with_shared, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v2.view, true)).us;
-                        t_v1[idx_s] = try dispatchFinV1(&ctx, &v1_fin, sp.with_shared, m_rec, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v1.view, true);
-                        idx_s += 1;
+
+                    fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                        _ = try encodeFinV2(self.ctx, enc, self.with_shared, self.y_acc, self.hk, self.hv, self.bl, self.st, self.sh_opt, self.gt_opt, self.y_out);
                     }
-                }
-                const med1 = medianUs(&t_v1);
-                const med2 = medianUs(&t_v2);
-                const w: f64 = @floatFromInt(sh_rec.count);
-                row_w_v1 += med1 * w;
-                row_w_v2 += med2 * w;
-                row_w_calls += w;
-                std.debug.print(
-                    "    [DET5-SHAPE] L{d} M={d:<5} calls={d:<4} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x (0-ULP)\n",
-                    .{ row.record_line, m_rec, sh_rec.count, med1, med2, med1 / med2 },
+                };
+                const fin_tctx: FinTimingCtx = .{
+                    .ctx = &ctx,
+                    .v1 = &v1_fin,
+                    .with_shared = sp.with_shared,
+                    .m_rows = m_rec,
+                    .y_acc = y_acc,
+                    .hk = hk,
+                    .hv = hv,
+                    .bl = bl,
+                    .st = st,
+                    .sh_opt = sh_opt,
+                    .gt_opt = gt_opt,
+                    .y_out = y_v2.view,
+                };
+                const parity_bufs = [_]harness.ParityBuffer{harness.parityBuffer("y", y_v2.view)};
+                _ = try harness.runStandardSpeedRow(
+                    allocator,
+                    &speed_gate,
+                    &ctx,
+                    label,
+                    &fin_tctx,
+                    FinTimingCtx.runOld,
+                    FinTimingCtx.runNew,
+                    &parity_bufs,
+                    .{},
                 );
             }
-        }
-
-        if (run_timing) {
-            _ = speed_gate.recordRow(
-                row.record_line,
-                row.base_name,
-                row.v2_graph.?,
-                row_w_v1 / row_w_calls,
-                row_w_v2 / row_w_calls,
-                row_w_calls,
-            );
         }
     }
 
@@ -1676,7 +1753,9 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
     try runAllDet5GpuMutants(allocator, &ctx, &arena, row_bt, row_sh, row_f32);
 
     if (run_timing) {
-        try speed_gate.finish(3, "PR9-DET5-FINALIZE");
+        try speed_gate.finish(speed_gate.rows_recorded, "PR9-DET5-FINALIZE");
+        try harness.doneSpeedGate();
+        speed_done = true;
     } else {
         std.debug.print("[DET5-PARITY] PASS 3/3 served rows, 5/5 recorded shapes + synthetic boundaries + 14/14 branches + 13/13 GPU mutants (0-ULP)\n", .{});
     }

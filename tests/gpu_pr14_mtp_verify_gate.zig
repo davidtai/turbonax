@@ -29,12 +29,6 @@ const allocGuardedTensor = harness.allocGuardedTensor;
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
 const splitmix64 = harness.splitmix64;
-const medianUs = harness.medianUs;
-
-const ABBA_WARMUP = harness.ABBA_WARMUP;
-const ABBA_ROUNDS = harness.ABBA_ROUNDS;
-const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
-const MIN_WARMUP_US: f64 = 60_000.0;
 
 fn fillBf16(dst: []u16, seed: u64, mag: f32) void {
     var s = seed;
@@ -79,21 +73,19 @@ const CompiledV1 = struct {
     }
 };
 
-fn dispatchV1Custom(
+fn encodeV1Custom(
     ctx: *qs.Context,
+    enc: *qs.Encoder,
     v1: *const CompiledV1,
     ins: []const qs.Tensor,
     outs: []const qs.Tensor,
     grid_threads: [3]u32,
     tg: [3]u32,
-    timed: bool,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(timed);
-    var enc = try cb.beginCompute();
+) !void {
     try qs.custom_kernel.dispatchPsoRw(
         ctx.dev,
         &ctx.pipelines,
-        &enc,
+        enc,
         v1.pso,
         v1.gen.shape_infos,
         ins,
@@ -102,50 +94,21 @@ fn dispatchV1Custom(
         tg,
         null,
     );
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
 }
 
-fn runAbbaPair(
-    v1_ctx: anytype,
-    comptime runV1: fn (@TypeOf(v1_ctx), bool) anyerror!f64,
-    v2_ctx: anytype,
-    comptime runV2: fn (@TypeOf(v2_ctx), bool) anyerror!f64,
-) !struct { v1_us: f64, v2_us: f64 } {
-    var warm_us: f64 = 0.0;
-    var warm_iters: usize = 0;
-    while (warm_iters < ABBA_WARMUP or warm_us < MIN_WARMUP_US) : (warm_iters += 1) {
-        warm_us += try runV1(v1_ctx, true);
-        warm_us += try runV2(v2_ctx, true);
-        if (warm_iters >= 4000) break;
-    }
-
-    var v1_samples: [ABBA_ROUNDS * ABBA_ITERS_PER_ROUND * 2]f64 = undefined;
-    var v2_samples: [ABBA_ROUNDS * ABBA_ITERS_PER_ROUND * 2]f64 = undefined;
-    var n1: usize = 0;
-    var n2: usize = 0;
-    for (0..ABBA_ROUNDS) |_| {
-        for (0..ABBA_ITERS_PER_ROUND) |_| {
-            v1_samples[n1] = try runV1(v1_ctx, true);
-            n1 += 1;
-        }
-        for (0..ABBA_ITERS_PER_ROUND) |_| {
-            v2_samples[n2] = try runV2(v2_ctx, true);
-            n2 += 1;
-        }
-        for (0..ABBA_ITERS_PER_ROUND) |_| {
-            v2_samples[n2] = try runV2(v2_ctx, true);
-            n2 += 1;
-        }
-        for (0..ABBA_ITERS_PER_ROUND) |_| {
-            v1_samples[n1] = try runV1(v1_ctx, true);
-            n1 += 1;
-        }
-    }
-    return .{
-        .v1_us = medianUs(v1_samples[0..n1]),
-        .v2_us = medianUs(v2_samples[0..n2]),
-    };
+fn dispatchV1Custom(
+    ctx: *qs.Context,
+    v1: *const CompiledV1,
+    ins: []const qs.Tensor,
+    outs: []const qs.Tensor,
+    grid_threads: [3]u32,
+    tg: [3]u32,
+) !void {
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    try encodeV1Custom(ctx, &enc, v1, ins, outs, grid_threads, tg);
+    enc.end();
+    _ = try cb.commitAndWait();
 }
 
 fn checkExactU16(name: []const u8, v1: []const u16, v2: []const u16) !void {
@@ -251,7 +214,7 @@ fn verifyGdnVerify1Disp(
     ctx: *qs.Context,
     arena: *qs.Arena,
     run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     const v1d = gdn.verify_1disp;
     const eps: f32 = 1e-6;
@@ -341,7 +304,7 @@ fn verifyGdnVerify1Disp(
 
         var v1_comp = try compileV1GdnVerify1Disp(allocator, ctx, tc.tl, tc.qs_stride, tc.z_off, tc.z_stride, eps, &v1_ins, &v1_outs);
         defer v1_comp.deinit(allocator);
-        _ = try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 32, 32 * 16, 1 }, .{ 32, 32, 1 }, false);
+        try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 32, 32 * 16, 1 }, .{ 32, 32, 1 });
 
         const v2_bundle = try v1d.bundleForTl(tc.tl);
         const v2_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, v2_bundle);
@@ -466,48 +429,28 @@ fn verifyGdnVerify1Disp(
 
         if (run_timing) {
             if (tc.row_line) |rline| {
-                const V1C = struct {
+                const Ctx = struct {
                     ctx: *qs.Context,
                     v1: *const CompiledV1,
                     ins: []const qs.Tensor,
                     outs: []const qs.Tensor,
-                };
-                const V2C = struct {
-                    ctx: *qs.Context,
                     pso: qs.Pipeline,
                     spec: v1d.Verify1DispSpec,
                 };
-                const t = try runAbbaPair(
-                    V1C{ .ctx = ctx, .v1 = &v1_comp, .ins = &v1_ins, .outs = &v1_outs },
-                    struct {
-                        fn f(c: V1C, timed: bool) anyerror!f64 {
-                            return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 32, 32 * 16, 1 }, .{ 32, 32, 1 }, timed);
-                        }
-                    }.f,
-                    V2C{ .ctx = ctx, .pso = v2_pso, .spec = v2_spec },
-                    struct {
-                        fn f(c: V2C, timed: bool) anyerror!f64 {
-                            var cb = try c.ctx.beginCommandBuffer(timed);
-                            var enc = try cb.beginCompute();
-                            _ = try v1d.encodeVerify1DispWithPso(&enc, c.pso, c.spec);
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        }
-                    }.f,
-                );
-                _ = speed_gate.recordRow(
-                    rline,
-                    "tnx_gdn_verify_1disp_fused_ab_final",
-                    switch (tc.tl) {
-                        2 => "gdn_verify_1disp_fused_ab_final_tl2_bf16",
-                        3 => "gdn_verify_1disp_fused_ab_final_tl3_bf16",
-                        4 => "gdn_verify_1disp_fused_ab_final_tl4_bf16",
-                        else => unreachable,
-                    },
-                    t.v1_us,
-                    t.v2_us,
-                    tc.calls,
-                );
+                var rc: Ctx = .{ .ctx = ctx, .v1 = &v1_comp, .ins = &v1_ins, .outs = &v1_outs, .pso = v2_pso, .spec = v2_spec };
+                const encOld = struct {
+                    fn f(c: *Ctx, enc: *qs.Encoder) anyerror!void {
+                        return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ 32, 32 * 16, 1 }, .{ 32, 32, 1 });
+                    }
+                }.f;
+                const encNew = struct {
+                    fn f(c: *Ctx, enc: *qs.Encoder) anyerror!void {
+                        _ = try v1d.encodeVerify1DispWithPso(enc, c.pso, c.spec);
+                    }
+                }.f;
+                var label_buf: [96]u8 = undefined;
+                const label = std.fmt.bufPrint(&label_buf, "L{d} gdn_verify_1disp_tl{d}", .{ rline, tc.tl }) catch "gdn_verify_1disp";
+                _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, label, &rc, encOld, encNew, &.{}, .{});
             }
         }
     }
@@ -523,7 +466,7 @@ fn verifyAttnGateMulRot(
     ctx: *qs.Context,
     arena: *qs.Arena,
     run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     const epi = qsa.verify_attn_epi;
     const v2_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, epi.ATTN_GATE_MUL_ROT_BUNDLE);
@@ -575,7 +518,7 @@ fn verifyAttnGateMulRot(
         defer gen.deinit(allocator);
         const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, try harness.servedMathModeForBaseName("tnx_attn_gate_mul_rot"));
         const v1_comp: CompiledV1 = .{ .gen = gen, .pso = v1_pso };
-        _ = try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 16 * 32, tc.m, 1 }, .{ 32, 1, 1 }, false);
+        try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 16 * 32, tc.m, 1 }, .{ 32, 1, 1 });
 
         const v2_spec: epi.AttnGateMulRotSpec = .{ .attn_out = a_t, .q_proj = q_t, .x_rot = v2_o.view };
         {
@@ -642,27 +585,19 @@ fn verifyAttnGateMulRot(
         }
 
         if (run_timing and tc.time_row) {
-            const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, m: u32 };
-            const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: epi.AttnGateMulRotSpec };
-            const t = try runAbbaPair(
-                V1C{ .ctx = ctx, .v1 = &v1_comp, .ins = &v1_ins, .outs = &v1_outs, .m = tc.m },
-                struct {
-                    fn f(c: V1C, timed: bool) anyerror!f64 {
-                        return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 16 * 32, c.m, 1 }, .{ 32, 1, 1 }, timed);
-                    }
-                }.f,
-                V2C{ .ctx = ctx, .pso = v2_pso, .spec = v2_spec },
-                struct {
-                    fn f(c: V2C, timed: bool) anyerror!f64 {
-                        var cb = try c.ctx.beginCommandBuffer(timed);
-                        var enc = try cb.beginCompute();
-                        _ = try epi.encodeAttnGateMulRotWithPso(&enc, c.pso, c.spec);
-                        enc.end();
-                        return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                    }
-                }.f,
-            );
-            _ = speed_gate.recordRow(33, "tnx_attn_gate_mul_rot", "qsa_attn_gate_mul_rot_bf16", t.v1_us, t.v2_us, 6658.0);
+            const Ctx = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, m: u32, pso: qs.Pipeline, spec: epi.AttnGateMulRotSpec };
+            var rc: Ctx = .{ .ctx = ctx, .v1 = &v1_comp, .ins = &v1_ins, .outs = &v1_outs, .m = tc.m, .pso = v2_pso, .spec = v2_spec };
+            const encOld = struct {
+                fn f(c: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ 16 * 32, c.m, 1 }, .{ 32, 1, 1 });
+                }
+            }.f;
+            const encNew = struct {
+                fn f(c: *Ctx, enc: *qs.Encoder) anyerror!void {
+                    _ = try epi.encodeAttnGateMulRotWithPso(enc, c.pso, c.spec);
+                }
+            }.f;
+            _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, "L33 attn_gate_mul_rot", &rc, encOld, encNew, &.{}, .{});
         }
     }
     std.debug.print("[PR14] PASS L33 attn_gate_mul_rot (M=1,2,3,8, 0-ULP + f64 oracle + mutant)\n", .{});
@@ -677,7 +612,7 @@ fn verifyAttnPrepJoined(
     ctx: *qs.Context,
     arena: *qs.Arena,
     run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     const epi = qsa.verify_attn_epi;
     const pso60 = try ctx.pipelines.getOrCompileBundle(ctx.dev, epi.ATTN_PREP_JOINED_KRAW_BUNDLE);
@@ -745,7 +680,7 @@ fn verifyAttnPrepJoined(
             defer gen.deinit(allocator);
             const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, try harness.servedMathModeForBaseName("tnx_attn_prep_from_joined_kraw"));
             const v1_comp: CompiledV1 = .{ .gen = gen, .pso = v1_pso };
-            _ = try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 21 * s_u32 * 64, 1, 1 }, .{ 64, 1, 1 }, false);
+            try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 21 * s_u32 * 64, 1, 1 }, .{ 64, 1, 1 });
 
             const v2_spec: epi.AttnPrepJoinedKrawSpec = .{
                 .j_all = j_t,
@@ -813,27 +748,19 @@ fn verifyAttnPrepJoined(
                 );
 
                 if (run_timing) {
-                    const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, s: u32 };
-                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: epi.AttnPrepJoinedKrawSpec };
-                    const t = try runAbbaPair(
-                        V1C{ .ctx = ctx, .v1 = &v1_comp, .ins = &v1_ins, .outs = &v1_outs, .s = s_u32 },
-                        struct {
-                            fn f(c: V1C, timed: bool) anyerror!f64 {
-                                return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 21 * c.s * 64, 1, 1 }, .{ 64, 1, 1 }, timed);
-                            }
-                        }.f,
-                        V2C{ .ctx = ctx, .pso = pso60, .spec = v2_spec },
-                        struct {
-                            fn f(c: V2C, timed: bool) anyerror!f64 {
-                                var cb = try c.ctx.beginCommandBuffer(timed);
-                                var enc = try cb.beginCompute();
-                                _ = try epi.encodeAttnPrepJoinedKrawWithPso(&enc, c.pso, c.spec);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                            }
-                        }.f,
-                    );
-                    _ = speed_gate.recordRow(60, "tnx_attn_prep_from_joined_kraw", "qsa_attn_prep_joined_kraw_bf16", t.v1_us, t.v2_us, 2834.0);
+                    const Ctx = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, s: u32, pso: qs.Pipeline, spec: epi.AttnPrepJoinedKrawSpec };
+                    var rc: Ctx = .{ .ctx = ctx, .v1 = &v1_comp, .ins = &v1_ins, .outs = &v1_outs, .s = s_u32, .pso = pso60, .spec = v2_spec };
+                    const encOld = struct {
+                        fn f(c: *Ctx, enc: *qs.Encoder) anyerror!void {
+                            return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ 21 * c.s * 64, 1, 1 }, .{ 64, 1, 1 });
+                        }
+                    }.f;
+                    const encNew = struct {
+                        fn f(c: *Ctx, enc: *qs.Encoder) anyerror!void {
+                            _ = try epi.encodeAttnPrepJoinedKrawWithPso(enc, c.pso, c.spec);
+                        }
+                    }.f;
+                    _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, "L60 attn_prep_joined_kraw", &rc, encOld, encNew, &.{}, .{});
                 }
             }
         }
@@ -887,7 +814,7 @@ fn verifyAttnPrepJoined(
             defer gen.deinit(allocator);
             const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, try harness.servedMathModeForBaseName("tnx_attn_prep_from_joined_kraw_idxq"));
             const v1_comp: CompiledV1 = .{ .gen = gen, .pso = v1_pso };
-            _ = try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 25 * s_u32 * 64, 1, 1 }, .{ 64, 1, 1 }, false);
+            try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 25 * s_u32 * 64, 1, 1 }, .{ 64, 1, 1 });
 
             const v2_spec: epi.AttnPrepJoinedKrawIdxQSpec = .{
                 .j_all = j_t,
@@ -1008,27 +935,19 @@ fn verifyAttnPrepJoined(
                 );
 
                 if (run_timing) {
-                    const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, s: u32 };
-                    const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: epi.AttnPrepJoinedKrawIdxQSpec };
-                    const t = try runAbbaPair(
-                        V1C{ .ctx = ctx, .v1 = &v1_comp, .ins = &v1_ins, .outs = &v1_outs, .s = s_u32 },
-                        struct {
-                            fn f(c: V1C, timed: bool) anyerror!f64 {
-                                return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 25 * c.s * 64, 1, 1 }, .{ 64, 1, 1 }, timed);
-                            }
-                        }.f,
-                        V2C{ .ctx = ctx, .pso = pso50, .spec = v2_spec },
-                        struct {
-                            fn f(c: V2C, timed: bool) anyerror!f64 {
-                                var cb = try c.ctx.beginCommandBuffer(timed);
-                                var enc = try cb.beginCompute();
-                                _ = try epi.encodeAttnPrepJoinedKrawIdxQWithPso(&enc, c.pso, c.spec);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                            }
-                        }.f,
-                    );
-                    _ = speed_gate.recordRow(50, "tnx_attn_prep_from_joined_kraw_idxq", "qsa_attn_prep_joined_kraw_idxq_bf16", t.v1_us, t.v2_us, 3524.0);
+                    const Ctx = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, s: u32, pso: qs.Pipeline, spec: epi.AttnPrepJoinedKrawIdxQSpec };
+                    var rc: Ctx = .{ .ctx = ctx, .v1 = &v1_comp, .ins = &v1_ins, .outs = &v1_outs, .s = s_u32, .pso = pso50, .spec = v2_spec };
+                    const encOld = struct {
+                        fn f(c: *Ctx, enc: *qs.Encoder) anyerror!void {
+                            return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ 25 * c.s * 64, 1, 1 }, .{ 64, 1, 1 });
+                        }
+                    }.f;
+                    const encNew = struct {
+                        fn f(c: *Ctx, enc: *qs.Encoder) anyerror!void {
+                            _ = try epi.encodeAttnPrepJoinedKrawIdxQWithPso(enc, c.pso, c.spec);
+                        }
+                    }.f;
+                    _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, "L50 attn_prep_joined_kraw_idxq", &rc, encOld, encNew, &.{}, .{});
                 }
             }
         }
@@ -1045,7 +964,7 @@ fn verifyScoreDecode(
     ctx: *qs.Context,
     arena: *qs.Arena,
     run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     const sd = qsa.verify_score_decode;
     const pso_base = try ctx.pipelines.getOrCompileBundle(ctx.dev, sd.SCORE_DECODE_BUNDLE);
@@ -1096,7 +1015,7 @@ fn verifyScoreDecode(
         const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, try harness.servedMathModeForBaseName("tnx_qsa_score_decode"));
         const v1_comp: CompiledV1 = .{ .gen = gen, .pso = v1_pso };
         const n_tg = (tc.nb + 15) / 16;
-        _ = try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ n_tg * 256, 1, 1 }, .{ 256, 1, 1 }, false);
+        try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ n_tg * 256, 1, 1 }, .{ 256, 1, 1 });
 
         const v2_spec: sd.ScoreDecodeSpec = .{ .q = q_t, .pool = pool_t, .out = v2_o.view };
         {
@@ -1164,27 +1083,19 @@ fn verifyScoreDecode(
             );
 
             if (run_timing and tc.time_row) {
-                const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, n_tg: u32 };
-                const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: sd.ScoreDecodeSpec };
-                const t = try runAbbaPair(
-                    V1C{ .ctx = ctx, .v1 = &v1_comp, .ins = &v1_ins, .outs = &v1_outs, .n_tg = n_tg },
-                    struct {
-                        fn f(c: V1C, timed: bool) anyerror!f64 {
-                            return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.n_tg * 256, 1, 1 }, .{ 256, 1, 1 }, timed);
-                        }
-                    }.f,
-                    V2C{ .ctx = ctx, .pso = pso_base, .spec = v2_spec },
-                    struct {
-                        fn f(c: V2C, timed: bool) anyerror!f64 {
-                            var cb = try c.ctx.beginCommandBuffer(timed);
-                            var enc = try cb.beginCompute();
-                            _ = try sd.encodeScoreDecodeWithPso(&enc, c.pso, c.spec);
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        }
-                    }.f,
-                );
-                _ = speed_gate.recordRow(113, "tnx_qsa_score_decode", "qsa_score_decode_bf16", t.v1_us, t.v2_us, 396.0);
+                const Ctx = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, n_tg: u32, pso: qs.Pipeline, spec: sd.ScoreDecodeSpec };
+                var rc: Ctx = .{ .ctx = ctx, .v1 = &v1_comp, .ins = &v1_ins, .outs = &v1_outs, .n_tg = n_tg, .pso = pso_base, .spec = v2_spec };
+                const encOld = struct {
+                    fn f(c: *Ctx, enc: *qs.Encoder) anyerror!void {
+                        return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ c.n_tg * 256, 1, 1 }, .{ 256, 1, 1 });
+                    }
+                }.f;
+                const encNew = struct {
+                    fn f(c: *Ctx, enc: *qs.Encoder) anyerror!void {
+                        _ = try sd.encodeScoreDecodeWithPso(enc, c.pso, c.spec);
+                    }
+                }.f;
+                _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, "L113 qsa_score_decode", &rc, encOld, encNew, &.{}, .{});
             }
         }
     }
@@ -1268,7 +1179,7 @@ fn verifyScoreDecode(
         const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, try harness.servedMathModeForBaseName("tnx_qsa_score_decode_extra"));
         const v1_comp: CompiledV1 = .{ .gen = gen, .pso = v1_pso };
         const tot_tgs = (tc.nb + 15) / 16 + tc.n_extra;
-        _ = try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ tot_tgs * 256, 1, 1 }, .{ 256, 1, 1 }, false);
+        try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ tot_tgs * 256, 1, 1 }, .{ 256, 1, 1 });
 
         const v2_spec: sd.ScoreDecodeExtraSpec = .{
             .q = q_t,
@@ -1390,27 +1301,21 @@ fn verifyScoreDecode(
 
         if (run_timing) {
             if (tc.row_line) |rline| {
-                const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, tot_tgs: u32 };
-                const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: sd.ScoreDecodeExtraSpec };
-                const t = try runAbbaPair(
-                    V1C{ .ctx = ctx, .v1 = &v1_comp, .ins = &v1_ins, .outs = &v1_outs, .tot_tgs = tot_tgs },
-                    struct {
-                        fn f(c: V1C, timed: bool) anyerror!f64 {
-                            return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.tot_tgs * 256, 1, 1 }, .{ 256, 1, 1 }, timed);
-                        }
-                    }.f,
-                    V2C{ .ctx = ctx, .pso = pso_extra, .spec = v2_spec },
-                    struct {
-                        fn f(c: V2C, timed: bool) anyerror!f64 {
-                            var cb = try c.ctx.beginCommandBuffer(timed);
-                            var enc = try cb.beginCompute();
-                            _ = try sd.encodeScoreDecodeExtraWithPso(&enc, c.pso, c.spec);
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        }
-                    }.f,
-                );
-                _ = speed_gate.recordRow(rline, "tnx_qsa_score_decode_extra", "qsa_score_decode_extra_bf16", t.v1_us, t.v2_us, tc.calls);
+                const Ctx = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, tot_tgs: u32, pso: qs.Pipeline, spec: sd.ScoreDecodeExtraSpec };
+                var rc: Ctx = .{ .ctx = ctx, .v1 = &v1_comp, .ins = &v1_ins, .outs = &v1_outs, .tot_tgs = tot_tgs, .pso = pso_extra, .spec = v2_spec };
+                const encOld = struct {
+                    fn f(c: *Ctx, enc: *qs.Encoder) anyerror!void {
+                        return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ c.tot_tgs * 256, 1, 1 }, .{ 256, 1, 1 });
+                    }
+                }.f;
+                const encNew = struct {
+                    fn f(c: *Ctx, enc: *qs.Encoder) anyerror!void {
+                        _ = try sd.encodeScoreDecodeExtraWithPso(enc, c.pso, c.spec);
+                    }
+                }.f;
+                var label_buf: [96]u8 = undefined;
+                const label = std.fmt.bufPrint(&label_buf, "L{d} qsa_score_decode_extra nq={d}", .{ rline, tc.n_q }) catch "qsa_score_decode_extra";
+                _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, label, &rc, encOld, encNew, &.{}, .{});
             }
         }
     }
@@ -1426,7 +1331,7 @@ fn verifyTreeSdpaAndMerge(
     ctx: *qs.Context,
     arena: *qs.Arena,
     run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     const ts = qsa.verify_tree_sdpa;
     const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, ts.SMALL_S_MERGE_BUNDLE);
@@ -1582,7 +1487,7 @@ fn verifyTreeSdpaAndMerge(
         defer gen_p.deinit(allocator);
         const v1_p_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen_p.source, gen_p.fn_name_z, try harness.servedMathModeForBaseName("tnx_qsa_tree_dec_solo_multiq"));
         const v1_p_comp: CompiledV1 = .{ .gen = gen_p, .pso = v1_p_pso };
-        _ = try dispatchV1Custom(ctx, &v1_p_comp, &v1_p_ins, &v1_p_outs, .{ ns * 256, 2, 1 }, .{ 256, 1, 1 }, false);
+        try dispatchV1Custom(ctx, &v1_p_comp, &v1_p_ins, &v1_p_outs, .{ ns * 256, 2, 1 }, .{ 256, 1, 1 });
 
         const v1_m_ins = [_]qs.Tensor{ v1_pacc.view, v1_pml.view };
         const v1_m_outs = [_]qs.Tensor{v1_out.view};
@@ -1606,7 +1511,7 @@ fn verifyTreeSdpaAndMerge(
         defer gen_m.deinit(allocator);
         const v1_m_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen_m.source, gen_m.fn_name_z, try harness.servedMathModeForBaseName("tnx_qsa_small_s_merge"));
         const v1_m_comp: CompiledV1 = .{ .gen = gen_m, .pso = v1_m_pso };
-        _ = try dispatchV1Custom(ctx, &v1_m_comp, &v1_m_ins, &v1_m_outs, .{ 256, tc.q_len, 16 }, .{ 256, 1, 1 }, false);
+        try dispatchV1Custom(ctx, &v1_m_comp, &v1_m_ins, &v1_m_outs, .{ 256, tc.q_len, 16 }, .{ 256, 1, 1 });
 
         const v2_p_bundle = try ts.treeSoloBundleForQLen(tc.q_len);
         const v2_p_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, v2_p_bundle);
@@ -1797,50 +1702,36 @@ fn verifyTreeSdpaAndMerge(
 
         if (run_timing) {
             if (tc.row_line) |rline| {
-                const V1P = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, ns: u32 };
-                const V2P = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: ts.TreeDecSoloSpec };
-                const tp = try runAbbaPair(
-                    V1P{ .ctx = ctx, .v1 = &v1_p_comp, .ins = &v1_p_ins, .outs = &v1_p_outs, .ns = ns },
-                    struct {
-                        fn f(c: V1P, timed: bool) anyerror!f64 {
-                            return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.ns * 256, 2, 1 }, .{ 256, 1, 1 }, timed);
-                        }
-                    }.f,
-                    V2P{ .ctx = ctx, .pso = v2_p_pso, .spec = v2_p_spec },
-                    struct {
-                        fn f(c: V2P, timed: bool) anyerror!f64 {
-                            var cb = try c.ctx.beginCommandBuffer(timed);
-                            var enc = try cb.beginCompute();
-                            _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, c.pso, c.spec);
-                            enc.end();
-                            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                        }
-                    }.f,
-                );
-                _ = speed_gate.recordRow(rline, "tnx_qsa_tree_dec_solo_multiq", tc.v2_name, tp.v1_us, tp.v2_us, tc.calls);
+                const CtxP = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, ns: u32, pso: qs.Pipeline, spec: ts.TreeDecSoloSpec };
+                var rc_p: CtxP = .{ .ctx = ctx, .v1 = &v1_p_comp, .ins = &v1_p_ins, .outs = &v1_p_outs, .ns = ns, .pso = v2_p_pso, .spec = v2_p_spec };
+                const encOldP = struct {
+                    fn f(c: *CtxP, enc: *qs.Encoder) anyerror!void {
+                        return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ c.ns * 256, 2, 1 }, .{ 256, 1, 1 });
+                    }
+                }.f;
+                const encNewP = struct {
+                    fn f(c: *CtxP, enc: *qs.Encoder) anyerror!void {
+                        _ = try ts.encodeTreeDecSoloMultiqWithPso(enc, c.pso, c.spec);
+                    }
+                }.f;
+                var label_buf: [96]u8 = undefined;
+                const label = std.fmt.bufPrint(&label_buf, "L{d} {s}", .{ rline, tc.v2_name }) catch tc.v2_name;
+                _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, label, &rc_p, encOldP, encNewP, &.{}, .{});
 
                 if (ci == 0) {
-                    const V1M = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, ql: u32 };
-                    const V2M = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: ts.SmallSMergeSpec };
-                    const tm = try runAbbaPair(
-                        V1M{ .ctx = ctx, .v1 = &v1_m_comp, .ins = &v1_m_ins, .outs = &v1_m_outs, .ql = tc.q_len },
-                        struct {
-                            fn f(c: V1M, timed: bool) anyerror!f64 {
-                                return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 256, c.ql, 16 }, .{ 256, 1, 1 }, timed);
-                            }
-                        }.f,
-                        V2M{ .ctx = ctx, .pso = pso_merge, .spec = .{ .pacc = v1_pacc.view, .pml = v1_pml.view, .out = v2_out.view } },
-                        struct {
-                            fn f(c: V2M, timed: bool) anyerror!f64 {
-                                var cb = try c.ctx.beginCommandBuffer(timed);
-                                var enc = try cb.beginCompute();
-                                _ = try ts.encodeSmallSMergeWithPso(&enc, c.pso, c.spec);
-                                enc.end();
-                                return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-                            }
-                        }.f,
-                    );
-                    _ = speed_gate.recordRow(49, "tnx_qsa_small_s_merge", "qsa_small_s_merge_bf16", tm.v1_us, tm.v2_us, 3590.0);
+                    const CtxM = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, ql: u32, pso: qs.Pipeline, spec: ts.SmallSMergeSpec };
+                    var rc_m: CtxM = .{ .ctx = ctx, .v1 = &v1_m_comp, .ins = &v1_m_ins, .outs = &v1_m_outs, .ql = tc.q_len, .pso = pso_merge, .spec = .{ .pacc = v1_pacc.view, .pml = v1_pml.view, .out = v2_out.view } };
+                    const encOldM = struct {
+                        fn f(c: *CtxM, enc: *qs.Encoder) anyerror!void {
+                            return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ 256, c.ql, 16 }, .{ 256, 1, 1 });
+                        }
+                    }.f;
+                    const encNewM = struct {
+                        fn f(c: *CtxM, enc: *qs.Encoder) anyerror!void {
+                            _ = try ts.encodeSmallSMergeWithPso(enc, c.pso, c.spec);
+                        }
+                    }.f;
+                    _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, "L49 qsa_small_s_merge", &rc_m, encOldM, encNewM, &.{}, .{});
                 }
             }
         }
@@ -1893,7 +1784,7 @@ fn verifyTreeSdpaAndMerge(
         defer gen_m.deinit(allocator);
         const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen_m.source, gen_m.fn_name_z, try harness.servedMathModeForBaseName("tnx_qsa_small_s_merge"));
         const v1_comp: CompiledV1 = .{ .gen = gen_m, .pso = v1_pso };
-        _ = try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 256, ql, 16 }, .{ 256, 1, 1 }, false);
+        try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ 256, ql, 16 }, .{ 256, 1, 1 });
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -1907,13 +1798,17 @@ fn verifyTreeSdpaAndMerge(
 }
 
 fn runPr14Gate(run_timing: bool) !void {
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = !run_timing;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     var arena = try ctx.createArena(256 * 1024 * 1024);
     defer arena.deinit();
 
-    var speed_gate: harness.SpeedGateTracker = .{};
+    var speed_gate: harness.SpeedGate = .{};
     try verifyGdnVerify1Disp(allocator, &ctx, &arena, run_timing, &speed_gate);
     try verifyAttnGateMulRot(allocator, &ctx, &arena, run_timing, &speed_gate);
     try verifyAttnPrepJoined(allocator, &ctx, &arena, run_timing, &speed_gate);
@@ -1922,6 +1817,8 @@ fn runPr14Gate(run_timing: bool) !void {
 
     if (run_timing) {
         try speed_gate.finish(12, "PR14-MTP-VERIFY");
+        try harness.doneSpeedGate();
+        speed_done = true;
     }
 }
 

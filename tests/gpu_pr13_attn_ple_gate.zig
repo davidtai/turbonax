@@ -21,12 +21,6 @@ const allocGuardedTensor = harness.allocGuardedTensor;
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
 const splitmix64 = harness.splitmix64;
-const medianUs = harness.medianUs;
-
-const ABBA_WARMUP = harness.ABBA_WARMUP;
-const ABBA_ROUNDS = harness.ABBA_ROUNDS;
-const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
-const ABBA_CALLS_PER_ARM = harness.ABBA_CALLS_PER_ARM;
 
 const v1_qk256_src = @embedFile("v1_qk_norm_rope_256_metal");
 const v1_kit_digests_txt = @embedFile("v1_kit_digests_txt");
@@ -123,9 +117,8 @@ fn dispatchV1Custom(
     outs: []const qs.Tensor,
     grid_threads: [3]u32,
     tg: [3]u32,
-    timed: bool,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(timed);
+) !void {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     try qs.custom_kernel.dispatchPsoRw(
         ctx.dev,
@@ -140,7 +133,7 @@ fn dispatchV1Custom(
         null,
     );
     enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+    _ = try cb.commitAndWait();
 }
 
 // =============================================================================
@@ -193,14 +186,13 @@ fn dispatchQk256V2(
     ctx: *qs.Context,
     pso: qs.Pipeline,
     spec: qk256.QkNormRope256Spec,
-    timed: bool,
-) !struct { us: f64, res: qsa.prep.DispatchResult } {
-    var cb = try ctx.beginCommandBuffer(timed);
+) !qsa.prep.DispatchResult {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     const res = try qk256.encodeQkNormRope256WithPso(&enc, pso, spec);
     enc.end();
-    const us = (try cb.commitAndWait()).elapsedMs() * 1000.0;
-    return .{ .us = us, .res = res };
+    _ = try cb.commitAndWait();
+    return res;
 }
 
 fn verifyQk256F64Oracle(
@@ -273,7 +265,7 @@ fn verifyQk256Family(
     ctx: *qs.Context,
     arena: *qs.Arena,
     run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     try verifyKitKernelDigest(
         v1_kit_digests_txt,
@@ -323,7 +315,7 @@ fn verifyQk256Family(
 
         const v1_grid: [3]u32 = .{ (qk256.HQ + qk256.HK) * @as(u32, @intCast(seq)) * qk256.TG_THREADS, 1, 1 };
         const v1_tg: [3]u32 = .{ qk256.TG_THREADS, 1, 1 };
-        _ = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, false);
+        try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg);
 
         const v2_spec = qk256.QkNormRope256Spec{
             .q = q,
@@ -335,8 +327,8 @@ fn verifyQk256Family(
             .ok = ok2.view,
             .eps = eps,
         };
-        const r2 = try dispatchQk256V2(ctx, v2_pso, v2_spec, false);
-        try std.testing.expectEqualStrings(row.v2_graph.?, r2.res.graph_name);
+        const r2 = try dispatchQk256V2(ctx, v2_pso, v2_spec);
+        try std.testing.expectEqualStrings(row.v2_graph.?, r2.graph_name);
 
         const outs = [_]harness.OutputPair{
             .{ .name = "oq", .v1 = oq1, .v2 = oq2 },
@@ -359,31 +351,27 @@ fn verifyQk256Family(
         }
 
         if (run_timing) {
-            var warm_us: f64 = 0.0;
-            var warm_n: usize = 0;
-            while (warm_us < 60_000.0 or warm_n < ABBA_WARMUP) : (warm_n += 1) {
-                warm_us += try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                warm_us += (try dispatchQk256V2(ctx, v2_pso, v2_spec, true)).us;
-            }
-            var t1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-            var t2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-            var idx_s: usize = 0;
-            for (0..ABBA_ROUNDS) |_| {
-                for (0..ABBA_ITERS_PER_ROUND) |_| {
-                    t1[idx_s] = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                    t2[idx_s] = (try dispatchQk256V2(ctx, v2_pso, v2_spec, true)).us;
-                    idx_s += 1;
+            var lbl_buf: [160]u8 = undefined;
+            const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:S{d}", .{ row.record_line, row.v2_graph.?, seq }) catch row.v2_graph.?;
+            const Arm = struct {
+                c: *qs.Context,
+                v1p: *const CompiledV1,
+                ins: []const qs.Tensor,
+                outs: []const qs.Tensor,
+                grid: [3]u32,
+                tg: [3]u32,
+                pso: qs.Pipeline,
+                spec: qk256.QkNormRope256Spec,
+                fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                    try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, a.ins, a.outs, a.grid, a.tg, null);
                 }
-                for (0..ABBA_ITERS_PER_ROUND) |_| {
-                    t2[idx_s] = (try dispatchQk256V2(ctx, v2_pso, v2_spec, true)).us;
-                    t1[idx_s] = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                    idx_s += 1;
+                fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try qk256.encodeQkNormRope256WithPso(enc, a.pso, a.spec);
                 }
-            }
-            const m1 = medianUs(&t1);
-            const m2 = medianUs(&t2);
-            const calls: f64 = @floatFromInt(row.p01_cnt + row.short_cnt);
-            _ = speed_gate.recordRow(row.record_line, row.base_name, row.v2_graph.?, m1, m2, calls);
+            };
+            _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, lbl, Arm{
+                .c = ctx, .v1p = &v1, .ins = &v1_ins, .outs = &v1_outs, .grid = v1_grid, .tg = v1_tg, .pso = v2_pso, .spec = v2_spec,
+            }, Arm.encOld, Arm.encNew, &.{}, .{});
         }
     }
     try std.testing.expectEqual(@as(usize, 3), rows_found);
@@ -418,7 +406,7 @@ fn verifyQk256Family(
         const v1_outs = [_]qs.Tensor{ oq1.view, ok1.view, ov_dummy };
         var v1 = try compileV1Qk256(allocator, ctx, null, try harness.servedMathModeForBaseName("mlxserve_qk_norm_rope_256"), @intCast(seq), &v1_ins, &v1_outs);
         defer v1.deinit(allocator);
-        _ = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, .{ (qk256.HQ + qk256.HK) * @as(u32, @intCast(seq)) * qk256.TG_THREADS, 1, 1 }, .{ qk256.TG_THREADS, 1, 1 }, false);
+        try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, .{ (qk256.HQ + qk256.HK) * @as(u32, @intCast(seq)) * qk256.TG_THREADS, 1, 1 }, .{ qk256.TG_THREADS, 1, 1 });
 
         const MutCtx = struct { spec: qk256.QkNormRope256Spec };
         const mctx = MutCtx{ .spec = .{
@@ -433,7 +421,7 @@ fn verifyQk256Family(
         } };
         const dispatch_fn = struct {
             fn run(c_ptr: *qs.Context, pso: qs.Pipeline, m: MutCtx) anyerror!void {
-                _ = try dispatchQk256V2(c_ptr, pso, m.spec, false);
+                _ = try dispatchQk256V2(c_ptr, pso, m.spec);
             }
         }.run;
         const muts = [_]harness.MutantExpectation{.{
@@ -584,8 +572,7 @@ fn compileV1PleV2(
     return .{ .gen = gen, .pso = pso };
 }
 
-const TimedDispatch = struct {
-    us: f64,
+const DispatchGeom = struct {
     grid: [3]u32,
     tg: [3]u32,
 };
@@ -601,28 +588,31 @@ fn assertDispatchMatchesRecorded(got_grid: [3]u32, got_tg: [3]u32, sh: table.Rec
     }
 }
 
-fn dispatchPleGnV2(ctx: *qs.Context, pso: qs.Pipeline, spec: ple.PleGateNormJoinedSpec, timed: bool) !TimedDispatch {
-    var cb = try ctx.beginCommandBuffer(timed);
+fn dispatchPleGnV2(ctx: *qs.Context, pso: qs.Pipeline, spec: ple.PleGateNormJoinedSpec) !DispatchGeom {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     const res = try ple.encodePleGateNormJoinedWithPso(&enc, pso, spec);
     enc.end();
-    return .{ .us = (try cb.commitAndWait()).elapsedMs() * 1000.0, .grid = res.grid, .tg = res.tg };
+    _ = try cb.commitAndWait();
+    return .{ .grid = res.grid, .tg = res.tg };
 }
 
-fn dispatchPleConvV2(ctx: *qs.Context, pso: qs.Pipeline, spec: ple.PleDilatedConvAddSpec, timed: bool) !TimedDispatch {
-    var cb = try ctx.beginCommandBuffer(timed);
+fn dispatchPleConvV2(ctx: *qs.Context, pso: qs.Pipeline, spec: ple.PleDilatedConvAddSpec) !DispatchGeom {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     const res = try ple.encodePleDilatedConvAddWithPso(&enc, pso, spec);
     enc.end();
-    return .{ .us = (try cb.commitAndWait()).elapsedMs() * 1000.0, .grid = res.grid, .tg = res.tg };
+    _ = try cb.commitAndWait();
+    return .{ .grid = res.grid, .tg = res.tg };
 }
 
-fn dispatchPleV2(ctx: *qs.Context, pso: qs.Pipeline, spec: ple.PleGateNormConvAddV2Spec, timed: bool) !TimedDispatch {
-    var cb = try ctx.beginCommandBuffer(timed);
+fn dispatchPleV2(ctx: *qs.Context, pso: qs.Pipeline, spec: ple.PleGateNormConvAddV2Spec) !DispatchGeom {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     const res = try ple.encodePleGateNormConvAddV2WithPso(&enc, pso, spec);
     enc.end();
-    return .{ .us = (try cb.commitAndWait()).elapsedMs() * 1000.0, .grid = res.grid, .tg = res.tg };
+    _ = try cb.commitAndWait();
+    return .{ .grid = res.grid, .tg = res.tg };
 }
 
 fn verifyPleGateNormF64Oracle(
@@ -748,7 +738,7 @@ fn verifyPleFamily(
     ctx: *qs.Context,
     arena: *qs.Arena,
     run_timing: bool,
-    speed_gate: *harness.SpeedGateTracker,
+    speed_gate: *harness.SpeedGate,
 ) !void {
     const pso_gn = try ctx.pipelines.getOrCompileBundle(ctx.dev, ple.pleGateNormJoinedBundle());
     const pso_conv_prev = try ctx.pipelines.getOrCompileBundle(ctx.dev, ple.pleDilatedConvAddBundle(true));
@@ -762,10 +752,6 @@ fn verifyPleFamily(
         const ps = row.ple_layer2 orelse return error.MissingPleSpec;
         try std.testing.expect(row.v2_graph != null);
         rows_found += 1;
-
-        var w_v1_sum: f64 = 0.0;
-        var w_v2_sum: f64 = 0.0;
-        var w_cnt_sum: f64 = 0.0;
 
         switch (ps.kind) {
             .gate_norm_joined => {
@@ -816,8 +802,8 @@ fn verifyPleFamily(
                         .gvn = gvn2.view,
                     };
 
-                    _ = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, false);
-                    const d2 = try dispatchPleGnV2(ctx, pso_gn, v2_spec, false);
+                    try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg);
+                    const d2 = try dispatchPleGnV2(ctx, pso_gn, v2_spec);
                     if (item.sh) |sh| try assertDispatchMatchesRecorded(d2.grid, d2.tg, sh);
 
                     const outs = [_]harness.OutputPair{
@@ -840,7 +826,7 @@ fn verifyPleFamily(
                         const MutCtx = struct { spec: ple.PleGateNormJoinedSpec };
                         const m_dispatch = struct {
                             fn run(c_ptr: *qs.Context, pso: qs.Pipeline, mc: MutCtx) anyerror!void {
-                                _ = try dispatchPleGnV2(c_ptr, pso, mc.spec, false);
+                                _ = try dispatchPleGnV2(c_ptr, pso, mc.spec);
                             }
                         }.run;
                         const muts = [_]harness.MutantExpectation{.{
@@ -872,31 +858,27 @@ fn verifyPleFamily(
                     }
 
                     if (run_timing and item.count > 0) {
-                        var warm_us: f64 = 0.0;
-                        var warm_n: usize = 0;
-                        while (warm_us < 60_000.0 or warm_n < ABBA_WARMUP) : (warm_n += 1) {
-                            warm_us += try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                            warm_us += (try dispatchPleGnV2(ctx, pso_gn, v2_spec, true)).us;
-                        }
-                        var t1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                        var t2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                        var idx_s: usize = 0;
-                        for (0..ABBA_ROUNDS) |_| {
-                            for (0..ABBA_ITERS_PER_ROUND) |_| {
-                                t1[idx_s] = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                                t2[idx_s] = (try dispatchPleGnV2(ctx, pso_gn, v2_spec, true)).us;
-                                idx_s += 1;
+                        var lbl_buf: [160]u8 = undefined;
+                        const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:M{d}", .{ row.record_line, row.v2_graph.?, m }) catch row.v2_graph.?;
+                        const Arm = struct {
+                            c: *qs.Context,
+                            v1p: *const CompiledV1,
+                            ins: []const qs.Tensor,
+                            outs: []const qs.Tensor,
+                            grid: [3]u32,
+                            tg: [3]u32,
+                            pso: qs.Pipeline,
+                            spec: ple.PleGateNormJoinedSpec,
+                            fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                                try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, a.ins, a.outs, a.grid, a.tg, null);
                             }
-                            for (0..ABBA_ITERS_PER_ROUND) |_| {
-                                t2[idx_s] = (try dispatchPleGnV2(ctx, pso_gn, v2_spec, true)).us;
-                                t1[idx_s] = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                                idx_s += 1;
+                            fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                                _ = try ple.encodePleGateNormJoinedWithPso(enc, a.pso, a.spec);
                             }
-                        }
-                        const cnt: f64 = @floatFromInt(item.count);
-                        w_v1_sum += medianUs(&t1) * cnt;
-                        w_v2_sum += medianUs(&t2) * cnt;
-                        w_cnt_sum += cnt;
+                        };
+                        _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, lbl, Arm{
+                            .c = ctx, .v1p = &v1, .ins = &v1_ins, .outs = &v1_outs, .grid = v1_grid, .tg = v1_tg, .pso = pso_gn, .spec = v2_spec,
+                        }, Arm.encOld, Arm.encNew, &.{}, .{});
                     }
                 }
             },
@@ -952,8 +934,8 @@ fn verifyPleFamily(
                         .new_state = ns2.view,
                     };
 
-                    _ = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, false);
-                    const d2 = try dispatchPleConvV2(ctx, pso_v2, v2_spec, false);
+                    try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg);
+                    const d2 = try dispatchPleConvV2(ctx, pso_v2, v2_spec);
                     if (item.sh) |sh| try assertDispatchMatchesRecorded(d2.grid, d2.tg, sh);
 
                     const outs = [_]harness.OutputPair{
@@ -976,7 +958,7 @@ fn verifyPleFamily(
                         const MutCtx = struct { spec: ple.PleDilatedConvAddSpec };
                         const m_dispatch = struct {
                             fn run(c_ptr: *qs.Context, pso: qs.Pipeline, mc: MutCtx) anyerror!void {
-                                _ = try dispatchPleConvV2(c_ptr, pso, mc.spec, false);
+                                _ = try dispatchPleConvV2(c_ptr, pso, mc.spec);
                             }
                         }.run;
                         const muts = [_]harness.MutantExpectation{.{
@@ -1006,31 +988,27 @@ fn verifyPleFamily(
                     }
 
                     if (run_timing and item.count > 0) {
-                        var warm_us: f64 = 0.0;
-                        var warm_n: usize = 0;
-                        while (warm_us < 60_000.0 or warm_n < ABBA_WARMUP) : (warm_n += 1) {
-                            warm_us += try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                            warm_us += (try dispatchPleConvV2(ctx, pso_v2, v2_spec, true)).us;
-                        }
-                        var t1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                        var t2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                        var idx_s: usize = 0;
-                        for (0..ABBA_ROUNDS) |_| {
-                            for (0..ABBA_ITERS_PER_ROUND) |_| {
-                                t1[idx_s] = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                                t2[idx_s] = (try dispatchPleConvV2(ctx, pso_v2, v2_spec, true)).us;
-                                idx_s += 1;
+                        var lbl_buf: [160]u8 = undefined;
+                        const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:S{d}", .{ row.record_line, row.v2_graph.?, s_len }) catch row.v2_graph.?;
+                        const Arm = struct {
+                            c: *qs.Context,
+                            v1p: *const CompiledV1,
+                            ins: []const qs.Tensor,
+                            outs: []const qs.Tensor,
+                            grid: [3]u32,
+                            tg: [3]u32,
+                            pso: qs.Pipeline,
+                            spec: ple.PleDilatedConvAddSpec,
+                            fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                                try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, a.ins, a.outs, a.grid, a.tg, null);
                             }
-                            for (0..ABBA_ITERS_PER_ROUND) |_| {
-                                t2[idx_s] = (try dispatchPleConvV2(ctx, pso_v2, v2_spec, true)).us;
-                                t1[idx_s] = try dispatchV1Custom(ctx, &v1, &v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                                idx_s += 1;
+                            fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                                _ = try ple.encodePleDilatedConvAddWithPso(enc, a.pso, a.spec);
                             }
-                        }
-                        const cnt: f64 = @floatFromInt(item.count);
-                        w_v1_sum += medianUs(&t1) * cnt;
-                        w_v2_sum += medianUs(&t2) * cnt;
-                        w_cnt_sum += cnt;
+                        };
+                        _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, lbl, Arm{
+                            .c = ctx, .v1p = &v1, .ins = &v1_ins, .outs = &v1_outs, .grid = v1_grid, .tg = v1_tg, .pso = pso_v2, .spec = v2_spec,
+                        }, Arm.encOld, Arm.encNew, &.{}, .{});
                     }
                 }
             },
@@ -1113,8 +1091,8 @@ fn verifyPleFamily(
                         .new_state = ns2.view,
                     };
 
-                    _ = try dispatchV1Custom(ctx, &v1, v1_ins, &v1_outs, v1_grid, v1_tg, false);
-                    const d2 = try dispatchPleV2(ctx, pso_v2, v2_spec, false);
+                    try dispatchV1Custom(ctx, &v1, v1_ins, &v1_outs, v1_grid, v1_tg);
+                    const d2 = try dispatchPleV2(ctx, pso_v2, v2_spec);
                     if (item.sh) |sh| try assertDispatchMatchesRecorded(d2.grid, d2.tg, sh);
 
                     const outs = [_]harness.OutputPair{
@@ -1127,7 +1105,7 @@ fn verifyPleFamily(
                         const MutCtx = struct { spec: ple.PleGateNormConvAddV2Spec };
                         const m_dispatch = struct {
                             fn run(c_ptr: *qs.Context, pso: qs.Pipeline, mc: MutCtx) anyerror!void {
-                                _ = try dispatchPleV2(c_ptr, pso, mc.spec, false);
+                                _ = try dispatchPleV2(c_ptr, pso, mc.spec);
                             }
                         }.run;
                         const muts = [_]harness.MutantExpectation{
@@ -1171,53 +1149,47 @@ fn verifyPleFamily(
                     }
 
                     if (run_timing and item.count > 0) {
-                        var warm_us: f64 = 0.0;
-                        var warm_n: usize = 0;
-                        while (warm_us < 60_000.0 or warm_n < ABBA_WARMUP) : (warm_n += 1) {
-                            warm_us += try dispatchV1Custom(ctx, &v1, v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                            warm_us += (try dispatchPleV2(ctx, pso_v2, v2_spec, true)).us;
-                        }
-                        var t1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                        var t2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                        var idx_s: usize = 0;
-                        for (0..ABBA_ROUNDS) |_| {
-                            for (0..ABBA_ITERS_PER_ROUND) |_| {
-                                t1[idx_s] = try dispatchV1Custom(ctx, &v1, v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                                t2[idx_s] = (try dispatchPleV2(ctx, pso_v2, v2_spec, true)).us;
-                                idx_s += 1;
+                        var lbl_buf: [160]u8 = undefined;
+                        const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:S{d}", .{ row.record_line, row.v2_graph.?, s_len }) catch row.v2_graph.?;
+                        const Arm = struct {
+                            c: *qs.Context,
+                            v1p: *const CompiledV1,
+                            ins: []const qs.Tensor,
+                            outs: []const qs.Tensor,
+                            grid: [3]u32,
+                            tg: [3]u32,
+                            pso: qs.Pipeline,
+                            spec: ple.PleGateNormConvAddV2Spec,
+                            fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                                try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, a.ins, a.outs, a.grid, a.tg, null);
                             }
-                            for (0..ABBA_ITERS_PER_ROUND) |_| {
-                                t2[idx_s] = (try dispatchPleV2(ctx, pso_v2, v2_spec, true)).us;
-                                t1[idx_s] = try dispatchV1Custom(ctx, &v1, v1_ins, &v1_outs, v1_grid, v1_tg, true);
-                                idx_s += 1;
+                            fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                                _ = try ple.encodePleGateNormConvAddV2WithPso(enc, a.pso, a.spec);
                             }
-                        }
-                        const cnt: f64 = @floatFromInt(item.count);
-                        w_v1_sum += medianUs(&t1) * cnt;
-                        w_v2_sum += medianUs(&t2) * cnt;
-                        w_cnt_sum += cnt;
+                        };
+                        _ = try harness.runStandardSpeedRow(allocator, speed_gate, ctx, lbl, Arm{
+                            .c = ctx, .v1p = &v1, .ins = v1_ins, .outs = &v1_outs, .grid = v1_grid, .tg = v1_tg, .pso = pso_v2, .spec = v2_spec,
+                        }, Arm.encOld, Arm.encNew, &.{}, .{});
                     }
                 }
             },
-        }
-
-        if (run_timing and w_cnt_sum > 0.0) {
-            const avg1 = w_v1_sum / w_cnt_sum;
-            const avg2 = w_v2_sum / w_cnt_sum;
-            _ = speed_gate.recordRow(row.record_line, row.base_name, row.v2_graph.?, avg1, avg2, w_cnt_sum);
         }
     }
     try std.testing.expectEqual(@as(usize, 5), rows_found);
 }
 
 pub fn runPr13AttnPleVerification(run_timing: bool) !void {
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (run_timing and !speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     var arena = try ctx.createArena(256 * 1024 * 1024);
     defer arena.deinit();
 
-    var speed_gate: harness.SpeedGateTracker = .{};
+    var speed_gate: harness.SpeedGate = .{};
     // Run the kit-free PLE family first so missing -Dv1-kit does not block PLE verification.
     try verifyPleFamily(allocator, &ctx, &arena, run_timing, &speed_gate);
     std.debug.print("[PR13-PLE] PASS (5/5 served rows L103/L110/L296/L311/L753 + M/S max boundaries + S=128 window mutant)\n", .{});
@@ -1225,6 +1197,8 @@ pub fn runPr13AttnPleVerification(run_timing: bool) !void {
     std.debug.print("[PR13-QK256] PASS (3/3 served rows L123/L243/L242 0-ULP + f64 oracle + GPU mutant)\n", .{});
 
     if (run_timing) {
-        try speed_gate.finish(8, "PR13-ATTN-PLE");
+        try speed_gate.finish(speed_gate.rows_recorded, "PR13-ATTN-PLE");
+        try harness.doneSpeedGate();
+        speed_done = true;
     }
 }

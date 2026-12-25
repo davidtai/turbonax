@@ -125,7 +125,6 @@ Every other option is experimental and off by default. The recipe does not use a
 | `quantize_hint4l.py --emit-as-hint8` | Writes decoded int8 and f32 tensors, for a proxy evaluation with no HINT4 kernels |
 | `quantize_hint4l.py --expert-h-shrink` | Mixes each expert's Hessian with the bank Hessian |
 | `quantize_hint4l.py --shared-bank-hessian` | Rounds every expert of a bank on one shared Hessian |
-| `collect_h1.py --forward e2e` | Runs `e2e_kld_scale_ft.py`'s Qwen4 forward instead of oMLX's |
 | `collect_h1.py --full-k-layers` | Sums the whole K × K Hessian of each expert in the named layers |
 | `collect_h1.py --counts-only` | Writes only each expert's routed-token counts |
 | `collect_h1.py --seq-start` | Starts at a later calibration sequence (with `--max-seqs`, a range) |
@@ -289,7 +288,7 @@ Run every test on a box with the quantizer venv, never on a laptop.
 | `tests/standard_recipe_test.py` | Each tool's bare command line resolves to the standard recipe, and R0's recorded commands resolve to the same settings; the refusal of a run with no Hessians; the bare quantize command end to end on a synthetic checkpoint against R0's recipe fields (`build`); `assemble --expect-sha256` on a tiny table (`ngram-sha`) |
 | `tests/round_tensor_test.py` | Every builder (convert, `splice_trunk.py build`, the n-gram `convert`) rounds each tensor through `round_tensor` and loads no reference rounder; the parsers refuse the removed flags; `round_tensor`'s refusals by name; the HINT8 scale rule bit for bit over every finite f32; `require_round_tensor.sh` |
 | `tests/gpu_rounding_test.py`, `tests/hint8_gptq_gpu_test.py` | The GPU factor, act-order ties, padding, refusal; HINT4 and HINT8 GPTQ on planted Hessians against the reference |
-| `tests/gpu_rounding_parity.py` | The GPU rounders against the float64 reference on real tensors and real Hessians (codes, proxy, SQNR, seconds); needs data, see its header |
+| `tests/gpu_rounding_parity.py` | The GPU rounders against the float64 reference on real tensors and real Hessians (codes, proxy, SQNR); needs data, see its header |
 | `tests/hessian_guards_test.py` | The Hessian guards: factor refusals, missing Hessians, records, act-order and the sweep-only switch |
 | `quantize_hint4l.py --oracle` | Synthetic checkpoints end to end: round trips, GPTQ gains, splices and GPU parity |
 | `quantize_ple_ngram.py selftest` | The n-gram row formats' round trips, and GPTQ against RTN on its objective |
@@ -300,7 +299,7 @@ Run every test on a box with the quantizer venv, never on a laptop.
 | File | What it holds |
 |---|---|
 | `quantize_hint4l.py` | The command line, the settings owner (`convert_settings`), the tensor rules, the safetensors reader and writer, the Hessian policy and the self-check |
-| `collect_h1.py` | Collects the GPTQ Hessians (H1) from a BF16 forward, oMLX's by default; `compare` diffs two H1 directories |
+| `collect_h1.py` | Collects the GPTQ Hessians (H1) from oMLX's BF16 forward; `compare` diffs two H1 directories |
 | `quantize_ple_ngram.py` | The PLE n-gram table: `assemble` puts a table next to a pack; `convert` and `table` rebuild one |
 | `hint_spec.py` | The HINT rules on the quantizer side: the rotation, the HINT8 and HINT4XL blocks and layouts, the HINT4XL table hash and the source guard |
 | `formats/block_lut.py` | The HINT4 tables, GPTQ's float64 factor (`_ldlq_factor`), pack and unpack |
@@ -310,7 +309,6 @@ Run every test on a box with the quantizer venv, never on a laptop.
 | `formats/gpu_lut.py`, `formats/mlx_f32.py` | `round_tensor` and the MLX Metal kernels behind it, and the MLX import that keeps float32 matmuls at full precision |
 | `formats/yaqa.py`, `formats/yaqa_gpu.py` | YAQA's math and the reader of sketch directories; YAQA on the GPU |
 | `splice_trunk.py` | Builds packs from other packs byte for byte: the GPTQ trunk splice, the donor splice and the per-layer splice (`layers`), each with its check |
-| `e2e_kld_scale_ft.py` | Experimental: end-to-end KLD fine-tuning of the expert outer scales, and the Qwen4 forward that `collect_h1.py --forward e2e` runs |
 | `tests/` | The tests in "Tests" above; `tests/reference/` holds the numpy float64 reference rounders |
 | `require_round_tensor.sh` | A box job's preflight: refuses a TurboNAX checkout older than `round_tensor` |
 

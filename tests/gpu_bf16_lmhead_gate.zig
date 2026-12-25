@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Focused GPU Verification & A/B/B/A Gate for PR #14 (13 served large-N `lm_head` GEMV rows).
+//! Focused GPU Verification & Standard Speed Gate for PR #14 (13 served large-N `lm_head` GEMV rows).
 //!
 //! Uses shared `tests/gpu_gate_harness.zig` (`GuardedTensor`, `verifyAllOutputsExact`,
-//! `runGpuMutantSuite`, `SpeedGateTracker`) and single-owner domain bounds from `nax_int8.dispatch`.
+//! `runGpuMutantSuite`, `SpeedGate`) and single-owner domain bounds from `nax_int8.dispatch`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -12,8 +12,6 @@ const harness = @import("gpu_gate_harness.zig");
 const table = @import("generated_served_dispatch_table.zig");
 
 const v1_hint8_gemv_src = @embedFile("v1_hint8_gemv_metal");
-
-const WARMUP_MIN_MS: f64 = 60.0;
 
 fn parseDType(name: []const u8) !qs.DType {
     if (std.mem.eql(u8, name, "bfloat16")) return .bfloat16;
@@ -98,30 +96,6 @@ fn compileV1GemvRow(
     return .{ .gen = gen, .pso = pso };
 }
 
-fn runGemvArmUs(
-    ctx: *qs.Context,
-    comptime is_v2: bool,
-    v1: *const V1Compiled,
-    x_rot: qs.Tensor,
-    wq: qs.Tensor,
-    ws: qs.Tensor,
-    y_out: qs.Tensor,
-    v1_grid: [3]u32,
-    v1_tg: [3]u32,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    if (is_v2) {
-        _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = x_rot, .w_q = wq, .w_s = ws, .y_out = y_out });
-    } else {
-        const ins = [_]qs.Tensor{ x_rot, wq, ws };
-        const outs = [_]qs.Tensor{y_out};
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, v1_grid, v1_tg, null);
-    }
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
 const GemvMutCtx = struct {
     x_rot: qs.Tensor,
     wq: qs.Tensor,
@@ -152,11 +126,15 @@ fn runGate(comptime run_timing: bool) !void {
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (run_timing and !speed_done) harness.unwindSpeedGate();
+
     // 1 GiB arena accommodates N=248320, K=2048 int8 weights (508 MB) + scales + dual f32 outputs.
     var arena = try ctx.createArena(1024 * 1024 * 1024);
     defer arena.deinit();
 
-    var lm_tracker: harness.SpeedGateTracker = .{};
+    var lm_gate: harness.SpeedGate = .{};
 
     // ── All 13 Served Large-N LM-head rows (N=248320, K=2048) ───────────────
     var lm_rows_checked: usize = 0;
@@ -282,24 +260,39 @@ fn runGate(comptime run_timing: bool) !void {
             }
 
             if (run_timing) {
-                var warm_ms: f64 = 0.0;
-                while (warm_ms < WARMUP_MIN_MS) {
-                    warm_ms += (try runGemvArmUs(&ctx, false, &v1, x_rot, wq, ws, y1.view, sh.grid, sh.tg)) / 1000.0;
-                    warm_ms += (try runGemvArmUs(&ctx, true, &v1, x_rot, wq, ws, y2.view, sh.grid, sh.tg)) / 1000.0;
-                }
-                var sv1: [harness.ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                var sv2: [harness.ABBA_CALLS_PER_ARM]f64 = @splat(0.0);
-                var si: usize = 0;
-                for (0..harness.ABBA_ROUNDS) |_| {
-                    for (0..harness.ABBA_ITERS_PER_ROUND) |_| {
-                        sv1[si] = try runGemvArmUs(&ctx, false, &v1, x_rot, wq, ws, y1.view, sh.grid, sh.tg);
-                        sv2[si] = try runGemvArmUs(&ctx, true, &v1, x_rot, wq, ws, y2.view, sh.grid, sh.tg);
-                        sv2[si + 1] = try runGemvArmUs(&ctx, true, &v1, x_rot, wq, ws, y2.view, sh.grid, sh.tg);
-                        sv1[si + 1] = try runGemvArmUs(&ctx, false, &v1, x_rot, wq, ws, y1.view, sh.grid, sh.tg);
-                        si += 2;
+                var label_buf: [160]u8 = undefined;
+                const label = std.fmt.bufPrint(&label_buf, "L{d} {s} BM={d} N={d}", .{ row.record_line, v2_id, g.bm, sh.n_dim }) catch v2_id;
+                const GemvTimingCtx = struct {
+                    ctx: *qs.Context,
+                    v1: *const V1Compiled,
+                    x_rot: qs.Tensor,
+                    wq: qs.Tensor,
+                    ws: qs.Tensor,
+                    y_out: qs.Tensor,
+                    v1_grid: [3]u32,
+                    v1_tg: [3]u32,
+
+                    fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                        const ins = [_]qs.Tensor{ self.x_rot, self.wq, self.ws };
+                        const outs = [_]qs.Tensor{self.y_out};
+                        try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, &ins, &outs, self.v1_grid, self.v1_tg, null);
                     }
-                }
-                _ = lm_tracker.recordRow(row.record_line, row.base_name, v2_id, harness.medianUs(&sv1), harness.medianUs(&sv2), @floatFromInt(sh.count));
+                    fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                        _ = try nax_int8.encodeGemv(self.ctx.dev, &self.ctx.pipelines, enc, .{ .x_in = self.x_rot, .w_q = self.wq, .w_s = self.ws, .y_out = self.y_out });
+                    }
+                };
+                const tctx: GemvTimingCtx = .{
+                    .ctx = &ctx,
+                    .v1 = &v1,
+                    .x_rot = x_rot,
+                    .wq = wq,
+                    .ws = ws,
+                    .y_out = y2.view,
+                    .v1_grid = sh.grid,
+                    .v1_tg = sh.tg,
+                };
+                const parity_bufs = [_]harness.ParityBuffer{harness.parityBuffer("y", y2.view)};
+                _ = try harness.runStandardSpeedRow(allocator, &lm_gate, &ctx, label, &tctx, GemvTimingCtx.runOld, GemvTimingCtx.runNew, &parity_bufs, .{});
             } else {
                 std.debug.print("  [LMHEAD 0-ULP] L{d:<3} {s:<24} BM={d:<2} TY={s:<7} N={d} K={d} -> {s} PASS\n", .{
                     row.record_line, row.base_name, g.bm, g.ty, sh.n_dim, sh.k_dim, v2_id,
@@ -311,7 +304,9 @@ fn runGate(comptime run_timing: bool) !void {
     try std.testing.expectEqual(@as(usize, 13), lm_rows_checked);
 
     if (run_timing) {
-        try lm_tracker.finish(lm_rows_checked, "lm_head_13rows");
+        try lm_gate.finish(lm_rows_checked, "lm_head_13rows");
+        try harness.doneSpeedGate();
+        speed_done = true;
     }
 }
 
@@ -319,6 +314,6 @@ test "gpu-bf16-lmhead-parity: 13 served lm_head rows 0-ULP parity + f64 oracles 
     try runGate(false);
 }
 
-test "gpu-bf16-lmhead-abba: 13 served lm_head rows 0-ULP + >=60ms warmup A/B/B/A speed gate" {
+test "gpu-bf16-lmhead-abba: 13 served lm_head rows 0-ULP + standard speed gate" {
     try runGate(true);
 }

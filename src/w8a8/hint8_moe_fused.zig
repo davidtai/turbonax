@@ -9218,12 +9218,6 @@ fn checkPrefillParityBm(m_rows: usize, n_exp: usize, k_dim: usize, inter: usize,
     return pass;
 }
 
-fn nowNs() i64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, @intCast(ts.sec)) * 1_000_000_000 + @as(i64, @intCast(ts.nsec));
-}
-
 fn evalSlice(arrs: []const mlx.mlx_array) !void {
     const v = mlx.mlx_vector_array_new_data(arrs.ptr, arrs.len);
     defer _ = mlx.mlx_vector_array_free(v);
@@ -9534,131 +9528,6 @@ fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
             }
         }
 
-        if (std.c.getenv("TNX_MOE_BENCH") != null) {
-            var q_warm = try coopGemmStage1SwigluQuantB256Bm(xq.q, w_gu, xq.s, ws_gu, rt.tiles, rt.count, rt.rmap, @intCast(total_pairs), rt.max_tiles, @intCast(inter), @intCast(k_dim), true, bm_t, st);
-            try evalSlice(&[_]mlx.mlx_array{ q_warm.q, q_warm.s });
-            q_warm.deinit();
-
-            const iters: usize = 3;
-            var q_tmp: [3]QuantI8 = undefined;
-            var q_eval: [6]mlx.mlx_array = @splat(.{ .ctx = null });
-            const t1 = nowNs();
-            for (0..iters) |i| {
-                q_tmp[i] = try coopGemmStage1SwigluQuantB256Bm(xq.q, w_gu, xq.s, ws_gu, rt.tiles, rt.count, rt.rmap, @intCast(total_pairs), rt.max_tiles, @intCast(inter), @intCast(k_dim), true, bm_t, st);
-                q_eval[i * 2 + 0] = q_tmp[i].q;
-                q_eval[i * 2 + 1] = q_tmp[i].s;
-            }
-            try evalSlice(&q_eval);
-            const ms_s1 = @as(f64, @floatFromInt(nowNs() - t1)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
-            for (0..iters) |i| q_tmp[i].deinit();
-
-            const o_warm = try coopGemmStage2ScatterB256Bm(qa.q, w_dn, qa.s, ws_dn, rt.tiles, rt.count, rt.order, sc_bf, @intCast(total_pairs), rt.max_tiles, @intCast(k_dim), @intCast(inter), @intCast(m_rows), @intCast(topk), .bfloat16, bm_t, st);
-            try mlx.check(mlx.mlx_array_eval(o_warm));
-            _ = mlx.mlx_array_free(o_warm);
-
-            var o_eval: [3]mlx.mlx_array = @splat(.{ .ctx = null });
-            const t2 = nowNs();
-            for (0..iters) |i| {
-                o_eval[i] = try coopGemmStage2ScatterB256Bm(qa.q, w_dn, qa.s, ws_dn, rt.tiles, rt.count, rt.order, sc_bf, @intCast(total_pairs), rt.max_tiles, @intCast(k_dim), @intCast(inter), @intCast(m_rows), @intCast(topk), .bfloat16, bm_t, st);
-            }
-            try evalSlice(&o_eval);
-            const ms_s2 = @as(f64, @floatFromInt(nowNs() - t2)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
-            for (o_eval) |a| _ = mlx.mlx_array_free(a);
-            const tf_s1 = (0.274877906944 / (ms_s1 / 1000.0));
-            const tf_s2 = (0.137438953472 / (ms_s2 / 1000.0));
-            if (bm_t == 64) {
-                const sv_res = try SavedEnv.save("TNX_MOE_S1_RESIDENT");
-                defer sv_res.restore();
-                const sv_fast = try SavedEnv.save("TNX_MOE_S1_FAST");
-                defer sv_fast.restore();
-                const sv_split = try SavedEnv.save("TNX_MOE_S1_SPLIT");
-                defer sv_split.restore();
-                const sv_pers = try SavedEnv.save("TNX_MOE_EXPERT_PERSIST");
-                defer sv_pers.restore();
-                const sv_pre = try SavedEnv.save("TNX_MOE_S1_PREGATHER");
-                defer sv_pre.restore();
-                _ = setenv("TNX_MOE_S1_RESIDENT", "1", 1);
-                _ = setenv("TNX_MOE_S1_FAST", "0", 1);
-                _ = setenv("TNX_MOE_S1_SPLIT", "0", 1);
-                _ = setenv("TNX_MOE_EXPERT_PERSIST", "0", 1);
-                _ = setenv("TNX_MOE_S1_PREGATHER", "1", 1);
-
-                var q_rw = try coopGemmStage1SwigluQuantB256Bm(xq.q, w_gu, xq.s, ws_gu, rt.tiles, rt.count, rt.rmap, @intCast(total_pairs), rt.max_tiles, @intCast(inter), @intCast(k_dim), true, bm_t, st);
-                try evalSlice(&[_]mlx.mlx_array{ q_rw.q, q_rw.s });
-                q_rw.deinit();
-
-                var q_rtmp: [3]QuantI8 = undefined;
-                var q_reval: [6]mlx.mlx_array = @splat(.{ .ctx = null });
-                const tr1 = nowNs();
-                for (0..iters) |i| {
-                    q_rtmp[i] = try coopGemmStage1SwigluQuantB256Bm(xq.q, w_gu, xq.s, ws_gu, rt.tiles, rt.count, rt.rmap, @intCast(total_pairs), rt.max_tiles, @intCast(inter), @intCast(k_dim), true, bm_t, st);
-                    q_reval[i * 2 + 0] = q_rtmp[i].q;
-                    q_reval[i * 2 + 1] = q_rtmp[i].s;
-                }
-                try evalSlice(&q_reval);
-                const ms_s1_res = @as(f64, @floatFromInt(nowNs() - tr1)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
-                for (0..iters) |i| q_rtmp[i].deinit();
-                const tf_s1_res = (0.274877906944 / (ms_s1_res / 1000.0));
-                std.debug.print("  [TNX_MOE_BENCH] S=8192 BM={d}: S1={d:.3}ms ({d:.2} TF/s) S1_RESIDENT={d:.3}ms ({d:.2} TF/s) S2={d:.3}ms ({d:.2} TF/s) sum={d:.3}ms\n", .{ bm_t, ms_s1, tf_s1, ms_s1_res, tf_s1_res, ms_s2, tf_s2, ms_s1 + ms_s2 });
-
-                const S2NrepArm = struct { label: []const u8, tilex: [*:0]const u8, nrep: [*:0]const u8 };
-                const s2_nrep_envs = [_][*:0]const u8{
-                    "TNX_MOE_EXPERT_PERSIST",
-                    "TNX_MOE_S2_FAST",
-                    "TNX_MOE_S2_NO_ATOMIC",
-                    "TNX_MOE_S2_DIRECT",
-                    "TNX_MOE_S2_PAIR",
-                    "TNX_MOE_S2_BM",
-                    "TNX_MOE_S2_BM_MIN_PAIRS",
-                    "TNX_MOE_S2_BN",
-                    "TNX_MOE_S2_NSG",
-                    "TNX_MOE_S2_OT_ROWS",
-                    "TNX_MOE_S2_TILEX",
-                    "TNX_MOE_S2_NREP",
-                };
-                var s2_nrep_saved: [s2_nrep_envs.len]SavedEnv = undefined;
-                for (s2_nrep_envs, 0..) |nm, idx| s2_nrep_saved[idx] = try SavedEnv.save(nm);
-                defer for (s2_nrep_saved) |sv| sv.restore();
-
-                _ = setenv("TNX_MOE_EXPERT_PERSIST", "0", 1);
-                _ = setenv("TNX_MOE_S2_FAST", "0", 1);
-                _ = setenv("TNX_MOE_S2_NO_ATOMIC", "0", 1);
-                _ = setenv("TNX_MOE_S2_DIRECT", "0", 1);
-                _ = setenv("TNX_MOE_S2_PAIR", "1", 1);
-                _ = setenv("TNX_MOE_S2_BM", "64", 1);
-                _ = setenv("TNX_MOE_S2_BM_MIN_PAIRS", "0", 1);
-                _ = setenv("TNX_MOE_S2_BN", "128", 1);
-                _ = setenv("TNX_MOE_S2_NSG", "8", 1);
-                _ = setenv("TNX_MOE_S2_OT_ROWS", "16", 1);
-
-                const s2_nrep_arms = [_]S2NrepArm{
-                    .{ .label = "S2_TILEX=0 NREP=1", .tilex = "0", .nrep = "1" },
-                    .{ .label = "S2_TILEX=1 NREP=1", .tilex = "1", .nrep = "1" },
-                    .{ .label = "S2_TILEX=1 NREP=2", .tilex = "1", .nrep = "2" },
-                    .{ .label = "S2_TILEX=1 NREP=4", .tilex = "1", .nrep = "4" },
-                };
-                for (s2_nrep_arms) |arm| {
-                    _ = setenv("TNX_MOE_S2_TILEX", arm.tilex, 1);
-                    _ = setenv("TNX_MOE_S2_NREP", arm.nrep, 1);
-                    const s2n_w = try coopGemmStage2ScatterB256Bm(qa.q, w_dn, qa.s, ws_dn, rt.tiles, rt.count, rt.order, sc_bf, @intCast(total_pairs), rt.max_tiles, @intCast(k_dim), @intCast(inter), @intCast(m_rows), @intCast(topk), .bfloat16, 64, st);
-                    try mlx.check(mlx.mlx_array_eval(s2n_w));
-                    _ = mlx.mlx_array_free(s2n_w);
-
-                    var s2n_ev: [3]mlx.mlx_array = @splat(.{ .ctx = null });
-                    const t_nrep = nowNs();
-                    for (0..iters) |i| {
-                        s2n_ev[i] = try coopGemmStage2ScatterB256Bm(qa.q, w_dn, qa.s, ws_dn, rt.tiles, rt.count, rt.order, sc_bf, @intCast(total_pairs), rt.max_tiles, @intCast(k_dim), @intCast(inter), @intCast(m_rows), @intCast(topk), .bfloat16, 64, st);
-                    }
-                    try evalSlice(&s2n_ev);
-                    const ms_nrep = @as(f64, @floatFromInt(nowNs() - t_nrep)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
-                    for (s2n_ev) |a| _ = mlx.mlx_array_free(a);
-                    const tf_nrep = 0.137438953472 / (ms_nrep / 1000.0);
-                    std.debug.print("  [TNX_MOE_BENCH] S=8192 BM=64 {s}: {d:.3}ms ({d:.2} TF/s)\n", .{ arm.label, ms_nrep, tf_nrep });
-                }
-            } else {
-                std.debug.print("  [TNX_MOE_BENCH] S=8192 BM={d}: S1={d:.3}ms ({d:.2} TF/s) S2={d:.3}ms ({d:.2} TF/s) sum={d:.3}ms\n", .{ bm_t, ms_s1, tf_s1, ms_s2, tf_s2, ms_s1 + ms_s2 });
-            }
-        }
     }
 
     // Also verify & benchmark dense Shared Stage-1 (gemmI8BlockSwigluQuant) at S=8192, K=2048, inter=512
@@ -9737,54 +9606,6 @@ fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
             ok = false;
         }
 
-        if (std.c.getenv("TNX_MOE_BENCH") != null) {
-            const sh_iters: usize = 6;
-            for (0..2) |_| {
-                var qw = try gemmI8BlockSwigluQuant(xq.q, sh_wgu, xq.s, sh_ws, st);
-                try evalSlice(&[_]mlx.mlx_array{ qw.q, qw.s });
-                qw.deinit();
-            }
-            var sh_q_tmp: [6]QuantI8 = undefined;
-            var sh_q_ev: [12]mlx.mlx_array = @splat(.{ .ctx = null });
-            const ts_fus = nowNs();
-            for (0..sh_iters) |i| {
-                sh_q_tmp[i] = try gemmI8BlockSwigluQuant(xq.q, sh_wgu, xq.s, sh_ws, st);
-                sh_q_ev[i * 2 + 0] = sh_q_tmp[i].q;
-                sh_q_ev[i * 2 + 1] = sh_q_tmp[i].s;
-            }
-            try evalSlice(&sh_q_ev);
-            const ms_sh_fus = @as(f64, @floatFromInt(nowNs() - ts_fus)) / (@as(f64, @floatFromInt(sh_iters)) * 1_000_000.0);
-            for (0..sh_iters) |i| sh_q_tmp[i].deinit();
-
-            for (0..2) |_| {
-                const sgu_w = try root.gemmI8Block(xq.q, sh_wgu, xq.s, sh_ws, cfg_gu, .bfloat16, st);
-                defer _ = mlx.mlx_array_free(sgu_w);
-                var qu_w = try swigluQuantHint8(sgu_w, fmt_i, st);
-                try evalSlice(&[_]mlx.mlx_array{ qu_w.q, qu_w.s });
-                qu_w.deinit();
-            }
-            var sh_u_tmp: [6]QuantI8 = undefined;
-            var sh_u_ev: [12]mlx.mlx_array = @splat(.{ .ctx = null });
-            const ts_unf = nowNs();
-            for (0..sh_iters) |i| {
-                const sgu_u = try root.gemmI8Block(xq.q, sh_wgu, xq.s, sh_ws, cfg_gu, .bfloat16, st);
-                defer _ = mlx.mlx_array_free(sgu_u);
-                sh_u_tmp[i] = try swigluQuantHint8(sgu_u, fmt_i, st);
-                sh_u_ev[i * 2 + 0] = sh_u_tmp[i].q;
-                sh_u_ev[i * 2 + 1] = sh_u_tmp[i].s;
-            }
-            try evalSlice(&sh_u_ev);
-            const ms_sh_unf = @as(f64, @floatFromInt(nowNs() - ts_unf)) / (@as(f64, @floatFromInt(sh_iters)) * 1_000_000.0);
-            for (0..sh_iters) |i| sh_u_tmp[i].deinit();
-
-            const sh_sgu_flops_40l: f64 = 40.0 * 2.0 * 8192.0 * 1024.0 * 2048.0 / 1.0e12;
-            const ms_fus_40l = ms_sh_fus * 40.0;
-            const ms_unf_40l = ms_sh_unf * 40.0;
-            std.debug.print(
-                "  [TNX_MOE_BENCH] Shared S1 S=8192 [8192,2048]@[1024,2048] cos={d:.6}: fused 1L={d:.3}ms 40L={d:.2}ms ({d:.1} TF/s) | unfused 1L={d:.3}ms 40L={d:.2}ms ({d:.1} TF/s)\n",
-                .{ sh_cos, ms_sh_fus, ms_fus_40l, sh_sgu_flops_40l / (ms_fus_40l / 1000.0), ms_sh_unf, ms_unf_40l, sh_sgu_flops_40l / (ms_unf_40l / 1000.0) },
-            );
-        }
 
         // Dense S1 FAST (FUSED_MOE_MODE == 33) parity & S=8192 benchmark
         {
@@ -9828,52 +9649,6 @@ fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
                 ok = false;
             }
 
-            if (std.c.getenv("TNX_MOE_BENCH") != null) {
-                const FastArm = struct {
-                    label: [*:0]const u8,
-                    bm: [*:0]const u8,
-                    nsg: [*:0]const u8,
-                    sgb: [*:0]const u8,
-                    dual: [*:0]const u8,
-                    swz: [*:0]const u8,
-                };
-                const fast_arms = [_]FastArm{
-                    .{ .label = "BM64_NSG16_SGB4_DUAL1_SWZ3", .bm = "64", .nsg = "16", .sgb = "4", .dual = "1", .swz = "3" },
-                    .{ .label = "BM64_NSG16_SGB8_DUAL1_SWZ3", .bm = "64", .nsg = "16", .sgb = "8", .dual = "1", .swz = "3" },
-                    .{ .label = "BM64_NSG8_SGB4_DUAL0_SWZ3", .bm = "64", .nsg = "8", .sgb = "4", .dual = "0", .swz = "3" },
-                    .{ .label = "BM128_NSG16_SGB4_DUAL1_SWZ3", .bm = "128", .nsg = "16", .sgb = "4", .dual = "1", .swz = "3" },
-                };
-                const ds1_flops_40l: f64 = 40.0 * 2.0 * 8192.0 * 1024.0 * 2048.0 / 1.0e12;
-                const ds1_iters: usize = 6;
-                for (fast_arms) |arm| {
-                    _ = setenv("TNX_DENSE_S1_FAST_BM", arm.bm, 1);
-                    _ = setenv("TNX_DENSE_S1_FAST_NSG", arm.nsg, 1);
-                    _ = setenv("TNX_DENSE_S1_FAST_SGB", arm.sgb, 1);
-                    _ = setenv("TNX_DENSE_S1_FAST_DUAL", arm.dual, 1);
-                    _ = setenv("TNX_DENSE_S1_FAST_SWZ", arm.swz, 1);
-                    for (0..2) |_| {
-                        var qw_d = try gemmI8BlockSwigluQuant(xq.q, sh_wgu, xq.s, sh_ws, st);
-                        try evalSlice(&[_]mlx.mlx_array{ qw_d.q, qw_d.s });
-                        qw_d.deinit();
-                    }
-                    var fd_tmp: [6]QuantI8 = undefined;
-                    var fd_ev: [12]mlx.mlx_array = @splat(.{ .ctx = null });
-                    const ts_df = nowNs();
-                    for (0..ds1_iters) |i| {
-                        fd_tmp[i] = try gemmI8BlockSwigluQuant(xq.q, sh_wgu, xq.s, sh_ws, st);
-                        fd_ev[i * 2 + 0] = fd_tmp[i].q;
-                        fd_ev[i * 2 + 1] = fd_tmp[i].s;
-                    }
-                    try evalSlice(&fd_ev);
-                    const ms_df = @as(f64, @floatFromInt(nowNs() - ts_df)) / (@as(f64, @floatFromInt(ds1_iters)) * 1_000_000.0);
-                    for (0..ds1_iters) |i| fd_tmp[i].deinit();
-                    const ms_df_40l = ms_df * 40.0;
-                    std.debug.print(
-                        "  [TNX_MOE_BENCH] Dense S1 FAST ({s}) S=8192: 1L={d:.3}ms 40L={d:.2}ms ({d:.1} TF/s)\n",
-                        .{ arm.label, ms_df, ms_df_40l, ds1_flops_40l / (ms_df_40l / 1000.0) },
-                    );
-                }
-            }
         }
     }
 
@@ -9978,158 +9753,6 @@ fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
             ok = false;
         }
 
-        if (std.c.getenv("TNX_MOE_BENCH") != null) {
-            const RtrArm = struct { label: [*:0]const u8, bm: [*:0]const u8, nsg: [*:0]const u8, dyn: [*:0]const u8 };
-            const rtr_arms = [_]RtrArm{
-                .{ .label = "BM16_NSG8_BK64", .bm = "16", .nsg = "8", .dyn = "0" },
-                .{ .label = "BM32_NSG8_BK64", .bm = "32", .nsg = "8", .dyn = "0" },
-                .{ .label = "BM16_NSG8_DYN", .bm = "16", .nsg = "8", .dyn = "1" },
-                .{ .label = "BM32_NSG8_DYN", .bm = "32", .nsg = "8", .dyn = "1" },
-            };
-            const rtr_flops_40l: f64 = 40.0 * 2.0 * 8192.0 * 257.0 * 2048.0 / 1.0e12;
-            const rtr_iters: usize = 6;
-            for (rtr_arms) |arm| {
-                _ = setenv("TNX_MOE_ROUTER_PF_BM", arm.bm, 1);
-                _ = setenv("TNX_MOE_ROUTER_PF_NSG", arm.nsg, 1);
-                _ = setenv("TNX_MOE_ROUTER_PF_DYN", arm.dyn, 1);
-                for (0..2) |_| {
-                    var rw = try moeRouterTopKGatePrefill(x_bf16, wr_bf, wsg_bf, @intCast(topk), .bfloat16, st);
-                    try evalSlice(&[_]mlx.mlx_array{ rw.inds_u32, rw.scores, rw.sg_logit });
-                    rw.deinit();
-                }
-                var rt_tmp: [6]RouterTopKGateOut = undefined;
-                var rt_ev: [18]mlx.mlx_array = @splat(.{ .ctx = null });
-                const ts_rf = nowNs();
-                for (0..rtr_iters) |i| {
-                    rt_tmp[i] = try moeRouterTopKGatePrefill(x_bf16, wr_bf, wsg_bf, @intCast(topk), .bfloat16, st);
-                    rt_ev[i * 3 + 0] = rt_tmp[i].inds_u32;
-                    rt_ev[i * 3 + 1] = rt_tmp[i].scores;
-                    rt_ev[i * 3 + 2] = rt_tmp[i].sg_logit;
-                }
-                try evalSlice(&rt_ev);
-                const ms_rf = @as(f64, @floatFromInt(nowNs() - ts_rf)) / (@as(f64, @floatFromInt(rtr_iters)) * 1_000_000.0);
-                for (0..rtr_iters) |i| rt_tmp[i].deinit();
-                const ms_rf_40l = ms_rf * 40.0;
-                std.debug.print(
-                    "  [TNX_MOE_BENCH] RouterPrefill ({s}) S=8192 cos_sc={d:.6} cos_sg={d:.6}: 1L={d:.3}ms 40L={d:.2}ms ({d:.1} TF/s)\n",
-                    .{ arm.label, cos_pf_sc, cos_pf_sg, ms_rf, ms_rf_40l, rtr_flops_40l / (ms_rf_40l / 1000.0) },
-                );
-            }
-
-            // Unfused baseline: mlx_matmul + moeRouterTopK(gate)
-            for (0..2) |_| {
-                var rlu = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(rlu);
-                try mlx.check(mlx.mlx_matmul(&rlu, x_bf16, wr_bf, st));
-                const rtu = (try sdk.blocks.moe.router_kernel.moeRouterTopK(
-                    st,
-                    rlu,
-                    .{ .ctx = null },
-                    @intCast(topk),
-                    .softmax,
-                    true,
-                    1.0,
-                    .bfloat16,
-                    0,
-                    0,
-                    .{ .x = x_bf16, .w = wsg_bf },
-                )) orelse return error.FusedRouterDeclined;
-                try evalSlice(&[_]mlx.mlx_array{ rtu.inds, rtu.norm_scores, rtu.gate_logit });
-                _ = mlx.mlx_array_free(rtu.inds);
-                _ = mlx.mlx_array_free(rtu.norm_scores);
-                _ = mlx.mlx_array_free(rtu.gate_logit);
-            }
-            var rtu_ev: [18]mlx.mlx_array = @splat(.{ .ctx = null });
-            const ts_ru = nowNs();
-            for (0..rtr_iters) |i| {
-                var rlu = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(rlu);
-                try mlx.check(mlx.mlx_matmul(&rlu, x_bf16, wr_bf, st));
-                const rtu = (try sdk.blocks.moe.router_kernel.moeRouterTopK(
-                    st,
-                    rlu,
-                    .{ .ctx = null },
-                    @intCast(topk),
-                    .softmax,
-                    true,
-                    1.0,
-                    .bfloat16,
-                    0,
-                    0,
-                    .{ .x = x_bf16, .w = wsg_bf },
-                )) orelse return error.FusedRouterDeclined;
-                rtu_ev[i * 3 + 0] = rtu.inds;
-                rtu_ev[i * 3 + 1] = rtu.norm_scores;
-                rtu_ev[i * 3 + 2] = rtu.gate_logit;
-            }
-            try evalSlice(&rtu_ev);
-            const ms_ru = @as(f64, @floatFromInt(nowNs() - ts_ru)) / (@as(f64, @floatFromInt(rtr_iters)) * 1_000_000.0);
-            for (rtu_ev) |arr_u| _ = mlx.mlx_array_free(arr_u);
-            const ms_ru_40l = ms_ru * 40.0;
-            std.debug.print(
-                "  [TNX_MOE_BENCH] RouterPrefill unfused S=8192: 1L={d:.3}ms 40L={d:.2}ms ({d:.1} TF/s)\n",
-                .{ ms_ru, ms_ru_40l, rtr_flops_40l / (ms_ru_40l / 1000.0) },
-            );
-
-            // Benchmark HINT8 INT8 NAX fused router (FUSED_MOE_MODE == 35) across BM=16, 32, 64
-            const fmt_r_bench: bf64.Format = .{ .h = 256, .scale = .block, .b = 256 };
-            var wr_ek_tr = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(wr_ek_tr);
-            try mlx.check(mlx.mlx_transpose(&wr_ek_tr, wr_bf, st));
-            var wr_ek_c = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(wr_ek_c);
-            try mlx.check(mlx.mlx_contiguous(&wr_ek_c, wr_ek_tr, false, st));
-            var wsg_1k_tr = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(wsg_1k_tr);
-            try mlx.check(mlx.mlx_transpose(&wsg_1k_tr, wsg_bf, st));
-            var wsg_1k_c = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(wsg_1k_c);
-            try mlx.check(mlx.mlx_contiguous(&wsg_1k_c, wsg_1k_tr, false, st));
-
-            const root_b = @import("../root.zig");
-            var qx_2k = try root_b.quantizeI8(x_bf16, fmt_r_bench, .x, st);
-            defer qx_2k.deinit();
-            var qwr_b = try root_b.quantizeI8(wr_ek_c, fmt_r_bench, .w, st);
-            defer qwr_b.deinit();
-            const wsg_rot_2d_b = try root_b.rotateHint8(wsg_1k_c, 256, .float32, st);
-            defer _ = mlx.mlx_array_free(wsg_rot_2d_b);
-            var wsg_rot_b = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(wsg_rot_b);
-            try mlx.check(mlx.mlx_reshape(&wsg_rot_b, wsg_rot_2d_b, &[_]c_int{@intCast(k_dim)}, 1, st));
-            try evalSlice(&[_]mlx.mlx_array{ qx_2k.q, qx_2k.s, qwr_b.q, qwr_b.s, wsg_rot_b });
-
-            const sv_i8_bm = try SavedEnv.save("TNX_MOE_ROUTER_I8_BM");
-            defer sv_i8_bm.restore();
-            const sv_i8_nsg = try SavedEnv.save("TNX_MOE_ROUTER_I8_NSG");
-            defer sv_i8_nsg.restore();
-            _ = setenv("TNX_MOE_ROUTER_I8_NSG", "8", 1);
-
-            for ([_][*:0]const u8{ "16", "32", "64" }) |bm_i8| {
-                _ = setenv("TNX_MOE_ROUTER_I8_BM", bm_i8, 1);
-                for (0..2) |_| {
-                    var rw_i8 = try moeRouterTopKGatePrefillI8(qx_2k.q, qx_2k.s, qwr_b.q, qwr_b.s, wsg_rot_b, @intCast(topk), .bfloat16, st);
-                    try evalSlice(&[_]mlx.mlx_array{ rw_i8.inds_u32, rw_i8.scores, rw_i8.sg_logit });
-                    rw_i8.deinit();
-                }
-                var ri8_tmp: [6]RouterTopKGateOut = undefined;
-                var ri8_ev: [18]mlx.mlx_array = @splat(.{ .ctx = null });
-                const ts_i8 = nowNs();
-                for (0..rtr_iters) |i| {
-                    ri8_tmp[i] = try moeRouterTopKGatePrefillI8(qx_2k.q, qx_2k.s, qwr_b.q, qwr_b.s, wsg_rot_b, @intCast(topk), .bfloat16, st);
-                    ri8_ev[i * 3 + 0] = ri8_tmp[i].inds_u32;
-                    ri8_ev[i * 3 + 1] = ri8_tmp[i].scores;
-                    ri8_ev[i * 3 + 2] = ri8_tmp[i].sg_logit;
-                }
-                try evalSlice(&ri8_ev);
-                const ms_i8 = @as(f64, @floatFromInt(nowNs() - ts_i8)) / (@as(f64, @floatFromInt(rtr_iters)) * 1_000_000.0);
-                for (0..rtr_iters) |i| ri8_tmp[i].deinit();
-                const ms_i8_40l = ms_i8 * 40.0;
-                std.debug.print(
-                    "  [TNX_MOE_BENCH] RouterPrefillI8 (BM={s},NSG=8) S=8192: 1L={d:.3}ms 40L={d:.2}ms ({d:.1} TF/s)\n",
-                    .{ bm_i8, ms_i8, ms_i8_40l, rtr_flops_40l / (ms_i8_40l / 1000.0) },
-                );
-            }
-        }
     }
     return ok;
 }
@@ -11596,223 +11219,6 @@ fn checkFastPrefillAndSharedFuseParity(st: mlx.mlx_stream) !bool {
     _ = setenv("TNX_MOE_SWQ_FAST", "0", 1);
     _ = unsetenv("TNX_MOE_SWQ_RPS");
 
-    // 4. Optional S=8192 microbench (TNX_MOE_BENCH=1)
-    if (std.c.getenv("TNX_MOE_BENCH") != null) {
-        const bm_rows: usize = 8192;
-        const bn_exp: usize = 256;
-        const b_pairs = bm_rows * topk;
-        var bw = try makeRandomMoeWeights(bn_exp, k_dim, inter, 0xB8192);
-        defer bw.deinit();
-        const bx_buf = try alloc.alloc(f32, bm_rows * k_dim);
-        defer alloc.free(bx_buf);
-        fillNormalBuf(bx_buf, 0xB8193, true);
-        const bi_buf = try alloc.alloc(u32, b_pairs);
-        defer alloc.free(bi_buf);
-        const bs_buf = try alloc.alloc(f32, b_pairs);
-        defer alloc.free(bs_buf);
-        fillRouting(bi_buf, bs_buf, bm_rows, topk, bn_exp, 0xB8194);
-        const bsh_buf = try alloc.alloc(f32, bm_rows * k_dim);
-        defer alloc.free(bsh_buf);
-        fillNormalBuf(bsh_buf, 0xB8195, false);
-        const bgt_buf = try alloc.alloc(f32, bm_rows);
-        defer alloc.free(bgt_buf);
-        fillNormalBuf(bgt_buf, 0xB8196, false);
-
-        const bx_f32 = mlx.mlx_array_new_data(bx_buf.ptr, &[_]c_int{ @intCast(bm_rows), @intCast(k_dim) }, 2, .float32);
-        defer _ = mlx.mlx_array_free(bx_f32);
-        var bx_bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(bx_bf);
-        try mlx.check(mlx.mlx_astype(&bx_bf, bx_f32, .bfloat16, st));
-        var bxq = try root.quantizeI8(bx_bf, bf64.Format.hint8(k_dim).?, .x, st);
-        defer bxq.deinit();
-        const bi_arr = mlx.mlx_array_new_data(bi_buf.ptr, &[_]c_int{@intCast(b_pairs)}, 1, .uint32);
-        defer _ = mlx.mlx_array_free(bi_arr);
-        const bs_f32 = mlx.mlx_array_new_data(bs_buf.ptr, &[_]c_int{ @intCast(bm_rows), @intCast(topk) }, 2, .float32);
-        defer _ = mlx.mlx_array_free(bs_f32);
-        var bs_bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(bs_bf);
-        try mlx.check(mlx.mlx_astype(&bs_bf, bs_f32, .bfloat16, st));
-        const bsh_f32 = mlx.mlx_array_new_data(bsh_buf.ptr, &[_]c_int{ @intCast(bm_rows), @intCast(k_dim) }, 2, .float32);
-        defer _ = mlx.mlx_array_free(bsh_f32);
-        var bsh_bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(bsh_bf);
-        try mlx.check(mlx.mlx_astype(&bsh_bf, bsh_f32, .bfloat16, st));
-        const bgt_f32 = mlx.mlx_array_new_data(bgt_buf.ptr, &[_]c_int{ @intCast(bm_rows), 1 }, 2, .float32);
-        defer _ = mlx.mlx_array_free(bgt_f32);
-        var bgt_bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(bgt_bf);
-        try mlx.check(mlx.mlx_astype(&bgt_bf, bgt_f32, .bfloat16, st));
-        var brt = try moeRouteTilesB256Bm(bi_arr, @intCast(b_pairs), @intCast(bn_exp), @intCast(topk), 64, st);
-        defer brt.deinit();
-        try evalSlice(&[_]mlx.mlx_array{ bxq.q, bxq.s, bw.w_gu, bw.ws_gu, bw.w_dn, bw.ws_dn, bs_bf, bsh_bf, bgt_bf, brt.tiles, brt.count, brt.rmap, brt.order });
-
-        const iters: usize = 3;
-        _ = setenv("TNX_MOE_S1_FAST", "1", 1);
-        _ = setenv("TNX_MOE_S1_FAST_BM", "64", 1);
-        _ = setenv("TNX_MOE_S1_FAST_BN", "128", 1);
-        _ = setenv("TNX_MOE_S1_FAST_NSG", "16", 1);
-        _ = setenv("TNX_MOE_S1_FAST_HALFREG", "1", 1);
-        var qw = try coopGemmStage1SwigluQuantB256Bm(bxq.q, bw.w_gu, bxq.s, bw.ws_gu, brt.tiles, brt.count, brt.rmap, @intCast(b_pairs), brt.max_tiles, @intCast(inter), @intCast(k_dim), true, 64, st);
-        try evalSlice(&[_]mlx.mlx_array{ qw.q, qw.s });
-        var bqa_ref = try coopGemmStage1SwigluQuantB256Bm(bxq.q, bw.w_gu, bxq.s, bw.ws_gu, brt.tiles, brt.count, brt.rmap, @intCast(b_pairs), brt.max_tiles, @intCast(inter), @intCast(k_dim), true, 64, st);
-        try evalSlice(&[_]mlx.mlx_array{ bqa_ref.q, bqa_ref.s });
-        defer bqa_ref.deinit();
-        qw.deinit();
-
-        var q_arr: [3]QuantI8 = undefined;
-        var q_ev: [6]mlx.mlx_array = @splat(.{ .ctx = null });
-        const ts1 = nowNs();
-        for (0..iters) |i| {
-            q_arr[i] = try coopGemmStage1SwigluQuantB256Bm(bxq.q, bw.w_gu, bxq.s, bw.ws_gu, brt.tiles, brt.count, brt.rmap, @intCast(b_pairs), brt.max_tiles, @intCast(inter), @intCast(k_dim), true, 64, st);
-            q_ev[i * 2 + 0] = q_arr[i].q;
-            q_ev[i * 2 + 1] = q_arr[i].s;
-        }
-        try evalSlice(&q_ev);
-        const ms_s1_fast = @as(f64, @floatFromInt(nowNs() - ts1)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
-        for (0..iters) |i| q_arr[i].deinit();
-
-        _ = setenv("TNX_MOE_S2_FAST", "1", 1);
-        _ = setenv("TNX_MOE_S2_FAST_BM", "64", 1);
-        _ = setenv("TNX_MOE_S2_FAST_BN", "64", 1);
-        _ = setenv("TNX_MOE_S2_FAST_NSG", "4", 1);
-        const s2w = try coopGemmStage2ScatterB256BmWithShared(bqa_ref.q, bw.w_dn, bqa_ref.s, bw.ws_dn, brt.tiles, brt.count, brt.order, bs_bf, bsh_bf, bgt_bf, @intCast(b_pairs), brt.max_tiles, @intCast(k_dim), @intCast(inter), @intCast(bm_rows), @intCast(topk), .bfloat16, 64, st);
-        try mlx.check(mlx.mlx_array_eval(s2w));
-        _ = mlx.mlx_array_free(s2w);
-
-        var s2_ev: [3]mlx.mlx_array = @splat(.{ .ctx = null });
-        const ts2 = nowNs();
-        for (0..iters) |i| {
-            s2_ev[i] = try coopGemmStage2ScatterB256BmWithShared(bqa_ref.q, bw.w_dn, bqa_ref.s, bw.ws_dn, brt.tiles, brt.count, brt.order, bs_bf, bsh_bf, bgt_bf, @intCast(b_pairs), brt.max_tiles, @intCast(k_dim), @intCast(inter), @intCast(bm_rows), @intCast(topk), .bfloat16, 64, st);
-        }
-        try evalSlice(&s2_ev);
-        const ms_s2_fast = @as(f64, @floatFromInt(nowNs() - ts2)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
-        for (s2_ev) |a| _ = mlx.mlx_array_free(a);
-        std.debug.print("  [TNX_MOE_BENCH] S=8192 FAST: S1_FAST={d:.3}ms ({d:.2} TF/s) S2_FAST+FUSE_SHARED={d:.3}ms ({d:.2} TF/s)\n", .{
-            ms_s1_fast, 0.274877906944 / (ms_s1_fast / 1000.0), ms_s2_fast, 0.137438953472 / (ms_s2_fast / 1000.0),
-        });
-
-        // Wave 72B bench: S1_SPLIT (BM64 TILEX=0), S1_SPLIT_BM128, S2_FAST_BM128, SWQ_4ROW
-        _ = setenv("TNX_MOE_EXPERT_PERSIST", "0", 1);
-        _ = setenv("TNX_MOE_S1_FAST", "0", 1);
-        _ = setenv("TNX_MOE_S1_SPLIT", "1", 1);
-        _ = setenv("TNX_MOE_S1_P_TILEX", "0", 1);
-        _ = setenv("TNX_MOE_S1_SPLIT_MIN_PAIRS", "32768", 1);
-
-        const SplitBenchArm = struct { label: []const u8, bm128: [*:0]const u8, overlap: [*:0]const u8 };
-        const split_arms = [_]SplitBenchArm{
-            .{ .label = "S1_SPLIT_BM64_OV0", .bm128 = "0", .overlap = "0" },
-            .{ .label = "S1_SPLIT_BM64_OV1", .bm128 = "0", .overlap = "1" },
-            .{ .label = "S1_SPLIT_BM128_OV0", .bm128 = "1", .overlap = "0" },
-            .{ .label = "S1_SPLIT_BM128_OV1", .bm128 = "1", .overlap = "1" },
-        };
-        for (split_arms) |arm| {
-            _ = setenv("TNX_MOE_S1_SPLIT_BM128", arm.bm128, 1);
-            _ = setenv("TNX_MOE_S1_P_OVERLAP", arm.overlap, 1);
-            var q_warm = try coopGemmStage1SwigluQuantB256Bm(bxq.q, bw.w_gu, bxq.s, bw.ws_gu, brt.tiles, brt.count, brt.rmap, @intCast(b_pairs), brt.max_tiles, @intCast(inter), @intCast(k_dim), true, 64, st);
-            try evalSlice(&[_]mlx.mlx_array{ q_warm.q, q_warm.s });
-            q_warm.deinit();
-
-            var qa_b: [3]QuantI8 = undefined;
-            var qev_b: [6]mlx.mlx_array = @splat(.{ .ctx = null });
-            const t_sp = nowNs();
-            for (0..iters) |i| {
-                qa_b[i] = try coopGemmStage1SwigluQuantB256Bm(bxq.q, bw.w_gu, bxq.s, bw.ws_gu, brt.tiles, brt.count, brt.rmap, @intCast(b_pairs), brt.max_tiles, @intCast(inter), @intCast(k_dim), true, 64, st);
-                qev_b[i * 2 + 0] = qa_b[i].q;
-                qev_b[i * 2 + 1] = qa_b[i].s;
-            }
-            try evalSlice(&qev_b);
-            const ms_sp = @as(f64, @floatFromInt(nowNs() - t_sp)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
-            for (0..iters) |i| qa_b[i].deinit();
-            std.debug.print("  [TNX_MOE_BENCH] S=8192 {s}: {d:.3}ms ({d:.2} TF/s)\n", .{
-                arm.label, ms_sp, 0.274877906944 / (ms_sp / 1000.0),
-            });
-        }
-        _ = setenv("TNX_MOE_S1_SPLIT", "0", 1);
-        _ = setenv("TNX_MOE_S1_SPLIT_BM128", "0", 1);
-        _ = setenv("TNX_MOE_S1_P_OVERLAP", "0", 1);
-        _ = setenv("TNX_MOE_S1_P_TILEX", "1", 1);
-
-        _ = setenv("TNX_MOE_S2_FAST", "1", 1);
-        _ = setenv("TNX_MOE_S2_FAST_BM128", "1", 1);
-        _ = setenv("TNX_MOE_S2_BM_MIN_PAIRS", "0", 1);
-        _ = setenv("TNX_MOE_S2_NO_ATOMIC", "0", 1);
-        const s2b_w = try coopGemmStage2ScatterB256BmWithShared(bqa_ref.q, bw.w_dn, bqa_ref.s, bw.ws_dn, brt.tiles, brt.count, brt.order, bs_bf, bsh_bf, bgt_bf, @intCast(b_pairs), brt.max_tiles, @intCast(k_dim), @intCast(inter), @intCast(bm_rows), @intCast(topk), .bfloat16, 64, st);
-        try mlx.check(mlx.mlx_array_eval(s2b_w));
-        _ = mlx.mlx_array_free(s2b_w);
-
-        var s2b_ev: [3]mlx.mlx_array = @splat(.{ .ctx = null });
-        const ts2b = nowNs();
-        for (0..iters) |i| {
-            s2b_ev[i] = try coopGemmStage2ScatterB256BmWithShared(bqa_ref.q, bw.w_dn, bqa_ref.s, bw.ws_dn, brt.tiles, brt.count, brt.order, bs_bf, bsh_bf, bgt_bf, @intCast(b_pairs), brt.max_tiles, @intCast(k_dim), @intCast(inter), @intCast(bm_rows), @intCast(topk), .bfloat16, 64, st);
-        }
-        try evalSlice(&s2b_ev);
-        const ms_s2b = @as(f64, @floatFromInt(nowNs() - ts2b)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
-        for (s2b_ev) |a| _ = mlx.mlx_array_free(a);
-        std.debug.print("  [TNX_MOE_BENCH] S=8192 S2_FAST_BM128+FUSE_SHARED: {d:.3}ms ({d:.2} TF/s)\n", .{
-            ms_s2b, 0.137438953472 / (ms_s2b / 1000.0),
-        });
-        _ = setenv("TNX_MOE_S2_FAST_BM128", "0", 1);
-        _ = setenv("TNX_MOE_S2_FAST", "0", 1);
-
-        const by1_buf = try alloc.alloc(f32, b_pairs * 2 * inter);
-        defer alloc.free(by1_buf);
-        fillNormalBuf(by1_buf, 0xB8197, false);
-        const by1_f32 = mlx.mlx_array_new_data(by1_buf.ptr, &[_]c_int{ @intCast(b_pairs), @intCast(2 * inter) }, 2, .float32);
-        defer _ = mlx.mlx_array_free(by1_f32);
-        var by1_bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(by1_bf);
-        try mlx.check(mlx.mlx_astype(&by1_bf, by1_f32, .bfloat16, st));
-        try mlx.check(mlx.mlx_array_eval(by1_bf));
-        const fmt_b = bf64.Format.hint8(inter).?;
-        for ([_][*:0]const u8{ "0", "1" }) |swq_flag| {
-            _ = setenv("TNX_MOE_SWQ_FAST", "0", 1);
-            _ = setenv("TNX_MOE_SWQ_4ROW", swq_flag, 1);
-            var sw_w = try swigluQuantHint8(by1_bf, fmt_b, st);
-            try evalSlice(&[_]mlx.mlx_array{ sw_w.q, sw_w.s });
-            sw_w.deinit();
-
-            var sw_b: [3]QuantI8 = undefined;
-            var sw_ev: [6]mlx.mlx_array = @splat(.{ .ctx = null });
-            const t_swq = nowNs();
-            for (0..iters) |i| {
-                sw_b[i] = try swigluQuantHint8(by1_bf, fmt_b, st);
-                sw_ev[i * 2 + 0] = sw_b[i].q;
-                sw_ev[i * 2 + 1] = sw_b[i].s;
-            }
-            try evalSlice(&sw_ev);
-            const ms_swq = @as(f64, @floatFromInt(nowNs() - t_swq)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
-            for (0..iters) |i| sw_b[i].deinit();
-            std.debug.print("  [TNX_MOE_BENCH] S=8192 SWQ (4ROW={s}): {d:.3}ms ({d:.1} GB/s)\n", .{
-                swq_flag, ms_swq, 0.168296448 / (ms_swq / 1000.0),
-            });
-        }
-        _ = setenv("TNX_MOE_SWQ_4ROW", "0", 1);
-        for ([_][*:0]const u8{ "1", "2", "4", "8" }) |rps_str| {
-            _ = setenv("TNX_MOE_SWQ_FAST", "1", 1);
-            _ = setenv("TNX_MOE_SWQ_RPS", rps_str, 1);
-            var sw_fw = try swigluQuantHint8(by1_bf, fmt_b, st);
-            try evalSlice(&[_]mlx.mlx_array{ sw_fw.q, sw_fw.s });
-            sw_fw.deinit();
-
-            var sw_fb: [3]QuantI8 = undefined;
-            var sw_fev: [6]mlx.mlx_array = @splat(.{ .ctx = null });
-            const t_swqf = nowNs();
-            for (0..iters) |i| {
-                sw_fb[i] = try swigluQuantHint8(by1_bf, fmt_b, st);
-                sw_fev[i * 2 + 0] = sw_fb[i].q;
-                sw_fev[i * 2 + 1] = sw_fb[i].s;
-            }
-            try evalSlice(&sw_fev);
-            const ms_swqf = @as(f64, @floatFromInt(nowNs() - t_swqf)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
-            for (0..iters) |i| sw_fb[i].deinit();
-            std.debug.print("  [TNX_MOE_BENCH] S=8192 SWQ_FAST (RPS={s}): {d:.3}ms ({d:.1} GB/s)\n", .{
-                rps_str, ms_swqf, 0.168296448 / (ms_swqf / 1000.0),
-            });
-        }
-        _ = setenv("TNX_MOE_SWQ_FAST", "0", 1);
-        _ = unsetenv("TNX_MOE_SWQ_RPS");
-    }
-
     return ok;
 }
 
@@ -13270,191 +12676,6 @@ fn checkRouterTopKGatePrefillI8BmConsistency(
     return true;
 }
 
-fn benchRouterTopKGatePrefillI8(st: mlx.mlx_stream) !void {
-    const m_rows: usize = 8192;
-    const k_dim: usize = 2048;
-    const e_cnt: usize = 256;
-    const topk: usize = 8;
-
-    const sv_pf_bm = try SavedEnv.save("TNX_MOE_ROUTER_PF_BM");
-    defer sv_pf_bm.restore();
-    const sv_pf_nsg = try SavedEnv.save("TNX_MOE_ROUTER_PF_NSG");
-    defer sv_pf_nsg.restore();
-    const sv_pf_dyn = try SavedEnv.save("TNX_MOE_ROUTER_PF_DYN");
-    defer sv_pf_dyn.restore();
-    const sv_i8_bm = try SavedEnv.save("TNX_MOE_ROUTER_I8_BM");
-    defer sv_i8_bm.restore();
-    const sv_i8_nsg = try SavedEnv.save("TNX_MOE_ROUTER_I8_NSG");
-    defer sv_i8_nsg.restore();
-
-    const alloc = std.heap.c_allocator;
-    const x_buf = try alloc.alloc(f32, m_rows * k_dim);
-    defer alloc.free(x_buf);
-    fillNormalBuf(x_buf, 0x75A1, true);
-    const wr_buf = try alloc.alloc(f32, k_dim * e_cnt);
-    defer alloc.free(wr_buf);
-    fillNormalBuf(wr_buf, 0x75A2, true);
-    const wsg_buf = try alloc.alloc(f32, k_dim);
-    defer alloc.free(wsg_buf);
-    fillNormalBuf(wsg_buf, 0x75A3, true);
-
-    const x_f = mlx.mlx_array_new_data(x_buf.ptr, &[_]c_int{ @intCast(m_rows), @intCast(k_dim) }, 2, .float32);
-    defer _ = mlx.mlx_array_free(x_f);
-    const wr_f = mlx.mlx_array_new_data(wr_buf.ptr, &[_]c_int{ @intCast(k_dim), @intCast(e_cnt) }, 2, .float32);
-    defer _ = mlx.mlx_array_free(wr_f);
-    const wsg_f = mlx.mlx_array_new_data(wsg_buf.ptr, &[_]c_int{ @intCast(k_dim), 1 }, 2, .float32);
-    defer _ = mlx.mlx_array_free(wsg_f);
-
-    var x_bf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x_bf);
-    try mlx.check(mlx.mlx_astype(&x_bf, x_f, .bfloat16, st));
-    var wr_ke_bf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wr_ke_bf);
-    try mlx.check(mlx.mlx_astype(&wr_ke_bf, wr_f, .bfloat16, st));
-    var wsg_k1_bf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wsg_k1_bf);
-    try mlx.check(mlx.mlx_astype(&wsg_k1_bf, wsg_f, .bfloat16, st));
-
-    var wr_ek_tr = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wr_ek_tr);
-    try mlx.check(mlx.mlx_transpose(&wr_ek_tr, wr_ke_bf, st));
-    var wr_ek_bf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wr_ek_bf);
-    try mlx.check(mlx.mlx_contiguous(&wr_ek_bf, wr_ek_tr, false, st));
-    var wsg_1k_tr = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wsg_1k_tr);
-    try mlx.check(mlx.mlx_transpose(&wsg_1k_tr, wsg_k1_bf, st));
-    var wsg_1k_bf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wsg_1k_bf);
-    try mlx.check(mlx.mlx_contiguous(&wsg_1k_bf, wsg_1k_tr, false, st));
-
-    const root = @import("../root.zig");
-    const fmt_k: bf64.Format = .{ .h = 256, .scale = .block, .b = 256 };
-    var qx = try root.quantizeI8(x_bf, fmt_k, .x, st);
-    defer qx.deinit();
-    var qwr = try root.quantizeI8(wr_ek_bf, fmt_k, .w, st);
-    defer qwr.deinit();
-    const wsg_rot_2d = try root.rotateHint8(wsg_1k_bf, 256, .float32, st);
-    defer _ = mlx.mlx_array_free(wsg_rot_2d);
-    var wsg_rot = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wsg_rot);
-    try mlx.check(mlx.mlx_reshape(&wsg_rot, wsg_rot_2d, &[_]c_int{@intCast(k_dim)}, 1, st));
-
-    try evalSlice(&[_]mlx.mlx_array{ x_bf, wr_ke_bf, wsg_k1_bf, qx.q, qx.s, qwr.q, qwr.s, wsg_rot });
-
-    const rtr_iters: usize = 6;
-    const rtr_flops_40l: f64 = 40.0 * 2.0 * 8192.0 * 257.0 * 2048.0 / 1.0e12;
-
-    // 1. Unfused MLX ref
-    for (0..2) |_| {
-        var rlu = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(rlu);
-        try mlx.check(mlx.mlx_matmul(&rlu, x_bf, wr_ke_bf, st));
-        const rtu = (try sdk.blocks.moe.router_kernel.moeRouterTopK(
-            st,
-            rlu,
-            .{ .ctx = null },
-            @intCast(topk),
-            .softmax,
-            true,
-            1.0,
-            .bfloat16,
-            0,
-            0,
-            .{ .x = x_bf, .w = wsg_k1_bf },
-        )) orelse return error.FusedRouterDeclined;
-        try evalSlice(&[_]mlx.mlx_array{ rtu.inds, rtu.norm_scores, rtu.gate_logit });
-        _ = mlx.mlx_array_free(rtu.inds);
-        _ = mlx.mlx_array_free(rtu.norm_scores);
-        _ = mlx.mlx_array_free(rtu.gate_logit);
-    }
-    var rtu_ev: [18]mlx.mlx_array = @splat(.{ .ctx = null });
-    const ts_ru = nowNs();
-    for (0..rtr_iters) |i| {
-        var rlu = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(rlu);
-        try mlx.check(mlx.mlx_matmul(&rlu, x_bf, wr_ke_bf, st));
-        const rtu = (try sdk.blocks.moe.router_kernel.moeRouterTopK(
-            st,
-            rlu,
-            .{ .ctx = null },
-            @intCast(topk),
-            .softmax,
-            true,
-            1.0,
-            .bfloat16,
-            0,
-            0,
-            .{ .x = x_bf, .w = wsg_k1_bf },
-        )) orelse return error.FusedRouterDeclined;
-        rtu_ev[i * 3 + 0] = rtu.inds;
-        rtu_ev[i * 3 + 1] = rtu.norm_scores;
-        rtu_ev[i * 3 + 2] = rtu.gate_logit;
-    }
-    try evalSlice(&rtu_ev);
-    const ms_ru = @as(f64, @floatFromInt(nowNs() - ts_ru)) / (@as(f64, @floatFromInt(rtr_iters)) * 1_000_000.0);
-    for (rtu_ev) |arr_u| _ = mlx.mlx_array_free(arr_u);
-    std.debug.print(
-        "  [BENCH] RouterPrefill Unfused MLX (M=8192): 1L={d:.3}ms 40L={d:.2}ms ({d:.1} TF/s)\n",
-        .{ ms_ru, ms_ru * 40.0, rtr_flops_40l / (ms_ru * 40.0 / 1000.0) },
-    );
-
-    // 2. BF16 Fused MODE 34
-    _ = setenv("TNX_MOE_ROUTER_PF_NSG", "8", 1);
-    _ = setenv("TNX_MOE_ROUTER_PF_DYN", "0", 1);
-    for ([_][*:0]const u8{ "16", "32" }) |bm_bf| {
-        _ = setenv("TNX_MOE_ROUTER_PF_BM", bm_bf, 1);
-        for (0..2) |_| {
-            var rw = try moeRouterTopKGatePrefill(x_bf, wr_ke_bf, wsg_k1_bf, @intCast(topk), .bfloat16, st);
-            try evalSlice(&[_]mlx.mlx_array{ rw.inds_u32, rw.scores, rw.sg_logit });
-            rw.deinit();
-        }
-        var rt_tmp: [6]RouterTopKGateOut = undefined;
-        var rt_ev: [18]mlx.mlx_array = @splat(.{ .ctx = null });
-        const ts_bf = nowNs();
-        for (0..rtr_iters) |i| {
-            rt_tmp[i] = try moeRouterTopKGatePrefill(x_bf, wr_ke_bf, wsg_k1_bf, @intCast(topk), .bfloat16, st);
-            rt_ev[i * 3 + 0] = rt_tmp[i].inds_u32;
-            rt_ev[i * 3 + 1] = rt_tmp[i].scores;
-            rt_ev[i * 3 + 2] = rt_tmp[i].sg_logit;
-        }
-        try evalSlice(&rt_ev);
-        const ms_bf = @as(f64, @floatFromInt(nowNs() - ts_bf)) / (@as(f64, @floatFromInt(rtr_iters)) * 1_000_000.0);
-        for (0..rtr_iters) |i| rt_tmp[i].deinit();
-        std.debug.print(
-            "  [BENCH] RouterPrefill BF16 MODE34 (BM={s}, M=8192): 1L={d:.3}ms 40L={d:.2}ms ({d:.1} TF/s)\n",
-            .{ bm_bf, ms_bf, ms_bf * 40.0, rtr_flops_40l / (ms_bf * 40.0 / 1000.0) },
-        );
-    }
-
-    // 3. HINT8 INT8 NAX MODE 35
-    _ = setenv("TNX_MOE_ROUTER_I8_NSG", "8", 1);
-    for ([_][*:0]const u8{ "16", "32", "64" }) |bm_i8| {
-        _ = setenv("TNX_MOE_ROUTER_I8_BM", bm_i8, 1);
-        for (0..2) |_| {
-            var rw = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
-            try evalSlice(&[_]mlx.mlx_array{ rw.inds_u32, rw.scores, rw.sg_logit });
-            rw.deinit();
-        }
-        var rt_tmp: [6]RouterTopKGateOut = undefined;
-        var rt_ev: [18]mlx.mlx_array = @splat(.{ .ctx = null });
-        const ts_i8 = nowNs();
-        for (0..rtr_iters) |i| {
-            rt_tmp[i] = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
-            rt_ev[i * 3 + 0] = rt_tmp[i].inds_u32;
-            rt_ev[i * 3 + 1] = rt_tmp[i].scores;
-            rt_ev[i * 3 + 2] = rt_tmp[i].sg_logit;
-        }
-        try evalSlice(&rt_ev);
-        const ms_i8 = @as(f64, @floatFromInt(nowNs() - ts_i8)) / (@as(f64, @floatFromInt(rtr_iters)) * 1_000_000.0);
-        for (0..rtr_iters) |i| rt_tmp[i].deinit();
-        std.debug.print(
-            "  [BENCH] RouterPrefillI8 INT8 MODE35 (BM={s}, M=8192): 1L={d:.3}ms 40L={d:.2}ms ({d:.1} TF/s)\n",
-            .{ bm_i8, ms_i8, ms_i8 * 40.0, rtr_flops_40l / (ms_i8 * 40.0 / 1000.0) },
-        );
-    }
-}
-
 fn checkRouterTopKGatePrefillI8All(st: mlx.mlx_stream) !bool {
     var ok = true;
     for ([_]usize{ 17, 64, 1340, 8192 }) |m_rows| {
@@ -13473,11 +12694,10 @@ fn checkRouterTopKGatePrefillI8All(st: mlx.mlx_stream) !bool {
     return ok;
 }
 
-test "gpu-nax: hint8_moe_fused router prefill i8 parity and bench" {
+test "gpu-nax: hint8_moe_fused router prefill i8 parity" {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const st = mlx.gpuStream();
     if (!(try checkRouterTopKGatePrefillI8All(st))) return error.ParityTestFailed;
-    try benchRouterTopKGatePrefillI8(st);
 }
 
 fn checkDet5ParityAndDeterminism(st: mlx.mlx_stream) !bool {
@@ -14738,7 +13958,6 @@ pub fn runWave5yMoeParityAndBench(st: mlx.mlx_stream) !bool {
         defer alloc.free(ref_q);
         const ref_s = (mlx.mlx_array_data_float32(qa_ref.s) orelse return error.NoHostData)[0 .. ig * total_pairs];
 
-        const iters: usize = 3;
         const S1Arm = struct { pipe: [*:0]const u8, ov: [*:0]const u8 };
         const m36_arms = [_]S1Arm{
             .{ .pipe = "0", .ov = "0" },
@@ -14772,20 +13991,7 @@ pub fn runWave5yMoeParityAndBench(st: mlx.mlx_stream) !bool {
                 }
             }
 
-            var qa_b: [3]QuantI8 = undefined;
-            var qev_b: [6]mlx.mlx_array = @splat(.{ .ctx = null });
-            const t0 = nowNs();
-            for (0..iters) |i| {
-                qa_b[i] = try coopGemmStage1SwigluQuantB256Bm(xq.q, weights.w_gu, xq.s, weights.ws_gu, rt.tiles, rt.count, rt.rmap, @intCast(total_pairs), rt.max_tiles, @intCast(inter), @intCast(k_dim), true, 64, st);
-                qev_b[i * 2 + 0] = qa_b[i].q;
-                qev_b[i * 2 + 1] = qa_b[i].s;
-            }
-            try evalSlice(&qev_b);
-            const ms_1l = @as(f64, @floatFromInt(nowNs() - t0)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
-            for (0..iters) |i| qa_b[i].deinit();
-            std.debug.print("  [Wave5Y] S1 MODE36 PIPE_T={s} M36_OVERLAP={s} (E=256,K=2048,INTER=512,M=8192): 1L={d:.3}ms 40L={d:.2}ms\n", .{
-                s1arm.pipe, s1arm.ov, ms_1l, ms_1l * 40.0,
-            });
+            std.debug.print("  [Wave5Y] S1 MODE36 PIPE_T={s} M36_OVERLAP={s} (E=256,K=2048,INTER=512,M=8192): 0-ULP exact\n", .{ s1arm.pipe, s1arm.ov });
         }
         _ = setenv("TNX_MOE_S1_DIRECT_PIPE", "1", 1);
         _ = setenv("TNX_MOE_S1_M36_OVERLAP", "0", 1);
@@ -14823,17 +14029,7 @@ pub fn runWave5yMoeParityAndBench(st: mlx.mlx_stream) !bool {
                 ok = false;
             }
 
-            var s2_b: [3]mlx.mlx_array = @splat(.{ .ctx = null });
-            const ts2 = nowNs();
-            for (0..iters) |i| {
-                s2_b[i] = try coopGemmStage2ScatterB256BmWithShared(qa_ref.q, weights.w_dn, qa_ref.s, weights.ws_dn, rt.tiles, rt.count, rt.order, scores_bf16, sh_bf16, gate_bf16, @intCast(total_pairs), rt.max_tiles, @intCast(k_dim), @intCast(inter), @intCast(m_rows), @intCast(topk), .bfloat16, 64, st);
-            }
-            try evalSlice(&s2_b);
-            const ms_1l = @as(f64, @floatFromInt(nowNs() - ts2)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
-            for (s2_b) |a| _ = mlx.mlx_array_free(a);
-            std.debug.print("  [Wave5Y] S2 MODE2 DET5 {s} (E=256,K=2048,INTER=512,M=8192): 1L={d:.3}ms 40L={d:.2}ms\n", .{
-                arm.label, ms_1l, ms_1l * 40.0,
-            });
+            std.debug.print("  [Wave5Y] S2 MODE2 DET5 {s} (E=256,K=2048,INTER=512,M=8192): 0-ULP exact\n", .{arm.label});
         }
     }
 
@@ -15363,58 +14559,7 @@ pub fn runWave7BMoeFrontendParity(st: mlx.mlx_stream) !void {
         }
     }
 
-    // 40L timing at M=64: fused quantizeI8WithRot vs separate quantizeI8 + rotateHint8
-    const bench_iters: usize = 40;
-    {
-        for (0..4) |_| {
-            var q0 = try root.quantizeI8(x_bf, fmt_k, .x, st);
-            defer q0.deinit();
-            const r0 = try root.rotateHint8(x_bf, 256, .bfloat16, st);
-            defer _ = mlx.mlx_array_free(r0);
-            var q1 = try root.quantizeI8WithRot(x_bf, fmt_k, .x, .bfloat16, st);
-            defer q1.deinit();
-            try evalSlice(&[_]mlx.mlx_array{ q0.q, q0.s, r0, q1.q, q1.s, q1.x_rot });
-        }
-        try mlx.check(mlx.mlx_synchronize(st));
-
-        const t_sep = nowNs();
-        var sep_qs: [bench_iters]root.QuantI8 = undefined;
-        var sep_rs: [bench_iters]mlx.mlx_array = undefined;
-        var sep_ev: [bench_iters * 3]mlx.mlx_array = undefined;
-        for (0..bench_iters) |bi| {
-            sep_qs[bi] = try root.quantizeI8(x_bf, fmt_k, .x, st);
-            sep_rs[bi] = try root.rotateHint8(x_bf, 256, .bfloat16, st);
-            sep_ev[bi * 3 + 0] = sep_qs[bi].q;
-            sep_ev[bi * 3 + 1] = sep_qs[bi].s;
-            sep_ev[bi * 3 + 2] = sep_rs[bi];
-        }
-        try evalSlice(&sep_ev);
-        try mlx.check(mlx.mlx_synchronize(st));
-        const ms_sep_40l = @as(f64, @floatFromInt(nowNs() - t_sep)) / 1_000_000.0;
-        for (0..bench_iters) |bi| {
-            sep_qs[bi].deinit();
-            _ = mlx.mlx_array_free(sep_rs[bi]);
-        }
-
-        const t_fus = nowNs();
-        var fus_qs: [bench_iters]root.QuantI8WithRot = undefined;
-        var fus_ev: [bench_iters * 3]mlx.mlx_array = undefined;
-        for (0..bench_iters) |bi| {
-            fus_qs[bi] = try root.quantizeI8WithRot(x_bf, fmt_k, .x, .bfloat16, st);
-            fus_ev[bi * 3 + 0] = fus_qs[bi].q;
-            fus_ev[bi * 3 + 1] = fus_qs[bi].s;
-            fus_ev[bi * 3 + 2] = fus_qs[bi].x_rot;
-        }
-        try evalSlice(&fus_ev);
-        try mlx.check(mlx.mlx_synchronize(st));
-        const ms_fus_40l = @as(f64, @floatFromInt(nowNs() - t_fus)) / 1_000_000.0;
-        for (0..bench_iters) |bi| fus_qs[bi].deinit();
-
-        std.debug.print(
-            "  [Wave7B] quantizeI8WithRot M=64 K=2048: 0-ULP exact (bf16+f32) | sep(quant+rot) 40L={d:.3}ms vs fused 40L={d:.3}ms (delta={d:.3}ms)\n",
-            .{ ms_sep_40l, ms_fus_40l, ms_fus_40l - ms_sep_40l },
-        );
-    }
+    std.debug.print("  [Wave7B] quantizeI8WithRot M=64 K=2048: 0-ULP exact (bf16+f32)\n", .{});
 
     // ── 2. Small-M 1-TG router (TNX_ROUTER_SMALLM_1TG=1, MODE 50) vs FUSED_MOE_MODE == 35 ──
     {
@@ -15495,53 +14640,7 @@ pub fn runWave7BMoeFrontendParity(st: mlx.mlx_stream) !void {
             return error.ParityTestFailed;
         }
 
-        // 40L timing at M=64 (bf16 output, matching live path)
-        if (setenv("TNX_ROUTER_SMALLM_1TG", "0", 1) != 0) return error.SetEnvFailed;
-        for (0..4) |_| {
-            var w0 = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
-            defer w0.deinit();
-            try evalSlice(&[_]mlx.mlx_array{ w0.inds_u32, w0.scores, w0.sg_logit });
-        }
-        try mlx.check(mlx.mlx_synchronize(st));
-        const t_m35 = nowNs();
-        var m35_outs: [bench_iters]RouterTopKGateOut = undefined;
-        var m35_ev: [bench_iters * 3]mlx.mlx_array = undefined;
-        for (0..bench_iters) |bi| {
-            m35_outs[bi] = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
-            m35_ev[bi * 3 + 0] = m35_outs[bi].inds_u32;
-            m35_ev[bi * 3 + 1] = m35_outs[bi].scores;
-            m35_ev[bi * 3 + 2] = m35_outs[bi].sg_logit;
-        }
-        try evalSlice(&m35_ev);
-        try mlx.check(mlx.mlx_synchronize(st));
-        const ms_m35_40l = @as(f64, @floatFromInt(nowNs() - t_m35)) / 1_000_000.0;
-        for (0..bench_iters) |bi| m35_outs[bi].deinit();
-
-        if (setenv("TNX_ROUTER_SMALLM_1TG", "1", 1) != 0) return error.SetEnvFailed;
-        for (0..4) |_| {
-            var w1 = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
-            defer w1.deinit();
-            try evalSlice(&[_]mlx.mlx_array{ w1.inds_u32, w1.scores, w1.sg_logit });
-        }
-        try mlx.check(mlx.mlx_synchronize(st));
-        const t_m50 = nowNs();
-        var m50_outs: [bench_iters]RouterTopKGateOut = undefined;
-        var m50_ev: [bench_iters * 3]mlx.mlx_array = undefined;
-        for (0..bench_iters) |bi| {
-            m50_outs[bi] = try moeRouterTopKGatePrefillI8(qx.q, qx.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
-            m50_ev[bi * 3 + 0] = m50_outs[bi].inds_u32;
-            m50_ev[bi * 3 + 1] = m50_outs[bi].scores;
-            m50_ev[bi * 3 + 2] = m50_outs[bi].sg_logit;
-        }
-        try evalSlice(&m50_ev);
-        try mlx.check(mlx.mlx_synchronize(st));
-        const ms_m50_40l = @as(f64, @floatFromInt(nowNs() - t_m50)) / 1_000_000.0;
-        for (0..bench_iters) |bi| m50_outs[bi].deinit();
-
-        std.debug.print(
-            "  [Wave7B] Router SmallM 1TG M=64 E=256 K=2048: idx_mm=0 rep_mm=0 sc_max={e:.2} sg_max={e:.2} | MODE35 40L={d:.3}ms vs MODE50(64-TG) 40L={d:.3}ms (delta={d:.3}ms)\n",
-            .{ sc_max_abs, sg_max_abs, ms_m35_40l, ms_m50_40l, ms_m50_40l - ms_m35_40l },
-        );
+        std.debug.print("  [Wave7B] Router SmallM 1TG M=64 E=256 K=2048: idx_mm=0 rep_mm=0 sc_max={e:.2} sg_max={e:.2}\n", .{ sc_max_abs, sg_max_abs });
     }
 
     // ── 3. moeGroupSmallM with SORT_DESC=1 (TNX_MOE_GROUP_DESC=1) ──
@@ -15905,55 +15004,6 @@ pub fn runWave8BRouterSplitNParity(st: mlx.mlx_stream) !void {
             }
         }
 
-        // 40L warm timing at M=64 (bf16 output, matching live path)
-        const bench_iters: usize = 40;
-        const xb_buf = try alloc.alloc(f32, m_rows * k_dim);
-        defer alloc.free(xb_buf);
-        fillNormalBuf(xb_buf, 0x8B07_0064, true);
-        const xb_f32 = mlx.mlx_array_new_data(xb_buf.ptr, &[_]c_int{ @intCast(m_rows), @intCast(k_dim) }, 2, .float32);
-        defer _ = mlx.mlx_array_free(xb_f32);
-        var xb_bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xb_bf);
-        try mlx.check(mlx.mlx_astype(&xb_bf, xb_f32, .bfloat16, st));
-        var qxb = try root.quantizeI8(xb_bf, fmt_k, .x, st);
-        defer qxb.deinit();
-        try evalSlice(&[_]mlx.mlx_array{ qxb.q, qxb.s });
-
-        var ms_arms: [3]f64 = .{ 0.0, 0.0, 0.0 };
-        const sn_vals = [_][*:0]const u8{ "0", "1", "2" };
-        for (sn_vals, 0..) |sv_val, arm_i| {
-            if (setenv("TNX_ROUTER_NAX_SPLITN", sv_val, 1) != 0) return error.SetEnvFailed;
-            for (0..4) |_| {
-                var w0 = try moeRouterTopKGatePrefillI8(qxb.q, qxb.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
-                defer w0.deinit();
-                try evalSlice(&[_]mlx.mlx_array{ w0.inds_u32, w0.scores, w0.sg_logit });
-            }
-            try mlx.check(mlx.mlx_synchronize(st));
-            const t_arm = nowNs();
-            var outs_arm: [bench_iters]RouterTopKGateOut = undefined;
-            var ev_arm: [bench_iters * 3]mlx.mlx_array = undefined;
-            for (0..bench_iters) |bi| {
-                outs_arm[bi] = try moeRouterTopKGatePrefillI8(qxb.q, qxb.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
-                ev_arm[bi * 3 + 0] = outs_arm[bi].inds_u32;
-                ev_arm[bi * 3 + 1] = outs_arm[bi].scores;
-                ev_arm[bi * 3 + 2] = outs_arm[bi].sg_logit;
-            }
-            try evalSlice(&ev_arm);
-            try mlx.check(mlx.mlx_synchronize(st));
-            ms_arms[arm_i] = @as(f64, @floatFromInt(nowNs() - t_arm)) / 1_000_000.0;
-            for (0..bench_iters) |bi| outs_arm[bi].deinit();
-        }
-
-        std.debug.print(
-            "  [Wave8B] Router 40L warm M=64 E=256 K=2048: MODE35={d:.3}ms | SPLITN=1(BN=64,8TG)={d:.3}ms (delta={d:.3}ms) | SPLITN=2(BN=32,16TG)={d:.3}ms (delta={d:.3}ms)\n",
-            .{
-                ms_arms[0],
-                ms_arms[1],
-                ms_arms[1] - ms_arms[0],
-                ms_arms[2],
-                ms_arms[2] - ms_arms[0],
-            },
-        );
     }
 
     std.debug.print("gpu-nax hint8_moe_fused: Wave 8B NAX Split-N Router & InvPair parity -> ok\n", .{});
@@ -16114,61 +15164,6 @@ pub fn runWave10RouterSplitKParity(st: mlx.mlx_stream) !void {
         }
     }
 
-    // 2. 40-layer pipelined async GPU benchmark at M in {64, 128, 256} (bf16 output, matching live serving path)
-    const bench_iters: usize = 40;
-    const arm_sn = [_][*:0]const u8{ "0", "2", "2", "2" };
-    const arm_sk = [_][*:0]const u8{ "0", "0", "4", "8" };
-    for ([_]usize{ 64, 128, 256 }) |m_bench| {
-        const xb_buf = try alloc.alloc(f32, m_bench * k_dim);
-        defer alloc.free(xb_buf);
-        fillNormalBuf(xb_buf, 0x10B2_0000 +% @as(u64, @intCast(m_bench)), true);
-        const xb_f32 = mlx.mlx_array_new_data(xb_buf.ptr, &[_]c_int{ @intCast(m_bench), @intCast(k_dim) }, 2, .float32);
-        defer _ = mlx.mlx_array_free(xb_f32);
-        var xb_bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xb_bf);
-        try mlx.check(mlx.mlx_astype(&xb_bf, xb_f32, .bfloat16, st));
-        var qxb = try root.quantizeI8(xb_bf, fmt_k, .x, st);
-        defer qxb.deinit();
-        try evalSlice(&[_]mlx.mlx_array{ qxb.q, qxb.s });
-
-        var ms_arms: [4]f64 = .{ 0.0, 0.0, 0.0, 0.0 };
-        for (0..4) |arm_i| {
-            if (setenv("TNX_ROUTER_NAX_SPLITN", arm_sn[arm_i], 1) != 0) return error.SetEnvFailed;
-            if (setenv("TNX_ROUTER_NAX_SPLITK", arm_sk[arm_i], 1) != 0) return error.SetEnvFailed;
-            for (0..4) |_| {
-                var w0 = try moeRouterTopKGatePrefillI8(qxb.q, qxb.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
-                defer w0.deinit();
-                try evalSlice(&[_]mlx.mlx_array{ w0.inds_u32, w0.scores, w0.sg_logit });
-            }
-            try mlx.check(mlx.mlx_synchronize(st));
-            const t_arm = nowNs();
-            var outs_arm: [bench_iters]RouterTopKGateOut = undefined;
-            var ev_arm: [bench_iters * 3]mlx.mlx_array = undefined;
-            for (0..bench_iters) |bi| {
-                outs_arm[bi] = try moeRouterTopKGatePrefillI8(qxb.q, qxb.s, qwr.q, qwr.s, wsg_rot, @intCast(topk), .bfloat16, st);
-                ev_arm[bi * 3 + 0] = outs_arm[bi].inds_u32;
-                ev_arm[bi * 3 + 1] = outs_arm[bi].scores;
-                ev_arm[bi * 3 + 2] = outs_arm[bi].sg_logit;
-            }
-            try evalSlice(&ev_arm);
-            try mlx.check(mlx.mlx_synchronize(st));
-            ms_arms[arm_i] = @as(f64, @floatFromInt(nowNs() - t_arm)) / 1_000_000.0;
-            for (0..bench_iters) |bi| outs_arm[bi].deinit();
-        }
-        std.debug.print(
-            "  [Wave10B] Router 40L warm M={d} E=256 K=2048: MODE35={d:.3}ms | SK=1(BN=32)={d:.3}ms | SK=4={d:.3}ms (d={d:.3}ms) | SK=8={d:.3}ms (d={d:.3}ms)\n",
-            .{
-                m_bench,
-                ms_arms[0],
-                ms_arms[1],
-                ms_arms[2],
-                ms_arms[2] - ms_arms[1],
-                ms_arms[3],
-                ms_arms[3] - ms_arms[1],
-            },
-        );
-    }
-
     std.debug.print("gpu-nax hint8_moe_fused: Wave 10B Router Split-K parity -> ok\n", .{});
 }
 
@@ -16291,70 +15286,6 @@ pub fn runWave13FusedSkSwigluQuantParity(st: mlx.mlx_stream) !void {
                 }
             }
         }
-    }
-
-    // 2. 40-layer warm pipelined GPU benchmark at Qwen4 shared_gate_up shapes: (M=64, SK=4) and (M=128, SK=2), INTER=512
-    const bench_iters: usize = 40;
-    const BenchCase = struct { m: usize, sk: c_int };
-    for ([_]BenchCase{ .{ .m = 64, .sk = 4 }, .{ .m = 128, .sk = 2 }, .{ .m = 256, .sk = 2 } }) |bc| {
-        const inter_b: usize = 512;
-        const w2_b: usize = 1024;
-        const sk_u: usize = @intCast(bc.sk);
-        const pb = try alloc.alloc(f32, sk_u * bc.m * w2_b);
-        defer alloc.free(pb);
-        fillNormalBuf(pb, 0x13C9_0000 +% @as(u64, @intCast(bc.m)), true);
-        const p3 = mlx.mlx_array_new_data(pb.ptr, &[_]c_int{ bc.sk, @intCast(bc.m), @intCast(w2_b) }, 3, .float32);
-        defer _ = mlx.mlx_array_free(p3);
-
-        // Warmup both arms
-        for (0..4) |_| {
-            var sum_w = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(sum_w);
-            try mlx.check(mlx.mlx_sum_axis(&sum_w, p3, 0, false, st));
-            var qw0 = try swigluQuantHint8(sum_w, fmt_b256, st);
-            defer qw0.deinit();
-            var qw1 = try swigluQuantHint8FromSplitK(p3, bc.sk, fmt_b256, st);
-            defer qw1.deinit();
-            try evalSlice(&[_]mlx.mlx_array{ qw0.q, qw0.s, qw1.q, qw1.s });
-        }
-
-        // Unfused: reduce(partials) -> swigluQuantHint8
-        try mlx.check(mlx.mlx_synchronize(st));
-        const t_unf = nowNs();
-        var unf_outs: [bench_iters]QuantI8 = undefined;
-        var unf_ev: [bench_iters * 2]mlx.mlx_array = undefined;
-        for (0..bench_iters) |bi| {
-            var red = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(red);
-            try mlx.check(mlx.mlx_sum_axis(&red, p3, 0, false, st));
-            unf_outs[bi] = try swigluQuantHint8(red, fmt_b256, st);
-            unf_ev[bi * 2 + 0] = unf_outs[bi].q;
-            unf_ev[bi * 2 + 1] = unf_outs[bi].s;
-        }
-        try evalSlice(&unf_ev);
-        try mlx.check(mlx.mlx_synchronize(st));
-        const ms_unf = @as(f64, @floatFromInt(nowNs() - t_unf)) / 1_000_000.0;
-        for (0..bench_iters) |bi| unf_outs[bi].deinit();
-
-        // Fused: swigluQuantHint8FromSplitK (1 dispatch)
-        try mlx.check(mlx.mlx_synchronize(st));
-        const t_fus = nowNs();
-        var fus_outs: [bench_iters]QuantI8 = undefined;
-        var fus_ev: [bench_iters * 2]mlx.mlx_array = undefined;
-        for (0..bench_iters) |bi| {
-            fus_outs[bi] = try swigluQuantHint8FromSplitK(p3, bc.sk, fmt_b256, st);
-            fus_ev[bi * 2 + 0] = fus_outs[bi].q;
-            fus_ev[bi * 2 + 1] = fus_outs[bi].s;
-        }
-        try evalSlice(&fus_ev);
-        try mlx.check(mlx.mlx_synchronize(st));
-        const ms_fus = @as(f64, @floatFromInt(nowNs() - t_fus)) / 1_000_000.0;
-        for (0..bench_iters) |bi| fus_outs[bi].deinit();
-
-        std.debug.print(
-            "  [Wave13C] Fused SK SwiGLU+Quant 40L warm M={d:3} SK={d} I={d}: unfused={d:.3}ms fused={d:.3}ms ({d:.2}x, delta={d:.3}ms)\n",
-            .{ bc.m, bc.sk, inter_b, ms_unf, ms_fus, ms_unf / @max(ms_fus, 1e-6), ms_fus - ms_unf },
-        );
     }
 
     std.debug.print("gpu-nax hint8_moe_fused: Wave 13C Fused Split-K SwiGLU+Quant parity (0-ULP) -> ok\n", .{});

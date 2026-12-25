@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Live GPU 0-ULP Parity, Mutant Kill, and Prefill M-Sweep A/B/B/A Timing Gate
+//! Live GPU 0-ULP Parity, Mutant Kill, and Standard Prefill M-Sweep Speed Gate
 //! for `HcAffineQ8G64PrefillNormCore` + `HcAffineQ8G64PrefillUpMixCore` (`turbonax_hc`, any M >= 1).
 //!
 //! Verifies:
@@ -32,9 +32,8 @@
 //!      shader mutants: `fp16 fast::rsqrt` & truncating BF16 `xn` store (both killed by exact
 //!      0-ULP `xn` `expectEqualSlices`), and truncating `bfloat(r0..r3)` in `lookupSigmoid` &
 //!      truncating BF16 Q8 weight dequant (both rejected directly by `verifyInjExactMidpoint`).
-//!   5. Paired A/B/B/A timing sweep across `M in {64, 128, 512, 1024, 2048, 4096}` via shared
-//!      `gpu_gate_harness.zig` (`SpeedGateTracker`, `medianUs`) proving the 4-dispatch fused
-//!      prefill KGDAG beats the 13-dispatch unfused baseline across all prefill widths.
+//!   5. Standard per-row speed gate across `M in {64, 128, 512, 1024, 2048, 4096}` via shared
+//!      `gpu_gate_harness.zig` (`SpeedGate`, `microbench_core`; requires `-Dmicrobench=<dir>`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -355,7 +354,7 @@ fn encodeUnfusedHc(
     enc.memoryBarrierBuffers();
 }
 
-test "gpu-hc-affine-prefill: 0-ULP parity, row-invariance, mutant kill, and prefill M-sweep A/B/B/A" {
+fn runHcAffinePrefillGate(comptime run_timing: bool) !void {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -905,96 +904,126 @@ test "gpu-hc-affine-prefill: 0-ULP parity, row-invariance, mutant kill, and pref
         }
     }
     std.debug.print("   PASS: 7/7 mutants killed (3 input flips + 2 xn shader mutants + 2 inj shader mutants)\n", .{});
+    if (!run_timing) return;
 
-    // ── 4. Paired A/B/B/A timing sweep across prefill widths (shared SpeedGateTracker) ──
-    std.debug.print("[gpu-hc-affine-prefill] 4. Paired A/B/B/A sweep (4-launch fused vs 13-launch unfused):\n", .{});
+    // ── 4. Standard per-row speed gate across prefill widths (shared SpeedGate) ──
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
+    std.debug.print("[gpu-hc-affine-prefill] 4. Standard speed sweep (4-launch fused vs 13-launch unfused):\n", .{});
     const bench_ms = [_]usize{ 64, 128, 512, 1024, 2048, 4096 };
-    var speed_tracker: harness.SpeedGateTracker = .{};
-    for (bench_ms, 0..) |m, row_i| {
+    var speed_gate: harness.SpeedGate = .{};
+    for (bench_ms) |m| {
         const mi: i32 = @intCast(m);
         const hi = try viewSlice(h_in_all, &.{ mi, K }, .bfloat16);
         const po = try viewSlice(prev_out_all, &.{ mi, H }, .bfloat16);
         const pi = try viewSlice(prev_inj_all, &.{ mi, HC }, .bfloat16);
         const hn = try viewSlice(fused_h_next, &.{ mi, K }, .bfloat16);
         const xn = try viewSlice(fused_xn, &.{ mi, HC, H }, .bfloat16);
+        const xn_flat = try viewSlice(xn, &.{ mi, K }, .bfloat16);
         const dn = try viewSlice(sc.down, &.{ mi, R }, .bfloat16);
         const ol = try viewSlice(sc.ones_lr, &.{ mi, R }, .bfloat16);
         const ac = try viewSlice(sc.act, &.{ mi, R }, .bfloat16);
         const mx = try viewSlice(fused_mixed, &.{ mi, H }, .bfloat16);
         const io = try viewSlice(fused_inj, &.{ mi, HC }, .bfloat16);
+        const ref_hn = try viewSlice(ref_h_next, &.{ mi, K }, .bfloat16);
+        const ref_mx = try viewSlice(ref_mixed, &.{ mi, H }, .bfloat16);
+        const ref_io = try viewSlice(ref_inj, &.{ mi, HC }, .bfloat16);
 
-        const iters: usize = if (m <= 512) 12 else 6;
-        for (0..harness.ABBA_WARMUP) |_| {
-            var cb = try ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            try encodeUnfusedHc(ctx.dev, &ctx.pipelines, &enc, m, hi, norm_w, down_w, down_s, down_b, up_w, up_s, up_b, inj_w, inj_s, inj_b, po, pi, try viewSlice(ref_h_next, &.{ mi, K }, .bfloat16), try viewSlice(ref_mixed, &.{ mi, H }, .bfloat16), try viewSlice(ref_inj, &.{ mi, HC }, .bfloat16), sc);
-            enc.end();
-            _ = try cb.commitAndWait();
+        var name_buf: [64]u8 = undefined;
+        const row_name = std.fmt.bufPrint(&name_buf, "hc_affine_prefill_m{d}", .{m}) catch "hc_affine_prefill";
+        const PrefillTimingCtx = struct {
+            ctx: *qs.Context,
+            m: usize,
+            fmt: nax_bf16.affine_matmul.AffineFormat,
+            hi: qs.Tensor,
+            nw: qs.Tensor,
+            dw: qs.Tensor,
+            ds: qs.Tensor,
+            db: qs.Tensor,
+            uw: qs.Tensor,
+            us: qs.Tensor,
+            ub: qs.Tensor,
+            iw: qs.Tensor,
+            is_: qs.Tensor,
+            ib: qs.Tensor,
+            sigtab: qs.Tensor,
+            po: qs.Tensor,
+            pi: qs.Tensor,
+            hn: qs.Tensor,
+            xn: qs.Tensor,
+            xn_flat: qs.Tensor,
+            dn: qs.Tensor,
+            ol: qs.Tensor,
+            ac: qs.Tensor,
+            mx: qs.Tensor,
+            io: qs.Tensor,
+            ref_hn: qs.Tensor,
+            ref_mx: qs.Tensor,
+            ref_io: qs.Tensor,
+            sc: UnfusedScratch,
 
-            var cb2 = try ctx.beginCommandBuffer(true);
-            var enc2 = try cb2.beginCompute();
-            _ = try hc.encodeHcAffineQ8G64PrefillNorm(ctx.dev, &ctx.pipelines, &enc2, .{
-                .h_in = hi, .norm_w = norm_w, .inject_w = inj_w, .inject_s = inj_s, .inject_b = inj_b,
-                .sigtab = sigtab, .prev_out = po, .prev_inj = pi, .xn = xn, .h_next = hn, .inj = io, .eps = EPS_F32,
-            });
-            enc2.memoryBarrierBuffers();
-            _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc2, fmt, try viewSlice(xn, &.{ mi, K }, .bfloat16), down_w, down_s, down_b, dn, sc.splitk);
-            enc2.memoryBarrierBuffers();
-            try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc2, dn, ol, ac, .silu_mul);
-            enc2.memoryBarrierBuffers();
-            _ = try hc.encodeHcAffineQ8G64PrefillUpMix(ctx.dev, &ctx.pipelines, &enc2, .{
-                .act = ac, .up_w = up_w, .up_s = up_s, .up_b = up_b, .xn = xn, .sigtab = sigtab, .mixed = mx,
-            });
-            enc2.end();
-            _ = try cb2.commitAndWait();
-        }
-
-        // Paired A-B-B-A rounds using Metal hardware GPU timestamps + shared harness.medianUs & SpeedGateTracker
-        var base_samples: [harness.ABBA_ROUNDS * 2]f64 = undefined;
-        var fused_samples: [harness.ABBA_ROUNDS * 2]f64 = undefined;
-        var bi: usize = 0;
-        var fi: usize = 0;
-        const order = [_]bool{ false, true, true, false };
-        for (0..harness.ABBA_ROUNDS) |_| {
-            for (order) |is_fused| {
-                var cb = try ctx.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..iters) |_| {
-                    if (is_fused) {
-                        _ = try hc.encodeHcAffineQ8G64PrefillNorm(ctx.dev, &ctx.pipelines, &enc, .{
-                            .h_in = hi, .norm_w = norm_w, .inject_w = inj_w, .inject_s = inj_s, .inject_b = inj_b,
-                            .sigtab = sigtab, .prev_out = po, .prev_inj = pi, .xn = xn, .h_next = hn, .inj = io, .eps = EPS_F32,
-                        });
-                        enc.memoryBarrierBuffers();
-                        _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, fmt, try viewSlice(xn, &.{ mi, K }, .bfloat16), down_w, down_s, down_b, dn, sc.splitk);
-                        enc.memoryBarrierBuffers();
-                        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, dn, ol, ac, .silu_mul);
-                        enc.memoryBarrierBuffers();
-                        _ = try hc.encodeHcAffineQ8G64PrefillUpMix(ctx.dev, &ctx.pipelines, &enc, .{
-                            .act = ac, .up_w = up_w, .up_s = up_s, .up_b = up_b, .xn = xn, .sigtab = sigtab, .mixed = mx,
-                        });
-                        enc.memoryBarrierBuffers();
-                    } else {
-                        try encodeUnfusedHc(ctx.dev, &ctx.pipelines, &enc, m, hi, norm_w, down_w, down_s, down_b, up_w, up_s, up_b, inj_w, inj_s, inj_b, po, pi, try viewSlice(ref_h_next, &.{ mi, K }, .bfloat16), try viewSlice(ref_mixed, &.{ mi, H }, .bfloat16), try viewSlice(ref_inj, &.{ mi, HC }, .bfloat16), sc);
-                    }
-                }
-                enc.end();
-                const timing = try cb.commitAndWait();
-                const us = (timing.elapsedMs() * 1000.0) / @as(f64, @floatFromInt(iters));
-                if (is_fused) {
-                    fused_samples[fi] = us;
-                    fi += 1;
-                } else {
-                    base_samples[bi] = us;
-                    bi += 1;
-                }
+            fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                try encodeUnfusedHc(self.ctx.dev, &self.ctx.pipelines, enc, self.m, self.hi, self.nw, self.dw, self.ds, self.db, self.uw, self.us, self.ub, self.iw, self.is_, self.ib, self.po, self.pi, self.ref_hn, self.ref_mx, self.ref_io, self.sc);
             }
-        }
-        const base_us = harness.medianUs(&base_samples);
-        const fused_us = harness.medianUs(&fused_samples);
-        var name_buf: [32]u8 = undefined;
-        const row_name = std.fmt.bufPrint(&name_buf, "hc_affine_prefill_m{d}", .{m}) catch unreachable;
-        _ = speed_tracker.recordRow(@intCast(row_i + 1), row_name, "hc_affine_q8g64_prefill", base_us, fused_us, 80.0);
+            fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                _ = try hc.encodeHcAffineQ8G64PrefillNorm(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    .h_in = self.hi, .norm_w = self.nw, .inject_w = self.iw, .inject_s = self.is_, .inject_b = self.ib,
+                    .sigtab = self.sigtab, .prev_out = self.po, .prev_inj = self.pi, .xn = self.xn, .h_next = self.hn, .inj = self.io, .eps = EPS_F32,
+                });
+                enc.memoryBarrierBuffers();
+                _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.fmt, self.xn_flat, self.dw, self.ds, self.db, self.dn, self.sc.splitk);
+                enc.memoryBarrierBuffers();
+                try qs.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.dn, self.ol, self.ac, .silu_mul);
+                enc.memoryBarrierBuffers();
+                _ = try hc.encodeHcAffineQ8G64PrefillUpMix(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    .act = self.ac, .up_w = self.uw, .up_s = self.us, .up_b = self.ub, .xn = self.xn, .sigtab = self.sigtab, .mixed = self.mx,
+                });
+            }
+        };
+        const tctx: PrefillTimingCtx = .{
+            .ctx = &ctx,
+            .m = m,
+            .fmt = fmt,
+            .hi = hi,
+            .nw = norm_w,
+            .dw = down_w,
+            .ds = down_s,
+            .db = down_b,
+            .uw = up_w,
+            .us = up_s,
+            .ub = up_b,
+            .iw = inj_w,
+            .is_ = inj_s,
+            .ib = inj_b,
+            .sigtab = sigtab,
+            .po = po,
+            .pi = pi,
+            .hn = hn,
+            .xn = xn,
+            .xn_flat = xn_flat,
+            .dn = dn,
+            .ol = ol,
+            .ac = ac,
+            .mx = mx,
+            .io = io,
+            .ref_hn = ref_hn,
+            .ref_mx = ref_mx,
+            .ref_io = ref_io,
+            .sc = sc,
+        };
+        _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, row_name, &tctx, PrefillTimingCtx.runOld, PrefillTimingCtx.runNew, &.{}, .{});
     }
-    try speed_tracker.finish(bench_ms.len, "HC-AFFINE-PREFILL");
+    try speed_gate.finish(bench_ms.len, "HC-AFFINE-PREFILL");
+    try harness.doneSpeedGate();
+    speed_done = true;
+}
+
+test "gpu-hc-affine-prefill-parity: 0-ULP parity, row-invariance, and mutant kill" {
+    try runHcAffinePrefillGate(false);
+}
+
+test "gpu-hc-affine-prefill-speed: prefill M-sweep standard speed gate" {
+    try runHcAffinePrefillGate(true);
 }
