@@ -10,9 +10,9 @@ It is a shared constant table, not a core or node, so it has no slot. It is pull
 
 ```mermaid
 flowchart LR
-  subgraph A["graph nax_int8_moe_coop_stage1_direct_b256_hint4l_bf16"]
-    s1in["in slot<br/>MoeCoopStage1Hint4lLoader"]
-    s1epi["in epilogue<br/>Stage1Hint4lWeightHook"]
+  subgraph A["graphs nax_int8_moe_coop_stage1_hint4l_ko32_f2 / _ko64_f1_b256_bf16"]
+    s1in["in slot<br/>MoeCoopStage1Hint4lKo32F2Loader / Ko64F1Loader"]
+    s1epi["in epilogue<br/>Stage1Hint4lKOuterWeightHook"]
     s1core["MoeCoopStage1DirectB256Core"]
     s1in --> s1core
     s1epi -.-> s1core
@@ -33,7 +33,7 @@ flowchart LR
 
 How each core uses the table:
 
-- `Stage1Hint4lWeightHook::unpack_tile` (`moe_coop_stage1_b256_core.qkh.hpp`) calls `tnx_hint4l_g16_unpack_chunk16(pw0, m4_0)` and `tnx_hint4l_g16_unpack_chunk16(pw1, m4_1)` and stores the `uint4` result into the threadgroup tile `wb`.
+- `Stage1Hint4lKOuterWeightHook::unpack_dual_bn32` (`moe_coop_stage1_b256_core.qkh.hpp`) calls `tnx_hint4l_g16_unpack_chunk16` for two gate rows and two up rows per K-step and stores the `uint4` results into the threadgroup tiles `wb_g` and `wb_u`.
 - `Stage2Hint4lWeightHook::unpack_tile` (`moe_coop_stage2_det5_b256_core.qkh.hpp`) calls the helper four times, for rows `r_local`, `r_local + 32`, `r_local + 64` and `r_local + 96`.
 - `Hint4lMoeDecodeS2WsumInlineSharedCore::run` (`hint4l_moe_decode_s2_core.qkh.hpp`) copies the table into threadgroup memory at launch: `lut_tg[tid] = float(TNX_HINT4_LUT_G16_I8[tid])`. It does not call the helper.
 
@@ -73,9 +73,9 @@ There is no slot. The file is shared support code. Other kernels that want the s
 - No test of the helper alone was found. It is covered by the callers' gates:
   - `gpu-moe-inline-s1-parity: 0-ULP inline 4-bit Coop Stage-1 (f1) M in 512..4096 + boundaries + 2 GPU mutants` in `tests/gpu_moe_inline_s1_gate.zig`.
   - `gpu-moe-inline-s2-parity: 0-ULP inline 4-bit Coop Stage-2 DET5 (bm32 & bm64) + edge rows + boundaries + 3 GPU mutants` in `tests/gpu_moe_inline_s2_gate.zig`.
-  - `gpu-moe-inline-crossover-parity: 0-ULP S1 (dual-wb) & S2 (bm64) parity + boundaries + 3 S1 mutants` in `tests/gpu_moe_inline_crossover_gate.zig`.
+  - `gpu-moe-inline-crossover-parity: 0-ULP S1 (ko32_f2 + ko64_f1) & S2 (bm64) parity + boundaries + 4 S1 mutants` in `tests/gpu_moe_inline_crossover_gate.zig`.
   - `gpu-hint4l-decode-parity: served-dispatch PR11 HINT4L decode MoE S1(M=1..3)+S2(M=1..3) 6-row bit-exact + GPU mutants` in `tests/gpu_served_dispatch_gate.zig`.
-- The all-shader AIR lint in `tools/turbonax_air_check.zig` compiles the six generated shaders that include this header.
+- The all-shader AIR lint in `tools/turbonax_air_check.zig` compiles the seven generated shaders that include this header.
 
 ## Limits
 

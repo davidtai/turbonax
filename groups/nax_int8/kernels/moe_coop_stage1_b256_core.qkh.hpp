@@ -113,10 +113,12 @@ struct Stage1SplitWeightHook {
 #endif
 };
 
-/// Swappable Stage-1 inline 4-bit HINT4L-G16 dual-`wb` weight hook (`30,976 B` SMEM <= 32 KiB):
-/// stages both Gate (`wb_g`) and Up (`wb_u`) `64 x 128` int8 tiles in threadgroup SRAM per `hk`
-/// half-step, cutting barriers 64 -> 32 and hoisting `ms_gu` once per `b_i` (0-ULP vs `L157`).
-struct Stage1Hint4lWeightHook {
+/// Swappable Stage-1 inline 4-bit HINT4L-G16 K-outer dual-`wb` weight hook (`BN=32, BK=128, NT=128`):
+/// stages both Gate (`wb_g`) and Up (`wb_u`) `32 x 128` int8 tiles ONCE per `(b_i, hk)` K-step in
+/// threadgroup SRAM, hoisting `ms_gu` once per `b_i` and reusing both weight tiles across `F`
+/// consecutive `BM`-row sub-tiles (`F=2, BM=32 -> 14,848 B <= 16 KiB`; `F=1, BM=64 -> 18,944 B`).
+/// Exact 0-ULP match with `L157` (`unpack + Stage-1 Direct B256`).
+struct Stage1Hint4lKOuterWeightHook {
     QS_STATIC_CONSTEXPR bool is_split_w = false;
     QS_STATIC_CONSTEXPR bool uses_tgp_b = true;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -125,13 +127,19 @@ struct Stage1Hint4lWeightHook {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void unpack_tile(
+    static QS_DEVICE QS_FORCEINLINE void unpack_dual_bn32(
         QS_CONST_REF(Bindings) b,
-        threadgroup int8_t* wb,
-        size_t row0,
-        size_t row1,
-        ulong m64_0,
-        ulong m64_1,
+        threadgroup int8_t* wb_g,
+        threadgroup int8_t* wb_u,
+        size_t gate_row0,
+        size_t up_row0,
+        size_t gate_row1,
+        size_t up_row1,
+        ulong m64_g0,
+        ulong m64_u0,
+        ulong m64_g1,
+        ulong m64_u1,
+        uint r_w,
         uint c_in_row,
         int b_i,
         int hk,
@@ -143,30 +151,51 @@ struct Stage1Hint4lWeightHook {
         const uint sh = (uint(hk * 8) + c_in_row) << 2;
         const device uint2* w_pack2 = reinterpret_cast<const device uint2*>(b.qs__op_w_gu_pack);
 
-        const uint2 pw0 = w_pack2[row0 * k_chunks16 + chunk_off];
-        const uint m4_0 = uint((m64_0 >> sh) & 0xFul);
+        const uint2 pw_g0 = w_pack2[gate_row0 * k_chunks16 + chunk_off];
+        const uint m4_g0 = uint((m64_g0 >> sh) & 0xFul);
+        const uint2 pw_u0 = w_pack2[up_row0 * k_chunks16 + chunk_off];
+        const uint m4_u0 = uint((m64_u0 >> sh) & 0xFul);
+        const uint2 pw_g1 = w_pack2[gate_row1 * k_chunks16 + chunk_off];
+        const uint m4_g1 = uint((m64_g1 >> sh) & 0xFul);
+        const uint2 pw_u1 = w_pack2[up_row1 * k_chunks16 + chunk_off];
+        const uint m4_u1 = uint((m64_u1 >> sh) & 0xFul);
 
-        const uint2 pw1 = w_pack2[row1 * k_chunks16 + chunk_off];
-        const uint m4_1 = uint((m64_1 >> sh) & 0xFul);
-
-        const size_t r0_local = size_t(row0 & 31u);
-        *reinterpret_cast<threadgroup uint4*>(wb + r0_local * size_t(bk) + size_t(c_in_row) * 16u) =
-            unpack_chunk16(pw0, m4_0);
-        *reinterpret_cast<threadgroup uint4*>(wb + (r0_local + 32u) * size_t(bk) + size_t(c_in_row) * 16u) =
-            unpack_chunk16(pw1, m4_1);
+        *reinterpret_cast<threadgroup uint4*>(wb_g + size_t(r_w) * size_t(bk) + size_t(c_in_row) * 16u) =
+            unpack_chunk16(pw_g0, m4_g0);
+        *reinterpret_cast<threadgroup uint4*>(wb_u + size_t(r_w) * size_t(bk) + size_t(c_in_row) * 16u) =
+            unpack_chunk16(pw_u0, m4_u0);
+        *reinterpret_cast<threadgroup uint4*>(wb_g + size_t(r_w + 16u) * size_t(bk) + size_t(c_in_row) * 16u) =
+            unpack_chunk16(pw_g1, m4_g1);
+        *reinterpret_cast<threadgroup uint4*>(wb_u + size_t(r_w + 16u) * size_t(bk) + size_t(c_in_row) * 16u) =
+            unpack_chunk16(pw_u1, m4_u1);
     }
 #endif
 };
 
-/// Input loader for inline-unpack HINT4L-G16 Coop Stage-1 (f1).
-struct MoeCoopStage1Hint4lLoader {
+/// Input loader for inline-unpack HINT4L-G16 K-outer Coop Stage-1 (`BM=32, BN=32, NSG=4, F=2`, `14,848 B <= 16 KiB`).
+struct MoeCoopStage1Hint4lKo32F2Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = false;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
     QS_STATIC_CONSTEXPR int kK = TNX_SUPPORTED_K_OUT;
     QS_STATIC_CONSTEXPR int kInter = TNX_SUPPORTED_INTER;
-    QS_STATIC_CONSTEXPR int kBM = TNX_COOP_S1_BM;
-    QS_STATIC_CONSTEXPR int kBN = TNX_COOP_S1_BN;
-    QS_STATIC_CONSTEXPR int kNSG = TNX_COOP_S1_NSG;
+    QS_STATIC_CONSTEXPR int kBM = 32;
+    QS_STATIC_CONSTEXPR int kBN = 32;
+    QS_STATIC_CONSTEXPR int kNSG = 4;
+    QS_STATIC_CONSTEXPR int kFold = 2;
+    QS_STATIC_CONSTEXPR int kFG = TNX_COOP_S1_FG;
+    QS_STATIC_CONSTEXPR int kBK = TNX_COOP_S1_BK;
+};
+
+/// Input loader for inline-unpack HINT4L-G16 K-outer Coop Stage-1 (`BM=64, BN=32, NSG=4, F=1`, `18,944 B`).
+struct MoeCoopStage1Hint4lKo64F1Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = false;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
+    QS_STATIC_CONSTEXPR int kK = TNX_SUPPORTED_K_OUT;
+    QS_STATIC_CONSTEXPR int kInter = TNX_SUPPORTED_INTER;
+    QS_STATIC_CONSTEXPR int kBM = 64;
+    QS_STATIC_CONSTEXPR int kBN = 32;
+    QS_STATIC_CONSTEXPR int kNSG = 4;
+    QS_STATIC_CONSTEXPR int kFold = 1;
     QS_STATIC_CONSTEXPR int kFG = TNX_COOP_S1_FG;
     QS_STATIC_CONSTEXPR int kBK = TNX_COOP_S1_BK;
 };
@@ -180,6 +209,7 @@ struct MoeCoopStage1Loader {
     QS_STATIC_CONSTEXPR int kBM = TNX_COOP_S1_BM;
     QS_STATIC_CONSTEXPR int kBN = TNX_COOP_S1_BN;
     QS_STATIC_CONSTEXPR int kNSG = TNX_COOP_S1_NSG;
+    QS_STATIC_CONSTEXPR int kFold = 1;
     QS_STATIC_CONSTEXPR int kFG = TNX_COOP_S1_FG;
     QS_STATIC_CONSTEXPR int kBK = TNX_COOP_S1_BK;
 };
@@ -193,6 +223,7 @@ struct MoeCoopStage1SplitWLoader {
     QS_STATIC_CONSTEXPR int kBM = TNX_COOP_S1_BM;
     QS_STATIC_CONSTEXPR int kBN = TNX_COOP_S1_BN;
     QS_STATIC_CONSTEXPR int kNSG = TNX_COOP_S1_NSG;
+    QS_STATIC_CONSTEXPR int kFold = 1;
     QS_STATIC_CONSTEXPR int kFG = TNX_COOP_S1_FG;
     QS_STATIC_CONSTEXPR int kBK = TNX_COOP_S1_BK;
 };
@@ -242,20 +273,22 @@ static QS_DEVICE QS_FORCEINLINE float qs_coop_s1_silu_exact(float gv) {
 
 #endif // __METAL_VERSION__ >= 400
 
-/// Composable Prefill Coop B256 Direct-Gather Stage-1 + SwiGLU core (`L157` single-W, `L315` split-W).
+/// Composable Prefill Coop B256 Direct-Gather Stage-1 + SwiGLU core (`L157` single-W, `L315` split-W,
+/// and inline 4-bit HINT4L-G16 K-outer `ko32_f2` / `ko64_f1`).
 struct MoeCoopStage1DirectB256Core {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
+        typedef typename qs_coop_s1_unwrap_in<typename Binding::in_t>::loader_t Loader;
         typedef typename qs_coop_s1_unwrap_in<typename Binding::in_t>::weight_t WeightHook;
-        constexpr int BM = TNX_COOP_S1_BM;
-        constexpr int BN = TNX_COOP_S1_BN;
-        constexpr int BK = TNX_COOP_S1_BK;
-        constexpr int KG = TNX_SUPPORTED_K_OUT / TNX_COOP_S1_FG;
-        constexpr qs_u32 base = qs_u32(BM * BK + BM * 4 + KG * (2 * BN + BM) * 4);
+        constexpr int BM = Loader::kBM;
+        constexpr int BN = Loader::kBN;
+        constexpr int BK = Loader::kBK;
+        constexpr int F = Loader::kFold;
+        constexpr int KG = Loader::kK / Loader::kFG;
         if constexpr (!WeightHook::uses_tgp_b) {
-            return base;
+            return qs_u32(BM * BK + BM * 4 + KG * (2 * BN + BM) * 4);
         } else {
-            return base + qs_u32(2 * BN * BK);
+            return qs_u32(BM * BK + 2 * BN * BK + 2 * KG * BN * 4 + 2 * F * BM * 4);
         }
     }
 
@@ -277,6 +310,7 @@ struct MoeCoopStage1DirectB256Core {
         constexpr int BM = Loader::kBM;
         constexpr int BN = Loader::kBN;
         constexpr int NSG = Loader::kNSG;
+        constexpr int F = Loader::kFold;
         constexpr int NT = 32 * NSG;
         constexpr int FG = Loader::kFG;
         constexpr int BK = Loader::kBK;
@@ -301,8 +335,8 @@ struct MoeCoopStage1DirectB256Core {
         const uint tid = sgid * 32u + lane;
         const uint tc = b.qs__op_tcount[0];
         const uint n_tiles = uint(INTER / BN);
-        const uint nblk = qs_tgid3.y;
-        const uint tile_i = qs_tgid3.x;
+        const uint nblk = WeightHook::uses_tgp_b ? qs_tgid3.x : qs_tgid3.y;
+        const uint tile_i = WeightHook::uses_tgp_b ? qs_tgid3.y : qs_tgid3.x;
         if (tc == 0u || nblk >= n_tiles || tile_i >= tc) return;
 
         const uint4 td0 = reinterpret_cast<const device uint4*>(b.qs__op_tiles)[tile_i];
@@ -489,19 +523,34 @@ struct MoeCoopStage1DirectB256Core {
                 }
             }
         } else {
-            // Inline HINT4L-G16 -> dual threadgroup int8_t weight tiles (`Stage1Hint4lWeightHook`, 30,976 B SMEM):
-            // stages both Gate (`wb_g`) and Up (`wb_u`) `64 x 128` tiles per `hk` half-step, cutting
-            // barriers 64 -> 32 and hoisting `ms_gu` once per `b_i` (0-ULP bit-identical with `L157`).
-            threadgroup int8_t* xa = reinterpret_cast<threadgroup int8_t*>(smem);
-            threadgroup uint* rmap_s = reinterpret_cast<threadgroup uint*>(smem + XA_BYTES);
-            threadgroup float* sw0 = reinterpret_cast<threadgroup float*>(smem + XA_BYTES + RMAP_BYTES);
-            threadgroup float* sw1 = sw0 + KG * BN;
-            threadgroup float* sx = sw1 + KG * BN;
-            threadgroup int8_t* wb_g = reinterpret_cast<threadgroup int8_t*>(smem + SMEM);
-            threadgroup int8_t* wb_u = wb_g + BN * BK;
+            // Inline HINT4L-G16 K-outer / M-inner dual-`wb` (`BN=32, NSG=4, NT=128`, `F in {1, 2}`):
+            // unpacks Gate (`wb_g`) + Up (`wb_u`) `32 x 128` tiles ONCE per `(b_i, hk)` K-step and
+            // sweeps `F` consecutive `BM`-row sub-tiles (`F * BM == 64 == TILE_M`, reading `tiles`/`tcount`
+            // directly):
+            //   - `ko32_f2` (`BM=32, BN=32, F=2, NSG=4`): `14,848 B <= 16 KiB`, skips sub-tile 1 when `tr0 <= 32`.
+            //   - `ko64_f1` (`BM=64, BN=32, F=1, NSG=4`): `18,944 B <= 32 KiB`, single 64x32 pass.
+            // Exact 0-ULP bit-identical with `L157`.
+            static_assert(BN == 32 && NSG == 4 && NT == 128, "K-outer Stage-1 requires BN=32, NSG=4, NT=128");
+            static_assert((BM == 32 && F == 2) || (BM == 64 && F == 1), "K-outer Stage-1 supports (BM=32,F=2) and (BM=64,F=1)");
 
-            const int r0_ld = int(tid) / VEC_PER_ROW;
-            const int k_ld = (int(tid) % VEC_PER_ROW) * 16;
+            constexpr int OFF_WBG = BM * BK;
+            constexpr int OFF_WBU = OFF_WBG + BN * BK;
+            constexpr int OFF_SW0 = OFF_WBU + BN * BK;
+            constexpr int OFF_SW1 = OFF_SW0 + KG * BN * 4;
+            constexpr int OFF_RMAP = OFF_SW1 + KG * BN * 4;
+            constexpr int OFF_SX = OFF_RMAP + F * BM * 4;
+            constexpr int TOTAL_SMEM = OFF_SX + F * BM * 4;
+            static_assert(TOTAL_SMEM <= 32768, "K-outer Coop Stage-1 SMEM exceeds 32 KiB");
+
+            threadgroup int8_t* xa = reinterpret_cast<threadgroup int8_t*>(smem);
+            threadgroup int8_t* wb_g = reinterpret_cast<threadgroup int8_t*>(smem + OFF_WBG);
+            threadgroup int8_t* wb_u = reinterpret_cast<threadgroup int8_t*>(smem + OFF_WBU);
+            threadgroup float* sw0 = reinterpret_cast<threadgroup float*>(smem + OFF_SW0);
+            threadgroup float* sw1 = reinterpret_cast<threadgroup float*>(smem + OFF_SW1);
+            threadgroup uint* rmap_s = reinterpret_cast<threadgroup uint*>(smem + OFF_RMAP);
+            threadgroup float* sx_cur = reinterpret_cast<threadgroup float*>(smem + OFF_SX);
+
+            const int f_eff = (tr0 + BM - 1) / BM;
 
             using a_tensor = metal::tensor<threadgroup int8_t, metal::extents<int, BK, BM>, metal::tensor_inline>;
             using b_tg_tensor = metal::tensor<threadgroup int8_t, metal::extents<int, BK, BN>, metal::tensor_inline>;
@@ -517,9 +566,7 @@ struct MoeCoopStage1DirectB256Core {
             const ulong hm = qs_coop_s1_held_mask<CAP>(c0, hover);
             const bool hfull = (hm == TNX_FULL_MASK(CAP));
 
-            if (int(tid) < BM) {
-                rmap_s[tid] = b.qs__op_rmap[size_t(row_s0) + size_t(metal::min(int(tid), tr0 - 1))];
-            }
+#pragma clang loop unroll(full)
             for (int i = int(tid); i < KG * BN; i += NT) {
                 const int col = i / KG;
                 const int g_idx = i % KG;
@@ -527,141 +574,168 @@ struct MoeCoopStage1DirectB256Core {
                 sw0[g_idx * BN + col] = b.qs__op_ws_gu[ws_off];
                 sw1[g_idx * BN + col] = b.qs__op_ws_gu[ws_off + size_t(INTER) * size_t(KG)];
             }
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-
-            static_assert(N_PASSES == 2, "Served Coop Stage-1 B256 (BM=64, BK=128, NT=256) uses 2 scalar-unrolled gather passes");
-            const size_t xq_row_off0 = size_t(rmap_s[r0_ld]) * size_t(K) + size_t(k_ld);
-            const size_t xq_row_off1 = size_t(rmap_s[ROWS_PER_PASS + r0_ld]) * size_t(K) + size_t(k_ld);
-
-            const uint c_in_row = tid & 7u;
-            const size_t r0_b = size_t(tid >> 3);
-            const size_t ex_row_base = size_t(ex) * size_t(2 * INTER) + size_t(col_base);
-            const size_t gate_row0 = ex_row_base + r0_b;
-            const size_t gate_row1 = gate_row0 + 32u;
-            const size_t up_row0 = gate_row0 + size_t(INTER);
-            const size_t up_row1 = gate_row1 + size_t(INTER);
-
-            float acc_g[CAP];
-            float acc_u[CAP];
-
-            for (int i = int(tid); i < KG * BM; i += NT) {
-                const int b_i = i / BM;
-                const int r = i % BM;
-                sx[b_i * BM + r] = b.qs__op_xs[size_t(b_i) * xs_rows + size_t(rmap_s[r])];
+            if (int(tid) < F * BM) {
+                const int f = int(tid) / BM;
+                const int r = int(tid) % BM;
+                const int tr_f = metal::clamp(tr0 - f * BM, 0, BM);
+                if (tr_f > 0) {
+                    rmap_s[tid] = b.qs__op_rmap[size_t(row_s0 + f * BM) + size_t(metal::min(r, tr_f - 1))];
+                } else {
+                    rmap_s[tid] = b.qs__op_rmap[size_t(row_s0)];
+                }
             }
 
+            const int r0_ld = int(tid) / VEC_PER_ROW;
+            const int k_ld = (int(tid) % VEC_PER_ROW) * 16;
+
+            const uint c_in_row = tid & 7u;
+            const uint r_w = tid >> 3;
+            const size_t ex_row_base = size_t(ex) * size_t(2 * INTER) + size_t(col_base);
+            const size_t gate_row0 = ex_row_base + size_t(r_w);
+            const size_t up_row0 = gate_row0 + size_t(INTER);
+            const size_t gate_row1 = gate_row0 + 16u;
+            const size_t up_row1 = up_row0 + 16u;
+
+            float acc_g0[CAP];
+            float acc_u0[CAP];
+            float acc_g1[(F >= 2) ? CAP : 1];
+            float acc_u1[(F >= 2) ? CAP : 1];
+
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
             for (int b_i = 0; b_i < KG; ++b_i) {
-                const threadgroup float* sxb = sx + b_i * BM;
                 const threadgroup float* sw0b = sw0 + b_i * BN;
                 const threadgroup float* sw1b = sw1 + b_i * BN;
                 const ulong m64_g0 = b.qs__op_ms_gu[gate_row0 * size_t(KG) + size_t(b_i)];
-                const ulong m64_g1 = b.qs__op_ms_gu[gate_row1 * size_t(KG) + size_t(b_i)];
                 const ulong m64_u0 = b.qs__op_ms_gu[up_row0 * size_t(KG) + size_t(b_i)];
+                const ulong m64_g1 = b.qs__op_ms_gu[gate_row1 * size_t(KG) + size_t(b_i)];
                 const ulong m64_u1 = b.qs__op_ms_gu[up_row1 * size_t(KG) + size_t(b_i)];
+
+                if (b_i > 0) metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                if (int(tid) < F * BM) {
+                    sx_cur[tid] = b.qs__op_xs[size_t(b_i) * xs_rows + size_t(rmap_s[tid])];
+                }
+
 #pragma clang loop unroll(full)
                 for (int hk = 0; hk < 2; ++hk) {
                     const int k_off = b_i * FG + hk * BK;
-                    if (b_i > 0 || hk > 0) {
-                        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-                    }
-                    *reinterpret_cast<threadgroup uint4*>(xa + size_t(r0_ld) * size_t(BK) + size_t(k_ld)) =
-                        *reinterpret_cast<const device uint4*>(b.qs__op_xq + xq_row_off0 + size_t(k_off));
-                    *reinterpret_cast<threadgroup uint4*>(xa + size_t(ROWS_PER_PASS + r0_ld) * size_t(BK) + size_t(k_ld)) =
-                        *reinterpret_cast<const device uint4*>(b.qs__op_xq + xq_row_off1 + size_t(k_off));
-                    WeightHook::unpack_tile(b, wb_g, gate_row0, gate_row1, m64_g0, m64_g1, c_in_row, b_i, hk, K, BK);
-                    WeightHook::unpack_tile(b, wb_u, up_row0, up_row1, m64_u0, m64_u1, c_in_row, b_i, hk, K, BK);
-                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    if (hk > 0) metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    WeightHook::unpack_dual_bn32(
+                        b, wb_g, wb_u,
+                        gate_row0, up_row0, gate_row1, up_row1,
+                        m64_g0, m64_u0, m64_g1, m64_u1,
+                        r_w, c_in_row, b_i, hk, K, BK
+                    );
 
-                    op_m.run(sXa, sWg, c0);
-                    if (b_i == 0 && hk == 0) {
-                        if (hfull) {
-#pragma clang loop unroll(full)
-                            TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {
-                                acc_g[i] = float(c0[i]) * (sxb[r_c] * sw0b[n_c]);
-                            }
-                        } else {
-#pragma clang loop unroll(full)
-                            TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {
-                                acc_g[i] = float(c0[i]) * (sxb[r_c] * sw0b[n_c]);
-                            }
-                        }
-                    } else {
-                        if (hfull) {
-#pragma clang loop unroll(full)
-                            TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {
-                                acc_g[i] = metal::fma(float(c0[i]), sxb[r_c] * sw0b[n_c], acc_g[i]);
-                            }
-                        } else {
-#pragma clang loop unroll(full)
-                            TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {
-                                acc_g[i] = metal::fma(float(c0[i]), sxb[r_c] * sw0b[n_c], acc_g[i]);
-                            }
+#define TNX_KO_S1_M_STEP(F_IDX, ACC_G, ACC_U)                                              \
+                    {                                                                      \
+                        if constexpr ((F_IDX) > 0) {                                       \
+                            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup); \
+                        }                                                                  \
+                        const threadgroup uint* rmf = rmap_s + (F_IDX) * BM;               \
+                        for (int p_i = 0; p_i < N_PASSES; ++p_i) {                         \
+                            const int rr = p_i * ROWS_PER_PASS + r0_ld;                    \
+                            *reinterpret_cast<threadgroup uint4*>(xa + size_t(rr) * size_t(BK) + size_t(k_ld)) = \
+                                *reinterpret_cast<const device uint4*>(b.qs__op_xq + size_t(rmf[rr]) * size_t(K) + size_t(k_off + k_ld)); \
+                        }                                                                  \
+                        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);     \
+                        const threadgroup float* sxb = sx_cur + (F_IDX) * BM;              \
+                        op_m.run(sXa, sWg, c0);                                            \
+                        if (b_i == 0 && hk == 0) {                                         \
+                            if (hfull) {                                                   \
+                                TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {                     \
+                                    (ACC_G)[i] = float(c0[i]) * (sxb[r_c] * sw0b[n_c]);    \
+                                }                                                          \
+                            } else {                                                       \
+                                TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {                \
+                                    (ACC_G)[i] = float(c0[i]) * (sxb[r_c] * sw0b[n_c]);    \
+                                }                                                          \
+                            }                                                              \
+                        } else {                                                           \
+                            if (hfull) {                                                   \
+                                TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {                     \
+                                    (ACC_G)[i] = metal::fma(float(c0[i]), sxb[r_c] * sw0b[n_c], (ACC_G)[i]); \
+                                }                                                          \
+                            } else {                                                       \
+                                TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {                \
+                                    (ACC_G)[i] = metal::fma(float(c0[i]), sxb[r_c] * sw0b[n_c], (ACC_G)[i]); \
+                                }                                                          \
+                            }                                                              \
+                        }                                                                  \
+                        op_m.run(sXa, sWu, c0);                                            \
+                        if (b_i == 0 && hk == 0) {                                         \
+                            if (hfull) {                                                   \
+                                TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {                     \
+                                    (ACC_U)[i] = float(c0[i]) * (sxb[r_c] * sw1b[n_c]);    \
+                                }                                                          \
+                            } else {                                                       \
+                                TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {                \
+                                    (ACC_U)[i] = float(c0[i]) * (sxb[r_c] * sw1b[n_c]);    \
+                                }                                                          \
+                            }                                                              \
+                        } else {                                                           \
+                            if (hfull) {                                                   \
+                                TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {                     \
+                                    (ACC_U)[i] = metal::fma(float(c0[i]), sxb[r_c] * sw1b[n_c], (ACC_U)[i]); \
+                                }                                                          \
+                            } else {                                                       \
+                                TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {                \
+                                    (ACC_U)[i] = metal::fma(float(c0[i]), sxb[r_c] * sw1b[n_c], (ACC_U)[i]); \
+                                }                                                          \
+                            }                                                              \
+                        }                                                                  \
+                    }
+                    TNX_KO_S1_M_STEP(0, acc_g0, acc_u0)
+                    if constexpr (F >= 2) {
+                        if (1 < f_eff) {
+                            TNX_KO_S1_M_STEP(1, acc_g1, acc_u1)
                         }
                     }
-
-                    op_m.run(sXa, sWu, c0);
-                    if (b_i == 0 && hk == 0) {
-                        if (hfull) {
-#pragma clang loop unroll(full)
-                            TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {
-                                acc_u[i] = float(c0[i]) * (sxb[r_c] * sw1b[n_c]);
-                            }
-                        } else {
-#pragma clang loop unroll(full)
-                            TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {
-                                acc_u[i] = float(c0[i]) * (sxb[r_c] * sw1b[n_c]);
-                            }
-                        }
-                    } else {
-                        if (hfull) {
-#pragma clang loop unroll(full)
-                            TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {
-                                acc_u[i] = metal::fma(float(c0[i]), sxb[r_c] * sw1b[n_c], acc_u[i]);
-                            }
-                        } else {
-#pragma clang loop unroll(full)
-                            TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {
-                                acc_u[i] = metal::fma(float(c0[i]), sxb[r_c] * sw1b[n_c], acc_u[i]);
-                            }
-                        }
-                    }
+#undef TNX_KO_S1_M_STEP
                 }
             }
 
             device bfloat* act_sw = Store::act_sw_ptr(b);
-            if (tr0 == BM) {
-                auto dT = op_m.template get_destination_cooperative_tensor<a_tensor, b_tg_tensor, bfloat>();
-#pragma clang loop unroll(full)
-                TNX_FOR_HELD_IN_V(hm, CAP, i) {
-                    const float gv = acc_g[i];
-                    dT[i] = hover ? bfloat(TNX_NAN) : bfloat(qs_coop_s1_silu_exact(gv) * acc_u[i]);
-                }
-                metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tY(
-                    act_sw + size_t(row_s0) * size_t(INTER) + size_t(col_base),
-                    metal::dextents<int32_t, 2>(BN, BM),
-                    metal::array<int32_t, 2>({1, INTER}));
-                dT.store(tY);
-            } else {
-                if (hfull) {
-#pragma clang loop unroll(full)
-                    TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {
-                        if (r_c < tr0) {
-                            const float gv = acc_g[i];
-                            const float sv = hover ? TNX_NAN : (qs_coop_s1_silu_exact(gv) * acc_u[i]);
-                            act_sw[size_t(row_s0 + r_c) * size_t(INTER) + size_t(col_base + n_c)] = bfloat(sv);
-                        }
-                    }
-                } else {
-#pragma clang loop unroll(full)
-                    TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {
-                        if (r_c < tr0) {
-                            const float gv = acc_g[i];
-                            const float sv = hover ? TNX_NAN : (qs_coop_s1_silu_exact(gv) * acc_u[i]);
-                            act_sw[size_t(row_s0 + r_c) * size_t(INTER) + size_t(col_base + n_c)] = bfloat(sv);
-                        }
-                    }
-                }
+#define TNX_KO_S1_STORE_F(F_IDX, ACC_G, ACC_U)                                             \
+            {                                                                              \
+                const int row_sf = row_s0 + (F_IDX) * BM;                                  \
+                const int tr_f = metal::clamp(tr0 - (F_IDX) * BM, 0, BM);                  \
+                if (tr_f == BM) {                                                          \
+                    auto dT = op_m.template get_destination_cooperative_tensor<a_tensor, b_tg_tensor, bfloat>(); \
+                    TNX_FOR_HELD_IN_V(hm, CAP, i) {                                        \
+                        const float gv = (ACC_G)[i];                                       \
+                        dT[i] = hover ? bfloat(TNX_NAN) : bfloat(qs_coop_s1_silu_exact(gv) * (ACC_U)[i]); \
+                    }                                                                      \
+                    metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tY( \
+                        act_sw + size_t(row_sf) * size_t(INTER) + size_t(col_base),        \
+                        metal::dextents<int32_t, 2>(BN, BM),                               \
+                        metal::array<int32_t, 2>({1, INTER}));                             \
+                    dT.store(tY);                                                          \
+                } else if (tr_f > 0) {                                                     \
+                    if (hfull) {                                                           \
+                        TNX_FOR_ALL_IN(CAP, c0, i, r_c, n_c) {                             \
+                            if (r_c < tr_f) {                                              \
+                                const float gv = (ACC_G)[i];                               \
+                                const float sv = hover ? TNX_NAN : (qs_coop_s1_silu_exact(gv) * (ACC_U)[i]); \
+                                act_sw[size_t(row_sf + r_c) * size_t(INTER) + size_t(col_base + n_c)] = bfloat(sv); \
+                            }                                                              \
+                        }                                                                  \
+                    } else {                                                               \
+                        TNX_FOR_HELD_IN(hm, CAP, c0, i, r_c, n_c) {                        \
+                            if (r_c < tr_f) {                                              \
+                                const float gv = (ACC_G)[i];                               \
+                                const float sv = hover ? TNX_NAN : (qs_coop_s1_silu_exact(gv) * (ACC_U)[i]); \
+                                act_sw[size_t(row_sf + r_c) * size_t(INTER) + size_t(col_base + n_c)] = bfloat(sv); \
+                            }                                                              \
+                        }                                                                  \
+                    }                                                                      \
+                }                                                                          \
             }
+            TNX_KO_S1_STORE_F(0, acc_g0, acc_u0)
+            if constexpr (F >= 2) {
+                TNX_KO_S1_STORE_F(1, acc_g1, acc_u1)
+            }
+#undef TNX_KO_S1_STORE_F
         }
 #else
         (void)b;

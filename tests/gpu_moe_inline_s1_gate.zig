@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Production Bit-Identical Inline 4-bit HINT4L-G16 Coop Stage-1 (`f1`, `M in 512..4096`)
+//! Production Bit-Identical Inline 4-bit HINT4L-G16 Coop Stage-1 (K-outer `ko32_f2` / `ko64_f1`)
 //! GPU Parity, Compiled GPU Mutant Suite, and M5 Ultra Paired A/B/B/A Timing Gate.
 //!
-//! Covers `nax_int8_moe_coop_stage1_direct_b256_hint4l_bf16` (Path 3: inline 4-bit Stage-1 `f1`
-//! paired with existing Stage-2 DET5 — 0-ULP bit-identical to `unpack(w13) + CoopStage1DirectB256`).
+//! Covers `nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16` (`M <= 2048`) and
+//! `nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16` (`2049..5120`) paired with existing
+//! Stage-2 DET5 — 0-ULP bit-identical to `unpack(w13) + CoopStage1DirectB256`.
 //!
 //! Primary baseline ("today") unpack: served v1 `hint4l_moe_unpack_i8_v4_3` compiled verbatim from
 //! embedded `src/hint4l/moe.metal` + `src/hint4l/lut.metal` with served defines (`UNPACK_V4=3`,
@@ -654,8 +655,8 @@ fn verifyGpuMutants(alloc: std.mem.Allocator, ctx: *qs.Context, w13_math: qs.Mat
             .patch = .{
                 .name = "stage1_hint4l_m4_mask_bug",
                 .site_class = .quantization,
-                .needle = "const uint m4_0 = uint((m64_0 >> sh) & 0xFul);",
-                .replacement = "const uint m4_0 = uint((m64_0 >> sh) & 0x7ul);",
+                .needle = "const uint m4_g0 = uint((m64_g0 >> sh) & 0xFul);",
+                .replacement = "const uint m4_g0 = uint((m64_g0 >> sh) & 0x7ul);",
             },
             .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1000 }},
             .min_total_kills = 1000,
@@ -676,9 +677,9 @@ fn verifyGpuMutants(alloc: std.mem.Allocator, ctx: *qs.Context, w13_math: qs.Mat
         alloc,
         ctx,
         "Stage1Hint4lWeightHook",
-        coop.COOP_STAGE1_HINT4L_BUNDLE.fn_name_z,
-        coop.COOP_STAGE1_HINT4L_BUNDLE.msl_source.?,
-        coop.COOP_STAGE1_HINT4L_BUNDLE.math_mode,
+        coop.COOP_STAGE1_HINT4L_KO32_BUNDLE.fn_name_z,
+        coop.COOP_STAGE1_HINT4L_KO32_BUNDLE.msl_source.?,
+        coop.COOP_STAGE1_HINT4L_KO32_BUNDLE.math_mode,
         &outs,
         &cases,
         .{ .spec = .{
@@ -789,7 +790,8 @@ fn runTimingCase(
     defer v1_unp_w2.deinit(alloc);
 
     const pso_s1_i8 = try ctx.pipelines.getOrCompileBundle(ctx.dev, coop.COOP_STAGE1_BUNDLE);
-    const pso_s1_h4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, coop.COOP_STAGE1_HINT4L_BUNDLE);
+    const s1_h4_bundle = coop.stage1Hint4lBundle(coop.selectStage1Hint4lVariant(@intCast(m_rows)));
+    const pso_s1_h4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, s1_h4_bundle);
     const pso_s2_i8 = try ctx.pipelines.getOrCompileBundle(ctx.dev, coop.COOP_STAGE2_BM64_BUNDLE);
 
     // Pre-verify 0-ULP parity: (a) qsrv unpack == served v4_3 unpack, (b) inline S1 f1 == v4_3 + CoopS1_i8.
@@ -938,10 +940,10 @@ fn runTimingCase(
             if (!first_v2) {
                 fresh_a[ci] = try compileFreshRetryPipeline(alloc, ctx.dev, &ctx.pipelines, coop.COOP_STAGE1_BUNDLE.msl_source.?, coop.COOP_STAGE1_BUNDLE.fn_name_z, coop.COOP_STAGE1_BUNDLE.math_mode, row_name, "v4_3", ci, order_idx);
                 order_idx += 1;
-                fresh_b[ci] = try compileFreshRetryPipeline(alloc, ctx.dev, &ctx.pipelines, coop.COOP_STAGE1_HINT4L_BUNDLE.msl_source.?, coop.COOP_STAGE1_HINT4L_BUNDLE.fn_name_z, coop.COOP_STAGE1_HINT4L_BUNDLE.math_mode, row_name, arm_tag, ci, order_idx);
+                fresh_b[ci] = try compileFreshRetryPipeline(alloc, ctx.dev, &ctx.pipelines, s1_h4_bundle.msl_source.?, s1_h4_bundle.fn_name_z, s1_h4_bundle.math_mode, row_name, arm_tag, ci, order_idx);
                 order_idx += 1;
             } else {
-                fresh_b[ci] = try compileFreshRetryPipeline(alloc, ctx.dev, &ctx.pipelines, coop.COOP_STAGE1_HINT4L_BUNDLE.msl_source.?, coop.COOP_STAGE1_HINT4L_BUNDLE.fn_name_z, coop.COOP_STAGE1_HINT4L_BUNDLE.math_mode, row_name, arm_tag, ci, order_idx);
+                fresh_b[ci] = try compileFreshRetryPipeline(alloc, ctx.dev, &ctx.pipelines, s1_h4_bundle.msl_source.?, s1_h4_bundle.fn_name_z, s1_h4_bundle.math_mode, row_name, arm_tag, ci, order_idx);
                 order_idx += 1;
                 fresh_a[ci] = try compileFreshRetryPipeline(alloc, ctx.dev, &ctx.pipelines, coop.COOP_STAGE1_BUNDLE.msl_source.?, coop.COOP_STAGE1_BUNDLE.fn_name_z, coop.COOP_STAGE1_BUNDLE.math_mode, row_name, "v4_3", ci, order_idx);
                 order_idx += 1;
