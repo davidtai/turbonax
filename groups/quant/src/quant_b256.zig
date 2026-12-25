@@ -21,7 +21,10 @@ const op_contract = qs.op_contract;
 
 pub const SIMD_WIDTH: u32 = 32;
 pub const FWHT_BLOCK: u32 = graphs.FWHT_BLOCK; // 256
-pub const FAST_M_THRESHOLD: u32 = 512;
+/// Minimum `M` for `.auto` to pick `QuantB256FastCore` (`RPT=8` -> `>= 256` TGs).
+pub const FAST_M_THRESHOLD: u32 = graphs.QUANT_FAST_MIN_M; // 2048
+/// Minimum `M` for `.auto` to pick `QuantMoeRot256Fast2Core` (`64` rows/TG x `2` blocks -> `>= 256` TGs).
+pub const MOE_FAST2_M_THRESHOLD: u32 = graphs.MOE_ROT_QUANT_MIN_M; // 8192
 
 /// Single-owner domain bounds struct shared by `validate*` and `tests/gpu_quant_gate.zig`.
 pub const QuantDomain = struct {
@@ -144,7 +147,7 @@ pub fn resolveVariant(variant: QuantB256Variant, m_rows: u32, k_dim: u32) QuantB
             .fast
         else if (k_dim == 2048 or k_dim == 1024)
             .r1
-        else if (k_dim == 512 and m_rows >= graphs.MOE_ROT_QUANT_TG_ROWS)
+        else if (k_dim == 512 and m_rows >= MOE_FAST2_M_THRESHOLD)
             .moe_fast2
         else
             .generic,
@@ -568,13 +571,16 @@ test "quant/quant_b256: single-owner domains (min/max/one-past, served K, generi
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &bad_q_align, .{ .variant = .r1 }));
 
-    // Auto routing
-    try std.testing.expectEqual(QuantB256Variant.r1, resolveVariant(.auto, 511, 2048));
-    try std.testing.expectEqual(QuantB256Variant.fast, resolveVariant(.auto, 512, 2048));
+    // Auto routing (requires >= 256 TGs before selecting multi-row pipelined cores)
+    try std.testing.expectEqual(QuantB256Variant.r1, resolveVariant(.auto, 512, 2048));
+    try std.testing.expectEqual(QuantB256Variant.r1, resolveVariant(.auto, 2047, 2048));
+    try std.testing.expectEqual(QuantB256Variant.fast, resolveVariant(.auto, 2048, 2048));
     try std.testing.expectEqual(QuantB256Variant.r1, resolveVariant(.auto, 1024, 1024));
     try std.testing.expectEqual(QuantB256Variant.generic, resolveVariant(.auto, 8, 512));
-    try std.testing.expectEqual(QuantB256Variant.moe_fast2, resolveVariant(.auto, 64, 512));
+    try std.testing.expectEqual(QuantB256Variant.generic, resolveVariant(.auto, 64, 512));
+    try std.testing.expectEqual(QuantB256Variant.generic, resolveVariant(.auto, 8191, 512));
+    try std.testing.expectEqual(QuantB256Variant.moe_fast2, resolveVariant(.auto, 8192, 512));
     try std.testing.expectEqual(QuantB256Variant.generic, resolveVariant(.auto, 16, 256));
     try std.testing.expectEqual(QuantB256Variant.generic, resolveVariant(.auto, 16, 4096));
-    try std.testing.expectEqual(QuantB256Variant.generic, resolveVariantWithFloor(.auto, 512, 2048, 1e-12));
+    try std.testing.expectEqual(QuantB256Variant.generic, resolveVariantWithFloor(.auto, 2048, 2048, 1e-12));
 }

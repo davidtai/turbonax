@@ -1453,9 +1453,11 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "turbonax_quant", .module = quant_mod },
                     .{ .name = "turbonax_gdn", .module = gdn_mod },
                     .{ .name = "turbonax_hc", .module = hc_mod },
+                    .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
                     .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
                     .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
                     .{ .name = "turbonax_staging", .module = staging_dep.module("turbonax_qwen4") },
+                    .{ .name = "turbonax_staging_nax_int8", .module = staging_dep.module("turbonax_nax_int8") },
                 },
             });
             const staging_ports_parity_test = b.addTest(.{

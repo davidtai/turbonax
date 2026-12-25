@@ -68,7 +68,7 @@ Slot contracts are in `makeMapSlots` in `groups/quant/src/graphs.zig`: row-segme
 - `N_BLOCKS = K / 256`; `QUANT_NSG = 8`, `QUANT_FAST_RPT = 8`, `MOE_ROT_QUANT_RPS = 8`, `MOE_ROT_QUANT_TG_ROWS = 64` are constants in `groups/quant/src/graphs.zig` checked at comptime against the cores.
 - Template arguments: compile-time `K` from the FWHT hook (`512`, `1024` or `2048`); `FLOOR_S = 1e-20f` is fixed in each core.
 - Chips: Metal 4.0 (`__METAL_VERSION__ >= 400`), `METAL_ONLY_BACKEND`; dispatcher requires SIMD width 32 and threadgroup limit at least the core's threadgroup size.
-- Zig dispatch: `encodeQuantB256` and `encodeQuantSmallMB256` in `groups/quant/src/quant_b256.zig`, through `QUANT_B256_CONTRACT` and `QUANT_SMALLM_B256_CONTRACT`. `encodeQuantB256` resolves `variant`: `.auto` picks `.fast` when `K == 2048` and `M >= 512` (`FAST_M_THRESHOLD`), else `.r1`; `.moe_fast2` selects the 64-row core; `.r1` handles `K` 2048 and 1024.
+- Zig dispatch: `encodeQuantB256` and `encodeQuantSmallMB256` in `groups/quant/src/quant_b256.zig`, through `QUANT_B256_CONTRACT` and `QUANT_SMALLM_B256_CONTRACT`. `encodeQuantB256` resolves `variant`: `.auto` picks `.fast` when `K == 2048` and `M >= 2048` (`FAST_M_THRESHOLD`, `>= 256` TGs), `.r1` for other `K in {1024, 2048}`, `.moe_fast2` when `K == 512` and `M >= 8192` (`MOE_FAST2_M_THRESHOLD`, `>= 256` TGs), and `.generic` otherwise (including any custom `floor_s != 1e-20`). Explicit `.r1`/`.fast`/`.moe_fast2`/`.generic` callers bypass `.auto`.
 
 ## Exactness
 

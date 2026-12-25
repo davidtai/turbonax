@@ -167,11 +167,12 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_router_topk_gate_prefill_i8_k2048_e256_k8_bf16", 1 },
     .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4", 1 },
     .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1", 1 },
-    // DET5 overflow hash-table builder (`L154`): MSL `metal::atomic_compare_exchange_weak_explicit`
-    // takes `thread uint* expected` by pointer, emitting 1 scalar 4-byte `alloca i32` (exact match
-    // with v1 `FUSED_MOE_MODE == 46`; promoted to a register by AGX). Both DET5 finalize shaders
-    // (`L158`, `L316`) enforce 0 allocas.
+    // DET5 overflow hash-table builder (`L154` & generic runtime-K `hash_build`): MSL
+    // `metal::atomic_compare_exchange_weak_explicit` takes `thread uint* expected` by pointer,
+    // emitting 1 scalar 4-byte `alloca i32` (exact match with v1 `FUSED_MOE_MODE == 46`; promoted
+    // to a register by AGX). All DET5 finalize shaders (`L158`, `L316`, generic) enforce 0 allocas.
     .{ "nax_int8_moe_det5_build_table", 1 },
+    .{ "nax_int8_moe_det5_hash_build", 1 },
     // Prefill Coop B256 Stage-1 (`acc_g[16]`, `acc_u[16]`; `xq_row_off[2]` scalar-unrolled to 0 allocas)
     // and Stage-2 DET5 (`acc[16]` BM=32 / `acc[32]` BM=64), verbatim-v1-matched MPP accumulators.
     .{ "nax_int8_moe_coop_stage1_direct_b256_bf16", 2 },
@@ -261,6 +262,7 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk4", " = alloca [8 x float]," },
     .{ "nax_int8_moe_router_splitn_gemm_i8_k2048_e256_sk1", " = alloca [8 x float]," },
     .{ "nax_int8_moe_det5_build_table", " = alloca i32," },
+    .{ "nax_int8_moe_det5_hash_build", " = alloca i32," },
     .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_bf16", " = alloca [16 x float]," },
