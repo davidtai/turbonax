@@ -935,6 +935,27 @@ pub fn build(b: *std.Build) void {
     run_pr14_gpu.has_side_effects = true;
     gpu_pr14_gate_step.dependOn(&run_pr14_gpu.step);
 
+    // Issue #38 speculative-verify vs sequential M=1 0-ULP GPU parity gate
+    const issue38_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_issue38_draft_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const issue38_parity_test = b.addTest(.{
+        .name = "turbonax-issue38-draft-parity",
+        .root_module = issue38_gate_mod,
+        .filters = &.{"gpu-issue38-parity:"},
+    });
+    const gpu_issue38_parity_step = b.step("gpu-issue38-parity", "Run Issue #38 speculative-verify vs sequential M=1 0-ULP GPU parity gate");
+    const run_issue38_parity = b.addRunArtifact(issue38_parity_test);
+    run_issue38_parity.has_side_effects = true;
+    gpu_issue38_parity_step.dependOn(&run_issue38_parity.step);
+
     // PR #15 DFlash2 + M=4..8 MoE + GDN linear/tree verify + Q2 LM-head GPU gate
     const v1_dflash2_wf = b.addWriteFiles();
     const v1_dflash2_lazy: std.Build.LazyPath = if (v1_dflash2_path_opt) |p|

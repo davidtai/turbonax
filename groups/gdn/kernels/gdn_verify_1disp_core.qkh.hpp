@@ -166,52 +166,49 @@ struct GdnVerify1DispCore {
         device bfloat* conv_in_b = reinterpret_cast<device bfloat*>(b.qs__op_conv_in) +
             size_t(b_idx) * size_t(3 + TL) * size_t(C_DIM);
 
-        // Stage 0: Fused A/B dot product from (x_in, w_ab) across TL * 8 SGs (matches EPI_MODE 11 FUSE_AB=1).
-        if (sgid < uint(TL * N_K_SG)) {
-            const uint sg_t = sgid / uint(N_K_SG);
-            const uint k_sg = sgid % uint(N_K_SG);
-            float acc_a0 = 0.0f;
-            float acc_b0 = 0.0f;
-            float acc_a1 = 0.0f;
-            float acc_b1 = 0.0f;
+        // Stage 0: Fused A/B dot product from (x_in, w_ab) matching M=1 GdnRotAndAbCore
+        // (16 contiguous K_CHUNK=k_dim/16 sequential fma chunks, summed in exact g=0..15 order)
+        // for 0-ULP verify-vs-decode parity across all TL=2..8 (linear and tree).
+        (void)N_K_SG;
+        if (sgid < uint(TL)) {
+            const uint sg_t = sgid;
+            const uint slot_k = lane & 15u;
+            const uint is_b = lane >> 4;
+            const uint k_chunk = k_dim >> 4;
+            const uint k_start = slot_k * k_chunk;
+            const uint k_end = k_start + k_chunk;
             const device bfloat* xr = x_in_b + size_t(sg_t) * size_t(k_dim);
             const size_t w_str = size_t(2 * HV);
-            for (uint k = (k_sg * 32u + lane) * 8u; k < k_dim; k += uint(N_K_SG) * 256u) {
-                const uint4 xu = *reinterpret_cast<const device uint4*>(xr + k);
-                const vec<bfloat, 4> x0 = as_type<vec<bfloat, 4>>(xu.xy);
-                const vec<bfloat, 4> x1 = as_type<vec<bfloat, 4>>(xu.zw);
+            const size_t col_off = size_t(hv0) + (is_b != 0u ? size_t(HV) : 0ul);
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            for (uint k = k_start; k < k_end; k += 4u) {
+                const vec<bfloat, 4> x4 = *reinterpret_cast<const device vec<bfloat, 4>*>(xr + k);
 #pragma clang loop unroll(full)
                 for (int r = 0; r < 4; ++r) {
-                    const float xv0 = float(x0[r]);
-                    const size_t wr0 = size_t(k + uint(r)) * w_str;
-                    const vec<bfloat, 2> wa = *reinterpret_cast<const device vec<bfloat, 2>*>(w_ab + wr0 + size_t(hv0));
-                    const vec<bfloat, 2> wb = *reinterpret_cast<const device vec<bfloat, 2>*>(w_ab + wr0 + size_t(HV) + size_t(hv0));
-                    acc_a0 = fma(xv0, float(wa[0]), acc_a0);
-                    acc_a1 = fma(xv0, float(wa[1]), acc_a1);
-                    acc_b0 = fma(xv0, float(wb[0]), acc_b0);
-                    acc_b1 = fma(xv0, float(wb[1]), acc_b1);
-                }
-#pragma clang loop unroll(full)
-                for (int r = 0; r < 4; ++r) {
-                    const float xv1 = float(x1[r]);
-                    const size_t wr1 = size_t(k + 4u + uint(r)) * w_str;
-                    const vec<bfloat, 2> wa = *reinterpret_cast<const device vec<bfloat, 2>*>(w_ab + wr1 + size_t(hv0));
-                    const vec<bfloat, 2> wb = *reinterpret_cast<const device vec<bfloat, 2>*>(w_ab + wr1 + size_t(HV) + size_t(hv0));
-                    acc_a0 = fma(xv1, float(wa[0]), acc_a0);
-                    acc_a1 = fma(xv1, float(wa[1]), acc_a1);
-                    acc_b0 = fma(xv1, float(wb[0]), acc_b0);
-                    acc_b1 = fma(xv1, float(wb[1]), acc_b1);
+                    const float xv = float(x4[r]);
+                    const vec<bfloat, 2> w2 = *reinterpret_cast<const device vec<bfloat, 2>*>(
+                        w_ab + size_t(k + uint(r)) * w_str + col_off);
+                    acc0 = fma(xv, float(w2[0]), acc0);
+                    acc1 = fma(xv, float(w2[1]), acc1);
                 }
             }
-            const float sa0 = simd_sum(acc_a0);
-            const float sb0 = simd_sum(acc_b0);
-            const float sa1 = simd_sum(acc_a1);
-            const float sb1 = simd_sum(acc_b1);
+            float tot_a0 = 0.0f;
+            float tot_a1 = 0.0f;
+            float tot_b0 = 0.0f;
+            float tot_b1 = 0.0f;
+#pragma clang loop unroll(full)
+            for (ushort g = 0u; g < 16u; ++g) {
+                tot_a0 += simd_shuffle(acc0, g);
+                tot_a1 += simd_shuffle(acc1, g);
+                tot_b0 += simd_shuffle(acc0, ushort(16u + g));
+                tot_b1 += simd_shuffle(acc1, ushort(16u + g));
+            }
             if (lane == 0u) {
-                smem.red_ab[sgid][0] = sa0;
-                smem.red_ab[sgid][1] = sb0;
-                smem.red_ab[sgid][2] = sa1;
-                smem.red_ab[sgid][3] = sb1;
+                smem.red_ab[sg_t][0] = tot_a0;
+                smem.red_ab[sg_t][1] = tot_b0;
+                smem.red_ab[sg_t][2] = tot_a1;
+                smem.red_ab[sg_t][3] = tot_b1;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -316,13 +313,8 @@ struct GdnVerify1DispCore {
             const int t_ab = int(sgid >> 1);
             const uint h_loc = sgid & 1u;
             const uint h_ab = hv0 + h_loc;
-            float tot_a = 0.0f;
-            float tot_b = 0.0f;
-#pragma clang loop unroll(full)
-            for (int ks = 0; ks < N_K_SG; ++ks) {
-                tot_a += smem.red_ab[t_ab * N_K_SG + ks][h_loc * 2u];
-                tot_b += smem.red_ab[t_ab * N_K_SG + ks][h_loc * 2u + 1u];
-            }
+            const float tot_a = smem.red_ab[t_ab][h_loc * 2u];
+            const float tot_b = smem.red_ab[t_ab][h_loc * 2u + 1u];
             const bfloat av = bfloat(tot_a);
             const bfloat bv = bfloat(tot_b);
             const float ea = precise::exp(float(a_log[h_ab]));
