@@ -39,6 +39,18 @@ pub const PREFILL_DOWN_SMEM_BYTES: u32 = 9984;
 pub const UP_MIX_BN128_SMEM_BYTES: u32 = 3712;
 pub const UP_MIX_BN32_SMEM_BYTES: u32 = 1408;
 
+// Single-owner affine Q8-G64 decode HC geometry constants (2-launch fused decode, 1 <= M <= 16).
+pub const AFFINE_Q8G64_GROUP_SIZE: u32 = 64;
+pub const AFFINE_Q8G64_PACK_FACTOR: u32 = 4;
+pub const AFFINE_Q8G64_PARTS_COLS: u32 = SUPPORTED_N_DOWN + SUPPORTED_HC; // 260
+pub const AFFINE_Q8G64_MAX_M: u32 = 16;
+pub const AFFINE_Q8G64_L1_TG_THREADS: u32 = 256;
+pub const AFFINE_Q8G64_L2_TG_THREADS: u32 = 320;
+pub const AFFINE_Q8G64_L1_SMEM_BYTES: u32 = SUPPORTED_HIDDEN * 2 + 8 * 4; // 4128
+pub const AFFINE_Q8G64_L2_NO32_SMEM_BYTES: u32 = SUPPORTED_N_DOWN * 2 + 32 * 33 * 4; // 4736
+pub const AFFINE_Q8G64_L2_NO64_SMEM_BYTES: u32 = SUPPORTED_N_DOWN * 2 + 64 * 33 * 4; // 8960
+pub const AFFINE_Q8G64_L2_NO128_SMEM_BYTES: u32 = SUPPORTED_N_DOWN * 2 + 128 * 33 * 4; // 17408
+
 // Single-owner PLE Layer-2 geometry constants (L103, L110, L296, L311, L753).
 pub const PLE_K_SIZE: u32 = 4;
 pub const PLE_DILATION: u32 = 3;
@@ -114,6 +126,7 @@ const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_F16: c.ValueType = .{ .dtype = .float16 };
 const VT_I8: c.ValueType = .{ .dtype = .int8 };
+const VT_U32: c.ValueType = .{ .dtype = .uint32 };
 
 const METAL_ONLY_BACKEND: c.BackendImpls = .{
     .metal = .{ .entry_symbol = "qs_fusion_metal", .source_file = "fusion_metal.qk.hpp" },
@@ -164,6 +177,10 @@ fn woBuf(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
 
 fn scalarU32(comptime name: []const u8) c.OperandDecl {
     return .{ .name = name, .spec = .scalar_u32, .required = true };
+}
+
+fn scalarF32(comptime name: []const u8) c.OperandDecl {
+    return .{ .name = name, .spec = .scalar_f32, .required = true };
 }
 
 fn refStub(comptime tag: []const u8) tree.CpuRefFn {
@@ -1165,6 +1182,300 @@ pub const graph_ple_gate_norm_conv_add_v2_write_bf16 = makePleV2Graph(
     true,
 );
 
+// =============================================================================
+// 7. Affine Q8-G64 2-Launch Decode HC Cores (12 L1 + 6 L2 = 18 graphs, 1 <= M <= 16)
+// =============================================================================
+
+pub const HcAffineQ8G64L1Params = extern struct {
+    eps: f32,
+    norm_add: f32,
+};
+
+pub const HcAffineQ8G64L2Params = extern struct {
+    inv_hc: f32,
+};
+
+const SMEM_AFFINE_Q8G64_L1 = [_]c.SmemArrayDecl{
+    .{ .name = "xs", .elem_type = .bf16, .count = SUPPORTED_HIDDEN },
+    .{ .name = "npart", .elem_type = .f32, .count = 8 },
+};
+
+const SMEM_AFFINE_Q8G64_L2_NO32 = [_]c.SmemArrayDecl{
+    .{ .name = "acts", .elem_type = .bf16, .count = SUPPORTED_N_DOWN },
+    .{ .name = "q", .elem_type = .f32, .count = 32 * 33 },
+};
+
+const SMEM_AFFINE_Q8G64_L2_NO64 = [_]c.SmemArrayDecl{
+    .{ .name = "acts", .elem_type = .bf16, .count = SUPPORTED_N_DOWN },
+    .{ .name = "q", .elem_type = .f32, .count = 64 * 33 },
+};
+
+const SMEM_AFFINE_Q8G64_L2_NO128 = [_]c.SmemArrayDecl{
+    .{ .name = "acts", .elem_type = .bf16, .count = SUPPORTED_N_DOWN },
+    .{ .name = "q", .elem_type = .f32, .count = 128 * 33 },
+};
+
+fn makeHcAffineQ8G64L1Graph(
+    comptime with_write: bool,
+    comptime with_inj: bool,
+    comptime rps: u32,
+) tree.Graph {
+    const id_wr = if (with_write) "_write" else "";
+    const id_inj = if (with_inj) "_inj" else "_noinj";
+    const id = std.fmt.comptimePrint("hc_affine_q8g64_l1{s}{s}_rps{d}", .{ id_wr, id_inj, rps });
+    const sym_wr = if (with_write) "Write" else "NoWrite";
+    const sym_inj = if (with_inj) "WithInj" else "NoInj";
+    const loader_sym = std.fmt.comptimePrint("HcAffineQ8L1{s}{s}Rps{d}Loader", .{ sym_wr, sym_inj, rps });
+    const store_sym = std.fmt.comptimePrint("HcAffineQ8L1{s}Store", .{sym_wr});
+
+    const ops_base = [_]c.OperandDecl{
+        roBuf("h_in", VT_BF16),
+        roBuf("norm_w", VT_BF16),
+        roBuf("down_w", VT_U32),
+        roBuf("down_s", VT_BF16),
+        roBuf("down_b", VT_BF16),
+    };
+    const ops_inj = [_]c.OperandDecl{
+        roBuf("inject_w", VT_U32),
+        roBuf("inject_s", VT_BF16),
+        roBuf("inject_b", VT_BF16),
+    };
+    const ops_wr = [_]c.OperandDecl{
+        roBuf("prev_out", VT_BF16),
+        roBuf("prev_inj", VT_BF16),
+    };
+    const in_ops: []const c.OperandDecl = if (with_write and with_inj)
+        &(ops_base ++ ops_inj ++ ops_wr)
+    else if (with_write)
+        &(ops_base ++ ops_wr)
+    else if (with_inj)
+        &(ops_base ++ ops_inj)
+    else
+        &ops_base;
+
+    const out_nw = [_]c.OperandDecl{
+        woBuf("xn", VT_BF16),
+        woBuf("parts", VT_F32),
+    };
+    const out_wr = [_]c.OperandDecl{
+        woBuf("h_next", VT_BF16),
+        woBuf("xn", VT_BF16),
+        woBuf("parts", VT_F32),
+    };
+
+    const loader_node = comptime tree.KernelNode.init(
+        id ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_L1,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = in_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_K,
+            .cpp_symbol = loader_sym,
+            .cpp_header = "hc/hc_affine_q8g64_l1_core.qkh.hpp",
+        },
+        refStub(id ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+
+    const store_node = comptime tree.KernelNode.init(
+        id ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_L1,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = if (with_write) &out_wr else &out_nw,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_K,
+            .cpp_symbol = store_sym,
+            .cpp_header = "hc/hc_affine_q8g64_l1_core.qkh.hpp",
+        },
+        refStub(id ++ "_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+
+    return .{
+        .single = .{
+            .map = tree.MapCore.initTypedSmem(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_L1,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{ scalarF32("eps"), scalarF32("norm_add") },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_K,
+                    .cpp_symbol = "HcAffineQ8G64L1Core",
+                    .cpp_header = "hc/hc_affine_q8g64_l1_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                &SMEM_AFFINE_Q8G64_L1,
+                .minimal_tidx,
+                refStub("hc_affine_q8g64_l1_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&TILES_L1, VT_BF16, VT_BF16),
+            ),
+        },
+    };
+}
+
+fn makeHcAffineQ8G64L2Graph(
+    comptime with_inj: bool,
+    comptime no: u32,
+) tree.Graph {
+    const tiles = [_]c.TileShape{.{ .m = 1, .n = no, .k = SUPPORTED_N_DOWN }};
+    const id_inj = if (with_inj) "_inj" else "_noinj";
+    const id = std.fmt.comptimePrint("hc_affine_q8g64_l2{s}_no{d}", .{ id_inj, no });
+    const sym_inj = if (with_inj) "WithInj" else "NoInj";
+    const loader_sym = std.fmt.comptimePrint("HcAffineQ8L2{s}No{d}Loader", .{ sym_inj, no });
+    const store_sym = std.fmt.comptimePrint("HcAffineQ8L2{s}Store", .{sym_inj});
+    const smem_decls: []const c.SmemArrayDecl = switch (no) {
+        32 => &SMEM_AFFINE_Q8G64_L2_NO32,
+        64 => &SMEM_AFFINE_Q8G64_L2_NO64,
+        128 => &SMEM_AFFINE_Q8G64_L2_NO128,
+        else => @compileError("unsupported NO for HcAffineQ8G64L2Core"),
+    };
+
+    const in_ops = [_]c.OperandDecl{
+        roBuf("xn", VT_BF16),
+        roBuf("parts", VT_F32),
+        roBuf("up_w", VT_U32),
+        roBuf("up_s", VT_BF16),
+        roBuf("up_b", VT_BF16),
+    };
+    const out_noinj = [_]c.OperandDecl{woBuf("mixed", VT_BF16)};
+    const out_inj = out_noinj ++ [_]c.OperandDecl{woBuf("inj", VT_BF16)};
+
+    const loader_node = comptime tree.KernelNode.init(
+        id ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &tiles,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &in_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_N_DOWN,
+            .cpp_symbol = loader_sym,
+            .cpp_header = "hc/hc_affine_q8g64_l2_core.qkh.hpp",
+        },
+        refStub(id ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+
+    const store_node = comptime tree.KernelNode.init(
+        id ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &tiles,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = if (with_inj) &out_inj else &out_noinj,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_N_DOWN,
+            .cpp_symbol = store_sym,
+            .cpp_header = "hc/hc_affine_q8g64_l2_core.qkh.hpp",
+        },
+        refStub(id ++ "_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+
+    return .{
+        .single = .{
+            .map = tree.MapCore.initTypedSmem(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &tiles,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{scalarF32("inv_hc")},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_N_DOWN,
+                    .cpp_symbol = "HcAffineQ8G64L2Core",
+                    .cpp_header = "hc/hc_affine_q8g64_l2_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                smem_decls,
+                .minimal_tidx,
+                refStub("hc_affine_q8g64_l2_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&tiles, VT_F32, VT_BF16),
+            ),
+        },
+    };
+}
+
+pub const graph_hc_affine_q8g64_l1_noinj_rps1 = makeHcAffineQ8G64L1Graph(false, false, 1);
+pub const graph_hc_affine_q8g64_l1_noinj_rps2 = makeHcAffineQ8G64L1Graph(false, false, 2);
+pub const graph_hc_affine_q8g64_l1_noinj_rps4 = makeHcAffineQ8G64L1Graph(false, false, 4);
+pub const graph_hc_affine_q8g64_l1_inj_rps1 = makeHcAffineQ8G64L1Graph(false, true, 1);
+pub const graph_hc_affine_q8g64_l1_inj_rps2 = makeHcAffineQ8G64L1Graph(false, true, 2);
+pub const graph_hc_affine_q8g64_l1_inj_rps4 = makeHcAffineQ8G64L1Graph(false, true, 4);
+pub const graph_hc_affine_q8g64_l1_write_noinj_rps1 = makeHcAffineQ8G64L1Graph(true, false, 1);
+pub const graph_hc_affine_q8g64_l1_write_noinj_rps2 = makeHcAffineQ8G64L1Graph(true, false, 2);
+pub const graph_hc_affine_q8g64_l1_write_noinj_rps4 = makeHcAffineQ8G64L1Graph(true, false, 4);
+pub const graph_hc_affine_q8g64_l1_write_inj_rps1 = makeHcAffineQ8G64L1Graph(true, true, 1);
+pub const graph_hc_affine_q8g64_l1_write_inj_rps2 = makeHcAffineQ8G64L1Graph(true, true, 2);
+pub const graph_hc_affine_q8g64_l1_write_inj_rps4 = makeHcAffineQ8G64L1Graph(true, true, 4);
+
+pub const graph_hc_affine_q8g64_l2_noinj_no32 = makeHcAffineQ8G64L2Graph(false, 32);
+pub const graph_hc_affine_q8g64_l2_noinj_no64 = makeHcAffineQ8G64L2Graph(false, 64);
+pub const graph_hc_affine_q8g64_l2_noinj_no128 = makeHcAffineQ8G64L2Graph(false, 128);
+pub const graph_hc_affine_q8g64_l2_inj_no32 = makeHcAffineQ8G64L2Graph(true, 32);
+pub const graph_hc_affine_q8g64_l2_inj_no64 = makeHcAffineQ8G64L2Graph(true, 64);
+pub const graph_hc_affine_q8g64_l2_inj_no128 = makeHcAffineQ8G64L2Graph(true, 128);
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_l1_fast_noinj_row0 },
     .{ .graph = graph_hc_l1_fast_noinj_row1 },
@@ -1202,26 +1513,62 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_ple_dilated_conv_add_noprev_bf16 },
     .{ .graph = graph_ple_gate_norm_conv_add_v2_bf16 },
     .{ .graph = graph_ple_gate_norm_conv_add_v2_write_bf16 },
+    .{ .graph = graph_hc_affine_q8g64_l1_noinj_rps1 },
+    .{ .graph = graph_hc_affine_q8g64_l1_noinj_rps2 },
+    .{ .graph = graph_hc_affine_q8g64_l1_noinj_rps4 },
+    .{ .graph = graph_hc_affine_q8g64_l1_inj_rps1 },
+    .{ .graph = graph_hc_affine_q8g64_l1_inj_rps2 },
+    .{ .graph = graph_hc_affine_q8g64_l1_inj_rps4 },
+    .{ .graph = graph_hc_affine_q8g64_l1_write_noinj_rps1 },
+    .{ .graph = graph_hc_affine_q8g64_l1_write_noinj_rps2 },
+    .{ .graph = graph_hc_affine_q8g64_l1_write_noinj_rps4 },
+    .{ .graph = graph_hc_affine_q8g64_l1_write_inj_rps1 },
+    .{ .graph = graph_hc_affine_q8g64_l1_write_inj_rps2 },
+    .{ .graph = graph_hc_affine_q8g64_l1_write_inj_rps4 },
+    .{ .graph = graph_hc_affine_q8g64_l2_noinj_no32 },
+    .{ .graph = graph_hc_affine_q8g64_l2_noinj_no64 },
+    .{ .graph = graph_hc_affine_q8g64_l2_noinj_no128 },
+    .{ .graph = graph_hc_affine_q8g64_l2_inj_no32 },
+    .{ .graph = graph_hc_affine_q8g64_l2_inj_no64 },
+    .{ .graph = graph_hc_affine_q8g64_l2_inj_no128 },
 };
 
 comptime {
-    const ple_checks = [_]struct { g: tree.Graph, sz: usize }{
+    const param_checks = [_]struct { g: tree.Graph, sz: usize }{
         .{ .g = graph_ple_gate_norm_joined_bf16, .sz = @sizeOf(PleGateNormParams) },
         .{ .g = graph_ple_dilated_conv_add_bf16, .sz = @sizeOf(PleDilatedConvAddParams) },
         .{ .g = graph_ple_dilated_conv_add_noprev_bf16, .sz = @sizeOf(PleDilatedConvAddParams) },
         .{ .g = graph_ple_gate_norm_conv_add_v2_bf16, .sz = @sizeOf(PleGateNormConvAddV2Params) },
         .{ .g = graph_ple_gate_norm_conv_add_v2_write_bf16, .sz = @sizeOf(PleGateNormConvAddV2Params) },
+        .{ .g = graph_hc_affine_q8g64_l1_noinj_rps1, .sz = @sizeOf(HcAffineQ8G64L1Params) },
+        .{ .g = graph_hc_affine_q8g64_l1_noinj_rps2, .sz = @sizeOf(HcAffineQ8G64L1Params) },
+        .{ .g = graph_hc_affine_q8g64_l1_noinj_rps4, .sz = @sizeOf(HcAffineQ8G64L1Params) },
+        .{ .g = graph_hc_affine_q8g64_l1_inj_rps1, .sz = @sizeOf(HcAffineQ8G64L1Params) },
+        .{ .g = graph_hc_affine_q8g64_l1_inj_rps2, .sz = @sizeOf(HcAffineQ8G64L1Params) },
+        .{ .g = graph_hc_affine_q8g64_l1_inj_rps4, .sz = @sizeOf(HcAffineQ8G64L1Params) },
+        .{ .g = graph_hc_affine_q8g64_l1_write_noinj_rps1, .sz = @sizeOf(HcAffineQ8G64L1Params) },
+        .{ .g = graph_hc_affine_q8g64_l1_write_noinj_rps2, .sz = @sizeOf(HcAffineQ8G64L1Params) },
+        .{ .g = graph_hc_affine_q8g64_l1_write_noinj_rps4, .sz = @sizeOf(HcAffineQ8G64L1Params) },
+        .{ .g = graph_hc_affine_q8g64_l1_write_inj_rps1, .sz = @sizeOf(HcAffineQ8G64L1Params) },
+        .{ .g = graph_hc_affine_q8g64_l1_write_inj_rps2, .sz = @sizeOf(HcAffineQ8G64L1Params) },
+        .{ .g = graph_hc_affine_q8g64_l1_write_inj_rps4, .sz = @sizeOf(HcAffineQ8G64L1Params) },
+        .{ .g = graph_hc_affine_q8g64_l2_noinj_no32, .sz = @sizeOf(HcAffineQ8G64L2Params) },
+        .{ .g = graph_hc_affine_q8g64_l2_noinj_no64, .sz = @sizeOf(HcAffineQ8G64L2Params) },
+        .{ .g = graph_hc_affine_q8g64_l2_noinj_no128, .sz = @sizeOf(HcAffineQ8G64L2Params) },
+        .{ .g = graph_hc_affine_q8g64_l2_inj_no32, .sz = @sizeOf(HcAffineQ8G64L2Params) },
+        .{ .g = graph_hc_affine_q8g64_l2_inj_no64, .sz = @sizeOf(HcAffineQ8G64L2Params) },
+        .{ .g = graph_hc_affine_q8g64_l2_inj_no128, .sz = @sizeOf(HcAffineQ8G64L2Params) },
     };
-    for (ple_checks) |ck| {
+    for (param_checks) |ck| {
         @setEvalBranchQuota(200_000);
         const abi = params.deriveRootAbiLayout(ck.g.single, .metal);
         if (abi.params_size != ck.sz) {
-            @compileError("PLE Params ABI size mismatch for " ++ ck.g.single.id());
+            @compileError("HC Params ABI size mismatch for " ++ ck.g.single.id());
         }
     }
 }
 
-test "hc graphs: all 36 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
+test "hc graphs: all 54 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
     inline for (GRAPHS) |entry| {
         const abi = comptime blk: {
             @setEvalBranchQuota(200_000);
