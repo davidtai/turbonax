@@ -7,7 +7,7 @@
 //   - Single 256-thread TG per row: Grid `(1, M, 1)`, TG `(256, 1, 1)`
 //   - Exact MLX `softmax_single_row` reduction tree (`VT = (NE+3)/4 = 64`, `SIMDS = 2`) with
 //     `metal::fast::exp` matching stock MLX softmax.h
-//   - Exact K=8 rounds of register max-then-mask with lowest-index tie-break (`simd_min(cand)`,
+//   - Exact K=8 rounds of register max-then-mask where equal logits go to the highest index as in stock MLX (`simd_max(cand)`,
 //     clamped to `NE - 1` for all-NaN / all--inf safety) using 8 scalar SSA lanes (`0` allocas!)
 //   - Exact per-expert `bfloat` probability rounding before ascending `bfloat`-rounded top-K sum
 //     and `bfloat`-rounded denominator division
@@ -365,26 +365,26 @@ struct MoeRouterSoftmaxCore {
             const float lane_sum = (lane == 0u) ? pg0 : ((lane == 1u) ? pg1 : 0.0f);
             const float snorm = 1.0f / metal::simd_sum(lane_sum);
 
-            // Exact K=8 register max-then-mask with lowest-index tie-break (0 allocas, 0 switches,
+            // Exact K=8 register max-then-mask, equal logits to the highest index (0 allocas, 0 switches,
             // 0 sel[] smem traffic, 0 simdgroup_barrier). Each lane scans its 8 experts in strictly
-            // ascending expert-id order (base0+0..3, base1+0..3) with strict `>`.
+            // ascending expert-id order (base0+0..3, base1+0..3) with `>=`.
             const uint base0 = lane * 4u;
             const uint base1 = 128u + base0;
             uint myidx = 0u;
             for (uint r = 0u; r < NK; ++r) {
                 float best = -INFINITY;
                 uint bidx = 0xFFFFFFFFu;
-                if (v0.x > best) { best = v0.x; bidx = base0 + 0u; }
-                if (v0.y > best) { best = v0.y; bidx = base0 + 1u; }
-                if (v0.z > best) { best = v0.z; bidx = base0 + 2u; }
-                if (v0.w > best) { best = v0.w; bidx = base0 + 3u; }
-                if (v1.x > best) { best = v1.x; bidx = base1 + 0u; }
-                if (v1.y > best) { best = v1.y; bidx = base1 + 1u; }
-                if (v1.z > best) { best = v1.z; bidx = base1 + 2u; }
-                if (v1.w > best) { best = v1.w; bidx = base1 + 3u; }
+                if (v0.x >= best) { best = v0.x; bidx = base0 + 0u; }
+                if (v0.y >= best) { best = v0.y; bidx = base0 + 1u; }
+                if (v0.z >= best) { best = v0.z; bidx = base0 + 2u; }
+                if (v0.w >= best) { best = v0.w; bidx = base0 + 3u; }
+                if (v1.x >= best) { best = v1.x; bidx = base1 + 0u; }
+                if (v1.y >= best) { best = v1.y; bidx = base1 + 1u; }
+                if (v1.z >= best) { best = v1.z; bidx = base1 + 2u; }
+                if (v1.w >= best) { best = v1.w; bidx = base1 + 3u; }
                 const float gmax = metal::simd_max(best);
-                const uint cand = (best == gmax) ? bidx : 0xFFFFFFFFu;
-                const uint gidx = metal::min(metal::simd_min(cand), NE - 1u);
+                const uint cand = (best == gmax) ? bidx : 0u;
+                const uint gidx = metal::min(metal::simd_max(cand), NE - 1u);
                 v0.x = (gidx == base0 + 0u) ? -INFINITY : v0.x;
                 v0.y = (gidx == base0 + 1u) ? -INFINITY : v0.y;
                 v0.z = (gidx == base0 + 2u) ? -INFINITY : v0.z;

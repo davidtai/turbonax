@@ -645,14 +645,14 @@ struct MoeRouterDecodeCore {
                 uint bslot = 0xFFFFFFFFu;
 #pragma clang loop unroll(full)
                 for (uint i = 0u; i < 8u; ++i) {
-                    if (mine[i] > best) {
+                    if (mine[i] >= best) {
                         best = mine[i];
                         bslot = i;
                     }
                 }
                 const float gmax = simd_max(best);
-                const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
-                const uint gidx = metal::min(simd_min(cand), uint(E - 1));
+                const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
+                const uint gidx = metal::min(simd_max(cand), uint(E - 1));
                 if ((gidx & 31u) == lane) {
                     const uint kill_slot = gidx >> 5u;
 #pragma clang loop unroll(full)
@@ -824,14 +824,14 @@ struct MoeRouterPrefillI8Core {
                     uint bslot = 0xFFFFFFFFu;
 #pragma clang loop unroll(full)
                     for (uint i = 0u; i < 8u; ++i) {
-                        if (mine[i] > best) {
+                        if (mine[i] >= best) {
                             best = mine[i];
                             bslot = i;
                         }
                     }
                     const float gmax = simd_max(best);
-                    const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
-                    const uint gidx = metal::min(simd_min(cand), uint(E - 1));
+                    const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
+                    const uint gidx = metal::min(simd_max(cand), uint(E - 1));
                     if ((gidx & 31u) == lane) mine[gidx >> 5u] = -INFINITY;
                     if (int(lane) == k_r) {
                         my_sel_idx = gidx;

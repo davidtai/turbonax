@@ -262,6 +262,81 @@ pub fn runRouterSortHostContractTests() !void {
 // 1. L29 (`mlxserve_moe_router_softmax`) & L12 (`mlxserve_moe_router_softmax_gate`)
 // ============================================================================
 
+/// The kit's router gives equal logits to the lowest index. TurboNAX and stock MLX give them to the
+/// highest, so the 0-ULP reference is the verified kit source with only that rule changed.
+fn tiesToHighestIndex(allocator: std.mem.Allocator, src: []const u8) ![:0]u8 {
+    const edits = [_][2][]const u8{
+        .{ "if (mine[i] > best)", "if (mine[i] >= best)" },
+        .{ "(best == gmax) ? lane + 32 * bslot : 0xFFFFFFFFu", "(best == gmax) ? lane + 32 * bslot : 0u" },
+        .{ "metal::min(simd_min(cand), uint(NE - 1))", "metal::min(simd_max(cand), uint(NE - 1))" },
+    };
+    var cur = try allocator.dupe(u8, src);
+    defer allocator.free(cur);
+    for (edits) |e| {
+        if (std.mem.count(u8, cur, e[0]) != 1) return error.RouterTieRuleNotFound;
+        const next = try std.mem.replaceOwned(u8, allocator, cur, e[0], e[1]);
+        allocator.free(cur);
+        cur = next;
+    }
+    return allocator.dupeSentinel(u8, cur, 0);
+}
+
+/// Experts of stock MLX 0.33.0 on synthetic rows, most of them with equal probabilities at the 8th place.
+/// A row is 256 BF16 logits, then stock's 8 experts and 8 scores.
+/// Stock ranks BF16 probabilities and this router BF16 logits. On `ROUNDED` of the synthetic rows the rounding
+/// of the probabilities makes unequal logits equal, so stock's experts differ from any ranking of the logits.
+/// Those rows are only counted. Rows captured from the oQ4e pack had none (0 of 28,440).
+fn verifyStockTies(ctx: *qs.Context) !void {
+    const data = @embedFile("data/router_ties_mlx_0_33_0.bin");
+    const row_bytes = (256 + 8 + 8) * 2;
+    const rows = data.len / row_bytes;
+    try std.testing.expect(rows >= 100 and data.len == rows * row_bytes);
+    var arena = try ctx.createArena(1 << 20);
+    defer arena.deinit();
+    const ROUNDED = 29;
+    var rounded: usize = 0;
+    var wrong: usize = 0;
+    var at: usize = 0;
+    while (at < rows) {
+        const m = @min(rows - at, nax_int8.graphs.ROUTER_MAX_M);
+        try arena.reset();
+        const logits = try arena.allocTensor(&.{ @intCast(m), 256 }, .bfloat16);
+        const inds = try arena.allocTensor(&.{ @intCast(m), 8 }, .uint32);
+        const scores = try arena.allocTensor(&.{ @intCast(m), 8 }, .bfloat16);
+        for (0..m) |r| @memcpy(std.mem.sliceAsBytes(logits.hostSlice(u16).?[r * 256 ..][0..256]), data[(at + r) * row_bytes ..][0..512]);
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try nax_int8.encodeMoeRouterSoftmax(ctx.dev, &ctx.pipelines, &enc, .{ .logits = logits, .inds = inds, .scores = scores });
+        enc.end();
+        _ = try cb.commitAndWait();
+        for (0..m) |r| {
+            var stock: [256]bool = @splat(false);
+            for (0..8) |j| stock[std.mem.readInt(u16, data[(at + r) * row_bytes + 512 + 2 * j ..][0..2], .little)] = true;
+            // Equal logits to the highest index, on the CPU.
+            var ranked: [256]bool = @splat(false);
+            const row = logits.hostSlice(u16).?[r * 256 ..][0..256];
+            for (0..8) |_| {
+                var best: usize = 256;
+                for (row, 0..) |bits, e| {
+                    if (!ranked[e] and (best == 256 or bf16BitsToF32(bits) >= bf16BitsToF32(row[best]))) best = e;
+                }
+                ranked[best] = true;
+            }
+            if (!std.mem.eql(bool, &stock, &ranked)) {
+                rounded += 1;
+                continue;
+            }
+            var got: [256]bool = @splat(false);
+            for (inds.hostSlice(u32).?[r * 8 ..][0..8]) |e| got[e] = true;
+            if (!std.mem.eql(bool, &stock, &got)) wrong += 1;
+        }
+        at += m;
+    }
+    std.debug.print("[RS-STOCK-TIES] rows with other experts than stock MLX: {d} of {d}; rows that need stock's rounding: {d}\n", .{ wrong, rows - rounded, rounded });
+    try std.testing.expectEqual(@as(usize, ROUNDED), rounded);
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
 fn compileV1RouterSoftmax(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
@@ -311,9 +386,11 @@ fn compileV1RouterSoftmax(
     );
     errdefer gen.deinit(allocator);
     if (check_pipeline_name) try assertPipelineMatches(row.pipeline, gen.fn_name_z);
+    const msl = try tiesToHighestIndex(allocator, gen.source);
+    defer allocator.free(msl);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
+        .msl_source = msl,
         .math_mode = desc.math_mode,
     });
     return .{ .gen = gen, .pso = pso };
@@ -343,7 +420,7 @@ fn verifyRouterCpuOracle(
         for (0..ne) |e| sum_exp += @exp(vals[e] - smax);
         const inv_sum = 1.0 / sum_exp;
 
-        // Exact top-K with lowest-index tie-break.
+        // Exact top-K; equal logits go to the highest index, as in stock MLX.
         var used: [256]bool = @splat(false);
         var want_inds: [8]u32 = undefined;
         var want_raw_w: [8]f64 = undefined;
@@ -353,7 +430,7 @@ fn verifyRouterCpuOracle(
             var best_i: usize = ne - 1;
             for (0..ne) |e| {
                 if (used[e]) continue;
-                if (vals[e] > best_v) {
+                if (vals[e] >= best_v) {
                     best_v = vals[e];
                     best_i = e;
                 }
@@ -582,7 +659,7 @@ fn verifyRouterSoftmaxRow(
         }
         try std.testing.expectEqual(@as(usize, 0), mis);
 
-        // Verify independent CPU f64 oracle (exact indices incl. lowest-id ties, weights, and gate dot).
+        // Verify independent CPU f64 oracle (exact indices incl. highest-id ties, weights, and gate dot).
         try verifyRouterCpuOracle(
             m_rows,
             sp.ne,
@@ -635,8 +712,8 @@ fn verifyRouterSoftmaxRow(
                     .patch = .{
                         .name = "router_tie_break",
                         .site_class = .tie_break,
-                        .needle = "const uint gidx = metal::min(metal::simd_min(cand), NE - 1u);",
-                        .replacement = "const uint gidx = metal::min(metal::simd_max((best == gmax) ? bidx : 0u), NE - 1u);",
+                        .needle = "const uint gidx = metal::min(metal::simd_max(cand), NE - 1u);",
+                        .replacement = "const uint gidx = metal::min(metal::simd_min((best == gmax) ? bidx : 0xFFFFFFFFu), NE - 1u);",
                     },
                     .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                     .unchanged_outputs = &.{2},
@@ -741,7 +818,7 @@ fn verifyRouterSoftmaxRow(
 
     // Full contract-domain comparison vs v1: EVERY M in 1..ROUTER_MAX_M (1..16) for BOTH L29 and L12!
     // Covers:
-    //   - Row 0: 256-way exact tie at extreme negative -50.0 -> lowest IDs 0..7
+    //   - Row 0: 256-way exact tie at extreme negative -50.0 -> highest IDs 255..248
     //   - Row 1 (when M >= 2): 250 experts at -inf + 6 finite experts -> slots 6..7 clamp to NE-1 (255)
     //   - Row 2 (when M >= 3): all 256 experts NaN (0x7FC0) -> slots 0..7 clamp to NE-1 (255)
     //   - Alternate rank-1 gw / rank-2 glogit shapes on L12
@@ -800,7 +877,7 @@ fn verifyRouterSoftmaxRow(
         }
         // Row 0 all-equal tie must select exact expert IDs 0..7.
         for (0..sp.nk) |k| {
-            try std.testing.expectEqual(@as(u32, @intCast(k)), inds2.view.hostSlice(u32).?[k]);
+            try std.testing.expectEqual(@as(u32, @intCast(255 - k)), inds2.view.hostSlice(u32).?[k]);
         }
         // Row 1 (-inf with 6 finite) must select {254, 200, 150, 100, 40, 5, 255, 255}.
         if (sm >= 2) {
@@ -1300,6 +1377,8 @@ pub fn runRouterSortPerRowVerification(comptime run_timing: bool) !void {
 
     const mode_label: []const u8 = if (run_timing) "0-ULP + Paired A/B/B/A" else "0-ULP Parity + Oracle + Mutants Only";
     std.debug.print("\n=== TurboNAX PR #7 Decode Router/Sort Served-Dispatch Verification ({s}) ===\n", .{mode_label});
+
+    try verifyStockTies(&ctx);
 
     var checked: usize = 0;
     var speed_gate: harness.SpeedGateTracker = .{};

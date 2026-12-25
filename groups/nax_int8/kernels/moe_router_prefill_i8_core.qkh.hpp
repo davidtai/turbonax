@@ -197,18 +197,18 @@ static QS_DEVICE QS_FORCEINLINE void qs_prefill_router_topk8_softmax_sg(
     for (int k_r = 0; k_r < NK; ++k_r) {
         float best = -INFINITY;
         uint bslot = 0xFFFFFFFFu;
-        if (m0 > best) { best = m0; bslot = 0u; }
-        if (m1 > best) { best = m1; bslot = 1u; }
-        if (m2 > best) { best = m2; bslot = 2u; }
-        if (m3 > best) { best = m3; bslot = 3u; }
-        if (m4 > best) { best = m4; bslot = 4u; }
-        if (m5 > best) { best = m5; bslot = 5u; }
-        if (m6 > best) { best = m6; bslot = 6u; }
-        if (m7 > best) { best = m7; bslot = 7u; }
+        if (m0 >= best) { best = m0; bslot = 0u; }
+        if (m1 >= best) { best = m1; bslot = 1u; }
+        if (m2 >= best) { best = m2; bslot = 2u; }
+        if (m3 >= best) { best = m3; bslot = 3u; }
+        if (m4 >= best) { best = m4; bslot = 4u; }
+        if (m5 >= best) { best = m5; bslot = 5u; }
+        if (m6 >= best) { best = m6; bslot = 6u; }
+        if (m7 >= best) { best = m7; bslot = 7u; }
 
         const float gmax = metal::simd_max(best);
-        const uint cand = (bslot != 0xFFFFFFFFu && best == gmax) ? (lane + 32u * bslot) : 0xFFFFFFFFu;
-        const uint gidx = metal::min(metal::simd_min(cand), uint(E - 1));
+        const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
+        const uint gidx = metal::min(metal::simd_max(cand), uint(E - 1));
 
         float sel_val = 0.0f;
         if constexpr (kFromReg) {
