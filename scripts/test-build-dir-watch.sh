@@ -58,9 +58,9 @@ if [ "$rc_t1" -eq 0 ]; then
   echo "FAIL T1: adding unlisted MLX kernel under groups/ passed with warm cache" >&2
   exit 1
 fi
-if ! printf '%s\n' "$out_t1" | grep -Fq "UnclassifiedMlxReference"; then
+if ! grep -Fq "UnclassifiedMlxReference" <<<"$out_t1"; then
   echo "FAIL T1: expected UnclassifiedMlxReference, got:" >&2
-  printf '%s\n' "$out_t1" | tail -n 20 >&2
+  tail -n 20 <<<"$out_t1" >&2
   exit 1
 fi
 rm -f "$probe_mlx"
@@ -78,9 +78,9 @@ if [ "$rc_t2" -eq 0 ]; then
   echo "FAIL T2: adding unlisted .metal under src/ passed with warm cache" >&2
   exit 1
 fi
-if ! printf '%s\n' "$out_t2" | grep -Fq "KernelFileUnlisted"; then
+if ! grep -Fq "KernelFileUnlisted" <<<"$out_t2"; then
   echo "FAIL T2: expected KernelFileUnlisted, got:" >&2
-  printf '%s\n' "$out_t2" | tail -n 20 >&2
+  tail -n 20 <<<"$out_t2" >&2
   exit 1
 fi
 rm -f "$probe_metal"
@@ -98,9 +98,9 @@ if [ "$rc_t3" -eq 0 ]; then
   echo "FAIL T3: adding atomic_float kernel under groups/ passed with warm cache" >&2
   exit 1
 fi
-if ! printf '%s\n' "$out_t3" | grep -Fq "NondeterministicFloatAtomicForbidden"; then
+if ! grep -Fq "NondeterministicFloatAtomicForbidden" <<<"$out_t3"; then
   echo "FAIL T3: expected NondeterministicFloatAtomicForbidden, got:" >&2
-  printf '%s\n' "$out_t3" | tail -n 20 >&2
+  tail -n 20 <<<"$out_t3" >&2
   exit 1
 fi
 rm -f "$probe_atomic"
@@ -129,9 +129,9 @@ if [ "$rc_t4" -eq 0 ]; then
   echo "FAIL T4: removing Apple Inc. MIT header in-place passed with warm cache" >&2
   exit 1
 fi
-if ! printf '%s\n' "$out_t4" | grep -Fq "MissingMlxAttributionHeader"; then
+if ! grep -Fq "MissingMlxAttributionHeader" <<<"$out_t4"; then
   echo "FAIL T4: expected MissingMlxAttributionHeader, got:" >&2
-  printf '%s\n' "$out_t4" | tail -n 20 >&2
+  tail -n 20 <<<"$out_t4" >&2
   exit 1
 fi
 cp "$TMP_REAL/loaders.orig" "$target_hdr"
