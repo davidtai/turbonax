@@ -1197,7 +1197,21 @@ pub fn runPr13AttnPleVerification(run_timing: bool) !void {
     std.debug.print("[PR13-QK256] PASS (3/3 served rows L123/L243/L242 0-ULP + f64 oracle + GPU mutant)\n", .{});
 
     if (run_timing) {
-        try speed_gate.finish(speed_gate.rows_recorded, "PR13-ATTN-PLE");
+        const EXPECTED_PR13_TIMED_ROWS: usize = comptime blk: {
+            @setEvalBranchQuota(200_000);
+            var n: usize = 0;
+            for (table.ROWS) |row| {
+                if (row.family == .ple_layer2) {
+                    for (row.shapes) |sh| {
+                        if (sh.count > 0) n += 1;
+                    }
+                } else if (row.family == .qsa_qk_norm_rope_256) {
+                    n += row.shapes.len;
+                }
+            }
+            break :blk n;
+        };
+        try speed_gate.finish(EXPECTED_PR13_TIMED_ROWS, "PR13-ATTN-PLE");
         try harness.doneSpeedGate();
         speed_done = true;
     }

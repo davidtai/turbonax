@@ -1753,7 +1753,16 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
     try runAllDet5GpuMutants(allocator, &ctx, &arena, row_bt, row_sh, row_f32);
 
     if (run_timing) {
-        try speed_gate.finish(speed_gate.rows_recorded, "PR9-DET5-FINALIZE");
+        const EXPECTED_DET5_TIMED_ROWS: usize = comptime blk: {
+            @setEvalBranchQuota(200_000);
+            var n: usize = 0;
+            for (table.ROWS) |row| {
+                if (row.family == .moe_det5_build_table) n += 1;
+                if (row.family == .moe_det_i32_fin_det5) n += row.shapes.len;
+            }
+            break :blk n;
+        };
+        try speed_gate.finish(EXPECTED_DET5_TIMED_ROWS, "PR9-DET5-FINALIZE");
         try harness.doneSpeedGate();
         speed_done = true;
     } else {

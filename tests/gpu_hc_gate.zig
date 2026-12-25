@@ -2334,7 +2334,15 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
     try runHcGpuKernelMutants(allocator, &ctx, &arena);
 
     if (run_timing) {
-        try speed_gate.finish(total_shapes, "hc");
+        const EXPECTED_HC_TIMED_ROWS: usize = comptime blk: {
+            @setEvalBranchQuota(200_000);
+            var n: usize = 0;
+            for (table.ROWS) |row| {
+                if (isHcFamily(row.family)) n += row.shapes.len;
+            }
+            break :blk n;
+        };
+        try speed_gate.finish(EXPECTED_HC_TIMED_ROWS, "hc");
         try harness.doneSpeedGate();
         speed_done = true;
     } else {

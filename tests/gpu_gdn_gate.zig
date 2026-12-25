@@ -3163,6 +3163,15 @@ fn verifyDecode1DispCase(
     }
 }
 
+pub const EXPECTED_DECODE_1DISP_TIMED_ROWS: usize = blk: {
+    @setEvalBranchQuota(200_000);
+    var n: usize = 0;
+    for (table.ROWS) |row| {
+        if (row.family == .gdn_decode_1disp_strided) n += 1;
+    }
+    break :blk n;
+};
+
 /// Focused `decode_1disp_strided` (`L93` TL=1, `L203` TL=8) parity + f64 oracles + 2 GPU mutants + optional standard speed gate.
 pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_gate: ?*harness.SpeedGate) !void {
     const allocator = std.testing.allocator;
@@ -3235,7 +3244,7 @@ pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_
     }
 
     if (owns_gate) {
-        try local_gate.finish(local_gate.rows_recorded, "GDN-DECODE-1DISP");
+        try local_gate.finish(EXPECTED_DECODE_1DISP_TIMED_ROWS, "GDN-DECODE-1DISP");
         try harness.doneSpeedGate();
         speed_done = true;
     }
@@ -3425,7 +3434,29 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
 
     try std.testing.expectEqual(@as(usize, 14), gdn_rows_checked);
     if (run_timing) {
-        try speed_gate.finish(speed_gate.rows_recorded, "GDN-served");
+        const EXPECTED_GDN_SERVED_TIMED_ROWS: usize = comptime blk: {
+            @setEvalBranchQuota(200_000);
+            var n: usize = 1; // verifyNormGateRot (ci == 1, M=4 HV=32)
+            for (table.ROWS) |row| {
+                if (row.v2_graph == null) continue;
+                switch (row.family) {
+                    .gdn_decode_replay => {
+                        for (row.shapes) |sh| {
+                            if (sh.count > 0) n += 1;
+                        }
+                    },
+                    .gdn_decode_1disp_strided => n += 1,
+                    .gdn_rot_and_ab,
+                    .gdn_norm_gate_quant,
+                    .gdn_wy_prep_v6,
+                    .gdn_wy_state_out_v6_dv8,
+                    => n += row.shapes.len,
+                    else => {},
+                }
+            }
+            break :blk n;
+        };
+        try speed_gate.finish(EXPECTED_GDN_SERVED_TIMED_ROWS, "GDN-served");
         try harness.doneSpeedGate();
         speed_done = true;
     }

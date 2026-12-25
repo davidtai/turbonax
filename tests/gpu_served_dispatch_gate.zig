@@ -958,7 +958,6 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
     var sum_topk_rows: usize = 0;
     var covered_sum_topk_rows: usize = 0;
     var speed_gate: harness.SpeedGate = .{};
-    var timed_rows: usize = 0;
 
     for (table.ROWS) |row| {
         total_rows += 1;
@@ -1017,7 +1016,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
         }
 
         if (qsa_gate.isQsaFamily(row.family)) {
-            timed_rows += try qsa_gate.runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing, if (run_timing) &speed_gate else null);
+            _ = try qsa_gate.runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing, if (run_timing) &speed_gate else null);
             continue;
         }
 
@@ -1164,7 +1163,6 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                         .c = &ctx, .v1p = &v1, .inds = inds, .ae1 = ae1.view, .eo1 = eo1.view, .na1 = na1.view, .sp1 = sp1.view,
                         .ae2 = ae2.view, .eo2 = eo2.view, .na2 = na2.view, .sp2 = sp2.view, .grid = shape.grid, .tg = shape.tg,
                     }, Arm.encOld, Arm.encNew, &.{}, .{});
-                    timed_rows += 1;
                 } else {
                     std.debug.print(
                         "  [0-ULP] L{d:<4} {s:<28} pairs={d:<4} E={d} active={d:<3} cnt={d:<6} oracle=OK guard=OK mismatches=0 PASS\n",
@@ -1469,7 +1467,6 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                         .xr1 = xr1.view, .rl1 = rl1.view, .sg1 = sg1.view, .xr2 = xr2.view, .rl2 = rl2.view, .sg2 = sg2.view,
                         .grid = shape.grid, .tg = shape.tg,
                     }, Arm.encOld, Arm.encNew, &.{}, .{});
-                    timed_rows += 1;
                 } else {
                     std.debug.print(
                         "  [0-ULP] L{d:<4} {s:<28} M={d} K={d} E={d} cnt={d:<6} f64_oracle=OK guard=OK mismatches=0 PASS\n",
@@ -1638,7 +1635,6 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                     _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, lbl, Arm{
                         .c = &ctx, .v1p = &v1, .y1 = y1, .dep_opt = dep_opt, .o1 = out1.view, .o2 = out2.view, .grid = shape.grid, .tg = shape.tg,
                     }, Arm.encOld, Arm.encNew, &.{}, .{});
-                    timed_rows += 1;
                 } else {
                     std.debug.print(
                         "  [0-ULP] L{d:<4} {s:<26} M={d:<3} INTER={d:<5} cnt={d:<6} elems={d:<6} guard=OK mismatches=0 PASS\n",
@@ -1866,7 +1862,6 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                         .c = &ctx, .v1p = &v1, .use_inv = st.use_inv_pair, .y_pairs = y_pairs, .inv_pair = inv_pair,
                         .shared = shared, .gate = gate, .dep = dep, .o1 = o1.view, .o2 = o2.view, .grid = shape.grid, .tg = shape.tg,
                     }, Arm.encOld, Arm.encNew, &.{}, .{});
-                    timed_rows += 1;
                 } else {
                     std.debug.print(
                         "  [0-ULP] L{d:<4} {s:<38} M={d:<4} K_OUT={d:<5} cnt={d:<6} elems={d:<7} guard=OK mismatches=0 PASS\n",
@@ -1997,7 +1992,6 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, lbl, Arm{
                     .c = &ctx, .v1p = &v1, .x_rot = x_rot, .wq = wq, .ws = ws, .y1 = y1_view, .y2 = y2_view, .grid = shape.grid, .tg = shape.tg,
                 }, Arm.encOld, Arm.encNew, &.{}, .{});
-                timed_rows += 1;
             } else {
                 std.debug.print(
                     "  [0-ULP] L{d:<4} {s:<26} BM={d} N={d:<6} K={d:<5} cnt={d:<6} elems={d:<6} guard=OK mismatches=0 PASS\n",
@@ -2015,7 +2009,28 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
     }
 
     if (run_timing) {
-        try speed_gate.finish(timed_rows, "PR1-SERVED");
+        const EXPECTED_PR1_TIMED_ROWS: usize = comptime blk: {
+            @setEvalBranchQuota(200_000);
+            var n: usize = 0;
+            for (table.ROWS) |row| {
+                if (row.v2_graph == null) continue;
+                if (qsa_gate.isQsaFamily(row.family)) {
+                    n += row.shapes.len;
+                    continue;
+                }
+                switch (row.family) {
+                    .hint8_gemv,
+                    .moe_swiglu_rot,
+                    .moe_sum_topk_shared,
+                    .moe_group_small_m_desc,
+                    .moe_rot_router_gate,
+                    => n += row.shapes.len,
+                    else => {},
+                }
+            }
+            break :blk n;
+        };
+        try speed_gate.finish(EXPECTED_PR1_TIMED_ROWS, "PR1-SERVED");
         try harness.doneSpeedGate();
         speed_done = true;
     }
@@ -2414,7 +2429,7 @@ test "gpu-pr12-l35-d1d-abba: served-dispatch PR12 L35 (M=3 S1) + GDN decode_1dis
     var gate: harness.SpeedGate = .{};
     try hint4l_dec_gate.runL35OnlyVerification(true, &gate);
     try gdn_gate.runDecode1DispOnlyVerification(true, &gate);
-    try gate.finish(gate.rows_recorded, "PR12-L35-D1D");
+    try gate.finish(1 + gdn_gate.EXPECTED_DECODE_1DISP_TIMED_ROWS, "PR12-L35-D1D");
     try harness.doneSpeedGate();
     speed_done = true;
 }

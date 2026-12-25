@@ -1180,17 +1180,24 @@ pub fn runQsaPerRowVerification(comptime run_timing: bool) !void {
 
     var gate: harness.SpeedGate = .{};
     var qsa_rows: usize = 0;
-    var timed_rows: usize = 0;
     for (table.ROWS) |row| {
         if (!isQsaFamily(row.family)) continue;
         const v2_id = row.v2_graph orelse return error.MissingQsaV2Graph;
-        timed_rows += try runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing, if (run_timing) &gate else null);
+        _ = try runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing, if (run_timing) &gate else null);
         qsa_rows += 1;
     }
     try std.testing.expectEqual(@as(usize, 15), qsa_rows);
     try runQsaSyntheticAndOracleTests(allocator, &ctx, &arena);
     if (run_timing) {
-        try gate.finish(timed_rows, "QSA-15ROW");
+        const EXPECTED_QSA_TIMED_ROWS: usize = comptime blk: {
+            @setEvalBranchQuota(200_000);
+            var n: usize = 0;
+            for (table.ROWS) |row| {
+                if (isQsaFamily(row.family)) n += row.shapes.len;
+            }
+            break :blk n;
+        };
+        try gate.finish(EXPECTED_QSA_TIMED_ROWS, "QSA-15ROW");
         try harness.doneSpeedGate();
         speed_done = true;
     }
