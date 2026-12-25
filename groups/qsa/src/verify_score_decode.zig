@@ -14,7 +14,7 @@ pub const IDX_HEADS: u32 = graphs.IDX_HEADS; // 4
 pub const IDX_DIM: u32 = graphs.IDX_DIM; // 128
 pub const MIN_N_Q: u32 = 1;
 pub const MAX_N_Q: u32 = 12;
-pub const MAX_NB_HIST: u32 = 65536;
+pub const MAX_NB_HIST: u32 = 262144;
 pub const MIN_N_EXTRA: u32 = 1;
 pub const MAX_N_EXTRA: u32 = 8;
 pub const SUPPORTED_RATIO: u32 = graphs.RATIO_SERVED; // 4
@@ -475,6 +475,56 @@ test "qsa/verify_score_decode: base and extra domains, boundaries, and PSO guard
         });
         try std.testing.expectEqual(@as(u32, @intCast(nq)), ve.dims.n_q);
     }
+
+    // 1M-context boundary: 65,537 (past legacy 256K cap) and MAX_NB_HIST (262,144 blocks / 1,048,576 tokens) accepted;
+    // MAX_NB_HIST + 1 refused fail-closed on both base and extra contracts.
+    for ([_]usize{ 65_537, MAX_NB_HIST }) |nb_big| {
+        const ok_big_base: op_contract.Facts(ScoreDecodeArg) = .init(.{
+            .q = prep.makeFakeFacts(&.{ 1, IDX_HEADS, 4, IDX_DIM }, .bfloat16, 1),
+            .pool = prep.makeFakeFacts(&.{ 1, nb_big, IDX_DIM }, .bfloat16, 2),
+            .out = prep.makeFakeFacts(&.{ 1, 4, nb_big }, .float32, 3),
+        });
+        const vbb = try op_contract.validate(&SCORE_DECODE_CONTRACT, .metal, &ok_big_base, {});
+        try std.testing.expectEqual(@as(u32, @intCast(nb_big)), vbb.dims.nb_hist);
+
+        const ok_big_extra: op_contract.Facts(ScoreDecodeExtraArg) = .init(.{
+            .q = prep.makeFakeFacts(&.{ 1, IDX_HEADS, 4, IDX_DIM }, .bfloat16, 1),
+            .pool = prep.makeFakeFacts(&.{ 1, nb_big, IDX_DIM }, .bfloat16, 2),
+            .tail = prep.makeFakeFacts(&.{ 1, 3, IDX_DIM }, .bfloat16, 3),
+            .kraw = prep.makeFakeFacts(&.{ 1, 4, IDX_DIM }, .bfloat16, 4),
+            .knorm = prep.makeFakeFacts(&.{IDX_DIM}, .bfloat16, 5),
+            .gids = prep.makeFakeFacts(&.{ 2 * 4 * SUPPORTED_RATIO }, .int32, 6),
+            .vflags = prep.makeFakeFacts(&.{ 2 * 4 }, .int32, 7),
+            .out = prep.makeFakeFacts(&.{ 1, 4, nb_big + 2 }, .float32, 8),
+        });
+        const vbe = try op_contract.validate(&SCORE_DECODE_EXTRA_CONTRACT, .metal, &ok_big_extra, .{
+            .nb_hist = @intCast(nb_big),
+            .n_extra = 2,
+            .n_htail = 3,
+            .abs_blk0 = @intCast(nb_big * SUPPORTED_RATIO),
+        });
+        try std.testing.expectEqual(@as(u32, @intCast(nb_big)), vbe.dims.nb_hist);
+    }
+    const over_base: op_contract.Facts(ScoreDecodeArg) = .init(.{
+        .q = prep.makeFakeFacts(&.{ 1, IDX_HEADS, 4, IDX_DIM }, .bfloat16, 1),
+        .pool = prep.makeFakeFacts(&.{ 1, MAX_NB_HIST + 1, IDX_DIM }, .bfloat16, 2),
+        .out = prep.makeFakeFacts(&.{ 1, 4, MAX_NB_HIST + 1 }, .float32, 3),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_DECODE_CONTRACT, .metal, &over_base, {}));
+    const over_extra: op_contract.Facts(ScoreDecodeExtraArg) = .init(.{
+        .q = prep.makeFakeFacts(&.{ 1, IDX_HEADS, 4, IDX_DIM }, .bfloat16, 1),
+        .pool = prep.makeFakeFacts(&.{ 1, MAX_NB_HIST + 1, IDX_DIM }, .bfloat16, 2),
+        .tail = prep.makeFakeFacts(&.{ 1, 1, IDX_DIM }, .bfloat16, 3),
+        .kraw = prep.makeFakeFacts(&.{ 1, 4, IDX_DIM }, .bfloat16, 4),
+        .knorm = prep.makeFakeFacts(&.{IDX_DIM}, .bfloat16, 5),
+        .gids = prep.makeFakeFacts(&.{ 1 * 4 * SUPPORTED_RATIO }, .int32, 6),
+        .vflags = prep.makeFakeFacts(&.{ 1 * 4 }, .int32, 7),
+        .out = prep.makeFakeFacts(&.{ 1, 4, MAX_NB_HIST + 2 }, .float32, 8),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_DECODE_EXTRA_CONTRACT, .metal, &over_extra, .{
+        .nb_hist = MAX_NB_HIST + 1,
+        .n_extra = 1,
+    }));
 
     // Refuse n_q=13, n_extra=0, n_htail=4, rope_dims=32.
     const bad_nq: op_contract.Facts(ScoreDecodeArg) = .init(.{

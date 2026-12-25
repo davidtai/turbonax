@@ -1268,6 +1268,29 @@ pub fn build(b: *std.Build) void {
     run_oq4e_moe_decode_speed.has_side_effects = true;
     gpu_oq4e_moe_decode_speed_step.dependOn(&run_oq4e_moe_decode_speed.step);
 
+    // 1M-context QSA (>256K / 1,048,576 tokens) synthetic CPU-ref + Metal GPU overflow & parity gate
+    const qsa_1m_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/qsa_1m_context_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const qsa_1m_test = b.addTest(.{
+        .name = "turbonax-qsa-1m-test",
+        .root_module = qsa_1m_gate_mod,
+    });
+    const install_qsa_1m_test = b.addInstallArtifact(qsa_1m_test, .{});
+    const gpu_qsa_1m_compile_step = b.step("gpu-qsa-1m-compile", "Compile 1M-context QSA synthetic GPU overflow & parity gate");
+    gpu_qsa_1m_compile_step.dependOn(&install_qsa_1m_test.step);
+
+    const gpu_qsa_1m_test_step = b.step("gpu-qsa-1m-test", "Run 1M-context QSA synthetic GPU overflow & parity gate");
+    const run_qsa_1m_test = b.addRunArtifact(qsa_1m_test);
+    run_qsa_1m_test.has_side_effects = true;
+    gpu_qsa_1m_test_step.dependOn(&run_qsa_1m_test.step);
+
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
     const check_step = b.step("suite-check", "Compile the GPU suite over the pinned kit, no binary and no MLX: -Dsuite");
