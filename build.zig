@@ -39,6 +39,7 @@ const v2_kernel_units = [_][]const u8{
     "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp",
+    "groups/nax_int8/kernels/nax_int8_generic_gemv_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_moe_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_moe_det_i32_core.qkh.hpp",
     "groups/nax_int8/kernels/nax_int8_moe_router_core.qkh.hpp",

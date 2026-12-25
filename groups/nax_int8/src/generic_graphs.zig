@@ -211,7 +211,7 @@ pub const node_bf16_gemv_act_loader: tree.KernelNode = tree.KernelNode.init(
         .block_m = 1,
         .block_k = 32,
         .cpp_symbol = "Bf16DenseActLoader",
-        .cpp_header = "nax_int8/nax_int8_gemv_core.qkh.hpp",
+        .cpp_header = "nax_int8/nax_int8_k_fold_hooks.qkh.hpp",
     },
     refAct,
     METAL_ONLY_BACKEND,
@@ -325,7 +325,7 @@ pub const node_w8a16_b256f_scale_fold: tree.KernelNode = tree.KernelNode.init(
         .block_m = 1,
         .block_k = 256,
         .cpp_symbol = "W8a16B256fScaleFold",
-        .cpp_header = "nax_int8/nax_int8_gemv_core.qkh.hpp",
+        .cpp_header = "nax_int8/nax_int8_k_fold_hooks.qkh.hpp",
     },
     refKFold,
     METAL_ONLY_BACKEND,
@@ -590,8 +590,8 @@ const NAX_INT8_GEMV_CORE_CONTRACT: c.NodeContract = .{
     .load_schedule = .default,
     .block_m = 1,
     .block_k = 32,
-    .cpp_symbol = "NaxInt8GemvCore",
-    .cpp_header = "nax_int8/nax_int8_gemv_core.qkh.hpp",
+    .cpp_symbol = "NaxInt8GenericGemvCore",
+    .cpp_header = "nax_int8/nax_int8_generic_gemv_core.qkh.hpp",
 };
 
 const NAX_INT8_MOE_CORE_CONTRACT: c.NodeContract = .{
@@ -740,34 +740,7 @@ pub const graph_nax_int8_narrow_m16_bn64_bf16 = makeDenseGraph("nax_int8_narrow_
 
 pub const graph_nax_int8_gemv_i8_b256f_m1_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m1_bf16", 1, 8, 256, &node_int8_tile_weight_loader, &node_w8a16_b256f_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_gemv_i8_b256f_m4_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m4_bf16", 4, 8, 256, &node_int8_tile_weight_loader, &node_w8a16_b256f_scale_fold, &node_nax_store_bf16);
-pub const node_gemv_store_bf16: tree.KernelNode = tree.KernelNode.init(
-    "gemv_nax_store_bf16",
-    .{
-        .role = .hook_epilogue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .tile_2d,
-        .supported_tiles = &TILE_NAX_I8,
-        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-        },
-        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = 256,
-        .cpp_symbol = "NaxStoreBf16",
-        .cpp_header = "nax_int8/nax_int8_gemv_core.qkh.hpp",
-    },
-    refStore,
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
-
-pub const graph_nax_int8_gemv_hint4l_g16_m1_bf16 = makeGemvGraph("nax_int8_gemv_hint4l_g16_m1_bf16", 1, 8, 256, &node_hint4l_g16_tgp_weight_loader, &node_w8a16_b256f_scale_fold, &node_gemv_store_bf16);
+pub const graph_nax_int8_gemv_hint4l_g16_m1_bf16 = makeGemvGraph("nax_int8_gemv_hint4l_g16_m1_bf16", 1, 8, 256, &node_hint4l_g16_tgp_weight_loader, &node_w8a16_b256f_scale_fold, &node_nax_store_bf16);
 
 // ── Composable MoE Grouped-GEMM Graphs (6) ───────────────────────────────────
 

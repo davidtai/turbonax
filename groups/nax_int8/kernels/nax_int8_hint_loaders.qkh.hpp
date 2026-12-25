@@ -128,16 +128,6 @@ struct Hint4lG16TgpWeightLoader {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE uint4 load_gemv_16(
-        QS_CONST_REF(Bindings) b,
-        int n_safe,
-        int k_off,
-        int K
-    ) {
-        return load_gemv_16(b, n_safe, k_off >> 8, (k_off >> 4) & 15, 0, K);
-    }
-
-    template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE float load_gemv_scale(
         QS_CONST_REF(Bindings) b,
         int n_safe,
@@ -146,16 +136,6 @@ struct Hint4lG16TgpWeightLoader {
         int /*nb*/
     ) {
         return b.qs__op_w_s[(size_t)blk_idx * (size_t)N + (size_t)n_safe];
-    }
-
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE float load_gemv_scale(
-        QS_CONST_REF(Bindings) b,
-        int n_safe,
-        int blk_idx,
-        int N
-    ) {
-        return load_gemv_scale(b, n_safe, blk_idx, N, 0);
     }
 #endif
 };
@@ -275,16 +255,6 @@ struct Hint4mG32TgpWeightLoader {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE uint4 load_gemv_16(
-        QS_CONST_REF(Bindings) b,
-        int n_safe,
-        int k_off,
-        int K
-    ) {
-        return load_gemv_16(b, n_safe, k_off >> 8, (k_off >> 4) & 15, 0, K);
-    }
-
-    template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE float load_gemv_scale(
         QS_CONST_REF(Bindings) b,
         int n_safe,
@@ -293,16 +263,6 @@ struct Hint4mG32TgpWeightLoader {
         int /*nb*/
     ) {
         return b.qs__op_w_s[(size_t)blk_idx * (size_t)N + (size_t)n_safe];
-    }
-
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE float load_gemv_scale(
-        QS_CONST_REF(Bindings) b,
-        int n_safe,
-        int blk_idx,
-        int N
-    ) {
-        return load_gemv_scale(b, n_safe, blk_idx, N, 0);
     }
 #endif
 };
