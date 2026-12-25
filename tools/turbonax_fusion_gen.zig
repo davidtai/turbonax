@@ -18,6 +18,8 @@ const dense_int8_graphs = @import("dense_int8_graphs");
 const quant_graphs = @import("quant_graphs");
 const dflash2_graphs = @import("dflash2_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
+const bmm_graphs = @import("bmm_graphs");
+const qmm_nax_graphs = @import("qmm_nax_graphs");
 const sign_lut = @import("sign_lut");
 const served_table = @import("served_dispatch_table");
 
@@ -702,7 +704,55 @@ noinline fn emitOneGraph(
     );
 }
 
+noinline fn emitBmmGroup(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    out_dir: []const u8,
+    zw: *std.Io.Writer,
+    qs_kernel_h: []const u8,
+    mpp_metal: []const u8,
+    units: []const LoadedUnit,
+) !void {
+    inline for (bmm_graphs.GRAPHS) |entry| {
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units, entry);
+    }
+}
+
+noinline fn emitQmmNaxSlice(
+    comptime start: usize,
+    comptime end: usize,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    out_dir: []const u8,
+    zw: *std.Io.Writer,
+    qs_kernel_h: []const u8,
+    mpp_metal: []const u8,
+    units: []const LoadedUnit,
+) !void {
+    inline for (qmm_nax_graphs.GRAPHS[start..end]) |entry| {
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units, entry);
+    }
+}
+
+noinline fn emitQmmNaxGroup(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    out_dir: []const u8,
+    zw: *std.Io.Writer,
+    qs_kernel_h: []const u8,
+    mpp_metal: []const u8,
+    units: []const LoadedUnit,
+) !void {
+    const mid = qmm_nax_graphs.GRAPHS.len / 2;
+    try emitQmmNaxSlice(0, mid, allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units);
+    try emitQmmNaxSlice(mid, qmm_nax_graphs.GRAPHS.len, allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units);
+}
+
 pub fn main(init: std.process.Init) !void {
+    @setEvalBranchQuota(200_000);
     const allocator = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(allocator);
@@ -774,6 +824,8 @@ pub fn main(init: std.process.Init) !void {
     inline for (nax_bf16_graphs.GRAPHS) |entry| {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
+    try emitBmmGroup(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items);
+    try emitQmmNaxGroup(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items);
 
     try zw.writeAll(
         "\nconst GraphMathModeEntry = struct {\n" ++
@@ -791,6 +843,8 @@ pub fn main(init: std.process.Init) !void {
         quant_graphs.GRAPHS,
         dflash2_graphs.GRAPHS,
         nax_bf16_graphs.GRAPHS,
+        bmm_graphs.GRAPHS,
+        qmm_nax_graphs.GRAPHS,
     }) |group_graphs| {
         inline for (group_graphs) |entry| {
             const rid = entry.graph.single.id();

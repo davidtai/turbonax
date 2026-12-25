@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Portions adapted from Apple MLX mlx/backend/metal/kernels/quantized_nax.h,
+// Copyright (c) 2023-2026 Apple Inc. (MIT License, see LICENSE-MIT and NOTICE).
+//
+// Composable Apple Metal 4.0 Tiled-Weight BF16 NAX Prefill Core (`LaneQmmTiledPrefillCore`).
+//
+// Computes `Y[M, N] = X[M, K] @ dequant(W_tiled, ST, BT)^T` in `bfloat16` for prompt-width
+// or unaligned-view calls over weights reordered by `tileWeightHost` (`BITS in {4, 5, 6, 8}`,
+// `GS = 64`, `NT in {32, 64}`), using pure `mpp::tensor_ops::matmul2d` (zero `mlx::steel`
+// dependency) with identical 16x32x16 subtile MMA order to MLX `tile_matmad_nax`.
+//
+// Zero-overhead KGDAG decomposition:
+//   - `in` slot (`Loader`): compile-time `(kBits, kBm)` trait struct (`4,5,6,8` x `32,64`).
+//   - `store` slot (`Store`): `LaneQmmStoreBf16`.
+//   - Runtime parameters carry `(m_dim, n_dim, k_dim, n_tot, r0, nt_shift)`.
+//
+// Bit-identical to TurboNAX v1 `src/qmm/lane_qmm_prefill.metal`.
+// Threadgroup memory: `64 * 72 * 2 = 9,216 B`. Zero stack allocas.
+
+#ifndef QS_LANE_QMM_TILED_PREFILL_CORE_QKH_HPP
+#define QS_LANE_QMM_TILED_PREFILL_CORE_QKH_HPP
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+#include <metal_stdlib>
+#endif
+
+namespace qs_hooks {
+
+#define QS_DEFINE_LANE_PREFILL_LOADER(Name, Bits, Bm) \
+    struct Name { \
+        QS_STATIC_CONSTEXPR int kBits = Bits; \
+        QS_STATIC_CONSTEXPR int kBm = Bm; \
+        template <typename CtxT> \
+        static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { \
+            (void)ctx; \
+            return 0.0f; \
+        } \
+    }
+
+QS_DEFINE_LANE_PREFILL_LOADER(LanePrefillB4Bm32, 4, 32);
+QS_DEFINE_LANE_PREFILL_LOADER(LanePrefillB4Bm64, 4, 64);
+QS_DEFINE_LANE_PREFILL_LOADER(LanePrefillB5Bm32, 5, 32);
+QS_DEFINE_LANE_PREFILL_LOADER(LanePrefillB5Bm64, 5, 64);
+QS_DEFINE_LANE_PREFILL_LOADER(LanePrefillB6Bm32, 6, 32);
+QS_DEFINE_LANE_PREFILL_LOADER(LanePrefillB6Bm64, 6, 64);
+QS_DEFINE_LANE_PREFILL_LOADER(LanePrefillB8Bm32, 8, 32);
+QS_DEFINE_LANE_PREFILL_LOADER(LanePrefillB8Bm64, 8, 64);
+
+#undef QS_DEFINE_LANE_PREFILL_LOADER
+
+} // namespace qs_hooks
+
+namespace qs_cores {
+
+struct LaneQmmTiledPrefillCore {
+    QS_STATIC_CONSTEXPR int kBk = 64;
+    QS_STATIC_CONSTEXPR int kBn = 64;
+    QS_STATIC_CONSTEXPR int kBkPadded = 72;
+    QS_STATIC_CONSTEXPR int kSmemBytes = kBn * kBkPadded * 2; // 9,216 B
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename CTA>
+    static QS_DEVICE QS_FORCEINLINE void load_a16x16(
+        thread CTA& ct_a,
+        const device bfloat* x_base,
+        int K,
+        int k_off,
+        int row_off,
+        int fm,
+        int fn,
+        int sgp_sm,
+        bool aligned_m
+    ) {
+        const int r0 = row_off + fm;
+        const int r1 = row_off + fm + 8;
+        if (aligned_m) {
+            const device bfloat* p0 = x_base + int64_t(r0) * K + k_off + fn;
+            const device bfloat* p1 = x_base + int64_t(r1) * K + k_off + fn;
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 4; ++j) {
+                ct_a[j] = p0[j];
+                ct_a[4 + j] = p1[j];
+            }
+        } else {
+            if (r0 < sgp_sm) {
+                const device bfloat* p0 = x_base + int64_t(r0) * K + k_off + fn;
+                #pragma clang loop unroll(full)
+                for (short j = 0; j < 4; ++j) ct_a[j] = p0[j];
+            } else {
+                #pragma clang loop unroll(full)
+                for (short j = 0; j < 4; ++j) ct_a[j] = bfloat(0.0f);
+            }
+            if (r1 < sgp_sm) {
+                const device bfloat* p1 = x_base + int64_t(r1) * K + k_off + fn;
+                #pragma clang loop unroll(full)
+                for (short j = 0; j < 4; ++j) ct_a[4 + j] = p1[j];
+            } else {
+                #pragma clang loop unroll(full)
+                for (short j = 0; j < 4; ++j) ct_a[4 + j] = bfloat(0.0f);
+            }
+        }
+    }
+
+    template <typename CTB>
+    static QS_DEVICE QS_FORCEINLINE void load_b32x16(
+        thread CTB& ct_b,
+        const threadgroup bfloat* ws_tn,
+        int k_off,
+        int fm,
+        int fn
+    ) {
+        // Right operand is transposed (32 cols x 16 k): two 16x16 fragments stacked in ct_b[0..7], [8..15].
+        const threadgroup bfloat* p0 = ws_tn + (fm + 0) * kBkPadded + k_off + fn;
+        const threadgroup bfloat* p1 = ws_tn + (fm + 8) * kBkPadded + k_off + fn;
+        const threadgroup bfloat* p2 = ws_tn + (fm + 16) * kBkPadded + k_off + fn;
+        const threadgroup bfloat* p3 = ws_tn + (fm + 24) * kBkPadded + k_off + fn;
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 4; ++j) {
+            ct_b[0 + j] = p0[j];
+            ct_b[4 + j] = p1[j];
+            ct_b[8 + j] = p2[j];
+            ct_b[12 + j] = p3[j];
+        }
+    }
+
+    template <typename CTC>
+    static QS_DEVICE QS_FORCEINLINE void store_c16x32(
+        thread const CTC& ct_c,
+        device bfloat* y_base,
+        int N,
+        int row_off,
+        int fm,
+        int fn,
+        int sgp_sm,
+        int sgp_sn,
+        bool aligned_mn
+    ) {
+        const int r0 = row_off + fm;
+        const int r1 = row_off + fm + 8;
+        const int c0 = fn;
+        const int c1 = 16 + fn;
+        if (aligned_mn) {
+            device bfloat* d0 = y_base + int64_t(r0) * N;
+            device bfloat* d1 = y_base + int64_t(r1) * N;
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 4; ++j) {
+                d0[c0 + j] = static_cast<bfloat>(ct_c[0 + j]);
+                d1[c0 + j] = static_cast<bfloat>(ct_c[4 + j]);
+                d0[c1 + j] = static_cast<bfloat>(ct_c[8 + j]);
+                d1[c1 + j] = static_cast<bfloat>(ct_c[12 + j]);
+            }
+        } else {
+            if (r0 < sgp_sm) {
+                device bfloat* d0 = y_base + int64_t(r0) * N;
+                #pragma clang loop unroll(full)
+                for (short j = 0; j < 4; ++j) {
+                    if (c0 + int(j) < sgp_sn) d0[c0 + j] = static_cast<bfloat>(ct_c[0 + j]);
+                    if (c1 + int(j) < sgp_sn) d0[c1 + j] = static_cast<bfloat>(ct_c[8 + j]);
+                }
+            }
+            if (r1 < sgp_sm) {
+                device bfloat* d1 = y_base + int64_t(r1) * N;
+                #pragma clang loop unroll(full)
+                for (short j = 0; j < 4; ++j) {
+                    if (c0 + int(j) < sgp_sn) d1[c0 + j] = static_cast<bfloat>(ct_c[4 + j]);
+                    if (c1 + int(j) < sgp_sn) d1[c1 + j] = static_cast<bfloat>(ct_c[12 + j]);
+                }
+            }
+        }
+    }
+#endif
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) qs_smem
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        using namespace mpp::tensor_ops;
+        using Loader = typename Binding::in_t;
+        constexpr int BITS = Loader::kBits;
+        constexpr int BM = Loader::kBm;
+        constexpr int BK = kBk;
+        constexpr int BN = kBn;
+        constexpr int BK_padded = kBkPadded;
+        constexpr int WM = 2;
+        constexpr int WN = 2;
+        constexpr int SM = BM / WM;  // 16 or 32
+        constexpr int SN = BN / WN;  // 32
+        constexpr int TM = SM / 16;  // 1 or 2
+        constexpr int GB = 8 * BITS; // bytes per column per 64-group
+
+        const uint simd_gid = QS_HW_WARP_ID();
+        const uint simd_lid = QS_HW_LANE_ID();
+        const int tidx = int(simd_gid * 32u + simd_lid);
+
+        const int M = int(p.qs__op_m_dim);
+        const int N = int(p.qs__op_n_dim);
+        const int K = int(p.qs__op_k_dim);
+        const int NTOT = int(p.qs__op_n_tot);
+        const int R0 = int(p.qs__op_r0);
+        const uint nt_shift = p.qs__op_nt_shift; // 5 (NT=32) or 6 (NT=64)
+        const int NT = 1 << int(nt_shift);
+        const int nt_mask = NT - 1;
+        const int KG = K >> 6;
+        const int half_kg = KG >> 1;
+
+        threadgroup bfloat* Ws = reinterpret_cast<threadgroup bfloat*>(qs_smem);
+        const int y_row = int(QS_BLOCK_IDX_Y()) * BM;
+        const int y_col = int(QS_BLOCK_IDX_X()) * BN;
+
+        const int bi = tidx >> 1;
+        const int bj = (tidx & 1) * (GB >> 1);
+        const bool row_ok = (y_col + bi) < N;
+        const int nrow = R0 + y_col + bi;
+
+        const device uint8_t* W_u8 = reinterpret_cast<const device uint8_t*>(b.qs__op_w_q);
+        const device bfloat* ST = reinterpret_cast<const device bfloat*>(b.qs__op_st_in);
+        const device bfloat* BT = reinterpret_cast<const device bfloat*>(b.qs__op_bt_in);
+        const device bfloat* X = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
+        device bfloat* Y = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
+
+        const device uint8_t* wsrc = W_u8 +
+            int64_t(nrow >> int(nt_shift)) * int64_t(KG) * int64_t(NT * GB) +
+            int64_t(nrow & nt_mask) * int64_t(GB) + bj;
+        threadgroup bfloat* wdst = Ws + bi * BK_padded + (tidx & 1) * 32;
+
+        const int tm = SM * int(simd_gid >> 1);
+        const int tn = SN * int(simd_gid & 1u);
+        const int sgp_sm = metal::min(SM, M - (y_row + tm));
+        const int sgp_sn = metal::min(SN, N - (y_col + tn));
+        const bool aligned_m = (sgp_sm == SM);
+        const bool aligned_mn = aligned_m && (sgp_sn == SN);
+
+        const short qid = short(simd_lid >> 2);
+        const int fm = int((qid & 4) | short((simd_lid >> 1) & 3));
+        const int fn = int(((qid & 2) | short(simd_lid & 1)) * 4);
+
+        const device bfloat* x_sg = X + int64_t(y_row + tm) * K;
+        const threadgroup bfloat* ws_tn = Ws + tn * BK_padded;
+
+        constexpr auto desc = matmul2d_descriptor(
+            16, 32, 16, false, true, true,
+            matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, metal::execution_simdgroup> op;
+        auto ct_a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto ct_b = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto ct_c0 = op.template get_destination_cooperative_tensor<
+            metal::remove_addrspace_t<decltype(ct_a)>,
+            metal::remove_addrspace_t<decltype(ct_b)>, float>();
+        auto ct_c1 = op.template get_destination_cooperative_tensor<
+            metal::remove_addrspace_t<decltype(ct_a)>,
+            metal::remove_addrspace_t<decltype(ct_b)>, float>();
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 16; ++i) {
+            ct_c0[i] = 0.0f;
+            if constexpr (TM > 1) ct_c1[i] = 0.0f;
+        }
+
+        for (int g = 0; g < KG; ++g) {
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            if (row_ok) {
+                const device bfloat* sb = (g < half_kg ? ST : BT) +
+                    (size_t(g - (g < half_kg ? 0 : half_kg)) * size_t(NTOT) + size_t(nrow)) * 2u;
+                const float s = float(sb[0]);
+                const float bv = float(sb[1]);
+                const device uint8_t* w = wsrc + int64_t(g) * int64_t(NT * GB);
+                if constexpr (BITS == 4) {
+                    const float s_hi = s / 16.0f;
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < 16; ++i) {
+                        const uint8_t byte = w[i];
+                        wdst[2 * i] = static_cast<bfloat>(s * float(byte & 0x0fu) + bv);
+                        wdst[2 * i + 1] = static_cast<bfloat>(s_hi * float(byte & 0xf0u) + bv);
+                    }
+                } else {
+                    constexpr uint32_t mask = (1u << BITS) - 1u;
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < 32; ++i) {
+                        const int bit = i * BITS;
+                        const int by = bit >> 3;
+                        const int sh = bit & 7;
+                        const uint32_t hi = (sh + BITS > 8) ? (uint32_t(w[by + 1]) << 8) : 0u;
+                        const uint32_t code = ((uint32_t(w[by]) | hi) >> sh) & mask;
+                        wdst[i] = static_cast<bfloat>(float(code) * s + bv);
+                    }
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 32; ++i) wdst[i] = bfloat(0.0f);
+            }
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            // Exact same order as MLX `tile_matmad_nax`:
+            // for kk1 in {0, 32}: for mm in {0..TM-1}: for kk in {0, 16}: mma(C[mm], A[mm,kk], B[kk])
+            #pragma clang loop unroll(disable)
+            for (int kk1 = 0; kk1 < BK; kk1 += 32) {
+                load_a16x16(ct_a, x_sg, K, kk1 + 0, 0, fm, fn, sgp_sm, aligned_m);
+                load_b32x16(ct_b, ws_tn, kk1 + 0, fm, fn);
+                op.run(ct_a, ct_b, ct_c0);
+
+                load_a16x16(ct_a, x_sg, K, kk1 + 16, 0, fm, fn, sgp_sm, aligned_m);
+                load_b32x16(ct_b, ws_tn, kk1 + 16, fm, fn);
+                op.run(ct_a, ct_b, ct_c0);
+
+                if constexpr (TM > 1) {
+                    load_a16x16(ct_a, x_sg, K, kk1 + 0, 16, fm, fn, sgp_sm, aligned_m);
+                    load_b32x16(ct_b, ws_tn, kk1 + 0, fm, fn);
+                    op.run(ct_a, ct_b, ct_c1);
+
+                    load_a16x16(ct_a, x_sg, K, kk1 + 16, 16, fm, fn, sgp_sm, aligned_m);
+                    load_b32x16(ct_b, ws_tn, kk1 + 16, fm, fn);
+                    op.run(ct_a, ct_b, ct_c1);
+                }
+            }
+            x_sg += BK;
+        }
+
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        device bfloat* y_sg = Y + int64_t(y_row + tm) * N + (y_col + tn);
+        store_c16x32(ct_c0, y_sg, N, 0, fm, fn, sgp_sm, sgp_sn, aligned_mn);
+        if constexpr (TM > 1) {
+            store_c16x32(ct_c1, y_sg, N, 16, fm, fn, sgp_sm, sgp_sn, aligned_mn);
+        }
+#else
+        (void)b;
+        (void)p;
+        (void)qs_smem;
+#endif
+    }
+};
+
+} // namespace qs_cores
+
+#endif // QS_LANE_QMM_TILED_PREFILL_CORE_QKH_HPP

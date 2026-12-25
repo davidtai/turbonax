@@ -188,6 +188,18 @@ pub fn build(b: *std.Build) void {
         .optimize = .debug,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
+    const bmm_host_graphs = b.createModule(.{
+        .root_source_file = b.path("groups/bmm/src/graphs.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
+    const qmm_nax_host_graphs = b.createModule(.{
+        .root_source_file = b.path("groups/qmm_nax/src/graphs.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
 
     const sign_lut_host_mod = b.createModule(.{
         .root_source_file = b.path("src/w8a8/sign_lut.zig"),
@@ -217,6 +229,8 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quant_graphs", .module = quant_host_graphs },
                 .{ .name = "dflash2_graphs", .module = dflash2_host_graphs },
                 .{ .name = "nax_bf16_graphs", .module = nax_bf16_host_graphs },
+                .{ .name = "bmm_graphs", .module = bmm_host_graphs },
+                .{ .name = "qmm_nax_graphs", .module = qmm_nax_host_graphs },
                 .{ .name = "sign_lut", .module = sign_lut_host_mod },
                 .{ .name = "served_dispatch_table", .module = served_table_host_mod },
             },
@@ -322,6 +336,26 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
     });
+    const bmm_mod = b.addModule("turbonax_bmm", .{
+        .root_source_file = b.path("groups/bmm/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    const qmm_nax_mod = b.addModule("turbonax_qmm_nax", .{
+        .root_source_file = b.path("groups/qmm_nax/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
 
     // v2 host unit tests (fail-closed BM/N/K/dtype contracts + comptime ABI).
     const group_test_runner: ?std.Build.Step.Compile.TestRunner = if (v2_filters.len == 0)
@@ -407,6 +441,26 @@ pub fn build(b: *std.Build) void {
     const run_nax_bf16_unit = b.addRunArtifact(nax_bf16_unit_test);
     v2_step.dependOn(&run_nax_bf16_unit.step);
     step.dependOn(&run_nax_bf16_unit.step);
+
+    const bmm_unit_test = b.addTest(.{
+        .name = "turbonax-bmm-test",
+        .root_module = bmm_mod,
+        .filters = v2_filters,
+        .test_runner = group_test_runner,
+    });
+    const run_bmm_unit = b.addRunArtifact(bmm_unit_test);
+    v2_step.dependOn(&run_bmm_unit.step);
+    step.dependOn(&run_bmm_unit.step);
+
+    const qmm_nax_unit_test = b.addTest(.{
+        .name = "turbonax-qmm-nax-test",
+        .root_module = qmm_nax_mod,
+        .filters = v2_filters,
+        .test_runner = group_test_runner,
+    });
+    const run_qmm_nax_unit = b.addRunArtifact(qmm_nax_unit_test);
+    v2_step.dependOn(&run_qmm_nax_unit.step);
+    step.dependOn(&run_qmm_nax_unit.step);
 
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{
@@ -1671,6 +1725,80 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm_gate.has_side_effects = true;
     gpu_oq4e_gdn_attn_lm_gate_step.dependOn(&run_oq4e_gdn_attn_lm_gate.step);
 
+    // Package B (bmm + qmm_nax: vqmm_nax, qmv_nax2, qmm_2b_int8, lane_qmm) GPU 0-ULP Parity, Mutants & A/B/B/A Gate
+    const pkg_b_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_pkg_b_qmm_bmm_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_bmm", .module = bmm_mod },
+            .{ .name = "turbonax_qmm_nax", .module = qmm_nax_mod },
+        },
+    });
+    pkg_b_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_bmm_metal", .{ .root_source_file = b.path("src/batched/bmm.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_vqmm_nax_metal", .{ .root_source_file = b.path("src/linear/vqmm_nax.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_qmv_nax2_narrow_metal", .{ .root_source_file = b.path("src/qmm/qmv_nax2_narrow.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_qmm_int8_quant_metal", .{ .root_source_file = b.path("src/qmm/qmm_int8_quant.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_qmm_int8_rotq_metal", .{ .root_source_file = b.path("src/qmm/qmm_int8_rotq.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_qmm_int8_metal", .{ .root_source_file = b.path("src/qmm/qmm_int8.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_lane_row_sums_metal", .{ .root_source_file = b.path("src/qmm/lane_qmm_row_sums.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_lane_row_sum_g_metal", .{ .root_source_file = b.path("src/qmm/lane_qmm_row_sum_g.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_lane_narrow_head_metal", .{ .root_source_file = b.path("src/qmm/lane_qmm_narrow_head.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_lane_narrow_body_metal", .{ .root_source_file = b.path("src/qmm/lane_qmm_narrow_body.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_lane_coop_head_metal", .{ .root_source_file = b.path("src/qmm/lane_qmm_coop_head.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_lane_coop_body_metal", .{ .root_source_file = b.path("src/qmm/lane_qmm_coop_body.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_lane_prefill_metal", .{ .root_source_file = b.path("src/qmm/lane_qmm_prefill.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_lane_int8_quant_metal", .{ .root_source_file = b.path("src/qmm/lane_qmm_int8_quant.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_lane_int8_head_metal", .{ .root_source_file = b.path("src/qmm/lane_qmm_int8_head.metal") });
+    pkg_b_gate_mod.addAnonymousImport("v1_lane_int8_metal", .{ .root_source_file = b.path("src/qmm/lane_qmm_int8.metal") });
+    const pkg_b_steel_wf = b.addWriteFiles();
+    var v1_steel_defines_path: std.Build.LazyPath = pkg_b_steel_wf.add("empty_defines.h", "");
+    var v1_steel_tt_path: std.Build.LazyPath = pkg_b_steel_wf.add("empty_tt.h", "");
+    var v1_steel_ic_path: std.Build.LazyPath = pkg_b_steel_wf.add("empty_ic.h", "");
+    var v1_steel_nax_path: std.Build.LazyPath = pkg_b_steel_wf.add("empty_nax.h", "");
+    if (v1_kit_dir) |dir| {
+        v1_steel_defines_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "lib/mlx-src/mlx/backend/metal/kernels/steel/defines.h" }) };
+        v1_steel_tt_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "lib/mlx-src/mlx/backend/metal/kernels/steel/utils/type_traits.h" }) };
+        v1_steel_ic_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "lib/mlx-src/mlx/backend/metal/kernels/steel/utils/integral_constant.h" }) };
+        v1_steel_nax_path = .{ .cwd_relative = b.pathJoin(&.{ dir, "lib/mlx-src/mlx/backend/metal/kernels/steel/gemm/nax.h" }) };
+    } else if (fetch) {
+        const kit = b.dependencyLazy("mlx_serve_kit", .{}) catch return;
+        v1_steel_defines_path = kit.path("lib/mlx-src/mlx/backend/metal/kernels/steel/defines.h");
+        v1_steel_tt_path = kit.path("lib/mlx-src/mlx/backend/metal/kernels/steel/utils/type_traits.h");
+        v1_steel_ic_path = kit.path("lib/mlx-src/mlx/backend/metal/kernels/steel/utils/integral_constant.h");
+        v1_steel_nax_path = kit.path("lib/mlx-src/mlx/backend/metal/kernels/steel/gemm/nax.h");
+    }
+    pkg_b_gate_mod.addAnonymousImport("v1_steel_defines_h", .{ .root_source_file = v1_steel_defines_path });
+    pkg_b_gate_mod.addAnonymousImport("v1_steel_type_traits_h", .{ .root_source_file = v1_steel_tt_path });
+    pkg_b_gate_mod.addAnonymousImport("v1_steel_integral_h", .{ .root_source_file = v1_steel_ic_path });
+    pkg_b_gate_mod.addAnonymousImport("v1_steel_nax_h", .{ .root_source_file = v1_steel_nax_path });
+
+    const pkg_b_parity_test = addStrictTest(b, .{
+        .name = "turbonax-pkg-b-parity",
+        .root_module = pkg_b_gate_mod,
+        .filters = &.{"gpu-pkg-b-parity:"},
+    });
+    const pkg_b_gate_test = addStrictTest(b, .{
+        .name = "turbonax-pkg-b-gate",
+        .root_module = pkg_b_gate_mod,
+        .filters = &.{"gpu-pkg-b-gate:"},
+    });
+    const gpu_pkg_b_compile_step = b.step("gpu-pkg-b-compile", "Compile Package B (bmm + qmm_nax) GPU parity and speed gate");
+    gpu_pkg_b_compile_step.dependOn(&b.addInstallArtifact(pkg_b_parity_test, .{}).step);
+    gpu_pkg_b_compile_step.dependOn(&b.addInstallArtifact(pkg_b_gate_test, .{}).step);
+
+    const gpu_pkg_b_parity_step = b.step("gpu-pkg-b-parity", "Run Package B (bmm + qmm_nax) 0-ULP GPU parity vs v1 + mutants");
+    const run_pkg_b_parity = b.addRunArtifact(pkg_b_parity_test);
+    run_pkg_b_parity.has_side_effects = true;
+    gpu_pkg_b_parity_step.dependOn(&run_pkg_b_parity.step);
+
+    const gpu_pkg_b_gate_step = b.step("gpu-pkg-b-gate", "Run Package B (bmm + qmm_nax) paired A/B/B/A speed gate vs v1");
+    const run_pkg_b_gate = b.addRunArtifact(pkg_b_gate_test);
+    run_pkg_b_gate.has_side_effects = true;
+    gpu_pkg_b_gate_step.dependOn(&run_pkg_b_gate.step);
+
     // Qwen4 Staging-Retirement Ports GPU Parity & Core-Math Mutant Gate (8 functions across quant/gdn/hc)
     // Lazy test-only `-Dstaging-ab` pulls the real `b07cbc0f` `turbonax_qwen4` module for 0-ULP A/B & speed gates.
     const fetch_staging = b.option(bool, "staging-ab", "Fetch lazy b07cbc0f turbonax_staging baseline for gpu-qwen4-staging-ports-* 0-ULP A/B and speed gates") orelse false;
@@ -1781,6 +1909,7 @@ pub fn build(b: *std.Build) void {
         qsa_decode_tree_mod,
         oq4e_gdn_attn_lm_mod,
         oq4e_verify_parity_mod,
+        pkg_b_gate_mod,
     }) |gate_mod| {
         gate_mod.addImport("microbench_core", mb_core_mod);
     }

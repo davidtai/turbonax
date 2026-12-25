@@ -90,10 +90,13 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "src/qmm/lane_qmm_int8_head.metal", .class = .mlx_derived },
     .{ .path = "src/qmm/lane_qmm_int8.metal", .class = .mlx_derived },
     .{ .path = "src/qmm/lane_qmm_int8_quant.metal", .class = .mlx_derived },
-    // MLX-derived files under groups/ (3 files)
+    // MLX-derived files under groups/
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_row_exact_qmv_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp", .class = .mlx_derived },
+    .{ .path = "groups/qmm_nax/kernels/lane_qmm_tiled_prefill_core.qkh.hpp", .class = .mlx_derived },
+    .{ .path = "groups/qmm_nax/kernels/lane_qmm_int8_quant_core.qkh.hpp", .class = .mlx_derived },
+    .{ .path = "groups/qmm_nax/kernels/lane_qmm_int8_prefill_core.qkh.hpp", .class = .mlx_derived },
     // Original kernels under src/ mentioning MLX only for runtime binding, oMLX namespace, or matching order
     .{ .path = "src/attention/nax_attention_256q8_entry.metal", .class = .original_matches_order },
     .{ .path = "src/attention/nax_attention_entry.metal", .class = .original_matches_order },
@@ -127,6 +130,8 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "groups/nax_int8/kernels/moe_rot_router_gate_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/moe_router_softmax_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/nax_w8a16_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/qmm_nax/kernels/lane_qmm_coop_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/qmm_nax/kernels/lane_qmm_narrow_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/qsa/kernels/qsa_attn_prefill_qkv_prep_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/qsa/kernels/qsa_decode_core.qkh.hpp", .class = .original_matches_order },
