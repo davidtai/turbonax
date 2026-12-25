@@ -1705,6 +1705,84 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_attn_qkv_prep_dir.metal",
         .file_mut = "air_attn_qkv_prep_mut.metal",
     },
+    // Proof 38: HC Affine Q8-G64 Decode Launch 1 (`HcAffineQ8G64L1Core`).
+    .{
+        .name = "hc_affine_q8g64_l1_write_inj_rps1",
+        .filename = "hc_affine_q8g64_l1_write_inj_rps1_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__hc_affine_q8g64_l1_write_inj_rps1(",
+        .gen_fn = "qs_fus__hc_affine_q8g64_l1_write_inj_rps1",
+        .dir_fn = "qs_direct__hc_affine_q8g64_l1_write_inj_rps1",
+        .direct_tail =
+        \\struct QsDirectHcAffineQ8G64L1Binding {
+        \\    typedef ::qs_hooks::HcAffineQ8L1WriteWithInjRps1Loader in_t;
+        \\    typedef ::qs_hooks::HcAffineQ8L1WriteStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__hc_affine_q8g64_l1_write_inj_rps1(
+        \\    QS_BUF_IN(qs_bf16, qs__op_h_in, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_norm_w, 1),
+        \\    QS_BUF_IN(qs_u32, qs__op_down_w, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_down_s, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_down_b, 4),
+        \\    QS_BUF_IN(qs_u32, qs__op_inject_w, 5),
+        \\    QS_BUF_IN(qs_bf16, qs__op_inject_s, 6),
+        \\    QS_BUF_IN(qs_bf16, qs__op_inject_b, 7),
+        \\    QS_BUF_IN(qs_bf16, qs__op_prev_out, 8),
+        \\    QS_BUF_IN(qs_bf16, qs__op_prev_inj, 9),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_h_next, 10),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_xn, 11),
+        \\    QS_BUF_OUT(float, qs__op_parts, 12),
+        \\    QS_PARAM(::qs_gen__hc_affine_q8g64_l1_write_inj_rps1__metal::Params, qs__params, 13)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__hc_affine_q8g64_l1_write_inj_rps1__metal::Bindings qs__b = { qs__op_h_in, qs__op_norm_w, qs__op_down_w, qs__op_down_s, qs__op_down_b, qs__op_inject_w, qs__op_inject_s, qs__op_inject_b, qs__op_prev_out, qs__op_prev_inj, qs__op_h_next, qs__op_xn, qs__op_parts };
+        \\    QS_SHARED(qs_native_bf16, qs__tg_xs, 2048u) __attribute__((aligned(16)));
+        \\    QS_SHARED(float, qs__tg_npart, 8u) __attribute__((aligned(16)));
+        \\    ::qs_cores::HcAffineQ8G64L1Core::template run<QsDirectHcAffineQ8G64L1Binding>(qs__b, qs__params, qs__tg_xs, qs__tg_npart QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "r0 += qdotU8x8(wq, x0, x1, float(sp[0]), float(bp[0]), sum);",
+        .mut_replacement = "r0 += qdotU8x8(wq, x0, x1, float(sp[0]), float(bp[0]), sum) + 1.0f;",
+        .file_gen = "air_hc_affine_q8g64_l1_gen.metal",
+        .file_dir = "air_hc_affine_q8g64_l1_dir.metal",
+        .file_mut = "air_hc_affine_q8g64_l1_mut.metal",
+    },
+    // Proof 39: HC Affine Q8-G64 Decode Launch 2 (`HcAffineQ8G64L2Core`).
+    .{
+        .name = "hc_affine_q8g64_l2_inj_no32",
+        .filename = "hc_affine_q8g64_l2_inj_no32_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__hc_affine_q8g64_l2_inj_no32(",
+        .gen_fn = "qs_fus__hc_affine_q8g64_l2_inj_no32",
+        .dir_fn = "qs_direct__hc_affine_q8g64_l2_inj_no32",
+        .direct_tail =
+        \\struct QsDirectHcAffineQ8G64L2Binding {
+        \\    typedef ::qs_hooks::HcAffineQ8L2WithInjNo32Loader in_t;
+        \\    typedef ::qs_hooks::HcAffineQ8L2WithInjStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__hc_affine_q8g64_l2_inj_no32(
+        \\    QS_BUF_IN(qs_bf16, qs__op_xn, 0),
+        \\    QS_BUF_IN(float, qs__op_parts, 1),
+        \\    QS_BUF_IN(qs_u32, qs__op_up_w, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_up_s, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_up_b, 4),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_mixed, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_inj, 6),
+        \\    QS_PARAM(::qs_gen__hc_affine_q8g64_l2_inj_no32__metal::Params, qs__params, 7)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__hc_affine_q8g64_l2_inj_no32__metal::Bindings qs__b = { qs__op_xn, qs__op_parts, qs__op_up_w, qs__op_up_s, qs__op_up_b, qs__op_mixed, qs__op_inj };
+        \\    QS_SHARED(qs_native_bf16, qs__tg_acts, 256u) __attribute__((aligned(16)));
+        \\    QS_SHARED(float, qs__tg_q, 1056u) __attribute__((aligned(16)));
+        \\    ::qs_cores::HcAffineQ8G64L2Core::template run<QsDirectHcAffineQ8G64L2Binding>(qs__b, qs__params, qs__tg_acts, qs__tg_q QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(v / float(HC))",
+        .mut_replacement = "bfloat(v / float(HC) + 1.0f)",
+        .file_gen = "air_hc_affine_q8g64_l2_gen.metal",
+        .file_dir = "air_hc_affine_q8g64_l2_dir.metal",
+        .file_mut = "air_hc_affine_q8g64_l2_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {
