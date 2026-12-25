@@ -12,8 +12,9 @@
 //!      (`I8-H<H>-B<H>F`) and `.row` (`I8-H<H>-RF`) and all `K` regimes — 0-ULP bit-exact against
 //!      BOTH `src/pack/retrofit.zig` + `w8a8_block_f64.quantize` AND verbatim v1
 //!      `src/w8a8/hint8_convert_linear.metal`, plus zero-row `FLOOR_S=1e-20f`.
-//!   3. Compiled core-math GPU mutants killed (6/6) via `harness.runGpuMutantSuite` (with
-//!      dual-sentinel unmutated positive controls and strict non-sentinel kill counts).
+//!   3. Compiled core-math GPU mutants killed (9/9) via `harness.runGpuMutantSuite` (with
+//!      dual-sentinel unmutated positive controls and strict non-sentinel kill counts) plus
+//!      explicit dropped-row verification for the bank block-core grid stride (`* 8u -> * 4u`).
 //!   4. Paired `A/B/B/A` speed gate vs verbatim v1 `hint8_convert_{bank,linear}.metal` via
 //!      `harness.SpeedGateTracker` (for M5 Ultra execution).
 
@@ -604,6 +605,8 @@ test "gpu-hint8-convert-parity: 1/3 bank converters (NVFP4, MXFP8, affine8 bf16/
         .{ .src = .nvfp4, .e = 2, .n = 5, .k = 512, .h = 256, .g = 16, .dt = .uint8, .bias = false },
         .{ .src = .nvfp4, .e = 2, .n = 3, .k = 256, .h = 64, .g = 16, .dt = .uint8, .bias = false },
         .{ .src = .nvfp4, .e = 1, .n = 5, .k = 384, .h = 128, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 2, .n = 3, .k = 512, .h = 128, .g = 16, .dt = .uint8, .bias = false },
+        .{ .src = .nvfp4, .e = 3, .n = 5, .k = 256, .h = 256, .g = 16, .dt = .uint8, .bias = false },
         .{ .src = .nvfp4, .e = 1, .n = 5, .k = 768, .h = 256, .g = 16, .dt = .uint8, .bias = false },
         .{ .src = .nvfp4, .e = 2, .n = 3, .k = 1024, .h = 256, .g = 16, .dt = .uint8, .bias = false },
         .{ .src = .nvfp4, .e = 1, .n = 3, .k = 1536, .h = 256, .g = 16, .dt = .uint8, .bias = false },
@@ -613,12 +616,18 @@ test "gpu-hint8-convert-parity: 1/3 bank converters (NVFP4, MXFP8, affine8 bf16/
         .{ .src = .nvfp4, .e = 1, .n = 2, .k = 8192, .h = 256, .g = 16, .dt = .uint8, .bias = false },
         .{ .src = .nvfp4, .e = 1, .n = 2, .k = 16640, .h = 256, .g = 16, .dt = .uint8, .bias = false },
         .{ .src = .mxfp8, .e = 2, .n = 3, .k = 192, .h = 64, .g = 32, .dt = .uint8, .bias = false },
+        .{ .src = .mxfp8, .e = 2, .n = 3, .k = 1024, .h = 128, .g = 32, .dt = .uint8, .bias = false },
         .{ .src = .mxfp8, .e = 2, .n = 3, .k = 1152, .h = 128, .g = 32, .dt = .uint8, .bias = false },
         .{ .src = .mxfp8, .e = 2, .n = 5, .k = 512, .h = 256, .g = 32, .dt = .uint8, .bias = false },
         .{ .src = .mxfp8, .e = 2, .n = 3, .k = 2048, .h = 256, .g = 32, .dt = .uint8, .bias = false },
         .{ .src = .mxfp8, .e = 1, .n = 2, .k = 8192, .h = 256, .g = 32, .dt = .uint8, .bias = false },
         .{ .src = .affine8, .e = 2, .n = 3, .k = 256, .h = 64, .g = 16, .dt = .bfloat16, .bias = false },
+        .{ .src = .affine8, .e = 4, .n = 5, .k = 128, .h = 128, .g = 32, .dt = .bfloat16, .bias = true },
+        .{ .src = .affine8, .e = 2, .n = 3, .k = 512, .h = 128, .g = 32, .dt = .bfloat16, .bias = true },
+        .{ .src = .affine8, .e = 2, .n = 3, .k = 1024, .h = 128, .g = 64, .dt = .float16, .bias = false },
         .{ .src = .affine8, .e = 2, .n = 5, .k = 512, .h = 256, .g = 64, .dt = .bfloat16, .bias = true },
+        .{ .src = .affine8, .e = 2, .n = 3, .k = 768, .h = 256, .g = 48, .dt = .bfloat16, .bias = true },
+        .{ .src = .affine8, .e = 2, .n = 3, .k = 768, .h = 256, .g = 96, .dt = .float16, .bias = true },
         .{ .src = .affine8, .e = 2, .n = 3, .k = 1152, .h = 128, .g = 32, .dt = .bfloat16, .bias = true },
         .{ .src = .affine8, .e = 1, .n = 3, .k = 2048, .h = 256, .g = 128, .dt = .float16, .bias = false },
         .{ .src = .affine8, .e = 1, .n = 3, .k = 4096, .h = 256, .g = 64, .dt = .float16, .bias = true },
@@ -656,16 +665,20 @@ test "gpu-hint8-convert-parity: 2/3 linear converters (MXFP8, affine8 bf16/f16 x
         .{ .src = .mxfp8, .lay = .block, .n = 11, .k = 1152, .g = 32, .dt = .uint8, .bias = false, .zero0 = true },
         .{ .src = .mxfp8, .lay = .block, .n = 17, .k = 2048, .g = 32, .dt = .uint8, .bias = false, .zero0 = false },
         .{ .src = .mxfp8, .lay = .row, .n = 13, .k = 192, .g = 32, .dt = .uint8, .bias = false, .zero0 = false },
+        .{ .src = .mxfp8, .lay = .row, .n = 7, .k = 896, .g = 32, .dt = .uint8, .bias = false, .zero0 = false },
         .{ .src = .mxfp8, .lay = .row, .n = 9, .k = 1152, .g = 32, .dt = .uint8, .bias = false, .zero0 = true },
         .{ .src = .mxfp8, .lay = .row, .n = 7, .k = 2048, .g = 32, .dt = .uint8, .bias = false, .zero0 = false },
         .{ .src = .mxfp8, .lay = .row, .n = 3, .k = 8192, .g = 32, .dt = .uint8, .bias = false, .zero0 = false },
         .{ .src = .affine8, .lay = .block, .n = 13, .k = 128, .g = 32, .dt = .bfloat16, .bias = true, .zero0 = false },
         .{ .src = .affine8, .lay = .block, .n = 11, .k = 256, .g = 64, .dt = .bfloat16, .bias = false, .zero0 = false },
         .{ .src = .affine8, .lay = .block, .n = 15, .k = 384, .g = 32, .dt = .float16, .bias = true, .zero0 = true },
+        .{ .src = .affine8, .lay = .block, .n = 11, .k = 768, .g = 48, .dt = .bfloat16, .bias = true, .zero0 = false },
         .{ .src = .affine8, .lay = .block, .n = 17, .k = 2048, .g = 64, .dt = .bfloat16, .bias = true, .zero0 = false },
         .{ .src = .affine8, .lay = .block, .n = 9, .k = 4096, .g = 128, .dt = .float16, .bias = false, .zero0 = false },
         .{ .src = .affine8, .lay = .row, .n = 13, .k = 512, .g = 64, .dt = .bfloat16, .bias = true, .zero0 = true },
+        .{ .src = .affine8, .lay = .row, .n = 9, .k = 768, .g = 96, .dt = .float16, .bias = true, .zero0 = false },
         .{ .src = .affine8, .lay = .row, .n = 9, .k = 1024, .g = 32, .dt = .float16, .bias = true, .zero0 = false },
+        .{ .src = .affine8, .lay = .row, .n = 7, .k = 1664, .g = 32, .dt = .bfloat16, .bias = true, .zero0 = false },
         .{ .src = .affine8, .lay = .row, .n = 7, .k = 2048, .g = 64, .dt = .bfloat16, .bias = false, .zero0 = false },
         .{ .src = .affine8, .lay = .row, .n = 5, .k = 4096, .g = 64, .dt = .float16, .bias = true, .zero0 = false },
         .{ .src = .affine8, .lay = .row, .n = 3, .k = 4352, .g = 64, .dt = .bfloat16, .bias = true, .zero0 = false },
@@ -678,7 +691,7 @@ test "gpu-hint8-convert-parity: 2/3 linear converters (MXFP8, affine8 bf16/f16 x
     std.debug.print("[HINT8-CONVERT] 2/3 linear converters ({d} cases across MXFP8/affine8 x block/row x K=64..16640 + zero-row): PASS\n", .{cases.len});
 }
 
-test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)" {
+test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (9/9)" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -691,6 +704,7 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
     const MutCtx = struct {
         is_bank: bool,
         bank_src: quant.ConvertBankSource,
+        bank_h: u32,
         lin_src: quant.ConvertLinearSource,
         lin_lay: quant.ConvertLayout,
         group_size: u32,
@@ -718,7 +732,7 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
                 .s = u.s.facts(),
             });
             const ticket = if (u.is_bank)
-                (try qs.op_contract.validate(&quant.hint8_convert.CONVERT_BANK_CONTRACT, .metal, &facts, .{ .source = u.bank_src, .h = 256 })).ticket()
+                (try qs.op_contract.validate(&quant.hint8_convert.CONVERT_BANK_CONTRACT, .metal, &facts, .{ .source = u.bank_src, .h = u.bank_h })).ticket()
             else
                 (try qs.op_contract.validate(&quant.hint8_convert.CONVERT_LINEAR_CONTRACT, .metal, &facts, .{ .source = u.lin_src, .layout = u.lin_lay, .group_size = u.group_size })).ticket();
             var cb = try c.beginCommandBuffer(false);
@@ -793,6 +807,7 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
             .{
                 .is_bank = true,
                 .bank_src = .nvfp4,
+                .bank_h = 256,
                 .lin_src = .mxfp8,
                 .lin_lay = .row,
                 .group_size = 16,
@@ -859,6 +874,7 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
             .{
                 .is_bank = false,
                 .bank_src = .mxfp8,
+                .bank_h = 256,
                 .lin_src = .mxfp8,
                 .lin_lay = .block,
                 .group_size = 32,
@@ -932,6 +948,7 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
             .{
                 .is_bank = false,
                 .bank_src = .affine8,
+                .bank_h = 256,
                 .lin_src = .affine8,
                 .lin_lay = .block,
                 .group_size = 32,
@@ -953,7 +970,267 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (6/6)"
         );
     }
 
-    std.debug.print("[HINT8-CONVERT] 3/3 compiled core-math GPU mutants killed (6/6): PASS\n", .{});
+    // D. NVFP4 row H=128 (K=512, nseg=4, sgs_per_row=1 -> s3=3 live): kills RR==4 s3 drop mutant (1 mutant).
+    {
+        try arena.reset();
+        const n_rows: u32 = 4;
+        const k: u32 = 512;
+        const w_t = try arena.allocTensor(&.{ 1, @intCast(n_rows), @intCast(k / 8) }, .uint32);
+        const sc_t = try arena.allocTensor(&.{ 1, @intCast(n_rows), @intCast(k / 16) }, .uint8);
+        for (w_t.hostSlice(u32).?) |*x| x.* = rnd.int(u32);
+        for (sc_t.hostSlice(u8).?) |*x| x.* = randNonNanE4M3(rnd);
+
+        const q_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(n_rows), @intCast(k) }, .int8, false);
+        const s_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(n_rows) }, .float32, false);
+        const q_mut = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(n_rows), @intCast(k) }, .int8, true);
+        const s_mut = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(n_rows) }, .float32, true);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try quant.encodeConvertBank(ctx.dev, &ctx.pipelines, &enc, .{ .source = .nvfp4, .w = w_t, .sc = sc_t, .q = q_ref.view, .s = s_ref.view, .h = 128 });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const root = quant.graphs.graph_quant_convert_nvfp4_row_h128.single;
+        const outputs = [_]harness.OutputPair{
+            .{ .name = "q", .v1 = q_ref, .v2 = q_mut },
+            .{ .name = "s", .v1 = s_ref, .v2 = s_mut },
+        };
+        const cases = [_]harness.MutantExpectation{
+            .{
+                .patch = .{
+                    .name = "row_h128_rr4_drop_s3",
+                    .site_class = .bounds,
+                    .needle = "if (s3 < nseg) eval_seg_rr4<Loader>(b, p, row, s3, lane, d0, d1, d2, d3, local_max);",
+                    .replacement = "if (false && s3 < nseg) eval_seg_rr4<Loader>(b, p, row, s3, lane, d0, d1, d2, d3, local_max);",
+                },
+                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+            },
+        };
+        try harness.runGpuMutantSuite(
+            MutCtx,
+            allocator,
+            &ctx,
+            "convert_nvfp4_row_h128",
+            fusion_gen.quant_convert_nvfp4_row_h128_metal_fn,
+            fusion_gen.quant_convert_nvfp4_row_h128_metal_msl,
+            .mlx_safe,
+            &outputs,
+            &cases,
+            .{
+                .is_bank = true,
+                .bank_src = .nvfp4,
+                .bank_h = 128,
+                .lin_src = .mxfp8,
+                .lin_lay = .row,
+                .group_size = 16,
+                .grid = .{ 1, 1, 1 },
+                .w = w_t,
+                .sc = sc_t,
+                .bi = null,
+                .q = q_mut.view,
+                .s = s_mut.view,
+                .w_slot = comptime quant.common.bufSlot(root, "w"),
+                .sc_slot = comptime quant.common.bufSlot(root, "sc"),
+                .bi_slot = null,
+                .q_slot = comptime quant.common.bufSlot(root, "q"),
+                .s_slot = comptime quant.common.bufSlot(root, "s"),
+                .p_slot = comptime quant.common.paramsSlot(root),
+                .params = .{ .n_rows = n_rows, .k_dim = k, .g_mul = quant.hint8_convert.computeGroupDivMul(16), .n_groups = k / 16, .has_bias = 0 },
+            },
+            dispatchMut,
+        );
+    }
+
+    // E. NVFP4 bank block H=256 (E=3, N=5 -> total_rows=15 > 12, grid.y=2): kills block grid-stride `* 8u -> * 4u` mutant (1 mutant).
+    {
+        try arena.reset();
+        const e_dim: u32 = 3;
+        const n_dim: u32 = 5;
+        const total_rows: u32 = e_dim * n_dim;
+        const k: u32 = 256;
+        const w_t = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(n_dim), @intCast(k / 8) }, .uint32);
+        const sc_t = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(n_dim), @intCast(k / 16) }, .uint8);
+        for (w_t.hostSlice(u32).?) |*x| x.* = rnd.int(u32);
+        for (sc_t.hostSlice(u8).?) |*x| x.* = randNonNanE4M3(rnd);
+
+        const q_ref = try harness.allocGuardedTensor(&arena, &.{ @intCast(e_dim), @intCast(n_dim), @intCast(k) }, .int8, false);
+        const s_ref = try harness.allocGuardedTensor(&arena, &.{ @intCast(e_dim), @intCast(n_dim) }, .float32, false);
+        const q_mut = try harness.allocGuardedTensor(&arena, &.{ @intCast(e_dim), @intCast(n_dim), @intCast(k) }, .int8, true);
+        const s_mut = try harness.allocGuardedTensor(&arena, &.{ @intCast(e_dim), @intCast(n_dim) }, .float32, true);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try quant.encodeConvertBank(ctx.dev, &ctx.pipelines, &enc, .{ .source = .nvfp4, .w = w_t, .sc = sc_t, .q = q_ref.view, .s = s_ref.view, .h = 256 });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const root = quant.graphs.graph_quant_convert_nvfp4_block_h256.single;
+        const outputs = [_]harness.OutputPair{
+            .{ .name = "q", .v1 = q_ref, .v2 = q_mut },
+            .{ .name = "s", .v1 = s_ref, .v2 = s_mut },
+        };
+        const m_ctx: MutCtx = .{
+            .is_bank = true,
+            .bank_src = .nvfp4,
+            .bank_h = 256,
+            .lin_src = .mxfp8,
+            .lin_lay = .block,
+            .group_size = 16,
+            .grid = .{ 1, (total_rows + 7) / 8, 1 },
+            .w = w_t,
+            .sc = sc_t,
+            .bi = null,
+            .q = q_mut.view,
+            .s = s_mut.view,
+            .w_slot = comptime quant.common.bufSlot(root, "w"),
+            .sc_slot = comptime quant.common.bufSlot(root, "sc"),
+            .bi_slot = null,
+            .q_slot = comptime quant.common.bufSlot(root, "q"),
+            .s_slot = comptime quant.common.bufSlot(root, "s"),
+            .p_slot = comptime quant.common.paramsSlot(root),
+            .params = .{ .n_rows = total_rows, .k_dim = k, .g_mul = quant.hint8_convert.computeGroupDivMul(16), .n_groups = k / 16, .has_bias = 0 },
+        };
+        // Positive control: unmutated PSO writes all 15 rows bit-exact.
+        const ctrl_pso = try ctx.pipelines.getOrCompile(
+            ctx.dev,
+            fusion_gen.quant_convert_nvfp4_block_h256_metal_msl,
+            fusion_gen.quant_convert_nvfp4_block_h256_metal_fn,
+            .mlx_safe,
+        );
+        try q_mut.resetSentinelWith(.primary);
+        try s_mut.resetSentinelWith(.primary);
+        try dispatchMut(&ctx, ctrl_pso, m_ctx);
+        try harness.verifyAllOutputsExact(&outputs, "convert_nvfp4_block_h256_ctrl");
+
+        // Mutant: `* 8u -> * 4u` leaves rows 12..14 unwritten while writing rows 0..11 identically.
+        // Verify unique needle match, live writes on rows 0..11, exact sentinel drop on rows 12..14
+        // under BOTH primary and alt sentinels, untouched guard tails, and exact parity failure.
+        const src_msl = fusion_gen.quant_convert_nvfp4_block_h256_metal_msl;
+        const needle = "const size_t row = size_t(QS_BLOCK_IDX_Y()) * 8u + size_t(QS_HW_WARP_ID());";
+        const replacement = "const size_t row = size_t(QS_BLOCK_IDX_Y()) * 4u + size_t(QS_HW_WARP_ID());";
+        const pos = std.mem.indexOf(u8, src_msl, needle) orelse return error.MutantNeedleNotFound;
+        if (std.mem.indexOfPos(u8, src_msl, pos + 1, needle) != null) return error.MutantNeedleAmbiguous;
+        const mutated_msl = try allocator.alloc(u8, src_msl.len - needle.len + replacement.len);
+        defer allocator.free(mutated_msl);
+        @memcpy(mutated_msl[0..pos], src_msl[0..pos]);
+        @memcpy(mutated_msl[pos .. pos + replacement.len], replacement);
+        @memcpy(mutated_msl[pos + replacement.len ..], src_msl[pos + needle.len ..]);
+        const mut_pso = try ctx.pipelines.getOrCompile(
+            ctx.dev,
+            mutated_msl,
+            fusion_gen.quant_convert_nvfp4_block_h256_metal_fn,
+            .mlx_safe,
+        );
+
+        const q_ref_sl = q_ref.raw.hostSlice(i8).?;
+        const s_ref_sl = s_ref.raw.hostSlice(u32).?;
+        const q_mut_sl = q_mut.raw.hostSlice(i8).?;
+        const s_mut_sl = s_mut.raw.hostSlice(u32).?;
+        const live_rows: usize = 12;
+        const tot_rows: usize = total_rows;
+        const k_us: usize = k;
+        for ([_]harness.SentinelKind{ .primary, .alt }) |skind| {
+            try q_mut.resetSentinelWith(skind);
+            try s_mut.resetSentinelWith(skind);
+            try dispatchMut(&ctx, mut_pso, m_ctx);
+
+            const q_sent: i8 = if (skind == .alt) harness.SENTINEL_I8_V2_ALT else harness.SENTINEL_I8_V2;
+            const s_sent: u32 = if (skind == .alt) harness.SENTINEL_F32_BITS_V2_ALT else harness.SENTINEL_F32_BITS_V2;
+            try std.testing.expectEqualSlices(i8, q_ref_sl[0 .. live_rows * k_us], q_mut_sl[0 .. live_rows * k_us]);
+            try std.testing.expectEqualSlices(u32, s_ref_sl[0..live_rows], s_mut_sl[0..live_rows]);
+            for (q_mut_sl[live_rows * k_us .. tot_rows * k_us]) |v| try std.testing.expectEqual(q_sent, v);
+            for (s_mut_sl[live_rows..tot_rows]) |v| try std.testing.expectEqual(s_sent, v);
+            for (q_mut_sl[tot_rows * k_us .. tot_rows * k_us + harness.GUARD_ELEMS]) |v| try std.testing.expectEqual(q_sent, v);
+            for (s_mut_sl[tot_rows .. tot_rows + harness.GUARD_ELEMS]) |v| try std.testing.expectEqual(s_sent, v);
+            if (skind == .primary) {
+                try std.testing.expectError(error.PositiveControlMismatch, harness.verifyAllOutputsExact(&outputs, "bank_block_grid_stride_4"));
+            }
+        }
+    }
+
+    // F. Affine-8 bf16 block H=256 (K=768, g=48 non-power-of-two): kills floor vs ceil `g_mul` mutant (1 mutant).
+    {
+        try arena.reset();
+        const n_rows: u32 = 4;
+        const k: u32 = 768;
+        const g: u32 = 48;
+        const w_t = try arena.allocTensor(&.{ @intCast(n_rows), @intCast(k / 4) }, .uint32);
+        const sc_t = try arena.allocTensor(&.{ @intCast(n_rows), @intCast(k / g) }, .bfloat16);
+        const bi_t = try arena.allocTensor(&.{ @intCast(n_rows), @intCast(k / g) }, .bfloat16);
+        for (w_t.hostSlice(u32).?) |*x| x.* = rnd.int(u32);
+        for (sc_t.hostSlice(u16).?, 0..) |*x, i| {
+            const fv: f32 = 0.02 + 0.015 * @as(f32, @floatFromInt(i % 16));
+            x.* = f32ToBf16U16(fv);
+        }
+        for (bi_t.hostSlice(u16).?, 0..) |*x, i| {
+            const fv: f32 = -2.0 + 0.35 * @as(f32, @floatFromInt(i % 16));
+            x.* = f32ToBf16U16(fv);
+        }
+
+        const q_ref = try harness.allocGuardedTensor(&arena, &.{ @intCast(n_rows), @intCast(k) }, .int8, false);
+        const s_ref = try harness.allocGuardedTensor(&arena, &.{ @intCast(k / 256), @intCast(n_rows) }, .float32, false);
+        const q_mut = try harness.allocGuardedTensor(&arena, &.{ @intCast(n_rows), @intCast(k) }, .int8, true);
+        const s_mut = try harness.allocGuardedTensor(&arena, &.{ @intCast(k / 256), @intCast(n_rows) }, .float32, true);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try quant.encodeConvertLinear(ctx.dev, &ctx.pipelines, &enc, .{ .source = .affine8, .layout = .block, .w = w_t, .sc = sc_t, .bi = bi_t, .q = q_ref.view, .s = s_ref.view, .group_size = g });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const root = quant.graphs.graph_quant_convert_affine8_bf16_block_h256.single;
+        const outputs = [_]harness.OutputPair{
+            .{ .name = "q", .v1 = q_ref, .v2 = q_mut },
+            .{ .name = "s", .v1 = s_ref, .v2 = s_mut },
+        };
+        const cases = [_]harness.MutantExpectation{
+            .{
+                .patch = .{
+                    .name = "affine8_g48_floor_div_mul",
+                    .site_class = .indexing,
+                    .needle = "const uint gi = metal::mulhi(k0, p.qs__op_g_mul);",
+                    .replacement = "const uint gi = metal::mulhi(k0, p.qs__op_g_mul - 1u);",
+                },
+                .killed_outputs = &.{ .{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 } },
+            },
+        };
+        try harness.runGpuMutantSuite(
+            MutCtx,
+            allocator,
+            &ctx,
+            "convert_affine8_bf16_block_h256_g48",
+            fusion_gen.quant_convert_affine8_bf16_block_h256_metal_fn,
+            fusion_gen.quant_convert_affine8_bf16_block_h256_metal_msl,
+            .mlx_safe,
+            &outputs,
+            &cases,
+            .{
+                .is_bank = false,
+                .bank_src = .affine8,
+                .bank_h = 256,
+                .lin_src = .affine8,
+                .lin_lay = .block,
+                .group_size = g,
+                .grid = .{ k / 256, 1, 1 },
+                .w = w_t,
+                .sc = sc_t,
+                .bi = bi_t,
+                .q = q_mut.view,
+                .s = s_mut.view,
+                .w_slot = comptime quant.common.bufSlot(root, "w"),
+                .sc_slot = comptime quant.common.bufSlot(root, "sc"),
+                .bi_slot = comptime quant.common.bufSlot(root, "bi"),
+                .q_slot = comptime quant.common.bufSlot(root, "q"),
+                .s_slot = comptime quant.common.bufSlot(root, "s"),
+                .p_slot = comptime quant.common.paramsSlot(root),
+                .params = .{ .n_rows = n_rows, .k_dim = k, .g_mul = quant.hint8_convert.computeGroupDivMul(g), .n_groups = k / g, .has_bias = 1 },
+            },
+            dispatchMut,
+        );
+    }
+
+    std.debug.print("[HINT8-CONVERT] 3/3 compiled core-math GPU mutants killed (9/9): PASS\n", .{});
 }
 
 const AbbaTiming = struct { v1_us: f64, v2_us: f64 };
