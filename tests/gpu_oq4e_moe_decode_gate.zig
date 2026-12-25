@@ -585,7 +585,7 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
             enc.end();
             _ = try cb.commitAndWait();
 
-            try std.testing.expectEqual(if (m == 1) @as(u32, 2) else @as(u32, 4), dn_res.rps);
+            try std.testing.expectEqual(@as(u32, 2), dn_res.rps);
             const h_bad = countDiffU16(h_ref[0 .. m * stride], h_m.hostSlice(u16).?, "folded_q8g64_stage1");
             const y_bad = countDiffU16(y_ref[0 .. m * 2048], y_m.hostSlice(u16).?, "folded_q8g64_stage2");
             std.debug.print("[0-ULP] folded_q8g64 M={d} (RPS={d}): stage1_bad={d} stage2_bad={d}\n", .{ m, dn_res.rps, h_bad, y_bad });
@@ -600,6 +600,329 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
             }
         }
         try std.testing.expectEqual(rt_before_1b, ctx.dev.runtimeCompileCount());
+
+        // 1b-dedup. Heavy colliding-expert M=2..8 (and M=9) 0-ULP parity vs M=1 per-row dispatch!
+        // Exercises rotated all-row collisions (every expert collides Mx across different slots),
+        // mixed hot/unique experts, intra-row duplicates, and out-of-range expert IDs (>= E).
+        {
+            const rhs_col = try s_arena.allocTensor(&.{9 * 8}, .uint32);
+            const sc_col = try s_arena.allocTensor(&.{9 * 8}, .bfloat16);
+            @memcpy(sc_col.hostSlice(u16).?, sc_all.hostSlice(u16).?[0 .. 9 * 8]);
+
+            // Build colliding routing across 9 rows:
+            // - Rows 0..7 share a hot core of 4 experts (rotated across slots so slot indices differ!)
+            //   plus 2 pairwise-colliding experts and 2 unique/mixed experts; row 6 has an intra-row
+            //   duplicate; row 7 includes an out-of-range expert id (256 >= E) to match M=1 behavior.
+            const hot = [_]u32{ 255, 17, 240, 3 };
+            for (0..9) |r| {
+                const dst = rhs_col.hostSlice(u32).?[r * 8 ..][0..8];
+                for (0..4) |j| {
+                    dst[(j + r) & 7] = hot[j];
+                }
+                dst[(4 + r) & 7] = 100 + @as(u32, @intCast(r & 1));
+                dst[(5 + r) & 7] = 120 + @as(u32, @intCast(r / 3));
+                dst[(6 + r) & 7] = 150 + @as(u32, @intCast(r));
+                dst[(7 + r) & 7] = if (r == 6) hot[0] else if (r == 7) 256 else (200 + @as(u32, @intCast(r)));
+            }
+
+            // Compute exact M=1 per-row oracle using the untouched M=1 kernels on the exact same buffers!
+            const h_m1_oracle = try alloc.alloc(u16, 9 * stride);
+            defer alloc.free(h_m1_oracle);
+            const y_m1_oracle = try alloc.alloc(u16, 9 * 2048);
+            defer alloc.free(y_m1_oracle);
+            const h_bf16_m1_oracle = try alloc.alloc(u16, 8 * stride);
+            defer alloc.free(h_bf16_m1_oracle);
+            const y_bf16_m1_oracle = try alloc.alloc(u16, 8 * 2048);
+            defer alloc.free(y_bf16_m1_oracle);
+
+            const rt_before_dedup = ctx.dev.runtimeCompileCount();
+            for (0..9) |r| {
+                const xr = try sliceRow(x_all, r, 2048, &.{ 1, 2048 });
+                const rr = try sliceRow(rhs_col, r, 8, &.{8});
+                const sr = try sliceRow(sc_col, r, 8, &.{8});
+                const hr = try sliceRow(h_got, 0, 0, &.{ 1, @intCast(stride) });
+                const yr = try sliceRow(y_got, 0, 0, &.{ 1, 2048 });
+                @memset(hr.hostSlice(u16).?, 0xDEAD);
+                @memset(yr.hostSlice(u16).?, 0xBEEF);
+
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try moe_dec.encodeGateUp(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = xr,
+                    .rhs = rr,
+                    .routed_gu = .{ .w_q = fix.w_gu_q, .scales = fix.w_gu_s, .biases = fix.w_gu_b },
+                    .shared = .{ .folded_q8g128_gate_q8g64 = .{
+                        .shared_gate = .{ .w_q = fix.sg_q, .scales = fix.sg_s, .biases = fix.sg_b },
+                        .shared_up = .{ .w_q = fix.su_q, .scales = fix.su_s, .biases = fix.su_b },
+                        .shared_expert_gate = .{ .w_q = fix.g_q, .scales = fix.g_s, .biases = fix.g_b },
+                    } },
+                    .y_out = hr,
+                    .num_experts = 256,
+                    .ni_dim = 512,
+                    .ns_dim = 512,
+                    .topk = 8,
+                });
+                enc.memoryBarrierBuffers();
+                _ = try moe_dec.encodeDownCombine(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = hr,
+                    .rhs = rr,
+                    .scores = sr,
+                    .routed_dn = .{ .w_q = fix.w_dn_q, .scales = fix.w_dn_s, .biases = fix.w_dn_b },
+                    .shared = .{ .folded_q8g128 = .{ .w_q = fix.sd_q, .scales = fix.sd_s, .biases = fix.sd_b } },
+                    .y_out = yr,
+                    .num_experts = 256,
+                    .ni_dim = 512,
+                    .ns_dim = 512,
+                    .topk = 8,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+                @memcpy(h_m1_oracle[r * stride ..][0..stride], hr.hostSlice(u16).?);
+                @memcpy(y_m1_oracle[r * 2048 ..][0..2048], yr.hostSlice(u16).?);
+
+                if (r < 8) {
+                    @memset(hr.hostSlice(u16).?, 0xDEAD);
+                    @memset(yr.hostSlice(u16).?, 0xBEEF);
+                    var cb2 = try ctx.beginCommandBuffer(true);
+                    var enc2 = try cb2.beginCompute();
+                    _ = try moe_dec.encodeGateUp(ctx.dev, &ctx.pipelines, &enc2, .{
+                        .x_in = xr,
+                        .rhs = rr,
+                        .routed_gu = .{ .w_q = fix.w_gu_q, .scales = fix.w_gu_s, .biases = fix.w_gu_b },
+                        .shared = .{ .folded_q8g128_gate_bf16 = .{
+                            .shared_gate = .{ .w_q = fix.sg_q, .scales = fix.sg_s, .biases = fix.sg_b },
+                            .shared_up = .{ .w_q = fix.su_q, .scales = fix.su_s, .biases = fix.su_b },
+                            .shared_expert_gate_bf16 = fix.g_bf16,
+                        } },
+                        .y_out = hr,
+                        .num_experts = 256,
+                        .ni_dim = 512,
+                        .ns_dim = 512,
+                        .topk = 8,
+                    });
+                    enc2.memoryBarrierBuffers();
+                    _ = try moe_dec.encodeDownCombine(ctx.dev, &ctx.pipelines, &enc2, .{
+                        .x_in = hr,
+                        .rhs = rr,
+                        .scores = sr,
+                        .routed_dn = .{ .w_q = fix.w_dn_q, .scales = fix.w_dn_s, .biases = fix.w_dn_b },
+                        .shared = .{ .folded_q8g128 = .{ .w_q = fix.sd_q, .scales = fix.sd_s, .biases = fix.sd_b } },
+                        .y_out = yr,
+                        .num_experts = 256,
+                        .ni_dim = 512,
+                        .ns_dim = 512,
+                        .topk = 8,
+                    });
+                    enc2.end();
+                    _ = try cb2.commitAndWait();
+                    @memcpy(h_bf16_m1_oracle[r * stride ..][0..stride], hr.hostSlice(u16).?);
+                    @memcpy(y_bf16_m1_oracle[r * 2048 ..][0..2048], yr.hostSlice(u16).?);
+                }
+            }
+
+            // Verify every M in 2..9 matches M=1 bit-for-bit (0-ULP) with heavy collisions!
+            for ([_]u32{ 2, 3, 4, 5, 6, 7, 8, 9 }) |m| {
+                const x_m = try sliceRow(x_all, 0, 0, &.{ @intCast(m), 2048 });
+                const rhs_m = try sliceRow(rhs_col, 0, 0, &.{@intCast(m * 8)});
+                const sc_m = try sliceRow(sc_col, 0, 0, &.{@intCast(m * 8)});
+                const h_m = try sliceRow(h_got, 0, 0, &.{ @intCast(m), @intCast(stride) });
+                const y_m = try sliceRow(y_got, 0, 0, &.{ @intCast(m), 2048 });
+                @memset(h_m.hostSlice(u16).?, 0xDEAD);
+                @memset(y_m.hostSlice(u16).?, 0xBEEF);
+
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try moe_dec.encodeGateUp(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = x_m,
+                    .rhs = rhs_m,
+                    .routed_gu = .{ .w_q = fix.w_gu_q, .scales = fix.w_gu_s, .biases = fix.w_gu_b },
+                    .shared = .{ .folded_q8g128_gate_q8g64 = .{
+                        .shared_gate = .{ .w_q = fix.sg_q, .scales = fix.sg_s, .biases = fix.sg_b },
+                        .shared_up = .{ .w_q = fix.su_q, .scales = fix.su_s, .biases = fix.su_b },
+                        .shared_expert_gate = .{ .w_q = fix.g_q, .scales = fix.g_s, .biases = fix.g_b },
+                    } },
+                    .y_out = h_m,
+                    .num_experts = 256,
+                    .ni_dim = 512,
+                    .ns_dim = 512,
+                    .topk = 8,
+                });
+                enc.memoryBarrierBuffers();
+                _ = try moe_dec.encodeDownCombine(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = h_m,
+                    .rhs = rhs_m,
+                    .scores = sc_m,
+                    .routed_dn = .{ .w_q = fix.w_dn_q, .scales = fix.w_dn_s, .biases = fix.w_dn_b },
+                    .shared = .{ .folded_q8g128 = .{ .w_q = fix.sd_q, .scales = fix.sd_s, .biases = fix.sd_b } },
+                    .y_out = y_m,
+                    .num_experts = 256,
+                    .ni_dim = 512,
+                    .ns_dim = 512,
+                    .topk = 8,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                // Note: for out-of-range expert (row 7 slot (7+7)&7 = 6), Stage-1 does not write that
+                // slot in either M=1 or dedup (both leave 0xDEAD untouched); compare full output y_m
+                // and every valid Stage-1 slot!
+                const h_bad = countDiffU16(h_m1_oracle[0 .. m * stride], h_m.hostSlice(u16).?, "dedup_colliding_stage1");
+                const y_bad = countDiffU16(y_m1_oracle[0 .. m * 2048], y_m.hostSlice(u16).?, "dedup_colliding_stage2");
+                std.debug.print("[0-ULP DEDUP-COLLIDING] M={d} vs M=1: stage1_bad={d} stage2_bad={d}\n", .{ m, h_bad, y_bad });
+                try std.testing.expectEqual(@as(usize, 0), h_bad);
+                try std.testing.expectEqual(@as(usize, 0), y_bad);
+            }
+
+            // BF16 split-8 gate dedup at M=2, 5, 8 (exercises both 1-SG and 2-SG gate dedup!)
+            for ([_]u32{ 2, 5, 8 }) |m| {
+                const x_m = try sliceRow(x_all, 0, 0, &.{ @intCast(m), 2048 });
+                const rhs_m = try sliceRow(rhs_col, 0, 0, &.{@intCast(m * 8)});
+                const sc_m = try sliceRow(sc_col, 0, 0, &.{@intCast(m * 8)});
+                const h_m = try sliceRow(h_got, 0, 0, &.{ @intCast(m), @intCast(stride) });
+                const y_m = try sliceRow(y_got, 0, 0, &.{ @intCast(m), 2048 });
+                @memset(h_m.hostSlice(u16).?, 0xDEAD);
+                @memset(y_m.hostSlice(u16).?, 0xBEEF);
+
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try moe_dec.encodeGateUp(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = x_m,
+                    .rhs = rhs_m,
+                    .routed_gu = .{ .w_q = fix.w_gu_q, .scales = fix.w_gu_s, .biases = fix.w_gu_b },
+                    .shared = .{ .folded_q8g128_gate_bf16 = .{
+                        .shared_gate = .{ .w_q = fix.sg_q, .scales = fix.sg_s, .biases = fix.sg_b },
+                        .shared_up = .{ .w_q = fix.su_q, .scales = fix.su_s, .biases = fix.su_b },
+                        .shared_expert_gate_bf16 = fix.g_bf16,
+                    } },
+                    .y_out = h_m,
+                    .num_experts = 256,
+                    .ni_dim = 512,
+                    .ns_dim = 512,
+                    .topk = 8,
+                });
+                enc.memoryBarrierBuffers();
+                _ = try moe_dec.encodeDownCombine(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = h_m,
+                    .rhs = rhs_m,
+                    .scores = sc_m,
+                    .routed_dn = .{ .w_q = fix.w_dn_q, .scales = fix.w_dn_s, .biases = fix.w_dn_b },
+                    .shared = .{ .folded_q8g128 = .{ .w_q = fix.sd_q, .scales = fix.sd_s, .biases = fix.sd_b } },
+                    .y_out = y_m,
+                    .num_experts = 256,
+                    .ni_dim = 512,
+                    .ns_dim = 512,
+                    .topk = 8,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                const h_bad = countDiffU16(h_bf16_m1_oracle[0 .. m * stride], h_m.hostSlice(u16).?, "dedup_bf16gate_stage1");
+                const y_bad = countDiffU16(y_bf16_m1_oracle[0 .. m * 2048], y_m.hostSlice(u16).?, "dedup_bf16gate_stage2");
+                std.debug.print("[0-ULP DEDUP-BF16GATE] M={d} vs M=1: stage1_bad={d} stage2_bad={d}\n", .{ m, h_bad, y_bad });
+                try std.testing.expectEqual(@as(usize, 0), h_bad);
+                try std.testing.expectEqual(@as(usize, 0), y_bad);
+            }
+            try std.testing.expectEqual(rt_before_dedup, ctx.dev.runtimeCompileCount());
+
+            // 4 Live Compiled GPU Dedup Mutants at M=4 with colliding experts (every mutant MUST be caught!)
+            {
+                const m_mut: u32 = 4;
+                const x_m = try sliceRow(x_all, 0, 0, &.{ @intCast(m_mut), 2048 });
+                const rhs_m = try sliceRow(rhs_col, 0, 0, &.{@intCast(m_mut * 8)});
+                const sc_m = try sliceRow(sc_col, 0, 0, &.{@intCast(m_mut * 8)});
+                const h_m = try sliceRow(h_got, 0, 0, &.{ @intCast(m_mut), @intCast(stride) });
+                const y_m = try sliceRow(y_got, 0, 0, &.{ @intCast(m_mut), 2048 });
+
+                const gu_dedup_spec: moe_dec.GateUpSpec = .{
+                    .x_in = x_m,
+                    .rhs = rhs_m,
+                    .routed_gu = .{ .w_q = fix.w_gu_q, .scales = fix.w_gu_s, .biases = fix.w_gu_b },
+                    .shared = .{ .folded_q8g128_gate_q8g64 = .{
+                        .shared_gate = .{ .w_q = fix.sg_q, .scales = fix.sg_s, .biases = fix.sg_b },
+                        .shared_up = .{ .w_q = fix.su_q, .scales = fix.su_s, .biases = fix.su_b },
+                        .shared_expert_gate = .{ .w_q = fix.g_q, .scales = fix.g_s, .biases = fix.g_b },
+                    } },
+                    .y_out = h_m,
+                    .num_experts = 256,
+                    .ni_dim = 512,
+                    .ns_dim = 512,
+                    .topk = 8,
+                };
+                const dn_dedup_spec: moe_dec.DownCombineSpec = .{
+                    .x_in = h_m,
+                    .rhs = rhs_m,
+                    .scores = sc_m,
+                    .routed_dn = .{ .w_q = fix.w_dn_q, .scales = fix.w_dn_s, .biases = fix.w_dn_b },
+                    .shared = .{ .folded_q8g128 = .{ .w_q = fix.sd_q, .scales = fix.sd_s, .biases = fix.sd_b } },
+                    .y_out = y_m,
+                    .num_experts = 256,
+                    .ni_dim = 512,
+                    .ns_dim = 512,
+                    .topk = 8,
+                };
+
+                const gu_dedup_mutants = [_]struct { name: []const u8, needle: []const u8, repl: []const u8 }{
+                    .{
+                        .name = "M7_dedup_gu_shared_row1",
+                        .needle = "if (row_mask & 0x02u) store_swiglu<RPS>(res.m1, y_win + 1u * y_stride, 0u);",
+                        .repl = "if (row_mask & 0x02u) store_swiglu<RPS>(res.m0, y_win + 1u * y_stride, 0u);",
+                    },
+                    .{
+                        .name = "M8_dedup_gu_routed_collision_mask",
+                        .needle = "if ((match_mask & 0x000000000000FF00ull) != 0ull) row_mask |= 0x02u;",
+                        .repl = "if ((match_mask & 0x000000000000FF00ull) != 0ull) row_mask |= 0x00u;",
+                    },
+                };
+                for (gu_dedup_mutants) |mut| {
+                    @memset(h_m.hostSlice(u16).?, 0xDEAD);
+                    const m_src = try patchMslExact(alloc, moe_dec.bundle_gu_dedup_q8g128_g_q8g64.msl_source.?, mut.needle, mut.repl, 1);
+                    defer alloc.free(m_src);
+                    const m_pso = try ctx.pipelines.getOrCompile(ctx.dev, m_src, moe_dec.bundle_gu_dedup_q8g128_g_q8g64.fn_name_z, .mlx_safe);
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    _ = try moe_dec.encodeGateUpWithPso(&enc, m_pso, gu_dedup_spec);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                    var mis: usize = 0;
+                    for (h_m1_oracle[0 .. m_mut * stride], h_m.hostSlice(u16).?) |a, b| {
+                        if (a != b) mis += 1;
+                    }
+                    std.debug.print("[MUTANT {s}] caught: {d}/{d} diffs\n", .{ mut.name, mis, m_mut * stride });
+                    try std.testing.expect(mis > 0);
+                }
+
+                const dn_dedup_mutants = [_]struct { name: []const u8, needle: []const u8, repl: []const u8 }{
+                    .{
+                        .name = "M9_dedup_dn_routed_collision_pair1",
+                        .needle = "if (cnt > 1u) store_part_slot<RPS>(part, p1 >> 3, NPART, static_cast<int>(p1 & 7u), mres.m1);",
+                        .repl = "if (cnt > 1u) store_part_slot<RPS>(part, p1 >> 3, NPART, static_cast<int>(p1 & 7u), mres.m0);",
+                    },
+                    .{
+                        .name = "M10_dedup_dn_shared_row1",
+                        .needle = "if (win_m > 1u) store_part_slot<RPS>(part, 1u, NPART, TOPK, sres.m1);",
+                        .repl = "if (win_m > 1u) store_part_slot<RPS>(part, 1u, NPART, TOPK, sres.m0);",
+                    },
+                };
+                for (dn_dedup_mutants) |mut| {
+                    @memcpy(h_m.hostSlice(u16).?, h_m1_oracle[0 .. m_mut * stride]);
+                    @memset(y_m.hostSlice(u16).?, 0xBEEF);
+                    const m_src = try patchMslExact(alloc, moe_dec.bundle_dn_dedup_fast_sh_rps2.msl_source.?, mut.needle, mut.repl, 1);
+                    defer alloc.free(m_src);
+                    const m_pso = try ctx.pipelines.getOrCompile(ctx.dev, m_src, moe_dec.bundle_dn_dedup_fast_sh_rps2.fn_name_z, .mlx_safe);
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    _ = try moe_dec.encodeDownCombineWithPso(&enc, m_pso, dn_dedup_spec);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                    var mis: usize = 0;
+                    for (y_m1_oracle[0 .. m_mut * 2048], y_m.hostSlice(u16).?) |a, b| {
+                        if (a != b) mis += 1;
+                    }
+                    std.debug.print("[MUTANT {s}] caught: {d}/{d} diffs\n", .{ mut.name, mis, m_mut * 2048 });
+                    try std.testing.expect(mis > 0);
+                }
+            }
+        }
 
         // 1c. Folded Q8-G128 shared + BF16 split-8 gate (parity test Run 2/3 layout) at M=1 and M=4
         {
