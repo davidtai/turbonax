@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Portions adapted from Apple MLX quantized.h (load_vector / qdot / qmv_fast_impl / qmv_loop / affine_dequantize),
+// Copyright © 2023-2026 Apple Inc. (MIT License, see LICENSE-MIT).
 // Single-owner parameterized MLX affine quantized weight unpacker & TGP tile loader
 // (`BITS in {2, 4, 6, 8}`, `GROUP_SIZE in {32, 64, 128}`) for `turbonax_nax_bf16`.
 //

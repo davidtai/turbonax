@@ -81,18 +81,24 @@ Copyright (c) 2023-2026 Apple Inc.
 Licensed under the MIT License (see LICENSE-MIT).
 
 MLX compiles and launches v1 custom Metal kernels here. The following files
-under `src/` incorporate or adapt MLX Metal kernel code:
+under `src/` and `groups/` incorporate or adapt MLX Metal kernel code:
   * src/mlx_gemm/mlx_gemm_loop.metal, src/mlx_gemm/mlx_gemm_nt.metal
     (from steel/gemm/gemm_nax.h and steel/gemm/kernels/steel_gemm_fused_nax.h).
   * src/attention/nax_attention.metal, src/attention/nax_tiles.metal
     (from steel/attn/kernels/steel_attention_nax.h, steel/{attn,gemm}/nax.h,
     and steel/utils/integral_constant.h, via oMLX).
   * src/gather/gather_qmm_nax_header.metal,
+    src/gather/gather_qmm_nax_mapped_header.metal,
     src/gather/gather_qmm_nax_staged_header.metal
     (from steel/gemm/nax.h and fp_quantized_nax.h, via oMLX/mlx-serve).
   * src/qmm/lane_qmm_prefill.metal, src/qmm/lane_qmm_int8_head.metal,
     src/qmm/lane_qmm_int8.metal, src/qmm/lane_qmm_int8_quant.metal
     (from quantized_nax.h, via mlx-serve).
+  * groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp,
+    groups/nax_bf16/kernels/nax_bf16_row_exact_qmv_core.qkh.hpp,
+    groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp
+    (from quantized.h load_vector / qdot / qmv_fast_impl / qmv_loop /
+    affine_dequantize and col_reduce_small).
 
 --------------------------------------------------------------------------------
 MTPLX

@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Portions adapted from Apple MLX quantized.h (qmv_fast / qmv) and reduce/col_reduce_small,
+// Copyright © 2023-2026 Apple Inc. (MIT License, see LICENSE-MIT).
 // Composable Apple Metal 4.0 MLX-Exact Two-Launch MoE Decode Cores (`turbonax_nax_bf16`):
 //   1. `MlxAffineMoeDecodeGateUpCore`:
 //      Launch 1 — Routed experts gate+up + SwiGLU (`Q4-G64`), optionally folded shared expert
