@@ -170,31 +170,6 @@ struct LaneQmmInt8PrefillCore {
             dst[e] = metal::fma(xs, f, acc);
         }
     }
-
-    static QS_DEVICE QS_FORCEINLINE void store_frag16(
-        metal::vec<float, 8> d,
-        device bfloat* y,
-        int N,
-        int col_off,
-        int fm,
-        int fn,
-        int rows
-    ) {
-        if (fm < rows) {
-            device bfloat* r0 = y + int64_t(fm) * N + col_off + fn;
-            r0[0] = static_cast<bfloat>(d[0]);
-            r0[1] = static_cast<bfloat>(d[1]);
-            r0[2] = static_cast<bfloat>(d[2]);
-            r0[3] = static_cast<bfloat>(d[3]);
-        }
-        if (fm + 8 < rows) {
-            device bfloat* r1 = y + int64_t(fm + 8) * N + col_off + fn;
-            r1[0] = static_cast<bfloat>(d[4]);
-            r1[1] = static_cast<bfloat>(d[5]);
-            r1[2] = static_cast<bfloat>(d[6]);
-            r1[3] = static_cast<bfloat>(d[7]);
-        }
-    }
 #endif
 
     template <typename Binding, typename Bindings, typename Params>
@@ -349,11 +324,46 @@ struct LaneQmmInt8PrefillCore {
         }
 
         if (rows <= 0) return;
-        device bfloat* y = Y + int64_t(y_row + sm) * N + y_col;
-        store_frag16(d0, y, N,  0, fm, fn, rows);
-        store_frag16(d1, y, N, 16, fm, fn, rows);
-        store_frag16(d2, y, N, 32, fm, fn, rows);
-        store_frag16(d3, y, N, 48, fm, fn, rows);
+        device bfloat* y = Y + int64_t(y_row + sm) * int64_t(N) + y_col;
+        if (rows == SM) {
+            auto dT = gemm_op.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(ct_a)>, b_tensor, bfloat>();
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < 8; ++e) {
+                dT[ 0 + e] = static_cast<bfloat>(d0[e]);
+                dT[ 8 + e] = static_cast<bfloat>(d1[e]);
+                dT[16 + e] = static_cast<bfloat>(d2[e]);
+                dT[24 + e] = static_cast<bfloat>(d3[e]);
+            }
+            metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tC(
+                y,
+                metal::dextents<int32_t, 2>(BN, SM),
+                metal::array<int32_t, 2>({1, N}));
+            dT.store(tC);
+        } else {
+            if (fm < rows) {
+                device bfloat* r0 = y + int64_t(fm) * int64_t(N) + fn;
+                *reinterpret_cast<device metal::vec<bfloat, 4>*>(r0 +  0) =
+                    metal::vec<bfloat, 4>(bfloat(d0[0]), bfloat(d0[1]), bfloat(d0[2]), bfloat(d0[3]));
+                *reinterpret_cast<device metal::vec<bfloat, 4>*>(r0 + 16) =
+                    metal::vec<bfloat, 4>(bfloat(d1[0]), bfloat(d1[1]), bfloat(d1[2]), bfloat(d1[3]));
+                *reinterpret_cast<device metal::vec<bfloat, 4>*>(r0 + 32) =
+                    metal::vec<bfloat, 4>(bfloat(d2[0]), bfloat(d2[1]), bfloat(d2[2]), bfloat(d2[3]));
+                *reinterpret_cast<device metal::vec<bfloat, 4>*>(r0 + 48) =
+                    metal::vec<bfloat, 4>(bfloat(d3[0]), bfloat(d3[1]), bfloat(d3[2]), bfloat(d3[3]));
+            }
+            if (fm + 8 < rows) {
+                device bfloat* r1 = y + int64_t(fm + 8) * int64_t(N) + fn;
+                *reinterpret_cast<device metal::vec<bfloat, 4>*>(r1 +  0) =
+                    metal::vec<bfloat, 4>(bfloat(d0[4]), bfloat(d0[5]), bfloat(d0[6]), bfloat(d0[7]));
+                *reinterpret_cast<device metal::vec<bfloat, 4>*>(r1 + 16) =
+                    metal::vec<bfloat, 4>(bfloat(d1[4]), bfloat(d1[5]), bfloat(d1[6]), bfloat(d1[7]));
+                *reinterpret_cast<device metal::vec<bfloat, 4>*>(r1 + 32) =
+                    metal::vec<bfloat, 4>(bfloat(d2[4]), bfloat(d2[5]), bfloat(d2[6]), bfloat(d2[7]));
+                *reinterpret_cast<device metal::vec<bfloat, 4>*>(r1 + 48) =
+                    metal::vec<bfloat, 4>(bfloat(d3[4]), bfloat(d3[5]), bfloat(d3[6]), bfloat(d3[7]));
+            }
+        }
 #else
         (void)b;
         (void)p;

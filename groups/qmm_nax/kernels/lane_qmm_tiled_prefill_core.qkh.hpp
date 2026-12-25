@@ -60,7 +60,7 @@ struct LaneQmmTiledPrefillCore {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename CTA>
-    static QS_DEVICE QS_FORCEINLINE void load_a16x16(
+    static QS_DEVICE QS_FORCEINLINE void load_a16x16_safe(
         thread CTA& ct_a,
         const device bfloat* x_base,
         int K,
@@ -68,63 +68,30 @@ struct LaneQmmTiledPrefillCore {
         int row_off,
         int fm,
         int fn,
-        int sgp_sm,
-        bool aligned_m
+        int sgp_sm
     ) {
         const int r0 = row_off + fm;
         const int r1 = row_off + fm + 8;
-        if (aligned_m) {
+        if (r0 < sgp_sm) {
             const device bfloat* p0 = x_base + int64_t(r0) * K + k_off + fn;
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 4; ++j) ct_a[j] = p0[j];
+        } else {
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 4; ++j) ct_a[j] = bfloat(0.0f);
+        }
+        if (r1 < sgp_sm) {
             const device bfloat* p1 = x_base + int64_t(r1) * K + k_off + fn;
             #pragma clang loop unroll(full)
-            for (short j = 0; j < 4; ++j) {
-                ct_a[j] = p0[j];
-                ct_a[4 + j] = p1[j];
-            }
+            for (short j = 0; j < 4; ++j) ct_a[4 + j] = p1[j];
         } else {
-            if (r0 < sgp_sm) {
-                const device bfloat* p0 = x_base + int64_t(r0) * K + k_off + fn;
-                #pragma clang loop unroll(full)
-                for (short j = 0; j < 4; ++j) ct_a[j] = p0[j];
-            } else {
-                #pragma clang loop unroll(full)
-                for (short j = 0; j < 4; ++j) ct_a[j] = bfloat(0.0f);
-            }
-            if (r1 < sgp_sm) {
-                const device bfloat* p1 = x_base + int64_t(r1) * K + k_off + fn;
-                #pragma clang loop unroll(full)
-                for (short j = 0; j < 4; ++j) ct_a[4 + j] = p1[j];
-            } else {
-                #pragma clang loop unroll(full)
-                for (short j = 0; j < 4; ++j) ct_a[4 + j] = bfloat(0.0f);
-            }
-        }
-    }
-
-    template <typename CTB>
-    static QS_DEVICE QS_FORCEINLINE void load_b32x16(
-        thread CTB& ct_b,
-        const threadgroup bfloat* ws_tn,
-        int k_off,
-        int fm,
-        int fn
-    ) {
-        // Right operand is transposed (32 cols x 16 k): two 16x16 fragments stacked in ct_b[0..7], [8..15].
-        const threadgroup bfloat* p0 = ws_tn + (fm + 0) * kBkPadded + k_off + fn;
-        const threadgroup bfloat* p1 = ws_tn + (fm + 8) * kBkPadded + k_off + fn;
-        const threadgroup bfloat* p2 = ws_tn + (fm + 16) * kBkPadded + k_off + fn;
-        const threadgroup bfloat* p3 = ws_tn + (fm + 24) * kBkPadded + k_off + fn;
-        #pragma clang loop unroll(full)
-        for (short j = 0; j < 4; ++j) {
-            ct_b[0 + j] = p0[j];
-            ct_b[4 + j] = p1[j];
-            ct_b[8 + j] = p2[j];
-            ct_b[12 + j] = p3[j];
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 4; ++j) ct_a[4 + j] = bfloat(0.0f);
         }
     }
 
     template <typename CTC>
-    static QS_DEVICE QS_FORCEINLINE void store_c16x32(
+    static QS_DEVICE QS_FORCEINLINE void store_c16x32_safe(
         thread const CTC& ct_c,
         device bfloat* y_base,
         int N,
@@ -132,39 +99,26 @@ struct LaneQmmTiledPrefillCore {
         int fm,
         int fn,
         int sgp_sm,
-        int sgp_sn,
-        bool aligned_mn
+        int sgp_sn
     ) {
         const int r0 = row_off + fm;
         const int r1 = row_off + fm + 8;
         const int c0 = fn;
         const int c1 = 16 + fn;
-        if (aligned_mn) {
+        if (r0 < sgp_sm) {
             device bfloat* d0 = y_base + int64_t(r0) * N;
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 4; ++j) {
+                if (c0 + int(j) < sgp_sn) d0[c0 + j] = static_cast<bfloat>(ct_c[0 + j]);
+                if (c1 + int(j) < sgp_sn) d0[c1 + j] = static_cast<bfloat>(ct_c[8 + j]);
+            }
+        }
+        if (r1 < sgp_sm) {
             device bfloat* d1 = y_base + int64_t(r1) * N;
             #pragma clang loop unroll(full)
             for (short j = 0; j < 4; ++j) {
-                d0[c0 + j] = static_cast<bfloat>(ct_c[0 + j]);
-                d1[c0 + j] = static_cast<bfloat>(ct_c[4 + j]);
-                d0[c1 + j] = static_cast<bfloat>(ct_c[8 + j]);
-                d1[c1 + j] = static_cast<bfloat>(ct_c[12 + j]);
-            }
-        } else {
-            if (r0 < sgp_sm) {
-                device bfloat* d0 = y_base + int64_t(r0) * N;
-                #pragma clang loop unroll(full)
-                for (short j = 0; j < 4; ++j) {
-                    if (c0 + int(j) < sgp_sn) d0[c0 + j] = static_cast<bfloat>(ct_c[0 + j]);
-                    if (c1 + int(j) < sgp_sn) d0[c1 + j] = static_cast<bfloat>(ct_c[8 + j]);
-                }
-            }
-            if (r1 < sgp_sm) {
-                device bfloat* d1 = y_base + int64_t(r1) * N;
-                #pragma clang loop unroll(full)
-                for (short j = 0; j < 4; ++j) {
-                    if (c0 + int(j) < sgp_sn) d1[c0 + j] = static_cast<bfloat>(ct_c[4 + j]);
-                    if (c1 + int(j) < sgp_sn) d1[c1 + j] = static_cast<bfloat>(ct_c[12 + j]);
-                }
+                if (c0 + int(j) < sgp_sn) d1[c0 + j] = static_cast<bfloat>(ct_c[4 + j]);
+                if (c1 + int(j) < sgp_sn) d1[c1 + j] = static_cast<bfloat>(ct_c[12 + j]);
             }
         }
     }
@@ -245,14 +199,13 @@ struct LaneQmmTiledPrefillCore {
             16, 32, 16, false, true, true,
             matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<desc, metal::execution_simdgroup> op;
+        using a_extents = metal::extents<int, 16, 16>;
+        using a_tensor = metal::tensor<device bfloat, a_extents, metal::tensor_inline>;
+        using b_extents = metal::extents<int, 16, 32>;
+        using b_tensor = metal::tensor<threadgroup bfloat, b_extents, metal::tensor_inline>;
         auto ct_a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-        auto ct_b = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-        auto ct_c0 = op.template get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(ct_a)>,
-            metal::remove_addrspace_t<decltype(ct_b)>, float>();
-        auto ct_c1 = op.template get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(ct_a)>,
-            metal::remove_addrspace_t<decltype(ct_b)>, float>();
+        auto ct_c0 = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
+        auto ct_c1 = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
         #pragma clang loop unroll(full)
         for (short i = 0; i < 16; ++i) {
             ct_c0[i] = 0.0f;
@@ -295,34 +248,77 @@ struct LaneQmmTiledPrefillCore {
 
             // Exact same order as MLX `tile_matmad_nax`:
             // for kk1 in {0, 32}: for mm in {0..TM-1}: for kk in {0, 16}: mma(C[mm], A[mm,kk], B[kk])
-            #pragma clang loop unroll(disable)
-            for (int kk1 = 0; kk1 < BK; kk1 += 32) {
-                load_a16x16(ct_a, x_sg, K, kk1 + 0, 0, fm, fn, sgp_sm, aligned_m);
-                load_b32x16(ct_b, ws_tn, kk1 + 0, fm, fn);
-                op.run(ct_a, ct_b, ct_c0);
+            if (aligned_m) {
+                #pragma clang loop unroll(disable)
+                for (int kk1 = 0; kk1 < BK; kk1 += 32) {
+                    metal::simdgroup_barrier(metal::mem_flags::mem_none);
+                    a_tensor tA00(const_cast<device bfloat*>(x_sg + kk1), a_extents(), metal::array<int, 2>{1, K});
+                    b_tensor tB0(const_cast<threadgroup bfloat*>(ws_tn + kk1), b_extents(), metal::array<int, 2>{1, kBkPadded});
+                    op.run(tA00, tB0, ct_c0);
 
-                load_a16x16(ct_a, x_sg, K, kk1 + 16, 0, fm, fn, sgp_sm, aligned_m);
-                load_b32x16(ct_b, ws_tn, kk1 + 16, fm, fn);
-                op.run(ct_a, ct_b, ct_c0);
+                    a_tensor tA01(const_cast<device bfloat*>(x_sg + kk1 + 16), a_extents(), metal::array<int, 2>{1, K});
+                    b_tensor tB1(const_cast<threadgroup bfloat*>(ws_tn + kk1 + 16), b_extents(), metal::array<int, 2>{1, kBkPadded});
+                    op.run(tA01, tB1, ct_c0);
 
-                if constexpr (TM > 1) {
-                    load_a16x16(ct_a, x_sg, K, kk1 + 0, 16, fm, fn, sgp_sm, aligned_m);
-                    load_b32x16(ct_b, ws_tn, kk1 + 0, fm, fn);
-                    op.run(ct_a, ct_b, ct_c1);
+                    if constexpr (TM > 1) {
+                        a_tensor tA10(const_cast<device bfloat*>(x_sg + int64_t(16) * K + kk1), a_extents(), metal::array<int, 2>{1, K});
+                        op.run(tA10, tB0, ct_c1);
 
-                    load_a16x16(ct_a, x_sg, K, kk1 + 16, 16, fm, fn, sgp_sm, aligned_m);
-                    load_b32x16(ct_b, ws_tn, kk1 + 16, fm, fn);
-                    op.run(ct_a, ct_b, ct_c1);
+                        a_tensor tA11(const_cast<device bfloat*>(x_sg + int64_t(16) * K + kk1 + 16), a_extents(), metal::array<int, 2>{1, K});
+                        op.run(tA11, tB1, ct_c1);
+                    }
+                    metal::simdgroup_barrier(metal::mem_flags::mem_none);
+                }
+            } else {
+                #pragma clang loop unroll(disable)
+                for (int kk1 = 0; kk1 < BK; kk1 += 32) {
+                    b_tensor tB0(const_cast<threadgroup bfloat*>(ws_tn + kk1), b_extents(), metal::array<int, 2>{1, kBkPadded});
+                    b_tensor tB1(const_cast<threadgroup bfloat*>(ws_tn + kk1 + 16), b_extents(), metal::array<int, 2>{1, kBkPadded});
+
+                    load_a16x16_safe(ct_a, x_sg, K, kk1 + 0, 0, fm, fn, sgp_sm);
+                    op.run(ct_a, tB0, ct_c0);
+
+                    load_a16x16_safe(ct_a, x_sg, K, kk1 + 16, 0, fm, fn, sgp_sm);
+                    op.run(ct_a, tB1, ct_c0);
+
+                    if constexpr (TM > 1) {
+                        load_a16x16_safe(ct_a, x_sg, K, kk1 + 0, 16, fm, fn, sgp_sm);
+                        op.run(ct_a, tB0, ct_c1);
+
+                        load_a16x16_safe(ct_a, x_sg, K, kk1 + 16, 16, fm, fn, sgp_sm);
+                        op.run(ct_a, tB1, ct_c1);
+                    }
                 }
             }
             x_sg += BK;
         }
 
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        device bfloat* y_sg = Y + int64_t(y_row + tm) * N + (y_col + tn);
-        store_c16x32(ct_c0, y_sg, N, 0, fm, fn, sgp_sm, sgp_sn, aligned_mn);
-        if constexpr (TM > 1) {
-            store_c16x32(ct_c1, y_sg, N, 16, fm, fn, sgp_sm, sgp_sn, aligned_mn);
+        device bfloat* y_sg = Y + int64_t(y_row + tm) * int64_t(N) + (y_col + tn);
+        if (aligned_mn) {
+            auto dT0 = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, bfloat>();
+            #pragma clang loop unroll(full)
+            for (short i = 0; i < 16; ++i) dT0[i] = static_cast<bfloat>(ct_c0[i]);
+            metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tC0(
+                y_sg,
+                metal::dextents<int32_t, 2>(SN, 16),
+                metal::array<int32_t, 2>({1, N}));
+            dT0.store(tC0);
+            if constexpr (TM > 1) {
+                auto dT1 = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, bfloat>();
+                #pragma clang loop unroll(full)
+                for (short i = 0; i < 16; ++i) dT1[i] = static_cast<bfloat>(ct_c1[i]);
+                metal::tensor<device bfloat, metal::dextents<int32_t, 2>, metal::tensor_inline> tC1(
+                    y_sg + int64_t(16) * int64_t(N),
+                    metal::dextents<int32_t, 2>(SN, 16),
+                    metal::array<int32_t, 2>({1, N}));
+                dT1.store(tC1);
+            }
+        } else {
+            store_c16x32_safe(ct_c0, y_sg, N, 0, fm, fn, sgp_sm, sgp_sn);
+            if constexpr (TM > 1) {
+                store_c16x32_safe(ct_c1, y_sg, N, 16, fm, fn, sgp_sm, sgp_sn);
+            }
         }
 #else
         (void)b;
