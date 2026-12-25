@@ -43,6 +43,29 @@ pub const ScatterProbsParams = graphs.ScatterProbsHostParams;
 pub const SampledSelectParams = graphs.SampledSelectHostParams;
 pub const OverlapVerdictParams = graphs.OverlapVerdictHostParams;
 
+fn assertParamsAbiMatches(comptime T: type, comptime root: fusion.tree.Root) void {
+    @setEvalBranchQuota(200_000);
+    const abi = fusion.params.deriveRootAbiLayout(root, .metal);
+    const info = @typeInfo(T).@"struct";
+    if (@sizeOf(T) != abi.params_size) @compileError("params struct size mismatch vs derived ABI layout");
+    if (info.field_names.len != abi.param_fields.len) @compileError("params struct field count mismatch vs derived ABI layout");
+    inline for (info.field_names, info.field_types, abi.param_fields) |fname, ftype, af| {
+        if (!std.mem.eql(u8, fname, af.name)) @compileError("params struct field order/name mismatch: " ++ fname ++ " vs " ++ af.name);
+        if (@offsetOf(T, fname) != af.offset) @compileError("params struct field offset mismatch: " ++ fname);
+        if (@sizeOf(ftype) != af.size) @compileError("params struct field size mismatch: " ++ fname);
+    }
+}
+
+comptime {
+    assertParamsAbiMatches(KvNormRopeParams, graphs.graph_dflash2_kv_norm_rope_bf16.single);
+    assertParamsAbiMatches(AttnPartParams, graphs.graph_dflash2_attn_part_bf16.single);
+    assertParamsAbiMatches(AttnPartParams, graphs.graph_dflash2_attn_part_sp_bf16.single);
+    assertParamsAbiMatches(EdgesProbsParams, graphs.graph_dflash2_edges_probs_bf16.single);
+    assertParamsAbiMatches(ScatterProbsParams, graphs.graph_dflash2_scatter_probs_f32.single);
+    assertParamsAbiMatches(SampledSelectParams, graphs.graph_dflash2_sampled_select_bf16.single);
+    assertParamsAbiMatches(OverlapVerdictParams, graphs.graph_dflash2_overlap_verdict_i32.single);
+}
+
 pub const AttnSplitPlan = struct {
     kps: u32,
     splits: u32,

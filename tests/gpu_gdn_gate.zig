@@ -41,29 +41,14 @@ const v1_sign_lut = @import("v1_sign_lut");
 const PINNED_DECODE_K1R_SHA256 = "ce240e36858ca17ebf1f6e63b339c9bb484bb0b1a7c7864a7e67e054abd334ad";
 const PINNED_LOG1P_SHA256 = "d75a6d23e5d91f83a10edcdf255f6850316ec28e1e3f74e214d935ffc3dfe95c";
 
-const SENTINEL_BF16_V1: u16 = 0x5A5A;
-const SENTINEL_BF16_V2: u16 = 0xA5A5;
-const SENTINEL_I8_V1: i8 = 0x5A;
-const SENTINEL_I8_V2: i8 = -91; // 0xA5
-const SENTINEL_F32_V1: u32 = 0x5A5A5A5A;
-const SENTINEL_F32_V2: u32 = 0xA5A5A5A5;
-const GUARD_ELEMS: usize = 256;
-
-const ABBA_WARMUP: usize = 2;
-const ABBA_ROUNDS: usize = 3;
-const ABBA_ITERS_PER_ROUND: usize = 7;
-const ABBA_CALLS_PER_ARM: usize = ABBA_ROUNDS * ABBA_ITERS_PER_ROUND * 2; // 42 timed calls/arm
-
-fn f32ToBf16Bits(x: f32) u16 {
-    const bits: u32 = @bitCast(x);
-    const lsb: u32 = (bits >> 16) & 1;
-    const rounded: u32 = bits +% 0x7fff +% lsb;
-    return @intCast(rounded >> 16);
-}
-
-fn bf16BitsToF32(b: u16) f32 {
-    return @bitCast(@as(u32, b) << 16);
-}
+const ABBA_WARMUP = harness.ABBA_WARMUP;
+const ABBA_ROUNDS = harness.ABBA_ROUNDS;
+const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
+const ABBA_CALLS_PER_ARM = harness.ABBA_CALLS_PER_ARM;
+const f32ToBf16Bits = harness.f32ToBf16Bits;
+const bf16BitsToF32 = harness.bf16BitsToF32;
+const toQsMathMode = harness.toQsMathMode;
+const medianUs = harness.medianUs;
 
 fn bf16Ulp(x: f64) f64 {
     const ax = @abs(x);
@@ -79,20 +64,6 @@ fn parseDType(name: []const u8) !qs.DType {
     if (std.mem.eql(u8, name, "float32") or std.mem.eql(u8, name, "float")) return .float32;
     if (std.mem.eql(u8, name, "int8")) return .int8;
     return error.UnsupportedDType;
-}
-
-fn toQsMathMode(m: table.MathMode) qs.MathMode {
-    return switch (m) {
-        .mlx_safe => .mlx_safe,
-        .fast => .fast,
-        .precise => .precise,
-    };
-}
-
-fn medianUs(samples: []f64) f64 {
-    std.mem.sort(f64, samples, {}, std.sort.asc(f64));
-    const mid = samples.len / 2;
-    return if (samples.len % 2 == 1) samples[mid] else 0.5 * (samples[mid - 1] + samples[mid]);
 }
 
 fn fillDeterministicBf16Scale(dst: []u16, seed: u64, scale: f32) void {
@@ -132,88 +103,6 @@ fn fillDeterministicBf16Range(dst: []u16, seed: u64, lo: f32, hi: f32) void {
         const u: f32 = @floatFromInt(r & 0xFFFF);
         elem.* = f32ToBf16Bits(lo + (u / 65535.0) * span);
     }
-}
-
-const GuardedTensor = struct {
-    view: qs.Tensor,
-    raw: qs.Tensor,
-    elems: usize,
-};
-
-fn allocGuardedTensor(
-    arena: *qs.Arena,
-    shape: []const i32,
-    dtype: qs.DType,
-    is_v2: bool,
-) !GuardedTensor {
-    var elems: usize = 1;
-    for (shape) |d| elems *= @intCast(d);
-    const total_i: i32 = @intCast(elems + GUARD_ELEMS);
-    const raw = try arena.allocTensor(&.{total_i}, dtype);
-    switch (dtype) {
-        .bfloat16 => @memset(raw.hostSlice(u16).?, if (is_v2) SENTINEL_BF16_V2 else SENTINEL_BF16_V1),
-        .int8 => @memset(raw.hostSlice(i8).?, if (is_v2) SENTINEL_I8_V2 else SENTINEL_I8_V1),
-        .float32 => @memset(raw.hostSlice(u32).?, if (is_v2) SENTINEL_F32_V2 else SENTINEL_F32_V1),
-        else => return error.UnsupportedDType,
-    }
-    var view = try qs.Tensor.initContiguous(raw.mtlBuf(), raw.byteOffset(), raw.hostPtr(), shape, dtype);
-    view.owner = raw.owner;
-    return .{ .view = view, .raw = raw, .elems = elems };
-}
-
-fn assertGuardedEqualAndUntouched(a: GuardedTensor, b: GuardedTensor, dtype: qs.DType, label: []const u8) !usize {
-    try std.testing.expectEqual(a.elems, b.elems);
-    var mismatches: usize = 0;
-    switch (dtype) {
-        .bfloat16 => {
-            const sa = a.view.hostSlice(u16).?;
-            const sb = b.view.hostSlice(u16).?;
-            for (sa, sb, 0..) |va, vb, i| {
-                if (va != vb) {
-                    if (mismatches < 4) {
-                        std.debug.print("  [MISMATCH {s}] idx={d} v1=0x{x:0>4} ({d:.6}) v2=0x{x:0>4} ({d:.6})\n", .{
-                            label, i, va, bf16BitsToF32(va), vb, bf16BitsToF32(vb),
-                        });
-                    }
-                    mismatches += 1;
-                }
-            }
-            for (a.raw.hostSlice(u16).?[a.elems..]) |v| try std.testing.expectEqual(SENTINEL_BF16_V1, v);
-            for (b.raw.hostSlice(u16).?[b.elems..]) |v| try std.testing.expectEqual(SENTINEL_BF16_V2, v);
-        },
-        .int8 => {
-            const sa = a.view.hostSlice(i8).?;
-            const sb = b.view.hostSlice(i8).?;
-            for (sa, sb, 0..) |va, vb, i| {
-                if (va != vb) {
-                    if (mismatches < 4) {
-                        std.debug.print("  [MISMATCH {s}] idx={d} v1={d} v2={d}\n", .{ label, i, va, vb });
-                    }
-                    mismatches += 1;
-                }
-            }
-            for (a.raw.hostSlice(i8).?[a.elems..]) |v| try std.testing.expectEqual(SENTINEL_I8_V1, v);
-            for (b.raw.hostSlice(i8).?[b.elems..]) |v| try std.testing.expectEqual(SENTINEL_I8_V2, v);
-        },
-        .float32 => {
-            const sa = a.view.hostSlice(u32).?;
-            const sb = b.view.hostSlice(u32).?;
-            for (sa, sb, 0..) |va, vb, i| {
-                if (va != vb) {
-                    if (mismatches < 4) {
-                        std.debug.print("  [MISMATCH {s}] idx={d} v1=0x{x:0>8} ({d:.6}) v2=0x{x:0>8} ({d:.6})\n", .{
-                            label, i, va, @as(f32, @bitCast(va)), vb, @as(f32, @bitCast(vb)),
-                        });
-                    }
-                    mismatches += 1;
-                }
-            }
-            for (a.raw.hostSlice(u32).?[a.elems..]) |v| try std.testing.expectEqual(SENTINEL_F32_V1, v);
-            for (b.raw.hostSlice(u32).?[b.elems..]) |v| try std.testing.expectEqual(SENTINEL_F32_V2, v);
-        },
-        else => return error.UnsupportedDType,
-    }
-    return mismatches;
 }
 
 fn scalarView(base: qs.Tensor) !qs.Tensor {
@@ -265,74 +154,6 @@ fn verifyKitKernelDigest(
         }
     }
     if (!found) return error.KitKernelDigestMismatch;
-}
-
-/// Counts mutant kills strictly on output cells written by v1 (ignoring V1 sentinel) where the
-/// mutant wrote a distinct non-sentinel value (never counting unwritten V2 sentinel bytes as kills),
-/// while still verifying guard tails remain untouched.
-fn countNonSentinelMutantKills(
-    v1_out: GuardedTensor,
-    mut_out: GuardedTensor,
-    dtype: qs.DType,
-) !usize {
-    try std.testing.expectEqual(v1_out.elems, mut_out.elems);
-    var kills: usize = 0;
-    switch (dtype) {
-        .bfloat16 => {
-            const sa = v1_out.view.hostSlice(u16).?;
-            const sb = mut_out.view.hostSlice(u16).?;
-            for (sa, sb) |va, vb| {
-                if (va != SENTINEL_BF16_V1 and vb != SENTINEL_BF16_V2 and va != vb) {
-                    kills += 1;
-                }
-            }
-            for (v1_out.raw.hostSlice(u16).?[v1_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_BF16_V1, v);
-            for (mut_out.raw.hostSlice(u16).?[mut_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_BF16_V2, v);
-        },
-        .int8 => {
-            const sa = v1_out.view.hostSlice(i8).?;
-            const sb = mut_out.view.hostSlice(i8).?;
-            for (sa, sb) |va, vb| {
-                if (va != SENTINEL_I8_V1 and vb != SENTINEL_I8_V2 and va != vb) {
-                    kills += 1;
-                }
-            }
-            for (v1_out.raw.hostSlice(i8).?[v1_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_I8_V1, v);
-            for (mut_out.raw.hostSlice(i8).?[mut_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_I8_V2, v);
-        },
-        .float32 => {
-            const sa = v1_out.view.hostSlice(u32).?;
-            const sb = mut_out.view.hostSlice(u32).?;
-            for (sa, sb) |va, vb| {
-                if (va != SENTINEL_F32_V1 and vb != SENTINEL_F32_V2 and va != vb) {
-                    kills += 1;
-                }
-            }
-            for (v1_out.raw.hostSlice(u32).?[v1_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_F32_V1, v);
-            for (mut_out.raw.hostSlice(u32).?[mut_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_F32_V2, v);
-        },
-        else => return error.UnsupportedDType,
-    }
-    return kills;
-}
-
-/// Compiles a real perturbed v2 Metal 4.0 kernel source (replacing `needle` with `replacement`)
-/// into a distinct PSO entry via full-source hashing (`PipelineCache.getOrCompile`). Fails closed
-/// if `needle` is absent in `msl_source`.
-fn compileMutatedV2Pso(
-    allocator: std.mem.Allocator,
-    ctx: *qs.Context,
-    fn_name_z: [:0]const u8,
-    msl_source: []const u8,
-    math_mode: qs.MathMode,
-    needle: []const u8,
-    replacement: []const u8,
-) !qs.Pipeline {
-    const hits = std.mem.count(u8, msl_source, needle);
-    if (hits == 0) return error.MissingMutantAnchor;
-    const mut_src = try std.mem.replaceOwned(u8, allocator, msl_source, needle, replacement);
-    defer allocator.free(mut_src);
-    return try ctx.pipelines.getOrCompile(ctx.dev, mut_src, fn_name_z, math_mode);
 }
 
 pub fn runGdnHostContractTests() !void {
@@ -671,10 +492,10 @@ fn verifyDecodeReplayCase(
     const conv_in = try arena.allocTensor(&.{ 1, @intCast(t_nodes + 3), @intCast(c_dim) }, .bfloat16);
     const conv_rows = try arena.allocTensor(&.{3}, .int32);
 
-    const state_out_v1 = try allocGuardedTensor(arena, &.{ 1, @intCast(hv), @intCast(dv), @intCast(dk) }, .bfloat16, false);
-    const conv_out_v1 = try allocGuardedTensor(arena, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, false);
-    const state_out = try allocGuardedTensor(arena, &.{ 1, @intCast(hv), @intCast(dv), @intCast(dk) }, .bfloat16, true);
-    const conv_out = try allocGuardedTensor(arena, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, true);
+    const state_out_v1 = try harness.allocGuardedTensor(arena, &.{ 1, @intCast(hv), @intCast(dv), @intCast(dk) }, .bfloat16, false);
+    const conv_out_v1 = try harness.allocGuardedTensor(arena, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, false);
+    const state_out = try harness.allocGuardedTensor(arena, &.{ 1, @intCast(hv), @intCast(dv), @intCast(dk) }, .bfloat16, true);
+    const conv_out = try harness.allocGuardedTensor(arena, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, true);
 
     const seed = @as(u64, row.record_line) * 1009 + t_nodes * 17 + n_steps * 31;
     fillDeterministicBf16Scale(state_in.hostSlice(u16).?, seed + 1, 0.5);
@@ -726,8 +547,8 @@ fn verifyDecodeReplayCase(
         _ = try cb.commitAndWait();
     }
 
-    const mis = (try assertGuardedEqualAndUntouched(state_out_v1, state_out, .bfloat16, "decode_replay.state_out")) +
-        (try assertGuardedEqualAndUntouched(conv_out_v1, conv_out, .bfloat16, "decode_replay.conv_out"));
+    const mis = (try harness.assertGuardedEqualAndUntouched(state_out_v1, state_out, "decode_replay.state_out")) +
+        (try harness.assertGuardedEqualAndUntouched(conv_out_v1, conv_out, "decode_replay.conv_out"));
     try std.testing.expectEqual(@as(usize, 0), mis);
 
     // Exact conv_out verification + guard check.
@@ -739,7 +560,7 @@ fn verifyDecodeReplayCase(
             try std.testing.expectEqual(ci_s[src_r * c_dim + c], co_s[r * c_dim + c]);
         }
     }
-    for (conv_out.raw.hostSlice(u16).?[conv_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_BF16_V2, v);
+    for (conv_out.raw.hostSlice(u16).?[conv_out.elems..]) |v| try std.testing.expectEqual(harness.SENTINEL_BF16_V2, v);
 
     var worst_err: f64 = 0.0;
     if (run_oracle) {
@@ -822,35 +643,35 @@ fn verifyDecodeReplayCase(
             }
         }
     }
-    for (state_out.raw.hostSlice(u16).?[state_out.elems..]) |v| try std.testing.expectEqual(SENTINEL_BF16_V2, v);
+    for (state_out.raw.hostSlice(u16).?[state_out.elems..]) |v| try std.testing.expectEqual(harness.SENTINEL_BF16_V2, v);
 
     if (run_mutant) {
-        // Positive control: run the UNMUTATED v2 PSO through the exact same mutant dispatcher and require 0 mismatches.
-        const ctrl_pso = try ctx.pipelines.getOrCompile(
-            ctx.dev,
-            fusion_gen.gdn_decode_replay_bf16_metal_msl,
-            fusion_gen.gdn_decode_replay_bf16_metal_fn,
-            fusion_gen.gdn_decode_replay_bf16_metal_math_mode,
-        );
-        @memset(state_out.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-        try dispatchMutatedDecodeReplay(ctx, ctrl_pso, v2_spec);
-        const ctrl_mis = try assertGuardedEqualAndUntouched(state_out_v1, state_out, .bfloat16, "decode_replay.control");
-        try std.testing.expectEqual(@as(usize, 0), ctrl_mis);
-
-        // Real compiled GPU v2 kernel mutant: perturb st0 store by +1.0f and count kills strictly on non-sentinel cells.
-        const mut_pso = try compileMutatedV2Pso(
+        const mut_outputs = [_]harness.OutputPair{
+            .{ .name = "state_out", .v1 = state_out_v1, .v2 = state_out },
+            .{ .name = "conv_out", .v1 = conv_out_v1, .v2 = conv_out },
+        };
+        try harness.runGpuMutantSuite(
+            gdn.decode_replay.DecodeReplaySpec,
             allocator,
             ctx,
+            "decode_replay",
             fusion_gen.gdn_decode_replay_bf16_metal_fn,
             fusion_gen.gdn_decode_replay_bf16_metal_msl,
             fusion_gen.gdn_decode_replay_bf16_metal_math_mode,
-            "state_out[base + 0u] = static_cast<bfloat>(st0);",
-            "state_out[base + 0u] = static_cast<bfloat>(st0 + 1.0f);",
+            &mut_outputs,
+            &.{.{
+                .patch = .{
+                    .name = "decode_replay_st0_perturb",
+                    .site_class = .rounding,
+                    .needle = "state_out[base + 0u] = static_cast<bfloat>(st0);",
+                    .replacement = "state_out[base + 0u] = static_cast<bfloat>(st0 + 1.0f);",
+                },
+                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                .unchanged_outputs = &.{1},
+            }},
+            v2_spec,
+            dispatchMutatedDecodeReplay,
         );
-        @memset(state_out.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-        try dispatchMutatedDecodeReplay(ctx, mut_pso, v2_spec);
-        const mut_kills = try countNonSentinelMutantKills(state_out_v1, state_out, .bfloat16);
-        try std.testing.expect(mut_kills > 0);
     }
 
     if (run_timing and shape_count > 0) {
@@ -893,11 +714,7 @@ fn verifyDecodeReplayRow(
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    failed_rows: *usize,
-    warn_rows: *usize,
-    tot_w_v1: *f64,
-    tot_w_v2: *f64,
-    tot_w_sum: *f64,
+    speed_gate: *harness.SpeedGateTracker,
 ) !void {
     // Fail closed if the pinned kit's decode_k1r.metal or log1p.metal is missing or fails SHA-256.
     // Never skip L16 0-ULP comparison or report PASS without v1.
@@ -972,19 +789,7 @@ fn verifyDecodeReplayRow(
     if (run_timing and row_w_sum > 0.0) {
         const avg1 = row_w_v1 / row_w_sum;
         const avg2 = row_w_v2 / row_w_sum;
-        const ratio = avg1 / avg2;
-        tot_w_v1.* += row_w_v1;
-        tot_w_v2.* += row_w_v2;
-        tot_w_sum.* += row_w_sum;
-        if (ratio < 0.95) {
-            failed_rows.* += 1;
-        } else if (ratio < 0.98) {
-            warn_rows.* += 1;
-        }
-        std.debug.print(
-            "  [GDN-ROW] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-            .{ row.record_line, row.base_name, v2_id, row_w_sum, avg1, avg2, ratio, if (ratio >= 0.98) "PASS" else if (ratio >= 0.95) "WARN(<0.98x)" else "FAIL(<0.95x)" },
-        );
+        _ = speed_gate.recordRow(row.record_line, row.base_name, v2_id, avg1, avg2, row_w_sum);
     }
 }
 
@@ -1103,8 +908,7 @@ fn verifyRotAndAbRow(
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    failed_rows: *usize,
-    warn_rows: *usize,
+    speed_gate: *harness.SpeedGateTracker,
 ) !void {
     const sp = row.gdn_rot_and_ab orelse return error.MissingGdnSpec;
     const v2_id = row.v2_graph orelse return error.MissingV2Graph;
@@ -1124,12 +928,12 @@ fn verifyRotAndAbRow(
 
         const x = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(k_dim) }, .bfloat16);
         const w_ab = try arena.allocTensor(&.{ @intCast(k_dim), @intCast(2 * hv) }, .bfloat16);
-        const xr1 = try allocGuardedTensor(&arena, &.{ @intCast(m_rows), @intCast(k_dim) }, .bfloat16, false);
-        const a1 = try allocGuardedTensor(&arena, &.{ 1, @intCast(m_rows), @intCast(hv) }, .bfloat16, false);
-        const b1 = try allocGuardedTensor(&arena, &.{ 1, @intCast(m_rows), @intCast(hv) }, .bfloat16, false);
-        const xr2 = try allocGuardedTensor(&arena, &.{ @intCast(m_rows), @intCast(k_dim) }, .bfloat16, true);
-        const a2 = try allocGuardedTensor(&arena, &.{ 1, @intCast(m_rows), @intCast(hv) }, .bfloat16, true);
-        const b2 = try allocGuardedTensor(&arena, &.{ 1, @intCast(m_rows), @intCast(hv) }, .bfloat16, true);
+        const xr1 = try harness.allocGuardedTensor(&arena, &.{ @intCast(m_rows), @intCast(k_dim) }, .bfloat16, false);
+        const a1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(m_rows), @intCast(hv) }, .bfloat16, false);
+        const b1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(m_rows), @intCast(hv) }, .bfloat16, false);
+        const xr2 = try harness.allocGuardedTensor(&arena, &.{ @intCast(m_rows), @intCast(k_dim) }, .bfloat16, true);
+        const a2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(m_rows), @intCast(hv) }, .bfloat16, true);
+        const b2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(m_rows), @intCast(hv) }, .bfloat16, true);
 
         fillDeterministicBf16Scale(x.hostSlice(u16).?, @as(u64, row.record_line) * 1013 + m_rows, 0.5);
         fillDeterministicBf16Scale(w_ab.hostSlice(u16).?, @as(u64, row.record_line) * 2027 + m_rows, 0.25);
@@ -1157,9 +961,9 @@ fn verifyRotAndAbRow(
             _ = try cb.commitAndWait();
         }
 
-        const mis = (try assertGuardedEqualAndUntouched(xr1, xr2, .bfloat16, "rot_and_ab.x_rot")) +
-            (try assertGuardedEqualAndUntouched(a1, a2, .bfloat16, "rot_and_ab.a_out")) +
-            (try assertGuardedEqualAndUntouched(b1, b2, .bfloat16, "rot_and_ab.b_out"));
+        const mis = (try harness.assertGuardedEqualAndUntouched(xr1, xr2, "rot_and_ab.x_rot")) +
+            (try harness.assertGuardedEqualAndUntouched(a1, a2, "rot_and_ab.a_out")) +
+            (try harness.assertGuardedEqualAndUntouched(b1, b2, "rot_and_ab.b_out"));
         try std.testing.expectEqual(@as(usize, 0), mis);
 
         // Independent f64 oracle check on a_out & b_out for every recorded shape (M=1 and M=8):
@@ -1196,32 +1000,33 @@ fn verifyRotAndAbRow(
                 .a_out = a2.view,
                 .b_out = b2.view,
             };
-            // Positive control: run UNMUTATED v2 PSO through the exact same mutant dispatcher -> 0 mismatches.
-            const ctrl_pso = try ctx.pipelines.getOrCompile(
-                ctx.dev,
-                fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_msl,
-                fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_fn,
-                fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_math_mode,
-            );
-            @memset(xr2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-            try dispatchMutatedRotAndAb(ctx, ctrl_pso, rot_spec);
-            const ctrl_mis = try assertGuardedEqualAndUntouched(xr1, xr2, .bfloat16, "rot_and_ab.control");
-            try std.testing.expectEqual(@as(usize, 0), ctrl_mis);
-
-            // Real compiled GPU v2 kernel mutant: perturb v0 store by +1.0f and count kills strictly on non-sentinel cells.
-            const mut_pso = try compileMutatedV2Pso(
+            const mut_outputs = [_]harness.OutputPair{
+                .{ .name = "x_rot", .v1 = xr1, .v2 = xr2 },
+                .{ .name = "a_out", .v1 = a1, .v2 = a2 },
+                .{ .name = "b_out", .v1 = b1, .v2 = b2 },
+            };
+            try harness.runGpuMutantSuite(
+                gdn.rot_and_ab.RotAndAbSpec,
                 allocator,
                 ctx,
+                "rot_and_ab",
                 fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_fn,
                 fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_msl,
                 fusion_gen.gdn_rot_and_ab_2048_32_bf16_metal_math_mode,
-                "bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3)",
-                "bfloat(v0 + 1.0f), bfloat(v1), bfloat(v2), bfloat(v3)",
+                &mut_outputs,
+                &.{.{
+                    .patch = .{
+                        .name = "rot_and_ab_v0_perturb",
+                        .site_class = .rounding,
+                        .needle = "bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3)",
+                        .replacement = "bfloat(v0 + 1.0f), bfloat(v1), bfloat(v2), bfloat(v3)",
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                    .unchanged_outputs = &.{ 1, 2 },
+                }},
+                rot_spec,
+                dispatchMutatedRotAndAb,
             );
-            @memset(xr2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-            try dispatchMutatedRotAndAb(ctx, mut_pso, rot_spec);
-            const mut_kills = try countNonSentinelMutantKills(xr1, xr2, .bfloat16);
-            try std.testing.expect(mut_kills > 0);
         }
 
         if (run_timing) {
@@ -1267,12 +1072,12 @@ fn verifyRotAndAbRow(
         try arena.reset();
         const x = try arena.allocTensor(&.{ @intCast(synth_m), @intCast(k_dim) }, .bfloat16);
         const w_ab = try arena.allocTensor(&.{ @intCast(k_dim), @intCast(2 * hv) }, .bfloat16);
-        const xr1 = try allocGuardedTensor(&arena, &.{ @intCast(synth_m), @intCast(k_dim) }, .bfloat16, false);
-        const a1 = try allocGuardedTensor(&arena, &.{ 1, @intCast(synth_m), @intCast(hv) }, .bfloat16, false);
-        const b1 = try allocGuardedTensor(&arena, &.{ 1, @intCast(synth_m), @intCast(hv) }, .bfloat16, false);
-        const xr2 = try allocGuardedTensor(&arena, &.{ @intCast(synth_m), @intCast(k_dim) }, .bfloat16, true);
-        const a2 = try allocGuardedTensor(&arena, &.{ 1, @intCast(synth_m), @intCast(hv) }, .bfloat16, true);
-        const b2 = try allocGuardedTensor(&arena, &.{ 1, @intCast(synth_m), @intCast(hv) }, .bfloat16, true);
+        const xr1 = try harness.allocGuardedTensor(&arena, &.{ @intCast(synth_m), @intCast(k_dim) }, .bfloat16, false);
+        const a1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(synth_m), @intCast(hv) }, .bfloat16, false);
+        const b1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(synth_m), @intCast(hv) }, .bfloat16, false);
+        const xr2 = try harness.allocGuardedTensor(&arena, &.{ @intCast(synth_m), @intCast(k_dim) }, .bfloat16, true);
+        const a2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(synth_m), @intCast(hv) }, .bfloat16, true);
+        const b2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(synth_m), @intCast(hv) }, .bfloat16, true);
         fillDeterministicBf16Scale(x.hostSlice(u16).?, @as(u64, synth_m) * 7001 + 1, 0.5);
         fillDeterministicBf16Scale(w_ab.hostSlice(u16).?, @as(u64, synth_m) * 7001 + 2, 0.25);
 
@@ -1294,25 +1099,16 @@ fn verifyRotAndAbRow(
         });
         enc.end();
         _ = try cb.commitAndWait();
-        const s_mis = (try assertGuardedEqualAndUntouched(xr1, xr2, .bfloat16, "rot_and_ab.synth.x_rot")) +
-            (try assertGuardedEqualAndUntouched(a1, a2, .bfloat16, "rot_and_ab.synth.a_out")) +
-            (try assertGuardedEqualAndUntouched(b1, b2, .bfloat16, "rot_and_ab.synth.b_out"));
+        const s_mis = (try harness.assertGuardedEqualAndUntouched(xr1, xr2, "rot_and_ab.synth.x_rot")) +
+            (try harness.assertGuardedEqualAndUntouched(a1, a2, "rot_and_ab.synth.a_out")) +
+            (try harness.assertGuardedEqualAndUntouched(b1, b2, "rot_and_ab.synth.b_out"));
         try std.testing.expectEqual(@as(usize, 0), s_mis);
     }
 
     if (run_timing and row_w_sum > 0.0) {
         const avg1 = row_w_v1 / row_w_sum;
         const avg2 = row_w_v2 / row_w_sum;
-        const ratio = avg1 / avg2;
-        if (ratio < 0.95) {
-            failed_rows.* += 1;
-        } else if (ratio < 0.98) {
-            warn_rows.* += 1;
-        }
-        std.debug.print(
-            "  [GDN-ROW] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-            .{ row.record_line, row.base_name, v2_id, row_w_sum, avg1, avg2, ratio, if (ratio >= 0.98) "PASS" else if (ratio >= 0.95) "WARN(<0.98x)" else "FAIL(<0.95x)" },
-        );
+        _ = speed_gate.recordRow(row.record_line, row.base_name, v2_id, avg1, avg2, row_w_sum);
     }
 }
 
@@ -1407,8 +1203,7 @@ fn verifyNormGateQuantRow(
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    failed_rows: *usize,
-    warn_rows: *usize,
+    speed_gate: *harness.SpeedGateTracker,
 ) !void {
     const sp = row.gdn_norm_gate_quant orelse return error.MissingGdnSpec;
     const v2_id = row.v2_graph orelse return error.MissingV2Graph;
@@ -1429,10 +1224,10 @@ fn verifyNormGateQuantRow(
         const y = try arena.allocTensor(&.{ 1, @intCast(m_rows), @intCast(hv), 128 }, .bfloat16);
         const z_buf = try arena.allocTensor(&.{ 1, @intCast(m_rows), @intCast(z_stride) }, .bfloat16);
         const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
-        const xq1 = try allocGuardedTensor(&arena, &.{ @intCast(m_rows), @intCast(hv * 128) }, .int8, false);
-        const xs1 = try allocGuardedTensor(&arena, &.{ @intCast(hv / 2), @intCast(m_rows) }, .float32, false);
-        const xq2 = try allocGuardedTensor(&arena, &.{ @intCast(m_rows), @intCast(hv * 128) }, .int8, true);
-        const xs2 = try allocGuardedTensor(&arena, &.{ @intCast(hv / 2), @intCast(m_rows) }, .float32, true);
+        const xq1 = try harness.allocGuardedTensor(&arena, &.{ @intCast(m_rows), @intCast(hv * 128) }, .int8, false);
+        const xs1 = try harness.allocGuardedTensor(&arena, &.{ @intCast(hv / 2), @intCast(m_rows) }, .float32, false);
+        const xq2 = try harness.allocGuardedTensor(&arena, &.{ @intCast(m_rows), @intCast(hv * 128) }, .int8, true);
+        const xs2 = try harness.allocGuardedTensor(&arena, &.{ @intCast(hv / 2), @intCast(m_rows) }, .float32, true);
 
         const seed = @as(u64, row.record_line) * 3001 + m_rows;
         fillDeterministicBf16Scale(y.hostSlice(u16).?, seed + 1, 0.75);
@@ -1463,8 +1258,8 @@ fn verifyNormGateQuantRow(
             _ = try cb.commitAndWait();
         }
 
-        const mis = (try assertGuardedEqualAndUntouched(xq1, xq2, .int8, "ngq.xq")) +
-            (try assertGuardedEqualAndUntouched(xs1, xs2, .float32, "ngq.xs"));
+        const mis = (try harness.assertGuardedEqualAndUntouched(xq1, xq2, "ngq.xq")) +
+            (try harness.assertGuardedEqualAndUntouched(xs1, xs2, "ngq.xs"));
         try std.testing.expectEqual(@as(usize, 0), mis);
 
         if (!mut_done and m_rows <= 64) {
@@ -1534,62 +1329,76 @@ fn verifyNormGateQuantRow(
                 fusion_gen.gdn_norm_gate_quant_prefill_rps4_bf16_metal_math_mode
             else
                 fusion_gen.gdn_norm_gate_quant_prefill_rps1_bf16_metal_math_mode;
-            const ctrl_pso = try ctx.pipelines.getOrCompile(ctx.dev, mut_msl, mut_fn, mut_mm);
-            const mut_pso = try compileMutatedV2Pso(
+            const NgqMutCtx = struct {
+                y: qs.Tensor,
+                z_buf: qs.Tensor,
+                norm_w: qs.Tensor,
+                xq: qs.Tensor,
+                xs: qs.Tensor,
+                rps: ?gdn.norm_gate_quant.RowsPerSg,
+                grid: [3]u32,
+                tg: [3]u32,
+            };
+            const mut_outputs = [_]harness.OutputPair{
+                .{ .name = "xq", .v1 = xq1, .v2 = xq2 },
+                .{ .name = "xs", .v1 = xs1, .v2 = xs2 },
+            };
+            try harness.runGpuMutantSuite(
+                NgqMutCtx,
                 allocator,
                 ctx,
+                "norm_gate_quant",
                 mut_fn,
                 mut_msl,
                 mut_mm,
-                "metal::fast::clamp(metal::fast::rint(v0 * inv), -127.0f, 127.0f)",
-                "metal::fast::clamp(metal::fast::rint((v0 + 1.0f) * inv), -127.0f, 127.0f)",
+                &mut_outputs,
+                &.{.{
+                    .patch = .{
+                        .name = "ngq_v0_quant_perturb",
+                        .site_class = .quantization,
+                        .needle = "metal::fast::clamp(metal::fast::rint(v0 * inv), -127.0f, 127.0f)",
+                        .replacement = "metal::fast::clamp(metal::fast::rint((v0 + 1.0f) * inv), -127.0f, 127.0f)",
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                    .unchanged_outputs = &.{1},
+                }},
+                .{
+                    .y = y,
+                    .z_buf = z_buf,
+                    .norm_w = norm_w,
+                    .xq = xq2.view,
+                    .xs = xs2.view,
+                    .rps = if (sp.rows_per_sg == 4) .rps4 else .rps1,
+                    .grid = .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 },
+                    .tg = shape.tg,
+                },
+                struct {
+                    fn run(c: *qs.Context, pso: qs.Pipeline, u: NgqMutCtx) !void {
+                        const m_facts: qs.op_contract.Facts(gdn.norm_gate_quant.NormGateQuantArg) = .init(.{
+                            .y = u.y.facts(),
+                            .z_buf = u.z_buf.facts(),
+                            .norm_w = u.norm_w.facts(),
+                            .xq = u.xq.facts(),
+                            .xs = u.xs.facts(),
+                        });
+                        const m_v = try qs.op_contract.validate(&gdn.norm_gate_quant.NORM_GATE_QUANT_CONTRACT, .metal, &m_facts, u.rps);
+                        const m_root = gdn.graphs.graph_gdn_norm_gate_quant_prefill_rps4_bf16.single;
+                        const m_p: gdn.graphs.NormGateQuantParams = .{ .m_rows = m_v.dims.m_rows };
+                        var cb_m = try c.beginCommandBuffer(false);
+                        var enc_m = try cb_m.beginCompute();
+                        try enc_m.bindPipeline(m_v.ticket(), pso);
+                        try enc_m.setTensorReadOnly(u.y, comptime gdn.common.bufSlot(m_root, "y"));
+                        try enc_m.setTensorReadOnly(u.z_buf, comptime gdn.common.bufSlot(m_root, "z_buf"));
+                        try enc_m.setTensorReadOnly(u.norm_w, comptime gdn.common.bufSlot(m_root, "norm_w"));
+                        try enc_m.setTensor(u.xq, comptime gdn.common.bufSlot(m_root, "xq"));
+                        try enc_m.setTensor(u.xs, comptime gdn.common.bufSlot(m_root, "xs"));
+                        try enc_m.setValue(gdn.graphs.NormGateQuantParams, &m_p, comptime gdn.common.paramsSlot(m_root));
+                        try enc_m.launchThreadgroups(m_v.ticket(), u.grid, u.tg);
+                        enc_m.end();
+                        _ = try cb_m.commitAndWait();
+                    }
+                }.run,
             );
-            const m_facts: qs.op_contract.Facts(gdn.norm_gate_quant.NormGateQuantArg) = .init(.{
-                .y = y.facts(),
-                .z_buf = z_buf.facts(),
-                .norm_w = norm_w.facts(),
-                .xq = xq2.view.facts(),
-                .xs = xs2.view.facts(),
-            });
-            const m_rps: ?gdn.norm_gate_quant.RowsPerSg = if (sp.rows_per_sg == 4) .rps4 else .rps1;
-            const m_v = try qs.op_contract.validate(&gdn.norm_gate_quant.NORM_GATE_QUANT_CONTRACT, .metal, &m_facts, m_rps);
-            const m_root = gdn.graphs.graph_gdn_norm_gate_quant_prefill_rps4_bf16.single;
-            const m_p: gdn.graphs.NormGateQuantParams = .{ .m_rows = m_v.dims.m_rows };
-            // 1. Positive control (unmutated PSO -> 0 mismatches).
-            @memset(xq2.raw.hostSlice(i8).?, SENTINEL_I8_V2);
-            {
-                var cb_c = try ctx.beginCommandBuffer(false);
-                var enc_c = try cb_c.beginCompute();
-                try enc_c.bindPipeline(m_v.ticket(), ctrl_pso);
-                try enc_c.setTensorReadOnly(y, comptime gdn.common.bufSlot(m_root, "y"));
-                try enc_c.setTensorReadOnly(z_buf, comptime gdn.common.bufSlot(m_root, "z_buf"));
-                try enc_c.setTensorReadOnly(norm_w, comptime gdn.common.bufSlot(m_root, "norm_w"));
-                try enc_c.setTensor(xq2.view, comptime gdn.common.bufSlot(m_root, "xq"));
-                try enc_c.setTensor(xs2.view, comptime gdn.common.bufSlot(m_root, "xs"));
-                try enc_c.setValue(gdn.graphs.NormGateQuantParams, &m_p, comptime gdn.common.paramsSlot(m_root));
-                try enc_c.launchThreadgroups(m_v.ticket(), .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 }, shape.tg);
-                enc_c.end();
-                _ = try cb_c.commitAndWait();
-                try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(xq1, xq2, .int8, "ngq.control"));
-            }
-            // 2. Mutated PSO -> non-sentinel kills > 0.
-            @memset(xq2.raw.hostSlice(i8).?, SENTINEL_I8_V2);
-            {
-                var cb_m = try ctx.beginCommandBuffer(false);
-                var enc_m = try cb_m.beginCompute();
-                try enc_m.bindPipeline(m_v.ticket(), mut_pso);
-                try enc_m.setTensorReadOnly(y, comptime gdn.common.bufSlot(m_root, "y"));
-                try enc_m.setTensorReadOnly(z_buf, comptime gdn.common.bufSlot(m_root, "z_buf"));
-                try enc_m.setTensorReadOnly(norm_w, comptime gdn.common.bufSlot(m_root, "norm_w"));
-                try enc_m.setTensor(xq2.view, comptime gdn.common.bufSlot(m_root, "xq"));
-                try enc_m.setTensor(xs2.view, comptime gdn.common.bufSlot(m_root, "xs"));
-                try enc_m.setValue(gdn.graphs.NormGateQuantParams, &m_p, comptime gdn.common.paramsSlot(m_root));
-                try enc_m.launchThreadgroups(m_v.ticket(), .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 }, shape.tg);
-                enc_m.end();
-                _ = try cb_m.commitAndWait();
-                const mut_kills = try countNonSentinelMutantKills(xq1, xq2, .int8);
-                try std.testing.expect(mut_kills > 0);
-            }
         }
 
         if (run_timing) {
@@ -1645,10 +1454,10 @@ fn verifyNormGateQuantRow(
             var z2 = try qs.Tensor.initContiguous(z3.mtlBuf(), z3.byteOffset(), z3.hostPtr(), &.{ @intCast(sm), @intCast(z_stride) }, .bfloat16);
             z2.owner = z3.owner;
             const norm_w = try s_arena.allocTensor(&.{128}, .bfloat16);
-            const xq1 = try allocGuardedTensor(&s_arena, &.{ @intCast(sm), @intCast(hv * 128) }, .int8, false);
-            const xs1 = try allocGuardedTensor(&s_arena, &.{ @intCast(hv / 2), @intCast(sm) }, .float32, false);
-            const xq2 = try allocGuardedTensor(&s_arena, &.{ @intCast(sm), @intCast(hv * 128) }, .int8, true);
-            const xs2 = try allocGuardedTensor(&s_arena, &.{ @intCast(hv / 2), @intCast(sm) }, .float32, true);
+            const xq1 = try harness.allocGuardedTensor(&s_arena, &.{ @intCast(sm), @intCast(hv * 128) }, .int8, false);
+            const xs1 = try harness.allocGuardedTensor(&s_arena, &.{ @intCast(hv / 2), @intCast(sm) }, .float32, false);
+            const xq2 = try harness.allocGuardedTensor(&s_arena, &.{ @intCast(sm), @intCast(hv * 128) }, .int8, true);
+            const xs2 = try harness.allocGuardedTensor(&s_arena, &.{ @intCast(hv / 2), @intCast(sm) }, .float32, true);
             fillDeterministicBf16Scale(y.hostSlice(u16).?, @as(u64, sm) * 9001 + sp.rows_per_sg, 0.75);
             fillDeterministicBf16Scale(z3.hostSlice(u16).?, @as(u64, sm) * 9001 + 2, 1.0);
             fillDeterministicBf16Range(norm_w.hostSlice(u16).?, @as(u64, sm) * 9001 + 3, 0.5, 1.5);
@@ -1674,8 +1483,8 @@ fn verifyNormGateQuantRow(
             try std.testing.expectEqualStrings(v2_id, res.graph_name);
             enc.end();
             _ = try cb.commitAndWait();
-            const s_mis = (try assertGuardedEqualAndUntouched(xq1, xq2, .int8, "ngq.synth.xq")) +
-                (try assertGuardedEqualAndUntouched(xs1, xs2, .float32, "ngq.synth.xs"));
+            const s_mis = (try harness.assertGuardedEqualAndUntouched(xq1, xq2, "ngq.synth.xq")) +
+                (try harness.assertGuardedEqualAndUntouched(xs1, xs2, "ngq.synth.xs"));
             try std.testing.expectEqual(@as(usize, 0), s_mis);
         }
     }
@@ -1683,16 +1492,7 @@ fn verifyNormGateQuantRow(
     if (run_timing and row_w_sum > 0.0) {
         const avg1 = row_w_v1 / row_w_sum;
         const avg2 = row_w_v2 / row_w_sum;
-        const ratio = avg1 / avg2;
-        if (ratio < 0.95) {
-            failed_rows.* += 1;
-        } else if (ratio < 0.98) {
-            warn_rows.* += 1;
-        }
-        std.debug.print(
-            "  [GDN-ROW] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-            .{ row.record_line, row.base_name, v2_id, row_w_sum, avg1, avg2, ratio, if (ratio >= 0.98) "PASS" else if (ratio >= 0.95) "WARN(<0.98x)" else "FAIL(<0.95x)" },
-        );
+        _ = speed_gate.recordRow(row.record_line, row.base_name, v2_id, avg1, avg2, row_w_sum);
     }
 }
 
@@ -1774,8 +1574,7 @@ fn verifyWyPrepRow(
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    failed_rows: *usize,
-    warn_rows: *usize,
+    speed_gate: *harness.SpeedGateTracker,
 ) !void {
     const sp = row.gdn_wy_prep orelse return error.MissingGdnSpec;
     const v2_id = row.v2_graph orelse return error.MissingV2Graph;
@@ -1818,21 +1617,21 @@ fn verifyWyPrepRow(
         const q_scale_0d = try scalarView(q_scale_1d);
         const k_scale_0d = try scalarView(k_scale_1d);
 
-        const w1 = try allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16, false);
-        const uo1 = try allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16, false);
-        const a1 = try allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 64 }, .bfloat16, false);
-        const gc1 = try allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64 }, .float32, false);
-        const qo1 = try allocGuardedTensor(&arena, &.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16, false);
-        const ko1 = try allocGuardedTensor(&arena, &.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16, false);
-        const co1 = try allocGuardedTensor(&arena, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, false);
+        const w1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16, false);
+        const uo1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16, false);
+        const a1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 64 }, .bfloat16, false);
+        const gc1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64 }, .float32, false);
+        const qo1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16, false);
+        const ko1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16, false);
+        const co1 = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, false);
 
-        const w2 = try allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16, true);
-        const uo2 = try allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16, true);
-        const a2 = try allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 64 }, .bfloat16, true);
-        const gc2 = try allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64 }, .float32, true);
-        const qo2 = try allocGuardedTensor(&arena, &.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16, true);
-        const ko2 = try allocGuardedTensor(&arena, &.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16, true);
-        const co2 = try allocGuardedTensor(&arena, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, true);
+        const w2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16, true);
+        const uo2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 128 }, .bfloat16, true);
+        const a2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64, 64 }, .bfloat16, true);
+        const gc2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), @intCast(nc), 64 }, .float32, true);
+        const qo2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16, true);
+        const ko2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(s_qk), @intCast(hk), 128 }, .bfloat16, true);
+        const co2 = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(c_dim) }, .bfloat16, true);
 
         const seed = @as(u64, row.record_line) * 4099 + s_len;
         fillDeterministicBf16Scale(qkv.hostSlice(u16).?, seed + 1, 0.35);
@@ -1918,13 +1717,13 @@ fn verifyWyPrepRow(
             _ = try cb.commitAndWait();
         }
 
-        const mis = (try assertGuardedEqualAndUntouched(w1, w2, .bfloat16, "wy_prep.w")) +
-            (try assertGuardedEqualAndUntouched(uo1, uo2, .bfloat16, "wy_prep.u")) +
-            (try assertGuardedEqualAndUntouched(a1, a2, .bfloat16, "wy_prep.a")) +
-            (try assertGuardedEqualAndUntouched(gc1, gc2, .float32, "wy_prep.g_cum")) +
-            (try assertGuardedEqualAndUntouched(qo1, qo2, .bfloat16, "wy_prep.q_out")) +
-            (try assertGuardedEqualAndUntouched(ko1, ko2, .bfloat16, "wy_prep.k_out")) +
-            (try assertGuardedEqualAndUntouched(co1, co2, .bfloat16, "wy_prep.conv_out"));
+        const mis = (try harness.assertGuardedEqualAndUntouched(w1, w2, "wy_prep.w")) +
+            (try harness.assertGuardedEqualAndUntouched(uo1, uo2, "wy_prep.u")) +
+            (try harness.assertGuardedEqualAndUntouched(a1, a2, "wy_prep.a")) +
+            (try harness.assertGuardedEqualAndUntouched(gc1, gc2, "wy_prep.g_cum")) +
+            (try harness.assertGuardedEqualAndUntouched(qo1, qo2, "wy_prep.q_out")) +
+            (try harness.assertGuardedEqualAndUntouched(ko1, ko2, "wy_prep.k_out")) +
+            (try harness.assertGuardedEqualAndUntouched(co1, co2, "wy_prep.conv_out"));
         try std.testing.expectEqual(@as(usize, 0), mis);
 
         // Fail-closed proof that BOTH ok == true (min_g > -75) and !ok (min_g < -75) decay branches executed!
@@ -1964,117 +1763,152 @@ fn verifyWyPrepRow(
                 fusion_gen.gdn_wy_prep_v6_f32_alog_metal_math_mode
             else
                 fusion_gen.gdn_wy_prep_v6_f32_alog_init_metal_math_mode;
-            const ctrl_pso = try ctx.pipelines.getOrCompile(ctx.dev, mut_msl, mut_fn, mut_mm);
-            const mut_pso = try compileMutatedV2Pso(
+            const WyPrepMutCtx = struct {
+                spec: gdn.wy_prep.WyPrepSpec,
+                has_conv_init: bool,
+                grid: [3]u32,
+                tg: [3]u32,
+            };
+            const mut_outputs = [_]harness.OutputPair{
+                .{ .name = "w", .v1 = w1, .v2 = w2 },
+                .{ .name = "u", .v1 = uo1, .v2 = uo2 },
+            };
+            try harness.runGpuMutantSuite(
+                WyPrepMutCtx,
                 allocator,
                 ctx,
+                "wy_prep",
                 mut_fn,
                 mut_msl,
                 mut_mm,
-                "smem.wy.meta[0].beta_s[row] * metal::exp(smem.wy.meta[0].g_cum_s[row] - smem.wy.meta[0].g_cum_s[col])",
-                "metal::exp(smem.wy.meta[0].g_cum_s[row] - smem.wy.meta[0].g_cum_s[col])",
-            );
-            const m_facts: qs.op_contract.Facts(gdn.wy_prep.WyPrepArg) = .init(.{
-                .qkv = v2_spec.qkv.facts(),
-                .conv_state = if (v2_spec.conv_state) |cs| cs.facts() else null,
-                .conv_w = v2_spec.conv_w.facts(),
-                .a_in = v2_spec.a_in.facts(),
-                .b_in = v2_spec.b_in.facts(),
-                .a_log = v2_spec.a_log.facts(),
-                .dt_bias = v2_spec.dt_bias.facts(),
-                .q_scale = v2_spec.q_scale.facts(),
-                .k_scale = v2_spec.k_scale.facts(),
-                .w = v2_spec.w.facts(),
-                .u = v2_spec.u.facts(),
-                .a = v2_spec.a.facts(),
-                .g_cum = v2_spec.g_cum.facts(),
-                .q_out = v2_spec.q_out.facts(),
-                .k_out = v2_spec.k_out.facts(),
-                .conv_out = v2_spec.conv_out.facts(),
-            });
-            const m_v = try qs.op_contract.validate(&gdn.wy_prep.WY_PREP_CONTRACT, .metal, &m_facts, {});
-            const m_p: gdn.graphs.WyPrepParams = .{ .seq_len = m_v.dims.seq_len };
-            // Run positive control (idx 0: unmutated PSO -> 0 mismatches) then mutant (idx 1: !ok-only kills).
-            for ([_]qs.Pipeline{ ctrl_pso, mut_pso }, 0..) |run_pso, pass_idx| {
-                @memset(w2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-                @memset(uo2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-                var cb_m = try ctx.beginCommandBuffer(false);
-                var enc_m = try cb_m.beginCompute();
-                try enc_m.bindPipeline(m_v.ticket(), run_pso);
-                if (sp.has_conv_init) {
-                    const m_root = gdn.graphs.graph_gdn_wy_prep_v6_f32_alog_init.single;
-                    try enc_m.setTensorReadOnly(v2_spec.qkv, comptime gdn.common.bufSlot(m_root, "qkv"));
-                    try enc_m.setTensorReadOnly(v2_spec.conv_state.?, comptime gdn.common.bufSlot(m_root, "conv_state"));
-                    try enc_m.setTensorReadOnly(v2_spec.conv_w, comptime gdn.common.bufSlot(m_root, "conv_w"));
-                    try enc_m.setTensorReadOnly(v2_spec.a_in, comptime gdn.common.bufSlot(m_root, "a_in"));
-                    try enc_m.setTensorReadOnly(v2_spec.b_in, comptime gdn.common.bufSlot(m_root, "b_in"));
-                    try enc_m.setTensorReadOnly(v2_spec.a_log, comptime gdn.common.bufSlot(m_root, "a_log"));
-                    try enc_m.setTensorReadOnly(v2_spec.dt_bias, comptime gdn.common.bufSlot(m_root, "dt_bias"));
-                    try enc_m.setTensorReadOnly(v2_spec.q_scale, comptime gdn.common.bufSlot(m_root, "q_scale"));
-                    try enc_m.setTensorReadOnly(v2_spec.k_scale, comptime gdn.common.bufSlot(m_root, "k_scale"));
-                    try enc_m.setTensor(v2_spec.w, comptime gdn.common.bufSlot(m_root, "w"));
-                    try enc_m.setTensor(v2_spec.u, comptime gdn.common.bufSlot(m_root, "u"));
-                    try enc_m.setTensor(v2_spec.a, comptime gdn.common.bufSlot(m_root, "a"));
-                    try enc_m.setTensor(v2_spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
-                    try enc_m.setTensor(v2_spec.q_out, comptime gdn.common.bufSlot(m_root, "q_out"));
-                    try enc_m.setTensor(v2_spec.k_out, comptime gdn.common.bufSlot(m_root, "k_out"));
-                    try enc_m.setTensor(v2_spec.conv_out, comptime gdn.common.bufSlot(m_root, "conv_out"));
-                    try enc_m.setValue(gdn.graphs.WyPrepParams, &m_p, comptime gdn.common.paramsSlot(m_root));
-                } else {
-                    const m_root = gdn.graphs.graph_gdn_wy_prep_v6_bf16.single;
-                    try enc_m.setTensorReadOnly(v2_spec.qkv, comptime gdn.common.bufSlot(m_root, "qkv"));
-                    try enc_m.setTensorReadOnly(v2_spec.conv_w, comptime gdn.common.bufSlot(m_root, "conv_w"));
-                    try enc_m.setTensorReadOnly(v2_spec.a_in, comptime gdn.common.bufSlot(m_root, "a_in"));
-                    try enc_m.setTensorReadOnly(v2_spec.b_in, comptime gdn.common.bufSlot(m_root, "b_in"));
-                    try enc_m.setTensorReadOnly(v2_spec.a_log, comptime gdn.common.bufSlot(m_root, "a_log"));
-                    try enc_m.setTensorReadOnly(v2_spec.dt_bias, comptime gdn.common.bufSlot(m_root, "dt_bias"));
-                    try enc_m.setTensorReadOnly(v2_spec.q_scale, comptime gdn.common.bufSlot(m_root, "q_scale"));
-                    try enc_m.setTensorReadOnly(v2_spec.k_scale, comptime gdn.common.bufSlot(m_root, "k_scale"));
-                    try enc_m.setTensor(v2_spec.w, comptime gdn.common.bufSlot(m_root, "w"));
-                    try enc_m.setTensor(v2_spec.u, comptime gdn.common.bufSlot(m_root, "u"));
-                    try enc_m.setTensor(v2_spec.a, comptime gdn.common.bufSlot(m_root, "a"));
-                    try enc_m.setTensor(v2_spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
-                    try enc_m.setTensor(v2_spec.q_out, comptime gdn.common.bufSlot(m_root, "q_out"));
-                    try enc_m.setTensor(v2_spec.k_out, comptime gdn.common.bufSlot(m_root, "k_out"));
-                    try enc_m.setTensor(v2_spec.conv_out, comptime gdn.common.bufSlot(m_root, "conv_out"));
-                    try enc_m.setValue(gdn.graphs.WyPrepParams, &m_p, comptime gdn.common.paramsSlot(m_root));
-                }
-                try enc_m.launchThreadgroups(m_v.ticket(), .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 }, shape.tg);
-                enc_m.end();
-                _ = try cb_m.commitAndWait();
-                if (pass_idx == 0) {
-                    const ctrl_mis = (try assertGuardedEqualAndUntouched(w1, w2, .bfloat16, "wy_prep.control.w")) +
-                        (try assertGuardedEqualAndUntouched(uo1, uo2, .bfloat16, "wy_prep.control.u"));
-                    try std.testing.expectEqual(@as(usize, 0), ctrl_mis);
-                } else {
-                    const mut_kills = (try countNonSentinelMutantKills(w1, w2, .bfloat16)) +
-                        (try countNonSentinelMutantKills(uo1, uo2, .bfloat16));
-                    try std.testing.expect(mut_kills > 0);
-                    // Prove mutant is strictly !ok-specific: even (ok == true) heads must still match v1 bit-for-bit!
-                    const w1_s = w1.view.hostSlice(u16).?;
-                    const w2_s = w2.view.hostSlice(u16).?;
-                    const u1_s = uo1.view.hostSlice(u16).?;
-                    const u2_s = uo2.view.hostSlice(u16).?;
-                    const head_elems: usize = nc * 64 * 128;
-                    var odd_kills: usize = 0;
-                    for (0..hv) |h| {
-                        const off = h * head_elems;
-                        for (0..head_elems) |k| {
-                            if ((h & 1) == 0) {
-                                try std.testing.expectEqual(w1_s[off + k], w2_s[off + k]);
-                                try std.testing.expectEqual(u1_s[off + k], u2_s[off + k]);
-                            } else {
-                                if ((w1_s[off + k] != w2_s[off + k] and w2_s[off + k] != SENTINEL_BF16_V2) or
-                                    (u1_s[off + k] != u2_s[off + k] and u2_s[off + k] != SENTINEL_BF16_V2))
-                                {
-                                    odd_kills += 1;
+                &mut_outputs,
+                &.{.{
+                    .patch = .{
+                        .name = "wy_prep_drop_beta_fallback",
+                        .site_class = .sign_or_scale,
+                        .needle =
+                            \\                TNX_FOR_ALL_IN(16, c_kkt, i, row, col) {
+                            \\                    float val = 0.0f;
+                            \\                    if (row > col) {
+                            \\                        val = c_kkt[i] * (use_factored
+                            \\                            ? (smem.wy.meta[0].exp_lb_s[row] * smem.wy.meta[0].exp_neg_s[col])
+                            \\                            : (smem.wy.meta[0].beta_s[row] * metal::exp(smem.wy.meta[0].g_cum_s[row] - smem.wy.meta[0].g_cum_s[col])));
+                        ,
+                        .replacement =
+                            \\                TNX_FOR_ALL_IN(16, c_kkt, i, row, col) {
+                            \\                    float val = 0.0f;
+                            \\                    if (row > col) {
+                            \\                        val = c_kkt[i] * (use_factored
+                            \\                            ? (smem.wy.meta[0].exp_lb_s[row] * smem.wy.meta[0].exp_neg_s[col])
+                            \\                            : (metal::exp(smem.wy.meta[0].g_cum_s[row] - smem.wy.meta[0].g_cum_s[col])));
+                        ,
+                    },
+                    .killed_outputs = &.{ .{ .output_idx = 0, .min_kills = 0 }, .{ .output_idx = 1, .min_kills = 0 } },
+                    .min_total_kills = 1,
+                    .extra_check = struct {
+                        fn check(outs: []const harness.OutputPair) !void {
+                            // Prove mutant is strictly !ok-specific: even (ok == true) heads must still match v1 bit-for-bit!
+                            const w1_s = outs[0].v1.view.hostSlice(u16).?;
+                            const w2_s = outs[0].v2.view.hostSlice(u16).?;
+                            const u1_s = outs[1].v1.view.hostSlice(u16).?;
+                            const u2_s = outs[1].v2.view.hostSlice(u16).?;
+                            const hv_cnt: usize = gdn.graphs.SUPPORTED_HV;
+                            const head_elems: usize = outs[0].v1.elems / hv_cnt;
+                            var odd_kills: usize = 0;
+                            for (0..hv_cnt) |h| {
+                                const off = h * head_elems;
+                                for (0..head_elems) |k| {
+                                    if ((h & 1) == 0) {
+                                        try std.testing.expectEqual(w1_s[off + k], w2_s[off + k]);
+                                        try std.testing.expectEqual(u1_s[off + k], u2_s[off + k]);
+                                    } else {
+                                        if ((w1_s[off + k] != w2_s[off + k] and w2_s[off + k] != harness.SENTINEL_BF16_V2) or
+                                            (u1_s[off + k] != u2_s[off + k] and u2_s[off + k] != harness.SENTINEL_BF16_V2))
+                                        {
+                                            odd_kills += 1;
+                                        }
+                                    }
                                 }
                             }
+                            try std.testing.expect(odd_kills > 0);
                         }
+                    }.check,
+                }},
+                .{
+                    .spec = v2_spec,
+                    .has_conv_init = sp.has_conv_init,
+                    .grid = .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 },
+                    .tg = shape.tg,
+                },
+                struct {
+                    fn run(c: *qs.Context, pso: qs.Pipeline, u: WyPrepMutCtx) !void {
+                        const m_facts: qs.op_contract.Facts(gdn.wy_prep.WyPrepArg) = .init(.{
+                            .qkv = u.spec.qkv.facts(),
+                            .conv_state = if (u.spec.conv_state) |cs| cs.facts() else null,
+                            .conv_w = u.spec.conv_w.facts(),
+                            .a_in = u.spec.a_in.facts(),
+                            .b_in = u.spec.b_in.facts(),
+                            .a_log = u.spec.a_log.facts(),
+                            .dt_bias = u.spec.dt_bias.facts(),
+                            .q_scale = u.spec.q_scale.facts(),
+                            .k_scale = u.spec.k_scale.facts(),
+                            .w = u.spec.w.facts(),
+                            .u = u.spec.u.facts(),
+                            .a = u.spec.a.facts(),
+                            .g_cum = u.spec.g_cum.facts(),
+                            .q_out = u.spec.q_out.facts(),
+                            .k_out = u.spec.k_out.facts(),
+                            .conv_out = u.spec.conv_out.facts(),
+                        });
+                        const m_v = try qs.op_contract.validate(&gdn.wy_prep.WY_PREP_CONTRACT, .metal, &m_facts, {});
+                        const m_p: gdn.graphs.WyPrepParams = .{ .seq_len = m_v.dims.seq_len };
+                        var cb_m = try c.beginCommandBuffer(false);
+                        var enc_m = try cb_m.beginCompute();
+                        try enc_m.bindPipeline(m_v.ticket(), pso);
+                        if (u.has_conv_init) {
+                            const m_root = gdn.graphs.graph_gdn_wy_prep_v6_f32_alog_init.single;
+                            try enc_m.setTensorReadOnly(u.spec.qkv, comptime gdn.common.bufSlot(m_root, "qkv"));
+                            try enc_m.setTensorReadOnly(u.spec.conv_state.?, comptime gdn.common.bufSlot(m_root, "conv_state"));
+                            try enc_m.setTensorReadOnly(u.spec.conv_w, comptime gdn.common.bufSlot(m_root, "conv_w"));
+                            try enc_m.setTensorReadOnly(u.spec.a_in, comptime gdn.common.bufSlot(m_root, "a_in"));
+                            try enc_m.setTensorReadOnly(u.spec.b_in, comptime gdn.common.bufSlot(m_root, "b_in"));
+                            try enc_m.setTensorReadOnly(u.spec.a_log, comptime gdn.common.bufSlot(m_root, "a_log"));
+                            try enc_m.setTensorReadOnly(u.spec.dt_bias, comptime gdn.common.bufSlot(m_root, "dt_bias"));
+                            try enc_m.setTensorReadOnly(u.spec.q_scale, comptime gdn.common.bufSlot(m_root, "q_scale"));
+                            try enc_m.setTensorReadOnly(u.spec.k_scale, comptime gdn.common.bufSlot(m_root, "k_scale"));
+                            try enc_m.setTensor(u.spec.w, comptime gdn.common.bufSlot(m_root, "w"));
+                            try enc_m.setTensor(u.spec.u, comptime gdn.common.bufSlot(m_root, "u"));
+                            try enc_m.setTensor(u.spec.a, comptime gdn.common.bufSlot(m_root, "a"));
+                            try enc_m.setTensor(u.spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
+                            try enc_m.setTensor(u.spec.q_out, comptime gdn.common.bufSlot(m_root, "q_out"));
+                            try enc_m.setTensor(u.spec.k_out, comptime gdn.common.bufSlot(m_root, "k_out"));
+                            try enc_m.setTensor(u.spec.conv_out, comptime gdn.common.bufSlot(m_root, "conv_out"));
+                            try enc_m.setValue(gdn.graphs.WyPrepParams, &m_p, comptime gdn.common.paramsSlot(m_root));
+                        } else {
+                            const m_root = gdn.graphs.graph_gdn_wy_prep_v6_bf16.single;
+                            try enc_m.setTensorReadOnly(u.spec.qkv, comptime gdn.common.bufSlot(m_root, "qkv"));
+                            try enc_m.setTensorReadOnly(u.spec.conv_w, comptime gdn.common.bufSlot(m_root, "conv_w"));
+                            try enc_m.setTensorReadOnly(u.spec.a_in, comptime gdn.common.bufSlot(m_root, "a_in"));
+                            try enc_m.setTensorReadOnly(u.spec.b_in, comptime gdn.common.bufSlot(m_root, "b_in"));
+                            try enc_m.setTensorReadOnly(u.spec.a_log, comptime gdn.common.bufSlot(m_root, "a_log"));
+                            try enc_m.setTensorReadOnly(u.spec.dt_bias, comptime gdn.common.bufSlot(m_root, "dt_bias"));
+                            try enc_m.setTensorReadOnly(u.spec.q_scale, comptime gdn.common.bufSlot(m_root, "q_scale"));
+                            try enc_m.setTensorReadOnly(u.spec.k_scale, comptime gdn.common.bufSlot(m_root, "k_scale"));
+                            try enc_m.setTensor(u.spec.w, comptime gdn.common.bufSlot(m_root, "w"));
+                            try enc_m.setTensor(u.spec.u, comptime gdn.common.bufSlot(m_root, "u"));
+                            try enc_m.setTensor(u.spec.a, comptime gdn.common.bufSlot(m_root, "a"));
+                            try enc_m.setTensor(u.spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
+                            try enc_m.setTensor(u.spec.q_out, comptime gdn.common.bufSlot(m_root, "q_out"));
+                            try enc_m.setTensor(u.spec.k_out, comptime gdn.common.bufSlot(m_root, "k_out"));
+                            try enc_m.setTensor(u.spec.conv_out, comptime gdn.common.bufSlot(m_root, "conv_out"));
+                            try enc_m.setValue(gdn.graphs.WyPrepParams, &m_p, comptime gdn.common.paramsSlot(m_root));
+                        }
+                        try enc_m.launchThreadgroups(m_v.ticket(), u.grid, u.tg);
+                        enc_m.end();
+                        _ = try cb_m.commitAndWait();
                     }
-                    try std.testing.expect(odd_kills > 0);
-                }
-            }
+                }.run,
+            );
         }
 
         if (run_timing) {
@@ -2116,16 +1950,7 @@ fn verifyWyPrepRow(
     if (run_timing and row_w_sum > 0.0) {
         const avg1 = row_w_v1 / row_w_sum;
         const avg2 = row_w_v2 / row_w_sum;
-        const ratio = avg1 / avg2;
-        if (ratio < 0.95) {
-            failed_rows.* += 1;
-        } else if (ratio < 0.98) {
-            warn_rows.* += 1;
-        }
-        std.debug.print(
-            "  [GDN-ROW] L{d} wy_prep ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-            .{ row.record_line, v2_id, row_w_sum, avg1, avg2, ratio, if (ratio >= 0.98) "PASS" else if (ratio >= 0.95) "WARN(<0.98x)" else "FAIL(<0.95x)" },
-        );
+        _ = speed_gate.recordRow(row.record_line, "wy_prep", v2_id, avg1, avg2, row_w_sum);
     }
 }
 
@@ -2204,8 +2029,7 @@ fn verifyWyStateOutRow(
     ctx: *qs.Context,
     row: table.DispatchRow,
     comptime run_timing: bool,
-    failed_rows: *usize,
-    warn_rows: *usize,
+    speed_gate: *harness.SpeedGateTracker,
 ) !void {
     const sp = row.gdn_wy_state_out orelse return error.MissingGdnSpec;
     const v2_id = row.v2_graph orelse return error.MissingV2Graph;
@@ -2248,10 +2072,10 @@ fn verifyWyStateOutRow(
         s_out_1d.hostSlice(i32).?[0] = @intCast(s_out);
         const s_out_0d = try scalarView(s_out_1d);
 
-        const y1 = try allocGuardedTensor(&arena, &.{ 1, @intCast(s_out), @intCast(hv), 128 }, .bfloat16, false);
-        const st1 = try allocGuardedTensor(&arena, &.{ 1, @intCast(hv), 128, 128 }, st_dt, false);
-        const y2 = try allocGuardedTensor(&arena, &.{ 1, @intCast(s_out), @intCast(hv), 128 }, .bfloat16, true);
-        const st2 = try allocGuardedTensor(&arena, &.{ 1, @intCast(hv), 128, 128 }, st_dt, true);
+        const y1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(s_out), @intCast(hv), 128 }, .bfloat16, false);
+        const st1 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), 128, 128 }, st_dt, false);
+        const y2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(s_out), @intCast(hv), 128 }, .bfloat16, true);
+        const st2 = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(hv), 128, 128 }, st_dt, true);
 
         const seed = @as(u64, row.record_line) * 5003 + nc;
         fillDeterministicBf16Scale(q.hostSlice(u16).?, seed + 1, 0.2);
@@ -2305,8 +2129,8 @@ fn verifyWyStateOutRow(
             _ = try cb.commitAndWait();
         }
 
-        const mis = (try assertGuardedEqualAndUntouched(y1, y2, .bfloat16, "wy_state_out.y")) +
-            (try assertGuardedEqualAndUntouched(st1, st2, st_dt, "wy_state_out.state_out"));
+        const mis = (try harness.assertGuardedEqualAndUntouched(y1, y2, "wy_state_out.y")) +
+            (try harness.assertGuardedEqualAndUntouched(st1, st2, "wy_state_out.state_out"));
         try std.testing.expectEqual(@as(usize, 0), mis);
 
         if (!mut_done and nc <= 20) {
@@ -2342,77 +2166,89 @@ fn verifyWyStateOutRow(
                 fusion_gen.gdn_wy_state_out_v6_dv8_f32_tail_metal_math_mode
             else
                 fusion_gen.gdn_wy_state_out_v6_dv8_f32_tail_init_metal_math_mode;
-            const ctrl_pso = try ctx.pipelines.getOrCompile(ctx.dev, mut_msl, mut_fn, mut_mm);
-            const mut_pso = try compileMutatedV2Pso(
+            const WyStateOutMutCtx = struct {
+                spec: gdn.wy_state_out.WyStateOutSpec,
+                has_ssm_init: bool,
+                grid: [3]u32,
+                tg: [3]u32,
+            };
+            const mut_outputs = [_]harness.OutputPair{
+                .{ .name = "y", .v1 = y1, .v2 = y2 },
+                .{ .name = "state_out", .v1 = st1, .v2 = st2 },
+            };
+            try harness.runGpuMutantSuite(
+                WyStateOutMutCtx,
                 allocator,
                 ctx,
+                "wy_state_out",
                 mut_fn,
                 mut_msl,
                 mut_mm,
-                "d_y[i] = bfloat(c_av_ref[i]);",
-                "d_y[i] = bfloat(c_av_ref[i] + 1.0f);",
+                &mut_outputs,
+                &.{.{
+                    .patch = .{
+                        .name = "wy_state_out_y_perturb",
+                        .site_class = .rounding,
+                        .needle = "for (short i = 0; i < short(WH_CAP); ++i) d_y[i] = bfloat(c_av_ref[i]);",
+                        .replacement = "for (short i = 0; i < short(WH_CAP); ++i) d_y[i] = bfloat(c_av_ref[i] + 1.0f);",
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                    .unchanged_outputs = &.{1},
+                }},
+                .{
+                    .spec = v2_spec,
+                    .has_ssm_init = sp.has_ssm_init,
+                    .grid = .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 },
+                    .tg = shape.tg,
+                },
+                struct {
+                    fn run(c: *qs.Context, pso: qs.Pipeline, mc: WyStateOutMutCtx) !void {
+                        const m_facts: qs.op_contract.Facts(gdn.wy_state_out.WyStateOutArg) = .init(.{
+                            .q = mc.spec.q.facts(),
+                            .k = mc.spec.k.facts(),
+                            .w = mc.spec.w.facts(),
+                            .u = mc.spec.u.facts(),
+                            .a = mc.spec.a.facts(),
+                            .g_cum = mc.spec.g_cum.facts(),
+                            .state_in = if (mc.spec.state_in) |si| si.facts() else null,
+                            .y = mc.spec.y.facts(),
+                            .state_out = mc.spec.state_out.facts(),
+                        });
+                        const m_v = try qs.op_contract.validate(&gdn.wy_state_out.WY_STATE_OUT_CONTRACT, .metal, &m_facts, {});
+                        const m_p: gdn.graphs.WyStateOutParams = .{ .n_chunks = m_v.dims.n_chunks, .seq_len = m_v.dims.seq_len };
+                        var cb_m = try c.beginCommandBuffer(false);
+                        var enc_m = try cb_m.beginCompute();
+                        try enc_m.bindPipeline(m_v.ticket(), pso);
+                        if (mc.has_ssm_init) {
+                            const m_root = gdn.graphs.graph_gdn_wy_state_out_v6_dv8_f32_tail_init.single;
+                            try enc_m.setTensorReadOnly(mc.spec.q, comptime gdn.common.bufSlot(m_root, "q"));
+                            try enc_m.setTensorReadOnly(mc.spec.k, comptime gdn.common.bufSlot(m_root, "k"));
+                            try enc_m.setTensorReadOnly(mc.spec.w, comptime gdn.common.bufSlot(m_root, "w"));
+                            try enc_m.setTensorReadOnly(mc.spec.u, comptime gdn.common.bufSlot(m_root, "u"));
+                            try enc_m.setTensorReadOnly(mc.spec.a, comptime gdn.common.bufSlot(m_root, "a"));
+                            try enc_m.setTensorReadOnly(mc.spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
+                            try enc_m.setTensorReadOnly(mc.spec.state_in.?, comptime gdn.common.bufSlot(m_root, "state_in"));
+                            try enc_m.setTensor(mc.spec.y, comptime gdn.common.bufSlot(m_root, "y"));
+                            try enc_m.setTensor(mc.spec.state_out, comptime gdn.common.bufSlot(m_root, "state_out"));
+                            try enc_m.setValue(gdn.graphs.WyStateOutParams, &m_p, comptime gdn.common.paramsSlot(m_root));
+                        } else {
+                            const m_root = gdn.graphs.graph_gdn_wy_state_out_v6_dv8_bf16_tail.single;
+                            try enc_m.setTensorReadOnly(mc.spec.q, comptime gdn.common.bufSlot(m_root, "q"));
+                            try enc_m.setTensorReadOnly(mc.spec.k, comptime gdn.common.bufSlot(m_root, "k"));
+                            try enc_m.setTensorReadOnly(mc.spec.w, comptime gdn.common.bufSlot(m_root, "w"));
+                            try enc_m.setTensorReadOnly(mc.spec.u, comptime gdn.common.bufSlot(m_root, "u"));
+                            try enc_m.setTensorReadOnly(mc.spec.a, comptime gdn.common.bufSlot(m_root, "a"));
+                            try enc_m.setTensorReadOnly(mc.spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
+                            try enc_m.setTensor(mc.spec.y, comptime gdn.common.bufSlot(m_root, "y"));
+                            try enc_m.setTensor(mc.spec.state_out, comptime gdn.common.bufSlot(m_root, "state_out"));
+                            try enc_m.setValue(gdn.graphs.WyStateOutParams, &m_p, comptime gdn.common.paramsSlot(m_root));
+                        }
+                        try enc_m.launchThreadgroups(m_v.ticket(), mc.grid, mc.tg);
+                        enc_m.end();
+                        _ = try cb_m.commitAndWait();
+                    }
+                }.run,
             );
-            const m_facts: qs.op_contract.Facts(gdn.wy_state_out.WyStateOutArg) = .init(.{
-                .q = v2_spec.q.facts(),
-                .k = v2_spec.k.facts(),
-                .w = v2_spec.w.facts(),
-                .u = v2_spec.u.facts(),
-                .a = v2_spec.a.facts(),
-                .g_cum = v2_spec.g_cum.facts(),
-                .state_in = if (v2_spec.state_in) |si| si.facts() else null,
-                .y = v2_spec.y.facts(),
-                .state_out = v2_spec.state_out.facts(),
-            });
-            const m_v = try qs.op_contract.validate(&gdn.wy_state_out.WY_STATE_OUT_CONTRACT, .metal, &m_facts, {});
-            const m_p: gdn.graphs.WyStateOutParams = .{ .n_chunks = m_v.dims.n_chunks, .seq_len = m_v.dims.seq_len };
-            // Positive control (idx 0: unmutated PSO -> 0 mismatches) then mutant (idx 1: y kills > 0, state_out == v1).
-            for ([_]qs.Pipeline{ ctrl_pso, mut_pso }, 0..) |run_pso, pass_idx| {
-                @memset(y2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-                if (st_dt == .float32) {
-                    @memset(st2.raw.hostSlice(u32).?, SENTINEL_F32_V2);
-                } else {
-                    @memset(st2.raw.hostSlice(u16).?, SENTINEL_BF16_V2);
-                }
-                var cb_m = try ctx.beginCommandBuffer(false);
-                var enc_m = try cb_m.beginCompute();
-                try enc_m.bindPipeline(m_v.ticket(), run_pso);
-                if (sp.has_ssm_init) {
-                    const m_root = gdn.graphs.graph_gdn_wy_state_out_v6_dv8_f32_tail_init.single;
-                    try enc_m.setTensorReadOnly(v2_spec.q, comptime gdn.common.bufSlot(m_root, "q"));
-                    try enc_m.setTensorReadOnly(v2_spec.k, comptime gdn.common.bufSlot(m_root, "k"));
-                    try enc_m.setTensorReadOnly(v2_spec.w, comptime gdn.common.bufSlot(m_root, "w"));
-                    try enc_m.setTensorReadOnly(v2_spec.u, comptime gdn.common.bufSlot(m_root, "u"));
-                    try enc_m.setTensorReadOnly(v2_spec.a, comptime gdn.common.bufSlot(m_root, "a"));
-                    try enc_m.setTensorReadOnly(v2_spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
-                    try enc_m.setTensorReadOnly(v2_spec.state_in.?, comptime gdn.common.bufSlot(m_root, "state_in"));
-                    try enc_m.setTensor(v2_spec.y, comptime gdn.common.bufSlot(m_root, "y"));
-                    try enc_m.setTensor(v2_spec.state_out, comptime gdn.common.bufSlot(m_root, "state_out"));
-                    try enc_m.setValue(gdn.graphs.WyStateOutParams, &m_p, comptime gdn.common.paramsSlot(m_root));
-                } else {
-                    const m_root = gdn.graphs.graph_gdn_wy_state_out_v6_dv8_bf16_tail.single;
-                    try enc_m.setTensorReadOnly(v2_spec.q, comptime gdn.common.bufSlot(m_root, "q"));
-                    try enc_m.setTensorReadOnly(v2_spec.k, comptime gdn.common.bufSlot(m_root, "k"));
-                    try enc_m.setTensorReadOnly(v2_spec.w, comptime gdn.common.bufSlot(m_root, "w"));
-                    try enc_m.setTensorReadOnly(v2_spec.u, comptime gdn.common.bufSlot(m_root, "u"));
-                    try enc_m.setTensorReadOnly(v2_spec.a, comptime gdn.common.bufSlot(m_root, "a"));
-                    try enc_m.setTensorReadOnly(v2_spec.g_cum, comptime gdn.common.bufSlot(m_root, "g_cum"));
-                    try enc_m.setTensor(v2_spec.y, comptime gdn.common.bufSlot(m_root, "y"));
-                    try enc_m.setTensor(v2_spec.state_out, comptime gdn.common.bufSlot(m_root, "state_out"));
-                    try enc_m.setValue(gdn.graphs.WyStateOutParams, &m_p, comptime gdn.common.paramsSlot(m_root));
-                }
-                try enc_m.launchThreadgroups(m_v.ticket(), .{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 }, shape.tg);
-                enc_m.end();
-                _ = try cb_m.commitAndWait();
-                if (pass_idx == 0) {
-                    const ctrl_mis = (try assertGuardedEqualAndUntouched(y1, y2, .bfloat16, "wy_state_out.control.y")) +
-                        (try assertGuardedEqualAndUntouched(st1, st2, st_dt, "wy_state_out.control.state_out"));
-                    try std.testing.expectEqual(@as(usize, 0), ctrl_mis);
-                } else {
-                    try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(st1, st2, st_dt, "wy_state_out.mutant.state_out"));
-                    const mut_kills = try countNonSentinelMutantKills(y1, y2, .bfloat16);
-                    try std.testing.expect(mut_kills > 0);
-                }
-            }
         }
 
         if (run_timing) {
@@ -2469,10 +2305,10 @@ fn verifyWyStateOutRow(
         const s_out_1d = try s_arena.allocTensor(&.{1}, .int32);
         s_out_1d.hostSlice(i32).?[0] = @intCast(s_out);
         const s_out_0d = try scalarView(s_out_1d);
-        const y1 = try allocGuardedTensor(&s_arena, &.{ 1, @intCast(s_out), @intCast(hv), 128 }, .bfloat16, false);
-        const st1 = try allocGuardedTensor(&s_arena, &.{ 1, @intCast(hv), 128, 128 }, .float32, false);
-        const y2 = try allocGuardedTensor(&s_arena, &.{ 1, @intCast(s_out), @intCast(hv), 128 }, .bfloat16, true);
-        const st2 = try allocGuardedTensor(&s_arena, &.{ 1, @intCast(hv), 128, 128 }, .float32, true);
+        const y1 = try harness.allocGuardedTensor(&s_arena, &.{ 1, @intCast(s_out), @intCast(hv), 128 }, .bfloat16, false);
+        const st1 = try harness.allocGuardedTensor(&s_arena, &.{ 1, @intCast(hv), 128, 128 }, .float32, false);
+        const y2 = try harness.allocGuardedTensor(&s_arena, &.{ 1, @intCast(s_out), @intCast(hv), 128 }, .bfloat16, true);
+        const st2 = try harness.allocGuardedTensor(&s_arena, &.{ 1, @intCast(hv), 128, 128 }, .float32, true);
         fillDeterministicBf16Scale(q.hostSlice(u16).?, 8001, 0.2);
         fillDeterministicBf16Scale(k.hostSlice(u16).?, 8002, 0.2);
         fillDeterministicBf16Scale(w.hostSlice(u16).?, 8003, 0.2);
@@ -2502,24 +2338,15 @@ fn verifyWyStateOutRow(
         });
         enc.end();
         _ = try cb.commitAndWait();
-        const s_mis = (try assertGuardedEqualAndUntouched(y1, y2, .bfloat16, "wy_state_out.synth_init.y")) +
-            (try assertGuardedEqualAndUntouched(st1, st2, .float32, "wy_state_out.synth_init.state_out"));
+        const s_mis = (try harness.assertGuardedEqualAndUntouched(y1, y2, "wy_state_out.synth_init.y")) +
+            (try harness.assertGuardedEqualAndUntouched(st1, st2, "wy_state_out.synth_init.state_out"));
         try std.testing.expectEqual(@as(usize, 0), s_mis);
     }
 
     if (run_timing and row_w_sum > 0.0) {
         const avg1 = row_w_v1 / row_w_sum;
         const avg2 = row_w_v2 / row_w_sum;
-        const ratio = avg1 / avg2;
-        if (ratio < 0.95) {
-            failed_rows.* += 1;
-        } else if (ratio < 0.98) {
-            warn_rows.* += 1;
-        }
-        std.debug.print(
-            "  [GDN-ROW] L{d} wy_state_out ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-            .{ row.record_line, v2_id, row_w_sum, avg1, avg2, ratio, if (ratio >= 0.98) "PASS" else if (ratio >= 0.95) "WARN(<0.98x)" else "FAIL(<0.95x)" },
-        );
+        _ = speed_gate.recordRow(row.record_line, "wy_state_out", v2_id, avg1, avg2, row_w_sum);
     }
 }
 
@@ -3477,7 +3304,7 @@ pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
-    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    if (ctx.dev.vt.kind != .metal) return error.UnsupportedDevice;
 
     var local_gate: harness.SpeedGateTracker = .{};
     const gate = external_speed_gate orelse &local_gate;
@@ -3648,23 +3475,18 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
-    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    if (ctx.dev.vt.kind != .metal) return error.UnsupportedDevice;
 
     const mode_label: []const u8 = if (run_timing) "0-ULP + Paired A/B/B/A" else "0-ULP Parity + Oracle + Mutants Only";
     std.debug.print("\n=== TurboNAX GDN Served-Dispatch + BF16 State + #12/#13 Verification ({s}) ===\n", .{mode_label});
 
     var gdn_rows_checked: usize = 0;
-    var failed_rows: usize = 0;
-    var warn_rows: usize = 0;
-    var tot_w_v1: f64 = 0.0;
-    var tot_w_v2: f64 = 0.0;
-    var tot_w_sum: f64 = 0.0;
-    var new_speed_gate: harness.SpeedGateTracker = .{};
+    var speed_gate: harness.SpeedGateTracker = .{};
     for (table.ROWS) |row| {
         if (row.v2_graph == null) continue;
         switch (row.family) {
             .gdn_decode_replay => {
-                try verifyDecodeReplayRow(allocator, &ctx, row, run_timing, &failed_rows, &warn_rows, &tot_w_v1, &tot_w_v2, &tot_w_sum);
+                try verifyDecodeReplayRow(allocator, &ctx, row, run_timing, &speed_gate);
                 gdn_rows_checked += 1;
             },
             .gdn_decode_1disp_strided => {
@@ -3690,24 +3512,24 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
                     run_timing,
                     row.record_line,
                     wt,
-                    &new_speed_gate,
+                    &speed_gate,
                 );
                 gdn_rows_checked += 1;
             },
             .gdn_rot_and_ab => {
-                try verifyRotAndAbRow(allocator, &ctx, row, run_timing, &failed_rows, &warn_rows);
+                try verifyRotAndAbRow(allocator, &ctx, row, run_timing, &speed_gate);
                 gdn_rows_checked += 1;
             },
             .gdn_norm_gate_quant => {
-                try verifyNormGateQuantRow(allocator, &ctx, row, run_timing, &failed_rows, &warn_rows);
+                try verifyNormGateQuantRow(allocator, &ctx, row, run_timing, &speed_gate);
                 gdn_rows_checked += 1;
             },
             .gdn_wy_prep_v6 => {
-                try verifyWyPrepRow(allocator, &ctx, row, run_timing, &failed_rows, &warn_rows);
+                try verifyWyPrepRow(allocator, &ctx, row, run_timing, &speed_gate);
                 gdn_rows_checked += 1;
             },
             .gdn_wy_state_out_v6_dv8 => {
-                try verifyWyStateOutRow(allocator, &ctx, row, run_timing, &failed_rows, &warn_rows);
+                try verifyWyStateOutRow(allocator, &ctx, row, run_timing, &speed_gate);
                 gdn_rows_checked += 1;
             },
             else => {},
@@ -3719,22 +3541,21 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
     const z_standalone = gdn.decode_1disp.SERVED_Z_LAYOUTS[0];
     inline for (gdn.decode_1disp.SERVED_TLS) |tl| {
         const gname = if (tl == 1) "gdn_decode_1disp_strided_tl1_bf16" else "gdn_decode_1disp_strided_tl8_bf16";
-        try verifyDecode1DispCase(allocator, &ctx, .bfloat16, .bfloat16, tl, qs_standalone, ab_joined.ab_stride, ab_joined.a_off, ab_joined.b_off, z_standalone.z_off, z_standalone.z_stride, gdn.graphs.SUPPORTED_EPS_BITS, null, gname, false, false, 0, 0.0, &new_speed_gate);
+        try verifyDecode1DispCase(allocator, &ctx, .bfloat16, .bfloat16, tl, qs_standalone, ab_joined.ab_stride, ab_joined.a_off, ab_joined.b_off, z_standalone.z_off, z_standalone.z_stride, gdn.graphs.SUPPORTED_EPS_BITS, null, gname, false, false, 0, 0.0, &speed_gate);
     }
 
     // All 4 BF16 `wy_state_out` variants + `wy_prep_v6_bf16_init`.
     try verifyAllBf16WyStateOutAndPrepInit(allocator, &ctx);
 
     // `#13` Decode GDN Norm-Gate-Rot (`gdn_norm_gate_rot_bf16`).
-    try verifyNormGateRot(allocator, &ctx, run_timing, &new_speed_gate);
+    try verifyNormGateRot(allocator, &ctx, run_timing, &speed_gate);
 
     // Signed-zero edge case: all-zero conv taps & state with negative conv weights.
     try verifyDecode1DispZeroTapNegWeightEdge(allocator, &ctx);
 
-    if (run_timing) {
-        try new_speed_gate.finish(3, "GDN-#12-#13");
-    }
     try std.testing.expectEqual(@as(usize, 14), gdn_rows_checked);
-    try std.testing.expectEqual(@as(usize, 0), failed_rows);
-    std.debug.print("[GDN-GATE-SUMMARY] gdn_rows_verified={d}/14 failed_rows={d} warn_rows_under_098={d} PASS\n", .{ gdn_rows_checked, failed_rows, warn_rows });
+    if (run_timing) {
+        try speed_gate.finish(15, "GDN-served");
+    }
+    std.debug.print("[GDN-GATE-SUMMARY] gdn_rows_verified={d}/14 PASS\n", .{gdn_rows_checked});
 }

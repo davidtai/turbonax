@@ -61,6 +61,7 @@ const v1_hint4l_moe_src = @embedFile("v1_hint4l_moe_metal");
 const v1_hint4l_moe_zig = @embedFile("v1_hint4l_moe_zig");
 const v1_hint4l_lut_src = @embedFile("v1_hint4l_lut_metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
+const v1_sign_lut = @import("v1_sign_lut");
 
 const ServedMathModes = struct {
     cold_s1: qs.MathMode,
@@ -205,6 +206,35 @@ const CompiledV1 = struct {
     }
 };
 
+fn sliceMoeModeSource(allocator: std.mem.Allocator, src: []const u8, hdr: []const u8) !?[]u8 {
+    const define = "#define HINT4_MOE_MODE ";
+    const first = "\n#if HINT4_MOE_MODE == 1\n";
+    const next = "\n#elif HINT4_MOE_MODE == ";
+    const tail = next ++ "40\n";
+    const off = std.mem.indexOf(u8, hdr, define) orelse return null;
+    const val = hdr[off + define.len ..];
+    const mode = val[0 .. std.mem.indexOfScalar(u8, val, '\n') orelse return null];
+    if (mode.len == 0 or mode.len > 2) return null;
+    const begin = std.mem.indexOf(u8, src, first) orelse return null;
+    const end = std.mem.lastIndexOf(u8, src, tail) orelse return null;
+    if (end <= begin) return null;
+    if (std.mem.eql(u8, mode, "40")) {
+        return try std.fmt.allocPrint(allocator, "{s}\n#if {s}", .{ src[0..begin], src[end + "\n#elif ".len ..] });
+    }
+    var buf: [64]u8 = undefined;
+    const start = if (std.mem.eql(u8, mode, "1")) begin + first.len else blk: {
+        const marker = std.fmt.bufPrint(&buf, next ++ "{s}\n", .{mode}) catch return null;
+        const i = std.mem.indexOfPos(u8, src, begin, marker) orelse return null;
+        break :blk i + marker.len;
+    };
+    if (start > end) return null;
+    const stop = std.mem.indexOfPos(u8, src, start, next) orelse return null;
+    if (stop > end) return null;
+    return try std.fmt.allocPrint(allocator, "{s}\n#if HINT4_MOE_MODE == {s}\n{s}{s}", .{
+        src[0..begin], mode, src[start..stop], src[end..],
+    });
+}
+
 fn compileV1Custom(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
@@ -218,13 +248,15 @@ fn compileV1Custom(
     ins: []const qs.Tensor,
     outs: []const qs.Tensor,
 ) !CompiledV1 {
+    const sliced = try sliceMoeModeSource(allocator, source, header);
+    defer if (sliced) |s| allocator.free(s);
     var gen = try qs.custom_kernel.generateSource(
         allocator,
         .{
             .name = name,
             .input_names = in_names,
             .output_names = out_names,
-            .source = source,
+            .source = sliced orelse source,
             .header = header,
             .atomic_outputs = false,
         },
@@ -314,7 +346,6 @@ fn runHybridCase(
     run_mutants: bool,
     do_timing: bool,
     served_tracker: *harness.SpeedGateTracker,
-    all_tracker: *harness.SpeedGateTracker,
     w1: qs.Tensor,
     ms1: qs.Tensor,
     ws1: qs.Tensor,
@@ -419,8 +450,8 @@ fn runHybridCase(
     defer allocator.free(hdr_cs1);
     const hdr_hs1 = try std.fmt.allocPrint(
         allocator,
-        "#define HINT4_MOE_MODE 24\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n{s}\n{s}\n",
-        .{ v1_mpp_src, v1_hint4l_lut_src },
+        "#define HINT4_MOE_MODE 24\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n{s}\n{s}\n{s}\n",
+        .{ v1_mpp_src, v1_sign_lut.SIGN_LUT_HEADER, v1_hint4l_lut_src },
     );
     defer allocator.free(hdr_hs1);
     const hdr_cs2 = try std.fmt.allocPrint(
@@ -431,8 +462,8 @@ fn runHybridCase(
     defer allocator.free(hdr_cs2);
     const hdr_hs2 = try std.fmt.allocPrint(
         allocator,
-        "#define HINT4_MOE_MODE 25\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n{s}\n{s}\n",
-        .{ v1_mpp_src, v1_hint4l_lut_src },
+        "#define HINT4_MOE_MODE 25\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n{s}\n{s}\n{s}\n",
+        .{ v1_mpp_src, v1_sign_lut.SIGN_LUT_HEADER, v1_hint4l_lut_src },
     );
     defer allocator.free(hdr_hs2);
 
@@ -657,31 +688,97 @@ fn runHybridCase(
             }.run,
         );
 
-        // Mutant 2: Hot S1 (runs alongside clean Cold S1)
+        // Mutant 2: Hot S1 (runs alongside clean Cold S1) — covers g==0 WS, g>0 FMA, and !hfull branch
         const HS1M = struct { cs1: hyb.Hint4lColdS1Spec, hs1: hyb.Hint4lHotS1Spec, pso_cs1: qs.Pipeline };
         try harness.runGpuMutantSuite(
-            HS1M, allocator, ctx, "hot_s1_ws_scale",
+            HS1M, allocator, ctx, "hot_s1_suite",
             hyb.HOT_S1_BUNDLE.fn_name_z, hyb.HOT_S1_BUNDLE.msl_source.?, hyb.HOT_S1_BUNDLE.math_mode,
             &y1_pairs,
-            &.{.{
-                .patch = .{
-                    .name = "hot_s1_ws_half",
-                    .site_class = .sign_or_scale,
-                    .needle =
-                        \\                        TNX_FOR_ALL_IN(CAP, cT0, i, r_c, n_c) {
-                        \\                            (void)r_c;
-                        \\                            const float ws_v = WS[ws_g_off + size_t(n_c) * size_t(KG)];
-                        \\                            acc0[i] = cT0[i] * ws_v;
-                    ,
-                    .replacement =
-                        \\                        TNX_FOR_ALL_IN(CAP, cT0, i, r_c, n_c) {
-                        \\                            (void)r_c;
-                        \\                            const float ws_v = WS[ws_g_off + size_t(n_c) * size_t(KG)];
-                        \\                            acc0[i] = cT0[i] * (ws_v * 0.5f);
-                    ,
+            &.{
+                .{
+                    .patch = .{
+                        .name = "hot_s1_ws_half",
+                        .site_class = .sign_or_scale,
+                        .needle =
+                            \\                        TNX_FOR_ALL_IN(CAP, cT0, i, r_c, n_c) {
+                            \\                            (void)r_c;
+                            \\                            const float ws_v = WS[ws_g_off + size_t(n_c) * size_t(KG)];
+                            \\                            acc0[i] = cT0[i] * ws_v;
+                        ,
+                        .replacement =
+                            \\                        TNX_FOR_ALL_IN(CAP, cT0, i, r_c, n_c) {
+                            \\                            (void)r_c;
+                            \\                            const float ws_v = WS[ws_g_off + size_t(n_c) * size_t(KG)];
+                            \\                            acc0[i] = cT0[i] * (ws_v * 0.5f);
+                        ,
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                 },
-                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
-            }},
+                .{
+                    .patch = .{
+                        .name = "hot_s1_g_gt0_fma_half",
+                        .site_class = .reduction,
+                        .needle =
+                            \\                        TNX_FOR_ALL_IN(CAP, cT0, i, r_c, n_c) {
+                            \\                            (void)r_c;
+                            \\                            const float ws_v = WS[ws_g_off + size_t(n_c) * size_t(KG)];
+                            \\                            acc0[i] = metal::fma(cT0[i], ws_v, acc0[i]);
+                        ,
+                        .replacement =
+                            \\                        TNX_FOR_ALL_IN(CAP, cT0, i, r_c, n_c) {
+                            \\                            (void)r_c;
+                            \\                            const float ws_v = WS[ws_g_off + size_t(n_c) * size_t(KG)];
+                            \\                            acc0[i] = metal::fma(cT0[i], ws_v * 0.5f, acc0[i]);
+                        ,
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                },
+                .{
+                    .patch = .{
+                        .name = "hot_s1_not_hfull_branch",
+                        .site_class = .bounds,
+                        .needle =
+                            \\                if (g == 0) {
+                            \\                    if (hfull) {
+                            \\#pragma clang loop unroll(full)
+                            \\                        TNX_FOR_ALL_IN(CAP, cT0, i, r_c, n_c) {
+                            \\                            (void)r_c;
+                            \\                            const float ws_v = WS[ws_g_off + size_t(n_c) * size_t(KG)];
+                            \\                            acc0[i] = cT0[i] * ws_v;
+                            \\                            if (n_msteps > 1) acc1[i] = cT1[i] * ws_v;
+                            \\                            if (n_msteps > 2) acc2[i] = cT2[i] * ws_v;
+                            \\                            if (n_msteps > 3) acc3[i] = cT3[i] * ws_v;
+                            \\                        }
+                            \\                    } else {
+                            \\#pragma clang loop unroll(full)
+                            \\                        TNX_FOR_HELD_IN(hm, CAP, cT0, i, r_c, n_c) {
+                            \\                            (void)r_c;
+                            \\                            const float ws_v = WS[ws_g_off + size_t(n_c) * size_t(KG)];
+                            \\                            acc0[i] = cT0[i] * ws_v;
+                        ,
+                        .replacement =
+                            \\                if (g == 0) {
+                            \\                    if (!hfull) {
+                            \\#pragma clang loop unroll(full)
+                            \\                        TNX_FOR_ALL_IN(CAP, cT0, i, r_c, n_c) {
+                            \\                            (void)r_c;
+                            \\                            const float ws_v = WS[ws_g_off + size_t(n_c) * size_t(KG)];
+                            \\                            acc0[i] = cT0[i] * ws_v;
+                            \\                            if (n_msteps > 1) acc1[i] = cT1[i] * ws_v;
+                            \\                            if (n_msteps > 2) acc2[i] = cT2[i] * ws_v;
+                            \\                            if (n_msteps > 3) acc3[i] = cT3[i] * ws_v;
+                            \\                        }
+                            \\                    } else {
+                            \\#pragma clang loop unroll(full)
+                            \\                        TNX_FOR_HELD_IN(hm, CAP, cT0, i, r_c, n_c) {
+                            \\                            (void)r_c;
+                            \\                            const float ws_v = WS[ws_g_off + size_t(n_c) * size_t(KG)];
+                            \\                            acc0[i] = cT0[i] * (ws_v * 0.5f);
+                        ,
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                },
+            },
             .{ .cs1 = cs1_spec, .hs1 = hs1_spec, .pso_cs1 = pso_cs1 },
             struct {
                 fn run(c: *qs.Context, pso: qs.Pipeline, mctx: HS1M) !void {
@@ -694,6 +791,26 @@ fn runHybridCase(
                 }
             }.run,
         );
+
+        // Positive 0-ULP parity check on Hot S1 `!hfull` fallback path (forces `hfull = false`)
+        {
+            const hs1_src = hyb.HOT_S1_BUNDLE.msl_source.?;
+            const needle = "const bool hfull = (hm == TNX_FULL_MASK(CAP));";
+            const pos = std.mem.indexOf(u8, hs1_src, needle) orelse return error.MutantNeedleNotFound;
+            const forced = try std.fmt.allocPrint(allocator, "{s}const bool hfull = false;{s}", .{
+                hs1_src[0..pos], hs1_src[pos + needle.len ..],
+            });
+            defer allocator.free(forced);
+            const pso_not_hfull = try ctx.pipelines.getOrCompile(ctx.dev, forced, hyb.HOT_S1_BUNDLE.fn_name_z, hyb.HOT_S1_BUNDLE.math_mode);
+            try y1_v2.gt.resetSentinel();
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try hyb.encodeHint4lMoeColdS1WithPso(&enc, pso_cs1, cs1_spec);
+            _ = try hyb.encodeHint4lMoeHotS1WithPso(&enc, pso_not_hfull, hs1_spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+            try harness.verifyAllOutputsExact(&y1_pairs, "hot_s1_not_hfull_parity");
+        }
 
         // Mutant 3: Cold S2
         const CS2M = struct { cs2: hyb.Hint4lColdS2Spec, hs2: hyb.Hint4lHotS2Spec, pso_hs2: qs.Pipeline };
@@ -723,21 +840,60 @@ fn runHybridCase(
             }.run,
         );
 
-        // Mutant 4: Hot S2
+        // Mutant 4: Hot S2 — covers score scale, WS fold, matmul accumulation, and row addressing
         const HS2M = struct { cs2: hyb.Hint4lColdS2Spec, hs2: hyb.Hint4lHotS2Spec, pso_cs2: qs.Pipeline };
         try harness.runGpuMutantSuite(
-            HS2M, allocator, ctx, "hot_s2_score_scale",
+            HS2M, allocator, ctx, "hot_s2_suite",
             hyb.HOT_S2_BUNDLE.fn_name_z, hyb.HOT_S2_BUNDLE.msl_source.?, hyb.HOT_S2_BUNDLE.math_mode,
             &y2_pairs,
-            &.{.{
-                .patch = .{
-                    .name = "hot_s2_score_half",
-                    .site_class = .sign_or_scale,
-                    .needle = "const float sc = smem.epi.s_sc[row];",
-                    .replacement = "const float sc = smem.epi.s_sc[row] * 0.5f;",
+            &.{
+                .{
+                    .patch = .{
+                        .name = "hot_s2_score_half",
+                        .site_class = .sign_or_scale,
+                        .needle = "const float sc = smem.epi.s_sc[row];",
+                        .replacement = "const float sc = smem.epi.s_sc[row] * 0.5f;",
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                 },
-                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
-            }},
+                .{
+                    .patch = .{
+                        .name = "hot_s2_ws_fold_half",
+                        .site_class = .quantization,
+                        .needle =
+                            \\                        TNX_FOR_ALL_IN(CAP, cT0, i, r_c, n_c) {
+                            \\                            (void)r_c;
+                            \\                            const float ws_v = WS[ws_g_off + size_t(n_c) * size_t(KG)];
+                            \\                            acc0[i] = metal::fma(cT0[i], ws_v, acc0[i]);
+                        ,
+                        .replacement =
+                            \\                        TNX_FOR_ALL_IN(CAP, cT0, i, r_c, n_c) {
+                            \\                            (void)r_c;
+                            \\                            const float ws_v = WS[ws_g_off + size_t(n_c) * size_t(KG)];
+                            \\                            acc0[i] = metal::fma(cT0[i], ws_v * 0.5f, acc0[i]);
+                        ,
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                },
+                .{
+                    .patch = .{
+                        .name = "hot_s2_matmul_drop_accum",
+                        .site_class = .reduction,
+                        .needle = "op_a.run(sX0, sW_cur, cT0);",
+                        .replacement = "op_m.run(sX0, sW_cur, cT0);",
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                },
+                .{
+                    .patch = .{
+                        .name = "hot_s2_row_addr_shift",
+                        .site_class = .indexing,
+                        .needle = "device bfloat* dst = y_out + size_t(p0 + uint(row)) * size_t(N) + size_t(n0 + c0);",
+                        .replacement = "device bfloat* dst = y_out + size_t(p0 + uint(row)) * size_t(N) + size_t(n0 + ((c0 + 8) & 63));",
+                    },
+                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                },
+            },
             .{ .cs2 = cs2_spec, .hs2 = hs2_spec, .pso_cs2 = pso_cs2 },
             struct {
                 fn run(c: *qs.Context, pso: qs.Pipeline, mctx: HS2M) !void {
@@ -915,10 +1071,14 @@ fn runHybridCase(
             m2 = medianUs(&v2_meds);
         }
 
-        std.debug.print("  [HYBRID-ABBA] {s:18} M={d:3} act={d:3} hot={d:3} ht={d:3} | v1={d:7.1}us v2={d:7.1}us ratio={d:.3}x | 0-ULP PASS\n", .{ tag, m, n_act, n_hot, n_ht, m1, m2, m1 / m2 });
-        _ = all_tracker.recordRow(row_line, tag, "hint4l_moe_hybrid_s1_s2", m1, m2, calls_weight);
+        if (!std.math.isFinite(m1) or !std.math.isFinite(m2) or m1 <= 0.0 or m2 <= 0.0) {
+            return error.InvalidTimingSample;
+        }
         if (is_served_shape) {
+            std.debug.print("  [HYBRID-ABBA] {s:22} M={d:3} act={d:3} hot={d:3} ht={d:3} | v1={d:7.1}us v2={d:7.1}us ratio={d:.3}x | 0-ULP PASS\n", .{ tag, m, n_act, n_hot, n_ht, m1, m2, m1 / m2 });
             _ = served_tracker.recordRow(row_line, tag, "hint4l_moe_hybrid_s1_s2", m1, m2, calls_weight);
+        } else {
+            std.debug.print("  [HYBRID-UNSERVED-ABBA] {s:22} M={d:3} act={d:3} hot={d:3} ht={d:3} | v1={d:7.1}us v2={d:7.1}us ratio={d:.3}x (unweighted) | 0-ULP PASS\n", .{ tag, m, n_act, n_hot, n_ht, m1, m2, m1 / m2 });
         }
     } else {
         std.debug.print("  [HYBRID-PARITY] {s:18} M={d:3} act={d:3} hot={d:3} ht={d:3} | y1+y2+out 0-ULP PASS\n", .{ tag, m, n_act, n_hot, n_ht });
@@ -986,30 +1146,29 @@ fn runAll(do_timing: bool) !void {
         oracle: bool,
         mutants: bool,
     }{
-        // Exact served TSV shapes (L165..L168: M=32 max_ht=68 [80 calls], M=49 max_ht=104 [40 calls])
-        .{ .row_line = 165, .tag = "served_32_zipf", .m = 32, .mode = .zipf, .calls = 80.0, .served = true, .oracle = false, .mutants = false },
-        .{ .row_line = 166, .tag = "served_49_zipf", .m = 49, .mode = .zipf, .calls = 40.0, .served = true, .oracle = false, .mutants = false },
-        // Edge-case routing distributions + short-prompt sweep (M=17..511)
-        .{ .row_line = 167, .tag = "edge_all_cold", .m = 17, .mode = .all_cold, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
-        .{ .row_line = 165, .tag = "edge_all_hot", .m = 32, .mode = .all_hot, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
-        .{ .row_line = 165, .tag = "edge_exact_64", .m = 48, .mode = .exact_64, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
-        .{ .row_line = 165, .tag = "edge_multi_tail", .m = 64, .mode = .multi_tile_tail, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
-        .{ .row_line = 165, .tag = "s62_m62_zipf", .m = 62, .mode = .zipf, .calls = 40.0, .served = false, .oracle = true, .mutants = true },
-        .{ .row_line = 165, .tag = "short_67_zipf", .m = 67, .mode = .zipf, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
-        .{ .row_line = 165, .tag = "short_187_zipf", .m = 187, .mode = .zipf, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
-        .{ .row_line = 165, .tag = "wave11_256_zipf", .m = 256, .mode = .zipf, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
-        .{ .row_line = 165, .tag = "short_305_zipf", .m = 305, .mode = .zipf, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
-        .{ .row_line = 165, .tag = "max_511_zipf", .m = 511, .mode = .zipf, .calls = 40.0, .served = false, .oracle = false, .mutants = false },
+        // Exact served TSV shapes (L165..L168 are the 4 hybrid kernel rows that each serve BOTH M=32 [80 calls] and M=49 [40 calls])
+        .{ .row_line = 165, .tag = "L165-168_served_m32", .m = 32, .mode = .zipf, .calls = 80.0, .served = true, .oracle = false, .mutants = false },
+        .{ .row_line = 165, .tag = "L165-168_served_m49", .m = 49, .mode = .zipf, .calls = 40.0, .served = true, .oracle = false, .mutants = false },
+        // Unserved edge-case routing distributions + short-prompt sweep (M=17..511; reported unweighted, excluded from served verdict)
+        .{ .row_line = 0, .tag = "edge_all_cold", .m = 17, .mode = .all_cold, .calls = 0.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 0, .tag = "edge_all_hot", .m = 32, .mode = .all_hot, .calls = 0.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 0, .tag = "edge_exact_64", .m = 48, .mode = .exact_64, .calls = 0.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 0, .tag = "edge_multi_tail", .m = 64, .mode = .multi_tile_tail, .calls = 0.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 0, .tag = "s62_m62_zipf", .m = 62, .mode = .zipf, .calls = 0.0, .served = false, .oracle = true, .mutants = true },
+        .{ .row_line = 0, .tag = "short_67_zipf", .m = 67, .mode = .zipf, .calls = 0.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 0, .tag = "short_187_zipf", .m = 187, .mode = .zipf, .calls = 0.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 0, .tag = "wave11_256_zipf", .m = 256, .mode = .zipf, .calls = 0.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 0, .tag = "short_305_zipf", .m = 305, .mode = .zipf, .calls = 0.0, .served = false, .oracle = false, .mutants = false },
+        .{ .row_line = 0, .tag = "max_511_zipf", .m = 511, .mode = .zipf, .calls = 0.0, .served = false, .oracle = false, .mutants = false },
     };
 
     var served_tracker: harness.SpeedGateTracker = .{};
-    var all_tracker: harness.SpeedGateTracker = .{};
 
     for (cases) |cs| {
         try runHybridCase(
             allocator, &ctx, h4_fast_hdr, modes, cs.row_line, cs.tag, cs.m, cs.mode,
             cs.calls, cs.served, cs.oracle, cs.mutants, do_timing,
-            &served_tracker, &all_tracker,
+            &served_tracker,
             w1.t, ms1.t, ws1.t, w2.t, ms2.t, ws2.t,
         );
     }
@@ -1260,15 +1419,16 @@ fn runAll(do_timing: bool) !void {
                 m1 = medianUs(&v1_meds);
                 m2 = medianUs(&v2_meds);
             }
-            std.debug.print("  [GROUPED-ABBA] {s:18} M={d:2} (max_m=16) | v1={d:7.1}us v2={d:7.1}us ratio={d:.3}x | 0-ULP PASS\n", .{ gtag, gm, m1, m2, m1 / m2 });
-            _ = all_tracker.recordRow(9, gtag, "hint4l_moe_grouped_s1_s2", m1, m2, 40.0);
+            if (!std.math.isFinite(m1) or !std.math.isFinite(m2) or m1 <= 0.0 or m2 <= 0.0) {
+                return error.InvalidTimingSample;
+            }
+            std.debug.print("  [GROUPED-UNSERVED-ABBA] {s:18} M={d:2} (max_m=16) | v1={d:7.1}us v2={d:7.1}us ratio={d:.3}x (unweighted) | 0-ULP PASS\n", .{ gtag, gm, m1, m2, m1 / m2 });
         } else {
             std.debug.print("  [GROUPED-PARITY] M={d:2} (raised max_m=16) S1+S2 0-ULP PASS\n", .{gm});
         }
     }
     if (do_timing) {
         try served_tracker.finish(2, "pr62_hybrid_served_L165_L168");
-        try all_tracker.finish(cases.len + 4, "pr62_hybrid_all_plus_grouped_m13_16");
     }
     std.debug.print("[HYBRID-GATE] ALL {d} hybrid (incl. served M=32,49) + 4 grouped (M=13..16) shapes PASS (0-ULP vs v1 [TSV mlx_safe] + f64 oracle + 4 GPU mutants)!\n", .{cases.len});
 }

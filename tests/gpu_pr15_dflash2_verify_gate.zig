@@ -103,10 +103,55 @@ fn allocGuarded(ctx: *qs.Context, shape: []const i32, dt: qs.DType, is_v2: bool)
     };
     if (dt != .bool_ and dt != .uint64) {
         try gt.resetSentinel();
+    } else if (dt == .uint64) {
+        if (buf.sliceAs(u64, total)) |u| {
+            const pat: u64 = if (is_v2) 0xA55A_5AA5_A55A_5AA5 else 0x5AA5_A55A_5AA5_A55A;
+            @memset(u[0..elems], 0);
+            @memset(u[elems..total], pat);
+        }
     } else if (buf.sliceAs(u8, total_bytes)) |b| {
         @memset(b, 0);
     }
     return .{ .buf = buf, .gt = gt, .t = view };
+}
+
+fn assertInputGuardUntouched(og: OwnedGuarded, label: []const u8) !void {
+    const total = og.gt.elems + harness.GUARD_ELEMS;
+    switch (og.gt.dtype) {
+        .uint64 => {
+            const u = og.buf.sliceAs(u64, total).?;
+            const pat: u64 = if (og.gt.is_v2) 0xA55A_5AA5_A55A_5AA5 else 0x5AA5_A55A_5AA5_A55A;
+            for (u[og.gt.elems..total], 0..) |v, gi| {
+                if (v != pat) {
+                    std.debug.print("[GUARD-CORRUPT {s}] u64 guard[{d}]=0x{x} want=0x{x}\n", .{ label, gi, v, pat });
+                    return error.GuardCorrupted;
+                }
+            }
+        },
+        .bool_ => {},
+        else => try harness.assertGuardTailUntouched(og.gt),
+    }
+}
+
+fn splitmix64Mix(z_in: u64) u64 {
+    var z = (z_in ^ (z_in >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+fn invertSplitmix64(target: u64) u64 {
+    var x = target ^ (target >> 31);
+    x = target ^ (x >> 31);
+    x = target ^ (x >> 31);
+    x *%= 0x319642B2D24D8EC3;
+    var y = x ^ (x >> 27);
+    y = x ^ (y >> 27);
+    y = x ^ (y >> 27);
+    y *%= 0x96DE1B173F119089;
+    var z = y ^ (y >> 30);
+    z = y ^ (z >> 30);
+    z = y ^ (z >> 30);
+    return z;
 }
 
 fn allocInput(ctx: *qs.Context, shape: []const i32, dt: qs.DType) !OwnedGuarded {
@@ -319,6 +364,7 @@ fn runAbbaOrRetry8xWithWarmup(
     row_name: []const u8,
     calls: u64,
     v2_bundle: qs.KernelBundle,
+    output_pairs: []const harness.OutputPair,
     v1_ctx: anytype,
     comptime runV1: fn (@TypeOf(v1_ctx), bool) anyerror!f64,
     v2_ctx: anytype,
@@ -405,6 +451,20 @@ fn runAbbaOrRetry8xWithWarmup(
         }
     }.call;
 
+    // Verify 0-ULP output parity on all 16 freshly compiled retry pipelines (8 v1 + 8 v2)
+    // before collecting timing samples.
+    for (insts) |inst| {
+        for (output_pairs) |op| {
+            if (inst.is_v2) {
+                try op.v2.resetSentinel();
+            } else {
+                try op.v1.resetSentinel();
+            }
+        }
+        _ = try runInst(inst, v1_ctx, v2_ctx);
+        try harness.verifyAllOutputsExact(output_pairs, row_name);
+    }
+
     // Symmetric warmup across all 16 pipelines
     var warm_us: f64 = 0.0;
     var warm_iters: usize = 0;
@@ -485,12 +545,13 @@ fn runAbbaOrRetry8x(
     row_name: []const u8,
     calls: u64,
     v2_bundle: qs.KernelBundle,
+    output_pairs: []const harness.OutputPair,
     v1_ctx: anytype,
     comptime runV1: fn (@TypeOf(v1_ctx), bool) anyerror!f64,
     v2_ctx: anytype,
     comptime runV2: fn (@TypeOf(v2_ctx), bool) anyerror!f64,
 ) !void {
-    return runAbbaOrRetry8xWithWarmup(allocator, ctx, tracker, record_line, row_name, calls, v2_bundle, v1_ctx, runV1, v2_ctx, runV2, MIN_WARMUP_US);
+    return runAbbaOrRetry8xWithWarmup(allocator, ctx, tracker, record_line, row_name, calls, v2_bundle, output_pairs, v1_ctx, runV1, v2_ctx, runV2, MIN_WARMUP_US);
 }
 
 fn checkExactU16(name: []const u8, v1: []const u16, v2: []const u16) !void {
@@ -671,6 +732,58 @@ fn buildGroupedRouting(
     num_active[0] = u;
 }
 
+fn buildBalancedGroupedRouting(
+    allocator: std.mem.Allocator,
+    m: u32,
+    e_cnt: u32,
+    active_exp: []u32,
+    exp_off: []u32,
+    num_active: []u32,
+    sorted_pair: []u32,
+    seed: u64,
+) !void {
+    const k_top: u32 = 8;
+    const total_pairs: usize = @as(usize, m) * k_top;
+    // Multi-expert balanced distribution: distinct 4-pair, 2-pair, and 1-pair experts across E=256
+    // with no M-pair single-expert concentration.
+    var pair_exp = try allocator.alloc(u32, total_pairs);
+    defer allocator.free(pair_exp);
+    var s = seed;
+    for (0..total_pairs) |p| {
+        if (p < 4) {
+            pair_exp[p] = 10;
+        } else if (p < 8) {
+            pair_exp[p] = 20;
+        } else if (p < 14) {
+            pair_exp[p] = @intCast(30 + (p - 8) / 2);
+        } else {
+            s = splitmix64(s +% 0x9E3779B97F4A7C15);
+            pair_exp[p] = @intCast(40 + (s % (e_cnt - 40)));
+        }
+    }
+    var counts = try allocator.alloc(u32, e_cnt);
+    defer allocator.free(counts);
+    @memset(counts, 0);
+    for (pair_exp) |ex| counts[ex] += 1;
+
+    var u: u32 = 0;
+    var off: u32 = 0;
+    for (0..e_cnt) |ex| {
+        if (counts[ex] == 0) continue;
+        active_exp[u] = @intCast(ex);
+        exp_off[u] = off;
+        for (pair_exp, 0..) |pex, pid| {
+            if (pex == ex) {
+                sorted_pair[off] = @intCast(pid);
+                off += 1;
+            }
+        }
+        u += 1;
+    }
+    exp_off[u] = off;
+    num_active[0] = u;
+}
+
 fn runFamilyA(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
@@ -792,7 +905,9 @@ fn runFamilyA(
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try harness.verifyAllOutputsExact(&.{.{ .name = mc.s1_tag, .v1 = y1_v1.gt, .v2 = y1_v2.gt }}, mc.s1_tag);
+        const s1_pairs = [_]harness.OutputPair{.{ .name = mc.s1_tag, .v1 = y1_v1.gt, .v2 = y1_v2.gt }};
+        const s2_pairs = [_]harness.OutputPair{.{ .name = mc.s2_tag, .v1 = y2_v1.gt, .v2 = y2_v2.gt }};
+        try harness.verifyAllOutputsExact(&s1_pairs, mc.s1_tag);
 
         const s2_ins = [_]qs.Tensor{ x2.t, w2.t, ms2.t, ws2.t, active_exp.t, exp_off.t, num_active.t, sorted_pair.t, scores_bf16.t };
         const s2_outs_v1 = [_]qs.Tensor{y2_v1.t};
@@ -821,7 +936,57 @@ fn runFamilyA(
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try harness.verifyAllOutputsExact(&.{.{ .name = mc.s2_tag, .v1 = y2_v1.gt, .v2 = y2_v2.gt }}, mc.s2_tag);
+        try harness.verifyAllOutputsExact(&s2_pairs, mc.s2_tag);
+
+        // Multi-expert balanced routing distribution (parity check alongside M-pair concentration)
+        {
+            try buildBalancedGroupedRouting(allocator, m, e_cnt, active_exp.slice(u32), exp_off.slice(u32), num_active.slice(u32), sorted_pair.slice(u32), 0xA700 + m);
+            try y1_v1.gt.resetSentinel();
+            try y1_v2.gt.resetSentinel();
+            _ = try dispatchV1Custom(ctx, &v1_s1, &s1_ins, &s1_outs_v1, grid_th, tg, false);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try grp.encodeHint4lMoeGroupedS1WithPso(&enc, pso_s1, s1_spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try harness.verifyAllOutputsExact(&s1_pairs, "L9_grouped_s1_balanced");
+            try y2_v1.gt.resetSentinel();
+            try y2_v2.gt.resetSentinel();
+            _ = try dispatchV1Custom(ctx, &v1_s2, &s2_ins, &s2_outs_v1, grid_th, tg, false);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try grp.encodeHint4lMoeGroupedS2WithPso(&enc, pso_s2, s2_spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try harness.verifyAllOutputsExact(&s2_pairs, "L10_s2_reuse2_balanced");
+
+            // Restore concentrated routing + outputs for f64 oracle, mutants, retry smoke, and timing
+            try buildGroupedRouting(allocator, m, e_cnt, active_exp.slice(u32), exp_off.slice(u32), num_active.slice(u32), sorted_pair.slice(u32), 0xA600 + m);
+            try y1_v1.gt.resetSentinel();
+            try y1_v2.gt.resetSentinel();
+            _ = try dispatchV1Custom(ctx, &v1_s1, &s1_ins, &s1_outs_v1, grid_th, tg, false);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try grp.encodeHint4lMoeGroupedS1WithPso(&enc, pso_s1, s1_spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try y2_v1.gt.resetSentinel();
+            try y2_v2.gt.resetSentinel();
+            _ = try dispatchV1Custom(ctx, &v1_s2, &s2_ins, &s2_outs_v1, grid_th, tg, false);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try grp.encodeHint4lMoeGroupedS2WithPso(&enc, pso_s2, s2_spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+        }
 
         if (m == 4) {
             // f64 oracle spot-check on active expert 0, pair 0, rows 0..3
@@ -912,7 +1077,7 @@ fn runFamilyA(
         }
 
         if (m == 4 and !do_timing) {
-            // Parity-mode smoke check of fresh retry pipeline compilation + distinct handles + 0-ULP dispatch
+            // Parity-mode smoke check of fresh retry pipeline compilation + distinct handles + 0-ULP dispatch on all 4 copies
             var rcs: [4]qs.PipelineCache = undefined;
             for (0..4) |ri| rcs[ri] = qs.PipelineCache.init(allocator);
             defer for (&rcs) |*rc| rc.deinit();
@@ -922,13 +1087,22 @@ fn runFamilyA(
             const pv2_b = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[3], grp.GROUPED_S1_BUNDLE.msl_source.?, grp.GROUPED_S1_BUNDLE.fn_name_z, grp.GROUPED_S1_BUNDLE.math_mode, true, "smoke_s1", "v2", 1, 3);
             const ptrs = [_]usize{ @intFromPtr(pv1_a.raw), @intFromPtr(pv1_b.raw), @intFromPtr(pv2_a.raw), @intFromPtr(pv2_b.raw) };
             for (0..4) |pi| for (pi + 1..4) |pj| try std.testing.expect(ptrs[pi] != ptrs[pj]);
-            try y1_v2.gt.resetSentinel();
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try grp.encodeHint4lMoeGroupedS1WithPso(&enc, pv2_b, s1_spec);
-            enc.end();
-            _ = try cb.commitAndWait();
-            try harness.verifyAllOutputsExact(&.{.{ .name = "retry8x_smoke_s1", .v1 = y1_v1.gt, .v2 = y1_v2.gt }}, "retry8x_smoke_s1");
+            for ([_]qs.Pipeline{ pv2_a, pv2_b }) |p_v2| {
+                try y1_v2.gt.resetSentinel();
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try grp.encodeHint4lMoeGroupedS1WithPso(&enc, p_v2, s1_spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+                try harness.verifyAllOutputsExact(&s1_pairs, "retry8x_smoke_v2_s1");
+            }
+            for ([_]qs.Pipeline{ pv1_a, pv1_b }) |p_v1| {
+                var v1_tmp = v1_s1;
+                v1_tmp.pso = p_v1;
+                try y1_v1.gt.resetSentinel();
+                _ = try dispatchV1Custom(ctx, &v1_tmp, &s1_ins, &s1_outs_v1, grid_th, tg, false);
+                try harness.verifyAllOutputsExact(&s1_pairs, "retry8x_smoke_v1_s1");
+            }
         }
 
         if (do_timing) {
@@ -936,7 +1110,7 @@ fn runFamilyA(
             const V2S1Ctx = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: grp.Hint4lGroupedS1Spec };
             const V2S2Ctx = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: grp.Hint4lGroupedS2Spec };
             try runAbbaOrRetry8x(
-                allocator, ctx, tracker, 9, mc.s1_tag, mc.calls, grp.GROUPED_S1_BUNDLE,
+                allocator, ctx, tracker, 9, mc.s1_tag, mc.calls, grp.GROUPED_S1_BUNDLE, &s1_pairs,
                 V1Ctx{ .ctx = ctx, .v1 = &v1_s1, .ins = &s1_ins, .outs = &s1_outs_v1, .g = grid_th, .tg = tg },
                 struct { fn f(c: V1Ctx, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
                 V2S1Ctx{ .ctx = ctx, .pso = pso_s1, .spec = s1_spec },
@@ -950,7 +1124,7 @@ fn runFamilyA(
             );
 
             try runAbbaOrRetry8x(
-                allocator, ctx, tracker, 10, mc.s2_tag, mc.calls, grp.GROUPED_S2_BUNDLE,
+                allocator, ctx, tracker, 10, mc.s2_tag, mc.calls, grp.GROUPED_S2_BUNDLE, &s2_pairs,
                 V1Ctx{ .ctx = ctx, .v1 = &v1_s2, .ins = &s2_ins, .outs = &s2_outs_v1, .g = grid_th, .tg = tg },
                 struct { fn f(c: V1Ctx, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
                 V2S2Ctx{ .ctx = ctx, .pso = pso_s2, .spec = s2_spec },
@@ -964,12 +1138,56 @@ fn runFamilyA(
             );
         }
     }
-    std.debug.print("[PR15-A] PASS: L9/L10 E=256 M=4..12 (18 shapes) 0-ULP + f64 oracle + 2 sentinel mutants\n", .{});
+    try assertInputGuardUntouched(w1, "L9_w1");
+    try assertInputGuardUntouched(ms1, "L9_ms1");
+    try assertInputGuardUntouched(ws1, "L9_ws1");
+    try assertInputGuardUntouched(w2, "L10_w2");
+    try assertInputGuardUntouched(ms2, "L10_ms2");
+    try assertInputGuardUntouched(ws2, "L10_ws2");
+    std.debug.print("[PR15-A] PASS: L9/L10 E=256 M=4..12 (18 shapes x 2 routing dists) 0-ULP + guarded W/MS/WS + f64 oracle + 2 sentinel mutants\n", .{});
 }
 
 // =============================================================================
 // Family B: GDN Verify Linear TL=5..8 & Branching-Tree TL=3..8
 // =============================================================================
+
+const TreeTopology = enum { stride2, star, binary };
+
+fn fillTreeParents(ps: []i32, tl: u32, topology: TreeTopology, causal_taps: bool) void {
+    for (0..tl) |t| {
+        ps[t] = if (t == 0)
+            -1
+        else switch (topology) {
+            .stride2 => if (t <= 2) 0 else @intCast(t - 2),
+            .star => 0,
+            .binary => @intCast((t - 1) / 2),
+        };
+    }
+    for (0..tl) |t| {
+        var chain: [4]i32 = .{ 0, 1, 2, @intCast(3 + t) };
+        var cur: i32 = ps[t];
+        var slot: usize = 3;
+        var hist_row: i32 = 2;
+        while (slot > 0) {
+            slot -= 1;
+            if (cur >= 0) {
+                chain[slot] = 3 + cur;
+                cur = ps[@intCast(cur)];
+            } else if (causal_taps) {
+                chain[slot] = hist_row;
+                hist_row -= 1;
+            } else {
+                chain[slot] = @intCast(slot);
+            }
+        }
+        for (0..4) |k| ps[tl + t * 4 + k] = chain[k];
+    }
+    for (0..tl) |t| ps[5 * tl + t] = 0;
+    for (1..tl) |t| {
+        const par: usize = @intCast(ps[t]);
+        ps[5 * tl + par] = 1;
+    }
+}
 
 fn runOneGdnVerify(
     allocator: std.mem.Allocator,
@@ -1029,30 +1247,8 @@ fn runOneGdnVerify(
     fillBf16(norm_w.slice(u16), 0xB900 + tl, 1.0);
 
     if (is_tree) {
-        const ps = parents.slice(i32);
-        for (0..tl) |t| {
-            ps[t] = if (t == 0) -1 else if (t <= 2) 0 else @intCast(t - 2);
-        }
-        for (0..tl) |t| {
-            var chain: [4]i32 = .{ 0, 1, 2, @intCast(3 + t) };
-            var cur: i32 = ps[t];
-            var slot: usize = 3;
-            while (slot > 0) {
-                slot -= 1;
-                if (cur >= 0) {
-                    chain[slot] = 3 + cur;
-                    cur = ps[@intCast(cur)];
-                } else {
-                    chain[slot] = @intCast(slot);
-                }
-            }
-            for (0..4) |k| ps[tl + t * 4 + k] = chain[k];
-        }
-        for (0..tl) |t| ps[5 * tl + t] = 0;
-        for (1..tl) |t| {
-            const par: usize = @intCast(ps[t]);
-            ps[5 * tl + par] = 1;
-        }
+        // Primary served tree topology with causal conv tap rows (`{1, 2}` for depth-1 nodes).
+        fillTreeParents(parents.slice(i32), tl, .stride2, true);
     } else {
         parents.slice(i32)[0] = -1;
     }
@@ -1168,6 +1364,46 @@ fn runOneGdnVerify(
         try checkExactU16("gdn_tree_live_cs", cs_snap, conv_state.slice(u16));
         try checkExactU16("gdn_tree_live_st", st_snap, state_in.slice(u16));
 
+        // Exercise additional branching parent topologies (.star, .binary) and legacy `{0, 1}` conv taps per TL.
+        const ExtraTopo = struct { topo: TreeTopology, causal: bool, tag: []const u8 };
+        const extra_topos = [_]ExtraTopo{
+            .{ .topo = .star, .causal = true, .tag = "gdn_tree_star_taps12" },
+            .{ .topo = .binary, .causal = true, .tag = "gdn_tree_binary_taps12" },
+            .{ .topo = .stride2, .causal = false, .tag = "gdn_tree_stride2_taps01" },
+        };
+        for (extra_topos) |et| {
+            fillTreeParents(parents.slice(i32), tl, et.topo, et.causal);
+            for (tree_pairs) |op| {
+                try op.v1.resetSentinel();
+                try op.v2.resetSentinel();
+            }
+            _ = try dispatchV1Custom(ctx, &v1_k, &v1_ins, &v1_outs_tree, grid_th, tg, false);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try gdn.verify_1disp.encodeVerify1DispTreeWithPso(&enc, pso_v2, spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try harness.verifyAllOutputsExact(&tree_pairs, et.tag);
+            try checkExactU16("gdn_tree_extra_live_cs", cs_snap, conv_state.slice(u16));
+            try checkExactU16("gdn_tree_extra_live_st", st_snap, state_in.slice(u16));
+        }
+        // Restore primary topology + outputs for mutant & timing checks
+        fillTreeParents(parents.slice(i32), tl, .stride2, true);
+        for (tree_pairs) |op| {
+            try op.v1.resetSentinel();
+            try op.v2.resetSentinel();
+        }
+        _ = try dispatchV1Custom(ctx, &v1_k, &v1_ins, &v1_outs_tree, grid_th, tg, false);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try gdn.verify_1disp.encodeVerify1DispTreeWithPso(&enc, pso_v2, spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
         if (do_mutant) {
             try harness.runGpuMutantSuite(
                 gdn.verify_1disp.Verify1DispTreeSpec,
@@ -1205,7 +1441,7 @@ fn runOneGdnVerify(
             const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
             const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: gdn.verify_1disp.Verify1DispTreeSpec };
             try runAbbaOrRetry8x(
-                allocator, ctx, tracker, record_line, row_name, calls, bundle,
+                allocator, ctx, tracker, record_line, row_name, calls, bundle, &tree_pairs,
                 V1C{ .ctx = ctx, .v1 = &v1_k, .ins = &v1_ins, .outs = &v1_outs_tree, .g = grid_th, .tg = tg },
                 struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
                 V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec },
@@ -1283,7 +1519,7 @@ fn runOneGdnVerify(
             const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
             const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: gdn.verify_1disp.Verify1DispSpec };
             try runAbbaOrRetry8x(
-                allocator, ctx, tracker, record_line, row_name, calls, bundle,
+                allocator, ctx, tracker, record_line, row_name, calls, bundle, &lin_pairs,
                 V1C{ .ctx = ctx, .v1 = &v1_k, .ins = &v1_ins, .outs = &v1_outs_lin, .g = grid_th, .tg = tg },
                 struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
                 V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec },
@@ -1311,7 +1547,7 @@ fn runFamilyB(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
         .{ .tl = 5, .is_tree = true, .line = 94, .name = "gdn_verify_tree_tl5", .calls = 812, .do_mutant = false },
         .{ .tl = 6, .is_tree = true, .line = 114, .name = "gdn_verify_tree_tl6", .calls = 392, .do_mutant = false },
         .{ .tl = 7, .is_tree = true, .line = 135, .name = "gdn_verify_tree_tl7", .calls = 212, .do_mutant = false },
-        .{ .tl = 8, .is_tree = true, .line = 202, .name = "gdn_verify_tree_tl8", .calls = 62, .do_mutant = false },
+        .{ .tl = 8, .is_tree = true, .line = 202, .name = "gdn_verify_tree_tl8", .calls = 62, .do_mutant = true },
     };
     var first_err: ?anyerror = null;
     for (cases) |cs| {
@@ -1321,7 +1557,7 @@ fn runFamilyB(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
         };
     }
     if (first_err) |err| return err;
-    std.debug.print("[PR15-B] PASS: GDN linear TL=5..8 + tree TL=3..8 (10 rows) 0-ULP + live-state RO + 2 sentinel mutants\n", .{});
+    std.debug.print("[PR15-B] PASS: GDN linear TL=5..8 + tree TL=3..8 (10 rows, 4 tree topologies/tap patterns per TL) 0-ULP + live-state RO + 3 sentinel mutants\n", .{});
 }
 
 // =============================================================================
@@ -1480,8 +1716,9 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 if (do_timing) {
                     const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, l: u32 };
                     const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.DynConvSpec, x: qs.Tensor, d: qs.Tensor, b: qs.Tensor, r: ?qs.Tensor, y: qs.Tensor };
+                    const y_pairs = [_]harness.OutputPair{.{ .name = tag, .v1 = y_v1.gt, .v2 = y_v2.gt }};
                     try runAbbaOrRetry8x(
-                        allocator, ctx, tracker, if (st == 0) 38 else 39, tag, cs.calls, bundle,
+                        allocator, ctx, tracker, if (st == 0) 38 else 39, tag, cs.calls, bundle, &y_pairs,
                         V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .l = cs.l },
                         struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.l * 2048, 1, 1 }, .{ 256, 1, 1 }, t); } }.f,
                         V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .x = x.t, .d = dyn.t, .b = base.t, .r = res_opt, .y = y_v2.t },
@@ -1497,8 +1734,8 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             }
         }
 
-        // Unserved adaptive draft widths L in {5, 6, 7} + multi-block (L=10, LB=5):
-        // Exercises the generic `dflash2_dyn_conv_v2_s{0,1}_bf16` MapCore bundles (0-ULP vs v1).
+        // Unserved adaptive draft widths L in {5, 6, 7} + multi-block (L=10, LB=5 generic & L=8, LB=4 fixed):
+        // Exercises both generic and fixed-L `lb_len < l_len` MapCore bundles (0-ULP vs v1).
         // When `do_timing == true`, prints informational v1 vs v2_generic timings (NOT booked in SpeedGateTracker)
         // so M5 Ultra data decides whether fixed-L {5,6,7} specializations are warranted.
         const GenericCase = struct { l: u32, lb: u32, tag: []const u8 };
@@ -1507,6 +1744,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             .{ .l = 6, .lb = 6, .tag = "dyn_gen_l6" },
             .{ .l = 7, .lb = 7, .tag = "dyn_gen_l7" },
             .{ .l = 10, .lb = 5, .tag = "dyn_gen_l10_lb5" },
+            .{ .l = 8, .lb = 4, .tag = "dyn_fixed_l8_lb4" },
         };
         for (generic_cases) |gc| {
             var x = try allocInput(ctx, &.{ 1, @intCast(gc.l), 2048 }, .bfloat16);
@@ -1696,7 +1934,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, b: u32 };
                 const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.KvNormRopeSpec, kv: qs.Tensor, kn: qs.Tensor, pa: qs.Tensor, ko: qs.Tensor, vo: qs.Tensor };
                 try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, 24, kc.tag, kc.calls, dflash2.kv_norm_rope_bundle,
+                    allocator, ctx, tracker, 24, kc.tag, kc.calls, dflash2.kv_norm_rope_bundle, &pairs,
                     V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .b = b_len },
                     struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 32, c.b, 4 }, .{ 32, 1, 1 }, t); } }.f,
                     V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .kv = kv.t, .kn = kn.t, .pa = pos_arr.t, .ko = ko_v2.t, .vo = vo_v2.t },
@@ -1828,7 +2066,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, q: u32 };
                 const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.QkvNormRopeSpec, qkv: qs.Tensor, qn: qs.Tensor, kn: qs.Tensor, pa: qs.Tensor, qo: qs.Tensor, ko: qs.Tensor, vo: qs.Tensor };
                 try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, 65, qc.tag, qc.calls, dflash2.qkv_norm_rope_bundle,
+                    allocator, ctx, tracker, 65, qc.tag, qc.calls, dflash2.qkv_norm_rope_bundle, &pairs,
                     V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .q = q_len },
                     struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 32, c.q, 20 }, .{ 32, 1, 1 }, t); } }.f,
                     V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .qkv = qkv.t, .qn = qn.t, .kn = kn.t, .pa = pos_arr.t, .qo = qo_v2.t, .ko = ko_v2.t, .vo = vo_v2.t },
@@ -1918,8 +2156,9 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             if (do_timing) {
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, b: u32 };
                 const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, b: u32, gu: qs.Tensor, act: qs.Tensor };
+                const a_pairs = [_]harness.OutputPair{.{ .name = sc.tag, .v1 = a_v1.gt, .v2 = a_v2.gt }};
                 try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, 66, sc.tag, sc.calls, dflash2.swiglu_bundle,
+                    allocator, ctx, tracker, 66, sc.tag, sc.calls, dflash2.swiglu_bundle, &a_pairs,
                     V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .b = b_len },
                     struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.b * 6144, 1, 1 }, .{ 256, 1, 1 }, t); } }.f,
                     V2C{ .ctx = ctx, .pso = pso_v2, .b = b_len, .gu = gu.t, .act = a_v2.t },
@@ -2078,8 +2317,9 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             if (do_timing) {
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
                 const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.AttnPartSpec, q: qs.Tensor, kb: qs.Tensor, vb: qs.Tensor, kc: qs.Tensor, vc: qs.Tensor, m: qs.Tensor, o: qs.Tensor };
+                const sp_pairs = [_]harness.OutputPair{.{ .name = "L371_attn_sp", .v1 = out_v1.gt, .v2 = out_v2.gt }};
                 try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, 371, "L371_attn_sp_q8", 2, dflash2.attn_part_sp_bundle,
+                    allocator, ctx, tracker, 371, "L371_attn_sp_q8", 2, dflash2.attn_part_sp_bundle, &sp_pairs,
                     V1C{ .ctx = ctx, .v1 = &v1_sp, .ins = &ins, .outs = &outs },
                     struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 256, 2, 1 }, .{ 256, 1, 1 }, t); } }.f,
                     V2C{ .ctx = ctx, .pso = pso_sp, .spec = spec, .q = q.t, .kb = kb.t, .vb = vb.t, .kc = k_ctx.t, .vc = v_ctx.t, .m = meta.t, .o = out_v2.t },
@@ -2270,8 +2510,9 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
                 const V2PC = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.AttnPartSpec, q: qs.Tensor, kb: qs.Tensor, vb: qs.Tensor, kc: qs.Tensor, vc: qs.Tensor, m: qs.Tensor, p: qs.Tensor, ml: qs.Tensor };
                 const V2MC = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.AttnMergeSpec, p: qs.Tensor, ml: qs.Tensor, o: qs.Tensor };
+                const m_pairs = [_]harness.OutputPair{.{ .name = ac.m_tag, .v1 = out_v1.gt, .v2 = out_v2.gt }};
                 try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, 64, ac.p_tag, ac.calls, dflash2.attn_part_bundle,
+                    allocator, ctx, tracker, 64, ac.p_tag, ac.calls, dflash2.attn_part_bundle, &p_pairs,
                     V1C{ .ctx = ctx, .v1 = &v1_part, .ins = &p_ins, .outs = &p_outs, .g = .{ sk.splits * 256, 2, 1 }, .tg = .{ 256, 1, 1 } },
                     struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
                     V2PC{ .ctx = ctx, .pso = pso_part, .spec = p_spec, .q = q.t, .kb = kb.t, .vb = vb.t, .kc = k_ctx.t, .vc = v_ctx.t, .m = meta.t, .p = part_v2.t, .ml = ml_v2.t },
@@ -2285,7 +2526,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 );
 
                 try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, 63, ac.m_tag, ac.calls, dflash2.attn_merge_bundle,
+                    allocator, ctx, tracker, 63, ac.m_tag, ac.calls, dflash2.attn_merge_bundle, &m_pairs,
                     V1C{ .ctx = ctx, .v1 = &v1_merge, .ins = &m_ins, .outs = &m_outs, .g = .{ 128, rows, 1 }, .tg = .{ 128, 1, 1 } },
                     struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
                     V2MC{ .ctx = ctx, .pso = pso_merge, .spec = m_spec, .p = part_v2.t, .ml = ml_v2.t, .o = out_v2.t },
@@ -2304,7 +2545,9 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
     // 6. Selector: Edges Probs (L117), Scatter Probs (L172), Sampled Select (L174), Overlap Verdict
     {
         const k_sel: u32 = 16;
-        const cb_vocab: u32 = 1024;
+        // Timing uses the full served 248,320-row pred/succ tables (~127 MiB each) so SLC/L2 cache pressure
+        // matches production; parity uses 1,024 rows to keep non-timed checks fast.
+        const cb_vocab: u32 = if (do_timing) 248320 else 1024;
         var pred = try allocInput(ctx, &.{ @intCast(cb_vocab), 256 }, .bfloat16);
         defer pred.deinit();
         var succ = try allocInput(ctx, &.{ @intCast(cb_vocab), 256 }, .bfloat16);
@@ -2429,8 +2672,9 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         if (!tm and do_timing) {
                             const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, r: u32 };
                             const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.EdgesProbsSpec, c: qs.Tensor, u: qs.Tensor, hp: qs.Tensor, pr: qs.Tensor, su: qs.Tensor, an: qs.Tensor, out: qs.Tensor };
+                            const pr_pairs = [_]harness.OutputPair{.{ .name = ec.tag, .v1 = probs_v1.gt, .v2 = probs_v2.gt }};
                             try runAbbaOrRetry8x(
-                                allocator, ctx, tracker, 117, ec.tag, ec.calls, dflash2.edges_probs_bundle,
+                                allocator, ctx, tracker, 117, ec.tag, ec.calls, dflash2.edges_probs_bundle, &pr_pairs,
                                 V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .r = ec.r },
                                 struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 16 * 32, c.r, 1 }, .{ 32, 1, 1 }, t); } }.f,
                                 V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .c = cands.t, .u = unary.t, .hp = hp.t, .pr = pred.t, .su = succ.t, .an = anchor.t, .out = probs_v2.t },
@@ -2527,8 +2771,9 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 if (do_timing) {
                     const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, rows: u32 };
                     const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.ScatterProbsSpec, ids: qs.Tensor, pr: qs.Tensor, out: qs.Tensor };
+                    const sc_pairs = [_]harness.OutputPair{.{ .name = sc.tag, .v1 = sc_v1.gt, .v2 = sc_v2.gt }};
                     try runAbbaOrRetry8x(
-                        allocator, ctx, tracker, 172, sc.tag, sc.calls, dflash2.scatter_probs_bundle,
+                        allocator, ctx, tracker, 172, sc.tag, sc.calls, dflash2.scatter_probs_bundle, &sc_pairs,
                         V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .rows = sc.rows },
                         struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 248320, c.rows, 1 }, .{ 256, 1, 1 }, t); } }.f,
                         V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .ids = sc_ids.t, .pr = sc_pr.t, .out = sc_v2.t },
@@ -2646,15 +2891,26 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         dflash2.sampled_select_bundle.msl_source.?,
                         dflash2.sampled_select_bundle.math_mode,
                         &pairs,
-                        &.{.{
-                            .patch = .{
-                                .name = "sampled_score_neg",
-                                .site_class = .sign_or_scale,
-                                .needle = "sm.tg_scores[j] = sc * inv_t;",
-                                .replacement = "sm.tg_scores[j] = -sc * inv_t;",
+                        &.{
+                            .{
+                                .patch = .{
+                                    .name = "sampled_score_neg",
+                                    .site_class = .sign_or_scale,
+                                    .needle = "sm.tg_scores[j] = sc * inv_t;",
+                                    .replacement = "sm.tg_scores[j] = -sc * inv_t;",
+                                },
+                                .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
                             },
-                            .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
-                        }},
+                            .{
+                                .patch = .{
+                                    .name = "sampled_splitmix_const",
+                                    .site_class = .quantization,
+                                    .needle = "z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;",
+                                    .replacement = "z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B8UL;",
+                                },
+                                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                            },
+                        },
                         .{ .spec = spec, .ins = ins, .outs = .{ pk_v2.t, op_v2.t, cq_v2.t } },
                         struct {
                             fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
@@ -2672,7 +2928,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, b: u32 };
                     const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.SampledSelectSpec, ins: [9]qs.Tensor, outs: [3]qs.Tensor };
                     try runAbbaOrRetry8x(
-                        allocator, ctx, tracker, 174, cs.tag, cs.calls, dflash2.sampled_select_bundle,
+                        allocator, ctx, tracker, 174, cs.tag, cs.calls, dflash2.sampled_select_bundle, &pairs,
                         V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .b = b },
                         struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 256, c.b, 1 }, .{ 256, 1, 1 }, t); } }.f,
                         V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .ins = ins, .outs = .{ pk_v2.t, op_v2.t, cq_v2.t } },
@@ -2686,6 +2942,110 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     );
                 }
             }
+            // Exact CDF tie boundary (`u_draw == cdf == 0.5f`) mutant killing `<` vs `<=` in L174 sampled_select.
+            {
+                const exact_target: u64 = @as(u64, 0x800000) << 40;
+                const exact_seed = invertSplitmix64(exact_target);
+                try std.testing.expectEqual(exact_target, splitmix64Mix(exact_seed));
+
+                var cands = try allocInput(ctx, &.{ 1, 1, @intCast(k_sel) }, .int32);
+                defer cands.deinit();
+                var unary = try allocInput(ctx, &.{ 1, 1, @intCast(k_sel) }, .float32);
+                defer unary.deinit();
+                var hp = try allocInput(ctx, &.{ 1, 1, 256 }, .bfloat16);
+                defer hp.deinit();
+                var anchor = try allocInput(ctx, &.{1}, .int32);
+                defer anchor.deinit();
+                var inv_t = try allocInput(ctx, &.{1}, .float32);
+                defer inv_t.deinit();
+                var fmeta = try allocInput(ctx, &.{4}, .float32);
+                defer fmeta.deinit();
+                var seeds = try allocInput(ctx, &.{2}, .uint32);
+                defer seeds.deinit();
+                var pk_v1 = try allocGuarded(ctx, &.{ 1, 1 }, .int32, false);
+                defer pk_v1.deinit();
+                var op_v1 = try allocGuarded(ctx, &.{ 1, 1, @intCast(k_sel) }, .float32, false);
+                defer op_v1.deinit();
+                var cq_v1 = try allocGuarded(ctx, &.{ 1, 1 }, .float32, false);
+                defer cq_v1.deinit();
+                var pk_v2 = try allocGuarded(ctx, &.{ 1, 1 }, .int32, true);
+                defer pk_v2.deinit();
+                var op_v2 = try allocGuarded(ctx, &.{ 1, 1, @intCast(k_sel) }, .float32, true);
+                defer op_v2.deinit();
+                var cq_v2 = try allocGuarded(ctx, &.{ 1, 1 }, .float32, true);
+                defer cq_v2.deinit();
+
+                for (cands.slice(i32), 0..) |*cid, jj| cid.* = @intCast((10 + jj) % cb_vocab);
+                for (unary.slice(f32), 0..) |*uv, jj| uv.* = if (jj < 2) 0.0 else -std.math.inf(f32);
+                @memset(hp.slice(u16), 0);
+                anchor.slice(i32)[0] = 5;
+                inv_t.slice(f32)[0] = 1.0;
+                fmeta.slice(f32)[0] = 0.0;
+                fmeta.slice(f32)[1] = 1.0;
+                fmeta.slice(f32)[2] = 0.0;
+                fmeta.slice(f32)[3] = 1.0;
+                seeds.slice(u32)[0] = @truncate(exact_seed);
+                seeds.slice(u32)[1] = @truncate(exact_seed >> 32);
+
+                const ins = [_]qs.Tensor{ cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t, inv_t.t, fmeta.t, seeds.t };
+                const outs = [_]qs.Tensor{ pk_v1.t, op_v1.t, cq_v1.t };
+                var v1 = try compileV1Custom(allocator, ctx, "msv_q4dflash2_sampled_select", simd_hdr, src, &.{ "cands", "unary", "hp", "pred", "succ", "anchor", "inv_temps", "fmeta", "seeds" }, &.{ "picks", "out_probs", "chosen_q" }, &.{
+                    .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                    .{ .name = "K", .value = .{ .int = k_sel } },
+                    .{ .name = "RANK", .value = .{ .int = 256 } },
+                    .{ .name = "TOP_K", .value = .{ .int = 0 } },
+                    .{ .name = "TRUE_MASS", .value = .{ .int = 0 } },
+                }, &ins, &outs);
+                defer v1.deinit(allocator);
+
+                const spec: dflash2.SampledSelectSpec = .{ .batch = 1, .eff = 1, .k_sel = k_sel, .top_k = 0, .vocab_size = cb_vocab, .true_mass = false };
+                _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 256, 1, 1 }, .{ 256, 1, 1 }, false);
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    try dflash2.encodeSampledSelectWithPso(&enc, pso_v2, spec, cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t, inv_t.t, fmeta.t, seeds.t, pk_v2.t, op_v2.t, cq_v2.t);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                const tie_pairs = [_]harness.OutputPair{
+                    .{ .name = "picks", .v1 = pk_v1.gt, .v2 = pk_v2.gt },
+                    .{ .name = "out_probs", .v1 = op_v1.gt, .v2 = op_v2.gt },
+                    .{ .name = "chosen_q", .v1 = cq_v1.gt, .v2 = cq_v2.gt },
+                };
+                try harness.verifyAllOutputsExact(&tie_pairs, "L174_sampled_cdf_tie");
+                try std.testing.expectEqual(@as(i32, 11), pk_v2.slice(i32)[0]);
+
+                const MCtx = struct { spec: dflash2.SampledSelectSpec, ins: [9]qs.Tensor, outs: [3]qs.Tensor };
+                try harness.runGpuMutantSuite(
+                    MCtx,
+                    allocator,
+                    ctx,
+                    "L174_sampled_cdf_tie",
+                    dflash2.sampled_select_bundle.fn_name_z,
+                    dflash2.sampled_select_bundle.msl_source.?,
+                    dflash2.sampled_select_bundle.math_mode,
+                    &tie_pairs,
+                    &.{.{
+                        .patch = .{
+                            .name = "sampled_cdf_lt_vs_le",
+                            .site_class = .bounds,
+                            .needle = "if (u_draw < cdf) {",
+                            .replacement = "if (u_draw <= cdf) {",
+                        },
+                        .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+                    }},
+                    .{ .spec = spec, .ins = ins, .outs = .{ pk_v2.t, op_v2.t, cq_v2.t } },
+                    struct {
+                        fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
+                            var cb = try c.beginCommandBuffer(false);
+                            var enc = try cb.beginCompute();
+                            try dflash2.encodeSampledSelectWithPso(&enc, pso, m.spec, m.ins[0], m.ins[1], m.ins[2], m.ins[3], m.ins[4], m.ins[5], m.ins[6], m.ins[7], m.ins[8], m.outs[0], m.outs[1], m.outs[2]);
+                            enc.end();
+                            _ = try cb.commitAndWait();
+                        }
+                    }.run,
+                );
+            }
         }
 
         // 6d. Overlap Verdict (`msv_q4dflash2_overlap_verdict`, ALL 330 served (W,P,Q) tuples from TSV, 1,021 calls)
@@ -2697,6 +3057,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             const ov_cases = try parseOverlapServedCases(allocator);
             defer allocator.free(ov_cases);
 
+            var ov_first_err: ?anyerror = null;
             for (ov_cases, 0..) |oc, oi| {
                 var tag_buf: [48]u8 = undefined;
                 const tag = std.fmt.bufPrint(&tag_buf, "ov_w{d}_p{d}_q{d}", .{ oc.w, oc.p, oc.q }) catch unreachable;
@@ -2824,7 +3185,10 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     .{ .name = "aid", .v1 = aid1.gt, .v2 = aid2.gt },
                     .{ .name = "vidx", .v1 = vidx1.gt, .v2 = vidx2.gt },
                 };
-                try harness.verifyAllOutputsExact(&pairs, tag);
+                harness.verifyAllOutputsExact(&pairs, tag) catch |err| {
+                    std.debug.print("[PR15-C] OVERLAP TUPLE FAIL {s}: {s}\n", .{ tag, @errorName(err) });
+                    if (ov_first_err == null) ov_first_err = err;
+                };
 
                 if (oi == 0) {
                     const MCtx = struct { spec: dflash2.OverlapVerdictSpec, ins: [2]qs.Tensor, outs: [7]qs.Tensor };
@@ -2863,8 +3227,8 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
                     const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: dflash2.OverlapVerdictSpec, ins: [2]qs.Tensor, outs: [7]qs.Tensor };
                     const warm_target: f64 = if (oi == 0) MIN_WARMUP_US else 2_000.0;
-                    try runAbbaOrRetry8xWithWarmup(
-                        allocator, ctx, tracker, oc.line, tag, oc.calls, dflash2.overlap_verdict_bundle,
+                    runAbbaOrRetry8xWithWarmup(
+                        allocator, ctx, tracker, oc.line, tag, oc.calls, dflash2.overlap_verdict_bundle, &pairs,
                         V1C{ .ctx = ctx, .v1 = &v1, .ins = &ins, .outs = &outs },
                         struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ 32, 1, 1 }, .{ 32, 1, 1 }, t); } }.f,
                         V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .ins = .{ want.t, tree.t }, .outs = .{ path2.t, info2.t, pos2.t, meta2.t, ids2.t, aid2.t, vidx2.t } },
@@ -2876,12 +3240,172 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                             return (try cb.commitAndWait()).elapsedMs() * 1000.0;
                         } }.f,
                         warm_target,
-                    );
+                    ) catch |err| {
+                        std.debug.print("[PR15-C] OVERLAP TIMING FAIL {s}: {s}\n", .{ tag, @errorName(err) });
+                        if (ov_first_err == null) ov_first_err = err;
+                    };
                 }
             }
+
+            // Extra branching non-chain & edge-case 0-ULP parity checks (sibling ties, parent mismatches,
+            // out-of-range want[0], and n_chains < lc clamping of vidx).
+            {
+                const EdgeOvCase = enum { branching_nchains_lt_lc, sibling_tie, parent_mismatch, want0_neg, want0_oob };
+                const w: u32 = 8;
+                const p_len: u32 = 8;
+                const q_len: u32 = 8;
+                const vocab: u32 = 248320;
+                const edge_cases_ov = [_]struct { kind: EdgeOvCase, tag: []const u8, n_chains: u32 }{
+                    .{ .kind = .branching_nchains_lt_lc, .tag = "ov_branch_nchains2", .n_chains = 2 },
+                    .{ .kind = .sibling_tie, .tag = "ov_sibling_tie", .n_chains = 1 },
+                    .{ .kind = .parent_mismatch, .tag = "ov_parent_mismatch", .n_chains = 4 },
+                    .{ .kind = .want0_neg, .tag = "ov_want0_neg", .n_chains = 8 },
+                    .{ .kind = .want0_oob, .tag = "ov_want0_oob", .n_chains = 8 },
+                };
+                for (edge_cases_ov) |ec_ov| {
+                    var want = try allocInput(ctx, &.{w}, .int32);
+                    defer want.deinit();
+                    var tree = try allocInput(ctx, &.{3 * w}, .int32);
+                    defer tree.deinit();
+                    var params = try allocInput(ctx, &.{12}, .int32);
+                    defer params.deinit();
+                    var path1 = try allocGuarded(ctx, &.{p_len}, .int32, false);
+                    defer path1.deinit();
+                    var info1 = try allocGuarded(ctx, &.{4}, .int32, false);
+                    defer info1.deinit();
+                    var pos1 = try allocGuarded(ctx, &.{1}, .int32, false);
+                    defer pos1.deinit();
+                    var meta1 = try allocGuarded(ctx, &.{5}, .int32, false);
+                    defer meta1.deinit();
+                    var ids1 = try allocGuarded(ctx, &.{q_len}, .int32, false);
+                    defer ids1.deinit();
+                    var aid1 = try allocGuarded(ctx, &.{1}, .int32, false);
+                    defer aid1.deinit();
+                    var vidx1 = try allocGuarded(ctx, &.{1}, .int32, false);
+                    defer vidx1.deinit();
+                    var path2 = try allocGuarded(ctx, &.{p_len}, .int32, true);
+                    defer path2.deinit();
+                    var info2 = try allocGuarded(ctx, &.{4}, .int32, true);
+                    defer info2.deinit();
+                    var pos2 = try allocGuarded(ctx, &.{1}, .int32, true);
+                    defer pos2.deinit();
+                    var meta2 = try allocGuarded(ctx, &.{5}, .int32, true);
+                    defer meta2.deinit();
+                    var ids2 = try allocGuarded(ctx, &.{q_len}, .int32, true);
+                    defer ids2.deinit();
+                    var aid2 = try allocGuarded(ctx, &.{1}, .int32, true);
+                    defer aid2.deinit();
+                    var vidx2 = try allocGuarded(ctx, &.{1}, .int32, true);
+                    defer vidx2.deinit();
+
+                    // Branching tree: 0 -> {1, 2}, 1 -> {3, 4}, 2 -> {5, 6}, 6 -> {7}
+                    const toks_base = [8]i32{ 100, 200, 300, 400, 500, 600, 700, 800 };
+                    const pars_base = [8]i32{ -1, 0, 0, 1, 1, 2, 2, 6 };
+                    const ts = tree.slice(i32);
+                    const ws = want.slice(i32);
+                    for (0..w) |i| {
+                        ts[i] = toks_base[i];
+                        ts[w + i] = pars_base[i];
+                        ts[2 * w + i] = 0;
+                        ws[i] = 999;
+                    }
+                    switch (ec_ov.kind) {
+                        .branching_nchains_lt_lc => {
+                            // Walks 0 -> 2 -> 6 -> 7 (len = 4 > n_chains = 2 -> vidx = 1)
+                            ws[0] = 300;
+                            ws[2] = 700;
+                            ws[6] = 800;
+                            ws[7] = 888;
+                        },
+                        .sibling_tie => {
+                            // Children 1 and 2 of root 0 both carry token 300 -> must pick lowest index (1)
+                            ts[1] = 300;
+                            ts[2] = 300;
+                            ws[0] = 300;
+                            ws[1] = 400; // continues to 3 (under 1), NOT 5/6 (under 2)
+                            ws[3] = 777;
+                        },
+                        .parent_mismatch => {
+                            // Node 3 has token 700 under parent 1 (wrong parent when cur=2); must skip 3 and pick 6 (parent 2)
+                            ts[3] = 700;
+                            ws[0] = 300;
+                            ws[2] = 700;
+                            ws[6] = 800;
+                            ws[7] = 777;
+                        },
+                        .want0_neg => {
+                            ws[0] = -1;
+                        },
+                        .want0_oob => {
+                            ws[0] = @intCast(vocab);
+                        },
+                    }
+                    const ps = params.slice(i32);
+                    ps[0] = 7; // max_accept
+                    ps[1] = @intCast(vocab);
+                    ps[2] = 1000; // p0
+                    ps[3] = 512; // head
+                    ps[4] = 2048; // cap
+                    ps[5] = 1;
+                    ps[6] = 2047;
+                    ps[7] = 48; // kps
+                    ps[8] = 2048; // window
+                    ps[9] = 248319; // mask_token
+                    ps[10] = @intCast(ec_ov.n_chains);
+                    ps[11] = 128; // cur_ctx_len
+
+                    const ins = [_]qs.Tensor{ want.t, tree.t, params.t };
+                    const outs = [_]qs.Tensor{ path1.t, info1.t, pos1.t, meta1.t, ids1.t, aid1.t, vidx1.t };
+                    var v1 = try compileV1Custom(allocator, ctx, "msv_q4dflash2_overlap_verdict", "", src, &.{ "want", "tree", "params" }, &.{ "path", "info", "pos", "meta", "ids", "aid", "vidx" }, &.{
+                        .{ .name = "W", .value = .{ .int = w } },
+                        .{ .name = "P", .value = .{ .int = p_len } },
+                        .{ .name = "Q", .value = .{ .int = q_len } },
+                    }, &ins, &outs);
+                    defer v1.deinit(allocator);
+                    const spec: dflash2.OverlapVerdictSpec = .{
+                        .w_len = w, .p_len = p_len, .q_len = q_len, .max_accept = 7, .vocab = vocab,
+                        .p0 = 1000, .head = 512, .cap = 2048, .kps = 48, .window = 2048,
+                        .mask_token = 248319, .n_chains = ec_ov.n_chains, .cur_ctx_len = 128,
+                    };
+                    _ = try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 32, 1, 1 }, .{ 32, 1, 1 }, false);
+                    {
+                        var cb = try ctx.beginCommandBuffer(false);
+                        var enc = try cb.beginCompute();
+                        try dflash2.encodeOverlapVerdictWithPso(&enc, pso_v2, spec, want.t, tree.t, path2.t, info2.t, pos2.t, meta2.t, ids2.t, aid2.t, vidx2.t);
+                        enc.end();
+                        _ = try cb.commitAndWait();
+                    }
+                    const edge_pairs = [_]harness.OutputPair{
+                        .{ .name = "path", .v1 = path1.gt, .v2 = path2.gt },
+                        .{ .name = "info", .v1 = info1.gt, .v2 = info2.gt },
+                        .{ .name = "pos", .v1 = pos1.gt, .v2 = pos2.gt },
+                        .{ .name = "meta", .v1 = meta1.gt, .v2 = meta2.gt },
+                        .{ .name = "ids", .v1 = ids1.gt, .v2 = ids2.gt },
+                        .{ .name = "aid", .v1 = aid1.gt, .v2 = aid2.gt },
+                        .{ .name = "vidx", .v1 = vidx1.gt, .v2 = vidx2.gt },
+                    };
+                    harness.verifyAllOutputsExact(&edge_pairs, ec_ov.tag) catch |err| {
+                        std.debug.print("[PR15-C] OVERLAP EDGE FAIL {s}: {s}\n", .{ ec_ov.tag, @errorName(err) });
+                        if (ov_first_err == null) ov_first_err = err;
+                    };
+                    if (ec_ov.kind == .branching_nchains_lt_lc) {
+                        try std.testing.expectEqual(@as(i32, 4), info2.slice(i32)[0]);
+                        try std.testing.expectEqual(@as(i32, 1), vidx2.slice(i32)[0]);
+                    } else if (ec_ov.kind == .sibling_tie) {
+                        try std.testing.expectEqual(@as(i32, 1), path2.slice(i32)[1]);
+                        try std.testing.expectEqual(@as(i32, 3), path2.slice(i32)[2]);
+                    } else if (ec_ov.kind == .parent_mismatch) {
+                        try std.testing.expectEqual(@as(i32, 2), path2.slice(i32)[1]);
+                        try std.testing.expectEqual(@as(i32, 6), path2.slice(i32)[2]);
+                    } else {
+                        try std.testing.expectEqual(@as(i32, 0), info2.slice(i32)[3]);
+                    }
+                }
+            }
+            if (ov_first_err) |err| return err;
         }
     }
-    std.debug.print("[PR15-C] PASS: all 12 DFlash2 kernels (394 served shapes incl. all 330 overlap_verdict (W,P,Q) tuples, 14487ec6) 0-ULP + f64 SDPA oracle + 12 sentinel mutants\n", .{});
+    std.debug.print("[PR15-C] PASS: all 12 DFlash2 kernels (394 served shapes + branching/tie/n_chains<lc edge cases, 14487ec6) 0-ULP + f64 SDPA oracle + 14 sentinel mutants\n", .{});
 }
 
 // =============================================================================
@@ -2974,7 +3498,7 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: u32 };
             const V2C = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Hint8ToQ2Spec, wq: qs.Tensor, ws: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor };
             try runAbbaOrRetry8x(
-                allocator, ctx, tracker, 750, "L750_hint8_to_q2_g64", 2, q2.hint8_to_q2_bundle,
+                allocator, ctx, tracker, 750, "L750_hint8_to_q2_g64", 2, q2.hint8_to_q2_bundle, &pairs,
                 V1C{ .ctx = ctx, .v1 = &v1, .ins = &q2_ins, .outs = &q2_outs, .g = total_g },
                 struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, .{ c.g, 1, 1 }, .{ 256, 1, 1 }, t); } }.f,
                 V2C{ .ctx = ctx, .pso = pso_v2, .spec = spec, .wq = wq.t, .ws = ws.t, .wqq = wq_q2_v2.t, .wsq = ws_q2_v2.t, .wbq = wb_q2_v2.t },
@@ -3101,27 +3625,28 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             const p1_pairs_l0 = p1_pairs_l1[0..2];
             try harness.verifyAllOutputsExact(if (cs.lse) &p1_pairs_l1 else p1_pairs_l0, cs.p1_tag);
 
-            if (cs.lse and cs.has_mask and cs.m == 7) {
-                const MCtx = struct { spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: qs.Tensor, os: qs.Tensor };
+            if ((cs.lse and cs.has_mask and cs.m == 7) or (!cs.lse and cs.has_mask and cs.m == 4)) {
+                const nax_bnd = if (cs.lse) q2.q2_nax_smallm_lse1_bundle else q2.q2_nax_smallm_lse0_bundle;
+                const MCtx = struct { spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
                 try harness.runGpuMutantSuite(
                     MCtx,
                     allocator,
                     ctx,
-                    "L116_nax_lse1",
-                    q2.q2_nax_smallm_lse1_bundle.fn_name_z,
-                    q2.q2_nax_smallm_lse1_bundle.msl_source.?,
-                    q2.q2_nax_smallm_lse1_bundle.math_mode,
-                    &p1_pairs_l1,
+                    if (cs.lse) "L116_nax_lse1" else "L126_nax_lse0",
+                    nax_bnd.fn_name_z,
+                    nax_bnd.msl_source.?,
+                    nax_bnd.math_mode,
+                    if (cs.lse) &p1_pairs_l1 else p1_pairs_l0,
                     &.{.{
                         .patch = .{
-                            .name = "q2_nax_qs_half",
+                            .name = if (cs.lse) "q2_nax_lse1_qs_half" else "q2_nax_lse0_qs_half",
                             .site_class = .sign_or_scale,
                             .needle = "const half4 qs4 = half4(qs_cur);",
                             .replacement = "const half4 qs4 = half4(qs_cur * 0.5h);",
                         },
                         .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                     }},
-                    .{ .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t, .om = om2.t, .os = os2.t },
+                    .{ .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t, .om = if (cs.lse) om2.t else null, .os = if (cs.lse) os2.t else null },
                     struct {
                         fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
                             var cb = try c.beginCommandBuffer(false);
@@ -3132,10 +3657,10 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         }
                     }.run,
                 );
-                // Restore clean ov2/oi2/om2/os2 for chained rerank
+                // Restore clean ov2/oi2/(om2/os2) for chained rerank
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                try q2.encodeQ2NaxSmallMWithPso(&enc, pso_p1, p1_spec, x_rot.t, wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t, mask.t, ov2.t, oi2.t, om2.t, os2.t);
+                try q2.encodeQ2NaxSmallMWithPso(&enc, pso_p1, p1_spec, x_rot.t, wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t, mask.t, ov2.t, oi2.t, if (cs.lse) om2.t else null, if (cs.lse) os2.t else null);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -3144,7 +3669,7 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
                 const V2P1 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
                 try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, cs.p1_line, cs.p1_tag, cs.p1_calls, if (cs.lse) q2.q2_nax_smallm_lse1_bundle else q2.q2_nax_smallm_lse0_bundle,
+                    allocator, ctx, tracker, cs.p1_line, cs.p1_tag, cs.p1_calls, if (cs.lse) q2.q2_nax_smallm_lse1_bundle else q2.q2_nax_smallm_lse0_bundle, if (cs.lse) &p1_pairs_l1 else p1_pairs_l0,
                     V1C{ .ctx = ctx, .v1 = &v1_p1, .ins = &p1_ins, .outs = if (cs.lse) &p1_outs_l1 else &p1_outs_l0, .g = .{ ntgs * 128, 1, 1 }, .tg = .{ 128, 1, 1 } },
                     struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
                     V2P1{ .ctx = ctx, .pso = pso_p1, .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t, .om = if (cs.lse) om2.t else null, .os = if (cs.lse) os2.t else null },
@@ -3249,7 +3774,7 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
                     const V2P2 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2RerankBlkSpec, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, tid: qs.Tensor, tlp: ?qs.Tensor };
                     try runAbbaOrRetry8x(
-                        allocator, ctx, tracker, cs.p2_line, cs.p2_tag, cs.p2_calls, if (cs.lse) q2.q2_rerank_blk_lse_bundle else q2.q2_rerank_blk_nolse_k16_bundle,
+                        allocator, ctx, tracker, cs.p2_line, cs.p2_tag, cs.p2_calls, if (cs.lse) q2.q2_rerank_blk_lse_bundle else q2.q2_rerank_blk_nolse_k16_bundle, if (cs.lse) &p2_pairs_l1 else p2_pairs_l0,
                         V1C{ .ctx = ctx, .v1 = &v1_p2, .ins = if (cs.lse) &p2_ins_l1 else &p2_ins_l0, .outs = if (cs.lse) &p2_outs_l1 else &p2_outs_l0, .g = .{ 256, cs.m, 1 }, .tg = .{ 256, 1, 1 } },
                         struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
                         V2P2{ .ctx = ctx, .pso = pso_p2, .spec = p2_spec, .xr = x_rot.t, .wq = wq.t, .ws = ws.t, .ov = ov2.t, .oi = oi2.t, .om = if (cs.lse) om2.t else null, .os = if (cs.lse) os2.t else null, .tid = tid2.t, .tlp = if (cs.lse) tlp2.t else null },
@@ -3351,41 +3876,48 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             const p1_pairs_l0 = p1_pairs_l1[0..2];
             try harness.verifyAllOutputsExact(if (gc.lse) &p1_pairs_l1 else p1_pairs_l0, gc.p1_tag);
 
-            if (gc.bm == 3 and !gc.lse and gc.has_mask) {
-                const MCtx = struct { spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor };
+            if (gc.has_mask and (!gc.lse or gc.bm == 3)) {
+                const MCtx = struct { spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
+                const mut_name: []const u8 = if (gc.lse)
+                    "q2_gemv_bm3_lse1_qs_half"
+                else switch (gc.bm) {
+                    1 => "q2_gemv_bm1_lse0_qs_half",
+                    2 => "q2_gemv_bm2_lse0_qs_half",
+                    else => "q2_gemv_bm3_lse0_qs_half",
+                };
                 try harness.runGpuMutantSuite(
                     MCtx,
                     allocator,
                     ctx,
-                    "L173_gemv_bm3_lse0",
+                    gc.p1_tag,
                     bundle.fn_name_z,
                     bundle.msl_source.?,
                     bundle.math_mode,
-                    p1_pairs_l0,
+                    if (gc.lse) &p1_pairs_l1 else p1_pairs_l0,
                     &.{.{
                         .patch = .{
-                            .name = "q2_gemv_qs_half",
+                            .name = mut_name,
                             .site_class = .sign_or_scale,
                             .needle = "(ACC_) = fma(d_, qs_f, fma(sx_, qb_f, (ACC_)));",
                             .replacement = "(ACC_) = fma(d_, qs_f * 0.5f, fma(sx_, qb_f, (ACC_)));",
                         },
                         .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                     }},
-                    .{ .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t },
+                    .{ .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t, .om = if (gc.lse) om2.t else null, .os = if (gc.lse) os2.t else null },
                     struct {
                         fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
                             var cb = try c.beginCommandBuffer(false);
                             var enc = try cb.beginCompute();
-                            try q2.encodeQ2GemvTop32WithPso(&enc, pso, m.spec, m.xr, m.wqq, m.wsq, m.wbq, m.m, m.ov, m.oi, null, null);
+                            try q2.encodeQ2GemvTop32WithPso(&enc, pso, m.spec, m.xr, m.wqq, m.wsq, m.wbq, m.m, m.ov, m.oi, m.om, m.os);
                             enc.end();
                             _ = try cb.commitAndWait();
                         }
                     }.run,
                 );
-                // Restore clean ov2/oi2 before chained rerank
+                // Restore clean ov2/oi2/(om2/os2) before chained rerank
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                try q2.encodeQ2GemvTop32WithPso(&enc, pso_p1, p1_spec, x_rot.t, wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t, mask.t, ov2.t, oi2.t, null, null);
+                try q2.encodeQ2GemvTop32WithPso(&enc, pso_p1, p1_spec, x_rot.t, wq_q2_v1.t, ws_q2_v1.t, wb_q2_v1.t, mask.t, ov2.t, oi2.t, if (gc.lse) om2.t else null, if (gc.lse) os2.t else null);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -3394,7 +3926,7 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
                 const V2P1 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
                 try runAbbaOrRetry8x(
-                    allocator, ctx, tracker, gc.p1_line, gc.p1_tag, gc.p1_calls, bundle,
+                    allocator, ctx, tracker, gc.p1_line, gc.p1_tag, gc.p1_calls, bundle, if (gc.lse) &p1_pairs_l1 else p1_pairs_l0,
                     V1C{ .ctx = ctx, .v1 = &v1_p1, .ins = &p1_ins, .outs = if (gc.lse) &p1_outs_l1 else &p1_outs_l0, .g = .{ ntgs * 256, 1, 1 }, .tg = .{ 256, 1, 1 } },
                     struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
                     V2P1{ .ctx = ctx, .pso = pso_p1, .spec = p1_spec, .xr = x_rot.t, .wqq = wq_q2_v1.t, .wsq = ws_q2_v1.t, .wbq = wb_q2_v1.t, .m = mask.t, .ov = ov2.t, .oi = oi2.t, .om = if (gc.lse) om2.t else null, .os = if (gc.lse) os2.t else null },
@@ -3465,7 +3997,7 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, g: [3]u32, tg: [3]u32 };
                     const V2P2 = struct { ctx: *qs.Context, pso: qs.Pipeline, spec: q2.Q2RerankBlkSpec, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, tid: qs.Tensor, tlp: ?qs.Tensor };
                     try runAbbaOrRetry8x(
-                        allocator, ctx, tracker, gc.p2_line, gc.p2_tag, gc.p2_calls, if (gc.lse) q2.q2_rerank_blk_lse_bundle else q2.q2_rerank_blk_nolse_k16_bundle,
+                        allocator, ctx, tracker, gc.p2_line, gc.p2_tag, gc.p2_calls, if (gc.lse) q2.q2_rerank_blk_lse_bundle else q2.q2_rerank_blk_nolse_k16_bundle, if (gc.lse) &p2_pairs_l1 else p2_pairs_l0,
                         V1C{ .ctx = ctx, .v1 = &v1_p2, .ins = if (gc.lse) &p2_ins_l1 else &p2_ins_l0, .outs = if (gc.lse) &p2_outs_l1 else &p2_outs_l0, .g = .{ 256, gc.bm, 1 }, .tg = .{ 256, 1, 1 } },
                         struct { fn f(c: V1C, t: bool) !f64 { return dispatchV1Custom(c.ctx, c.v1, c.ins, c.outs, c.g, c.tg, t); } }.f,
                         V2P2{ .ctx = ctx, .pso = pso_p2, .spec = p2_spec, .xr = x_rot.t, .wq = wq.t, .ws = ws.t, .ov = ov2.t, .oi = oi2.t, .om = if (gc.lse) om2.t else null, .os = if (gc.lse) os2.t else null, .tid = tid2.t, .tlp = if (gc.lse) tlp2.t else null },
@@ -3481,7 +4013,7 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             }
         }
     }
-    std.debug.print("[PR15-D] PASS: L750 + Q2 NAX SmallM + Q2 GEMV (all 12 rows) + Rerank 3880/1940 (VOCAB=248320, 55 rows) 0-ULP + 5 sentinel mutants\n", .{});
+    std.debug.print("[PR15-D] PASS: L750 + Q2 NAX SmallM + Q2 GEMV (all 12 rows) + Rerank 3880/1940 (VOCAB=248320, 55 rows) 0-ULP + 9 sentinel mutants\n", .{});
 }
 
 // =============================================================================
@@ -3544,7 +4076,7 @@ fn runFamilyCOnly(do_timing: bool) !void {
     }
 }
 
-test "gpu-pr15-dflash2-verify-parity: 0-ULP + oracles + 21 sentinel GPU mutants across all 4 families" {
+test "gpu-pr15-dflash2-verify-parity: 0-ULP + oracles + 28 sentinel GPU mutants across all 4 families" {
     try runAll(false);
 }
 
@@ -3552,7 +4084,7 @@ test "gpu-pr15-dflash2-verify-abba: 0-ULP + 1-process M5 Ultra speed gate across
     try runAll(true);
 }
 
-test "gpu-dflash2-kgdag-parity: 0-ULP + f64 SDPA oracle + 12 sentinel GPU mutants across Family C (DFlash2)" {
+test "gpu-dflash2-kgdag-parity: 0-ULP + f64 SDPA oracle + 14 sentinel GPU mutants across Family C (DFlash2)" {
     try runFamilyCOnly(false);
 }
 

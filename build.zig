@@ -593,7 +593,7 @@ pub fn build(b: *std.Build) void {
         .filters = if (v2_filters.len > 0) v2_filters else &.{"gpu-abba:"},
     });
     const gpu_pr1_compile_step = b.step("gpu-pr1-compile", "Compile PR 1 per-row served-dispatch GPU parity and A/B/B/A gate");
-    gpu_pr1_compile_step.dependOn(&pr1_gpu_parity_test.step);
+    gpu_pr1_compile_step.dependOn(&b.addInstallArtifact(pr1_gpu_parity_test, .{}).step);
     gpu_pr1_compile_step.dependOn(&pr1_gpu_abba_test.step);
 
     const gpu_pr1_parity_step = b.step("gpu-pr1-parity", "Run PR 1 per-row served-dispatch GPU 0-ULP parity + f64 oracle (correctness only, no timing)");
@@ -617,7 +617,7 @@ pub fn build(b: *std.Build) void {
         .filters = &.{"gpu-gdn-abba:"},
     });
     const gpu_gdn_compile_step = b.step("gpu-gdn-compile", "Compile GDN per-row served-dispatch GPU parity and A/B/B/A gate");
-    gpu_gdn_compile_step.dependOn(&gdn_gpu_parity_test.step);
+    gpu_gdn_compile_step.dependOn(&b.addInstallArtifact(gdn_gpu_parity_test, .{}).step);
     gpu_gdn_compile_step.dependOn(&gdn_gpu_abba_test.step);
 
     const gpu_gdn_parity_step = b.step("gpu-gdn-parity", "Run GDN served-dispatch GPU 0-ULP parity + f64 oracles + GPU mutants (correctness only, no timing)");
@@ -977,7 +977,7 @@ pub fn build(b: *std.Build) void {
         .filters = &.{"gpu-pr15-dflash2-verify-abba:"},
     });
     const gpu_pr15_compile_step = b.step("gpu-pr15-compile", "Compile PR #15 DFlash2 + M=4..12 verify + Q2 LM-head GPU parity and A/B/B/A gate");
-    gpu_pr15_compile_step.dependOn(&pr15_parity_test.step);
+    gpu_pr15_compile_step.dependOn(&b.addInstallArtifact(pr15_parity_test, .{}).step);
     gpu_pr15_compile_step.dependOn(&pr15_abba_test.step);
 
     const gpu_pr15_parity_step = b.step("gpu-pr15-parity", "Run PR #15 GPU 0-ULP parity + f64 oracles + 20 sentinel GPU mutants (correctness only, no timing)");
@@ -1001,7 +1001,7 @@ pub fn build(b: *std.Build) void {
         .filters = &.{"gpu-dflash2-kgdag-abba:"},
     });
     const gpu_dflash2_kgdag_compile_step = b.step("gpu-dflash2-kgdag-compile", "Compile Family-C DFlash2 shared-KGDAG GPU parity and A/B/B/A gate");
-    gpu_dflash2_kgdag_compile_step.dependOn(&dflash2_kgdag_parity_test.step);
+    gpu_dflash2_kgdag_compile_step.dependOn(&b.addInstallArtifact(dflash2_kgdag_parity_test, .{}).step);
     gpu_dflash2_kgdag_compile_step.dependOn(&dflash2_kgdag_abba_test.step);
 
     const gpu_dflash2_kgdag_parity_step = b.step("gpu-dflash2-kgdag-parity", "Run Family-C DFlash2 0-ULP parity + generic L=5..7 + f64 SDPA oracle + 12 GPU mutants (no timing)");
@@ -1022,6 +1022,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "v1_sign_lut", .module = sign_lut_mod },
         },
     });
     hybrid_moe_gate_mod.addAnonymousImport("v1_hint4l_moe_metal", .{ .root_source_file = b.path("src/hint4l/moe.metal") });
@@ -1040,7 +1041,7 @@ pub fn build(b: *std.Build) void {
         .filters = &.{"gpu-hint4l-moe-hybrid-abba:"},
     });
     const gpu_hybrid_moe_compile_step = b.step("gpu-hint4l-moe-hybrid-compile", "Compile Wave 11 Hybrid Hot/Cold MoE GPU parity and A/B/B/A gate");
-    gpu_hybrid_moe_compile_step.dependOn(&hybrid_moe_parity_test.step);
+    gpu_hybrid_moe_compile_step.dependOn(&b.addInstallArtifact(hybrid_moe_parity_test, .{}).step);
     gpu_hybrid_moe_compile_step.dependOn(&hybrid_moe_abba_test.step);
 
     const gpu_hybrid_moe_parity_step = b.step("gpu-hint4l-moe-hybrid-parity", "Run Wave 11 Hybrid Hot/Cold MoE GPU 0-ULP parity + f64 oracle + 4 GPU mutants");
