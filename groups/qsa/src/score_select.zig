@@ -409,6 +409,470 @@ pub fn encodeSelectPacked(
     };
 }
 
+// ── 3. `QsaSelectSplitLocalCore` + `QsaSelectSplitMergeCore` (16-way split) ─
+//
+// Single-owner switch policy backed by the M5 Ultra `race: qsa select` microbenchmark
+// (`llm-test-infra/microbench/races/qsa_select.zig`, `CHECK=1`, 42 shapes, all bit-identical,
+// median of 11 paired GPU timestamps vs served `qs_fus__qsa_select_packed_f32_t512_k512_d11`):
+//
+//   Context   nb      M=1..15 speedup    Decision
+//   --------  ------  -----------------  ------------------------------------------
+//   64K       16,384  0.94x – 1.36x      Single-TG (`M=12` regressed at 0.94x)
+//   96K       24,576  1.13x – 1.47x      16-way split (every M=1..15 wins)
+//   128K      32,768  1.27x – 1.68x      16-way split (M=1: 0.038 -> 0.023 ms/layer)
+//   256K      65,536  1.56x – 2.13x      16-way split
+//   512K     131,072  1.81x – 2.92x      16-way split
+//   1M       258,048  2.78x – 3.54x      16-way split (M=1: 0.189 -> 0.055 ms/layer)
+//
+// Rule: enable 16-way split iff `topk == 512`, `1 <= seq_len <= 15`, and `nb >= 24,576`.
+// Never slower on any measured shape; `64K, M=12` remains on the served single-TG kernel.
+
+pub const SELECT_SPLIT_G: u32 = graphs.SELECT_SPLIT_G;
+pub const SELECT_SPLIT_TOPK: u32 = graphs.SELECT_SPLIT_TOPK;
+pub const SELECT_SPLIT_MIN_NB: u32 = 24_576;
+pub const SELECT_SPLIT_MAX_ROWS: u32 = 15;
+
+/// Number of `int32` scratch elements required for `local_ids` (`[1, seq_len, 16 * 512]`).
+pub fn splitLocalScratchElems(seq_len: u32) u64 {
+    return @as(u64, seq_len) * @as(u64, SELECT_SPLIT_G) * @as(u64, SELECT_SPLIT_TOPK);
+}
+
+/// Single-owner switch rule: returns `true` iff 16-way split radix select strictly beats
+/// single-TG `encodeSelectPacked` per the M5 Ultra `race: qsa select` table above.
+pub fn shouldUseSplitSelect(seq_len: u32, nb: u32, topk: u32) bool {
+    return topk == SELECT_SPLIT_TOPK and
+        seq_len >= 1 and
+        seq_len <= SELECT_SPLIT_MAX_ROWS and
+        nb >= SELECT_SPLIT_MIN_NB;
+}
+
+pub const SelectSplitDType = enum {
+    float32,
+    float16,
+
+    pub fn toContractDType(self: SelectSplitDType) op_contract.DType {
+        return switch (self) {
+            .float32 => .float32,
+            .float16 => .float16,
+        };
+    }
+
+    pub fn fromContractDType(dt: op_contract.DType) ?SelectSplitDType {
+        return switch (dt) {
+            .float32 => .float32,
+            .float16 => .float16,
+            else => null,
+        };
+    }
+
+    pub fn localBundle(self: SelectSplitDType) qs.KernelBundle {
+        return switch (self) {
+            .float32 => .{
+                .fn_name_z = fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_fn,
+                .msl_source = fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_msl,
+                .math_mode = fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_math_mode,
+            },
+            .float16 => .{
+                .fn_name_z = fusion_gen.qsa_select_split_local_f16_g16_t512_k512_d8_metal_fn,
+                .msl_source = fusion_gen.qsa_select_split_local_f16_g16_t512_k512_d8_metal_msl,
+                .math_mode = fusion_gen.qsa_select_split_local_f16_g16_t512_k512_d8_metal_math_mode,
+            },
+        };
+    }
+
+    pub fn mergeBundle(self: SelectSplitDType) qs.KernelBundle {
+        return switch (self) {
+            .float32 => .{
+                .fn_name_z = fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_fn,
+                .msl_source = fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_msl,
+                .math_mode = fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_math_mode,
+            },
+            .float16 => .{
+                .fn_name_z = fusion_gen.qsa_select_split_merge_f16_g16_t1024_k512_d8_metal_fn,
+                .msl_source = fusion_gen.qsa_select_split_merge_f16_g16_t1024_k512_d8_metal_msl,
+                .math_mode = fusion_gen.qsa_select_split_merge_f16_g16_t1024_k512_d8_metal_math_mode,
+            },
+        };
+    }
+};
+
+pub const SelectSplitLocalSpec = struct {
+    /// `[1, seq_len, nb]` F32 or F16, row-contiguous.
+    scores: qs.Tensor,
+    /// `[1, seq_len, 16 * 512]` I32, row-contiguous, non-aliasing.
+    local_ids: qs.Tensor,
+    q_offset: i32,
+    ratio: u32 = graphs.RATIO_SERVED,
+};
+
+pub const SelectSplitLocalArg = enum(u8) { scores, local_ids };
+pub const SelectSplitLocalDims = struct {
+    seq_len: u32,
+    nb: u32,
+    score_dt: SelectSplitDType,
+};
+const SelectSplitLocalOpts = struct {
+    q_offset: i32,
+    ratio: u32,
+};
+
+fn validateSelectSplitLocalDims(
+    facts: *const op_contract.Facts(SelectSplitLocalArg),
+    opts: SelectSplitLocalOpts,
+) op_contract.Error!op_contract.Need(SelectSplitLocalArg, SelectSplitLocalDims) {
+    if (opts.ratio != graphs.RATIO_SERVED or opts.q_offset < 0) return error.InvalidShape;
+    const sf = facts.get(.scores) orelse return error.InvalidShape;
+    const lf = facts.get(.local_ids) orelse return error.InvalidShape;
+
+    const score_dt = SelectSplitDType.fromContractDType(sf.dtype) orelse return error.InvalidDType;
+    if (sf.shape[0] != 1 or lf.shape[0] != 1) return error.InvalidShape;
+    const seq_len = try op_contract.checkedPosDimU32(sf.shape[1]);
+    const nb = try op_contract.checkedPosDimU32(sf.shape[2]);
+    if (nb < SELECT_SPLIT_TOPK) return error.InvalidShape;
+    const nc: u32 = SELECT_SPLIT_G * SELECT_SPLIT_TOPK;
+    if (try op_contract.checkedPosDimU32(lf.shape[1]) != seq_len or
+        try op_contract.checkedPosDimU32(lf.shape[2]) != nc)
+    {
+        return error.InvalidShape;
+    }
+
+    return .{
+        .dims = .{ .seq_len = seq_len, .nb = nb, .score_dt = score_dt },
+        .elems = .init(.{
+            .scores = try op_contract.checkedMulU64(seq_len, nb),
+            .local_ids = try op_contract.checkedMulU64(seq_len, nc),
+        }),
+    };
+}
+
+pub const SELECT_SPLIT_LOCAL_CONTRACT: op_contract.OpContract(SelectSplitLocalArg, prep.Route, SelectSplitLocalOpts, SelectSplitLocalDims) = .{
+    .args = .init(.{
+        .scores = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.fromSlice(&.{ .float16, .float32 }), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .local_ids = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{
+        fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_fn,
+        fusion_gen.qsa_select_split_local_f16_g16_t512_k512_d8_metal_fn,
+    } }),
+    .dims = validateSelectSplitLocalDims,
+};
+
+pub const SelectSplitMergeSpec = struct {
+    /// `[1, seq_len, nb]` F32 or F16, row-contiguous.
+    scores: qs.Tensor,
+    /// `[1, seq_len, 16 * 512]` I32, row-contiguous, non-aliasing.
+    local_ids: qs.Tensor,
+    /// `[1, seq_len, 512]` I32, row-contiguous, non-aliasing.
+    ids: qs.Tensor,
+};
+
+pub const SelectSplitMergeArg = enum(u8) { scores, local_ids, ids };
+pub const SelectSplitMergeDims = struct {
+    seq_len: u32,
+    nb: u32,
+    score_dt: SelectSplitDType,
+};
+
+fn validateSelectSplitMergeDims(
+    facts: *const op_contract.Facts(SelectSplitMergeArg),
+    _: void,
+) op_contract.Error!op_contract.Need(SelectSplitMergeArg, SelectSplitMergeDims) {
+    const sf = facts.get(.scores) orelse return error.InvalidShape;
+    const lf = facts.get(.local_ids) orelse return error.InvalidShape;
+    const idf = facts.get(.ids) orelse return error.InvalidShape;
+
+    const score_dt = SelectSplitDType.fromContractDType(sf.dtype) orelse return error.InvalidDType;
+    if (sf.shape[0] != 1 or lf.shape[0] != 1 or idf.shape[0] != 1) return error.InvalidShape;
+    const seq_len = try op_contract.checkedPosDimU32(sf.shape[1]);
+    const nb = try op_contract.checkedPosDimU32(sf.shape[2]);
+    if (nb < SELECT_SPLIT_TOPK) return error.InvalidShape;
+    const nc: u32 = SELECT_SPLIT_G * SELECT_SPLIT_TOPK;
+    if (try op_contract.checkedPosDimU32(lf.shape[1]) != seq_len or
+        try op_contract.checkedPosDimU32(lf.shape[2]) != nc)
+    {
+        return error.InvalidShape;
+    }
+    if (try op_contract.checkedPosDimU32(idf.shape[1]) != seq_len or
+        try op_contract.checkedPosDimU32(idf.shape[2]) != SELECT_SPLIT_TOPK)
+    {
+        return error.InvalidShape;
+    }
+
+    return .{
+        .dims = .{ .seq_len = seq_len, .nb = nb, .score_dt = score_dt },
+        .elems = .init(.{
+            .scores = try op_contract.checkedMulU64(seq_len, nb),
+            .local_ids = try op_contract.checkedMulU64(seq_len, nc),
+            .ids = try op_contract.checkedMulU64(seq_len, SELECT_SPLIT_TOPK),
+        }),
+    };
+}
+
+pub const SELECT_SPLIT_MERGE_CONTRACT: op_contract.OpContract(SelectSplitMergeArg, prep.Route, void, SelectSplitMergeDims) = .{
+    .args = .init(.{
+        .scores = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.fromSlice(&.{ .float16, .float32 }), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .local_ids = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .ids = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(3), .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{
+        fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_fn,
+        fusion_gen.qsa_select_split_merge_f16_g16_t1024_k512_d8_metal_fn,
+    } }),
+    .dims = validateSelectSplitMergeDims,
+};
+
+fn encodeSelectSplitLocalInner(
+    dev: qs.Device,
+    pso_override: ?qs.Pipeline,
+    cache: ?*qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SelectSplitLocalSpec,
+) prep.DispatchError!prep.DispatchResult {
+    comptime {
+        const r0 = graphs.graph_qsa_select_split_local_f32_g16_t512_k512_d8.single;
+        const r1 = graphs.graph_qsa_select_split_local_f16_g16_t512_k512_d8.single;
+        if (prep.bufSlot(r0, "scores") != prep.bufSlot(r1, "scores") or
+            prep.bufSlot(r0, "local_ids") != prep.bufSlot(r1, "local_ids") or
+            prep.paramsSlot(r0) != prep.paramsSlot(r1))
+        {
+            @compileError("select_split_local ABI layout mismatch");
+        }
+    }
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts: op_contract.Facts(SelectSplitLocalArg) = .init(.{
+        .scores = spec.scores.facts(),
+        .local_ids = spec.local_ids.facts(),
+    });
+    const v = try op_contract.validate(&SELECT_SPLIT_LOCAL_CONTRACT, .metal, &facts, .{
+        .q_offset = spec.q_offset,
+        .ratio = spec.ratio,
+    });
+    const bundle = v.dims.score_dt.localBundle();
+    const pso = pso_override orelse try cache.?.getOrCompileBundle(dev, bundle);
+    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < graphs.SELECT_SPLIT_LOCAL_TGS) {
+        return error.OccupancyFloorFailed;
+    }
+
+    const root = graphs.graph_qsa_select_split_local_f32_g16_t512_k512_d8.single;
+    const p: graphs.SelectSplitLocalParams = .{
+        .seq_len = v.dims.seq_len,
+        .nb = v.dims.nb,
+        .q_offset = spec.q_offset,
+        .ratio = spec.ratio,
+    };
+    const grid = [3]u32{ SELECT_SPLIT_G, v.dims.seq_len, 1 };
+    const tg = [3]u32{ graphs.SELECT_SPLIT_LOCAL_TGS, 1, 1 };
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.scores, comptime prep.bufSlot(root, "scores"));
+    try enc.setTensor(spec.local_ids, comptime prep.bufSlot(root, "local_ids"));
+    try enc.setValue(graphs.SelectSplitLocalParams, &p, comptime prep.paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = prep.graphNameFromBundle(bundle),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = comptime graphs.selectSplitLocalSmemBytes(),
+        },
+    };
+}
+
+/// Encodes Stage 1 (`qsa_select_split_local_*`, 16 slice TGs per query row).
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before this call whenever `scores` was written
+/// earlier in the same compute encoder, and again before `encodeSelectSplitMerge`.
+pub fn encodeSelectSplitLocal(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SelectSplitLocalSpec,
+) prep.DispatchError!prep.DispatchResult {
+    return encodeSelectSplitLocalInner(dev, null, cache, enc, spec);
+}
+
+/// Encodes Stage 1 with an explicit precompiled PSO (used by live shader-mutant gates).
+pub fn encodeSelectSplitLocalWithPso(
+    dev: qs.Device,
+    pso: qs.Pipeline,
+    enc: *qs.Encoder,
+    spec: SelectSplitLocalSpec,
+) prep.DispatchError!prep.DispatchResult {
+    return encodeSelectSplitLocalInner(dev, pso, null, enc, spec);
+}
+
+fn encodeSelectSplitMergeInner(
+    dev: qs.Device,
+    pso_override: ?qs.Pipeline,
+    cache: ?*qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SelectSplitMergeSpec,
+) prep.DispatchError!prep.DispatchResult {
+    comptime {
+        const r0 = graphs.graph_qsa_select_split_merge_f32_g16_t1024_k512_d8.single;
+        const r1 = graphs.graph_qsa_select_split_merge_f16_g16_t1024_k512_d8.single;
+        if (prep.bufSlot(r0, "scores") != prep.bufSlot(r1, "scores") or
+            prep.bufSlot(r0, "local_ids") != prep.bufSlot(r1, "local_ids") or
+            prep.bufSlot(r0, "ids") != prep.bufSlot(r1, "ids") or
+            prep.paramsSlot(r0) != prep.paramsSlot(r1))
+        {
+            @compileError("select_split_merge ABI layout mismatch");
+        }
+    }
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts: op_contract.Facts(SelectSplitMergeArg) = .init(.{
+        .scores = spec.scores.facts(),
+        .local_ids = spec.local_ids.facts(),
+        .ids = spec.ids.facts(),
+    });
+    const v = try op_contract.validate(&SELECT_SPLIT_MERGE_CONTRACT, .metal, &facts, {});
+    const bundle = v.dims.score_dt.mergeBundle();
+    const pso = pso_override orelse try cache.?.getOrCompileBundle(dev, bundle);
+    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < graphs.SELECT_SPLIT_MERGE_TGS) {
+        return error.OccupancyFloorFailed;
+    }
+
+    const root = graphs.graph_qsa_select_split_merge_f32_g16_t1024_k512_d8.single;
+    const p: graphs.SelectSplitMergeParams = .{
+        .seq_len = v.dims.seq_len,
+        .nb = v.dims.nb,
+    };
+    const grid = [3]u32{ 1, v.dims.seq_len, 1 };
+    const tg = [3]u32{ graphs.SELECT_SPLIT_MERGE_TGS, 1, 1 };
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.scores, comptime prep.bufSlot(root, "scores"));
+    try enc.setTensorReadOnly(spec.local_ids, comptime prep.bufSlot(root, "local_ids"));
+    try enc.setTensor(spec.ids, comptime prep.bufSlot(root, "ids"));
+    try enc.setValue(graphs.SelectSplitMergeParams, &p, comptime prep.paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = prep.graphNameFromBundle(bundle),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = comptime graphs.selectSplitMergeSmemBytes(),
+        },
+    };
+}
+
+/// Encodes Stage 2 (`qsa_select_split_merge_*`, 1024 threads per query row).
+/// Caller MUST issue `enc.memoryBarrierBuffers()` after `encodeSelectSplitLocal` before this call,
+/// and again before any downstream SDPA kernel reads `ids`.
+pub fn encodeSelectSplitMerge(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SelectSplitMergeSpec,
+) prep.DispatchError!prep.DispatchResult {
+    return encodeSelectSplitMergeInner(dev, null, cache, enc, spec);
+}
+
+/// Encodes Stage 2 with an explicit precompiled PSO (used by live shader-mutant gates).
+pub fn encodeSelectSplitMergeWithPso(
+    dev: qs.Device,
+    pso: qs.Pipeline,
+    enc: *qs.Encoder,
+    spec: SelectSplitMergeSpec,
+) prep.DispatchError!prep.DispatchResult {
+    return encodeSelectSplitMergeInner(dev, pso, null, enc, spec);
+}
+
+pub const SelectSplitSpec = struct {
+    /// `[1, seq_len, nb]` F32 or F16, row-contiguous.
+    scores: qs.Tensor,
+    /// `[1, seq_len, 16 * 512]` I32, row-contiguous, non-aliasing scratch.
+    local_ids: qs.Tensor,
+    /// `[1, seq_len, 512]` I32, row-contiguous, non-aliasing output.
+    ids: qs.Tensor,
+    q_offset: i32,
+    ratio: u32 = graphs.RATIO_SERVED,
+};
+
+/// Encodes the full 16-way split radix select (Stage 1 Local -> buffer barrier -> Stage 2 Merge).
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before this call whenever `scores` was written
+/// earlier in the same compute encoder, and again before reading `ids`.
+pub fn encodeSelectSplit(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SelectSplitSpec,
+) prep.DispatchError!prep.DispatchResult {
+    _ = try encodeSelectSplitLocal(dev, cache, enc, .{
+        .scores = spec.scores,
+        .local_ids = spec.local_ids,
+        .q_offset = spec.q_offset,
+        .ratio = spec.ratio,
+    });
+    enc.memoryBarrierBuffers();
+    return encodeSelectSplitMerge(dev, cache, enc, .{
+        .scores = spec.scores,
+        .local_ids = spec.local_ids,
+        .ids = spec.ids,
+    });
+}
+
+pub const SelectAutoSpec = struct {
+    /// `[1, seq_len, nb]` F16 or F32 (matching `policy.dtype()`), row-contiguous.
+    scores: qs.Tensor,
+    /// `[1, seq_len, policy.topK()]` I32, row-contiguous, non-aliasing output.
+    ids: qs.Tensor,
+    /// Optional `[1, seq_len, 16 * 512]` I32 scratch required whenever `shouldUseSplitSelect` is true.
+    /// Fails closed with `error.InvalidShape` if omitted on a split-eligible shape.
+    local_ids: ?qs.Tensor = null,
+    q_offset: i32,
+    ratio: u32 = graphs.RATIO_SERVED,
+    policy: SelectPackedPolicy,
+};
+
+pub const SelectAutoResult = struct {
+    used_split: bool,
+    dispatch: prep.DispatchResult,
+};
+
+/// Single-owner QSA block selection entrypoint for decode, tree verify, and prefill.
+/// Consults `shouldUseSplitSelect(seq_len, nb, policy.topK())`:
+///   - When true (`topk == 512`, `1 <= seq_len <= 15`, `nb >= 24,576`): dispatches 16-way split
+///     select (`encodeSelectSplit`, failing closed if `local_ids == null` or dtype mismatches).
+///   - Otherwise (including `64K, M=12` and all `seq_len >= 16` prefill chunks): dispatches the
+///     served single-TG `encodeSelectPacked`.
+pub fn encodeSelectAuto(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SelectAutoSpec,
+) prep.DispatchError!SelectAutoResult {
+    const sf = spec.scores.facts();
+    if (sf.ndim != 3 or sf.shape[0] != 1) return error.InvalidShape;
+    if (sf.dtype != spec.policy.dtype()) return error.InvalidDType;
+    const seq_len = try op_contract.checkedPosDimU32(sf.shape[1]);
+    const nb = try op_contract.checkedPosDimU32(sf.shape[2]);
+
+    if (shouldUseSplitSelect(seq_len, nb, spec.policy.topK())) {
+        const local_ids = spec.local_ids orelse return error.InvalidShape;
+        const disp = try encodeSelectSplit(dev, cache, enc, .{
+            .scores = spec.scores,
+            .local_ids = local_ids,
+            .ids = spec.ids,
+            .q_offset = spec.q_offset,
+            .ratio = spec.ratio,
+        });
+        return .{ .used_split = true, .dispatch = disp };
+    }
+
+    const disp = try encodeSelectPacked(dev, cache, enc, .{
+        .scores = spec.scores,
+        .ids = spec.ids,
+        .q_offset = spec.q_offset,
+        .ratio = spec.ratio,
+        .policy = spec.policy,
+    });
+    return .{ .used_split = false, .dispatch = disp };
+}
+
 test "qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K/window refusals" {
     const r_sc = graphs.graph_qsa_score_i8_nax_nsg4_f16.single;
     try std.testing.expectEqual(@as(u32, 0), comptime prep.bufSlot(r_sc, "q_q"));
@@ -514,4 +978,111 @@ test "qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K/wi
         .ids = prep.makeFakeFacts(&.{ 1, 4, 512 }, .int32, 2),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_small_nb, .{ .policy = .f16_t512_k512_d8, .q_offset = 0, .ratio = 4 }));
+}
+
+test "qsa/score_select: 16-way split ABI slots, switch-point boundaries, and fail-closed contract refusals" {
+    const r_loc_f32 = graphs.graph_qsa_select_split_local_f32_g16_t512_k512_d8.single;
+    const r_loc_f16 = graphs.graph_qsa_select_split_local_f16_g16_t512_k512_d8.single;
+    try std.testing.expectEqual(@as(u32, 0), comptime prep.bufSlot(r_loc_f32, "scores"));
+    try std.testing.expectEqual(@as(u32, 1), comptime prep.bufSlot(r_loc_f32, "local_ids"));
+    try std.testing.expectEqual(@as(u32, 2), comptime prep.paramsSlot(r_loc_f32));
+    try std.testing.expectEqual(@as(u32, 0), comptime prep.bufSlot(r_loc_f16, "scores"));
+    try std.testing.expectEqual(@as(u32, 1), comptime prep.bufSlot(r_loc_f16, "local_ids"));
+    try std.testing.expectEqual(@as(u32, 2), comptime prep.paramsSlot(r_loc_f16));
+
+    const r_mrg_f32 = graphs.graph_qsa_select_split_merge_f32_g16_t1024_k512_d8.single;
+    const r_mrg_f16 = graphs.graph_qsa_select_split_merge_f16_g16_t1024_k512_d8.single;
+    try std.testing.expectEqual(@as(u32, 0), comptime prep.bufSlot(r_mrg_f32, "scores"));
+    try std.testing.expectEqual(@as(u32, 1), comptime prep.bufSlot(r_mrg_f32, "local_ids"));
+    try std.testing.expectEqual(@as(u32, 2), comptime prep.bufSlot(r_mrg_f32, "ids"));
+    try std.testing.expectEqual(@as(u32, 3), comptime prep.paramsSlot(r_mrg_f32));
+    try std.testing.expectEqual(@as(u32, 0), comptime prep.bufSlot(r_mrg_f16, "scores"));
+    try std.testing.expectEqual(@as(u32, 1), comptime prep.bufSlot(r_mrg_f16, "local_ids"));
+    try std.testing.expectEqual(@as(u32, 2), comptime prep.bufSlot(r_mrg_f16, "ids"));
+    try std.testing.expectEqual(@as(u32, 3), comptime prep.paramsSlot(r_mrg_f16));
+
+    // Exact switch-point rule: 64K (nb=16384, incl. M=12) stays on single-TG; >= 96K (24,576) with M=1..15 uses split.
+    try std.testing.expect(!shouldUseSplitSelect(1, 16_384, 512));
+    try std.testing.expect(!shouldUseSplitSelect(12, 16_384, 512));
+    try std.testing.expect(!shouldUseSplitSelect(1, 24_575, 512));
+    try std.testing.expect(shouldUseSplitSelect(1, 24_576, 512));
+    try std.testing.expect(shouldUseSplitSelect(12, 24_576, 512));
+    try std.testing.expect(shouldUseSplitSelect(15, 24_576, 512));
+    try std.testing.expect(shouldUseSplitSelect(1, 258_048, 512));
+    try std.testing.expect(shouldUseSplitSelect(8, 262_144, 512));
+    try std.testing.expect(!shouldUseSplitSelect(0, 24_576, 512));
+    try std.testing.expect(!shouldUseSplitSelect(16, 24_576, 512));
+    try std.testing.expect(!shouldUseSplitSelect(16, 258_048, 512));
+    try std.testing.expect(!shouldUseSplitSelect(1, 24_576, 64));
+    try std.testing.expectEqual(@as(u64, 15 * 16 * 512), splitLocalScratchElems(15));
+
+    // Local contract: valid f32 and f16 at 1M context.
+    const f_loc_f32: op_contract.Facts(SelectSplitLocalArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 8, 258_048 }, .float32, 1),
+        .local_ids = prep.makeFakeFacts(&.{ 1, 8, 8192 }, .int32, 2),
+    });
+    const v_loc = try op_contract.validate(&SELECT_SPLIT_LOCAL_CONTRACT, .metal, &f_loc_f32, .{ .q_offset = 1_032_192, .ratio = 4 });
+    try std.testing.expectEqual(SelectSplitDType.float32, v_loc.dims.score_dt);
+    try std.testing.expectEqual(@as(u32, 258_048), v_loc.dims.nb);
+
+    const f_loc_f16: op_contract.Facts(SelectSplitLocalArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 4, 24_576 }, .float16, 1),
+        .local_ids = prep.makeFakeFacts(&.{ 1, 4, 8192 }, .int32, 2),
+    });
+    const v_loc_f16 = try op_contract.validate(&SELECT_SPLIT_LOCAL_CONTRACT, .metal, &f_loc_f16, .{ .q_offset = 98_304, .ratio = 4 });
+    try std.testing.expectEqual(SelectSplitDType.float16, v_loc_f16.dims.score_dt);
+
+    // Local refusals: wrong ratio, q_offset < 0, wrong local_ids width, bf16 scores, nb < 512, aliasing.
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_SPLIT_LOCAL_CONTRACT, .metal, &f_loc_f32, .{ .q_offset = 0, .ratio = 8 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_SPLIT_LOCAL_CONTRACT, .metal, &f_loc_f32, .{ .q_offset = -1, .ratio = 4 }));
+    const f_loc_bad_w: op_contract.Facts(SelectSplitLocalArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 8, 24_576 }, .float32, 1),
+        .local_ids = prep.makeFakeFacts(&.{ 1, 8, 4096 }, .int32, 2),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_SPLIT_LOCAL_CONTRACT, .metal, &f_loc_bad_w, .{ .q_offset = 0, .ratio = 4 }));
+    const f_loc_bf16: op_contract.Facts(SelectSplitLocalArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 8, 24_576 }, .bfloat16, 1),
+        .local_ids = prep.makeFakeFacts(&.{ 1, 8, 8192 }, .int32, 2),
+    });
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&SELECT_SPLIT_LOCAL_CONTRACT, .metal, &f_loc_bf16, .{ .q_offset = 0, .ratio = 4 }));
+    const f_loc_small_nb: op_contract.Facts(SelectSplitLocalArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 1, 256 }, .float32, 1),
+        .local_ids = prep.makeFakeFacts(&.{ 1, 1, 8192 }, .int32, 2),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_SPLIT_LOCAL_CONTRACT, .metal, &f_loc_small_nb, .{ .q_offset = 0, .ratio = 4 }));
+    const f_loc_alias: op_contract.Facts(SelectSplitLocalArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 1, 24_576 }, .float32, 7),
+        .local_ids = prep.makeFakeFacts(&.{ 1, 1, 8192 }, .int32, 7),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_SPLIT_LOCAL_CONTRACT, .metal, &f_loc_alias, .{ .q_offset = 0, .ratio = 4 }));
+
+    // Merge contract: valid f32/f16 + refusals (wrong ids width, seq_len mismatch, aliasing local_ids==ids or scores==ids).
+    const f_mrg: op_contract.Facts(SelectSplitMergeArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 8, 258_048 }, .float32, 1),
+        .local_ids = prep.makeFakeFacts(&.{ 1, 8, 8192 }, .int32, 2),
+        .ids = prep.makeFakeFacts(&.{ 1, 8, 512 }, .int32, 3),
+    });
+    const v_mrg = try op_contract.validate(&SELECT_SPLIT_MERGE_CONTRACT, .metal, &f_mrg, {});
+    try std.testing.expectEqual(@as(u32, 8), v_mrg.dims.seq_len);
+
+    const f_mrg_bad_k: op_contract.Facts(SelectSplitMergeArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 8, 24_576 }, .float32, 1),
+        .local_ids = prep.makeFakeFacts(&.{ 1, 8, 8192 }, .int32, 2),
+        .ids = prep.makeFakeFacts(&.{ 1, 8, 64 }, .int32, 3),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_SPLIT_MERGE_CONTRACT, .metal, &f_mrg_bad_k, {}));
+
+    const f_mrg_alias_loc: op_contract.Facts(SelectSplitMergeArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 1, 24_576 }, .float32, 1),
+        .local_ids = prep.makeFakeFacts(&.{ 1, 1, 8192 }, .int32, 9),
+        .ids = prep.makeFakeFacts(&.{ 1, 1, 512 }, .int32, 9),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_SPLIT_MERGE_CONTRACT, .metal, &f_mrg_alias_loc, {}));
+
+    const f_mrg_alias_sc: op_contract.Facts(SelectSplitMergeArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 1, 24_576 }, .float16, 11),
+        .local_ids = prep.makeFakeFacts(&.{ 1, 1, 8192 }, .int32, 2),
+        .ids = prep.makeFakeFacts(&.{ 1, 1, 512 }, .int32, 11),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_SPLIT_MERGE_CONTRACT, .metal, &f_mrg_alias_sc, {}));
 }
