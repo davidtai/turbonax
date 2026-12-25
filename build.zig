@@ -887,6 +887,29 @@ pub fn build(b: *std.Build) void {
     run_bf16_lmhead_gpu.has_side_effects = true;
     gpu_bf16_lmhead_gate_step.dependOn(&run_bf16_lmhead_gpu.step);
 
+    const generic_gemv_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_generic_gemv_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    const generic_gemv_parity_test = b.addTest(.{
+        .name = "turbonax-generic-gemv-parity",
+        .root_module = generic_gemv_parity_mod,
+        .filters = v2_filters,
+    });
+    const gpu_generic_gemv_compile_step = b.step("gpu-generic-gemv-compile", "Compile generic_dispatch.encodeGemv (.i8_b256f) M=1..4 GPU parity & mutant test");
+    gpu_generic_gemv_compile_step.dependOn(&generic_gemv_parity_test.step);
+
+    const gpu_generic_gemv_parity_step = b.step("gpu-generic-gemv-parity", "Run generic_dispatch.encodeGemv (.i8_b256f) M=1..4 0-ULP GPU parity & swapped-slot mutant test");
+    const run_generic_gemv_parity = b.addRunArtifact(generic_gemv_parity_test);
+    run_generic_gemv_parity.has_side_effects = true;
+    gpu_generic_gemv_parity_step.dependOn(&run_generic_gemv_parity.step);
+
     // Prefill shared-expert dense stage-1 (L129) + attention gate-mul-quant (L215/L729) + QKV prep-quant (L267) GPU gate
     const prefill_shared_attn_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_prefill_shared_attn_gate.zig"),
