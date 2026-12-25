@@ -64,13 +64,14 @@ The core uses `src/mpp.metal`, which the generator prepends to the generated sou
 
 ## Tests
 
-- `qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K/window refusals` in `groups/qsa/src/score_select.zig:410` (covers the score contract and the select policies).
+- `qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K/window refusals` in `groups/qsa/src/score_select.zig` (covers the score contract, `q_row_off` tiling bounds, and the select policies).
+- `qsa-1m: tiled encodeScoreI8 (q_row_off>0) + encodeSelectPacked 0-ULP parity and nb=262144 (1M)` in `tests/qsa_1m_context_gate.zig`.
 - `runQsaRow` (`.qsa_score_i8` branch) and mutant M5 (`QsaScoreI8NaxCore`, NAX FMA scale) in `tests/qsa_served_gate.zig`, reached through `gpu-parity: served-dispatch PR1 ...` and `gpu-abba: served-dispatch PR1 ...` in `tests/gpu_served_dispatch_gate.zig`.
 - Zero-overhead proof `qsa_score_i8_nax_nsg4_f16` (proof 10, `tools/turbonax_air_check.zig:599`): the AIR of the generated kernel must equal that of a direct kernel calling `QsaScoreI8NaxCore` with `QsaScoreI8Loader` and `QsaScoreHalfStore`, and a `+ 1.0f` mutant on the half store must differ. It runs as part of `zig build v2-test` and `zig build test` (`run_air_check` in `build.zig`).
 
 ## Limits
 
-- The dispatch narrows to the served domain: `q_row_off == 0`, `nsh_override == 0`, `causal_off >= 0`, `causal_ratio == 4`.
+- The dispatch narrows to the served domain: `q_row_off + rows <= q_tot_rows`, `nsh_override == 0`, `causal_off >= 0`, `causal_ratio == 4`.
 - Shapes: `q_q` must be `[1, 4, q_tot_rows, 128]`; `pool_q` last dim 128; `out` must be `[1, rows, nb]`; `q_s` is `[4 * q_tot_rows]` and `pool_s` `[nb]`. Both `q_q` and `pool_q` base offsets must be 16-byte aligned. `out` must not overlap any input buffer (the contract's alias check refuses it).
 - `rows` and `nb` may be any positive value; the fast path handles partial tiles and odd `nb`.
 - The dispatch checks SIMD width 32 and at least 128 threads; it requires the caller to insert a buffer barrier after earlier writes and before reusing `out`.

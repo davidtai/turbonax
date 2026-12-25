@@ -67,6 +67,49 @@ struct MlxAffineLoaderImpl {
         }
     }
 
+    // Vectorized 16-element Q8 dequantization (`uint4` -> `2 x uint4` BF16).
+    // Exact MLX `affine_dequantize` (`scale * d + bias` in `bfloat`, 0-ULP under `.mlx_safe`).
+    static QS_DEVICE QS_FORCEINLINE void dequant_pack16(
+        const device uint4* w_u4,
+        bfloat scale,
+        bfloat bias,
+        device uint4* out_u4
+    ) {
+        if constexpr (BITS == 8u) {
+            const uint4 w = *w_u4;
+            const uchar4 d0 = as_type<uchar4>(w.x);
+            const uchar4 d1 = as_type<uchar4>(w.y);
+            const uchar4 d2 = as_type<uchar4>(w.z);
+            const uchar4 d3 = as_type<uchar4>(w.w);
+            const vec<bfloat, 4> b0(
+                scale * d0.x + bias,
+                scale * d0.y + bias,
+                scale * d0.z + bias,
+                scale * d0.w + bias
+            );
+            const vec<bfloat, 4> b1(
+                scale * d1.x + bias,
+                scale * d1.y + bias,
+                scale * d1.z + bias,
+                scale * d1.w + bias
+            );
+            const vec<bfloat, 4> b2(
+                scale * d2.x + bias,
+                scale * d2.y + bias,
+                scale * d2.z + bias,
+                scale * d2.w + bias
+            );
+            const vec<bfloat, 4> b3(
+                scale * d3.x + bias,
+                scale * d3.y + bias,
+                scale * d3.z + bias,
+                scale * d3.w + bias
+            );
+            out_u4[0] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+            out_u4[1] = uint4(as_type<uint2>(b2), as_type<uint2>(b3));
+        }
+    }
+
     // Exact MLX 0.33.0 `quantized.h` `load_vector` + `qdot` + `qmv_fast_impl`/`qmv_loop`
     // row traversal (`FAST = true` for K % (pack_factor * 2 * 32) == 0, `FAST = false` otherwise).
     // Rows `[0, NA)` read `(wa, sa, ba)` starting at `row_a`; rows `[NA, NA + NB)` read
@@ -516,6 +559,14 @@ struct MlxAffineG64LoaderImpl {
         device bfloat* out                                                                             \
     ) {                                                                                                \
         ImplT::dequant_embed_pack(w_byte, scale, bias, out);                                           \
+    }                                                                                                  \
+    static QS_DEVICE QS_FORCEINLINE void dequant_pack16(                                               \
+        const device uint4* w_u4,                                                                      \
+        bfloat scale,                                                                                  \
+        bfloat bias,                                                                                   \
+        device uint4* out_u4                                                                           \
+    ) {                                                                                                \
+        ImplT::dequant_pack16(w_u4, scale, bias, out_u4);                                              \
     }                                                                                                  \
     template <bool FAST, int NA, int NB>                                                               \
     static QS_DEVICE QS_FORCEINLINE float4 qmv_rows(                                                   \

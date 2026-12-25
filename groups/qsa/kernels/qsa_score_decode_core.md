@@ -63,12 +63,13 @@ The base and extra paths are two graphs over one core. Swapping in another loade
 ## Tests
 
 - `qsa/verify_score_decode: base and extra domains, boundaries, and PSO guards` in `groups/qsa/src/verify_score_decode.zig`.
+- `qsa-1m: verify_score_decode base & extra at nb_hist=65537 and 262144 (1M)` in `tests/qsa_1m_context_gate.zig`.
 - `verifyScoreDecode` and the mutants `score_decode_relu_sign` and `score_decode_extra_relu_sign` in `tests/gpu_pr14_mtp_verify_gate.zig`, run from `gpu-pr14-mtp-verify-parity: 8 MTP verify kernels 0-ULP + oracles + 8 GPU mutants` and `gpu-pr14-mtp-verify-abba: ...` in the same file.
 - Zero-overhead proof: none found.
 
 ## Limits
 
-- `n_q` must be in 1..12; `nb_hist` in 1..65536. Extra: `n_extra` in 1..8, `n_htail < ratio` (4), `rope_dims` 0 or 64, `ratio == 4`, `abs_blk0 >= 0`, finite `rope_theta > 0`, finite `eps >= 0`.
+- `n_q` must be in 1..12; `nb_hist` in 1..262144 (1,048,576 tokens at `ratio == 4`). Extra: `n_extra` in 1..8, `n_htail < ratio` (4), `rope_dims` 0 or 64, `ratio == 4`, `abs_blk0 >= 0`, finite `rope_theta > 0`, finite `eps >= 0`.
 - `out` must not overlap any input buffer; the contract's alias check refuses any written-argument overlap.
 - Exact head count 4 and head dim 128; each history threadgroup handles 16 blocks.
 - The extra path's gather list and visibility flags must have exactly `n_extra * n_q * 4` and `n_extra * n_q` elements.
