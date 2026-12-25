@@ -717,6 +717,25 @@ pub fn build(b: *std.Build) void {
     const run_hc_affine_q8g64_gate = b.addRunArtifact(hc_affine_q8g64_gate_test);
     run_hc_affine_q8g64_gate.has_side_effects = true;
     gpu_hc_affine_q8g64_gate_step.dependOn(&run_hc_affine_q8g64_gate.step);
+
+    const hc_affine_prefill_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_hc_affine_prefill_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+        },
+    });
+    const hc_affine_prefill_gate_test = addStrictTest(b, .{
+        .name = "turbonax-hc-affine-prefill-gate",
+        .root_module = hc_affine_prefill_gate_mod,
+    });
+    const gpu_hc_affine_prefill_gate_step = b.step("gpu-hc-affine-prefill-gate", "Run affine Q8-G64 prefill HC 0-ULP parity, live shader mutants, and shared-harness A/B/B/A GPU gate");
+    const run_hc_affine_prefill_gate = b.addRunArtifact(hc_affine_prefill_gate_test);
+    run_hc_affine_prefill_gate.has_side_effects = true;
+    gpu_hc_affine_prefill_gate_step.dependOn(&run_hc_affine_prefill_gate.step);
     const w8a8_f64_mod = b.createModule(.{
         .root_source_file = b.path("src/w8a8/w8a8_block_f64.zig"),
         .target = target,

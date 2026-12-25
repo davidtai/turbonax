@@ -1886,6 +1886,82 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_w8a16_hw_dir.metal",
         .file_mut = "air_w8a16_hw_mut.metal",
     },
+    // Proof 42: HC Affine Q8-G64 Prefill Norm + Inject (`HcAffineQ8G64PrefillNormCore`).
+    .{
+        .name = "hc_affine_q8g64_prefill_norm_write_inj",
+        .filename = "hc_affine_q8g64_prefill_norm_write_inj_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__hc_affine_q8g64_prefill_norm_write_inj(",
+        .gen_fn = "qs_fus__hc_affine_q8g64_prefill_norm_write_inj",
+        .dir_fn = "qs_direct__hc_affine_q8g64_prefill_norm_write_inj",
+        .direct_tail =
+        \\struct QsDirectHcAffineQ8G64PrefillNormBinding {
+        \\    typedef ::qs_hooks::HcAffinePrefillNormWriteWithInjLoader in_t;
+        \\    typedef ::qs_hooks::HcAffinePrefillNormWriteWithInjStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__hc_affine_q8g64_prefill_norm_write_inj(
+        \\    QS_BUF_IN(qs_bf16, qs__op_h_in, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_norm_w, 1),
+        \\    QS_BUF_IN(qs_u32, qs__op_inject_w, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_inject_s, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_inject_b, 4),
+        \\    QS_BUF_IN(qs_bf16, qs__op_sigtab, 5),
+        \\    QS_BUF_IN(qs_bf16, qs__op_prev_out, 6),
+        \\    QS_BUF_IN(qs_bf16, qs__op_prev_inj, 7),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_xn, 8),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_h_next, 9),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_inj, 10),
+        \\    QS_PARAM(::qs_gen__hc_affine_q8g64_prefill_norm_write_inj__metal::Params, qs__params, 11)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__hc_affine_q8g64_prefill_norm_write_inj__metal::Bindings qs__b = { qs__op_h_in, qs__op_norm_w, qs__op_inject_w, qs__op_inject_s, qs__op_inject_b, qs__op_sigtab, qs__op_prev_out, qs__op_prev_inj, qs__op_xn, qs__op_h_next, qs__op_inj };
+        \\    QS_SHARED(float, qs__tg_partial, 32u) __attribute__((aligned(16)));
+        \\    QS_SHARED(float, qs__tg_ipart, 64u) __attribute__((aligned(16)));
+        \\    ::qs_cores::HcAffineQ8G64PrefillNormCore::template run<QsDirectHcAffineQ8G64PrefillNormBinding>(qs__b, qs__params, qs__tg_partial, qs__tg_ipart QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "const bfloat two = bfloat(2.0f);",
+        .mut_replacement = "const bfloat two = bfloat(3.0f);",
+        .file_gen = "air_hc_affine_q8g64_pf_norm_gen.metal",
+        .file_dir = "air_hc_affine_q8g64_pf_norm_dir.metal",
+        .file_mut = "air_hc_affine_q8g64_pf_norm_mut.metal",
+    },
+    // Proof 41: HC Affine Q8-G64 Prefill Up+Mix NAX (`HcAffineQ8G64PrefillUpMixCore`).
+    .{
+        .name = "hc_affine_q8g64_prefill_upmix",
+        .filename = "hc_affine_q8g64_prefill_upmix_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__hc_affine_q8g64_prefill_upmix(",
+        .gen_fn = "qs_fus__hc_affine_q8g64_prefill_upmix",
+        .dir_fn = "qs_direct__hc_affine_q8g64_prefill_upmix",
+        .direct_tail =
+        \\struct QsDirectHcAffineQ8G64PrefillUpMixBinding {
+        \\    typedef ::qs_hooks::HcAffineQ8PrefillUpMixLoader in_t;
+        \\    typedef ::qs_hooks::HcAffineQ8PrefillUpMixStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__hc_affine_q8g64_prefill_upmix(
+        \\    QS_BUF_IN(qs_bf16, qs__op_act, 0),
+        \\    QS_BUF_IN(qs_u32, qs__op_up_w, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_up_s, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_up_b, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_xn, 4),
+        \\    QS_BUF_IN(qs_bf16, qs__op_sigtab, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_mixed, 6),
+        \\    QS_PARAM(::qs_gen__hc_affine_q8g64_prefill_upmix__metal::Params, qs__params, 7)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__hc_affine_q8g64_prefill_upmix__metal::Bindings qs__b = { qs__op_act, qs__op_up_w, qs__op_up_s, qs__op_up_b, qs__op_xn, qs__op_sigtab, qs__op_mixed };
+        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 4608u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_native_bf16, qs__tg_half01, 1024u) __attribute__((aligned(16)));
+        \\    ::qs_cores::HcAffineQ8G64PrefillUpMixCore::template run<QsDirectHcAffineQ8G64PrefillUpMixBinding>(qs__b, qs__params, qs__tg_ws, qs__tg_half01 QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = " * 0.25f",
+        .mut_replacement = " * 0.50f",
+        .file_gen = "air_hc_affine_q8g64_pf_upmix_gen.metal",
+        .file_dir = "air_hc_affine_q8g64_pf_upmix_dir.metal",
+        .file_mut = "air_hc_affine_q8g64_pf_upmix_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {
