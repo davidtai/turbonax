@@ -277,6 +277,13 @@ struct qs_mrs_unwrap_in<::QsChain<Pro, Mid, Epi>> {
     typedef Epi gate_t;
 };
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+static QS_DEVICE QS_FORCEINLINE uint qs_router_bf16_prob_key(float prob, uint idx) {
+    const ushort bits = as_type<ushort>(static_cast<bfloat>(prob));
+    return ((uint(bits) + 1u) << 8u) | idx;
+}
+#endif
+
 struct MoeRouterSoftmaxCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
@@ -348,58 +355,65 @@ struct MoeRouterSoftmaxCore {
             const float lane_max = (lane == 0u) ? mg0 : ((lane == 1u) ? mg1 : -INFINITY);
             const float smax = metal::simd_max(lane_max);
 
+            const float4 e0 = float4(
+                metal::fast::exp(v0.x - smax),
+                metal::fast::exp(v0.y - smax),
+                metal::fast::exp(v0.z - smax),
+                metal::fast::exp(v0.w - smax));
             float acc0 = 0.0f;
-            acc0 += metal::fast::exp(v0.x - smax);
-            acc0 += metal::fast::exp(v0.y - smax);
-            acc0 += metal::fast::exp(v0.z - smax);
-            acc0 += metal::fast::exp(v0.w - smax);
+            acc0 += e0.x;
+            acc0 += e0.y;
+            acc0 += e0.z;
+            acc0 += e0.w;
             const float pg0 = metal::simd_sum(acc0);
 
+            const float4 e1 = float4(
+                metal::fast::exp(v1.x - smax),
+                metal::fast::exp(v1.y - smax),
+                metal::fast::exp(v1.z - smax),
+                metal::fast::exp(v1.w - smax));
             float acc1 = 0.0f;
-            acc1 += metal::fast::exp(v1.x - smax);
-            acc1 += metal::fast::exp(v1.y - smax);
-            acc1 += metal::fast::exp(v1.z - smax);
-            acc1 += metal::fast::exp(v1.w - smax);
+            acc1 += e1.x;
+            acc1 += e1.y;
+            acc1 += e1.z;
+            acc1 += e1.w;
             const float pg1 = metal::simd_sum(acc1);
 
             const float lane_sum = (lane == 0u) ? pg0 : ((lane == 1u) ? pg1 : 0.0f);
             const float snorm = 1.0f / metal::simd_sum(lane_sum);
+            const bool fin_norm = metal::isfinite(snorm);
 
-            // Exact K=8 register max-then-mask, equal logits to the highest index (0 allocas, 0 switches,
-            // 0 sel[] smem traffic, 0 simdgroup_barrier). Each lane scans its 8 experts in strictly
-            // ascending expert-id order (base0+0..3, base1+0..3) with `>=`.
+            // Exact K=8 top-K on BF16-rounded probabilities with highest-index tie-break matching
+            // stock MLX 0.33.0 (`quicksilver-ai/qwen4#31`): packed key `((bf16_bits + 1) << 8) | idx`
+            // performs 1 `simd_max(uint)` per round (0 allocas, 0 second exp, 0 SMEM reload).
             const uint base0 = lane * 4u;
             const uint base1 = 128u + base0;
-            uint myidx = 0u;
+            uint4 k0 = uint4(
+                qs_router_bf16_prob_key(e0.x * snorm, base0 + 0u),
+                qs_router_bf16_prob_key(e0.y * snorm, base0 + 1u),
+                qs_router_bf16_prob_key(e0.z * snorm, base0 + 2u),
+                qs_router_bf16_prob_key(e0.w * snorm, base0 + 3u));
+            uint4 k1 = uint4(
+                qs_router_bf16_prob_key(e1.x * snorm, base1 + 0u),
+                qs_router_bf16_prob_key(e1.y * snorm, base1 + 1u),
+                qs_router_bf16_prob_key(e1.z * snorm, base1 + 2u),
+                qs_router_bf16_prob_key(e1.w * snorm, base1 + 3u));
+
+            uint mykey = 0u;
             for (uint r = 0u; r < NK; ++r) {
-                float best = -INFINITY;
-                uint bidx = 0xFFFFFFFFu;
-                if (v0.x >= best) { best = v0.x; bidx = base0 + 0u; }
-                if (v0.y >= best) { best = v0.y; bidx = base0 + 1u; }
-                if (v0.z >= best) { best = v0.z; bidx = base0 + 2u; }
-                if (v0.w >= best) { best = v0.w; bidx = base0 + 3u; }
-                if (v1.x >= best) { best = v1.x; bidx = base1 + 0u; }
-                if (v1.y >= best) { best = v1.y; bidx = base1 + 1u; }
-                if (v1.z >= best) { best = v1.z; bidx = base1 + 2u; }
-                if (v1.w >= best) { best = v1.w; bidx = base1 + 3u; }
-                const float gmax = metal::simd_max(best);
-                const uint cand = (best == gmax) ? bidx : 0u;
-                const uint gidx = metal::min(metal::simd_max(cand), NE - 1u);
-                v0.x = (gidx == base0 + 0u) ? -INFINITY : v0.x;
-                v0.y = (gidx == base0 + 1u) ? -INFINITY : v0.y;
-                v0.z = (gidx == base0 + 2u) ? -INFINITY : v0.z;
-                v0.w = (gidx == base0 + 3u) ? -INFINITY : v0.w;
-                v1.x = (gidx == base1 + 0u) ? -INFINITY : v1.x;
-                v1.y = (gidx == base1 + 1u) ? -INFINITY : v1.y;
-                v1.z = (gidx == base1 + 2u) ? -INFINITY : v1.z;
-                v1.w = (gidx == base1 + 3u) ? -INFINITY : v1.w;
-                if (lane == r) myidx = gidx;
+                const uint4 m = metal::max(k0, k1);
+                const uint best = metal::simd_max(metal::max(metal::max(m.x, m.y), metal::max(m.z, m.w)));
+                k0 = metal::select(k0, uint4(0u), k0 == best);
+                k1 = metal::select(k1, uint4(0u), k1 == best);
+                if (lane == r) mykey = best;
             }
 
+            const uint myidx = fin_norm ? (mykey & 255u) : (NE - 1u);
             float w = 0.0f;
             if (lane < NK) {
-                // rk[myidx] is already float(logits[rbase + myidx]) in SRAM (0 extra device loads).
-                w = float(static_cast<bfloat>(metal::fast::exp(rk[myidx] - smax) * snorm));
+                w = fin_norm
+                    ? float(as_type<bfloat>(ushort((mykey >> 8u) - 1u)))
+                    : float(static_cast<bfloat>(metal::fast::exp(rk[myidx] - smax) * snorm));
             }
             // Ascending bf16-rounded sum matching MLX row_reduce_small + divide by bf16(tot).
             float tot = 0.0f;

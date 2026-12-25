@@ -256,10 +256,12 @@ pub fn runRouterSortHostContractTests() !void {
 // 1. L29 (`mlxserve_moe_router_softmax`) & L12 (`mlxserve_moe_router_softmax_gate`)
 // ============================================================================
 
-/// The kit's router gives equal logits to the lowest index. TurboNAX and stock MLX give them to the
-/// highest, so the 0-ULP reference is the verified kit source with only that rule changed.
+/// The kit's router ranks logits with lowest-index tie-break. TurboNAX and stock MLX 0.33.0 rank
+/// BF16-rounded probabilities with highest-index tie-break (`qwen4#31`), so the 0-ULP reference
+/// is the verified kit source with only that ranking rule changed.
 fn tiesToHighestIndex(allocator: std.mem.Allocator, src: []const u8) ![:0]u8 {
     const edits = [_][2][]const u8{
+        .{ "mine[i] = (e < NE) ? rk[e] : -INFINITY;", "mine[i] = (e < NE) ? float(bfloat(fast::exp(rk[e] - smax) * snorm)) : -INFINITY;" },
         .{ "if (mine[i] > best)", "if (mine[i] >= best)" },
         .{ "(best == gmax) ? lane + 32 * bslot : 0xFFFFFFFFu", "(best == gmax) ? lane + 32 * bslot : 0u" },
         .{ "metal::min(simd_min(cand), uint(NE - 1))", "metal::min(simd_max(cand), uint(NE - 1))" },
@@ -277,9 +279,9 @@ fn tiesToHighestIndex(allocator: std.mem.Allocator, src: []const u8) ![:0]u8 {
 
 /// Experts of stock MLX 0.33.0 on synthetic rows, most of them with equal probabilities at the 8th place.
 /// A row is 256 BF16 logits, then stock's 8 experts and 8 scores.
-/// Stock ranks BF16 probabilities and this router BF16 logits. On `ROUNDED` of the synthetic rows the rounding
-/// of the probabilities makes unequal logits equal, so stock's experts differ from any ranking of the logits.
-/// Those rows are only counted. Rows captured from the oQ4e pack had none (0 of 28,440).
+/// Both stock MLX and TurboNAX rank BF16-rounded probabilities with highest-index tie-break (`qwen4#31`),
+/// so ALL 500 rows (including the `ROUNDED = 29` rows where unequal BF16 logits round to the same BF16
+/// probability) must match stock MLX, plus an explicit neighbouring BF16 logit row in (0.5, 1.0).
 fn verifyStockTies(ctx: *qs.Context) !void {
     const data = @embedFile("data/router_ties_mlx_0_33_0.bin");
     const row_bytes = (256 + 8 + 8) * 2;
@@ -306,7 +308,7 @@ fn verifyStockTies(ctx: *qs.Context) !void {
         for (0..m) |r| {
             var stock: [256]bool = @splat(false);
             for (0..8) |j| stock[std.mem.readInt(u16, data[(at + r) * row_bytes + 512 + 2 * j ..][0..2], .little)] = true;
-            // Equal logits to the highest index, on the CPU.
+            // Count rows where raw-logit ranking differs from stock MLX's BF16-prob ranking.
             var ranked: [256]bool = @splat(false);
             const row = logits.hostSlice(u16).?[r * 256 ..][0..256];
             for (0..8) |_| {
@@ -316,19 +318,38 @@ fn verifyStockTies(ctx: *qs.Context) !void {
                 }
                 ranked[best] = true;
             }
-            if (!std.mem.eql(bool, &stock, &ranked)) {
-                rounded += 1;
-                continue;
-            }
+            if (!std.mem.eql(bool, &stock, &ranked)) rounded += 1;
             var got: [256]bool = @splat(false);
             for (inds.hostSlice(u32).?[r * 8 ..][0..8]) |e| got[e] = true;
             if (!std.mem.eql(bool, &stock, &got)) wrong += 1;
         }
         at += m;
     }
-    std.debug.print("[RS-STOCK-TIES] rows with other experts than stock MLX: {d} of {d}; rows that need stock's rounding: {d}\n", .{ wrong, rows - rounded, rounded });
+    std.debug.print("[RS-STOCK-TIES] rows with other experts than stock MLX: {d} of {d} (incl. {d} BF16-rounded rows)\n", .{ wrong, rows, rounded });
     try std.testing.expectEqual(@as(usize, ROUNDED), rounded);
     try std.testing.expectEqual(@as(usize, 0), wrong);
+
+    // Explicit `#31` acceptance row: neighbouring BF16 logits in (0.5, 1.0) at the 8th place:
+    // expert 10 has 0x3F02 (0.5078125) and expert 200 has 0x3F01 (0.50390625); both round to
+    // identical BF16 softmax probability 0x3B8D (~0.004303), so highest index (200) must win.
+    try arena.reset();
+    const nb_logits = try arena.allocTensor(&.{ 1, 256 }, .bfloat16);
+    const nb_inds = try arena.allocTensor(&.{ 1, 8 }, .uint32);
+    const nb_scores = try arena.allocTensor(&.{ 1, 8 }, .bfloat16);
+    const nb_row = nb_logits.hostSlice(u16).?;
+    @memset(nb_row, 0xC120); // -10.0f
+    for (0..7) |e| nb_row[e] = 0x4080; // 4.0f
+    nb_row[10] = 0x3F02; // 0.5078125f (larger logit, lower expert index)
+    nb_row[200] = 0x3F01; // 0.50390625f (neighbouring BF16 logit, higher expert index -> wins tie!)
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try nax_int8.encodeMoeRouterSoftmax(ctx.dev, &ctx.pipelines, &enc, .{ .logits = nb_logits, .inds = nb_inds, .scores = nb_scores });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const nb_got = nb_inds.hostSlice(u32).?[0..8];
+    try std.testing.expectEqual(@as(u32, 200), nb_got[7]);
 }
 
 fn compileV1RouterSoftmax(
@@ -414,18 +435,26 @@ fn verifyRouterCpuOracle(
         for (0..ne) |e| sum_exp += @exp(vals[e] - smax);
         const inv_sum = 1.0 / sum_exp;
 
-        // Exact top-K; equal logits go to the highest index, as in stock MLX.
+        // Exact top-K on BF16-rounded probabilities; equal probabilities go to the highest index, as in stock MLX.
+        var probs_bf: [256]f32 = undefined;
+        for (0..ne) |e| {
+            // Metal `fast::exp` flushes subnormal f32 (< 2^-126) to 0.0f on Apple GPUs.
+            const p_f32: f32 = @floatCast(@exp(vals[e] - smax) * inv_sum);
+            var bits = harness.f32ToBf16Bits(p_f32);
+            if ((bits & 0x7F80) == 0) bits = 0;
+            probs_bf[e] = bf16BitsToF32(bits);
+        }
         var used: [256]bool = @splat(false);
         var want_inds: [8]u32 = undefined;
         var want_raw_w: [8]f64 = undefined;
         var w_tot: f64 = 0.0;
         for (0..nk) |k| {
-            var best_v: f64 = -std.math.inf(f64);
+            var best_v: f32 = -std.math.inf(f32);
             var best_i: usize = ne - 1;
             for (0..ne) |e| {
                 if (used[e]) continue;
-                if (vals[e] >= best_v) {
-                    best_v = vals[e];
+                if (probs_bf[e] >= best_v) {
+                    best_v = probs_bf[e];
                     best_i = e;
                 }
             }
@@ -662,8 +691,8 @@ fn verifyRouterSoftmaxRow(
                     .patch = .{
                         .name = "router_tie_break",
                         .site_class = .tie_break,
-                        .needle = "const uint gidx = metal::min(metal::simd_max(cand), NE - 1u);",
-                        .replacement = "const uint gidx = metal::min(metal::simd_min((best == gmax) ? bidx : 0xFFFFFFFFu), NE - 1u);",
+                        .needle = "const uint best = metal::simd_max(metal::max(metal::max(m.x, m.y), metal::max(m.z, m.w)));",
+                        .replacement = "const uint best_hi = metal::simd_max(metal::max(metal::max(m.x, m.y), metal::max(m.z, m.w))) & ~255u; const uint4 m_lo = metal::min(metal::select(uint4(0xFFFFFFFFu), k0, (k0 & ~255u) == best_hi), metal::select(uint4(0xFFFFFFFFu), k1, (k1 & ~255u) == best_hi)); const uint best = metal::simd_min(metal::min(metal::min(m_lo.x, m_lo.y), metal::min(m_lo.z, m_lo.w)));",
                     },
                     .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
                     .unchanged_outputs = &.{2},
@@ -857,9 +886,10 @@ fn verifyRouterSoftmaxRow(
         for (0..sp.nk) |k| {
             try std.testing.expectEqual(@as(u32, @intCast(255 - k)), inds2.view.hostSlice(u32).?[k]);
         }
-        // Row 1 (-inf with 6 finite) must select {254, 200, 150, 100, 40, 5, 255, 255}.
+        // Row 1 (-inf with 6 finite): BF16 softmax gives 0.0 for all -inf experts, so highest-index
+        // tie-break selects distinct experts {254, 200, 150, 100, 40, 5, 255, 253} (matching stock MLX).
         if (sm >= 2) {
-            const want_r1 = [8]u32{ 254, 200, 150, 100, 40, 5, 255, 255 };
+            const want_r1 = [8]u32{ 254, 200, 150, 100, 40, 5, 255, 253 };
             for (0..sp.nk) |k| {
                 try std.testing.expectEqual(want_r1[k], inds2.view.hostSlice(u32).?[sp.nk + k]);
             }

@@ -791,22 +791,31 @@ fn runPrefillRouterF64OracleCheck(
 
         var denom: f64 = 0.0;
         for (logits) |v| denom += @exp(v - max_l);
+        var probs_bf: [e_cnt]u16 = undefined;
+        for (0..e_cnt) |e| {
+            // Metal `fast::exp` flushes subnormal f32 (< 2^-126) to 0.0f on Apple GPUs.
+            var bits = harness.f32ToBf16Bits(@floatCast(@exp(logits[e] - max_l) / denom));
+            if ((bits & 0x7F80) == 0) bits = 0;
+            probs_bf[e] = bits;
+        }
         var used: [e_cnt]bool = @splat(false);
         var top_idx: [nk]u32 = undefined;
         var top_w: [nk]f64 = undefined;
         var tot_w: f64 = 0.0;
         for (0..nk) |k_i| {
-            var best_v: f64 = -std.math.inf(f64);
+            var best_bits: u16 = 0;
             var best_e: usize = 0;
+            var found = false;
             for (0..e_cnt) |e| {
-                if (!used[e] and logits[e] >= best_v) {
-                    best_v = logits[e];
+                if (!used[e] and (!found or probs_bf[e] >= best_bits)) {
+                    best_bits = probs_bf[e];
                     best_e = e;
+                    found = true;
                 }
             }
             used[best_e] = true;
             top_idx[k_i] = @intCast(best_e);
-            top_w[k_i] = @exp(best_v - max_l) / denom;
+            top_w[k_i] = @exp(logits[best_e] - max_l) / denom;
             tot_w += top_w[k_i];
         }
         const inv_tot = if (tot_w > 0.0) 1.0 / tot_w else 0.0;
@@ -1421,12 +1430,12 @@ fn compareSplitNSoftmaxShape(
     };
     try verifyAllOutputsExact(&outs, "splitn_softmax");
 
-    // Verify adversarial rows on M >= 4: row 0 = -50 tie (255..248), row 1 = -inf clamp tail (E-1),
+    // Verify adversarial rows on M >= 4: row 0 = -50 tie (255..248), row 1 = -inf tail (prob=0 -> 255, 253),
     // row 2 = all-NaN clamp (E-1), row 3 = 4-way tie ({255, 49, 17, 0}).
     const got_i = inds2.view.hostSlice(u32).?;
     for (0..8) |k_i| try std.testing.expectEqual(@as(u32, @intCast(255 - k_i)), got_i[k_i]);
     try std.testing.expectEqual(@as(u32, 255), got_i[8 + 6]);
-    try std.testing.expectEqual(@as(u32, 255), got_i[8 + 7]);
+    try std.testing.expectEqual(@as(u32, 253), got_i[8 + 7]);
     for (0..8) |k_i| try std.testing.expectEqual(@as(u32, 255), got_i[16 + k_i]);
     try std.testing.expectEqual(@as(u32, 255), got_i[24 + 0]);
     try std.testing.expectEqual(@as(u32, 49), got_i[24 + 1]);
@@ -2172,8 +2181,8 @@ fn runAllCoreMathGpuMutants(
                     .patch = .{
                         .name = "L132_topk_tie_break",
                         .site_class = .tie_break,
-                        .needle = "        if (m7 >= best) { best = m7; bslot = 7u; }",
-                        .replacement = "        if (m7 > best) { best = m7; bslot = 7u; }",
+                        .needle = "        const uint best = metal::simd_max(metal::max(b01, b23));",
+                        .replacement = "        const uint best_hi = metal::simd_max(metal::max(b01, b23)) & ~255u; const uint l01 = metal::min(metal::min((k0 & ~255u) == best_hi ? k0 : 0xFFFFFFFFu, (k1 & ~255u) == best_hi ? k1 : 0xFFFFFFFFu), metal::min((k2 & ~255u) == best_hi ? k2 : 0xFFFFFFFFu, (k3 & ~255u) == best_hi ? k3 : 0xFFFFFFFFu)); const uint l23 = metal::min(metal::min((k4 & ~255u) == best_hi ? k4 : 0xFFFFFFFFu, (k5 & ~255u) == best_hi ? k5 : 0xFFFFFFFFu), metal::min((k6 & ~255u) == best_hi ? k6 : 0xFFFFFFFFu, (k7 & ~255u) == best_hi ? k7 : 0xFFFFFFFFu)); const uint best = metal::simd_min(metal::min(l01, l23));",
                     },
                     .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 4 }},
                     .unchanged_outputs = &.{2},
@@ -2406,8 +2415,8 @@ fn runAllCoreMathGpuMutants(
                 .patch = .{
                     .name = "L301_topk_tie_break",
                     .site_class = .tie_break,
-                    .needle = "        if (m7 >= best) { best = m7; bslot = 7u; }",
-                    .replacement = "        if (m7 > best) { best = m7; bslot = 7u; }",
+                    .needle = "        const uint best = metal::simd_max(metal::max(b01, b23));",
+                    .replacement = "        const uint best_hi = metal::simd_max(metal::max(b01, b23)) & ~255u; const uint l01 = metal::min(metal::min((k0 & ~255u) == best_hi ? k0 : 0xFFFFFFFFu, (k1 & ~255u) == best_hi ? k1 : 0xFFFFFFFFu), metal::min((k2 & ~255u) == best_hi ? k2 : 0xFFFFFFFFu, (k3 & ~255u) == best_hi ? k3 : 0xFFFFFFFFu)); const uint l23 = metal::min(metal::min((k4 & ~255u) == best_hi ? k4 : 0xFFFFFFFFu, (k5 & ~255u) == best_hi ? k5 : 0xFFFFFFFFu), metal::min((k6 & ~255u) == best_hi ? k6 : 0xFFFFFFFFu, (k7 & ~255u) == best_hi ? k7 : 0xFFFFFFFFu)); const uint best = metal::simd_min(metal::min(l01, l23));",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 4 }},
                 .unchanged_outputs = &.{2},
@@ -2428,8 +2437,8 @@ fn runAllCoreMathGpuMutants(
                 .patch = .{
                     .name = "L752_topk_tie_break",
                     .site_class = .tie_break,
-                    .needle = "        if (m7 >= best) { best = m7; bslot = 7u; }",
-                    .replacement = "        if (m7 > best) { best = m7; bslot = 7u; }",
+                    .needle = "        const uint best = metal::simd_max(metal::max(b01, b23));",
+                    .replacement = "        const uint best_hi = metal::simd_max(metal::max(b01, b23)) & ~255u; const uint l01 = metal::min(metal::min((k0 & ~255u) == best_hi ? k0 : 0xFFFFFFFFu, (k1 & ~255u) == best_hi ? k1 : 0xFFFFFFFFu), metal::min((k2 & ~255u) == best_hi ? k2 : 0xFFFFFFFFu, (k3 & ~255u) == best_hi ? k3 : 0xFFFFFFFFu)); const uint l23 = metal::min(metal::min((k4 & ~255u) == best_hi ? k4 : 0xFFFFFFFFu, (k5 & ~255u) == best_hi ? k5 : 0xFFFFFFFFu), metal::min((k6 & ~255u) == best_hi ? k6 : 0xFFFFFFFFu, (k7 & ~255u) == best_hi ? k7 : 0xFFFFFFFFu)); const uint best = metal::simd_min(metal::min(l01, l23));",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 4 }},
                 .unchanged_outputs = &.{2},
