@@ -277,12 +277,22 @@ fn qsaScoreDims(
         return error.InvalidShape;
     }
 
+    const score_elems = try op_contract.checkedMulU64(s_len, nb);
+    // `SparseBlockScoreCore` indexes `scores` via 32-bit `Coord.col_idx` (`(qs_u32)(s * nb + blk)`)
+    // and computes causal positions in `uint`; fail closed before any 32-bit wraparound.
+    if (score_elems > std.math.maxInt(u32)) return error.InvalidShape;
+    if (opts.is_causal) {
+        const max_q: u64 = @as(u64, opts.q_offset) + @as(u64, s_len - 1);
+        const max_k: u64 = @as(u64, nb) * @as(u64, opts.blk_size);
+        if (max_q > std.math.maxInt(u32) or max_k > std.math.maxInt(u32)) return error.InvalidShape;
+    }
+
     return .{
         .dims = .{ .h_idx = h_idx, .s_len = s_len, .nb = nb },
         .elems = .init(.{
             .q_idx = try op_contract.checkedMulU64(try op_contract.checkedMulU64(h_idx, s_len), QSA_IDX_DIM),
             .k_pool = try op_contract.checkedMulU64(nb, QSA_IDX_DIM),
-            .scores = try op_contract.checkedMulU64(s_len, nb),
+            .scores = score_elems,
         }),
     };
 }
@@ -883,4 +893,44 @@ test "attn bf16: occupancy gate and zero-default contracts" {
             .{ .required_tg_threads = 256, .required_simdgroups = 8, .max_static_tg_sram_bytes = MAX_STATIC_TG_SRAM_STD_BYTES },
         ),
     );
+}
+
+test "attn bf16: qsa_score_bf16 contract refuses 32-bit score-grid and causal overflow" {
+    const prep = @import("prep.zig");
+
+    // 1M tiled BF16 fallback (2048 x 262144 = 536,870,912 <= maxInt(u32)) accepted.
+    const f_tiled_1m: op_contract.Facts(QsaScoreArg) = .init(.{
+        .q_idx = prep.makeFakeFacts(&.{ 4, 2048, QSA_IDX_DIM }, .bfloat16, 1),
+        .k_pool = prep.makeFakeFacts(&.{ 262_144, QSA_IDX_DIM }, .bfloat16, 2),
+        .scores = prep.makeFakeFacts(&.{ 2048, 262_144 }, .float32, 3),
+    });
+    const v_ok = try op_contract.validate(&QSA_SCORE_BF16_CONTRACT, .metal, &f_tiled_1m, .{ .blk_size = 4, .q_offset = 1_046_528, .is_causal = true });
+    try std.testing.expectEqual(@as(u32, 2048), v_ok.dims.s_len);
+    try std.testing.expectEqual(@as(u32, 262_144), v_ok.dims.nb);
+
+    // Exact u32 boundary: 16384 * 262143 <= maxInt(u32) accepted; 16384 * 262144 == 2^32 refused.
+    const f_edge_ok: op_contract.Facts(QsaScoreArg) = .init(.{
+        .q_idx = prep.makeFakeFacts(&.{ 4, 16_384, QSA_IDX_DIM }, .bfloat16, 1),
+        .k_pool = prep.makeFakeFacts(&.{ 262_143, QSA_IDX_DIM }, .bfloat16, 2),
+        .scores = prep.makeFakeFacts(&.{ 16_384, 262_143 }, .float32, 3),
+    });
+    _ = try op_contract.validate(&QSA_SCORE_BF16_CONTRACT, .metal, &f_edge_ok, .{ .blk_size = 4, .q_offset = 0, .is_causal = false });
+
+    const f_edge_over: op_contract.Facts(QsaScoreArg) = .init(.{
+        .q_idx = prep.makeFakeFacts(&.{ 4, 16_384, QSA_IDX_DIM }, .bfloat16, 1),
+        .k_pool = prep.makeFakeFacts(&.{ 262_144, QSA_IDX_DIM }, .bfloat16, 2),
+        .scores = prep.makeFakeFacts(&.{ 16_384, 262_144 }, .float32, 3),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_SCORE_BF16_CONTRACT, .metal, &f_edge_over, .{ .blk_size = 4, .q_offset = 0, .is_causal = false }));
+
+    // Untiled 1M (18432 x 262144 = 4.83e9 > maxInt(u32)) refused fail-closed.
+    const f_untiled_1m: op_contract.Facts(QsaScoreArg) = .init(.{
+        .q_idx = prep.makeFakeFacts(&.{ 4, 18_432, QSA_IDX_DIM }, .bfloat16, 1),
+        .k_pool = prep.makeFakeFacts(&.{ 262_144, QSA_IDX_DIM }, .bfloat16, 2),
+        .scores = prep.makeFakeFacts(&.{ 18_432, 262_144 }, .float32, 3),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_SCORE_BF16_CONTRACT, .metal, &f_untiled_1m, .{ .blk_size = 4, .q_offset = 1_030_144, .is_causal = true }));
+
+    // Causal u32 overflow refused fail-closed.
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_SCORE_BF16_CONTRACT, .metal, &f_tiled_1m, .{ .blk_size = 4, .q_offset = std.math.maxInt(u32), .is_causal = true }));
 }

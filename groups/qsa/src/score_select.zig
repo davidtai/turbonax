@@ -63,7 +63,9 @@ fn validateScoreI8Dims(
 ) op_contract.Error!op_contract.Need(ScoreI8Arg, ScoreI8Dims) {
     // Narrowed to the served Qwen4 L263 domain verified by `tests/qsa_served_gate.zig`,
     // preserving v1 `qsa.zig:2059,2120` refusal of `ratio <= 0` (`causal_ratio == 4`).
-    if (opts.q_row_off != 0 or opts.nsh_override != 0 or opts.causal_off < 0) return error.InvalidShape;
+    // Allows `q_row_off >= 0` (checked against `q_row_off + rows <= q_tot_rows` below) for
+    // bounded-scratch query sub-chunk tiling up to 1M context.
+    if (opts.nsh_override != 0 or opts.causal_off < 0) return error.InvalidShape;
     if (opts.causal_ratio != @as(i32, @intCast(graphs.RATIO_SERVED))) return error.InvalidShape;
     const qqf = facts.get(.q_q) orelse return error.InvalidShape;
     const qsf = facts.get(.q_s) orelse return error.InvalidShape;
@@ -427,6 +429,43 @@ test "qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K/wi
     const v_sc = try op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_off = 0, .causal_ratio = 4 });
     try std.testing.expectEqual(@as(u32, 4431), v_sc.dims.nb);
     try std.testing.expectEqual(@as(u32, 8), v_sc.dims.nsh);
+
+    // Query sub-chunk tiling (`q_row_off > 0`) at 1M context (`nb = 262,144`, `rows = 4,096`):
+    // accepted when `q_row_off + rows <= q_tot_rows`; OOB or u32 wraparound refused fail-closed.
+    const f_sc_1m: op_contract.Facts(ScoreI8Arg) = .init(.{
+        .q_q = prep.makeFakeFacts(&.{ 1, 4, 18432, 128 }, .int8, 1),
+        .q_s = prep.makeFakeFacts(&.{4 * 18432}, .float32, 2),
+        .pool_q = prep.makeFakeFacts(&.{ 1, 262144, 128 }, .int8, 3),
+        .pool_s = prep.makeFakeFacts(&.{262144}, .float32, 4),
+        .out = prep.makeFakeFacts(&.{ 1, 4096, 262144 }, .float16, 5),
+    });
+    const v_sc_1m = try op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc_1m, .{
+        .q_row_off = 4096,
+        .nsh_override = 0,
+        .causal_off = 1_030_144,
+        .causal_ratio = 4,
+    });
+    try std.testing.expectEqual(@as(u32, 262144), v_sc_1m.dims.nb);
+    try std.testing.expectEqual(@as(u32, 4096), v_sc_1m.dims.rows);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc_1m, .{
+        .q_row_off = 16384,
+        .nsh_override = 0,
+        .causal_off = 1_030_144,
+        .causal_ratio = 4,
+    }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc_1m, .{
+        .q_row_off = std.math.maxInt(u32),
+        .nsh_override = 0,
+        .causal_off = 0,
+        .causal_ratio = 4,
+    }));
+
+    const f_sel_1m: op_contract.Facts(SelectPackedArg) = .init(.{
+        .scores = prep.makeFakeFacts(&.{ 1, 4096, 262144 }, .float16, 1),
+        .ids = prep.makeFakeFacts(&.{ 1, 4096, 512 }, .int32, 2),
+    });
+    _ = try op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel_1m, .{ .policy = .f16_t512_k512_d11, .q_offset = 1_030_144, .ratio = 4 });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_sel_1m, .{ .policy = .f16_t512_k512_d8, .q_offset = 1_030_144, .ratio = 4 }));
 
     // Narrowed domain refusals: causal_ratio==0 or <0 (v1 ratio > 0), causal_off < 0, nonzero nsh_override, misaligned pool_q.
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&SCORE_I8_CONTRACT, .metal, &f_sc, .{ .q_row_off = 0, .nsh_override = 0, .causal_off = 0, .causal_ratio = 0 }));
