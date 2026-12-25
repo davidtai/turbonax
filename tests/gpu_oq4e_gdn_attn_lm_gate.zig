@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Stock MLX 0.33.0 0-ULP parity + negative contract + M5 Ultra A/B/B/A speed gate for the
+//! Stock MLX 0.33.0 0-ULP parity + negative contract + standard speed gate for the
 //! oQ4e decode KGDAG kernels (`groups/nax_bf16`, `groups/gdn`, `groups/qsa`):
 //!   - `RowExactAffineQmvCore` (Q8-G64 single & group4, Q6-G64 BF16 & F32-direct)
 //!   - `GdnOq4eDecodeStepCore` (single-dispatch conv+L2+decay/beta+F32-state+norm-gate)
@@ -11,6 +11,7 @@ const nax_bf16 = @import("turbonax_nax_bf16");
 const gdn = @import("turbonax_gdn");
 const qsa = @import("turbonax_qsa");
 const fx = @import("oq4e_gdn_attn_lm_fixture.zig");
+const harness = @import("gpu_gate_harness.zig");
 
 const rq = nax_bf16.row_exact_qmv;
 
@@ -767,10 +768,14 @@ fn sliceKvActive(kv: qs.Tensor, total_kv: i32) qs.Tensor {
     return v;
 }
 
-test "gpu-oq4e-gdn-attn-lm-gate: M5 Ultra A/B/B/A micro-speed gate across 1..16 rows" {
-    var ctx = try qs.Context.init(std.testing.allocator);
+test "gpu-oq4e-gdn-attn-lm-gate: standard micro-speed gate across 1..16 rows" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     if (!nax(&ctx)) return error.SkipZigTest;
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
 
     // Allocate real Qwen4-35B-A3B-oQ4e full shapes (including 248320x2048 Q6-G64 LM head)
     var arena = try ctx.createArena(768 * 1024 * 1024);
@@ -801,16 +806,6 @@ test "gpu-oq4e-gdn-attn-lm-gate: M5 Ultra A/B/B/A micro-speed gate across 1..16 
     const y_lm_bf16 = try arena.allocTensor(&.{ fx.ROWS, 248320 }, .bfloat16);
     const y_lm_f32 = try arena.allocTensor(&.{ fx.ROWS, 248320 }, .float32);
 
-    // GDN step buffers (disjoint conv_out!)
-    const conv_w = try arena.allocTensor(&.{ fx.GDN_C, 4 }, .bfloat16);
-    const a_log = try arena.allocTensor(&.{fx.GDN_HV}, .bfloat16);
-    const dt_bias = try arena.allocTensor(&.{fx.GDN_HV}, .bfloat16);
-    const norm_w = try arena.allocTensor(&.{fx.GDN_DV}, .bfloat16);
-    const conv_in = try arena.allocTensor(&.{ 3, fx.GDN_C }, .bfloat16);
-    const conv_out = try arena.allocTensor(&.{ 3, fx.GDN_C }, .bfloat16);
-    const state_io = try arena.allocTensor(&.{ fx.GDN_HV, fx.GDN_DV, fx.GDN_DK }, .float32);
-    const y_gated = try arena.allocTensor(&.{ fx.ROWS, 4096 }, .bfloat16);
-
     // Full-Attention old vs new buffers
     const q_scale = try arena.allocTensor(&.{fx.ATTN_HD}, .float32);
     const k_scale = try arena.allocTensor(&.{fx.ATTN_HD}, .float32);
@@ -839,260 +834,264 @@ test "gpu-oq4e-gdn-attn-lm-gate: M5 Ultra A/B/B/A micro-speed gate across 1..16 
     const sc_p2_parts = try arena.allocTensor(&.{ fx.ROWS * fx.ATTN_HQ * 128 * fx.ATTN_HD }, .bfloat16);
     const sdpa_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, fx.ATTN_HD)));
 
-    const ITERS: usize = 20;
-    const REPS: usize = 7;
-    const REGRESS_TOL: f64 = 1.02;
-    std.debug.print("\n=== oQ4e GDN/Attn/LM-head A/B/B/A micro-speed gate (us/call, median of {d}) ===\n", .{REPS});
-
-    for ([_]usize{ 1, 2, 3, 4, 8, 16 }) |m| {
+    var gate: harness.SpeedGate = .{};
+    const ms = [_]usize{ 1, 2, 3, 4, 8, 16 };
+    for (ms) |m| {
         const mi: i32 = @intCast(m);
         const m_u32: u32 = @intCast(m);
-        var a_us: [REPS]f64 = undefined;
-        var b_us: [REPS]f64 = undefined;
+        var lbuf: [64]u8 = undefined;
 
         // 1. GDN in-proj: 4x affine_matmul vs 1x encodeGroup4Q8G64
-        for (0..REPS) |rep| {
-            for (0..2) |pass| {
-                const is_b = ((rep + pass) & 1) == 1;
-                var cb = try ctx.beginCommandBuffer(true);
-                var enc = try cb.beginComputeConcurrent();
-                for (0..ITERS) |_| {
-                    if (!is_b) {
-                        _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, firstRows(x_h, m), w_qkv.w_q, w_qkv.scales, w_qkv.biases, firstRows(y_qkv, m), null);
-                        _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, firstRows(x_h, m), w_z.w_q, w_z.scales, w_z.biases, firstRows(y_z, m), null);
-                        _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, firstRows(x_h, m), w_b.w_q, w_b.scales, w_b.biases, firstRows(y_b, m), null);
-                        _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, firstRows(x_h, m), w_a.w_q, w_a.scales, w_a.biases, firstRows(y_a, m), null);
-                    } else {
-                        _ = try rq.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, .{
-                            .x_in = firstRows(x_h, m),
-                            .m0 = w_qkv.asWeights(),
-                            .m1 = w_z.asWeights(),
-                            .m2 = w_b.asWeights(),
-                            .m3 = w_a.asWeights(),
-                            .y0 = firstRows(y_qkv, m),
-                            .y1 = firstRows(y_z, m),
-                            .y2 = firstRows(y_b, m),
-                            .y3 = firstRows(y_a, m),
-                        });
-                    }
-                    enc.memoryBarrierBuffers();
+        {
+            const C = struct {
+                ctx: *qs.Context,
+                m: usize,
+                x_h: qs.Tensor,
+                w_qkv: AffineTensors,
+                w_z: AffineTensors,
+                w_b: AffineTensors,
+                w_a: AffineTensors,
+                y_qkv: qs.Tensor,
+                y_z: qs.Tensor,
+                y_b: qs.Tensor,
+                y_a: qs.Tensor,
+
+                fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 8, .group_size = 64 }, firstRows(self.x_h, self.m), self.w_qkv.w_q, self.w_qkv.scales, self.w_qkv.biases, firstRows(self.y_qkv, self.m), null);
+                    _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 8, .group_size = 64 }, firstRows(self.x_h, self.m), self.w_z.w_q, self.w_z.scales, self.w_z.biases, firstRows(self.y_z, self.m), null);
+                    _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 8, .group_size = 64 }, firstRows(self.x_h, self.m), self.w_b.w_q, self.w_b.scales, self.w_b.biases, firstRows(self.y_b, self.m), null);
+                    _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 8, .group_size = 64 }, firstRows(self.x_h, self.m), self.w_a.w_q, self.w_a.scales, self.w_a.biases, firstRows(self.y_a, self.m), null);
                 }
-                enc.end();
-                const tm = try cb.commitAndWait();
-                const us = (tm.elapsedMs() * 1000.0) / @as(f64, ITERS);
-                if (is_b) b_us[rep] = us else a_us[rep] = us;
-            }
+                fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try rq.encodeGroup4Q8G64(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .x_in = firstRows(self.x_h, self.m),
+                        .m0 = self.w_qkv.asWeights(),
+                        .m1 = self.w_z.asWeights(),
+                        .m2 = self.w_b.asWeights(),
+                        .m3 = self.w_a.asWeights(),
+                        .y0 = firstRows(self.y_qkv, self.m),
+                        .y1 = firstRows(self.y_z, self.m),
+                        .y2 = firstRows(self.y_b, self.m),
+                        .y3 = firstRows(self.y_a, self.m),
+                    });
+                }
+            };
+            const c: C = .{ .ctx = &ctx, .m = m, .x_h = x_h, .w_qkv = w_qkv, .w_z = w_z, .w_b = w_b, .w_a = w_a, .y_qkv = y_qkv, .y_z = y_z, .y_b = y_b, .y_a = y_a };
+            const lbl = std.fmt.bufPrint(&lbuf, "gdn_in4_M{d}", .{m}) catch "gdn_in4";
+            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, lbl, &c, C.runOld, C.runNew, &.{}, .{});
         }
-        std.mem.sort(f64, &a_us, {}, std.sort.asc(f64));
-        std.mem.sort(f64, &b_us, {}, std.sort.asc(f64));
-        std.debug.print("M={d:2} gdn_in4   : old={d:7.2} us  new={d:7.2} us  speedup={d:5.2}x\n", .{ m, a_us[REPS / 2], b_us[REPS / 2], a_us[REPS / 2] / b_us[REPS / 2] });
-        try std.testing.expect(b_us[REPS / 2] <= a_us[REPS / 2] * REGRESS_TOL);
 
         // 2. GDN/Attn out_proj [2048, 4096]: affine_matmul vs encodeQ8G64
-        for (0..REPS) |rep| {
-            for (0..2) |pass| {
-                const is_b = ((rep + pass) & 1) == 1;
-                var cb = try ctx.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..ITERS) |_| {
-                    if (!is_b) {
-                        _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, firstRows(x_4k, m), w_gdn_out.w_q, w_gdn_out.scales, w_gdn_out.biases, firstRows(y_h, m), null);
-                    } else {
-                        _ = try rq.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
-                            .x_in = firstRows(x_4k, m),
-                            .w_q = w_gdn_out.w_q,
-                            .scales = w_gdn_out.scales,
-                            .biases = w_gdn_out.biases,
-                            .y_out = firstRows(y_h, m),
-                        });
-                    }
-                    enc.memoryBarrierBuffers();
+        {
+            const C = struct {
+                ctx: *qs.Context,
+                m: usize,
+                x_4k: qs.Tensor,
+                w_out: AffineTensors,
+                y_h: qs.Tensor,
+
+                fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 8, .group_size = 64 }, firstRows(self.x_4k, self.m), self.w_out.w_q, self.w_out.scales, self.w_out.biases, firstRows(self.y_h, self.m), null);
                 }
-                enc.end();
-                const tm = try cb.commitAndWait();
-                const us = (tm.elapsedMs() * 1000.0) / @as(f64, ITERS);
-                if (is_b) b_us[rep] = us else a_us[rep] = us;
-            }
+                fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try rq.encodeQ8G64(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .x_in = firstRows(self.x_4k, self.m),
+                        .w_q = self.w_out.w_q,
+                        .scales = self.w_out.scales,
+                        .biases = self.w_out.biases,
+                        .y_out = firstRows(self.y_h, self.m),
+                    });
+                }
+            };
+            const c: C = .{ .ctx = &ctx, .m = m, .x_4k = x_4k, .w_out = w_gdn_out, .y_h = y_h };
+            const lbl = std.fmt.bufPrint(&lbuf, "out_proj_M{d}", .{m}) catch "out_proj";
+            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, lbl, &c, C.runOld, C.runNew, &.{}, .{});
         }
-        std.mem.sort(f64, &a_us, {}, std.sort.asc(f64));
-        std.mem.sort(f64, &b_us, {}, std.sort.asc(f64));
-        std.debug.print("M={d:2} out_proj  : old={d:7.2} us  new={d:7.2} us  speedup={d:5.2}x\n", .{ m, a_us[REPS / 2], b_us[REPS / 2], a_us[REPS / 2] / b_us[REPS / 2] });
-        try std.testing.expect(b_us[REPS / 2] <= a_us[REPS / 2] * REGRESS_TOL);
 
         // 3. Full-Attention FULL 15-dispatch old chain vs 5-dispatch new chain (Plan 1 past=65 & Plan 2 past=1040)
         const q_rot = try arena.allocTensor(&.{ 1, fx.ATTN_HQ, mi, fx.ATTN_HD }, .bfloat16);
         const k_rot = try arena.allocTensor(&.{ 1, fx.ATTN_HKV, mi, fx.ATTN_HD }, .bfloat16);
         const a_sdpa_bhsd = try arena.allocTensor(&.{ 1, fx.ATTN_HQ, mi, fx.ATTN_HD }, .bfloat16);
-        inline for (.{ .{ fx.ATTN_PAST_P1, "attn_p1  " }, .{ fx.ATTN_PAST_P2, "attn_p2  " } }) |cfg_p| {
+        inline for (.{ .{ fx.ATTN_PAST_P1, "attn_p1" }, .{ fx.ATTN_PAST_P2, "attn_p2" } }) |cfg_p| {
             const past_u32: u32 = @intCast(cfg_p[0]);
             const total_kv_i: i32 = @intCast(past_u32 + m_u32);
-            for (0..REPS) |rep| {
-                for (0..2) |pass| {
-                    const is_b = ((rep + pass) & 1) == 1;
-                    var cb = try ctx.beginCommandBuffer(true);
-                    var enc = try cb.beginComputeConcurrent();
-                    for (0..ITERS) |_| {
-                        if (!is_b) {
-                            _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, firstRows(x_h, m), w_aq.w_q, w_aq.scales, w_aq.biases, firstRows(a_q_full, m), null);
-                            _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, firstRows(x_h, m), w_ak.w_q, w_ak.scales, w_ak.biases, firstRows(a_k_raw, m), null);
-                            _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, firstRows(x_h, m), w_av.w_q, w_av.scales, w_av.biases, firstRows(a_v_raw, m), null);
-                            _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, firstRows(x_h, m), w_ai.w_q, w_ai.scales, w_ai.biases, firstRows(a_idx, m), null);
-                            enc.memoryBarrierBuffers();
-                            try qs.ops.stridedSliceCopyBf16(ctx.dev, &ctx.pipelines, &enc, firstRows(a_q_full, m), firstRows(a_q_raw, m), m_u32 * fx.ATTN_HQ, 2, 0, 1, fx.ATTN_HD);
-                            try qs.ops.stridedSliceCopyBf16(ctx.dev, &ctx.pipelines, &enc, firstRows(a_q_full, m), firstRows(a_q_gate, m), m_u32 * fx.ATTN_HQ, 2, 1, 1, fx.ATTN_HD);
-                            enc.memoryBarrierBuffers();
-                            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, try viewAs(a_q_raw, &.{ mi * fx.ATTN_HQ, fx.ATTN_HD }, .bfloat16), q_norm_bf16, try viewAs(a_q_norm, &.{ mi * fx.ATTN_HQ, fx.ATTN_HD }, .bfloat16), fx.EPS, .fast_lossless);
-                            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, try viewAs(a_k_raw, &.{ mi * fx.ATTN_HKV, fx.ATTN_HD }, .bfloat16), k_norm_bf16, try viewAs(a_k_norm, &.{ mi * fx.ATTN_HKV, fx.ATTN_HD }, .bfloat16), fx.EPS, .fast_lossless);
-                            enc.memoryBarrierBuffers();
-                            const q_bhsd = viewBhsdFromMhd(firstRows(a_q_norm, m), mi, fx.ATTN_HQ, fx.ATTN_HD);
-                            const k_bhsd = viewBhsdFromMhd(firstRows(a_k_norm, m), mi, fx.ATTN_HKV, fx.ATTN_HD);
-                            const v_bhsd = viewBhsdFromMhd(try viewAs(a_v_raw, &.{ mi, fx.ATTN_HKV, fx.ATTN_HD }, .bfloat16), mi, fx.ATTN_HKV, fx.ATTN_HD);
-                            try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, q_bhsd, q_rot, fx.ATTN_ROT, false, fx.ROPE_THETA, 1.0, @intCast(past_u32), .mlx);
-                            try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, k_bhsd, k_rot, fx.ATTN_ROT, false, fx.ROPE_THETA, 1.0, @intCast(past_u32), .mlx);
-                            enc.memoryBarrierBuffers();
-                            try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_rot, v_bhsd, kv_k_cache, kv_v_cache, past_u32);
-                            enc.memoryBarrierBuffers();
-                            const kv_k_act = sliceKvActive(kv_k_cache, total_kv_i);
-                            const kv_v_act = sliceKvActive(kv_v_cache, total_kv_i);
-                            if (m_u32 >= 9) {
-                                try qs.mlx_sdpa_stock.dispatchFull(ctx.dev, &ctx.pipelines, &enc, q_rot, kv_k_act, kv_v_act, null, .{ 0, 0, 0 }, null, a_sdpa_bhsd, sdpa_scale, true, -1, true, 64, 32, 4, 2, .mlx_abi);
-                            } else {
-                                try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q_rot, kv_k_act, kv_v_act, a_sdpa_bhsd, sdpa_scale, true, past_u32, .mlx);
-                            }
-                            enc.memoryBarrierBuffers();
-                            try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, viewMhdFromBhsd(a_sdpa_bhsd, mi, fx.ATTN_HQ, fx.ATTN_HD), firstRows(a_mhd, m));
-                            enc.memoryBarrierBuffers();
-                            _ = try nax_bf16.sigtab_gates.encodeSigmoidGateMul(ctx.dev, &ctx.pipelines, &enc, .{
-                                .x = try viewAs(a_mhd, &.{ mi, fx.ATTN_HQ * fx.ATTN_HD }, .bfloat16),
-                                .gate = try viewAs(a_q_gate, &.{ mi, fx.ATTN_HQ * fx.ATTN_HD }, .bfloat16),
-                                .sigtab = sigtab,
-                                .y_out = firstRows(sdpa_out, m),
-                                .group_size = 1,
-                            });
-                            enc.memoryBarrierBuffers();
-                            _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, firstRows(sdpa_out, m), w_ao.w_q, w_ao.scales, w_ao.biases, firstRows(y_h, m), null);
-                        } else {
-                            _ = try rq.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, .{
-                                .x_in = firstRows(x_h, m),
-                                .m0 = w_aq.asWeights(),
-                                .m1 = w_ak.asWeights(),
-                                .m2 = w_av.asWeights(),
-                                .m3 = w_ai.asWeights(),
-                                .y0 = firstRows(a_q_full, m),
-                                .y1 = firstRows(a_k_raw, m),
-                                .y2 = firstRows(a_v_raw, m),
-                                .y3 = firstRows(a_idx, m),
-                            });
-                            enc.memoryBarrierBuffers();
-                            _ = try qsa.encodeOq4ePrepQk(ctx.dev, &ctx.pipelines, &enc, .{
-                                .q_proj = firstRows(a_q_full, m),
-                                .k_proj = firstRows(a_k_raw, m),
-                                .v_proj = firstRows(a_v_raw, m),
-                                .q_scale = q_scale,
-                                .k_scale = k_scale,
-                                .inv_freq = inv_freq,
-                                .queries = q_rot,
-                                .kv_k_cache = kv_k_cache,
-                                .kv_v_cache = kv_v_cache,
-                                .gate_sig = firstRows(gate_sig, m),
-                                .kv_pos = past_u32,
-                                .eps = fx.EPS,
-                            });
-                            enc.memoryBarrierBuffers();
-                            _ = try qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
-                                .queries = q_rot,
-                                .kv_k_cache = kv_k_cache,
-                                .kv_v_cache = kv_v_cache,
-                                .gate_sig = firstRows(gate_sig, m),
-                                .out = firstRows(sdpa_out, m),
-                                .n_keys = past_u32 + m_u32,
-                                .scale = sdpa_scale,
-                                .scratch = .{ .maxs = sc_maxs, .sums = sc_sums, .p1_outs = sc_p1_outs, .p2_partials = sc_p2_parts },
-                            });
-                            enc.memoryBarrierBuffers();
-                            _ = try rq.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
-                                .x_in = firstRows(sdpa_out, m),
-                                .w_q = w_ao.w_q,
-                                .scales = w_ao.scales,
-                                .biases = w_ao.biases,
-                                .y_out = firstRows(y_h, m),
-                            });
-                        }
-                        enc.memoryBarrierBuffers();
+            const C = struct {
+                ctx: *qs.Context,
+                m: usize,
+                mi: i32,
+                m_u32: u32,
+                past_u32: u32,
+                total_kv_i: i32,
+                sdpa_scale: f32,
+                x_h: qs.Tensor,
+                w_aq: AffineTensors,
+                w_ak: AffineTensors,
+                w_av: AffineTensors,
+                w_ai: AffineTensors,
+                w_ao: AffineTensors,
+                a_q_full: qs.Tensor,
+                a_q_raw: qs.Tensor,
+                a_q_gate: qs.Tensor,
+                a_q_norm: qs.Tensor,
+                a_k_raw: qs.Tensor,
+                a_k_norm: qs.Tensor,
+                a_v_raw: qs.Tensor,
+                a_idx: qs.Tensor,
+                q_norm_bf16: qs.Tensor,
+                k_norm_bf16: qs.Tensor,
+                q_rot: qs.Tensor,
+                k_rot: qs.Tensor,
+                kv_k_cache: qs.Tensor,
+                kv_v_cache: qs.Tensor,
+                a_sdpa_bhsd: qs.Tensor,
+                a_mhd: qs.Tensor,
+                sigtab: qs.Tensor,
+                sdpa_out: qs.Tensor,
+                y_h: qs.Tensor,
+                q_scale: qs.Tensor,
+                k_scale: qs.Tensor,
+                inv_freq: qs.Tensor,
+                gate_sig: qs.Tensor,
+                sc_maxs: qs.Tensor,
+                sc_sums: qs.Tensor,
+                sc_p1_outs: qs.Tensor,
+                sc_p2_parts: qs.Tensor,
+
+                fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 8, .group_size = 64 }, firstRows(self.x_h, self.m), self.w_aq.w_q, self.w_aq.scales, self.w_aq.biases, firstRows(self.a_q_full, self.m), null);
+                    _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 8, .group_size = 64 }, firstRows(self.x_h, self.m), self.w_ak.w_q, self.w_ak.scales, self.w_ak.biases, firstRows(self.a_k_raw, self.m), null);
+                    _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 8, .group_size = 64 }, firstRows(self.x_h, self.m), self.w_av.w_q, self.w_av.scales, self.w_av.biases, firstRows(self.a_v_raw, self.m), null);
+                    _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 8, .group_size = 64 }, firstRows(self.x_h, self.m), self.w_ai.w_q, self.w_ai.scales, self.w_ai.biases, firstRows(self.a_idx, self.m), null);
+                    enc.memoryBarrierBuffers();
+                    try qs.ops.stridedSliceCopyBf16(self.ctx.dev, &self.ctx.pipelines, enc, firstRows(self.a_q_full, self.m), firstRows(self.a_q_raw, self.m), self.m_u32 * fx.ATTN_HQ, 2, 0, 1, fx.ATTN_HD);
+                    try qs.ops.stridedSliceCopyBf16(self.ctx.dev, &self.ctx.pipelines, enc, firstRows(self.a_q_full, self.m), firstRows(self.a_q_gate, self.m), self.m_u32 * fx.ATTN_HQ, 2, 1, 1, fx.ATTN_HD);
+                    enc.memoryBarrierBuffers();
+                    try qs.ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, enc, try viewAs(self.a_q_raw, &.{ self.mi * fx.ATTN_HQ, fx.ATTN_HD }, .bfloat16), self.q_norm_bf16, try viewAs(self.a_q_norm, &.{ self.mi * fx.ATTN_HQ, fx.ATTN_HD }, .bfloat16), fx.EPS, .fast_lossless);
+                    try qs.ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, enc, try viewAs(self.a_k_raw, &.{ self.mi * fx.ATTN_HKV, fx.ATTN_HD }, .bfloat16), self.k_norm_bf16, try viewAs(self.a_k_norm, &.{ self.mi * fx.ATTN_HKV, fx.ATTN_HD }, .bfloat16), fx.EPS, .fast_lossless);
+                    enc.memoryBarrierBuffers();
+                    const q_bhsd = viewBhsdFromMhd(firstRows(self.a_q_norm, self.m), self.mi, fx.ATTN_HQ, fx.ATTN_HD);
+                    const k_bhsd = viewBhsdFromMhd(firstRows(self.a_k_norm, self.m), self.mi, fx.ATTN_HKV, fx.ATTN_HD);
+                    const v_bhsd = viewBhsdFromMhd(try viewAs(self.a_v_raw, &.{ self.mi, fx.ATTN_HKV, fx.ATTN_HD }, .bfloat16), self.mi, fx.ATTN_HKV, fx.ATTN_HD);
+                    try qs.ops.rope(self.ctx.dev, &self.ctx.pipelines, enc, q_bhsd, self.q_rot, fx.ATTN_ROT, false, fx.ROPE_THETA, 1.0, @intCast(self.past_u32), .mlx);
+                    try qs.ops.rope(self.ctx.dev, &self.ctx.pipelines, enc, k_bhsd, self.k_rot, fx.ATTN_ROT, false, fx.ROPE_THETA, 1.0, @intCast(self.past_u32), .mlx);
+                    enc.memoryBarrierBuffers();
+                    try qs.ops.kvAppendPairBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.k_rot, v_bhsd, self.kv_k_cache, self.kv_v_cache, self.past_u32);
+                    enc.memoryBarrierBuffers();
+                    const kv_k_act = sliceKvActive(self.kv_k_cache, self.total_kv_i);
+                    const kv_v_act = sliceKvActive(self.kv_v_cache, self.total_kv_i);
+                    if (self.m_u32 >= 9) {
+                        try qs.mlx_sdpa_stock.dispatchFull(self.ctx.dev, &self.ctx.pipelines, enc, self.q_rot, kv_k_act, kv_v_act, null, .{ 0, 0, 0 }, null, self.a_sdpa_bhsd, self.sdpa_scale, true, -1, true, 64, 32, 4, 2, .mlx_abi);
+                    } else {
+                        try qs.ops.sdpa(self.ctx.dev, &self.ctx.pipelines, enc, self.q_rot, kv_k_act, kv_v_act, self.a_sdpa_bhsd, self.sdpa_scale, true, self.past_u32, .mlx);
                     }
-                    enc.end();
-                    const tm = try cb.commitAndWait();
-                    const us = (tm.elapsedMs() * 1000.0) / @as(f64, ITERS);
-                    if (is_b) b_us[rep] = us else a_us[rep] = us;
+                    enc.memoryBarrierBuffers();
+                    try qs.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, viewMhdFromBhsd(self.a_sdpa_bhsd, self.mi, fx.ATTN_HQ, fx.ATTN_HD), firstRows(self.a_mhd, self.m));
+                    enc.memoryBarrierBuffers();
+                    _ = try nax_bf16.sigtab_gates.encodeSigmoidGateMul(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .x = try viewAs(self.a_mhd, &.{ self.mi, fx.ATTN_HQ * fx.ATTN_HD }, .bfloat16),
+                        .gate = try viewAs(self.a_q_gate, &.{ self.mi, fx.ATTN_HQ * fx.ATTN_HD }, .bfloat16),
+                        .sigtab = self.sigtab,
+                        .y_out = firstRows(self.sdpa_out, self.m),
+                        .group_size = 1,
+                    });
+                    enc.memoryBarrierBuffers();
+                    _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 8, .group_size = 64 }, firstRows(self.sdpa_out, self.m), self.w_ao.w_q, self.w_ao.scales, self.w_ao.biases, firstRows(self.y_h, self.m), null);
                 }
-            }
-            std.mem.sort(f64, &a_us, {}, std.sort.asc(f64));
-            std.mem.sort(f64, &b_us, {}, std.sort.asc(f64));
-            std.debug.print("M={d:2} {s} : old={d:7.2} us  new={d:7.2} us  speedup={d:5.2}x\n", .{ m, cfg_p[1], a_us[REPS / 2], b_us[REPS / 2], a_us[REPS / 2] / b_us[REPS / 2] });
-            try std.testing.expect(b_us[REPS / 2] <= a_us[REPS / 2] * REGRESS_TOL);
+                fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try rq.encodeGroup4Q8G64(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .x_in = firstRows(self.x_h, self.m),
+                        .m0 = self.w_aq.asWeights(),
+                        .m1 = self.w_ak.asWeights(),
+                        .m2 = self.w_av.asWeights(),
+                        .m3 = self.w_ai.asWeights(),
+                        .y0 = firstRows(self.a_q_full, self.m),
+                        .y1 = firstRows(self.a_k_raw, self.m),
+                        .y2 = firstRows(self.a_v_raw, self.m),
+                        .y3 = firstRows(self.a_idx, self.m),
+                    });
+                    enc.memoryBarrierBuffers();
+                    _ = try qsa.encodeOq4ePrepQk(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .q_proj = firstRows(self.a_q_full, self.m),
+                        .k_proj = firstRows(self.a_k_raw, self.m),
+                        .v_proj = firstRows(self.a_v_raw, self.m),
+                        .q_scale = self.q_scale,
+                        .k_scale = self.k_scale,
+                        .inv_freq = self.inv_freq,
+                        .queries = self.q_rot,
+                        .kv_k_cache = self.kv_k_cache,
+                        .kv_v_cache = self.kv_v_cache,
+                        .gate_sig = firstRows(self.gate_sig, self.m),
+                        .kv_pos = self.past_u32,
+                        .eps = fx.EPS,
+                    });
+                    enc.memoryBarrierBuffers();
+                    _ = try qsa.encodeOq4eDenseSdpaGate(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .queries = self.q_rot,
+                        .kv_k_cache = self.kv_k_cache,
+                        .kv_v_cache = self.kv_v_cache,
+                        .gate_sig = firstRows(self.gate_sig, self.m),
+                        .out = firstRows(self.sdpa_out, self.m),
+                        .n_keys = self.past_u32 + self.m_u32,
+                        .scale = self.sdpa_scale,
+                        .scratch = .{ .maxs = self.sc_maxs, .sums = self.sc_sums, .p1_outs = self.sc_p1_outs, .p2_partials = self.sc_p2_parts },
+                    });
+                    enc.memoryBarrierBuffers();
+                    _ = try rq.encodeQ8G64(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .x_in = firstRows(self.sdpa_out, self.m),
+                        .w_q = self.w_ao.w_q,
+                        .scales = self.w_ao.scales,
+                        .biases = self.w_ao.biases,
+                        .y_out = firstRows(self.y_h, self.m),
+                    });
+                }
+            };
+            const c: C = .{
+                .ctx = &ctx, .m = m, .mi = mi, .m_u32 = m_u32, .past_u32 = past_u32, .total_kv_i = total_kv_i, .sdpa_scale = sdpa_scale,
+                .x_h = x_h, .w_aq = w_aq, .w_ak = w_ak, .w_av = w_av, .w_ai = w_ai, .w_ao = w_ao,
+                .a_q_full = a_q_full, .a_q_raw = a_q_raw, .a_q_gate = a_q_gate, .a_q_norm = a_q_norm,
+                .a_k_raw = a_k_raw, .a_k_norm = a_k_norm, .a_v_raw = a_v_raw, .a_idx = a_idx,
+                .q_norm_bf16 = q_norm_bf16, .k_norm_bf16 = k_norm_bf16,
+                .q_rot = q_rot, .k_rot = k_rot, .kv_k_cache = kv_k_cache, .kv_v_cache = kv_v_cache,
+                .a_sdpa_bhsd = a_sdpa_bhsd, .a_mhd = a_mhd, .sigtab = sigtab, .sdpa_out = sdpa_out, .y_h = y_h,
+                .q_scale = q_scale, .k_scale = k_scale, .inv_freq = inv_freq, .gate_sig = gate_sig,
+                .sc_maxs = sc_maxs, .sc_sums = sc_sums, .sc_p1_outs = sc_p1_outs, .sc_p2_parts = sc_p2_parts,
+            };
+            const lbl = std.fmt.bufPrint(&lbuf, "{s}_M{d}", .{ cfg_p[1], m }) catch cfg_p[1];
+            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, lbl, &c, C.runOld, C.runNew, &.{}, .{});
         }
 
         // 4. LM head Q6-G64 [248320, 2048]: affine_matmul + cast vs encodeQ6G64(f32)
-        for (0..REPS) |rep| {
-            for (0..2) |pass| {
-                const is_b = ((rep + pass) & 1) == 1;
-                var cb = try ctx.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..5) |_| {
-                    if (!is_b) {
-                        _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 6, .group_size = 64 }, firstRows(x_h, m), w_lm.w_q, w_lm.scales, w_lm.biases, firstRows(y_lm_bf16, m), null);
-                        enc.memoryBarrierBuffers();
-                        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, firstRows(y_lm_bf16, m), firstRows(y_lm_f32, m));
-                    } else {
-                        _ = try rq.encodeQ6G64(ctx.dev, &ctx.pipelines, &enc, .{
-                            .x_in = firstRows(x_h, m),
-                            .w_q = w_lm.w_q,
-                            .scales = w_lm.scales,
-                            .biases = w_lm.biases,
-                            .y_out = firstRows(y_lm_f32, m),
-                        });
-                    }
-                    enc.memoryBarrierBuffers();
-                }
-                enc.end();
-                const tm = try cb.commitAndWait();
-                const us = (tm.elapsedMs() * 1000.0) / 5.0;
-                if (is_b) b_us[rep] = us else a_us[rep] = us;
-            }
-        }
-        std.mem.sort(f64, &a_us, {}, std.sort.asc(f64));
-        std.mem.sort(f64, &b_us, {}, std.sort.asc(f64));
-        std.debug.print("M={d:2} lm_head_q6: old={d:7.2} us  new={d:7.2} us  speedup={d:5.2}x\n", .{ m, a_us[REPS / 2], b_us[REPS / 2], a_us[REPS / 2] / b_us[REPS / 2] });
-        try std.testing.expect(b_us[REPS / 2] <= a_us[REPS / 2] * REGRESS_TOL);
+        {
+            const C = struct {
+                ctx: *qs.Context,
+                m: usize,
+                x_h: qs.Tensor,
+                w_lm: AffineTensors,
+                y_lm_bf16: qs.Tensor,
+                y_lm_f32: qs.Tensor,
 
-        // 5. Fused GDN step standalone latency (old 4-dispatch chain lives in qwen4; full 9 vs 3 A/B runs on server)
-        var gdn_us: [REPS]f64 = undefined;
-        for (0..REPS) |rep| {
-            var cb = try ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            for (0..ITERS) |_| {
-                _ = try gdn.encodeOq4eDecodeStep(ctx.dev, &ctx.pipelines, &enc, .{
-                    .qkv = firstRows(y_qkv, m),
-                    .z_in = firstRows(y_z, m),
-                    .b_in = firstRows(y_b, m),
-                    .a_in = firstRows(y_a, m),
-                    .conv_state = conv_in,
-                    .conv_w = conv_w,
-                    .a_log = a_log,
-                    .dt_bias = dt_bias,
-                    .state_in = state_io,
-                    .norm_w = norm_w,
-                    .conv_out = conv_out,
-                    .state_out = state_io,
-                    .out = firstRows(y_gated, m),
-                    .eps = fx.EPS,
-                });
-                enc.memoryBarrierBuffers();
-            }
-            enc.end();
-            gdn_us[rep] = ((try cb.commitAndWait()).elapsedMs() * 1000.0) / @as(f64, ITERS);
+                fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 6, .group_size = 64 }, firstRows(self.x_h, self.m), self.w_lm.w_q, self.w_lm.scales, self.w_lm.biases, firstRows(self.y_lm_bf16, self.m), null);
+                    enc.memoryBarrierBuffers();
+                    try qs.ops.cast(self.ctx.dev, &self.ctx.pipelines, enc, firstRows(self.y_lm_bf16, self.m), firstRows(self.y_lm_f32, self.m));
+                }
+                fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try rq.encodeQ6G64(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .x_in = firstRows(self.x_h, self.m),
+                        .w_q = self.w_lm.w_q,
+                        .scales = self.w_lm.scales,
+                        .biases = self.w_lm.biases,
+                        .y_out = firstRows(self.y_lm_f32, self.m),
+                    });
+                }
+            };
+            const c: C = .{ .ctx = &ctx, .m = m, .x_h = x_h, .w_lm = w_lm, .y_lm_bf16 = y_lm_bf16, .y_lm_f32 = y_lm_f32 };
+            const lbl = std.fmt.bufPrint(&lbuf, "lm_head_q6_M{d}", .{m}) catch "lm_head_q6";
+            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, lbl, &c, C.runOld, C.runNew, &.{}, .{});
         }
-        std.mem.sort(f64, &gdn_us, {}, std.sort.asc(f64));
-        std.debug.print("M={d:2} gdn_step  : new={d:7.2} us (1 dispatch, disjoint conv_out)\n", .{ m, gdn_us[REPS / 2] });
     }
+
+    try gate.finish(ms.len * 5, "oq4e_gdn_attn_lm");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }

@@ -52,18 +52,6 @@ for `gemmN32`.
 | `gpu-nax: mlx_gemm_f64: ...` | Against float64 at DeepSeek-V4.1's router and `wo_a` group shapes, single and blocked sums; planted errors fail. |
 | `gpu-nax: narrow_f64: ...` | Against float64 at K 5,120 and 1,024, f32 and bf16 out, a partial row tile; planted errors fail. |
 
-We timed the table's configs of the batched GEMM on GLM-5.3's per-head pair (64 heads, 1,024 to 16,384 rows) against the
-served MLX call on the same views. For w_v, the served call includes the transpose copy that its output needs. The
-compute floor is the GEMM's FLOPs at the bf16 compute ceiling in the
-[repository README](../../README.md#measured-format-rates).
-
-| Projection | N | K | Speed against the served MLX call | Share of the compute floor |
-|---|---:|---:|---:|---:|
-| attend_wk | 512 | 192 | 1.47× to 1.59× | 74.6% to 78.9% |
-| w_v | 256 | 512 | 1.60× to 2.02× | 81.7% to 93.4% |
-
-Source: batched slot-shape bench, M5 Ultra, 2026-11-30 (UTC). The run log is not in this repository.
-
 ## Entry points
 
 | Function | Location |

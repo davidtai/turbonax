@@ -28,14 +28,21 @@
 //!          non-uniform row for top-K ties, hotness `c >= hot_thresh` for all hot-tile branches,
 //!          active `c > 0` for `cold_exact_thresh_m1`, planted pair `20`/`25` for count ties)
 //!          and `assertAllReached` fails closed at `0`.
-//!   4. `SpeedGateTracker` & `classifyRowSpeed`: refuses `NaN`, `+inf`, `-inf`, `<= 0` timings,
-//!      incomplete row counts, any single row that is BOTH `< 0.98x` AND losing `> 1.0 ms` in the
-//!      recorded run (`ratio < 0.98` and `calls * (v2_us - v1_us) > 1000.0` us), or a whole-group
-//!      call-weighted ratio `< 0.98x`.
+//!   4. Standard per-row speed gate interface (`SpeedGate`, `GateConfig`, `GateRow`,
+//!      `GateVerdict`, `ParityBuffer`, `runStandardSpeedRow`, `runStandardSubmitRow`,
+//!      `runStandardSingleSubmitRow`, `initSpeedGate`, `doneSpeedGate`): delegates 100% of
+//!      GPU timing, warm-up, auto-batching, multi-round A-A noise enforcement (`<= 0.5%`),
+//!      same-buffer 0-ULP parity, and per-row fail-beyond-noise verdicts to the external
+//!      `microbench_core` module (`-Dmicrobench=<dir>`). Fails closed with
+//!      `error.MicrobenchRequired` when `-Dmicrobench` is not supplied.
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const mb = @import("microbench_core");
 pub const served_table = @import("generated_served_dispatch_table.zig");
+
+/// True when built with `-Dmicrobench=<dir>` providing the canonical `microbench_core` timer.
+pub const has_microbench: bool = !@hasDecl(mb, "available");
 
 /// Convert a TSV-generated `served_table.MathMode` to `qs.MathMode`.
 pub fn toQsMathMode(m: served_table.MathMode) qs.MathMode {
@@ -116,11 +123,6 @@ pub const SENTINEL_I8_V1: i8 = @bitCast(SENTINEL_U8_V1);
 pub const SENTINEL_I8_V2: i8 = @bitCast(SENTINEL_U8_V2);
 pub const SENTINEL_I8_V2_ALT: i8 = @bitCast(SENTINEL_U8_V2_ALT);
 
-pub const ABBA_WARMUP: usize = 2;
-pub const ABBA_ROUNDS: usize = 3;
-pub const ABBA_ITERS_PER_ROUND: usize = 7;
-pub const ABBA_CALLS_PER_ARM: usize = ABBA_ROUNDS * ABBA_ITERS_PER_ROUND * 2; // 42 calls/arm
-
 /// Canonical planted expert IDs used by `fillRouteInds` and verified by `auditRouteInds`.
 pub const PLANTED_EXP_HOT_EXACT: u32 = 11;
 pub const PLANTED_EXP_COLD_M1: u32 = 13;
@@ -129,121 +131,205 @@ pub const PLANTED_EXP_TIE_B: u32 = 25;
 pub const PLANTED_EXP_FULL_TILE: u32 = 7;
 pub const PLANTED_EXP_PARTIAL_MULTI: u32 = 0;
 
-pub const MIN_WEIGHTED_SPEED_RATIO: f64 = 0.98;
-pub const MAX_SINGLE_ROW_LOSS_US: f64 = 1000.0;
+// ============================================================================
+// Standard Per-Row Speed Gate Interface (delegates to external microbench_core)
+// ============================================================================
 
-pub const SpeedClass = enum {
+pub const ParityBuffer = if (has_microbench) mb.ParityBuffer else struct {
+    name: []const u8,
+    bytes: []u8,
+};
+
+pub fn parityBuffer(name: []const u8, t: qs.Tensor) ParityBuffer {
+    const ptr: [*]u8 = @ptrCast(t.hostPtr().?);
+    return .{ .name = name, .bytes = ptr[0..t.nbytes()] };
+}
+
+pub const ParityOpts = if (has_microbench) mb.ParityOpts else struct {
+    sentinel_a: u8 = 0xAA,
+    sentinel_b: u8 = 0x55,
+};
+
+pub const GateConfig = if (has_microbench) mb.GateConfig else struct {
+    rounds: usize = 7,
+    max_noise: f64 = 0.005,
+    min_cb_ns: f64 = 1_000_000.0,
+    initial_batch: usize = 1,
+    max_batch: usize = 4096,
+    max_noise_retries: usize = 2,
+    parity_opts: ParityOpts = .{},
+};
+
+pub const GateVerdict = if (has_microbench) mb.GateVerdict else enum {
     pass,
-    warn_under_098,
-    fail_row_loss_over_1ms,
-    fail_invalid_timing,
+    fail_regression,
+    invalid_noise,
+    fail_parity,
+    invalid_timing,
 };
 
-/// Computes `v1_us / v2_us`, returning `NaN` if either timing is non-finite or `<= 0.0`.
-pub fn computeSpeedRatio(v1_us: f64, v2_us: f64) f64 {
-    if (!std.math.isFinite(v1_us) or !std.math.isFinite(v2_us) or v1_us <= 0.0 or v2_us <= 0.0) {
-        return std.math.nan(f64);
-    }
-    return v1_us / v2_us;
-}
+pub const GateRow = if (has_microbench) mb.GateRow else struct {
+    label: []const u8,
+    old_ns: f64,
+    new_ns: f64,
+    diff_ns: f64,
+    median_loss: f64,
+    noise: f64,
+    max_noise: f64,
+    old_iqr_frac: f64,
+    new_iqr_frac: f64,
+    batch: usize,
+    rounds: usize,
+    attempts: usize,
+    verdict: GateVerdict,
+};
 
-/// Fail-closed per-row speed classification:
-///   - Non-finite or `<= 0` timings/weight -> `.fail_invalid_timing`.
-///   - Ratio `< 0.98` AND single-row recorded loss `weight * (v2_us - v1_us) > 1000.0` us (`> 1.0 ms`)
-///     -> `.fail_row_loss_over_1ms`.
-///   - Ratio `< 0.98` (with loss `<= 1.0 ms`) -> `.warn_under_098`.
-///   - Otherwise (`ratio >= 0.98`, even if high-call-count noise exceeds `1.0 ms`) -> `.pass`.
-pub fn classifyRowSpeed(v1_us: f64, v2_us: f64, weight: f64) SpeedClass {
-    const ratio = computeSpeedRatio(v1_us, v2_us);
-    if (!std.math.isFinite(ratio) or !std.math.isFinite(weight) or !(weight > 0.0)) {
-        return .fail_invalid_timing;
-    }
-    const row_loss_us = weight * (v2_us - v1_us);
-    if (!std.math.isFinite(row_loss_us)) {
-        return .fail_invalid_timing;
-    }
-    if (!(ratio >= MIN_WEIGHTED_SPEED_RATIO)) {
-        if (row_loss_us > MAX_SINGLE_ROW_LOSS_US) return .fail_row_loss_over_1ms;
-        return .warn_under_098;
-    }
-    return .pass;
-}
-
-pub fn speedClassTag(cls: SpeedClass) []const u8 {
-    return switch (cls) {
-        .pass => "PASS",
-        .warn_under_098 => "WARN(<0.98x,<=1ms)",
-        .fail_row_loss_over_1ms => "FAIL(<0.98x,loss>1ms)",
-        .fail_invalid_timing => "FAIL(invalid_timing)",
-    };
-}
-
-/// Single-owner per-row speed gate aggregator: blocks ONLY if (a) whole-group call-weighted ratio
-/// `< 0.98x`, (b) any single row is BOTH `< 0.98x` AND loses `> 1.0 ms` in the recorded run
-/// (`calls * (v2 - v1) > 1000us`), (c) any timing/weight is non-finite or `<= 0`, or (d) row count
-/// does not match `expected_rows`.
-pub const SpeedGateTracker = struct {
+pub const SpeedGate = if (has_microbench) mb.SpeedGate else struct {
     rows_recorded: usize = 0,
+    passed_rows: usize = 0,
     failed_rows: usize = 0,
-    warn_rows: usize = 0,
-    total_w_v1: f64 = 0.0,
-    total_w_v2: f64 = 0.0,
-    total_w_sum: f64 = 0.0,
+    invalid_noise_rows: usize = 0,
+    parity_failed_rows: usize = 0,
+    invalid_timing_rows: usize = 0,
+    worst_loss: f64 = -std.math.inf(f64),
+    worst_noise: f64 = 0.0,
+    quiet: bool = false,
 
-    pub fn recordRow(
-        self: *SpeedGateTracker,
-        row_line: u32,
-        name: []const u8,
-        v2_id: []const u8,
-        v1_us: f64,
-        v2_us: f64,
-        weight: f64,
-    ) SpeedClass {
-        const ratio = computeSpeedRatio(v1_us, v2_us);
-        const cls = classifyRowSpeed(v1_us, v2_us, weight);
-        const delta_ms = (v2_us - v1_us) * weight / 1000.0;
+    pub fn record(self: *@This(), r: GateRow) GateVerdict {
         self.rows_recorded += 1;
-        switch (cls) {
-            .fail_row_loss_over_1ms, .fail_invalid_timing => self.failed_rows += 1,
-            .warn_under_098 => self.warn_rows += 1,
-            .pass => {},
-        }
-        if (std.math.isFinite(v1_us) and std.math.isFinite(v2_us) and std.math.isFinite(weight) and weight > 0.0) {
-            self.total_w_v1 += v1_us * weight;
-            self.total_w_v2 += v2_us * weight;
-            self.total_w_sum += weight;
-        }
-        std.debug.print(
-            "  [GATE-ROW] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x delta={d:.3}ms | {s} (0-ULP)\n",
-            .{ row_line, name, v2_id, weight, v1_us, v2_us, ratio, delta_ms, speedClassTag(cls) },
-        );
-        return cls;
+        return r.verdict;
     }
 
-    /// Fails closed if `rows_recorded != expected_rows`, `failed_rows > 0`, or `weighted_ratio < 0.98x`.
-    pub fn finish(self: *const SpeedGateTracker, expected_rows: usize, label: []const u8) !void {
-        const weighted_ratio = if (self.total_w_sum > 0.0)
-            computeSpeedRatio(self.total_w_v1, self.total_w_v2)
-        else
-            std.math.nan(f64);
-        const net_delta_ms = (self.total_w_v2 - self.total_w_v1) / 1000.0;
-        const weighted_ok = std.math.isFinite(weighted_ratio) and weighted_ratio >= MIN_WEIGHTED_SPEED_RATIO;
-        const ok = (self.rows_recorded == expected_rows) and (self.failed_rows == 0) and weighted_ok;
-        std.debug.print(
-            "[GATE-SPEED-SUMMARY] {s} rows={d}/{d} failed_rows={d} warn_rows_under_098={d} weighted_ratio={d:.3}x net_delta={d:.3}ms {s}\n",
-            .{ label, self.rows_recorded, expected_rows, self.failed_rows, self.warn_rows, weighted_ratio, net_delta_ms, if (ok) "PASS" else "FAIL" },
-        );
-        if (self.rows_recorded != expected_rows) return error.IncompleteGateRowCount;
-        if (self.failed_rows > 0 or !weighted_ok) return error.SpeedGateRegression;
+    pub fn recordParityFailure(self: *@This(), _: []const u8) GateVerdict {
+        self.rows_recorded += 1;
+        self.parity_failed_rows += 1;
+        return .fail_parity;
+    }
+
+    pub fn finish(_: *const @This(), _: usize, _: []const u8) error{MicrobenchRequired}!void {
+        return error.MicrobenchRequired;
     }
 };
 
-pub fn medianUs(samples: []f64) f64 {
-    std.debug.assert(samples.len > 0);
-    std.mem.sort(f64, samples, {}, std.sort.asc(f64));
-    const mid = samples.len / 2;
-    if (samples.len % 2 == 1) return samples[mid];
-    return 0.5 * (samples[mid - 1] + samples[mid]);
+var speed_gate_depth: usize = 0;
+
+/// Initializes the canonical GPU timer ledger for a speed gate test (re-entrant across nested gates).
+/// Fails closed with `error.MicrobenchRequired` when built without `-Dmicrobench=<dir>`.
+pub fn initSpeedGate() !void {
+    if (comptime !has_microbench) return error.MicrobenchRequired;
+    if (speed_gate_depth == 0) {
+        if (!mb.init()) return error.MicrobenchUnavailable;
+    }
+    speed_gate_depth += 1;
+}
+
+/// Decrements nesting depth on early error unwinding without masking the primary error.
+pub fn unwindSpeedGate() void {
+    if (speed_gate_depth > 0) speed_gate_depth -= 1;
+}
+
+/// Closes the canonical GPU timer ledger (fails if nothing was timed).
+pub fn doneSpeedGate() !void {
+    if (comptime !has_microbench) return error.MicrobenchRequired;
+    if (speed_gate_depth == 0) return;
+    speed_gate_depth -= 1;
+    if (speed_gate_depth == 0) {
+        try mb.done();
+    }
+}
+
+/// Runs one per-row speed check where both arms encode onto a `*qs.Encoder`. Automatically batches
+/// `batch` dispatches into one Metal command buffer (with buffer memory barriers between dispatches)
+/// until CB GPU busy time reaches `cfg.min_cb_ns`, verifies optional same-buffer 0-ULP parity,
+/// measures mixed multi-round A-A noise (`<= 0.5%`) and A-B loss through `microbench_core`, and
+/// records the standalone row verdict on `gate`.
+pub fn runStandardSpeedRow(
+    allocator: std.mem.Allocator,
+    gate: *SpeedGate,
+    qs_ctx: *qs.Context,
+    label: []const u8,
+    ctx: anytype,
+    comptime encode_old: fn (@TypeOf(ctx), *qs.Encoder) anyerror!void,
+    comptime encode_new: fn (@TypeOf(ctx), *qs.Encoder) anyerror!void,
+    parity_outputs: []const ParityBuffer,
+    cfg: GateConfig,
+) !GateRow {
+    if (comptime !has_microbench) return error.MicrobenchRequired;
+    const Ctx = @TypeOf(ctx);
+    const W = struct {
+        qs_ctx: *qs.Context,
+        inner: Ctx,
+
+        fn runArm(w: *@This(), comptime enc_fn: fn (Ctx, *qs.Encoder) anyerror!void, batch: usize) anyerror!void {
+            var cb = try w.qs_ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            for (0..batch) |k| {
+                try enc_fn(w.inner, &enc);
+                if (k + 1 < batch) enc.memoryBarrierBuffers();
+            }
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        fn runOld(w: *@This(), batch: usize) anyerror!void {
+            return w.runArm(encode_old, batch);
+        }
+        fn runNew(w: *@This(), batch: usize) anyerror!void {
+            return w.runArm(encode_new, batch);
+        }
+    };
+    var w: W = .{ .qs_ctx = qs_ctx, .inner = ctx };
+    const row = try mb.timePairGatedBatchedSubmit(allocator, label, &w, W.runOld, W.runNew, parity_outputs, cfg);
+    _ = gate.record(row);
+    return row;
+}
+
+/// Runs one per-row speed check for arms that submit their own batched command buffer(s)
+/// (`submit_old_batch(ctx, batch)` / `submit_new_batch(ctx, batch)`).
+pub fn runStandardSubmitRow(
+    allocator: std.mem.Allocator,
+    gate: *SpeedGate,
+    label: []const u8,
+    ctx: anytype,
+    comptime submit_old_batch: fn (@TypeOf(ctx), usize) anyerror!void,
+    comptime submit_new_batch: fn (@TypeOf(ctx), usize) anyerror!void,
+    parity_outputs: []const ParityBuffer,
+    cfg: GateConfig,
+) !GateRow {
+    if (comptime !has_microbench) return error.MicrobenchRequired;
+    const row = try mb.timePairGatedBatchedSubmit(allocator, label, ctx, submit_old_batch, submit_new_batch, parity_outputs, cfg);
+    _ = gate.record(row);
+    return row;
+}
+
+/// Convenience wrapper for multi-CB / unbatched submit arms (`batch = 1`, `min_cb_ns = 0`).
+pub fn runStandardSingleSubmitRow(
+    allocator: std.mem.Allocator,
+    gate: *SpeedGate,
+    label: []const u8,
+    ctx: anytype,
+    comptime submit_old: fn (@TypeOf(ctx)) anyerror!void,
+    comptime submit_new: fn (@TypeOf(ctx)) anyerror!void,
+    parity_outputs: []const ParityBuffer,
+    cfg: GateConfig,
+) !GateRow {
+    if (comptime !has_microbench) return error.MicrobenchRequired;
+    const row = try mb.timePairGatedSubmit(allocator, label, ctx, submit_old, submit_new, parity_outputs, cfg);
+    _ = gate.record(row);
+    return row;
+}
+
+/// Same-buffer 0-ULP parity check via `microbench_core` (fails closed without `-Dmicrobench`).
+pub fn verifySameBufferParitySubmit(
+    allocator: std.mem.Allocator,
+    ctx: anytype,
+    comptime run_a: fn (@TypeOf(ctx)) anyerror!void,
+    comptime run_b: fn (@TypeOf(ctx)) anyerror!void,
+    outputs: []const ParityBuffer,
+    label: []const u8,
+    opts: ParityOpts,
+) !void {
+    if (comptime !has_microbench) return error.MicrobenchRequired;
+    return mb.verifySameBufferParitySubmit(allocator, ctx, run_a, run_b, outputs, label, opts);
 }
 
 pub fn splitmix64(x: u64) u64 {
@@ -1966,54 +2052,54 @@ test "host: float16 GuardedTensor checks exactness, mismatches, guard tails, and
     try std.testing.expectError(error.GuardTailCorrupted, verifyAllOutputsControlWith(&outs, .alt, "f16_alt_guard"));
 }
 
-test "host: classifyRowSpeed and SpeedGateTracker enforce weighted>=0.98x, row loss<=1ms, and fail closed on invalid timings" {
-    // Valid per-row classifications:
-    // - ratio >= 0.98 -> pass (even if high call count produces > 1ms jitter, e.g. 54.0 vs 54.4 us x 3000)
-    try std.testing.expectEqual(SpeedClass.pass, classifyRowSpeed(10.0, 10.0, 100.0));
-    try std.testing.expectEqual(SpeedClass.pass, classifyRowSpeed(9.8, 10.0, 100.0));
-    try std.testing.expectEqual(SpeedClass.pass, classifyRowSpeed(54.0, 54.4, 3000.0)); // 0.993x, +1.2ms noise -> PASS
-    // - ratio < 0.98 with loss <= 1000us (1ms) -> warn (does not block by itself)
-    try std.testing.expectEqual(SpeedClass.warn_under_098, classifyRowSpeed(9.0, 10.0, 1000.0)); // loss = 1000.0us <= 1ms
-    // - ratio < 0.98 AND single row loss > 1000us (1ms) -> fail
-    try std.testing.expectEqual(SpeedClass.fail_row_loss_over_1ms, classifyRowSpeed(9.0, 10.0, 1001.0)); // 0.90x, loss = 1001.0us > 1ms
+test "host: standard speed gate interface fails closed without -Dmicrobench and enforces per-row rules with it" {
+    if (comptime !has_microbench) {
+        try std.testing.expectError(error.MicrobenchRequired, initSpeedGate());
+        try std.testing.expectError(error.MicrobenchRequired, doneSpeedGate());
+        var g: SpeedGate = .{ .quiet = true };
+        try std.testing.expectError(error.MicrobenchRequired, g.finish(1, "stub"));
+        return;
+    }
 
-    // Non-finite and degenerate timings/weights MUST fail closed!
-    try std.testing.expectEqual(SpeedClass.fail_invalid_timing, classifyRowSpeed(std.math.nan(f64), 10.0, 10.0));
-    try std.testing.expectEqual(SpeedClass.fail_invalid_timing, classifyRowSpeed(10.0, std.math.inf(f64), 10.0));
-    try std.testing.expectEqual(SpeedClass.fail_invalid_timing, classifyRowSpeed(0.0, 0.0, 10.0));
-    try std.testing.expectEqual(SpeedClass.fail_invalid_timing, classifyRowSpeed(10.0, 0.0, 10.0));
-    try std.testing.expectEqual(SpeedClass.fail_invalid_timing, classifyRowSpeed(-5.0, 5.0, 10.0));
-    try std.testing.expectEqual(SpeedClass.fail_invalid_timing, classifyRowSpeed(10.0, 10.0, 0.0));
+    // With -Dmicrobench supplied, SpeedGate enforces every row alone (no weights, no offsetting, 0.5% noise cap).
+    const mk = struct {
+        fn row(label: []const u8, old_ns: f64, new_ns: f64, loss: f64, noise: f64) GateRow {
+            const v = mb.classifyGateMetrics(old_ns, new_ns, loss, noise, mb.default_gate_max_noise, 16, mb.default_gate_rounds);
+            return .{
+                .label = label,
+                .old_ns = old_ns,
+                .new_ns = new_ns,
+                .diff_ns = new_ns - old_ns,
+                .median_loss = loss,
+                .noise = noise,
+                .max_noise = mb.default_gate_max_noise,
+                .old_iqr_frac = 0.001,
+                .new_iqr_frac = 0.001,
+                .batch = 16,
+                .rounds = mb.default_gate_rounds,
+                .attempts = 1,
+                .verdict = v,
+            };
+        }
+    }.row;
 
-    // Rule (b): one row losing > 1.0 ms MUST fail finish() even when weighted ratio > 1.0x!
-    var loss_t: SpeedGateTracker = .{};
-    _ = loss_t.recordRow(1, "fast_row", "v2_fast", 20.0, 10.0, 1000.0); // saves 10ms
-    _ = loss_t.recordRow(2, "loss_row", "v2_loss", 9.0, 10.0, 1500.0); // loses 1.5ms -> FAIL
-    try std.testing.expectEqual(@as(usize, 1), loss_t.failed_rows);
-    try std.testing.expectError(error.SpeedGateRegression, loss_t.finish(2, "loss_test"));
+    // A planted 1% slow row beside a 10x faster row MUST STILL FAIL.
+    var g_bad: SpeedGate = .{ .quiet = true };
+    _ = g_bad.record(mk("fast_row", 1_000_000, 100_000, -0.90, 0.001));
+    _ = g_bad.record(mk("slow_1pct", 10_000, 10_100, 0.010, 0.003));
+    try std.testing.expectError(error.SpeedGateRegression, g_bad.finish(2, "no_offset"));
 
-    // Rule (a): weighted ratio < 0.98x MUST fail finish() even when no single row loses > 1.0 ms!
-    var group_slow_t: SpeedGateTracker = .{};
-    _ = group_slow_t.recordRow(1, "row_a", "v2_a", 9.5, 10.0, 100.0); // loses 0.05ms, ratio 0.95x -> WARN
-    _ = group_slow_t.recordRow(2, "row_b", "v2_b", 9.6, 10.0, 100.0); // loses 0.04ms, ratio 0.96x -> WARN
-    try std.testing.expectEqual(@as(usize, 0), group_slow_t.failed_rows);
-    try std.testing.expectEqual(@as(usize, 2), group_slow_t.warn_rows);
-    try std.testing.expectError(error.SpeedGateRegression, group_slow_t.finish(2, "group_slow_test"));
+    // Noise > 0.5% MUST FAIL even when faster.
+    var g_noisy: SpeedGate = .{ .quiet = true };
+    _ = g_noisy.record(mk("noisy_fast", 10_000, 8_000, -0.20, 0.006));
+    try std.testing.expectError(error.SpeedGateNoiseTooHigh, g_noisy.finish(1, "noisy_fail"));
 
-    // Passing case: one tiny row < 0.98x (loss <= 1ms) + strong group weighted ratio >= 0.98x -> PASS!
-    var pass_t: SpeedGateTracker = .{};
-    _ = pass_t.recordRow(1, "big_fast", "v2_big", 12.0, 10.0, 1000.0); // saves 2.0ms
-    _ = pass_t.recordRow(2, "tiny_slow", "v2_tiny", 9.0, 10.0, 50.0); // loses 0.05ms <= 1ms -> WARN
-    try std.testing.expectEqual(@as(usize, 0), pass_t.failed_rows);
-    try std.testing.expectEqual(@as(usize, 1), pass_t.warn_rows);
-    try pass_t.finish(2, "pass_ok");
-    try std.testing.expectError(error.IncompleteGateRowCount, pass_t.finish(3, "incomplete_fail"));
-
-    // NaN timer row MUST fail finish()!
-    var nan_t: SpeedGateTracker = .{};
-    _ = nan_t.recordRow(1, "zero_timer", "v2_zero", 0.0, 0.0, 10.0);
-    try std.testing.expectEqual(@as(usize, 1), nan_t.failed_rows);
-    try std.testing.expectError(error.SpeedGateRegression, nan_t.finish(1, "nan_test"));
+    // Equal / noise-within-limit rows PASS; incomplete row count fails closed.
+    var g_ok: SpeedGate = .{ .quiet = true };
+    _ = g_ok.record(mk("ok1", 10_000, 10_020, 0.002, 0.003));
+    _ = g_ok.record(mk("ok2", 10_000, 9_500, -0.05, 0.002));
+    try g_ok.finish(2, "ok");
+    try std.testing.expectError(error.IncompleteGateRowCount, g_ok.finish(3, "incomplete"));
 }
 
 test "host: single TSV-generated MATH_MODE reader positive and negative cases" {

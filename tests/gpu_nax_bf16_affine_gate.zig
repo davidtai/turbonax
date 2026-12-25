@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! GPU 0-ULP Parity, Independent f64 Oracle, Compiled GPU Mutants, AOT `rt_jit == 0` Check,
-//! and Paired A/B/B/A (+ 8-fresh-pipeline shuffled retry) Speed Gate for `turbonax_nax_bf16`
+//! and Standard Speed Gate for `turbonax_nax_bf16`
 //! against Apple MLX 0.33.0's own vendored affine kernels (`qs.metal_units`).
 
 const std = @import("std");
@@ -13,22 +13,8 @@ const affine_matmul = nax_bf16.affine_matmul;
 const affine_dequant = nax_bf16.affine_dequant;
 const embed_gather = nax_bf16.embed_gather;
 
-const MIN_WARMUP_US: f64 = 60_000.0;
-const RETRY_COPIES_PER_ARM: usize = 8;
-const RETRY_PALINDROME_ROUNDS: usize = 4;
-const RETRY_PALINDROME_ITERS: usize = 2;
-
 fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;
-}
-
-fn fnv1a64(bytes: []const u8) u64 {
-    var h: u64 = 0xcbf29ce484222325;
-    for (bytes) |b| {
-        h ^= b;
-        h *%= 0x100000001b3;
-    }
-    return h;
 }
 
 fn fillDeterministicU32(dst: []u32, seed: u64) void {
@@ -855,67 +841,7 @@ fn runDqThinParityCase(ctx: *qs.Context, label: []const u8, fmt: AffineFormat, m
     std.debug.print("  [DQ-THIN PARITY OK] {s}: 0-ULP vs stock prefillDqGemm, f64=OK, rt_jit=0\n", .{label});
 }
 
-// ── Paired A/B/B/A Timing with >= 60 ms Balanced Warmup + 8-Fresh-Pipeline Shuffled Retry ──
-
-const TimingPair = struct {
-    v1_us: f64,
-    v2_us: f64,
-};
-
-fn timeSingleCommandBufferUs(
-    comptime ArmFn: type,
-    ctx: *qs.Context,
-    arm: ArmFn,
-    arg: anytype,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    try arm(&enc, arg);
-    enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-}
-
-fn timePairedAbba(
-    comptime Arm1Fn: type,
-    comptime Arm2Fn: type,
-    ctx: *qs.Context,
-    arm1: Arm1Fn,
-    arg1: anytype,
-    arm2: Arm2Fn,
-    arg2: anytype,
-) !TimingPair {
-    // Balanced >= 60 ms warmup (at least ABBA_WARMUP pairs)
-    var warm_us: f64 = 0.0;
-    var warm_n: usize = 0;
-    while (warm_n < harness.ABBA_WARMUP or warm_us < MIN_WARMUP_US) : (warm_n += 1) {
-        warm_us += try timeSingleCommandBufferUs(Arm1Fn, ctx, arm1, arg1);
-        warm_us += try timeSingleCommandBufferUs(Arm2Fn, ctx, arm2, arg2);
-        if (warm_n >= 1000) break;
-    }
-
-    var s1: [harness.ABBA_CALLS_PER_ARM]f64 = undefined;
-    var s2: [harness.ABBA_CALLS_PER_ARM]f64 = undefined;
-    var n1: usize = 0;
-    var n2: usize = 0;
-    for (0..harness.ABBA_ROUNDS) |_| {
-        for (0..harness.ABBA_ITERS_PER_ROUND) |_| {
-            s1[n1] = try timeSingleCommandBufferUs(Arm1Fn, ctx, arm1, arg1);
-            n1 += 1;
-            s2[n2] = try timeSingleCommandBufferUs(Arm2Fn, ctx, arm2, arg2);
-            n2 += 1;
-        }
-        for (0..harness.ABBA_ITERS_PER_ROUND) |_| {
-            s2[n2] = try timeSingleCommandBufferUs(Arm2Fn, ctx, arm2, arg2);
-            n2 += 1;
-            s1[n1] = try timeSingleCommandBufferUs(Arm1Fn, ctx, arm1, arg1);
-            n1 += 1;
-        }
-    }
-    return .{
-        .v1_us = harness.medianUs(&s1),
-        .v2_us = harness.medianUs(&s2),
-    };
-}
+// ── Standard Per-Row Speed Gate (microbench_core via gpu_gate_harness.zig) ──
 
 const GateMatmulRow = struct {
     row_line: u32,
@@ -927,7 +853,7 @@ const GateMatmulRow = struct {
     calls: f64,
 };
 
-fn runGateMatmulRow(allocator: std.mem.Allocator, ctx: *qs.Context, row: GateMatmulRow, tracker: *harness.SpeedGateTracker, seed: u64) !void {
+fn runGateMatmulRow(allocator: std.mem.Allocator, ctx: *qs.Context, row: GateMatmulRow, gate: *harness.SpeedGate, seed: u64) !void {
     const w_cols = row.fmt.packedWordsPerRow(row.k);
     const g_cols = row.fmt.groupsPerRow(row.k);
 
@@ -994,10 +920,13 @@ fn runGateMatmulRow(allocator: std.mem.Allocator, ctx: *qs.Context, row: GateMat
     const mis = try harness.assertGuardedEqualAndUntouched(y1.gt, y2.gt, row.name);
     if (mis != 0) return error.ParityMismatch;
 
-    const Arm1Arg = struct {
+    const MatmulTimingCtx = struct {
         spec: *const StockKernelSpec,
-        pso: qs.Pipeline,
-        acc: ?qs.Pipeline,
+        stock_pso: qs.Pipeline,
+        stock_acc: ?qs.Pipeline,
+        plan: affine_matmul.AffineMatmulPlan,
+        v2_pso: qs.Pipeline,
+        v2_acc: ?qs.Pipeline,
         x: qs.Tensor,
         wq: qs.Tensor,
         ws: qs.Tensor,
@@ -1007,144 +936,36 @@ fn runGateMatmulRow(allocator: std.mem.Allocator, ctx: *qs.Context, row: GateMat
         m: u32,
         n: u32,
         k: u32,
+
+        fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+            try encodeStockMatmulWithPso(enc, self.spec, self.stock_pso, self.stock_acc, self.x, self.wq, self.ws, self.wb, self.y, self.sc, self.m, self.n, self.k);
+        }
+        fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+            try affine_matmul.encodeAffineMatmulWithPlanAndPso(enc, self.plan, self.v2_pso, self.v2_acc, self.x, self.wq, self.ws, self.wb, self.y, self.sc);
+        }
     };
-    const Arm2Arg = struct {
-        plan: affine_matmul.AffineMatmulPlan,
-        pso: qs.Pipeline,
-        acc: ?qs.Pipeline,
-        x: qs.Tensor,
-        wq: qs.Tensor,
-        ws: qs.Tensor,
-        wb: qs.Tensor,
-        y: qs.Tensor,
-        sc: ?qs.Tensor,
+    const tctx: MatmulTimingCtx = .{
+        .spec = &stock_spec,
+        .stock_pso = stock_pso,
+        .stock_acc = stock_acc,
+        .plan = plan,
+        .v2_pso = v2_pso,
+        .v2_acc = v2_acc,
+        .x = x.t,
+        .wq = w_q.t,
+        .ws = w_s.t,
+        .wb = w_b.t,
+        .y = y2.t,
+        .sc = if (sc2) |s| s.t else null,
+        .m = row.m,
+        .n = row.n,
+        .k = row.k,
     };
-    const run1 = struct {
-        fn f(enc: *qs.Encoder, a: Arm1Arg) !void {
-            try encodeStockMatmulWithPso(enc, a.spec, a.pso, a.acc, a.x, a.wq, a.ws, a.wb, a.y, a.sc, a.m, a.n, a.k);
-        }
-    }.f;
-    const run2 = struct {
-        fn f(enc: *qs.Encoder, a: Arm2Arg) !void {
-            try affine_matmul.encodeAffineMatmulWithPlanAndPso(enc, a.plan, a.pso, a.acc, a.x, a.wq, a.ws, a.wb, a.y, a.sc);
-        }
-    }.f;
-
-    var tp = try timePairedAbba(
-        @TypeOf(run1),
-        @TypeOf(run2),
-        ctx,
-        run1,
-        Arm1Arg{ .spec = &stock_spec, .pso = stock_pso, .acc = stock_acc, .x = x.t, .wq = w_q.t, .ws = w_s.t, .wb = w_b.t, .y = y1.t, .sc = if (sc1) |s| s.t else null, .m = row.m, .n = row.n, .k = row.k },
-        run2,
-        Arm2Arg{ .plan = plan, .pso = v2_pso, .acc = v2_acc, .x = x.t, .wq = w_q.t, .ws = w_s.t, .wb = w_b.t, .y = y2.t, .sc = if (sc2) |s| s.t else null },
-    );
-
-    // 8-fresh-pipeline shuffled retry if initial ratio < 0.98x
-    if (harness.computeSpeedRatio(tp.v1_us, tp.v2_us) < 0.98) {
-        std.debug.print("  [RETRY-8PIPE] {s}: initial v1={d:.2}us v2={d:.2}us ({d:.3}x) -> 8 fresh pipelines/arm shuffled\n", .{
-            row.name, tp.v1_us, tp.v2_us, harness.computeSpeedRatio(tp.v1_us, tp.v2_us),
-        });
-        const TOTAL: usize = RETRY_COPIES_PER_ARM * 2;
-        const Job = struct { is_v2: bool, copy_idx: usize };
-        var jobs: [TOTAL]Job = undefined;
-        for (0..RETRY_COPIES_PER_ARM) |c| {
-            jobs[c] = .{ .is_v2 = false, .copy_idx = c };
-            jobs[RETRY_COPIES_PER_ARM + c] = .{ .is_v2 = true, .copy_idx = c };
-        }
-        var rng = harness.splitmix64(seed ^ fnv1a64(row.name));
-        var sh_i: usize = TOTAL;
-        while (sh_i > 1) {
-            sh_i -= 1;
-            rng = harness.splitmix64(rng +% 0x9E3779B97F4A7C15);
-            const sh_j: usize = @intCast(rng % (sh_i + 1));
-            const tmp = jobs[sh_i];
-            jobs[sh_i] = jobs[sh_j];
-            jobs[sh_j] = tmp;
-        }
-        var rcs: [TOTAL]qs.PipelineCache = undefined;
-        for (0..TOTAL) |ci| rcs[ci] = qs.PipelineCache.init(allocator);
-        defer for (&rcs) |*rc| rc.deinit();
-
-        const Inst = struct { is_v2: bool, copy_idx: usize, pso: qs.Pipeline, acc: ?qs.Pipeline };
-        var insts: [TOTAL]Inst = undefined;
-        const stock_src = qs.metal_units.get(stock_spec.unit).source;
-        const stock_acc_src = qs.metal_units.get(.qs_mlx_nax_splitk_accum).source;
-        for (jobs, 0..) |job, ord| {
-            if (job.is_v2) {
-                insts[ord] = .{
-                    .is_v2 = true,
-                    .copy_idx = job.copy_idx,
-                    .pso = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], plan.bundle.msl_source.?, plan.bundle.fn_name_z, plan.bundle.math_mode, true, row.name, "v2", job.copy_idx, ord),
-                    .acc = if (plan.accum_bundle) |ab|
-                        try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], ab.msl_source.?, ab.fn_name_z, ab.math_mode, true, row.name, "v2_acc", job.copy_idx, ord)
-                    else
-                        null,
-                };
-            } else {
-                insts[ord] = .{
-                    .is_v2 = false,
-                    .copy_idx = job.copy_idx,
-                    .pso = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], stock_src, stock_spec.fnNameZ(), .mlx_safe, false, row.name, "v1", job.copy_idx, ord),
-                    .acc = if (stock_spec.split_k > 1)
-                        try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord], stock_acc_src, "qs_mlx_gemm_splitk_accum_bf16_f32", .mlx_safe, false, row.name, "v1_acc", job.copy_idx, ord)
-                    else
-                        null,
-                };
-            }
-        }
-        for (0..TOTAL) |i| for (i + 1..TOTAL) |j| {
-            if (@intFromPtr(insts[i].pso.raw) == @intFromPtr(insts[j].pso.raw)) return error.DuplicateRetryPipelineHandle;
-        };
-
-        const N_SAMP: usize = RETRY_PALINDROME_ROUNDS * RETRY_PALINDROME_ITERS * 2;
-        var samples: [TOTAL][N_SAMP]f64 = undefined;
-        var counts: [TOTAL]usize = @splat(0);
-        for (0..RETRY_PALINDROME_ROUNDS) |_| {
-            for (insts, 0..) |inst, idx| {
-                for (0..RETRY_PALINDROME_ITERS) |_| {
-                    samples[idx][counts[idx]] = if (inst.is_v2)
-                        try timeSingleCommandBufferUs(@TypeOf(run2), ctx, run2, Arm2Arg{ .plan = plan, .pso = inst.pso, .acc = inst.acc, .x = x.t, .wq = w_q.t, .ws = w_s.t, .wb = w_b.t, .y = y2.t, .sc = if (sc2) |s| s.t else null })
-                    else
-                        try timeSingleCommandBufferUs(@TypeOf(run1), ctx, run1, Arm1Arg{ .spec = &stock_spec, .pso = inst.pso, .acc = inst.acc, .x = x.t, .wq = w_q.t, .ws = w_s.t, .wb = w_b.t, .y = y1.t, .sc = if (sc1) |s| s.t else null, .m = row.m, .n = row.n, .k = row.k });
-                    counts[idx] += 1;
-                }
-            }
-            var rev: usize = TOTAL;
-            while (rev > 0) {
-                rev -= 1;
-                const inst = insts[rev];
-                for (0..RETRY_PALINDROME_ITERS) |_| {
-                    samples[rev][counts[rev]] = if (inst.is_v2)
-                        try timeSingleCommandBufferUs(@TypeOf(run2), ctx, run2, Arm2Arg{ .plan = plan, .pso = inst.pso, .acc = inst.acc, .x = x.t, .wq = w_q.t, .ws = w_s.t, .wb = w_b.t, .y = y2.t, .sc = if (sc2) |s| s.t else null })
-                    else
-                        try timeSingleCommandBufferUs(@TypeOf(run1), ctx, run1, Arm1Arg{ .spec = &stock_spec, .pso = inst.pso, .acc = inst.acc, .x = x.t, .wq = w_q.t, .ws = w_s.t, .wb = w_b.t, .y = y1.t, .sc = if (sc1) |s| s.t else null, .m = row.m, .n = row.n, .k = row.k });
-                    counts[rev] += 1;
-                }
-            }
-        }
-        var v1_meds: [RETRY_COPIES_PER_ARM]f64 = undefined;
-        var v2_meds: [RETRY_COPIES_PER_ARM]f64 = undefined;
-        var nv1: usize = 0;
-        var nv2: usize = 0;
-        for (insts, 0..) |inst, idx| {
-            const med = harness.medianUs(samples[idx][0..N_SAMP]);
-            std.debug.print("    pipe[{s}#{d} ord={d}]: {d:.2}us\n", .{ if (inst.is_v2) "v2" else "v1", inst.copy_idx, idx, med });
-            if (inst.is_v2) {
-                v2_meds[nv2] = med;
-                nv2 += 1;
-            } else {
-                v1_meds[nv1] = med;
-                nv1 += 1;
-            }
-        }
-        tp = .{ .v1_us = harness.medianUs(&v1_meds), .v2_us = harness.medianUs(&v2_meds) };
-    }
-
-    _ = tracker.recordRow(row.row_line, row.name, plan.bundle.fn_name_z, tp.v1_us, tp.v2_us, row.calls);
+    const parity_bufs = [_]harness.ParityBuffer{harness.parityBuffer("y", y2.t)};
+    _ = try harness.runStandardSpeedRow(allocator, gate, ctx, row.name, &tctx, MatmulTimingCtx.runOld, MatmulTimingCtx.runNew, &parity_bufs, .{});
 }
 
-fn runGateEmbedRow(allocator: std.mem.Allocator, ctx: *qs.Context, row_line: u32, name: []const u8, fmt: AffineFormat, vocab: u32, m: u32, k: u32, calls: f64, tracker: *harness.SpeedGateTracker, seed: u64) !void {
+fn runGateEmbedRow(allocator: std.mem.Allocator, ctx: *qs.Context, name: []const u8, fmt: AffineFormat, vocab: u32, m: u32, k: u32, gate: *harness.SpeedGate, seed: u64) !void {
     const w_cols = fmt.packedWordsPerRow(k);
     const g_cols = fmt.groupsPerRow(k);
 
@@ -1204,101 +1025,45 @@ fn runGateEmbedRow(allocator: std.mem.Allocator, ctx: *qs.Context, row_line: u32
     const mis = try harness.assertGuardedEqualAndUntouched(o1.gt, o2.gt, name);
     if (mis != 0) return error.ParityMismatch;
 
-    const Arm1Arg = struct { pso: qs.Pipeline, fmt: AffineFormat, wq: qs.Tensor, ws: qs.Tensor, wb: qs.Tensor, out: qs.Tensor, m: u32, k: u32 };
-    const Arm2Arg = struct { pso: qs.Pipeline, fmt: AffineFormat, toks: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, wb: qs.Tensor, out: qs.Tensor };
-    const run1 = struct {
-        fn f(enc: *qs.Encoder, a: Arm1Arg) !void {
-            try encodeStockDequantWithPso(enc, a.pso, a.fmt, a.wq, a.ws, a.wb, a.out, a.m, a.k);
-        }
-    }.f;
-    const run2 = struct {
-        fn f(enc: *qs.Encoder, a: Arm2Arg) !void {
-            _ = try embed_gather.encodeAffineEmbedGatherWithPso(enc, a.pso, a.fmt, a.toks, a.wq, a.ws, a.wb, a.out);
-        }
-    }.f;
+    const EmbedTimingCtx = struct {
+        dq_pso: qs.Pipeline,
+        v2_pso: qs.Pipeline,
+        fmt: AffineFormat,
+        toks: qs.Tensor,
+        sub_wq: qs.Tensor,
+        sub_ws: qs.Tensor,
+        sub_wb: qs.Tensor,
+        wq: qs.Tensor,
+        ws: qs.Tensor,
+        wb: qs.Tensor,
+        out: qs.Tensor,
+        m: u32,
+        k: u32,
 
-    var tp = try timePairedAbba(
-        @TypeOf(run1),
-        @TypeOf(run2),
-        ctx,
-        run1,
-        Arm1Arg{ .pso = dq_pso, .fmt = fmt, .wq = sub_wq.t, .ws = sub_ws.t, .wb = sub_wb.t, .out = o1.t, .m = m, .k = k },
-        run2,
-        Arm2Arg{ .pso = v2_pso, .fmt = fmt, .toks = toks.t, .wq = w_q.t, .ws = w_s.t, .wb = w_b.t, .out = o2.t },
-    );
-
-    if (harness.computeSpeedRatio(tp.v1_us, tp.v2_us) < 0.98) {
-        std.debug.print("  [RETRY-8PIPE] {s}: initial v1={d:.2}us v2={d:.2}us ({d:.3}x) -> 8 fresh pipelines/arm shuffled\n", .{
-            name, tp.v1_us, tp.v2_us, harness.computeSpeedRatio(tp.v1_us, tp.v2_us),
-        });
-        const TOTAL: usize = RETRY_COPIES_PER_ARM * 2;
-        var rcs: [TOTAL]qs.PipelineCache = undefined;
-        for (0..TOTAL) |ci| rcs[ci] = qs.PipelineCache.init(allocator);
-        defer for (&rcs) |*rc| rc.deinit();
-
-        var dq_name_buf: [96]u8 = undefined;
-        const dq_fn_z = stockDequantFnName(fmt, &dq_name_buf);
-        const dq_src = qs.metal_units.get(.kg_ops_dequantize_mlx).source;
-
-        const Inst = struct { is_v2: bool, copy_idx: usize, pso: qs.Pipeline };
-        var insts: [TOTAL]Inst = undefined;
-        for (0..RETRY_COPIES_PER_ARM) |ci| {
-            const ord1 = ci * 2;
-            const ord2 = ci * 2 + 1;
-            const swap = (ci & 1) != 0;
-            insts[ord1] = if (!swap)
-                .{ .is_v2 = false, .copy_idx = ci, .pso = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord1], dq_src, dq_fn_z, .mlx_safe, false, name, "v1", ci, ord1) }
-            else
-                .{ .is_v2 = true, .copy_idx = ci, .pso = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord1], emb_bundle.msl_source.?, emb_bundle.fn_name_z, emb_bundle.math_mode, true, name, "v2", ci, ord1) };
-            insts[ord2] = if (!swap)
-                .{ .is_v2 = true, .copy_idx = ci, .pso = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord2], emb_bundle.msl_source.?, emb_bundle.fn_name_z, emb_bundle.math_mode, true, name, "v2", ci, ord2) }
-            else
-                .{ .is_v2 = false, .copy_idx = ci, .pso = try compileFreshRetryPipeline(allocator, ctx.dev, &rcs[ord2], dq_src, dq_fn_z, .mlx_safe, false, name, "v1", ci, ord2) };
+        fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+            try encodeStockDequantWithPso(enc, self.dq_pso, self.fmt, self.sub_wq, self.sub_ws, self.sub_wb, self.out, self.m, self.k);
         }
-        const N_SAMP: usize = RETRY_PALINDROME_ROUNDS * RETRY_PALINDROME_ITERS * 2;
-        var samples: [TOTAL][N_SAMP]f64 = undefined;
-        var counts: [TOTAL]usize = @splat(0);
-        for (0..RETRY_PALINDROME_ROUNDS) |_| {
-            for (insts, 0..) |inst, idx| {
-                for (0..RETRY_PALINDROME_ITERS) |_| {
-                    samples[idx][counts[idx]] = if (inst.is_v2)
-                        try timeSingleCommandBufferUs(@TypeOf(run2), ctx, run2, Arm2Arg{ .pso = inst.pso, .fmt = fmt, .toks = toks.t, .wq = w_q.t, .ws = w_s.t, .wb = w_b.t, .out = o2.t })
-                    else
-                        try timeSingleCommandBufferUs(@TypeOf(run1), ctx, run1, Arm1Arg{ .pso = inst.pso, .fmt = fmt, .wq = sub_wq.t, .ws = sub_ws.t, .wb = sub_wb.t, .out = o1.t, .m = m, .k = k });
-                    counts[idx] += 1;
-                }
-            }
-            var rev: usize = TOTAL;
-            while (rev > 0) {
-                rev -= 1;
-                const inst = insts[rev];
-                for (0..RETRY_PALINDROME_ITERS) |_| {
-                    samples[rev][counts[rev]] = if (inst.is_v2)
-                        try timeSingleCommandBufferUs(@TypeOf(run2), ctx, run2, Arm2Arg{ .pso = inst.pso, .fmt = fmt, .toks = toks.t, .wq = w_q.t, .ws = w_s.t, .wb = w_b.t, .out = o2.t })
-                    else
-                        try timeSingleCommandBufferUs(@TypeOf(run1), ctx, run1, Arm1Arg{ .pso = inst.pso, .fmt = fmt, .wq = sub_wq.t, .ws = sub_ws.t, .wb = sub_wb.t, .out = o1.t, .m = m, .k = k });
-                    counts[rev] += 1;
-                }
-            }
+        fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+            _ = try embed_gather.encodeAffineEmbedGatherWithPso(enc, self.v2_pso, self.fmt, self.toks, self.wq, self.ws, self.wb, self.out);
         }
-        var v1_meds: [RETRY_COPIES_PER_ARM]f64 = undefined;
-        var v2_meds: [RETRY_COPIES_PER_ARM]f64 = undefined;
-        var nv1: usize = 0;
-        var nv2: usize = 0;
-        for (insts, 0..) |inst, idx| {
-            const med = harness.medianUs(samples[idx][0..N_SAMP]);
-            std.debug.print("    pipe[{s}#{d} ord={d}]: {d:.2}us\n", .{ if (inst.is_v2) "v2" else "v1", inst.copy_idx, idx, med });
-            if (inst.is_v2) {
-                v2_meds[nv2] = med;
-                nv2 += 1;
-            } else {
-                v1_meds[nv1] = med;
-                nv1 += 1;
-            }
-        }
-        tp = .{ .v1_us = harness.medianUs(&v1_meds), .v2_us = harness.medianUs(&v2_meds) };
-    }
-    _ = tracker.recordRow(row_line, name, emb_bundle.fn_name_z, tp.v1_us, tp.v2_us, calls);
+    };
+    const tctx: EmbedTimingCtx = .{
+        .dq_pso = dq_pso,
+        .v2_pso = v2_pso,
+        .fmt = fmt,
+        .toks = toks.t,
+        .sub_wq = sub_wq.t,
+        .sub_ws = sub_ws.t,
+        .sub_wb = sub_wb.t,
+        .wq = w_q.t,
+        .ws = w_s.t,
+        .wb = w_b.t,
+        .out = o2.t,
+        .m = m,
+        .k = k,
+    };
+    const parity_bufs = [_]harness.ParityBuffer{harness.parityBuffer("out", o2.t)};
+    _ = try harness.runStandardSpeedRow(allocator, gate, ctx, name, &tctx, EmbedTimingCtx.runOld, EmbedTimingCtx.runNew, &parity_bufs, .{});
 }
 
 // ============================================================================
@@ -1436,17 +1201,20 @@ const OQ4E_LM_HEAD_M = [_]u32{ 1, 4, 8 };
 /// embed_tokens (Q8-G64, 248320 x 2048) gathers once per forward.
 const OQ4E_EMBED_M = [_]u32{ 1, 8, 512 };
 
-test "gpu-nax-bf16-affine-abba: M5 Ultra paired A/B/B/A speed gate vs MLX 0.33.0" {
+test "gpu-nax-bf16-affine-abba: standard speed gate vs MLX 0.33.0" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
 
     for (nax_bf16.allServedBundles()) |b| {
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, b);
     }
 
-    var tracker: harness.SpeedGateTracker = .{};
+    var gate: harness.SpeedGate = .{};
     var parity_failures: usize = 0;
     var row_line: u32 = 0;
     var name_buf: [96]u8 = undefined;
@@ -1455,7 +1223,7 @@ test "gpu-nax-bf16-affine-abba: M5 Ultra paired A/B/B/A speed gate vs MLX 0.33.0
         for (OQ4E_GATE_M) |m| {
             row_line += 1;
             const name = try std.fmt.bufPrint(&name_buf, "q{d}_g{d}_{s}_m{d}_{d}x{d}", .{ lin.fmt.bits, lin.fmt.group_size, lin.name, m, lin.n, lin.k });
-            runGateMatmulRow(allocator, &ctx, .{ .row_line = row_line, .name = name, .fmt = lin.fmt, .m = m, .n = lin.n, .k = lin.k, .calls = lin.per_forward }, &tracker, 0xA000 + @as(u64, row_line) * 29) catch |err| switch (err) {
+            runGateMatmulRow(allocator, &ctx, .{ .row_line = row_line, .name = name, .fmt = lin.fmt, .m = m, .n = lin.n, .k = lin.k, .calls = lin.per_forward }, &gate, 0xA000 + @as(u64, row_line) * 29) catch |err| switch (err) {
                 error.ParityMismatch => {
                     std.debug.print("  [GATE-PARITY-FAIL] L{d} {s}\n", .{ row_line, name });
                     parity_failures += 1;
@@ -1468,7 +1236,7 @@ test "gpu-nax-bf16-affine-abba: M5 Ultra paired A/B/B/A speed gate vs MLX 0.33.0
     for (OQ4E_LM_HEAD_M) |m| {
         row_line += 1;
         const name = try std.fmt.bufPrint(&name_buf, "q6_g64_lm_head_m{d}_248320x2048", .{m});
-        runGateMatmulRow(allocator, &ctx, .{ .row_line = row_line, .name = name, .fmt = q6_g64, .m = m, .n = 248320, .k = 2048, .calls = 1 }, &tracker, 0xA000 + @as(u64, row_line) * 29) catch |err| switch (err) {
+        runGateMatmulRow(allocator, &ctx, .{ .row_line = row_line, .name = name, .fmt = q6_g64, .m = m, .n = 248320, .k = 2048, .calls = 1 }, &gate, 0xA000 + @as(u64, row_line) * 29) catch |err| switch (err) {
             error.ParityMismatch => {
                 std.debug.print("  [GATE-PARITY-FAIL] L{d} {s}\n", .{ row_line, name });
                 parity_failures += 1;
@@ -1483,7 +1251,7 @@ test "gpu-nax-bf16-affine-abba: M5 Ultra paired A/B/B/A speed gate vs MLX 0.33.0
     for (OQ4E_EMBED_M) |m| {
         row_line += 1;
         const name = try std.fmt.bufPrint(&name_buf, "q8_g64_embed_m{d}_248320x2048", .{m});
-        runGateEmbedRow(allocator, &ctx, row_line, name, q8_g64, 248320, m, 2048, 1, &tracker, 0xB000 + @as(u64, m)) catch |err| switch (err) {
+        runGateEmbedRow(allocator, &ctx, name, q8_g64, 248320, m, 2048, &gate, 0xB000 + @as(u64, m)) catch |err| switch (err) {
             error.ParityMismatch => {
                 std.debug.print("  [GATE-PARITY-FAIL] L{d} {s}\n", .{ row_line, name });
                 parity_failures += 1;
@@ -1494,7 +1262,9 @@ test "gpu-nax-bf16-affine-abba: M5 Ultra paired A/B/B/A speed gate vs MLX 0.33.0
 
     const expected_rows = OQ4E_LINEARS.len * OQ4E_GATE_M.len + OQ4E_LM_HEAD_M.len + OQ4E_EMBED_M.len;
     std.debug.print("[GATE-PARITY-SUMMARY] rows={d} parity_failures={d}\n", .{ row_line, parity_failures });
-    const speed_result = tracker.finish(expected_rows - parity_failures, "nax_bf16_oq4e_affine_vs_mlx");
+    const speed_result = gate.finish(expected_rows - parity_failures, "nax_bf16_oq4e_affine_vs_mlx");
+    try harness.doneSpeedGate();
+    speed_done = true;
     if (parity_failures != 0) return error.ParityMismatch;
     try speed_result;
 }

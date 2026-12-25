@@ -26,7 +26,7 @@
 //!       L278: `encodeHint4lMoeRegdirectS2` vs `HINT4_MOE_MODE 37`
 //!   - Compiled GPU mutants across HC, QSA, and MoE (swapped slot, dropped last row, core math)
 //!     verified via `harness.runGpuMutantSuite` with dual-sentinel positive controls.
-//!   - Paired A/B/B/A speed gate across all 29 rows via `harness.SpeedGateTracker`.
+//!   - Standard per-row speed gate across all 29 rows via `harness.runStandardSpeedRow` (`-Dmicrobench=<dir>`).
 //!   - Zero `SkipZigTest`, zero `catch {}`, zero early returns.
 
 const std = @import("std");
@@ -146,52 +146,49 @@ fn dispatchV1Once(
     _ = try cb.commitAndWait();
 }
 
-const AbbaTiming = struct { v1_us: f64, v2_us: f64 };
+const SpeedRowReq = struct {
+    gate: *harness.SpeedGate,
+    label: []const u8,
+};
 
-fn timePairedAbba(
+const SpeedPairReq = struct {
+    gate: *harness.SpeedGate,
+    local_label: []const u8,
+    merge_label: []const u8,
+};
+
+fn runStandardRow(
+    allocator: std.mem.Allocator,
     ctx: *qs.Context,
+    req: SpeedRowReq,
     v1_ctx: anytype,
     comptime runV1: fn (*qs.Context, *qs.Encoder, @TypeOf(v1_ctx)) anyerror!void,
     v2_ctx: anytype,
     comptime runV2: fn (*qs.Context, *qs.Encoder, @TypeOf(v2_ctx)) anyerror!void,
-) !AbbaTiming {
-    const reps: usize = 8;
-    for (0..harness.ABBA_WARMUP) |_| {
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        try runV1(ctx, &enc, v1_ctx);
-        try runV2(ctx, &enc, v2_ctx);
-        enc.end();
-        _ = try cb.commitAndWait();
-    }
-    var v1_samples: [harness.ABBA_ROUNDS * 2]f64 = undefined;
-    var v2_samples: [harness.ABBA_ROUNDS * 2]f64 = undefined;
-    var n1: usize = 0;
-    var n2: usize = 0;
+) !void {
+    const Arm = struct {
+        c: *qs.Context,
+        v1: @TypeOf(v1_ctx),
+        v2: @TypeOf(v2_ctx),
 
-    for (0..harness.ABBA_ROUNDS) |_| {
-        inline for (.{ 0, 1, 1, 0 }) |arm| {
-            var cb = try ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            for (0..reps) |_| {
-                if (arm == 0) try runV1(ctx, &enc, v1_ctx) else try runV2(ctx, &enc, v2_ctx);
-            }
-            enc.end();
-            const t = try cb.commitAndWait();
-            const per_us = (t.elapsedMs() * 1000.0) / @as(f64, @floatFromInt(reps));
-            if (arm == 0) {
-                v1_samples[n1] = per_us;
-                n1 += 1;
-            } else {
-                v2_samples[n2] = per_us;
-                n2 += 1;
-            }
+        fn encOld(self: @This(), enc: *qs.Encoder) anyerror!void {
+            return runV1(self.c, enc, self.v1);
         }
-    }
-    return .{
-        .v1_us = harness.medianUs(v1_samples[0..n1]),
-        .v2_us = harness.medianUs(v2_samples[0..n2]),
+        fn encNew(self: @This(), enc: *qs.Encoder) anyerror!void {
+            return runV2(self.c, enc, self.v2);
+        }
     };
+    _ = try harness.runStandardSpeedRow(
+        allocator,
+        req.gate,
+        ctx,
+        req.label,
+        Arm{ .c = ctx, .v1 = v1_ctx, .v2 = v2_ctx },
+        Arm.encOld,
+        Arm.encNew,
+        &.{},
+        .{},
+    );
 }
 
 fn fillBf16(t: qs.Tensor, rnd: std.Random, scale: f32) void {
@@ -510,8 +507,8 @@ fn runHcSmallMNormQuant(
     with_write: bool,
     with_inj: bool,
     use_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const hc_c: u32 = 4;
     const hid: u32 = 2048;
@@ -637,9 +634,9 @@ fn runHcSmallMNormQuant(
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(xs_v1, xs_v2, "hc21.xs"));
     if (with_inj) try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(injp_v1.?, injp_v2.?, "hc21.inj_part"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = ins_buf[0..n_in], .outs = outs_buf[0..n_out], .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: hc.legacy_hc.HcSmallMNormQuantSpec) !void {
             _ = try hc.legacy_hc.encodeHcSmallMNormQuant(c.dev, &c.pipelines, e, s);
         }
@@ -655,8 +652,8 @@ fn runHcSmallMDownSplitK(
     bm: u32,
     split_k: u32,
     use_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const k_tot: u32 = 8192;
     const n_down: u32 = 256;
@@ -706,9 +703,9 @@ fn runHcSmallMDownSplitK(
     try dispatchV1Once(ctx, &v1, &ins, &outs, grid, tg);
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(dp_v1, dp_v2, "hc22.down_part"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: hc.legacy_hc.HcSmallMDownSplitKF16Spec) !void {
             _ = try hc.legacy_hc.encodeHcSmallMDownSplitKF16(c.dev, &c.pipelines, e, s);
         }
@@ -724,8 +721,8 @@ fn runHcSmallMSiluQuantRf(
     split_k: u32,
     with_inj: bool,
     use_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const down_part = try allocInputTensor(arena, &.{ @intCast(split_k), @intCast(m_rows), 256 }, .float16, use_offset);
     const inj_part: ?qs.Tensor = if (with_inj) try allocInputTensor(arena, &.{ 4, @intCast(m_rows), 4 }, .float32, use_offset) else null;
@@ -781,9 +778,9 @@ fn runHcSmallMSiluQuantRf(
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(as_v1, as_v2, "hc23.act_s"));
     if (with_inj) try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(inj_v1.?, inj_v2.?, "hc23.inj"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = ins, .outs = outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: hc.legacy_hc.HcSmallMSiluQuantRfF16Spec) !void {
             _ = try hc.legacy_hc.encodeHcSmallMSiluQuantRfF16(c.dev, &c.pipelines, e, s);
         }
@@ -799,8 +796,8 @@ fn runHcNormRotDown(
     bm: u32,
     with_write: bool,
     use_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const h_in = try allocInputTensor(arena, &.{ @intCast(m_rows), 4, 2048 }, .bfloat16, use_offset);
     const norm_w = try allocInputTensor(arena, &.{ 4, 2048 }, .bfloat16, use_offset);
@@ -892,9 +889,9 @@ fn runHcNormRotDown(
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(dp_v1, dp_v2, "hc8.down_part"));
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(ip_v1, ip_v2, "hc8.inj_part"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = ins, .outs = outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: hc.legacy_hc.HcNormRotDownSpec) !void {
             _ = try hc.legacy_hc.encodeHcNormRotDown(c.dev, &c.pipelines, e, s);
         }
@@ -910,8 +907,8 @@ fn runHcSiluRotUpMix2(
     bm: u32,
     with_inj: bool,
     use_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const down_part = try allocInputTensor(arena, &.{ @intCast(m_rows), 4, 256 }, .float32, use_offset);
     const up_q = try allocInputTensor(arena, &.{ 8192, 256 }, .int8, use_offset);
@@ -986,9 +983,9 @@ fn runHcSiluRotUpMix2(
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(mix_v1, mix_v2, "hc3.mixed"));
     if (with_inj) try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(inj_v1.?, inj_v2.?, "hc3.inj"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = ins, .outs = outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: hc.legacy_hc.HcSiluRotUpMix2Spec) !void {
             _ = try hc.legacy_hc.encodeHcSiluRotUpMix2(c.dev, &c.pipelines, e, s);
         }
@@ -1002,8 +999,8 @@ fn runHcUpMixPrefillFromHDbRule7(
     rnd: std.Random,
     m_rows: u32,
     use_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const act_q = try allocInputTensor(arena, &.{ @intCast(m_rows), 256 }, .int8, use_offset);
     const act_s = try allocInputTensor(arena, &.{@intCast(m_rows)}, .float32, use_offset);
@@ -1072,9 +1069,9 @@ fn runHcUpMixPrefillFromHDbRule7(
     try dispatchV1Once(ctx, &v1, &ins, &outs, grid, tg);
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(mix_v1, mix_v2, "hc6_db_L270.mixed"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: hc.up_mix_prefill.HcUpMixPrefillFromHSpec) !void {
             _ = try hc.up_mix_prefill.encodeHcUpMixPrefillFromH(c.dev, &c.pipelines, e, s);
         }
@@ -1096,8 +1093,8 @@ fn runQsaPrefillQkvPrep(
     strided: bool,
     strided_w: bool,
     use_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const hq: u32 = 16;
     const hk: u32 = 2;
@@ -1225,9 +1222,9 @@ fn runQsaPrefillQkvPrep(
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(ok_v1, ok_v2, "qsa26.ok"));
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(ov_v1, ov_v2, "qsa26.ov"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: qsa.legacy_qsa.AttnPrefillQkvPrepBf16Spec) !void {
             _ = try qsa.legacy_qsa.encodeAttnPrefillQkvPrepBf16(c.dev, &c.pipelines, e, s);
         }
@@ -1243,8 +1240,8 @@ fn runQsaSmallSParts(
     kv_len: u32,
     kb: u32,
     view_mode: QsaViewMode,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const hq: u32 = 16;
     const hk: u32 = 2;
@@ -1383,9 +1380,9 @@ fn runQsaSmallSParts(
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(pacc_v1, pacc_v2, "qsa9.pacc"));
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(pml_v1, pml_v2, "qsa9.pml"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: qsa.legacy_qsa.SmallSPartsSpec) !void {
             _ = try qsa.legacy_qsa.encodeSmallSParts(c.dev, &c.pipelines, e, s);
         }
@@ -1404,8 +1401,8 @@ fn runQsaTreeDecodeParts(
     tree_mode: bool,
     nb_blk_limit: i32,
     view_mode: QsaViewMode,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const hk: u32 = 2;
     const hq: u32 = 16;
@@ -1575,9 +1572,9 @@ fn runQsaTreeDecodeParts(
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(pacc_v1, pacc_v2, "qsa16.pacc"));
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(pml_v1, pml_v2, "qsa16.pml"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: qsa.legacy_qsa.TreeDecodePartsSpec) !void {
             _ = try qsa.legacy_qsa.encodeTreeDecodeParts(c.dev, &c.pipelines, e, s);
         }
@@ -1591,14 +1588,14 @@ fn runQsaSelectSplitPair(
     rnd: std.Random,
     seq_len: u32,
     nb: u32,
-    n_groups: u32,
     offset: i32,
     use_offset: bool,
-    do_abba: bool,
-) !?struct { local: AbbaTiming, merge: AbbaTiming } {
+    speed: ?SpeedPairReq,
+) !void {
     try arena.reset();
     const ratio: u32 = 4;
     const kb: u32 = 512;
+    const n_groups: u32 = qsa.SELECT_SPLIT_G;
     const scores = try allocInputTensor(arena, &.{ 1, @intCast(seq_len), @intCast(nb) }, .float32, use_offset);
     const sc_sl = scores.hostSlice(f32).?;
     for (sc_sl, 0..) |*x, i| {
@@ -1619,26 +1616,25 @@ fn runQsaSelectSplitPair(
     const mrg_v1 = try allocGuardedMaybeOffset(arena, &.{ 1, @intCast(seq_len), kb }, .int32, false, use_offset);
     const mrg_v2 = try allocGuardedMaybeOffset(arena, &.{ 1, @intCast(seq_len), kb }, .int32, true, use_offset);
 
-    const loc_spec: qsa.legacy_qsa.SelectSplitLocalSpec = .{
+    const loc_spec: qsa.SelectSplitLocalSpec = .{
         .scores = scores,
         .local_ids = loc_v2.view,
-        .offset = offset,
+        .q_offset = offset,
         .ratio = ratio,
-        .n_groups = n_groups,
     };
-    const mrg_spec: qsa.legacy_qsa.SelectSplitMergeSpec = .{
+    const mrg_spec: qsa.SelectSplitMergeSpec = .{
         .scores = scores,
         .local_ids = loc_v2.view,
         .ids = mrg_v2.view,
     };
 
-    // v2 local + merge
+    // v2 local + merge (Rule-7 proof against canonical main qsa.score_select split-select kernels)
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try qsa.legacy_qsa.encodeSelectSplitLocal(ctx.dev, &ctx.pipelines, &enc, loc_spec);
+        _ = try qsa.encodeSelectSplitLocal(ctx.dev, &ctx.pipelines, &enc, loc_spec);
         enc.memoryBarrierBuffers();
-        _ = try qsa.legacy_qsa.encodeSelectSplitMerge(ctx.dev, &ctx.pipelines, &enc, mrg_spec);
+        _ = try qsa.encodeSelectSplitMerge(ctx.dev, &ctx.pipelines, &enc, mrg_spec);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -1683,20 +1679,19 @@ fn runQsaSelectSplitPair(
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(loc_v1, loc_v2, "qsa3.local_ids"));
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(mrg_v1, mrg_v2, "qsa4.ids"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const loc_v1d: V1DispatchCtx = .{ .v1 = &v1_loc, .ins = &loc_ins, .outs = &loc_outs, .grid = loc_grid, .tg = loc_tg };
     const mrg_v1d: V1DispatchCtx = .{ .v1 = &v1_mrg, .ins = &mrg_ins, .outs = &mrg_outs, .grid = mrg_grid, .tg = mrg_tg };
-    const t_loc = try timePairedAbba(ctx, loc_v1d, v1DispatchCb, loc_spec, struct {
-        fn f(c: *qs.Context, e: *qs.Encoder, s: qsa.legacy_qsa.SelectSplitLocalSpec) !void {
-            _ = try qsa.legacy_qsa.encodeSelectSplitLocal(c.dev, &c.pipelines, e, s);
+    try runStandardRow(allocator, ctx, .{ .gate = sp.gate, .label = sp.local_label }, loc_v1d, v1DispatchCb, loc_spec, struct {
+        fn f(c: *qs.Context, e: *qs.Encoder, s: qsa.SelectSplitLocalSpec) !void {
+            _ = try qsa.encodeSelectSplitLocal(c.dev, &c.pipelines, e, s);
         }
     }.f);
-    const t_mrg = try timePairedAbba(ctx, mrg_v1d, v1DispatchCb, mrg_spec, struct {
-        fn f(c: *qs.Context, e: *qs.Encoder, s: qsa.legacy_qsa.SelectSplitMergeSpec) !void {
-            _ = try qsa.legacy_qsa.encodeSelectSplitMerge(c.dev, &c.pipelines, e, s);
+    try runStandardRow(allocator, ctx, .{ .gate = sp.gate, .label = sp.merge_label }, mrg_v1d, v1DispatchCb, mrg_spec, struct {
+        fn f(c: *qs.Context, e: *qs.Encoder, s: qsa.SelectSplitMergeSpec) !void {
+            _ = try qsa.encodeSelectSplitMerge(c.dev, &c.pipelines, e, s);
         }
     }.f);
-    return .{ .local = t_loc, .merge = t_mrg };
 }
 
 fn runQsaDenseCausalNaxI8Paired(
@@ -1708,8 +1703,8 @@ fn runQsaDenseCausalNaxI8Paired(
     k_len: u32,
     offset: i32,
     strided_vm_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const hk: u32 = 2;
     const hq: u32 = 16;
@@ -1784,9 +1779,9 @@ fn runQsaDenseCausalNaxI8Paired(
     try dispatchV1Once(ctx, &v1, &ins, &outs, grid, tg);
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(out_v1, out_v2, "qsa27.out"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: qsa.legacy_qsa.DenseCausalNaxI8PairedSpec) !void {
             _ = try qsa.legacy_qsa.encodeDenseCausalNaxI8Paired(c.dev, &c.pipelines, e, s);
         }
@@ -1804,8 +1799,8 @@ fn runMoeAddSharedGate(
     rnd: std.Random,
     m_rows: u32,
     use_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const k_dim: u32 = 2048;
     const routed = try allocInputTensor(arena, &.{ @intCast(m_rows), k_dim }, .float32, use_offset);
@@ -1849,9 +1844,9 @@ fn runMoeAddSharedGate(
     try dispatchV1Once(ctx, &v1, &ins, &outs, grid, tg);
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(out_v1, out_v2, "moe14.out"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: nax_int8.legacy_moe.MoeAddSharedGateSpec) !void {
             _ = try nax_int8.legacy_moe.encodeMoeAddSharedGate(c.dev, &c.pipelines, e, s);
         }
@@ -1866,8 +1861,8 @@ fn runMoeGatherX(
     m_rows: u32,
     total_pairs: u32,
     use_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const k_dim: u32 = 2048;
     const kg: u32 = 8;
@@ -1914,9 +1909,9 @@ fn runMoeGatherX(
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(xqs_v1, xqs_v2, "moe19.xq_s"));
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(xss_v1, xss_v2, "moe19.xs_s"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: nax_int8.legacy_moe.MoeGatherXSpec) !void {
             _ = try nax_int8.legacy_moe.encodeMoeGatherX(c.dev, &c.pipelines, e, s);
         }
@@ -1930,8 +1925,8 @@ fn runMoeSwigluQuant(
     rnd: std.Random,
     total_rows: u32,
     use_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const inter: u32 = 512;
     const y1 = try allocInputTensor(arena, &.{ @intCast(total_rows), 2 * inter }, .bfloat16, use_offset);
@@ -1980,9 +1975,9 @@ fn runMoeSwigluQuant(
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(aq_v1, aq_v2, "moe3.act_q"));
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(as_v1, as_v2, "moe3.act_s"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: nax_int8.legacy_moe.MoeSwigluQuantSpec) !void {
             _ = try nax_int8.legacy_moe.encodeMoeSwigluQuant(c.dev, &c.pipelines, e, s);
         }
@@ -1997,8 +1992,8 @@ fn runMoeCoopStage1PreB256(
     n_tiles: u32,
     max_tiles_in: u32,
     use_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const n_exp: u32 = 8;
     const k_dim: u32 = 2048;
@@ -2090,9 +2085,9 @@ fn runMoeCoopStage1PreB256(
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(aq_v1, aq_v2, "moe20.act_q"));
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(as_v1, as_v2, "moe20.act_s"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: nax_int8.legacy_moe.MoeCoopStage1PreB256Spec) !void {
             _ = try nax_int8.legacy_moe.encodeMoeCoopStage1PreB256(c.dev, &c.pipelines, e, s);
         }
@@ -2109,8 +2104,8 @@ fn runHint4lRegdirectS1(
     n_tiles: u32,
     max_tiles_in: u32,
     use_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const n_exp: u32 = 8;
     const max_tiles = @max(max_tiles_in, n_tiles + 2);
@@ -2201,9 +2196,9 @@ fn runHint4lRegdirectS1(
     try dispatchV1Once(ctx, &v1, &ins, &outs, grid, tg);
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(out_v1, out_v2, "h4_36.act_sw"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: nax_int8.legacy_moe.Hint4lMoeRegdirectS1Spec) !void {
             _ = try nax_int8.legacy_moe.encodeHint4lMoeRegdirectS1(c.dev, &c.pipelines, e, s);
         }
@@ -2219,8 +2214,8 @@ fn runHint4lRegdirectS2(
     n_tiles: u32,
     max_tiles_in: u32,
     use_offset: bool,
-    do_abba: bool,
-) !?AbbaTiming {
+    speed: ?SpeedRowReq,
+) !void {
     try arena.reset();
     const n_exp: u32 = 8;
     const max_tiles = @max(max_tiles_in, n_tiles + 2);
@@ -2315,9 +2310,9 @@ fn runHint4lRegdirectS2(
     try dispatchV1Once(ctx, &v1, &ins, &outs, grid, tg);
     try std.testing.expectEqual(@as(usize, 0), try harness.assertGuardedEqualAndUntouched(out_v1, out_v2, "h4_37.y2_sorted"));
 
-    if (!do_abba) return null;
+    const sp = speed orelse return;
     const v1d: V1DispatchCtx = .{ .v1 = &v1, .ins = &ins, .outs = &outs, .grid = grid, .tg = tg };
-    return try timePairedAbba(ctx, v1d, v1DispatchCb, spec, struct {
+    try runStandardRow(allocator, ctx, sp, v1d, v1DispatchCb, spec, struct {
         fn f(c: *qs.Context, e: *qs.Encoder, s: nax_int8.legacy_moe.Hint4lMoeRegdirectS2Spec) !void {
             _ = try nax_int8.legacy_moe.encodeHint4lMoeRegdirectS2(c.dev, &c.pipelines, e, s);
         }
@@ -2338,50 +2333,50 @@ test "gpu-pkg-d-parity: HC 17 legacy plugin rows 0-ULP vs verbatim v1 hc.metal" 
     const rnd = prng.random();
 
     // L280/L281/L282 (+ base): all 5 TSV shapes M in {28, 40, 64, 256, 512} + offset views
-    _ = try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 28, false, false, false, false);
-    _ = try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 64, false, true, false, false);
-    _ = try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 256, true, false, false, false);
-    _ = try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 40, true, true, true, false); // offset view
-    _ = try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 512, true, true, false, false);
+    try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 28, false, false, false, null);
+    try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 64, false, true, false, null);
+    try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 256, true, false, false, null);
+    try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 40, true, true, true, null); // offset view
+    try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 512, true, true, false, null);
 
     // L268 (BM=64, SK=16: M=40, 64), L269 (BM=64, SK=8: M=256, 512), L307 (BM=32, SK=16: M=28, 32) + offset
-    _ = try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 40, 64, 16, false, false);
-    _ = try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 64, 64, 16, true, false); // offset view
-    _ = try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 256, 64, 8, false, false);
-    _ = try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 512, 64, 8, false, false);
-    _ = try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 28, 32, 16, true, false); // offset view
-    _ = try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 32, 32, 16, false, false);
+    try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 40, 64, 16, false, null);
+    try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 64, 64, 16, true, null); // offset view
+    try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 256, 64, 8, false, null);
+    try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 512, 64, 8, false, null);
+    try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 28, 32, 16, true, null); // offset view
+    try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 32, 32, 16, false, null);
 
     // L283 (no inj) & L245 (with inj): all TSV shapes (SK=16 M=28,40,64; SK=8 M=256,512) + SK=4, 6 + offset
-    _ = try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 28, 16, false, false, false);
-    _ = try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 40, 16, true, true, false); // offset view
-    _ = try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 64, 16, false, true, false); // offset view
-    _ = try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 256, 8, true, false, false);
-    _ = try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 512, 8, false, false, false);
-    _ = try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 17, 4, true, false, false);
-    _ = try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 17, 6, false, false, false);
+    try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 28, 16, false, false, null);
+    try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 40, 16, true, true, null); // offset view
+    try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 64, 16, false, true, null); // offset view
+    try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 256, 8, true, false, null);
+    try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 512, 8, false, false, null);
+    try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 17, 4, true, false, null);
+    try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 17, 6, false, false, null);
 
     // L749 (BM=1: M=49), L346 (BM=2: M=32), L196 (write BM=1: M=49), L144 (write BM=2: M=32) + offset
-    _ = try runHcNormRotDown(allocator, &ctx, &arena, rnd, 1, 1, false, false, false);
-    _ = try runHcNormRotDown(allocator, &ctx, &arena, rnd, 49, 1, false, false, false);
-    _ = try runHcNormRotDown(allocator, &ctx, &arena, rnd, 32, 2, false, true, false); // offset view
-    _ = try runHcNormRotDown(allocator, &ctx, &arena, rnd, 49, 1, true, true, false); // offset view
-    _ = try runHcNormRotDown(allocator, &ctx, &arena, rnd, 32, 2, true, false, false);
+    try runHcNormRotDown(allocator, &ctx, &arena, rnd, 1, 1, false, false, null);
+    try runHcNormRotDown(allocator, &ctx, &arena, rnd, 49, 1, false, false, null);
+    try runHcNormRotDown(allocator, &ctx, &arena, rnd, 32, 2, false, true, null); // offset view
+    try runHcNormRotDown(allocator, &ctx, &arena, rnd, 49, 1, true, true, null); // offset view
+    try runHcNormRotDown(allocator, &ctx, &arena, rnd, 32, 2, true, false, null);
 
     // L225 (BM=1: M=9,10,11), L205 (BM=4: M=12), L61 (inj BM=1: M=9,10,11,49), L44 (inj BM=4: M=12,32) + offset
-    _ = try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 9, 1, false, false, false);
-    _ = try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 10, 1, false, true, false); // offset view
-    _ = try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 11, 1, false, false, false);
-    _ = try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 12, 4, false, false, false);
-    _ = try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 9, 1, true, false, false);
-    _ = try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 49, 1, true, true, false); // offset view
-    _ = try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 12, 4, true, false, false);
-    _ = try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 32, 4, true, true, false); // offset view
+    try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 9, 1, false, false, null);
+    try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 10, 1, false, true, null); // offset view
+    try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 11, 1, false, false, null);
+    try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 12, 4, false, false, null);
+    try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 9, 1, true, false, null);
+    try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 49, 1, true, true, null); // offset view
+    try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 12, 4, true, false, null);
+    try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 32, 4, true, true, null); // offset view
 
     // L270 (Rule-7 0-ULP proof vs existing encodeHcUpMixPrefillFromH): TSV M=256, 512 + partial M=100 + offset
-    _ = try runHcUpMixPrefillFromHDbRule7(allocator, &ctx, &arena, rnd, 100, true, false); // partial + offset
-    _ = try runHcUpMixPrefillFromHDbRule7(allocator, &ctx, &arena, rnd, 256, false, false);
-    _ = try runHcUpMixPrefillFromHDbRule7(allocator, &ctx, &arena, rnd, 512, false, false);
+    try runHcUpMixPrefillFromHDbRule7(allocator, &ctx, &arena, rnd, 100, true, null); // partial + offset
+    try runHcUpMixPrefillFromHDbRule7(allocator, &ctx, &arena, rnd, 256, false, null);
+    try runHcUpMixPrefillFromHDbRule7(allocator, &ctx, &arena, rnd, 512, false, null);
 
     std.debug.print("[PKG-D-PARITY] HC 17/17 legacy plugin rows (all TSV shapes + offset views) 0-ULP PASS\n", .{});
 }
@@ -2396,29 +2391,29 @@ test "gpu-pkg-d-parity: QSA 6 legacy plugin rows 0-ULP vs verbatim v1 qsa.metal"
     const rnd = prng.random();
 
     // L222: all 3 TSV shapes S=49 (joined strided + strided qw/kw + offset), S=64 (separate + offset), S=1279 (joined strided)
-    _ = try runQsaPrefillQkvPrep(allocator, &ctx, &arena, rnd, 49, true, true, true, false);
-    _ = try runQsaPrefillQkvPrep(allocator, &ctx, &arena, rnd, 64, false, false, true, false);
-    _ = try runQsaPrefillQkvPrep(allocator, &ctx, &arena, rnd, 1279, true, false, false, false);
+    try runQsaPrefillQkvPrep(allocator, &ctx, &arena, rnd, 49, true, true, true, null);
+    try runQsaPrefillQkvPrep(allocator, &ctx, &arena, rnd, 64, false, false, true, null);
+    try runQsaPrefillQkvPrep(allocator, &ctx, &arena, rnd, 1279, true, false, false, null);
 
     // L353: TSV shape qL=3 kL=2504 (contig), strided KV-cache slice + offset, and non-vec16 fallback (s3=2)
-    _ = try runQsaSmallSParts(allocator, &ctx, &arena, rnd, 3, 2504, 64, .contig, false);
-    _ = try runQsaSmallSParts(allocator, &ctx, &arena, rnd, 11, 192, 64, .strided_offset, false);
-    _ = try runQsaSmallSParts(allocator, &ctx, &arena, rnd, 5, 128, 32, .non_vec16, false);
+    try runQsaSmallSParts(allocator, &ctx, &arena, rnd, 3, 2504, 64, .contig, null);
+    try runQsaSmallSParts(allocator, &ctx, &arena, rnd, 11, 192, 64, .strided_offset, null);
+    try runQsaSmallSParts(allocator, &ctx, &arena, rnd, 5, 128, 32, .non_vec16, null);
 
     // L275: TSV shape qL=1 p0=2048 NS=65, tree nb_blk_limit=0/8, linear, strided KV-cache + offset, and non-vec16 fallback
-    _ = try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 1, 2048, 512, 65, true, 0, .contig, false);
-    _ = try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 5, 256, 64, 65, true, 8, .strided_offset, false);
-    _ = try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 5, 256, 64, 65, true, 0, .non_vec16, false);
-    _ = try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 5, 256, 64, 65, false, 0, .strided_offset, false);
+    try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 1, 2048, 512, 65, true, 0, .contig, null);
+    try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 5, 256, 64, 65, true, 8, .strided_offset, null);
+    try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 5, 256, 64, 65, true, 0, .non_vec16, null);
+    try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 5, 256, 64, 65, false, 0, .strided_offset, null);
 
     // L351 + L352: exact TSV shapes seq_len=1 and seq_len=12 (nb=24576, n_groups=16), ties/-inf/NaN, nvalid<=512, + offset
-    _ = try runQsaSelectSplitPair(allocator, &ctx, &arena, rnd, 1, 24576, 16, 90000, false, false);
-    _ = try runQsaSelectSplitPair(allocator, &ctx, &arena, rnd, 12, 24576, 16, 90000, true, false);
-    _ = try runQsaSelectSplitPair(allocator, &ctx, &arena, rnd, 2, 1024, 2, 200, true, false);
+    try runQsaSelectSplitPair(allocator, &ctx, &arena, rnd, 1, 24576, 90000, false, null);
+    try runQsaSelectSplitPair(allocator, &ctx, &arena, rnd, 12, 24576, 90000, true, null);
+    try runQsaSelectSplitPair(allocator, &ctx, &arena, rnd, 2, 1024, 200, true, null);
 
     // L760: exact TSV shape qL=64 kL=64 offset=0 (contig) + odd qL=17 kL=48 offset=31 (strided vm s2=2 + offset)
-    _ = try runQsaDenseCausalNaxI8Paired(allocator, &ctx, &arena, rnd, 64, 64, 0, false, false);
-    _ = try runQsaDenseCausalNaxI8Paired(allocator, &ctx, &arena, rnd, 17, 48, 31, true, false);
+    try runQsaDenseCausalNaxI8Paired(allocator, &ctx, &arena, rnd, 64, 64, 0, false, null);
+    try runQsaDenseCausalNaxI8Paired(allocator, &ctx, &arena, rnd, 17, 48, 31, true, null);
 
     std.debug.print("[PKG-D-PARITY] QSA 6/6 legacy plugin rows (all TSV shapes + strided/non-vec16/offset) 0-ULP PASS\n", .{});
 }
@@ -2435,31 +2430,31 @@ test "gpu-pkg-d-parity: MoE 6 legacy plugin rows 0-ULP vs verbatim v1 moe metal"
     defer allocator.free(pair_lut_hdr);
 
     // L366: add_shared_gate (exact TSV M=8 + M=1 + M=17 offset)
-    _ = try runMoeAddSharedGate(allocator, &ctx, &arena, rnd, 1, false, false);
-    _ = try runMoeAddSharedGate(allocator, &ctx, &arena, rnd, 8, false, false);
-    _ = try runMoeAddSharedGate(allocator, &ctx, &arena, rnd, 17, true, false);
+    try runMoeAddSharedGate(allocator, &ctx, &arena, rnd, 1, false, null);
+    try runMoeAddSharedGate(allocator, &ctx, &arena, rnd, 8, false, null);
+    try runMoeAddSharedGate(allocator, &ctx, &arena, rnd, 17, true, null);
 
     // L368: gather_x (exact TSV M=8 P=64 + M=9 P=72 offset)
-    _ = try runMoeGatherX(allocator, &ctx, &arena, rnd, 8, 64, false, false);
-    _ = try runMoeGatherX(allocator, &ctx, &arena, rnd, 9, 72, true, false);
+    try runMoeGatherX(allocator, &ctx, &arena, rnd, 8, 64, false, null);
+    try runMoeGatherX(allocator, &ctx, &arena, rnd, 9, 72, true, null);
 
     // L370: swiglu_quant (exact TSV R=64 + R=33 offset with all-zero FLOOR_S row)
-    _ = try runMoeSwigluQuant(allocator, &ctx, &arena, rnd, 64, false, false);
-    _ = try runMoeSwigluQuant(allocator, &ctx, &arena, rnd, 33, true, false);
+    try runMoeSwigluQuant(allocator, &ctx, &arena, rnd, 64, false, null);
+    try runMoeSwigluQuant(allocator, &ctx, &arena, rnd, 33, true, null);
 
     // L367: coop_stage1_pre_b256 (exact TSV max_tiles=65 grid_y=130 + offset)
-    _ = try runMoeCoopStage1PreB256(allocator, &ctx, &arena, rnd, 6, 65, false, false);
-    _ = try runMoeCoopStage1PreB256(allocator, &ctx, &arena, rnd, 4, 65, true, false);
+    try runMoeCoopStage1PreB256(allocator, &ctx, &arena, rnd, 6, 65, false, null);
+    try runMoeCoopStage1PreB256(allocator, &ctx, &arena, rnd, 4, 65, true, null);
 
     // L277: hint4l regdirect S1 (TSV M=28/64/512, max_tiles=231/272/384 + offset; cnt<=16 & 17..32)
-    _ = try runHint4lRegdirectS1(allocator, &ctx, &arena, rnd, pair_lut_hdr, 28, 6, 231, false, false);
-    _ = try runHint4lRegdirectS1(allocator, &ctx, &arena, rnd, pair_lut_hdr, 64, 6, 272, true, false);
-    _ = try runHint4lRegdirectS1(allocator, &ctx, &arena, rnd, pair_lut_hdr, 512, 8, 384, false, false);
+    try runHint4lRegdirectS1(allocator, &ctx, &arena, rnd, pair_lut_hdr, 28, 6, 231, false, null);
+    try runHint4lRegdirectS1(allocator, &ctx, &arena, rnd, pair_lut_hdr, 64, 6, 272, true, null);
+    try runHint4lRegdirectS1(allocator, &ctx, &arena, rnd, pair_lut_hdr, 512, 8, 384, false, null);
 
     // L278: hint4l regdirect S2 (TSV max_tiles=231/272/320 + large pair counts + offset)
-    _ = try runHint4lRegdirectS2(allocator, &ctx, &arena, rnd, pair_lut_hdr, 12, 231, false, false);
-    _ = try runHint4lRegdirectS2(allocator, &ctx, &arena, rnd, pair_lut_hdr, 28, 272, true, false);
-    _ = try runHint4lRegdirectS2(allocator, &ctx, &arena, rnd, pair_lut_hdr, 64, 320, false, false);
+    try runHint4lRegdirectS2(allocator, &ctx, &arena, rnd, pair_lut_hdr, 12, 231, false, null);
+    try runHint4lRegdirectS2(allocator, &ctx, &arena, rnd, pair_lut_hdr, 28, 272, true, null);
+    try runHint4lRegdirectS2(allocator, &ctx, &arena, rnd, pair_lut_hdr, 64, 320, false, null);
 
     std.debug.print("[PKG-D-PARITY] MoE 6/6 legacy plugin rows (all TSV shapes + offset views) 0-ULP PASS\n", .{});
 }
@@ -3761,12 +3756,12 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         );
     }
 
-    // ── Core 10/18 & Core 11/18: QsaSelectSplitLocalCore (L351) & QsaSelectSplitMergeCore (L352) ──
+    // ── Core 10/18 & Core 11/18: QsaSelectSplitLocalCore (L351) & QsaSelectSplitMergeCore (L352, Rule-7 main) ──
     {
         try arena.reset();
         const s_len: u32 = 4;
-        const nb: u32 = 4096;
-        const ng: u32 = 4;
+        const nb: u32 = 16384;
+        const ng: u32 = qsa.SELECT_SPLIT_G;
         const scores = try arena.allocTensor(&.{ 1, s_len, nb }, .float32);
         fillF32(scores, rnd, -10.0, 10.0);
         const loc_ref = try harness.allocGuardedTensor(&arena, &.{ 1, s_len, ng * 512 }, .int32, false);
@@ -3776,15 +3771,14 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try qsa.legacy_qsa.encodeSelectSplitLocal(ctx.dev, &ctx.pipelines, &enc, .{
+            _ = try qsa.encodeSelectSplitLocal(ctx.dev, &ctx.pipelines, &enc, .{
                 .scores = scores,
                 .local_ids = loc_ref.view,
-                .offset = 16384,
+                .q_offset = 65536,
                 .ratio = 4,
-                .n_groups = ng,
             });
             enc.memoryBarrierBuffers();
-            _ = try qsa.legacy_qsa.encodeSelectSplitMerge(ctx.dev, &ctx.pipelines, &enc, .{
+            _ = try qsa.encodeSelectSplitMerge(ctx.dev, &ctx.pipelines, &enc, .{
                 .scores = scores,
                 .local_ids = loc_ref.view,
                 .ids = mrg_ref.view,
@@ -3793,32 +3787,32 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             _ = try cb.commitAndWait();
         }
         // Core 10: Local (swap scores slot with negated scores buffer of same backing size, drop last row)
-        const loc_root = qsa.legacy_qsa_graphs.graph_qsa_select_split_local_f32_t512_k512_d8.single;
+        const loc_root = qsa.graphs.graph_qsa_select_split_local_f32_g16_t512_k512_d8.single;
         const alt_scores = try arena.allocTensor(&.{ 1, s_len, nb }, .float32);
-        for (alt_scores.hostSlice(f32).?, scores.hostSlice(f32).?) |*dst, src| dst.* = -src;
+        for (alt_scores.hostSlice(f32).?, scores.hostSlice(f32).?) |*dst, src_val| dst.* = -src_val;
         const Ctx10 = struct { sc: qs.Tensor, alt: qs.Tensor, ids: qs.Tensor, swap: bool };
         const disp10 = struct {
             fn f(c: *qs.Context, pso: qs.Pipeline, x: Ctx10) !void {
-                const facts = qs.op_contract.Facts(qsa.legacy_qsa.SelectSplitLocalArg).init(.{
+                const facts = qs.op_contract.Facts(qsa.score_select.SelectSplitLocalArg).init(.{
                     .scores = x.sc.facts(),
                     .local_ids = x.ids.facts(),
                 });
-                const ticket = (try qs.op_contract.validate(&qsa.legacy_qsa.SELECT_SPLIT_LOCAL_CONTRACT, .metal, &facts, .{ .ratio = 4, .n_groups = ng })).ticket();
+                const ticket = (try qs.op_contract.validate(&qsa.score_select.SELECT_SPLIT_LOCAL_CONTRACT, .metal, &facts, .{ .q_offset = 65536, .ratio = 4 })).ticket();
                 var cb = try c.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(if (x.swap) x.alt else x.sc, comptime hc.common.bufSlot(loc_root, "scores"));
-                try enc.setTensor(x.ids, comptime hc.common.bufSlot(loc_root, "ids"));
-                const prm: qsa.legacy_qsa_graphs.SelectSplitParams = .{ .seq_len = s_len, .nb = nb, .offset = 16384, .ratio = 4, .n_groups = ng, .nc = 0 };
-                try enc.setValue(qsa.legacy_qsa_graphs.SelectSplitParams, &prm, comptime hc.common.paramsSlot(loc_root));
+                try enc.setTensor(x.ids, comptime hc.common.bufSlot(loc_root, "local_ids"));
+                const prm: qsa.graphs.SelectSplitLocalParams = .{ .seq_len = s_len, .nb = nb, .q_offset = 65536, .ratio = 4 };
+                try enc.setValue(qsa.graphs.SelectSplitLocalParams, &prm, comptime hc.common.paramsSlot(loc_root));
                 try enc.launchThreadgroups(ticket, .{ ng, s_len, 1 }, .{ 512, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
         }.f;
         const pso10 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = fusion_gen.qsa_select_split_local_f32_t512_k512_d8_metal_fn,
-            .msl_source = fusion_gen.qsa_select_split_local_f32_t512_k512_d8_metal_msl,
+            .fn_name_z = fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_fn,
+            .msl_source = fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_msl,
             .math_mode = .mlx_safe,
         });
         try disp10(&ctx, pso10, .{ .sc = scores, .alt = alt_scores, .ids = loc_m.view, .swap = true });
@@ -3828,11 +3822,11 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             allocator,
             &ctx,
             "c10_drop_last_row",
-            fusion_gen.qsa_select_split_local_f32_t512_k512_d8_metal_fn,
-            fusion_gen.qsa_select_split_local_f32_t512_k512_d8_metal_msl,
+            fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_fn,
+            fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_msl,
             .mlx_safe,
-            "constexpr int SENTINEL = 2147483647;\n\n        const uint row = QS_BLOCK_IDX_Y();\n        if (row >= p.qs__op_seq_len) return;",
-            "constexpr int SENTINEL = 2147483647;\n\n        const uint row = QS_BLOCK_IDX_Y();\n        if (row + 1u >= p.qs__op_seq_len) return;",
+            "if (g >= G || row >= p.qs__op_seq_len) return;",
+            "if (g >= G || row + 1u >= p.qs__op_seq_len) return;",
             loc_ref,
             loc_m,
             ng * 512,
@@ -3840,35 +3834,35 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             disp10,
         );
 
-        // Core 11: Merge (swap local_ids <-> ids slots safely with SENTINEL-filled buffer + wrong scores slot, drop last row)
-        const mrg_root = qsa.legacy_qsa_graphs.graph_qsa_select_split_merge_f32_t1024_k512_d8.single;
+        // Core 11: Merge (swap local_ids with SENTINEL-filled buffer, drop last row)
+        const mrg_root = qsa.graphs.graph_qsa_select_split_merge_f32_g16_t1024_k512_d8.single;
         const ids_as_loc = try arena.allocTensor(&.{ 1, s_len, ng * 512 }, .int32);
         @memset(ids_as_loc.hostSlice(i32).?, std.math.maxInt(i32));
         const Ctx11 = struct { sc: qs.Tensor, loc: qs.Tensor, ids_as_loc: qs.Tensor, ids: qs.Tensor, swap: bool };
         const disp11 = struct {
             fn f(c: *qs.Context, pso: qs.Pipeline, x: Ctx11) !void {
-                const facts = qs.op_contract.Facts(qsa.legacy_qsa.SelectSplitMergeArg).init(.{
+                const facts = qs.op_contract.Facts(qsa.score_select.SelectSplitMergeArg).init(.{
                     .scores = x.sc.facts(),
                     .local_ids = x.loc.facts(),
                     .ids = x.ids.facts(),
                 });
-                const ticket = (try qs.op_contract.validate(&qsa.legacy_qsa.SELECT_SPLIT_MERGE_CONTRACT, .metal, &facts, {})).ticket();
+                const ticket = (try qs.op_contract.validate(&qsa.score_select.SELECT_SPLIT_MERGE_CONTRACT, .metal, &facts, {})).ticket();
                 var cb = try c.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
                 try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(x.sc, comptime hc.common.bufSlot(mrg_root, "scores"));
                 try enc.setTensorReadOnly(if (x.swap) x.ids_as_loc else x.loc, comptime hc.common.bufSlot(mrg_root, "local_ids"));
                 try enc.setTensor(x.ids, comptime hc.common.bufSlot(mrg_root, "ids"));
-                const prm: qsa.legacy_qsa_graphs.SelectSplitParams = .{ .seq_len = s_len, .nb = nb, .offset = 0, .ratio = 1, .n_groups = 1, .nc = ng * 512 };
-                try enc.setValue(qsa.legacy_qsa_graphs.SelectSplitParams, &prm, comptime hc.common.paramsSlot(mrg_root));
+                const prm: qsa.graphs.SelectSplitMergeParams = .{ .seq_len = s_len, .nb = nb };
+                try enc.setValue(qsa.graphs.SelectSplitMergeParams, &prm, comptime hc.common.paramsSlot(mrg_root));
                 try enc.launchThreadgroups(ticket, .{ 1, s_len, 1 }, .{ 1024, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
         }.f;
         const pso11 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = fusion_gen.qsa_select_split_merge_f32_t1024_k512_d8_metal_fn,
-            .msl_source = fusion_gen.qsa_select_split_merge_f32_t1024_k512_d8_metal_msl,
+            .fn_name_z = fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_fn,
+            .msl_source = fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_msl,
             .math_mode = .mlx_safe,
         });
         try disp11(&ctx, pso11, .{ .sc = scores, .loc = loc_ref.view, .ids_as_loc = ids_as_loc, .ids = mrg_m.view, .swap = true });
@@ -3878,11 +3872,11 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             allocator,
             &ctx,
             "c11_drop_last_row",
-            fusion_gen.qsa_select_split_merge_f32_t1024_k512_d8_metal_fn,
-            fusion_gen.qsa_select_split_merge_f32_t1024_k512_d8_metal_msl,
+            fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_fn,
+            fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_msl,
             .mlx_safe,
-            "constexpr int SENTINEL = 2147483647;\n\n        const uint row = QS_BLOCK_IDX_Y();\n        if (row >= p.qs__op_seq_len) return;",
-            "constexpr int SENTINEL = 2147483647;\n\n        const uint row = QS_BLOCK_IDX_Y();\n        if (row + 1u >= p.qs__op_seq_len) return;",
+            "if (row >= p.qs__op_seq_len) return;",
+            "if (row + 1u >= p.qs__op_seq_len) return;",
             mrg_ref,
             mrg_m,
             512,
@@ -4542,137 +4536,62 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
     std.debug.print("[PKG-D-MUTANTS-18CORES] 18/18 swapped-slot + 18/18 dropped-last-row + 4/4 dropped-last-col KILLED PASS\n", .{});
 }
 
-test "gpu-pkg-d-abba: paired A/B/B/A speed gate across all 29 legacy plugin rows vs verbatim v1" {
+test "gpu-pkg-d-abba: standard microbench speed gate across all 29 legacy plugin rows vs verbatim v1" {
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(256 * 1024 * 1024);
+    var arena = try ctx.createArena(384 * 1024 * 1024);
     defer arena.deinit();
     var prng = std.Random.DefaultPrng.init(0xD500_0005);
     const rnd = prng.random();
     const pair_lut_hdr = try buildH4lPairLutHeader(allocator);
     defer allocator.free(pair_lut_hdr);
 
-    var tracker: harness.SpeedGateTracker = .{};
+    var gate: harness.SpeedGate = .{};
 
     // HC 17 rows
-    {
-        const t = (try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 4, 4, true, false, true)).?;
-        _ = tracker.recordRow(44, "tnx_hc_silu_rot_up_mix2_inj_bm4", "hc_silu_rot_up_mix2_inj_bm4_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 1, 1, true, false, true)).?;
-        _ = tracker.recordRow(61, "tnx_hc_silu_rot_up_mix2_inj_bm1", "hc_silu_rot_up_mix2_inj_bm1_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcNormRotDown(allocator, &ctx, &arena, rnd, 4, 2, true, false, true)).?;
-        _ = tracker.recordRow(144, "tnx_hc_norm_rot_down_write_bm2", "hc_norm_rot_down_write_bm2_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcNormRotDown(allocator, &ctx, &arena, rnd, 1, 1, true, false, true)).?;
-        _ = tracker.recordRow(196, "tnx_hc_norm_rot_down_write_bm1", "hc_norm_rot_down_write_bm1_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 4, 4, false, false, true)).?;
-        _ = tracker.recordRow(205, "tnx_hc_silu_rot_up_mix2_bm4", "hc_silu_rot_up_mix2_bm4_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 1, 1, false, false, true)).?;
-        _ = tracker.recordRow(225, "tnx_hc_silu_rot_up_mix2_bm1", "hc_silu_rot_up_mix2_bm1_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 64, 16, true, false, true)).?;
-        _ = tracker.recordRow(245, "tnx_hc_smallm_silu_quant_rf_inj_f16", "hc_smallm_silu_quant_rf_inj_f16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 64, 64, 16, false, true)).?;
-        _ = tracker.recordRow(268, "tnx_hc_smallm_down_splitk_f16_bm64_sk16", "hc_smallm_down_splitk_f16_bm64", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 64, 64, 8, false, true)).?;
-        _ = tracker.recordRow(269, "tnx_hc_smallm_down_splitk_f16_bm64_sk8", "hc_smallm_down_splitk_f16_bm64", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcUpMixPrefillFromHDbRule7(allocator, &ctx, &arena, rnd, 128, false, true)).?;
-        _ = tracker.recordRow(270, "tnx_hc_up_mix_prefill_from_h_db", "hc_up_mix_prefill_from_h_bn32_swz0", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 64, false, true, false, true)).?;
-        _ = tracker.recordRow(280, "tnx_hc_smallm_norm_quant_inj", "hc_smallm_norm_quant_inj_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 64, true, false, false, true)).?;
-        _ = tracker.recordRow(281, "tnx_hc_smallm_norm_quant_write", "hc_smallm_norm_quant_write_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 64, true, true, false, true)).?;
-        _ = tracker.recordRow(282, "tnx_hc_smallm_norm_quant_write_inj", "hc_smallm_norm_quant_write_inj_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 64, 16, false, false, true)).?;
-        _ = tracker.recordRow(283, "tnx_hc_smallm_silu_quant_rf_f16", "hc_smallm_silu_quant_rf_f16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 32, 32, 16, false, true)).?;
-        _ = tracker.recordRow(307, "tnx_hc_smallm_down_splitk_f16_bm32_sk16", "hc_smallm_down_splitk_f16_bm32", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcNormRotDown(allocator, &ctx, &arena, rnd, 4, 2, false, false, true)).?;
-        _ = tracker.recordRow(346, "tnx_hc_norm_rot_down_bm2", "hc_norm_rot_down_bm2_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHcNormRotDown(allocator, &ctx, &arena, rnd, 1, 1, false, false, true)).?;
-        _ = tracker.recordRow(749, "tnx_hc_norm_rot_down_bm1", "hc_norm_rot_down_bm1_bf16", t.v1_us, t.v2_us, 100);
-    }
+    try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 12, 4, true, false, .{ .gate = &gate, .label = "L44_hc_silu_rot_up_mix2_inj_bm4" });
+    try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 9, 1, true, false, .{ .gate = &gate, .label = "L61_hc_silu_rot_up_mix2_inj_bm1" });
+    try runHcNormRotDown(allocator, &ctx, &arena, rnd, 32, 2, true, false, .{ .gate = &gate, .label = "L144_hc_norm_rot_down_write_bm2" });
+    try runHcNormRotDown(allocator, &ctx, &arena, rnd, 49, 1, true, false, .{ .gate = &gate, .label = "L196_hc_norm_rot_down_write_bm1" });
+    try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 12, 4, false, false, .{ .gate = &gate, .label = "L205_hc_silu_rot_up_mix2_bm4" });
+    try runHcSiluRotUpMix2(allocator, &ctx, &arena, rnd, 9, 1, false, false, .{ .gate = &gate, .label = "L225_hc_silu_rot_up_mix2_bm1" });
+    try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 64, 16, true, false, .{ .gate = &gate, .label = "L245_hc_smallm_silu_quant_rf_inj_f16" });
+    try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 64, 64, 16, false, .{ .gate = &gate, .label = "L268_hc_smallm_down_splitk_f16_bm64_sk16" });
+    try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 256, 64, 8, false, .{ .gate = &gate, .label = "L269_hc_smallm_down_splitk_f16_bm64_sk8" });
+    try runHcUpMixPrefillFromHDbRule7(allocator, &ctx, &arena, rnd, 256, false, .{ .gate = &gate, .label = "L270_hc_up_mix_prefill_from_h_db" });
+    try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 64, false, true, false, .{ .gate = &gate, .label = "L280_hc_smallm_norm_quant_inj" });
+    try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 256, true, false, false, .{ .gate = &gate, .label = "L281_hc_smallm_norm_quant_write" });
+    try runHcSmallMNormQuant(allocator, &ctx, &arena, rnd, 64, true, true, false, .{ .gate = &gate, .label = "L282_hc_smallm_norm_quant_write_inj" });
+    try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 64, 16, false, false, .{ .gate = &gate, .label = "L283_hc_smallm_silu_quant_rf_f16" });
+    try runHcSmallMDownSplitK(allocator, &ctx, &arena, rnd, 32, 32, 16, false, .{ .gate = &gate, .label = "L307_hc_smallm_down_splitk_f16_bm32_sk16" });
+    try runHcNormRotDown(allocator, &ctx, &arena, rnd, 32, 2, false, false, .{ .gate = &gate, .label = "L346_hc_norm_rot_down_bm2" });
+    try runHcNormRotDown(allocator, &ctx, &arena, rnd, 49, 1, false, false, .{ .gate = &gate, .label = "L749_hc_norm_rot_down_bm1" });
 
     // QSA 6 rows
-    {
-        const t = (try runQsaPrefillQkvPrep(allocator, &ctx, &arena, rnd, 128, false, false, false, true)).?;
-        _ = tracker.recordRow(222, "tnx_attn_prefill_qkv_prep", "qsa_attn_prefill_qkv_prep_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 5, 2048, 512, 65, true, 0, .contig, true)).?;
-        _ = tracker.recordRow(275, "tnx_qsa_tree_decode_parts", "qsa_tree_decode_parts_tree_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const tp = (try runQsaSelectSplitPair(allocator, &ctx, &arena, rnd, 4, 4096, 8, 16384, false, true)).?;
-        _ = tracker.recordRow(351, "tnx_qsa_select_split_local", "qsa_select_split_local_f32_t512_k512_d8", tp.local.v1_us, tp.local.v2_us, 100);
-        _ = tracker.recordRow(352, "tnx_qsa_select_split_merge", "qsa_select_split_merge_f32_t1024_k512_d8", tp.merge.v1_us, tp.merge.v2_us, 100);
-    }
-    {
-        const t = (try runQsaSmallSParts(allocator, &ctx, &arena, rnd, 16, 1024, 256, .contig, true)).?;
-        _ = tracker.recordRow(353, "tnx_qsa_small_s_parts", "qsa_small_s_parts_bf16_nsg1_bk16_ns16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runQsaDenseCausalNaxI8Paired(allocator, &ctx, &arena, rnd, 64, 128, 64, false, true)).?;
-        _ = tracker.recordRow(760, "tnx_qsa_dense_causal_nax_i8_paired", "qsa_dense_causal_nax_i8_paired_m0_bf16", t.v1_us, t.v2_us, 100);
-    }
+    try runQsaPrefillQkvPrep(allocator, &ctx, &arena, rnd, 128, false, false, false, .{ .gate = &gate, .label = "L222_qsa_attn_prefill_qkv_prep" });
+    try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 1, 2048, 512, 65, true, 0, .contig, .{ .gate = &gate, .label = "L275_qsa_tree_decode_parts" });
+    try runQsaSelectSplitPair(allocator, &ctx, &arena, rnd, 12, 24576, 90000, false, .{
+        .gate = &gate,
+        .local_label = "L351_qsa_select_split_local",
+        .merge_label = "L352_qsa_select_split_merge",
+    });
+    try runQsaSmallSParts(allocator, &ctx, &arena, rnd, 3, 2504, 64, .contig, .{ .gate = &gate, .label = "L353_qsa_small_s_parts" });
+    try runQsaDenseCausalNaxI8Paired(allocator, &ctx, &arena, rnd, 64, 64, 0, false, .{ .gate = &gate, .label = "L760_qsa_dense_causal_nax_i8_paired" });
 
     // MoE 6 rows
-    {
-        const t = (try runHint4lRegdirectS1(allocator, &ctx, &arena, rnd, pair_lut_hdr, 64, 32, 34, false, true)).?;
-        _ = tracker.recordRow(277, "hint4l_moe_regdirect_s1_swiglu", "nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runHint4lRegdirectS2(allocator, &ctx, &arena, rnd, pair_lut_hdr, 32, 34, false, true)).?;
-        _ = tracker.recordRow(278, "hint4l_moe_regdirect_s2_sorted", "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runMoeAddSharedGate(allocator, &ctx, &arena, rnd, 64, false, true)).?;
-        _ = tracker.recordRow(366, "hint8_moe_add_shared_gate", "nax_int8_moe_add_shared_gate_bf16", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runMoeCoopStage1PreB256(allocator, &ctx, &arena, rnd, 24, 26, false, true)).?;
-        _ = tracker.recordRow(367, "hint8_moe_coop_stage1_pre_b256", "nax_int8_moe_coop_stage1_pre_b256", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runMoeGatherX(allocator, &ctx, &arena, rnd, 64, 512, false, true)).?;
-        _ = tracker.recordRow(368, "hint8_moe_gather_x", "nax_int8_moe_gather_x_i8", t.v1_us, t.v2_us, 100);
-    }
-    {
-        const t = (try runMoeSwigluQuant(allocator, &ctx, &arena, rnd, 512, false, true)).?;
-        _ = tracker.recordRow(370, "hint8_moe_swiglu_quant", "nax_int8_moe_swiglu_quant_bf16", t.v1_us, t.v2_us, 100);
-    }
+    try runHint4lRegdirectS1(allocator, &ctx, &arena, rnd, pair_lut_hdr, 64, 32, 272, false, .{ .gate = &gate, .label = "L277_hint4l_moe_regdirect_s1_swiglu" });
+    try runHint4lRegdirectS2(allocator, &ctx, &arena, rnd, pair_lut_hdr, 32, 272, false, .{ .gate = &gate, .label = "L278_hint4l_moe_regdirect_s2_sorted" });
+    try runMoeAddSharedGate(allocator, &ctx, &arena, rnd, 8, false, .{ .gate = &gate, .label = "L366_hint8_moe_add_shared_gate" });
+    try runMoeCoopStage1PreB256(allocator, &ctx, &arena, rnd, 24, 65, false, .{ .gate = &gate, .label = "L367_hint8_moe_coop_stage1_pre_b256" });
+    try runMoeGatherX(allocator, &ctx, &arena, rnd, 8, 64, false, .{ .gate = &gate, .label = "L368_hint8_moe_gather_x" });
+    try runMoeSwigluQuant(allocator, &ctx, &arena, rnd, 64, false, .{ .gate = &gate, .label = "L370_hint8_moe_swiglu_quant" });
 
-    try tracker.finish(29, "pkg_d_29rows");
+    try gate.finish(29, "pkg_d_29rows");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }

@@ -8,7 +8,7 @@
 //! Compares every v2 graph bit-for-bit against verbatim v1 Metal sources (`src/kernels/gemm.metal`,
 //! `src/kernels/reduce.metal`, `src/w8a8/hint8_w8a16_b256.metal`, `src/w8a8/hint8_w8a16_hw.metal`)
 //! in `.mlx_safe` mode with distinct V1/V2 guarded sentinels, plus independent `f64` oracles,
-//! 4 compiled GPU mutants via `gpu_gate_harness.runGpuMutantSuite`, and >=60 ms warmup paired A/B/B/A.
+//! 4 compiled GPU mutants via `gpu_gate_harness.runGpuMutantSuite`, and standard speed gating.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -23,17 +23,6 @@ const v1_reduce_src = @embedFile("v1_reduce_metal");
 const v1_w8a16_b256_src = @embedFile("v1_w8a16_b256_metal");
 const v1_w8a16_hw_src = @embedFile("v1_w8a16_hw_metal");
 const v1_mpp_header = @embedFile("v1_mpp_metal");
-
-const ABBA_ROUNDS = harness.ABBA_ROUNDS;
-const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
-const ABBA_CALLS_PER_ARM = harness.ABBA_CALLS_PER_ARM;
-const WARMUP_MIN_NS: i128 = 60 * std.time.ns_per_ms;
-
-fn monotonicNs() i128 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * std.time.ns_per_s + @as(i128, ts.nsec);
-}
 
 fn bf16BitsToF32(b: u16) f32 {
     return @bitCast(@as(u32, b) << 16);
@@ -1115,211 +1104,26 @@ fn runMutantChecks(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Ar
     }
 }
 
-// ── 4. Paired A/B/B/A Timing Helpers ─────────────────────────────────────────
-
-const SPEED_MIN_RATIO: f64 = 0.98;
-const RETRY_COPIES_PER_ARM: usize = 8;
-const RETRY_PALINDROME_ROUNDS: usize = 6;
-const RETRY_PALINDROME_ITERS: usize = 4;
-
-const AbbaResult = struct {
-    v1_us: f64,
-    v2_us: f64,
-    ratio: f64,
-};
-
-const SpeedRow = struct {
-    label: []const u8,
-    v1_us: f64,
-    v2_us: f64,
-    ratio: f64,
-    is_served: bool,
-    retried_8x: bool = false,
-};
-
-fn fnv1a64(bytes: []const u8) u64 {
-    var h: u64 = 0xcbf29ce484222325;
-    for (bytes) |b| {
-        h ^= b;
-        h *%= 0x100000001b3;
-    }
-    return h;
-}
-
-fn compileFreshRetryPipeline(
-    allocator: std.mem.Allocator,
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    base_src: []const u8,
-    fn_name_z: [:0]const u8,
-    math_mode: qs.MathMode,
-    row_name: []const u8,
-    arm_tag: []const u8,
-    copy_idx: usize,
-    order_idx: usize,
-) !qs.Pipeline {
-    const src_k = try std.fmt.allocPrint(
-        allocator,
-        "{s}\n// retry8x row={s} arm={s} copy={d} order={d}\nkernel void _qs_retry8x_pad_c{d}_o{d}(device int* p [[buffer(0)]]) {{ p[0] = {d}; }}\n",
-        .{ base_src, row_name, arm_tag, copy_idx, order_idx, copy_idx, order_idx, order_idx },
-    );
-    defer allocator.free(src_k);
-    return cache.getOrCompileBundle(dev, .{
-        .fn_name_z = fn_name_z,
-        .msl_source = src_k,
-        .math_mode = math_mode,
-    });
-}
-
-fn timePairedAbba(
-    runner: anytype,
-    comptime runV1: fn (@TypeOf(runner)) anyerror!f64,
-    comptime runV2: fn (@TypeOf(runner)) anyerror!f64,
-) !AbbaResult {
-    const t0 = monotonicNs();
-    var w: usize = 0;
-    while (w < harness.ABBA_WARMUP or (monotonicNs() - t0) < WARMUP_MIN_NS) : (w += 1) {
-        _ = try runV1(runner);
-        _ = try runV2(runner);
-    }
-    var a_times: [ABBA_CALLS_PER_ARM]f64 = undefined;
-    var b_times: [ABBA_CALLS_PER_ARM]f64 = undefined;
-    var ai: usize = 0;
-    var bi: usize = 0;
-    for (0..ABBA_ROUNDS) |_| {
-        for (0..ABBA_ITERS_PER_ROUND) |_| {
-            a_times[ai] = try runV1(runner);
-            ai += 1;
-            b_times[bi] = try runV2(runner);
-            bi += 1;
-            b_times[bi] = try runV2(runner);
-            bi += 1;
-            a_times[ai] = try runV1(runner);
-            ai += 1;
-        }
-    }
-    const v1_m = harness.medianUs(&a_times);
-    const v2_m = harness.medianUs(&b_times);
-    return .{ .v1_us = v1_m, .v2_us = v2_m, .ratio = v1_m / v2_m };
-}
-
-/// Unbiased 8-pipeline-per-arm shuffled retry used when Pass 1 falls below `SPEED_MIN_RATIO`.
-/// Prints all 8 v1 and 8 v2 pipeline medians and returns the median-of-8 ratio.
-fn retry8xSingleKernel(
-    allocator: std.mem.Allocator,
-    ctx: *qs.Context,
-    label: []const u8,
-    v1_src: []const u8,
-    v1_fn: [:0]const u8,
-    v2_bundle: qs.KernelBundle,
-    runner: anytype,
-    comptime runV1WithPso: fn (@TypeOf(runner), qs.Pipeline) anyerror!f64,
-    comptime runV2WithPso: fn (@TypeOf(runner), qs.Pipeline) anyerror!f64,
-) !AbbaResult {
-    const TOTAL: usize = RETRY_COPIES_PER_ARM * 2;
-    const Job = struct { is_v2: bool, copy_idx: usize };
-    var jobs: [TOTAL]Job = undefined;
-    for (0..RETRY_COPIES_PER_ARM) |c| {
-        jobs[c] = .{ .is_v2 = false, .copy_idx = c };
-        jobs[RETRY_COPIES_PER_ARM + c] = .{ .is_v2 = true, .copy_idx = c };
-    }
-    var rng = harness.splitmix64(fnv1a64(label));
-    var sh_i: usize = TOTAL;
-    while (sh_i > 1) {
-        sh_i -= 1;
-        rng = harness.splitmix64(rng +% 0x9E3779B97F4A7C15);
-        const sh_j: usize = @intCast(rng % (sh_i + 1));
-        const tmp = jobs[sh_i];
-        jobs[sh_i] = jobs[sh_j];
-        jobs[sh_j] = tmp;
-    }
-
-    var retry_caches: [TOTAL]qs.PipelineCache = undefined;
-    for (0..TOTAL) |ci| retry_caches[ci] = qs.PipelineCache.init(allocator);
-    defer for (&retry_caches) |*rc| rc.deinit();
-
-    const Inst = struct { is_v2: bool, copy_idx: usize, pso: qs.Pipeline };
-    var insts: [TOTAL]Inst = undefined;
-    for (jobs, 0..) |job, ord| {
-        const pso = if (job.is_v2)
-            try compileFreshRetryPipeline(allocator, ctx.dev, &retry_caches[ord], v2_bundle.msl_source.?, v2_bundle.fn_name_z, v2_bundle.math_mode, label, "v2", job.copy_idx, ord)
-        else
-            try compileFreshRetryPipeline(allocator, ctx.dev, &retry_caches[ord], v1_src, v1_fn, .mlx_safe, label, "v1", job.copy_idx, ord);
-        insts[ord] = .{ .is_v2 = job.is_v2, .copy_idx = job.copy_idx, .pso = pso };
-    }
-    for (0..TOTAL) |i| {
-        for (i + 1..TOTAL) |j| {
-            if (@intFromPtr(insts[i].pso.raw) == @intFromPtr(insts[j].pso.raw)) {
-                return error.DuplicateRetryPipelineHandle;
-            }
-        }
-    }
-
-    const t0 = monotonicNs();
-    var wi: usize = 0;
-    while (wi < harness.ABBA_WARMUP or (monotonicNs() - t0) < WARMUP_MIN_NS) : (wi += 1) {
-        for (insts) |inst| {
-            _ = if (inst.is_v2) try runV2WithPso(runner, inst.pso) else try runV1WithPso(runner, inst.pso);
-        }
-        if (wi >= 200) break;
-    }
-
-    const N_SAMP: usize = RETRY_PALINDROME_ROUNDS * RETRY_PALINDROME_ITERS * 2;
-    var samples: [TOTAL][N_SAMP]f64 = undefined;
-    var counts: [TOTAL]usize = @splat(0);
-    for (0..RETRY_PALINDROME_ROUNDS) |_| {
-        for (0..RETRY_PALINDROME_ITERS) |_| {
-            for (insts, 0..) |inst, idx| {
-                samples[idx][counts[idx]] = if (inst.is_v2) try runV2WithPso(runner, inst.pso) else try runV1WithPso(runner, inst.pso);
-                counts[idx] += 1;
-            }
-            var rev: usize = TOTAL;
-            while (rev > 0) {
-                rev -= 1;
-                const inst = insts[rev];
-                samples[rev][counts[rev]] = if (inst.is_v2) try runV2WithPso(runner, inst.pso) else try runV1WithPso(runner, inst.pso);
-                counts[rev] += 1;
-            }
-        }
-    }
-
-    var v1_meds: [RETRY_COPIES_PER_ARM]f64 = undefined;
-    var v2_meds: [RETRY_COPIES_PER_ARM]f64 = undefined;
-    for (insts, 0..) |inst, idx| {
-        const med = harness.medianUs(samples[idx][0..counts[idx]]);
-        if (inst.is_v2) v2_meds[inst.copy_idx] = med else v1_meds[inst.copy_idx] = med;
-    }
-    std.debug.print("[splitk-w8a16-retry8x] {s} v1_pipes_us=[", .{label});
-    for (v1_meds, 0..) |m_us, i| std.debug.print("{s}{d:.2}", .{ if (i == 0) "" else ",", m_us });
-    std.debug.print("] v2_pipes_us=[", .{});
-    for (v2_meds, 0..) |m_us, i| std.debug.print("{s}{d:.2}", .{ if (i == 0) "" else ",", m_us });
-    const v1_m = harness.medianUs(&v1_meds);
-    const v2_m = harness.medianUs(&v2_meds);
-    const ratio = v1_m / v2_m;
-    std.debug.print("] -> med v1={d:.2} us v2={d:.2} us ratio={d:.3}x\n", .{ v1_m, v2_m, ratio });
-    return .{ .v1_us = v1_m, .v2_us = v2_m, .ratio = ratio };
-}
+// ── 4. Standard Speed Gate Helpers ───────────────────────────────────────────
 
 fn measureW8A16B256Speed(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
     arena: *qs.Arena,
+    gate: *harness.SpeedGate,
     label: []const u8,
     m: u32,
     n: u32,
     k: u32,
     bm: nax_int8.W8A16Bm,
     cfg: nax_int8.W8A16Cfg,
-    v2_bundle: qs.KernelBundle,
-    is_served: bool,
-) !SpeedRow {
+) !void {
     try arena.reset();
     const nb = k / 256;
     const x_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(k) }, .bfloat16);
     const wq = try arena.allocTensor(&.{ @intCast(n), @intCast(k) }, .int8);
     const ws = try arena.allocTensor(&.{ @intCast(nb), @intCast(n) }, .float32);
-    const y1 = try arena.allocTensor(&.{ @intCast(m), @intCast(n) }, .bfloat16);
-    const y2 = try arena.allocTensor(&.{ @intCast(m), @intCast(n) }, .bfloat16);
+    const y = try arena.allocTensor(&.{ @intCast(m), @intCast(n) }, .bfloat16);
     fillBf16(x_rot.hostSlice(u16).?, 0x5101, 1.0);
     fillI8(wq.hostSlice(i8).?, 0x5102);
     fillF32Scales(ws.hostSlice(f32).?, 0x5103);
@@ -1333,111 +1137,60 @@ fn measureW8A16B256Speed(
     );
     defer allocator.free(src);
     const ins = [_]qs.Tensor{ x_rot, wq, ws };
-    const outs = [_]qs.Tensor{y1};
+    const outs = [_]qs.Tensor{y};
     const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
     var v1 = try compileV1Custom(allocator, ctx, "v1_spd_w8a16", &.{ "x_rot", "wq", "ws" }, &.{"y"}, src, v1_mpp_header, &ins, &outs, &targs);
     defer v1.deinit(allocator);
 
     const tg_th: u32 = cd.cb * cd.ks * 32;
     const bn: u32 = cd.cb * 32;
-    const grid_v2: [3]u32 = .{ (n + bn - 1) / bn, (m + bm_u - 1) / bm_u, 1 };
-    const Runner = struct {
+    const Ctx = struct {
         ctx: *qs.Context,
         v1: *const V1Compiled,
         ins: []const qs.Tensor,
         outs: []const qs.Tensor,
         grid_v1: [3]u32,
         tg_v1: [3]u32,
-        grid_v2: [3]u32,
         spec: nax_int8.W8A16B256Spec,
-        m: u32,
-        n: u32,
-        k: u32,
 
-        fn runV1(self: @This()) !f64 {
-            return self.runV1Pso(self.v1.pso);
+        fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.ins, self.outs, self.grid_v1, self.tg_v1, null);
         }
-        fn runV1Pso(self: @This(), pso: qs.Pipeline) !f64 {
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, &enc, pso, self.v1.gen.shape_infos, self.ins, self.outs, self.grid_v1, self.tg_v1, null);
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-        }
-        fn runV2(self: @This()) !f64 {
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            _ = try nax_int8.encodeW8A16B256PreRotated(self.ctx.dev, &self.ctx.pipelines, &enc, self.spec);
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-        }
-        fn runV2Pso(self: @This(), pso: qs.Pipeline) !f64 {
-            const facts: qs.op_contract.Facts(nax_int8.w8a16.W8A16SingleArg) = .init(.{
-                .x_rot = self.spec.x_rot.facts(),
-                .wq = self.spec.wq.facts(),
-                .ws = self.spec.ws.facts(),
-                .y = self.spec.y.facts(),
-            });
-            const v = try qs.op_contract.validate(&nax_int8.w8a16.W8A16_B256_SINGLE_CONTRACT, .metal, &facts, {});
-            const p: nax_int8.w8a16_graphs.W8A16Params = .{ .m_rows = self.m, .n_cols = self.n, .k_dim = self.k };
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            try enc.bindPipeline(v.ticket(), pso);
-            try enc.setTensorReadOnly(self.spec.x_rot, 0);
-            try enc.setTensorReadOnly(self.spec.wq, 1);
-            try enc.setTensorReadOnly(self.spec.ws, 2);
-            try enc.setTensor(self.spec.y, 3);
-            try enc.setValue(nax_int8.w8a16_graphs.W8A16Params, &p, 4);
-            try enc.launchThreadgroups(v.ticket(), self.grid_v2, self.tg_v1);
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+        fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
+            _ = try nax_int8.encodeW8A16B256PreRotated(self.ctx.dev, &self.ctx.pipelines, enc, self.spec);
         }
     };
-    const runner = Runner{
+    var rc: Ctx = .{
         .ctx = ctx,
         .v1 = &v1,
         .ins = &ins,
         .outs = &outs,
         .grid_v1 = .{ ((n + bn - 1) / bn) * tg_th, (m + bm_u - 1) / bm_u, 1 },
         .tg_v1 = .{ tg_th, 1, 1 },
-        .grid_v2 = grid_v2,
-        .spec = .{ .x_rot = x_rot, .wq = wq, .ws = ws, .y = y2, .bm = bm, .cfg = cfg },
-        .m = m,
-        .n = n,
-        .k = k,
+        .spec = .{ .x_rot = x_rot, .wq = wq, .ws = ws, .y = y, .bm = bm, .cfg = cfg },
     };
-    var r = try timePairedAbba(runner, Runner.runV1, Runner.runV2);
-    try std.testing.expectEqualSlices(u16, y1.hostSlice(u16).?, y2.hostSlice(u16).?);
-    var retried = false;
-    if (r.ratio < SPEED_MIN_RATIO) {
-        std.debug.print("[splitk-w8a16-abba] {s} pass1 v1={d:.2} us v2={d:.2} us ratio={d:.3}x < {d:.2}x -> retrying 8x shuffled pipelines\n", .{ label, r.v1_us, r.v2_us, r.ratio, SPEED_MIN_RATIO });
-        r = try retry8xSingleKernel(allocator, ctx, label, v1.gen.source, v1.gen.fn_name_z, v2_bundle, runner, Runner.runV1Pso, Runner.runV2Pso);
-        retried = true;
-    }
-    const status: []const u8 = if (r.ratio >= SPEED_MIN_RATIO) "PASS" else "FAIL(<0.98x)";
-    std.debug.print("[splitk-w8a16-abba] {s}: v1={d:.2} us  v2={d:.2} us  ratio={d:.3}x  {s} (0-ULP)\n", .{ label, r.v1_us, r.v2_us, r.ratio, status });
-    return .{ .label = label, .v1_us = r.v1_us, .v2_us = r.v2_us, .ratio = r.ratio, .is_served = is_served, .retried_8x = retried };
+    const parity = [_]harness.ParityBuffer{harness.parityBuffer("y", y)};
+    _ = try harness.runStandardSpeedRow(allocator, gate, ctx, label, &rc, Ctx.encOld, Ctx.encNew, &parity, .{});
 }
 
 fn measureW8A16B256RotXSpeed(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
     arena: *qs.Arena,
+    gate: *harness.SpeedGate,
     label: []const u8,
     m: u32,
     n: u32,
     k: u32,
     bm: nax_int8.W8A16Bm,
     cfg: nax_int8.W8A16Cfg,
-    v2_bundle: qs.KernelBundle,
-) !SpeedRow {
+) !void {
     try arena.reset();
     const nb = k / 256;
     const x = try arena.allocTensor(&.{ @intCast(m), @intCast(k) }, .bfloat16);
     const wq = try arena.allocTensor(&.{ @intCast(n), @intCast(k) }, .int8);
     const ws = try arena.allocTensor(&.{ @intCast(nb), @intCast(n) }, .float32);
-    const y1 = try arena.allocTensor(&.{ @intCast(m), @intCast(n) }, .bfloat16);
-    const y2 = try arena.allocTensor(&.{ @intCast(m), @intCast(n) }, .bfloat16);
+    const y = try arena.allocTensor(&.{ @intCast(m), @intCast(n) }, .bfloat16);
     fillBf16(x.hostSlice(u16).?, 0x5201, 1.0);
     fillI8(wq.hostSlice(i8).?, 0x5202);
     fillF32Scales(ws.hostSlice(f32).?, 0x5203);
@@ -1454,7 +1207,7 @@ fn measureW8A16B256RotXSpeed(
     const rot_hdr = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ v1_mpp_header, sign_lut.SIGN_LUT_HEADER });
     defer allocator.free(rot_hdr);
     const ins = [_]qs.Tensor{ x, wq, ws };
-    const outs = [_]qs.Tensor{y1};
+    const outs = [_]qs.Tensor{y};
     const targs = [_]qs.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "XT", .value = .{ .dtype = .bfloat16 } },
@@ -1465,102 +1218,51 @@ fn measureW8A16B256RotXSpeed(
 
     const tg_th: u32 = cd.cb * cd.ks * 32;
     const bn: u32 = cd.cb * 32;
-    const grid_v2: [3]u32 = .{ (n + bn - 1) / bn, 1, 1 };
-    const Runner = struct {
+    const Ctx = struct {
         ctx: *qs.Context,
         v1: *const V1Compiled,
         ins: []const qs.Tensor,
         outs: []const qs.Tensor,
         grid_v1: [3]u32,
         tg_v1: [3]u32,
-        grid_v2: [3]u32,
         spec: nax_int8.W8A16B256RotXSpec,
-        m: u32,
-        n: u32,
-        k: u32,
 
-        fn runV1(self: @This()) !f64 {
-            return self.runV1Pso(self.v1.pso);
+        fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.ins, self.outs, self.grid_v1, self.tg_v1, null);
         }
-        fn runV1Pso(self: @This(), pso: qs.Pipeline) !f64 {
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, &enc, pso, self.v1.gen.shape_infos, self.ins, self.outs, self.grid_v1, self.tg_v1, null);
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-        }
-        fn runV2(self: @This()) !f64 {
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            _ = try nax_int8.encodeW8A16B256RotX(self.ctx.dev, &self.ctx.pipelines, &enc, self.spec);
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-        }
-        fn runV2Pso(self: @This(), pso: qs.Pipeline) !f64 {
-            const facts: qs.op_contract.Facts(nax_int8.w8a16.W8A16RotXArg) = .init(.{
-                .x = self.spec.x.facts(),
-                .wq = self.spec.wq.facts(),
-                .ws = self.spec.ws.facts(),
-                .y = self.spec.y.facts(),
-            });
-            const v = try qs.op_contract.validate(&nax_int8.w8a16.W8A16_B256_ROTX_CONTRACT, .metal, &facts, {});
-            const p: nax_int8.w8a16_graphs.W8A16Params = .{ .m_rows = self.m, .n_cols = self.n, .k_dim = self.k };
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            try enc.bindPipeline(v.ticket(), pso);
-            try enc.setTensorReadOnly(self.spec.x, 0);
-            try enc.setTensorReadOnly(self.spec.wq, 1);
-            try enc.setTensorReadOnly(self.spec.ws, 2);
-            try enc.setTensor(self.spec.y, 3);
-            try enc.setValue(nax_int8.w8a16_graphs.W8A16Params, &p, 4);
-            try enc.launchThreadgroups(v.ticket(), self.grid_v2, self.tg_v1);
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+        fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
+            _ = try nax_int8.encodeW8A16B256RotX(self.ctx.dev, &self.ctx.pipelines, enc, self.spec);
         }
     };
-    const runner = Runner{
+    var rc: Ctx = .{
         .ctx = ctx,
         .v1 = &v1,
         .ins = &ins,
         .outs = &outs,
         .grid_v1 = .{ ((n + bn - 1) / bn) * tg_th, 1, 1 },
         .tg_v1 = .{ tg_th, 1, 1 },
-        .grid_v2 = grid_v2,
-        .spec = .{ .x = x, .wq = wq, .ws = ws, .y = y2, .bm = bm, .cfg = cfg },
-        .m = m,
-        .n = n,
-        .k = k,
+        .spec = .{ .x = x, .wq = wq, .ws = ws, .y = y, .bm = bm, .cfg = cfg },
     };
-    var r = try timePairedAbba(runner, Runner.runV1, Runner.runV2);
-    try std.testing.expectEqualSlices(u16, y1.hostSlice(u16).?, y2.hostSlice(u16).?);
-    var retried = false;
-    if (r.ratio < SPEED_MIN_RATIO) {
-        std.debug.print("[splitk-w8a16-abba] {s} pass1 v1={d:.2} us v2={d:.2} us ratio={d:.3}x < {d:.2}x -> retrying 8x shuffled pipelines\n", .{ label, r.v1_us, r.v2_us, r.ratio, SPEED_MIN_RATIO });
-        r = try retry8xSingleKernel(allocator, ctx, label, v1.gen.source, v1.gen.fn_name_z, v2_bundle, runner, Runner.runV1Pso, Runner.runV2Pso);
-        retried = true;
-    }
-    const status: []const u8 = if (r.ratio >= SPEED_MIN_RATIO) "PASS" else "FAIL(<0.98x)";
-    std.debug.print("[splitk-w8a16-abba] {s}: v1={d:.2} us  v2={d:.2} us  ratio={d:.3}x  {s} (0-ULP)\n", .{ label, r.v1_us, r.v2_us, r.ratio, status });
-    return .{ .label = label, .v1_us = r.v1_us, .v2_us = r.v2_us, .ratio = r.ratio, .is_served = false, .retried_8x = retried };
+    const parity = [_]harness.ParityBuffer{harness.parityBuffer("y", y)};
+    _ = try harness.runStandardSpeedRow(allocator, gate, ctx, label, &rc, Ctx.encOld, Ctx.encNew, &parity, .{});
 }
 
 fn measureW8A16HwSpeed(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
     arena: *qs.Arena,
+    gate: *harness.SpeedGate,
     label: []const u8,
     m: u32,
     n: u32,
     k: u32,
     cfg: nax_int8.W8A16HwCfg,
-    v2_bundle: qs.KernelBundle,
-) !SpeedRow {
+) !void {
     try arena.reset();
     const x_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(k) }, .bfloat16);
     const wq = try arena.allocTensor(&.{ @intCast(n), @intCast(k) }, .int8);
     const ws = try arena.allocTensor(&.{@intCast(n)}, .float32);
-    const y1 = try arena.allocTensor(&.{ @intCast(m), @intCast(n) }, .bfloat16);
-    const y2 = try arena.allocTensor(&.{ @intCast(m), @intCast(n) }, .bfloat16);
+    const y = try arena.allocTensor(&.{ @intCast(m), @intCast(n) }, .bfloat16);
     fillBf16(x_rot.hostSlice(u16).?, 0x5301, 1.0);
     fillI8(wq.hostSlice(i8).?, 0x5302);
     fillF32Scales(ws.hostSlice(f32).?, 0x5303);
@@ -1580,111 +1282,59 @@ fn measureW8A16HwSpeed(
     );
     defer allocator.free(src);
     const ins = [_]qs.Tensor{ x_rot, wq, ws };
-    const outs = [_]qs.Tensor{y1};
+    const outs = [_]qs.Tensor{y};
     const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
     var v1 = try compileV1Custom(allocator, ctx, "v1_spd_w8a16_hw", &.{ "x_rot", "wq", "ws" }, &.{"y"}, src, v1_mpp_header, &ins, &outs, &targs);
     defer v1.deinit(allocator);
 
     const bn: u32 = cb_u * 32;
-    const grid_v2: [3]u32 = .{ (n + bn - 1) / bn, 1, 1 };
-    const Runner = struct {
+    const Ctx = struct {
         ctx: *qs.Context,
         v1: *const V1Compiled,
         ins: []const qs.Tensor,
         outs: []const qs.Tensor,
         grid_v1: [3]u32,
-        grid_v2: [3]u32,
         spec: nax_int8.W8A16HwSpec,
-        m: u32,
-        n: u32,
-        k: u32,
 
-        fn runV1(self: @This()) !f64 {
-            return self.runV1Pso(self.v1.pso);
+        fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.ins, self.outs, self.grid_v1, .{ 128, 1, 1 }, null);
         }
-        fn runV1Pso(self: @This(), pso: qs.Pipeline) !f64 {
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, &enc, pso, self.v1.gen.shape_infos, self.ins, self.outs, self.grid_v1, .{ 128, 1, 1 }, null);
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-        }
-        fn runV2(self: @This()) !f64 {
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            _ = try nax_int8.encodeW8A16HwPreRotated(self.ctx.dev, &self.ctx.pipelines, &enc, self.spec);
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-        }
-        fn runV2Pso(self: @This(), pso: qs.Pipeline) !f64 {
-            const facts: qs.op_contract.Facts(nax_int8.w8a16.W8A16SingleArg) = .init(.{
-                .x_rot = self.spec.x_rot.facts(),
-                .wq = self.spec.wq.facts(),
-                .ws = self.spec.ws.facts(),
-                .y = self.spec.y.facts(),
-            });
-            const v = try qs.op_contract.validate(&nax_int8.w8a16.W8A16_HW_SINGLE_CONTRACT, .metal, &facts, {});
-            const p: nax_int8.w8a16_graphs.W8A16Params = .{ .m_rows = self.m, .n_cols = self.n, .k_dim = self.k };
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            try enc.bindPipeline(v.ticket(), pso);
-            try enc.setTensorReadOnly(self.spec.x_rot, 0);
-            try enc.setTensorReadOnly(self.spec.wq, 1);
-            try enc.setTensorReadOnly(self.spec.ws, 2);
-            try enc.setTensor(self.spec.y, 3);
-            try enc.setValue(nax_int8.w8a16_graphs.W8A16Params, &p, 4);
-            try enc.launchThreadgroups(v.ticket(), self.grid_v2, .{ 128, 1, 1 });
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+        fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
+            _ = try nax_int8.encodeW8A16HwPreRotated(self.ctx.dev, &self.ctx.pipelines, enc, self.spec);
         }
     };
-    const runner = Runner{
+    var rc: Ctx = .{
         .ctx = ctx,
         .v1 = &v1,
         .ins = &ins,
         .outs = &outs,
         .grid_v1 = .{ ((n + bn - 1) / bn) * 128, 1, 1 },
-        .grid_v2 = grid_v2,
-        .spec = .{ .x_rot = x_rot, .wq = wq, .ws = ws, .y = y2, .cfg = cfg },
-        .m = m,
-        .n = n,
-        .k = k,
+        .spec = .{ .x_rot = x_rot, .wq = wq, .ws = ws, .y = y, .cfg = cfg },
     };
-    var r = try timePairedAbba(runner, Runner.runV1, Runner.runV2);
-    try std.testing.expectEqualSlices(u16, y1.hostSlice(u16).?, y2.hostSlice(u16).?);
-    var retried = false;
-    if (r.ratio < SPEED_MIN_RATIO) {
-        std.debug.print("[splitk-w8a16-abba] {s} pass1 v1={d:.2} us v2={d:.2} us ratio={d:.3}x < {d:.2}x -> retrying 8x shuffled pipelines\n", .{ label, r.v1_us, r.v2_us, r.ratio, SPEED_MIN_RATIO });
-        r = try retry8xSingleKernel(allocator, ctx, label, v1.gen.source, v1.gen.fn_name_z, v2_bundle, runner, Runner.runV1Pso, Runner.runV2Pso);
-        retried = true;
-    }
-    const status: []const u8 = if (r.ratio >= SPEED_MIN_RATIO) "PASS" else "FAIL(<0.98x)";
-    std.debug.print("[splitk-w8a16-abba] {s}: v1={d:.2} us  v2={d:.2} us  ratio={d:.3}x  {s} (0-ULP)\n", .{ label, r.v1_us, r.v2_us, r.ratio, status });
-    return .{ .label = label, .v1_us = r.v1_us, .v2_us = r.v2_us, .ratio = r.ratio, .is_served = false, .retried_8x = retried };
+    const parity = [_]harness.ParityBuffer{harness.parityBuffer("y", y)};
+    _ = try harness.runStandardSpeedRow(allocator, gate, ctx, label, &rc, Ctx.encOld, Ctx.encNew, &parity, .{});
 }
 
 fn measureDenseSplitKSpeed(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
     arena: *qs.Arena,
+    gate: *harness.SpeedGate,
     label: []const u8,
     sched: dense.DenseFoldSplitKSchedule,
     m: u32,
     n: u32,
     k: u32,
     n_splits: u32,
-    v2_prod_bundle: qs.KernelBundle,
-) !SpeedRow {
+) !void {
     try arena.reset();
     const nb = k / 256;
     const x = try arena.allocTensor(&.{ @intCast(m), @intCast(k) }, .int8);
     const w = try arena.allocTensor(&.{ @intCast(n), @intCast(k) }, .int8);
     const xs = try arena.allocTensor(&.{ @intCast(nb), @intCast(m) }, .float32);
     const ws = try arena.allocTensor(&.{ @intCast(nb), @intCast(n) }, .float32);
-    const p1 = try arena.allocTensor(&.{ @intCast(n_splits * m), @intCast(n) }, .float32);
-    const p2 = try arena.allocTensor(&.{ @intCast(n_splits * m), @intCast(n) }, .float32);
-    const y1 = try arena.allocTensor(&.{ @intCast(m), @intCast(n) }, .bfloat16);
-    const y2 = try arena.allocTensor(&.{ @intCast(m), @intCast(n) }, .bfloat16);
+    const part = try arena.allocTensor(&.{ @intCast(n_splits * m), @intCast(n) }, .float32);
+    const y = try arena.allocTensor(&.{ @intCast(m), @intCast(n) }, .bfloat16);
     fillI8(x.hostSlice(i8).?, 0x6101);
     fillI8(w.hostSlice(i8).?, 0x6102);
     fillF32Scales(xs.hostSlice(f32).?, 0x6103);
@@ -1699,7 +1349,7 @@ fn measureDenseSplitKSpeed(
     );
     defer allocator.free(gemm_src);
     const gemm_ins = [_]qs.Tensor{ x, w, xs, ws };
-    const gemm_outs = [_]qs.Tensor{p1};
+    const gemm_outs = [_]qs.Tensor{part};
     const gemm_targs = [_]qs.custom_kernel.TemplateBinding{
         .{ .name = "N", .value = .{ .int = @intCast(n) } },
         .{ .name = "K", .value = .{ .int = @intCast(k) } },
@@ -1710,8 +1360,8 @@ fn measureDenseSplitKSpeed(
 
     const red_src = try std.fmt.allocPrint(allocator, "#define TACC float\n#define INT8 0\n#define WROW 0\n{s}", .{v1_reduce_src});
     defer allocator.free(red_src);
-    const red_ins = [_]qs.Tensor{p1};
-    const red_outs = [_]qs.Tensor{y1};
+    const red_ins = [_]qs.Tensor{part};
+    const red_outs = [_]qs.Tensor{y};
     const red_targs = [_]qs.custom_kernel.TemplateBinding{
         .{ .name = "N", .value = .{ .int = @intCast(n) } },
         .{ .name = "S", .value = .{ .int = @intCast(n_splits) } },
@@ -1725,7 +1375,7 @@ fn measureDenseSplitKSpeed(
         .m2_64x128_sg8_s3_2d => dense.foldSplitKGridTgs(64, 128, 3, true, m, n, n_splits),
         .m2_64x128_sg8_s0 => dense.foldSplitKGridTgs(64, 128, 0, false, m, n, n_splits),
     };
-    const Runner = struct {
+    const Ctx = struct {
         ctx: *qs.Context,
         v1_p: *const V1Compiled,
         v1_r: *const V1Compiled,
@@ -1735,67 +1385,19 @@ fn measureDenseSplitKSpeed(
         r_outs: []const qs.Tensor,
         grid_p: [3]u32,
         grid_r: [3]u32,
-        grid_tgs: u32,
         prod_spec: dense.DenseFoldSplitKSpec,
-        y2: qs.Tensor,
-        m: u32,
-        n: u32,
-        k: u32,
+        y: qs.Tensor,
 
-        fn runV1(self: @This()) !f64 {
-            return self.runV1Pso(self.v1_p.pso);
-        }
-        fn runV1Pso(self: @This(), prod_pso: qs.Pipeline) !f64 {
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, &enc, prod_pso, self.v1_p.gen.shape_infos, self.g_ins, self.g_outs, self.grid_p, .{ 256, 1, 1 }, null);
+        fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
+            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1_p.pso, self.v1_p.gen.shape_infos, self.g_ins, self.g_outs, self.grid_p, .{ 256, 1, 1 }, null);
             enc.memoryBarrierBuffers();
-            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, &enc, self.v1_r.pso, self.v1_r.gen.shape_infos, self.r_ins, self.r_outs, self.grid_r, .{ 256, 1, 1 }, null);
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1_r.pso, self.v1_r.gen.shape_infos, self.r_ins, self.r_outs, self.grid_r, .{ 256, 1, 1 }, null);
         }
-        fn runV2(self: @This()) !f64 {
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            _ = try dense.encodeDenseFoldSplitKAndReduce(self.ctx.dev, &self.ctx.pipelines, &enc, self.prod_spec, self.y2);
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
-        }
-        fn runV2Pso(self: @This(), prod_pso: qs.Pipeline) !f64 {
-            const facts: qs.op_contract.Facts(dense.dense_splitk.DenseFoldSplitKArg) = .init(.{
-                .x = self.prod_spec.x.facts(),
-                .w = self.prod_spec.w.facts(),
-                .xs = self.prod_spec.xs.facts(),
-                .ws = self.prod_spec.ws.facts(),
-                .part = self.prod_spec.part.facts(),
-            });
-            const v = try qs.op_contract.validate(&dense.dense_splitk.DENSE_FOLD_SPLITK_CONTRACT, .metal, &facts, .{
-                .n_splits = self.prod_spec.n_splits,
-                .schedule = self.prod_spec.schedule,
-            });
-            const p: dense.graphs.DenseFoldParams = .{ .m_rows = self.m, .n_cols = self.n, .k_dim = self.k };
-            var cb = try self.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginCompute();
-            try enc.bindPipeline(v.ticket(), prod_pso);
-            try enc.setTensorReadOnly(self.prod_spec.x, 0);
-            try enc.setTensorReadOnly(self.prod_spec.w, 1);
-            try enc.setTensorReadOnly(self.prod_spec.xs, 2);
-            try enc.setTensorReadOnly(self.prod_spec.ws, 3);
-            try enc.setTensor(self.prod_spec.part, 4);
-            try enc.setValue(dense.graphs.DenseFoldParams, &p, 5);
-            try enc.launchThreadgroups(v.ticket(), .{ self.grid_tgs, 1, 1 }, .{ 256, 1, 1 });
-            enc.memoryBarrierBuffers();
-            _ = try dense.encodeDenseSplitKReduce(self.ctx.dev, &self.ctx.pipelines, &enc, .{
-                .part = self.prod_spec.part,
-                .y = self.y2,
-                .n_splits = self.prod_spec.n_splits,
-                .mode = .plain_f32,
-            });
-            enc.end();
-            return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+        fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
+            _ = try dense.encodeDenseFoldSplitKAndReduce(self.ctx.dev, &self.ctx.pipelines, enc, self.prod_spec, self.y);
         }
     };
-    const runner = Runner{
+    var rc: Ctx = .{
         .ctx = ctx,
         .v1_p = &v1_prod,
         .v1_r = &v1_red,
@@ -1805,24 +1407,11 @@ fn measureDenseSplitKSpeed(
         .r_outs = &red_outs,
         .grid_p = .{ grid_tgs * 256, 1, 1 },
         .grid_r = .{ ((m * n + 255) / 256) * 256, 1, 1 },
-        .grid_tgs = grid_tgs,
-        .prod_spec = .{ .x = x, .w = w, .xs = xs, .ws = ws, .part = p2, .n_splits = n_splits, .schedule = sched },
-        .y2 = y2,
-        .m = m,
-        .n = n,
-        .k = k,
+        .prod_spec = .{ .x = x, .w = w, .xs = xs, .ws = ws, .part = part, .n_splits = n_splits, .schedule = sched },
+        .y = y,
     };
-    var r = try timePairedAbba(runner, Runner.runV1, Runner.runV2);
-    try std.testing.expectEqualSlices(u16, y1.hostSlice(u16).?, y2.hostSlice(u16).?);
-    var retried = false;
-    if (r.ratio < SPEED_MIN_RATIO) {
-        std.debug.print("[splitk-w8a16-abba] {s} pass1 v1={d:.2} us v2={d:.2} us ratio={d:.3}x < {d:.2}x -> retrying 8x shuffled pipelines\n", .{ label, r.v1_us, r.v2_us, r.ratio, SPEED_MIN_RATIO });
-        r = try retry8xSingleKernel(allocator, ctx, label, v1_prod.gen.source, v1_prod.gen.fn_name_z, v2_prod_bundle, runner, Runner.runV1Pso, Runner.runV2Pso);
-        retried = true;
-    }
-    const status: []const u8 = if (r.ratio >= SPEED_MIN_RATIO) "PASS" else "FAIL(<0.98x)";
-    std.debug.print("[splitk-w8a16-abba] {s}: v1={d:.2} us  v2={d:.2} us  ratio={d:.3}x  {s} (0-ULP)\n", .{ label, r.v1_us, r.v2_us, r.ratio, status });
-    return .{ .label = label, .v1_us = r.v1_us, .v2_us = r.v2_us, .ratio = r.ratio, .is_served = false, .retried_8x = retried };
+    const parity = [_]harness.ParityBuffer{harness.parityBuffer("y", y)};
+    _ = try harness.runStandardSpeedRow(allocator, gate, ctx, label, &rc, Ctx.encOld, Ctx.encNew, &parity, .{});
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -1891,6 +1480,10 @@ test "gpu-splitk-w8a16-parity: 0-ULP vs v1 Metal + f64 oracle + 4 GPU mutants" {
 }
 
 test "gpu-splitk-w8a16-abba: paired speed gate against verbatim v1 Metal" {
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -1898,65 +1491,16 @@ test "gpu-splitk-w8a16-abba: paired speed gate against verbatim v1 Metal" {
     var arena = try ctx.createArena(128 * 1024 * 1024);
     defer arena.deinit();
 
-    const b_l248: qs.KernelBundle = .{
-        .fn_name_z = fusion_gen.nax_int8_w8a16_b256_bm16_bn32_ks4_bf16_metal_fn,
-        .msl_source = fusion_gen.nax_int8_w8a16_b256_bm16_bn32_ks4_bf16_metal_msl,
-        .math_mode = fusion_gen.nax_int8_w8a16_b256_bm16_bn32_ks4_bf16_metal_math_mode,
-    };
-    const b_b256_m8: qs.KernelBundle = .{
-        .fn_name_z = fusion_gen.nax_int8_w8a16_b256_bm16_bn64_ks2_bf16_metal_fn,
-        .msl_source = fusion_gen.nax_int8_w8a16_b256_bm16_bn64_ks2_bf16_metal_msl,
-        .math_mode = fusion_gen.nax_int8_w8a16_b256_bm16_bn64_ks2_bf16_metal_math_mode,
-    };
-    const b_bm8: qs.KernelBundle = .{
-        .fn_name_z = fusion_gen.nax_int8_w8a16_b256_bm8_bn32_ks2_bf16_metal_fn,
-        .msl_source = fusion_gen.nax_int8_w8a16_b256_bm8_bn32_ks2_bf16_metal_msl,
-        .math_mode = fusion_gen.nax_int8_w8a16_b256_bm8_bn32_ks2_bf16_metal_math_mode,
-    };
-    const b_rotx: qs.KernelBundle = .{
-        .fn_name_z = fusion_gen.nax_int8_w8a16_rot_bf16_m4_bm16_bn32_ks4_bf16_metal_fn,
-        .msl_source = fusion_gen.nax_int8_w8a16_rot_bf16_m4_bm16_bn32_ks4_bf16_metal_msl,
-        .math_mode = fusion_gen.nax_int8_w8a16_rot_bf16_m4_bm16_bn32_ks4_bf16_metal_math_mode,
-    };
-    const b_hw: qs.KernelBundle = .{
-        .fn_name_z = fusion_gen.nax_int8_w8a16_hw_bn64_ks2_bf16_metal_fn,
-        .msl_source = fusion_gen.nax_int8_w8a16_hw_bn64_ks2_bf16_metal_msl,
-        .math_mode = fusion_gen.nax_int8_w8a16_hw_bn64_ks2_bf16_metal_math_mode,
-    };
-    const b_sp2: qs.KernelBundle = .{
-        .fn_name_z = fusion_gen.dense_i8_fold_64x128_sg8_s3_2d_k4096_sp2_f32_metal_fn,
-        .msl_source = fusion_gen.dense_i8_fold_64x128_sg8_s3_2d_k4096_sp2_f32_metal_msl,
-        .math_mode = fusion_gen.dense_i8_fold_64x128_sg8_s3_2d_k4096_sp2_f32_metal_math_mode,
-    };
-    const b_sp4: qs.KernelBundle = .{
-        .fn_name_z = fusion_gen.dense_i8_fold_128x64_sg8_s3_k4096_sp4_f32_metal_fn,
-        .msl_source = fusion_gen.dense_i8_fold_128x64_sg8_s3_k4096_sp4_f32_metal_msl,
-        .math_mode = fusion_gen.dense_i8_fold_128x64_sg8_s3_k4096_sp4_f32_metal_math_mode,
-    };
+    var gate: harness.SpeedGate = .{};
+    try measureW8A16B256Speed(allocator, &ctx, &arena, &gate, "L248_w8a16_b256_m32_n2048_k4096_bn32_ks4", 32, 2048, 4096, .bm16, .bn32_ks4);
+    try measureW8A16B256Speed(allocator, &ctx, &arena, &gate, "w8a16_b256_m8_n2048_k2048_bn64_ks2", 8, 2048, 2048, .bm16, .bn64_ks2);
+    try measureW8A16B256Speed(allocator, &ctx, &arena, &gate, "w8a16_b256_bm8_m4_n2048_k2048_bn32_ks2", 4, 2048, 2048, .bm8, .bn32_ks2);
+    try measureW8A16B256RotXSpeed(allocator, &ctx, &arena, &gate, "w8a16_rotx_m4_n2048_k2048_bn32_ks4", 4, 2048, 2048, .bm16, .bn32_ks4);
+    try measureW8A16HwSpeed(allocator, &ctx, &arena, &gate, "w8a16_hw_m8_n2048_k2048_bn64_ks2", 8, 2048, 2048, .bn64_ks2);
+    try measureDenseSplitKSpeed(allocator, &ctx, &arena, &gate, "dense_fold_splitk2_m256_n2048_k4096", .m2_64x128_sg8_s3_2d, 256, 2048, 4096, 2);
+    try measureDenseSplitKSpeed(allocator, &ctx, &arena, &gate, "dense_fold_splitk4_m128_n2048_k4096", .m2_128x64_sg8_s3, 128, 2048, 4096, 4);
 
-    const rows = [_]SpeedRow{
-        try measureW8A16B256Speed(allocator, &ctx, &arena, "L248_w8a16_b256_m32_n2048_k4096_bn32_ks4", 32, 2048, 4096, .bm16, .bn32_ks4, b_l248, true),
-        try measureW8A16B256Speed(allocator, &ctx, &arena, "w8a16_b256_m8_n2048_k2048_bn64_ks2", 8, 2048, 2048, .bm16, .bn64_ks2, b_b256_m8, false),
-        try measureW8A16B256Speed(allocator, &ctx, &arena, "w8a16_b256_bm8_m4_n2048_k2048_bn32_ks2", 4, 2048, 2048, .bm8, .bn32_ks2, b_bm8, false),
-        try measureW8A16B256RotXSpeed(allocator, &ctx, &arena, "w8a16_rotx_m4_n2048_k2048_bn32_ks4", 4, 2048, 2048, .bm16, .bn32_ks4, b_rotx),
-        try measureW8A16HwSpeed(allocator, &ctx, &arena, "w8a16_hw_m8_n2048_k2048_bn64_ks2", 8, 2048, 2048, .bn64_ks2, b_hw),
-        try measureDenseSplitKSpeed(allocator, &ctx, &arena, "dense_fold_splitk2_m256_n2048_k4096", .m2_64x128_sg8_s3_2d, 256, 2048, 4096, 2, b_sp2),
-        try measureDenseSplitKSpeed(allocator, &ctx, &arena, "dense_fold_splitk4_m128_n2048_k4096", .m2_128x64_sg8_s3, 128, 2048, 4096, 4, b_sp4),
-    };
-
-    var failures: usize = 0;
-    var served_failures: usize = 0;
-    for (rows) |row| {
-        if (!std.math.isFinite(row.ratio) or row.ratio < SPEED_MIN_RATIO) {
-            failures += 1;
-            if (row.is_served) served_failures += 1;
-            std.debug.print("[splitk-w8a16-abba] FAIL row={s} served={} v1={d:.2} us v2={d:.2} us ratio={d:.3}x (< {d:.2}x)\n", .{
-                row.label, row.is_served, row.v1_us, row.v2_us, row.ratio, SPEED_MIN_RATIO,
-            });
-        }
-    }
-    std.debug.print("[splitk-w8a16-abba] SUMMARY: rows={d}/{d} failed={d} served_failed={d} min_ratio={d:.2}x\n", .{
-        rows.len - failures, rows.len, failures, served_failures, SPEED_MIN_RATIO,
-    });
-    if (failures > 0) return error.SpeedRegression;
+    try gate.finish(7, "splitk_w8a16");
+    try harness.doneSpeedGate();
+    speed_done = true;
 }

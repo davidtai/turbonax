@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Composable KGDAG graph definitions for the 6 legacy QSA plugin rows (`Package D`):
+//! Composable KGDAG graph definitions for the legacy QSA plugin rows (`Package D`):
 //!   - `qsa_attn_prefill_qkv_prep_bf16`        (`L222`, `QSA_KERNEL == 26`, `K26_QUANT_Q == 0`)
 //!   - `qsa_tree_decode_parts_tree_bf16`       (`L275`, `QSA_KERNEL == 16`, `TREE_MODE == 1`)
 //!   - `qsa_tree_decode_parts_linear_bf16`     (`QSA_KERNEL == 16`, `TREE_MODE == 0`)
-//!   - `qsa_select_split_local_f32_t512_k512_d8` (`L351`, `QSA_KERNEL == 3`)
-//!   - `qsa_select_split_merge_f32_t1024_k512_d8` (`L352`, `QSA_KERNEL == 4`)
 //!   - `qsa_small_s_parts_bf16_nsg1_bk16_ns16` (`L353`, `QSA_KERNEL == 9`)
 //!   - `qsa_dense_causal_nax_i8_paired_m0_bf16` (`L760`, `QSA_KERNEL == 27`, `K27_MODE == 0, XCHG_I16 == 0`)
+//!   (L351/L352 split-select graphs live in `groups/qsa/src/graphs.zig` via `qsa_select_split_core.qkh.hpp`.)
 
 const fusion = @import("quickgroup_fusion");
 const c = fusion.contract;
@@ -500,167 +499,7 @@ pub const graph_qsa_tree_decode_parts_tree_bf16 =
 pub const graph_qsa_tree_decode_parts_linear_bf16 =
     makeTreeDecodePartsGraph("qsa_tree_decode_parts_linear_bf16", &node_qsa_tree_decode_parts_linear_loader);
 
-// ── 4. QsaSelectSplitCore (L351 local & L352 merge) ─────────────────────────
-
-pub const node_qsa_select_split_local_loader: tree.KernelNode = tree.KernelNode.init(
-    "qsa_select_split_local_f32_t512_k512_d8_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES,
-        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            bufRo("scores", VT_F32),
-        },
-        .needs_context = COL_CTX,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = HEAD_DIM,
-        .cpp_symbol = "QsaSelectSplitLocalF32T512K512D8Loader",
-        .cpp_header = "qsa/qsa_select_split_core.qkh.hpp",
-    },
-    makeRef("qsa_select_split_local_loader"),
-    METAL_ONLY,
-    null,
-    null,
-);
-
-pub const node_qsa_select_split_merge_loader: tree.KernelNode = tree.KernelNode.init(
-    "qsa_select_split_merge_f32_t1024_k512_d8_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES,
-        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            bufRo("scores", VT_F32),
-            bufRo("local_ids", VT_I32),
-        },
-        .needs_context = COL_CTX,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = HEAD_DIM,
-        .cpp_symbol = "QsaSelectSplitMergeF32T1024K512D8Loader",
-        .cpp_header = "qsa/qsa_select_split_core.qkh.hpp",
-    },
-    makeRef("qsa_select_split_merge_loader"),
-    METAL_ONLY,
-    null,
-    null,
-);
-
-pub const node_qsa_select_split_store: tree.KernelNode = tree.KernelNode.init(
-    "qsa_select_split_store",
-    .{
-        .role = .hook_epilogue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES,
-        .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            bufWo("ids", VT_I32),
-        },
-        .needs_context = COL_CTX,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = HEAD_DIM,
-        .cpp_symbol = "QsaSelectSplitStore",
-        .cpp_header = "qsa/qsa_select_split_core.qkh.hpp",
-    },
-    makeRef("qsa_select_split_store"),
-    METAL_ONLY,
-    null,
-    null,
-);
-
-pub const graph_qsa_select_split_local_f32_t512_k512_d8: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "qsa_select_split_local_f32_t512_k512_d8",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES,
-                .type_pairs = &.{.{ .in = VT_F32, .out = VT_I32 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{
-                    .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
-                    .{ .name = "nb", .spec = .scalar_u32, .required = true },
-                    .{ .name = "offset", .spec = .scalar_i32, .required = true },
-                    .{ .name = "ratio", .spec = .scalar_u32, .required = true },
-                    .{ .name = "n_groups", .spec = .scalar_u32, .required = true },
-                    .{ .name = "nc", .spec = .scalar_u32, .required = true },
-                },
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = HEAD_DIM,
-                .cpp_symbol = "QsaSelectSplitCore",
-                .cpp_header = "qsa/qsa_select_split_core.qkh.hpp",
-            },
-            ROOT_CONSTRAINTS,
-            3104,
-            makeRef("qsa_select_split_core"),
-            METAL_ONLY,
-            .{ .in = &node_qsa_select_split_local_loader, .store = &node_qsa_select_split_store },
-            MAP_SLOTS,
-        ),
-    },
-};
-
-pub const graph_qsa_select_split_merge_f32_t1024_k512_d8: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "qsa_select_split_merge_f32_t1024_k512_d8",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES,
-                .type_pairs = &.{.{ .in = VT_F32, .out = VT_I32 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{
-                    .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
-                    .{ .name = "nb", .spec = .scalar_u32, .required = true },
-                    .{ .name = "offset", .spec = .scalar_i32, .required = true },
-                    .{ .name = "ratio", .spec = .scalar_u32, .required = true },
-                    .{ .name = "n_groups", .spec = .scalar_u32, .required = true },
-                    .{ .name = "nc", .spec = .scalar_u32, .required = true },
-                },
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = HEAD_DIM,
-                .cpp_symbol = "QsaSelectSplitCore",
-                .cpp_header = "qsa/qsa_select_split_core.qkh.hpp",
-            },
-            ROOT_CONSTRAINTS,
-            4128,
-            makeRef("qsa_select_split_core"),
-            METAL_ONLY,
-            .{ .in = &node_qsa_select_split_merge_loader, .store = &node_qsa_select_split_store },
-            MAP_SLOTS,
-        ),
-    },
-};
-
-// ── 5. QsaDenseCausalNaxI8PairedCore (L760) ─────────────────────────────────
+// ── 4. QsaDenseCausalNaxI8PairedCore (L760) ─────────────────────────────────
 
 pub const node_qsa_dense_causal_nax_i8_loader: tree.KernelNode = tree.KernelNode.init(
     "qsa_dense_causal_nax_i8_loader",
@@ -769,15 +608,12 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_small_s_parts_bf16_nsg1_bk16_ns16, .served_base_name = "tnx_qsa_small_s_parts" },
     .{ .graph = graph_qsa_tree_decode_parts_tree_bf16, .served_base_name = "tnx_qsa_tree_decode_parts" },
     .{ .graph = graph_qsa_tree_decode_parts_linear_bf16, .served_base_name = "tnx_qsa_tree_decode_parts" },
-    .{ .graph = graph_qsa_select_split_local_f32_t512_k512_d8, .served_base_name = "tnx_qsa_select_split_local" },
-    .{ .graph = graph_qsa_select_split_merge_f32_t1024_k512_d8, .served_base_name = "tnx_qsa_select_split_merge" },
     .{ .graph = graph_qsa_dense_causal_nax_i8_paired_m0_bf16, .served_base_name = "tnx_qsa_dense_causal_nax_i8_paired" },
 };
 
 pub const AttnPrefillQkvPrepBf16Params = params.HostParamsType(graph_qsa_attn_prefill_qkv_prep_bf16.single);
 pub const SmallSPartsParams = params.HostParamsType(graph_qsa_small_s_parts_bf16_nsg1_bk16_ns16.single);
 pub const TreeDecodePartsParams = params.HostParamsType(graph_qsa_tree_decode_parts_tree_bf16.single);
-pub const SelectSplitParams = params.HostParamsType(graph_qsa_select_split_local_f32_t512_k512_d8.single);
 pub const DenseCausalNaxI8PairedParams = params.HostParamsType(graph_qsa_dense_causal_nax_i8_paired_m0_bf16.single);
 
 comptime {
@@ -787,8 +623,6 @@ comptime {
         .{ .g = graph_qsa_small_s_parts_bf16_nsg1_bk16_ns16, .sz = @sizeOf(SmallSPartsParams) },
         .{ .g = graph_qsa_tree_decode_parts_tree_bf16, .sz = @sizeOf(TreeDecodePartsParams) },
         .{ .g = graph_qsa_tree_decode_parts_linear_bf16, .sz = @sizeOf(TreeDecodePartsParams) },
-        .{ .g = graph_qsa_select_split_local_f32_t512_k512_d8, .sz = @sizeOf(SelectSplitParams) },
-        .{ .g = graph_qsa_select_split_merge_f32_t1024_k512_d8, .sz = @sizeOf(SelectSplitParams) },
         .{ .g = graph_qsa_dense_causal_nax_i8_paired_m0_bf16, .sz = @sizeOf(DenseCausalNaxI8PairedParams) },
     };
     for (checks) |ck| {

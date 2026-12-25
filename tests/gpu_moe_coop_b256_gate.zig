@@ -18,12 +18,6 @@ const GuardedTensor = harness.GuardedTensor;
 const allocGuardedTensor = harness.allocGuardedTensor;
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const splitmix64 = harness.splitmix64;
-const medianUs = harness.medianUs;
-
-const ABBA_WARMUP = harness.ABBA_WARMUP;
-const ABBA_ROUNDS = harness.ABBA_ROUNDS;
-const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
-const ABBA_CALLS_PER_ARM = harness.ABBA_CALLS_PER_ARM;
 
 const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
@@ -402,9 +396,8 @@ fn dispatchStage1V1(
     tcount: qs.Tensor,
     rmap: qs.Tensor,
     act_sw: qs.Tensor,
-    timed: bool,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(timed);
+) !void {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     const ins_single = [_]qs.Tensor{ xq, w_lo, xs, ws_gu, tiles, tcount, rmap };
     const ins_split = [_]qs.Tensor{ xq, w_lo, w_hi_opt orelse w_lo, xs, ws_gu, tiles, tcount, rmap };
@@ -422,7 +415,7 @@ fn dispatchStage1V1(
         null,
     );
     enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+    _ = try cb.commitAndWait();
 }
 
 fn dispatchStage1V2(
@@ -437,9 +430,8 @@ fn dispatchStage1V2(
     tcount: qs.Tensor,
     rmap: qs.Tensor,
     act_sw: qs.Tensor,
-    timed: bool,
-) !struct { us: f64, res: nax_int8.DispatchResult } {
-    var cb = try ctx.beginCommandBuffer(timed);
+) !nax_int8.DispatchResult {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     const res = if (split_w)
         try coop.encodeMoeCoopStage1DirectB256SplitW(ctx.dev, &ctx.pipelines, &enc, .{
@@ -465,8 +457,8 @@ fn dispatchStage1V2(
             .act_sw = act_sw,
         });
     enc.end();
-    const us = (try cb.commitAndWait()).elapsedMs() * 1000.0;
-    return .{ .us = us, .res = res };
+    _ = try cb.commitAndWait();
+    return res;
 }
 
 fn dispatchStage2V1(
@@ -486,9 +478,8 @@ fn dispatchStage2V1(
     ovf_idx: qs.Tensor,
     ovf_val: qs.Tensor,
     ovf_cnt: qs.Tensor,
-    timed: bool,
-) !f64 {
-    var cb = try ctx.beginCommandBuffer(timed);
+) !void {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     const ins = [_]qs.Tensor{ act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores };
     const outs = [_]qs.Tensor{ y, ovf_idx, ovf_val, ovf_cnt };
@@ -505,7 +496,7 @@ fn dispatchStage2V1(
         null,
     );
     enc.end();
-    return (try cb.commitAndWait()).elapsedMs() * 1000.0;
+    _ = try cb.commitAndWait();
 }
 
 fn dispatchStage2V2(
@@ -523,9 +514,8 @@ fn dispatchStage2V2(
     ovf_idx: qs.Tensor,
     ovf_val: qs.Tensor,
     ovf_cnt: qs.Tensor,
-    timed: bool,
-) !struct { us: f64, res: nax_int8.DispatchResult } {
-    var cb = try ctx.beginCommandBuffer(timed);
+) !nax_int8.DispatchResult {
+    var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     const res = try coop.encodeMoeCoopStage2Det5B256(ctx.dev, &ctx.pipelines, &enc, .{
         .act_q = act_q,
@@ -543,8 +533,8 @@ fn dispatchStage2V2(
         .variant = variant,
     });
     enc.end();
-    const us = (try cb.commitAndWait()).elapsedMs() * 1000.0;
-    return .{ .us = us, .res = res };
+    _ = try cb.commitAndWait();
+    return res;
 }
 
 fn zeroStage2Outputs(y: GuardedTensor, ovf_idx: GuardedTensor, ovf_val: GuardedTensor, ovf_cnt: GuardedTensor) void {
@@ -632,7 +622,7 @@ fn runCoopB256GpuMutants(
         const row = if (split_w) row_s1_sw else row_s1;
         var v1 = try compileV1Stage1(allocator, ctx, row, split_w, e_half, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, out_v1.view);
         defer v1.deinit(allocator);
-        _ = try dispatchStage1V1(ctx, &v1, split_w, mt, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, out_v1.view, false);
+        try dispatchStage1V1(ctx, &v1, split_w, mt, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, out_v1.view);
 
         const S1MutCtx = struct {
             split_w: bool,
@@ -762,7 +752,7 @@ fn runCoopB256GpuMutants(
 
         var v1 = try compileV1Stage2(allocator, ctx, row, bm_t, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y_v1.view, oi_v1.view, ov_v1.view, oc_v1.view);
         defer v1.deinit(allocator);
-        _ = try dispatchStage2V1(ctx, &v1, mt, sub_n, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y_v1.view, oi_v1.view, ov_v1.view, oc_v1.view, false);
+        try dispatchStage2V1(ctx, &v1, mt, sub_n, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y_v1.view, oi_v1.view, ov_v1.view, oc_v1.view);
 
         const S2MutCtx = struct {
             act_q: qs.Tensor,
@@ -863,6 +853,10 @@ fn runCoopB256GpuMutants(
 // ── Main Per-Row Verification & 1-Process A/B/B/A Entry ─────────────────────
 
 pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
+    if (run_timing) try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (run_timing and !speed_done) harness.unwindSpeedGate();
+
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -888,7 +882,8 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
     const row_s2_32 = row_s2_32_opt orelse return error.MissingStage2Bm32Row;
     const row_s2_64 = row_s2_64_opt orelse return error.MissingStage2Bm64Row;
 
-    var speed_gate: harness.SpeedGateTracker = .{};
+    var speed_gate: harness.SpeedGate = .{};
+    var timed_rows: usize = 0;
 
     // ── A. Stage-1 Rows (L157 single-W & L315 split-W) ──────────────────────
     for ([_]table.DispatchRow{ row_s1, row_s1_sw }) |row| {
@@ -931,8 +926,8 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
 
             var v1 = try compileV1Stage1(allocator, &ctx, row, split_w, e_half, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y1.view);
             defer v1.deinit(allocator);
-            _ = try dispatchStage1V1(&ctx, &v1, split_w, bc.mt, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y1.view, false);
-            _ = try dispatchStage1V2(&ctx, split_w, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y2.view, false);
+            try dispatchStage1V1(&ctx, &v1, split_w, bc.mt, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y1.view);
+            _ = try dispatchStage1V2(&ctx, split_w, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y2.view);
 
             const outs = [_]harness.OutputPair{.{
                 .name = "act_sw_syn",
@@ -943,10 +938,7 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
             try harness.verifyAllOutputsExact(&outs, "stage1_syn");
         }
 
-        // Recorded shapes + optional A/B/B/A
-        var row_w_v1: f64 = 0.0;
-        var row_w_v2: f64 = 0.0;
-        var row_w_calls: f64 = 0.0;
+        // Recorded shapes + optional standard per-row speed gate
         for (row.shapes, 0..) |sh_rec, s_idx| {
             const m_rec: u32 = sh_rec.n_dim;
             const mt_rec: u32 = sh_rec.k_dim;
@@ -979,47 +971,55 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
 
             var v1 = try compileV1Stage1(allocator, &ctx, row, split_w, e_half, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y1.view);
             defer v1.deinit(allocator);
-            _ = try dispatchStage1V1(&ctx, &v1, split_w, mt_rec, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y1.view, false);
-            const r2 = try dispatchStage1V2(&ctx, split_w, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y2.view, false);
-            try std.testing.expectEqualStrings(row.v2_graph.?, r2.res.graph_name);
+            try dispatchStage1V1(&ctx, &v1, split_w, mt_rec, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y1.view);
+            const r2 = try dispatchStage1V2(&ctx, split_w, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y2.view);
+            try std.testing.expectEqualStrings(row.v2_graph.?, r2.graph_name);
 
             const outs = [_]harness.OutputPair{.{ .name = "act_sw_rec", .v1 = y1, .v2 = y2 }};
             try harness.verifyAllOutputsExact(&outs, "stage1_rec");
 
             if (run_timing) {
-                var t_v1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                var t_v2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                for (0..ABBA_WARMUP) |_| {
-                    _ = try dispatchStage1V1(&ctx, &v1, split_w, mt_rec, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y1.view, true);
-                    _ = try dispatchStage1V2(&ctx, split_w, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y2.view, true);
-                }
-                var idx_s: usize = 0;
-                for (0..ABBA_ROUNDS) |_| {
-                    for (0..ABBA_ITERS_PER_ROUND) |_| {
-                        t_v1[idx_s] = try dispatchStage1V1(&ctx, &v1, split_w, mt_rec, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y1.view, true);
-                        t_v2[idx_s] = (try dispatchStage1V2(&ctx, split_w, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y2.view, true)).us;
-                        idx_s += 1;
+                var lbl_buf: [160]u8 = undefined;
+                const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:M{d}_t{d}", .{ row.record_line, row.v2_graph.?, m_rec, mt_rec }) catch row.v2_graph.?;
+                const Arm = struct {
+                    c: *qs.Context,
+                    v1p: *const CompiledV1,
+                    split_w: bool,
+                    max_tiles: u32,
+                    xq: qs.Tensor,
+                    w_lo: qs.Tensor,
+                    w_hi_opt: ?qs.Tensor,
+                    xs: qs.Tensor,
+                    ws_gu: qs.Tensor,
+                    tiles: qs.Tensor,
+                    tcount: qs.Tensor,
+                    rmap: qs.Tensor,
+                    y1: qs.Tensor,
+                    y2: qs.Tensor,
+                    fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                        const ins_s = [_]qs.Tensor{ a.xq, a.w_lo, a.xs, a.ws_gu, a.tiles, a.tcount, a.rmap };
+                        const ins_sp = [_]qs.Tensor{ a.xq, a.w_lo, a.w_hi_opt orelse a.w_lo, a.xs, a.ws_gu, a.tiles, a.tcount, a.rmap };
+                        const outs_a = [_]qs.Tensor{a.y1};
+                        try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, if (a.split_w) &ins_sp else &ins_s, &outs_a, .{ a.max_tiles * coop.S1_NT, coop.S1_N_TILES, 1 }, .{ coop.S1_NT, 1, 1 }, null);
                     }
-                    for (0..ABBA_ITERS_PER_ROUND) |_| {
-                        t_v2[idx_s] = (try dispatchStage1V2(&ctx, split_w, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y2.view, true)).us;
-                        t_v1[idx_s] = try dispatchStage1V1(&ctx, &v1, split_w, mt_rec, xq, w_lo, w_hi_opt, xs, ws_gu, tiles, tcount, rmap, y1.view, true);
-                        idx_s += 1;
+                    fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                        if (a.split_w) {
+                            _ = try coop.encodeMoeCoopStage1DirectB256SplitW(a.c.dev, &a.c.pipelines, enc, .{
+                                .xq = a.xq, .w_lo = a.w_lo, .w_hi = a.w_hi_opt.?, .xs = a.xs, .ws_gu = a.ws_gu, .tiles = a.tiles, .tcount = a.tcount, .rmap = a.rmap, .act_sw = a.y2,
+                            });
+                        } else {
+                            _ = try coop.encodeMoeCoopStage1DirectB256(a.c.dev, &a.c.pipelines, enc, .{
+                                .xq = a.xq, .w_gu = a.w_lo, .xs = a.xs, .ws_gu = a.ws_gu, .tiles = a.tiles, .tcount = a.tcount, .rmap = a.rmap, .act_sw = a.y2,
+                            });
+                        }
                     }
-                }
-                const med1 = medianUs(&t_v1);
-                const med2 = medianUs(&t_v2);
-                const w: f64 = @floatFromInt(sh_rec.count);
-                row_w_v1 += med1 * w;
-                row_w_v2 += med2 * w;
-                row_w_calls += w;
-                std.debug.print(
-                    "    [COOP-SHAPE] L{d} M={d:<5} tiles={d:<4} E={d:<3} calls={d:<4} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x (0-ULP)\n",
-                    .{ row.record_line, m_rec, mt_rec, e_rec, sh_rec.count, med1, med2, med1 / med2 },
-                );
+                };
+                _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, lbl, Arm{
+                    .c = &ctx, .v1p = &v1, .split_w = split_w, .max_tiles = mt_rec, .xq = xq, .w_lo = w_lo, .w_hi_opt = w_hi_opt,
+                    .xs = xs, .ws_gu = ws_gu, .tiles = tiles, .tcount = tcount, .rmap = rmap, .y1 = y1.view, .y2 = y2.view,
+                }, Arm.encOld, Arm.encNew, &.{}, .{});
+                timed_rows += 1;
             }
-        }
-        if (run_timing) {
-            _ = speed_gate.recordRow(row.record_line, row.base_name, row.v2_graph.?, row_w_v1 / row_w_calls, row_w_v2 / row_w_calls, row_w_calls);
         }
     }
 
@@ -1078,8 +1078,8 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
 
             var v1 = try compileV1Stage2(allocator, &ctx, row, bm_t, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y1.view, oi1.view, ov1.view, oc1.view);
             defer v1.deinit(allocator);
-            _ = try dispatchStage2V1(&ctx, &v1, mt, sub_n, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y1.view, oi1.view, ov1.view, oc1.view, false);
-            _ = try dispatchStage2V2(&ctx, variant, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y2.view, oi2.view, ov2.view, oc2.view, false);
+            try dispatchStage2V1(&ctx, &v1, mt, sub_n, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y1.view, oi1.view, ov1.view, oc1.view);
+            _ = try dispatchStage2V2(&ctx, variant, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y2.view, oi2.view, ov2.view, oc2.view);
 
             const y_outs = [_]harness.OutputPair{.{ .name = "y_syn", .v1 = y1, .v2 = y2, .zero_init_prefix = true }};
             try harness.verifyAllOutputsExact(&y_outs, "stage2_syn_y");
@@ -1100,10 +1100,7 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
             }
         }
 
-        // Recorded shapes + optional A/B/B/A
-        var row_w_v1: f64 = 0.0;
-        var row_w_v2: f64 = 0.0;
-        var row_w_calls: f64 = 0.0;
+        // Recorded shapes + optional standard per-row speed gate
         for (row.shapes, 0..) |sh_rec, s_idx| {
             const m_rec: u32 = sh_rec.n_dim;
             const mt_rec: u32 = sh_rec.k_dim;
@@ -1142,9 +1139,9 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
 
             var v1 = try compileV1Stage2(allocator, &ctx, row, bm_t, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y1.view, oi1.view, ov1.view, oc1.view);
             defer v1.deinit(allocator);
-            _ = try dispatchStage2V1(&ctx, &v1, mt_rec, sub_n, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y1.view, oi1.view, ov1.view, oc1.view, false);
-            const r2 = try dispatchStage2V2(&ctx, variant, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y2.view, oi2.view, ov2.view, oc2.view, false);
-            try std.testing.expectEqualStrings(row.v2_graph.?, r2.res.graph_name);
+            try dispatchStage2V1(&ctx, &v1, mt_rec, sub_n, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y1.view, oi1.view, ov1.view, oc1.view);
+            const r2 = try dispatchStage2V2(&ctx, variant, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y2.view, oi2.view, ov2.view, oc2.view);
+            try std.testing.expectEqualStrings(row.v2_graph.?, r2.graph_name);
 
             const outs = [_]harness.OutputPair{
                 .{ .name = "y_rec", .v1 = y1, .v2 = y2, .zero_init_prefix = true },
@@ -1155,39 +1152,51 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
             try harness.verifyAllOutputsExact(&outs, "stage2_rec");
 
             if (run_timing) {
-                var t_v1: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                var t_v2: [ABBA_CALLS_PER_ARM]f64 = undefined;
-                for (0..ABBA_WARMUP) |_| {
-                    _ = try dispatchStage2V1(&ctx, &v1, mt_rec, sub_n, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y1.view, oi1.view, ov1.view, oc1.view, true);
-                    _ = try dispatchStage2V2(&ctx, variant, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y2.view, oi2.view, ov2.view, oc2.view, true);
-                }
-                var idx_s: usize = 0;
-                for (0..ABBA_ROUNDS) |_| {
-                    for (0..ABBA_ITERS_PER_ROUND) |_| {
-                        t_v1[idx_s] = try dispatchStage2V1(&ctx, &v1, mt_rec, sub_n, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y1.view, oi1.view, ov1.view, oc1.view, true);
-                        t_v2[idx_s] = (try dispatchStage2V2(&ctx, variant, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y2.view, oi2.view, ov2.view, oc2.view, true)).us;
-                        idx_s += 1;
+                var lbl_buf: [160]u8 = undefined;
+                const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:M{d}_t{d}", .{ row.record_line, row.v2_graph.?, m_rec, mt_rec }) catch row.v2_graph.?;
+                const Arm = struct {
+                    c: *qs.Context,
+                    v1p: *const CompiledV1,
+                    variant: coop.Stage2BmVariant,
+                    max_tiles: u32,
+                    sub_n: u32,
+                    act_q: qs.Tensor,
+                    w_dn: qs.Tensor,
+                    act_s: qs.Tensor,
+                    ws_dn: qs.Tensor,
+                    tiles: qs.Tensor,
+                    tcount: qs.Tensor,
+                    order: qs.Tensor,
+                    scores: qs.Tensor,
+                    y1: qs.Tensor,
+                    oi1: qs.Tensor,
+                    ov1: qs.Tensor,
+                    oc1: qs.Tensor,
+                    y2: qs.Tensor,
+                    oi2: qs.Tensor,
+                    ov2: qs.Tensor,
+                    oc2: qs.Tensor,
+                    fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
+                        const ins = [_]qs.Tensor{ a.act_q, a.w_dn, a.act_s, a.ws_dn, a.tiles, a.tcount, a.order, a.scores };
+                        const outs_a = [_]qs.Tensor{ a.y1, a.oi1, a.ov1, a.oc1 };
+                        try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins, &outs_a, .{ a.max_tiles * a.sub_n * coop.S2_NT, coop.S2_N_BLOCKS, 1 }, .{ coop.S2_NT, 1, 1 }, null);
                     }
-                    for (0..ABBA_ITERS_PER_ROUND) |_| {
-                        t_v2[idx_s] = (try dispatchStage2V2(&ctx, variant, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y2.view, oi2.view, ov2.view, oc2.view, true)).us;
-                        t_v1[idx_s] = try dispatchStage2V1(&ctx, &v1, mt_rec, sub_n, act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores, y1.view, oi1.view, ov1.view, oc1.view, true);
-                        idx_s += 1;
+                    fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
+                        _ = try coop.encodeMoeCoopStage2Det5B256(a.c.dev, &a.c.pipelines, enc, .{
+                            .act_q = a.act_q, .w_dn = a.w_dn, .act_s = a.act_s, .ws_dn = a.ws_dn,
+                            .tiles = a.tiles, .tcount = a.tcount, .order = a.order, .scores = a.scores,
+                            .y = a.y2, .ovf_idx = a.oi2, .ovf_val = a.ov2, .ovf_cnt = a.oc2, .variant = a.variant,
+                        });
                     }
-                }
-                const med1 = medianUs(&t_v1);
-                const med2 = medianUs(&t_v2);
-                const w: f64 = @floatFromInt(sh_rec.count);
-                row_w_v1 += med1 * w;
-                row_w_v2 += med2 * w;
-                row_w_calls += w;
-                std.debug.print(
-                    "    [COOP-SHAPE] L{d} M={d:<5} tiles={d:<4} E={d:<3} calls={d:<4} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x (0-ULP)\n",
-                    .{ row.record_line, m_rec, mt_rec, e_rec, sh_rec.count, med1, med2, med1 / med2 },
-                );
+                };
+                _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, lbl, Arm{
+                    .c = &ctx, .v1p = &v1, .variant = variant, .max_tiles = mt_rec, .sub_n = sub_n,
+                    .act_q = act_q, .w_dn = w_dn, .act_s = act_s, .ws_dn = ws_dn, .tiles = tiles, .tcount = tcount, .order = order, .scores = scores,
+                    .y1 = y1.view, .oi1 = oi1.view, .ov1 = ov1.view, .oc1 = oc1.view,
+                    .y2 = y2.view, .oi2 = oi2.view, .ov2 = ov2.view, .oc2 = oc2.view,
+                }, Arm.encOld, Arm.encNew, &.{}, .{});
+                timed_rows += 1;
             }
-        }
-        if (run_timing) {
-            _ = speed_gate.recordRow(row.record_line, row.base_name, row.v2_graph.?, row_w_v1 / row_w_calls, row_w_v2 / row_w_calls, row_w_calls);
         }
     }
 
@@ -1195,7 +1204,9 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
     try runCoopB256GpuMutants(allocator, &ctx, &arena, row_s1, row_s1_sw, row_s2_32, row_s2_64);
 
     if (run_timing) {
-        try speed_gate.finish(4, "PR10-COOP-B256");
+        try speed_gate.finish(timed_rows, "PR10-COOP-B256");
+        try harness.doneSpeedGate();
+        speed_done = true;
     } else {
         std.debug.print("[COOP-B256-PARITY] PASS 4/4 served rows (L157, L315, L187, L213), 8/8 recorded + synthetic boundaries + 4/4 GPU mutants (0-ULP)\n", .{});
     }

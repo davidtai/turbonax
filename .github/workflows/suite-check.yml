@@ -1,6 +1,6 @@
 # Runs TurboNAX's non-GPU CI checks on Ubuntu Linux (served-dispatch table check/self-test, host v1/v2 unit tests
 # including fusion codegen + zero-atomic_float guard, and compile-only v1 suite-check over the pinned kit).
-# Metal 4.0 AIR checks and live GPU parity/speed gates run on our own macOS machines before merge.
+# Metal 4.0 AIR checks and live GPU parity/speed gates (with `-Dmicrobench=<dir>`) run on macOS runners before merge.
 name: suite-check
 
 on:
