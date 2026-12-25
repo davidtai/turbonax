@@ -11,103 +11,64 @@
 //! - `zig build suite-check -Dsuite` / `zig build suite -Dsuite -Dmlx-lib=<dir>`: existing v1 MLX suite.
 const std = @import("std");
 
-const v2_kernel_units = [_][]const u8{
-    "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp",
-    "groups/nax_int8/kernels/fwht256_row_core.qkh.hpp",
-    "groups/nax_int8/kernels/moe_sum_topk_shared_core.qkh.hpp",
-    "groups/nax_int8/kernels/moe_group_small_m_core.qkh.hpp",
-    "groups/nax_int8/kernels/moe_group_small_m_hybrid_core.qkh.hpp",
-    "groups/nax_int8/kernels/moe_rot_router_gate_core.qkh.hpp",
-    "groups/nax_int8/kernels/moe_router_softmax_core.qkh.hpp",
-    "groups/nax_int8/kernels/moe_router_prefill_i8_core.qkh.hpp",
-    "groups/nax_int8/kernels/moe_route_b256_core.qkh.hpp",
-    "groups/nax_int8/kernels/moe_route_par_core.qkh.hpp",
-    "groups/nax_int8/kernels/moe_det5_finalize_core.qkh.hpp",
-    "groups/nax_int8/kernels/hint4l_lut_g16.qkh.hpp",
-    "groups/nax_int8/kernels/moe_coop_stage1_b256_core.qkh.hpp",
-    "groups/nax_int8/kernels/moe_coop_stage2_det5_b256_core.qkh.hpp",
-    "groups/nax_int8/kernels/hint4l_moe_decode_s1_core.qkh.hpp",
-    "groups/nax_int8/kernels/hint4l_moe_decode_s2_core.qkh.hpp",
-    "groups/nax_int8/kernels/hint4l_moe_grouped_s1_core.qkh.hpp",
-    "groups/nax_int8/kernels/hint4l_moe_grouped_s2_core.qkh.hpp",
-    "groups/nax_int8/kernels/hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp",
-    "groups/nax_int8/kernels/hint4l_moe_hot_s2_ws_bf16_core.qkh.hpp",
-    "groups/nax_int8/kernels/moe_dense_stage1_b256_core.qkh.hpp",
-    "groups/nax_int8/kernels/q2_lm_head_core.qkh.hpp",
-    "groups/nax_int8/kernels/nax_int8_luts.qkh.hpp",
-    "groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp",
-    "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp",
-    "groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp",
-    "groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp",
-    "groups/nax_int8/kernels/nax_int8_generic_gemv_core.qkh.hpp",
-    "groups/nax_int8/kernels/nax_int8_moe_core.qkh.hpp",
-    "groups/nax_int8/kernels/nax_int8_moe_det_i32_core.qkh.hpp",
-    "groups/nax_int8/kernels/nax_int8_moe_router_core.qkh.hpp",
-    "groups/nax_int8/kernels/nax_w8a16_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_prep_idx_q_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_select_packed_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_prefill_nax_i8_paired_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_decode_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_attn_prefill_qkv_prep_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_qk_norm_rope_256_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_attn_gate_mul_rot_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_attn_prep_joined_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_score_decode_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_bf16_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_int8_row_quant_core.qkh.hpp",
-    "groups/qsa/kernels/qsa_oq4e_attn_decode_core.qkh.hpp",
-    "groups/gdn/kernels/gdn_decode_replay_core.qkh.hpp",
-    "groups/gdn/kernels/gdn_decode_1disp_core.qkh.hpp",
-    "groups/gdn/kernels/gdn_verify_1disp_core.qkh.hpp",
-    "groups/gdn/kernels/gdn_rot_and_ab_core.qkh.hpp",
-    "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp",
-    "groups/gdn/kernels/gdn_norm_gate_quant_generic_core.qkh.hpp",
-    "groups/gdn/kernels/gdn_norm_gate_rot_core.qkh.hpp",
-    "groups/gdn/kernels/gdn_bf16_norm_gate_core.qkh.hpp",
-    "groups/gdn/kernels/gdn_chunk_inplace_core.qkh.hpp",
-    "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp",
-    "groups/gdn/kernels/gdn_wy_state_out_v6_dv8_core.qkh.hpp",
-    "groups/gdn/kernels/gdn_oq4e_decode_step_core.qkh.hpp",
-    "groups/hc/kernels/hc_fwht256.qkh.hpp",
-    "groups/hc/kernels/hc_l1_fast_core.qkh.hpp",
-    "groups/hc/kernels/hc_l2_u2v_core.qkh.hpp",
-    "groups/hc/kernels/hc_affine_q8g64_l1_core.qkh.hpp",
-    "groups/hc/kernels/hc_affine_q8g64_l2_core.qkh.hpp",
-    "groups/hc/kernels/hc_prefill_down_core.qkh.hpp",
-    "groups/hc/kernels/hc_silu_quant_rf_part_core.qkh.hpp",
-    "groups/hc/kernels/hc_up_mix_prefill_from_h_core.qkh.hpp",
-    "groups/hc/kernels/ple_core.qkh.hpp",
-    "groups/hc/kernels/ple_conv_core.qkh.hpp",
-    "groups/hc/kernels/hc_mix_core.qkh.hpp",
-    "groups/dense_int8/kernels/dense_int8_hooks.qkh.hpp",
-    "groups/dense_int8/kernels/dense_int8_fold_core.qkh.hpp",
-    "groups/dense_int8/kernels/dense_int8_narrow_core.qkh.hpp",
-    "groups/dense_int8/kernels/dense_splitk_reduce_core.qkh.hpp",
-    "groups/quant/kernels/quant_h256_hooks.qkh.hpp",
-    "groups/quant/kernels/hint8_rot_core.qkh.hpp",
-    "groups/quant/kernels/quant_b256_core.qkh.hpp",
-    "groups/quant/kernels/hint8_convert_core.qkh.hpp",
-    "groups/dflash2/kernels/dflash2_map_hooks.qkh.hpp",
-    "groups/dflash2/kernels/dflash2_kv_norm_rope_core.qkh.hpp",
-    "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp",
-    "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_affine_dequant_core.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_embed_gather_core.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_narrow_core.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_moe_core.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_q4_row_invariant_core.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_sigtab_gates_core.qkh.hpp",
-    "groups/nax_bf16/kernels/nax_bf16_row_exact_qmv_core.qkh.hpp",
-};
+fn collectTrackedDirFiles(
+    b: *std.Build,
+    sub_path: []const u8,
+) []const []const u8 {
+    const clean_sub = std.mem.trimEnd(u8, sub_path, "/");
+    const open_sub = if (clean_sub.len == 0) "." else clean_sub;
+    var dir = b.root.root_dir.handle.openDir(b.graph.io, open_sub, .{ .iterate = true }) catch |err| {
+        std.debug.panic("failed to open {s}: {s}", .{ open_sub, @errorName(err) });
+    };
+    defer dir.close(b.graph.io);
+
+    const has_prefix = clean_sub.len > 0 and !std.mem.eql(u8, clean_sub, ".");
+    b.dependOnDirectoryContents(b.path(open_sub));
+
+    var files: std.ArrayList([]const u8) = .empty;
+    var walker = dir.walk(b.allocator) catch @panic("OOM");
+    defer walker.deinit();
+    while (walker.next(b.graph.io) catch |err| std.debug.panic("walk {s} failed: {s}", .{ open_sub, @errorName(err) })) |ent| {
+        if (ent.kind != .file and ent.kind != .directory) continue;
+        const normalized = b.allocator.dupe(u8, ent.path) catch @panic("OOM");
+        for (normalized) |*c| {
+            if (c.* == '\\') c.* = '/';
+        }
+        const full = if (has_prefix) b.fmt("{s}/{s}", .{ clean_sub, normalized }) else normalized;
+        if (ent.kind == .directory) {
+            b.dependOnDirectoryContents(b.path(full));
+        } else {
+            files.append(b.allocator, full) catch @panic("OOM");
+        }
+    }
+
+    std.mem.sort([]const u8, files.items, {}, struct {
+        fn less(_: void, a: []const u8, c: []const u8) bool {
+            return std.mem.lessThan(u8, a, c);
+        }
+    }.less);
+    return files.items;
+}
+
+fn hasAnySuffix(path: []const u8, suffixes: []const []const u8) bool {
+    for (suffixes) |s| {
+        if (std.mem.endsWith(u8, path, s)) return true;
+    }
+    return false;
+}
+
+fn addTrackedFileInputs(
+    b: *std.Build,
+    run: *std.Build.Step.Run,
+    files: []const []const u8,
+    suffixes: []const []const u8,
+) void {
+    for (files) |rel| {
+        if (hasAnySuffix(rel, suffixes)) {
+            run.addFileInput(b.path(rel));
+        }
+    }
+}
 
 const qs_fusion_kernel_units = [_][]const u8{
     "packages/groups/fusion/kernels/map_core.qkh.hpp",
@@ -126,12 +87,22 @@ pub fn build(b: *std.Build) void {
     const v2_filter = b.option([]const u8, "filter", "Run only v2/PR1 tests whose names contain this text");
     const v2_filters: []const []const u8 = if (v2_filter) |f| b.dupeStrings(&.{f}) else &.{};
 
+    const src_files = collectTrackedDirFiles(b, "src");
+    const groups_files = collectTrackedDirFiles(b, "groups");
+
     const step = b.step("test", "Run all MLX-free v1 + v2 PR 1 host tests, table checks, and Metal 4.0 AIR lint");
     for ([_][]const u8{ "tune", "host", "dispatch_env", "digests", "pack_test" }) |name| {
         const libc = std.mem.eql(u8, name, "pack_test");
         const t = b.addTest(.{ .name = name, .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})), .target = target, .optimize = optimize, .link_libc = libc }) });
         const run = b.addRunArtifact(t);
         run.setCwd(b.path("."));
+        if (std.mem.eql(u8, name, "digests")) {
+            addTrackedFileInputs(b, run, src_files, &.{ ".metal", ".qkh.hpp" });
+            addTrackedFileInputs(b, run, groups_files, &.{ ".metal", ".qkh.hpp" });
+            run.addFileInput(b.path("NOTICE"));
+            run.addFileInput(b.path("LICENSE-MIT"));
+            run.addFileInput(b.path("build.zig.zon"));
+        }
         step.dependOn(&run.step);
     }
     for ([_][]const u8{ "w8a8_block_f64", "hint8_gemv_f64" }) |name| {
@@ -244,7 +215,11 @@ pub fn build(b: *std.Build) void {
     const gen_out_dir = gen_cmd.addOutputDirectoryArg("turbonax_fusion_generated");
     gen_cmd.addFileArg(qs_dep.path("packages/groups/common/include/qs_kernel.h"));
     gen_cmd.addFileArg(b.path("src/mpp.metal"));
-    for (v2_kernel_units) |rel| gen_cmd.addFileArg(b.path(rel));
+    for (groups_files) |rel| {
+        if (std.mem.endsWith(u8, rel, ".qkh.hpp")) {
+            gen_cmd.addFileArg(b.path(rel));
+        }
+    }
     for (qs_fusion_kernel_units) |rel| gen_cmd.addFileArg(qs_dep.path(rel));
 
     const fusion_gen_mod = b.createModule(.{
@@ -420,25 +395,8 @@ pub fn build(b: *std.Build) void {
     table_check_cmd.addFileInput(b.path("tests/data/qwen4-served-dispatches-detail.tsv"));
     table_check_cmd.addFileInput(b.path("tests/data/qwen4-served-dispatches.tsv"));
     table_check_cmd.addFileInput(b.path("tests/generated_served_dispatch_table.zig"));
-    table_check_cmd.addFileInput(b.path("src/w8a8/hint8_gemv.zig"));
-    table_check_cmd.addFileInput(b.path("src/w8a8/hint8_gemv.metal"));
-    table_check_cmd.addFileInput(b.path("src/w8a8/hint8_moe_fused.zig"));
-    table_check_cmd.addFileInput(b.path("src/hint4l/moe.zig"));
-    table_check_cmd.addFileInput(b.path("src/attention/qsa.zig"));
-    table_check_cmd.addFileInput(b.path("src/qwen4/gdn_chunk.zig"));
-    table_check_cmd.addFileInput(b.path("src/qwen4/epilogue.zig"));
-    table_check_cmd.addFileInput(b.path("src/qwen4/hc.zig"));
-    table_check_cmd.addFileInput(b.path("src/root.zig"));
-    table_check_cmd.addFileInput(b.path("groups/nax_int8/src/graphs.zig"));
-    table_check_cmd.addFileInput(b.path("groups/qsa/src/graphs.zig"));
-    table_check_cmd.addFileInput(b.path("groups/gdn/src/graphs.zig"));
-    table_check_cmd.addFileInput(b.path("groups/hc/src/graphs.zig"));
-    table_check_cmd.addFileInput(b.path("src/kernels/gemm.metal"));
-    table_check_cmd.addFileInput(b.path("src/root.zig"));
-    table_check_cmd.addFileInput(b.path("src/w8a8/hint8_decode_narrow.metal"));
-    table_check_cmd.addFileInput(b.path("src/w8a8/hint8_decode.zig"));
-    table_check_cmd.addFileInput(b.path("groups/dense_int8/src/graphs.zig"));
-    table_check_cmd.addFileInput(b.path("groups/quant/src/graphs.zig"));
+    addTrackedFileInputs(b, table_check_cmd, src_files, &.{ ".zig", ".metal" });
+    addTrackedFileInputs(b, table_check_cmd, groups_files, &.{".zig"});
     v2_step.dependOn(&table_check_cmd.step);
     step.dependOn(&table_check_cmd.step);
 
@@ -1222,6 +1180,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_no_float_atomics = b.addRunArtifact(no_float_atomics_test);
     run_no_float_atomics.setCwd(b.path("."));
+    addTrackedFileInputs(b, run_no_float_atomics, groups_files, &.{".qkh.hpp"});
     v2_step.dependOn(&run_no_float_atomics.step);
     step.dependOn(&run_no_float_atomics.step);
 
