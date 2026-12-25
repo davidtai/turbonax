@@ -84,6 +84,24 @@ pub const q2_rerank_blk_nolse_k16_bundle: qs.KernelBundle = .{
     .msl_source = gen.nax_int8_q2_top32_rerank_blk_nolse_k16_f16_metal_msl,
     .math_mode = gen.nax_int8_q2_top32_rerank_blk_nolse_k16_f16_metal_math_mode,
 };
+pub const q2_rerank_blk_lse_bf16_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.nax_int8_q2_top32_rerank_blk_lse_bf16_metal_fn,
+    .msl_source = gen.nax_int8_q2_top32_rerank_blk_lse_bf16_metal_msl,
+    .math_mode = gen.nax_int8_q2_top32_rerank_blk_lse_bf16_metal_math_mode,
+};
+pub const q2_rerank_blk_nolse_k16_bf16_bundle: qs.KernelBundle = .{
+    .fn_name_z = gen.nax_int8_q2_top32_rerank_blk_nolse_k16_bf16_metal_fn,
+    .msl_source = gen.nax_int8_q2_top32_rerank_blk_nolse_k16_bf16_metal_msl,
+    .math_mode = gen.nax_int8_q2_top32_rerank_blk_nolse_k16_bf16_metal_math_mode,
+};
+
+pub fn q2RerankBlkBundleFor(need_lse: bool, x_dtype: qs.DType) Error!qs.KernelBundle {
+    return switch (x_dtype) {
+        .float16 => if (need_lse) q2_rerank_blk_lse_bundle else q2_rerank_blk_nolse_k16_bundle,
+        .bfloat16 => if (need_lse) q2_rerank_blk_lse_bf16_bundle else q2_rerank_blk_nolse_k16_bf16_bundle,
+        else => error.UnsupportedDtype,
+    };
+}
 
 pub fn q2GemvBundleFor(bm: u32, need_lse: bool) Error!qs.KernelBundle {
     return switch (bm) {
@@ -290,7 +308,8 @@ fn validateQ2Pass1Common(
     const n_tot: usize = spec.n_tot;
     const out_k_bytes = m * @as(usize, num_tgs) * graphs.Q2_TOP_K_P1 * 4;
     const out_s_bytes = m * @as(usize, num_tgs) * 4;
-    try checkBuf(x_rot, .float16, m * k * 2, 16);
+    if (x_rot.dtype != .float16 and x_rot.dtype != .bfloat16) return error.UnsupportedDtype;
+    try checkBuf(x_rot, x_rot.dtype, m * k * 2, 16);
     try checkBuf(wq_q2, .uint8, n_tot * (k / 4), 16);
     try checkBuf(ws_q2, .float16, n_tot * (k / 64) * 2, 2);
     try checkBuf(wb_q2, .float16, n_tot * (k / 64) * 2, 2);
@@ -419,8 +438,13 @@ pub const Q2RerankBlkSpec = struct {
 const Q2RerankLseArg = enum { x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps };
 const Q2RerankNoLseArg = enum { x_rot, wq, ws, out_v, out_i, top_ids };
 
-const Q2_RERANK_LSE_CONTRACT = makeContract(Q2RerankLseArg, &.{gen.nax_int8_q2_top32_rerank_blk_lse_f16_metal_fn}, .init(.{
-    .x_rot = roArg(op_contract.DTypeSet.only(.float16)),
+const RERANK_X_DTS: op_contract.DTypeSet = op_contract.DTypeSet.fromSlice(&.{ .float16, .bfloat16 });
+
+const Q2_RERANK_LSE_CONTRACT = makeContract(Q2RerankLseArg, &.{
+    gen.nax_int8_q2_top32_rerank_blk_lse_f16_metal_fn,
+    gen.nax_int8_q2_top32_rerank_blk_lse_bf16_metal_fn,
+}, .init(.{
+    .x_rot = roArg(RERANK_X_DTS),
     .wq = roArg(op_contract.DTypeSet.only(.int8)),
     .ws = roArg(op_contract.DTypeSet.only(.float32)),
     .out_v = roArg(op_contract.DTypeSet.only(.float32)),
@@ -431,8 +455,11 @@ const Q2_RERANK_LSE_CONTRACT = makeContract(Q2RerankLseArg, &.{gen.nax_int8_q2_t
     .top_lps = woArg(.float32),
 }));
 
-const Q2_RERANK_NOLSE_CONTRACT = makeContract(Q2RerankNoLseArg, &.{gen.nax_int8_q2_top32_rerank_blk_nolse_k16_f16_metal_fn}, .init(.{
-    .x_rot = roArg(op_contract.DTypeSet.only(.float16)),
+const Q2_RERANK_NOLSE_CONTRACT = makeContract(Q2RerankNoLseArg, &.{
+    gen.nax_int8_q2_top32_rerank_blk_nolse_k16_f16_metal_fn,
+    gen.nax_int8_q2_top32_rerank_blk_nolse_k16_bf16_metal_fn,
+}, .init(.{
+    .x_rot = roArg(RERANK_X_DTS),
     .wq = roArg(op_contract.DTypeSet.only(.int8)),
     .ws = roArg(op_contract.DTypeSet.only(.float32)),
     .out_v = roArg(op_contract.DTypeSet.only(.float32)),
@@ -457,7 +484,8 @@ pub fn validateQ2RerankBlk(
     const cand_bytes = m * @as(usize, spec.num_tgs) * graphs.Q2_TOP_K_P1 * 4;
     const ms_bytes = m * @as(usize, spec.num_tgs) * 4;
     const out_ids_bytes = m * (if (spec.need_lse) @as(usize, spec.topk) else 1) * 4;
-    try checkBuf(x_rot, .float16, m * k * 2, 16);
+    if (x_rot.dtype != .float16 and x_rot.dtype != .bfloat16) return error.UnsupportedDtype;
+    try checkBuf(x_rot, x_rot.dtype, m * k * 2, 16);
     try checkBuf(wq, .int8, n_tot * k, 16);
     try checkBuf(ws, .float32, (k / 256) * n_tot * 4, 4);
     try checkBuf(out_v, .float32, cand_bytes, 4);
@@ -486,8 +514,9 @@ pub fn encodeQ2RerankBlkWithPso(
 ) Error!void {
     try validateQ2RerankBlk(spec, x_rot, wq, ws, out_v, out_i, out_max_opt, out_sum_opt, top_ids, top_lps_opt);
     const p: graphs.Q2RerankBlkParams = .{ .vocab = spec.vocab, .num_tgs = spec.num_tgs, .n_tot = spec.n_tot, .k_dim = spec.k_dim, .topk = spec.topk };
+    const bundle = try q2RerankBlkBundleFor(spec.need_lse, x_rot.dtype);
+    try checkPso(pso, bundle, 256);
     if (spec.need_lse) {
-        try checkPso(pso, q2_rerank_blk_lse_bundle, 256);
         const om = out_max_opt.?;
         const os = out_sum_opt.?;
         const tl = top_lps_opt.?;
@@ -507,7 +536,6 @@ pub fn encodeQ2RerankBlkWithPso(
         try enc.setValue(graphs.Q2RerankBlkParams, &p, comptime paramsSlot(root));
         try enc.launchThreadgroups(v.ticket(), .{ 1, spec.m_rows, 1 }, .{ 256, 1, 1 });
     } else {
-        try checkPso(pso, q2_rerank_blk_nolse_k16_bundle, 256);
         const facts: op_contract.Facts(Q2RerankNoLseArg) = .init(.{ .x_rot = x_rot.facts(), .wq = wq.facts(), .ws = ws.facts(), .out_v = out_v.facts(), .out_i = out_i.facts(), .top_ids = top_ids.facts() });
         const v = try op_contract.validate(&Q2_RERANK_NOLSE_CONTRACT, .metal, &facts, {});
         const root = graphs.graph_nax_int8_q2_top32_rerank_blk_nolse_k16_f16.single;

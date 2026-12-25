@@ -207,11 +207,16 @@ pub const HINT4L_DECODE_S1_CONTRACT: op_contract.OpContract(Hint4lDecodeS1Arg, d
         fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m4_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m5_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m6_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m7_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m8_bf16_metal_fn,
     } }),
     .dims = validateHint4lDecodeS1Dims,
 };
 
-pub const HINT4L_DECODE_S1_BUNDLES: [3]qs.KernelBundle = .{
+pub const HINT4L_DECODE_S1_BUNDLES: [8]qs.KernelBundle = .{
     .{
         .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16_metal_fn,
         .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16_metal_msl,
@@ -227,6 +232,31 @@ pub const HINT4L_DECODE_S1_BUNDLES: [3]qs.KernelBundle = .{
         .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16_metal_msl,
         .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16_metal_math_mode,
     },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m4_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m4_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m4_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m5_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m5_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m5_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m6_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m6_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m6_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m7_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m7_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m7_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m8_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m8_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m8_bf16_metal_math_mode,
+    },
 };
 
 pub fn stage1BundleForM(m_tok: u32) op_contract.Error!qs.KernelBundle {
@@ -240,15 +270,23 @@ pub fn encodeHint4lMoeDecodeS1SharedFastWithPso(
     spec: Hint4lDecodeS1Spec,
 ) dispatch.DispatchError!dispatch.DispatchResult {
     comptime {
-        const r1 = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16.single;
-        const r2 = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16.single;
-        const r3 = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16.single;
-        assertZeroParams(r1);
-        assertZeroParams(r2);
-        assertZeroParams(r3);
-        for ([_][]const u8{ "x_rot", "w", "ms", "ws", "inds", "w_sgu", "ws_sgu", "y" }) |nm| {
-            if (bufSlot(r1, nm) != bufSlot(r2, nm) or bufSlot(r1, nm) != bufSlot(r3, nm))
-                @compileError("Stage-1 m1/m2/m3 buffer slot mismatch: " ++ nm);
+        const s1_roots = [_]fusion.tree.Root{
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m1_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m2_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m3_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m4_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m5_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m6_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m7_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m8_bf16.single,
+        };
+        const r1 = s1_roots[0];
+        for (s1_roots) |ri| {
+            assertZeroParams(ri);
+            for ([_][]const u8{ "x_rot", "w", "ms", "ws", "inds", "w_sgu", "ws_sgu", "y" }) |nm| {
+                if (bufSlot(r1, nm) != bufSlot(ri, nm))
+                    @compileError("Stage-1 m1..m8 buffer slot mismatch: " ++ nm);
+            }
         }
     }
     const facts: op_contract.Facts(Hint4lDecodeS1Arg) = .init(.{
@@ -434,11 +472,16 @@ pub const HINT4L_DECODE_S2_CONTRACT: op_contract.OpContract(Hint4lDecodeS2Arg, d
         fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m5_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m6_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m7_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m8_bf16_metal_fn,
     } }),
     .dims = validateHint4lDecodeS2Dims,
 };
 
-pub const HINT4L_DECODE_S2_BUNDLES: [3]qs.KernelBundle = .{
+pub const HINT4L_DECODE_S2_BUNDLES: [8]qs.KernelBundle = .{
     .{
         .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16_metal_fn,
         .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16_metal_msl,
@@ -454,6 +497,31 @@ pub const HINT4L_DECODE_S2_BUNDLES: [3]qs.KernelBundle = .{
         .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16_metal_msl,
         .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16_metal_math_mode,
     },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m5_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m5_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m5_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m6_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m6_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m6_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m7_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m7_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m7_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m8_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m8_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m8_bf16_metal_math_mode,
+    },
 };
 
 pub fn stage2BundleForM(m_tok: u32) op_contract.Error!qs.KernelBundle {
@@ -467,15 +535,23 @@ pub fn encodeHint4lMoeDecodeS2WsumInlineSharedWithPso(
     spec: Hint4lDecodeS2Spec,
 ) dispatch.DispatchError!dispatch.DispatchResult {
     comptime {
-        const r1 = graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16.single;
-        const r2 = graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16.single;
-        const r3 = graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16.single;
-        assertZeroParams(r1);
-        assertZeroParams(r2);
-        assertZeroParams(r3);
-        for ([_][]const u8{ "act_rot", "w_dn", "ms_dn", "ws_dn", "inds", "scores", "w_sdn", "ws_sdn", "gate", "out" }) |nm| {
-            if (bufSlot(r1, nm) != bufSlot(r2, nm) or bufSlot(r1, nm) != bufSlot(r3, nm))
-                @compileError("Stage-2 m1/m2/m3 buffer slot mismatch: " ++ nm);
+        const s2_roots = [_]fusion.tree.Root{
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m5_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m6_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m7_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m8_bf16.single,
+        };
+        const r1 = s2_roots[0];
+        for (s2_roots) |ri| {
+            assertZeroParams(ri);
+            for ([_][]const u8{ "act_rot", "w_dn", "ms_dn", "ws_dn", "inds", "scores", "w_sdn", "ws_sdn", "gate", "out" }) |nm| {
+                if (bufSlot(r1, nm) != bufSlot(ri, nm))
+                    @compileError("Stage-2 m1..m8 buffer slot mismatch: " ++ nm);
+            }
         }
     }
     const facts: op_contract.Facts(Hint4lDecodeS2Arg) = .init(.{

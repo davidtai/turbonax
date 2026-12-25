@@ -146,7 +146,7 @@ struct Hint4lDecodeS1SharedHook {
 #endif
 };
 
-/// Compile-time M-batch policy hooks (`L79` M=1, `L95` M=2, `L35` M=3) -> 0 scalar params, 0 setBytes.
+/// Compile-time M-batch policy hooks (`L79` M=1, `L95` M=2, `L35` M=3, plus M=4..8 decode parity) -> 0 scalar params, 0 setBytes.
 struct Stage1DecodeSharedM1Hook {
     QS_STATIC_CONSTEXPR int kMTok = 1;
 };
@@ -155,6 +155,21 @@ struct Stage1DecodeSharedM2Hook {
 };
 struct Stage1DecodeSharedM3Hook {
     QS_STATIC_CONSTEXPR int kMTok = 3;
+};
+struct Stage1DecodeSharedM4Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 4;
+};
+struct Stage1DecodeSharedM5Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 5;
+};
+struct Stage1DecodeSharedM6Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 6;
+};
+struct Stage1DecodeSharedM7Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 7;
+};
+struct Stage1DecodeSharedM8Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 8;
 };
 
 /// Input loader for decode HINT4L-G16 Stage-1 + shared expert (`L79`, `L95`, `L35`).
@@ -265,7 +280,7 @@ struct Hint4lMoeDecodeS1SharedFastCore {
         constexpr int M_TOK = SharedHook::kMTok;
         constexpr int NB = K / 256;
         constexpr int NB4 = NB & ~3;
-        static_assert(M_TOK >= 1 && M_TOK <= 3, "Served HINT4L S1 decode fast core expects M_TOK in 1..3");
+        static_assert(M_TOK >= 1 && M_TOK <= 8, "Served HINT4L S1 decode fast core expects M_TOK in 1..8");
 
         // Under TG=(32, SGS, 1): thread_position_in_grid.y == tgid.y * SGS + sgi, .z == tgid.z.
         const uint lane = qs_lane;

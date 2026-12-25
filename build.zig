@@ -944,6 +944,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
         },
     });
     const issue38_parity_test = b.addTest(.{

@@ -12,6 +12,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const gdn = @import("turbonax_gdn");
 const qsa = @import("turbonax_qsa");
+const nax_int8 = @import("turbonax_nax_int8");
 const harness = @import("gpu_gate_harness.zig");
 
 const f32ToBf16Bits = harness.f32ToBf16Bits;
@@ -568,4 +569,241 @@ test "gpu-issue38-parity: QsaScoreDecodeExtra matches Metal-pooled QsaScoreDecod
             }
         }
     }
+}
+
+test "gpu-issue38-parity: Hint4lMoeDecode S1+S2 M=4..8 matches per-token M=1 0-ULP" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const e_cnt: u32 = 16;
+    const s1_k: u32 = 2048;
+    const s1_n: u32 = 1024;
+    const s2_inter: u32 = 512;
+    const s2_kout: u32 = 2048;
+    const topk: u32 = 8;
+
+    const w_s1 = try arena.allocTensor(&.{ @intCast(e_cnt), @intCast(s1_n), @intCast(s1_k / 2) }, .uint8);
+    const ms_s1 = try arena.allocTensor(&.{ @intCast(e_cnt), @intCast(s1_n), @intCast(s1_k / 256) }, .uint64);
+    const ws_s1 = try arena.allocTensor(&.{ @intCast(e_cnt), @intCast(s1_n), @intCast(s1_k / 256) }, .float32);
+    const w_sgu = try arena.allocTensor(&.{ @intCast(s1_n), @intCast(s1_k) }, .int8);
+    const ws_sgu = try arena.allocTensor(&.{ @intCast(s1_k / 256), @intCast(s1_n) }, .float32);
+
+    const w_dn = try arena.allocTensor(&.{ @intCast(e_cnt), @intCast(s2_kout), @intCast(s2_inter / 2) }, .uint8);
+    const ms_dn = try arena.allocTensor(&.{ @intCast(e_cnt), @intCast(s2_kout), @intCast(s2_inter / 256) }, .uint64);
+    const ws_dn = try arena.allocTensor(&.{ @intCast(e_cnt), @intCast(s2_kout), @intCast(s2_inter / 256) }, .float32);
+    const w_sdn = try arena.allocTensor(&.{ @intCast(s2_kout), @intCast(s2_inter) }, .int8);
+    const ws_sdn = try arena.allocTensor(&.{ @intCast(s2_inter / 256), @intCast(s2_kout) }, .float32);
+
+    var s: u64 = 0x3804_0001;
+    for (w_s1.hostSlice(u8).?) |*v| { s = splitmix64(s +% 1); v.* = @truncate(s); }
+    for (ms_s1.hostSlice(u64).?) |*v| { s = splitmix64(s +% 1); v.* = s; }
+    for (ws_s1.hostSlice(f32).?) |*v| { s = splitmix64(s +% 1); v.* = (@as(f32, @floatFromInt(s & 0xFFFF)) / 65535.0) * 0.02 + 0.001; }
+    for (w_sgu.hostSlice(i8).?) |*v| { s = splitmix64(s +% 1); v.* = @intCast(@as(i32, @intCast(s % 251)) - 125); }
+    for (ws_sgu.hostSlice(f32).?) |*v| { s = splitmix64(s +% 1); v.* = (@as(f32, @floatFromInt(s & 0xFFFF)) / 65535.0) * 0.02 + 0.001; }
+
+    for (w_dn.hostSlice(u8).?) |*v| { s = splitmix64(s +% 1); v.* = @truncate(s); }
+    for (ms_dn.hostSlice(u64).?) |*v| { s = splitmix64(s +% 1); v.* = s; }
+    for (ws_dn.hostSlice(f32).?) |*v| { s = splitmix64(s +% 1); v.* = (@as(f32, @floatFromInt(s & 0xFFFF)) / 65535.0) * 0.02 + 0.001; }
+    for (w_sdn.hostSlice(i8).?) |*v| { s = splitmix64(s +% 1); v.* = @intCast(@as(i32, @intCast(s % 251)) - 125); }
+    for (ws_sdn.hostSlice(f32).?) |*v| { s = splitmix64(s +% 1); v.* = (@as(f32, @floatFromInt(s & 0xFFFF)) / 65535.0) * 0.02 + 0.001; }
+
+    var step_arena = try ctx.createArena(16 * 1024 * 1024);
+    defer step_arena.deinit();
+
+    for ([_]u32{ 4, 5, 6, 7, 8 }) |m| {
+        try step_arena.reset();
+        const x_rot = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s1_k) }, .bfloat16);
+        const inds = try step_arena.allocTensor(&.{@intCast(m * topk)}, .uint32);
+        const scores = try step_arena.allocTensor(&.{@intCast(m * topk)}, .bfloat16);
+        const gate = try step_arena.allocTensor(&.{@intCast(m)}, .bfloat16);
+        const y1_m = try step_arena.allocTensor(&.{ @intCast(m * (topk + 1)), @intCast(s1_n) }, .bfloat16);
+        const act_m = try step_arena.allocTensor(&.{ @intCast(m * (topk + 1)), @intCast(s2_inter) }, .bfloat16);
+        const out_m = try step_arena.allocTensor(&.{ @intCast(m), @intCast(s2_kout) }, .bfloat16);
+
+        fillBf16(x_rot.hostSlice(u16).?, 0x3804_1000 ^ m, 1.5);
+        fillBf16(scores.hostSlice(u16).?, 0x3804_2000 ^ m, 0.5);
+        fillBf16(gate.hostSlice(u16).?, 0x3804_3000 ^ m, 1.0);
+        fillBf16(act_m.hostSlice(u16).?, 0x3804_4000 ^ m, 1.5);
+        for (inds.hostSlice(u32).?, 0..) |*dst, idx| {
+            dst.* = @intCast((idx * 5 + m) % e_cnt);
+        }
+
+        // Batched M=4..8 S1 + S2
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try nax_int8.hint4l_moe_decode.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_rot = x_rot, .w = w_s1, .ms = ms_s1, .ws = ws_s1, .inds = inds, .w_sgu = w_sgu, .ws_sgu = ws_sgu, .y = y1_m,
+            });
+            _ = try nax_int8.hint4l_moe_decode.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, &ctx.pipelines, &enc, .{
+                .act_rot = act_m, .w_dn = w_dn, .ms_dn = ms_dn, .ws_dn = ws_dn, .inds = inds, .scores = scores,
+                .w_sdn = w_sdn, .ws_sdn = ws_sdn, .gate = gate, .out = out_m,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        // Reference per-token M=1 S1 + S2
+        const x1 = try step_arena.allocTensor(&.{ 1, @intCast(s1_k) }, .bfloat16);
+        const inds1 = try step_arena.allocTensor(&.{@intCast(topk)}, .uint32);
+        const sc1 = try step_arena.allocTensor(&.{@intCast(topk)}, .bfloat16);
+        const gate1 = try step_arena.allocTensor(&.{1}, .bfloat16);
+        const y1_1 = try step_arena.allocTensor(&.{ @intCast(topk + 1), @intCast(s1_n) }, .bfloat16);
+        const act1 = try step_arena.allocTensor(&.{ @intCast(topk + 1), @intCast(s2_inter) }, .bfloat16);
+        const out1 = try step_arena.allocTensor(&.{ 1, @intCast(s2_kout) }, .bfloat16);
+
+        for (0..m) |tok| {
+            @memcpy(x1.hostSlice(u16).?, x_rot.hostSlice(u16).?[tok * s1_k .. (tok + 1) * s1_k]);
+            @memcpy(inds1.hostSlice(u32).?, inds.hostSlice(u32).?[tok * topk .. (tok + 1) * topk]);
+            @memcpy(sc1.hostSlice(u16).?, scores.hostSlice(u16).?[tok * topk .. (tok + 1) * topk]);
+            gate1.hostSlice(u16).?[0] = gate.hostSlice(u16).?[tok];
+            // Copy routed rows [0..8) and shared row [8] for token `tok`
+            @memcpy(act1.hostSlice(u16).?[0 .. topk * s2_inter], act_m.hostSlice(u16).?[tok * topk * s2_inter .. (tok + 1) * topk * s2_inter]);
+            const sh_src = (m * topk + tok) * s2_inter;
+            @memcpy(act1.hostSlice(u16).?[topk * s2_inter .. (topk + 1) * s2_inter], act_m.hostSlice(u16).?[sh_src .. sh_src + s2_inter]);
+
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try nax_int8.hint4l_moe_decode.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_rot = x1, .w = w_s1, .ms = ms_s1, .ws = ws_s1, .inds = inds1, .w_sgu = w_sgu, .ws_sgu = ws_sgu, .y = y1_1,
+            });
+            _ = try nax_int8.hint4l_moe_decode.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, &ctx.pipelines, &enc, .{
+                .act_rot = act1, .w_dn = w_dn, .ms_dn = ms_dn, .ws_dn = ws_dn, .inds = inds1, .scores = sc1,
+                .w_sdn = w_sdn, .ws_sdn = ws_sdn, .gate = gate1, .out = out1,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            // Check S1 routed [0..8) + shared [8] and S2 output 0-ULP!
+            try expectExactU16(
+                "hint4l_s1.routed",
+                y1_1.hostSlice(u16).?[0 .. topk * s1_n],
+                y1_m.hostSlice(u16).?[tok * topk * s1_n .. (tok + 1) * topk * s1_n],
+            );
+            const y1_sh = (m * topk + tok) * s1_n;
+            try expectExactU16(
+                "hint4l_s1.shared",
+                y1_1.hostSlice(u16).?[topk * s1_n .. (topk + 1) * s1_n],
+                y1_m.hostSlice(u16).?[y1_sh .. y1_sh + s1_n],
+            );
+            try expectExactU16(
+                "hint4l_s2.out",
+                out1.hostSlice(u16).?,
+                out_m.hostSlice(u16).?[tok * s2_kout .. (tok + 1) * s2_kout],
+            );
+        }
+    }
+}
+
+test "gpu-issue38-parity: Q2Top32RerankBlk BF16 matches M=1 HINT8 GEMV BF16 argmax 0-ULP" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const m: u32 = 8;
+    const k_dim: u32 = 2048;
+    const vocab: u32 = 1024;
+    const nb: u32 = k_dim / 256;
+    const num_tgs: u32 = nax_int8.q2_lm_head.numTgsForNaxSmallM(vocab); // 16 >= 8
+
+    const x_rot_bf16 = try arena.allocTensor(&.{ @intCast(m), @intCast(k_dim) }, .bfloat16);
+    const wq = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim) }, .int8);
+    const ws = try arena.allocTensor(&.{ @intCast(nb), @intCast(vocab) }, .float32);
+    const out_v = try arena.allocTensor(&.{ @intCast(m), @intCast(num_tgs), 4 }, .float32);
+    const out_i = try arena.allocTensor(&.{ @intCast(m), @intCast(num_tgs), 4 }, .int32);
+    const out_max = try arena.allocTensor(&.{ @intCast(m), @intCast(num_tgs) }, .float32);
+    const out_sum = try arena.allocTensor(&.{ @intCast(m), @intCast(num_tgs) }, .float32);
+    const top_ids_nolse = try arena.allocTensor(&.{@intCast(m)}, .int32);
+    const top_ids_lse = try arena.allocTensor(&.{@intCast(m)}, .int32);
+    const top_lps_lse = try arena.allocTensor(&.{@intCast(m)}, .float32);
+    const y_gemv = try arena.allocTensor(&.{ 1, @intCast(vocab) }, .bfloat16);
+    const x_one = try arena.allocTensor(&.{ 1, @intCast(k_dim) }, .bfloat16);
+
+    fillBf16(x_rot_bf16.hostSlice(u16).?, 0x3802_1111, 1.5);
+    var s: u64 = 0x3802_2222;
+    for (wq.hostSlice(i8).?) |*v| { s = splitmix64(s +% 1); v.* = @intCast(@as(i32, @intCast(s % 251)) - 125); }
+    for (ws.hostSlice(f32).?) |*v| { s = splitmix64(s +% 1); v.* = (@as(f32, @floatFromInt(s & 0xFFFF)) / 65535.0) * 0.02 + 0.001; }
+
+    // Run exact M=1 `encodeGemv` (BF16) per row and feed its top-16/top-32 candidates into Pass 2 BF16 rerank!
+    var want_ids: [8]i32 = undefined;
+    const ov_s = out_v.hostSlice(f32).?;
+    const oi_s = out_i.hostSlice(i32).?;
+    @memset(ov_s, -std.math.inf(f32));
+    @memset(oi_s, @intCast(vocab));
+    @memset(out_max.hostSlice(f32).?, 0.0);
+    @memset(out_sum.hostSlice(f32).?, 1.0);
+
+    for (0..m) |row| {
+        @memcpy(x_one.hostSlice(u16).?, x_rot_bf16.hostSlice(u16).?[row * k_dim .. (row + 1) * k_dim]);
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_one, .w_q = wq, .w_s = ws, .y_out = y_gemv,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // Find exact M=1 BF16 argmax (lowest-index tie break) and seed Pass 1 candidate shortlist
+        const y_s = y_gemv.hostSlice(u16).?;
+        var best_v: f32 = -std.math.inf(f32);
+        var best_i: i32 = @intCast(vocab);
+        for (0..vocab) |vi| {
+            const fv = bf16BitsToF32(y_s[vi]);
+            if (fv > best_v or (fv == best_v and @as(i32, @intCast(vi)) < best_i)) {
+                best_v = fv;
+                best_i = @intCast(vi);
+            }
+        }
+        want_ids[row] = best_i;
+        // Put the true top-16 candidates (including exact ties!) into Pass 1 slots
+        var top_scores: [16]f32 = @splat(-std.math.inf(f32));
+        var top_idxs: [16]i32 = @splat(@intCast(vocab));
+        for (0..vocab) |vi| {
+            const fv = bf16BitsToF32(y_s[vi]);
+            const iv: i32 = @intCast(vi);
+            if (fv > top_scores[15] or (fv == top_scores[15] and iv < top_idxs[15])) {
+                var cv = fv;
+                var ci = iv;
+                for (0..16) |k| {
+                    if (cv > top_scores[k] or (cv == top_scores[k] and ci < top_idxs[k])) {
+                        std.mem.swap(f32, &cv, &top_scores[k]);
+                        std.mem.swap(i32, &ci, &top_idxs[k]);
+                    }
+                }
+            }
+        }
+        for (0..16) |k| {
+            ov_s[row * num_tgs * 4 + k] = top_scores[k];
+            oi_s[row * num_tgs * 4 + k] = top_idxs[k];
+        }
+    }
+
+    const pso_nolse = try ctx.pipelines.getOrCompileBundle(ctx.dev, nax_int8.q2_lm_head.q2_rerank_blk_nolse_k16_bf16_bundle);
+    const pso_lse = try ctx.pipelines.getOrCompileBundle(ctx.dev, nax_int8.q2_lm_head.q2_rerank_blk_lse_bf16_bundle);
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try nax_int8.q2_lm_head.encodeQ2RerankBlkWithPso(&enc, pso_nolse, .{
+            .m_rows = m, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .num_tgs = num_tgs, .topk = 1, .need_lse = false,
+        }, x_rot_bf16, wq, ws, out_v, out_i, null, null, top_ids_nolse, null);
+        try nax_int8.q2_lm_head.encodeQ2RerankBlkWithPso(&enc, pso_lse, .{
+            .m_rows = m, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .num_tgs = num_tgs, .topk = 1, .need_lse = true,
+        }, x_rot_bf16, wq, ws, out_v, out_i, out_max, out_sum, top_ids_lse, top_lps_lse);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    try std.testing.expectEqualSlices(i32, &want_ids, top_ids_nolse.hostSlice(i32).?);
+    try std.testing.expectEqualSlices(i32, &want_ids, top_ids_lse.hostSlice(i32).?);
 }

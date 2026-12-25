@@ -41,7 +41,7 @@ static_assert(TNX_H4_DECODE_S2_SMEM_BYTES == 1536u, "HINT4L S2 decode inline-sha
 
 namespace qs_hooks {
 
-/// Compile-time M-batch policy hooks (`L80` M=1, `L96` M=2, `L36` M=3) -> 0 stack allocas, 0 scalar params.
+/// Compile-time M-batch policy hooks (`L80` M=1, `L96` M=2, `L36` M=3, plus M=4..8 decode parity) -> 0 stack allocas, 0 scalar params.
 struct Stage2DecodeM1Hook {
     QS_STATIC_CONSTEXPR int kMTok = 1;
 };
@@ -50,6 +50,21 @@ struct Stage2DecodeM2Hook {
 };
 struct Stage2DecodeM3Hook {
     QS_STATIC_CONSTEXPR int kMTok = 3;
+};
+struct Stage2DecodeM4Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 4;
+};
+struct Stage2DecodeM5Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 5;
+};
+struct Stage2DecodeM6Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 6;
+};
+struct Stage2DecodeM7Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 7;
+};
+struct Stage2DecodeM8Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 8;
 };
 
 /// Input loader for decode HINT4L-G16 Stage-2 weighted sum + inline shared expert.
@@ -195,7 +210,7 @@ struct Hint4lMoeDecodeS2WsumInlineSharedCore {
         constexpr int TOPK = Loader::kTopk;
         constexpr int M_TOK = Policy::kMTok;
         constexpr int NB = INTER / 256;
-        static_assert(M_TOK >= 1 && M_TOK <= 3, "Served HINT4L S2 decode inline-shared expects M_TOK in 1..3");
+        static_assert(M_TOK >= 1 && M_TOK <= 8, "Served HINT4L S2 decode inline-shared expects M_TOK in 1..8");
         static_assert(NB == 2, "Served HINT4L S2 decode inline-shared expects INTER == 512 (NB == 2)");
 
         const uint sgid = qs_sgi;
@@ -226,6 +241,11 @@ struct Hint4lMoeDecodeS2WsumInlineSharedCore {
         float sh_acc0 = 0.0f;
         float sh_acc1 = 0.0f;
         float sh_acc2 = 0.0f;
+        float sh_acc3 = 0.0f;
+        float sh_acc4 = 0.0f;
+        float sh_acc5 = 0.0f;
+        float sh_acc6 = 0.0f;
+        float sh_acc7 = 0.0f;
         {
             const uint g = half_sg;
             const uint k0_s = g * 256u + sub * 16u;
@@ -237,38 +257,36 @@ struct Hint4lMoeDecodeS2WsumInlineSharedCore {
             const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
             const float ws_s = b.qs__op_ws_sdn[size_t(g) * size_t(K_OUT) + size_t(n)];
 
-            if constexpr (M_TOK >= 1) {
-                const device bfloat* sx0 = act_rot + size_t(M_TOK * TOPK + 0) * size_t(INTER) + k0_s;
-                const float4 x0 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx0));
-                const float4 x1 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx0 + 4u));
-                const float4 x2 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx0 + 8u));
-                const float4 x3 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx0 + 12u));
-                const float dot_s = metal::dot(w0, x0) + metal::dot(w1, x1) + metal::dot(w2, x2) + metal::dot(w3, x3);
-                sh_acc0 = metal::fma(dot_s, ws_s, sh_acc0);
+#define QS_H4_S2_SHARED_TOK(T_IDX_, ACC_)                                                          \
+            if constexpr (M_TOK > (T_IDX_)) {                                                      \
+                const device bfloat* sx_ = act_rot + size_t(M_TOK * TOPK + (T_IDX_)) * size_t(INTER) + k0_s; \
+                const float4 x0_ = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx_)); \
+                const float4 x1_ = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx_ + 4u)); \
+                const float4 x2_ = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx_ + 8u)); \
+                const float4 x3_ = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx_ + 12u)); \
+                const float dot_s_ = metal::dot(w0, x0_) + metal::dot(w1, x1_) + metal::dot(w2, x2_) + metal::dot(w3, x3_); \
+                (ACC_) = metal::fma(dot_s_, ws_s, (ACC_));                                         \
             }
-            if constexpr (M_TOK >= 2) {
-                const device bfloat* sx1 = act_rot + size_t(M_TOK * TOPK + 1) * size_t(INTER) + k0_s;
-                const float4 x0 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx1));
-                const float4 x1 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx1 + 4u));
-                const float4 x2 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx1 + 8u));
-                const float4 x3 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx1 + 12u));
-                const float dot_s = metal::dot(w0, x0) + metal::dot(w1, x1) + metal::dot(w2, x2) + metal::dot(w3, x3);
-                sh_acc1 = metal::fma(dot_s, ws_s, sh_acc1);
-            }
-            if constexpr (M_TOK >= 3) {
-                const device bfloat* sx2 = act_rot + size_t(M_TOK * TOPK + 2) * size_t(INTER) + k0_s;
-                const float4 x0 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx2));
-                const float4 x1 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx2 + 4u));
-                const float4 x2 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx2 + 8u));
-                const float4 x3 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx2 + 12u));
-                const float dot_s = metal::dot(w0, x0) + metal::dot(w1, x1) + metal::dot(w2, x2) + metal::dot(w3, x3);
-                sh_acc2 = metal::fma(dot_s, ws_s, sh_acc2);
-            }
+
+            QS_H4_S2_SHARED_TOK(0, sh_acc0)
+            QS_H4_S2_SHARED_TOK(1, sh_acc1)
+            QS_H4_S2_SHARED_TOK(2, sh_acc2)
+            QS_H4_S2_SHARED_TOK(3, sh_acc3)
+            QS_H4_S2_SHARED_TOK(4, sh_acc4)
+            QS_H4_S2_SHARED_TOK(5, sh_acc5)
+            QS_H4_S2_SHARED_TOK(6, sh_acc6)
+            QS_H4_S2_SHARED_TOK(7, sh_acc7)
+#undef QS_H4_S2_SHARED_TOK
         }
 
         const float sh_tot0 = metal::simd_sum(sh_acc0);
         const float sh_tot1 = (M_TOK >= 2) ? metal::simd_sum(sh_acc1) : 0.0f;
         const float sh_tot2 = (M_TOK >= 3) ? metal::simd_sum(sh_acc2) : 0.0f;
+        const float sh_tot3 = (M_TOK >= 4) ? metal::simd_sum(sh_acc3) : 0.0f;
+        const float sh_tot4 = (M_TOK >= 5) ? metal::simd_sum(sh_acc4) : 0.0f;
+        const float sh_tot5 = (M_TOK >= 6) ? metal::simd_sum(sh_acc5) : 0.0f;
+        const float sh_tot6 = (M_TOK >= 7) ? metal::simd_sum(sh_acc6) : 0.0f;
+        const float sh_tot7 = (M_TOK >= 8) ? metal::simd_sum(sh_acc7) : 0.0f;
 
         device bfloat* out = Store::out_ptr(b);
         if constexpr (M_TOK >= 1) {
@@ -282,6 +300,26 @@ struct Hint4lMoeDecodeS2WsumInlineSharedCore {
         if constexpr (M_TOK >= 3) {
             qs_h4_s2_run_routed_token<K_OUT, INTER, TOPK, NB>(
                 b, act_rot, lut_tg, ex_tg_s + 2 * TOPK, sc_tg_s + 2 * TOPK, out, 2, n, lane, half_sg, sub, sh_tot2);
+        }
+        if constexpr (M_TOK >= 4) {
+            qs_h4_s2_run_routed_token<K_OUT, INTER, TOPK, NB>(
+                b, act_rot, lut_tg, ex_tg_s + 3 * TOPK, sc_tg_s + 3 * TOPK, out, 3, n, lane, half_sg, sub, sh_tot3);
+        }
+        if constexpr (M_TOK >= 5) {
+            qs_h4_s2_run_routed_token<K_OUT, INTER, TOPK, NB>(
+                b, act_rot, lut_tg, ex_tg_s + 4 * TOPK, sc_tg_s + 4 * TOPK, out, 4, n, lane, half_sg, sub, sh_tot4);
+        }
+        if constexpr (M_TOK >= 6) {
+            qs_h4_s2_run_routed_token<K_OUT, INTER, TOPK, NB>(
+                b, act_rot, lut_tg, ex_tg_s + 5 * TOPK, sc_tg_s + 5 * TOPK, out, 5, n, lane, half_sg, sub, sh_tot5);
+        }
+        if constexpr (M_TOK >= 7) {
+            qs_h4_s2_run_routed_token<K_OUT, INTER, TOPK, NB>(
+                b, act_rot, lut_tg, ex_tg_s + 6 * TOPK, sc_tg_s + 6 * TOPK, out, 6, n, lane, half_sg, sub, sh_tot6);
+        }
+        if constexpr (M_TOK >= 8) {
+            qs_h4_s2_run_routed_token<K_OUT, INTER, TOPK, NB>(
+                b, act_rot, lut_tg, ex_tg_s + 7 * TOPK, sc_tg_s + 7 * TOPK, out, 7, n, lane, half_sg, sub, sh_tot7);
         }
 #else
         (void)b;
