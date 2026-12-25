@@ -38,9 +38,37 @@ pub fn main() !void {
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
 
-    const WARMUP: usize = 5;
+    const WARMUP: usize = 8;
     const ITERS: usize = 30;
     const REPS_IN_CB: usize = 8;
+
+    // ── Pre-bench GPU DVFS clock-lock warmup (~250 ms) ──────────────────────
+    // Ensures macOS GPU frequency has ramped to steady state BEFORE section 0
+    // so paired A/B/B/A timings do not suffer mid-run P-state step transitions.
+    {
+        var warm_arena = try ctx.createArena(64 * 1024 * 1024);
+        defer warm_arena.deinit();
+        const wx = try warm_arena.allocTensor(&.{ 8, 2048 }, .bfloat16);
+        const ww = try warm_arena.allocTensor(&.{ 2048, 2048 }, .int8);
+        const ws = try warm_arena.allocTensor(&.{ 8, 2048 }, .float32);
+        const wy = try warm_arena.allocTensor(&.{ 8, 2048 }, .bfloat16);
+        fillBf16(wx.hostSlice(u16).?, 0x901, 0.5);
+        var elapsed_ms: f64 = 0.0;
+        while (elapsed_ms < 250.0) {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            for (0..16) |_| {
+                _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = wx, .w_q = ww, .w_s = ws, .y_out = wy,
+                });
+                enc.memoryBarrierBuffers();
+            }
+            enc.end();
+            const t = try cb.commitAndWait();
+            elapsed_ms += t.elapsedMs();
+        }
+    }
 
     // ── 0. GDN RotAndAb M=1 (encodeRotAndAb vs encodeRotAndAbParity) ────────
     {
@@ -128,7 +156,9 @@ pub fn main() !void {
             .{ .tl = 2, .tree = false },
             .{ .tl = 3, .tree = false },
             .{ .tl = 4, .tree = false },
+            .{ .tl = 5, .tree = false },
             .{ .tl = 6, .tree = false },
+            .{ .tl = 7, .tree = false },
             .{ .tl = 8, .tree = false },
             .{ .tl = 8, .tree = true },
         }) |c| {
@@ -200,7 +230,7 @@ pub fn main() !void {
         @memset(vflags_t.hostSlice(i32).?, 1);
 
         for ([_]u32{ 512, 4096 }) |nb_hist| {
-            for ([_]u32{ 2, 3, 4, 8 }) |n_q| {
+            for ([_]u32{ 2, 3, 4, 5, 6, 7, 8 }) |n_q| {
                 const n_extra: u32 = if (n_q >= 5) 2 else 1;
                 const qv = try qs.Tensor.initContiguous(q_t.mtlBuf(), q_t.byteOffset(), q_t.hostPtr(), &.{ 1, 4, @intCast(n_q), 128 }, .bfloat16);
                 const pv = try qs.Tensor.initContiguous(pool_t.mtlBuf(), pool_t.byteOffset(), pool_t.hostPtr(), &.{ 1, @intCast(nb_hist), 128 }, .bfloat16);
@@ -299,32 +329,35 @@ pub fn main() !void {
                 var cb = try ctx.beginCommandBuffer(false);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
-                if (comptime @hasDecl(nax_int8, "encodeHint4lMoeDecodeS1Exact")) {
-                    _ = try nax_int8.encodeHint4lMoeDecodeS1Exact(ctx.dev, &ctx.pipelines, &enc, .{
-                        .x_rot = xv, .w = w_s1, .ms = ms_s1, .ws = ws_s1, .inds = iv, .w_sgu = w_sgu, .ws_sgu = ws_sgu, .y = y1dv,
-                    });
+                for (0..REPS_IN_CB) |_| {
+                    if (comptime @hasDecl(nax_int8, "encodeHint4lMoeDecodeS1Exact")) {
+                        _ = try nax_int8.encodeHint4lMoeDecodeS1Exact(ctx.dev, &ctx.pipelines, &enc, .{
+                            .x_rot = xv, .w = w_s1, .ms = ms_s1, .ws = ws_s1, .inds = iv, .w_sgu = w_sgu, .ws_sgu = ws_sgu, .y = y1dv,
+                        });
+                        enc.memoryBarrierBuffers();
+                        _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = y1dv, .act_rot = actdv });
+                        enc.memoryBarrierBuffers();
+                        _ = try nax_int8.encodeHint4lMoeDecodeS2Exact(ctx.dev, &ctx.pipelines, &enc, .{
+                            .act_rot = actdv, .w_dn = w_dn, .ms_dn = ms_dn, .ws_dn = ws_dn, .inds = iv, .scores = sc1d,
+                            .w_sdn = w_sdn, .ws_sdn = ws_sdn, .gate = gv, .out = outv,
+                        });
+                    } else {
+                        _ = try nax_int8.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, &enc, .{
+                            .x_rot = xv, .w = w_s1, .ms = ms_s1, .ws = ws_s1, .inds = iv, .w_sgu = w_sgu, .ws_sgu = ws_sgu, .y = y1dv,
+                        });
+                        enc.memoryBarrierBuffers();
+                        _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = y1dv, .act_rot = actdv });
+                        enc.memoryBarrierBuffers();
+                        _ = try nax_int8.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, &ctx.pipelines, &enc, .{
+                            .act_rot = actdv, .w_dn = w_dn, .ms_dn = ms_dn, .ws_dn = ws_dn, .inds = iv, .scores = sc1d,
+                            .w_sdn = w_sdn, .ws_sdn = ws_sdn, .gate = gv, .out = outv,
+                        });
+                    }
                     enc.memoryBarrierBuffers();
-                    _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = y1dv, .act_rot = actdv });
-                    enc.memoryBarrierBuffers();
-                    _ = try nax_int8.encodeHint4lMoeDecodeS2Exact(ctx.dev, &ctx.pipelines, &enc, .{
-                        .act_rot = actdv, .w_dn = w_dn, .ms_dn = ms_dn, .ws_dn = ws_dn, .inds = iv, .scores = sc1d,
-                        .w_sdn = w_sdn, .ws_sdn = ws_sdn, .gate = gv, .out = outv,
-                    });
-                } else {
-                    _ = try nax_int8.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, &enc, .{
-                        .x_rot = xv, .w = w_s1, .ms = ms_s1, .ws = ws_s1, .inds = iv, .w_sgu = w_sgu, .ws_sgu = ws_sgu, .y = y1dv,
-                    });
-                    enc.memoryBarrierBuffers();
-                    _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = y1dv, .act_rot = actdv });
-                    enc.memoryBarrierBuffers();
-                    _ = try nax_int8.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, &ctx.pipelines, &enc, .{
-                        .act_rot = actdv, .w_dn = w_dn, .ms_dn = ms_dn, .ws_dn = ws_dn, .inds = iv, .scores = sc1d,
-                        .w_sdn = w_sdn, .ws_sdn = ws_sdn, .gate = gv, .out = outv,
-                    });
                 }
                 enc.end();
                 const t = try cb.commitAndWait();
-                if (it >= WARMUP) samples[it - WARMUP] = t.elapsedMs() * 1000.0;
+                if (it >= WARMUP) samples[it - WARMUP] = (t.elapsedMs() * 1000.0) / @as(f64, @floatFromInt(REPS_IN_CB));
             }
             const med = medianUs(&samples);
             std.debug.print("BENCH hint4l_moe m={d} us={d:.2} ms_40L={d:.3}\n", .{ m, med, med * 40.0 / 1000.0 });
@@ -354,46 +387,49 @@ pub fn main() !void {
                 var cb = try ctx.beginCommandBuffer(false);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
-                _ = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
-                    .inds = iv, .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv,
-                });
-                _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
-                    .x_in = xv, .w_q = w_sgu, .w_s = ws_sgu, .y_out = shy1v,
-                });
-                enc.memoryBarrierBuffers();
-                _ = try nax_int8.encodeHint4lMoeGroupedS1(ctx.dev, &ctx.pipelines, &enc, .{
-                    .x_rot = xv, .w = w_s1, .ms = ms_s1, .ws = ws_s1,
-                    .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv, .y = y1gv,
-                });
-                _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = shy1v, .act_rot = shav });
-                enc.memoryBarrierBuffers();
-                _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = y1gv, .act_rot = actgv });
-                _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
-                    .x_in = shav, .w_q = w_sdn, .w_s = ws_sdn, .y_out = shdv,
-                });
-                enc.memoryBarrierBuffers();
-                if (comptime @hasDecl(nax_int8, "encodeHint4lMoeGroupedS2F32")) {
-                    _ = try nax_int8.encodeHint4lMoeGroupedS2F32(ctx.dev, &ctx.pipelines, &enc, .{
-                        .x_rot = actgv, .w = w_dn, .ms = ms_dn, .ws = ws_dn,
-                        .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv, .scores = sc2d, .y = y2f32v,
+                for (0..REPS_IN_CB) |_| {
+                    _ = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
+                        .inds = iv, .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv,
+                    });
+                    _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x_in = xv, .w_q = w_sgu, .w_s = ws_sgu, .y_out = shy1v,
                     });
                     enc.memoryBarrierBuffers();
-                    _ = try nax_int8.encodeSumTopkSharedF32(ctx.dev, &ctx.pipelines, &enc, .{
-                        .y_pairs = y2f32v, .shared = shdv, .gate = gv, .out = outv,
+                    _ = try nax_int8.encodeHint4lMoeGroupedS1(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x_rot = xv, .w = w_s1, .ms = ms_s1, .ws = ws_s1,
+                        .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv, .y = y1gv,
                     });
-                } else {
-                    _ = try nax_int8.encodeHint4lMoeGroupedS2(ctx.dev, &ctx.pipelines, &enc, .{
-                        .x_rot = actgv, .w = w_dn, .ms = ms_dn, .ws = ws_dn,
-                        .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv, .scores = sc2d, .y = y2bf16v,
+                    _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = shy1v, .act_rot = shav });
+                    enc.memoryBarrierBuffers();
+                    _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = y1gv, .act_rot = actgv });
+                    _ = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                        .x_in = shav, .w_q = w_sdn, .w_s = ws_sdn, .y_out = shdv,
                     });
                     enc.memoryBarrierBuffers();
-                    _ = try nax_int8.encodeSumTopkShared(ctx.dev, &ctx.pipelines, &enc, .{
-                        .y_pairs = y2bf16v, .shared = shdv, .gate = gv, .out = outv,
-                    });
+                    if (comptime @hasDecl(nax_int8, "encodeHint4lMoeGroupedS2F32")) {
+                        _ = try nax_int8.encodeHint4lMoeGroupedS2F32(ctx.dev, &ctx.pipelines, &enc, .{
+                            .x_rot = actgv, .w = w_dn, .ms = ms_dn, .ws = ws_dn,
+                            .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv, .scores = sc2d, .y = y2f32v,
+                        });
+                        enc.memoryBarrierBuffers();
+                        _ = try nax_int8.encodeSumTopkSharedF32(ctx.dev, &ctx.pipelines, &enc, .{
+                            .y_pairs = y2f32v, .shared = shdv, .gate = gv, .out = outv,
+                        });
+                    } else {
+                        _ = try nax_int8.encodeHint4lMoeGroupedS2(ctx.dev, &ctx.pipelines, &enc, .{
+                            .x_rot = actgv, .w = w_dn, .ms = ms_dn, .ws = ws_dn,
+                            .active_exp = aev, .exp_off = eov, .num_active = num_active, .sorted_pair = spv, .scores = sc2d, .y = y2bf16v,
+                        });
+                        enc.memoryBarrierBuffers();
+                        _ = try nax_int8.encodeSumTopkShared(ctx.dev, &ctx.pipelines, &enc, .{
+                            .y_pairs = y2bf16v, .shared = shdv, .gate = gv, .out = outv,
+                        });
+                    }
+                    enc.memoryBarrierBuffers();
                 }
                 enc.end();
                 const t = try cb.commitAndWait();
-                if (it >= WARMUP) samples[it - WARMUP] = t.elapsedMs() * 1000.0;
+                if (it >= WARMUP) samples[it - WARMUP] = (t.elapsedMs() * 1000.0) / @as(f64, @floatFromInt(REPS_IN_CB));
             }
             const med = medianUs(&samples);
             std.debug.print("BENCH hint4l_moe m={d} us={d:.2} ms_40L={d:.3}\n", .{ m, med, med * 40.0 / 1000.0 });

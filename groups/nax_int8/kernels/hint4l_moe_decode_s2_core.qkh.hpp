@@ -369,17 +369,17 @@ struct Hint4lMoeDecodeS2ExactCore {
         const uint lane = qs_lane;
         const uint half_sg = lane >> 4;
         const uint sub16 = lane & 15u;
-        const int n = int(qs_tgid3.x) * 8 + int(sgid) * 2 + int(half_sg);
-        if (n >= K_OUT) return;
+        const int n0 = int(qs_tgid3.x) * 8 + int(sgid) * 2;
+        const int n = n0 + int(half_sg);
+        const int tok = int(qs_tgid3.y);
+        if (n >= K_OUT || tok >= M_TOK) return;
 
         const device bfloat* act_rot = reinterpret_cast<const device bfloat*>(b.qs__op_act_rot);
         const device bfloat* scores = reinterpret_cast<const device bfloat*>(b.qs__op_scores);
         const device int8_t* ws_dn_row = b.qs__op_w_sdn + size_t(n) * size_t(INTER);
 
         // 1. Shared expert down-proj: exact 16-lane NaxInt8GemvCore order (blk=0..1, xor(1,2,4,8)).
-        float sh_acc0 = 0.0f;
-        float sh_acc1 = 0.0f;
-        float sh_acc2 = 0.0f;
+        float sh_acc = 0.0f;
 #pragma clang loop unroll(full)
         for (int blk = 0; blk < NB; ++blk) {
             const uint k0_s = uint(blk) * 256u + sub16 * 16u;
@@ -389,39 +389,17 @@ struct Hint4lMoeDecodeS2ExactCore {
             const float4 w2 = float4(as_type<char4>(wqs.z));
             const float4 w3 = float4(as_type<char4>(wqs.w));
             const float ws_s = b.qs__op_ws_sdn[size_t(blk) * size_t(K_OUT) + size_t(n)];
-            {
-                const device uint4* xu = reinterpret_cast<const device uint4*>(act_rot + size_t(M_TOK * TOPK + 0) * size_t(INTER) + k0_s);
-                const uint4 u0 = xu[0], u1 = xu[1];
-                const float d = metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u0.xy)), w0) +
-                                metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u0.zw)), w1) +
-                                metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u1.xy)), w2) +
-                                metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u1.zw)), w3);
-                sh_acc0 = metal::fma(d, ws_s, sh_acc0);
-            }
-            if constexpr (M_TOK >= 2) {
-                const device uint4* xu = reinterpret_cast<const device uint4*>(act_rot + size_t(M_TOK * TOPK + 1) * size_t(INTER) + k0_s);
-                const uint4 u0 = xu[0], u1 = xu[1];
-                const float d = metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u0.xy)), w0) +
-                                metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u0.zw)), w1) +
-                                metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u1.xy)), w2) +
-                                metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u1.zw)), w3);
-                sh_acc1 = metal::fma(d, ws_s, sh_acc1);
-            }
-            if constexpr (M_TOK >= 3) {
-                const device uint4* xu = reinterpret_cast<const device uint4*>(act_rot + size_t(M_TOK * TOPK + 2) * size_t(INTER) + k0_s);
-                const uint4 u0 = xu[0], u1 = xu[1];
-                const float d = metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u0.xy)), w0) +
-                                metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u0.zw)), w1) +
-                                metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u1.xy)), w2) +
-                                metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u1.zw)), w3);
-                sh_acc2 = metal::fma(d, ws_s, sh_acc2);
-            }
+            const device uint4* xu = reinterpret_cast<const device uint4*>(act_rot + size_t(M_TOK * TOPK + tok) * size_t(INTER) + k0_s);
+            const uint4 u0 = xu[0], u1 = xu[1];
+            const float d = metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u0.xy)), w0) +
+                            metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u0.zw)), w1) +
+                            metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u1.xy)), w2) +
+                            metal::dot(float4(as_type<metal::vec<bfloat, 4>>(u1.zw)), w3);
+            sh_acc = metal::fma(d, ws_s, sh_acc);
         }
 #pragma clang loop unroll(full)
         for (ushort off = 1u; off < 16u; off <<= 1u) {
-            sh_acc0 += metal::simd_shuffle_xor(sh_acc0, off);
-            if constexpr (M_TOK >= 2) sh_acc1 += metal::simd_shuffle_xor(sh_acc1, off);
-            if constexpr (M_TOK >= 3) sh_acc2 += metal::simd_shuffle_xor(sh_acc2, off);
+            sh_acc += metal::simd_shuffle_xor(sh_acc, off);
         }
 
         // 2. Routed experts: exact 16-lane Hint4lMoeGroupedS2Core arithmetic + exact t=0..7 FP32 sum.
@@ -437,41 +415,38 @@ struct Hint4lMoeDecodeS2ExactCore {
         const constant bfloat* gate = reinterpret_cast<const constant bfloat*>(b.qs__op_gate);
         device bfloat* out = Store::out_ptr(b);
 
-        auto run_tok = [&](int tok, float sh_tot_val) __attribute__((always_inline)) {
-            float tok_acc = 0.0f;
-            for (int t = 0; t < TOPK; ++t) {
-                const int pair = tok * TOPK + t;
-                const uint ex = uint(b.qs__op_inds[pair]);
-                const size_t row_my = size_t(ex) * size_t(K_OUT) + size_t(n);
-                const uint4 pw = *reinterpret_cast<const device uint4*>(W + row_my * 256u + w_off);
-                const size_t ms_idx = row_my * 2u + size_t(g);
-                const ulong m64 = MS[ms_idx];
-                const float ws = WS[ms_idx];
-                const uint m0 = uint((m64 >> m_sh0) & 0xFul);
-                const uint m1 = uint((m64 >> m_sh1) & 0xFul);
-                const device bfloat* xp = act_rot + size_t(pair) * size_t(INTER) + x_off;
-                const float d0 = dot16_const_f32_dev(pw.xy, m0, xp);
-                const float d1 = dot16_const_f32_dev(pw.zw, m1, xp + 16u);
-                float v = (d0 + d1) * ws;
-                v += metal::simd_shuffle_xor(v, ushort(8));
-                v += metal::simd_shuffle_xor(v, ushort(4));
-                v += metal::simd_shuffle_xor(v, ushort(2));
-                v += metal::simd_shuffle_xor(v, ushort(1));
-                v *= float(scores[pair]);
-                {
+        float tok_acc = 0.0f;
+        for (int t = 0; t < TOPK; ++t) {
+            const int pair = tok * TOPK + t;
+            const uint ex = uint(b.qs__op_inds[pair]);
+            const size_t row_my = size_t(ex) * size_t(K_OUT) + size_t(n);
+            const uint4 pw = *reinterpret_cast<const device uint4*>(W + row_my * 256u + w_off);
+            const size_t ms_idx = row_my * 2u + size_t(g);
+            const ulong m64 = MS[ms_idx];
+            const float ws = WS[ms_idx];
+            const uint m0 = uint((m64 >> m_sh0) & 0xFul);
+            const uint m1 = uint((m64 >> m_sh1) & 0xFul);
+            const device bfloat* xp = act_rot + size_t(pair) * size_t(INTER) + x_off;
+            const float d0 = dot16_const_f32_dev(pw.xy, m0, xp);
+            const float d1 = dot16_const_f32_dev(pw.zw, m1, xp + 16u);
+            float v = (d0 + d1) * ws;
+            v += metal::simd_shuffle_xor(v, ushort(8));
+            v += metal::simd_shuffle_xor(v, ushort(4));
+            v += metal::simd_shuffle_xor(v, ushort(2));
+            v += metal::simd_shuffle_xor(v, ushort(1));
+            v *= float(scores[pair]);
+            {
 #pragma clang fp reassociate(off)
-                    tok_acc += v;
-                }
+                tok_acc += v;
             }
-            if (sub16 == 0u) {
-                const float sg = qs_h4_s2_sigmoid_gate(float(gate[tok]));
-                out[size_t(tok) * size_t(K_OUT) + size_t(n)] = bfloat(metal::fma(float(bfloat(sh_tot_val)), sg, tok_acc));
-            }
-        };
-
-        run_tok(0, sh_acc0);
-        if constexpr (M_TOK >= 2) run_tok(1, sh_acc1);
-        if constexpr (M_TOK >= 3) run_tok(2, sh_acc2);
+        }
+        const float sg = qs_h4_s2_sigmoid_gate(float(gate[tok]));
+        const float res = metal::fma(float(bfloat(sh_acc)), sg, tok_acc);
+        const float res1 = metal::simd_shuffle(res, ushort(16u));
+        if (lane == 0u) {
+            *reinterpret_cast<device uint*>(out + size_t(tok) * size_t(K_OUT) + size_t(n0)) =
+                as_type<uint>(metal::vec<bfloat, 2>(bfloat(res), bfloat(res1)));
+        }
 #else
         (void)b;
 #endif

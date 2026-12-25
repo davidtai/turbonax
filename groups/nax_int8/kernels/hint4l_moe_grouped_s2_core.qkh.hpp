@@ -128,6 +128,11 @@ struct Hint4lGroupedS2F32Store {
     static QS_DEVICE QS_FORCEINLINE void store_elem(QS_CONST_REF(Bindings) b, size_t idx, float v) {
         reinterpret_cast<device float*>(b.qs__op_y)[idx] = v;
     }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_pair(QS_CONST_REF(Bindings) b, size_t idx0, float v0, float v1) {
+        *reinterpret_cast<device float2*>(reinterpret_cast<device float*>(b.qs__op_y) + idx0) = float2(v0, v1);
+    }
 #endif
 };
 
@@ -307,6 +312,12 @@ struct Hint4lMoeGroupedS2Core {
                             *reinterpret_cast<device uint*>(Y_ + size_t(p_cur_) * size_t(N) + size_t(n0)) = \
                                 as_type<uint>(vec<bfloat, 2>(bfloat(o0_), bfloat(o1_))); \
                         }                                                           \
+                    } else if constexpr (Store::is_f32_out) {                       \
+                        const float v1_ = simd_shuffle(v_, ushort(16));             \
+                        if (lane == 0u) {                                           \
+                            const float sc_ = float(SCORES[id_]);                   \
+                            Store::store_pair(b, size_t(id_) * size_t(N) + size_t(n0), v_ * sc_, v1_ * sc_); \
+                        }                                                           \
                     } else {                                                        \
                         if (sub16 == 0u) {                                          \
                             v_ *= float(SCORES[id_]);                               \
@@ -350,6 +361,12 @@ struct Hint4lMoeGroupedS2Core {
                         device bfloat* Y_ = reinterpret_cast<device bfloat*>(b.qs__op_y);
                         *reinterpret_cast<device uint*>(Y_ + size_t(p_idx) * size_t(N) + size_t(n0)) =
                             as_type<uint>(vec<bfloat, 2>(bfloat(o0), bfloat(o1)));
+                    }
+                } else if constexpr (Store::is_f32_out) {
+                    const float tot1 = simd_shuffle(tot, ushort(16));
+                    if (lane == 0u) {
+                        const float sc = float(SCORES[id]);
+                        Store::store_pair(b, size_t(id) * size_t(N) + size_t(n0), tot * sc, tot1 * sc);
                     }
                 } else {
                     if (sub16 == 0u) {

@@ -594,7 +594,7 @@ fn encodeHint4lMoeDecodeS2Impl(
     }
     const tg: [3]u32 = if (exact_grouped) .{ 128, 1, 1 } else .{ S2_NT, 1, 1 };
     if (pso.max_tg_threads < tg[0]) return error.InvalidShape;
-    const grid: [3]u32 = .{ S2_N_BLOCKS, 1, 1 };
+    const grid: [3]u32 = if (exact_grouped) .{ S2_N_BLOCKS, v.dims.m_tok, 1 } else .{ S2_N_BLOCKS, 1, 1 };
     const bundle = if (exact_grouped) try stage2ExactBundleForM(v.dims.m_tok) else try stage2BundleForM(v.dims.m_tok);
     if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.UnvalidatedDispatch;
     const root = graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16.single;

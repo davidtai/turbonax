@@ -226,40 +226,40 @@ struct ContigTopk8F32Loader {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void load_and_sum_topk8_f32(
+    static QS_DEVICE QS_FORCEINLINE void load_topk8_f32(
         QS_CONST_REF(Bindings) b,
         qs_u32 tok,
         size_t col8,
         size_t k_out,
-        thread float4& acc0,
-        thread float4& acc1
+        thread float4& a0, thread float4& b0,
+        thread float4& a1, thread float4& b1,
+        thread float4& a2, thread float4& b2,
+        thread float4& a3, thread float4& b3,
+        thread float4& a4, thread float4& b4,
+        thread float4& a5, thread float4& b5,
+        thread float4& a6, thread float4& b6,
+        thread float4& a7, thread float4& b7
     ) {
         const device float* y_pairs = reinterpret_cast<const device float*>(b.qs__op_y_pairs);
-        const bool yp_aligned = (reinterpret_cast<ulong>(y_pairs) & 15ul) == 0ul;
         const size_t tok_pair_base = (size_t)tok * 8u * k_out + col8;
-
-        auto load_pair = [&](size_t k, thread float4& v0, thread float4& v1) __attribute__((always_inline)) {
-            const device float* yp_ptr = y_pairs + tok_pair_base + k * k_out;
-            if (yp_aligned) {
-                v0 = *reinterpret_cast<const device float4*>(yp_ptr);
-                v1 = *reinterpret_cast<const device float4*>(yp_ptr + 4u);
-            } else {
-                v0 = float4(yp_ptr[0], yp_ptr[1], yp_ptr[2], yp_ptr[3]);
-                v1 = float4(yp_ptr[4], yp_ptr[5], yp_ptr[6], yp_ptr[7]);
-            }
-        };
-
-        acc0 = float4(0.0f);
-        acc1 = float4(0.0f);
-#pragma clang loop unroll(full)
-        for (size_t k = 0u; k < 8u; ++k) {
-            float4 v0, v1;
-            load_pair(k, v0, v1);
-            {
-#pragma clang fp reassociate(off)
-                acc0 += v0;
-                acc1 += v1;
-            }
+        const device float* p0 = y_pairs + tok_pair_base;
+        if ((reinterpret_cast<ulong>(y_pairs) & 15ul) == 0ul) {
+            a0 = *reinterpret_cast<const device float4*>(p0 + 0u * k_out); b0 = *reinterpret_cast<const device float4*>(p0 + 0u * k_out + 4u);
+            a1 = *reinterpret_cast<const device float4*>(p0 + 1u * k_out); b1 = *reinterpret_cast<const device float4*>(p0 + 1u * k_out + 4u);
+            a2 = *reinterpret_cast<const device float4*>(p0 + 2u * k_out); b2 = *reinterpret_cast<const device float4*>(p0 + 2u * k_out + 4u);
+            a3 = *reinterpret_cast<const device float4*>(p0 + 3u * k_out); b3 = *reinterpret_cast<const device float4*>(p0 + 3u * k_out + 4u);
+            a4 = *reinterpret_cast<const device float4*>(p0 + 4u * k_out); b4 = *reinterpret_cast<const device float4*>(p0 + 4u * k_out + 4u);
+            a5 = *reinterpret_cast<const device float4*>(p0 + 5u * k_out); b5 = *reinterpret_cast<const device float4*>(p0 + 5u * k_out + 4u);
+            a6 = *reinterpret_cast<const device float4*>(p0 + 6u * k_out); b6 = *reinterpret_cast<const device float4*>(p0 + 6u * k_out + 4u);
+            a7 = *reinterpret_cast<const device float4*>(p0 + 7u * k_out); b7 = *reinterpret_cast<const device float4*>(p0 + 7u * k_out + 4u);
+        } else {
+            auto ld = [&](size_t k, thread float4& va, thread float4& vb) __attribute__((always_inline)) {
+                const device float* pk = p0 + k * k_out;
+                va = float4(pk[0], pk[1], pk[2], pk[3]);
+                vb = float4(pk[4], pk[5], pk[6], pk[7]);
+            };
+            ld(0u, a0, b0); ld(1u, a1, b1); ld(2u, a2, b2); ld(3u, a3, b3);
+            ld(4u, a4, b4); ld(5u, a5, b5); ld(6u, a6, b6); ld(7u, a7, b7);
         }
     }
 #endif
@@ -485,8 +485,20 @@ struct MoeSumTopkCore {
         float4 acc1 = float4(0.0f);
         typename PreTraits::State pre_st;
         if constexpr (InLoader::is_f32_pairs) {
+            float4 a0, b0, a1, b1, a2, b2, a3, b3, a4, b4, a5, b5, a6, b6, a7, b7;
+            InLoader::load_topk8_f32(b, tok, col8, k_out, a0, b0, a1, b1, a2, b2, a3, b3, a4, b4, a5, b5, a6, b6, a7, b7);
             pre_st = PreTraits::preload_shared(b, tok, col8, k_out, sg);
-            InLoader::load_and_sum_topk8_f32(b, tok, col8, k_out, acc0, acc1);
+            {
+#pragma clang fp reassociate(off)
+                acc0 += a0; acc1 += b0;
+                acc0 += a1; acc1 += b1;
+                acc0 += a2; acc1 += b2;
+                acc0 += a3; acc1 += b3;
+                acc0 += a4; acc1 += b4;
+                acc0 += a5; acc1 += b5;
+                acc0 += a6; acc1 += b6;
+                acc0 += a7; acc1 += b7;
+            }
         } else {
             uint4 raw0, raw1, raw2, raw3, raw4, raw5, raw6, raw7;
             InLoader::load_topk8(b, tok, col8, k_out, row_st, raw0, raw1, raw2, raw3, raw4, raw5, raw6, raw7);
