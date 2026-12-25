@@ -516,6 +516,7 @@ fn validateNormRotDown(
     const dpf = facts.get(.down_part) orelse return error.InvalidShape;
     const ipf = facts.get(.inj_part) orelse return error.InvalidShape;
     const m = try op_contract.checkedPosDimU32(hif.shape[0]);
+    if ((m % bm) != 0) return error.InvalidShape;
     if (hif.shape[1] != HC or hif.shape[2] != HIDDEN) return error.InvalidShape;
     if (nwf.shape[0] != HC or nwf.shape[1] != HIDDEN) return error.InvalidShape;
     if (dqf.shape[0] != N_DOWN or dqf.shape[1] != K_DIM) return error.InvalidShape;
@@ -694,6 +695,7 @@ fn validateSiluRotUpMix2(
     const n4f = facts.get(.n4) orelse return error.InvalidShape;
     const mxf = facts.get(.mixed) orelse return error.InvalidShape;
     const m = try op_contract.checkedPosDimU32(n4f.shape[0]);
+    if ((m % bm) != 0) return error.InvalidShape;
     if (dpf.shape[0] != m or dpf.shape[1] != HC or dpf.shape[2] != N_DOWN) return error.InvalidShape;
     if (uqf.shape[0] != K_DIM or uqf.shape[1] != N_DOWN) return error.InvalidShape;
     if (usf.shape[0] != K_DIM) return error.InvalidShape;
@@ -890,6 +892,12 @@ test "legacy_hc: contract validators accept served shapes and refuse bad boundar
         const v = try op_contract.validate(&NORM_ROT_DOWN_CONTRACT, .metal, &f_ok, 2);
         try std.testing.expectEqual(@as(u32, 2), v.dims.bm);
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&NORM_ROT_DOWN_CONTRACT, .metal, &f_ok, 4));
+        var f_odd = f_ok;
+        f_odd.set(.h_in, common.makeFakeFacts(&.{ 3, HC, HIDDEN }, .bfloat16, 1));
+        f_odd.set(.n4, common.makeFakeFacts(&.{ 3, HC, HIDDEN }, .bfloat16, 6));
+        f_odd.set(.down_part, common.makeFakeFacts(&.{ 3, HC, N_DOWN }, .float32, 7));
+        f_odd.set(.inj_part, common.makeFakeFacts(&.{ 3, HC, HC }, .float32, 8));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&NORM_ROT_DOWN_CONTRACT, .metal, &f_odd, 2));
     }
     // 5. SiLU+Rot+Up+Mix2 (HC_MODE 3)
     {
@@ -905,5 +913,10 @@ test "legacy_hc: contract validators accept served shapes and refuse bad boundar
         const v = try op_contract.validate(&SILU_ROT_UP_MIX2_CONTRACT, .metal, &f_ok, 4);
         try std.testing.expectEqual(@as(u32, 4), v.dims.bm);
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&SILU_ROT_UP_MIX2_CONTRACT, .metal, &f_ok, 2));
+        var f_rem = f_ok;
+        f_rem.set(.down_part, common.makeFakeFacts(&.{ 5, HC, N_DOWN }, .float32, 1));
+        f_rem.set(.n4, common.makeFakeFacts(&.{ 5, HC, HIDDEN }, .bfloat16, 4));
+        f_rem.set(.mixed, common.makeFakeFacts(&.{ 1, 5, HIDDEN }, .bfloat16, 5));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SILU_ROT_UP_MIX2_CONTRACT, .metal, &f_rem, 4));
     }
 }
