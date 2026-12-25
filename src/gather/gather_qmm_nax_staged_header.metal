@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// The staged sorted gather: MLX's staged quantized matmul (fp_qmm_t_nax_staged_impl) over the scan's single-expert
-// tiles, with K and the output width as compile-time constants.
+// Copyright © 2025-2026 Apple Inc.
+// From MLX mlx/backend/metal/kernels/fp_quantized_nax.h (MIT, see LICENSE-MIT and NOTICE). Changes: staged sorted gather (`fp_qmm_t_nax_staged_impl`) over single-expert scan tiles with compile-time K/N and optional scatter store.
 namespace omlx_gqmm {
 
 // GQMM_SCAT (PF_DOWN_TOKORD, the msv_gqmm_staged_scat build only): the plain (EPI 0) tile's rows go to their pairs'

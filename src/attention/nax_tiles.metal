@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Ported from oMLX (jundot/omlx) omlx/custom_kernels/nax_tiles.py @ 5dcfe243, itself MLX's
-// steel/{attn,gemm}/nax.h and steel/utils/integral_constant.h (Copyright (c) 2024-25 Apple Inc., MIT).
+// Copyright © 2024-2025 Apple Inc.
+// From MLX mlx/backend/metal/kernels/steel/{attn,gemm}/nax.h and steel/utils/integral_constant.h (MIT, see LICENSE-MIT and NOTICE), ported via oMLX (jundot/omlx) omlx/custom_kernels/nax_tiles.py @ 5dcfe243. Changes: renamed namespace/macros to omlx_nax / OMLX_NAX_*.
 
 #include <metal_simdgroup>
 #include <metal_simdgroup_matrix>

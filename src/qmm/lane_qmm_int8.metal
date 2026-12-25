@@ -1,3 +1,5 @@
+  // Copyright © 2023-2024 Apple Inc.
+  // From MLX mlx/backend/metal/kernels/quantized_nax.h (MIT, see LICENSE-MIT and NOTICE). Changes: adapted `affine_qmm_t_int_nax` for tiled weights with inline group scale/bias accumulation.
   // MLX's `affine_qmm_t_int_nax` (quantized_nax.h, MIT) over a tiled weight:
   // XQ/XS from `lane_qmm_int8_quant` (rows padded to BM), 16 x 64 x 32 int8
   // MMAs with x in registers and the weights in threadgroup memory. Where a

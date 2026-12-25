@@ -1,3 +1,5 @@
+  // Copyright © 2023-2024 Apple Inc.
+  // From MLX mlx/backend/metal/kernels/quantized_nax.h (MIT, see LICENSE-MIT and NOTICE). Changes: adapted `affine_quantize_rows` for bf16 64-element groups with f32 group scales/sums and padded tail zeroing.
   // MLX's `affine_quantize_rows` (quantized_nax.h, MIT) for bf16 rows in groups
   // of 64: int8 codes in its K order (4-bit weights: each 8 values even ones
   // first), then per row the f32 group scales [KG] and the f32 sums of the

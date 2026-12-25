@@ -1,3 +1,5 @@
+  // Copyright © 2023-2024 Apple Inc.
+  // From MLX mlx/backend/metal/kernels/quantized_nax.h (MIT, see LICENSE-MIT and NOTICE). Changes: adapted affine `qmm_t_nax` for tiled weights with group-major scale/bias tables and N-bounds zeroing.
   const ushort simd_gid = simdgroup_index_in_threadgroup;
   const ushort simd_lid = thread_index_in_simdgroup;
   const int M = mdims[0];

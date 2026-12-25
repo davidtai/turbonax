@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Ported from oMLX (jundot/omlx) omlx/utils/nax_attention.py @ 5dcfe243: MLX's
-// steel_attention_nax.h (Copyright (c) 2024-25 Apple Inc., MIT) with a separate
-// value head dim, key-range passes and the head-dim split. The bool-mask arm is
-// dropped and a sliding WINDOW bound added (block skip + in-tile mask).
+// Copyright © 2024-2026 Apple Inc.
+// From MLX mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h (MIT, see LICENSE-MIT and NOTICE), ported via oMLX (jundot/omlx) omlx/utils/nax_attention.py @ 5dcfe243. Changes: separate value head dim, key-range passes, head-dim split, dropped bool-mask arm, added sliding WINDOW bound and hd-256 int8 QK kernel.
 namespace omlx_nax {
 
 // Scalar parameters of one attention call (MLX's AttnParams without the

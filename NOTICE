@@ -77,13 +77,22 @@ Inc., MIT); the sliding-window bound and the hd-256 int8 QK kernel are mlx-serve
 --------------------------------------------------------------------------------
 MLX
 https://github.com/ml-explore/mlx
-Copyright (c) 2023-2025 Apple Inc.
+Copyright (c) 2023-2026 Apple Inc.
 Licensed under the MIT License (see LICENSE-MIT).
 
-MLX compiles and launches every kernel here as a custom Metal kernel.
-src/gather/gather_qmm_nax_header.metal adapts the NAX matmul fragment and MMA
-helpers from MLX's `steel/gemm/nax.h` (Copyright (c) 2025 Apple Inc., MIT
-License).
+MLX compiles and launches v1 custom Metal kernels here. The following files
+under `src/` incorporate or adapt MLX Metal kernel code:
+  * src/mlx_gemm/mlx_gemm_loop.metal, src/mlx_gemm/mlx_gemm_nt.metal
+    (from steel/gemm/gemm_nax.h and steel/gemm/kernels/steel_gemm_fused_nax.h).
+  * src/attention/nax_attention.metal, src/attention/nax_tiles.metal
+    (from steel/attn/kernels/steel_attention_nax.h, steel/{attn,gemm}/nax.h,
+    and steel/utils/integral_constant.h, via oMLX).
+  * src/gather/gather_qmm_nax_header.metal,
+    src/gather/gather_qmm_nax_staged_header.metal
+    (from steel/gemm/nax.h and fp_quantized_nax.h, via oMLX/mlx-serve).
+  * src/qmm/lane_qmm_prefill.metal, src/qmm/lane_qmm_int8_head.metal,
+    src/qmm/lane_qmm_int8.metal, src/qmm/lane_qmm_int8_quant.metal
+    (from quantized_nax.h, via mlx-serve).
 
 --------------------------------------------------------------------------------
 MTPLX
