@@ -261,20 +261,26 @@ noinline fn emitOneGraph(
         const kbody_min = try std.mem.replaceOwned(u8, allocator, kbody_raw, "QS_METAL_ATTRS", "QS_METAL_MIN_ATTRS");
         defer allocator.free(kbody_min);
         const kbody_pass = try std.mem.replaceOwned(u8, allocator, kbody_min, "QS_METAL_PASS_ATTRS", "QS_METAL_MIN_PASS_ATTRS");
-        if (comptime root == .gemv and std.mem.eql(u8, root.gemv.contract.cpp_symbol, "NaxInt8GenericGemvCore")) {
+        const needs_gemv_smem = comptime (root == .gemv and
+            (std.mem.eql(u8, root.gemv.contract.cpp_symbol, "NaxInt8GenericGemvCore") or
+                (std.mem.eql(u8, root.gemv.contract.cpp_symbol, "NaxInt8GemvCore") and
+                    root.gemv.slots.act != null and
+                    std.mem.eql(u8, root.gemv.slots.act.?.contract.cpp_symbol, "Bf16SmemXActLoader"))));
+        if (needs_gemv_smem) {
             defer allocator.free(kbody_pass);
             const rid_local = root.id();
+            const core_sym = root.gemv.contract.cpp_symbol;
             const needle = try std.fmt.allocPrint(
                 allocator,
-                "    ::qs_cores::NaxInt8GenericGemvCore::template run<::qs_gen__{s}__metal::Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);\n",
-                .{rid_local},
+                "    ::qs_cores::{s}::template run<::qs_gen__{s}__metal::Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);\n",
+                .{ core_sym, rid_local },
             );
             defer allocator.free(needle);
             const repl = try std.fmt.allocPrint(
                 allocator,
-                "    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::NaxInt8GenericGemvCore::template smem_bytes<::qs_gen__{s}__metal::Binding>()) __attribute__((aligned(16)));\n" ++
-                    "    ::qs_cores::NaxInt8GenericGemvCore::template run<::qs_gen__{s}__metal::Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);\n",
-                .{ rid_local, rid_local },
+                "    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::{s}::template smem_bytes<::qs_gen__{s}__metal::Binding>()) __attribute__((aligned(16)));\n" ++
+                    "    ::qs_cores::{s}::template run<::qs_gen__{s}__metal::Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);\n",
+                .{ core_sym, rid_local, core_sym, rid_local },
             );
             defer allocator.free(repl);
             if (std.mem.indexOf(u8, kbody_pass, needle) == null) return error.GenericGemvSmemInjectFailed;

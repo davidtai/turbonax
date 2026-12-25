@@ -2,8 +2,9 @@
 //! Composable Fast 8-bit HINT8 Decode GEMV kernel-group DAG graphs (`turbonax-nax-int8`).
 //!
 //! Covers all 12 served `hint8_gemv` BF16 decode/verify rows (`BM in {1..12}`, `B_BLK=256`):
-//! - `nax_int8_gemv_i8_b256f_m1_bf16`: `BM=1, PAIR=true`  (matches `tnx_hint8_gemv_blk_fast3`)
-//! - `nax_int8_gemv_i8_b256f_m{2..12}_bf16`: `BM in {2..12}, PAIR=false` (matches `tnx_hint8_gemv_blk_nsg4`)
+//! - `nax_int8_gemv_i8_b256f_m1_bf16`: `BM=1, PAIR=true` (`Bf16DenseActLoader`, matches `tnx_hint8_gemv_blk_fast3`)
+//! - `nax_int8_gemv_i8_b256f_m{2..8}_bf16`: `BM in {2..8}, PAIR=false` (`Bf16SmemXActLoader`, matches `tnx_hint8_gemv_blk_fast5`)
+//! - `nax_int8_gemv_i8_b256f_m{9..12}_bf16`: `BM in {9..12}, PAIR=false` (`Bf16DenseActLoader`, matches `tnx_hint8_gemv_blk_nsg4`)
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
@@ -1854,6 +1855,37 @@ pub const node_bf16_act_loader: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const node_bf16_smemx_act_loader: tree.KernelNode = tree.KernelNode.init(
+    "nax_int8_bf16_smemx_act_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILES_GEMV,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{
+                .name = "x_in",
+                .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } },
+                .required = true,
+            },
+        },
+        .needs_context = COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 256,
+        .cpp_symbol = "Bf16SmemXActLoader",
+        .cpp_header = "nax_int8/nax_int8_gemv_core.qkh.hpp",
+    },
+    refActLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 pub const node_int8_weight_loader: tree.KernelNode = tree.KernelNode.init(
     "nax_int8_tile_weight_loader",
     .{
@@ -2038,6 +2070,7 @@ fn makeGemvGraph(
     comptime id: []const u8,
     comptime bm: u32,
     comptime bn: u32,
+    comptime act_node: *const tree.KernelNode,
     comptime store_node: *const tree.KernelNode,
 ) tree.Graph {
     return .{
@@ -2070,7 +2103,7 @@ fn makeGemvGraph(
                 METAL_ONLY_BACKEND,
                 .{
                     .act_prepass = null,
-                    .act = &node_bf16_act_loader,
+                    .act = act_node,
                     .weight = &node_int8_weight_loader,
                     .k_fold = &node_w8a16_b256f_fold,
                     .store = store_node,
@@ -5143,19 +5176,23 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
 pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len]GraphEntry = blk: {
     var entries: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len]GraphEntry = undefined;
     var idx: usize = 0;
-    // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
+    // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..8` fast5 Bf16SmemXActLoader, `BM=9..12` nsg4 RPT=1)
     for (0..MAX_COMPILED_BM) |i| {
         const bm: u32 = @intCast(i + 1);
         const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_m{d}_bf16", .{bm});
+        const act_node: *const tree.KernelNode = if (bm >= 2 and bm <= 8)
+            &node_bf16_smemx_act_loader
+        else
+            &node_bf16_act_loader;
         entries[idx] = .{
-            .graph = makeGemvGraph(name, bm, 8, &node_nax_store_bf16),
+            .graph = makeGemvGraph(name, bm, 8, act_node, &node_nax_store_bf16),
             .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .rpt = 1, .pair = (bm == 1), .out_f32 = false },
         };
         idx += 1;
     }
     // 1: large-N `fast1` BF16 (`RPT=2, BN=16, PAIR=false`, served row L219 only)
     entries[idx] = .{
-        .graph = makeGemvGraph("nax_int8_gemv_i8_b256f_fast1_m1_bf16", 1, 16, &node_nax_store_bf16),
+        .graph = makeGemvGraph("nax_int8_gemv_i8_b256f_fast1_m1_bf16", 1, 16, &node_bf16_act_loader, &node_nax_store_bf16),
         .gemv_tile = .{ .bm = 1, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = false },
     };
     idx += 1;
@@ -5164,7 +5201,7 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.
         const bm: u32 = @intCast(i + 1);
         const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_fast1_m{d}_f32", .{bm});
         entries[idx] = .{
-            .graph = makeGemvGraph(name, bm, 16, &node_nax_store_f32),
+            .graph = makeGemvGraph(name, bm, 16, &node_bf16_act_loader, &node_nax_store_f32),
             .gemv_tile = .{ .bm = bm, .bn = 16, .fg = 256, .nsg = 4, .rpt = 2, .pair = false, .out_f32 = true },
         };
         idx += 1;
@@ -5174,7 +5211,7 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.
         const bm: u32 = @intCast(i + 1);
         const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_m{d}_f32", .{bm});
         entries[idx] = .{
-            .graph = makeGemvGraph(name, bm, 8, &node_nax_store_f32),
+            .graph = makeGemvGraph(name, bm, 8, &node_bf16_act_loader, &node_nax_store_f32),
             .gemv_tile = .{ .bm = bm, .bn = 8, .fg = 256, .nsg = 4, .rpt = 1, .pair = false, .out_f32 = true },
         };
         idx += 1;

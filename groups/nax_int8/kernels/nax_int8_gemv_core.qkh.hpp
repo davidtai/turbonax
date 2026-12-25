@@ -11,11 +11,15 @@
 //     (`GEMV_NSG=4, GEMV_RPT=2, GEMV_PAIR=0, GEMV_SMEM_X=0`, `BN=16`, scalar SSA accumulators = 0 allocas).
 //   - `Tile::RPT == 1, Tile::PAIR == true`  (`BM=1`): matches `tnx_hint8_gemv_blk_fast3` (`GEMV_PAIR=1`,
 //     2-block lookahead `w4_c0/w4_c1` prefetching `w4_n0/w4_n1`, `BN=8`).
-//   - `Tile::RPT == 1, Tile::PAIR == false` (`BM in {2..12}`): matches `tnx_hint8_gemv_blk_nsg4`
-//     (`GEMV_NSG=4, GEMV_RPT=1, GEMV_PAIR=0, GEMV_SMEM_X=0`, `BN=8`).
+//   - `Tile::RPT == 1, Tile::PAIR == false, ActLoader::uses_tgp_staging == true` (`BM in {2..8}`):
+//     matches `tnx_hint8_gemv_blk_fast5` (`GEMV_SMEM_X=1`, paired 2-block lookahead `w4_c0/w4_c1`
+//     prefetching `w4_n0/w4_n1` + cooperative ping-pong `x_smem[2 * BM * 256]` (`<= 8 KiB`),
+//     scalar SSA accumulators `a0..a7` -> strictly 0 AIR stack allocas).
+//   - `Tile::RPT == 1, Tile::PAIR == false, ActLoader::uses_tgp_staging == false` (`BM in {9..12}` BF16,
+//     `BM in {7..12}` F32): matches `tnx_hint8_gemv_blk_nsg4` (`GEMV_NSG=4, GEMV_RPT=1, GEMV_PAIR=0`).
 //
 // Swappable KGDAG slots (zero direct buffer accesses in core):
-//   - `Binding::act_t`    (`Bf16DenseActLoader`): loads 16 bf16 activations -> 4x float4
+//   - `Binding::act_t`    (`Bf16DenseActLoader` or `Bf16SmemXActLoader`): loads 16 bf16 activations -> 4x float4
 //   - `Binding::weight_t` (`Int8TileWeightLoader`): loads 16 int8 weights (uint4) + per-block scale
 //   - `Binding::k_fold_t` (`W8a16B256fScaleFold`): folds block dot product with block scale (`fma`)
 //   - `Binding::store_t`  (`NaxStoreBf16` or `NaxStoreF32`): stores `bfloat(acc[m])` or `acc[m]` to `y_out[m, n]`
@@ -83,6 +87,65 @@ struct Bf16DenseActLoader {
         thread float4& x3_f
     ) {
         const device uint4* xu = reinterpret_cast<const device uint4*>(x_base + (size_t)m * (size_t)K);
+        const uint4 u0 = xu[0];
+        const uint4 u1 = xu[1];
+        x0_f = float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
+        x1_f = float4(as_type<metal::vec<bfloat, 4>>(u0.zw));
+        x2_f = float4(as_type<metal::vec<bfloat, 4>>(u1.xy));
+        x3_f = float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
+    }
+#endif
+};
+
+/// Cooperative ping-pong threadgroup activation loader (`Wave 31B` `GEMV_SMEM_X = 1`, `BM in 2..8`).
+/// Stages one `FG = 256` BF16 block across `BM` rows per ping-pong slot (`2 * BM * 512 B <= 8 KiB`)
+/// via coalesced 16-byte `uint4` loads (`1x` device read per TG instead of `8x` across output rows)
+/// and reads back conflict-free 32-byte slices per lane (`lk = 0..15`).
+struct Bf16SmemXActLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_in[ctx.col_idx];
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <qs_u32 BM, qs_u32 FG, qs_u32 NSG, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void stage_x_block(
+        QS_CONST_REF(Bindings) b,
+        threadgroup bfloat* x_smem,
+        int slot,
+        int blk_idx,
+        int K,
+        qs_u32 sgi,
+        qs_u32 lane
+    ) {
+        const device bfloat* x_rot = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
+        const size_t blk_off = (size_t)blk_idx * (size_t)FG;
+        threadgroup bfloat* dst_base = x_smem + (size_t)slot * (size_t)(BM * FG);
+        for (int m_l = (int)sgi; m_l < (int)BM; m_l += (int)NSG) {
+            const device bfloat* src = x_rot + (size_t)m_l * (size_t)K + blk_off;
+            threadgroup bfloat* dst = dst_base + (size_t)m_l * (size_t)FG;
+            *reinterpret_cast<threadgroup uint4*>(dst + (int)lane * 8) =
+                *reinterpret_cast<const device uint4*>(src + (int)lane * 8);
+        }
+    }
+
+    template <qs_u32 BM, qs_u32 FG>
+    static QS_DEVICE QS_FORCEINLINE void load_x_block16_smem(
+        const threadgroup bfloat* x_smem,
+        int slot,
+        int m,
+        int lk,
+        thread float4& x0_f,
+        thread float4& x1_f,
+        thread float4& x2_f,
+        thread float4& x3_f
+    ) {
+        const threadgroup bfloat* ptr =
+            x_smem + (size_t)slot * (size_t)(BM * FG) + (size_t)m * (size_t)FG + (size_t)lk * 16u;
+        const threadgroup uint4* xu = reinterpret_cast<const threadgroup uint4*>(ptr);
         const uint4 u0 = xu[0];
         const uint4 u1 = xu[1];
         x0_f = float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
@@ -203,13 +266,36 @@ struct qs_i8_gemv_unwrap_store<::QsChain<Pro, Mid, Epi>> {
 struct NaxInt8GemvCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
-        return 0u;
+        return Binding::act_t::uses_tgp_staging
+            ? (2u * Binding::Tile::BM * Binding::Tile::FG * 2u)
+            : 0u;
     }
 
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+        run_impl<Binding>(b, p, static_cast<QS_SHARED_PTR(qs_u8)>(nullptr) QS_METAL_MIN_PASS_ATTRS);
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem
+        QS_METAL_MIN_ATTRS
+    ) {
+        run_impl<Binding>(b, p, smem QS_METAL_MIN_PASS_ATTRS);
+    }
+
+private:
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run_impl(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem
         QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -249,6 +335,9 @@ struct NaxInt8GemvCore {
         const int n_tg = (int)QS_BLOCK_IDX_X() * (int)BN;
         const int nb = K / (int)FG;
 
+        if constexpr (!ActLoader::uses_tgp_staging) {
+            (void)smem;
+        }
         if constexpr (RPT == 2u) {
             // Exact `tnx_hint8_gemv_blk_fast1` (`GEMV_NSG=4, GEMV_RPT=2, GEMV_PAIR=0, GEMV_SMEM_X=0`).
             // Scalar SSA accumulators for BM in 1..6 (strictly 0 private stack allocas in Metal 4.0 AIR).
@@ -404,11 +493,22 @@ struct NaxInt8GemvCore {
         float a11 = 0.0f;
 
         auto accum_one = [&](int m_idx, int k_off, float4 w0, float4 w1, float4 w2, float4 w3, float ws, thread float& acc_m) __attribute__((always_inline)) {
-            float4 x0_f, x1_f, x2_f, x3_f;
-            ActLoader::load_x_block16(b, m_idx, k_off, K, x0_f, x1_f, x2_f, x3_f);
-            const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
-                            metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
-            acc_m = KFold::fold_gemv(acc_m, d, ws);
+            if constexpr (!ActLoader::uses_tgp_staging) {
+                float4 x0_f, x1_f, x2_f, x3_f;
+                ActLoader::load_x_block16(b, m_idx, k_off, K, x0_f, x1_f, x2_f, x3_f);
+                const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                acc_m = KFold::fold_gemv(acc_m, d, ws);
+            } else {
+                (void)m_idx;
+                (void)k_off;
+                (void)w0;
+                (void)w1;
+                (void)w2;
+                (void)w3;
+                (void)ws;
+                (void)acc_m;
+            }
         };
 
         auto accum_all = [&](int k_off, float4 w0, float4 w1, float4 w2, float4 w3, float ws) __attribute__((always_inline)) {
@@ -467,6 +567,89 @@ struct NaxInt8GemvCore {
                         const float4 w2 = float4(as_type<char4>(w4_c1.z));
                         const float4 w3 = float4(as_type<char4>(w4_c1.w));
                         accum_all(k1, w0, w1, w2, w3, ws_c1);
+                    }
+                    w4_c0 = w4_n0;
+                    w4_c1 = w4_n1;
+                    ws_c0 = ws_n0;
+                    ws_c1 = ws_n1;
+                }
+            }
+        } else if constexpr (ActLoader::uses_tgp_staging) {
+            // Exact `tnx_hint8_gemv_blk_fast5` (`GEMV_SMEM_X=1`, `BM in 2..8`, `RPT=1`):
+            // Paired 2-block lookahead prefetch `(b+2, b+3)` + cooperative ping-pong `x_smem`
+            // (`<= 8,192 B`) with scalar SSA accumulators `a0..a7` (strictly 0 AIR stack allocas)
+            // and 0-ULP bit-exact `dot() + fma() + simd_shuffle_xor` order.
+            QS_STATIC_ASSERT(BM >= 2u && BM <= 8u, "NaxInt8GemvCore SMEM_X path requires BM in 2..8");
+            QS_STATIC_ASSERT(RPT == 1u && !PAIR, "NaxInt8GemvCore SMEM_X path requires RPT == 1 and !PAIR");
+            QS_STATIC_ASSERT(smem_bytes<Binding>() <= 16384u,
+                             "NaxInt8GemvCore SMEM_X threadgroup memory exceeds 16384 bytes");
+
+            threadgroup bfloat* x_smem = reinterpret_cast<threadgroup bfloat*>(smem);
+
+            auto accum_smem_one = [&](int slot, int m_idx, float4 w0, float4 w1, float4 w2, float4 w3, float ws, thread float& acc_m) __attribute__((always_inline)) {
+                float4 x0_f, x1_f, x2_f, x3_f;
+                ActLoader::template load_x_block16_smem<BM, FG>(x_smem, slot, m_idx, lk, x0_f, x1_f, x2_f, x3_f);
+                const float d = metal::dot(x0_f, w0) + metal::dot(x1_f, w1) +
+                                metal::dot(x2_f, w2) + metal::dot(x3_f, w3);
+                acc_m = KFold::fold_gemv(acc_m, d, ws);
+            };
+
+            auto accum_smem_all = [&](int slot, uint4 w4, float ws) __attribute__((always_inline)) {
+                const float4 w0 = float4(as_type<char4>(w4.x));
+                const float4 w1 = float4(as_type<char4>(w4.y));
+                const float4 w2 = float4(as_type<char4>(w4.z));
+                const float4 w3 = float4(as_type<char4>(w4.w));
+                accum_smem_one(slot, 0, w0, w1, w2, w3, ws, a0);
+                if constexpr (BM >= 2u) accum_smem_one(slot, 1, w0, w1, w2, w3, ws, a1);
+                if constexpr (BM >= 3u) accum_smem_one(slot, 2, w0, w1, w2, w3, ws, a2);
+                if constexpr (BM >= 4u) accum_smem_one(slot, 3, w0, w1, w2, w3, ws, a3);
+                if constexpr (BM >= 5u) accum_smem_one(slot, 4, w0, w1, w2, w3, ws, a4);
+                if constexpr (BM >= 6u) accum_smem_one(slot, 5, w0, w1, w2, w3, ws, a5);
+                if constexpr (BM >= 7u) accum_smem_one(slot, 6, w0, w1, w2, w3, ws, a6);
+                if constexpr (BM >= 8u) accum_smem_one(slot, 7, w0, w1, w2, w3, ws, a7);
+            };
+
+            if (nb > 0) {
+                uint4 w4_c0 = WeightLoader::load_gemv_16(b, n_safe, lk * 16, K);
+                float ws_c0 = WeightLoader::load_gemv_scale(b, n_safe, 0, N);
+                uint4 w4_c1 = uint4(0u);
+                float ws_c1 = 0.0f;
+                if (1 < nb) {
+                    w4_c1 = WeightLoader::load_gemv_16(b, n_safe, (int)FG + lk * 16, K);
+                    ws_c1 = WeightLoader::load_gemv_scale(b, n_safe, 1, N);
+                }
+
+                ActLoader::template stage_x_block<BM, FG, NSG>(b, x_smem, 0, 0, K, sgi, lane);
+                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+                for (int blk = 0; blk < nb; blk += 2) {
+                    uint4 w4_n0 = uint4(0u);
+                    uint4 w4_n1 = uint4(0u);
+                    float ws_n0 = 0.0f;
+                    float ws_n1 = 0.0f;
+                    if (blk + 2 < nb) {
+                        const int k_n0 = (blk + 2) * (int)FG + lk * 16;
+                        w4_n0 = WeightLoader::load_gemv_16(b, n_safe, k_n0, K);
+                        ws_n0 = WeightLoader::load_gemv_scale(b, n_safe, blk + 2, N);
+                    }
+                    if (blk + 3 < nb) {
+                        const int k_n1 = (blk + 3) * (int)FG + lk * 16;
+                        w4_n1 = WeightLoader::load_gemv_16(b, n_safe, k_n1, K);
+                        ws_n1 = WeightLoader::load_gemv_scale(b, n_safe, blk + 3, N);
+                    }
+                    if (blk + 1 < nb) {
+                        ActLoader::template stage_x_block<BM, FG, NSG>(b, x_smem, 1, blk + 1, K, sgi, lane);
+                    }
+                    accum_smem_all(0, w4_c0, ws_c0);
+                    if (blk + 1 < nb) {
+                        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                        if (blk + 2 < nb) {
+                            ActLoader::template stage_x_block<BM, FG, NSG>(b, x_smem, 0, blk + 2, K, sgi, lane);
+                        }
+                        accum_smem_all(1, w4_c1, ws_c1);
+                        if (blk + 2 < nb) {
+                            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+                        }
                     }
                     w4_c0 = w4_n0;
                     w4_c1 = w4_n1;
@@ -563,6 +746,7 @@ struct NaxInt8GemvCore {
 #else
         (void)b;
         (void)p;
+        (void)smem;
 #endif
     }
 };

@@ -21,6 +21,9 @@ pub const GEMV_NSG: u32 = 4;
 pub const GEMV_BN: u32 = 8;
 pub const GEMV_FAST1_BN: u32 = 16;
 pub const GEMV_FG: u32 = graphs.ALIGN_GEMV_K;
+pub const SMEMX_MIN_BM: u32 = 2;
+pub const SMEMX_MAX_BM: u32 = 8;
+pub const MAX_STATIC_TG_SRAM_BYTES: u32 = 16384;
 
 pub const GemvServedShape = graphs.GemvServedShape;
 pub const LM_HEAD_SHAPES = graphs.LM_HEAD_SHAPES;
@@ -239,21 +242,23 @@ pub const GEMV_CONTRACT: op_contract.OpContract(GemvArg, Route, void, GemvDims) 
 const SelectedGemv = struct {
     bundle: qs.KernelBundle,
     bn: u32,
+    smem_bytes: u32,
 };
 
 fn selectGemv(bm: u32, n: u32, y_dtype: op_contract.DType) SelectedGemv {
     std.debug.assert(bm >= MIN_GEMV_M and bm <= MAX_COMPILED_BM);
     if (y_dtype == .float32) {
         if (bm <= FAST1_MAX_BM) {
-            return .{ .bundle = GEMV_FAST1_F32_BUNDLES[bm - 1], .bn = GEMV_FAST1_BN };
+            return .{ .bundle = GEMV_FAST1_F32_BUNDLES[bm - 1], .bn = GEMV_FAST1_BN, .smem_bytes = 0 };
         }
-        return .{ .bundle = GEMV_NSG4_F32_BUNDLES[bm - FAST1_MAX_BM - 1], .bn = GEMV_BN };
+        return .{ .bundle = GEMV_NSG4_F32_BUNDLES[bm - FAST1_MAX_BM - 1], .bn = GEMV_BN, .smem_bytes = 0 };
     }
     if (n >= LARGE_N_FAST1_THRESHOLD) {
         std.debug.assert(bm == 1);
-        return .{ .bundle = GEMV_FAST1_M1_BF16_BUNDLE, .bn = GEMV_FAST1_BN };
+        return .{ .bundle = GEMV_FAST1_M1_BF16_BUNDLE, .bn = GEMV_FAST1_BN, .smem_bytes = 0 };
     }
-    return .{ .bundle = GEMV_NSG4_BF16_BUNDLES[bm - 1], .bn = GEMV_BN };
+    const smem_b: u32 = if (bm >= SMEMX_MIN_BM and bm <= SMEMX_MAX_BM) 2 * bm * GEMV_FG * 2 else 0;
+    return .{ .bundle = GEMV_NSG4_BF16_BUNDLES[bm - 1], .bn = GEMV_BN, .smem_bytes = smem_b };
 }
 
 fn graphNameFromBundle(bundle: qs.KernelBundle) []const u8 {
@@ -281,10 +286,11 @@ pub fn encodeGemv(
     const metrics: PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = 0,
+        .static_tg_memory_bytes = sel.smem_bytes,
     };
     if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
     if (metrics.max_total_threads_per_threadgroup < SIMD_WIDTH * GEMV_NSG) return error.OccupancyFloorFailed;
+    if (metrics.static_tg_memory_bytes > MAX_STATIC_TG_SRAM_BYTES) return error.ThreadgroupSramExceeded;
 
     const root = graphs.graph_nax_int8_gemv_i8_b256f_m1_bf16.single;
     const p: graphs.GemvParams = .{
@@ -419,16 +425,26 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain 
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {}));
     }
 
-    // Kernel selection sanity (fast1 BN=16 for large-N M<=6 bf16 & all M<=6 f32; nsg4 BN=8 for M>=7 or small-N bf16).
+    // Kernel selection sanity (fast1 BN=16 for large-N M<=6 bf16 & all M<=6 f32; smem_x 2..8 KiB for M=2..8 small-N bf16; nsg4 BN=8 otherwise).
     const lm0 = LM_HEAD_SHAPES[0];
     try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_m1_bf16", graphNameFromBundle(selectGemv(1, 2048, .bfloat16).bundle));
     try std.testing.expectEqual(@as(u32, GEMV_BN), selectGemv(1, 2048, .bfloat16).bn);
+    try std.testing.expectEqual(@as(u32, 0), selectGemv(1, 2048, .bfloat16).smem_bytes);
+    try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_m2_bf16", graphNameFromBundle(selectGemv(2, 2048, .bfloat16).bundle));
+    try std.testing.expectEqual(@as(u32, 2048), selectGemv(2, 2048, .bfloat16).smem_bytes);
+    try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_m8_bf16", graphNameFromBundle(selectGemv(8, 2048, .bfloat16).bundle));
+    try std.testing.expectEqual(@as(u32, 8192), selectGemv(8, 2048, .bfloat16).smem_bytes);
+    try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_m9_bf16", graphNameFromBundle(selectGemv(9, 2048, .bfloat16).bundle));
+    try std.testing.expectEqual(@as(u32, 0), selectGemv(9, 2048, .bfloat16).smem_bytes);
     try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_fast1_m1_bf16", graphNameFromBundle(selectGemv(1, lm0.n, .bfloat16).bundle));
     try std.testing.expectEqual(@as(u32, GEMV_FAST1_BN), selectGemv(1, lm0.n, .bfloat16).bn);
+    try std.testing.expectEqual(@as(u32, 0), selectGemv(1, lm0.n, .bfloat16).smem_bytes);
     try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_fast1_m6_f32", graphNameFromBundle(selectGemv(6, lm0.n, .float32).bundle));
     try std.testing.expectEqual(@as(u32, GEMV_FAST1_BN), selectGemv(6, lm0.n, .float32).bn);
+    try std.testing.expectEqual(@as(u32, 0), selectGemv(6, lm0.n, .float32).smem_bytes);
     try std.testing.expectEqualStrings("nax_int8_gemv_i8_b256f_m7_f32", graphNameFromBundle(selectGemv(7, lm0.n, .float32).bundle));
     try std.testing.expectEqual(@as(u32, GEMV_BN), selectGemv(7, lm0.n, .float32).bn);
+    try std.testing.expectEqual(@as(u32, 0), selectGemv(7, lm0.n, .float32).smem_bytes);
 
     // Boundary refusals derived from single-owner constants: M, N, K, and unserved LM-head shapes.
     for ([_]usize{ MIN_GEMV_M - 1, MAX_COMPILED_BM + 1 }) |bad_m| {

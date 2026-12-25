@@ -130,15 +130,12 @@ const AirLintError = error{
     FastMathMissingInFastShader,
 };
 
-/// Strict zero-spill ratchet: `BM=1..4` and all future shaders allow 0 stack allocas.
-/// `BM=5..12` explicitly allow 1 `[BM x float]` AIR alloca matching verbatim v1 (`#pragma clang
-/// loop unroll(full)` rolled in mid-end AIR and promoted by the AGX backend, avoiding mid-end LICM
-/// hoisting `BM - 1` 64-bit row pointers across the K loop).
+/// Strict zero-spill ratchet: `BM=1..8` BF16 (including `Bf16SmemXActLoader` on `BM=2..8`) and
+/// all future shaders allow 0 stack allocas.
+/// `BM=9..12` BF16 and `BM=7..12` F32 explicitly allow 1 `[BM x float]` AIR alloca matching verbatim
+/// v1 (`#pragma clang loop unroll(full)` rolled in mid-end AIR and promoted by the AGX backend,
+/// avoiding mid-end LICM hoisting `BM - 1` 64-bit row pointers across the K loop).
 const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
-    .{ "nax_int8_gemv_i8_b256f_m5_bf16", 1 },
-    .{ "nax_int8_gemv_i8_b256f_m6_bf16", 1 },
-    .{ "nax_int8_gemv_i8_b256f_m7_bf16", 1 },
-    .{ "nax_int8_gemv_i8_b256f_m8_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m9_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m10_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m11_bf16", 1 },
@@ -370,7 +367,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_int8_gemv_m1_dir.metal",
         .file_mut = "air_int8_gemv_m1_mut.metal",
     },
-    // Proof 2: HINT8 Decode GEMV BM=4 (`PAIR=false`, `tnx_hint8_gemv_blk_nsg4` counterpart).
+    // Proof 2: HINT8 Decode GEMV BM=4 (`Bf16SmemXActLoader`, `tnx_hint8_gemv_blk_fast5` counterpart).
     .{
         .name = "nax_int8_gemv_i8_b256f_m4_bf16",
         .filename = "nax_int8_gemv_i8_b256f_m4_bf16_metal.metal",
@@ -380,7 +377,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .direct_tail =
         \\struct QsDirectNaxInt8GemvM4Binding {
         \\    typedef ::qs_gen__nax_int8_gemv_i8_b256f_m4_bf16__metal::Binding::Tile Tile;
-        \\    typedef ::qs_hooks::Bf16DenseActLoader act_t;
+        \\    typedef ::qs_hooks::Bf16SmemXActLoader act_t;
         \\    typedef ::qs_hooks::Int8TileWeightLoader weight_t;
         \\    typedef ::qs_hooks::W8a16B256fScaleFold k_fold_t;
         \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
@@ -394,7 +391,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__nax_int8_gemv_i8_b256f_m4_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_w_s, qs__op_y_out };
-        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM4Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::NaxInt8GemvCore::template smem_bytes<QsDirectNaxInt8GemvM4Binding>()) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM4Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,
@@ -403,6 +401,41 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_int8_gemv_m4_gen.metal",
         .file_dir = "air_int8_gemv_m4_dir.metal",
         .file_mut = "air_int8_gemv_m4_mut.metal",
+    },
+    // Proof 2b: HINT8 Decode GEMV BM=8 (`Bf16SmemXActLoader`, 8 KiB ping-pong SMEM, 0 stack allocas).
+    .{
+        .name = "nax_int8_gemv_i8_b256f_m8_bf16",
+        .filename = "nax_int8_gemv_i8_b256f_m8_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_int8_gemv_i8_b256f_m8_bf16(",
+        .gen_fn = "qs_fus__nax_int8_gemv_i8_b256f_m8_bf16",
+        .dir_fn = "qs_direct__nax_int8_gemv_i8_b256f_m8_bf16",
+        .direct_tail =
+        \\struct QsDirectNaxInt8GemvM8Binding {
+        \\    typedef ::qs_gen__nax_int8_gemv_i8_b256f_m8_bf16__metal::Binding::Tile Tile;
+        \\    typedef ::qs_hooks::Bf16SmemXActLoader act_t;
+        \\    typedef ::qs_hooks::Int8TileWeightLoader weight_t;
+        \\    typedef ::qs_hooks::W8a16B256fScaleFold k_fold_t;
+        \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_int8_gemv_i8_b256f_m8_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 0),
+        \\    QS_BUF_IN(qs_i8, qs__op_w_q, 1),
+        \\    QS_BUF_IN(float, qs__op_w_s, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 3),
+        \\    QS_PARAM(::qs_gen__nax_int8_gemv_i8_b256f_m8_bf16__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_int8_gemv_i8_b256f_m8_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_w_s, qs__op_y_out };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::NaxInt8GemvCore::template smem_bytes<QsDirectNaxInt8GemvM8Binding>()) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM8Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(val);",
+        .mut_replacement = "bfloat(val + 1.0f);",
+        .file_gen = "air_int8_gemv_m8_gen.metal",
+        .file_dir = "air_int8_gemv_m8_dir.metal",
+        .file_mut = "air_int8_gemv_m8_mut.metal",
     },
     // Proof 3: HINT8 Decode GEMV BM=12 (`PAIR=false`, max verify BM `tnx_hint8_gemv_blk_nsg4` counterpart).
     .{
@@ -3797,24 +3830,24 @@ test "turbonax-air-check: red-first mutant catches unallowlisted stack alloca" {
     try std.testing.expectEqual(@as(usize, 1), diag.metrics.user_alloca_count);
     try std.testing.expectEqual(@as(usize, 0), diag.metrics.user_alloca_budget);
 
-    // Pass case for allowlisted shader (`nax_int8_gemv_i8_b256f_m5_bf16`, budget=1): exactly 1 alloca passes.
+    // Pass case for allowlisted shader (`nax_int8_gemv_i8_b256f_m9_bf16`, budget=1): exactly 1 alloca passes.
     const clean_allowlisted_ir =
-        \\define void @qs_fus__nax_int8_gemv_i8_b256f_m5_bf16(ptr addrspace(1) %x) #0 {
-        \\  %1 = alloca [8 x float], align 4
+        \\define void @qs_fus__nax_int8_gemv_i8_b256f_m9_bf16(ptr addrspace(1) %x) #0 {
+        \\  %1 = alloca [9 x float], align 4
         \\  %2 = fadd contract float 1.0, 2.0
         \\  ret void
         \\}
         \\
     ;
-    const allow_m = try lintShaderAir("nax_int8_gemv_i8_b256f_m5_bf16", "qs_fus__nax_int8_gemv_i8_b256f_m5_bf16", .mlx_safe, clean_allowlisted_ir, null);
+    const allow_m = try lintShaderAir("nax_int8_gemv_i8_b256f_m9_bf16", "qs_fus__nax_int8_gemv_i8_b256f_m9_bf16", .mlx_safe, clean_allowlisted_ir, null);
     try std.testing.expectEqual(@as(usize, 1), allow_m.user_alloca_count);
     try std.testing.expectEqual(@as(usize, 1), allow_m.user_alloca_budget);
 
-    // Mutant 2: allowlisted shader (`nax_int8_gemv_i8_b256f_m5_bf16`, budget=1) exceeding its exact budget by +1 fails.
+    // Mutant 2: allowlisted shader (`nax_int8_gemv_i8_b256f_m9_bf16`, budget=1) exceeding its exact budget by +1 fails.
     const mutant_over_budget_ir =
-        \\define void @qs_fus__nax_int8_gemv_i8_b256f_m5_bf16(ptr addrspace(1) %x) #0 {
-        \\  %1 = alloca [8 x float], align 4
-        \\  %2 = alloca [8 x float], align 4
+        \\define void @qs_fus__nax_int8_gemv_i8_b256f_m9_bf16(ptr addrspace(1) %x) #0 {
+        \\  %1 = alloca [9 x float], align 4
+        \\  %2 = alloca [9 x float], align 4
         \\  %3 = fadd float 1.0, 2.0
         \\  ret void
         \\}
@@ -3822,7 +3855,7 @@ test "turbonax-air-check: red-first mutant catches unallowlisted stack alloca" {
     ;
     try std.testing.expectError(
         error.StackAllocaBudgetExceeded,
-        lintShaderAir("nax_int8_gemv_i8_b256f_m5_bf16", "qs_fus__nax_int8_gemv_i8_b256f_m5_bf16", .mlx_safe, mutant_over_budget_ir, null),
+        lintShaderAir("nax_int8_gemv_i8_b256f_m9_bf16", "qs_fus__nax_int8_gemv_i8_b256f_m9_bf16", .mlx_safe, mutant_over_budget_ir, null),
     );
 
     // Type-pinned allowlist: prefill router L132 allows `[32 x float]` and refuses `[64 x float]`.
