@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Fail-closed runtime dispatch for BF16 Split-KV Lane Decode/Verify Attention
+//! (`partial`, `tail`, `merge`, `D=256`, `CK=512`, `TK=64`, chain and verify-tree).
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const gen = @import("turbonax_fusion_generated");
+const graphs = @import("graphs.zig");
+const common = @import("common.zig");
+
+const op_contract = qs.op_contract;
+const Route = common.Route;
+
+pub const D: u32 = 256;
+pub const CK: u32 = 512;
+pub const TK: u32 = 64;
+pub const TILES_PER_GROUP: u32 = 16;
+pub const TAIL_SG: u32 = 4;
+
+pub const LanePlan = struct {
+    hkv: u32,
+    gqa: u32,
+    w: u32,
+    p: u32,
+    pt: u32,
+    ca: u32,
+    ncb: u32,
+    sga: u32,
+    rp: u32,
+    sg: u32,
+    maxd: u32,
+
+    pub fn init(h: u32, hkv: u32, w: u32, total_keys: u32, max_depth: u32) op_contract.Error!LanePlan {
+        if (h == 0 or hkv == 0 or (h % hkv) != 0 or w == 0 or total_keys < w) return error.InvalidShape;
+        const gqa = h / hkv;
+        if (gqa > 16) return error.InvalidShape;
+        const p = total_keys - w;
+        const pt = (p / TK) * TK;
+        const ca = (pt + CK - 1) / CK;
+        const ncb = ((p + max_depth) / CK) - (pt / CK) + 1;
+        const sga = common.ceilDivPos(gqa * w, 16);
+        const rp = 16 * sga;
+        const sg = @min(sga, TILES_PER_GROUP);
+        return .{
+            .hkv = hkv,
+            .gqa = gqa,
+            .w = w,
+            .p = p,
+            .pt = pt,
+            .ca = ca,
+            .ncb = ncb,
+            .sga = sga,
+            .rp = rp,
+            .sg = sg,
+            .maxd = max_depth + 1,
+        };
+    }
+};
+
+const ANY_RANK = op_contract.Rank.range(1, 4);
+
+// ── 1. Partial ──
+
+pub const LanePartialMeta = struct {
+    plan: LanePlan,
+    scale: f32,
+    k_sh: i64,
+    k_ss: i64,
+    v_sh: i64,
+    v_ss: i64,
+};
+
+pub const LanePartialBuffers = struct {
+    q: qs.Tensor,
+    k: qs.Tensor,
+    v: qs.Tensor,
+    po: qs.Tensor,
+    pm: qs.Tensor,
+    pl: qs.Tensor,
+};
+
+pub const LanePartialArg = enum(u8) { q = 0, k = 1, v = 2, po = 3, pm = 4, pl = 5 };
+
+fn validateLanePartial(
+    _: *const op_contract.Facts(LanePartialArg),
+    meta: LanePartialMeta,
+) op_contract.Error!op_contract.Need(LanePartialArg, void) {
+    if (meta.plan.ca == 0 or meta.plan.pt == 0 or meta.plan.sg == 0) return error.InvalidShape;
+    const partial_rows = try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.ca), meta.plan.rp);
+    const q_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.gqa), meta.plan.w), D);
+    const kv_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.pt), D);
+    return .{
+        .dims = {},
+        .elems = .init(.{
+            .q = q_elems,
+            .k = kv_elems,
+            .v = kv_elems,
+            .po = try op_contract.checkedMulU64(partial_rows, D),
+            .pm = partial_rows,
+            .pl = partial_rows,
+        }),
+    };
+}
+
+const LANE_PARTIAL_CONTRACT: op_contract.OpContract(LanePartialArg, Route, LanePartialMeta, void) = .{
+    .args = .init(.{
+        .q = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .k = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .v = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .po = .{ .role = .buffer_wo, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .pm = .{ .role = .buffer_wo, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .pl = .{ .role = .buffer_wo, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{gen.attn_lane_partial_d256_bf16_metal_fn} }),
+    .dims = validateLanePartial,
+};
+
+pub fn encodeLanePartial(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    bufs: LanePartialBuffers,
+    meta: LanePartialMeta,
+) common.DispatchError!common.DispatchResult {
+    const facts: op_contract.Facts(LanePartialArg) = .init(.{
+        .q = bufs.q.facts(), .k = bufs.k.facts(), .v = bufs.v.facts(),
+        .po = bufs.po.facts(), .pm = bufs.pm.facts(), .pl = bufs.pl.facts(),
+    });
+    const v = try op_contract.validate(&LANE_PARTIAL_CONTRACT, .metal, &facts, meta);
+    const compiled = try common.compileAndValidatePipeline(
+        dev,
+        cache,
+        .{ .fn_name_z = gen.attn_lane_partial_d256_bf16_metal_fn, .msl_source = gen.attn_lane_partial_d256_bf16_metal_msl, .math_mode = gen.attn_lane_partial_d256_bf16_metal_math_mode },
+        true,
+        .{ .required_tg_threads = meta.plan.sg * 32, .required_simdgroups = meta.plan.sg },
+    );
+    const p: graphs.AttnLanePartialParams = .{
+        .scale = meta.scale,
+        .L = @intCast(meta.plan.pt),
+        .nch = @intCast(meta.plan.ca),
+        .nq = @intCast(meta.plan.w),
+        .sga = @intCast(meta.plan.sga),
+        .gqa = @intCast(meta.plan.gqa),
+        .sg = @intCast(meta.plan.sg),
+        .k_sh_lo = common.packI64Lo(meta.k_sh),
+        .k_sh_hi = common.packI64Hi(meta.k_sh),
+        .k_ss_lo = common.packI64Lo(meta.k_ss),
+        .k_ss_hi = common.packI64Hi(meta.k_ss),
+        .v_sh_lo = common.packI64Lo(meta.v_sh),
+        .v_sh_hi = common.packI64Hi(meta.v_sh),
+        .v_ss_lo = common.packI64Lo(meta.v_ss),
+        .v_ss_hi = common.packI64Hi(meta.v_ss),
+    };
+    const grid = [3]u32{ meta.plan.hkv, meta.plan.ca, common.ceilDivPos(meta.plan.sga, meta.plan.sg) };
+    const tg = [3]u32{ meta.plan.sg * 32, 1, 1 };
+    const root = graphs.graph_attn_lane_partial_d256_bf16.single;
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, compiled.pso);
+    try enc.setTensorReadOnly(bufs.q, comptime common.bufSlot(root, "q"));
+    try enc.setTensorReadOnly(bufs.k, comptime common.bufSlot(root, "k"));
+    try enc.setTensorReadOnly(bufs.v, comptime common.bufSlot(root, "v"));
+    try enc.setTensor(bufs.po, comptime common.bufSlot(root, "po"));
+    try enc.setTensor(bufs.pm, comptime common.bufSlot(root, "pm"));
+    try enc.setTensor(bufs.pl, comptime common.bufSlot(root, "pl"));
+    try enc.setValue(graphs.AttnLanePartialParams, &p, comptime common.paramsSlot(root));
+    try enc.launchThreadgroups(ticket, grid, tg);
+    return .{ .grid = grid, .tg = tg, .metrics = compiled.metrics };
+}
+
+// ── 2. Tail ──
+
+pub const LaneTailMeta = struct {
+    plan: LanePlan,
+    scale: f32,
+    k_sh: i64,
+    k_ss: i64,
+    v_sh: i64,
+    v_ss: i64,
+};
+
+pub const LaneTailBuffers = struct {
+    q: qs.Tensor,
+    k: qs.Tensor,
+    v: qs.Tensor,
+    paths: qs.Tensor,
+    depths: qs.Tensor,
+    poa: qs.Tensor,
+    pma: qs.Tensor,
+    pla: qs.Tensor,
+    po: qs.Tensor,
+    pm: qs.Tensor,
+    pl: qs.Tensor,
+};
+
+pub const LaneTailArg = enum(u8) { q = 0, k = 1, v = 2, paths = 3, depths = 4, poa = 5, pma = 6, pla = 7, po = 8, pm = 9, pl = 10 };
+
+fn validateLaneTail(
+    _: *const op_contract.Facts(LaneTailArg),
+    meta: LaneTailMeta,
+) op_contract.Error!op_contract.Need(LaneTailArg, void) {
+    if (meta.plan.ncb == 0 or meta.plan.maxd == 0) return error.InvalidShape;
+    const nb = try op_contract.checkedMulU64(try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.ncb), meta.plan.w), 16);
+    const has_prefix = meta.plan.ca > 0 and meta.plan.pt > (meta.plan.pt / CK) * CK;
+    const pa_rows = if (has_prefix) try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.ca), meta.plan.rp) else 1;
+    return .{
+        .dims = {},
+        .elems = .init(.{
+            .q = try op_contract.checkedMulU64(try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.gqa), meta.plan.w), D),
+            .k = try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.p + meta.plan.w), D),
+            .v = try op_contract.checkedMulU64(try op_contract.checkedMulU64(meta.plan.hkv, meta.plan.p + meta.plan.w), D),
+            .paths = try op_contract.checkedMulU64(meta.plan.w, meta.plan.maxd),
+            .depths = meta.plan.w,
+            .poa = if (has_prefix) try op_contract.checkedMulU64(pa_rows, D) else 1,
+            .pma = pa_rows,
+            .pla = pa_rows,
+            .po = try op_contract.checkedMulU64(nb, D),
+            .pm = nb,
+            .pl = nb,
+        }),
+    };
+}
+
+const LANE_TAIL_CONTRACT: op_contract.OpContract(LaneTailArg, Route, LaneTailMeta, void) = .{
+    .args = .init(.{
+        .q = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .k = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .v = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .paths = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .depths = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .poa = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .pma = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .pla = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .po = .{ .role = .buffer_wo, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .pm = .{ .role = .buffer_wo, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .pl = .{ .role = .buffer_wo, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{gen.attn_lane_tail_d256_bf16_metal_fn} }),
+    .dims = validateLaneTail,
+};
+
+pub fn encodeLaneTail(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    bufs: LaneTailBuffers,
+    meta: LaneTailMeta,
+) common.DispatchError!common.DispatchResult {
+    const facts: op_contract.Facts(LaneTailArg) = .init(.{
+        .q = bufs.q.facts(), .k = bufs.k.facts(), .v = bufs.v.facts(),
+        .paths = bufs.paths.facts(), .depths = bufs.depths.facts(),
+        .poa = bufs.poa.facts(), .pma = bufs.pma.facts(), .pla = bufs.pla.facts(),
+        .po = bufs.po.facts(), .pm = bufs.pm.facts(), .pl = bufs.pl.facts(),
+    });
+    const v = try op_contract.validate(&LANE_TAIL_CONTRACT, .metal, &facts, meta);
+    const compiled = try common.compileAndValidatePipeline(
+        dev,
+        cache,
+        .{ .fn_name_z = gen.attn_lane_tail_d256_bf16_metal_fn, .msl_source = gen.attn_lane_tail_d256_bf16_metal_msl, .math_mode = gen.attn_lane_tail_d256_bf16_metal_math_mode },
+        true,
+        .{ .required_tg_threads = TAIL_SG * 32, .required_simdgroups = TAIL_SG },
+    );
+    const p: graphs.AttnLaneTailParams = .{
+        .scale = meta.scale,
+        .P = @intCast(meta.plan.p),
+        .PT = @intCast(meta.plan.pt),
+        .W = @intCast(meta.plan.w),
+        .ncb = @intCast(meta.plan.ncb),
+        .ca = @intCast(@max(meta.plan.ca, 1)),
+        .rpa = @intCast(meta.plan.rp),
+        .gqa = @intCast(meta.plan.gqa),
+        .maxd = @intCast(meta.plan.maxd),
+        .tsg = @intCast(TAIL_SG),
+        .k_sh_lo = common.packI64Lo(meta.k_sh),
+        .k_sh_hi = common.packI64Hi(meta.k_sh),
+        .k_ss_lo = common.packI64Lo(meta.k_ss),
+        .k_ss_hi = common.packI64Hi(meta.k_ss),
+        .v_sh_lo = common.packI64Lo(meta.v_sh),
+        .v_sh_hi = common.packI64Hi(meta.v_sh),
+        .v_ss_lo = common.packI64Lo(meta.v_ss),
+        .v_ss_hi = common.packI64Hi(meta.v_ss),
+    };
+    const grid = [3]u32{ meta.plan.hkv, meta.plan.ncb, meta.plan.w };
+    const tg = [3]u32{ TAIL_SG * 32, 1, 1 };
+    const root = graphs.graph_attn_lane_tail_d256_bf16.single;
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, compiled.pso);
+    try enc.setTensorReadOnly(bufs.q, comptime common.bufSlot(root, "q"));
+    try enc.setTensorReadOnly(bufs.k, comptime common.bufSlot(root, "k"));
+    try enc.setTensorReadOnly(bufs.v, comptime common.bufSlot(root, "v"));
+    try enc.setTensorReadOnly(bufs.paths, comptime common.bufSlot(root, "paths"));
+    try enc.setTensorReadOnly(bufs.depths, comptime common.bufSlot(root, "depths"));
+    try enc.setTensorReadOnly(bufs.poa, comptime common.bufSlot(root, "poa"));
+    try enc.setTensorReadOnly(bufs.pma, comptime common.bufSlot(root, "pma"));
+    try enc.setTensorReadOnly(bufs.pla, comptime common.bufSlot(root, "pla"));
+    try enc.setTensor(bufs.po, comptime common.bufSlot(root, "po"));
+    try enc.setTensor(bufs.pm, comptime common.bufSlot(root, "pm"));
+    try enc.setTensor(bufs.pl, comptime common.bufSlot(root, "pl"));
+    try enc.setValue(graphs.AttnLaneTailParams, &p, comptime common.paramsSlot(root));
+    try enc.launchThreadgroups(ticket, grid, tg);
+    return .{ .grid = grid, .tg = tg, .metrics = compiled.metrics };
+}
+
+// ── 3. Merge ──
+
+pub const LaneMergeBuffers = struct {
+    poa: qs.Tensor,
+    pma: qs.Tensor,
+    pla: qs.Tensor,
+    pob: qs.Tensor,
+    pmb: qs.Tensor,
+    plb: qs.Tensor,
+    out: qs.Tensor,
+};
+
+pub const LaneMergeArg = enum(u8) { poa = 0, pma = 1, pla = 2, pob = 3, pmb = 4, plb = 5, out = 6 };
+
+fn validateLaneMerge(
+    _: *const op_contract.Facts(LaneMergeArg),
+    plan: LanePlan,
+) op_contract.Error!op_contract.Need(LaneMergeArg, void) {
+    const ct = plan.pt / CK;
+    const pa_rows = if (ct > 0) try op_contract.checkedMulU64(try op_contract.checkedMulU64(plan.hkv, @max(plan.ca, 1)), plan.rp) else 1;
+    const pb_rows = try op_contract.checkedMulU64(try op_contract.checkedMulU64(try op_contract.checkedMulU64(plan.hkv, plan.ncb), plan.w), 16);
+    const out_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(try op_contract.checkedMulU64(plan.hkv, plan.gqa), plan.w), D);
+    return .{
+        .dims = {},
+        .elems = .init(.{
+            .poa = if (ct > 0) try op_contract.checkedMulU64(pa_rows, D) else 1,
+            .pma = pa_rows,
+            .pla = pa_rows,
+            .pob = try op_contract.checkedMulU64(pb_rows, D),
+            .pmb = pb_rows,
+            .plb = pb_rows,
+            .out = out_elems,
+        }),
+    };
+}
+
+const LANE_MERGE_CONTRACT: op_contract.OpContract(LaneMergeArg, Route, LanePlan, void) = .{
+    .args = .init(.{
+        .poa = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .pma = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .pla = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .pob = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .pmb = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .plb = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+        .out = .{ .role = .buffer_wo, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{gen.attn_lane_merge_d256_bf16_metal_fn} }),
+    .dims = validateLaneMerge,
+};
+
+pub fn encodeLaneMerge(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    bufs: LaneMergeBuffers,
+    plan: LanePlan,
+) common.DispatchError!common.DispatchResult {
+    const facts: op_contract.Facts(LaneMergeArg) = .init(.{
+        .poa = bufs.poa.facts(), .pma = bufs.pma.facts(), .pla = bufs.pla.facts(),
+        .pob = bufs.pob.facts(), .pmb = bufs.pmb.facts(), .plb = bufs.plb.facts(),
+        .out = bufs.out.facts(),
+    });
+    const v = try op_contract.validate(&LANE_MERGE_CONTRACT, .metal, &facts, plan);
+    const compiled = try common.compileAndValidatePipeline(
+        dev,
+        cache,
+        .{ .fn_name_z = gen.attn_lane_merge_d256_bf16_metal_fn, .msl_source = gen.attn_lane_merge_d256_bf16_metal_msl, .math_mode = gen.attn_lane_merge_d256_bf16_metal_math_mode },
+        false,
+        .{ .required_tg_threads = 32, .required_simdgroups = 1 },
+    );
+    const p: graphs.AttnLaneMergeParams = .{
+        .hkv = @intCast(plan.hkv),
+        .gqa = @intCast(plan.gqa),
+        .w = @intCast(plan.w),
+        .pt = @intCast(plan.pt),
+        .ck = @intCast(CK),
+        .ncb = @intCast(plan.ncb),
+        .ca = @intCast(@max(plan.ca, 1)),
+        .rpa = @intCast(plan.rp),
+    };
+    const grid = [3]u32{ plan.hkv, plan.w * plan.gqa, 1 };
+    const tg = [3]u32{ 32, 1, 1 };
+    const root = graphs.graph_attn_lane_merge_d256_bf16.single;
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, compiled.pso);
+    try enc.setTensorReadOnly(bufs.poa, comptime common.bufSlot(root, "poa"));
+    try enc.setTensorReadOnly(bufs.pma, comptime common.bufSlot(root, "pma"));
+    try enc.setTensorReadOnly(bufs.pla, comptime common.bufSlot(root, "pla"));
+    try enc.setTensorReadOnly(bufs.pob, comptime common.bufSlot(root, "pob"));
+    try enc.setTensorReadOnly(bufs.pmb, comptime common.bufSlot(root, "pmb"));
+    try enc.setTensorReadOnly(bufs.plb, comptime common.bufSlot(root, "plb"));
+    try enc.setTensor(bufs.out, comptime common.bufSlot(root, "out"));
+    try enc.setValue(graphs.AttnLaneMergeParams, &p, comptime common.paramsSlot(root));
+    try enc.launchThreadgroups(ticket, grid, tg);
+    return .{ .grid = grid, .tg = tg, .metrics = compiled.metrics };
+}
+
+pub fn allServedBundles() []const qs.KernelBundle {
+    return &.{
+        .{ .fn_name_z = gen.attn_lane_partial_d256_bf16_metal_fn, .msl_source = gen.attn_lane_partial_d256_bf16_metal_msl, .math_mode = gen.attn_lane_partial_d256_bf16_metal_math_mode },
+        .{ .fn_name_z = gen.attn_lane_tail_d256_bf16_metal_fn, .msl_source = gen.attn_lane_tail_d256_bf16_metal_msl, .math_mode = gen.attn_lane_tail_d256_bf16_metal_math_mode },
+        .{ .fn_name_z = gen.attn_lane_merge_d256_bf16_metal_fn, .msl_source = gen.attn_lane_merge_d256_bf16_metal_msl, .math_mode = gen.attn_lane_merge_d256_bf16_metal_math_mode },
+    };
+}
+
+test "attn/lane_attn: LanePlan geometry and negative rejection" {
+    const plan = try LanePlan.init(24, 4, 16, 1100, 15);
+    try std.testing.expectEqual(@as(u32, 1084), plan.p);
+    try std.testing.expectEqual(@as(u32, 1024), plan.pt);
+    try std.testing.expectEqual(@as(u32, 2), plan.ca);
+    try std.testing.expectEqual(@as(u32, 1), plan.ncb);
+    try std.testing.expectEqual(@as(u32, 6), plan.sga);
+    try std.testing.expectEqual(@as(u32, 96), plan.rp);
+    try std.testing.expectError(error.InvalidShape, LanePlan.init(34, 2, 1, 100, 0));
+    try std.testing.expectError(error.InvalidShape, LanePlan.init(24, 4, 16, 10, 15));
+}

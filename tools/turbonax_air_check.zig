@@ -253,6 +253,20 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "qsa_gather_decode_partial_bf16", 12 },
     .{ "qsa_gather_prefill_bf16", 2 },
     .{ "qsa_select_topk", 6 },
+    // Package A NAX dense attention (`nax_attention.metal` verbatim MLX `NAXTile` + `<2 x float>`
+    // row accumulators; AGX lowers all tiles to registers with 0 B stack spills in Mach-O).
+    // All other 47 Package A shaders (`lane_*`, `qkv_mpp_*`, `int8_quant_*`, `int8_vprep_*`,
+    // `flash_int8_*`) enforce 0 stack allocas.
+    .{ "attn_dense_nax_dk128_dv128_wn1_bf16", 7 },
+    .{ "attn_dense_nax_dk128_dv128_wn2_bf16", 7 },
+    .{ "attn_dense_nax_dk192_dv128_wn1_bf16", 7 },
+    .{ "attn_dense_nax_dk192_dv128_wn2_bf16", 7 },
+    .{ "attn_dense_nax_dk128_dv128_wn1_f16", 7 },
+    .{ "attn_dense_nax_dk128_dv128_wn2_f16", 7 },
+    .{ "attn_dense_nax_dk192_dv128_wn1_f16", 7 },
+    .{ "attn_dense_nax_dk192_dv128_wn2_f16", 7 },
+    .{ "attn_dense_nax_256q8_wm4_bf16", 8 },
+    .{ "attn_dense_nax_256q8_wm4_f16", 8 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
