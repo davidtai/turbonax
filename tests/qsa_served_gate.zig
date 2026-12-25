@@ -1204,6 +1204,43 @@ pub fn runQsaRow(
     return acc;
 }
 
+/// Standalone 15-row QSA served-dispatch verification, f64/domain/mutant suite, and
+/// shared-harness `SpeedGateTracker` summary (`gpu-qsa-parity:` / `gpu-qsa-abba:`).
+pub fn runQsaPerRowVerification(comptime run_timing: bool) !void {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.UnsupportedDevice;
+    var arena = try ctx.createArena(768 * 1024 * 1024);
+    defer arena.deinit();
+
+    const mode_label: []const u8 = if (run_timing) "0-ULP + Count-Weighted A/B/B/A" else "0-ULP Parity Only";
+    std.debug.print(
+        "\n=== TurboNAX QSA Served-Dispatch 15-Row Verification ({s}; qs.custom_kernel.generateSource over verbatim src/attention/qsa.metal) ===\n",
+        .{mode_label},
+    );
+
+    var gate: harness.SpeedGateTracker = .{};
+    var qsa_rows: usize = 0;
+    for (table.ROWS) |row| {
+        if (!isQsaFamily(row.family)) continue;
+        const v2_id = row.v2_graph orelse return error.MissingQsaV2Graph;
+        const qres = try runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing);
+        qsa_rows += 1;
+        if (run_timing) {
+            const rv1 = if (qres.weight_sum > 0.0) qres.weighted_v1 / qres.weight_sum else std.math.nan(f64);
+            const rv2 = if (qres.weight_sum > 0.0) qres.weighted_v2 / qres.weight_sum else std.math.nan(f64);
+            _ = gate.recordRow(row.record_line, row.base_name, v2_id, rv1, rv2, qres.weight_sum);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 15), qsa_rows);
+    try runQsaSyntheticAndOracleTests(allocator, &ctx, &arena);
+    if (run_timing) {
+        try gate.finish(15, "QSA-15ROW");
+    }
+    std.debug.print("[QSA-SERVED-COMPLETE] qsa_rows_verified={d}/15 PASS\n", .{qsa_rows});
+}
+
 /// Synthetic boundary, #33 A2/A4/A5/A6/B1, independent CPU f64 oracle, and BOTH latent
 /// `qsa.qkh.hpp` guard GPU tests (excluded from recorded row-weighted timing).
 pub fn runQsaSyntheticAndOracleTests(
