@@ -9528,13 +9528,14 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
             // Wave 4B-2 parity & 8x repeat determinism:
             //   1) TNX_HC_L1_FAST=3 (FAST3=1, [M, 4, 32] inj_part) paired with L2_NTG=0, L2_NTG=80, and U2V=1|2|3 across M=1,4,8,16,32,48,64
             //   2) TNX_HC_L2_NTG=80 + hcNormRotDown / hcSiluRotUpMix2* M=1..64 parity
-            //   3) hcSiluRotUpMix2JhsWithInjRouterParts + hcReduceRouterPartsTopKGate parity vs hcSiluRotUpMix2JhsWithInj + moeRouterTopKGate
+            //   3) hcSiluRotUpMix2JhsWithInjRouterParts + hcReduceRouterPartsTopKGate parity vs hcSiluRotUpMix2JhsWithInj + stockRouterRef
             {
                 const fused_moe = @import("../w8a8/hint8_moe_fused.zig");
                 const e_cnt_rp: c_int = 256;
                 const topk_rp: c_int = 8;
-                const wr_rp = try makeBf(alloc, 0x7A1, &.{ hidden, e_cnt_rp }, 0.08, st);
+                var wr_rp = try makeBf(alloc, 0x7A1, &.{ hidden, e_cnt_rp }, 0.08, st);
                 defer _ = mlx.mlx_array_free(wr_rp);
+                try fused_moe.tieExperts(&wr_rp, st);
                 const wsg_rp = try makeBf(alloc, 0x7A2, &.{ hidden, 1 }, 0.08, st);
                 defer _ = mlx.mlx_array_free(wsg_rp);
                 try mlx.check(mlx.mlx_array_eval(wr_rp));
@@ -9685,7 +9686,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                         }
                     }
 
-                    // Router parity vs moeRouterTopKGate on um_ntg80.mixed (in <=16 row chunks for M > 16)
+                    // Router parity vs stockRouterRef on um_ntg80.mixed (in <=16 row chunks for M > 16)
                     var mx_2d = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(mx_2d);
                     try mlx.check(mlx.mlx_reshape(&mx_2d, um_ntg80.mixed, &.{ m_ext, hidden }, 2, st));
@@ -9695,20 +9696,30 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                         var x_sl = mlx.mlx_array_new();
                         defer _ = mlx.mlx_array_free(x_sl);
                         try mlx.check(mlx.mlx_slice(&x_sl, mx_2d, &[_]c_int{ r_off, 0 }, 2, &[_]c_int{ r_off + r_cnt, hidden }, 2, &[_]c_int{ 1, 1 }, 2, st));
-                        var rt_ref = try fused_moe.moeRouterTopKGate(x_sl, wr_rp, wsg_rp, topk_rp, .bfloat16, st);
-                        defer rt_ref.deinit();
-                        const ev_rt = mlx.mlx_vector_array_new_data(&.{ rt_ref.inds_u32, rt_ref.scores, rt_ref.sg_logit }, 3);
+                        var logits_ref = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(logits_ref);
+                        try mlx.check(mlx.mlx_matmul(&logits_ref, x_sl, wr_rp, st));
+                        const rt_ref = try fused_moe.stockRouterRef(st, logits_ref, topk_rp, .bfloat16);
+                        defer _ = mlx.mlx_array_free(rt_ref.inds);
+                        defer _ = mlx.mlx_array_free(rt_ref.norm_scores);
+                        var inds_ref = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(inds_ref);
+                        try mlx.check(mlx.mlx_astype(&inds_ref, rt_ref.inds, .uint32, st));
+                        var sg_ref = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(sg_ref);
+                        try mlx.check(mlx.mlx_matmul(&sg_ref, x_sl, wsg_rp, st));
+                        const ev_rt = mlx.mlx_vector_array_new_data(&.{ inds_ref, rt_ref.norm_scores, sg_ref }, 3);
                         defer _ = mlx.mlx_vector_array_free(ev_rt);
                         try mlx.check(mlx.mlx_eval(ev_rt));
 
                         const inds_rp_ptr = mlx.mlx_array_data_uint32(rt_rp.inds_u32) orelse return error.ParityTestFailed;
-                        const inds_ref_ptr = mlx.mlx_array_data_uint32(rt_ref.inds_u32) orelse return error.ParityTestFailed;
+                        const inds_ref_ptr = mlx.mlx_array_data_uint32(inds_ref) orelse return error.ParityTestFailed;
                         var ri: c_int = 0;
                         while (ri < r_cnt) : (ri += 1) {
                             const g_row: usize = @intCast(r_off + ri);
                             const l_row: usize = @intCast(ri);
                             const sg_a: f64 = arrays.outAt(rt_rp.sg_logit, .bfloat16, g_row);
-                            const sg_b: f64 = arrays.outAt(rt_ref.sg_logit, .bfloat16, l_row);
+                            const sg_b: f64 = arrays.outAt(sg_ref, .bfloat16, l_row);
                             if (!std.math.isFinite(sg_a) or @abs(sg_a - sg_b) > 2e-2) {
                                 std.debug.print("hint8_hc router_parts sg_logit M={d} row={d}: got={d:.4} ref={d:.4} -> FAIL\n", .{ m_ext, g_row, sg_a, sg_b });
                                 return error.ParityTestFailed;
@@ -9718,7 +9729,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
                                 const gi = g_row * @as(usize, @intCast(topk_rp)) + ki;
                                 const li = l_row * @as(usize, @intCast(topk_rp)) + ki;
                                 const sc_a: f64 = arrays.outAt(rt_rp.scores, .bfloat16, gi);
-                                const sc_b: f64 = arrays.outAt(rt_ref.scores, .bfloat16, li);
+                                const sc_b: f64 = arrays.outAt(rt_ref.norm_scores, .bfloat16, li);
                                 if (inds_rp_ptr[gi] != inds_ref_ptr[li] or !std.math.isFinite(sc_a) or @abs(sc_a - sc_b) > 2e-2) {
                                     std.debug.print("hint8_hc router_parts topk M={d} row={d} k={d}: idx=({d},{d}) sc=({d:.4},{d:.4}) -> FAIL\n", .{
                                         m_ext, g_row, ki, inds_rp_ptr[gi], inds_ref_ptr[li], sc_a, sc_b,
