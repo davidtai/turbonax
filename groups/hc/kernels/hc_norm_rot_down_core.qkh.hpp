@@ -73,9 +73,12 @@ struct HcNormRotDownLoader {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE uint4 loadDownQ(QS_CONST_REF(Bindings) b, size_t off) {
-        const device int8_t* p = reinterpret_cast<const device int8_t*>(b.qs__op_down_q);
-        return *reinterpret_cast<const device uint4*>(p + off);
+    static QS_DEVICE QS_FORCEINLINE const device int8_t* downQRowPtr(QS_CONST_REF(Bindings) b, size_t off) {
+        return reinterpret_cast<const device int8_t*>(b.qs__op_down_q) + off;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint4 loadDownQPtr(const device int8_t* row_p, uint k_off) {
+        return *reinterpret_cast<const device uint4*>(row_p + k_off);
     }
 
     template <typename Bindings>
@@ -206,12 +209,12 @@ struct HcNormRotDownCore {
             const size_t ds_base = size_t(s_idx) * size_t(NB_STREAM);
             const int n_a = rg * (ROWS_SG * NSG) + int(sgid) * ROWS_SG;
             const int n_b = n_a + 1;
-            const size_t w_row_a_off = size_t(n_a) * size_t(HC * HIDDEN) + size_t(s_idx) * size_t(HIDDEN);
-            const size_t w_row_b_off = w_row_a_off + size_t(HC * HIDDEN);
+            const device int8_t* w_row_a_p = Loader::downQRowPtr(b, size_t(n_a) * size_t(HC * HIDDEN) + size_t(s_idx) * size_t(HIDDEN));
+            const device int8_t* w_row_b_p = w_row_a_p + size_t(HC * HIDDEN);
 
             const uint k_init = half_sg * 256u + sub * 16u;
-            uint4 wqa_cur = Loader::loadDownQ(b, w_row_a_off + k_init);
-            uint4 wqb_cur = Loader::loadDownQ(b, w_row_b_off + k_init);
+            uint4 wqa_cur = Loader::loadDownQPtr(w_row_a_p, k_init);
+            uint4 wqb_cur = Loader::loadDownQPtr(w_row_b_p, k_init);
             float dsa_cur = Loader::loadDownS(b, (ds_base + size_t(half_sg)) * size_t(N_DOWN) + size_t(n_a));
             float dsb_cur = Loader::loadDownS(b, (ds_base + size_t(half_sg)) * size_t(N_DOWN) + size_t(n_b));
 
@@ -327,6 +330,7 @@ struct HcNormRotDownCore {
                         uint4(as_type<uint2>(rb0_), as_type<uint2>(rb1_));                                 \
                 } while (0)
 
+            #pragma clang loop unroll(full)
             for (int c = 0; c < MAX_C; ++c) {
                 const int blk = c * NSG + int(sgid);
                 const size_t k_local = size_t(blk) * 256u + size_t(lane) * 8u;
@@ -351,8 +355,8 @@ struct HcNormRotDownCore {
                 if (step + 1 < N_PAIRS) {
                     const uint g_nxt = uint(step + 1) * 2u + half_sg;
                     const uint k_nxt = g_nxt * 256u + sub * 16u;
-                    wqa_nxt = Loader::loadDownQ(b, w_row_a_off + k_nxt);
-                    wqb_nxt = Loader::loadDownQ(b, w_row_b_off + k_nxt);
+                    wqa_nxt = Loader::loadDownQPtr(w_row_a_p, k_nxt);
+                    wqb_nxt = Loader::loadDownQPtr(w_row_b_p, k_nxt);
                     const size_t ds_off = (ds_base + size_t(g_nxt)) * size_t(N_DOWN) + size_t(n_a);
                     dsa_nxt = Loader::loadDownS(b, ds_off);
                     dsb_nxt = Loader::loadDownS(b, ds_off + 1u);

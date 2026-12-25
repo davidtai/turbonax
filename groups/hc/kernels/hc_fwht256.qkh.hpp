@@ -69,18 +69,14 @@ static QS_DEVICE QS_FORCEINLINE void tnx_hc_fwht256_scaled_f4(
     #pragma clang loop unroll(full)
     for (ushort lb = 1u; lb <= 16u; lb <<= 1u) {
         const bool hi = (lane & lb) != 0u;
-        const float4 o0 = float4(
-            metal::simd_shuffle_xor(v0.x, lb),
-            metal::simd_shuffle_xor(v0.y, lb),
-            metal::simd_shuffle_xor(v0.z, lb),
-            metal::simd_shuffle_xor(v0.w, lb));
-        const float4 o1 = float4(
-            metal::simd_shuffle_xor(v1.x, lb),
-            metal::simd_shuffle_xor(v1.y, lb),
-            metal::simd_shuffle_xor(v1.z, lb),
-            metal::simd_shuffle_xor(v1.w, lb));
-        v0 = hi ? (o0 - v0) : (v0 + o0);
-        v1 = hi ? (o1 - v1) : (v1 + o1);
+        { const float o = metal::simd_shuffle_xor(v0.x, lb); v0.x = hi ? (o - v0.x) : (v0.x + o); }
+        { const float o = metal::simd_shuffle_xor(v0.y, lb); v0.y = hi ? (o - v0.y) : (v0.y + o); }
+        { const float o = metal::simd_shuffle_xor(v0.z, lb); v0.z = hi ? (o - v0.z) : (v0.z + o); }
+        { const float o = metal::simd_shuffle_xor(v0.w, lb); v0.w = hi ? (o - v0.w) : (v0.w + o); }
+        { const float o = metal::simd_shuffle_xor(v1.x, lb); v1.x = hi ? (o - v1.x) : (v1.x + o); }
+        { const float o = metal::simd_shuffle_xor(v1.y, lb); v1.y = hi ? (o - v1.y) : (v1.y + o); }
+        { const float o = metal::simd_shuffle_xor(v1.z, lb); v1.z = hi ? (o - v1.z) : (v1.z + o); }
+        { const float o = metal::simd_shuffle_xor(v1.w, lb); v1.w = hi ? (o - v1.w) : (v1.w + o); }
     }
     const float inv_s256 = as_type<float>(0x3D800000u);
     v0 *= inv_s256;

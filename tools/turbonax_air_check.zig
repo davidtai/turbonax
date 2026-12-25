@@ -184,7 +184,7 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", 1 },
     // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`) & Pre-allocated Coop
-    // Stage-1 (`L369`, `FUSED_MOE_MODE==2`): verbatim-v1-matched MPP accumulators
+    // Stage-1 (`L367`, `FUSED_MOE_MODE==20`): verbatim-v1-matched MPP accumulators
     // (`BM=32, BN=256, NSG=8 -> CAP=32`).
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
     .{ "nax_int8_moe_coop_stage1_pre_b256", 1 },
@@ -208,6 +208,8 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // instead costs an opaque `get_element_pointer` call per access):
     // - `hc_prefill_*_down_split_*`: `float acc[32]` plus v1's per-row arrays (`ssq`, `pinj`, `inj_s`,
     //   `ir_reg`, `rot_v[8]`, `iwa`/`iwb`) where the variant keeps them (`src/qwen4/hc.metal`).
+    // - `hc_smallm_down_splitk_f16_bm{32,64}` (`L268/L269/L307`, `HC_MODE==22`): 1 verbatim-v1-matched
+    //   MPP `cooperative_tensor` `float acc[CAP]` accumulator array (`src/qwen4/hc.metal`).
     // - `hc_silu_quant_rf_part_*`: 1 `float rot_v[8]` for the shared FWHT256.
     // - `hc_up_mix_prefill_from_h_*`: 2 (`float mix_acc[CAP]` + tail `bfloat h_reg[CAP]`).
     // - `dense_i8_fold_*`: 2 `qs_dense_i8_acc<32>` (full-tile and edge-tile bodies, `src/kernels/gemm.metal`).
