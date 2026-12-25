@@ -255,13 +255,13 @@ test "gpu-generic-gemv-parity: swapped-slot mutant caught at M=1 and M=4" {
                 .y_out = y_ref.view,
             });
             // Swapped-slot mutant: bind w_s at slot 1 (w_q) and w_q at slot 2 (w_s).
-            enc.setPipeline(pso);
+            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
             try enc.setTensorReadOnly(x_rot, 0);
             try enc.setTensorReadOnly(ws_pad.view, 1);
             try enc.setTensorReadOnly(wq_pad.view, 2);
             try enc.setTensor(y_mut.view, 3);
             try enc.setValue(nax_int8.graphs.GemvParams, &p, 4);
-            try enc.dispatchThreadgroups(grid, tg);
+            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, grid, tg);
             enc.end();
             _ = try cb.commitAndWait();
         }

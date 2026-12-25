@@ -208,7 +208,7 @@ fn encodeRetiredFloatAtomic(
             @compileError("missing slot " ++ name);
         }
     }.find;
-    enc.setPipeline(pso);
+    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
     try enc.setTensorReadOnly(routing.expert_offsets, comptime slotOf("expert_offsets"));
     try enc.setTensorReadOnly(routing.token_indices, comptime slotOf("token_indices"));
     try enc.setTensorReadOnly(x, comptime slotOf("x_in"));
@@ -222,7 +222,7 @@ fn encodeRetiredFloatAtomic(
     try enc.setTensor(y_ovf_dummy, comptime slotOf("y_ovf"));
     try enc.setTensor(y_rovf_dummy, comptime slotOf("y_row_ovf"));
     try enc.setValue(bf16.NaxBf16MoeParams, &plan.params, comptime abi.params_buffer_index);
-    try enc.dispatchThreadgroups(plan.grid, plan.tg);
+    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, plan.grid, plan.tg);
 }
 
 fn patchMslSingle(alloc: std.mem.Allocator, src: []const u8, needle: []const u8, repl: []const u8) ![:0]u8 {

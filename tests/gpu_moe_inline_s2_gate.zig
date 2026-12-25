@@ -242,12 +242,12 @@ fn encodeQsrvUnpack(
     const total_chunks16: u64 = @as(u64, total_rows) * @as(u64, k_dim / 16);
     const chunks_per_tg: u64 = 256 * 32;
     const n_tg: u32 = @intCast((total_chunks16 + chunks_per_tg - 1) / chunks_per_tg);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
     try enc.setTensorReadOnly(w_pack, 0);
     try enc.setTensorReadOnly(ms, 1);
     try enc.setTensor(q_out, 2);
     try enc.setValue([2]u32, &p, 3);
-    try enc.dispatchThreadgroups(.{ n_tg, 1, 1 }, .{ 256, 1, 1 });
+    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ n_tg, 1, 1 }, .{ 256, 1, 1 });
 }
 
 fn b256MaxTiles(total_pairs: usize, e_cnt: usize) usize {

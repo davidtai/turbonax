@@ -197,7 +197,7 @@ struct SharedSigmoidGateAddHook {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
         const float g = qs_bf16_to_f32(ctx.qs__op_gate[ctx.row_idx]);
-        const float sg = qs_sigmoid_f32(g);
+        const float sg = qs_sigmoid_precise_f32(g);
         const float sh = qs_bf16_to_f32(ctx.qs__op_shared[(size_t)ctx.row_idx * (size_t)TNX_SUPPORTED_K_OUT + (size_t)ctx.col_idx]);
         return sh * sg + v;
     }

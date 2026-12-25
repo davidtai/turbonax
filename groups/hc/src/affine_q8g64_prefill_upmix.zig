@@ -216,7 +216,7 @@ pub fn encodeHcAffineQ8G64PrefillUpMix(
     try enc.setTensorReadOnly(spec.sigtab, comptime common.bufSlot(root, "sigtab"));
     try enc.setTensor(spec.mixed, comptime common.bufSlot(root, "mixed"));
     try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime common.paramsSlot(root));
-    try enc.dispatchThreadgroups(grid, tg);
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
 
     return .{
         .graph_name = common.graphNameFromBundle(bundle),
