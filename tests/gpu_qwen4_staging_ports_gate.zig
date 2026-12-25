@@ -1538,15 +1538,21 @@ test "gpu-qwen4-staging-ports-parity: 10/10 0-ULP GPU A/B vs real b07cbc0f turbo
         harness.fillDeterministicBf16(gate.hostSlice(u16).?, 0xB07C_1102, 1.5);
         @memset(ovf_idx.hostSlice(u32).?, 0);
         @memset(ovf_val.hostSlice(i32).?, 0);
-        // 64 overflow entries including duplicate keys and negative hi-parts
+        // Populate 200,000 overflow entries spanning past DET5_LOG_CAP / 2 (131,072) so both
+        // the hash-build grid size (DET5_LOG_CAP / 256) and max_log bound (DET5_LOG_CAP) are exercised.
         const n_ovf: u32 = 64;
+        const n_ovf_high: u32 = 200_000;
         for (0..n_ovf) |i| {
             ovf_idx.hostSlice(u32).?[i] = @intCast((i % 24) * 37);
             ovf_val.hostSlice(i32).?[i] = if ((i & 1) == 0) @as(i32, @intCast(i + 3)) else -@as(i32, @intCast(i + 1));
         }
+        for (n_ovf..n_ovf_high) |i| {
+            ovf_idx.hostSlice(u32).?[i] = @intCast((i % 32) * 31 + 5);
+            ovf_val.hostSlice(i32).?[i] = if ((i & 1) == 0) 7 else -3;
+        }
 
-        // Subcase 11a: normal overflow table build + plain & shared finalize
-        for ([_]u32{ n_ovf, nax_int8.moe_det_i32.DET5_LOG_CAP + 1 }) |cnt_val| {
+        // Subcase 11a: small, high (DET5_LOG_CAP/2 < cnt <= DET5_LOG_CAP), and >DET5_LOG_CAP poison
+        for ([_]u32{ n_ovf, n_ovf_high, nax_int8.moe_det_i32.DET5_LOG_CAP + 1 }) |cnt_val| {
             ovf_cnt.hostSlice(u32).?[0] = cnt_val;
             @memset(ht_key_ref.hostSlice(u32).?, 0);
             @memset(ht_val_ref.hostSlice(i32).?, 0);
@@ -1626,6 +1632,9 @@ test "gpu-qwen4-staging-ports-parity: 10/10 0-ULP GPU A/B vs real b07cbc0f turbo
                 _ = try cb.commitAndWait();
             }
 
+            try std.testing.expectEqualSlices(u32, ht_key_ref.hostSlice(u32).?, ht_key_v2.hostSlice(u32).?);
+            try std.testing.expectEqualSlices(i32, ht_val_ref.hostSlice(i32).?, ht_val_v2.hostSlice(i32).?);
+            try std.testing.expectEqualSlices(u32, bloom_ref.hostSlice(u32).?, bloom_v2.hostSlice(u32).?);
             try std.testing.expectEqualSlices(u32, stat_ref.hostSlice(u32).?, stat_v2.hostSlice(u32).?);
             try std.testing.expectEqualSlices(u16, yp_ref.hostSlice(u16).?, yp_v2.hostSlice(u16).?);
             try std.testing.expectEqualSlices(u16, ys_ref.hostSlice(u16).?, ys_v2.hostSlice(u16).?);
@@ -1633,6 +1642,8 @@ test "gpu-qwen4-staging-ports-parity: 10/10 0-ULP GPU A/B vs real b07cbc0f turbo
                 try std.testing.expect((stat_v2.hostSlice(u32).?[0] & 2) != 0);
                 try std.testing.expectEqual(@as(u16, 0x7fc0), yp_v2.hostSlice(u16).?[0]);
                 try std.testing.expectEqual(@as(u16, 0x7fc0), ys_v2.hostSlice(u16).?[0]);
+            } else {
+                try std.testing.expectEqual(@as(u32, 1), stat_v2.hostSlice(u32).?[0]);
             }
         }
     }

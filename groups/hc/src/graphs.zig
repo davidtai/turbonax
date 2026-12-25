@@ -51,6 +51,16 @@ pub const AFFINE_Q8G64_L2_NO32_SMEM_BYTES: u32 = SUPPORTED_N_DOWN * 2 + 32 * 33 
 pub const AFFINE_Q8G64_L2_NO64_SMEM_BYTES: u32 = SUPPORTED_N_DOWN * 2 + 64 * 33 * 4; // 8960
 pub const AFFINE_Q8G64_L2_NO128_SMEM_BYTES: u32 = SUPPORTED_N_DOWN * 2 + 128 * 33 * 4; // 17408
 
+// Single-owner affine Q8-G64 prefill HC geometry constants (any M >= 1).
+pub const AFFINE_Q8G64_PREFILL_NORM_TG_THREADS: u32 = SUPPORTED_HIDDEN / 4; // 512
+pub const AFFINE_Q8G64_PREFILL_NORM_SMEM_BYTES: u32 = 32 * 4 + 64 * 4; // 384 (partial[32] + ipart[64])
+pub const AFFINE_Q8G64_PREFILL_UPMIX_TG_THREADS: u32 = 128;
+pub const AFFINE_Q8G64_PREFILL_UPMIX_BM: u32 = 64;
+pub const AFFINE_Q8G64_PREFILL_UPMIX_H_TILE: u32 = 16;
+pub const AFFINE_Q8G64_PREFILL_UPMIX_BKP: u32 = 72; // 64 + 16 / sizeof(bf16)
+pub const AFFINE_Q8G64_PREFILL_UPMIX_SMEM_BYTES: u32 = 64 * 72 * 2 + 64 * 16 * 2; // 11264
+pub const SIGTAB_ELEMS: u32 = 65536;
+
 // Single-owner PLE Layer-2 geometry constants (L103, L110, L296, L311, L753).
 pub const PLE_K_SIZE: u32 = 4;
 pub const PLE_DILATION: u32 = 3;
@@ -1662,6 +1672,255 @@ fn makeHcMixGraph() tree.Graph {
 pub const graph_ple_conv_bf16 = makePleConvGraph();
 pub const graph_hc_mix_bf16 = makeHcMixGraph();
 
+// =============================================================================
+// 10. Affine Q8-G64 Prefill HC Cores (4 Norm+Inject + 1 NAX Up+Mix = 5 graphs, any M >= 1)
+// =============================================================================
+
+pub const HcAffineQ8G64PrefillNormParams = params.HostParamsType(graph_hc_affine_q8g64_prefill_norm_noinj.single);
+pub const HcAffineQ8G64PrefillUpMixParams = params.HostParamsType(graph_hc_affine_q8g64_prefill_upmix.single);
+
+const SMEM_AFFINE_Q8G64_PREFILL_NORM = [_]c.SmemArrayDecl{
+    .{ .name = "partial", .elem_type = .f32, .count = 32 },
+    .{ .name = "ipart", .elem_type = .f32, .count = 64 },
+};
+
+const SMEM_AFFINE_Q8G64_PREFILL_UPMIX = [_]c.SmemArrayDecl{
+    .{ .name = "ws", .elem_type = .bf16, .count = 64 * AFFINE_Q8G64_PREFILL_UPMIX_BKP },
+    .{ .name = "half01", .elem_type = .bf16, .count = 64 * AFFINE_Q8G64_PREFILL_UPMIX_H_TILE },
+};
+
+fn makeHcAffineQ8G64PrefillNormGraph(
+    comptime with_write: bool,
+    comptime with_inj: bool,
+) tree.Graph {
+    const id_wr = if (with_write) "_write" else "";
+    const id_inj = if (with_inj) "_inj" else "_noinj";
+    const id = "hc_affine_q8g64_prefill_norm" ++ id_wr ++ id_inj;
+    const sym_wr = if (with_write) "Write" else "NoWrite";
+    const sym_inj = if (with_inj) "WithInj" else "NoInj";
+    const loader_sym = "HcAffinePrefillNorm" ++ sym_wr ++ sym_inj ++ "Loader";
+    const store_sym = "HcAffinePrefillNorm" ++ sym_wr ++ sym_inj ++ "Store";
+
+    const ops_base = [_]c.OperandDecl{
+        roBuf("h_in", VT_BF16),
+        roBuf("norm_w", VT_BF16),
+    };
+    const ops_inj = [_]c.OperandDecl{
+        roBuf("inject_w", VT_U32),
+        roBuf("inject_s", VT_BF16),
+        roBuf("inject_b", VT_BF16),
+        roBuf("sigtab", VT_BF16),
+    };
+    const ops_wr = [_]c.OperandDecl{
+        roBuf("prev_out", VT_BF16),
+        roBuf("prev_inj", VT_BF16),
+    };
+    const in_ops: []const c.OperandDecl = if (with_write and with_inj)
+        &(ops_base ++ ops_inj ++ ops_wr)
+    else if (with_write)
+        &(ops_base ++ ops_wr)
+    else if (with_inj)
+        &(ops_base ++ ops_inj)
+    else
+        &ops_base;
+
+    const out_base = [_]c.OperandDecl{woBuf("xn", VT_BF16)};
+    const out_wr = [_]c.OperandDecl{woBuf("h_next", VT_BF16)};
+    const out_inj = [_]c.OperandDecl{woBuf("inj", VT_BF16)};
+    const out_ops: []const c.OperandDecl = if (with_write and with_inj)
+        &(out_base ++ out_wr ++ out_inj)
+    else if (with_write)
+        &(out_base ++ out_wr)
+    else if (with_inj)
+        &(out_base ++ out_inj)
+    else
+        &out_base;
+
+    const loader_node = comptime tree.KernelNode.init(
+        id ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_L1,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = in_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_K,
+            .cpp_symbol = loader_sym,
+            .cpp_header = "hc/hc_affine_q8g64_prefill_norm_core.qkh.hpp",
+        },
+        refStub(id ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+
+    const store_node = comptime tree.KernelNode.init(
+        id ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_L1,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = out_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = SUPPORTED_K,
+            .cpp_symbol = store_sym,
+            .cpp_header = "hc/hc_affine_q8g64_prefill_norm_core.qkh.hpp",
+        },
+        refStub(id ++ "_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+
+    return .{
+        .single = .{
+            .map = tree.MapCore.initTypedSmem(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_L1,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{scalarF32("eps")},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = SUPPORTED_K,
+                    .cpp_symbol = "HcAffineQ8G64PrefillNormCore",
+                    .cpp_header = "hc/hc_affine_q8g64_prefill_norm_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                &SMEM_AFFINE_Q8G64_PREFILL_NORM,
+                .minimal_tidx,
+                refStub("hc_affine_q8g64_prefill_norm_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&TILES_L1, VT_BF16, VT_BF16),
+            ),
+        },
+    };
+}
+
+fn makeHcAffineQ8G64PrefillUpMixGraph() tree.Graph {
+    const tiles = [_]c.TileShape{.{ .m = AFFINE_Q8G64_PREFILL_UPMIX_BM, .n = AFFINE_Q8G64_PREFILL_UPMIX_H_TILE, .k = SUPPORTED_N_DOWN }};
+    const id = "hc_affine_q8g64_prefill_upmix";
+    const in_ops = [_]c.OperandDecl{
+        roBuf("act", VT_BF16),
+        roBuf("up_w", VT_U32),
+        roBuf("up_s", VT_BF16),
+        roBuf("up_b", VT_BF16),
+        roBuf("xn", VT_BF16),
+        roBuf("sigtab", VT_BF16),
+    };
+    const out_ops = [_]c.OperandDecl{woBuf("mixed", VT_BF16)};
+
+    const loader_node = comptime tree.KernelNode.init(
+        id ++ "_loader",
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &tiles,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &in_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = AFFINE_Q8G64_PREFILL_UPMIX_BM,
+            .block_k = SUPPORTED_N_DOWN,
+            .cpp_symbol = "HcAffineQ8PrefillUpMixLoader",
+            .cpp_header = "hc/hc_affine_q8g64_prefill_upmix_core.qkh.hpp",
+        },
+        refStub(id ++ "_loader"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+
+    const store_node = comptime tree.KernelNode.init(
+        id ++ "_store",
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &tiles,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &out_ops,
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = AFFINE_Q8G64_PREFILL_UPMIX_BM,
+            .block_k = SUPPORTED_N_DOWN,
+            .cpp_symbol = "HcAffineQ8PrefillUpMixStore",
+            .cpp_header = "hc/hc_affine_q8g64_prefill_upmix_core.qkh.hpp",
+        },
+        refStub(id ++ "_store"),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+
+    return .{
+        .single = .{
+            .map = tree.MapCore.initTypedSmem(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &tiles,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{scalarU32("m_rows")},
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = AFFINE_Q8G64_PREFILL_UPMIX_BM,
+                    .block_k = SUPPORTED_N_DOWN,
+                    .cpp_symbol = "HcAffineQ8G64PrefillUpMixCore",
+                    .cpp_header = "hc/hc_affine_q8g64_prefill_upmix_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                &SMEM_AFFINE_Q8G64_PREFILL_UPMIX,
+                .minimal_tidx,
+                refStub("hc_affine_q8g64_prefill_upmix_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = &loader_node, .store = &store_node },
+                makeMapSlots(&tiles, VT_BF16, VT_BF16),
+            ),
+        },
+    };
+}
+
+pub const graph_hc_affine_q8g64_prefill_norm_noinj = makeHcAffineQ8G64PrefillNormGraph(false, false);
+pub const graph_hc_affine_q8g64_prefill_norm_inj = makeHcAffineQ8G64PrefillNormGraph(false, true);
+pub const graph_hc_affine_q8g64_prefill_norm_write_noinj = makeHcAffineQ8G64PrefillNormGraph(true, false);
+pub const graph_hc_affine_q8g64_prefill_norm_write_inj = makeHcAffineQ8G64PrefillNormGraph(true, true);
+pub const graph_hc_affine_q8g64_prefill_upmix = makeHcAffineQ8G64PrefillUpMixGraph();
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_l1_fast_noinj_row0 },
     .{ .graph = graph_hc_l1_fast_noinj_row1 },
@@ -1719,6 +1978,11 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_affine_q8g64_l2_inj_no128 },
     .{ .graph = graph_ple_conv_bf16, .unserved_math_mode = "fast" },
     .{ .graph = graph_hc_mix_bf16, .unserved_math_mode = "fast" },
+    .{ .graph = graph_hc_affine_q8g64_prefill_norm_noinj },
+    .{ .graph = graph_hc_affine_q8g64_prefill_norm_inj },
+    .{ .graph = graph_hc_affine_q8g64_prefill_norm_write_noinj },
+    .{ .graph = graph_hc_affine_q8g64_prefill_norm_write_inj },
+    .{ .graph = graph_hc_affine_q8g64_prefill_upmix },
 };
 
 comptime {
@@ -1748,6 +2012,11 @@ comptime {
         .{ .g = graph_hc_affine_q8g64_l2_inj_no128, .sz = @sizeOf(HcAffineQ8G64L2Params) },
         .{ .g = graph_ple_conv_bf16, .sz = @sizeOf(PleConvParams) },
         .{ .g = graph_hc_mix_bf16, .sz = @sizeOf(HcMixParams) },
+        .{ .g = graph_hc_affine_q8g64_prefill_norm_noinj, .sz = @sizeOf(HcAffineQ8G64PrefillNormParams) },
+        .{ .g = graph_hc_affine_q8g64_prefill_norm_inj, .sz = @sizeOf(HcAffineQ8G64PrefillNormParams) },
+        .{ .g = graph_hc_affine_q8g64_prefill_norm_write_noinj, .sz = @sizeOf(HcAffineQ8G64PrefillNormParams) },
+        .{ .g = graph_hc_affine_q8g64_prefill_norm_write_inj, .sz = @sizeOf(HcAffineQ8G64PrefillNormParams) },
+        .{ .g = graph_hc_affine_q8g64_prefill_upmix, .sz = @sizeOf(HcAffineQ8G64PrefillUpMixParams) },
     };
     for (param_checks) |ck| {
         @setEvalBranchQuota(200_000);
@@ -1758,7 +2027,7 @@ comptime {
     }
 }
 
-test "hc graphs: all 56 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
+test "hc graphs: all 61 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
     inline for (GRAPHS) |entry| {
         const abi = comptime blk: {
             @setEvalBranchQuota(200_000);

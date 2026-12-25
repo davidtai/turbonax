@@ -5,7 +5,7 @@
 // `GROUP_SIZE == 16`, `K == 2048`, `N == 1024`, `K_TOP == 8`, `IS_STAGE1 == 1`, `APPLY_SCORE == 0`,
 // `S2_ITERS == 1`, `H4_S1_REUSE == 0`, `H4_S1_SWIGLU == 0`, `H4_CNT1_FAST == 0`):
 //   Covers `L9` (19,000 served calls across `M=4..12`, `max_u=32..96`).
-//   Zero static SMEM, zero stack allocas, zero scalar params.
+//   Zero static SMEM, 3 stack allocas (reference-matched kept/ids_o arrays), zero scalar params.
 //   Grid: `(1, 64, max_u)` threadgroups, Threadgroup: `(32, 8, 1)` (8 SGs/TG).
 
 #ifndef QS_HINT4L_MOE_GROUPED_S1_CORE_QKH_HPP

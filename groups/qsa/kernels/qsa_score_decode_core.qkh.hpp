@@ -312,7 +312,7 @@ struct QsaScoreDecodeCore {
                 if (rope_dims == 64u) {
                     if (!rope_ready) {
                         const float pos = float(abs_blk0 + int(b_idx) * RATIO);
-                        // Match `qsa_pool_k_prep` (`qs_rope_mlx_bf16`) bit-for-bit:
+                        // Match `qsa_pool_k_prep` (quicksilver RoPE BF16) bit-for-bit:
                         // `exp2(-(lane / 32.0f) * log2(theta))` + `metal::fast::cos`/`sin` + BF16 store rounding.
                         const float d_f = float(lane) / 32.0f;
                         const float inv_freq = metal::exp2(-d_f * metal::precise::log2(rope_theta));

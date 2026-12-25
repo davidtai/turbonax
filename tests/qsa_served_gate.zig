@@ -11,20 +11,16 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const qsa = @import("turbonax_qsa");
 const table = @import("generated_served_dispatch_table.zig");
+const harness = @import("gpu_gate_harness.zig");
 const v1_qsa_src = @embedFile("v1_qsa_metal");
 
-const SENTINEL_U16_V1: u16 = 0x5A5A;
-const SENTINEL_U16_V2: u16 = 0xA5A5;
-const SENTINEL_U32_V1: u32 = 0x5A5A5A5A;
-const SENTINEL_U32_V2: u32 = 0xA5A5A5A5;
-const SENTINEL_I8_V1: i8 = 0x5A;
-const SENTINEL_I8_V2: i8 = -91; // 0xA5
 const QSA_SENTINEL: i32 = 0x7fffffff;
-const GUARD_ELEMS: usize = 256;
-
-const ABBA_WARMUP: usize = 2;
-const ABBA_ROUNDS: usize = 3;
-const ABBA_ITERS_PER_ROUND: usize = 7;
+const ABBA_WARMUP = harness.ABBA_WARMUP;
+const ABBA_ROUNDS = harness.ABBA_ROUNDS;
+const ABBA_ITERS_PER_ROUND = harness.ABBA_ITERS_PER_ROUND;
+const toQsMathMode = harness.toQsMathMode;
+const f32ToBf16Bits = harness.f32ToBf16Bits;
+const bf16BitsToF32 = harness.bf16BitsToF32;
 
 pub const RowTimingAccum = struct {
     weighted_v1: f64 = 0.0,
@@ -40,11 +36,6 @@ const V1Compiled = struct {
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
         self.gen.deinit(allocator);
     }
-};
-
-const GuardedBuf = struct {
-    raw: qs.Tensor,
-    view: qs.Tensor,
 };
 
 pub fn isQsaFamily(f: table.Family) bool {
@@ -63,30 +54,12 @@ pub fn isQsaFamily(f: table.Family) bool {
     };
 }
 
-fn toQsMathMode(m: table.MathMode) qs.MathMode {
-    return switch (m) {
-        .mlx_safe => .mlx_safe,
-        .fast => .fast,
-        .precise => .precise,
-    };
-}
-
 fn parseDType(name: []const u8) !qs.DType {
     if (std.mem.eql(u8, name, "bfloat16")) return .bfloat16;
     if (std.mem.eql(u8, name, "float16")) return .float16;
     if (std.mem.eql(u8, name, "float32") or std.mem.eql(u8, name, "float")) return .float32;
     if (std.mem.eql(u8, name, "int8")) return .int8;
     return error.UnsupportedDType;
-}
-
-fn f32ToBf16Bits(x: f32) u16 {
-    const bits: u32 = @bitCast(x);
-    const lsb: u32 = (bits >> 16) & 1;
-    return @intCast((bits +% 0x7fff +% lsb) >> 16);
-}
-
-fn bf16BitsToF32(b: u16) f32 {
-    return @bitCast(@as(u32, b) << 16);
 }
 
 fn f32ToF16Bits(x: f32) u16 {
@@ -99,42 +72,35 @@ fn allocGuarded(
     shape: []const usize,
     dtype: qs.DType,
     sentinel_tag: u8,
-) !GuardedBuf {
-    var elems: usize = 1;
-    for (shape) |d| elems *= d;
-    const raw = try arena.allocTensor(&.{@intCast(elems + GUARD_ELEMS)}, dtype);
-    switch (dtype) {
-        .bfloat16, .float16 => @memset(raw.hostSlice(u16).?, if (sentinel_tag == 1) SENTINEL_U16_V1 else SENTINEL_U16_V2),
-        .float32, .int32, .uint32 => @memset(raw.hostSlice(u32).?, if (sentinel_tag == 1) SENTINEL_U32_V1 else SENTINEL_U32_V2),
-        .int8 => @memset(raw.hostSlice(i8).?, if (sentinel_tag == 1) SENTINEL_I8_V1 else SENTINEL_I8_V2),
-        else => return error.UnsupportedDType,
-    }
-    var view = raw;
-    view.ndim = @intCast(shape.len);
-    var stride: i64 = 1;
-    var i: usize = shape.len;
-    while (i > 0) {
-        i -= 1;
-        view.shape[i] = @intCast(shape[i]);
-        view.strides[i] = stride;
-        stride *= @as(i64, @intCast(shape[i]));
-    }
-    return .{ .raw = raw, .view = view };
+) !harness.GuardedTensor {
+    var shape_i32: [qs.op_contract.MAX_DIMS]i32 = @splat(0);
+    if (shape.len > shape_i32.len) return error.InvalidShape;
+    for (shape, 0..) |d, i| shape_i32[i] = @intCast(d);
+    return harness.allocGuardedTensor(arena, shape_i32[0..shape.len], dtype, sentinel_tag == 2);
 }
 
 fn assertGuardUntouched(raw: qs.Tensor, elems: usize, sentinel_tag: u8) !void {
+    const is_v2 = (sentinel_tag == 2);
     switch (raw.dtype) {
         .bfloat16, .float16 => {
-            const want = if (sentinel_tag == 1) SENTINEL_U16_V1 else SENTINEL_U16_V2;
-            for (raw.hostSlice(u16).?[elems .. elems + GUARD_ELEMS]) |v| try std.testing.expectEqual(want, v);
+            const want = if (is_v2) harness.SENTINEL_BF16_V2 else harness.SENTINEL_BF16_V1;
+            for (raw.hostSlice(u16).?[elems .. elems + harness.GUARD_ELEMS]) |v| try std.testing.expectEqual(want, v);
         },
-        .float32, .int32, .uint32 => {
-            const want = if (sentinel_tag == 1) SENTINEL_U32_V1 else SENTINEL_U32_V2;
-            for (raw.hostSlice(u32).?[elems .. elems + GUARD_ELEMS]) |v| try std.testing.expectEqual(want, v);
+        .float32 => {
+            const want = if (is_v2) harness.SENTINEL_F32_BITS_V2 else harness.SENTINEL_F32_BITS_V1;
+            for (raw.hostSlice(u32).?[elems .. elems + harness.GUARD_ELEMS]) |v| try std.testing.expectEqual(want, v);
+        },
+        .int32 => {
+            const want = if (is_v2) harness.SENTINEL_I32_V2 else harness.SENTINEL_I32_V1;
+            for (raw.hostSlice(i32).?[elems .. elems + harness.GUARD_ELEMS]) |v| try std.testing.expectEqual(want, v);
+        },
+        .uint32 => {
+            const want = if (is_v2) harness.SENTINEL_U32_V2 else harness.SENTINEL_U32_V1;
+            for (raw.hostSlice(u32).?[elems .. elems + harness.GUARD_ELEMS]) |v| try std.testing.expectEqual(want, v);
         },
         .int8 => {
-            const want = if (sentinel_tag == 1) SENTINEL_I8_V1 else SENTINEL_I8_V2;
-            for (raw.hostSlice(i8).?[elems .. elems + GUARD_ELEMS]) |v| try std.testing.expectEqual(want, v);
+            const want = if (is_v2) harness.SENTINEL_I8_V2 else harness.SENTINEL_I8_V1;
+            for (raw.hostSlice(i8).?[elems .. elems + harness.GUARD_ELEMS]) |v| try std.testing.expectEqual(want, v);
         },
         else => return error.UnsupportedDType,
     }
@@ -355,12 +321,9 @@ fn timePairAbba(
             idx += 1;
         }
     }
-    std.mem.sort(f64, &t1, {}, std.sort.asc(f64));
-    std.mem.sort(f64, &t2, {}, std.sort.asc(f64));
-    const mid = t1.len / 2;
     return .{
-        .v1_med = 0.5 * (t1[mid - 1] + t1[mid]),
-        .v2_med = 0.5 * (t2[mid - 1] + t2[mid]),
+        .v1_med = harness.medianUs(&t1),
+        .v2_med = harness.medianUs(&t2),
     };
 }
 
@@ -821,8 +784,8 @@ pub fn runQsaRow(
                     }
                     for (written_blk..nb) |b| {
                         const idx = r * nb + b;
-                        try std.testing.expectEqual(SENTINEL_U16_V1, s1[idx]);
-                        try std.testing.expectEqual(SENTINEL_U16_V2, s2[idx]);
+                        try std.testing.expectEqual(harness.SENTINEL_BF16_V1, s1[idx]);
+                        try std.testing.expectEqual(harness.SENTINEL_BF16_V2, s2[idx]);
                     }
                 }
                 try std.testing.expect(checked_cells > 0);
@@ -1230,14 +1193,52 @@ pub fn runQsaRow(
     if (run_timing and acc.weight_sum > 0.0) {
         const rv1 = acc.weighted_v1 / acc.weight_sum;
         const rv2 = acc.weighted_v2 / acc.weight_sum;
-        const rratio = rv1 / rv2;
-        acc.failed = rratio < 0.95;
+        const rratio = harness.computeSpeedRatio(rv1, rv2);
+        const cls = harness.classifyRowSpeed(rv1, rv2, acc.weight_sum);
+        acc.failed = (cls == .fail_row_loss_over_1ms or cls == .fail_invalid_timing);
         std.debug.print(
             "  [ROW-WEIGHTED] L{d} {s} ({s}) calls={d:.0} | v1={d:.2}us v2={d:.2}us ratio={d:.3}x | {s} (0-ULP)\n",
-            .{ row.record_line, row.base_name, v2_id, acc.weight_sum, rv1, rv2, rratio, if (!acc.failed) "PASS" else "FAIL (<0.95x)" },
+            .{ row.record_line, row.base_name, v2_id, acc.weight_sum, rv1, rv2, rratio, harness.speedClassTag(cls) },
         );
     }
     return acc;
+}
+
+/// Standalone 15-row QSA served-dispatch verification, f64/domain/mutant suite, and
+/// shared-harness `SpeedGateTracker` summary (`gpu-qsa-parity:` / `gpu-qsa-abba:`).
+pub fn runQsaPerRowVerification(comptime run_timing: bool) !void {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.UnsupportedDevice;
+    var arena = try ctx.createArena(768 * 1024 * 1024);
+    defer arena.deinit();
+
+    const mode_label: []const u8 = if (run_timing) "0-ULP + Count-Weighted A/B/B/A" else "0-ULP Parity Only";
+    std.debug.print(
+        "\n=== TurboNAX QSA Served-Dispatch 15-Row Verification ({s}; qs.custom_kernel.generateSource over verbatim src/attention/qsa.metal) ===\n",
+        .{mode_label},
+    );
+
+    var gate: harness.SpeedGateTracker = .{};
+    var qsa_rows: usize = 0;
+    for (table.ROWS) |row| {
+        if (!isQsaFamily(row.family)) continue;
+        const v2_id = row.v2_graph orelse return error.MissingQsaV2Graph;
+        const qres = try runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing);
+        qsa_rows += 1;
+        if (run_timing) {
+            const rv1 = if (qres.weight_sum > 0.0) qres.weighted_v1 / qres.weight_sum else std.math.nan(f64);
+            const rv2 = if (qres.weight_sum > 0.0) qres.weighted_v2 / qres.weight_sum else std.math.nan(f64);
+            _ = gate.recordRow(row.record_line, row.base_name, v2_id, rv1, rv2, qres.weight_sum);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 15), qsa_rows);
+    try runQsaSyntheticAndOracleTests(allocator, &ctx, &arena);
+    if (run_timing) {
+        try gate.finish(15, "QSA-15ROW");
+    }
+    std.debug.print("[QSA-SERVED-COMPLETE] qsa_rows_verified={d}/15 PASS\n", .{qsa_rows});
 }
 
 /// Synthetic boundary, #33 A2/A4/A5/A6/B1, independent CPU f64 oracle, and BOTH latent
@@ -1855,8 +1856,8 @@ fn runQsaDomainCoverageVsV1(
             const written_blk: usize = @min(@as(usize, nb), @as(usize, @intCast((((@as(u64, @intCast(sg_lim)) - 1) / 4) / 32 + 1) * 32)));
             for (0..written_blk) |b| try std.testing.expectEqual(s1[r * nb + b], s2[r * nb + b]);
             for (written_blk..nb) |b| {
-                try std.testing.expectEqual(SENTINEL_U16_V1, s1[r * nb + b]);
-                try std.testing.expectEqual(SENTINEL_U16_V2, s2[r * nb + b]);
+                try std.testing.expectEqual(harness.SENTINEL_BF16_V1, s1[r * nb + b]);
+                try std.testing.expectEqual(harness.SENTINEL_BF16_V2, s2[r * nb + b]);
             }
         }
         try assertGuardUntouched(o1.raw, @as(usize, rows_q) * nb, 1);
@@ -2080,41 +2081,6 @@ fn runQsaDomainCoverageVsV1(
     std.debug.print("[QSA-DOMAIN-COVERAGE-VS-V1] strided/capacity views, kvprep pad 65..67, score R<Q, select stream nb=9000, prefill odd/padded, decode tails 0..3+sparse 0-ULP PASS\n", .{});
 }
 
-fn tensorsBitEqual(a: qs.Tensor, b: qs.Tensor) !bool {
-    if (a.dtype != b.dtype or a.elemCount() != b.elemCount()) return false;
-    return switch (a.dtype) {
-        .bfloat16, .float16 => std.mem.eql(u16, a.hostSlice(u16).?, b.hostSlice(u16).?),
-        .float32, .int32, .uint32 => std.mem.eql(u32, a.hostSlice(u32).?, b.hostSlice(u32).?),
-        .int8 => std.mem.eql(i8, a.hostSlice(i8).?, b.hostSlice(i8).?),
-        else => error.UnsupportedDType,
-    };
-}
-
-fn compileMutatedV2Pso(
-    allocator: std.mem.Allocator,
-    ctx: *qs.Context,
-    bundle: qs.KernelBundle,
-    needle: []const u8,
-    replacement: []const u8,
-) !qs.Pipeline {
-    const src = bundle.msl_source orelse return error.MissingMslSource;
-    const clean_fn: []const u8 = bundle.fn_name_z;
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, src, needle));
-    const mut_body = try std.mem.replaceOwned(u8, allocator, src, needle, replacement);
-    defer allocator.free(mut_body);
-
-    const mut_fn_z = try std.fmt.allocPrintSentinel(allocator, "mut_{s}", .{clean_fn}, 0);
-    defer allocator.free(mut_fn_z);
-    const mut_src = try std.mem.replaceOwned(u8, allocator, mut_body, clean_fn, mut_fn_z);
-    defer allocator.free(mut_src);
-
-    return ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = mut_fn_z,
-        .msl_source = mut_src,
-        .math_mode = bundle.math_mode,
-    });
-}
-
 fn dispatchRawPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -2140,6 +2106,55 @@ fn dispatchRawPso(
     try enc.launchThreadgroups(ticket, grid, tg);
 }
 
+fn runQsaHarnessMutant(
+    comptime ParamsT: type,
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    label: []const u8,
+    bundle: qs.KernelBundle,
+    patch: harness.MutantPatch,
+    outputs: []const harness.OutputPair,
+    killed_outputs: []const harness.OutputKillReq,
+    ro_bufs: []const qs.Tensor,
+    rw_bufs: []const qs.Tensor,
+    params: ParamsT,
+    grid: [3]u32,
+    tg: [3]u32,
+) !void {
+    const RawMutCtx = struct {
+        ro: []const qs.Tensor,
+        rw: []const qs.Tensor,
+        p: ParamsT,
+        g: [3]u32,
+        t: [3]u32,
+    };
+    const msl_src = bundle.msl_source orelse return error.MissingMslSource;
+    try harness.runGpuMutantSuite(
+        RawMutCtx,
+        allocator,
+        ctx,
+        label,
+        bundle.fn_name_z,
+        msl_src,
+        bundle.math_mode,
+        outputs,
+        &.{.{
+            .patch = patch,
+            .killed_outputs = killed_outputs,
+        }},
+        .{ .ro = ro_bufs, .rw = rw_bufs, .p = params, .g = grid, .t = tg },
+        struct {
+            fn run(c: *qs.Context, pso: qs.Pipeline, u: RawMutCtx) !void {
+                var cb = try c.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try dispatchRawPso(&enc, pso, u.ro, u.rw, ParamsT, &u.p, u.g, u.t);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+        }.run,
+    );
+}
+
 fn runQsaKernelMutantTests(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
@@ -2147,7 +2162,7 @@ fn runQsaKernelMutantTests(
 ) !void {
     var killed: usize = 0;
 
-    // M1: QsaPrepIdxQCore (`qsa_prep_idx_q_bf16`) — core-math RMS rsqrt divisor mutation, positive control + v1 kill.
+    // M1: QsaPrepIdxQCore (`qsa_prep_idx_q_bf16`) — core-math RMS rsqrt divisor mutation via shared harness.
     {
         try arena.reset();
         const row = try findRowByLine(234);
@@ -2169,48 +2184,42 @@ fn runQsaKernelMutantTests(
         ps[4] = 1;
         ps[5] = 0;
         const out_v1 = try allocGuarded(arena, &.{ 1, 4, n_q, 128 }, .bfloat16, 1);
-        const out_pos = try allocGuarded(arena, &.{ 1, 4, n_q, 128 }, .bfloat16, 2);
-        const out_mut = try allocGuarded(arena, &.{ 1, 4, n_q, 128 }, .bfloat16, 2);
+        const out_v2 = try allocGuarded(arena, &.{ 1, 4, n_q, 128 }, .bfloat16, 2);
         const ins_v1 = [_]qs.Tensor{ qk, q_norm, pos, v1_params };
         const outs_v1 = [_]qs.Tensor{out_v1.view};
         var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &.{ "QK", "QNORM", "POS", "PARAMS" }, &.{"OUT"}, &ins_v1, &outs_v1, &.{.{ .name = "QNORM_T", .value = .{ .dtype = .bfloat16 } }}, false);
         defer v1.deinit(allocator);
-
-        const pso_clean = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.prep.PREP_IDX_Q_BUNDLE);
-        const pso_m = try compileMutatedV2Pso(
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ n_q * 128, 1, 1 }, .{ 128, 1, 1 }, null);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try runQsaHarnessMutant(
+            qsa.graphs.PrepIdxQParams,
             allocator,
             ctx,
+            "qsa_prep_idx_q",
             qsa.prep.PREP_IDX_Q_BUNDLE,
-            "const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 128.0f) + eps);",
-            "const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 64.0f) + eps);",
+            .{
+                .name = "prep_idx_q_rms_div",
+                .site_class = .sign_or_scale,
+                .needle = "const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 128.0f) + eps);",
+                .replacement = "const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 64.0f) + eps);",
+            },
+            &.{.{ .name = "out", .v1 = out_v1, .v2 = out_v2 }},
+            &.{.{ .output_idx = 0, .min_kills = 1 }},
+            &.{ qk, q_norm, pos },
+            &.{out_v2.view},
+            .{ .n_q = n_q, .rope_dims = 64, .rope_theta = theta, .eps = eps, .use_offset = 1, .offset = 0, .qk_s1 = 640, .qk_s2 = 1, .pos_s0 = 1 },
+            .{ n_q, 1, 1 },
+            .{ 128, 1, 1 },
         );
-        const p: qsa.graphs.PrepIdxQParams = .{
-            .n_q = n_q,
-            .rope_dims = 64,
-            .rope_theta = theta,
-            .eps = eps,
-            .use_offset = 1,
-            .offset = 0,
-            .qk_s1 = 640,
-            .qk_s2 = 1,
-            .pos_s0 = 1,
-        };
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ n_q * 128, 1, 1 }, .{ 128, 1, 1 }, null);
-        try dispatchRawPso(&enc, pso_clean, &.{ qk, q_norm, pos }, &.{out_pos.view}, qsa.graphs.PrepIdxQParams, &p, .{ n_q, 1, 1 }, .{ 128, 1, 1 });
-        try dispatchRawPso(&enc, pso_m, &.{ qk, q_norm, pos }, &.{out_mut.view}, qsa.graphs.PrepIdxQParams, &p, .{ n_q, 1, 1 }, .{ 128, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-        try expectBytesEqual(out_v1.view, out_pos.view);
-        try std.testing.expect(!try tensorsBitEqual(out_v1.view, out_mut.view));
-        try assertGuardUntouched(out_v1.raw, @as(usize, 4) * n_q * 128, 1);
-        try assertGuardUntouched(out_pos.raw, @as(usize, 4) * n_q * 128, 2);
-        try assertGuardUntouched(out_mut.raw, @as(usize, 4) * n_q * 128, 2);
         killed += 1;
     }
 
-    // M2: QsaKvStatsPartCore (`qsa_kvstats_part_bf16`) — core-math warp-row reduction truncation, positive control + v1 kill.
+    // M2: QsaKvStatsPartCore (`qsa_kvstats_part_bf16`) — core-math warp-row reduction truncation via shared harness.
     {
         try arena.reset();
         const row = try findRowByLine(254);
@@ -2223,48 +2232,42 @@ fn runQsaKernelMutantTests(
         v1_params.hostSlice(i32).?[0] = 64;
         v1_params.hostSlice(i32).?[1] = 1;
         const part_v1 = try allocGuarded(arena, &.{ 2, 2, 1, 256 }, .float32, 1);
-        const part_pos = try allocGuarded(arena, &.{ 2, 2, 1, 256 }, .float32, 2);
-        const part_mut = try allocGuarded(arena, &.{ 2, 2, 1, 256 }, .float32, 2);
+        const part_v2 = try allocGuarded(arena, &.{ 2, 2, 1, 256 }, .float32, 2);
         const ins_v1 = [_]qs.Tensor{ k_t, v_t, v1_params };
         const outs_v1 = [_]qs.Tensor{part_v1.view};
         var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &.{ "k", "v", "params" }, &.{"part"}, &ins_v1, &outs_v1, &.{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }}, false);
         defer v1.deinit(allocator);
-
-        const pso_clean = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.prep.KVSTATS_PART_BUNDLE);
-        const pso_m = try compileMutatedV2Pso(
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 32, 32, 1 }, .{ 32, 8, 1 }, null);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try runQsaHarnessMutant(
+            qsa.graphs.KvStatsPartParams,
             allocator,
             ctx,
+            "qsa_kvstats_part",
             qsa.prep.KVSTATS_PART_BUNDLE,
-            "for (uint r = 1u; r < 8u; ++r) res += sm[r * 256u + col];",
-            "for (uint r = 1u; r < 4u; ++r) res += sm[r * 256u + col];",
+            .{
+                .name = "kvstats_part_red_trunc",
+                .site_class = .reduction,
+                .needle = "for (uint r = 1u; r < 8u; ++r) res += sm[r * 256u + col];",
+                .replacement = "for (uint r = 1u; r < 4u; ++r) res += sm[r * 256u + col];",
+            },
+            &.{.{ .name = "part", .v1 = part_v1, .v2 = part_v2 }},
+            &.{.{ .output_idx = 0, .min_kills = 1 }},
+            &.{ k_t, v_t },
+            &.{part_v2.view},
+            .{ .hkv = 2, .k_len = 64, .n_splits = 1, .k_s1 = 64 * 256, .k_s2 = 256, .k_s3 = 1, .v_s1 = 64 * 256, .v_s2 = 256, .v_s3 = 1 },
+            .{ 1, 4, 1 },
+            .{ 32, 8, 1 },
         );
-        const p: qsa.graphs.KvStatsPartParams = .{
-            .hkv = 2,
-            .k_len = 64,
-            .n_splits = 1,
-            .k_s1 = 64 * 256,
-            .k_s2 = 256,
-            .k_s3 = 1,
-            .v_s1 = 64 * 256,
-            .v_s2 = 256,
-            .v_s3 = 1,
-        };
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 32, 32, 1 }, .{ 32, 8, 1 }, null);
-        try dispatchRawPso(&enc, pso_clean, &.{ k_t, v_t }, &.{part_pos.view}, qsa.graphs.KvStatsPartParams, &p, .{ 1, 4, 1 }, .{ 32, 8, 1 });
-        try dispatchRawPso(&enc, pso_m, &.{ k_t, v_t }, &.{part_mut.view}, qsa.graphs.KvStatsPartParams, &p, .{ 1, 4, 1 }, .{ 32, 8, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-        try expectBytesEqual(part_v1.view, part_pos.view);
-        try std.testing.expect(!try tensorsBitEqual(part_v1.view, part_mut.view));
-        try assertGuardUntouched(part_v1.raw, 2 * 2 * 256, 1);
-        try assertGuardUntouched(part_pos.raw, 2 * 2 * 256, 2);
-        try assertGuardUntouched(part_mut.raw, 2 * 2 * 256, 2);
         killed += 1;
     }
 
-    // M3: QsaKvStatsMergeCore (`qsa_kvstats_merge_f32`) — core-math mean divisor mutation, positive control + v1 kill.
+    // M3: QsaKvStatsMergeCore (`qsa_kvstats_merge_f32`) — core-math mean divisor mutation via shared harness.
     {
         try arena.reset();
         const row = try findRowByLine(253);
@@ -2276,41 +2279,43 @@ fn runQsaKernelMutantTests(
         v1_params.hostSlice(i32).?[1] = 1;
         const km_v1 = try allocGuarded(arena, &.{ 1, 2, 256 }, .float32, 1);
         const vm_v1 = try allocGuarded(arena, &.{ 1, 2, 256 }, .float32, 1);
-        const km_pos = try allocGuarded(arena, &.{ 1, 2, 256 }, .float32, 2);
-        const vm_pos = try allocGuarded(arena, &.{ 1, 2, 256 }, .float32, 2);
-        const km_mut = try allocGuarded(arena, &.{ 1, 2, 256 }, .float32, 2);
-        const vm_mut = try allocGuarded(arena, &.{ 1, 2, 256 }, .float32, 2);
+        const km_v2 = try allocGuarded(arena, &.{ 1, 2, 256 }, .float32, 2);
+        const vm_v2 = try allocGuarded(arena, &.{ 1, 2, 256 }, .float32, 2);
         const ins_v1 = [_]qs.Tensor{ part, v1_params };
         const outs_v1 = [_]qs.Tensor{ km_v1.view, vm_v1.view };
         var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &.{ "part", "params" }, &.{ "k_mu", "vm" }, &ins_v1, &outs_v1, &.{}, false);
         defer v1.deinit(allocator);
-
-        const pso_clean = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.prep.KVSTATS_MERGE_BUNDLE);
-        const pso_m = try compileMutatedV2Pso(
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 256, 2, 1 }, .{ 256, 1, 1 }, null);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try runQsaHarnessMutant(
+            qsa.graphs.KvStatsMergeParams,
             allocator,
             ctx,
+            "qsa_kvstats_merge",
             qsa.prep.KVSTATS_MERGE_BUNDLE,
-            "const float denom = float(metal::max(k_len, 1u));",
-            "const float denom = float(metal::max(k_len, 1u)) * 2.0f;",
+            .{
+                .name = "kvstats_merge_denom_2x",
+                .site_class = .sign_or_scale,
+                .needle = "const float denom = float(metal::max(k_len, 1u));",
+                .replacement = "const float denom = float(metal::max(k_len, 1u)) * 2.0f;",
+            },
+            &.{ .{ .name = "k_mu", .v1 = km_v1, .v2 = km_v2 }, .{ .name = "vm", .v1 = vm_v1, .v2 = vm_v2 } },
+            &.{.{ .output_idx = 0, .min_kills = 1 }},
+            &.{part},
+            &.{ km_v2.view, vm_v2.view },
+            .{ .hkv = 2, .k_len = 64, .n_splits = 1 },
+            .{ 1, 2, 1 },
+            .{ 256, 1, 1 },
         );
-        const p: qsa.graphs.KvStatsMergeParams = .{ .hkv = 2, .k_len = 64, .n_splits = 1 };
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 256, 2, 1 }, .{ 256, 1, 1 }, null);
-        try dispatchRawPso(&enc, pso_clean, &.{part}, &.{ km_pos.view, vm_pos.view }, qsa.graphs.KvStatsMergeParams, &p, .{ 1, 2, 1 }, .{ 256, 1, 1 });
-        try dispatchRawPso(&enc, pso_m, &.{part}, &.{ km_mut.view, vm_mut.view }, qsa.graphs.KvStatsMergeParams, &p, .{ 1, 2, 1 }, .{ 256, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-        try expectBytesEqual(km_v1.view, km_pos.view);
-        try expectBytesEqual(vm_v1.view, vm_pos.view);
-        try std.testing.expect(!try tensorsBitEqual(km_v1.view, km_mut.view));
-        try assertGuardUntouched(km_v1.raw, 512, 1);
-        try assertGuardUntouched(km_pos.raw, 512, 2);
-        try assertGuardUntouched(km_mut.raw, 512, 2);
         killed += 1;
     }
 
-    // M4: QsaKvPrep256Core (`qsa_kvprep_256_blk_bf16`) — core-math quant scale mutation on padded kv_len=17->20, positive control + v1 kill.
+    // M4: QsaKvPrep256Core (`qsa_kvprep_256_blk_bf16`) — core-math quant scale mutation via shared harness.
     {
         try arena.reset();
         const row = try findRowByLine(257);
@@ -2327,12 +2332,9 @@ fn runQsaKernelMutantTests(
         const kq_v1 = try allocGuarded(arena, &.{ 1, 2, kv_pad, 256 }, .int8, 1);
         const ks_v1 = try allocGuarded(arena, &.{2 * kv_pad}, .float32, 1);
         const vq_v1 = try allocGuarded(arena, &.{ 1, 2, kv_pad, 256 }, .int8, 1);
-        const kq_pos = try allocGuarded(arena, &.{ 1, 2, kv_pad, 256 }, .int8, 2);
-        const ks_pos = try allocGuarded(arena, &.{2 * kv_pad}, .float32, 2);
-        const vq_pos = try allocGuarded(arena, &.{ 1, 2, kv_pad, 256 }, .int8, 2);
-        const kq_mut = try allocGuarded(arena, &.{ 1, 2, kv_pad, 256 }, .int8, 2);
-        const ks_mut = try allocGuarded(arena, &.{2 * kv_pad}, .float32, 2);
-        const vq_mut = try allocGuarded(arena, &.{ 1, 2, kv_pad, 256 }, .int8, 2);
+        const kq_v2 = try allocGuarded(arena, &.{ 1, 2, kv_pad, 256 }, .int8, 2);
+        const ks_v2 = try allocGuarded(arena, &.{2 * kv_pad}, .float32, 2);
+        const vq_v2 = try allocGuarded(arena, &.{ 1, 2, kv_pad, 256 }, .int8, 2);
         const ins_v1 = [_]qs.Tensor{ k_t, v_t, k_mu, vm };
         const outs_v1 = [_]qs.Tensor{ kq_v1.view, ks_v1.view, vq_v1.view };
         const targs = [_]qs.custom_kernel.TemplateBinding{
@@ -2342,49 +2344,38 @@ fn runQsaKernelMutantTests(
         };
         var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &.{ "k", "v", "k_mu", "vm" }, &.{ "kq", "ks", "vq" }, &ins_v1, &outs_v1, &targs, false);
         defer v1.deinit(allocator);
-
-        const pso_clean = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.prep.KVPREP_256_BLK_BUNDLE);
-        const pso_m = try compileMutatedV2Pso(
+        const tgs: u32 = (2 * kv_pad + 7) / 8;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ tgs * 256, 1, 1 }, .{ 256, 1, 1 }, null);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try runQsaHarnessMutant(
+            qsa.graphs.KvPrep256Params,
             allocator,
             ctx,
+            "qsa_kvprep_256_blk",
             qsa.prep.KVPREP_256_BLK_BUNDLE,
-            "const float ksc = metal::max(amax, 1e-20f) / 127.0f;",
-            "const float ksc = metal::max(amax, 1e-20f) / 63.0f;",
+            .{
+                .name = "kvprep_ksc_div63",
+                .site_class = .quantization,
+                .needle = "const float ksc = metal::max(amax, 1e-20f) / 127.0f;",
+                .replacement = "const float ksc = metal::max(amax, 1e-20f) / 63.0f;",
+            },
+            &.{ .{ .name = "kq", .v1 = kq_v1, .v2 = kq_v2 }, .{ .name = "ks", .v1 = ks_v1, .v2 = ks_v2 }, .{ .name = "vq", .v1 = vq_v1, .v2 = vq_v2 } },
+            &.{ .{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 } },
+            &.{ k_t, v_t, k_mu, vm },
+            &.{ kq_v2.view, ks_v2.view, vq_v2.view },
+            .{ .hkv = 2, .kv_len = kv_len, .k_s1 = kv_len * 256, .k_s2 = 256, .k_s3 = 1, .v_s1 = kv_len * 256, .v_s2 = 256, .v_s3 = 1, .mu_s1 = 256, .mu_s2 = 1, .vm_s1 = 256, .vm_s2 = 1 },
+            .{ tgs, 1, 1 },
+            .{ 256, 1, 1 },
         );
-        const p: qsa.graphs.KvPrep256Params = .{
-            .hkv = 2,
-            .kv_len = kv_len,
-            .k_s1 = kv_len * 256,
-            .k_s2 = 256,
-            .k_s3 = 1,
-            .v_s1 = kv_len * 256,
-            .v_s2 = 256,
-            .v_s3 = 1,
-            .mu_s1 = 256,
-            .mu_s2 = 1,
-            .vm_s1 = 256,
-            .vm_s2 = 1,
-        };
-        const tgs: u32 = (2 * kv_pad + 7) / 8;
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ tgs * 256, 1, 1 }, .{ 256, 1, 1 }, null);
-        try dispatchRawPso(&enc, pso_clean, &.{ k_t, v_t, k_mu, vm }, &.{ kq_pos.view, ks_pos.view, vq_pos.view }, qsa.graphs.KvPrep256Params, &p, .{ tgs, 1, 1 }, .{ 256, 1, 1 });
-        try dispatchRawPso(&enc, pso_m, &.{ k_t, v_t, k_mu, vm }, &.{ kq_mut.view, ks_mut.view, vq_mut.view }, qsa.graphs.KvPrep256Params, &p, .{ tgs, 1, 1 }, .{ 256, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-        try expectBytesEqual(kq_v1.view, kq_pos.view);
-        try expectBytesEqual(ks_v1.view, ks_pos.view);
-        try expectBytesEqual(vq_v1.view, vq_pos.view);
-        try std.testing.expect(!try tensorsBitEqual(ks_v1.view, ks_mut.view));
-        try std.testing.expect(!try tensorsBitEqual(kq_v1.view, kq_mut.view));
-        try assertGuardUntouched(ks_v1.raw, 2 * kv_pad, 1);
-        try assertGuardUntouched(ks_pos.raw, 2 * kv_pad, 2);
-        try assertGuardUntouched(ks_mut.raw, 2 * kv_pad, 2);
         killed += 1;
     }
 
-    // M5: QsaScoreI8NaxCore (`qsa_score_i8_nax_nsg4_f16`) — core-math NAX FMA scale mutation, positive control + v1 kill.
+    // M5: QsaScoreI8NaxCore (`qsa_score_i8_nax_nsg4_f16`) — core-math NAX FMA scale mutation via shared harness.
     {
         try arena.reset();
         const row = try findRowByLine(263);
@@ -2401,14 +2392,13 @@ fn runQsaKernelMutantTests(
         fillPosScales(pool_s.hostSlice(f32).?, 10504);
         const ps = v1_params.hostSlice(i32).?;
         @memset(ps, 0);
-        ps[0] = 192; // causal_off so all 64 blocks are written cleanly
+        ps[0] = 192;
         ps[1] = 4;
         ps[2] = 0;
         ps[3] = @intCast(nb);
         ps[4] = @intCast(rows);
         const out_v1 = try allocGuarded(arena, &.{ 1, rows, nb }, .float16, 1);
-        const out_pos = try allocGuarded(arena, &.{ 1, rows, nb }, .float16, 2);
-        const out_mut = try allocGuarded(arena, &.{ 1, rows, nb }, .float16, 2);
+        const out_v2 = try allocGuarded(arena, &.{ 1, rows, nb }, .float16, 2);
         const ins_v1 = [_]qs.Tensor{ q_q, q_s, pool_q, pool_s, v1_params };
         const outs_v1 = [_]qs.Tensor{out_v1.view};
         const targs = [_]qs.custom_kernel.TemplateBinding{
@@ -2418,41 +2408,38 @@ fn runQsaKernelMutantTests(
         };
         var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &.{ "Q_Q", "Q_S", "POOL_Q", "POOL_S", "PARAMS" }, &.{"OUT"}, &ins_v1, &outs_v1, &targs, false);
         defer v1.deinit(allocator);
-
-        const pso_clean = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.score_select.SCORE_I8_BUNDLE);
-        const pso_m = try compileMutatedV2Pso(
+        const nsh = qsa.score_select.computeScoreI8Nsh(rows, nb);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ nsh * 128, 1, 1 }, .{ 128, 1, 1 }, null);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try runQsaHarnessMutant(
+            qsa.graphs.ScoreI8Params,
             allocator,
             ctx,
+            "qsa_score_i8_nax",
             qsa.score_select.SCORE_I8_BUNDLE,
-            "acc0[j] = metal::fma(float(metal::max(ct_c[j], 0)), qsh0 * ps0[j], acc0[j]);",
-            "acc0[j] = metal::fma(float(metal::max(ct_c[j], 0)), qsh0 * ps0[j] * 2.0f, acc0[j]);",
+            .{
+                .name = "score_i8_fma_scale2x",
+                .site_class = .sign_or_scale,
+                .needle = "acc0[j] = metal::fma(float(metal::max(ct_c[j], 0)), qsh0 * ps0[j], acc0[j]);",
+                .replacement = "acc0[j] = metal::fma(float(metal::max(ct_c[j], 0)), qsh0 * ps0[j] * 2.0f, acc0[j]);",
+            },
+            &.{.{ .name = "out", .v1 = out_v1, .v2 = out_v2 }},
+            &.{.{ .output_idx = 0, .min_kills = 1 }},
+            &.{ q_q, q_s, pool_q, pool_s },
+            &.{out_v2.view},
+            .{ .q_tot_rows = rows, .q_row_off = 0, .nb = nb, .rows = rows, .nsh = nsh, .causal_off = 192, .causal_ratio = 4 },
+            .{ nsh, 1, 1 },
+            .{ 128, 1, 1 },
         );
-        const nsh = qsa.score_select.computeScoreI8Nsh(rows, nb);
-        const p: qsa.graphs.ScoreI8Params = .{
-            .q_tot_rows = rows,
-            .q_row_off = 0,
-            .nb = nb,
-            .rows = rows,
-            .nsh = nsh,
-            .causal_off = 192,
-            .causal_ratio = 4,
-        };
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ nsh * 128, 1, 1 }, .{ 128, 1, 1 }, null);
-        try dispatchRawPso(&enc, pso_clean, &.{ q_q, q_s, pool_q, pool_s }, &.{out_pos.view}, qsa.graphs.ScoreI8Params, &p, .{ nsh, 1, 1 }, .{ 128, 1, 1 });
-        try dispatchRawPso(&enc, pso_m, &.{ q_q, q_s, pool_q, pool_s }, &.{out_mut.view}, qsa.graphs.ScoreI8Params, &p, .{ nsh, 1, 1 }, .{ 128, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-        try expectBytesEqual(out_v1.view, out_pos.view);
-        try std.testing.expect(!try tensorsBitEqual(out_v1.view, out_mut.view));
-        try assertGuardUntouched(out_v1.raw, rows * nb, 1);
-        try assertGuardUntouched(out_pos.raw, rows * nb, 2);
-        try assertGuardUntouched(out_mut.raw, rows * nb, 2);
         killed += 1;
     }
 
-    // M6: QsaSelectPackedCore (`qsa_select_packed_f16_t512_k512_d8`) — core-math radix digit shift mutation, positive control + v1 kill.
+    // M6: QsaSelectPackedCore (`qsa_select_packed_f16_t512_k512_d8`) — core-math radix digit shift mutation via shared harness.
     {
         try arena.reset();
         const row = try findRowByLine(274);
@@ -2465,8 +2452,7 @@ fn runQsaKernelMutantTests(
         v1_params.hostSlice(i32).?[2] = 1024;
         v1_params.hostSlice(i32).?[3] = 512;
         const ids_v1 = try allocGuarded(arena, &.{ 1, 2, 512 }, .int32, 1);
-        const ids_pos = try allocGuarded(arena, &.{ 1, 2, 512 }, .int32, 2);
-        const ids_mut = try allocGuarded(arena, &.{ 1, 2, 512 }, .int32, 2);
+        const ids_v2 = try allocGuarded(arena, &.{ 1, 2, 512 }, .int32, 2);
         const ins_v1 = [_]qs.Tensor{ scores, v1_params };
         const outs_v1 = [_]qs.Tensor{ids_v1.view};
         const targs = [_]qs.custom_kernel.TemplateBinding{
@@ -2479,33 +2465,37 @@ fn runQsaKernelMutantTests(
         };
         var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &.{ "scores", "params" }, &.{"ids"}, &ins_v1, &outs_v1, &targs, false);
         defer v1.deinit(allocator);
-
-        const sel_bundle = qsa.score_select.SelectPackedPolicy.f16_t512_k512_d8.bundle();
-        const pso_clean = try ctx.pipelines.getOrCompileBundle(ctx.dev, sel_bundle);
-        const pso_m = try compileMutatedV2Pso(
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 512, 2, 1 }, .{ 512, 1, 1 }, null);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try runQsaHarnessMutant(
+            qsa.graphs.SelectPackedParams,
             allocator,
             ctx,
-            sel_bundle,
-            "const uint shift = MAX_BITS - fixed - width;",
-            "const uint shift = (MAX_BITS - fixed - width) ^ 1u;",
+            "qsa_select_packed",
+            qsa.score_select.SelectPackedPolicy.f16_t512_k512_d8.bundle(),
+            .{
+                .name = "select_packed_radix_shift",
+                .site_class = .indexing,
+                .needle = "const uint shift = MAX_BITS - fixed - width;",
+                .replacement = "const uint shift = (MAX_BITS - fixed - width) ^ 1u;",
+            },
+            &.{.{ .name = "ids", .v1 = ids_v1, .v2 = ids_v2 }},
+            &.{.{ .output_idx = 0, .min_kills = 1 }},
+            &.{scores},
+            &.{ids_v2.view},
+            .{ .seq_len = 2, .nb = 1024, .q_offset = 4096, .ratio = 4 },
+            .{ 1, 2, 1 },
+            .{ 512, 1, 1 },
         );
-        const p: qsa.graphs.SelectPackedParams = .{ .seq_len = 2, .nb = 1024, .q_offset = 4096, .ratio = 4 };
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 512, 2, 1 }, .{ 512, 1, 1 }, null);
-        try dispatchRawPso(&enc, pso_clean, &.{scores}, &.{ids_pos.view}, qsa.graphs.SelectPackedParams, &p, .{ 1, 2, 1 }, .{ 512, 1, 1 });
-        try dispatchRawPso(&enc, pso_m, &.{scores}, &.{ids_mut.view}, qsa.graphs.SelectPackedParams, &p, .{ 1, 2, 1 }, .{ 512, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-        try expectBytesEqual(ids_v1.view, ids_pos.view);
-        try std.testing.expect(!try tensorsBitEqual(ids_v1.view, ids_mut.view));
-        try assertGuardUntouched(ids_v1.raw, 2 * 512, 1);
-        try assertGuardUntouched(ids_pos.raw, 2 * 512, 2);
-        try assertGuardUntouched(ids_mut.raw, 2 * 512, 2);
         killed += 1;
     }
 
-    // M7: QsaPrefillNaxI8PairedCore (`qsa_prefill_nax_i8_paired_m11_bf16`) — core-math LOG127 softmax quant shift mutation, positive control + v1 kill.
+    // M7: QsaPrefillNaxI8PairedCore (`qsa_prefill_nax_i8_paired_m11_bf16`) — core-math LOG127 softmax quant shift via shared harness.
     {
         try arena.reset();
         const row = try findRowByLine(258);
@@ -2537,8 +2527,7 @@ fn runQsaKernelMutantTests(
         ps[6] = @intCast(kv_len / 4);
         ps[7] = 0;
         const out_v1 = try allocGuarded(arena, &.{ 1, 16, q_len, 256 }, .bfloat16, 1);
-        const out_pos = try allocGuarded(arena, &.{ 1, 16, q_len, 256 }, .bfloat16, 2);
-        const out_mut = try allocGuarded(arena, &.{ 1, 16, q_len, 256 }, .bfloat16, 2);
+        const out_v2 = try allocGuarded(arena, &.{ 1, 16, q_len, 256 }, .bfloat16, 2);
         const ins_v1 = [_]qs.Tensor{ q_q, q_s, k_q, k_s, v_q, vm, blocks, v1_params };
         const outs_v1 = [_]qs.Tensor{out_v1.view};
         const targs = [_]qs.custom_kernel.TemplateBinding{
@@ -2554,44 +2543,37 @@ fn runQsaKernelMutantTests(
         };
         var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &.{ "q_q", "q_s", "k_q", "k_s", "v_q", "vm", "blocks", "params" }, &.{"out"}, &ins_v1, &outs_v1, &targs, false);
         defer v1.deinit(allocator);
-
-        const pso_clean = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.prefill.PREFILL_NAX_I8_PAIRED_BUNDLE);
-        const pso_m = try compileMutatedV2Pso(
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ (q_len / 2) * 128, 2, 1 }, .{ 128, 1, 1 }, null);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try runQsaHarnessMutant(
+            qsa.graphs.PrefillNaxI8PairedParams,
             allocator,
             ctx,
+            "qsa_prefill_nax_i8_paired",
             qsa.prefill.PREFILL_NAX_I8_PAIRED_BUNDLE,
-            "const float off = mb_ok ? (LOG127 - mb) : -100.0f;",
-            "const float off = mb_ok ? (LOG127 - mb - 1.0f) : -100.0f;",
+            .{
+                .name = "prefill_log127_shift",
+                .site_class = .quantization,
+                .needle = "const float off = mb_ok ? (LOG127 - mb) : -100.0f;",
+                .replacement = "const float off = mb_ok ? (LOG127 - mb - 1.0f) : -100.0f;",
+            },
+            &.{.{ .name = "out", .v1 = out_v1, .v2 = out_v2 }},
+            &.{.{ .output_idx = 0, .min_kills = 1 }},
+            &.{ q_q, q_s, k_q, k_s, v_q, blocks, vm },
+            &.{out_v2.view},
+            .{ .q_len = q_len, .offset = 12, .k_len = kv_len, .kb = 512, .scale = scale, .h_blk_stride = kv_len / 4, .bl_s1 = 512, .bl_s2 = 1, .vm_s1 = 256, .vm_s2 = 1 },
+            .{ q_len / 2, 2, 1 },
+            .{ 128, 1, 1 },
         );
-        const p: qsa.graphs.PrefillNaxI8PairedParams = .{
-            .q_len = q_len,
-            .offset = 12,
-            .k_len = kv_len,
-            .kb = 512,
-            .scale = scale,
-            .h_blk_stride = kv_len / 4,
-            .bl_s1 = 512,
-            .bl_s2 = 1,
-            .vm_s1 = 256,
-            .vm_s2 = 1,
-        };
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ (q_len / 2) * 128, 2, 1 }, .{ 128, 1, 1 }, null);
-        try dispatchRawPso(&enc, pso_clean, &.{ q_q, q_s, k_q, k_s, v_q, blocks, vm }, &.{out_pos.view}, qsa.graphs.PrefillNaxI8PairedParams, &p, .{ q_len / 2, 2, 1 }, .{ 128, 1, 1 });
-        try dispatchRawPso(&enc, pso_m, &.{ q_q, q_s, k_q, k_s, v_q, blocks, vm }, &.{out_mut.view}, qsa.graphs.PrefillNaxI8PairedParams, &p, .{ q_len / 2, 2, 1 }, .{ 128, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-        try expectBytesEqual(out_v1.view, out_pos.view);
-        try std.testing.expect(!try tensorsBitEqual(out_v1.view, out_mut.view));
-        try assertGuardUntouched(out_v1.raw, 16 * q_len * 256, 1);
-        try assertGuardUntouched(out_pos.raw, 16 * q_len * 256, 2);
-        try assertGuardUntouched(out_mut.raw, 16 * q_len * 256, 2);
         killed += 1;
     }
 
-    // M8: QsaDecodePartsCore (`qsa_decode_parts_gqa8_ch32_bf16`) — core-math split-offset `blk_base = 0`
-    //     bug class on DENSE `nsel = 512` blocks (proves splits 1..63 gather indexing!), positive control + v1 kill.
+    // M8: QsaDecodePartsCore (`qsa_decode_parts_gqa8_ch32_bf16`) — core-math split-offset `blk_base = 0` via shared harness.
     {
         try arena.reset();
         const row = try findRowByLine(262);
@@ -2616,10 +2598,8 @@ fn runQsaKernelMutantTests(
         ps[5] = 64;
         const pa_v1 = try allocGuarded(arena, &.{ 16, 64, 256 }, .float32, 1);
         const pm_v1 = try allocGuarded(arena, &.{ 16, 64, 2 }, .float32, 1);
-        const pa_pos = try allocGuarded(arena, &.{ 16, 64, 256 }, .float32, 2);
-        const pm_pos = try allocGuarded(arena, &.{ 16, 64, 2 }, .float32, 2);
-        const pa_mut = try allocGuarded(arena, &.{ 16, 64, 256 }, .float32, 2);
-        const pm_mut = try allocGuarded(arena, &.{ 16, 64, 2 }, .float32, 2);
+        const pa_v2 = try allocGuarded(arena, &.{ 16, 64, 256 }, .float32, 2);
+        const pm_v2 = try allocGuarded(arena, &.{ 16, 64, 2 }, .float32, 2);
         const ins_v1 = [_]qs.Tensor{ q_t, k_t, v_t, blocks, v1_params };
         const outs_v1 = [_]qs.Tensor{ pa_v1.view, pm_v1.view };
         const targs = [_]qs.custom_kernel.TemplateBinding{
@@ -2630,48 +2610,37 @@ fn runQsaKernelMutantTests(
         };
         var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &.{ "q", "k", "v", "blocks", "params" }, &.{ "pacc", "pml" }, &ins_v1, &outs_v1, &targs, false);
         defer v1.deinit(allocator);
-
-        const pso_clean = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.decode.DECODE_PARTS_BUNDLE);
-        const pso_m = try compileMutatedV2Pso(
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 64 * 256, 2, 1 }, .{ 256, 1, 1 }, null);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try runQsaHarnessMutant(
+            qsa.graphs.DecodePartsParams,
             allocator,
             ctx,
+            "qsa_decode_parts",
             qsa.decode.DECODE_PARTS_BUNDLE,
-            "const int blk_base = j_lo >> 2;",
-            "const int blk_base = 0;",
+            .{
+                .name = "decode_parts_blk_base_zero",
+                .site_class = .indexing,
+                .needle = "const int blk_base = j_lo >> 2;",
+                .replacement = "const int blk_base = 0;",
+            },
+            &.{ .{ .name = "pacc", .v1 = pa_v1, .v2 = pa_v2 }, .{ .name = "pml", .v1 = pm_v1, .v2 = pm_v2 } },
+            &.{.{ .output_idx = 0, .min_kills = 1 }},
+            &.{ q_t, k_t, v_t, blocks },
+            &.{ pa_v2.view, pm_v2.view },
+            .{ .ratio = 4, .k_len = kv_len, .kb = 512, .scale = scale, .ns = 64, .bl_s2 = 1, .q_s1 = 256, .q_s3 = 1, .k_s1 = kv_len * 256, .k_s2 = 256, .k_s3 = 1, .v_s1 = kv_len * 256, .v_s2 = 256, .v_s3 = 1 },
+            .{ 64, 2, 1 },
+            .{ 256, 1, 1 },
         );
-        const p: qsa.graphs.DecodePartsParams = .{
-            .ratio = 4,
-            .k_len = kv_len,
-            .kb = 512,
-            .scale = scale,
-            .ns = 64,
-            .bl_s2 = 1,
-            .q_s1 = 256,
-            .q_s3 = 1,
-            .k_s1 = kv_len * 256,
-            .k_s2 = 256,
-            .k_s3 = 1,
-            .v_s1 = kv_len * 256,
-            .v_s2 = 256,
-            .v_s3 = 1,
-        };
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 64 * 256, 2, 1 }, .{ 256, 1, 1 }, null);
-        try dispatchRawPso(&enc, pso_clean, &.{ q_t, k_t, v_t, blocks }, &.{ pa_pos.view, pm_pos.view }, qsa.graphs.DecodePartsParams, &p, .{ 64, 2, 1 }, .{ 256, 1, 1 });
-        try dispatchRawPso(&enc, pso_m, &.{ q_t, k_t, v_t, blocks }, &.{ pa_mut.view, pm_mut.view }, qsa.graphs.DecodePartsParams, &p, .{ 64, 2, 1 }, .{ 256, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-        try expectBytesEqual(pa_v1.view, pa_pos.view);
-        try expectBytesEqual(pm_v1.view, pm_pos.view);
-        try std.testing.expect(!try tensorsBitEqual(pa_v1.view, pa_mut.view));
-        try assertGuardUntouched(pa_v1.raw, 16 * 64 * 256, 1);
-        try assertGuardUntouched(pa_pos.raw, 16 * 64 * 256, 2);
-        try assertGuardUntouched(pa_mut.raw, 16 * 64 * 256, 2);
         killed += 1;
     }
 
-    // M9: QsaDecodeMergeCore (`qsa_decode_merge_ns65_bf16`) — core-math split softmax weight exp2 mutation, positive control + v1 kill.
+    // M9: QsaDecodeMergeCore (`qsa_decode_merge_ns65_bf16`) — core-math split softmax weight exp2 mutation via shared harness.
     {
         try arena.reset();
         const row = try findRowByLine(271);
@@ -2685,8 +2654,7 @@ fn runQsaKernelMutantTests(
             pml_s[i * 2 + 1] = 1.5;
         }
         const out_v1 = try allocGuarded(arena, &.{ 1, 16, 1, 256 }, .bfloat16, 1);
-        const out_pos = try allocGuarded(arena, &.{ 1, 16, 1, 256 }, .bfloat16, 2);
-        const out_mut = try allocGuarded(arena, &.{ 1, 16, 1, 256 }, .bfloat16, 2);
+        const out_v2 = try allocGuarded(arena, &.{ 1, 16, 1, 256 }, .bfloat16, 2);
         const ins_v1 = [_]qs.Tensor{ pacc, pml };
         const outs_v1 = [_]qs.Tensor{out_v1.view};
         const targs = [_]qs.custom_kernel.TemplateBinding{
@@ -2695,32 +2663,36 @@ fn runQsaKernelMutantTests(
         };
         var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &.{ "pacc", "pml" }, &.{"out"}, &ins_v1, &outs_v1, &targs, false);
         defer v1.deinit(allocator);
-
-        const mrg_bundle = try plan.mergeBundle();
-        const pso_clean = try ctx.pipelines.getOrCompileBundle(ctx.dev, mrg_bundle);
-        const pso_m = try compileMutatedV2Pso(
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 16 * 256, 1, 1 }, .{ 256, 1, 1 }, null);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try runQsaHarnessMutant(
+            qsa.graphs.DecodeMergeParams,
             allocator,
             ctx,
-            mrg_bundle,
-            "const float w = (lv > 0.0f) ? metal::exp2(ms[s_i] - M) : 0.0f;",
-            "const float w = (lv > 0.0f) ? metal::exp2((ms[s_i] - M) * 0.5f) : 0.0f;",
+            "qsa_decode_merge",
+            try plan.mergeBundle(),
+            .{
+                .name = "decode_merge_exp2_half",
+                .site_class = .sign_or_scale,
+                .needle = "const float w = (lv > 0.0f) ? metal::exp2(ms[s_i] - M) : 0.0f;",
+                .replacement = "const float w = (lv > 0.0f) ? metal::exp2((ms[s_i] - M) * 0.5f) : 0.0f;",
+            },
+            &.{.{ .name = "out", .v1 = out_v1, .v2 = out_v2 }},
+            &.{.{ .output_idx = 0, .min_kills = 1 }},
+            &.{ pacc, pml },
+            &.{out_v2.view},
+            .{ .hq = 16 },
+            .{ 16, 1, 1 },
+            .{ 256, 1, 1 },
         );
-        const p: qsa.graphs.DecodeMergeParams = .{ .hq = 16 };
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 16 * 256, 1, 1 }, .{ 256, 1, 1 }, null);
-        try dispatchRawPso(&enc, pso_clean, &.{ pacc, pml }, &.{out_pos.view}, qsa.graphs.DecodeMergeParams, &p, .{ 16, 1, 1 }, .{ 256, 1, 1 });
-        try dispatchRawPso(&enc, pso_m, &.{ pacc, pml }, &.{out_mut.view}, qsa.graphs.DecodeMergeParams, &p, .{ 16, 1, 1 }, .{ 256, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-        try expectBytesEqual(out_v1.view, out_pos.view);
-        try std.testing.expect(!try tensorsBitEqual(out_v1.view, out_mut.view));
-        try assertGuardUntouched(out_v1.raw, 16 * 256, 1);
-        try assertGuardUntouched(out_pos.raw, 16 * 256, 2);
-        try assertGuardUntouched(out_mut.raw, 16 * 256, 2);
         killed += 1;
     }
 
     try std.testing.expectEqual(@as(usize, 9), killed);
-    std.debug.print("[QSA-KERNEL-MUTANTS] 9/9 QSA core-math GPU kernel-source mutants (positive control + v1 0-ULP kill + guards) PASS\n", .{});
+    std.debug.print("[QSA-KERNEL-MUTANTS] 9/9 QSA core-math GPU kernel-source mutants (dual-sentinel positive control + strict non-sentinel v1 kill + guards via gpu_gate_harness) PASS\n", .{});
 }

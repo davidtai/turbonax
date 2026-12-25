@@ -187,7 +187,7 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // MPP accumulators (`acc_g[32]`, `acc_u[32]`, BM=32, BN=256, NSG=8 -> CAP=32).
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
     // Grouped & Cold HINT4L MoE Stage-1 (`L9`/`L167`, `HINT4_MOE_MODE==17`): verbatim-v1-matched
-    // lane-0 store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6703-6705`).
+    // lane-0 store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6699-6701`).
     .{ "nax_int8_hint4l_moe_grouped_gemv_fast_bf16", 3 },
     .{ "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16", 3 },
     // Wave 11 Hot BF16 NAX MoE Stage-1 (`MODE 24`) & Stage-2 (`MODE 25`): verbatim-v1-matched
@@ -1885,6 +1885,221 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_w8a16_hw_gen.metal",
         .file_dir = "air_w8a16_hw_dir.metal",
         .file_mut = "air_w8a16_hw_mut.metal",
+    },
+    // Proof 42: HC Affine Q8-G64 Prefill Norm + Inject (`HcAffineQ8G64PrefillNormCore`).
+    .{
+        .name = "hc_affine_q8g64_prefill_norm_write_inj",
+        .filename = "hc_affine_q8g64_prefill_norm_write_inj_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__hc_affine_q8g64_prefill_norm_write_inj(",
+        .gen_fn = "qs_fus__hc_affine_q8g64_prefill_norm_write_inj",
+        .dir_fn = "qs_direct__hc_affine_q8g64_prefill_norm_write_inj",
+        .direct_tail =
+        \\struct QsDirectHcAffineQ8G64PrefillNormBinding {
+        \\    typedef ::qs_hooks::HcAffinePrefillNormWriteWithInjLoader in_t;
+        \\    typedef ::qs_hooks::HcAffinePrefillNormWriteWithInjStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__hc_affine_q8g64_prefill_norm_write_inj(
+        \\    QS_BUF_IN(qs_bf16, qs__op_h_in, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_norm_w, 1),
+        \\    QS_BUF_IN(qs_u32, qs__op_inject_w, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_inject_s, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_inject_b, 4),
+        \\    QS_BUF_IN(qs_bf16, qs__op_sigtab, 5),
+        \\    QS_BUF_IN(qs_bf16, qs__op_prev_out, 6),
+        \\    QS_BUF_IN(qs_bf16, qs__op_prev_inj, 7),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_xn, 8),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_h_next, 9),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_inj, 10),
+        \\    QS_PARAM(::qs_gen__hc_affine_q8g64_prefill_norm_write_inj__metal::Params, qs__params, 11)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__hc_affine_q8g64_prefill_norm_write_inj__metal::Bindings qs__b = { qs__op_h_in, qs__op_norm_w, qs__op_inject_w, qs__op_inject_s, qs__op_inject_b, qs__op_sigtab, qs__op_prev_out, qs__op_prev_inj, qs__op_xn, qs__op_h_next, qs__op_inj };
+        \\    QS_SHARED(float, qs__tg_partial, 32u) __attribute__((aligned(16)));
+        \\    QS_SHARED(float, qs__tg_ipart, 64u) __attribute__((aligned(16)));
+        \\    ::qs_cores::HcAffineQ8G64PrefillNormCore::template run<QsDirectHcAffineQ8G64PrefillNormBinding>(qs__b, qs__params, qs__tg_partial, qs__tg_ipart QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "const bfloat two = bfloat(2.0f);",
+        .mut_replacement = "const bfloat two = bfloat(3.0f);",
+        .file_gen = "air_hc_affine_q8g64_pf_norm_gen.metal",
+        .file_dir = "air_hc_affine_q8g64_pf_norm_dir.metal",
+        .file_mut = "air_hc_affine_q8g64_pf_norm_mut.metal",
+    },
+    // Proof 41: HC Affine Q8-G64 Prefill Up+Mix NAX (`HcAffineQ8G64PrefillUpMixCore`).
+    .{
+        .name = "hc_affine_q8g64_prefill_upmix",
+        .filename = "hc_affine_q8g64_prefill_upmix_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__hc_affine_q8g64_prefill_upmix(",
+        .gen_fn = "qs_fus__hc_affine_q8g64_prefill_upmix",
+        .dir_fn = "qs_direct__hc_affine_q8g64_prefill_upmix",
+        .direct_tail =
+        \\struct QsDirectHcAffineQ8G64PrefillUpMixBinding {
+        \\    typedef ::qs_hooks::HcAffineQ8PrefillUpMixLoader in_t;
+        \\    typedef ::qs_hooks::HcAffineQ8PrefillUpMixStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__hc_affine_q8g64_prefill_upmix(
+        \\    QS_BUF_IN(qs_bf16, qs__op_act, 0),
+        \\    QS_BUF_IN(qs_u32, qs__op_up_w, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_up_s, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_up_b, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_xn, 4),
+        \\    QS_BUF_IN(qs_bf16, qs__op_sigtab, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_mixed, 6),
+        \\    QS_PARAM(::qs_gen__hc_affine_q8g64_prefill_upmix__metal::Params, qs__params, 7)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__hc_affine_q8g64_prefill_upmix__metal::Bindings qs__b = { qs__op_act, qs__op_up_w, qs__op_up_s, qs__op_up_b, qs__op_xn, qs__op_sigtab, qs__op_mixed };
+        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 4608u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_native_bf16, qs__tg_half01, 1024u) __attribute__((aligned(16)));
+        \\    ::qs_cores::HcAffineQ8G64PrefillUpMixCore::template run<QsDirectHcAffineQ8G64PrefillUpMixBinding>(qs__b, qs__params, qs__tg_ws, qs__tg_half01 QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = " * 0.25f",
+        .mut_replacement = " * 0.50f",
+        .file_gen = "air_hc_affine_q8g64_pf_upmix_gen.metal",
+        .file_dir = "air_hc_affine_q8g64_pf_upmix_dir.metal",
+        .file_mut = "air_hc_affine_q8g64_pf_upmix_mut.metal",
+    },
+    // Proof 44: MoE Prefill Route Scan + Active-Tile Builder (`NaxBf16MoePrefillRouteScanTilesCore`).
+    .{
+        .name = "nax_bf16_moe_prefill_route_scan_tiles",
+        .filename = "nax_bf16_moe_prefill_route_scan_tiles_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_prefill_route_scan_tiles(",
+        .gen_fn = "qs_fus__nax_bf16_moe_prefill_route_scan_tiles",
+        .dir_fn = "qs_direct__nax_bf16_moe_prefill_route_scan_tiles",
+        .direct_tail =
+        \\struct QsDirectMoeRouteScanTilesBinding {
+        \\    typedef ::qs_hooks::NaxBf16MoeRouteScanTilesLoader in_t;
+        \\    typedef ::qs_hooks::NaxBf16MoeRouteScanTilesStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_moe_prefill_route_scan_tiles(
+        \\    QS_BUF_IN(qs_u32, qs__op_counts, 0),
+        \\    QS_BUF_OUT(qs_u32, qs__op_offsets, 1),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tiles, 2),
+        \\    QS_BUF_OUT(qs_u32, qs__op_tile_count, 3),
+        \\    QS_PARAM(::qs_gen__nax_bf16_moe_prefill_route_scan_tiles__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_moe_prefill_route_scan_tiles__metal::Bindings qs__b = { qs__op_counts, qs__op_offsets, qs__op_tiles, qs__op_tile_count };
+        \\    QS_SHARED(qs_u32, qs__tg_totals, 256u) __attribute__((aligned(16)));
+        \\    QS_SHARED(qs_u32, qs__tg_ntiles, 256u) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxBf16MoePrefillRouteScanTilesCore::template run<QsDirectMoeRouteScanTilesBinding>(qs__b, qs__params, qs__tg_totals, qs__tg_ntiles QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "Store::storeTileCount(b, total_tiles);",
+        .mut_replacement = "Store::storeTileCount(b, total_tiles + 1u);",
+        .file_gen = "air_moe_pf_scan_gen.metal",
+        .file_dir = "air_moe_pf_scan_dir.metal",
+        .file_mut = "air_moe_pf_scan_mut.metal",
+    },
+    // Proof 41: MoE Compact Active-Tile Q4-G64 Gate+Up SwiGLU (`NaxBf16MoeCompactQ4G64Core`).
+    .{
+        .name = "nax_bf16_moe_compact_q4_g64_gateup_swiglu",
+        .filename = "nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu(",
+        .gen_fn = "qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu",
+        .dir_fn = "qs_direct__nax_bf16_moe_compact_q4_g64_gateup_swiglu",
+        .direct_tail =
+        \\struct QsDirectMoeCompactQ4GateUpBinding {
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4GateUpSwigluLoader in_t;
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4GateUpSwigluStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_moe_compact_q4_g64_gateup_swiglu(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x, 0),
+        \\    QS_BUF_IN(qs_u32, qs__op_w_q, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_s, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_b, 3),
+        \\    QS_BUF_IN(qs_u32, qs__op_tiles, 4),
+        \\    QS_BUF_IN(qs_u32, qs__op_tile_count, 5),
+        \\    QS_BUF_IN(qs_u32, qs__op_row_map, 6),
+        \\    QS_BUF_IN(qs_bf16, qs__op_sigtab, 7),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y, 8),
+        \\    QS_PARAM(::qs_gen__nax_bf16_moe_compact_q4_g64_gateup_swiglu__metal::Params, qs__params, 9)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_moe_compact_q4_g64_gateup_swiglu__metal::Bindings qs__b = { qs__op_x, qs__op_w_q, qs__op_w_s, qs__op_w_b, qs__op_tiles, qs__op_tile_count, qs__op_row_map, qs__op_sigtab, qs__op_y };
+        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 4608u) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxBf16MoeCompactQ4G64Core::template run<QsDirectMoeCompactQ4GateUpBinding>(qs__b, qs__params, qs__tg_ws QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(a0 * bfloat(u4[0]))",
+        .mut_replacement = "bfloat(a0 * bfloat(u4[0]) + bfloat(1.0f))",
+        .file_gen = "air_moe_pf_gu_gen.metal",
+        .file_dir = "air_moe_pf_gu_dir.metal",
+        .file_mut = "air_moe_pf_gu_mut.metal",
+    },
+    // Proof 42: MoE Compact Active-Tile Q4-G64 Down (`NaxBf16MoeCompactQ4G64Core`).
+    .{
+        .name = "nax_bf16_moe_compact_q4_g64_down",
+        .filename = "nax_bf16_moe_compact_q4_g64_down_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_compact_q4_g64_down(",
+        .gen_fn = "qs_fus__nax_bf16_moe_compact_q4_g64_down",
+        .dir_fn = "qs_direct__nax_bf16_moe_compact_q4_g64_down",
+        .direct_tail =
+        \\struct QsDirectMoeCompactQ4DownBinding {
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4DownLoader in_t;
+        \\    typedef ::qs_hooks::NaxBf16MoeCompactQ4DownStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_moe_compact_q4_g64_down(
+        \\    QS_BUF_IN(qs_bf16, qs__op_x, 0),
+        \\    QS_BUF_IN(qs_u32, qs__op_w_q, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_s, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_b, 3),
+        \\    QS_BUF_IN(qs_u32, qs__op_tiles, 4),
+        \\    QS_BUF_IN(qs_u32, qs__op_tile_count, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y, 6),
+        \\    QS_PARAM(::qs_gen__nax_bf16_moe_compact_q4_g64_down__metal::Params, qs__params, 7)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_moe_compact_q4_g64_down__metal::Bindings qs__b = { qs__op_x, qs__op_w_q, qs__op_w_s, qs__op_w_b, qs__op_tiles, qs__op_tile_count, qs__op_y };
+        \\    QS_SHARED(qs_native_bf16, qs__tg_ws, 4608u) __attribute__((aligned(16)));
+        \\    ::qs_cores::NaxBf16MoeCompactQ4G64Core::template run<QsDirectMoeCompactQ4DownBinding>(qs__b, qs__params, qs__tg_ws QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(v0[0])",
+        .mut_replacement = "bfloat(v0[0] + 1.0f)",
+        .file_gen = "air_moe_pf_dn_gen.metal",
+        .file_dir = "air_moe_pf_dn_dir.metal",
+        .file_mut = "air_moe_pf_dn_mut.metal",
+    },
+    // Proof 43: MoE Deterministic Gather-Reduce + Shared Gate (`NaxBf16MoeGatherReduceCore`).
+    .{
+        .name = "nax_bf16_moe_gather_reduce_shared_bf16",
+        .filename = "nax_bf16_moe_gather_reduce_shared_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_moe_gather_reduce_shared_bf16(",
+        .gen_fn = "qs_fus__nax_bf16_moe_gather_reduce_shared_bf16",
+        .dir_fn = "qs_direct__nax_bf16_moe_gather_reduce_shared_bf16",
+        .direct_tail =
+        \\struct QsDirectMoeGatherReduceSharedBinding {
+        \\    typedef ::qs_hooks::NaxBf16MoeGatherReduceSharedLoader in_t;
+        \\    typedef ::qs_hooks::NaxBf16MoeGatherReduceStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_moe_gather_reduce_shared_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_down_out, 0),
+        \\    QS_BUF_IN(qs_u32, qs__op_inv_order, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_scores, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_shared_down, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_gate_logit, 4),
+        \\    QS_BUF_IN(qs_bf16, qs__op_sigtab, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 6),
+        \\    QS_PARAM(::qs_gen__nax_bf16_moe_gather_reduce_shared_bf16__metal::Params, qs__params, 7)
+        \\    QS_METAL_MIN_TIDX_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_moe_gather_reduce_shared_bf16__metal::Bindings qs__b = { qs__op_down_out, qs__op_inv_order, qs__op_scores, qs__op_shared_down, qs__op_gate_logit, qs__op_sigtab, qs__op_y_out };
+        \\    ::qs_cores::NaxBf16MoeGatherReduceCore::template run<QsDirectMoeGatherReduceSharedBinding>(qs__b, qs__params QS_METAL_MIN_TIDX_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(acc[0] + bfloat(g * s4[0]))",
+        .mut_replacement = "bfloat(acc[0] + bfloat(g * s4[0]) + bfloat(1.0f))",
+        .file_gen = "air_moe_pf_red_gen.metal",
+        .file_dir = "air_moe_pf_red_dir.metal",
+        .file_mut = "air_moe_pf_red_mut.metal",
     },
 };
 

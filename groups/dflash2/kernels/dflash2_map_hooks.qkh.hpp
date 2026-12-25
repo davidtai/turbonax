@@ -11,6 +11,10 @@
 #ifndef QS_DFLASH2_MAP_HOOKS_QKH_HPP
 #define QS_DFLASH2_MAP_HOOKS_QKH_HPP
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+#include <metal_simdgroup>
+#endif
+
 namespace qs_hooks {
 
 template <int kStageVal>
@@ -101,7 +105,14 @@ struct Dflash2AttnMergeLoader {
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        // TG is (128, 1, 1) and D=128 is a multiple of SIMD width 32, so all lanes in every
+        // simdgroup share the exact same `row`. Broadcasting makes `ml` loads, `gmax`, `s_sp`,
+        // `fast::exp2`, and `den` simdgroup-uniform scalar ops matching v1's `tgid.y`.
+        const qs_u32 row = metal::simd_broadcast_first(ctx.col_idx >> 7u);
+#else
         const qs_u32 row = ctx.col_idx >> 7u;
+#endif
         const qs_u32 col = ctx.col_idx & 127u;
         const qs_u32 splits = ctx.qs__op_splits;
         const qs_u32 rows = ctx.qs__op_rows;

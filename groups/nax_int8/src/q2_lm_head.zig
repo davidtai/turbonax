@@ -3,7 +3,7 @@
 //!
 //! Mirrors every host refusal in `src/w8a8/hint8_decode.zig`:
 //!   - `hint8_to_q2_g64` (`L750`): `K % 256 == 0, K >= 256, N >= 1`
-//!   - `q2_g64_nax_smallm_lse{0,1}_f16` (`L116`, `L126`, `L291`, `L292`): `M in 1..16, K % 256 == 0, BN=64, NUM_TGS=ceil(VOCAB/64)`
+//!   - `q2_g64_nax_smallm_lse{0,1}_f16` (`L116`, `L126`, `L291`, `L292`): `M in 1..8` (`lse1`) or `M in 1..12` (`lse0`), `K % 256 == 0, BN=64, NUM_TGS=ceil(VOCAB/64)`
 //!   - `q2_g64_gemv_top32_bm{1,2,3}_lse{0,1}_f16` (`L173`, `L177`, `L260`, `L261`, ...): `M in 1..3, K in 256..2048, K % 256 == 0, BN=128, NUM_TGS=ceil(VOCAB/128)`
 //!   - `q2_top32_rerank_blk_{lse,nolse_k16}_f16` (`L115`, `L124`, `L153`, `L155`): `M >= 1, K % 256 == 0, TOPK in 1..32 (lse), vocab <= n_tot`
 
@@ -244,7 +244,7 @@ pub fn encodeHint8ToQ2WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: Hint8ToQ
     try enc.launchThreadgroups(v.ticket(), .{ gx, 1, 1 }, .{ 256, 1, 1 });
 }
 
-// ── 2. Q2-G64 Pass 1: NAX Small-M (`M=4..16`, `BN=64`) & GEMV (`M=1..3`, `BN=128`) ──
+// ── 2. Q2-G64 Pass 1: NAX Small-M (`M=1..8` lse1 / `M=1..12` lse0, `BN=64`) & GEMV (`M=1..3`, `BN=128`) ──
 
 pub const Q2Pass1Spec = struct {
     m_rows: u32,
@@ -333,7 +333,8 @@ fn validateQ2Pass1Common(
 }
 
 pub fn validateQ2NaxSmallM(spec: Q2Pass1Spec, x_rot: Tensor, wq_q2: Tensor, ws_q2: Tensor, wb_q2: Tensor, mask: Tensor, out_v: Tensor, out_i: Tensor, out_max_opt: ?Tensor, out_sum_opt: ?Tensor) Error!void {
-    try validateQ2Pass1Common(spec, 16, 65536, numTgsForNaxSmallM(spec.vocab), x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt);
+    const max_m: u32 = if (spec.need_lse) 8 else 12;
+    try validateQ2Pass1Common(spec, max_m, 65536, numTgsForNaxSmallM(spec.vocab), x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt);
 }
 
 pub fn encodeQ2NaxSmallMWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: Q2Pass1Spec, x_rot: Tensor, wq_q2: Tensor, ws_q2: Tensor, wb_q2: Tensor, mask: Tensor, out_v: Tensor, out_i: Tensor, out_max_opt: ?Tensor, out_sum_opt: ?Tensor) Error!void {
@@ -570,13 +571,18 @@ test "q2_lm_head: fail-closed domain, alignment, and alias checks" {
 
     try std.testing.expectEqual(@as(u32, 3880), numTgsForNaxSmallM(248320));
     try std.testing.expectEqual(@as(u32, 1940), numTgsForGemv(248320));
-    const x_rot = dummyTensor(10, 0, 7 * 2048, .float16);
+    const x_rot = dummyTensor(10, 0, 13 * 2048, .float16);
     const mask = dummyTensor(11, 0, 512, .uint8);
-    const out_v = dummyTensor(12, 0, 7 * 8 * 4, .float32);
-    const out_i = dummyTensor(13, 0, 7 * 8 * 4, .int32);
-    const out_m = dummyTensor(14, 0, 7 * 8, .float32);
-    const out_s = dummyTensor(15, 0, 7 * 8, .float32);
+    const out_v = dummyTensor(12, 0, 13 * 8 * 4, .float32);
+    const out_i = dummyTensor(13, 0, 13 * 8 * 4, .int32);
+    const out_m = dummyTensor(14, 0, 13 * 8, .float32);
+    const out_s = dummyTensor(15, 0, 13 * 8, .float32);
     try validateQ2NaxSmallM(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .has_mask = true, .need_lse = true }, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_m, out_s);
+    // Exact served domain boundaries: lse1 max_m = 8 (9 refused), lse0 max_m = 12 (13 refused).
+    try validateQ2NaxSmallM(.{ .m_rows = 8, .k_dim = 2048, .n_tot = 512, .vocab = 512, .has_mask = true, .need_lse = true }, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_m, out_s);
+    try std.testing.expectError(error.InvalidShape, validateQ2NaxSmallM(.{ .m_rows = 9, .k_dim = 2048, .n_tot = 512, .vocab = 512, .has_mask = true, .need_lse = true }, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_m, out_s));
+    try validateQ2NaxSmallM(.{ .m_rows = 12, .k_dim = 2048, .n_tot = 512, .vocab = 512, .has_mask = true, .need_lse = false }, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, null, null);
+    try std.testing.expectError(error.InvalidShape, validateQ2NaxSmallM(.{ .m_rows = 13, .k_dim = 2048, .n_tot = 512, .vocab = 512, .has_mask = true, .need_lse = false }, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, null, null));
     // Refuse NUM_TGS < 8 (v1 switches TOP_K_P1 from 4 to 32 below 8 TGs)
     try std.testing.expectError(error.InvalidShape, validateQ2NaxSmallM(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 448, .has_mask = true, .need_lse = false }, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, null, null));
     try std.testing.expectError(error.InvalidShape, validateQ2GemvTop32(.{ .m_rows = 2, .k_dim = 2048, .n_tot = 1024, .vocab = 896, .has_mask = false, .need_lse = false }, x_rot, dummyTensor(3, 0, 1024 * 512, .uint8), dummyTensor(4, 0, 1024 * 32, .float16), dummyTensor(5, 0, 1024 * 32, .float16), mask, out_v, out_i, null, null));
