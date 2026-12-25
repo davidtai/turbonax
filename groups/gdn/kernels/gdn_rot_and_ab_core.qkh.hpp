@@ -70,8 +70,8 @@ struct GdnRotAbBf16Loader {
 #endif
 };
 
-/// Parity-exact loader selecting the 256-leaf (8-element) balanced binary-tree A/B reduction shared
-/// 0-ULP with `GdnVerify1DispCore` (`N_K_SG=8` for `TL=2..4`, `N_K_SG=4` for `TL=5..8`).
+/// Parity-exact loader selecting the 128-chunk balanced binary-tree A/B reduction shared 0-ULP
+/// with `GdnVerify1DispCore` (`N_K_SG=8` for `TL=2..4`, `N_K_SG=4` for `TL=5..8`).
 struct GdnRotAbParityBf16Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
@@ -295,11 +295,11 @@ struct GdnRotAndAbCore {
             const int w_stride = 2 * HV;
             const device bfloat* w_col = InLoader::wAbColPtr(b, col0 + int(col));
             if constexpr (InLoader::kParityAb) {
-                constexpr int LEAF_K = K_CHUNK / 16; // 8 for K=2048 (256 leaves across K)
-                static_assert((K_CHUNK % 16) == 0 && (LEAF_K % 4) == 0, "GdnRotAbParityBf16Loader requires K % 1024 == 0");
-                auto run_leaf = [&](int base_k) __attribute__((always_inline)) -> float {
+                constexpr int SUB_CHUNK = K_CHUNK / 8; // 16 for K=2048 (128 chunks across K)
+                static_assert((K_CHUNK % 8) == 0 && (SUB_CHUNK % 4) == 0, "GdnRotAbParityBf16Loader requires K % 512 == 0");
+                auto run_sub = [&](int base_k) __attribute__((always_inline)) -> float {
                     float a = 0.0f;
-                    for (int k = base_k; k < base_k + LEAF_K; k += 4) {
+                    for (int k = base_k; k < base_k + SUB_CHUNK; k += 4) {
                         a = metal::fma(float(x_tg[k + 0]), float(w_col[size_t(k + 0) * size_t(w_stride)]), a);
                         a = metal::fma(float(x_tg[k + 1]), float(w_col[size_t(k + 1) * size_t(w_stride)]), a);
                         a = metal::fma(float(x_tg[k + 2]), float(w_col[size_t(k + 2) * size_t(w_stride)]), a);
@@ -307,22 +307,14 @@ struct GdnRotAndAbCore {
                     }
                     return a;
                 };
-                auto run_pair = [&](int base_k) __attribute__((always_inline)) -> float {
-                    const float lo = run_leaf(base_k);
-                    const float hi = run_leaf(base_k + LEAF_K);
-                    {
-#pragma clang fp reassociate(off)
-                        return lo + hi;
-                    }
-                };
-                const float c0 = run_pair(k_start + 0 * (2 * LEAF_K));
-                const float c1 = run_pair(k_start + 1 * (2 * LEAF_K));
-                const float c2 = run_pair(k_start + 2 * (2 * LEAF_K));
-                const float c3 = run_pair(k_start + 3 * (2 * LEAF_K));
-                const float c4 = run_pair(k_start + 4 * (2 * LEAF_K));
-                const float c5 = run_pair(k_start + 5 * (2 * LEAF_K));
-                const float c6 = run_pair(k_start + 6 * (2 * LEAF_K));
-                const float c7 = run_pair(k_start + 7 * (2 * LEAF_K));
+                const float c0 = run_sub(k_start + 0 * SUB_CHUNK);
+                const float c1 = run_sub(k_start + 1 * SUB_CHUNK);
+                const float c2 = run_sub(k_start + 2 * SUB_CHUNK);
+                const float c3 = run_sub(k_start + 3 * SUB_CHUNK);
+                const float c4 = run_sub(k_start + 4 * SUB_CHUNK);
+                const float c5 = run_sub(k_start + 5 * SUB_CHUNK);
+                const float c6 = run_sub(k_start + 6 * SUB_CHUNK);
+                const float c7 = run_sub(k_start + 7 * SUB_CHUNK);
                 float r_sum;
                 {
 #pragma clang fp reassociate(off)
