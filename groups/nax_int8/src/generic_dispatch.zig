@@ -14,6 +14,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
+const all_graphs = @import("graphs.zig");
 const graphs = @import("generic_graphs.zig");
 
 const op_contract = qs.op_contract;
@@ -199,6 +200,84 @@ fn paramsSlot(comptime root: fusion.tree.Root) u32 {
     return comptime fusion.params.deriveRootAbiLayout(root, .metal).params_buffer_index;
 }
 
+const OwnedGraphBundle = struct {
+    entry: all_graphs.GraphEntry,
+    bundle: qs.KernelBundle,
+};
+
+/// Single-owner lookup: returns both the `GraphEntry` from `graphs.GRAPHS` (the exact table
+/// `turbonax-fusion-gen` emits from) and its matching `fusion_gen` bundle from one `id`.
+fn ownedEntry(comptime id: []const u8) OwnedGraphBundle {
+    return comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var matches: usize = 0;
+        var found: ?all_graphs.GraphEntry = null;
+        for (all_graphs.GRAPHS) |entry| {
+            if (std.mem.eql(u8, entry.graph.single.id(), id)) {
+                matches += 1;
+                found = entry;
+            }
+        }
+        if (matches == 0) @compileError("graph id not owned by graphs.GRAPHS (codegen table): " ++ id);
+        if (matches > 1) @compileError("duplicate graph id in graphs.GRAPHS: " ++ id);
+        const entry = found.?;
+        const bundle: qs.KernelBundle = .{
+            .fn_name_z = @field(fusion_gen, id ++ "_metal_fn"),
+            .msl_source = @field(fusion_gen, id ++ "_metal_msl"),
+            .math_mode = @field(fusion_gen, id ++ "_metal_math_mode"),
+        };
+        assertGraphOwnsBundle(entry.graph, bundle);
+        break :blk .{ .entry = entry, .bundle = bundle };
+    };
+}
+
+/// Comptime guard proving that `g` is the exact graph in `graphs.GRAPHS` that generated `bundle`
+/// (matching unique id, root tag, core C++ symbol/header, buffer slots, and params ABI).
+fn assertGraphOwnsBundle(comptime g: fusion.tree.Graph, comptime bundle: qs.KernelBundle) void {
+    comptime {
+        @setEvalBranchQuota(200_000);
+        const root = g.single;
+        const id = root.id();
+        const expected_fn = "qs_fus__" ++ id;
+        if (!std.mem.eql(u8, bundle.fn_name_z, expected_fn)) {
+            @compileError("fusion_gen bundle fn '" ++ bundle.fn_name_z ++ "' does not match bound graph id '" ++ id ++ "'");
+        }
+        var matches: usize = 0;
+        var owned_graph: ?fusion.tree.Graph = null;
+        for (all_graphs.GRAPHS) |entry| {
+            if (std.mem.eql(u8, entry.graph.single.id(), id)) {
+                matches += 1;
+                owned_graph = entry.graph;
+            }
+        }
+        if (matches != 1) {
+            @compileError("bound graph '" ++ id ++ "' must appear exactly once in graphs.GRAPHS");
+        }
+        const owned = owned_graph.?.single;
+        if (std.meta.activeTag(owned) != std.meta.activeTag(root)) {
+            @compileError("bound graph root kind differs from graphs.GRAPHS owner for '" ++ id ++ "'");
+        }
+        if (!std.mem.eql(u8, root.contract().cpp_symbol, owned.contract().cpp_symbol) or
+            !std.mem.eql(u8, root.contract().cpp_header, owned.contract().cpp_header))
+        {
+            @compileError("bound graph core symbol/header differs from graphs.GRAPHS owner for '" ++ id ++ "'");
+        }
+        const bound_abi = fusion.params.deriveRootAbiLayout(root, .metal);
+        const owned_abi = fusion.params.deriveRootAbiLayout(owned, .metal);
+        if (bound_abi.buffers.len != owned_abi.buffers.len or
+            bound_abi.params_size != owned_abi.params_size or
+            bound_abi.params_buffer_index != owned_abi.params_buffer_index)
+        {
+            @compileError("bound graph ABI layout differs from graphs.GRAPHS owner for '" ++ id ++ "'");
+        }
+        for (bound_abi.buffers, owned_abi.buffers) |bb, ob| {
+            if (bb.index != ob.index or !std.mem.eql(u8, bb.name, ob.name)) {
+                @compileError("bound graph buffer slot differs from graphs.GRAPHS owner for '" ++ id ++ "'");
+            }
+        }
+    }
+}
+
 fn compileAndValidate(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -368,8 +447,7 @@ fn denseContract(comptime sym: [:0]const u8) op_contract.OpContract(Arg, Route, 
 }
 
 fn encodeMatmulCommon(
-    comptime g: fusion.tree.Graph,
-    comptime bundle: qs.KernelBundle,
+    comptime owned: OwnedGraphBundle,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -380,20 +458,22 @@ fn encodeMatmulCommon(
     y_out: qs.Tensor,
     is_gemv: bool,
 ) DispatchError!DispatchResult {
-    const root = g.single;
+    comptime assertGraphOwnsBundle(owned.entry.graph, owned.bundle);
+    const root = owned.entry.graph.single;
+    const bundle = owned.bundle;
     const tc_bm: u32 = switch (root) {
         .matmul => |m| @as(u32, m.tile_config.bm),
-        .gemv => 1,
+        .gemv => owned.entry.gemv_tile.?.bm,
         else => unreachable,
     };
     const tc_bn: u32 = switch (root) {
         .matmul => |m| @as(u32, m.tile_config.bn),
-        .gemv => if (weight.format() == .mxfp4_int8) 64 else 8,
+        .gemv => owned.entry.gemv_tile.?.bn,
         else => unreachable,
     };
     const tc_nsg: u32 = switch (root) {
         .matmul => |m| @as(u32, m.tile_config.nsg),
-        .gemv => 4,
+        .gemv => owned.entry.gemv_tile.?.nsg,
         else => unreachable,
     };
     const tc_swz: u8 = switch (root) {
@@ -505,19 +585,20 @@ pub fn encodeDense(
     if (epilogue.kind() != .none) return error.UnsupportedComposition;
     switch (core) {
         .dense_bm64 => switch (weight.format()) {
-            .i8_b256f => return encodeMatmulCommon(graphs.graph_nax_int8_gemm_i8_b256f_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false),
-            .hint4l_g16 => return encodeMatmulCommon(graphs.graph_nax_int8_gemm_hint4l_g16_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false),
+            .i8_b256f => return encodeMatmulCommon(comptime ownedEntry("nax_int8_gemm_i8_b256f_bf16"), dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false),
+            .hint4l_g16 => return encodeMatmulCommon(comptime ownedEntry("nax_int8_gemm_hint4l_g16_bf16"), dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false),
             else => return error.UnsupportedComposition,
         },
         .narrow_m16_bn64 => if (weight.format() == .i8_b256f)
-            return encodeMatmulCommon(graphs.graph_nax_int8_narrow_m16_bn64_bf16, .{ .fn_name_z = fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_math_mode }, dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false)
+            return encodeMatmulCommon(comptime ownedEntry("nax_int8_narrow_m16_bn64_bf16"), dev, cache, enc, act.x_q, act.x_scales, weight, epilogue, y_out, false)
         else
             return error.UnsupportedComposition,
         .narrow_m16_bn32 => return error.UnsupportedComposition,
     }
 }
 
-/// Dispatch Wave-31B 0-ULP ping-pong `x_smem` Decode GEMV (`M = 1` or `M <= 4`) over pre-rotated BF16 activations.
+/// Dispatch Decode GEMV (`M = 1..4` for `.i8_b256f`, `M = 1` for `.hint4l_g16`) over pre-rotated BF16 activations.
+/// Each `.i8_b256f` row count binds slots and kernel from the matching served `BM = m_rows` graph in `graphs.GRAPHS`.
 pub fn encodeGemv(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -531,15 +612,16 @@ pub fn encodeGemv(
     if (m_rows <= 0 or m_rows > 4) return error.InvalidShape;
     if (epilogue.kind() != .none) return error.UnsupportedComposition;
     switch (weight.format()) {
-        .i8_b256f => {
-            if (m_rows == 1) {
-                return encodeMatmulCommon(graphs.graph_nax_int8_gemv_i8_b256f_m1_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m1_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m1_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m1_bf16_metal_math_mode }, dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true);
-            }
-            return encodeMatmulCommon(graphs.graph_nax_int8_gemv_i8_b256f_m4_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemv_i8_b256f_m4_bf16_metal_math_mode }, dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true);
+        .i8_b256f => switch (m_rows) {
+            1 => return encodeMatmulCommon(comptime ownedEntry("nax_int8_gemv_i8_b256f_m1_bf16"), dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true),
+            2 => return encodeMatmulCommon(comptime ownedEntry("nax_int8_gemv_i8_b256f_m2_bf16"), dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true),
+            3 => return encodeMatmulCommon(comptime ownedEntry("nax_int8_gemv_i8_b256f_m3_bf16"), dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true),
+            4 => return encodeMatmulCommon(comptime ownedEntry("nax_int8_gemv_i8_b256f_m4_bf16"), dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true),
+            else => unreachable,
         },
         .hint4l_g16 => {
             if (m_rows != 1) return error.UnsupportedComposition;
-            return encodeMatmulCommon(graphs.graph_nax_int8_gemv_hint4l_g16_m1_bf16, .{ .fn_name_z = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_math_mode }, dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true);
+            return encodeMatmulCommon(comptime ownedEntry("nax_int8_gemv_hint4l_g16_m1_bf16"), dev, cache, enc, x_rot_bf16, null, weight, epilogue, y_out, true);
         },
         else => return error.UnsupportedComposition,
     }
@@ -726,8 +808,7 @@ fn moeContract(comptime sym: [:0]const u8) op_contract.OpContract(MoeArg, Route,
 }
 
 fn encodeMoeCommon(
-    comptime g: fusion.tree.Graph,
-    comptime bundle: qs.KernelBundle,
+    comptime owned: OwnedGraphBundle,
     comptime epilogue_kind: MoeEpilogueKind,
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -739,7 +820,9 @@ fn encodeMoeCommon(
     y_out: qs.Tensor,
     max_m_tiles_per_expert: u32,
 ) DispatchError!DispatchResult {
-    const root = g.single;
+    comptime assertGraphOwnsBundle(owned.entry.graph, owned.bundle);
+    const root = owned.entry.graph.single;
+    const bundle = owned.bundle;
     const tc_bn: u32 = @as(u32, root.matmul.tile_config.bn);
     const tc_nsg: u32 = @as(u32, root.matmul.tile_config.nsg);
 
@@ -906,18 +989,62 @@ pub fn encodeMoe(
 ) DispatchError!DispatchResult {
     switch (weight.format()) {
         .i8_b256f => switch (epilogue.kind()) {
-            .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_math_mode }, .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .det_i32_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_scatter_det_i32, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_scatter_det_i32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_scatter_det_i32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_scatter_det_i32_metal_math_mode }, .det_i32_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .det5_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_i8_b256f_scatter_det5, .{ .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_scatter_det5_metal_fn, .msl_source = fusion_gen.nax_int8_moe_i8_b256f_scatter_det5_metal_msl, .math_mode = fusion_gen.nax_int8_moe_i8_b256f_scatter_det5_metal_math_mode }, .det5_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .grouped_bf16 => return encodeMoeCommon(comptime ownedEntry("nax_int8_moe_i8_b256f_bf16"), .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .det_i32_scatter => return encodeMoeCommon(comptime ownedEntry("nax_int8_moe_i8_b256f_scatter_det_i32"), .det_i32_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .det5_scatter => return encodeMoeCommon(comptime ownedEntry("nax_int8_moe_i8_b256f_scatter_det5"), .det5_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
             .weighted_scatter_f32 => return error.UnsupportedComposition,
         },
         .hint4l_g16 => switch (epilogue.kind()) {
-            .grouped_bf16 => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_bf16, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_math_mode }, .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .det_i32_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_scatter_det_i32, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det_i32_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det_i32_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det_i32_metal_math_mode }, .det_i32_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
-            .det5_scatter => return encodeMoeCommon(graphs.graph_nax_int8_moe_hint4l_g16_scatter_det5, .{ .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det5_metal_fn, .msl_source = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det5_metal_msl, .math_mode = fusion_gen.nax_int8_moe_hint4l_g16_scatter_det5_metal_math_mode }, .det5_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .grouped_bf16 => return encodeMoeCommon(comptime ownedEntry("nax_int8_moe_hint4l_g16_bf16"), .grouped_bf16, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .det_i32_scatter => return encodeMoeCommon(comptime ownedEntry("nax_int8_moe_hint4l_g16_scatter_det_i32"), .det_i32_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
+            .det5_scatter => return encodeMoeCommon(comptime ownedEntry("nax_int8_moe_hint4l_g16_scatter_det5"), .det5_scatter, dev, cache, enc, routing, act, weight, epilogue, y_out, max_m_tiles_per_expert),
             .weighted_scatter_f32 => return error.UnsupportedComposition,
         },
         else => return error.UnsupportedComposition,
+    }
+}
+
+test "turbonax-nax-int8 generic_dispatch: every fusion_gen symbol comes from its single-owner graphs.GRAPHS entry" {
+    const dispatched_ids = [_][]const u8{
+        "nax_int8_gemm_i8_b256f_bf16",
+        "nax_int8_gemm_hint4l_g16_bf16",
+        "nax_int8_narrow_m16_bn64_bf16",
+        "nax_int8_gemv_i8_b256f_m1_bf16",
+        "nax_int8_gemv_i8_b256f_m2_bf16",
+        "nax_int8_gemv_i8_b256f_m3_bf16",
+        "nax_int8_gemv_i8_b256f_m4_bf16",
+        "nax_int8_gemv_hint4l_g16_m1_bf16",
+        "nax_int8_moe_i8_b256f_bf16",
+        "nax_int8_moe_i8_b256f_scatter_det_i32",
+        "nax_int8_moe_i8_b256f_scatter_det5",
+        "nax_int8_moe_hint4l_g16_bf16",
+        "nax_int8_moe_hint4l_g16_scatter_det_i32",
+        "nax_int8_moe_hint4l_g16_scatter_det5",
+    };
+    inline for (dispatched_ids) |id| {
+        const owned = comptime ownedEntry(id);
+        comptime assertGraphOwnsBundle(owned.entry.graph, owned.bundle);
+        try std.testing.expectEqualStrings("qs_fus__" ++ id, owned.bundle.fn_name_z);
+    }
+
+    // Served INT8 B256F GEMV M=1..4 must bind exact BM == m_rows from NaxInt8GemvCore.
+    const gemv_ids = [_]struct { bm: u32, id: []const u8 }{
+        .{ .bm = 1, .id = "nax_int8_gemv_i8_b256f_m1_bf16" },
+        .{ .bm = 2, .id = "nax_int8_gemv_i8_b256f_m2_bf16" },
+        .{ .bm = 3, .id = "nax_int8_gemv_i8_b256f_m3_bf16" },
+        .{ .bm = 4, .id = "nax_int8_gemv_i8_b256f_m4_bf16" },
+    };
+    inline for (gemv_ids) |spec| {
+        const owned = comptime ownedEntry(spec.id);
+        const root = owned.entry.graph.single;
+        try std.testing.expectEqualStrings("NaxInt8GemvCore", root.contract().cpp_symbol);
+        try std.testing.expectEqual(spec.bm, owned.entry.gemv_tile.?.bm);
+        try std.testing.expectEqual(@as(u32, 8), owned.entry.gemv_tile.?.bn);
+        try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(root, "x_in"));
+        try std.testing.expectEqual(@as(u32, 1), comptime bufSlot(root, "w_q"));
+        try std.testing.expectEqual(@as(u32, 2), comptime bufSlot(root, "w_s"));
+        try std.testing.expectEqual(@as(u32, 3), comptime bufSlot(root, "y_out"));
+        try std.testing.expectEqual(@as(u32, 4), comptime paramsSlot(root));
     }
 }
 

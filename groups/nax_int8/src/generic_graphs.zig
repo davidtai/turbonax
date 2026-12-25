@@ -736,10 +736,8 @@ pub const graph_nax_int8_gemm_i8_b256f_bf16 = makeDenseGraph("nax_int8_gemm_i8_b
 pub const graph_nax_int8_gemm_hint4l_g16_bf16 = makeDenseGraph("nax_int8_gemm_hint4l_g16_bf16", TILE_TGP_64x64_FG256, &node_hint4l_g16_tgp_weight_loader, &node_b256f_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_narrow_m16_bn64_bf16 = makeDenseGraph("nax_int8_narrow_m16_bn64_bf16", TILE_NARROW_16x64, &node_int8_tile_weight_loader, &node_b256f_scale_fold, &node_nax_store_bf16);
 
-// ── Wave-31B 0-ULP Decode GEMV Graphs (3) ────────────────────────────────────
+// ── Wave-31B 0-ULP Decode GEMV Graph (1; INT8 B256F M=1..4 owned by graphs.zig) ─
 
-pub const graph_nax_int8_gemv_i8_b256f_m1_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m1_bf16", 1, 8, 256, &node_int8_tile_weight_loader, &node_w8a16_b256f_scale_fold, &node_nax_store_bf16);
-pub const graph_nax_int8_gemv_i8_b256f_m4_bf16 = makeGemvGraph("nax_int8_gemv_i8_b256f_m4_bf16", 4, 8, 256, &node_int8_tile_weight_loader, &node_w8a16_b256f_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_gemv_hint4l_g16_m1_bf16 = makeGemvGraph("nax_int8_gemv_hint4l_g16_m1_bf16", 1, 8, 256, &node_hint4l_g16_tgp_weight_loader, &node_w8a16_b256f_scale_fold, &node_nax_store_bf16);
 
 // ── Composable MoE Grouped-GEMM Graphs (6) ───────────────────────────────────
