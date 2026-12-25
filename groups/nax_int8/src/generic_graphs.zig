@@ -1520,6 +1520,9 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_nax_int8_moe_router_decode_f32, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_moe_det_i32_finalize_bf16, .gemv_tile = null, .math_mode = "mlx_safe" },
     .{ .graph = graph_nax_int8_moe_det_i32_finalize_shared_bf16, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_moe_det5_hash_build, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_moe_det5_finalize_bf16, .gemv_tile = null, .math_mode = "mlx_safe" },
+    .{ .graph = graph_nax_int8_moe_det5_finalize_shared_bf16, .gemv_tile = null, .math_mode = "mlx_safe" },
 };
 
 comptime {

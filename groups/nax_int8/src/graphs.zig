@@ -5271,8 +5271,11 @@ comptime {
             @sizeOf(generic_graphs.NaxInt8MoeParams)
         else if (std.mem.startsWith(u8, rid, "nax_int8_moe_router_decode_"))
             @sizeOf(generic_graphs.MoeRouterParams)
-        else if (std.mem.startsWith(u8, rid, "nax_int8_moe_det_i32_finalize_"))
+        else if (std.mem.startsWith(u8, rid, "nax_int8_moe_det_i32_finalize_") or
+            std.mem.startsWith(u8, rid, "nax_int8_moe_det5_finalize_"))
             @sizeOf(generic_graphs.MoeDetI32FinalizeParams)
+        else if (std.mem.eql(u8, rid, "nax_int8_moe_det5_hash_build"))
+            @sizeOf(generic_graphs.MoeDet5HashBuildParams)
         else if (std.mem.startsWith(u8, rid, "nax_int8_w8a16_b256_m3_") or
             std.mem.startsWith(u8, rid, "nax_int8_w8a16_hw_m3_"))
             @sizeOf(w8a16_graphs.W8A16Multi3Params)

@@ -16,10 +16,12 @@ const qs = @import("quicksilver");
 const quant = @import("turbonax_quant");
 const gdn = @import("turbonax_gdn");
 const hc = @import("turbonax_hc");
+const nax_int8 = @import("turbonax_nax_int8");
 const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
 const f64_ref = @import("w8a8_block_f64");
 const stg = @import("turbonax_staging");
+const stg_nax_int8 = @import("turbonax_staging_nax_int8");
 
 fn checkGuardTail(gt: harness.GuardedTensor) !void {
     switch (gt.dtype) {
@@ -1498,7 +1500,144 @@ test "gpu-qwen4-staging-ports-parity: 10/10 0-ULP GPU A/B vs real b07cbc0f turbo
         try std.testing.expectEqualSlices(u16, mx_ref.hostSlice(u16).?, mx_v2.hostSlice(u16).?);
     }
 
-    std.debug.print("[STAGING-PORTS] 10/10 0-ULP GPU A/B vs real b07cbc0f turbonax_staging on Qwen4 call shapes (all 8 functions): PASS\n", .{});
+    // 11. Restored generic `DET_I32=5` hash_build + finalize_{plain,shared} (runtime K=256, non-2048 width,
+    // duplicate overflow accumulation, negative overflows, and >DET5_LOG_CAP NaN poison) vs real b07cbc0f
+    {
+        try arena.reset();
+        const m: u32 = 8;
+        const k_out: u32 = 256; // non-2048 runtime width exercised by Qwen4 E2E tests
+        const log_cap: i32 = @intCast(nax_int8.moe_det_i32.DET5_LOG_CAP);
+        const ht_sz: i32 = @intCast(nax_int8.moe_det_i32.DET5_HT_SIZE);
+        const bloom_w: i32 = @intCast(nax_int8.moe_det_i32.DET5_BLOOM_WORDS);
+
+        const y_acc = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .int32);
+        const shared = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .bfloat16);
+        const gate = try arena.allocTensor(&.{@intCast(m)}, .bfloat16);
+        const ovf_idx = try arena.allocTensor(&.{log_cap}, .uint32);
+        const ovf_val = try arena.allocTensor(&.{log_cap}, .int32);
+        const ovf_cnt = try arena.allocTensor(&.{1}, .uint32);
+
+        const ht_key_ref = try arena.allocTensor(&.{ht_sz}, .uint32);
+        const ht_val_ref = try arena.allocTensor(&.{ht_sz}, .int32);
+        const bloom_ref = try arena.allocTensor(&.{bloom_w}, .uint32);
+        const stat_ref = try arena.allocTensor(&.{1}, .uint32);
+        const yp_ref = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .bfloat16);
+        const ys_ref = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .bfloat16);
+
+        const ht_key_v2 = try arena.allocTensor(&.{ht_sz}, .uint32);
+        const ht_val_v2 = try arena.allocTensor(&.{ht_sz}, .int32);
+        const bloom_v2 = try arena.allocTensor(&.{bloom_w}, .uint32);
+        const stat_v2 = try arena.allocTensor(&.{1}, .uint32);
+        const yp_v2 = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .bfloat16);
+        const ys_v2 = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .bfloat16);
+
+        for (y_acc.hostSlice(i32).?, 0..) |*v, i| {
+            v.* = @as(i32, @intCast((i * 1937) % 8388608)) - 4194304;
+        }
+        harness.fillDeterministicBf16(shared.hostSlice(u16).?, 0xB07C_1101, 2.0);
+        harness.fillDeterministicBf16(gate.hostSlice(u16).?, 0xB07C_1102, 1.5);
+        @memset(ovf_idx.hostSlice(u32).?, 0);
+        @memset(ovf_val.hostSlice(i32).?, 0);
+        // 64 overflow entries including duplicate keys and negative hi-parts
+        const n_ovf: u32 = 64;
+        for (0..n_ovf) |i| {
+            ovf_idx.hostSlice(u32).?[i] = @intCast((i % 24) * 37);
+            ovf_val.hostSlice(i32).?[i] = if ((i & 1) == 0) @as(i32, @intCast(i + 3)) else -@as(i32, @intCast(i + 1));
+        }
+
+        // Subcase 11a: normal overflow table build + plain & shared finalize
+        for ([_]u32{ n_ovf, nax_int8.moe_det_i32.DET5_LOG_CAP + 1 }) |cnt_val| {
+            ovf_cnt.hostSlice(u32).?[0] = cnt_val;
+            @memset(ht_key_ref.hostSlice(u32).?, 0);
+            @memset(ht_val_ref.hostSlice(i32).?, 0);
+            @memset(bloom_ref.hostSlice(u32).?, 0);
+            @memset(stat_ref.hostSlice(u32).?, 0);
+            @memset(ht_key_v2.hostSlice(u32).?, 0);
+            @memset(ht_val_v2.hostSlice(i32).?, 0);
+            @memset(bloom_v2.hostSlice(u32).?, 0);
+            @memset(stat_v2.hostSlice(u32).?, 0);
+
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try stg_nax_int8.moe_det_i32.encodeDet5HashBuild(ctx.dev, &stg_cache, &enc, .{
+                    .ovf_idx = ovf_idx,
+                    .ovf_val = ovf_val,
+                    .ovf_cnt = ovf_cnt,
+                    .ht_key = ht_key_ref,
+                    .ht_val = ht_val_ref,
+                    .ovf_bloom = bloom_ref,
+                    .ht_stat = stat_ref,
+                });
+                enc.memoryBarrierBuffers();
+                _ = try stg_nax_int8.moe_det_i32.encodeDet5FinalizePlain(ctx.dev, &stg_cache, &enc, .{
+                    .y_acc = y_acc,
+                    .ht_key = ht_key_ref,
+                    .ht_val = ht_val_ref,
+                    .ovf_bloom = bloom_ref,
+                    .ht_stat = stat_ref,
+                    .y_out = yp_ref,
+                });
+                _ = try stg_nax_int8.moe_det_i32.encodeDet5FinalizeShared(ctx.dev, &stg_cache, &enc, .{
+                    .y_acc = y_acc,
+                    .ht_key = ht_key_ref,
+                    .ht_val = ht_val_ref,
+                    .ovf_bloom = bloom_ref,
+                    .ht_stat = stat_ref,
+                    .shared = shared,
+                    .gate = gate,
+                    .y_out = ys_ref,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try nax_int8.moe_det_i32.encodeDet5HashBuild(ctx.dev, &ctx.pipelines, &enc, .{
+                    .ovf_idx = ovf_idx,
+                    .ovf_val = ovf_val,
+                    .ovf_cnt = ovf_cnt,
+                    .ht_key = ht_key_v2,
+                    .ht_val = ht_val_v2,
+                    .ovf_bloom = bloom_v2,
+                    .ht_stat = stat_v2,
+                });
+                enc.memoryBarrierBuffers();
+                _ = try nax_int8.moe_det_i32.encodeDet5FinalizePlain(ctx.dev, &ctx.pipelines, &enc, .{
+                    .y_acc = y_acc,
+                    .ht_key = ht_key_v2,
+                    .ht_val = ht_val_v2,
+                    .ovf_bloom = bloom_v2,
+                    .ht_stat = stat_v2,
+                    .y_out = yp_v2,
+                });
+                _ = try nax_int8.moe_det_i32.encodeDet5FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
+                    .y_acc = y_acc,
+                    .ht_key = ht_key_v2,
+                    .ht_val = ht_val_v2,
+                    .ovf_bloom = bloom_v2,
+                    .ht_stat = stat_v2,
+                    .shared = shared,
+                    .gate = gate,
+                    .y_out = ys_v2,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+
+            try std.testing.expectEqualSlices(u32, stat_ref.hostSlice(u32).?, stat_v2.hostSlice(u32).?);
+            try std.testing.expectEqualSlices(u16, yp_ref.hostSlice(u16).?, yp_v2.hostSlice(u16).?);
+            try std.testing.expectEqualSlices(u16, ys_ref.hostSlice(u16).?, ys_v2.hostSlice(u16).?);
+            if (cnt_val > nax_int8.moe_det_i32.DET5_LOG_CAP) {
+                try std.testing.expect((stat_v2.hostSlice(u32).?[0] & 2) != 0);
+                try std.testing.expectEqual(@as(u16, 0x7fc0), yp_v2.hostSlice(u16).?[0]);
+                try std.testing.expectEqual(@as(u16, 0x7fc0), ys_v2.hostSlice(u16).?[0]);
+            }
+        }
+    }
+
+    std.debug.print("[STAGING-PORTS] 11/11 0-ULP GPU A/B vs real b07cbc0f turbonax_staging on Qwen4 call shapes (all 8 functions + det5 generic): PASS\n", .{});
 }
 
 test "gpu-qwen4-staging-ports-abba: paired A/B/B/A speed gate vs real b07cbc0f turbonax_staging on Qwen4 shapes" {
@@ -1720,11 +1859,18 @@ test "gpu-qwen4-staging-ports-abba: paired A/B/B/A speed gate vs real b07cbc0f t
         _ = tracker.recordRow(4, "bf16_gdn_norm_gate_M64", "gdn_bf16_norm_gate_bf16", abba.v1_us, abba.v2_us, 100.0);
     }
 
-    // 5..7. QuantB256 (.auto) vs real b07cbc0f stg.int8.encodeH256RotQuant on M=512 K=2048 (.fast), M=64 K=512 (.moe_fast2), M=64 K=4096 (.generic)
+    // 5..7, 9..10. QuantB256 (.auto) vs real b07cbc0f stg.int8.encodeH256RotQuant across all auto routes:
+    //   M=512 K=2048 -> .r1 (512 TGs, 1 row/SG)
+    //   M=64 K=512   -> .generic (32 TGs, 1 row/SG)
+    //   M=64 K=4096  -> .generic (256 TGs, 1 row/SG)
+    //   M=2048 K=2048 -> .fast (256 TGs, RPT=8)
+    //   M=8192 K=512  -> .moe_fast2 (256 TGs, 64 rows/TG)
     for ([_]struct { row: u32, name: []const u8, v2n: []const u8, m: u32, k: u32 }{
-        .{ .row = 5, .name = "h256_rot_quant_M512_K2048", .v2n = "quant_b256_fast_bf16", .m = 512, .k = 2048 },
-        .{ .row = 6, .name = "h256_rot_quant_M64_K512", .v2n = "quant_moe_rot256_fast2_bf16", .m = 64, .k = 512 },
+        .{ .row = 5, .name = "h256_rot_quant_M512_K2048", .v2n = "quant_b256_k2048_bf16", .m = 512, .k = 2048 },
+        .{ .row = 6, .name = "h256_rot_quant_M64_K512", .v2n = "quant_b256_generic_bf16", .m = 64, .k = 512 },
         .{ .row = 7, .name = "h256_rot_quant_M64_K4096", .v2n = "quant_b256_generic_bf16", .m = 64, .k = 4096 },
+        .{ .row = 9, .name = "h256_rot_quant_M2048_K2048", .v2n = "quant_b256_fast_bf16", .m = 2048, .k = 2048 },
+        .{ .row = 10, .name = "h256_rot_quant_M8192_K512", .v2n = "quant_moe_rot256_fast2_bf16", .m = 8192, .k = 512 },
     }) |sh| {
         try arena.reset();
         const x = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.k) }, .bfloat16);
@@ -1809,5 +1955,5 @@ test "gpu-qwen4-staging-ports-abba: paired A/B/B/A speed gate vs real b07cbc0f t
         _ = tracker.recordRow(8, "gdn_norm_gate_quant_M64", "gdn_norm_gate_quant_generic_bf16", abba.v1_us, abba.v2_us, 100.0);
     }
 
-    try tracker.finish(8, "qwen4_staging_ports");
+    try tracker.finish(10, "qwen4_staging_ports");
 }
