@@ -72,6 +72,7 @@ const oq4e = @import("oq4e_graphs.zig");
 pub const moe_decode = @import("moe_decode_graphs.zig");
 const row_exact = @import("row_exact_qmv_graphs.zig");
 const row_exact_bf16 = @import("row_exact_bf16_gemv_graphs.zig");
+pub const moe_prefill = @import("moe_prefill_graphs.zig");
 
 pub const Bf16TileLayout = oq4e.Bf16TileLayout;
 pub const graph_nax_bf16_gemm_nt_bf16 = oq4e.graph_nax_bf16_gemm_nt_bf16;
@@ -477,7 +478,7 @@ const EMBED_GRAPHS = [_]GraphEntry{
 };
 
 pub const GRAPHS = EMBED_GRAPHS ++ blk: {
-    var out: [oq4e.GRAPHS.len + moe_decode.GRAPHS.len + row_exact.ALL_GRAPHS.len + row_exact_bf16.ALL_GRAPHS.len]GraphEntry = undefined;
+    var out: [oq4e.GRAPHS.len + moe_decode.GRAPHS.len + row_exact.ALL_GRAPHS.len + row_exact_bf16.ALL_GRAPHS.len + moe_prefill.GRAPHS.len]GraphEntry = undefined;
     for (oq4e.GRAPHS, 0..) |e, i| {
         out[i] = .{
             .graph = e.graph,
@@ -500,6 +501,13 @@ pub const GRAPHS = EMBED_GRAPHS ++ blk: {
     for (row_exact_bf16.ALL_GRAPHS, 0..) |g, i| {
         out[oq4e.GRAPHS.len + moe_decode.GRAPHS.len + row_exact.ALL_GRAPHS.len + i] = .{
             .graph = g,
+        };
+    }
+    for (moe_prefill.GRAPHS, 0..) |e, i| {
+        out[oq4e.GRAPHS.len + moe_decode.GRAPHS.len + row_exact.ALL_GRAPHS.len + row_exact_bf16.ALL_GRAPHS.len + i] = .{
+            .graph = e.graph,
+            .layout = null,
+            .unserved_math_mode = e.math_mode,
         };
     }
     break :blk out;

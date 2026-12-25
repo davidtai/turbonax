@@ -9,12 +9,14 @@ const gen = @import("turbonax_fusion_generated");
 pub const graphs = @import("graphs.zig");
 pub const oq4e_graphs = @import("oq4e_graphs.zig");
 pub const moe_decode_graphs = @import("moe_decode_graphs.zig");
+pub const moe_prefill_graphs = @import("moe_prefill_graphs.zig");
 pub const affine_matmul = @import("affine_matmul.zig");
 pub const affine_dequant = @import("affine_dequant.zig");
 pub const embed_gather = @import("embed_gather.zig");
 pub const dispatch = @import("dispatch.zig");
 pub const moe_dispatch = @import("moe_dispatch.zig");
 pub const moe_decode = @import("moe_decode_dispatch.zig");
+pub const moe_prefill_dispatch = @import("moe_prefill_dispatch.zig");
 pub const q4_row_inv = @import("q4_row_inv_dispatch.zig");
 pub const sigtab_gates = @import("sigtab_gates_dispatch.zig");
 pub const row_exact_qmv_graphs = @import("row_exact_qmv_graphs.zig");
@@ -85,6 +87,13 @@ const OQ4E_BUNDLES = [_]qs.KernelBundle{
     .{ .fn_name_z = gen.nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16_metal_fn, .msl_source = gen.nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16_metal_msl, .math_mode = gen.nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16_metal_math_mode },
     .{ .fn_name_z = gen.nax_bf16_sigtab_swiglu_bf16_metal_fn, .msl_source = gen.nax_bf16_sigtab_swiglu_bf16_metal_msl, .math_mode = gen.nax_bf16_sigtab_swiglu_bf16_metal_math_mode },
     .{ .fn_name_z = gen.nax_bf16_sigtab_swiglu_joined_bf16_metal_fn, .msl_source = gen.nax_bf16_sigtab_swiglu_joined_bf16_metal_msl, .math_mode = gen.nax_bf16_sigtab_swiglu_joined_bf16_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_moe_prefill_route_hist_metal_fn, .msl_source = gen.nax_bf16_moe_prefill_route_hist_metal_msl, .math_mode = gen.nax_bf16_moe_prefill_route_hist_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_moe_prefill_route_scan_tiles_metal_fn, .msl_source = gen.nax_bf16_moe_prefill_route_scan_tiles_metal_msl, .math_mode = gen.nax_bf16_moe_prefill_route_scan_tiles_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_moe_prefill_route_scatter_metal_fn, .msl_source = gen.nax_bf16_moe_prefill_route_scatter_metal_msl, .math_mode = gen.nax_bf16_moe_prefill_route_scatter_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal_fn, .msl_source = gen.nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal_msl, .math_mode = gen.nax_bf16_moe_compact_q4_g64_gateup_swiglu_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_moe_compact_q4_g64_down_metal_fn, .msl_source = gen.nax_bf16_moe_compact_q4_g64_down_metal_msl, .math_mode = gen.nax_bf16_moe_compact_q4_g64_down_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_moe_gather_reduce_plain_bf16_metal_fn, .msl_source = gen.nax_bf16_moe_gather_reduce_plain_bf16_metal_msl, .math_mode = gen.nax_bf16_moe_gather_reduce_plain_bf16_metal_math_mode },
+    .{ .fn_name_z = gen.nax_bf16_moe_gather_reduce_shared_bf16_metal_fn, .msl_source = gen.nax_bf16_moe_gather_reduce_shared_bf16_metal_msl, .math_mode = gen.nax_bf16_moe_gather_reduce_shared_bf16_metal_math_mode },
 };
 
 /// Complete list of AOT-precompiled bundles in `turbonax_nax_bf16` (zero runtime JIT).
@@ -121,6 +130,8 @@ test {
     std.testing.refAllDecls(dispatch);
     std.testing.refAllDecls(moe_dispatch);
     std.testing.refAllDecls(moe_decode);
+    std.testing.refAllDecls(moe_prefill_graphs);
+    std.testing.refAllDecls(moe_prefill_dispatch);
     std.testing.refAllDecls(q4_row_inv);
     std.testing.refAllDecls(sigtab_gates);
     std.testing.refAllDecls(row_exact_qmv_graphs);
