@@ -633,6 +633,11 @@ struct QsaDecodePartsCore {
         float l_acc = 0.0f;
         float4 acc_lo = float4(0.0f);
         float4 acc_hi = float4(0.0f);
+        bool poison =
+            qs_is_nonfinite_f32(qf_lo.x) | qs_is_nonfinite_f32(qf_lo.y) |
+            qs_is_nonfinite_f32(qf_lo.z) | qs_is_nonfinite_f32(qf_lo.w) |
+            qs_is_nonfinite_f32(qf_hi.x) | qs_is_nonfinite_f32(qf_hi.y) |
+            qs_is_nonfinite_f32(qf_hi.z) | qs_is_nonfinite_f32(qf_hi.w);
 
         if constexpr (!Loader::kHasTree) {
         const int kL = Loader::resolve_k_len(p, row);
@@ -696,6 +701,7 @@ struct QsaDecodePartsCore {
                     const uint slot_idx = (uint)(lane >> 2u);
                     const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
                     const float y = lane_valid ? total : -INFINITY;
+                    poison |= (lane_valid & qs_is_nonfinite_f32(y));
                     float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
                     bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                     bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
@@ -762,6 +768,7 @@ struct QsaDecodePartsCore {
                     const uint slot_idx = (uint)(lane >> 2u);
                     const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
                     const float y = lane_valid ? total : -INFINITY;
+                    poison |= (lane_valid & qs_is_nonfinite_f32(y));
                     float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
                     bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                     bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
@@ -972,6 +979,7 @@ struct QsaDecodePartsCore {
                         const uint slot_idx = (uint)(lane >> 2u);
                         const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
                         const float y = lane_valid ? total : -INFINITY;
+                        poison |= (lane_valid & qs_is_nonfinite_f32(y));
                         float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
                         bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                         bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
@@ -1024,6 +1032,7 @@ struct QsaDecodePartsCore {
                         const uint slot_idx = (uint)(lane >> 2u);
                         const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
                         const float y = lane_valid ? total : -INFINITY;
+                        poison |= (lane_valid & qs_is_nonfinite_f32(y));
                         float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
                         bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                         bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
@@ -1057,6 +1066,10 @@ struct QsaDecodePartsCore {
             }
         }
 
+        if (metal::simd_any(poison)) {
+            m_acc = qs_qnan_f32();
+            l_acc = qs_qnan_f32();
+        }
         const long row_out = Loader::out_row_idx(p, row, head, NS, split);
         Store::store_partial(b, row_out, lane, acc_lo, acc_hi, m_acc, l_acc);
 #else
@@ -1102,6 +1115,7 @@ struct QsaDecodeMergeCore {
             float4 ms = float4(-3.0e38f);
             float4 ls = float4(0.0f);
             float M = -3.0e38f;
+            bool bad = false;
 #pragma clang loop unroll(full)
             for (int s_i = 0; s_i < SLOTS; ++s_i) {
                 const int j = (int)lane + s_i * 32;
@@ -1110,9 +1124,13 @@ struct QsaDecodeMergeCore {
                 const float lv = (j < NS) ? Loader::load_pml(b, r_i * 2l + 1l) : 0.0f;
                 ms[s_i] = mv;
                 ls[s_i] = lv;
-                if (lv > 0.0f) M = metal::max(M, mv);
+                if (j < NS) {
+                    bad |= qs_is_nonfinite_f32(lv) | qs_isnan_f32(mv) | ((lv > 0.0f) & qs_is_nonfinite_f32(mv));
+                }
+                if (lv > 0.0f && mv > M) M = mv;
             }
-            M = metal::simd_max(M);
+            const bool any_bad = metal::simd_any(bad);
+            M = qs_simd_max_nan_f32(M);
             float Z = 0.0f;
 #pragma clang loop unroll(full)
             for (int s_i = 0; s_i < SLOTS; ++s_i) {
@@ -1123,7 +1141,7 @@ struct QsaDecodeMergeCore {
                 Z += w * lv;
             }
             Z = metal::simd_sum(Z);
-            if (lane == 0u) zsum[0] = Z;
+            if (lane == 0u) zsum[0] = (any_bad || qs_is_nonfinite_f32(Z)) ? qs_qnan_f32() : Z;
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -1140,7 +1158,10 @@ struct QsaDecodeMergeCore {
             else a3 = metal::fma(w, pv, a3);
         }
         const float denom = zsum[0];
-        const float out_val = (denom > 0.0f) ? (((a0 + a1) + (a2 + a3)) / denom) : 0.0f;
+        const float num = (a0 + a1) + (a2 + a3);
+        const float out_val = qs_is_nonfinite_f32(denom)
+            ? qs_qnan_f32()
+            : qs_safe_div_or_zero_f32(num, (denom > 0.0f) ? denom : 0.0f);
         Store::store_elem(b, Loader::out_elem_idx(p, head, row, d), out_val);
 #else
         (void)b;

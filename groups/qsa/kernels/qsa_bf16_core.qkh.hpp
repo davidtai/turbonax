@@ -161,9 +161,11 @@ struct SparseGatherSdpaPrefillCore {
         float o_reg[8];
         const size_t q_row = (size_t(hq) * size_t(s_len) + size_t(s)) * size_t(d_head) + size_t(lane) * size_t(d_per_lane);
         typename Binding::Coord coord{};
+        bool poison = false;
         for (uint i = 0u; i < d_per_lane; ++i) {
             coord.col_idx = (qs_u32)(q_row + i);
             q_reg[i] = qs_bf16_to_f32(Binding::eval_in(b, p, coord));
+            poison |= qs_is_nonfinite_f32(q_reg[i]);
             o_reg[i] = 0.0f;
         }
         float m = -INFINITY;
@@ -179,7 +181,8 @@ struct SparseGatherSdpaPrefillCore {
                 dot = metal::fma(q_reg[i], float(K[k_off + i]), dot);
             }
             dot = metal::simd_sum(dot) * scale_val;
-            const float nm = metal::max(m, dot);
+            poison |= qs_is_nonfinite_f32(dot);
+            const float nm = qs_max_nan_f32(m, dot);
             const float e1 = (m == -INFINITY) ? 0.0f : metal::exp(m - nm);
             const float e2 = metal::exp(dot - nm);
             l = l * e1 + e2;
@@ -209,11 +212,16 @@ struct SparseGatherSdpaPrefillCore {
             }
         }
 
-        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        if (metal::simd_any(poison)) l = qs_qnan_f32();
+        const bool l_nf = qs_is_nonfinite_f32(l);
+        const float inv_l = (!l_nf && l > 0.0f) ? (1.0f / l) : 0.0f;
         const size_t o_row = (size_t(hq) * size_t(s_len) + size_t(s)) * size_t(d_head) + size_t(lane) * size_t(d_per_lane);
         for (uint i = 0u; i < d_per_lane; ++i) {
+            const float ov = l_nf
+                ? qs_qnan_f32()
+                : ((l > 0.0f) ? (o_reg[i] * inv_l) : (qs_is_nonfinite_f32(o_reg[i]) ? o_reg[i] : 0.0f));
             coord.col_idx = (qs_u32)(o_row + i);
-            (void)Binding::eval_store(qs_f32_to_bf16_rne(o_reg[i] * inv_l), b, p, coord);
+            (void)Binding::eval_store(qs_f32_to_bf16_rne(ov), b, p, coord);
         }
 #else
         (void)b;

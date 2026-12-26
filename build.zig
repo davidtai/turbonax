@@ -1961,6 +1961,28 @@ pub fn build(b: *std.Build) void {
     run_moe_det5_hover_guard_parity.has_side_effects = true;
     gpu_moe_det5_hover_guard_parity_step.dependOn(&run_moe_det5_hover_guard_parity.step);
 
+    // Family 4 (Attention split-merge & softmax) GPU Non-Finite Propagation & Finite-Isolation Test
+    const attn_nonfinite_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_attn_nonfinite_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_dflash2", .module = dflash2_mod },
+        },
+    });
+    const attn_nonfinite_test = addStrictTest(b, .{
+        .name = "turbonax-attn-nonfinite",
+        .root_module = attn_nonfinite_mod,
+    });
+    const gpu_attn_nonfinite_compile_step = b.step("gpu-attn-nonfinite-compile", "Compile Family 4 attention split-merge & softmax GPU non-finite test");
+    gpu_attn_nonfinite_compile_step.dependOn(&b.addInstallArtifact(attn_nonfinite_test, .{}).step);
+    const gpu_attn_nonfinite_parity_step = b.step("gpu-attn-nonfinite-parity", "Run Family 4 attention split-merge & softmax GPU non-finite propagation test");
+    const run_attn_nonfinite = b.addRunArtifact(attn_nonfinite_test);
+    run_attn_nonfinite.has_side_effects = true;
+    gpu_attn_nonfinite_parity_step.dependOn(&run_attn_nonfinite.step);
+
     // Attach canonical `microbench_core` (or fail-closed stub when `-Dmicrobench` is omitted)
     // to every GPU gate test module so all speed gates share one timer interface.
     for ([_]*std.Build.Module{
