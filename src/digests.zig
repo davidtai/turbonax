@@ -91,6 +91,9 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "src/qmm/lane_qmm_int8.metal", .class = .mlx_derived },
     .{ .path = "src/qmm/lane_qmm_int8_quant.metal", .class = .mlx_derived },
     // MLX-derived files under groups/
+    .{ .path = "groups/attn/kernels/attn_dense_nax_256q8_core.qkh.hpp", .class = .mlx_derived },
+    .{ .path = "groups/attn/kernels/attn_dense_nax_core.qkh.hpp", .class = .mlx_derived },
+    .{ .path = "groups/attn/kernels/attn_tiles.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_row_exact_qmv_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp", .class = .mlx_derived },
@@ -117,6 +120,11 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "src/w8a8/hint8_moe_fused.metal", .class = .original_matches_order },
     .{ .path = "src/w8a8/w8a8_fold.metal", .class = .original_matches_order },
     // Original kernels under groups/ mentioning MLX only for `.mlx_safe`, packing format, or matching order
+    .{ .path = "groups/attn/kernels/attn_flash_int8_d128_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/attn/kernels/attn_int8_quant_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/attn/kernels/attn_int8_vprep_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/attn/kernels/attn_lane_bf16_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/attn/kernels/attn_qkv_mpp_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/dense_int8/kernels/dense_splitk_reduce_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/gdn/kernels/gdn_oq4e_decode_step_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_affine_dequant_core.qkh.hpp", .class = .original_matches_order },

@@ -154,6 +154,11 @@ static QS_DEVICE QS_FORCEINLINE ulong qs_prefill_router_held_mask(thread C& c, t
     return m;
 }
 
+static QS_DEVICE QS_FORCEINLINE uint qs_prefill_router_bf16_prob_key(float prob, uint idx) {
+    const ushort bits = as_type<ushort>(static_cast<bfloat>(prob));
+    return ((uint(bits) + 1u) << 8u) | idx;
+}
+
 /// Single-owner 1-simdgroup exact FP32 softmax + top-8 + FP32 renorm over `E == 256` logits
 /// held in 8 scalar SSA lanes (`m0..m7`, zero stack allocas!). Shared between `L132` (`MODE 35`)
 /// and `L301`/`L752` (`MODE 52`).
@@ -181,34 +186,43 @@ static QS_DEVICE QS_FORCEINLINE void qs_prefill_router_topk8_softmax_sg(
     mx = metal::max(mx, m7);
     const float smax = metal::simd_max(mx);
 
+    const float e0 = metal::fast::exp(m0 - smax);
+    const float e1 = metal::fast::exp(m1 - smax);
+    const float e2 = metal::fast::exp(m2 - smax);
+    const float e3 = metal::fast::exp(m3 - smax);
+    const float e4 = metal::fast::exp(m4 - smax);
+    const float e5 = metal::fast::exp(m5 - smax);
+    const float e6 = metal::fast::exp(m6 - smax);
+    const float e7 = metal::fast::exp(m7 - smax);
     float acc_s = 0.0f;
-    acc_s += metal::fast::exp(m0 - smax);
-    acc_s += metal::fast::exp(m1 - smax);
-    acc_s += metal::fast::exp(m2 - smax);
-    acc_s += metal::fast::exp(m3 - smax);
-    acc_s += metal::fast::exp(m4 - smax);
-    acc_s += metal::fast::exp(m5 - smax);
-    acc_s += metal::fast::exp(m6 - smax);
-    acc_s += metal::fast::exp(m7 - smax);
+    acc_s += e0;
+    acc_s += e1;
+    acc_s += e2;
+    acc_s += e3;
+    acc_s += e4;
+    acc_s += e5;
+    acc_s += e6;
+    acc_s += e7;
     const float snorm = 1.0f / metal::simd_sum(acc_s);
+    const bool fin_norm = metal::isfinite(snorm);
+
+    // Select top-8 on BF16-rounded probabilities with highest-index tie-break (`qwen4#31`).
+    uint k0 = qs_prefill_router_bf16_prob_key(e0 * snorm, lane + 0u);
+    uint k1 = qs_prefill_router_bf16_prob_key(e1 * snorm, lane + 32u);
+    uint k2 = qs_prefill_router_bf16_prob_key(e2 * snorm, lane + 64u);
+    uint k3 = qs_prefill_router_bf16_prob_key(e3 * snorm, lane + 96u);
+    uint k4 = qs_prefill_router_bf16_prob_key(e4 * snorm, lane + 128u);
+    uint k5 = qs_prefill_router_bf16_prob_key(e5 * snorm, lane + 160u);
+    uint k6 = qs_prefill_router_bf16_prob_key(e6 * snorm, lane + 192u);
+    uint k7 = qs_prefill_router_bf16_prob_key(e7 * snorm, lane + 224u);
 
     uint my_sel_idx = 0u;
     float my_sel_val = 0.0f;
     for (int k_r = 0; k_r < NK; ++k_r) {
-        float best = -INFINITY;
-        uint bslot = 0xFFFFFFFFu;
-        if (m0 >= best) { best = m0; bslot = 0u; }
-        if (m1 >= best) { best = m1; bslot = 1u; }
-        if (m2 >= best) { best = m2; bslot = 2u; }
-        if (m3 >= best) { best = m3; bslot = 3u; }
-        if (m4 >= best) { best = m4; bslot = 4u; }
-        if (m5 >= best) { best = m5; bslot = 5u; }
-        if (m6 >= best) { best = m6; bslot = 6u; }
-        if (m7 >= best) { best = m7; bslot = 7u; }
-
-        const float gmax = metal::simd_max(best);
-        const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
-        const uint gidx = metal::min(metal::simd_max(cand), uint(E - 1));
+        const uint b01 = metal::max(metal::max(k0, k1), metal::max(k2, k3));
+        const uint b23 = metal::max(metal::max(k4, k5), metal::max(k6, k7));
+        const uint best = metal::simd_max(metal::max(b01, b23));
+        const uint gidx = fin_norm ? (best & 255u) : uint(E - 1);
 
         float sel_val = 0.0f;
         if constexpr (kFromReg) {
@@ -227,17 +241,14 @@ static QS_DEVICE QS_FORCEINLINE void qs_prefill_router_topk8_softmax_sg(
             sel_val = metal::simd_shuffle(owner_val, ushort(gidx & 31u));
         }
 
-        if ((gidx & 31u) == lane) {
-            const uint sl = gidx >> 5;
-            if      (sl == 0u) m0 = -INFINITY;
-            else if (sl == 1u) m1 = -INFINITY;
-            else if (sl == 2u) m2 = -INFINITY;
-            else if (sl == 3u) m3 = -INFINITY;
-            else if (sl == 4u) m4 = -INFINITY;
-            else if (sl == 5u) m5 = -INFINITY;
-            else if (sl == 6u) m6 = -INFINITY;
-            else               m7 = -INFINITY;
-        }
+        if (k0 == best) k0 = 0u;
+        if (k1 == best) k1 = 0u;
+        if (k2 == best) k2 = 0u;
+        if (k3 == best) k3 = 0u;
+        if (k4 == best) k4 = 0u;
+        if (k5 == best) k5 = 0u;
+        if (k6 == best) k6 = 0u;
+        if (k7 == best) k7 = 0u;
 
         if (int(lane) == k_r) {
             my_sel_idx = gidx;

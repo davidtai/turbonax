@@ -253,6 +253,20 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "qsa_gather_decode_partial_bf16", 12 },
     .{ "qsa_gather_prefill_bf16", 2 },
     .{ "qsa_select_topk", 6 },
+    // Package A NAX dense attention (`nax_attention.metal` verbatim MLX `NAXTile` + `<2 x float>`
+    // mid-end AIR allocas; exact measured count per shader: 7 for all 8 dense NAX variants and
+    // 8 for both 256-Q8 variants). All other 47 Package A shaders (`lane_*`, `qkv_mpp_*`,
+    // `int8_quant_*`, `int8_vprep_*`, `flash_int8_*`) enforce 0 stack allocas.
+    .{ "attn_dense_nax_dk128_dv128_wn1_bf16", 7 },
+    .{ "attn_dense_nax_dk128_dv128_wn2_bf16", 7 },
+    .{ "attn_dense_nax_dk192_dv128_wn1_bf16", 7 },
+    .{ "attn_dense_nax_dk192_dv128_wn2_bf16", 7 },
+    .{ "attn_dense_nax_dk128_dv128_wn1_f16", 7 },
+    .{ "attn_dense_nax_dk128_dv128_wn2_f16", 7 },
+    .{ "attn_dense_nax_dk192_dv128_wn1_f16", 7 },
+    .{ "attn_dense_nax_dk192_dv128_wn2_f16", 7 },
+    .{ "attn_dense_nax_256q8_wm4_bf16", 8 },
+    .{ "attn_dense_nax_256q8_wm4_f16", 8 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
@@ -2470,9 +2484,15 @@ fn extractDefinedSymbol(define_line: []const u8) ?[]const u8 {
     return after_at[0..paren];
 }
 
-/// Allow only Apple Metal / MPP stdlib stub defines besides the kernel entry function.
-fn isAllowedStdlibDefine(sym: []const u8) bool {
+/// Allow only Apple Metal / MPP stdlib stub defines (plus Metal's `air.static_init`
+/// function-constant initializer stub) besides the kernel entry function.
+fn isAllowedStdlibDefine(sym: []const u8, def_line: []const u8) bool {
     if (std.mem.indexOf(u8, sym, ".MTL_SIZEAS") != null) return true;
+    if (std.mem.startsWith(u8, sym, "_GLOBAL__sub_I_") and
+        std.mem.indexOf(u8, def_line, "section \"air.static_init\"") != null)
+    {
+        return true;
+    }
     const prefixes = [_][]const u8{
         "_ZN3mpp",
         "_ZNK3mpp",
@@ -2820,7 +2840,7 @@ fn lintShaderAir(
                 entry_end = ir_text.len;
             } else {
                 in_entry = false;
-                if (!isAllowedStdlibDefine(sym)) {
+                if (!isAllowedStdlibDefine(sym, line)) {
                     if (diag_out) |d| {
                         d.metrics = metrics;
                         d.setDetail(sym);

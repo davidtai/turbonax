@@ -20,6 +20,7 @@ const dflash2_graphs = @import("dflash2_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
 const bmm_graphs = @import("bmm_graphs");
 const qmm_nax_graphs = @import("qmm_nax_graphs");
+const attn_graphs = @import("attn_graphs");
 const sign_lut = @import("sign_lut");
 const served_table = @import("served_dispatch_table");
 
@@ -257,9 +258,15 @@ noinline fn emitOneGraph(
 
     const kbody_raw = try codegen.emitDeviceKernelBody(allocator, root, abi, .fast_lossless, .metal);
     defer allocator.free(kbody_raw);
-    const kbody = if (root == .map)
-        try allocator.dupe(u8, kbody_raw)
-    else blk_kbody: {
+    const use_min_u16 = comptime (@hasField(@TypeOf(entry), "metal_min_u16") and entry.metal_min_u16);
+    const kbody = if (root == .map) blk_map_kbody: {
+        if (use_min_u16) {
+            const k1 = try std.mem.replaceOwned(u8, allocator, kbody_raw, "QS_METAL_MIN_ATTRS", "QS_METAL_MIN_U16_ATTRS");
+            defer allocator.free(k1);
+            break :blk_map_kbody try std.mem.replaceOwned(u8, allocator, k1, "QS_METAL_MIN_PASS_ATTRS", "QS_METAL_MIN_U16_PASS_ATTRS");
+        }
+        break :blk_map_kbody try allocator.dupe(u8, kbody_raw);
+    } else blk_kbody: {
         const kbody_min = try std.mem.replaceOwned(u8, allocator, kbody_raw, "QS_METAL_ATTRS", "QS_METAL_MIN_ATTRS");
         defer allocator.free(kbody_min);
         const kbody_pass = try std.mem.replaceOwned(u8, allocator, kbody_min, "QS_METAL_PASS_ATTRS", "QS_METAL_MIN_PASS_ATTRS");
@@ -664,6 +671,23 @@ noinline fn emitOneGraph(
     }
     try msl.appendSlice(allocator, qs_kernel_h);
     try msl.append(allocator, '\n');
+    if (std.mem.indexOf(u8, qs_kernel_h, "QS_METAL_MIN_U16_ATTRS") == null) {
+        try msl.appendSlice(allocator,
+            \\#ifndef QS_METAL_MIN_U16_ATTRS
+            \\#if defined(__METAL_VERSION__)
+            \\#define QS_METAL_MIN_U16_ATTRS \
+            \\    , uint3 qs_tgid3 [[threadgroup_position_in_grid]] \
+            \\    , ushort qs_lane [[thread_index_in_simdgroup]] \
+            \\    , ushort qs_sgi [[simdgroup_index_in_threadgroup]]
+            \\#define QS_METAL_MIN_U16_PASS_ATTRS , qs_tgid3, qs_lane, qs_sgi
+            \\#else
+            \\#define QS_METAL_MIN_U16_ATTRS
+            \\#define QS_METAL_MIN_U16_PASS_ATTRS
+            \\#endif
+            \\#endif
+            \\
+        );
+    }
     if (needs_mpp) {
         try msl.appendSlice(allocator, "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400\n");
         try msl.appendSlice(allocator, mpp_metal);
@@ -826,6 +850,9 @@ pub fn main(init: std.process.Init) !void {
     }
     try emitBmmGroup(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items);
     try emitQmmNaxGroup(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items);
+    inline for (attn_graphs.GRAPHS) |entry| {
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
+    }
 
     try zw.writeAll(
         "\nconst GraphMathModeEntry = struct {\n" ++
@@ -834,6 +861,7 @@ pub fn main(init: std.process.Init) !void {
             "};\n" ++
             "const GRAPH_MATH_MODES = [_]GraphMathModeEntry{\n",
     );
+    @setEvalBranchQuota(100_000);
     inline for (.{
         nax_int8_graphs.GRAPHS,
         qsa_graphs.GRAPHS,
@@ -845,6 +873,7 @@ pub fn main(init: std.process.Init) !void {
         nax_bf16_graphs.GRAPHS,
         bmm_graphs.GRAPHS,
         qmm_nax_graphs.GRAPHS,
+        attn_graphs.GRAPHS,
     }) |group_graphs| {
         inline for (group_graphs) |entry| {
             const rid = entry.graph.single.id();
