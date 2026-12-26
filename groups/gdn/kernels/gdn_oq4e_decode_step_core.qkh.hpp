@@ -13,7 +13,11 @@
 // because paired TGs `2*hk` and `2*hk+1` both read the same `hk` conv-state channels
 // (enforced fail-closed by `oq4e_decode_step.zig` OpContract).
 //
-// Grid: `(1, 1, HV)` = `(1, 1, 32)`, Threadgroup: `(32, 16, 1)` (16 SGs = DV / 8).
+// Grid:
+//   - `DV_SPLIT == 1`: `(1, 1, HV)` = `(1, 1, 32)`, TG: `(32, 16, 1)` (16 SGs = DV / 8)
+//   - `DV_SPLIT == 4`: `(4, 1, HV)` = `(4, 1, 32)` (128 TGs), TG: `(32, 8, 1)` (8 SGs, 4 DV rows/SG,
+//     coalesced `lanes_per_row = 32` 512B float4 loads/stores, 16 state regs/thread) followed by
+//     `GdnOq4eNormGateCore` (`Grid = (32, S, 1), TG = (32, 1, 1)`) for 0-ULP bit-exact Stage 3.
 
 #ifndef QS_GDN_OQ4E_DECODE_STEP_CORE_QKH_HPP
 #define QS_GDN_OQ4E_DECODE_STEP_CORE_QKH_HPP
@@ -32,10 +36,12 @@ static_assert(TNX_GDN_CONV_DIM == 8192, "GdnOq4eDecodeStepCore requires CONV_DIM
 
 namespace qs_hooks {
 
-template <int kMaxSVal>
+template <int kMaxSVal, int kDvSplitVal = 1>
 struct GdnOq4eStepLoader {
     static_assert(kMaxSVal == 1 || kMaxSVal == 4 || kMaxSVal == 16, "kMaxSVal must be 1, 4, or 16");
+    static_assert(kDvSplitVal == 1 || kDvSplitVal == 4, "kDvSplitVal must be 1 or 4");
     QS_STATIC_CONSTEXPR int kMaxS = kMaxSVal;
+    QS_STATIC_CONSTEXPR int kDvSplit = kDvSplitVal;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -44,27 +50,77 @@ struct GdnOq4eStepLoader {
 };
 
 struct GdnOq4eStepS1Loader {
-    typedef GdnOq4eStepLoader<1> Impl;
+    typedef GdnOq4eStepLoader<1, 1> Impl;
     QS_STATIC_CONSTEXPR int kMaxS = 1;
+    QS_STATIC_CONSTEXPR int kDvSplit = 1;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
 
 struct GdnOq4eStepS4Loader {
-    typedef GdnOq4eStepLoader<4> Impl;
+    typedef GdnOq4eStepLoader<4, 1> Impl;
     QS_STATIC_CONSTEXPR int kMaxS = 4;
+    QS_STATIC_CONSTEXPR int kDvSplit = 1;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
 
 struct GdnOq4eStepS16Loader {
-    typedef GdnOq4eStepLoader<16> Impl;
+    typedef GdnOq4eStepLoader<16, 1> Impl;
     QS_STATIC_CONSTEXPR int kMaxS = 16;
+    QS_STATIC_CONSTEXPR int kDvSplit = 1;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
+struct GdnOq4eStepSplit4S1Loader {
+    typedef GdnOq4eStepLoader<1, 4> Impl;
+    QS_STATIC_CONSTEXPR int kMaxS = 1;
+    QS_STATIC_CONSTEXPR int kDvSplit = 4;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
+struct GdnOq4eStepSplit4S4Loader {
+    typedef GdnOq4eStepLoader<4, 4> Impl;
+    QS_STATIC_CONSTEXPR int kMaxS = 4;
+    QS_STATIC_CONSTEXPR int kDvSplit = 4;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
+struct GdnOq4eStepSplit4S16Loader {
+    typedef GdnOq4eStepLoader<16, 4> Impl;
+    QS_STATIC_CONSTEXPR int kMaxS = 16;
+    QS_STATIC_CONSTEXPR int kDvSplit = 4;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
 
 struct GdnOq4eStepF32StateStore {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        (void)ctx;
+        return qs_f32_to_bf16(v);
+    }
+};
+
+struct GdnOq4eStepSplit4YStore {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        (void)ctx;
+        return qs_f32_to_bf16(v);
+    }
+};
+
+struct GdnOq4eNormGateLoader {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return qs_bf16_to_f32(ctx.qs__op_y_in[ctx.col_idx]);
+    }
+};
+
+struct GdnOq4eNormGateStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
         (void)ctx;
@@ -205,7 +261,47 @@ struct GdnOq4eDecodeStepCore {
         l2acc = bfloat(float(l2acc) + float(sqv));
         return act;
     }
+
+    static QS_DEVICE QS_FORCEINLINE bfloat split_step_row(
+        thread float4& st,
+        bfloat vt_bf,
+        float gt,
+        float bt,
+        const threadgroup bfloat* k_,
+        const threadgroup bfloat* q_
+    ) {
+        float kv_mem = decay_dot4(st, gt, k_);
+        {
+#pragma clang fp reassociate(off)
+            kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(1));
+            kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(2));
+            kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(4));
+            kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(8));
+            kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(16));
+        }
+        const float delta = (float(vt_bf) - kv_mem) * bt;
+        float row_out = update_dot4(st, delta, k_, q_);
+        {
+#pragma clang fp reassociate(off)
+            row_out += metal::simd_shuffle_xor(row_out, ushort(1));
+            row_out += metal::simd_shuffle_xor(row_out, ushort(2));
+            row_out += metal::simd_shuffle_xor(row_out, ushort(4));
+            row_out += metal::simd_shuffle_xor(row_out, ushort(8));
+            row_out += metal::simd_shuffle_xor(row_out, ushort(16));
+        }
+        return bfloat(row_out);
+    }
 #endif
+
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() {
+        constexpr qs_u32 kMaxS = qs_u32(Binding::in_t::kMaxS);
+        if constexpr (Binding::in_t::kDvSplit == 1) {
+            return ((kMaxS * 1030u + 15u) / 16u) * 16u;
+        } else {
+            return ((kMaxS * 582u + 15u) / 16u) * 16u;
+        }
+    }
 
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
@@ -215,6 +311,7 @@ struct GdnOq4eDecodeStepCore {
         QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__)
+        if constexpr (Binding::in_t::kDvSplit == 1) {
         constexpr int kMaxS = Binding::in_t::kMaxS;
         constexpr uint HK = uint(TNX_GDN_HK);
         constexpr uint HV = uint(TNX_GDN_HV);
@@ -448,10 +545,225 @@ struct GdnOq4eDecodeStepCore {
                 out[base + 3u] = bfloat(float(n3) * ((z3 < 0.0f) ? s3 : (1.0f - s3)));
             }
         }
+        } else {
+            // Split-DV F32 state recurrence (`DV_SPLIT == 4`, Grid `(4, 1, 32)` = 128 TGs, TG `(32, 8, 1)` = 256).
+            // Uses `lanes_per_row = 32` (coalesced 512B float4 row loads/stores, 4 rows/SG = 16 state regs/thread)
+            // with exact 0-ULP 32-chunk binary-tree shuffle reduction (`xor 1, 2, 4, 8, 16`).
+            constexpr int kMaxS = Binding::in_t::kMaxS;
+            constexpr uint HK = uint(TNX_GDN_HK);
+            constexpr uint HV = uint(TNX_GDN_HV);
+            constexpr uint DK = uint(TNX_GDN_DK);
+            constexpr uint DV = uint(TNX_GDN_DV);
+            constexpr uint C = uint(TNX_GDN_CONV_DIM);
+            constexpr uint DV_SPLIT = uint(Binding::in_t::kDvSplit); // 4
+            constexpr uint DV_TILE = DV / DV_SPLIT; // 32
+            constexpr uint SIMDGPS = 8u;
+            constexpr uint ROWS_PER_SG = DV_TILE / SIMDGPS; // 4
+            static_assert(DV_TILE == 32u && ROWS_PER_SG == 4u, "Split-DV GdnOq4eDecodeStepCore requires DV_TILE=32, ROWS_PER_SG=4");
+
+            const uint lane = QS_HW_LANE_ID();
+            const uint sg = QS_HW_WARP_ID();
+            const uint dv_tile = QS_BLOCK_IDX_X();
+            const uint hv = QS_BLOCK_IDX_Z();
+            const uint hk = hv / (HV / HK);
+            const uint s_steps = (kMaxS == 1) ? 1u : p.qs__op_s_steps;
+            const uint dv_base = dv_tile * DV_TILE + sg * ROWS_PER_SG;
+
+            threadgroup bfloat* tq = reinterpret_cast<threadgroup bfloat*>(qs_smem);
+            threadgroup bfloat* tk = tq + size_t(kMaxS) * DK;
+            threadgroup bfloat* tv = tk + size_t(kMaxS) * DK;
+            threadgroup float* tg_g = reinterpret_cast<threadgroup float*>(tv + size_t(kMaxS) * DV_TILE);
+            threadgroup bfloat* tg_beta = reinterpret_cast<threadgroup bfloat*>(tg_g + size_t(kMaxS));
+
+            const device bfloat* qkv = reinterpret_cast<const device bfloat*>(b.qs__op_qkv);
+            const device bfloat* b_in = reinterpret_cast<const device bfloat*>(b.qs__op_b_in);
+            const device bfloat* a_in = reinterpret_cast<const device bfloat*>(b.qs__op_a_in);
+            const device bfloat* conv_state = reinterpret_cast<const device bfloat*>(b.qs__op_conv_state);
+            const device bfloat* conv_w = reinterpret_cast<const device bfloat*>(b.qs__op_conv_w);
+            const device bfloat* a_log = reinterpret_cast<const device bfloat*>(b.qs__op_a_log);
+            const device bfloat* dt_bias = reinterpret_cast<const device bfloat*>(b.qs__op_dt_bias);
+            const device float* state_in = reinterpret_cast<const device float*>(b.qs__op_state_in);
+
+            device bfloat* conv_out = reinterpret_cast<device bfloat*>(b.qs__op_conv_out);
+            device float* state_out = reinterpret_cast<device float*>(b.qs__op_state_out);
+            device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
+
+            const bfloat q_scale = bfloat(p.qs__op_q_scale);
+
+            // Coalesced 512-byte prefetch of 4 state rows (16 float regs/thread).
+            const size_t st_base = (size_t(hv) * size_t(DV) + size_t(dv_base)) * size_t(DK) + size_t(lane) * 4u;
+            float4 st0 = *reinterpret_cast<const device float4*>(state_in + st_base + 0u * size_t(DK));
+            float4 st1 = *reinterpret_cast<const device float4*>(state_in + st_base + 1u * size_t(DK));
+            float4 st2 = *reinterpret_cast<const device float4*>(state_in + st_base + 2u * size_t(DK));
+            float4 st3 = *reinterpret_cast<const device float4*>(state_in + st_base + 3u * size_t(DK));
+
+            // Stage 1: conv1d(k=4) + SiLU + L2 Q/K norm + decay/beta -> compact SMEM.
+            for (uint task = sg; task < 3u * s_steps; task += SIMDGPS) {
+                const uint t = (kMaxS == 1) ? 0u : (task / 3u);
+                const uint kind = (kMaxS == 1) ? task : (task - t * 3u);
+                if (kind < 2u) {
+                    const bool is_q = (kind == 0u);
+                    const uint channel_base = is_q ? (hk * DK) : (HK * DK + hk * DK);
+                    const bool write_conv = (t == 0u) && (dv_tile == 0u) && ((hv % (HV / HK)) == 0u);
+                    const uint ch0 = channel_base + lane * 4u;
+
+                    bfloat ncs0_0 = bfloat(0.0f), ncs0_1 = bfloat(0.0f), ncs0_2 = bfloat(0.0f), ncs0_3 = bfloat(0.0f);
+                    bfloat ncs1_0 = bfloat(0.0f), ncs1_1 = bfloat(0.0f), ncs1_2 = bfloat(0.0f), ncs1_3 = bfloat(0.0f);
+                    bfloat ncs2_0 = bfloat(0.0f), ncs2_1 = bfloat(0.0f), ncs2_2 = bfloat(0.0f), ncs2_3 = bfloat(0.0f);
+                    bfloat l2acc = bfloat(0.0f);
+                    const bfloat a0 = conv_silu_ch<kMaxS>(ch0 + 0u, t, s_steps, write_conv, conv_state, conv_w, qkv, ncs0_0, ncs1_0, ncs2_0, l2acc);
+                    const bfloat a1 = conv_silu_ch<kMaxS>(ch0 + 1u, t, s_steps, write_conv, conv_state, conv_w, qkv, ncs0_1, ncs1_1, ncs2_1, l2acc);
+                    const bfloat a2 = conv_silu_ch<kMaxS>(ch0 + 2u, t, s_steps, write_conv, conv_state, conv_w, qkv, ncs0_2, ncs1_2, ncs2_2, l2acc);
+                    const bfloat a3 = conv_silu_ch<kMaxS>(ch0 + 3u, t, s_steps, write_conv, conv_state, conv_w, qkv, ncs0_3, ncs1_3, ncs2_3, l2acc);
+
+                    if (write_conv) {
+                        *reinterpret_cast<device metal::vec<bfloat, 4>*>(conv_out + ch0) =
+                            metal::vec<bfloat, 4>(ncs0_0, ncs0_1, ncs0_2, ncs0_3);
+                        *reinterpret_cast<device metal::vec<bfloat, 4>*>(conv_out + C + ch0) =
+                            metal::vec<bfloat, 4>(ncs1_0, ncs1_1, ncs1_2, ncs1_3);
+                        *reinterpret_cast<device metal::vec<bfloat, 4>*>(conv_out + 2u * C + ch0) =
+                            metal::vec<bfloat, 4>(ncs2_0, ncs2_1, ncs2_2, ncs2_3);
+                    }
+
+                    const float tv_sum = l2_row_sum_bf16(l2acc);
+                    const bfloat eps_l2 = bfloat(float(bfloat(tv_sum)) + float(bfloat(1e-6f)));
+                    const bfloat inv = bfloat(metal::precise::rsqrt(float(eps_l2)));
+                    const bfloat l0 = bfloat(float(a0) * float(inv));
+                    const bfloat l1 = bfloat(float(a1) * float(inv));
+                    const bfloat l2 = bfloat(float(a2) * float(inv));
+                    const bfloat l3 = bfloat(float(a3) * float(inv));
+                    const uint dst = t * DK + lane * 4u;
+                    if (is_q) {
+                        *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(tq + dst) = metal::vec<bfloat, 4>(
+                            bfloat(float(l0) * float(q_scale)),
+                            bfloat(float(l1) * float(q_scale)),
+                            bfloat(float(l2) * float(q_scale)),
+                            bfloat(float(l3) * float(q_scale)));
+                    } else {
+                        *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(tk + dst) =
+                            metal::vec<bfloat, 4>(l0, l1, l2, l3);
+                    }
+                } else {
+                    const uint ch = 2u * HK * DK + hv * DV + dv_tile * DV_TILE + lane;
+                    const bool write_conv = (t == 0u);
+                    bfloat ncs0 = bfloat(0.0f), ncs1 = bfloat(0.0f), ncs2 = bfloat(0.0f), l2acc = bfloat(0.0f);
+                    const bfloat av = conv_silu_ch<kMaxS>(ch, t, s_steps, write_conv, conv_state, conv_w, qkv, ncs0, ncs1, ncs2, l2acc);
+                    tv[t * DV_TILE + lane] = av;
+                    if (write_conv) {
+                        conv_out[ch] = ncs0;
+                        conv_out[C + ch] = ncs1;
+                        conv_out[2u * C + ch] = ncs2;
+                    }
+                }
+            }
+
+            if (sg == (SIMDGPS - 1u) && lane < s_steps) {
+                const uint t = lane;
+                const bfloat bv = b_in[t * HV + hv];
+                tg_beta[t] = sigmoid_mlx_bf16(bv);
+
+                const bfloat apd = bfloat(float(a_in[t * HV + hv]) + float(dt_bias[hv]));
+                const bfloat sp_v = softplus_bf16(apd);
+                const float ea = metal::precise::exp(float(a_log[hv]));
+                tg_g[t] = metal::precise::exp(-(ea * float(sp_v)));
+            }
+
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            // Stage 2: 0-ULP exact 32-chunk binary-tree F32 state recurrence for t = 0..s_steps-1.
+            for (uint t = 0u; t < s_steps; ++t) {
+                const float gt = tg_g[t];
+                const float bt = float(tg_beta[t]);
+                const threadgroup bfloat* q_ = tq + t * DK + lane * 4u;
+                const threadgroup bfloat* k_ = tk + t * DK + lane * 4u;
+                const threadgroup bfloat* tv_sg = tv + t * DV_TILE + sg * ROWS_PER_SG;
+
+                const bfloat y0 = split_step_row(st0, tv_sg[0], gt, bt, k_, q_);
+                const bfloat y1 = split_step_row(st1, tv_sg[1], gt, bt, k_, q_);
+                const bfloat y2 = split_step_row(st2, tv_sg[2], gt, bt, k_, q_);
+                const bfloat y3 = split_step_row(st3, tv_sg[3], gt, bt, k_, q_);
+                if (lane == 0u) {
+                    const size_t y_off = (size_t(t) * size_t(HV) + size_t(hv)) * size_t(DV) + size_t(dv_base);
+                    *reinterpret_cast<device metal::vec<bfloat, 4>*>(y_out + y_off) = metal::vec<bfloat, 4>(y0, y1, y2, y3);
+                }
+            }
+
+            // Coalesced 512-byte stores of 4 state rows.
+            *reinterpret_cast<device float4*>(state_out + st_base + 0u * size_t(DK)) = st0;
+            *reinterpret_cast<device float4*>(state_out + st_base + 1u * size_t(DK)) = st1;
+            *reinterpret_cast<device float4*>(state_out + st_base + 2u * size_t(DK)) = st2;
+            *reinterpret_cast<device float4*>(state_out + st_base + 3u * size_t(DK)) = st3;
+        }
 #else
         (void)b;
         (void)p;
         (void)qs_smem;
+#endif
+    }
+};
+
+struct GdnOq4eNormGateCore {
+#if defined(__METAL_VERSION__)
+    static QS_DEVICE QS_FORCEINLINE bfloat gate_elem(float x, bfloat nw, bfloat zb, float inv) {
+        const bfloat n = nw * bfloat(x * inv);
+        const float z = float(zb);
+        const float s = 1.0f / (1.0f + metal::precise::exp(metal::fabs(z)));
+        return bfloat(float(n) * ((z < 0.0f) ? s : (1.0f - s)));
+    }
+#endif
+
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() {
+        return 0u;
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__)
+        constexpr uint HV = uint(TNX_GDN_HV);
+        constexpr uint DV = uint(TNX_GDN_DV);
+
+        const uint hv = QS_BLOCK_IDX_X();
+        const uint t = QS_BLOCK_IDX_Y();
+        const uint lane = QS_HW_LANE_ID();
+        if (hv >= HV || t >= p.qs__op_s_steps) return;
+
+        const device bfloat* y_in = reinterpret_cast<const device bfloat*>(b.qs__op_y_in);
+        const device bfloat* z_in = reinterpret_cast<const device bfloat*>(b.qs__op_z_in);
+        const device bfloat* norm_w = reinterpret_cast<const device bfloat*>(b.qs__op_norm_w);
+        device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_out);
+        const float eps = p.qs__op_eps;
+
+        const size_t base = (size_t(t) * size_t(HV) + size_t(hv)) * size_t(DV) + size_t(lane) * 4u;
+        // Issue all loads before simd_sum / rsqrt to hide memory latency (S9).
+        const metal::vec<bfloat, 4> y4 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(y_in + base);
+        const metal::vec<bfloat, 4> nw4 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(norm_w + size_t(lane) * 4u);
+        const metal::vec<bfloat, 4> z4 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(z_in + base);
+        const float x0 = float(y4[0]);
+        const float x1 = float(y4[1]);
+        const float x2 = float(y4[2]);
+        const float x3 = float(y4[3]);
+
+        float sumsq = 0.0f;
+        sumsq += x0 * x0;
+        sumsq += x1 * x1;
+        sumsq += x2 * x2;
+        sumsq += x3 * x3;
+        sumsq = metal::simd_sum(sumsq);
+        const float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
+
+        *reinterpret_cast<device metal::vec<bfloat, 4>*>(out + base) = metal::vec<bfloat, 4>(
+            gate_elem(x0, nw4[0], z4[0], inv),
+            gate_elem(x1, nw4[1], z4[1], inv),
+            gate_elem(x2, nw4[2], z4[2], inv),
+            gate_elem(x3, nw4[3], z4[3], inv));
+#else
+        (void)b;
+        (void)p;
 #endif
     }
 };
