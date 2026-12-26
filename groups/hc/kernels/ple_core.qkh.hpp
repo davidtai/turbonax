@@ -514,7 +514,10 @@ struct PleDilatedConvAddCore {
         if (c0 >= c_tot) return;
 
         const qs_u32 t = QS_BLOCK_IDX_Y();
-        const qs_u32 b_idx = Loader::kDynamicShapes ? QS_BLOCK_IDX_Z() : 0u;
+        qs_u32 b_idx = 0u;
+        if constexpr (Loader::kDynamicShapes) {
+            b_idx = QS_BLOCK_IDX_Z();
+        }
         const qs_u32 s_row = Loader::mapRow(b, b_idx);
         const qs_u32 s_len = p.qs__op_seq_len;
 

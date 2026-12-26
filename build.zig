@@ -1070,6 +1070,9 @@ pub fn build(b: *std.Build) void {
         .root_module = pr1_gate_mod,
         .filters = &.{"gpu-pr13-attn-ple-parity:"},
     });
+    const gpu_pr13_attn_ple_compile_step = b.step("gpu-pr13-attn-ple-compile", "Compile served PR13 qk_norm_rope_256 (3 rows) + PLE Layer-2 (5 rows) GPU parity");
+    gpu_pr13_attn_ple_compile_step.dependOn(&b.addInstallArtifact(pr13_attn_ple_parity_test, .{}).step);
+
     const gpu_pr13_attn_ple_parity_step = b.step("gpu-pr13-attn-ple-parity", "Run served PR13 qk_norm_rope_256 (3 rows) + PLE Layer-2 (5 rows) GPU parity");
     const run_pr13_attn_ple_parity = b.addRunArtifact(pr13_attn_ple_parity_test);
     run_pr13_attn_ple_parity.has_side_effects = true;
