@@ -19,7 +19,7 @@
 namespace qs_q2_lm_detail {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 struct Q2FiniteBits {
-    // Bit-level IEEE-754 f32 finiteness check (immune to fast-math isfinite() folding).
+    // Bit-level IEEE-754 f32 finiteness check (paired with mlx_safe bundle compilation to preserve NaN/Inf).
     static QS_DEVICE QS_FORCEINLINE bool is_finite(float v) {
         return (as_type<uint>(v) & 0x7F800000u) != 0x7F800000u;
     }
@@ -1114,7 +1114,7 @@ struct Q2Top32RerankBlkCore {
                 if (lane == 0u) {
                     const size_t out_at = size_t(m) * size_t(TOPK) + size_t(r);
                     if (any_nf) {
-                        b.qs__op_top_ids[out_at] = 0;
+                        b.qs__op_top_ids[out_at] = VOCAB;
                         b.qs__op_top_lps[out_at] = NAN;
                     } else {
                         b.qs__op_top_ids[out_at] = (best > -INFINITY && h8_max > -INFINITY && best_idu < uint(VOCAB)) ? int(best_idu) : 0;
@@ -1130,7 +1130,11 @@ struct Q2Top32RerankBlkCore {
             const float best = simd_max(v);
             const uint best_idu = simd_min((v == best) ? uint(id) : 0xFFFFFFFFu);
             if (lane == 0u) {
-                b.qs__op_top_ids[m] = (!any_nf && qs_q2_lm_detail::Q2FiniteBits::is_finite(best) && best_idu < uint(VOCAB)) ? int(best_idu) : 0;
+                if (any_nf) {
+                    b.qs__op_top_ids[m] = VOCAB;
+                } else {
+                    b.qs__op_top_ids[m] = (qs_q2_lm_detail::Q2FiniteBits::is_finite(best) && best_idu < uint(VOCAB)) ? int(best_idu) : 0;
+                }
             }
         }
 #else
