@@ -112,32 +112,7 @@ struct DenseInt8FoldCore {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             };
 
-            if (tnx_fc_di8_mode2_pipe && CAP <= 32) {
-                auto c1 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
-                for (int g0 = 0; g0 < nb; g0 += sg_b) {
-                    const int cnt = metal::min(sg_b, nb - g0);
-                    stage_chunk(g0, cnt);
-                    {
-                        auto sa0 = tA.template slice<FB, BM>(g0 * FB, 0);
-                        auto sb0 = tB.template slice<FB, BN>(g0 * FB, 0);
-                        op.run(sa0, sb0, c0);
-                    }
-                    for (int bi = 1; bi < cnt; ++bi) {
-                        const int g = g0 + bi;
-                        auto sa = tA.template slice<FB, BM>(g * FB, 0);
-                        auto sb = tB.template slice<FB, BN>(g * FB, 0);
-                        if ((bi & 1) != 0) {
-                            op.run(sa, sb, c1);
-                            fold_ct(c0, bi - 1);
-                        } else {
-                            op.run(sa, sb, c0);
-                            fold_ct(c1, bi - 1);
-                        }
-                    }
-                    if (((cnt - 1) & 1) != 0) fold_ct(c1, cnt - 1);
-                    else fold_ct(c0, cnt - 1);
-                }
-            } else {
+            auto run_unpiped = [&]() __attribute__((always_inline)) {
                 for (int g0 = 0; g0 < nb; g0 += sg_b) {
                     const int cnt = metal::min(sg_b, nb - g0);
                     stage_chunk(g0, cnt);
@@ -149,6 +124,39 @@ struct DenseInt8FoldCore {
                         fold_ct(c0, bi);
                     }
                 }
+            };
+
+            if constexpr (CAP <= 32) {
+                if (tnx_fc_di8_mode2_pipe) {
+                    auto c1 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
+                    for (int g0 = 0; g0 < nb; g0 += sg_b) {
+                        const int cnt = metal::min(sg_b, nb - g0);
+                        stage_chunk(g0, cnt);
+                        {
+                            auto sa0 = tA.template slice<FB, BM>(g0 * FB, 0);
+                            auto sb0 = tB.template slice<FB, BN>(g0 * FB, 0);
+                            op.run(sa0, sb0, c0);
+                        }
+                        for (int bi = 1; bi < cnt; ++bi) {
+                            const int g = g0 + bi;
+                            auto sa = tA.template slice<FB, BM>(g * FB, 0);
+                            auto sb = tB.template slice<FB, BN>(g * FB, 0);
+                            if ((bi & 1) != 0) {
+                                op.run(sa, sb, c1);
+                                fold_ct(c0, bi - 1);
+                            } else {
+                                op.run(sa, sb, c0);
+                                fold_ct(c1, bi - 1);
+                            }
+                        }
+                        if (((cnt - 1) & 1) != 0) fold_ct(c1, cnt - 1);
+                        else fold_ct(c0, cnt - 1);
+                    }
+                } else {
+                    run_unpiped();
+                }
+            } else {
+                run_unpiped();
             }
         }
 

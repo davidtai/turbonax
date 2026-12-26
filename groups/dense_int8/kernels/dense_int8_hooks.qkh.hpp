@@ -729,14 +729,26 @@ struct NAME { \
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return float(ctx.qs__op_x[0]); } \
 };
 
+QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt32x32W0Loader,      32,  32, 4, false, false)
+QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt32x32W0SpLoader,    32,  32, 4, false, true)
+QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt32x64W0Loader,      32,  64, 4, false, false)
+QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt32x64W0SpLoader,    32,  64, 4, false, true)
+QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt64x32W0Loader,      64,  32, 4, false, false)
+QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt64x32W0SpLoader,    64,  32, 4, false, true)
+QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt64x64W0Loader,      64,  64, 4, false, false)
+QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt64x64W0SpLoader,    64,  64, 4, false, true)
 QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt64x128W0Loader,     64, 128, 8, false, false)
 QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt128x64W0Loader,    128,  64, 8, false, false)
+QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt256x64W0Loader,    256,  64, 8, false, false)
 QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt64x128W1Loader,     64, 128, 8, true,  false)
 QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt128x64W1Loader,    128,  64, 8, true,  false)
+QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt256x64W1Loader,    256,  64, 8, true,  false)
 QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt64x128W0SpLoader,   64, 128, 8, false, true)
 QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt128x64W0SpLoader,  128,  64, 8, false, true)
+QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt256x64W0SpLoader,  256,  64, 8, false, true)
 QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt64x128W1SpLoader,   64, 128, 8, true,  true)
 QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt128x64W1SpLoader,  128,  64, 8, true,  true)
+QS_DEFINE_DENSE_FOLD_EXT_LOADER(DenseFoldExt256x64W1SpLoader,  256,  64, 8, true,  true)
 #undef QS_DEFINE_DENSE_FOLD_EXT_LOADER
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400

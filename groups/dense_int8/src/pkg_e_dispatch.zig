@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed single-table runtime dispatchers for Package E `turbonax_dense_int8` kernels:
-//!   1. `encodeGemmMode01` (`gemm.metal` MODE 0/1 INT8 & BF16, split/unsplit, 16 graphs)
+//!   1. `encodeGemmMode01` (`gemm.metal` MODE 0/1 INT8 & BF16, split/unsplit, 44 graphs)
 //!   2. `encodeW8A8FoldSmem` (`w8a8_fold.metal` layout S / mode 3, half-tile `N % 64 == 0`, 6 graphs)
-//!   3. `encodeDenseFoldExt` (`gemm.metal` MODE 2 extended + `TNX_FINAL_DN` with `i32 dn_vals`, 18 graphs)
+//!   3. `encodeDenseFoldExt` (`gemm.metal` MODE 2 extended + `TNX_FINAL_DN` with `i32 dn_vals`, 45 graphs)
 //!   4. `encodeDenseNarrowExt` (`hint8_nax_narrow` NARROW_OP 1/3 + `hint8_decode_narrow` NARROW_OP 1, 84 graphs)
 //!   5. `encodeDenseNarrowFused` (`hint8_decode_narrow` NARROW_OP 3, `M=1..16`, all 9 `(x,y)` dtypes, 9 graphs)
 
@@ -56,10 +56,20 @@ pub fn gemmSliceThreadgroups(bm: u32, bn: u32, swz: u32, order2d: bool, no_dead_
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 1. Gemm MODE 0/1 (`src/kernels/gemm.metal`, 16 graphs)
+// 1. Gemm MODE 0/1 (`src/kernels/gemm.metal`, 44 graphs)
 // ═════════════════════════════════════════════════════════════════════════════
 
-pub const GemmMode01Tile = enum(u8) { t64x128_sg4, t128x64_sg8 };
+pub const GemmMode01Tile = enum(u8) {
+    t32x32_sg4,
+    t32x128_sg4,
+    t64x128_sg4,
+    t64x128_sg8,
+    t128x64_sg8,
+    t128x128_sg8,
+    t256x64_sg8,
+    t256x128_sg16,
+    t128x256_sg16,
+};
 
 pub const GemmMode01GraphRow = struct {
     is_int8: bool,
@@ -73,14 +83,42 @@ pub const GemmMode01GraphRow = struct {
 };
 
 pub const GEMM_MODE01_TABLE = [_]GemmMode01GraphRow{
+    .{ .is_int8 = true, .tile = .t32x128_sg4, .split_gt1 = false, .out_dt = .bfloat16, .bm = 32, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_32x128_bf16") },
+    .{ .is_int8 = true, .tile = .t32x128_sg4, .split_gt1 = false, .out_dt = .float16, .bm = 32, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_32x128_f16") },
+    .{ .is_int8 = true, .tile = .t32x128_sg4, .split_gt1 = false, .out_dt = .float32, .bm = 32, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_32x128_f32") },
+    .{ .is_int8 = true, .tile = .t32x128_sg4, .split_gt1 = true, .out_dt = .int32, .bm = 32, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_32x128_sp") },
     .{ .is_int8 = true, .tile = .t64x128_sg4, .split_gt1 = false, .out_dt = .bfloat16, .bm = 64, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_64x128_bf16") },
     .{ .is_int8 = true, .tile = .t64x128_sg4, .split_gt1 = false, .out_dt = .float16, .bm = 64, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_64x128_f16") },
     .{ .is_int8 = true, .tile = .t64x128_sg4, .split_gt1 = false, .out_dt = .float32, .bm = 64, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_64x128_f32") },
     .{ .is_int8 = true, .tile = .t64x128_sg4, .split_gt1 = true, .out_dt = .int32, .bm = 64, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_64x128_sp") },
+    .{ .is_int8 = true, .tile = .t64x128_sg8, .split_gt1 = false, .out_dt = .bfloat16, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_64x128_sg8_bf16") },
+    .{ .is_int8 = true, .tile = .t64x128_sg8, .split_gt1 = false, .out_dt = .float16, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_64x128_sg8_f16") },
+    .{ .is_int8 = true, .tile = .t64x128_sg8, .split_gt1 = false, .out_dt = .float32, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_64x128_sg8_f32") },
+    .{ .is_int8 = true, .tile = .t64x128_sg8, .split_gt1 = true, .out_dt = .int32, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_64x128_sg8_sp") },
     .{ .is_int8 = true, .tile = .t128x64_sg8, .split_gt1 = false, .out_dt = .bfloat16, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x64_bf16") },
     .{ .is_int8 = true, .tile = .t128x64_sg8, .split_gt1 = false, .out_dt = .float16, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x64_f16") },
     .{ .is_int8 = true, .tile = .t128x64_sg8, .split_gt1 = false, .out_dt = .float32, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x64_f32") },
     .{ .is_int8 = true, .tile = .t128x64_sg8, .split_gt1 = true, .out_dt = .int32, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x64_sp") },
+    .{ .is_int8 = true, .tile = .t128x128_sg8, .split_gt1 = false, .out_dt = .bfloat16, .bm = 128, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x128_bf16") },
+    .{ .is_int8 = true, .tile = .t128x128_sg8, .split_gt1 = false, .out_dt = .float16, .bm = 128, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x128_f16") },
+    .{ .is_int8 = true, .tile = .t128x128_sg8, .split_gt1 = false, .out_dt = .float32, .bm = 128, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x128_f32") },
+    .{ .is_int8 = true, .tile = .t128x128_sg8, .split_gt1 = true, .out_dt = .int32, .bm = 128, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x128_sp") },
+    .{ .is_int8 = true, .tile = .t256x64_sg8, .split_gt1 = false, .out_dt = .bfloat16, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_256x64_bf16") },
+    .{ .is_int8 = true, .tile = .t256x64_sg8, .split_gt1 = false, .out_dt = .float16, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_256x64_f16") },
+    .{ .is_int8 = true, .tile = .t256x64_sg8, .split_gt1 = false, .out_dt = .float32, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_256x64_f32") },
+    .{ .is_int8 = true, .tile = .t256x64_sg8, .split_gt1 = true, .out_dt = .int32, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_256x64_sp") },
+    .{ .is_int8 = true, .tile = .t256x128_sg16, .split_gt1 = false, .out_dt = .bfloat16, .bm = 256, .bn = 128, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_256x128_bf16") },
+    .{ .is_int8 = true, .tile = .t256x128_sg16, .split_gt1 = false, .out_dt = .float16, .bm = 256, .bn = 128, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_256x128_f16") },
+    .{ .is_int8 = true, .tile = .t256x128_sg16, .split_gt1 = false, .out_dt = .float32, .bm = 256, .bn = 128, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_256x128_f32") },
+    .{ .is_int8 = true, .tile = .t256x128_sg16, .split_gt1 = true, .out_dt = .int32, .bm = 256, .bn = 128, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_256x128_sp") },
+    .{ .is_int8 = true, .tile = .t128x256_sg16, .split_gt1 = false, .out_dt = .bfloat16, .bm = 128, .bn = 256, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_128x256_bf16") },
+    .{ .is_int8 = true, .tile = .t128x256_sg16, .split_gt1 = false, .out_dt = .float16, .bm = 128, .bn = 256, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_128x256_f16") },
+    .{ .is_int8 = true, .tile = .t128x256_sg16, .split_gt1 = false, .out_dt = .float32, .bm = 128, .bn = 256, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_128x256_f32") },
+    .{ .is_int8 = true, .tile = .t128x256_sg16, .split_gt1 = true, .out_dt = .int32, .bm = 128, .bn = 256, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_128x256_sp") },
+    .{ .is_int8 = false, .tile = .t32x32_sg4, .split_gt1 = false, .out_dt = .bfloat16, .bm = 32, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_gemm_bf16_32x32_bf16") },
+    .{ .is_int8 = false, .tile = .t32x32_sg4, .split_gt1 = false, .out_dt = .float16, .bm = 32, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_gemm_bf16_32x32_f16") },
+    .{ .is_int8 = false, .tile = .t32x32_sg4, .split_gt1 = false, .out_dt = .float32, .bm = 32, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_gemm_bf16_32x32_f32") },
+    .{ .is_int8 = false, .tile = .t32x32_sg4, .split_gt1 = true, .out_dt = .float32, .bm = 32, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_gemm_bf16_32x32_sp") },
     .{ .is_int8 = false, .tile = .t64x128_sg4, .split_gt1 = false, .out_dt = .bfloat16, .bm = 64, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_bf16_64x128_bf16") },
     .{ .is_int8 = false, .tile = .t64x128_sg4, .split_gt1 = false, .out_dt = .float16, .bm = 64, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_bf16_64x128_f16") },
     .{ .is_int8 = false, .tile = .t64x128_sg4, .split_gt1 = false, .out_dt = .float32, .bm = 64, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_bf16_64x128_f32") },
@@ -89,6 +127,12 @@ pub const GEMM_MODE01_TABLE = [_]GemmMode01GraphRow{
     .{ .is_int8 = false, .tile = .t128x64_sg8, .split_gt1 = false, .out_dt = .float16, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_bf16_128x64_f16") },
     .{ .is_int8 = false, .tile = .t128x64_sg8, .split_gt1 = false, .out_dt = .float32, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_bf16_128x64_f32") },
     .{ .is_int8 = false, .tile = .t128x64_sg8, .split_gt1 = true, .out_dt = .float32, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_bf16_128x64_sp") },
+};
+
+const GEMM_MODE01_KERNELS = blk: {
+    var ks: [GEMM_MODE01_TABLE.len][:0]const u8 = undefined;
+    for (GEMM_MODE01_TABLE, 0..) |row, i| ks[i] = row.bundle.fn_name_z;
+    break :blk ks;
 };
 
 comptime {
@@ -206,24 +250,7 @@ pub const GEMM_MODE01_CONTRACT: op_contract.OpContract(GemmMode01Arg, common.Rou
         .y = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = OUT_OR_I32_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
     .kernels = .init(.{
-        .metal = &.{
-            fusion_gen.dense_gemm_i8_64x128_bf16_metal_fn,
-            fusion_gen.dense_gemm_i8_64x128_f16_metal_fn,
-            fusion_gen.dense_gemm_i8_64x128_f32_metal_fn,
-            fusion_gen.dense_gemm_i8_64x128_sp_metal_fn,
-            fusion_gen.dense_gemm_i8_128x64_bf16_metal_fn,
-            fusion_gen.dense_gemm_i8_128x64_f16_metal_fn,
-            fusion_gen.dense_gemm_i8_128x64_f32_metal_fn,
-            fusion_gen.dense_gemm_i8_128x64_sp_metal_fn,
-            fusion_gen.dense_gemm_bf16_64x128_bf16_metal_fn,
-            fusion_gen.dense_gemm_bf16_64x128_f16_metal_fn,
-            fusion_gen.dense_gemm_bf16_64x128_f32_metal_fn,
-            fusion_gen.dense_gemm_bf16_64x128_sp_metal_fn,
-            fusion_gen.dense_gemm_bf16_128x64_bf16_metal_fn,
-            fusion_gen.dense_gemm_bf16_128x64_f16_metal_fn,
-            fusion_gen.dense_gemm_bf16_128x64_f32_metal_fn,
-            fusion_gen.dense_gemm_bf16_128x64_sp_metal_fn,
-        },
+        .metal = &GEMM_MODE01_KERNELS,
     }),
     .dims = validateGemmMode01,
 };
@@ -480,10 +507,18 @@ pub fn encodeW8A8FoldSmem(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Enc
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 4. DenseFoldExt (`src/kernels/gemm.metal` MODE 2 extended + TNX_FINAL_DN, 18 graphs)
+// 4. DenseFoldExt (`src/kernels/gemm.metal` MODE 2 extended + TNX_FINAL_DN, 45 graphs)
 // ═════════════════════════════════════════════════════════════════════════════
 
-pub const FoldExtTile = enum(u8) { t64x128_sg8, t128x64_sg8 };
+pub const FoldExtTile = enum(u8) {
+    t32x32_sg4,
+    t32x64_sg4,
+    t64x32_sg4,
+    t64x64_sg4,
+    t64x128_sg8,
+    t128x64_sg8,
+    t256x64_sg8,
+};
 
 pub const FoldExtGraphRow = struct {
     tile: FoldExtTile,
@@ -493,28 +528,62 @@ pub const FoldExtGraphRow = struct {
     out_dt: op_contract.DType,
     bm: u32,
     bn: u32,
+    nsg: u32,
     bundle: qs.KernelBundle,
 };
 
 pub const FOLD_EXT_TABLE = [_]FoldExtGraphRow{
-    .{ .tile = .t64x128_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 64, .bn = 128, .bundle = makeBundle("dense_fext_64x128_w0_bf16") },
-    .{ .tile = .t64x128_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 64, .bn = 128, .bundle = makeBundle("dense_fext_64x128_w0_f16") },
-    .{ .tile = .t64x128_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 64, .bn = 128, .bundle = makeBundle("dense_fext_64x128_w0_f32") },
-    .{ .tile = .t128x64_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 128, .bn = 64, .bundle = makeBundle("dense_fext_128x64_w0_bf16") },
-    .{ .tile = .t128x64_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 128, .bn = 64, .bundle = makeBundle("dense_fext_128x64_w0_f16") },
-    .{ .tile = .t128x64_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 128, .bn = 64, .bundle = makeBundle("dense_fext_128x64_w0_f32") },
-    .{ .tile = .t64x128_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 64, .bn = 128, .bundle = makeBundle("dense_fext_64x128_w1_bf16") },
-    .{ .tile = .t64x128_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 64, .bn = 128, .bundle = makeBundle("dense_fext_64x128_w1_f16") },
-    .{ .tile = .t64x128_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 64, .bn = 128, .bundle = makeBundle("dense_fext_64x128_w1_f32") },
-    .{ .tile = .t128x64_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 128, .bn = 64, .bundle = makeBundle("dense_fext_128x64_w1_bf16") },
-    .{ .tile = .t128x64_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 128, .bn = 64, .bundle = makeBundle("dense_fext_128x64_w1_f16") },
-    .{ .tile = .t128x64_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 128, .bn = 64, .bundle = makeBundle("dense_fext_128x64_w1_f32") },
-    .{ .tile = .t64x128_sg8, .wrow = false, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 64, .bn = 128, .bundle = makeBundle("dense_fext_64x128_w0_sp") },
-    .{ .tile = .t128x64_sg8, .wrow = false, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 128, .bn = 64, .bundle = makeBundle("dense_fext_128x64_w0_sp") },
-    .{ .tile = .t64x128_sg8, .wrow = true, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 64, .bn = 128, .bundle = makeBundle("dense_fext_64x128_w1_sp") },
-    .{ .tile = .t128x64_sg8, .wrow = true, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 128, .bn = 64, .bundle = makeBundle("dense_fext_128x64_w1_sp") },
-    .{ .tile = .t64x128_sg8, .wrow = false, .split_gt1 = false, .det5_dn = true, .out_dt = .bfloat16, .bm = 64, .bn = 128, .bundle = makeBundle("dense_fext_64x128_det5_bf16") },
-    .{ .tile = .t128x64_sg8, .wrow = false, .split_gt1 = false, .det5_dn = true, .out_dt = .bfloat16, .bm = 128, .bn = 64, .bundle = makeBundle("dense_fext_128x64_det5_bf16") },
+    .{ .tile = .t32x32_sg4, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 32, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_fext_32x32_w0_bf16") },
+    .{ .tile = .t32x32_sg4, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 32, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_fext_32x32_w0_f16") },
+    .{ .tile = .t32x32_sg4, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 32, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_fext_32x32_w0_f32") },
+    .{ .tile = .t32x32_sg4, .wrow = false, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 32, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_fext_32x32_w0_sp") },
+    .{ .tile = .t32x32_sg4, .wrow = false, .split_gt1 = false, .det5_dn = true, .out_dt = .bfloat16, .bm = 32, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_fext_32x32_det5_bf16") },
+    .{ .tile = .t32x64_sg4, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 32, .bn = 64, .nsg = 4, .bundle = makeBundle("dense_fext_32x64_w0_bf16") },
+    .{ .tile = .t32x64_sg4, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 32, .bn = 64, .nsg = 4, .bundle = makeBundle("dense_fext_32x64_w0_f16") },
+    .{ .tile = .t32x64_sg4, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 32, .bn = 64, .nsg = 4, .bundle = makeBundle("dense_fext_32x64_w0_f32") },
+    .{ .tile = .t32x64_sg4, .wrow = false, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 32, .bn = 64, .nsg = 4, .bundle = makeBundle("dense_fext_32x64_w0_sp") },
+    .{ .tile = .t64x32_sg4, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 64, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_fext_64x32_w0_bf16") },
+    .{ .tile = .t64x32_sg4, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 64, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_fext_64x32_w0_f16") },
+    .{ .tile = .t64x32_sg4, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 64, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_fext_64x32_w0_f32") },
+    .{ .tile = .t64x32_sg4, .wrow = false, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 64, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_fext_64x32_w0_sp") },
+    .{ .tile = .t64x32_sg4, .wrow = false, .split_gt1 = false, .det5_dn = true, .out_dt = .bfloat16, .bm = 64, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_fext_64x32_det5_bf16") },
+    .{ .tile = .t64x64_sg4, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 64, .bn = 64, .nsg = 4, .bundle = makeBundle("dense_fext_64x64_w0_bf16") },
+    .{ .tile = .t64x64_sg4, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 64, .bn = 64, .nsg = 4, .bundle = makeBundle("dense_fext_64x64_w0_f16") },
+    .{ .tile = .t64x64_sg4, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 64, .bn = 64, .nsg = 4, .bundle = makeBundle("dense_fext_64x64_w0_f32") },
+    .{ .tile = .t64x64_sg4, .wrow = false, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 64, .bn = 64, .nsg = 4, .bundle = makeBundle("dense_fext_64x64_w0_sp") },
+    .{ .tile = .t64x64_sg4, .wrow = false, .split_gt1 = false, .det5_dn = true, .out_dt = .bfloat16, .bm = 64, .bn = 64, .nsg = 4, .bundle = makeBundle("dense_fext_64x64_det5_bf16") },
+    .{ .tile = .t64x128_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_fext_64x128_w0_bf16") },
+    .{ .tile = .t64x128_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_fext_64x128_w0_f16") },
+    .{ .tile = .t64x128_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_fext_64x128_w0_f32") },
+    .{ .tile = .t128x64_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_128x64_w0_bf16") },
+    .{ .tile = .t128x64_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_128x64_w0_f16") },
+    .{ .tile = .t128x64_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_128x64_w0_f32") },
+    .{ .tile = .t256x64_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_256x64_w0_bf16") },
+    .{ .tile = .t256x64_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_256x64_w0_f16") },
+    .{ .tile = .t256x64_sg8, .wrow = false, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_256x64_w0_f32") },
+    .{ .tile = .t64x128_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_fext_64x128_w1_bf16") },
+    .{ .tile = .t64x128_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_fext_64x128_w1_f16") },
+    .{ .tile = .t64x128_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_fext_64x128_w1_f32") },
+    .{ .tile = .t128x64_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_128x64_w1_bf16") },
+    .{ .tile = .t128x64_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_128x64_w1_f16") },
+    .{ .tile = .t128x64_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_128x64_w1_f32") },
+    .{ .tile = .t256x64_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .bfloat16, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_256x64_w1_bf16") },
+    .{ .tile = .t256x64_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .float16, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_256x64_w1_f16") },
+    .{ .tile = .t256x64_sg8, .wrow = true, .split_gt1 = false, .det5_dn = false, .out_dt = .float32, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_256x64_w1_f32") },
+    .{ .tile = .t64x128_sg8, .wrow = false, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_fext_64x128_w0_sp") },
+    .{ .tile = .t128x64_sg8, .wrow = false, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_128x64_w0_sp") },
+    .{ .tile = .t256x64_sg8, .wrow = false, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_256x64_w0_sp") },
+    .{ .tile = .t64x128_sg8, .wrow = true, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_fext_64x128_w1_sp") },
+    .{ .tile = .t128x64_sg8, .wrow = true, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_128x64_w1_sp") },
+    .{ .tile = .t256x64_sg8, .wrow = true, .split_gt1 = true, .det5_dn = false, .out_dt = .float32, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_256x64_w1_sp") },
+    .{ .tile = .t64x128_sg8, .wrow = false, .split_gt1 = false, .det5_dn = true, .out_dt = .bfloat16, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_fext_64x128_det5_bf16") },
+    .{ .tile = .t128x64_sg8, .wrow = false, .split_gt1 = false, .det5_dn = true, .out_dt = .bfloat16, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_fext_128x64_det5_bf16") },
+};
+
+const FOLD_EXT_KERNELS = blk: {
+    var ks: [FOLD_EXT_TABLE.len][:0]const u8 = undefined;
+    for (FOLD_EXT_TABLE, 0..) |row, i| ks[i] = row.bundle.fn_name_z;
+    break :blk ks;
 };
 
 pub const FoldExtMeta = struct {
@@ -655,26 +724,7 @@ pub const FOLD_EXT_CONTRACT: op_contract.OpContract(FoldExtArg, common.Route, Fo
         .dn_gate = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
     .kernels = .init(.{
-        .metal = &.{
-            fusion_gen.dense_fext_64x128_w0_bf16_metal_fn,
-            fusion_gen.dense_fext_64x128_w0_f16_metal_fn,
-            fusion_gen.dense_fext_64x128_w0_f32_metal_fn,
-            fusion_gen.dense_fext_128x64_w0_bf16_metal_fn,
-            fusion_gen.dense_fext_128x64_w0_f16_metal_fn,
-            fusion_gen.dense_fext_128x64_w0_f32_metal_fn,
-            fusion_gen.dense_fext_64x128_w1_bf16_metal_fn,
-            fusion_gen.dense_fext_64x128_w1_f16_metal_fn,
-            fusion_gen.dense_fext_64x128_w1_f32_metal_fn,
-            fusion_gen.dense_fext_128x64_w1_bf16_metal_fn,
-            fusion_gen.dense_fext_128x64_w1_f16_metal_fn,
-            fusion_gen.dense_fext_128x64_w1_f32_metal_fn,
-            fusion_gen.dense_fext_64x128_w0_sp_metal_fn,
-            fusion_gen.dense_fext_128x64_w0_sp_metal_fn,
-            fusion_gen.dense_fext_64x128_w1_sp_metal_fn,
-            fusion_gen.dense_fext_128x64_w1_sp_metal_fn,
-            fusion_gen.dense_fext_64x128_det5_bf16_metal_fn,
-            fusion_gen.dense_fext_128x64_det5_bf16_metal_fn,
-        },
+        .metal = &FOLD_EXT_KERNELS,
     }),
     .dims = validateFoldExt,
 };
@@ -708,12 +758,13 @@ pub fn encodeDenseFoldExtWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: Dense
     const v = try op_contract.validate(&FOLD_EXT_CONTRACT, .metal, &facts, spec.meta);
     const row = &FOLD_EXT_TABLE[v.dims.row_idx];
     if (pso.kernel_id != op_contract.kernelId(row.bundle.fn_name_z)) return error.InvalidShape;
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 256) return error.OccupancyFloorFailed;
+    const tg_threads = row.nsg * SIMD_WIDTH;
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < tg_threads) return error.OccupancyFloorFailed;
 
     const p: pkg_e_graphs.MnkParams = .{ .m_rows = v.dims.m, .n_cols = v.dims.n, .k_dim = v.dims.k };
     const tgs = gemmSliceThreadgroups(row.bm, row.bn, spec.meta.swz, spec.meta.order2d, spec.meta.no_dead_tg, v.dims.m, v.dims.n) * spec.meta.split;
     const grid: [3]u32 = .{ tgs, 1, 1 };
-    const tg: [3]u32 = .{ 256, 1, 1 };
+    const tg: [3]u32 = .{ tg_threads, 1, 1 };
 
     try enc.bindPipeline(v.ticket(), pso);
     if (v.dims.has_det5) {

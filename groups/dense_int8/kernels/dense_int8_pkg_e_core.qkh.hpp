@@ -40,14 +40,28 @@ struct NAME { \
     } \
 };
 
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_64x128Sg4Loader,    64, 128, 4, true,  false)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x64Sg8Loader,   128,  64, 8, true,  false)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_64x128Sg4SpLoader,  64, 128, 4, true,  true)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x64Sg8SpLoader, 128,  64, 8, true,  true)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_64x128Sg4Loader,  64, 128, 4, false, false)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_128x64Sg8Loader, 128,  64, 8, false, false)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_64x128Sg4SpLoader,64, 128, 4, false, true)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_128x64Sg8SpLoader,128, 64, 8, false, true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_32x128Sg4Loader,    32, 128,  4, true,  false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_64x128Sg4Loader,    64, 128,  4, true,  false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_64x128Sg8Loader,    64, 128,  8, true,  false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x64Sg8Loader,   128,  64,  8, true,  false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x128Sg8Loader,  128, 128,  8, true,  false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_256x64Sg8Loader,   256,  64,  8, true,  false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_256x128Sg16Loader, 256, 128, 16, true,  false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x256Sg16Loader, 128, 256, 16, true,  false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_32x128Sg4SpLoader,  32, 128,  4, true,  true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_64x128Sg4SpLoader,  64, 128,  4, true,  true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_64x128Sg8SpLoader,  64, 128,  8, true,  true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x64Sg8SpLoader, 128,  64,  8, true,  true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x128Sg8SpLoader,128, 128,  8, true,  true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_256x64Sg8SpLoader, 256,  64,  8, true,  true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_256x128Sg16SpLoader,256,128, 16, true,  true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x256Sg16SpLoader,128,256, 16, true,  true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_32x32Sg4Loader,   32,  32,  4, false, false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_64x128Sg4Loader,  64, 128,  4, false, false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_128x64Sg8Loader, 128,  64,  8, false, false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_32x32Sg4SpLoader, 32,  32,  4, false, true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_64x128Sg4SpLoader,64, 128,  4, false, true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_128x64Sg8SpLoader,128, 64,  8, false, true)
 #undef QS_DEFINE_RF_GEMM_LOADER
 
 // Store policy kinds for DenseInt8RfGemmCore: 0=plain, 2=split
