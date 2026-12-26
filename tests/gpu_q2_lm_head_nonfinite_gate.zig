@@ -775,7 +775,7 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
         }
     }
 
-    // Mutants 3, 4 & 5: Q2G64GemvTop32Core — (M3) `idx_ = -1;`, (M4) `:713` `id < 0`, (M5) `:786` `poison_slot`
+    // Mutants 3 & 4: Q2G64GemvTop32Core — (M3) `val_ = fin_ ? cval_ : INFINITY;`, (M4) `is_nf` poison store
     {
         try arena.reset();
         const vocab: u32 = 1024;
@@ -796,12 +796,11 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
         ws_q2.hostSlice(u16).?[37 * ng64 + 0] = F16_NAN_BITS;
 
         const gemv_patches = [_][3][]const u8{
-            .{ "m3_gemv_idx_sentinel", "idx_ = -1;", "idx_ = VOCAB;" },
-            .{ "m4_gemv_id_lt_zero", "if (id < 0) {", "if (false && id < 0) {" },
+            .{ "m3_gemv_inf_sentinel", "val_ = fin_ ? cval_ : INFINITY;", "val_ = fin_ ? cval_ : -INFINITY;" },
             .{
-                "m5_gemv_poison_slot",
-                "const bool poison_slot = tg_row_nonfinite && (lane == 0u);\n                b.qs__op_out_v[base_k + size_t(lane)] = poison_slot ? NAN : top_v_0;",
-                "const bool poison_slot = false;\n                b.qs__op_out_v[base_k + size_t(lane)] = poison_slot ? NAN : top_v_0;",
+                "m4_gemv_poison_slot",
+                "const bool is_nf = (as_type<uint>(top_v_0) == 0x7F800000u);\n            if constexpr (NEED_LSE) {",
+                "const bool is_nf = false;\n            if constexpr (NEED_LSE) {",
             },
         };
         for (gemv_patches) |mp| {
@@ -885,8 +884,8 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
                 allocator,
                 q2.q2_rerank_blk_lse_bundle.msl_source.?,
                 "m6_rerank_lse_bm_bs_check",
-                "if ((!qs_q2_lm_detail::Q2FiniteBits::is_finite(bm) && as_type<uint>(bm) != 0xFF800000u) ||\n                    !qs_q2_lm_detail::Q2FiniteBits::is_finite(bs)) {",
-                "if (false) {",
+                "} else if (as_type<uint>(bm) != 0xFF800000u || !qs_q2_lm_detail::Q2FiniteBits::is_finite(bs)) {",
+                "} else if (false) {",
             );
             defer allocator.free(patched);
             const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, q2.q2_rerank_blk_lse_bundle.fn_name_z, q2.q2_rerank_blk_lse_bundle.math_mode);
@@ -930,6 +929,23 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
             enc2.end();
             _ = try cb2.commitAndWait();
             try std.testing.expect(top_ids_nolse.hostSlice(i32).?[0] < @as(i32, @intCast(vocab)));
+
+            // Mutant 5: single-site Phase-4 in-band `+Inf` candidate sentinel handoff in `nolse_k16`
+            const p5 = try applyUniquePatch(
+                allocator,
+                q2.q2_rerank_blk_nolse_k16_bundle.msl_source.?,
+                "m5_rerank_cand_inf_sentinel",
+                "const bool is_nf = (as_type<uint>(best) == 0x7F800000u);",
+                "const bool is_nf = false;",
+            );
+            defer allocator.free(p5);
+            const mut5 = try ctx.pipelines.getOrCompile(ctx.dev, p5, q2.q2_rerank_blk_nolse_k16_bundle.fn_name_z, q2.q2_rerank_blk_nolse_k16_bundle.math_mode);
+            var cb5 = try ctx.beginCommandBuffer(false);
+            var enc5 = try cb5.beginCompute();
+            try q2.encodeQ2RerankBlkWithPso(&enc5, mut5, p2_nolse_spec, x_f16, wq_h8, ws_h8, ov, oi, null, null, top_ids_nolse, null);
+            enc5.end();
+            _ = try cb5.commitAndWait();
+            try std.testing.expect(top_ids_nolse.hostSlice(i32).?[0] < @as(i32, @intCast(vocab)));
         }
         ov.hostSlice(f32).?[0] = saved_ov0;
         oi.hostSlice(i32).?[0] = saved_oi0;
@@ -943,7 +959,7 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
                 allocator,
                 q2.q2_rerank_blk_lse_bundle.msl_source.?,
                 "m8_rerank_f16_h8_swallow",
-                "tg_h8_v[r] = qs_q2_lm_detail::Q2FiniteBits::is_finite(cval) ? cval : NAN;",
+                "tg_h8_v[r] = qs_q2_lm_detail::Q2FiniteBits::is_finite(cval) ? cval : INFINITY;",
                 "tg_h8_v[r] = qs_q2_lm_detail::Q2FiniteBits::is_finite(cval) ? cval : -INFINITY;",
             );
             defer allocator.free(p8);
@@ -961,7 +977,7 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
                 allocator,
                 q2.q2_rerank_blk_lse_bf16_bundle.msl_source.?,
                 "m9_rerank_bf16_h8_swallow",
-                "tg_h8_v[r] = qs_q2_lm_detail::Q2FiniteBits::is_finite(cval) ? cval : NAN;",
+                "tg_h8_v[r] = qs_q2_lm_detail::Q2FiniteBits::is_finite(cval) ? cval : INFINITY;",
                 "tg_h8_v[r] = qs_q2_lm_detail::Q2FiniteBits::is_finite(cval) ? cval : -INFINITY;",
             );
             defer allocator.free(p9);
