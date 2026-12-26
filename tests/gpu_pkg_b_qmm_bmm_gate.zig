@@ -11,6 +11,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const bmm = @import("turbonax_bmm");
 const qmm = @import("turbonax_qmm_nax");
+const v1_tune = @import("v1_tune");
 const harness = @import("gpu_gate_harness.zig");
 
 const V1_MPP = @embedFile("v1_mpp_metal");
@@ -431,7 +432,47 @@ fn runBmmStridedCase(
     return res.bundle_index;
 }
 
+fn scheduleFromV1Tune(cfg: v1_tune.Config) !bmm.Schedule {
+    if (cfg.mode == 0 and cfg.bm == 128 and cfg.bn == 128 and cfg.nsg == 16) return .m0_128x128_sg16;
+    if (cfg.mode == 0 and cfg.bm == 256 and cfg.bn == 128 and cfg.nsg == 16) return .m0_256x128_sg16;
+    if (cfg.mode == 0 and cfg.bm == 64 and cfg.bn == 128 and cfg.nsg == 4) return .m0_64x128_sg4;
+    if (cfg.mode == 0 and cfg.bm == 128 and cfg.bn == 128 and cfg.nsg == 8) return .m0_128x128_sg8;
+    if (cfg.mode == 1 and cfg.bm == 64 and cfg.bn == 128 and cfg.nsg == 4) return .m1_64x128_sg4;
+    return error.UnexpectedV1BmmConfig;
+}
+
+/// Cross-check v2 `bmm.configForArch` directly against v1 `src/tune.zig` (`bmm_rows` + `machineKey` + `pick`)
+/// at every row's `m_min` and `m_min - 1` so the two tables can never drift apart.
+fn verifyBmmConfigAgainstV1Tune() !void {
+    const arches = [_][]const u8{
+        "applegpu_g17g",
+        "applegpu_g17c",
+        "applegpu_g17s",
+        "applegpu_g17d",
+        "applegpu_g16s",
+        "applegpu_g18g",
+        "paravirtual",
+        "",
+    };
+    for (v1_tune.bmm_rows) |row| {
+        const n: u32 = if (row.n == 0) 200 else @intCast(row.n);
+        const k: u32 = if (row.k == 0) 192 else @intCast(row.k);
+        const m_at: u32 = if (row.m_min <= 0) 1 else @intCast(row.m_min);
+        const m_probes = [_]u32{ if (m_at > 1) m_at - 1 else 1, m_at };
+        for (m_probes) |m| {
+            for (arches) |arch| {
+                const v1_cfg = v1_tune.pick(&v1_tune.bmm_rows, v1_tune.machineKey(arch), .bf16, @intCast(m), @intCast(n), @intCast(k));
+                const v2_cfg = bmm.configForArch(arch, m, n, k);
+                try std.testing.expectEqual(try scheduleFromV1Tune(v1_cfg), v2_cfg.schedule);
+                try std.testing.expectEqual(@as(u32, @intCast(v1_cfg.swz)), v2_cfg.swz);
+                try std.testing.expectEqual(v1_cfg.two, v2_cfg.order_2d);
+            }
+        }
+    }
+}
+
 test "gpu-pkg-b-parity: 1. BmmBf16Core 0-ULP vs v1 + mutants" {
+    try verifyBmmConfigAgainstV1Tune();
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!hasNax(&ctx)) return error.SkipZigTest;

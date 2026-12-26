@@ -14,6 +14,7 @@ pub const Config = dispatch.Config;
 pub const BmmSpec = dispatch.BmmSpec;
 pub const DispatchError = dispatch.DispatchError;
 pub const configFor = dispatch.configFor;
+pub const configForArch = dispatch.configForArch;
 pub const threadgroupsX = dispatch.threadgroupsX;
 pub const encodeBmmBf16 = dispatch.encodeBmmBf16;
 pub const allServedBundles = dispatch.allServedBundles;

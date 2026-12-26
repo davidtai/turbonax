@@ -389,23 +389,67 @@ comptime {
 }
 
 test "host: bmm config selection, threadgroups, and fail-closed refusals" {
-    const c_wk = configFor(1024, 512, 192);
-    try std.testing.expectEqual(Schedule.m0_128x128_sg16, c_wk.schedule);
-    const c_wv2k = configFor(2048, 256, 512);
-    try std.testing.expectEqual(Schedule.m0_256x128_sg16, c_wv2k.schedule);
-    const c_wv8k = configFor(8192, 256, 512);
-    try std.testing.expectEqual(Schedule.m0_64x128_sg4, c_wv8k.schedule);
-    try std.testing.expect(c_wv8k.order_2d);
-    for ([_][]const u8{ "applegpu_g17g", "applegpu_g17c", "applegpu_g17s", "applegpu_g17d" }) |arch| {
-        const c = configForArch(arch, 8192, 256, 512);
-        try std.testing.expectEqual(Schedule.m0_64x128_sg4, c.schedule);
-        try std.testing.expect(c.order_2d);
-    }
-    for ([_][]const u8{ "applegpu_g16s", "paravirtual", "" }) |arch| {
-        const c = configForArch(arch, 8192, 256, 512);
-        try std.testing.expectEqual(Schedule.m0_128x128_sg8, c.schedule);
-        try std.testing.expectEqual(@as(u32, 3), c.swz);
-        try std.testing.expect(!c.order_2d);
+    const ExpectCase = struct {
+        m: u32,
+        n: u32,
+        k: u32,
+        want: Config,
+    };
+    const default_cfg = Config{ .schedule = .m0_128x128_sg8, .swz = 3, .order_2d = false };
+    const wk_cfg = Config{ .schedule = .m0_128x128_sg16, .swz = 0, .order_2d = false };
+    const wv_1k = Config{ .schedule = .m0_128x128_sg16, .swz = 0, .order_2d = false };
+    const wv_2k = Config{ .schedule = .m0_256x128_sg16, .swz = 0, .order_2d = false };
+    const wv_4k = Config{ .schedule = .m0_64x128_sg4, .swz = 3, .order_2d = false };
+    const wv_8k = Config{ .schedule = .m0_64x128_sg4, .swz = 3, .order_2d = true };
+    const wv_16k = Config{ .schedule = .m0_64x128_sg4, .swz = 3, .order_2d = false };
+
+    // Every tuned `bmm_rows` threshold and `threshold - 1`, asserting schedule, swz, and order_2d.
+    const g17_cases = [_]ExpectCase{
+        // attend_wk (N=512, K=192): below threshold and every m_min in {1024, 2048, 4096, 8192, 16384}
+        .{ .m = 1, .n = 512, .k = 192, .want = default_cfg },
+        .{ .m = 1023, .n = 512, .k = 192, .want = default_cfg },
+        .{ .m = 1024, .n = 512, .k = 192, .want = wk_cfg },
+        .{ .m = 2047, .n = 512, .k = 192, .want = wk_cfg },
+        .{ .m = 2048, .n = 512, .k = 192, .want = wk_cfg },
+        .{ .m = 4095, .n = 512, .k = 192, .want = wk_cfg },
+        .{ .m = 4096, .n = 512, .k = 192, .want = wk_cfg },
+        .{ .m = 8191, .n = 512, .k = 192, .want = wk_cfg },
+        .{ .m = 8192, .n = 512, .k = 192, .want = wk_cfg },
+        .{ .m = 16383, .n = 512, .k = 192, .want = wk_cfg },
+        .{ .m = 16384, .n = 512, .k = 192, .want = wk_cfg },
+        // w_v (N=256, K=512): every threshold and threshold - 1
+        .{ .m = 1, .n = 256, .k = 512, .want = default_cfg },
+        .{ .m = 1023, .n = 256, .k = 512, .want = default_cfg },
+        .{ .m = 1024, .n = 256, .k = 512, .want = wv_1k },
+        .{ .m = 2047, .n = 256, .k = 512, .want = wv_1k },
+        .{ .m = 2048, .n = 256, .k = 512, .want = wv_2k },
+        .{ .m = 4095, .n = 256, .k = 512, .want = wv_2k },
+        .{ .m = 4096, .n = 256, .k = 512, .want = wv_4k },
+        .{ .m = 8191, .n = 256, .k = 512, .want = wv_4k },
+        .{ .m = 8192, .n = 256, .k = 512, .want = wv_8k },
+        .{ .m = 16383, .n = 256, .k = 512, .want = wv_8k },
+        .{ .m = 16384, .n = 256, .k = 512, .want = wv_16k },
+        // Unmapped shapes fall back to default on g17 too
+        .{ .m = 8192, .n = 200, .k = 512, .want = default_cfg },
+        .{ .m = 8192, .n = 256, .k = 192, .want = default_cfg },
+    };
+    for (g17_cases) |tc| {
+        const c = configFor(tc.m, tc.n, tc.k);
+        try std.testing.expectEqual(tc.want.schedule, c.schedule);
+        try std.testing.expectEqual(tc.want.swz, c.swz);
+        try std.testing.expectEqual(tc.want.order_2d, c.order_2d);
+        for ([_][]const u8{ "applegpu_g17g", "applegpu_g17c", "applegpu_g17s", "applegpu_g17d" }) |arch| {
+            const ca = configForArch(arch, tc.m, tc.n, tc.k);
+            try std.testing.expectEqual(tc.want.schedule, ca.schedule);
+            try std.testing.expectEqual(tc.want.swz, ca.swz);
+            try std.testing.expectEqual(tc.want.order_2d, ca.order_2d);
+        }
+        for ([_][]const u8{ "applegpu_g16s", "applegpu_g18g", "paravirtual", "" }) |arch| {
+            const cf = configForArch(arch, tc.m, tc.n, tc.k);
+            try std.testing.expectEqual(default_cfg.schedule, cf.schedule);
+            try std.testing.expectEqual(default_cfg.swz, cf.swz);
+            try std.testing.expectEqual(default_cfg.order_2d, cf.order_2d);
+        }
     }
     try std.testing.expectEqual(@as(usize, 30), allServedBundles().len);
 

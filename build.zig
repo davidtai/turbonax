@@ -1726,6 +1726,11 @@ pub fn build(b: *std.Build) void {
     gpu_oq4e_gdn_attn_lm_gate_step.dependOn(&run_oq4e_gdn_attn_lm_gate.step);
 
     // Package B (bmm + qmm_nax: vqmm_nax, qmv_nax2, qmm_2b_int8, lane_qmm) GPU 0-ULP Parity, Mutants & A/B/B/A Gate
+    const v1_tune_mod = b.createModule(.{
+        .root_source_file = b.path("src/tune.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const pkg_b_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_pkg_b_qmm_bmm_gate.zig"),
         .target = target,
@@ -1734,6 +1739,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_bmm", .module = bmm_mod },
             .{ .name = "turbonax_qmm_nax", .module = qmm_nax_mod },
+            .{ .name = "v1_tune", .module = v1_tune_mod },
         },
     });
     pkg_b_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
