@@ -19,7 +19,7 @@
 namespace qs_q2_lm_detail {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 struct Q2FiniteBits {
-    // Bit-level IEEE-754 f32 finiteness check (paired with mlx_safe bundle compilation to preserve NaN/Inf).
+    // Bit-level IEEE-754 f32 finiteness check (paired with the bundle's IEEE-safe math mode to preserve NaN/Inf).
     static QS_DEVICE QS_FORCEINLINE bool is_finite(float v) {
         return (as_type<uint>(v) & 0x7F800000u) != 0x7F800000u;
     }
