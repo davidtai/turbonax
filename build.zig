@@ -1778,6 +1778,29 @@ pub fn build(b: *std.Build) void {
     run_oq4e_verify_parity.has_side_effects = true;
     gpu_oq4e_verify_parity_step.dependOn(&run_oq4e_verify_parity.step);
 
+    // Focused Coop Stage-2 DET5 `hover` Guard & NaN Propagation GPU Parity Gate
+    const moe_det5_hover_guard_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_moe_det5_hover_guard_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    const moe_det5_hover_guard_test = addStrictTest(b, .{
+        .name = "turbonax-moe-det5-hover-guard-parity",
+        .root_module = moe_det5_hover_guard_mod,
+        .filters = &.{"gpu-moe-det5-hover-guard-parity:"},
+    });
+    const gpu_moe_det5_hover_guard_compile_step = b.step("gpu-moe-det5-hover-guard-compile", "Compile Coop Stage-2 DET5 hover guard & NaN propagation GPU parity gate");
+    gpu_moe_det5_hover_guard_compile_step.dependOn(&moe_det5_hover_guard_test.step);
+
+    const gpu_moe_det5_hover_guard_parity_step = b.step("gpu-moe-det5-hover-guard-parity", "Run Coop Stage-2 DET5 hover guard & NaN propagation GPU parity gate");
+    const run_moe_det5_hover_guard_parity = b.addRunArtifact(moe_det5_hover_guard_test);
+    run_moe_det5_hover_guard_parity.has_side_effects = true;
+    gpu_moe_det5_hover_guard_parity_step.dependOn(&run_moe_det5_hover_guard_parity.step);
+
     // Attach canonical `microbench_core` (or fail-closed stub when `-Dmicrobench` is omitted)
     // to every GPU gate test module so all speed gates share one timer interface.
     for ([_]*std.Build.Module{
