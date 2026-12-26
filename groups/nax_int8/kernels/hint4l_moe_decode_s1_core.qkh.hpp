@@ -439,6 +439,37 @@ struct Hint4lMoeDecodeS1SharedFastCore {
     }
 };
 
+/// The shared expert of `Hint4lMoeDecodeS1SharedFastCore` alone, one row of `x_rot` per threadgroup z, so that the rows
+/// of a drafted check step have the bits of plain decode. The routed experts run in `Hint4lMoeGroupedS1Core`.
+struct Hint4lMoeDecodeS1SharedRowsCore {
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() {
+        return 0u;
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+        (void)p;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        typedef typename qs_h4_s1_unwrap_in<typename Binding::in_t>::loader_t Loader;
+        constexpr int N = Loader::kN;
+        static_assert(Loader::kFastRowsSg == 2 && (N & 1) == 0, "Hint4lMoeDecodeS1SharedRowsCore expects row pairs");
+
+        const int n0 = int(qs_tgid3.y * uint(Loader::kSgs) + qs_sgi) * 2;
+        if (n0 >= N) return;
+        const uint row = qs_tgid3.z;
+        (void)::qs_hooks::Hint4lDecodeS1SharedHook::template maybe_run_shared<false>(
+            b, row, 0u, row + 1u, qs_lane, n0, true, Loader::kK, N, Loader::kK / 256);
+#else
+        (void)b;
+#endif
+    }
+};
+
 } // namespace qs_cores
 
 #endif // QS_HINT4L_MOE_DECODE_S1_CORE_QKH_HPP

@@ -164,6 +164,175 @@ test "gpu-hint4l-check-rows: grouped stage 1 has plain decode's bits for the rou
     try std.testing.expect(!failed);
 }
 
+const Down = struct {
+    w: qs.Tensor,
+    m: qs.Tensor,
+    s: qs.Tensor,
+    sh_w: qs.Tensor,
+    sh_s: qs.Tensor,
+    scores: qs.Tensor,
+    gate: qs.Tensor,
+};
+
+/// Stage 1, activation and stage 2 of plain decode for one row.
+fn encodeDecodeRow(ctx: *qs.Context, enc: *qs.Encoder, stage: usize, row: usize, x: qs.Tensor, inds: qs.Tensor, w: Weights, d: Down, y: qs.Tensor, act: qs.Tensor, out: qs.Tensor) !void {
+    const y1 = try view(y, row * (TOPK + 1) * 1024 * 2, &.{ TOPK + 1, 1024 }, .bfloat16);
+    const a1 = try view(act, row * (TOPK + 1) * 512 * 2, &.{ TOPK + 1, 512 }, .bfloat16);
+    const ids = try view(inds, row * TOPK * 4, &.{TOPK}, .uint32);
+    switch (stage) {
+        0 => _ = try dec.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, enc, .{
+            .x_rot = try view(x, row * 2048 * 2, &.{ 1, 2048 }, .bfloat16),
+            .w = w.gu_w,
+            .ms = w.gu_m,
+            .ws = w.gu_s,
+            .inds = ids,
+            .w_sgu = w.sgu_w,
+            .ws_sgu = w.sgu_s,
+            .y = y1,
+        }),
+        1 => _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, enc, .{ .y1 = y1, .act_rot = a1 }),
+        else => _ = try dec.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, &ctx.pipelines, enc, .{
+            .act_rot = a1,
+            .w_dn = d.w,
+            .ms_dn = d.m,
+            .ws_dn = d.s,
+            .inds = ids,
+            .scores = try view(d.scores, row * TOPK * 2, &.{TOPK}, .bfloat16),
+            .w_sdn = d.sh_w,
+            .ws_sdn = d.sh_s,
+            .gate = try view(d.gate, row * 2, &.{1}, .bfloat16),
+            .out = try view(out, row * 2048 * 2, &.{ 1, 2048 }, .bfloat16),
+        }),
+    }
+}
+
+test "gpu-hint4l-check-rows: all stages have plain decode's bits, and repeat them" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const RUNS = 20;
+    var failed = false;
+    for (std.enums.values(Values)) |values| {
+        var arena = try ctx.createArena(256 * 1024 * 1024);
+        defer arena.deinit();
+        var prng = std.Random.DefaultPrng.init(0x84_7002);
+        const r = prng.random();
+        const w = try Weights.init(&arena, r, values);
+        var d: Down = .{
+            .w = try arena.allocTensor(&.{ E, 2048, 256 }, .uint8),
+            .m = try arena.allocTensor(&.{ E, 2048, 2 }, .uint64),
+            .s = try arena.allocTensor(&.{ E, 2048, 2 }, .float32),
+            .sh_w = try arena.allocTensor(&.{ 2048, 512 }, .int8),
+            .sh_s = try arena.allocTensor(&.{ 2, 2048 }, .float32),
+            .scores = undefined,
+            .gate = undefined,
+        };
+        for ([_]qs.Tensor{ d.w, d.m, d.sh_w }) |t| r.bytes(t.hostPtr().?[0..t.nbytes()]);
+        for ([_]qs.Tensor{ d.s, d.sh_s }) |t| {
+            for (t.hostSlice(f32).?) |*v| v.* = if (values == .random) 0.0005 + r.float(f32) * 0.0005 else 1.0 / 1024.0;
+        }
+
+        for (4..9) |m| {
+            const n: i32 = @intCast(m);
+            const x = try arena.allocTensor(&.{ n, 2048 }, .bfloat16);
+            fillX(x, r, values);
+            d.scores = try arena.allocTensor(&.{n * TOPK}, .bfloat16);
+            for (d.scores.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(if (values == .random) r.float(f32) * 0.25 else 0.125);
+            d.gate = try arena.allocTensor(&.{n}, .bfloat16);
+            for (d.gate.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(if (values == .random) r.float(f32) * 4 - 2 else 0);
+            const inds = try arena.allocTensor(&.{n * TOPK}, .uint32);
+            const active = try arena.allocTensor(&.{n * TOPK}, .uint32);
+            const off = try arena.allocTensor(&.{n * TOPK + 1}, .uint32);
+            const n_active = try arena.allocTensor(&.{1}, .uint32);
+            const pairs = try arena.allocTensor(&.{n * TOPK}, .uint32);
+            const y = try arena.allocTensor(&.{ n * (TOPK + 1), 1024 }, .bfloat16);
+            const act = try arena.allocTensor(&.{ n * (TOPK + 1), 512 }, .bfloat16);
+            const out = try arena.allocTensor(&.{ n, 2048 }, .bfloat16);
+            const y1 = try arena.allocTensor(&.{ n * (TOPK + 1), 1024 }, .bfloat16);
+            const act1 = try arena.allocTensor(&.{ n * (TOPK + 1), 512 }, .bfloat16);
+            const out1 = try arena.allocTensor(&.{ n, 2048 }, .bfloat16);
+            const first = try alloc.alloc(u16, m * 2048);
+            defer alloc.free(first);
+
+            for (0..TOPK + 1) |common| {
+                fillInds(inds.hostSlice(u32).?, common);
+                {
+                    var step = try Step.begin(&ctx);
+                    for (0..3) |stage| {
+                        for (0..m) |row| try encodeDecodeRow(&ctx, &step.enc, stage, row, x, inds, w, d, y1, act1, out1);
+                        step.enc.memoryBarrierBuffers();
+                    }
+                    try step.end();
+                }
+                var changed: usize = 0;
+                for (0..RUNS) |run| {
+                    for ([_]qs.Tensor{ y, act, out }) |t| @memset(t.hostSlice(u16).?, 0x7FC0);
+                    var step = try Step.begin(&ctx);
+                    const enc = &step.enc;
+                    const pc = &ctx.pipelines;
+                    _ = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, pc, enc, .{ .inds = inds, .active_exp = active, .exp_off = off, .num_active = n_active, .sorted_pair = pairs });
+                    _ = try dec.encodeHint4lMoeDecodeS1SharedRows(ctx.dev, pc, enc, .{
+                        .x_rot = x,
+                        .w_sgu = w.sgu_w,
+                        .ws_sgu = w.sgu_s,
+                        .y = try view(y, m * TOPK * 1024 * 2, &.{ n, 1024 }, .bfloat16),
+                    });
+                    enc.memoryBarrierBuffers();
+                    _ = try nax_int8.encodeHint4lMoeGroupedS1(ctx.dev, pc, enc, .{
+                        .x_rot = x,
+                        .w = w.gu_w,
+                        .ms = w.gu_m,
+                        .ws = w.gu_s,
+                        .active_exp = active,
+                        .exp_off = off,
+                        .num_active = n_active,
+                        .sorted_pair = pairs,
+                        .y = try view(y, 0, &.{ n * TOPK, 1024 }, .bfloat16),
+                    });
+                    enc.memoryBarrierBuffers();
+                    _ = try nax_int8.encodeSwigluRot(ctx.dev, pc, enc, .{ .y1 = y, .act_rot = act });
+                    enc.memoryBarrierBuffers();
+                    _ = try dec.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, pc, enc, .{
+                        .act_rot = act,
+                        .w_dn = d.w,
+                        .ms_dn = d.m,
+                        .ws_dn = d.s,
+                        .inds = inds,
+                        .scores = d.scores,
+                        .w_sdn = d.sh_w,
+                        .ws_sdn = d.sh_s,
+                        .gate = d.gate,
+                        .out = out,
+                    });
+                    try step.end();
+                    if (run == 0) {
+                        @memcpy(first, out.hostSlice(u16).?);
+                    } else if (!std.mem.eql(u16, first, out.hostSlice(u16).?)) changed += 1;
+                }
+
+                var bad: usize = 0;
+                var bad_shared: usize = 0;
+                for (first, out1.hostSlice(u16).?) |g, want| {
+                    if (!std.math.isFinite(qs.bf16ToF32(want))) return error.TestUnexpectedResult;
+                    if (g != want) bad += 1;
+                }
+                for (0..m) |row| {
+                    const got = y.hostSlice(u16).?[(m * TOPK + row) * 1024 ..][0..1024];
+                    const want = y1.hostSlice(u16).?[(row * (TOPK + 1) + TOPK) * 1024 ..][0..1024];
+                    for (got, want) |g, v| bad_shared += @intFromBool(g != v);
+                }
+                if (bad + bad_shared + changed > 0) {
+                    failed = true;
+                    std.debug.print("[hint4l check rows] all stages, {s}, {d} rows, {d} shared experts: {d} of {d} outputs differ, {d} values of the shared expert's stage 1 differ, {d} of {d} repeats changed\n", .{ @tagName(values), m, common, bad, m * 2048, bad_shared, changed, RUNS - 1 });
+                }
+            }
+        }
+    }
+    try std.testing.expect(!failed);
+}
+
 /// The upper half of each row of the kernels' weight table; the lower half is its mirror image.
 const LUT_HIGH = [16][8]i64{
     .{ 2, 5, 9, 12, 16, 21, 27, 36 },

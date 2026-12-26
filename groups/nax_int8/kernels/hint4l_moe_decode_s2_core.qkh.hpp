@@ -73,6 +73,23 @@ struct Stage2DecodeM3Hook {
     QS_STATIC_CONSTEXPR int kMTok = 3;
 };
 
+/// Drafted check steps (`Hint4lMoeDecodeS2RowsCore`).
+struct Stage2DecodeM4Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 4;
+};
+struct Stage2DecodeM5Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 5;
+};
+struct Stage2DecodeM6Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 6;
+};
+struct Stage2DecodeM7Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 7;
+};
+struct Stage2DecodeM8Hook {
+    QS_STATIC_CONSTEXPR int kMTok = 8;
+};
+
 /// Input loader for decode HINT4L-G16 Stage-2 weighted sum + inline shared expert.
 struct Hint4lDecodeS2Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
@@ -303,6 +320,85 @@ struct Hint4lMoeDecodeS2WsumInlineSharedCore {
         if constexpr (M_TOK >= 3) {
             qs_h4_s2_run_routed_token<K_OUT, INTER, TOPK, NB>(
                 b, act_rot, lut_tg, ex_tg_s + 2 * TOPK, sc_tg_s + 2 * TOPK, out, 2, n, lane, half_sg, sub, sh_tot2);
+        }
+#else
+        (void)b;
+        (void)smem;
+#endif
+    }
+};
+
+/// The sums of `Hint4lMoeDecodeS2WsumInlineSharedCore` for the 4 to 8 rows of a drafted check step in one launch, so
+/// that every row has the bits of plain decode. The weights of the shared expert are read once for all rows.
+struct Hint4lMoeDecodeS2RowsCore {
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() {
+        return qs_u32(TNX_H4_DECODE_S2_SMEM_BYTES);
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem
+        QS_METAL_MIN_ATTRS
+    ) {
+        (void)p;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        typedef typename qs_h4_s2_unwrap_in<typename Binding::in_t>::loader_t Loader;
+        typedef typename qs_h4_s2_unwrap_in<typename Binding::in_t>::policy_t Policy;
+        typedef typename Binding::store_t Store;
+
+        constexpr int K_OUT = Loader::kKOut;
+        constexpr int INTER = Loader::kInter;
+        constexpr int TOPK = Loader::kTopk;
+        constexpr int M_TOK = Policy::kMTok;
+        constexpr int NB = INTER / 256;
+        // The expert and score tables in threadgroup memory have 64 entries.
+        static_assert(M_TOK >= 4 && M_TOK * TOPK <= 64, "Hint4lMoeDecodeS2RowsCore expects M_TOK in 4..8");
+        static_assert(NB == 2, "Hint4lMoeDecodeS2RowsCore expects INTER == 512 (NB == 2)");
+
+        const uint sgid = qs_sgi;
+        const uint lane = qs_lane;
+        const uint tid = sgid * 32u + lane;
+
+        threadgroup float* lut_tg = reinterpret_cast<threadgroup float*>(smem);
+        threadgroup uint* ex_tg_s = reinterpret_cast<threadgroup uint*>(smem + 1024u);
+        threadgroup float* sc_tg_s = reinterpret_cast<threadgroup float*>(smem + 1280u);
+
+        lut_tg[tid] = float(TNX_HINT4_LUT_G16_I8[tid]);
+        if (int(tid) < M_TOK * TOPK) {
+            const device bfloat* scores = reinterpret_cast<const device bfloat*>(b.qs__op_scores);
+            ex_tg_s[tid] = uint(b.qs__op_inds[tid]);
+            sc_tg_s[tid] = float(scores[tid]);
+        }
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        const uint half_sg = lane >> 4;
+        const uint sub = lane & 15u;
+        const int n = int(qs_tgid3.x) * 8 + int(sgid);
+        if (n >= K_OUT) return;
+
+        const device bfloat* act_rot = reinterpret_cast<const device bfloat*>(b.qs__op_act_rot);
+        const uint k0_s = half_sg * 256u + sub * 16u;
+        const uint4 wqs = *reinterpret_cast<const device uint4*>(b.qs__op_w_sdn + size_t(n) * size_t(INTER) + k0_s);
+        const float4 w0 = float4(as_type<char4>(wqs.x));
+        const float4 w1 = float4(as_type<char4>(wqs.y));
+        const float4 w2 = float4(as_type<char4>(wqs.z));
+        const float4 w3 = float4(as_type<char4>(wqs.w));
+        const float ws_s = b.qs__op_ws_sdn[size_t(half_sg) * size_t(K_OUT) + size_t(n)];
+        device bfloat* out = Store::out_ptr(b);
+
+        for (int tok = 0; tok < M_TOK; ++tok) {
+            const device bfloat* sx = act_rot + size_t(M_TOK * TOPK + tok) * size_t(INTER) + k0_s;
+            const float4 x0 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx));
+            const float4 x1 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx + 4u));
+            const float4 x2 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx + 8u));
+            const float4 x3 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx + 12u));
+            const float dot_s = metal::dot(w0, x0) + metal::dot(w1, x1) + metal::dot(w2, x2) + metal::dot(w3, x3);
+            const float sh_tot = metal::simd_sum(metal::fma(dot_s, ws_s, 0.0f));
+            qs_h4_s2_run_routed_token<K_OUT, INTER, TOPK, NB>(
+                b, act_rot, lut_tg, ex_tg_s + tok * TOPK, sc_tg_s + tok * TOPK, out, tok, n, lane, half_sg, sub, sh_tot);
         }
 #else
         (void)b;

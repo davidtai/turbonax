@@ -54,7 +54,7 @@ pub const HINT4L_DECODE_S1_DOMAIN: Hint4lDecodeS1Domain = .{};
 /// Single-owner served domain for Decode HINT4L-G16 Stage-2 (`L80`, `L96`, `L36`).
 pub const Hint4lDecodeS2Domain = struct {
     min_m: u32 = 1,
-    max_m: u32 = graphs.H4_DECODE_MAX_M, // 3
+    max_m: u32 = graphs.H4_DECODE_MAX_M, // 8
     k_out: u32 = S2_K_OUT, // 2048
     inter: u32 = S2_INTER, // 512
     topk: u32 = S2_TOPK, // 8
@@ -369,6 +369,132 @@ pub fn encodeHint4lMoeDecodeS1Exact(
     return encodeHint4lMoeDecodeS1ExactWithPso(enc, pso, spec);
 }
 
+// ── 1b. Stage-1 shared expert alone, for the rows of a drafted check step ──
+//
+// A check step of 4 to 8 rows runs its routed experts in the grouped stage 1, which has the bits of decode's stage 1,
+// and its shared expert here. Stage 2 then runs decode's sums for all rows (`encodeHint4lMoeDecodeS2WsumInlineShared`).
+
+pub const Hint4lDecodeS1SharedRowsSpec = struct {
+    /// `[M, 2048]` bf16, 16-byte aligned.
+    x_rot: qs.Tensor,
+    /// `[1024, 2048]` i8, 16-byte aligned.
+    w_sgu: qs.Tensor,
+    /// `[8, 1024]` f32.
+    ws_sgu: qs.Tensor,
+    /// `[M, 1024]` bf16.
+    y: qs.Tensor,
+};
+
+pub const Hint4lDecodeS1SharedRowsArg = enum(u8) { x_rot, w_sgu, ws_sgu, y };
+
+fn validateHint4lDecodeS1SharedRowsDims(
+    facts: *const op_contract.Facts(Hint4lDecodeS1SharedRowsArg),
+    _: void,
+) op_contract.Error!op_contract.Need(Hint4lDecodeS1SharedRowsArg, u32) {
+    const dom = HINT4L_DECODE_S1_DOMAIN;
+    const xf = facts.get(.x_rot) orelse return error.InvalidShape;
+    const wf = facts.get(.w_sgu) orelse return error.InvalidShape;
+    const wsf = facts.get(.ws_sgu) orelse return error.InvalidShape;
+    const yf = facts.get(.y) orelse return error.InvalidShape;
+
+    const m = try op_contract.checkedPosDimU32(xf.shape[0]);
+    if (m > HINT4L_DECODE_S2_DOMAIN.max_m) return error.InvalidShape;
+    if (xf.shape[1] != dom.k_dim or wf.shape[0] != dom.n_dim or wf.shape[1] != dom.k_dim) return error.InvalidShape;
+    if (wsf.shape[0] != S1_NB or wsf.shape[1] != dom.n_dim) return error.InvalidShape;
+    if (yf.shape[0] != xf.shape[0] or yf.shape[1] != dom.n_dim) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(xf, dom.x_align_bytes) or
+        !op_contract.isByteOffsetAligned(wf, dom.w_sgu_align_bytes))
+        return error.InvalidShape;
+
+    return .{
+        .dims = m,
+        .elems = .init(.{
+            .x_rot = @as(usize, m) * dom.k_dim,
+            .w_sgu = @as(usize, dom.n_dim) * dom.k_dim,
+            .ws_sgu = @as(usize, S1_NB) * dom.n_dim,
+            .y = @as(usize, m) * dom.n_dim,
+        }),
+    };
+}
+
+pub const HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT: op_contract.OpContract(Hint4lDecodeS1SharedRowsArg, dispatch.Route, void, u32) = .{
+    .args = .init(.{
+        .x_rot = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .w_sgu = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .ws_sgu = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .y = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_rows_sgs2_r2_bf16_metal_fn} }),
+    .dims = validateHint4lDecodeS1SharedRowsDims,
+};
+
+pub const HINT4L_DECODE_S1_SHARED_ROWS_BUNDLE: qs.KernelBundle = .{
+    .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_rows_sgs2_r2_bf16_metal_fn,
+    .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_rows_sgs2_r2_bf16_metal_msl,
+    .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s1_shared_rows_sgs2_r2_bf16_metal_math_mode,
+};
+
+pub fn encodeHint4lMoeDecodeS1SharedRows(
+    dev: qs.Device,
+    pipelines: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint4lDecodeS1SharedRowsSpec,
+) dispatch.DispatchError!dispatch.DispatchResult {
+    const root = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_rows_sgs2_r2_bf16.single;
+    comptime assertZeroParams(root);
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts: op_contract.Facts(Hint4lDecodeS1SharedRowsArg) = .init(.{
+        .x_rot = spec.x_rot.facts(),
+        .w_sgu = spec.w_sgu.facts(),
+        .ws_sgu = spec.ws_sgu.facts(),
+        .y = spec.y.facts(),
+    });
+    const v = try op_contract.validate(&HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT, .metal, &facts, {});
+    const pso = try pipelines.getOrCompileBundle(dev, HINT4L_DECODE_S1_SHARED_ROWS_BUNDLE);
+    const tg: [3]u32 = .{ 32, S1_SGS, 1 };
+    if (pso.max_tg_threads < tg[0] * tg[1]) return error.InvalidShape;
+    const grid: [3]u32 = .{ 1, S1_N_BLOCKS, v.dims };
+
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.x_rot, comptime bufSlot(root, "x_rot"));
+    try enc.setTensorReadOnly(spec.w_sgu, comptime bufSlot(root, "w_sgu"));
+    try enc.setTensorReadOnly(spec.ws_sgu, comptime bufSlot(root, "ws_sgu"));
+    try enc.setTensor(spec.y, comptime bufSlot(root, "y"));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+
+    return .{
+        .graph_name = graphNameFromBundle(HINT4L_DECODE_S1_SHARED_ROWS_BUNDLE),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = 0,
+        },
+    };
+}
+
+test "host: HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT accepts 1 to 8 rows and refuses wrong shapes and offsets" {
+    const Case = struct { m: usize = 8, x_off: usize = 0, w_off: usize = 0, y_m: ?usize = null, y_buf: usize = 4 };
+    const facts = struct {
+        fn of(k: Case) op_contract.Facts(Hint4lDecodeS1SharedRowsArg) {
+            return .init(.{
+                .x_rot = makeFacts(&.{ k.m, S1_K }, .bfloat16, 1, k.x_off),
+                .w_sgu = makeFacts(&.{ S1_N, S1_K }, .int8, 2, k.w_off),
+                .ws_sgu = makeFacts(&.{ S1_NB, S1_N }, .float32, 3, 0),
+                .y = makeFacts(&.{ k.y_m orelse k.m, S1_N }, .bfloat16, k.y_buf, 0),
+            });
+        }
+    }.of;
+    for ([_]usize{ 1, 8 }) |m| {
+        const v = try op_contract.validate(&HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT, .metal, &facts(.{ .m = m }), {});
+        try std.testing.expectEqual(@as(u32, @intCast(m)), v.dims);
+    }
+    for ([_]Case{ .{ .m = 0 }, .{ .m = 9 }, .{ .x_off = 2 }, .{ .w_off = 8 }, .{ .y_m = 7 }, .{ .y_buf = 1 } }) |bad| {
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT, .metal, &facts(bad), {}));
+    }
+}
+
 // ── 2. Stage-2 Decode HINT4L-G16 WSum + Inline Shared (`L80`, `L96`, `L36`) ──
 
 pub const Hint4lDecodeS2Spec = struct {
@@ -497,6 +623,11 @@ pub const HINT4L_DECODE_S2_CONTRACT: op_contract.OpContract(Hint4lDecodeS2Arg, d
         fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m5_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m6_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m7_bf16_metal_fn,
+        fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m8_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m1_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m2_bf16_metal_fn,
         fusion_gen.nax_int8_hint4l_moe_decode_s2_exact_m3_bf16_metal_fn,
@@ -504,7 +635,7 @@ pub const HINT4L_DECODE_S2_CONTRACT: op_contract.OpContract(Hint4lDecodeS2Arg, d
     .dims = validateHint4lDecodeS2Dims,
 };
 
-pub const HINT4L_DECODE_S2_BUNDLES: [3]qs.KernelBundle = .{
+pub const HINT4L_DECODE_S2_BUNDLES: [8]qs.KernelBundle = .{
     .{
         .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16_metal_fn,
         .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16_metal_msl,
@@ -519,6 +650,31 @@ pub const HINT4L_DECODE_S2_BUNDLES: [3]qs.KernelBundle = .{
         .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16_metal_fn,
         .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16_metal_msl,
         .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m5_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m5_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m5_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m6_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m6_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m6_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m7_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m7_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m7_bf16_metal_math_mode,
+    },
+    .{
+        .fn_name_z = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m8_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m8_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m8_bf16_metal_math_mode,
     },
 };
 
@@ -546,7 +702,7 @@ pub fn stage2BundleForM(m_tok: u32) op_contract.Error!qs.KernelBundle {
 }
 
 pub fn stage2ExactBundleForM(m_tok: u32) op_contract.Error!qs.KernelBundle {
-    if (m_tok < HINT4L_DECODE_S2_DOMAIN.min_m or m_tok > HINT4L_DECODE_S2_DOMAIN.max_m) return error.InvalidShape;
+    if (m_tok < HINT4L_DECODE_S2_DOMAIN.min_m or m_tok > HINT4L_DECODE_S2_EXACT_BUNDLES.len) return error.InvalidShape;
     return HINT4L_DECODE_S2_EXACT_BUNDLES[m_tok - 1];
 }
 
@@ -561,6 +717,11 @@ fn encodeHint4lMoeDecodeS2Impl(
             graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m1_bf16.single,
             graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m2_bf16.single,
             graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m3_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m5_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m6_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m7_bf16.single,
+            graphs.graph_nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m8_bf16.single,
             graphs.graph_nax_int8_hint4l_moe_decode_s2_exact_m1_bf16.single,
             graphs.graph_nax_int8_hint4l_moe_decode_s2_exact_m2_bf16.single,
             graphs.graph_nax_int8_hint4l_moe_decode_s2_exact_m3_bf16.single,
@@ -570,7 +731,7 @@ fn encodeHint4lMoeDecodeS2Impl(
             assertZeroParams(ri);
             for ([_][]const u8{ "act_rot", "w_dn", "ms_dn", "ws_dn", "inds", "scores", "w_sdn", "ws_sdn", "gate", "out" }) |nm| {
                 if (bufSlot(r1, nm) != bufSlot(ri, nm))
-                    @compileError("Stage-2 m1..m3 buffer slot mismatch: " ++ nm);
+                    @compileError("Stage-2 buffer slot mismatch: " ++ nm);
             }
         }
     }
