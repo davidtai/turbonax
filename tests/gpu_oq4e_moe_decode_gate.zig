@@ -120,11 +120,11 @@ const StockQmvArg = bf16.affine_matmul.MatmulArg;
 const StockQmvRoute = enum { metal };
 const STOCK_QMV_1ROW_CONTRACT: qs.op_contract.OpContract(StockQmvArg, StockQmvRoute, void, void) = .{
     .args = .init(.{
-        .x_in = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.range(1, 3), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .w_q = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.range(1, 3), .dtypes = qs.op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .w_scales = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.range(1, 3), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .w_biases = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.range(1, 3), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .y_out = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.range(1, 3), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .x_in = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .w_q = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .w_scales = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .w_biases = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .y_out = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
     }),
     .kernels = .init(.{ .metal = &.{
         "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4",
@@ -1335,4 +1335,33 @@ test "oq4e moe decode speed: standard speed gate M=1..16 vs old NAX BF16 MoE pat
     try gate.finish(16, "oq4e_moe_decode");
     try harness.doneSpeedGate();
     speed_done = true;
+}
+
+test "host: STOCK_QMV_1ROW_CONTRACT authorizes all 4 stock MLX kernels and rejects others" {
+    const src = qs.metal_units.get(.kg_gather_quantized_qmv_bf16).source;
+    try std.testing.expect(std.mem.indexOf(u8, src, "instantiate_qmv_fast") != null or std.mem.indexOf(u8, src, "affine_qmv_fast") != null);
+    var a: harness.HostArena = .{};
+    const good: qs.op_contract.Facts(StockQmvArg) = .init(.{
+        .x_in = a.allocFacts(&.{ 1, 2048 }, .bfloat16),
+        .w_q = a.allocFacts(&.{ 1024, 256 }, .uint32),
+        .w_scales = a.allocFacts(&.{ 1024, 32 }, .bfloat16),
+        .w_biases = a.allocFacts(&.{ 1024, 32 }, .bfloat16),
+        .y_out = a.allocFacts(&.{ 1, 1024 }, .bfloat16),
+    });
+    const v = try qs.op_contract.validate(&STOCK_QMV_1ROW_CONTRACT, .metal, &good, {});
+    for ([_][]const u8{
+        "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4",
+        "affine_qmv_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4",
+        "affine_qmv_fast_bfloat16_t_gs_128_b_8_hgs_0_batch_0_pr_0_r_4",
+        "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_1_r_4",
+    }) |fn_name| {
+        try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId(fn_name));
+    }
+    try std.testing.expectError(
+        error.UnvalidatedDispatch,
+        qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("unknown_stock_qmv_kernel")),
+    );
+    var bad_dt = good;
+    bad_dt.set(.w_q, a.allocFacts(&.{ 1024, 256 }, .uint8));
+    try std.testing.expectError(error.InvalidDType, qs.op_contract.validate(&STOCK_QMV_1ROW_CONTRACT, .metal, &bad_dt, {}));
 }

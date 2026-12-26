@@ -1941,6 +1941,25 @@ pub fn build(b: *std.Build) void {
         gate_mod.addImport("microbench_core", mb_core_mod);
     }
 
+    // Host-only contract-vs-MSL/ticket verification for every hand-written reference launch in tests/
+    // (runs on CPU in `zig build test` and `zig build v2-test`, catching dtype/aliasing/ticket bugs before GPU runs).
+    inline for (.{
+        .{ "turbonax-prefill-shared-attn-host-test", prefill_shared_attn_gate_mod },
+        .{ "turbonax-oq4e-moe-decode-host-test", oq4e_moe_decode_gate_mod },
+        .{ "turbonax-nax-bf16-affine-host-test", nax_bf16_affine_gate_mod },
+        .{ "turbonax-bf16-moe-det-host-test", bf16_moe_det_gate_mod },
+        .{ "turbonax-nax-bf16-moe-prefill-host-test", nax_bf16_moe_prefill_gate_mod },
+    }) |entry| {
+        const ref_host_test = addStrictTest(b, .{
+            .name = entry[0],
+            .root_module = entry[1],
+            .filters = &.{"host:"},
+        });
+        const run_ref_host = b.addRunArtifact(ref_host_test);
+        v2_step.dependOn(&run_ref_host.step);
+        step.dependOn(&run_ref_host.step);
+    }
+
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
     legacy_suite: {
         const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");

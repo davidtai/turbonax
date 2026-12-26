@@ -1313,3 +1313,30 @@ test "gpu-nax-bf16-affine-abba: standard speed gate vs MLX 0.33.0" {
     if (parity_failures != 0) return error.ParityMismatch;
     try speed_result;
 }
+
+test "host: STOCK_DEQUANT_CONTRACT authorizes all 18 affine_dequantize kernels and rejects wrong dtype or kernel" {
+    const src = qs.metal_units.get(.kg_ops_dequantize_mlx).source;
+    try std.testing.expect(std.mem.indexOf(u8, src, "affine_dequantize") != null);
+    var a: harness.HostArena = .{};
+    const good: qs.op_contract.Facts(StockDequantArg) = .init(.{
+        .w_q = a.allocFacts(&.{ 512, 256 }, .uint32),
+        .w_scales = a.allocFacts(&.{ 512, 32 }, .bfloat16),
+        .w_biases = a.allocFacts(&.{ 512, 32 }, .bfloat16),
+        .out = a.allocFacts(&.{ 512, 2048 }, .bfloat16),
+    });
+    const v = try qs.op_contract.validate(&STOCK_DEQUANT_CONTRACT, .metal, &good, {});
+    for ([_]u32{ 32, 64, 128 }) |gs| {
+        for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |bits| {
+            var buf: [96]u8 = undefined;
+            const fn_z = stockDequantFnName(.{ .group_size = gs, .bits = bits }, &buf);
+            try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId(fn_z));
+        }
+    }
+    try std.testing.expectError(
+        error.UnvalidatedDispatch,
+        qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("affine_dequantize_unknown")),
+    );
+    var bad_dt = good;
+    bad_dt.set(.w_scales, a.allocFacts(&.{ 512, 32 }, .float32));
+    try std.testing.expectError(error.InvalidDType, qs.op_contract.validate(&STOCK_DEQUANT_CONTRACT, .metal, &bad_dt, {}));
+}

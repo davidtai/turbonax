@@ -76,9 +76,9 @@ const V1_ATTN_EPI_CONTRACT: qs.op_contract.OpContract(V1AttnEpiArg, V1Route, voi
 const V1QkvPrepArg = enum { tq, tk, tv, tqn, tkn, tp, oqq, oqs, ook, oov };
 const V1_QKV_PREP_CONTRACT: qs.op_contract.OpContract(V1QkvPrepArg, V1Route, void, void) = .{
     .args = .init(.{
-        .tq = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.range(1, 4), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .tk = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.range(1, 4), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .tv = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.range(1, 4), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .tq = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .tk = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .inner_unit }), .extent = .at_least, .in_place_with = null },
+        .tv = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .inner_unit }), .extent = .at_least, .in_place_with = null },
         .tqn = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(1), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .tkn = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(1), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .tp = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(1), .dtypes = qs.op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
@@ -88,26 +88,16 @@ const V1_QKV_PREP_CONTRACT: qs.op_contract.OpContract(V1QkvPrepArg, V1Route, voi
         .oov = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(4), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
     }),
     .kernels = .init(.{ .metal = &.{"v1_attn_qkv_prep31"} }),
-    .dims = struct {
-        fn run(facts: *const qs.op_contract.Facts(V1QkvPrepArg), _: void) qs.op_contract.Error!qs.op_contract.Need(V1QkvPrepArg, void) {
-            var elems: std.EnumArray(V1QkvPrepArg, u64) = std.EnumArray(V1QkvPrepArg, u64).initFill(0);
-            inline for (std.enums.values(V1QkvPrepArg)) |tag| {
-                const af = facts.get(tag) orelse return error.InvalidShape;
-                if ((tag == .tk or tag == .tv) and af.ndim == 2 and af.shape[1] == 9856) {
-                    const s = try qs.op_contract.checkedPosDimU32(af.shape[0]);
-                    // Joined QKVI view is advanced by k_col_off/v_col_off inside the [s, 9856]
-                    // slab and reads 512 columns per row: span is (s - 1) * 9856 + 512 elements.
-                    elems.set(tag, @as(u64, s - 1) * 9856 + 512);
-                } else {
-                    var n: u64 = 1;
-                    for (0..af.ndim) |di| n = try qs.op_contract.checkedMulU64(n, try qs.op_contract.checkedPosDimU32(af.shape[di]));
-                    elems.set(tag, n);
-                }
-            }
-            return .{ .dims = {}, .elems = elems };
-        }
-    }.run,
+    .dims = v1ElemsDims(V1QkvPrepArg),
 };
+
+/// Build an exact `[s, cols]` inner-unit strided view at column `col_off` inside a joined
+/// `[s, row_stride]` 2D tensor so `op_contract`'s span check reflects only the bytes read.
+fn sliceJoinedCols(base: qs.Tensor, col_off: u32, cols: i32) !qs.Tensor {
+    var v = try base.advanceBytes(@as(usize, col_off) * base.dtype.byteSize());
+    v.shape[1] = cols;
+    return v;
+}
 
 fn fillI8(dst: []i8, seed: u64) void {
     var s = seed;
@@ -790,9 +780,10 @@ fn verifyAttnPrefillQkvPrepQuant(
         fillDeterministicBf16(q_norm.hostSlice(u16).?, 0x3100_0004 +% sh.s, 0.75);
         fillDeterministicBf16(k_norm.hostSlice(u16).?, 0x3100_0005 +% sh.s, 0.75);
 
-        // V1 expects k_proj / v_proj pointers already advanced by k_col_off / v_col_off
-        const v1_k_view = if (sh.joined) try k_proj.advanceBytes(@as(usize, k_col_off) * 2) else k_proj;
-        const v1_v_view = if (sh.joined) try v_proj.advanceBytes(@as(usize, v_col_off) * 2) else v_proj;
+        // V1 expects k_proj / v_proj pointers already advanced by k_col_off / v_col_off with
+        // logical width 512 (2 KV heads * 256) and row stride 9856 (inner_unit).
+        const v1_k_view = if (sh.joined) try sliceJoinedCols(k_proj, k_col_off, 512) else k_proj;
+        const v1_v_view = if (sh.joined) try sliceJoinedCols(v_proj, v_col_off, 512) else v_proj;
 
         const qq_v1 = try allocGuardedTensor(arena, &.{ 1, 16, s_i, 256 }, .int8, false);
         const qs_v1 = try allocGuardedTensor(arena, &.{16 * s_i}, .float32, false);
@@ -1026,8 +1017,8 @@ fn verifyAttnPrefillQkvPrepQuant(
         const ok_v2 = try allocGuardedTensor(arena, &.{ 1, 2, s_m, 256 }, .bfloat16, true);
         const ov_v2 = try allocGuardedTensor(arena, &.{ 1, 2, s_m, 256 }, .bfloat16, true);
 
-        const v1_k_view = try qkvi.advanceBytes(8192 * 2);
-        const v1_v_view = try qkvi.advanceBytes(8704 * 2);
+        const v1_k_view = try sliceJoinedCols(qkvi, 8192, 512);
+        const v1_v_view = try sliceJoinedCols(qkvi, 8704, 512);
         const rope_theta: f32 = 10_000_000.0;
         const eps: f32 = 1e-6;
         const params_buf = try arena.allocTensor(&.{8}, .int32);
@@ -1192,4 +1183,101 @@ test "gpu-prefill-shared-attn-parity: L129 dense_stage1 + L215/L729 attn_gate_mu
 
 test "gpu-prefill-shared-attn-abba: L129 + L215/L729 + L267 0-ULP + paired A/B/B/A" {
     try runPrefillSharedAttnVerification(true);
+}
+
+test "host: v1 reference contracts match MSL signatures, tickets, and joined arena layout" {
+    const alloc = std.testing.allocator;
+
+    // 1. V1_DENSE_STAGE1_CONTRACT vs generated MSL + simulated single-arena facts.
+    const ds1_msl = try buildV1DenseStage1Msl(alloc);
+    defer alloc.free(ds1_msl);
+    try harness.expectMslBufferSlots(ds1_msl, "v1_dense_stage1", &.{
+        .{ .slot = 0, .const_ro = true, .metal_type = "int8_t" },
+        .{ .slot = 2, .const_ro = true, .metal_type = "int8_t" },
+        .{ .slot = 3, .const_ro = true, .metal_type = "float" },
+        .{ .slot = 4, .const_ro = true, .metal_type = "float" },
+        .{ .slot = 5, .const_ro = false, .metal_type = "int8_t" },
+        .{ .slot = 6, .const_ro = false, .metal_type = "float" },
+    });
+    {
+        var a: harness.HostArena = .{};
+        const facts: qs.op_contract.Facts(V1DenseStage1Arg) = .init(.{
+            .xq = a.allocFacts(&.{ 64, 2048 }, .int8),
+            .w_gu = a.allocFacts(&.{ 1024, 2048 }, .int8),
+            .xs = a.allocFacts(&.{ 64, 8 }, .float32),
+            .ws_gu = a.allocFacts(&.{ 8, 1024 }, .float32),
+            .act_q = a.allocFacts(&.{ 64, 512 }, .int8),
+            .act_s = a.allocFacts(&.{ 64, 2 }, .float32),
+        });
+        const v = try qs.op_contract.validate(&V1_DENSE_STAGE1_CONTRACT, .metal, &facts, {});
+        try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("v1_dense_stage1"));
+        try std.testing.expectError(error.UnvalidatedDispatch, qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("v1_attn_epi4")));
+    }
+
+    // 2. V1_ATTN_EPI_CONTRACT vs generated MSL + simulated single-arena facts.
+    const epi_msl = try buildV1AttnGateMulQuantMsl(alloc, 9856);
+    defer alloc.free(epi_msl);
+    try harness.expectMslBufferSlots(epi_msl, "v1_attn_epi4", &.{
+        .{ .slot = 0, .const_ro = true, .metal_type = "bfloat" },
+        .{ .slot = 2, .const_ro = true, .metal_type = "bfloat" },
+        .{ .slot = 3, .const_ro = false, .metal_type = "int8_t" },
+        .{ .slot = 4, .const_ro = false, .metal_type = "float" },
+    });
+    {
+        var a: harness.HostArena = .{};
+        const facts: qs.op_contract.Facts(V1AttnEpiArg) = .init(.{
+            .attn_out = a.allocFacts(&.{ 1, 16, 64, 256 }, .bfloat16),
+            .q_proj = a.allocFacts(&.{ 64, 9856 }, .bfloat16),
+            .xq = a.allocFacts(&.{ 64, 4096 }, .int8),
+            .xs = a.allocFacts(&.{ 64, 16 }, .float32),
+        });
+        const v = try qs.op_contract.validate(&V1_ATTN_EPI_CONTRACT, .metal, &facts, {});
+        try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("v1_attn_epi4"));
+    }
+
+    // 3. V1_QKV_PREP_CONTRACT vs generated MSL + joined QKVI single-arena layout + overlap negative.
+    const qkv_msl = try buildV1AttnQkvPrepQuantFastMsl(alloc);
+    defer alloc.free(qkv_msl);
+    try harness.expectMslBufferSlots(qkv_msl, "v1_attn_qkv_prep31", &.{
+        .{ .slot = 0, .const_ro = true, .metal_type = "bfloat" },
+        .{ .slot = 2, .const_ro = true, .metal_type = "bfloat" },
+        .{ .slot = 4, .const_ro = true, .metal_type = "bfloat" },
+        .{ .slot = 6, .const_ro = true, .metal_type = "bfloat" },
+        .{ .slot = 8, .const_ro = true, .metal_type = "bfloat" },
+        .{ .slot = 10, .const_ro = true, .metal_type = "int" },
+        .{ .slot = 11, .const_ro = false, .metal_type = "int8_t" },
+        .{ .slot = 12, .const_ro = false, .metal_type = "float" },
+        .{ .slot = 13, .const_ro = false, .metal_type = "bfloat" },
+        .{ .slot = 14, .const_ro = false, .metal_type = "bfloat" },
+    });
+    {
+        var a: harness.HostArena = .{};
+        const q_proj = a.allocFacts(&.{ 64, 9856 }, .bfloat16);
+        var k_view = q_proj;
+        k_view.byte_offset += 8192 * 2;
+        k_view.shape[1] = 512;
+        var v_view = q_proj;
+        v_view.byte_offset += 8704 * 2;
+        v_view.shape[1] = 512;
+        const q_norm = a.allocFacts(&.{256}, .bfloat16);
+        const k_norm = a.allocFacts(&.{256}, .bfloat16);
+        const qq = a.allocFacts(&.{ 1, 16, 64, 256 }, .int8);
+        const qs_t = a.allocFacts(&.{16 * 64}, .float32);
+        const ok = a.allocFacts(&.{ 1, 2, 64, 256 }, .bfloat16);
+        const ov = a.allocFacts(&.{ 1, 2, 64, 256 }, .bfloat16);
+        const params_f = a.allocFacts(&.{8}, .int32);
+        const good: qs.op_contract.Facts(V1QkvPrepArg) = .init(.{
+            .tq = q_proj, .tk = k_view, .tv = v_view, .tqn = q_norm, .tkn = k_norm,
+            .tp = params_f, .oqq = qq, .oqs = qs_t, .ook = ok, .oov = ov,
+        });
+        const v = try qs.op_contract.validate(&V1_QKV_PREP_CONTRACT, .metal, &good, {});
+        try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("v1_attn_qkv_prep31"));
+
+        // Negative: WO buffer overlapping RO v1_k_view's actual span MUST still be refused.
+        var bad = good;
+        var bad_qq = qq;
+        bad_qq.byte_offset = k_view.byte_offset + 512;
+        bad.set(.oqq, bad_qq);
+        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&V1_QKV_PREP_CONTRACT, .metal, &bad, {}));
+    }
 }

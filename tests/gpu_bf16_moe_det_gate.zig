@@ -713,3 +713,32 @@ test "gpu-bf16-moe-det-gate: 20x repeatability + retired float-atomic positive c
     try runRepeatForM(alloc, &ctx, 2600, true);
     try runRepeatForM(alloc, &ctx, 17725, true);
 }
+
+test "host: RETIRED_FLOAT_ATOMIC_CONTRACT matches 12-slot ABI and rejects wrong dtype or kernel" {
+    const harness = @import("gpu_gate_harness.zig");
+    var a: harness.HostArena = .{};
+    const good: qs.op_contract.Facts(RetiredFloatAtomicArg) = .init(.{
+        .expert_offsets = a.allocFacts(&.{257}, .uint32),
+        .token_indices = a.allocFacts(&.{64}, .uint32),
+        .x_in = a.allocFacts(&.{ 64, 512 }, .bfloat16),
+        .w_q = a.allocFacts(&.{ 256 * 2048, 64 }, .uint32),
+        .w_scales = a.allocFacts(&.{ 256 * 2048, 8 }, .bfloat16),
+        .w_biases = a.allocFacts(&.{ 256 * 2048, 8 }, .bfloat16),
+        .scatter_indices = a.allocFacts(&.{64}, .uint32),
+        .route_weights = a.allocFacts(&.{64}, .float32),
+        .y_f32 = a.allocFacts(&.{ 8, 2048 }, .float32),
+        .y_hi_dummy = a.allocFacts(&.{ 8, 2048 }, .int32),
+        .y_ovf_dummy = a.allocFacts(&.{1}, .uint32),
+        .y_rovf_dummy = a.allocFacts(&.{1}, .uint32),
+    });
+    const v = try qs.op_contract.validate(&RETIRED_FLOAT_ATOMIC_CONTRACT, .metal, &good, {});
+    const sym = bf16.moe_dispatch.SUPPORTED_MOE_COMPOSITIONS[@intFromEnum(bf16.moe_dispatch.MoeGraphId.moe_q4_g64_scatter_det_i32)].kernel_symbol;
+    try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId(sym));
+    try std.testing.expectError(
+        error.UnvalidatedDispatch,
+        qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("wrong_retired_kernel")),
+    );
+    var bad_dt = good;
+    bad_dt.set(.y_f32, a.allocFacts(&.{ 8, 2048 }, .bfloat16));
+    try std.testing.expectError(error.InvalidDType, qs.op_contract.validate(&RETIRED_FLOAT_ATOMIC_CONTRACT, .metal, &bad_dt, {}));
+}
