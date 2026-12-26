@@ -60,7 +60,10 @@ pub const WY_STATE_OUT_SMEM_BYTES: u32 = 8192;
 pub const DECODE_1DISP_ROW_SMEM_BYTES: u32 = (SUPPORTED_DK * 2) + (SUPPORTED_DK * 2) + (2 * SUPPORTED_DV * 2) + (2 * 4) + (2 * 4); // 1040
 pub const DECODE_1DISP_TL1_SMEM_BYTES: u32 = 1 * DECODE_1DISP_ROW_SMEM_BYTES; // 1040
 pub const DECODE_1DISP_TL8_SMEM_BYTES: u32 = 8 * DECODE_1DISP_ROW_SMEM_BYTES; // 8320
+pub const DECODE_1DISP_SPLIT4_DV_SPLIT: u32 = 4;
+pub const DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES: u32 = (SUPPORTED_DK * 2) + (SUPPORTED_DK * 2) + ((SUPPORTED_DV / DECODE_1DISP_SPLIT4_DV_SPLIT) * 2) + 8; // 584
 pub const VERIFY_1DISP_AB_SMEM_BYTES: u32 = 32 * 4 * 4; // 512
+pub const VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES: u32 = 8 * 2 * 4; // 64
 pub const VERIFY_1DISP_TL2_SMEM_BYTES: u32 = 2 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 2592
 pub const VERIFY_1DISP_TL3_SMEM_BYTES: u32 = 3 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 3632
 pub const VERIFY_1DISP_TL4_SMEM_BYTES: u32 = 4 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 4672
@@ -68,6 +71,13 @@ pub const VERIFY_1DISP_TL5_SMEM_BYTES: u32 = 5 * DECODE_1DISP_ROW_SMEM_BYTES + V
 pub const VERIFY_1DISP_TL6_SMEM_BYTES: u32 = 6 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 6752
 pub const VERIFY_1DISP_TL7_SMEM_BYTES: u32 = 7 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 7792
 pub const VERIFY_1DISP_TL8_SMEM_BYTES: u32 = 8 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 8832
+pub const VERIFY_1DISP_SPLIT4_TL2_SMEM_BYTES: u32 = ((2 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 1232
+pub const VERIFY_1DISP_SPLIT4_TL3_SMEM_BYTES: u32 = ((3 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 1824
+pub const VERIFY_1DISP_SPLIT4_TL4_SMEM_BYTES: u32 = ((4 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 2400
+pub const VERIFY_1DISP_SPLIT4_TL5_SMEM_BYTES: u32 = ((5 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 2992
+pub const VERIFY_1DISP_SPLIT4_TL6_SMEM_BYTES: u32 = ((6 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 3568
+pub const VERIFY_1DISP_SPLIT4_TL7_SMEM_BYTES: u32 = ((7 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 4160
+pub const VERIFY_1DISP_SPLIT4_TL8_SMEM_BYTES: u32 = ((8 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 4736
 pub const OQ4E_STEP_S1_SMEM_BYTES: u32 = ((1 * 1030 + 15) / 16) * 16; // 1040
 pub const OQ4E_STEP_S4_SMEM_BYTES: u32 = ((4 * 1030 + 15) / 16) * 16; // 4128
 pub const OQ4E_STEP_S16_SMEM_BYTES: u32 = ((16 * 1030 + 15) / 16) * 16; // 16480
@@ -1434,6 +1444,139 @@ pub const graph_gdn_verify_1disp_fused_ab_tree_tl7_bf16 =
 pub const graph_gdn_verify_1disp_fused_ab_tree_tl8_bf16 =
     makeV1dGraphWithStore("gdn_verify_1disp_fused_ab_tree_tl8_bf16", &node_gdn_v1d_tree_bf16_tl8_loader, &node_gdn_v1d_tree_bf16_store, 8, VERIFY_1DISP_TL8_SMEM_BYTES);
 
+fn makeV1dSplit4Loader(comptime id: []const u8, comptime sym: []const u8, comptime tl: u32) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES_V1D,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                roBuf("qkv", VT_BF16),
+                roBuf("x_in", VT_BF16),
+                roBuf("w_ab", VT_BF16),
+                roBuf("conv_state", VT_BF16),
+                roBuf("state_in", VT_BF16),
+                roBuf("conv_w", VT_BF16),
+                roBuf("a_log", VT_BF16),
+                roBuf("dt_bias", VT_BF16),
+                roBuf("q_scale", VT_BF16),
+                roBuf("k_scale", VT_BF16),
+            },
+            .needs_context = ROW_COL_CONTEXT,
+            .load_schedule = .default,
+            .block_m = tl,
+            .block_k = SUPPORTED_DK,
+            .cpp_symbol = sym,
+            .cpp_header = "gdn/gdn_verify_1disp_core.qkh.hpp",
+        },
+        refStub(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_gdn_v1d_split4_bf16_tl2_loader = makeV1dSplit4Loader("gdn_v1d_split4_bf16_tl2_loader", "GdnVerify1DispSplit4Bf16Tl2Loader", 2);
+pub const node_gdn_v1d_split4_bf16_tl3_loader = makeV1dSplit4Loader("gdn_v1d_split4_bf16_tl3_loader", "GdnVerify1DispSplit4Bf16Tl3Loader", 3);
+pub const node_gdn_v1d_split4_bf16_tl4_loader = makeV1dSplit4Loader("gdn_v1d_split4_bf16_tl4_loader", "GdnVerify1DispSplit4Bf16Tl4Loader", 4);
+pub const node_gdn_v1d_split4_bf16_tl5_loader = makeV1dSplit4Loader("gdn_v1d_split4_bf16_tl5_loader", "GdnVerify1DispSplit4Bf16Tl5Loader", 5);
+pub const node_gdn_v1d_split4_bf16_tl6_loader = makeV1dSplit4Loader("gdn_v1d_split4_bf16_tl6_loader", "GdnVerify1DispSplit4Bf16Tl6Loader", 6);
+pub const node_gdn_v1d_split4_bf16_tl7_loader = makeV1dSplit4Loader("gdn_v1d_split4_bf16_tl7_loader", "GdnVerify1DispSplit4Bf16Tl7Loader", 7);
+pub const node_gdn_v1d_split4_bf16_tl8_loader = makeV1dSplit4Loader("gdn_v1d_split4_bf16_tl8_loader", "GdnVerify1DispSplit4Bf16Tl8Loader", 8);
+
+pub const node_gdn_v1d_split4_bf16_store: tree.KernelNode = tree.KernelNode.init(
+    "gdn_v1d_split4_bf16_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES_V1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            woBuf("y_out", VT_BF16),
+            woBuf("pk", VT_F32),
+            woBuf("pv", VT_F32),
+            woBuf("pg", VT_F32),
+            woBuf("conv_in", VT_BF16),
+            woBuf("conv_out", VT_BF16),
+            woBuf("state_out", VT_BF16),
+        },
+        .needs_context = ROW_COL_CONTEXT,
+        .load_schedule = .default,
+        .block_m = 2,
+        .block_k = SUPPORTED_DK,
+        .cpp_symbol = "GdnVerify1DispSplitYBf16Store",
+        .cpp_header = "gdn/gdn_verify_1disp_core.qkh.hpp",
+    },
+    refStub("gdn_v1d_split4_bf16_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+fn makeV1dSplit4Graph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime tl: u32, comptime smem: u32) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES_V1D,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &.{
+                        .{ .name = "qs_stride", .spec = .scalar_u32, .required = true },
+                        .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+                    },
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = tl,
+                    .block_k = SUPPORTED_DK,
+                    .cpp_symbol = "GdnVerify1DispCore",
+                    .cpp_header = "gdn/gdn_verify_1disp_core.qkh.hpp",
+                },
+                ROOT_OPERAND_CONSTRAINTS,
+                smem,
+                refStub("gdn_verify_1disp_core"),
+                METAL_ONLY_BACKEND,
+                .{
+                    .in = loader,
+                    .store = &node_gdn_v1d_split4_bf16_store,
+                },
+                makeMapSlots(&TILES_V1D, VT_BF16, VT_BF16),
+            ),
+        },
+    };
+}
+
+pub const graph_gdn_verify_1disp_split4_tl2_bf16 =
+    makeV1dSplit4Graph("gdn_verify_1disp_split4_tl2_bf16", &node_gdn_v1d_split4_bf16_tl2_loader, 2, VERIFY_1DISP_SPLIT4_TL2_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_split4_tl3_bf16 =
+    makeV1dSplit4Graph("gdn_verify_1disp_split4_tl3_bf16", &node_gdn_v1d_split4_bf16_tl3_loader, 3, VERIFY_1DISP_SPLIT4_TL3_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_split4_tl4_bf16 =
+    makeV1dSplit4Graph("gdn_verify_1disp_split4_tl4_bf16", &node_gdn_v1d_split4_bf16_tl4_loader, 4, VERIFY_1DISP_SPLIT4_TL4_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_split4_tl5_bf16 =
+    makeV1dSplit4Graph("gdn_verify_1disp_split4_tl5_bf16", &node_gdn_v1d_split4_bf16_tl5_loader, 5, VERIFY_1DISP_SPLIT4_TL5_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_split4_tl6_bf16 =
+    makeV1dSplit4Graph("gdn_verify_1disp_split4_tl6_bf16", &node_gdn_v1d_split4_bf16_tl6_loader, 6, VERIFY_1DISP_SPLIT4_TL6_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_split4_tl7_bf16 =
+    makeV1dSplit4Graph("gdn_verify_1disp_split4_tl7_bf16", &node_gdn_v1d_split4_bf16_tl7_loader, 7, VERIFY_1DISP_SPLIT4_TL7_SMEM_BYTES);
+pub const graph_gdn_verify_1disp_split4_tl8_bf16 =
+    makeV1dSplit4Graph("gdn_verify_1disp_split4_tl8_bf16", &node_gdn_v1d_split4_bf16_tl8_loader, 8, VERIFY_1DISP_SPLIT4_TL8_SMEM_BYTES);
+
 // ============================================================================
 // 9. Runtime-Shape GDN Generic Cores (`norm_gate_quant_generic`, `bf16_norm_gate`, `chunk_inplace`)
 // ============================================================================
@@ -1914,6 +2057,13 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_oq4e_decode_step_s1_f32 },
     .{ .graph = graph_gdn_oq4e_decode_step_s4_f32 },
     .{ .graph = graph_gdn_oq4e_decode_step_s16_f32 },
+    .{ .graph = graph_gdn_verify_1disp_split4_tl2_bf16 },
+    .{ .graph = graph_gdn_verify_1disp_split4_tl3_bf16 },
+    .{ .graph = graph_gdn_verify_1disp_split4_tl4_bf16 },
+    .{ .graph = graph_gdn_verify_1disp_split4_tl5_bf16 },
+    .{ .graph = graph_gdn_verify_1disp_split4_tl6_bf16 },
+    .{ .graph = graph_gdn_verify_1disp_split4_tl7_bf16 },
+    .{ .graph = graph_gdn_verify_1disp_split4_tl8_bf16 },
     .{ .graph = graph_gdn_norm_gate_quant_generic_bf16 },
     .{ .graph = graph_gdn_bf16_norm_gate_bf16, .unserved_math_mode = "fast" },
     .{ .graph = graph_gdn_chunk_inplace_bf16, .unserved_math_mode = "fast" },
@@ -1939,7 +2089,10 @@ pub const Decode1DispParams = params.HostParamsType(graph_gdn_decode_1disp_strid
 
 pub const Verify1DispParams = params.HostParamsType(graph_gdn_verify_1disp_fused_ab_final_tl2_bf16.single);
 
+pub const Verify1DispSplitParams = params.HostParamsType(graph_gdn_verify_1disp_split4_tl2_bf16.single);
+
 comptime {
+    @setEvalBranchQuota(500_000);
     for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = params.deriveRootAbiLayout(root, .metal);
@@ -1964,6 +2117,8 @@ comptime {
             @sizeOf(Decode1DispParams)
         else if (std.mem.startsWith(u8, rid, "gdn_verify_1disp_fused_ab_"))
             @sizeOf(Verify1DispParams)
+        else if (std.mem.startsWith(u8, rid, "gdn_verify_1disp_split4_"))
+            @sizeOf(Verify1DispSplitParams)
         else if (std.mem.startsWith(u8, rid, "gdn_oq4e_decode_step_"))
             @sizeOf(Oq4eDecodeStepParams)
         else
