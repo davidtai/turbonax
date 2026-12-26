@@ -142,7 +142,7 @@ struct GatherQmmTileLoader {
     };
 
     QS_DEVICE QS_FORCEINLINE void fetch(const int kb) thread {
-        const device uint32_t* ptr = src + size_t(kb) * size_t((BK * kBits) / 32);
+        const device uint32_t* ptr = src + kb * ((BK * kBits) / 32);
         if constexpr (kWords == 4 && kBits >= 4 && ((BK * kBits) % 128 == 0)) {
             const uint4 w4 = *reinterpret_cast<const device uint4*>(ptr);
             raw[0] = w4.x;
@@ -343,6 +343,7 @@ struct GatherQmmShared {
         return true;
     }
 
+    template <bool kRouted>
     static QS_DEVICE QS_FORCEINLINE bfloat eval_act_elem(
         bfloat g,
         bfloat u,
@@ -361,7 +362,8 @@ struct GatherQmmShared {
         if ((esc_mask & 1u) != 0u) g = bfloat(g * gs);
         if ((esc_mask & 2u) != 0u) u = bfloat(u * us);
 
-        if (epi_mode == 2u) {
+        if constexpr (kRouted) {
+            (void)sigtab; (void)epi_mode; (void)weighted; (void)wt; (void)lim_hi; (void)lim_lo;
             float gf = float(g);
             float uf = float(u);
             if (lim_f > 0.0f) {
@@ -372,20 +374,22 @@ struct GatherQmmShared {
             const float qq = hh * hh;
             const float uw = uf * rw_r;
             return bfloat(gf < 0.0f ? (gf * hh) * uw * hh / (1.0f + qq) : gf * uw / (1.0f + qq));
+        } else {
+            (void)rw_r; (void)lim_f;
+            if (epi_mode == 1u) {
+                g = (g > lim_hi) ? lim_hi : g;
+                u = (u < lim_lo) ? lim_lo : u;
+                u = (u > lim_hi) ? lim_hi : u;
+            }
+            const bfloat a = bfloat(g * sigtab[as_type<ushort>(g)]);
+            if (weighted != 0u) {
+                return bfloat(float(bfloat(a * u)) * wt);
+            }
+            return bfloat(a * u);
         }
-        if (epi_mode == 1u) {
-            g = (g > lim_hi) ? lim_hi : g;
-            u = (u < lim_lo) ? lim_lo : u;
-            u = (u > lim_hi) ? lim_hi : u;
-        }
-        const bfloat a = bfloat(g * sigtab[as_type<ushort>(g)]);
-        if (weighted != 0u) {
-            return bfloat(float(bfloat(a * u)) * wt);
-        }
-        return bfloat(a * u);
     }
 
-    template <typename DTile, short P_PAIR, short I>
+    template <typename DTile, short P_PAIR, bool kRouted, short I>
     struct StoreActRowsRec {
         static QS_DEVICE QS_FORCEINLINE void run(
             thread const DTile& D,
@@ -408,26 +412,26 @@ struct GatherQmmShared {
             if constexpr (I < DTile::kTileRows) {
                 const thread metal::vec<float, 8>& dg = D.template frag<I, 2 * P_PAIR>();
                 const thread metal::vec<float, 8>& du = D.template frag<I, 2 * P_PAIR + 1>();
-                #pragma clang loop unroll(disable)
+                #pragma clang loop unroll(full)
                 for (short h = 0; h < 2; ++h) {
                     const int r = int(I) * 16 + int(h) * 8 + int(sc.y);
                     if (r < rows) {
-                        const float wt = (weighted != 0u) ? row_wt[r] : 1.0f;
-                        const float rw_r = (epi_mode == 2u) ? rw[r] : 1.0f;
+                        const float wt = (!kRouted && weighted != 0u) ? row_wt[r] : 1.0f;
+                        const float rw_r = kRouted ? rw[r] : 1.0f;
                         const metal::vec<float, 4> dg4 = (h == 0) ? dg.lo : dg.hi;
                         const metal::vec<float, 4> du4 = (h == 0) ? du.lo : du.hi;
                         metal::vec<bfloat, 4> v;
-                        #pragma clang loop unroll(disable)
+                        #pragma clang loop unroll(full)
                         for (short c = 0; c < 4; ++c) {
-                            v[c] = eval_act_elem(
+                            v[c] = eval_act_elem<kRouted>(
                                 bfloat(dg4[c]), bfloat(du4[c]), gs, us, rw_r, wt, sigtab,
                                 epi_mode, esc_mask, weighted, lim_f, lim_hi, lim_lo
                             );
                         }
-                        *reinterpret_cast<device metal::vec<bfloat, 4>*>(y + size_t(r) * size_t(ld) + size_t(sc.x)) = v;
+                        *reinterpret_cast<device metal::vec<bfloat, 4>*>(y + r * ld + int(sc.x)) = v;
                     }
                 }
-                StoreActRowsRec<DTile, P_PAIR, I + 1>::run(
+                StoreActRowsRec<DTile, P_PAIR, kRouted, I + 1>::run(
                     D, y, ld, rows, sc, sigtab, gs, us, rw, row_wt, epi_mode, esc_mask, weighted, lim_f, lim_hi, lim_lo
                 );
             }
@@ -457,9 +461,15 @@ struct GatherQmmShared {
         const bfloat lim_hi = bfloat(int(limit_u32));
         const bfloat lim_lo = bfloat(-int(limit_u32));
         const short2 sc = GemmGatherBaseNaxFrag::get_coord();
-        StoreActRowsRec<DTile, P_PAIR, 0>::run(
-            D, y, ld, rows, sc, sigtab, gs, us, rw, row_wt, epi_mode, esc_mask, weighted, lim_f, lim_hi, lim_lo
-        );
+        if (epi_mode == 2u) {
+            StoreActRowsRec<DTile, P_PAIR, true, 0>::run(
+                D, y, ld, rows, sc, sigtab, gs, us, rw, row_wt, epi_mode, esc_mask, weighted, lim_f, lim_hi, lim_lo
+            );
+        } else {
+            StoreActRowsRec<DTile, P_PAIR, false, 0>::run(
+                D, y, ld, rows, sc, sigtab, gs, us, rw, row_wt, epi_mode, esc_mask, weighted, lim_f, lim_hi, lim_lo
+            );
+        }
     }
 
     template <short TM, short TN, short I, short C, short H>
@@ -470,10 +480,12 @@ struct GatherQmmShared {
         ) {
             if constexpr (C < TN) {
                 const thread metal::vec<float, 8>& df = D.template frag<I, C>();
-                yr[int(C) * 16 + 0] = bfloat(df[H * 4 + 0]);
-                yr[int(C) * 16 + 1] = bfloat(df[H * 4 + 1]);
-                yr[int(C) * 16 + 2] = bfloat(df[H * 4 + 2]);
-                yr[int(C) * 16 + 3] = bfloat(df[H * 4 + 3]);
+                metal::vec<bfloat, 4> v;
+                v[0] = bfloat(df[H * 4 + 0]);
+                v[1] = bfloat(df[H * 4 + 1]);
+                v[2] = bfloat(df[H * 4 + 2]);
+                v[3] = bfloat(df[H * 4 + 3]);
+                *reinterpret_cast<device metal::vec<bfloat, 4>*>(yr + int(C) * 16) = v;
                 ScatColsRec<TM, TN, I, C + 1, H>::run(D, yr);
             }
         }
@@ -1187,8 +1199,10 @@ struct GatherQmmSegDbCore {
                     loader.fetch(kb + 1);
                 }
                 const threadgroup bfloat* wb = wsg + (kb & 1) * kTile;
-                db_sub_step<BKP>(D, xs, wb, kb * kBK, m_frags, x00, x01, x10, x11);
-                db_sub_step<BKP>(D, xs, wb + 32, kb * kBK + 32, m_frags, x00, x01, x10, x11);
+                #pragma clang loop unroll(disable)
+                for (int kk1 = 0; kk1 < kBK; kk1 += 32) {
+                    db_sub_step<BKP>(D, xs, wb + kk1, kb * kBK + kk1, m_frags, x00, x01, x10, x11);
+                }
                 if (more && loads) {
                     loader.store(Ws + ((kb + 1) & 1) * kTile);
                 }
@@ -1217,9 +1231,9 @@ struct GatherQmmSegDbCore {
             } else {
                 device bfloat* yb = y + size_t(row_start + m0) * size_t(N) + size_t(y_col) + size_t(kSN * int(sgid % uint(kWN)));
                 if (rows >= int(kSM)) {
-                    D.store_dev(yb, N);
+                    D.store_dev_vec4(yb, N);
                 } else if (rows > 0) {
-                    D.store_dev_safe(yb, N, short2(kSN, short(rows)));
+                    D.store_dev_safe_vec4(yb, N, short2(kSN, short(rows)));
                 }
             }
         } else {
@@ -1283,9 +1297,9 @@ struct GatherQmmStagedCore {
             uint lid, int tile_rows, int row_start, int KD, bool use_map, const device uint32_t* rmap
         ) {
             if constexpr (C < kAL) {
-                const int idx_a = int(lid) + C * kThreads;
-                const int r = metal::min(idx_a / 8, tile_rows - 1);
-                a_src[C] = (use_map ? rmap[row_start + r] : uint(row_start + r)) * uint(KD) + uint((idx_a % 8) * 8);
+                const uint idx_a = lid + uint(C * kThreads);
+                const int r = metal::min(int(idx_a >> 3), tile_rows - 1);
+                a_src[C] = (use_map ? rmap[row_start + r] : uint(row_start + r)) * uint(KD) + ((idx_a & 7u) << 3);
                 AlRec<kAL, kThreads, AKP, C + 1>::init(a_src, lid, tile_rows, row_start, KD, use_map, rmap);
             }
         }
@@ -1308,26 +1322,26 @@ struct GatherQmmStagedCore {
             uint lid
         ) {
             if constexpr (C < kAL) {
-                const int idx_a = int(lid) + C * kThreads;
-                *reinterpret_cast<threadgroup metal::vec<bfloat, 8>*>(As + (idx_a / 8) * AKP + (idx_a % 8) * 8) = a_raw[C];
+                const uint idx_a = lid + uint(C * kThreads);
+                *reinterpret_cast<threadgroup metal::vec<bfloat, 8>*>(As + int(idx_a >> 3) * AKP + int((idx_a & 7u) << 3)) = a_raw[C];
                 AlRec<kAL, kThreads, AKP, C + 1>::store(a_raw, As, lid);
             }
         }
     };
 
-    template <short TM, int AKP, short S, short I>
+    template <short TM, int AKP, short I>
     struct TgaLoadARec {
         static QS_DEVICE QS_FORCEINLINE void run(
             thread metal::vec<bfloat, 8> (&a_fr)[TM],
-            const threadgroup bfloat* asg
+            const threadgroup bfloat* asg_s
         ) {
             if constexpr (I < TM) {
-                const threadgroup bfloat* pa = asg + (int(I) * 16) * AKP + int(S) * 16;
+                const threadgroup bfloat* pa = asg_s + (int(I) * 16) * AKP;
                 const metal::vec<bfloat, 4> v0 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(pa);
                 const metal::vec<bfloat, 4> v1 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(pa + 8 * AKP);
                 a_fr[I][0] = v0[0]; a_fr[I][1] = v0[1]; a_fr[I][2] = v0[2]; a_fr[I][3] = v0[3];
                 a_fr[I][4] = v1[0]; a_fr[I][5] = v1[1]; a_fr[I][6] = v1[2]; a_fr[I][7] = v1[3];
-                TgaLoadARec<TM, AKP, S, I + 1>::run(a_fr, asg);
+                TgaLoadARec<TM, AKP, I + 1>::run(a_fr, asg_s);
             }
         }
     };
@@ -1358,16 +1372,16 @@ struct GatherQmmStagedCore {
         }
     };
 
-    template <short TM, short TN, int BKP, short S, short J>
+    template <short TM, short TN, int BKP, short J>
     struct TgaStepNRec {
         static QS_DEVICE QS_FORCEINLINE void run(
             thread ::qs_hooks::GemmGatherNaxTile<float, TM, TN>& D,
             const thread metal::vec<bfloat, 8> (&a_fr)[TM],
-            const threadgroup bfloat* wsg,
+            const threadgroup bfloat* wsg_s,
             short m_frags
         ) {
             if constexpr (J < TN) {
-                const threadgroup bfloat* p0 = wsg + (int(J) * 16) * BKP + int(S) * 16;
+                const threadgroup bfloat* p0 = wsg_s + (int(J) * 16) * BKP;
                 const threadgroup bfloat* p1 = p0 + 16 * BKP;
                 const metal::vec<bfloat, 4> u00 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p0);
                 const metal::vec<bfloat, 4> u01 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p0 + 8 * BKP);
@@ -1380,24 +1394,7 @@ struct GatherQmmStagedCore {
                 b1[0] = u10[0]; b1[1] = u10[1]; b1[2] = u10[2]; b1[3] = u10[3];
                 b1[4] = u11[0]; b1[5] = u11[1]; b1[6] = u11[2]; b1[7] = u11[3];
                 TgaMmaRowsRec<TM, TN, J, 0>::run(D, a_fr, b0, b1, m_frags);
-                TgaStepNRec<TM, TN, BKP, S, J + 2>::run(D, a_fr, wsg, m_frags);
-            }
-        }
-    };
-
-    template <short TM, short TN, short KS, int AKP, int BKP, short S>
-    struct TgaStepKRec {
-        static QS_DEVICE QS_FORCEINLINE void run(
-            thread ::qs_hooks::GemmGatherNaxTile<float, TM, TN>& D,
-            const threadgroup bfloat* asg,
-            const threadgroup bfloat* wsg,
-            short m_frags
-        ) {
-            if constexpr (S < KS) {
-                metal::vec<bfloat, 8> a_fr[TM];
-                TgaLoadARec<TM, AKP, S, 0>::run(a_fr, asg);
-                TgaStepNRec<TM, TN, BKP, S, 0>::run(D, a_fr, wsg, m_frags);
-                TgaStepKRec<TM, TN, KS, AKP, BKP, S + 1>::run(D, asg, wsg, m_frags);
+                TgaStepNRec<TM, TN, BKP, J + 2>::run(D, a_fr, wsg_s, m_frags);
             }
         }
     };
@@ -1682,7 +1679,12 @@ struct GatherQmmStagedCore {
                     AlRec<kAL, kThreads, AKP, 0>::fetch(a_raw, a_src, x, (kb + 1) * BK);
                 }
                 if (m_frags > 0) {
-                    TgaStepKRec<TM, TN, KS, AKP, BKP, 0>::run(D, asg, wsg, m_frags);
+                    #pragma clang loop unroll(disable)
+                    for (short s = 0; s < KS; ++s) {
+                        metal::vec<bfloat, 8> a_fr[TM];
+                        TgaLoadARec<TM, AKP, 0>::run(a_fr, asg + int(s) * 16);
+                        TgaStepNRec<TM, TN, BKP, 0>::run(D, a_fr, wsg + int(s) * 16, m_frags);
+                    }
                 }
                 if (more) {
                     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -1748,9 +1750,9 @@ struct GatherQmmStagedCore {
             } else {
                 device bfloat* yb = y + size_t(row_start + m0) * size_t(NW) + size_t(y_col + tn);
                 if (rows >= SM) {
-                    D.store_dev(yb, NW);
+                    D.store_dev_vec4(yb, NW);
                 } else {
-                    D.store_dev_safe(yb, NW, short2(SN, short(rows)));
+                    D.store_dev_safe_vec4(yb, NW, short2(SN, short(rows)));
                 }
             }
         }

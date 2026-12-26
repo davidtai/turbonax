@@ -154,10 +154,10 @@ struct NarrowGemmN32Core {
         const int k0 = int(sg) * KQ + 2 * int(fn);
         const device bfloat* xr0 = x + size_t(metal::min(r0 + int(fm), L - 1)) * size_t(KD) + size_t(k0);
         const device bfloat* xr1 = x + size_t(metal::min(r0 + int(fm) + 8, L - 1)) * size_t(KD) + size_t(k0);
-        const device bfloat* wr00 = w + size_t(int(fm)) * size_t(KD) + size_t(k0);
-        const device bfloat* wr01 = w + size_t(int(fm) + 8) * size_t(KD) + size_t(k0);
-        const device bfloat* wr10 = w + size_t(16 + int(fm)) * size_t(KD) + size_t(k0);
-        const device bfloat* wr11 = w + size_t(24 + int(fm)) * size_t(KD) + size_t(k0);
+        const device bfloat* wr00 = w + uint(int(fm)) * uint(KD) + uint(k0);
+        const device bfloat* wr01 = w + uint(int(fm) + 8) * uint(KD) + uint(k0);
+        const device bfloat* wr10 = w + uint(16 + int(fm)) * uint(KD) + uint(k0);
+        const device bfloat* wr11 = w + uint(24 + int(fm)) * uint(KD) + uint(k0);
 
         #pragma clang loop unroll_count(4)
         for (int kk = 0; kk < KQ; kk += 32) {
@@ -169,24 +169,26 @@ struct NarrowGemmN32Core {
             const metal::vec<bfloat, 8> xv1 = *reinterpret_cast<const device metal::vec<bfloat, 8>*>(xr1 + kk);
 
             // Step A: first 4 values of each 8-element vector
-            #pragma clang loop unroll(full)
             for (short j = 0; j < 4; ++j) {
                 bb[j] = wv00[j];
                 bb[4 + j] = wv01[j];
                 bb[8 + j] = wv10[j];
                 bb[12 + j] = wv11[j];
+            }
+            for (short j = 0; j < 4; ++j) {
                 a[j] = xv0[j];
                 a[4 + j] = xv1[j];
             }
             op.run(a, bb, ca);
 
             // Step B: last 4 values of each 8-element vector
-            #pragma clang loop unroll(full)
             for (short j = 0; j < 4; ++j) {
                 bb[j] = wv00[4 + j];
                 bb[4 + j] = wv01[4 + j];
                 bb[8 + j] = wv10[4 + j];
                 bb[12 + j] = wv11[4 + j];
+            }
+            for (short j = 0; j < 4; ++j) {
                 a[j] = xv0[4 + j];
                 a[4 + j] = xv1[4 + j];
             }

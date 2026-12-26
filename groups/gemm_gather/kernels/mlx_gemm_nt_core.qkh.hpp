@@ -185,9 +185,6 @@ struct MlxGemmNtCore {
         short SN,
         short SK,
         short BK,
-        bool kAlignedM,
-        bool kAlignedN,
-        bool kAlignedK,
         bool kBlocked>
     static QS_DEVICE QS_FORCEINLINE ::qs_hooks::GemmGatherNaxTile<float, SM / 16, SN / 16>
     gemm_loop(
@@ -198,7 +195,9 @@ struct MlxGemmNtCore {
         int K,
         int gemm_k_iterations_aligned,
         const short sgp_sm,
-        const short sgp_sn
+        const short sgp_sn,
+        const bool aligned_m,
+        const bool aligned_n
     ) {
         constexpr short TM = SM / 16;
         constexpr short TN = SN / 16;
@@ -208,43 +207,63 @@ struct MlxGemmNtCore {
         Dtile.clear();
         ::qs_hooks::GemmGatherNaxTile<float, TM, TN> Ctile;
 
+        const bool aligned_mn = aligned_m && aligned_n;
         const bool has_output = (sgp_sm > 0 && sgp_sn > 0);
 
         #pragma clang loop unroll(disable)
         for (int kk0 = 0; kk0 < gemm_k_iterations_aligned; kk0++) {
             metal::threadgroup_barrier(metal::mem_flags::mem_none);
-            if constexpr (!kAlignedM || !kAlignedN) {
-                if (!has_output) continue;
-            }
+            if (!has_output) continue;
             if constexpr (kBlocked) {
                 Ctile.clear();
             }
 
-            #pragma clang loop unroll(disable)
-            for (int kk1 = 0; kk1 < BK; kk1 += SK) {
-                ::qs_hooks::GemmGatherNaxTile<T, TM, TK> Atile;
-                ::qs_hooks::GemmGatherNaxTile<T, TN, TK> Btile;
+            if (aligned_mn) {
+                #pragma clang loop unroll(disable)
+                for (int kk1 = 0; kk1 < BK; kk1 += SK) {
+                    ::qs_hooks::GemmGatherNaxTile<T, TM, TK> Atile;
+                    ::qs_hooks::GemmGatherNaxTile<T, TN, TK> Btile;
 
-                if constexpr (kAlignedM) {
                     Atile.load_dev(A + kk1, lda);
-                } else {
-                    Atile.load_dev_safe(A + kk1, lda, short2(SK, sgp_sm));
-                }
-
-                if constexpr (kAlignedN) {
                     Btile.load_dev(B + kk1, ldb);
-                } else {
-                    Btile.load_dev_safe(B + kk1, ldb, short2(SK, sgp_sn));
-                }
 
-                if constexpr (kBlocked) {
-                    ::qs_hooks::GemmGatherNaxOps::tile_matmad(
-                        Ctile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{}
-                    );
-                } else {
-                    ::qs_hooks::GemmGatherNaxOps::tile_matmad(
-                        Dtile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{}
-                    );
+                    if constexpr (kBlocked) {
+                        ::qs_hooks::GemmGatherNaxOps::tile_matmad(
+                            Ctile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{}
+                        );
+                    } else {
+                        ::qs_hooks::GemmGatherNaxOps::tile_matmad(
+                            Dtile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{}
+                        );
+                    }
+                }
+            } else {
+                #pragma clang loop unroll(disable)
+                for (int kk1 = 0; kk1 < BK; kk1 += SK) {
+                    ::qs_hooks::GemmGatherNaxTile<T, TM, TK> Atile;
+                    ::qs_hooks::GemmGatherNaxTile<T, TN, TK> Btile;
+
+                    if (aligned_m) {
+                        Atile.load_dev(A + kk1, lda);
+                    } else {
+                        Atile.load_dev_safe(A + kk1, lda, short2(SK, sgp_sm));
+                    }
+
+                    if (aligned_n) {
+                        Btile.load_dev(B + kk1, ldb);
+                    } else {
+                        Btile.load_dev_safe(B + kk1, ldb, short2(SK, sgp_sn));
+                    }
+
+                    if constexpr (kBlocked) {
+                        ::qs_hooks::GemmGatherNaxOps::tile_matmad(
+                            Ctile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{}
+                        );
+                    } else {
+                        ::qs_hooks::GemmGatherNaxOps::tile_matmad(
+                            Dtile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{}
+                        );
+                    }
                 }
             }
             if constexpr (kBlocked) {
@@ -255,13 +274,10 @@ struct MlxGemmNtCore {
             B += BK;
         }
 
-        if constexpr (!kAlignedK) {
+        const short rem_bk = short(K - gemm_k_iterations_aligned * BK);
+        if (rem_bk > 0) {
             metal::simdgroup_barrier(metal::mem_flags::mem_none);
-            if constexpr (!kAlignedM || !kAlignedN) {
-                if (!has_output) return Dtile;
-            }
-
-            const short rem_bk = short(K - gemm_k_iterations_aligned * BK);
+            if (!has_output) return Dtile;
 
             #pragma clang loop unroll(disable)
             for (int kk1 = 0; kk1 < int(rem_bk); kk1 += SK) {
@@ -279,41 +295,6 @@ struct MlxGemmNtCore {
         }
 
         return Dtile;
-    }
-
-    template <
-        typename T,
-        typename TA,
-        typename TB,
-        short SM,
-        short SN,
-        short SK,
-        short BK,
-        bool kAlignedM,
-        bool kAlignedN,
-        bool kAlignedK,
-        bool kBlocked>
-    static QS_DEVICE QS_FORCEINLINE void run_aligned(
-        const device TA* A,
-        const device TB* B,
-        device float* D,
-        int lda,
-        int ldb,
-        int ldd,
-        int K,
-        int gemm_k_iterations_aligned,
-        short sgp_sm,
-        short sgp_sn,
-        uint out_round_mode
-    ) {
-        auto Dtile = gemm_loop<T, TA, TB, SM, SN, SK, BK, kAlignedM, kAlignedN, kAlignedK, kBlocked>(
-            A, B, lda, ldb, K, gemm_k_iterations_aligned, sgp_sm, sgp_sn
-        );
-        if ((kAlignedM || sgp_sm > 0) && (kAlignedN || sgp_sn > 0)) {
-            ::qs_hooks::MlxGemmNtF32Store::round_and_store(
-                Dtile, D, ldd, kAlignedM, kAlignedN, sgp_sm, sgp_sn, out_round_mode
-            );
-        }
     }
 #endif
 
@@ -350,7 +331,6 @@ struct MlxGemmNtCore {
         const int tiles_n = (N + BN - 1) / BN;
         const int tiles_m = (M + BM - 1) / BM;
         const int gemm_k_iterations_aligned = K / BK;
-        const bool align_K = (K % BK) == 0;
 
         const uint tid_x_raw = uint(QS_BLOCK_IDX_X());
         const uint tid_y_raw = uint(QS_BLOCK_IDX_Y());
@@ -379,38 +359,17 @@ struct MlxGemmNtCore {
         const bool aligned_m = (sgp_sm == SM);
         const bool aligned_n = (sgp_sn == SN);
 
-        A += size_t(tm) * size_t(lda);
-        B += size_t(tn) * size_t(ldb);
-        D += size_t(tm) * size_t(ldd) + size_t(tn);
+        A += int(tm) * lda;
+        B += int(tn) * ldb;
+        D += int(tm) * ldd + int(tn);
 
-        if (align_K) {
-            if (aligned_m) {
-                if (aligned_n) {
-                    run_aligned<T, TA, TB, SM, SN, SK, BK, true, true, true, kBlocked>(A, B, D, lda, ldb, ldd, K, gemm_k_iterations_aligned, sgp_sm, sgp_sn, out_round_mode);
-                } else {
-                    run_aligned<T, TA, TB, SM, SN, SK, BK, true, false, true, kBlocked>(A, B, D, lda, ldb, ldd, K, gemm_k_iterations_aligned, sgp_sm, sgp_sn, out_round_mode);
-                }
-            } else {
-                if (aligned_n) {
-                    run_aligned<T, TA, TB, SM, SN, SK, BK, false, true, true, kBlocked>(A, B, D, lda, ldb, ldd, K, gemm_k_iterations_aligned, sgp_sm, sgp_sn, out_round_mode);
-                } else {
-                    run_aligned<T, TA, TB, SM, SN, SK, BK, false, false, true, kBlocked>(A, B, D, lda, ldb, ldd, K, gemm_k_iterations_aligned, sgp_sm, sgp_sn, out_round_mode);
-                }
-            }
-        } else {
-            if (aligned_m) {
-                if (aligned_n) {
-                    run_aligned<T, TA, TB, SM, SN, SK, BK, true, true, false, kBlocked>(A, B, D, lda, ldb, ldd, K, gemm_k_iterations_aligned, sgp_sm, sgp_sn, out_round_mode);
-                } else {
-                    run_aligned<T, TA, TB, SM, SN, SK, BK, true, false, false, kBlocked>(A, B, D, lda, ldb, ldd, K, gemm_k_iterations_aligned, sgp_sm, sgp_sn, out_round_mode);
-                }
-            } else {
-                if (aligned_n) {
-                    run_aligned<T, TA, TB, SM, SN, SK, BK, false, true, false, kBlocked>(A, B, D, lda, ldb, ldd, K, gemm_k_iterations_aligned, sgp_sm, sgp_sn, out_round_mode);
-                } else {
-                    run_aligned<T, TA, TB, SM, SN, SK, BK, false, false, false, kBlocked>(A, B, D, lda, ldb, ldd, K, gemm_k_iterations_aligned, sgp_sm, sgp_sn, out_round_mode);
-                }
-            }
+        auto Dtile = gemm_loop<T, TA, TB, SM, SN, SK, BK, kBlocked>(
+            A, B, lda, ldb, K, gemm_k_iterations_aligned, sgp_sm, sgp_sn, aligned_m, aligned_n
+        );
+        if (sgp_sm > 0 && sgp_sn > 0) {
+            ::qs_hooks::MlxGemmNtF32Store::round_and_store(
+                Dtile, D, ldd, aligned_m, aligned_n, sgp_sm, sgp_sn, out_round_mode
+            );
         }
 #else
         (void)b; (void)p;
