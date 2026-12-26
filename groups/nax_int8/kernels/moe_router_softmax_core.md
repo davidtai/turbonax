@@ -73,8 +73,8 @@ Neither graph declares scalar operands (`.operands = &.{}`), and the dispatchers
 
 - Math mode: `mlx_safe` (`resolveGraphMathMode` in `tools/turbonax_fusion_gen.zig`). The core header states `allocas = 0`, no outlined helpers, and 0-ULP equivalence with `mlxserve_moe_router_softmax` (`L29`) and `mlxserve_moe_router_softmax_gate` (`L12`).
 - Softmax uses `metal::fast::exp` over `v - smax`, matching stock MLX `softmax_single_row` (`VT = 64`, `SIMDS = 2`). The sum is one `1.0f / simd_sum` division.
-- Top-K runs 8 rounds of register max then mask. The tie-break is the highest expert index, as in stock MLX (`simd_max` of candidates, clamped to `NE - 1`).
-- Each weight is rounded to BF16 first (`static_cast<bfloat>(exp(logit - smax) * snorm)`), summed in ascending lane order with BF16 rounding, then divided by the BF16-rounded total.
+- Top-K ranks on BF16-rounded probabilities (`static_cast<bfloat>(exp(logit - smax) * snorm)`) using packed keys `((bf16_bits + 1) << 8) | idx` across 8 rounds of single-instruction `simd_max(uint)` then mask, matching stock MLX (`argpartition` on BF16 softmax probabilities with highest-index tie-break). Non-finite `snorm` rows clamp to `NE - 1`.
+- For finite rows, each selected expert's BF16 probability is unpacked directly from its winning key (no second `exp` or SMEM reload), summed in ascending lane order with BF16 rounding, then divided by the BF16-rounded total.
 - The gate dot sums `gx * gw` on threads 32 to 255 with stride 224, uses `simd_sum`, and folds `gp[1]` to `gp[7]` in ascending order before casting to BF16.
 
 ## Tests

@@ -9221,7 +9221,7 @@ if (tid < 32u) {
   float mine[EPL];
   for (uint i = 0; i < EPL; ++i) {
     const uint e = lane + 32u * i;
-    mine[i] = (e < uint(E)) ? rk[e] : -INFINITY;
+    mine[i] = (e < uint(E)) ? float(bfloat(fast::exp(rk[e] - smax) * snorm)) : -INFINITY;
   }
   for (int r = 0; r < NK; ++r) {
     float best = -INFINITY;
