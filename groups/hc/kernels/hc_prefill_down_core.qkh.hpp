@@ -257,6 +257,14 @@ struct HcPrefillDownCore {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE float absmax_step(float t, float x) {
+        return metal::max(t, metal::abs(x));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE char quant_i8(float x, float inv) {
+        return char(metal::clamp(metal::rint(x * inv), -127.0f, 127.0f));
+    }
+
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
@@ -405,27 +413,23 @@ struct HcPrefillDownCore {
                     }                                                                               \
                     qs_hooks::tnx_hc_fwht256_scaled(rv0_, rv1_, rv2_, rv3_, rv4_, rv5_, rv6_, rv7_, lane); \
                     float t_ = 0.0f;                                                                \
-                    t_ = metal::max(t_, metal::abs(rv0_));                                          \
-                    t_ = metal::max(t_, metal::abs(rv1_));                                          \
-                    t_ = metal::max(t_, metal::abs(rv2_));                                          \
-                    t_ = metal::max(t_, metal::abs(rv3_));                                          \
-                    t_ = metal::max(t_, metal::abs(rv4_));                                          \
-                    t_ = metal::max(t_, metal::abs(rv5_));                                          \
-                    t_ = metal::max(t_, metal::abs(rv6_));                                          \
-                    t_ = metal::max(t_, metal::abs(rv7_));                                          \
+                    t_ = absmax_step(t_, rv0_);                                                     \
+                    t_ = absmax_step(t_, rv1_);                                                     \
+                    t_ = absmax_step(t_, rv2_);                                                     \
+                    t_ = absmax_step(t_, rv3_);                                                     \
+                    t_ = absmax_step(t_, rv4_);                                                     \
+                    t_ = absmax_step(t_, rv5_);                                                     \
+                    t_ = absmax_step(t_, rv6_);                                                     \
+                    t_ = absmax_step(t_, rv7_);                                                     \
                     const float a_ = metal::simd_max(t_);                                           \
                     const float sv_ = metal::max(a_ * INV_127, FLOOR_S);                            \
                     const float inv_ = metal::fast::divide(1.0f, sv_);                              \
                     const char4 q0_ = char4(                                                        \
-                        char(metal::clamp(metal::rint(rv0_ * inv_), -127.0f, 127.0f)),              \
-                        char(metal::clamp(metal::rint(rv1_ * inv_), -127.0f, 127.0f)),              \
-                        char(metal::clamp(metal::rint(rv2_ * inv_), -127.0f, 127.0f)),              \
-                        char(metal::clamp(metal::rint(rv3_ * inv_), -127.0f, 127.0f)));             \
+                        quant_i8(rv0_, inv_), quant_i8(rv1_, inv_),                                 \
+                        quant_i8(rv2_, inv_), quant_i8(rv3_, inv_));                                \
                     const char4 q1_ = char4(                                                        \
-                        char(metal::clamp(metal::rint(rv4_ * inv_), -127.0f, 127.0f)),              \
-                        char(metal::clamp(metal::rint(rv5_ * inv_), -127.0f, 127.0f)),              \
-                        char(metal::clamp(metal::rint(rv6_ * inv_), -127.0f, 127.0f)),              \
-                        char(metal::clamp(metal::rint(rv7_ * inv_), -127.0f, 127.0f)));             \
+                        quant_i8(rv4_, inv_), quant_i8(rv5_, inv_),                                 \
+                        quant_i8(rv6_, inv_), quant_i8(rv7_, inv_));                                \
                     *reinterpret_cast<threadgroup uint2*>(xq_t + uint(row_) * uint(XQ_STRIDE) + lane * 8u) = \
                         uint2(as_type<uint>(q0_), as_type<uint>(q1_));                              \
                     if (lane == 0u) xs_t[row_] = sv_;                                               \

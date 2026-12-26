@@ -177,6 +177,14 @@ struct HcSiluQuantRfPartCore {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE float absmax_step(float t, float x) {
+        return metal::max(t, metal::abs(x));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE char quant_i8(float x, float inv) {
+        return char(metal::clamp(metal::rint(x * inv), -127.0f, 127.0f));
+    }
+
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
         QS_CONST_REF(Bindings) b,
@@ -223,28 +231,24 @@ struct HcSiluQuantRfPartCore {
         qs_hooks::tnx_hc_fwht256_scaled(rv0, rv1, rv2, rv3, rv4, rv5, rv6, rv7, lane);
 
         float t = 0.0f;
-        t = metal::max(t, metal::abs(rv0));
-        t = metal::max(t, metal::abs(rv1));
-        t = metal::max(t, metal::abs(rv2));
-        t = metal::max(t, metal::abs(rv3));
-        t = metal::max(t, metal::abs(rv4));
-        t = metal::max(t, metal::abs(rv5));
-        t = metal::max(t, metal::abs(rv6));
-        t = metal::max(t, metal::abs(rv7));
+        t = absmax_step(t, rv0);
+        t = absmax_step(t, rv1);
+        t = absmax_step(t, rv2);
+        t = absmax_step(t, rv3);
+        t = absmax_step(t, rv4);
+        t = absmax_step(t, rv5);
+        t = absmax_step(t, rv6);
+        t = absmax_step(t, rv7);
         const float a = metal::simd_max(t);
         const float sv = metal::max(metal::precise::divide(a, 127.0f), FLOOR_S);
         const float inv = metal::precise::divide(1.0f, sv);
 
         const char4 q0 = char4(
-            char(metal::clamp(metal::rint(rv0 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(rv1 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(rv2 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(rv3 * inv), -127.0f, 127.0f)));
+            quant_i8(rv0, inv), quant_i8(rv1, inv),
+            quant_i8(rv2, inv), quant_i8(rv3, inv));
         const char4 q1 = char4(
-            char(metal::clamp(metal::rint(rv4 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(rv5 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(rv6 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(rv7 * inv), -127.0f, 127.0f)));
+            quant_i8(rv4, inv), quant_i8(rv5, inv),
+            quant_i8(rv6, inv), quant_i8(rv7, inv));
 
         Store::storeAct(b, base, m_idx, lane, q0, q1, sv);
 
