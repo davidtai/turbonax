@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Single-owner Apple Metal 4.0 Radix-2 FWHT Butterfly & Symmetric Int8 Quant Helpers.
 //
-// Sole owner of radix-2 FWHT butterfly stages across `turbonax_quant` (and future groups):
-//   - `qs_fwht::butterfly_unscaled<RR, kFixedH>`: 3 local stages + 5 simdgroup shuffle stages,
-//     parameterized by elements-per-lane `RR in {1, 2, 4, 8}` and compile-time `kFixedH`
-//     (0 = runtime `h_val`; `64` or `256` folds every stage guard at compile time).
-//   - `qs_fwht::apply_sign_mask8` / `apply_sign_mask2`: branchless IEEE-754 sign-bit XOR.
-//   - `qs_fwht::pack_q8_u2`: symmetric `[-127, 127]` `rint` + `clamp` packing into `uint2`.
-//   - `qs_fwht::rot_quant_b256_u2`: single-owner fused sign + FWHT-256 + symmetric int8 pack.
+// Ownership split with Quicksilver's `qs_kernel.h` (`namespace qs_fwht`):
+//   - `qs_kernel.h` (pinned Quicksilver runtime) owns `splitmix64_*`, `fwht256_in_reg`
+//     (scaled `H = 256` `float[8]` array), and `block256_quant_scale` (array-based),
+//     used by `groups/nax_int8` epilogues/LUTs.
+//   - This header extends `namespace qs_fwht` with ZERO symbol overlap for TurboNAX's
+//     unscaled, multi-H (`H in {64, 128, 256}`), SSA-register-ref (`0` stack allocas)
+//     radix-2 butterfly and shared scaling/quantization primitives across `groups/quant`
+//     and `groups/nax_int8`:
+//       - `qs_fwht::butterfly_unscaled<RR, kFixedH>`: 3 local + 5 shuffle stages.
+//       - `qs_fwht::apply_sign_mask8` / `apply_sign_mask2`: branchless sign-bit XOR.
+//       - `qs_fwht::scale_vec8` / `scale_vec2`: 1/sqrt(H) scaling loop (single owner).
+//       - `qs_fwht::max_abs8<kInitZero>`: lane max-abs reduction (single owner).
+//       - `qs_fwht::compute_quant_scale`: symmetric `sv = max(a/127, floor)` + `inv`.
+//       - `qs_fwht::pack_q8_elem` / `pack_q8_u2`: symmetric `[-127, 127]` `rint` + `clamp`.
 //
 // Zero threadgroup memory, zero barriers, zero stack allocas.
 
@@ -139,11 +146,48 @@ QS_DEVICE QS_FORCEINLINE void butterfly_unscaled_r2(
     butterfly_unscaled<2, kFixedH>(v0, v1, d, d, d, d, d, d, lane);
 }
 
+QS_DEVICE QS_FORCEINLINE void scale_vec2(
+    thread float& v0,
+    thread float& v1,
+    float s
+) {
+    v0 *= s;
+    v1 *= s;
+}
+
+QS_DEVICE QS_FORCEINLINE void scale_vec8(
+    thread float& v0,
+    thread float& v1,
+    thread float& v2,
+    thread float& v3,
+    thread float& v4,
+    thread float& v5,
+    thread float& v6,
+    thread float& v7,
+    float s
+) {
+    v0 *= s;
+    v1 *= s;
+    v2 *= s;
+    v3 *= s;
+    v4 *= s;
+    v5 *= s;
+    v6 *= s;
+    v7 *= s;
+}
+
+template <bool kInitZero = false>
 QS_DEVICE QS_FORCEINLINE float max_abs8(
     float v0, float v1, float v2, float v3,
     float v4, float v5, float v6, float v7
 ) {
-    float t = metal::max(metal::abs(v0), metal::abs(v1));
+    float t;
+    if constexpr (kInitZero) {
+        t = metal::max(0.0f, metal::abs(v0));
+        t = metal::max(t, metal::abs(v1));
+    } else {
+        t = metal::max(metal::abs(v0), metal::abs(v1));
+    }
     t = metal::max(t, metal::abs(v2));
     t = metal::max(t, metal::abs(v3));
     t = metal::max(t, metal::abs(v4));
@@ -153,6 +197,24 @@ QS_DEVICE QS_FORCEINLINE float max_abs8(
     return t;
 }
 
+struct ScaleInv {
+    float sv;
+    float inv;
+};
+
+/// Single-owner symmetric int8 scale + inverse (`sv = max(a / 127, floor_s)`, `inv = num / sv`).
+QS_DEVICE QS_FORCEINLINE ScaleInv compute_quant_scale(float a, float floor_s, float num) {
+    ScaleInv out;
+    out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);
+    out.inv = metal::precise::divide(num, out.sv);
+    return out;
+}
+
+/// Single-owner scalar symmetric `[-127, 127]` `rint` + `clamp` to `int8_t`.
+QS_DEVICE QS_FORCEINLINE char pack_q8_elem(float v, float inv) {
+    return char(metal::clamp(metal::rint(v * inv), -127.0f, 127.0f));
+}
+
 /// Pack 8 floats quantized by `inv` into `uint2` (`char4, char4`, symmetric `[-127, 127]`).
 QS_DEVICE QS_FORCEINLINE uint2 pack_q8_u2(
     float inv,
@@ -160,35 +222,18 @@ QS_DEVICE QS_FORCEINLINE uint2 pack_q8_u2(
     float v4, float v5, float v6, float v7
 ) {
     const char4 q0(
-        char(metal::clamp(metal::rint(v0 * inv), -127.0f, 127.0f)),
-        char(metal::clamp(metal::rint(v1 * inv), -127.0f, 127.0f)),
-        char(metal::clamp(metal::rint(v2 * inv), -127.0f, 127.0f)),
-        char(metal::clamp(metal::rint(v3 * inv), -127.0f, 127.0f))
+        pack_q8_elem(v0, inv),
+        pack_q8_elem(v1, inv),
+        pack_q8_elem(v2, inv),
+        pack_q8_elem(v3, inv)
     );
     const char4 q1(
-        char(metal::clamp(metal::rint(v4 * inv), -127.0f, 127.0f)),
-        char(metal::clamp(metal::rint(v5 * inv), -127.0f, 127.0f)),
-        char(metal::clamp(metal::rint(v6 * inv), -127.0f, 127.0f)),
-        char(metal::clamp(metal::rint(v7 * inv), -127.0f, 127.0f))
+        pack_q8_elem(v4, inv),
+        pack_q8_elem(v5, inv),
+        pack_q8_elem(v6, inv),
+        pack_q8_elem(v7, inv)
     );
     return uint2(as_type<uint>(q0), as_type<uint>(q1));
-}
-
-/// Single-owner B256F sign-flip + unscaled FWHT-256 + folded-0.0625f scale + symmetric int8 pack.
-QS_DEVICE QS_FORCEINLINE uint2 rot_quant_b256_u2(
-    uint mask8,
-    qs_u32 lane,
-    float v0, float v1, float v2, float v3,
-    float v4, float v5, float v6, float v7,
-    thread float& sv_out,
-    float floor_s = 1e-20f
-) {
-    apply_sign_mask8(mask8, v0, v1, v2, v3, v4, v5, v6, v7);
-    butterfly_unscaled<8, 256>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-    const float a = metal::simd_max(max_abs8(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;
-    const float sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);
-    sv_out = sv;
-    return pack_q8_u2(metal::precise::divide(0.0625f, sv), v0, v1, v2, v3, v4, v5, v6, v7);
 }
 
 } // namespace qs_fwht

@@ -47,6 +47,7 @@ pub const QuantF3Meta = f3_dispatch.QuantF3Meta;
 pub const encodeHint8RotH = f3_dispatch.encodeHint8RotH;
 pub const encodeHint8RotHFc = f3_dispatch.encodeHint8RotHFc;
 pub const prewarmHint8RotH64Fc = f3_dispatch.prewarmHint8RotH64Fc;
+pub const prewarmHint8RotHFc = f3_dispatch.prewarmHint8RotHFc;
 pub const Hint8RotHSpec = f3_dispatch.Hint8RotHSpec;
 pub const encodeConvertBank = hint8_convert.encodeConvertBank;
 pub const ConvertBankSpec = hint8_convert.ConvertBankSpec;

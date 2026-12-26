@@ -48,9 +48,10 @@ QS_DEVICE QS_FORCEINLINE void static_for(Fn fn) {
 }
 
 /// Single-owner sign + FWHT-256 + optional `x_rot` store + symmetric scale + int8 store.
-/// Returns the block scale `sv` so single-block cores (`lane == 0`) and multi-row pipelined
-/// cores (`lane == r`) share the exact same arithmetic without copying it.
-template <typename RotT, typename StoreT, typename Bindings>
+/// `kFoldScale`: when `true` (default), folds `1/sqrt(H)` into `a` and `inv` (served `R1`/`Fast`/`SmallM`
+/// AIR match); when `false` (`QuantB256GenericCore` with runtime `floor_s`), multiplies by `1/sqrt(H)`
+/// before `max_abs8` so extreme runtime `floor_s` values stay exact and served generic AIR stays identical.
+template <typename RotT, typename StoreT, bool kFoldScale = true, typename Bindings>
 QS_DEVICE QS_FORCEINLINE float transform_and_quant_b256(
     QS_CONST_REF(Bindings) b,
     size_t row_off,
@@ -65,29 +66,25 @@ QS_DEVICE QS_FORCEINLINE float transform_and_quant_b256(
         RotT::apply_sign_mask8(mask8, v0, v1, v2, v3, v4, v5, v6, v7);
         RotT::fwht256_unscaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
     }
+    constexpr bool kScaleEarly = (StoreT::kEmitRot || !kFoldScale) && (RotT::kHasRot != 0u);
+    if constexpr (kScaleEarly) {
+        ::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, RotT::kInvSqrtH);
+    }
     if constexpr (StoreT::kEmitRot) {
-        if constexpr (RotT::kHasRot != 0u) {
-            v0 *= RotT::kInvSqrtH; v1 *= RotT::kInvSqrtH;
-            v2 *= RotT::kInvSqrtH; v3 *= RotT::kInvSqrtH;
-            v4 *= RotT::kInvSqrtH; v5 *= RotT::kInvSqrtH;
-            v6 *= RotT::kInvSqrtH; v7 *= RotT::kInvSqrtH;
-        }
         StoreT::store_rot8(b, row_off, (size_t)col_off, v0, v1, v2, v3, v4, v5, v6, v7);
     }
-    constexpr float kPostScale = (StoreT::kEmitRot || RotT::kHasRot == 0u) ? 1.0f : RotT::kInvSqrtH;
-    const float a = (kPostScale == 1.0f)
-        ? metal::simd_max(::qs_fwht::max_abs8(v0, v1, v2, v3, v4, v5, v6, v7))
-        : (metal::simd_max(::qs_fwht::max_abs8(v0, v1, v2, v3, v4, v5, v6, v7)) * kPostScale);
+    constexpr float kPostScale = (kScaleEarly || RotT::kHasRot == 0u) ? 1.0f : RotT::kInvSqrtH;
+    const float lane_max = ::qs_fwht::max_abs8<RotT::kHasRot == 0u>(v0, v1, v2, v3, v4, v5, v6, v7);
+    const float a = (kPostScale == 1.0f) ? metal::simd_max(lane_max) : (metal::simd_max(lane_max) * kPostScale);
     // QuantB256 symmetric scale
-    const float sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);
-    const float inv = metal::precise::divide(kPostScale, sv);
-    StoreT::store_q8(b, row_off, (size_t)col_off, inv, v0, v1, v2, v3, v4, v5, v6, v7);
-    return sv;
+    const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, floor_s, kPostScale);
+    StoreT::store_q8(b, row_off, (size_t)col_off, sc.inv, v0, v1, v2, v3, v4, v5, v6, v7);
+    return sc.sv;
 }
 
 /// Single-owner block-256 quantize body called by `QuantB256R1Core`, `QuantSmallMB256Core`,
 /// and `QuantB256GenericCore`.
-template <typename InT, typename RotT, typename StoreT, typename Bindings>
+template <typename InT, typename RotT, typename StoreT, bool kFoldScale = true, typename Bindings>
 QS_DEVICE QS_FORCEINLINE void quant_b256_block(
     QS_CONST_REF(Bindings) b,
     size_t row_off,
@@ -102,7 +99,7 @@ QS_DEVICE QS_FORCEINLINE void quant_b256_block(
     float v0, v1, v2, v3, v4, v5, v6, v7;
     InT::load8(b, row_off, (size_t)col_off, v0, v1, v2, v3, v4, v5, v6, v7);
     const uint mask8 = (RotT::kHasRot != 0u) ? RotT::sign_mask8_for(col_off) : 0u;
-    const float sv = transform_and_quant_b256<RotT, StoreT>(
+    const float sv = transform_and_quant_b256<RotT, StoreT, kFoldScale>(
         b, row_off, col_off, mask8, floor_s, lane,
         v0, v1, v2, v3, v4, v5, v6, v7
     );
@@ -134,15 +131,12 @@ struct RfRegSlot<8u> {
             RotT::apply_sign_mask8(mask8, v0, v1, v2, v3, v4, v5, v6, v7);
             RotT::fwht256_unscaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
             if constexpr (kScaleNow) {
-                v0 *= RotT::kInvSqrtH; v1 *= RotT::kInvSqrtH;
-                v2 *= RotT::kInvSqrtH; v3 *= RotT::kInvSqrtH;
-                v4 *= RotT::kInvSqrtH; v5 *= RotT::kInvSqrtH;
-                v6 *= RotT::kInvSqrtH; v7 *= RotT::kInvSqrtH;
+                ::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, RotT::kInvSqrtH);
             }
         }
         lo = float4(v0, v1, v2, v3);
         hi = float4(v4, v5, v6, v7);
-        return ::qs_fwht::max_abs8(v0, v1, v2, v3, v4, v5, v6, v7);
+        return ::qs_fwht::max_abs8<true>(v0, v1, v2, v3, v4, v5, v6, v7);
     }
 
     template <typename StoreT, typename Bindings>
@@ -177,12 +171,11 @@ struct RfRegSlot<2u> {
             RotT::apply_sign_mask2(mask2, v0, v1);
             RotT::fwht64_unscaled(v0, v1, lane);
             if constexpr (kScaleNow) {
-                v0 *= RotT::kInvSqrtH;
-                v1 *= RotT::kInvSqrtH;
+                ::qs_fwht::scale_vec2(v0, v1, RotT::kInvSqrtH);
             }
         }
         v = float2(v0, v1);
-        return metal::max(metal::abs(v0), metal::abs(v1));
+        return metal::max(metal::max(0.0f, metal::abs(v0)), metal::abs(v1));
     }
 
     template <typename StoreT, typename Bindings>
@@ -402,12 +395,11 @@ struct QuantMoeRot256Fast2Core {
             RotT::fwht256_unscaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
             cur4 = nxt4;
 
-            const float a = metal::simd_max(::qs_fwht::max_abs8(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;
-            const float sv = metal::max(metal::precise::divide(a, 127.0f), FLOOR_S);
-            const float inv = metal::precise::divide(0.0625f, sv);
-            StoreT::store_q8(b, row_off, (size_t)col_off, inv, v0, v1, v2, v3, v4, v5, v6, v7);
+            const float a = metal::simd_max(::qs_fwht::max_abs8<false>(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;
+            const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 0.0625f);
+            StoreT::store_q8(b, row_off, (size_t)col_off, sc.inv, v0, v1, v2, v3, v4, v5, v6, v7);
             if (lane == 0u) {
-                StoreT::store_scale(b, seg, row, m_rows, N_BLOCKS, sv);
+                StoreT::store_scale(b, seg, row, m_rows, N_BLOCKS, sc.sv);
             }
             row_off = next_row_off;
         }
@@ -445,7 +437,7 @@ struct QuantB256GenericCore {
         const qs_u32 m = QS_BLOCK_IDX_Y() * 4u + sgi;
         if (seg >= n_blocks || m >= m_rows) return;
 
-        quant_b256_detail::quant_b256_block<InT, RotT, StoreT>(
+        quant_b256_detail::quant_b256_block<InT, RotT, StoreT, false>(
             b, (size_t)m * (size_t)k_dim, seg * 256u + lane * 8u,
             seg, m, m_rows, n_blocks, p.qs__op_floor_s, lane
         );
@@ -482,6 +474,7 @@ struct QuantRowRfCore {
         constexpr qs_u32 kMaxNsg = StoreT::kMaxNsg;
         constexpr bool kDynNsg = StoreT::kDynamicNsg;
         constexpr qs_u32 RR = RotT::kRr;
+        static_assert(!(StoreT::kEmitRot && RR != 8u), "QuantRowRfCore rotation emission requires RR == 8");
         constexpr qs_u32 SG = RR * 32u;
         constexpr qs_u32 kMaxSpg = (kMaxNsg == 16u) ? 4u : (64u / RR);
         constexpr float FLOOR_S = 1e-20f;
@@ -521,8 +514,9 @@ struct QuantRowRfCore {
             if (!kDynNsg || i < nsg) a_row = metal::max(a_row, red[i]);
         });
         // QuantRowRfCore symmetric scale
-        const float s_row = metal::max(metal::precise::divide(a_row, 127.0f), FLOOR_S);
-        const float inv_row = metal::precise::divide(kPostScale, s_row);
+        const ::qs_fwht::ScaleInv sc_row = ::qs_fwht::compute_quant_scale(a_row, FLOOR_S, kPostScale);
+        const float s_row = sc_row.sv;
+        const float inv_row = sc_row.inv;
 
         quant_b256_detail::static_for<0u, kMaxSpg>([&](qs_u32 j) __attribute__((always_inline)) {
             const qs_u32 seg = sgi + j * nsg;

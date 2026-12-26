@@ -21,7 +21,7 @@ pub const NARROW_SOURCE = @embedFile("hint8_nax_narrow.metal");
 pub const suite = @import("hint8_gemv_test.zig");
 
 pub const max_m: c_int = 16;
-pub const narrow_max_m: c_int = 64;
+pub const narrow_max_m: c_int = quant_refusal.narrow_max_m;
 pub const narrow_nsg: c_int = 4;
 const max_k = lib.max_k;
 

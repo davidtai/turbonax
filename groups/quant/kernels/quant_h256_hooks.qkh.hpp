@@ -6,8 +6,8 @@
 // `groups/quant/kernels/fwht_butterfly.qkh.hpp`.
 //
 // Swappable KGDAG slots shared across all quant/rot cores with zero butterfly duplication:
-//   - `.in`          (`QuantBf16Vec8Loader`, `QuantF32Vec8Loader`,
-//                     `QuantBf16Vec2Loader`, `QuantF32Vec2Loader`)
+//   - `.in`          (`QuantBf16Vec8Loader`, `QuantF16Vec8Loader`, `QuantF32Vec8Loader`,
+//                     `QuantBf16Vec2Loader`, `QuantF16Vec2Loader`, `QuantF32Vec2Loader`)
 //   - `.in.epilogue` (`QuantFwht256K{512,1024,2048}Hook`, `QuantFwht256RuntimeKHook`,
 //                     `QuantFwht64RuntimeKHook`, `QuantIdentityRuntimeKHook`,
 //                     `QuantIdentityR2RuntimeKHook`)
@@ -93,15 +93,7 @@ struct QuantFwht256FixedKHook {
     ) {
         fwht256_unscaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
         // Exact 1 / sqrt(256) = 0.0625f (`0x3D800000u`)
-        const float inv_s256 = as_type<float>(0x3D800000u);
-        v0 *= inv_s256;
-        v1 *= inv_s256;
-        v2 *= inv_s256;
-        v3 *= inv_s256;
-        v4 *= inv_s256;
-        v5 *= inv_s256;
-        v6 *= inv_s256;
-        v7 *= inv_s256;
+        ::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3D800000u));
     }
 #endif
 };
@@ -245,9 +237,7 @@ struct QuantFwht64RuntimeKHook {
     ) {
         fwht64_unscaled(v0, v1, lane);
         // Exact 1 / sqrt(64) = 0.125f (`0x3E000000u`)
-        const float inv_s64 = as_type<float>(0x3E000000u);
-        v0 *= inv_s64;
-        v1 *= inv_s64;
+        ::qs_fwht::scale_vec2(v0, v1, as_type<float>(0x3E000000u));
     }
 #endif
 };
@@ -378,6 +368,53 @@ struct QuantBf16Vec8Loader {
 #endif
 };
 
+/// Vectorized FP16 input loader (`uint4` = 8 FP16 elements = 16 B) reading from `qs__op_x`.
+struct QuantF16Vec8Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return qs_f16_to_f32(ctx.qs__op_x[(size_t)ctx.row_idx * (size_t)ctx.row_len + (size_t)ctx.col_idx]);
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    typedef uint4 RawT;
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 load_raw(
+        QS_CONST_REF(Bindings) b,
+        size_t row_off,
+        size_t col_off
+    ) {
+        const device half* x = reinterpret_cast<const device half*>(b.qs__op_x);
+        return *reinterpret_cast<const device uint4*>(x + row_off + col_off);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void unpack_raw(
+        uint4 raw,
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3,
+        thread float& v4, thread float& v5, thread float& v6, thread float& v7
+    ) {
+        const half4 x0 = as_type<half4>(raw.xy);
+        const half4 x1 = as_type<half4>(raw.zw);
+        v0 = float(x0[0]); v1 = float(x0[1]); v2 = float(x0[2]); v3 = float(x0[3]);
+        v4 = float(x1[0]); v5 = float(x1[1]); v6 = float(x1[2]); v7 = float(x1[3]);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void load8(
+        QS_CONST_REF(Bindings) b,
+        size_t row_off,
+        size_t col_off,
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3,
+        thread float& v4, thread float& v5, thread float& v6, thread float& v7
+    ) {
+        unpack_raw(load_raw(b, row_off, col_off), v0, v1, v2, v3, v4, v5, v6, v7);
+    }
+#endif
+};
+
 /// Vectorized FP32 input loader (2 x `float4` = 8 FP32 elements = 32 B) reading from `qs__op_x`.
 struct QuantF32Vec8Loader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
@@ -450,6 +487,33 @@ struct QuantBf16Vec2Loader {
     ) {
         const device bfloat* x = reinterpret_cast<const device bfloat*>(b.qs__op_x);
         const metal::vec<bfloat, 2> xv = *reinterpret_cast<const device metal::vec<bfloat, 2>*>(x + row_off + col_off);
+        v0 = float(xv[0]);
+        v1 = float(xv[1]);
+    }
+#endif
+};
+
+/// Vectorized FP16 2-element input loader (`half2` = 4 B) for `RR = 2` (`H = 64`).
+struct QuantF16Vec2Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return qs_f16_to_f32(ctx.qs__op_x[(size_t)ctx.row_idx * (size_t)ctx.row_len + (size_t)ctx.col_idx]);
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void load2(
+        QS_CONST_REF(Bindings) b,
+        size_t row_off,
+        size_t col_off,
+        thread float& v0,
+        thread float& v1
+    ) {
+        const device half* x = reinterpret_cast<const device half*>(b.qs__op_x);
+        const half2 xv = *reinterpret_cast<const device half2*>(x + row_off + col_off);
         v0 = float(xv[0]);
         v1 = float(xv[1]);
     }
@@ -779,7 +843,10 @@ struct QuantRowRfStoreBase {
         size_t col_off,
         float v0,
         float v1
-    ) { (void)b; (void)row_off; (void)col_off; (void)v0; (void)v1; }
+    ) {
+        static_assert(!kEmitRot, "QuantRowRfStoreBase::store_rot2 cannot emit rotation at RR == 2");
+        (void)b; (void)row_off; (void)col_off; (void)v0; (void)v1;
+    }
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_q8(
@@ -803,8 +870,8 @@ struct QuantRowRfStoreBase {
         float v1
     ) {
         device int8_t* q = reinterpret_cast<device int8_t*>(b.qs__op_q);
-        q[row_off + col_off + 0u] = char(metal::clamp(metal::rint(v0 * inv), -127.0f, 127.0f));
-        q[row_off + col_off + 1u] = char(metal::clamp(metal::rint(v1 * inv), -127.0f, 127.0f));
+        q[row_off + col_off + 0u] = ::qs_fwht::pack_q8_elem(v0, inv);
+        q[row_off + col_off + 1u] = ::qs_fwht::pack_q8_elem(v1, inv);
     }
 
     template <typename Bindings>

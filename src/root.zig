@@ -117,7 +117,7 @@ pub fn hint8Format(k: usize) ?w8a8_block_f64.Format {
 }
 
 /// The deepest K taken: 65536 x 128^2 = 2^30, so no int32 sum can overflow, whatever the int8 values.
-pub const max_k: c_int = 65536;
+pub const max_k: c_int = quant_refusal.max_k;
 
 /// Whether this machine has the matrix units these kernels are written for (the consumer's gate).
 pub fn nax() bool {

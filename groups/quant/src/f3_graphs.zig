@@ -9,16 +9,18 @@
 //!   1. Small-M (`quantizeActSmallM`, bf16 only, H=256):
 //!      - `quant_smallm_b256_generic_bf16` (B256F runtime-K, `qwen4_hint8`)
 //!      - `quant_smallm_rf_bf16`           (RF single-pass, `inkling2_hint8`)
-//!   2. General B=256 (`w8a8_quant` B=256, reusing `QuantB256R1Core` & `QuantB256FastCore`):
-//!      - `quant_b256_r1_gen_{bf16,f32}`, `quant_b256_fast_gen_bf16`
+//!   2. General B=256 (`w8a8_quant` B=256, reusing `QuantB256R1Core` & `QuantB256FastCore`;
+//!      `H=256, bf16, fast_mode=0, no-rot` routes to existing `quant_b256_generic_bf16`):
+//!      - `quant_b256_r1_gen_f32`, `quant_b256_fast_gen_{bf16,f32}`
 //!      - `quant_b256_r1_rot_bf16_{bf16,f32}`, `quant_b256_fast_rot_bf16_{bf16,f32}`
 //!      - `quant_r0_b256_r1_{bf16,f32}`
 //!   3. General B=0 (`w8a8_quant` B=0, single-pass 0-alloca `QuantRowRfCore`):
 //!      - `quant_rf_h256_{bf16,f32}`, `quant_rf_h256_rot_bf16_{bf16,f32}`
 //!      - `quant_rf_h64_f32`
 //!      - `quant_rf_r0_{bf16,f32}_rr{8,2}`
-//!   4. STEP 1 Rotate H=64 (`hint8_gemv` STEP 1, Inkling 2 `bf16 -> {bf16,f16,f32}`):
-//!      - `quant_hint8_rot_h64_{bf16,f16,f32}`
+//!   4. STEP 1 Rotate (`hint8_gemv` STEP 1, Inkling 2 `rotateHint8Arr`):
+//!      - `quant_hint8_rot_h64_{bf16,f16,f32}` (`bf16 -> {bf16, f16, f32}`)
+//!      - `quant_hint8_rot_h64_{f16_f16,f32_f32}`, `quant_hint8_rot_h256_{f16_f16,f32_f32}`
 
 const fusion = @import("quickgroup_fusion");
 const c = fusion.contract;
@@ -137,7 +139,7 @@ fn makeMapSlots(comptime store_out_vt: c.ValueType) tree.MapSlotContracts {
         .in = .{
             .accepted_granularity = .row_segment,
             .accepted_tiles = &TILES_QUANT,
-            .accepted_type_pairs = &.{ .{ .in = VT_BF16, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_F32 } },
+            .accepted_type_pairs = &.{ .{ .in = VT_BF16, .out = VT_F32 }, .{ .in = VT_F16, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_F32 } },
             .accepted_width_ratio = RATIO_1_1,
             .accepted_transforms = c.TransformSet.only_none,
             .available_context = FULL_CONTEXT,
@@ -298,12 +300,14 @@ pub const node_id_rr8_runtime_k = makeRotHookNode("quant_id_rr8_runtime_k_hook",
 pub const node_id_rr2_runtime_k = makeRotHookNode("quant_id_rr2_runtime_k_hook", "QuantIdentityR2RuntimeKHook");
 
 // ── Loader Chains ──
+pub const node_in_f16_fwht256_rt = makeLoaderNode("quant_f16_vec8_fwht256_rt_loader", "QuantF16Vec8Loader", VT_F16, &graphs.node_fwht256_runtime_k);
 pub const node_in_f32_fwht256_rt = makeLoaderNode("quant_f32_vec8_fwht256_rt_loader", "QuantF32Vec8Loader", VT_F32, &graphs.node_fwht256_runtime_k);
 pub const node_in_bf16_id_rr8_rt = makeLoaderNode("quant_bf16_vec8_id_rt_loader", "QuantBf16Vec8Loader", VT_BF16, &node_id_rr8_runtime_k);
 pub const node_in_f32_id_rr8_rt = makeLoaderNode("quant_f32_vec8_id_rt_loader", "QuantF32Vec8Loader", VT_F32, &node_id_rr8_runtime_k);
 pub const node_in_bf16_id_rr2_rt = makeLoaderNode("quant_bf16_vec2_id_rt_loader", "QuantBf16Vec2Loader", VT_BF16, &node_id_rr2_runtime_k);
 pub const node_in_f32_id_rr2_rt = makeLoaderNode("quant_f32_vec2_id_rt_loader", "QuantF32Vec2Loader", VT_F32, &node_id_rr2_runtime_k);
 pub const node_in_bf16_fwht64_rt = makeLoaderNode("quant_bf16_vec2_fwht64_rt_loader", "QuantBf16Vec2Loader", VT_BF16, &node_fwht64_runtime_k);
+pub const node_in_f16_fwht64_rt = makeLoaderNode("quant_f16_vec2_fwht64_rt_loader", "QuantF16Vec2Loader", VT_F16, &node_fwht64_runtime_k);
 pub const node_in_f32_fwht64_rt = makeLoaderNode("quant_f32_vec2_fwht64_rt_loader", "QuantF32Vec2Loader", VT_F32, &node_fwht64_runtime_k);
 
 // ── Store Nodes ──
@@ -320,10 +324,10 @@ pub const F3QuantParams = params.HostParamsType(graph_quant_smallm_b256_generic_
 pub const graph_quant_smallm_b256_generic_bf16 = makeF3Graph("quant_smallm_b256_generic_bf16", "QuantSmallMB256Core", "quant/quant_b256_core.qkh.hpp", 0, &graphs.node_in_bf16_runtime_k, &graphs.node_store_quant_rm, VT_I8);
 pub const graph_quant_smallm_rf_bf16 = makeF3Graph("quant_smallm_rf_bf16", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", SMALLM_RF_SMEM_BYTES, &graphs.node_in_bf16_runtime_k, &node_store_smallm_rf, VT_I8);
 
-// ── 2. General B=256 (9 graphs) ──
-pub const graph_quant_b256_r1_gen_bf16 = makeF3Graph("quant_b256_r1_gen_bf16", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", 0, &graphs.node_in_bf16_runtime_k, &graphs.node_store_quant_bm, VT_I8);
+// ── 2. General B=256 (9 graphs; H=256 bf16 fast_mode=0 routes to existing `quant_b256_generic_bf16`) ──
 pub const graph_quant_b256_r1_gen_f32 = makeF3Graph("quant_b256_r1_gen_f32", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", 0, &node_in_f32_fwht256_rt, &graphs.node_store_quant_bm, VT_I8);
 pub const graph_quant_b256_fast_gen_bf16 = makeF3Graph("quant_b256_fast_gen_bf16", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", 0, &graphs.node_in_bf16_runtime_k, &graphs.node_store_quant_bm, VT_I8);
+pub const graph_quant_b256_fast_gen_f32 = makeF3Graph("quant_b256_fast_gen_f32", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", 0, &node_in_f32_fwht256_rt, &graphs.node_store_quant_bm, VT_I8);
 pub const graph_quant_b256_r1_rot_bf16_bf16 = makeF3Graph("quant_b256_r1_rot_bf16_bf16", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", 0, &graphs.node_in_bf16_runtime_k, &node_store_bm_rot_bf16, VT_I8);
 pub const graph_quant_b256_r1_rot_bf16_f32 = makeF3Graph("quant_b256_r1_rot_bf16_f32", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", 0, &graphs.node_in_bf16_runtime_k, &node_store_bm_rot_f32, VT_I8);
 pub const graph_quant_b256_fast_rot_bf16_bf16 = makeF3Graph("quant_b256_fast_rot_bf16_bf16", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", 0, &graphs.node_in_bf16_runtime_k, &node_store_bm_rot_bf16, VT_I8);
@@ -342,17 +346,21 @@ pub const graph_quant_rf_r0_bf16_rr2 = makeF3Graph("quant_rf_r0_bf16_rr2", "Quan
 pub const graph_quant_rf_r0_f32_rr8 = makeF3Graph("quant_rf_r0_f32_rr8", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", ROW_RF_SMEM_BYTES, &node_in_f32_id_rr8_rt, &node_store_row_rf, VT_I8);
 pub const graph_quant_rf_r0_f32_rr2 = makeF3Graph("quant_rf_r0_f32_rr2", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", ROW_RF_SMEM_BYTES, &node_in_f32_id_rr2_rt, &node_store_row_rf, VT_I8);
 
-// ── 4. STEP 1 Rotate H=64 (3 graphs, Inkling 2) ──
+// ── 4. STEP 1 Rotate H=64 & Same-DType f16/f32 (7 graphs, Inkling 2 `rotateHint8Arr`) ──
 pub const graph_quant_hint8_rot_h64_bf16 = makeF3Graph("quant_hint8_rot_h64_bf16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", 0, &node_in_bf16_fwht64_rt, &graphs.node_store_rot_bf16, VT_BF16);
 pub const graph_quant_hint8_rot_h64_f16 = makeF3Graph("quant_hint8_rot_h64_f16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", 0, &node_in_bf16_fwht64_rt, &graphs.node_store_rot_f16, VT_F16);
 pub const graph_quant_hint8_rot_h64_f32 = makeF3Graph("quant_hint8_rot_h64_f32", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", 0, &node_in_bf16_fwht64_rt, &graphs.node_store_rot_f32, VT_F32);
+pub const graph_quant_hint8_rot_h64_f16_f16 = makeF3Graph("quant_hint8_rot_h64_f16_f16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", 0, &node_in_f16_fwht64_rt, &graphs.node_store_rot_f16, VT_F16);
+pub const graph_quant_hint8_rot_h64_f32_f32 = makeF3Graph("quant_hint8_rot_h64_f32_f32", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", 0, &node_in_f32_fwht64_rt, &graphs.node_store_rot_f32, VT_F32);
+pub const graph_quant_hint8_rot_h256_f16_f16 = makeF3Graph("quant_hint8_rot_h256_f16_f16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", 0, &node_in_f16_fwht256_rt, &graphs.node_store_rot_f16, VT_F16);
+pub const graph_quant_hint8_rot_h256_f32_f32 = makeF3Graph("quant_hint8_rot_h256_f32_f32", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", 0, &node_in_f32_fwht256_rt, &graphs.node_store_rot_f32, VT_F32);
 
 pub const F3_GRAPHS = [_]graphs.GraphEntry{
     .{ .graph = graph_quant_smallm_b256_generic_bf16 },
     .{ .graph = graph_quant_smallm_rf_bf16 },
-    .{ .graph = graph_quant_b256_r1_gen_bf16 },
     .{ .graph = graph_quant_b256_r1_gen_f32 },
     .{ .graph = graph_quant_b256_fast_gen_bf16 },
+    .{ .graph = graph_quant_b256_fast_gen_f32 },
     .{ .graph = graph_quant_b256_r1_rot_bf16_bf16 },
     .{ .graph = graph_quant_b256_r1_rot_bf16_f32 },
     .{ .graph = graph_quant_b256_fast_rot_bf16_bf16 },
@@ -371,4 +379,8 @@ pub const F3_GRAPHS = [_]graphs.GraphEntry{
     .{ .graph = graph_quant_hint8_rot_h64_bf16 },
     .{ .graph = graph_quant_hint8_rot_h64_f16 },
     .{ .graph = graph_quant_hint8_rot_h64_f32 },
+    .{ .graph = graph_quant_hint8_rot_h64_f16_f16 },
+    .{ .graph = graph_quant_hint8_rot_h64_f32_f32 },
+    .{ .graph = graph_quant_hint8_rot_h256_f16_f16 },
+    .{ .graph = graph_quant_hint8_rot_h256_f32_f32 },
 };

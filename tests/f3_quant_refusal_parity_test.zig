@@ -148,6 +148,7 @@ test "refusal-parity F3: QuantI8 and QuantI8WithRot boundary grid" {
         .{ .name = "q_h256_b256_bf16_k2048_ok", .m = 64, .k = 2048, .h = 256, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
         .{ .name = "q_h256_b256_bf16_k16384_ok", .m = 8, .k = 16384, .h = 256, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
         .{ .name = "q_h256_b256_bf16_fast_ok", .m = 2048, .k = 2048, .h = 256, .b = 256, .dt = .bfloat16, .fast_mode = 1, .expect_both_ok = true },
+        .{ .name = "q_h256_b256_f32_fast_ok", .m = 512, .k = 5120, .h = 256, .b = 256, .dt = .float32, .fast_mode = 1, .expect_both_ok = true },
         .{ .name = "q_h256_b256_f32_k2048_ok", .m = 64, .k = 2048, .h = 256, .b = 256, .dt = .float32, .expect_both_ok = true },
         .{ .name = "q_r0_b256_bf16_k2048_ok", .m = 64, .k = 2048, .h = 0, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
         .{ .name = "q_r0_b256_f32_k2048_ok", .m = 64, .k = 2048, .h = 0, .b = 256, .dt = .float32, .expect_both_ok = true },
@@ -162,12 +163,13 @@ test "refusal-parity F3: QuantI8 and QuantI8WithRot boundary grid" {
         .{ .name = "q_rot_b256_bf16_f32_ok", .m = 64, .k = 2048, .h = 256, .b = 256, .dt = .bfloat16, .rot_dt = .float32, .expect_both_ok = true },
         .{ .name = "q_rot_rf_bf16_bf16_ok", .m = 64, .k = 2048, .h = 256, .b = 0, .dt = .bfloat16, .rot_dt = .bfloat16, .expect_both_ok = true },
         .{ .name = "q_rot_rf_bf16_f32_ok", .m = 64, .k = 2048, .h = 256, .b = 0, .dt = .bfloat16, .rot_dt = .float32, .expect_both_ok = true },
-        // M = 65535 / 65536 (both accepted at K=256 since 65536 * 256 <= u32 max)
+        // M = 65535 / 65536 and exact M limit 8,388,607 (accepted) / 8,388,608 (refused) at K=256
         .{ .name = "q_m65535_k256_ok", .m = 65535, .k = 256, .h = 256, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
         .{ .name = "q_m65536_k256_ok", .m = 65536, .k = 256, .h = 256, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "q_m_at_max_ok", .m = 8_388_607, .k = 256, .h = 256, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
         // Shared refusals
         .{ .name = "q_m0_bad", .m = 0, .k = 256, .h = 256, .b = 256, .dt = .bfloat16 },
-        .{ .name = "q_m_over_max_bad", .m = v1.max_k * 129, .k = 256, .h = 256, .b = 256, .dt = .bfloat16 },
+        .{ .name = "q_m_over_max_bad", .m = 8_388_608, .k = 256, .h = 256, .b = 256, .dt = .bfloat16 },
         .{ .name = "q_k63_under", .m = 4, .k = 63, .h = 0, .b = 0, .dt = .bfloat16 },
         .{ .name = "q_k128_h256_bad", .m = 4, .k = 128, .h = 256, .b = 0, .dt = .bfloat16 },
         .{ .name = "q_k65535_nonmul", .m = 1, .k = 65535, .h = 0, .b = 0, .dt = .bfloat16 },
@@ -254,7 +256,11 @@ test "refusal-parity F3: RotateHint8 H=64 and H=256 boundary grid + frozen table
         .{ .name = "rot_h64_k64_bf16_ok", .m = 1, .k = 64, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16, .expect_both_ok = true },
         .{ .name = "rot_h64_k1152_f16_ok", .m = 16, .k = 1152, .h = 64, .x_dt = .bfloat16, .o_dt = .float16, .expect_both_ok = true },
         .{ .name = "rot_h64_k16384_f32_ok", .m = 4, .k = 16384, .h = 64, .x_dt = .bfloat16, .o_dt = .float32, .expect_both_ok = true },
+        .{ .name = "rot_h64_f16_f16_ok", .m = 16, .k = 1152, .h = 64, .x_dt = .float16, .o_dt = .float16, .expect_both_ok = true },
+        .{ .name = "rot_h64_f32_f32_ok", .m = 16, .k = 1152, .h = 64, .x_dt = .float32, .o_dt = .float32, .expect_both_ok = true },
         .{ .name = "rot_h256_k2048_bf16_ok", .m = 16, .k = 2048, .h = 256, .x_dt = .bfloat16, .o_dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "rot_h256_f16_f16_ok", .m = 16, .k = 2304, .h = 256, .x_dt = .float16, .o_dt = .float16, .expect_both_ok = true },
+        .{ .name = "rot_h256_f32_f32_ok", .m = 16, .k = 2304, .h = 256, .x_dt = .float32, .o_dt = .float32, .expect_both_ok = true },
         .{ .name = "rot_h256_m65535_k256_ok", .m = 65535, .k = 256, .h = 256, .x_dt = .bfloat16, .o_dt = .bfloat16, .expect_both_ok = true },
         .{ .name = "rot_h256_m65536_k256_ok", .m = 65536, .k = 256, .h = 256, .x_dt = .bfloat16, .o_dt = .bfloat16, .expect_both_ok = true },
         // Shared refusals
@@ -267,8 +273,8 @@ test "refusal-parity F3: RotateHint8 H=64 and H=256 boundary grid + frozen table
         .{ .name = "rot_i8_out_bad", .m = 1, .k = 64, .h = 64, .x_dt = .bfloat16, .o_dt = .int8 },
         // Deliberate Option-B / K<=16384 / alignment differences
         .{ .name = "rot_h128_dropped", .m = 1, .k = 128, .h = 128, .x_dt = .bfloat16, .o_dt = .bfloat16 },
-        .{ .name = "rot_f16_in_dropped", .m = 1, .k = 64, .h = 64, .x_dt = .float16, .o_dt = .bfloat16 },
-        .{ .name = "rot_f32_in_dropped", .m = 1, .k = 256, .h = 256, .x_dt = .float32, .o_dt = .float32 },
+        .{ .name = "rot_f16_mixed_out_dropped", .m = 1, .k = 64, .h = 64, .x_dt = .float16, .o_dt = .bfloat16 },
+        .{ .name = "rot_f32_mixed_out_dropped", .m = 1, .k = 256, .h = 256, .x_dt = .float32, .o_dt = .bfloat16 },
         .{ .name = "rot_h64_k16448_over_16k", .m = 1, .k = 16448, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16 },
         .{ .name = "rot_h256_k65536_over_16k", .m = 1, .k = 65536, .h = 256, .x_dt = .bfloat16, .o_dt = .bfloat16 },
         .{ .name = "rot_h64_unaligned_x", .m = 1, .k = 64, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16, .x_off = 2 },
@@ -291,8 +297,8 @@ test "refusal-parity F3: RotateHint8 H=64 and H=256 boundary grid + frozen table
 
     const allowed = [_]rg.AllowedDiff{
         .{ .name = "rot_h128_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: H=128 has zero rotateHint8 callers" },
-        .{ .name = "rot_f16_in_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: zero rotateHint8 callers pass f16 input" },
-        .{ .name = "rot_f32_in_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: zero rotateHint8 callers pass f32 input" },
+        .{ .name = "rot_f16_mixed_out_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: Inkling2 rotateHint8Arr passes out_dt == in_dt for f16 (zero mixed callers)" },
+        .{ .name = "rot_f32_mixed_out_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: Inkling2/Qwen4 rotateHint8 callers pass out_dt == f32 for f32 input (zero mixed callers)" },
         .{ .name = "rot_h64_k16448_over_16k", .v1_ok = true, .v2_ok = false, .reason = "K > 16384 refused (0 callers; constant sign LUT domain)" },
         .{ .name = "rot_h256_k65536_over_16k", .v1_ok = true, .v2_ok = false, .reason = "K > 16384 refused (0 callers; constant sign LUT domain)" },
         .{ .name = "rot_h64_unaligned_x", .v1_ok = true, .v2_ok = false, .reason = "v2 enforces 4-byte alignment for vec<bfloat,2> load" },
