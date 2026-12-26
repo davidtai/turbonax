@@ -18,7 +18,8 @@ const common = @import("common.zig");
 const op_contract = qs.op_contract;
 
 pub const SIMD_WIDTH: u32 = 32;
-pub const TG_THREADS: u32 = 32;
+pub const HEADS_PER_TG: u32 = 4;
+pub const TG_THREADS: u32 = SIMD_WIDTH * HEADS_PER_TG; // 128 threads = (32, 4, 1)
 
 pub const Bf16GdnNormGateSpec = struct {
     /// GDN output `[M, HV, D]`, BF16, row-contiguous.
@@ -59,6 +60,16 @@ fn validateBf16GdnNormGateDims(
     if (of.shape[0] != yf.shape[0] or of.shape[1] != yf.shape[1] or of.shape[2] != yf.shape[2]) return error.InvalidShape;
 
     const total = try op_contract.checkedMulU64(try op_contract.checkedMulU64(m, hv), head_dim);
+    // Fast 1-pass `vec<bfloat, 4>` path (`head_dim == 128`) requires 8-byte aligned tensor offsets.
+    if (head_dim == 128) {
+        if (!op_contract.isByteOffsetAligned(yf, 8) or
+            !op_contract.isByteOffsetAligned(zf, 8) or
+            !op_contract.isByteOffsetAligned(wf, 8) or
+            !op_contract.isByteOffsetAligned(of, 8))
+        {
+            return error.InvalidShape;
+        }
+    }
     return .{
         .dims = .{ .m_rows = m, .hv = hv, .head_dim = head_dim },
         .elems = .init(.{
@@ -146,8 +157,8 @@ fn encodeBf16GdnNormGateImpl(
         .head_dim = v.dims.head_dim,
         .eps = spec.eps,
     };
-    const grid: [3]u32 = .{ v.dims.hv, v.dims.m_rows, 1 };
-    const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
+    const grid: [3]u32 = .{ common.ceilDiv(v.dims.hv, HEADS_PER_TG), v.dims.m_rows, 1 };
+    const tg: [3]u32 = .{ SIMD_WIDTH, HEADS_PER_TG, 1 };
 
     const pso = if (comptime require_fc) blk: {
         const fc = try buildBf16GdnNormGateFnConstants(v.dims.hv, v.dims.head_dim);
@@ -233,4 +244,34 @@ test "gdn/bf16_norm_gate: comptime ABI slots and fail-closed contract" {
     var bad_dt = ok;
     bad_dt.set(.y_out, common.makeFakeFacts(&.{ 4, 8, 128 }, .float32, 4));
     try std.testing.expectError(error.InvalidDType, op_contract.validate(&BF16_GDN_NORM_GATE_CONTRACT, .metal, &bad_dt, 1e-6));
+
+    // Math mode MUST be `.mlx_safe` (RED on `.fast` before #161).
+    try std.testing.expectEqual(qs.types.MathMode.mlx_safe, fusion_gen.gdn_bf16_norm_gate_bf16_metal_math_mode);
+
+    // 4 heads/TG geometry checks (`TG=(32, 4, 1)`, `grid_x = ceilDiv(hv, 4)`).
+    try std.testing.expectEqual(@as(u32, 4), HEADS_PER_TG);
+    try std.testing.expectEqual(@as(u32, 128), TG_THREADS);
+    try std.testing.expectEqual(@as(u32, 1), common.ceilDiv(1, HEADS_PER_TG));
+    try std.testing.expectEqual(@as(u32, 1), common.ceilDiv(3, HEADS_PER_TG));
+    try std.testing.expectEqual(@as(u32, 1), common.ceilDiv(4, HEADS_PER_TG));
+    try std.testing.expectEqual(@as(u32, 2), common.ceilDiv(5, HEADS_PER_TG));
+    try std.testing.expectEqual(@as(u32, 8), common.ceilDiv(32, HEADS_PER_TG));
+
+    // Misaligned 8-byte offset refused on fast 1-pass `head_dim == 128` vec4 path.
+    var bad_align = ok;
+    var y_off = common.makeFakeFacts(&.{ 4, 8, 128 }, .bfloat16, 1);
+    y_off.byte_offset = 2;
+    bad_align.set(.y_in, y_off);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&BF16_GDN_NORM_GATE_CONTRACT, .metal, &bad_align, 1e-6));
+
+    // Non-128 head_dim takes scalar fallback and accepts 2-byte aligned offset.
+    var scalar_y = common.makeFakeFacts(&.{ 2, 4, 64 }, .bfloat16, 1);
+    scalar_y.byte_offset = 2;
+    const scalar_ok: op_contract.Facts(Bf16GdnNormGateArg) = .init(.{
+        .y_in = scalar_y,
+        .z_in = common.makeFakeFacts(&.{ 2, 4, 64 }, .bfloat16, 2),
+        .norm_w = common.makeFakeFacts(&.{64}, .bfloat16, 3),
+        .y_out = common.makeFakeFacts(&.{ 2, 4, 64 }, .bfloat16, 4),
+    });
+    _ = try op_contract.validate(&BF16_GDN_NORM_GATE_CONTRACT, .metal, &scalar_ok, 1e-6);
 }

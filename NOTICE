@@ -89,6 +89,11 @@ under `src/` and `groups/` incorporate or adapt MLX Metal kernel code:
     groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp
     (from quantized.h load_vector / qdot / qmv_fast_impl / qmv_loop /
     affine_dequantize and col_reduce_small).
+  * groups/gemm_gather/kernels/gemm_gather_nax_common.qkh.hpp,
+    groups/gemm_gather/kernels/mlx_gemm_nt_core.qkh.hpp,
+    groups/gemm_gather/kernels/gather_qmm_nax_core.qkh.hpp
+    (from steel/gemm/nax.h, steel/gemm/gemm_nax.h, steel_gemm_fused_nax.h,
+    fp_quantized_nax.h, fp8.h, and fp4.h, via oMLX/mlx-serve).
 
 --------------------------------------------------------------------------------
 TensorFold

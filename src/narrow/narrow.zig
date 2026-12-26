@@ -8,6 +8,7 @@
 const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
+const refusal = @import("refusal.zig");
 
 const A = mlx.mlx_array;
 
@@ -15,19 +16,32 @@ const A = mlx.mlx_array;
 pub const HEADER = @embedFile("mpp_metal");
 pub const SOURCE = @embedFile("gemm_n32.metal");
 /// The columns the kernel's layout serves, and the K step it needs (8 simdgroups x 32).
-pub const n: c_int = 32;
-pub const k_step: c_int = 256;
+pub const n: c_int = refusal.n;
+pub const k_step: c_int = refusal.k_step;
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+fn toRefusalDType(dt: mlx.mlx_dtype) refusal.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        else => .other,
+    };
+}
 
 /// y [L, 32] in `out` (bf16, f16 or f32) for bf16 `x` [L, K] and `w` [32, K]; null where it declines (another dtype or
 /// shape, K not a multiple of 256). Lazy; the caller frees y.
 pub fn gemmN32(x: A, w: A, out: mlx.mlx_dtype, s: mlx.mlx_stream) !?A {
-    if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16) return null;
-    if (out != .bfloat16 and out != .float16 and out != .float32) return null;
     const ws = mlx.getShape(w);
     const xs = mlx.getShape(x);
-    if (ws.len != 2 or xs.len != 2 or ws[0] != n or ws[1] != xs[1] or xs[0] < 1 or @rem(xs[1], k_step) != 0) return null;
+    if (!refusal.gemmN32Accepts(
+        toRefusalDType(mlx.mlx_array_dtype(x)),
+        toRefusalDType(mlx.mlx_array_dtype(w)),
+        toRefusalDType(out),
+        xs,
+        ws,
+    )) return null;
     if (kernel == null) {
         const ins = [_][*:0]const u8{ "x", "w" };
         const outs = [_][*:0]const u8{"y"};
