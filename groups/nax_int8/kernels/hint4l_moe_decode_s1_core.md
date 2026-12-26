@@ -86,9 +86,19 @@ Neither the graph nor the contract has scalar parameters: the three graphs have 
 - `host: generated served-dispatch table invariants and coverage accounting` in `tests/gpu_served_dispatch_gate.zig` checks the served table rows against the dispatcher.
 - The all-shader AIR lint in `tools/turbonax_air_check.zig` compiles and checks the three generated shaders.
 
+## Shared expert alone: `Hint4lMoeDecodeS1SharedRowsCore`
+
+A drafted check step of 4 to 8 rows must give every row the bits of plain decode. Its routed experts run in `Hint4lMoeGroupedS1Core`, which has the sums of this file's routed path. Its shared expert runs in `Hint4lMoeDecodeS1SharedRowsCore`, graph `nax_int8_hint4l_moe_gemv_s1_shared_rows_sgs2_r2_bf16`.
+
+- The core calls the same `Hint4lDecodeS1SharedHook::maybe_run_shared` as the kernel above, for one row of `x_rot` per threadgroup `z`. It has no arithmetic of its own.
+- Buffers: `x_rot [M, 2048]` BF16 (16-byte aligned), `w_sgu [1024, 2048]` INT8 (16-byte aligned), `ws_sgu [8, 1024]` FP32, `y [M, 1024]` BF16. No scalar parameters: M is the grid's `z`, 1 to 8.
+- Grid `(1, 256, M)`, threadgroup `(32, 2, 1)`, no threadgroup memory, no barrier. Math mode: the default of the generator, `mlx_safe`.
+- Zig dispatcher: `encodeHint4lMoeDecodeS1SharedRows` with `HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT` in `groups/nax_int8/src/hint4l_moe_decode.zig`.
+- Tests: `gpu-hint4l-check-rows: ...` in `tests/gpu_hint4l_check_rows_test.zig` compares the routed and the shared path with this file's M=1 kernel, bit for bit, on random values and on sums half way between two BF16 values. `host: HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT accepts 1 to 8 rows and refuses wrong shapes and offsets`.
+
 ## Limits
 
-- `M` must be 1, 2 or 3. M = 0, M = 4 or more is refused. The M=3 graph is the last one compiled.
+- `M` of `Hint4lMoeDecodeS1SharedFastCore` must be 1, 2 or 3. M = 0, M = 4 or more is refused. The M=3 graph is the last one compiled.
 - `E` must be 1 to 256 (`SUPPORTED_EXPERTS`). Every other shape is fixed: K = 2048, N = 1024, top-K = 8.
 - Byte offsets: `x_rot`, `w` and `w_sgu` 16-byte aligned; `ms` 8-byte aligned.
 - The compile-time checks in the header require `FAST_ROWS_SG` in {1, 2} and `SGS == 2`; the served graphs use `FAST_ROWS_SG == 2`.
