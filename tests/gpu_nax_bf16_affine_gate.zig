@@ -87,31 +87,6 @@ fn assertBf16AltSentinelEqual(v1: harness.GuardedTensor, v2: harness.GuardedTens
     }
 }
 
-fn compileFreshRetryPipeline(
-    allocator: std.mem.Allocator,
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    base_src: []const u8,
-    fn_name_z: [:0]const u8,
-    math_mode: qs.MathMode,
-    use_static: bool,
-    row_name: []const u8,
-    arm_tag: []const u8,
-    copy_idx: usize,
-    order_idx: usize,
-) !qs.Pipeline {
-    const src_k = try std.fmt.allocPrint(
-        allocator,
-        "{s}\n// retry8x row={s} arm={s} copy={d} order={d}\nkernel void _qs_retry8x_pad_c{d}_o{d}(device int* p [[buffer(0)]]) {{ p[0] = {d}; }}\n",
-        .{ base_src, row_name, arm_tag, copy_idx, order_idx, copy_idx, order_idx, order_idx },
-    );
-    defer allocator.free(src_k);
-    if (use_static) {
-        return cache.getOrCompile(dev, src_k, fn_name_z, math_mode);
-    }
-    return cache.getOrCompile(dev, src_k, fn_name_z, math_mode);
-}
-
 // ── Stock MLX 0.33.0 Reference Arm (`qs.metal_units`, `.mlx_safe`) ──
 
 const StockSplitKAccumParams = if (@hasDecl(qs.mlx_nax_gemm, "QsMlxSplitKAccumParams"))
@@ -1226,6 +1201,7 @@ test "gpu-nax-bf16-affine-abba: standard speed gate vs MLX 0.33.0" {
             runGateMatmulRow(allocator, &ctx, .{ .row_line = row_line, .name = name, .fmt = lin.fmt, .m = m, .n = lin.n, .k = lin.k, .calls = lin.per_forward }, &gate, 0xA000 + @as(u64, row_line) * 29) catch |err| switch (err) {
                 error.ParityMismatch => {
                     std.debug.print("  [GATE-PARITY-FAIL] L{d} {s}\n", .{ row_line, name });
+                    _ = gate.recordParityFailure(name);
                     parity_failures += 1;
                 },
                 else => return err,
@@ -1239,6 +1215,7 @@ test "gpu-nax-bf16-affine-abba: standard speed gate vs MLX 0.33.0" {
         runGateMatmulRow(allocator, &ctx, .{ .row_line = row_line, .name = name, .fmt = q6_g64, .m = m, .n = 248320, .k = 2048, .calls = 1 }, &gate, 0xA000 + @as(u64, row_line) * 29) catch |err| switch (err) {
             error.ParityMismatch => {
                 std.debug.print("  [GATE-PARITY-FAIL] L{d} {s}\n", .{ row_line, name });
+                _ = gate.recordParityFailure(name);
                 parity_failures += 1;
             },
             else => return err,
@@ -1254,15 +1231,17 @@ test "gpu-nax-bf16-affine-abba: standard speed gate vs MLX 0.33.0" {
         runGateEmbedRow(allocator, &ctx, name, q8_g64, 248320, m, 2048, &gate, 0xB000 + @as(u64, m)) catch |err| switch (err) {
             error.ParityMismatch => {
                 std.debug.print("  [GATE-PARITY-FAIL] L{d} {s}\n", .{ row_line, name });
+                _ = gate.recordParityFailure(name);
                 parity_failures += 1;
             },
             else => return err,
         };
     }
 
-    const expected_rows = OQ4E_LINEARS.len * OQ4E_GATE_M.len + OQ4E_LM_HEAD_M.len + OQ4E_EMBED_M.len;
+    const EXPECTED_ROWS: usize = OQ4E_LINEARS.len * OQ4E_GATE_M.len + OQ4E_LM_HEAD_M.len + OQ4E_EMBED_M.len;
+    try harness.expectVisitedShapes(EXPECTED_ROWS, @as(usize, row_line));
     std.debug.print("[GATE-PARITY-SUMMARY] rows={d} parity_failures={d}\n", .{ row_line, parity_failures });
-    const speed_result = gate.finish(expected_rows - parity_failures, "nax_bf16_oq4e_affine_vs_mlx");
+    const speed_result = gate.finish(EXPECTED_ROWS, "nax_bf16_oq4e_affine_vs_mlx");
     try harness.doneSpeedGate();
     speed_done = true;
     if (parity_failures != 0) return error.ParityMismatch;

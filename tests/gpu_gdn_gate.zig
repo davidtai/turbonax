@@ -3163,6 +3163,15 @@ fn verifyDecode1DispCase(
     }
 }
 
+pub const EXPECTED_DECODE_1DISP_TIMED_ROWS: usize = blk: {
+    @setEvalBranchQuota(200_000);
+    var n: usize = 0;
+    for (table.ROWS) |row| {
+        if (row.family == .gdn_decode_1disp_strided) n += 1;
+    }
+    break :blk n;
+};
+
 /// Focused `decode_1disp_strided` (`L93` TL=1, `L203` TL=8) parity + f64 oracles + 2 GPU mutants + optional standard speed gate.
 pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_gate: ?*harness.SpeedGate) !void {
     const allocator = std.testing.allocator;
@@ -3204,7 +3213,7 @@ pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_
         );
         rows_checked += 1;
     }
-    try std.testing.expectEqual(@as(usize, 2), rows_checked);
+    try harness.expectVisitedShapes(EXPECTED_DECODE_1DISP_TIMED_ROWS, rows_checked);
 
     // Non-joined layout edge cases (standalone qkv + joined ab + standalone z) for BOTH served TL values.
     const qs_standalone = gdn.decode_1disp.SERVED_QS_STRIDES[0];
@@ -3235,7 +3244,7 @@ pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_
     }
 
     if (owns_gate) {
-        try local_gate.finish(local_gate.rows_recorded, "GDN-DECODE-1DISP");
+        try local_gate.finish(EXPECTED_DECODE_1DISP_TIMED_ROWS, "GDN-DECODE-1DISP");
         try harness.doneSpeedGate();
         speed_done = true;
     }
@@ -3353,12 +3362,16 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
     std.debug.print("\n=== TurboNAX GDN Served-Dispatch + BF16 State + #12/#13 Verification ({s}) ===\n", .{mode_label});
 
     var gdn_rows_checked: usize = 0;
+    var visited_timed_shapes: usize = 0;
     var speed_gate: harness.SpeedGate = .{};
     for (table.ROWS) |row| {
         if (row.v2_graph == null) continue;
         switch (row.family) {
             .gdn_decode_replay => {
                 try verifyDecodeReplayRow(allocator, &ctx, row, run_timing, &speed_gate);
+                for (row.shapes) |sh| {
+                    if (sh.count > 0) visited_timed_shapes += 1;
+                }
                 gdn_rows_checked += 1;
             },
             .gdn_decode_1disp_strided => {
@@ -3384,22 +3397,27 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
                     row.record_line,
                     &speed_gate,
                 );
+                visited_timed_shapes += 1;
                 gdn_rows_checked += 1;
             },
             .gdn_rot_and_ab => {
                 try verifyRotAndAbRow(allocator, &ctx, row, run_timing, &speed_gate);
+                visited_timed_shapes += row.shapes.len;
                 gdn_rows_checked += 1;
             },
             .gdn_norm_gate_quant => {
                 try verifyNormGateQuantRow(allocator, &ctx, row, run_timing, &speed_gate);
+                visited_timed_shapes += row.shapes.len;
                 gdn_rows_checked += 1;
             },
             .gdn_wy_prep_v6 => {
                 try verifyWyPrepRow(allocator, &ctx, row, run_timing, &speed_gate);
+                visited_timed_shapes += row.shapes.len;
                 gdn_rows_checked += 1;
             },
             .gdn_wy_state_out_v6_dv8 => {
                 try verifyWyStateOutRow(allocator, &ctx, row, run_timing, &speed_gate);
+                visited_timed_shapes += row.shapes.len;
                 gdn_rows_checked += 1;
             },
             else => {},
@@ -3419,13 +3437,37 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
 
     // `#13` Decode GDN Norm-Gate-Rot (`gdn_norm_gate_rot_bf16`).
     try verifyNormGateRot(allocator, &ctx, run_timing, &speed_gate);
+    visited_timed_shapes += 1;
 
     // Signed-zero edge case: all-zero conv taps & state with negative conv weights.
     try verifyDecode1DispZeroTapNegWeightEdge(allocator, &ctx);
 
+    const EXPECTED_GDN_SERVED_TIMED_ROWS: usize = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var n: usize = 1; // verifyNormGateRot (ci == 1, M=4 HV=32)
+        for (table.ROWS) |row| {
+            if (row.v2_graph == null) continue;
+            switch (row.family) {
+                .gdn_decode_replay => {
+                    for (row.shapes) |sh| {
+                        if (sh.count > 0) n += 1;
+                    }
+                },
+                .gdn_decode_1disp_strided => n += 1,
+                .gdn_rot_and_ab,
+                .gdn_norm_gate_quant,
+                .gdn_wy_prep_v6,
+                .gdn_wy_state_out_v6_dv8,
+                => n += row.shapes.len,
+                else => {},
+            }
+        }
+        break :blk n;
+    };
     try std.testing.expectEqual(@as(usize, 14), gdn_rows_checked);
+    try harness.expectVisitedShapes(EXPECTED_GDN_SERVED_TIMED_ROWS, visited_timed_shapes);
     if (run_timing) {
-        try speed_gate.finish(speed_gate.rows_recorded, "GDN-served");
+        try speed_gate.finish(EXPECTED_GDN_SERVED_TIMED_ROWS, "GDN-served");
         try harness.doneSpeedGate();
         speed_done = true;
     }

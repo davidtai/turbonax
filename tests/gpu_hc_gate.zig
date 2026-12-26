@@ -2333,8 +2333,18 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
     try runHcF64Oracles(allocator, &ctx, &arena);
     try runHcGpuKernelMutants(allocator, &ctx, &arena);
 
+    const EXPECTED_HC_TIMED_ROWS: usize = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var n: usize = 0;
+        for (table.ROWS) |row| {
+            if (isHcFamily(row.family)) n += row.shapes.len;
+        }
+        break :blk n;
+    };
+    try harness.expectVisitedShapes(EXPECTED_HC_TIMED_ROWS, total_shapes);
+
     if (run_timing) {
-        try speed_gate.finish(total_shapes, "hc");
+        try speed_gate.finish(EXPECTED_HC_TIMED_ROWS, "hc");
         try harness.doneSpeedGate();
         speed_done = true;
     } else {

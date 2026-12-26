@@ -921,7 +921,7 @@ test "attn bf16: qsa_score_bf16 contract refuses 32-bit score-grid and causal ov
         .k_pool = prep.makeFakeFacts(&.{ 262_144, QSA_IDX_DIM }, .bfloat16, 2),
         .scores = prep.makeFakeFacts(&.{ 16_384, 262_144 }, .float32, 3),
     });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_SCORE_BF16_CONTRACT, .metal, &f_edge_over, .{ .blk_size = 4, .q_offset = 0, .is_causal = false }));
+    try std.testing.expectError(error.ElementLimitExceeded, op_contract.validate(&QSA_SCORE_BF16_CONTRACT, .metal, &f_edge_over, .{ .blk_size = 4, .q_offset = 0, .is_causal = false }));
 
     // Untiled 1M (18432 x 262144 = 4.83e9 > maxInt(u32)) refused fail-closed.
     const f_untiled_1m: op_contract.Facts(QsaScoreArg) = .init(.{
@@ -929,7 +929,7 @@ test "attn bf16: qsa_score_bf16 contract refuses 32-bit score-grid and causal ov
         .k_pool = prep.makeFakeFacts(&.{ 262_144, QSA_IDX_DIM }, .bfloat16, 2),
         .scores = prep.makeFakeFacts(&.{ 18_432, 262_144 }, .float32, 3),
     });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_SCORE_BF16_CONTRACT, .metal, &f_untiled_1m, .{ .blk_size = 4, .q_offset = 1_030_144, .is_causal = true }));
+    try std.testing.expectError(error.ElementLimitExceeded, op_contract.validate(&QSA_SCORE_BF16_CONTRACT, .metal, &f_untiled_1m, .{ .blk_size = 4, .q_offset = 1_030_144, .is_causal = true }));
 
     // Causal u32 overflow refused fail-closed.
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_SCORE_BF16_CONTRACT, .metal, &f_tiled_1m, .{ .blk_size = 4, .q_offset = std.math.maxInt(u32), .is_causal = true }));
