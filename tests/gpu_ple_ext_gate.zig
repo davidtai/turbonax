@@ -401,14 +401,22 @@ test "gpu-ple-ext-parity: ALL 19 served graphs (modes 1/2/3/4/6) + ROW_MAP + ker
         try expectBitExact(row.id, out_v1, out_v2);
     }
 
-    // 4. Mode 4 V2 DilatedConv (4 graphs: np/p x k4/k8, exercising K=4 served & K=8 max)
-    for (hc.ple_ext.C4_TABLE, 0..) |row, idx| {
+    // 4. Mode 4 V2 DilatedConv (2 graphs: np_k4, p_k4; exercises K=4 served + K=3 non-max
+    //    AND multi-tile S=200 >= 2*(32*3)+1 so blk>=1 and the idx>=state_len gvn preload run)
+    const c4_cases = [_]struct { row_idx: usize, k_size: u32, seq_len: u32, label: []const u8 }{
+        .{ .row_idx = 0, .k_size = 4, .seq_len = 200, .label = "ple_ext_c4_np_k4_s200" },
+        .{ .row_idx = 1, .k_size = 4, .seq_len = 200, .label = "ple_ext_c4_p_k4_s200" },
+        .{ .row_idx = 0, .k_size = 3, .seq_len = 200, .label = "ple_ext_c4_np_k3_s200" },
+        .{ .row_idx = 1, .k_size = 3, .seq_len = 200, .label = "ple_ext_c4_p_k3_s200" },
+    };
+    for (c4_cases, 0..) |cc, idx| {
+        const row = hc.ple_ext.C4_TABLE[cc.row_idx];
         try arena.reset();
         const batch: u32 = 2;
-        const k_size: u32 = if (row.k_max == 4) 4 else 8;
+        const k_size: u32 = cc.k_size;
         const dilation: u32 = 3;
         const state_len: u32 = (k_size - 1) * dilation;
-        const seq_len: u32 = state_len + 40;
+        const seq_len: u32 = cc.seq_len;
         const c_tot: u32 = 1028;
         const sd: u64 = 6500 + idx * 50;
 
@@ -437,7 +445,7 @@ test "gpu-ple-ext-parity: ALL 19 served graphs (modes 1/2/3/4/6) + ROW_MAP + ker
             .{ .name = "K_SIZE", .value = .{ .int = @intCast(k_size) } },
             .{ .name = "DILATION", .value = .{ .int = @intCast(dilation) } },
         };
-        var c4 = try compileV1(alloc, &ctx, row.id, &.{ "prev_state", "gvn", "stream_gv", "conv_w" }, &.{ "out", "new_state" }, hdr, v1_ple, &v1_ins, &v1_outs, &targs);
+        var c4 = try compileV1(alloc, &ctx, cc.label, &.{ "prev_state", "gvn", "stream_gv", "conv_w" }, &.{ "out", "new_state" }, hdr, v1_ple, &v1_ins, &v1_outs, &targs);
         defer c4.deinit(alloc);
         try runOne(&ctx, dispatchV1, .{ &ctx, c4, &v1_ins, &v1_outs, [3]u32{ n_tg_x * 256, dilation * n_blk, batch }, [3]u32{ 256, 1, 1 } });
 
@@ -451,8 +459,8 @@ test "gpu-ple-ext-parity: ALL 19 served graphs (modes 1/2/3/4/6) + ROW_MAP + ker
                 _ = try hc.ple_ext.encodePleDilatedConvV2(c.dev, &c.pipelines, enc, s);
             }
         }.go, .{ &ctx, sp });
-        try expectBitExact(row.id, out_v1, out_v2);
-        try expectBitExact(row.id, ns_v1, ns_v2);
+        try expectBitExact(cc.label, out_v1, out_v2);
+        try expectBitExact(cc.label, ns_v1, ns_v2);
     }
 
     // 5. Mode 6 CommitBatch / PathPack (6 served graphs: excludes unreachable noprev+row_map)

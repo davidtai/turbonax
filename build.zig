@@ -1056,14 +1056,24 @@ pub fn build(b: *std.Build) void {
         .root_module = ple_ext_gate_mod,
         .filters = &.{"gpu-ple-ext-abba:"},
     });
-    const gpu_ple_ext_compile_step = b.step("gpu-ple-ext-compile", "Compile extended PLE (19 caller-backed graphs) GPU parity and speed gates");
+    const gpu_ple_ext_compile_step = b.step("gpu-ple-ext-compile", "Compile extended PLE (17 caller-backed graphs) GPU parity and speed gates");
     gpu_ple_ext_compile_step.dependOn(&b.addInstallArtifact(ple_ext_parity_test, .{}).step);
     gpu_ple_ext_compile_step.dependOn(&b.addInstallArtifact(ple_ext_abba_test, .{}).step);
 
-    const gpu_ple_ext_parity_step = b.step("gpu-ple-ext-parity", "Run extended PLE 19-graph 0-ULP parity + ROW_MAP + 4 kernel mutants");
+    const gpu_ple_ext_parity_step = b.step("gpu-ple-ext-parity", "Run extended PLE 17-graph 0-ULP parity + ROW_MAP + 4 kernel mutants");
     const run_ple_ext_parity = b.addRunArtifact(ple_ext_parity_test);
     run_ple_ext_parity.has_side_effects = true;
     gpu_ple_ext_parity_step.dependOn(&run_ple_ext_parity.step);
+
+    const pr13_attn_ple_parity_test = addStrictTest(b, .{
+        .name = "turbonax-pr13-attn-ple-parity",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-pr13-attn-ple-parity:"},
+    });
+    const gpu_pr13_attn_ple_parity_step = b.step("gpu-pr13-attn-ple-parity", "Run served PR13 qk_norm_rope_256 (3 rows) + PLE Layer-2 (5 rows) GPU parity");
+    const run_pr13_attn_ple_parity = b.addRunArtifact(pr13_attn_ple_parity_test);
+    run_pr13_attn_ple_parity.has_side_effects = true;
+    gpu_pr13_attn_ple_parity_step.dependOn(&run_pr13_attn_ple_parity.step);
 
     const gpu_ple_ext_gate_step = b.step("gpu-ple-ext-gate", "Run extended PLE 12-row standard microbench speed gate vs verbatim v1");
     const run_ple_ext_abba = b.addRunArtifact(ple_ext_abba_test);

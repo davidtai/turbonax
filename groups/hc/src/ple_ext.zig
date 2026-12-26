@@ -5,7 +5,7 @@
 //! `hc/ple_core.qkh.hpp`.
 //!
 //! Single-owner per-contract tables (`GN_SEP_TABLE`, `GN_V2_TABLE`, `C2_TABLE`, `C4_TABLE`,
-//! `C6_TABLE`) cover the 19 caller-backed graphs (`plugins/qwen4_hint8/src/{ple,mtp}.zig`)
+//! `C6_TABLE`) cover the 17 caller-backed graphs (`plugins/qwen4_hint8/src/{ple,mtp}.zig`)
 //! and drive `validate()`, `encode*()`, and the GPU parity gate, with comptime checks
 //! verifying exact buffer/params slot parity and 100% coverage of `ple_ext_graphs.GRAPHS`.
 
@@ -715,7 +715,7 @@ pub fn encodePleDilatedConvOutOnly(
 }
 
 // =============================================================================
-// 4. PLE Mode 4 V2 DilatedConv (`ple_ext_c4_{np,p}_k{4,8}`, 4 served graphs)
+// 4. PLE Mode 4 V2 DilatedConv (`ple_ext_c4_{np,p}_k4`, 2 served graphs; K=5..8 uncalled)
 // =============================================================================
 
 pub const PleDilatedConvV2Spec = struct {
@@ -740,12 +740,10 @@ pub const C4Row = struct {
 pub const C4_TABLE = [_]C4Row{
     .{ .id = "ple_ext_c4_np_k4", .has_prev = false, .k_min = 2, .k_max = 4, .bundle = bundleFor("ple_ext_c4_np_k4") },
     .{ .id = "ple_ext_c4_p_k4", .has_prev = true, .k_min = 2, .k_max = 4, .bundle = bundleFor("ple_ext_c4_p_k4") },
-    .{ .id = "ple_ext_c4_np_k8", .has_prev = false, .k_min = 5, .k_max = 8, .bundle = bundleFor("ple_ext_c4_np_k8") },
-    .{ .id = "ple_ext_c4_p_k8", .has_prev = true, .k_min = 5, .k_max = 8, .bundle = bundleFor("ple_ext_c4_p_k8") },
 };
 
-const C4_NP_ROOTS = [_]fusion.tree.Root{ graphs.graph_ple_c4_np_k4.single, graphs.graph_ple_c4_np_k8.single };
-const C4_P_ROOTS = [_]fusion.tree.Root{ graphs.graph_ple_c4_p_k4.single, graphs.graph_ple_c4_p_k8.single };
+const C4_NP_ROOTS = [_]fusion.tree.Root{graphs.graph_ple_c4_np_k4.single};
+const C4_P_ROOTS = [_]fusion.tree.Root{graphs.graph_ple_c4_p_k4.single};
 
 const C4_NP_SLOTS = struct {
     const gvn = common.bufSlot(C4_NP_ROOTS[0], "gvn");
@@ -800,7 +798,7 @@ pub const C4_CONTRACT: op_contract.OpContract(C4Arg, Route, C2Meta, C4Dims) = .{
 };
 
 fn checkC4(f: *const op_contract.Facts(C4Arg), meta: C2Meta) op_contract.Error!op_contract.Need(C4Arg, C4Dims) {
-    if (meta.k_size < 2 or meta.k_size > 8 or meta.dilation < 1 or meta.dilation > std.math.maxInt(i32)) return error.InvalidShape;
+    if (meta.k_size < 2 or meta.k_size > 4 or meta.dilation < 1 or meta.dilation > std.math.maxInt(i32)) return error.InvalidShape;
     const state_len_u64 = try op_contract.checkedMulU64(meta.k_size - 1, meta.dilation);
     if (state_len_u64 > std.math.maxInt(i32)) return error.InvalidShape;
     const state_len: u32 = @intCast(state_len_u64);

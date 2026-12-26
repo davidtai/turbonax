@@ -2,12 +2,12 @@
 //! KGDAG graphs for caller-backed extended PLE modes (`src/qwen4/ple.metal` modes 1 unjoined,
 //! 2 out-only/row-map/fork-tree, 3 V2 gate-norm, 4 V2 dilated conv, 6 batched commit).
 //!
-//! Only the 19 graphs with active callers (`plugins/qwen4_hint8/src/{ple,mtp}.zig`) are
-//! instantiated; uncalled `C_BLK=2` (`hidden > 2048`) and `noprev + row_map` combinations
-//! are omitted and documented as named `AllowedDiff`s in `tests/ple_ext_refusal_test.zig`:
+//! Only the 17 graphs with active callers (`plugins/qwen4_hint8/src/{ple,mtp}.zig`) are
+//! instantiated; uncalled `C_BLK=2` (`hidden > 2048`), `noprev + row_map`, and Mode 4 `K=5..8`
+//! combinations are omitted and documented as named `AllowedDiff`s in `tests/ple_ext_refusal_test.zig`:
 //!   - 3x `PleGateNormJoinedCore`: mode 1 unjoined (`c1`) + mode 3 V2 (`nw_c1`, `wr_c1`)
 //!   - 6x `PleDilatedConvAddCore`: mode 2 out-only (`np_nm`, `p_nm`, `p_m` x `lin`, `fork`)
-//!   - 4x `PleDilatedConvV2Core`:  mode 4 V2 conv (`np`, `p` x `k4`, `k8`)
+//!   - 2x `PleDilatedConvV2Core`:  mode 4 V2 conv (`np_k4`, `p_k4`, K in 2..4)
 //!   - 6x `PleCommitBatchCore`:    mode 6 commit (`np_nm`, `p_nm`, `p_m` x `lin`, `pack`)
 
 const std = @import("std");
@@ -123,7 +123,7 @@ const SLOTS: tree.MapSlotContracts = .{
     },
 };
 
-const HDR = "hc/ple_core.qkh.hpp";
+const HDR = "hc/ple_ext_core.qkh.hpp";
 
 fn makePleGraph(
     comptime id: []const u8,
@@ -252,15 +252,13 @@ pub const graph_ple_c2_np_nm_fork = makePleGraph("ple_ext_c2_np_nm_fork", "PleDi
 pub const graph_ple_c2_p_nm_fork = makePleGraph("ple_ext_c2_p_nm_fork", "PleDilatedConvAddCore", "PleC2PrevNoMapForkLoader", "PleDilatedConvAddStore", &OPS_C2_PF, &OUT_C2, &PARAM_SEQLEN, 0);
 pub const graph_ple_c2_p_m_fork = makePleGraph("ple_ext_c2_p_m_fork", "PleDilatedConvAddCore", "PleC2PrevMapForkLoader", "PleDilatedConvAddStore", &OPS_C2_PMF, &OUT_C2, &PARAM_SEQLEN, 0);
 
-// ── 3. DilatedConv Mode 4 V2 (`PleDilatedConvV2Core`, 4 served) ──
+// ── 3. DilatedConv Mode 4 V2 (`PleDilatedConvV2Core`, 2 served: K in 2..4; K=5..8 uncalled) ──
 const OPS_C4_BASE = [_]c.OperandDecl{ roBuf("gvn", VT_BF16), roBuf("stream_gv", VT_BF16), roBuf("conv_w", VT_BF16) };
 const OPS_C4_PREV = OPS_C4_BASE ++ [_]c.OperandDecl{roBuf("prev_state", VT_BF16)};
 const OUT_C4 = [_]c.OperandDecl{ woBuf("out", VT_BF16), woBuf("new_state", VT_BF16) };
 
 pub const graph_ple_c4_np_k4 = makePleGraph("ple_ext_c4_np_k4", "PleDilatedConvV2Core", "PleC4NoPrevK4Loader", "PleDilatedConvAddStore", &OPS_C4_BASE, &OUT_C4, &PARAM_SEQLEN, 0);
 pub const graph_ple_c4_p_k4 = makePleGraph("ple_ext_c4_p_k4", "PleDilatedConvV2Core", "PleC4PrevK4Loader", "PleDilatedConvAddStore", &OPS_C4_PREV, &OUT_C4, &PARAM_SEQLEN, 0);
-pub const graph_ple_c4_np_k8 = makePleGraph("ple_ext_c4_np_k8", "PleDilatedConvV2Core", "PleC4NoPrevK8Loader", "PleDilatedConvAddStore", &OPS_C4_BASE, &OUT_C4, &PARAM_SEQLEN, 0);
-pub const graph_ple_c4_p_k8 = makePleGraph("ple_ext_c4_p_k8", "PleDilatedConvV2Core", "PleC4PrevK8Loader", "PleDilatedConvAddStore", &OPS_C4_PREV, &OUT_C4, &PARAM_SEQLEN, 0);
 
 // ── 4. CommitBatch Mode 6 (`PleCommitBatchCore`, 6 served; `noprev+row_map` uncalled) ──
 const OPS_C6_BASE = [_]c.OperandDecl{ roBuf("gvn", VT_BF16), roBuf("path_lens", VT_I32) };
@@ -292,8 +290,6 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_ple_c2_p_m_fork },
     .{ .graph = graph_ple_c4_np_k4 },
     .{ .graph = graph_ple_c4_p_k4 },
-    .{ .graph = graph_ple_c4_np_k8 },
-    .{ .graph = graph_ple_c4_p_k8 },
     .{ .graph = graph_ple_c6_np_nm_lin },
     .{ .graph = graph_ple_c6_p_nm_lin },
     .{ .graph = graph_ple_c6_p_m_lin },
@@ -304,7 +300,7 @@ pub const GRAPHS = [_]GraphEntry{
 
 comptime {
     @setEvalBranchQuota(300_000);
-    if (GRAPHS.len != 19) @compileError("ple_ext_graphs.GRAPHS must contain exactly 19 caller-backed graphs");
+    if (GRAPHS.len != 17) @compileError("ple_ext_graphs.GRAPHS must contain exactly 17 caller-backed graphs");
     for (GRAPHS) |entry| {
         const abi = params.deriveRootAbiLayout(entry.graph.single, .metal);
         if (abi.params_size != 4) @compileError("PLE ext graphs must have 4-byte params struct");

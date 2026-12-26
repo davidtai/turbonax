@@ -53,9 +53,9 @@ fn mkCase(name: []const u8, v1_why: ?[]const u8, v2_res: anytype) rg.GridOutcome
     return .{ .name = name, .v1_ok = (v1_why == null), .v2_ok = v2_ok };
 }
 
-test "refusal-parity: family 2 ple_ext (19 served graphs) boundary grid" {
+test "refusal-parity: family 2 ple_ext (17 served graphs) boundary grid" {
     const pe = hc.ple_ext;
-    var cases: [64]rg.GridOutcome = undefined;
+    var cases: [80]rg.GridOutcome = undefined;
     var n: usize = 0;
 
     // 1. Mode 1 GateNorm unjoined (`GN_SEP_CONTRACT`):
@@ -163,6 +163,8 @@ test "refusal-parity: family 2 ple_ext (19 served graphs) boundary grid" {
         .{ .name = "c2_fork_s5_over", .b = 2, .s = 5, .c = 16, .k = 4, .d = 1, .prev = false, .map = false, .fork = true },
         .{ .name = "c2_s_65535_ok", .b = 1, .s = 65535, .c = 16, .k = 4, .d = 3, .prev = false, .map = false, .fork = false },
         .{ .name = "c2_s_65536_grid_y_limit", .b = 1, .s = 65536, .c = 16, .k = 4, .d = 3, .prev = false, .map = false, .fork = false },
+        .{ .name = "c2_b_65535_ok", .b = 65535, .s = 2, .c = 16, .k = 4, .d = 3, .prev = false, .map = false, .fork = false },
+        .{ .name = "c2_b_65536_grid_z_limit", .b = 65536, .s = 2, .c = 16, .k = 4, .d = 3, .prev = false, .map = false, .fork = false },
     };
     for (c2_specs) |s| {
         const sl = @max((s.k - 1) * s.d, 1);
@@ -190,26 +192,31 @@ test "refusal-parity: family 2 ple_ext (19 served graphs) boundary grid" {
     }
 
     // 4. Mode 4 V2 DilatedConv (`C4_CONTRACT`):
-    //    k_size in {1,2,8,9}, seq_len vs state_len=(k-1)*d, grid-y dilation*n_blk at 65535/65536
-    const c4_specs = [_]struct { name: []const u8, s: i32, c: i32, k: i32, d: i32 }{
-        .{ .name = "c4_k2_at_sl_ok", .s = 3, .c = 4, .k = 2, .d = 3 },
-        .{ .name = "c4_k8_at_sl_ok", .s = 14, .c = 16, .k = 8, .d = 2 },
-        .{ .name = "c4_k1_under", .s = 4, .c = 16, .k = 1, .d = 1 },
-        .{ .name = "c4_k9_over", .s = 20, .c = 16, .k = 9, .d = 1 },
-        .{ .name = "c4_s_under_sl", .s = 8, .c = 16, .k = 4, .d = 3 },
-        .{ .name = "c4_gy_65535_ok", .s = 65535 * 32, .c = 16, .k = 4, .d = 1 },
-        .{ .name = "c4_gy_65536_grid_y_limit", .s = 65536 * 32, .c = 16, .k = 4, .d = 1 },
+    //    k_size in {1,2,4,5(uncalled),8(uncalled),9}, seq_len vs state_len=(k-1)*d,
+    //    grid-y dilation*n_blk at 65535/65536, grid-z batch at 65535/65536
+    const c4_specs = [_]struct { name: []const u8, b: i32, s: i32, c: i32, k: i32, d: i32 }{
+        .{ .name = "c4_k2_at_sl_ok", .b = 1, .s = 3, .c = 4, .k = 2, .d = 3 },
+        .{ .name = "c4_k4_at_sl_ok", .b = 1, .s = 9, .c = 16, .k = 4, .d = 3 },
+        .{ .name = "c4_k5_uncalled", .b = 1, .s = 12, .c = 16, .k = 5, .d = 3 },
+        .{ .name = "c4_k8_uncalled", .b = 1, .s = 14, .c = 16, .k = 8, .d = 2 },
+        .{ .name = "c4_k1_under", .b = 1, .s = 4, .c = 16, .k = 1, .d = 1 },
+        .{ .name = "c4_k9_over", .b = 1, .s = 20, .c = 16, .k = 9, .d = 1 },
+        .{ .name = "c4_s_under_sl", .b = 1, .s = 8, .c = 16, .k = 4, .d = 3 },
+        .{ .name = "c4_gy_65535_ok", .b = 1, .s = 65535 * 32, .c = 16, .k = 4, .d = 1 },
+        .{ .name = "c4_gy_65536_grid_y_limit", .b = 1, .s = 65536 * 32, .c = 16, .k = 4, .d = 1 },
+        .{ .name = "c4_b_65535_ok", .b = 65535, .s = 10, .c = 16, .k = 4, .d = 3 },
+        .{ .name = "c4_b_65536_grid_z_limit", .b = 65536, .s = 10, .c = 16, .k = 4, .d = 3 },
     };
     for (c4_specs) |s| {
         const sl = @max((s.k - 1) * s.d, 1);
-        const v1_why = v1.refusalDilatedConvV2(1, s.s, s.c, s.k, s.d);
+        const v1_why = v1.refusalDilatedConvV2(s.b, s.s, s.c, s.k, s.d);
         const f: oc.Facts(pe.C4Arg) = .init(.{
             .prev_state = null,
-            .gvn = makeFacts(&.{ 1, s.s, s.c }, .bfloat16, 1),
-            .stream_gv = makeFacts(&.{ 1, s.s, s.c }, .bfloat16, 2),
+            .gvn = makeFacts(&.{ s.b, s.s, s.c }, .bfloat16, 1),
+            .stream_gv = makeFacts(&.{ s.b, s.s, s.c }, .bfloat16, 2),
             .conv_w = makeFacts(&.{ s.c, @max(s.k, 1) }, .bfloat16, 3),
-            .out = makeFacts(&.{ 1, s.s, s.c }, .bfloat16, 4),
-            .new_state = makeFacts(&.{ 1, sl, s.c }, .bfloat16, 5),
+            .out = makeFacts(&.{ s.b, s.s, s.c }, .bfloat16, 4),
+            .new_state = makeFacts(&.{ s.b, sl, s.c }, .bfloat16, 5),
         });
         cases[n] = mkCase(s.name, v1_why, oc.validate(&pe.C4_CONTRACT, .metal, &f, .{
             .k_size = @intCast(@max(s.k, 0)), .dilation = @intCast(@max(s.d, 0)),
@@ -318,10 +325,34 @@ test "refusal-parity: family 2 ple_ext (19 served graphs) boundary grid" {
             .reason = "v2 caps C2 grid.y (seq_len) at 65535; v1 has no explicit grid-y cap",
         },
         .{
+            .name = "c2_b_65536_grid_z_limit",
+            .v1_ok = true,
+            .v2_ok = false,
+            .reason = "v2 caps C2 grid.z (batch) at 65535; v1 has no explicit grid-z cap",
+        },
+        .{
+            .name = "c4_k5_uncalled",
+            .v1_ok = true,
+            .v2_ok = false,
+            .reason = "v1 accepts C4 K=5..8, but all callers (plugins/qwen4_hint8/src/ple.zig:587,719) use K=4; C4 k8 graphs omitted",
+        },
+        .{
+            .name = "c4_k8_uncalled",
+            .v1_ok = true,
+            .v2_ok = false,
+            .reason = "v1 accepts C4 K=5..8, but all callers (plugins/qwen4_hint8/src/ple.zig:587,719) use K=4; C4 k8 graphs omitted",
+        },
+        .{
             .name = "c4_gy_65536_grid_y_limit",
             .v1_ok = true,
             .v2_ok = false,
             .reason = "v2 caps C4 grid.y (dilation * n_blk) at 65535; v1 has no explicit grid-y cap",
+        },
+        .{
+            .name = "c4_b_65536_grid_z_limit",
+            .v1_ok = true,
+            .v2_ok = false,
+            .reason = "v2 caps C4 grid.z (batch) at 65535; v1 has no explicit grid-z cap",
         },
         .{
             .name = "c6_noprev_map_lin_uncalled",
