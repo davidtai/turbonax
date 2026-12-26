@@ -512,6 +512,32 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_refusal_grid_test.step);
     step.dependOn(&run_refusal_grid_test.step);
 
+    // Pure-Zig BF16 MoE Decode v1-vs-v2 refusal-parity host test (uses shared `groups/common/refusal_grid.zig`).
+    const v1_bf16_moe_refusal_mod = b.createModule(.{
+        .root_source_file = b.path("src/w8a8/bf16_moe_refusal.zig"),
+        .target = host_target,
+        .optimize = optimize,
+    });
+    const bf16_moe_decode_refusal_test = addStrictTest(b, .{
+        .name = "turbonax-bf16-moe-decode-refusal-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/bf16_moe_decode_refusal_test.zig"),
+            .target = host_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "refusal_grid", .module = refusal_grid_mod },
+                .{ .name = "v1_bf16_moe_refusal", .module = v1_bf16_moe_refusal_mod },
+                .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            },
+        }),
+    });
+    const run_bf16_moe_decode_refusal = b.addRunArtifact(bf16_moe_decode_refusal_test);
+    const bf16_moe_decode_refusal_step = b.step("bf16-moe-decode-refusal-test", "Run BF16 MoE decode v1-vs-v2 refusal parity host test");
+    bf16_moe_decode_refusal_step.dependOn(&run_bf16_moe_decode_refusal.step);
+    v2_step.dependOn(&run_bf16_moe_decode_refusal.step);
+    step.dependOn(&run_bf16_moe_decode_refusal.step);
+
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{
         "python3",
@@ -1607,6 +1633,44 @@ pub fn build(b: *std.Build) void {
     const run_bf16_moe_det_gate = b.addRunArtifact(bf16_moe_det_gate_test);
     run_bf16_moe_det_gate.has_side_effects = true;
     gpu_bf16_moe_det_gate_step.dependOn(&run_bf16_moe_det_gate.step);
+
+    // BF16 MoE Decode (`src/w8a8/bf16_moe.metal`, all 26 S1/S2 graphs) GPU 0-ULP Parity, Mutants & `-Dmicrobench` Speed Gate
+    const bf16_moe_decode_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_bf16_moe_decode_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    bf16_moe_decode_gate_mod.addAnonymousImport("v1_bf16_moe_metal", .{ .root_source_file = b.path("src/w8a8/bf16_moe.metal") });
+    const bf16_moe_decode_parity_test = addStrictTest(b, .{
+        .name = "turbonax-bf16-moe-decode-parity",
+        .root_module = bf16_moe_decode_gate_mod,
+        .filters = &.{"gpu-bf16-moe-decode-parity:"},
+    });
+    const bf16_moe_decode_gate_test = addStrictTest(b, .{
+        .name = "turbonax-bf16-moe-decode-gate",
+        .root_module = bf16_moe_decode_gate_mod,
+        .filters = &.{"gpu-bf16-moe-decode-abba:"},
+    });
+    const gpu_bf16_moe_decode_compile_step = b.step("gpu-bf16-moe-decode-compile", "Compile BF16 MoE decode GPU parity and speed gate binaries");
+    gpu_bf16_moe_decode_compile_step.dependOn(&bf16_moe_decode_parity_test.step);
+    gpu_bf16_moe_decode_compile_step.dependOn(&bf16_moe_decode_gate_test.step);
+
+    const gpu_bf16_moe_decode_parity_step = b.step("gpu-bf16-moe-decode-parity", "Run BF16 MoE decode GPU 0-ULP parity across all 3 served graphs + 2 kernel mutants");
+    const run_bf16_moe_decode_parity = b.addRunArtifact(bf16_moe_decode_parity_test);
+    run_bf16_moe_decode_parity.has_side_effects = true;
+    gpu_bf16_moe_decode_parity_step.dependOn(&run_bf16_moe_decode_parity.step);
+
+    const gpu_bf16_moe_decode_gate_step = b.step("gpu-bf16-moe-decode-gate", "Run BF16 MoE decode standard -Dmicrobench paired speed gate");
+    const run_bf16_moe_decode_gate = b.addRunArtifact(bf16_moe_decode_gate_test);
+    run_bf16_moe_decode_gate.has_side_effects = true;
+    gpu_bf16_moe_decode_gate_step.dependOn(&run_bf16_moe_decode_gate.step);
 
     // MLX-Exact Two-Launch oQ4e MoE Decode (`M = 1..16`) GPU 0-ULP Parity, 6 Mutants & M5 Ultra Speed Gate
     const oq4e_moe_decode_gate_mod = b.createModule(.{

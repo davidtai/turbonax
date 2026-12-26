@@ -5,6 +5,33 @@
 const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
+const refusal = @import("bf16_moe_refusal.zig");
+
+fn toRefusalDType(dt: mlx.mlx_dtype) refusal.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        .int8 => .int8,
+        .uint8 => .uint8,
+        .int32 => .int32,
+        .uint32 => .uint32,
+        else => .other,
+    };
+}
+
+fn toRefusalDesc(a: mlx.mlx_array, buf: *[8]i32) refusal.ArrayDesc {
+    if (a.ctx == null) return .{ .shape = &.{}, .dtype = .other };
+    const sh = mlx.getShape(a);
+    if (sh.len > buf.len) return .{ .shape = &.{}, .dtype = toRefusalDType(mlx.mlx_array_dtype(a)) };
+    for (sh, 0..) |d, i| buf[i] = @intCast(d);
+    return .{ .shape = buf[0..sh.len], .dtype = toRefusalDType(mlx.mlx_array_dtype(a)) };
+}
+
+fn optRefusalDesc(opt: ?mlx.mlx_array, buf: *[8]i32) ?refusal.ArrayDesc {
+    const a = opt orelse return null;
+    return toRefusalDesc(a, buf);
+}
 
 pub const SOURCE = @embedFile("bf16_moe.metal");
 
@@ -68,10 +95,19 @@ pub fn moeGemvBf16Stage1Swiglu(
     topk: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (total_pairs < 1 or inter < 1 or k < 256 or @rem(k, 256) != 0 or topk < 1) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16) return error.TurboNaxBadShape;
+    var xb: [8]i32 = undefined;
+    var wb: [8]i32 = undefined;
+    var ib: [8]i32 = undefined;
+    if (refusal.refusalS1(
+        toRefusalDesc(x, &xb),
+        toRefusalDesc(w, &wb),
+        toRefusalDesc(inds, &ib),
+        total_pairs,
+        inter,
+        k,
+        topk,
+    ) != null) return error.TurboNaxBadShape;
     const ind_dt = mlx.mlx_array_dtype(inds);
-    if (ind_dt != .uint32 and ind_dt != .int32) return error.TurboNaxBadShape;
 
     const kern = try getStage1Kernel();
     const key = Stage1CfgKey{ .total_pairs = total_pairs, .inter = inter, .k = k, .topk = topk, .ind_dt = ind_dt };
@@ -122,22 +158,31 @@ fn launchBf16Stage2Wsum(
     topk: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (m_rows < 1 or topk < 1 or k_out < 1 or inter < 256 or @rem(inter, 256) != 0) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_dtype(act) != .bfloat16 or mlx.mlx_array_dtype(w_dn) != .bfloat16) return error.TurboNaxBadShape;
+    var ab: [8]i32 = undefined;
+    var wb: [8]i32 = undefined;
+    var ib: [8]i32 = undefined;
+    var sb: [8]i32 = undefined;
+    var shb: [8]i32 = undefined;
+    var gtb: [8]i32 = undefined;
+    if (refusal.refusalS2(
+        toRefusalDesc(act, &ab),
+        toRefusalDesc(w_dn, &wb),
+        toRefusalDesc(inds, &ib),
+        toRefusalDesc(scores, &sb),
+        optRefusalDesc(shared_opt, &shb),
+        optRefusalDesc(gate_opt, &gtb),
+        m_rows,
+        k_out,
+        inter,
+        topk,
+    ) != null) return error.TurboNaxBadShape;
     const ind_dt = mlx.mlx_array_dtype(inds);
-    if (ind_dt != .uint32 and ind_dt != .int32) return error.TurboNaxBadShape;
     const sc_dt = mlx.mlx_array_dtype(scores);
-    if (sc_dt != .float32 and sc_dt != .bfloat16 and sc_dt != .float16) return error.TurboNaxBadShape;
 
     const with_shared = shared_opt != null and gate_opt != null;
     var gate_1d = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate_1d);
     if (with_shared) {
-        const sh_dt = mlx.mlx_array_dtype(shared_opt.?);
-        const gt_dt = mlx.mlx_array_dtype(gate_opt.?);
-        if (sh_dt != .bfloat16 or (gt_dt != .float32 and gt_dt != .bfloat16 and gt_dt != .float16)) {
-            return error.TurboNaxBadShape;
-        }
         try mlx.check(mlx.mlx_reshape(&gate_1d, gate_opt.?, &[_]c_int{m_rows}, 1, s));
     }
 
