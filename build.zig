@@ -1658,9 +1658,6 @@ pub fn build(b: *std.Build) void {
     pkg_e_gate_mod.addAnonymousImport("v1_bf16_moe_metal", .{ .root_source_file = b.path("src/w8a8/bf16_moe.metal") });
     pkg_e_gate_mod.addAnonymousImport("v1_hint8_moe_metal", .{ .root_source_file = b.path("src/w8a8/hint8_moe.metal") });
     pkg_e_gate_mod.addAnonymousImport("v1_rq_metal", .{ .root_source_file = b.path("src/w8a8/rq.metal") });
-    pkg_e_gate_mod.addAnonymousImport("v1_w8a8_gemm_body_metal", .{ .root_source_file = b.path("src/w8a8/w8a8_gemm_body.metal") });
-    pkg_e_gate_mod.addAnonymousImport("v1_w8a8_epi_plain_metal", .{ .root_source_file = b.path("src/w8a8/w8a8_epi_plain.metal") });
-    pkg_e_gate_mod.addAnonymousImport("v1_w8a8_epi_swiglu_metal", .{ .root_source_file = b.path("src/w8a8/w8a8_epi_swiglu.metal") });
     pkg_e_gate_mod.addAnonymousImport("v1_w8a8_fold_metal", .{ .root_source_file = b.path("src/w8a8/w8a8_fold.metal") });
     pkg_e_gate_mod.addAnonymousImport("v1_w8a8_quant_metal", .{ .root_source_file = b.path("src/w8a8/w8a8_quant.metal") });
     pkg_e_gate_mod.addAnonymousImport("v1_gemm_metal", .{ .root_source_file = b.path("src/kernels/gemm.metal") });

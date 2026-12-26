@@ -320,7 +320,7 @@ const PREFIX_ALLOCA_BUDGETS = [_]PrefixAllocaBudget{
     // matching v1 (`w8a8_fold.metal`, `gemm.metal` MODE 2, `hint8_nax_narrow.metal`, `hint8_decode_narrow.metal`),
     // pinned to the exact IR array type (`w8a8_gemm_body` and `gemm.metal` MODE 0/1 enforce 0 allocas).
     .{ .prefix = "dense_fold_smem_", .count = 1, .pinned_type = " = alloca [32 x float]," },
-    .{ .prefix = "dense_fext_", .count = 1, .pinned_type = " = alloca [32 x float]," },
+    .{ .prefix = "dense_fext_", .count = 2, .pinned_type = " = alloca [32 x float]," },
     .{ .prefix = "dense_nf_", .count = 1, .pinned_type = " = alloca [32 x float]," },
     .{ .prefix = "dense_narrow_ext_16x32", .count = 1, .pinned_type = " = alloca [16 x float]," },
     .{ .prefix = "dense_narrow_ext_16x64", .count = 1, .pinned_type = " = alloca [32 x float]," },

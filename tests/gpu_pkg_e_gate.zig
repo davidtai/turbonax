@@ -27,11 +27,16 @@ const v1_hint8_gemv = @embedFile("v1_hint8_gemv_metal");
 const v1_hint8_decode = @embedFile("v1_hint8_decode_metal");
 const v1_hint8_nax_narrow = @embedFile("v1_hint8_nax_narrow_metal");
 const v1_hint8_decode_narrow = @embedFile("v1_hint8_decode_narrow_metal");
-const v1_w8a8_gemm_body = @embedFile("v1_w8a8_gemm_body_metal");
-const v1_w8a8_epi_plain = @embedFile("v1_w8a8_epi_plain_metal");
-const v1_w8a8_epi_swiglu = @embedFile("v1_w8a8_epi_swiglu_metal");
 const v1_w8a8_fold = @embedFile("v1_w8a8_fold_metal");
 const v1_gemm = @embedFile("v1_gemm_metal");
+
+/// Independent v1 `INVB` computation (`float(1.0 / sqrt(double(H)))`), matching `src/w8a8/w8a8_block_f64.zig`
+/// without sharing the v2 dispatcher helper.
+fn v1InvSqrtBits(h: u32) u32 {
+    if (h == 0) return 0;
+    const inv: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(h))));
+    return @bitCast(inv);
+}
 
 const CompiledV1 = struct {
     gen: qs.custom_kernel.GeneratedKernel,
@@ -104,6 +109,12 @@ fn allocZero(arena: *qs.Arena, shape: []const usize, dtype: qs.DType) !qs.Tensor
 fn fillSentinel(t: qs.Tensor, byte: u8) void {
     const p: [*]u8 = @ptrCast(t.hostPtr().?);
     @memset(p[0..t.nbytes()], byte);
+}
+
+fn allocSentinel(arena: *qs.Arena, shape: []const usize, dtype: qs.DType, byte: u8) !qs.Tensor {
+    const t = try allocZero(arena, shape, dtype);
+    fillSentinel(t, byte);
+    return t;
 }
 
 fn fillBf16Rand(t: qs.Tensor, seed: u64, scale: f32) void {
@@ -375,9 +386,11 @@ test "gpu-pkg-e-parity: 1 bf16_moe ALL 26 graphs + tails + INTER=512 + TOPK>16 +
         try runBf16MoeS2Case(alloc, &ctx, &arena, row.id, row, 4, 261, 512, 4, 6, 2000 + idx * 10);
     }
 
-    // 1c. S2 general K-loop (INTER=768 != 512, TOPK=4 <= 16) and TOPK>16 no-SMEM fallback (TOPK=20)
+    // 1c. S2 general K-loop (INTER=768 != 512, TOPK=4 <= 16), exact TOPK=16 SMEM boundary, and TOPK>16 fallback (TOPK=20)
     try arena.reset();
     try runBf16MoeS2Case(alloc, &ctx, &arena, "bf16_moe_s2_general_inter768", nax_bf16.bf16_moe_decode.S2_GRAPH_TABLE[0], 2, 261, 768, 4, 6, 3100);
+    try arena.reset();
+    try runBf16MoeS2Case(alloc, &ctx, &arena, "bf16_moe_s2_topk16_boundary", nax_bf16.bf16_moe_decode.S2_GRAPH_TABLE[0], 2, 261, 512, 16, 20, 3150);
     try arena.reset();
     try runBf16MoeS2Case(alloc, &ctx, &arena, "bf16_moe_s2_topk20_fallback", nax_bf16.bf16_moe_decode.S2_GRAPH_TABLE[6], 2, 261, 256, 20, 24, 3200);
 
@@ -394,8 +407,8 @@ test "gpu-pkg-e-parity: 1 bf16_moe ALL 26 graphs + tails + INTER=512 + TOPK>16 +
         const x = try allocZero(&arena, &.{ 2, 512 }, .bfloat16);
         const w = try allocZero(&arena, &.{ 4, 512, 512 }, .bfloat16);
         const inds = try allocZero(&arena, &.{ 2, 4 }, .uint32);
-        const act_ok = try allocZero(&arena, &.{ 8, 256 }, .bfloat16);
-        const act_mut = try allocZero(&arena, &.{ 8, 256 }, .bfloat16);
+        const act_ok = try allocSentinel(&arena, &.{ 8, 256 }, .bfloat16, 0xA5);
+        const act_mut = try allocSentinel(&arena, &.{ 8, 256 }, .bfloat16, 0x5A);
         fillBf16Rand(x, 4100, 0.5);
         fillBf16Rand(w, 4101, 0.25);
         fillExpertInds(inds, 4, 4102);
@@ -437,8 +450,8 @@ test "gpu-pkg-e-parity: 1 bf16_moe ALL 26 graphs + tails + INTER=512 + TOPK>16 +
         const w_dn = try allocZero(&arena, &.{ 4, 256, 512 }, .bfloat16);
         const inds = try allocZero(&arena, &.{8}, .uint32);
         const scores = try allocZero(&arena, &.{8}, .float32);
-        const out_ok = try allocZero(&arena, &.{ 2, 256 }, .bfloat16);
-        const out_mut = try allocZero(&arena, &.{ 2, 256 }, .bfloat16);
+        const out_ok = try allocSentinel(&arena, &.{ 2, 256 }, .bfloat16, 0xA5);
+        const out_mut = try allocSentinel(&arena, &.{ 2, 256 }, .bfloat16, 0x5A);
         fillBf16Rand(act, 4200, 0.5);
         fillBf16Rand(w_dn, 4201, 0.25);
         fillExpertInds(inds, 4, 4202);
@@ -717,11 +730,11 @@ test "gpu-pkg-e-parity: 2 ple_ext ALL 26 graphs (modes 1/2/3/4/6) + ROW_MAP + ke
         try expectBitExact(row.id, out_v1, out_v2);
     }
 
-    // 2d. ALL 4 Mode 4 V2 DilatedConv graphs (`np`/`p` x `k4`/`k8`)
+    // 2d. ALL 4 Mode 4 V2 DilatedConv graphs (`np`/`p` x `k4`/`k8`, exercising exact K_SIZE=8 max)
     for (hc.ple_ext.C4_TABLE, 0..) |row, idx| {
         try arena.reset();
         const batch: u32 = 2;
-        const k_size: u32 = if (row.k_max == 4) 4 else 6;
+        const k_size: u32 = if (row.k_max == 4) 4 else 8;
         const dilation: u32 = 3;
         const state_len: u32 = (k_size - 1) * dilation;
         const seq_len: u32 = state_len + 40; // spans > 1 T_TILE=32
@@ -745,7 +758,7 @@ test "gpu-pkg-e-parity: 2 ple_ext ALL 26 graphs (modes 1/2/3/4/6) + ROW_MAP + ke
         fillSentinel(out_v2, 0x5A);
         fillSentinel(ns_v2, 0x5A);
 
-        // v1 launch grid from src/qwen4/ple.zig:654: (ceil((c_tot/4)/256)*256, dilation*ceil(seq_len/(32*dilation)), batch)
+        // v1 launch grid from src/qwen4/ple.zig:766: (ceil((c_tot/4)/256)*256, dilation*ceil(seq_len/(32*dilation)), batch)
         const n_tg_x = ((c_tot / 4) + 255) / 256;
         const n_blk = (seq_len + 32 * dilation - 1) / (32 * dilation);
         const v1_ins = [_]qs.Tensor{ if (row.has_prev) prev_s else gvn, gvn, sgv, cw };
@@ -823,7 +836,7 @@ test "gpu-pkg-e-parity: 2 ple_ext ALL 26 graphs (modes 1/2/3/4/6) + ROW_MAP + ke
             .{ .name = "C_TOT", .value = .{ .int = @intCast(c_tot) } },
             .{ .name = "STATE_LEN", .value = .{ .int = @intCast(state_len) } },
         };
-        // v1 launch grid from src/qwen4/ple.zig:553: (ceil((c_tot/4)/256)*256, state_len, batch), TG=(256,1,1)
+        // v1 launch grid from src/qwen4/ple.zig:595: (ceil((c_tot/4)/256)*256, state_len, batch), TG=(256,1,1)
         var c6 = if (row.has_map)
             try compileV1(alloc, &ctx, row.id, &.{ "prev_conv", "gvn", "path_lens", "row_map" }, &.{"next_conv"}, hdr, v1_ple, &v1_ins4, &v1_outs, &targs)
         else
@@ -863,10 +876,10 @@ test "gpu-pkg-e-parity: 2 ple_ext ALL 26 graphs (modes 1/2/3/4/6) + ROW_MAP + ke
         const nk = try allocZero(&arena, &.{ 4, 512 }, .bfloat16);
         const nq = try allocZero(&arena, &.{ 4, 512 }, .bfloat16);
         const nc = try allocZero(&arena, &.{ 4, 512 }, .bfloat16);
-        const gv_ok = try allocZero(&arena, &.{ 2, 4 * 512 }, .bfloat16);
-        const gvn_ok = try allocZero(&arena, &.{ 2, 4 * 512 }, .bfloat16);
-        const gv_mut = try allocZero(&arena, &.{ 2, 4 * 512 }, .bfloat16);
-        const gvn_mut = try allocZero(&arena, &.{ 2, 4 * 512 }, .bfloat16);
+        const gv_ok = try allocSentinel(&arena, &.{ 2, 4 * 512 }, .bfloat16, 0xA5);
+        const gvn_ok = try allocSentinel(&arena, &.{ 2, 4 * 512 }, .bfloat16, 0xA5);
+        const gv_mut = try allocSentinel(&arena, &.{ 2, 4 * 512 }, .bfloat16, 0x5A);
+        const gvn_mut = try allocSentinel(&arena, &.{ 2, 4 * 512 }, .bfloat16, 0x5A);
         fillBf16Rand(key_in, 7900, 0.5);
         fillBf16Rand(val_in, 7901, 0.5);
         fillBf16Rand(st_in, 7902, 0.5);
@@ -902,6 +915,46 @@ test "gpu-pkg-e-parity: 2 ple_ext ALL 26 graphs (modes 1/2/3/4/6) + ROW_MAP + ke
             }
         }.go, .{ mut_pso, sp_mut });
         try expectNotEqualBytes("ple_gn_code_mutant", gv_ok, gv_mut);
+
+        // Mutant 2: PleDilatedConvV2Core (`C4_TABLE[0]`) negate conv accumulator before SiLU+add
+        try arena.reset();
+        const gvn_c = try allocZero(&arena, &.{ 2, 16, 512 }, .bfloat16);
+        const sgv_c = try allocZero(&arena, &.{ 2, 16, 512 }, .bfloat16);
+        const cw_c = try allocZero(&arena, &.{ 512, 4 }, .bfloat16);
+        const out_c_ok = try allocSentinel(&arena, &.{ 2, 16, 512 }, .bfloat16, 0xA5);
+        const ns_c_ok = try allocSentinel(&arena, &.{ 2, 9, 512 }, .bfloat16, 0xA5);
+        const out_c_mut = try allocSentinel(&arena, &.{ 2, 16, 512 }, .bfloat16, 0x5A);
+        const ns_c_mut = try allocSentinel(&arena, &.{ 2, 9, 512 }, .bfloat16, 0x5A);
+        fillBf16Rand(gvn_c, 7950, 0.5);
+        fillBf16Rand(sgv_c, 7951, 0.5);
+        fillBf16Rand(cw_c, 7952, 0.4);
+        const sp_c4: hc.ple_ext.PleDilatedConvV2Spec = .{
+            .prev_state = null, .gvn = gvn_c, .stream_gv = sgv_c, .conv_w = cw_c,
+            .out = out_c_ok, .new_state = ns_c_ok, .k_size = 4, .dilation = 3,
+        };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: hc.ple_ext.PleDilatedConvV2Spec) !void {
+                _ = try hc.ple_ext.encodePleDilatedConvV2(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp_c4 });
+        var fc_c4: qs.FnConstants = .{};
+        try fc_c4.putInt32(3, 512);
+        try fc_c4.putInt32(4, 9);
+        try fc_c4.putInt32(5, 4);
+        try fc_c4.putInt32(6, 3);
+        const mut_c4_pso = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, hc.ple_ext.C4_TABLE[0].bundle,
+            &fc_c4, "ple_silu_add4(acc, sgv4)", "ple_silu_add4(-acc, sgv4)",
+        );
+        var sp_c4_mut = sp_c4;
+        sp_c4_mut.out = out_c_mut;
+        sp_c4_mut.new_state = ns_c_mut;
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: hc.ple_ext.PleDilatedConvV2Spec) !void {
+                _ = try hc.ple_ext.encodePleDilatedConvV2WithPso(enc, pso, s);
+            }
+        }.go, .{ mut_c4_pso, sp_c4_mut });
+        try expectNotEqualBytes("ple_conv_v2_code_mutant", out_c_ok, out_c_mut);
     }
 }
 
@@ -928,10 +981,10 @@ fn runSmallMRfCase(
     seed: u64,
 ) !void {
     const x = try allocZero(arena, &.{ m, k }, x_dt);
-    const q1 = try allocZero(arena, &.{ m, k }, .int8);
-    const s1 = try allocZero(arena, &.{m}, .float32);
-    const q2 = try allocZero(arena, &.{ m, k }, .int8);
-    const s2 = try allocZero(arena, &.{m}, .float32);
+    const q1 = try allocSentinel(arena, &.{ m, k }, .int8, 0xA5);
+    const s1 = try allocSentinel(arena, &.{m}, .float32, 0xA5);
+    const q2 = try allocSentinel(arena, &.{ m, k }, .int8, 0x5A);
+    const s2 = try allocSentinel(arena, &.{m}, .float32, 0x5A);
     fillFloatByDType(x, seed, 2.0);
 
     const nb = k / 256;
@@ -972,10 +1025,10 @@ fn runSmallMB256Case(
 ) !void {
     const nb = k / 256;
     const x = try allocZero(arena, &.{ m, k }, x_dt);
-    const q1 = try allocZero(arena, &.{ m, k }, .int8);
-    const s1 = try allocZero(arena, &.{ m, nb }, .float32);
-    const q2 = try allocZero(arena, &.{ m, k }, .int8);
-    const s2 = try allocZero(arena, &.{ m, nb }, .float32);
+    const q1 = try allocSentinel(arena, &.{ m, k }, .int8, 0xA5);
+    const s1 = try allocSentinel(arena, &.{ m, nb }, .float32, 0xA5);
+    const q2 = try allocSentinel(arena, &.{ m, k }, .int8, 0x5A);
+    const s2 = try allocSentinel(arena, &.{ m, nb }, .float32, 0x5A);
     fillFloatByDType(x, seed, 2.0);
 
     const v1_ins = [_]qs.Tensor{x};
@@ -1014,12 +1067,12 @@ fn runQuantGenCase(
 ) !void {
     const x = try allocZero(arena, &.{ m, k }, x_dt);
     const sgn = try allocZero(arena, &.{k}, .float32);
-    const q1 = try allocZero(arena, &.{ m, k }, .int8);
-    const q2 = try allocZero(arena, &.{ m, k }, .int8);
-    const s1 = if (b_val == 0) try allocZero(arena, &.{m}, .float32) else try allocZero(arena, &.{ k / b_val, m }, .float32);
-    const s2 = if (b_val == 0) try allocZero(arena, &.{m}, .float32) else try allocZero(arena, &.{ k / b_val, m }, .float32);
-    const r1: ?qs.Tensor = if (rot_dt) |rd| try allocZero(arena, &.{ m, k }, rd) else null;
-    const r2: ?qs.Tensor = if (rot_dt) |rd| try allocZero(arena, &.{ m, k }, rd) else null;
+    const q1 = try allocSentinel(arena, &.{ m, k }, .int8, 0xA5);
+    const q2 = try allocSentinel(arena, &.{ m, k }, .int8, 0x5A);
+    const s1 = if (b_val == 0) try allocSentinel(arena, &.{m}, .float32, 0xA5) else try allocSentinel(arena, &.{ k / b_val, m }, .float32, 0xA5);
+    const s2 = if (b_val == 0) try allocSentinel(arena, &.{m}, .float32, 0x5A) else try allocSentinel(arena, &.{ k / b_val, m }, .float32, 0x5A);
+    const r1: ?qs.Tensor = if (rot_dt) |rd| try allocSentinel(arena, &.{ m, k }, rd, 0xA5) else null;
+    const r2: ?qs.Tensor = if (rot_dt) |rd| try allocSentinel(arena, &.{ m, k }, rd, 0x5A) else null;
     fillFloatByDType(x, seed, 2.0);
     fillSignTable(sgn);
 
@@ -1033,7 +1086,7 @@ fn runQuantGenCase(
         else => m * 256,
     };
     const grid_y: u32 = if (b_val > 0) (nseg + 7) / 8 else 1;
-    const invb: u32 = quant.pkg_e_dispatch.invSqrtBits(h_val);
+    const invb: u32 = v1InvSqrtBits(h_val);
     const v1_ins = [_]qs.Tensor{ x, sgn };
 
     var hdr_buf: [96]u8 = undefined;
@@ -1096,12 +1149,12 @@ fn runRotGenCase(
     seed: u64,
 ) !void {
     const x = try allocZero(arena, &.{ m, k }, x_dt);
-    const xr1 = try allocZero(arena, &.{ m, k }, out_dt);
-    const xr2 = try allocZero(arena, &.{ m, k }, out_dt);
+    const xr1 = try allocSentinel(arena, &.{ m, k }, out_dt, 0xA5);
+    const xr2 = try allocSentinel(arena, &.{ m, k }, out_dt, 0x5A);
     fillFloatByDType(x, seed, 2.0);
 
     const nb = k / h_blk;
-    const invb = quant.pkg_e_dispatch.invSqrtBits(h_blk);
+    const invb = v1InvSqrtBits(h_blk);
     const v1_ins = [_]qs.Tensor{x};
     const v1_outs = [_]qs.Tensor{xr1};
     const targs = [_]qs.custom_kernel.TemplateBinding{
@@ -1142,10 +1195,10 @@ test "gpu-pkg-e-parity: family 3 (quant: SmallMRf, SmallMB256, QuantGeneral, Hin
         const K: u32 = 1024;
         const nb = K / 256;
         const x = try allocZero(&arena, &.{ M, K }, .bfloat16);
-        const q_rq = try allocZero(&arena, &.{ M, K }, .int8);
-        const s_rq = try allocZero(&arena, &.{M}, .float32);
-        const q_v2 = try allocZero(&arena, &.{ M, K }, .int8);
-        const s_v2 = try allocZero(&arena, &.{M}, .float32);
+        const q_rq = try allocSentinel(&arena, &.{ M, K }, .int8, 0xA5);
+        const s_rq = try allocSentinel(&arena, &.{M}, .float32, 0xA5);
+        const q_v2 = try allocSentinel(&arena, &.{ M, K }, .int8, 0x5A);
+        const s_v2 = try allocSentinel(&arena, &.{M}, .float32, 0x5A);
         fillBf16Rand(x, 3001, 2.0);
 
         const rq_body =
@@ -1228,13 +1281,17 @@ test "gpu-pkg-e-parity: family 3 (quant: SmallMRf, SmallMB256, QuantGeneral, Hin
         try runQuantGenCase(alloc, &ctx, &arena, "qgen_fast2_m6", .float32, null, 6, 512, 256, 256, 2, 3405);
     }
 
-    // 3e. 100% of ROT_GEN_TABLE (27/27 graphs: all 24 new + 3 existing generic H=256)
+    // 3e. 100% of ROT_GEN_TABLE (27/27 graphs: all 24 new + 3 existing generic H=256) + K=16640 > 16384 splitmix fallback
     for (quant.pkg_e_dispatch.ROT_GEN_TABLE, 0..) |row, idx| {
         try arena.reset();
         var lbl: [64]u8 = undefined;
         const name = try std.fmt.bufPrint(&lbl, "rot_gen_{d}", .{idx});
         // Use nb = 5 (> 4 SGs/TG) to exercise multi-TG grid X and M=3 for multi-row grid Y
         try runRotGenCase(alloc, &ctx, &arena, name, row.x_dt, row.out_dt, row.h_blk, 3, row.h_blk * 5, 3500 + idx);
+    }
+    {
+        try arena.reset();
+        try runRotGenCase(alloc, &ctx, &arena, "rot_gen_k16640_splitmix", .bfloat16, .bfloat16, 256, 2, 16640, 3599);
     }
 
     // 3f. Real compiled kernel-code mutants for Family 3 (SmallMRf, QuantGeneral, Hint8Rot)
@@ -1243,12 +1300,12 @@ test "gpu-pkg-e-parity: family 3 (quant: SmallMRf, SmallMB256, QuantGeneral, Hin
         var mut_cache = qs.PipelineCache.init(alloc);
         defer mut_cache.deinit();
 
-        // Mutant 1: QuantSmallMRfCore corrupt `127.0f` -> `126.0f`
+        // Mutant 1: QuantGeneralCore (SmallMRf RF path) corrupt `divide(a_row, 127.0f)` -> `divide(a_row, 126.0f)`
         const x = try allocZero(&arena, &.{ 2, 512 }, .bfloat16);
-        const q_ok = try allocZero(&arena, &.{ 2, 512 }, .int8);
-        const s_ok = try allocZero(&arena, &.{2}, .float32);
-        const q_mut = try allocZero(&arena, &.{ 2, 512 }, .int8);
-        const s_mut = try allocZero(&arena, &.{2}, .float32);
+        const q_ok = try allocSentinel(&arena, &.{ 2, 512 }, .int8, 0xA5);
+        const s_ok = try allocSentinel(&arena, &.{2}, .float32, 0xA5);
+        const q_mut = try allocSentinel(&arena, &.{ 2, 512 }, .int8, 0x5A);
+        const s_mut = try allocSentinel(&arena, &.{2}, .float32, 0x5A);
         fillBf16Rand(x, 3600, 2.0);
         const sp_rf: quant.QuantSmallMRfSpec = .{ .x = x, .q = q_ok, .s = s_ok };
         try runOne(&ctx, struct {
@@ -1259,7 +1316,7 @@ test "gpu-pkg-e-parity: family 3 (quant: SmallMRf, SmallMB256, QuantGeneral, Hin
         const fc_rf = try quant.pkg_e_dispatch.makeSmallMRfFnConstants(512, 2);
         const pso_rf_mut = try compileMutatedKernel(
             alloc, ctx.dev, &mut_cache, quant.pkg_e_dispatch.SMALLM_RF_TABLE[0].bundle,
-            &fc_rf, "divide(amax, 127.0f)", "divide(amax, 126.0f)",
+            &fc_rf, "divide(a_row, 127.0f)", "divide(a_row, 126.0f)",
         );
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: quant.QuantSmallMRfSpec) !void {
@@ -1270,9 +1327,11 @@ test "gpu-pkg-e-parity: family 3 (quant: SmallMRf, SmallMB256, QuantGeneral, Hin
 
         // Mutant 2: QuantGeneralCore corrupt `127.0f` -> `126.0f`
         const sgn = try allocZero(&arena, &.{512}, .float32);
-        const s_g_ok = try allocZero(&arena, &.{ 2, 2 }, .float32);
-        const s_g_mut = try allocZero(&arena, &.{ 2, 2 }, .float32);
+        const s_g_ok = try allocSentinel(&arena, &.{ 2, 2 }, .float32, 0xA5);
+        const s_g_mut = try allocSentinel(&arena, &.{ 2, 2 }, .float32, 0x5A);
         fillSignTable(sgn);
+        fillSentinel(q_ok, 0xA5);
+        fillSentinel(q_mut, 0x5A);
         const sp_g: quant.QuantGenSpec = .{ .x = x, .sgn = sgn, .q = q_ok, .s = s_g_ok, .meta = .{ .h_val = 256, .b_val = 256 } };
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, c: *qs.Context, s: quant.QuantGenSpec) !void {
@@ -1292,8 +1351,8 @@ test "gpu-pkg-e-parity: family 3 (quant: SmallMRf, SmallMB256, QuantGeneral, Hin
         try expectNotEqualBytes("quant_gen_code_mutant", s_g_ok, s_g_mut);
 
         // Mutant 3: Hint8RotCore H=128 corrupt `o0 - v0` -> `o0 + v0`
-        const xr_ok = try allocZero(&arena, &.{ 2, 512 }, .bfloat16);
-        const xr_mut = try allocZero(&arena, &.{ 2, 512 }, .bfloat16);
+        const xr_ok = try allocSentinel(&arena, &.{ 2, 512 }, .bfloat16, 0xA5);
+        const xr_mut = try allocSentinel(&arena, &.{ 2, 512 }, .bfloat16, 0x5A);
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, c: *qs.Context, s: quant.Hint8RotGeneralSpec) !void {
                 _ = try quant.encodeHint8RotGeneral(c.dev, &c.pipelines, enc, s);
@@ -1314,9 +1373,9 @@ test "gpu-pkg-e-parity: family 3 (quant: SmallMRf, SmallMB256, QuantGeneral, Hin
 }
 
 // ============================================================================
-// 4. Dense-Int8 (`w8a8_gemm_body`, `w8a8_epi_{plain,swiglu}`, `w8a8_fold`,
-//    `gemm.metal` MODE 0/1/2 + `TNX_FINAL_DN`, `hint8_nax_narrow` 1/3,
-//    `hint8_decode_narrow` 1/3: ALL 139 graphs + real compiled code mutants)
+// 4. Dense-Int8 (`w8a8_fold`, `gemm.metal` MODE 0/1/2 + `TNX_FINAL_DN`,
+//    `hint8_nax_narrow` 1/3, `hint8_decode_narrow` 1/3: ALL 133 graphs +
+//    real compiled code mutants; unused `w8a8_gemm_body` dropped per #156)
 // ============================================================================
 
 fn fillI8Rand(t: qs.Tensor, seed: u64) void {
@@ -1331,7 +1390,7 @@ fn fillPosF32Rand(t: qs.Tensor, seed: u64, scale: f32) void {
     for (t.hostSlice(f32).?) |*v| v.* = (0.05 + r.float(f32)) * scale;
 }
 
-test "gpu-pkg-e-parity: family 4 (dense_int8: all 139 graphs vs verbatim v1 + mutants)" {
+test "gpu-pkg-e-parity: family 4 (dense_int8: all 133 graphs vs verbatim v1 + mutants)" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -1344,56 +1403,14 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 139 graphs vs verbatim v1 + mu
     try expectFcNoneFailsClosed(&ctx, gen.dense_fext_64x128_w0_bf16_metal_fn, gen.dense_fext_64x128_w0_bf16_metal_msl, gen.dense_fext_64x128_w0_bf16_metal_math_mode);
     try expectFcNoneFailsClosed(&ctx, gen.dense_narrow_ext_16x64_bf16_metal_fn, gen.dense_narrow_ext_16x64_bf16_metal_msl, gen.dense_narrow_ext_16x64_bf16_metal_math_mode);
 
-    // 4a. 100% of W8A8_BODY_TABLE (6/6 graphs: plain + SwiGLU across bf16/f16/f32, with row/col tails)
-    for (dense_int8.pkg_e_dispatch.W8A8_BODY_TABLE, 0..) |row, idx| {
-        try arena.reset();
-        const M: u32 = 37;
-        const N: u32 = if (row.swiglu) 68 else 71; // SwiGLU exercises tail N%64=4 (N%4==0); plain exercises N%64=7
-        const K: u32 = 128;
-        const out_n: u32 = if (row.swiglu) N / 2 else N;
-        const x = try allocZero(&arena, &.{ M, K }, .int8);
-        const w = try allocZero(&arena, &.{ N, K }, .int8);
-        const xs = try allocZero(&arena, &.{M}, .float32);
-        const ws = try allocZero(&arena, &.{N}, .float32);
-        const y1 = try allocZero(&arena, &.{ M, out_n }, row.out_dt);
-        const y2 = try allocZero(&arena, &.{ M, out_n }, row.out_dt);
-        fillI8Rand(x, 4000 + idx);
-        fillI8Rand(w, 4010 + idx);
-        fillPosF32Rand(xs, 4020 + idx, 0.02);
-        fillPosF32Rand(ws, 4030 + idx, 0.02);
-
-        const body_src = try std.fmt.allocPrint(alloc, "#define BM 64\n#define BN 64\n{s}\n{s}", .{
-            v1_w8a8_gemm_body,
-            if (row.swiglu) v1_w8a8_epi_swiglu else v1_w8a8_epi_plain,
-        });
-        defer alloc.free(body_src);
-        const v1_ins = [_]qs.Tensor{ x, w, xs, ws };
-        const v1_outs = [_]qs.Tensor{y1};
-        const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = row.out_dt } }};
-        var lbl: [48]u8 = undefined;
-        const name = try std.fmt.bufPrint(&lbl, "w8a8_body_{d}", .{idx});
-        // Exact v1 grid (`w8a8_gemm_body.metal:4-5`): (ceil(N/64)*128, ceil(M/64), 1), tg (128, 1, 1).
-        var c1 = try compileV1(alloc, &ctx, name, &.{ "xq", "wq", "xs", "ws" }, &.{"y"}, v1_mpp, body_src, &v1_ins, &v1_outs, &targs);
-        defer c1.deinit(alloc);
-        try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ ((N + 63) / 64) * 128, (M + 63) / 64, 1 }, [3]u32{ 128, 1, 1 } });
-
-        const sp: dense_int8.pkg_e_dispatch.W8A8BodySpec = .{ .x = x, .w = w, .xs = xs, .ws = ws, .y = y2, .swiglu = row.swiglu };
-        try runOne(&ctx, struct {
-            fn go(enc: *qs.Encoder, c: *qs.Context, s: dense_int8.pkg_e_dispatch.W8A8BodySpec) !void {
-                _ = try dense_int8.pkg_e_dispatch.encodeW8A8Body(c.dev, &c.pipelines, enc, s);
-            }
-        }.go, .{ &ctx, sp });
-        try expectBitExact(name, y1, y2);
-    }
-
-    // 4b. 100% of GEMM_MODE01_TABLE (16/16 graphs, covering MODE 0 and MODE 1, NO_DEAD_TG=0/1, ORDER2D=0/1, SPLIT=1/2)
+    // 4a. 100% of GEMM_MODE01_TABLE (16/16 graphs, covering MODE 0 and MODE 1 on BOTH SPLIT=1 and SPLIT=2, NO_DEAD_TG=0/1, ORDER2D=0/1)
     for (dense_int8.pkg_e_dispatch.GEMM_MODE01_TABLE, 0..) |row, idx| {
         try arena.reset();
         const M: u32 = 71;
         const N: u32 = 133; // edge tails on both M and N
         const K: u32 = 256;
         const split: u32 = if (row.split_gt1) 2 else 1;
-        const mode: u8 = @intCast(idx % 2);
+        const mode: u8 = if (row.split_gt1) @as(u8, @intCast((idx / 4) % 2)) else @as(u8, @intCast(idx % 2));
         const order2d: bool = ((idx / 2) % 2) == 1;
         const no_dead: bool = ((idx / 4) % 2) == 1;
         const swz: u32 = if (order2d) 2 else 1;
@@ -1403,8 +1420,8 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 139 graphs vs verbatim v1 + mu
         const w = try allocZero(&arena, &.{ N, K }, in_dt);
         const xs: ?qs.Tensor = if (row.is_int8 and !row.split_gt1) try allocZero(&arena, &.{M}, .float32) else null;
         const ws: ?qs.Tensor = if (row.is_int8 and !row.split_gt1) try allocZero(&arena, &.{N}, .float32) else null;
-        const y1 = try allocZero(&arena, &.{ M * split, N }, row.out_dt);
-        const y2 = try allocZero(&arena, &.{ M * split, N }, row.out_dt);
+        const y1 = try allocSentinel(&arena, &.{ M * split, N }, row.out_dt, 0xA5);
+        const y2 = try allocSentinel(&arena, &.{ M * split, N }, row.out_dt, 0x5A);
         if (row.is_int8) {
             fillI8Rand(x, 4100 + idx);
             fillI8Rand(w, 4120 + idx);
@@ -1481,8 +1498,8 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 139 graphs vs verbatim v1 + mu
         const w = try allocZero(&arena, &.{ N, K }, .int8);
         const xs = try allocZero(&arena, &.{ nb, M }, .float32);
         const ws = if (row.wrow) try allocZero(&arena, &.{N}, .float32) else try allocZero(&arena, &.{ nb, N }, .float32);
-        const y1 = try allocZero(&arena, &.{ M, N }, row.out_dt);
-        const y2 = try allocZero(&arena, &.{ M, N }, row.out_dt);
+        const y1 = try allocSentinel(&arena, &.{ M, N }, row.out_dt, 0xA5);
+        const y2 = try allocSentinel(&arena, &.{ M, N }, row.out_dt, 0x5A);
         fillI8Rand(x, 4200 + idx);
         fillI8Rand(w, 4210 + idx);
         fillPosF32Rand(xs, 4220 + idx, 0.02);
@@ -1534,8 +1551,8 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 139 graphs vs verbatim v1 + mu
         const w = try allocZero(&arena, &.{ N, K }, .int8);
         const xs = try allocZero(&arena, &.{ nb, M }, .float32);
         const ws = if (row.wrow) try allocZero(&arena, &.{N}, .float32) else try allocZero(&arena, &.{ nb, N }, .float32);
-        const y1 = try allocZero(&arena, &.{ M * split, N }, row.out_dt);
-        const y2 = try allocZero(&arena, &.{ M * split, N }, row.out_dt);
+        const y1 = try allocSentinel(&arena, &.{ M * split, N }, row.out_dt, 0xA5);
+        const y2 = try allocSentinel(&arena, &.{ M * split, N }, row.out_dt, 0x5A);
         fillI8Rand(x, 4300 + idx);
         fillI8Rand(w, 4330 + idx);
         fillPosF32Rand(xs, 4360 + idx, 0.02);
@@ -1606,10 +1623,10 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 139 graphs vs verbatim v1 + mu
         try expectBitExact(name, y1, y2);
     }
 
-    // 4e. 100% of NARROW_EXT_TABLE (84/84 graphs: BM=16/32/64, BN=32/64/128, NSG=1/2/4, RF & B256F, Single & Multi3)
+    // 4d. 100% of NARROW_EXT_TABLE (84/84 graphs: BM=16/32/64 incl. M=64 max, BN=32/64/128, NSG=1/2/4, RF & B256F, Single & Multi3)
     for (dense_int8.pkg_e_dispatch.NARROW_EXT_TABLE, 0..) |row, idx| {
         try arena.reset();
-        const M: u32 = if (row.bm == 16) 7 else if (row.bm == 32) 23 else 41;
+        const M: u32 = if (row.bm == 16) (if (idx % 2 == 0) @as(u32, 16) else @as(u32, 7)) else if (row.bm == 32) (if (idx % 2 == 0) @as(u32, 32) else @as(u32, 23)) else (if (idx % 2 == 0) @as(u32, 64) else @as(u32, 41));
         const K: u32 = 512;
         const nb = K / 256;
         const N: u32 = if (row.multi3) row.bn * 3 else (if (row.bm > 16 and row.bn == 128) 192 else row.bn * 2);
@@ -1628,8 +1645,8 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 139 graphs vs verbatim v1 + mu
         const xs2: ?qs.Tensor = if (row.multi3) (if (!is_block) try allocZero(&arena, &.{M}, .float32) else try allocZero(&arena, &.{ M, nb }, .float32)) else null;
         const wq = try allocZero(&arena, &.{ N, K }, .int8);
         const ws = if (!is_block) try allocZero(&arena, &.{N}, .float32) else if (ws_blk) try allocZero(&arena, &.{ nb, N }, .float32) else try allocZero(&arena, &.{ N, nb }, .float32);
-        const y1 = try allocZero(&arena, &.{ M, N }, row.out_dt);
-        const y2 = try allocZero(&arena, &.{ M, N }, row.out_dt);
+        const y1 = try allocSentinel(&arena, &.{ M, N }, row.out_dt, 0xA5);
+        const y2 = try allocSentinel(&arena, &.{ M, N }, row.out_dt, 0x5A);
         fillI8Rand(xq0, 4500 + idx);
         fillPosF32Rand(xs0, 4510 + idx, 0.02);
         if (xq1) |t| fillI8Rand(t, 4520 + idx);
@@ -1702,17 +1719,22 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 139 graphs vs verbatim v1 + mu
         try expectBitExact(name, y1, y2);
     }
 
-    // 4f. 100% of NARROW_FUSED_TABLE (9/9 graphs: all 9 (x_dt, y_dt) combos, testing both M<=8 and M=13>8!)
+    // 4e. 100% of NARROW_FUSED_TABLE (9/9 graphs: all 9 (x_dt, y_dt) combos, testing M=1, M=5, M=13, M=16!)
     for (dense_int8.pkg_e_dispatch.NARROW_FUSED_TABLE, 0..) |row, idx| {
         try arena.reset();
-        const M: u32 = if (idx % 2 == 0) 5 else 13; // exercises both MAX_M=8 and MAX_M=16 in v1!
+        const M: u32 = switch (idx % 4) {
+            0 => 1,
+            1 => 5,
+            2 => 13,
+            else => 16,
+        };
         const N: u32 = 128;
         const K: u32 = 512;
         const x = try allocZero(&arena, &.{ M, K }, row.x_dt);
         const wq = try allocZero(&arena, &.{ N, K }, .int8);
         const ws = try allocZero(&arena, &.{N}, .float32);
-        const y1 = try allocZero(&arena, &.{ M, N }, row.y_dt);
-        const y2 = try allocZero(&arena, &.{ M, N }, row.y_dt);
+        const y1 = try allocSentinel(&arena, &.{ M, N }, row.y_dt, 0xA5);
+        const y2 = try allocSentinel(&arena, &.{ M, N }, row.y_dt, 0x5A);
         fillFloatByDType(x, 4700 + idx, 1.5);
         fillI8Rand(wq, 4720 + idx);
         fillPosF32Rand(ws, 4740 + idx, 0.02);
@@ -1741,47 +1763,54 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 139 graphs vs verbatim v1 + mu
         try expectBitExact(name, y1, y2);
     }
 
-    // 4g. Real compiled kernel-code mutants for Family 4 (W8A8Body SwiGLU, W8A8FoldSmem, NarrowFused)
+    // 4f. Real compiled kernel-code mutants for Family 4 (GemmMode01, W8A8FoldSmem, NarrowFused)
     {
         try arena.reset();
         var mut_cache = qs.PipelineCache.init(alloc);
         defer mut_cache.deinit();
 
-        // Mutant 1: W8A8Body SwiGLU corrupt `metal::exp(-g0)` -> `metal::exp(g0)`
+        // Mutant 1: DenseInt8RfGemmCore (MODE 0/1 INT8) negate scale product
         const x = try allocZero(&arena, &.{ 8, 128 }, .int8);
-        const w = try allocZero(&arena, &.{ 64, 128 }, .int8);
+        const w = try allocZero(&arena, &.{ 128, 128 }, .int8);
         const xs = try allocZero(&arena, &.{8}, .float32);
-        const ws = try allocZero(&arena, &.{64}, .float32);
-        const y_ok = try allocZero(&arena, &.{ 8, 32 }, .bfloat16);
-        const y_mut = try allocZero(&arena, &.{ 8, 32 }, .bfloat16);
+        const ws = try allocZero(&arena, &.{128}, .float32);
+        const y_ok = try allocSentinel(&arena, &.{ 8, 128 }, .bfloat16, 0xA5);
+        const y_mut = try allocSentinel(&arena, &.{ 8, 128 }, .bfloat16, 0x5A);
         fillI8Rand(x, 4800);
         fillI8Rand(w, 4801);
         fillPosF32Rand(xs, 4802, 0.02);
         fillPosF32Rand(ws, 4803, 0.02);
+        const sp_m01: dense_int8.pkg_e_dispatch.GemmMode01Spec = .{
+            .x = x, .w = w, .xs = xs, .ws = ws, .y = y_ok,
+            .meta = .{ .mode = 0, .tile = .t64x128_sg4, .swz = 1, .order2d = false, .no_dead_tg = false, .split = 1 },
+        };
         try runOne(&ctx, struct {
-            fn go(enc: *qs.Encoder, c: *qs.Context, s: dense_int8.pkg_e_dispatch.W8A8BodySpec) !void {
-                _ = try dense_int8.pkg_e_dispatch.encodeW8A8Body(c.dev, &c.pipelines, enc, s);
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: dense_int8.pkg_e_dispatch.GemmMode01Spec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeGemmMode01(c.dev, &c.pipelines, enc, s);
             }
-        }.go, .{ &ctx, dense_int8.pkg_e_dispatch.W8A8BodySpec{ .x = x, .w = w, .xs = xs, .ws = ws, .y = y_ok, .swiglu = true } });
-        const fc_none: qs.FnConstants = .none;
-        const pso_sw_mut = try compileMutatedKernel(
-            alloc, ctx.dev, &mut_cache, dense_int8.pkg_e_dispatch.W8A8_BODY_TABLE[3].bundle,
-            &fc_none, "metal::exp(-g0)", "metal::exp(g0)",
+        }.go, .{ &ctx, sp_m01 });
+        const fc_m01 = try dense_int8.pkg_e_dispatch.makeGemmMode01FnConstants(128, 0, 1, false, false, 1);
+        const pso_m01_mut = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, dense_int8.pkg_e_dispatch.GEMM_MODE01_TABLE[0].bundle,
+            &fc_m01, "float(cT[i_]) * float(b.qs__op_xs[m]) * float(b.qs__op_ws[n])",
+            "-float(cT[i_]) * float(b.qs__op_xs[m]) * float(b.qs__op_ws[n])",
         );
+        var sp_m01_mut = sp_m01;
+        sp_m01_mut.y = y_mut;
         try runOne(&ctx, struct {
-            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: dense_int8.pkg_e_dispatch.W8A8BodySpec) !void {
-                _ = try dense_int8.pkg_e_dispatch.encodeW8A8BodyWithPso(enc, pso, s);
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: dense_int8.pkg_e_dispatch.GemmMode01Spec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeGemmMode01WithPso(enc, pso, s);
             }
-        }.go, .{ pso_sw_mut, dense_int8.pkg_e_dispatch.W8A8BodySpec{ .x = x, .w = w, .xs = xs, .ws = ws, .y = y_mut, .swiglu = true } });
-        try expectNotEqualBytes("w8a8_swiglu_code_mutant", y_ok, y_mut);
+        }.go, .{ pso_m01_mut, sp_m01_mut });
+        try expectNotEqualBytes("gemm_mode01_i8_code_mutant", y_ok, y_mut);
 
-        // Mutant 2: W8A8FoldSmem corrupt `acc[8 * n + e] = metal::fma` -> negative scale
+        // Mutant 2: W8A8FoldSmem corrupt scale fold sign
         const xf = try allocZero(&arena, &.{ 8, 256 }, .int8);
         const wf = try allocZero(&arena, &.{ 128, 256 }, .int8);
         const xsf = try allocZero(&arena, &.{ 1, 8 }, .float32);
         const wsf = try allocZero(&arena, &.{ 1, 128 }, .float32);
-        const yf_ok = try allocZero(&arena, &.{ 8, 128 }, .bfloat16);
-        const yf_mut = try allocZero(&arena, &.{ 8, 128 }, .bfloat16);
+        const yf_ok = try allocSentinel(&arena, &.{ 8, 128 }, .bfloat16, 0xA5);
+        const yf_mut = try allocSentinel(&arena, &.{ 8, 128 }, .bfloat16, 0x5A);
         fillI8Rand(xf, 4810);
         fillI8Rand(wf, 4811);
         fillPosF32Rand(xsf, 4812, 0.02);
@@ -1803,6 +1832,33 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 139 graphs vs verbatim v1 + mu
             }
         }.go, .{ pso_fs_mut, dense_int8.pkg_e_dispatch.W8A8FoldSmemSpec{ .x = xf, .w = wf, .xs = xsf, .ws = wsf, .y = yf_mut, .meta = .{ .fb = 256, .wrow = false } } });
         try expectNotEqualBytes("w8a8_fold_smem_code_mutant", yf_ok, yf_mut);
+
+        // Mutant 3: DenseInt8NarrowCore (fused path) negate FMA scale
+        const xnf = try allocZero(&arena, &.{ 5, 512 }, .bfloat16);
+        const wnf = try allocZero(&arena, &.{ 128, 512 }, .int8);
+        const wsnf = try allocZero(&arena, &.{128}, .float32);
+        const ynf_ok = try allocSentinel(&arena, &.{ 5, 128 }, .bfloat16, 0xA5);
+        const ynf_mut = try allocSentinel(&arena, &.{ 5, 128 }, .bfloat16, 0x5A);
+        fillBf16Rand(xnf, 4820, 1.5);
+        fillI8Rand(wnf, 4821);
+        fillPosF32Rand(wsnf, 4822, 0.02);
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: dense_int8.pkg_e_dispatch.NarrowFusedSpec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeDenseNarrowFused(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, dense_int8.pkg_e_dispatch.NarrowFusedSpec{ .x = xnf, .wq = wnf, .ws = wsnf, .y = ynf_ok } });
+        const fc_none: qs.FnConstants = .none;
+        const pso_nf_mut = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, dense_int8.pkg_e_dispatch.NARROW_FUSED_TABLE[0].bundle,
+            &fc_none, "acc[idx_] = metal::fma(float(ct_c[idx_]), scale, acc[idx_]);",
+            "acc[idx_] = metal::fma(float(ct_c[idx_]), -scale, acc[idx_]);",
+        );
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: dense_int8.pkg_e_dispatch.NarrowFusedSpec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeDenseNarrowFusedWithPso(enc, pso, s);
+            }
+        }.go, .{ pso_nf_mut, dense_int8.pkg_e_dispatch.NarrowFusedSpec{ .x = xnf, .wq = wnf, .ws = wsnf, .y = ynf_mut } });
+        try expectNotEqualBytes("narrow_fused_code_mutant", ynf_ok, ynf_mut);
     }
 }
 
@@ -1912,7 +1968,7 @@ test "gpu-pkg-e-parity: 5a hint8_moe modes 3 & 4 (all 9 graphs, FG=128/256, stag
             };
             var lbl: [96]u8 = undefined;
             const name = try std.fmt.bufPrint(&lbl, "moe_coop_{d}_fg{d}", .{ idx, fg });
-            // Exact v1 grid (`src/w8a8/hint8_moe.zig:68-69`): ((N / 128) * 256, max_tiles, 1), tg (256, 1, 1).
+            // Exact v1 grid (`src/w8a8/hint8_moe.zig:77-78`): ((N / 128) * 256, max_tiles, 1), tg (256, 1, 1).
             var c1 = try compileV1(alloc, &ctx, name, &.{ "XQ", "W", "XS", "WS", "TILES", "TCOUNT", "RMAP" }, &.{"Y"}, hdr, v1_hint8_moe, &v1_ins, &v1_outs, &targs);
             defer c1.deinit(alloc);
             try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ (N / 128) * 256, MAX_TILES, 1 }, [3]u32{ 256, 1, 1 } });
@@ -1964,7 +2020,7 @@ test "gpu-pkg-e-parity: 5a hint8_moe modes 3 & 4 (all 9 graphs, FG=128/256, stag
             };
             var lbl: [96]u8 = undefined;
             const name = try std.fmt.bufPrint(&lbl, "moe_gemv_{d}_s1{d}", .{ idx, @intFromBool(is_s1) });
-            // Exact v1 grid (`src/w8a8/hint8_moe.zig:111-112`): (ceil(N/8)*256, total_pairs, 1), tg (256, 1, 1).
+            // Exact v1 grid (`src/w8a8/hint8_moe.zig:119-120`): (ceil(N/8)*256, total_pairs, 1), tg (256, 1, 1).
             var c1 = try compileV1(alloc, &ctx, name, &.{ "X_ROT", "W", "WS", "INDS" }, &.{"Y"}, "#define KERNEL_MODE 4\n", v1_hint8_moe, &v1_ins, &v1_outs, &targs);
             defer c1.deinit(alloc);
             try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ ((N + 7) / 8) * 256, PAIRS, 1 }, [3]u32{ 256, 1, 1 } });
@@ -1996,8 +2052,8 @@ test "gpu-pkg-e-parity: 5b hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 36 grap
         try arena.reset();
         const x_dt = fusionDtToQs(entry.x_dt);
         const out_dt = fusionDtToQs(entry.out_dt);
-        const M: u32 = if (entry.max_m == 1) 1 else 4;
-        const N: u32 = 200;
+        const M: u32 = if (entry.max_m == 1) 1 else if (idx % 2 == 0) 16 else 4;
+        const N: u32 = if (idx % 2 == 1) 203 else 200; // N=203 exercises BN=8 column tail!
         const is_row: bool = (idx % 2) == 1;
         const b_blk: u32 = if (!is_row) 256 else switch (idx % 3) {
             0 => 64,
@@ -2057,8 +2113,8 @@ test "gpu-pkg-e-parity: 5b hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 36 grap
         try arena.reset();
         const x_dt = fusionDtToQs(entry.x_dt);
         const out_dt = fusionDtToQs(entry.out_dt);
-        const M: u32 = if (entry.max_m == 1) 1 else 5;
-        const N: u32 = 200;
+        const M: u32 = if (entry.max_m == 1) 1 else if (idx % 2 == 0) 8 else 5;
+        const N: u32 = if (idx % 2 == 1) 203 else 200; // N=203 exercises BN=8 column tail!
         const is_row: bool = (idx % 2) == 1;
         const b_blk: u32 = if (!is_row) 256 else switch (idx % 3) {
             0 => 64,
@@ -2113,8 +2169,8 @@ test "gpu-pkg-e-parity: 5b hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 36 grap
         try arena.reset();
         const x_dt = fusionDtToQs(entry.x_dt);
         const out_dt = fusionDtToQs(entry.out_dt);
-        const M: u32 = if (entry.max_m == 1) 1 else 4;
-        const N: u32 = 200;
+        const M: u32 = if (entry.max_m == 1) 1 else if (idx % 2 == 0) 16 else 4;
+        const N: u32 = if (idx % 2 == 1) 203 else 200; // N=203 exercises BN=8 column tail!
         const N0: u32 = 64;
         const N01: u32 = 136;
         const is_row: bool = (idx % 2) == 1;
@@ -2186,8 +2242,8 @@ test "gpu-pkg-e-parity: 5c hint8_decode STEP 3, 8, 11, 18 (all 51 graphs)" {
         try arena.reset();
         const x_dt = fusionDtToQs(entry.x_dt);
         const out_dt = fusionDtToQs(entry.out_dt);
-        const M: u32 = if (entry.max_m == 1) 1 else 5;
-        const N: u32 = 200;
+        const M: u32 = if (entry.max_m == 1) 1 else if (idx % 2 == 0) 16 else 5;
+        const N: u32 = if (idx % 2 == 1) 203 else 200; // N=203 exercises BN=8 tail; M=16 exercises full 16KB SMEM bound!
         const is_row: bool = (idx % 2) == 1;
         const b_blk: u32 = switch (idx % 3) {
             0 => 64,
@@ -2218,7 +2274,7 @@ test "gpu-pkg-e-parity: 5c hint8_decode STEP 3, 8, 11, 18 (all 51 graphs)" {
         const targs = [_]qs.custom_kernel.TemplateBinding{
             .{ .name = "BM", .value = .{ .int = @intCast(M) } },
             .{ .name = "B_BLK", .value = .{ .int = @intCast(b_blk) } },
-            .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(quant.pkg_e_dispatch.invSqrtBits(b_blk))) } },
+            .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(v1InvSqrtBits(b_blk))) } },
             .{ .name = "TY", .value = .{ .dtype = out_dt } },
         };
         var lbl: [96]u8 = undefined;
@@ -2241,8 +2297,8 @@ test "gpu-pkg-e-parity: 5c hint8_decode STEP 3, 8, 11, 18 (all 51 graphs)" {
     for (pg.I8_SMALLM_S8_TABLE, 0..) |entry, idx| {
         try arena.reset();
         const out_dt = fusionDtToQs(entry.out_dt);
-        const M: u32 = if (entry.max_m == 1) 1 else 5;
-        const N: u32 = 200;
+        const M: u32 = if (entry.max_m == 1) 1 else if (idx % 2 == 0) 16 else 5;
+        const N: u32 = if (idx % 2 == 1) 203 else 200; // N=203 exercises BN=8 column tail!
         const K: u32 = 512;
         const nsg: u32 = if ((idx % 2) == 0) 4 else 2;
 
@@ -2399,20 +2455,24 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
     const pg = nax_int8.pkg_e_graphs;
     const logit_dts = [_]qs.DType{ .bfloat16, .float16, .float32 };
 
-    // 1. STEP 6: ALL 6 graphs in LMH_S6_TABLE (incl. fast_mode 0..3, row mode B_BLK=128, mask, softcap & -0.0f)
+    // 1. STEP 6: ALL 6 graphs in LMH_S6_TABLE (incl. fast_mode 0..3, B_BLK=64/128/256 in BOTH block & row modes, M=16, VOCAB=203 tail, softcap=+inf/-0.0/30.0)
     for (pg.LMH_S6_TABLE, 0..) |entry, idx| {
         const x_dt = fusionDtToQs(entry.x_dt);
         const fast_list: []const u8 = if (entry.max_m == 1) &.{ 0, 1, 2, 3 } else &.{0};
         for (fast_list) |fm| {
             try arena.reset();
-            const M: u32 = if (entry.max_m == 1) 1 else 5;
-            const VOCAB: u32 = 200;
+            const M: u32 = if (entry.max_m == 1) 1 else if (idx % 2 == 0) 16 else 5;
+            const VOCAB: u32 = if ((idx + fm) % 2 == 1) 203 else 200;
             const K: u32 = 512;
             const is_row: bool = ((idx + fm) % 2) == 1;
-            const b_blk: u32 = if (is_row and fm == 0) 128 else 256;
+            const b_blk: u32 = if (fm == 0) switch (idx % 3) {
+                0 => 64,
+                1 => 128,
+                else => 256,
+            } else 256;
             const has_mask: bool = ((idx + fm) % 2) == 0;
             const logit_dt = logit_dts[(idx + fm) % 3];
-            const softcap: f32 = if ((idx + fm) % 3 == 0) 30.0 else if ((idx + fm) % 3 == 1) -0.0 else 0.0;
+            const softcap: f32 = if (idx == 2 and fm == 0) std.math.inf(f32) else if ((idx + fm) % 3 == 0) 30.0 else if ((idx + fm) % 3 == 1) -0.0 else 0.0;
             const sc = pd.softcapBits(softcap);
             const geom = pd.lmhS6Geometry(b_blk, fm);
             const num_tgs: u32 = (VOCAB + geom.bn - 1) / geom.bn;
@@ -2544,17 +2604,17 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
         try expectBitExact("lmh_s9_s", ws4_1, ws4_2);
     }
 
-    // 4. STEP 10: ALL 6 graphs in LMH_S10_TABLE
+    // 4. STEP 10: ALL 6 graphs in LMH_S10_TABLE (incl. M=16, VOCAB=203 tail, softcap=+inf)
     for (pg.LMH_S10_TABLE, 0..) |entry, idx| {
         try arena.reset();
         const x_dt = fusionDtToQs(entry.x_dt);
-        const M: u32 = if (entry.max_m == 1) 1 else 5;
-        const VOCAB: u32 = 200;
+        const M: u32 = if (entry.max_m == 1) 1 else if (idx % 2 == 0) 16 else 5;
+        const VOCAB: u32 = if (idx % 2 == 1) 203 else 200;
         const K: u32 = 512;
         const NUM_TGS: u32 = (VOCAB + 31) / 32;
         const has_mask: bool = (idx % 2) == 0;
         const logit_dt = logit_dts[idx % 3];
-        const softcap: f32 = if ((idx % 2) == 0) 30.0 else 0.0;
+        const softcap: f32 = if (idx == 5) std.math.inf(f32) else if ((idx % 2) == 0) 30.0 else 0.0;
         const sc = pd.softcapBits(softcap);
 
         const x_rot = try allocZero(&arena, &.{ M, K }, x_dt);
@@ -2603,12 +2663,12 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
         try expectBitExact(name, oi1, oi2);
     }
 
-    // 5. STEP 12: ALL 6 graphs in LMH_S12_TABLE
+    // 5. STEP 12: ALL 6 graphs in LMH_S12_TABLE (incl. M=16, VOCAB=203 tail)
     for (pg.LMH_S12_TABLE, 0..) |entry, idx| {
         try arena.reset();
         const x_dt = fusionDtToQs(entry.x_dt);
-        const M: u32 = if (entry.max_m == 1) 1 else 4;
-        const VOCAB: u32 = 200;
+        const M: u32 = if (entry.max_m == 1) 1 else if (idx % 2 == 0) 16 else 4;
+        const VOCAB: u32 = if (idx % 2 == 1) 203 else 200;
         const K: u32 = 512;
         const TOPK: u32 = 5;
         const NUM_TGS: u32 = (VOCAB + 31) / 32;
@@ -2899,9 +2959,11 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
     }
 
     // 9. STEP 17: ALL 9 graphs in LMH_S17_TABLE (f16/bf16/f32 x lse/topk/greedy)
-    //    Includes: K_LOC=8 per-thread overflow (>8 top candidates in thread 0's stride),
-    //    non-finite `out_sum` (`+INF`/`NaN`) testing `isfinite(bs)`, `RERANK_K=16` greedy,
-    //    `IS_ROW_MODE=1`, and softcap > 0 / -0.0f.
+    //    Includes: real K_LOC=8 per-thread overflow (NUM_TGS=640 -> 10 candidates per thread > 8,
+    //    with the 9th candidate in thread 0's stride given a dominant HINT8 weight row so any
+    //    K_LOC>=9 implementation ranks it #1 and fails bit-exact parity!), non-finite `out_sum`
+    //    (`+INF`/`NaN`) testing `isfinite(bs)`, `RERANK_K=16` greedy, `IS_ROW_MODE=1`, and
+    //    softcap > 0 / +inf / -0.0f.
     for (pg.LMH_S17_TABLE, 0..) |entry, idx| {
         const rk_list: []const u32 = if (entry.mode == .greedy) &.{ 32, 16 } else &.{32};
         for (rk_list) |rk| {
@@ -2910,12 +2972,12 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
             const M: u32 = 2;
             const VOCAB: u32 = 200;
             const K: u32 = 256;
-            const NUM_TGS: u32 = 512; // 512 * 4 = 2048 cands -> 8 per thread!
+            const NUM_TGS: u32 = 640; // 640 * 4 = 2560 cands -> 10 per thread (> K_LOC=8!)
             const TOPK_P1: u32 = 4;
             const TOPK: u32 = 8;
             const is_row: bool = ((idx + rk) % 2) == 1;
             const logit_dt = logit_dts[idx % 3];
-            const softcap: f32 = if ((idx % 3) == 0) 30.0 else if ((idx % 3) == 1) -0.0 else 0.0;
+            const softcap: f32 = if (idx == 4 and rk == 32) std.math.inf(f32) else if ((idx % 3) == 0) 30.0 else if ((idx % 3) == 1) -0.0 else 0.0;
             const sc = pd.softcapBits(softcap);
 
             const x_rot = try allocZero(&arena, &.{ M, K }, x_dt);
@@ -2937,12 +2999,23 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
             const ois = oi.hostSlice(i32).?;
             const ovs = ov.hostSlice(f32).?;
             for (ois, 0..) |*iv, i| iv.* = @intCast((i * 13) % VOCAB);
-            // Plant 8 very high scores all inside thread 0's stride (i = 0, 256, 512, ..., 1792) -> tests K_LOC=8!
+            // Plant 10 very high Q2 scores inside thread 0's stride (slot 0..9 -> pos = slot * 256).
+            // Slots 2..9 (scores 52..59) fill K_LOC=8; slots 0..1 (scores 50..51) are dropped by K_LOC=8.
+            // Give slot 1's token (id_drop=177) a huge positive HINT8 weight & scale so K_LOC>=9 would win #1!
+            const id_drop: usize = 177;
+            for (wq.hostSlice(i8).?[id_drop * K .. (id_drop + 1) * K]) |*wv| wv.* = 127;
+            ws.hostSlice(f32).?[id_drop] = 500.0;
+            switch (x_dt) {
+                .float16 => for (x_rot.hostSlice(f16).?[0..K]) |*xv| xv.* = @floatCast(@as(f32, 0.5)),
+                .bfloat16 => for (x_rot.hostSlice(u16).?[0..K]) |*xv| xv.* = qs.f32ToBf16(0.5),
+                .float32 => for (x_rot.hostSlice(f32).?[0..K]) |*xv| xv.* = 0.5,
+                else => unreachable,
+            }
             for (0..M) |m_i| {
-                for (0..8) |slot| {
+                for (0..10) |slot| {
                     const pos = m_i * (NUM_TGS * TOPK_P1) + slot * 256;
                     ovs[pos] = 50.0 + @as(f32, @floatFromInt(slot));
-                    ois[pos] = @intCast((slot * 19 + m_i * 7) % VOCAB);
+                    ois[pos] = if (slot == 1) @intCast(id_drop) else @intCast((slot * 19 + m_i * 7) % (VOCAB - 30));
                 }
             }
             if (entry.mode == .lse) {
@@ -3065,7 +3138,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
         const v1_outs = [_]qs.Tensor{ xr1, xq1, xs1 };
         const targs = [_]qs.custom_kernel.TemplateBinding{
             .{ .name = "H_BLK", .value = .{ .int = @intCast(h_blk) } },
-            .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(quant.pkg_e_dispatch.invSqrtBits(h_blk))) } },
+            .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(v1InvSqrtBits(h_blk))) } },
             .{ .name = "OT", .value = .{ .dtype = out_dt } },
         };
         var lbl: [96]u8 = undefined;
@@ -3107,8 +3180,8 @@ test "gpu-pkg-e-parity: 5e Family 5 real compiled kernel-code mutants" {
         const ws = try allocZero(&arena, &.{ 1, 128, 1 }, .float32);
         const tiles = try allocZero(&arena, &.{ 1, 4 }, .uint32);
         const tcount = try allocZero(&arena, &.{1}, .uint32);
-        const y_ok = try allocZero(&arena, &.{ 16, 128 }, .bfloat16);
-        const y_mut = try allocZero(&arena, &.{ 16, 128 }, .bfloat16);
+        const y_ok = try allocSentinel(&arena, &.{ 16, 128 }, .bfloat16, 0xA5);
+        const y_mut = try allocSentinel(&arena, &.{ 16, 128 }, .bfloat16, 0x5A);
         fillI8Rand(xq, 6800);
         fillPosF32Rand(xs, 6801, 0.04);
         fillI8Rand(w, 6802);
@@ -3149,8 +3222,8 @@ test "gpu-pkg-e-parity: 5e Family 5 real compiled kernel-code mutants" {
         const w = try allocZero(&arena, &.{ 2, 16, 512 }, .int8);
         const ws = try allocZero(&arena, &.{ 2, 16, 2 }, .float32);
         const inds = try allocZero(&arena, &.{4}, .uint32);
-        const y_ok = try allocZero(&arena, &.{ 4, 16 }, .bfloat16);
-        const y_mut = try allocZero(&arena, &.{ 4, 16 }, .bfloat16);
+        const y_ok = try allocSentinel(&arena, &.{ 4, 16 }, .bfloat16, 0xA5);
+        const y_mut = try allocSentinel(&arena, &.{ 4, 16 }, .bfloat16, 0x5A);
         fillF32Rand(x_rot, 6810, 1.0);
         fillI8Rand(w, 6811);
         fillPosF32Rand(ws, 6812, 0.04);
@@ -3195,10 +3268,10 @@ test "gpu-pkg-e-parity: 5e Family 5 real compiled kernel-code mutants" {
         const oi = try allocZero(&arena, &.{ M, NUM_TGS, TOPK_P1 }, .int32);
         const om = try allocZero(&arena, &.{ M, NUM_TGS }, .float32);
         const os = try allocZero(&arena, &.{ M, NUM_TGS }, .float32);
-        const id_ok = try allocZero(&arena, &.{ M, TOPK }, .int32);
-        const lp_ok = try allocZero(&arena, &.{ M, TOPK }, .float32);
-        const id_mut = try allocZero(&arena, &.{ M, TOPK }, .int32);
-        const lp_mut = try allocZero(&arena, &.{ M, TOPK }, .float32);
+        const id_ok = try allocSentinel(&arena, &.{ M, TOPK }, .int32, 0xA5);
+        const lp_ok = try allocSentinel(&arena, &.{ M, TOPK }, .float32, 0xA5);
+        const id_mut = try allocSentinel(&arena, &.{ M, TOPK }, .int32, 0x5A);
+        const lp_mut = try allocSentinel(&arena, &.{ M, TOPK }, .float32, 0x5A);
         fillF16Rand(x_rot, 6820, 1.0);
         fillI8Rand(wq, 6821);
         fillPosF32Rand(ws, 6822, 0.04);
@@ -3241,12 +3314,12 @@ test "gpu-pkg-e-parity: 5e Family 5 real compiled kernel-code mutants" {
     {
         try arena.reset();
         const x = try allocZero(&arena, &.{ 2, 512 }, .bfloat16);
-        const xr1 = try allocZero(&arena, &.{ 2, 512 }, .float16);
-        const xq1 = try allocZero(&arena, &.{ 2, 512 }, .int8);
-        const xs1 = try allocZero(&arena, &.{ 8, 2, 2 }, .float32);
-        const xr2 = try allocZero(&arena, &.{ 2, 512 }, .float16);
-        const xq2 = try allocZero(&arena, &.{ 2, 512 }, .int8);
-        const xs2 = try allocZero(&arena, &.{ 8, 2, 2 }, .float32);
+        const xr1 = try allocSentinel(&arena, &.{ 2, 512 }, .float16, 0xA5);
+        const xq1 = try allocSentinel(&arena, &.{ 2, 512 }, .int8, 0xA5);
+        const xs1 = try allocSentinel(&arena, &.{ 8, 2, 2 }, .float32, 0xA5);
+        const xr2 = try allocSentinel(&arena, &.{ 2, 512 }, .float16, 0x5A);
+        const xq2 = try allocSentinel(&arena, &.{ 2, 512 }, .int8, 0x5A);
+        const xs2 = try allocSentinel(&arena, &.{ 8, 2, 2 }, .float32, 0x5A);
         fillBf16Rand(x, 6830, 1.5);
         const sp: pd.LmhS19Spec = .{ .h_blk = 256 };
         try runOne(&ctx, struct {
@@ -3269,6 +3342,234 @@ test "gpu-pkg-e-parity: 5e Family 5 real compiled kernel-code mutants" {
             }
         }.go, .{ pso_mut, sp, x, xr2, xq2, xs2 });
         try expectNotEqualBytes("lmh_s19_scale_mutant", xs1, xs2);
+    }
+
+    // Mutant 5: LmhS17 K_LOC=8 real mutant (shrink K_LOC 8 -> 7 drops 8th candidate in thread 0's stride!)
+    {
+        try arena.reset();
+        const M: u32 = 1;
+        const VOCAB: u32 = 200;
+        const K: u32 = 256;
+        const NUM_TGS: u32 = 640; // 10 candidates per thread
+        const TOPK_P1: u32 = 4;
+        const TOPK: u32 = 4;
+        const x_rot = try allocZero(&arena, &.{ M, K }, .float16);
+        const wq = try allocZero(&arena, &.{ VOCAB, K }, .int8);
+        const ws = try allocZero(&arena, &.{ 1, VOCAB }, .float32);
+        const ov = try allocZero(&arena, &.{ M, NUM_TGS, TOPK_P1 }, .float32);
+        const oi = try allocZero(&arena, &.{ M, NUM_TGS, TOPK_P1 }, .int32);
+        const id_ok = try allocSentinel(&arena, &.{ M, TOPK }, .int32, 0xA5);
+        const lp_ok = try allocSentinel(&arena, &.{ M, TOPK }, .float32, 0xA5);
+        const id_mut = try allocSentinel(&arena, &.{ M, TOPK }, .int32, 0x5A);
+        const lp_mut = try allocSentinel(&arena, &.{ M, TOPK }, .float32, 0x5A);
+        for (x_rot.hostSlice(f16).?) |*xv| xv.* = @floatCast(@as(f32, 0.5));
+        fillI8Rand(wq, 6841);
+        fillPosF32Rand(ws, 6842, 0.02);
+        fillF32Rand(ov, 6843, 1.0);
+        const ois = oi.hostSlice(i32).?;
+        const ovs = ov.hostSlice(f32).?;
+        for (ois, 0..) |*iv, i| iv.* = @intCast((i * 5) % 150);
+        // Slot 2 is the 8th highest in thread 0 (kept by K_LOC=8, dropped by K_LOC=7). Give it huge HINT8 weight!
+        const id_8th: usize = 185;
+        for (wq.hostSlice(i8).?[id_8th * K .. (id_8th + 1) * K]) |*wv| wv.* = 127;
+        ws.hostSlice(f32).?[id_8th] = 500.0;
+        for (0..10) |slot| {
+            const pos = slot * 256;
+            ovs[pos] = 50.0 + @as(f32, @floatFromInt(slot));
+            ois[pos] = if (slot == 2) @intCast(id_8th) else @intCast((slot * 11) % 150);
+        }
+        const sp: pd.LmhS17Spec = .{ .mode = .topk, .vocab = VOCAB, .num_tgs = NUM_TGS, .topk_p1 = TOPK_P1, .topk = TOPK, .rerank_k = 32, .is_row_mode = false, .logit_dt = .bfloat16, .softcap = 0.0 };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.LmhS17Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor, a6: qs.Tensor) !void {
+                _ = try pd.encodeLmhS17(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3, a4, null, null, a5, a6);
+            }
+        }.go, .{ &ctx, sp, x_rot, wq, ws, ov, oi, id_ok, lp_ok });
+        try std.testing.expectEqual(@as(i32, @intCast(id_8th)), id_ok.hostSlice(i32).?[0]);
+
+        var fc: qs.FnConstants = .none;
+        try fc.putUint32(205, VOCAB);
+        try fc.putUint32(206, K);
+        try fc.putUint32(209, 0);
+        try fc.putUint32(217, VOCAB);
+        try fc.putUint32(218, NUM_TGS);
+        try fc.putUint32(220, TOPK);
+        try fc.putUint32(221, TOPK_P1);
+        try fc.putUint32(223, 0);
+        const pso_mut = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, pd.LMH_S17_BUNDLES[1], &fc,
+            "if (fv > lv7 || (fv == lv7 && iv < li7))",
+            "if (fv > lv6 || (fv == lv6 && iv < li6))",
+        );
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS17Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor, a6: qs.Tensor) !void {
+                _ = try pd.encodeLmhS17WithPso(enc, pso, s, a0, a1, a2, a3, a4, null, null, a5, a6);
+            }
+        }.go, .{ pso_mut, sp, x_rot, wq, ws, ov, oi, id_mut, lp_mut });
+        try expectNotEqualBytes("lmh_s17_kloc8_mutant", id_ok, id_mut);
+    }
+
+    // Mutant 6: NaxInt8GemvCore STEP 2 (`GEMV_S2_BUNDLES[0]`) negate dot fold
+    {
+        try arena.reset();
+        const x_rot = try allocZero(&arena, &.{ 1, 512 }, .float16);
+        const wq = try allocZero(&arena, &.{ 64, 512 }, .int8);
+        const ws = try allocZero(&arena, &.{ 2, 64 }, .float32);
+        const y_ok = try allocSentinel(&arena, &.{ 1, 64 }, .bfloat16, 0xA5);
+        const y_mut = try allocSentinel(&arena, &.{ 1, 64 }, .bfloat16, 0x5A);
+        fillF16Rand(x_rot, 6850, 1.0);
+        fillI8Rand(wq, 6851);
+        fillPosF32Rand(ws, 6852, 0.04);
+        const sp: pd.GemvStep2Spec = .{ .b_blk = 256, .is_row_mode = false, .nsg = 4, .fast_mode = 0 };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.GemvStep2Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
+                _ = try pd.encodeGemvStep2(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3);
+            }
+        }.go, .{ &ctx, sp, x_rot, wq, ws, y_ok });
+        var fc: qs.FnConstants = .none;
+        try fc.putUint32(205, 64);
+        try fc.putUint32(206, 512);
+        try fc.putUint32(208, 256);
+        try fc.putUint32(209, 0);
+        try fc.putUint32(210, 4);
+        try fc.putUint32(211, 0);
+        const pso_mut = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, pd.GEMV_S2_BUNDLES[0], &fc,
+            "return (tnx_fc_n8g_row != 0u) ? (acc + d) : metal::fma(d, ws, acc);",
+            "return (tnx_fc_n8g_row != 0u) ? (acc - d) : metal::fma(-d, ws, acc);",
+        );
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.GemvStep2Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
+                _ = try pd.encodeGemvStep2WithPso(enc, pso, s, a0, a1, a2, a3);
+            }
+        }.go, .{ pso_mut, sp, x_rot, wq, ws, y_mut });
+        try expectNotEqualBytes("gemv_s2_code_mutant", y_ok, y_mut);
+    }
+
+    // Mutant 7: NaxInt8GenericGemvCore SMEM_X (`GEMV_SMEMX_BUNDLES[0]`) negate dot fold
+    {
+        try arena.reset();
+        const x_rot = try allocZero(&arena, &.{ 1, 512 }, .bfloat16);
+        const wq = try allocZero(&arena, &.{ 64, 512 }, .int8);
+        const ws = try allocZero(&arena, &.{ 2, 64 }, .float32);
+        const y_ok = try allocSentinel(&arena, &.{ 1, 64 }, .bfloat16, 0xA5);
+        const y_mut = try allocSentinel(&arena, &.{ 1, 64 }, .bfloat16, 0x5A);
+        fillBf16Rand(x_rot, 6860, 1.0);
+        fillI8Rand(wq, 6861);
+        fillPosF32Rand(ws, 6862, 0.04);
+        const sp: pd.GemvStep2Spec = .{ .b_blk = 256, .is_row_mode = false, .nsg = 4, .fast_mode = 3 };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.GemvStep2Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
+                _ = try pd.encodeGemvStep2(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3);
+            }
+        }.go, .{ &ctx, sp, x_rot, wq, ws, y_ok });
+        var fc: qs.FnConstants = .none;
+        try fc.putUint32(205, 64);
+        try fc.putUint32(206, 512);
+        try fc.putUint32(208, 256);
+        try fc.putUint32(209, 0);
+        const pso_mut = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, pd.GEMV_SMEMX_BUNDLES[0], &fc,
+            "return (tnx_fc_n8g_row != 0u) ? (acc + d) : metal::fma(d, ws, acc);",
+            "return (tnx_fc_n8g_row != 0u) ? (acc - d) : metal::fma(-d, ws, acc);",
+        );
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.GemvStep2Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
+                _ = try pd.encodeGemvStep2WithPso(enc, pso, s, a0, a1, a2, a3);
+            }
+        }.go, .{ pso_mut, sp, x_rot, wq, ws, y_mut });
+        try expectNotEqualBytes("gemv_smemx_code_mutant", y_ok, y_mut);
+    }
+
+    // Mutant 8: Hint8BlockArgmaxCore STEP 6 (`LMH_S6_BUNDLES[0]`) invert argmax comparator
+    {
+        try arena.reset();
+        const VOCAB: u32 = 128;
+        const K: u32 = 512;
+        const NUM_TGS: u32 = 8;
+        const x_rot = try allocZero(&arena, &.{ 1, K }, .float16);
+        const wq = try allocZero(&arena, &.{ VOCAB, K }, .int8);
+        const ws = try allocZero(&arena, &.{ 2, VOCAB }, .float32);
+        const mask = try allocZero(&arena, &.{VOCAB}, .uint8);
+        const ov_ok = try allocSentinel(&arena, &.{ 1, NUM_TGS }, .float32, 0xA5);
+        const oi_ok = try allocSentinel(&arena, &.{ 1, NUM_TGS }, .int32, 0xA5);
+        const ov_mut = try allocSentinel(&arena, &.{ 1, NUM_TGS }, .float32, 0x5A);
+        const oi_mut = try allocSentinel(&arena, &.{ 1, NUM_TGS }, .int32, 0x5A);
+        fillF16Rand(x_rot, 6870, 1.0);
+        fillI8Rand(wq, 6871);
+        fillPosF32Rand(ws, 6872, 0.04);
+        const sp: pd.LmhS6Spec = .{ .b_blk = 256, .vocab = VOCAB, .is_row_mode = false, .has_mask = false, .fast_mode = 0, .logit_dt = .bfloat16, .softcap = 0.0 };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.LmhS6Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor) !void {
+                _ = try pd.encodeLmhS6(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3, a4, a5);
+            }
+        }.go, .{ &ctx, sp, x_rot, wq, ws, mask, ov_ok, oi_ok });
+        var fc: qs.FnConstants = .none;
+        try fc.putUint32(205, VOCAB);
+        try fc.putUint32(206, K);
+        try fc.putUint32(208, 256);
+        try fc.putUint32(209, 0);
+        try fc.putUint32(211, 0);
+        try fc.putUint32(217, VOCAB);
+        try fc.putUint32(222, 0);
+        try fc.putUint32(223, 0);
+        const pso_mut = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, pd.LMH_S6_BUNDLES[0], &fc,
+            "if (ov > gmx || (ov == gmx && oi < gid))",
+            "if (ov < gmx || (ov == gmx && oi < gid))",
+        );
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS6Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor) !void {
+                _ = try pd.encodeLmhS6WithPso(enc, pso, s, a0, a1, a2, a3, a4, a5);
+            }
+        }.go, .{ pso_mut, sp, x_rot, wq, ws, mask, ov_mut, oi_mut });
+        try expectNotEqualBytes("lmh_s6_code_mutant", oi_ok, oi_mut);
+    }
+
+    // Mutant 9: Q2G64NaxSmallMCore STEP 15 (`LMH_S15_BUNDLES[0]`) negate score in reduction
+    {
+        try arena.reset();
+        const M: u32 = 4;
+        const VOCAB: u32 = 128;
+        const K: u32 = 256;
+        const NUM_TGS: u32 = 2;
+        const x_in = try allocZero(&arena, &.{ M, K }, .float16);
+        const wq_q2 = try allocZero(&arena, &.{ VOCAB, K / 4 }, .uint8);
+        const ws_q2 = try allocZero(&arena, &.{ VOCAB, K / 64 }, .float16);
+        const wb_q2 = try allocZero(&arena, &.{ VOCAB, K / 64 }, .float16);
+        const mask = try allocZero(&arena, &.{VOCAB}, .uint8);
+        const ov_ok = try allocSentinel(&arena, &.{ M, NUM_TGS, 4 }, .float32, 0xA5);
+        const oi_ok = try allocSentinel(&arena, &.{ M, NUM_TGS, 4 }, .int32, 0xA5);
+        const ov_mut = try allocSentinel(&arena, &.{ M, NUM_TGS, 4 }, .float32, 0x5A);
+        const oi_mut = try allocSentinel(&arena, &.{ M, NUM_TGS, 4 }, .int32, 0x5A);
+        fillF16Rand(x_in, 6880, 1.0);
+        fillU8Rand(wq_q2, 6881);
+        fillF16Rand(ws_q2, 6882, 0.04);
+        fillF16Rand(wb_q2, 6883, 0.04);
+        const sp: pd.LmhS15Spec = .{ .is_w2a8 = false, .bn = 64, .need_lse = false, .vocab = VOCAB, .topk_p1 = 4, .has_mask = false, .logit_dt = .bfloat16, .softcap = 0.0 };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.LmhS15Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor, a6: qs.Tensor) !void {
+                _ = try pd.encodeLmhS15(c.dev, &c.pipelines, enc, s, a0, null, a1, a2, a3, a4, a5, a6, null, null);
+            }
+        }.go, .{ &ctx, sp, x_in, wq_q2, ws_q2, wb_q2, mask, ov_ok, oi_ok });
+        var fc: qs.FnConstants = .none;
+        try fc.putUint32(206, K);
+        try fc.putUint32(217, VOCAB);
+        try fc.putUint32(218, NUM_TGS);
+        try fc.putUint32(221, 4);
+        try fc.putUint32(222, 0);
+        try fc.putUint32(223, 0);
+        try fc.putUint32(225, 0);
+        const pso_mut = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, pd.LMH_S15_BUNDLES[0], &fc,
+            "const float sc = scores_all[sg_c * (16 * BN_SG) + r * BN_SG + local_col];",
+            "const float sc = -scores_all[sg_c * (16 * BN_SG) + r * BN_SG + local_col];",
+        );
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS15Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor, a6: qs.Tensor) !void {
+                _ = try pd.encodeLmhS15WithPso(enc, pso, s, a0, null, a1, a2, a3, a4, a5, a6, null, null);
+            }
+        }.go, .{ pso_mut, sp, x_in, wq_q2, ws_q2, wb_q2, mask, ov_mut, oi_mut });
+        try expectNotEqualBytes("lmh_s15_code_mutant", ov_ok, ov_mut);
     }
 }
 
@@ -3443,7 +3744,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
             .{ .name = "K", .value = .{ .int = @intCast(K) } },
             .{ .name = "H", .value = .{ .int = 256 } },
             .{ .name = "B", .value = .{ .int = 256 } },
-            .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(quant.pkg_e_dispatch.invSqrtBits(256))) } },
+            .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(v1InvSqrtBits(256))) } },
             .{ .name = "ROT_T", .value = .{ .dtype = .bfloat16 } },
         };
         var c4 = try compileV1(alloc, &ctx, "ab_qgen_rot_m64_k2048", &.{ "x", "sgn" }, &.{ "q", "s", "x_rot" }, "#define QUANT_FAST 0\n#define EMIT_ROT 1\n", v1_w8a8_quant, &v1_ins, &v1_outs, &targs);
@@ -3474,7 +3775,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         const v1_outs = [_]qs.Tensor{xr};
         const targs = [_]qs.custom_kernel.TemplateBinding{
             .{ .name = "H_BLK", .value = .{ .int = 128 } },
-            .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(quant.pkg_e_dispatch.invSqrtBits(128))) } },
+            .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(v1InvSqrtBits(128))) } },
             .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
         };
         var c5 = try compileV1(alloc, &ctx, "ab_rot_h128_m16_k2048", &.{"x"}, &.{"x_rot"}, "#define HINT8_STEP 1\n", v1_hint8_gemv, &v1_ins, &v1_outs, &targs);
