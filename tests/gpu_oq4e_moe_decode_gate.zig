@@ -128,10 +128,18 @@ fn encodeStockQmv1Row(
     k: u32,
     n: u32,
 ) !void {
+    const facts: qs.op_contract.Facts(bf16.affine_matmul.MatmulArg) = .init(.{
+        .x_in = x.facts(),
+        .w_q = w_q.facts(),
+        .w_scales = w_s.facts(),
+        .w_biases = w_b.facts(),
+        .y_out = y.facts(),
+    });
+    const v = try qs.op_contract.validate(&bf16.affine_matmul.MATMUL_BF16_CONTRACT, .metal, &facts, {});
     const k_i32: i32 = @intCast(k);
     const n_i32: i32 = @intCast(n);
     const grid_y: u32 = (n + 7) / 8;
-    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
+    try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(w_q, 0);
     try enc.setTensorReadOnly(w_s, 1);
     try enc.setTensorReadOnly(w_b, 2);
@@ -139,7 +147,7 @@ fn encodeStockQmv1Row(
     try enc.setTensor(y, 4);
     try enc.setValue(i32, &k_i32, 5);
     try enc.setValue(i32, &n_i32, 6);
-    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 1, grid_y, 1 }, .{ 32, 2, 1 });
+    try enc.launchThreadgroups(v.ticket(), .{ 1, grid_y, 1 }, .{ 32, 2, 1 });
 }
 
 const StockQmvPsos = struct {

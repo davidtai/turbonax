@@ -142,7 +142,7 @@ fn validateDenseNaxMeta(
 const BF16_F16 = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16 });
 const ANY_RANK = op_contract.Rank.range(1, 4);
 
-const DENSE_NAX_CONTRACT: op_contract.OpContract(DenseNaxArg, Route, DenseNaxMeta, DenseNaxDims) = .{
+pub const DENSE_NAX_CONTRACT: op_contract.OpContract(DenseNaxArg, Route, DenseNaxMeta, DenseNaxDims) = .{
     .args = .init(.{
         .q = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = BF16_F16, .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
         .k = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = BF16_F16, .dtype_as = @intFromEnum(DenseNaxArg.q), .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
@@ -367,7 +367,7 @@ fn validateDenseNax256Q8Meta(
     };
 }
 
-const DENSE_256Q8_CONTRACT: op_contract.OpContract(DenseNax256Q8Arg, Route, DenseNax256Q8Meta, DenseNax256Q8Dims) = .{
+pub const DENSE_256Q8_CONTRACT: op_contract.OpContract(DenseNax256Q8Arg, Route, DenseNax256Q8Meta, DenseNax256Q8Dims) = .{
     .args = .init(.{
         .qi = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .ki = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },

@@ -129,7 +129,7 @@ fn validateLanePartial(
     };
 }
 
-const LANE_PARTIAL_CONTRACT: op_contract.OpContract(LanePartialArg, Route, LanePartialMeta, void) = .{
+pub const LANE_PARTIAL_CONTRACT: op_contract.OpContract(LanePartialArg, Route, LanePartialMeta, void) = .{
     .args = .init(.{
         .q = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
         .k = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
@@ -253,7 +253,7 @@ fn validateLaneTail(
     };
 }
 
-const LANE_TAIL_CONTRACT: op_contract.OpContract(LaneTailArg, Route, LaneTailMeta, void) = .{
+pub const LANE_TAIL_CONTRACT: op_contract.OpContract(LaneTailArg, Route, LaneTailMeta, void) = .{
     .args = .init(.{
         .q = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
         .k = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
@@ -378,7 +378,7 @@ fn validateLaneMerge(
     };
 }
 
-const LANE_MERGE_CONTRACT: op_contract.OpContract(LaneMergeArg, Route, LanePlan, void) = .{
+pub const LANE_MERGE_CONTRACT: op_contract.OpContract(LaneMergeArg, Route, LanePlan, void) = .{
     .args = .init(.{
         .poa = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
         .pma = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },

@@ -229,6 +229,29 @@ fn compileServedV1Unpack(
     return .{ .gen = gen, .pso = pso, .grid_x = grid_x };
 }
 
+const V1UnpackArg = enum { w_pack, ms, q_out };
+const V1UnpackRoute = enum { metal };
+const V1_UNPACK_CONTRACT: qs.op_contract.OpContract(V1UnpackArg, V1UnpackRoute, void, void) = .{
+    .args = .init(.{
+        .w_pack = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.range(1, 3), .dtypes = qs.op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .ms = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.range(1, 3), .dtypes = qs.op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .q_out = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.range(1, 3), .dtypes = qs.op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{qs.op_contract.CUSTOM_KERNEL_FAMILY_NAME} }),
+    .dims = struct {
+        fn run(facts: *const qs.op_contract.Facts(V1UnpackArg), _: void) qs.op_contract.Error!qs.op_contract.Need(V1UnpackArg, void) {
+            var elems: std.EnumArray(V1UnpackArg, u64) = std.EnumArray(V1UnpackArg, u64).initFill(0);
+            inline for (std.enums.values(V1UnpackArg)) |tag| {
+                const af = facts.get(tag) orelse return error.InvalidShape;
+                var n: u64 = 1;
+                for (0..af.ndim) |di| n = try qs.op_contract.checkedMulU64(n, try qs.op_contract.checkedPosDimU32(af.shape[di]));
+                elems.set(tag, n);
+            }
+            return .{ .dims = {}, .elems = elems };
+        }
+    }.run,
+};
+
 fn encodeQsrvUnpack(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -238,16 +261,22 @@ fn encodeQsrvUnpack(
     total_rows: u32,
     k_dim: u32,
 ) !void {
+    const facts: qs.op_contract.Facts(V1UnpackArg) = .init(.{
+        .w_pack = w_pack.facts(),
+        .ms = ms.facts(),
+        .q_out = q_out.facts(),
+    });
+    const v = try qs.op_contract.validate(&V1_UNPACK_CONTRACT, .metal, &facts, {});
     const p: [2]u32 = .{ total_rows, k_dim };
     const total_chunks16: u64 = @as(u64, total_rows) * @as(u64, k_dim / 16);
     const chunks_per_tg: u64 = 256 * 32;
     const n_tg: u32 = @intCast((total_chunks16 + chunks_per_tg - 1) / chunks_per_tg);
-    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
+    try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(w_pack, 0);
     try enc.setTensorReadOnly(ms, 1);
     try enc.setTensor(q_out, 2);
     try enc.setValue([2]u32, &p, 3);
-    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ n_tg, 1, 1 }, .{ 256, 1, 1 });
+    try enc.launchThreadgroups(v.ticket(), .{ n_tg, 1, 1 }, .{ 256, 1, 1 });
 }
 
 fn b256MaxTiles(total_pairs: usize, e_cnt: usize) usize {

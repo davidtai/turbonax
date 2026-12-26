@@ -346,7 +346,7 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
         const K: u32 = 2048;
         const n0: u32 = 512;
         const n1: u32 = 256;
-        const n2: u32 = 32;
+        const n2: u32 = 64;
         const n3: u32 = 32;
         const x = try arena.allocTensor(&.{ 1, K }, .bfloat16);
         const w0 = try arena.allocTensor(&.{ n0, K / 4 }, .uint32);

@@ -116,7 +116,7 @@ fn validateInt8Quant(
     };
 }
 
-const INT8_QUANT_CONTRACT: op_contract.OpContract(Int8QuantArg, Route, Int8QuantMeta, Int8QuantDims) = .{
+pub const INT8_QUANT_CONTRACT: op_contract.OpContract(Int8QuantArg, Route, Int8QuantMeta, Int8QuantDims) = .{
     .args = .init(.{
         .x = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = BF16_F16, .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
         .mean = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = BF16_F16, .dtype_as = @intFromEnum(Int8QuantArg.x), .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
@@ -239,7 +239,7 @@ fn validateInt8Vprep(
     };
 }
 
-const INT8_VPREP_CONTRACT: op_contract.OpContract(Int8VprepArg, Route, Int8VprepMeta, qs.DType) = .{
+pub const INT8_VPREP_CONTRACT: op_contract.OpContract(Int8VprepArg, Route, Int8VprepMeta, qs.DType) = .{
     .args = .init(.{
         .v = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = BF16_F16, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .vm = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
@@ -331,7 +331,7 @@ fn validateFlashInt8(
     };
 }
 
-const FLASH_INT8_CONTRACT: op_contract.OpContract(FlashInt8Arg, Route, FlashInt8Meta, qs.DType) = .{
+pub const FLASH_INT8_CONTRACT: op_contract.OpContract(FlashInt8Arg, Route, FlashInt8Meta, qs.DType) = .{
     .args = .init(.{
         .qi = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .ki = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },

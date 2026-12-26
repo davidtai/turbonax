@@ -254,14 +254,21 @@ test "gpu-generic-gemv-parity: swapped-slot mutant caught at M=1 and M=4" {
                 .w_s = ws_pad.view,
                 .y_out = y_ref.view,
             });
-            // Swapped-slot mutant: bind w_s at slot 1 (w_q) and w_q at slot 2 (w_s).
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
+            // Swapped-slot mutant: validate the real GEMV contract, then swap slots 1 and 2 on the encoder.
+            const mut_facts: qs.op_contract.Facts(nax_int8.dispatch.GemvArg) = .init(.{
+                .x_in = x_rot.facts(),
+                .w_q = wq_pad.view.facts(),
+                .w_s = ws_pad.view.facts(),
+                .y_out = y_mut.view.facts(),
+            });
+            const mut_v = try qs.op_contract.validate(&nax_int8.dispatch.GEMV_CONTRACT, .metal, &mut_facts, {});
+            try enc.bindPipeline(mut_v.ticket(), pso);
             try enc.setTensorReadOnly(x_rot, 0);
             try enc.setTensorReadOnly(ws_pad.view, 1);
             try enc.setTensorReadOnly(wq_pad.view, 2);
             try enc.setTensor(y_mut.view, 3);
             try enc.setValue(nax_int8.graphs.GemvParams, &p, 4);
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, grid, tg);
+            try enc.launchThreadgroups(mut_v.ticket(), grid, tg);
             enc.end();
             _ = try cb.commitAndWait();
         }
