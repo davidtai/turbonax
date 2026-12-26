@@ -808,43 +808,30 @@ struct MoeRouterPrefillI8Core {
                     mx = metal::max(mx, v);
                 }
                 const float smax = simd_max(mx);
-                float exp_v[8];
                 float acc_s = 0.0f;
 #pragma clang loop unroll(full)
                 for (uint i = 0u; i < 8u; ++i) {
                     const uint e = lane + 32u * i;
-                    exp_v[i] = (e < uint(E)) ? fast::exp(mine[i] - smax) : 0.0f;
-                    acc_s += exp_v[i];
+                    acc_s += (e < uint(E)) ? fast::exp(mine[i] - smax) : 0.0f;
                 }
                 const float snorm = 1.0f / simd_sum(acc_s);
-                const bool fin_norm = metal::isfinite(snorm);
-
-                uint keys[8];
-#pragma clang loop unroll(full)
-                for (uint i = 0u; i < 8u; ++i) {
-                    const uint e = lane + 32u * i;
-                    if (e < uint(E)) {
-                        const ushort bits = as_type<ushort>(static_cast<bfloat>(exp_v[i] * snorm));
-                        keys[i] = ((uint(bits) + 1u) << 8u) | e;
-                    } else {
-                        keys[i] = 0u;
-                    }
-                }
 
                 uint my_sel_idx = 0u;
                 float my_sel_val = 0.0f;
                 for (int k_r = 0; k_r < NK; ++k_r) {
-                    uint best = 0u;
+                    float best = -INFINITY;
+                    uint bslot = 0xFFFFFFFFu;
 #pragma clang loop unroll(full)
                     for (uint i = 0u; i < 8u; ++i) {
-                        best = metal::max(best, keys[i]);
+                        if (mine[i] >= best) {
+                            best = mine[i];
+                            bslot = i;
+                        }
                     }
-                    const uint gbest = simd_max(best);
-                    const uint gidx = fin_norm ? (gbest & 255u) : uint(E - 1);
-#pragma clang loop unroll(full)
-                    for (uint i = 0u; i < 8u; ++i) {
-                        if (keys[i] == gbest) keys[i] = 0u;
-                    }
+                    const float gmax = simd_max(best);
+                    const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
+                    const uint gidx = metal::min(simd_max(cand), uint(E - 1));
+                    if ((gidx & 31u) == lane) mine[gidx >> 5u] = -INFINITY;
                     if (int(lane) == k_r) {
                         my_sel_idx = gidx;
                         my_sel_val = rk[gidx];

@@ -211,6 +211,18 @@ fn fillSplitNSoftmaxLogitsF32(
     var tmp_t: BranchTracker(RouterLogitBranch) = .{};
     harness.fillRouterLogitsF32(base_row_buf, m_rows, e_cnt, 8, seed, .adversarial_all_edges, &tmp_t);
 
+    // Row 5 (qwen4#31 acceptance row): 7 experts at 4.0, rest at -10.0, with neighbouring BF16
+    // logits 0x3F02 (0.5078125) at expert 10 and 0x3F01 (0.50390625) at expert 200. Both round
+    // to identical BF16 softmax probability (~0.004303), so highest index (200) must win 8th place.
+    // All values are exact dyadic floats so `v / 4` folds back bit-identically for `split_k == 4`.
+    if (m_rows >= 6) {
+        const r5 = base_row_buf[5 * e_cnt .. 6 * e_cnt];
+        @memset(r5, -10.0);
+        for (0..7) |e| r5[e] = 4.0;
+        r5[10] = bf16BitsToF32(0x3F02);
+        r5[200] = bf16BitsToF32(0x3F01);
+    }
+
     if (split_k == 1) {
         @memcpy(dst[0 .. m_rows * e_cnt], base_row_buf);
     } else {
@@ -1441,6 +1453,9 @@ fn compareSplitNSoftmaxShape(
     try std.testing.expectEqual(@as(u32, 49), got_i[24 + 1]);
     try std.testing.expectEqual(@as(u32, 17), got_i[24 + 2]);
     try std.testing.expectEqual(@as(u32, 0), got_i[24 + 3]);
+    if (m_rows >= 6) {
+        try std.testing.expectEqual(@as(u32, 200), got_i[40 + 7]);
+    }
 
     const sg = speed_gate orelse return;
     const Ctx = struct { c: *qs.Context, v1p: *const V1Compiled, ins: [4]qs.Tensor, outs1: [3]qs.Tensor, outs2: [3]qs.Tensor, split_k: u32, grid: [3]u32, tg: [3]u32 };

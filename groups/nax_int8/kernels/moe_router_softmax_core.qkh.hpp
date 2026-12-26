@@ -7,8 +7,9 @@
 //   - Single 256-thread TG per row: Grid `(1, M, 1)`, TG `(256, 1, 1)`
 //   - Exact MLX `softmax_single_row` reduction tree (`VT = (NE+3)/4 = 64`, `SIMDS = 2`) with
 //     `metal::fast::exp` matching stock MLX softmax.h
-//   - Exact K=8 rounds of register max-then-mask where equal logits go to the highest index as in stock MLX (`simd_max(cand)`,
-//     clamped to `NE - 1` for all-NaN / all--inf safety) using 8 scalar SSA lanes (`0` allocas!)
+//   - Exact K=8 rounds of register max-then-mask where equal BF16-rounded probabilities go to the
+//     highest index as in stock MLX (packed uint key `((bf16_bits + 1) << 8) | idx`, clamped to
+//     `NE - 1` for all-NaN / all--inf safety) using scalar SSA lanes (`0` allocas!)
 //   - Exact per-expert `bfloat` probability rounding before ascending `bfloat`-rounded top-K sum
 //     and `bfloat`-rounded denominator division
 //   - Zero scalar params (buffer layout matches v1 3-buffer / 6-buffer signatures exactly)
