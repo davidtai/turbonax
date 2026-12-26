@@ -111,12 +111,7 @@ struct QsaSmallSMergeCore {
                 Z += w1 * l1;
                 Z += w2 * l2;
                 Z += w3 * l3;
-                const bool m_ok =
-                    ((l0 > 0.0f) ? (m0 >= -3.402823466e+38f) : (m0 == m0)) &
-                    ((l1 > 0.0f) ? (m1 >= -3.402823466e+38f) : (m1 == m1)) &
-                    ((l2 > 0.0f) ? (m2 >= -3.402823466e+38f) : (m2 == m2)) &
-                    ((l3 > 0.0f) ? (m3 >= -3.402823466e+38f) : (m3 == m3));
-                Z = simd_sum(m_ok ? Z : qs_qnan_f32());
+                Z = simd_sum(Z);
                 if (lane == 0u) zsum[0] = (fabs(Z) <= 3.402823466e+38f) ? Z : qs_qnan_f32();
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -137,9 +132,8 @@ struct QsaSmallSMergeCore {
             if (j < NS) { a1 = fma(wts[j], pa[(long)j * BD], a1); ++j; }
             if (j < NS) { a2 = fma(wts[j], pa[(long)j * BD], a2); }
             const float denom = zsum[0];
-            const float num = (a0 + a1) + (a2 + a3);
-            out[((long)hq * (long)qL + (long)s) * BD + d] = bfloat(
-                (denom > 0.0f) ? (num / denom) : (num * 0.0f + denom));
+            out[((long)hq * (long)qL + (long)s) * BD + d] =
+                (denom == 0.0f) ? bfloat(0.0f) : bfloat(((a0 + a1) + (a2 + a3)) / denom);
             return;
         }
 

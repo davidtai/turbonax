@@ -914,14 +914,12 @@ struct SparseDecodeMergeCore {
             constexpr int SLOTS = (NS + 31) / 32;
             float ms[SLOTS], ls[SLOTS];
             float M = -3.0e38f;
-            bool m_ok = true;
 #pragma clang loop unroll(full)
             for (int s_i = 0; s_i < SLOTS; ++s_i) {
                 const int j = int(lane) + s_i * 32;
                 const long r_i = long(head) * long(NS) + long(j);
                 ms[s_i] = (j < NS) ? Loader::load_pml(b, r_i * 2l) : -3.0e38f;
                 ls[s_i] = (j < NS) ? Loader::load_pml(b, r_i * 2l + 1l) : 0.0f;
-                m_ok &= (ls[s_i] > 0.0f) ? (ms[s_i] >= -3.402823466e+38f) : (ms[s_i] == ms[s_i]);
                 if (ls[s_i] > 0.0f) M = metal::max(M, ms[s_i]);
             }
             M = simd_max(M);
@@ -933,7 +931,7 @@ struct SparseDecodeMergeCore {
                 if (j < NS) wts[j] = w;
                 Z += w * ls[s_i];
             }
-            Z = simd_sum(m_ok ? Z : qs_qnan_f32());
+            Z = simd_sum(Z);
             if (lane == 0u) zsum[0] = (metal::fabs(Z) <= 3.402823466e+38f) ? Z : qs_qnan_f32();
         }
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -945,8 +943,7 @@ struct SparseDecodeMergeCore {
             a[j & 3] = metal::fma(wts[j], pa[long(j) * 256l], a[j & 3]);
         }
         const float denom = zsum[0];
-        const float num = (a[0] + a[1]) + (a[2] + a[3]);
-        const float val = (denom > 0.0f) ? (num / denom) : (num * 0.0f + denom);
+        const float val = (denom == 0.0f) ? 0.0f : (((a[0] + a[1]) + (a[2] + a[3])) / denom);
         Store::store_elem(b, long(head) * 256l + long(d), val);
         (void)p;
 #else
