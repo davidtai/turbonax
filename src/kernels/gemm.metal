@@ -123,7 +123,7 @@ auto c0 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(
 #if MODE2_PIPE && ((BM * BN) / (NSG * 32) <= 32)
 auto c1 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
 #endif
-// The used elements of the op's destinations (c0 and the T or float ones below share its map: src/mpp_layout.zig);
+// The used elements of the op's destinations (c0 and the T or float ones below share the same matmul2d op map);
 // a capacity past CAP poisons the outputs (src/mpp.metal). When all CAP elements are held (every NSG <= 16 tile),
 // `all_held` takes the unpredicated TNX_FOR_ALL_IN fast path inside the K loop.
 bool over = false;

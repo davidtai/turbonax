@@ -129,7 +129,7 @@ fn validateLanePartial(
     };
 }
 
-const LANE_PARTIAL_CONTRACT: op_contract.OpContract(LanePartialArg, Route, LanePartialMeta, void) = .{
+pub const LANE_PARTIAL_CONTRACT: op_contract.OpContract(LanePartialArg, Route, LanePartialMeta, void) = .{
     .args = .init(.{
         .q = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
         .k = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
@@ -253,7 +253,7 @@ fn validateLaneTail(
     };
 }
 
-const LANE_TAIL_CONTRACT: op_contract.OpContract(LaneTailArg, Route, LaneTailMeta, void) = .{
+pub const LANE_TAIL_CONTRACT: op_contract.OpContract(LaneTailArg, Route, LaneTailMeta, void) = .{
     .args = .init(.{
         .q = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
         .k = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
@@ -317,7 +317,7 @@ pub fn encodeLaneTail(
     const tg = [3]u32{ TAIL_SG * 32, 1, 1 };
     const root = graphs.graph_attn_lane_tail_d256_bf16.single;
     const ticket = v.ticket();
-    try common.bindPipeline(enc, ticket, compiled);
+    try common.bindPipelineFc(enc, ticket, compiled, &fc);
     try enc.setTensorReadOnly(bufs.q, comptime common.bufSlot(root, "q"));
     try enc.setTensorReadOnly(bufs.k, comptime common.bufSlot(root, "k"));
     try enc.setTensorReadOnly(bufs.v, comptime common.bufSlot(root, "v"));
@@ -378,7 +378,7 @@ fn validateLaneMerge(
     };
 }
 
-const LANE_MERGE_CONTRACT: op_contract.OpContract(LaneMergeArg, Route, LanePlan, void) = .{
+pub const LANE_MERGE_CONTRACT: op_contract.OpContract(LaneMergeArg, Route, LanePlan, void) = .{
     .args = .init(.{
         .poa = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
         .pma = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
@@ -426,7 +426,7 @@ pub fn encodeLaneMerge(
     const tg = [3]u32{ 32, 1, 1 };
     const root = graphs.graph_attn_lane_merge_d256_bf16.single;
     const ticket = v.ticket();
-    try common.bindPipeline(enc, ticket, compiled);
+    try common.bindPipelineFc(enc, ticket, compiled, &fc);
     try enc.setTensorReadOnly(bufs.poa, comptime common.bufSlot(root, "poa"));
     try enc.setTensorReadOnly(bufs.pma, comptime common.bufSlot(root, "pma"));
     try enc.setTensorReadOnly(bufs.pla, comptime common.bufSlot(root, "pla"));

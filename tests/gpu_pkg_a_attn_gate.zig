@@ -545,10 +545,15 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
             .v_str0_lo = 2 * 128 * 128, .v_str0_hi = 0, .v_str1_lo = 128 * 128, .v_str1_hi = 0, .v_str2_lo = 128, .v_str2_hi = 0,
             .o_str0_lo = 64 * 4 * 128, .o_str0_hi = 0, .o_str1_lo = 128, .o_str1_hi = 0, .o_str2_lo = 4 * 128, .o_str2_hi = 0,
         };
+        const m_facts: qs.op_contract.Facts(attn.nax_attention.DenseNaxArg) = .init(.{
+            .q = q.facts(), .k = k.facts(), .v = v.facts(), .sinks = sk.facts(),
+            .state_in = st_in.facts(), .out = y_mut_g.view.facts(), .state_out = st_out.facts(),
+        });
+        const m_v = try qs.op_contract.validate(&attn.nax_attention.DENSE_NAX_CONTRACT, .metal, &m_facts, meta);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         const root = attn.graphs.graph_attn_dense_nax_dk192_dv128_wn2_bf16.single;
-        try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mut_pso);
+        try enc.bindSpecializedPipeline(m_v.ticket(), mut_pso, &dense_mut_fc);
         try enc.setTensorReadOnly(q, comptime attn.common.bufSlot(root, "q"));
         try enc.setTensorReadOnly(k, comptime attn.common.bufSlot(root, "k"));
         try enc.setTensorReadOnly(v, comptime attn.common.bufSlot(root, "v"));
@@ -557,7 +562,7 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
         try enc.setTensor(y_mut_g.view, comptime attn.common.bufSlot(root, "out"));
         try enc.setTensor(st_out, comptime attn.common.bufSlot(root, "state_out"));
         try enc.setValue(attn.AttnDenseNaxParams, &p, comptime attn.common.paramsSlot(root));
-        try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 2, 4, 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(m_v.ticket(), .{ 2, 4, 1 }, .{ 128, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -840,10 +845,18 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + HKV>1 + stride
                 .v_str0_lo = 128 * 256, .v_str0_hi = 0, .v_str1_lo = 128 * 256, .v_str1_hi = 0, .v_str2_lo = 256, .v_str2_hi = 0,
                 .o_str0_lo = 64 * 6 * 256, .o_str0_hi = 0, .o_str1_lo = 256, .o_str1_hi = 0, .o_str2_lo = 6 * 256, .o_str2_hi = 0,
             };
+            const m_facts: qs.op_contract.Facts(attn.nax_attention.DenseNax256Q8Arg) = .init(.{
+                .qi = qi.facts(), .ki = ki.facts(), .qs_buf = qs_t.facts(), .ks = ks_t.facts(),
+                .v = v.facts(), .sinks = sk.facts(), .state_in = st_in.facts(), .out = y_mut_g.view.facts(), .state_out = st_out.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&attn.nax_attention.DENSE_256Q8_CONTRACT, .metal, &m_facts, .{
+                .B = 1, .H = 6, .HKV = 1, .qL = 64, .kL = 128, .scale = 1.0 / 16.0,
+                .v_strides = .{ 128 * 256, 128 * 256, 256 }, .o_strides = .{ 64 * 6 * 256, 256, 6 * 256 },
+            });
             const root = attn.graphs.graph_attn_dense_nax_256q8_wm4_bf16.single;
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mut_pso);
+            try enc.bindSpecializedPipeline(m_v.ticket(), mut_pso, &q8_mut_fc);
             try enc.setTensorReadOnly(qi, comptime attn.common.bufSlot(root, "qi"));
             try enc.setTensorReadOnly(ki, comptime attn.common.bufSlot(root, "ki"));
             try enc.setTensorReadOnly(qs_t, comptime attn.common.bufSlot(root, "qs"));
@@ -854,7 +867,7 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + HKV>1 + stride
             try enc.setTensor(y_mut_g.view, comptime attn.common.bufSlot(root, "out"));
             try enc.setTensor(st_out, comptime attn.common.bufSlot(root, "state_out"));
             try enc.setValue(attn.AttnDenseNax256Q8Params, &p, comptime attn.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 1, 6, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 1, 6, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1150,10 +1163,16 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             .v_sh_lo = attn.common.packI64Lo(v_sh), .v_sh_hi = attn.common.packI64Hi(v_sh), .v_ss_lo = 256, .v_ss_hi = 0,
         };
         {
+            const m_facts: qs.op_contract.Facts(attn.lane_attn.LanePartialArg) = .init(.{
+                .q = q.facts(), .k = k.facts(), .v = v.facts(), .po = poa_m.facts(), .pm = pma_m.facts(), .pl = pla_m.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&attn.lane_attn.LANE_PARTIAL_CONTRACT, .metal, &m_facts, .{
+                .plan = plan, .scale = 1.0 / 16.0, .k_sh = k_sh, .k_ss = 256, .v_sh = v_sh, .v_ss = 256,
+            });
             const root = attn.graphs.graph_attn_lane_partial_d256_bf16.single;
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mp_pso);
+            try enc.bindPipeline(m_v.ticket(), mp_pso);
             try enc.setTensorReadOnly(q, comptime attn.common.bufSlot(root, "q"));
             try enc.setTensorReadOnly(k, comptime attn.common.bufSlot(root, "k"));
             try enc.setTensorReadOnly(v, comptime attn.common.bufSlot(root, "v"));
@@ -1161,7 +1180,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             try enc.setTensor(pma_m, comptime attn.common.bufSlot(root, "pm"));
             try enc.setTensor(pla_m, comptime attn.common.bufSlot(root, "pl"));
             try enc.setValue(attn.AttnLanePartialParams, &pp_base, comptime attn.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 4, plan.ca, attn.common.ceilDivPos(plan.sga, plan.sg) }, .{ 32 * plan.sg, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 4, plan.ca, attn.common.ceilDivPos(plan.sga, plan.sg) }, .{ 32 * plan.sg, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1179,10 +1198,16 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
         defer alloc.free(mp_vsh_src);
         const mp_vsh_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_lane_partial_d256_bf16_metal_fn, .msl_source = mp_vsh_src, .math_mode = .mlx_safe });
         {
+            const m_facts: qs.op_contract.Facts(attn.lane_attn.LanePartialArg) = .init(.{
+                .q = q.facts(), .k = k.facts(), .v = v.facts(), .po = poa_vsh_m.facts(), .pm = pma_m.facts(), .pl = pla_m.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&attn.lane_attn.LANE_PARTIAL_CONTRACT, .metal, &m_facts, .{
+                .plan = plan, .scale = 1.0 / 16.0, .k_sh = k_sh, .k_ss = 256, .v_sh = v_sh, .v_ss = 256,
+            });
             const root = attn.graphs.graph_attn_lane_partial_d256_bf16.single;
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mp_vsh_pso);
+            try enc.bindPipeline(m_v.ticket(), mp_vsh_pso);
             try enc.setTensorReadOnly(q, comptime attn.common.bufSlot(root, "q"));
             try enc.setTensorReadOnly(k, comptime attn.common.bufSlot(root, "k"));
             try enc.setTensorReadOnly(v, comptime attn.common.bufSlot(root, "v"));
@@ -1190,7 +1215,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             try enc.setTensor(pma_m, comptime attn.common.bufSlot(root, "pm"));
             try enc.setTensor(pla_m, comptime attn.common.bufSlot(root, "pl"));
             try enc.setValue(attn.AttnLanePartialParams, &pp_base, comptime attn.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 4, plan.ca, attn.common.ceilDivPos(plan.sga, plan.sg) }, .{ 32 * plan.sg, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 4, plan.ca, attn.common.ceilDivPos(plan.sga, plan.sg) }, .{ 32 * plan.sg, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1214,10 +1239,18 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             .v_sh_lo = attn.common.packI64Lo(v_sh), .v_sh_hi = attn.common.packI64Hi(v_sh), .v_ss_lo = 256, .v_ss_hi = 0,
         };
         {
+            const m_facts: qs.op_contract.Facts(attn.lane_attn.LaneTailArg) = .init(.{
+                .q = q.facts(), .k = k.facts(), .v = v.facts(), .paths = paths_t.facts(), .depths = depths_t.facts(),
+                .poa = poa_ok.facts(), .pma = pma_ok.facts(), .pla = pla_ok.facts(),
+                .po = pob_m.facts(), .pm = pmb_m.facts(), .pl = plb_m.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&attn.lane_attn.LANE_TAIL_CONTRACT, .metal, &m_facts, .{
+                .plan = plan, .scale = 1.0 / 16.0, .k_sh = k_sh, .k_ss = 256, .v_sh = v_sh, .v_ss = 256,
+            });
             const root = attn.graphs.graph_attn_lane_tail_d256_bf16.single;
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mt_pso);
+            try enc.bindSpecializedPipeline(m_v.ticket(), mt_pso, &lt_fc);
             try enc.setTensorReadOnly(q, comptime attn.common.bufSlot(root, "q"));
             try enc.setTensorReadOnly(k, comptime attn.common.bufSlot(root, "k"));
             try enc.setTensorReadOnly(v, comptime attn.common.bufSlot(root, "v"));
@@ -1230,7 +1263,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             try enc.setTensor(pmb_m, comptime attn.common.bufSlot(root, "pm"));
             try enc.setTensor(plb_m, comptime attn.common.bufSlot(root, "pl"));
             try enc.setValue(attn.AttnLaneTailParams, &pt_base, comptime attn.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 4, plan.ncb, plan.w }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 4, plan.ncb, plan.w }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1249,10 +1282,18 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
         var mt_vsh_pso = try ctx.dev.compileKernelFc(.msl, mt_vsh_src, fusion_gen.attn_lane_tail_d256_bf16_metal_fn, .mlx_safe, &lt_fc);
         defer mt_vsh_pso.deinit();
         {
+            const m_facts: qs.op_contract.Facts(attn.lane_attn.LaneTailArg) = .init(.{
+                .q = q.facts(), .k = k.facts(), .v = v.facts(), .paths = paths_t.facts(), .depths = depths_t.facts(),
+                .poa = poa_ok.facts(), .pma = pma_ok.facts(), .pla = pla_ok.facts(),
+                .po = pob_vsh_m.facts(), .pm = pmb_m.facts(), .pl = plb_m.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&attn.lane_attn.LANE_TAIL_CONTRACT, .metal, &m_facts, .{
+                .plan = plan, .scale = 1.0 / 16.0, .k_sh = k_sh, .k_ss = 256, .v_sh = v_sh, .v_ss = 256,
+            });
             const root = attn.graphs.graph_attn_lane_tail_d256_bf16.single;
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mt_vsh_pso);
+            try enc.bindSpecializedPipeline(m_v.ticket(), mt_vsh_pso, &lt_fc);
             try enc.setTensorReadOnly(q, comptime attn.common.bufSlot(root, "q"));
             try enc.setTensorReadOnly(k, comptime attn.common.bufSlot(root, "k"));
             try enc.setTensorReadOnly(v, comptime attn.common.bufSlot(root, "v"));
@@ -1265,7 +1306,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             try enc.setTensor(pmb_m, comptime attn.common.bufSlot(root, "pm"));
             try enc.setTensor(plb_m, comptime attn.common.bufSlot(root, "pl"));
             try enc.setValue(attn.AttnLaneTailParams, &pt_base, comptime attn.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 4, plan.ncb, plan.w }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 4, plan.ncb, plan.w }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1294,6 +1335,12 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
         var mm_pso = try ctx.dev.compileKernelFc(.msl, mm_src, fusion_gen.attn_lane_merge_d256_bf16_metal_fn, .mlx_safe, &lm_fc);
         defer mm_pso.deinit();
         {
+            const m_facts: qs.op_contract.Facts(attn.lane_attn.LaneMergeArg) = .init(.{
+                .poa = poa_ok.facts(), .pma = pma_ok.facts(), .pla = pla_ok.facts(),
+                .pob = pob_ok.facts(), .pmb = pmb_ok.facts(), .plb = plb_ok.facts(),
+                .out = out_m_g.view.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&attn.lane_attn.LANE_MERGE_CONTRACT, .metal, &m_facts, plan);
             const root = attn.graphs.graph_attn_lane_merge_d256_bf16.single;
             const pm: attn.AttnLaneMergeParams = .{
                 .w = @intCast(plan.w), .pt = @intCast(plan.pt),
@@ -1301,7 +1348,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mm_pso);
+            try enc.bindSpecializedPipeline(m_v.ticket(), mm_pso, &lm_fc);
             try enc.setTensorReadOnly(poa_ok, comptime attn.common.bufSlot(root, "poa"));
             try enc.setTensorReadOnly(pma_ok, comptime attn.common.bufSlot(root, "pma"));
             try enc.setTensorReadOnly(pla_ok, comptime attn.common.bufSlot(root, "pla"));
@@ -1310,7 +1357,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             try enc.setTensorReadOnly(plb_ok, comptime attn.common.bufSlot(root, "plb"));
             try enc.setTensor(out_m_g.view, comptime attn.common.bufSlot(root, "out"));
             try enc.setValue(attn.AttnLaneMergeParams, &pm, comptime attn.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 4, plan.w * plan.gqa, 1 }, .{ 32, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 4, plan.w * plan.gqa, 1 }, .{ 32, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1536,11 +1583,21 @@ test "gpu-pkg-a-attn-parity: 4. qkv_mpp packed affine KV (all 28/28 graphs + str
             .vq_sh_lo = 896 * 64, .vq_sh_hi = 0, .vq_ss_lo = 64, .vq_ss_hi = 0,
             .vs_sh_lo = 896 * 4, .vs_sh_hi = 0, .vs_ss_lo = 4, .vs_ss_hi = 0,
         };
+        const qkv_mut_meta: attn.qkv_mpp.QkvMppMeta = .{
+            .h_kv = 4, .gqa = 6, .t_q = 4, .t_k = 700, .bits = 8, .gs = 64, .nsplit = 2, .scale = 1.0 / 16.0,
+            .kq_sh = 768 * 64, .kq_ss = 64, .ks_sh = 768 * 4, .ks_ss = 4, .vq_sh = 896 * 64, .vq_ss = 64, .vs_sh = 896 * 4, .vs_ss = 4,
+        };
         {
+            const m_facts: qs.op_contract.Facts(attn.qkv_mpp.QkvMppArg) = .init(.{
+                .q = q.facts(), .kq = kq.facts(), .ksc = ksc.facts(), .kbi = kbi.facts(),
+                .vq = vq.facts(), .vsc = vsc.facts(), .vbi = vbi.facts(),
+                .m_out = m_m.facts(), .l_out = l_m.facts(), .o_out = o_m_g.view.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&attn.qkv_mpp.QKV_MPP_CONTRACT, .metal, &m_facts, qkv_mut_meta);
             const root = attn.graphs.graph_attn_qkv_mpp_b8_m24_bf16.single;
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mq_pso);
+            try enc.bindSpecializedPipeline(m_v.ticket(), mq_pso, &qkv_mut_fc);
             try enc.setTensorReadOnly(q, comptime attn.common.bufSlot(root, "q"));
             try enc.setTensorReadOnly(kq, comptime attn.common.bufSlot(root, "kq"));
             try enc.setTensorReadOnly(ksc, comptime attn.common.bufSlot(root, "ksc"));
@@ -1552,17 +1609,23 @@ test "gpu-pkg-a-attn-parity: 4. qkv_mpp packed affine KV (all 28/28 graphs + str
             try enc.setTensor(l_m, comptime attn.common.bufSlot(root, "l_out"));
             try enc.setTensor(o_m_g.view, comptime attn.common.bufSlot(root, "o_out"));
             try enc.setValue(attn.AttnQkvMppParams, &pq_base, comptime attn.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 1, 4, 2 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 1, 4, 2 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
         const kq_mut = try harness.assertGuardedEqualAndUntouched(o_ok_g, o_m_g, "qkv_mpp_mut");
         try std.testing.expect(kq_mut > 100);
         {
+            const m_facts: qs.op_contract.Facts(attn.qkv_mpp.QkvMppArg) = .init(.{
+                .q = q.facts(), .kq = kq.facts(), .ksc = ksc.facts(), .kbi = kbi.facts(),
+                .vq = vq.facts(), .vsc = vsc.facts(), .vbi = vbi.facts(),
+                .m_out = m_vsh.facts(), .l_out = l_vsh.facts(), .o_out = o_vsh_g.view.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&attn.qkv_mpp.QKV_MPP_CONTRACT, .metal, &m_facts, qkv_mut_meta);
             const root = attn.graphs.graph_attn_qkv_mpp_b8_m24_bf16.single;
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, mq_vsh_pso);
+            try enc.bindSpecializedPipeline(m_v.ticket(), mq_vsh_pso, &qkv_mut_fc);
             try enc.setTensorReadOnly(q, comptime attn.common.bufSlot(root, "q"));
             try enc.setTensorReadOnly(kq, comptime attn.common.bufSlot(root, "kq"));
             try enc.setTensorReadOnly(ksc, comptime attn.common.bufSlot(root, "ksc"));
@@ -1574,7 +1637,7 @@ test "gpu-pkg-a-attn-parity: 4. qkv_mpp packed affine KV (all 28/28 graphs + str
             try enc.setTensor(l_vsh, comptime attn.common.bufSlot(root, "l_out"));
             try enc.setTensor(o_vsh_g.view, comptime attn.common.bufSlot(root, "o_out"));
             try enc.setValue(attn.AttnQkvMppParams, &pq_base, comptime attn.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 1, 4, 2 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 1, 4, 2 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1849,15 +1912,22 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
                         .s2_lo = attn.common.packI64Lo(x.strides[2]), .s2_hi = attn.common.packI64Hi(x.strides[2]),
                         .s3_lo = 1, .s3_hi = 0,
                     };
+                    const m_facts: qs.op_contract.Facts(attn.int8_attn.Int8QuantArg) = .init(.{
+                        .x = x.facts(), .mean = x.facts(), .q = q_arm0_m.view.facts(), .scales = s_arm0_m.view.facts(),
+                    });
+                    const m_v = try qs.op_contract.validate(&attn.int8_attn.INT8_QUANT_CONTRACT, .metal, &m_facts, .{
+                        .kind = .q1_d128, .B = 1, .H = pa.h, .L = pa.l, .contig = true, .eps = pa.eps,
+                        .strides = .{ x.strides[0], x.strides[1], x.strides[2], x.strides[3] },
+                    });
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
-                    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_div_pso);
+                    try enc.bindSpecializedPipeline(m_v.ticket(), m_div_pso, &q1_mut_fc);
                     try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "x"));
                     try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "mean"));
                     try enc.setTensor(q_arm0_m.view, comptime attn.common.bufSlot(root, "q"));
                     try enc.setTensor(s_arm0_m.view, comptime attn.common.bufSlot(root, "scales"));
                     try enc.setValue(attn.AttnInt8QuantParams, &pq0, comptime attn.common.paramsSlot(root));
-                    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ attn.common.ceilDivPos(blocks, 8), 1, 1 }, .{ 256, 1, 1 });
+                    try enc.launchThreadgroups(m_v.ticket(), .{ attn.common.ceilDivPos(blocks, 8), 1, 1 }, .{ 256, 1, 1 });
                     enc.end();
                     _ = try cb.commitAndWait();
                     const arm0_diffs = try harness.assertGuardedEqualAndUntouched(q_v1, q_arm0_m, "quant_pin_arm0_divide_mut");
@@ -1900,15 +1970,22 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
                     .s2_lo = attn.common.packI64Lo(mx.strides[2]), .s2_hi = attn.common.packI64Hi(mx.strides[2]),
                     .s3_lo = 1, .s3_hi = 0,
                 };
+                const m_facts: qs.op_contract.Facts(attn.int8_attn.Int8QuantArg) = .init(.{
+                    .x = mx.facts(), .mean = mx.facts(), .q = q_div_m.view.facts(), .scales = s_div_m.view.facts(),
+                });
+                const m_v = try qs.op_contract.validate(&attn.int8_attn.INT8_QUANT_CONTRACT, .metal, &m_facts, .{
+                    .kind = .q1_d128, .B = 1, .H = mh, .L = ml, .contig = true, .eps = pa.eps,
+                    .strides = .{ mx.strides[0], mx.strides[1], mx.strides[2], mx.strides[3] },
+                });
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_div_pso);
+                try enc.bindSpecializedPipeline(m_v.ticket(), m_div_pso, &q1_mut_fc);
                 try enc.setTensorReadOnly(mx, comptime attn.common.bufSlot(root, "x"));
                 try enc.setTensorReadOnly(mx, comptime attn.common.bufSlot(root, "mean"));
                 try enc.setTensor(q_div_m.view, comptime attn.common.bufSlot(root, "q"));
                 try enc.setTensor(s_div_m.view, comptime attn.common.bufSlot(root, "scales"));
                 try enc.setValue(attn.AttnInt8QuantParams, &pq, comptime attn.common.paramsSlot(root));
-                try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ attn.common.ceilDivPos(mblocks, 8), 1, 1 }, .{ 256, 1, 1 });
+                try enc.launchThreadgroups(m_v.ticket(), .{ attn.common.ceilDivPos(mblocks, 8), 1, 1 }, .{ 256, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
                 const div_diffs = try harness.assertGuardedEqualAndUntouched(q_div_ok, q_div_m, "quant_pin_divide_mut");
@@ -1938,15 +2015,22 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
                     .s2_lo = attn.common.packI64Lo(x.strides[2]), .s2_hi = attn.common.packI64Hi(x.strides[2]),
                     .s3_lo = 1, .s3_hi = 0,
                 };
+                const m_facts: qs.op_contract.Facts(attn.int8_attn.Int8QuantArg) = .init(.{
+                    .x = x.facts(), .mean = x.facts(), .q = q_fl_m.view.facts(), .scales = s_fl_m.view.facts(),
+                });
+                const m_v = try qs.op_contract.validate(&attn.int8_attn.INT8_QUANT_CONTRACT, .metal, &m_facts, .{
+                    .kind = pa.kind, .B = 1, .H = pa.h, .L = pa.l, .contig = contig, .eps = pa.eps,
+                    .strides = .{ x.strides[0], x.strides[1], x.strides[2], x.strides[3] },
+                });
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_fl_pso);
+                try enc.bindSpecializedPipeline(m_v.ticket(), m_fl_pso, &q64_mut_fc);
                 try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "x"));
                 try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "mean"));
                 try enc.setTensor(q_fl_m.view, comptime attn.common.bufSlot(root, "q"));
                 try enc.setTensor(s_fl_m.view, comptime attn.common.bufSlot(root, "scales"));
                 try enc.setValue(attn.AttnInt8QuantParams, &pq, comptime attn.common.paramsSlot(root));
-                try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ blocks, 1, 1 }, .{ 32, 1, 1 });
+                try enc.launchThreadgroups(m_v.ticket(), .{ blocks, 1, 1 }, .{ 32, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
                 const fl_diffs = try harness.assertGuardedEqualAndUntouched(s_v1, s_fl_m, "quant_pin_floor_mut");
@@ -2117,6 +2201,12 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
         var m_q_pso = try ctx.dev.compileKernelFc(.msl, m_q_src, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_fn, .mlx_safe, &q1_rint_fc);
         defer m_q_pso.deinit();
         {
+            const m_facts: qs.op_contract.Facts(attn.int8_attn.Int8QuantArg) = .init(.{
+                .x = x.facts(), .mean = x.facts(), .q = q_mut_g.view.facts(), .scales = s_mut.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&attn.int8_attn.INT8_QUANT_CONTRACT, .metal, &m_facts, .{
+                .kind = .q1_d128, .B = 1, .H = 4, .L = 64, .contig = true, .eps = 1e-20, .strides = .{ 4 * 64 * 128, 64 * 128, 128, 1 },
+            });
             const root = attn.graphs.graph_attn_int8_quant_q1_d128_bf16.single;
             const pq: attn.AttnInt8QuantParams = .{
                 .B = 1, .H = 4, .L = 64, .eps = 1e-20,
@@ -2124,13 +2214,13 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
             };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_q_pso);
+            try enc.bindSpecializedPipeline(m_v.ticket(), m_q_pso, &q1_rint_fc);
             try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "x"));
             try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "mean"));
             try enc.setTensor(q_mut_g.view, comptime attn.common.bufSlot(root, "q"));
             try enc.setTensor(s_mut, comptime attn.common.bufSlot(root, "scales"));
             try enc.setValue(attn.AttnInt8QuantParams, &pq, comptime attn.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 32, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 32, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2153,16 +2243,20 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
         defer alloc.free(m_v_src);
         const m_v_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_int8_vprep_d128_bf16_metal_fn, .msl_source = m_v_src, .math_mode = .mlx_safe });
         {
+            const m_facts: qs.op_contract.Facts(attn.int8_attn.Int8VprepArg) = .init(.{
+                .v = x.facts(), .vm = vm.facts(), .vi = vp_mut_g.view.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&attn.int8_attn.INT8_VPREP_CONTRACT, .metal, &m_facts, .{ .kvh = 4, .L = 64 });
             const root = attn.graphs.graph_attn_int8_vprep_d128_bf16.single;
             const pv: attn.AttnInt8VprepParams = .{ .kvh = 4, .L = 64 };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_v_pso);
+            try enc.bindPipeline(m_v.ticket(), m_v_pso);
             try enc.setTensorReadOnly(x, comptime attn.common.bufSlot(root, "v"));
             try enc.setTensorReadOnly(vm, comptime attn.common.bufSlot(root, "vm"));
             try enc.setTensor(vp_mut_g.view, comptime attn.common.bufSlot(root, "vi"));
             try enc.setValue(attn.AttnInt8VprepParams, &pv, comptime attn.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 32, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 32, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2205,16 +2299,20 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
         defer alloc.free(m_v_fl_src);
         const m_v_fl_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_int8_vprep_d128_bf16_metal_fn, .msl_source = m_v_fl_src, .math_mode = .mlx_safe });
         {
+            const m_facts: qs.op_contract.Facts(attn.int8_attn.Int8VprepArg) = .init(.{
+                .v = v_fl.facts(), .vm = vm_fl.facts(), .vi = vp_fl_mut_g.view.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&attn.int8_attn.INT8_VPREP_CONTRACT, .metal, &m_facts, .{ .kvh = 4, .L = 64 });
             const root = attn.graphs.graph_attn_int8_vprep_d128_bf16.single;
             const pv: attn.AttnInt8VprepParams = .{ .kvh = 4, .L = 64 };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_v_fl_pso);
+            try enc.bindPipeline(m_v.ticket(), m_v_fl_pso);
             try enc.setTensorReadOnly(v_fl, comptime attn.common.bufSlot(root, "v"));
             try enc.setTensorReadOnly(vm_fl, comptime attn.common.bufSlot(root, "vm"));
             try enc.setTensor(vp_fl_mut_g.view, comptime attn.common.bufSlot(root, "vi"));
             try enc.setValue(attn.AttnInt8VprepParams, &pv, comptime attn.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 32, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 32, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2246,11 +2344,16 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
         defer alloc.free(m_f_src);
         const m_f_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_flash_int8_d128_bf16_metal_fn, .msl_source = m_f_src, .math_mode = .mlx_safe });
         {
+            const m_facts: qs.op_contract.Facts(attn.int8_attn.FlashInt8Arg) = .init(.{
+                .qi = qi.facts(), .ki = ki.facts(), .vi = vi.facts(), .qs_buf = qs_b.facts(),
+                .ks = ks_b.facts(), .vm = vm.facts(), .out = fo_mut_g.view.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&attn.int8_attn.FLASH_INT8_CONTRACT, .metal, &m_facts, .{ .H = 4, .KVH = 4, .LQ = 64, .L = 128, .scale = sc });
             const root = attn.graphs.graph_attn_flash_int8_d128_bf16.single;
             const pf: attn.AttnFlashInt8D128Params = .{ .H = 4, .KVH = 4, .LQ = 64, .L = 128, .scale_log2e = sc * std.math.log2e };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_f_pso);
+            try enc.bindPipeline(m_v.ticket(), m_f_pso);
             try enc.setTensorReadOnly(qi, comptime attn.common.bufSlot(root, "qi"));
             try enc.setTensorReadOnly(ki, comptime attn.common.bufSlot(root, "ki"));
             try enc.setTensorReadOnly(vi, comptime attn.common.bufSlot(root, "vi"));
@@ -2259,7 +2362,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
             try enc.setTensorReadOnly(vm, comptime attn.common.bufSlot(root, "vm"));
             try enc.setTensor(fo_mut_g.view, comptime attn.common.bufSlot(root, "out"));
             try enc.setValue(attn.AttnFlashInt8D128Params, &pf, comptime attn.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 1, 4, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 1, 4, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2299,11 +2402,16 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
         defer alloc.free(m_f_fl_src);
         const m_f_fl_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_flash_int8_d128_bf16_metal_fn, .msl_source = m_f_fl_src, .math_mode = .mlx_safe });
         {
+            const m_facts: qs.op_contract.Facts(attn.int8_attn.FlashInt8Arg) = .init(.{
+                .qi = qi.facts(), .ki = ki.facts(), .vi = vi_fl.facts(), .qs_buf = qs_b.facts(),
+                .ks = ks_b.facts(), .vm = vm_f_fl.facts(), .out = fo_fl_mut_g.view.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&attn.int8_attn.FLASH_INT8_CONTRACT, .metal, &m_facts, .{ .H = 4, .KVH = 4, .LQ = 64, .L = 128, .scale = sc });
             const root = attn.graphs.graph_attn_flash_int8_d128_bf16.single;
             const pf: attn.AttnFlashInt8D128Params = .{ .H = 4, .KVH = 4, .LQ = 64, .L = 128, .scale_log2e = sc * std.math.log2e };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, m_f_fl_pso);
+            try enc.bindPipeline(m_v.ticket(), m_f_fl_pso);
             try enc.setTensorReadOnly(qi, comptime attn.common.bufSlot(root, "qi"));
             try enc.setTensorReadOnly(ki, comptime attn.common.bufSlot(root, "ki"));
             try enc.setTensorReadOnly(vi_fl, comptime attn.common.bufSlot(root, "vi"));
@@ -2312,7 +2420,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
             try enc.setTensorReadOnly(vm_f_fl, comptime attn.common.bufSlot(root, "vm"));
             try enc.setTensor(fo_fl_mut_g.view, comptime attn.common.bufSlot(root, "out"));
             try enc.setValue(attn.AttnFlashInt8D128Params, &pf, comptime attn.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 1, 4, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 1, 4, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }

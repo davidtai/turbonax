@@ -370,7 +370,12 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__nax_int8_gemv_i8_b256f_m1_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_w_s, qs__op_y_out };
-        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM1Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\    const ::qs_gen__nax_int8_gemv_i8_b256f_m1_bf16__metal::Params qs__p_eff = {
+        \\        qs__params.qs__op_m_dim,
+        \\        is_function_constant_defined(qs__fc__nax_int8_gemv_i8_b256f_m1_bf16__n_dim) ? qs__fc__nax_int8_gemv_i8_b256f_m1_bf16__n_dim : qs__params.qs__op_n_dim,
+        \\        is_function_constant_defined(qs__fc__nax_int8_gemv_i8_b256f_m1_bf16__k_dim) ? qs__fc__nax_int8_gemv_i8_b256f_m1_bf16__k_dim : qs__params.qs__op_k_dim
+        \\    };
+        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM1Binding>(qs__b, qs__p_eff QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,
@@ -404,7 +409,12 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__nax_int8_gemv_i8_b256f_m4_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_w_s, qs__op_y_out };
-        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM4Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\    const ::qs_gen__nax_int8_gemv_i8_b256f_m4_bf16__metal::Params qs__p_eff = {
+        \\        qs__params.qs__op_m_dim,
+        \\        is_function_constant_defined(qs__fc__nax_int8_gemv_i8_b256f_m4_bf16__n_dim) ? qs__fc__nax_int8_gemv_i8_b256f_m4_bf16__n_dim : qs__params.qs__op_n_dim,
+        \\        is_function_constant_defined(qs__fc__nax_int8_gemv_i8_b256f_m4_bf16__k_dim) ? qs__fc__nax_int8_gemv_i8_b256f_m4_bf16__k_dim : qs__params.qs__op_k_dim
+        \\    };
+        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM4Binding>(qs__b, qs__p_eff QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,
@@ -438,7 +448,12 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__nax_int8_gemv_i8_b256f_m12_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_q, qs__op_w_s, qs__op_y_out };
-        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM12Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\    const ::qs_gen__nax_int8_gemv_i8_b256f_m12_bf16__metal::Params qs__p_eff = {
+        \\        qs__params.qs__op_m_dim,
+        \\        is_function_constant_defined(qs__fc__nax_int8_gemv_i8_b256f_m12_bf16__n_dim) ? qs__fc__nax_int8_gemv_i8_b256f_m12_bf16__n_dim : qs__params.qs__op_n_dim,
+        \\        is_function_constant_defined(qs__fc__nax_int8_gemv_i8_b256f_m12_bf16__k_dim) ? qs__fc__nax_int8_gemv_i8_b256f_m12_bf16__k_dim : qs__params.qs__op_k_dim
+        \\    };
+        \\    ::qs_cores::NaxInt8GemvCore::template run<QsDirectNaxInt8GemvM12Binding>(qs__b, qs__p_eff QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,
@@ -823,7 +838,23 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__qsa_decode_parts_gqa8_ch32_bf16__metal::Bindings qs__b = { qs__op_q, qs__op_k, qs__op_v, qs__op_blocks, qs__op_pacc, qs__op_pml };
-        \\    ::qs_cores::QsaDecodePartsCore::template run<QsDirectQsaDecodePartsBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\    const ::qs_gen__qsa_decode_parts_gqa8_ch32_bf16__metal::Params qs__p_eff = {
+        \\        is_function_constant_defined(qs__fc__qsa_decode_parts_gqa8_ch32_bf16__ratio) ? qs__fc__qsa_decode_parts_gqa8_ch32_bf16__ratio : qs__params.qs__op_ratio,
+        \\        qs__params.qs__op_k_len,
+        \\        is_function_constant_defined(qs__fc__qsa_decode_parts_gqa8_ch32_bf16__kb) ? qs__fc__qsa_decode_parts_gqa8_ch32_bf16__kb : qs__params.qs__op_kb,
+        \\        qs__params.qs__op_scale,
+        \\        qs__params.qs__op_ns,
+        \\        is_function_constant_defined(qs__fc__qsa_decode_parts_gqa8_ch32_bf16__bl_s2) ? qs__fc__qsa_decode_parts_gqa8_ch32_bf16__bl_s2 : qs__params.qs__op_bl_s2,
+        \\        is_function_constant_defined(qs__fc__qsa_decode_parts_gqa8_ch32_bf16__q_s1) ? qs__fc__qsa_decode_parts_gqa8_ch32_bf16__q_s1 : qs__params.qs__op_q_s1,
+        \\        is_function_constant_defined(qs__fc__qsa_decode_parts_gqa8_ch32_bf16__q_s3) ? qs__fc__qsa_decode_parts_gqa8_ch32_bf16__q_s3 : qs__params.qs__op_q_s3,
+        \\        qs__params.qs__op_k_s1,
+        \\        is_function_constant_defined(qs__fc__qsa_decode_parts_gqa8_ch32_bf16__k_s2) ? qs__fc__qsa_decode_parts_gqa8_ch32_bf16__k_s2 : qs__params.qs__op_k_s2,
+        \\        is_function_constant_defined(qs__fc__qsa_decode_parts_gqa8_ch32_bf16__k_s3) ? qs__fc__qsa_decode_parts_gqa8_ch32_bf16__k_s3 : qs__params.qs__op_k_s3,
+        \\        qs__params.qs__op_v_s1,
+        \\        is_function_constant_defined(qs__fc__qsa_decode_parts_gqa8_ch32_bf16__v_s2) ? qs__fc__qsa_decode_parts_gqa8_ch32_bf16__v_s2 : qs__params.qs__op_v_s2,
+        \\        is_function_constant_defined(qs__fc__qsa_decode_parts_gqa8_ch32_bf16__v_s3) ? qs__fc__qsa_decode_parts_gqa8_ch32_bf16__v_s3 : qs__params.qs__op_v_s3
+        \\    };
+        \\    ::qs_cores::QsaDecodePartsCore::template run<QsDirectQsaDecodePartsBinding>(qs__b, qs__p_eff QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,
@@ -1204,7 +1235,11 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\) {
         \\    ::qs_gen__hc_l2_u2v_bm1__metal::Bindings qs__b = { qs__op_down_part, qs__op_up_q, qs__op_up_s, qs__op_n4, qs__op_mixed };
         \\    QS_SHARED(qs_u8, qs__tg_smem, 512u) __attribute__((aligned(16)));
-        \\    ::qs_cores::HcL2U2vCore::template run<QsDirectHcL2U2vBm1Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\    const ::qs_gen__hc_l2_u2v_bm1__metal::Params qs__p_eff = {
+        \\        is_function_constant_defined(qs__fc__hc_l2_u2v_bm1__n_parts) ? qs__fc__hc_l2_u2v_bm1__n_parts : qs__params.qs__op_n_parts,
+        \\        qs__params.qs__op_inj_dim2
+        \\    };
+        \\    ::qs_cores::HcL2U2vCore::template run<QsDirectHcL2U2vBm1Binding>(qs__b, qs__p_eff, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,
@@ -4083,5 +4118,33 @@ test "turbonax-air-check: red-first mutant catches scratch cooperative_tensor_ge
     try std.testing.expectError(
         error.ScratchCoopTensorInLoop,
         lintShaderAir("dense_i8_narrow_16x64_sg4_bf16", "qs_fus__dense_i8_narrow_16x64_sg4_bf16", .mlx_safe, former_pin_ir, null),
+    );
+}
+
+test "turbonax-air-check: allows Metal function_constant air.static_init stub and rejects non-static-init _GLOBAL__sub_I_" {
+    const ok_fc_ir =
+        \\define void @qs_fus__demo_fc(i8 addrspace(1)* %x) #0 {
+        \\  ret void
+        \\}
+        \\define internal void @_GLOBAL__sub_I_demo_fc_metal.metal() #3 section "air.static_init" {
+        \\  ret void
+        \\}
+        \\
+    ;
+    const m = try lintShaderAir("demo_fc", "qs_fus__demo_fc", .mlx_safe, ok_fc_ir, null);
+    try std.testing.expectEqual(@as(usize, 1), m.stdlib_define_count);
+
+    const bad_outlined_ir =
+        \\define void @qs_fus__demo_fc(i8 addrspace(1)* %x) #0 {
+        \\  ret void
+        \\}
+        \\define internal void @_GLOBAL__sub_I_demo_fc_metal.metal() #3 {
+        \\  ret void
+        \\}
+        \\
+    ;
+    try std.testing.expectError(
+        error.UnintendedOutlinedFunction,
+        lintShaderAir("demo_fc", "qs_fus__demo_fc", .mlx_safe, bad_outlined_ir, null),
     );
 }

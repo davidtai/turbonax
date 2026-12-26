@@ -321,24 +321,6 @@ pub const rows = [_]Row{
 /// only a caller that names it (`gemmWith`) gets it.
 pub const router_small_m: Config = .{ .mode = 0, .bm = 32, .bn = 32, .nsg = 4, .bk = 64, .swz = 0, .two = false, .split = 9 };
 
-/// The batched GEMM's rows (src/batched/batched.zig, kind bf16; N and K the weight's), above the default below. Filled
-/// from a consumer's batched slot-shape bench, as `rows` is.
-pub const bmm_rows = [_]Row{
-    // GLM-5.3's per-head pair over 64 heads at 1,024 to 16,384 rows (attend_wk: N 512, K 192, the weight [K, N];
-    // w_v: N 256, K 512, the weight [N, K], the output [M, 64 x 256]).
-    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 512, .k = 192, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false } }, // attend_wk
-    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 512, .k = 192, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false } }, // attend_wk
-    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 512, .k = 192, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false } }, // attend_wk
-    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 512, .k = 192, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false } }, // attend_wk
-    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 512, .k = 192, .m_min = 16384, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false } }, // attend_wk
-    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 256, .k = 512, .m_min = 1024, .cfg = .{ .mode = 0, .bm = 128, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false } }, // w_v
-    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 256, .k = 512, .m_min = 2048, .cfg = .{ .mode = 0, .bm = 256, .bn = 128, .nsg = 16, .bk = 64, .swz = 0, .two = false } }, // w_v
-    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 256, .k = 512, .m_min = 4096, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .two = false } }, // w_v
-    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 256, .k = 512, .m_min = 8192, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .two = true } }, // w_v
-    .{ .arch = "applegpu_g17d", .kind = .bf16, .n = 256, .k = 512, .m_min = 16384, .cfg = .{ .mode = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = 3, .two = false } }, // w_v
-    .{ .arch = "applegpu_g17d", .kind = .bf16, .cfg = .{ .bm = 128, .bn = 128, .nsg = 8, .swz = 3 } },
-};
-
 /// The block-fold rows (`gemmI8Block`'s tile, kind int8, N and K the weight's), apart from the same-bits rows above:
 /// a fold changes the output bits, so a fold tile is never a `gemmI8` row. Filled from a tile race on the M5 Ultra over
 /// these shapes; its log is not in this repository.

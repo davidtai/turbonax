@@ -1220,7 +1220,21 @@ fn runHcGpuKernelMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
             .{ ctrl_pso, hn_ctrl, n4_ctrl, dp_ctrl, ip_ctrl },
             .{ mut_pso, hn_mut, n4_mut, dp_mut, ip_mut },
         }) |arm| {
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, arm[0]);
+            const m_facts: qs.op_contract.Facts(hc.l1_fast.HcL1Arg) = .init(.{
+                .h_in = h_in.facts(),
+                .norm_w = norm_w.facts(),
+                .down_q = down_q.facts(),
+                .down_s = down_s.facts(),
+                .inj_w = inj_w.facts(),
+                .prev_out = prev_out.facts(),
+                .prev_inj = prev_inj.facts(),
+                .h_next = arm[1].view.facts(),
+                .n4 = arm[2].view.facts(),
+                .down_part = arm[3].view.facts(),
+                .inj_part = arm[4].view.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&hc.l1_fast.HC_L1_FAST_CONTRACT, .metal, &m_facts, .{ .row_par = true });
+            try enc.bindPipeline(m_v.ticket(), arm[0]);
             try enc.setTensorReadOnly(h_in, comptime hc.common.bufSlot(root, "h_in"));
             try enc.setTensorReadOnly(norm_w, comptime hc.common.bufSlot(root, "norm_w"));
             try enc.setTensorReadOnly(down_q, comptime hc.common.bufSlot(root, "down_q"));
@@ -1233,7 +1247,7 @@ fn runHcGpuKernelMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
             try enc.setTensor(arm[3].view, comptime hc.common.bufSlot(root, "down_part"));
             try enc.setTensor(arm[4].view, comptime hc.common.bufSlot(root, "inj_part"));
             try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime hc.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ @intCast(m), 132, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ @intCast(m), 132, 1 }, .{ 256, 1, 1 });
         }
         enc.end();
         _ = try cb.commitAndWait();
@@ -1302,7 +1316,17 @@ fn runHcGpuKernelMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
             .{ ctrl_pso, mx_ctrl, ij_ctrl },
             .{ mut_pso, mx_mut, ij_mut },
         }) |arm| {
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, arm[0]);
+            const m_facts: qs.op_contract.Facts(hc.l2_u2v.HcL2Arg) = .init(.{
+                .down_part = dp.facts(),
+                .up_q = uq.facts(),
+                .up_s = us.facts(),
+                .n4 = n4.facts(),
+                .inj_part = ip.facts(),
+                .mixed = arm[1].view.facts(),
+                .inj = arm[2].view.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&hc.l2_u2v.HC_L2_U2V_CONTRACT, .metal, &m_facts, null);
+            try enc.bindPipeline(m_v.ticket(), arm[0]);
             try enc.setTensorReadOnly(dp, comptime hc.common.bufSlot(root, "down_part"));
             try enc.setTensorReadOnly(uq, comptime hc.common.bufSlot(root, "up_q"));
             try enc.setTensorReadOnly(us, comptime hc.common.bufSlot(root, "up_s"));
@@ -1311,7 +1335,7 @@ fn runHcGpuKernelMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
             try enc.setTensor(arm[1].view, comptime hc.common.bufSlot(root, "mixed"));
             try enc.setTensor(arm[2].view, comptime hc.common.bufSlot(root, "inj"));
             try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime hc.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 128, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 128, 1, 1 }, .{ 256, 1, 1 });
         }
         enc.end();
         _ = try cb.commitAndWait();
@@ -1392,7 +1416,21 @@ fn runHcGpuKernelMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
             .{ ctrl_pso, hn_ctrl, ir_ctrl, dp_ctrl, ip_ctrl },
             .{ mut_pso, hn_mut, ir_mut, dp_mut, ip_mut },
         }) |arm| {
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, arm[0]);
+            const m_facts: qs.op_contract.Facts(hc.prefill_down.HcPrefillDownArg) = .init(.{
+                .h_in = h_in.facts(),
+                .norm_w = norm_w.facts(),
+                .down_q = down_q.facts(),
+                .down_s = down_s.facts(),
+                .inj_w = inj_w.facts(),
+                .prev_out = prev_out.facts(),
+                .prev_inj = prev_inj.facts(),
+                .h_next = arm[1].view.facts(),
+                .inv_rms = arm[2].view.facts(),
+                .down_part = arm[3].view.facts(),
+                .inj_part = arm[4].view.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&hc.prefill_down.HC_PREFILL_DOWN_CONTRACT, .metal, &m_facts, 1e-6);
+            try enc.bindPipeline(m_v.ticket(), arm[0]);
             try enc.setTensorReadOnly(h_in, comptime hc.common.bufSlot(root, "h_in"));
             try enc.setTensorReadOnly(norm_w, comptime hc.common.bufSlot(root, "norm_w"));
             try enc.setTensorReadOnly(down_q, comptime hc.common.bufSlot(root, "down_q"));
@@ -1405,7 +1443,7 @@ fn runHcGpuKernelMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
             try enc.setTensor(arm[3].view, comptime hc.common.bufSlot(root, "down_part"));
             try enc.setTensor(arm[4].view, comptime hc.common.bufSlot(root, "inj_part"));
             try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime hc.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 8, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 8, 1, 1 }, .{ 256, 1, 1 });
         }
         enc.end();
         _ = try cb.commitAndWait();
@@ -1469,14 +1507,22 @@ fn runHcGpuKernelMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
             .{ ctrl_pso, aq_ctrl, as_ctrl, ij_ctrl },
             .{ mut_pso, aq_mut, as_mut, ij_mut },
         }) |arm| {
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, arm[0]);
+            const m_facts: qs.op_contract.Facts(hc.silu_quant_rf_part.HcSiluQuantArg) = .init(.{
+                .down_part = dp.facts(),
+                .inj_part = ip.facts(),
+                .act_q = arm[1].view.facts(),
+                .act_s = arm[2].view.facts(),
+                .inj = arm[3].view.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&hc.silu_quant_rf_part.HC_SILU_QUANT_RF_PART_CONTRACT, .metal, &m_facts, {});
+            try enc.bindPipeline(m_v.ticket(), arm[0]);
             try enc.setTensorReadOnly(dp, comptime hc.common.bufSlot(root, "down_part"));
             try enc.setTensorReadOnly(ip, comptime hc.common.bufSlot(root, "inj_part"));
             try enc.setTensor(arm[1].view, comptime hc.common.bufSlot(root, "act_q"));
             try enc.setTensor(arm[2].view, comptime hc.common.bufSlot(root, "act_s"));
             try enc.setTensor(arm[3].view, comptime hc.common.bufSlot(root, "inj"));
             try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime hc.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 4, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 4, 1, 1 }, .{ 128, 1, 1 });
         }
         enc.end();
         _ = try cb.commitAndWait();
@@ -1547,7 +1593,18 @@ fn runHcGpuKernelMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
             .{ ctrl_pso, mx_ctrl },
             .{ mut_pso, mx_mut },
         }) |arm| {
-            try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, arm[0]);
+            const m_facts: qs.op_contract.Facts(hc.up_mix_prefill.HcUpMixArg) = .init(.{
+                .act_q = aq.facts(),
+                .act_s = as.facts(),
+                .up_q = uq.facts(),
+                .up_s = us.facts(),
+                .h_cur = hc_buf.facts(),
+                .norm_w = nw.facts(),
+                .inv_rms = ir.facts(),
+                .mixed = arm[1].view.facts(),
+            });
+            const m_v = try qs.op_contract.validate(&hc.up_mix_prefill.HC_UP_MIX_PREFILL_CONTRACT, .metal, &m_facts, .bn128_swz1);
+            try enc.bindPipeline(m_v.ticket(), arm[0]);
             try enc.setTensorReadOnly(aq, comptime hc.common.bufSlot(root, "act_q"));
             try enc.setTensorReadOnly(as, comptime hc.common.bufSlot(root, "act_s"));
             try enc.setTensorReadOnly(uq, comptime hc.common.bufSlot(root, "up_q"));
@@ -1557,7 +1614,7 @@ fn runHcGpuKernelMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
             try enc.setTensorReadOnly(ir, comptime hc.common.bufSlot(root, "inv_rms"));
             try enc.setTensor(arm[1].view, comptime hc.common.bufSlot(root, "mixed"));
             try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime hc.common.paramsSlot(root));
-            try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 16, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(m_v.ticket(), .{ 16, 1, 1 }, .{ 128, 1, 1 });
         }
         enc.end();
         _ = try cb.commitAndWait();
