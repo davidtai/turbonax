@@ -45,8 +45,9 @@ const v1_hint4l_moe_src = @embedFile("v1_hint4l_moe_metal");
 const v1_hint4l_moe_zig = @embedFile("v1_hint4l_moe_zig");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
 
-/// Extracts `H4L_PAIR_LUT_HEADER` verbatim from the served `src/hint4l/moe.zig` source
-/// (fails closed if missing or malformed) so the v1 reference uses the served header byte-for-byte.
+/// Parses the Zig multiline string literal `H4L_PAIR_LUT_HEADER` from the embedded
+/// `src/hint4l/moe.zig` source (stripping line indentation + `\\` prefixes and normalizing
+/// LF endings; fails closed if missing or malformed) so the v1 reference uses the served LUT.
 fn buildH4lPairLutHeader(allocator: std.mem.Allocator) ![]u8 {
     const marker = "const H4L_PAIR_LUT_HEADER =";
     const start = std.mem.indexOf(u8, v1_hint4l_moe_zig, marker) orelse return error.MissingServedH4lLutHeader;
@@ -56,14 +57,15 @@ fn buildH4lPairLutHeader(allocator: std.mem.Allocator) ![]u8 {
     var lines = std.mem.splitScalar(u8, rest, '\n');
     var saw_any = false;
     while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
+        const no_cr = std.mem.trimEnd(u8, raw_line, "\r");
+        const line = std.mem.trimStart(u8, no_cr, " \t");
         if (line.len == 0) continue;
         if (std.mem.startsWith(u8, line, "\\\\")) {
             saw_any = true;
             try out.appendSlice(allocator, line[2..]);
             try out.append(allocator, '\n');
         } else if (saw_any) {
-            if (std.mem.eql(u8, line, ";")) break;
+            if (std.mem.eql(u8, std.mem.trimEnd(u8, line, " \t"), ";")) break;
             return error.MalformedServedH4lLutHeader;
         }
     }
@@ -218,29 +220,98 @@ fn fillU64(t: qs.Tensor, rnd: std.Random) void {
     for (t.hostSlice(u64).?) |*x| x.* = rnd.int(u64);
 }
 
-const BF16_EDGES = [_]u16{ 0x0000, 0x8000, 0x7F80, 0xFF80, 0x7FC0 }; // +0, -0, +Inf, -Inf, qNaN
-const F16_EDGES = [_]u16{ 0x0000, 0x8000, 0x7C00, 0xFC00, 0x7E00 }; // +0, -0, +Inf, -Inf, qNaN
-const F32_EDGES = [_]u32{ 0x00000000, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00000 }; // +0, -0, +Inf, -Inf, qNaN
+const BF16_POS_ZERO: u16 = 0x0000;
+const BF16_NEG_ZERO: u16 = 0x8000;
+const BF16_POS_INF: u16 = 0x7F80;
+const BF16_NEG_INF: u16 = 0xFF80;
+const BF16_QNAN: u16 = 0x7FC0;
+const BF16_MAX_FINITE: u16 = 0x7F7F;
 
-fn injectBf16Edges(t: qs.Tensor, start: usize) void {
+const F16_POS_ZERO: u16 = 0x0000;
+const F16_NEG_ZERO: u16 = 0x8000;
+const F16_POS_INF: u16 = 0x7C00;
+const F16_NEG_INF: u16 = 0xFC00;
+const F16_QNAN: u16 = 0x7E00;
+
+const F32_POS_ZERO: u32 = 0x00000000;
+const F32_NEG_ZERO: u32 = 0x80000000;
+const F32_POS_INF: u32 = 0x7F800000;
+const F32_NEG_INF: u32 = 0xFF800000;
+const F32_QNAN: u32 = 0x7FC00000;
+
+/// Inject each IEEE-754 edge class (`+0.0` all-zero block, `-0.0` all-negzero block, single `+Inf`,
+/// single `-Inf`, single `qNaN`) into its OWN independent reduction block of `block_len` elements
+/// spaced by `block_stride` starting at `base_offset`, so `qNaN` never masks `+Inf`, `-Inf`,
+/// `-0.0`, or scale-floor behavior in any norm, absmax, or softmax reduction.
+fn injectIsolatedBf16Blocks(
+    t: qs.Tensor,
+    base_offset: usize,
+    block_stride: usize,
+    block_len: usize,
+    num_blocks: usize,
+) void {
     const sl = t.hostSlice(u16).?;
-    for (BF16_EDGES, 0..) |bits, i| {
-        if (start + i < sl.len) sl[start + i] = bits;
-    }
+    if (num_blocks >= 1) @memset(sl[base_offset .. base_offset + block_len], BF16_POS_ZERO);
+    if (num_blocks >= 2) @memset(sl[base_offset + block_stride .. base_offset + block_stride + block_len], BF16_NEG_ZERO);
+    if (num_blocks >= 3) sl[base_offset + 2 * block_stride] = BF16_POS_INF;
+    if (num_blocks >= 4) sl[base_offset + 3 * block_stride] = BF16_NEG_INF;
+    if (num_blocks >= 5) sl[base_offset + 4 * block_stride] = BF16_QNAN;
 }
 
-fn injectF16Edges(t: qs.Tensor, start: usize) void {
+/// Inject isolated edge rows (`+0.0` whole row, `-0.0` whole row, `+Inf`, `-Inf`, `qNaN`) into
+/// an `[outer, m_rows, inner]` f16 tensor across `m = 0..4` so each `m` row's split-K / reduction
+/// sees ONLY one edge class without NaN masking.
+fn injectIsolatedSplitKF16Rows(t: qs.Tensor, split_k: usize, m_rows: usize, inner: usize) void {
     const sl = t.hostSlice(u16).?;
-    for (F16_EDGES, 0..) |bits, i| {
-        if (start + i < sl.len) sl[start + i] = bits;
+    for (0..split_k) |sk| {
+        const base = sk * m_rows * inner;
+        if (m_rows >= 1) @memset(sl[base .. base + inner], F16_POS_ZERO);
+        if (m_rows >= 2) @memset(sl[base + inner .. base + 2 * inner], F16_NEG_ZERO);
     }
+    if (m_rows >= 3) sl[2 * inner] = F16_POS_INF;
+    if (m_rows >= 4) sl[3 * inner] = F16_NEG_INF;
+    if (m_rows >= 5) sl[4 * inner] = F16_QNAN;
 }
 
-fn injectF32Edges(t: qs.Tensor, start: usize) void {
+/// Inject isolated edge rows into `[outer, m_rows, inner]` f32 tensor across `m = 0..4`.
+fn injectIsolatedOuterMInnerF32(t: qs.Tensor, outer: usize, m_rows: usize, inner: usize) void {
     const sl = t.hostSlice(u32).?;
-    for (F32_EDGES, 0..) |bits, i| {
-        if (start + i < sl.len) sl[start + i] = bits;
+    for (0..outer) |o| {
+        const base = o * m_rows * inner;
+        if (m_rows >= 1) @memset(sl[base .. base + inner], F32_POS_ZERO);
+        if (m_rows >= 2) @memset(sl[base + inner .. base + 2 * inner], F32_NEG_ZERO);
     }
+    if (m_rows >= 3) sl[2 * inner] = F32_POS_INF;
+    if (m_rows >= 4) sl[3 * inner] = F32_NEG_INF;
+    if (m_rows >= 5) sl[4 * inner] = F32_QNAN;
+}
+
+/// Inject isolated edge rows into `[num_rows, row_stride]` f32 tensor across rows `0..4`.
+fn injectIsolatedF32Blocks(
+    t: qs.Tensor,
+    base_offset: usize,
+    row_stride: usize,
+    row_len: usize,
+    num_rows: usize,
+) void {
+    const sl = t.hostSlice(u32).?;
+    if (num_rows >= 1) @memset(sl[base_offset .. base_offset + row_len], F32_POS_ZERO);
+    if (num_rows >= 2) @memset(sl[base_offset + row_stride .. base_offset + row_stride + row_len], F32_NEG_ZERO);
+    if (num_rows >= 3) sl[base_offset + 2 * row_stride] = F32_POS_INF;
+    if (num_rows >= 4) sl[base_offset + 3 * row_stride] = F32_NEG_INF;
+    if (num_rows >= 5) sl[base_offset + 4 * row_stride] = F32_QNAN;
+}
+
+/// Inject isolated edge rows into `[k_groups, m_rows]` column-major scale tensor across `m = 0..4`.
+fn injectIsolatedScaleColsF32(t: qs.Tensor, k_groups: usize, m_rows: usize) void {
+    const sl = t.hostSlice(u32).?;
+    for (0..k_groups) |g| {
+        if (m_rows >= 1) sl[g * m_rows + 0] = F32_POS_ZERO;
+        if (m_rows >= 2) sl[g * m_rows + 1] = F32_NEG_ZERO;
+    }
+    if (m_rows >= 3) sl[2] = F32_POS_INF;
+    if (m_rows >= 4) sl[3] = F32_NEG_INF;
+    if (m_rows >= 5) sl[4] = F32_QNAN;
 }
 
 fn makeI32Params(arena: *qs.Arena, vals: []const i32) !qs.Tensor {
@@ -591,7 +662,9 @@ fn runHcSmallMNormQuant(
     if (inj_w) |t| fillBf16(t, rnd, 0.4);
     if (prev_out) |t| fillBf16(t, rnd, 1.0);
     if (prev_inj) |t| fillBf16(t, rnd, 0.5);
-    if (speed == null) injectBf16Edges(h_in, 0);
+    // Isolated edge slices across independent (m, h) rows of length 2048:
+    // slice 0 = all +0.0 (exercises FLOOR_S_21), slice 1 = all -0.0, slice 2 = +Inf, slice 3 = -Inf, slice 4 = qNaN.
+    if (speed == null) injectIsolatedBf16Blocks(h_in, 0, hid, hid, @as(usize, m_rows) * hc_c);
 
     const h_next_v1 = if (with_write) try allocGuardedMaybeOffset(arena, &.{ @intCast(m_rows), hc_c, hid }, .bfloat16, false, use_offset) else null;
     const h_next_v2 = if (with_write) try allocGuardedMaybeOffset(arena, &.{ @intCast(m_rows), hc_c, hid }, .bfloat16, true, use_offset) else null;
@@ -696,6 +769,8 @@ fn runHcSmallMNormQuant(
         2 => fusion_gen.hc_smallm_norm_quant_write_bf16_metal_math_mode,
         else => fusion_gen.hc_smallm_norm_quant_write_inj_bf16_metal_math_mode,
     };
+    // Unserved plain HC21 variant (mode_idx == 0: no write, no inj) has no own TSV row;
+    // it borrows L280 (`tnx_hc_smallm_norm_quant_inj`) for its math-mode check.
     const tsv_bn = if (mode_idx == 0) v1_names[1] else v1_names[mode_idx];
     const math_mode = try servedMathModeChecked(tsv_bn, v2_mode);
     var v1 = try compileV1(allocator, ctx, v1_names[mode_idx], math_mode, in_names_buf[0..n_in], out_names_buf[0..n_out], v1_hc_src, hdr, ins_buf[0..n_in], outs_buf[0..n_out], &targs);
@@ -764,7 +839,7 @@ fn runHcSmallMDownSplitK(
     fillF32(xs, rnd, 0.01, 0.25);
     fillI8(down_q, rnd);
     fillF32(down_s, rnd, 0.01, 0.25);
-    if (speed == null) injectF32Edges(xs, 0);
+    if (speed == null) injectIsolatedScaleColsF32(xs, k_tot / 256, m_rows);
 
     const dp_v1 = try allocGuardedMaybeOffset(arena, &.{ @intCast(split_k), @intCast(m_rows), n_down }, .float16, false, use_offset);
     const dp_v2 = try allocGuardedMaybeOffset(arena, &.{ @intCast(split_k), @intCast(m_rows), n_down }, .float16, true, use_offset);
@@ -833,8 +908,10 @@ fn runHcSmallMSiluQuantRf(
     fillF16(down_part, rnd, 0.5);
     if (inj_part) |t| fillF32(t, rnd, -1.5, 1.5);
     if (speed == null) {
-        injectF16Edges(down_part, 0);
-        if (inj_part) |t| injectF32Edges(t, 0);
+        // Isolated m=0..4 rows: m=0 all +0.0 across all split_k (exercises HC23 scale floor),
+        // m=1 all -0.0, m=2 +Inf, m=3 -Inf, m=4 qNaN.
+        injectIsolatedSplitKF16Rows(down_part, split_k, m_rows, 256);
+        if (inj_part) |t| injectIsolatedOuterMInnerF32(t, 4, m_rows, 4);
     }
 
     const aq_v1 = try allocGuardedMaybeOffset(arena, &.{ @intCast(m_rows), 256 }, .int8, false, use_offset);
@@ -936,7 +1013,8 @@ fn runHcNormRotDown(
     fillBf16(inj_w, rnd, 0.4);
     if (prev_out) |t| fillBf16(t, rnd, 1.0);
     if (prev_inj) |t| fillBf16(t, rnd, 0.5);
-    if (speed == null) injectBf16Edges(h_in, 0);
+    // Isolated (m, h) rows of length 2048: +0.0, -0.0, +Inf, -Inf (and qNaN for m_rows >= 2).
+    if (speed == null) injectIsolatedBf16Blocks(h_in, 0, 2048, 2048, @as(usize, m_rows) * 4);
 
     const h_next_v1 = if (with_write) try allocGuardedMaybeOffset(arena, &.{ @intCast(m_rows), 4, 2048 }, .bfloat16, false, use_offset) else null;
     const h_next_v2 = if (with_write) try allocGuardedMaybeOffset(arena, &.{ @intCast(m_rows), 4, 2048 }, .bfloat16, true, use_offset) else null;
@@ -1065,8 +1143,9 @@ fn runHcSiluRotUpMix2(
     fillBf16(n4, rnd, 1.5);
     if (inj_part) |t| fillF32(t, rnd, -1.0, 1.0);
     if (speed == null) {
-        injectF32Edges(down_part, 0);
-        if (inj_part) |t| injectF32Edges(t, 0);
+        // Each m row reduces across the 4 HC slices: isolate +0.0, -0.0, +Inf, -Inf, qNaN into m=0..4.
+        injectIsolatedF32Blocks(down_part, 0, 4 * 256, 4 * 256, m_rows);
+        if (inj_part) |t| injectIsolatedF32Blocks(t, 0, 4 * 4, 4 * 4, m_rows);
     }
 
     const mix_v1 = try allocGuardedMaybeOffset(arena, &.{ 1, @intCast(m_rows), 2048 }, .bfloat16, false, use_offset);
@@ -1178,7 +1257,7 @@ fn runHcUpMixPrefillFromHDbRule7(
     fillBf16(h_cur, rnd, 1.5);
     fillBf16(norm_w, rnd, 1.2);
     fillF32(inv_rms, rnd, 0.2, 2.0);
-    if (speed == null) injectBf16Edges(h_cur, 0);
+    if (speed == null) injectIsolatedBf16Blocks(h_cur, 0, 4 * 2048, 4 * 2048, m_rows);
 
     const mix_v1 = try allocGuardedMaybeOffset(arena, &.{ 1, @intCast(m_rows), 2048 }, .bfloat16, false, use_offset);
     const mix_v2 = try allocGuardedMaybeOffset(arena, &.{ 1, @intCast(m_rows), 2048 }, .bfloat16, true, use_offset);
@@ -1279,14 +1358,22 @@ fn runQsaPrefillQkvPrep(
         fillBf16(k_proj, rnd, 1.5);
         fillBf16(v_proj, rnd, 1.5);
         if (speed == null) {
-            injectBf16Edges(q_proj, 0);
-            injectBf16Edges(k_proj, 0);
-            injectBf16Edges(v_proj, 0);
+            // Isolated per-token head-0 slices (+0.0, -0.0, +Inf, -Inf, qNaN across s=0..4)
+            // so RMSNorm/RoPE never sees NaN masking +Inf/-Inf/-0.0.
+            injectIsolatedBf16Blocks(q_proj, 0, q_cols, hd, seq_len);
+            injectIsolatedBf16Blocks(k_proj, 0, kv_cols, hd, seq_len);
+            injectIsolatedBf16Blocks(v_proj, 0, kv_cols, hd, seq_len);
         }
     } else {
         const joined_cols: u32 = q_cols + 2 * kv_cols;
         const joined = try allocInputTensor(arena, &.{ 1, @intCast(seq_len), joined_cols }, .bfloat16, use_offset);
         fillBf16(joined, rnd, 1.5);
+        if (speed == null) {
+            // Isolated per-token head-0 slices in the joined QKV buffer for Q, K, and V.
+            injectIsolatedBf16Blocks(joined, 0, joined_cols, hd, seq_len);
+            injectIsolatedBf16Blocks(joined, q_cols, joined_cols, hd, seq_len);
+            injectIsolatedBf16Blocks(joined, q_cols + kv_cols, joined_cols, hd, seq_len);
+        }
         q_proj = joined;
         q_proj.shape[2] = q_cols;
         q_proj.strides[0] = @as(i64, seq_len) * @as(i64, joined_cols);
@@ -1432,7 +1519,8 @@ fn runQsaSmallSParts(
 
     const q = try allocInputTensor(arena, &.{ 1, hq, @intCast(seq_len), hd }, .bfloat16, use_offset);
     fillBf16(q, rnd, 0.8);
-    if (speed == null) injectBf16Edges(q, 0);
+    // Isolated across independent query heads hq=0..4 at s=0 (+0.0, -0.0, +Inf, -Inf, qNaN).
+    if (speed == null) injectIsolatedBf16Blocks(q, 0, @as(usize, seq_len) * hd, hd, hq);
 
     var k: qs.Tensor = undefined;
     var v: qs.Tensor = undefined;
@@ -1600,7 +1688,8 @@ fn runQsaTreeDecodeParts(
 
     const q = try allocInputTensor(arena, &.{ 1, hq, @intCast(seq_len), hd }, .bfloat16, use_offset);
     fillBf16(q, rnd, 0.8);
-    if (speed == null) injectBf16Edges(q, 0);
+    // Isolated across independent query heads hq=0..4 at s=0 (+0.0, -0.0, +Inf, -Inf, qNaN).
+    if (speed == null) injectIsolatedBf16Blocks(q, 0, @as(usize, seq_len) * hd, hd, hq);
 
     var hk_t: qs.Tensor = undefined;
     var hv_t: qs.Tensor = undefined;
@@ -1628,7 +1717,8 @@ fn runQsaTreeDecodeParts(
             }
         },
         .strided_offset => {
-            const h_cap: u32 = p0 + 64;
+            // For long-context L275 (p0 >= 16384), exercise the served 32768-token KV cache head stride.
+            const h_cap: u32 = if (p0 >= 16384) 32768 else p0 + 64;
             const hk_full = try allocInputTensor(arena, &.{ 1, hk, @intCast(h_cap), hd }, .bfloat16, true);
             const hv_full = try allocInputTensor(arena, &.{ 1, hk, @intCast(h_cap), hd }, .bfloat16, true);
             fillBf16(hk_full, rnd, 0.8);
@@ -1661,8 +1751,9 @@ fn runQsaTreeDecodeParts(
             const bsl = bl_full.hostSlice(i32).?;
             @memset(bsl, std.math.maxInt(i32));
             for (0..seq_len) |qi| {
+                const live_cnt = @min(n_hist_blks, if (kb > 8) kb - 8 else kb);
                 for (0..kb) |bi| {
-                    bsl[qi * kb_cap + bi] = if (bi < n_hist_blks) @intCast(bi) else std.math.maxInt(i32);
+                    bsl[qi * kb_cap + bi] = if (bi < live_cnt) @intCast((bi * 11 + qi * 5) % n_hist_blks) else std.math.maxInt(i32);
                 }
             }
             blocks = bl_full;
@@ -1928,15 +2019,48 @@ fn runQsaDenseCausalNaxI8Paired(
     fillI8(k_q, rnd);
     fillF32(k_s, rnd, 0.01, 0.15);
     fillI8(v_q, rnd);
-    if (speed == null) injectF32Edges(q_s, 0);
+    if (speed == null) {
+        // 1. Isolated q_s edges across independent heads hq=0..4 (all map to hk=0, whose k_s stays finite):
+        injectIsolatedF32Blocks(q_s, 0, q_len, 1, hq);
+        // 2. All-zero int8 query row on hq=5, qi=0 (zero-dot-product path):
+        @memset(q_q.hostSlice(i8).?[5 * q_len * hd ..][0..hd], 0);
+        // 3. k_s edges on independent KV head hk=1 at staggered causal positions (no NaN masks earlier qi):
+        //    when offset==0: qi=0 sees +0.0 only, qi=1 adds -Inf, qi=2 adds +Inf, qi=3 adds qNaN;
+        //    also place -0.0 at k_pos=4 for qi>=4.
+        if (k_len >= 5) {
+            const ks_u32 = k_s.hostSlice(u32).?;
+            ks_u32[k_len + 0] = F32_POS_ZERO;
+            ks_u32[k_len + 1] = F32_NEG_INF;
+            ks_u32[k_len + 2] = F32_POS_INF;
+            ks_u32[k_len + 3] = F32_QNAN;
+            ks_u32[k_len + 4] = F32_NEG_ZERO;
+        }
+    }
 
     var vm: qs.Tensor = undefined;
     if (!strided_vm_offset) {
         vm = try arena.allocTensor(&.{ 1, hk, hd }, .float32);
         fillF32(vm, rnd, 0.01, 0.25);
+        if (speed == null) {
+            // 4. Isolated per-channel vm edges on hk=0 (each column d is independent, zero cross-col masking):
+            const vm_u32 = vm.hostSlice(u32).?;
+            vm_u32[0] = F32_POS_ZERO;
+            vm_u32[1] = F32_NEG_ZERO;
+            vm_u32[2] = F32_POS_INF;
+            vm_u32[3] = F32_NEG_INF;
+            vm_u32[4] = F32_QNAN;
+        }
     } else {
         const vm_full = try allocInputTensor(arena, &.{ 1, hk, 544 }, .float32, true);
         fillF32(vm_full, rnd, 0.01, 0.25);
+        if (speed == null) {
+            const vm_u32 = vm_full.hostSlice(u32).?;
+            vm_u32[0] = F32_POS_ZERO;
+            vm_u32[2] = F32_NEG_ZERO;
+            vm_u32[4] = F32_POS_INF;
+            vm_u32[6] = F32_NEG_INF;
+            vm_u32[8] = F32_QNAN;
+        }
         vm = vm_full;
         vm.shape[2] = hd;
         vm.strides[1] = 544;
@@ -2021,8 +2145,9 @@ fn runMoeAddSharedGate(
     fillBf16(shared, rnd, 2.0);
     fillBf16(gate, rnd, 3.0);
     if (speed == null) {
-        injectF32Edges(routed, 0);
-        injectBf16Edges(shared, 8);
+        injectIsolatedF32Blocks(routed, 0, k_dim, 1, m_rows);
+        injectIsolatedBf16Blocks(shared, 8, k_dim, 1, m_rows);
+        injectIsolatedBf16Blocks(gate, 0, 1, 1, m_rows);
     }
 
     const out_v1 = try allocGuardedMaybeOffset(arena, &.{ @intCast(m_rows), k_dim }, .bfloat16, false, use_offset);
@@ -2089,7 +2214,7 @@ fn runMoeGatherX(
     const rmap = try allocInputTensor(arena, &.{@intCast(total_pairs)}, .uint32, use_offset);
     fillI8(xq, rnd);
     fillF32(xs, rnd, 0.01, 0.25);
-    if (speed == null) injectF32Edges(xs, 0);
+    if (speed == null) injectIsolatedScaleColsF32(xs, kg, m_rows);
     for (rmap.hostSlice(u32).?) |*r| r.* = rnd.uintLessThan(u32, m_rows);
 
     const xqs_v1 = try allocGuardedMaybeOffset(arena, &.{ @intCast(total_pairs), k_dim }, .int8, false, use_offset);
@@ -2156,9 +2281,18 @@ fn runMoeSwigluQuant(
     const inter: u32 = 512;
     const y1 = try allocInputTensor(arena, &.{ @intCast(total_rows), 2 * inter }, .bfloat16, use_offset);
     fillBf16(y1, rnd, 2.5);
-    // Zero last row to exercise FLOOR_S = 1e-20f; inject non-finite/signed-zero edges in row 0.
+    // Zero last row to exercise FLOOR_S = 1e-20f; isolate -0.0, +Inf, -Inf, qNaN, and max-finite
+    // overflow into separate rows 0..4 so NaN never masks the other edge classes.
     @memset(y1.hostSlice(u16).?[(total_rows - 1) * 2 * inter ..][0 .. 2 * inter], 0);
-    if (speed == null) injectBf16Edges(y1, 0);
+    if (speed == null) {
+        const y1_u16 = y1.hostSlice(u16).?;
+        const rstride = 2 * inter;
+        if (total_rows >= 2) @memset(y1_u16[0..rstride], BF16_NEG_ZERO);
+        if (total_rows >= 3) y1_u16[1 * rstride] = BF16_POS_INF;
+        if (total_rows >= 4) y1_u16[2 * rstride] = BF16_NEG_INF;
+        if (total_rows >= 5) y1_u16[3 * rstride] = BF16_QNAN;
+        if (total_rows >= 6) @memset(y1_u16[4 * rstride ..][0..rstride], BF16_MAX_FINITE);
+    }
 
     const aq_v1 = try allocGuardedMaybeOffset(arena, &.{ @intCast(total_rows), inter }, .int8, false, use_offset);
     const aq_v2 = try allocGuardedMaybeOffset(arena, &.{ @intCast(total_rows), inter }, .int8, true, use_offset);
@@ -2248,7 +2382,18 @@ fn runMoeCoopStage1PreB256(
     fillI8(w_gu, rnd);
     fillF32(xs, rnd, 0.01, 0.2);
     fillF32(ws_gu, rnd, 0.01, 0.2);
-    if (speed == null) injectF32Edges(xs, 0);
+    if (speed == null) {
+        // Isolated pair rows p=0..5:
+        //   p=0: all-zero xq + all-zero xs (exercises MoE20 scale floor on an all-zero block),
+        //   p=1: all -0.0 xs, p=2: +Inf xs, p=3: -Inf xs, p=4: qNaN xs,
+        //   p=5: huge finite xs=1e25f (exercises MoE20 SwiGLU overflow-to-NaN path).
+        @memset(xq.hostSlice(i8).?[0..k_dim], 0);
+        injectIsolatedScaleColsF32(xs, 8, total_pairs);
+        if (total_pairs >= 6) {
+            const xs_f32 = xs.hostSlice(f32).?;
+            for (0..8) |g| xs_f32[g * total_pairs + 5] = 1e25;
+        }
+    }
     @memset(tiles.hostSlice(u32).?, 0);
     const tsl = tiles.hostSlice(u32).?;
     for (0..n_tiles) |ti| {
@@ -2360,7 +2505,7 @@ fn runHint4lRegdirectS1(
     fillU64(w_m, rnd);
     fillF32(xs, rnd, 0.01, 0.15);
     fillF32(ws, rnd, 0.01, 0.15);
-    if (speed == null) injectF32Edges(xs, 0);
+    if (speed == null) injectIsolatedScaleColsF32(xs, 8, m_rows);
     @memset(tiles.hostSlice(u32).?, 0);
     const tsl = tiles.hostSlice(u32).?;
     for (0..n_tiles) |ti| {
@@ -2468,7 +2613,7 @@ fn runHint4lRegdirectS2(
     fillU64(w_dn_m, rnd);
     fillF32(act_s, rnd, 0.01, 0.15);
     fillF32(ws_dn, rnd, 0.01, 0.15);
-    if (speed == null) injectF32Edges(act_s, 0);
+    if (speed == null) injectIsolatedScaleColsF32(act_s, 2, total_pairs);
     @memset(tiles.hostSlice(u32).?, 0);
     const tsl = tiles.hostSlice(u32).?;
     for (0..n_tiles) |ti| {
@@ -2629,8 +2774,9 @@ test "gpu-pkg-d-parity: QSA 6 legacy plugin rows 0-ULP vs verbatim v1 qsa.metal"
     try runQsaSmallSParts(allocator, &ctx, &arena, rnd, 11, 192, 64, .strided_offset, null);
     try runQsaSmallSParts(allocator, &ctx, &arena, rnd, 5, 128, 32, .non_vec16, null);
 
-    // L275: exact TSV long-context qL=1 p0=17700 kb=512 NS=65 + qL=1 p0=2048 + tree nb_blk_limit=8 + linear + strided/non-vec16
-    try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 1, 17700, 512, 65, true, 0, .contig, null);
+    // L275: exact TSV long-context qL=1 p0=17700 kb=512 NS=65 with served 32K KV cache stride (.strided_offset)
+    //       + qL=1 p0=2048 (.contig) + tree nb_blk_limit=8 + linear + strided/non-vec16
+    try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 1, 17700, 512, 65, true, 0, .strided_offset, null);
     try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 1, 2048, 512, 65, true, 0, .contig, null);
     try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 5, 256, 64, 65, true, 8, .strided_offset, null);
     try runQsaTreeDecodeParts(allocator, &ctx, &arena, rnd, 5, 256, 64, 65, true, 0, .non_vec16, null);
@@ -2793,7 +2939,7 @@ test "gpu-pkg-d-parity: compiled GPU mutants across HC, QSA, and MoE" {
             "hc_smallm_norm_quant",
             fusion_gen.hc_smallm_norm_quant_bf16_metal_fn,
             fusion_gen.hc_smallm_norm_quant_bf16_metal_msl,
-            fusion_gen.hc_smallm_norm_quant_bf16_metal_math_mode,
+            try servedMathModeChecked("tnx_hc_smallm_norm_quant_inj", fusion_gen.hc_smallm_norm_quant_bf16_metal_math_mode),
             &outputs,
             &cases,
             .{ .h_in = h_in, .norm_w = norm_w, .inv_rms = inv_mut.view, .xq = xq_mut.view, .xs = xs_mut.view, .m_rows = m_rows },
@@ -2930,7 +3076,7 @@ test "gpu-pkg-d-parity: compiled GPU mutants across HC, QSA, and MoE" {
             "qsa_attn_prefill_qkv_prep_bf16",
             fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_fn,
             fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_msl,
-            fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_math_mode,
+            try servedMathModeChecked("tnx_attn_prefill_qkv_prep", fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_math_mode),
             &outputs,
             &cases,
             .{ .q_proj = q_proj, .k_proj = k_proj, .v_proj = v_proj, .qw = qw, .kw = kw, .oq = oq_mut.view, .ok = ok_mut.view, .ov = ov_mut.view, .seq_len = seq_len },
@@ -3011,7 +3157,7 @@ test "gpu-pkg-d-parity: compiled GPU mutants across HC, QSA, and MoE" {
             "moe_add_shared_gate",
             fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_fn,
             fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_msl,
-            fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_math_mode,
+            try servedMathModeChecked("hint8_moe_add_shared_gate", fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_math_mode),
             &outputs,
             &cases,
             .{ .routed = routed, .shared = shared, .gate = gate, .out = out_mut.view, .m_rows = m_rows },
@@ -3031,7 +3177,7 @@ test "gpu-pkg-d-parity: compiled GPU mutants across HC, QSA, and MoE" {
             const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
                 .fn_name_z = fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_fn,
                 .msl_source = fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_msl,
-                .math_mode = fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_math_mode,
+                .math_mode = try servedMathModeChecked("hint8_moe_add_shared_gate", fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_math_mode),
             });
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -3124,7 +3270,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.hc_smallm_norm_quant_bf16_metal_fn,
             .msl_source = fusion_gen.hc_smallm_norm_quant_bf16_metal_msl,
-            .math_mode = fusion_gen.hc_smallm_norm_quant_bf16_metal_math_mode,
+            .math_mode = try servedMathModeChecked("tnx_hc_smallm_norm_quant_inj", fusion_gen.hc_smallm_norm_quant_bf16_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .h_in = h_in, .norm_w = norm_w, .inv = inv_m.view, .xq = xq_m.view, .xs = xs_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(xq_ref, xq_m, "c01.swap")) > 0);
@@ -3135,7 +3281,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c01_drop_last_row",
             fusion_gen.hc_smallm_norm_quant_bf16_metal_fn,
             fusion_gen.hc_smallm_norm_quant_bf16_metal_msl,
-            fusion_gen.hc_smallm_norm_quant_bf16_metal_math_mode,
+            try servedMathModeChecked("tnx_hc_smallm_norm_quant_inj", fusion_gen.hc_smallm_norm_quant_bf16_metal_math_mode),
             "if (s_idx >= HC || m_idx >= m_rows) return;",
             "if (s_idx >= HC || m_idx + 1 >= m_rows) return;",
             xq_ref,
@@ -3152,7 +3298,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c01_drop_last_cols",
             fusion_gen.hc_smallm_norm_quant_bf16_metal_fn,
             fusion_gen.hc_smallm_norm_quant_bf16_metal_msl,
-            fusion_gen.hc_smallm_norm_quant_bf16_metal_math_mode,
+            try servedMathModeChecked("tnx_hc_smallm_norm_quant_inj", fusion_gen.hc_smallm_norm_quant_bf16_metal_math_mode),
             "Store::storeXq(b, stream_off + k_loc, uint2(as_type<uint>(q0), as_type<uint>(q1)));",
             "if (k_loc + 8u < size_t(HIDDEN)) Store::storeXq(b, stream_off + k_loc, uint2(as_type<uint>(q0), as_type<uint>(q1)));",
             xq_ref,
@@ -3222,7 +3368,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_fn,
             .msl_source = fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_msl,
-            .math_mode = fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_math_mode,
+            .math_mode = try servedMathModeChecked("tnx_hc_smallm_down_splitk_f16", fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .xq = xq, .xs = xs, .dq = down_q, .ds = down_s, .dp = dp_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(dp_ref, dp_m, "c02.swap")) > 0);
@@ -3233,7 +3379,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c02_drop_last_row",
             fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_fn,
             fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_msl,
-            fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_math_mode,
+            try servedMathModeChecked("tnx_hc_smallm_down_splitk_f16", fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_math_mode),
             "if (m_live <= 0 || n0 >= N_DOWN || sk_idx >= split_k) return;",
             "if (m_live <= 0 || m0 + BM >= m_rows || n0 >= N_DOWN || sk_idx >= split_k) return;",
             dp_ref,
@@ -3302,7 +3448,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_fn,
             .msl_source = fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_msl,
-            .math_mode = fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_math_mode,
+            .math_mode = try servedMathModeChecked("tnx_hc_smallm_silu_quant_rf_inj_f16", fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .dp = dp, .ip = ip, .aq = aq_m.view, .as = as_m.view, .inj = inj_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(aq_ref, aq_m, "c03.swap")) > 0);
@@ -3313,7 +3459,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c03_drop_last_row",
             fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_fn,
             fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_msl,
-            fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_math_mode,
+            try servedMathModeChecked("tnx_hc_smallm_silu_quant_rf_inj_f16", fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_math_mode),
             "if (m_idx >= m_rows) return;",
             "if (m_idx + 1 >= m_rows) return;",
             aq_ref,
@@ -3400,7 +3546,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.hc_norm_rot_down_bm1_bf16_metal_fn,
             .msl_source = fusion_gen.hc_norm_rot_down_bm1_bf16_metal_msl,
-            .math_mode = fusion_gen.hc_norm_rot_down_bm1_bf16_metal_math_mode,
+            .math_mode = try servedMathModeChecked("tnx_hc_norm_rot_down", fusion_gen.hc_norm_rot_down_bm1_bf16_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .h_in = h_in, .nw = norm_w, .dq = dq, .ds = ds, .iw = iw, .n4 = n4_m.view, .dp = dp_m.view, .ip = ip_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(n4_ref, n4_m, "c04.swap")) > 0);
@@ -3411,7 +3557,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c04_drop_last_row",
             fusion_gen.hc_norm_rot_down_bm1_bf16_metal_fn,
             fusion_gen.hc_norm_rot_down_bm1_bf16_metal_msl,
-            fusion_gen.hc_norm_rot_down_bm1_bf16_metal_math_mode,
+            try servedMathModeChecked("tnx_hc_norm_rot_down", fusion_gen.hc_norm_rot_down_bm1_bf16_metal_math_mode),
             "if (tg_x >= HC * (N_RG + 1) || m_base >= int(p.qs__op_m_rows)) return;",
             "if (tg_x >= HC * (N_RG + 1) || m_base + BM >= int(p.qs__op_m_rows)) return;",
             n4_ref,
@@ -3482,7 +3628,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.hc_silu_rot_up_mix2_bm1_bf16_metal_fn,
             .msl_source = fusion_gen.hc_silu_rot_up_mix2_bm1_bf16_metal_msl,
-            .math_mode = fusion_gen.hc_silu_rot_up_mix2_bm1_bf16_metal_math_mode,
+            .math_mode = try servedMathModeChecked("tnx_hc_silu_rot_up_mix2", fusion_gen.hc_silu_rot_up_mix2_bm1_bf16_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .dp = dp, .uq = uq, .us = us, .n4 = n4, .mixed = mix_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(mix_ref, mix_m, "c05.swap")) > 0);
@@ -3493,7 +3639,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c05_drop_last_row",
             fusion_gen.hc_silu_rot_up_mix2_bm1_bf16_metal_fn,
             fusion_gen.hc_silu_rot_up_mix2_bm1_bf16_metal_msl,
-            fusion_gen.hc_silu_rot_up_mix2_bm1_bf16_metal_math_mode,
+            try servedMathModeChecked("tnx_hc_silu_rot_up_mix2", fusion_gen.hc_silu_rot_up_mix2_bm1_bf16_metal_math_mode),
             "if (m_base >= int(params.qs__op_m_rows)) return;",
             "if (m_base + BM >= int(params.qs__op_m_rows)) return;",
             mix_ref,
@@ -3577,7 +3723,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_fn,
             .msl_source = fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_msl,
-            .math_mode = fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_math_mode,
+            .math_mode = try servedMathModeChecked("tnx_hc_up_mix_prefill_from_h_db", fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .aq = act_q, .as = act_s, .uq = up_q, .us = up_s, .hc = h_cur, .nw = norm_w, .ir = inv_rms, .mx = mix_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(mix_ref, mix_m, "c06.swap")) > 0);
@@ -3588,7 +3734,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c06_drop_last_row",
             fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_fn,
             fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_msl,
-            fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_math_mode,
+            try servedMathModeChecked("tnx_hc_up_mix_prefill_from_h_db", fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_math_mode),
             "if (m0 >= M || d0 >= HIDDEN) return;",
             "if (m0 + BM >= M || d0 >= HIDDEN) return;",
             mix_ref,
@@ -3604,7 +3750,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c06_drop_last_cols",
             fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_fn,
             fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_msl,
-            fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_math_mode,
+            try servedMathModeChecked("tnx_hc_up_mix_prefill_from_h_db", fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_math_mode),
             "if (m0 >= M || d0 >= HIDDEN) return;",
             "if (m0 >= M || d0 + BN >= HIDDEN) return;",
             mix_ref,
@@ -3707,7 +3853,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_fn,
             .msl_source = fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_msl,
-            .math_mode = fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_math_mode,
+            .math_mode = try servedMathModeChecked("tnx_attn_prefill_qkv_prep", fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .qp = qp, .kp = kp, .vp = vp, .qw = qw, .kw = kw, .oq = oq_m.view, .ok = ok_m.view, .ov = ov_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(ov_ref, ov_m, "c07.swap")) > 0);
@@ -3718,7 +3864,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c07_drop_last_row",
             fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_fn,
             fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_msl,
-            fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_math_mode,
+            try servedMathModeChecked("tnx_attn_prefill_qkv_prep", fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_math_mode),
             "if (row >= q_rows + k_rows + v_rows) return;",
             "if (row + 1u >= q_rows + k_rows + v_rows) return;",
             ov_ref,
@@ -3734,7 +3880,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c07_drop_last_cols",
             fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_fn,
             fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_msl,
-            fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_math_mode,
+            try servedMathModeChecked("tnx_attn_prefill_qkv_prep", fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_math_mode),
             "StoreT::store_o_vec8(b, is_q, local_row, base, out_v0, out_v1);",
             "if (base + 8u < HD) StoreT::store_o_vec8(b, is_q, local_row, base, out_v0, out_v1);",
             oq_ref,
@@ -3832,7 +3978,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.qsa_small_s_parts_bf16_nsg1_bk16_ns16_metal_fn,
             .msl_source = fusion_gen.qsa_small_s_parts_bf16_nsg1_bk16_ns16_metal_msl,
-            .math_mode = fusion_gen.qsa_small_s_parts_bf16_nsg1_bk16_ns16_metal_math_mode,
+            .math_mode = try servedMathModeChecked("tnx_qsa_small_s_parts", fusion_gen.qsa_small_s_parts_bf16_nsg1_bk16_ns16_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .q = q, .k = k, .v = v, .bl = blocks, .pa = pa_m.view, .pm = pm_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(pa_ref, pa_m, "c08.swap")) > 0);
@@ -3843,7 +3989,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c08_drop_last_row",
             fusion_gen.qsa_small_s_parts_bf16_nsg1_bk16_ns16_metal_fn,
             fusion_gen.qsa_small_s_parts_bf16_nsg1_bk16_ns16_metal_msl,
-            fusion_gen.qsa_small_s_parts_bf16_nsg1_bk16_ns16_metal_math_mode,
+            try servedMathModeChecked("tnx_qsa_small_s_parts", fusion_gen.qsa_small_s_parts_bf16_nsg1_bk16_ns16_metal_math_mode),
             "if (s >= qL || hk >= Hk || jsp >= NSPLIT) return;",
             "if (s + 1 >= qL || hk >= Hk || jsp >= NSPLIT) return;",
             pa_ref,
@@ -3967,7 +4113,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.qsa_tree_decode_parts_tree_bf16_metal_fn,
             .msl_source = fusion_gen.qsa_tree_decode_parts_tree_bf16_metal_msl,
-            .math_mode = fusion_gen.qsa_tree_decode_parts_tree_bf16_metal_math_mode,
+            .math_mode = try servedMathModeChecked("tnx_qsa_tree_decode_parts", fusion_gen.qsa_tree_decode_parts_tree_bf16_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .q = q, .hk = hk_t, .hv = hv_t, .nk = nk_t, .nv = nv_t, .bl = blocks, .am = anc_mask, .pa = pa_m.view, .pm = pm_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(pa_ref, pa_m, "c09.swap")) > 0);
@@ -3978,7 +4124,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c09_drop_last_row",
             fusion_gen.qsa_tree_decode_parts_tree_bf16_metal_fn,
             fusion_gen.qsa_tree_decode_parts_tree_bf16_metal_msl,
-            fusion_gen.qsa_tree_decode_parts_tree_bf16_metal_math_mode,
+            try servedMathModeChecked("tnx_qsa_tree_decode_parts", fusion_gen.qsa_tree_decode_parts_tree_bf16_metal_math_mode),
             "if (split >= NS || s >= qL || int(p.qs__op_ch) != CH) return;",
             "if (split >= NS || s + 1 >= qL || int(p.qs__op_ch) != CH) return;",
             pa_ref,
@@ -4046,7 +4192,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso10 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_fn,
             .msl_source = fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_msl,
-            .math_mode = fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_math_mode,
+            .math_mode = try servedMathModeChecked("tnx_qsa_select_split_local", fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_math_mode),
         });
         try disp10(&ctx, pso10, .{ .sc = scores, .alt = alt_scores, .ids = loc_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(loc_ref, loc_m, "c10.swap")) > 0);
@@ -4057,7 +4203,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c10_drop_last_row",
             fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_fn,
             fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_msl,
-            fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_math_mode,
+            try servedMathModeChecked("tnx_qsa_select_split_local", fusion_gen.qsa_select_split_local_f32_g16_t512_k512_d8_metal_math_mode),
             "if (g >= G || row >= p.qs__op_seq_len) return;",
             "if (g >= G || row + 1u >= p.qs__op_seq_len) return;",
             loc_ref,
@@ -4096,7 +4242,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso11 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_fn,
             .msl_source = fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_msl,
-            .math_mode = fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_math_mode,
+            .math_mode = try servedMathModeChecked("tnx_qsa_select_split_merge", fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_math_mode),
         });
         try disp11(&ctx, pso11, .{ .sc = scores, .loc = loc_ref.view, .ids_as_loc = ids_as_loc, .ids = mrg_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(mrg_ref, mrg_m, "c11.swap")) > 0);
@@ -4107,7 +4253,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c11_drop_last_row",
             fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_fn,
             fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_msl,
-            fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_math_mode,
+            try servedMathModeChecked("tnx_qsa_select_split_merge", fusion_gen.qsa_select_split_merge_f32_g16_t1024_k512_d8_metal_math_mode),
             "if (row >= p.qs__op_seq_len) return;",
             "if (row + 1u >= p.qs__op_seq_len) return;",
             mrg_ref,
@@ -4188,7 +4334,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.qsa_dense_causal_nax_i8_paired_m0_bf16_metal_fn,
             .msl_source = fusion_gen.qsa_dense_causal_nax_i8_paired_m0_bf16_metal_msl,
-            .math_mode = fusion_gen.qsa_dense_causal_nax_i8_paired_m0_bf16_metal_math_mode,
+            .math_mode = try servedMathModeChecked("tnx_qsa_dense_causal_nax_i8_paired", fusion_gen.qsa_dense_causal_nax_i8_paired_m0_bf16_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .qq = qq, .qs_t = qs_t, .kq = kq, .ks = ks, .vq = vq, .vm = vm, .out = out_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(out_ref, out_m, "c12.swap")) > 0);
@@ -4199,7 +4345,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c12_drop_last_row",
             fusion_gen.qsa_dense_causal_nax_i8_paired_m0_bf16_metal_fn,
             fusion_gen.qsa_dense_causal_nax_i8_paired_m0_bf16_metal_msl,
-            fusion_gen.qsa_dense_causal_nax_i8_paired_m0_bf16_metal_math_mode,
+            try servedMathModeChecked("tnx_qsa_dense_causal_nax_i8_paired", fusion_gen.qsa_dense_causal_nax_i8_paired_m0_bf16_metal_math_mode),
             "if (tq_raw >= n_tq) return;",
             "if (tq_raw + 1 >= n_tq) return;",
             out_ref,
@@ -4257,7 +4403,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_fn,
             .msl_source = fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_math_mode,
+            .math_mode = try servedMathModeChecked("hint8_moe_add_shared_gate", fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .r = routed, .s = shared, .g = gate, .o = out_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(out_ref, out_m, "c13.swap")) > 0);
@@ -4268,7 +4414,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c13_drop_last_row",
             fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_fn,
             fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_msl,
-            fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_math_mode,
+            try servedMathModeChecked("hint8_moe_add_shared_gate", fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_math_mode),
             "if (row >= p.qs__op_m_rows) return;",
             "if (row + 1u >= p.qs__op_m_rows) return;",
             out_ref,
@@ -4284,7 +4430,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c13_drop_last_cols",
             fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_fn,
             fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_msl,
-            fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_math_mode,
+            try servedMathModeChecked("hint8_moe_add_shared_gate", fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_math_mode),
             "if (c_idx * 8u >= p.qs__op_k_dim) return;",
             "if ((c_idx + 1u) * 8u >= p.qs__op_k_dim) return;",
             out_ref,
@@ -4347,7 +4493,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.nax_int8_moe_gather_x_i8_metal_fn,
             .msl_source = fusion_gen.nax_int8_moe_gather_x_i8_metal_msl,
-            .math_mode = fusion_gen.nax_int8_moe_gather_x_i8_metal_math_mode,
+            .math_mode = try servedMathModeChecked("hint8_moe_gather_x", fusion_gen.nax_int8_moe_gather_x_i8_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .xq = xq, .xs = xs, .rmap = rmap, .xqs = xqs_m.view, .xss = xss_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(xqs_ref, xqs_m, "c14.swap")) > 0);
@@ -4358,7 +4504,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c14_drop_last_row",
             fusion_gen.nax_int8_moe_gather_x_i8_metal_fn,
             fusion_gen.nax_int8_moe_gather_x_i8_metal_msl,
-            fusion_gen.nax_int8_moe_gather_x_i8_metal_math_mode,
+            try servedMathModeChecked("hint8_moe_gather_x", fusion_gen.nax_int8_moe_gather_x_i8_metal_math_mode),
             "if (row < total_pairs) {",
             "if (row + 1u < total_pairs) {",
             xqs_ref,
@@ -4413,7 +4559,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.nax_int8_moe_swiglu_quant_bf16_metal_fn,
             .msl_source = fusion_gen.nax_int8_moe_swiglu_quant_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_int8_moe_swiglu_quant_bf16_metal_math_mode,
+            .math_mode = try servedMathModeChecked("hint8_moe_swiglu_quant", fusion_gen.nax_int8_moe_swiglu_quant_bf16_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .y1 = y1, .aq = aq_m.view, .as = as_m.view, .as_big = as_big, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(aq_ref, aq_m, "c15.swap")) > 0);
@@ -4424,7 +4570,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c15_drop_last_row",
             fusion_gen.nax_int8_moe_swiglu_quant_bf16_metal_fn,
             fusion_gen.nax_int8_moe_swiglu_quant_bf16_metal_msl,
-            fusion_gen.nax_int8_moe_swiglu_quant_bf16_metal_math_mode,
+            try servedMathModeChecked("hint8_moe_swiglu_quant", fusion_gen.nax_int8_moe_swiglu_quant_bf16_metal_math_mode),
             "if (m >= total_rows) return;",
             "if (m + 1u >= total_rows) return;",
             aq_ref,
@@ -4516,7 +4662,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.nax_int8_moe_coop_stage1_pre_b256_metal_fn,
             .msl_source = fusion_gen.nax_int8_moe_coop_stage1_pre_b256_metal_msl,
-            .math_mode = fusion_gen.nax_int8_moe_coop_stage1_pre_b256_metal_math_mode,
+            .math_mode = try servedMathModeChecked("hint8_moe_coop_stage1_pre_b256", fusion_gen.nax_int8_moe_coop_stage1_pre_b256_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .xq = xq, .wg = w_gu, .xs = xs, .ws = ws_gu, .tl = tiles, .tc = tcount, .aq = aq_m.view, .as = as_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(aq_ref, aq_m, "c16.swap")) > 0);
@@ -4527,7 +4673,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c16_drop_last_row",
             fusion_gen.nax_int8_moe_coop_stage1_pre_b256_metal_fn,
             fusion_gen.nax_int8_moe_coop_stage1_pre_b256_metal_msl,
-            fusion_gen.nax_int8_moe_coop_stage1_pre_b256_metal_math_mode,
+            try servedMathModeChecked("hint8_moe_coop_stage1_pre_b256", fusion_gen.nax_int8_moe_coop_stage1_pre_b256_metal_math_mode),
             "if (tile >= tc) return;",
             "if (tile + 1u >= tc) return;",
             aq_ref,
@@ -4628,7 +4774,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16_metal_fn,
             .msl_source = fusion_gen.nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16_metal_math_mode,
+            .math_mode = try servedMathModeChecked("hint4l_moe_regdirect_s1_swiglu", fusion_gen.nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .xq = xq, .wq = wq, .wm = wm, .xs = xs, .ws = ws, .tl = tiles, .tm = tmeta, .rm = rmap, .out = out_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(out_ref, out_m, "c17.swap")) > 0);
@@ -4639,7 +4785,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c17_drop_last_row",
             fusion_gen.nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16_metal_fn,
             fusion_gen.nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16_metal_msl,
-            fusion_gen.nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16_metal_math_mode,
+            try servedMathModeChecked("hint4l_moe_regdirect_s1_swiglu", fusion_gen.nax_int8_hint4l_moe_regdirect_s1_swiglu_bf16_metal_math_mode),
             "if (n_blk >= uint(INTER / INTER_TG) || tile_idx >= tile_cnt) return;",
             "if (n_blk >= uint(INTER / INTER_TG) || tile_idx + 1u >= tile_cnt) return;",
             out_ref,
@@ -4744,7 +4890,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.nax_int8_hint4l_moe_regdirect_s2_sorted_bf16_metal_fn,
             .msl_source = fusion_gen.nax_int8_hint4l_moe_regdirect_s2_sorted_bf16_metal_msl,
-            .math_mode = fusion_gen.nax_int8_hint4l_moe_regdirect_s2_sorted_bf16_metal_math_mode,
+            .math_mode = try servedMathModeChecked("hint4l_moe_regdirect_s2_sorted", fusion_gen.nax_int8_hint4l_moe_regdirect_s2_sorted_bf16_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .aq = aq, .wq = wq, .wm = wm, .as = as, .ws = ws, .tl = tiles, .tm = tmeta, .sp = sp, .sc = sc, .out = out_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(out_ref, out_m, "c18.swap")) > 0);
@@ -4755,7 +4901,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             "c18_drop_last_row",
             fusion_gen.nax_int8_hint4l_moe_regdirect_s2_sorted_bf16_metal_fn,
             fusion_gen.nax_int8_hint4l_moe_regdirect_s2_sorted_bf16_metal_msl,
-            fusion_gen.nax_int8_hint4l_moe_regdirect_s2_sorted_bf16_metal_math_mode,
+            try servedMathModeChecked("hint4l_moe_regdirect_s2_sorted", fusion_gen.nax_int8_hint4l_moe_regdirect_s2_sorted_bf16_metal_math_mode),
             "if (n_blk >= uint(N_OUT / BN_TG) || tile_idx >= tile_cnt) return;",
             "if (n_blk >= uint(N_OUT / BN_TG) || tile_idx + 1u >= tile_cnt) return;",
             out_ref,
