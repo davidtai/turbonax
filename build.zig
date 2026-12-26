@@ -1480,9 +1480,9 @@ pub fn build(b: *std.Build) void {
         .filters = &.{"gpu-nax-bf16-dq-fused-abba:"},
     });
     const gpu_nax_bf16_affine_compile_step = b.step("gpu-nax-bf16-affine-compile", "Compile parameterized MLX affine BF16 GPU parity and A/B/B/A gate");
-    gpu_nax_bf16_affine_compile_step.dependOn(&nax_bf16_affine_parity_test.step);
+    gpu_nax_bf16_affine_compile_step.dependOn(&b.addInstallArtifact(nax_bf16_affine_parity_test, .{}).step);
     gpu_nax_bf16_affine_compile_step.dependOn(&nax_bf16_affine_abba_test.step);
-    gpu_nax_bf16_affine_compile_step.dependOn(&nax_bf16_dq_fused_abba_test.step);
+    gpu_nax_bf16_affine_compile_step.dependOn(&b.addInstallArtifact(nax_bf16_dq_fused_abba_test, .{}).step);
 
     const gpu_nax_bf16_affine_parity_step = b.step("gpu-nax-bf16-affine-parity", "Run parameterized MLX affine BF16 GPU 0-ULP parity + f64 oracle + rt_jit==0 + 5 GPU mutants");
     const run_nax_bf16_affine_parity = b.addRunArtifact(nax_bf16_affine_parity_test);
@@ -1494,7 +1494,7 @@ pub fn build(b: *std.Build) void {
     run_nax_bf16_affine_gpu.has_side_effects = true;
     gpu_nax_bf16_affine_gate_step.dependOn(&run_nax_bf16_affine_gpu.step);
 
-    const gpu_nax_bf16_dq_fused_gate_step = b.step("gpu-nax-bf16-dq-fused-gate", "Run generalized prefillDqGemm (.qmm_dq_fused) M=1K..16K A/B speed gate vs stock affine_qmm");
+    const gpu_nax_bf16_dq_fused_gate_step = b.step("gpu-nax-bf16-dq-fused-gate", "Run generalized prefillDqGemm (.qmm_dq_fused) M=2K..16K A/B speed gate vs stock affine_qmm");
     const run_nax_bf16_dq_fused_gpu = b.addRunArtifact(nax_bf16_dq_fused_abba_test);
     run_nax_bf16_dq_fused_gpu.has_side_effects = true;
     gpu_nax_bf16_dq_fused_gate_step.dependOn(&run_nax_bf16_dq_fused_gpu.step);

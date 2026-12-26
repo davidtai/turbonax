@@ -1506,8 +1506,8 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
         // Stock's non-NAX split-K (N % 64 != 0): the served in_proj_a_b, hc_block_inject and shared_expert_gate shapes
         .{ .label = "q8_g64_m512_splitk_stock_in_proj_a_b", .fmt = q8_g64, .m = 512, .n = 32, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32", .check_f64 = true },
         .{ .label = "q8_g64_m16_splitk_stock_hc_block_inject", .fmt = q8_g64, .m = 16, .n = 4, .k = 8192, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32", .check_f64 = true },
-        .{ .label = "q8_g64_m48_splitk_stock_hc_block_inject", .fmt = q8_g64, .m = 48, .n = 4, .k = 8192, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
-        .{ .label = "q8_g64_m48_splitk_stock_shared_expert_gate", .fmt = q8_g64, .m = 48, .n = 1, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+        .{ .label = "q8_g64_m512_splitk_stock_hc_block_inject", .fmt = q8_g64, .m = 512, .n = 4, .k = 8192, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+        .{ .label = "q8_g64_m512_splitk_stock_shared_expert_gate", .fmt = q8_g64, .m = 512, .n = 1, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
         .{ .label = "q8_g64_m65_splitk_stock_n32", .fmt = q8_g64, .m = 65, .n = 32, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
         .{ .label = "q8_g64_m28_splitk_stock_n32_k4096", .fmt = q8_g64, .m = 28, .n = 32, .k = 4096, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
         // N % 64 != 0 with one partition left (513 column tiles): the TGP NAX kernels
@@ -1558,13 +1558,12 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
     try runEmbedGatherParityCase(&ctx, q6_g64, 1024, 8, 2048, true, 0xE006);
     try runEmbedGatherParityCase(&ctx, q4_g32, 1024, 8, 2048, true, 0xE007);
 
-    // Generalized `.qmm_dq_fused` (`prefillDqGemm`) parity across Q8/Q6/Q4 and M=64..16K (0-ULP vs stock affine_dequantize + bf16GemmMlxNax)
+    // Generalized `.qmm_dq_fused` (`prefillDqGemm`) parity across Q8/Q6/Q4 and M=2K..16K (0-ULP vs stock affine_dequantize + bf16GemmMlxNax)
     const q4_g64: AffineFormat = .{ .bits = 4, .group_size = 64 };
-    try runDqFusedParityCase(&ctx, "q8_g64_shared_exp_gate_m64", q8_g64, 64, 1, 2048, 0xD001);
-    try runDqFusedParityCase(&ctx, "q8_g64_shared_exp_gate_m1024", q8_g64, 1024, 1, 2048, 0xD002);
+    try runDqFusedParityCase(&ctx, "q8_g64_shared_exp_gate_m2048", q8_g64, 2048, 1, 2048, 0xD002);
     try runDqFusedParityCase(&ctx, "q8_g64_shared_exp_gate_m16384", q8_g64, 16384, 1, 2048, 0xD003);
-    try runDqFusedParityCase(&ctx, "q8_g64_hc_block_inject_m64", q8_g64, 64, 4, 8192, 0xD004);
-    try runDqFusedParityCase(&ctx, "q8_g64_hc_block_inject_m1024", q8_g64, 1024, 4, 8192, 0xD005);
+    try runDqFusedParityCase(&ctx, "q8_g64_hc_block_inject_m2048", q8_g64, 2048, 4, 8192, 0xD004);
+    try runDqFusedParityCase(&ctx, "q8_g64_hc_block_inject_m8192", q8_g64, 8192, 4, 8192, 0xD005);
     try runDqFusedParityCase(&ctx, "q8_g64_in_proj_ab_m2048", q8_g64, 2048, 32, 2048, 0xD006);
     try runDqFusedParityCase(&ctx, "q8_g64_hc_mix_down_m2048_splitk", q8_g64, 2048, 256, 8192, 0xD007);
     try runDqFusedParityCase(&ctx, "q8_g64_hc_mix_down_m8192", q8_g64, 8192, 256, 8192, 0xD008);
@@ -1574,10 +1573,10 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
     try runDqFusedParityCase(&ctx, "q8_g64_in_proj_qkvz_m16384", q8_g64, 16384, 12288, 2048, 0xD00C);
     try runDqFusedParityCase(&ctx, "q8_g128_shared_gate_up_m2048", q8_g128, 2048, 512, 2048, 0xD00D);
     try runDqFusedParityCase(&ctx, "q6_g64_prefill_m2048", q6_g64, 2048, 512, 2048, 0xD00E);
-    try runDqFusedParityCase(&ctx, "q6_g64_tiny_n1_m1024", q6_g64, 1024, 1, 2048, 0xD00F);
+    try runDqFusedParityCase(&ctx, "q6_g64_tiny_n1_m2048", q6_g64, 2048, 1, 2048, 0xD00F);
     try runDqFusedParityCase(&ctx, "q4_g64_prefill_m2048", q4_g64, 2048, 512, 2048, 0xD010);
     try runDqFusedParityCase(&ctx, "q4_g32_prefill_m2048", q4_g32, 2048, 512, 2048, 0xD011);
-    try runDqFusedParityCase(&ctx, "q4_g32_tiny_n4_m64", q4_g32, 64, 4, 2048, 0xD012);
+    try runDqFusedParityCase(&ctx, "q4_g32_tiny_n4_m2048", q4_g32, 2048, 4, 2048, 0xD012);
 
     // Graceful fallback when caller scratch is null or too small (0-ULP vs stock affine_qmm_t_nax)
     try runDqFusedFallbackParityCase(&ctx, "q8_g64_in_proj_qkvz_m2048_null_sc", q8_g64, 2048, 12288, 2048, null, 0xD101);
@@ -1586,7 +1585,7 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
     // Compiled GPU source mutants for MlxAffineEmbedGatherCore (Q8/Q6) & MlxAffineDequantCore (Q8/Q6/Q4)
     try runCoreMutants(allocator, &ctx);
 
-    std.debug.print("[NAX-BF16 AFFINE PARITY] ALL {d} matmul + 18 dq_fused + 2 fallback + 7 embed_gather + 5 GPU mutants PASS (0-ULP, rt_jit=0)\n", .{matmul_cases.len});
+    std.debug.print("[NAX-BF16 AFFINE PARITY] ALL {d} matmul + 17 dq_fused + 2 fallback + 7 embed_gather + 5 GPU mutants PASS (0-ULP, rt_jit=0)\n", .{matmul_cases.len});
 }
 
 /// oQ4e affine linears (Qwen4-35B-A3B-oQ4e pack safetensors headers): `(N, K)` and the number of
@@ -1687,52 +1686,50 @@ test "gpu-nax-bf16-affine-abba: standard speed gate vs MLX 0.33.0" {
 }
 
 /// Focused `-Dmicrobench` A/B speed gate for generalized `.qmm_dq_fused` (`prefillDqGemm`)
-/// across Qwen4 oQ4e prefill shapes (M = 1K, 2K, 8K, 16K) + Q6/Q4 vs stock `affine_qmm_t_*`.
+/// across Qwen4 oQ4e prefill shapes (M = 2K, 8K, 16K) + Q6/Q4 vs stock `affine_qmm_t_*`.
 const DQ_FUSED_GATE_ROWS = [_]GateMatmulRow{
-    // N <= 4 tiny-N shapes across M = 1K, 2K, 8K, 16K (kills non-NAX split_k=16 at M=1K!)
-    .{ .row_line = 1, .name = "dq_q8_g64_shared_expert_gate_m1024_1x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1024, .n = 1, .k = 2048, .calls = 40 },
-    .{ .row_line = 2, .name = "dq_q8_g64_shared_expert_gate_m2048_1x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 1, .k = 2048, .calls = 40 },
-    .{ .row_line = 3, .name = "dq_q8_g64_shared_expert_gate_m8192_1x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 1, .k = 2048, .calls = 40 },
-    .{ .row_line = 4, .name = "dq_q8_g64_shared_expert_gate_m16384_1x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 1, .k = 2048, .calls = 40 },
-    .{ .row_line = 5, .name = "dq_q8_g64_hc_block_inject_m1024_4x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1024, .n = 4, .k = 8192, .calls = 80 },
-    .{ .row_line = 6, .name = "dq_q8_g64_hc_block_inject_m2048_4x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 4, .k = 8192, .calls = 80 },
-    .{ .row_line = 7, .name = "dq_q8_g64_hc_block_inject_m8192_4x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 4, .k = 8192, .calls = 80 },
-    .{ .row_line = 8, .name = "dq_q8_g64_hc_block_inject_m16384_4x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 4, .k = 8192, .calls = 80 },
+    // N <= 4 shapes at M >= 2048 (matching mlx-serve prefillDqGemmRowFloor)
+    .{ .row_line = 1, .name = "dq_q8_g64_shared_expert_gate_m2048_1x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 1, .k = 2048, .calls = 40 },
+    .{ .row_line = 2, .name = "dq_q8_g64_shared_expert_gate_m8192_1x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 1, .k = 2048, .calls = 40 },
+    .{ .row_line = 3, .name = "dq_q8_g64_shared_expert_gate_m16384_1x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 1, .k = 2048, .calls = 40 },
+    .{ .row_line = 4, .name = "dq_q8_g64_hc_block_inject_m2048_4x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 4, .k = 8192, .calls = 80 },
+    .{ .row_line = 5, .name = "dq_q8_g64_hc_block_inject_m8192_4x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 4, .k = 8192, .calls = 80 },
+    .{ .row_line = 6, .name = "dq_q8_g64_hc_block_inject_m16384_4x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 4, .k = 8192, .calls = 80 },
     // Qwen4 oQ4e prefill shapes across M = 2K, 8K, 16K
-    .{ .row_line = 9, .name = "dq_q8_g64_in_proj_a_b_m2048_32x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 32, .k = 2048, .calls = 60 },
-    .{ .row_line = 10, .name = "dq_q8_g64_in_proj_a_b_m8192_32x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 32, .k = 2048, .calls = 60 },
-    .{ .row_line = 11, .name = "dq_q8_g64_in_proj_a_b_m16384_32x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 32, .k = 2048, .calls = 60 },
-    .{ .row_line = 12, .name = "dq_q8_g64_hc_mix_down_m2048_256x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 256, .k = 8192, .calls = 81 },
-    .{ .row_line = 13, .name = "dq_q8_g64_hc_mix_down_m8192_256x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 256, .k = 8192, .calls = 81 },
-    .{ .row_line = 14, .name = "dq_q8_g64_hc_mix_down_m16384_256x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 256, .k = 8192, .calls = 81 },
-    .{ .row_line = 15, .name = "dq_q8_g64_hc_mix_up_m2048_8192x256", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 8192, .k = 256, .calls = 81 },
-    .{ .row_line = 16, .name = "dq_q8_g64_hc_mix_up_m8192_8192x256", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 8192, .k = 256, .calls = 81 },
-    .{ .row_line = 17, .name = "dq_q8_g64_hc_mix_up_m16384_8192x256", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 8192, .k = 256, .calls = 81 },
-    .{ .row_line = 18, .name = "dq_q8_g128_shared_gate_up_m2048_512x2048", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 2048, .n = 512, .k = 2048, .calls = 80 },
-    .{ .row_line = 19, .name = "dq_q8_g128_shared_gate_up_m8192_512x2048", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 8192, .n = 512, .k = 2048, .calls = 80 },
-    .{ .row_line = 20, .name = "dq_q8_g128_shared_gate_up_m16384_512x2048", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 16384, .n = 512, .k = 2048, .calls = 80 },
-    .{ .row_line = 21, .name = "dq_q8_g64_in_proj_z_m2048_4096x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 4096, .k = 2048, .calls = 30 },
-    .{ .row_line = 22, .name = "dq_q8_g64_in_proj_z_m8192_4096x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 4096, .k = 2048, .calls = 30 },
-    .{ .row_line = 23, .name = "dq_q8_g64_in_proj_z_m16384_4096x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 4096, .k = 2048, .calls = 30 },
-    .{ .row_line = 24, .name = "dq_q8_g64_out_o_proj_m2048_2048x4096", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 2048, .k = 4096, .calls = 40 },
-    .{ .row_line = 25, .name = "dq_q8_g64_out_o_proj_m8192_2048x4096", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 2048, .k = 4096, .calls = 40 },
-    .{ .row_line = 26, .name = "dq_q8_g64_out_o_proj_m16384_2048x4096", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 2048, .k = 4096, .calls = 40 },
-    .{ .row_line = 27, .name = "dq_q8_g64_qkv_q_ple_key_m2048_8192x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 8192, .k = 2048, .calls = 41 },
-    .{ .row_line = 28, .name = "dq_q8_g64_qkv_q_ple_key_m8192_8192x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 8192, .k = 2048, .calls = 41 },
-    .{ .row_line = 29, .name = "dq_q8_g64_qkv_q_ple_key_m16384_8192x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 8192, .k = 2048, .calls = 41 },
-    .{ .row_line = 30, .name = "dq_q8_g64_in_proj_qkvz_m2048_12288x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 12288, .k = 2048, .calls = 30 },
-    .{ .row_line = 31, .name = "dq_q8_g64_in_proj_qkvz_m8192_12288x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 12288, .k = 2048, .calls = 30 },
-    .{ .row_line = 32, .name = "dq_q8_g64_in_proj_qkvz_m16384_12288x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 12288, .k = 2048, .calls = 30 },
+    .{ .row_line = 7, .name = "dq_q8_g64_in_proj_a_b_m2048_32x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 32, .k = 2048, .calls = 60 },
+    .{ .row_line = 8, .name = "dq_q8_g64_in_proj_a_b_m8192_32x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 32, .k = 2048, .calls = 60 },
+    .{ .row_line = 9, .name = "dq_q8_g64_in_proj_a_b_m16384_32x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 32, .k = 2048, .calls = 60 },
+    .{ .row_line = 10, .name = "dq_q8_g64_hc_mix_down_m2048_256x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 256, .k = 8192, .calls = 81 },
+    .{ .row_line = 11, .name = "dq_q8_g64_hc_mix_down_m8192_256x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 256, .k = 8192, .calls = 81 },
+    .{ .row_line = 12, .name = "dq_q8_g64_hc_mix_down_m16384_256x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 256, .k = 8192, .calls = 81 },
+    .{ .row_line = 13, .name = "dq_q8_g64_hc_mix_up_m2048_8192x256", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 8192, .k = 256, .calls = 81 },
+    .{ .row_line = 14, .name = "dq_q8_g64_hc_mix_up_m8192_8192x256", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 8192, .k = 256, .calls = 81 },
+    .{ .row_line = 15, .name = "dq_q8_g64_hc_mix_up_m16384_8192x256", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 8192, .k = 256, .calls = 81 },
+    .{ .row_line = 16, .name = "dq_q8_g128_shared_gate_up_m2048_512x2048", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 2048, .n = 512, .k = 2048, .calls = 80 },
+    .{ .row_line = 17, .name = "dq_q8_g128_shared_gate_up_m8192_512x2048", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 8192, .n = 512, .k = 2048, .calls = 80 },
+    .{ .row_line = 18, .name = "dq_q8_g128_shared_gate_up_m16384_512x2048", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 16384, .n = 512, .k = 2048, .calls = 80 },
+    .{ .row_line = 19, .name = "dq_q8_g64_in_proj_z_m2048_4096x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 4096, .k = 2048, .calls = 30 },
+    .{ .row_line = 20, .name = "dq_q8_g64_in_proj_z_m8192_4096x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 4096, .k = 2048, .calls = 30 },
+    .{ .row_line = 21, .name = "dq_q8_g64_in_proj_z_m16384_4096x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 4096, .k = 2048, .calls = 30 },
+    .{ .row_line = 22, .name = "dq_q8_g64_out_o_proj_m2048_2048x4096", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 2048, .k = 4096, .calls = 40 },
+    .{ .row_line = 23, .name = "dq_q8_g64_out_o_proj_m8192_2048x4096", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 2048, .k = 4096, .calls = 40 },
+    .{ .row_line = 24, .name = "dq_q8_g64_out_o_proj_m16384_2048x4096", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 2048, .k = 4096, .calls = 40 },
+    .{ .row_line = 25, .name = "dq_q8_g64_qkv_q_ple_key_m2048_8192x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 8192, .k = 2048, .calls = 41 },
+    .{ .row_line = 26, .name = "dq_q8_g64_qkv_q_ple_key_m8192_8192x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 8192, .k = 2048, .calls = 41 },
+    .{ .row_line = 27, .name = "dq_q8_g64_qkv_q_ple_key_m16384_8192x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 8192, .k = 2048, .calls = 41 },
+    .{ .row_line = 28, .name = "dq_q8_g64_in_proj_qkvz_m2048_12288x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 12288, .k = 2048, .calls = 30 },
+    .{ .row_line = 29, .name = "dq_q8_g64_in_proj_qkvz_m8192_12288x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 12288, .k = 2048, .calls = 30 },
+    .{ .row_line = 30, .name = "dq_q8_g64_in_proj_qkvz_m16384_12288x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 12288, .k = 2048, .calls = 30 },
     // Q6-G64 and Q4-G64/G32 prefill coverage
-    .{ .row_line = 33, .name = "dq_q6_g64_prefill_m2048_4096x2048", .fmt = .{ .bits = 6, .group_size = 64 }, .m = 2048, .n = 4096, .k = 2048, .calls = 1 },
-    .{ .row_line = 34, .name = "dq_q6_g64_prefill_m8192_4096x2048", .fmt = .{ .bits = 6, .group_size = 64 }, .m = 8192, .n = 4096, .k = 2048, .calls = 1 },
-    .{ .row_line = 35, .name = "dq_q4_g64_prefill_m2048_4096x2048", .fmt = .{ .bits = 4, .group_size = 64 }, .m = 2048, .n = 4096, .k = 2048, .calls = 1 },
-    .{ .row_line = 36, .name = "dq_q4_g64_prefill_m8192_4096x2048", .fmt = .{ .bits = 4, .group_size = 64 }, .m = 8192, .n = 4096, .k = 2048, .calls = 1 },
-    .{ .row_line = 37, .name = "dq_q4_g32_prefill_m2048_4096x2048", .fmt = .{ .bits = 4, .group_size = 32 }, .m = 2048, .n = 4096, .k = 2048, .calls = 1 },
-    .{ .row_line = 38, .name = "dq_q4_g32_prefill_m8192_4096x2048", .fmt = .{ .bits = 4, .group_size = 32 }, .m = 8192, .n = 4096, .k = 2048, .calls = 1 },
+    .{ .row_line = 31, .name = "dq_q6_g64_prefill_m2048_4096x2048", .fmt = .{ .bits = 6, .group_size = 64 }, .m = 2048, .n = 4096, .k = 2048, .calls = 1 },
+    .{ .row_line = 32, .name = "dq_q6_g64_prefill_m8192_4096x2048", .fmt = .{ .bits = 6, .group_size = 64 }, .m = 8192, .n = 4096, .k = 2048, .calls = 1 },
+    .{ .row_line = 33, .name = "dq_q4_g64_prefill_m2048_4096x2048", .fmt = .{ .bits = 4, .group_size = 64 }, .m = 2048, .n = 4096, .k = 2048, .calls = 1 },
+    .{ .row_line = 34, .name = "dq_q4_g64_prefill_m8192_4096x2048", .fmt = .{ .bits = 4, .group_size = 64 }, .m = 8192, .n = 4096, .k = 2048, .calls = 1 },
+    .{ .row_line = 35, .name = "dq_q4_g32_prefill_m2048_4096x2048", .fmt = .{ .bits = 4, .group_size = 32 }, .m = 2048, .n = 4096, .k = 2048, .calls = 1 },
+    .{ .row_line = 36, .name = "dq_q4_g32_prefill_m8192_4096x2048", .fmt = .{ .bits = 4, .group_size = 32 }, .m = 8192, .n = 4096, .k = 2048, .calls = 1 },
 };
 
-test "gpu-nax-bf16-dq-fused-abba: prefillDqGemm M=1K..16K A/B speed gate vs stock affine_qmm" {
+test "gpu-nax-bf16-dq-fused-abba: prefillDqGemm M=2K..16K A/B speed gate vs stock affine_qmm" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
