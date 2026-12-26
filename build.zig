@@ -3,6 +3,8 @@
 //! Coexists v1 (`src/`) and incremental v2 composable Metal 4.0 kernel-group DAGs (`groups/`):
 //! - `zig build test`: MLX-free v1 host tests + v2 PR 1 host tests + generated served-dispatch table
 //!   freshness/self-test + Metal 4.0 AIR zero-overhead proof & all-shader lint.
+//! - `zig build gpu-gates-compile` (or `-Dsuite`): compile every GPU gate and parity test binary
+//!   registered in `build.zig` without executing them (offline).
 //! - `zig build gpu-pr1-compile`: compile the PR 1 per-row GPU gate without executing it (offline).
 //! - `zig build gpu-pr1-parity -Dsuite` (or `-Dv1-kit=<dir>`): run per-row 0-ULP + f64 oracle + GPU
 //!   kernel mutants across all covered v2 rows (GDN L16 `decode_replay` requires the pinned kit).
@@ -1848,43 +1850,67 @@ pub fn build(b: *std.Build) void {
     }
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
-    const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
-    const check_step = b.step("suite-check", "Compile the GPU suite over the pinned kit, no binary and no MLX: -Dsuite");
-    const opts: SuiteOptions = .{
-        .target = target,
-        .optimize = optimize,
-        .slow_tests = b.option(bool, "slow-tests", "The suite also runs the tests that need tens of GB of Metal memory") orelse false,
-    };
-    const mlx_lib = b.option([]const u8, "mlx-lib", "The directory holding libmlx.dylib and libmlxc.dylib, with the MLX build stamp at ../.version");
-    const only = b.option([]const u8, "suite-filter", "Build and run only the suite tests whose names hold this text");
-    const filters: []const []const u8 = if (only) |f| b.dupeStrings(&.{f}) else &.{};
-    if (!fetch) {
-        const fail = b.addFail("the suite steps build over the pinned kit, which only -Dsuite fetches");
-        suite_step.dependOn(&fail.step);
-        check_step.dependOn(&fail.step);
-        return;
-    }
-    const check_root = suiteOf(b, b, opts) orelse return;
-    check_step.dependOn(&b.addTest(.{ .name = "turbonax-suite-check", .root_module = check_root, .filters = filters }).step);
+    legacy_suite: {
+        const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
+        const check_step = b.step("suite-check", "Compile the GPU suite over the pinned kit, no binary and no MLX: -Dsuite");
+        const opts: SuiteOptions = .{
+            .target = target,
+            .optimize = optimize,
+            .slow_tests = b.option(bool, "slow-tests", "The suite also runs the tests that need tens of GB of Metal memory") orelse false,
+        };
+        const mlx_lib = b.option([]const u8, "mlx-lib", "The directory holding libmlx.dylib and libmlxc.dylib, with the MLX build stamp at ../.version");
+        const only = b.option([]const u8, "suite-filter", "Build and run only the suite tests whose names hold this text");
+        const filters: []const []const u8 = if (only) |f| b.dupeStrings(&.{f}) else &.{};
+        if (!fetch) {
+            const fail = b.addFail("the suite steps build over the pinned kit, which only -Dsuite fetches");
+            suite_step.dependOn(&fail.step);
+            check_step.dependOn(&fail.step);
+            break :legacy_suite;
+        }
+        const check_root = suiteOf(b, b, opts) orelse break :legacy_suite;
+        check_step.dependOn(&b.addTest(.{ .name = "turbonax-suite-check", .root_module = check_root, .filters = filters }).step);
 
-    const lib = mlx_lib orelse {
-        suite_step.dependOn(&b.addFail("zig build suite needs -Dmlx-lib=<dir with libmlx and libmlxc>").step);
-        return;
-    };
-    const kit = b.dependencyLazy("mlx_serve_kit", .{}) catch return;
-    if (mlxStampRefusal(b, kit, lib)) |why| {
-        suite_step.dependOn(&b.addFail(why).step);
-        return;
+        const lib = mlx_lib orelse {
+            suite_step.dependOn(&b.addFail("zig build suite needs -Dmlx-lib=<dir with libmlx and libmlxc>").step);
+            break :legacy_suite;
+        };
+        const kit = b.dependencyLazy("mlx_serve_kit", .{}) catch break :legacy_suite;
+        if (mlxStampRefusal(b, kit, lib)) |why| {
+            suite_step.dependOn(&b.addFail(why).step);
+            break :legacy_suite;
+        }
+        const root = suiteOf(b, b, opts) orelse break :legacy_suite;
+        root.addLibraryPath(.{ .cwd_relative = lib });
+        root.addRPath(.{ .cwd_relative = lib });
+        root.linkSystemLibrary("mlxc", .{});
+        root.linkSystemLibrary("mlx", .{});
+        for ([_][]const u8{ "CoreFoundation", "IOKit", "Metal", "Foundation" }) |f| root.linkFramework(f, .{});
+        const run = b.addRunArtifact(b.addTest(.{ .name = "turbonax-suite", .root_module = root, .filters = filters }));
+        run.has_side_effects = true;
+        suite_step.dependOn(&run.step);
     }
-    const root = suiteOf(b, b, opts) orelse return;
-    root.addLibraryPath(.{ .cwd_relative = lib });
-    root.addRPath(.{ .cwd_relative = lib });
-    root.linkSystemLibrary("mlxc", .{});
-    root.linkSystemLibrary("mlx", .{});
-    for ([_][]const u8{ "CoreFoundation", "IOKit", "Metal", "Foundation" }) |f| root.linkFramework(f, .{});
-    const run = b.addRunArtifact(b.addTest(.{ .name = "turbonax-suite", .root_module = root, .filters = filters }));
-    run.has_side_effects = true;
-    suite_step.dependOn(&run.step);
+
+    // Aggregate compile step covering EVERY GPU gate and parity binary registered in build.zig.
+    // Runs at the end of `build()` over `b.top_level_steps` so any `gpu-*-compile` step declared
+    // anywhere above is collected automatically without maintaining a second list, plus an
+    // unfiltered compile of `pr1_gate_mod` so every sub-gate test block (`router-sort`, `pr8`..`pr13`)
+    // is type-checked.
+    const pr1_all_gates_compile = addStrictTest(b, .{
+        .name = "turbonax-pr1-all-gates-compile",
+        .root_module = pr1_gate_mod,
+    });
+    const gpu_gates_compile_step = b.step(
+        "gpu-gates-compile",
+        "Compile every GPU gate and parity test binary registered in build.zig (offline)",
+    );
+    gpu_gates_compile_step.dependOn(&pr1_all_gates_compile.step);
+    for (b.top_level_steps.values()) |tls| {
+        const name = tls.step.name;
+        if (!std.mem.startsWith(u8, name, "gpu-") or !std.mem.endsWith(u8, name, "-compile")) continue;
+        if (std.mem.eql(u8, name, "gpu-gates-compile")) continue;
+        if (!fetch_staging and std.mem.eql(u8, name, "gpu-qwen4-staging-ports-compile")) continue;
+        gpu_gates_compile_step.dependOn(&tls.step);
+    }
 }
 
 pub const SuiteOptions = struct {
