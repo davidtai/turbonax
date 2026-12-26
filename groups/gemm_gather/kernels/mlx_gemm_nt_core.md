@@ -28,7 +28,7 @@ flowchart LR
 | `b` | bfloat16 / float16 / float32 | `[N, K]` | Row-contiguous. |
 | `y` | float32 | `[M, N]` | Row-contiguous, must not alias `a` or `b`. |
 
-`Params` is `MlxGemmNtParams` (`m_rows`, `n_cols`, `k_dim`, `out_round_mode` u32: `0=f32`, `1=bf16`, `2=f16`).
+`Params` is `MlxGemmNtParams` (`m_rows`, `n_cols`, `k_dim` u32); `align_m`, `align_n`, `align_k`, and `out_round_mode` (`0=f32`, `1=bf16`, `2=f16`) are required `[[function_constant(0..3)]]`.
 
 ## Parts that can be swapped
 

@@ -28,7 +28,7 @@ flowchart LR
 | `w` | bfloat16 | `[32, K]` | Row-contiguous, 16-byte aligned. |
 | `y` | bfloat16 / float16 / float32 | `[L, 32]` | Row-contiguous, must not alias `x` or `w`. |
 
-`Params` is `NarrowGemmN32Params` (`l_rows`, `k_dim` u32).
+`Params` is `NarrowGemmN32Params` (`l_rows` u32); `k_dim` is required `[[function_constant(0)]]`.
 
 ## Parts that can be swapped
 

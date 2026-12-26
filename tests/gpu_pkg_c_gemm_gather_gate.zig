@@ -4291,7 +4291,7 @@ test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Pa
                 encOld,
                 encNew,
                 &parity,
-                .{ .rounds = 15, .min_cb_ns = 2_000_000.0 },
+                .{ .rounds = 25, .min_cb_ns = 4_000_000.0 },
             );
         }
 

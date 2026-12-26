@@ -1334,7 +1334,7 @@ struct GatherQmmStagedCore {
             int k_off
         ) {
             if constexpr (C < kAL) {
-                a_raw[C] = *reinterpret_cast<const device metal::vec<bfloat, 8>*>(x + a_src[C] + k_off);
+                a_raw[C] = *reinterpret_cast<const device metal::vec<bfloat, 8>*>((x + k_off) + a_src[C]);
                 AlRec<kAL, kThreads, AKP, C + 1>::fetch(a_raw, a_src, x, k_off);
             }
         }
