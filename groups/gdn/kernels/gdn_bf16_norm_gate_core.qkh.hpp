@@ -8,10 +8,12 @@
 // Loader hooks:
 //   - `GdnBf16NormGateLoader`: contiguous `z_in [M, HV, D]`, Grid `(hv, m_rows, 1)`, TG `(32, 1, 1)`.
 //   - `GdnBf16NormGateStridedZLoader`: strided `z_buf` (`z_stride`, `z_off`, e.g. joined `qkvz` with
-//     `z_stride=12288, z_off=8192`), Grid `(ceilDiv(hv, 4), m_rows, 1)`, TG `(128, 1, 1)` (4 heads/TG).
-//     When `head_dim == 128` and `z_stride`/`z_off` are 4-element aligned, register-caches `y_in` in
-//     `float4` (single read) with coalesced `vec<bfloat, 4>` loads/stores; falls back to a generic
-//     scalar loop for arbitrary `head_dim` or unaligned `z_stride`/`z_off`.
+//     `z_stride=12288, z_off=8192`), Grid `(hv, m_rows, 1)`, TG `(32, 1, 1)` (1 head/TG, matching
+//     `GdnBf16NormGateLoader` so small `M` does not starve GPU cores). When `head_dim == 128` and
+//     `z_stride`/`z_off` are 4-element aligned, register-caches `y_in` in `float4` (single read)
+//     with coalesced `vec<bfloat, 4>` loads/stores and shuffles `yv4` into the exact strided
+//     `{lane, lane+32, lane+64, lane+96}` FMA reduction partition (0-ULP parity with scalar/contiguous);
+//     falls back to a generic scalar loop for arbitrary `head_dim` or unaligned `z_stride`/`z_off`.
 //
 // Zero threadgroup memory (`smem_bytes() == 0`), zero barriers, zero private stack allocas.
 
@@ -53,7 +55,7 @@ struct GdnBf16NormGateLoader {
 
 struct GdnBf16NormGateStridedZLoader {
     QS_STATIC_CONSTEXPR bool is_strided_z = true;
-    QS_STATIC_CONSTEXPR qs_u32 heads_per_tg = 4u;
+    QS_STATIC_CONSTEXPR qs_u32 heads_per_tg = 1u;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
@@ -180,10 +182,9 @@ struct GdnBf16NormGateCore {
                 Store::storeY(b, off + size_t(d), (yv * inv_rms * nw) * sig);
             }
         } else {
-            const uint sg = QS_HW_WARP_ID();
-            const uint lane = QS_HW_LANE_ID();
-            const uint h = QS_BLOCK_IDX_X() * Loader::heads_per_tg + sg;
+            const uint h = QS_BLOCK_IDX_X();
             const uint m = QS_BLOCK_IDX_Y();
+            const uint lane = QS_HW_LANE_ID();
 
             const uint m_rows = p.qs__op_m_rows;
             const uint hv = p.qs__op_hv;
@@ -195,20 +196,36 @@ struct GdnBf16NormGateCore {
             const uint z_off = Loader::zOff(p);
 
             if (head_dim == 128u && ((z_stride | z_off) & 3u) == 0u) {
-                const uint d_base = lane * 4u;
+                const uint d_base = lane << 2;
                 const size_t y_off = (size_t(m) * size_t(hv) + size_t(h)) * 128u + size_t(d_base);
                 const size_t z_row = size_t(m) * size_t(z_stride) + size_t(z_off) + size_t(h) * 128u;
 
+                // Issue all loads before simd_sum / rsqrt to hide memory latency (S9).
                 const float4 yv4 = Loader::loadY4(b, y_off);
-                float sum_sq = metal::fma(yv4.x, yv4.x, 0.0f);
-                sum_sq = metal::fma(yv4.y, yv4.y, sum_sq);
-                sum_sq = metal::fma(yv4.z, yv4.z, sum_sq);
-                sum_sq = metal::fma(yv4.w, yv4.w, sum_sq);
-                sum_sq = metal::simd_sum(sum_sq);
-                const float inv_rms = metal::precise::rsqrt(sum_sq * 0.0078125f + eps);
-
                 const float4 zv4 = Loader::loadZ4Strided(b, z_row, d_base);
                 const float4 nw4 = Loader::loadNormW4(b, d_base);
+
+                // Match the exact strided `{lane, lane+32, lane+64, lane+96}` FMA partition of the
+                // contiguous/fallback path via warp shuffle for 0-ULP reduction parity (O1).
+                const ushort src_q = static_cast<ushort>(lane >> 2);
+                const uint src_c = lane & 3u;
+                const float4 s0 = metal::simd_shuffle(yv4, src_q);
+                const float4 s1 = metal::simd_shuffle(yv4, static_cast<ushort>(src_q + 8u));
+                const float4 s2 = metal::simd_shuffle(yv4, static_cast<ushort>(src_q + 16u));
+                const float4 s3 = metal::simd_shuffle(yv4, static_cast<ushort>(src_q + 24u));
+                const float y0 = (src_c == 0u) ? s0.x : ((src_c == 1u) ? s0.y : ((src_c == 2u) ? s0.z : s0.w));
+                const float y1 = (src_c == 0u) ? s1.x : ((src_c == 1u) ? s1.y : ((src_c == 2u) ? s1.z : s1.w));
+                const float y2 = (src_c == 0u) ? s2.x : ((src_c == 1u) ? s2.y : ((src_c == 2u) ? s2.z : s2.w));
+                const float y3 = (src_c == 0u) ? s3.x : ((src_c == 1u) ? s3.y : ((src_c == 2u) ? s3.z : s3.w));
+
+                float sum_sq = 0.0f;
+                sum_sq = metal::fma(y0, y0, sum_sq);
+                sum_sq = metal::fma(y1, y1, sum_sq);
+                sum_sq = metal::fma(y2, y2, sum_sq);
+                sum_sq = metal::fma(y3, y3, sum_sq);
+                sum_sq = metal::simd_sum(sum_sq);
+                const float inv_rms = metal::precise::rsqrt(sum_sq / 128.0f + eps);
+
                 const float4 sig4 = float4(
                     1.0f / (1.0f + metal::precise::exp(-zv4.x)),
                     1.0f / (1.0f + metal::precise::exp(-zv4.y)),

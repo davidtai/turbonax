@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Live GPU parity, repeatability, and compiled shader-mutant gate for
 //! `gdn_bf16_norm_gate_strided_z_bf16` (`encodeBf16GdnNormGateStridedZ` on
-//! `GdnBf16NormGateCore` + `GdnBf16NormGateStridedZLoader`, TG=128, 4 heads/TG):
+//! `GdnBf16NormGateCore` + `GdnBf16NormGateStridedZLoader`, TG=32, 1 head/TG, `mlx_safe`):
 //!
 //! 1. Joined `qkvz` strided-Z prefill shapes (`HV=32, D=128, z_stride=12288, z_off=8192`)
 //!    across `M in {1, 4, 16, 64, 257}` (rank-2/3 `z_buf`, rank-3/4 `y_in`/`y_out`) with
@@ -154,8 +154,25 @@ test "gpu-gdn-normgate-stridedz-parity: joined qkvz (z_stride=12288, z_off=8192)
             true,
         );
         const out_ref = try harness.allocGuardedTensor(&arena, &y_shape_3, .bfloat16, true);
+        const out_fb = try harness.allocGuardedTensor(&arena, &y_shape_3, .bfloat16, true);
 
-        // Run strided-Z twice (repeatability) + contiguous baseline
+        // Unaligned copy of identical `z` (`z_stride_u = z_stride + 2`, `z_off_u = z_off + 1`)
+        // forces the `.mlx_safe` scalar strided loop (identical to contiguous loader's reduction)
+        // so we prove strict 0-ULP O1 reduction parity between fast path and scalar path at ALL M.
+        const z_stride_u: u32 = z_stride + 2;
+        const z_off_u: u32 = z_off + 1;
+        const qkvz_unaligned = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(z_stride_u) }, .bfloat16);
+        const qkvz_u_u16 = qkvz_unaligned.hostSlice(u16).?;
+        @memset(qkvz_u_u16, 0x7FC1);
+        for (0..tc.m) |row| {
+            const row_base_u = row * z_stride_u;
+            @memcpy(
+                qkvz_u_u16[row_base_u + z_off_u .. row_base_u + z_off_u + z_row_elems],
+                z_contig_u16[row * z_row_elems .. (row + 1) * z_row_elems],
+            );
+        }
+
+        // Run strided-Z fast path twice (repeatability) + `.mlx_safe` scalar fallback + legacy `.fast` contiguous baseline
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         const res1 = try gdn.encodeBf16GdnNormGateStridedZ(ctx.dev, &ctx.pipelines, &enc, .{
@@ -166,8 +183,8 @@ test "gpu-gdn-normgate-stridedz-parity: joined qkvz (z_stride=12288, z_off=8192)
             .z_off = z_off,
             .eps = eps,
         });
-        try std.testing.expectEqual([3]u32{ 128, 1, 1 }, res1.tg);
-        try std.testing.expectEqual([3]u32{ 8, tc.m, 1 }, res1.grid);
+        try std.testing.expectEqual([3]u32{ 32, 1, 1 }, res1.tg);
+        try std.testing.expectEqual([3]u32{ hv, tc.m, 1 }, res1.grid);
 
         _ = try gdn.encodeBf16GdnNormGateStridedZ(ctx.dev, &ctx.pipelines, &enc, .{
             .y_in = y_in,
@@ -175,6 +192,15 @@ test "gpu-gdn-normgate-stridedz-parity: joined qkvz (z_stride=12288, z_off=8192)
             .norm_w = nw,
             .y_out = out_strided_rep.view,
             .z_off = z_off,
+            .eps = eps,
+        });
+
+        _ = try gdn.encodeBf16GdnNormGateStridedZ(ctx.dev, &ctx.pipelines, &enc, .{
+            .y_in = y_in_r3,
+            .z_buf = qkvz_unaligned,
+            .norm_w = nw,
+            .y_out = out_fb.view,
+            .z_off = z_off_u,
             .eps = eps,
         });
 
@@ -191,10 +217,12 @@ test "gpu-gdn-normgate-stridedz-parity: joined qkvz (z_stride=12288, z_off=8192)
 
         try harness.assertGuardTailUntouched(out_strided);
         try harness.assertGuardTailUntouched(out_strided_rep);
+        try harness.assertGuardTailUntouched(out_fb);
         try harness.assertGuardTailUntouched(out_ref);
 
         const got_s = out_strided.view.hostSlice(u16).?;
         const got_rep = out_strided_rep.view.hostSlice(u16).?;
+        const got_fb = out_fb.view.hostSlice(u16).?;
         const got_ref = out_ref.view.hostSlice(u16).?;
 
         // 0-ULP repeatability
@@ -203,16 +231,19 @@ test "gpu-gdn-normgate-stridedz-parity: joined qkvz (z_stride=12288, z_off=8192)
         // <= 1 BF16 ULP vs f64 oracle
         _ = try verifyAgainstF64Oracle(tc.m, hv, head_dim, z_stride, z_off, eps, y_in.hostSlice(u16).?, qkvz_u16, nw.hostSlice(u16).?, got_s);
 
-        // <= 1 BF16 ULP vs contiguous reference (reduction order lane*4..+3 vs lane+32*k)
-        var max_vs_ref: u32 = 0;
+        // Exact 0-ULP between fast path (float4 + shuffle) and `.mlx_safe` scalar strided loop across ALL M (proves O1)
+        try std.testing.expectEqualSlices(u16, got_fb, got_s);
+
+        // <= 1 BF16 ULP vs legacy `.fast` contiguous reference (fast-math fdiv folding difference only)
+        var max_vs_fast: u32 = 0;
         for (got_s, got_ref) |a, b| {
             const d = bf16UlpDiff(a, b);
-            if (d > max_vs_ref) max_vs_ref = d;
+            if (d > max_vs_fast) max_vs_fast = d;
             try std.testing.expect(d <= 1);
         }
         std.debug.print(
-            "[GDN-NORMGATE-STRIDEDZ] qkvz M={d} r4={any}: PASS (max_ulp_vs_contig={d}, max_tg={d})\n",
-            .{ tc.m, tc.rank4_y, max_vs_ref, res1.metrics.max_total_threads_per_threadgroup },
+            "[GDN-NORMGATE-STRIDEDZ] qkvz M={d} r4={any}: PASS (max_ulp_vs_scalar_mlx_safe=0, max_ulp_vs_contig_fast={d}, max_tg={d})\n",
+            .{ tc.m, tc.rank4_y, max_vs_fast, res1.metrics.max_total_threads_per_threadgroup },
         );
     }
 }
@@ -253,8 +284,8 @@ test "gpu-gdn-normgate-stridedz-parity: standalone z, non-mult-4 HV, arbitrary h
             .z_off = 0,
             .eps = eps,
         });
-        try std.testing.expectEqual([3]u32{ 128, 1, 1 }, res.tg);
-        try std.testing.expectEqual([3]u32{ gdn.common.ceilDiv(tc.hv, 4), tc.m, 1 }, res.grid);
+        try std.testing.expectEqual([3]u32{ 32, 1, 1 }, res.tg);
+        try std.testing.expectEqual([3]u32{ tc.hv, tc.m, 1 }, res.grid);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -408,7 +439,7 @@ test "gpu-gdn-normgate-stridedz-parity: 3 live compiled GPU shader mutants kille
             try enc_m.setTensorReadOnly(nw, comptime gdn.common.bufSlot(root, "norm_w"));
             try enc_m.setTensor(out_mut, comptime gdn.common.bufSlot(root, "y_out"));
             try enc_m.setValue(gdn.graphs.Bf16GdnNormGateStridedZParams, &p, comptime gdn.common.paramsSlot(root));
-            try enc_m.launchThreadgroups(v.ticket(), .{ gdn.common.ceilDiv(hv, 4), m, 1 }, .{ 128, 1, 1 });
+            try enc_m.launchThreadgroups(v.ticket(), .{ hv, m, 1 }, .{ 32, 1, 1 });
             enc_m.end();
             _ = try cb_m.commitAndWait();
 
@@ -483,7 +514,7 @@ test "gpu-gdn-normgate-stridedz-parity: 3 live compiled GPU shader mutants kille
         try enc_m.setTensorReadOnly(nw, comptime gdn.common.bufSlot(root, "norm_w"));
         try enc_m.setTensor(out_mut, comptime gdn.common.bufSlot(root, "y_out"));
         try enc_m.setValue(gdn.graphs.Bf16GdnNormGateStridedZParams, &p, comptime gdn.common.paramsSlot(root));
-        try enc_m.launchThreadgroups(v.ticket(), .{ gdn.common.ceilDiv(hv, 4), m, 1 }, .{ 128, 1, 1 });
+        try enc_m.launchThreadgroups(v.ticket(), .{ hv, m, 1 }, .{ 32, 1, 1 });
         enc_m.end();
         _ = try cb_m.commitAndWait();
 
@@ -494,4 +525,119 @@ test "gpu-gdn-normgate-stridedz-parity: 3 live compiled GPU shader mutants kille
         if (diffs == 0) return error.MutantSurvived;
         std.debug.print("[GDN-NORMGATE-STRIDEDZ] mutant fallback_sigmoid_sign: KILLED ({d} diffs)\n", .{diffs});
     }
+}
+
+test "gpu-gdn-normgate-stridedz-parity: O3/O5 |z| > 90 saturation & NaN propagation (mlx_safe)" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    var arena = try ctx.createArena(8 * 1024 * 1024);
+    defer arena.deinit();
+
+    // Test both fast path (D=128, aligned) and generic fallback (D=64) with |z| > 90 and NaN.
+    const cases = [_]struct { d: u32, z_stride: u32, z_off: u32 }{
+        .{ .d = 128, .z_stride = 512, .z_off = 128 },
+        .{ .d = 64, .z_stride = 256, .z_off = 64 },
+    };
+
+    for (cases) |tc| {
+        try arena.reset();
+        const m: u32 = 1;
+        const hv: u32 = 2;
+        const y_in = try arena.allocTensor(&.{ @intCast(m), @intCast(hv), @intCast(tc.d) }, .bfloat16);
+        const z_buf = try arena.allocTensor(&.{ @intCast(m), @intCast(tc.z_stride) }, .bfloat16);
+        const nw = try arena.allocTensor(&.{@intCast(tc.d)}, .bfloat16);
+        const out_g = try harness.allocGuardedTensor(&arena, &.{ @intCast(m), @intCast(hv), @intCast(tc.d) }, .bfloat16, true);
+
+        const y_u16 = y_in.hostSlice(u16).?;
+        const z_u16 = z_buf.hostSlice(u16).?;
+        const nw_u16 = nw.hostSlice(u16).?;
+        const one_bf16 = harness.f32ToBf16Bits(1.0);
+        @memset(y_u16, one_bf16);
+        @memset(nw_u16, one_bf16);
+        @memset(z_u16, 0x7FC1); // poison outside [z_off .. z_off + hv*d)
+
+        // Head 0: all finite extreme |z| > 90 (+100, -100, +1000, -1000)
+        // Head 1: lane 0..3 contain qNaN, +100, -100, 0.0
+        const z_pos100 = harness.f32ToBf16Bits(100.0);
+        const z_neg100 = harness.f32ToBf16Bits(-100.0);
+        const z_pos1000 = harness.f32ToBf16Bits(1000.0);
+        const z_neg1000 = harness.f32ToBf16Bits(-1000.0);
+        const z_nan: u16 = 0x7FC0;
+        const z_zero: u16 = 0x0000;
+
+        for (0..tc.d) |d| {
+            const h0_val: u16 = switch (d & 3) {
+                0 => z_pos100,
+                1 => z_neg100,
+                2 => z_pos1000,
+                else => z_neg1000,
+            };
+            z_u16[tc.z_off + d] = h0_val;
+
+            const h1_val: u16 = switch (d & 3) {
+                0 => z_nan,
+                1 => z_pos100,
+                2 => z_neg100,
+                else => z_zero,
+            };
+            z_u16[tc.z_off + tc.d + d] = h1_val;
+        }
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try gdn.encodeBf16GdnNormGateStridedZ(ctx.dev, &ctx.pipelines, &enc, .{
+            .y_in = y_in,
+            .z_buf = z_buf,
+            .norm_w = nw,
+            .y_out = out_g.view,
+            .z_off = tc.z_off,
+            .eps = 1e-6,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try harness.assertGuardTailUntouched(out_g);
+
+        const got = out_g.view.hostSlice(u16).?;
+        // For y_in = 1.0, nw = 1.0, eps = 1e-6: inv_rms = 1/sqrt(1 + 1e-6) ~= 0.9999995 -> bf16(1.0)
+        for (0..tc.d) |d| {
+            const g0 = harness.bf16BitsToF32(got[d]);
+            switch (d & 3) {
+                0, 2 => {
+                    // z = +100 / +1000 -> sigmoid(z) = 1.0
+                    try std.testing.expect(std.math.isFinite(g0));
+                    try std.testing.expectEqual(one_bf16, got[d]);
+                },
+                1, 3 => {
+                    // z = -100 / -1000 -> exp(-z) = +inf -> 1 / (1 + inf) = 0.0 (NOT NaN!)
+                    try std.testing.expect(std.math.isFinite(g0));
+                    try std.testing.expectEqual(@as(f32, 0.0), g0);
+                },
+                else => unreachable,
+            }
+
+            const g1 = harness.bf16BitsToF32(got[tc.d + d]);
+            switch (d & 3) {
+                0 => {
+                    // z = qNaN -> must propagate NaN (never swallowed!)
+                    try std.testing.expect(std.math.isNan(g1));
+                },
+                1 => {
+                    try std.testing.expect(std.math.isFinite(g1));
+                    try std.testing.expectEqual(one_bf16, got[tc.d + d]);
+                },
+                2 => {
+                    try std.testing.expect(std.math.isFinite(g1));
+                    try std.testing.expectEqual(@as(f32, 0.0), g1);
+                },
+                3 => {
+                    // z = 0.0 -> sigmoid(0) = 0.5
+                    try std.testing.expectEqual(harness.f32ToBf16Bits(0.5), got[tc.d + d]);
+                },
+                else => unreachable,
+            }
+        }
+    }
+    std.debug.print("[GDN-NORMGATE-STRIDEDZ] O3/O5 |z|>90 saturation & NaN propagation (mlx_safe): PASS\n", .{});
 }

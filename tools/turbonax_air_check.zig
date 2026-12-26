@@ -2162,7 +2162,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_pf_red_dir.metal",
         .file_mut = "air_moe_pf_red_mut.metal",
     },
-    // Proof 44: GDN BF16 Norm-Gate Strided-Z (`GdnBf16NormGateCore` + `GdnBf16NormGateStridedZLoader`, TG=128).
+    // Proof 44: GDN BF16 Norm-Gate Strided-Z (`GdnBf16NormGateCore` + `GdnBf16NormGateStridedZLoader`, TG=32).
     .{
         .name = "gdn_bf16_norm_gate_strided_z_bf16",
         .filename = "gdn_bf16_norm_gate_strided_z_bf16_metal.metal",

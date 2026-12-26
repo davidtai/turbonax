@@ -2,8 +2,8 @@
 //! Fail-closed Quicksilver CBC runtime dispatch for `GdnBf16NormGateCore`:
 //!   - `gdn_bf16_norm_gate_bf16` (`encodeBf16GdnNormGate`): contiguous `z_in [M, HV, D]`, `TG=32`.
 //!   - `gdn_bf16_norm_gate_strided_z_bf16` (`encodeBf16GdnNormGateStridedZ`): strided `z_buf`
-//!     (`z_stride`, `z_off`, e.g. joined `qkvz` with `z_stride=12288, z_off=8192`), `TG=128`
-//!     (4 heads/TG) with register-cached `float4 y_in` and coalesced `vec<bfloat, 4>` loads/stores
+//!     (`z_stride`, `z_off`, e.g. joined `qkvz` with `z_stride=12288, z_off=8192`), `TG=32`
+//!     (1 head/TG) with register-cached `float4 y_in` and coalesced `vec<bfloat, 4>` loads/stores
 //!     for `head_dim == 128` and generic fallback for arbitrary `head_dim`.
 //!
 //! ## Ordering contract
@@ -22,8 +22,8 @@ const op_contract = qs.op_contract;
 
 pub const SIMD_WIDTH: u32 = 32;
 pub const TG_THREADS: u32 = 32;
-pub const STRIDED_Z_HEADS_PER_TG: u32 = 4;
-pub const STRIDED_Z_TG_THREADS: u32 = SIMD_WIDTH * STRIDED_Z_HEADS_PER_TG; // 128
+pub const STRIDED_Z_HEADS_PER_TG: u32 = 1;
+pub const STRIDED_Z_TG_THREADS: u32 = SIMD_WIDTH * STRIDED_Z_HEADS_PER_TG; // 32
 
 pub const Bf16GdnNormGateSpec = struct {
     /// GDN output `[M, HV, D]`, BF16, row-contiguous.

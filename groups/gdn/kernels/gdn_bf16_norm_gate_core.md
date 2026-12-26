@@ -10,7 +10,7 @@
 Registered in `GRAPHS` in `groups/gdn/src/graphs.zig`:
 
 1. `gdn_bf16_norm_gate_bf16` (`GdnBf16NormGateLoader`): contiguous `z_in [M, HV, D]`, `TG = (32, 1, 1)` (1 head/TG).
-2. `gdn_bf16_norm_gate_strided_z_bf16` (`GdnBf16NormGateStridedZLoader`): strided `z_buf` (`z_stride`, `z_off`, e.g. joined `qkvz` with `z_stride = 12288, z_off = 8192`), `TG = (128, 1, 1)` (4 heads/TG). When `head_dim == 128` and `z_stride`/`z_off` are 4-element aligned, register-caches `y_in` in `float4` (avoiding the double-read) with coalesced `vec<bfloat, 4>` loads/stores; falls back to the scalar loop for arbitrary `head_dim` or unaligned `z_stride`/`z_off`.
+2. `gdn_bf16_norm_gate_strided_z_bf16` (`GdnBf16NormGateStridedZLoader`): strided `z_buf` (`z_stride`, `z_off`, e.g. joined `qkvz` with `z_stride = 12288, z_off = 8192`), `TG = (32, 1, 1)` (1 head/TG). When `head_dim == 128` and `z_stride`/`z_off` are 4-element aligned, register-caches `y_in` in `float4` (avoiding the double-read) with coalesced `vec<bfloat, 4>` loads/stores and shuffles `yv4` into the exact strided `{lane, lane+32, lane+64, lane+96}` FMA reduction partition (0-ULP parity with scalar/contiguous); falls back to the scalar loop for arbitrary `head_dim` or unaligned `z_stride`/`z_off`.
 
 ```mermaid
 flowchart LR
@@ -56,10 +56,10 @@ flowchart LR
 
 | Item | `gdn_bf16_norm_gate_bf16` | `gdn_bf16_norm_gate_strided_z_bf16` |
 |---|---|---|
-| Grid | `(HV, M, 1)` threadgroups. | `(ceilDiv(HV, 4), M, 1)` threadgroups. |
-| Threadgroup | `(32, 1, 1)` = 1 simdgroup per `(token, head)`. | `(128, 1, 1)` = 4 simdgroups (4 heads) per TG. |
+| Grid | `(HV, M, 1)` threadgroups. | `(HV, M, 1)` threadgroups. |
+| Threadgroup | `(32, 1, 1)` = 1 simdgroup per `(token, head)`. | `(32, 1, 1)` = 1 simdgroup per `(token, head)`. |
 | Threadgroup memory | 0 bytes (`smem_bytes() == 0`). No barrier, 0 stack allocas. | 0 bytes (`smem_bytes() == 0`). No barrier, 0 stack allocas. |
-| Math mode | `fast` (`MTLMathModeFast` + `QS_FAST_MATH=1`, via `unserved_math_mode = "fast"`). | `fast` (`MTLMathModeFast` + `QS_FAST_MATH=1`, via `unserved_math_mode = "fast"`). |
+| Math mode | `fast` (`MTLMathModeFast` + `QS_FAST_MATH=1`, via `unserved_math_mode = "fast"`). | `mlx_safe` (`MTLMathModeSafe` + `QS_REQUIRE_PRECISE=1`, via `unserved_math_mode = "mlx_safe"`). |
 | Zig dispatcher | `encodeBf16GdnNormGate` (`BF16_GDN_NORM_GATE_CONTRACT`). | `encodeBf16GdnNormGateStridedZ` (`BF16_GDN_NORM_GATE_STRIDED_Z_CONTRACT`). |
 
 ## Tests
