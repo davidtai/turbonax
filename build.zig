@@ -561,6 +561,32 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_gemm_gather_refusal.step);
     step.dependOn(&run_gemm_gather_refusal.step);
 
+    const quant_f3_refusal_test = b.addTest(.{
+        .name = "turbonax-quant-f3-refusal-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/f3_quant_refusal_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_quant", .module = quant_mod },
+                .{ .name = "refusal_grid", .module = refusal_grid_mod },
+                .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
+                .{ .name = "v1_quant_refusal", .module = b.createModule(.{
+                    .root_source_file = b.path("src/w8a8/quant_refusal.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{.{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod }},
+                }) },
+            },
+        }),
+        .filters = v2_filters,
+        .test_runner = group_test_runner,
+    });
+    const run_quant_f3_refusal = b.addRunArtifact(quant_f3_refusal_test);
+    v2_step.dependOn(&run_quant_f3_refusal.step);
+    step.dependOn(&run_quant_f3_refusal.step);
+
     const attn_unit_test = b.addTest(.{
         .name = "turbonax-attn-test",
         .root_module = attn_mod,
@@ -1096,6 +1122,48 @@ pub fn build(b: *std.Build) void {
     const run_quant_gpu = b.addRunArtifact(quant_gpu_abba_test);
     run_quant_gpu.has_side_effects = true;
     gpu_quant_gate_step.dependOn(&run_quant_gpu.step);
+
+    // Option-B F3 quant/rot GPU parity, mutant, and caller-shape speed gate
+    const f3_quant_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_f3_quant_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_quant", .module = quant_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
+        },
+    });
+    f3_quant_gate_mod.addAnonymousImport("v1_w8a8_quant_metal", .{ .root_source_file = b.path("src/w8a8/w8a8_quant.metal") });
+    f3_quant_gate_mod.addAnonymousImport("v1_hint8_nax_narrow_metal", .{ .root_source_file = b.path("src/w8a8/hint8_nax_narrow.metal") });
+    f3_quant_gate_mod.addAnonymousImport("v1_hint8_gemv_metal", .{ .root_source_file = b.path("src/w8a8/hint8_gemv.metal") });
+    f3_quant_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
+
+    const f3_quant_parity_test = addStrictTest(b, .{
+        .name = "turbonax-f3-quant-parity",
+        .root_module = f3_quant_gate_mod,
+        .filters = &.{"gpu-f3-quant-parity:"},
+    });
+    const f3_quant_speed_test = addStrictTest(b, .{
+        .name = "turbonax-f3-quant-speed",
+        .root_module = f3_quant_gate_mod,
+        .filters = if (v2_filters.len > 0) v2_filters else &.{"gpu-f3-quant-speed:"},
+    });
+    const gpu_f3_quant_compile_step = b.step("gpu-f3-quant-compile", "Compile F3 Option-B quant/rot GPU parity and speed gate");
+    gpu_f3_quant_compile_step.dependOn(&b.addInstallArtifact(f3_quant_parity_test, .{}).step);
+    gpu_f3_quant_compile_step.dependOn(&f3_quant_speed_test.step);
+
+    const gpu_f3_quant_parity_step = b.step("gpu-f3-quant-parity", "Run F3 Option-B quant/rot 23-graph 0-ULP GPU parity + f64 oracle + GPU mutants");
+    const run_f3_quant_parity = b.addRunArtifact(f3_quant_parity_test);
+    run_f3_quant_parity.has_side_effects = true;
+    gpu_f3_quant_parity_step.dependOn(&run_f3_quant_parity.step);
+
+    const gpu_f3_quant_gate_step = b.step("gpu-f3-quant-gate", "Run F3 Option-B quant/rot caller-shape M5 Ultra speed gate");
+    const run_f3_quant_speed = b.addRunArtifact(f3_quant_speed_test);
+    run_f3_quant_speed.has_side_effects = true;
+    gpu_f3_quant_gate_step.dependOn(&run_f3_quant_speed.step);
 
     // Retrofit HINT8 converters GPU parity, mutant, and paired A/B/B/A speed gate
     const hint8_convert_gate_mod = b.createModule(.{
@@ -2193,6 +2261,7 @@ pub fn build(b: *std.Build) void {
         oq4e_gdn_attn_lm_mod,
         oq4e_verify_parity_mod,
         pkg_c_gate_mod,
+        f3_quant_gate_mod,
     }) |gate_mod| {
         gate_mod.addImport("microbench_core", mb_core_mod);
     }

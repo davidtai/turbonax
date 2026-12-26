@@ -3792,9 +3792,10 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_select_split_core.qkh.hpp", .max_calls = 7, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp", .max_calls = 6, .reason = "Family 4: attention split-merge & softmax" },
     .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/quant/kernels/fwht_butterfly.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers (single-owner max_abs8 + pack_q8_u2 moved from quant_b256_core/quant_h256_hooks)" },
     .{ .rel_path = "groups/quant/kernels/hint8_convert_core.qkh.hpp", .max_calls = 21, .reason = "Family 6: symmetric INT8 quantizers" },
-    .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
-    .{ .rel_path = "groups/quant/kernels/quant_h256_hooks.qkh.hpp", .max_calls = 8, .reason = "Family 6: symmetric INT8 quantizers" },
+    .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 12, .reason = "Family 6: symmetric INT8 quantizers" },
+    .{ .rel_path = "groups/quant/kernels/quant_h256_hooks.qkh.hpp", .max_calls = 2, .reason = "Family 6: symmetric INT8 quantizers" },
 };
 
 const NonFiniteLintSummary = struct {

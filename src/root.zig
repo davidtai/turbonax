@@ -725,17 +725,11 @@ pub const QuantI8WithRot = struct {
     }
 };
 
+pub const quant_refusal = @import("w8a8/quant_refusal.zig");
+
 /// Why `quantizeI8` refuses, or null.
 pub fn refusalQuant(x: mlx.mlx_array, f: w8a8_block_f64.Format) ?[]const u8 {
-    const sh = mlx.getShape(x);
-    if (sh.len != 2 or sh[0] < 1) return "x must be [M, K] with M at least 1";
-    if (sh[0] > @divTrunc(std.math.maxInt(c_int), 256)) return "M is too large for the quantization grid";
-    const dt = mlx.mlx_array_dtype(x);
-    if (dt != .bfloat16 and dt != .float32) return "x must be bf16 or f32";
-    if (sh[1] < 64 or @rem(sh[1], 64) != 0 or sh[1] > max_k) return "K must be a multiple of 64 from 64 to 65536";
-    if (f.h > 256) return "the rotation must be at most 256";
-    if (f.invalid(@intCast(sh[1]))) |why| return why;
-    return null;
+    return quant_refusal.refusalQuant(mlx.getShape(x), quant_refusal.fromMlxDType(mlx.mlx_array_dtype(x)), f);
 }
 
 fn quantFastMode() u8 {
@@ -837,12 +831,8 @@ pub fn quantizeI8WithRot(
     rot_dt: mlx.mlx_dtype,
     s: mlx.mlx_stream,
 ) !QuantI8WithRot {
-    if (refusalQuant(x, f)) |why| {
+    if (quant_refusal.refusalQuantWithRot(mlx.getShape(x), quant_refusal.fromMlxDType(mlx.mlx_array_dtype(x)), f, quant_refusal.fromMlxDType(rot_dt))) |why| {
         std.debug.print("turbonax: refused: {s}\n", .{why});
-        return error.TurboNaxBadShape;
-    }
-    if (rot_dt != .bfloat16 and rot_dt != .float32) {
-        std.debug.print("turbonax: refused: rot_dt must be bf16 or f32\n", .{});
         return error.TurboNaxBadShape;
     }
     const sh = mlx.getShape(x);

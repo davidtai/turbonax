@@ -12,6 +12,7 @@ const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const bf64 = @import("w8a8_block_f64");
+const quant_refusal = @import("quant_refusal.zig");
 const lib = @import("../root.zig");
 
 pub const SOURCE = @embedFile("hint8_gemv.metal");
@@ -361,17 +362,7 @@ fn narrowQuantKernel(is_block: bool, f32_in: bool) !mlx.mlx_fast_metal_kernel {
 
 /// Why `rotateHint8X` refuses a call, or null when it takes it.
 pub fn refusalRotate(x: mlx.mlx_array) ?[]const u8 {
-    const xs = mlx.getShape(x);
-    if (xs.len != 2) return "x must be [M, K]";
-    const m = xs[0];
-    const k = xs[1];
-    if (m < 1 or m > max_m) return "M must be 1 to 16";
-    if (k < 64 or @rem(k, 64) != 0 or k > max_k) return "K must be a multiple of 64 from 64 to 65536";
-    const f = bf64.Format.hint8(@intCast(k)) orelse return "K has no HINT8 format";
-    if (f.h != 64 and f.h != 128 and f.h != 256) return "HINT8 block size must be 64, 128 or 256";
-    const xdt = mlx.mlx_array_dtype(x);
-    if (xdt != .bfloat16 and xdt != .float32) return "x must be bf16 or f32";
-    return null;
+    return quant_refusal.refusalRotate(mlx.getShape(x), quant_refusal.fromMlxDType(mlx.mlx_array_dtype(x)), .bfloat16);
 }
 
 fn refusalCommon(xs: []const c_int, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
@@ -466,37 +457,22 @@ pub fn refusalPreRotatedMulti3Nsg(
     if (nsg != 2 and nsg != 4) return "NSG must be 2 or 4";
     return refusalPreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out);
 }
-fn refusalRotateHint8(x: mlx.mlx_array, h_blk: c_int) ?[]const u8 {
-    const xs = mlx.getShape(x);
-    if (xs.len != 2) return "x must be [M, K]";
-    if (xs[0] < 1) return "M must be at least 1";
-    if (h_blk != 64 and h_blk != 128 and h_blk != 256) return "HINT8 block size must be 64, 128 or 256";
-    if (xs[1] < h_blk or @rem(xs[1], h_blk) != 0 or xs[1] > max_k) return "K must be a multiple of h_blk up to 65536";
-    const xdt = mlx.mlx_array_dtype(x);
-    if (xdt != .bfloat16 and xdt != .float16 and xdt != .float32) return "x must be bf16, f16 or f32";
-    return null;
-}
-
-// ── Vector Hadamard Rotation & W8A16 Decode GEMV ──
-
 /// Rotates `x [M, K]` in f32 via `splitmix64` signs + FWHT(`h_blk`) -> `x_rot [M, K]` in `out_dt`.
 pub fn rotateHint8(x: mlx.mlx_array, h_blk: c_int, out_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (refusalRotateHint8(x, h_blk)) |why| {
+    if (quant_refusal.refusalRotateHint8(mlx.getShape(x), quant_refusal.fromMlxDType(mlx.mlx_array_dtype(x)), h_blk, quant_refusal.fromMlxDType(out_dt))) |why| {
         std.debug.print("turbonax: rotateHint8 refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }
-    if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
     const xs = mlx.getShape(x);
     return rotateX(x, xs[0], xs[1], h_blk, out_dt, s);
 }
 
 /// Pre-rotates `x [M, K]` (bf16 or f32) -> `x_rot [M, K]` in `out_dt` so shared-input projections rotate once.
 pub fn rotateHint8XWithDtype(x: mlx.mlx_array, out_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (refusalRotate(x)) |why| {
+    if (quant_refusal.refusalRotate(mlx.getShape(x), quant_refusal.fromMlxDType(mlx.mlx_array_dtype(x)), quant_refusal.fromMlxDType(out_dt))) |why| {
         std.debug.print("turbonax: rotateHint8X refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }
-    if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
     const xs = mlx.getShape(x);
     const f = bf64.Format.hint8(@intCast(xs[1])).?;
     return rotateX(x, xs[0], xs[1], @intCast(f.h), out_dt, s);
@@ -736,15 +712,7 @@ pub const QuantSmallM = struct {
 
 /// Why `quantizeActSmallM` refuses a call, or null when it takes it.
 pub fn refusalQuantActSmallM(x: mlx.mlx_array) ?[]const u8 {
-    const xsh = mlx.getShape(x);
-    if (xsh.len != 2) return "x must be [M, K]";
-    const m = xsh[0];
-    const k = xsh[1];
-    if (m < 1 or m > narrow_max_m) return "M must be 1 to 64";
-    if (k < 256 or @rem(k, 256) != 0 or k > max_k) return "K must be a multiple of 256 from 256 to 65536";
-    const xdt = mlx.mlx_array_dtype(x);
-    if (xdt != .bfloat16 and xdt != .float32) return "x must be bf16 or f32";
-    return null;
+    return quant_refusal.refusalQuantActSmallM(mlx.getShape(x), quant_refusal.fromMlxDType(mlx.mlx_array_dtype(x)));
 }
 
 /// Fused single-pass H=256 activation rotation + quantization for `M <= 64` (`x` `[M, K]` bf16 or f32 ->

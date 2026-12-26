@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Option-(a) v1-vs-v2 Refusal Parity Host Test for F3 (`turbonax_quant`).
+//!
+//! Calls v1's host-only refusal predicates (`src/w8a8/quant_refusal.zig`, delegated verbatim
+//! from `src/root.zig` and `src/w8a8/hint8_gemv.zig`) and v2's `op_contract.validate()`
+//! over identical boundary shape grids (at, just under, and just over every limit, including
+//! `65535`/`65536` and `16384`/`16448`/`16640`), verified via `groups/common/refusal_grid.zig`.
+//!
+//! Every dropped Option-B variant, `K > 16384` cap, and strict alignment rule is declared as
+//! an explicit named `AllowedDiff` with direction and reason; positive control rows explicitly
+//! assert both sides accept.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const oc = qs.op_contract;
+const bf64 = @import("w8a8_block_f64");
+const v1 = @import("v1_quant_refusal");
+const rg = @import("refusal_grid");
+const quant = @import("turbonax_quant");
+const f3 = quant.f3_dispatch;
+
+fn toOcDt(dt: v1.DType) oc.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        .int8 => .int8,
+        .uint8 => .uint8,
+        .int32 => .int32,
+        .uint32 => .uint32,
+        .other => unreachable,
+    };
+}
+
+fn makeFacts(shape: []const i32, dt: v1.DType, handle: usize, byte_offset: usize) oc.ArgFacts {
+    var dims: [oc.MAX_DIMS]i32 = @splat(0);
+    var strides: [oc.MAX_DIMS]i64 = @splat(0);
+    for (shape, 0..) |d, i| dims[i] = d;
+    if (shape.len > 0) {
+        strides[shape.len - 1] = 1;
+        var i: usize = shape.len - 1;
+        while (i > 0) : (i -= 1) {
+            const next_d: i64 = if (shape[i] > 0) shape[i] else 1;
+            strides[i - 1] = strides[i] * next_d;
+        }
+    }
+    return .{
+        .dtype = toOcDt(dt),
+        .ndim = @intCast(shape.len),
+        .shape = dims,
+        .strides = strides,
+        .buffer_id = handle,
+        .byte_offset = byte_offset,
+    };
+}
+
+fn mkCase(name: []const u8, v1_why: ?[]const u8, v2_res: anytype) rg.GridOutcome {
+    const v2_ok = if (v2_res) |_| true else |_| false;
+    return .{ .name = name, .v1_ok = (v1_why == null), .v2_ok = v2_ok };
+}
+
+test "refusal-parity F3: SmallM RF and B256F boundary grid" {
+    const Case = struct {
+        name: []const u8,
+        m: i32,
+        k: i32,
+        dt: v1.DType,
+        is_block: bool,
+        x_off: usize = 0,
+        expect_both_ok: bool = false,
+    };
+    const specs = [_]Case{
+        // Control rows (both sides must accept)
+        .{ .name = "sm_rf_m1_k256_ok", .m = 1, .k = 256, .dt = .bfloat16, .is_block = false, .expect_both_ok = true },
+        .{ .name = "sm_rf_m64_k2304_ok", .m = 64, .k = 2304, .dt = .bfloat16, .is_block = false, .expect_both_ok = true },
+        .{ .name = "sm_rf_m8_k16384_ok", .m = 8, .k = 16384, .dt = .bfloat16, .is_block = false, .expect_both_ok = true },
+        .{ .name = "sm_b256_m1_k512_ok", .m = 1, .k = 512, .dt = .bfloat16, .is_block = true, .expect_both_ok = true },
+        .{ .name = "sm_b256_m64_k16384_ok", .m = 64, .k = 16384, .dt = .bfloat16, .is_block = true, .expect_both_ok = true },
+        // Shared refusals (at/under/over limits)
+        .{ .name = "sm_rf_m0_bad", .m = 0, .k = 256, .dt = .bfloat16, .is_block = false },
+        .{ .name = "sm_rf_m65_over", .m = 65, .k = 256, .dt = .bfloat16, .is_block = false },
+        .{ .name = "sm_b256_m65_over", .m = 65, .k = 2048, .dt = .bfloat16, .is_block = true },
+        .{ .name = "sm_rf_k128_under", .m = 4, .k = 128, .dt = .bfloat16, .is_block = false },
+        .{ .name = "sm_rf_k255_under", .m = 4, .k = 255, .dt = .bfloat16, .is_block = false },
+        .{ .name = "sm_rf_k384_nonmul", .m = 4, .k = 384, .dt = .bfloat16, .is_block = false },
+        .{ .name = "sm_rf_k65535_nonmul", .m = 1, .k = 65535, .dt = .bfloat16, .is_block = false },
+        .{ .name = "sm_rf_k65792_over", .m = 1, .k = 65792, .dt = .bfloat16, .is_block = false },
+        .{ .name = "sm_rf_f16_bad", .m = 4, .k = 256, .dt = .float16, .is_block = false },
+        // Deliberate Option-B / K<=16384 / alignment differences
+        .{ .name = "sm_rf_f32_dropped", .m = 4, .k = 256, .dt = .float32, .is_block = false },
+        .{ .name = "sm_b256_f32_dropped", .m = 4, .k = 256, .dt = .float32, .is_block = true },
+        .{ .name = "sm_rf_k16640_over_16k", .m = 4, .k = 16640, .dt = .bfloat16, .is_block = false },
+        .{ .name = "sm_rf_k65536_over_16k", .m = 1, .k = 65536, .dt = .bfloat16, .is_block = false },
+        .{ .name = "sm_b256_k16640_over_16k", .m = 4, .k = 16640, .dt = .bfloat16, .is_block = true },
+        .{ .name = "sm_b256_k65536_over_16k", .m = 1, .k = 65536, .dt = .bfloat16, .is_block = true },
+        .{ .name = "sm_rf_unaligned_x", .m = 4, .k = 256, .dt = .bfloat16, .is_block = false, .x_off = 2 },
+    };
+
+    var outcomes: [specs.len]rg.GridOutcome = undefined;
+    for (specs, 0..) |s, idx| {
+        const x_sh = [_]i32{ s.m, s.k };
+        const v1_why = v1.refusalQuantActSmallM(&x_sh, s.dt);
+        const nb: i32 = @max(@divTrunc(s.k, 256), 1);
+        const s_sh_rf = [_]i32{s.m};
+        const s_sh_blk = [_]i32{ s.m, nb };
+        const facts: oc.Facts(f3.SmallMArg) = .init(.{
+            .x = makeFacts(&x_sh, s.dt, 1, s.x_off),
+            .q = makeFacts(&x_sh, .int8, 2, 0),
+            .s = makeFacts(if (s.is_block) &s_sh_blk else &s_sh_rf, .float32, 3, 0),
+        });
+        const v2_ok: bool = if (s.is_block)
+            (if (oc.validate(&f3.SMALLM_B256_GENERIC_CONTRACT, .metal, &facts, {})) |_| true else |_| false)
+        else
+            (if (oc.validate(&f3.SMALLM_RF_CONTRACT, .metal, &facts, {})) |_| true else |_| false);
+        outcomes[idx] = .{ .name = s.name, .v1_ok = (v1_why == null), .v2_ok = v2_ok };
+        if (s.expect_both_ok) {
+            try std.testing.expect(outcomes[idx].v1_ok and outcomes[idx].v2_ok);
+        }
+    }
+
+    const allowed = [_]rg.AllowedDiff{
+        .{ .name = "sm_rf_f32_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: zero callers pass f32 to quantizeActSmallM RF" },
+        .{ .name = "sm_b256_f32_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: zero callers pass f32 to quantizeActSmallM B256F" },
+        .{ .name = "sm_rf_k16640_over_16k", .v1_ok = true, .v2_ok = false, .reason = "K > 16384 refused (0 callers; single-pass 0-alloca register cap)" },
+        .{ .name = "sm_rf_k65536_over_16k", .v1_ok = true, .v2_ok = false, .reason = "K > 16384 refused (0 callers; single-pass 0-alloca register cap)" },
+        .{ .name = "sm_b256_k16640_over_16k", .v1_ok = true, .v2_ok = false, .reason = "K > 16384 refused (0 callers; constant sign LUT domain)" },
+        .{ .name = "sm_b256_k65536_over_16k", .v1_ok = true, .v2_ok = false, .reason = "K > 16384 refused (0 callers; constant sign LUT domain)" },
+        .{ .name = "sm_rf_unaligned_x", .v1_ok = true, .v2_ok = false, .reason = "v2 enforces 16-byte alignment for vectorized uint4 load" },
+    };
+    try rg.checkRefusalGrid(&outcomes, &allowed);
+}
+
+test "refusal-parity F3: QuantI8 and QuantI8WithRot boundary grid" {
+    const Case = struct {
+        name: []const u8,
+        m: i32,
+        k: i32,
+        h: u32,
+        b: u32,
+        dt: v1.DType,
+        rot_dt: ?v1.DType = null,
+        fast_mode: u8 = 0,
+        x_off: usize = 0,
+        expect_both_ok: bool = false,
+    };
+    const specs = [_]Case{
+        // Control rows (every Option-B caller-backed combo accepted by both v1 and v2)
+        .{ .name = "q_h256_b256_bf16_k2048_ok", .m = 64, .k = 2048, .h = 256, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "q_h256_b256_bf16_k16384_ok", .m = 8, .k = 16384, .h = 256, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "q_h256_b256_bf16_fast_ok", .m = 2048, .k = 2048, .h = 256, .b = 256, .dt = .bfloat16, .fast_mode = 1, .expect_both_ok = true },
+        .{ .name = "q_h256_b256_f32_k2048_ok", .m = 64, .k = 2048, .h = 256, .b = 256, .dt = .float32, .expect_both_ok = true },
+        .{ .name = "q_r0_b256_bf16_k2048_ok", .m = 64, .k = 2048, .h = 0, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "q_r0_b256_f32_k2048_ok", .m = 64, .k = 2048, .h = 0, .b = 256, .dt = .float32, .expect_both_ok = true },
+        .{ .name = "q_h256_rf_bf16_k5120_ok", .m = 512, .k = 5120, .h = 256, .b = 0, .dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "q_h256_rf_bf16_k16384_ok", .m = 64, .k = 16384, .h = 256, .b = 0, .dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "q_h256_rf_f32_k2304_ok", .m = 16, .k = 2304, .h = 256, .b = 0, .dt = .float32, .expect_both_ok = true },
+        .{ .name = "q_h64_rf_f32_k1152_ok", .m = 16, .k = 1152, .h = 64, .b = 0, .dt = .float32, .expect_both_ok = true },
+        .{ .name = "q_r0_rf_bf16_k256_ok", .m = 16, .k = 256, .h = 0, .b = 0, .dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "q_r0_rf_bf16_k64_ok", .m = 16, .k = 64, .h = 0, .b = 0, .dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "q_r0_rf_f32_k192_ok", .m = 16, .k = 192, .h = 0, .b = 0, .dt = .float32, .expect_both_ok = true },
+        .{ .name = "q_rot_b256_bf16_bf16_ok", .m = 64, .k = 2048, .h = 256, .b = 256, .dt = .bfloat16, .rot_dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "q_rot_b256_bf16_f32_ok", .m = 64, .k = 2048, .h = 256, .b = 256, .dt = .bfloat16, .rot_dt = .float32, .expect_both_ok = true },
+        .{ .name = "q_rot_rf_bf16_bf16_ok", .m = 64, .k = 2048, .h = 256, .b = 0, .dt = .bfloat16, .rot_dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "q_rot_rf_bf16_f32_ok", .m = 64, .k = 2048, .h = 256, .b = 0, .dt = .bfloat16, .rot_dt = .float32, .expect_both_ok = true },
+        // M = 65535 / 65536 (both accepted at K=256 since 65536 * 256 <= u32 max)
+        .{ .name = "q_m65535_k256_ok", .m = 65535, .k = 256, .h = 256, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "q_m65536_k256_ok", .m = 65536, .k = 256, .h = 256, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
+        // Shared refusals
+        .{ .name = "q_m0_bad", .m = 0, .k = 256, .h = 256, .b = 256, .dt = .bfloat16 },
+        .{ .name = "q_m_over_max_bad", .m = v1.max_k * 129, .k = 256, .h = 256, .b = 256, .dt = .bfloat16 },
+        .{ .name = "q_k63_under", .m = 4, .k = 63, .h = 0, .b = 0, .dt = .bfloat16 },
+        .{ .name = "q_k128_h256_bad", .m = 4, .k = 128, .h = 256, .b = 0, .dt = .bfloat16 },
+        .{ .name = "q_k65535_nonmul", .m = 1, .k = 65535, .h = 0, .b = 0, .dt = .bfloat16 },
+        .{ .name = "q_k65600_over", .m = 1, .k = 65600, .h = 0, .b = 0, .dt = .bfloat16 },
+        .{ .name = "q_h512_over", .m = 4, .k = 512, .h = 512, .b = 0, .dt = .bfloat16 },
+        .{ .name = "q_f16_in_bad", .m = 4, .k = 256, .h = 256, .b = 256, .dt = .float16 },
+        .{ .name = "q_rot_f16_out_bad", .m = 4, .k = 256, .h = 256, .b = 256, .dt = .bfloat16, .rot_dt = .float16 },
+        // Deliberate Option-B / K<=16384 / alignment differences
+        .{ .name = "q_h128_rf_dropped", .m = 4, .k = 256, .h = 128, .b = 0, .dt = .bfloat16 },
+        .{ .name = "q_h32_rf_dropped", .m = 4, .k = 256, .h = 32, .b = 0, .dt = .bfloat16 },
+        .{ .name = "q_h64_b64_dropped", .m = 4, .k = 256, .h = 64, .b = 64, .dt = .bfloat16 },
+        .{ .name = "q_h256_b128_dropped", .m = 4, .k = 256, .h = 256, .b = 128, .dt = .bfloat16 },
+        .{ .name = "q_h64_rf_bf16_dropped", .m = 4, .k = 256, .h = 64, .b = 0, .dt = .bfloat16 },
+        .{ .name = "q_rot_f32_in_dropped", .m = 4, .k = 256, .h = 256, .b = 256, .dt = .float32, .rot_dt = .bfloat16 },
+        .{ .name = "q_rot_h0_dropped", .m = 4, .k = 256, .h = 0, .b = 256, .dt = .bfloat16, .rot_dt = .bfloat16 },
+        .{ .name = "q_k16448_over_16k", .m = 1, .k = 16448, .h = 0, .b = 0, .dt = .bfloat16 },
+        .{ .name = "q_k16640_over_16k", .m = 1, .k = 16640, .h = 256, .b = 0, .dt = .bfloat16 },
+        .{ .name = "q_k65536_over_16k", .m = 1, .k = 65536, .h = 256, .b = 0, .dt = .bfloat16 },
+        .{ .name = "q_unaligned_x_rr8", .m = 4, .k = 256, .h = 256, .b = 256, .dt = .bfloat16, .x_off = 2 },
+    };
+
+    var outcomes: [specs.len]rg.GridOutcome = undefined;
+    for (specs, 0..) |s, idx| {
+        const x_sh = [_]i32{ s.m, s.k };
+        const fmt: bf64.Format = .{
+            .h = s.h,
+            .scale = if (s.b == 0) .row else .block,
+            .b = s.b,
+            .wrow = false,
+        };
+        const v1_why = if (s.rot_dt) |rdt|
+            v1.refusalQuantWithRot(&x_sh, s.dt, fmt, rdt)
+        else
+            v1.refusalQuant(&x_sh, s.dt, fmt);
+        const s_sh_rf = [_]i32{s.m};
+        const nb: i32 = if (s.b == 0) 1 else @max(@divTrunc(s.k, @as(i32, @intCast(s.b))), 1);
+        const s_sh_blk = [_]i32{ nb, s.m };
+        const facts: oc.Facts(f3.QuantF3Arg) = .init(.{
+            .x = makeFacts(&x_sh, s.dt, 1, s.x_off),
+            .q = makeFacts(&x_sh, .int8, 2, 0),
+            .s = makeFacts(if (s.b == 0) &s_sh_rf else &s_sh_blk, .float32, 3, 0),
+            .x_rot = if (s.rot_dt) |rdt| makeFacts(&x_sh, rdt, 4, 0) else null,
+        });
+        const v2_res = oc.validate(&f3.QUANT_F3_CONTRACT, .metal, &facts, .{
+            .h_val = s.h,
+            .b_val = s.b,
+            .fast_mode = s.fast_mode,
+        });
+        outcomes[idx] = mkCase(s.name, v1_why, v2_res);
+        if (s.expect_both_ok) {
+            try std.testing.expect(outcomes[idx].v1_ok and outcomes[idx].v2_ok);
+        }
+    }
+
+    const allowed = [_]rg.AllowedDiff{
+        .{ .name = "q_h128_rf_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: H=128 has zero callers across Qwen4/DeepSeek/Inkling2" },
+        .{ .name = "q_h32_rf_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: H=32 has zero callers" },
+        .{ .name = "q_h64_b64_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: B=64 has zero runtime quantizeI8 callers" },
+        .{ .name = "q_h256_b128_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: B=128 has zero callers" },
+        .{ .name = "q_h64_rf_bf16_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: Inkling2 I8-H64-RF calls quantizeI8 with f32 weights only" },
+        .{ .name = "q_rot_f32_in_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: quantizeI8WithRot callers pass bf16 activations only" },
+        .{ .name = "q_rot_h0_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: quantizeI8WithRot callers use H=256 only" },
+        .{ .name = "q_k16448_over_16k", .v1_ok = true, .v2_ok = false, .reason = "K > 16384 refused (0 callers; single-pass 0-alloca register cap)" },
+        .{ .name = "q_k16640_over_16k", .v1_ok = true, .v2_ok = false, .reason = "K > 16384 refused (0 callers; single-pass 0-alloca register cap)" },
+        .{ .name = "q_k65536_over_16k", .v1_ok = true, .v2_ok = false, .reason = "K > 16384 refused (0 callers; single-pass 0-alloca register cap)" },
+        .{ .name = "q_unaligned_x_rr8", .v1_ok = true, .v2_ok = false, .reason = "v2 enforces 16-byte alignment for vectorized uint4 load" },
+    };
+    try rg.checkRefusalGrid(&outcomes, &allowed);
+}
+
+test "refusal-parity F3: RotateHint8 H=64 and H=256 boundary grid + frozen table emitter" {
+    const Case = struct {
+        name: []const u8,
+        m: i32,
+        k: i32,
+        h: i32,
+        x_dt: v1.DType,
+        o_dt: v1.DType,
+        x_off: usize = 0,
+        expect_both_ok: bool = false,
+    };
+    const specs = [_]Case{
+        // Control rows
+        .{ .name = "rot_h64_k64_bf16_ok", .m = 1, .k = 64, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "rot_h64_k1152_f16_ok", .m = 16, .k = 1152, .h = 64, .x_dt = .bfloat16, .o_dt = .float16, .expect_both_ok = true },
+        .{ .name = "rot_h64_k16384_f32_ok", .m = 4, .k = 16384, .h = 64, .x_dt = .bfloat16, .o_dt = .float32, .expect_both_ok = true },
+        .{ .name = "rot_h256_k2048_bf16_ok", .m = 16, .k = 2048, .h = 256, .x_dt = .bfloat16, .o_dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "rot_h256_m65535_k256_ok", .m = 65535, .k = 256, .h = 256, .x_dt = .bfloat16, .o_dt = .bfloat16, .expect_both_ok = true },
+        .{ .name = "rot_h256_m65536_k256_ok", .m = 65536, .k = 256, .h = 256, .x_dt = .bfloat16, .o_dt = .bfloat16, .expect_both_ok = true },
+        // Shared refusals
+        .{ .name = "rot_m0_bad", .m = 0, .k = 64, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16 },
+        .{ .name = "rot_h32_under", .m = 1, .k = 64, .h = 32, .x_dt = .bfloat16, .o_dt = .bfloat16 },
+        .{ .name = "rot_h512_over", .m = 1, .k = 512, .h = 512, .x_dt = .bfloat16, .o_dt = .bfloat16 },
+        .{ .name = "rot_k63_under", .m = 1, .k = 63, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16 },
+        .{ .name = "rot_k65535_nonmul", .m = 1, .k = 65535, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16 },
+        .{ .name = "rot_k65600_over", .m = 1, .k = 65600, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16 },
+        .{ .name = "rot_i8_out_bad", .m = 1, .k = 64, .h = 64, .x_dt = .bfloat16, .o_dt = .int8 },
+        // Deliberate Option-B / K<=16384 / alignment differences
+        .{ .name = "rot_h128_dropped", .m = 1, .k = 128, .h = 128, .x_dt = .bfloat16, .o_dt = .bfloat16 },
+        .{ .name = "rot_f16_in_dropped", .m = 1, .k = 64, .h = 64, .x_dt = .float16, .o_dt = .bfloat16 },
+        .{ .name = "rot_f32_in_dropped", .m = 1, .k = 256, .h = 256, .x_dt = .float32, .o_dt = .float32 },
+        .{ .name = "rot_h64_k16448_over_16k", .m = 1, .k = 16448, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16 },
+        .{ .name = "rot_h256_k65536_over_16k", .m = 1, .k = 65536, .h = 256, .x_dt = .bfloat16, .o_dt = .bfloat16 },
+        .{ .name = "rot_h64_unaligned_x", .m = 1, .k = 64, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16, .x_off = 2 },
+    };
+
+    var outcomes: [specs.len]rg.GridOutcome = undefined;
+    for (specs, 0..) |s, idx| {
+        const x_sh = [_]i32{ s.m, s.k };
+        const v1_why = v1.refusalRotateHint8(&x_sh, s.x_dt, s.h, s.o_dt);
+        const facts: oc.Facts(f3.RotHArg) = .init(.{
+            .x = makeFacts(&x_sh, s.x_dt, 1, s.x_off),
+            .x_rot = makeFacts(&x_sh, s.o_dt, 2, 0),
+        });
+        const v2_res = oc.validate(&f3.HINT8_ROT_H_CONTRACT, .metal, &facts, @intCast(s.h));
+        outcomes[idx] = mkCase(s.name, v1_why, v2_res);
+        if (s.expect_both_ok) {
+            try std.testing.expect(outcomes[idx].v1_ok and outcomes[idx].v2_ok);
+        }
+    }
+
+    const allowed = [_]rg.AllowedDiff{
+        .{ .name = "rot_h128_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: H=128 has zero rotateHint8 callers" },
+        .{ .name = "rot_f16_in_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: zero rotateHint8 callers pass f16 input" },
+        .{ .name = "rot_f32_in_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: zero rotateHint8 callers pass f32 input" },
+        .{ .name = "rot_h64_k16448_over_16k", .v1_ok = true, .v2_ok = false, .reason = "K > 16384 refused (0 callers; constant sign LUT domain)" },
+        .{ .name = "rot_h256_k65536_over_16k", .v1_ok = true, .v2_ok = false, .reason = "K > 16384 refused (0 callers; constant sign LUT domain)" },
+        .{ .name = "rot_h64_unaligned_x", .v1_ok = true, .v2_ok = false, .reason = "v2 enforces 4-byte alignment for vec<bfloat,2> load" },
+    };
+    try rg.checkRefusalGrid(&outcomes, &allowed);
+
+    // Verify frozen-table emission from live v1 outcomes
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try rg.writeFrozenTable(&aw.writer, "F3_ROTATE_FROZEN", &outcomes);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "rot_h64_k1152_f16_ok") != null);
+}
