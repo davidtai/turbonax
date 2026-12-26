@@ -1,6 +1,6 @@
 # hint4l_moe_decode_s2_core
 
-`Hint4lMoeDecodeS2WsumInlineSharedCore` computes the HINT4L-G16 expert stage-2 projection for a small decode batch. For each token it multiplies the rotated BF16 activations by the 4-bit down weights of the token's top-8 experts, weights each expert result by the routing score, adds the weighted shared-expert INT8 result times the sigmoid of the shared gate, and writes one BF16 row of 2048 values per token. It is the v2 form of v1 `hint4l_moe_gemv_stage2_wsum_inline_shared` (`HINT4_MOE_MODE == 3`, `WITH_SHARED == 2`, `INLINE_ACT_ROT == 0`, `ROWS_SG == 1`, `GROUP_SIZE == 16`) for M = 1, 2 and 3. It is a KGDAG map core; the same file holds its loader constants, the M-policy hooks and the BF16 store.
+`Hint4lMoeDecodeS2WsumInlineSharedCore` computes the HINT4L-G16 expert stage-2 projection for a small decode batch. For each token it multiplies the rotated BF16 activations by the 4-bit down weights of the token's top-8 experts, weights each expert result by the routing score, adds the weighted shared-expert INT8 result times the sigmoid of the shared gate, and writes one BF16 row of 2048 values per token. It is the v2 form of v1 `hint4l_moe_gemv_stage2_wsum_inline_shared` (`HINT4_MOE_MODE == 3`, `WITH_SHARED == 2`, `INLINE_ACT_ROT == 0`, `ROWS_SG == 1`, `GROUP_SIZE == 16`) for M = 1, 2 and 3. It is a KGDAG map core; the same file holds its loader constants, the M-policy hooks and the BF16 store. `Hint4lMoeDecodeS2RowsCore` in the same file runs its sums for M = 4 to 8.
 
 ## Graph
 
@@ -89,9 +89,19 @@ The three graphs declare no scalar operands and have no params binding (`assertZ
 - `host: generated served-dispatch table invariants and coverage accounting` in `tests/gpu_served_dispatch_gate.zig`.
 - The all-shader AIR lint in `tools/turbonax_air_check.zig` compiles the three generated shaders.
 
+## Drafted check steps: `Hint4lMoeDecodeS2RowsCore`, M = 4 to 8
+
+The graphs `nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16` to `_m8_bf16` run the same sums for the 4 to 8 rows of a drafted check step in one launch, so that every row has the bits of the M=1 graph.
+
+- The policy hooks are `Stage2DecodeM4Hook` to `Stage2DecodeM8Hook`. Buffers, grid, threadgroup, threadgroup memory and dispatcher are those of M = 1 to 3; `stage2BundleForM` picks the graph.
+- The routed path is the shared function `qs_h4_s2_run_routed_token`, called once per row. The shared path is the arithmetic of the M = 1 to 3 core. Its weights are read once and used for all rows.
+- `ex_tg_s` and `sc_tg_s` have 64 entries, which is the limit of `M * 8`. The header checks it at compile time.
+- `act_rot` must hold the routed pairs in rows `0..M*8` and the shared expert in rows `M*8..M*9`, as `Hint4lMoeGroupedS1Core` and `Hint4lMoeDecodeS1SharedRowsCore` write them after the activation.
+- Test: `gpu-hint4l-check-rows: all stages have plain decode's bits, and repeat them` in `tests/gpu_hint4l_check_rows_test.zig`, for 4 to 8 rows, 0 to 8 experts in common, 20 runs each.
+
 ## Limits
 
-- `M` must be 1, 2 or 3. M = 0 or M = 4 or more is refused.
+- `M` must be 1 to 8. M = 0 or M = 9 or more is refused. The exact kernels (`stage2ExactBundleForM`) still take 1 to 3.
 - `E` must be 1 to 256 (`SUPPORTED_EXPERTS`). Every other shape is fixed: `INTER = 512`, `K_OUT = 2048`, top-K = 8.
 - Byte offsets: `act_rot`, `w_dn` and `ms_dn` 8-byte aligned; `w_sdn` 16-byte aligned.
 - `stage2BundleForM` reads M from `out.shape[0]`; the contract checks `out.shape[0]` against `M` derived there, and `act_rot.shape[0]` must be `9 * M`.
