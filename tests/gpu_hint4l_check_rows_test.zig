@@ -7,6 +7,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const nax_int8 = @import("turbonax_nax_int8");
+const harness = @import("gpu_gate_harness.zig");
 
 const dec = nax_int8.hint4l_moe_decode;
 const E = 64;
@@ -331,6 +332,90 @@ test "gpu-hint4l-check-rows: all stages have plain decode's bits, and repeat the
         }
     }
     try std.testing.expect(!failed);
+}
+
+test "gpu-hint4l-check-rows: another sum order in the shared expert's stage 1 is seen" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    var arena = try ctx.createArena(192 * 1024 * 1024);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x84_7003);
+    const r = prng.random();
+    const w = try Weights.init(&arena, r, .random);
+
+    const M = 8;
+    const x = try arena.allocTensor(&.{ M, 2048 }, .bfloat16);
+    fillX(x, r, .random);
+    // Large products that cancel: the rest of each sum depends on the order in which the kernel adds.
+    const xs = x.hostSlice(u16).?;
+    const ws = w.sgu_w.hostSlice(i8).?;
+    @memset(w.sgu_s.hostSlice(f32).?, 1.0 / 2048.0);
+    for (0..1016) |k| {
+        for (0..1024) |n| ws[n * 2048 + k + 1024] = ws[n * 2048 + k];
+        for (0..M) |row| {
+            const v = (r.float(f32) * 2.0 - 1.0) * 30000.0;
+            xs[row * 2048 + k] = qs.f32ToBf16(v);
+            xs[row * 2048 + k + 1024] = qs.f32ToBf16(-v);
+        }
+    }
+
+    const want = try harness.allocGuardedTensor(&arena, &.{ M, 1024 }, .bfloat16, false);
+    const got = try harness.allocGuardedTensor(&arena, &.{ M, 1024 }, .bfloat16, true);
+    const inds = try arena.allocTensor(&.{M * TOPK}, .uint32);
+    fillInds(inds.hostSlice(u32).?, 0);
+    const y1 = try arena.allocTensor(&.{ M * (TOPK + 1), 1024 }, .bfloat16);
+    {
+        var step = try Step.begin(&ctx);
+        for (0..M) |row| {
+            _ = try dec.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, &step.enc, .{
+                .x_rot = try view(x, row * 2048 * 2, &.{ 1, 2048 }, .bfloat16),
+                .w = w.gu_w,
+                .ms = w.gu_m,
+                .ws = w.gu_s,
+                .inds = try view(inds, row * TOPK * 4, &.{TOPK}, .uint32),
+                .w_sgu = w.sgu_w,
+                .ws_sgu = w.sgu_s,
+                .y = try view(y1, row * (TOPK + 1) * 1024 * 2, &.{ TOPK + 1, 1024 }, .bfloat16),
+            });
+        }
+        try step.end();
+    }
+    for (0..M) |row| {
+        @memcpy(want.view.hostSlice(u16).?[row * 1024 ..][0..1024], y1.hostSlice(u16).?[(row * (TOPK + 1) + TOPK) * 1024 ..][0..1024]);
+    }
+
+    const bundle = dec.HINT4L_DECODE_S1_SHARED_ROWS_BUNDLE;
+    const spec: dec.Hint4lDecodeS1SharedRowsSpec = .{ .x_rot = x, .w_sgu = w.sgu_w, .ws_sgu = w.sgu_s, .y = got.view };
+    // The suite first runs the kernel as it is, which must have plain decode's bits on this input too.
+    try harness.runGpuMutantSuite(
+        dec.Hint4lDecodeS1SharedRowsSpec,
+        alloc,
+        &ctx,
+        "hint4l_s1_shared_rows",
+        bundle.fn_name_z,
+        bundle.msl_source orelse return error.MissingMslSource,
+        bundle.math_mode,
+        &.{.{ .name = "y", .v1 = want, .v2 = got }},
+        &.{.{
+            .patch = .{
+                .name = "exact_variant_of_the_shared_hook",
+                .site_class = .reduction,
+                .needle = "template maybe_run_shared<false>(",
+                .replacement = "template maybe_run_shared<true>(",
+            },
+            .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+        }},
+        spec,
+        struct {
+            fn run(c: *qs.Context, pso: qs.Pipeline, s: dec.Hint4lDecodeS1SharedRowsSpec) !void {
+                var step = try Step.begin(c);
+                _ = try dec.encodeHint4lMoeDecodeS1SharedRowsWithPso(&step.enc, pso, s);
+                try step.end();
+            }
+        }.run,
+    );
 }
 
 /// The upper half of each row of the kernels' weight table; the lower half is its mirror image.

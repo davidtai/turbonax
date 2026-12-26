@@ -440,9 +440,18 @@ pub fn encodeHint4lMoeDecodeS1SharedRows(
     enc: *qs.Encoder,
     spec: Hint4lDecodeS1SharedRowsSpec,
 ) dispatch.DispatchError!dispatch.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const pso = try pipelines.getOrCompileBundle(dev, HINT4L_DECODE_S1_SHARED_ROWS_BUNDLE);
+    return encodeHint4lMoeDecodeS1SharedRowsWithPso(enc, pso, spec);
+}
+
+pub fn encodeHint4lMoeDecodeS1SharedRowsWithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: Hint4lDecodeS1SharedRowsSpec,
+) dispatch.DispatchError!dispatch.DispatchResult {
     const root = graphs.graph_nax_int8_hint4l_moe_gemv_s1_shared_rows_sgs2_r2_bf16.single;
     comptime assertZeroParams(root);
-    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     const facts: op_contract.Facts(Hint4lDecodeS1SharedRowsArg) = .init(.{
         .x_rot = spec.x_rot.facts(),
         .w_sgu = spec.w_sgu.facts(),
@@ -450,7 +459,6 @@ pub fn encodeHint4lMoeDecodeS1SharedRows(
         .y = spec.y.facts(),
     });
     const v = try op_contract.validate(&HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT, .metal, &facts, {});
-    const pso = try pipelines.getOrCompileBundle(dev, HINT4L_DECODE_S1_SHARED_ROWS_BUNDLE);
     const tg: [3]u32 = .{ 32, S1_SGS, 1 };
     if (pso.max_tg_threads < tg[0] * tg[1]) return error.InvalidShape;
     const grid: [3]u32 = .{ 1, S1_N_BLOCKS, v.dims };

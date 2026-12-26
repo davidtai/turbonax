@@ -1292,23 +1292,36 @@ pub fn build(b: *std.Build) void {
     gpu_issue38_parity_step.dependOn(&run_issue38_parity.step);
 
     // qwen4#84: the HINT4L experts of a check step of 4 to 8 rows against plain decode, one row at a time.
+    const hint4l_check_rows_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_hint4l_check_rows_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
     const hint4l_check_rows_test = addStrictTest(b, .{
-        .name = "turbonax-hint4l-check-rows",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/gpu_hint4l_check_rows_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = qs_mod },
-                .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
-            },
-        }),
+        .name = "turbonax-hint4l-check-rows-parity",
+        .root_module = hint4l_check_rows_mod,
         .filters = &.{"gpu-hint4l-check-rows:"},
     });
-    b.step("gpu-hint4l-check-rows-compile", "Compile gpu-hint4l-check-rows without running it").dependOn(&b.addInstallArtifact(hint4l_check_rows_test, .{}).step);
+    b.step("gpu-hint4l-check-rows-parity-compile", "Compile gpu-hint4l-check-rows-parity without running it").dependOn(&b.addInstallArtifact(hint4l_check_rows_test, .{}).step);
     const run_hint4l_check_rows = b.addRunArtifact(hint4l_check_rows_test);
     run_hint4l_check_rows.has_side_effects = true;
-    b.step("gpu-hint4l-check-rows", "Run the HINT4L experts of 4 to 8 rows against plain decode, bit for bit (qwen4#84)").dependOn(&run_hint4l_check_rows.step);
+    b.step("gpu-hint4l-check-rows-parity", "Run the HINT4L experts of 4 to 8 rows against plain decode, bit for bit, + 1 GPU mutant (qwen4#84)").dependOn(&run_hint4l_check_rows.step);
+
+    // The HINT4L decode kernels of 1 to 3 rows against v1.
+    const hint4l_decode_parity_test = addStrictTest(b, .{
+        .name = "turbonax-hint4l-decode-parity",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-hint4l-decode-parity:"},
+    });
+    b.step("gpu-hint4l-decode-parity-compile", "Compile gpu-hint4l-decode-parity without running it").dependOn(&b.addInstallArtifact(hint4l_decode_parity_test, .{}).step);
+    const run_hint4l_decode_parity = b.addRunArtifact(hint4l_decode_parity_test);
+    run_hint4l_decode_parity.has_side_effects = true;
+    b.step("gpu-hint4l-decode-parity", "Run the HINT4L decode kernels of 1 to 3 rows against v1, bit for bit, + 6 GPU mutants (no timing)").dependOn(&run_hint4l_decode_parity.step);
 
     // PR #15 DFlash2 + M=4..8 MoE + GDN linear/tree verify + Q2 LM-head GPU gate
     // (100% self-contained: verbatim served 14487ec6 Metal snippets are SHA-256 pinned in tests/data/v1_dflash2_14487ec6/)
@@ -2050,6 +2063,7 @@ pub fn build(b: *std.Build) void {
         qsa_decode_tree_mod,
         oq4e_gdn_attn_lm_mod,
         oq4e_verify_parity_mod,
+        hint4l_check_rows_mod,
     }) |gate_mod| {
         gate_mod.addImport("microbench_core", mb_core_mod);
     }

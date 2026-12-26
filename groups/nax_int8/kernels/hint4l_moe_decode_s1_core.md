@@ -94,7 +94,7 @@ A drafted check step of 4 to 8 rows must give every row the bits of plain decode
 - Buffers: `x_rot [M, 2048]` BF16 (16-byte aligned), `w_sgu [1024, 2048]` INT8 (16-byte aligned), `ws_sgu [8, 1024]` FP32, `y [M, 1024]` BF16. No scalar parameters: M is the grid's `z`, 1 to 8.
 - Grid `(1, 256, M)`, threadgroup `(32, 2, 1)`, no threadgroup memory, no barrier. Math mode: the default of the generator, `mlx_safe`.
 - Zig dispatcher: `encodeHint4lMoeDecodeS1SharedRows` with `HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT` in `groups/nax_int8/src/hint4l_moe_decode.zig`.
-- Tests: `gpu-hint4l-check-rows: ...` in `tests/gpu_hint4l_check_rows_test.zig` compares the routed and the shared path with this file's M=1 kernel, bit for bit, on random values and on sums half way between two BF16 values. `host: HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT accepts 1 to 8 rows and refuses wrong shapes and offsets`.
+- Tests: `gpu-hint4l-check-rows: ...` in `tests/gpu_hint4l_check_rows_test.zig` compares the routed and the shared path with this file's M=1 kernel, bit for bit, on random values and on sums half way between two BF16 values. A GPU mutant that takes the exact variant of the shared hook must differ. Step: `gpu-hint4l-check-rows-parity`. `host: HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT accepts 1 to 8 rows and refuses wrong shapes and offsets`.
 
 ## Limits
 
