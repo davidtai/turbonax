@@ -127,6 +127,7 @@ const AirLintError = error{
     StackAllocaBudgetExceeded,
     StackAllocaTypeMismatch,
     ScratchCoopTensorInLoop,
+    CoopTensorAnalysisCapacityExceeded,
     FastMathLeakInPreciseShader,
     FastMathMissingInFastShader,
 };
@@ -2894,10 +2895,11 @@ fn analyzeCoopTensorsInEntry(
     entry_body: []const u8,
     metrics: *AirLintMetrics,
     first_scratch_out: *[]const u8,
-) void {
-    const MAX_BBS = 512;
-    const MAX_CTS = 64;
-    const MAX_PTRS = 256;
+    overflow_detail_out: *[]const u8,
+) AirLintError!void {
+    const MAX_BBS = 2048;
+    const MAX_CTS = 512;
+    const MAX_HW_TOKENS = 2048;
 
     var bb_labels: [MAX_BBS][]const u8 = undefined;
     var bb_in_loop: [MAX_BBS]bool = @splat(false);
@@ -2908,21 +2910,27 @@ fn analyzeCoopTensorsInEntry(
     var ct_is_hw: [MAX_CTS]bool = @splat(false);
     var ct_count: usize = 0;
 
-    var ptr_names: [MAX_PTRS][]const u8 = undefined;
-    var ptr_ct_idx: [MAX_PTRS]u8 = undefined;
-    var ptr_count: usize = 0;
+    // Track only SSA tokens consumed by hardware NAX ops (`run_cooperative`,
+    // `cooperative_tensor_load`, `cooperative_tensor_store`) plus any bitcast sources feeding
+    // them, so unrolled NAX GEMMs with thousands of element `get_element_pointer` calls do not
+    // overflow before the whole-tensor `-1` operand pointers are reached.
+    // Every fixed table fails closed with `CoopTensorAnalysisCapacityExceeded` on overflow.
+    var hw_tokens: [MAX_HW_TOKENS][]const u8 = undefined;
+    var hw_token_count: usize = 0;
 
-    // Pass 1: discover BBs, backedges (loops), cooperative_tensor_init vars, and derived ptrs.
+    // Pass 1: discover BBs, backedges (loops), cooperative_tensor_init vars, and HW op tokens.
     var cur_bb: usize = 0;
     var it1 = std.mem.splitScalar(u8, entry_body, '\n');
     while (it1.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (extractBbLabel(line)) |lbl| {
-            if (bb_count < MAX_BBS) {
-                cur_bb = bb_count;
-                bb_labels[bb_count] = lbl;
-                bb_count += 1;
+            if (bb_count >= MAX_BBS) {
+                overflow_detail_out.* = "MAX_BBS";
+                return error.CoopTensorAnalysisCapacityExceeded;
             }
+            cur_bb = bb_count;
+            bb_labels[bb_count] = lbl;
+            bb_count += 1;
             continue;
         }
         const trimmed = std.mem.trimStart(u8, line, " \t");
@@ -2951,62 +2959,118 @@ fn analyzeCoopTensorsInEntry(
                         break;
                     }
                 }
-                if (!found and ct_count < MAX_CTS) {
+                if (!found) {
+                    if (ct_count >= MAX_CTS) {
+                        overflow_detail_out.* = "MAX_CTS";
+                        return error.CoopTensorAnalysisCapacityExceeded;
+                    }
                     ct_vars[ct_count] = ct;
                     ct_count += 1;
                 }
             }
-        } else if (std.mem.indexOf(u8, line, "cooperative_tensor_get_element_pointer(") != null) {
-            if (extractLeadingSsaDef(line)) |ret_var| {
-                if (extractFirstPtrSsaArg(line, "cooperative_tensor_get_element_pointer(")) |ct| {
-                    for (ct_vars[0..ct_count], 0..) |v, ci| {
-                        if (std.mem.eql(u8, v, ct) and ptr_count < MAX_PTRS) {
-                            ptr_names[ptr_count] = ret_var;
-                            ptr_ct_idx[ptr_count] = @intCast(ci);
-                            ptr_count += 1;
-                            break;
-                        }
-                    }
-                }
-            }
-        } else if (extractBitcastSrcSsa(line)) |src| {
-            if (extractLeadingSsaDef(line)) |dst| {
-                for (ptr_names[0..ptr_count], 0..) |pn, pi| {
-                    if (std.mem.eql(u8, pn, src) and ptr_count < MAX_PTRS) {
-                        ptr_names[ptr_count] = dst;
-                        ptr_ct_idx[ptr_count] = ptr_ct_idx[pi];
-                        ptr_count += 1;
+        } else if (std.mem.indexOf(u8, line, "run_cooperative") != null or
+            std.mem.indexOf(u8, line, "cooperative_tensor_load") != null or
+            std.mem.indexOf(u8, line, "cooperative_tensor_store") != null)
+        {
+            var pos: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, line, pos, '%')) |pidx| {
+                var end = pidx + 1;
+                while (end < line.len and isSsaNameChar(line[end])) : (end += 1) {}
+                const tok = line[pidx..end];
+                var seen = false;
+                for (hw_tokens[0..hw_token_count]) |ht| {
+                    if (std.mem.eql(u8, ht, tok)) {
+                        seen = true;
                         break;
                     }
                 }
+                if (!seen) {
+                    if (hw_token_count >= MAX_HW_TOKENS) {
+                        overflow_detail_out.* = "MAX_HW_TOKENS";
+                        return error.CoopTensorAnalysisCapacityExceeded;
+                    }
+                    hw_tokens[hw_token_count] = tok;
+                    hw_token_count += 1;
+                }
+                pos = end;
             }
         }
     }
 
     if (ct_count == 0) return;
 
-    // Pass 2: mark any cooperative_tensor used by a hardware NAX op (run/load/store).
+    // Pass 2a: propagate hardware-op tokens backward through bitcasts (bounded chain depth).
+    var round: usize = 0;
+    while (round < 4) : (round += 1) {
+        var added = false;
+        var it_bc = std.mem.splitScalar(u8, entry_body, '\n');
+        while (it_bc.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (extractBitcastSrcSsa(line)) |src| {
+                if (extractLeadingSsaDef(line)) |dst| {
+                    var dst_is_hw = false;
+                    for (hw_tokens[0..hw_token_count]) |ht| {
+                        if (std.mem.eql(u8, ht, dst)) {
+                            dst_is_hw = true;
+                            break;
+                        }
+                    }
+                    if (dst_is_hw) {
+                        var src_seen = false;
+                        for (hw_tokens[0..hw_token_count]) |ht| {
+                            if (std.mem.eql(u8, ht, src)) {
+                                src_seen = true;
+                                break;
+                            }
+                        }
+                        if (!src_seen) {
+                            if (hw_token_count >= MAX_HW_TOKENS) {
+                                overflow_detail_out.* = "MAX_HW_TOKENS";
+                                return error.CoopTensorAnalysisCapacityExceeded;
+                            }
+                            hw_tokens[hw_token_count] = src;
+                            hw_token_count += 1;
+                            added = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!added) break;
+    }
+
+    // Pass 2b: mark any cooperative_tensor used by a hardware NAX op directly or via get_element_pointer.
+    for (ct_vars[0..ct_count], 0..) |v, ci| {
+        for (hw_tokens[0..hw_token_count]) |ht| {
+            if (std.mem.eql(u8, v, ht)) {
+                ct_is_hw[ci] = true;
+                break;
+            }
+        }
+    }
     var it2 = std.mem.splitScalar(u8, entry_body, '\n');
     while (it2.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (std.mem.indexOf(u8, line, "run_cooperative") == null and
-            std.mem.indexOf(u8, line, "cooperative_tensor_load") == null and
-            std.mem.indexOf(u8, line, "cooperative_tensor_store") == null)
-        {
-            continue;
-        }
-        var pos: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, line, pos, '%')) |pidx| {
-            var end = pidx + 1;
-            while (end < line.len and isSsaNameChar(line[end])) : (end += 1) {}
-            const tok = line[pidx..end];
-            for (ct_vars[0..ct_count], 0..) |v, ci| {
-                if (std.mem.eql(u8, v, tok)) ct_is_hw[ci] = true;
+        if (std.mem.indexOf(u8, line, "cooperative_tensor_get_element_pointer(") != null) {
+            if (extractLeadingSsaDef(line)) |ret_var| {
+                var ret_is_hw = false;
+                for (hw_tokens[0..hw_token_count]) |ht| {
+                    if (std.mem.eql(u8, ht, ret_var)) {
+                        ret_is_hw = true;
+                        break;
+                    }
+                }
+                if (ret_is_hw) {
+                    if (extractFirstPtrSsaArg(line, "cooperative_tensor_get_element_pointer(")) |ct| {
+                        for (ct_vars[0..ct_count], 0..) |v, ci| {
+                            if (std.mem.eql(u8, v, ct)) {
+                                ct_is_hw[ci] = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            for (ptr_names[0..ptr_count], 0..) |pn, pi| {
-                if (std.mem.eql(u8, pn, tok)) ct_is_hw[ptr_ct_idx[pi]] = true;
-            }
-            pos = end;
         }
     }
 
@@ -3144,7 +3208,14 @@ fn lintShaderAir(
     }
 
     if (entry_start < entry_end) {
-        analyzeCoopTensorsInEntry(ir_text[entry_start..entry_end], &metrics, &first_scratch_coop);
+        var overflow_detail: []const u8 = "";
+        analyzeCoopTensorsInEntry(ir_text[entry_start..entry_end], &metrics, &first_scratch_coop, &overflow_detail) catch |err| {
+            if (diag_out) |d| {
+                d.metrics = metrics;
+                d.setDetail(overflow_detail);
+            }
+            return err;
+        };
     }
 
     if (metrics.user_alloca_count > metrics.user_alloca_budget) {
@@ -3795,6 +3866,10 @@ fn runAllShaderAirLint(
                         outcome.diag.detail(),
                     },
                 ),
+                error.CoopTensorAnalysisCapacityExceeded => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): cooperative_tensor analysis exceeded fixed cap {s} (fail-closed; raise cap before skipping blocks/tensors)\n",
+                    .{ spec.id, spec.math_mode.name(), outcome.diag.detail() },
+                ),
                 error.FastMathLeakInPreciseShader => std.debug.print(
                     "[turbonax-air-check] FAIL ({s}, {s}): fast-math op leaked into precise/safe shader (fp_fast={d}, first: {s})\n",
                     .{ spec.id, spec.math_mode.name(), outcome.diag.metrics.fp_fast, outcome.diag.detail() },
@@ -3884,6 +3959,10 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_generic_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp", .max_calls = 7, .reason = "existing integer min/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/gemm_gather/kernels/decoded_gather_core.qkh.hpp", .max_calls = 10, .reason = "8 integer min + 2 mlx_safe v1-exact SwiGLU clip min/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/gemm_gather/kernels/gather_qmm_nax_core.qkh.hpp", .max_calls = 29, .reason = "27 integer min/max + 2 mlx_safe v1-exact moe_act clip min/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/gemm_gather/kernels/mlx_gemm_nt_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/gemm_gather/kernels/narrow_gemm_n32_core.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/hc/kernels/hc_prefill_down_core.qkh.hpp", .max_calls = 6, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/hc/kernels/hc_silu_quant_rf_part_core.qkh.hpp", .max_calls = 5, .reason = "existing quant max/clamp; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/hc/kernels/hc_up_mix_prefill_from_h_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
@@ -4530,6 +4609,151 @@ test "turbonax-air-check: red-first mutant catches scratch cooperative_tensor_ge
         error.ScratchCoopTensorInLoop,
         lintShaderAir("dense_i8_narrow_16x64_sg4_bf16", "qs_fus__dense_i8_narrow_16x64_sg4_bf16", .mlx_safe, former_pin_ir, null),
     );
+}
+
+test "turbonax-air-check: high-unroll cooperative_tensor matmul2d::run_cooperative does not overflow ptr tracking" {
+    const allocator = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+
+    try buf.appendSlice(allocator, "define void @qs_fus__demo_unrolled_nax(i8 addrspace(1)* %x) #0 {\n");
+    try buf.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 0, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_a)\n");
+    try buf.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 1, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_b)\n");
+    try buf.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_c)\n");
+    try buf.appendSlice(allocator, "  br label %loop\nloop:\n");
+    // Emit >300 element pointer lookups before the `-1` whole-tensor operands fed to run_cooperative.
+    for (0..320) |i| {
+        try buf.print(
+            allocator,
+            "  %e{d} = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 0, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_a, i16 {d})\n",
+            .{ i, i % 8 },
+        );
+    }
+    try buf.appendSlice(allocator, "  %pa = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 0, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_a, i16 -1)\n");
+    try buf.appendSlice(allocator, "  %pb = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 1, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_b, i16 -1)\n");
+    try buf.appendSlice(allocator, "  %pc = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_c, i16 -1)\n");
+    try buf.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_run_cooperative_b16_b16_f32_v2(i8* %pa, i8* %pb, i8* %pc)\n");
+    try buf.appendSlice(allocator, "  br label %loop\n}\n");
+
+    const ok_m = try lintShaderAir("demo_unrolled_nax", "qs_fus__demo_unrolled_nax", .mlx_safe, buf.items, null);
+    try std.testing.expectEqual(@as(usize, 0), ok_m.scratch_coop_loop_get_ptr_count);
+
+    // Adding an unused scratch cooperative_tensor in the same high-unroll loop must still fail closed.
+    var bad: std.ArrayList(u8) = .empty;
+    defer bad.deinit(allocator);
+    try bad.appendSlice(allocator, "define void @qs_fus__demo_unrolled_nax(i8 addrspace(1)* %x) #0 {\n");
+    try bad.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 0, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_a)\n");
+    try bad.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch)\n");
+    try bad.appendSlice(allocator, "  br label %loop\nloop:\n");
+    for (0..300) |i| {
+        try bad.print(
+            allocator,
+            "  %e{d} = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 0, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_a, i16 {d})\n",
+            .{ i, i % 8 },
+        );
+    }
+    try bad.appendSlice(allocator, "  %ps = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch, i16 0)\n");
+    try bad.appendSlice(allocator, "  %pa = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 0, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_a, i16 -1)\n");
+    try bad.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_run_cooperative_b16_b16_f32_v2(i8* %pa)\n");
+    try bad.appendSlice(allocator, "  br label %loop\n}\n");
+
+    var diag: AirLintDiagnostic = .{};
+    try std.testing.expectError(
+        error.ScratchCoopTensorInLoop,
+        lintShaderAir("demo_unrolled_nax", "qs_fus__demo_unrolled_nax", .mlx_safe, bad.items, &diag),
+    );
+    try std.testing.expectEqualStrings("%ct_scratch", diag.detail());
+}
+
+test "turbonax-air-check: cooperative_tensor analysis fails closed on MAX_CTS, MAX_BBS, and MAX_HW_TOKENS overflow" {
+    const allocator = std.testing.allocator;
+
+    // Control: the same scratch tensor inside a small function is rejected as ScratchCoopTensorInLoop.
+    {
+        const ctrl_ir =
+            \\define void @qs_fus__demo_cap_ctrl(i8 addrspace(1)* %x) #0 {
+            \\  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch)
+            \\  br label %loop
+            \\loop:
+            \\  %ps = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch, i16 0)
+            \\  br label %loop
+            \\}
+            \\
+        ;
+        try std.testing.expectError(
+            error.ScratchCoopTensorInLoop,
+            lintShaderAir("demo_cap_ctrl", "qs_fus__demo_cap_ctrl", .mlx_safe, ctrl_ir, null),
+        );
+    }
+
+    // 1. 513th cooperative_tensor (> MAX_CTS = 512) with an in-loop scratch access must fail closed.
+    {
+        var ir: std.ArrayList(u8) = .empty;
+        defer ir.deinit(allocator);
+        try ir.appendSlice(allocator, "define void @qs_fus__demo_ct_cap(i8 addrspace(1)* %x) #0 {\n");
+        for (0..513) |i| {
+            try ir.print(
+                allocator,
+                "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_{d})\n",
+                .{i},
+            );
+        }
+        try ir.appendSlice(allocator, "  br label %loop\nloop:\n");
+        try ir.appendSlice(allocator, "  %ps = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_512, i16 0)\n");
+        try ir.appendSlice(allocator, "  br label %loop\n}\n");
+
+        var diag: AirLintDiagnostic = .{};
+        try std.testing.expectError(
+            error.CoopTensorAnalysisCapacityExceeded,
+            lintShaderAir("demo_ct_cap", "qs_fus__demo_ct_cap", .mlx_safe, ir.items, &diag),
+        );
+        try std.testing.expectEqualStrings("MAX_CTS", diag.detail());
+    }
+
+    // 2. Loop placed after 2048 basic blocks (> MAX_BBS = 2048) with a scratch tensor must fail closed.
+    {
+        var ir: std.ArrayList(u8) = .empty;
+        defer ir.deinit(allocator);
+        try ir.appendSlice(allocator, "define void @qs_fus__demo_bb_cap(i8 addrspace(1)* %x) #0 {\n");
+        try ir.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch)\n");
+        try ir.appendSlice(allocator, "  br label %bb0\n");
+        for (0..2048) |i| {
+            try ir.print(allocator, "bb{d}:\n  br label %bb{d}\n", .{ i, i + 1 });
+        }
+        try ir.appendSlice(allocator, "bb2048:\n");
+        try ir.appendSlice(allocator, "  %ps = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch, i16 0)\n");
+        try ir.appendSlice(allocator, "  br label %bb2048\n}\n");
+
+        var diag: AirLintDiagnostic = .{};
+        try std.testing.expectError(
+            error.CoopTensorAnalysisCapacityExceeded,
+            lintShaderAir("demo_bb_cap", "qs_fus__demo_bb_cap", .mlx_safe, ir.items, &diag),
+        );
+        try std.testing.expectEqualStrings("MAX_BBS", diag.detail());
+    }
+
+    // 3. > MAX_HW_TOKENS (2048) distinct SSA operands on run_cooperative lines must fail closed.
+    {
+        var ir: std.ArrayList(u8) = .empty;
+        defer ir.deinit(allocator);
+        try ir.appendSlice(allocator, "define void @qs_fus__demo_hw_cap(i8 addrspace(1)* %x) #0 {\n");
+        try ir.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_0)\n");
+        for (0..2049) |i| {
+            try ir.print(
+                allocator,
+                "  call void @__tensorops_impl_matmul2d_op_run_cooperative_b16_b16_f32_v2(i8* %hw_{d})\n",
+                .{i},
+            );
+        }
+        try ir.appendSlice(allocator, "  ret void\n}\n");
+
+        var diag: AirLintDiagnostic = .{};
+        try std.testing.expectError(
+            error.CoopTensorAnalysisCapacityExceeded,
+            lintShaderAir("demo_hw_cap", "qs_fus__demo_hw_cap", .mlx_safe, ir.items, &diag),
+        );
+        try std.testing.expectEqualStrings("MAX_HW_TOKENS", diag.detail());
+    }
 }
 
 test "turbonax-air-check: allows Metal function_constant air.static_init stub and rejects non-static-init _GLOBAL__sub_I_" {

@@ -12,6 +12,7 @@ const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const steel = sdk.nax_host.steel;
+const refusal = @import("refusal.zig");
 
 const A = mlx.mlx_array;
 
@@ -102,18 +103,23 @@ fn kernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-/// A type the launch reads and widens to float exactly as astype does (`static_cast<float>`).
-fn floatType(dt: mlx.mlx_dtype) bool {
-    return dt == .bfloat16 or dt == .float16 or dt == .float32;
+fn toRefusalDType(dt: mlx.mlx_dtype) refusal.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        else => .other,
+    };
 }
 
 /// `a` [M, K] and `b` [N, K] (2-D, K equal, each in a float type of its own): (M, N, K); null otherwise.
 pub fn shapeOf(a: A, b: A) ?[3]u32 {
-    if (!floatType(mlx.mlx_array_dtype(a)) or !floatType(mlx.mlx_array_dtype(b))) return null;
-    const as_ = mlx.getShape(a);
-    const bs = mlx.getShape(b);
-    if (as_.len != 2 or bs.len != 2 or as_[1] != bs[1] or as_[0] < 1 or bs[0] < 1 or as_[1] < 1) return null;
-    return .{ @intCast(as_[0]), @intCast(bs[0]), @intCast(as_[1]) };
+    return refusal.shapeOfDims(
+        toRefusalDType(mlx.mlx_array_dtype(a)),
+        toRefusalDType(mlx.mlx_array_dtype(b)),
+        mlx.getShape(a),
+        mlx.getShape(b),
+    );
 }
 
 /// The launch at tile `t`: y f32 [M, N] = a [M, K] b [N, K]^T, the MMA in `mma`, the accumulators rounded to `out_r` and
