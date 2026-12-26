@@ -472,6 +472,30 @@ pub fn build(b: *std.Build) void {
     const run_hc_unit = b.addRunArtifact(hc_unit_test);
     v2_step.dependOn(&run_hc_unit.step);
     step.dependOn(&run_hc_unit.step);
+
+    const ple_ext_refusal_test = b.addTest(.{
+        .name = "turbonax-ple-ext-refusal-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/ple_ext_refusal_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_hc", .module = hc_mod },
+                .{ .name = "refusal_grid", .module = refusal_grid_mod },
+                .{ .name = "v1_ple_refusal", .module = b.createModule(.{
+                    .root_source_file = b.path("src/qwen4/ple_refusal.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                }) },
+            },
+        }),
+        .filters = v2_filters,
+        .test_runner = group_test_runner,
+    });
+    const run_ple_ext_refusal = b.addRunArtifact(ple_ext_refusal_test);
+    v2_step.dependOn(&run_ple_ext_refusal.step);
+    step.dependOn(&run_ple_ext_refusal.step);
     const quant_unit_test = b.addTest(.{
         .name = "turbonax-quant-test",
         .root_module = quant_mod,
@@ -1009,6 +1033,42 @@ pub fn build(b: *std.Build) void {
     const run_hc_affine_prefill_gate = b.addRunArtifact(hc_affine_prefill_gate_test);
     run_hc_affine_prefill_gate.has_side_effects = true;
     gpu_hc_affine_prefill_gate_step.dependOn(&run_hc_affine_prefill_gate.step);
+
+    const ple_ext_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_ple_ext_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    ple_ext_gate_mod.addAnonymousImport("v1_ple_metal", .{ .root_source_file = b.path("src/qwen4/ple.metal") });
+    const ple_ext_parity_test = addStrictTest(b, .{
+        .name = "turbonax-ple-ext-parity",
+        .root_module = ple_ext_gate_mod,
+        .filters = &.{"gpu-ple-ext-parity:"},
+    });
+    const ple_ext_abba_test = addStrictTest(b, .{
+        .name = "turbonax-ple-ext-gate",
+        .root_module = ple_ext_gate_mod,
+        .filters = &.{"gpu-ple-ext-abba:"},
+    });
+    const gpu_ple_ext_compile_step = b.step("gpu-ple-ext-compile", "Compile extended PLE (19 caller-backed graphs) GPU parity and speed gates");
+    gpu_ple_ext_compile_step.dependOn(&b.addInstallArtifact(ple_ext_parity_test, .{}).step);
+    gpu_ple_ext_compile_step.dependOn(&b.addInstallArtifact(ple_ext_abba_test, .{}).step);
+
+    const gpu_ple_ext_parity_step = b.step("gpu-ple-ext-parity", "Run extended PLE 19-graph 0-ULP parity + ROW_MAP + 4 kernel mutants");
+    const run_ple_ext_parity = b.addRunArtifact(ple_ext_parity_test);
+    run_ple_ext_parity.has_side_effects = true;
+    gpu_ple_ext_parity_step.dependOn(&run_ple_ext_parity.step);
+
+    const gpu_ple_ext_gate_step = b.step("gpu-ple-ext-gate", "Run extended PLE 12-row standard microbench speed gate vs verbatim v1");
+    const run_ple_ext_abba = b.addRunArtifact(ple_ext_abba_test);
+    run_ple_ext_abba.has_side_effects = true;
+    gpu_ple_ext_gate_step.dependOn(&run_ple_ext_abba.step);
 
     const nax_bf16_moe_prefill_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_nax_bf16_moe_prefill_gate.zig"),
@@ -2171,6 +2231,7 @@ pub fn build(b: *std.Build) void {
         pr1_gate_mod,
         hc_affine_q8g64_gate_mod,
         hc_affine_prefill_gate_mod,
+        ple_ext_gate_mod,
         nax_bf16_moe_prefill_gate_mod,
         quant_gate_mod,
         hint8_convert_gate_mod,
