@@ -197,6 +197,9 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // MPP accumulators (`acc0..acc3[8]`, `BM_STEP=16, BN=64, NSG=4 -> CAP=8`; `tok_r0..3` scalarized to 0 allocas).
     .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", 4 },
     .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", 4 },
+    // L278 (`HINT4_MOE_MODE == 37`, `hint4l_moe_regdirect_s2_sorted`): verbatim v1 kernel body
+    // (`acc[8]`, `acc0[8]`, `acc1[8]`) kept untouched for identical AIR/speed; KGDAG refactor in #189.
+    .{ "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", 3 },
     // Branching-tree GDN verify (`L87/L85/L94/L114/L135/L202`, `LINEAR==0`): verbatim-v1-matched
     // single-pass recurrence arrays (`st[8][4]`, `kept[TL][8]`, `vt[8]`, `src/qwen4/epilogue.metal:2580-2765`).
     .{ "gdn_verify_1disp_fused_ab_tree_tl3_bf16", 3 },
@@ -289,6 +292,7 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_det5_hash_build", " = alloca i32," },
     .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16", " = alloca [8 x float]," },
