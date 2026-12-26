@@ -2016,6 +2016,31 @@ pub fn build(b: *std.Build) void {
     run_moe_det5_hover_guard_parity.has_side_effects = true;
     gpu_moe_det5_hover_guard_parity_step.dependOn(&run_moe_det5_hover_guard_parity.step);
 
+    // Dense-prefill AttnPrefillQkvPrepBf16 + DFlash2 circular-ring kv_norm_rope 0-ULP parity & mutant gate
+    const qkv_df2_ring_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qkv_df2_ring_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_dflash2", .module = dflash2_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    const qkv_df2_ring_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qkv-df2-ring-parity",
+        .root_module = qkv_df2_ring_parity_mod,
+        .filters = &.{"gpu-qkv-df2-ring-parity:"},
+    });
+    const gpu_qkv_df2_ring_compile_step = b.step("gpu-qkv-df2-ring-compile", "Compile AttnPrefillQkvPrepBf16 + DFlash2 circular-ring kv_norm_rope GPU parity gate without running");
+    gpu_qkv_df2_ring_compile_step.dependOn(&b.addInstallArtifact(qkv_df2_ring_parity_test, .{}).step);
+
+    const gpu_qkv_df2_ring_parity_step = b.step("gpu-qkv-df2-ring-parity", "Run AttnPrefillQkvPrepBf16 + DFlash2 circular-ring kv_norm_rope 0-ULP GPU parity + 5 live shader mutants");
+    const run_qkv_df2_ring_parity = b.addRunArtifact(qkv_df2_ring_parity_test);
+    run_qkv_df2_ring_parity.has_side_effects = true;
+    gpu_qkv_df2_ring_parity_step.dependOn(&run_qkv_df2_ring_parity.step);
+
     // Attach canonical `microbench_core` (or fail-closed stub when `-Dmicrobench` is omitted)
     // to every GPU gate test module so all speed gates share one timer interface.
     for ([_]*std.Build.Module{
@@ -2043,6 +2068,7 @@ pub fn build(b: *std.Build) void {
         qsa_decode_tree_mod,
         oq4e_gdn_attn_lm_mod,
         oq4e_verify_parity_mod,
+        qkv_df2_ring_parity_mod,
     }) |gate_mod| {
         gate_mod.addImport("microbench_core", mb_core_mod);
     }

@@ -30,11 +30,89 @@ struct Dflash2KvNormRopeLoader {
 struct Dflash2KvNormRopeStore {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_ring = false;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
         ctx.qs__op_k_out[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx] = v;
         return v;
     }
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE device bfloat* k_row_ptr(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        int gh,
+        int b_len,
+        int t
+    ) {
+        (void)p;
+        return reinterpret_cast<device bfloat*>(b.qs__op_k_out) +
+            (size_t(gh) * size_t(b_len) + size_t(t)) * size_t(128);
+    }
+
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE device bfloat* v_row_ptr(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        int vh,
+        int b_len,
+        int t
+    ) {
+        (void)p;
+        return reinterpret_cast<device bfloat*>(b.qs__op_v_out) +
+            (size_t(vh) * size_t(b_len) + size_t(t)) * size_t(128);
+    }
+#endif
+};
+
+struct Dflash2KvNormRopeRingStore {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool is_ring = true;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_k_ring[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx] = v;
+        return v;
+    }
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    // Contract enforces `write_start < ring_cap` and `b_len <= ring_cap`, so
+    // `write_start + t < 2 * ring_cap` and single-subtract wrap equals `(write_start + t) % ring_cap`.
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE uint ring_row(QS_PARAM_REF(Params) p, int t) {
+        const uint ring_cap = p.qs__op_ring_cap;
+        const uint raw = p.qs__op_write_start + uint(t);
+        const uint dst_row = (raw >= ring_cap) ? (raw - ring_cap) : raw;
+        return dst_row;
+    }
+
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE device bfloat* k_row_ptr(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        int gh,
+        int b_len,
+        int t
+    ) {
+        (void)b_len;
+        const uint dst_row = ring_row(p, t);
+        return reinterpret_cast<device bfloat*>(b.qs__op_k_ring) +
+            (size_t(gh) * size_t(p.qs__op_ring_cap) + size_t(dst_row)) * size_t(128);
+    }
+
+    template <typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE device bfloat* v_row_ptr(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        int vh,
+        int b_len,
+        int t
+    ) {
+        (void)b_len;
+        const uint dst_row = ring_row(p, t);
+        return reinterpret_cast<device bfloat*>(b.qs__op_v_ring) +
+            (size_t(vh) * size_t(p.qs__op_ring_cap) + size_t(dst_row)) * size_t(128);
+    }
+#endif
 };
 
 } // namespace qs_hooks
@@ -53,6 +131,7 @@ struct Dflash2KvNormRopeCore {
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace metal;
+        typedef typename Binding::store_t Store;
         constexpr int HKV = 2;
         constexpr int D = 128;
         constexpr int HALF = D / 2;
@@ -68,14 +147,12 @@ struct Dflash2KvNormRopeCore {
         const device bfloat* in_row = kv + size_t(t) * size_t(TOTAL_DIM) + size_t(gh) * size_t(D);
         if (gh >= HKV) {
             const int vh = gh - HKV;
-            device bfloat* dst = reinterpret_cast<device bfloat*>(b.qs__op_v_out) +
-                (size_t(vh) * size_t(b_len) + size_t(t)) * size_t(D);
+            device bfloat* dst = Store::v_row_ptr(b, p, vh, b_len, t);
             for (int i = lane; i < D; i += 32) dst[i] = in_row[i];
             return;
         }
         const device bfloat* k_norm = reinterpret_cast<const device bfloat*>(b.qs__op_k_norm);
-        device bfloat* dst = reinterpret_cast<device bfloat*>(b.qs__op_k_out) +
-            (size_t(gh) * size_t(b_len) + size_t(t)) * size_t(D);
+        device bfloat* dst = Store::k_row_ptr(b, p, gh, b_len, t);
         float ss = 0.0f;
         for (int i = lane; i < D; i += 32) {
             const float v = float(in_row[i]);
