@@ -1926,6 +1926,40 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm_gate.has_side_effects = true;
     gpu_oq4e_gdn_attn_lm_gate_step.dependOn(&run_oq4e_gdn_attn_lm_gate.step);
 
+    // GDN 1-Dispatch 128-TG Split-DV Grid Parity, Mutant & Paired Speed Gate (Issue #128 Item 1)
+    const gdn_1disp_grid_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_gdn_1disp_grid_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+        },
+    });
+    const gdn_1disp_grid_parity_test = addStrictTest(b, .{
+        .name = "turbonax-gdn-1disp-grid-parity",
+        .root_module = gdn_1disp_grid_mod,
+        .filters = &.{"gpu-gdn-1disp-grid-parity:"},
+    });
+    const gdn_1disp_grid_gate_test = addStrictTest(b, .{
+        .name = "turbonax-gdn-1disp-grid-gate",
+        .root_module = gdn_1disp_grid_mod,
+        .filters = &.{"gpu-gdn-1disp-grid-gate:"},
+    });
+    const gpu_gdn_1disp_grid_compile_step = b.step("gpu-gdn-1disp-grid-compile", "Compile GDN 128-TG split-DV parity and paired speed gate");
+    gpu_gdn_1disp_grid_compile_step.dependOn(&b.addInstallArtifact(gdn_1disp_grid_parity_test, .{}).step);
+    gpu_gdn_1disp_grid_compile_step.dependOn(&b.addInstallArtifact(gdn_1disp_grid_gate_test, .{}).step);
+
+    const gpu_gdn_1disp_grid_parity_step = b.step("gpu-gdn-1disp-grid-parity", "Run GDN 128-TG split-DV 0-ULP parity + readonly + 3 GPU mutants across decode/verify/oq4e");
+    const run_gdn_1disp_grid_parity = b.addRunArtifact(gdn_1disp_grid_parity_test);
+    run_gdn_1disp_grid_parity.has_side_effects = true;
+    gpu_gdn_1disp_grid_parity_step.dependOn(&run_gdn_1disp_grid_parity.step);
+
+    const gpu_gdn_1disp_grid_gate_step = b.step("gpu-gdn-1disp-grid-gate", "Run GDN 128-TG split-DV paired speed gate vs 16/32-TG 1-dispatch (-Dmicrobench)");
+    const run_gdn_1disp_grid_gate = b.addRunArtifact(gdn_1disp_grid_gate_test);
+    run_gdn_1disp_grid_gate.has_side_effects = true;
+    gpu_gdn_1disp_grid_gate_step.dependOn(&run_gdn_1disp_grid_gate.step);
+
     // Qwen4 Staging-Retirement Ports GPU Parity, Oracle & Core-Math Mutant Gate (8 functions + generic DET5)
     const staging_ports_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qwen4_staging_ports_gate.zig"),
@@ -2079,6 +2113,7 @@ pub fn build(b: *std.Build) void {
         qsa_decode_batched_mod,
         qsa_decode_tree_mod,
         oq4e_gdn_attn_lm_mod,
+        gdn_1disp_grid_mod,
         oq4e_verify_parity_mod,
         qkv_df2_ring_parity_mod,
         gdn_normgate_stridedz_mod,
