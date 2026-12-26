@@ -30,5 +30,4 @@ test {
     _ = mlx_gemm;
     _ = decoded_gather;
     _ = gather_qmm;
-    _ = @import("refusal_parity_test.zig");
 }

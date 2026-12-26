@@ -106,6 +106,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const refusal_grid_mod = b.createModule(.{
+        .root_source_file = b.path("groups/common/refusal_grid.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const hint8_format_mod = b.createModule(.{
         .root_source_file = b.path("groups/quant/src/hint8_format.zig"),
         .target = target,
@@ -517,6 +522,45 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_gemm_gather_unit.step);
     step.dependOn(&run_gemm_gather_unit.step);
 
+    const gemm_gather_refusal_test = b.addTest(.{
+        .name = "turbonax-gemm-gather-refusal-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("groups/gemm_gather/src/refusal_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_gemm_gather", .module = gemm_gather_mod },
+                .{ .name = "refusal_grid", .module = refusal_grid_mod },
+                .{ .name = "v1_narrow_refusal", .module = b.createModule(.{
+                    .root_source_file = b.path("src/narrow/refusal.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                }) },
+                .{ .name = "v1_mlx_gemm_refusal", .module = b.createModule(.{
+                    .root_source_file = b.path("src/mlx_gemm/refusal.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                }) },
+                .{ .name = "v1_decoded_gather_refusal", .module = b.createModule(.{
+                    .root_source_file = b.path("src/decoded_gather/refusal.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                }) },
+                .{ .name = "v1_gather_refusal", .module = b.createModule(.{
+                    .root_source_file = b.path("src/gather/refusal.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                }) },
+            },
+        }),
+        .filters = v2_filters,
+        .test_runner = group_test_runner,
+    });
+    const run_gemm_gather_refusal = b.addRunArtifact(gemm_gather_refusal_test);
+    v2_step.dependOn(&run_gemm_gather_refusal.step);
+    step.dependOn(&run_gemm_gather_refusal.step);
+
     const attn_unit_test = b.addTest(.{
         .name = "turbonax-attn-test",
         .root_module = attn_mod,
@@ -526,6 +570,13 @@ pub fn build(b: *std.Build) void {
     const run_attn_unit = b.addRunArtifact(attn_unit_test);
     v2_step.dependOn(&run_attn_unit.step);
     step.dependOn(&run_attn_unit.step);
+
+    const run_refusal_grid_test = b.addRunArtifact(addStrictTest(b, .{
+        .name = "turbonax-refusal-grid-test",
+        .root_module = refusal_grid_mod,
+    }));
+    v2_step.dependOn(&run_refusal_grid_test.step);
+    step.dependOn(&run_refusal_grid_test.step);
 
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{

@@ -1,199 +1,74 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Host refusal-parity suite for Package C (`turbonax_gemm_gather`).
 //!
-//! Enforces the invariant that v1's refusal predicate is the specification for every ported
-//! Package C kernel: a single shared grid helper runs the v1 refusal specification and v2's
-//! `op_contract.validate()` over identical boundary shapes (at, just under, and just over every
-//! limit) across all 4 sub-families (`narrow`, `mlx_gemm`, `decoded_gather`, `gather_qmm`).
+//! Enforces that v1's refusal specification is the contract for every ported Package C kernel:
+//! imports the shared `groups/common/refusal_grid.zig` checker and calls the real host-only
+//! refusal predicates shared directly with v1's live launchers (`src/{narrow,mlx_gemm,
+//! decoded_gather,gather}/refusal.zig`) against v2's `op_contract.validate()` over identical
+//! boundary shapes (at, just under, and just over every limit).
 //!
-//! Deliberate differences between v1 and v2 are permitted ONLY as explicit named entries in
-//! `AllowedDiff` with an exact `(v1_ok, v2_ok)` direction and justification, and the helper
-//! fails closed on both unexpected mismatches and stale/unhit `AllowedDiff` entries.
+//! Deliberate differences between v1 and v2 are permitted only as explicit named entries in
+//! `refusal_grid.AllowedDiff` with an exact `(v1_ok, v2_ok)` direction and justification.
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const common = @import("common.zig");
-const narrow = @import("narrow.zig");
-const mlx_gemm = @import("mlx_gemm.zig");
-const decoded_gather = @import("decoded_gather.zig");
-const gather_qmm = @import("gather_qmm.zig");
+const gg = @import("turbonax_gemm_gather");
+const refusal_grid = @import("refusal_grid");
+const v1_narrow = @import("v1_narrow_refusal");
+const v1_mlx_gemm = @import("v1_mlx_gemm_refusal");
+const v1_decoded_gather = @import("v1_decoded_gather_refusal");
+const v1_gather = @import("v1_gather_refusal");
 
 const op_contract = qs.op_contract;
 const DType = op_contract.DType;
+const common = gg.common;
+const narrow = gg.narrow;
+const mlx_gemm = gg.mlx_gemm;
+const decoded_gather = gg.decoded_gather;
+const gather_qmm = gg.gather_qmm;
 
-const AllowedDiff = struct {
-    name: []const u8,
-    v1_ok: bool,
-    v2_ok: bool,
-    reason: []const u8,
-};
+const AllowedDiff = refusal_grid.AllowedDiff;
+const GridOutcome = refusal_grid.GridOutcome;
+const checkRefusalGrid = refusal_grid.checkRefusalGrid;
 
-const GridOutcome = struct {
-    name: []const u8,
-    v1_ok: bool,
-    v2_ok: bool,
-};
-
-/// Shared v1-vs-v2 refusal grid checker.
-/// Fails closed if any case disagrees without an exact matching `AllowedDiff` entry,
-/// or if any `AllowedDiff` entry was never exercised (stale allowlist).
-fn checkRefusalGrid(outcomes: []const GridOutcome, allowed: []const AllowedDiff) !void {
-    var hit_buf: [64]bool = @splat(false);
-    try std.testing.expect(allowed.len <= hit_buf.len);
-    const hits = hit_buf[0..allowed.len];
-
-    for (outcomes) |o| {
-        if (o.v1_ok == o.v2_ok) continue;
-        var matched = false;
-        for (allowed, 0..) |a, i| {
-            if (std.mem.eql(u8, a.name, o.name)) {
-                if (a.v1_ok != o.v1_ok or a.v2_ok != o.v2_ok) {
-                    std.debug.print(
-                        "[refusal-parity] FAIL '{s}': direction mismatch (got v1={} v2={}, allowed v1={} v2={})\n",
-                        .{ o.name, o.v1_ok, o.v2_ok, a.v1_ok, a.v2_ok },
-                    );
-                    return error.RefusalDirectionMismatch;
-                }
-                hits[i] = true;
-                matched = true;
-                break;
-            }
-        }
-        if (!matched) {
-            std.debug.print(
-                "[refusal-parity] FAIL '{s}': unallowlisted v1={} vs v2={} disagreement\n",
-                .{ o.name, o.v1_ok, o.v2_ok },
-            );
-            return error.RefusalParityMismatch;
-        }
-    }
-
-    for (allowed, 0..) |a, i| {
-        if (!hits[i]) {
-            std.debug.print("[refusal-parity] FAIL stale AllowedDiff '{s}' (never hit)\n", .{a.name});
-            return error.StaleAllowedRefusalDiff;
-        }
-    }
-}
-
-// ── Pure-Zig mirrors of v1 refusal predicates (verbatim from src/ at pre-delete boundary) ──
-
-/// Mirror of `src/narrow/narrow.zig:24-30` (`gemmN32`).
-fn v1NarrowAccepts(x_dt: DType, w_dt: DType, out_dt: DType, l: i32, k: i32, w0: i32, w1: i32) bool {
-    if (x_dt != .bfloat16 or w_dt != .bfloat16) return false;
-    if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return false;
-    if (w0 != 32 or w1 != k or l < 1 or @rem(k, 256) != 0) return false;
-    return true;
-}
-
-/// Mirror of `src/mlx_gemm/mlx_gemm.zig:97-108` (`shapeOf`).
-fn v1MlxGemmAccepts(a_dt: DType, b_dt: DType, m: i32, n: i32, k_a: i32, k_b: i32) bool {
-    const isFloat = struct {
-        fn f(dt: DType) bool {
-            return dt == .bfloat16 or dt == .float16 or dt == .float32;
-        }
-    }.f;
-    if (!isFloat(a_dt) or !isFloat(b_dt)) return false;
-    if (k_a != k_b or m < 1 or n < 1 or k_a < 1) return false;
-    return true;
-}
-
-/// Mirror of `src/decoded_gather/decoded_gather.zig` header invariants (`TILE_ROWS=64`, `UNIT=32`).
-fn v1DecodedGatherAccepts(dt: DType, pairs: i32, k: i32, n: i32, e: i32, is_gu: bool) bool {
-    if (dt != .bfloat16 and dt != .float16) return false;
-    if (pairs < 64 or k <= 0 or n <= 0 or e <= 0) return false;
-    if (@rem(k, 64) != 0) return false;
-    const n_mult: i32 = if (is_gu) 64 else 128;
-    if (@rem(n, n_mult) != 0) return false;
-    return true;
-}
-
-/// Mirror of `src/gather/gather.zig:68-97` (`supported`).
-fn v1GatherSupported(
-    x_rows: i32,
-    k: i32,
-    e: i32,
-    w_n: i32,
-    w_cols: i32,
-    m: i32,
-    bits: u32,
-    group: u32,
-    mx: bool,
-    has_bias: bool,
-    sc_dt: DType,
-    has_rmap: bool,
-    prompt: bool,
-) bool {
-    if (mx) {
-        if (bits != 4 or (group != 32 and group != 16) or has_bias or sc_dt != .uint8) return false;
-    } else {
-        if (!has_bias) return false;
-        if (bits != 2 and bits != 3 and bits != 4 and bits != 8) return false;
-        if (group != 32 and group != 64 and group != 128) return false;
-        if (sc_dt != .bfloat16) return false;
-    }
-    if (k <= 0 or @rem(k, 32) != 0 or @rem(k, @as(i32, @intCast(group))) != 0) return false;
-    if (has_rmap) {
-        if (@as(i64, x_rows) * k >= std.math.maxInt(u32)) return false;
-    } else if (x_rows != m) return false;
-    if (e <= 0 or e > 2048 or w_n <= 0 or @rem(w_n, 32) != 0 or @as(i64, w_cols) * 32 != @as(i64, k) * bits) return false;
-    if (m < 16 or (!prompt and @divTrunc(m, e) < 4)) return false;
-    return true;
-}
-
-/// Mirror of `src/gather/gather.zig:224-229` (`ExpertScales.fits`).
-fn v1ExpertScalesFits(has_esc: bool, e: i32) bool {
-    if (!has_esc) return true;
-    return e >= 8;
-}
-
-/// Mirror of `src/gather/gather.zig:790-793` (`stagedFits`) + `sortedGatherPromptTokTile:944`.
-fn v1StagedAccepts(
-    m: i32,
-    e: i32,
-    n_width: i32,
-    k: i32,
-    bits: u32,
-    group: u32,
-    mx: bool,
-    tile: gather_qmm.StagedTile,
-    scat_k: u32,
-    has_esc: bool,
-    fused_bank: bool,
-) bool {
-    const w_cols: i32 = @intCast((@as(u64, @intCast(@max(k, 0))) * bits) / 32);
-    if (!v1GatherSupported(m, k, e, n_width, w_cols, m, bits, group, mx, false, .uint8, false, true)) return false;
-    if (fused_bank and @rem(n_width, 64) != 0) return false;
-    if (!v1ExpertScalesFits(has_esc, e)) return false;
-    if (!mx or @rem(k, 64) != 0 or @rem(n_width, 64) != 0) return false;
-    if (@rem(k, @as(i32, @intCast(tile.bk))) != 0 or @rem(n_width, @as(i32, @intCast(tile.bn))) != 0) return false;
-    if (scat_k > 0 and (scat_k > 8 or @rem(m, @as(i32, @intCast(scat_k))) != 0)) return false;
-    return true;
-}
-
-// ── Test 1: Helper negative controls (fail closed on unallowlisted diff or stale entry) ──
-
-test "refusal-parity: shared helper fails closed on unallowlisted mismatch and stale AllowedDiff" {
-    const bad = [_]GridOutcome{
-        .{ .name = "unallowlisted_case", .v1_ok = false, .v2_ok = true },
+fn toNarrowDType(dt: DType) v1_narrow.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        else => .other,
     };
-    try std.testing.expectError(error.RefusalParityMismatch, checkRefusalGrid(&bad, &.{}));
-
-    const ok = [_]GridOutcome{
-        .{ .name = "agree_case", .v1_ok = true, .v2_ok = true },
-    };
-    const stale = [_]AllowedDiff{
-        .{ .name = "never_hit", .v1_ok = false, .v2_ok = true, .reason = "stale" },
-    };
-    try std.testing.expectError(error.StaleAllowedRefusalDiff, checkRefusalGrid(&ok, &stale));
-
-    const wrong_dir = [_]AllowedDiff{
-        .{ .name = "unallowlisted_case", .v1_ok = true, .v2_ok = false, .reason = "inverted" },
-    };
-    try std.testing.expectError(error.RefusalDirectionMismatch, checkRefusalGrid(&bad, &wrong_dir));
 }
 
-// ── Test 2: NarrowGemmN32 boundary refusal parity ──
+fn toMlxGemmDType(dt: DType) v1_mlx_gemm.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        else => .other,
+    };
+}
+
+fn toDecodedGatherDType(dt: DType) v1_decoded_gather.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        else => .other,
+    };
+}
+
+fn toGatherDType(dt: DType) v1_gather.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        .uint8 => .uint8,
+        .uint32 => .uint32,
+        else => .other,
+    };
+}
+
+// ── Test 1: NarrowGemmN32 boundary refusal parity ──
 
 test "refusal-parity: NarrowGemmN32 boundary grid matches v1 (named diffs only)" {
     const Case = struct {
@@ -228,7 +103,15 @@ test "refusal-parity: NarrowGemmN32 boundary grid matches v1 (named diffs only)"
 
     var outcomes: [grid.len]GridOutcome = undefined;
     for (grid, 0..) |c, i| {
-        const v1_ok = v1NarrowAccepts(c.x_dt, c.w_dt, c.out_dt, @intCast(c.l), @intCast(c.k), @intCast(c.w0), @intCast(c.w1));
+        const xs = [_]c_int{ @intCast(c.l), @intCast(c.k) };
+        const ws = [_]c_int{ @intCast(c.w0), @intCast(c.w1) };
+        const v1_ok = v1_narrow.gemmN32Accepts(
+            toNarrowDType(c.x_dt),
+            toNarrowDType(c.w_dt),
+            toNarrowDType(c.out_dt),
+            &xs,
+            &ws,
+        );
         const facts: op_contract.Facts(narrow.NarrowArg) = .init(.{
             .x = common.makeFakeFactsAt(&.{ c.l, c.k }, c.x_dt, 1, c.x_off),
             .w = common.makeFakeFactsAt(&.{ c.w0, c.w1 }, c.w_dt, 2, 0),
@@ -255,7 +138,7 @@ test "refusal-parity: NarrowGemmN32 boundary grid matches v1 (named diffs only)"
     try checkRefusalGrid(&outcomes, &allowed);
 }
 
-// ── Test 3: MlxGemmNt boundary refusal parity ──
+// ── Test 2: MlxGemmNt boundary refusal parity ──
 
 test "refusal-parity: MlxGemmNt boundary grid matches v1 (named diffs only)" {
     const Case = struct {
@@ -283,7 +166,14 @@ test "refusal-parity: MlxGemmNt boundary grid matches v1 (named diffs only)" {
 
     var outcomes: [grid.len]GridOutcome = undefined;
     for (grid, 0..) |c, i| {
-        const v1_ok = v1MlxGemmAccepts(c.a_dt, c.b_dt, @intCast(c.m), @intCast(c.n), @intCast(c.k_a), @intCast(c.k_b));
+        const as_ = [_]c_int{ @intCast(c.m), @intCast(c.k_a) };
+        const bs = [_]c_int{ @intCast(c.n), @intCast(c.k_b) };
+        const v1_ok = v1_mlx_gemm.shapeOfDims(
+            toMlxGemmDType(c.a_dt),
+            toMlxGemmDType(c.b_dt),
+            &as_,
+            &bs,
+        ) != null;
         const facts: op_contract.Facts(mlx_gemm.MlxGemmArg) = .init(.{
             .a = common.makeFakeFactsAt(&.{ c.m, c.k_a }, c.a_dt, 1, 0),
             .b = common.makeFakeFactsAt(&.{ c.n, c.k_b }, c.b_dt, 2, 0),
@@ -305,7 +195,7 @@ test "refusal-parity: MlxGemmNt boundary grid matches v1 (named diffs only)" {
     try checkRefusalGrid(&outcomes, &allowed);
 }
 
-// ── Test 4: DecodedGather Plain & Gu boundary refusal parity ──
+// ── Test 3: DecodedGather Plain & Gu boundary refusal parity ──
 
 test "refusal-parity: DecodedGather plain & gu boundary grid matches v1" {
     const Case = struct {
@@ -337,7 +227,14 @@ test "refusal-parity: DecodedGather plain & gu boundary grid matches v1" {
 
     var outcomes: [grid.len]GridOutcome = undefined;
     for (grid, 0..) |c, i| {
-        const v1_ok = v1DecodedGatherAccepts(c.dt, @intCast(c.pairs), @intCast(c.k), @intCast(c.n), @intCast(c.e), c.is_gu);
+        const v1_ok = v1_decoded_gather.accepts(
+            toDecodedGatherDType(c.dt),
+            @intCast(c.pairs),
+            @intCast(c.k),
+            @intCast(c.n),
+            @intCast(c.e),
+            c.is_gu,
+        );
         const v2_ok = if (!c.is_gu) blk: {
             const facts: op_contract.Facts(decoded_gather.PlainArg) = .init(.{
                 .x = common.makeFakeFactsAt(&.{ c.pairs, c.k }, c.dt, 1, 0),
@@ -366,7 +263,7 @@ test "refusal-parity: DecodedGather plain & gu boundary grid matches v1" {
     try checkRefusalGrid(&outcomes, &.{});
 }
 
-// ── Test 5: GatherQmm SegDb Plain, SegDb Paired, and Staged boundary refusal parity ──
+// ── Test 4: GatherQmm SegDb plain (non-prompt & prompt) boundary refusal parity ──
 
 test "refusal-parity: GatherQmm SegDb plain (non-prompt & prompt) boundary grid matches v1" {
     const Case = struct {
@@ -382,7 +279,7 @@ test "refusal-parity: GatherQmm SegDb plain (non-prompt & prompt) boundary grid 
         x_off: usize = 0,
     };
     const grid = [_]Case{
-        // Non-prompt row-block floor (`M >= 16 && M / E >= 4`, v1 `src/gather/gather.zig:93`)
+        // Non-prompt row-block floor (`M >= 16 && M / E >= 4`, v1 `src/gather/refusal.zig`)
         .{ .name = "plain_np_m12_e2", .m = 12, .e = 2, .prompt = false },
         .{ .name = "plain_np_m15_e1", .m = 15, .e = 1, .prompt = false },
         .{ .name = "plain_np_m16_e4", .m = 16, .e = 4, .prompt = false },
@@ -417,23 +314,24 @@ test "refusal-parity: GatherQmm SegDb plain (non-prompt & prompt) boundary grid 
     for (grid, 0..) |c, i| {
         const w_cols: usize = (c.k * c.bits) / 32;
         const sc_dt: DType = if (c.mx) .uint8 else .bfloat16;
-        const v1_ok = v1GatherSupported(
-            @intCast(c.m),
-            @intCast(c.k),
-            @intCast(c.e),
-            @intCast(c.n),
-            @intCast(w_cols),
-            @intCast(c.m),
+        const n_groups: usize = if (c.group > 0) c.k / c.group else 1;
+        const x_shape = [_]c_int{ @intCast(c.m), 1, @intCast(c.k) };
+        const w_shape = [_]c_int{ @intCast(c.e), @intCast(c.n), @intCast(w_cols) };
+        const sc_shape = [_]c_int{ @intCast(c.e), @intCast(c.n), @intCast(n_groups) };
+        const idx_shape = [_]c_int{@intCast(c.m)};
+        const v1_ok = v1_gather.supportedDims(
+            .{ .dt = .bfloat16, .shape = &x_shape },
+            .{ .dt = .uint32, .shape = &w_shape },
+            .{ .dt = toGatherDType(sc_dt), .shape = &sc_shape },
+            if (c.mx) .{ .present = false } else .{ .dt = .bfloat16, .shape = &sc_shape },
+            .{ .dt = .uint32, .shape = &idx_shape },
             c.bits,
             c.group,
             c.mx,
-            !c.mx,
-            sc_dt,
-            false,
+            null,
             c.prompt,
         );
         const max_t: usize = if (c.m > 0 and c.e > 0) gather_qmm.maxTilesFor(@intCast(c.m), @intCast(c.e), 32) else 16;
-        const n_groups: usize = if (c.group > 0) c.k / c.group else 1;
         const facts: op_contract.Facts(gather_qmm.GatherPlainArg) = .init(.{
             .x = common.makeFakeFactsAt(&.{ c.m, 1, c.k }, .bfloat16, 1, c.x_off),
             .w = common.makeFakeFactsAt(&.{ c.e, c.n, w_cols }, .uint32, 2, 0),
@@ -474,6 +372,8 @@ test "refusal-parity: GatherQmm SegDb plain (non-prompt & prompt) boundary grid 
     try checkRefusalGrid(&outcomes, &allowed);
 }
 
+// ── Test 5: GatherQmm SegDb paired & Staged boundary refusal parity ──
+
 test "refusal-parity: GatherQmm SegDb paired & Staged boundary grid matches v1" {
     // Part A: SegDb paired (non-prompt vs prompt/fused, expert scales E=7 vs E=8)
     const PairCase = struct {
@@ -504,23 +404,28 @@ test "refusal-parity: GatherQmm SegDb paired & Staged boundary grid matches v1" 
     for (pair_grid, 0..) |c, i| {
         const w_n: usize = if (c.fused) c.n * 2 else c.n;
         const w_cols: usize = (c.k * 4) / 32;
-        const base_ok = v1GatherSupported(
-            @intCast(c.m),
-            @intCast(c.k),
-            @intCast(c.e),
-            @intCast(w_n),
-            @intCast(w_cols),
-            @intCast(c.m),
+        const x_shape = [_]c_int{ @intCast(c.m), 1, @intCast(c.k) };
+        const w_shape = [_]c_int{ @intCast(c.e), @intCast(w_n), @intCast(w_cols) };
+        const sc_shape = [_]c_int{ @intCast(c.e), @intCast(w_n), @intCast(c.k / 16) };
+        const idx_shape = [_]c_int{@intCast(c.m)};
+        const esc_shape = [_]c_int{@intCast(c.e)};
+        const gate_esc: ?v1_gather.ArrayMeta = if (c.has_esc) .{ .dt = .bfloat16, .shape = &esc_shape } else null;
+
+        const base_ok = v1_gather.supportedDims(
+            .{ .dt = .bfloat16, .shape = &x_shape },
+            .{ .dt = .uint32, .shape = &w_shape },
+            .{ .dt = .uint8, .shape = &sc_shape },
+            .{ .present = false },
+            .{ .dt = .uint32, .shape = &idx_shape },
             4,
             16,
             true,
-            false,
-            .uint8,
-            false,
+            null,
             c.prompt,
         );
-        const fused_ok = !c.fused or (@rem(@as(i32, @intCast(w_n)), 64) == 0);
-        const v1_ok = base_ok and fused_ok and v1ExpertScalesFits(c.has_esc, @intCast(c.e));
+        const fused_ok = !c.fused or v1_gather.fusedWidthOk(@intCast(w_n));
+        const esc_ok = v1_gather.expertScalesFitDims(gate_esc, null, @intCast(c.e), .bfloat16);
+        const v1_ok = base_ok and fused_ok and esc_ok;
 
         const max_t: usize = gather_qmm.maxTilesFor(@intCast(c.m), @intCast(c.e), 32);
         const facts: op_contract.Facts(gather_qmm.GatherPairedArg) = .init(.{
@@ -602,19 +507,51 @@ test "refusal-parity: GatherQmm SegDb paired & Staged boundary grid matches v1" 
     var stg_outcomes: [stg_grid.len]GridOutcome = undefined;
     for (stg_grid, 0..) |c, i| {
         const w_n: usize = if (c.paired) c.n * 2 else c.n;
-        const v1_ok = v1StagedAccepts(
-            @intCast(c.m),
-            @intCast(c.e),
-            @intCast(w_n),
-            @intCast(c.k),
+        const x_shape = [_]c_int{ @intCast(c.m), 1, @intCast(c.k) };
+        const w_shape = [_]c_int{ @intCast(c.e), @intCast(w_n), @intCast(c.k / 8) };
+        const sc_shape = [_]c_int{ @intCast(c.e), @intCast(w_n), @intCast(c.k / c.group) };
+        const idx_shape = [_]c_int{@intCast(c.m)};
+        const esc_shape = [_]c_int{@intCast(c.e)};
+        const gate_esc: ?v1_gather.ArrayMeta = if (c.has_esc) .{ .dt = .bfloat16, .shape = &esc_shape } else null;
+        const route_meta: v1_gather.ArrayMeta = .{ .dt = .float32, .shape = &idx_shape };
+        const scat_meta: v1_gather.ArrayMeta = .{ .dt = .uint32, .shape = &idx_shape };
+
+        const base_ok = v1_gather.supportedDims(
+            .{ .dt = .bfloat16, .shape = &x_shape },
+            .{ .dt = .uint32, .shape = &w_shape },
+            .{ .dt = .uint8, .shape = &sc_shape },
+            .{ .present = false },
+            .{ .dt = .uint32, .shape = &idx_shape },
             4,
             c.group,
             c.mx,
-            c.tile,
-            c.scat_k,
-            c.has_esc,
-            c.paired,
+            null,
+            true,
         );
+        const routed_ok = !c.paired or v1_gather.routedBankAndRouteDims(
+            @intCast(w_n),
+            @intCast(c.e),
+            .bfloat16,
+            gate_esc,
+            null,
+            route_meta,
+            @intCast(c.m),
+        ) == .ok;
+        const fit_ok = v1_gather.stagedFitsDims(
+            @intCast(c.k),
+            @intCast(w_n),
+            c.mx,
+            @intCast(c.tile.bn),
+            @intCast(c.tile.bk),
+        );
+        const scat_ok = c.scat_k == 0 or v1_gather.stagedTokDims(
+            @intCast(c.scat_k),
+            @intCast(c.m),
+            scat_meta,
+            scat_meta,
+        );
+        const v1_ok = base_ok and routed_ok and fit_ok and scat_ok;
+
         const max_t: usize = gather_qmm.maxTilesFor(@intCast(c.m), @intCast(c.e), c.tile.bm);
         const v2_ok = if (!c.paired) blk: {
             const facts: op_contract.Facts(gather_qmm.StagedPlainArg) = .init(.{

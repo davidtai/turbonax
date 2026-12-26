@@ -17,6 +17,32 @@ const log = sdk.log;
 const nax_host = sdk.nax_host;
 const build_options = @import("build_options");
 const swiglu_ref = @import("swiglu_ref.zig");
+const refusal = @import("refusal.zig");
+
+fn toRefusalDType(dt: mlx.mlx_dtype) refusal.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        .uint8 => .uint8,
+        .uint32 => .uint32,
+        else => .other,
+    };
+}
+
+fn toArrayMeta(a: mlx.mlx_array) refusal.ArrayMeta {
+    if (a.ctx == null) return .{ .present = false };
+    return .{
+        .present = true,
+        .dt = toRefusalDType(mlx.mlx_array_dtype(a)),
+        .shape = mlx.getShape(a),
+    };
+}
+
+fn toOptArrayMeta(a: ?mlx.mlx_array) ?refusal.ArrayMeta {
+    const arr = a orelse return null;
+    return toArrayMeta(arr);
+}
 
 /// A Metal file beside this one, its bytes typed like a string literal so `++` composes them.
 inline fn kernelSource(comptime name: []const u8) @TypeOf(@embedFile(name)) {
@@ -65,33 +91,18 @@ pub fn plan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool) Plan 
 }
 
 fn supported(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, row_map: ?mlx.mlx_array, prompt: bool) bool {
-    if (x.ctx == null or w.ctx == null or sc.ctx == null or idx.ctx == null) return false;
-    if (mx) {
-        if (bits != 4 or (group != 32 and group != 16) or bi.ctx != null or mlx.mlx_array_dtype(sc) != .uint8) return false;
-    } else {
-        if (bi.ctx == null) return false;
-        if (bits != 2 and bits != 3 and bits != 4 and bits != 8) return false;
-        if (group != 32 and group != 64 and group != 128) return false;
-        if (mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16 or mlx.mlx_array_ndim(bi) != 3) return false;
-        if (!std.mem.eql(c_int, mlx.getShape(sc), mlx.getShape(bi))) return false;
-    }
-    if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(idx) != .uint32) return false;
-    if (mlx.mlx_array_ndim(x) != 3 or mlx.mlx_array_ndim(w) != 3 or mlx.mlx_array_ndim(sc) != 3 or mlx.mlx_array_ndim(idx) != 1) return false;
-    const xs = mlx.getShape(x);
-    const ws = mlx.getShape(w);
-    const ss = mlx.getShape(sc);
-    const ids = mlx.getShape(idx);
-    if (xs[1] != 1 or xs[2] <= 0 or @rem(xs[2], 32) != 0 or @rem(xs[2], @as(c_int, @intCast(group))) != 0) return false;
-    if (row_map) |map| {
-        if (map.ctx == null or mlx.mlx_array_dtype(map) != .uint32 or mlx.mlx_array_ndim(map) != 1 or mlx.getShape(map)[0] != ids[0]) return false;
-        if (@as(i64, xs[0]) * xs[2] >= std.math.maxInt(u32)) return false;
-    } else if (xs[0] != ids[0]) return false;
-    if (ws[0] <= 0 or ws[0] > 2048 or ws[1] <= 0 or @rem(ws[1], 32) != 0 or @as(i64, ws[2]) * 32 != @as(i64, xs[2]) * bits) return false;
-    // Take only the calls MLX sends to its sorted row-block kernel (`B >= 16 && B / E >= 4`,
-    // quantized.cpp GatherQMM::eval_gpu); below that it runs gather_qmv, which sums in another
-    // order, and MTP verify rounds must keep its bits. A prompt (`prompt`) keeps no such bits: any 16 rows.
-    if (ids[0] < 16 or (!prompt and @divTrunc(ids[0], ws[0]) < 4)) return false;
-    return ss[0] == ws[0] and ss[1] == ws[1] and ss[2] == @divTrunc(xs[2], @as(c_int, @intCast(group)));
+    return refusal.supportedDims(
+        toArrayMeta(x),
+        toArrayMeta(w),
+        toArrayMeta(sc),
+        toArrayMeta(bi),
+        toArrayMeta(idx),
+        bits,
+        group,
+        mx,
+        toOptArrayMeta(row_map),
+        prompt,
+    );
 }
 
 fn kernel(scan: bool) !mlx.mlx_fast_metal_kernel {
@@ -222,10 +233,12 @@ pub const ExpertScales = struct {
 
     /// Each scale an `[experts]` vector of `dt`, at least 8 long (MLX binds a shorter array in `constant`).
     fn fits(self: ExpertScales, experts: c_int, dt: mlx.mlx_dtype) bool {
-        inline for (.{ self.gate, self.up }) |o| if (o) |a| {
-            if (a.ctx == null or mlx.mlx_array_dtype(a) != dt or mlx.mlx_array_ndim(a) != 1 or mlx.getShape(a)[0] != experts or experts < 8) return false;
-        };
-        return true;
+        return refusal.expertScalesFitDims(
+            toOptArrayMeta(self.gate),
+            toOptArrayMeta(self.up),
+            experts,
+            toRefusalDType(dt),
+        );
     }
 };
 
@@ -623,8 +636,7 @@ fn sortedGatherMappedAt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_arr
 }
 
 fn validWt(row_wt: ?mlx.mlx_array, idx: mlx.mlx_array) bool {
-    const wt = row_wt orelse return true;
-    return wt.ctx != null and mlx.mlx_array_dtype(wt) == .float32 and mlx.mlx_array_ndim(wt) == 1 and mlx.getShape(wt)[0] == mlx.getShape(idx)[0];
+    return refusal.validWtDims(toOptArrayMeta(row_wt), mlx.getShape(idx)[0]);
 }
 
 pub fn sortedGateUp(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, up_w: mlx.mlx_array, up_sc: mlx.mlx_array, up_bi: mlx.mlx_array, idx: mlx.mlx_array, sigtab: mlx.mlx_array, limit: u32, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
@@ -686,7 +698,7 @@ fn sortedGateUpFusedWithWt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_
     if (!validWt(row_wt, idx)) return null;
     const ws = mlx.getShape(w);
     const xs = mlx.getShape(x);
-    if (@rem(ws[1], 64) != 0) return null;
+    if (!refusal.fusedWidthOk(ws[1])) return null;
     const n = @divExact(ws[1], 2);
     const p = plan(mlx.getShape(idx)[0], ws[0], xs[2], n, true);
     const weighted = row_wt != null;
@@ -730,9 +742,19 @@ fn routedFits(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: ml
     if (!nax_available or !mlx.streamIsGpu(s)) return refuseRouted("no NAX GPU stream");
     if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map, true)) return refuseRouted("shape: the bank or input is not a supported layout");
     const ws = mlx.getShape(w);
-    if (@rem(ws[1], 64) != 0 or !scales.fits(ws[0], mlx.mlx_array_dtype(x))) return refuseRouted("shape: the gate/up width is not a multiple of 64 or the per-expert scales do not fit");
-    if (route.ctx == null or mlx.mlx_array_dtype(route) != .float32 or mlx.mlx_array_ndim(route) != 1 or mlx.getShape(route)[0] != mlx.getShape(idx)[0]) return refuseRouted("shape: the routing weights are not f32 [pairs]");
-    return true;
+    switch (refusal.routedBankAndRouteDims(
+        ws[1],
+        ws[0],
+        toRefusalDType(mlx.mlx_array_dtype(x)),
+        toOptArrayMeta(scales.gate),
+        toOptArrayMeta(scales.up),
+        toArrayMeta(route),
+        mlx.getShape(idx)[0],
+    )) {
+        .ok => return true,
+        .bad_width_or_scales => return refuseRouted("shape: the gate/up width is not a multiple of 64 or the per-expert scales do not fit"),
+        .bad_route => return refuseRouted("shape: the routing weights are not f32 [pairs]"),
+    }
 }
 
 fn declineRouted(why: []const u8) ?mlx.mlx_array {
@@ -786,7 +808,7 @@ fn caseStagedGateUpSchedule() !void {
 /// Where the staged schedule serves: an fp4 bank (whole 64-deep steps, whole 64-column tiles; whole steps and tiles of
 /// `st`).
 fn stagedFits(k: c_int, width: c_int, mx: bool, st: Staged) bool {
-    return mx and @rem(k, 64) == 0 and @rem(width, 64) == 0 and @rem(k, st.bk) == 0 and @rem(width, st.bn) == 0;
+    return refusal.stagedFitsDims(k, width, mx, st.bn, st.bk);
 }
 
 fn stagedKernel() !mlx.mlx_fast_metal_kernel {
@@ -941,8 +963,7 @@ pub fn sortedGatherPromptTokTile(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
     const m = mlx.getShape(idx)[0];
     const st = tile orelse stagedPlan(m, ws[0]);
     if (!stagedFits(mlx.getShape(x)[2], ws[1], mx, st)) return null;
-    if (k < 1 or k > 8 or @rem(m, k) != 0) return null;
-    for ([_]mlx.mlx_array{ rows, ids }) |a| if (mlx.mlx_array_dtype(a) != .uint32 or mlx.mlx_array_size(a) != @as(usize, @intCast(m))) return null;
+    if (!refusal.stagedTokDims(k, m, toArrayMeta(rows), toArrayMeta(ids))) return null;
     return try launchStagedTo(x, null, w, sc, bi, idx, null, bits, group, mx, st, st.bm, .{ .rows = rows, .ids = ids, .k = k }, s);
 }
 
