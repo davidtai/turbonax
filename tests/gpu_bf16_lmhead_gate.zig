@@ -301,10 +301,21 @@ fn runGate(comptime run_timing: bool) !void {
             lm_rows_checked += 1;
         }
     }
-    try std.testing.expectEqual(@as(usize, 13), lm_rows_checked);
+    const EXPECTED_LM_HEAD_ROWS: usize = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var n: usize = 0;
+        for (table.ROWS) |row| {
+            if (row.family != .hint8_gemv) continue;
+            if (row.shapes.len == 0 or row.shapes[0].n_dim < nax_int8.dispatch.LARGE_N_FAST1_THRESHOLD) continue;
+            n += row.shapes.len;
+        }
+        if (n != 13) @compileError("expected 13 served lm_head shapes in generated_served_dispatch_table");
+        break :blk n;
+    };
+    try harness.expectVisitedShapes(EXPECTED_LM_HEAD_ROWS, lm_rows_checked);
 
     if (run_timing) {
-        try lm_gate.finish(lm_rows_checked, "lm_head_13rows");
+        try lm_gate.finish(EXPECTED_LM_HEAD_ROWS, "lm_head_13rows");
         try harness.doneSpeedGate();
         speed_done = true;
     }

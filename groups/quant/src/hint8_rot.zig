@@ -302,7 +302,7 @@ test "quant/hint8_rot: single-owner Domain, runtime-K generic path, overflow, al
         .x = common.makeFakeFacts(&.{ Domain.max_m + 1, k_ok }, .bfloat16, 1),
         .x_rot = common.makeFakeFacts(&.{ Domain.max_m + 1, k_ok }, .bfloat16, 2),
     });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_ROT_CONTRACT, .metal, &over_m, {}));
+    try std.testing.expectError(error.ElementLimitExceeded, op_contract.validate(&HINT8_ROT_CONTRACT, .metal, &over_m, {}));
 
     // Non-multiples of 256 refused
     for ([_]usize{ 1, 128, 255, 384, 513 }) |bad_k_val| {
