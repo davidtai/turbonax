@@ -2189,8 +2189,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "out[base + 0u] = bfloat(o0) * gate[base + 0u];",
-        .mut_replacement = "out[base + 0u] = bfloat(o0 + 1.0f) * gate[base + 0u];",
+        .mut_needle = "bfloat(o0) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
+        .mut_replacement = "bfloat(o0 + 1.0f) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
         .file_gen = "air_oq4e_sdpa_p1_comb_gen.metal",
         .file_dir = "air_oq4e_sdpa_p1_comb_dir.metal",
         .file_mut = "air_oq4e_sdpa_p1_comb_mut.metal",
@@ -2222,8 +2222,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "out[base + 0u] = bfloat(o0) * gate[base + 0u];",
-        .mut_replacement = "out[base + 0u] = bfloat(o0 + 1.0f) * gate[base + 0u];",
+        .mut_needle = "bfloat(o0) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
+        .mut_replacement = "bfloat(o0 + 1.0f) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
         .file_gen = "air_oq4e_sdpa_p2_comb_gen.metal",
         .file_dir = "air_oq4e_sdpa_p2_comb_dir.metal",
         .file_mut = "air_oq4e_sdpa_p2_comb_mut.metal",

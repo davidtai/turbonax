@@ -497,15 +497,16 @@ struct AttnOq4eDenseSdpaChainsCore {
             device float* outs = reinterpret_cast<device float*>(b.qs__op_outs);
             const size_t c0 = size_t(row * h_total + head0) * size_t(kStride) + size_t(first);
             if (lane == 0u) { maxs[c0] = max0; sums[c0] = sum0; }
+            const uint l2 = lane << 1;
             device float4* outs4_0 = reinterpret_cast<device float4*>(outs + c0 * size_t(kD));
-            outs4_0[size_t(lane) * 2u + 0u] = o0.lo;
-            outs4_0[size_t(lane) * 2u + 1u] = o0.hi;
+            outs4_0[l2 + 0u] = o0.lo;
+            outs4_0[l2 + 1u] = o0.hi;
             if constexpr (kHpt == 2) {
                 const size_t c1 = size_t(row * h_total + head0 + 1) * size_t(kStride) + size_t(first);
                 if (lane == 0u) { maxs[c1] = max1; sums[c1] = sum1; }
                 device float4* outs4_1 = reinterpret_cast<device float4*>(outs + c1 * size_t(kD));
-                outs4_1[size_t(lane) * 2u + 0u] = o1.lo;
-                outs4_1[size_t(lane) * 2u + 1u] = o1.hi;
+                outs4_1[l2 + 0u] = o1.lo;
+                outs4_1[l2 + 1u] = o1.hi;
             }
         } else {
             device bfloat* partials = reinterpret_cast<device bfloat*>(b.qs__op_partials);
@@ -654,20 +655,22 @@ struct AttnOq4eDenseSdpaCombineCore {
             const device float* outs = reinterpret_cast<const device float*>(b.qs__op_outs);
             const size_t q_offset = size_t(row * h_total + head);
             const size_t c0 = q_offset * size_t(BN);
-            const float max_score = maxs[c0 + simd_lid];
-            const float new_max = metal::simd_max(max_score);
-            const float factor = metal::fast::exp(max_score - new_max);
-            const float sum_exp = metal::simd_sum(sums[c0 + simd_lid] * factor);
 
-            // Coalesced float4 loads of [chain=32, d_local=64] into 0-bank-conflict SMEM [64, 32].
+            // Coalesced float4 loads + maxs/sums loads issued before simd_max / fast::exp (S9).
             const uint lane_hi = simd_lid >> 4;
             const uint d4 = simd_lid & 15u;
             const uint ch0 = simd_gid * 2u + lane_hi;
             const uint ch1 = 16u + simd_gid * 2u + lane_hi;
             const device float4* outs4 = reinterpret_cast<const device float4*>(
                 outs + q_offset * size_t(BN * kD) + size_t(d_base));
-            const float4 v0 = outs4[size_t(ch0) * size_t(kD / 4) + size_t(d4)];
-            const float4 v1 = outs4[size_t(ch1) * size_t(kD / 4) + size_t(d4)];
+            const float4 v0 = outs4[ch0 * uint(kD / 4) + d4];
+            const float4 v1 = outs4[ch1 * uint(kD / 4) + d4];
+
+            const float max_score = maxs[c0 + simd_lid];
+            const float sum_lane = sums[c0 + simd_lid];
+            const float new_max = metal::simd_max(max_score);
+            const float factor = metal::fast::exp(max_score - new_max);
+            const float sum_exp = metal::simd_sum(sum_lane * factor);
 
             const uint dl0 = d4 * 4u;
             smem[(dl0 + 0u) * 32u + p1_swz_bank(dl0 + 0u, ch0)] = v0.x;
@@ -728,11 +731,11 @@ struct AttnOq4eDenseSdpaCombineCore {
                 const float fu1 = metal::simd_shuffle(f1, b0_u16);
                 const float fu2 = metal::simd_shuffle(f2, b0_u16);
                 const float fu3 = metal::simd_shuffle(f3, b0_u16);
-                const device bfloat* pp = partials_base + size_t(b0) * size_t(kD) + size_t(d0);
-                const bfloat2 v0 = *reinterpret_cast<const device bfloat2*>(pp + size_t(0 * BN * kD));
-                const bfloat2 v1 = *reinterpret_cast<const device bfloat2*>(pp + size_t(1 * BN * kD));
-                const bfloat2 v2 = *reinterpret_cast<const device bfloat2*>(pp + size_t(2 * BN * kD));
-                const bfloat2 v3 = *reinterpret_cast<const device bfloat2*>(pp + size_t(3 * BN * kD));
+                const device bfloat* pp = partials_base + (b0 * uint(kD) + d0);
+                const bfloat2 v0 = *reinterpret_cast<const device bfloat2*>(pp + uint(0 * BN * kD));
+                const bfloat2 v1 = *reinterpret_cast<const device bfloat2*>(pp + uint(1 * BN * kD));
+                const bfloat2 v2 = *reinterpret_cast<const device bfloat2*>(pp + uint(2 * BN * kD));
+                const bfloat2 v3 = *reinterpret_cast<const device bfloat2*>(pp + uint(3 * BN * kD));
                 float a0 = 0.0f;
                 float a1 = 0.0f;
                 a0 += fu0 * float(v0.x);
@@ -762,14 +765,12 @@ struct AttnOq4eDenseSdpaCombineCore {
         if (simd_lid == 0u) {
             const int out_row = int(p.qs__op_out_row_off) + row;
             const size_t base = size_t(out_row) * size_t(h_total * kD) + size_t(head * kD) + size_t(d_base) + size_t(simd_gid * uint(kPt));
-            out[base + 0u] = bfloat(o0) * gate[base + 0u];
-            out[base + 1u] = bfloat(o1) * gate[base + 1u];
-            out[base + 2u] = bfloat(o2) * gate[base + 2u];
-            out[base + 3u] = bfloat(o3) * gate[base + 3u];
-            out[base + 4u] = bfloat(o4) * gate[base + 4u];
-            out[base + 5u] = bfloat(o5) * gate[base + 5u];
-            out[base + 6u] = bfloat(o6) * gate[base + 6u];
-            out[base + 7u] = bfloat(o7) * gate[base + 7u];
+            const metal::vec<bfloat, 4> g0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(gate + base);
+            const metal::vec<bfloat, 4> g1 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(gate + base + 4u);
+            *reinterpret_cast<device metal::vec<bfloat, 4>*>(out + base) = metal::vec<bfloat, 4>(
+                bfloat(o0) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);
+            *reinterpret_cast<device metal::vec<bfloat, 4>*>(out + base + 4u) = metal::vec<bfloat, 4>(
+                bfloat(o4) * g1[0], bfloat(o5) * g1[1], bfloat(o6) * g1[2], bfloat(o7) * g1[3]);
         }
 #else
         (void)b;
