@@ -9,18 +9,18 @@ const std = @import("std");
 const dispatch_env = @import("../dispatch_env.zig");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
-const bf64 = @import("../w8a8/w8a8_block_f64.zig");
+const bf64 = @import("w8a8_block_f64");
 const host = @import("../host.zig");
 const arrays = @import("../arrays.zig");
 const hint8_gemv = @import("../w8a8/hint8_gemv.zig");
 const hint8_moe = @import("../w8a8/hint8_moe.zig");
 const hint8_moe_fused = @import("../w8a8/hint8_moe_fused.zig");
 
-const SIGN_LUT_HEADER = @import("../w8a8/sign_lut.zig").SIGN_LUT_HEADER;
+const SIGN_LUT_HEADER = @import("sign_lut").SIGN_LUT_HEADER;
 
 pub const MOE_SRC = @embedFile("moe.metal");
 pub const LUT_HEADER = SIGN_LUT_HEADER ++ "\n" ++ @embedFile("lut.metal");
-pub const MPP_HEADER = @embedFile("../mpp.metal");
+pub const MPP_HEADER = @embedFile("mpp_metal");
 
 const H4L_NAX_V2_HEADER =
     \\inline short2 h4_nax_coord(uint lane) {

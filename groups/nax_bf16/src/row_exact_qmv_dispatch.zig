@@ -82,6 +82,7 @@ pub fn allServedBundles() []const qs.KernelBundle {
             .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_math_mode },
@@ -119,6 +120,18 @@ fn validateSingle(comptime bits: u32) fn (*const op_contract.Facts(SingleArg), v
             if (sf.shape[0] != n or sf.shape[1] != k / 64) return error.InvalidShape;
             if (bf.shape[0] != n or bf.shape[1] != k / 64) return error.InvalidShape;
             if (yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
+
+            // Fail-closed vector load/store alignment guards:
+            //   - `x_in`: 16B (`uint4` in `load_x8`)
+            //   - `w_q`:  8B for Q8 (`uint2` in `decode_w8`), 2B for Q6 (`uint16_t` in `decode_w6`)
+            //   - `scales`/`biases`: 2B (`bfloat`)
+            //   - `y_out`: 8B for BF16 (`vec<bfloat,2/4>`), 16B for F32 (`float4`)
+            const w_align: usize = if (bits == 8) 8 else 2;
+            const y_align: usize = if (yf.dtype == .float32) 16 else 8;
+            if ((xf.byte_offset % 16) != 0) return error.InvalidShape;
+            if ((wf.byte_offset % w_align) != 0) return error.InvalidShape;
+            if ((sf.byte_offset % 2) != 0 or (bf.byte_offset % 2) != 0) return error.InvalidShape;
+            if ((yf.byte_offset % y_align) != 0) return error.InvalidShape;
 
             const mk = try op_contract.checkedMulU64(m, k);
             const nw = try op_contract.checkedMulU64(n, w_cols);
@@ -171,10 +184,72 @@ const SINGLE_Q6_CONTRACT: op_contract.OpContract(SingleArg, Route, void, SingleD
     .dims = validateSingle(6),
 };
 
+pub fn buildQ8G64FnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
+    const root = rq.graph_q8_g64_r1_rps1_bf16.single;
+    comptime {
+        const roots = [_]fusion.tree.Root{
+            rq.graph_q8_g64_r1_rps1_bf16.single,
+            rq.graph_q8_g64_r2_rps2_bf16.single,
+            rq.graph_q8_g64_r4_rps2_bf16.single,
+        };
+        for (roots) |r| {
+            if (fusion.params.hasFnConst(r, "m_dim")) {
+                @compileError("RowExactAffineQmvCore must never mark m_dim as a function constant");
+            }
+            if (fusion.params.fnConstSlot(r, "n_dim") != 0 or fusion.params.fnConstSlot(r, "k_dim") != 1) {
+                @compileError("RowExactAffineQmvCore Q8 fn_const_params slot mismatch");
+            }
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "n_dim", &fc, n_dim);
+    try fusion.params.putFnConst(root, "k_dim", &fc, k_dim);
+    return fc;
+}
+
+/// Pre-compiles and caches the `(n_dim, k_dim)`-specialized single Q8-G64 Metal pipeline for
+/// `m_rows` at model load so `encodeQ8G64Fc` binds via `requireAndBindSpecialized` with zero
+/// request-time compilation.
+pub fn prewarmQ8G64Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    m_rows: u32,
+    n_dim: u32,
+    k_dim: u32,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (m_rows == 0 or m_rows > 16 or n_dim == 0 or k_dim == 0 or (k_dim % 256) != 0) {
+        return error.UnsupportedShape;
+    }
+    const bundle: qs.KernelBundle = if (m_rows == 1)
+        .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_math_mode,
+        }
+    else if (m_rows == 2)
+        .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_math_mode,
+        }
+    else
+        .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_math_mode,
+        };
+    const fc = try buildQ8G64FnConstants(n_dim, k_dim);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
+    return pso;
+}
+
 fn launchSingle(
     comptime root: fusion.tree.Root,
     comptime rows_per_tg: u32,
     comptime rps: u32,
+    comptime require_fc: bool,
     bundle: qs.KernelBundle,
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -182,25 +257,30 @@ fn launchSingle(
     v: anytype,
     spec: SingleSpec,
 ) DispatchError!DispatchResult {
-    const pso = try cache.getOrCompileBundle(dev, bundle);
-    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     const p: RowExactSingleParams = .{ .m_dim = v.dims.m, .n_dim = v.dims.n, .k_dim = v.dims.k };
     const grid: [3]u32 = .{ 1, ceilDiv(v.dims.m, rows_per_tg), ceilDiv(v.dims.n, 2 * rps) };
     const tg: [3]u32 = .{ 32, 2, 1 };
-    try enc.bindPipeline(v.ticket(), pso);
+    const pso = if (comptime require_fc and fusion.params.hasFnConst(root, "n_dim")) blk: {
+        const fc = try buildQ8G64FnConstants(v.dims.n, v.dims.k);
+        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        try enc.bindPipeline(v.ticket(), pso_rt);
+        try enc.setValue(RowExactSingleParams, &p, comptime paramsSlot(root));
+        break :blk pso_rt;
+    };
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.scales, comptime bufSlot(root, "scales"));
     try enc.setTensorReadOnly(spec.biases, comptime bufSlot(root, "biases"));
     try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
-    try enc.setValue(RowExactSingleParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
-/// Encodes single-matrix row-exact Q8-G64 mat-vec (`1..16` rows, `K % 256 == 0`).
-/// Picks narrow RPS=1 for M=1 (`out_proj`/`o_proj` saturation), RPS=2 for wide N or M=2..16.
-pub fn encodeQ8G64(
+fn encodeQ8G64Impl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -216,24 +296,45 @@ pub fn encodeQ8G64(
     const v = try op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &facts, {});
     const m = v.dims.m;
     if (m == 1) {
-        return launchSingle(rq.graph_q8_g64_r1_rps1_bf16.single, 1, 1, .{
+        return launchSingle(rq.graph_q8_g64_r1_rps1_bf16.single, 1, 1, require_fc, .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
     if (m == 2) {
-        return launchSingle(rq.graph_q8_g64_r2_rps2_bf16.single, 2, 2, .{
+        return launchSingle(rq.graph_q8_g64_r2_rps2_bf16.single, 2, 2, require_fc, .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    return launchSingle(rq.graph_q8_g64_r4_rps2_bf16.single, 4, 2, .{
+    return launchSingle(rq.graph_q8_g64_r4_rps2_bf16.single, 4, 2, require_fc, .{
         .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_fn,
         .msl_source = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_msl,
         .math_mode = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_math_mode,
     }, dev, cache, enc, v, spec);
+}
+
+/// Encodes unspecialized runtime-Params single-matrix row-exact Q8-G64 mat-vec (`1..16` rows, `K % 256 == 0`).
+pub fn encodeQ8G64(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SingleSpec,
+) DispatchError!DispatchResult {
+    return encodeQ8G64Impl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed request-path dispatch for prewarmed `(n_dim, k_dim)`-specialized single Q8-G64 mat-vec.
+/// Returns `Error.PipelineNotPrepared` if `prewarmQ8G64Fc` was not called at model load; never falls back.
+pub fn encodeQ8G64Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SingleSpec,
+) DispatchError!DispatchResult {
+    return encodeQ8G64Impl(true, dev, cache, enc, spec);
 }
 
 /// Encodes single-matrix row-exact Q6-G64 mat-vec (`lm_head`, `1..16` rows, `K % 256 == 0`).
@@ -255,54 +356,54 @@ pub fn encodeQ6G64(
     const m = v.dims.m;
     if (v.dims.f32_out) {
         if (m == 1) {
-            return launchSingle(rq.graph_q6_g64_r1_rps4_f32.single, 1, 4, .{
+            return launchSingle(rq.graph_q6_g64_r1_rps4_f32.single, 1, 4, false, .{
                 .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r1_rps4_f32_metal_fn,
                 .msl_source = gen.nax_bf16_row_exact_q6_g64_r1_rps4_f32_metal_msl,
                 .math_mode = gen.nax_bf16_row_exact_q6_g64_r1_rps4_f32_metal_math_mode,
             }, dev, cache, enc, v, spec);
         }
         if (m == 2) {
-            return launchSingle(rq.graph_q6_g64_r2_rps4_f32.single, 2, 4, .{
+            return launchSingle(rq.graph_q6_g64_r2_rps4_f32.single, 2, 4, false, .{
                 .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_fn,
                 .msl_source = gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_msl,
                 .math_mode = gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_math_mode,
             }, dev, cache, enc, v, spec);
         }
         if (m == 3 or m == 6 or m == 9) {
-            return launchSingle(rq.graph_q6_g64_r3_rps4_f32.single, 3, 4, .{
+            return launchSingle(rq.graph_q6_g64_r3_rps4_f32.single, 3, 4, false, .{
                 .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_fn,
                 .msl_source = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_msl,
                 .math_mode = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_math_mode,
             }, dev, cache, enc, v, spec);
         }
-        return launchSingle(rq.graph_q6_g64_r4_rps4_f32.single, 4, 4, .{
+        return launchSingle(rq.graph_q6_g64_r4_rps4_f32.single, 4, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
     if (m == 1) {
-        return launchSingle(rq.graph_q6_g64_r1_rps4_bf16.single, 1, 4, .{
+        return launchSingle(rq.graph_q6_g64_r1_rps4_bf16.single, 1, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
     if (m == 2) {
-        return launchSingle(rq.graph_q6_g64_r2_rps4_bf16.single, 2, 4, .{
+        return launchSingle(rq.graph_q6_g64_r2_rps4_bf16.single, 2, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
     if (m == 3 or m == 6 or m == 9) {
-        return launchSingle(rq.graph_q6_g64_r3_rps4_bf16.single, 3, 4, .{
+        return launchSingle(rq.graph_q6_g64_r3_rps4_bf16.single, 3, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    return launchSingle(rq.graph_q6_g64_r4_rps4_bf16.single, 4, 4, .{
+    return launchSingle(rq.graph_q6_g64_r4_rps4_bf16.single, 4, 4, false, .{
         .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_fn,
         .msl_source = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_msl,
         .math_mode = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_math_mode,
@@ -338,6 +439,7 @@ fn validateGroup4(facts: *const op_contract.Facts(Group4Arg), _: void) op_contra
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     if (m > 16 or k < 256 or (k % 256) != 0) return error.InvalidShape;
+    if ((xf.byte_offset % 16) != 0) return error.InvalidShape;
     const w_cols: u32 = k / 4;
     const g_cols: u32 = k / 64;
 
@@ -365,6 +467,9 @@ fn validateGroup4(facts: *const op_contract.Facts(Group4Arg), _: void) op_contra
             if (sf.shape[0] != n or sf.shape[1] != gc) return error.InvalidShape;
             if (bf.shape[0] != n or bf.shape[1] != gc) return error.InvalidShape;
             if (yf.shape[0] != mv or yf.shape[1] != n) return error.InvalidShape;
+            if ((wf.byte_offset % 8) != 0) return error.InvalidShape;
+            if ((sf.byte_offset % 2) != 0 or (bf.byte_offset % 2) != 0) return error.InvalidShape;
+            if ((yf.byte_offset % 8) != 0) return error.InvalidShape;
             el.set(wa, try op_contract.checkedMulU64(n, wc));
             el.set(sa, try op_contract.checkedMulU64(n, gc));
             el.set(ba, try op_contract.checkedMulU64(n, gc));
@@ -416,15 +521,64 @@ const GROUP4_Q8_CONTRACT: op_contract.OpContract(Group4Arg, Route, void, Group4D
     .kernels = .init(.{ .metal = &.{
         gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_fn,
         gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_fn,
+        gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_fn,
         gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_fn,
     } }),
     .dims = validateGroup4,
 };
 
+pub fn buildGroup4M1FnConstants(k_dim: u32, n0: u32, n1: u32, n2: u32, n3: u32) qs.Error!qs.FnConstants {
+    const root = rq.graph_group4_q8_g64_r1_rps2_bf16.single;
+    comptime {
+        if (fusion.params.hasFnConst(root, "m_dim")) {
+            @compileError("RowExactAffineQmvCore Group4 must never mark m_dim as a function constant");
+        }
+        if (fusion.params.hasFnConst(rq.graph_group4_q8_g64_r2_rps4_bf16.single, "k_dim") or
+            fusion.params.hasFnConst(rq.graph_group4_q8_g64_r4_rps4_bf16.single, "k_dim"))
+        {
+            @compileError("RowExactAffineQmvCore Group4 r2/r4 must stay runtime params");
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "k_dim", &fc, k_dim);
+    try fusion.params.putFnConst(root, "n0_dim", &fc, n0);
+    try fusion.params.putFnConst(root, "n1_dim", &fc, n1);
+    try fusion.params.putFnConst(root, "n2_dim", &fc, n2);
+    try fusion.params.putFnConst(root, "n3_dim", &fc, n3);
+    return fc;
+}
+
+/// Pre-compiles and caches the `M=1` Group4 Q8-G64 Metal pipeline for `(k_dim, n0..n3)` at model
+/// load (`r2_rps4` / `r4_rps4` stay runtime per qwen4#73 M5 Ultra proof).
+pub fn prewarmGroup4Q8G64M1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    k_dim: u32,
+    n0: u32,
+    n1: u32,
+    n2: u32,
+    n3: u32,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (k_dim == 0 or (k_dim % 256) != 0 or n0 == 0 or n1 == 0 or n2 == 0 or n3 == 0) {
+        return error.UnsupportedShape;
+    }
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_fn,
+        .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_msl,
+        .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_math_mode,
+    };
+    const fc = try buildGroup4M1FnConstants(k_dim, n0, n1, n2, n3);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
+    return pso;
+}
+
 fn launchGroup4(
     comptime root: fusion.tree.Root,
     comptime rows_per_tg: u32,
     comptime rps: u32,
+    comptime require_fc: bool,
     bundle: qs.KernelBundle,
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -432,8 +586,6 @@ fn launchGroup4(
     v: anytype,
     spec: Group4Spec,
 ) DispatchError!DispatchResult {
-    const pso = try cache.getOrCompileBundle(dev, bundle);
-    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     const p: RowExactGroup4Params = .{
         .m_dim = v.dims.m,
         .k_dim = v.dims.k,
@@ -445,7 +597,16 @@ fn launchGroup4(
     const tiles = ceilDiv(v.dims.n0, 2 * rps) + ceilDiv(v.dims.n1, 2 * rps) + ceilDiv(v.dims.n2, 2 * rps) + ceilDiv(v.dims.n3, 2 * rps);
     const grid: [3]u32 = .{ 1, ceilDiv(v.dims.m, rows_per_tg), tiles };
     const tg: [3]u32 = .{ 32, 2, 1 };
-    try enc.bindPipeline(v.ticket(), pso);
+    const pso = if (comptime require_fc and fusion.params.hasFnConst(root, "k_dim")) blk: {
+        const fc = try buildGroup4M1FnConstants(v.dims.k, v.dims.n0, v.dims.n1, v.dims.n2, v.dims.n3);
+        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        try enc.bindPipeline(v.ticket(), pso_rt);
+        try enc.setValue(RowExactGroup4Params, &p, comptime paramsSlot(root));
+        break :blk pso_rt;
+    };
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensorReadOnly(spec.m0.w_q, comptime bufSlot(root, "w0"));
     try enc.setTensorReadOnly(spec.m0.scales, comptime bufSlot(root, "s0"));
@@ -463,13 +624,12 @@ fn launchGroup4(
     try enc.setTensor(spec.y1, comptime bufSlot(root, "y1"));
     try enc.setTensor(spec.y2, comptime bufSlot(root, "y2"));
     try enc.setTensor(spec.y3, comptime bufSlot(root, "y3"));
-    try enc.setValue(RowExactGroup4Params, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
-/// Encodes 4 same-input Q8-G64 projections in a single GPU launch (`1..16` rows, `K % 256 == 0`).
-pub fn encodeGroup4Q8G64(
+fn encodeGroup4Q8G64Impl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -497,22 +657,197 @@ pub fn encodeGroup4Q8G64(
     const v = try op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &facts, {});
     const m = v.dims.m;
     if (m == 1) {
-        return launchGroup4(rq.graph_group4_q8_g64_r1_rps2_bf16.single, 1, 2, .{
+        return launchGroup4(rq.graph_group4_q8_g64_r1_rps2_bf16.single, 1, 2, require_fc, .{
             .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
     if (m == 2) {
-        return launchGroup4(rq.graph_group4_q8_g64_r2_rps4_bf16.single, 2, 4, .{
+        return launchGroup4(rq.graph_group4_q8_g64_r2_rps4_bf16.single, 2, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    return launchGroup4(rq.graph_group4_q8_g64_r4_rps4_bf16.single, 4, 4, .{
+    if (m <= 4) {
+        return launchGroup4(rq.graph_group4_q8_g64_r4_rps4_m4_bf16.single, 4, 4, false, .{
+            .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec);
+    }
+    return launchGroup4(rq.graph_group4_q8_g64_r4_rps4_bf16.single, 4, 4, false, .{
         .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_fn,
         .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_msl,
         .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_math_mode,
     }, dev, cache, enc, v, spec);
+}
+
+/// Encodes unspecialized runtime-Params 4-matrix Q8-G64 projection (`1..16` rows, `K % 256 == 0`).
+pub fn encodeGroup4Q8G64(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Group4Spec,
+) DispatchError!DispatchResult {
+    return encodeGroup4Q8G64Impl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed request-path dispatch for Group4 Q8-G64: at `M == 1` requires the prewarmed
+/// `(k_dim, n0..n3)`-specialized `r1_rps2` pipeline (`Error.PipelineNotPrepared` if missing;
+/// never falls back); at `M >= 2` uses runtime-kept `r2_rps4`/`r4_rps4` per M5 Ultra proof.
+pub fn encodeGroup4Q8G64Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Group4Spec,
+) DispatchError!DispatchResult {
+    return encodeGroup4Q8G64Impl(true, dev, cache, enc, spec);
+}
+
+fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize, byte_offset: usize) op_contract.ArgFacts {
+    var sh: [op_contract.MAX_DIMS]i32 = @splat(0);
+    var st: [op_contract.MAX_DIMS]i64 = @splat(0);
+    var stride: i64 = 1;
+    var i: usize = shape.len;
+    while (i > 0) {
+        i -= 1;
+        sh[i] = @intCast(shape[i]);
+        st[i] = stride;
+        stride *= @as(i64, @intCast(shape[i]));
+    }
+    return .{
+        .dtype = dtype,
+        .ndim = @intCast(shape.len),
+        .shape = sh,
+        .strides = st,
+        .buffer_id = buf_id,
+        .byte_offset = byte_offset,
+    };
+}
+
+test "row_exact_qmv: fail-closed byte_offset alignment validation" {
+    const M: usize = 4;
+    const N: usize = 13;
+    const K: usize = 256;
+
+    // 1. Single Q8-G64: x_in % 16, w_q % 8, scales/biases % 2, y_out % 8
+    {
+        const ok: op_contract.Facts(SingleArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ M, K }, .bfloat16, 1, 16),
+            .w_q = makeFakeFacts(&.{ N, K / 4 }, .uint32, 2, 8),
+            .scales = makeFakeFacts(&.{ N, K / 64 }, .bfloat16, 3, 2),
+            .biases = makeFakeFacts(&.{ N, K / 64 }, .bfloat16, 4, 2),
+            .y_out = makeFakeFacts(&.{ M, N }, .bfloat16, 5, 8),
+        });
+        const v = try op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &ok, {});
+        try std.testing.expectEqual(@as(u32, M), v.dims.m);
+        try std.testing.expectEqual(@as(u32, N), v.dims.n);
+
+        for ([_]usize{ 2, 4, 8 }) |bad_x| {
+            var f = ok;
+            f.getPtr(.x_in).*.?.byte_offset = bad_x;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &f, {}));
+        }
+        for ([_]usize{ 2, 4 }) |bad_w| {
+            var f = ok;
+            f.getPtr(.w_q).*.?.byte_offset = bad_w;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &f, {}));
+        }
+        {
+            var f = ok;
+            f.getPtr(.scales).*.?.byte_offset = 1;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &f, {}));
+        }
+        {
+            var f = ok;
+            f.getPtr(.biases).*.?.byte_offset = 1;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &f, {}));
+        }
+        for ([_]usize{ 2, 4 }) |bad_y| {
+            var f = ok;
+            f.getPtr(.y_out).*.?.byte_offset = bad_y;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &f, {}));
+        }
+    }
+
+    // 2. Single Q6-G64: x_in % 16, w_q % 2, scales/biases % 2, y_out % 8 (BF16) / % 16 (F32)
+    {
+        const ok_bf16: op_contract.Facts(SingleArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ M, K }, .bfloat16, 1, 32),
+            .w_q = makeFakeFacts(&.{ N, (K * 6) / 32 }, .uint32, 2, 2),
+            .scales = makeFakeFacts(&.{ N, K / 64 }, .bfloat16, 3, 2),
+            .biases = makeFakeFacts(&.{ N, K / 64 }, .bfloat16, 4, 2),
+            .y_out = makeFakeFacts(&.{ M, N }, .bfloat16, 5, 8),
+        });
+        _ = try op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &ok_bf16, {});
+
+        var bad_x = ok_bf16;
+        bad_x.getPtr(.x_in).*.?.byte_offset = 8;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &bad_x, {}));
+
+        var bad_w = ok_bf16;
+        bad_w.getPtr(.w_q).*.?.byte_offset = 1;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &bad_w, {}));
+
+        var bad_y_bf16 = ok_bf16;
+        bad_y_bf16.getPtr(.y_out).*.?.byte_offset = 4;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &bad_y_bf16, {}));
+
+        var ok_f32 = ok_bf16;
+        ok_f32.set(.y_out, makeFakeFacts(&.{ M, N }, .float32, 5, 16));
+        const vf = try op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &ok_f32, {});
+        try std.testing.expect(vf.dims.f32_out);
+
+        for ([_]usize{ 4, 8, 12 }) |bad_y_f32| {
+            var f = ok_f32;
+            f.getPtr(.y_out).*.?.byte_offset = bad_y_f32;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &f, {}));
+        }
+    }
+
+    // 3. Group4 Q8-G64: x_in % 16, w0..3 % 8, s0..3/b0..3 % 2, y0..3 % 8
+    {
+        const ok: op_contract.Facts(Group4Arg) = .init(.{
+            .x_in = makeFakeFacts(&.{ M, K }, .bfloat16, 1, 16),
+            .w0 = makeFakeFacts(&.{ 5, K / 4 }, .uint32, 2, 8),
+            .s0 = makeFakeFacts(&.{ 5, K / 64 }, .bfloat16, 3, 2),
+            .b0 = makeFakeFacts(&.{ 5, K / 64 }, .bfloat16, 4, 2),
+            .w1 = makeFakeFacts(&.{ 6, K / 4 }, .uint32, 5, 16),
+            .s1 = makeFakeFacts(&.{ 6, K / 64 }, .bfloat16, 6, 4),
+            .b1 = makeFakeFacts(&.{ 6, K / 64 }, .bfloat16, 7, 4),
+            .w2 = makeFakeFacts(&.{ 7, K / 4 }, .uint32, 8, 24),
+            .s2 = makeFakeFacts(&.{ 7, K / 64 }, .bfloat16, 9, 6),
+            .b2 = makeFakeFacts(&.{ 7, K / 64 }, .bfloat16, 10, 6),
+            .w3 = makeFakeFacts(&.{ 15, K / 4 }, .uint32, 11, 32),
+            .s3 = makeFakeFacts(&.{ 15, K / 64 }, .bfloat16, 12, 8),
+            .b3 = makeFakeFacts(&.{ 15, K / 64 }, .bfloat16, 13, 8),
+            .y0 = makeFakeFacts(&.{ M, 5 }, .bfloat16, 14, 8),
+            .y1 = makeFakeFacts(&.{ M, 6 }, .bfloat16, 15, 16),
+            .y2 = makeFakeFacts(&.{ M, 7 }, .bfloat16, 16, 24),
+            .y3 = makeFakeFacts(&.{ M, 15 }, .bfloat16, 17, 32),
+        });
+        _ = try op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &ok, {});
+
+        var bad_x = ok;
+        bad_x.getPtr(.x_in).*.?.byte_offset = 8;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &bad_x, {}));
+
+        inline for (.{ Group4Arg.w0, Group4Arg.w1, Group4Arg.w2, Group4Arg.w3 }) |wa| {
+            var f = ok;
+            f.getPtr(wa).*.?.byte_offset = 4;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &f, {}));
+        }
+        inline for (.{ Group4Arg.s0, Group4Arg.b1, Group4Arg.s2, Group4Arg.b3 }) |sba| {
+            var f = ok;
+            f.getPtr(sba).*.?.byte_offset = 1;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &f, {}));
+        }
+        inline for (.{ Group4Arg.y0, Group4Arg.y1, Group4Arg.y2, Group4Arg.y3 }) |ya| {
+            var f = ok;
+            f.getPtr(ya).*.?.byte_offset = 4;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &f, {}));
+        }
+    }
 }

@@ -964,7 +964,7 @@ fn makeQ4RowInvGraph(
                         .supports_load_before_prologue = false,
                     },
                 },
-            ),
+            ).withFnConstParams(&.{ "n_dim", "k_dim" }),
         },
     };
 }

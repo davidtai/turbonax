@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
 const graphs = @import("graphs.zig");
 const common = @import("common.zig");
@@ -266,9 +267,46 @@ pub const QUANT_SMALLM_B256_CONTRACT: op_contract.OpContract(QuantArg, common.Ro
     .dims = validateQuantRowMajorDims,
 };
 
+pub fn buildQuantB256GenericFnConstants(k_dim: u32) qs.Error!qs.FnConstants {
+    const root = graphs.graph_quant_b256_generic_bf16.single;
+    comptime {
+        if (fusion.params.hasFnConst(root, "m_rows")) {
+            @compileError("QuantB256Generic must never mark m_rows as a function constant");
+        }
+        if (fusion.params.fnConstSlot(root, "k_dim") != 0) {
+            @compileError("QuantB256Generic fn_const_params slot mismatch");
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "k_dim", &fc, k_dim);
+    return fc;
+}
+
+/// Pre-compiles and caches the `k_dim`-specialized `QuantB256GenericCore` Metal pipeline at model load.
+pub fn prewarmQuantB256GenericFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    k_dim: u32,
+) common.DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (k_dim < FWHT_BLOCK or (k_dim % FWHT_BLOCK) != 0) return error.InvalidShape;
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = fusion_gen.quant_b256_generic_bf16_metal_fn,
+        .msl_source = fusion_gen.quant_b256_generic_bf16_metal_msl,
+        .math_mode = fusion_gen.quant_b256_generic_bf16_metal_math_mode,
+    };
+    const fc = try buildQuantB256GenericFnConstants(k_dim);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < graphs.QUANT_GENERIC_TG_THREADS) {
+        return error.OccupancyFloorFailed;
+    }
+    return pso;
+}
+
 fn dispatchQuantGraph(
-    comptime root: @import("quickgroup_fusion").tree.Root,
+    comptime root: fusion.tree.Root,
     comptime ParamsT: type,
+    comptime require_fc: bool,
     bundle: qs.KernelBundle,
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -281,7 +319,16 @@ fn dispatchQuantGraph(
     grid: [3]u32,
     tg_threads: u32,
 ) common.DispatchError!common.DispatchResult {
-    const pso = try cache.getOrCompileBundle(dev, bundle);
+    const tg: [3]u32 = .{ tg_threads, 1, 1 };
+    const pso = if (comptime require_fc) blk: {
+        const fc = try buildQuantB256GenericFnConstants(p.k_dim);
+        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, ticket, bundle, &fc, &p);
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        try enc.bindPipeline(ticket, pso_rt);
+        try enc.setValue(ParamsT, &p, comptime common.paramsSlot(root));
+        break :blk pso_rt;
+    };
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
@@ -290,19 +337,15 @@ fn dispatchQuantGraph(
     if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
     if (metrics.max_total_threads_per_threadgroup < tg_threads) return error.OccupancyFloorFailed;
 
-    const tg: [3]u32 = .{ tg_threads, 1, 1 };
-
-    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, comptime common.bufSlot(root, "x"));
     try enc.setTensor(q, comptime common.bufSlot(root, "q"));
     try enc.setTensor(s, comptime common.bufSlot(root, "s"));
-    try enc.setValue(ParamsT, &p, comptime common.paramsSlot(root));
     try enc.launchThreadgroups(ticket, grid, tg);
     return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
 }
 
-/// Encodes H=256 block-256 symmetric int8 quantization with block-major scales `s [K / 256, M]`.
-pub fn encodeQuantB256(
+fn encodeQuantB256Impl(
+    comptime require_generic_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -324,6 +367,7 @@ pub fn encodeQuantB256(
             2048 => dispatchQuantGraph(
                 graphs.graph_quant_b256_k2048_bf16.single,
                 graphs.QuantParams,
+                false,
                 .{
                     .fn_name_z = fusion_gen.quant_b256_k2048_bf16_metal_fn,
                     .msl_source = fusion_gen.quant_b256_k2048_bf16_metal_msl,
@@ -343,6 +387,7 @@ pub fn encodeQuantB256(
             1024 => dispatchQuantGraph(
                 graphs.graph_quant_b256_k1024_bf16.single,
                 graphs.QuantParams,
+                false,
                 .{
                     .fn_name_z = fusion_gen.quant_b256_k1024_bf16_metal_fn,
                     .msl_source = fusion_gen.quant_b256_k1024_bf16_metal_msl,
@@ -364,6 +409,7 @@ pub fn encodeQuantB256(
         .fast => dispatchQuantGraph(
             graphs.graph_quant_b256_fast_bf16.single,
             graphs.QuantParams,
+            false,
             .{
                 .fn_name_z = fusion_gen.quant_b256_fast_bf16_metal_fn,
                 .msl_source = fusion_gen.quant_b256_fast_bf16_metal_msl,
@@ -383,6 +429,7 @@ pub fn encodeQuantB256(
         .moe_fast2 => dispatchQuantGraph(
             graphs.graph_quant_moe_rot256_fast2_bf16.single,
             graphs.QuantParams,
+            false,
             .{
                 .fn_name_z = fusion_gen.quant_moe_rot256_fast2_bf16_metal_fn,
                 .msl_source = fusion_gen.quant_moe_rot256_fast2_bf16_metal_msl,
@@ -402,6 +449,7 @@ pub fn encodeQuantB256(
         .generic => dispatchQuantGraph(
             graphs.graph_quant_b256_generic_bf16.single,
             graphs.QuantB256GenericParams,
+            require_generic_fc,
             .{
                 .fn_name_z = fusion_gen.quant_b256_generic_bf16_metal_fn,
                 .msl_source = fusion_gen.quant_b256_generic_bf16_metal_msl,
@@ -422,6 +470,29 @@ pub fn encodeQuantB256(
     };
 }
 
+/// Encodes H=256 block-256 symmetric int8 quantization with block-major scales `s [K / 256, M]`
+/// (unspecialized runtime-K for `.generic`).
+pub fn encodeQuantB256(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: QuantB256Spec,
+) common.DispatchError!common.DispatchResult {
+    return encodeQuantB256Impl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed request-path dispatch for H=256 block-256 symmetric int8 quantization:
+/// uses compile-time-K fast paths when selected and strictly requires the prewarmed
+/// `k_dim`-specialized pipeline for `.generic` (`Error.PipelineNotPrepared` on miss; never falls back).
+pub fn encodeQuantB256Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: QuantB256Spec,
+) common.DispatchError!common.DispatchResult {
+    return encodeQuantB256Impl(true, dev, cache, enc, spec);
+}
+
 /// Encodes small-M H=256 block-256 symmetric int8 quantization with row-major scales `s [M, K / 256]`.
 pub fn encodeQuantSmallMB256(
     dev: qs.Device,
@@ -439,6 +510,7 @@ pub fn encodeQuantSmallMB256(
     return dispatchQuantGraph(
         graphs.graph_quant_smallm_b256_bf16.single,
         graphs.QuantParams,
+        false,
         .{
             .fn_name_z = fusion_gen.quant_smallm_b256_bf16_metal_fn,
             .msl_source = fusion_gen.quant_smallm_b256_bf16_metal_msl,
