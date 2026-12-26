@@ -10,6 +10,8 @@ pub const graphs = @import("graphs.zig");
 pub const oq4e_graphs = @import("oq4e_graphs.zig");
 pub const moe_decode_graphs = @import("moe_decode_graphs.zig");
 pub const moe_prefill_graphs = @import("moe_prefill_graphs.zig");
+pub const bf16_moe_decode_graphs = @import("bf16_moe_decode_graphs.zig");
+pub const bf16_moe_decode = @import("bf16_moe_decode.zig");
 pub const affine_matmul = @import("affine_matmul.zig");
 pub const affine_dequant = @import("affine_dequant.zig");
 pub const embed_gather = @import("embed_gather.zig");
@@ -144,4 +146,6 @@ test {
     std.testing.refAllDecls(row_exact_qmv);
     std.testing.refAllDecls(row_exact_bf16_gemv_graphs);
     std.testing.refAllDecls(row_exact_bf16_gemv);
+    std.testing.refAllDecls(bf16_moe_decode_graphs);
+    std.testing.refAllDecls(bf16_moe_decode);
 }
