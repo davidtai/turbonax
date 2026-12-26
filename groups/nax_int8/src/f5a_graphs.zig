@@ -216,9 +216,8 @@ fn makeMapGraph(
     ) } };
 }
 
-const HDR_MOE = "nax_int8/nax_int8_moe_core.qkh.hpp";
-const HDR_GEMV = "nax_int8/nax_int8_gemv_core.qkh.hpp";
-const HDR_GGEMV = "nax_int8/nax_int8_generic_gemv_core.qkh.hpp";
+const HDR_MOE = "nax_int8/nax_int8_f5a_moe_core.qkh.hpp";
+const HDR_GEMV = "nax_int8/nax_int8_f5a_gemv_core.qkh.hpp";
 const HDR_DEC = "nax_int8/nax_int8_f5a_decode_core.qkh.hpp";
 
 const PARAM_NONE = [_]c.OperandDecl{};
@@ -283,9 +282,9 @@ fn makeMoeCoopEntry(comptime mapped: bool) MoeCoopEntry {
         .graph = makeMapGraph(
             id,
             HDR_MOE,
-            "NaxInt8MoeCore",
+            "Hint8MoeV1CoopCore",
             if (mapped) "Hint8MoeV1CoopMappedLoader" else "Hint8MoeV1CoopDirectLoader",
-            "Hint8MoeV1StoreBf16",
+            "H8GemvExtStoreBf16",
             VT_I8,
             VT_BF16,
             if (mapped) &OPS_MOE_COOP_MAP else &OPS_MOE_COOP_DIR,
@@ -316,7 +315,7 @@ pub const MOE_GEMV_TABLE = [_]MoeGemvEntry{
             HDR_MOE,
             "Hint8MoeV1GemvCore",
             "Hint8MoeV1GemvLoader",
-            "Hint8MoeV1StoreBf16",
+            "H8GemvExtStoreBf16",
             VT_F32,
             VT_BF16,
             &OPS_MOE_GEMV,
@@ -360,7 +359,7 @@ fn makeGemvStep2Entry(comptime x_dt: c.DType, comptime out_dt: c.DType, comptime
         .graph = makeMapGraph(
             id,
             HDR_GEMV,
-            "NaxInt8GemvCore",
+            "Hint8F5aGemvCore",
             loader,
             gemvStoreSym(out_dt),
             vtOf(x_dt),
@@ -396,8 +395,8 @@ fn makeGemvSmemXEntry(comptime bm1: bool) GemvExtEntry {
         .smem = smem,
         .graph = makeMapGraph(
             id,
-            HDR_GGEMV,
-            "NaxInt8GenericGemvCore",
+            HDR_GEMV,
+            "Hint8F5aGemvCore",
             if (bm1) "H8GemvSmemXBf16Bm1Loader" else "H8GemvSmemXBf16Bm8Loader",
             "H8GemvExtStoreF32",
             VT_BF16,
@@ -427,7 +426,7 @@ fn makeGemvMulti3Entry(comptime bm1: bool) GemvExtEntry {
         .graph = makeMapGraph(
             id,
             HDR_GEMV,
-            "NaxInt8GemvCore",
+            "Hint8F5aGemvCore",
             if (bm1) "H8GemvM3Bf16Bm1Loader" else "H8GemvM3Bf16Bm16Loader",
             "H8GemvExtStoreBf16",
             VT_BF16,

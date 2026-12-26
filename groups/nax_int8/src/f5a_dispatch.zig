@@ -6,7 +6,9 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
+const fc_pipeline = @import("fc_pipeline");
 const g = @import("f5a_graphs.zig");
+const rules = @import("f5a_rules.zig");
 const base_dispatch = @import("dispatch.zig");
 
 const op_contract = qs.op_contract;
@@ -113,16 +115,6 @@ fn assertTableSlotsEqual(comptime table: anytype, comptime names: []const []cons
     }
 }
 
-fn getPsoFc(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    bundle: qs.KernelBundle,
-    fc: *const qs.FnConstants,
-) DispatchError!qs.Pipeline {
-    const src = bundle.msl_source orelse return error.UnsupportedOperation;
-    return try cache.getOrCompileStaticFc(dev, .msl, src, bundle.fn_name_z, bundle.math_mode, fc);
-}
-
 fn makeResult(id: []const u8, grid: [3]u32, tg: [3]u32, pso: qs.Pipeline, smem: u32) DispatchResult {
     return .{
         .graph_name = id,
@@ -144,16 +136,16 @@ fn woArg(comptime rank: op_contract.Rank, comptime dtypes: op_contract.DTypeSet,
     return .{ .role = .buffer_wo, .required = required, .rank = rank, .dtypes = dtypes, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
 }
 
-fn checkWsHint8(wsf: op_contract.ArgFacts, is_row: bool, n: u32, k: u32, b_blk: u32) op_contract.Error!u64 {
+fn checkWsHint8(wsf: op_contract.ArgFacts, fmt: rules.Hint8FormatDims, n: u32, k: u32) op_contract.Error!struct { is_row: bool, elems: u64 } {
     if (!op_contract.isByteOffsetAligned(wsf, 4)) return error.InvalidShape;
-    if (is_row) {
-        if (wsf.ndim != 1 or wsf.shape[0] != n) return error.InvalidShape;
-        return n;
-    } else {
-        const nb = k / b_blk;
-        if (wsf.ndim != 2 or wsf.shape[0] != nb or wsf.shape[1] != n) return error.InvalidShape;
-        return op_contract.checkedMulU64(nb, n);
+    if (wsf.ndim == 1) {
+        if (wsf.shape[0] != n) return error.InvalidShape;
+        return .{ .is_row = true, .elems = n };
     }
+    if (fmt.row_only_scale) return error.InvalidShape;
+    const nb = k / fmt.scale_blk;
+    if (wsf.ndim != 2 or wsf.shape[0] != nb or wsf.shape[1] != n) return error.InvalidShape;
+    return .{ .is_row = false, .elems = try op_contract.checkedMulU64(nb, n) };
 }
 
 // =============================================================================
@@ -188,7 +180,7 @@ pub fn selectMoeCoopIndex(mapped: bool, out_dt: op_contract.DType) ?usize {
 }
 
 fn validateMoeCoopDims(facts: *const op_contract.Facts(MoeCoopArg), spec: MoeCoopSpec) op_contract.Error!op_contract.Need(MoeCoopArg, MoeCoopDims) {
-    if (spec.fg != 128 and spec.fg != 256) return error.InvalidShape;
+    if (spec.fg != 256) return error.InvalidShape;
     if (spec.k < spec.fg or (spec.k % spec.fg) != 0) return error.InvalidShape;
     if (spec.n < 128 or (spec.n % 128) != 0 or spec.max_tiles == 0 or spec.max_tiles > MAX_GRID_Y or spec.xs_rows == 0) return error.InvalidShape;
     if (spec.n / 128 > MAX_GRID_Y) return error.InvalidShape;
@@ -253,6 +245,13 @@ pub const MOE_COOP_CONTRACT: op_contract.OpContract(MoeCoopArg, Route, MoeCoopSp
     .dims = validateMoeCoopDims,
 };
 
+fn moeCoopFnConstants(d: MoeCoopDims) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putUint32(200, d.n);
+    try fc.putUint32(201, d.k);
+    return fc;
+}
+
 pub fn encodeMoeCoopWithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -278,11 +277,10 @@ pub fn encodeMoeCoopWithPso(
     });
     const v = try op_contract.validate(&MOE_COOP_CONTRACT, .metal, &facts, spec);
     const bundle = MOE_COOP_BUNDLES[v.dims.row_idx];
-    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.InvalidShape;
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 256) return error.OccupancyFloorFailed;
+    const expected_fc = try moeCoopFnConstants(v.dims);
+    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, 256);
 
     const p: g.F5aXsRowsParams = .{ .xs_rows = v.dims.xs_rows };
-    try enc.bindPipeline(v.ticket(), pso);
     if (spec.mapped) {
         const r0 = comptime g.MOE_COOP_TABLE[1].graph.single;
         try enc.setTensorReadOnly(xq, comptime bufSlot(r0, "xq"));
@@ -325,12 +323,19 @@ pub fn encodeMoeCoop(
     rmap_opt: ?qs.Tensor,
     y: qs.Tensor,
 ) DispatchError!DispatchResult {
-    const ridx = selectMoeCoopIndex(spec.mapped, y.dtype) orelse return error.InvalidDType;
-    var fc: qs.FnConstants = .none;
-    try fc.putUint32(200, spec.n);
-    try fc.putUint32(201, spec.k);
-    try fc.putUint32(202, spec.fg);
-    const pso = try getPsoFc(dev, cache, MOE_COOP_BUNDLES[ridx], &fc);
+    const facts: op_contract.Facts(MoeCoopArg) = .init(.{
+        .xq = xq.facts(),
+        .xs = xs.facts(),
+        .w = w.facts(),
+        .ws = ws.facts(),
+        .tiles = tiles.facts(),
+        .tcount = tcount.facts(),
+        .rmap = if (rmap_opt) |r| r.facts() else null,
+        .y = y.facts(),
+    });
+    const v = try op_contract.validate(&MOE_COOP_CONTRACT, .metal, &facts, spec);
+    const fc = try moeCoopFnConstants(v.dims);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, MOE_COOP_BUNDLES[v.dims.row_idx], &fc);
     return encodeMoeCoopWithPso(enc, pso, spec, xq, xs, w, ws, tiles, tcount, rmap_opt, y);
 }
 
@@ -403,6 +408,15 @@ pub const MOE_GEMV_CONTRACT: op_contract.OpContract(MoeGemvArg, Route, MoeGemvSp
     .dims = validateMoeGemvDims,
 };
 
+fn moeGemvFnConstants(d: MoeGemvDims, spec: MoeGemvSpec) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putUint32(200, d.n);
+    try fc.putUint32(201, d.k);
+    try fc.putUint32(203, if (spec.is_stage1) spec.topk else 1);
+    try fc.putUint32(204, @intFromBool(spec.is_stage1));
+    return fc;
+}
+
 pub fn encodeMoeGemvWithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -422,11 +436,10 @@ pub fn encodeMoeGemvWithPso(
     });
     const v = try op_contract.validate(&MOE_GEMV_CONTRACT, .metal, &facts, spec);
     const bundle = MOE_GEMV_BUNDLES[v.dims.row_idx];
-    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.InvalidShape;
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 256) return error.OccupancyFloorFailed;
+    const expected_fc = try moeGemvFnConstants(v.dims, spec);
+    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, 256);
 
     const r0 = comptime g.MOE_GEMV_TABLE[0].graph.single;
-    try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(x_rot, comptime bufSlot(r0, "x_rot"));
     try enc.setTensorReadOnly(w, comptime bufSlot(r0, "w"));
     try enc.setTensorReadOnly(ws, comptime bufSlot(r0, "ws"));
@@ -449,28 +462,29 @@ pub fn encodeMoeGemv(
     inds: qs.Tensor,
     y: qs.Tensor,
 ) DispatchError!DispatchResult {
-    const ridx = selectMoeGemvIndex(y.dtype) orelse return error.InvalidDType;
-    var fc: qs.FnConstants = .none;
-    try fc.putUint32(200, spec.n);
-    try fc.putUint32(201, spec.k);
-    try fc.putUint32(203, if (spec.is_stage1) spec.topk else 1);
-    try fc.putUint32(204, @intFromBool(spec.is_stage1));
-    const pso = try getPsoFc(dev, cache, MOE_GEMV_BUNDLES[ridx], &fc);
+    const facts: op_contract.Facts(MoeGemvArg) = .init(.{
+        .x_rot = x_rot.facts(),
+        .w = w.facts(),
+        .ws = ws.facts(),
+        .inds = inds.facts(),
+        .y = y.facts(),
+    });
+    const v = try op_contract.validate(&MOE_GEMV_CONTRACT, .metal, &facts, spec);
+    const fc = try moeGemvFnConstants(v.dims, spec);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, MOE_GEMV_BUNDLES[v.dims.row_idx], &fc);
     return encodeMoeGemvWithPso(enc, pso, spec, x_rot, w, ws, inds, y);
 }
 
 // =============================================================================
-// 3. hint8_gemv.metal STEP 2 (8 graphs) & SMEM_X (2 graphs)
+// 3. hint8_gemv.metal STEP 2 (8 graphs) & SMEM_X (2 graphs, fallback to plain for M=9..16)
 // =============================================================================
 pub const GemvStep2Spec = struct {
-    b_blk: u32 = 256,
-    is_row_mode: bool = false,
     nsg: u32 = 4,
-    fast_mode: u8 = 0, // 0=plain, 1=RPT2, 2=PAIR1, 3=SMEM_X
+    fast_mode: u8 = 0, // 0=plain, 1=RPT2, 2=PAIR1, 3=SMEM_X (falls back to plain at M=9..16 like v1)
 };
 
 pub const GemvS2Arg = enum { x_rot, wq, ws, y };
-const GemvS2Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, smem_x: bool, smem: u32 };
+const GemvS2Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, b_blk: u32, is_row: bool, smem_x: bool, eff_fast_mode: u8, smem: u32 };
 pub const GEMV_S2_BUNDLES = tableBundles(g.GEMV_STEP2_TABLE);
 pub const GEMV_SMEMX_BUNDLES = tableBundles(g.GEMV_SMEMX_TABLE);
 const GEMV_S2_ALL_KERNELS = tableKernelNames(g.GEMV_STEP2_TABLE) ++ tableKernelNames(g.GEMV_SMEMX_TABLE);
@@ -488,11 +502,9 @@ pub fn selectGemvStep2Index(x_dt: op_contract.DType, out_dt: op_contract.DType, 
 }
 
 fn validateGemvS2Dims(facts: *const op_contract.Facts(GemvS2Arg), spec: GemvStep2Spec) op_contract.Error!op_contract.Need(GemvS2Arg, GemvS2Dims) {
-    if (spec.b_blk != 64 and spec.b_blk != 128 and spec.b_blk != 256) return error.InvalidShape;
     if (spec.nsg != 2 and spec.nsg != 4 and spec.nsg != 8) return error.InvalidShape;
     if (spec.fast_mode > 3) return error.InvalidShape;
-    const smem_x = (spec.fast_mode == 3);
-    if (smem_x and spec.nsg != 4) return error.InvalidShape;
+    if (spec.fast_mode == 3 and spec.nsg != 4) return error.InvalidShape;
 
     const xf = facts.get(.x_rot).?;
     const wqf = facts.get(.wq).?;
@@ -501,24 +513,29 @@ fn validateGemvS2Dims(facts: *const op_contract.Facts(GemvS2Arg), spec: GemvStep
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wqf.shape[0]);
-    if (m < 1 or m > (if (smem_x) @as(u32, 8) else @as(u32, 16))) return error.InvalidShape;
-    if (n < 1 or k < spec.b_blk or (k % spec.b_blk) != 0 or k > 65536 or wqf.shape[1] != k) return error.InvalidShape;
+    if (m < 1 or m > 16 or n < 1 or k < 64 or (k % 64) != 0 or k > 65536 or wqf.shape[1] != k) return error.InvalidShape;
     if (yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
 
+    const fmt = rules.resolveHint8FormatDims(k) orelse return error.InvalidShape;
+    const ws_info = try checkWsHint8(wsf, fmt, n, k);
+    const b_blk = rules.resolveRowBBlk(m, k, ws_info.is_row) orelse return error.InvalidShape;
+
+    // Match v1 `hint8_gemv.zig`: `GEMV_SMEM_X` (fast_mode 3) falls back to plain GEMV for M=9..16.
+    const smem_x = (spec.fast_mode == 3 and m <= 8);
+    const eff_fast_mode: u8 = if (spec.fast_mode == 3 and m > 8) 0 else spec.fast_mode;
     const ridx = selectGemvStep2Index(xf.dtype, yf.dtype, m, smem_x) orelse return error.InvalidDType;
     const smem: u32 = if (smem_x) g.GEMV_SMEMX_TABLE[ridx].smem else 0;
-    if (smem_x and 2 * m * spec.b_blk * elemBytes(xf.dtype) > smem) return error.InvalidShape;
+    if (smem_x and 2 * m * b_blk * elemBytes(xf.dtype) > smem) return error.InvalidShape;
 
     if (!op_contract.isByteOffsetAligned(xf, 16) or !op_contract.isByteOffsetAligned(wqf, 16) or
         !op_contract.isByteOffsetAligned(yf, elemBytes(yf.dtype))) return error.InvalidShape;
-    const ws_elems = try checkWsHint8(wsf, spec.is_row_mode, n, k, spec.b_blk);
 
     return .{
-        .dims = .{ .row_idx = ridx, .m = m, .n = n, .k = k, .smem_x = smem_x, .smem = smem },
+        .dims = .{ .row_idx = ridx, .m = m, .n = n, .k = k, .b_blk = b_blk, .is_row = ws_info.is_row, .smem_x = smem_x, .eff_fast_mode = eff_fast_mode, .smem = smem },
         .elems = .init(.{
             .x_rot = try op_contract.checkedMulU64(m, k),
             .wq = try op_contract.checkedMulU64(n, k),
-            .ws = ws_elems,
+            .ws = ws_info.elems,
             .y = try op_contract.checkedMulU64(m, n),
         }),
     };
@@ -534,6 +551,21 @@ pub const GEMV_S2_CONTRACT: op_contract.OpContract(GemvS2Arg, Route, GemvStep2Sp
     .kernels = .init(.{ .metal = &GEMV_S2_ALL_KERNELS }),
     .dims = validateGemvS2Dims,
 };
+
+fn gemvS2FnConstants(d: GemvS2Dims, spec: GemvStep2Spec) qs.Error!qs.FnConstants {
+    const max_m = if (d.smem_x) g.GEMV_SMEMX_TABLE[d.row_idx].max_m else g.GEMV_STEP2_TABLE[d.row_idx].max_m;
+    var fc: qs.FnConstants = .none;
+    try fc.putUint32(205, d.n);
+    try fc.putUint32(206, d.k);
+    if (max_m > 1) try fc.putUint32(207, d.m);
+    try fc.putUint32(208, d.b_blk);
+    try fc.putUint32(209, @intFromBool(d.is_row));
+    if (!d.smem_x) {
+        try fc.putUint32(210, spec.nsg);
+        try fc.putUint32(211, d.eff_fast_mode);
+    }
+    return fc;
+}
 
 pub fn encodeGemvStep2WithPso(
     enc: *qs.Encoder,
@@ -553,10 +585,9 @@ pub fn encodeGemvStep2WithPso(
     const v = try op_contract.validate(&GEMV_S2_CONTRACT, .metal, &facts, spec);
     const bundle = if (v.dims.smem_x) GEMV_SMEMX_BUNDLES[v.dims.row_idx] else GEMV_S2_BUNDLES[v.dims.row_idx];
     const id = if (v.dims.smem_x) g.GEMV_SMEMX_TABLE[v.dims.row_idx].id else g.GEMV_STEP2_TABLE[v.dims.row_idx].id;
-    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.InvalidShape;
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < spec.nsg * 32) return error.OccupancyFloorFailed;
+    const expected_fc = try gemvS2FnConstants(v.dims, spec);
+    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, spec.nsg * 32);
 
-    try enc.bindPipeline(v.ticket(), pso);
     if (v.dims.smem_x) {
         const r0 = comptime g.GEMV_SMEMX_TABLE[0].graph.single;
         try enc.setTensorReadOnly(x_rot, comptime bufSlot(r0, "x_rot"));
@@ -570,8 +601,8 @@ pub fn encodeGemvStep2WithPso(
         try enc.setTensorReadOnly(ws, comptime bufSlot(r0, "ws"));
         try enc.setTensor(y, comptime bufSlot(r0, "y"));
     }
-    const lpr: u32 = spec.b_blk / 16;
-    const rpt: u32 = if (spec.fast_mode == 1) 2 else 1;
+    const lpr: u32 = v.dims.b_blk / 16;
+    const rpt: u32 = if (v.dims.eff_fast_mode == 1) 2 else 1;
     const bn: u32 = spec.nsg * (32 / lpr) * rpt;
     const grid: [3]u32 = .{ ceilDiv(v.dims.n, bn), 1, 1 };
     const tg: [3]u32 = .{ spec.nsg * 32, 1, 1 };
@@ -597,34 +628,22 @@ pub fn encodeGemvStep2(
     });
     const v = try op_contract.validate(&GEMV_S2_CONTRACT, .metal, &facts, spec);
     const bundle = if (v.dims.smem_x) GEMV_SMEMX_BUNDLES[v.dims.row_idx] else GEMV_S2_BUNDLES[v.dims.row_idx];
-    const max_m = if (v.dims.smem_x) g.GEMV_SMEMX_TABLE[v.dims.row_idx].max_m else g.GEMV_STEP2_TABLE[v.dims.row_idx].max_m;
-    var fc: qs.FnConstants = .none;
-    try fc.putUint32(205, v.dims.n);
-    try fc.putUint32(206, v.dims.k);
-    if (max_m > 1) try fc.putUint32(207, v.dims.m);
-    try fc.putUint32(208, spec.b_blk);
-    try fc.putUint32(209, @intFromBool(spec.is_row_mode));
-    if (!v.dims.smem_x) {
-        try fc.putUint32(210, spec.nsg);
-        try fc.putUint32(211, spec.fast_mode);
-    }
-    const pso = try getPsoFc(dev, cache, bundle, &fc);
+    const fc = try gemvS2FnConstants(v.dims, spec);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, bundle, &fc);
     return encodeGemvStep2WithPso(enc, pso, spec, x_rot, wq, ws, y);
 }
 
 // =============================================================================
-// 4. hint8_gemv.metal STEP 5 Multi3 (`NaxInt8GemvCore` ext, 2 graphs: bf16_bf16_{bm1,bm16})
+// 4. hint8_gemv.metal STEP 5 Multi3 (`Hint8F5aGemvCore`, 2 graphs: bf16_bf16_{bm1,bm16})
 // =============================================================================
 pub const GemvMulti3Spec = struct {
-    b_blk: u32 = 256,
-    is_row_mode: bool = false,
     nsg: u32 = 4,
     n0: u32,
     n01: u32,
 };
 
 pub const GemvM3Arg = enum { x0, x1, x2, wq, ws, y };
-const GemvM3Dims = struct { row_idx: usize, m: u32, n: u32, k: u32 };
+const GemvM3Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, b_blk: u32, is_row: bool };
 pub const GEMV_M3_BUNDLES = tableBundles(g.GEMV_MULTI3_TABLE);
 const GEMV_M3_KERNELS = tableKernelNames(g.GEMV_MULTI3_TABLE);
 comptime {
@@ -639,7 +658,6 @@ pub fn selectGemvMulti3Index(x_dt: op_contract.DType, out_dt: op_contract.DType,
 }
 
 fn validateGemvM3Dims(facts: *const op_contract.Facts(GemvM3Arg), spec: GemvMulti3Spec) op_contract.Error!op_contract.Need(GemvM3Arg, GemvM3Dims) {
-    if (spec.b_blk != 64 and spec.b_blk != 128 and spec.b_blk != 256) return error.InvalidShape;
     if (spec.nsg != 2 and spec.nsg != 4) return error.InvalidShape;
     const x0f = facts.get(.x0).?;
     const x1f = facts.get(.x1).?;
@@ -650,25 +668,27 @@ fn validateGemvM3Dims(facts: *const op_contract.Facts(GemvM3Arg), spec: GemvMult
     const m = try op_contract.checkedPosDimU32(x0f.shape[0]);
     const k = try op_contract.checkedPosDimU32(x0f.shape[1]);
     const n = try op_contract.checkedPosDimU32(wqf.shape[0]);
-    if (m < 1 or m > 16 or n < 1 or k < spec.b_blk or (k % spec.b_blk) != 0 or k > 65536) return error.InvalidShape;
+    if (m < 1 or m > 16 or n < 1 or k < 64 or (k % 64) != 0 or k > 65536) return error.InvalidShape;
     if (x1f.dtype != x0f.dtype or x2f.dtype != x0f.dtype) return error.InvalidDType;
     if (x1f.shape[0] != m or x1f.shape[1] != k or x2f.shape[0] != m or x2f.shape[1] != k) return error.InvalidShape;
     if (wqf.shape[1] != k or yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
     if (spec.n0 > spec.n01 or spec.n01 > n) return error.InvalidShape;
+    const fmt = rules.resolveHint8FormatDims(k) orelse return error.InvalidShape;
+    const ws_info = try checkWsHint8(wsf, fmt, n, k);
+    const b_blk = rules.resolveRowBBlk(m, k, ws_info.is_row) orelse return error.InvalidShape;
     const ridx = selectGemvMulti3Index(x0f.dtype, yf.dtype, m) orelse return error.InvalidDType;
     if (!op_contract.isByteOffsetAligned(x0f, 16) or !op_contract.isByteOffsetAligned(x1f, 16) or
         !op_contract.isByteOffsetAligned(x2f, 16) or !op_contract.isByteOffsetAligned(wqf, 16) or
         !op_contract.isByteOffsetAligned(yf, elemBytes(yf.dtype))) return error.InvalidShape;
-    const ws_elems = try checkWsHint8(wsf, spec.is_row_mode, n, k, spec.b_blk);
     const x_elems = try op_contract.checkedMulU64(m, k);
     return .{
-        .dims = .{ .row_idx = ridx, .m = m, .n = n, .k = k },
+        .dims = .{ .row_idx = ridx, .m = m, .n = n, .k = k, .b_blk = b_blk, .is_row = ws_info.is_row },
         .elems = .init(.{
             .x0 = x_elems,
             .x1 = x_elems,
             .x2 = x_elems,
             .wq = try op_contract.checkedMulU64(n, k),
-            .ws = ws_elems,
+            .ws = ws_info.elems,
             .y = try op_contract.checkedMulU64(m, n),
         }),
     };
@@ -686,6 +706,19 @@ pub const GEMV_M3_CONTRACT: op_contract.OpContract(GemvM3Arg, Route, GemvMulti3S
     .kernels = .init(.{ .metal = &GEMV_M3_KERNELS }),
     .dims = validateGemvM3Dims,
 };
+
+fn gemvM3FnConstants(d: GemvM3Dims, spec: GemvMulti3Spec) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putUint32(205, d.n);
+    try fc.putUint32(206, d.k);
+    if (g.GEMV_MULTI3_TABLE[d.row_idx].max_m > 1) try fc.putUint32(207, d.m);
+    try fc.putUint32(208, d.b_blk);
+    try fc.putUint32(209, @intFromBool(d.is_row));
+    try fc.putUint32(210, spec.nsg);
+    try fc.putUint32(212, spec.n0);
+    try fc.putUint32(213, spec.n01);
+    return fc;
+}
 
 pub fn encodeGemvMulti3WithPso(
     enc: *qs.Encoder,
@@ -708,17 +741,17 @@ pub fn encodeGemvMulti3WithPso(
     });
     const v = try op_contract.validate(&GEMV_M3_CONTRACT, .metal, &facts, spec);
     const bundle = GEMV_M3_BUNDLES[v.dims.row_idx];
-    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.InvalidShape;
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < spec.nsg * 32) return error.OccupancyFloorFailed;
+    const expected_fc = try gemvM3FnConstants(v.dims, spec);
+    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, spec.nsg * 32);
+
     const r0 = comptime g.GEMV_MULTI3_TABLE[0].graph.single;
-    try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(x0, comptime bufSlot(r0, "x0"));
     try enc.setTensorReadOnly(x1, comptime bufSlot(r0, "x1"));
     try enc.setTensorReadOnly(x2, comptime bufSlot(r0, "x2"));
     try enc.setTensorReadOnly(wq, comptime bufSlot(r0, "wq"));
     try enc.setTensorReadOnly(ws, comptime bufSlot(r0, "ws"));
     try enc.setTensor(y, comptime bufSlot(r0, "y"));
-    const bn: u32 = spec.nsg * (32 / (spec.b_blk / 16));
+    const bn: u32 = spec.nsg * (32 / (v.dims.b_blk / 16));
     const grid: [3]u32 = .{ ceilDiv(v.dims.n, bn), 1, 1 };
     const tg: [3]u32 = .{ spec.nsg * 32, 1, 1 };
     try enc.launchThreadgroups(v.ticket(), grid, tg);
@@ -746,29 +779,18 @@ pub fn encodeGemvMulti3(
         .y = y.facts(),
     });
     const v = try op_contract.validate(&GEMV_M3_CONTRACT, .metal, &facts, spec);
-    var fc: qs.FnConstants = .none;
-    try fc.putUint32(205, v.dims.n);
-    try fc.putUint32(206, v.dims.k);
-    if (g.GEMV_MULTI3_TABLE[v.dims.row_idx].max_m > 1) try fc.putUint32(207, v.dims.m);
-    try fc.putUint32(208, spec.b_blk);
-    try fc.putUint32(209, @intFromBool(spec.is_row_mode));
-    try fc.putUint32(210, spec.nsg);
-    try fc.putUint32(212, spec.n0);
-    try fc.putUint32(213, spec.n01);
-    const pso = try getPsoFc(dev, cache, GEMV_M3_BUNDLES[v.dims.row_idx], &fc);
+    const fc = try gemvM3FnConstants(v.dims, spec);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, GEMV_M3_BUNDLES[v.dims.row_idx], &fc);
     return encodeGemvMulti3WithPso(enc, pso, spec, x0, x1, x2, wq, ws, y);
 }
 
 // =============================================================================
 // 5. STEP 3 Fused Rotate + GEMV (`Hint8FusedRotGemvCore`, 2 graphs: bf16_bf16_{bm1,bm16})
 // =============================================================================
-pub const FusedRotS3Spec = struct {
-    b_blk: u32 = 256,
-    is_row_mode: bool = false,
-};
+pub const FusedRotS3Spec = struct {};
 
 pub const S3Arg = enum { x, wq, ws, y };
-const S3Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, smem: u32 };
+const S3Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, h_blk: u32, is_row: bool, smem: u32 };
 pub const S3_BUNDLES = tableBundles(g.FUSED_ROT_S3_TABLE);
 const S3_KERNELS = tableKernelNames(g.FUSED_ROT_S3_TABLE);
 comptime {
@@ -782,8 +804,7 @@ pub fn selectFusedRotS3Index(x_dt: op_contract.DType, out_dt: op_contract.DType,
     return null;
 }
 
-fn validateS3Dims(facts: *const op_contract.Facts(S3Arg), spec: FusedRotS3Spec) op_contract.Error!op_contract.Need(S3Arg, S3Dims) {
-    if (spec.b_blk != 64 and spec.b_blk != 128 and spec.b_blk != 256) return error.InvalidShape;
+fn validateS3Dims(facts: *const op_contract.Facts(S3Arg), _: FusedRotS3Spec) op_contract.Error!op_contract.Need(S3Arg, S3Dims) {
     const xf = facts.get(.x).?;
     const wqf = facts.get(.wq).?;
     const wsf = facts.get(.ws).?;
@@ -791,20 +812,22 @@ fn validateS3Dims(facts: *const op_contract.Facts(S3Arg), spec: FusedRotS3Spec) 
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wqf.shape[0]);
-    if (m < 1 or m > 16 or n < 1 or k < spec.b_blk or (k % spec.b_blk) != 0 or k > 65536) return error.InvalidShape;
+    if (m < 1 or m > 16 or n < 1 or k < 64 or (k % 64) != 0 or k > 65536) return error.InvalidShape;
     if (wqf.shape[1] != k or yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
+    const fmt = rules.resolveHint8FormatDims(k) orelse return error.InvalidShape;
+    const ws_info = try checkWsHint8(wsf, fmt, n, k);
+    const h_blk = fmt.h_blk;
     const ridx = selectFusedRotS3Index(xf.dtype, yf.dtype, m) orelse return error.InvalidDType;
     const smem = g.FUSED_ROT_S3_TABLE[ridx].smem;
-    if (m * spec.b_blk * 4 > smem) return error.InvalidShape;
+    if (m * h_blk * 4 > smem) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(xf, elemBytes(xf.dtype)) or !op_contract.isByteOffsetAligned(wqf, 16) or
         !op_contract.isByteOffsetAligned(yf, elemBytes(yf.dtype))) return error.InvalidShape;
-    const ws_elems = try checkWsHint8(wsf, spec.is_row_mode, n, k, spec.b_blk);
     return .{
-        .dims = .{ .row_idx = ridx, .m = m, .n = n, .k = k, .smem = smem },
+        .dims = .{ .row_idx = ridx, .m = m, .n = n, .k = k, .h_blk = h_blk, .is_row = ws_info.is_row, .smem = smem },
         .elems = .init(.{
             .x = try op_contract.checkedMulU64(m, k),
             .wq = try op_contract.checkedMulU64(n, k),
-            .ws = ws_elems,
+            .ws = ws_info.elems,
             .y = try op_contract.checkedMulU64(m, n),
         }),
     };
@@ -821,6 +844,17 @@ pub const FUSED_ROT_S3_CONTRACT: op_contract.OpContract(S3Arg, Route, FusedRotS3
     .dims = validateS3Dims,
 };
 
+fn s3FnConstants(d: S3Dims) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putUint32(205, d.n);
+    try fc.putUint32(206, d.k);
+    if (g.FUSED_ROT_S3_TABLE[d.row_idx].max_m > 1) try fc.putUint32(207, d.m);
+    try fc.putUint32(208, d.h_blk);
+    try fc.putUint32(209, @intFromBool(d.is_row));
+    try fc.putUint32(214, invSqrtF32Bits(d.h_blk));
+    return fc;
+}
+
 pub fn encodeFusedRotS3WithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -833,15 +867,15 @@ pub fn encodeFusedRotS3WithPso(
     const facts: op_contract.Facts(S3Arg) = .init(.{ .x = x.facts(), .wq = wq.facts(), .ws = ws.facts(), .y = y.facts() });
     const v = try op_contract.validate(&FUSED_ROT_S3_CONTRACT, .metal, &facts, spec);
     const bundle = S3_BUNDLES[v.dims.row_idx];
-    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.InvalidShape;
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
+    const expected_fc = try s3FnConstants(v.dims);
+    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, 128);
+
     const r0 = comptime g.FUSED_ROT_S3_TABLE[0].graph.single;
-    try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(x, comptime bufSlot(r0, "x"));
     try enc.setTensorReadOnly(wq, comptime bufSlot(r0, "wq"));
     try enc.setTensorReadOnly(ws, comptime bufSlot(r0, "ws"));
     try enc.setTensor(y, comptime bufSlot(r0, "y"));
-    const bn: u32 = 4 * (32 / (spec.b_blk / 16));
+    const bn: u32 = 4 * (32 / (v.dims.h_blk / 16));
     const grid: [3]u32 = .{ ceilDiv(v.dims.n, bn), 1, 1 };
     const tg: [3]u32 = .{ 128, 1, 1 };
     try enc.launchThreadgroups(v.ticket(), grid, tg);
@@ -860,14 +894,8 @@ pub fn encodeFusedRotS3(
 ) DispatchError!DispatchResult {
     const facts: op_contract.Facts(S3Arg) = .init(.{ .x = x.facts(), .wq = wq.facts(), .ws = ws.facts(), .y = y.facts() });
     const v = try op_contract.validate(&FUSED_ROT_S3_CONTRACT, .metal, &facts, spec);
-    var fc: qs.FnConstants = .none;
-    try fc.putUint32(205, v.dims.n);
-    try fc.putUint32(206, v.dims.k);
-    if (g.FUSED_ROT_S3_TABLE[v.dims.row_idx].max_m > 1) try fc.putUint32(207, v.dims.m);
-    try fc.putUint32(208, spec.b_blk);
-    try fc.putUint32(209, @intFromBool(spec.is_row_mode));
-    try fc.putUint32(214, invSqrtF32Bits(spec.b_blk));
-    const pso = try getPsoFc(dev, cache, S3_BUNDLES[v.dims.row_idx], &fc);
+    const fc = try s3FnConstants(v.dims);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, S3_BUNDLES[v.dims.row_idx], &fc);
     return encodeFusedRotS3WithPso(enc, pso, spec, x, wq, ws, y);
 }
 
@@ -934,6 +962,15 @@ pub const I8_SMALLM_S8_CONTRACT: op_contract.OpContract(S8Arg, Route, I8SmallMS8
     .dims = validateS8Dims,
 };
 
+fn s8FnConstants(d: S8Dims, spec: I8SmallMS8Spec) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putUint32(205, d.n);
+    try fc.putUint32(206, d.k);
+    if (g.I8_SMALLM_S8_TABLE[d.row_idx].max_m > 1) try fc.putUint32(207, d.m);
+    try fc.putUint32(210, spec.nsg);
+    return fc;
+}
+
 pub fn encodeI8SmallMS8WithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -947,10 +984,10 @@ pub fn encodeI8SmallMS8WithPso(
     const facts: op_contract.Facts(S8Arg) = .init(.{ .xq = xq.facts(), .xs = xs.facts(), .wq = wq.facts(), .ws = ws.facts(), .y = y.facts() });
     const v = try op_contract.validate(&I8_SMALLM_S8_CONTRACT, .metal, &facts, spec);
     const bundle = S8_BUNDLES[v.dims.row_idx];
-    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.InvalidShape;
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < spec.nsg * 32) return error.OccupancyFloorFailed;
+    const expected_fc = try s8FnConstants(v.dims, spec);
+    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, spec.nsg * 32);
+
     const r0 = comptime g.I8_SMALLM_S8_TABLE[0].graph.single;
-    try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(xq, comptime bufSlot(r0, "xq"));
     try enc.setTensorReadOnly(xs, comptime bufSlot(r0, "xs"));
     try enc.setTensorReadOnly(wq, comptime bufSlot(r0, "wq"));
@@ -975,12 +1012,8 @@ pub fn encodeI8SmallMS8(
 ) DispatchError!DispatchResult {
     const facts: op_contract.Facts(S8Arg) = .init(.{ .xq = xq.facts(), .xs = xs.facts(), .wq = wq.facts(), .ws = ws.facts(), .y = y.facts() });
     const v = try op_contract.validate(&I8_SMALLM_S8_CONTRACT, .metal, &facts, spec);
-    var fc: qs.FnConstants = .none;
-    try fc.putUint32(205, v.dims.n);
-    try fc.putUint32(206, v.dims.k);
-    if (g.I8_SMALLM_S8_TABLE[v.dims.row_idx].max_m > 1) try fc.putUint32(207, v.dims.m);
-    try fc.putUint32(210, spec.nsg);
-    const pso = try getPsoFc(dev, cache, S8_BUNDLES[v.dims.row_idx], &fc);
+    const fc = try s8FnConstants(v.dims, spec);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, S8_BUNDLES[v.dims.row_idx], &fc);
     return encodeI8SmallMS8WithPso(enc, pso, spec, xq, xs, wq, ws, y);
 }
 
@@ -1033,6 +1066,13 @@ pub const SWIGLU_ROT_S11_CONTRACT: op_contract.OpContract(S11Arg, Route, void, S
     .dims = validateS11Dims,
 };
 
+fn s11FnConstants(d: S11Dims) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putUint32(205, d.n);
+    try fc.putUint32(207, d.m);
+    return fc;
+}
+
 pub fn encodeSwigluRotS11WithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -1044,10 +1084,10 @@ pub fn encodeSwigluRotS11WithPso(
     const facts: op_contract.Facts(S11Arg) = .init(.{ .x_gu = x_gu.facts(), .wq = wq.facts(), .ws = ws.facts(), .y = y.facts() });
     const v = try op_contract.validate(&SWIGLU_ROT_S11_CONTRACT, .metal, &facts, {});
     const bundle = S11_BUNDLES[v.dims.row_idx];
-    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.InvalidShape;
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
+    const expected_fc = try s11FnConstants(v.dims);
+    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, 128);
+
     const r0 = comptime g.SWIGLU_ROT_S11_TABLE[0].graph.single;
-    try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(x_gu, comptime bufSlot(r0, "x_gu"));
     try enc.setTensorReadOnly(wq, comptime bufSlot(r0, "wq"));
     try enc.setTensorReadOnly(ws, comptime bufSlot(r0, "ws"));
@@ -1069,23 +1109,18 @@ pub fn encodeSwigluRotS11(
 ) DispatchError!DispatchResult {
     const facts: op_contract.Facts(S11Arg) = .init(.{ .x_gu = x_gu.facts(), .wq = wq.facts(), .ws = ws.facts(), .y = y.facts() });
     const v = try op_contract.validate(&SWIGLU_ROT_S11_CONTRACT, .metal, &facts, {});
-    var fc: qs.FnConstants = .none;
-    try fc.putUint32(205, v.dims.n);
-    try fc.putUint32(207, v.dims.m);
-    const pso = try getPsoFc(dev, cache, S11_BUNDLES[v.dims.row_idx], &fc);
+    const fc = try s11FnConstants(v.dims);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, S11_BUNDLES[v.dims.row_idx], &fc);
     return encodeSwigluRotS11WithPso(enc, pso, x_gu, wq, ws, y);
 }
 
 // =============================================================================
 // 8. STEP 18 Affine Q4-G64 GEMV (`Hint8Q4G64AffineGemvCore`, 1 graph: stg_bf16_bf16_bf16)
 // =============================================================================
-pub const Q4AffineS18Spec = struct {
-    stage_x: bool = true,
-    sum64_tg: bool = true,
-};
+pub const Q4AffineS18Spec = struct {};
 
 pub const S18Arg = enum { x_rot, w, scales, biases, y };
-const S18Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, smem: u32 };
+const S18Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, sum64_tg: bool, smem: u32 };
 pub const S18_BUNDLES = tableBundles(g.Q4_AFFINE_S18_TABLE);
 const S18_KERNELS = tableKernelNames(g.Q4_AFFINE_S18_TABLE);
 
@@ -1096,8 +1131,7 @@ pub fn selectQ4AffineS18Index(x_dt: op_contract.DType, sb_dt: op_contract.DType,
     return null;
 }
 
-fn validateS18Dims(facts: *const op_contract.Facts(S18Arg), spec: Q4AffineS18Spec) op_contract.Error!op_contract.Need(S18Arg, S18Dims) {
-    if (!spec.stage_x) return error.InvalidShape;
+fn validateS18Dims(facts: *const op_contract.Facts(S18Arg), _: Q4AffineS18Spec) op_contract.Error!op_contract.Need(S18Arg, S18Dims) {
     const xf = facts.get(.x_rot).?;
     const wf = facts.get(.w).?;
     const sf = facts.get(.scales).?;
@@ -1111,11 +1145,13 @@ fn validateS18Dims(facts: *const op_contract.Facts(S18Arg), spec: Q4AffineS18Spe
     if (bf.shape[0] != n or bf.shape[1] != k / 64 or yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
     if (sf.dtype != bf.dtype) return error.InvalidDType;
 
-    const ridx = selectQ4AffineS18Index(xf.dtype, sf.dtype, yf.dtype, spec.stage_x) orelse return error.InvalidDType;
+    // Derive exact v1 staging mode via shared `f5a_rules.resolveQ4G64Mode` (0 = unstaged -> refused as uncalled).
+    const mode_idx = rules.resolveQ4G64Mode(m, k, xf.dtype == .float32);
+    if (mode_idx == 0) return error.InvalidShape;
+    const sum64_tg = (mode_idx == 2);
+
+    const ridx = selectQ4AffineS18Index(xf.dtype, sf.dtype, yf.dtype, true) orelse return error.InvalidDType;
     const smem = g.Q4_AFFINE_S18_TABLE[ridx].smem;
-    const smem_x: usize = @as(usize, m) * @as(usize, k / 4) * 8;
-    const smem_sum: usize = if (spec.sum64_tg) @as(usize, m) * @as(usize, k / 64) * 4 else 0;
-    if (smem_x + smem_sum > smem) return error.InvalidShape;
 
     if (!op_contract.isByteOffsetAligned(xf, elemBytes(xf.dtype) * 4) or
         !op_contract.isByteOffsetAligned(wf, 16) or
@@ -1125,7 +1161,7 @@ fn validateS18Dims(facts: *const op_contract.Facts(S18Arg), spec: Q4AffineS18Spe
 
     const sb_elems = try op_contract.checkedMulU64(n, k / 64);
     return .{
-        .dims = .{ .row_idx = ridx, .m = m, .n = n, .k = k, .smem = smem },
+        .dims = .{ .row_idx = ridx, .m = m, .n = n, .k = k, .sum64_tg = sum64_tg, .smem = smem },
         .elems = .init(.{
             .x_rot = try op_contract.checkedMulU64(m, k),
             .w = try op_contract.checkedMulU64(n, k / 8),
@@ -1148,6 +1184,16 @@ pub const Q4_AFFINE_S18_CONTRACT: op_contract.OpContract(S18Arg, Route, Q4Affine
     .dims = validateS18Dims,
 };
 
+fn s18FnConstants(d: S18Dims) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putUint32(205, d.n);
+    try fc.putUint32(206, d.k);
+    try fc.putUint32(207, d.m);
+    try fc.putUint32(215, 1);
+    try fc.putUint32(216, @intFromBool(d.sum64_tg));
+    return fc;
+}
+
 pub fn encodeQ4AffineS18WithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -1167,10 +1213,10 @@ pub fn encodeQ4AffineS18WithPso(
     });
     const v = try op_contract.validate(&Q4_AFFINE_S18_CONTRACT, .metal, &facts, spec);
     const bundle = S18_BUNDLES[v.dims.row_idx];
-    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.InvalidShape;
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
+    const expected_fc = try s18FnConstants(v.dims);
+    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, 128);
+
     const r0 = comptime g.Q4_AFFINE_S18_TABLE[0].graph.single;
-    try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(x_rot, comptime bufSlot(r0, "x_rot"));
     try enc.setTensorReadOnly(w, comptime bufSlot(r0, "w"));
     try enc.setTensorReadOnly(scales, comptime bufSlot(r0, "scales"));
@@ -1201,12 +1247,7 @@ pub fn encodeQ4AffineS18(
         .y = y.facts(),
     });
     const v = try op_contract.validate(&Q4_AFFINE_S18_CONTRACT, .metal, &facts, spec);
-    var fc: qs.FnConstants = .none;
-    try fc.putUint32(205, v.dims.n);
-    try fc.putUint32(206, v.dims.k);
-    try fc.putUint32(207, v.dims.m);
-    try fc.putUint32(215, 1);
-    try fc.putUint32(216, @intFromBool(spec.sum64_tg));
-    const pso = try getPsoFc(dev, cache, S18_BUNDLES[v.dims.row_idx], &fc);
+    const fc = try s18FnConstants(v.dims);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, S18_BUNDLES[v.dims.row_idx], &fc);
     return encodeQ4AffineS18WithPso(enc, pso, spec, x_rot, w, scales, biases, y);
 }

@@ -14,6 +14,7 @@ const mlx = sdk.mlx;
 const bf64 = @import("w8a8_block_f64");
 const lib = @import("../root.zig");
 const f5a_refusal = @import("f5a_refusal.zig");
+const f5a_rules = @import("f5a_rules");
 
 fn toRefusalDt(dt: mlx.mlx_dtype) f5a_refusal.DType {
     return switch (dt) {
@@ -514,10 +515,10 @@ fn rotateX(x: mlx.mlx_array, m: c_int, k: c_int, h_blk: c_int, out_dt: mlx.mlx_d
 /// one row's f32 sum, and so its output bits, can differ between M <= 3 and M >= 4 on those weights. `hint8_decode`'s
 /// row-scaled GEMVs take the same rule.
 pub fn resolveRowBBlk(f: bf64.Format, m: c_int, k: c_int, is_row: bool) c_int {
-    const default_b: c_int = @intCast(f.h);
-    if (!is_row) return default_b;
-    if (m >= 4 and default_b == 256 and @rem(k, 128) == 0) return 128;
-    return default_b;
+    if (m >= 0 and k >= 0) {
+        if (f5a_rules.resolveRowBBlk(@intCast(m), @intCast(k), is_row)) |b| return @intCast(b);
+    }
+    return @intCast(f.h);
 }
 
 fn runGemvCommonWithFastMode(

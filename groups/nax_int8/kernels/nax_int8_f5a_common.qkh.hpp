@@ -93,11 +93,11 @@ struct H8GemvExtStoreF32 {
 namespace qs_cores {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-/// Zero-alloca scalar SSA accumulator bank for served `BM <= 6` and ext `kMaxM == 1`.
+/// Zero-alloca scalar SSA accumulator bank for `kMaxM == 1` and STEP 11 (`M in 1..4`).
 template <int kMaxM>
 struct qs_gemv_ssa_bank {
     float v0, v1, v2, v3, v4, v5;
-    QS_DEVICE QS_FORCEINLINE void zero(int) {
+    QS_DEVICE QS_FORCEINLINE void zero(int) thread {
         v0 = 0.0f;
         if constexpr (kMaxM >= 2) v1 = 0.0f;
         if constexpr (kMaxM >= 3) v2 = 0.0f;
@@ -106,29 +106,13 @@ struct qs_gemv_ssa_bank {
         if constexpr (kMaxM >= 6) v5 = 0.0f;
     }
     template <typename Fn>
-    QS_DEVICE QS_FORCEINLINE void for_each(int, Fn fn) {
-        fn(0, v0);
-        if constexpr (kMaxM >= 2) fn(1, v1);
-        if constexpr (kMaxM >= 3) fn(2, v2);
-        if constexpr (kMaxM >= 4) fn(3, v3);
-        if constexpr (kMaxM >= 5) fn(4, v4);
-        if constexpr (kMaxM >= 6) fn(5, v5);
-    }
-};
-
-/// Statically unrolled fixed-size array bank for served `BM` tiles (`NaxInt8GemvCore` `BM=5..12`,
-/// `NaxInt8GenericGemvCore` `BM=1..8`), eliminating duplicate `if constexpr (!kIsExt)` loops.
-template <int kMaxM>
-struct qs_gemv_static_arr_bank {
-    float arr[kMaxM];
-    QS_DEVICE QS_FORCEINLINE void zero(int) {
-#pragma clang loop unroll(full)
-        for (int m = 0; m < kMaxM; ++m) arr[m] = 0.0f;
-    }
-    template <typename Fn>
-    QS_DEVICE QS_FORCEINLINE void for_each(int, Fn fn) {
-#pragma clang loop unroll(full)
-        for (int m = 0; m < kMaxM; ++m) fn(m, arr[m]);
+    QS_DEVICE QS_FORCEINLINE void for_each(int M, Fn fn) thread {
+        fn(0, &v0);
+        if constexpr (kMaxM >= 2) { if (M > 1) fn(1, &v1); }
+        if constexpr (kMaxM >= 3) { if (M > 2) fn(2, &v2); }
+        if constexpr (kMaxM >= 4) { if (M > 3) fn(3, &v3); }
+        if constexpr (kMaxM >= 5) { if (M > 4) fn(4, &v4); }
+        if constexpr (kMaxM >= 6) { if (M > 5) fn(5, &v5); }
     }
 };
 
@@ -142,7 +126,7 @@ struct qs_gemv_arr_view {
     }
     template <typename Fn>
     QS_DEVICE QS_FORCEINLINE void for_each(int M, Fn fn) {
-        for (int m = 0; m < M; ++m) fn(m, arr[m]);
+        for (int m = 0; m < M; ++m) fn(m, &arr[m]);
     }
 };
 #endif

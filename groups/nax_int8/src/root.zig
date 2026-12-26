@@ -21,6 +21,7 @@ pub const moe_router = @import("moe_router_decode.zig");
 pub const w8a16_graphs = @import("w8a16_graphs.zig");
 pub const w8a16 = @import("w8a16.zig");
 pub const f5a_graphs = @import("f5a_graphs.zig");
+pub const f5a_rules = @import("f5a_rules.zig");
 pub const f5a_dispatch = @import("f5a_dispatch.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
@@ -159,5 +160,6 @@ test {
     _ = moe_router;
     _ = w8a16;
     _ = f5a_graphs;
+    _ = f5a_rules;
     _ = f5a_dispatch;
 }

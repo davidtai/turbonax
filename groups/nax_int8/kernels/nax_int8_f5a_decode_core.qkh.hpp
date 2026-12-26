@@ -13,7 +13,8 @@
 #endif
 
 #include "nax_int8/fwht256_row_core.qkh.hpp"
-#include "nax_int8/nax_int8_f5a_common.qkh.hpp"
+#include "nax_int8/nax_int8_f5a_gemv_core.qkh.hpp"
+#include "nax_bf16/q4_decode_word8.qkh.hpp"
 
 namespace qs_hooks {
 
@@ -122,7 +123,8 @@ struct Hint8FusedRotGemvCore {
 
         const int N = int(tnx_fc_n8g_n);
         const int K = int(tnx_fc_n8g_k);
-        const int m_fc = (kMaxM == 1) ? 1 : int(tnx_fc_n8g_m);
+        int m_fc = 1;
+        if constexpr (kMaxM > 1) m_fc = int(tnx_fc_n8g_m);
         const int M = (m_fc < kMaxM) ? m_fc : kMaxM;
         const bool is_row = (tnx_fc_n8g_row != 0u);
         const float c = as_type<float>(tnx_fc_n8g_invb);
@@ -194,32 +196,13 @@ struct Hint8FusedRotGemvCore {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            const float4 w0 = float4(as_type<char4>(w4.x));
-            const float4 w1 = float4(as_type<char4>(w4.y));
-            const float4 w2 = float4(as_type<char4>(w4.z));
-            const float4 w3 = float4(as_type<char4>(w4.w));
-            acc.for_each(M, [&](int m, thread float& a) __attribute__((always_inline)) {
-                const threadgroup float4* xp = reinterpret_cast<const threadgroup float4*>(
-                    xs_rot + m * B_BLK + lk * 16
-                );
-                const float d = metal::dot(xp[0], w0) + metal::dot(xp[1], w1) +
-                                metal::dot(xp[2], w2) + metal::dot(xp[3], w3);
-                a = is_row ? (a + d) : metal::fma(d, w_scale, a);
-            });
+            const qs_hooks::H8SmemF32ActSrc act{ xs_rot, B_BLK, lk * 16 };
+            Hint8F5aGemvCore::accum_w4_block(acc, act, w4, w_scale, is_row, M);
         }
 
-        acc.for_each(M, [&](int, thread float& a) __attribute__((always_inline)) {
-#pragma clang loop unroll(full)
-            for (ushort off = 1u; off < ushort(LPR); off <<= 1u) {
-                a += metal::simd_shuffle_xor(a, off);
-            }
-        });
+        Hint8F5aGemvCore::reduce_lpr<LPR>(acc, M);
         if (lk == 0 && live_n) {
-            const float ws_r = is_row ? float(b.qs__op_ws[n]) : 1.0f;
-            device OutT* y = reinterpret_cast<device OutT*>(b.qs__op_y);
-            acc.for_each(M, [&](int m, thread float& a) __attribute__((always_inline)) {
-                y[size_t(m) * size_t(N) + size_t(n)] = OutT(is_row ? (a * ws_r) : a);
-            });
+            Hint8F5aGemvCore::store_rows<OutT>(b, acc, M, n, N, is_row);
         }
     }
 #endif
@@ -278,7 +261,8 @@ struct Hint8I8SmallMGemvCore {
 
         const int N = int(tnx_fc_n8g_n);
         const int K = int(tnx_fc_n8g_k);
-        const int m_fc = (kMaxM == 1) ? 1 : int(tnx_fc_n8g_m);
+        int m_fc = 1;
+        if constexpr (kMaxM > 1) m_fc = int(tnx_fc_n8g_m);
         const int M = (m_fc < kMaxM) ? m_fc : kMaxM;
         const int NSG = int(tnx_fc_n8g_nsg);
         const int BN = NSG * ROWS_SG;
@@ -302,7 +286,7 @@ struct Hint8I8SmallMGemvCore {
             const char4 wc3 = as_type<char4>(w4.w);
             const float w_scale = float(b.qs__op_ws[size_t(blk) * size_t(N) + size_t(n_safe)]);
 
-            acc.for_each(M, [&](int m, thread float& a) __attribute__((always_inline)) {
+            acc.for_each(M, [&](int m, thread float* a) __attribute__((always_inline)) {
                 const uint4 x4 = *reinterpret_cast<const device uint4*>(b.qs__op_xq + size_t(m) * size_t(K) + k);
                 const char4 xc0 = as_type<char4>(x4.x);
                 const char4 xc1 = as_type<char4>(x4.y);
@@ -318,13 +302,13 @@ struct Hint8I8SmallMGemvCore {
                 d += metal::simd_shuffle_xor(d, ushort(4));
                 d += metal::simd_shuffle_xor(d, ushort(8));
                 const float xs_v = float(b.qs__op_xs[size_t(m) * size_t(nb) + size_t(blk)]);
-                a = metal::fma(float(d), xs_v * w_scale, a);
+                *a = metal::fma(float(d), xs_v * w_scale, *a);
             });
         }
         if (lk == 0 && live_n) {
             device OutT* y = reinterpret_cast<device OutT*>(b.qs__op_y);
-            acc.for_each(M, [&](int m, thread float& a) __attribute__((always_inline)) {
-                y[size_t(m) * size_t(N) + size_t(n)] = OutT(a);
+            acc.for_each(M, [&](int m, thread float* a) __attribute__((always_inline)) {
+                y[size_t(m) * size_t(N) + size_t(n)] = OutT(*a);
             });
         }
     }
@@ -422,45 +406,20 @@ struct Hint8SwigluRotGemvCore {
         const int n_safe = live_n ? n : (N - 1);
         const device int8_t* w_row = b.qs__op_wq + size_t(n_safe) * 512u;
 
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        qs_gemv_ssa_bank<4> acc;
+        acc.zero(M);
 #pragma clang loop unroll(full)
         for (int blk = 0; blk < 2; ++blk) {
             const int k = blk * 256 + lk * 16;
             const uint4 w4 = *reinterpret_cast<const device uint4*>(w_row + k);
-            const float4 w0 = float4(as_type<char4>(w4.x));
-            const float4 w1 = float4(as_type<char4>(w4.y));
-            const float4 w2 = float4(as_type<char4>(w4.z));
-            const float4 w3 = float4(as_type<char4>(w4.w));
             const float w_scale = float(b.qs__op_ws[size_t(blk) * size_t(N) + size_t(n_safe)]);
-            auto step_m = [&](int m_idx, thread float& acc_m) __attribute__((always_inline)) {
-                const threadgroup metal::vec<bfloat, 4>* xp =
-                    reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(
-                        x_rot_tg + size_t(m_idx) * 512u + size_t(k)
-                    );
-                const float d = metal::dot(float4(xp[0]), w0) + metal::dot(float4(xp[1]), w1) +
-                                metal::dot(float4(xp[2]), w2) + metal::dot(float4(xp[3]), w3);
-                acc_m = metal::fma(d, w_scale, acc_m);
-            };
-            step_m(0, a0);
-            if (M > 1) step_m(1, a1);
-            if (M > 2) step_m(2, a2);
-            if (M > 3) step_m(3, a3);
+            const qs_hooks::H8SmemBf16ActSrc act{ x_rot_tg, 512, k };
+            Hint8F5aGemvCore::accum_w4_block(acc, act, w4, w_scale, false, M);
         }
 
-#pragma clang loop unroll(full)
-        for (ushort off = 1u; off < ushort(LPR); off <<= 1u) {
-            a0 += metal::simd_shuffle_xor(a0, off);
-            if (M > 1) a1 += metal::simd_shuffle_xor(a1, off);
-            if (M > 2) a2 += metal::simd_shuffle_xor(a2, off);
-            if (M > 3) a3 += metal::simd_shuffle_xor(a3, off);
-        }
-
+        Hint8F5aGemvCore::reduce_lpr<LPR>(acc, M);
         if (lk == 0 && live_n) {
-            device OutT* y = reinterpret_cast<device OutT*>(b.qs__op_y);
-            y[size_t(n)] = OutT(a0);
-            if (M > 1) y[size_t(N) + size_t(n)] = OutT(a1);
-            if (M > 2) y[2u * size_t(N) + size_t(n)] = OutT(a2);
-            if (M > 3) y[3u * size_t(N) + size_t(n)] = OutT(a3);
+            Hint8F5aGemvCore::store_rows<OutT>(b, acc, M, n, N, false);
         }
         (void)p;
 #else
@@ -548,14 +507,6 @@ struct Hint8Q4G64AffineGemvCore {
 
         const ushort4 q4_mask_h = ushort4(0x6400u);
         const half4 q4_bias_h = half4(1024.0h);
-#define Q4A_F5A_DECODE8(u_, w_lo_, w_hi_)                                                     \
-        do {                                                                                  \
-            const uint uv_ = (u_);                                                            \
-            const ushort4 nl_ = ushort4(uv_, uv_ >> 4, uv_ >> 8, uv_ >> 12) & ushort4(0xFu);  \
-            const ushort4 nh_ = ushort4(uv_ >> 16, uv_ >> 20, uv_ >> 24, uv_ >> 28) & ushort4(0xFu); \
-            (w_lo_) = as_type<half4>(nl_ | q4_mask_h) - q4_bias_h;                            \
-            (w_hi_) = as_type<half4>(nh_ | q4_mask_h) - q4_bias_h;                            \
-        } while (0)
 
         float acc[16];
         for (int m = 0; m < M; ++m) acc[m] = 0.0f;
@@ -574,11 +525,12 @@ struct Hint8Q4G64AffineGemvCore {
                     ws_nxt = float(ws_row[g_nxt]);
                     wb_nxt = float(wb_row[g_nxt]);
                 }
-                half4 w0, w1, w2, w3, w4, w5, w6, w7;
-                Q4A_F5A_DECODE8(pw_cur.x, w0, w1);
-                Q4A_F5A_DECODE8(pw_cur.y, w2, w3);
-                Q4A_F5A_DECODE8(pw_cur.z, w4, w5);
-                Q4A_F5A_DECODE8(pw_cur.w, w6, w7);
+                const qs_q4_word8_pair<half4> p0 = qs_q4_decode_word8<half4>(pw_cur.x, q4_mask_h, q4_bias_h);
+                const qs_q4_word8_pair<half4> p1 = qs_q4_decode_word8<half4>(pw_cur.y, q4_mask_h, q4_bias_h);
+                const qs_q4_word8_pair<half4> p2 = qs_q4_decode_word8<half4>(pw_cur.z, q4_mask_h, q4_bias_h);
+                const qs_q4_word8_pair<half4> p3 = qs_q4_decode_word8<half4>(pw_cur.w, q4_mask_h, q4_bias_h);
+                const half4 w0 = p0.lo, w1 = p0.hi, w2 = p1.lo, w3 = p1.hi;
+                const half4 w4 = p2.lo, w5 = p2.hi, w6 = p3.lo, w7 = p3.hi;
                 const int k = blk * 256 + lk * 32;
                 const int g = blk * 4 + (lk >> 1);
                 for (int m = 0; m < M; ++m) {
@@ -607,7 +559,6 @@ struct Hint8Q4G64AffineGemvCore {
                 wb_cur = wb_nxt;
             }
         }
-#undef Q4A_F5A_DECODE8
 
         for (int m = 0; m < M; ++m) {
 #pragma clang loop unroll(full)

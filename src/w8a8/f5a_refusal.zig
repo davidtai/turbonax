@@ -31,23 +31,6 @@ fn isFloatDt(dt: DType) bool {
     return dt == .bfloat16 or dt == .float16 or dt == .float32;
 }
 
-/// Exact v1 HINT8 MoE cooperative GEMM refusal (`src/w8a8/hint8_moe.zig:coopGemmB256`).
-pub fn refusalMoeCoopB256(total_pairs: i32, max_tiles: i32, n: i32, k: i32, fg: i32, out_dt: DType) ?[]const u8 {
-    if (fg != 128 and fg != 256) return "fg must be 128 or 256";
-    if (total_pairs < 1 or max_tiles < 1 or n < 128 or @rem(n, 128) != 0) return "bad coop dims";
-    if (k < fg or @rem(k, fg) != 0) return "K must be multiple of fg";
-    if (!isFloatDt(out_dt)) return "out_dt must be float";
-    return null;
-}
-
-/// Exact v1 HINT8 MoE gather-GEMV refusal (`src/w8a8/hint8_moe.zig:moeGemvB256`).
-pub fn refusalMoeGemvB256(total_pairs: i32, n: i32, k: i32, topk: i32, is_stage1: bool, out_dt: DType) ?[]const u8 {
-    if (total_pairs < 1 or n < 1 or k < 512 or @rem(k, 512) != 0) return "bad moe gemv dims";
-    if (is_stage1 and topk < 1) return "stage1 requires topk >= 1";
-    if (!isFloatDt(out_dt)) return "out_dt must be float";
-    return null;
-}
-
 fn refusalHint8GemvCommon(xs: []const i32, wq: ArrayDesc, ws: ArrayDesc, out: DType) ?[]const u8 {
     if (xs.len != 2 or wq.shape.len != 2 or xs[1] != wq.shape[1]) return "x and wq must be [M, K] and [N, K]";
     const m = xs[0];

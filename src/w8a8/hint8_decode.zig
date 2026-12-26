@@ -25,6 +25,7 @@ const mlx = sdk.mlx;
 const bf64 = @import("w8a8_block_f64");
 const hint8_gemv = @import("hint8_gemv.zig");
 const f5a_refusal = @import("f5a_refusal.zig");
+const f5a_rules = @import("f5a_rules");
 
 fn toF5aDt(dt: mlx.mlx_dtype) f5a_refusal.DType {
     return switch (dt) {
@@ -1204,8 +1205,8 @@ pub fn gemvHint8Fused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, ou
     const m = xs[0];
     const n = wqs[0];
     const k = xs[1];
-    const f = bf64.Format.hint8(@intCast(k)).?;
-    const h_blk: c_int = @intCast(f.h);
+    const fmt = f5a_rules.resolveHint8FormatDims(@intCast(k)).?;
+    const h_blk: c_int = @intCast(fmt.h_blk);
     const is_row: c_int = @intFromBool(mlx.getShape(ws).len == 1);
     return runGemvFused(x, wq, ws, m, n, h_blk, is_row, out, s);
 }
@@ -2413,14 +2414,7 @@ pub fn gemvQ4G64PreRotated(
     const s_dt = mlx.mlx_array_dtype(scales);
     const b_dt = mlx.mlx_array_dtype(biases);
 
-    const x_bytes: i64 = @as(i64, m) * @as(i64, k) * 2;
-    const sum_bytes: i64 = @as(i64, m) * @as(i64, @divExact(k, 64)) * 4;
-    const mode_idx: u8 = if (x_dt == .float32 or x_bytes > 16384)
-        0
-    else if (x_bytes + sum_bytes <= 16384)
-        2
-    else
-        1;
+    const mode_idx: u8 = f5a_rules.resolveQ4G64Mode(@intCast(m), @intCast(k), x_dt == .float32);
 
     const kern = try q4G64GemvKernel(mode_idx);
     const key = Q4G64GemvCfgKey{

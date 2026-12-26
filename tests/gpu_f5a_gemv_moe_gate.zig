@@ -243,9 +243,10 @@ test "gpu-f5a-parity: 1. hint8_moe modes 3 & 4 (all 3 graphs)" {
     const pd = nax_int8.f5a_dispatch;
     const pg = nax_int8.f5a_graphs;
 
-    // Mode 3: ALL 2 graphs in MOE_COOP_TABLE (dir_bf16 & map_bf16) across FG in {128, 256}
+    // Mode 3: ALL 2 graphs in MOE_COOP_TABLE (dir_bf16 & map_bf16) at FG=256 (v1 coopGemmB256 always passes FG=256)
     for (pg.MOE_COOP_TABLE, 0..) |entry, idx| {
-        for ([_]u32{ 256, 128 }) |fg| {
+        const fg: u32 = 256;
+        {
             try arena.reset();
             const E: u32 = 3;
             const N: u32 = 128;
@@ -366,13 +367,15 @@ test "gpu-f5a-parity: 2. hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 12 graphs
         const out_dt = fusionDtToQs(entry.out_dt);
         const M: u32 = if (entry.max_m == 1) 1 else if (idx % 2 == 0) 16 else 4;
         const N: u32 = if (idx % 2 == 1) 203 else 200;
-        const is_row: bool = (idx % 2) == 1;
-        const b_blk: u32 = if (!is_row) 256 else switch (idx % 3) {
-            0 => 64,
-            1 => 128,
-            else => 256,
+        const is_row: bool = (idx & 1) != 0;
+        // Choose K so v1/v2 `f5a_rules.resolveRowBBlk(M, K, is_row)` exercises all B_BLK in {64, 128, 256}:
+        //   K=192 -> h=64, K=384 -> h=128, K=512 (M=1) -> 256, K=4096 (M>=4 row) -> 128.
+        const K: u32 = if (!is_row) 512 else switch (idx % 3) {
+            0 => 192,
+            1 => 384,
+            else => if (M >= 4) 4096 else 512,
         };
-        const K: u32 = 512;
+        const b_blk: u32 = nax_int8.f5a_rules.resolveRowBBlk(M, K, is_row).?;
         const fast_mode: u8 = @intCast(idx % 3); // 0=plain, 1=RPT2, 2=PAIR1
         const nsg: u32 = if (fast_mode == 2) 4 else if (fast_mode == 1) (if ((idx & 1) != 0) @as(u32, 8) else @as(u32, 4)) else if ((idx % 4) == 0) @as(u32, 2) else @as(u32, 4);
 
@@ -408,7 +411,7 @@ test "gpu-f5a-parity: 2. hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 12 graphs
         defer c1.deinit(alloc);
         try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ ((N + bn - 1) / bn) * tg_x, 1, 1 }, [3]u32{ tg_x, 1, 1 } });
 
-        const sp: pd.GemvStep2Spec = .{ .b_blk = b_blk, .is_row_mode = is_row, .nsg = nsg, .fast_mode = fast_mode };
+        const sp: pd.GemvStep2Spec = .{ .nsg = nsg, .fast_mode = fast_mode };
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.GemvStep2Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
                 _ = try pd.encodeGemvStep2(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3);
@@ -417,28 +420,66 @@ test "gpu-f5a-parity: 2. hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 12 graphs
         try expectBitExact(name, y1, y2);
     }
 
-    // 2. ALL 2 graphs in GEMV_SMEMX_TABLE (bf16 -> f32, bm1 & bm8) across B_BLK in {64, 128, 256} and row/blk
+    // Dedicated parity row for row mode at M>=4, K=4096 (verifies resolveRowBBlk switches B_BLK 256 -> 128)
+    {
+        try arena.reset();
+        const M: u32 = 5;
+        const N: u32 = 203;
+        const K: u32 = 4096;
+        const b_blk: u32 = nax_int8.f5a_rules.resolveRowBBlk(M, K, true).?;
+        try std.testing.expectEqual(@as(u32, 128), b_blk);
+        const x_rot = try allocZero(&arena, &.{ M, K }, .bfloat16);
+        const wq = try allocZero(&arena, &.{ N, K }, .int8);
+        const ws = try allocZero(&arena, &.{N}, .float32);
+        const y1 = try allocSentinel(&arena, &.{ M, N }, .bfloat16, 0xA5);
+        const y2 = try allocSentinel(&arena, &.{ M, N }, .bfloat16, 0x5A);
+        fillBf16Rand(x_rot, 5390, 1.0);
+        fillI8Rand(wq, 5391);
+        fillPosF32Rand(ws, 5392, 0.03);
+        const bn: u32 = 4 * (32 / (b_blk / 16));
+        const v1_ins = [_]qs.Tensor{ x_rot, wq, ws };
+        const v1_outs = [_]qs.Tensor{y1};
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
+            .{ .name = "BM", .value = .{ .int = @intCast(M) } },
+            .{ .name = "B_BLK", .value = .{ .int = @intCast(b_blk) } },
+            .{ .name = "XT", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "TY", .value = .{ .dtype = .bfloat16 } },
+        };
+        var c1 = try compileV1(alloc, &ctx, "gemv_s2_row_m5_k4096_b128", &.{ "x_rot", "wq", "ws" }, &.{"y"}, "#define HINT8_STEP 2\n#define IS_ROW_MODE 1\n#define GEMV_NSG 4\n#define GEMV_RPT 1\n#define GEMV_PAIR 0\n#define GEMV_SMEM_X 0\n", v1_hint8_gemv, &v1_ins, &v1_outs, &targs);
+        defer c1.deinit(alloc);
+        try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ ((N + bn - 1) / bn) * 128, 1, 1 }, [3]u32{ 128, 1, 1 } });
+        const sp: pd.GemvStep2Spec = .{ .nsg = 4, .fast_mode = 0 };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.GemvStep2Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
+                _ = try pd.encodeGemvStep2(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3);
+            }
+        }.go, .{ &ctx, sp, x_rot, wq, ws, y2 });
+        try expectBitExact("gemv_s2_row_m5_k4096_b128", y1, y2);
+    }
+
+    // 2. ALL 2 graphs in GEMV_SMEMX_TABLE (bf16 -> f32, bm1 & bm8) across derived B_BLK in {64, 128, 256} + M=10 fallback
     for (pg.GEMV_SMEMX_TABLE, 0..) |entry, idx| {
-        for ([_]struct { b_blk: u32, is_row: bool }{
-            .{ .b_blk = 256, .is_row = false },
-            .{ .b_blk = 128, .is_row = true },
-            .{ .b_blk = 64, .is_row = true },
+        for ([_]struct { k: u32, is_row: bool }{
+            .{ .k = 512, .is_row = false },
+            .{ .k = 384, .is_row = true },
+            .{ .k = 192, .is_row = true },
         }) |cfg| {
             try arena.reset();
             const M: u32 = if (entry.max_m == 1) 1 else 8;
             const N: u32 = 203;
-            const K: u32 = 512;
+            const K: u32 = cfg.k;
+            const b_blk: u32 = nax_int8.f5a_rules.resolveRowBBlk(M, K, cfg.is_row).?;
 
             const x_rot = try allocZero(&arena, &.{ M, K }, .bfloat16);
             const wq = try allocZero(&arena, &.{ N, K }, .int8);
-            const ws = if (cfg.is_row) try allocZero(&arena, &.{N}, .float32) else try allocZero(&arena, &.{ K / cfg.b_blk, N }, .float32);
+            const ws = if (cfg.is_row) try allocZero(&arena, &.{N}, .float32) else try allocZero(&arena, &.{ K / b_blk, N }, .float32);
             const y1 = try allocSentinel(&arena, &.{ M, N }, .float32, 0xA5);
             const y2 = try allocSentinel(&arena, &.{ M, N }, .float32, 0x5A);
-            fillBf16Rand(x_rot, 5400 + idx * 10 + cfg.b_blk, 1.0);
-            fillI8Rand(wq, 5401 + idx * 10 + cfg.b_blk);
-            fillPosF32Rand(ws, 5402 + idx * 10 + cfg.b_blk, 0.03);
+            fillBf16Rand(x_rot, 5400 + idx * 10 + b_blk, 1.0);
+            fillI8Rand(wq, 5401 + idx * 10 + b_blk);
+            fillPosF32Rand(ws, 5402 + idx * 10 + b_blk, 0.03);
 
-            const lpr: u32 = cfg.b_blk / 16;
+            const lpr: u32 = b_blk / 16;
             const bn: u32 = 4 * (32 / lpr);
             const defs = try std.fmt.allocPrint(alloc, "#define HINT8_STEP 2\n#define IS_ROW_MODE {d}\n#define GEMV_NSG 4\n#define GEMV_RPT 1\n#define GEMV_PAIR 0\n#define GEMV_SMEM_X 1\n", .{
                 @intFromBool(cfg.is_row),
@@ -448,17 +489,17 @@ test "gpu-f5a-parity: 2. hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 12 graphs
             const v1_outs = [_]qs.Tensor{y1};
             const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "BM", .value = .{ .int = @intCast(M) } },
-                .{ .name = "B_BLK", .value = .{ .int = @intCast(cfg.b_blk) } },
+                .{ .name = "B_BLK", .value = .{ .int = @intCast(b_blk) } },
                 .{ .name = "XT", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "TY", .value = .{ .dtype = .float32 } },
             };
             var lbl: [64]u8 = undefined;
-            const name = try std.fmt.bufPrint(&lbl, "gemv_smemx_{d}_b{d}", .{ idx, cfg.b_blk });
+            const name = try std.fmt.bufPrint(&lbl, "gemv_smemx_{d}_b{d}", .{ idx, b_blk });
             var c1 = try compileV1(alloc, &ctx, name, &.{ "x_rot", "wq", "ws" }, &.{"y"}, defs, v1_hint8_gemv, &v1_ins, &v1_outs, &targs);
             defer c1.deinit(alloc);
             try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ ((N + bn - 1) / bn) * 128, 1, 1 }, [3]u32{ 128, 1, 1 } });
 
-            const sp: pd.GemvStep2Spec = .{ .b_blk = cfg.b_blk, .is_row_mode = cfg.is_row, .nsg = 4, .fast_mode = 3 };
+            const sp: pd.GemvStep2Spec = .{ .nsg = 4, .fast_mode = 3 };
             try runOne(&ctx, struct {
                 fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.GemvStep2Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
                     _ = try pd.encodeGemvStep2(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3);
@@ -466,6 +507,39 @@ test "gpu-f5a-parity: 2. hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 12 graphs
             }.go, .{ &ctx, sp, x_rot, wq, ws, y2 });
             try expectBitExact(name, y1, y2);
         }
+    }
+    // SMEM_X at M=10 (>8) falls back to plain GEMV matching v1 `hint8_gemv.zig`
+    {
+        try arena.reset();
+        const M: u32 = 10;
+        const N: u32 = 203;
+        const K: u32 = 512;
+        const x_rot = try allocZero(&arena, &.{ M, K }, .bfloat16);
+        const wq = try allocZero(&arena, &.{ N, K }, .int8);
+        const ws = try allocZero(&arena, &.{ K / 256, N }, .float32);
+        const y1 = try allocSentinel(&arena, &.{ M, N }, .float32, 0xA5);
+        const y2 = try allocSentinel(&arena, &.{ M, N }, .float32, 0x5A);
+        fillBf16Rand(x_rot, 5490, 1.0);
+        fillI8Rand(wq, 5491);
+        fillPosF32Rand(ws, 5492, 0.03);
+        const v1_ins = [_]qs.Tensor{ x_rot, wq, ws };
+        const v1_outs = [_]qs.Tensor{y1};
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
+            .{ .name = "BM", .value = .{ .int = @intCast(M) } },
+            .{ .name = "B_BLK", .value = .{ .int = 256 } },
+            .{ .name = "XT", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "TY", .value = .{ .dtype = .float32 } },
+        };
+        var c1 = try compileV1(alloc, &ctx, "gemv_smemx_m10_fallback_plain", &.{ "x_rot", "wq", "ws" }, &.{"y"}, "#define HINT8_STEP 2\n#define IS_ROW_MODE 0\n#define GEMV_NSG 4\n#define GEMV_RPT 1\n#define GEMV_PAIR 0\n#define GEMV_SMEM_X 0\n", v1_hint8_gemv, &v1_ins, &v1_outs, &targs);
+        defer c1.deinit(alloc);
+        try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ ((N + 7) / 8) * 128, 1, 1 }, [3]u32{ 128, 1, 1 } });
+        const sp: pd.GemvStep2Spec = .{ .nsg = 4, .fast_mode = 3 };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.GemvStep2Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
+                _ = try pd.encodeGemvStep2(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3);
+            }
+        }.go, .{ &ctx, sp, x_rot, wq, ws, y2 });
+        try expectBitExact("gemv_smemx_m10_fallback_plain", y1, y2);
     }
 
     // 3. ALL 2 graphs in GEMV_MULTI3_TABLE (bf16 -> bf16, bm1 & bm16)
@@ -516,7 +590,7 @@ test "gpu-f5a-parity: 2. hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 12 graphs
             defer c1.deinit(alloc);
             try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ ((N + bn - 1) / bn) * tg_x, 1, 1 }, [3]u32{ tg_x, 1, 1 } });
 
-            const sp: pd.GemvMulti3Spec = .{ .b_blk = b_blk, .is_row_mode = is_row, .nsg = nsg, .n0 = N0, .n01 = N01 };
+            const sp: pd.GemvMulti3Spec = .{ .nsg = nsg, .n0 = N0, .n01 = N01 };
             try runOne(&ctx, struct {
                 fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.GemvMulti3Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor) !void {
                     _ = try pd.encodeGemvMulti3(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3, a4, a5);
@@ -537,14 +611,19 @@ test "gpu-f5a-parity: 3. hint8_decode STEP 3, 8, 11, 18 (all 6 graphs)" {
     const pd = nax_int8.f5a_dispatch;
     const pg = nax_int8.f5a_graphs;
 
-    // 1. STEP 3: ALL 2 graphs (bm1 & bm16) across ALL 3 B_BLK in {64, 128, 256} (exercises RR in {2, 4, 8}!)
+    // 1. STEP 3: ALL 2 graphs (bm1 & bm16) across ALL 3 derived H_BLK in {64, 128, 256} (exercises RR in {2, 4, 8}!)
     for (pg.FUSED_ROT_S3_TABLE, 0..) |entry, idx| {
-        for ([_]u32{ 64, 128, 256 }) |b_blk| {
+        for ([_]struct { k: u32, is_row: bool }{
+            .{ .k = 192, .is_row = true },
+            .{ .k = 384, .is_row = true },
+            .{ .k = 512, .is_row = false },
+        }) |cfg| {
             try arena.reset();
             const M: u32 = if (entry.max_m == 1) 1 else 16;
             const N: u32 = 203;
-            const K: u32 = 512;
-            const is_row: bool = (b_blk != 256);
+            const K: u32 = cfg.k;
+            const is_row: bool = cfg.is_row;
+            const b_blk: u32 = nax_int8.f5a_rules.resolveHint8FormatDims(K).?.h_blk;
 
             const x = try allocZero(&arena, &.{ M, K }, .bfloat16);
             const wq = try allocZero(&arena, &.{ N, K }, .int8);
@@ -575,7 +654,7 @@ test "gpu-f5a-parity: 3. hint8_decode STEP 3, 8, 11, 18 (all 6 graphs)" {
             defer c1.deinit(alloc);
             try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ ((N + bn - 1) / bn) * 128, 1, 1 }, [3]u32{ 128, 1, 1 } });
 
-            const sp: pd.FusedRotS3Spec = .{ .b_blk = b_blk, .is_row_mode = is_row };
+            const sp: pd.FusedRotS3Spec = .{};
             try runOne(&ctx, struct {
                 fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.FusedRotS3Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
                     _ = try pd.encodeFusedRotS3(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3);
@@ -667,24 +746,28 @@ test "gpu-f5a-parity: 3. hint8_decode STEP 3, 8, 11, 18 (all 6 graphs)" {
         try expectBitExact(name, y1, y2);
     }
 
-    // 4. STEP 18: Q4_AFFINE_S18_TABLE (`stg_bf16_bf16_bf16`) across BOTH SUM64_TG=1 and SUM64_TG=0
-    for ([_]struct { sum64: bool, m: u32, k: u32, n: u32 }{
-        .{ .sum64 = true, .m = 2, .k = 512, .n = 203 },
-        .{ .sum64 = false, .m = 2, .k = 4096, .n = 32 },
+    // 4. STEP 18: Q4_AFFINE_S18_TABLE (`stg_bf16_bf16_bf16`) across BOTH v1-derived mode 2 (SUM64_TG=1) and mode 1 (SUM64_TG=0)
+    for ([_]struct { m: u32, k: u32, n: u32, expect_mode: u8 }{
+        .{ .m = 2, .k = 512, .n = 203, .expect_mode = 2 },
+        .{ .m = 4, .k = 2048, .n = 64, .expect_mode = 1 }, // x_bytes=16384, x+sum=16896 -> v1 picks mode 1
+        .{ .m = 2, .k = 4096, .n = 32, .expect_mode = 1 },
     }) |cfg| {
         try arena.reset();
+        const mode_idx = nax_int8.f5a_rules.resolveQ4G64Mode(cfg.m, cfg.k, false);
+        try std.testing.expectEqual(cfg.expect_mode, mode_idx);
+        const sum64 = (mode_idx == 2);
         const x_rot = try allocZero(&arena, &.{ cfg.m, cfg.k }, .bfloat16);
         const w = try allocZero(&arena, &.{ cfg.n, cfg.k / 8 }, .uint32);
         const scales = try allocZero(&arena, &.{ cfg.n, cfg.k / 64 }, .bfloat16);
         const biases = try allocZero(&arena, &.{ cfg.n, cfg.k / 64 }, .bfloat16);
         const y1 = try allocSentinel(&arena, &.{ cfg.m, cfg.n }, .bfloat16, 0xA5);
         const y2 = try allocSentinel(&arena, &.{ cfg.m, cfg.n }, .bfloat16, 0x5A);
-        fillBf16Rand(x_rot, 5900 + cfg.k, 1.0);
-        fillU32Rand(w, 5901 + cfg.k);
-        fillBf16Rand(scales, 5902 + cfg.k, 0.05);
-        fillBf16Rand(biases, 5903 + cfg.k, 0.05);
+        fillBf16Rand(x_rot, 5900 + cfg.k + cfg.m, 1.0);
+        fillU32Rand(w, 5901 + cfg.k + cfg.m);
+        fillBf16Rand(scales, 5902 + cfg.k + cfg.m, 0.05);
+        fillBf16Rand(biases, 5903 + cfg.k + cfg.m, 0.05);
 
-        const defs = try std.fmt.allocPrint(alloc, "#define HINT8_STEP 18\n#define STAGE_X 1\n#define SUM64_TG {d}\n", .{@intFromBool(cfg.sum64)});
+        const defs = try std.fmt.allocPrint(alloc, "#define HINT8_STEP 18\n#define STAGE_X 1\n#define SUM64_TG {d}\n", .{@intFromBool(sum64)});
         defer alloc.free(defs);
         const v1_ins = [_]qs.Tensor{ x_rot, w, scales, biases };
         const v1_outs = [_]qs.Tensor{y1};
@@ -697,12 +780,12 @@ test "gpu-f5a-parity: 3. hint8_decode STEP 3, 8, 11, 18 (all 6 graphs)" {
             .{ .name = "TY", .value = .{ .dtype = .bfloat16 } },
         };
         var lbl: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&lbl, "s18_q4aff_stg_s64{d}", .{@intFromBool(cfg.sum64)});
+        const name = try std.fmt.bufPrint(&lbl, "s18_q4aff_m{d}_k{d}_mode{d}", .{ cfg.m, cfg.k, mode_idx });
         var c1 = try compileV1(alloc, &ctx, name, &.{ "x_rot", "w", "scales", "biases" }, &.{"y"}, defs, v1_hint8_decode, &v1_ins, &v1_outs, &targs);
         defer c1.deinit(alloc);
         try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ ((cfg.n + 15) / 16) * 128, 1, 1 }, [3]u32{ 128, 1, 1 } });
 
-        const sp: pd.Q4AffineS18Spec = .{ .stage_x = true, .sum64_tg = cfg.sum64 };
+        const sp: pd.Q4AffineS18Spec = .{};
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.Q4AffineS18Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor) !void {
                 _ = try pd.encodeQ4AffineS18(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3, a4);
@@ -764,7 +847,6 @@ test "gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-c
         var fc: qs.FnConstants = .none;
         try fc.putUint32(200, 128);
         try fc.putUint32(201, 256);
-        try fc.putUint32(202, 256);
         const pso_mut = try compileMutatedKernel(
             alloc, ctx.dev, &mut_cache, pd.MOE_COOP_BUNDLES[0], &fc,
             "xs_t[int(idx[1]) * KG + g] * ws_t[int(idx[0]) * KG + g]",
@@ -826,7 +908,7 @@ test "gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-c
         fillBf16Rand(x_rot, 6820, 1.0);
         fillI8Rand(wq, 6821);
         fillPosF32Rand(ws, 6822, 0.04);
-        const sp: pd.GemvStep2Spec = .{ .b_blk = 256, .is_row_mode = false, .nsg = 4, .fast_mode = 0 };
+        const sp: pd.GemvStep2Spec = .{ .nsg = 4, .fast_mode = 0 };
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.GemvStep2Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
                 _ = try pd.encodeGemvStep2(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3);
@@ -841,8 +923,8 @@ test "gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-c
         try fc.putUint32(211, 0);
         const pso_mut = try compileMutatedKernel(
             alloc, ctx.dev, &mut_cache, pd.GEMV_S2_BUNDLES[0], &fc,
-            "return (tnx_fc_n8g_row != 0u) ? (acc + d) : metal::fma(d, ws, acc);",
-            "return (tnx_fc_n8g_row != 0u) ? (acc - d) : metal::fma(-d, ws, acc);",
+            "*a = is_row ? (*a + d) : metal::fma(d, ws, *a);",
+            "*a = is_row ? (*a - d) : metal::fma(-d, ws, *a);",
         );
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.GemvStep2Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
@@ -863,7 +945,7 @@ test "gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-c
         fillBf16Rand(x_rot, 6830, 1.0);
         fillI8Rand(wq, 6831);
         fillPosF32Rand(ws, 6832, 0.04);
-        const sp: pd.GemvStep2Spec = .{ .b_blk = 256, .is_row_mode = false, .nsg = 4, .fast_mode = 3 };
+        const sp: pd.GemvStep2Spec = .{ .nsg = 4, .fast_mode = 3 };
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.GemvStep2Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
                 _ = try pd.encodeGemvStep2(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3);
@@ -876,8 +958,8 @@ test "gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-c
         try fc.putUint32(209, 0);
         const pso_mut = try compileMutatedKernel(
             alloc, ctx.dev, &mut_cache, pd.GEMV_SMEMX_BUNDLES[0], &fc,
-            "return (tnx_fc_n8g_row != 0u) ? (acc + d) : metal::fma(d, ws, acc);",
-            "return (tnx_fc_n8g_row != 0u) ? (acc - d) : metal::fma(-d, ws, acc);",
+            "*a = is_row ? (*a + d) : metal::fma(d, ws, *a);",
+            "*a = is_row ? (*a - d) : metal::fma(-d, ws, *a);",
         );
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.GemvStep2Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
@@ -898,7 +980,7 @@ test "gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-c
         fillBf16Rand(x, 6840, 1.0);
         fillI8Rand(wq, 6841);
         fillPosF32Rand(ws, 6842, 0.04);
-        const sp: pd.FusedRotS3Spec = .{ .b_blk = 256, .is_row_mode = false };
+        const sp: pd.FusedRotS3Spec = .{};
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.FusedRotS3Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
                 _ = try pd.encodeFusedRotS3(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3);
@@ -948,8 +1030,8 @@ test "gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-c
         try fc.putUint32(210, 4);
         const pso_mut = try compileMutatedKernel(
             alloc, ctx.dev, &mut_cache, pd.S8_BUNDLES[0], &fc,
-            "a = metal::fma(float(d), xs_v * w_scale, a);",
-            "a = metal::fma(-float(d), xs_v * w_scale, a);",
+            "*a = metal::fma(float(d), xs_v * w_scale, *a);",
+            "*a = metal::fma(-float(d), xs_v * w_scale, *a);",
         );
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.I8SmallMS8Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor) !void {
@@ -980,8 +1062,8 @@ test "gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-c
         try fc.putUint32(207, 1);
         const pso_mut = try compileMutatedKernel(
             alloc, ctx.dev, &mut_cache, pd.S11_BUNDLES[0], &fc,
-            "acc_m = metal::fma(d, w_scale, acc_m);",
-            "acc_m = metal::fma(-d, w_scale, acc_m);",
+            "float v0 = (g0f / (1.0f + metal::exp(-g0f))) * float(u0[0]);",
+            "float v0 = -(g0f / (1.0f + metal::exp(-g0f))) * float(u0[0]);",
         );
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, pso: qs.Pipeline, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor) !void {
@@ -1004,7 +1086,7 @@ test "gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-c
         fillU32Rand(w, 6871);
         fillBf16Rand(scales, 6872, 0.05);
         fillBf16Rand(biases, 6873, 0.05);
-        const sp: pd.Q4AffineS18Spec = .{ .stage_x = true, .sum64_tg = true };
+        const sp: pd.Q4AffineS18Spec = .{};
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.Q4AffineS18Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor) !void {
                 _ = try pd.encodeQ4AffineS18(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3, a4);
@@ -1186,7 +1268,7 @@ test "gpu-f5a-abba: standard -Dmicrobench paired speed gate (14 served/model row
         };
         var c1 = try compileV1(alloc, &ctx, row.label, &.{ "x_rot", "wq", "ws" }, &.{"y"}, defs, v1_hint8_gemv, &v1_ins, &v1_outs, &targs);
         defer c1.deinit(alloc);
-        const sp: pd.GemvStep2Spec = .{ .b_blk = 256, .is_row_mode = false, .nsg = row.nsg, .fast_mode = row.fm };
+        const sp: pd.GemvStep2Spec = .{ .nsg = row.nsg, .fast_mode = row.fm };
         const Ctx = struct { ctx: *qs.Context, c1: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, tg: [3]u32, sp: pd.GemvStep2Spec, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, y: qs.Tensor };
         const rctx = Ctx{ .ctx = &ctx, .c1 = c1, .ins = &v1_ins, .outs = &v1_outs, .grid = .{ ((row.n + bn - 1) / bn) * tg_x, 1, 1 }, .tg = .{ tg_x, 1, 1 }, .sp = sp, .xr = x_rot, .wq = wq, .ws = ws, .y = y };
         _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row.label, rctx, struct {
@@ -1229,7 +1311,7 @@ test "gpu-f5a-abba: standard -Dmicrobench paired speed gate (14 served/model row
         };
         var c1 = try compileV1(alloc, &ctx, "09_gemv_m3_m1_k2048_n6144_bf16_bf16", &.{ "x0", "x1", "x2", "wq", "ws" }, &.{"y"}, "#define HINT8_STEP 5\n#define IS_ROW_MODE 0\n#define GEMV_NSG 4\n", v1_hint8_gemv, &v1_ins, &v1_outs, &targs);
         defer c1.deinit(alloc);
-        const sp: pd.GemvMulti3Spec = .{ .b_blk = 256, .is_row_mode = false, .nsg = 4, .n0 = 2048, .n01 = 4096 };
+        const sp: pd.GemvMulti3Spec = .{ .nsg = 4, .n0 = 2048, .n01 = 4096 };
         const Ctx = struct { ctx: *qs.Context, c1: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: pd.GemvMulti3Spec, x0: qs.Tensor, x1: qs.Tensor, x2: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, y: qs.Tensor };
         const rctx = Ctx{ .ctx = &ctx, .c1 = c1, .ins = &v1_ins, .outs = &v1_outs, .grid = .{ ((N + 7) / 8) * 128, 1, 1 }, .sp = sp, .x0 = x0, .x1 = x1, .x2 = x2, .wq = wq, .ws = ws, .y = y };
         _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "09_gemv_m3_m1_k2048_n6144_bf16_bf16", rctx, struct {
@@ -1270,7 +1352,7 @@ test "gpu-f5a-abba: standard -Dmicrobench paired speed gate (14 served/model row
         };
         var c1 = try compileV1(alloc, &ctx, row.label, &.{ "x", "wq", "ws" }, &.{"y"}, hdr, v1_hint8_decode, &v1_ins, &v1_outs, &targs);
         defer c1.deinit(alloc);
-        const sp: pd.FusedRotS3Spec = .{ .b_blk = 256, .is_row_mode = false };
+        const sp: pd.FusedRotS3Spec = .{};
         const Ctx = struct { ctx: *qs.Context, c1: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: pd.FusedRotS3Spec, x: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, y: qs.Tensor };
         const rctx = Ctx{ .ctx = &ctx, .c1 = c1, .ins = &v1_ins, .outs = &v1_outs, .grid = .{ ((N + 7) / 8) * 128, 1, 1 }, .sp = sp, .x = x, .wq = wq, .ws = ws, .y = y };
         _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row.label, rctx, struct {
@@ -1385,7 +1467,7 @@ test "gpu-f5a-abba: standard -Dmicrobench paired speed gate (14 served/model row
         };
         var c1 = try compileV1(alloc, &ctx, "14_s18_q4aff_m1_k2048_n4096_stg_sum64_bf16", &.{ "x_rot", "w", "scales", "biases" }, &.{"y"}, "#define HINT8_STEP 18\n#define STAGE_X 1\n#define SUM64_TG 1\n", v1_hint8_decode, &v1_ins, &v1_outs, &targs);
         defer c1.deinit(alloc);
-        const sp: pd.Q4AffineS18Spec = .{ .stage_x = true, .sum64_tg = true };
+        const sp: pd.Q4AffineS18Spec = .{};
         const Ctx = struct { ctx: *qs.Context, c1: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: pd.Q4AffineS18Spec, xr: qs.Tensor, w: qs.Tensor, sc: qs.Tensor, bi: qs.Tensor, y: qs.Tensor };
         const rctx = Ctx{ .ctx = &ctx, .c1 = c1, .ins = &v1_ins, .outs = &v1_outs, .grid = .{ ((N + 15) / 16) * 128, 1, 1 }, .sp = sp, .xr = x_rot, .w = w, .sc = scales, .bi = biases, .y = y };
         _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "14_s18_q4aff_m1_k2048_n4096_stg_sum64_bf16", rctx, struct {
@@ -1399,5 +1481,6 @@ test "gpu-f5a-abba: standard -Dmicrobench paired speed gate (14 served/model row
         }.f, &.{harness.parityBuffer("y", y)}, cfg);
     }
 
-    try gate.finish(14);
+    try gate.finish(14, "gpu-f5a-gemv-moe");
+    try harness.doneSpeedGate();
 }
