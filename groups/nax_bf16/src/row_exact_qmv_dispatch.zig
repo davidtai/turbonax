@@ -120,6 +120,18 @@ fn validateSingle(comptime bits: u32) fn (*const op_contract.Facts(SingleArg), v
             if (bf.shape[0] != n or bf.shape[1] != k / 64) return error.InvalidShape;
             if (yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
 
+            // Fail-closed vector load/store alignment guards:
+            //   - `x_in`: 16B (`uint4` in `load_x8`)
+            //   - `w_q`:  8B for Q8 (`uint2` in `decode_w8`), 2B for Q6 (`uint16_t` in `decode_w6`)
+            //   - `scales`/`biases`: 2B (`bfloat`)
+            //   - `y_out`: 8B for BF16 (`vec<bfloat,2/4>`), 16B for F32 (`float4`)
+            const w_align: usize = if (bits == 8) 8 else 2;
+            const y_align: usize = if (yf.dtype == .float32) 16 else 8;
+            if ((xf.byte_offset % 16) != 0) return error.InvalidShape;
+            if ((wf.byte_offset % w_align) != 0) return error.InvalidShape;
+            if ((sf.byte_offset % 2) != 0 or (bf.byte_offset % 2) != 0) return error.InvalidShape;
+            if ((yf.byte_offset % y_align) != 0) return error.InvalidShape;
+
             const mk = try op_contract.checkedMulU64(m, k);
             const nw = try op_contract.checkedMulU64(n, w_cols);
             const nsb = try op_contract.checkedMulU64(n, k / 64);
@@ -338,6 +350,7 @@ fn validateGroup4(facts: *const op_contract.Facts(Group4Arg), _: void) op_contra
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     if (m > 16 or k < 256 or (k % 256) != 0) return error.InvalidShape;
+    if ((xf.byte_offset % 16) != 0) return error.InvalidShape;
     const w_cols: u32 = k / 4;
     const g_cols: u32 = k / 64;
 
@@ -365,6 +378,9 @@ fn validateGroup4(facts: *const op_contract.Facts(Group4Arg), _: void) op_contra
             if (sf.shape[0] != n or sf.shape[1] != gc) return error.InvalidShape;
             if (bf.shape[0] != n or bf.shape[1] != gc) return error.InvalidShape;
             if (yf.shape[0] != mv or yf.shape[1] != n) return error.InvalidShape;
+            if ((wf.byte_offset % 8) != 0) return error.InvalidShape;
+            if ((sf.byte_offset % 2) != 0 or (bf.byte_offset % 2) != 0) return error.InvalidShape;
+            if ((yf.byte_offset % 8) != 0) return error.InvalidShape;
             el.set(wa, try op_contract.checkedMulU64(n, wc));
             el.set(sa, try op_contract.checkedMulU64(n, gc));
             el.set(ba, try op_contract.checkedMulU64(n, gc));
@@ -515,4 +531,150 @@ pub fn encodeGroup4Q8G64(
         .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_msl,
         .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_math_mode,
     }, dev, cache, enc, v, spec);
+}
+
+fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize, byte_offset: usize) op_contract.ArgFacts {
+    var sh: [op_contract.MAX_DIMS]i32 = @splat(0);
+    var st: [op_contract.MAX_DIMS]i64 = @splat(0);
+    var stride: i64 = 1;
+    var i: usize = shape.len;
+    while (i > 0) {
+        i -= 1;
+        sh[i] = @intCast(shape[i]);
+        st[i] = stride;
+        stride *= @as(i64, @intCast(shape[i]));
+    }
+    return .{
+        .dtype = dtype,
+        .ndim = @intCast(shape.len),
+        .shape = sh,
+        .strides = st,
+        .buffer_id = buf_id,
+        .byte_offset = byte_offset,
+    };
+}
+
+test "row_exact_qmv: fail-closed byte_offset alignment validation" {
+    const M: usize = 4;
+    const N: usize = 13;
+    const K: usize = 256;
+
+    // 1. Single Q8-G64: x_in % 16, w_q % 8, scales/biases % 2, y_out % 8
+    {
+        const ok: op_contract.Facts(SingleArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ M, K }, .bfloat16, 1, 16),
+            .w_q = makeFakeFacts(&.{ N, K / 4 }, .uint32, 2, 8),
+            .scales = makeFakeFacts(&.{ N, K / 64 }, .bfloat16, 3, 2),
+            .biases = makeFakeFacts(&.{ N, K / 64 }, .bfloat16, 4, 2),
+            .y_out = makeFakeFacts(&.{ M, N }, .bfloat16, 5, 8),
+        });
+        const v = try op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &ok, {});
+        try std.testing.expectEqual(@as(u32, M), v.dims.m);
+        try std.testing.expectEqual(@as(u32, N), v.dims.n);
+
+        for ([_]usize{ 2, 4, 8 }) |bad_x| {
+            var f = ok;
+            f.getPtr(.x_in).*.?.byte_offset = bad_x;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &f, {}));
+        }
+        for ([_]usize{ 2, 4 }) |bad_w| {
+            var f = ok;
+            f.getPtr(.w_q).*.?.byte_offset = bad_w;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &f, {}));
+        }
+        {
+            var f = ok;
+            f.getPtr(.scales).*.?.byte_offset = 1;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &f, {}));
+        }
+        {
+            var f = ok;
+            f.getPtr(.biases).*.?.byte_offset = 1;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &f, {}));
+        }
+        for ([_]usize{ 2, 4 }) |bad_y| {
+            var f = ok;
+            f.getPtr(.y_out).*.?.byte_offset = bad_y;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &f, {}));
+        }
+    }
+
+    // 2. Single Q6-G64: x_in % 16, w_q % 2, scales/biases % 2, y_out % 8 (BF16) / % 16 (F32)
+    {
+        const ok_bf16: op_contract.Facts(SingleArg) = .init(.{
+            .x_in = makeFakeFacts(&.{ M, K }, .bfloat16, 1, 32),
+            .w_q = makeFakeFacts(&.{ N, (K * 6) / 32 }, .uint32, 2, 2),
+            .scales = makeFakeFacts(&.{ N, K / 64 }, .bfloat16, 3, 2),
+            .biases = makeFakeFacts(&.{ N, K / 64 }, .bfloat16, 4, 2),
+            .y_out = makeFakeFacts(&.{ M, N }, .bfloat16, 5, 8),
+        });
+        _ = try op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &ok_bf16, {});
+
+        var bad_x = ok_bf16;
+        bad_x.getPtr(.x_in).*.?.byte_offset = 8;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &bad_x, {}));
+
+        var bad_w = ok_bf16;
+        bad_w.getPtr(.w_q).*.?.byte_offset = 1;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &bad_w, {}));
+
+        var bad_y_bf16 = ok_bf16;
+        bad_y_bf16.getPtr(.y_out).*.?.byte_offset = 4;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &bad_y_bf16, {}));
+
+        var ok_f32 = ok_bf16;
+        ok_f32.set(.y_out, makeFakeFacts(&.{ M, N }, .float32, 5, 16));
+        const vf = try op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &ok_f32, {});
+        try std.testing.expect(vf.dims.f32_out);
+
+        for ([_]usize{ 4, 8, 12 }) |bad_y_f32| {
+            var f = ok_f32;
+            f.getPtr(.y_out).*.?.byte_offset = bad_y_f32;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &f, {}));
+        }
+    }
+
+    // 3. Group4 Q8-G64: x_in % 16, w0..3 % 8, s0..3/b0..3 % 2, y0..3 % 8
+    {
+        const ok: op_contract.Facts(Group4Arg) = .init(.{
+            .x_in = makeFakeFacts(&.{ M, K }, .bfloat16, 1, 16),
+            .w0 = makeFakeFacts(&.{ 5, K / 4 }, .uint32, 2, 8),
+            .s0 = makeFakeFacts(&.{ 5, K / 64 }, .bfloat16, 3, 2),
+            .b0 = makeFakeFacts(&.{ 5, K / 64 }, .bfloat16, 4, 2),
+            .w1 = makeFakeFacts(&.{ 6, K / 4 }, .uint32, 5, 16),
+            .s1 = makeFakeFacts(&.{ 6, K / 64 }, .bfloat16, 6, 4),
+            .b1 = makeFakeFacts(&.{ 6, K / 64 }, .bfloat16, 7, 4),
+            .w2 = makeFakeFacts(&.{ 7, K / 4 }, .uint32, 8, 24),
+            .s2 = makeFakeFacts(&.{ 7, K / 64 }, .bfloat16, 9, 6),
+            .b2 = makeFakeFacts(&.{ 7, K / 64 }, .bfloat16, 10, 6),
+            .w3 = makeFakeFacts(&.{ 15, K / 4 }, .uint32, 11, 32),
+            .s3 = makeFakeFacts(&.{ 15, K / 64 }, .bfloat16, 12, 8),
+            .b3 = makeFakeFacts(&.{ 15, K / 64 }, .bfloat16, 13, 8),
+            .y0 = makeFakeFacts(&.{ M, 5 }, .bfloat16, 14, 8),
+            .y1 = makeFakeFacts(&.{ M, 6 }, .bfloat16, 15, 16),
+            .y2 = makeFakeFacts(&.{ M, 7 }, .bfloat16, 16, 24),
+            .y3 = makeFakeFacts(&.{ M, 15 }, .bfloat16, 17, 32),
+        });
+        _ = try op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &ok, {});
+
+        var bad_x = ok;
+        bad_x.getPtr(.x_in).*.?.byte_offset = 8;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &bad_x, {}));
+
+        inline for (.{ Group4Arg.w0, Group4Arg.w1, Group4Arg.w2, Group4Arg.w3 }) |wa| {
+            var f = ok;
+            f.getPtr(wa).*.?.byte_offset = 4;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &f, {}));
+        }
+        inline for (.{ Group4Arg.s0, Group4Arg.b1, Group4Arg.s2, Group4Arg.b3 }) |sba| {
+            var f = ok;
+            f.getPtr(sba).*.?.byte_offset = 1;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &f, {}));
+        }
+        inline for (.{ Group4Arg.y0, Group4Arg.y1, Group4Arg.y2, Group4Arg.y3 }) |ya| {
+            var f = ok;
+            f.getPtr(ya).*.?.byte_offset = 4;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &f, {}));
+        }
+    }
 }
