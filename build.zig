@@ -1804,64 +1804,34 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm_gate.has_side_effects = true;
     gpu_oq4e_gdn_attn_lm_gate_step.dependOn(&run_oq4e_gdn_attn_lm_gate.step);
 
-    // Qwen4 Staging-Retirement Ports GPU Parity & Core-Math Mutant Gate (8 functions across quant/gdn/hc)
-    // Lazy test-only `-Dstaging-ab` pulls the real `b07cbc0f` `turbonax_qwen4` module for 0-ULP A/B & speed gates.
-    const fetch_staging = b.option(bool, "staging-ab", "Fetch lazy b07cbc0f turbonax_staging baseline for gpu-qwen4-staging-ports-* 0-ULP A/B and speed gates") orelse false;
-    const gpu_staging_ports_compile_step = b.step("gpu-qwen4-staging-ports-compile", "Compile Qwen4 staging-retirement ports GPU parity, mutant, and A/B/B/A gate (-Dstaging-ab)");
-    const gpu_staging_ports_parity_step = b.step("gpu-qwen4-staging-ports-parity", "Run Qwen4 staging-retirement ports GPU 0-ULP A/B vs b07cbc0f, f64 oracle, and 7 core-math mutants (-Dstaging-ab)");
-    const gpu_staging_ports_gate_step = b.step("gpu-qwen4-staging-ports-gate", "Run Qwen4 staging-retirement ports paired A/B/B/A speed gate vs b07cbc0f (-Dstaging-ab)");
-    if (fetch_staging) {
-        if (b.lazyDependency("turbonax_staging", .{
-            .target = target,
-            .optimize = optimize,
-            .@"precompile-metal" = precompile_metal,
-        })) |staging_dep| {
-            const staging_ports_gate_mod = b.createModule(.{
-                .root_source_file = b.path("tests/gpu_qwen4_staging_ports_gate.zig"),
-                .target = target,
-                .optimize = optimize,
-                .imports = &.{
-                    .{ .name = "quicksilver", .module = qs_mod },
-                    .{ .name = "microbench_core", .module = mb_core_mod },
-                    .{ .name = "turbonax_quant", .module = quant_mod },
-                    .{ .name = "turbonax_gdn", .module = gdn_mod },
-                    .{ .name = "turbonax_hc", .module = hc_mod },
-                    .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
-                    .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
-                    .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
-                    .{ .name = "turbonax_staging", .module = staging_dep.module("turbonax_qwen4") },
-                    .{ .name = "turbonax_staging_nax_int8", .module = staging_dep.module("turbonax_nax_int8") },
-                },
-            });
-            const staging_ports_parity_test = addStrictTest(b, .{
-                .name = "turbonax-qwen4-staging-ports-parity",
-                .root_module = staging_ports_gate_mod,
-                .filters = &.{"gpu-qwen4-staging-ports-parity:"},
-            });
-            const staging_ports_abba_test = addStrictTest(b, .{
-                .name = "turbonax-qwen4-staging-ports-gate",
-                .root_module = staging_ports_gate_mod,
-                .filters = &.{"gpu-qwen4-staging-ports-abba:"},
-            });
-            const install_staging_ports_parity = b.addInstallArtifact(staging_ports_parity_test, .{});
-            const install_staging_ports_abba = b.addInstallArtifact(staging_ports_abba_test, .{});
-            gpu_staging_ports_compile_step.dependOn(&install_staging_ports_parity.step);
-            gpu_staging_ports_compile_step.dependOn(&install_staging_ports_abba.step);
+    // Qwen4 Staging-Retirement Ports GPU Parity, Oracle & Core-Math Mutant Gate (8 functions + generic DET5)
+    const staging_ports_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qwen4_staging_ports_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_quant", .module = quant_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
+        },
+    });
+    const staging_ports_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qwen4-staging-ports-parity",
+        .root_module = staging_ports_gate_mod,
+        .filters = &.{"gpu-qwen4-staging-ports-parity:"},
+    });
+    const gpu_staging_ports_compile_step = b.step("gpu-qwen4-staging-ports-compile", "Compile Qwen4 staging-retirement ports GPU parity, oracle, and mutant gate");
+    const install_staging_ports_parity = b.addInstallArtifact(staging_ports_parity_test, .{});
+    gpu_staging_ports_compile_step.dependOn(&install_staging_ports_parity.step);
 
-            const run_staging_ports_parity = b.addRunArtifact(staging_ports_parity_test);
-            run_staging_ports_parity.has_side_effects = true;
-            gpu_staging_ports_parity_step.dependOn(&run_staging_ports_parity.step);
-
-            const run_staging_ports_abba = b.addRunArtifact(staging_ports_abba_test);
-            run_staging_ports_abba.has_side_effects = true;
-            gpu_staging_ports_gate_step.dependOn(&run_staging_ports_abba.step);
-        }
-    } else {
-        const fail = b.addFail("gpu-qwen4-staging-ports-* requires -Dstaging-ab to load the b07cbc0f turbonax_staging baseline");
-        gpu_staging_ports_compile_step.dependOn(&fail.step);
-        gpu_staging_ports_parity_step.dependOn(&fail.step);
-        gpu_staging_ports_gate_step.dependOn(&fail.step);
-    }
+    const gpu_staging_ports_parity_step = b.step("gpu-qwen4-staging-ports-parity", "Run Qwen4 staging-retirement ports GPU f64/CPU oracle parity, DET5 200k hash build, and 7 core-math mutants");
+    const run_staging_ports_parity = b.addRunArtifact(staging_ports_parity_test);
+    run_staging_ports_parity.has_side_effects = true;
+    gpu_staging_ports_parity_step.dependOn(&run_staging_ports_parity.step);
 
     // oQ4e Verify Parity Gate (M=2..8 vs M=1, RED on old path)
     const oq4e_verify_parity_mod = b.createModule(.{
@@ -2001,27 +1971,85 @@ pub fn build(b: *std.Build) void {
         suite_step.dependOn(&run.step);
     }
 
-    // Aggregate compile step covering EVERY GPU gate and parity binary registered in build.zig.
-    // Runs at the end of `build()` over `b.top_level_steps` so any `gpu-*-compile` step declared
-    // anywhere above is collected automatically without maintaining a second list, plus an
-    // unfiltered compile of `pr1_gate_mod` so every sub-gate test block (`router-sort`, `pr8`..`pr13`)
-    // is type-checked.
+    // Aggregate compile step covering EVERY GPU gate, parity, speed, and test binary registered
+    // in build.zig. Runs at the very end of `build()` over all `gpu-*` top-level steps with zero
+    // exclusions: extracts the underlying `Compile` step from every `Compile`, `InstallArtifact`,
+    // or `Run` producer, fails closed if any `gpu-*` step hides behind `addFail` or has no compile
+    // artifact, and includes an unfiltered compile of `pr1_gate_mod` so every sub-gate test block
+    // (`router-sort`, `pr8`..`pr13`) is type-checked.
     const pr1_all_gates_compile = addStrictTest(b, .{
         .name = "turbonax-pr1-all-gates-compile",
         .root_module = pr1_gate_mod,
     });
     const gpu_gates_compile_step = b.step(
         "gpu-gates-compile",
-        "Compile every GPU gate and parity test binary registered in build.zig (offline)",
+        "Compile every GPU gate, parity, speed, and test binary registered in build.zig (offline)",
     );
+    var seen_gpu_compiles = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
+    seen_gpu_compiles.put(&pr1_all_gates_compile.step, {}) catch @panic("OOM");
     gpu_gates_compile_step.dependOn(&pr1_all_gates_compile.step);
     for (b.top_level_steps.values()) |tls| {
         const name = tls.step.name;
-        if (!std.mem.startsWith(u8, name, "gpu-") or !std.mem.endsWith(u8, name, "-compile")) continue;
+        if (!std.mem.startsWith(u8, name, "gpu-")) continue;
         if (std.mem.eql(u8, name, "gpu-gates-compile")) continue;
-        if (!fetch_staging and std.mem.eql(u8, name, "gpu-qwen4-staging-ports-compile")) continue;
-        gpu_gates_compile_step.dependOn(&tls.step);
+        const found = collectGpuStepCompiles(b, gpu_gates_compile_step, &seen_gpu_compiles, name, &tls.step);
+        if (found.compiles == 0 and !found.failed) {
+            gpu_gates_compile_step.dependOn(&b.addFail(b.fmt(
+                "gpu-gates-compile: top-level step '{s}' has no Compile dependency",
+                .{name},
+            )).step);
+        }
     }
+}
+
+fn collectGpuStepCompiles(
+    b: *std.Build,
+    target_step: *std.Build.Step,
+    seen: *std.AutoHashMap(*std.Build.Step, void),
+    root_name: []const u8,
+    step: *std.Build.Step,
+) struct { compiles: usize, failed: bool } {
+    var compiles: usize = 0;
+    var failed = false;
+    for (step.dependencies.items) |dep| {
+        switch (dep.tag) {
+            .compile => {
+                compiles += 1;
+                const gop = seen.getOrPut(dep) catch @panic("OOM");
+                if (!gop.found_existing) target_step.dependOn(dep);
+            },
+            .install_artifact => {
+                const ia = dep.cast(std.Build.Step.InstallArtifact).?;
+                const cs = &ia.artifact.step;
+                compiles += 1;
+                const gop = seen.getOrPut(cs) catch @panic("OOM");
+                if (!gop.found_existing) target_step.dependOn(cs);
+            },
+            .run => {
+                const run = dep.cast(std.Build.Step.Run).?;
+                if (run.producer) |prod| {
+                    const cs = &prod.step;
+                    compiles += 1;
+                    const gop = seen.getOrPut(cs) catch @panic("OOM");
+                    if (!gop.found_existing) target_step.dependOn(cs);
+                }
+            },
+            .fail => {
+                failed = true;
+                target_step.dependOn(&b.addFail(b.fmt(
+                    "gpu-gates-compile: top-level step '{s}' depends on a Fail step",
+                    .{root_name},
+                )).step);
+            },
+            .top_level => {
+                const sub = collectGpuStepCompiles(b, target_step, seen, root_name, dep);
+                compiles += sub.compiles;
+                failed = failed or sub.failed;
+            },
+            else => {},
+        }
+    }
+    return .{ .compiles = compiles, .failed = failed };
 }
 
 pub const SuiteOptions = struct {

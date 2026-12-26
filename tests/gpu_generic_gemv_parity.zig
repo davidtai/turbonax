@@ -285,3 +285,213 @@ test "gpu-generic-gemv-parity: swapped-slot mutant caught at M=1 and M=4" {
         });
     }
 }
+
+fn f32ToBf16Rne(v: f32) u16 {
+    const u: u32 = @bitCast(v);
+    const lsb: u32 = (u >> 16) & 1;
+    const rounding_bias: u32 = 0x7FFF + lsb;
+    return @truncate((u +% rounding_bias) >> 16);
+}
+
+const NarrowProbeArg = enum(u8) { x_in, x_s, w_q, w_s, y_out };
+const NarrowProbeRoute = enum(u8) { metal };
+
+fn validateNarrowProbeUnchecked(
+    facts: *const qs.op_contract.Facts(NarrowProbeArg),
+    _: void,
+) qs.op_contract.Error!qs.op_contract.Need(NarrowProbeArg, void) {
+    const xf = facts.get(.x_in) orelse return error.InvalidShape;
+    const xsf = facts.get(.x_s) orelse return error.InvalidShape;
+    const wf = facts.get(.w_q) orelse return error.InvalidShape;
+    const wsf = facts.get(.w_s) orelse return error.InvalidShape;
+    const yf = facts.get(.y_out) orelse return error.InvalidShape;
+    return .{
+        .dims = {},
+        .elems = .init(.{
+            .x_in = @as(u64, @intCast(xf.shape[0])) * @as(u64, @intCast(xf.shape[1])),
+            .x_s = @as(u64, @intCast(xsf.shape[0])) * @as(u64, @intCast(xsf.shape[1])),
+            .w_q = @as(u64, @intCast(wf.shape[0])) * @as(u64, @intCast(wf.shape[1])),
+            .w_s = @as(u64, @intCast(wsf.shape[0])) * @as(u64, @intCast(wsf.shape[1])),
+            .y_out = @as(u64, @intCast(yf.shape[0])) * @as(u64, @intCast(yf.shape[1])),
+        }),
+    };
+}
+
+const NARROW_PROBE_CONTRACT: qs.op_contract.OpContract(NarrowProbeArg, NarrowProbeRoute, void, void) = .{
+    .args = .init(.{
+        .x_in = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .x_s = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .w_q = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .w_s = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+        .y_out = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_fn} }),
+    .dims = validateNarrowProbeUnchecked,
+};
+
+fn computeCpuDenseRef(
+    dst: []u16,
+    xq: []const i8,
+    xs: []const f32,
+    wq: []const i8,
+    ws: []const f32,
+    m_rows: u32,
+    n_cols: u32,
+    k_dim: u32,
+) void {
+    const nb: usize = k_dim / 256;
+    for (0..m_rows) |m| {
+        for (0..n_cols) |n| {
+            var total: f32 = 0.0;
+            for (0..nb) |g| {
+                var acc: i32 = 0;
+                const kb = g * 256;
+                for (0..256) |kk| {
+                    acc += @as(i32, xq[m * k_dim + kb + kk]) * @as(i32, wq[n * k_dim + kb + kk]);
+                }
+                total = @mulAdd(f32, @as(f32, @floatFromInt(acc)), xs[g * m_rows + m] * ws[g * n_cols + n], total);
+            }
+            dst[m * n_cols + n] = f32ToBf16Rne(total);
+        }
+    }
+}
+
+test "gpu-generic-dense-n-tail: narrow_m16_bn64 refuses N%64!=0 while dense_bm64 writes partial tail (#145)" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const M: u32 = 4;
+    const N_ODD: u32 = 80; // 64 + 16 -> not a multiple of 64
+    const K: u32 = 256;
+    const NB: u32 = K / 256;
+
+    const xq = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .int8);
+    const xs = try arena.allocTensor(&.{ @intCast(NB), @intCast(M) }, .float32);
+    const wq = try arena.allocTensor(&.{ @intCast(N_ODD), @intCast(K) }, .int8);
+    const ws = try arena.allocTensor(&.{ @intCast(NB), @intCast(N_ODD) }, .float32);
+    const y_dense = try harness.allocGuardedTensor(&arena, &.{ @intCast(M), @intCast(N_ODD) }, .bfloat16, true);
+    const y_narrow = try harness.allocGuardedTensor(&arena, &.{ @intCast(M), @intCast(N_ODD) }, .bfloat16, true);
+    const y_probe = try harness.allocGuardedTensor(&arena, &.{ @intCast(M), @intCast(N_ODD) }, .bfloat16, true);
+
+    fillDeterministicI8(xq.hostSlice(i8).?, 14501);
+    fillDeterministicPosF32(xs.hostSlice(f32).?, 14502);
+    fillDeterministicI8(wq.hostSlice(i8).?, 14503);
+    fillDeterministicPosF32(ws.hostSlice(f32).?, 14504);
+
+    var y_ref_odd: [M * N_ODD]u16 = undefined;
+    computeCpuDenseRef(&y_ref_odd, xq.hostSlice(i8).?, xs.hostSlice(f32).?, wq.hostSlice(i8).?, ws.hostSlice(f32).?, M, N_ODD, K);
+
+    // 1. Sibling `dense_bm64` handles partial last tile (cols 64..79) cleanly at 0-ULP + canary intact.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try nax_int8.generic_dispatch.encodeDense(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            .dense_bm64,
+            .{ .x_q = xq, .x_scales = xs },
+            .{ .i8_b256f = .{ .w_q = wq, .w_s = ws } },
+            .none,
+            y_dense.view,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try verifyExactAndCanary(&y_ref_odd, y_dense.raw.hostSlice(u16).?, M * N_ODD, harness.SENTINEL_BF16_V2, "dense_bm64_N80");
+
+    // 2. Direct-kernel probe (without the N%64 contract guard) reproduces the #145 defect:
+    //    `NaxMatmulDispatch<false, true>` writes cols[0..64] exact and leaves cols[64..80] untouched sentinel.
+    {
+        const probe_facts: qs.op_contract.Facts(NarrowProbeArg) = .init(.{
+            .x_in = xq.facts(),
+            .x_s = xs.facts(),
+            .w_q = wq.facts(),
+            .w_s = ws.facts(),
+            .y_out = y_probe.view.facts(),
+        });
+        const pv = try qs.op_contract.validate(&NARROW_PROBE_CONTRACT, .metal, &probe_facts, {});
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_fn,
+            .msl_source = fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_msl,
+            .math_mode = fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_math_mode,
+        });
+        const p: nax_int8.generic_dispatch.NaxInt8GemmParams = .{ .m_dim = M, .n_dim = N_ODD, .k_dim = K };
+        const grid: [3]u32 = .{ ((M + 15) / 16) * ((N_ODD + 63) / 64), 1, 1 };
+        const tg: [3]u32 = .{ 128, 1, 1 };
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(pv.ticket(), pso);
+        // Generated ABI slots for `nax_int8_narrow_m16_bn64_bf16`: x_in=0, w_q=1, x_s=2, w_s=3, y_out=4, params=5.
+        try enc.setTensorReadOnly(xq, 0);
+        try enc.setTensorReadOnly(wq, 1);
+        try enc.setTensorReadOnly(xs, 2);
+        try enc.setTensorReadOnly(ws, 3);
+        try enc.setTensor(y_probe.view, 4);
+        try enc.setValue(nax_int8.generic_dispatch.NaxInt8GemmParams, &p, 5);
+        try enc.launchThreadgroups(pv.ticket(), grid, tg);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const probe_got = y_probe.view.hostSlice(u16).?;
+    for (0..M) |m| {
+        for (0..64) |n| try std.testing.expectEqual(y_ref_odd[m * N_ODD + n], probe_got[m * N_ODD + n]);
+        for (64..N_ODD) |n| try std.testing.expectEqual(harness.SENTINEL_BF16_V2, probe_got[m * N_ODD + n]);
+    }
+
+    // 3. Production `generic_dispatch.encodeDense(.narrow_m16_bn64)` MUST refuse N=80 fail-closed
+    //    with a diagnostic naming N=80 and 64, leaving `y_narrow` untouched.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(error.InvalidShape, nax_int8.generic_dispatch.encodeDense(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            .narrow_m16_bn64,
+            .{ .x_q = xq, .x_scales = xs },
+            .{ .i8_b256f = .{ .w_q = wq, .w_s = ws } },
+            .none,
+            y_narrow.view,
+        ));
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const ref_err = nax_int8.generic_dispatch.takeLastDenseRefusal() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, ref_err.message(), "N=80") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ref_err.message(), "64") != null);
+    for (y_narrow.view.hostSlice(u16).?) |v| try std.testing.expectEqual(harness.SENTINEL_BF16_V2, v);
+
+    // 4. Positive control: `narrow_m16_bn64` at N=128 (multiple of 64) writes all 512 elements 0-ULP exact.
+    const N_OK: u32 = 128;
+    const wq_ok = try arena.allocTensor(&.{ @intCast(N_OK), @intCast(K) }, .int8);
+    const ws_ok = try arena.allocTensor(&.{ @intCast(NB), @intCast(N_OK) }, .float32);
+    const y_ok = try harness.allocGuardedTensor(&arena, &.{ @intCast(M), @intCast(N_OK) }, .bfloat16, true);
+    fillDeterministicI8(wq_ok.hostSlice(i8).?, 14513);
+    fillDeterministicPosF32(ws_ok.hostSlice(f32).?, 14514);
+    var y_ref_ok: [M * N_OK]u16 = undefined;
+    computeCpuDenseRef(&y_ref_ok, xq.hostSlice(i8).?, xs.hostSlice(f32).?, wq_ok.hostSlice(i8).?, ws_ok.hostSlice(f32).?, M, N_OK, K);
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try nax_int8.generic_dispatch.encodeDense(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            .narrow_m16_bn64,
+            .{ .x_q = xq, .x_scales = xs },
+            .{ .i8_b256f = .{ .w_q = wq_ok, .w_s = ws_ok } },
+            .none,
+            y_ok.view,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try verifyExactAndCanary(&y_ref_ok, y_ok.raw.hostSlice(u16).?, M * N_OK, harness.SENTINEL_BF16_V2, "narrow_m16_bn64_N128");
+    std.debug.print("  [ISSUE-145 GPU] dense_bm64 N=80 0-ULP, narrow_m16_bn64 N=80 refused ({s}) + raw-kernel defect proven, N=128 0-ULP PASS\n", .{ref_err.message()});
+}

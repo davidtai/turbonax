@@ -4051,7 +4051,8 @@ fn makeH4DecodeS2Loader(comptime id: []const u8, comptime hook: *const tree.Kern
                 .{ .name = "scores", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
                 .{ .name = "w_sdn", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
                 .{ .name = "ws_sdn", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
-                .{ .name = "gate", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .constant, .index_domain = .flat_param } }, .required = true },
+                // Device, not constant: a caller that splits the rows binds the gate at a 2-byte offset per row.
+                .{ .name = "gate", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
             },
             .needs_context = ROW_COL_CONTEXT,
             .load_schedule = .default,
