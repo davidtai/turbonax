@@ -567,3 +567,142 @@ test "gpu-qsa-decode-tree-parity: 0-ULP vs M=1 ancestor path, batched linear, 1M
         .replacement = "if (ai > c) { ai -= c; idx += 2; m >>= 2; }",
     });
 }
+
+fn runM1OverlayParityCase(
+    ctx: *qs.Context,
+    alloc: std.mem.Allocator,
+    p0: u32,
+    n_ovlp: u32,
+) !ParityOutcome {
+    const hist_complete: u32 = p0 / RATIO;
+    const n_htail: u32 = p0 % RATIO;
+    const n_extra: u32 = (n_htail + n_ovlp) / RATIO;
+    const nb_blk_limit: u32 = hist_complete + n_extra;
+    const kv_cap: u32 = ((p0 + n_ovlp + 63) / 64) * 64;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HD)));
+
+    var arena = try ctx.createArena(256 * 1024 * 1024);
+    defer arena.deinit();
+
+    const q = try arena.allocTensor(&.{ 1, @intCast(HQ), 1, @intCast(HD) }, .bfloat16);
+    const k_hist = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(kv_cap), @intCast(HD) }, .bfloat16);
+    const v_hist = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(kv_cap), @intCast(HD) }, .bfloat16);
+    const nk = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(n_ovlp), @intCast(HD) }, .bfloat16);
+    const nv = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(n_ovlp), @intCast(HD) }, .bfloat16);
+    const blocks = try arena.allocTensor(&.{ 1, 1, @intCast(KB) }, .int32);
+    const ancb = try arena.allocTensor(&.{1}, .uint32);
+    const pacc = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(NS_TREE), @intCast(HD) }, .float32);
+    const pml = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(NS_TREE), 2 }, .float32);
+    const out_tree = try arena.allocTensor(&.{ 1, @intCast(HQ), 1, @intCast(HD) }, .bfloat16);
+
+    const anc_host = ancb.hostSlice(u32).?;
+    anc_host[0] = (@as(u32, 1) << @intCast(n_ovlp)) - 1;
+    fillTreeBlocksPerRow(blocks.hostSlice(i32).?, p0, 1, anc_host, true, nb_blk_limit, 0xa100 + p0 * 16 + n_ovlp, null);
+
+    var extra_blocks_seen: u32 = 0;
+    for (blocks.hostSlice(i32).?) |b_id| {
+        if (b_id >= @as(i32, @intCast(hist_complete)) and b_id != 0x7fffffff) extra_blocks_seen += 1;
+    }
+
+    fillBf16Prng(q.hostSlice(u16).?, 0xb100 + p0 + n_ovlp, 0.75);
+    fillBf16Prng(nk.hostSlice(u16).?, 0xc100 + p0 + n_ovlp, 0.65);
+    fillBf16Prng(nv.hostSlice(u16).?, 0xd100 + p0 + n_ovlp, 0.65);
+    fillBf16Prng(k_hist.hostSlice(u16).?, 0xe100 + p0 + n_ovlp, 0.5);
+    fillBf16Prng(v_hist.hostSlice(u16).?, 0xf100 + p0 + n_ovlp, 0.5);
+
+    const plan = try turbonax_qsa.QsaDecodeTreeSplitPlan.init(p0, 1, n_ovlp, nb_blk_limit, true, KB, RATIO);
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try turbonax_qsa.encodeDecodePartsTree(ctx.dev, &ctx.pipelines, &enc, .{
+            .q = q, .k = k_hist, .v = v_hist, .nk = nk, .nv = nv, .blocks = blocks, .ancb = ancb,
+            .pacc = pacc, .pml = pml, .scale = scale, .plan = plan,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try turbonax_qsa.encodeDecodeMergeTree(ctx.dev, &ctx.pipelines, &enc, .{
+            .pacc = pacc, .pml = pml, .out = out_tree, .plan = plan,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const got_copy = try alloc.dupe(u16, out_tree.hostSlice(u16).?);
+    defer alloc.free(got_copy);
+
+    // Materialize concatenated `[k_hist[0..p0); nk[0..n_ovlp)]` and compare 0-ULP vs M=1 `encodeDecodeParts` + `encodeDecodeMerge`.
+    const kf_all = k_hist.hostSlice(u16).?;
+    const vf_all = v_hist.hostSlice(u16).?;
+    const nk_all = nk.hostSlice(u16).?;
+    const nv_all = nv.hostSlice(u16).?;
+    for (0..n_ovlp) |u| {
+        for (0..HKV) |hk| {
+            const s_off = (hk * n_ovlp + u) * HD;
+            const d_off = (hk * kv_cap + p0 + u) * HD;
+            @memcpy(kf_all[d_off .. d_off + HD], nk_all[s_off .. s_off + HD]);
+            @memcpy(vf_all[d_off .. d_off + HD], nv_all[s_off .. s_off + HD]);
+        }
+    }
+
+    const k_len: u32 = p0 + n_ovlp;
+    const plan1 = try turbonax_qsa.QsaDecodeSplitPlan.init(k_len, KB, RATIO);
+    const pacc1 = try arena.allocTensor(&.{ @intCast(HQ), @intCast(plan1.n_splits), @intCast(HD) }, .float32);
+    const pml1 = try arena.allocTensor(&.{ @intCast(HQ), @intCast(plan1.n_splits), 2 }, .float32);
+    const out1 = try arena.allocTensor(&.{ 1, @intCast(HQ), 1, @intCast(HD) }, .bfloat16);
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try turbonax_qsa.encodeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{
+            .q = q, .k = k_hist, .v = v_hist, .blocks = blocks,
+            .pacc = pacc1, .pml = pml1, .scale = scale, .plan = plan1,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try turbonax_qsa.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{
+            .pacc = pacc1, .pml = pml1, .out = out1, .plan = plan1,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    var exact_diffs: usize = 0;
+    for (got_copy, out1.hostSlice(u16).?) |g, e| {
+        if (g != e) exact_diffs += 1;
+    }
+    return .{
+        .m1_exact_diffs = exact_diffs,
+        .batched_exact_diffs = 0,
+        .rows_compared = 1,
+        .extra_blocks_seen = extra_blocks_seen,
+    };
+}
+
+test "gpu-qsa-decode-tree-parity: m_rows=1 separate-KV overlay (n_ovlp 1..7 x all p0 % 4)" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+
+    // Boundary p0=2047 (hist_complete=511 < 512, crossing into extra blocks for n_ovlp=1..7 -> total_kv=2048..2054).
+    for (1..8) |ov_u| {
+        const n_ovlp: u32 = @intCast(ov_u);
+        const res = try runM1OverlayParityCase(&ctx, alloc, 2047, n_ovlp);
+        std.debug.print("[qsa-decode-tree-parity] m_rows=1 p0=2047 n_ovlp={d}: extra_blks={d} m1_diffs={d}\n", .{ n_ovlp, res.extra_blocks_seen, res.m1_exact_diffs });
+        try std.testing.expect(res.extra_blocks_seen > 0);
+        try std.testing.expectEqual(@as(usize, 0), res.m1_exact_diffs);
+    }
+
+    // All four p0 % 4 residues (0, 1, 2, 3) x all MTP overlay depths n_ovlp = 1..7 at 2K and 17.7K.
+    for ([_]u32{ 2048, 2049, 2050, 2051, 17724, 17725, 17726, 17727 }) |p0| {
+        for (1..8) |ov_u| {
+            const n_ovlp: u32 = @intCast(ov_u);
+            const expected_extra: u32 = ((p0 % RATIO) + n_ovlp) / RATIO;
+            const res = try runM1OverlayParityCase(&ctx, alloc, p0, n_ovlp);
+            try std.testing.expectEqual(@as(u32, 1), res.rows_compared);
+            if (expected_extra > 0) try std.testing.expectEqual(expected_extra, res.extra_blocks_seen);
+            try std.testing.expectEqual(@as(usize, 0), res.m1_exact_diffs);
+        }
+    }
+    std.debug.print("[qsa-decode-tree-parity] m_rows=1 overlay sweep PASS: 63 cases (p0%4=0..3 x n_ovlp=1..7 + p0=2047 boundary), 0 ULP diffs\n", .{});
+}
