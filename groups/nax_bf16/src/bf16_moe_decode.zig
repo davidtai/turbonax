@@ -30,7 +30,7 @@ pub const DispatchResult = struct {
 pub const S1SwigluSpec = struct {
     x: Tensor, // [M, K] bf16
     w: Tensor, // [E, 2*INTER, K] bf16
-    inds: Tensor, // [M, TOPK] or [M*TOPK] u32/i32
+    inds: Tensor, // [M, TOPK] or [M*TOPK] u32
     act: Tensor, // [M, TOPK, INTER] or [M*TOPK, INTER] bf16
     num_experts: u32,
     inter: u32,
@@ -40,10 +40,10 @@ pub const S1SwigluSpec = struct {
 pub const S2WsumSpec = struct {
     act: Tensor, // [M, TOPK, INTER] or [M*TOPK, INTER] bf16
     w_dn: Tensor, // [E, K_OUT, INTER] bf16
-    inds: Tensor, // [M, TOPK] or [M*TOPK] u32/i32
-    scores: Tensor, // [M, TOPK] or [M*TOPK] f32/bf16/f16
+    inds: Tensor, // [M, TOPK] or [M*TOPK] u32
+    scores: Tensor, // [M, TOPK] or [M*TOPK] bf16
     shared: ?Tensor = null, // optional [M, K_OUT] bf16
-    gate: ?Tensor = null, // optional [M] or [M, 1] f32/bf16/f16 (independent of scores)
+    gate: ?Tensor = null, // optional [M] or [M, 1] bf16
     out: Tensor, // [M, K_OUT] bf16
     num_experts: u32,
     topk: u32,
@@ -85,8 +85,10 @@ fn argSpec(
     };
 }
 
-const IND_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .uint32, .int32 });
-const SCORE_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .float32, .bfloat16, .float16 });
+// Only the served dtypes called by `plugins/qwen4_hint8/src/hint8_moe.zig`:
+// `inds` is always flattened to `u32` (`flattenIndsU32`), `scores` and `gate` are `out_dt = bf16`.
+const IND_DTYPES = op_contract.DTypeSet.only(.uint32);
+const SCORE_DTYPES = op_contract.DTypeSet.only(.bfloat16);
 
 // ── Stage 1 single-owner graph table ──
 
@@ -102,12 +104,10 @@ pub const S1GraphRow = struct {
 
 pub const S1_GRAPH_TABLE = [_]S1GraphRow{
     .{ .id = "nax_bf16_moe_dec_s1_u32", .ind_dtype = .uint32, .bundle = bundleFor("nax_bf16_moe_dec_s1_u32") },
-    .{ .id = "nax_bf16_moe_dec_s1_i32", .ind_dtype = .int32, .bundle = bundleFor("nax_bf16_moe_dec_s1_i32") },
 };
 
 const S1_ROOTS = [_]fusion.tree.Root{
     graphs.graph_bf16_moe_dec_s1_u32.single,
-    graphs.graph_bf16_moe_dec_s1_i32.single,
 };
 
 const S1_SLOTS = struct {
@@ -298,62 +298,16 @@ pub const S2GraphRow = struct {
 };
 
 pub const S2_GRAPH_TABLE = [_]S2GraphRow{
-    // Plain (6)
-    .{ .id = "nax_bf16_moe_dec_s2_plain_u32_f32", .ind_dtype = .uint32, .score_dtype = .float32, .gate_dtype = null, .bundle = bundleFor("nax_bf16_moe_dec_s2_plain_u32_f32") },
     .{ .id = "nax_bf16_moe_dec_s2_plain_u32_bf16", .ind_dtype = .uint32, .score_dtype = .bfloat16, .gate_dtype = null, .bundle = bundleFor("nax_bf16_moe_dec_s2_plain_u32_bf16") },
-    .{ .id = "nax_bf16_moe_dec_s2_plain_u32_f16", .ind_dtype = .uint32, .score_dtype = .float16, .gate_dtype = null, .bundle = bundleFor("nax_bf16_moe_dec_s2_plain_u32_f16") },
-    .{ .id = "nax_bf16_moe_dec_s2_plain_i32_f32", .ind_dtype = .int32, .score_dtype = .float32, .gate_dtype = null, .bundle = bundleFor("nax_bf16_moe_dec_s2_plain_i32_f32") },
-    .{ .id = "nax_bf16_moe_dec_s2_plain_i32_bf16", .ind_dtype = .int32, .score_dtype = .bfloat16, .gate_dtype = null, .bundle = bundleFor("nax_bf16_moe_dec_s2_plain_i32_bf16") },
-    .{ .id = "nax_bf16_moe_dec_s2_plain_i32_f16", .ind_dtype = .int32, .score_dtype = .float16, .gate_dtype = null, .bundle = bundleFor("nax_bf16_moe_dec_s2_plain_i32_f16") },
-    // Shared (18: u32/i32 x score f32/bf16/f16 x independent gate f32/bf16/f16)
-    .{ .id = "nax_bf16_moe_dec_s2_shared_u32_f32_gf32", .ind_dtype = .uint32, .score_dtype = .float32, .gate_dtype = .float32, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_u32_f32_gf32") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_u32_f32_gbf16", .ind_dtype = .uint32, .score_dtype = .float32, .gate_dtype = .bfloat16, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_u32_f32_gbf16") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_u32_f32_gf16", .ind_dtype = .uint32, .score_dtype = .float32, .gate_dtype = .float16, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_u32_f32_gf16") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_u32_bf16_gf32", .ind_dtype = .uint32, .score_dtype = .bfloat16, .gate_dtype = .float32, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_u32_bf16_gf32") },
     .{ .id = "nax_bf16_moe_dec_s2_shared_u32_bf16_gbf16", .ind_dtype = .uint32, .score_dtype = .bfloat16, .gate_dtype = .bfloat16, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_u32_bf16_gbf16") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_u32_bf16_gf16", .ind_dtype = .uint32, .score_dtype = .bfloat16, .gate_dtype = .float16, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_u32_bf16_gf16") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_u32_f16_gf32", .ind_dtype = .uint32, .score_dtype = .float16, .gate_dtype = .float32, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_u32_f16_gf32") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_u32_f16_gbf16", .ind_dtype = .uint32, .score_dtype = .float16, .gate_dtype = .bfloat16, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_u32_f16_gbf16") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_u32_f16_gf16", .ind_dtype = .uint32, .score_dtype = .float16, .gate_dtype = .float16, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_u32_f16_gf16") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_i32_f32_gf32", .ind_dtype = .int32, .score_dtype = .float32, .gate_dtype = .float32, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_i32_f32_gf32") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_i32_f32_gbf16", .ind_dtype = .int32, .score_dtype = .float32, .gate_dtype = .bfloat16, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_i32_f32_gbf16") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_i32_f32_gf16", .ind_dtype = .int32, .score_dtype = .float32, .gate_dtype = .float16, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_i32_f32_gf16") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_i32_bf16_gf32", .ind_dtype = .int32, .score_dtype = .bfloat16, .gate_dtype = .float32, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_i32_bf16_gf32") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_i32_bf16_gbf16", .ind_dtype = .int32, .score_dtype = .bfloat16, .gate_dtype = .bfloat16, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_i32_bf16_gbf16") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_i32_bf16_gf16", .ind_dtype = .int32, .score_dtype = .bfloat16, .gate_dtype = .float16, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_i32_bf16_gf16") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_i32_f16_gf32", .ind_dtype = .int32, .score_dtype = .float16, .gate_dtype = .float32, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_i32_f16_gf32") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_i32_f16_gbf16", .ind_dtype = .int32, .score_dtype = .float16, .gate_dtype = .bfloat16, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_i32_f16_gbf16") },
-    .{ .id = "nax_bf16_moe_dec_s2_shared_i32_f16_gf16", .ind_dtype = .int32, .score_dtype = .float16, .gate_dtype = .float16, .bundle = bundleFor("nax_bf16_moe_dec_s2_shared_i32_f16_gf16") },
 };
 
 const S2_PLAIN_ROOTS = [_]fusion.tree.Root{
-    graphs.graph_bf16_moe_dec_s2_plain_u32_f32.single,
     graphs.graph_bf16_moe_dec_s2_plain_u32_bf16.single,
-    graphs.graph_bf16_moe_dec_s2_plain_u32_f16.single,
-    graphs.graph_bf16_moe_dec_s2_plain_i32_f32.single,
-    graphs.graph_bf16_moe_dec_s2_plain_i32_bf16.single,
-    graphs.graph_bf16_moe_dec_s2_plain_i32_f16.single,
 };
 
 const S2_SHARED_ROOTS = [_]fusion.tree.Root{
-    graphs.graph_bf16_moe_dec_s2_shared_u32_f32_gf32.single,
-    graphs.graph_bf16_moe_dec_s2_shared_u32_f32_gbf16.single,
-    graphs.graph_bf16_moe_dec_s2_shared_u32_f32_gf16.single,
-    graphs.graph_bf16_moe_dec_s2_shared_u32_bf16_gf32.single,
     graphs.graph_bf16_moe_dec_s2_shared_u32_bf16_gbf16.single,
-    graphs.graph_bf16_moe_dec_s2_shared_u32_bf16_gf16.single,
-    graphs.graph_bf16_moe_dec_s2_shared_u32_f16_gf32.single,
-    graphs.graph_bf16_moe_dec_s2_shared_u32_f16_gbf16.single,
-    graphs.graph_bf16_moe_dec_s2_shared_u32_f16_gf16.single,
-    graphs.graph_bf16_moe_dec_s2_shared_i32_f32_gf32.single,
-    graphs.graph_bf16_moe_dec_s2_shared_i32_f32_gbf16.single,
-    graphs.graph_bf16_moe_dec_s2_shared_i32_f32_gf16.single,
-    graphs.graph_bf16_moe_dec_s2_shared_i32_bf16_gf32.single,
-    graphs.graph_bf16_moe_dec_s2_shared_i32_bf16_gbf16.single,
-    graphs.graph_bf16_moe_dec_s2_shared_i32_bf16_gf16.single,
-    graphs.graph_bf16_moe_dec_s2_shared_i32_f16_gf32.single,
-    graphs.graph_bf16_moe_dec_s2_shared_i32_f16_gbf16.single,
-    graphs.graph_bf16_moe_dec_s2_shared_i32_f16_gf16.single,
 };
 
 const S2_PLAIN_SLOTS = struct {
@@ -610,7 +564,7 @@ fn fakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize, byte
     return .{ .dtype = dtype, .ndim = @intCast(shape.len), .shape = sh, .strides = st, .buffer_id = buf_id, .byte_offset = byte_offset };
 }
 
-test "bf16_moe_decode: S1 & S2 table-driven contracts, grids, K/INTER%256, mixed gate dtype, and alignment" {
+test "bf16_moe_decode: S1 & S2 table-driven contracts, grids, K/INTER%256, served dtypes, and alignment" {
     // S1 valid (including column tail inter=261)
     const f_ok: op_contract.Facts(S1Arg) = .init(.{
         .x = fakeFacts(&.{ 2, 2048 }, .bfloat16, 1, 0),
@@ -620,6 +574,15 @@ test "bf16_moe_decode: S1 & S2 table-driven contracts, grids, K/INTER%256, mixed
     });
     _ = try op_contract.validate(&S1_CONTRACT, .metal, &f_ok, .{ .num_experts = 8, .inter = 261, .topk = 4 });
     try std.testing.expectEqual([3]u32{ 33, 8, 1 }, s1Grid(261, 2, 4));
+
+    // S1 refuses uncalled i32 indices
+    const f_i32: op_contract.Facts(S1Arg) = .init(.{
+        .x = fakeFacts(&.{ 2, 2048 }, .bfloat16, 1, 0),
+        .w = fakeFacts(&.{ 8, 522, 2048 }, .bfloat16, 2, 0),
+        .inds = fakeFacts(&.{ 2, 4 }, .int32, 3, 0),
+        .act = fakeFacts(&.{ 2, 4, 261 }, .bfloat16, 4, 0),
+    });
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&S1_CONTRACT, .metal, &f_i32, .{ .num_experts = 8, .inter = 261, .topk = 4 }));
 
     // S1 refuses K%256 != 0 (v1 requires K%256 == 0)
     const f_k128: op_contract.Facts(S1Arg) = .init(.{
@@ -639,12 +602,12 @@ test "bf16_moe_decode: S1 & S2 table-driven contracts, grids, K/INTER%256, mixed
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&S1_CONTRACT, .metal, &f_bad_align, .{ .num_experts = 8, .inter = 512, .topk = 4 }));
 
-    // S2 valid with mixed scores(f32) + gate(bf16) and column tail k_out=261
+    // S2 valid with served u32 inds + bf16 scores + bf16 gate and column tail k_out=261
     const s2_ok: op_contract.Facts(S2Arg) = .init(.{
         .act = fakeFacts(&.{ 2, 4, 512 }, .bfloat16, 1, 0),
         .w_dn = fakeFacts(&.{ 8, 261, 512 }, .bfloat16, 2, 0),
-        .inds = fakeFacts(&.{ 2, 4 }, .int32, 3, 0),
-        .scores = fakeFacts(&.{ 2, 4 }, .float32, 4, 0),
+        .inds = fakeFacts(&.{ 2, 4 }, .uint32, 3, 0),
+        .scores = fakeFacts(&.{ 2, 4 }, .bfloat16, 4, 0),
         .shared = fakeFacts(&.{ 2, 261 }, .bfloat16, 5, 0),
         .gate = fakeFacts(&.{2}, .bfloat16, 6, 0),
         .out = fakeFacts(&.{ 2, 261 }, .bfloat16, 7, 0),
@@ -657,7 +620,7 @@ test "bf16_moe_decode: S1 & S2 table-driven contracts, grids, K/INTER%256, mixed
         .act = fakeFacts(&.{ 2, 4, 128 }, .bfloat16, 1, 0),
         .w_dn = fakeFacts(&.{ 8, 256, 128 }, .bfloat16, 2, 0),
         .inds = fakeFacts(&.{ 2, 4 }, .uint32, 3, 0),
-        .scores = fakeFacts(&.{ 2, 4 }, .float32, 4, 0),
+        .scores = fakeFacts(&.{ 2, 4 }, .bfloat16, 4, 0),
         .shared = null,
         .gate = null,
         .out = fakeFacts(&.{ 2, 256 }, .bfloat16, 7, 0),
@@ -669,9 +632,9 @@ test "bf16_moe_decode: S1 & S2 table-driven contracts, grids, K/INTER%256, mixed
         .act = fakeFacts(&.{ 2, 4, 512 }, .bfloat16, 1, 0),
         .w_dn = fakeFacts(&.{ 8, 2048, 512 }, .bfloat16, 2, 4),
         .inds = fakeFacts(&.{ 2, 4 }, .uint32, 3, 0),
-        .scores = fakeFacts(&.{ 2, 4 }, .float32, 4, 0),
+        .scores = fakeFacts(&.{ 2, 4 }, .bfloat16, 4, 0),
         .shared = fakeFacts(&.{ 2, 2048 }, .bfloat16, 5, 0),
-        .gate = fakeFacts(&.{2}, .float32, 6, 0),
+        .gate = fakeFacts(&.{2}, .bfloat16, 6, 0),
         .out = fakeFacts(&.{ 2, 2048 }, .bfloat16, 7, 0),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&S2_CONTRACT, .metal, &s2_bad, .{ .num_experts = 8, .topk = 4 }));

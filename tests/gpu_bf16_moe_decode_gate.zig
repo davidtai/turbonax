@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! BF16 MoE Decode GPU 0-ULP Parity, Mutant & `-Dmicrobench` Speed Gate (`tests/gpu_bf16_moe_decode_gate.zig`).
 //!
-//! Verifies 0-ULP bit-for-bit parity against verbatim `src/w8a8/bf16_moe.metal` across all 26
-//! registered `groups/nax_bf16` BF16 MoE decode graphs (S1 SwiGLU + S2 plain/shared), with v1
+//! Verifies 0-ULP bit-for-bit parity against verbatim `src/w8a8/bf16_moe.metal` across all 3
+//! served `groups/nax_bf16` BF16 MoE decode graphs (S1 SwiGLU + S2 plain/shared), with v1
 //! launch grids taken directly from `src/w8a8/bf16_moe.zig`, dual-sentinel outputs, real
-//! compiled kernel-code mutants, and standard `-Dmicrobench` paired A/B/B/A speed rows.
+//! compiled kernel-code mutants, and 12 standard `-Dmicrobench` paired A/B/B/A speed rows
+//! (`M = 1..4` x `{S1, S2 plain, S2 shared}` at Qwen4 served `E=256, K=K_OUT=2048, INTER=512, TOPK=8`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -331,7 +332,7 @@ fn runBf16MoeS2Case(
     try expectBitExact(label, out_v1, out_v2);
 }
 
-test "gpu-bf16-moe-decode-parity: ALL 26 graphs + tails + INTER=512 + TOPK>16 + kernel mutants" {
+test "gpu-bf16-moe-decode-parity: ALL 3 served graphs + tails + INTER=512 + TOPK>16 + kernel mutants" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -339,7 +340,7 @@ test "gpu-bf16-moe-decode-parity: ALL 26 graphs + tails + INTER=512 + TOPK>16 + 
     var arena = try ctx.createArena(96 * 1024 * 1024);
     defer arena.deinit();
 
-    // 1a. ALL 2 S1 graphs: M=1 and M=4 with column tail (INTER=261, INTER%8 != 0)
+    // 1a. S1 graph (u32 inds): M=1..4 with column tail (INTER=261, INTER%8 != 0)
     for (nax_bf16.bf16_moe_decode.S1_GRAPH_TABLE, 0..) |row, idx| {
         try arena.reset();
         try runBf16MoeS1Case(alloc, &ctx, &arena, row.id, row.ind_dtype, 1, 512, 261, 4, 6, 100 + idx * 10);
@@ -347,7 +348,7 @@ test "gpu-bf16-moe-decode-parity: ALL 26 graphs + tails + INTER=512 + TOPK>16 + 
         try runBf16MoeS1Case(alloc, &ctx, &arena, row.id, row.ind_dtype, 4, 512, 261, 4, 6, 200 + idx * 10);
     }
 
-    // 1b. ALL 24 S2 graphs (6 plain + 18 shared with independent gate dtype):
+    // 1b. Both S2 graphs (plain u32/bf16 + shared u32/bf16/bf16):
     //     M=1 and M=4 with column tail (K_OUT=261) on INTER=512 fast path (TOPK<=16)
     for (nax_bf16.bf16_moe_decode.S2_GRAPH_TABLE, 0..) |row, idx| {
         try arena.reset();
@@ -362,11 +363,11 @@ test "gpu-bf16-moe-decode-parity: ALL 26 graphs + tails + INTER=512 + TOPK>16 + 
     try arena.reset();
     try runBf16MoeS2Case(alloc, &ctx, &arena, "bf16_moe_s2_topk16_boundary", nax_bf16.bf16_moe_decode.S2_GRAPH_TABLE[0], 2, 261, 512, 16, 20, 3150);
     try arena.reset();
-    try runBf16MoeS2Case(alloc, &ctx, &arena, "bf16_moe_s2_topk20_fallback", nax_bf16.bf16_moe_decode.S2_GRAPH_TABLE[6], 2, 261, 256, 20, 24, 3200);
+    try runBf16MoeS2Case(alloc, &ctx, &arena, "bf16_moe_s2_topk20_fallback", nax_bf16.bf16_moe_decode.S2_GRAPH_TABLE[1], 2, 261, 256, 20, 24, 3200);
 
     // 1d. Fail-closed FnConstants.none refusal
     try expectFcNoneFailsClosed(&ctx, gen.nax_bf16_moe_dec_s1_u32_metal_fn, gen.nax_bf16_moe_dec_s1_u32_metal_msl, gen.nax_bf16_moe_dec_s1_u32_metal_math_mode);
-    try expectFcNoneFailsClosed(&ctx, gen.nax_bf16_moe_dec_s2_plain_u32_f32_metal_fn, gen.nax_bf16_moe_dec_s2_plain_u32_f32_metal_msl, gen.nax_bf16_moe_dec_s2_plain_u32_f32_metal_math_mode);
+    try expectFcNoneFailsClosed(&ctx, gen.nax_bf16_moe_dec_s2_plain_u32_bf16_metal_fn, gen.nax_bf16_moe_dec_s2_plain_u32_bf16_metal_msl, gen.nax_bf16_moe_dec_s2_plain_u32_bf16_metal_math_mode);
 
     // 1e. Real compiled kernel-code mutants (flip SiLU exp sign in S1, flip fma score sign in S2)
     {
@@ -419,13 +420,13 @@ test "gpu-bf16-moe-decode-parity: ALL 26 graphs + tails + INTER=512 + TOPK>16 + 
         const act = try allocZero(&arena, &.{ 8, 512 }, .bfloat16);
         const w_dn = try allocZero(&arena, &.{ 4, 256, 512 }, .bfloat16);
         const inds = try allocZero(&arena, &.{8}, .uint32);
-        const scores = try allocZero(&arena, &.{8}, .float32);
+        const scores = try allocZero(&arena, &.{8}, .bfloat16);
         const out_ok = try allocSentinel(&arena, &.{ 2, 256 }, .bfloat16, 0xA5);
         const out_mut = try allocSentinel(&arena, &.{ 2, 256 }, .bfloat16, 0x5A);
         fillBf16Rand(act, 4200, 0.5);
         fillBf16Rand(w_dn, 4201, 0.25);
         fillExpertInds(inds, 4, 4202);
-        fillF32Rand(scores, 4203, 0.8);
+        fillBf16Rand(scores, 4203, 0.8);
 
         const sp: nax_bf16.bf16_moe_decode.S2WsumSpec = .{
             .act = act, .w_dn = w_dn, .inds = inds, .scores = scores, .out = out_ok,
@@ -464,27 +465,36 @@ test "gpu-bf16-moe-decode-abba: standard -Dmicrobench paired speed gate" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
-    var arena = try ctx.createArena(128 * 1024 * 1024);
+    // Served Qwen4 BF16 MoE dimensions: E=256, K=K_OUT=2048, INTER=512, TOPK=8
+    // (S1 W is 256*1024*2048*2 = 1024 MiB; S2 W_DN is 256*2048*512*2 = 512 MiB).
+    var arena = try ctx.createArena(1152 * 1024 * 1024);
     defer arena.deinit();
 
     var gate: harness.SpeedGate = .{};
     const cfg: harness.GateConfig = .{};
 
-    // Row 1: bf16_moe S1 (M=1, K=2048, INTER=512, TOPK=8, E=16)
-    {
+    const K: u32 = 2048;
+    const KO: u32 = 2048;
+    const INTER: u32 = 512;
+    const TOPK: u32 = 8;
+    const E: u32 = 256;
+
+    // Rows 1-4: bf16_moe Stage 1 (M=1, 2, 3, 4)
+    const s1_rows = [_]struct { label: []const u8, m: u32, seed: u64 }{
+        .{ .label = "01_bf16_moe_s1_m1_k2048_i512", .m = 1, .seed = 8100 },
+        .{ .label = "02_bf16_moe_s1_m2_k2048_i512", .m = 2, .seed = 8120 },
+        .{ .label = "03_bf16_moe_s1_m3_k2048_i512", .m = 3, .seed = 8140 },
+        .{ .label = "04_bf16_moe_s1_m4_k2048_i512", .m = 4, .seed = 8160 },
+    };
+    for (s1_rows) |row| {
         try arena.reset();
-        const M: u32 = 1;
-        const K: u32 = 2048;
-        const INTER: u32 = 512;
-        const TOPK: u32 = 8;
-        const E: u32 = 16;
-        const x = try allocZero(&arena, &.{ M, K }, .bfloat16);
+        const x = try allocZero(&arena, &.{ row.m, K }, .bfloat16);
         const w = try allocZero(&arena, &.{ E, 2 * INTER, K }, .bfloat16);
-        const inds = try allocZero(&arena, &.{ M, TOPK }, .uint32);
-        const out_y = try allocZero(&arena, &.{ M * TOPK, INTER }, .bfloat16);
-        fillBf16Rand(x, 8100, 0.5);
-        fillBf16Rand(w, 8101, 0.25);
-        fillExpertInds(inds, E, 8102);
+        const inds = try allocZero(&arena, &.{ row.m, TOPK }, .uint32);
+        const out_y = try allocZero(&arena, &.{ row.m * TOPK, INTER }, .bfloat16);
+        fillBf16Rand(x, row.seed, 0.5);
+        fillBf16Rand(w, row.seed + 1, 0.25);
+        fillExpertInds(inds, E, row.seed + 2);
 
         const v1_ins = [_]qs.Tensor{ x, w, inds };
         const v1_outs = [_]qs.Tensor{out_y};
@@ -494,13 +504,13 @@ test "gpu-bf16-moe-decode-abba: standard -Dmicrobench paired speed gate" {
             .{ .name = "K", .value = .{ .int = @intCast(K) } },
             .{ .name = "K_TOP", .value = .{ .int = @intCast(TOPK) } },
         };
-        var c1 = try compileV1(alloc, &ctx, "ab_bf16_moe_s1", &.{ "X", "W", "INDS" }, &.{"ACT"}, "#define BF16_MOE_MODE 1\n", v1_bf16_moe, &v1_ins, &v1_outs, &targs);
+        var c1 = try compileV1(alloc, &ctx, row.label, &.{ "X", "W", "INDS" }, &.{"ACT"}, "#define BF16_MOE_MODE 1\n", v1_bf16_moe, &v1_ins, &v1_outs, &targs);
         defer c1.deinit(alloc);
-        const v1_grid = [3]u32{ ((INTER + 7) / 8) * 256, M * TOPK, 1 };
+        const v1_grid = [3]u32{ ((INTER + 7) / 8) * 256, row.m * TOPK, 1 };
         const sp: nax_bf16.bf16_moe_decode.S1SwigluSpec = .{ .x = x, .w = w, .inds = inds, .act = out_y, .num_experts = E, .inter = INTER, .topk = TOPK };
         const Ctx1 = struct { ctx: *qs.Context, c1: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: nax_bf16.bf16_moe_decode.S1SwigluSpec };
         const rctx = Ctx1{ .ctx = &ctx, .c1 = c1, .ins = &v1_ins, .outs = &v1_outs, .grid = v1_grid, .sp = sp };
-        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "01_bf16_moe_s1_m1_k2048_i512", rctx, struct {
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row.label, rctx, struct {
             fn f(a: Ctx1, enc: *qs.Encoder) !void {
                 try dispatchV1(enc, a.ctx, a.c1, a.ins, a.outs, a.grid, .{ 256, 1, 1 });
             }
@@ -511,44 +521,41 @@ test "gpu-bf16-moe-decode-abba: standard -Dmicrobench paired speed gate" {
         }.f, &.{harness.parityBuffer("act", out_y)}, cfg);
     }
 
-    // Row 2: bf16_moe S2 shared (M=1, K_OUT=2048, INTER=512, TOPK=8, E=16)
-    {
+    // Rows 5-8: bf16_moe Stage 2 without shared (M=1, 2, 3, 4, scores=bf16)
+    const s2_plain_rows = [_]struct { label: []const u8, m: u32, seed: u64 }{
+        .{ .label = "05_bf16_moe_s2_plain_m1_ko2048_i512", .m = 1, .seed = 8200 },
+        .{ .label = "06_bf16_moe_s2_plain_m2_ko2048_i512", .m = 2, .seed = 8220 },
+        .{ .label = "07_bf16_moe_s2_plain_m3_ko2048_i512", .m = 3, .seed = 8240 },
+        .{ .label = "08_bf16_moe_s2_plain_m4_ko2048_i512", .m = 4, .seed = 8260 },
+    };
+    for (s2_plain_rows) |row| {
         try arena.reset();
-        const M: u32 = 1;
-        const KO: u32 = 2048;
-        const INTER: u32 = 512;
-        const TOPK: u32 = 8;
-        const E: u32 = 16;
-        const act = try allocZero(&arena, &.{ M * TOPK, INTER }, .bfloat16);
+        const act = try allocZero(&arena, &.{ row.m * TOPK, INTER }, .bfloat16);
         const w_dn = try allocZero(&arena, &.{ E, KO, INTER }, .bfloat16);
-        const inds = try allocZero(&arena, &.{ M * TOPK }, .uint32);
-        const scores = try allocZero(&arena, &.{ M * TOPK }, .float32);
-        const shared = try allocZero(&arena, &.{ M, KO }, .bfloat16);
-        const gate_t = try allocZero(&arena, &.{M}, .float32);
-        const out_y = try allocZero(&arena, &.{ M, KO }, .bfloat16);
-        fillBf16Rand(act, 8200, 0.5);
-        fillBf16Rand(w_dn, 8201, 0.25);
-        fillExpertInds(inds, E, 8202);
-        fillF32Rand(scores, 8203, 0.8);
-        fillBf16Rand(shared, 8204, 0.5);
-        fillF32Rand(gate_t, 8205, 1.0);
+        const inds = try allocZero(&arena, &.{ row.m * TOPK }, .uint32);
+        const scores = try allocZero(&arena, &.{ row.m * TOPK }, .bfloat16);
+        const out_y = try allocZero(&arena, &.{ row.m, KO }, .bfloat16);
+        fillBf16Rand(act, row.seed, 0.5);
+        fillBf16Rand(w_dn, row.seed + 1, 0.25);
+        fillExpertInds(inds, E, row.seed + 2);
+        fillBf16Rand(scores, row.seed + 3, 0.8);
 
-        const v1_ins = [_]qs.Tensor{ act, w_dn, inds, scores, shared, gate_t };
+        const v1_ins = [_]qs.Tensor{ act, w_dn, inds, scores };
         const v1_outs = [_]qs.Tensor{out_y};
         const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "IND_T", .value = .{ .dtype = .uint32 } },
-            .{ .name = "ST", .value = .{ .dtype = .float32 } },
+            .{ .name = "ST", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "K_OUT", .value = .{ .int = @intCast(KO) } },
             .{ .name = "INTER", .value = .{ .int = @intCast(INTER) } },
             .{ .name = "TOPK", .value = .{ .int = @intCast(TOPK) } },
         };
-        var c2 = try compileV1(alloc, &ctx, "ab_bf16_moe_s2_sh", &.{ "ACT", "W_DN", "INDS", "SCORES", "SHARED", "GATE" }, &.{"OUT"}, "#define BF16_MOE_MODE 2\n#define WITH_SHARED 1\n", v1_bf16_moe, &v1_ins, &v1_outs, &targs);
+        var c2 = try compileV1(alloc, &ctx, row.label, &.{ "ACT", "W_DN", "INDS", "SCORES" }, &.{"OUT"}, "#define BF16_MOE_MODE 2\n#define WITH_SHARED 0\n", v1_bf16_moe, &v1_ins, &v1_outs, &targs);
         defer c2.deinit(alloc);
-        const v1_grid = [3]u32{ ((KO + 7) / 8) * 256, M, 1 };
-        const sp: nax_bf16.bf16_moe_decode.S2WsumSpec = .{ .act = act, .w_dn = w_dn, .inds = inds, .scores = scores, .shared = shared, .gate = gate_t, .out = out_y, .num_experts = E, .topk = TOPK };
+        const v1_grid = [3]u32{ ((KO + 7) / 8) * 256, row.m, 1 };
+        const sp: nax_bf16.bf16_moe_decode.S2WsumSpec = .{ .act = act, .w_dn = w_dn, .inds = inds, .scores = scores, .shared = null, .gate = null, .out = out_y, .num_experts = E, .topk = TOPK };
         const Ctx2 = struct { ctx: *qs.Context, c2: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: nax_bf16.bf16_moe_decode.S2WsumSpec };
         const rctx = Ctx2{ .ctx = &ctx, .c2 = c2, .ins = &v1_ins, .outs = &v1_outs, .grid = v1_grid, .sp = sp };
-        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "02_bf16_moe_s2_shared_m1_ko2048_i512", rctx, struct {
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row.label, rctx, struct {
             fn f(a: Ctx2, enc: *qs.Encoder) !void {
                 try dispatchV1(enc, a.ctx, a.c2, a.ins, a.outs, a.grid, .{ 256, 1, 1 });
             }
@@ -559,5 +566,54 @@ test "gpu-bf16-moe-decode-abba: standard -Dmicrobench paired speed gate" {
         }.f, &.{harness.parityBuffer("out", out_y)}, cfg);
     }
 
-    try gate.finish(2, "bf16_moe_decode");
+    // Rows 9-12: bf16_moe Stage 2 with shared (M=1, 2, 3, 4, scores=bf16, gate=bf16)
+    const s2_sh_rows = [_]struct { label: []const u8, m: u32, seed: u64 }{
+        .{ .label = "09_bf16_moe_s2_shared_m1_ko2048_i512", .m = 1, .seed = 8300 },
+        .{ .label = "10_bf16_moe_s2_shared_m2_ko2048_i512", .m = 2, .seed = 8320 },
+        .{ .label = "11_bf16_moe_s2_shared_m3_ko2048_i512", .m = 3, .seed = 8340 },
+        .{ .label = "12_bf16_moe_s2_shared_m4_ko2048_i512", .m = 4, .seed = 8360 },
+    };
+    for (s2_sh_rows) |row| {
+        try arena.reset();
+        const act = try allocZero(&arena, &.{ row.m * TOPK, INTER }, .bfloat16);
+        const w_dn = try allocZero(&arena, &.{ E, KO, INTER }, .bfloat16);
+        const inds = try allocZero(&arena, &.{ row.m * TOPK }, .uint32);
+        const scores = try allocZero(&arena, &.{ row.m * TOPK }, .bfloat16);
+        const shared = try allocZero(&arena, &.{ row.m, KO }, .bfloat16);
+        const gate_t = try allocZero(&arena, &.{row.m}, .bfloat16);
+        const out_y = try allocZero(&arena, &.{ row.m, KO }, .bfloat16);
+        fillBf16Rand(act, row.seed, 0.5);
+        fillBf16Rand(w_dn, row.seed + 1, 0.25);
+        fillExpertInds(inds, E, row.seed + 2);
+        fillBf16Rand(scores, row.seed + 3, 0.8);
+        fillBf16Rand(shared, row.seed + 4, 0.5);
+        fillBf16Rand(gate_t, row.seed + 5, 1.0);
+
+        const v1_ins = [_]qs.Tensor{ act, w_dn, inds, scores, shared, gate_t };
+        const v1_outs = [_]qs.Tensor{out_y};
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
+            .{ .name = "IND_T", .value = .{ .dtype = .uint32 } },
+            .{ .name = "ST", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "K_OUT", .value = .{ .int = @intCast(KO) } },
+            .{ .name = "INTER", .value = .{ .int = @intCast(INTER) } },
+            .{ .name = "TOPK", .value = .{ .int = @intCast(TOPK) } },
+        };
+        var c2 = try compileV1(alloc, &ctx, row.label, &.{ "ACT", "W_DN", "INDS", "SCORES", "SHARED", "GATE" }, &.{"OUT"}, "#define BF16_MOE_MODE 2\n#define WITH_SHARED 1\n", v1_bf16_moe, &v1_ins, &v1_outs, &targs);
+        defer c2.deinit(alloc);
+        const v1_grid = [3]u32{ ((KO + 7) / 8) * 256, row.m, 1 };
+        const sp: nax_bf16.bf16_moe_decode.S2WsumSpec = .{ .act = act, .w_dn = w_dn, .inds = inds, .scores = scores, .shared = shared, .gate = gate_t, .out = out_y, .num_experts = E, .topk = TOPK };
+        const Ctx2 = struct { ctx: *qs.Context, c2: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: nax_bf16.bf16_moe_decode.S2WsumSpec };
+        const rctx = Ctx2{ .ctx = &ctx, .c2 = c2, .ins = &v1_ins, .outs = &v1_outs, .grid = v1_grid, .sp = sp };
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row.label, rctx, struct {
+            fn f(a: Ctx2, enc: *qs.Encoder) !void {
+                try dispatchV1(enc, a.ctx, a.c2, a.ins, a.outs, a.grid, .{ 256, 1, 1 });
+            }
+        }.f, struct {
+            fn f(a: Ctx2, enc: *qs.Encoder) !void {
+                _ = try nax_bf16.bf16_moe_decode.encodeBf16MoeS2Wsum(a.ctx.dev, &a.ctx.pipelines, enc, a.sp);
+            }
+        }.f, &.{harness.parityBuffer("out", out_y)}, cfg);
+    }
+
+    try gate.finish(12, "bf16_moe_decode");
 }

@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Package E KGDAG graphs for BF16 MoE Decode GEMV (`src/w8a8/bf16_moe.metal`, modes 1 & 2).
 //!
-//! Covers all 26 v1 dtype combinations:
-//!   - 2x `Bf16MoeDecodeS1SwigluCore` (`BF16_MOE_MODE == 1`, `inds` uint32/int32)
-//!   - 6x `Bf16MoeDecodeS2WsumCore` plain (`BF16_MOE_MODE == 2`, `WITH_SHARED == 0`,
-//!     `inds` uint32/int32 x `scores` f32/bf16/f16)
-//!   - 18x `Bf16MoeDecodeS2WsumCore` shared (`BF16_MOE_MODE == 2`, `WITH_SHARED == 1`,
-//!     `inds` uint32/int32 x `scores` f32/bf16/f16 x independent `gate` f32/bf16/f16)
+//! Covers the 3 served dtype combinations called by `plugins/qwen4_hint8/src/hint8_moe.zig`
+//! (`inds = uint32`, `scores = bfloat16`, `gate = bfloat16`):
+//!   - 1x `Bf16MoeDecodeS1SwigluCore` (`BF16_MOE_MODE == 1`, `inds` uint32)
+//!   - 1x `Bf16MoeDecodeS2WsumCore` plain (`BF16_MOE_MODE == 2`, `WITH_SHARED == 0`, `inds` uint32, `scores` bf16)
+//!   - 1x `Bf16MoeDecodeS2WsumCore` shared (`BF16_MOE_MODE == 2`, `WITH_SHARED == 1`, `inds` uint32, `scores` bf16, `gate` bf16)
 //!
 //! All model-fixed shapes (`K`, `INTER`, `K_OUT`, `TOPK`, `K_TOP`) are bound via fail-closed Metal
 //! function constants (`tnx_fc_bf16_moe_*`, indices `0..5`). Zero runtime `Params` struct.
@@ -30,8 +29,8 @@ pub const GraphEntry = struct {
     math_mode: ?[]const u8 = null,
 };
 
-const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int32, .uint32 };
-const ALL_QUANTS = [_]c.QuantFormat{ .bf16, .fp16 };
+const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .uint32 };
+const ALL_QUANTS = [_]c.QuantFormat{.bf16};
 
 const ALL_VT: c.ValueTypeSet = .{
     .dtypes = &ALL_DTYPES,
@@ -67,9 +66,7 @@ const ROOT_CONSTRAINTS: c.OperandConstraints = .{
 const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
-const VT_F16: c.ValueType = .{ .dtype = .float16 };
 const VT_U32: c.ValueType = .{ .dtype = .uint32 };
-const VT_I32: c.ValueType = .{ .dtype = .int32 };
 
 const METAL_ONLY: c.BackendImpls = .{
     .metal = .{ .entry_symbol = "qs_fusion_metal", .source_file = "fusion_metal.qk.hpp" },
@@ -339,65 +336,15 @@ fn makeS2Graph(
     };
 }
 
-// ── Registered Package E BF16 MoE Decode Graphs (26 graphs) ──
+// ── Registered Package E BF16 MoE Decode Graphs (3 served graphs) ──
 pub const graph_bf16_moe_dec_s1_u32 = makeS1Graph("nax_bf16_moe_dec_s1_u32", "Bf16MoeS1IndU32Loader", VT_U32);
-pub const graph_bf16_moe_dec_s1_i32 = makeS1Graph("nax_bf16_moe_dec_s1_i32", "Bf16MoeS1IndI32Loader", VT_I32);
-
-pub const graph_bf16_moe_dec_s2_plain_u32_f32 = makeS2Graph("nax_bf16_moe_dec_s2_plain_u32_f32", "Bf16MoeS2U32F32Loader", "Bf16MoeS2PlainStore", VT_U32, VT_F32, null);
 pub const graph_bf16_moe_dec_s2_plain_u32_bf16 = makeS2Graph("nax_bf16_moe_dec_s2_plain_u32_bf16", "Bf16MoeS2U32Bf16Loader", "Bf16MoeS2PlainStore", VT_U32, VT_BF16, null);
-pub const graph_bf16_moe_dec_s2_plain_u32_f16 = makeS2Graph("nax_bf16_moe_dec_s2_plain_u32_f16", "Bf16MoeS2U32F16Loader", "Bf16MoeS2PlainStore", VT_U32, VT_F16, null);
-pub const graph_bf16_moe_dec_s2_plain_i32_f32 = makeS2Graph("nax_bf16_moe_dec_s2_plain_i32_f32", "Bf16MoeS2I32F32Loader", "Bf16MoeS2PlainStore", VT_I32, VT_F32, null);
-pub const graph_bf16_moe_dec_s2_plain_i32_bf16 = makeS2Graph("nax_bf16_moe_dec_s2_plain_i32_bf16", "Bf16MoeS2I32Bf16Loader", "Bf16MoeS2PlainStore", VT_I32, VT_BF16, null);
-pub const graph_bf16_moe_dec_s2_plain_i32_f16 = makeS2Graph("nax_bf16_moe_dec_s2_plain_i32_f16", "Bf16MoeS2I32F16Loader", "Bf16MoeS2PlainStore", VT_I32, VT_F16, null);
-
-// Shared S2: {u32, i32} inds x {f32, bf16, f16} scores x independent {f32, bf16, f16} gate
-pub const graph_bf16_moe_dec_s2_shared_u32_f32_gf32 = makeS2Graph("nax_bf16_moe_dec_s2_shared_u32_f32_gf32", "Bf16MoeS2U32F32Loader", "Bf16MoeS2SharedF32Store", VT_U32, VT_F32, VT_F32);
-pub const graph_bf16_moe_dec_s2_shared_u32_f32_gbf16 = makeS2Graph("nax_bf16_moe_dec_s2_shared_u32_f32_gbf16", "Bf16MoeS2U32F32Loader", "Bf16MoeS2SharedBf16Store", VT_U32, VT_F32, VT_BF16);
-pub const graph_bf16_moe_dec_s2_shared_u32_f32_gf16 = makeS2Graph("nax_bf16_moe_dec_s2_shared_u32_f32_gf16", "Bf16MoeS2U32F32Loader", "Bf16MoeS2SharedF16Store", VT_U32, VT_F32, VT_F16);
-pub const graph_bf16_moe_dec_s2_shared_u32_bf16_gf32 = makeS2Graph("nax_bf16_moe_dec_s2_shared_u32_bf16_gf32", "Bf16MoeS2U32Bf16Loader", "Bf16MoeS2SharedF32Store", VT_U32, VT_BF16, VT_F32);
 pub const graph_bf16_moe_dec_s2_shared_u32_bf16_gbf16 = makeS2Graph("nax_bf16_moe_dec_s2_shared_u32_bf16_gbf16", "Bf16MoeS2U32Bf16Loader", "Bf16MoeS2SharedBf16Store", VT_U32, VT_BF16, VT_BF16);
-pub const graph_bf16_moe_dec_s2_shared_u32_bf16_gf16 = makeS2Graph("nax_bf16_moe_dec_s2_shared_u32_bf16_gf16", "Bf16MoeS2U32Bf16Loader", "Bf16MoeS2SharedF16Store", VT_U32, VT_BF16, VT_F16);
-pub const graph_bf16_moe_dec_s2_shared_u32_f16_gf32 = makeS2Graph("nax_bf16_moe_dec_s2_shared_u32_f16_gf32", "Bf16MoeS2U32F16Loader", "Bf16MoeS2SharedF32Store", VT_U32, VT_F16, VT_F32);
-pub const graph_bf16_moe_dec_s2_shared_u32_f16_gbf16 = makeS2Graph("nax_bf16_moe_dec_s2_shared_u32_f16_gbf16", "Bf16MoeS2U32F16Loader", "Bf16MoeS2SharedBf16Store", VT_U32, VT_F16, VT_BF16);
-pub const graph_bf16_moe_dec_s2_shared_u32_f16_gf16 = makeS2Graph("nax_bf16_moe_dec_s2_shared_u32_f16_gf16", "Bf16MoeS2U32F16Loader", "Bf16MoeS2SharedF16Store", VT_U32, VT_F16, VT_F16);
-
-pub const graph_bf16_moe_dec_s2_shared_i32_f32_gf32 = makeS2Graph("nax_bf16_moe_dec_s2_shared_i32_f32_gf32", "Bf16MoeS2I32F32Loader", "Bf16MoeS2SharedF32Store", VT_I32, VT_F32, VT_F32);
-pub const graph_bf16_moe_dec_s2_shared_i32_f32_gbf16 = makeS2Graph("nax_bf16_moe_dec_s2_shared_i32_f32_gbf16", "Bf16MoeS2I32F32Loader", "Bf16MoeS2SharedBf16Store", VT_I32, VT_F32, VT_BF16);
-pub const graph_bf16_moe_dec_s2_shared_i32_f32_gf16 = makeS2Graph("nax_bf16_moe_dec_s2_shared_i32_f32_gf16", "Bf16MoeS2I32F32Loader", "Bf16MoeS2SharedF16Store", VT_I32, VT_F32, VT_F16);
-pub const graph_bf16_moe_dec_s2_shared_i32_bf16_gf32 = makeS2Graph("nax_bf16_moe_dec_s2_shared_i32_bf16_gf32", "Bf16MoeS2I32Bf16Loader", "Bf16MoeS2SharedF32Store", VT_I32, VT_BF16, VT_F32);
-pub const graph_bf16_moe_dec_s2_shared_i32_bf16_gbf16 = makeS2Graph("nax_bf16_moe_dec_s2_shared_i32_bf16_gbf16", "Bf16MoeS2I32Bf16Loader", "Bf16MoeS2SharedBf16Store", VT_I32, VT_BF16, VT_BF16);
-pub const graph_bf16_moe_dec_s2_shared_i32_bf16_gf16 = makeS2Graph("nax_bf16_moe_dec_s2_shared_i32_bf16_gf16", "Bf16MoeS2I32Bf16Loader", "Bf16MoeS2SharedF16Store", VT_I32, VT_BF16, VT_F16);
-pub const graph_bf16_moe_dec_s2_shared_i32_f16_gf32 = makeS2Graph("nax_bf16_moe_dec_s2_shared_i32_f16_gf32", "Bf16MoeS2I32F16Loader", "Bf16MoeS2SharedF32Store", VT_I32, VT_F16, VT_F32);
-pub const graph_bf16_moe_dec_s2_shared_i32_f16_gbf16 = makeS2Graph("nax_bf16_moe_dec_s2_shared_i32_f16_gbf16", "Bf16MoeS2I32F16Loader", "Bf16MoeS2SharedBf16Store", VT_I32, VT_F16, VT_BF16);
-pub const graph_bf16_moe_dec_s2_shared_i32_f16_gf16 = makeS2Graph("nax_bf16_moe_dec_s2_shared_i32_f16_gf16", "Bf16MoeS2I32F16Loader", "Bf16MoeS2SharedF16Store", VT_I32, VT_F16, VT_F16);
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_bf16_moe_dec_s1_u32 },
-    .{ .graph = graph_bf16_moe_dec_s1_i32 },
-    .{ .graph = graph_bf16_moe_dec_s2_plain_u32_f32 },
     .{ .graph = graph_bf16_moe_dec_s2_plain_u32_bf16 },
-    .{ .graph = graph_bf16_moe_dec_s2_plain_u32_f16 },
-    .{ .graph = graph_bf16_moe_dec_s2_plain_i32_f32 },
-    .{ .graph = graph_bf16_moe_dec_s2_plain_i32_bf16 },
-    .{ .graph = graph_bf16_moe_dec_s2_plain_i32_f16 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_u32_f32_gf32 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_u32_f32_gbf16 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_u32_f32_gf16 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_u32_bf16_gf32 },
     .{ .graph = graph_bf16_moe_dec_s2_shared_u32_bf16_gbf16 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_u32_bf16_gf16 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_u32_f16_gf32 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_u32_f16_gbf16 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_u32_f16_gf16 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_i32_f32_gf32 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_i32_f32_gbf16 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_i32_f32_gf16 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_i32_bf16_gf32 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_i32_bf16_gbf16 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_i32_bf16_gf16 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_i32_f16_gf32 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_i32_f16_gbf16 },
-    .{ .graph = graph_bf16_moe_dec_s2_shared_i32_f16_gf16 },
 };
 
 comptime {

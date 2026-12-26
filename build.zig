@@ -1662,7 +1662,7 @@ pub fn build(b: *std.Build) void {
     gpu_bf16_moe_decode_compile_step.dependOn(&bf16_moe_decode_parity_test.step);
     gpu_bf16_moe_decode_compile_step.dependOn(&bf16_moe_decode_gate_test.step);
 
-    const gpu_bf16_moe_decode_parity_step = b.step("gpu-bf16-moe-decode-parity", "Run BF16 MoE decode GPU 0-ULP parity across all 26 graphs + 2 kernel mutants");
+    const gpu_bf16_moe_decode_parity_step = b.step("gpu-bf16-moe-decode-parity", "Run BF16 MoE decode GPU 0-ULP parity across all 3 served graphs + 2 kernel mutants");
     const run_bf16_moe_decode_parity = b.addRunArtifact(bf16_moe_decode_parity_test);
     run_bf16_moe_decode_parity.has_side_effects = true;
     gpu_bf16_moe_decode_parity_step.dependOn(&run_bf16_moe_decode_parity.step);

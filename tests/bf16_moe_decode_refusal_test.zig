@@ -54,17 +54,20 @@ fn mkCase(name: []const u8, v1_why: ?[]const u8, v2_res: anytype) rg.GridOutcome
 
 test "refusal-parity: bf16_moe S1 & S2 boundary grid" {
     const bm = nax_bf16.bf16_moe_decode;
-    var cases: [16]rg.GridOutcome = undefined;
+    var cases: [32]rg.GridOutcome = undefined;
     var n: usize = 0;
 
-    // S1: K at/under/over 256 multiple, inter=1/0, inds u32/i32/i8
+    // S1: K at/under/over 256 multiple, inter=1/0, inds u32/i32(uncalled)/i8, grid-y 65535/65536
     const s1_specs = [_]struct { name: []const u8, m: i32, k: i32, inter: i32, topk: i32, ind_dt: v1.DType }{
         .{ .name = "s1_k256_ok", .m = 1, .k = 256, .inter = 1, .topk = 1, .ind_dt = .uint32 },
         .{ .name = "s1_k255_under", .m = 1, .k = 255, .inter = 8, .topk = 2, .ind_dt = .uint32 },
         .{ .name = "s1_k257_over", .m = 1, .k = 257, .inter = 8, .topk = 2, .ind_dt = .uint32 },
-        .{ .name = "s1_k512_i32_ok", .m = 2, .k = 512, .inter = 261, .topk = 4, .ind_dt = .int32 },
+        .{ .name = "s1_k512_u32_ok", .m = 2, .k = 512, .inter = 261, .topk = 4, .ind_dt = .uint32 },
+        .{ .name = "s1_ind_i32_uncalled", .m = 2, .k = 512, .inter = 261, .topk = 4, .ind_dt = .int32 },
         .{ .name = "s1_inter0_under", .m = 1, .k = 256, .inter = 0, .topk = 2, .ind_dt = .uint32 },
         .{ .name = "s1_ind_i8_bad", .m = 1, .k = 256, .inter = 8, .topk = 2, .ind_dt = .int8 },
+        .{ .name = "s1_pairs_65535_ok", .m = 65535, .k = 256, .inter = 8, .topk = 1, .ind_dt = .uint32 },
+        .{ .name = "s1_pairs_65536_grid_y_limit", .m = 65536, .k = 256, .inter = 8, .topk = 1, .ind_dt = .uint32 },
     };
     for (s1_specs) |s| {
         const x_sh = [_]i32{ s.m, s.k };
@@ -90,15 +93,23 @@ test "refusal-parity: bf16_moe S1 & S2 boundary grid" {
         n += 1;
     }
 
-    // S2: inter at/under/over 256 multiple, shared/gate pairing, k_out=1/0, topk=16/17
-    const s2_specs = [_]struct { name: []const u8, m: i32, ko: i32, inter: i32, topk: i32, sh: bool, gt: bool, sc_dt: v1.DType }{
-        .{ .name = "s2_inter256_ok", .m = 1, .ko = 1, .inter = 256, .topk = 16, .sh = false, .gt = false, .sc_dt = .float32 },
-        .{ .name = "s2_topk17_ok", .m = 2, .ko = 64, .inter = 256, .topk = 17, .sh = true, .gt = true, .sc_dt = .bfloat16 },
-        .{ .name = "s2_inter255_under", .m = 1, .ko = 64, .inter = 255, .topk = 4, .sh = false, .gt = false, .sc_dt = .float32 },
-        .{ .name = "s2_inter257_over", .m = 1, .ko = 64, .inter = 257, .topk = 4, .sh = false, .gt = false, .sc_dt = .float32 },
-        .{ .name = "s2_ko0_under", .m = 1, .ko = 0, .inter = 256, .topk = 4, .sh = false, .gt = false, .sc_dt = .float32 },
-        .{ .name = "s2_half_shared_bad", .m = 1, .ko = 64, .inter = 256, .topk = 4, .sh = true, .gt = false, .sc_dt = .float32 },
-        .{ .name = "s2_sc_i32_bad", .m = 1, .ko = 64, .inter = 256, .topk = 4, .sh = false, .gt = false, .sc_dt = .int32 },
+    // S2: inter at/under/over 256 multiple, shared/gate pairing, k_out=1/0, topk=16/17,
+    //     uncalled i32/f32/f16 dtypes, and grid-y M=65535/65536
+    const s2_specs = [_]struct { name: []const u8, m: i32, ko: i32, inter: i32, topk: i32, sh: bool, gt: bool, ind_dt: v1.DType, sc_dt: v1.DType, gt_dt: v1.DType }{
+        .{ .name = "s2_inter256_ok", .m = 1, .ko = 1, .inter = 256, .topk = 16, .sh = false, .gt = false, .ind_dt = .uint32, .sc_dt = .bfloat16, .gt_dt = .bfloat16 },
+        .{ .name = "s2_topk17_shared_ok", .m = 2, .ko = 64, .inter = 256, .topk = 17, .sh = true, .gt = true, .ind_dt = .uint32, .sc_dt = .bfloat16, .gt_dt = .bfloat16 },
+        .{ .name = "s2_inter255_under", .m = 1, .ko = 64, .inter = 255, .topk = 4, .sh = false, .gt = false, .ind_dt = .uint32, .sc_dt = .bfloat16, .gt_dt = .bfloat16 },
+        .{ .name = "s2_inter257_over", .m = 1, .ko = 64, .inter = 257, .topk = 4, .sh = false, .gt = false, .ind_dt = .uint32, .sc_dt = .bfloat16, .gt_dt = .bfloat16 },
+        .{ .name = "s2_ko0_under", .m = 1, .ko = 0, .inter = 256, .topk = 4, .sh = false, .gt = false, .ind_dt = .uint32, .sc_dt = .bfloat16, .gt_dt = .bfloat16 },
+        .{ .name = "s2_half_shared_bad", .m = 1, .ko = 64, .inter = 256, .topk = 4, .sh = true, .gt = false, .ind_dt = .uint32, .sc_dt = .bfloat16, .gt_dt = .bfloat16 },
+        .{ .name = "s2_sc_i32_bad", .m = 1, .ko = 64, .inter = 256, .topk = 4, .sh = false, .gt = false, .ind_dt = .uint32, .sc_dt = .int32, .gt_dt = .bfloat16 },
+        .{ .name = "s2_ind_i32_uncalled", .m = 1, .ko = 64, .inter = 256, .topk = 4, .sh = false, .gt = false, .ind_dt = .int32, .sc_dt = .bfloat16, .gt_dt = .bfloat16 },
+        .{ .name = "s2_sc_f32_uncalled", .m = 1, .ko = 64, .inter = 256, .topk = 4, .sh = false, .gt = false, .ind_dt = .uint32, .sc_dt = .float32, .gt_dt = .bfloat16 },
+        .{ .name = "s2_sc_f16_uncalled", .m = 1, .ko = 64, .inter = 256, .topk = 4, .sh = false, .gt = false, .ind_dt = .uint32, .sc_dt = .float16, .gt_dt = .bfloat16 },
+        .{ .name = "s2_gate_f32_uncalled", .m = 1, .ko = 64, .inter = 256, .topk = 4, .sh = true, .gt = true, .ind_dt = .uint32, .sc_dt = .bfloat16, .gt_dt = .float32 },
+        .{ .name = "s2_gate_f16_uncalled", .m = 1, .ko = 64, .inter = 256, .topk = 4, .sh = true, .gt = true, .ind_dt = .uint32, .sc_dt = .bfloat16, .gt_dt = .float16 },
+        .{ .name = "s2_m_65535_ok", .m = 65535, .ko = 64, .inter = 256, .topk = 1, .sh = false, .gt = false, .ind_dt = .uint32, .sc_dt = .bfloat16, .gt_dt = .bfloat16 },
+        .{ .name = "s2_m_65536_grid_y_limit", .m = 65536, .ko = 64, .inter = 256, .topk = 1, .sh = false, .gt = false, .ind_dt = .uint32, .sc_dt = .bfloat16, .gt_dt = .bfloat16 },
     };
     for (s2_specs) |s| {
         const p = s.m * s.topk;
@@ -111,19 +122,19 @@ test "refusal-parity: bf16_moe S1 & S2 boundary grid" {
         const v1_why = v1.refusalS2(
             .{ .shape = &act_sh, .dtype = .bfloat16 },
             .{ .shape = &w_sh, .dtype = .bfloat16 },
-            .{ .shape = &i_sh, .dtype = .uint32 },
+            .{ .shape = &i_sh, .dtype = s.ind_dt },
             .{ .shape = &sc_sh, .dtype = s.sc_dt },
             if (s.sh) .{ .shape = &sh_sh, .dtype = .bfloat16 } else null,
-            if (s.gt) .{ .shape = &gt_sh, .dtype = .float16 } else null,
+            if (s.gt) .{ .shape = &gt_sh, .dtype = s.gt_dt } else null,
             s.m, s.ko, s.inter, s.topk,
         );
         const f: oc.Facts(bm.S2Arg) = .init(.{
             .act = makeFacts(&act_sh, .bfloat16, 1),
             .w_dn = makeFacts(&w_sh, .bfloat16, 2),
-            .inds = makeFacts(&i_sh, .uint32, 3),
+            .inds = makeFacts(&i_sh, s.ind_dt, 3),
             .scores = makeFacts(&sc_sh, s.sc_dt, 4),
             .shared = if (s.sh) makeFacts(&sh_sh, .bfloat16, 5) else null,
-            .gate = if (s.gt) makeFacts(&gt_sh, .float16, 6) else null,
+            .gate = if (s.gt) makeFacts(&gt_sh, s.gt_dt, 6) else null,
             .out = makeFacts(&sh_sh, .bfloat16, 7),
         });
         const v2_res = oc.validate(&bm.S2_CONTRACT, .metal, &f, .{
@@ -159,12 +170,62 @@ test "refusal-parity: bf16_moe S1 & S2 boundary grid" {
         n += 1;
     }
 
-    const allowed = [_]rg.AllowedDiff{.{
-        .name = "s1_unaligned_x_offset2",
-        .v1_ok = true,
-        .v2_ok = false,
-        .reason = "v2 enforces 8-byte byte_offset alignment for bfloat4 device loads in bf16_moe S1",
-    }};
+    const allowed = [_]rg.AllowedDiff{
+        .{
+            .name = "s1_unaligned_x_offset2",
+            .v1_ok = true,
+            .v2_ok = false,
+            .reason = "v2 enforces 8-byte byte_offset alignment for bfloat4 device loads in bf16_moe S1",
+        },
+        .{
+            .name = "s1_ind_i32_uncalled",
+            .v1_ok = true,
+            .v2_ok = false,
+            .reason = "v1 accepts i32 indices, but the only caller (plugins/qwen4_hint8/src/hint8_moe.zig:flattenIndsU32) always passes u32",
+        },
+        .{
+            .name = "s2_ind_i32_uncalled",
+            .v1_ok = true,
+            .v2_ok = false,
+            .reason = "v1 accepts i32 indices, but the only caller (plugins/qwen4_hint8/src/hint8_moe.zig:flattenIndsU32) always passes u32",
+        },
+        .{
+            .name = "s2_sc_f32_uncalled",
+            .v1_ok = true,
+            .v2_ok = false,
+            .reason = "v1 accepts f32 scores, but the only caller (plugins/qwen4_hint8/src/hint8_moe.zig) always passes out_dt=bf16",
+        },
+        .{
+            .name = "s2_sc_f16_uncalled",
+            .v1_ok = true,
+            .v2_ok = false,
+            .reason = "v1 accepts f16 scores, but the only caller (plugins/qwen4_hint8/src/hint8_moe.zig) always passes out_dt=bf16",
+        },
+        .{
+            .name = "s2_gate_f32_uncalled",
+            .v1_ok = true,
+            .v2_ok = false,
+            .reason = "v1 accepts f32 gate, but the only caller (plugins/qwen4_hint8/src/hint8_moe.zig) always passes out_dt=bf16",
+        },
+        .{
+            .name = "s2_gate_f16_uncalled",
+            .v1_ok = true,
+            .v2_ok = false,
+            .reason = "v1 accepts f16 gate, but the only caller (plugins/qwen4_hint8/src/hint8_moe.zig) always passes out_dt=bf16",
+        },
+        .{
+            .name = "s1_pairs_65536_grid_y_limit",
+            .v1_ok = true,
+            .v2_ok = false,
+            .reason = "v2 caps S1 grid.y (total_pairs) at MAX_GRID_Y=65535; v1 has no explicit grid-y cap (served caller uses M<=4)",
+        },
+        .{
+            .name = "s2_m_65536_grid_y_limit",
+            .v1_ok = true,
+            .v2_ok = false,
+            .reason = "v2 caps S2 grid.y (M) at MAX_GRID_Y=65535; v1 has no explicit grid-y cap (served caller uses M<=4)",
+        },
+    };
     try rg.checkRefusalGrid(cases[0..n], &allowed);
 
     // Verify deterministic frozen table generation from live v1 answers for #79.

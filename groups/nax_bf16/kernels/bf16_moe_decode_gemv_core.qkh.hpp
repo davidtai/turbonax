@@ -42,61 +42,32 @@ struct qs_bf16_moe_unwrap_in<::QsChain<Pro, Mid, Epi>> {
     typedef typename Pro::Impl loader_t;
 };
 
-// ── Index & Score Loader Hooks ───────────────────────────────────────────────
+// ── Index & Score Loader Hooks (served dtypes: u32 inds, bf16 scores) ────────
 
-template <bool kIndSigned>
-struct Bf16MoeS1LoaderImpl {
-    QS_STATIC_CONSTEXPR bool ind_signed = kIndSigned;
-
+struct Bf16MoeS1IndU32Loader {
+    typedef Bf16MoeS1IndU32Loader Impl;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE uint load_ind(QS_CONST_REF(Bindings) b, uint pair) {
-        if constexpr (kIndSigned) {
-            return uint(b.qs__op_inds[pair]);
-        } else {
-            return b.qs__op_inds[pair];
-        }
+        return b.qs__op_inds[pair];
     }
 #endif
 };
 
-struct Bf16MoeS1IndU32Loader { typedef Bf16MoeS1LoaderImpl<false> Impl; };
-struct Bf16MoeS1IndI32Loader { typedef Bf16MoeS1LoaderImpl<true> Impl; };
-// ScKind: 0 = float32, 1 = bfloat16, 2 = float16
-template <bool kIndSigned, int kScKind>
-struct Bf16MoeS2LoaderImpl {
-    QS_STATIC_CONSTEXPR bool ind_signed = kIndSigned;
-    QS_STATIC_CONSTEXPR int sc_kind = kScKind;
-
+struct Bf16MoeS2U32Bf16Loader {
+    typedef Bf16MoeS2U32Bf16Loader Impl;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE uint load_ind(QS_CONST_REF(Bindings) b, uint idx) {
-        if constexpr (kIndSigned) {
-            return uint(b.qs__op_inds[idx]);
-        } else {
-            return b.qs__op_inds[idx];
-        }
+        return b.qs__op_inds[idx];
     }
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE float load_score(QS_CONST_REF(Bindings) b, uint idx) {
-        if constexpr (kScKind == 1) {
-            return float(((const device bfloat*)(b.qs__op_scores))[idx]);
-        } else if constexpr (kScKind == 2) {
-            return float(((const device half*)(b.qs__op_scores))[idx]);
-        } else {
-            return float(b.qs__op_scores[idx]);
-        }
+        return float(((const device bfloat*)(b.qs__op_scores))[idx]);
     }
 #endif
 };
-
-struct Bf16MoeS2U32F32Loader { typedef Bf16MoeS2LoaderImpl<false, 0> Impl; };
-struct Bf16MoeS2U32Bf16Loader { typedef Bf16MoeS2LoaderImpl<false, 1> Impl; };
-struct Bf16MoeS2U32F16Loader { typedef Bf16MoeS2LoaderImpl<false, 2> Impl; };
-struct Bf16MoeS2I32F32Loader { typedef Bf16MoeS2LoaderImpl<true, 0> Impl; };
-struct Bf16MoeS2I32Bf16Loader { typedef Bf16MoeS2LoaderImpl<true, 1> Impl; };
-struct Bf16MoeS2I32F16Loader { typedef Bf16MoeS2LoaderImpl<true, 2> Impl; };
 // ── Store Hooks ──────────────────────────────────────────────────────────────
 
 struct Bf16MoeS1SwigluStore {
@@ -118,34 +89,22 @@ struct Bf16MoeS2PlainStore {
 #endif
 };
 
-template <int kGateKind>
-struct Bf16MoeS2SharedStoreImpl {
+struct Bf16MoeS2SharedBf16Store {
+    typedef Bf16MoeS2SharedBf16Store Impl;
     QS_STATIC_CONSTEXPR bool with_shared = true;
-    QS_STATIC_CONSTEXPR int gate_kind = kGateKind;
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void write_out(
         QS_CONST_REF(Bindings) b, int tok, int n, int k_out, float total
     ) {
-        float g_val = 0.0f;
-        if constexpr (kGateKind == 1) {
-            g_val = float(((const device bfloat*)(b.qs__op_gate))[tok]);
-        } else if constexpr (kGateKind == 2) {
-            g_val = float(((const device half*)(b.qs__op_gate))[tok]);
-        } else {
-            g_val = float(b.qs__op_gate[tok]);
-        }
+        const float g_val = float(((const device bfloat*)(b.qs__op_gate))[tok]);
         const float s_val = float(((const device bfloat*)(b.qs__op_shared))[size_t(tok) * size_t(k_out) + size_t(n)]);
         const float sig = 1.0f / (1.0f + metal::exp(-g_val));
         ((device bfloat*)(b.qs__op_out))[size_t(tok) * size_t(k_out) + size_t(n)] = bfloat(total + s_val * sig);
     }
 #endif
 };
-
-struct Bf16MoeS2SharedF32Store { typedef Bf16MoeS2SharedStoreImpl<0> Impl; };
-struct Bf16MoeS2SharedBf16Store { typedef Bf16MoeS2SharedStoreImpl<1> Impl; };
-struct Bf16MoeS2SharedF16Store { typedef Bf16MoeS2SharedStoreImpl<2> Impl; };
 // ── Core 1: BF16 MoE Decode Stage-1 + SwiGLU ─────────────────────────────────
 
 } // namespace qs_hooks
