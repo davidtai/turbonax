@@ -1216,7 +1216,7 @@ pub fn runPr13AttnPleVerification(run_timing: bool) !void {
         }
         break :blk n;
     };
-    try std.testing.expectEqual(EXPECTED_PR13_TIMED_ROWS, ple_visited + qk_visited);
+    try harness.expectVisitedShapes(EXPECTED_PR13_TIMED_ROWS, ple_visited + qk_visited);
 
     if (run_timing) {
         try speed_gate.finish(EXPECTED_PR13_TIMED_ROWS, "PR13-ATTN-PLE");

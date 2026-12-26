@@ -1239,7 +1239,7 @@ test "gpu-nax-bf16-affine-abba: standard speed gate vs MLX 0.33.0" {
     }
 
     const EXPECTED_ROWS: usize = OQ4E_LINEARS.len * OQ4E_GATE_M.len + OQ4E_LM_HEAD_M.len + OQ4E_EMBED_M.len;
-    try std.testing.expectEqual(EXPECTED_ROWS, @as(usize, row_line));
+    try harness.expectVisitedShapes(EXPECTED_ROWS, @as(usize, row_line));
     std.debug.print("[GATE-PARITY-SUMMARY] rows={d} parity_failures={d}\n", .{ row_line, parity_failures });
     const speed_result = gate.finish(EXPECTED_ROWS, "nax_bf16_oq4e_affine_vs_mlx");
     try harness.doneSpeedGate();

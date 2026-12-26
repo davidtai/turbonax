@@ -247,6 +247,16 @@ pub const SpeedGate = struct {
     }
 };
 
+/// Asserts in both parity and timing modes that a gate visited the exact compile-time
+/// non-zero `expected_shapes` count. Fails at compile time if `expected_shapes == 0` or
+/// is not comptime-known, so a drifted filter cannot silently pass as `expectEqual(0, 0)`.
+pub fn expectVisitedShapes(comptime expected_shapes: usize, visited_shapes: usize) !void {
+    comptime {
+        if (expected_shapes == 0) @compileError("expectVisitedShapes requires comptime expected_shapes > 0");
+    }
+    try std.testing.expectEqual(expected_shapes, visited_shapes);
+}
+
 var speed_gate_depth: usize = 0;
 
 /// Initializes the canonical GPU timer ledger for a speed gate test (re-entrant across nested gates).
@@ -2102,6 +2112,17 @@ test "host: standard speed gate interface fails closed without -Dmicrobench and 
             @compileError("SpeedGate.finish expected_rows parameter must be comptime usize");
         }
     }
+    const visited_fn = @typeInfo(@TypeOf(expectVisitedShapes)).@"fn";
+    comptime {
+        if (!visited_fn.is_generic or visited_fn.param_types.len != 2 or
+            visited_fn.param_types[0] != usize or
+            visited_fn.param_types[1] != usize)
+        {
+            @compileError("expectVisitedShapes expected_shapes parameter must be comptime usize");
+        }
+    }
+    try expectVisitedShapes(3, 3);
+    try std.testing.expectError(error.TestExpectedEqual, expectVisitedShapes(3, 2));
 
     if (comptime !has_microbench) {
         try std.testing.expectError(error.MicrobenchRequired, initSpeedGate());

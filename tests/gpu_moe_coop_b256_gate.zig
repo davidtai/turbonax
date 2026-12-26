@@ -1208,7 +1208,7 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
         }
         break :blk n;
     };
-    try std.testing.expectEqual(EXPECTED_COOP_B256_ROWS, visited_shapes);
+    try harness.expectVisitedShapes(EXPECTED_COOP_B256_ROWS, visited_shapes);
 
     // Core-math GPU mutant suite across all 4 variants.
     try runCoopB256GpuMutants(allocator, &ctx, &arena, row_s1, row_s1_sw, row_s2_32, row_s2_64);

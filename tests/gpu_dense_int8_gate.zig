@@ -860,7 +860,7 @@ pub fn runDenseInt8PerRowVerification(comptime run_timing: bool) !void {
         break :blk n;
     };
     try std.testing.expectEqual(@as(usize, 17), rows_tested);
-    try std.testing.expectEqual(EXPECTED_DENSE_INT8_ROWS, visited_shapes);
+    try harness.expectVisitedShapes(EXPECTED_DENSE_INT8_ROWS, visited_shapes);
     try runEdgeCases(allocator, &ctx, &arena);
     try runOracleAndMutants(allocator, &ctx, &arena);
     if (run_timing) {

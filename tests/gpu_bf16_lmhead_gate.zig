@@ -312,7 +312,7 @@ fn runGate(comptime run_timing: bool) !void {
         if (n != 13) @compileError("expected 13 served lm_head shapes in generated_served_dispatch_table");
         break :blk n;
     };
-    try std.testing.expectEqual(EXPECTED_LM_HEAD_ROWS, lm_rows_checked);
+    try harness.expectVisitedShapes(EXPECTED_LM_HEAD_ROWS, lm_rows_checked);
 
     if (run_timing) {
         try lm_gate.finish(EXPECTED_LM_HEAD_ROWS, "lm_head_13rows");

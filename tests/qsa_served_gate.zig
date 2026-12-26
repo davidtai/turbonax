@@ -1196,7 +1196,7 @@ pub fn runQsaPerRowVerification(comptime run_timing: bool) !void {
         break :blk n;
     };
     try std.testing.expectEqual(@as(usize, 15), qsa_rows);
-    try std.testing.expectEqual(EXPECTED_QSA_TIMED_ROWS, visited_shapes);
+    try harness.expectVisitedShapes(EXPECTED_QSA_TIMED_ROWS, visited_shapes);
     try runQsaSyntheticAndOracleTests(allocator, &ctx, &arena);
     if (run_timing) {
         try gate.finish(EXPECTED_QSA_TIMED_ROWS, "QSA-15ROW");

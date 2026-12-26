@@ -1756,7 +1756,7 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
         }
         break :blk n;
     };
-    try std.testing.expectEqual(EXPECTED_DET5_TIMED_ROWS, visited_timed_shapes);
+    try harness.expectVisitedShapes(EXPECTED_DET5_TIMED_ROWS, visited_timed_shapes);
 
     // Verify all 14 audited branches were genuinely reached.
     try tracker.assertAllReached("moe_det5_finalize_all_branches");

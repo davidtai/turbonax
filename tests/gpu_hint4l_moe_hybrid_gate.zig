@@ -1155,7 +1155,7 @@ fn runAll(do_timing: bool) !void {
         }
         break :blk n;
     };
-    try std.testing.expectEqual(EXPECTED_HYBRID_TIMED_ROWS, visited_served_rows);
+    try harness.expectVisitedShapes(EXPECTED_HYBRID_TIMED_ROWS, visited_served_rows);
     if (do_timing) {
         try served_gate.finish(EXPECTED_HYBRID_TIMED_ROWS, "pr62_hybrid_served_L165_L168");
         try harness.doneSpeedGate();

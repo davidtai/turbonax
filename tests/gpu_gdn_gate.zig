@@ -3213,7 +3213,7 @@ pub fn runDecode1DispOnlyVerification(comptime run_timing: bool, external_speed_
         );
         rows_checked += 1;
     }
-    try std.testing.expectEqual(EXPECTED_DECODE_1DISP_TIMED_ROWS, rows_checked);
+    try harness.expectVisitedShapes(EXPECTED_DECODE_1DISP_TIMED_ROWS, rows_checked);
 
     // Non-joined layout edge cases (standalone qkv + joined ab + standalone z) for BOTH served TL values.
     const qs_standalone = gdn.decode_1disp.SERVED_QS_STRIDES[0];
@@ -3465,7 +3465,7 @@ pub fn runGdnPerRowVerification(comptime run_timing: bool) !void {
         break :blk n;
     };
     try std.testing.expectEqual(@as(usize, 14), gdn_rows_checked);
-    try std.testing.expectEqual(EXPECTED_GDN_SERVED_TIMED_ROWS, visited_timed_shapes);
+    try harness.expectVisitedShapes(EXPECTED_GDN_SERVED_TIMED_ROWS, visited_timed_shapes);
     if (run_timing) {
         try speed_gate.finish(EXPECTED_GDN_SERVED_TIMED_ROWS, "GDN-served");
         try harness.doneSpeedGate();
