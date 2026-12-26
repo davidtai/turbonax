@@ -10,11 +10,15 @@
 //! `AllowedDiff` with an exact `(v1_ok, v2_ok)` direction and non-empty reason.
 //!
 //! `checkRefusalGrid` fails closed on:
+//! - an empty outcomes slice (`error.EmptyRefusalGrid`),
 //! - any unallowlisted disagreement (`error.RefusalParityMismatch`),
 //! - any direction mismatch on an allowlisted entry (`error.RefusalDirectionMismatch`),
 //! - any stale/unexercised `AllowedDiff` entry (`error.StaleAllowedRefusalDiff`),
 //! - any duplicate case name in `outcomes` or `allowed` (`error.DuplicateRefusalCase`),
-//! - any empty `name` or empty `reason` (`error.InvalidRefusalEntry`).
+//! - any empty `name` or empty `reason`, or no-op `AllowedDiff` (`error.InvalidRefusalEntry`).
+//!
+//! Every unallowlisted disagreement, direction mismatch, and stale entry is reported before
+//! returning an error so red-first runs prove every failing row in a single pass.
 //!
 //! `FrozenRow` and `writeFrozenTable` allow v1's grid answers to be emitted directly from
 //! test execution into a frozen table before v1 is removed, never typed by hand.
@@ -41,7 +45,18 @@ pub const FrozenRow = struct {
     v1_ok: bool,
 };
 
+pub const AuditCounts = struct {
+    mismatches: usize = 0,
+    direction_mismatches: usize = 0,
+    stale_allowed: usize = 0,
+
+    pub fn totalFailures(self: AuditCounts) usize {
+        return self.mismatches + self.direction_mismatches + self.stale_allowed;
+    }
+};
+
 pub const CheckError = error{
+    EmptyRefusalGrid,
     RefusalParityMismatch,
     RefusalDirectionMismatch,
     StaleAllowedRefusalDiff,
@@ -50,10 +65,11 @@ pub const CheckError = error{
     TooManyAllowedDiffs,
 };
 
-/// Shared v1-vs-v2 refusal grid checker.
-/// Fails closed if any case disagrees without an exact matching `AllowedDiff` entry,
-/// if any `AllowedDiff` entry was never exercised, or if names are empty or duplicated.
-pub fn checkRefusalGrid(outcomes: []const GridOutcome, allowed: []const AllowedDiff) CheckError!void {
+/// Scan the entire grid, report every unallowlisted disagreement, direction mismatch, and
+/// stale `AllowedDiff` entry, and return their exact counts. Structural errors (empty grid,
+/// duplicate names, invalid entries) fail closed immediately.
+pub fn auditRefusalGrid(outcomes: []const GridOutcome, allowed: []const AllowedDiff) CheckError!AuditCounts {
+    if (outcomes.len == 0) return error.EmptyRefusalGrid;
     if (allowed.len > MAX_ALLOWED_DIFFS) return error.TooManyAllowedDiffs;
 
     for (allowed, 0..) |a, i| {
@@ -79,21 +95,22 @@ pub fn checkRefusalGrid(outcomes: []const GridOutcome, allowed: []const AllowedD
 
     var hit_buf: [MAX_ALLOWED_DIFFS]bool = @splat(false);
     const hits = hit_buf[0..allowed.len];
+    var counts: AuditCounts = .{};
 
     for (outcomes) |o| {
         if (o.v1_ok == o.v2_ok) continue;
         var matched = false;
         for (allowed, 0..) |a, i| {
             if (std.mem.eql(u8, a.name, o.name)) {
+                hits[i] = true;
+                matched = true;
                 if (a.v1_ok != o.v1_ok or a.v2_ok != o.v2_ok) {
                     std.debug.print(
                         "[refusal-parity] FAIL '{s}': direction mismatch (got v1={} v2={}, allowed v1={} v2={})\n",
                         .{ o.name, o.v1_ok, o.v2_ok, a.v1_ok, a.v2_ok },
                     );
-                    return error.RefusalDirectionMismatch;
+                    counts.direction_mismatches += 1;
                 }
-                hits[i] = true;
-                matched = true;
                 break;
             }
         }
@@ -102,16 +119,28 @@ pub fn checkRefusalGrid(outcomes: []const GridOutcome, allowed: []const AllowedD
                 "[refusal-parity] FAIL '{s}': unallowlisted v1={} vs v2={} disagreement\n",
                 .{ o.name, o.v1_ok, o.v2_ok },
             );
-            return error.RefusalParityMismatch;
+            counts.mismatches += 1;
         }
     }
 
     for (allowed, 0..) |a, i| {
         if (!hits[i]) {
             std.debug.print("[refusal-parity] FAIL stale AllowedDiff '{s}' (never hit)\n", .{a.name});
-            return error.StaleAllowedRefusalDiff;
+            counts.stale_allowed += 1;
         }
     }
+
+    return counts;
+}
+
+/// Shared v1-vs-v2 refusal grid checker.
+/// Reports every disagreement, direction mismatch, and stale `AllowedDiff` entry across the
+/// full grid before returning an error.
+pub fn checkRefusalGrid(outcomes: []const GridOutcome, allowed: []const AllowedDiff) CheckError!void {
+    const counts = try auditRefusalGrid(outcomes, allowed);
+    if (counts.direction_mismatches > 0) return error.RefusalDirectionMismatch;
+    if (counts.mismatches > 0) return error.RefusalParityMismatch;
+    if (counts.stale_allowed > 0) return error.StaleAllowedRefusalDiff;
 }
 
 /// Emit v1's live grid outcomes as a deterministic Zig `FrozenRow` table so v1 answers
@@ -139,11 +168,42 @@ test "refusal_grid: exact agreement and exact AllowedDiff pass" {
     try checkRefusalGrid(&outcomes, &allowed);
 }
 
+test "refusal_grid: rejects empty outcomes slice" {
+    try std.testing.expectError(error.EmptyRefusalGrid, checkRefusalGrid(&.{}, &.{}));
+}
+
 test "refusal_grid: rejects unallowlisted mismatch" {
     const bad = [_]GridOutcome{
         .{ .name = "unexpected_accept", .v1_ok = false, .v2_ok = true },
     };
     try std.testing.expectError(error.RefusalParityMismatch, checkRefusalGrid(&bad, &.{}));
+}
+
+test "refusal_grid: reports all disagreements, direction mismatches, and stale entries before failing" {
+    const multi_bad = [_]GridOutcome{
+        .{ .name = "bad_row_1", .v1_ok = false, .v2_ok = true },
+        .{ .name = "ok_row", .v1_ok = true, .v2_ok = true },
+        .{ .name = "bad_row_2", .v1_ok = true, .v2_ok = false },
+        .{ .name = "flipped_row", .v1_ok = true, .v2_ok = false },
+    };
+    const allowed = [_]AllowedDiff{
+        .{ .name = "flipped_row", .v1_ok = false, .v2_ok = true, .reason = "wrong direction" },
+        .{ .name = "stale_row", .v1_ok = false, .v2_ok = true, .reason = "never exercised" },
+    };
+    const counts = try auditRefusalGrid(&multi_bad, &allowed);
+    try std.testing.expectEqual(@as(usize, 2), counts.mismatches);
+    try std.testing.expectEqual(@as(usize, 1), counts.direction_mismatches);
+    try std.testing.expectEqual(@as(usize, 1), counts.stale_allowed);
+    try std.testing.expectEqual(@as(usize, 4), counts.totalFailures());
+    try std.testing.expectError(error.RefusalDirectionMismatch, checkRefusalGrid(&multi_bad, &allowed));
+
+    const two_mismatches = [_]GridOutcome{
+        .{ .name = "m1", .v1_ok = false, .v2_ok = true },
+        .{ .name = "m2", .v1_ok = true, .v2_ok = false },
+    };
+    const c2 = try auditRefusalGrid(&two_mismatches, &.{});
+    try std.testing.expectEqual(@as(usize, 2), c2.mismatches);
+    try std.testing.expectError(error.RefusalParityMismatch, checkRefusalGrid(&two_mismatches, &.{}));
 }
 
 test "refusal_grid: rejects AllowedDiff direction mismatch" {
@@ -167,6 +227,9 @@ test "refusal_grid: rejects stale AllowedDiff" {
 }
 
 test "refusal_grid: rejects duplicate names and invalid entries" {
+    const one_ok = [_]GridOutcome{
+        .{ .name = "ok", .v1_ok = true, .v2_ok = true },
+    };
     const dup_outcomes = [_]GridOutcome{
         .{ .name = "dup", .v1_ok = true, .v2_ok = true },
         .{ .name = "dup", .v1_ok = false, .v2_ok = false },
@@ -177,17 +240,17 @@ test "refusal_grid: rejects duplicate names and invalid entries" {
         .{ .name = "x", .v1_ok = false, .v2_ok = true, .reason = "r1" },
         .{ .name = "x", .v1_ok = false, .v2_ok = true, .reason = "r2" },
     };
-    try std.testing.expectError(error.DuplicateRefusalCase, checkRefusalGrid(&.{}, &dup_allowed));
+    try std.testing.expectError(error.DuplicateRefusalCase, checkRefusalGrid(&one_ok, &dup_allowed));
 
     const empty_reason = [_]AllowedDiff{
         .{ .name = "x", .v1_ok = false, .v2_ok = true, .reason = "" },
     };
-    try std.testing.expectError(error.InvalidRefusalEntry, checkRefusalGrid(&.{}, &empty_reason));
+    try std.testing.expectError(error.InvalidRefusalEntry, checkRefusalGrid(&one_ok, &empty_reason));
 
     const noop_allowed = [_]AllowedDiff{
         .{ .name = "x", .v1_ok = true, .v2_ok = true, .reason = "not a difference" },
     };
-    try std.testing.expectError(error.InvalidRefusalEntry, checkRefusalGrid(&.{}, &noop_allowed));
+    try std.testing.expectError(error.InvalidRefusalEntry, checkRefusalGrid(&one_ok, &noop_allowed));
 }
 
 test "refusal_grid: writeFrozenTable emits deterministic Zig rows" {
