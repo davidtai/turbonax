@@ -86,6 +86,16 @@ fn validateDims(facts: *const op_contract.Facts(Arg), _: void) op_contract.Error
     const bf = facts.get(.biases) orelse return error.InvalidShape;
     const yf = facts.get(.y_out) orelse return error.InvalidShape;
 
+    // `w_q` is loaded through `device uint4*` (16-byte aligned); `x_in`, `scales`, `biases`, `y_out` as `device T*` (2-byte aligned).
+    if (!op_contract.isByteOffsetAligned(xf, 2) or
+        !op_contract.isByteOffsetAligned(wf, 16) or
+        !op_contract.isByteOffsetAligned(sf, 2) or
+        !op_contract.isByteOffsetAligned(bf, 2) or
+        !op_contract.isByteOffsetAligned(yf, 2))
+    {
+        return error.InvalidShape;
+    }
+
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wf.shape[0]);
@@ -177,4 +187,20 @@ test "host: qmv_nax2 formFor and contract validation" {
     try std.testing.expectEqual(Form.decline, formFor(false, 2, 128, 12, 17408, 5120, DEFAULT_MAX_ROWS));
     try std.testing.expectEqual(Form.decline, formFor(true, 4, 128, 12, 17408, 5120, DEFAULT_MAX_ROWS));
     try std.testing.expectEqual(Form.decline, formFor(true, 2, 64, 12, 17408, 5120, DEFAULT_MAX_ROWS));
+
+    // Alignment refusals: `w_q` requires 16-byte alignment (`device uint4*` loads); 4/8/12-byte offsets fail closed.
+    const tx = op_contract.ArgFacts{ .buffer_id = 1, .byte_offset = 0, .dtype = .float16, .ndim = 2, .shape = .{ 12, 128, 0, 0, 0, 0, 0, 0 }, .strides = .{ 128, 1, 0, 0, 0, 0, 0, 0 } };
+    const tw = op_contract.ArgFacts{ .buffer_id = 2, .byte_offset = 0, .dtype = .uint32, .ndim = 2, .shape = .{ 32, 8, 0, 0, 0, 0, 0, 0 }, .strides = .{ 8, 1, 0, 0, 0, 0, 0, 0 } };
+    const ts = op_contract.ArgFacts{ .buffer_id = 3, .byte_offset = 0, .dtype = .float16, .ndim = 2, .shape = .{ 32, 1, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 1, 0, 0, 0, 0, 0, 0 } };
+    const tb = op_contract.ArgFacts{ .buffer_id = 4, .byte_offset = 0, .dtype = .float16, .ndim = 2, .shape = .{ 32, 1, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 1, 0, 0, 0, 0, 0, 0 } };
+    const ty = op_contract.ArgFacts{ .buffer_id = 5, .byte_offset = 0, .dtype = .float16, .ndim = 2, .shape = .{ 12, 32, 0, 0, 0, 0, 0, 0 }, .strides = .{ 32, 1, 0, 0, 0, 0, 0, 0 } };
+    _ = try op_contract.validate(&QMV2_CONTRACT, .metal, &.init(.{ .x_in = tx, .w_q = tw, .scales = ts, .biases = tb, .y_out = ty }), {});
+    for ([_]usize{ 4, 8, 12 }) |bad_off| {
+        var tw_bad = tw;
+        tw_bad.byte_offset = bad_off;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&QMV2_CONTRACT, .metal, &.init(.{ .x_in = tx, .w_q = tw_bad, .scales = ts, .biases = tb, .y_out = ty }), {}));
+    }
+    var tw_ok = tw;
+    tw_ok.byte_offset = 16;
+    _ = try op_contract.validate(&QMV2_CONTRACT, .metal, &.init(.{ .x_in = tx, .w_q = tw_ok, .scales = ts, .biases = tb, .y_out = ty }), {});
 }

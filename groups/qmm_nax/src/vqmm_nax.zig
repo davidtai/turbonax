@@ -87,6 +87,15 @@ fn validateDims(facts: *const op_contract.Facts(Arg), meta: Meta) op_contract.Er
     const bf = facts.get(.biases) orelse return error.InvalidShape;
     const yf = facts.get(.y_out) orelse return error.InvalidShape;
 
+    if (!op_contract.isByteOffsetAligned(xf, 2) or
+        !op_contract.isByteOffsetAligned(wf, 4) or
+        !op_contract.isByteOffsetAligned(sf, 2) or
+        !op_contract.isByteOffsetAligned(bf, 2) or
+        !op_contract.isByteOffsetAligned(yf, 2))
+    {
+        return error.InvalidShape;
+    }
+
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wf.shape[0]);
@@ -208,4 +217,10 @@ test "host: vqmm_nax contract validation and refusals" {
     const ty_alias = op_contract.ArgFacts{ .buffer_id = 1, .byte_offset = 0, .dtype = .bfloat16, .ndim = 2, .shape = .{ 16, 32, 0, 0, 0, 0, 0, 0 }, .strides = .{ 32, 1, 0, 0, 0, 0, 0, 0 } };
     const aliased: op_contract.Facts(Arg) = .init(.{ .x_in = tx, .w_q = tw, .scales = ts, .biases = tb, .y_out = ty_alias });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&VQMM_CONTRACT, .metal, &aliased, .{ .bits = 4, .group_size = 64 }));
+
+    var tw_bad = tw;
+    tw_bad.byte_offset = 2;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&VQMM_CONTRACT, .metal, &.init(.{ .x_in = tx, .w_q = tw_bad, .scales = ts, .biases = tb, .y_out = ty }), .{ .bits = 4, .group_size = 64 }));
+    tw_bad.byte_offset = 4;
+    _ = try op_contract.validate(&VQMM_CONTRACT, .metal, &.init(.{ .x_in = tx, .w_q = tw_bad, .scales = ts, .biases = tb, .y_out = ty }), .{ .bits = 4, .group_size = 64 });
 }

@@ -210,7 +210,18 @@ pub fn threadgroupsX(cfg: Config, m: u32, n: u32) u64 {
     return bg * grp * tn;
 }
 
-fn validateDims(_: *const op_contract.Facts(Arg), meta: Meta) op_contract.Error!op_contract.Need(Arg, Dims) {
+fn validateDims(facts: *const op_contract.Facts(Arg), meta: Meta) op_contract.Error!op_contract.Need(Arg, Dims) {
+    const xf = facts.get(.x_in) orelse return error.InvalidShape;
+    const wf = facts.get(.w_in) orelse return error.InvalidShape;
+    const yf = facts.get(.y_out) orelse return error.InvalidShape;
+    const y_align: usize = if (yf.dtype == .float32) 4 else 2;
+    if (!op_contract.isByteOffsetAligned(xf, 2) or
+        !op_contract.isByteOffsetAligned(wf, 2) or
+        !op_contract.isByteOffsetAligned(yf, y_align))
+    {
+        return error.InvalidShape;
+    }
+
     if (meta.b_dim < 1 or meta.b_dim > MAX_BATCHES) return error.InvalidShape;
     if (meta.m_dim < 1 or meta.n_dim < 1) return error.InvalidShape;
     if (meta.k_dim < 64 or meta.k_dim > MAX_K or (meta.k_dim % 64) != 0) return error.InvalidShape;
@@ -500,4 +511,18 @@ test "host: bmm config selection, threadgroups, and fail-closed refusals" {
     const ty_alias = op_contract.ArgFacts{ .buffer_id = 1, .byte_offset = 0, .dtype = .bfloat16, .ndim = 3, .shape = .{ 1, 4, 8, 0, 0, 0, 0, 0 }, .strides = .{ 32, 8, 1, 0, 0, 0, 0, 0 } };
     const aliased_facts: op_contract.Facts(Arg) = .init(.{ .x_in = tx, .w_in = tw, .y_out = ty_alias });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&BMM_CONTRACT, .metal, &aliased_facts, base_meta));
+
+    // Alignment refusals: bf16 x/w/y require 2-byte alignment; f32 y requires 4-byte alignment.
+    var tx_unaligned = tx;
+    tx_unaligned.byte_offset = 1;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&BMM_CONTRACT, .metal, &.init(.{ .x_in = tx_unaligned, .w_in = tw, .y_out = ty }), base_meta));
+    var tw_unaligned = tw;
+    tw_unaligned.byte_offset = 1;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&BMM_CONTRACT, .metal, &.init(.{ .x_in = tx, .w_in = tw_unaligned, .y_out = ty }), base_meta));
+    var ty_f32_unaligned = ty;
+    ty_f32_unaligned.dtype = .float32;
+    ty_f32_unaligned.byte_offset = 2;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&BMM_CONTRACT, .metal, &.init(.{ .x_in = tx, .w_in = tw, .y_out = ty_f32_unaligned }), base_meta));
+    ty_f32_unaligned.byte_offset = 4;
+    _ = try op_contract.validate(&BMM_CONTRACT, .metal, &.init(.{ .x_in = tx, .w_in = tw, .y_out = ty_f32_unaligned }), base_meta);
 }

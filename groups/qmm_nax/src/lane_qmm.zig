@@ -383,7 +383,18 @@ fn validatePlain(facts: *const op_contract.Facts(PlainArg), meta: PlainMeta) op_
     if (wf.shape[1] != kw) return error.InvalidShape;
     if (yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
     const sb_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(kg, n), 2);
-    _ = sbf;
+    const coop = !meta.force_narrow and coopFor(meta.bits, n);
+    // Narrow reads `sb_t` via `device uint4*` (16 B) and writes `y_out` via `vec<bfloat,4>` (8 B);
+    // coop reads `sb_t` via `device uint32_t*` (4 B) and writes scalar `bfloat` (2 B).
+    const sb_align: usize = if (coop) 4 else 16;
+    const y_align: usize = if (coop) 2 else 8;
+    if (!op_contract.isByteOffsetAligned(xf, 2) or
+        !op_contract.isByteOffsetAligned(wf, 4) or
+        !op_contract.isByteOffsetAligned(sbf, sb_align) or
+        !op_contract.isByteOffsetAligned(yf, y_align))
+    {
+        return error.InvalidShape;
+    }
 
     return .{
         .dims = .{
@@ -393,7 +404,7 @@ fn validatePlain(facts: *const op_contract.Facts(PlainArg), meta: PlainMeta) op_
             .bits = meta.bits,
             .gs = meta.group_size,
             .sk = splitK(n, k),
-            .coop = !meta.force_narrow and coopFor(meta.bits, n),
+            .coop = coop,
         },
         .elems = .init(.{
             .x_in = try op_contract.checkedMulU64(m, k),
@@ -513,13 +524,16 @@ pub const TiledSpec = struct {
 };
 
 const TiledArg = enum(u8) { x_in, w_q, st_in, bt_in, y_out };
-const TiledMeta = struct { bits: u32, n_tot: u32, r0: u32, nt: u32, allow_prefill: bool };
+const TiledMeta = struct { bits: u32, n_tot: u32, r0: u32, nt: u32, allow_prefill: bool, force_prefill: bool = false };
 const TiledDims = struct { m: u32, n: u32, k: u32, bits: u32, n_tot: u32, r0: u32, nt: u32, sk: u32, lane_mode: bool, coop: bool };
 
 fn validateTiled(facts: *const op_contract.Facts(TiledArg), meta: TiledMeta) op_contract.Error!op_contract.Need(TiledArg, TiledDims) {
     if (meta.bits != 4 and meta.bits != 5 and meta.bits != 6 and meta.bits != 8) return error.InvalidShape;
     if (meta.nt != 32 and meta.nt != 64) return error.InvalidShape;
     const xf = facts.get(.x_in) orelse return error.InvalidShape;
+    const wf = facts.get(.w_q) orelse return error.InvalidShape;
+    const stf = facts.get(.st_in) orelse return error.InvalidShape;
+    const btf = facts.get(.bt_in) orelse return error.InvalidShape;
     const yf = facts.get(.y_out) orelse return error.InvalidShape;
 
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
@@ -532,8 +546,22 @@ fn validateTiled(facts: *const op_contract.Facts(TiledArg), meta: TiledMeta) op_
     const kw = (k * meta.bits) / 32;
     const kg = k / 64;
     const coop = meta.nt == 64;
-    const lane_mode = m <= MAX_ROWS and (meta.r0 % meta.nt) == 0 and (!coop or (n % 64) == 0);
+    const lane_mode = !meta.force_prefill and m <= MAX_ROWS and (meta.r0 % meta.nt) == 0 and (!coop or (n % 64) == 0);
     if (!meta.allow_prefill and !lane_mode) return error.InvalidShape;
+
+    // Narrow tiled reads `st_in`/`bt_in` via `device uint4*` (16 B) and writes `y_out` via `vec<bfloat,4>` (8 B);
+    // coop tiled reads `st_in`/`bt_in` via `device uint32_t*` (4 B) and writes scalar `bfloat` (2 B);
+    // tiled prefill reads/writes scalar `bfloat` (2 B).
+    const sb_align: usize = if (lane_mode) (if (coop) 4 else 16) else 2;
+    const y_align: usize = if (lane_mode and !coop) 8 else 2;
+    if (!op_contract.isByteOffsetAligned(xf, 2) or
+        !op_contract.isByteOffsetAligned(wf, 4) or
+        !op_contract.isByteOffsetAligned(stf, sb_align) or
+        !op_contract.isByteOffsetAligned(btf, sb_align) or
+        !op_contract.isByteOffsetAligned(yf, y_align))
+    {
+        return error.InvalidShape;
+    }
 
     return .{
         .dims = .{
@@ -667,6 +695,7 @@ pub fn encodeLaneQmmTiledPrefill(
         .r0 = spec.r0,
         .nt = spec.nt,
         .allow_prefill = true,
+        .force_prefill = true,
     });
     return encodePrefillWithTicket(dev, pcache, enc, v, spec);
 }
@@ -724,6 +753,14 @@ fn validateInt8Quant(facts: *const op_contract.Facts(Int8QuantArg), meta: Int8Qu
     const xf = facts.get(.x_in) orelse return error.InvalidShape;
     const xqf = facts.get(.xq_out) orelse return error.InvalidShape;
     const xsf = facts.get(.xs_out) orelse return error.InvalidShape;
+
+    // `x_in` is loaded via `device metal::vec<bfloat, 8>*` (16 B); `xq_out` via `device uint2*` (8 B); `xs_out` via `device float*` (4 B).
+    if (!op_contract.isByteOffsetAligned(xf, 16) or
+        !op_contract.isByteOffsetAligned(xqf, 8) or
+        !op_contract.isByteOffsetAligned(xsf, 4))
+    {
+        return error.InvalidShape;
+    }
 
     const m_live = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
@@ -816,7 +853,21 @@ fn validateInt8Prefill(facts: *const op_contract.Facts(Int8PrefillArg), meta: In
     if (meta.nt != 32 and meta.nt != 64) return error.InvalidShape;
     const xqf = facts.get(.xq_in) orelse return error.InvalidShape;
     const xsf = facts.get(.xs_in) orelse return error.InvalidShape;
+    const wf = facts.get(.w_q) orelse return error.InvalidShape;
+    const stf = facts.get(.st_in) orelse return error.InvalidShape;
+    const btf = facts.get(.bt_in) orelse return error.InvalidShape;
     const yf = facts.get(.y_out) orelse return error.InvalidShape;
+
+    // `xq_in` is loaded via `device uint2*` (8 B); `w_q` via `device uint32_t*` (4 B); `y_out` written via `vec<bfloat, 4>` (8 B).
+    if (!op_contract.isByteOffsetAligned(xqf, 8) or
+        !op_contract.isByteOffsetAligned(xsf, 4) or
+        !op_contract.isByteOffsetAligned(wf, 4) or
+        !op_contract.isByteOffsetAligned(stf, 2) or
+        !op_contract.isByteOffsetAligned(btf, 2) or
+        !op_contract.isByteOffsetAligned(yf, 8))
+    {
+        return error.InvalidShape;
+    }
 
     const m = try op_contract.checkedPosDimU32(yf.shape[0]);
     const n = try op_contract.checkedPosDimU32(yf.shape[1]);
@@ -935,4 +986,65 @@ test "host: lane_qmm splitK, bundle count, and tileWeightHost" {
     try std.testing.expectEqual(w_src[5 * (kg * wpg) + 1 * wpg + 3], w_tiled[(1 * 64 + 5) * wpg + 3]);
     try std.testing.expectEqual(sc[5 * kg + 0], st_out[5 * 2 + 0]);
     try std.testing.expectEqual(bi[5 * kg + 1], bt_out[5 * 2 + 1]);
+
+    // Vector-access alignment refusals across all 4 LaneQmm contracts.
+    const x_bf16 = op_contract.ArgFacts{ .buffer_id = 1, .byte_offset = 0, .dtype = .bfloat16, .ndim = 2, .shape = .{ 16, 128, 0, 0, 0, 0, 0, 0 }, .strides = .{ 128, 1, 0, 0, 0, 0, 0, 0 } };
+    const w_u32 = op_contract.ArgFacts{ .buffer_id = 2, .byte_offset = 0, .dtype = .uint32, .ndim = 2, .shape = .{ 64, 16, 0, 0, 0, 0, 0, 0 }, .strides = .{ 16, 1, 0, 0, 0, 0, 0, 0 } };
+    const sb_bf16 = op_contract.ArgFacts{ .buffer_id = 3, .byte_offset = 0, .dtype = .bfloat16, .ndim = 3, .shape = .{ 2, 64, 2, 0, 0, 0, 0, 0 }, .strides = .{ 128, 2, 1, 0, 0, 0, 0, 0 } };
+    const st_bf16 = op_contract.ArgFacts{ .buffer_id = 3, .byte_offset = 0, .dtype = .bfloat16, .ndim = 3, .shape = .{ 1, 64, 2, 0, 0, 0, 0, 0 }, .strides = .{ 128, 2, 1, 0, 0, 0, 0, 0 } };
+    const bt_bf16 = op_contract.ArgFacts{ .buffer_id = 4, .byte_offset = 0, .dtype = .bfloat16, .ndim = 3, .shape = .{ 1, 64, 2, 0, 0, 0, 0, 0 }, .strides = .{ 128, 2, 1, 0, 0, 0, 0, 0 } };
+    const y_bf16 = op_contract.ArgFacts{ .buffer_id = 5, .byte_offset = 0, .dtype = .bfloat16, .ndim = 2, .shape = .{ 16, 64, 0, 0, 0, 0, 0, 0 }, .strides = .{ 64, 1, 0, 0, 0, 0, 0, 0 } };
+
+    // 1. Plain narrow: sb_t requires 16 B (`uint4*`), y_out requires 8 B (`vec<bfloat,4>`).
+    const plain_narrow_meta: PlainMeta = .{ .bits = 4, .group_size = 64, .force_narrow = true };
+    _ = try op_contract.validate(&PLAIN_CONTRACT, .metal, &.init(.{ .x_in = x_bf16, .w_q = w_u32, .sb_t = sb_bf16, .y_out = y_bf16 }), plain_narrow_meta);
+    var sb_bad = sb_bf16;
+    sb_bad.byte_offset = 8;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLAIN_CONTRACT, .metal, &.init(.{ .x_in = x_bf16, .w_q = w_u32, .sb_t = sb_bad, .y_out = y_bf16 }), plain_narrow_meta));
+    var y_bad = y_bf16;
+    y_bad.byte_offset = 4;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLAIN_CONTRACT, .metal, &.init(.{ .x_in = x_bf16, .w_q = w_u32, .sb_t = sb_bf16, .y_out = y_bad }), plain_narrow_meta));
+    sb_bad.byte_offset = 16;
+    y_bad.byte_offset = 8;
+    _ = try op_contract.validate(&PLAIN_CONTRACT, .metal, &.init(.{ .x_in = x_bf16, .w_q = w_u32, .sb_t = sb_bad, .y_out = y_bad }), plain_narrow_meta);
+
+    // 2. Tiled narrow: st_in/bt_in require 16 B (`uint4*`), y_out requires 8 B (`vec<bfloat,4>`).
+    const tiled_narrow_meta: TiledMeta = .{ .bits = 4, .n_tot = 64, .r0 = 0, .nt = 32, .allow_prefill = false };
+    _ = try op_contract.validate(&TILED_CONTRACT, .metal, &.init(.{ .x_in = x_bf16, .w_q = w_u32, .st_in = st_bf16, .bt_in = bt_bf16, .y_out = y_bf16 }), tiled_narrow_meta);
+    var st_bad = st_bf16;
+    st_bad.byte_offset = 8;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&TILED_CONTRACT, .metal, &.init(.{ .x_in = x_bf16, .w_q = w_u32, .st_in = st_bad, .bt_in = bt_bf16, .y_out = y_bf16 }), tiled_narrow_meta));
+    var bt_bad = bt_bf16;
+    bt_bad.byte_offset = 4;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&TILED_CONTRACT, .metal, &.init(.{ .x_in = x_bf16, .w_q = w_u32, .st_in = st_bf16, .bt_in = bt_bad, .y_out = y_bf16 }), tiled_narrow_meta));
+    var yt_bad = y_bf16;
+    yt_bad.byte_offset = 2;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&TILED_CONTRACT, .metal, &.init(.{ .x_in = x_bf16, .w_q = w_u32, .st_in = st_bf16, .bt_in = bt_bf16, .y_out = yt_bad }), tiled_narrow_meta));
+
+    // 3. Int8Quant: x_in requires 16 B (`vec<bfloat,8>`), xq_out requires 8 B (`uint2*`), xs_out requires 4 B.
+    const xq_i8 = op_contract.ArgFacts{ .buffer_id = 6, .byte_offset = 0, .dtype = .int8, .ndim = 2, .shape = .{ 64, 128, 0, 0, 0, 0, 0, 0 }, .strides = .{ 128, 1, 0, 0, 0, 0, 0, 0 } };
+    const xs_f32 = op_contract.ArgFacts{ .buffer_id = 7, .byte_offset = 0, .dtype = .float32, .ndim = 2, .shape = .{ 64, 4, 0, 0, 0, 0, 0, 0 }, .strides = .{ 4, 1, 0, 0, 0, 0, 0, 0 } };
+    _ = try op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &.init(.{ .x_in = x_bf16, .xq_out = xq_i8, .xs_out = xs_f32 }), .{ .bits = 4 });
+    var xq_in_bad = x_bf16;
+    xq_in_bad.byte_offset = 8;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &.init(.{ .x_in = xq_in_bad, .xq_out = xq_i8, .xs_out = xs_f32 }), .{ .bits = 4 }));
+    var xq_out_bad = xq_i8;
+    xq_out_bad.byte_offset = 4;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &.init(.{ .x_in = x_bf16, .xq_out = xq_out_bad, .xs_out = xs_f32 }), .{ .bits = 4 }));
+    xq_in_bad.byte_offset = 16;
+    xq_out_bad.byte_offset = 8;
+    _ = try op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &.init(.{ .x_in = xq_in_bad, .xq_out = xq_out_bad, .xs_out = xs_f32 }), .{ .bits = 4 });
+
+    // 4. Int8Prefill: xq_in requires 8 B (`uint2*`), y_out requires 8 B (`vec<bfloat,4>`).
+    const i8p_meta: Int8PrefillMeta = .{ .bits = 4, .n_tot = 64, .r0 = 0, .nt = 64 };
+    _ = try op_contract.validate(&INT8_PREFILL_CONTRACT, .metal, &.init(.{ .xq_in = xq_i8, .xs_in = xs_f32, .w_q = w_u32, .st_in = st_bf16, .bt_in = bt_bf16, .y_out = y_bf16 }), i8p_meta);
+    var i8p_xq_bad = xq_i8;
+    i8p_xq_bad.byte_offset = 4;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&INT8_PREFILL_CONTRACT, .metal, &.init(.{ .xq_in = i8p_xq_bad, .xs_in = xs_f32, .w_q = w_u32, .st_in = st_bf16, .bt_in = bt_bf16, .y_out = y_bf16 }), i8p_meta));
+    var i8p_y_bad = y_bf16;
+    i8p_y_bad.byte_offset = 4;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&INT8_PREFILL_CONTRACT, .metal, &.init(.{ .xq_in = xq_i8, .xs_in = xs_f32, .w_q = w_u32, .st_in = st_bf16, .bt_in = bt_bf16, .y_out = i8p_y_bad }), i8p_meta));
+    i8p_xq_bad.byte_offset = 8;
+    i8p_y_bad.byte_offset = 8;
+    _ = try op_contract.validate(&INT8_PREFILL_CONTRACT, .metal, &.init(.{ .xq_in = i8p_xq_bad, .xs_in = xs_f32, .w_q = w_u32, .st_in = st_bf16, .bt_in = bt_bf16, .y_out = i8p_y_bad }), i8p_meta);
 }

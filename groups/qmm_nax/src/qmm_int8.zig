@@ -99,6 +99,13 @@ fn validateQuant(facts: *const op_contract.Facts(QuantArg), _: void) op_contract
     const af = facts.get(.ascale_out) orelse return error.InvalidShape;
     const rf = facts.get(.rsum_out) orelse return error.InvalidShape;
 
+    if (!op_contract.isByteOffsetAligned(xf, 2) or
+        !op_contract.isByteOffsetAligned(af, 4) or
+        !op_contract.isByteOffsetAligned(rf, 4))
+    {
+        return error.InvalidShape;
+    }
+
     const m_live = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const m_pad = try op_contract.checkedPosDimU32(xqf.shape[0]);
@@ -183,6 +190,14 @@ fn validateRotq(facts: *const op_contract.Facts(RotqArg), _: void) op_contract.E
     const xqf = facts.get(.xq_out) orelse return error.InvalidShape;
     const af = facts.get(.ascale_out) orelse return error.InvalidShape;
     const rf = facts.get(.rsum_out) orelse return error.InvalidShape;
+
+    if (!op_contract.isByteOffsetAligned(xf, 2) or
+        !op_contract.isByteOffsetAligned(sgf, 4) or
+        !op_contract.isByteOffsetAligned(af, 4) or
+        !op_contract.isByteOffsetAligned(rf, 4))
+    {
+        return error.InvalidShape;
+    }
 
     const m_live = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
@@ -284,6 +299,19 @@ fn validateGemm(facts: *const op_contract.Facts(GemmArg), _: void) op_contract.E
     const k = try op_contract.checkedPosDimU32(xqf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wf.shape[0]);
     if ((m_pad % 32) != 0 or (k % GS) != 0) return error.InvalidShape;
+    const full_n = (n % 128) == 0;
+    // `w_q` uses `device uint4*` (16 B); `scales_t`/`biases_t`/`y_out` use `vec<T,4>` (8 B) on `full_n` else `device T*` (2 B).
+    const st_align: usize = if (full_n) 8 else 2;
+    const y_align: usize = if (full_n) 8 else 2;
+    if (!op_contract.isByteOffsetAligned(wf, 16) or
+        !op_contract.isByteOffsetAligned(sf, st_align) or
+        !op_contract.isByteOffsetAligned(bf, st_align) or
+        !op_contract.isByteOffsetAligned(af, 4) or
+        !op_contract.isByteOffsetAligned(rf, 4) or
+        !op_contract.isByteOffsetAligned(yf, y_align))
+    {
+        return error.InvalidShape;
+    }
     const kw = k / 16;
     const kg = k / GS;
     if (wf.shape[1] != kw) return error.InvalidShape;
@@ -300,7 +328,7 @@ fn validateGemm(facts: *const op_contract.Facts(GemmArg), _: void) op_contract.E
             .k = k,
             .st_f16 = sf.dtype == .float16,
             .out_f16 = yf.dtype == .float16,
-            .full_n = (n % 128) == 0,
+            .full_n = full_n,
         },
         .elems = .init(.{
             .xq_in = try op_contract.checkedMulU64(m_pad, k),
@@ -389,4 +417,35 @@ test "host: qmm_2b_int8 contract validation and transposeScalesHost" {
     var dst: [6]u16 = undefined;
     transposeScalesHost(&src, &dst, 3, 2);
     try std.testing.expectEqualSlices(u16, &.{ 1, 3, 5, 2, 4, 6 }, &dst);
+
+    // Alignment refusals for Qmm2bInt8Gemm (`w_q`: 16 B, `scales_t`/`biases_t`/`y_out`: 8 B on full_n).
+    const xq = op_contract.ArgFacts{ .buffer_id = 1, .byte_offset = 0, .dtype = .int8, .ndim = 2, .shape = .{ 32, 128, 0, 0, 0, 0, 0, 0 }, .strides = .{ 128, 1, 0, 0, 0, 0, 0, 0 } };
+    const wq = op_contract.ArgFacts{ .buffer_id = 2, .byte_offset = 0, .dtype = .uint32, .ndim = 2, .shape = .{ 128, 8, 0, 0, 0, 0, 0, 0 }, .strides = .{ 8, 1, 0, 0, 0, 0, 0, 0 } };
+    const sc = op_contract.ArgFacts{ .buffer_id = 3, .byte_offset = 0, .dtype = .float16, .ndim = 2, .shape = .{ 1, 128, 0, 0, 0, 0, 0, 0 }, .strides = .{ 128, 1, 0, 0, 0, 0, 0, 0 } };
+    const bi = op_contract.ArgFacts{ .buffer_id = 4, .byte_offset = 0, .dtype = .float16, .ndim = 2, .shape = .{ 1, 128, 0, 0, 0, 0, 0, 0 }, .strides = .{ 128, 1, 0, 0, 0, 0, 0, 0 } };
+    const as = op_contract.ArgFacts{ .buffer_id = 5, .byte_offset = 0, .dtype = .float32, .ndim = 2, .shape = .{ 32, 1, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 1, 0, 0, 0, 0, 0, 0 } };
+    const rs = op_contract.ArgFacts{ .buffer_id = 6, .byte_offset = 0, .dtype = .float32, .ndim = 2, .shape = .{ 32, 1, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 1, 0, 0, 0, 0, 0, 0 } };
+    const yo = op_contract.ArgFacts{ .buffer_id = 7, .byte_offset = 0, .dtype = .float16, .ndim = 2, .shape = .{ 32, 128, 0, 0, 0, 0, 0, 0 }, .strides = .{ 128, 1, 0, 0, 0, 0, 0, 0 } };
+    _ = try op_contract.validate(&GEMM_CONTRACT, .metal, &.init(.{ .xq_in = xq, .w_q = wq, .scales_t = sc, .biases_t = bi, .ascale_in = as, .rsum_in = rs, .y_out = yo }), {});
+    var wq_bad = wq;
+    wq_bad.byte_offset = 4;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMM_CONTRACT, .metal, &.init(.{ .xq_in = xq, .w_q = wq_bad, .scales_t = sc, .biases_t = bi, .ascale_in = as, .rsum_in = rs, .y_out = yo }), {}));
+    var sc_bad = sc;
+    sc_bad.byte_offset = 2;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMM_CONTRACT, .metal, &.init(.{ .xq_in = xq, .w_q = wq, .scales_t = sc_bad, .biases_t = bi, .ascale_in = as, .rsum_in = rs, .y_out = yo }), {}));
+    var bi_bad = bi;
+    bi_bad.byte_offset = 4;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMM_CONTRACT, .metal, &.init(.{ .xq_in = xq, .w_q = wq, .scales_t = sc, .biases_t = bi_bad, .ascale_in = as, .rsum_in = rs, .y_out = yo }), {}));
+    var yo_bad = yo;
+    yo_bad.byte_offset = 2;
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMM_CONTRACT, .metal, &.init(.{ .xq_in = xq, .w_q = wq, .scales_t = sc, .biases_t = bi, .ascale_in = as, .rsum_in = rs, .y_out = yo_bad }), {}));
+    var wq_ok = wq;
+    wq_ok.byte_offset = 16;
+    var sc_ok = sc;
+    sc_ok.byte_offset = 8;
+    var bi_ok = bi;
+    bi_ok.byte_offset = 8;
+    var yo_ok = yo;
+    yo_ok.byte_offset = 8;
+    _ = try op_contract.validate(&GEMM_CONTRACT, .metal, &.init(.{ .xq_in = xq, .w_q = wq_ok, .scales_t = sc_ok, .biases_t = bi_ok, .ascale_in = as, .rsum_in = rs, .y_out = yo_ok }), {});
 }
