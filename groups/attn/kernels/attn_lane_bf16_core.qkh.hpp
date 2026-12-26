@@ -2,7 +2,7 @@
 // Composable Apple Metal 4.0 NAX BF16 Split-KV Lane Attention KGDAG cores (`D=256`, `CK=512`, `TK=64`).
 // Adapted from TensorFold (https://github.com/ashhart/TensorFold, Copyright (c) 2026 TensorFold contributors, MIT)
 // via `src/attention/lane_attn_{partial,tail,merge}.metal`. See NOTICE.
-// Static threadgroup SRAM: PARTIAL = 0 B; TAIL = myP[16*64] (2 KiB) + KV[16*256] (8 KiB) = 10 KiB; MERGE = 0 B.
+// Static threadgroup SRAM: PARTIAL = 0 B; TAIL = myP[16*64] (2 KiB) + KV[32*256] (16 KiB) = 18 KiB; MERGE = 0 B.
 // Hoists `qT` and `S`/`Pc` cooperative tensors outside the key loop: zero mixed device/threadgroup `matmul2d`
 // operands and zero loop-local scratch cooperative tensors.
 // Assembled after `qs_kernel.h`, `attn_tiles.qkh.hpp`, and `attn_score_hooks.qkh.hpp` by `turbonax-fusion-gen`.
@@ -15,6 +15,10 @@
 #include <metal_simdgroup>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+constant int tnx_fc_lane_gqa  [[function_constant(0)]];
+constant int tnx_fc_lane_maxd [[function_constant(1)]];
+constant int tnx_fc_lane_tsg  [[function_constant(2)]];
 #endif
 
 namespace qs_hooks {
@@ -50,8 +54,8 @@ struct AttnLaneTailLoaderD256 {
     QS_STATIC_CONSTEXPR int kD = 256;
     QS_STATIC_CONSTEXPR int kCK = 512;
     QS_STATIC_CONSTEXPR int kTK = 64;
-    QS_STATIC_CONSTEXPR int kKStageRows = 16;
-    QS_STATIC_CONSTEXPR int kVStageRows = 32;
+    QS_STATIC_CONSTEXPR int kKStageRows = 32;
+    QS_STATIC_CONSTEXPR int kVStageRows = 64;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 x, QS_CONST_REF(CtxT) ctx) {
@@ -120,6 +124,7 @@ struct AttnLanePartialStore {
 
 struct AttnLaneMergeD256Loader {
     QS_STATIC_CONSTEXPR int kD = 256;
+    QS_STATIC_CONSTEXPR int kCK = 512;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -387,9 +392,13 @@ struct AttnLaneTailBf16Core {
         const uint cb = tgid.y;
         const uint node = tgid.z;
 
+        const int gqa_val = is_function_constant_defined(tnx_fc_lane_gqa) ? tnx_fc_lane_gqa : p.qs__op_gqa;
+        const int maxd_val = is_function_constant_defined(tnx_fc_lane_maxd) ? tnx_fc_lane_maxd : p.qs__op_maxd;
+        const int tsg_val = is_function_constant_defined(tnx_fc_lane_tsg) ? tnx_fc_lane_tsg : p.qs__op_tsg;
+
         const device int* paths = Loader::paths_ptr(b);
         const device int* depths = Loader::depths_ptr(b);
-        const int depth = clamp(depths[node], 0, p.qs__op_maxd - 1);
+        const int depth = clamp(depths[node], 0, maxd_val - 1);
         const int nmax = p.qs__op_P + depth + 1;
 
         const short qid = short(lane >> 2);
@@ -397,8 +406,8 @@ struct AttnLaneTailBf16Core {
         const short fn = ((qid & 2) | short(lane & 1)) * 4;
         const int r0 = fm;
         const int r1 = fm + 8;
-        const int n0 = (r0 < p.qs__op_gqa) ? nmax : 0;
-        const int n1 = (r1 < p.qs__op_gqa) ? nmax : 0;
+        const int n0 = (r0 < gqa_val) ? nmax : 0;
+        const int n1 = (r1 < gqa_val) ? nmax : 0;
 
         threadgroup half* myP = reinterpret_cast<threadgroup half*>(smem_raw);
         threadgroup bfloat* KV = reinterpret_cast<threadgroup bfloat*>(smem_raw + 2048u);
@@ -412,12 +421,12 @@ struct AttnLaneTailBf16Core {
         const device bfloat* vbase = Loader::v_ptr(b) + int64_t(hk) * v_sh;
 
         tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ(
-            const_cast<device bfloat*>(Loader::q_ptr(b)) + (int64_t(hk) * p.qs__op_gqa * p.qs__op_W + int64_t(node)) * D,
-            dextents<int32_t, 2>(D, p.qs__op_gqa),
+            const_cast<device bfloat*>(Loader::q_ptr(b)) + (int64_t(hk) * gqa_val * p.qs__op_W + int64_t(node)) * D,
+            dextents<int32_t, 2>(D, gqa_val),
             array<int32_t, 2>({1, int32_t(p.qs__op_W * D)}));
-        tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tK16(
+        tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tK32(
             KV, dextents<int32_t, 2>(D, K_STAGE_ROWS));
-        tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tV32(
+        tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tVh(
             KV, dextents<int32_t, 2>(128, V_STAGE_ROWS));
         tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(
             myP, dextents<int32_t, 2>(TK, 16));
@@ -427,10 +436,8 @@ struct AttnLaneTailBf16Core {
         matmul2d<dS, execution_simdgroup> opS;
         matmul2d<dO, execution_simdgroup> opO;
 
-        auto tP0 = tP.slice(0, 0);
-        auto Olo = opO.template get_destination_cooperative_tensor<decltype(tP0), decltype(tV32), float>();
-        auto Ohi = opO.template get_destination_cooperative_tensor<decltype(tP0), decltype(tV32), float>();
-        #pragma clang loop unroll(full)
+        auto Olo = opO.template get_destination_cooperative_tensor<decltype(tP), decltype(tVh), float>();
+        auto Ohi = opO.template get_destination_cooperative_tensor<decltype(tP), decltype(tVh), float>();
         for (int i = 0; i < 64; ++i) {
             Olo[i] = 0.0f;
             Ohi[i] = 0.0f;
@@ -447,53 +454,52 @@ struct AttnLaneTailBf16Core {
             const device float* PMA = Loader::pma_ptr(b);
             const device float* PLA = Loader::pla_ptr(b);
             const int64_t baseA = (int64_t(hk) * p.qs__op_ca + c0) * p.qs__op_rpa + int64_t(node);
-            #pragma clang loop unroll(full)
             for (int q = 0; q < 16; ++q) {
                 const int row = fm + (q & 1) * 8;
-                if (row >= p.qs__op_gqa) continue;
+                if (row >= gqa_val) continue;
                 const device float* src = POA + (baseA + int64_t(row) * p.qs__op_W) * D + (q >> 1) * 16 + fn;
-                #pragma clang loop unroll(full)
                 for (int j = 0; j < 4; ++j) {
                     Olo[4 * q + j] = src[j];
                     Ohi[4 * q + j] = src[128 + j];
                 }
             }
-            if (r0 < p.qs__op_gqa) { m0 = PMA[baseA + int64_t(r0) * p.qs__op_W]; l0 = PLA[baseA + int64_t(r0) * p.qs__op_W]; }
-            if (r1 < p.qs__op_gqa) { m1 = PMA[baseA + int64_t(r1) * p.qs__op_W]; l1 = PLA[baseA + int64_t(r1) * p.qs__op_W]; }
+            if (r0 < gqa_val) { m0 = PMA[baseA + int64_t(r0) * p.qs__op_W]; l0 = PLA[baseA + int64_t(r0) * p.qs__op_W]; }
+            if (r1 < gqa_val) { m1 = PMA[baseA + int64_t(r1) * p.qs__op_W]; l1 = PLA[baseA + int64_t(r1) * p.qs__op_W]; }
         }
 
-        const uint stride_threads = uint(32 * p.qs__op_tsg);
+        const uint stride_threads = uint(32 * tsg_val);
         auto qT = opS.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-        auto S = opS.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(qT)>, decltype(tK16), float>();
+        auto S = opS.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(qT)>, decltype(tK32), float>();
         if (tsg == 0) {
             qT.load(tQ);
         }
         for (int kt = kbeg; kt < kend; kt += TK) {
-            static_assert(TK / K_STAGE_ROWS == 4, "AttnLaneTailBf16Core assumes TK=64, K_STAGE_ROWS=16");
+            static_assert(TK / K_STAGE_ROWS == 2, "AttnLaneTailBf16Core assumes TK=64, K_STAGE_ROWS=32");
+            static_assert(V_STAGE_ROWS == TK, "AttnLaneTailBf16Core assumes V_STAGE_ROWS=TK=64");
             float4 sr0a = float4(0.0f), sr0b = float4(0.0f);
             float4 sr1a = float4(0.0f), sr1b = float4(0.0f);
             float4 sr2a = float4(0.0f), sr2b = float4(0.0f);
             float4 sr3a = float4(0.0f), sr3b = float4(0.0f);
-            #pragma clang loop unroll(full)
-            for (int h = 0; h < 4; ++h) {
+            #pragma clang loop unroll(disable)
+            for (int h = 0; h < 2; ++h) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint e = tid; e < uint(K_STAGE_ROWS * (D / 8)); e += stride_threads) {
                     const int row = int(e) / (D / 8);
                     const int col = (int(e) % (D / 8)) * 8;
                     const int logical_k = kt + h * K_STAGE_ROWS + row;
-                    const int phys = PathResolver::resolve(logical_k, p.qs__op_P, nmax, node, p.qs__op_maxd, paths);
+                    const int phys = PathResolver::resolve(logical_k, p.qs__op_P, nmax, node, maxd_val, paths);
                     ((threadgroup vec<bfloat, 8>*)KV)[e] =
                         (phys >= 0) ? *(const device vec<bfloat, 8>*)(kbase + int64_t(phys) * k_ss + col) : vec<bfloat, 8>(0);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (tsg == 0) {
-                    opS.run(qT, tK16, S);
-                    const float4 va = float4(S[0], S[1], S[2], S[3]);
-                    const float4 vb = float4(S[4], S[5], S[6], S[7]);
-                    if (h == 0) { sr0a = va; sr0b = vb; }
-                    else if (h == 1) { sr1a = va; sr1b = vb; }
-                    else if (h == 2) { sr2a = va; sr2b = vb; }
-                    else { sr3a = va; sr3b = vb; }
+                    opS.run(qT, tK32, S);
+                    const float4 va0 = float4(S[0], S[1], S[2], S[3]);
+                    const float4 vb0 = float4(S[4], S[5], S[6], S[7]);
+                    const float4 va1 = float4(S[8], S[9], S[10], S[11]);
+                    const float4 vb1 = float4(S[12], S[13], S[14], S[15]);
+                    if (h == 0) { sr0a = va0; sr0b = vb0; sr1a = va1; sr1b = vb1; }
+                    else { sr2a = va0; sr2b = vb0; sr3a = va1; sr3b = vb1; }
                 }
             }
 
@@ -535,20 +541,19 @@ struct AttnLaneTailBf16Core {
                         (sv.z == -INFINITY) ? 0.0f : fast::exp(sv.z - nm),
                         (sv.w == -INFINITY) ? 0.0f : fast::exp(sv.w - nm));
                 };
-                const float4 p0a = exp4(s0a, nm0), p0b = exp4(s0b, nm1);
-                const float4 p1a = exp4(s1a, nm0), p1b = exp4(s1b, nm1);
-                const float4 p2a = exp4(s2a, nm0), p2b = exp4(s2b, nm1);
-                const float4 p3a = exp4(s3a, nm0), p3b = exp4(s3b, nm1);
 
                 float y0 = 0.0f, y1 = 0.0f;
-                y0 += (p0a.x + p0a.y) + (p0a.z + p0a.w);
-                y0 += (p1a.x + p1a.y) + (p1a.z + p1a.w);
-                y0 += (p2a.x + p2a.y) + (p2a.z + p2a.w);
-                y0 += (p3a.x + p3a.y) + (p3a.z + p3a.w);
-                y1 += (p0b.x + p0b.y) + (p0b.z + p0b.w);
-                y1 += (p1b.x + p1b.y) + (p1b.z + p1b.w);
-                y1 += (p2b.x + p2b.y) + (p2b.z + p2b.w);
-                y1 += (p3b.x + p3b.y) + (p3b.z + p3b.w);
+                #pragma clang loop unroll(disable)
+                for (int f = 0; f < 4; ++f) {
+                    const float4 sa = (f == 0) ? s0a : ((f == 1) ? s1a : ((f == 2) ? s2a : s3a));
+                    const float4 sb = (f == 0) ? s0b : ((f == 1) ? s1b : ((f == 2) ? s2b : s3b));
+                    const float4 pa = exp4(sa, nm0);
+                    const float4 pb = exp4(sb, nm1);
+                    y0 += (pa.x + pa.y) + (pa.z + pa.w);
+                    y1 += (pb.x + pb.y) + (pb.z + pb.w);
+                    *(threadgroup vec<half, 4>*)(myP + fm * TK + f * 16 + fn) = vec<half, 4>(half(pa.x), half(pa.y), half(pa.z), half(pa.w));
+                    *(threadgroup vec<half, 4>*)(myP + (fm + 8) * TK + f * 16 + fn) = vec<half, 4>(half(pb.x), half(pb.y), half(pb.z), half(pb.w));
+                }
                 y0 += simd_shuffle_xor(y0, ushort(1));
                 y0 += simd_shuffle_xor(y0, ushort(8));
                 y1 += simd_shuffle_xor(y1, ushort(1));
@@ -557,21 +562,6 @@ struct AttnLaneTailBf16Core {
                 if (x0 != -INFINITY) { l0 = l0 * f0 + y0; m0 = nm0; }
                 if (x1 != -INFINITY) { l1 = l1 * f1 + y1; m1 = nm1; }
 
-                auto storeP4 = [&](int f, float4 pa, float4 pb) __attribute__((always_inline)) {
-                    myP[fm * TK + f * 16 + fn + 0] = half(pa.x);
-                    myP[fm * TK + f * 16 + fn + 1] = half(pa.y);
-                    myP[fm * TK + f * 16 + fn + 2] = half(pa.z);
-                    myP[fm * TK + f * 16 + fn + 3] = half(pa.w);
-                    myP[(fm + 8) * TK + f * 16 + fn + 0] = half(pb.x);
-                    myP[(fm + 8) * TK + f * 16 + fn + 1] = half(pb.y);
-                    myP[(fm + 8) * TK + f * 16 + fn + 2] = half(pb.z);
-                    myP[(fm + 8) * TK + f * 16 + fn + 3] = half(pb.w);
-                };
-                storeP4(0, p0a, p0b);
-                storeP4(1, p1a, p1b);
-                storeP4(2, p2a, p2b);
-                storeP4(3, p3a, p3b);
-                #pragma clang loop unroll(full)
                 for (int i = 0; i < 64; ++i) {
                     const float f = (i & 4) ? f1 : f0;
                     Olo[i] *= f;
@@ -579,25 +569,21 @@ struct AttnLaneTailBf16Core {
                 }
             }
 
-            #pragma clang loop unroll(full)
-            for (int kv_half = 0; kv_half < TK / V_STAGE_ROWS; ++kv_half) {
-                auto tPh = tP.slice(kv_half * V_STAGE_ROWS, 0);
-                #pragma clang loop unroll(full)
-                for (int hv = 0; hv < 2; ++hv) {
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    for (uint e = tid; e < uint(V_STAGE_ROWS * 16); e += stride_threads) {
-                        const int row = int(e) / 16;
-                        const int col = hv * 128 + (int(e) % 16) * 8;
-                        const int logical_k = kt + kv_half * V_STAGE_ROWS + row;
-                        const int phys = PathResolver::resolve(logical_k, p.qs__op_P, nmax, node, p.qs__op_maxd, paths);
-                        ((threadgroup vec<bfloat, 8>*)KV)[e] =
-                            (phys >= 0) ? *(const device vec<bfloat, 8>*)(vbase + int64_t(phys) * v_ss + col) : vec<bfloat, 8>(0);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (tsg == 0) {
-                        if (hv == 0) opO.run(tPh, tV32, Olo);
-                        else opO.run(tPh, tV32, Ohi);
-                    }
+            #pragma clang loop unroll(disable)
+            for (int hv = 0; hv < 2; ++hv) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint e = tid; e < uint(V_STAGE_ROWS * 16); e += stride_threads) {
+                    const int row = int(e) / 16;
+                    const int col = hv * 128 + (int(e) % 16) * 8;
+                    const int logical_k = kt + row;
+                    const int phys = PathResolver::resolve(logical_k, p.qs__op_P, nmax, node, maxd_val, paths);
+                    ((threadgroup vec<bfloat, 8>*)KV)[e] =
+                        (phys >= 0) ? *(const device vec<bfloat, 8>*)(vbase + int64_t(phys) * v_ss + col) : vec<bfloat, 8>(0);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tsg == 0) {
+                    if (hv == 0) opO.run(tP, tVh, Olo);
+                    else opO.run(tP, tVh, Ohi);
                 }
             }
         }
@@ -608,7 +594,6 @@ struct AttnLaneTailBf16Core {
         device float* PL = Store::pl_ptr(b);
 
         const int64_t base = ((int64_t(hk) * p.qs__op_ncb + int64_t(cb)) * p.qs__op_W + int64_t(node)) * 16;
-        #pragma clang loop unroll(full)
         for (int q = 0; q < 16; ++q) {
             device float* dst = PO + (base + fm + (q & 1) * 8) * D + (q >> 1) * 16 + fn;
             *(device float4*)dst = float4(Olo[4 * q], Olo[4 * q + 1], Olo[4 * q + 2], Olo[4 * q + 3]);
@@ -647,11 +632,12 @@ struct AttnLaneMergeBf16Core {
         const uint lane = QS_HW_LANE_ID();
         const uint hk = QS_BLOCK_IDX_X();
         const uint r = QS_BLOCK_IDX_Y();
-        if (int(hk) >= p.qs__op_hkv || int(r) >= p.qs__op_gqa * p.qs__op_w) return;
+        const int gqa_val = is_function_constant_defined(tnx_fc_lane_gqa) ? tnx_fc_lane_gqa : p.qs__op_gqa;
+        if (int(hk) >= p.qs__op_hkv || int(r) >= gqa_val * p.qs__op_w) return;
 
-        const int ct = p.qs__op_pt / p.qs__op_ck;
-        const int node = int(r) / p.qs__op_gqa;
-        const int g = int(r) % p.qs__op_gqa;
+        const int ct = p.qs__op_pt / Loader::kCK;
+        const int node = int(r) / gqa_val;
+        const int g = int(r) % gqa_val;
 
         const device float* poa = Loader::poa_ptr(b);
         const device float* pma = Loader::pma_ptr(b);
@@ -677,8 +663,8 @@ struct AttnLaneMergeBf16Core {
             const float e2 = metal::fast::exp(mc - nm);
             l = l * e1 + lc * e2;
             const device float* src = poa + row * D + int(lane) * DP;
-            o0 = o0 * e1 + float4(src[0], src[1], src[2], src[3]) * e2;
-            o1 = o1 * e1 + float4(src[4], src[5], src[6], src[7]) * e2;
+            o0 = o0 * e1 + *(const device float4*)(src + 0) * e2;
+            o1 = o1 * e1 + *(const device float4*)(src + 4) * e2;
             m = nm;
         }
 
@@ -692,21 +678,19 @@ struct AttnLaneMergeBf16Core {
             const float e2 = metal::fast::exp(mc - nm);
             l = l * e1 + lc * e2;
             const device float* src = pob + row * D + int(lane) * DP;
-            o0 = o0 * e1 + float4(src[0], src[1], src[2], src[3]) * e2;
-            o1 = o1 * e1 + float4(src[4], src[5], src[6], src[7]) * e2;
+            o0 = o0 * e1 + *(const device float4*)(src + 0) * e2;
+            o1 = o1 * e1 + *(const device float4*)(src + 4) * e2;
             m = nm;
         }
 
-        const int h = int(hk) * p.qs__op_gqa + g;
+        const int h = int(hk) * gqa_val + g;
         device bfloat* dst = out + (int64_t(h) * p.qs__op_w + node) * D + int(lane) * DP;
-        dst[0] = static_cast<bfloat>(o0.x / l);
-        dst[1] = static_cast<bfloat>(o0.y / l);
-        dst[2] = static_cast<bfloat>(o0.z / l);
-        dst[3] = static_cast<bfloat>(o0.w / l);
-        dst[4] = static_cast<bfloat>(o1.x / l);
-        dst[5] = static_cast<bfloat>(o1.y / l);
-        dst[6] = static_cast<bfloat>(o1.z / l);
-        dst[7] = static_cast<bfloat>(o1.w / l);
+        *(device vec<bfloat, 4>*)(dst + 0) = vec<bfloat, 4>(
+            static_cast<bfloat>(o0.x / l), static_cast<bfloat>(o0.y / l),
+            static_cast<bfloat>(o0.z / l), static_cast<bfloat>(o0.w / l));
+        *(device vec<bfloat, 4>*)(dst + 4) = vec<bfloat, 4>(
+            static_cast<bfloat>(o1.x / l), static_cast<bfloat>(o1.y / l),
+            static_cast<bfloat>(o1.z / l), static_cast<bfloat>(o1.w / l));
 #else
         (void)b;
         (void)p;

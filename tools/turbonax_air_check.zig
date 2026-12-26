@@ -2484,9 +2484,15 @@ fn extractDefinedSymbol(define_line: []const u8) ?[]const u8 {
     return after_at[0..paren];
 }
 
-/// Allow only Apple Metal / MPP stdlib stub defines besides the kernel entry function.
-fn isAllowedStdlibDefine(sym: []const u8) bool {
+/// Allow only Apple Metal / MPP stdlib stub defines (plus Metal's `air.static_init`
+/// function-constant initializer stub) besides the kernel entry function.
+fn isAllowedStdlibDefine(sym: []const u8, def_line: []const u8) bool {
     if (std.mem.indexOf(u8, sym, ".MTL_SIZEAS") != null) return true;
+    if (std.mem.startsWith(u8, sym, "_GLOBAL__sub_I_") and
+        std.mem.indexOf(u8, def_line, "section \"air.static_init\"") != null)
+    {
+        return true;
+    }
     const prefixes = [_][]const u8{
         "_ZN3mpp",
         "_ZNK3mpp",
@@ -2834,7 +2840,7 @@ fn lintShaderAir(
                 entry_end = ir_text.len;
             } else {
                 in_entry = false;
-                if (!isAllowedStdlibDefine(sym)) {
+                if (!isAllowedStdlibDefine(sym, line)) {
                     if (diag_out) |d| {
                         d.metrics = metrics;
                         d.setDetail(sym);

@@ -166,12 +166,17 @@ pub fn encodeInt8Quant(
     });
     const v = try op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &facts, meta);
     const bidx = @as(usize, @intFromBool(v.dims.dtype == .float16)) * 6 + @intFromEnum(meta.kind);
-    const compiled = try common.compileAndValidatePipeline(
+    var fc: qs.FnConstants = .{};
+    try fc.putBool(0, meta.contig);
+    try fc.putUint32(1, v.dims.sg_per_tg);
+    try fc.putBool(2, meta.strides[3] == 1);
+    const compiled = try common.compileAndValidatePipelineFc(
         dev,
         cache,
         QUANT_BUNDLES[bidx],
         false,
         .{ .required_tg_threads = v.dims.sg_per_tg * 32, .required_simdgroups = v.dims.sg_per_tg },
+        &fc,
     );
     const p: graphs.AttnInt8QuantParams = .{
         .B = meta.B,

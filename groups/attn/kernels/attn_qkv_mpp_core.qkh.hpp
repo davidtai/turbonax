@@ -18,6 +18,10 @@
 #include <metal_simdgroup>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+constant int tnx_fc_qkv_gs  [[function_constant(0)]];
+constant int tnx_fc_qkv_gqa [[function_constant(1)]];
+constant int tnx_fc_qkv_tq  [[function_constant(2)]];
 #endif
 
 namespace qs_hooks {
@@ -280,9 +284,10 @@ struct AttnQkvMppCore {
         const uint split = qs_tgid3.z;
         const uint nsplit = p.qs__op_nsplit;
         const int Tk = p.qs__op_tk;
-        const int mr = p.qs__op_gqa * p.qs__op_tq;
-        const int tq = p.qs__op_tq;
-        const int gs = p.qs__op_gs;
+        const int gqa_val = is_function_constant_defined(tnx_fc_qkv_gqa) ? tnx_fc_qkv_gqa : p.qs__op_gqa;
+        const int tq = is_function_constant_defined(tnx_fc_qkv_tq) ? tnx_fc_qkv_tq : p.qs__op_tq;
+        const int gs = is_function_constant_defined(tnx_fc_qkv_gs) ? tnx_fc_qkv_gs : p.qs__op_gs;
+        const int mr = gqa_val * tq;
         const float scale = p.qs__op_scale;
 
         const int pages = (Tk + N - 1) / N;

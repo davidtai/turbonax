@@ -15,6 +15,14 @@
 #include <metal_simdgroup_matrix>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+constant bool tnx_fc_256q8_do_causal  [[function_constant(0)]];
+constant bool tnx_fc_256q8_has_sinks  [[function_constant(1)]];
+constant bool tnx_fc_256q8_first_pass [[function_constant(2)]];
+constant bool tnx_fc_256q8_last_pass  [[function_constant(3)]];
+constant bool tnx_fc_256q8_align_q    [[function_constant(4)]];
+constant bool tnx_fc_256q8_align_k    [[function_constant(5)]];
+constant bool tnx_fc_256q8_has_window [[function_constant(6)]];
 #endif
 
 namespace qs_hooks {
@@ -207,12 +215,14 @@ struct AttnDenseNax256Q8Core {
         const uint simd_lane_id = QS_HW_LANE_ID();
         const uint3 tid = qs_tgid3;
 
-        const bool do_causal = (p.qs__op_flags & 1u) != 0u;
-        const bool has_sinks = (p.qs__op_flags & 2u) != 0u;
-        const bool first_pass = (p.qs__op_flags & 4u) != 0u;
-        const bool last_pass = (p.qs__op_flags & 8u) != 0u;
-        const bool align_Q = (p.qs__op_flags & 16u) != 0u;
-        const bool align_K = (p.qs__op_flags & 32u) != 0u;
+        const bool do_causal  = is_function_constant_defined(tnx_fc_256q8_do_causal)  ? tnx_fc_256q8_do_causal  : ((p.qs__op_flags & 1u) != 0u);
+        const bool has_sinks  = is_function_constant_defined(tnx_fc_256q8_has_sinks)  ? tnx_fc_256q8_has_sinks  : ((p.qs__op_flags & 2u) != 0u);
+        const bool first_pass = is_function_constant_defined(tnx_fc_256q8_first_pass) ? tnx_fc_256q8_first_pass : ((p.qs__op_flags & 4u) != 0u);
+        const bool last_pass  = is_function_constant_defined(tnx_fc_256q8_last_pass)  ? tnx_fc_256q8_last_pass  : ((p.qs__op_flags & 8u) != 0u);
+        const bool align_Q    = is_function_constant_defined(tnx_fc_256q8_align_q)    ? tnx_fc_256q8_align_q    : ((p.qs__op_flags & 16u) != 0u);
+        const bool align_K    = is_function_constant_defined(tnx_fc_256q8_align_k)    ? tnx_fc_256q8_align_k    : ((p.qs__op_flags & 32u) != 0u);
+        const bool has_window = is_function_constant_defined(tnx_fc_256q8_has_window) ? tnx_fc_256q8_has_window : (p.qs__op_window > 0);
+        const int eff_window  = has_window ? p.qs__op_window : 0;
 
         const int64_t v_str0 = TileOps::unpack_i64(p.qs__op_v_str0_lo, p.qs__op_v_str0_hi);
         const int64_t v_str1 = TileOps::unpack_i64(p.qs__op_v_str1_lo, p.qs__op_v_str1_hi);
@@ -286,7 +296,7 @@ struct AttnDenseNax256Q8Core {
             kb_min_causal = q_min / BK;
         }
         const int kb_min_window =
-            (p.qs__op_window > 0) ? (max(0, int(tid.x) * BQ + p.qs__op_qL_off - p.qs__op_window + 1) / BK) : 0;
+            has_window ? (max(0, int(tid.x) * BQ + p.qs__op_qL_off - eff_window + 1) / BK) : 0;
 
         const bool is_last_q = int(tid.x) == p.qs__op_NQ_aligned;
         const short lim_rows_q = short(p.qs__op_qL_rem - tm);
@@ -403,7 +413,7 @@ struct AttnDenseNax256Q8Core {
                 }
             }
 
-            if ((do_causal && kb >= kb_min_causal) || p.qs__op_window > 0) {
+            if ((do_causal && kb >= kb_min_causal) || has_window) {
                 const int base_row = int(tid.x) * BQ + p.qs__op_qL_off + tm;
                 const int base_col = kb * BK;
                 _Pragma("clang loop unroll(full)")
@@ -419,8 +429,8 @@ struct AttnDenseNax256Q8Core {
                                 const int c = base_col + ik * kU + jj + sn;
                                 const short loc = ii * stile_t::kFragThrCols + jj;
                                 if (do_causal) {
-                                    fg[loc] = ScoreHook::mask_score(fg[loc], r, c, p.qs__op_window);
-                                } else if (p.qs__op_window > 0 && c <= r - p.qs__op_window) {
+                                    fg[loc] = ScoreHook::mask_score(fg[loc], r, c, eff_window);
+                                } else if (has_window && c <= r - eff_window) {
                                     fg[loc] = TileOps::neg_inf();
                                 }
                             }

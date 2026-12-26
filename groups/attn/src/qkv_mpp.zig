@@ -221,12 +221,17 @@ pub fn encodeQkvMpp(
         .m_out = bufs.m_out.facts(), .l_out = bufs.l_out.facts(), .o_out = bufs.o_out.facts(),
     });
     const v = try op_contract.validate(&QKV_MPP_CONTRACT, .metal, &facts, meta);
-    const compiled = try common.compileAndValidatePipeline(
+    var fc: qs.FnConstants = .{};
+    try fc.putInt32(0, @intCast(meta.gs));
+    try fc.putInt32(1, @intCast(meta.gqa));
+    try fc.putInt32(2, @intCast(meta.t_q));
+    const compiled = try common.compileAndValidatePipelineFc(
         dev,
         cache,
         qkvMppBundle(meta.bits, v.dims.mpad, v.dims.dtype),
         true,
         .{ .required_tg_threads = 256, .required_simdgroups = 8 },
+        &fc,
     );
 
     const p: graphs.AttnQkvMppParams = .{

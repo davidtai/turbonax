@@ -3,7 +3,7 @@
 Composable Apple Metal 4.0 NAX BF16 split-KV row-exact lane attention cores (`D = 256`, `CK = 512`, `TK = 64`), ported from `src/attention/lane_attn_{partial,tail,merge}.metal` (TensorFold MIT). Three cores form the pipeline:
 
 1. `AttnLanePartialBf16Core`: walks committed whole 64-key tiles `[0, PT)` across 512-key chunks (`0 B` SMEM, `QS_METAL_MIN_U16_ATTRS`).
-2. `AttnLaneTailBf16Core`: walks remaining committed keys and chain/tree speculative path rows from `PT` using `AttnTreePathResolverHook` (`10,240 B` SMEM, hoisted register `qT` and `S` with zero mixed device/threadgroup `matmul2d` operands).
+2. `AttnLaneTailBf16Core`: walks remaining committed keys and chain/tree speculative path rows from `PT` using `AttnTreePathResolverHook` (`18,432 B` SMEM, hoisted register `qT` and `S` with zero mixed device/threadgroup `matmul2d` operands).
 3. `AttnLaneMergeBf16Core`: merges finished prefix chunks then tail chunks in chunk order (`0 B` SMEM, exact `o[i] / l`).
 
 ## Graph
@@ -20,7 +20,7 @@ flowchart LR
   end
   subgraph T["graph attn_lane_tail_d256_bf16"]
     t_in["in slot<br/>AttnNaxTilePrologue -> AttnLaneTailLoaderD256 -> AttnTreePathResolverHook"]
-    t_c["AttnLaneTailBf16Core<br/>MapCore (10,240 B SMEM, hoisted qT)"]
+    t_c["AttnLaneTailBf16Core<br/>MapCore (18,432 B SMEM, hoisted qT)"]
     t_st["store slot<br/>AttnLanePartialStore"]
     t_in --> t_c --> t_st
   end

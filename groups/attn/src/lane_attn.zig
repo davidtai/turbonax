@@ -273,12 +273,17 @@ pub fn encodeLaneTail(
         .po = bufs.po.facts(), .pm = bufs.pm.facts(), .pl = bufs.pl.facts(),
     });
     const v = try op_contract.validate(&LANE_TAIL_CONTRACT, .metal, &facts, meta);
-    const compiled = try common.compileAndValidatePipeline(
+    var fc: qs.FnConstants = .{};
+    try fc.putInt32(0, @intCast(meta.plan.gqa));
+    try fc.putInt32(1, @intCast(meta.plan.maxd));
+    try fc.putInt32(2, @intCast(TAIL_SG));
+    const compiled = try common.compileAndValidatePipelineFc(
         dev,
         cache,
         .{ .fn_name_z = gen.attn_lane_tail_d256_bf16_metal_fn, .msl_source = gen.attn_lane_tail_d256_bf16_metal_msl, .math_mode = gen.attn_lane_tail_d256_bf16_metal_math_mode },
         true,
         .{ .required_tg_threads = TAIL_SG * 32, .required_simdgroups = TAIL_SG },
+        &fc,
     );
     const p: graphs.AttnLaneTailParams = .{
         .scale = meta.scale,
@@ -385,12 +390,15 @@ pub fn encodeLaneMerge(
         .out = bufs.out.facts(),
     });
     const v = try op_contract.validate(&LANE_MERGE_CONTRACT, .metal, &facts, plan);
-    const compiled = try common.compileAndValidatePipeline(
+    var fc: qs.FnConstants = .{};
+    try fc.putInt32(0, @intCast(plan.gqa));
+    const compiled = try common.compileAndValidatePipelineFc(
         dev,
         cache,
         .{ .fn_name_z = gen.attn_lane_merge_d256_bf16_metal_fn, .msl_source = gen.attn_lane_merge_d256_bf16_metal_msl, .math_mode = gen.attn_lane_merge_d256_bf16_metal_math_mode },
         false,
         .{ .required_tg_threads = 32, .required_simdgroups = 1 },
+        &fc,
     );
     const p: graphs.AttnLaneMergeParams = .{
         .hkv = @intCast(plan.hkv),

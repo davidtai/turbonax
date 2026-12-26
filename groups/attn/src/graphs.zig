@@ -779,7 +779,7 @@ pub const graph_attn_lane_tail_d256_bf16 = makeMapGraph(
         scalarU32("v_ss_lo"),
         scalarU32("v_ss_hi"),
     },
-    10240,
+    18432,
     .minimal_tidx,
     &node_lane_tail_loader,
     &node_lane_partial_store,

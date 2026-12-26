@@ -218,9 +218,21 @@ pub fn compileAndValidatePipeline(
     require_nax: bool,
     occupancy: OccupancyContract,
 ) DispatchError!CompiledPipeline {
+    return compileAndValidatePipelineFc(dev, cache, bundle, require_nax, occupancy, &.none);
+}
+
+pub fn compileAndValidatePipelineFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    bundle: qs.KernelBundle,
+    require_nax: bool,
+    occupancy: OccupancyContract,
+    fc: *const qs.FnConstants,
+) DispatchError!CompiledPipeline {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     if (require_nax and !dev.info.supportsNax()) return error.UnsupportedOperation;
-    const pso = try cache.getOrCompileBundle(dev, bundle);
+    const target = bundle.sourceFor(dev.vt.kind) orelse return error.UnsupportedOperation;
+    const pso = try cache.getOrCompileStaticFc(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
     const metrics: PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,

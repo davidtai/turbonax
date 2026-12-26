@@ -214,12 +214,23 @@ pub fn encodeDenseNax(
         .state_out = bufs.state_out.facts(),
     });
     const v = try op_contract.validate(&DENSE_NAX_CONTRACT, .metal, &facts, meta);
-    const compiled = try common.compileAndValidatePipeline(
+    const align_q = (meta.qL % v.dims.bq) == 0;
+    const align_k = (meta.kL % BK) == 0;
+    var fc: qs.FnConstants = .{};
+    try fc.putBool(0, meta.do_causal);
+    try fc.putBool(1, meta.has_sinks);
+    try fc.putBool(2, meta.first_pass);
+    try fc.putBool(3, meta.last_pass);
+    try fc.putBool(4, align_q);
+    try fc.putBool(5, align_k);
+    try fc.putBool(6, meta.window > 0);
+    const compiled = try common.compileAndValidatePipelineFc(
         dev,
         cache,
         denseNaxBundle(meta.DK, meta.wn, v.dims.dtype),
         true,
         .{ .required_tg_threads = 128, .required_simdgroups = 4 },
+        &fc,
     );
 
     const nq_aligned = meta.qL / v.dims.bq;
@@ -229,8 +240,8 @@ pub fn encodeDenseNax(
     if (meta.has_sinks) flags |= FLAG_HAS_SINKS;
     if (meta.first_pass) flags |= FLAG_FIRST;
     if (meta.last_pass) flags |= FLAG_LAST;
-    if ((meta.qL % v.dims.bq) == 0) flags |= FLAG_ALIGN_Q;
-    if ((meta.kL % BK) == 0) flags |= FLAG_ALIGN_K;
+    if (align_q) flags |= FLAG_ALIGN_Q;
+    if (align_k) flags |= FLAG_ALIGN_K;
 
     const p: graphs.AttnDenseNaxParams = .{
         .H = @intCast(meta.H),
@@ -413,19 +424,30 @@ pub fn encodeDenseNax256Q8(
         .{ .fn_name_z = gen.attn_dense_nax_256q8_wm4_f16_metal_fn, .msl_source = gen.attn_dense_nax_256q8_wm4_f16_metal_msl, .math_mode = gen.attn_dense_nax_256q8_wm4_f16_metal_math_mode }
     else
         .{ .fn_name_z = gen.attn_dense_nax_256q8_wm4_bf16_metal_fn, .msl_source = gen.attn_dense_nax_256q8_wm4_bf16_metal_msl, .math_mode = gen.attn_dense_nax_256q8_wm4_bf16_metal_math_mode };
-    const compiled = try common.compileAndValidatePipeline(
+    const align_q = (meta.qL % 64) == 0;
+    const align_k = (meta.kL % BK) == 0;
+    var fc: qs.FnConstants = .{};
+    try fc.putBool(0, true);
+    try fc.putBool(1, false);
+    try fc.putBool(2, true);
+    try fc.putBool(3, true);
+    try fc.putBool(4, align_q);
+    try fc.putBool(5, align_k);
+    try fc.putBool(6, false);
+    const compiled = try common.compileAndValidatePipelineFc(
         dev,
         cache,
         bundle,
         true,
         .{ .required_tg_threads = 256, .required_simdgroups = 8 },
+        &fc,
     );
 
     const nq_aligned = meta.qL / 64;
     const nk_aligned = meta.kL / BK;
     var flags: u32 = FLAG_CAUSAL | FLAG_FIRST | FLAG_LAST;
-    if ((meta.qL % 64) == 0) flags |= FLAG_ALIGN_Q;
-    if ((meta.kL % BK) == 0) flags |= FLAG_ALIGN_K;
+    if (align_q) flags |= FLAG_ALIGN_Q;
+    if (align_k) flags |= FLAG_ALIGN_K;
 
     const p: graphs.AttnDenseNax256Q8Params = .{
         .H = @intCast(meta.H),

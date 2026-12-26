@@ -16,6 +16,10 @@
 #if defined(__METAL_VERSION__)
 #include <metal_stdlib>
 #include <metal_simdgroup>
+
+constant bool tnx_fc_i8q_contig [[function_constant(0)]];
+constant uint tnx_fc_i8q_sg     [[function_constant(1)]];
+constant bool tnx_fc_i8q_cs1    [[function_constant(2)]];
 #endif
 
 namespace qs_hooks {
@@ -172,40 +176,44 @@ struct AttnInt8QuantCore {
 
         constexpr int D = Loader::kD;
         constexpr int ROWS = Loader::kRows;
+        constexpr bool HAS_MEAN = Loader::kHasMean;
         constexpr bool DIVIDE = Loader::kDivide;
         constexpr int C4 = D / 128;
-        constexpr bool KEEP = (ROWS == 1);
+        constexpr bool KEEP1 = (ROWS == 1);
 
         const uint B = p.qs__op_B;
         const uint Hx = p.qs__op_H;
         const uint L = p.qs__op_L;
-        const uint sg_per_tg = p.qs__op_sg_per_tg;
-        const uint nb = (L + uint(ROWS) - 1u) / uint(ROWS);
+        const bool contig = is_function_constant_defined(tnx_fc_i8q_contig) ? tnx_fc_i8q_contig : (p.qs__op_contig != 0u);
+        const uint sg_per_tg = is_function_constant_defined(tnx_fc_i8q_sg) ? tnx_fc_i8q_sg : p.qs__op_sg_per_tg;
+        const uint nb = (ROWS == 1) ? L : ((L + uint(ROWS) - 1u) / uint(ROWS));
         const uint id = QS_BLOCK_IDX_X() * sg_per_tg + QS_HW_WARP_ID();
         if (id >= B * Hx * nb) return;
 
-        const uint bh = id / nb;
-        const uint blk = id % nb;
         const uint lane = QS_HW_LANE_ID();
-        const int r0 = int(blk) * ROWS;
-        const int nr = (ROWS == 1) ? 1 : min(int(L) - r0, ROWS);
-
         const int64_t s0 = unpack_i64(p.qs__op_s0_lo, p.qs__op_s0_hi);
         const int64_t s1 = unpack_i64(p.qs__op_s1_lo, p.qs__op_s1_hi);
         const int64_t rs = unpack_i64(p.qs__op_s2_lo, p.qs__op_s2_hi);
         const int64_t cs = unpack_i64(p.qs__op_s3_lo, p.qs__op_s3_hi);
-        const bool contig = (p.qs__op_contig != 0u);
+        const bool cs1 = is_function_constant_defined(tnx_fc_i8q_cs1) ? tnx_fc_i8q_cs1 : (cs == 1);
+
+        const bool fast_row_id = (ROWS == 1 && !HAS_MEAN && contig);
+        const uint bh = fast_row_id ? 0u : (id / nb);
+        const uint blk = fast_row_id ? 0u : (id % nb);
+        const int r0 = fast_row_id ? 0 : (int(blk) * ROWS);
+        const int nr = (ROWS == 1) ? 1 : min(int(L) - r0, ROWS);
 
         const device ElemT* x = Loader::x_ptr(b);
+        const uint contig_elem_off = (fast_row_id ? id : (bh * L + uint(r0))) * uint(D) + lane * uint(4 * C4);
         const device ElemT* base = contig
-            ? (x + ((size_t)bh * (size_t)L + (size_t)r0) * (size_t)D + (size_t)lane * 4ul * (size_t)C4)
+            ? (x + contig_elem_off)
             : (x + (int64_t)(bh / Hx) * s0 + (int64_t)(bh % Hx) * s1 + (int64_t)r0 * rs + (int64_t)lane * 4l * (int64_t)C4 * cs);
 
         auto load4 = [&](int t, int u) __attribute__((always_inline)) -> float4 {
             if (contig) {
-                return float4(*(const device vec<ElemT, 4>*)(base + (size_t)t * (size_t)D + (size_t)(4 * u)));
+                return float4(*(const device vec<ElemT, 4>*)(base + uint(t * D + 4 * u)));
             }
-            if (cs == 1) {
+            if (cs1) {
                 const int64_t off = (int64_t)t * rs + (int64_t)(4 * u);
                 return float4(float(base[off + 0]), float(base[off + 1]), float(base[off + 2]), float(base[off + 3]));
             }
@@ -221,10 +229,14 @@ struct AttnInt8QuantCore {
         const float4 m0 = Loader::load_mean4(b, bh, lane, C4, 0);
         const float4 m1 = (C4 == 2) ? Loader::load_mean4(b, bh, lane, C4, 1) : float4(0.0f);
 
+        device int8_t* ob = contig
+            ? (Store::q_ptr(b) + contig_elem_off)
+            : (Store::q_ptr(b) + ((size_t)bh * (size_t)L + (size_t)r0) * (size_t)D + (size_t)lane * 4ul * (size_t)C4);
+
         float4 y0 = float4(0.0f);
         float4 y1 = float4(0.0f);
         float amax = 0.0f;
-        if constexpr (KEEP) {
+        if constexpr (KEEP1) {
             y0 = load4(0, 0) - m0;
             amax = max(amax, max(max(fabs(y0.x), fabs(y0.y)), max(fabs(y0.z), fabs(y0.w))));
             if constexpr (C4 == 2) {
@@ -245,8 +257,7 @@ struct AttnInt8QuantCore {
         const float sc = max(amax, p.qs__op_eps) / 127.0f;
         const float inv = 1.0f / sc;
 
-        device int8_t* ob = Store::q_ptr(b) + ((size_t)bh * (size_t)L + (size_t)r0) * (size_t)D + (size_t)lane * 4ul * (size_t)C4;
-        if constexpr (KEEP) {
+        if constexpr (KEEP1) {
             const float4 s0 = DIVIDE ? (y0 / sc) : (y0 * inv);
             *(device char4*)(ob + 0) = char4(clamp(int4(rint(s0)), int4(-127), int4(127)));
             if constexpr (C4 == 2) {
@@ -257,12 +268,13 @@ struct AttnInt8QuantCore {
             for (int t = 0; t < nr; ++t) {
                 const float4 v0 = load4(t, 0) - m0;
                 const float4 s0 = DIVIDE ? (v0 / sc) : (v0 * inv);
-                *(device char4*)(ob + (size_t)t * (size_t)D + 0) =
+                const size_t row_off = contig ? (size_t)uint(t * D) : ((size_t)t * (size_t)D);
+                *(device char4*)(ob + row_off + 0) =
                     char4(clamp(int4(rint(s0)), int4(-127), int4(127)));
                 if constexpr (C4 == 2) {
                     const float4 v1 = load4(t, 1) - m1;
                     const float4 s1 = DIVIDE ? (v1 / sc) : (v1 * inv);
-                    *(device char4*)(ob + (size_t)t * (size_t)D + 4) =
+                    *(device char4*)(ob + row_off + 4) =
                         char4(clamp(int4(rint(s1)), int4(-127), int4(127)));
                 }
             }
