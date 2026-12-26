@@ -179,7 +179,7 @@ struct SparseGatherSdpaPrefillCore {
                 dot = metal::fma(q_reg[i], float(K[k_off + i]), dot);
             }
             dot = metal::simd_sum(dot) * scale_val;
-            const float nm = qs_max_nan_f32(m, dot);
+            const float nm = metal::max(m, dot);
             const float e1 = (m == -INFINITY) ? 0.0f : metal::exp(m - nm);
             const float e2 = metal::exp(dot - nm);
             l = l * e1 + e2;

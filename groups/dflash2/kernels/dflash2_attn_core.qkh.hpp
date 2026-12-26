@@ -252,7 +252,15 @@ struct Dflash2AttnPartCore {
 #undef DF2_PV_MMA
         }
 
-        if (qs_is_nonfinite_f32(row_max) || qs_is_nonfinite_f32(row_sum)) {
+        uint q_nf = 0u;
+#define DF2_CHECK_Q(DB_)                                                                 \
+        q_nf |= (qs_is_nonfinite_f32(float(q_frag_##DB_.thread_elements()[0])) |         \
+                 qs_is_nonfinite_f32(float(q_frag_##DB_.thread_elements()[1]))) ? 1u : 0u;
+        DF2_FOR_DB16(DF2_CHECK_Q)
+#undef DF2_CHECK_Q
+        q_nf |= simd_shuffle_xor(q_nf, ushort(1));
+        q_nf |= simd_shuffle_xor(q_nf, ushort(8));
+        if (q_nf != 0u || qs_is_nonfinite_f32(row_max) || qs_is_nonfinite_f32(row_sum)) {
             row_max = qs_qnan_f32();
             row_sum = qs_qnan_f32();
         }
