@@ -11,8 +11,10 @@ const qs = @import("quicksilver");
 const harness = @import("gpu_gate_harness.zig");
 const gen = @import("turbonax_fusion_generated");
 const nax_bf16 = @import("turbonax_nax_bf16");
+const hc = @import("turbonax_hc");
 
 const v1_bf16_moe = @embedFile("v1_bf16_moe_metal");
+const v1_ple = @embedFile("v1_ple_metal");
 
 const CompiledV1 = struct {
     gen: qs.custom_kernel.GeneratedKernel,
@@ -460,6 +462,437 @@ test "gpu-pkg-e-parity: 1 bf16_moe ALL 26 graphs + tails + INTER=512 + TOPK>16 +
 }
 
 // ============================================================================
+// 2. PLE Extended Modes (`src/qwen4/ple.metal`, ALL 26 graphs + kernel mutants)
+// ============================================================================
+
+fn expectMappedRowsBitExact(label: []const u8, a: qs.Tensor, b: qs.Tensor, row_bytes: usize, total_rows: usize, mapped: []const i32, sent_a: u8, sent_b: u8) !void {
+    const pa: [*]const u8 = @ptrCast(a.hostPtr().?);
+    const pb: [*]const u8 = @ptrCast(b.hostPtr().?);
+    for (0..total_rows) |r| {
+        var is_mapped = false;
+        for (mapped) |mr| {
+            if (@as(usize, @intCast(mr)) == r) {
+                is_mapped = true;
+                break;
+            }
+        }
+        const sa = pa[r * row_bytes .. (r + 1) * row_bytes];
+        const sb = pb[r * row_bytes .. (r + 1) * row_bytes];
+        if (is_mapped) {
+            if (!std.mem.eql(u8, sa, sb)) {
+                std.debug.print("BIT-EXACT MISMATCH [{s}] mapped row {d}\n", .{ label, r });
+                return error.ParityMismatch;
+            }
+        } else {
+            for (sa) |v| if (v != sent_a) return error.UnexpectedWriteToUnmappedRow;
+            for (sb) |v| if (v != sent_b) return error.UnexpectedWriteToUnmappedRow;
+        }
+    }
+}
+
+test "gpu-pkg-e-parity: 2 ple_ext ALL 26 graphs (modes 1/2/3/4/6) + ROW_MAP + kernel mutants" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 2a. ALL 2 Mode 1 Unjoined GateNorm graphs (`c1` H=512 & H=2048, `c2` H=3072 & H=4096), M=1 and M=4
+    for (hc.ple_ext.GN_SEP_TABLE, 0..) |row, idx| {
+        const test_h: u32 = if (row.c_blk == 1) 512 else 3072;
+        for ([_]u32{ 1, 4 }) |m_rows| {
+            try arena.reset();
+            const hc_cnt: u32 = 4;
+            const c_tot = hc_cnt * test_h;
+            const key_in = try allocZero(&arena, &.{ m_rows, c_tot }, .bfloat16);
+            const val_in = try allocZero(&arena, &.{ m_rows, test_h }, .bfloat16);
+            const stream_in = try allocZero(&arena, &.{ m_rows, c_tot }, .bfloat16);
+            const nk = try allocZero(&arena, &.{ hc_cnt, test_h }, .bfloat16);
+            const nq = try allocZero(&arena, &.{ hc_cnt, test_h }, .bfloat16);
+            const nc = try allocZero(&arena, &.{ hc_cnt, test_h }, .bfloat16);
+            const gv_v1 = try allocZero(&arena, &.{ m_rows, c_tot }, .bfloat16);
+            const gvn_v1 = try allocZero(&arena, &.{ m_rows, c_tot }, .bfloat16);
+            const gv_v2 = try allocZero(&arena, &.{ m_rows, c_tot }, .bfloat16);
+            const gvn_v2 = try allocZero(&arena, &.{ m_rows, c_tot }, .bfloat16);
+            const sd: u64 = 5000 + idx * 100 + m_rows;
+            fillBf16Rand(key_in, sd, 0.5);
+            fillBf16Rand(val_in, sd + 1, 0.5);
+            fillBf16Rand(stream_in, sd + 2, 0.5);
+            fillBf16Rand(nk, sd + 3, 0.3);
+            fillBf16Rand(nq, sd + 4, 0.3);
+            fillBf16Rand(nc, sd + 5, 0.3);
+            fillSentinel(gv_v1, 0xA5);
+            fillSentinel(gvn_v1, 0xA5);
+            fillSentinel(gv_v2, 0x5A);
+            fillSentinel(gvn_v2, 0x5A);
+
+            // v1 launch grid from src/qwen4/ple.zig:270: (hc * 256, m_rows, 1), TG=(256,1,1)
+            const eps_bits: u32 = @bitCast(@as(f32, 1e-6));
+            const v1_ins = [_]qs.Tensor{ key_in, val_in, stream_in, nk, nq, nc };
+            const v1_outs = [_]qs.Tensor{ gv_v1, gvn_v1 };
+            const targs = [_]qs.custom_kernel.TemplateBinding{
+                .{ .name = "HC", .value = .{ .int = @intCast(hc_cnt) } },
+                .{ .name = "HIDDEN", .value = .{ .int = @intCast(test_h) } },
+                .{ .name = "EPS_BITS", .value = .{ .int = @as(i32, @bitCast(eps_bits)) } },
+            };
+            var c1 = try compileV1(alloc, &ctx, "v1_ple_gn_sep", &.{ "key_in", "val_in", "stream_in", "norm_key", "norm_query", "norm_conv" }, &.{ "gv", "gvn" }, "#define PLE_MODE 1\n#define HAS_JOINED 0\n", v1_ple, &v1_ins, &v1_outs, &targs);
+            defer c1.deinit(alloc);
+            try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ hc_cnt * 256, m_rows, 1 }, [3]u32{ 256, 1, 1 } });
+
+            const sp: hc.ple_ext.PleGateNormUnjoinedSpec = .{
+                .key_in = key_in, .val_in = val_in, .stream_in = stream_in,
+                .norm_key = nk, .norm_query = nq, .norm_conv = nc,
+                .gv = gv_v2, .gvn = gvn_v2, .hc = hc_cnt, .hidden = test_h, .eps = 1e-6,
+            };
+            try runOne(&ctx, struct {
+                fn go(enc: *qs.Encoder, c: *qs.Context, s: hc.ple_ext.PleGateNormUnjoinedSpec) !void {
+                    _ = try hc.ple_ext.encodePleGateNormUnjoined(c.dev, &c.pipelines, enc, s);
+                }
+            }.go, .{ &ctx, sp });
+            try expectBitExact(row.id, gv_v1, gv_v2);
+            try expectBitExact(row.id, gvn_v1, gvn_v2);
+        }
+    }
+
+    // 2b. ALL 4 Mode 3 V2 GateNorm graphs (`nw`/`wr` x `c1`/`c2`), M=1 and M=4
+    for (hc.ple_ext.GN_V2_TABLE, 0..) |row, idx| {
+        const test_h: u32 = if (row.c_blk == 1) 2048 else 4096;
+        for ([_]u32{ 1, 4 }) |m_rows| {
+            try arena.reset();
+            const hc_cnt: u32 = 4;
+            const c_tot = hc_cnt * test_h;
+            const j_out = try allocZero(&arena, &.{ m_rows, (hc_cnt + 1) * test_h }, .bfloat16);
+            const stream_in = try allocZero(&arena, &.{ m_rows, c_tot }, .bfloat16);
+            const nk = try allocZero(&arena, &.{ hc_cnt, test_h }, .bfloat16);
+            const nq = try allocZero(&arena, &.{ hc_cnt, test_h }, .bfloat16);
+            const nc = try allocZero(&arena, &.{ hc_cnt, test_h }, .bfloat16);
+            const sgv_v1 = try allocZero(&arena, &.{ m_rows, c_tot }, .bfloat16);
+            const gvn_v1 = try allocZero(&arena, &.{ m_rows, c_tot }, .bfloat16);
+            const sgv_v2 = try allocZero(&arena, &.{ m_rows, c_tot }, .bfloat16);
+            const gvn_v2 = try allocZero(&arena, &.{ m_rows, c_tot }, .bfloat16);
+            const sd: u64 = 5500 + idx * 100 + m_rows;
+            fillBf16Rand(j_out, sd, 0.5);
+            fillBf16Rand(stream_in, sd + 1, 0.5);
+            fillBf16Rand(nk, sd + 2, 0.3);
+            fillBf16Rand(nq, sd + 3, 0.3);
+            fillBf16Rand(nc, sd + 4, 0.3);
+            fillSentinel(sgv_v1, 0xA5);
+            fillSentinel(gvn_v1, 0xA5);
+            fillSentinel(sgv_v2, 0x5A);
+            fillSentinel(gvn_v2, 0x5A);
+
+            const eps_bits: u32 = @bitCast(@as(f32, 1e-6));
+            const v1_outs = [_]qs.Tensor{ sgv_v1, gvn_v1 };
+            const targs = [_]qs.custom_kernel.TemplateBinding{
+                .{ .name = "HC", .value = .{ .int = @intCast(hc_cnt) } },
+                .{ .name = "HIDDEN", .value = .{ .int = @intCast(test_h) } },
+                .{ .name = "EPS_BITS", .value = .{ .int = @as(i32, @bitCast(eps_bits)) } },
+            };
+            // v1 launch grid from src/qwen4/ple.zig:592: (hc * 256, m_rows, 1), TG=(256,1,1)
+            var po_opt: ?qs.Tensor = null;
+            var pi_opt: ?qs.Tensor = null;
+            if (row.has_write) {
+                const po = try allocZero(&arena, &.{ m_rows, test_h }, .bfloat16);
+                const pi = try allocZero(&arena, &.{ m_rows, hc_cnt }, .bfloat16);
+                fillBf16Rand(po, sd + 5, 0.4);
+                fillBf16Rand(pi, sd + 6, 0.4);
+                po_opt = po;
+                pi_opt = pi;
+                const v1_ins = [_]qs.Tensor{ j_out, stream_in, nk, nq, nc, po, pi };
+                var c3 = try compileV1(alloc, &ctx, "v1_ple_gn_v2_wr", &.{ "j_out", "stream_in", "norm_key", "norm_query", "norm_conv", "prev_out", "prev_inj" }, &.{ "stream_gv", "gvn" }, "#define PLE_MODE 3\n#define HAS_JOINED 1\n#define HAS_WRITE 1\n", v1_ple, &v1_ins, &v1_outs, &targs);
+                defer c3.deinit(alloc);
+                try runOne(&ctx, dispatchV1, .{ &ctx, c3, &v1_ins, &v1_outs, [3]u32{ hc_cnt * 256, m_rows, 1 }, [3]u32{ 256, 1, 1 } });
+            } else {
+                const v1_ins = [_]qs.Tensor{ j_out, stream_in, nk, nq, nc };
+                var c3 = try compileV1(alloc, &ctx, "v1_ple_gn_v2_nw", &.{ "j_out", "stream_in", "norm_key", "norm_query", "norm_conv" }, &.{ "stream_gv", "gvn" }, "#define PLE_MODE 3\n#define HAS_JOINED 1\n#define HAS_WRITE 0\n", v1_ple, &v1_ins, &v1_outs, &targs);
+                defer c3.deinit(alloc);
+                try runOne(&ctx, dispatchV1, .{ &ctx, c3, &v1_ins, &v1_outs, [3]u32{ hc_cnt * 256, m_rows, 1 }, [3]u32{ 256, 1, 1 } });
+            }
+            const sp: hc.ple_ext.PleGateNormV2Spec = .{
+                .j_out = j_out, .stream_in = stream_in, .norm_key = nk, .norm_query = nq, .norm_conv = nc,
+                .prev_out = po_opt, .prev_inj = pi_opt, .stream_gv = sgv_v2, .gvn = gvn_v2,
+                .hc = hc_cnt, .hidden = test_h, .eps = 1e-6,
+            };
+            try runOne(&ctx, struct {
+                fn go(enc: *qs.Encoder, c: *qs.Context, s: hc.ple_ext.PleGateNormV2Spec) !void {
+                    _ = try hc.ple_ext.encodePleGateNormV2(c.dev, &c.pipelines, enc, s);
+                }
+            }.go, .{ &ctx, sp });
+            try expectBitExact(row.id, sgv_v1, sgv_v2);
+            try expectBitExact(row.id, gvn_v1, gvn_v2);
+        }
+    }
+
+    // 2c. ALL 8 Mode 2 Out-Only / ROW_MAP / FORK_TREE graphs (with real ROW_MAP define & state_cap > batch!)
+    for (hc.ple_ext.C2_TABLE, 0..) |row, idx| {
+        try arena.reset();
+        const batch: u32 = 3;
+        const state_cap: u32 = if (row.has_map) 5 else batch;
+        const seq_len: u32 = if (row.has_fork) 4 else 5;
+        const c_tot: u32 = 1028; // non-multiple of 1024 to test channel tail!
+        const k_size: u32 = if (idx % 2 == 0) 4 else 6; // test both K=4 and K=6!
+        const dilation: u32 = 2;
+        const state_len: u32 = (k_size - 1) * dilation;
+        const sd: u64 = 6000 + idx * 50;
+
+        const prev_s = try allocZero(&arena, &.{ state_cap, state_len, c_tot }, .bfloat16);
+        const gvn = try allocZero(&arena, &.{ batch, seq_len, c_tot }, .bfloat16);
+        const gv = try allocZero(&arena, &.{ batch, seq_len, c_tot }, .bfloat16);
+        const st = try allocZero(&arena, &.{ batch, seq_len, c_tot }, .bfloat16);
+        const cw = try allocZero(&arena, &.{ c_tot, k_size }, .bfloat16);
+        const rm = try allocZero(&arena, &.{batch}, .int32);
+        const lm = try allocZero(&arena, &.{batch}, .int32);
+        const out_v1 = try allocZero(&arena, &.{ batch, seq_len, c_tot }, .bfloat16);
+        const out_v2 = try allocZero(&arena, &.{ batch, seq_len, c_tot }, .bfloat16);
+        fillBf16Rand(prev_s, sd, 0.5);
+        fillBf16Rand(gvn, sd + 1, 0.5);
+        fillBf16Rand(gv, sd + 2, 0.5);
+        fillBf16Rand(st, sd + 3, 0.5);
+        fillBf16Rand(cw, sd + 4, 0.4);
+        rm.hostSlice(i32).?[0] = 4;
+        rm.hostSlice(i32).?[1] = 1;
+        rm.hostSlice(i32).?[2] = 3;
+        lm.hostSlice(i32).?[0] = 0;
+        lm.hostSlice(i32).?[1] = 1;
+        lm.hostSlice(i32).?[2] = 2;
+        fillSentinel(out_v1, 0xA5);
+        fillSentinel(out_v2, 0x5A);
+
+        // v1 defines from src/qwen4/ple.zig:111-118: ROW_MAP (NOT HAS_ROW_MAP!), SKIP_NEW_STATE 1, FORK_TREE
+        const hdr = try std.fmt.allocPrint(alloc,
+            "#define PLE_MODE 2\n#define HAS_PREV {d}\n#define ROW_MAP {d}\n#define SKIP_NEW_STATE 1\n#define FORK_TREE {d}\n",
+            .{ @intFromBool(row.has_prev), @intFromBool(row.has_map), @intFromBool(row.has_fork) },
+        );
+        defer alloc.free(hdr);
+        var in_names_buf: [7][]const u8 = undefined;
+        var in_t_buf: [7]qs.Tensor = undefined;
+        var ni: usize = 0;
+        in_names_buf[ni] = "prev_state"; in_t_buf[ni] = if (row.has_prev) prev_s else gvn; ni += 1;
+        in_names_buf[ni] = "gvn"; in_t_buf[ni] = gvn; ni += 1;
+        in_names_buf[ni] = "gv"; in_t_buf[ni] = gv; ni += 1;
+        in_names_buf[ni] = "stream_in"; in_t_buf[ni] = st; ni += 1;
+        in_names_buf[ni] = "conv_w"; in_t_buf[ni] = cw; ni += 1;
+        if (row.has_map) { in_names_buf[ni] = "row_map"; in_t_buf[ni] = rm; ni += 1; }
+        if (row.has_fork) { in_names_buf[ni] = "lane_modes"; in_t_buf[ni] = lm; ni += 1; }
+
+        // v1 launch grid from src/qwen4/ple.zig:462: (ceil((c_tot/4)/256)*256, seq_len, batch), TG=(256,1,1)
+        const n_tg_x = ((c_tot / 4) + 255) / 256;
+        const v1_outs = [_]qs.Tensor{out_v1};
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "C_TOT", .value = .{ .int = @intCast(c_tot) } },
+            .{ .name = "STATE_LEN", .value = .{ .int = @intCast(state_len) } },
+            .{ .name = "K_SIZE", .value = .{ .int = @intCast(k_size) } },
+            .{ .name = "DILATION", .value = .{ .int = @intCast(dilation) } },
+        };
+        var c2 = try compileV1(alloc, &ctx, row.id, in_names_buf[0..ni], &.{"out"}, hdr, v1_ple, in_t_buf[0..ni], &v1_outs, &targs);
+        defer c2.deinit(alloc);
+        try runOne(&ctx, dispatchV1, .{ &ctx, c2, in_t_buf[0..ni], &v1_outs, [3]u32{ n_tg_x * 256, seq_len, batch }, [3]u32{ 256, 1, 1 } });
+
+        const sp: hc.ple_ext.PleDilatedConvOutOnlySpec = .{
+            .prev_state = if (row.has_prev) prev_s else null,
+            .gvn = gvn, .gv = gv, .stream_in = st, .conv_w = cw,
+            .row_map = if (row.has_map) rm else null,
+            .lane_modes = if (row.has_fork) lm else null,
+            .out = out_v2, .k_size = k_size, .dilation = dilation,
+        };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: hc.ple_ext.PleDilatedConvOutOnlySpec) !void {
+                _ = try hc.ple_ext.encodePleDilatedConvOutOnly(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp });
+        try expectBitExact(row.id, out_v1, out_v2);
+    }
+
+    // 2d. ALL 4 Mode 4 V2 DilatedConv graphs (`np`/`p` x `k4`/`k8`)
+    for (hc.ple_ext.C4_TABLE, 0..) |row, idx| {
+        try arena.reset();
+        const batch: u32 = 2;
+        const k_size: u32 = if (row.k_max == 4) 4 else 6;
+        const dilation: u32 = 3;
+        const state_len: u32 = (k_size - 1) * dilation;
+        const seq_len: u32 = state_len + 40; // spans > 1 T_TILE=32
+        const c_tot: u32 = 1028; // channel tail
+        const sd: u64 = 6500 + idx * 50;
+
+        const prev_s = try allocZero(&arena, &.{ batch, state_len, c_tot }, .bfloat16);
+        const gvn = try allocZero(&arena, &.{ batch, seq_len, c_tot }, .bfloat16);
+        const sgv = try allocZero(&arena, &.{ batch, seq_len, c_tot }, .bfloat16);
+        const cw = try allocZero(&arena, &.{ c_tot, k_size }, .bfloat16);
+        const out_v1 = try allocZero(&arena, &.{ batch, seq_len, c_tot }, .bfloat16);
+        const ns_v1 = try allocZero(&arena, &.{ batch, state_len, c_tot }, .bfloat16);
+        const out_v2 = try allocZero(&arena, &.{ batch, seq_len, c_tot }, .bfloat16);
+        const ns_v2 = try allocZero(&arena, &.{ batch, state_len, c_tot }, .bfloat16);
+        fillBf16Rand(prev_s, sd, 0.5);
+        fillBf16Rand(gvn, sd + 1, 0.5);
+        fillBf16Rand(sgv, sd + 2, 0.5);
+        fillBf16Rand(cw, sd + 3, 0.4);
+        fillSentinel(out_v1, 0xA5);
+        fillSentinel(ns_v1, 0xA5);
+        fillSentinel(out_v2, 0x5A);
+        fillSentinel(ns_v2, 0x5A);
+
+        // v1 launch grid from src/qwen4/ple.zig:654: (ceil((c_tot/4)/256)*256, dilation*ceil(seq_len/(32*dilation)), batch)
+        const n_tg_x = ((c_tot / 4) + 255) / 256;
+        const n_blk = (seq_len + 32 * dilation - 1) / (32 * dilation);
+        const v1_ins = [_]qs.Tensor{ if (row.has_prev) prev_s else gvn, gvn, sgv, cw };
+        const v1_outs = [_]qs.Tensor{ out_v1, ns_v1 };
+        const hdr = if (row.has_prev) "#define PLE_MODE 4\n#define HAS_PREV 1\n" else "#define PLE_MODE 4\n#define HAS_PREV 0\n";
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "C_TOT", .value = .{ .int = @intCast(c_tot) } },
+            .{ .name = "STATE_LEN", .value = .{ .int = @intCast(state_len) } },
+            .{ .name = "K_SIZE", .value = .{ .int = @intCast(k_size) } },
+            .{ .name = "DILATION", .value = .{ .int = @intCast(dilation) } },
+        };
+        var c4 = try compileV1(alloc, &ctx, row.id, &.{ "prev_state", "gvn", "stream_gv", "conv_w" }, &.{ "out", "new_state" }, hdr, v1_ple, &v1_ins, &v1_outs, &targs);
+        defer c4.deinit(alloc);
+        try runOne(&ctx, dispatchV1, .{ &ctx, c4, &v1_ins, &v1_outs, [3]u32{ n_tg_x * 256, dilation * n_blk, batch }, [3]u32{ 256, 1, 1 } });
+
+        const sp: hc.ple_ext.PleDilatedConvV2Spec = .{
+            .prev_state = if (row.has_prev) prev_s else null,
+            .gvn = gvn, .stream_gv = sgv, .conv_w = cw,
+            .out = out_v2, .new_state = ns_v2, .k_size = k_size, .dilation = dilation,
+        };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: hc.ple_ext.PleDilatedConvV2Spec) !void {
+                _ = try hc.ple_ext.encodePleDilatedConvV2(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp });
+        try expectBitExact(row.id, out_v1, out_v2);
+        try expectBitExact(row.id, ns_v1, ns_v2);
+    }
+
+    // 2e. ALL 8 Mode 6 CommitBatch graphs (`np`/`p` x `nm`/`m` x `lin`/`pack`, with real ROW_MAP & state_cap > batch!)
+    for (hc.ple_ext.C6_TABLE, 0..) |row, idx| {
+        try arena.reset();
+        const batch: u32 = 3;
+        const state_cap: u32 = if (row.has_map) 5 else batch;
+        const w_len: u32 = 4;
+        const state_len: u32 = 9;
+        const c_tot: u32 = 1028; // channel tail
+        const sd: u64 = 7000 + idx * 50;
+
+        const prev_c = try allocZero(&arena, &.{ state_cap, state_len, c_tot }, .bfloat16);
+        const gvn = try allocZero(&arena, &.{ batch, w_len, c_tot }, .bfloat16);
+        const pl = try allocZero(&arena, &.{batch}, .int32);
+        const rm = try allocZero(&arena, &.{batch}, .int32);
+        const nc_v1 = try allocZero(&arena, &.{ state_cap, state_len, c_tot }, .bfloat16);
+        const nc_v2 = try allocZero(&arena, &.{ state_cap, state_len, c_tot }, .bfloat16);
+        fillBf16Rand(prev_c, sd, 0.5);
+        fillBf16Rand(gvn, sd + 1, 0.5);
+        if (row.path_pack) {
+            pl.hostSlice(i32).?[0] = 2 | (0 << 4) | (3 << 6);
+            pl.hostSlice(i32).?[1] = 3 | (1 << 4) | (2 << 6) | (0 << 8);
+            pl.hostSlice(i32).?[2] = 1 | (2 << 4);
+        } else {
+            pl.hostSlice(i32).?[0] = 2;
+            pl.hostSlice(i32).?[1] = 4;
+            pl.hostSlice(i32).?[2] = 0;
+        }
+        const map_vals = [_]i32{ 4, 1, 3 };
+        rm.hostSlice(i32).?[0] = map_vals[0];
+        rm.hostSlice(i32).?[1] = map_vals[1];
+        rm.hostSlice(i32).?[2] = map_vals[2];
+        fillSentinel(nc_v1, 0xA5);
+        fillSentinel(nc_v2, 0x5A);
+
+        // v1 defines from src/qwen4/ple.zig:141-148: ROW_MAP (NOT HAS_ROW_MAP!), HAS_PREV, PATH_PACK
+        const hdr = try std.fmt.allocPrint(alloc,
+            "#define PLE_MODE 6\n#define HAS_PREV {d}\n#define ROW_MAP {d}\n#define PATH_PACK {d}\n",
+            .{ @intFromBool(row.has_prev), @intFromBool(row.has_map), @intFromBool(row.path_pack) },
+        );
+        defer alloc.free(hdr);
+        const v1_ins3 = [_]qs.Tensor{ if (row.has_prev) prev_c else gvn, gvn, pl };
+        const v1_ins4 = [_]qs.Tensor{ if (row.has_prev) prev_c else gvn, gvn, pl, rm };
+        const v1_outs = [_]qs.Tensor{nc_v1};
+        const n_tg_x = ((c_tot / 4) + 255) / 256;
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "C_TOT", .value = .{ .int = @intCast(c_tot) } },
+            .{ .name = "STATE_LEN", .value = .{ .int = @intCast(state_len) } },
+        };
+        // v1 launch grid from src/qwen4/ple.zig:553: (ceil((c_tot/4)/256)*256, state_len, batch), TG=(256,1,1)
+        var c6 = if (row.has_map)
+            try compileV1(alloc, &ctx, row.id, &.{ "prev_conv", "gvn", "path_lens", "row_map" }, &.{"next_conv"}, hdr, v1_ple, &v1_ins4, &v1_outs, &targs)
+        else
+            try compileV1(alloc, &ctx, row.id, &.{ "prev_conv", "gvn", "path_lens" }, &.{"next_conv"}, hdr, v1_ple, &v1_ins3, &v1_outs, &targs);
+        defer c6.deinit(alloc);
+        try runOne(&ctx, dispatchV1, .{ &ctx, c6, if (row.has_map) &v1_ins4 else &v1_ins3, &v1_outs, [3]u32{ n_tg_x * 256, state_len, batch }, [3]u32{ 256, 1, 1 } });
+
+        const sp: hc.ple_ext.PleCommitBatchSpec = .{
+            .prev_conv = if (row.has_prev) prev_c else null,
+            .gvn = gvn, .path_lens = pl,
+            .row_map = if (row.has_map) rm else null,
+            .next_conv = nc_v2, .path_pack = row.path_pack,
+        };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: hc.ple_ext.PleCommitBatchSpec) !void {
+                _ = try hc.ple_ext.encodePleCommitBatch(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp });
+        if (row.has_map) {
+            try expectMappedRowsBitExact(row.id, nc_v1, nc_v2, @as(usize, state_len) * @as(usize, c_tot) * 2, state_cap, &map_vals, 0xA5, 0x5A);
+        } else {
+            try expectBitExact(row.id, nc_v1, nc_v2);
+        }
+    }
+
+    // 2f. Fail-closed FnConstants.none refusal + real compiled kernel-code mutant on PLE GateNorm
+    try expectFcNoneFailsClosed(&ctx, gen.ple_ext_gn_unjoined_c1_metal_fn, gen.ple_ext_gn_unjoined_c1_metal_msl, gen.ple_ext_gn_unjoined_c1_metal_math_mode);
+    try expectFcNoneFailsClosed(&ctx, gen.ple_ext_c2_np_nm_lin_metal_fn, gen.ple_ext_c2_np_nm_lin_metal_msl, gen.ple_ext_c2_np_nm_lin_metal_math_mode);
+    {
+        try arena.reset();
+        var mut_cache = qs.PipelineCache.init(alloc);
+        defer mut_cache.deinit();
+
+        const key_in = try allocZero(&arena, &.{ 2, 4 * 512 }, .bfloat16);
+        const val_in = try allocZero(&arena, &.{ 2, 512 }, .bfloat16);
+        const st_in = try allocZero(&arena, &.{ 2, 4 * 512 }, .bfloat16);
+        const nk = try allocZero(&arena, &.{ 4, 512 }, .bfloat16);
+        const nq = try allocZero(&arena, &.{ 4, 512 }, .bfloat16);
+        const nc = try allocZero(&arena, &.{ 4, 512 }, .bfloat16);
+        const gv_ok = try allocZero(&arena, &.{ 2, 4 * 512 }, .bfloat16);
+        const gvn_ok = try allocZero(&arena, &.{ 2, 4 * 512 }, .bfloat16);
+        const gv_mut = try allocZero(&arena, &.{ 2, 4 * 512 }, .bfloat16);
+        const gvn_mut = try allocZero(&arena, &.{ 2, 4 * 512 }, .bfloat16);
+        fillBf16Rand(key_in, 7900, 0.5);
+        fillBf16Rand(val_in, 7901, 0.5);
+        fillBf16Rand(st_in, 7902, 0.5);
+        fillBf16Rand(nk, 7903, 0.3);
+        fillBf16Rand(nq, 7904, 0.3);
+        fillBf16Rand(nc, 7905, 0.3);
+
+        const sp_ok: hc.ple_ext.PleGateNormUnjoinedSpec = .{
+            .key_in = key_in, .val_in = val_in, .stream_in = st_in,
+            .norm_key = nk, .norm_query = nq, .norm_conv = nc,
+            .gv = gv_ok, .gvn = gvn_ok, .hc = 4, .hidden = 512, .eps = 1e-6,
+        };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: hc.ple_ext.PleGateNormUnjoinedSpec) !void {
+                _ = try hc.ple_ext.encodePleGateNormUnjoined(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp_ok });
+
+        var fc: qs.FnConstants = .{};
+        try fc.putInt32(0, 4);
+        try fc.putInt32(1, 512);
+        try fc.putUint32(2, @bitCast(@as(f32, 1e-6)));
+        const mut_pso = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, hc.ple_ext.GN_SEP_TABLE[0].bundle,
+            &fc, "metal::exp(-g_signed)", "metal::exp(g_signed)",
+        );
+        var sp_mut = sp_ok;
+        sp_mut.gv = gv_mut;
+        sp_mut.gvn = gvn_mut;
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: hc.ple_ext.PleGateNormUnjoinedSpec) !void {
+                _ = try hc.ple_ext.encodePleGateNormUnjoinedWithPso(enc, pso, s);
+            }
+        }.go, .{ mut_pso, sp_mut });
+        try expectNotEqualBytes("ple_gn_code_mutant", gv_ok, gv_mut);
+    }
+}
+
+// ============================================================================
 // -Dmicrobench Paired A/B/B/A Speed Gate
 // ============================================================================
 
@@ -565,6 +998,53 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         }.f, &.{harness.parityBuffer("out", out_y)}, cfg);
     }
 
-    try gate.finish(2, "pkg-e-gate");
+    // Row 3: PLE Mode 3 V2 GateNorm write (M=4, HC=4, H=2048)
+    {
+        try arena.reset();
+        const M: u32 = 4;
+        const HC: u32 = 4;
+        const H: u32 = 2048;
+        const j_out = try allocZero(&arena, &.{ M, (HC + 1) * H }, .bfloat16);
+        const st = try allocZero(&arena, &.{ M, HC * H }, .bfloat16);
+        const nk = try allocZero(&arena, &.{ HC, H }, .bfloat16);
+        const nq = try allocZero(&arena, &.{ HC, H }, .bfloat16);
+        const nc = try allocZero(&arena, &.{ HC, H }, .bfloat16);
+        const po = try allocZero(&arena, &.{ M, H }, .bfloat16);
+        const pi = try allocZero(&arena, &.{ M, HC }, .bfloat16);
+        const sgv = try allocZero(&arena, &.{ M, HC * H }, .bfloat16);
+        const gvn = try allocZero(&arena, &.{ M, HC * H }, .bfloat16);
+        fillBf16Rand(j_out, 8300, 0.5);
+        fillBf16Rand(st, 8301, 0.5);
+        fillBf16Rand(nk, 8302, 0.3);
+        fillBf16Rand(nq, 8303, 0.3);
+        fillBf16Rand(nc, 8304, 0.3);
+        fillBf16Rand(po, 8305, 0.4);
+        fillBf16Rand(pi, 8306, 0.4);
+
+        const eps_bits: u32 = @bitCast(@as(f32, 1e-6));
+        const v1_ins = [_]qs.Tensor{ j_out, st, nk, nq, nc, po, pi };
+        const v1_outs = [_]qs.Tensor{ sgv, gvn };
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "HC", .value = .{ .int = @intCast(HC) } },
+            .{ .name = "HIDDEN", .value = .{ .int = @intCast(H) } },
+            .{ .name = "EPS_BITS", .value = .{ .int = @as(i32, @bitCast(eps_bits)) } },
+        };
+        var c3 = try compileV1(alloc, &ctx, "ab_ple_gn_v2_wr", &.{ "j_out", "stream_in", "norm_key", "norm_query", "norm_conv", "prev_out", "prev_inj" }, &.{ "stream_gv", "gvn" }, "#define PLE_MODE 3\n#define HAS_JOINED 1\n#define HAS_WRITE 1\n", v1_ple, &v1_ins, &v1_outs, &targs);
+        defer c3.deinit(alloc);
+        const sp: hc.ple_ext.PleGateNormV2Spec = .{ .j_out = j_out, .stream_in = st, .norm_key = nk, .norm_query = nq, .norm_conv = nc, .prev_out = po, .prev_inj = pi, .stream_gv = sgv, .gvn = gvn, .hc = HC, .hidden = H, .eps = 1e-6 };
+        const Ctx3 = struct { ctx: *qs.Context, c3: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, sp: hc.ple_ext.PleGateNormV2Spec };
+        const rctx = Ctx3{ .ctx = &ctx, .c3 = c3, .ins = &v1_ins, .outs = &v1_outs, .sp = sp };
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "03_ple_gn_v2_write_m4_h2048", rctx, struct {
+            fn f(a: Ctx3, enc: *qs.Encoder) !void {
+                try dispatchV1(enc, a.ctx, a.c3, a.ins, a.outs, .{ HC * 256, M, 1 }, .{ 256, 1, 1 });
+            }
+        }.f, struct {
+            fn f(a: Ctx3, enc: *qs.Encoder) !void {
+                _ = try hc.ple_ext.encodePleGateNormV2(a.ctx.dev, &a.ctx.pipelines, enc, a.sp);
+            }
+        }.f, &.{ harness.parityBuffer("sgv", sgv), harness.parityBuffer("gvn", gvn) }, cfg);
+    }
+
+    try gate.finish(3, "pkg-e-gate");
     try harness.doneSpeedGate();
 }

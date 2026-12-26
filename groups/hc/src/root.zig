@@ -13,6 +13,7 @@ pub const prefill_down = @import("prefill_down.zig");
 pub const silu_quant_rf_part = @import("silu_quant_rf_part.zig");
 pub const up_mix_prefill = @import("up_mix_prefill.zig");
 pub const ple = @import("ple.zig");
+pub const ple_ext = @import("ple_ext.zig");
 pub const ple_conv = @import("ple_conv.zig");
 pub const hc_mix = @import("hc_mix.zig");
 
@@ -66,6 +67,7 @@ test {
     _ = silu_quant_rf_part;
     _ = up_mix_prefill;
     _ = ple;
+    _ = ple_ext;
     _ = ple_conv;
     _ = hc_mix;
 }
