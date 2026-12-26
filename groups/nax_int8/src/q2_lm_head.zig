@@ -507,6 +507,86 @@ pub fn validateQ2RerankBlk(
     }
 }
 
+pub const Q2RerankBlkFcKey = struct {
+    vocab: u32,
+    num_tgs: u32,
+    n_tot: u32,
+    k_dim: u32,
+    topk: u32,
+};
+
+pub fn buildQ2RerankBlkLseFnConstants(key: Q2RerankBlkFcKey) qs.Error!qs.FnConstants {
+    const root = graphs.graph_nax_int8_q2_top32_rerank_blk_lse_f16.single;
+    comptime {
+        const bf16_root = graphs.graph_nax_int8_q2_top32_rerank_blk_lse_bf16.single;
+        for ([_][]const u8{ "vocab", "num_tgs", "n_tot", "k_dim", "topk" }) |nm| {
+            if (fusion.params.fnConstSlot(root, nm) != fusion.params.fnConstSlot(bf16_root, nm)) {
+                @compileError("Q2Top32RerankBlk LSE fn_const_params slot mismatch for " ++ nm);
+            }
+        }
+        if (fusion.params.hasFnConst(graphs.graph_nax_int8_q2_top32_rerank_blk_nolse_k16_f16.single, "vocab")) {
+            @compileError("Q2Top32RerankBlk nolse_k16 must stay runtime params");
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "vocab", &fc, key.vocab);
+    try fusion.params.putFnConst(root, "num_tgs", &fc, key.num_tgs);
+    try fusion.params.putFnConst(root, "n_tot", &fc, key.n_tot);
+    try fusion.params.putFnConst(root, "k_dim", &fc, key.k_dim);
+    try fusion.params.putFnConst(root, "topk", &fc, key.topk);
+    return fc;
+}
+
+/// Pre-compiles and caches the model-fixed `(vocab, num_tgs, n_tot, k_dim, topk)`-specialized
+/// `Q2Top32RerankBlkCore` LSE Metal pipeline at model load.
+pub fn prewarmQ2RerankBlkLseFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    x_dtype: qs.DType,
+    key: Q2RerankBlkFcKey,
+) Error!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (key.k_dim < 256 or (key.k_dim % 256) != 0) return error.InvalidShape;
+    if (key.vocab == 0 or key.vocab > key.n_tot or key.num_tgs < MIN_NUM_TGS) return error.InvalidShape;
+    if (key.topk == 0 or key.topk > 32 or key.topk > key.vocab) return error.InvalidShape;
+    const bundle = try q2RerankBlkBundleFor(true, x_dtype);
+    const fc = try buildQ2RerankBlkLseFnConstants(key);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    try checkPso(pso, bundle, 256);
+    return pso;
+}
+
+/// Fail-closed request-path dispatch for prewarmed `Q2Top32RerankBlkCore` LSE rerank.
+/// Returns `Error.PipelineNotPrepared` if `prewarmQ2RerankBlkLseFc` was not called at load; never falls back.
+pub fn encodeQ2RerankBlkLseFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Q2RerankBlkSpec,
+    x_rot: Tensor,
+    wq: Tensor,
+    ws: Tensor,
+    out_v: Tensor,
+    out_i: Tensor,
+    out_max: Tensor,
+    out_sum: Tensor,
+    top_ids: Tensor,
+    top_lps: Tensor,
+) Error!void {
+    if (!spec.need_lse) return error.InvalidShape;
+    try validateQ2RerankBlk(spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
+    const bundle = try q2RerankBlkBundleFor(true, x_rot.dtype);
+    const fc = try buildQ2RerankBlkLseFnConstants(.{
+        .vocab = spec.vocab,
+        .num_tgs = spec.num_tgs,
+        .n_tot = spec.n_tot,
+        .k_dim = spec.k_dim,
+        .topk = spec.topk,
+    });
+    const pso = try cache.requireBundleFc(dev, bundle, &fc);
+    return encodeQ2RerankBlkWithPso(enc, pso, spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
+}
+
 pub fn encodeQ2RerankBlkWithPso(
     enc: *qs.Encoder, pso: qs.Pipeline, spec: Q2RerankBlkSpec,
     x_rot: Tensor, wq: Tensor, ws: Tensor, out_v: Tensor, out_i: Tensor,
@@ -523,7 +603,7 @@ pub fn encodeQ2RerankBlkWithPso(
         const facts: op_contract.Facts(Q2RerankLseArg) = .init(.{ .x_rot = x_rot.facts(), .wq = wq.facts(), .ws = ws.facts(), .out_v = out_v.facts(), .out_i = out_i.facts(), .out_max = om.facts(), .out_sum = os.facts(), .top_ids = top_ids.facts(), .top_lps = tl.facts() });
         const v = try op_contract.validate(&Q2_RERANK_LSE_CONTRACT, .metal, &facts, {});
         const root = graphs.graph_nax_int8_q2_top32_rerank_blk_lse_f16.single;
-        try enc.bindPipeline(v.ticket(), pso);
+        try fusion.params.bindSpecialized(root, enc, v.ticket(), pso, &p);
         try enc.setTensorReadOnly(x_rot, comptime bufSlot(root, "x_rot"));
         try enc.setTensorReadOnly(wq, comptime bufSlot(root, "wq"));
         try enc.setTensorReadOnly(ws, comptime bufSlot(root, "ws"));
@@ -533,7 +613,6 @@ pub fn encodeQ2RerankBlkWithPso(
         try enc.setTensorReadOnly(os, comptime bufSlot(root, "out_sum"));
         try enc.setTensor(top_ids, comptime bufSlot(root, "top_ids"));
         try enc.setTensor(tl, comptime bufSlot(root, "top_lps"));
-        try enc.setValue(graphs.Q2RerankBlkParams, &p, comptime paramsSlot(root));
         try enc.launchThreadgroups(v.ticket(), .{ 1, spec.m_rows, 1 }, .{ 256, 1, 1 });
     } else {
         const facts: op_contract.Facts(Q2RerankNoLseArg) = .init(.{ .x_rot = x_rot.facts(), .wq = wq.facts(), .ws = ws.facts(), .out_v = out_v.facts(), .out_i = out_i.facts(), .top_ids = top_ids.facts() });

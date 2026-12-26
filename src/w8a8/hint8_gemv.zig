@@ -11,11 +11,11 @@
 const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
-const bf64 = @import("w8a8_block_f64.zig");
+const bf64 = @import("w8a8_block_f64");
 const lib = @import("../root.zig");
 
 pub const SOURCE = @embedFile("hint8_gemv.metal");
-pub const HEADER = @embedFile("../mpp.metal");
+pub const HEADER = @embedFile("mpp_metal");
 pub const NARROW_SOURCE = @embedFile("hint8_nax_narrow.metal");
 pub const suite = @import("hint8_gemv_test.zig");
 

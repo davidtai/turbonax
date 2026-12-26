@@ -6,7 +6,7 @@
 //!     `I8-H<H>-RF` (`.row`: `q [N, K] i8`, `s [N] f32`) or
 //!     `I8-H<H>-B<H>F` (`.block`: `q [N, K] i8`, `s [K/H, N] f32`; single-segment `K == H` uses `[N]`).
 //!
-//! 0-ULP bit-exact with `src/pack/retrofit.zig` + `w8a8_block_f64.quantize` and verbatim v1
+//! 0-ULP bit-exact with `tests/ref/retrofit.zig` + `w8a8_block_f64.quantize` and verbatim v1
 //! `src/w8a8/hint8_convert_bank.metal` & `src/w8a8/hint8_convert_linear.metal`.
 //!
 //! ## Ordering contract

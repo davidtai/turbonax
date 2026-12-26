@@ -1,6 +1,6 @@
 # moe_route_par_core
 
-This file holds two KGDAG map cores for the HINT4L deterministic parallel MoE prefill route (`E = 256`, `TILE_BM = 32`, `TOPK = 8`, `HOT_MIN_M = 17`). Together they assign each routed pair to its expert group and build the expert tiles, tile metadata, token map and inverse pair map. `MoeRouteParPass1Core` is the per-block counting pass that writes `local_rank` and `block_hist`. `MoeRouteParCore` is the scatter pass that writes `sorted_pair`, `rmap`, `tiles`, `tile_meta` and `inv_pair`; it has a single-threadgroup mode for up to 512 pairs and a two-pass mode for 513 to 8192 pairs.
+This file holds three KGDAG map cores for the HINT4L deterministic parallel MoE prefill route (`E = 256`, `TILE_BM = 32`, `TOPK = 8`, `HOT_MIN_M = 17`). Together they assign each routed pair to its expert group and build the expert tiles, tile metadata, token map and inverse pair map. `MoeRouteParPass1Core` is the per-block counting pass that writes `local_rank` and `block_hist`. `MoeRouteParFastCore` is the single-threadgroup scatter pass (`initTypedSmem`, `.minimal_tidx`) for up to 512 pairs, and `MoeRouteParCore` is the two-pass scatter core for 513 to 8192 pairs.
 
 ## Graph
 
@@ -29,7 +29,7 @@ flowchart LR
     inds2["inds<br/>U32 [P]"]
     in2["in slot<br/>RouteParIndsLoader"]
     sp["in epilogue<br/>RouteParSinglePassHook"]
-    c2["MoeRouteParCore<br/>single pass"]
+    c2["MoeRouteParFastCore<br/>single pass"]
     st2["store slot<br/>RouteParInvStore"]
     out2["sorted_pair, rmap, tiles, tile_meta, inv_pair"]
     inds2 --> in2 --> sp --> c2 --> st2 --> out2
@@ -54,7 +54,7 @@ flowchart LR
 The hooks in `qs_hooks` in this file:
 
 - `RouteParIndsLoader` (nodes `nax_int8_route_par_inds_pass1_loader` and `nax_int8_route_par_inds_fast_loader`) and `RouteParPass2Loader` (node `nax_int8_route_par_pass2_loader`) fill `in`. They carry `kE`, `kTileBm`, `kTopK`, `kHotMinM`.
-- `RouteParSinglePassHook` (node `nax_int8_route_par_single_pass_hook`) and `RouteParTwoPassHook` (node `nax_int8_route_par_two_pass_hook`) are the loader epilogue; `kSinglePass` selects the mode of `MoeRouteParCore`.
+- `RouteParSinglePassHook` (node `nax_int8_route_par_single_pass_hook`) and `RouteParTwoPassHook` (node `nax_int8_route_par_two_pass_hook`) are the loader epilogue markers (`kSinglePass`).
 - `RouteParPass1Store` and `RouteParInvStore` are empty marker structs for `store`. The cores read and write buffers directly through `Binding`.
 
 ## Inputs and outputs
@@ -67,7 +67,7 @@ Pass 1 (`P` in 513 to 8192, `B = ceil(P / 256)`):
 | `local_rank` | U8 | `[P]` | Rank of the pair within its block and expert |
 | `block_hist` | U32 | `[B, 256]` | Count per block and expert |
 
-`MoeRouteParCore` (`P` in 1 to 512 single pass, or 513 to 8192 two pass):
+`MoeRouteParFastCore` (`P` in 1 to 512 single pass) and `MoeRouteParCore` (`P` in 513 to 8192 two pass):
 
 | Buffer | Type | Shape | Notes |
 |---|---|---|---|

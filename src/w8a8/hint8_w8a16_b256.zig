@@ -11,14 +11,14 @@
 const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
-const bf64 = @import("w8a8_block_f64.zig");
+const bf64 = @import("w8a8_block_f64");
 const host = @import("../host.zig");
 const arrays = @import("../arrays.zig");
 const hint8_gemv = @import("hint8_gemv.zig");
-const SIGN_LUT_HEADER = @import("sign_lut.zig").SIGN_LUT_HEADER;
+const SIGN_LUT_HEADER = @import("sign_lut").SIGN_LUT_HEADER;
 
 pub const SOURCE = @embedFile("hint8_w8a16_b256.metal");
-pub const HEADER = @embedFile("../mpp.metal");
+pub const HEADER = @embedFile("mpp_metal");
 pub const ROT_HEADER = HEADER ++ SIGN_LUT_HEADER;
 
 const SRC_BN64_KS2: [*:0]const u8 = "#define W8A16_MULTI3 0\n#define BM_TILE 16\n#define CB_PER_TG 2\n#define KS_PER_TG 2\n" ++ SOURCE;

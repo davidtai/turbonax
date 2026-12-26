@@ -6,7 +6,7 @@
 //!   - `L316` `hint8_moe_det_i32_fin_det5`        -> `nax_int8_moe_det_i32_fin_det5_k2048_v8_f32`
 //!
 //! For every covered row:
-//!   1. Compiles verbatim v1 `src/w8a8/hint8_moe_fused.metal` via `qs.custom_kernel.generateSource`
+//!   1. Compiles verbatim v1 `src/w8a8/hint8_moe_fused.metal` via `qmlx.custom_kernel.generateSource`
 //!      with `row.det5_* .v1_defines` and asserts `gen.fn_name_z == row.pipeline`.
 //!   2. Verifies 0-ULP bit-exact parity vs v1 with distinct sentinels and untouched guard tails
 //!      across all recorded shapes (`L154` 262144x1; `L158` M in {8, 1279, 17724}; `L316` M = 8)
@@ -25,6 +25,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const nax_int8 = @import("turbonax_nax_int8");
 const fusion_gen = @import("turbonax_fusion_generated");
 const table = @import("generated_served_dispatch_table.zig");
@@ -100,7 +101,7 @@ fn f32Ulp(x: f64) f64 {
 }
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -205,7 +206,7 @@ fn compileV1BuildTable(
     ht_stat: qs.Tensor,
 ) !V1Compiled {
     const sp = row.det5_build_table orelse return error.MissingDet5BuildTableSpec;
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = &.{ "OVF_IDX", "OVF_VAL", "OVF_CNT" },
         .output_names = &.{ "HT_KEY", "HT_VAL", "OVF_BLOOM", "HT_STAT" },
@@ -216,7 +217,7 @@ fn compileV1BuildTable(
     };
     const ins = [_]qs.Tensor{ ovf_idx, ovf_val, ovf_cnt };
     const outs = [_]qs.Tensor{ ht_key, ht_val, ovf_bloom, ht_stat };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, &ins, &outs, &.{});
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, &ins, &outs, &.{});
     errdefer gen.deinit(allocator);
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -245,7 +246,7 @@ fn compileV1Fin(
     const out_dt = try parseDType(sp.out_t);
     const in_names_sh = [_][]const u8{ "Y_ACC", "HT_KEY", "HT_VAL", "OVF_BLOOM", "HT_STAT", "SHARED", "GATE" };
     const in_names_nosh = [_][]const u8{ "Y_ACC", "HT_KEY", "HT_VAL", "OVF_BLOOM", "HT_STAT" };
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = if (sp.with_shared) &in_names_sh else &in_names_nosh,
         .output_names = &.{"Y"},
@@ -255,7 +256,7 @@ fn compileV1Fin(
         .math_mode = toQsMathMode(row.math_mode),
     };
     var in_buf: [7]qs.Tensor = undefined;
-    var targs_buf: [4]qs.custom_kernel.TemplateBinding = undefined;
+    var targs_buf: [4]qmlx.custom_kernel.TemplateBinding = undefined;
     const ins: []const qs.Tensor = if (sp.with_shared) blk: {
         in_buf[0] = y_acc;
         in_buf[1] = ht_key;
@@ -273,7 +274,7 @@ fn compileV1Fin(
         in_buf[4] = ht_stat;
         break :blk in_buf[0..5];
     };
-    const targs: []const qs.custom_kernel.TemplateBinding = if (sp.with_shared) blk: {
+    const targs: []const qmlx.custom_kernel.TemplateBinding = if (sp.with_shared) blk: {
         const sh_dt = try parseDType(sp.sh_t);
         targs_buf[0] = .{ .name = "OUT_T", .value = .{ .dtype = out_dt } };
         targs_buf[1] = .{ .name = "SH_T", .value = .{ .dtype = sh_dt } };
@@ -287,7 +288,7 @@ fn compileV1Fin(
         break :blk targs_buf[0..3];
     };
     const outs = [_]qs.Tensor{y_out};
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, &outs, targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, &outs, targs);
     errdefer gen.deinit(allocator);
     if (check_pipeline_name) try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -744,7 +745,7 @@ fn encodeBuildTableV1(
 ) !void {
     const ins = [_]qs.Tensor{ ovf_idx, ovf_val, ovf_cnt };
     const outs = [_]qs.Tensor{ ht_key, ht_val, ovf_bloom, ht_stat };
-    try qs.custom_kernel.dispatchPsoRw(
+    try qmlx.custom_kernel.dispatchPsoRw(
         ctx.dev,
         &ctx.pipelines,
         enc,
@@ -836,7 +837,7 @@ fn encodeFinV1(
         break :blk in_buf[0..5];
     };
     const outs = [_]qs.Tensor{y_out};
-    try qs.custom_kernel.dispatchPsoRw(
+    try qmlx.custom_kernel.dispatchPsoRw(
         ctx.dev,
         &ctx.pipelines,
         enc,
@@ -1601,7 +1602,7 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
                 0xB000 + si * 17 + @as(u64, if (sp.with_shared) 0 else 500),
             );
 
-            var v1_fin = try compileV1Fin(allocator, &ctx, row, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v1.view, m_syn >= qs.custom_kernel.MAX_CONSTANT_ARRAY_SIZE or !sp.with_shared);
+            var v1_fin = try compileV1Fin(allocator, &ctx, row, y_acc, hk, hv, bl, st, sh_opt, gt_opt, y_v1.view, m_syn >= qmlx.custom_kernel.MAX_CONSTANT_ARRAY_SIZE or !sp.with_shared);
             defer v1_fin.deinit(allocator);
 
             // Cycle through stat modes: 0 (fast no-ovf), 1 (sparse hits + false positives + linear probe), 2 (qNaN overflow).

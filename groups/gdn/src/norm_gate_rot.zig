@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
 const graphs = @import("graphs.zig");
 const common = @import("common.zig");
@@ -159,6 +160,102 @@ pub const NORM_GATE_ROT_CONTRACT: op_contract.OpContract(NormGateRotArg, common.
     .dims = validateNormGateRotDims,
 };
 
+pub const NormGateRotFcKey = struct {
+    hv: u32,
+    z_off: u32,
+    z_stride: u32,
+    eps_bits: u32,
+};
+
+pub fn buildNormGateRotFnConstants(key: NormGateRotFcKey) qs.Error!qs.FnConstants {
+    const root = graphs.graph_gdn_norm_gate_rot_bf16.single;
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "hv", &fc, key.hv);
+    try fusion.params.putFnConst(root, "z_off", &fc, key.z_off);
+    try fusion.params.putFnConst(root, "z_stride", &fc, key.z_stride);
+    try fusion.params.putFnConst(root, "eps_bits", &fc, key.eps_bits);
+    return fc;
+}
+
+/// Pre-compiles and caches the `(hv, z_off, z_stride, eps_bits)`-specialized `GdnNormGateRotCore`
+/// Metal pipeline at model load.
+pub fn prewarmNormGateRotFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    key: NormGateRotFcKey,
+) common.DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (key.hv < 2 or (key.hv & 1) != 0) return error.InvalidShape;
+    if ((key.z_off & 3) != 0 or (key.z_stride & 3) != 0) return error.InvalidShape;
+    const row_dim = @as(u64, key.hv) * SUPPORTED_DV;
+    if (@as(u64, key.z_stride) < @as(u64, key.z_off) + row_dim) return error.InvalidShape;
+    const eps: f32 = @bitCast(key.eps_bits);
+    if (!std.math.isFinite(eps) or eps < 0.0) return error.InvalidShape;
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = fusion_gen.gdn_norm_gate_rot_bf16_metal_fn,
+        .msl_source = fusion_gen.gdn_norm_gate_rot_bf16_metal_msl,
+        .math_mode = fusion_gen.gdn_norm_gate_rot_bf16_metal_math_mode,
+    };
+    const fc = try buildNormGateRotFnConstants(key);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
+    return pso;
+}
+
+fn dispatchNormGateRotValidated(
+    comptime require_fc: bool,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    v: anytype,
+    spec: NormGateRotSpec,
+) common.DispatchError!common.DispatchResult {
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = fusion_gen.gdn_norm_gate_rot_bf16_metal_fn,
+        .msl_source = fusion_gen.gdn_norm_gate_rot_bf16_metal_msl,
+        .math_mode = fusion_gen.gdn_norm_gate_rot_bf16_metal_math_mode,
+    };
+    const root = graphs.graph_gdn_norm_gate_rot_bf16.single;
+    const p: graphs.NormGateRotParams = .{
+        .hv = v.dims.hv,
+        .z_off = v.dims.z_off,
+        .z_stride = v.dims.z_stride,
+        .eps_bits = v.dims.eps_bits,
+    };
+    const grid: [3]u32 = .{ v.dims.hv / 2, v.dims.m_rows, 1 };
+    const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
+
+    const pso = if (comptime require_fc) blk: {
+        const fc = try buildNormGateRotFnConstants(.{
+            .hv = v.dims.hv,
+            .z_off = v.dims.z_off,
+            .z_stride = v.dims.z_stride,
+            .eps_bits = v.dims.eps_bits,
+        });
+        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        try enc.bindPipeline(v.ticket(), pso_rt);
+        try enc.setValue(graphs.NormGateRotParams, &p, comptime common.paramsSlot(root));
+        break :blk pso_rt;
+    };
+    const metrics: common.PsoMetrics = .{
+        .max_total_threads_per_threadgroup = pso.max_tg_threads,
+        .thread_execution_width = pso.simd_width,
+        .static_tg_memory_bytes = 0,
+    };
+    if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
+    if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
+
+    try enc.setTensorReadOnly(spec.y_in, comptime common.bufSlot(root, "y"));
+    try enc.setTensorReadOnly(spec.z_buf, comptime common.bufSlot(root, "z_buf"));
+    try enc.setTensorReadOnly(spec.norm_w, comptime common.bufSlot(root, "norm_w"));
+    try enc.setTensor(spec.x_rot_out, comptime common.bufSlot(root, "x_rot"));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
+}
+
+/// Encodes unspecialized runtime-Params `gdn_norm_gate_rot_bf16`.
 pub fn encodeNormGateRot(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -176,38 +273,29 @@ pub fn encodeNormGateRot(
         .z_off = spec.z_off,
         .eps = spec.eps,
     });
-    const bundle: qs.KernelBundle = .{
-        .fn_name_z = fusion_gen.gdn_norm_gate_rot_bf16_metal_fn,
-        .msl_source = fusion_gen.gdn_norm_gate_rot_bf16_metal_msl,
-        .math_mode = fusion_gen.gdn_norm_gate_rot_bf16_metal_math_mode,
-    };
-    const pso = try cache.getOrCompileBundle(dev, bundle);
-    const metrics: common.PsoMetrics = .{
-        .max_total_threads_per_threadgroup = pso.max_tg_threads,
-        .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = 0,
-    };
-    if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
-    if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
+    return dispatchNormGateRotValidated(false, dev, cache, enc, v, spec);
+}
 
-    const root = graphs.graph_gdn_norm_gate_rot_bf16.single;
-    const p: graphs.NormGateRotParams = .{
-        .hv = v.dims.hv,
-        .z_off = v.dims.z_off,
-        .z_stride = v.dims.z_stride,
-        .eps_bits = v.dims.eps_bits,
-    };
-    const grid: [3]u32 = .{ SUPPORTED_HV / 2, v.dims.m_rows, 1 };
-    const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
-
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(spec.y_in, comptime common.bufSlot(root, "y"));
-    try enc.setTensorReadOnly(spec.z_buf, comptime common.bufSlot(root, "z_buf"));
-    try enc.setTensorReadOnly(spec.norm_w, comptime common.bufSlot(root, "norm_w"));
-    try enc.setTensor(spec.x_rot_out, comptime common.bufSlot(root, "x_rot"));
-    try enc.setValue(graphs.NormGateRotParams, &p, comptime common.paramsSlot(root));
-    try enc.launchThreadgroups(v.ticket(), grid, tg);
-    return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
+/// Fail-closed request-path dispatch for prewarmed `gdn_norm_gate_rot_bf16`.
+/// Returns `Error.PipelineNotPrepared` if missing; never falls back.
+pub fn encodeNormGateRotFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: NormGateRotSpec,
+) common.DispatchError!common.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts: op_contract.Facts(NormGateRotArg) = .init(.{
+        .y = spec.y_in.facts(),
+        .z_buf = spec.z_buf.facts(),
+        .norm_w = spec.norm_w.facts(),
+        .x_rot = spec.x_rot_out.facts(),
+    });
+    const v = try op_contract.validate(&NORM_GATE_ROT_CONTRACT, .metal, &facts, .{
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    });
+    return dispatchNormGateRotValidated(true, dev, cache, enc, v, spec);
 }
 
 fn validateNormGateRotGenericDims(
@@ -293,7 +381,7 @@ pub const NORM_GATE_ROT_GENERIC_CONTRACT: op_contract.OpContract(NormGateRotArg,
     .dims = validateNormGateRotGenericDims,
 };
 
-/// Encodes `gdn_norm_gate_rot_bf16` for arbitrary even `HV >= 2`, `M >= 1`, and `z_off`/`z_stride`.
+/// Encodes unspecialized `gdn_norm_gate_rot_bf16` for arbitrary even `HV >= 2`, `M >= 1`, and `z_off`/`z_stride`.
 pub fn encodeNormGateRotGeneric(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -311,38 +399,29 @@ pub fn encodeNormGateRotGeneric(
         .z_off = spec.z_off,
         .eps = spec.eps,
     });
-    const bundle: qs.KernelBundle = .{
-        .fn_name_z = fusion_gen.gdn_norm_gate_rot_bf16_metal_fn,
-        .msl_source = fusion_gen.gdn_norm_gate_rot_bf16_metal_msl,
-        .math_mode = fusion_gen.gdn_norm_gate_rot_bf16_metal_math_mode,
-    };
-    const pso = try cache.getOrCompileBundle(dev, bundle);
-    const metrics: common.PsoMetrics = .{
-        .max_total_threads_per_threadgroup = pso.max_tg_threads,
-        .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = 0,
-    };
-    if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
-    if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
+    return dispatchNormGateRotValidated(false, dev, cache, enc, v, spec);
+}
 
-    const root = graphs.graph_gdn_norm_gate_rot_bf16.single;
-    const p: graphs.NormGateRotParams = .{
-        .hv = v.dims.hv,
-        .z_off = v.dims.z_off,
-        .z_stride = v.dims.z_stride,
-        .eps_bits = v.dims.eps_bits,
-    };
-    const grid: [3]u32 = .{ v.dims.hv / 2, v.dims.m_rows, 1 };
-    const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
-
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(spec.y_in, comptime common.bufSlot(root, "y"));
-    try enc.setTensorReadOnly(spec.z_buf, comptime common.bufSlot(root, "z_buf"));
-    try enc.setTensorReadOnly(spec.norm_w, comptime common.bufSlot(root, "norm_w"));
-    try enc.setTensor(spec.x_rot_out, comptime common.bufSlot(root, "x_rot"));
-    try enc.setValue(graphs.NormGateRotParams, &p, comptime common.paramsSlot(root));
-    try enc.launchThreadgroups(v.ticket(), grid, tg);
-    return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
+/// Fail-closed request-path dispatch for prewarmed `gdn_norm_gate_rot_bf16` over the generic domain.
+/// Returns `Error.PipelineNotPrepared` if missing; never falls back.
+pub fn encodeNormGateRotGenericFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: NormGateRotSpec,
+) common.DispatchError!common.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts: op_contract.Facts(NormGateRotArg) = .init(.{
+        .y = spec.y_in.facts(),
+        .z_buf = spec.z_buf.facts(),
+        .norm_w = spec.norm_w.facts(),
+        .x_rot = spec.x_rot_out.facts(),
+    });
+    const v = try op_contract.validate(&NORM_GATE_ROT_GENERIC_CONTRACT, .metal, &facts, .{
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    });
+    return dispatchNormGateRotValidated(true, dev, cache, enc, v, spec);
 }
 
 test "gdn/norm_gate_rot: generic runtime-shape contract accepts arbitrary even HV and M" {

@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
 const graphs = @import("graphs.zig");
 const common = @import("common.zig");
@@ -215,7 +216,57 @@ fn bundleFor(bm: u32, with_inj: bool) qs.KernelBundle {
     };
 }
 
-pub fn encodeHcL2U2v(
+pub fn buildHcL2U2vFnConstants(with_inj: bool, n_parts: u32, inj_dim2: u32) qs.Error!qs.FnConstants {
+    comptime {
+        for ([_]fusion.tree.Root{
+            graphs.graph_hc_l2_u2v_bm1.single,
+            graphs.graph_hc_l2_u2v_bm8.single,
+        }) |r| {
+            if (fusion.params.fnConstSlot(r, "n_parts") != 0) {
+                @compileError("HcL2U2vCore (no_inj) fn_const_params slot mismatch");
+            }
+        }
+        for ([_]fusion.tree.Root{
+            graphs.graph_hc_l2_u2v_bm1_inj.single,
+            graphs.graph_hc_l2_u2v_bm8_inj.single,
+        }) |r| {
+            if (fusion.params.fnConstSlot(r, "n_parts") != 0 or fusion.params.fnConstSlot(r, "inj_dim2") != 1) {
+                @compileError("HcL2U2vCore (with_inj) fn_const_params slot mismatch");
+            }
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    if (with_inj) {
+        try fusion.params.putFnConst(graphs.graph_hc_l2_u2v_bm1_inj.single, "n_parts", &fc, n_parts);
+        try fusion.params.putFnConst(graphs.graph_hc_l2_u2v_bm1_inj.single, "inj_dim2", &fc, inj_dim2);
+    } else {
+        try fusion.params.putFnConst(graphs.graph_hc_l2_u2v_bm1.single, "n_parts", &fc, n_parts);
+    }
+    return fc;
+}
+
+/// Pre-compiles and caches the `(n_parts[, inj_dim2])`-specialized `HcL2U2vCore` Metal pipeline
+/// for `(bm, with_inj)` at model load.
+pub fn prewarmHcL2U2vFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    bm: u32,
+    with_inj: bool,
+    n_parts: u32,
+    inj_dim2: u32,
+) common.DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (bm == 0 or bm > graphs.SUPPORTED_L2_MAX_BM) return error.InvalidShape;
+    if (n_parts != SUPPORTED_HC or (with_inj and inj_dim2 != SUPPORTED_HC)) return error.InvalidShape;
+    const bundle = bundleFor(bm, with_inj);
+    const fc = try buildHcL2U2vFnConstants(with_inj, n_parts, inj_dim2);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
+    return pso;
+}
+
+fn encodeHcL2U2vImpl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -234,22 +285,21 @@ pub fn encodeHcL2U2v(
     const v = try op_contract.validate(&HC_L2_U2V_CONTRACT, .metal, &facts, spec.bm_override);
     const d = v.dims;
     const bundle = bundleFor(d.bm, d.with_inj);
-    const pso = try cache.getOrCompileBundle(dev, bundle);
-    const metrics: common.PsoMetrics = .{
-        .max_total_threads_per_threadgroup = pso.max_tg_threads,
-        .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = d.bm * 256 * 2,
-    };
-    if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
-    if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
-
     const p: graphs.HcL2U2vParams = .{ .n_parts = d.n_parts, .inj_dim2 = d.inj_dim2 };
     const grid: [3]u32 = .{ GRID_X_TGS, d.m_rows / d.bm, 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
 
-    try enc.bindPipeline(v.ticket(), pso);
-    if (d.with_inj) {
+    const pso = if (d.with_inj) blk: {
         const root = graphs.graph_hc_l2_u2v_bm1_inj.single;
+        const pso_sel = if (comptime require_fc) fc_blk: {
+            const fc = try buildHcL2U2vFnConstants(true, d.n_parts, d.inj_dim2);
+            break :fc_blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
+        } else rt_blk: {
+            const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+            try enc.bindPipeline(v.ticket(), pso_rt);
+            try enc.setValue(graphs.HcL2U2vParams, &p, comptime common.paramsSlot(root));
+            break :rt_blk pso_rt;
+        };
         try enc.setTensorReadOnly(spec.down_part, comptime common.bufSlot(root, "down_part"));
         try enc.setTensorReadOnly(spec.up_q, comptime common.bufSlot(root, "up_q"));
         try enc.setTensorReadOnly(spec.up_s, comptime common.bufSlot(root, "up_s"));
@@ -257,16 +307,32 @@ pub fn encodeHcL2U2v(
         try enc.setTensorReadOnly(spec.inj_part.?, comptime common.bufSlot(root, "inj_part"));
         try enc.setTensor(spec.mixed, comptime common.bufSlot(root, "mixed"));
         try enc.setTensor(spec.inj.?, comptime common.bufSlot(root, "inj"));
-        try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime common.paramsSlot(root));
-    } else {
+        break :blk pso_sel;
+    } else blk: {
         const root = graphs.graph_hc_l2_u2v_bm1.single;
+        const pso_sel = if (comptime require_fc) fc_blk: {
+            const fc = try buildHcL2U2vFnConstants(false, d.n_parts, 0);
+            break :fc_blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
+        } else rt_blk: {
+            const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+            try enc.bindPipeline(v.ticket(), pso_rt);
+            try enc.setValue(graphs.HcL2U2vParams, &p, comptime common.paramsSlot(root));
+            break :rt_blk pso_rt;
+        };
         try enc.setTensorReadOnly(spec.down_part, comptime common.bufSlot(root, "down_part"));
         try enc.setTensorReadOnly(spec.up_q, comptime common.bufSlot(root, "up_q"));
         try enc.setTensorReadOnly(spec.up_s, comptime common.bufSlot(root, "up_s"));
         try enc.setTensorReadOnly(spec.n4, comptime common.bufSlot(root, "n4"));
         try enc.setTensor(spec.mixed, comptime common.bufSlot(root, "mixed"));
-        try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime common.paramsSlot(root));
-    }
+        break :blk pso_sel;
+    };
+    const metrics: common.PsoMetrics = .{
+        .max_total_threads_per_threadgroup = pso.max_tg_threads,
+        .thread_execution_width = pso.simd_width,
+        .static_tg_memory_bytes = d.bm * 256 * 2,
+    };
+    if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
+    if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
     try enc.launchThreadgroups(v.ticket(), grid, tg);
 
     return .{
@@ -275,6 +341,27 @@ pub fn encodeHcL2U2v(
         .tg = tg,
         .metrics = metrics,
     };
+}
+
+/// Encodes unspecialized runtime-Params `HcL2U2vCore`.
+pub fn encodeHcL2U2v(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: HcL2U2vSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeHcL2U2vImpl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed request-path dispatch for prewarmed `(n_parts, inj_dim2)`-specialized `HcL2U2vCore`.
+/// Returns `Error.PipelineNotPrepared` if missing; never falls back.
+pub fn encodeHcL2U2vFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: HcL2U2vSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeHcL2U2vImpl(true, dev, cache, enc, spec);
 }
 
 test "hc l2_u2v contract: validates BM=1..8 with/without inj and rejects bad bm or partial inj" {
