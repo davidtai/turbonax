@@ -869,8 +869,8 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
                     },
                     .{
                         .name = "M8_dedup_gu_routed_collision_mask",
-                        .needle = "if ((match_mask & 0x000000000000FF00ull) != 0ull) row_mask |= 0x02u;",
-                        .repl = "if ((match_mask & 0x000000000000FF00ull) != 0ull) row_mask |= 0x00u;",
+                        .needle = "if ((mm_lo & 0x0000FF00u) != 0u) row_mask |= 0x02u;",
+                        .repl = "if ((mm_lo & 0x0000FF00u) != 0u) row_mask |= 0x00u;",
                     },
                 };
                 for (gu_dedup_mutants) |mut| {

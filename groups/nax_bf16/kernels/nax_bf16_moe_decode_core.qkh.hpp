@@ -463,6 +463,19 @@ struct MlxMoeDecodeSwigluStore {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE void store_bf16_pair(
+        bfloat sw0,
+        bfloat sw1,
+        device bfloat* yp
+    ) {
+        if ((reinterpret_cast<uint64_t>(yp) & uint64_t(3)) == uint64_t(0)) {
+            *reinterpret_cast<device metal::vec<bfloat, 2>*>(yp) = metal::vec<bfloat, 2>(sw0, sw1);
+        } else {
+            yp[0] = sw0;
+            yp[1] = sw1;
+        }
+    }
+
     template <int RPS>
     static QS_DEVICE QS_FORCEINLINE void store_swiglu(
         float4 result,
@@ -471,8 +484,9 @@ struct MlxMoeDecodeSwigluStore {
     ) {
         QS_STATIC_ASSERT(RPS == 2, "MlxMoeDecodeSwigluStore expects RPS == 2");
         if (simd_lid == 0u) {
-            yp[0] = ::qs_moe_dec_detail::MlxMath::swiglu_bf16(result.x, result.z);
-            yp[1] = ::qs_moe_dec_detail::MlxMath::swiglu_bf16(result.y, result.w);
+            const bfloat sw0 = ::qs_moe_dec_detail::MlxMath::swiglu_bf16(result.x, result.z);
+            const bfloat sw1 = ::qs_moe_dec_detail::MlxMath::swiglu_bf16(result.y, result.w);
+            store_bf16_pair(sw0, sw1, yp);
         }
     }
 
@@ -524,9 +538,8 @@ struct MlxMoeDecodeSwigluStore {
             while (m != 0u) {
                 const uint s = metal::ctz(m);
                 m &= (m - 1u);
-                device bfloat* yp = y_row + static_cast<size_t>(s) * static_cast<size_t>(NI) + static_cast<size_t>(out_row);
-                yp[0] = sw0;
-                yp[1] = sw1;
+                const uint off = s * static_cast<uint>(NI) + static_cast<uint>(out_row);
+                store_bf16_pair(sw0, sw1, y_row + off);
             }
         }
     }
@@ -542,19 +555,21 @@ struct MlxMoeDecodeSwigluStore {
         uint simd_lid
     ) {
         if (simd_lid != 0u) return;
-        const uint b0 = static_cast<uint>(match_mask & 0xFFull);
-        const uint b1 = static_cast<uint>((match_mask >> 8) & 0xFFull);
-        const uint b2 = static_cast<uint>((match_mask >> 16) & 0xFFull);
-        const uint b3 = static_cast<uint>((match_mask >> 24) & 0xFFull);
+        const uint lo = static_cast<uint>(match_mask);
+        const uint hi = static_cast<uint>(match_mask >> 32u);
+        const uint b0 = lo & 0xFFu;
+        const uint b1 = (lo >> 8u) & 0xFFu;
+        const uint b2 = (lo >> 16u) & 0xFFu;
+        const uint b3 = (lo >> 24u) & 0xFFu;
         if (b0) store_swiglu_slots<RPS>(res.m0, y_win + 0u * y_stride, NI, out_row, b0, 0u);
         if (b1) store_swiglu_slots<RPS>(res.m1, y_win + 1u * y_stride, NI, out_row, b1, 0u);
         if (b2) store_swiglu_slots<RPS>(res.m2, y_win + 2u * y_stride, NI, out_row, b2, 0u);
         if (b3) store_swiglu_slots<RPS>(res.m3, y_win + 3u * y_stride, NI, out_row, b3, 0u);
-        if ((match_mask >> 32) != 0ull) {
-            const uint b4 = static_cast<uint>((match_mask >> 32) & 0xFFull);
-            const uint b5 = static_cast<uint>((match_mask >> 40) & 0xFFull);
-            const uint b6 = static_cast<uint>((match_mask >> 48) & 0xFFull);
-            const uint b7 = static_cast<uint>((match_mask >> 56) & 0xFFull);
+        if (hi != 0u) {
+            const uint b4 = hi & 0xFFu;
+            const uint b5 = (hi >> 8u) & 0xFFu;
+            const uint b6 = (hi >> 16u) & 0xFFu;
+            const uint b7 = (hi >> 24u) & 0xFFu;
             if (b4) store_swiglu_slots<RPS>(res.m4, y_win + 4u * y_stride, NI, out_row, b4, 0u);
             if (b5) store_swiglu_slots<RPS>(res.m5, y_win + 5u * y_stride, NI, out_row, b5, 0u);
             if (b6) store_swiglu_slots<RPS>(res.m6, y_win + 6u * y_stride, NI, out_row, b6, 0u);
@@ -917,8 +932,9 @@ struct MlxAffineMoeDecodeGateUpCore {
                 const uint ns_blocks = static_cast<uint>(NS / ROWS);
                 const uint sh_tgs = ns_blocks * num_wins;
                 if (b_u < sh_tgs) {
-                    const uint win = (num_wins == 1u) ? 0u : (b_u % num_wins);
-                    const uint sb = (num_wins == 1u) ? b_u : (b_u / num_wins);
+                    const uint win_shift = num_wins - 1u;
+                    const uint win = b_u & win_shift;
+                    const uint sb = b_u >> win_shift;
                     const uint row_base = win << 3;
                     const uint win_m = (M - row_base < 8u) ? (M - row_base) : 8u;
                     const uint row_mask = (1u << win_m) - 1u;
@@ -965,15 +981,17 @@ struct MlxAffineMoeDecodeGateUpCore {
             );
             if (static_cast<uint>(metal::ctz(match_mask)) != local_pair) return;
 
+            const uint mm_lo = static_cast<uint>(match_mask);
+            const uint mm_hi = static_cast<uint>(match_mask >> 32u);
             uint row_mask = 0u;
-            if ((match_mask & 0x00000000000000FFull) != 0ull) row_mask |= 0x01u;
-            if ((match_mask & 0x000000000000FF00ull) != 0ull) row_mask |= 0x02u;
-            if ((match_mask & 0x0000000000FF0000ull) != 0ull) row_mask |= 0x04u;
-            if ((match_mask & 0x00000000FF000000ull) != 0ull) row_mask |= 0x08u;
-            if ((match_mask & 0x000000FF00000000ull) != 0ull) row_mask |= 0x10u;
-            if ((match_mask & 0x0000FF0000000000ull) != 0ull) row_mask |= 0x20u;
-            if ((match_mask & 0x00FF000000000000ull) != 0ull) row_mask |= 0x40u;
-            if ((match_mask & 0xFF00000000000000ull) != 0ull) row_mask |= 0x80u;
+            if ((mm_lo & 0x000000FFu) != 0u) row_mask |= 0x01u;
+            if ((mm_lo & 0x0000FF00u) != 0u) row_mask |= 0x02u;
+            if ((mm_lo & 0x00FF0000u) != 0u) row_mask |= 0x04u;
+            if ((mm_lo & 0xFF000000u) != 0u) row_mask |= 0x08u;
+            if ((mm_hi & 0x000000FFu) != 0u) row_mask |= 0x10u;
+            if ((mm_hi & 0x0000FF00u) != 0u) row_mask |= 0x20u;
+            if ((mm_hi & 0x00FF0000u) != 0u) row_mask |= 0x40u;
+            if ((mm_hi & 0xFF000000u) != 0u) row_mask |= 0x80u;
 
             const int out_row = static_cast<int>(ni_blk) * ROWS + static_cast<int>(simd_gid) * RPS;
             const size_t expert = static_cast<size_t>(expert_u);
@@ -992,7 +1010,7 @@ struct MlxAffineMoeDecodeGateUpCore {
                     x_win + static_cast<size_t>(local_r) * static_cast<size_t>(K),
                     K, simd_lid
                 );
-                const uint slot_byte = static_cast<uint>((match_mask >> (local_r << 3)) & 0xFFull);
+                const uint slot_byte = static_cast<uint>((match_mask >> (local_r << 3)) & uint64_t(0xFF));
                 Store::template store_swiglu_slots<RPS>(
                     res, y_win + static_cast<size_t>(local_r) * y_stride, NI, out_row, slot_byte, simd_lid
                 );
@@ -1101,8 +1119,7 @@ struct MlxAffineMoeDecodeDownCombineCore {
         int s,
         float4 val
     ) {
-        const size_t base = (static_cast<size_t>(r) * static_cast<size_t>(npart) + static_cast<size_t>(s)) *
-            static_cast<size_t>(RPS);
+        const uint base = (r * static_cast<uint>(npart) + static_cast<uint>(s)) * static_cast<uint>(RPS);
         part[base + 0u] = static_cast<bfloat>(val.x);
         if constexpr (RPS >= 2) part[base + 1u] = static_cast<bfloat>(val.y);
         if constexpr (RPS >= 3) part[base + 2u] = static_cast<bfloat>(val.z);
@@ -1133,7 +1150,7 @@ struct MlxAffineMoeDecodeDownCombineCore {
         uint64_t remaining = (win_pairs == 64u) ? ~uint64_t(0) : ((uint64_t(1) << win_pairs) - uint64_t(1));
         uint unique_idx = 0u;
 
-        while (remaining != 0ull) {
+        while (remaining != uint64_t(0)) {
             const uint p_first = static_cast<uint>(metal::ctz(remaining));
             const uint32_t expert_u = (p_first < 32u)
                 ? metal::simd_shuffle(e_lo, static_cast<ushort>(p_first))
@@ -1146,9 +1163,9 @@ struct MlxAffineMoeDecodeDownCombineCore {
 
             if (expert_u >= E) {
                 if (slot == 0 && simd_lid == 0u) {
-                    while (pair_mask != 0ull) {
+                    while (pair_mask != uint64_t(0)) {
                         const uint p = static_cast<uint>(metal::ctz(pair_mask));
-                        pair_mask &= (pair_mask - 1ull);
+                        pair_mask &= (pair_mask - uint64_t(1));
                         store_part_slot<RPS>(part, p >> 3, NPART, static_cast<int>(p & 7u), float4(0.0f));
                     }
                 }
@@ -1162,7 +1179,7 @@ struct MlxAffineMoeDecodeDownCombineCore {
             const size_t expert = static_cast<size_t>(expert_u);
             const size_t w_row = expert * static_cast<size_t>(N) + static_cast<size_t>(out_row);
 
-            if (pair_mask == (1ull << p_first)) {
+            if (pair_mask == (uint64_t(1) << p_first)) {
                 const uint r = p_first >> 3;
                 const uint s = p_first & 7u;
                 const float4 res = RoutedLoader::template qmv_rows<ROUTED_FAST, RPS, 0>(
@@ -1177,17 +1194,17 @@ struct MlxAffineMoeDecodeDownCombineCore {
                 continue;
             }
 
-            while (pair_mask != 0ull) {
+            while (pair_mask != uint64_t(0)) {
                 uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u, p4 = 0u, p5 = 0u, p6 = 0u, p7 = 0u;
-                p0 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - 1ull);
+                p0 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - uint64_t(1));
                 uint cnt = 1u;
-                if (pair_mask != 0ull) { p1 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - 1ull); cnt = 2u; }
-                if (pair_mask != 0ull) { p2 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - 1ull); cnt = 3u; }
-                if (pair_mask != 0ull) { p3 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - 1ull); cnt = 4u; }
-                if (pair_mask != 0ull) { p4 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - 1ull); cnt = 5u; }
-                if (pair_mask != 0ull) { p5 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - 1ull); cnt = 6u; }
-                if (pair_mask != 0ull) { p6 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - 1ull); cnt = 7u; }
-                if (pair_mask != 0ull) { p7 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - 1ull); cnt = 8u; }
+                if (pair_mask != uint64_t(0)) { p1 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - uint64_t(1)); cnt = 2u; }
+                if (pair_mask != uint64_t(0)) { p2 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - uint64_t(1)); cnt = 3u; }
+                if (pair_mask != uint64_t(0)) { p3 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - uint64_t(1)); cnt = 4u; }
+                if (pair_mask != uint64_t(0)) { p4 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - uint64_t(1)); cnt = 5u; }
+                if (pair_mask != uint64_t(0)) { p5 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - uint64_t(1)); cnt = 6u; }
+                if (pair_mask != uint64_t(0)) { p6 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - uint64_t(1)); cnt = 7u; }
+                if (pair_mask != uint64_t(0)) { p7 = static_cast<uint>(metal::ctz(pair_mask)); pair_mask &= (pair_mask - uint64_t(1)); cnt = 8u; }
 
                 const uint32_t o0 = static_cast<uint32_t>((p0 >> 3) * x_stride + (p0 & 7u) * static_cast<size_t>(K));
                 const uint32_t o1 = static_cast<uint32_t>((p1 >> 3) * x_stride + (p1 & 7u) * static_cast<size_t>(K));
@@ -1260,8 +1277,9 @@ struct MlxAffineMoeDecodeDownCombineCore {
 
             const uint tgy = QS_BLOCK_IDX_Y();
             const uint num_wins = (M + 7u) >> 3;
-            const uint win = (num_wins == 1u) ? 0u : (tgy % num_wins);
-            const int out_row = static_cast<int>((num_wins == 1u) ? tgy : (tgy / num_wins)) * RPS;
+            const uint win_shift = num_wins - 1u;
+            const uint win = tgy & win_shift;
+            const int out_row = static_cast<int>(tgy >> win_shift) * RPS;
             if (out_row >= N) return;
 
             const uint row_base = win << 3;
@@ -1316,7 +1334,7 @@ struct MlxAffineMoeDecodeDownCombineCore {
                     static_cast<size_t>(window_row) * static_cast<size_t>(TOPK);
                 const int h = out_row + static_cast<int>(simd_lid);
                 Store::template combine_and_store<TOPK, RPS>(
-                    b, part + static_cast<size_t>(r) * static_cast<size_t>(NPART * RPS),
+                    b, part + r * static_cast<uint>(NPART * RPS),
                     x_row, scores_row, window_row, K, KS, N, h, simd_lid
                 );
             }
