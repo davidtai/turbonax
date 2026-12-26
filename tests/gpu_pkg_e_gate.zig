@@ -12,9 +12,15 @@ const harness = @import("gpu_gate_harness.zig");
 const gen = @import("turbonax_fusion_generated");
 const nax_bf16 = @import("turbonax_nax_bf16");
 const hc = @import("turbonax_hc");
+const quant = @import("turbonax_quant");
+const sign_lut = @import("sign_lut");
 
 const v1_bf16_moe = @embedFile("v1_bf16_moe_metal");
 const v1_ple = @embedFile("v1_ple_metal");
+const v1_rq = @embedFile("v1_rq_metal");
+const v1_w8a8_quant = @embedFile("v1_w8a8_quant_metal");
+const v1_hint8_gemv = @embedFile("v1_hint8_gemv_metal");
+const v1_hint8_nax_narrow = @embedFile("v1_hint8_nax_narrow_metal");
 
 const CompiledV1 = struct {
     gen: qs.custom_kernel.GeneratedKernel,
@@ -893,6 +899,414 @@ test "gpu-pkg-e-parity: 2 ple_ext ALL 26 graphs (modes 1/2/3/4/6) + ROW_MAP + ke
 }
 
 // ============================================================================
+// 3. Quant (`rq.metal`, `hint8_nax_narrow` NARROW_OP 2, `w8a8_quant.metal`,
+//    `hint8_gemv.metal` STEP 1: ALL 52 new + 3 existing ROT_GEN graphs + mutants)
+// ============================================================================
+
+fn fillSignTable(t: qs.Tensor) void {
+    const s = t.hostSlice(f32).?;
+    for (s, 0..) |*v, k| {
+        v.* = if (sign_lut.splitmixSignBit(@intCast(k)) == 0) 1.0 else -1.0;
+    }
+}
+
+fn runSmallMRfCase(
+    alloc: std.mem.Allocator,
+    ctx: *qs.Context,
+    arena: *qs.Arena,
+    label: []const u8,
+    x_dt: qs.DType,
+    m: u32,
+    k: u32,
+    seed: u64,
+) !void {
+    const x = try allocZero(arena, &.{ m, k }, x_dt);
+    const q1 = try allocZero(arena, &.{ m, k }, .int8);
+    const s1 = try allocZero(arena, &.{m}, .float32);
+    const q2 = try allocZero(arena, &.{ m, k }, .int8);
+    const s2 = try allocZero(arena, &.{m}, .float32);
+    fillFloatByDType(x, seed, 2.0);
+
+    const nb = k / 256;
+    const nsg_q: u32 = if (nb <= 16) nb else 16;
+    const v1_ins = [_]qs.Tensor{x};
+    const v1_outs = [_]qs.Tensor{ q1, s1 };
+    const targs = [_]qs.custom_kernel.TemplateBinding{
+        .{ .name = "K", .value = .{ .int = @intCast(k) } },
+        .{ .name = "NSG_Q", .value = .{ .int = @intCast(nsg_q) } },
+    };
+    // Exact v1 defines & grid (`src/w8a8/hint8_gemv.zig:354,777-778`):
+    // grid = (M * NSG_Q * 32, 1, 1), tg = (NSG_Q * 32, 1, 1).
+    const hdr = if (x_dt == .float32) "#define NARROW_OP 2\n#define IS_BLOCK 0\n#define IN_F32 1\n" else "#define NARROW_OP 2\n#define IS_BLOCK 0\n#define IN_F32 0\n";
+    var c1 = try compileV1(alloc, ctx, label, &.{"x"}, &.{ "xq", "xs" }, hdr, v1_hint8_nax_narrow, &v1_ins, &v1_outs, &targs);
+    defer c1.deinit(alloc);
+    try runOne(ctx, dispatchV1, .{ ctx, c1, &v1_ins, &v1_outs, [3]u32{ m * nsg_q * 32, 1, 1 }, [3]u32{ nsg_q * 32, 1, 1 } });
+
+    const sp: quant.QuantSmallMRfSpec = .{ .x = x, .q = q2, .s = s2 };
+    try runOne(ctx, struct {
+        fn go(enc: *qs.Encoder, c: *qs.Context, s: quant.QuantSmallMRfSpec) !void {
+            _ = try quant.encodeQuantSmallMRf(c.dev, &c.pipelines, enc, s);
+        }
+    }.go, .{ ctx, sp });
+
+    try expectBitExact(label, q1, q2);
+    try expectBitExact(label, s1, s2);
+}
+
+fn runSmallMB256Case(
+    alloc: std.mem.Allocator,
+    ctx: *qs.Context,
+    arena: *qs.Arena,
+    label: []const u8,
+    x_dt: qs.DType,
+    m: u32,
+    k: u32,
+    seed: u64,
+) !void {
+    const nb = k / 256;
+    const x = try allocZero(arena, &.{ m, k }, x_dt);
+    const q1 = try allocZero(arena, &.{ m, k }, .int8);
+    const s1 = try allocZero(arena, &.{ m, nb }, .float32);
+    const q2 = try allocZero(arena, &.{ m, k }, .int8);
+    const s2 = try allocZero(arena, &.{ m, nb }, .float32);
+    fillFloatByDType(x, seed, 2.0);
+
+    const v1_ins = [_]qs.Tensor{x};
+    const v1_outs = [_]qs.Tensor{ q1, s1 };
+    // Exact v1 defines & grid (`src/w8a8/hint8_gemv.zig:354,777-778`):
+    // grid = (nb * 32, M, 1), tg = (32, 1, 1).
+    const hdr = if (x_dt == .float32) "#define NARROW_OP 2\n#define IS_BLOCK 1\n#define IN_F32 1\n" else "#define NARROW_OP 2\n#define IS_BLOCK 1\n#define IN_F32 0\n";
+    var c1 = try compileV1(alloc, ctx, label, &.{"x"}, &.{ "xq", "xs" }, hdr, v1_hint8_nax_narrow, &v1_ins, &v1_outs, &.{});
+    defer c1.deinit(alloc);
+    try runOne(ctx, dispatchV1, .{ ctx, c1, &v1_ins, &v1_outs, [3]u32{ nb * 32, m, 1 }, [3]u32{ 32, 1, 1 } });
+
+    const sp: quant.QuantSmallMB256GenericSpec = .{ .x = x, .q = q2, .s = s2 };
+    try runOne(ctx, struct {
+        fn go(enc: *qs.Encoder, c: *qs.Context, s: quant.QuantSmallMB256GenericSpec) !void {
+            _ = try quant.encodeQuantSmallMB256Generic(c.dev, &c.pipelines, enc, s);
+        }
+    }.go, .{ ctx, sp });
+
+    try expectBitExact(label, q1, q2);
+    try expectBitExact(label, s1, s2);
+}
+
+fn runQuantGenCase(
+    alloc: std.mem.Allocator,
+    ctx: *qs.Context,
+    arena: *qs.Arena,
+    label: []const u8,
+    x_dt: qs.DType,
+    rot_dt: ?qs.DType,
+    m: u32,
+    k: u32,
+    h_val: u32,
+    b_val: u32,
+    fast_mode: u8,
+    seed: u64,
+) !void {
+    const x = try allocZero(arena, &.{ m, k }, x_dt);
+    const sgn = try allocZero(arena, &.{k}, .float32);
+    const q1 = try allocZero(arena, &.{ m, k }, .int8);
+    const q2 = try allocZero(arena, &.{ m, k }, .int8);
+    const s1 = if (b_val == 0) try allocZero(arena, &.{m}, .float32) else try allocZero(arena, &.{ k / b_val, m }, .float32);
+    const s2 = if (b_val == 0) try allocZero(arena, &.{m}, .float32) else try allocZero(arena, &.{ k / b_val, m }, .float32);
+    const r1: ?qs.Tensor = if (rot_dt) |rd| try allocZero(arena, &.{ m, k }, rd) else null;
+    const r2: ?qs.Tensor = if (rot_dt) |rd| try allocZero(arena, &.{ m, k }, rd) else null;
+    fillFloatByDType(x, seed, 2.0);
+    fillSignTable(sgn);
+
+    const sg0: u32 = if (h_val > 32) h_val else 32;
+    const sg: u32 = if (b_val > sg0) b_val else sg0;
+    const nseg: u32 = k / sg;
+    // Exact v1 grid (`src/root.zig:825-830,898-903`):
+    const grid_x: u32 = switch (fast_mode) {
+        2 => ((m + 3) / 4) * 256,
+        1 => ((m + 7) / 8) * 256,
+        else => m * 256,
+    };
+    const grid_y: u32 = if (b_val > 0) (nseg + 7) / 8 else 1;
+    const invb: u32 = quant.pkg_e_dispatch.invSqrtBits(h_val);
+    const v1_ins = [_]qs.Tensor{ x, sgn };
+
+    var hdr_buf: [96]u8 = undefined;
+    const hdr = try std.fmt.bufPrint(&hdr_buf, "#define QUANT_FAST {d}\n#define EMIT_ROT {d}\n", .{ fast_mode, @intFromBool(rot_dt != null) });
+
+    if (rot_dt) |rd| {
+        const v1_outs = [_]qs.Tensor{ q1, s1, r1.? };
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "K", .value = .{ .int = @intCast(k) } },
+            .{ .name = "H", .value = .{ .int = @intCast(h_val) } },
+            .{ .name = "B", .value = .{ .int = @intCast(b_val) } },
+            .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(invb)) } },
+            .{ .name = "ROT_T", .value = .{ .dtype = rd } },
+        };
+        var c1 = try compileV1(alloc, ctx, label, &.{ "x", "sgn" }, &.{ "q", "s", "x_rot" }, hdr, v1_w8a8_quant, &v1_ins, &v1_outs, &targs);
+        defer c1.deinit(alloc);
+        try runOne(ctx, dispatchV1, .{ ctx, c1, &v1_ins, &v1_outs, [3]u32{ grid_x, grid_y, 1 }, [3]u32{ 256, 1, 1 } });
+    } else {
+        const v1_outs = [_]qs.Tensor{ q1, s1 };
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "K", .value = .{ .int = @intCast(k) } },
+            .{ .name = "H", .value = .{ .int = @intCast(h_val) } },
+            .{ .name = "B", .value = .{ .int = @intCast(b_val) } },
+            .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(invb)) } },
+        };
+        var c1 = try compileV1(alloc, ctx, label, &.{ "x", "sgn" }, &.{ "q", "s" }, hdr, v1_w8a8_quant, &v1_ins, &v1_outs, &targs);
+        defer c1.deinit(alloc);
+        try runOne(ctx, dispatchV1, .{ ctx, c1, &v1_ins, &v1_outs, [3]u32{ grid_x, grid_y, 1 }, [3]u32{ 256, 1, 1 } });
+    }
+
+    const sp: quant.QuantGenSpec = .{
+        .x = x,
+        .sgn = sgn,
+        .q = q2,
+        .s = s2,
+        .x_rot = r2,
+        .meta = .{ .h_val = h_val, .b_val = b_val, .fast_mode = fast_mode },
+    };
+    try runOne(ctx, struct {
+        fn go(enc: *qs.Encoder, c: *qs.Context, s: quant.QuantGenSpec) !void {
+            _ = try quant.encodeQuantGeneral(c.dev, &c.pipelines, enc, s);
+        }
+    }.go, .{ ctx, sp });
+
+    try expectBitExact(label, q1, q2);
+    try expectBitExact(label, s1, s2);
+    if (r1 != null) try expectBitExact(label, r1.?, r2.?);
+}
+
+fn runRotGenCase(
+    alloc: std.mem.Allocator,
+    ctx: *qs.Context,
+    arena: *qs.Arena,
+    label: []const u8,
+    x_dt: qs.DType,
+    out_dt: qs.DType,
+    h_blk: u32,
+    m: u32,
+    k: u32,
+    seed: u64,
+) !void {
+    const x = try allocZero(arena, &.{ m, k }, x_dt);
+    const xr1 = try allocZero(arena, &.{ m, k }, out_dt);
+    const xr2 = try allocZero(arena, &.{ m, k }, out_dt);
+    fillFloatByDType(x, seed, 2.0);
+
+    const nb = k / h_blk;
+    const invb = quant.pkg_e_dispatch.invSqrtBits(h_blk);
+    const v1_ins = [_]qs.Tensor{x};
+    const v1_outs = [_]qs.Tensor{xr1};
+    const targs = [_]qs.custom_kernel.TemplateBinding{
+        .{ .name = "H_BLK", .value = .{ .int = @intCast(h_blk) } },
+        .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(invb)) } },
+        .{ .name = "OT", .value = .{ .dtype = out_dt } },
+    };
+    // Exact v1 grid (`src/w8a8/hint8_gemv.zig:523`): (ceil(nb / 4) * 128, M, 1), tg (128, 1, 1).
+    var c1 = try compileV1(alloc, ctx, label, &.{"x"}, &.{"x_rot"}, "#define HINT8_STEP 1\n", v1_hint8_gemv, &v1_ins, &v1_outs, &targs);
+    defer c1.deinit(alloc);
+    try runOne(ctx, dispatchV1, .{ ctx, c1, &v1_ins, &v1_outs, [3]u32{ ((nb + 3) / 4) * 128, m, 1 }, [3]u32{ 128, 1, 1 } });
+
+    const sp: quant.Hint8RotGeneralSpec = .{ .x = x, .x_rot = xr2, .h_blk = h_blk };
+    try runOne(ctx, struct {
+        fn go(enc: *qs.Encoder, c: *qs.Context, s: quant.Hint8RotGeneralSpec) !void {
+            _ = try quant.encodeHint8RotGeneral(c.dev, &c.pipelines, enc, s);
+        }
+    }.go, .{ ctx, sp });
+
+    try expectBitExact(label, xr1, xr2);
+}
+
+test "gpu-pkg-e-parity: family 3 (quant: SmallMRf, SmallMB256, QuantGeneral, Hint8RotGeneral)" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(256 * 1024 * 1024);
+    defer arena.deinit();
+
+    // Fail-closed FnConstants.none for FC-specialized quant cores
+    try expectFcNoneFailsClosed(&ctx, gen.quant_smallm_rf_bf16_metal_fn, gen.quant_smallm_rf_bf16_metal_msl, gen.quant_smallm_rf_bf16_metal_math_mode);
+    try expectFcNoneFailsClosed(&ctx, gen.quant_gen_bf16_rr8_metal_fn, gen.quant_gen_bf16_rr8_metal_msl, gen.quant_gen_bf16_rr8_metal_math_mode);
+
+    // 3a. Direct `src/w8a8/rq.metal` reference parity against `QuantSmallMRfCore` (M=3, K=1024)
+    {
+        try arena.reset();
+        const M: u32 = 3;
+        const K: u32 = 1024;
+        const nb = K / 256;
+        const x = try allocZero(&arena, &.{ M, K }, .bfloat16);
+        const q_rq = try allocZero(&arena, &.{ M, K }, .int8);
+        const s_rq = try allocZero(&arena, &.{M}, .float32);
+        const q_v2 = try allocZero(&arena, &.{ M, K }, .int8);
+        const s_v2 = try allocZero(&arena, &.{M}, .float32);
+        fillBf16Rand(x, 3001, 2.0);
+
+        const rq_body =
+            \\const uint m = threadgroup_position_in_grid.x;
+            \\const uint sg = simdgroup_index_in_threadgroup;
+            \\const uint lane = thread_index_in_simdgroup;
+            \\const uint col = sg * 256u + lane * 8u;
+            \\float v[8];
+            \\for (uint r = 0u; r < 8u; ++r) v[r] = float(x[size_t(m) * size_t(K) + size_t(col + r)]) * msv_rq_sign(col + r);
+            \\float am = msv_rq_rotate(v, lane);
+            \\threadgroup float tg_max[4];
+            \\float amax = msv_rq_row_amax(am, tg_max, sg, lane, 4u);
+            \\float sc = msv_rq_scale(amax);
+            \\msv_rq_store(v, sc, q + size_t(m) * size_t(K) + size_t(col));
+            \\if (sg == 0u && lane == 0u) s[m] = sc;
+        ;
+        const v1_ins = [_]qs.Tensor{x};
+        const v1_outs = [_]qs.Tensor{ q_rq, s_rq };
+        const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "K", .value = .{ .int = @intCast(K) } }};
+        var c_rq = try compileV1(alloc, &ctx, "v1_rq_ref", &.{"x"}, &.{ "q", "s" }, v1_rq, rq_body, &v1_ins, &v1_outs, &targs);
+        defer c_rq.deinit(alloc);
+        try runOne(&ctx, dispatchV1, .{ &ctx, c_rq, &v1_ins, &v1_outs, [3]u32{ M * nb * 32, 1, 1 }, [3]u32{ nb * 32, 1, 1 } });
+
+        const sp: quant.QuantSmallMRfSpec = .{ .x = x, .q = q_v2, .s = s_v2 };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: quant.QuantSmallMRfSpec) !void {
+                _ = try quant.encodeQuantSmallMRf(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp });
+        try expectBitExact("rq_ref_q", q_rq, q_v2);
+        try expectBitExact("rq_ref_s", s_rq, s_v2);
+    }
+
+    // 3b. 100% of SMALLM_RF_TABLE (2/2 graphs) + 2-pass K=5120 > 4096
+    for (quant.pkg_e_dispatch.SMALLM_RF_TABLE, 0..) |row, idx| {
+        try arena.reset();
+        var lbl: [64]u8 = undefined;
+        const name1 = try std.fmt.bufPrint(&lbl, "smallm_rf_{d}_1pass", .{idx});
+        try runSmallMRfCase(alloc, &ctx, &arena, name1, row.x_dt, 3, 1024, 3100 + idx);
+        try arena.reset();
+        const name2 = try std.fmt.bufPrint(&lbl, "smallm_rf_{d}_2pass", .{idx});
+        try runSmallMRfCase(alloc, &ctx, &arena, name2, row.x_dt, 2, 5120, 3120 + idx);
+    }
+
+    // 3c. 100% of SMALLM_B256_TABLE (2/2 graphs)
+    for (quant.pkg_e_dispatch.SMALLM_B256_TABLE, 0..) |row, idx| {
+        try arena.reset();
+        var lbl: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&lbl, "smallm_b256_{d}", .{idx});
+        try runSmallMB256Case(alloc, &ctx, &arena, name, row.x_dt, 3, 1280, 3150 + idx);
+    }
+
+    // 3d. 100% of QUANT_GEN_TABLE (24/24 graphs): every (x_dt, rot_dt, rr) exercised on both B>0 and B==0
+    for (quant.pkg_e_dispatch.QUANT_GEN_TABLE, 0..) |row, idx| {
+        try arena.reset();
+        var lbl: [64]u8 = undefined;
+        const sg: u32 = row.rr * 32;
+        const h_val: u32 = if (sg == 32) 0 else sg; // RR=1 covers H=0, RR=2..8 cover H=64/128/256
+        const b_val: u32 = sg;
+        const k_blk: u32 = sg * 2;
+        const name1 = try std.fmt.bufPrint(&lbl, "qgen_{d}_blk", .{idx});
+        try runQuantGenCase(alloc, &ctx, &arena, name1, row.x_dt, row.rot_dt, 3, k_blk, h_val, b_val, 0, 3200 + idx);
+
+        try arena.reset();
+        const name2 = try std.fmt.bufPrint(&lbl, "qgen_{d}_row", .{idx});
+        const h_row: u32 = if (sg == 32) 32 else sg;
+        try runQuantGenCase(alloc, &ctx, &arena, name2, row.x_dt, row.rot_dt, 2, sg * 2, h_row, 0, 0, 3300 + idx);
+    }
+    // Extra QuantGeneral coverage: H < B (H=64, B=256), B < H (H=256, B=64), 2-pass B=0 (K=5120 > 8*256), QUANT_FAST=1 and 2
+    {
+        try arena.reset();
+        try runQuantGenCase(alloc, &ctx, &arena, "qgen_h64_b256", .bfloat16, .bfloat16, 2, 512, 64, 256, 0, 3401);
+        try arena.reset();
+        try runQuantGenCase(alloc, &ctx, &arena, "qgen_h256_b64", .float32, .float32, 2, 512, 256, 64, 0, 3402);
+        try arena.reset();
+        try runQuantGenCase(alloc, &ctx, &arena, "qgen_b0_2pass_k5120", .bfloat16, .bfloat16, 2, 5120, 256, 0, 0, 3403);
+        try arena.reset();
+        try runQuantGenCase(alloc, &ctx, &arena, "qgen_fast1_m10", .bfloat16, .bfloat16, 10, 512, 256, 256, 1, 3404);
+        try arena.reset();
+        try runQuantGenCase(alloc, &ctx, &arena, "qgen_fast2_m6", .float32, null, 6, 512, 256, 256, 2, 3405);
+    }
+
+    // 3e. 100% of ROT_GEN_TABLE (27/27 graphs: all 24 new + 3 existing generic H=256)
+    for (quant.pkg_e_dispatch.ROT_GEN_TABLE, 0..) |row, idx| {
+        try arena.reset();
+        var lbl: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&lbl, "rot_gen_{d}", .{idx});
+        // Use nb = 5 (> 4 SGs/TG) to exercise multi-TG grid X and M=3 for multi-row grid Y
+        try runRotGenCase(alloc, &ctx, &arena, name, row.x_dt, row.out_dt, row.h_blk, 3, row.h_blk * 5, 3500 + idx);
+    }
+
+    // 3f. Real compiled kernel-code mutants for Family 3 (SmallMRf, QuantGeneral, Hint8Rot)
+    {
+        try arena.reset();
+        var mut_cache = qs.PipelineCache.init(alloc);
+        defer mut_cache.deinit();
+
+        // Mutant 1: QuantSmallMRfCore corrupt `127.0f` -> `126.0f`
+        const x = try allocZero(&arena, &.{ 2, 512 }, .bfloat16);
+        const q_ok = try allocZero(&arena, &.{ 2, 512 }, .int8);
+        const s_ok = try allocZero(&arena, &.{2}, .float32);
+        const q_mut = try allocZero(&arena, &.{ 2, 512 }, .int8);
+        const s_mut = try allocZero(&arena, &.{2}, .float32);
+        fillBf16Rand(x, 3600, 2.0);
+        const sp_rf: quant.QuantSmallMRfSpec = .{ .x = x, .q = q_ok, .s = s_ok };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: quant.QuantSmallMRfSpec) !void {
+                _ = try quant.encodeQuantSmallMRf(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp_rf });
+        const fc_rf = try quant.pkg_e_dispatch.makeSmallMRfFnConstants(512, 2);
+        const pso_rf_mut = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, quant.pkg_e_dispatch.SMALLM_RF_TABLE[0].bundle,
+            &fc_rf, "divide(amax, 127.0f)", "divide(amax, 126.0f)",
+        );
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: quant.QuantSmallMRfSpec) !void {
+                _ = try quant.encodeQuantSmallMRfWithPso(enc, pso, s);
+            }
+        }.go, .{ pso_rf_mut, quant.QuantSmallMRfSpec{ .x = x, .q = q_mut, .s = s_mut } });
+        try expectNotEqualBytes("quant_smallm_rf_code_mutant", s_ok, s_mut);
+
+        // Mutant 2: QuantGeneralCore corrupt `127.0f` -> `126.0f`
+        const sgn = try allocZero(&arena, &.{512}, .float32);
+        const s_g_ok = try allocZero(&arena, &.{ 2, 2 }, .float32);
+        const s_g_mut = try allocZero(&arena, &.{ 2, 2 }, .float32);
+        fillSignTable(sgn);
+        const sp_g: quant.QuantGenSpec = .{ .x = x, .sgn = sgn, .q = q_ok, .s = s_g_ok, .meta = .{ .h_val = 256, .b_val = 256 } };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: quant.QuantGenSpec) !void {
+                _ = try quant.encodeQuantGeneral(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp_g });
+        const fc_g = try quant.pkg_e_dispatch.makeQuantGenFnConstants(8, 512, 256, 256, 0);
+        const pso_g_mut = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, quant.pkg_e_dispatch.QUANT_GEN_TABLE[3].bundle,
+            &fc_g, "divide(a, 127.0f)", "divide(a, 126.0f)",
+        );
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: quant.QuantGenSpec) !void {
+                _ = try quant.encodeQuantGeneralWithPso(enc, pso, s);
+            }
+        }.go, .{ pso_g_mut, quant.QuantGenSpec{ .x = x, .sgn = sgn, .q = q_mut, .s = s_g_mut, .meta = .{ .h_val = 256, .b_val = 256 } } });
+        try expectNotEqualBytes("quant_gen_code_mutant", s_g_ok, s_g_mut);
+
+        // Mutant 3: Hint8RotCore H=128 corrupt `o0 - v0` -> `o0 + v0`
+        const xr_ok = try allocZero(&arena, &.{ 2, 512 }, .bfloat16);
+        const xr_mut = try allocZero(&arena, &.{ 2, 512 }, .bfloat16);
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: quant.Hint8RotGeneralSpec) !void {
+                _ = try quant.encodeHint8RotGeneral(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, quant.Hint8RotGeneralSpec{ .x = x, .x_rot = xr_ok, .h_blk = 128 } });
+        const fc_none: qs.FnConstants = .none;
+        const pso_r_mut = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, quant.pkg_e_dispatch.ROT_GEN_TABLE[9].bundle,
+            &fc_none, "hi ? (o0 - v0) : (v0 + o0)", "hi ? (o0 + v0) : (v0 + o0)",
+        );
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: quant.Hint8RotGeneralSpec) !void {
+                _ = try quant.encodeHint8RotGeneralWithPso(enc, pso, s);
+            }
+        }.go, .{ pso_r_mut, quant.Hint8RotGeneralSpec{ .x = x, .x_rot = xr_mut, .h_blk = 128 } });
+        try expectNotEqualBytes("quant_rot_h128_code_mutant", xr_ok, xr_mut);
+    }
+}
+
+// ============================================================================
 // -Dmicrobench Paired A/B/B/A Speed Gate
 // ============================================================================
 
@@ -1045,6 +1459,74 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         }.f, &.{ harness.parityBuffer("sgv", sgv), harness.parityBuffer("gvn", gvn) }, cfg);
     }
 
-    try gate.finish(3, "pkg-e-gate");
+    // Row 4: QuantGeneral H=256 B=256 EMIT_ROT=bf16 (M=64, K=2048)
+    {
+        try arena.reset();
+        const M: u32 = 64;
+        const K: u32 = 2048;
+        const x = try allocZero(&arena, &.{ M, K }, .bfloat16);
+        const sgn = try allocZero(&arena, &.{K}, .float32);
+        const q = try allocZero(&arena, &.{ M, K }, .int8);
+        const s = try allocZero(&arena, &.{ K / 256, M }, .float32);
+        const xr = try allocZero(&arena, &.{ M, K }, .bfloat16);
+        fillBf16Rand(x, 8400, 2.0);
+        fillSignTable(sgn);
+        const v1_ins = [_]qs.Tensor{ x, sgn };
+        const v1_outs = [_]qs.Tensor{ q, s, xr };
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "K", .value = .{ .int = @intCast(K) } },
+            .{ .name = "H", .value = .{ .int = 256 } },
+            .{ .name = "B", .value = .{ .int = 256 } },
+            .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(quant.pkg_e_dispatch.invSqrtBits(256))) } },
+            .{ .name = "ROT_T", .value = .{ .dtype = .bfloat16 } },
+        };
+        var c4 = try compileV1(alloc, &ctx, "ab_qgen_rot_m64_k2048", &.{ "x", "sgn" }, &.{ "q", "s", "x_rot" }, "#define QUANT_FAST 0\n#define EMIT_ROT 1\n", v1_w8a8_quant, &v1_ins, &v1_outs, &targs);
+        defer c4.deinit(alloc);
+        const sp: quant.QuantGenSpec = .{ .x = x, .sgn = sgn, .q = q, .s = s, .x_rot = xr, .meta = .{ .h_val = 256, .b_val = 256 } };
+        const Ctx4 = struct { ctx: *qs.Context, c4: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, sp: quant.QuantGenSpec };
+        const rctx = Ctx4{ .ctx = &ctx, .c4 = c4, .ins = &v1_ins, .outs = &v1_outs, .sp = sp };
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "04_quant_gen_rot_m64_k2048", rctx, struct {
+            fn f(a: Ctx4, enc: *qs.Encoder) !void {
+                try dispatchV1(enc, a.ctx, a.c4, a.ins, a.outs, .{ M * 256, 1, 1 }, .{ 256, 1, 1 });
+            }
+        }.f, struct {
+            fn f(a: Ctx4, enc: *qs.Encoder) !void {
+                _ = try quant.encodeQuantGeneral(a.ctx.dev, &a.ctx.pipelines, enc, a.sp);
+            }
+        }.f, &.{ harness.parityBuffer("q", q), harness.parityBuffer("s", s), harness.parityBuffer("xr", xr) }, cfg);
+    }
+
+    // Row 5: Hint8RotGeneral H=128 f16->bf16 (M=16, K=2048)
+    {
+        try arena.reset();
+        const M: u32 = 16;
+        const K: u32 = 2048;
+        const x = try allocZero(&arena, &.{ M, K }, .float16);
+        const xr = try allocZero(&arena, &.{ M, K }, .bfloat16);
+        fillF16Rand(x, 8500, 2.0);
+        const v1_ins = [_]qs.Tensor{x};
+        const v1_outs = [_]qs.Tensor{xr};
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "H_BLK", .value = .{ .int = 128 } },
+            .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(quant.pkg_e_dispatch.invSqrtBits(128))) } },
+            .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+        };
+        var c5 = try compileV1(alloc, &ctx, "ab_rot_h128_m16_k2048", &.{"x"}, &.{"x_rot"}, "#define HINT8_STEP 1\n", v1_hint8_gemv, &v1_ins, &v1_outs, &targs);
+        defer c5.deinit(alloc);
+        const sp: quant.Hint8RotGeneralSpec = .{ .x = x, .x_rot = xr, .h_blk = 128 };
+        const Ctx5 = struct { ctx: *qs.Context, c5: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, sp: quant.Hint8RotGeneralSpec };
+        const rctx = Ctx5{ .ctx = &ctx, .c5 = c5, .ins = &v1_ins, .outs = &v1_outs, .sp = sp };
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "05_quant_rot_h128_f16_bf16_m16_k2048", rctx, struct {
+            fn f(a: Ctx5, enc: *qs.Encoder) !void {
+                try dispatchV1(enc, a.ctx, a.c5, a.ins, a.outs, .{ ((K / 128 + 3) / 4) * 128, M, 1 }, .{ 128, 1, 1 });
+            }
+        }.f, struct {
+            fn f(a: Ctx5, enc: *qs.Encoder) !void {
+                _ = try quant.encodeHint8RotGeneral(a.ctx.dev, &a.ctx.pipelines, enc, a.sp);
+            }
+        }.f, &.{harness.parityBuffer("xr", xr)}, cfg);
+    }
+
+    try gate.finish(5, "pkg-e-gate");
     try harness.doneSpeedGate();
 }
