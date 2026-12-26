@@ -1,12 +1,16 @@
 # gdn_bf16_norm_gate_core
 
-`GdnBf16NormGateCore` computes per-head BF16 RMSNorm multiplied by `norm_w` and `Sigmoid<bfloat>(z_in)` without FWHT rotation or quantization, 0-ULP bit-identical to stock MLX `rms_norm(y, norm_w) * sigmoid(z)`:
+`GdnBf16NormGateCore` computes per-head BF16 RMSNorm multiplied by `norm_w` and `Sigmoid<bfloat>(z_in)` without FWHT rotation or quantization, 0-ULP bit-exact against Stock MLX 0.33.0 on Metal GPU (`rms_norm(y, norm_w) * sigmoid(z)` across all 65,536 BF16 bit patterns):
 
 `inv_rms[m, h] = precise::rsqrt(mean_d(float(y_in[m, h, d])^2) + eps)`
 `y_scaled_bf = bf16(float(y_in[m, h, d]) * inv_rms)`
 `y_norm_bf = bf16(float(norm_w[d]) * float(y_scaled_bf))`
-`sig_bf = Sigmoid<bfloat>(z_in[m, h, d])` (exact step-by-step MLX BF16 sigmoid, 0-ULP vs `sigtab[65536]`)
+`sig_bf = Sigmoid<bfloat>(z_in[m, h, d])` (0-ULP bit-exact against Stock MLX 0.33.0 on Metal GPU on all 65,536 BF16 patterns; Apple GPU hardware DAZ/FTZ flushes the 3 subnormal-output patterns `0xC2AF..0xC2B1` to `0.0`, matching Stock MLX 0.33.0 on Metal GPU rather than non-FTZ CPU `sigtab[65536]`)
 `y_out[m, h, d] = bf16(float(y_norm_bf) * float(sig_bf))`
+
+### v1 Lineage & Decode-Path Pairing Note
+
+`GdnBf16NormGateCore` mirrors `mlx-serve`'s eager Stock MLX op chain (`trunk/gdn.zig:821-830`: `rmsNorm -> mlx_sigmoid -> mlx_multiply`) used by non-HINT8 / KDA plain-sigmoid prefill paths. It is intentionally distinct from `GdnNormGateRot`, `GdnNormGateQuant`, `GdnDecode1Disp`, and `GdnOq4eDecodeStep`, which use single-round f32 sigmoid — any future check-step or speculative verify pairing must match its decode counterpart's rounding contract.
 
 ## Graph
 
@@ -53,4 +57,4 @@ flowchart LR
 ## Tests
 
 - Host contract, alignment, `.mlx_safe` math-mode, & comptime ABI test in `groups/gdn/src/bf16_norm_gate.zig`.
-- GPU 0-ULP stock-MLX oracle parity (`D in {64, 128, 256}`, F1 intermediate BF16 round traps, all 65,536 BF16 F8 sigmoid inputs, `|z| > 90` & NaN O3/O5 edge cases, and compiled core-math + F1/F8 mutants) in `tests/gpu_qwen4_staging_ports_gate.zig`.
+- GPU 0-ULP live A/B against vendored Stock MLX 0.33.0 Metal kernels (`rmsbfloat16 -> Sigmoid -> Multiply` at `D in {64, 128, 193, 256}` + Qwen4 `HV=32, D=128`, all 65,536 BF16 `Sigmoid` inputs, F1 intermediate BF16 round traps, `|z| > 90` & NaN O3/O5 edge cases, and compiled core-math + F1/F8/R4 mutants) in `tests/gpu_qwen4_staging_ports_gate.zig`.

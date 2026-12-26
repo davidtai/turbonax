@@ -437,6 +437,110 @@ fn v1AnchorTicket(anchor_bf16: qs.Tensor) !qs.op_contract.DispatchTicket {
     return v.ticket();
 }
 
+// ----------------------------------------------------------------------------
+// Real vendored Stock MLX 0.33.0 GPU A/B reference kernels (`.mlx_stock`):
+// - `rmsbfloat16`: verbatim `qs.metal_units.get(.kg_ops_rms_norm_mlx).source` (`rms_norm.metal`)
+// - `mlx_stock_{sigmoid,mul,add,ple_conv1d}_bf16`: verbatim `qs.metal_units.COMPILED_JIT_PREAMBLE_MSL`
+//   (`utils.h`, `bf16.h`, `bf16_math.h`, `unary_ops.h::Sigmoid`, `binary_ops.h::{Multiply,Add}`)
+// ----------------------------------------------------------------------------
+
+const STOCK_MLX_REF_CONTRACT: qs.op_contract.OpContract(V1AnchorArg, V1AnchorRoute, void, void) = .{
+    .args = .init(.{
+        .x = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = qs.op_contract.Rank.range(1, 4),
+            .dtypes = qs.op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{ .metal = &.{
+        "rmsbfloat16",
+        "mlx_stock_sigmoid_bf16",
+        "mlx_stock_mul_bf16",
+        "mlx_stock_add_bf16",
+        "mlx_stock_ple_conv1d_bf16",
+    } }),
+    .dims = validateV1AnchorDims,
+};
+
+fn stockMlxRefTicket(anchor_bf16: qs.Tensor) !qs.op_contract.DispatchTicket {
+    const facts: qs.op_contract.Facts(V1AnchorArg) = .init(.{ .x = anchor_bf16.facts() });
+    const v = try qs.op_contract.validate(&STOCK_MLX_REF_CONTRACT, .metal, &facts, {});
+    return v.ticket();
+}
+
+const StockMlxPleConvParams = hc.graphs.PleConvParams;
+
+const StockMlxRefMsl: []const u8 = qs.metal_units.COMPILED_JIT_PREAMBLE_MSL ++
+    \\struct StockMlxPleConvParams {
+    \\    uint b_cnt;
+    \\    uint seq_len;
+    \\    uint c_tot;
+    \\    uint k_size;
+    \\    uint dilation;
+    \\    uint has_prev;
+    \\};
+    \\
+    \\[[kernel]] void mlx_stock_sigmoid_bf16(
+    \\    const device bfloat16_t* x [[buffer(0)]],
+    \\    device bfloat16_t* out [[buffer(1)]],
+    \\    constant uint& n [[buffer(2)]],
+    \\    uint gid [[thread_position_in_grid]]) {
+    \\    if (gid < n) out[gid] = Sigmoid()(x[gid]);
+    \\}
+    \\
+    \\[[kernel]] void mlx_stock_mul_bf16(
+    \\    const device bfloat16_t* a [[buffer(0)]],
+    \\    const device bfloat16_t* b [[buffer(1)]],
+    \\    device bfloat16_t* out [[buffer(2)]],
+    \\    constant uint& n [[buffer(3)]],
+    \\    uint gid [[thread_position_in_grid]]) {
+    \\    if (gid < n) out[gid] = Multiply()(a[gid], b[gid]);
+    \\}
+    \\
+    \\[[kernel]] void mlx_stock_add_bf16(
+    \\    const device bfloat16_t* a [[buffer(0)]],
+    \\    const device bfloat16_t* b [[buffer(1)]],
+    \\    device bfloat16_t* out [[buffer(2)]],
+    \\    constant uint& n [[buffer(3)]],
+    \\    uint gid [[thread_position_in_grid]]) {
+    \\    if (gid < n) out[gid] = Add()(a[gid], b[gid]);
+    \\}
+    \\
+    \\[[kernel]] void mlx_stock_ple_conv1d_bf16(
+    \\    const device bfloat16_t* gvn_in [[buffer(0)]],
+    \\    const device bfloat16_t* prev_state [[buffer(1)]],
+    \\    const device bfloat16_t* conv_w [[buffer(2)]],
+    \\    device bfloat16_t* conv_out [[buffer(3)]],
+    \\    constant StockMlxPleConvParams& p [[buffer(4)]],
+    \\    uint3 gid [[thread_position_in_grid]]) {
+    \\    const uint c = gid.x;
+    \\    const uint t = gid.y;
+    \\    const uint b = gid.z;
+    \\    if (b >= p.b_cnt || t >= p.seq_len || c >= p.c_tot) return;
+    \\    const uint state_len = (p.k_size - 1u) * p.dilation;
+    \\    float acc = 0.0f;
+    \\    for (uint k = 0u; k < p.k_size; ++k) {
+    \\        const uint idx = t + k * p.dilation;
+    \\        float xv = 0.0f;
+    \\        if (idx < state_len) {
+    \\            if (p.has_prev != 0u) {
+    \\                xv = static_cast<float>(prev_state[(size_t(b) * size_t(state_len) + size_t(idx)) * size_t(p.c_tot) + size_t(c)]);
+    \\            }
+    \\        } else {
+    \\            xv = static_cast<float>(gvn_in[(size_t(b) * size_t(p.seq_len) + size_t(idx - state_len)) * size_t(p.c_tot) + size_t(c)]);
+    \\        }
+    \\        const float wv = static_cast<float>(conv_w[size_t(c) * size_t(p.k_size) + size_t(k)]);
+    \\        acc += xv * wv;
+    \\    }
+    \\    conv_out[(size_t(b) * size_t(p.seq_len) + size_t(t)) * size_t(p.c_tot) + size_t(c)] = static_cast<bfloat16_t>(acc);
+    \\}
+;
+
 const V1H256RotParams = quant.graphs.QuantRotGenericParams;
 const V1Bf16GdnParams = gdn.graphs.Bf16GdnNormGateParams;
 const V1GdnChunkParams = gdn.graphs.GdnChunkParams;
@@ -879,8 +983,31 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    // (a) Stress shapes: D=128 (1-pass float4 + vec<bfloat,4> fast path, incl. Qwen4 HV=32 M=1/8/32)
-    //     and D in {64, 193, 256} (scalar fallback) verified against Stock MLX BF16 oracle.
+    // Compile verbatim vendored Stock MLX 0.33.0 GPU reference kernels in `.mlx_stock` mode:
+    // `rmsbfloat16` (`rms_norm.metal`), `Sigmoid`, and `Multiply` (`COMPILED_JIT_PREAMBLE_MSL`).
+    const pso_mlx_rms = try ctx.pipelines.getOrCompileStaticFc(
+        ctx.dev,
+        .msl,
+        qs.metal_units.get(.kg_ops_rms_norm_mlx).source,
+        "rmsbfloat16",
+        .mlx_stock,
+        &.none,
+    );
+    const pso_mlx_sig = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "mlx_stock_sigmoid_bf16",
+        .msl_source = StockMlxRefMsl,
+        .math_mode = .mlx_stock,
+    });
+    const pso_mlx_mul = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "mlx_stock_mul_bf16",
+        .msl_source = StockMlxRefMsl,
+        .math_mode = .mlx_stock,
+    });
+
+    // (a) Live GPU A/B: 0-ULP bit-exact vs real vendored Stock MLX 0.33.0
+    //     (`rmsbfloat16(y, nw, eps)` -> `Sigmoid(z)` -> `Multiply(y_norm, sig)`) across
+    //     D=128 (1-pass float4 + vec<bfloat,4> fast path, incl. Qwen4 HV=32 M=1/8/32) and
+    //     D in {64, 193, 256} (2-level simd_sum fallback matching Stock MLX `rms_single_row`).
     const cases = [_]struct { m: u32, hv: u32, d: u32 }{
         .{ .m = 1, .hv = 4, .d = 64 },
         .{ .m = 7, .hv = 8, .d = 128 },
@@ -901,70 +1028,111 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0x5003 +% tc.d, 0.9);
 
         const out_g = try harness.allocGuardedTensor(&arena, &.{ @intCast(tc.m), @intCast(tc.hv), @intCast(tc.d) }, .bfloat16, true);
+        const mlx_ynorm = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(tc.hv), @intCast(tc.d) }, .bfloat16);
+        const mlx_sig = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(tc.hv), @intCast(tc.d) }, .bfloat16);
+        const mlx_out = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(tc.hv), @intCast(tc.d) }, .bfloat16);
+
+        const mlx_ticket = try stockMlxRefTicket(y);
+        // Stock MLX `rms_single_row` threadgroup sizing (`RMS_N_READS=4`, `SIMD_SIZE=32`):
+        // D=64->32, D=128->32, D=193->64, D=256->64.
+        const rms_tg_size: u32 = @min(pso_mlx_rms.max_tg_threads, ((((tc.d + 3) / 4) + 31) / 32) * 32);
+        const n_rows: u32 = tc.m * tc.hv;
+        const n_elems: u32 = n_rows * tc.d;
+        const eps_val: f32 = 1e-6;
+        const axis_sz: u32 = tc.d;
+        const w_stride: u32 = 1;
+
         var cb_enc = try ctx.beginCommandBuffer(false);
         var enc = try cb_enc.beginCompute();
+        // Stock MLX 0.33.0 arm: rmsbfloat16 -> Sigmoid -> Multiply
+        try enc.bindPipeline(mlx_ticket, pso_mlx_rms);
+        try enc.setTensorReadOnly(y, 0);
+        try enc.setTensorReadOnly(nw, 1);
+        try enc.setTensor(mlx_ynorm, 2);
+        try enc.setValue(f32, &eps_val, 3);
+        try enc.setValue(u32, &axis_sz, 4);
+        try enc.setValue(u32, &w_stride, 5);
+        try enc.launchThreadgroups(mlx_ticket, .{ n_rows, 1, 1 }, .{ rms_tg_size, 1, 1 });
+
+        try enc.bindPipeline(mlx_ticket, pso_mlx_sig);
+        try enc.setTensorReadOnly(z, 0);
+        try enc.setTensor(mlx_sig, 1);
+        try enc.setValue(u32, &n_elems, 2);
+        try enc.launchThreads(mlx_ticket, .{ n_elems, 1, 1 }, .{ @min(n_elems, 256), 1, 1 });
+
+        try enc.bindPipeline(mlx_ticket, pso_mlx_mul);
+        try enc.setTensorReadOnly(mlx_ynorm, 0);
+        try enc.setTensorReadOnly(mlx_sig, 1);
+        try enc.setTensor(mlx_out, 2);
+        try enc.setValue(u32, &n_elems, 3);
+        try enc.launchThreads(mlx_ticket, .{ n_elems, 1, 1 }, .{ @min(n_elems, 256), 1, 1 });
+
+        // TurboNAX fused arm: GdnBf16NormGateCore
         _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_g.view, .eps = 1e-6 });
         enc.end();
         _ = try cb_enc.commitAndWait();
         try checkGuardTail(out_g);
 
-        const y_b = y.hostSlice(u16).?;
-        const z_b = z.hostSlice(u16).?;
-        const nw_b = nw.hostSlice(u16).?;
-        const got_b = out_g.view.hostSlice(u16).?;
-        for (0..tc.m) |row| {
-            for (0..tc.hv) |h| {
-                const base = (row * tc.hv + h) * tc.d;
-                var ssq: f64 = 0.0;
-                for (0..tc.d) |d| {
-                    const yf: f64 = harness.bf16BitsToF32(y_b[base + d]);
-                    ssq += yf * yf;
-                }
-                const inv_rms: f32 = @floatCast(1.0 / @sqrt(ssq / @as(f64, @floatFromInt(tc.d)) + 1e-6));
-                for (0..tc.d) |d| {
-                    const ref_u16 = gdnNormGateStockBf16(harness.bf16BitsToF32(y_b[base + d]), inv_rms, nw_b[d], z_b[base + d]);
-                    try std.testing.expect(bf16UlpDiff(ref_u16, got_b[base + d]) <= 1);
-                }
-            }
-        }
+        try expectBitsExactU16("GdnBf16NormGate vs Stock MLX 0.33.0 GPU", mlx_out.hostSlice(u16).?, out_g.view.hostSlice(u16).?);
     }
 
-    // (b) Exhaustive all 65,536 BF16 z_in patterns on D=128 fast path (F8: 1,089 patterns RED on b07cbc0f v1!)
-    //     + O3/O5 |z| > 90 saturation and NaN propagation verified simultaneously across all 65,536 bit patterns.
+    // (b) Live GPU A/B on ALL 65,536 BF16 z_in patterns on D=128 fast path:
+    //     GdnBf16NormGateCore vs verbatim Stock MLX 0.33.0 `Sigmoid<bfloat16_t>` (`.mlx_stock`)
+    //     proving 0-ULP match across all 65,536 patterns including GPU DAZ/FTZ on `0xC2AF..0xC2B1`
+    //     and O3/O5 |z| > 90 saturation & NaN propagation.
     {
         var arena = try ctx.createArena(8 * 1024 * 1024);
         defer arena.deinit();
         const hv: u32 = 512; // 512 * 128 = 65536
         const d: u32 = 128;
+        const n_all: u32 = 65536;
         const y = try arena.allocTensor(&.{ 1, hv, d }, .bfloat16);
         const z = try arena.allocTensor(&.{ 1, hv, d }, .bfloat16);
         const nw = try arena.allocTensor(&.{d}, .bfloat16);
         const out_g = try harness.allocGuardedTensor(&arena, &.{ 1, hv, d }, .bfloat16, true);
+        const mlx_sig_all = try arena.allocTensor(&.{ 1, hv, d }, .bfloat16);
         @memset(y.hostSlice(u16).?, 0x3F80); // 1.0 -> y_norm_bf = 1.0 (0x3F80) exact at eps=1e-6
         @memset(nw.hostSlice(u16).?, 0x3F80);
         for (z.hostSlice(u16).?, 0..) |*slot, raw| slot.* = @intCast(raw);
 
+        const mlx_ticket = try stockMlxRefTicket(z);
         var cb_enc = try ctx.beginCommandBuffer(false);
         var enc = try cb_enc.beginCompute();
+        try enc.bindPipeline(mlx_ticket, pso_mlx_sig);
+        try enc.setTensorReadOnly(z, 0);
+        try enc.setTensor(mlx_sig_all, 1);
+        try enc.setValue(u32, &n_all, 2);
+        try enc.launchThreads(mlx_ticket, .{ n_all, 1, 1 }, .{ 256, 1, 1 });
+
         _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_g.view, .eps = 1e-6 });
         enc.end();
         _ = try cb_enc.commitAndWait();
         try checkGuardTail(out_g);
 
         const got = out_g.view.hostSlice(u16).?;
+        const mlx_got = mlx_sig_all.hostSlice(u16).?;
         for (0..65536) |raw| {
             const bits: u16 = @intCast(raw);
             if ((bits & 0x7FFF) > 0x7F80) {
                 try std.testing.expect(std.math.isNan(harness.bf16BitsToF32(got[raw])));
+                try std.testing.expect(std.math.isNan(harness.bf16BitsToF32(mlx_got[raw])));
             } else {
-                const want = mlxSigmoidBf16Bits(bits);
-                try std.testing.expectEqual(want, got[raw]);
+                // Exact 0-ULP bit match against live Stock MLX 0.33.0 GPU Sigmoid<bfloat16_t>
+                try std.testing.expectEqual(mlx_got[raw], got[raw]);
+                // Cross-check against host FTZ model
+                try std.testing.expectEqual(mlxSigmoidBf16Bits(bits), got[raw]);
             }
         }
-        // Spot-check F8 landmarks and O3/O5 saturation
+        // Spot-check F8 landmarks, GPU DAZ/FTZ subnormal tail (0xC2AF..0xC2B1 -> 0x0000 on BOTH), and O5 saturation
         try std.testing.expectEqual(@as(u16, 0x3F00), got[0x3C01]); // MLX = 0x3F00 vs naive F32 = 0x3F01
         try std.testing.expectEqual(@as(u16, 0x3DDA), got[0xC008]); // -2.125
         try std.testing.expectEqual(@as(u16, 0x3EC3), got[0xBEFC]); // -0.4921875
+        try std.testing.expectEqual(@as(u16, 0x0000), mlx_got[0xC2AF]); // -87.5: GPU FTZ on Stock MLX 0.33.0
+        try std.testing.expectEqual(@as(u16, 0x0000), got[0xC2AF]);
+        try std.testing.expectEqual(@as(u16, 0x0000), mlx_got[0xC2B0]); // -88.0: GPU FTZ on Stock MLX 0.33.0
+        try std.testing.expectEqual(@as(u16, 0x0000), got[0xC2B0]);
+        try std.testing.expectEqual(@as(u16, 0x0000), mlx_got[0xC2B1]); // -88.5: GPU FTZ on Stock MLX 0.33.0
+        try std.testing.expectEqual(@as(u16, 0x0000), got[0xC2B1]);
         try std.testing.expectEqual(@as(u16, 0x3F80), got[harness.f32ToBf16Bits(100.0)]); // +100 -> 1.0
         try std.testing.expectEqual(@as(u16, 0x0000), got[harness.f32ToBf16Bits(-100.0)]); // -100 -> 0.0
         try std.testing.expectEqual(@as(u16, 0x3F80), got[harness.f32ToBf16Bits(1000.0)]); // +1000 -> 1.0
@@ -1059,7 +1227,7 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         _ = try cb_enc.commitAndWait();
         try std.testing.expectEqualSlices(u16, out1.hostSlice(u16).?, out4.hostSlice(u16).?[0 .. 8 * 128]);
     }
-    std.debug.print("[STAGING-PORTS] 5/10 gdn encodeBf16GdnNormGate (Stock MLX F1/F8 65536 + O3/O5 + Qwen4 HV=32 D=128 + b07cbc0f RED witness): PASS\n", .{});
+    std.debug.print("[STAGING-PORTS] 5/10 gdn encodeBf16GdnNormGate (0-ULP live A/B vs Stock MLX 0.33.0 GPU rmsbfloat16+Sigmoid+Multiply D=64/128/193/256 + 65536 BF16 + O3/O5 + Qwen4 HV=32 D=128 + b07cbc0f RED witness): PASS\n", .{});
 }
 
 // ============================================================================
@@ -1234,6 +1402,86 @@ test "gpu-qwen4-staging-ports-parity: hc encodePleConv 0-ULP Stock MLX (vec4 & s
         .msl_source = V1PleConvMsl,
         .math_mode = .fast,
     });
+    // Real vendored Stock MLX 0.33.0 GPU reference kernels (`.mlx_stock`, `COMPILED_JIT_PREAMBLE_MSL`)
+    const pso_mlx_conv = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "mlx_stock_ple_conv1d_bf16",
+        .msl_source = StockMlxRefMsl,
+        .math_mode = .mlx_stock,
+    });
+    const pso_mlx_sig = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "mlx_stock_sigmoid_bf16",
+        .msl_source = StockMlxRefMsl,
+        .math_mode = .mlx_stock,
+    });
+    const pso_mlx_mul = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "mlx_stock_mul_bf16",
+        .msl_source = StockMlxRefMsl,
+        .math_mode = .mlx_stock,
+    });
+    const pso_mlx_add = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "mlx_stock_add_bf16",
+        .msl_source = StockMlxRefMsl,
+        .math_mode = .mlx_stock,
+    });
+
+    const encodeStockMlxPleTail = struct {
+        fn run(
+            enc: *qs.Encoder,
+            ticket: qs.op_contract.DispatchTicket,
+            pso_conv: qs.Pipeline,
+            pso_sig: qs.Pipeline,
+            pso_mul: qs.Pipeline,
+            pso_add: qs.Pipeline,
+            gvn_in: qs.Tensor,
+            prev_in: qs.Tensor,
+            conv_w: qs.Tensor,
+            gv_in: qs.Tensor,
+            stream_in: qs.Tensor,
+            tmp_conv: qs.Tensor,
+            tmp_sig: qs.Tensor,
+            tmp_act: qs.Tensor,
+            tmp_addend: qs.Tensor,
+            out_ref: qs.Tensor,
+            params: StockMlxPleConvParams,
+        ) !void {
+            const n_elems: u32 = params.b_cnt * params.seq_len * params.c_tot;
+            // 1. F32 depthwise conv1d -> bfloat16_t
+            try enc.bindPipeline(ticket, pso_conv);
+            try enc.setTensorReadOnly(gvn_in, 0);
+            try enc.setTensorReadOnly(prev_in, 1);
+            try enc.setTensorReadOnly(conv_w, 2);
+            try enc.setTensor(tmp_conv, 3);
+            try enc.setValue(StockMlxPleConvParams, &params, 4);
+            try enc.launchThreads(ticket, .{ params.c_tot, params.seq_len, params.b_cnt }, .{ @min(params.c_tot, 128), 1, 1 });
+            // 2. Stock MLX Sigmoid<bfloat16_t>(conv)
+            try enc.bindPipeline(ticket, pso_sig);
+            try enc.setTensorReadOnly(tmp_conv, 0);
+            try enc.setTensor(tmp_sig, 1);
+            try enc.setValue(u32, &n_elems, 2);
+            try enc.launchThreads(ticket, .{ n_elems, 1, 1 }, .{ @min(n_elems, 256), 1, 1 });
+            // 3. Stock MLX Multiply<bfloat16_t>(conv, sig)
+            try enc.bindPipeline(ticket, pso_mul);
+            try enc.setTensorReadOnly(tmp_conv, 0);
+            try enc.setTensorReadOnly(tmp_sig, 1);
+            try enc.setTensor(tmp_act, 2);
+            try enc.setValue(u32, &n_elems, 3);
+            try enc.launchThreads(ticket, .{ n_elems, 1, 1 }, .{ @min(n_elems, 256), 1, 1 });
+            // 4. Stock MLX Add<bfloat16_t>(gv, conv_act)
+            try enc.bindPipeline(ticket, pso_add);
+            try enc.setTensorReadOnly(gv_in, 0);
+            try enc.setTensorReadOnly(tmp_act, 1);
+            try enc.setTensor(tmp_addend, 2);
+            try enc.setValue(u32, &n_elems, 3);
+            try enc.launchThreads(ticket, .{ n_elems, 1, 1 }, .{ @min(n_elems, 256), 1, 1 });
+            // 5. Stock MLX Add<bfloat16_t>(stream, addend)
+            try enc.bindPipeline(ticket, pso_add);
+            try enc.setTensorReadOnly(stream_in, 0);
+            try enc.setTensorReadOnly(tmp_addend, 1);
+            try enc.setTensor(out_ref, 2);
+            try enc.setValue(u32, &n_elems, 3);
+            try enc.launchThreads(ticket, .{ n_elems, 1, 1 }, .{ @min(n_elems, 256), 1, 1 });
+        }
+    }.run;
 
     const check_chunk = struct {
         fn verify(
@@ -1326,12 +1574,20 @@ test "gpu-qwen4-staging-ports-parity: hc encodePleConv 0-ULP Stock MLX (vec4 & s
         const ns1_v1 = try harness.allocGuardedTensor(&arena, &.{ @intCast(b), @intCast(state_len), @intCast(c_tot) }, .bfloat16, false);
         const out1 = try harness.allocGuardedTensor(&arena, &.{ @intCast(b), @intCast(s1), @intCast(c_tot) }, .bfloat16, true);
         const ns1 = try harness.allocGuardedTensor(&arena, &.{ @intCast(b), @intCast(state_len), @intCast(c_tot) }, .bfloat16, true);
+        const mlx1_conv = try arena.allocTensor(&.{ @intCast(b), @intCast(s1), @intCast(c_tot) }, .bfloat16);
+        const mlx1_sig = try arena.allocTensor(&.{ @intCast(b), @intCast(s1), @intCast(c_tot) }, .bfloat16);
+        const mlx1_act = try arena.allocTensor(&.{ @intCast(b), @intCast(s1), @intCast(c_tot) }, .bfloat16);
+        const mlx1_add = try arena.allocTensor(&.{ @intCast(b), @intCast(s1), @intCast(c_tot) }, .bfloat16);
+        const mlx1_out = try arena.allocTensor(&.{ @intCast(b), @intCast(s1), @intCast(c_tot) }, .bfloat16);
 
         const v1_ticket1 = try v1AnchorTicket(gvn1);
+        const mlx_ticket1 = try stockMlxRefTicket(gvn1);
         const v1_p1: V1PleConvParams = .{ .b_cnt = b, .seq_len = s1, .c_tot = c_tot, .k_size = k_size, .dilation = dilation, .has_prev = 0 };
+        const mlx_p1: StockMlxPleConvParams = .{ .b_cnt = b, .seq_len = s1, .c_tot = c_tot, .k_size = k_size, .dilation = dilation, .has_prev = 0 };
 
         var cb_enc1 = try ctx.beginCommandBuffer(false);
         var enc1 = try cb_enc1.beginCompute();
+        try encodeStockMlxPleTail(&enc1, mlx_ticket1, pso_mlx_conv, pso_mlx_sig, pso_mlx_mul, pso_mlx_add, gvn1, prev_dummy, conv_w, gv1, st1, mlx1_conv, mlx1_sig, mlx1_act, mlx1_add, mlx1_out, mlx_p1);
         try enc1.bindPipeline(v1_ticket1, pso_v1);
         try enc1.setTensorReadOnly(gvn1, 0);
         try enc1.setTensorReadOnly(prev_dummy, 1);
@@ -1359,6 +1615,7 @@ test "gpu-qwen4-staging-ports-parity: hc encodePleConv 0-ULP Stock MLX (vec4 & s
         try checkGuardTail(ns1_v1);
         try checkGuardTail(out1);
         try checkGuardTail(ns1);
+        try expectBitsExactU16("PleConv.chunk1.out vs Stock MLX 0.33.0 GPU", mlx1_out.hostSlice(u16).?, out1.view.hostSlice(u16).?);
         try expectBitsExactU16("PleConv.chunk1.next_state", ns1_v1.view.hostSlice(u16).?, ns1.view.hostSlice(u16).?);
 
         // Chunk 2: has_prev=true consuming ns1
@@ -1373,12 +1630,20 @@ test "gpu-qwen4-staging-ports-parity: hc encodePleConv 0-ULP Stock MLX (vec4 & s
         const ns2_v1 = try harness.allocGuardedTensor(&arena, &.{ @intCast(b), @intCast(state_len), @intCast(c_tot) }, .bfloat16, false);
         const out2 = try harness.allocGuardedTensor(&arena, &.{ @intCast(b), @intCast(s2), @intCast(c_tot) }, .bfloat16, true);
         const ns2 = try harness.allocGuardedTensor(&arena, &.{ @intCast(b), @intCast(state_len), @intCast(c_tot) }, .bfloat16, true);
+        const mlx2_conv = try arena.allocTensor(&.{ @intCast(b), @intCast(s2), @intCast(c_tot) }, .bfloat16);
+        const mlx2_sig = try arena.allocTensor(&.{ @intCast(b), @intCast(s2), @intCast(c_tot) }, .bfloat16);
+        const mlx2_act = try arena.allocTensor(&.{ @intCast(b), @intCast(s2), @intCast(c_tot) }, .bfloat16);
+        const mlx2_add = try arena.allocTensor(&.{ @intCast(b), @intCast(s2), @intCast(c_tot) }, .bfloat16);
+        const mlx2_out = try arena.allocTensor(&.{ @intCast(b), @intCast(s2), @intCast(c_tot) }, .bfloat16);
 
         const v1_ticket2 = try v1AnchorTicket(gvn2);
+        const mlx_ticket2 = try stockMlxRefTicket(gvn2);
         const v1_p2: V1PleConvParams = .{ .b_cnt = b, .seq_len = s2, .c_tot = c_tot, .k_size = k_size, .dilation = dilation, .has_prev = 1 };
+        const mlx_p2: StockMlxPleConvParams = .{ .b_cnt = b, .seq_len = s2, .c_tot = c_tot, .k_size = k_size, .dilation = dilation, .has_prev = 1 };
 
         var cb_enc2 = try ctx.beginCommandBuffer(false);
         var enc2 = try cb_enc2.beginCompute();
+        try encodeStockMlxPleTail(&enc2, mlx_ticket2, pso_mlx_conv, pso_mlx_sig, pso_mlx_mul, pso_mlx_add, gvn2, ns1.view, conv_w, gv2, st2, mlx2_conv, mlx2_sig, mlx2_act, mlx2_add, mlx2_out, mlx_p2);
         try enc2.bindPipeline(v1_ticket2, pso_v1);
         try enc2.setTensorReadOnly(gvn2, 0);
         try enc2.setTensorReadOnly(ns1_v1.view, 1);
@@ -1406,6 +1671,7 @@ test "gpu-qwen4-staging-ports-parity: hc encodePleConv 0-ULP Stock MLX (vec4 & s
         try checkGuardTail(ns2_v1);
         try checkGuardTail(out2);
         try checkGuardTail(ns2);
+        try expectBitsExactU16("PleConv.chunk2.out vs Stock MLX 0.33.0 GPU", mlx2_out.hostSlice(u16).?, out2.view.hostSlice(u16).?);
         try expectBitsExactU16("PleConv.chunk2.next_state", ns2_v1.view.hostSlice(u16).?, ns2.view.hostSlice(u16).?);
 
         const cw_b = conv_w.hostSlice(u16).?;
@@ -1413,9 +1679,10 @@ test "gpu-qwen4-staging-ports-parity: hc encodePleConv 0-ULP Stock MLX (vec4 & s
         try check_chunk(b, s2, c_tot, k_size, dilation, state_len, true, ns1.view.hostSlice(u16).?, gvn2.hostSlice(u16).?, gv2.hostSlice(u16).?, st2.hostSlice(u16).?, cw_b, out2.view.hostSlice(u16).?, ns2.view.hostSlice(u16).?);
     }
 
-    // (b) Exhaustive all 65,536 BF16 F8 sigmoid inputs + O3/O5 |x|>90 & NaN on C=65536, K=4 (RED on b07cbc0f v1!)
+    // (b) Live GPU A/B on ALL 65,536 BF16 F8 sigmoid inputs + O3/O5 |x|>90 & NaN on C=65536, K=4:
+    //     PleConvCore vs verbatim Stock MLX 0.33.0 GPU chain (`conv1d -> Sigmoid -> Multiply -> Add -> Add`)
     {
-        var arena = try ctx.createArena(8 * 1024 * 1024);
+        var arena = try ctx.createArena(12 * 1024 * 1024);
         defer arena.deinit();
         const c_all: u32 = 65536;
         const gvn = try arena.allocTensor(&.{ 1, 1, c_all }, .bfloat16);
@@ -1425,6 +1692,11 @@ test "gpu-qwen4-staging-ports-parity: hc encodePleConv 0-ULP Stock MLX (vec4 & s
         const stm = try arena.allocTensor(&.{ 1, 1, c_all }, .bfloat16);
         const out_g = try harness.allocGuardedTensor(&arena, &.{ 1, 1, c_all }, .bfloat16, true);
         const ns_g = try harness.allocGuardedTensor(&arena, &.{ 1, 3, c_all }, .bfloat16, true);
+        const mlx_conv = try arena.allocTensor(&.{ 1, 1, c_all }, .bfloat16);
+        const mlx_sig = try arena.allocTensor(&.{ 1, 1, c_all }, .bfloat16);
+        const mlx_act = try arena.allocTensor(&.{ 1, 1, c_all }, .bfloat16);
+        const mlx_add = try arena.allocTensor(&.{ 1, 1, c_all }, .bfloat16);
+        const mlx_out = try arena.allocTensor(&.{ 1, 1, c_all }, .bfloat16);
 
         for (gvn.hostSlice(u16).?, 0..) |*slot, raw| slot.* = @intCast(raw);
         @memset(prev.hostSlice(u16).?, 0);
@@ -1434,8 +1706,12 @@ test "gpu-qwen4-staging-ports-parity: hc encodePleConv 0-ULP Stock MLX (vec4 & s
         @memset(cw_s, 0);
         for (0..c_all) |ci| cw_s[ci * 4 + 3] = 0x3F80; // pass gvn[ci] verbatim into conv_bf
 
+        const mlx_ticket = try stockMlxRefTicket(gvn);
+        const mlx_p: StockMlxPleConvParams = .{ .b_cnt = 1, .seq_len = 1, .c_tot = c_all, .k_size = 4, .dilation = 1, .has_prev = 0 };
+
         var cb_enc = try ctx.beginCommandBuffer(false);
         var enc = try cb_enc.beginCompute();
+        try encodeStockMlxPleTail(&enc, mlx_ticket, pso_mlx_conv, pso_mlx_sig, pso_mlx_mul, pso_mlx_add, gvn, prev, cw, gv, stm, mlx_conv, mlx_sig, mlx_act, mlx_add, mlx_out, mlx_p);
         _ = try hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{
             .gvn_in = gvn,
             .prev_state = prev,
@@ -1453,6 +1729,7 @@ test "gpu-qwen4-staging-ports-parity: hc encodePleConv 0-ULP Stock MLX (vec4 & s
         try checkGuardTail(ns_g);
 
         const got = out_g.view.hostSlice(u16).?;
+        const mlx_got = mlx_out.hostSlice(u16).?;
         for (0..65536) |raw| {
             const bits: u16 = @intCast(raw);
             // GPU conv tap `fma(float(gvn), 1.0f, 0.0f)` flushes subnormal inputs and turns `-0.0` into `+0.0`.
@@ -1460,7 +1737,10 @@ test "gpu-qwen4-staging-ports-parity: hc encodePleConv 0-ULP Stock MLX (vec4 & s
             const want = pleEpilogueStockBf16(acc, 0, 0);
             if ((want & 0x7FFF) > 0x7F80) {
                 try std.testing.expect(std.math.isNan(harness.bf16BitsToF32(got[raw])));
+                try std.testing.expect(std.math.isNan(harness.bf16BitsToF32(mlx_got[raw])));
             } else {
+                // Exact 0-ULP bit match against live Stock MLX 0.33.0 GPU chain
+                try std.testing.expectEqual(mlx_got[raw], got[raw]);
                 try std.testing.expectEqual(want, got[raw]);
             }
         }
@@ -1568,7 +1848,7 @@ test "gpu-qwen4-staging-ports-parity: hc encodePleConv 0-ULP Stock MLX (vec4 & s
         _ = try cb_enc.commitAndWait();
         try std.testing.expectEqualSlices(u16, out1.hostSlice(u16).?, out4.hostSlice(u16).?[0..cc]);
     }
-    std.debug.print("[STAGING-PORTS] 7/10 hc encodePleConv (0-ULP Stock MLX vec4+scalar, Qwen4 C=2048, 65536 F8, F1/O3/O5, b07cbc0f RED witness): PASS\n", .{});
+    std.debug.print("[STAGING-PORTS] 7/10 hc encodePleConv (0-ULP live A/B vs Stock MLX 0.33.0 GPU conv1d+Sigmoid+Mul+Add+Add vec4+scalar, Qwen4 C=2048, 65536 BF16, F1/O3/O5, b07cbc0f RED witness): PASS\n", .{});
 }
 
 // ============================================================================

@@ -4,11 +4,12 @@
 // Supports `k_size` in `2..8`, `dilation >= 1`, arbitrary `c_tot >= 1`, `seq_len >= 1`, `b_cnt >= 1`,
 // and optional `prev_state` (`has_prev != 0`).
 //
-// Arithmetic contract (`.mlx_safe`, 0-ULP bit-identical to stock MLX `conv1d + silu + add + add`
-// and `PleTreeConvAddCore` / `PleDilatedConvAddCore`):
+// Arithmetic contract (`.mlx_safe`, 0-ULP bit-exact against Stock MLX 0.33.0 on Metal GPU for
+// `conv1d + silu + add + add` and `PleTreeConvAddCore` / `PleDilatedConvAddCore`):
 //   1. `acc = sum_{k=0..K-1} fma(float(x[t + k * dilation, c]), float(w[c, k]), acc)` (F32, init `0.0f`)
 //   2. `conv_bf = bfloat(acc)`
-//   3. `sig_bf = Sigmoid<bfloat>(conv_bf)` (exact step-by-step MLX BF16 sigmoid, 0-ULP vs `sigtab[65536]`)
+//   3. `sig_bf = Sigmoid<bfloat>(conv_bf)` (exact step-by-step MLX BF16 sigmoid, 0-ULP vs Stock MLX 0.33.0
+//      on Metal GPU across all 65,536 BF16 bit patterns including GPU hardware DAZ/FTZ on `0xC2AF..0xC2B1`)
 //   4. `conv_act = bfloat(float(conv_bf) * float(sig_bf))`
 //   5. `addend = bfloat(float(gv_in) + float(conv_act))`
 //   6. `out = bfloat(float(stream_in) + float(addend))`
@@ -140,8 +141,9 @@ struct PleConvCore {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    // Exact stock MLX `Sigmoid<bfloat>` step-by-step rounding under `.mlx_safe`:
-    // matches `sigtab[65536]` (`bf16SigmoidBits`) 0-ULP on all 65,536 BF16 bit patterns,
+    // Exact Stock MLX 0.33.0 `Sigmoid<bfloat>` step-by-step rounding under `.mlx_safe`:
+    // matches Stock MLX 0.33.0 on Metal GPU 0-ULP across all 65,536 BF16 bit patterns (including
+    // Apple GPU hardware DAZ/FTZ flushing `0xC2AF..0xC2B1` subnormal outputs to `0.0`),
     // saturates `|x| > 90` cleanly to `1.0` / `0.0` (O5), and preserves NaN as `0x7FC0` (O3/F12).
     static QS_DEVICE QS_FORCEINLINE bfloat sigmoid_bf16_exact(bfloat x_bf) {
         const ushort bits = as_type<ushort>(x_bf);
