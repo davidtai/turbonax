@@ -103,7 +103,7 @@ struct SparseBlockScoreCore {
             float dot = float(qv[0]) * kf.x + float(qv[1]) * kf.y +
                         float(qv[2]) * kf.z + float(qv[3]) * kf.w;
             dot = metal::simd_sum(dot);
-            total += metal::max(0.0f, dot);
+            total += qs_relu_nan_f32(dot);
         }
         if (lane == 0u) {
             typename Binding::Coord coord{};
