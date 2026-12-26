@@ -1171,6 +1171,44 @@ pub fn build(b: *std.Build) void {
     run_pr14_gpu.has_side_effects = true;
     gpu_pr14_gate_step.dependOn(&run_pr14_gpu.step);
 
+    const tree_dec_solo_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-tree-dec-solo-parity",
+        .root_module = pr14_gate_mod,
+        .filters = &.{"gpu-qsa-tree-dec-solo-parity:"},
+    });
+    const gpu_tree_dec_solo_parity_compile_step = b.step(
+        "gpu-qsa-tree-dec-solo-parity-compile",
+        "Compile QSA TreeDecSoloMultiq W=2..8 0-ULP parity GPU gate",
+    );
+    gpu_tree_dec_solo_parity_compile_step.dependOn(&tree_dec_solo_parity_test.step);
+
+    const gpu_tree_dec_solo_parity_step = b.step(
+        "gpu-qsa-tree-dec-solo-parity",
+        "Run QSA TreeDecSoloMultiq W=2..8 0-ULP parity vs v1 + f64 oracle + 2 GPU mutants",
+    );
+    const run_tree_dec_solo_parity = b.addRunArtifact(tree_dec_solo_parity_test);
+    run_tree_dec_solo_parity.has_side_effects = true;
+    gpu_tree_dec_solo_parity_step.dependOn(&run_tree_dec_solo_parity.step);
+
+    const tree_dec_solo_rep_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-tree-dec-solo-repeatability",
+        .root_module = pr14_gate_mod,
+        .filters = &.{"gpu-qsa-tree-dec-solo-repeatability:"},
+    });
+    const gpu_tree_dec_solo_rep_compile_step = b.step(
+        "gpu-qsa-tree-dec-solo-repeatability-compile",
+        "Compile QSA TreeDecSoloMultiq (w8 NS=40,80; w6 NS=40) & DecodePartsTree (M=7,8) 999x repeatability GPU gate",
+    );
+    gpu_tree_dec_solo_rep_compile_step.dependOn(&tree_dec_solo_rep_test.step);
+
+    const gpu_tree_dec_solo_rep_step = b.step(
+        "gpu-qsa-tree-dec-solo-repeatability",
+        "Run QSA TreeDecSoloMultiq (w8 NS=40,80; w6 NS=40) & DecodePartsTree (M=7,8) 999x repeatability GPU gate",
+    );
+    const run_tree_dec_solo_rep = b.addRunArtifact(tree_dec_solo_rep_test);
+    run_tree_dec_solo_rep.has_side_effects = true;
+    gpu_tree_dec_solo_rep_step.dependOn(&run_tree_dec_solo_rep.step);
+
     // Issue #38 speculative-verify vs sequential M=1 0-ULP GPU parity gate
     const issue38_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_issue38_draft_parity_gate.zig"),
