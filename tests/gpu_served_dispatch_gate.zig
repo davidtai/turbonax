@@ -6,7 +6,7 @@
 //! Metal wrappers.
 //!
 //! For every covered row (`row.v2_graph != null`):
-//!   1. Compiles the v1 arm via Quicksilver's ACTUAL `qs.custom_kernel.generateSource` over
+//!   1. Compiles the v1 arm via Quicksilver's ACTUAL `qmlx.custom_kernel.generateSource` over
 //!      verbatim `src/w8a8/hint8_gemv.metal` + `row.gemv.?.v1_defines` with the row's recorded
 //!      template args (`BM`, `B_BLK`, `XT`, `TY`) and recorded `row.math_mode`, and asserts
 //!      `gen.fn_name_z == row.pipeline`.
@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const fusion_gen = @import("turbonax_fusion_generated");
 const nax_int8 = @import("turbonax_nax_int8");
 const qsa = @import("turbonax_qsa");
@@ -227,7 +228,7 @@ fn compileVerbatimV1SumTopkViaCustomKernel(
     else
         &in_names_inv;
 
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = in_names,
         .output_names = &out_names,
@@ -236,7 +237,7 @@ fn compileVerbatimV1SumTopkViaCustomKernel(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = out_dt } },
         .{ .name = "IN_T", .value = .{ .dtype = in_dt } },
         .{ .name = "SH_T", .value = .{ .dtype = sh_dt } },
@@ -266,7 +267,7 @@ fn compileVerbatimV1SumTopkViaCustomKernel(
     };
     const outputs = [_]qs.Tensor{out_v1};
 
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, &outputs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, &outputs, &targs);
     errdefer gen.deinit(allocator);
 
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
@@ -280,7 +281,7 @@ fn compileVerbatimV1SumTopkViaCustomKernel(
 }
 
 const V1CompiledRow = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1CompiledRow, allocator: std.mem.Allocator) void {
@@ -288,7 +289,7 @@ const V1CompiledRow = struct {
     }
 };
 
-/// Compiles v1 through Quicksilver's ACTUAL `qs.custom_kernel.generateSource` over verbatim
+/// Compiles v1 through Quicksilver's ACTUAL `qmlx.custom_kernel.generateSource` over verbatim
 /// `src/w8a8/hint8_gemv.metal` + `row.gemv.?.v1_defines` with the row's recorded templates and
 /// math mode, and asserts `gen.fn_name_z == row.pipeline`.
 fn compileVerbatimV1ViaCustomKernel(
@@ -309,7 +310,7 @@ fn compileVerbatimV1ViaCustomKernel(
 
     const in_names = [_][]const u8{ "x_rot", "wq", "ws" };
     const out_names = [_][]const u8{"y"};
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -318,7 +319,7 @@ fn compileVerbatimV1ViaCustomKernel(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "BM", .value = .{ .int = @intCast(g.bm) } },
         .{ .name = "B_BLK", .value = .{ .int = @intCast(g.b_blk) } },
         .{ .name = "XT", .value = .{ .dtype = xt_dt } },
@@ -327,7 +328,7 @@ fn compileVerbatimV1ViaCustomKernel(
     const inputs = [_]qs.Tensor{ x_rot, wq, ws };
     const outputs = [_]qs.Tensor{y_v1};
 
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, &inputs, &outputs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, &inputs, &outputs, &targs);
     errdefer gen.deinit(allocator);
 
     // Tying invariant: generated Metal kernel function name MUST match the recorded pipeline name!
@@ -342,7 +343,7 @@ fn compileVerbatimV1ViaCustomKernel(
 }
 
 /// Compiles verbatim v1 `hint8_moe_swiglu_rot` / `hint8_moe_swiglu_rot_dep` through
-/// `qs.custom_kernel.generateSource` over `src/w8a8/hint8_moe_fused.metal` +
+/// `qmlx.custom_kernel.generateSource` over `src/w8a8/hint8_moe_fused.metal` +
 /// `row.swiglu_rot.?.v1_defines ++ SIGN_LUT_HEADER`, asserting `gen.fn_name_z == row.pipeline`.
 fn compileVerbatimV1SwigluRotViaCustomKernel(
     allocator: std.mem.Allocator,
@@ -362,7 +363,7 @@ fn compileVerbatimV1SwigluRotViaCustomKernel(
     const in_names_1 = [_][]const u8{"Y1"};
     const in_names_2 = [_][]const u8{ "Y1", "DEP" };
     const out_names = [_][]const u8{"ACT_ROT"};
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = if (sr.has_dep) &in_names_2 else &in_names_1,
         .output_names = &out_names,
@@ -371,7 +372,7 @@ fn compileVerbatimV1SwigluRotViaCustomKernel(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "IN_T", .value = .{ .dtype = in_dt } },
         .{ .name = "OT", .value = .{ .dtype = ot_dt } },
         .{ .name = "INTER", .value = .{ .int = @intCast(sr.inter) } },
@@ -386,7 +387,7 @@ fn compileVerbatimV1SwigluRotViaCustomKernel(
     };
     const outputs = [_]qs.Tensor{act_rot};
 
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, &outputs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, &outputs, &targs);
     errdefer gen.deinit(allocator);
 
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
@@ -506,7 +507,7 @@ fn compileVerbatimV1GroupSmallMViaCustomKernel(
     const gs = row.group_small_m orelse return error.MissingGroupSmallMSpec;
     const in_names = [_][]const u8{"INDS"};
     const out_names = [_][]const u8{ "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR" };
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -515,12 +516,12 @@ fn compileVerbatimV1GroupSmallMViaCustomKernel(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "E", .value = .{ .int = @intCast(gs.e_cnt) } },
     };
     const inputs = [_]qs.Tensor{inds};
     const outputs = [_]qs.Tensor{ active_exp, exp_off, num_active, sorted_pair };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, &inputs, &outputs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, &inputs, &outputs, &targs);
     errdefer gen.deinit(allocator);
     if (inds.shape[0] > 1) {
         try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
@@ -550,7 +551,7 @@ fn compileVerbatimV1RotRouterGateViaCustomKernel(
     defer allocator.free(hdr_full);
     const in_names = [_][]const u8{ "X", "W_R", "W_SG" };
     const out_names = [_][]const u8{ "X_ROT", "R_LOGITS", "SG_LOGIT" };
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -559,14 +560,14 @@ fn compileVerbatimV1RotRouterGateViaCustomKernel(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "K", .value = .{ .int = @intCast(rr.k_dim) } },
         .{ .name = "E", .value = .{ .int = @intCast(rr.e_cnt) } },
         .{ .name = "XT", .value = .{ .dtype = xt_dt } },
     };
     const inputs = [_]qs.Tensor{ x_in, w_r, w_sg };
     const outputs = [_]qs.Tensor{ x_rot, r_logits, sg_logit };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, &inputs, &outputs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, &inputs, &outputs, &targs);
     errdefer gen.deinit(allocator);
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -949,7 +950,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
     defer arena.deinit();
 
     const mode_label: []const u8 = if (run_timing) "0-ULP + standard per-row speed gate" else "0-ULP Parity Only";
-    std.debug.print("\n=== TurboNAX PR 1 Served-Dispatch Per-Row Verification ({s}; qs.custom_kernel.generateSource over verbatim src/w8a8/hint8_gemv.metal) ===\n", .{mode_label});
+    std.debug.print("\n=== TurboNAX PR 1 Served-Dispatch Per-Row Verification ({s}; qmlx.custom_kernel.generateSource over verbatim src/w8a8/hint8_gemv.metal) ===\n", .{mode_label});
 
     var total_rows: usize = 0;
     var covered_rows: usize = 0;
@@ -1049,7 +1050,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                     var enc = try cb.beginCompute();
                     const inputs = [_]qs.Tensor{inds};
                     const outputs = [_]qs.Tensor{ ae1.view, eo1.view, na1.view, sp1.view };
-                    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &inputs, &outputs, shape.grid, shape.tg, null);
+                    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &inputs, &outputs, shape.grid, shape.tg, null);
                     const res = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
                         .inds = inds,
                         .active_exp = ae2.view,
@@ -1152,7 +1153,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                         fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
                             const ins_a = [_]qs.Tensor{a.inds};
                             const outs_a = [_]qs.Tensor{ a.ae1, a.eo1, a.na1, a.sp1 };
-                            try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins_a, &outs_a, a.grid, a.tg, null);
+                            try qmlx.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins_a, &outs_a, a.grid, a.tg, null);
                         }
                         fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                             _ = try nax_int8.encodeMoeGroupSmallMDesc(a.c.dev, &a.c.pipelines, enc, .{
@@ -1220,7 +1221,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                     var enc = try cb.beginCompute();
                     const inputs = [_]qs.Tensor{inds};
                     const outputs = [_]qs.Tensor{ ae1.view, eo1.view, na1.view, sp1.view };
-                    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &inputs, &outputs, .{ 256, 1, 1 }, .{ 256, 1, 1 }, null);
+                    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &inputs, &outputs, .{ 256, 1, 1 }, .{ 256, 1, 1 }, null);
                     const res = try nax_int8.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
                         .inds = inds,
                         .active_exp = ae2.view,
@@ -1330,7 +1331,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                     var enc = try cb.beginCompute();
                     const inputs = [_]qs.Tensor{ x_in, w_r, w_sg };
                     const outputs = [_]qs.Tensor{ xr1.view, rl1.view, sg1.view };
-                    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &inputs, &outputs, shape.grid, shape.tg, null);
+                    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &inputs, &outputs, shape.grid, shape.tg, null);
                     const res = try nax_int8.encodeMoeRotRouterGate(ctx.dev, &ctx.pipelines, &enc, .{
                         .x_in = x_in,
                         .w_r = w_r,
@@ -1456,7 +1457,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                         fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
                             const ins_a = [_]qs.Tensor{ a.x_in, a.w_r, a.w_sg };
                             const outs_a = [_]qs.Tensor{ a.xr1, a.rl1, a.sg1 };
-                            try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins_a, &outs_a, a.grid, a.tg, null);
+                            try qmlx.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins_a, &outs_a, a.grid, a.tg, null);
                         }
                         fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                             _ = try nax_int8.encodeMoeRotRouterGate(a.c.dev, &a.c.pipelines, enc, .{
@@ -1506,7 +1507,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 var enc = try cb.beginCompute();
                 const inputs = [_]qs.Tensor{ x_in, w_r, w_sg };
                 const outputs = [_]qs.Tensor{ xr1.view, rl1.view, sg1.view };
-                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &inputs, &outputs, .{ (1 + e_cnt / 8) * 256, m_rows, 1 }, .{ 256, 1, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &inputs, &outputs, .{ (1 + e_cnt / 8) * 256, m_rows, 1 }, .{ 256, 1, 1 }, null);
                 _ = try nax_int8.encodeMoeRotRouterGate(ctx.dev, &ctx.pipelines, &enc, .{
                     .x_in = x_in,
                     .w_r = w_r,
@@ -1573,7 +1574,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                         break :blk in_buf[0..1];
                     };
                     const outputs = [_]qs.Tensor{out1.view};
-                    try qs.custom_kernel.dispatchPsoRw(
+                    try qmlx.custom_kernel.dispatchPsoRw(
                         ctx.dev,
                         &ctx.pipelines,
                         &enc,
@@ -1629,7 +1630,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                                 break :blk ins_b[0..1];
                             };
                             const outs_a = [_]qs.Tensor{a.o1};
-                            try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, ins_a, &outs_a, a.grid, a.tg, null);
+                            try qmlx.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, ins_a, &outs_a, a.grid, a.tg, null);
                         }
                         fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                             _ = try nax_int8.encodeSwigluRot(a.c.dev, &a.c.pipelines, enc, .{ .y1 = a.y1, .act_rot = a.o2 });
@@ -1706,7 +1707,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                         break :blk in_buf[0..4];
                     };
                     const outputs = [_]qs.Tensor{o1.view};
-                    try qs.custom_kernel.dispatchPsoRw(
+                    try qmlx.custom_kernel.dispatchPsoRw(
                         ctx.dev,
                         &ctx.pipelines,
                         &enc,
@@ -1848,7 +1849,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                                 break :blk in_buf[0..4];
                             };
                             const outs_a = [_]qs.Tensor{a.o1};
-                            try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, inputs, &outs_a, a.grid, a.tg, null);
+                            try qmlx.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, inputs, &outs_a, a.grid, a.tg, null);
                         }
                         fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                             if (a.use_inv) {
@@ -1927,7 +1928,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 var enc = try cb.beginCompute();
                 const inputs = [_]qs.Tensor{ x_rot, wq, ws };
                 const outputs = [_]qs.Tensor{y1_view};
-                try qs.custom_kernel.dispatchPsoRw(
+                try qmlx.custom_kernel.dispatchPsoRw(
                     ctx.dev,
                     &ctx.pipelines,
                     &enc,
@@ -1986,7 +1987,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                     fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
                         const ins_a = [_]qs.Tensor{ a.x_rot, a.wq, a.ws };
                         const outs_a = [_]qs.Tensor{a.y1};
-                        try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins_a, &outs_a, a.grid, a.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins_a, &outs_a, a.grid, a.tg, null);
                     }
                     fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                         _ = try nax_int8.encodeGemv(a.c.dev, &a.c.pipelines, enc, .{
@@ -2083,7 +2084,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                 var enc = try cb.beginCompute();
                 const inputs = [_]qs.Tensor{ x_rot, wq, ws };
                 const outputs = [_]qs.Tensor{y1.view};
-                try qs.custom_kernel.dispatchPsoRw(
+                try qmlx.custom_kernel.dispatchPsoRw(
                     ctx.dev,
                     &ctx.pipelines,
                     &enc,
@@ -2212,7 +2213,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
             var enc = try cb.beginCompute();
             const ins = [_]qs.Tensor{y1};
             const outs = [_]qs.Tensor{out1.view};
-            try qs.custom_kernel.dispatchPsoRw(
+            try qmlx.custom_kernel.dispatchPsoRw(
                 ctx.dev,
                 &ctx.pipelines,
                 &enc,

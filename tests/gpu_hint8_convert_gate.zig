@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const quant = @import("turbonax_quant");
 const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
@@ -59,7 +60,7 @@ fn randNonNanE4M3(rnd: std.Random) u8 {
 }
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -99,7 +100,7 @@ fn compileV1ConvertBank(
     };
 
     const invb_bits: i32 = @bitCast(f64_ref.invSqrt(h_dim));
-    var targs_buf: [9]qs.custom_kernel.TemplateBinding = undefined;
+    var targs_buf: [9]qmlx.custom_kernel.TemplateBinding = undefined;
     var n_targs: usize = 0;
     targs_buf[n_targs] = .{ .name = "K", .value = .{ .int = @intCast(k_dim) } };
     n_targs += 1;
@@ -127,7 +128,7 @@ fn compileV1ConvertBank(
         },
     }
 
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = switch (src) {
             .nvfp4 => "tnx_h8_nvfp4_to_rf",
             .mxfp8 => "tnx_h8_mxfp8_to_rf",
@@ -140,7 +141,7 @@ fn compileV1ConvertBank(
         .atomic_outputs = false,
         .math_mode = .mlx_safe,
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, targs_buf[0..n_targs]);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, targs_buf[0..n_targs]);
     errdefer gen.deinit(allocator);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = gen.fn_name_z,
@@ -175,7 +176,7 @@ fn compileV1ConvertLinear(
     const in_names = [_][]const u8{ "W", "S", "BI" };
     const out_names = [_][]const u8{ "Q", "WS" };
     const invb_bits: i32 = @bitCast(f64_ref.invSqrt(h_dim));
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = if (is_mxfp8) .uint8 else sc_dt } },
         .{ .name = "N", .value = .{ .int = @intCast(n_rows) } },
         .{ .name = "K", .value = .{ .int = @intCast(k_dim) } },
@@ -197,7 +198,7 @@ fn compileV1ConvertLinear(
         "tnx_linear8_to_hint8_v1ref_v6",
         "tnx_linear8_to_hint8_v1ref_v7",
     };
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = linear_ref_names[name_idx],
         .input_names = &in_names,
         .output_names = &out_names,
@@ -206,7 +207,7 @@ fn compileV1ConvertLinear(
         .atomic_outputs = false,
         .math_mode = .mlx_safe,
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
     errdefer gen.deinit(allocator);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = gen.fn_name_z,
@@ -390,7 +391,7 @@ fn verifyBankCase(
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins_buf[0..n_ins], &outs_v1, .{ n_tgs * tg_threads, 1, 1 }, .{ tg_threads, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins_buf[0..n_ins], &outs_v1, .{ n_tgs * tg_threads, 1, 1 }, .{ tg_threads, 1, 1 }, null);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -571,7 +572,7 @@ fn verifyLinearCase(
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ n_tgs * 256, 1, 1 }, .{ 256, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ n_tgs * 256, 1, 1 }, .{ 256, 1, 1 }, null);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -1326,7 +1327,7 @@ test "gpu-hint8-convert-abba: standard speed gate vs v1 convert_bank and convert
             v2s: quant.ConvertBankSpec,
 
             fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
-                try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, self.tg, null);
+                try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, self.tg, null);
             }
             fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                 _ = try quant.encodeConvertBank(self.ctx.dev, &self.ctx.pipelines, enc, self.v2s);
@@ -1406,7 +1407,7 @@ test "gpu-hint8-convert-abba: standard speed gate vs v1 convert_bank and convert
             v2s: quant.ConvertLinearSpec,
 
             fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
-                try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, .{ 256, 1, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.grid, .{ 256, 1, 1 }, null);
             }
             fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                 _ = try quant.encodeConvertLinear(self.ctx.dev, &self.ctx.pipelines, enc, self.v2s);
