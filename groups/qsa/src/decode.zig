@@ -832,14 +832,14 @@ pub fn encodeDecodeMergeBatched(
     };
 }
 
-// ── 4. Batched Tree/Linear Separate-KV Verify `QsaDecodePartsTree` (`M = 2..8`) ──
+// ── 4. Batched Tree/Linear Separate-KV Verify `QsaDecodePartsTree` (`M = 1..8`) ──
 
 pub const MAX_TREE_NK_LEN: u32 = 16;
 
-/// Single-owner split plan for batched tree/linear separate-KV verify (`2 <= m_rows <= 8`).
-/// Keeps `M = 1` structurally on `QsaDecodeParts`/`Merge` while serving both linear and branching
-/// DFlash2 verify trees on immutable history `(k, v)` (`[0..p0)`) + separate candidate `(nk, nv)`
-/// (`[0..nk_len)`), reusing `DECODE_MERGE_BATCHED_BUNDLE` (`NS = 65`) unchanged.
+/// Single-owner split plan for tree/linear separate-KV decode & verify (`1 <= m_rows <= 8`).
+/// Serves single-row separate-KV MTP drafting (`m_rows == 1`, `tree_mode == true`, `ancb[0] = (1 << nk_len) - 1`)
+/// as well as linear and branching verify trees (`m_rows = 2..8`) on immutable history `(k, v)` (`[0..p0)`)
+/// + separate candidate `(nk, nv)` (`[0..nk_len)`), reusing `DECODE_MERGE_BATCHED_BUNDLE` (`NS = 65`) unchanged.
 ///
 /// ## Caller contract on GPU data (not host-verifiable)
 /// - Candidate order within the verify window is ascending candidate index (`nth_set_bit16`),
@@ -869,7 +869,7 @@ pub const QsaDecodeTreeSplitPlan = struct {
         kb: u32,
         ratio: u32,
     ) op_contract.Error!QsaDecodeTreeSplitPlan {
-        if (p0 < graphs.RATIO_SERVED or m_rows < 2 or m_rows > MAX_BATCHED_VERIFY_ROWS or
+        if (p0 < graphs.RATIO_SERVED or m_rows < 1 or m_rows > MAX_BATCHED_VERIFY_ROWS or
             nk_len < m_rows or nk_len > MAX_TREE_NK_LEN or
             kb != graphs.PREFILL_TOPK_CAP or ratio != graphs.RATIO_SERVED)
         {
@@ -1312,11 +1312,34 @@ test "qsa/decode: tree separate-KV split plan and fail-closed contracts" {
     // Exact hist_complete limit (n_extra == 0) is accepted.
     const plan_no_extra = try QsaDecodeTreeSplitPlan.init(17724, 3, 3, 4431, true, 512, 4);
     try std.testing.expectEqual(@as(u32, 65), plan_no_extra.n_splits);
+    // Single-row separate-KV overlay (M=1, nk_len=1..7, e.g. MTP drafting without padding rows) is accepted.
+    const plan_m1 = try QsaDecodeTreeSplitPlan.init(2048, 1, 4, 513, true, 512, 4);
+    try std.testing.expectEqual(@as(u32, 65), plan_m1.n_splits);
+    const plan_m1_cross = try QsaDecodeTreeSplitPlan.init(2047, 1, 5, 513, true, 512, 4);
+    try std.testing.expectEqual(@as(u32, 65), plan_m1_cross.n_splits);
+    const f_m1_parts: op_contract.Facts(DecodePartsTreeArg) = .init(.{
+        .q = prep.makeFakeFacts(&.{ 1, 16, 1, 256 }, .bfloat16, 1),
+        .k = prep.makeFakeFacts(&.{ 1, 2, 2048, 256 }, .bfloat16, 2),
+        .v = prep.makeFakeFacts(&.{ 1, 2, 2048, 256 }, .bfloat16, 3),
+        .nk = prep.makeFakeFacts(&.{ 1, 2, 4, 256 }, .bfloat16, 4),
+        .nv = prep.makeFakeFacts(&.{ 1, 2, 4, 256 }, .bfloat16, 5),
+        .blocks = prep.makeFakeFacts(&.{ 1, 1, 512 }, .int32, 6),
+        .ancb = prep.makeFakeFacts(&.{1}, .uint32, 7),
+        .pacc = prep.makeFakeFacts(&.{ 1, 16, 65, 256 }, .float32, 8),
+        .pml = prep.makeFakeFacts(&.{ 1, 16, 65, 2 }, .float32, 9),
+    });
+    _ = try op_contract.validate(&DECODE_PARTS_TREE_CONTRACT, .metal, &f_m1_parts, plan_m1);
+    const f_m1_merge: op_contract.Facts(DecodeMergeArg) = .init(.{
+        .pacc = prep.makeFakeFacts(&.{ 1, 16, 65, 256 }, .float32, 1),
+        .pml = prep.makeFakeFacts(&.{ 1, 16, 65, 2 }, .float32, 2),
+        .out = prep.makeFakeFacts(&.{ 1, 16, 1, 256 }, .bfloat16, 3),
+    });
+    _ = try op_contract.validate(&DECODE_MERGE_TREE_CONTRACT, .metal, &f_m1_merge, plan_m1);
 
-    // Keeps M=1 on QsaDecodeParts/Merge; refuses M=0, M=1, M=9, nk_len<m_rows, nk_len>16, tail+nk>16,
+    // Refuses M=0, M=9, nk_len<m_rows, nk_len>16, tail+nk>16,
     // small p0 where hist_complete+max_extra < 512, nb_blk_limit==0 (both tree and linear), bad nb_blk_limit, bad kb/ratio.
     try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 0, 4, 512, true, 512, 4));
-    try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 1, 4, 512, true, 512, 4));
+    try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 1, 0, 512, true, 512, 4));
     try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 9, 9, 514, true, 512, 4));
     try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 5, 4, 513, true, 512, 4));
     try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 4, 17, 516, true, 512, 4));
