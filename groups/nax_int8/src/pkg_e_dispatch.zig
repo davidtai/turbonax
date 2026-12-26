@@ -64,7 +64,8 @@ fn invSqrtF32Bits(h_blk: u32) u32 {
 }
 
 pub fn softcapBits(softcap: f32) struct { cap: u32, inv_cap: u32 } {
-    if (softcap > 0.0 and std.math.isFinite(softcap)) {
+    // Match v1 (`src/w8a8/hint8_decode.zig:1314,1460`): enable whenever `softcap > 0.0` (incl. +inf -> NaN -> -inf/VOCAB).
+    if (softcap > 0.0) {
         return .{ .cap = @bitCast(softcap), .inv_cap = @bitCast(@as(f32, 1.0) / softcap) };
     }
     return .{ .cap = 0, .inv_cap = 0 };
@@ -491,8 +492,8 @@ pub const GemvStep2Spec = struct {
 
 const GemvS2Arg = enum { x_rot, wq, ws, y };
 const GemvS2Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, smem_x: bool, smem: u32 };
-pub const GEMV_S2_BUNDLES = tableBundles(g.GEMV_STEP2_TABLE);
-const GEMV_SMEMX_BUNDLES = tableBundles(g.GEMV_SMEMX_TABLE);
+pub pub const GEMV_S2_BUNDLES = tableBundles(g.GEMV_STEP2_TABLE);
+pub const GEMV_SMEMX_BUNDLES = tableBundles(g.GEMV_SMEMX_TABLE);
 const GEMV_S2_ALL_KERNELS = tableKernelNames(g.GEMV_STEP2_TABLE) ++ tableKernelNames(g.GEMV_SMEMX_TABLE);
 comptime {
     assertTableSlotsEqual(g.GEMV_STEP2_TABLE, &.{ "x_rot", "wq", "ws", "y" }, false);
@@ -1160,7 +1161,7 @@ pub const LmhS6Spec = struct {
 
 const LmhS6Arg = enum { x_rot, wq, ws, mask, out_v, out_i };
 const LmhS6Dims = struct { row_idx: usize, m: u32, n_tot: u32, k: u32, num_tgs: u32, nsg: u32, out_dt_code: u32, smem: u32 };
-const LMH_S6_BUNDLES = tableBundles(g.LMH_S6_TABLE);
+pub const LMH_S6_BUNDLES = tableBundles(g.LMH_S6_TABLE);
 const LMH_S6_KERNELS = tableKernelNames(g.LMH_S6_TABLE);
 comptime {
     assertTableSlotsEqual(g.LMH_S6_TABLE, &.{ "x_rot", "wq", "ws", "mask", "out_v", "out_i" }, true);
@@ -1230,6 +1231,45 @@ pub const LMH_S6_CONTRACT: op_contract.OpContract(LmhS6Arg, Route, LmhS6Spec, Lm
     .dims = validateLmhS6Dims,
 };
 
+pub fn encodeLmhS6WithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: LmhS6Spec,
+    x_rot: qs.Tensor,
+    wq: qs.Tensor,
+    ws: qs.Tensor,
+    mask: qs.Tensor,
+    out_v: qs.Tensor,
+    out_i: qs.Tensor,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(LmhS6Arg) = .init(.{
+        .x_rot = x_rot.facts(),
+        .wq = wq.facts(),
+        .ws = ws.facts(),
+        .mask = mask.facts(),
+        .out_v = out_v.facts(),
+        .out_i = out_i.facts(),
+    });
+    const v = try op_contract.validate(&LMH_S6_CONTRACT, .metal, &facts, spec);
+    if (pso.kernel_id != op_contract.kernelId(LMH_S6_BUNDLES[v.dims.row_idx].fn_name_z)) return error.InvalidShape;
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < v.dims.nsg * 32) return error.OccupancyFloorFailed;
+    const sc = softcapBits(spec.softcap);
+    const p: g.PkgESoftcapParams = .{ .softcap_bits = sc.cap, .inv_softcap_bits = sc.inv_cap };
+    const r0 = comptime g.LMH_S6_TABLE[0].graph.single;
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(x_rot, comptime bufSlot(r0, "x_rot"));
+    try enc.setTensorReadOnly(wq, comptime bufSlot(r0, "wq"));
+    try enc.setTensorReadOnly(ws, comptime bufSlot(r0, "ws"));
+    try enc.setTensorReadOnly(mask, comptime bufSlot(r0, "mask"));
+    try enc.setTensor(out_v, comptime bufSlot(r0, "out_v"));
+    try enc.setTensor(out_i, comptime bufSlot(r0, "out_i"));
+    try enc.setValue(g.PkgESoftcapParams, &p, comptime paramsSlot(r0));
+    const grid: [3]u32 = .{ v.dims.num_tgs, 1, 1 };
+    const tg: [3]u32 = .{ v.dims.nsg * 32, 1, 1 };
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return makeResult(g.LMH_S6_TABLE[v.dims.row_idx].id, grid, tg, pso, v.dims.smem);
+}
+
 pub fn encodeLmhS6(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -1265,22 +1305,7 @@ pub fn encodeLmhS6(
     try fc.putUint32(222, @intFromBool(spec.has_mask));
     try fc.putUint32(223, v.dims.out_dt_code);
     const pso = try getPsoFc(dev, cache, LMH_S6_BUNDLES[v.dims.row_idx], &fc);
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < v.dims.nsg * 32) return error.OccupancyFloorFailed;
-    const sc = softcapBits(spec.softcap);
-    const p: g.PkgESoftcapParams = .{ .softcap_bits = sc.cap, .inv_softcap_bits = sc.inv_cap };
-    const r0 = comptime g.LMH_S6_TABLE[0].graph.single;
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(x_rot, comptime bufSlot(r0, "x_rot"));
-    try enc.setTensorReadOnly(wq, comptime bufSlot(r0, "wq"));
-    try enc.setTensorReadOnly(ws, comptime bufSlot(r0, "ws"));
-    try enc.setTensorReadOnly(mask, comptime bufSlot(r0, "mask"));
-    try enc.setTensor(out_v, comptime bufSlot(r0, "out_v"));
-    try enc.setTensor(out_i, comptime bufSlot(r0, "out_i"));
-    try enc.setValue(g.PkgESoftcapParams, &p, comptime paramsSlot(r0));
-    const grid: [3]u32 = .{ v.dims.num_tgs, 1, 1 };
-    const tg: [3]u32 = .{ v.dims.nsg * 32, 1, 1 };
-    try enc.launchThreadgroups(v.ticket(), grid, tg);
-    return makeResult(g.LMH_S6_TABLE[v.dims.row_idx].id, grid, tg, pso, v.dims.smem);
+    return encodeLmhS6WithPso(enc, pso, spec, x_rot, wq, ws, mask, out_v, out_i);
 }
 
 // =============================================================================
@@ -1420,7 +1445,9 @@ pub fn encodeLmhS9(
     try enc.setTensorReadOnly(ws, comptime bufSlot(r0, "ws"));
     try enc.setTensor(wq_q4, comptime bufSlot(r0, "wq_q4"));
     try enc.setTensor(ws_q4, comptime bufSlot(r0, "ws_q4"));
-    const grid: [3]u32 = .{ ceilDiv(v.dims.n * (v.dims.k / 64), 256), 1, 1 };
+    const total_g = try op_contract.checkedMulU64(v.dims.n, v.dims.k / 64);
+    if (total_g > std.math.maxInt(u32)) return error.InvalidShape;
+    const grid: [3]u32 = .{ ceilDiv(@intCast(total_g), 256), 1, 1 };
     const tg: [3]u32 = .{ 256, 1, 1 };
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return makeResult("nax_int8_pkg_e_lmh_s9_h8_to_q4", grid, tg, pso, 0);
@@ -1792,7 +1819,7 @@ pub const LmhS15Spec = struct {
 
 const LmhS15Arg = enum { x_or_xq, xs_sum, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max, out_sum };
 const LmhS15Dims = struct { row_idx: usize, m: u32, k: u32, num_tgs: u32, out_dt_code: u32, smem: u32 };
-const LMH_S15_BUNDLES = tableBundles(g.LMH_S15_TABLE);
+pub const LMH_S15_BUNDLES = tableBundles(g.LMH_S15_TABLE);
 const LMH_S15_KERNELS = tableKernelNames(g.LMH_S15_TABLE);
 comptime {
     // Verify BN=64 and BN=128 share identical ABI slots for each (is_w2a8, need_lse) pair
@@ -1899,10 +1926,9 @@ pub const LMH_S15_CONTRACT: op_contract.OpContract(LmhS15Arg, Route, LmhS15Spec,
     .dims = validateLmhS15Dims,
 };
 
-pub fn encodeLmhS15(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
+pub fn encodeLmhS15WithPso(
     enc: *qs.Encoder,
+    pso: qs.Pipeline,
     spec: LmhS15Spec,
     x_or_xq: qs.Tensor,
     xs_sum_opt: ?qs.Tensor,
@@ -1928,16 +1954,7 @@ pub fn encodeLmhS15(
         .out_sum = if (out_sum_opt) |t| t.facts() else null,
     });
     const v = try op_contract.validate(&LMH_S15_CONTRACT, .metal, &facts, spec);
-    const topk1 = (!spec.need_lse) and (spec.topk_p1 == 1);
-    var fc: qs.FnConstants = .none;
-    try fc.putUint32(206, v.dims.k);
-    try fc.putUint32(217, spec.vocab);
-    try fc.putUint32(218, v.dims.num_tgs);
-    try fc.putUint32(221, spec.topk_p1);
-    try fc.putUint32(222, @intFromBool(spec.has_mask));
-    try fc.putUint32(223, v.dims.out_dt_code);
-    if (!spec.need_lse) try fc.putUint32(225, @intFromBool(topk1));
-    const pso = try getPsoFc(dev, cache, LMH_S15_BUNDLES[v.dims.row_idx], &fc);
+    if (pso.kernel_id != op_contract.kernelId(LMH_S15_BUNDLES[v.dims.row_idx].fn_name_z)) return error.InvalidShape;
     if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
     const sc = softcapBits(spec.softcap);
     const p: g.PkgEMRowsSoftcapParams = .{ .m_rows = v.dims.m, .softcap_bits = sc.cap, .inv_softcap_bits = sc.inv_cap };
@@ -1993,6 +2010,48 @@ pub fn encodeLmhS15(
     const tg: [3]u32 = .{ 128, 1, 1 };
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return makeResult(g.LMH_S15_TABLE[v.dims.row_idx].id, grid, tg, pso, v.dims.smem);
+}
+
+pub fn encodeLmhS15(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: LmhS15Spec,
+    x_or_xq: qs.Tensor,
+    xs_sum_opt: ?qs.Tensor,
+    wq_q2: qs.Tensor,
+    ws_q2: qs.Tensor,
+    wb_q2: qs.Tensor,
+    mask: qs.Tensor,
+    out_v: qs.Tensor,
+    out_i: qs.Tensor,
+    out_max_opt: ?qs.Tensor,
+    out_sum_opt: ?qs.Tensor,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(LmhS15Arg) = .init(.{
+        .x_or_xq = x_or_xq.facts(),
+        .xs_sum = if (xs_sum_opt) |t| t.facts() else null,
+        .wq_q2 = wq_q2.facts(),
+        .ws_q2 = ws_q2.facts(),
+        .wb_q2 = wb_q2.facts(),
+        .mask = mask.facts(),
+        .out_v = out_v.facts(),
+        .out_i = out_i.facts(),
+        .out_max = if (out_max_opt) |t| t.facts() else null,
+        .out_sum = if (out_sum_opt) |t| t.facts() else null,
+    });
+    const v = try op_contract.validate(&LMH_S15_CONTRACT, .metal, &facts, spec);
+    const topk1 = (!spec.need_lse) and (spec.topk_p1 == 1);
+    var fc: qs.FnConstants = .none;
+    try fc.putUint32(206, v.dims.k);
+    try fc.putUint32(217, spec.vocab);
+    try fc.putUint32(218, v.dims.num_tgs);
+    try fc.putUint32(221, spec.topk_p1);
+    try fc.putUint32(222, @intFromBool(spec.has_mask));
+    try fc.putUint32(223, v.dims.out_dt_code);
+    if (!spec.need_lse) try fc.putUint32(225, @intFromBool(topk1));
+    const pso = try getPsoFc(dev, cache, LMH_S15_BUNDLES[v.dims.row_idx], &fc);
+    return encodeLmhS15WithPso(enc, pso, spec, x_or_xq, xs_sum_opt, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt);
 }
 
 // =============================================================================

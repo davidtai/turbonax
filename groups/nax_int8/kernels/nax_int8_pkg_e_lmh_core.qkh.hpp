@@ -265,7 +265,6 @@ struct Hint8BlockArgmaxCore {
         const int K = int(tnx_fc_n8g_k);
         const int N_TOT = int(tnx_fc_n8g_n);
         const int VOCAB = int(tnx_fc_lmh_vocab);
-        const int NUM_TGS = int(tnx_fc_lmh_num_tgs);
         const int M = (kMaxM == 1) ? 1 : min(int(tnx_fc_n8g_m), kMaxM);
         const bool is_row = (tnx_fc_n8g_row != 0u);
         const bool has_mask = (tnx_fc_lmh_has_mask != 0u);
@@ -448,7 +447,7 @@ struct Hint8BlockArgmaxCore {
                 const int oi = tg_i[m * uint(NSG) + s];
                 if (ov > gmx || (ov == gmx && oi < gid)) { gmx = ov; gid = oi; }
             }
-            const size_t at = size_t(m) * size_t(NUM_TGS) + size_t(tgid);
+            const size_t at = (kMaxM == 1) ? size_t(tgid) : (size_t(m) * size_t(tnx_fc_lmh_num_tgs) + size_t(tgid));
             b.qs__op_out_v[at] = gmx;
             b.qs__op_out_i[at] = gid;
         }
@@ -663,7 +662,6 @@ struct Q4G64BlockArgmaxCore {
         constexpr int NSG = 8, LPR = 8, ROWS_SG = 4, BN = 32;
         const int K = int(tnx_fc_n8g_k);
         const int VOCAB = int(tnx_fc_lmh_vocab);
-        const int NUM_TGS = int(tnx_fc_lmh_num_tgs);
         const int M = (kMaxM == 1) ? 1 : min(int(tnx_fc_n8g_m), kMaxM);
         const bool has_mask = (tnx_fc_lmh_has_mask != 0u);
         const uint out_dt_code = tnx_fc_lmh_out_dt;
@@ -716,7 +714,7 @@ struct Q4G64BlockArgmaxCore {
                 const int oi = tg_i[m * uint(NSG) + s];
                 if (ov > gmx || (ov == gmx && oi < gid)) { gmx = ov; gid = oi; }
             }
-            const size_t at = size_t(m) * size_t(NUM_TGS) + size_t(tgid);
+            const size_t at = (kMaxM == 1) ? size_t(tgid) : (size_t(m) * size_t(tnx_fc_lmh_num_tgs) + size_t(tgid));
             b.qs__op_out_v[at] = gmx;
             b.qs__op_out_i[at] = gid;
         }

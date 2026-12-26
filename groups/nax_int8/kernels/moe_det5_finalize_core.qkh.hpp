@@ -9,26 +9,12 @@
 #define QS_MOE_DET5_FINALIZE_CORE_QKH_HPP
 
 #include "qs_kernel.h"
+#include "nax_int8/det5_lookup.qkh.hpp"
 
 #if defined(__METAL_VERSION__)
 #include <metal_atomic>
 #endif
 
-#ifndef TNX_DET5_HT_SIZE
-#define TNX_DET5_HT_SIZE 524288u
-#endif
-#ifndef TNX_DET5_MAX_OVF
-#define TNX_DET5_MAX_OVF 262144u
-#endif
-#ifndef TNX_DET5_BLOOM_WORDS
-#define TNX_DET5_BLOOM_WORDS 4096u
-#endif
-#ifndef TNX_DET5_MAX_PROBE
-#define TNX_DET5_MAX_PROBE 128u
-#endif
-#ifndef TNX_DET5_HASH_MUL
-#define TNX_DET5_HASH_MUL 2654435761u
-#endif
 #ifndef TNX_DET5_K_OUT
 #define TNX_DET5_K_OUT 2048u
 #endif
@@ -36,10 +22,6 @@
 #define TNX_DET5_VEC_W 8u
 #endif
 
-static_assert(TNX_DET5_HT_SIZE == 524288u && ((TNX_DET5_HT_SIZE & (TNX_DET5_HT_SIZE - 1u)) == 0u), "DET5 HT_SIZE must be 524288 (power of 2)");
-static_assert(TNX_DET5_MAX_OVF == 262144u, "DET5 MAX_OVF must be 262144");
-static_assert(TNX_DET5_BLOOM_WORDS == 4096u, "DET5 BLOOM_WORDS must be 4096");
-static_assert(TNX_DET5_MAX_PROBE == 128u, "DET5 MAX_PROBE must be 128");
 static_assert(TNX_DET5_K_OUT >= 256u && (TNX_DET5_K_OUT % 8u) == 0u, "DET5 K_OUT must be a multiple of 8 >= 256");
 static_assert(TNX_DET5_VEC_W == 4u || TNX_DET5_VEC_W == 8u, "DET5 VEC_W must be 4 or 8");
 
@@ -185,11 +167,6 @@ struct MoeDetI32FinDet5Core {
         constexpr uint VEC_W = Loader::kVecW;
         constexpr bool WITH_SHARED = Unwrap::kWithShared;
         constexpr bool OUT_IS_BF16 = Store::kOutIsBf16;
-        constexpr uint DET5_HT_SIZE = TNX_DET5_HT_SIZE;
-        constexpr uint DET5_HT_MASK = DET5_HT_SIZE - 1u;
-        constexpr uint DET5_MAX_PROBE = TNX_DET5_MAX_PROBE;
-        constexpr uint DET5_HASH_MUL = TNX_DET5_HASH_MUL;
-        constexpr uint DET5_BLOOM_MASK = (TNX_DET5_BLOOM_WORDS * 32u) - 1u;
         constexpr float INV_Q22 = 2.384185791015625e-7f; // 2^-22
         const float tnx_nan = as_type<float>(0x7fc00000u);
 
@@ -222,41 +199,9 @@ struct MoeDetI32FinDet5Core {
             f0 = float4(tnx_nan);
             f1 = float4(tnx_nan);
         } else if ((st & 1u) != 0u) {
-            const uint b0 = (uint(off) >> 2u) & DET5_BLOOM_MASK;
-            if ((b.qs__op_ovf_bloom[b0 >> 5u] & (1u << (b0 & 31u))) != 0u) {
-                #pragma clang loop unroll(full)
-                for (int j = 0; j < 4; ++j) {
-                    const uint key = uint(off + size_t(j)) + 1u;
-                    uint slot = (key * DET5_HASH_MUL) & DET5_HT_MASK;
-                    for (uint probe = 0u; probe < DET5_MAX_PROBE; ++probe) {
-                        const uint cur = b.qs__op_ht_key[slot];
-                        if (cur == key) {
-                            f0[j] = metal::fma(float(b.qs__op_ht_val[slot]), 32.0f, f0[j]);
-                            break;
-                        }
-                        if (cur == 0u) break;
-                        slot = (slot + 1u) & DET5_HT_MASK;
-                    }
-                }
-            }
+            ::qs_det5::lookup_vec4(uint(off), f0, b.qs__op_ovf_bloom, b.qs__op_ht_key, b.qs__op_ht_val);
             if constexpr (VEC_W == 8u) {
-                const uint b1 = (uint(off + 4u) >> 2u) & DET5_BLOOM_MASK;
-                if ((b.qs__op_ovf_bloom[b1 >> 5u] & (1u << (b1 & 31u))) != 0u) {
-                    #pragma clang loop unroll(full)
-                    for (int j = 0; j < 4; ++j) {
-                        const uint key = uint(off + size_t(4 + j)) + 1u;
-                        uint slot = (key * DET5_HASH_MUL) & DET5_HT_MASK;
-                        for (uint probe = 0u; probe < DET5_MAX_PROBE; ++probe) {
-                            const uint cur = b.qs__op_ht_key[slot];
-                            if (cur == key) {
-                                f1[j] = metal::fma(float(b.qs__op_ht_val[slot]), 32.0f, f1[j]);
-                                break;
-                            }
-                            if (cur == 0u) break;
-                            slot = (slot + 1u) & DET5_HT_MASK;
-                        }
-                    }
-                }
+                ::qs_det5::lookup_vec4(uint(off + 4u), f1, b.qs__op_ovf_bloom, b.qs__op_ht_key, b.qs__op_ht_val);
             }
         }
 

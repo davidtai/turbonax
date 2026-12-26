@@ -23,6 +23,7 @@
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
+#include "quant/fwht_butterfly.qkh.hpp"
 #endif
 
 #ifndef TNX_SUPPORTED_INTER
@@ -88,49 +89,7 @@ struct Fwht256TransformHook {
         thread float& v7,
         qs_u32 lane
     ) {
-        // Radix-2 FWHT-256: 3 local stages (bit = 1, 2, 4)
-        {
-            const float t0 = v0 + v1; const float t1 = v0 - v1;
-            const float t2 = v2 + v3; const float t3 = v2 - v3;
-            const float t4 = v4 + v5; const float t5 = v4 - v5;
-            const float t6 = v6 + v7; const float t7 = v6 - v7;
-            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
-            v4 = t4; v5 = t5; v6 = t6; v7 = t7;
-        }
-        {
-            const float t0 = v0 + v2; const float t2 = v0 - v2;
-            const float t1 = v1 + v3; const float t3 = v1 - v3;
-            const float t4 = v4 + v6; const float t6 = v4 - v6;
-            const float t5 = v5 + v7; const float t7 = v5 - v7;
-            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
-            v4 = t4; v5 = t5; v6 = t6; v7 = t7;
-        }
-        {
-            const float t0 = v0 + v4; const float t4 = v0 - v4;
-            const float t1 = v1 + v5; const float t5 = v1 - v5;
-            const float t2 = v2 + v6; const float t6 = v2 - v6;
-            const float t3 = v3 + v7; const float t7 = v3 - v7;
-            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
-            v4 = t4; v5 = t5; v6 = t6; v7 = t7;
-        }
-
-        // 5 simdgroup shuffle stages (lb = 1, 2, 4, 8, 16)
-        auto shuf_stage = [&](ushort lb) __attribute__((always_inline)) {
-            const bool hi = (lane & (qs_u32)lb) != 0u;
-            const float o0 = metal::simd_shuffle_xor(v0, lb); v0 = hi ? (o0 - v0) : (v0 + o0);
-            const float o1 = metal::simd_shuffle_xor(v1, lb); v1 = hi ? (o1 - v1) : (v1 + o1);
-            const float o2 = metal::simd_shuffle_xor(v2, lb); v2 = hi ? (o2 - v2) : (v2 + o2);
-            const float o3 = metal::simd_shuffle_xor(v3, lb); v3 = hi ? (o3 - v3) : (v3 + o3);
-            const float o4 = metal::simd_shuffle_xor(v4, lb); v4 = hi ? (o4 - v4) : (v4 + o4);
-            const float o5 = metal::simd_shuffle_xor(v5, lb); v5 = hi ? (o5 - v5) : (v5 + o5);
-            const float o6 = metal::simd_shuffle_xor(v6, lb); v6 = hi ? (o6 - v6) : (v6 + o6);
-            const float o7 = metal::simd_shuffle_xor(v7, lb); v7 = hi ? (o7 - v7) : (v7 + o7);
-        };
-        shuf_stage(1u);
-        shuf_stage(2u);
-        shuf_stage(4u);
-        shuf_stage(8u);
-        shuf_stage(16u);
+        ::qs_fwht::butterfly_unscaled<8, 256>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
 
         // Exact 1 / sqrt(256) = 0.0625f (`0x3D800000u`)
         const float inv_s256 = as_type<float>(0x3D800000u);
@@ -152,28 +111,8 @@ struct Fwht256TransformHook {
         qs_u32 lane,
         float inv_s
     ) {
-        {
-            const float t0 = v0 + v1; const float t1 = v0 - v1;
-            const float t2 = v2 + v3; const float t3 = v2 - v3;
-            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
-        }
-        {
-            const float t0 = v0 + v2; const float t2 = v0 - v2;
-            const float t1 = v1 + v3; const float t3 = v1 - v3;
-            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
-        }
-        auto shuf4 = [&](ushort lb) __attribute__((always_inline)) {
-            const bool hi = (lane & (qs_u32)lb) != 0u;
-            const float o0 = metal::simd_shuffle_xor(v0, lb); v0 = hi ? (o0 - v0) : (v0 + o0);
-            const float o1 = metal::simd_shuffle_xor(v1, lb); v1 = hi ? (o1 - v1) : (v1 + o1);
-            const float o2 = metal::simd_shuffle_xor(v2, lb); v2 = hi ? (o2 - v2) : (v2 + o2);
-            const float o3 = metal::simd_shuffle_xor(v3, lb); v3 = hi ? (o3 - v3) : (v3 + o3);
-        };
-        shuf4(1u);
-        shuf4(2u);
-        shuf4(4u);
-        shuf4(8u);
-        shuf4(16u);
+        float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+        ::qs_fwht::butterfly_unscaled<4, 128>(v0, v1, v2, v3, d4, d5, d6, d7, lane);
         v0 *= inv_s; v1 *= inv_s; v2 *= inv_s; v3 *= inv_s;
     }
 
@@ -183,20 +122,8 @@ struct Fwht256TransformHook {
         qs_u32 lane,
         float inv_s
     ) {
-        {
-            const float t0 = v0 + v1; const float t1 = v0 - v1;
-            v0 = t0; v1 = t1;
-        }
-        auto shuf2 = [&](ushort lb) __attribute__((always_inline)) {
-            const bool hi = (lane & (qs_u32)lb) != 0u;
-            const float o0 = metal::simd_shuffle_xor(v0, lb); v0 = hi ? (o0 - v0) : (v0 + o0);
-            const float o1 = metal::simd_shuffle_xor(v1, lb); v1 = hi ? (o1 - v1) : (v1 + o1);
-        };
-        shuf2(1u);
-        shuf2(2u);
-        shuf2(4u);
-        shuf2(8u);
-        shuf2(16u);
+        float d2 = 0.0f, d3 = 0.0f, d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+        ::qs_fwht::butterfly_unscaled<2, 64>(v0, v1, d2, d3, d4, d5, d6, d7, lane);
         v0 *= inv_s; v1 *= inv_s;
     }
 #endif
