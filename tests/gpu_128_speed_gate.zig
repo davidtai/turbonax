@@ -1333,3 +1333,324 @@ test "gpu-128-speed-gate: smoke_then_full_42_rows" {
     try harness.doneSpeedGate();
     speed_done = true;
 }
+
+fn runBoundaryProbeRows(allocator: std.mem.Allocator, ctx: *qs.Context, smoke_only: bool) !void {
+    if (comptime !harness.has_microbench) return error.MicrobenchRequired;
+    var gate: harness.SpeedGate = .{};
+    var over_025: usize = 0;
+    var smoke_count: usize = 0;
+    var ring_noise_bad: usize = 0;
+    var lbuf: [64]u8 = undefined;
+
+    // 1. Item 1c: oQ4e GDN decode step crossover probe (S = 4, 6, 8, 12, 16)
+    {
+        var arena = try ctx.createArena(32 * 1024 * 1024);
+        defer arena.deinit();
+
+        const HV: usize = 32;
+        const DK: usize = 128;
+        const DV: usize = 128;
+        const C_DIM: usize = 8192;
+        const ROW_DIM: usize = 4096;
+
+        const conv_st = try arena.allocTensor(&.{ 1, 3, @intCast(C_DIM) }, .bfloat16);
+        const conv_out = try arena.allocTensor(&.{ 1, 3, @intCast(C_DIM) }, .bfloat16);
+        const conv_w = try arena.allocTensor(&.{ @intCast(C_DIM), 4 }, .bfloat16);
+        const a_log = try arena.allocTensor(&.{@intCast(HV)}, .bfloat16);
+        const dt_bias = try arena.allocTensor(&.{@intCast(HV)}, .bfloat16);
+        const norm_w = try arena.allocTensor(&.{@intCast(DV)}, .bfloat16);
+        const y_scr = try arena.allocTensor(&.{ 16, @intCast(HV), @intCast(DV) }, .bfloat16);
+        const oq_qkv = try arena.allocTensor(&.{ 16, @intCast(C_DIM) }, .bfloat16);
+        const oq_z = try arena.allocTensor(&.{ 16, @intCast(ROW_DIM) }, .bfloat16);
+        const oq_b = try arena.allocTensor(&.{ 16, @intCast(HV) }, .bfloat16);
+        const oq_a = try arena.allocTensor(&.{ 16, @intCast(HV) }, .bfloat16);
+        const oq_st_in = try arena.allocTensor(&.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .float32);
+        const oq_st_out = try arena.allocTensor(&.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .float32);
+        const oq_out = try arena.allocTensor(&.{ 16, @intCast(ROW_DIM) }, .bfloat16);
+
+        fillBf16Rand(conv_st.hostSlice(u16).?, 1004, 0.5);
+        fillBf16Rand(conv_w.hostSlice(u16).?, 1006, 0.3);
+        fillBf16Rand(a_log.hostSlice(u16).?, 1007, 0.5);
+        fillBf16Rand(dt_bias.hostSlice(u16).?, 1008, 0.4);
+        fillBf16Rand(norm_w.hostSlice(u16).?, 1009, 0.8);
+        fillBf16Rand(oq_qkv.hostSlice(u16).?, 1012, 0.8);
+        fillBf16Rand(oq_z.hostSlice(u16).?, 1013, 0.8);
+        fillBf16Rand(oq_b.hostSlice(u16).?, 1014, 0.5);
+        fillBf16Rand(oq_a.hostSlice(u16).?, 1015, 0.5);
+        fillF32Rand(oq_st_in.hostSlice(f32).?, 1016, 0.3);
+
+        for ([_]usize{ 4, 6, 8, 12, 16 }) |s| {
+            const C = struct {
+                ctx: *qs.Context,
+                old_spec: gdn.Oq4eDecodeStepSpec,
+                new_spec: gdn.Oq4eDecodeStepSplit2DispSpec,
+                fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try gdn.encodeOq4eDecodeStep(self.ctx.dev, &self.ctx.pipelines, enc, self.old_spec);
+                }
+                fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try gdn.encodeOq4eDecodeStepSplit2Disp(self.ctx.dev, &self.ctx.pipelines, enc, self.new_spec);
+                }
+            };
+            var y_t = y_scr;
+            y_t.shape[0] = @intCast(s);
+            const out_t = firstRows(oq_out, s);
+            const c: C = .{
+                .ctx = ctx,
+                .old_spec = .{
+                    .qkv = firstRows(oq_qkv, s), .z_in = firstRows(oq_z, s), .b_in = firstRows(oq_b, s), .a_in = firstRows(oq_a, s),
+                    .conv_state = conv_st, .conv_w = conv_w, .a_log = a_log, .dt_bias = dt_bias,
+                    .state_in = oq_st_in, .norm_w = norm_w, .conv_out = conv_out, .state_out = oq_st_out,
+                    .out = out_t,
+                },
+                .new_spec = .{
+                    .qkv = firstRows(oq_qkv, s), .z_in = firstRows(oq_z, s), .b_in = firstRows(oq_b, s), .a_in = firstRows(oq_a, s),
+                    .conv_state = conv_st, .conv_w = conv_w, .a_log = a_log, .dt_bias = dt_bias,
+                    .state_in = oq_st_in, .norm_w = norm_w, .conv_out = conv_out, .state_out = oq_st_out,
+                    .y_scratch = y_t, .out = out_t,
+                },
+            };
+            const lbl = std.fmt.bufPrint(&lbuf, "probe_oq4e_step_S{d}", .{s}) catch unreachable;
+            const pouts = [_]harness.ParityBuffer{
+                .{ .name = "out", .bytes = tensorBytes(out_t) },
+                .{ .name = "state_out", .bytes = tensorBytes(oq_st_out) },
+            };
+            try runOneRow(smoke_only, &smoke_count, allocator, &gate, &over_025, ctx, lbl, &c, C.runOld, C.runNew, &pouts);
+        }
+    }
+
+    // 2. Item 2: Contiguous standalone-Z norm-gate crossover probe (M = 64, 128, 256, 512, 1024, 2048, 4096)
+    {
+        var arena = try ctx.createArena(128 * 1024 * 1024);
+        defer arena.deinit();
+
+        const MAX_M: i32 = 4096;
+        const y_in = try arena.allocTensor(&.{ MAX_M, 32, 128 }, .bfloat16);
+        const z_tmp = try arena.allocTensor(&.{ MAX_M, 32, 128 }, .bfloat16);
+        const y_out = try arena.allocTensor(&.{ MAX_M, 32, 128 }, .bfloat16);
+        const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
+        fillBf16Rand(y_in.hostSlice(u16).?, 2002, 1.2);
+        fillBf16Rand(z_tmp.hostSlice(u16).?, 2003, 1.5);
+        fillBf16Rand(norm_w.hostSlice(u16).?, 2004, 0.8);
+
+        for ([_]u32{ 64, 128, 256, 512, 1024, 2048, 4096 }) |m| {
+            const mi: i32 = @intCast(m);
+            const y_m = viewContig(y_in, &.{ mi, 32, 128 });
+            const z_m = viewContig(z_tmp, &.{ mi, 32, 128 });
+            const out_m = viewContig(y_out, &.{ mi, 32, 128 });
+            const C = struct {
+                ctx: *qs.Context,
+                y_m: qs.Tensor,
+                z_m: qs.Tensor,
+                norm_w: qs.Tensor,
+                out_m: qs.Tensor,
+                fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try gdn.encodeBf16GdnNormGate(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .y_in = self.y_m,
+                        .z_in = self.z_m,
+                        .norm_w = self.norm_w,
+                        .y_out = self.out_m,
+                        .eps = 1e-6,
+                    });
+                }
+                fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    _ = try gdn.encodeBf16GdnNormGateStridedZ(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                        .y_in = self.y_m,
+                        .z_buf = self.z_m,
+                        .norm_w = self.norm_w,
+                        .y_out = self.out_m,
+                        .z_off = 0,
+                        .eps = 1e-6,
+                    });
+                }
+            };
+            const c: C = .{ .ctx = ctx, .y_m = y_m, .z_m = z_m, .norm_w = norm_w, .out_m = out_m };
+            const lbl = std.fmt.bufPrint(&lbuf, "probe_ng_contig_M{d}", .{m}) catch unreachable;
+            try runOneRow(smoke_only, &smoke_count, allocator, &gate, &over_025, ctx, lbl, &c, C.runOld, C.runNew, &.{});
+        }
+    }
+
+    // 3. Item 5b: DFlash2 ring high-batch low-noise check (B = 1 nowrap, 3 wrap, 8 wrap, 64 wrap)
+    {
+        var arena = try ctx.createArena(16 * 1024 * 1024);
+        defer arena.deinit();
+
+        const CAP: u32 = 2048;
+        const HKV: usize = 2;
+        const D: usize = 128;
+        const contig_pso = try dflash2.getOrCompileKvNormRope(ctx.dev, &ctx.pipelines);
+        const ring_pso = try dflash2.getOrCompileKvNormRopeRing(ctx.dev, &ctx.pipelines);
+
+        const kv_all = try arena.allocTensor(&.{ 64, 512 }, .bfloat16);
+        const k_norm = try arena.allocTensor(&.{128}, .bfloat16);
+        const pos_arr = try arena.allocTensor(&.{2}, .int32);
+        const k_tmp = try arena.allocTensor(&.{ 2, 64, 128 }, .bfloat16);
+        const v_tmp = try arena.allocTensor(&.{ 2, 64, 128 }, .bfloat16);
+        const k_ring = try arena.allocTensor(&.{ 2, @intCast(CAP), 128 }, .bfloat16);
+        const v_ring = try arena.allocTensor(&.{ 2, @intCast(CAP), 128 }, .bfloat16);
+
+        fillBf16Rand(kv_all.hostSlice(u16).?, 5101, 1.0);
+        fillBf16Rand(k_norm.hostSlice(u16).?, 5102, 0.8);
+
+        const RingCase = struct { b_len: u32, write_start: u32, name: []const u8 };
+        const ring_cases = [_]RingCase{
+            .{ .b_len = 1, .write_start = 100, .name = "probe_df2_ring_nowrap_B1" },
+            .{ .b_len = 3, .write_start = 2046, .name = "probe_df2_ring_wrap_B3" },
+            .{ .b_len = 8, .write_start = 2044, .name = "probe_df2_ring_wrap_B8" },
+            .{ .b_len = 64, .write_start = 2016, .name = "probe_df2_ring_wrap_B64" },
+        };
+        const ring_cfg: harness.GateConfig = .{
+            .rounds = 11,
+            .min_cb_ns = 8_000_000.0,
+            .initial_batch = 512,
+            .max_batch = 2048,
+            .max_noise_retries = 3,
+        };
+        for (ring_cases) |rc| {
+            const ps = pos_arr.hostSlice(i32).?;
+            ps[0] = 4096;
+            ps[1] = @intCast(rc.b_len);
+            const kv_b = viewContig(kv_all, &.{ @intCast(rc.b_len), 512 });
+            const kt_b = viewContig(k_tmp, &.{ 2, @intCast(rc.b_len), 128 });
+            const vt_b = viewContig(v_tmp, &.{ 2, @intCast(rc.b_len), 128 });
+            const first_len: u32 = @min(rc.b_len, CAP - rc.write_start);
+            const wrap_len: u32 = rc.b_len - first_len;
+
+            const C = struct {
+                ctx: *qs.Context,
+                contig_pso: qs.Pipeline,
+                ring_pso: qs.Pipeline,
+                b_len: u32,
+                write_start: u32,
+                first_len: u32,
+                wrap_len: u32,
+                kv_b: qs.Tensor,
+                k_norm: qs.Tensor,
+                pos_arr: qs.Tensor,
+                kt_b: qs.Tensor,
+                vt_b: qs.Tensor,
+                k_ring: qs.Tensor,
+                v_ring: qs.Tensor,
+                fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    try dflash2.encodeKvNormRopeWithPso(enc, self.contig_pso, .{
+                        .b_len = self.b_len,
+                        .eps = 1e-6,
+                        .rope_theta = 10_000_000.0,
+                    }, self.kv_b, self.k_norm, self.pos_arr, self.kt_b, self.vt_b);
+                    enc.memoryBarrierBuffers();
+                    for (0..HKV) |hi| {
+                        const src_hb = hi * @as(usize, self.b_len) * D * 2;
+                        const dst_hb = hi * @as(usize, CAP) * D * 2;
+                        if (self.first_len > 0) {
+                            const fl: i32 = @intCast(self.first_len);
+                            const sk1 = viewContig(try self.kt_b.advanceBytes(src_hb), &.{ fl, 128 });
+                            const dk1 = viewContig(try self.k_ring.advanceBytes(dst_hb + @as(usize, self.write_start) * D * 2), &.{ fl, 128 });
+                            try qs.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, sk1, dk1);
+                            const sv1 = viewContig(try self.vt_b.advanceBytes(src_hb), &.{ fl, 128 });
+                            const dv1 = viewContig(try self.v_ring.advanceBytes(dst_hb + @as(usize, self.write_start) * D * 2), &.{ fl, 128 });
+                            try qs.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, sv1, dv1);
+                        }
+                        if (self.wrap_len > 0) {
+                            const wl: i32 = @intCast(self.wrap_len);
+                            const woff = src_hb + @as(usize, self.first_len) * D * 2;
+                            const sk2 = viewContig(try self.kt_b.advanceBytes(woff), &.{ wl, 128 });
+                            const dk2 = viewContig(try self.k_ring.advanceBytes(dst_hb), &.{ wl, 128 });
+                            try qs.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, sk2, dk2);
+                            const sv2 = viewContig(try self.vt_b.advanceBytes(woff), &.{ wl, 128 });
+                            const dv2 = viewContig(try self.v_ring.advanceBytes(dst_hb), &.{ wl, 128 });
+                            try qs.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, sv2, dv2);
+                        }
+                    }
+                }
+                fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+                    try dflash2.encodeKvNormRopeRingWithPso(enc, self.ring_pso, .{
+                        .b_len = self.b_len,
+                        .write_start = self.write_start,
+                        .ring_cap = CAP,
+                        .eps = 1e-6,
+                        .rope_theta = 10_000_000.0,
+                    }, self.kv_b, self.k_norm, self.pos_arr, self.k_ring, self.v_ring);
+                }
+            };
+            const c: C = .{
+                .ctx = ctx, .contig_pso = contig_pso, .ring_pso = ring_pso,
+                .b_len = rc.b_len, .write_start = rc.write_start,
+                .first_len = first_len, .wrap_len = wrap_len,
+                .kv_b = kv_b, .k_norm = k_norm, .pos_arr = pos_arr,
+                .kt_b = kt_b, .vt_b = vt_b, .k_ring = k_ring, .v_ring = v_ring,
+            };
+            {
+                const k_snap = try allocator.alloc(u16, k_ring.hostSlice(u16).?.len);
+                defer allocator.free(k_snap);
+                const v_snap = try allocator.alloc(u16, v_ring.hostSlice(u16).?.len);
+                defer allocator.free(v_snap);
+                @memset(k_ring.hostSlice(u16).?, 0xAAAA);
+                @memset(v_ring.hostSlice(u16).?, 0xAAAA);
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    defer cb.release();
+                    var enc = try cb.beginCompute();
+                    try C.runOld(&c, &enc);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                @memcpy(k_snap, k_ring.hostSlice(u16).?);
+                @memcpy(v_snap, v_ring.hostSlice(u16).?);
+                @memset(k_ring.hostSlice(u16).?, 0x5555);
+                @memset(v_ring.hostSlice(u16).?, 0x5555);
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    defer cb.release();
+                    var enc = try cb.beginCompute();
+                    try C.runNew(&c, &enc);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                const kr_got = k_ring.hostSlice(u16).?;
+                const vr_got = v_ring.hostSlice(u16).?;
+                for (0..HKV) |hi| {
+                    for (0..rc.b_len) |t| {
+                        const row = (rc.write_start + @as(u32, @intCast(t))) % CAP;
+                        const off = (hi * @as(usize, CAP) + @as(usize, row)) * D;
+                        try std.testing.expectEqualSlices(u16, k_snap[off .. off + D], kr_got[off .. off + D]);
+                        try std.testing.expectEqualSlices(u16, v_snap[off .. off + D], vr_got[off .. off + D]);
+                    }
+                }
+            }
+            if (smoke_only) {
+                smoke_count += 1;
+                std.debug.print("[128-PROBE-SMOKE] {d:2}/16 {s} PASS\n", .{ smoke_count, rc.name });
+            } else {
+                const row = try harness.runStandardSpeedRow(allocator, &gate, ctx, rc.name, &c, C.runOld, C.runNew, &.{}, ring_cfg);
+                recordRow(&over_025, row);
+                if (row.verdict != .pass) ring_noise_bad += 1;
+            }
+        }
+    }
+
+    const EXPECTED_ROWS: usize = 16;
+    if (smoke_only) {
+        try std.testing.expectEqual(EXPECTED_ROWS, smoke_count);
+        std.debug.print("[128-PROBE-SMOKE-SUMMARY] {d}/{d} PASS\n", .{ smoke_count, EXPECTED_ROWS });
+        return;
+    }
+    std.debug.print("[128-PROBE-DONE] rows={d} ring_bad={d}\n", .{ EXPECTED_ROWS, ring_noise_bad });
+    if (ring_noise_bad > 0) return error.RingNoiseStillTooHigh;
+}
+
+test "gpu-128-boundary-probe: crossover_and_ring_noise" {
+    if (comptime !harness.has_microbench) return error.MicrobenchRequired;
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.UnsupportedOperation;
+
+    try runBoundaryProbeRows(allocator, &ctx, true);
+    try runBoundaryProbeRows(allocator, &ctx, false);
+
+    try harness.doneSpeedGate();
+    speed_done = true;
+}

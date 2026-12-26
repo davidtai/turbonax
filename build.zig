@@ -2110,6 +2110,15 @@ pub fn build(b: *std.Build) void {
     const gpu_128_gate_compile_step = b.step("gpu-128-gate-compile", "Compile only the unified #128 42-row -Dmicrobench speed gate binary");
     gpu_128_gate_compile_step.dependOn(&install_128_gate.step);
 
+    const speed_128_boundary_test = addStrictTest(b, .{
+        .name = "turbonax-128-boundary-probe",
+        .root_module = speed_128_gate_mod,
+        .filters = &.{"gpu-128-boundary-probe:"},
+    });
+    const install_128_boundary = b.addInstallArtifact(speed_128_boundary_test, .{});
+    const gpu_128_boundary_compile_step = b.step("gpu-128-boundary-compile", "Compile only the #128 16-row boundary + ring-noise probe binary");
+    gpu_128_boundary_compile_step.dependOn(&install_128_boundary.step);
+
     const gpu_128_compile_step = b.step("gpu-128-compile", "Compile all #128 GPU parity suites and the unified 42-row -Dmicrobench speed gate");
     gpu_128_compile_step.dependOn(&install_128_gate.step);
     gpu_128_compile_step.dependOn(&gdn_1disp_grid_parity_test.step);
