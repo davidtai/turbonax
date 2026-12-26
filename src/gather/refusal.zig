@@ -94,6 +94,16 @@ pub fn stagedTokDims(k: c_int, m: c_int, rows: ArrayMeta, ids: ArrayMeta) bool {
     return true;
 }
 
+/// Verbatim refusal check of `src/gather/gather.zig` `sortedGateUpAll` up-bank match & width guard.
+pub fn pairedBankMatchOk(w_shape: []const c_int, up_w_shape: []const c_int) bool {
+    return std.mem.eql(c_int, w_shape, up_w_shape) and w_shape.len >= 2 and @rem(w_shape[1], 32) == 0;
+}
+
+/// Verbatim refusal check of `src/gather/gather.zig` `sortedGateUpAll` / `sortedGateUpFusedWithWt` sigtab guard.
+pub fn sigtabFits(sigtab: ArrayMeta) bool {
+    return sigtab.present and sigtab.dt == .bfloat16 and sigtab.elemCount() == 65536;
+}
+
 /// Verbatim refusal check of `src/gather/gather.zig` `sortedGateUpFusedWithWt` fused width guard.
 pub fn fusedWidthOk(w_n: c_int) bool {
     return @rem(w_n, 64) == 0;
