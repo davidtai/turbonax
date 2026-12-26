@@ -188,7 +188,12 @@ fn dispatchMlxGemm(
         .msl_source = msl_src,
         .math_mode = math_mode,
     };
-    const pso = try cache.getOrCompileBundle(dev, bundle);
+    var fc: qs.FnConstants = .{};
+    try fc.putBool(0, (dims.m_rows % BM) == 0);
+    try fc.putBool(1, (dims.n_cols % BN) == 0);
+    try fc.putBool(2, (dims.k_dim % BK) == 0);
+    try fc.putUint32(3, dims.out_round_mode);
+    const pso = try common.compilePipelineFc(dev, cache, bundle, &fc);
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
@@ -201,7 +206,6 @@ fn dispatchMlxGemm(
         .m_rows = dims.m_rows,
         .n_cols = dims.n_cols,
         .k_dim = dims.k_dim,
-        .out_round_mode = dims.out_round_mode,
     };
 
     const swz_m: u32 = @as(u32, 1) << SWZ;

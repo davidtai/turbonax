@@ -106,7 +106,9 @@ fn dispatchNarrow(
         .msl_source = msl_src,
         .math_mode = math_mode,
     };
-    const pso = try cache.getOrCompileBundle(dev, bundle);
+    var fc: qs.FnConstants = .{};
+    try fc.putInt32(0, @intCast(dims.k_dim));
+    const pso = try common.compilePipelineFc(dev, cache, bundle, &fc);
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
@@ -117,7 +119,6 @@ fn dispatchNarrow(
 
     const p: graphs.NarrowGemmN32Params = .{
         .l_rows = dims.l_rows,
-        .k_dim = dims.k_dim,
     };
     const grid: [3]u32 = .{ 1, common.ceilDiv(dims.l_rows, 16), 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };

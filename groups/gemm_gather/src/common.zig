@@ -24,6 +24,17 @@ pub const DispatchError = qs.Error || qs.op_contract.Error || error{
     OccupancyFloorFailed,
 };
 
+pub fn compilePipelineFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    bundle: qs.KernelBundle,
+    fc: *const qs.FnConstants,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const target = bundle.sourceFor(dev.vt.kind) orelse return error.UnsupportedOperation;
+    return cache.getOrCompileStaticFc(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
+}
+
 pub fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;
 }

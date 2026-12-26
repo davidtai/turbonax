@@ -522,7 +522,11 @@ fn dispatchSegDbPlain(
     const g = comptime graphs.segDbGraph(fmt, pk, false);
     const root = g.single;
     const bundle = comptime bundleForGraph(g);
-    const pso = try cache.getOrCompileBundle(dev, bundle);
+    var fc: qs.FnConstants = .{};
+    try fc.putUint32(0, d.chosen_plan.gx);
+    try fc.putUint32(1, d.g_shift);
+    try fc.putBool(2, d.has_rmap);
+    const pso = try common.compilePipelineFc(dev, cache, bundle, &fc);
     const tg_threads = d.chosen_plan.tgThreads();
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
@@ -541,9 +545,6 @@ fn dispatchSegDbPlain(
     const p: graphs.GatherQmmPlainParams = .{
         .nw = d.n_cols,
         .k_dim = d.k_dim,
-        .gx = d.chosen_plan.gx,
-        .g_shift = d.g_shift,
-        .has_rmap = @intFromBool(d.has_rmap),
     };
 
     try enc.bindPipeline(ticket, pso);
@@ -882,7 +883,14 @@ fn dispatchSegDbPaired(
     const g = comptime graphs.segDbGraph(fmt, pk, true);
     const root = g.single;
     const bundle = comptime bundleForGraph(g);
-    const pso = try cache.getOrCompileBundle(dev, bundle);
+    var fc: qs.FnConstants = .{};
+    try fc.putUint32(0, d.chosen_plan.gx);
+    try fc.putUint32(1, d.g_shift);
+    try fc.putBool(2, d.has_rmap);
+    try fc.putUint32(3, d.epi_mode);
+    try fc.putUint32(4, d.esc_mask);
+    try fc.putBool(5, d.weighted != 0);
+    const pso = try common.compilePipelineFc(dev, cache, bundle, &fc);
     const tg_threads = d.chosen_plan.tgThreads();
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
@@ -902,13 +910,7 @@ fn dispatchSegDbPaired(
     const p: graphs.GatherQmmPairedParams = .{
         .nw = nw,
         .k_dim = d.k_dim,
-        .gx = d.chosen_plan.gx,
-        .g_shift = d.g_shift,
-        .has_rmap = @intFromBool(d.has_rmap),
         .up_off = d.up_off,
-        .epi_mode = d.epi_mode,
-        .esc_mask = d.esc_mask,
-        .weighted = d.weighted,
         .limit_u32 = d.limit_u32,
     };
     const em = epiMeta(spec.epilogue);
@@ -1144,7 +1146,13 @@ fn dispatchStagedPlain(
     const g = comptime graphs.stagedGraph(fmt, tile_idx, false);
     const root = g.single;
     const bundle = comptime bundleForGraph(g);
-    const pso = try cache.getOrCompileBundle(dev, bundle);
+    var fc: qs.FnConstants = .{};
+    try fc.putInt32(6, @intCast(d.n_cols));
+    try fc.putInt32(7, @intCast(d.k_dim));
+    try fc.putUint32(8, d.tile.gx);
+    try fc.putBool(9, d.has_rmap);
+    try fc.putUint32(10, d.scat_k);
+    const pso = try common.compilePipelineFc(dev, cache, bundle, &fc);
     const tg_threads = d.tile.tgThreads();
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
@@ -1160,13 +1168,7 @@ fn dispatchStagedPlain(
     const grid: [3]u32 = .{ grid_x, grid_y, 1 };
     const tg: [3]u32 = .{ tg_threads, 1, 1 };
 
-    const p: graphs.GatherQmmStagedPlainParams = .{
-        .nw = d.n_cols,
-        .k_dim = d.k_dim,
-        .gx = d.tile.gx,
-        .has_rmap = @intFromBool(d.has_rmap),
-        .scat_k = d.scat_k,
-    };
+    const p: graphs.GatherQmmStagedPlainParams = .{ .qs__empty = 0 };
 
     const rmap_t = if (spec.scatter) |sc| sc.rows else (spec.rmap orelse spec.tiles);
     const ridx_t = if (spec.scatter) |sc| sc.ridx else spec.tiles;
@@ -1455,7 +1457,16 @@ fn dispatchStagedPaired(
     const g = comptime graphs.stagedGraph(fmt, tile_idx, true);
     const root = g.single;
     const bundle = comptime bundleForGraph(g);
-    const pso = try cache.getOrCompileBundle(dev, bundle);
+    const nw = d.n_cols * 2;
+    var fc: qs.FnConstants = .{};
+    try fc.putInt32(6, @intCast(nw));
+    try fc.putInt32(7, @intCast(d.k_dim));
+    try fc.putUint32(8, d.tile.gx);
+    try fc.putBool(9, d.has_rmap);
+    try fc.putUint32(11, d.epi_mode);
+    try fc.putUint32(12, d.esc_mask);
+    try fc.putBool(13, d.weighted != 0);
+    const pso = try common.compilePipelineFc(dev, cache, bundle, &fc);
     const tg_threads = d.tile.tgThreads();
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
@@ -1465,7 +1476,6 @@ fn dispatchStagedPaired(
     if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
     if (metrics.max_total_threads_per_threadgroup < tg_threads) return error.OccupancyFloorFailed;
 
-    const nw = d.n_cols * 2;
     const cols = nw / d.tile.bn;
     const grid_x = if (d.tile.gx > 0) d.tile.gx else cols;
     const grid_y = if (d.tile.gx > 0) common.ceilDiv(d.max_tiles, d.tile.gx) * cols else d.max_tiles;
@@ -1473,14 +1483,7 @@ fn dispatchStagedPaired(
     const tg: [3]u32 = .{ tg_threads, 1, 1 };
 
     const p: graphs.GatherQmmStagedPairedParams = .{
-        .nw = nw,
-        .k_dim = d.k_dim,
-        .gx = d.tile.gx,
-        .has_rmap = @intFromBool(d.has_rmap),
         .up_off = d.up_off,
-        .epi_mode = d.epi_mode,
-        .esc_mask = d.esc_mask,
-        .weighted = d.weighted,
         .limit_u32 = d.limit_u32,
     };
     const em = epiMeta(spec.epilogue);

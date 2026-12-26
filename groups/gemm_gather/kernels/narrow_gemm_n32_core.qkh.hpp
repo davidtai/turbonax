@@ -16,6 +16,8 @@
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+constant int tnx_fc_narrow_kd [[function_constant(0)]];
 #endif
 
 namespace qs_hooks {
@@ -115,7 +117,7 @@ struct NarrowGemmN32Core {
         typedef typename Binding::store_t::Impl Store;
 
         const int L = int(p.qs__op_l_rows);
-        const int KD = int(p.qs__op_k_dim);
+        const int KD = tnx_fc_narrow_kd;
         const int KQ = KD >> 3;
         const uint sg = uint(QS_HW_WARP_ID());
         const uint lane = uint(QS_HW_LANE_ID());

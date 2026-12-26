@@ -11,6 +11,13 @@
 
 #include "gemm_gather/gemm_gather_nax_common.qkh.hpp"
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+constant bool tnx_fc_mlx_align_m [[function_constant(0)]];
+constant bool tnx_fc_mlx_align_n [[function_constant(1)]];
+constant bool tnx_fc_mlx_align_k [[function_constant(2)]];
+constant uint tnx_fc_mlx_out_round_mode [[function_constant(3)]];
+#endif
+
 namespace qs_hooks {
 
 template <typename TA_T, typename TB_T, typename MMA_T, bool KBLK_V>
@@ -274,8 +281,8 @@ struct MlxGemmNtCore {
             B += BK;
         }
 
-        const short rem_bk = short(K - gemm_k_iterations_aligned * BK);
-        if (rem_bk > 0) {
+        const short rem_bk = tnx_fc_mlx_align_k ? short(0) : short(K - gemm_k_iterations_aligned * BK);
+        if (!tnx_fc_mlx_align_k && rem_bk > 0) {
             metal::simdgroup_barrier(metal::mem_flags::mem_none);
             if (!has_output) return Dtile;
 
@@ -324,7 +331,7 @@ struct MlxGemmNtCore {
         const int M = int(p.qs__op_m_rows);
         const int N = int(p.qs__op_n_cols);
         const int K = int(p.qs__op_k_dim);
-        const uint out_round_mode = p.qs__op_out_round_mode;
+        const uint out_round_mode = tnx_fc_mlx_out_round_mode;
         const int lda = K;
         const int ldb = K;
         const int ldd = N;
@@ -354,10 +361,10 @@ struct MlxGemmNtCore {
 
         const short tm = short(SM * int(simd_group_id / uint(WN)));
         const short tn = short(SN * int(simd_group_id % uint(WN)));
-        const short sgp_sm = short(metal::min(int(SM), M - (c_row + int(tm))));
-        const short sgp_sn = short(metal::min(int(SN), N - (c_col + int(tn))));
-        const bool aligned_m = (sgp_sm == SM);
-        const bool aligned_n = (sgp_sn == SN);
+        const short sgp_sm = tnx_fc_mlx_align_m ? SM : short(metal::min(int(SM), M - (c_row + int(tm))));
+        const short sgp_sn = tnx_fc_mlx_align_n ? SN : short(metal::min(int(SN), N - (c_col + int(tn))));
+        const bool aligned_m = tnx_fc_mlx_align_m || (sgp_sm == SM);
+        const bool aligned_n = tnx_fc_mlx_align_n || (sgp_sn == SN);
 
         A += int(tm) * lda;
         B += int(tn) * ldb;
@@ -366,7 +373,7 @@ struct MlxGemmNtCore {
         auto Dtile = gemm_loop<T, TA, TB, SM, SN, SK, BK, kBlocked>(
             A, B, lda, ldb, K, gemm_k_iterations_aligned, sgp_sm, sgp_sn, aligned_m, aligned_n
         );
-        if (sgp_sm > 0 && sgp_sn > 0) {
+        if ((tnx_fc_mlx_align_m || sgp_sm > 0) && (tnx_fc_mlx_align_n || sgp_sn > 0)) {
             ::qs_hooks::MlxGemmNtF32Store::round_and_store(
                 Dtile, D, ldd, aligned_m, aligned_n, sgp_sm, sgp_sn, out_round_mode
             );

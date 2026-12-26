@@ -320,7 +320,7 @@ fn makeMapGraph(
 // ═══════════════════════════════════════════════════════════════════════════
 
 const NARROW_HDR = "gemm_gather/narrow_gemm_n32_core.qkh.hpp";
-const NARROW_SCALARS = [_]c.OperandDecl{ scalarU32("l_rows"), scalarU32("k_dim") };
+const NARROW_SCALARS = [_]c.OperandDecl{scalarU32("l_rows")};
 const NARROW_IN_OPS = [_]c.OperandDecl{ roBuf("x", VT_BF16), roBuf("w", VT_BF16) };
 
 const node_narrow_loader = makeLoaderNode("gemm_gather_narrow_bf16_loader", "NarrowGemmN32Bf16Loader", NARROW_HDR, VT_BF16, VT_F32, &NARROW_IN_OPS);
@@ -343,7 +343,6 @@ const MLX_GEMM_SCALARS = [_]c.OperandDecl{
     scalarU32("m_rows"),
     scalarU32("n_cols"),
     scalarU32("k_dim"),
-    scalarU32("out_round_mode"),
 };
 
 const node_mlx_gemm_store_f32 = makeStoreNode("gemm_gather_mlx_gemm_f32_store", "MlxGemmNtF32Store", MLX_GEMM_HDR, VT_F32, VT_F32, &.{woBuf("y", VT_F32)});
@@ -451,21 +450,12 @@ pub const GatherQmmTileScanParams = params.HostParamsType(graph_gemm_gather_qmm_
 const SEGDB_PLAIN_SCALARS = [_]c.OperandDecl{
     scalarU32("nw"),
     scalarU32("k_dim"),
-    scalarU32("gx"),
-    scalarU32("g_shift"),
-    scalarU32("has_rmap"),
 };
 
 const SEGDB_PAIRED_SCALARS = [_]c.OperandDecl{
     scalarU32("nw"),
     scalarU32("k_dim"),
-    scalarU32("gx"),
-    scalarU32("g_shift"),
-    scalarU32("has_rmap"),
     scalarU32("up_off"),
-    scalarU32("epi_mode"),
-    scalarU32("esc_mask"),
-    scalarU32("weighted"),
     scalarU32("limit_u32"),
 };
 
@@ -647,23 +637,10 @@ pub const STAGED_TILES = [_]StagedTileSpec{
     .{ .slug = "b64_w4x4_n256_k16", .sym = "B64W4x4N256K16", .bm = 64, .wm = 4, .wn = 4, .bn = 256, .bk = 16, .tg_a = false },
 };
 
-const STAGED_PLAIN_SCALARS = [_]c.OperandDecl{
-    scalarU32("nw"),
-    scalarU32("k_dim"),
-    scalarU32("gx"),
-    scalarU32("has_rmap"),
-    scalarU32("scat_k"),
-};
+const STAGED_PLAIN_SCALARS = [_]c.OperandDecl{};
 
 const STAGED_PAIRED_SCALARS = [_]c.OperandDecl{
-    scalarU32("nw"),
-    scalarU32("k_dim"),
-    scalarU32("gx"),
-    scalarU32("has_rmap"),
     scalarU32("up_off"),
-    scalarU32("epi_mode"),
-    scalarU32("esc_mask"),
-    scalarU32("weighted"),
     scalarU32("limit_u32"),
 };
 

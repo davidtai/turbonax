@@ -2351,6 +2351,107 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
 // 5. Compiled GPU Mutants across all 4 Package C sub-families
 // ============================================================================
 
+fn compileUniqueMutantPsoFc(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    fn_name_z: [:0]const u8,
+    msl_src: []const u8,
+    math_mode: qs.types.MathMode,
+    needle: []const u8,
+    replacement: []const u8,
+    fc: *const qs.FnConstants,
+) !qs.Pipeline {
+    var hits: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, msl_src, pos, needle)) |idx| {
+        hits += 1;
+        pos = idx + 1;
+    }
+    if (hits != 1) return error.MutantNeedleNotUnique;
+    const at = std.mem.indexOf(u8, msl_src, needle).?;
+    const patched = try allocator.alloc(u8, msl_src.len - needle.len + replacement.len);
+    defer allocator.free(patched);
+    @memcpy(patched[0..at], msl_src[0..at]);
+    @memcpy(patched[at .. at + replacement.len], replacement);
+    @memcpy(patched[at + replacement.len ..], msl_src[at + needle.len ..]);
+    return ctx.dev.compileKernelFc(.msl, patched, fn_name_z, math_mode, fc);
+}
+
+fn expectMissingFnConstantsRefused(
+    ctx: *qs.Context,
+    fn_name_z: [:0]const u8,
+    msl_src: []const u8,
+    math_mode: qs.types.MathMode,
+) !void {
+    const res = ctx.dev.compileKernelFc(.msl, msl_src, fn_name_z, math_mode, &.none);
+    if (res) |pso| {
+        var p_mut = pso;
+        p_mut.deinit();
+        return error.MissingFnConstantWasNotRefused;
+    } else |err| {
+        try std.testing.expectEqual(qs.Error.PipelineCompileFailed, err);
+    }
+}
+
+fn runGpuMutantSuiteFc(
+    comptime CtxT: type,
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    label: []const u8,
+    fn_name_z: [:0]const u8,
+    msl_src: []const u8,
+    math_mode: qs.types.MathMode,
+    fc: *const qs.FnConstants,
+    outputs: []const harness.OutputPair,
+    cases: []const harness.MutantExpectation,
+    user_ctx: CtxT,
+    runFn: *const fn (*qs.Context, qs.Pipeline, CtxT) anyerror!void,
+) !void {
+    try expectMissingFnConstantsRefused(ctx, fn_name_z, msl_src, math_mode);
+    for (cases) |c| {
+        var mut_pso = try compileUniqueMutantPsoFc(
+            allocator,
+            ctx,
+            fn_name_z,
+            msl_src,
+            math_mode,
+            c.patch.needle,
+            c.patch.replacement,
+            fc,
+        );
+        defer mut_pso.deinit();
+        for (outputs) |o| try o.v2.resetSentinel();
+        try runFn(ctx, mut_pso, user_ctx);
+        for (c.killed_outputs) |ko| {
+            const pair = outputs[ko.output_idx];
+            try checkGuardTail(pair.v1);
+            try checkGuardTail(pair.v2);
+            var diffs: usize = 0;
+            switch (pair.v1.dtype) {
+                .bfloat16, .float16 => {
+                    const a = pair.v1.view.hostSlice(u16).?;
+                    const b = pair.v2.view.hostSlice(u16).?;
+                    for (a, b) |va, vb| if (va != vb) {
+                        diffs += 1;
+                    };
+                },
+                .float32, .uint32 => {
+                    const a = pair.v1.view.hostSlice(u32).?;
+                    const b = pair.v2.view.hostSlice(u32).?;
+                    for (a, b) |va, vb| if (va != vb) {
+                        diffs += 1;
+                    };
+                },
+                else => return error.UnsupportedDType,
+            }
+            if (diffs < ko.min_kills) {
+                std.debug.print("[PKG-C MUTANT SURVIVED] {s}/{s}: diffs={d} < min_kills={d}\n", .{ label, c.patch.name, diffs, ko.min_kills });
+                return error.MutantSurvived;
+            }
+        }
+    }
+}
+
 fn compileUniqueMutantPso(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
@@ -2485,7 +2586,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 });
                 const tk = (try qs.op_contract.validate(&gg.narrow.NARROW_N32_CONTRACT, .metal, &facts, {})).ticket();
                 const root = gg.graphs.graph_gemm_gather_narrow_n32_bf16.single;
-                const p: gg.graphs.NarrowGemmN32Params = .{ .l_rows = 37, .k_dim = 512 };
+                const p: gg.graphs.NarrowGemmN32Params = .{ .l_rows = 37 };
                 var cb = try c.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
                 try enc.bindPipeline(tk, pso);
@@ -2519,7 +2620,9 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
             },
         };
-        try harness.runGpuMutantSuite(
+        var narrow_fc: qs.FnConstants = .{};
+        try narrow_fc.putInt32(0, @intCast(K));
+        try runGpuMutantSuiteFc(
             NarrowCtx,
             allocator,
             &ctx,
@@ -2527,6 +2630,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
             fusion_gen.gemm_gather_narrow_n32_bf16_metal_fn,
             fusion_gen.gemm_gather_narrow_n32_bf16_metal_msl,
             fusion_gen.gemm_gather_narrow_n32_bf16_metal_math_mode,
+            &narrow_fc,
             &outputs,
             &cases,
             .{ .x = x, .w = w, .y = y_mut.view },
@@ -2534,7 +2638,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
         );
         // Dropped-last-row mutant: `if (row < L)` -> `if (row + 1 < L)` drops row L-1 (32 elems).
         {
-            const mut_pso = try compileUniqueMutantPso(
+            var mut_pso = try compileUniqueMutantPsoFc(
                 allocator,
                 &ctx,
                 fusion_gen.gemm_gather_narrow_n32_bf16_metal_fn,
@@ -2542,7 +2646,9 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 fusion_gen.gemm_gather_narrow_n32_bf16_metal_math_mode,
                 "if (row < L) {",
                 "if (row + 1 < L) {",
+                &narrow_fc,
             );
+            defer mut_pso.deinit();
             try y_mut.resetSentinel();
             try runNarrow(&ctx, mut_pso, .{ .x = x, .w = w, .y = y_mut.view });
             try assertDropLastRowKilled(y_ref, y_mut, (L - 1) * 32, 32);
@@ -2560,15 +2666,15 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            const pso = try gg.common.compilePipelineFc(ctx.dev, &ctx.pipelines, .{
                 .fn_name_z = fusion_gen.gemm_gather_narrow_n32_bf16_metal_fn,
                 .msl_source = fusion_gen.gemm_gather_narrow_n32_bf16_metal_msl,
                 .math_mode = fusion_gen.gemm_gather_narrow_n32_bf16_metal_math_mode,
-            });
+            }, &narrow_fc);
             const facts: qs.op_contract.Facts(gg.narrow.NarrowArg) = .init(.{ .x = xs.facts(), .w = w.facts(), .y = ys_mut.view.facts() });
             const tk = (try qs.op_contract.validate(&gg.narrow.NARROW_N32_CONTRACT, .metal, &facts, {})).ticket();
             const root = gg.graphs.graph_gemm_gather_narrow_n32_bf16.single;
-            const p: gg.graphs.NarrowGemmN32Params = .{ .l_rows = 32, .k_dim = K };
+            const p: gg.graphs.NarrowGemmN32Params = .{ .l_rows = 32 };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             try enc.bindPipeline(tk, pso);
@@ -2614,7 +2720,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 });
                 const tk = (try qs.op_contract.validate(&gg.mlx_gemm.MLX_GEMM_NT_CONTRACT, .metal, &facts, .{ .mma_dtype = .float32, .out_round = .bfloat16, .blocked = false })).ticket();
                 const root = gg.graphs.graph_gemm_gather_mlx_nt_bf16_bf16_mma_f32_single.single;
-                const p: gg.graphs.MlxGemmNtParams = .{ .m_rows = 40, .n_cols = 128, .k_dim = 512, .out_round_mode = 1 };
+                const p: gg.graphs.MlxGemmNtParams = .{ .m_rows = 40, .n_cols = 128, .k_dim = 512 };
                 var cb = try c.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
                 try enc.bindPipeline(tk, pso);
@@ -2648,7 +2754,12 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
             },
         };
-        try harness.runGpuMutantSuite(
+        var mlx_fc: qs.FnConstants = .{};
+        try mlx_fc.putBool(0, false);
+        try mlx_fc.putBool(1, true);
+        try mlx_fc.putBool(2, true);
+        try mlx_fc.putUint32(3, 1);
+        try runGpuMutantSuiteFc(
             MlxCtx,
             allocator,
             &ctx,
@@ -2656,6 +2767,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
             fusion_gen.gemm_gather_mlx_nt_bf16_bf16_mma_f32_single_metal_fn,
             fusion_gen.gemm_gather_mlx_nt_bf16_bf16_mma_f32_single_metal_msl,
             fusion_gen.gemm_gather_mlx_nt_bf16_bf16_mma_f32_single_metal_math_mode,
+            &mlx_fc,
             &outputs,
             &cases,
             .{ .a = a, .b = b, .y = y_mut.view },
@@ -2663,15 +2775,17 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
         );
         // Dropped-last-row mutant on M=40 (unaligned M < 64): `M - (c_row + int(tm))` -> `(M - 1) - (c_row + int(tm))`.
         {
-            const mut_pso = try compileUniqueMutantPso(
+            var mut_pso = try compileUniqueMutantPsoFc(
                 allocator,
                 &ctx,
                 fusion_gen.gemm_gather_mlx_nt_bf16_bf16_mma_f32_single_metal_fn,
                 fusion_gen.gemm_gather_mlx_nt_bf16_bf16_mma_f32_single_metal_msl,
                 fusion_gen.gemm_gather_mlx_nt_bf16_bf16_mma_f32_single_metal_math_mode,
-                "const short sgp_sm = short(metal::min(int(SM), M - (c_row + int(tm))));",
-                "const short sgp_sm = short(metal::min(int(SM), (M - 1) - (c_row + int(tm))));",
+                "const short sgp_sm = tnx_fc_mlx_align_m ? SM : short(metal::min(int(SM), M - (c_row + int(tm))));",
+                "const short sgp_sm = tnx_fc_mlx_align_m ? SM : short(metal::min(int(SM), (M - 1) - (c_row + int(tm))));",
+                &mlx_fc,
             );
+            defer mut_pso.deinit();
             try y_mut.resetSentinel();
             try runMlx(&ctx, mut_pso, .{ .a = a, .b = b, .y = y_mut.view });
             try assertDropLastRowKilled(y_ref, y_mut, (M - 1) * N, N);
@@ -2691,15 +2805,20 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            var mlx_sq_fc: qs.FnConstants = .{};
+            try mlx_sq_fc.putBool(0, true);
+            try mlx_sq_fc.putBool(1, false);
+            try mlx_sq_fc.putBool(2, true);
+            try mlx_sq_fc.putUint32(3, 1);
+            const pso = try gg.common.compilePipelineFc(ctx.dev, &ctx.pipelines, .{
                 .fn_name_z = fusion_gen.gemm_gather_mlx_nt_bf16_bf16_mma_f32_single_metal_fn,
                 .msl_source = fusion_gen.gemm_gather_mlx_nt_bf16_bf16_mma_f32_single_metal_msl,
                 .math_mode = fusion_gen.gemm_gather_mlx_nt_bf16_bf16_mma_f32_single_metal_math_mode,
-            });
+            }, &mlx_sq_fc);
             const facts: qs.op_contract.Facts(gg.mlx_gemm.MlxGemmArg) = .init(.{ .a = asq.facts(), .b = bsq.facts(), .y = ysq_mut.view.facts() });
             const tk = (try qs.op_contract.validate(&gg.mlx_gemm.MLX_GEMM_NT_CONTRACT, .metal, &facts, .{ .mma_dtype = .float32, .out_round = .bfloat16, .blocked = false })).ticket();
             const root = gg.graphs.graph_gemm_gather_mlx_nt_bf16_bf16_mma_f32_single.single;
-            const p: gg.graphs.MlxGemmNtParams = .{ .m_rows = 64, .n_cols = 64, .k_dim = 256, .out_round_mode = 1 };
+            const p: gg.graphs.MlxGemmNtParams = .{ .m_rows = 64, .n_cols = 64, .k_dim = 256 };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             try enc.bindPipeline(tk, pso);
@@ -2938,13 +3057,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 const p: gg.graphs.GatherQmmPairedParams = .{
                     .nw = 256,
                     .k_dim = 128,
-                    .gx = 0,
-                    .g_shift = 4,
-                    .has_rmap = 0,
                     .up_off = 128,
-                    .epi_mode = 2,
-                    .esc_mask = 3,
-                    .weighted = 0,
                     .limit_u32 = @bitCast(@as(f32, 0.0)),
                 };
                 var cb = try c.beginCommandBuffer(false);
@@ -2991,7 +3104,14 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
             },
         };
-        try harness.runGpuMutantSuite(
+        var segdb_fc: qs.FnConstants = .{};
+        try segdb_fc.putUint32(0, 0);
+        try segdb_fc.putUint32(1, 4);
+        try segdb_fc.putBool(2, false);
+        try segdb_fc.putUint32(3, 2);
+        try segdb_fc.putUint32(4, 3);
+        try segdb_fc.putBool(5, false);
+        try runGpuMutantSuiteFc(
             GqCtx,
             allocator,
             &ctx,
@@ -2999,6 +3119,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
             fusion_gen.gemm_gather_qmm_nvfp4_db64_paired_metal_fn,
             fusion_gen.gemm_gather_qmm_nvfp4_db64_paired_metal_msl,
             fusion_gen.gemm_gather_qmm_nvfp4_db64_paired_metal_math_mode,
+            &segdb_fc,
             &outputs,
             &cases,
             .{ .x = x, .w = w, .sc = sc, .tiles = tiles, .tile_count = tile_count, .gsc = gsc, .usc = usc, .rw = rw, .dummy_f32 = dummy_f32, .y = y_mut.view },
@@ -3006,7 +3127,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
         );
         // SegDb dropped-last-row mutant: `tile_rows - m0` -> `(tile_rows - 1) - m0`.
         {
-            const mut_pso = try compileUniqueMutantPso(
+            var mut_pso = try compileUniqueMutantPsoFc(
                 allocator,
                 &ctx,
                 fusion_gen.gemm_gather_qmm_nvfp4_db64_paired_metal_fn,
@@ -3014,7 +3135,9 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 fusion_gen.gemm_gather_qmm_nvfp4_db64_paired_metal_math_mode,
                 "const int rows = metal::min(int(kSM), tile_rows - m0);",
                 "const int rows = metal::min(int(kSM), (tile_rows - 1) - m0);",
+                &segdb_fc,
             );
+            defer mut_pso.deinit();
             try y_mut.resetSentinel();
             try runGq(&ctx, mut_pso, .{ .x = x, .w = w, .sc = sc, .tiles = tiles, .tile_count = tile_count, .gsc = gsc, .usc = usc, .rw = rw, .dummy_f32 = dummy_f32, .y = y_mut.view });
             try assertDropLastRowKilled(y_ref, y_mut, (M - E) * N, E * N);
@@ -3252,14 +3375,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 const cols = (2 * N) / tile.bn;
                 const grid_y = ((max_tiles + tile.gx - 1) / tile.gx) * cols;
                 const p: gg.graphs.GatherQmmStagedPairedParams = .{
-                    .nw = 2 * N,
-                    .k_dim = K,
-                    .gx = tile.gx,
-                    .has_rmap = 0,
                     .up_off = 0,
-                    .epi_mode = 2,
-                    .esc_mask = 3,
-                    .weighted = 0,
                     .limit_u32 = @bitCast(@as(f32, 7.0)),
                 };
                 var cb = try c.beginCommandBuffer(false);
@@ -3315,7 +3431,15 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
             },
         };
-        try harness.runGpuMutantSuite(
+        var stg_fc: qs.FnConstants = .{};
+        try stg_fc.putInt32(6, @intCast(2 * N));
+        try stg_fc.putInt32(7, @intCast(K));
+        try stg_fc.putUint32(8, tile.gx);
+        try stg_fc.putBool(9, false);
+        try stg_fc.putUint32(11, 2);
+        try stg_fc.putUint32(12, 3);
+        try stg_fc.putBool(13, false);
+        try runGpuMutantSuiteFc(
             StgCtx,
             allocator,
             &ctx,
@@ -3323,6 +3447,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
             fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_paired_metal_fn,
             fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_paired_metal_msl,
             fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_paired_metal_math_mode,
+            &stg_fc,
             &outputs,
             &cases,
             .{ .x = x, .w_g = w_g, .sc_g = sc_g, .w_u = w_u, .sc_u = sc_u, .tiles = tiles, .tile_count = tile_count, .gsc = gsc, .usc = usc, .rw = rw, .dummy_f32 = dummy_f32, .y = y_mut.view },
@@ -3330,7 +3455,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
         );
         // Staged dropped-last-row mutant: `metal::min(SM, tile_rows - m0)` -> `metal::min(SM, (tile_rows - 1) - m0)`.
         {
-            const mut_pso = try compileUniqueMutantPso(
+            var mut_pso = try compileUniqueMutantPsoFc(
                 allocator,
                 &ctx,
                 fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_paired_metal_fn,
@@ -3338,18 +3463,20 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_paired_metal_math_mode,
                 "const int rows = metal::min(SM, tile_rows - m0);",
                 "const int rows = metal::min(SM, (tile_rows - 1) - m0);",
+                &stg_fc,
             );
+            defer mut_pso.deinit();
             try y_mut.resetSentinel();
             try runStg(&ctx, mut_pso, .{ .x = x, .w_g = w_g, .sc_g = sc_g, .w_u = w_u, .sc_u = sc_u, .tiles = tiles, .tile_count = tile_count, .gsc = gsc, .usc = usc, .rw = rw, .dummy_f32 = dummy_f32, .y = y_mut.view });
             try assertDropLastRowKilled(y_ref, y_mut, (M - E) * N, E * N);
         }
         // Staged swapped-slot mutant (`w`/`scales` <-> `up_w`/`up_scales`).
         {
-            const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            const pso = try gg.common.compilePipelineFc(ctx.dev, &ctx.pipelines, .{
                 .fn_name_z = fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_paired_metal_fn,
                 .msl_source = fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_paired_metal_msl,
                 .math_mode = fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_paired_metal_math_mode,
-            });
+            }, &stg_fc);
             try y_mut.resetSentinel();
             try runStg(&ctx, pso, .{ .x = x, .w_g = w_u, .sc_g = sc_u, .w_u = w_g, .sc_u = sc_g, .tiles = tiles, .tile_count = tile_count, .gsc = gsc, .usc = usc, .rw = rw, .dummy_f32 = dummy_f32, .y = y_mut.view });
             try assertSwapSlotKilled(y_ref, y_mut);
@@ -3446,13 +3573,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 const root = g.single;
                 const cols = N / tile.bn;
                 const grid_y = ((max_tiles + tile.gx - 1) / tile.gx) * cols;
-                const p: gg.graphs.GatherQmmStagedPlainParams = .{
-                    .nw = N,
-                    .k_dim = K,
-                    .gx = tile.gx,
-                    .has_rmap = 0,
-                    .scat_k = TOPK,
-                };
+                const p: gg.graphs.GatherQmmStagedPlainParams = .{ .qs__empty = 0 };
                 var cb = try c.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
                 try enc.bindPipeline(tk, pso);
@@ -3482,7 +3603,13 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
             },
         };
-        try harness.runGpuMutantSuite(
+        var scat_fc: qs.FnConstants = .{};
+        try scat_fc.putInt32(6, @intCast(N));
+        try scat_fc.putInt32(7, @intCast(K));
+        try scat_fc.putUint32(8, tile.gx);
+        try scat_fc.putBool(9, false);
+        try scat_fc.putUint32(10, TOPK);
+        try runGpuMutantSuiteFc(
             ScatCtx,
             allocator,
             &ctx,
@@ -3490,6 +3617,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
             fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_plain_metal_fn,
             fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_plain_metal_msl,
             fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_plain_metal_math_mode,
+            &scat_fc,
             &outputs,
             &cases,
             .{ .x = x, .w = w, .sc = sc, .tiles = tiles, .tile_count = tile_count, .rmap = rmap, .ridx = ridx, .y = y_mut.view },
@@ -3497,7 +3625,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
         );
         // Scatter dropped-last-row mutant (`Half 1: if (r < rows)` -> `if (r + 1 < rows)`).
         {
-            const mut_pso = try compileUniqueMutantPso(
+            var mut_pso = try compileUniqueMutantPsoFc(
                 allocator,
                 &ctx,
                 fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_plain_metal_fn,
@@ -3505,7 +3633,9 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_plain_metal_math_mode,
                 "const int r = int(I) * 16 + 8 + int(xy.y);\n                    if (r < rows) {",
                 "const int r = int(I) * 16 + 8 + int(xy.y);\n                    if (r + 1 < rows) {",
+                &scat_fc,
             );
+            defer mut_pso.deinit();
             try y_mut.resetSentinel();
             try runScat(&ctx, mut_pso, .{ .x = x, .w = w, .sc = sc, .tiles = tiles, .tile_count = tile_count, .rmap = rmap, .ridx = ridx, .y = y_mut.view });
             try assertDropLastRowKilled(y_ref, y_mut, (M - 2 * E) * N, 2 * E * N);

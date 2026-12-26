@@ -19,6 +19,29 @@
 
 #include "gemm_gather/gemm_gather_nax_common.qkh.hpp"
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+// Fail-closed Metal function constants (zero runtime fallback):
+//   SegDb plain:   indices 0..2
+//   SegDb paired:  indices 0..5
+//   Staged plain:  indices 6..10
+//   Staged paired: indices 6..9, 11..13
+constant uint tnx_fc_segdb_gx        [[function_constant(0)]];
+constant uint tnx_fc_segdb_g_shift   [[function_constant(1)]];
+constant bool tnx_fc_segdb_has_rmap  [[function_constant(2)]];
+constant uint tnx_fc_segdb_epi_mode  [[function_constant(3)]];
+constant uint tnx_fc_segdb_esc_mask  [[function_constant(4)]];
+constant bool tnx_fc_segdb_weighted  [[function_constant(5)]];
+
+constant int  tnx_fc_staged_nw       [[function_constant(6)]];
+constant int  tnx_fc_staged_kd       [[function_constant(7)]];
+constant uint tnx_fc_staged_gx       [[function_constant(8)]];
+constant bool tnx_fc_staged_has_rmap [[function_constant(9)]];
+constant uint tnx_fc_staged_scat_k   [[function_constant(10)]];
+constant uint tnx_fc_staged_epi_mode [[function_constant(11)]];
+constant uint tnx_fc_staged_esc_mask [[function_constant(12)]];
+constant bool tnx_fc_staged_weighted [[function_constant(13)]];
+#endif
+
 namespace qs_hooks {
 
 // ── Shared Quantization & Zero-Alloca TileLoader Helpers ──
@@ -1051,9 +1074,9 @@ struct GatherQmmSegDbCore {
                     expert,
                     b.qs__op_rw + row_start + int(tm),
                     b.qs__op_row_wt + row_start + int(tm),
-                    p.qs__op_epi_mode,
-                    p.qs__op_esc_mask,
-                    p.qs__op_weighted,
+                    tnx_fc_segdb_epi_mode,
+                    tnx_fc_segdb_esc_mask,
+                    uint(tnx_fc_segdb_weighted),
                     p.qs__op_limit_u32
                 );
             }
@@ -1096,7 +1119,7 @@ struct GatherQmmSegDbCore {
         if (!::qs_hooks::GatherQmmShared::tile_of<kBN>(
                 b.qs__op_tiles, b.qs__op_tile_count[0],
                 uint(QS_BLOCK_IDX_X()), uint(QS_BLOCK_IDX_Y()),
-                N, p.qs__op_gx, desc, y_col))
+                N, tnx_fc_segdb_gx, desc, y_col))
         {
             return;
         }
@@ -1109,7 +1132,7 @@ struct GatherQmmSegDbCore {
         const int tile_rows = int(desc.z);
 
         const int K_w = (K * kBits) / 8;
-        const int K_g = K >> int(p.qs__op_g_shift);
+        const int K_g = K >> int(tnx_fc_segdb_g_shift);
         const int K_it = K / kBK;
         const int half_n = N / 2;
         const int w_col = kPair ? (y_col / 2) : y_col;
@@ -1144,13 +1167,13 @@ struct GatherQmmSegDbCore {
             q_gate = typename LoaderT::Q{
                 reinterpret_cast<const device bfloat*>(b.qs__op_scales),
                 reinterpret_cast<const device bfloat*>(b.qs__op_biases),
-                p.qs__op_g_shift
+                tnx_fc_segdb_g_shift
             };
             if constexpr (kPair) {
                 q_up = typename LoaderT::Q{
                     reinterpret_cast<const device bfloat*>(b.qs__op_up_scales),
                     reinterpret_cast<const device bfloat*>(b.qs__op_up_biases),
-                    p.qs__op_g_shift
+                    tnx_fc_segdb_g_shift
                 };
             } else {
                 q_up = q_gate;
@@ -1160,7 +1183,7 @@ struct GatherQmmSegDbCore {
         q_up.advance((w_row + size_t(up_off)) * size_t(K_g));
         LoaderT loader(w + w_row * size_t(K_w), up_w + (w_row + size_t(up_off)) * size_t(K_w), K, K_g, q_gate, q_up, lid);
         const bool loads = (kLT == kThreads) || (lid < uint(kLT));
-        const bool use_map = (p.qs__op_has_rmap != 0u);
+        const bool use_map = tnx_fc_segdb_has_rmap;
 
         if constexpr (kSched == 1) {
             static_assert(kBK == 64, "db requires BK == 64");
@@ -1222,9 +1245,9 @@ struct GatherQmmSegDbCore {
                         expert,
                         b.qs__op_rw + row_start + m0,
                         b.qs__op_row_wt + row_start + m0,
-                        p.qs__op_epi_mode,
-                        p.qs__op_esc_mask,
-                        p.qs__op_weighted,
+                        tnx_fc_segdb_epi_mode,
+                        tnx_fc_segdb_esc_mask,
+                        uint(tnx_fc_segdb_weighted),
                         p.qs__op_limit_u32
                     );
                 }
@@ -1592,14 +1615,14 @@ struct GatherQmmStagedCore {
         constexpr int kTile = BN * BKP;
         constexpr bool kPair = Binding::store_t::kPair;
 
-        const int NW = int(p.qs__op_nw);
-        const int KD = int(p.qs__op_k_dim);
+        const int NW = tnx_fc_staged_nw;
+        const int KD = tnx_fc_staged_kd;
         uint4 desc;
         int y_col;
         if (!::qs_hooks::GatherQmmShared::tile_of<BN>(
                 b.qs__op_tiles, b.qs__op_tile_count[0],
                 uint(QS_BLOCK_IDX_X()), uint(QS_BLOCK_IDX_Y()),
-                NW, p.qs__op_gx, desc, y_col))
+                NW, tnx_fc_staged_gx, desc, y_col))
         {
             return;
         }
@@ -1631,7 +1654,7 @@ struct GatherQmmStagedCore {
         }
         device bfloat* y = reinterpret_cast<device bfloat*>(b.qs__op_y);
         threadgroup bfloat* Ws = reinterpret_cast<threadgroup bfloat*>(smem_raw);
-        const bool use_map = (p.qs__op_has_rmap != 0u);
+        const bool use_map = tnx_fc_staged_has_rmap;
 
         typedef ::qs_hooks::GatherQmmTileLoader<true, 4, kFp4Gs, BN, BK, kThreads, kPair> LoaderT;
         ::qs_hooks::GatherQmmFp4Q<kFp4Gs> q_gate{ b.qs__op_scales };
@@ -1737,15 +1760,16 @@ struct GatherQmmStagedCore {
                 expert,
                 b.qs__op_rw + row_start + m0,
                 b.qs__op_row_wt + row_start + m0,
-                p.qs__op_epi_mode,
-                p.qs__op_esc_mask,
-                p.qs__op_weighted,
+                tnx_fc_staged_epi_mode,
+                tnx_fc_staged_esc_mask,
+                uint(tnx_fc_staged_weighted),
                 p.qs__op_limit_u32
             );
         } else {
-            if (p.qs__op_scat_k > 0u) {
+            (void)p;
+            if (tnx_fc_staged_scat_k > 0u) {
                 ::qs_hooks::GatherQmmShared::scat_store(
-                    D, y, rmap, b.qs__op_ridx, expert, row_start + m0, rows, NW, y_col + tn, p.qs__op_scat_k
+                    D, y, rmap, b.qs__op_ridx, expert, row_start + m0, rows, NW, y_col + tn, tnx_fc_staged_scat_k
                 );
             } else {
                 device bfloat* yb = y + size_t(row_start + m0) * size_t(NW) + size_t(y_col + tn);
