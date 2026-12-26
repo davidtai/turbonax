@@ -1181,6 +1181,93 @@ fn verifyScoreDecode(
         const tot_tgs = (tc.nb + 15) / 16 + tc.n_extra;
         try dispatchV1Custom(ctx, &v1_comp, &v1_ins, &v1_outs, .{ tot_tgs * 256, 1, 1 }, .{ 256, 1, 1 });
 
+        // Commit 130698cc aligned v2 `QsaScoreDecodeCore`'s extra-block path 0-ULP with the served
+        // M=1 chain (`cast -> mean -> bf16 -> rmsNorm(.fast_lossless) -> rope(.mlx) -> encodeScoreDecode`,
+        // see `gpu-issue38-parity`), intentionally diverging from v1 `src/attention/qsa.metal` on extra
+        // columns (v1 lacks post-RoPE BF16 rounding and uses `pow`/`cos`/`sin` + 32-lane `simd_sum`).
+        // Build the combined 0-ULP reference: history columns `0..nb-1` verbatim from v1, and extra
+        // columns `nb..nb+n_extra-1` verbatim from the served M=1 Metal chain (`-Inf` where `vflags==0`).
+        const n_pairs = tc.n_q * tc.n_extra;
+        const blk_raw = try arena.allocTensor(&.{ @intCast(n_pairs), 4, 128 }, .bfloat16);
+        const blk_f32 = try arena.allocTensor(&.{ @intCast(n_pairs), 4, 128 }, .float32);
+        const blk_mean_f32 = try arena.allocTensor(&.{ @intCast(n_pairs), 128 }, .float32);
+        const blk_mean_bf16 = try arena.allocTensor(&.{ @intCast(n_pairs), 128 }, .bfloat16);
+        const blk_norm_bf16 = try arena.allocTensor(&.{ @intCast(n_pairs), 128 }, .bfloat16);
+        const blk_rot_bf16 = try arena.allocTensor(&.{ 1, @intCast(tc.n_q), @intCast(tc.n_extra), 128 }, .bfloat16);
+        const out_extra_m1 = try arena.allocTensor(&.{ 1, @intCast(tc.n_q), @intCast(n_pairs) }, .float32);
+        {
+            const raw_dst = blk_raw.hostSlice(u16).?;
+            const tail_s = tail_t.hostSlice(u16).?;
+            const kraw_s = kraw_t.hostSlice(u16).?;
+            const gids_s = gids_t.hostSlice(i32).?;
+            const vflags_s = vflags_t.hostSlice(i32).?;
+            for (0..tc.n_q) |r| {
+                for (0..tc.n_extra) |bi| {
+                    const pair_idx = r * tc.n_extra + bi;
+                    const vi = bi * tc.n_q + r;
+                    for (0..4) |j| {
+                        const dst_row = raw_dst[(pair_idx * 4 + j) * 128 ..][0..128];
+                        if (vflags_s[vi] == 0) {
+                            @memset(dst_row, 0);
+                        } else {
+                            const rid: usize = @intCast(gids_s[vi * 4 + j]);
+                            const src_row = if (rid < tc.n_htail)
+                                tail_s[rid * 128 ..][0..128]
+                            else
+                                kraw_s[(rid - tc.n_htail) * 128 ..][0..128];
+                            @memcpy(dst_row, src_row);
+                        }
+                    }
+                }
+            }
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, blk_raw, blk_f32);
+            enc.memoryBarrierBuffers();
+            try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, blk_f32, blk_mean_f32, 1, .mean, .mlx);
+            enc.memoryBarrierBuffers();
+            try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, blk_mean_f32, blk_mean_bf16);
+            enc.memoryBarrierBuffers();
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, blk_mean_bf16, knorm_t, blk_norm_bf16, eps, .fast_lossless);
+            enc.memoryBarrierBuffers();
+            if (tc.rope_dims > 0) {
+                var norm_4d = try qs.Tensor.initContiguous(blk_norm_bf16.mtlBuf(), blk_norm_bf16.byteOffset(), blk_norm_bf16.hostPtr(), &.{ 1, @intCast(tc.n_q), @intCast(tc.n_extra), 128 }, .bfloat16);
+                norm_4d.owner = blk_norm_bf16.owner;
+                try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, blk_rot_bf16, tc.rope_dims, false, rope_theta, 4.0, @intCast(tc.nb), .mlx);
+            } else {
+                var rot_2d = try qs.Tensor.initContiguous(blk_rot_bf16.mtlBuf(), blk_rot_bf16.byteOffset(), blk_rot_bf16.hostPtr(), &.{ @intCast(n_pairs), 128 }, .bfloat16);
+                rot_2d.owner = blk_rot_bf16.owner;
+                try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, blk_norm_bf16, rot_2d);
+            }
+            enc.memoryBarrierBuffers();
+            var pool_extra = try qs.Tensor.initContiguous(blk_rot_bf16.mtlBuf(), blk_rot_bf16.byteOffset(), blk_rot_bf16.hostPtr(), &.{ 1, @intCast(n_pairs), 128 }, .bfloat16);
+            pool_extra.owner = blk_rot_bf16.owner;
+            _ = try sd.encodeScoreDecode(ctx.dev, &ctx.pipelines, &enc, .{
+                .q = q_t,
+                .pool = pool_extra,
+                .out = out_extra_m1,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const ref_o = try allocGuardedTensor(arena, &.{ 1, @intCast(tc.n_q), @intCast(nb_tot) }, .float32, false);
+        {
+            const ref_s = ref_o.view.hostSlice(f32).?;
+            const v1_s = v1_o.view.hostSlice(f32).?;
+            const m1_s = out_extra_m1.hostSlice(f32).?;
+            const vflags_s = vflags_t.hostSlice(i32).?;
+            for (0..tc.n_q) |r| {
+                @memcpy(ref_s[r * nb_tot ..][0..tc.nb], v1_s[r * nb_tot ..][0..tc.nb]);
+                for (0..tc.n_extra) |bi| {
+                    const vi = bi * tc.n_q + r;
+                    ref_s[r * nb_tot + tc.nb + bi] = if (vflags_s[vi] == 0)
+                        -std.math.inf(f32)
+                    else
+                        m1_s[r * n_pairs + (r * tc.n_extra + bi)];
+                }
+            }
+        }
+
         const v2_spec: sd.ScoreDecodeExtraSpec = .{
             .q = q_t,
             .pool = pool_t,
@@ -1206,7 +1293,7 @@ fn verifyScoreDecode(
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try expectGuardedExact(v1_o, v2_o, "score_decode_extra.out");
+        try expectGuardedExact(ref_o, v2_o, "score_decode_extra.out");
 
         // Independent f64 oracle on extra columns (both vflags==0 -> -INF and vflags==1 -> pool+norm+rope+dot).
         for (0..tc.n_extra) |bi| {
@@ -1274,7 +1361,7 @@ fn verifyScoreDecode(
                     _ = try cb.commitAndWait();
                 }
             }.run;
-            const outs = [_]harness.OutputPair{.{ .name = "out", .v1 = v1_o, .v2 = v2_o }};
+            const outs = [_]harness.OutputPair{.{ .name = "out", .v1 = ref_o, .v2 = v2_o }};
             const muts = [_]harness.MutantExpectation{.{
                 .patch = .{
                     .name = "score_decode_extra_relu_sign",

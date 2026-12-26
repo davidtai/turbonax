@@ -1354,7 +1354,7 @@ pub const graph_qsa_decode_parts_gqa8_ch32_bf16: tree.Graph = .{
             METAL_ONLY_BACKEND,
             .{ .in = &node_qsa_decode_kv_bf16_loader, .store = &node_qsa_decode_partial_store },
             MAP_SLOTS_QSA,
-        ),
+        ).withFnConstParams(&.{ "ratio", "kb", "bl_s2", "q_s1", "q_s3", "k_s2", "k_s3", "v_s2", "v_s3" }),
     },
 };
 
@@ -2008,6 +2008,7 @@ pub const node_qsa_attn_gate_mul_rot_store: tree.KernelNode = tree.KernelNode.in
     null,
 );
 
+// Kept runtime-Params: M5 Ultra Tier-2 proof measured zero gain for QSA attn_gate_mul_rot.
 pub const graph_qsa_attn_gate_mul_rot_bf16: tree.Graph = .{
     .single = .{
         .map = tree.MapCore.initMinimalMetal(

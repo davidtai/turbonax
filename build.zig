@@ -1680,6 +1680,35 @@ pub fn build(b: *std.Build) void {
     run_qsa_decode_batched_speed.has_side_effects = true;
     gpu_qsa_decode_batched_speed_step.dependOn(&run_qsa_decode_batched_speed.step);
 
+    // Function-constant specialization 0-ULP GPU parity, fail-closed refusal, and zero-request-compile proof (Tier 1 + Tier 2)
+    const fn_const_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_fn_const_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_quant", .module = quant_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
+        },
+    });
+    const fn_const_parity_test = addStrictTest(b, .{
+        .name = "turbonax-fn-const-parity",
+        .root_module = fn_const_parity_mod,
+        .filters = &.{"gpu-fn-const-parity:"},
+    });
+    const gpu_fn_const_compile_step = b.step("gpu-fn-const-compile", "Compile function-constant 0-ULP parity test without touching GPU");
+    gpu_fn_const_compile_step.dependOn(&b.addInstallArtifact(fn_const_parity_test, .{}).step);
+    const gpu_fn_const_parity_step = b.step("gpu-fn-const-parity", "Run function-constant 0-ULP GPU parity and fail-closed proof (Tier 1 + Tier 2)");
+    const run_fn_const_parity = b.addRunArtifact(fn_const_parity_test);
+    run_fn_const_parity.has_side_effects = true;
+    gpu_fn_const_parity_step.dependOn(&run_fn_const_parity.step);
+
     // Batched Tree/Linear Separate-KV Verify Sparse QSA Decode 0-ULP Parity Gate (M=2..8)
     const qsa_decode_tree_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qsa_decode_tree_parity.zig"),
@@ -1867,6 +1896,25 @@ pub fn build(b: *std.Build) void {
         oq4e_verify_parity_mod,
     }) |gate_mod| {
         gate_mod.addImport("microbench_core", mb_core_mod);
+    }
+
+    // Host-only contract-vs-MSL/ticket verification for every hand-written reference launch in tests/
+    // (runs on CPU in `zig build test` and `zig build v2-test`, catching dtype/aliasing/ticket bugs before GPU runs).
+    inline for (.{
+        .{ "turbonax-prefill-shared-attn-host-test", prefill_shared_attn_gate_mod },
+        .{ "turbonax-oq4e-moe-decode-host-test", oq4e_moe_decode_gate_mod },
+        .{ "turbonax-nax-bf16-affine-host-test", nax_bf16_affine_gate_mod },
+        .{ "turbonax-bf16-moe-det-host-test", bf16_moe_det_gate_mod },
+        .{ "turbonax-nax-bf16-moe-prefill-host-test", nax_bf16_moe_prefill_gate_mod },
+    }) |entry| {
+        const ref_host_test = addStrictTest(b, .{
+            .name = entry[0],
+            .root_module = entry[1],
+            .filters = &.{"host:"},
+        });
+        const run_ref_host = b.addRunArtifact(ref_host_test);
+        v2_step.dependOn(&run_ref_host.step);
+        step.dependOn(&run_ref_host.step);
     }
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
