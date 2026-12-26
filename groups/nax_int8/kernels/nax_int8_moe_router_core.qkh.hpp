@@ -631,34 +631,33 @@ struct MoeRouterDecodeCore {
                 if (int(lane) == g) lane_sum = pg;
             }
             const float snorm = 1.0f / simd_sum(lane_sum);
+            const bool fin_norm = metal::isfinite(snorm);
 
-            // Zero-spill register-resident top-K selection (unrolled over max 8 slots/lane)
+            // Zero-spill register-resident top-K selection on BF16-rounded probabilities with
+            // highest-index tie-break (`qwen4#31`, unrolled over max 8 slots/lane).
             const uint epl = uint((E + 31) / 32);
-            float mine[8];
+            uint keys[8];
 #pragma clang loop unroll(full)
             for (uint i = 0u; i < 8u; ++i) {
                 const uint e = lane + 32u * i;
-                mine[i] = (i < epl && e < uint(E)) ? rk[e] : -INFINITY;
+                if (i < epl && e < uint(E)) {
+                    const ushort bits = as_type<ushort>(static_cast<bfloat>(fast::exp(rk[e] - smax) * snorm));
+                    keys[i] = ((uint(bits) + 1u) << 8u) | e;
+                } else {
+                    keys[i] = 0u;
+                }
             }
             for (int r = 0; r < NK; ++r) {
-                float best = -INFINITY;
-                uint bslot = 0xFFFFFFFFu;
+                uint best = 0u;
 #pragma clang loop unroll(full)
                 for (uint i = 0u; i < 8u; ++i) {
-                    if (mine[i] >= best) {
-                        best = mine[i];
-                        bslot = i;
-                    }
+                    best = metal::max(best, keys[i]);
                 }
-                const float gmax = simd_max(best);
-                const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
-                const uint gidx = metal::min(simd_max(cand), uint(E - 1));
-                if ((gidx & 31u) == lane) {
-                    const uint kill_slot = gidx >> 5u;
+                const uint gbest = simd_max(best);
+                const uint gidx = fin_norm ? (gbest & 255u) : uint(E - 1);
 #pragma clang loop unroll(full)
-                    for (uint i = 0u; i < 8u; ++i) {
-                        if (i == kill_slot) mine[i] = -INFINITY;
-                    }
+                for (uint i = 0u; i < 8u; ++i) {
+                    if (keys[i] == gbest) keys[i] = 0u;
                 }
                 if (lane == 0u) sel[r] = gidx;
             }
