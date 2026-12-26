@@ -349,10 +349,17 @@ pub const LaneMergeBuffers = struct {
 pub const LaneMergeArg = enum(u8) { poa = 0, pma = 1, pla = 2, pob = 3, pmb = 4, plb = 5, out = 6 };
 
 fn validateLaneMerge(
-    _: *const op_contract.Facts(LaneMergeArg),
+    facts: *const op_contract.Facts(LaneMergeArg),
     plan: LanePlan,
 ) op_contract.Error!op_contract.Need(LaneMergeArg, void) {
     try plan.verify();
+    const poa_f = facts.get(.poa) orelse return error.InvalidShape;
+    const pob_f = facts.get(.pob) orelse return error.InvalidShape;
+    const out_f = facts.get(.out) orelse return error.InvalidShape;
+    // AttnLaneMergeBf16Core accesses poa/pob as float4 and out as 16-byte ulong2.
+    if ((poa_f.byte_offset % 16) != 0 or (pob_f.byte_offset % 16) != 0 or (out_f.byte_offset % 16) != 0) {
+        return error.InvalidShape;
+    }
     const ct = plan.pt / CK;
     const pa_rows = if (ct > 0) try op_contract.checkedMulU64(try op_contract.checkedMulU64(plan.hkv, @max(plan.ca, 1)), plan.rp) else 1;
     const pb_rows = try op_contract.checkedMulU64(try op_contract.checkedMulU64(try op_contract.checkedMulU64(plan.hkv, plan.ncb), plan.w), 16);
@@ -469,6 +476,34 @@ test "attn/lane_attn: LanePlan geometry and negative rejection" {
     var bad_rp = plan;
     bad_rp.rp = 16;
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&LANE_MERGE_CONTRACT, .metal, &mfacts, bad_rp));
+
+    // AttnLaneMergeBf16Core vector loads/stores require 16-byte aligned base offsets on poa, pob, out.
+    var bad_out_off = mfacts;
+    var out_off_f = mfacts.get(.out).?;
+    out_off_f.byte_offset = 8;
+    bad_out_off.set(.out, out_off_f);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&LANE_MERGE_CONTRACT, .metal, &bad_out_off, plan));
+
+    var bad_poa_off = mfacts;
+    var poa_off_f = mfacts.get(.poa).?;
+    poa_off_f.byte_offset = 4;
+    bad_poa_off.set(.poa, poa_off_f);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&LANE_MERGE_CONTRACT, .metal, &bad_poa_off, plan));
+
+    var bad_pob_off = mfacts;
+    var pob_off_f = mfacts.get(.pob).?;
+    pob_off_f.byte_offset = 4;
+    bad_pob_off.set(.pob, pob_off_f);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&LANE_MERGE_CONTRACT, .metal, &bad_pob_off, plan));
+
+    var aligned_off = mfacts;
+    poa_off_f.byte_offset = 16;
+    pob_off_f.byte_offset = 16;
+    out_off_f.byte_offset = 16;
+    aligned_off.set(.poa, poa_off_f);
+    aligned_off.set(.pob, pob_off_f);
+    aligned_off.set(.out, out_off_f);
+    _ = try op_contract.validate(&LANE_MERGE_CONTRACT, .metal, &aligned_off, plan);
 
     // 2^32 output elements MUST be rejected by op_contract Step 4 before 32-bit lane_merge indexing.
     const huge_plan = try LanePlan.init(4096 * 16, 4096, 16, 4096, 15);
