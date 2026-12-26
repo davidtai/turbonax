@@ -13,6 +13,8 @@ const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const bf64 = @import("w8a8_block_f64");
 const lib = @import("../root.zig");
+const v1_refusal = @import("../v1_refusal.zig");
+const v1_refusal_mlx = @import("../v1_refusal_mlx.zig");
 
 pub const SOURCE = @embedFile("hint8_gemv.metal");
 pub const HEADER = @embedFile("mpp_metal");
@@ -360,71 +362,50 @@ fn narrowQuantKernel(is_block: bool, f32_in: bool) !mlx.mlx_fast_metal_kernel {
 // ── Refusals ──
 
 /// Why `rotateHint8X` refuses a call, or null when it takes it.
+/// Delegates directly to `src/v1_refusal.zig`.
 pub fn refusalRotate(x: mlx.mlx_array) ?[]const u8 {
-    const xs = mlx.getShape(x);
-    if (xs.len != 2) return "x must be [M, K]";
-    const m = xs[0];
-    const k = xs[1];
-    if (m < 1 or m > max_m) return "M must be 1 to 16";
-    if (k < 64 or @rem(k, 64) != 0 or k > max_k) return "K must be a multiple of 64 from 64 to 65536";
-    const f = bf64.Format.hint8(@intCast(k)) orelse return "K has no HINT8 format";
-    if (f.h != 64 and f.h != 128 and f.h != 256) return "HINT8 block size must be 64, 128 or 256";
-    const xdt = mlx.mlx_array_dtype(x);
-    if (xdt != .bfloat16 and xdt != .float32) return "x must be bf16 or f32";
-    return null;
-}
-
-fn refusalCommon(xs: []const c_int, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    const wqs = mlx.getShape(wq);
-    if (xs.len != 2 or wqs.len != 2 or xs[1] != wqs[1]) return "x and wq must be [M, K] and [N, K]";
-    const m = xs[0];
-    const n = wqs[0];
-    const k = xs[1];
-    if (m < 1 or m > max_m) return "M must be 1 to 16";
-    if (n < 1) return "N must be at least 1";
-    if (k < 64 or @rem(k, 64) != 0 or k > max_k) return "K must be a multiple of 64 from 64 to 65536";
-    const f = bf64.Format.hint8(@intCast(k)) orelse return "K has no HINT8 format";
-    if (f.h != 64 and f.h != 128 and f.h != 256) return "HINT8 block size must be 64, 128 or 256";
-    if (mlx.mlx_array_dtype(wq) != .int8) return "wq must be int8";
-    if (mlx.mlx_array_dtype(ws) != .float32) return "ws must be f32";
-    const wss = mlx.getShape(ws);
-    const is_row_ws = (wss.len == 1 and wss[0] == n);
-    if (!is_row_ws) {
-        switch (f.scale) {
-            .row => return "ws must be [N] when K <= 256",
-            .block => {
-                const nb = @divExact(k, @as(c_int, @intCast(f.b)));
-                if (wss.len != 2 or wss[0] != nb or wss[1] != n) return "ws must be [N] or [K / B, N]";
-            },
-        }
-    }
-    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
-    if (@divTrunc(@as(i64, n) + 7, 8) * 128 > std.math.maxInt(c_int)) return "the grid is too large";
-    return null;
+    var xb: [8]i32 = undefined;
+    return v1_refusal.refusalRotateX(v1_refusal_mlx.toDesc(x, &xb));
 }
 
 /// Why `gemvHint8` refuses a call, or null when it takes it.
 pub fn refusal(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    if (refusalRotate(x)) |why| {
-        const xs = mlx.getShape(x);
-        const wqs = mlx.getShape(wq);
-        if (xs.len != 2 or wqs.len != 2 or xs[1] != wqs[1]) return "x and wq must be [M, K] and [N, K]";
-        return why;
-    }
-    return refusalCommon(mlx.getShape(x), wq, ws, out);
+    var xb: [8]i32 = undefined;
+    var wqb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return v1_refusal.refusalHint8Gemv(
+        v1_refusal_mlx.toDesc(x, &xb),
+        v1_refusal_mlx.toDesc(wq, &wqb),
+        v1_refusal_mlx.toDesc(ws, &wsb),
+        v1_refusal_mlx.toDType(out),
+    );
 }
 
 /// Why `gemvHint8PreRotated` refuses a call, or null when it takes it.
 pub fn refusalPreRotated(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    const xdt = mlx.mlx_array_dtype(x_rot);
-    if (xdt != .bfloat16 and xdt != .float32) return "x_rot must be bf16 or f32";
-    return refusalCommon(mlx.getShape(x_rot), wq, ws, out);
+    var xb: [8]i32 = undefined;
+    var wqb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return v1_refusal.refusalGemvPreRotated(
+        v1_refusal_mlx.toDesc(x_rot, &xb),
+        v1_refusal_mlx.toDesc(wq, &wqb),
+        v1_refusal_mlx.toDesc(ws, &wsb),
+        v1_refusal_mlx.toDType(out),
+    );
 }
 
 /// Why `gemvHint8PreRotatedWithOptsNsg` refuses a call, or null when it takes it.
 pub fn refusalPreRotatedNsg(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, nsg: c_int) ?[]const u8 {
-    if (nsg != 2 and nsg != 4) return "NSG must be 2 or 4";
-    return refusalPreRotated(x_rot, wq, ws, out);
+    var xb: [8]i32 = undefined;
+    var wqb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return v1_refusal.refusalGemvPreRotatedNsg(
+        v1_refusal_mlx.toDesc(x_rot, &xb),
+        v1_refusal_mlx.toDesc(wq, &wqb),
+        v1_refusal_mlx.toDesc(ws, &wsb),
+        v1_refusal_mlx.toDType(out),
+        nsg,
+    );
 }
 /// Why `gemvHint8PreRotatedMulti3` refuses a call, or null when it takes it.
 pub fn refusalPreRotatedMulti3(
@@ -437,18 +418,21 @@ pub fn refusalPreRotatedMulti3(
     n01: c_int,
     out: mlx.mlx_dtype,
 ) ?[]const u8 {
-    if (refusalPreRotated(x0, wq, ws, out)) |why| return why;
-    const s0 = mlx.getShape(x0);
-    const s1 = mlx.getShape(x1);
-    const s2 = mlx.getShape(x2);
-    if (s1.len != 2 or s2.len != 2 or s1[0] != s0[0] or s1[1] != s0[1] or s2[0] != s0[0] or s2[1] != s0[1]) {
-        return "x0, x1, x2 shapes must match [M, K]";
-    }
-    const dt0 = mlx.mlx_array_dtype(x0);
-    if (mlx.mlx_array_dtype(x1) != dt0 or mlx.mlx_array_dtype(x2) != dt0) return "x0, x1, x2 dtypes must match";
-    const n_tot = mlx.getShape(wq)[0];
-    if (n0 < 0 or n01 < n0 or n01 > n_tot) return "invalid N0 / N01 split";
-    return null;
+    var b0: [8]i32 = undefined;
+    var b1: [8]i32 = undefined;
+    var b2: [8]i32 = undefined;
+    var wqb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return v1_refusal.refusalGemvPreRotatedMulti3(
+        v1_refusal_mlx.toDesc(x0, &b0),
+        v1_refusal_mlx.toDesc(x1, &b1),
+        v1_refusal_mlx.toDesc(x2, &b2),
+        v1_refusal_mlx.toDesc(wq, &wqb),
+        v1_refusal_mlx.toDesc(ws, &wsb),
+        n0,
+        n01,
+        v1_refusal_mlx.toDType(out),
+    );
 }
 
 /// Why `gemvHint8Multi3PreRotatedWithOptsNsg` refuses a call, or null when it takes it.
@@ -463,29 +447,36 @@ pub fn refusalPreRotatedMulti3Nsg(
     out: mlx.mlx_dtype,
     nsg: c_int,
 ) ?[]const u8 {
-    if (nsg != 2 and nsg != 4) return "NSG must be 2 or 4";
-    return refusalPreRotatedMulti3(x0, x1, x2, wq, ws, n0, n01, out);
+    var b0: [8]i32 = undefined;
+    var b1: [8]i32 = undefined;
+    var b2: [8]i32 = undefined;
+    var wqb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return v1_refusal.refusalGemvPreRotatedMulti3Nsg(
+        v1_refusal_mlx.toDesc(x0, &b0),
+        v1_refusal_mlx.toDesc(x1, &b1),
+        v1_refusal_mlx.toDesc(x2, &b2),
+        v1_refusal_mlx.toDesc(wq, &wqb),
+        v1_refusal_mlx.toDesc(ws, &wsb),
+        n0,
+        n01,
+        v1_refusal_mlx.toDType(out),
+        nsg,
+    );
 }
-fn refusalRotateHint8(x: mlx.mlx_array, h_blk: c_int) ?[]const u8 {
-    const xs = mlx.getShape(x);
-    if (xs.len != 2) return "x must be [M, K]";
-    if (xs[0] < 1) return "M must be at least 1";
-    if (h_blk != 64 and h_blk != 128 and h_blk != 256) return "HINT8 block size must be 64, 128 or 256";
-    if (xs[1] < h_blk or @rem(xs[1], h_blk) != 0 or xs[1] > max_k) return "K must be a multiple of h_blk up to 65536";
-    const xdt = mlx.mlx_array_dtype(x);
-    if (xdt != .bfloat16 and xdt != .float16 and xdt != .float32) return "x must be bf16, f16 or f32";
-    return null;
+fn refusalRotateHint8(x: mlx.mlx_array, h_blk: c_int, out_dt: mlx.mlx_dtype) ?[]const u8 {
+    var xb: [8]i32 = undefined;
+    return v1_refusal.refusalRotateHint8(v1_refusal_mlx.toDesc(x, &xb), h_blk, v1_refusal_mlx.toDType(out_dt));
 }
 
 // ── Vector Hadamard Rotation & W8A16 Decode GEMV ──
 
 /// Rotates `x [M, K]` in f32 via `splitmix64` signs + FWHT(`h_blk`) -> `x_rot [M, K]` in `out_dt`.
 pub fn rotateHint8(x: mlx.mlx_array, h_blk: c_int, out_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (refusalRotateHint8(x, h_blk)) |why| {
+    if (refusalRotateHint8(x, h_blk, out_dt)) |why| {
         std.debug.print("turbonax: rotateHint8 refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }
-    if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
     const xs = mlx.getShape(x);
     return rotateX(x, xs[0], xs[1], h_blk, out_dt, s);
 }
@@ -735,16 +726,10 @@ pub const QuantSmallM = struct {
 };
 
 /// Why `quantizeActSmallM` refuses a call, or null when it takes it.
+/// Delegates directly to `src/v1_refusal.zig`.
 pub fn refusalQuantActSmallM(x: mlx.mlx_array) ?[]const u8 {
-    const xsh = mlx.getShape(x);
-    if (xsh.len != 2) return "x must be [M, K]";
-    const m = xsh[0];
-    const k = xsh[1];
-    if (m < 1 or m > narrow_max_m) return "M must be 1 to 64";
-    if (k < 256 or @rem(k, 256) != 0 or k > max_k) return "K must be a multiple of 256 from 256 to 65536";
-    const xdt = mlx.mlx_array_dtype(x);
-    if (xdt != .bfloat16 and xdt != .float32) return "x must be bf16 or f32";
-    return null;
+    var xb: [8]i32 = undefined;
+    return v1_refusal.refusalQuantActSmallM(v1_refusal_mlx.toDesc(x, &xb));
 }
 
 /// Fused single-pass H=256 activation rotation + quantization for `M <= 64` (`x` `[M, K]` bf16 or f32 ->
@@ -784,45 +769,21 @@ pub fn quantizeActSmallM(x: mlx.mlx_array, block_scaled: bool, s: mlx.mlx_stream
 }
 
 /// Why `gemmI8NarrowWithOpts` refuses a call, or null when it takes it.
+/// Delegates directly to `src/v1_refusal.zig`.
 pub fn refusalGemmI8NarrowWithOpts(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int) ?[]const u8 {
-    if (bn != 32 and bn != 64 and bn != 128) return "BN must be 32, 64, or 128";
-    if (nsg != 2 and nsg != 4) return "NSG must be 2 or 4";
-    const xqs = mlx.getShape(xq);
-    const wqs = mlx.getShape(wq);
-    if (xqs.len != 2 or wqs.len != 2 or xqs[1] != wqs[1]) return "xq and wq must be [M, K] and [N, K]";
-    const m = xqs[0];
-    const n = wqs[0];
-    const k = xqs[1];
-    if (m < 1 or m > narrow_max_m) return "M must be 1 to 64";
-    const bm = selectNarrowBmFor(m, n, bn, nsg);
-    if (bn == 128 and nsg > 2 and bm == 16) return "BN=128 requires NSG == 2";
-    if (bm == 16) {
-        if (n < bn or @rem(n, bn) != 0) return "N must be a positive multiple of BN";
-    } else {
-        if (n < bn or (@rem(n, bn) != 0 and (bn != 128 or @rem(n, 64) != 0))) {
-            return "N must be a positive multiple of BN (or 64 when BN=128 and M>16)";
-        }
-    }
-    if (k < 256 or @rem(k, 256) != 0 or k > max_k) return "K must be a multiple of 256 from 256 to 65536";
-    if (mlx.mlx_array_dtype(xq) != .int8 or mlx.mlx_array_dtype(wq) != .int8) return "xq and wq must be int8";
-    if (mlx.mlx_array_dtype(xs) != .float32 or mlx.mlx_array_dtype(ws) != .float32) return "xs and ws must be f32";
-    const xss = mlx.getShape(xs);
-    const wss = mlx.getShape(ws);
-    if (xss.len != wss.len) return "xs and ws must both be 1D (RF) or 2D (B256F)";
-    if (xss.len == 1) {
-        if (xss[0] != m or wss[0] != n) return "RF scales must be xs [M] and ws [N]";
-    } else if (xss.len == 2) {
-        const nb = @divExact(k, 256);
-        if (xss[0] != m or xss[1] != nb or wss[0] != n or wss[1] != nb) return "B256F scales must be xs [M, K/256] and ws [N, K/256]";
-    } else {
-        return "xs and ws must be [M]/[N] or [M, K/256]/[N, K/256]";
-    }
-    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
-    const eff_nsg: c_int = if (bm == 64 and bn == 128) 4 else nsg;
-    const tm: i64 = @divTrunc(m + bm - 1, bm);
-    const tn: i64 = if (bm == 16) @divExact(n, bn) else @divTrunc(@as(i64, n) + bn - 1, bn);
-    if (tm * tn * @as(i64, eff_nsg) * 32 > std.math.maxInt(c_int)) return "the grid is too large";
-    return null;
+    var xqb: [8]i32 = undefined;
+    var xsb: [8]i32 = undefined;
+    var wqb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return v1_refusal.refusalGemmI8NarrowWithOpts(
+        v1_refusal_mlx.toDesc(xq, &xqb),
+        v1_refusal_mlx.toDesc(xs, &xsb),
+        v1_refusal_mlx.toDesc(wq, &wqb),
+        v1_refusal_mlx.toDesc(ws, &wsb),
+        v1_refusal_mlx.toDType(out),
+        bn,
+        nsg,
+    );
 }
 
 /// Narrow M=1..64 INT8xINT8 NAX GEMM (`BM x BN`, `BM=16` for `M<=16`, `BM=32` for `M=17..32`, `BM=64` for `M=33..64`;
@@ -866,6 +827,7 @@ pub fn gemmI8Narrow(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws:
 }
 
 /// Why `gemmI8NarrowMulti3WithOpts` refuses a call, or null when it takes it.
+/// Delegates directly to `src/v1_refusal.zig`.
 pub fn refusalGemmI8NarrowMulti3WithOpts(
     xq0: mlx.mlx_array,
     xs0: mlx.mlx_array,
@@ -881,21 +843,29 @@ pub fn refusalGemmI8NarrowMulti3WithOpts(
     bn: c_int,
     nsg: c_int,
 ) ?[]const u8 {
-    if (refusalGemmI8NarrowWithOpts(xq0, xs0, wq, ws, out, bn, nsg)) |why| return why;
-    const x0s = mlx.getShape(xq0);
-    const xs0s = mlx.getShape(xs0);
-    for ([_]mlx.mlx_array{ xq1, xq2 }) |xq_i| {
-        if (mlx.mlx_array_dtype(xq_i) != .int8) return "xq1/xq2 must be int8";
-        if (!std.mem.eql(c_int, x0s, mlx.getShape(xq_i))) return "xq0/xq1/xq2 must have identical shape";
-    }
-    for ([_]mlx.mlx_array{ xs1, xs2 }) |xs_i| {
-        if (mlx.mlx_array_dtype(xs_i) != .float32) return "xs1/xs2 must be f32";
-        if (!std.mem.eql(c_int, xs0s, mlx.getShape(xs_i))) return "xs0/xs1/xs2 must have identical shape";
-    }
-    const n = mlx.getShape(wq)[0];
-    if (n0 <= 0 or n01 <= n0 or n01 >= n) return "multi3 split points must satisfy 0 < n0 < n01 < N";
-    if (@rem(n0, bn) != 0 or @rem(n01, bn) != 0) return "multi3 split points n0 and n01 must be multiples of BN";
-    return null;
+    var b0: [8]i32 = undefined;
+    var b1: [8]i32 = undefined;
+    var b2: [8]i32 = undefined;
+    var b3: [8]i32 = undefined;
+    var b4: [8]i32 = undefined;
+    var b5: [8]i32 = undefined;
+    var wqb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return v1_refusal.refusalGemmI8NarrowMulti3WithOpts(
+        v1_refusal_mlx.toDesc(xq0, &b0),
+        v1_refusal_mlx.toDesc(xs0, &b1),
+        v1_refusal_mlx.toDesc(xq1, &b2),
+        v1_refusal_mlx.toDesc(xs1, &b3),
+        v1_refusal_mlx.toDesc(xq2, &b4),
+        v1_refusal_mlx.toDesc(xs2, &b5),
+        v1_refusal_mlx.toDesc(wq, &wqb),
+        v1_refusal_mlx.toDesc(ws, &wsb),
+        n0,
+        n01,
+        v1_refusal_mlx.toDType(out),
+        bn,
+        nsg,
+    );
 }
 
 /// Why `gemmI8NarrowMulti3` refuses a call, or null when it takes it.

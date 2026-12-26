@@ -20,6 +20,8 @@ pub const moe_det_i32 = @import("moe_det_i32.zig");
 pub const moe_router = @import("moe_router_decode.zig");
 pub const w8a16_graphs = @import("w8a16_graphs.zig");
 pub const w8a16 = @import("w8a16.zig");
+pub const pkg_e_graphs = @import("pkg_e_graphs.zig");
+pub const pkg_e_dispatch = @import("pkg_e_dispatch.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
 pub const encodeGemvFc = dispatch.encodeGemvFc;
@@ -156,4 +158,6 @@ test {
     _ = moe_det_i32;
     _ = moe_router;
     _ = w8a16;
+    _ = pkg_e_graphs;
+    _ = pkg_e_dispatch;
 }

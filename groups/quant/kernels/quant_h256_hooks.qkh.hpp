@@ -20,6 +20,17 @@
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
+#include "quant/fwht_butterfly.qkh.hpp"
+
+// Fail-closed Metal function constants for Package E general quant & RF small-M cores.
+// Served H=256 graphs do not reference these constants and continue compiling with FnConstants.none.
+// Indices 150..155 stay disjoint from generator auto-FCs (0..23) and dense_int8/nax_int8 FCs.
+constant int  tnx_fc_q_k    [[function_constant(150)]];
+constant int  tnx_fc_q_nsg  [[function_constant(151)]];
+constant int  tnx_fc_q_h    [[function_constant(152)]];
+constant int  tnx_fc_q_b    [[function_constant(153)]];
+constant uint tnx_fc_q_invb [[function_constant(154)]];
+constant int  tnx_fc_q_fast [[function_constant(155)]];
 #endif
 
 namespace qs_hooks {
@@ -32,6 +43,7 @@ struct QuantFwht256FixedKHook {
     enum : qs_u32 {
         kDim = K_DIM,
         kNumBlocks = K_DIM >> 8u,
+        kHBlk = 256u,
     };
     static_assert((K_DIM >= 256u) && ((K_DIM & 255u) == 0u) && (K_DIM <= 16384u), "QuantFwht256FixedKHook requires 256 <= K <= 16384 and K % 256 == 0");
 
@@ -77,49 +89,7 @@ struct QuantFwht256FixedKHook {
         thread float& v7,
         qs_u32 lane
     ) {
-        // Radix-2 FWHT-256: 3 local stages (bit = 1, 2, 4)
-        {
-            const float t0 = v0 + v1; const float t1 = v0 - v1;
-            const float t2 = v2 + v3; const float t3 = v2 - v3;
-            const float t4 = v4 + v5; const float t5 = v4 - v5;
-            const float t6 = v6 + v7; const float t7 = v6 - v7;
-            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
-            v4 = t4; v5 = t5; v6 = t6; v7 = t7;
-        }
-        {
-            const float t0 = v0 + v2; const float t2 = v0 - v2;
-            const float t1 = v1 + v3; const float t3 = v1 - v3;
-            const float t4 = v4 + v6; const float t6 = v4 - v6;
-            const float t5 = v5 + v7; const float t7 = v5 - v7;
-            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
-            v4 = t4; v5 = t5; v6 = t6; v7 = t7;
-        }
-        {
-            const float t0 = v0 + v4; const float t4 = v0 - v4;
-            const float t1 = v1 + v5; const float t5 = v1 - v5;
-            const float t2 = v2 + v6; const float t6 = v2 - v6;
-            const float t3 = v3 + v7; const float t7 = v3 - v7;
-            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
-            v4 = t4; v5 = t5; v6 = t6; v7 = t7;
-        }
-
-        // 5 simdgroup shuffle stages (lb = 1, 2, 4, 8, 16)
-        auto shuf_stage = [&](ushort lb) __attribute__((always_inline)) {
-            const bool hi = (lane & (qs_u32)lb) != 0u;
-            const float o0 = metal::simd_shuffle_xor(v0, lb); v0 = hi ? (o0 - v0) : (v0 + o0);
-            const float o1 = metal::simd_shuffle_xor(v1, lb); v1 = hi ? (o1 - v1) : (v1 + o1);
-            const float o2 = metal::simd_shuffle_xor(v2, lb); v2 = hi ? (o2 - v2) : (v2 + o2);
-            const float o3 = metal::simd_shuffle_xor(v3, lb); v3 = hi ? (o3 - v3) : (v3 + o3);
-            const float o4 = metal::simd_shuffle_xor(v4, lb); v4 = hi ? (o4 - v4) : (v4 + o4);
-            const float o5 = metal::simd_shuffle_xor(v5, lb); v5 = hi ? (o5 - v5) : (v5 + o5);
-            const float o6 = metal::simd_shuffle_xor(v6, lb); v6 = hi ? (o6 - v6) : (v6 + o6);
-            const float o7 = metal::simd_shuffle_xor(v7, lb); v7 = hi ? (o7 - v7) : (v7 + o7);
-        };
-        shuf_stage(1u);
-        shuf_stage(2u);
-        shuf_stage(4u);
-        shuf_stage(8u);
-        shuf_stage(16u);
+        ::qs_fwht::butterfly_unscaled<8, 256>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
     }
 
     static QS_DEVICE QS_FORCEINLINE void fwht256_scaled(
@@ -154,6 +124,7 @@ struct NAME { \
     enum : qs_u32 { \
         kDim = Impl::kDim, \
         kNumBlocks = Impl::kNumBlocks, \
+        kHBlk = 256u, \
     }; \
     template <typename CtxT> \
     static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) { \
@@ -197,6 +168,7 @@ struct QuantFwht256RuntimeKHook {
     enum : qs_u32 {
         kDim = 0u,
         kNumBlocks = 0u,
+        kHBlk = 256u,
     };
 
     template <typename CtxT>
@@ -295,6 +267,26 @@ struct QuantBf16Vec8Loader {
     ) {
         unpack_raw(load_raw(b, row_off, col_off), v0, v1, v2, v3, v4, v5, v6, v7);
     }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void loadN(
+        QS_CONST_REF(Bindings) b,
+        size_t row_off,
+        size_t col_off,
+        qs_u32 rr,
+        thread float& v0,
+        thread float& v1,
+        thread float& v2,
+        thread float& v3
+    ) {
+        const device bfloat* x = reinterpret_cast<const device bfloat*>(b.qs__op_x) + row_off + col_off;
+        v0 = float(x[0]);
+        v1 = float(x[1]);
+        if (rr >= 4u) {
+            v2 = float(x[2]);
+            v3 = float(x[3]);
+        }
+    }
 #endif
 };
 
@@ -329,6 +321,24 @@ struct RotOutBf16Store {
         *reinterpret_cast<device metal::vec<bfloat, 2>*>(out + 2u) = metal::vec<bfloat, 2>(bfloat(v2), bfloat(v3));
         *reinterpret_cast<device metal::vec<bfloat, 2>*>(out + 4u) = metal::vec<bfloat, 2>(bfloat(v4), bfloat(v5));
         *reinterpret_cast<device metal::vec<bfloat, 2>*>(out + 6u) = metal::vec<bfloat, 2>(bfloat(v6), bfloat(v7));
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void storeN(
+        QS_CONST_REF(Bindings) b,
+        size_t row_off,
+        size_t col_off,
+        qs_u32 rr,
+        float v0,
+        float v1,
+        float v2,
+        float v3
+    ) {
+        device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_x_rot) + row_off + col_off;
+        *reinterpret_cast<device metal::vec<bfloat, 2>*>(out + 0u) = metal::vec<bfloat, 2>(bfloat(v0), bfloat(v1));
+        if (rr >= 4u) {
+            *reinterpret_cast<device metal::vec<bfloat, 2>*>(out + 2u) = metal::vec<bfloat, 2>(bfloat(v2), bfloat(v3));
+        }
     }
 #endif
 };
@@ -371,6 +381,24 @@ struct RotOutF16Store {
         *reinterpret_cast<device half4*>(out + 0u) = half4(half(v0), half(v1), half(v2), half(v3));
         *reinterpret_cast<device half4*>(out + 4u) = half4(half(v4), half(v5), half(v6), half(v7));
     }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void storeN(
+        QS_CONST_REF(Bindings) b,
+        size_t row_off,
+        size_t col_off,
+        qs_u32 rr,
+        float v0,
+        float v1,
+        float v2,
+        float v3
+    ) {
+        device half* out = reinterpret_cast<device half*>(b.qs__op_x_rot) + row_off + col_off;
+        *reinterpret_cast<device half2*>(out + 0u) = half2(half(v0), half(v1));
+        if (rr >= 4u) {
+            *reinterpret_cast<device half2*>(out + 2u) = half2(half(v2), half(v3));
+        }
+    }
 #endif
 };
 
@@ -402,6 +430,24 @@ struct RotOutF32Store {
         *reinterpret_cast<device float4*>(out + row_off + col_off) = float4(v0, v1, v2, v3);
         *reinterpret_cast<device float4*>(out + row_off + col_off + 4u) = float4(v4, v5, v6, v7);
     }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void storeN(
+        QS_CONST_REF(Bindings) b,
+        size_t row_off,
+        size_t col_off,
+        qs_u32 rr,
+        float v0,
+        float v1,
+        float v2,
+        float v3
+    ) {
+        device float* out = reinterpret_cast<device float*>(b.qs__op_x_rot) + row_off + col_off;
+        *reinterpret_cast<device float2*>(out + 0u) = float2(v0, v1);
+        if (rr >= 4u) {
+            *reinterpret_cast<device float2*>(out + 2u) = float2(v2, v3);
+        }
+    }
 #endif
 };
 
@@ -431,21 +477,9 @@ struct QuantBlockMajorStore {
         float v6,
         float v7
     ) {
-        const char4 q0(
-            char(metal::clamp(metal::rint(v0 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(v1 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(v2 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(v3 * inv), -127.0f, 127.0f))
-        );
-        const char4 q1(
-            char(metal::clamp(metal::rint(v4 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(v5 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(v6 * inv), -127.0f, 127.0f)),
-            char(metal::clamp(metal::rint(v7 * inv), -127.0f, 127.0f))
-        );
         device int8_t* q = reinterpret_cast<device int8_t*>(b.qs__op_q);
         *reinterpret_cast<device uint2*>(q + row_off + col_off) =
-            uint2(as_type<uint>(q0), as_type<uint>(q1));
+            ::qs_fwht::pack_q8_u2(inv, v0, v1, v2, v3, v4, v5, v6, v7);
     }
 
     template <typename Bindings>
@@ -506,6 +540,220 @@ struct QuantRowMajorStore {
     }
 #endif
 };
+
+// ── Package E Extended Quant/Rot Hooks (zero butterfly duplication) ──────────
+
+/// Generalized FWHT hook for H_BLK in {64, 128} (`Hint8RotCore` STEP 1).
+template <qs_u32 H_BLK, qs_u32 INVB_BITS>
+struct QuantFwhtSmallHHook {
+    enum : qs_u32 {
+        kDim = 0u,
+        kNumBlocks = 0u,
+        kHBlk = H_BLK,
+        kRR = H_BLK / 32u,
+        kInvbBits = INVB_BITS,
+    };
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
+        return v * tnx_splitmix_sign((size_t)ctx.col_idx);
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE void apply_sign_n(
+        uint col_off,
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3
+    ) {
+        const uint mask8 = tnx_sign_mask8((size_t)col_off);
+        v0 = as_type<float>(as_type<uint>(v0) ^ ((mask8 & 1u) << 31u));
+        v1 = as_type<float>(as_type<uint>(v1) ^ (((mask8 >> 1u) & 1u) << 31u));
+        if constexpr (kRR >= 4u) {
+            v2 = as_type<float>(as_type<uint>(v2) ^ (((mask8 >> 2u) & 1u) << 31u));
+            v3 = as_type<float>(as_type<uint>(v3) ^ (((mask8 >> 3u) & 1u) << 31u));
+        }
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void fwht_scaled_n(
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3,
+        qs_u32 lane
+    ) {
+        float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+        ::qs_fwht::butterfly_unscaled<int(kRR), int(H_BLK)>(v0, v1, v2, v3, d4, d5, d6, d7, lane);
+        const float c = as_type<float>(INVB_BITS);
+        v0 *= c; v1 *= c;
+        if constexpr (kRR >= 4u) { v2 *= c; v3 *= c; }
+    }
+#endif
+};
+
+struct QuantFwhtH64Hook {
+    using Impl = QuantFwhtSmallHHook<64u, 0x3E000000u>; // 1/sqrt(64) = 0.125f
+    enum : qs_u32 { kDim = 0u, kNumBlocks = 0u, kHBlk = 64u, kRR = 2u };
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) { return Impl::apply(v, ctx); }
+};
+struct QuantFwhtH128Hook {
+    using Impl = QuantFwhtSmallHHook<128u, 0x3DB504F3u>; // f32 nearest 1/sqrt(128)
+    enum : qs_u32 { kDim = 0u, kNumBlocks = 0u, kHBlk = 128u, kRR = 4u };
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) { return Impl::apply(v, ctx); }
+};
+
+/// Vectorized FP16 input loader (`uint4` = 8 FP16 elements) reading from `qs__op_x`.
+struct QuantF16Vec8Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__)
+        return float(reinterpret_cast<const device half*>(ctx.qs__op_x)[(size_t)ctx.row_idx * (size_t)ctx.row_len + (size_t)ctx.col_idx]);
+#else
+        (void)ctx; return 0.0f;
+#endif
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void load8(
+        QS_CONST_REF(Bindings) b, size_t row_off, size_t col_off,
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3,
+        thread float& v4, thread float& v5, thread float& v6, thread float& v7
+    ) {
+        const device half* x = reinterpret_cast<const device half*>(b.qs__op_x);
+        const uint4 raw = *reinterpret_cast<const device uint4*>(x + row_off + col_off);
+        const half4 x0 = as_type<half4>(raw.xy);
+        const half4 x1 = as_type<half4>(raw.zw);
+        v0 = float(x0[0]); v1 = float(x0[1]); v2 = float(x0[2]); v3 = float(x0[3]);
+        v4 = float(x1[0]); v5 = float(x1[1]); v6 = float(x1[2]); v7 = float(x1[3]);
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void loadN(
+        QS_CONST_REF(Bindings) b, size_t row_off, size_t col_off, qs_u32 rr,
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3
+    ) {
+        const device half* x = reinterpret_cast<const device half*>(b.qs__op_x) + row_off + col_off;
+        v0 = float(x[0]); v1 = float(x[1]);
+        if (rr >= 4u) { v2 = float(x[2]); v3 = float(x[3]); }
+    }
+#endif
+};
+
+/// Vectorized FP32 input loader (two `float4` = 8 FP32 elements) reading from `qs__op_x`.
+struct QuantF32Vec8Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x[(size_t)ctx.row_idx * (size_t)ctx.row_len + (size_t)ctx.col_idx];
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void load8(
+        QS_CONST_REF(Bindings) b, size_t row_off, size_t col_off,
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3,
+        thread float& v4, thread float& v5, thread float& v6, thread float& v7
+    ) {
+        const device float* x = reinterpret_cast<const device float*>(b.qs__op_x) + row_off + col_off;
+        const float4 x0 = *reinterpret_cast<const device float4*>(x);
+        const float4 x1 = *reinterpret_cast<const device float4*>(x + 4u);
+        v0 = x0[0]; v1 = x0[1]; v2 = x0[2]; v3 = x0[3];
+        v4 = x1[0]; v5 = x1[1]; v6 = x1[2]; v7 = x1[3];
+    }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void loadN(
+        QS_CONST_REF(Bindings) b, size_t row_off, size_t col_off, qs_u32 rr,
+        thread float& v0, thread float& v1, thread float& v2, thread float& v3
+    ) {
+        const device float* x = reinterpret_cast<const device float*>(b.qs__op_x) + row_off + col_off;
+        v0 = x[0]; v1 = x[1];
+        if (rr >= 4u) { v2 = x[2]; v3 = x[3]; }
+    }
+#endif
+};
+
+/// General `w8a8_quant` & Small-M RF loader hook (`kInF32`, `kRR in {1, 2, 4, 8}`, sign source, fixed-row-256).
+template <bool kInF32, int kRRVal, bool kUseSignLut = false, bool kFixedRow256 = false>
+struct QuantGenLoaderImpl {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool in_f32 = kInF32;
+    QS_STATIC_CONSTEXPR int kRR = kRRVal;
+    QS_STATIC_CONSTEXPR int kSG = kRRVal * 32;
+    QS_STATIC_CONSTEXPR bool kSignLut = kUseSignLut;
+    QS_STATIC_CONSTEXPR bool kRow256 = kFixedRow256;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        if constexpr (kInF32) return ctx.qs__op_x[(size_t)ctx.col_idx];
+        else return qs_bf16_to_f32(ctx.qs__op_x[(size_t)ctx.col_idx]);
+    }
+};
+
+struct QuantGenBf16Rr1Loader { using Impl = QuantGenLoaderImpl<false, 1>; };
+struct QuantGenBf16Rr2Loader { using Impl = QuantGenLoaderImpl<false, 2>; };
+struct QuantGenBf16Rr4Loader { using Impl = QuantGenLoaderImpl<false, 4>; };
+struct QuantGenBf16Rr8Loader { using Impl = QuantGenLoaderImpl<false, 8>; };
+struct QuantGenF32Rr1Loader { using Impl = QuantGenLoaderImpl<true, 1>; };
+struct QuantGenF32Rr2Loader { using Impl = QuantGenLoaderImpl<true, 2>; };
+struct QuantGenF32Rr4Loader { using Impl = QuantGenLoaderImpl<true, 4>; };
+struct QuantGenF32Rr8Loader { using Impl = QuantGenLoaderImpl<true, 8>; };
+struct QuantGenRfBf16Loader { using Impl = QuantGenLoaderImpl<false, 8, true, true>; };
+struct QuantGenRfF32Loader { using Impl = QuantGenLoaderImpl<true, 8, true, true>; };
+
+/// General `w8a8_quant` store hook (`kRotKind`: 0=none, 1=bf16, 2=f32).
+template <int kRotKind>
+struct QuantGenStoreImpl {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR int rot_kind = kRotKind;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE void apply(float v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_q[(size_t)ctx.col_idx] = (qs_i8)v;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <int RR, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_rot(
+        QS_CONST_REF(Bindings) b, size_t row_off, size_t col_off,
+        float v0, float v1, float v2, float v3,
+        float v4, float v5, float v6, float v7
+    ) {
+        if constexpr (kRotKind == 0) {
+            (void)b; (void)row_off; (void)col_off;
+            (void)v0; (void)v1; (void)v2; (void)v3;
+            (void)v4; (void)v5; (void)v6; (void)v7;
+        } else if constexpr (kRotKind == 1) {
+            device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_x_rot) + row_off + col_off;
+            if constexpr (RR == 8) {
+                const metal::vec<bfloat, 4> r0 = metal::vec<bfloat, 4>(bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3));
+                const metal::vec<bfloat, 4> r1 = metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
+                *reinterpret_cast<device uint4*>(out) = uint4(as_type<uint2>(r0), as_type<uint2>(r1));
+            } else {
+                out[0] = bfloat(v0);
+                if constexpr (RR >= 2) out[1] = bfloat(v1);
+                if constexpr (RR >= 4) { out[2] = bfloat(v2); out[3] = bfloat(v3); }
+            }
+        } else {
+            device float* out = reinterpret_cast<device float*>(b.qs__op_x_rot) + row_off + col_off;
+            if constexpr (RR == 8) {
+                *reinterpret_cast<device float4*>(out) = float4(v0, v1, v2, v3);
+                *reinterpret_cast<device float4*>(out + 4u) = float4(v4, v5, v6, v7);
+            } else {
+                out[0] = v0;
+                if constexpr (RR >= 2) out[1] = v1;
+                if constexpr (RR >= 4) { out[2] = v2; out[3] = v3; }
+            }
+        }
+    }
+#endif
+};
+
+struct QuantGenPlainStore { using Impl = QuantGenStoreImpl<0>; };
+struct QuantGenRotBf16Store { using Impl = QuantGenStoreImpl<1>; };
+struct QuantGenRotF32Store { using Impl = QuantGenStoreImpl<2>; };
 
 } // namespace qs_hooks
 

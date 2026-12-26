@@ -10,6 +10,7 @@ const fusion = @import("quickgroup_fusion");
 const c = fusion.contract;
 const tree = fusion.tree;
 const params = fusion.params;
+pub const pkg_e_graphs = @import("pkg_e_graphs.zig");
 
 pub const GemvServedShape = struct {
     name: []const u8,
@@ -5391,8 +5392,8 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_q2_top32_rerank_blk_nolse_k16_bf16 },
 };
 
-pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len]GraphEntry = blk: {
-    var entries: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len]GraphEntry = undefined;
+pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + pkg_e_graphs.GRAPHS.len]GraphEntry = blk: {
+    var entries: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + pkg_e_graphs.GRAPHS.len]GraphEntry = undefined;
     var idx: usize = 0;
     // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
     for (0..MAX_COMPILED_BM) |i| {
@@ -5463,6 +5464,15 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.
         };
         idx += 1;
     }
+    for (pkg_e_graphs.GRAPHS) |pg| {
+        entries[idx] = .{
+            .graph = pg.graph,
+            .gemv_tile = null,
+            .served_base_name = null,
+            .unserved_math_mode = pg.unserved_math_mode,
+        };
+        idx += 1;
+    }
     if (idx != entries.len) @compileError("GRAPHS entry count mismatch");
     break :blk entries;
 };
@@ -5482,11 +5492,14 @@ pub const MoeRotRouterGateParams = params.HostParamsType(graph_nax_int8_moe_rot_
 pub const MoeCoopStage1SplitWParams = params.HostParamsType(graph_nax_int8_moe_coop_stage1_direct_b256_splitw_bf16.single);
 
 comptime {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(1_000_000);
     for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = params.deriveRootAbiLayout(root, .metal);
         const rid = root.id();
+        if (std.mem.startsWith(u8, rid, "nax_int8_pkg_e_")) {
+            continue;
+        }
         if (std.mem.startsWith(u8, rid, "nax_int8_moe_router_softmax") or
             std.mem.startsWith(u8, rid, "nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_") or
             std.mem.startsWith(u8, rid, "nax_int8_hint4l_moe_gemv_s1_shared_exact_sgs2_r2_") or

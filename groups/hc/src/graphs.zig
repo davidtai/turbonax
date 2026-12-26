@@ -94,6 +94,8 @@ comptime {
     }
 }
 
+pub const ple_ext = @import("ple_ext_graphs.zig");
+
 pub const GraphEntry = struct {
     graph: tree.Graph,
     unserved_math_mode: ?[]const u8 = null,
@@ -1984,6 +1986,10 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_affine_q8g64_prefill_norm_write_noinj },
     .{ .graph = graph_hc_affine_q8g64_prefill_norm_write_inj },
     .{ .graph = graph_hc_affine_q8g64_prefill_upmix },
+} ++ blk_ple_ext: {
+    var out: [ple_ext.GRAPHS.len]GraphEntry = undefined;
+    for (ple_ext.GRAPHS, 0..) |e, i| out[i] = .{ .graph = e.graph, .unserved_math_mode = e.unserved_math_mode };
+    break :blk_ple_ext out;
 };
 
 comptime {

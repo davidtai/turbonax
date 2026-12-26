@@ -597,6 +597,8 @@ pub const graph_quant_convert_affine8_f16_row_h64 = makeConvertGraph("quant_conv
 pub const graph_quant_convert_affine8_f16_row_h128 = makeConvertGraph("quant_convert_affine8_f16_row_h128", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_a8_f16_h128, &node_store_convert_row);
 pub const graph_quant_convert_affine8_f16_row_h256 = makeConvertGraph("quant_convert_affine8_f16_row_h256", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_a8_f16_h256, &node_store_convert_row);
 
+pub const pkg_e = @import("pkg_e_graphs.zig");
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_quant_hint8_rot_bf16 },
     .{ .graph = graph_quant_hint8_rot_f16 },
@@ -634,16 +636,18 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_quant_convert_affine8_f16_row_h64 },
     .{ .graph = graph_quant_convert_affine8_f16_row_h128 },
     .{ .graph = graph_quant_convert_affine8_f16_row_h256 },
-};
+} ++ pkg_e.PKG_E_GRAPHS;
 
-test "quant/graphs: all 36 graphs validate comptime ABI layout" {
-    @setEvalBranchQuota(200_000);
+test "quant/graphs: all 88 graphs validate comptime ABI layout" {
+    @setEvalBranchQuota(500_000);
     inline for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = comptime params.deriveRootAbiLayout(root, .metal);
         try std.testing.expect(abi.params_buffer_index >= 2);
         const rid = root.id();
-        const expected_sz: usize = if (std.mem.startsWith(u8, rid, "quant_hint8_rot_generic_"))
+        const expected_sz: usize = if (std.mem.startsWith(u8, rid, "quant_hint8_rot_generic_") or
+            std.mem.startsWith(u8, rid, "quant_rot_") or
+            std.mem.startsWith(u8, rid, "quant_smallm_b256_generic_"))
             @sizeOf(QuantRotGenericParams)
         else if (std.mem.eql(u8, rid, "quant_b256_generic_bf16"))
             @sizeOf(QuantB256GenericParams)

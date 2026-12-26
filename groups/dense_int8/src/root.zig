@@ -3,6 +3,8 @@
 
 pub const common = @import("common.zig");
 pub const graphs = @import("graphs.zig");
+pub const pkg_e_graphs = @import("pkg_e_graphs.zig");
+pub const pkg_e_dispatch = @import("pkg_e_dispatch.zig");
 pub const dense_fold = @import("dense_fold.zig");
 pub const dense_narrow = @import("dense_narrow.zig");
 pub const dense_splitk = @import("dense_splitk.zig");
@@ -28,6 +30,8 @@ pub const encodeDenseFoldSplitKAndReduce = dense_splitk.encodeDenseFoldSplitKAnd
 
 test {
     _ = graphs;
+    _ = pkg_e_graphs;
+    _ = pkg_e_dispatch;
     _ = dense_fold;
     _ = dense_narrow;
     _ = dense_splitk;

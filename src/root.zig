@@ -79,6 +79,8 @@ pub const pack = struct {
 /// The int8 GEMM formats of docs/int8-formats.md on the host, to the bit (`HINT8`, names, the H<h> rotation, the F
 /// quantizer, the R, B and B/R folds, the arm list), and their float64 study with planted controls (src/w8a8/).
 pub const w8a8_block_f64 = @import("w8a8_block_f64");
+pub const v1_refusal = @import("v1_refusal.zig");
+const v1_refusal_mlx = @import("v1_refusal_mlx.zig");
 /// MLX's fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/).
 pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
 /// The 32-column GEMM (src/narrow/).
@@ -177,30 +179,22 @@ fn dims(x: mlx.mlx_array, w: mlx.mlx_array) error{TurboNaxBadShape}!Dims {
 }
 
 /// Why `gemmWith` refuses a call, or null when it takes it.
+/// Delegates directly to `src/v1_refusal.zig` so v1 runtime and host refusal parity share one source.
 pub fn refusal(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: ?mlx.mlx_array, ws: ?mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    const d = dims(x, w) catch return "x and w must be [M, K] and [N, K]";
-    if (d.m < 1 or d.n < 1) return "M and N must be at least 1";
-    if (d.k < 64 or @rem(d.k, 64) != 0 or d.k > max_k) return "K must be a multiple of 64 from 64 to 65536";
-    if (cfg.mode != 0 and cfg.mode != 1) return "the config's mode must be 0 or 1";
-    if (cfg.fold != 0) return "a fold config goes through gemmI8Block";
-    if (cfg.bm < 16 or cfg.bn < 16 or cfg.nsg < 1 or cfg.swz < 0 or cfg.swz > 8 or cfg.bk < 16 or cfg.split < 1 or cfg.split > 16) return "the config is out of range";
-    if (@rem(d.k, cfg.split) != 0 or @rem(@divTrunc(d.k, cfg.split), 64) != 0) return "K / split must be a multiple of 64";
-    if (cfg.mode == 1 and @rem(@divTrunc(d.k, cfg.split), cfg.bk) != 0) return "K / split must be a multiple of the config's slice depth";
-    if (gemmThreadgroups(cfg, d.m, d.n, noDeadTgEnabled()) * cfg.split * cfg.nsg * 32 > std.math.maxInt(c_int)) return "the grid is too large";
-    if (@as(i64, d.m) * cfg.split > std.math.maxInt(c_int)) return "M x split is too large";
-    if (cfg.split > 1 and @as(i64, d.m) * d.n > std.math.maxInt(c_int) - 256) return "M x N is too large for split-K";
-    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
-    const want: mlx.mlx_dtype = if (kind == .int8) .int8 else .bfloat16;
-    if (mlx.mlx_array_dtype(x) != want or mlx.mlx_array_dtype(w) != want) return "x and w must be int8 (gemmI8) or bf16 (gemmBf16)";
-    if (kind == .int8) {
-        const a = xs orelse return "gemmI8 needs xs and ws";
-        const b = ws orelse return "gemmI8 needs xs and ws";
-        const sa = mlx.getShape(a);
-        const sb = mlx.getShape(b);
-        if (sa.len != 1 or sa[0] != d.m or sb.len != 1 or sb[0] != d.n) return "xs must be [M] and ws [N]";
-        if (mlx.mlx_array_dtype(a) != .float32 or mlx.mlx_array_dtype(b) != .float32) return "xs and ws must be f32";
-    }
-    return null;
+    var xb: [8]i32 = undefined;
+    var wb: [8]i32 = undefined;
+    var xsb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return v1_refusal.refusalGemmMode01(
+        if (kind == .int8) .int8 else .bf16,
+        cfgToRefusal(cfg),
+        v1_refusal_mlx.toDesc(x, &xb),
+        v1_refusal_mlx.toDesc(w, &wb),
+        v1_refusal_mlx.optDesc(xs, &xsb),
+        v1_refusal_mlx.optDesc(ws, &wsb),
+        v1_refusal_mlx.toDType(out),
+        noDeadTgEnabled(),
+    );
 }
 
 /// The threadgroups of one K slice of a launch (the grid padded to whole tile groups or blocks, as gemm.metal reads
@@ -549,26 +543,73 @@ pub fn gemmI8BlockSplitPartials(
     return .{ .partials = y, .split = cfg.split };
 }
 
+fn cfgToRefusal(cfg: Config) v1_refusal.GemmConfig {
+    return .{
+        .mode = cfg.mode,
+        .fold = cfg.fold,
+        .fb = cfg.fb,
+        .wrow = cfg.wrow,
+        .bm = cfg.bm,
+        .bn = cfg.bn,
+        .nsg = cfg.nsg,
+        .bk = cfg.bk,
+        .swz = cfg.swz,
+        .two = cfg.two,
+        .split = cfg.split,
+    };
+}
+
+/// Why `gemmI8Block` (including optional `final_dn` DET5) refuses a call, or null when it takes it.
+/// Delegates directly to `src/v1_refusal.zig` so v1 runtime and host refusal parity share one source.
+pub fn refusalBlockWithFinalDn(
+    cfg: Config,
+    x: mlx.mlx_array,
+    w: mlx.mlx_array,
+    xs: mlx.mlx_array,
+    ws: mlx.mlx_array,
+    out: mlx.mlx_dtype,
+    final: ?FinalDn,
+) ?[]const u8 {
+    var xb: [8]i32 = undefined;
+    var wb: [8]i32 = undefined;
+    var xsb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    var b0: [8]i32 = undefined;
+    var b1: [8]i32 = undefined;
+    var b2: [8]i32 = undefined;
+    var b3: [8]i32 = undefined;
+    var b4: [8]i32 = undefined;
+    var b5: [8]i32 = undefined;
+    const f_desc: ?v1_refusal.FinalDnDesc = if (final) |f| .{
+        .y_acc = v1_refusal_mlx.toDesc(f.det.y_acc, &b0),
+        .ht_key = v1_refusal_mlx.toDesc(f.det.ht_key, &b1),
+        .ht_val = v1_refusal_mlx.toDesc(f.det.ht_val, &b2),
+        .ovf_bloom = v1_refusal_mlx.toDesc(f.det.ovf_bloom, &b3),
+        .ht_stat = v1_refusal_mlx.toDesc(f.det.ht_stat, &b4),
+        .gate = v1_refusal_mlx.toDesc(f.gate, &b5),
+    } else null;
+
+    return v1_refusal.refusalBlockWithFinalDn(
+        cfgToRefusal(cfg),
+        v1_refusal_mlx.toDesc(x, &xb),
+        v1_refusal_mlx.toDesc(w, &wb),
+        v1_refusal_mlx.toDesc(xs, &xsb),
+        v1_refusal_mlx.toDesc(ws, &wsb),
+        v1_refusal_mlx.toDType(out),
+        noDeadTgEnabled(),
+        f_desc,
+    );
+}
+
 fn gemmI8BlockCore(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws: mlx.mlx_array, cfg: Config, out: mlx.mlx_dtype, s: mlx.mlx_stream, final: ?FinalDn) !mlx.mlx_array {
-    if (refusalBlock(cfg, x, w, xs, ws, out)) |why| {
+    if (refusalBlockWithFinalDn(cfg, x, w, xs, ws, out, final)) |why| {
         std.debug.print("turbonax: refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }
     const d = try dims(x, w);
     var ins = [10]mlx.mlx_array{ x, w, xs, ws, undefined, undefined, undefined, undefined, undefined, undefined };
     if (final) |f| {
-        if (cfg.mode != 2 or cfg.split != 1 or cfg.wrow or cfg.fb != 256 or out != .bfloat16 or
-            d.k != 512 or d.n != 2048 or d.m > 1048576) return error.TurboNaxBadShape;
         ins[4..].* = .{ f.det.y_acc, f.det.ht_key, f.det.ht_val, f.det.ovf_bloom, f.det.ht_stat, f.gate };
-        const types = [_]mlx.mlx_dtype{ .int32, .uint32, .int32, .uint32, .uint32, .bfloat16 };
-        const counts = [_]c_int{ d.m, 524288, 524288, 4096, 1, d.m };
-        for (ins[4..], types, counts, 0..) |arr, dt, count, i| {
-            if (arr.ctx == null or mlx.mlx_array_dtype(arr) != dt) return error.TurboNaxBadShape;
-            const sh = mlx.getShape(arr);
-            if (i == 0) {
-                if (sh.len != 2 or sh[0] != count or sh[1] != d.n) return error.TurboNaxBadShape;
-            } else if (sh.len != 1 or sh[0] != count) return error.TurboNaxBadShape;
-        }
     }
     const kern = try kernelForImpl(.int8, cfg, final != null);
     const split = cfg.split > 1;
@@ -627,38 +668,7 @@ pub fn gemmI8BlockImpl(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws
 
 /// Why `gemmI8Block` refuses a call, or null when it takes it.
 pub fn refusalBlock(cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    const d = dims(x, w) catch return "x and w must be [M, K] and [N, K]";
-    if (d.m < 1 or d.n < 1) return "M and N must be at least 1";
-    if (d.k < 64 or @rem(d.k, 64) != 0 or d.k > max_k) return "K must be a multiple of 64 from 64 to 65536";
-    if (mlx.mlx_array_dtype(x) != .int8 or mlx.mlx_array_dtype(w) != .int8) return "x and w must be int8";
-    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
-    if (cfg.mode != 2 and cfg.mode != 3) return "a fold config's mode must be 2 (layout C) or 3 (layout S)";
-    if (cfg.fold != 1) return "the fold must be 1 (B or B/R)";
-    if (cfg.fb != 32 and cfg.fb != 64 and cfg.fb != 128 and cfg.fb != 256) return "the K-block must be 32, 64, 128 or 256";
-    if (cfg.split < 1 or cfg.split > 16) return "the split must be 1 to 16";
-    if (@rem(d.k, cfg.split) != 0 or @rem(@divTrunc(d.k, cfg.split), cfg.fb) != 0) return "K / split must be a multiple of the K-block";
-    if (cfg.mode == 3) {
-        if (cfg.bm != 64 or cfg.bn != 128 or cfg.nsg != 8 or cfg.split != 1 or cfg.two) return "layout S is one 64 x 128 tile of 8 SIMD groups, no split";
-        if (@rem(d.n, 64) != 0) return "layout S needs N a multiple of 64";
-        if (ceilDiv(d.m, 64) > std.math.maxInt(c_int) or ceilDiv(d.n, 128) * 256 > std.math.maxInt(c_int)) return "the grid is too large";
-    } else {
-        if (cfg.bm < 16 or cfg.bn < 16 or cfg.nsg < 1 or cfg.swz < 0 or cfg.swz > 8 or cfg.split < 1 or cfg.split > 16) return "the config is out of range";
-        if (@rem(cfg.bm * cfg.bn, 32 * cfg.nsg) != 0) return "the tile must split evenly over the threads";
-        const cap = @divTrunc(cfg.bm * cfg.bn, 32 * cfg.nsg);
-        if (cap > 64) return "too many sums a thread for the fold (64 at most)";
-        if (gemmThreadgroups(cfg, d.m, d.n, noDeadTgEnabled()) * cfg.split * cfg.nsg * 32 > std.math.maxInt(c_int)) return "the grid is too large";
-        if (@as(i64, d.m) * cfg.split > std.math.maxInt(c_int)) return "M x split is too large";
-        if (cfg.split > 1 and @as(i64, d.m) * d.n > std.math.maxInt(c_int) - 256) return "M x N is too large for split-K";
-    }
-    const nb = @divExact(d.k, cfg.fb);
-    const sx = mlx.getShape(xs);
-    const sw = mlx.getShape(ws);
-    if (mlx.mlx_array_dtype(xs) != .float32 or mlx.mlx_array_dtype(ws) != .float32) return "B's scales must be f32";
-    if (sx.len != 2 or sx[0] != nb or sx[1] != d.m) return "B's xs must be [K / fb, M]";
-    if (cfg.wrow) {
-        if (sw.len != 1 or sw[0] != d.n) return "B/R's ws must be [N]";
-    } else if (sw.len != 2 or sw[0] != nb or sw[1] != d.n) return "B's ws must be [K / fb, N]";
-    return null;
+    return refusalBlockWithFinalDn(cfg, x, w, xs, ws, out, null);
 }
 
 var reduce_wrow: ?mlx.mlx_fast_metal_kernel = null;
@@ -726,16 +736,10 @@ pub const QuantI8WithRot = struct {
 };
 
 /// Why `quantizeI8` refuses, or null.
+/// Delegates directly to `src/v1_refusal.zig` so v1 runtime and host refusal parity share one source.
 pub fn refusalQuant(x: mlx.mlx_array, f: w8a8_block_f64.Format) ?[]const u8 {
-    const sh = mlx.getShape(x);
-    if (sh.len != 2 or sh[0] < 1) return "x must be [M, K] with M at least 1";
-    if (sh[0] > @divTrunc(std.math.maxInt(c_int), 256)) return "M is too large for the quantization grid";
-    const dt = mlx.mlx_array_dtype(x);
-    if (dt != .bfloat16 and dt != .float32) return "x must be bf16 or f32";
-    if (sh[1] < 64 or @rem(sh[1], 64) != 0 or sh[1] > max_k) return "K must be a multiple of 64 from 64 to 65536";
-    if (f.h > 256) return "the rotation must be at most 256";
-    if (f.invalid(@intCast(sh[1]))) |why| return why;
-    return null;
+    var xb: [8]i32 = undefined;
+    return v1_refusal.refusalQuant(v1_refusal_mlx.toDesc(x, &xb), f);
 }
 
 fn quantFastMode() u8 {
