@@ -23,4 +23,4 @@ flowchart LR
 - **Math mode:** `.mlx_safe` (0-ULP bit-identical to `src/w8a8/bf16_moe.metal`).
 - **Alignment:** `x`, `w`, `act`, `w_dn`: 8-byte aligned (`vec<bfloat, 4>`); `inds`: 4-byte aligned; `scores`, `gate`: element-aligned (`2` or `4` bytes); `shared`, `out`: 2-byte aligned.
 - **Function constants (fail-closed):** S1 uses `0..2` (`K, INTER, K_TOP`); S2 uses `3..5` (`K_OUT, INTER, TOPK`).
-- **Divisibility:** `K % 256 == 0 && K >= 256`, `INTER % 256 == 0 && INTER >= 256`, `K_OUT >= 1`, `TOPK >= 1`.
+- **Divisibility:** `K % 256 == 0 && K >= 256`, `INTER >= 1` (S1); `INTER % 256 == 0 && INTER >= 256` (S2 only), `K_OUT >= 1`, `TOPK >= 1`.

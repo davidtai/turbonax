@@ -183,7 +183,8 @@ fn checkS1(
     const e_w = try op_contract.checkedPosDimU32(wf.shape[0]);
     const n2_w = try op_contract.checkedPosDimU32(wf.shape[1]);
     const k_w = try op_contract.checkedPosDimU32(wf.shape[2]);
-    if (e_w != meta.num_experts or n2_w != meta.inter * 2 or k_w != k) return error.InvalidShape;
+    const expected_n2 = try op_contract.checkedMulU64(meta.inter, 2);
+    if (e_w != meta.num_experts or @as(u64, n2_w) != expected_n2 or k_w != k) return error.InvalidShape;
 
     const mk = try op_contract.checkedMulU64(m, meta.topk);
     if (mk == 0 or mk > graphs.MAX_GRID_Y) return error.InvalidShape;
