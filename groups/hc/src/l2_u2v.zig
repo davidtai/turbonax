@@ -216,28 +216,36 @@ fn bundleFor(bm: u32, with_inj: bool) qs.KernelBundle {
     };
 }
 
-pub fn buildHcL2U2vFnConstants(n_parts: u32, inj_dim2: u32) qs.Error!qs.FnConstants {
-    const root = graphs.graph_hc_l2_u2v_bm1.single;
+pub fn buildHcL2U2vFnConstants(with_inj: bool, n_parts: u32, inj_dim2: u32) qs.Error!qs.FnConstants {
     comptime {
-        const roots = [_]fusion.tree.Root{
+        for ([_]fusion.tree.Root{
             graphs.graph_hc_l2_u2v_bm1.single,
             graphs.graph_hc_l2_u2v_bm8.single,
+        }) |r| {
+            if (fusion.params.fnConstSlot(r, "n_parts") != 0) {
+                @compileError("HcL2U2vCore (no_inj) fn_const_params slot mismatch");
+            }
+        }
+        for ([_]fusion.tree.Root{
             graphs.graph_hc_l2_u2v_bm1_inj.single,
             graphs.graph_hc_l2_u2v_bm8_inj.single,
-        };
-        for (roots) |r| {
+        }) |r| {
             if (fusion.params.fnConstSlot(r, "n_parts") != 0 or fusion.params.fnConstSlot(r, "inj_dim2") != 1) {
-                @compileError("HcL2U2vCore fn_const_params slot mismatch");
+                @compileError("HcL2U2vCore (with_inj) fn_const_params slot mismatch");
             }
         }
     }
     var fc: qs.FnConstants = .{};
-    try fusion.params.putFnConst(root, "n_parts", &fc, n_parts);
-    try fusion.params.putFnConst(root, "inj_dim2", &fc, inj_dim2);
+    if (with_inj) {
+        try fusion.params.putFnConst(graphs.graph_hc_l2_u2v_bm1_inj.single, "n_parts", &fc, n_parts);
+        try fusion.params.putFnConst(graphs.graph_hc_l2_u2v_bm1_inj.single, "inj_dim2", &fc, inj_dim2);
+    } else {
+        try fusion.params.putFnConst(graphs.graph_hc_l2_u2v_bm1.single, "n_parts", &fc, n_parts);
+    }
     return fc;
 }
 
-/// Pre-compiles and caches the `(n_parts, inj_dim2)`-specialized `HcL2U2vCore` Metal pipeline
+/// Pre-compiles and caches the `(n_parts[, inj_dim2])`-specialized `HcL2U2vCore` Metal pipeline
 /// for `(bm, with_inj)` at model load.
 pub fn prewarmHcL2U2vFc(
     dev: qs.Device,
@@ -249,9 +257,9 @@ pub fn prewarmHcL2U2vFc(
 ) common.DispatchError!qs.Pipeline {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     if (bm == 0 or bm > graphs.SUPPORTED_L2_MAX_BM) return error.InvalidShape;
-    if (n_parts != SUPPORTED_HC or inj_dim2 != SUPPORTED_HC) return error.InvalidShape;
+    if (n_parts != SUPPORTED_HC or (with_inj and inj_dim2 != SUPPORTED_HC)) return error.InvalidShape;
     const bundle = bundleFor(bm, with_inj);
-    const fc = try buildHcL2U2vFnConstants(n_parts, inj_dim2);
+    const fc = try buildHcL2U2vFnConstants(with_inj, n_parts, inj_dim2);
     const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
     if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
     return pso;
@@ -284,7 +292,7 @@ fn encodeHcL2U2vImpl(
     const pso = if (d.with_inj) blk: {
         const root = graphs.graph_hc_l2_u2v_bm1_inj.single;
         const pso_sel = if (comptime require_fc) fc_blk: {
-            const fc = try buildHcL2U2vFnConstants(d.n_parts, d.inj_dim2);
+            const fc = try buildHcL2U2vFnConstants(true, d.n_parts, d.inj_dim2);
             break :fc_blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
         } else rt_blk: {
             const pso_rt = try cache.getOrCompileBundle(dev, bundle);
@@ -303,7 +311,7 @@ fn encodeHcL2U2vImpl(
     } else blk: {
         const root = graphs.graph_hc_l2_u2v_bm1.single;
         const pso_sel = if (comptime require_fc) fc_blk: {
-            const fc = try buildHcL2U2vFnConstants(d.n_parts, d.inj_dim2);
+            const fc = try buildHcL2U2vFnConstants(false, d.n_parts, 0);
             break :fc_blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
         } else rt_blk: {
             const pso_rt = try cache.getOrCompileBundle(dev, bundle);

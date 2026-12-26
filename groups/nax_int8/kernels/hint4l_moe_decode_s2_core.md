@@ -45,7 +45,7 @@ From `Hint4lDecodeS2Spec` and `HINT4L_DECODE_S2_CONTRACT` in `groups/nax_int8/sr
 | `scores` | read only | BF16 | `[M * 8]` | Flat routing score per pair, `scores[tok * 8 + t]` |
 | `w_sdn` | read only | INT8 | `[2048, 512]` | Row-contiguous shared expert down weights, 16-byte aligned offset |
 | `ws_sdn` | read only | FP32 | `[2, 2048]` | Block-major `[NB, K_OUT]`: `ws_sdn[g * 2048 + n]` |
-| `gate` | read only, `constant` address space in the contract | BF16 | `[M]` | One shared-expert gate logit per token |
+| `gate` | read only | BF16 | `[M]` | One shared-expert gate logit per token |
 | `out` | write only | BF16 | `[M, 2048]` | Row-contiguous |
 
 The three graphs declare no scalar operands and have no params binding (`assertZeroParams` in `src/hint4l_moe_decode.zig`). Buffer slots are read from the graph ABI with `bufSlot`; the `m1`, `m2` and `m3` graphs must give each name the same slot.

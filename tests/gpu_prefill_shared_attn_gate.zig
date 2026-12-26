@@ -91,11 +91,19 @@ const V1_QKV_PREP_CONTRACT: qs.op_contract.OpContract(V1QkvPrepArg, V1Route, voi
     .dims = v1ElemsDims(V1QkvPrepArg),
 };
 
-/// Build an exact `[s, cols]` inner-unit strided view at column `col_off` inside a joined
-/// `[s, row_stride]` 2D tensor so `op_contract`'s span check reflects only the bytes read.
+/// Shared single-owner column-slice geometry helper (`ArgFacts` + `Tensor`) for joined `[s, row_stride]`
+/// 2D views so both runtime launches and CPU host tests exercise the exact same view derivation.
+fn sliceJoinedColsFacts(base: qs.op_contract.ArgFacts, col_off: u32, cols: i32) qs.op_contract.ArgFacts {
+    var f = base;
+    f.byte_offset += @as(usize, col_off) * base.dtype.byteSize();
+    f.shape[1] = cols;
+    return f;
+}
+
 fn sliceJoinedCols(base: qs.Tensor, col_off: u32, cols: i32) !qs.Tensor {
-    var v = try base.advanceBytes(@as(usize, col_off) * base.dtype.byteSize());
-    v.shape[1] = cols;
+    const f = sliceJoinedColsFacts(base.facts(), col_off, cols);
+    var v = try base.advanceBytes(f.byte_offset - base.byteOffset());
+    v.shape[1] = f.shape[1];
     return v;
 }
 
@@ -1253,12 +1261,8 @@ test "host: v1 reference contracts match MSL signatures, tickets, and joined are
     {
         var a: harness.HostArena = .{};
         const q_proj = a.allocFacts(&.{ 64, 9856 }, .bfloat16);
-        var k_view = q_proj;
-        k_view.byte_offset += 8192 * 2;
-        k_view.shape[1] = 512;
-        var v_view = q_proj;
-        v_view.byte_offset += 8704 * 2;
-        v_view.shape[1] = 512;
+        const k_view = sliceJoinedColsFacts(q_proj, 8192, 512);
+        const v_view = sliceJoinedColsFacts(q_proj, 8704, 512);
         const q_norm = a.allocFacts(&.{256}, .bfloat16);
         const k_norm = a.allocFacts(&.{256}, .bfloat16);
         const qq = a.allocFacts(&.{ 1, 16, 64, 256 }, .int8);

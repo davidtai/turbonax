@@ -31,12 +31,5 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#f5a732c0e71209c5fbf78447e37f576ed793b2c3",
             .hash = "quicksilver-0.1.0-v3PSM9O5ugLdajVgP0GXyISm0rUlsag3H4TJKPMbATm3",
         },
-        // Lazy test-only staging baseline (`b07cbc0f`) for 0-ULP A/B & speed verification of
-        // the Qwen4 staging-retirement ports (`-Dstaging-ab`).
-        .turbonax_staging = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#b07cbc0f47c7dad7194370dc3d5b8eb1d34dd2c8",
-            .hash = "turbonax-0.2.0-1X9VxDiAMQDQfFX8THIl1OFMEPtinH9UwOGlaWG_VKZC",
-            .lazy = true,
-        },
     },
 }
