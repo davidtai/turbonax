@@ -3,6 +3,8 @@
 //! Coexists v1 (`src/`) and incremental v2 composable Metal 4.0 kernel-group DAGs (`groups/`):
 //! - `zig build test`: MLX-free v1 host tests + v2 PR 1 host tests + generated served-dispatch table
 //!   freshness/self-test + Metal 4.0 AIR zero-overhead proof & all-shader lint.
+//! - `zig build gpu-gates-compile` (or `-Dsuite`): compile every GPU gate and parity test binary
+//!   registered in `build.zig` without executing them (offline).
 //! - `zig build gpu-pr1-compile`: compile the PR 1 per-row GPU gate without executing it (offline).
 //! - `zig build gpu-pr1-parity -Dsuite` (or `-Dv1-kit=<dir>`): run per-row 0-ULP + f64 oracle + GPU
 //!   kernel mutants across all covered v2 rows (GDN L16 `decode_replay` requires the pinned kit).
@@ -1781,6 +1783,27 @@ pub fn build(b: *std.Build) void {
         oq4e_verify_parity_mod,
     }) |gate_mod| {
         gate_mod.addImport("microbench_core", mb_core_mod);
+    }
+
+    // Aggregate compile step covering EVERY GPU gate and parity binary registered in build.zig.
+    // Collected dynamically from `b.top_level_steps` so any new `gpu-*-compile` step added later
+    // is included automatically without maintaining a second list, plus an unfiltered compile of
+    // `pr1_gate_mod` so every sub-gate test block (`router-sort`, `pr8`..`pr13`) is type-checked.
+    const pr1_all_gates_compile = addStrictTest(b, .{
+        .name = "turbonax-pr1-all-gates-compile",
+        .root_module = pr1_gate_mod,
+    });
+    const gpu_gates_compile_step = b.step(
+        "gpu-gates-compile",
+        "Compile every GPU gate and parity test binary registered in build.zig (offline)",
+    );
+    gpu_gates_compile_step.dependOn(&pr1_all_gates_compile.step);
+    for (b.top_level_steps.values()) |tls| {
+        const name = tls.step.name;
+        if (!std.mem.startsWith(u8, name, "gpu-") or !std.mem.endsWith(u8, name, "-compile")) continue;
+        if (std.mem.eql(u8, name, "gpu-gates-compile")) continue;
+        if (!fetch_staging and std.mem.eql(u8, name, "gpu-qwen4-staging-ports-compile")) continue;
+        gpu_gates_compile_step.dependOn(&tls.step);
     }
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
