@@ -1477,8 +1477,8 @@ fn runBoundaryProbeRows(allocator: std.mem.Allocator, ctx: *qs.Context, smoke_on
         const CAP: u32 = 2048;
         const HKV: usize = 2;
         const D: usize = 128;
-        const contig_pso = try dflash2.getOrCompileKvNormRope(ctx.dev, &ctx.pipelines);
-        const ring_pso = try dflash2.getOrCompileKvNormRopeRing(ctx.dev, &ctx.pipelines);
+        const contig_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.kv_norm_rope_bundle);
+        const ring_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.kv_norm_rope_ring_bundle);
 
         const kv_all = try arena.allocTensor(&.{ 64, 512 }, .bfloat16);
         const k_norm = try arena.allocTensor(&.{128}, .bfloat16);
