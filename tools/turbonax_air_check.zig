@@ -316,6 +316,26 @@ const PREFIX_ALLOCA_BUDGETS = [_]PrefixAllocaBudget{
     // (HW RF row-scale variants `nax_int8_w8a16_hw_*` and `dense_splitk_reduce_*` enforce 0 allocas).
     .{ .prefix = "nax_int8_w8a16_b256_", .count = 1, .pinned_type = " = alloca [16 x float]," },
     .{ .prefix = "nax_int8_w8a16_rot_", .count = 1, .pinned_type = " = alloca [16 x float]," },
+    // Package E `dense_int8` fold & narrow cores keep the exact single `float acc[CAP]` accumulator
+    // matching v1 (`w8a8_fold.metal`, `gemm.metal` MODE 2, `hint8_nax_narrow.metal`, `hint8_decode_narrow.metal`),
+    // pinned to the exact IR array type (`w8a8_gemm_body` and `gemm.metal` MODE 0/1 enforce 0 allocas).
+    .{ .prefix = "dense_fold_smem_", .count = 1, .pinned_type = " = alloca [32 x float]," },
+    .{ .prefix = "dense_fext_", .count = 1, .pinned_type = " = alloca [32 x float]," },
+    .{ .prefix = "dense_nf_", .count = 1, .pinned_type = " = alloca [32 x float]," },
+    .{ .prefix = "dense_narrow_ext_16x32", .count = 1, .pinned_type = " = alloca [16 x float]," },
+    .{ .prefix = "dense_narrow_ext_16x64", .count = 1, .pinned_type = " = alloca [32 x float]," },
+    .{ .prefix = "dense_narrow_ext_16x128", .count = 1, .pinned_type = " = alloca [64 x float]," },
+    .{ .prefix = "dense_narrow_ext_32x32_sg2", .count = 1, .pinned_type = " = alloca [16 x float]," },
+    .{ .prefix = "dense_narrow_ext_32x32_sg4", .count = 1, .pinned_type = " = alloca [8 x float]," },
+    .{ .prefix = "dense_narrow_ext_32x64_sg2", .count = 1, .pinned_type = " = alloca [32 x float]," },
+    .{ .prefix = "dense_narrow_ext_32x64_sg4", .count = 1, .pinned_type = " = alloca [16 x float]," },
+    .{ .prefix = "dense_narrow_ext_32x128_sg2", .count = 1, .pinned_type = " = alloca [64 x float]," },
+    .{ .prefix = "dense_narrow_ext_32x128_sg4", .count = 1, .pinned_type = " = alloca [32 x float]," },
+    .{ .prefix = "dense_narrow_ext_64x32_sg2", .count = 1, .pinned_type = " = alloca [32 x float]," },
+    .{ .prefix = "dense_narrow_ext_64x32_sg4", .count = 1, .pinned_type = " = alloca [16 x float]," },
+    .{ .prefix = "dense_narrow_ext_64x64_sg2", .count = 1, .pinned_type = " = alloca [64 x float]," },
+    .{ .prefix = "dense_narrow_ext_64x64_sg4", .count = 1, .pinned_type = " = alloca [32 x float]," },
+    .{ .prefix = "dense_narrow_ext_64x128_sg4", .count = 1, .pinned_type = " = alloca [64 x float]," },
 };
 
 fn prefixAllocaBudget(id: []const u8) ?PrefixAllocaBudget {

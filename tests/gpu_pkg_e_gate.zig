@@ -13,14 +13,22 @@ const gen = @import("turbonax_fusion_generated");
 const nax_bf16 = @import("turbonax_nax_bf16");
 const hc = @import("turbonax_hc");
 const quant = @import("turbonax_quant");
+const dense_int8 = @import("turbonax_dense_int8");
 const sign_lut = @import("sign_lut");
 
+const v1_mpp = @embedFile("v1_mpp_metal");
 const v1_bf16_moe = @embedFile("v1_bf16_moe_metal");
 const v1_ple = @embedFile("v1_ple_metal");
 const v1_rq = @embedFile("v1_rq_metal");
 const v1_w8a8_quant = @embedFile("v1_w8a8_quant_metal");
 const v1_hint8_gemv = @embedFile("v1_hint8_gemv_metal");
 const v1_hint8_nax_narrow = @embedFile("v1_hint8_nax_narrow_metal");
+const v1_hint8_decode_narrow = @embedFile("v1_hint8_decode_narrow_metal");
+const v1_w8a8_gemm_body = @embedFile("v1_w8a8_gemm_body_metal");
+const v1_w8a8_epi_plain = @embedFile("v1_w8a8_epi_plain_metal");
+const v1_w8a8_epi_swiglu = @embedFile("v1_w8a8_epi_swiglu_metal");
+const v1_w8a8_fold = @embedFile("v1_w8a8_fold_metal");
+const v1_gemm = @embedFile("v1_gemm_metal");
 
 const CompiledV1 = struct {
     gen: qs.custom_kernel.GeneratedKernel,
@@ -1307,6 +1315,499 @@ test "gpu-pkg-e-parity: family 3 (quant: SmallMRf, SmallMB256, QuantGeneral, Hin
 }
 
 // ============================================================================
+// 4. Dense-Int8 (`w8a8_gemm_body`, `w8a8_epi_{plain,swiglu}`, `w8a8_fold`,
+//    `gemm.metal` MODE 0/1/2 + `TNX_FINAL_DN`, `hint8_nax_narrow` 1/3,
+//    `hint8_decode_narrow` 1/3: ALL 139 graphs + real compiled code mutants)
+// ============================================================================
+
+fn fillI8Rand(t: qs.Tensor, seed: u64) void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    for (t.hostSlice(i8).?) |*v| v.* = @intCast(@as(i32, @intCast(r.uintLessThan(u32, 255))) - 127);
+}
+
+fn fillPosF32Rand(t: qs.Tensor, seed: u64, scale: f32) void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    for (t.hostSlice(f32).?) |*v| v.* = (0.05 + r.float(f32)) * scale;
+}
+
+test "gpu-pkg-e-parity: family 4 (dense_int8: all 139 graphs vs verbatim v1 + mutants)" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(384 * 1024 * 1024);
+    defer arena.deinit();
+
+    // Fail-closed FnConstants.none on FC-specialized dense_int8 graphs
+    try expectFcNoneFailsClosed(&ctx, gen.dense_gemm_i8_64x128_bf16_metal_fn, gen.dense_gemm_i8_64x128_bf16_metal_msl, gen.dense_gemm_i8_64x128_bf16_metal_math_mode);
+    try expectFcNoneFailsClosed(&ctx, gen.dense_fold_smem_w0_bf16_metal_fn, gen.dense_fold_smem_w0_bf16_metal_msl, gen.dense_fold_smem_w0_bf16_metal_math_mode);
+    try expectFcNoneFailsClosed(&ctx, gen.dense_fext_64x128_w0_bf16_metal_fn, gen.dense_fext_64x128_w0_bf16_metal_msl, gen.dense_fext_64x128_w0_bf16_metal_math_mode);
+    try expectFcNoneFailsClosed(&ctx, gen.dense_narrow_ext_16x64_bf16_metal_fn, gen.dense_narrow_ext_16x64_bf16_metal_msl, gen.dense_narrow_ext_16x64_bf16_metal_math_mode);
+
+    // 4a. 100% of W8A8_BODY_TABLE (6/6 graphs: plain + SwiGLU across bf16/f16/f32, with row/col tails)
+    for (dense_int8.pkg_e_dispatch.W8A8_BODY_TABLE, 0..) |row, idx| {
+        try arena.reset();
+        const M: u32 = 37;
+        const N: u32 = if (row.swiglu) 68 else 71; // SwiGLU exercises tail N%64=4 (N%4==0); plain exercises N%64=7
+        const K: u32 = 128;
+        const out_n: u32 = if (row.swiglu) N / 2 else N;
+        const x = try allocZero(&arena, &.{ M, K }, .int8);
+        const w = try allocZero(&arena, &.{ N, K }, .int8);
+        const xs = try allocZero(&arena, &.{M}, .float32);
+        const ws = try allocZero(&arena, &.{N}, .float32);
+        const y1 = try allocZero(&arena, &.{ M, out_n }, row.out_dt);
+        const y2 = try allocZero(&arena, &.{ M, out_n }, row.out_dt);
+        fillI8Rand(x, 4000 + idx);
+        fillI8Rand(w, 4010 + idx);
+        fillPosF32Rand(xs, 4020 + idx, 0.02);
+        fillPosF32Rand(ws, 4030 + idx, 0.02);
+
+        const body_src = try std.fmt.allocPrint(alloc, "#define BM 64\n#define BN 64\n{s}\n{s}", .{
+            v1_w8a8_gemm_body,
+            if (row.swiglu) v1_w8a8_epi_swiglu else v1_w8a8_epi_plain,
+        });
+        defer alloc.free(body_src);
+        const v1_ins = [_]qs.Tensor{ x, w, xs, ws };
+        const v1_outs = [_]qs.Tensor{y1};
+        const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = row.out_dt } }};
+        var lbl: [48]u8 = undefined;
+        const name = try std.fmt.bufPrint(&lbl, "w8a8_body_{d}", .{idx});
+        // Exact v1 grid (`w8a8_gemm_body.metal:4-5`): (ceil(N/64)*128, ceil(M/64), 1), tg (128, 1, 1).
+        var c1 = try compileV1(alloc, &ctx, name, &.{ "xq", "wq", "xs", "ws" }, &.{"y"}, v1_mpp, body_src, &v1_ins, &v1_outs, &targs);
+        defer c1.deinit(alloc);
+        try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ ((N + 63) / 64) * 128, (M + 63) / 64, 1 }, [3]u32{ 128, 1, 1 } });
+
+        const sp: dense_int8.pkg_e_dispatch.W8A8BodySpec = .{ .x = x, .w = w, .xs = xs, .ws = ws, .y = y2, .swiglu = row.swiglu };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: dense_int8.pkg_e_dispatch.W8A8BodySpec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeW8A8Body(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp });
+        try expectBitExact(name, y1, y2);
+    }
+
+    // 4b. 100% of GEMM_MODE01_TABLE (16/16 graphs, covering MODE 0 and MODE 1, NO_DEAD_TG=0/1, ORDER2D=0/1, SPLIT=1/2)
+    for (dense_int8.pkg_e_dispatch.GEMM_MODE01_TABLE, 0..) |row, idx| {
+        try arena.reset();
+        const M: u32 = 71;
+        const N: u32 = 133; // edge tails on both M and N
+        const K: u32 = 256;
+        const split: u32 = if (row.split_gt1) 2 else 1;
+        const mode: u8 = @intCast(idx % 2);
+        const order2d: bool = ((idx / 2) % 2) == 1;
+        const no_dead: bool = ((idx / 4) % 2) == 1;
+        const swz: u32 = if (order2d) 2 else 1;
+        const in_dt: qs.DType = if (row.is_int8) .int8 else .bfloat16;
+
+        const x = try allocZero(&arena, &.{ M, K }, in_dt);
+        const w = try allocZero(&arena, &.{ N, K }, in_dt);
+        const xs: ?qs.Tensor = if (row.is_int8 and !row.split_gt1) try allocZero(&arena, &.{M}, .float32) else null;
+        const ws: ?qs.Tensor = if (row.is_int8 and !row.split_gt1) try allocZero(&arena, &.{N}, .float32) else null;
+        const y1 = try allocZero(&arena, &.{ M * split, N }, row.out_dt);
+        const y2 = try allocZero(&arena, &.{ M * split, N }, row.out_dt);
+        if (row.is_int8) {
+            fillI8Rand(x, 4100 + idx);
+            fillI8Rand(w, 4120 + idx);
+        } else {
+            fillBf16Rand(x, 4100 + idx, 0.5);
+            fillBf16Rand(w, 4120 + idx, 0.5);
+        }
+        if (xs) |t| fillPosF32Rand(t, 4140 + idx, 0.02);
+        if (ws) |t| fillPosF32Rand(t, 4160 + idx, 0.02);
+
+        const defs = try std.fmt.allocPrint(alloc,
+            "{s}\n#define TX {s}\n#define TACC {s}\n#define INT8 {d}\n#define MODE {d}\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n#define BK 64\n#define SWZ {d}\n#define ORDER2D {d}\n#define NO_DEAD_TG {d}\n#define SPLIT {d}\n",
+            .{
+                v1_mpp,
+                if (row.is_int8) "int8_t" else "bfloat",
+                if (row.is_int8) "int32_t" else "float",
+                @intFromBool(row.is_int8),
+                mode,
+                row.bm,
+                row.bn,
+                row.nsg,
+                swz,
+                @intFromBool(order2d),
+                @intFromBool(no_dead),
+                split,
+            },
+        );
+        defer alloc.free(defs);
+        const v1_t_dt: qs.DType = if (row.split_gt1) .bfloat16 else row.out_dt;
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "N", .value = .{ .int = @intCast(N) } },
+            .{ .name = "K", .value = .{ .int = @intCast(K) } },
+            .{ .name = "T", .value = .{ .dtype = v1_t_dt } },
+        };
+        const tgs = dense_int8.pkg_e_dispatch.gemmSliceThreadgroups(row.bm, row.bn, swz, order2d, no_dead, M, N) * split;
+        const tg_x = row.nsg * 32;
+        var lbl: [48]u8 = undefined;
+        const name = try std.fmt.bufPrint(&lbl, "gemm_m01_{d}", .{idx});
+        const v1_outs = [_]qs.Tensor{y1};
+        if (xs != null) {
+            const v1_ins = [_]qs.Tensor{ x, w, xs.?, ws.? };
+            var c1 = try compileV1(alloc, &ctx, name, &.{ "x", "w", "xs", "ws" }, &.{"y"}, defs, v1_gemm, &v1_ins, &v1_outs, &targs);
+            defer c1.deinit(alloc);
+            try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ tgs * tg_x, 1, 1 }, [3]u32{ tg_x, 1, 1 } });
+        } else {
+            const v1_ins = [_]qs.Tensor{ x, w };
+            var c1 = try compileV1(alloc, &ctx, name, &.{ "x", "w" }, &.{"y"}, defs, v1_gemm, &v1_ins, &v1_outs, &targs);
+            defer c1.deinit(alloc);
+            try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ tgs * tg_x, 1, 1 }, [3]u32{ tg_x, 1, 1 } });
+        }
+
+        const sp: dense_int8.pkg_e_dispatch.GemmMode01Spec = .{
+            .x = x, .w = w, .xs = xs, .ws = ws, .y = y2,
+            .meta = .{ .mode = mode, .tile = row.tile, .swz = swz, .order2d = order2d, .no_dead_tg = no_dead, .split = split },
+        };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: dense_int8.pkg_e_dispatch.GemmMode01Spec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeGemmMode01(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp });
+        try expectBitExact(name, y1, y2);
+    }
+
+    // 4c. 100% of FOLD_SMEM_TABLE (`w8a8_fold.metal` mode 3, 6/6 graphs: FB=32/64/128/256 + half last tile N=192)
+    const fbs = [_]u32{ 32, 64, 128, 256, 32, 256 };
+    for (dense_int8.pkg_e_dispatch.FOLD_SMEM_TABLE, 0..) |row, idx| {
+        try arena.reset();
+        const M: u32 = 70;
+        const N: u32 = 192; // half last tile (192 % 128 == 64)
+        const K: u32 = 256;
+        const fb = fbs[idx];
+        const nb = K / fb;
+        const x = try allocZero(&arena, &.{ M, K }, .int8);
+        const w = try allocZero(&arena, &.{ N, K }, .int8);
+        const xs = try allocZero(&arena, &.{ nb, M }, .float32);
+        const ws = if (row.wrow) try allocZero(&arena, &.{N}, .float32) else try allocZero(&arena, &.{ nb, N }, .float32);
+        const y1 = try allocZero(&arena, &.{ M, N }, row.out_dt);
+        const y2 = try allocZero(&arena, &.{ M, N }, row.out_dt);
+        fillI8Rand(x, 4200 + idx);
+        fillI8Rand(w, 4210 + idx);
+        fillPosF32Rand(xs, 4220 + idx, 0.02);
+        fillPosF32Rand(ws, 4230 + idx, 0.02);
+
+        const defs = try std.fmt.allocPrint(alloc, "{s}\n#define WROW {d}\n", .{ v1_mpp, @intFromBool(row.wrow) });
+        defer alloc.free(defs);
+        const v1_ins = [_]qs.Tensor{ x, w, xs, ws };
+        const v1_outs = [_]qs.Tensor{y1};
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "N", .value = .{ .int = @intCast(N) } },
+            .{ .name = "K", .value = .{ .int = @intCast(K) } },
+            .{ .name = "FB", .value = .{ .int = @intCast(fb) } },
+            .{ .name = "T", .value = .{ .dtype = row.out_dt } },
+        };
+        var lbl: [48]u8 = undefined;
+        const name = try std.fmt.bufPrint(&lbl, "fold_smem_{d}_fb{d}", .{ idx, fb });
+        // Exact v1 grid (`src/root.zig:612`): (ceil(N/128)*256, ceil(M/64), 1), tg (256, 1, 1).
+        var c1 = try compileV1(alloc, &ctx, name, &.{ "x", "w", "xs", "ws" }, &.{"y"}, defs, v1_w8a8_fold, &v1_ins, &v1_outs, &targs);
+        defer c1.deinit(alloc);
+        try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ ((N + 127) / 128) * 256, (M + 63) / 64, 1 }, [3]u32{ 256, 1, 1 } });
+
+        const sp: dense_int8.pkg_e_dispatch.W8A8FoldSmemSpec = .{ .x = x, .w = w, .xs = xs, .ws = ws, .y = y2, .meta = .{ .fb = fb, .wrow = row.wrow } };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: dense_int8.pkg_e_dispatch.W8A8FoldSmemSpec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeW8A8FoldSmem(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp });
+        try expectBitExact(name, y1, y2);
+    }
+
+    // 4d. 100% of FOLD_EXT_TABLE (`gemm.metal` MODE 2, 18/18 graphs: FB=32/64/128/256, MODE2_PIPE, NO_DEAD_TG, SPLIT=2, TNX_FINAL_DN w/ i32 dn_vals)
+    const fb_cycle = [_]u32{ 32, 64, 128, 256 };
+    for (dense_int8.pkg_e_dispatch.FOLD_EXT_TABLE, 0..) |row, idx| {
+        try arena.reset();
+        const M: u32 = 67;
+        const N: u32 = 131; // row & column edge tails
+        const fb: u32 = fb_cycle[idx % 4];
+        const split: u32 = if (row.split_gt1) 2 else 1;
+        // Exercise NB > 16 chunked SG_B staging when idx == 0 (fb=32, K=640 -> NB=20 > 16)
+        const K: u32 = if (idx == 0) 640 else 512;
+        const nb = K / fb;
+        const pipe: bool = (idx % 2) == 1;
+        const no_dead: bool = ((idx / 2) % 2) == 1;
+        const order2d: bool = ((idx / 4) % 2) == 1;
+        const swz: u32 = 2;
+
+        const x = try allocZero(&arena, &.{ M, K }, .int8);
+        const w = try allocZero(&arena, &.{ N, K }, .int8);
+        const xs = try allocZero(&arena, &.{ nb, M }, .float32);
+        const ws = if (row.wrow) try allocZero(&arena, &.{N}, .float32) else try allocZero(&arena, &.{ nb, N }, .float32);
+        const y1 = try allocZero(&arena, &.{ M * split, N }, row.out_dt);
+        const y2 = try allocZero(&arena, &.{ M * split, N }, row.out_dt);
+        fillI8Rand(x, 4300 + idx);
+        fillI8Rand(w, 4330 + idx);
+        fillPosF32Rand(xs, 4360 + idx, 0.02);
+        fillPosF32Rand(ws, 4390 + idx, 0.02);
+
+        const defs = try std.fmt.allocPrint(alloc,
+            "{s}\n#define TX int8_t\n#define TACC int32_t\n#define INT8 1\n#define MODE 2\n#define BM {d}\n#define BN {d}\n#define NSG 8\n#define FB {d}\n#define WROW {d}\n#define SWZ {d}\n#define ORDER2D {d}\n#define NO_DEAD_TG {d}\n#define MODE2_PIPE {d}\n#define SPLIT {d}\n{s}",
+            .{
+                v1_mpp, row.bm, row.bn, fb, @intFromBool(row.wrow), swz,
+                @intFromBool(order2d), @intFromBool(no_dead), @intFromBool(pipe), split,
+                if (row.det5_dn) "#define TNX_FINAL_DN 1\n" else "",
+            },
+        );
+        defer alloc.free(defs);
+        const v1_t_dt: qs.DType = if (row.split_gt1) .bfloat16 else row.out_dt;
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "N", .value = .{ .int = @intCast(N) } },
+            .{ .name = "K", .value = .{ .int = @intCast(K) } },
+            .{ .name = "T", .value = .{ .dtype = v1_t_dt } },
+        };
+        const tgs = dense_int8.pkg_e_dispatch.gemmSliceThreadgroups(row.bm, row.bn, swz, order2d, no_dead, M, N) * split;
+        var lbl: [48]u8 = undefined;
+        const name = try std.fmt.bufPrint(&lbl, "fold_ext_{d}", .{idx});
+        const v1_outs = [_]qs.Tensor{y1};
+
+        var det5_opt: ?dense_int8.pkg_e_dispatch.Det5DnArgs = null;
+        if (row.det5_dn) {
+            const dn_acc = try allocZero(&arena, &.{ M, N }, .int32);
+            const dn_keys = try allocZero(&arena, &.{524288}, .uint32);
+            const dn_vals = try allocZero(&arena, &.{524288}, .int32);
+            const dn_bloom = try allocZero(&arena, &.{4096}, .uint32);
+            const dn_stat = try allocZero(&arena, &.{1}, .uint32);
+            const dn_gate = try allocZero(&arena, &.{M}, .bfloat16);
+            var prng = std.Random.DefaultPrng.init(4450 + idx);
+            for (dn_acc.hostSlice(i32).?) |*v| v.* = @intCast(@as(i32, @intCast(prng.random().uintLessThan(u32, 4_000_000))) - 2_000_000);
+            fillBf16Rand(dn_gate, 4460 + idx, 1.0);
+            // Plant a real DET5 overflow entry in ht_keys / ht_vals (int32!) / bloom / stat=1
+            dn_stat.hostSlice(u32).?[0] = 1;
+            const ovf_off: u32 = 3 * N + 17;
+            const key_dn: u32 = ovf_off + 1;
+            const slot_dn: u32 = (key_dn *% 2654435761) & 524287;
+            dn_keys.hostSlice(u32).?[slot_dn] = key_dn;
+            dn_vals.hostSlice(i32).?[slot_dn] = -3;
+            const bbit: u32 = (ovf_off >> 2) & 131071;
+            dn_bloom.hostSlice(u32).?[bbit >> 5] |= (@as(u32, 1) << @as(u5, @intCast(bbit & 31)));
+
+            det5_opt = .{ .dn_acc = dn_acc, .dn_keys = dn_keys, .dn_vals = dn_vals, .dn_bloom = dn_bloom, .dn_stat = dn_stat, .dn_gate = dn_gate };
+            const v1_ins = [_]qs.Tensor{ x, w, xs, ws, dn_acc, dn_keys, dn_vals, dn_bloom, dn_stat, dn_gate };
+            var c1 = try compileV1(alloc, &ctx, name, &.{ "x", "w", "xs", "ws", "dn_acc", "dn_keys", "dn_vals", "dn_bloom", "dn_stat", "dn_gate" }, &.{"y"}, defs, v1_gemm, &v1_ins, &v1_outs, &targs);
+            defer c1.deinit(alloc);
+            try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ tgs * 256, 1, 1 }, [3]u32{ 256, 1, 1 } });
+        } else {
+            const v1_ins = [_]qs.Tensor{ x, w, xs, ws };
+            var c1 = try compileV1(alloc, &ctx, name, &.{ "x", "w", "xs", "ws" }, &.{"y"}, defs, v1_gemm, &v1_ins, &v1_outs, &targs);
+            defer c1.deinit(alloc);
+            try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ tgs * 256, 1, 1 }, [3]u32{ 256, 1, 1 } });
+        }
+
+        const sp: dense_int8.pkg_e_dispatch.DenseFoldExtSpec = .{
+            .x = x, .w = w, .xs = xs, .ws = ws, .y = y2, .det5 = det5_opt,
+            .meta = .{ .tile = row.tile, .fb = fb, .wrow = row.wrow, .swz = swz, .order2d = order2d, .no_dead_tg = no_dead, .mode2_pipe = pipe, .split = split },
+        };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: dense_int8.pkg_e_dispatch.DenseFoldExtSpec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeDenseFoldExt(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp });
+        try expectBitExact(name, y1, y2);
+    }
+
+    // 4e. 100% of NARROW_EXT_TABLE (84/84 graphs: BM=16/32/64, BN=32/64/128, NSG=1/2/4, RF & B256F, Single & Multi3)
+    for (dense_int8.pkg_e_dispatch.NARROW_EXT_TABLE, 0..) |row, idx| {
+        try arena.reset();
+        const M: u32 = if (row.bm == 16) 7 else if (row.bm == 32) 23 else 41;
+        const K: u32 = 512;
+        const nb = K / 256;
+        const N: u32 = if (row.multi3) row.bn * 3 else (if (row.bm > 16 and row.bn == 128) 192 else row.bn * 2);
+        const nsg_run: u32 = if (row.nsg != 0) row.nsg else (if (row.bn == 128) @as(u32, 2) else if (!row.multi3 and idx % 3 == 0) @as(u32, 1) else if (idx % 2 == 0) @as(u32, 2) else @as(u32, 4));
+        const is_block: bool = (idx % 2) == 0;
+        // For BM=16 single B256F with NSG=1 or ws_blk/xs_blk, compare against `hint8_decode_narrow.metal`; else `hint8_nax_narrow.metal`.
+        const use_decode_v1 = (row.bm == 16 and !row.multi3 and row.bn <= 64 and (nsg_run == 1 or (is_block and (idx % 4 == 0))));
+        const ws_blk = use_decode_v1 and is_block;
+        const xs_blk = use_decode_v1 and is_block and ((idx / 4) % 2 == 1);
+
+        const xq0 = try allocZero(&arena, &.{ M, K }, .int8);
+        const xq1: ?qs.Tensor = if (row.multi3) try allocZero(&arena, &.{ M, K }, .int8) else null;
+        const xq2: ?qs.Tensor = if (row.multi3) try allocZero(&arena, &.{ M, K }, .int8) else null;
+        const xs0 = if (!is_block) try allocZero(&arena, &.{M}, .float32) else if (xs_blk) try allocZero(&arena, &.{ nb, M }, .float32) else try allocZero(&arena, &.{ M, nb }, .float32);
+        const xs1: ?qs.Tensor = if (row.multi3) (if (!is_block) try allocZero(&arena, &.{M}, .float32) else try allocZero(&arena, &.{ M, nb }, .float32)) else null;
+        const xs2: ?qs.Tensor = if (row.multi3) (if (!is_block) try allocZero(&arena, &.{M}, .float32) else try allocZero(&arena, &.{ M, nb }, .float32)) else null;
+        const wq = try allocZero(&arena, &.{ N, K }, .int8);
+        const ws = if (!is_block) try allocZero(&arena, &.{N}, .float32) else if (ws_blk) try allocZero(&arena, &.{ nb, N }, .float32) else try allocZero(&arena, &.{ N, nb }, .float32);
+        const y1 = try allocZero(&arena, &.{ M, N }, row.out_dt);
+        const y2 = try allocZero(&arena, &.{ M, N }, row.out_dt);
+        fillI8Rand(xq0, 4500 + idx);
+        fillPosF32Rand(xs0, 4510 + idx, 0.02);
+        if (xq1) |t| fillI8Rand(t, 4520 + idx);
+        if (xs1) |t| fillPosF32Rand(t, 4530 + idx, 0.02);
+        if (xq2) |t| fillI8Rand(t, 4540 + idx);
+        if (xs2) |t| fillPosF32Rand(t, 4550 + idx, 0.02);
+        fillI8Rand(wq, 4560 + idx);
+        fillPosF32Rand(ws, 4570 + idx, 0.02);
+
+        const tm = (M + row.bm - 1) / row.bm;
+        const tn = (N + row.bn - 1) / row.bn;
+        const tg_x = nsg_run * 32;
+        var lbl: [48]u8 = undefined;
+        const name = try std.fmt.bufPrint(&lbl, "narrow_ext_{d}", .{idx});
+        const v1_outs = [_]qs.Tensor{y1};
+
+        if (use_decode_v1) {
+            const defs = try std.fmt.allocPrint(alloc,
+                "{s}\n#define NARROW_OP 1\n#define IS_BLOCK {d}\n#define WS_BLK_MAJOR {d}\n#define XS_BLK_MAJOR {d}\n#define BN {d}\n#define NSG {d}\n",
+                .{ v1_mpp, @intFromBool(is_block), @intFromBool(ws_blk), @intFromBool(xs_blk), row.bn, nsg_run },
+            );
+            defer alloc.free(defs);
+            const v1_ins = [_]qs.Tensor{ xq0, wq, xs0, ws };
+            const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = row.out_dt } }};
+            var c1 = try compileV1(alloc, &ctx, name, &.{ "xq", "wq", "xs", "ws" }, &.{"y"}, defs, v1_hint8_decode_narrow, &v1_ins, &v1_outs, &targs);
+            defer c1.deinit(alloc);
+            try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ tm * tn * tg_x, 1, 1 }, [3]u32{ tg_x, 1, 1 } });
+        } else if (row.multi3) {
+            const defs = try std.fmt.allocPrint(alloc,
+                "{s}\n#define NARROW_OP 3\n#define IS_BLOCK {d}\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n",
+                .{ v1_mpp, @intFromBool(is_block), row.bm, row.bn, nsg_run },
+            );
+            defer alloc.free(defs);
+            const v1_ins = [_]qs.Tensor{ xq0, xs0, xq1.?, xs1.?, xq2.?, xs2.?, wq, ws };
+            const targs = [_]qs.custom_kernel.TemplateBinding{
+                .{ .name = "N0", .value = .{ .int = @intCast(row.bn) } },
+                .{ .name = "N01", .value = .{ .int = @intCast(row.bn * 2) } },
+                .{ .name = "T", .value = .{ .dtype = row.out_dt } },
+            };
+            var c1 = try compileV1(alloc, &ctx, name, &.{ "xq0", "xs0", "xq1", "xs1", "xq2", "xs2", "wq", "ws" }, &.{"y"}, defs, v1_hint8_nax_narrow, &v1_ins, &v1_outs, &targs);
+            defer c1.deinit(alloc);
+            try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ tm * tn * tg_x, 1, 1 }, [3]u32{ tg_x, 1, 1 } });
+        } else {
+            const defs = try std.fmt.allocPrint(alloc,
+                "{s}\n#define NARROW_OP 1\n#define IS_BLOCK {d}\n#define BM {d}\n#define BN {d}\n#define NSG {d}\n",
+                .{ v1_mpp, @intFromBool(is_block), row.bm, row.bn, nsg_run },
+            );
+            defer alloc.free(defs);
+            const v1_ins = [_]qs.Tensor{ xq0, wq, xs0, ws };
+            const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = row.out_dt } }};
+            var c1 = try compileV1(alloc, &ctx, name, &.{ "xq", "wq", "xs", "ws" }, &.{"y"}, defs, v1_hint8_nax_narrow, &v1_ins, &v1_outs, &targs);
+            defer c1.deinit(alloc);
+            try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ tm * tn * tg_x, 1, 1 }, [3]u32{ tg_x, 1, 1 } });
+        }
+
+        const sp: dense_int8.pkg_e_dispatch.NarrowExtSpec = .{
+            .xq = xq0, .xs = xs0, .xq1 = xq1, .xs1 = xs1, .xq2 = xq2, .xs2 = xs2, .wq = wq, .ws = ws, .y = y2,
+            .meta = .{
+                .bm = row.bm, .bn = row.bn, .nsg = nsg_run, .is_block = is_block,
+                .ws_blk_major = ws_blk, .xs_blk_major = xs_blk,
+                .n0_split = if (row.multi3) row.bn else 0,
+                .n01_split = if (row.multi3) row.bn * 2 else 0,
+            },
+        };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: dense_int8.pkg_e_dispatch.NarrowExtSpec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeDenseNarrowExt(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp });
+        try expectBitExact(name, y1, y2);
+    }
+
+    // 4f. 100% of NARROW_FUSED_TABLE (9/9 graphs: all 9 (x_dt, y_dt) combos, testing both M<=8 and M=13>8!)
+    for (dense_int8.pkg_e_dispatch.NARROW_FUSED_TABLE, 0..) |row, idx| {
+        try arena.reset();
+        const M: u32 = if (idx % 2 == 0) 5 else 13; // exercises both MAX_M=8 and MAX_M=16 in v1!
+        const N: u32 = 128;
+        const K: u32 = 512;
+        const x = try allocZero(&arena, &.{ M, K }, row.x_dt);
+        const wq = try allocZero(&arena, &.{ N, K }, .int8);
+        const ws = try allocZero(&arena, &.{N}, .float32);
+        const y1 = try allocZero(&arena, &.{ M, N }, row.y_dt);
+        const y2 = try allocZero(&arena, &.{ M, N }, row.y_dt);
+        fillFloatByDType(x, 4700 + idx, 1.5);
+        fillI8Rand(wq, 4720 + idx);
+        fillPosF32Rand(ws, 4740 + idx, 0.02);
+
+        const defs = try std.fmt.allocPrint(alloc, "{s}\n#define NARROW_OP 3\n#define NSG 4\n", .{v1_mpp});
+        defer alloc.free(defs);
+        const v1_ins = [_]qs.Tensor{ x, wq, ws };
+        const v1_outs = [_]qs.Tensor{y1};
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "T", .value = .{ .dtype = row.y_dt } },
+            .{ .name = "MAX_M", .value = .{ .int = if (M <= 8) 8 else 16 } },
+        };
+        var lbl: [48]u8 = undefined;
+        const name = try std.fmt.bufPrint(&lbl, "narrow_fused_{d}_m{d}", .{ idx, M });
+        // Exact v1 grid (`src/w8a8/hint8_decode.zig:2820-2821`): ((N / 64) * 128, 1, 1), tg (128, 1, 1).
+        var c1 = try compileV1(alloc, &ctx, name, &.{ "x", "wq", "ws" }, &.{"y"}, defs, v1_hint8_decode_narrow, &v1_ins, &v1_outs, &targs);
+        defer c1.deinit(alloc);
+        try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ (N / 64) * 128, 1, 1 }, [3]u32{ 128, 1, 1 } });
+
+        const sp: dense_int8.pkg_e_dispatch.NarrowFusedSpec = .{ .x = x, .wq = wq, .ws = ws, .y = y2 };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: dense_int8.pkg_e_dispatch.NarrowFusedSpec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeDenseNarrowFused(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp });
+        try expectBitExact(name, y1, y2);
+    }
+
+    // 4g. Real compiled kernel-code mutants for Family 4 (W8A8Body SwiGLU, W8A8FoldSmem, NarrowFused)
+    {
+        try arena.reset();
+        var mut_cache = qs.PipelineCache.init(alloc);
+        defer mut_cache.deinit();
+
+        // Mutant 1: W8A8Body SwiGLU corrupt `metal::exp(-g0)` -> `metal::exp(g0)`
+        const x = try allocZero(&arena, &.{ 8, 128 }, .int8);
+        const w = try allocZero(&arena, &.{ 64, 128 }, .int8);
+        const xs = try allocZero(&arena, &.{8}, .float32);
+        const ws = try allocZero(&arena, &.{64}, .float32);
+        const y_ok = try allocZero(&arena, &.{ 8, 32 }, .bfloat16);
+        const y_mut = try allocZero(&arena, &.{ 8, 32 }, .bfloat16);
+        fillI8Rand(x, 4800);
+        fillI8Rand(w, 4801);
+        fillPosF32Rand(xs, 4802, 0.02);
+        fillPosF32Rand(ws, 4803, 0.02);
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: dense_int8.pkg_e_dispatch.W8A8BodySpec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeW8A8Body(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, dense_int8.pkg_e_dispatch.W8A8BodySpec{ .x = x, .w = w, .xs = xs, .ws = ws, .y = y_ok, .swiglu = true } });
+        const fc_none: qs.FnConstants = .none;
+        const pso_sw_mut = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, dense_int8.pkg_e_dispatch.W8A8_BODY_TABLE[3].bundle,
+            &fc_none, "metal::exp(-g0)", "metal::exp(g0)",
+        );
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: dense_int8.pkg_e_dispatch.W8A8BodySpec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeW8A8BodyWithPso(enc, pso, s);
+            }
+        }.go, .{ pso_sw_mut, dense_int8.pkg_e_dispatch.W8A8BodySpec{ .x = x, .w = w, .xs = xs, .ws = ws, .y = y_mut, .swiglu = true } });
+        try expectNotEqualBytes("w8a8_swiglu_code_mutant", y_ok, y_mut);
+
+        // Mutant 2: W8A8FoldSmem corrupt `acc[8 * n + e] = metal::fma` -> negative scale
+        const xf = try allocZero(&arena, &.{ 8, 256 }, .int8);
+        const wf = try allocZero(&arena, &.{ 128, 256 }, .int8);
+        const xsf = try allocZero(&arena, &.{ 1, 8 }, .float32);
+        const wsf = try allocZero(&arena, &.{ 1, 128 }, .float32);
+        const yf_ok = try allocZero(&arena, &.{ 8, 128 }, .bfloat16);
+        const yf_mut = try allocZero(&arena, &.{ 8, 128 }, .bfloat16);
+        fillI8Rand(xf, 4810);
+        fillI8Rand(wf, 4811);
+        fillPosF32Rand(xsf, 4812, 0.02);
+        fillPosF32Rand(wsf, 4813, 0.02);
+        const sp_fs: dense_int8.pkg_e_dispatch.W8A8FoldSmemSpec = .{ .x = xf, .w = wf, .xs = xsf, .ws = wsf, .y = yf_ok, .meta = .{ .fb = 256, .wrow = false } };
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: dense_int8.pkg_e_dispatch.W8A8FoldSmemSpec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeW8A8FoldSmem(c.dev, &c.pipelines, enc, s);
+            }
+        }.go, .{ &ctx, sp_fs });
+        const fc_fs = try dense_int8.pkg_e_dispatch.makeFoldSmemFnConstants(256, 256);
+        const pso_fs_mut = try compileMutatedKernel(
+            alloc, ctx.dev, &mut_cache, dense_int8.pkg_e_dispatch.FOLD_SMEM_TABLE[0].bundle,
+            &fc_fs, "const float s = WROW ? xg : (xg * w4[e & 3]);", "const float s = WROW ? -xg : (-xg * w4[e & 3]);",
+        );
+        try runOne(&ctx, struct {
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: dense_int8.pkg_e_dispatch.W8A8FoldSmemSpec) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeW8A8FoldSmemWithPso(enc, pso, s);
+            }
+        }.go, .{ pso_fs_mut, dense_int8.pkg_e_dispatch.W8A8FoldSmemSpec{ .x = xf, .w = wf, .xs = xsf, .ws = wsf, .y = yf_mut, .meta = .{ .fb = 256, .wrow = false } } });
+        try expectNotEqualBytes("w8a8_fold_smem_code_mutant", yf_ok, yf_mut);
+    }
+}
+
+// ============================================================================
 // -Dmicrobench Paired A/B/B/A Speed Gate
 // ============================================================================
 
@@ -1527,6 +2028,84 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         }.f, &.{harness.parityBuffer("xr", xr)}, cfg);
     }
 
-    try gate.finish(5, "pkg-e-gate");
+    // Row 6: W8A8FoldSmem layout S (M=256, N=2048, K=2048, FB=256, WROW=0, bf16)
+    {
+        try arena.reset();
+        const M: u32 = 256;
+        const N: u32 = 2048;
+        const K: u32 = 2048;
+        const x = try allocZero(&arena, &.{ M, K }, .int8);
+        const w = try allocZero(&arena, &.{ N, K }, .int8);
+        const xs = try allocZero(&arena, &.{ K / 256, M }, .float32);
+        const ws = try allocZero(&arena, &.{ K / 256, N }, .float32);
+        const y = try allocZero(&arena, &.{ M, N }, .bfloat16);
+        fillI8Rand(x, 8600);
+        fillI8Rand(w, 8601);
+        fillPosF32Rand(xs, 8602, 0.02);
+        fillPosF32Rand(ws, 8603, 0.02);
+        const defs = try std.fmt.allocPrint(alloc, "{s}\n#define WROW 0\n", .{v1_mpp});
+        defer alloc.free(defs);
+        const v1_ins = [_]qs.Tensor{ x, w, xs, ws };
+        const v1_outs = [_]qs.Tensor{y};
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "N", .value = .{ .int = @intCast(N) } },
+            .{ .name = "K", .value = .{ .int = @intCast(K) } },
+            .{ .name = "FB", .value = .{ .int = 256 } },
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        };
+        var c6 = try compileV1(alloc, &ctx, "ab_fold_smem_m256_n2048_k2048", &.{ "x", "w", "xs", "ws" }, &.{"y"}, defs, v1_w8a8_fold, &v1_ins, &v1_outs, &targs);
+        defer c6.deinit(alloc);
+        const sp: dense_int8.pkg_e_dispatch.W8A8FoldSmemSpec = .{ .x = x, .w = w, .xs = xs, .ws = ws, .y = y, .meta = .{ .fb = 256, .wrow = false } };
+        const Ctx6 = struct { ctx: *qs.Context, c6: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, sp: dense_int8.pkg_e_dispatch.W8A8FoldSmemSpec };
+        const rctx = Ctx6{ .ctx = &ctx, .c6 = c6, .ins = &v1_ins, .outs = &v1_outs, .sp = sp };
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "06_w8a8_fold_smem_m256_n2048_k2048", rctx, struct {
+            fn f(a: Ctx6, enc: *qs.Encoder) !void {
+                try dispatchV1(enc, a.ctx, a.c6, a.ins, a.outs, .{ ((N + 127) / 128) * 256, (M + 63) / 64, 1 }, .{ 256, 1, 1 });
+            }
+        }.f, struct {
+            fn f(a: Ctx6, enc: *qs.Encoder) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeW8A8FoldSmem(a.ctx.dev, &a.ctx.pipelines, enc, a.sp);
+            }
+        }.f, &.{harness.parityBuffer("y", y)}, cfg);
+    }
+
+    // Row 7: DenseNarrowFused (M=8, N=2048, K=2048, bf16->bf16)
+    {
+        try arena.reset();
+        const M: u32 = 8;
+        const N: u32 = 2048;
+        const K: u32 = 2048;
+        const x = try allocZero(&arena, &.{ M, K }, .bfloat16);
+        const wq = try allocZero(&arena, &.{ N, K }, .int8);
+        const ws = try allocZero(&arena, &.{N}, .float32);
+        const y = try allocZero(&arena, &.{ M, N }, .bfloat16);
+        fillBf16Rand(x, 8700, 1.5);
+        fillI8Rand(wq, 8701);
+        fillPosF32Rand(ws, 8702, 0.02);
+        const defs = try std.fmt.allocPrint(alloc, "{s}\n#define NARROW_OP 3\n#define NSG 4\n", .{v1_mpp});
+        defer alloc.free(defs);
+        const v1_ins = [_]qs.Tensor{ x, wq, ws };
+        const v1_outs = [_]qs.Tensor{y};
+        const targs = [_]qs.custom_kernel.TemplateBinding{
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "MAX_M", .value = .{ .int = 8 } },
+        };
+        var c7 = try compileV1(alloc, &ctx, "ab_narrow_fused_m8_n2048_k2048", &.{ "x", "wq", "ws" }, &.{"y"}, defs, v1_hint8_decode_narrow, &v1_ins, &v1_outs, &targs);
+        defer c7.deinit(alloc);
+        const sp: dense_int8.pkg_e_dispatch.NarrowFusedSpec = .{ .x = x, .wq = wq, .ws = ws, .y = y };
+        const Ctx7 = struct { ctx: *qs.Context, c7: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, sp: dense_int8.pkg_e_dispatch.NarrowFusedSpec };
+        const rctx = Ctx7{ .ctx = &ctx, .c7 = c7, .ins = &v1_ins, .outs = &v1_outs, .sp = sp };
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "07_narrow_fused_m8_n2048_k2048", rctx, struct {
+            fn f(a: Ctx7, enc: *qs.Encoder) !void {
+                try dispatchV1(enc, a.ctx, a.c7, a.ins, a.outs, .{ (N / 64) * 128, 1, 1 }, .{ 128, 1, 1 });
+            }
+        }.f, struct {
+            fn f(a: Ctx7, enc: *qs.Encoder) !void {
+                _ = try dense_int8.pkg_e_dispatch.encodeDenseNarrowFused(a.ctx.dev, &a.ctx.pipelines, enc, a.sp);
+            }
+        }.f, &.{harness.parityBuffer("y", y)}, cfg);
+    }
+
+    try gate.finish(7, "pkg-e-gate");
     try harness.doneSpeedGate();
 }

@@ -26,7 +26,11 @@ struct DenseInt8FoldCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
         typedef typename Binding::in_t::Impl Loader;
-        return qs_u32(Loader::kSgB) * qs_u32(Loader::kBm + Loader::kBn) * 4u;
+        if constexpr (Loader::kWrow) {
+            return qs_u32(Loader::kSgB) * qs_u32(Loader::kBm) * 4u;
+        } else {
+            return qs_u32(Loader::kSgB) * qs_u32(Loader::kBm + Loader::kBn) * 4u;
+        }
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -141,6 +145,147 @@ struct DenseInt8FoldCore {
 
         Store::template store_tile_split<BM, BN, CAP>(b, op, a0, b0, hm, all_held, over, acc, ks, m0, n0, rows, cols, m_rows, n_cols);
     }
+
+    template <int BM, int BN, int NSG, int FB, bool WROW, bool SPLIT_GT1, typename Store, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void run_ext_fb(
+        QS_CONST_REF(Bindings) b,
+        threadgroup float* sx,
+        threadgroup float* sw,
+        thread ::qs_hooks::qs_dense_i8_acc<(BM * BN) / (NSG * 32)>& acc,
+        int ks, int m0, int n0, int rows, int cols,
+        int m_rows, int n_cols, int k_dim, int kl, int tid
+    ) {
+        using namespace mpp::tensor_ops;
+        constexpr int NT = NSG * 32;
+        constexpr int CAP = (BM * BN) / NT;
+        const int nb = kl / FB;
+        const int sg_b = (nb <= 16) ? nb : 8;
+        const size_t kb0 = size_t(ks) * size_t(nb);
+
+        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+            const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_x)) + size_t(m0) * size_t(k_dim) + size_t(ks) * size_t(kl),
+            dextents<int32_t, 2>(kl, rows),
+            array<int32_t, 2>({1, k_dim})
+        );
+        tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
+            const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_w)) + size_t(n0) * size_t(k_dim) + size_t(ks) * size_t(kl),
+            dextents<int32_t, 2>(kl, cols),
+            array<int32_t, 2>({1, k_dim})
+        );
+        constexpr auto desc = matmul2d_descriptor(BM, BN, FB, false, true, false, matmul2d_descriptor::mode::multiply);
+        matmul2d<desc, execution_simdgroups<NSG>> op;
+        auto a0 = tA.template slice<FB, BM>(0, 0);
+        auto b0 = tB.template slice<FB, BN>(0, 0);
+        auto c0 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
+
+        bool over = false;
+        const ulong hm = ::qs_hooks::qs_dense_i8_held_mask<CAP>(c0, over);
+        const bool all_held = (hm == TNX_FULL_MASK(CAP));
+
+        ::qs_hooks::qs_dense_i8_acc_zero<CAP>(acc);
+
+        if (tnx_fc_di8_mode2_pipe && CAP <= 32) {
+            auto c1 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
+            auto fold_ct = [&](thread decltype(c0)& ct, int bi) __attribute__((always_inline)) {
+                const threadgroup float* sxb = sx + bi * BM;
+                const threadgroup float* swb = WROW ? sxb : (sw + bi * BN);
+                if (all_held) {
+#pragma clang loop unroll(full)
+                    TNX_FOR_ALL_IN(CAP, ct, i_, r_, n_) {
+                        const float s = WROW ? sxb[r_] : (sxb[r_] * swb[n_]);
+                        acc[i_] = metal::fma(float(ct[i_]), s, acc[i_]);
+                    }
+                } else {
+#pragma clang loop unroll(full)
+                    TNX_FOR_HELD_IN(hm, CAP, ct, i_, r_, n_) {
+                        const float s = WROW ? sxb[r_] : (sxb[r_] * swb[n_]);
+                        acc[i_] = metal::fma(float(ct[i_]), s, acc[i_]);
+                    }
+                }
+            };
+            for (int g0 = 0; g0 < nb; g0 += sg_b) {
+                if (g0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+                const int cnt = metal::min(sg_b, nb - g0);
+                for (int idx = tid; idx < cnt * BM; idx += NT) {
+                    const int bi = idx / BM;
+                    const int r = idx % BM;
+                    sx[bi * BM + r] = float(b.qs__op_xs[(kb0 + size_t(g0 + bi)) * size_t(m_rows) + size_t(metal::min(m0 + r, m_rows - 1))]);
+                }
+                if constexpr (!WROW) {
+                    for (int idx = tid; idx < cnt * BN; idx += NT) {
+                        const int bi = idx / BN;
+                        const int col = idx % BN;
+                        sw[bi * BN + col] = float(b.qs__op_ws[(kb0 + size_t(g0 + bi)) * size_t(n_cols) + size_t(metal::min(n0 + col, n_cols - 1))]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                {
+                    auto sa0 = tA.template slice<FB, BM>(g0 * FB, 0);
+                    auto sb0 = tB.template slice<FB, BN>(g0 * FB, 0);
+                    op.run(sa0, sb0, c0);
+                }
+                for (int bi = 1; bi < cnt; ++bi) {
+                    const int g = g0 + bi;
+                    auto sa = tA.template slice<FB, BM>(g * FB, 0);
+                    auto sb = tB.template slice<FB, BN>(g * FB, 0);
+                    if ((bi & 1) != 0) {
+                        op.run(sa, sb, c1);
+                        fold_ct(c0, bi - 1);
+                    } else {
+                        op.run(sa, sb, c0);
+                        fold_ct(c1, bi - 1);
+                    }
+                }
+                if (((cnt - 1) & 1) != 0) fold_ct(c1, cnt - 1);
+                else fold_ct(c0, cnt - 1);
+            }
+        } else {
+            for (int g0 = 0; g0 < nb; g0 += sg_b) {
+                if (g0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+                const int cnt = metal::min(sg_b, nb - g0);
+                for (int idx = tid; idx < cnt * BM; idx += NT) {
+                    const int bi = idx / BM;
+                    const int r = idx % BM;
+                    sx[bi * BM + r] = float(b.qs__op_xs[(kb0 + size_t(g0 + bi)) * size_t(m_rows) + size_t(metal::min(m0 + r, m_rows - 1))]);
+                }
+                if constexpr (!WROW) {
+                    for (int idx = tid; idx < cnt * BN; idx += NT) {
+                        const int bi = idx / BN;
+                        const int col = idx % BN;
+                        sw[bi * BN + col] = float(b.qs__op_ws[(kb0 + size_t(g0 + bi)) * size_t(n_cols) + size_t(metal::min(n0 + col, n_cols - 1))]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int bi = 0; bi < cnt; ++bi) {
+                    const int g = g0 + bi;
+                    auto sa = tA.template slice<FB, BM>(g * FB, 0);
+                    auto sb = tB.template slice<FB, BN>(g * FB, 0);
+                    op.run(sa, sb, c0);
+                    const threadgroup float* sxb = sx + bi * BM;
+                    const threadgroup float* swb = WROW ? sxb : (sw + bi * BN);
+                    if (all_held) {
+#pragma clang loop unroll(full)
+                        TNX_FOR_ALL_IN(CAP, c0, i_, r_, n_) {
+                            const float s = WROW ? sxb[r_] : (sxb[r_] * swb[n_]);
+                            acc[i_] = metal::fma(float(c0[i_]), s, acc[i_]);
+                        }
+                    } else {
+#pragma clang loop unroll(full)
+                        TNX_FOR_HELD_IN(hm, CAP, c0, i_, r_, n_) {
+                            const float s = WROW ? sxb[r_] : (sxb[r_] * swb[n_]);
+                            acc[i_] = metal::fma(float(c0[i_]), s, acc[i_]);
+                        }
+                    }
+                }
+            }
+        }
+
+        if constexpr (SPLIT_GT1) {
+            Store::template store_tile_split<BM, BN, CAP>(b, op, a0, b0, hm, all_held, over, acc, ks, m0, n0, rows, cols, m_rows, n_cols);
+        } else {
+            Store::template store_tile<BM, BN, CAP>(b, op, a0, b0, hm, all_held, over, acc, m0, n0, rows, cols, m_rows, n_cols);
+        }
+    }
 #endif
 
     template <typename Binding, typename Bindings, typename Params>
@@ -174,7 +319,29 @@ struct DenseInt8FoldCore {
         const int n_cols = int(p.qs__op_n_cols);
         (void)p.qs__op_k_dim;
 
-        if constexpr (SPLIT == 1) {
+        if constexpr (Loader::kIsExt) {
+            int ks = 0, tm = 0, tn = 0;
+            if (!::qs_hooks::qs_di8_decode_tile_fc(int(QS_BLOCK_IDX_X()), m_rows, n_cols, BM, BN, ks, tm, tn)) return;
+            const int m0 = tm * BM;
+            const int n0 = tn * BN;
+            const int rows = metal::min(BM, m_rows - m0);
+            const int cols = metal::min(BN, n_cols - n0);
+            const int tid = int(QS_HW_WARP_ID()) * 32 + int(QS_HW_LANE_ID());
+            const int k_dim = tnx_fc_di8_k;
+            const int kl = k_dim / tnx_fc_di8_split;
+            threadgroup float* sx = reinterpret_cast<threadgroup float*>(smem_raw);
+            threadgroup float* sw = sx + SG_B * BM;
+            ::qs_hooks::qs_dense_i8_acc<CAP> acc;
+            if (tnx_fc_di8_fb == 32) {
+                run_ext_fb<BM, BN, NSG, 32, Loader::kWrow, Loader::kSplitGt1, Store>(b, sx, sw, acc, ks, m0, n0, rows, cols, m_rows, n_cols, k_dim, kl, tid);
+            } else if (tnx_fc_di8_fb == 64) {
+                run_ext_fb<BM, BN, NSG, 64, Loader::kWrow, Loader::kSplitGt1, Store>(b, sx, sw, acc, ks, m0, n0, rows, cols, m_rows, n_cols, k_dim, kl, tid);
+            } else if (tnx_fc_di8_fb == 128) {
+                run_ext_fb<BM, BN, NSG, 128, Loader::kWrow, Loader::kSplitGt1, Store>(b, sx, sw, acc, ks, m0, n0, rows, cols, m_rows, n_cols, k_dim, kl, tid);
+            } else {
+                run_ext_fb<BM, BN, NSG, 256, Loader::kWrow, Loader::kSplitGt1, Store>(b, sx, sw, acc, ks, m0, n0, rows, cols, m_rows, n_cols, k_dim, kl, tid);
+            }
+        } else if constexpr (SPLIT == 1) {
             int tm = 0;
             int tn = 0;
             if (!Loader::decode_tile(int(QS_BLOCK_IDX_X()), m_rows, n_cols, tm, tn)) return;
