@@ -10,8 +10,9 @@
 //   - `in` slot (`Loader`): compile-time schedule + weight-layout trait struct
 //     (`kMode`, `kBM`, `kBN`, `kNSG`, `kBK`, `kWkn`).
 //   - `store` slot (`Store`): output element type trait struct (`out_t`: `bfloat`/`half`/`float`).
-//   - Runtime parameters carry `(B, M, N, K)`, 64-bit batch strides, 32-bit inner strides,
-//     output row/batch strides (`.bmn` or `.mbn`), and tile swizzle `(swz, order_2d)`.
+//   - Model-fixed dimensions, input/weight strides, output layout stride, and swizzle config
+//     are bound via fail-closed Metal `[[function_constant]]`s; runtime `Params` carries only
+//     per-call `(m_dim, x_sb_lo, x_sb_hi)`.
 //
 // Bit-identical to TurboNAX v1 `src/batched/bmm.metal` across all configs, layouts, and dtypes.
 // Zero threadgroup memory, zero private stack allocas, zero barriers.
@@ -21,6 +22,18 @@
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
+constant int  tnx_fc_bmm_n        [[function_constant(0)]];
+constant int  tnx_fc_bmm_k        [[function_constant(1)]];
+constant int  tnx_fc_bmm_x_sm     [[function_constant(2)]];
+constant int  tnx_fc_bmm_x_sk     [[function_constant(3)]];
+constant uint tnx_fc_bmm_w_sb_lo  [[function_constant(4)]];
+constant uint tnx_fc_bmm_w_sb_hi  [[function_constant(5)]];
+constant int  tnx_fc_bmm_w_s1     [[function_constant(6)]];
+constant int  tnx_fc_bmm_w_s2     [[function_constant(7)]];
+constant int  tnx_fc_bmm_y_sr     [[function_constant(8)]];
+constant uint tnx_fc_bmm_swz      [[function_constant(9)]];
+constant bool tnx_fc_bmm_order_2d [[function_constant(10)]];
+constant bool tnx_fc_bmm_out_mbn  [[function_constant(11)]];
 #endif
 
 namespace qs_hooks {
@@ -115,26 +128,25 @@ struct BmmBf16Core {
         constexpr bool TRANS_R = !WKN;
 
         const int M = int(p.qs__op_m_dim);
-        const int N = int(p.qs__op_n_dim);
-        const int K = int(p.qs__op_k_dim);
+        const int N = tnx_fc_bmm_n;
+        const int K = tnx_fc_bmm_k;
 
         const size_t xsb = (size_t(p.qs__op_x_sb_hi) << 32) | size_t(p.qs__op_x_sb_lo);
-        const int xsm = int(p.qs__op_x_sm);
-        const int xsk = int(p.qs__op_x_sk);
-        const size_t wsb = (size_t(p.qs__op_w_sb_hi) << 32) | size_t(p.qs__op_w_sb_lo);
-        const int ws1 = int(p.qs__op_w_s1);
-        const int ws2 = int(p.qs__op_w_s2);
-        const size_t ysb = (size_t(p.qs__op_y_sb_hi) << 32) | size_t(p.qs__op_y_sb_lo);
-        const int ysr = int(p.qs__op_y_sr);
+        const int xsm = tnx_fc_bmm_x_sm;
+        const int xsk = tnx_fc_bmm_x_sk;
+        const size_t wsb = (size_t(tnx_fc_bmm_w_sb_hi) << 32) | size_t(tnx_fc_bmm_w_sb_lo);
+        const int ws1 = tnx_fc_bmm_w_s1;
+        const int ws2 = tnx_fc_bmm_w_s2;
+        const int ysr = tnx_fc_bmm_y_sr;
 
         const int TN = (N + BN - 1) / BN;
         const int TM = (M + BM - 1) / BM;
-        const int swz_cap = 1 << int(p.qs__op_swz);
+        const int swz_cap = 1 << int(tnx_fc_bmm_swz);
         const int GRP = metal::min(swz_cap, TM);
         const int t = int(QS_BLOCK_IDX_X());
 
         int tm, tn;
-        if (p.qs__op_order_2d != 0u) {
+        if (tnx_fc_bmm_order_2d) {
             const int GC = swz_cap < TN ? swz_cap : TN;
             const int BC = (TN + GC - 1) / GC;
             const int blk = t / (GRP * GC);
@@ -172,7 +184,9 @@ struct BmmBf16Core {
             WKN ? metal::dextents<int32_t, 2>(cols, K) : metal::dextents<int32_t, 2>(K, cols),
             metal::array<int32_t, 2>({ws2, ws1}));
 
-        const size_t base = size_t(batch) * ysb + size_t(m0) * size_t(ysr) + size_t(n0);
+        const size_t base = tnx_fc_bmm_out_mbn
+            ? (size_t(m0) * size_t(ysr) + size_t(batch) * size_t(N) + size_t(n0))
+            : ((size_t(batch) * size_t(M) + size_t(m0)) * size_t(N) + size_t(n0));
 
         if constexpr (MODE == 0) {
             constexpr auto desc = matmul2d_descriptor(

@@ -19,6 +19,11 @@
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
+constant int  tnx_fc_li_n        [[function_constant(19)]];
+constant int  tnx_fc_li_k        [[function_constant(20)]];
+constant int  tnx_fc_li_n_tot    [[function_constant(21)]];
+constant int  tnx_fc_li_r0       [[function_constant(22)]];
+constant uint tnx_fc_li_nt_shift [[function_constant(23)]];
 #endif
 
 namespace qs_hooks {
@@ -199,11 +204,11 @@ struct LaneQmmInt8PrefillCore {
         const int tidx = int(simd_gid * 32u + simd_lid);
 
         const int M = int(p.qs__op_m_dim);
-        const int N = int(p.qs__op_n_dim);
-        const int K = int(p.qs__op_k_dim);
-        const int NTOT = int(p.qs__op_n_tot);
-        const int R0 = int(p.qs__op_r0);
-        const uint nt_shift = p.qs__op_nt_shift;
+        const int N = tnx_fc_li_n;
+        const int K = tnx_fc_li_k;
+        const int NTOT = tnx_fc_li_n_tot;
+        const int R0 = tnx_fc_li_r0;
+        const uint nt_shift = tnx_fc_li_nt_shift;
         const int NT = 1 << int(nt_shift);
         const int nt_mask = NT - 1;
         const int KG = K >> 6;

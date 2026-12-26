@@ -440,6 +440,17 @@ const PLAIN_CONTRACT: op_contract.OpContract(PlainArg, Route, PlainMeta, LaneDim
     .dims = validatePlain,
 };
 
+fn compilePipelineFc(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    bundle: qs.KernelBundle,
+    fc: *const qs.FnConstants,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const target = bundle.sourceFor(dev.vt.kind) orelse return error.UnsupportedOperation;
+    return pcache.getOrCompileStaticFc(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
+}
+
 pub fn encodeLaneQmmPlain(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
@@ -459,22 +470,20 @@ pub fn encodeLaneQmmPlain(
     });
     const d = v.dims;
     const bundle_idx = selectPlainBundleIdx(d.bits, d.gs, d.m > 16, d.coop, d.sk);
-    const pso = try pcache.getOrCompileBundle(dev, allServedBundles()[bundle_idx]);
+    const fc_base: u32 = if (d.coop) 6 else 0;
+    var fc: qs.FnConstants = .none;
+    fc.putInt32(fc_base + 0, @intCast(d.n));
+    fc.putInt32(fc_base + 1, @intCast(d.k));
+    fc.putUint32(fc_base + 2, d.sk);
+    fc.putUint32(fc_base + 3, skShift(d.sk));
+    const pso = try compilePipelineFc(dev, pcache, allServedBundles()[bundle_idx], &fc);
     const width: u32 = if (d.coop) 64 else 32;
     const tg_x = width * d.sk;
     if (pso.max_tg_threads < tg_x) return error.OccupancyFloorViolated;
 
     const root = graphs.graph_lane_narrow_plain_b4_g32_t1.single;
     const block: u32 = if (d.m <= 16) 16 else 32;
-    const p: LaneQmmParams = .{
-        .m_dim = d.m,
-        .n_dim = d.n,
-        .k_dim = d.k,
-        .sk = d.sk,
-        .sk_shift = skShift(d.sk),
-        .n_tot = d.n,
-        .r0 = 0,
-    };
+    const p: LaneQmmParams = .{ .m_dim = d.m };
     const grid: [3]u32 = .{ (d.n + width - 1) / width, (d.m + block - 1) / block, 1 };
     const tg: [3]u32 = .{ tg_x, 1, 1 };
 
@@ -606,22 +615,22 @@ pub fn encodeLaneQmmTiled(
     const d = v.dims;
     if (d.lane_mode) {
         const bundle_idx = selectTiledLaneBundleIdx(d.bits, d.m > 16, d.coop, d.sk);
-        const pso = try pcache.getOrCompileBundle(dev, allServedBundles()[bundle_idx]);
+        const fc_base: u32 = if (d.coop) 6 else 0;
+        var fc: qs.FnConstants = .none;
+        fc.putInt32(fc_base + 0, @intCast(d.n));
+        fc.putInt32(fc_base + 1, @intCast(d.k));
+        fc.putUint32(fc_base + 2, d.sk);
+        fc.putUint32(fc_base + 3, skShift(d.sk));
+        fc.putInt32(fc_base + 4, @intCast(d.n_tot));
+        fc.putInt32(fc_base + 5, @intCast(d.r0));
+        const pso = try compilePipelineFc(dev, pcache, allServedBundles()[bundle_idx], &fc);
         const width: u32 = if (d.coop) 64 else 32;
         const tg_x = width * d.sk;
         if (pso.max_tg_threads < tg_x) return error.OccupancyFloorViolated;
 
         const root = graphs.graph_lane_narrow_tiled_b4_g64_t1.single;
         const block: u32 = if (d.m <= 16) 16 else 32;
-        const p: LaneQmmParams = .{
-            .m_dim = d.m,
-            .n_dim = d.n,
-            .k_dim = d.k,
-            .sk = d.sk,
-            .sk_shift = skShift(d.sk),
-            .n_tot = d.n_tot,
-            .r0 = d.r0,
-        };
+        const p: LaneQmmParams = .{ .m_dim = d.m };
         const grid: [3]u32 = .{ (d.n + width - 1) / width, (d.m + block - 1) / block, 1 };
         const tg: [3]u32 = .{ tg_x, 1, 1 };
 
@@ -672,18 +681,17 @@ fn encodePrefillWithTicket(
     const d = v.dims;
     const bm: u32 = if (d.m <= 32) 32 else 64;
     const bundle_idx = selectPrefillBundleIdx(d.bits, bm == 64);
-    const pso = try pcache.getOrCompileBundle(dev, allServedBundles()[bundle_idx]);
+    var fc: qs.FnConstants = .none;
+    fc.putInt32(12, @intCast(d.n));
+    fc.putInt32(13, @intCast(d.k));
+    fc.putInt32(14, @intCast(d.n_tot));
+    fc.putInt32(15, @intCast(d.r0));
+    fc.putUint32(16, if (d.nt == 64) 6 else 5);
+    const pso = try compilePipelineFc(dev, pcache, allServedBundles()[bundle_idx], &fc);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
 
     const root = graphs.graph_lane_prefill_b4_bm32.single;
-    const p: LanePrefillParams = .{
-        .m_dim = d.m,
-        .n_dim = d.n,
-        .k_dim = d.k,
-        .n_tot = d.n_tot,
-        .r0 = d.r0,
-        .nt_shift = if (d.nt == 64) 6 else 5,
-    };
+    const p: LanePrefillParams = .{ .m_dim = d.m };
     const grid: [3]u32 = .{ (d.n + 63) / 64, (d.m + bm - 1) / bm, 1 };
     const tg: [3]u32 = .{ 128, 1, 1 };
 
@@ -766,11 +774,14 @@ pub fn encodeLaneQmmInt8Quant(
     const v = try op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &facts, .{ .bits = spec.bits });
     const d = v.dims;
     const bundle_idx = selectInt8QuantBundleIdx(d.bits);
-    const pso = try pcache.getOrCompileBundle(dev, allServedBundles()[bundle_idx]);
+    var fc: qs.FnConstants = .none;
+    fc.putInt32(17, @intCast(d.k));
+    fc.putUint32(18, d.tg_x);
+    const pso = try compilePipelineFc(dev, pcache, allServedBundles()[bundle_idx], &fc);
     if (pso.max_tg_threads < d.tg_x) return error.OccupancyFloorViolated;
 
     const root = graphs.graph_lane_int8_quant_b4.single;
-    const p: LaneInt8QuantParams = .{ .m_live = d.m_live, .m_pad = d.m_pad, .k_dim = d.k, .tg_x = d.tg_x };
+    const p: LaneInt8QuantParams = .{ .m_live = d.m_live };
     const grid: [3]u32 = .{ d.tx / d.tg_x, d.m_pad, 1 };
     const tg: [3]u32 = .{ d.tg_x, 1, 1 };
 
@@ -870,18 +881,17 @@ pub fn encodeLaneQmmInt8Prefill(
     });
     const d = v.dims;
     const bundle_idx = selectInt8PrefillBundleIdx(d.bits);
-    const pso = try pcache.getOrCompileBundle(dev, allServedBundles()[bundle_idx]);
+    var fc: qs.FnConstants = .none;
+    fc.putInt32(19, @intCast(d.n));
+    fc.putInt32(20, @intCast(d.k));
+    fc.putInt32(21, @intCast(d.n_tot));
+    fc.putInt32(22, @intCast(d.r0));
+    fc.putUint32(23, if (d.nt == 64) 6 else 5);
+    const pso = try compilePipelineFc(dev, pcache, allServedBundles()[bundle_idx], &fc);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
 
     const root = graphs.graph_lane_int8_prefill_b4.single;
-    const p: LanePrefillParams = .{
-        .m_dim = d.m,
-        .n_dim = d.n,
-        .k_dim = d.k,
-        .n_tot = d.n_tot,
-        .r0 = d.r0,
-        .nt_shift = if (d.nt == 64) 6 else 5,
-    };
+    const p: LanePrefillParams = .{ .m_dim = d.m };
     const grid: [3]u32 = .{ d.n / 64, d.m_pad / 64, 1 };
     const tg: [3]u32 = .{ 128, 1, 1 };
 

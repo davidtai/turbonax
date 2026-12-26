@@ -22,7 +22,7 @@ flowchart LR
 | 3 | `st_in` | device | RO | `bf16` | `[K/128, NTOT, 2]` (first half groups) |
 | 4 | `bt_in` | device | RO | `bf16` | `[K/128, NTOT, 2]` (second half groups) |
 | 5 | `y_out` | device | WO | `bf16` | `[M, N]` row-contiguous |
-| 6 | `params` | constant | RO | `LanePrefillParams` | `{ m_dim, n_dim, k_dim, n_tot, r0, nt_shift }` (24 B) |
+| 6 | `params` | constant | RO | `LanePrefillParams` | `{ m_dim }` (4 B); model-fixed `n_dim`, `k_dim`, `n_tot`, `r0`, `nt_shift` via fail-closed `[[function_constant(19..23)]]` |
 
 ## Dispatch & Limits
 

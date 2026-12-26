@@ -80,23 +80,9 @@ const LOADER_OPERANDS = [_]c.OperandDecl{
 };
 
 const CORE_OPERANDS = [_]c.OperandDecl{
-    .{ .name = "b_dim", .spec = .scalar_u32, .required = true },
     .{ .name = "m_dim", .spec = .scalar_u32, .required = true },
-    .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
-    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
     .{ .name = "x_sb_lo", .spec = .scalar_u32, .required = true },
     .{ .name = "x_sb_hi", .spec = .scalar_u32, .required = true },
-    .{ .name = "x_sm", .spec = .scalar_u32, .required = true },
-    .{ .name = "x_sk", .spec = .scalar_u32, .required = true },
-    .{ .name = "w_sb_lo", .spec = .scalar_u32, .required = true },
-    .{ .name = "w_sb_hi", .spec = .scalar_u32, .required = true },
-    .{ .name = "w_s1", .spec = .scalar_u32, .required = true },
-    .{ .name = "w_s2", .spec = .scalar_u32, .required = true },
-    .{ .name = "y_sb_lo", .spec = .scalar_u32, .required = true },
-    .{ .name = "y_sb_hi", .spec = .scalar_u32, .required = true },
-    .{ .name = "y_sr", .spec = .scalar_u32, .required = true },
-    .{ .name = "swz", .spec = .scalar_u32, .required = true },
-    .{ .name = "order_2d", .spec = .scalar_u32, .required = true },
 };
 
 fn makeLoaderNode(comptime id: []const u8, comptime sym: []const u8) tree.KernelNode {
@@ -312,5 +298,5 @@ comptime {
     for (GRAPHS) |entry| {
         _ = tree.assertValidGraph(entry.graph, .fast_lossless, .metal);
     }
-    if (@sizeOf(BmmBf16Params) != 68) @compileError("BmmBf16Params must be 17 u32 words (68 bytes)");
+    if (@sizeOf(BmmBf16Params) != 12) @compileError("BmmBf16Params must be 3 u32 words (12 bytes)");
 }

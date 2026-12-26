@@ -21,7 +21,7 @@ flowchart LR
 | 2 | `scales` | device | RO | same as `x_in` | `[N, K / gs]` row-contiguous |
 | 3 | `biases` | device | RO | same as `x_in` | `[N, K / gs]` row-contiguous |
 | 4 | `y_out` | device | WO | same as `x_in` | `[16, N]` row-contiguous |
-| 5 | `params` | constant | RO | `VqmmNaxM16Params` | `{ n_dim, k_dim, gs_shift }` (12 B) |
+| 5 | `params` | constant | RO | `VqmmNaxM16Params` | empty (`qs__empty`, 4 B); model-fixed `n_dim`, `k_dim`, `gs_shift` via fail-closed `[[function_constant(0..2)]]` |
 
 ## Dispatch & Limits
 

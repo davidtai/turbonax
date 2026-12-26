@@ -17,6 +17,8 @@
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
+constant int  tnx_fc_lq_k    [[function_constant(17)]];
+constant uint tnx_fc_lq_tg_x [[function_constant(18)]];
 #endif
 
 namespace qs_hooks {
@@ -63,10 +65,10 @@ struct LaneQmmInt8QuantCore {
         constexpr short LANES = 8;
 
         const uint simd_lid = QS_HW_LANE_ID();
-        const uint gid_x = QS_BLOCK_IDX_X() * p.qs__op_tg_x + QS_HW_WARP_ID() * 32u + simd_lid;
+        const uint gid_x = QS_BLOCK_IDX_X() * tnx_fc_lq_tg_x + QS_HW_WARP_ID() * 32u + simd_lid;
         const int row = int(QS_BLOCK_IDX_Y());
         const int m_live = int(p.qs__op_m_live);
-        const int K = int(p.qs__op_k_dim);
+        const int K = tnx_fc_lq_k;
         const int KG = K >> 6;
         const int k = int(gid_x) * 8;
         const bool valid = k < K;

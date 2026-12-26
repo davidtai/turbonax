@@ -2169,6 +2169,27 @@ test "gpu-pkg-b-parity: 6. LaneQmm TiledPrefill & Int8Quant/Int8Prefill 0-ULP vs
         }
     }
     try expectAllBundlesCovered("lane_qmm_prefill", qmm.lane_qmm.allServedBundles(), &seen, 36, 49);
+
+    // Fail-closed [[function_constant]] checks: every specialized Package B core must refuse
+    // pipeline creation when required function constants are omitted (`FnConstants.none`).
+    const fc_bundles = [_]qs.KernelBundle{
+        bmm.allServedBundles()[0],
+        qmm.vqmm_nax.allServedBundles()[0],
+        qmm.lane_qmm.allServedBundles()[0],  // lane_narrow plain
+        qmm.lane_qmm.allServedBundles()[16], // lane_narrow tiled
+        qmm.lane_qmm.allServedBundles()[24], // lane_coop plain
+        qmm.lane_qmm.allServedBundles()[32], // lane_coop tiled
+        qmm.lane_qmm.allServedBundles()[36], // lane_prefill
+        qmm.lane_qmm.allServedBundles()[44], // lane_int8_quant
+        qmm.lane_qmm.allServedBundles()[46], // lane_int8_prefill
+    };
+    for (fc_bundles) |bundle| {
+        const target = bundle.sourceFor(.metal) orelse return error.UnsupportedOperation;
+        try std.testing.expectError(
+            qs.Error.PipelineCompileFailed,
+            ctx.pipelines.getOrCompileStaticFc(ctx.dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, &.none),
+        );
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

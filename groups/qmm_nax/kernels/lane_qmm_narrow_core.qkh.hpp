@@ -19,6 +19,12 @@
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
+constant int  tnx_fc_ln_n        [[function_constant(0)]];
+constant int  tnx_fc_ln_k        [[function_constant(1)]];
+constant uint tnx_fc_ln_sk       [[function_constant(2)]];
+constant uint tnx_fc_ln_sk_shift [[function_constant(3)]];
+constant int  tnx_fc_ln_n_tot    [[function_constant(4)]];
+constant int  tnx_fc_ln_r0       [[function_constant(5)]];
 #endif
 
 namespace qs_hooks {
@@ -187,24 +193,20 @@ struct LaneQmmNarrowCore {
             const int c_lo = n0 + fn;
             const int c_hi = n0 + 16 + fn;
             if (m0 < M && c_lo < N) {
-                const size_t idx = size_t(m0) * size_t(N) + size_t(c_lo);
-                Y[idx + 0] = static_cast<bfloat>(c0.x); Y[idx + 1] = static_cast<bfloat>(c0.y);
-                Y[idx + 2] = static_cast<bfloat>(c0.z); Y[idx + 3] = static_cast<bfloat>(c0.w);
+                *reinterpret_cast<device metal::vec<bfloat, 4>*>(&Y[m0 * N + c_lo]) =
+                    metal::vec<bfloat, 4>(bfloat(c0.x), bfloat(c0.y), bfloat(c0.z), bfloat(c0.w));
             }
             if (m1 < M && c_lo < N) {
-                const size_t idx = size_t(m1) * size_t(N) + size_t(c_lo);
-                Y[idx + 0] = static_cast<bfloat>(c1.x); Y[idx + 1] = static_cast<bfloat>(c1.y);
-                Y[idx + 2] = static_cast<bfloat>(c1.z); Y[idx + 3] = static_cast<bfloat>(c1.w);
+                *reinterpret_cast<device metal::vec<bfloat, 4>*>(&Y[m1 * N + c_lo]) =
+                    metal::vec<bfloat, 4>(bfloat(c1.x), bfloat(c1.y), bfloat(c1.z), bfloat(c1.w));
             }
             if (m0 < M && c_hi < N) {
-                const size_t idx = size_t(m0) * size_t(N) + size_t(c_hi);
-                Y[idx + 0] = static_cast<bfloat>(c2.x); Y[idx + 1] = static_cast<bfloat>(c2.y);
-                Y[idx + 2] = static_cast<bfloat>(c2.z); Y[idx + 3] = static_cast<bfloat>(c2.w);
+                *reinterpret_cast<device metal::vec<bfloat, 4>*>(&Y[m0 * N + c_hi]) =
+                    metal::vec<bfloat, 4>(bfloat(c2.x), bfloat(c2.y), bfloat(c2.z), bfloat(c2.w));
             }
             if (m1 < M && c_hi < N) {
-                const size_t idx = size_t(m1) * size_t(N) + size_t(c_hi);
-                Y[idx + 0] = static_cast<bfloat>(c3.x); Y[idx + 1] = static_cast<bfloat>(c3.y);
-                Y[idx + 2] = static_cast<bfloat>(c3.z); Y[idx + 3] = static_cast<bfloat>(c3.w);
+                *reinterpret_cast<device metal::vec<bfloat, 4>*>(&Y[m1 * N + c_hi]) =
+                    metal::vec<bfloat, 4>(bfloat(c3.x), bfloat(c3.y), bfloat(c3.z), bfloat(c3.w));
             }
         }
     }
@@ -232,10 +234,10 @@ struct LaneQmmNarrowCore {
         const int fn = int(((qid & 2) | short(lane & 1)) * 4);
 
         const int M = int(p.qs__op_m_dim);
-        const int N = int(p.qs__op_n_dim);
-        const int K = int(p.qs__op_k_dim);
-        const uint sk = p.qs__op_sk;
-        const uint sk_shift = p.qs__op_sk_shift;
+        const int N = tnx_fc_ln_n;
+        const int K = tnx_fc_ln_k;
+        const uint sk = tnx_fc_ln_sk;
+        const uint sk_shift = tnx_fc_ln_sk_shift;
         const int KG = K / GS;
         const int n0 = int(QS_BLOCK_IDX_X()) * 32;
         const int rb = int(QS_BLOCK_IDX_Y()) * 16 * TMR;
@@ -289,8 +291,8 @@ struct LaneQmmNarrowCore {
 
             uint4 q0, q1;
             if constexpr (TILED) {
-                const int n_tot = int(p.qs__op_n_tot);
-                const int r0 = int(p.qs__op_r0);
+                const int n_tot = tnx_fc_ln_n_tot;
+                const int r0 = tnx_fc_ln_r0;
                 const int half_kg = KG >> 1;
                 const device uint4* sbv = reinterpret_cast<const device uint4*>(
                     g < half_kg ? b.qs__op_st_in : b.qs__op_bt_in);
@@ -327,7 +329,7 @@ struct LaneQmmNarrowCore {
                     accum_block16(c1_0, c1_1, c1_2, c1_3, P, 16, s0, b0, s1, b1, xs0_1, xs1_1);
                 }
             } else if constexpr (BITS == 4 && TILED) {
-                const int tile_idx = int(p.qs__op_r0 >> 5) + int(QS_BLOCK_IDX_X());
+                const int tile_idx = (tnx_fc_ln_r0 >> 5) + int(QS_BLOCK_IDX_X());
                 metal::tensor<device uint4b_format, metal::dextents<int32_t, 2>, metal::tensor_inline> bt(
                     const_cast<device uchar*>(W_bytes) + int64_t(tile_idx * KG + g) * (32 * GS / 2),
                     metal::dextents<int32_t, 2>(GS, 32));
@@ -357,7 +359,7 @@ struct LaneQmmNarrowCore {
                     accum_block16(c1_0, c1_1, c1_2, c1_3, P, 16, s0, b0, s1, b1, xs0_1, xs1_1);
                 }
             } else if constexpr (BITS == 8 && TILED) {
-                const int tile_idx = int(p.qs__op_r0 >> 5) + int(QS_BLOCK_IDX_X());
+                const int tile_idx = (tnx_fc_ln_r0 >> 5) + int(QS_BLOCK_IDX_X());
                 metal::tensor<device uint8_t, metal::dextents<int32_t, 2>, metal::tensor_inline> bt(
                     const_cast<device uint8_t*>(reinterpret_cast<const device uint8_t*>(W_bytes)) +
                         int64_t(tile_idx * KG + g) * (32 * GS),
@@ -378,7 +380,7 @@ struct LaneQmmNarrowCore {
                 threadgroup uint32_t* stage = reinterpret_cast<threadgroup uint32_t*>(qs_smem) + sg * uint(32 * (GS / 4));
                 const device uint32_t* w_u32 = reinterpret_cast<const device uint32_t*>(W_bytes);
                 const device uint32_t* wcol = TILED
-                    ? w_u32 + int64_t(int(p.qs__op_r0 >> 5) + int(QS_BLOCK_IDX_X())) * int64_t(KG) * 32 * WPG + lane * uint(WPG)
+                    ? w_u32 + int64_t((tnx_fc_ln_r0 >> 5) + int(QS_BLOCK_IDX_X())) * int64_t(KG) * 32 * WPG + lane * uint(WPG)
                     : w_u32 + int64_t(n0 + int(lane)) * int64_t((K * BITS) / 32);
                 widen_group<BITS, GS, TILED>(wcol, g, (n0 + int(lane)) < N, lane, stage);
                 metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);

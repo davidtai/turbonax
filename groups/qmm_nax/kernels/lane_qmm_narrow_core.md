@@ -16,7 +16,7 @@ flowchart LR
 
 - **Plain (`kTiled = false`)**: `0: x_in`, `1: w_q`, `2: sb_t` (`[K/GS, N, 2]` bf16), `3: y_out`, `4: params`
 - **Tiled (`kTiled = true`, `GS = 64`)**: `0: x_in`, `1: w_q`, `2: st_in`, `3: bt_in`, `4: y_out`, `5: params`
-- **Params (`LaneQmmParams`)**: `{ m_dim, n_dim, k_dim, sk, sk_shift, n_tot, r0 }` (28 B).
+- **Params (`LaneQmmParams`)**: `{ m_dim }` (4 B). Model-fixed `n_dim`, `k_dim`, `sk`, `sk_shift` (and `n_tot`, `r0` for tiled) are bound via fail-closed Metal `[[function_constant(0..5)]]`s.
 
 ## Dispatch & Limits
 

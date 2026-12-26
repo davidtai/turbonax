@@ -7,7 +7,8 @@
 // Zero-overhead KGDAG decomposition:
 //   - `in` slot (`Loader`): compile-time bit-width unpack hook (`VqmmBits{4,5,6,8}Loader`).
 //   - `store` slot (`Store`): output/activation element dtype hook (`VqmmStore{Bf16,F16}`).
-//   - Runtime parameters carry `(n_dim, k_dim, gs_shift)` (`k_dim % 128 == 0`, `n_dim % 32 == 0`).
+//   - Model-fixed `(n_dim, k_dim, gs_shift)` are bound via fail-closed Metal `[[function_constant]]`s
+//     (`k_dim % 128 == 0`, `n_dim % 32 == 0`); runtime `Params` is empty.
 //
 // Threadgroup: 256 threads = 8 simdgroups. Each SG owns a `K / 8` slice, stages a 16x32
 // dequantized B tile in shared memory, runs 16x32x16 `matmul2d` into FP32 accumulators,
@@ -22,6 +23,9 @@
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
+constant int  tnx_fc_vqmm_n        [[function_constant(0)]];
+constant int  tnx_fc_vqmm_k        [[function_constant(1)]];
+constant uint tnx_fc_vqmm_gs_shift [[function_constant(2)]];
 #endif
 
 namespace qs_hooks {
@@ -185,16 +189,17 @@ struct VqmmNaxM16Core {
         constexpr int BK = kBK;
         constexpr int NSG = kNSG;
 
+        (void)p;
         const uint sg_id = QS_HW_WARP_ID();
         const uint lane = QS_HW_LANE_ID();
         const uint tid = sg_id * 32u + lane;
         const int n0 = int(QS_BLOCK_IDX_X()) * BN;
 
-        const int N = int(p.qs__op_n_dim);
-        const int K = int(p.qs__op_k_dim);
-        const uint gs_shift = p.qs__op_gs_shift;
-        const size_t k_bytes = (size_t(K) * size_t(BITS)) >> 3;
-        const size_t k_by_gs = size_t(K) >> gs_shift;
+        const int N = tnx_fc_vqmm_n;
+        const int K = tnx_fc_vqmm_k;
+        const uint gs_shift = tnx_fc_vqmm_gs_shift;
+        const int k_bytes = (K * BITS) >> 3;
+        const int k_by_gs = K >> gs_shift;
         const int k_chunk = K >> 3;
         const int k_begin = int(sg_id) * k_chunk;
         const int k_end = k_begin + k_chunk;
@@ -237,14 +242,14 @@ struct VqmmNaxM16Core {
             ct_c[i] = 0.0f;
         }
 
-        const size_t n_global = size_t(n0 + int(lane));
-        const device uchar* w_row = w_q_ptr + n_global * k_bytes;
-        const device T* s_row = scales_ptr + n_global * k_by_gs;
-        const device T* b_row = biases_ptr + n_global * k_by_gs;
+        const int n_global = n0 + int(lane);
+        const device uchar* w_row = w_q_ptr + int64_t(n_global) * k_bytes;
+        const device T* s_row = scales_ptr + int64_t(n_global) * k_by_gs;
+        const device T* b_row = biases_ptr + int64_t(n_global) * k_by_gs;
 
         for (int k0 = k_begin; k0 < k_end; k0 += BK) {
-            const device uchar* wp = w_row + ((size_t(k0) * size_t(BITS)) >> 3);
-            const size_t g = size_t(k0) >> gs_shift;
+            const device uchar* wp = w_row + ((k0 * BITS) >> 3);
+            const int g = k0 >> int(gs_shift);
             const float scale = float(s_row[g]);
             const float bias = float(b_row[g]);
 
@@ -269,7 +274,7 @@ struct VqmmNaxM16Core {
             const float acc = (acc01 + acc23) + (acc45 + acc67);
             const int row = off / BN;
             const int col = off - row * BN;
-            y_ptr[size_t(row) * size_t(N) + size_t(n0 + col)] = T(acc);
+            y_ptr[row * N + (n0 + col)] = T(acc);
         }
 #else
         (void)b;

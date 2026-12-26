@@ -144,6 +144,17 @@ fn selectBundleIdx(bits: u32, is_f16: bool) usize {
     return (if (is_f16) @as(usize, 4) else @as(usize, 0)) + b_idx;
 }
 
+fn compilePipelineFc(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    bundle: qs.KernelBundle,
+    fc: *const qs.FnConstants,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const target = bundle.sourceFor(dev.vt.kind) orelse return error.UnsupportedOperation;
+    return pcache.getOrCompileStaticFc(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
+}
+
 pub fn encodeVqmmNaxM16(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
@@ -159,11 +170,15 @@ pub fn encodeVqmmNaxM16(
     });
     const v = try op_contract.validate(&VQMM_CONTRACT, .metal, &facts, .{ .bits = spec.bits, .group_size = spec.group_size });
     const bundle_idx = selectBundleIdx(v.dims.bits, v.dims.is_f16);
-    const pso = try pcache.getOrCompileBundle(dev, allServedBundles()[bundle_idx]);
+    var fc: qs.FnConstants = .none;
+    fc.putInt32(0, @intCast(v.dims.n));
+    fc.putInt32(1, @intCast(v.dims.k));
+    fc.putUint32(2, v.dims.gs_shift);
+    const pso = try compilePipelineFc(dev, pcache, allServedBundles()[bundle_idx], &fc);
     if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
 
     const root = graphs.graph_vqmm_nax_m16_b4_bf16.single;
-    const p: VqmmNaxM16Params = .{ .n_dim = v.dims.n, .k_dim = v.dims.k, .gs_shift = v.dims.gs_shift };
+    const p: VqmmNaxM16Params = .{ .qs__empty = 0 };
     const grid: [3]u32 = .{ v.dims.n / 32, 1, 1 };
     const tg: [3]u32 = .{ 256, 1, 1 };
 

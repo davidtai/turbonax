@@ -313,6 +313,17 @@ fn selectBundleIdx(sched: Schedule, wl: WLayout, out_dt: qs.DType) usize {
         };
 }
 
+fn compilePipelineFc(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    bundle: qs.KernelBundle,
+    fc: *const qs.FnConstants,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const target = bundle.sourceFor(dev.vt.kind) orelse return error.UnsupportedOperation;
+    return pcache.getOrCompileStaticFc(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
+}
+
 pub fn encodeBmmBf16(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
@@ -344,29 +355,28 @@ pub fn encodeBmmBf16(
     const v = try op_contract.validate(&BMM_CONTRACT, .metal, &facts, meta);
     const d = v.dims;
     const bundle_idx = selectBundleIdx(d.cfg.schedule, spec.w_layout, spec.y_out.dtype);
-    const pso = try pcache.getOrCompileBundle(dev, allServedBundles()[bundle_idx]);
+    var fc: qs.FnConstants = .none;
+    fc.putInt32(0, @intCast(d.n));
+    fc.putInt32(1, @intCast(d.k));
+    fc.putInt32(2, @intCast(spec.x_row_stride));
+    fc.putInt32(3, @intCast(spec.x_col_stride));
+    fc.putUint32(4, @truncate(spec.w_batch_stride));
+    fc.putUint32(5, @truncate(spec.w_batch_stride >> 32));
+    fc.putInt32(6, @intCast(spec.w_stride1));
+    fc.putInt32(7, @intCast(spec.w_stride2));
+    fc.putInt32(8, @intCast(d.y_sr));
+    fc.putUint32(9, d.cfg.swz);
+    fc.putBool(10, d.cfg.order_2d);
+    fc.putBool(11, spec.out_layout == .mbn);
+    const pso = try compilePipelineFc(dev, pcache, allServedBundles()[bundle_idx], &fc);
     const tg_x = d.cfg.schedule.nsg() * 32;
     if (pso.max_tg_threads < tg_x) return error.OccupancyFloorViolated;
 
     const root = graphs.graph_m0_128x128_sg16_nk_bf16.single;
     const p: BmmBf16Params = .{
-        .b_dim = d.b,
         .m_dim = d.m,
-        .n_dim = d.n,
-        .k_dim = d.k,
         .x_sb_lo = @truncate(spec.x_batch_stride),
         .x_sb_hi = @truncate(spec.x_batch_stride >> 32),
-        .x_sm = spec.x_row_stride,
-        .x_sk = spec.x_col_stride,
-        .w_sb_lo = @truncate(spec.w_batch_stride),
-        .w_sb_hi = @truncate(spec.w_batch_stride >> 32),
-        .w_s1 = spec.w_stride1,
-        .w_s2 = spec.w_stride2,
-        .y_sb_lo = @truncate(d.y_sb),
-        .y_sb_hi = @truncate(d.y_sb >> 32),
-        .y_sr = d.y_sr,
-        .swz = d.cfg.swz,
-        .order_2d = @intFromBool(d.cfg.order_2d),
     };
     const grid: [3]u32 = .{ d.tgs_x, 1, d.b };
     const tg: [3]u32 = .{ tg_x, 1, 1 };

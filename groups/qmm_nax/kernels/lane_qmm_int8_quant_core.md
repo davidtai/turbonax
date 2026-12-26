@@ -19,7 +19,7 @@ flowchart LR
 | 0 | `x_in` | device | RO | `bf16` | `[m_live, K]` row-contiguous |
 | 1 | `xq_out` | device | WO | `i8` | `[m_pad, K]` row-contiguous |
 | 2 | `xs_out` | device | WO | `f32` | `[m_pad, 2 * K / 64]` row-contiguous |
-| 3 | `params` | constant | RO | `LaneInt8QuantParams` | `{ m_live, m_pad, k_dim, tg_x }` (16 B) |
+| 3 | `params` | constant | RO | `LaneInt8QuantParams` | `{ m_live }` (4 B); model-fixed `k_dim`, `tg_x` via fail-closed `[[function_constant(17..18)]]` |
 
 ## Dispatch & Limits
 

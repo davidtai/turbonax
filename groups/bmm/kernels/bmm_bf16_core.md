@@ -28,7 +28,7 @@ flowchart LR
 | `w_in` | `bfloat16` | Logical `[B, N, K]` (`.nk`) or `[B, K, N]` (`.kn`) | Arbitrary 64-bit batch stride `w_sb`, 32-bit inner strides `w_s1`, `w_s2` (`0..2^31-1`). |
 | `y_out` | `bfloat16` / `float16` / `float32` | `[B, M, N]` (`.bmn`) or `[M, B * N]` (`.mbn`) | Contiguous via `y_sb` (64-bit) and `y_sr` (32-bit); must not alias `x_in` or `w_in`. |
 
-`Params` is `BmmBf16Params` (68 bytes, 17 `u32` scalars): `b_dim`, `m_dim`, `n_dim`, `k_dim`, `x_sb_{lo,hi}`, `x_sm`, `x_sk`, `w_sb_{lo,hi}`, `w_s1`, `w_s2`, `y_sb_{lo,hi}`, `y_sr`, `swz`, `order_2d`.
+`Params` is `BmmBf16Params` (12 bytes, 3 `u32` scalars): `m_dim`, `x_sb_{lo,hi}`. Model-fixed `n_dim`, `k_dim`, `x_sm`, `x_sk`, `w_sb_{lo,hi}`, `w_s1`, `w_s2`, `y_sr`, `swz`, `order_2d`, and `out_mbn` are bound via fail-closed Metal `[[function_constant(0..11)]]`s.
 
 ## Parts that can be swapped
 

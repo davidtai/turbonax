@@ -231,11 +231,7 @@ const VQMM_OUT_BF16 = [_]c.OperandDecl{
 const VQMM_OUT_F16 = [_]c.OperandDecl{
     .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
 };
-const VQMM_CORE_OPS = [_]c.OperandDecl{
-    .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
-    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
-    .{ .name = "gs_shift", .spec = .scalar_u32, .required = true },
-};
+const VQMM_CORE_OPS = [_]c.OperandDecl{};
 
 const vqmm_ld_b4_bf16 = makeLoaderNode("vqmm_ld_b4_bf16", "VqmmBits4Loader", VQMM_HDR, VT_BF16, &VQMM_IN_BF16);
 const vqmm_ld_b5_bf16 = makeLoaderNode("vqmm_ld_b5_bf16", "VqmmBits5Loader", VQMM_HDR, VT_BF16, &VQMM_IN_BF16);
@@ -393,12 +389,6 @@ const LANE_TILED_IN = [_]c.OperandDecl{
 };
 const LANE_CORE_OPS = [_]c.OperandDecl{
     .{ .name = "m_dim", .spec = .scalar_u32, .required = true },
-    .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
-    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
-    .{ .name = "sk", .spec = .scalar_u32, .required = true },
-    .{ .name = "sk_shift", .spec = .scalar_u32, .required = true },
-    .{ .name = "n_tot", .spec = .scalar_u32, .required = true },
-    .{ .name = "r0", .spec = .scalar_u32, .required = true },
 };
 const lane_st_bf16 = makeStoreNode("lane_st_bf16", "LaneQmmStoreBf16", LANE_NARROW_HDR, VT_BF16, &VQMM_OUT_BF16);
 
@@ -456,11 +446,6 @@ pub const graph_lane_coop_tiled_g64_t2_sk8 = makeLaneCoopGraph("lane_coop_tiled_
 
 const LANE_PREFILL_CORE_OPS = [_]c.OperandDecl{
     .{ .name = "m_dim", .spec = .scalar_u32, .required = true },
-    .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
-    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
-    .{ .name = "n_tot", .spec = .scalar_u32, .required = true },
-    .{ .name = "r0", .spec = .scalar_u32, .required = true },
-    .{ .name = "nt_shift", .spec = .scalar_u32, .required = true },
 };
 
 fn makeLanePrefillGraph(comptime id: []const u8, comptime sym: []const u8) tree.Graph {
@@ -487,9 +472,6 @@ const LANE_I8_QUANT_OUT = [_]c.OperandDecl{
 const LANE_I8_QUANT_CORE_OPS = [_]c.OperandDecl{
     .{ .name = "xs_out", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
     .{ .name = "m_live", .spec = .scalar_u32, .required = true },
-    .{ .name = "m_pad", .spec = .scalar_u32, .required = true },
-    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
-    .{ .name = "tg_x", .spec = .scalar_u32, .required = true },
 };
 const lane_i8_q_ld_b4 = makeLoaderNode("lane_i8_q_ld_b4", "LaneInt8QuantB4Loader", LANE_I8_QUANT_HDR, VT_BF16, &Q2I8_QUANT_IN_BF16);
 const lane_i8_q_ld_b68 = makeLoaderNode("lane_i8_q_ld_b68", "LaneInt8QuantB68Loader", LANE_I8_QUANT_HDR, VT_BF16, &Q2I8_QUANT_IN_BF16);
@@ -609,11 +591,11 @@ comptime {
     for (GRAPHS) |entry| {
         _ = tree.assertValidGraph(entry.graph, .fast_lossless, .metal);
     }
-    if (@sizeOf(VqmmNaxM16Params) != 12) @compileError("VqmmNaxM16Params size mismatch");
+    if (@sizeOf(VqmmNaxM16Params) != 4) @compileError("VqmmNaxM16Params size mismatch");
     if (@sizeOf(QmvNax2Params) != 12) @compileError("QmvNax2Params size mismatch");
     if (@sizeOf(Qmm2bQuantParams) != 12) @compileError("Qmm2bQuantParams size mismatch");
     if (@sizeOf(Qmm2bGemmParams) != 16) @compileError("Qmm2bGemmParams size mismatch");
-    if (@sizeOf(LaneQmmParams) != 28) @compileError("LaneQmmParams size mismatch");
-    if (@sizeOf(LanePrefillParams) != 24) @compileError("LanePrefillParams size mismatch");
-    if (@sizeOf(LaneInt8QuantParams) != 16) @compileError("LaneInt8QuantParams size mismatch");
+    if (@sizeOf(LaneQmmParams) != 4) @compileError("LaneQmmParams size mismatch");
+    if (@sizeOf(LanePrefillParams) != 4) @compileError("LanePrefillParams size mismatch");
+    if (@sizeOf(LaneInt8QuantParams) != 4) @compileError("LaneInt8QuantParams size mismatch");
 }
