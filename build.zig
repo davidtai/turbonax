@@ -522,8 +522,6 @@ pub fn build(b: *std.Build) void {
         });
     };
     const v1_kit_dir = b.option([]const u8, "v1-kit", "Optional local path to the pinned mlx_serve_kit directory for offline GDN L16 decode_replay gating (SHA-256 verified against kit digests.txt)");
-    const v1_dflash2_path_opt = b.option([]const u8, "v1-dflash2", "Path to verbatim served v1 dflash2.zig for PR #15 DFlash2 GPU parity/gate (SHA-256 verified)");
-    const v1_draft_overlap_path_opt = b.option([]const u8, "v1-draft-overlap", "Path to verbatim served v1 draft_overlap.zig for PR #15 overlap_verdict GPU parity/gate (SHA-256 verified)");
 
     const pr1_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_served_dispatch_gate.zig"),
@@ -1146,6 +1144,12 @@ pub fn build(b: *std.Build) void {
     pr14_gate_mod.addAnonymousImport("v1_qsa_metal", .{
         .root_source_file = b.path("src/attention/qsa.metal"),
     });
+    pr14_gate_mod.addAnonymousImport("qs_kernel_h", .{
+        .root_source_file = qs_dep.path("packages/groups/common/include/qs_kernel.h"),
+    });
+    pr14_gate_mod.addAnonymousImport("qsa_146_positive_control_metal", .{
+        .root_source_file = b.path("tests/fixtures/qsa_146_positive_control.metal"),
+    });
 
     const pr14_parity_test = addStrictTest(b, .{
         .name = "turbonax-pr14-mtp-verify-parity",
@@ -1170,6 +1174,32 @@ pub fn build(b: *std.Build) void {
     const run_pr14_gpu = b.addRunArtifact(pr14_abba_test);
     run_pr14_gpu.has_side_effects = true;
     gpu_pr14_gate_step.dependOn(&run_pr14_gpu.step);
+
+    const tree_dec_solo_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-tree-dec-solo-parity",
+        .root_module = pr14_gate_mod,
+        .filters = &.{"gpu-qsa-tree-dec-solo-parity:"},
+    });
+    const gpu_tree_dec_solo_parity_compile_step = b.step("gpu-qsa-tree-dec-solo-parity-compile", "Compile QSA TreeDecSoloMultiq W=2..8 0-ULP parity GPU gate");
+    gpu_tree_dec_solo_parity_compile_step.dependOn(&tree_dec_solo_parity_test.step);
+
+    const gpu_tree_dec_solo_parity_step = b.step("gpu-qsa-tree-dec-solo-parity", "Run QSA TreeDecSoloMultiq W=2..8 0-ULP parity vs v1 + f64 oracle + 2 GPU mutants");
+    const run_tree_dec_solo_parity = b.addRunArtifact(tree_dec_solo_parity_test);
+    run_tree_dec_solo_parity.has_side_effects = true;
+    gpu_tree_dec_solo_parity_step.dependOn(&run_tree_dec_solo_parity.step);
+
+    const tree_dec_solo_rep_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-tree-dec-solo-repeatability",
+        .root_module = pr14_gate_mod,
+        .filters = &.{"gpu-qsa-tree-dec-solo-repeatability:"},
+    });
+    const gpu_tree_dec_solo_rep_compile_step = b.step("gpu-qsa-tree-dec-solo-repeatability-parity-compile", "Compile QSA d2_rawml positive control (160 TGs) + TreeDecSoloMultiq w8/w6 (80/160/512 TGs) & DecodePartsTree (M=7,8) 999x repeatability GPU gate");
+    gpu_tree_dec_solo_rep_compile_step.dependOn(&tree_dec_solo_rep_test.step);
+
+    const gpu_tree_dec_solo_rep_step = b.step("gpu-qsa-tree-dec-solo-repeatability-parity", "Run QSA d2_rawml positive control (160 TGs) + TreeDecSoloMultiq w8/w6 (80/160/512 TGs) & DecodePartsTree (M=7,8) 999x repeatability GPU gate");
+    const run_tree_dec_solo_rep = b.addRunArtifact(tree_dec_solo_rep_test);
+    run_tree_dec_solo_rep.has_side_effects = true;
+    gpu_tree_dec_solo_rep_step.dependOn(&run_tree_dec_solo_rep.step);
 
     // Issue #38 speculative-verify vs sequential M=1 0-ULP GPU parity gate
     const issue38_gate_mod = b.createModule(.{
@@ -1197,16 +1227,7 @@ pub fn build(b: *std.Build) void {
     gpu_issue38_parity_step.dependOn(&run_issue38_parity.step);
 
     // PR #15 DFlash2 + M=4..8 MoE + GDN linear/tree verify + Q2 LM-head GPU gate
-    const v1_dflash2_wf = b.addWriteFiles();
-    const v1_dflash2_lazy: std.Build.LazyPath = if (v1_dflash2_path_opt) |p|
-        .{ .cwd_relative = p }
-    else
-        v1_dflash2_wf.add("empty_dflash2.zig", "");
-    const v1_draft_overlap_lazy: std.Build.LazyPath = if (v1_draft_overlap_path_opt) |p|
-        .{ .cwd_relative = p }
-    else
-        v1_dflash2_wf.add("empty_draft_overlap.zig", "");
-
+    // (100% self-contained: verbatim served 14487ec6 Metal snippets are SHA-256 pinned in tests/data/v1_dflash2_14487ec6/)
     const pr15_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_pr15_dflash2_verify_gate.zig"),
         .target = target,
@@ -1224,8 +1245,6 @@ pub fn build(b: *std.Build) void {
     pr15_gate_mod.addAnonymousImport("v1_epilogue_metal", .{ .root_source_file = b.path("src/qwen4/epilogue.metal") });
     pr15_gate_mod.addAnonymousImport("v1_hint8_decode_metal", .{ .root_source_file = b.path("src/w8a8/hint8_decode.metal") });
     pr15_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
-    pr15_gate_mod.addAnonymousImport("v1_dflash2_zig", .{ .root_source_file = v1_dflash2_lazy });
-    pr15_gate_mod.addAnonymousImport("v1_draft_overlap_zig", .{ .root_source_file = v1_draft_overlap_lazy });
 
     const pr15_parity_test = addStrictTest(b, .{
         .name = "turbonax-pr15-dflash2-verify-parity",
@@ -1704,6 +1723,35 @@ pub fn build(b: *std.Build) void {
     run_qsa_decode_batched_speed.has_side_effects = true;
     gpu_qsa_decode_batched_speed_step.dependOn(&run_qsa_decode_batched_speed.step);
 
+    // Function-constant specialization 0-ULP GPU parity, fail-closed refusal, and zero-request-compile proof (Tier 1 + Tier 2)
+    const fn_const_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_fn_const_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_quant", .module = quant_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
+        },
+    });
+    const fn_const_parity_test = addStrictTest(b, .{
+        .name = "turbonax-fn-const-parity",
+        .root_module = fn_const_parity_mod,
+        .filters = &.{"gpu-fn-const-parity:"},
+    });
+    const gpu_fn_const_compile_step = b.step("gpu-fn-const-compile", "Compile function-constant 0-ULP parity test without touching GPU");
+    gpu_fn_const_compile_step.dependOn(&b.addInstallArtifact(fn_const_parity_test, .{}).step);
+    const gpu_fn_const_parity_step = b.step("gpu-fn-const-parity", "Run function-constant 0-ULP GPU parity and fail-closed proof (Tier 1 + Tier 2)");
+    const run_fn_const_parity = b.addRunArtifact(fn_const_parity_test);
+    run_fn_const_parity.has_side_effects = true;
+    gpu_fn_const_parity_step.dependOn(&run_fn_const_parity.step);
+
     // Batched Tree/Linear Separate-KV Verify Sparse QSA Decode 0-ULP Parity Gate (M=2..8)
     const qsa_decode_tree_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qsa_decode_tree_parity.zig"),
@@ -1810,7 +1858,7 @@ pub fn build(b: *std.Build) void {
     const install_staging_ports_parity = b.addInstallArtifact(staging_ports_parity_test, .{});
     gpu_staging_ports_compile_step.dependOn(&install_staging_ports_parity.step);
 
-    const gpu_staging_ports_parity_step = b.step("gpu-qwen4-staging-ports-parity", "Run Qwen4 staging-retirement ports GPU f64/CPU oracle parity, DET5 200k hash build, and 7 core-math mutants");
+    const gpu_staging_ports_parity_step = b.step("gpu-qwen4-staging-ports-parity", "Run Qwen4 staging-retirement ports GPU 0-ULP b07cbc0f v1 anchor + oracle parity, DET5 200k hash build, and 12 GPU mutants");
     const run_staging_ports_parity = b.addRunArtifact(staging_ports_parity_test);
     run_staging_ports_parity.has_side_effects = true;
     gpu_staging_ports_parity_step.dependOn(&run_staging_ports_parity.step);
@@ -1891,6 +1939,25 @@ pub fn build(b: *std.Build) void {
         oq4e_verify_parity_mod,
     }) |gate_mod| {
         gate_mod.addImport("microbench_core", mb_core_mod);
+    }
+
+    // Host-only contract-vs-MSL/ticket verification for every hand-written reference launch in tests/
+    // (runs on CPU in `zig build test` and `zig build v2-test`, catching dtype/aliasing/ticket bugs before GPU runs).
+    inline for (.{
+        .{ "turbonax-prefill-shared-attn-host-test", prefill_shared_attn_gate_mod },
+        .{ "turbonax-oq4e-moe-decode-host-test", oq4e_moe_decode_gate_mod },
+        .{ "turbonax-nax-bf16-affine-host-test", nax_bf16_affine_gate_mod },
+        .{ "turbonax-bf16-moe-det-host-test", bf16_moe_det_gate_mod },
+        .{ "turbonax-nax-bf16-moe-prefill-host-test", nax_bf16_moe_prefill_gate_mod },
+    }) |entry| {
+        const ref_host_test = addStrictTest(b, .{
+            .name = entry[0],
+            .root_module = entry[1],
+            .filters = &.{"host:"},
+        });
+        const run_ref_host = b.addRunArtifact(ref_host_test);
+        v2_step.dependOn(&run_ref_host.step);
+        step.dependOn(&run_ref_host.step);
     }
 
     // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────

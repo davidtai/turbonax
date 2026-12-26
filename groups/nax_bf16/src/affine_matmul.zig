@@ -408,8 +408,8 @@ pub fn allServedBundles() []const qs.KernelBundle {
 
 // ── OpContract Declarations (fail-closed ticketed dispatch) ──
 
-const MatmulArg = enum { x_in, w_q, w_scales, w_biases, y_out };
-const SplitKAccumArg = enum { c_split, y_out };
+pub const MatmulArg = enum { x_in, w_q, w_scales, w_biases, y_out };
+pub const SplitKAccumArg = enum { c_split, y_out };
 
 fn roArg(comptime dt: op_contract.DType) op_contract.ArgContract(Route) {
     return .{
@@ -473,7 +473,7 @@ fn validateArgElems(comptime Arg: type) fn (*const op_contract.Facts(Arg), void)
     }.run;
 }
 
-const MATMUL_BF16_CONTRACT: op_contract.OpContract(MatmulArg, Route, void, void) = .{
+pub const MATMUL_BF16_CONTRACT: op_contract.OpContract(MatmulArg, Route, void, void) = .{
     .args = .init(.{
         .x_in = roArg(.bfloat16),
         .w_q = roArg(.uint32),
@@ -485,7 +485,7 @@ const MATMUL_BF16_CONTRACT: op_contract.OpContract(MatmulArg, Route, void, void)
     .dims = validateArgElems(MatmulArg),
 };
 
-const MATMUL_SPLITK_CONTRACT: op_contract.OpContract(MatmulArg, Route, void, void) = .{
+pub const MATMUL_SPLITK_CONTRACT: op_contract.OpContract(MatmulArg, Route, void, void) = .{
     .args = .init(.{
         .x_in = roArg(.bfloat16),
         .w_q = roArg(.uint32),
@@ -497,7 +497,7 @@ const MATMUL_SPLITK_CONTRACT: op_contract.OpContract(MatmulArg, Route, void, voi
     .dims = validateArgElems(MatmulArg),
 };
 
-const SPLITK_ACCUM_CONTRACT: op_contract.OpContract(SplitKAccumArg, Route, void, void) = .{
+pub const SPLITK_ACCUM_CONTRACT: op_contract.OpContract(SplitKAccumArg, Route, void, void) = .{
     .args = .init(.{
         .c_split = roArg(.float32),
         .y_out = woArg(.bfloat16),

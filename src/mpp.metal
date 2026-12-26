@@ -19,9 +19,9 @@
 //      the kernel writes NaN (TNX_NAN) to its outputs. It never drops elements without a sign.
 //   3. An unused element is skipped. It never gets a sentinel index.
 //   4. cooperative_tensor::store() writes only the used elements, so a full tile stored with it needs no check.
-// src/mpp_layout.zig checks every launched (descriptor, simdgroups, types) against the MPP map of the OS it runs on:
-// the used elements are exactly the M x N outputs, the capacity fits each kernel's CAP, and each hand-coded layout is
-// MPP's map.
+// At runtime, tnx_held_mask<CAP> catches get_capacity() > CAP and poisons outputs with TNX_NAN (rule 2).
+// No standalone v1 host layout probe remains after src/mpp_layout.zig was removed (#156); only
+// qsa_prefill_nax_i8_paired currently runs an in-kernel destination-layout check (`mpp_layout_ok`).
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
@@ -70,8 +70,8 @@ inline ulong tnx_held_mask(thread C& c, thread bool& over) {
 
 // TNX_FOR_HELD_IN(hm, CAP, c, i, row, col) body: TNX_FOR_HELD over elements 0 .. CAP - 1 (short i, a constant bound
 // the compiler can unroll: put `#pragma clang loop unroll(full)` before it), each with its bit of hm =
-// tnx_held_mask<CAP>(c', over), where c' is a destination of the same op and types as `c`, or one that src/mpp_layout.zig
-// shows has the same map.
+// tnx_held_mask<CAP>(c', over), where c' is a destination of the same op and types as `c` (or one with an identical
+// cooperative destination layout).
 #define TNX_FOR_HELD_IN(hm, CAP, c, i, row, col)                                            \
   for (short i = 0; i < short(CAP); ++i)                                                    \
     if (TNX_HELD_BIT(hm, i))                                                                \

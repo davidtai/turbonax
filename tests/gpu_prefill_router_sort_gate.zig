@@ -2995,8 +2995,8 @@ fn runAllCoreMathGpuMutants(
                     .patch = .{
                         .name = "L303_sg_rank_prefix",
                         .site_class = .indexing,
-                        .needle = "                for (uint g = 0u; g < sg; ++g) {\n                    r0 += metal::popcount(metal::atomic_load_explicit(&masks[g * 256u + ex0], metal::memory_order_relaxed));",
-                        .replacement = "                for (uint g = sg + 1u; g < 8u; ++g) {\n                    r0 += metal::popcount(metal::atomic_load_explicit(&masks[g * 256u + ex0], metal::memory_order_relaxed));",
+                        .needle = "            for (uint g = 0u; g < sg; ++g) {\n                r0 += metal::popcount(metal::atomic_load_explicit(&masks[g * 256u + ex0], metal::memory_order_relaxed));",
+                        .replacement = "            for (uint g = sg + 1u; g < 8u; ++g) {\n                r0 += metal::popcount(metal::atomic_load_explicit(&masks[g * 256u + ex0], metal::memory_order_relaxed));",
                     },
                     .killed_outputs = &.{
                         .{ .output_idx = 0, .min_kills = 4 },

@@ -107,15 +107,22 @@ const GemvMutCtx = struct {
 };
 
 fn dispatchGemvMut(ctx: *qs.Context, pso: qs.Pipeline, u: GemvMutCtx) !void {
+    const facts: qs.op_contract.Facts(nax_int8.dispatch.GemvArg) = .init(.{
+        .x_in = u.x_rot.facts(),
+        .w_q = u.wq.facts(),
+        .w_s = u.ws.facts(),
+        .y_out = u.y_v2.facts(),
+    });
+    const v = try qs.op_contract.validate(&nax_int8.dispatch.GEMV_CONTRACT, .metal, &facts, {});
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
+    try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(u.x_rot, 0);
     try enc.setTensorReadOnly(u.wq, 1);
     try enc.setTensorReadOnly(u.ws, 2);
     try enc.setTensor(u.y_v2, 3);
     try enc.setValue(nax_int8.graphs.GemvParams, &u.params, 4);
-    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, u.grid, u.tg);
+    try enc.launchThreadgroups(v.ticket(), u.grid, u.tg);
     enc.end();
     _ = try cb.commitAndWait();
 }

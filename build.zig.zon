@@ -28,8 +28,8 @@
         // Pinned Quicksilver runtime, op_contract (CBC), and quickgroup_fusion DAG compiler for v2 groups
         // (includes #1444 shared precompiled .metallib manifest API and runtime JIT tracking).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#42bdcdba9b4eb5b2ddd815d4fcff447fe2d76d3f",
-            .hash = "quicksilver-0.1.0-v3PSM-lt-wLutKz-8SU5Ti4dLQXLjQ-ISkPUD87CKWyr",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#99ede81d6d59699c6a379aa03e75a64cb838531f",
+            .hash = "quicksilver-0.1.0-v3PSM0iRrgKrJTh_VZKUPzgzLvWn-70hjiykhkLYaBNx",
         },
     },
 }
