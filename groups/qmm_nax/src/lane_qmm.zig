@@ -470,12 +470,12 @@ pub fn encodeLaneQmmPlain(
     });
     const d = v.dims;
     const bundle_idx = selectPlainBundleIdx(d.bits, d.gs, d.m > 16, d.coop, d.sk);
-    const fc_base: u32 = if (d.coop) 6 else 0;
+    const fc_base: u16 = if (d.coop) 6 else 0;
     var fc: qs.FnConstants = .none;
-    fc.putInt32(fc_base + 0, @intCast(d.n));
-    fc.putInt32(fc_base + 1, @intCast(d.k));
-    fc.putUint32(fc_base + 2, d.sk);
-    fc.putUint32(fc_base + 3, skShift(d.sk));
+    try fc.putInt32(fc_base + 0, @intCast(d.n));
+    try fc.putInt32(fc_base + 1, @intCast(d.k));
+    try fc.putUint32(fc_base + 2, d.sk);
+    try fc.putUint32(fc_base + 3, skShift(d.sk));
     const pso = try compilePipelineFc(dev, pcache, allServedBundles()[bundle_idx], &fc);
     const width: u32 = if (d.coop) 64 else 32;
     const tg_x = width * d.sk;
@@ -615,14 +615,14 @@ pub fn encodeLaneQmmTiled(
     const d = v.dims;
     if (d.lane_mode) {
         const bundle_idx = selectTiledLaneBundleIdx(d.bits, d.m > 16, d.coop, d.sk);
-        const fc_base: u32 = if (d.coop) 6 else 0;
+        const fc_base: u16 = if (d.coop) 6 else 0;
         var fc: qs.FnConstants = .none;
-        fc.putInt32(fc_base + 0, @intCast(d.n));
-        fc.putInt32(fc_base + 1, @intCast(d.k));
-        fc.putUint32(fc_base + 2, d.sk);
-        fc.putUint32(fc_base + 3, skShift(d.sk));
-        fc.putInt32(fc_base + 4, @intCast(d.n_tot));
-        fc.putInt32(fc_base + 5, @intCast(d.r0));
+        try fc.putInt32(fc_base + 0, @intCast(d.n));
+        try fc.putInt32(fc_base + 1, @intCast(d.k));
+        try fc.putUint32(fc_base + 2, d.sk);
+        try fc.putUint32(fc_base + 3, skShift(d.sk));
+        try fc.putInt32(fc_base + 4, @intCast(d.n_tot));
+        try fc.putInt32(fc_base + 5, @intCast(d.r0));
         const pso = try compilePipelineFc(dev, pcache, allServedBundles()[bundle_idx], &fc);
         const width: u32 = if (d.coop) 64 else 32;
         const tg_x = width * d.sk;
@@ -682,11 +682,11 @@ fn encodePrefillWithTicket(
     const bm: u32 = if (d.m <= 32) 32 else 64;
     const bundle_idx = selectPrefillBundleIdx(d.bits, bm == 64);
     var fc: qs.FnConstants = .none;
-    fc.putInt32(12, @intCast(d.n));
-    fc.putInt32(13, @intCast(d.k));
-    fc.putInt32(14, @intCast(d.n_tot));
-    fc.putInt32(15, @intCast(d.r0));
-    fc.putUint32(16, if (d.nt == 64) 6 else 5);
+    try fc.putInt32(12, @intCast(d.n));
+    try fc.putInt32(13, @intCast(d.k));
+    try fc.putInt32(14, @intCast(d.n_tot));
+    try fc.putInt32(15, @intCast(d.r0));
+    try fc.putUint32(16, if (d.nt == 64) 6 else 5);
     const pso = try compilePipelineFc(dev, pcache, allServedBundles()[bundle_idx], &fc);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
 
@@ -775,8 +775,8 @@ pub fn encodeLaneQmmInt8Quant(
     const d = v.dims;
     const bundle_idx = selectInt8QuantBundleIdx(d.bits);
     var fc: qs.FnConstants = .none;
-    fc.putInt32(17, @intCast(d.k));
-    fc.putUint32(18, d.tg_x);
+    try fc.putInt32(17, @intCast(d.k));
+    try fc.putUint32(18, d.tg_x);
     const pso = try compilePipelineFc(dev, pcache, allServedBundles()[bundle_idx], &fc);
     if (pso.max_tg_threads < d.tg_x) return error.OccupancyFloorViolated;
 
@@ -882,11 +882,11 @@ pub fn encodeLaneQmmInt8Prefill(
     const d = v.dims;
     const bundle_idx = selectInt8PrefillBundleIdx(d.bits);
     var fc: qs.FnConstants = .none;
-    fc.putInt32(19, @intCast(d.n));
-    fc.putInt32(20, @intCast(d.k));
-    fc.putInt32(21, @intCast(d.n_tot));
-    fc.putInt32(22, @intCast(d.r0));
-    fc.putUint32(23, if (d.nt == 64) 6 else 5);
+    try fc.putInt32(19, @intCast(d.n));
+    try fc.putInt32(20, @intCast(d.k));
+    try fc.putInt32(21, @intCast(d.n_tot));
+    try fc.putInt32(22, @intCast(d.r0));
+    try fc.putUint32(23, if (d.nt == 64) 6 else 5);
     const pso = try compilePipelineFc(dev, pcache, allServedBundles()[bundle_idx], &fc);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
 

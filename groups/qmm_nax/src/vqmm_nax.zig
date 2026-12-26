@@ -171,9 +171,9 @@ pub fn encodeVqmmNaxM16(
     const v = try op_contract.validate(&VQMM_CONTRACT, .metal, &facts, .{ .bits = spec.bits, .group_size = spec.group_size });
     const bundle_idx = selectBundleIdx(v.dims.bits, v.dims.is_f16);
     var fc: qs.FnConstants = .none;
-    fc.putInt32(0, @intCast(v.dims.n));
-    fc.putInt32(1, @intCast(v.dims.k));
-    fc.putUint32(2, v.dims.gs_shift);
+    try fc.putInt32(0, @intCast(v.dims.n));
+    try fc.putInt32(1, @intCast(v.dims.k));
+    try fc.putUint32(2, v.dims.gs_shift);
     const pso = try compilePipelineFc(dev, pcache, allServedBundles()[bundle_idx], &fc);
     if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
 
