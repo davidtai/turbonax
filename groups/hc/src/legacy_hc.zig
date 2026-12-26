@@ -81,6 +81,10 @@ fn validateSmallMNormQuant(
     if (xqf.shape[0] != m or xqf.shape[1] != K_DIM) return error.InvalidShape;
     if (xsf.shape[0] != NB_TOT or xsf.shape[1] != m) return error.InvalidShape;
 
+    if (!op_contract.isByteOffsetAligned(hif, 16) or !op_contract.isByteOffsetAligned(nwf, 16) or
+        !op_contract.isByteOffsetAligned(irf, 4) or !op_contract.isByteOffsetAligned(xqf, 8) or
+        !op_contract.isByteOffsetAligned(xsf, 4)) return error.InvalidShape;
+
     const has_pout = facts.get(.prev_out) != null;
     const has_pinj = facts.get(.prev_inj) != null;
     const has_hnext = facts.get(.h_next) != null;
@@ -92,6 +96,8 @@ fn validateSmallMNormQuant(
         if (pof.shape[0] != m or pof.shape[1] != HIDDEN) return error.InvalidShape;
         if (pif.shape[0] != m or pif.shape[1] != HC) return error.InvalidShape;
         if (hnf.shape[0] != m or hnf.shape[1] != HC or hnf.shape[2] != HIDDEN) return error.InvalidShape;
+        if (!op_contract.isByteOffsetAligned(pof, 16) or !op_contract.isByteOffsetAligned(pif, 2) or
+            !op_contract.isByteOffsetAligned(hnf, 16)) return error.InvalidShape;
     }
 
     const has_iw = facts.get(.inj_w) != null;
@@ -102,6 +108,7 @@ fn validateSmallMNormQuant(
         const ipf = facts.get(.inj_part).?;
         if (iwf.shape[0] != K_DIM or iwf.shape[1] != HC) return error.InvalidShape;
         if (ipf.shape[0] != HC or ipf.shape[1] != m or ipf.shape[2] != HC) return error.InvalidShape;
+        if (!op_contract.isByteOffsetAligned(iwf, 16) or !op_contract.isByteOffsetAligned(ipf, 4)) return error.InvalidShape;
     }
     const m64: u64 = m;
     return .{
@@ -263,6 +270,10 @@ fn validateSmallMDown(
     if (dqf.shape[0] != N_DOWN or dqf.shape[1] != K_DIM) return error.InvalidShape;
     if (dsf.shape[0] != NB_TOT or dsf.shape[1] != N_DOWN) return error.InvalidShape;
     if (dpf.shape[1] != m or dpf.shape[2] != N_DOWN) return error.InvalidShape;
+    const xs_align: usize = if ((m & 3) == 0 and m >= bm) 16 else 4;
+    if (!op_contract.isByteOffsetAligned(xqf, 16) or !op_contract.isByteOffsetAligned(xsf, xs_align) or
+        !op_contract.isByteOffsetAligned(dqf, 16) or !op_contract.isByteOffsetAligned(dsf, 16) or
+        !op_contract.isByteOffsetAligned(dpf, 16)) return error.InvalidShape;
     const m64: u64 = m;
     return .{
         .dims = .{ .m_rows = m, .split_k = sk, .bm = bm },
@@ -410,6 +421,8 @@ fn validateSmallMSilu(
     if (dpf.shape[2] != N_DOWN) return error.InvalidShape;
     if (aqf.shape[0] != m or aqf.shape[1] != N_DOWN) return error.InvalidShape;
     if (asf.shape[0] != m) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(dpf, 16) or !op_contract.isByteOffsetAligned(aqf, 8) or
+        !op_contract.isByteOffsetAligned(asf, 4)) return error.InvalidShape;
     const has_ip = facts.get(.inj_part) != null;
     const has_inj = facts.get(.inj) != null;
     if (has_ip != has_inj) return error.InvalidShape;
@@ -418,6 +431,7 @@ fn validateSmallMSilu(
         const inf = facts.get(.inj).?;
         if (ipf.shape[0] != HC or ipf.shape[1] != m or ipf.shape[2] != HC) return error.InvalidShape;
         if (inf.shape[0] != 1 or inf.shape[1] != m or inf.shape[2] != HC or inf.shape[3] != 1) return error.InvalidShape;
+        if (!op_contract.isByteOffsetAligned(ipf, 4) or !op_contract.isByteOffsetAligned(inf, 2)) return error.InvalidShape;
     }
     const m64: u64 = m;
     return .{
@@ -569,6 +583,10 @@ fn validateNormRotDown(
     if (n4f.shape[0] != m or n4f.shape[1] != HC or n4f.shape[2] != HIDDEN) return error.InvalidShape;
     if (dpf.shape[0] != m or dpf.shape[1] != HC or dpf.shape[2] != N_DOWN) return error.InvalidShape;
     if (ipf.shape[0] != m or ipf.shape[1] != HC or ipf.shape[2] != HC) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(hif, 16) or !op_contract.isByteOffsetAligned(nwf, 16) or
+        !op_contract.isByteOffsetAligned(dqf, 16) or !op_contract.isByteOffsetAligned(dsf, 4) or
+        !op_contract.isByteOffsetAligned(iwf, 16) or !op_contract.isByteOffsetAligned(n4f, 16) or
+        !op_contract.isByteOffsetAligned(dpf, 4) or !op_contract.isByteOffsetAligned(ipf, 4)) return error.InvalidShape;
     const has_pout = facts.get(.prev_out) != null;
     const has_pinj = facts.get(.prev_inj) != null;
     const has_hnext = facts.get(.h_next) != null;
@@ -580,6 +598,8 @@ fn validateNormRotDown(
         if (pof.shape[0] != m or pof.shape[1] != HIDDEN) return error.InvalidShape;
         if (pif.shape[0] != m or pif.shape[1] != HC) return error.InvalidShape;
         if (hnf.shape[0] != m or hnf.shape[1] != HC or hnf.shape[2] != HIDDEN) return error.InvalidShape;
+        if (!op_contract.isByteOffsetAligned(pof, 16) or !op_contract.isByteOffsetAligned(pif, 2) or
+            !op_contract.isByteOffsetAligned(hnf, 16)) return error.InvalidShape;
     }
     const m64: u64 = m;
     return .{
@@ -745,6 +765,9 @@ fn validateSiluRotUpMix2(
     if (usf.shape[0] != K_DIM) return error.InvalidShape;
     if (n4f.shape[1] != HC or n4f.shape[2] != HIDDEN) return error.InvalidShape;
     if (mxf.shape[0] != 1 or mxf.shape[1] != m or mxf.shape[2] != HIDDEN) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(dpf, 16) or !op_contract.isByteOffsetAligned(uqf, 16) or
+        !op_contract.isByteOffsetAligned(usf, 4) or !op_contract.isByteOffsetAligned(n4f, 2) or
+        !op_contract.isByteOffsetAligned(mxf, 2)) return error.InvalidShape;
     const has_ip = facts.get(.inj_part) != null;
     const has_inj = facts.get(.inj) != null;
     if (has_ip != has_inj) return error.InvalidShape;
@@ -753,6 +776,7 @@ fn validateSiluRotUpMix2(
         const inf = facts.get(.inj).?;
         if (ipf.shape[0] != m or ipf.shape[1] != HC or ipf.shape[2] != HC) return error.InvalidShape;
         if (inf.shape[0] != 1 or inf.shape[1] != m or inf.shape[2] != HC or inf.shape[3] != 1) return error.InvalidShape;
+        if (!op_contract.isByteOffsetAligned(ipf, 4) or !op_contract.isByteOffsetAligned(inf, 2)) return error.InvalidShape;
     }
     const m64: u64 = m;
     return .{
@@ -962,5 +986,132 @@ test "legacy_hc: contract validators accept served shapes and refuse bad boundar
         f_rem.set(.n4, common.makeFakeFacts(&.{ 5, HC, HIDDEN }, .bfloat16, 4));
         f_rem.set(.mixed, common.makeFakeFacts(&.{ 1, 5, HIDDEN }, .bfloat16, 5));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&SILU_ROT_UP_MIX2_CONTRACT, .metal, &f_rem, 4));
+    }
+}
+
+fn checkAlign(comptime ContractPtr: anytype, base: anytype, scalars: anytype, comptime arg: anytype, req: usize) !void {
+    var ok = base;
+    var ok_f = base.get(arg).?;
+    ok_f.byte_offset = req;
+    ok.set(arg, ok_f);
+    _ = try op_contract.validate(ContractPtr, .metal, &ok, scalars);
+
+    var bad = base;
+    var bad_f = base.get(arg).?;
+    bad_f.byte_offset = req / 2;
+    bad.set(arg, bad_f);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(ContractPtr, .metal, &bad, scalars));
+}
+
+test "legacy_hc: contract validators enforce byte_offset alignment per slot" {
+    // 1. SmallM Norm+Quant (all optional slots enabled)
+    {
+        const f = op_contract.Facts(SmallMNormQuantArg).init(.{
+            .h_in = common.makeFakeFacts(&.{ 32, HC, HIDDEN }, .bfloat16, 1),
+            .norm_w = common.makeFakeFacts(&.{ HC, HIDDEN }, .bfloat16, 2),
+            .inj_w = common.makeFakeFacts(&.{ K_DIM, HC }, .bfloat16, 3),
+            .prev_out = common.makeFakeFacts(&.{ 32, HIDDEN }, .bfloat16, 4),
+            .prev_inj = common.makeFakeFacts(&.{ 32, HC }, .bfloat16, 5),
+            .h_next = common.makeFakeFacts(&.{ 32, HC, HIDDEN }, .bfloat16, 6),
+            .inv_rms = common.makeFakeFacts(&.{ 32, HC }, .float32, 7),
+            .xq = common.makeFakeFacts(&.{ 32, K_DIM }, .int8, 8),
+            .xs = common.makeFakeFacts(&.{ NB_TOT, 32 }, .float32, 9),
+            .inj_part = common.makeFakeFacts(&.{ HC, 32, HC }, .float32, 10),
+        });
+        try checkAlign(&SMALLM_NORM_QUANT_CONTRACT, f, {}, .h_in, 16);
+        try checkAlign(&SMALLM_NORM_QUANT_CONTRACT, f, {}, .norm_w, 16);
+        try checkAlign(&SMALLM_NORM_QUANT_CONTRACT, f, {}, .inj_w, 16);
+        try checkAlign(&SMALLM_NORM_QUANT_CONTRACT, f, {}, .prev_out, 16);
+        try checkAlign(&SMALLM_NORM_QUANT_CONTRACT, f, {}, .prev_inj, 2);
+        try checkAlign(&SMALLM_NORM_QUANT_CONTRACT, f, {}, .h_next, 16);
+        try checkAlign(&SMALLM_NORM_QUANT_CONTRACT, f, {}, .inv_rms, 4);
+        try checkAlign(&SMALLM_NORM_QUANT_CONTRACT, f, {}, .xq, 8);
+        try checkAlign(&SMALLM_NORM_QUANT_CONTRACT, f, {}, .xs, 4);
+        try checkAlign(&SMALLM_NORM_QUANT_CONTRACT, f, {}, .inj_part, 4);
+    }
+    // 2. SmallM Down Split-K F16 (vec4 xs when m>=bm && (m&3)==0; scalar xs otherwise)
+    {
+        const f = op_contract.Facts(SmallMDownArg).init(.{
+            .xq = common.makeFakeFacts(&.{ 32, K_DIM }, .int8, 1),
+            .xs = common.makeFakeFacts(&.{ NB_TOT, 32 }, .float32, 2),
+            .down_q = common.makeFakeFacts(&.{ N_DOWN, K_DIM }, .int8, 3),
+            .down_s = common.makeFakeFacts(&.{ NB_TOT, N_DOWN }, .float32, 4),
+            .down_part = common.makeFakeFacts(&.{ 4, 32, N_DOWN }, .float16, 5),
+        });
+        try checkAlign(&SMALLM_DOWN_SPLITK_F16_CONTRACT, f, 32, .xq, 16);
+        try checkAlign(&SMALLM_DOWN_SPLITK_F16_CONTRACT, f, 32, .xs, 16);
+        try checkAlign(&SMALLM_DOWN_SPLITK_F16_CONTRACT, f, 32, .down_q, 16);
+        try checkAlign(&SMALLM_DOWN_SPLITK_F16_CONTRACT, f, 32, .down_s, 16);
+        try checkAlign(&SMALLM_DOWN_SPLITK_F16_CONTRACT, f, 32, .down_part, 16);
+
+        const f_small = op_contract.Facts(SmallMDownArg).init(.{
+            .xq = common.makeFakeFacts(&.{ 1, K_DIM }, .int8, 1),
+            .xs = common.makeFakeFacts(&.{ NB_TOT, 1 }, .float32, 2),
+            .down_q = common.makeFakeFacts(&.{ N_DOWN, K_DIM }, .int8, 3),
+            .down_s = common.makeFakeFacts(&.{ NB_TOT, N_DOWN }, .float32, 4),
+            .down_part = common.makeFakeFacts(&.{ 4, 1, N_DOWN }, .float16, 5),
+        });
+        try checkAlign(&SMALLM_DOWN_SPLITK_F16_CONTRACT, f_small, 32, .xs, 4);
+    }
+    // 3. SmallM SiLU+Quant-RF F16
+    {
+        const f = op_contract.Facts(SmallMSiluArg).init(.{
+            .down_part = common.makeFakeFacts(&.{ 4, 32, N_DOWN }, .float16, 1),
+            .inj_part = common.makeFakeFacts(&.{ HC, 32, HC }, .float32, 2),
+            .act_q = common.makeFakeFacts(&.{ 32, N_DOWN }, .int8, 3),
+            .act_s = common.makeFakeFacts(&.{32}, .float32, 4),
+            .inj = common.makeFakeFacts(&.{ 1, 32, HC, 1 }, .bfloat16, 5),
+        });
+        try checkAlign(&SMALLM_SILU_QUANT_RF_F16_CONTRACT, f, {}, .down_part, 16);
+        try checkAlign(&SMALLM_SILU_QUANT_RF_F16_CONTRACT, f, {}, .inj_part, 4);
+        try checkAlign(&SMALLM_SILU_QUANT_RF_F16_CONTRACT, f, {}, .act_q, 8);
+        try checkAlign(&SMALLM_SILU_QUANT_RF_F16_CONTRACT, f, {}, .act_s, 4);
+        try checkAlign(&SMALLM_SILU_QUANT_RF_F16_CONTRACT, f, {}, .inj, 2);
+    }
+    // 4. Norm+Rot+Down (with optional write slots)
+    {
+        const f = op_contract.Facts(NormRotDownArg).init(.{
+            .h_in = common.makeFakeFacts(&.{ 2, HC, HIDDEN }, .bfloat16, 1),
+            .norm_w = common.makeFakeFacts(&.{ HC, HIDDEN }, .bfloat16, 2),
+            .down_q = common.makeFakeFacts(&.{ N_DOWN, K_DIM }, .int8, 3),
+            .down_s = common.makeFakeFacts(&.{ NB_TOT, N_DOWN }, .float32, 4),
+            .inj_w = common.makeFakeFacts(&.{ K_DIM, HC }, .bfloat16, 5),
+            .prev_out = common.makeFakeFacts(&.{ 2, HIDDEN }, .bfloat16, 6),
+            .prev_inj = common.makeFakeFacts(&.{ 2, HC }, .bfloat16, 7),
+            .h_next = common.makeFakeFacts(&.{ 2, HC, HIDDEN }, .bfloat16, 8),
+            .n4 = common.makeFakeFacts(&.{ 2, HC, HIDDEN }, .bfloat16, 9),
+            .down_part = common.makeFakeFacts(&.{ 2, HC, N_DOWN }, .float32, 10),
+            .inj_part = common.makeFakeFacts(&.{ 2, HC, HC }, .float32, 11),
+        });
+        try checkAlign(&NORM_ROT_DOWN_CONTRACT, f, 2, .h_in, 16);
+        try checkAlign(&NORM_ROT_DOWN_CONTRACT, f, 2, .norm_w, 16);
+        try checkAlign(&NORM_ROT_DOWN_CONTRACT, f, 2, .down_q, 16);
+        try checkAlign(&NORM_ROT_DOWN_CONTRACT, f, 2, .down_s, 4);
+        try checkAlign(&NORM_ROT_DOWN_CONTRACT, f, 2, .inj_w, 16);
+        try checkAlign(&NORM_ROT_DOWN_CONTRACT, f, 2, .prev_out, 16);
+        try checkAlign(&NORM_ROT_DOWN_CONTRACT, f, 2, .prev_inj, 2);
+        try checkAlign(&NORM_ROT_DOWN_CONTRACT, f, 2, .h_next, 16);
+        try checkAlign(&NORM_ROT_DOWN_CONTRACT, f, 2, .n4, 16);
+        try checkAlign(&NORM_ROT_DOWN_CONTRACT, f, 2, .down_part, 4);
+        try checkAlign(&NORM_ROT_DOWN_CONTRACT, f, 2, .inj_part, 4);
+    }
+    // 5. SiLU+Rot+Up+Mix2 (with optional inj slots)
+    {
+        const f = op_contract.Facts(SiluRotUpMix2Arg).init(.{
+            .down_part = common.makeFakeFacts(&.{ 4, HC, N_DOWN }, .float32, 1),
+            .up_q = common.makeFakeFacts(&.{ K_DIM, N_DOWN }, .int8, 2),
+            .up_s = common.makeFakeFacts(&.{K_DIM}, .float32, 3),
+            .n4 = common.makeFakeFacts(&.{ 4, HC, HIDDEN }, .bfloat16, 4),
+            .inj_part = common.makeFakeFacts(&.{ 4, HC, HC }, .float32, 5),
+            .mixed = common.makeFakeFacts(&.{ 1, 4, HIDDEN }, .bfloat16, 6),
+            .inj = common.makeFakeFacts(&.{ 1, 4, HC, 1 }, .bfloat16, 7),
+        });
+        try checkAlign(&SILU_ROT_UP_MIX2_CONTRACT, f, 4, .down_part, 16);
+        try checkAlign(&SILU_ROT_UP_MIX2_CONTRACT, f, 4, .up_q, 16);
+        try checkAlign(&SILU_ROT_UP_MIX2_CONTRACT, f, 4, .up_s, 4);
+        try checkAlign(&SILU_ROT_UP_MIX2_CONTRACT, f, 4, .n4, 2);
+        try checkAlign(&SILU_ROT_UP_MIX2_CONTRACT, f, 4, .inj_part, 4);
+        try checkAlign(&SILU_ROT_UP_MIX2_CONTRACT, f, 4, .mixed, 2);
+        try checkAlign(&SILU_ROT_UP_MIX2_CONTRACT, f, 4, .inj, 2);
     }
 }

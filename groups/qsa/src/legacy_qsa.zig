@@ -123,6 +123,11 @@ fn validateQkvPrepDims(
     if (ovf.shape[1] != hk or ovf.shape[2] != seq_len or ovf.shape[3] != lg.HEAD_DIM) return error.InvalidShape;
     if (qpf.strides[1] < 0 or qpf.strides[2] < 0 or kpf.strides[1] < 0 or kpf.strides[2] < 0 or
         vpf.strides[1] < 0 or vpf.strides[2] < 0 or qwf.strides[0] < 0 or kwf.strides[0] < 0) return error.InvalidShape;
+    // Inputs guard 8B/16B vector loads at runtime (2B bfloat fallback); outputs write vec<bfloat,4> (8B).
+    if (!op_contract.isByteOffsetAligned(qpf, 2) or !op_contract.isByteOffsetAligned(kpf, 2) or
+        !op_contract.isByteOffsetAligned(vpf, 2) or !op_contract.isByteOffsetAligned(qwf, 2) or
+        !op_contract.isByteOffsetAligned(kwf, 2) or !op_contract.isByteOffsetAligned(oqf, 8) or
+        !op_contract.isByteOffsetAligned(okf, 8) or !op_contract.isByteOffsetAligned(ovf, 8)) return error.InvalidShape;
 
     return .{
         .dims = .{
@@ -296,6 +301,10 @@ fn validateSmallSPartsDims(
     if (vf.shape[1] != hk or vf.shape[2] != k_len or bf.shape[1] != q_len) return error.InvalidShape;
     if (af.shape[0] != hq or af.shape[1] != q_len or af.shape[2] != 16 or af.shape[3] != lg.HEAD_DIM) return error.InvalidShape;
     if (mf.shape[0] != hq or mf.shape[1] != q_len or mf.shape[2] != 16 or mf.shape[3] != 2) return error.InvalidShape;
+    // q/k/v guard 16B vector loads at runtime (2B bfloat fallback); blocks/pacc/pml are scalar 4B.
+    if (!op_contract.isByteOffsetAligned(qf, 2) or !op_contract.isByteOffsetAligned(kf, 2) or
+        !op_contract.isByteOffsetAligned(vf, 2) or !op_contract.isByteOffsetAligned(bf, 4) or
+        !op_contract.isByteOffsetAligned(af, 4) or !op_contract.isByteOffsetAligned(mf, 4)) return error.InvalidShape;
     return .{
         .dims = .{
             .q_len = q_len,
@@ -485,6 +494,12 @@ fn validateTreeDecDims(
     if (opts.tree_mode and amf.shape[0] < q_len) return error.InvalidShape;
     if (af.shape[0] != hq or af.shape[1] != q_len or af.shape[2] != opts.ns or af.shape[3] != lg.HEAD_DIM) return error.InvalidShape;
     if (mf.shape[0] != hq or mf.shape[1] != q_len or mf.shape[2] != opts.ns or mf.shape[3] != 2) return error.InvalidShape;
+    // q/hk/hv/nk/nv guard 16B loads at runtime (2B bfloat fallback); pacc writes float4 (16B).
+    if (!op_contract.isByteOffsetAligned(qf, 2) or !op_contract.isByteOffsetAligned(hkf, 2) or
+        !op_contract.isByteOffsetAligned(hvf, 2) or !op_contract.isByteOffsetAligned(nkf, 2) or
+        !op_contract.isByteOffsetAligned(nvf, 2) or !op_contract.isByteOffsetAligned(bf, 4) or
+        !op_contract.isByteOffsetAligned(amf, 4) or !op_contract.isByteOffsetAligned(af, 16) or
+        !op_contract.isByteOffsetAligned(mf, 4)) return error.InvalidShape;
 
     return .{
         .dims = .{
@@ -681,6 +696,11 @@ fn validateDenseCausalDims(
     if (vmf.shape[1] != hkv or vmf.shape[2] != lg.HEAD_DIM) return error.InvalidShape;
     if (of.shape[1] != hq or of.shape[2] != q_len) return error.InvalidShape;
     if (qsf.shape[0] != @as(i32, @intCast(hq * q_len)) or ksf.shape[0] != @as(i32, @intCast(hkv * k_len))) return error.InvalidShape;
+    // q_q reads uint4 (16B), k_q/v_q read char4 (4B), out writes vec<bfloat,4> (8B).
+    if (!op_contract.isByteOffsetAligned(qqf, 16) or !op_contract.isByteOffsetAligned(qsf, 4) or
+        !op_contract.isByteOffsetAligned(kqf, 4) or !op_contract.isByteOffsetAligned(ksf, 4) or
+        !op_contract.isByteOffsetAligned(vqf, 4) or !op_contract.isByteOffsetAligned(vmf, 4) or
+        !op_contract.isByteOffsetAligned(of, 8)) return error.InvalidShape;
     return .{
         .dims = .{
             .q_len = q_len,
@@ -847,5 +867,106 @@ test "legacy_qsa: contract validators accept served shapes and refuse bad bounda
         });
         _ = try op_contract.validate(&DENSE_CAUSAL_CONTRACT, .metal, &fd, .{ .offset = 0, .scale = 0.0625 });
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_CAUSAL_CONTRACT, .metal, &fd, .{ .offset = 1, .scale = 0.0625 }));
+    }
+}
+
+fn checkAlign(comptime ContractPtr: anytype, base: anytype, scalars: anytype, comptime arg: anytype, req: usize) !void {
+    var ok = base;
+    var ok_f = base.get(arg).?;
+    ok_f.byte_offset = req;
+    ok.set(arg, ok_f);
+    _ = try op_contract.validate(ContractPtr, .metal, &ok, scalars);
+
+    var bad = base;
+    var bad_f = base.get(arg).?;
+    bad_f.byte_offset = req / 2;
+    bad.set(arg, bad_f);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(ContractPtr, .metal, &bad, scalars));
+}
+
+test "legacy_qsa: contract validators enforce byte_offset alignment per slot" {
+    // 1. L222
+    {
+        const f = op_contract.Facts(QkvPrepArg).init(.{
+            .q_proj = fakeFacts(&.{ 1, 4, 16 * 512 }, .bfloat16, 1),
+            .k_proj = fakeFacts(&.{ 1, 4, 2 * 256 }, .bfloat16, 2),
+            .v_proj = fakeFacts(&.{ 1, 4, 2 * 256 }, .bfloat16, 3),
+            .qw = fakeFacts(&.{256}, .bfloat16, 4),
+            .kw = fakeFacts(&.{256}, .bfloat16, 5),
+            .oq = fakeFacts(&.{ 1, 16, 4, 256 }, .bfloat16, 6),
+            .ok = fakeFacts(&.{ 1, 2, 4, 256 }, .bfloat16, 7),
+            .ov = fakeFacts(&.{ 1, 2, 4, 256 }, .bfloat16, 8),
+        });
+        const opts: QkvPrepOpts = .{ .rope_dim = 64, .rope_theta = 10000.0, .eps = 1e-6 };
+        try checkAlign(&QKV_PREP_BF16_CONTRACT, f, opts, .q_proj, 2);
+        try checkAlign(&QKV_PREP_BF16_CONTRACT, f, opts, .k_proj, 2);
+        try checkAlign(&QKV_PREP_BF16_CONTRACT, f, opts, .v_proj, 2);
+        try checkAlign(&QKV_PREP_BF16_CONTRACT, f, opts, .qw, 2);
+        try checkAlign(&QKV_PREP_BF16_CONTRACT, f, opts, .kw, 2);
+        try checkAlign(&QKV_PREP_BF16_CONTRACT, f, opts, .oq, 8);
+        try checkAlign(&QKV_PREP_BF16_CONTRACT, f, opts, .ok, 8);
+        try checkAlign(&QKV_PREP_BF16_CONTRACT, f, opts, .ov, 8);
+    }
+    // 2. L353
+    {
+        const f = op_contract.Facts(SmallSPartsArg).init(.{
+            .q = fakeFacts(&.{ 1, 16, 3, 256 }, .bfloat16, 1),
+            .k = fakeFacts(&.{ 1, 2, 64, 256 }, .bfloat16, 2),
+            .v = fakeFacts(&.{ 1, 2, 64, 256 }, .bfloat16, 3),
+            .blocks = fakeFacts(&.{ 1, 3, 16 }, .int32, 4),
+            .pacc = fakeFacts(&.{ 16, 3, 16, 256 }, .float32, 5),
+            .pml = fakeFacts(&.{ 16, 3, 16, 2 }, .float32, 6),
+        });
+        const opts: SmallSPartsOpts = .{ .ratio = 4, .scale = 0.0625 };
+        try checkAlign(&SMALL_S_PARTS_CONTRACT, f, opts, .q, 2);
+        try checkAlign(&SMALL_S_PARTS_CONTRACT, f, opts, .k, 2);
+        try checkAlign(&SMALL_S_PARTS_CONTRACT, f, opts, .v, 2);
+        try checkAlign(&SMALL_S_PARTS_CONTRACT, f, opts, .blocks, 4);
+        try checkAlign(&SMALL_S_PARTS_CONTRACT, f, opts, .pacc, 4);
+        try checkAlign(&SMALL_S_PARTS_CONTRACT, f, opts, .pml, 4);
+    }
+    // 3. L275
+    {
+        const f = op_contract.Facts(TreeDecArg).init(.{
+            .q = fakeFacts(&.{ 1, 16, 1, 256 }, .bfloat16, 1),
+            .hk = fakeFacts(&.{ 1, 2, 64, 256 }, .bfloat16, 2),
+            .hv = fakeFacts(&.{ 1, 2, 64, 256 }, .bfloat16, 3),
+            .nk = fakeFacts(&.{ 1, 2, 4, 256 }, .bfloat16, 4),
+            .nv = fakeFacts(&.{ 1, 2, 4, 256 }, .bfloat16, 5),
+            .blocks = fakeFacts(&.{ 1, 1, 16 }, .int32, 6),
+            .anc_mask = fakeFacts(&.{4}, .uint32, 7),
+            .pacc = fakeFacts(&.{ 16, 1, 65, 256 }, .float32, 8),
+            .pml = fakeFacts(&.{ 16, 1, 65, 2 }, .float32, 9),
+        });
+        const opts: TreeDecOpts = .{ .p0 = 64, .ratio = 4, .scale = 0.0625, .ns = 65, .ch = 32, .tree_mode = true };
+        try checkAlign(&TREE_DEC_PARTS_CONTRACT, f, opts, .q, 2);
+        try checkAlign(&TREE_DEC_PARTS_CONTRACT, f, opts, .hk, 2);
+        try checkAlign(&TREE_DEC_PARTS_CONTRACT, f, opts, .hv, 2);
+        try checkAlign(&TREE_DEC_PARTS_CONTRACT, f, opts, .nk, 2);
+        try checkAlign(&TREE_DEC_PARTS_CONTRACT, f, opts, .nv, 2);
+        try checkAlign(&TREE_DEC_PARTS_CONTRACT, f, opts, .blocks, 4);
+        try checkAlign(&TREE_DEC_PARTS_CONTRACT, f, opts, .anc_mask, 4);
+        try checkAlign(&TREE_DEC_PARTS_CONTRACT, f, opts, .pacc, 16);
+        try checkAlign(&TREE_DEC_PARTS_CONTRACT, f, opts, .pml, 4);
+    }
+    // 4. L760
+    {
+        const fd = op_contract.Facts(DenseCausalArg).init(.{
+            .q_q = fakeFacts(&.{ 1, 16, 64, 256 }, .int8, 1),
+            .q_s = fakeFacts(&.{16 * 64}, .float32, 2),
+            .k_q = fakeFacts(&.{ 1, 2, 64, 256 }, .int8, 3),
+            .k_s = fakeFacts(&.{2 * 64}, .float32, 4),
+            .v_q = fakeFacts(&.{ 1, 2, 64, 256 }, .int8, 5),
+            .vm = fakeFacts(&.{ 1, 2, 256 }, .float32, 6),
+            .out = fakeFacts(&.{ 1, 16, 64, 256 }, .bfloat16, 7),
+        });
+        const opts: DenseCausalOpts = .{ .offset = 0, .scale = 0.0625 };
+        try checkAlign(&DENSE_CAUSAL_CONTRACT, fd, opts, .q_q, 16);
+        try checkAlign(&DENSE_CAUSAL_CONTRACT, fd, opts, .q_s, 4);
+        try checkAlign(&DENSE_CAUSAL_CONTRACT, fd, opts, .k_q, 4);
+        try checkAlign(&DENSE_CAUSAL_CONTRACT, fd, opts, .k_s, 4);
+        try checkAlign(&DENSE_CAUSAL_CONTRACT, fd, opts, .v_q, 4);
+        try checkAlign(&DENSE_CAUSAL_CONTRACT, fd, opts, .vm, 4);
+        try checkAlign(&DENSE_CAUSAL_CONTRACT, fd, opts, .out, 8);
     }
 }

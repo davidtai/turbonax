@@ -95,6 +95,8 @@ fn validateAddSharedDims(
     if (k != graphs.SUPPORTED_K_OUT) return error.InvalidShape;
     if (sf.shape[0] != m or sf.shape[1] != k or of.shape[0] != m or of.shape[1] != k) return error.InvalidShape;
     if (gf.shape[0] != m) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(rf, 16) or !op_contract.isByteOffsetAligned(sf, 16) or
+        !op_contract.isByteOffsetAligned(gf, 2) or !op_contract.isByteOffsetAligned(of, 16)) return error.InvalidShape;
     return .{
         .dims = .{ .m_rows = m, .k_dim = k },
         .elems = .init(.{
@@ -188,6 +190,9 @@ fn validateGatherXDims(
     const p = try op_contract.checkedPosDimU32(rf.shape[0]);
     if (k != graphs.SUPPORTED_K_OUT or kg != graphs.SUPPORTED_K_OUT / 256 or xsf.shape[1] != m) return error.InvalidShape;
     if (xqsf.shape[0] != p or xqsf.shape[1] != k or xssf.shape[0] != kg or xssf.shape[1] != p) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(xqf, 16) or !op_contract.isByteOffsetAligned(xsf, 4) or
+        !op_contract.isByteOffsetAligned(rf, 4) or !op_contract.isByteOffsetAligned(xqsf, 16) or
+        !op_contract.isByteOffsetAligned(xssf, 4)) return error.InvalidShape;
     return .{
         .dims = .{ .total_pairs = p, .k_dim = k, .kg = kg, .m_rows = m },
         .elems = .init(.{
@@ -282,6 +287,8 @@ fn validateSwigluQuantDims(
     if (inter != graphs.SUPPORTED_INTER) return error.InvalidShape;
     if (yf.shape[1] != @as(i32, @intCast(2 * inter)) or aqf.shape[0] != rows) return error.InvalidShape;
     if (asf.shape[0] != @as(i32, @intCast(inter / 256)) or asf.shape[1] != rows) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(yf, 16) or !op_contract.isByteOffsetAligned(aqf, 8) or
+        !op_contract.isByteOffsetAligned(asf, 4)) return error.InvalidShape;
     return .{
         .dims = .{ .total_rows = rows, .inter = inter },
         .elems = .init(.{
@@ -385,6 +392,10 @@ fn validateCoopS1PreDims(
     if (tf.shape[0] < max_tiles or tf.shape[1] != 4 or tcf.shape[0] < 1) return error.InvalidShape;
     if (aqf.shape[0] != rows or aqf.shape[1] != inter) return error.InvalidShape;
     if (asf.shape[0] != inter / 256 or asf.shape[1] != rows) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(xqf, 16) or !op_contract.isByteOffsetAligned(wf, 16) or
+        !op_contract.isByteOffsetAligned(xsf, 4) or !op_contract.isByteOffsetAligned(wsf, 16) or
+        !op_contract.isByteOffsetAligned(tf, 16) or !op_contract.isByteOffsetAligned(tcf, 4) or
+        !op_contract.isByteOffsetAligned(aqf, 8) or !op_contract.isByteOffsetAligned(asf, 4)) return error.InvalidShape;
     return .{
         .dims = .{ .total_rows = rows, .xs_rows = rows },
         .elems = .init(.{
@@ -509,6 +520,11 @@ fn validateRegdirS1Dims(
     if (wsf.shape[0] != n_exp or wsf.shape[1] != 2 * inter or wsf.shape[2] != kg) return error.InvalidShape;
     if (tf.shape[0] < max_tiles or tf.shape[1] != 4 or tmf.shape[0] < 2) return error.InvalidShape;
     if (af.shape[0] != pairs or af.shape[1] != inter) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(xqf, 4) or !op_contract.isByteOffsetAligned(wqf, 16) or
+        !op_contract.isByteOffsetAligned(wmf, 8) or !op_contract.isByteOffsetAligned(xsf, 4) or
+        !op_contract.isByteOffsetAligned(wsf, 4) or !op_contract.isByteOffsetAligned(tf, 16) or
+        !op_contract.isByteOffsetAligned(tmf, 4) or !op_contract.isByteOffsetAligned(rf, 4) or
+        !op_contract.isByteOffsetAligned(af, 8)) return error.InvalidShape;
     return .{
         .dims = .{ .xs_rows = m },
         .elems = .init(.{
@@ -639,6 +655,11 @@ fn validateRegdirS2Dims(
     if (tf.shape[0] < max_tiles or tf.shape[1] != 4 or tmf.shape[0] < 2) return error.InvalidShape;
     if (spf.shape[0] != pairs or scf.shape[0] != pairs) return error.InvalidShape;
     if (yf.shape[0] != pairs or yf.shape[1] != n_out) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(aqf, 4) or !op_contract.isByteOffsetAligned(wqf, 16) or
+        !op_contract.isByteOffsetAligned(wmf, 8) or !op_contract.isByteOffsetAligned(asf, 4) or
+        !op_contract.isByteOffsetAligned(wsf, 4) or !op_contract.isByteOffsetAligned(tf, 16) or
+        !op_contract.isByteOffsetAligned(tmf, 4) or !op_contract.isByteOffsetAligned(spf, 4) or
+        !op_contract.isByteOffsetAligned(scf, 2) or !op_contract.isByteOffsetAligned(yf, 8)) return error.InvalidShape;
     return .{
         .dims = .{ .as_stride = pairs },
         .elems = .init(.{
@@ -829,5 +850,130 @@ test "legacy_moe: contract validators accept served shapes and refuse bad bounda
         });
         _ = try op_contract.validate(&REGDIR_S2_CONTRACT, .metal, &f, 8);
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&REGDIR_S2_CONTRACT, .metal, &f, 0));
+    }
+}
+
+fn checkAlign(comptime ContractPtr: anytype, base: anytype, scalars: anytype, comptime arg: anytype, req: usize) !void {
+    var ok = base;
+    var ok_f = base.get(arg).?;
+    ok_f.byte_offset = req;
+    ok.set(arg, ok_f);
+    _ = try op_contract.validate(ContractPtr, .metal, &ok, scalars);
+
+    var bad = base;
+    var bad_f = base.get(arg).?;
+    bad_f.byte_offset = req / 2;
+    bad.set(arg, bad_f);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(ContractPtr, .metal, &bad, scalars));
+}
+
+test "legacy_moe: contract validators enforce byte_offset alignment per slot" {
+    // 1. L366
+    {
+        const f = op_contract.Facts(AddSharedArg).init(.{
+            .routed = fakeFacts(&.{ 8, 2048 }, .float32, 1),
+            .shared = fakeFacts(&.{ 8, 2048 }, .bfloat16, 2),
+            .gate = fakeFacts(&.{8}, .bfloat16, 3),
+            .out = fakeFacts(&.{ 8, 2048 }, .bfloat16, 4),
+        });
+        try checkAlign(&ADD_SHARED_CONTRACT, f, {}, .routed, 16);
+        try checkAlign(&ADD_SHARED_CONTRACT, f, {}, .shared, 16);
+        try checkAlign(&ADD_SHARED_CONTRACT, f, {}, .gate, 2);
+        try checkAlign(&ADD_SHARED_CONTRACT, f, {}, .out, 16);
+    }
+    // 2. L368
+    {
+        const f = op_contract.Facts(GatherXArg).init(.{
+            .xq = fakeFacts(&.{ 8, 2048 }, .int8, 1),
+            .xs = fakeFacts(&.{ 8, 8 }, .float32, 2),
+            .rmap = fakeFacts(&.{64}, .uint32, 3),
+            .xq_s = fakeFacts(&.{ 64, 2048 }, .int8, 4),
+            .xs_s = fakeFacts(&.{ 8, 64 }, .float32, 5),
+        });
+        try checkAlign(&GATHER_X_CONTRACT, f, {}, .xq, 16);
+        try checkAlign(&GATHER_X_CONTRACT, f, {}, .xs, 4);
+        try checkAlign(&GATHER_X_CONTRACT, f, {}, .rmap, 4);
+        try checkAlign(&GATHER_X_CONTRACT, f, {}, .xq_s, 16);
+        try checkAlign(&GATHER_X_CONTRACT, f, {}, .xs_s, 4);
+    }
+    // 3. L370
+    {
+        const f = op_contract.Facts(SwigluQuantArg).init(.{
+            .y1 = fakeFacts(&.{ 64, 1024 }, .bfloat16, 1),
+            .act_q = fakeFacts(&.{ 64, 512 }, .int8, 2),
+            .act_s = fakeFacts(&.{ 2, 64 }, .float32, 3),
+        });
+        try checkAlign(&SWIGLU_QUANT_CONTRACT, f, {}, .y1, 16);
+        try checkAlign(&SWIGLU_QUANT_CONTRACT, f, {}, .act_q, 8);
+        try checkAlign(&SWIGLU_QUANT_CONTRACT, f, {}, .act_s, 4);
+    }
+    // 4. L367
+    {
+        const f = op_contract.Facts(CoopS1PreArg).init(.{
+            .xq = fakeFacts(&.{ 64, 2048 }, .int8, 1),
+            .w_gu = fakeFacts(&.{ 4, 1024, 2048 }, .int8, 2),
+            .xs = fakeFacts(&.{ 8, 64 }, .float32, 3),
+            .ws_gu = fakeFacts(&.{ 4, 1024, 8 }, .float32, 4),
+            .tiles = fakeFacts(&.{ 4, 4 }, .uint32, 5),
+            .tcount = fakeFacts(&.{1}, .uint32, 6),
+            .act_q = fakeFacts(&.{ 64, 512 }, .int8, 7),
+            .act_s = fakeFacts(&.{ 2, 64 }, .float32, 8),
+        });
+        try checkAlign(&COOP_S1_PRE_CONTRACT, f, 4, .xq, 16);
+        try checkAlign(&COOP_S1_PRE_CONTRACT, f, 4, .w_gu, 16);
+        try checkAlign(&COOP_S1_PRE_CONTRACT, f, 4, .xs, 4);
+        try checkAlign(&COOP_S1_PRE_CONTRACT, f, 4, .ws_gu, 16);
+        try checkAlign(&COOP_S1_PRE_CONTRACT, f, 4, .tiles, 16);
+        try checkAlign(&COOP_S1_PRE_CONTRACT, f, 4, .tcount, 4);
+        try checkAlign(&COOP_S1_PRE_CONTRACT, f, 4, .act_q, 8);
+        try checkAlign(&COOP_S1_PRE_CONTRACT, f, 4, .act_s, 4);
+    }
+    // 5. L277
+    {
+        const f = op_contract.Facts(RegdirS1Arg).init(.{
+            .xq = fakeFacts(&.{ 28, 2048 }, .int8, 1),
+            .w_q = fakeFacts(&.{ 4, 1024, 1024 }, .uint8, 2),
+            .w_m = fakeFacts(&.{ 4, 1024, 8 }, .uint64, 3),
+            .xs = fakeFacts(&.{ 8, 28 }, .float32, 4),
+            .ws = fakeFacts(&.{ 4, 1024, 8 }, .float32, 5),
+            .tiles = fakeFacts(&.{ 8, 4 }, .uint32, 6),
+            .tile_meta = fakeFacts(&.{4}, .uint32, 7),
+            .rmap = fakeFacts(&.{224}, .uint32, 8),
+            .act_sw = fakeFacts(&.{ 224, 512 }, .bfloat16, 9),
+        });
+        try checkAlign(&REGDIR_S1_CONTRACT, f, 8, .xq, 4);
+        try checkAlign(&REGDIR_S1_CONTRACT, f, 8, .w_q, 16);
+        try checkAlign(&REGDIR_S1_CONTRACT, f, 8, .w_m, 8);
+        try checkAlign(&REGDIR_S1_CONTRACT, f, 8, .xs, 4);
+        try checkAlign(&REGDIR_S1_CONTRACT, f, 8, .ws, 4);
+        try checkAlign(&REGDIR_S1_CONTRACT, f, 8, .tiles, 16);
+        try checkAlign(&REGDIR_S1_CONTRACT, f, 8, .tile_meta, 4);
+        try checkAlign(&REGDIR_S1_CONTRACT, f, 8, .rmap, 4);
+        try checkAlign(&REGDIR_S1_CONTRACT, f, 8, .act_sw, 8);
+    }
+    // 6. L278
+    {
+        const f = op_contract.Facts(RegdirS2Arg).init(.{
+            .act_q = fakeFacts(&.{ 224, 512 }, .int8, 1),
+            .w_dn_q = fakeFacts(&.{ 4, 2048, 256 }, .uint8, 2),
+            .w_dn_m = fakeFacts(&.{ 4, 2048, 2 }, .uint64, 3),
+            .act_s = fakeFacts(&.{ 2, 224 }, .float32, 4),
+            .ws_dn = fakeFacts(&.{ 4, 2048, 2 }, .float32, 5),
+            .tiles = fakeFacts(&.{ 8, 4 }, .uint32, 6),
+            .tile_meta = fakeFacts(&.{4}, .uint32, 7),
+            .sorted_pair = fakeFacts(&.{224}, .uint32, 8),
+            .scores = fakeFacts(&.{224}, .bfloat16, 9),
+            .y2_sorted = fakeFacts(&.{ 224, 2048 }, .bfloat16, 10),
+        });
+        try checkAlign(&REGDIR_S2_CONTRACT, f, 8, .act_q, 4);
+        try checkAlign(&REGDIR_S2_CONTRACT, f, 8, .w_dn_q, 16);
+        try checkAlign(&REGDIR_S2_CONTRACT, f, 8, .w_dn_m, 8);
+        try checkAlign(&REGDIR_S2_CONTRACT, f, 8, .act_s, 4);
+        try checkAlign(&REGDIR_S2_CONTRACT, f, 8, .ws_dn, 4);
+        try checkAlign(&REGDIR_S2_CONTRACT, f, 8, .tiles, 16);
+        try checkAlign(&REGDIR_S2_CONTRACT, f, 8, .tile_meta, 4);
+        try checkAlign(&REGDIR_S2_CONTRACT, f, 8, .sorted_pair, 4);
+        try checkAlign(&REGDIR_S2_CONTRACT, f, 8, .scores, 2);
+        try checkAlign(&REGDIR_S2_CONTRACT, f, 8, .y2_sorted, 8);
     }
 }

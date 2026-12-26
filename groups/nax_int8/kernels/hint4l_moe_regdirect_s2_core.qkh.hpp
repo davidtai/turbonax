@@ -207,8 +207,33 @@ struct Hint4lMoeRegdirectS2Core {
             uint a_hi0 = *reinterpret_cast<const device uint*>(xa_base + 16);
             uint a_hi1 = *reinterpret_cast<const device uint*>(xb_base + 16);
 
+            auto run_s16 = [&](int sl, uint m0, uint m1, uint w0s, uint w1s,
+                               int s_idx, bool is_first, bool has_nxt) __attribute__((always_inline)) {
+                store4(ct_a, 0, a_lo0);
+                store4(ct_a, 4, a_lo1);
+                store4(ct_a, 8, a_hi0);
+                store4(ct_a, 12, a_hi1);
+                decode_row(0, m0, s_idx, w0s);
+                decode_row(1, m1, s_idx, w1s);
+
+                uint n_lo0 = 0u, n_lo1 = 0u, n_hi0 = 0u, n_hi1 = 0u;
+                if (has_nxt) {
+                    const uint kn = uint(sl + 1) * 32u;
+                    n_lo0 = *reinterpret_cast<const device uint*>(xa_base + kn);
+                    n_lo1 = *reinterpret_cast<const device uint*>(xb_base + kn);
+                    n_hi0 = *reinterpret_cast<const device uint*>(xa_base + kn + 16u);
+                    n_hi1 = *reinterpret_cast<const device uint*>(xb_base + kn + 16u);
+                }
+                if (is_first) op_m.run(ct_a, bT, cT);
+                else op_a.run(ct_a, bT, cT);
+                if (has_nxt) {
+                    a_lo0 = n_lo0; a_lo1 = n_lo1; a_hi0 = n_hi0; a_hi1 = n_hi1;
+                }
+            };
+
+            #pragma clang loop unroll(disable)
             for (int g = 0; g < KG; ++g) {
-                #pragma clang loop unroll(full)
+                #pragma clang loop unroll(disable)
                 for (int h = 0; h < 2; ++h) {
                     const int gh = g * 2 + h;
                     const uint m0 = wm_u32[size_t(gh)];
@@ -218,49 +243,24 @@ struct Hint4lMoeRegdirectS2Core {
                     const uint4 pw1 = w_u4_0[8ul * ROW_U4_STRIDE + kh_u4];
                     const uint4 ws0 = ::qs_hooks::tnx_hint4l_regdir_transpose4(pw0, b3, b0);
                     const uint4 ws1 = ::qs_hooks::tnx_hint4l_regdir_transpose4(pw1, b3, b0);
-
-                    #pragma clang loop unroll(full)
-                    for (int s = 0; s < 4; ++s) {
-                        const int sl = g * 8 + h * 4 + s;
-                        const bool has_nxt = (h == 0) || (s < 3) || (g + 1 < KG);
-
-                        store4(ct_a, 0, a_lo0);
-                        store4(ct_a, 4, a_lo1);
-                        store4(ct_a, 8, a_hi0);
-                        store4(ct_a, 12, a_hi1);
-                        decode_row(0, m0, s, ws0[s]);
-                        decode_row(1, m1, s, ws1[s]);
-
-                        uint n_lo0 = 0u, n_lo1 = 0u, n_hi0 = 0u, n_hi1 = 0u;
-                        if (has_nxt) {
-                            const int kn = (sl + 1) * 32;
-                            n_lo0 = *reinterpret_cast<const device uint*>(xa_base + kn);
-                            n_lo1 = *reinterpret_cast<const device uint*>(xb_base + kn);
-                            n_hi0 = *reinterpret_cast<const device uint*>(xa_base + kn + 16);
-                            n_hi1 = *reinterpret_cast<const device uint*>(xb_base + kn + 16);
-                        }
-                        if (h == 0 && s == 0) op_m.run(ct_a, bT, cT);
-                        else op_a.run(ct_a, bT, cT);
-                        if (has_nxt) {
-                            a_lo0 = n_lo0; a_lo1 = n_lo1; a_hi0 = n_hi0; a_hi1 = n_hi1;
-                        }
-                    }
+                    const int sl0 = g * 8 + h * 4;
+                    run_s16(sl0 + 0, m0, m1, ws0.x, ws1.x, 0, h == 0, true);
+                    run_s16(sl0 + 1, m0, m1, ws0.y, ws1.y, 1, false,  true);
+                    run_s16(sl0 + 2, m0, m1, ws0.z, ws1.z, 2, false,  true);
+                    run_s16(sl0 + 3, m0, m1, ws0.w, ws1.w, 3, false,  (h == 0) || (g + 1 < KG));
                 }
                 const float as0 = LoaderT::load_act_s(b, size_t(g) * as_stride + size_t(row0));
                 const float as1 = LoaderT::load_act_s(b, size_t(g) * as_stride + size_t(row1));
-                const float4 w0 = float4(
-                    LoaderT::load_ws_dn(b, ws0_base + 0ul * size_t(KG) + size_t(g)),
-                    LoaderT::load_ws_dn(b, ws0_base + 1ul * size_t(KG) + size_t(g)),
-                    LoaderT::load_ws_dn(b, ws0_base + 2ul * size_t(KG) + size_t(g)),
-                    LoaderT::load_ws_dn(b, ws0_base + 3ul * size_t(KG) + size_t(g)));
-                const float4 c0v = float4(cT[0], cT[1], cT[2], cT[3]);
-                const float4 c1v = float4(cT[4], cT[5], cT[6], cT[7]);
-                if (g == 0) {
-                    acc_lo = c0v * (as0 * w0);
-                    acc_hi = c1v * (as1 * w0);
-                } else {
-                    acc_lo = metal::fma(c0v, as0 * w0, acc_lo);
-                    acc_hi = metal::fma(c1v, as1 * w0, acc_hi);
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 4; ++c) {
+                    const float w0 = LoaderT::load_ws_dn(b, ws0_base + size_t(c) * size_t(KG) + size_t(g));
+                    if (g == 0) {
+                        acc_lo[c] = float(cT[c])     * (as0 * w0);
+                        acc_hi[c] = float(cT[4 + c]) * (as1 * w0);
+                    } else {
+                        acc_lo[c] = metal::fma(float(cT[c]),     as0 * w0, acc_lo[c]);
+                        acc_hi[c] = metal::fma(float(cT[4 + c]), as1 * w0, acc_hi[c]);
+                    }
                 }
             }
             if (int(fm) < cnt) {
@@ -298,8 +298,51 @@ struct Hint4lMoeRegdirectS2Core {
             uint a_hi0 = *reinterpret_cast<const device uint*>(x0_0 + 16);
             uint a_hi1 = *reinterpret_cast<const device uint*>(x1_0 + 16);
 
+            auto run_s32 = [&](int sl, uint m0, uint m1, uint w0s, uint w1s,
+                               int s_idx, bool is_first, bool has_nxt) __attribute__((always_inline)) {
+                const uint k_off = uint(sl) * 32u;
+                store4(ct_a, 0, a_lo0);
+                store4(ct_a, 4, a_lo1);
+                store4(ct_a, 8, a_hi0);
+                store4(ct_a, 12, a_hi1);
+                decode_row(0, m0, s_idx, w0s);
+                decode_row(1, m1, s_idx, w1s);
+
+                const device int8_t* x2p = x2_0 + k_off;
+                const device int8_t* x3p = x3_0 + k_off;
+                const uint b_lo0 = *reinterpret_cast<const device uint*>(x2p);
+                const uint b_lo1 = *reinterpret_cast<const device uint*>(x3p);
+                const uint b_hi0 = *reinterpret_cast<const device uint*>(x2p + 16u);
+                const uint b_hi1 = *reinterpret_cast<const device uint*>(x3p + 16u);
+
+                if (is_first) op_m.run(ct_a, bT, cT0);
+                else op_a.run(ct_a, bT, cT0);
+
+                store4(ct_a, 0, b_lo0);
+                store4(ct_a, 4, b_lo1);
+                store4(ct_a, 8, b_hi0);
+                store4(ct_a, 12, b_hi1);
+
+                uint n_lo0 = 0u, n_lo1 = 0u, n_hi0 = 0u, n_hi1 = 0u;
+                if (has_nxt) {
+                    const uint kn_off = uint(sl + 1) * 32u;
+                    const device int8_t* x0p = x0_0 + kn_off;
+                    const device int8_t* x1p = x1_0 + kn_off;
+                    n_lo0 = *reinterpret_cast<const device uint*>(x0p);
+                    n_lo1 = *reinterpret_cast<const device uint*>(x1p);
+                    n_hi0 = *reinterpret_cast<const device uint*>(x0p + 16u);
+                    n_hi1 = *reinterpret_cast<const device uint*>(x1p + 16u);
+                }
+
+                if (is_first) op_m.run(ct_a, bT, cT1);
+                else op_a.run(ct_a, bT, cT1);
+
+                a_lo0 = n_lo0; a_lo1 = n_lo1; a_hi0 = n_hi0; a_hi1 = n_hi1;
+            };
+
+            #pragma clang loop unroll(disable)
             for (int g = 0; g < KG; ++g) {
-                #pragma clang loop unroll(full)
+                #pragma clang loop unroll(disable)
                 for (int h = 0; h < 2; ++h) {
                     const int gh = g * 2 + h;
                     const uint m0 = wm_u32[size_t(gh)];
@@ -309,76 +352,31 @@ struct Hint4lMoeRegdirectS2Core {
                     const uint4 pw1 = w_u4_0[8ul * ROW_U4_STRIDE + kh_u4];
                     const uint4 ws0 = ::qs_hooks::tnx_hint4l_regdir_transpose4(pw0, b3, b0);
                     const uint4 ws1 = ::qs_hooks::tnx_hint4l_regdir_transpose4(pw1, b3, b0);
-
-                    #pragma clang loop unroll(full)
-                    for (int s = 0; s < 4; ++s) {
-                        const int sl = g * 8 + h * 4 + s;
-                        const bool has_nxt = (h == 0) || (s < 3) || (g + 1 < KG);
-                        const int k_off = sl * 32;
-
-                        store4(ct_a, 0, a_lo0);
-                        store4(ct_a, 4, a_lo1);
-                        store4(ct_a, 8, a_hi0);
-                        store4(ct_a, 12, a_hi1);
-                        decode_row(0, m0, s, ws0[s]);
-                        decode_row(1, m1, s, ws1[s]);
-
-                        const device int8_t* x2p = x2_0 + k_off;
-                        const device int8_t* x3p = x3_0 + k_off;
-                        const uint b_lo0 = *reinterpret_cast<const device uint*>(x2p);
-                        const uint b_lo1 = *reinterpret_cast<const device uint*>(x3p);
-                        const uint b_hi0 = *reinterpret_cast<const device uint*>(x2p + 16);
-                        const uint b_hi1 = *reinterpret_cast<const device uint*>(x3p + 16);
-
-                        if (h == 0 && s == 0) op_m.run(ct_a, bT, cT0);
-                        else op_a.run(ct_a, bT, cT0);
-
-                        store4(ct_a, 0, b_lo0);
-                        store4(ct_a, 4, b_lo1);
-                        store4(ct_a, 8, b_hi0);
-                        store4(ct_a, 12, b_hi1);
-
-                        uint n_lo0 = 0u, n_lo1 = 0u, n_hi0 = 0u, n_hi1 = 0u;
-                        if (has_nxt) {
-                            const int kn_off = (sl + 1) * 32;
-                            const device int8_t* x0p = x0_0 + kn_off;
-                            const device int8_t* x1p = x1_0 + kn_off;
-                            n_lo0 = *reinterpret_cast<const device uint*>(x0p);
-                            n_lo1 = *reinterpret_cast<const device uint*>(x1p);
-                            n_hi0 = *reinterpret_cast<const device uint*>(x0p + 16);
-                            n_hi1 = *reinterpret_cast<const device uint*>(x1p + 16);
-                        }
-
-                        if (h == 0 && s == 0) op_m.run(ct_a, bT, cT1);
-                        else op_a.run(ct_a, bT, cT1);
-
-                        a_lo0 = n_lo0; a_lo1 = n_lo1; a_hi0 = n_hi0; a_hi1 = n_hi1;
-                    }
+                    const int sl0 = g * 8 + h * 4;
+                    run_s32(sl0 + 0, m0, m1, ws0.x, ws1.x, 0, h == 0, true);
+                    run_s32(sl0 + 1, m0, m1, ws0.y, ws1.y, 1, false,  true);
+                    run_s32(sl0 + 2, m0, m1, ws0.z, ws1.z, 2, false,  true);
+                    run_s32(sl0 + 3, m0, m1, ws0.w, ws1.w, 3, false,  (h == 0) || (g + 1 < KG));
                 }
                 const size_t as_g_off = size_t(g) * as_stride;
                 const float as0 = LoaderT::load_act_s(b, as_g_off + size_t(row0));
                 const float as1 = LoaderT::load_act_s(b, as_g_off + size_t(row1));
                 const float as2 = LoaderT::load_act_s(b, as_g_off + size_t(row2));
                 const float as3 = LoaderT::load_act_s(b, as_g_off + size_t(row3));
-                const float4 w0 = float4(
-                    LoaderT::load_ws_dn(b, ws0_base + 0ul * size_t(KG) + size_t(g)),
-                    LoaderT::load_ws_dn(b, ws0_base + 1ul * size_t(KG) + size_t(g)),
-                    LoaderT::load_ws_dn(b, ws0_base + 2ul * size_t(KG) + size_t(g)),
-                    LoaderT::load_ws_dn(b, ws0_base + 3ul * size_t(KG) + size_t(g)));
-                const float4 c00 = float4(cT0[0], cT0[1], cT0[2], cT0[3]);
-                const float4 c01 = float4(cT0[4], cT0[5], cT0[6], cT0[7]);
-                const float4 c10 = float4(cT1[0], cT1[1], cT1[2], cT1[3]);
-                const float4 c11 = float4(cT1[4], cT1[5], cT1[6], cT1[7]);
-                if (g == 0) {
-                    acc0_lo = c00 * (as0 * w0);
-                    acc0_hi = c01 * (as1 * w0);
-                    acc1_lo = c10 * (as2 * w0);
-                    acc1_hi = c11 * (as3 * w0);
-                } else {
-                    acc0_lo = metal::fma(c00, as0 * w0, acc0_lo);
-                    acc0_hi = metal::fma(c01, as1 * w0, acc0_hi);
-                    acc1_lo = metal::fma(c10, as2 * w0, acc1_lo);
-                    acc1_hi = metal::fma(c11, as3 * w0, acc1_hi);
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 4; ++c) {
+                    const float w0 = LoaderT::load_ws_dn(b, ws0_base + size_t(c) * size_t(KG) + size_t(g));
+                    if (g == 0) {
+                        acc0_lo[c] = float(cT0[c])     * (as0 * w0);
+                        acc0_hi[c] = float(cT0[4 + c]) * (as1 * w0);
+                        acc1_lo[c] = float(cT1[c])     * (as2 * w0);
+                        acc1_hi[c] = float(cT1[4 + c]) * (as3 * w0);
+                    } else {
+                        acc0_lo[c] = metal::fma(float(cT0[c]),     as0 * w0, acc0_lo[c]);
+                        acc0_hi[c] = metal::fma(float(cT0[4 + c]), as1 * w0, acc0_hi[c]);
+                        acc1_lo[c] = metal::fma(float(cT1[c]),     as2 * w0, acc1_lo[c]);
+                        acc1_hi[c] = metal::fma(float(cT1[4 + c]), as3 * w0, acc1_hi[c]);
+                    }
                 }
             }
             {
