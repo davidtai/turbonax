@@ -149,18 +149,21 @@ struct QsaPrefillVmScaleBf16Store {
         const device float* vm_ptr = reinterpret_cast<const device float*>(b.qs__op_vm)
             + (size_t)kvh * (size_t)vm_s1 + (size_t)(dh * DH_DIM_P) * (size_t)vm_s2;
         device bfloat* out_base = reinterpret_cast<device bfloat*>(b.qs__op_out);
+        auto load_vm = [&](int col) __attribute__((always_inline)) -> float {
+            const float v = vm_ptr[(size_t)col * (size_t)vm_s2];
+            return ((v > 1e-20f) || !(v >= -FLT_MAX)) ? v : 1e-20f;
+        };
         auto write_ch = [&](device bfloat* o_ptr, int col, float4 vals, float rr) __attribute__((always_inline)) {
             const float4 vm4 = float4(
-                metal::max(vm_ptr[(size_t)(col + 0) * (size_t)vm_s2], 1e-20f),
-                metal::max(vm_ptr[(size_t)(col + 1) * (size_t)vm_s2], 1e-20f),
-                metal::max(vm_ptr[(size_t)(col + 2) * (size_t)vm_s2], 1e-20f),
-                metal::max(vm_ptr[(size_t)(col + 3) * (size_t)vm_s2], 1e-20f));
+                load_vm(col + 0), load_vm(col + 1), load_vm(col + 2), load_vm(col + 3));
             const float4 scaled = vals * (vm4 * rr);
             *reinterpret_cast<device metal::vec<bfloat, 4>*>(o_ptr + col) =
                 metal::vec<bfloat, 4>(bfloat(scaled.x), bfloat(scaled.y), bfloat(scaled.z), bfloat(scaled.w));
         };
         {
-            const float rr0 = (sum_s.x > 0.0f) ? (1.0f / (127.0f * sum_s.x)) : 0.0f;
+            const float rr0 = qs_is_nonfinite_f32(sum_s.x)
+                ? qs_qnan_f32()
+                : ((sum_s.x > 0.0f) ? (1.0f / (127.0f * sum_s.x)) : 0.0f);
             device bfloat* o_ptr0 = out_base + ((long)h0 * (long)qL + (long)t0) * D + dh * DH_DIM_P;
             write_ch(o_ptr0, 0 * 16 + int(fn), of.c0_a0, rr0);
             write_ch(o_ptr0, 1 * 16 + int(fn), of.c0_b0, rr0);
@@ -168,7 +171,9 @@ struct QsaPrefillVmScaleBf16Store {
             write_ch(o_ptr0, 3 * 16 + int(fn), of.c1_b0, rr0);
         }
         if (has1) {
-            const float rr1 = (sum_s.y > 0.0f) ? (1.0f / (127.0f * sum_s.y)) : 0.0f;
+            const float rr1 = qs_is_nonfinite_f32(sum_s.y)
+                ? qs_qnan_f32()
+                : ((sum_s.y > 0.0f) ? (1.0f / (127.0f * sum_s.y)) : 0.0f);
             device bfloat* o_ptr1 = out_base + ((long)h0 * (long)qL + (long)t1) * D + dh * DH_DIM_P;
             write_ch(o_ptr1, 0 * 16 + int(fn), of.c0_a1, rr1);
             write_ch(o_ptr1, 1 * 16 + int(fn), of.c0_b1, rr1);
@@ -350,8 +355,12 @@ struct QsaPrefillNaxI8PairedCore {
 
         const int n_blk_k = (kL > 0) ? ((kL + 3) >> 2) : 0;
         // Latent guard #1: empty KV / zero visible blocks (`LA == 0 && LB == 0` or `n_blk_k == 0`).
+        // Clean rows write deterministic 0.0f; non-finite q_s or vm still propagate NaN.
         if (n_blk_k == 0 || (LA == 0 && LB == 0)) {
-            Store::store_pair(b, kvh, h0, qL, t0, t1, has1, dh, fn, p.qs__op_vm_s1, p.qs__op_vm_s2, of, sum_s);
+            const float2 empty_sum = float2(
+                qs_is_nonfinite_f32(qs0_sc) ? qs_qnan_f32() : 0.0f,
+                (has1 && qs_is_nonfinite_f32(qs1_sc)) ? qs_qnan_f32() : 0.0f);
+            Store::store_pair(b, kvh, h0, qL, t0, t1, has1, dh, fn, p.qs__op_vm_s1, p.qs__op_vm_s2, of, empty_sum);
             return;
         }
 
@@ -413,6 +422,9 @@ struct QsaPrefillNaxI8PairedCore {
                 else qa_ct1.load(q_sl);
                 metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
             }
+            // Zero the 4 unused tail slots of `s11.uni[2*CAP_R .. 2*CAP_R+3]` (1 per SG) used to
+            // record packed max(|k_s|) upper-16-bit magnitudes outside the K-loop.
+            if (lane == 0u) s11.uni[2 * CAP_R + int(dh)] = 0u;
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
 
@@ -714,8 +726,81 @@ struct QsaPrefillNaxI8PairedCore {
                 if (la_c == 0 && lb_c == 0) break;
                 continue;
             }
+            {
+                auto umax_u32 = [](uint a, uint b) __attribute__((always_inline)) -> uint {
+                    return (a > b) ? a : b;
+                };
+                uint ks_hi0_local = 0u;
+                uint ks_hi1_local = 0u;
+                const bool ks_aligned16 = ((reinterpret_cast<ulong>(ks_base) & 15ul) == 0ul);
+                for (int u = tid; u < U; u += K21_NT) {
+                    const uint e = s11.uni[u];
+                    const uint n0_v = (e >> 24u) & 7u;
+                    const uint n1_v = (e >> 27u) & 7u;
+                    if ((n0_v | n1_v) == 0u) continue;
+                    const int pos4 = int(e & 0xFFFFFFu) * 4;
+                    float4 kv4 = float4(0.0f);
+                    if (ks_aligned16 && pos4 + 3 < kL) {
+                        kv4 = *reinterpret_cast<const device float4*>(ks_base + pos4);
+                    } else {
+                        for (int jj = 0; jj < 4; ++jj) {
+                            if (pos4 + jj < kL) kv4[jj] = ks_base[pos4 + jj];
+                        }
+                    }
+                    const uint b0 = (as_type<uint>(kv4.x) & 0x7FFFFFFFu) >> 16u;
+                    const uint b1 = (as_type<uint>(kv4.y) & 0x7FFFFFFFu) >> 16u;
+                    const uint b2 = (as_type<uint>(kv4.z) & 0x7FFFFFFFu) >> 16u;
+                    const uint b3 = (as_type<uint>(kv4.w) & 0x7FFFFFFFu) >> 16u;
+                    if (n0_v != 0u) {
+                        uint m = b0;
+                        if (n0_v > 1u) m = umax_u32(m, b1);
+                        if (n0_v > 2u) m = umax_u32(m, b2);
+                        if (n0_v > 3u) m = umax_u32(m, b3);
+                        ks_hi0_local = umax_u32(ks_hi0_local, m);
+                    }
+                    if (n1_v != 0u) {
+                        uint m = b0;
+                        if (n1_v > 1u) m = umax_u32(m, b1);
+                        if (n1_v > 2u) m = umax_u32(m, b2);
+                        if (n1_v > 3u) m = umax_u32(m, b3);
+                        ks_hi1_local = umax_u32(ks_hi1_local, m);
+                    }
+                }
+                auto simd_umax_u32 = [&](uint v) __attribute__((always_inline)) -> uint {
+                    v = umax_u32(v, metal::simd_shuffle_xor(v, ushort(16)));
+                    v = umax_u32(v, metal::simd_shuffle_xor(v, ushort(8)));
+                    v = umax_u32(v, metal::simd_shuffle_xor(v, ushort(4)));
+                    v = umax_u32(v, metal::simd_shuffle_xor(v, ushort(2)));
+                    v = umax_u32(v, metal::simd_shuffle_xor(v, ushort(1)));
+                    return v;
+                };
+                const uint sg_hi0 = simd_umax_u32(ks_hi0_local);
+                const uint sg_hi1 = simd_umax_u32(ks_hi1_local);
+                if (lane == 0u) {
+                    const uint prev = s11.uni[2 * CAP_R + int(dh)];
+                    const uint merged_hi0 = umax_u32(prev & 0xFFFFu, sg_hi0);
+                    const uint merged_hi1 = umax_u32(prev >> 16u, sg_hi1);
+                    s11.uni[2 * CAP_R + int(dh)] = merged_hi0 | (merged_hi1 << 16u);
+                }
+            }
             run_merged_steps(U, (ia < LA || ib < LB));
         }
+
+        const uint u0 = s11.uni[2 * CAP_R + 0];
+        const uint u1 = s11.uni[2 * CAP_R + 1];
+        const uint u2 = s11.uni[2 * CAP_R + 2];
+        const uint u3 = s11.uni[2 * CAP_R + 3];
+        auto umax4_u32 = [](uint a, uint b, uint c, uint d) __attribute__((always_inline)) -> uint {
+            const uint ab = (a > b) ? a : b;
+            const uint cd = (c > d) ? c : d;
+            return (ab > cd) ? ab : cd;
+        };
+        const uint ks_hi0 = umax4_u32(u0 & 0xFFFFu, u1 & 0xFFFFu, u2 & 0xFFFFu, u3 & 0xFFFFu);
+        const uint ks_hi1 = umax4_u32(u0 >> 16u, u1 >> 16u, u2 >> 16u, u3 >> 16u);
+        const float ks_mag0 = as_type<float>(ks_hi0 << 16u);
+        const float ks_mag1 = as_type<float>(ks_hi1 << 16u);
+        if (qs_is_nonfinite_f32(qs0_sc * ks_mag0) || qs_is_nonfinite_f32(max_s.x)) sum_s.x = qs_qnan_f32();
+        if (has1 && (qs_is_nonfinite_f32(qs1_sc * ks_mag1) || qs_is_nonfinite_f32(max_s.y))) sum_s.y = qs_qnan_f32();
 
         Store::store_pair(b, kvh, h0, qL, t0, t1, has1, dh, fn, p.qs__op_vm_s1, p.qs__op_vm_s2, of, sum_s);
 #else

@@ -10,8 +10,8 @@
 //   2. `GatherQmmSegDbCore`    — segmented (`seg`) and double-buffered (`db`) sorted/row-mapped gather
 //                                across affine 2/3/4/8-bit (g=32/64/128), MXFP4 (g=32), NVFP4 (g=16),
 //                                plain or paired gate+up with SwiGLU / clamped / scaled / weighted / routed epilogues.
-//   3. `GatherQmmStagedCore`   — register-staged and TG-A-staged FP4 (MXFP4/NVFP4) sorted/row-mapped gather
-//                                across all 22 staged/wide tile configs, plain (with optional token-order
+//   3. `GatherQmmStagedCore`   — register-staged FP4 (MXFP4/NVFP4) sorted/row-mapped gather
+//                                across all 16 staged/wide tile configs, plain (with optional token-order
 //                                scatter `scat_k in 1..8`) or paired gate+up with epilogues.
 
 #ifndef QS_GATHER_QMM_NAX_CORE_QKH_HPP
@@ -650,16 +650,15 @@ QS_DEFINE_SEGDB_FAMILY(Nvfp4,   true,  4, 16)
 #undef QS_DEFINE_SEGDB_FAMILY
 #undef QS_DEFINE_SEGDB_LOADER
 
-// ── 3. Staged FP4 Loader Hooks (all 22 unique tiles from staged_variants + wide_tiles) ──
+// ── 3. Staged FP4 Loader Hooks (16 register-staged tiles from staged_variants + wide_tiles) ──
 
-template <int BM_V, int WM_V, int WN_V, int BN_V, int BK_V, bool TGA_V, int FP4_GS_V>
+template <int BM_V, int WM_V, int WN_V, int BN_V, int BK_V, int FP4_GS_V>
 struct GatherQmmStagedLoaderImpl {
     QS_STATIC_CONSTEXPR int kBM = BM_V;
     QS_STATIC_CONSTEXPR int kWM = WM_V;
     QS_STATIC_CONSTEXPR int kWN = WN_V;
     QS_STATIC_CONSTEXPR int kBN = BN_V;
     QS_STATIC_CONSTEXPR int kBK = BK_V;
-    QS_STATIC_CONSTEXPR bool kTgA = TGA_V;
     QS_STATIC_CONSTEXPR int kFp4Gs = FP4_GS_V;
     QS_STATIC_CONSTEXPR int kThreads = WM_V * WN_V * 32;
     QS_STATIC_CONSTEXPR int kSM = BM_V / WM_V;
@@ -667,11 +666,11 @@ struct GatherQmmStagedLoaderImpl {
     QS_STATIC_CONSTEXPR int kKS = BK_V / 16;
 };
 
-#define QS_DEFINE_STAGED_LOADER(NAME, BM_V, WM_V, WN_V, BN_V, BK_V, TGA_V, FP4_GS_V) \
+#define QS_DEFINE_STAGED_LOADER(NAME, BM_V, WM_V, WN_V, BN_V, BK_V, FP4_GS_V) \
 struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = true; \
-    typedef GatherQmmStagedLoaderImpl<BM_V, WM_V, WN_V, BN_V, BK_V, TGA_V, FP4_GS_V> Impl; \
+    typedef GatherQmmStagedLoaderImpl<BM_V, WM_V, WN_V, BN_V, BK_V, FP4_GS_V> Impl; \
     template <typename CtxT> \
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { \
         return float(ctx.qs__op_x[0]); \
@@ -679,28 +678,22 @@ struct NAME { \
 };
 
 #define QS_DEFINE_STAGED_FAMILY(TAG, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B16W1x2N64K64Loader,    16,  1,  2, 64,  64, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B32W1x2N64K64Loader,    32,  1,  2, 64,  64, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B32W2x1N64K64Loader,    32,  2,  1, 64,  64, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B32W2x2N64K64Loader,    32,  2,  2, 64,  64, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W4x1N64K64Loader,    64,  4,  1, 64,  64, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B128W8x1N64K64Loader,   128, 8,  1, 64,  64, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B256W16x1N64K64Loader,  256, 16, 1, 64,  64, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W4x1N64K64TgaLoader, 64,  4,  1, 64,  64, true,  GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W2x1N64K64TgaLoader, 64,  2,  1, 64,  64, true,  GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W2x2N64K64TgaLoader, 64,  2,  2, 64,  64, true,  GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B128W8x1N64K64TgaLoader,128, 8,  1, 64,  64, true,  GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B128W4x1N64K64TgaLoader,128, 4,  1, 64,  64, true,  GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B128W4x2N64K64TgaLoader,128, 4,  2, 64,  64, true,  GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W4x1N64K32Loader,    64,  4,  1, 64,  32, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W4x2N128K32Loader,   64,  4,  2, 128, 32, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B128W8x2N128K32Loader,  128, 8,  2, 128, 32, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B128W4x2N64K32Loader,   128, 4,  2, 64,  32, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B128W4x4N128K32Loader,  128, 4,  4, 128, 32, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W2x2N64K32Loader,    64,  2,  2, 64,  32, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W2x4N128K32Loader,   64,  2,  4, 128, 32, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B32W2x4N128K32Loader,   32,  2,  4, 128, 32, false, GS_V) \
-QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W4x4N256K16Loader,   64,  4,  4, 256, 16, false, GS_V)
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B16W1x2N64K64Loader,    16,  1,  2, 64,  64, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B32W1x2N64K64Loader,    32,  1,  2, 64,  64, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B32W2x1N64K64Loader,    32,  2,  1, 64,  64, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B32W2x2N64K64Loader,    32,  2,  2, 64,  64, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W4x1N64K64Loader,    64,  4,  1, 64,  64, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B128W8x1N64K64Loader,   128, 8,  1, 64,  64, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B256W16x1N64K64Loader,  256, 16, 1, 64,  64, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W4x1N64K32Loader,    64,  4,  1, 64,  32, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W4x2N128K32Loader,   64,  4,  2, 128, 32, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B128W8x2N128K32Loader,  128, 8,  2, 128, 32, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B128W4x2N64K32Loader,   128, 4,  2, 64,  32, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B128W4x4N128K32Loader,  128, 4,  4, 128, 32, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W2x2N64K32Loader,    64,  2,  2, 64,  32, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W2x4N128K32Loader,   64,  2,  4, 128, 32, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B32W2x4N128K32Loader,   32,  2,  4, 128, 32, GS_V) \
+QS_DEFINE_STAGED_LOADER(GatherStaged##TAG##B64W4x4N256K16Loader,   64,  4,  4, 256, 16, GS_V)
 
 QS_DEFINE_STAGED_FAMILY(Mxfp4, 32)
 QS_DEFINE_STAGED_FAMILY(Nvfp4, 16)
@@ -1306,122 +1299,10 @@ struct GatherQmmSegDbCore {
 struct GatherQmmStagedCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
-        return Binding::in_t::Impl::kTgA
-            ? qs_u32((Binding::in_t::Impl::kBN * (Binding::in_t::Impl::kBK + 8) +
-                      Binding::in_t::Impl::kBM * (Binding::in_t::Impl::kBK + 8)) * 2)
-            : qs_u32(2 * Binding::in_t::Impl::kBN * (Binding::in_t::Impl::kBK + 8) * 2);
+        return qs_u32(2 * Binding::in_t::Impl::kBN * (Binding::in_t::Impl::kBK + 8) * 2);
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    template <int kAL, int kThreads, int AKP, int C>
-    struct AlRec {
-        static QS_DEVICE QS_FORCEINLINE void init(
-            thread uint (&a_src)[kAL],
-            uint lid, int tile_rows, int row_start, int KD, bool use_map, const device uint32_t* rmap
-        ) {
-            if constexpr (C < kAL) {
-                const uint idx_a = lid + uint(C * kThreads);
-                const int r = metal::min(int(idx_a >> 3), tile_rows - 1);
-                a_src[C] = (use_map ? rmap[row_start + r] : uint(row_start + r)) * uint(KD) + ((idx_a & 7u) << 3);
-                AlRec<kAL, kThreads, AKP, C + 1>::init(a_src, lid, tile_rows, row_start, KD, use_map, rmap);
-            }
-        }
-
-        static QS_DEVICE QS_FORCEINLINE void fetch(
-            thread metal::vec<bfloat, 8> (&a_raw)[kAL],
-            const thread uint (&a_src)[kAL],
-            const device bfloat* x,
-            int k_off
-        ) {
-            if constexpr (C < kAL) {
-                a_raw[C] = *reinterpret_cast<const device metal::vec<bfloat, 8>*>((x + k_off) + a_src[C]);
-                AlRec<kAL, kThreads, AKP, C + 1>::fetch(a_raw, a_src, x, k_off);
-            }
-        }
-
-        static QS_DEVICE QS_FORCEINLINE void store(
-            const thread metal::vec<bfloat, 8> (&a_raw)[kAL],
-            threadgroup bfloat* As,
-            uint lid
-        ) {
-            if constexpr (C < kAL) {
-                const uint idx_a = lid + uint(C * kThreads);
-                *reinterpret_cast<threadgroup metal::vec<bfloat, 8>*>(As + int(idx_a >> 3) * AKP + int((idx_a & 7u) << 3)) = a_raw[C];
-                AlRec<kAL, kThreads, AKP, C + 1>::store(a_raw, As, lid);
-            }
-        }
-    };
-
-    template <short TM, int AKP, short I>
-    struct TgaLoadARec {
-        static QS_DEVICE QS_FORCEINLINE void run(
-            thread metal::vec<bfloat, 8> (&a_fr)[TM],
-            const threadgroup bfloat* asg_s
-        ) {
-            if constexpr (I < TM) {
-                const threadgroup bfloat* pa = asg_s + (int(I) * 16) * AKP;
-                const metal::vec<bfloat, 4> v0 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(pa);
-                const metal::vec<bfloat, 4> v1 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(pa + 8 * AKP);
-                a_fr[I][0] = v0[0]; a_fr[I][1] = v0[1]; a_fr[I][2] = v0[2]; a_fr[I][3] = v0[3];
-                a_fr[I][4] = v1[0]; a_fr[I][5] = v1[1]; a_fr[I][6] = v1[2]; a_fr[I][7] = v1[3];
-                TgaLoadARec<TM, AKP, I + 1>::run(a_fr, asg_s);
-            }
-        }
-    };
-
-    template <short TM, short TN, short J, short I>
-    struct TgaMmaRowsRec {
-        static QS_DEVICE QS_FORCEINLINE void run(
-            thread ::qs_hooks::GemmGatherNaxTile<float, TM, TN>& D,
-            const thread metal::vec<bfloat, 8> (&a_fr)[TM],
-            const thread metal::vec<bfloat, 8>& b0,
-            const thread metal::vec<bfloat, 8>& b1,
-            short m_frags
-        ) {
-            if constexpr (I < TM) {
-                if (I < m_frags) {
-                    ::qs_hooks::GemmGatherBaseNaxFrag::mma(
-                        D.template frag<I, J>(),
-                        D.template frag<I, J + 1>(),
-                        a_fr[I],
-                        metal::bool_constant<false>{},
-                        b0,
-                        b1,
-                        metal::bool_constant<true>{}
-                    );
-                }
-                TgaMmaRowsRec<TM, TN, J, I + 1>::run(D, a_fr, b0, b1, m_frags);
-            }
-        }
-    };
-
-    template <short TM, short TN, int BKP, short J>
-    struct TgaStepNRec {
-        static QS_DEVICE QS_FORCEINLINE void run(
-            thread ::qs_hooks::GemmGatherNaxTile<float, TM, TN>& D,
-            const thread metal::vec<bfloat, 8> (&a_fr)[TM],
-            const threadgroup bfloat* wsg_s,
-            short m_frags
-        ) {
-            if constexpr (J < TN) {
-                const threadgroup bfloat* p0 = wsg_s + (int(J) * 16) * BKP;
-                const threadgroup bfloat* p1 = p0 + 16 * BKP;
-                const metal::vec<bfloat, 4> u00 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p0);
-                const metal::vec<bfloat, 4> u01 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p0 + 8 * BKP);
-                const metal::vec<bfloat, 4> u10 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p1);
-                const metal::vec<bfloat, 4> u11 = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(p1 + 8 * BKP);
-                metal::vec<bfloat, 8> b0;
-                metal::vec<bfloat, 8> b1;
-                b0[0] = u00[0]; b0[1] = u00[1]; b0[2] = u00[2]; b0[3] = u00[3];
-                b0[4] = u01[0]; b0[5] = u01[1]; b0[6] = u01[2]; b0[7] = u01[3];
-                b1[0] = u10[0]; b1[1] = u10[1]; b1[2] = u10[2]; b1[3] = u10[3];
-                b1[4] = u11[0]; b1[5] = u11[1]; b1[6] = u11[2]; b1[7] = u11[3];
-                TgaMmaRowsRec<TM, TN, J, 0>::run(D, a_fr, b0, b1, m_frags);
-                TgaStepNRec<TM, TN, BKP, J + 2>::run(D, a_fr, wsg_s, m_frags);
-            }
-        }
-    };
-
     template <short TM, short I>
     struct InitAOffRec {
         static QS_DEVICE QS_FORCEINLINE void run(
@@ -1599,11 +1480,9 @@ struct GatherQmmStagedCore {
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         typedef typename Binding::in_t::Impl L;
-        constexpr int BM = L::kBM;
         constexpr int WN = L::kWN;
         constexpr int BN = L::kBN;
         constexpr int BK = L::kBK;
-        constexpr bool kTgA = L::kTgA;
         constexpr int kFp4Gs = L::kFp4Gs;
         constexpr int kThreads = L::kThreads;
         constexpr int SM = L::kSM;
@@ -1675,77 +1554,34 @@ struct GatherQmmStagedCore {
         ::qs_hooks::GemmGatherNaxTile<float, TM, TN> D;
         D.clear();
 
-        if constexpr (kTgA) {
-            static_assert(BK == 64, "GatherQmmStagedCore tg_a requires BK == 64");
-            constexpr int AKP = BK + 8;
-            constexpr int kAL = (BM * (BK / 8)) / kThreads;
-            static_assert(kAL >= 1 && kAL * kThreads == BM * (BK / 8), "whole activation chunks per thread");
+        uint a_off[TM * 2];
+        InitAOffRec<TM, 0>::run(a_off, m0, tile_rows, row_start, KD, use_map, rmap, sc);
 
-            threadgroup bfloat* As = Ws + kTile;
-            uint a_src[kAL];
-            AlRec<kAL, kThreads, AKP, 0>::init(a_src, lid, tile_rows, row_start, KD, use_map, rmap);
-            metal::vec<bfloat, 8> a_raw[kAL];
+        metal::vec<bfloat, 4> a_cur[KS * TM * 2];
+        loader.fetch(0);
+        loader.store(Ws);
+        LoadAStagedRec<TM, KS, 0, 0>::run(a_cur, x, a_off, 0, m_frags);
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        const threadgroup bfloat* wsg = Ws + (tn + int(sc.y)) * BKP + int(sc.x);
 
-            loader.fetch(0);
-            AlRec<kAL, kThreads, AKP, 0>::fetch(a_raw, a_src, x, 0);
-            loader.store(Ws);
-            AlRec<kAL, kThreads, AKP, 0>::store(a_raw, As, lid);
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-
-            const threadgroup bfloat* wsg = Ws + (tn + int(sc.y)) * BKP + int(sc.x);
-            const threadgroup bfloat* asg = As + (m0 + int(sc.y)) * AKP + int(sc.x);
-
-            for (int kb = 0; kb < K_it; kb++) {
-                const bool more = (kb + 1 < K_it);
-                if (more) {
-                    loader.fetch(kb + 1);
-                    AlRec<kAL, kThreads, AKP, 0>::fetch(a_raw, a_src, x, (kb + 1) * BK);
-                }
-                if (m_frags > 0) {
-                    #pragma clang loop unroll(full)
-                    for (short s = 0; s < KS; ++s) {
-                        metal::vec<bfloat, 8> a_fr[TM];
-                        TgaLoadARec<TM, AKP, 0>::run(a_fr, asg + int(s) * 16);
-                        TgaStepNRec<TM, TN, BKP, 0>::run(D, a_fr, wsg + int(s) * 16, m_frags);
-                    }
-                }
-                if (more) {
-                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-                    loader.store(Ws);
-                    AlRec<kAL, kThreads, AKP, 0>::store(a_raw, As, lid);
-                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-                }
+        for (int kb = 0; kb < K_it; kb++) {
+            const bool more = (kb + 1 < K_it);
+            if (more) {
+                loader.fetch(kb + 1);
             }
-        } else {
-            uint a_off[TM * 2];
-            InitAOffRec<TM, 0>::run(a_off, m0, tile_rows, row_start, KD, use_map, rmap, sc);
-
-            metal::vec<bfloat, 4> a_cur[KS * TM * 2];
-            loader.fetch(0);
-            loader.store(Ws);
-            LoadAStagedRec<TM, KS, 0, 0>::run(a_cur, x, a_off, 0, m_frags);
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            const threadgroup bfloat* wsg = Ws + (tn + int(sc.y)) * BKP + int(sc.x);
-
-            for (int kb = 0; kb < K_it; kb++) {
-                const bool more = (kb + 1 < K_it);
-                if (more) {
-                    loader.fetch(kb + 1);
-                }
-                metal::vec<bfloat, 4> a_next[KS * TM * 2];
-                if (more) {
-                    LoadAStagedRec<TM, KS, 0, 0>::run(a_next, x, a_off, (kb + 1) * BK, m_frags);
-                }
-                if (m_frags > 0) {
-                    const threadgroup bfloat* ws = wsg + (kb & 1) * kTile;
-                    RegStepKRec<TM, TN, KS, BKP, 0>::run(D, a_cur, ws, m_frags);
-                }
-                if (more) {
-                    CopyVec4Rec<KS * TM * 2, 0>::run(a_cur, a_next);
-                    loader.store(Ws + ((kb + 1) & 1) * kTile);
-                }
-                metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            metal::vec<bfloat, 4> a_next[KS * TM * 2];
+            if (more) {
+                LoadAStagedRec<TM, KS, 0, 0>::run(a_next, x, a_off, (kb + 1) * BK, m_frags);
             }
+            if (m_frags > 0) {
+                const threadgroup bfloat* ws = wsg + (kb & 1) * kTile;
+                RegStepKRec<TM, TN, KS, BKP, 0>::run(D, a_cur, ws, m_frags);
+            }
+            if (more) {
+                CopyVec4Rec<KS * TM * 2, 0>::run(a_cur, a_next);
+                loader.store(Ws + ((kb + 1) & 1) * kTile);
+            }
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
 
         if (rows <= 0) return;

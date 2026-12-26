@@ -35,6 +35,15 @@ pub fn compilePipelineFc(
     return cache.getOrCompileStaticFc(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
 }
 
+pub fn bindPipelineFc(
+    enc: *qs.Encoder,
+    ticket: qs.op_contract.DispatchTicket,
+    pso: qs.Pipeline,
+    fc: *const qs.FnConstants,
+) qs.Error!void {
+    try enc.bindSpecializedPipeline(ticket, pso, fc);
+}
+
 pub fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;
 }

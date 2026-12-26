@@ -5,7 +5,7 @@
 //!   - `encodeGatherQmmPaired` (`GatherQmmSegDbCore`, paired gate+up): separate or fused bank, SwiGLU / clamped /
 //!     per-expert scales / weighted / routed `moe_act` epilogues.
 //!   - `encodeGatherQmmStaged` (`GatherQmmStagedCore`, FP4 plain + optional token-order scatter `k in 1..8`).
-//!   - `encodeGatherQmmStagedPaired` (`GatherQmmStagedCore`, FP4 paired gate+up across all 22 staged/wide tiles).
+//!   - `encodeGatherQmmStagedPaired` (`GatherQmmStagedCore`, FP4 paired gate+up across all 16 staged/wide tiles).
 //!
 //! Bit-identical to `src/gather/gather.zig` and `gather_qmm_nax*.metal`.
 
@@ -68,13 +68,12 @@ pub const StagedTile = struct {
     wm: u32,
     wn: u32,
     gx: u32,
-    tg_a: bool = false,
     bn: u32 = 64,
     bk: u32 = 64,
 
     pub fn tileIndex(self: StagedTile) ?usize {
         for (graphs.STAGED_TILES, 0..) |t, i| {
-            if (t.bm == self.bm and t.wm == self.wm and t.wn == self.wn and t.bn == self.bn and t.bk == self.bk and t.tg_a == self.tg_a) {
+            if (t.bm == self.bm and t.wm == self.wm and t.wn == self.wn and t.bn == self.bn and t.bk == self.bk) {
                 return i;
             }
         }
@@ -365,6 +364,12 @@ pub const GatherQmmSpec = struct {
     rmap: ?qs.Tensor = null,
     /// Output `[M, 1, N]` bf16.
     y: qs.Tensor,
+    /// Prompt-mode flag: when `false` (default, non-prompt / MTP verify), enforces v1's
+    /// sorted row-block floor (`M >= 16 && M / E >= 4`, `src/gather/gather.zig:93`) because
+    /// below that MLX runs `gather_qmv` with a different reduction order and served MTP verify
+    /// rounds must preserve those bits. When `true` (prompt), no such bits are preserved and
+    /// `M < 16` is the caller's speed choice.
+    prompt: bool = false,
     /// Explicit tile plan (defaults to `plan(M, E, K, N, false)`).
     override_plan: ?Plan = null,
 };
@@ -384,9 +389,10 @@ pub const GatherPlainDims = struct {
     plan_kind: graphs.SegDbPlanKind,
 };
 
-const GatherPlainCheck = struct {
+pub const GatherPlainCheck = struct {
     format: QuantFormatSpec,
-    override_plan: ?Plan,
+    prompt: bool = false,
+    override_plan: ?Plan = null,
 };
 
 fn validateGatherPlainDims(
@@ -427,6 +433,11 @@ fn validateGatherPlainDims(
 
     const m = try op_contract.checkedPosDimU32(yf.shape[0]);
     if (yf.shape[1] != 1 or yf.shape[2] != wf.shape[1]) return error.InvalidShape;
+    // Non-prompt paths enforce v1's sorted row-block floor (`M >= 16 && M / E >= 4`,
+    // `src/gather/gather.zig:93`): below that, MLX runs `gather_qmv` with another sum order,
+    // and served MTP verify rounds must keep those bits. Prompt paths (`prompt == true`) keep
+    // no such bits; any `M < 16` threshold is a caller speed choice.
+    if (!cp.prompt and (m < 16 or (m / e) < 4)) return error.InvalidShape;
 
     var has_rmap = false;
     if (facts.get(.rmap)) |rf| {
@@ -547,7 +558,7 @@ fn dispatchSegDbPlain(
         .k_dim = d.k_dim,
     };
 
-    try enc.bindPipeline(ticket, pso);
+    try common.bindPipelineFc(enc, ticket, pso, &fc);
     try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
     try enc.setTensorReadOnly(spec.w, comptime common.bufSlot(root, "w"));
     try enc.setTensorReadOnly(spec.scales, comptime common.bufSlot(root, "scales"));
@@ -582,6 +593,7 @@ pub fn encodeGatherQmm(
     });
     const v = try op_contract.validate(&GATHER_PLAIN_CONTRACT, .metal, &facts, .{
         .format = spec.format,
+        .prompt = spec.prompt,
         .override_plan = spec.override_plan,
     });
     inline for ([_]graphs.SegDbFmt{ .affine2, .affine3, .affine4, .affine8, .mxfp4, .nvfp4 }) |fmt| {
@@ -618,6 +630,10 @@ pub const GatherQmmPairedSpec = struct {
     y: qs.Tensor,
     /// Dummy `[>= 1]` f32 buffer bound to unread f32 slots (`rw` / `row_wt`).
     dummy_f32: qs.Tensor,
+    /// Prompt-mode flag: when `false` (default, non-prompt / MTP verify), enforces v1's
+    /// sorted row-block floor (`M >= 16 && M / E >= 4`, `src/gather/gather.zig:93`).
+    /// When `true` (prompt, e.g. fused-bank prompt/routed), `M < 16` is the caller's speed choice.
+    prompt: bool = false,
     override_plan: ?Plan = null,
 };
 
@@ -641,12 +657,13 @@ pub const GatherPairedDims = struct {
     plan_kind: graphs.SegDbPlanKind,
 };
 
-const GatherPairedCheck = struct {
+pub const GatherPairedCheck = struct {
     format: QuantFormatSpec,
     fused_bank: bool,
     epi_mode: u32,
     limit_u32: u32,
-    override_plan: ?Plan,
+    prompt: bool = false,
+    override_plan: ?Plan = null,
 };
 
 fn epiMeta(ep: EpilogueSpec) struct { mode: u32, limit_u32: u32, sigtab: ?qs.Tensor, rw: ?qs.Tensor, row_wt: ?qs.Tensor } {
@@ -721,6 +738,11 @@ fn validateGatherPairedDims(
 
     const m = try op_contract.checkedPosDimU32(yf.shape[0]);
     if (yf.shape[1] != 1 or yf.shape[2] != @as(i32, @intCast(n))) return error.InvalidShape;
+    // Non-prompt paths enforce v1's sorted row-block floor (`M >= 16 && M / E >= 4`,
+    // `src/gather/gather.zig:93`): below that, MLX runs `gather_qmv` with another sum order,
+    // and served MTP verify rounds must keep those bits. Prompt paths (`prompt == true`) keep
+    // no such bits; any `M < 16` threshold is a caller speed choice.
+    if (!cp.prompt and (m < 16 or (m / e) < 4)) return error.InvalidShape;
 
     var has_rmap = false;
     if (facts.get(.rmap)) |rf| {
@@ -915,7 +937,7 @@ fn dispatchSegDbPaired(
     };
     const em = epiMeta(spec.epilogue);
 
-    try enc.bindPipeline(ticket, pso);
+    try common.bindPipelineFc(enc, ticket, pso, &fc);
     try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
     try enc.setTensorReadOnly(spec.w, comptime common.bufSlot(root, "w"));
     try enc.setTensorReadOnly(spec.scales, comptime common.bufSlot(root, "scales"));
@@ -972,6 +994,7 @@ pub fn encodeGatherQmmPaired(
         .fused_bank = spec.fused_bank,
         .epi_mode = em.mode,
         .limit_u32 = em.limit_u32,
+        .prompt = spec.prompt,
         .override_plan = spec.override_plan,
     });
     inline for ([_]graphs.SegDbFmt{ .affine2, .affine3, .affine4, .affine8, .mxfp4, .nvfp4 }) |fmt| {
@@ -1016,10 +1039,12 @@ pub const StagedPlainDims = struct {
     tile_idx: usize,
 };
 
-const StagedPlainCheck = struct {
+/// Contract check parameters for prompt-only staged plain/scatter FP4 gather.
+/// Staged paths serve prompt calls only (`prompt = true` in v1); `M < 16` is a caller speed choice.
+pub const StagedPlainCheck = struct {
     format: QuantFormatSpec,
-    scat_k: u32,
-    override_tile: ?StagedTile,
+    scat_k: u32 = 0,
+    override_tile: ?StagedTile = null,
 };
 
 fn validateStagedPlainDims(
@@ -1173,7 +1198,7 @@ fn dispatchStagedPlain(
     const rmap_t = if (spec.scatter) |sc| sc.rows else (spec.rmap orelse spec.tiles);
     const ridx_t = if (spec.scatter) |sc| sc.ridx else spec.tiles;
 
-    try enc.bindPipeline(ticket, pso);
+    try common.bindPipelineFc(enc, ticket, pso, &fc);
     try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
     try enc.setTensorReadOnly(spec.w, comptime common.bufSlot(root, "w"));
     try enc.setTensorReadOnly(spec.scales, comptime common.bufSlot(root, "scales"));
@@ -1262,12 +1287,16 @@ pub const StagedPairedDims = struct {
     tile_idx: usize,
 };
 
-const StagedPairedCheck = struct {
+/// Contract check parameters for prompt-only staged paired FP4 gather.
+/// Staged paths serve prompt calls only (`prompt = true` in v1); `M < 16` is a caller speed choice,
+/// and v1's `E >= 8` expert-scales floor was an MLX constant-memory binding quirk that does not
+/// apply to v2's `device` buffer binding.
+pub const StagedPairedCheck = struct {
     format: QuantFormatSpec,
     fused_bank: bool,
     epi_mode: u32,
     limit_u32: u32,
-    override_tile: ?StagedTile,
+    override_tile: ?StagedTile = null,
 };
 
 fn validateStagedPairedDims(
@@ -1488,7 +1517,7 @@ fn dispatchStagedPaired(
     };
     const em = epiMeta(spec.epilogue);
 
-    try enc.bindPipeline(ticket, pso);
+    try common.bindPipelineFc(enc, ticket, pso, &fc);
     try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
     try enc.setTensorReadOnly(spec.w, comptime common.bufSlot(root, "w"));
     try enc.setTensorReadOnly(spec.scales, comptime common.bufSlot(root, "scales"));
@@ -1677,7 +1706,7 @@ test "gemm_gather/gather_qmm: planner, staged gate-up schedule, and contracts ma
 
     // 3. STAGED_PLAIN_CONTRACT (tiles/w/x: 16 B, y: 8 B)
     {
-        const tile: StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .tg_a = false, .bn = 64, .bk = 64 };
+        const tile: StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .bn = 64, .bk = 64 };
         const stg_plain_check: StagedPlainCheck = .{
             .format = .{ .bits = 4, .group = 16, .mx = true },
             .scat_k = 0,
@@ -1711,7 +1740,7 @@ test "gemm_gather/gather_qmm: planner, staged gate-up schedule, and contracts ma
 
     // 4. STAGED_PAIRED_CONTRACT (tiles/w/up_w/x: 16 B, y: 8 B)
     {
-        const tile: StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .tg_a = false, .bn = 64, .bk = 64 };
+        const tile: StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .bn = 64, .bk = 64 };
         const stg_paired_check: StagedPairedCheck = .{
             .format = .{ .bits = 4, .group = 16, .mx = true },
             .fused_bank = false,

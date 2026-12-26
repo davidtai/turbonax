@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
 const graphs = @import("graphs.zig");
 const prep = @import("prep.zig");
@@ -211,11 +212,59 @@ pub const DECODE_PARTS_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.qsa_decode_parts_gqa8_ch32_bf16_metal_math_mode,
 };
 
-/// Encodes `qsa_decode_parts_gqa8_ch32_bf16`. Caller MUST issue `enc.memoryBarrierBuffers()`
-/// before this call whenever `q`/`k`/`v`/`blocks` were written earlier in the same compute encoder
-/// (or when overwriting shared `pacc`/`pml` after a previous `encodeDecodeMerge` to avoid WAR races),
-/// and again before `encodeDecodeMerge`.
-pub fn encodeDecodeParts(
+pub const DecodePartsFcKey = struct {
+    ratio: u32,
+    kb: u32,
+    bl_s2: u32,
+    q_s1: u32,
+    q_s3: u32,
+    k_s2: u32,
+    k_s3: u32,
+    v_s2: u32,
+    v_s3: u32,
+};
+
+pub fn buildDecodePartsFnConstants(key: DecodePartsFcKey) qs.Error!qs.FnConstants {
+    const root = graphs.graph_qsa_decode_parts_gqa8_ch32_bf16.single;
+    comptime {
+        for ([_][]const u8{ "k_len", "ns", "k_s1", "v_s1" }) |rt_nm| {
+            if (fusion.params.hasFnConst(root, rt_nm)) {
+                @compileError("QsaDecodePartsCore must never mark context-varying '" ++ rt_nm ++ "' as a function constant");
+            }
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "ratio", &fc, key.ratio);
+    try fusion.params.putFnConst(root, "kb", &fc, key.kb);
+    try fusion.params.putFnConst(root, "bl_s2", &fc, key.bl_s2);
+    try fusion.params.putFnConst(root, "q_s1", &fc, key.q_s1);
+    try fusion.params.putFnConst(root, "q_s3", &fc, key.q_s3);
+    try fusion.params.putFnConst(root, "k_s2", &fc, key.k_s2);
+    try fusion.params.putFnConst(root, "k_s3", &fc, key.k_s3);
+    try fusion.params.putFnConst(root, "v_s2", &fc, key.v_s2);
+    try fusion.params.putFnConst(root, "v_s3", &fc, key.v_s3);
+    return fc;
+}
+
+/// Pre-compiles and caches the model-fixed geometry/stride-specialized `QsaDecodePartsCore`
+/// Metal pipeline at model load (`k_len`, `ns`, `k_s1`, `v_s1` stay runtime).
+pub fn prewarmDecodePartsFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    key: DecodePartsFcKey,
+) prep.DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (key.ratio == 0 or key.kb == 0 or key.k_s3 != 1 or key.v_s3 != 1 or key.k_s2 != graphs.HEAD_DIM or key.v_s2 != graphs.HEAD_DIM) {
+        return error.InvalidShape;
+    }
+    const fc = try buildDecodePartsFnConstants(key);
+    const pso = try cache.getOrCompileBundleFc(dev, DECODE_PARTS_BUNDLE, &fc);
+    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < 256) return error.OccupancyFloorFailed;
+    return pso;
+}
+
+fn encodeDecodePartsImpl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -231,8 +280,6 @@ pub fn encodeDecodeParts(
         .pml = spec.pml.facts(),
     });
     const v = try op_contract.validate(&DECODE_PARTS_CONTRACT, .metal, &facts, spec.plan);
-    const pso = try cache.getOrCompileBundle(dev, DECODE_PARTS_BUNDLE);
-    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < 256) return error.OccupancyFloorFailed;
 
     const root = graphs.graph_qsa_decode_parts_gqa8_ch32_bf16.single;
     const p: graphs.DecodePartsParams = .{
@@ -254,14 +301,33 @@ pub fn encodeDecodeParts(
     const grid = [3]u32{ spec.plan.n_splits, v.dims.hkv, 1 };
     const tg = [3]u32{ graphs.GQA_SERVED * prep.SIMD_WIDTH, 1, 1 };
 
-    try enc.bindPipeline(v.ticket(), pso);
+    const pso = if (comptime require_fc) blk: {
+        const fc = try buildDecodePartsFnConstants(.{
+            .ratio = spec.plan.ratio,
+            .kb = spec.plan.kb,
+            .bl_s2 = v.dims.bl_s2,
+            .q_s1 = v.dims.q_s1,
+            .q_s3 = v.dims.q_s3,
+            .k_s2 = v.dims.k_s2,
+            .k_s3 = v.dims.k_s3,
+            .v_s2 = v.dims.v_s2,
+            .v_s3 = v.dims.v_s3,
+        });
+        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), DECODE_PARTS_BUNDLE, &fc, &p);
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, DECODE_PARTS_BUNDLE);
+        try enc.bindPipeline(v.ticket(), pso_rt);
+        try enc.setValue(graphs.DecodePartsParams, &p, comptime prep.paramsSlot(root));
+        break :blk pso_rt;
+    };
+    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < 256) return error.OccupancyFloorFailed;
+
     try enc.setTensorReadOnly(spec.q, comptime prep.bufSlot(root, "q"));
     try enc.setTensorReadOnly(spec.k, comptime prep.bufSlot(root, "k"));
     try enc.setTensorReadOnly(spec.v, comptime prep.bufSlot(root, "v"));
     try enc.setTensorReadOnly(spec.blocks, comptime prep.bufSlot(root, "blocks"));
     try enc.setTensor(spec.pacc, comptime prep.bufSlot(root, "pacc"));
     try enc.setTensor(spec.pml, comptime prep.bufSlot(root, "pml"));
-    try enc.setValue(graphs.DecodePartsParams, &p, comptime prep.paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{
         .graph_name = prep.graphNameFromBundle(DECODE_PARTS_BUNDLE),
@@ -269,6 +335,27 @@ pub fn encodeDecodeParts(
         .tg = tg,
         .metrics = .{ .max_total_threads_per_threadgroup = pso.max_tg_threads, .thread_execution_width = pso.simd_width, .static_tg_memory_bytes = 0 },
     };
+}
+
+/// Encodes unspecialized runtime-Params `qsa_decode_parts_gqa8_ch32_bf16`.
+pub fn encodeDecodeParts(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: DecodePartsSpec,
+) prep.DispatchError!prep.DispatchResult {
+    return encodeDecodePartsImpl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed request-path dispatch for prewarmed `qsa_decode_parts_gqa8_ch32_bf16`.
+/// Returns `Error.PipelineNotPrepared` if `prewarmDecodePartsFc` was not called at load; never falls back.
+pub fn encodeDecodePartsFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: DecodePartsSpec,
+) prep.DispatchError!prep.DispatchResult {
+    return encodeDecodePartsImpl(true, dev, cache, enc, spec);
 }
 
 // ── 2. `QsaDecodeMergeCore` (L271 `NS=65`, L759 `NS=64`) ─────────────────────
@@ -745,14 +832,14 @@ pub fn encodeDecodeMergeBatched(
     };
 }
 
-// ── 4. Batched Tree/Linear Separate-KV Verify `QsaDecodePartsTree` (`M = 2..8`) ──
+// ── 4. Batched Tree/Linear Separate-KV Verify `QsaDecodePartsTree` (`M = 1..8`) ──
 
 pub const MAX_TREE_NK_LEN: u32 = 16;
 
-/// Single-owner split plan for batched tree/linear separate-KV verify (`2 <= m_rows <= 8`).
-/// Keeps `M = 1` structurally on `QsaDecodeParts`/`Merge` while serving both linear and branching
-/// DFlash2 verify trees on immutable history `(k, v)` (`[0..p0)`) + separate candidate `(nk, nv)`
-/// (`[0..nk_len)`), reusing `DECODE_MERGE_BATCHED_BUNDLE` (`NS = 65`) unchanged.
+/// Single-owner split plan for tree/linear separate-KV decode & verify (`1 <= m_rows <= 8`).
+/// Serves single-row separate-KV MTP drafting (`m_rows == 1`, `tree_mode == true`, `ancb[0] = (1 << nk_len) - 1`)
+/// as well as linear and branching verify trees (`m_rows = 2..8`) on immutable history `(k, v)` (`[0..p0)`)
+/// + separate candidate `(nk, nv)` (`[0..nk_len)`), reusing `DECODE_MERGE_BATCHED_BUNDLE` (`NS = 65`) unchanged.
 ///
 /// ## Caller contract on GPU data (not host-verifiable)
 /// - Candidate order within the verify window is ascending candidate index (`nth_set_bit16`),
@@ -782,7 +869,7 @@ pub const QsaDecodeTreeSplitPlan = struct {
         kb: u32,
         ratio: u32,
     ) op_contract.Error!QsaDecodeTreeSplitPlan {
-        if (p0 < graphs.RATIO_SERVED or m_rows < 2 or m_rows > MAX_BATCHED_VERIFY_ROWS or
+        if (p0 < graphs.RATIO_SERVED or m_rows < 1 or m_rows > MAX_BATCHED_VERIFY_ROWS or
             nk_len < m_rows or nk_len > MAX_TREE_NK_LEN or
             kb != graphs.PREFILL_TOPK_CAP or ratio != graphs.RATIO_SERVED)
         {
@@ -1225,11 +1312,34 @@ test "qsa/decode: tree separate-KV split plan and fail-closed contracts" {
     // Exact hist_complete limit (n_extra == 0) is accepted.
     const plan_no_extra = try QsaDecodeTreeSplitPlan.init(17724, 3, 3, 4431, true, 512, 4);
     try std.testing.expectEqual(@as(u32, 65), plan_no_extra.n_splits);
+    // Single-row separate-KV overlay (M=1, nk_len=1..7, e.g. MTP drafting without padding rows) is accepted.
+    const plan_m1 = try QsaDecodeTreeSplitPlan.init(2048, 1, 4, 513, true, 512, 4);
+    try std.testing.expectEqual(@as(u32, 65), plan_m1.n_splits);
+    const plan_m1_cross = try QsaDecodeTreeSplitPlan.init(2047, 1, 5, 513, true, 512, 4);
+    try std.testing.expectEqual(@as(u32, 65), plan_m1_cross.n_splits);
+    const f_m1_parts: op_contract.Facts(DecodePartsTreeArg) = .init(.{
+        .q = prep.makeFakeFacts(&.{ 1, 16, 1, 256 }, .bfloat16, 1),
+        .k = prep.makeFakeFacts(&.{ 1, 2, 2048, 256 }, .bfloat16, 2),
+        .v = prep.makeFakeFacts(&.{ 1, 2, 2048, 256 }, .bfloat16, 3),
+        .nk = prep.makeFakeFacts(&.{ 1, 2, 4, 256 }, .bfloat16, 4),
+        .nv = prep.makeFakeFacts(&.{ 1, 2, 4, 256 }, .bfloat16, 5),
+        .blocks = prep.makeFakeFacts(&.{ 1, 1, 512 }, .int32, 6),
+        .ancb = prep.makeFakeFacts(&.{1}, .uint32, 7),
+        .pacc = prep.makeFakeFacts(&.{ 1, 16, 65, 256 }, .float32, 8),
+        .pml = prep.makeFakeFacts(&.{ 1, 16, 65, 2 }, .float32, 9),
+    });
+    _ = try op_contract.validate(&DECODE_PARTS_TREE_CONTRACT, .metal, &f_m1_parts, plan_m1);
+    const f_m1_merge: op_contract.Facts(DecodeMergeArg) = .init(.{
+        .pacc = prep.makeFakeFacts(&.{ 1, 16, 65, 256 }, .float32, 1),
+        .pml = prep.makeFakeFacts(&.{ 1, 16, 65, 2 }, .float32, 2),
+        .out = prep.makeFakeFacts(&.{ 1, 16, 1, 256 }, .bfloat16, 3),
+    });
+    _ = try op_contract.validate(&DECODE_MERGE_TREE_CONTRACT, .metal, &f_m1_merge, plan_m1);
 
-    // Keeps M=1 on QsaDecodeParts/Merge; refuses M=0, M=1, M=9, nk_len<m_rows, nk_len>16, tail+nk>16,
+    // Refuses M=0, M=9, nk_len<m_rows, nk_len>16, tail+nk>16,
     // small p0 where hist_complete+max_extra < 512, nb_blk_limit==0 (both tree and linear), bad nb_blk_limit, bad kb/ratio.
     try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 0, 4, 512, true, 512, 4));
-    try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 1, 4, 512, true, 512, 4));
+    try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 1, 0, 512, true, 512, 4));
     try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 9, 9, 514, true, 512, 4));
     try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 5, 4, 513, true, 512, 4));
     try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 4, 17, 516, true, 512, 4));

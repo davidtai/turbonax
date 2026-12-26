@@ -34,10 +34,6 @@ pub const tune = @import("tune.zig");
 pub const host = @import("host.zig");
 pub const arrays = @import("arrays.zig");
 pub const suite = @import("suite.zig");
-/// Batched bf16 GEMMs over strided views, the batches on the grid's z (src/batched/).
-pub const batched = @import("batched/batched.zig");
-/// The batched GEMM against float64 through a consumer's views, with planted controls (src/batched/).
-pub const batched_f64 = @import("batched/batched_f64.zig");
 pub const gather = @import("gather/gather.zig");
 /// The gathers' float64-reference tests, with their plants (src/gather/reference.zig).
 pub const gather_f64 = @import("gather/reference.zig");
@@ -78,11 +74,11 @@ pub const pack = struct {
     pub const rf = @import("pack/rf.zig");
     pub const files = @import("pack/files.zig");
     pub const writer = @import("pack/writer.zig");
-    pub const retrofit = @import("pack/retrofit.zig");
+    pub const retrofit = @import("retrofit");
 };
 /// The int8 GEMM formats of docs/int8-formats.md on the host, to the bit (`HINT8`, names, the H<h> rotation, the F
 /// quantizer, the R, B and B/R folds, the arm list), and their float64 study with planted controls (src/w8a8/).
-pub const w8a8_block_f64 = @import("w8a8/w8a8_block_f64.zig");
+pub const w8a8_block_f64 = @import("w8a8_block_f64");
 /// MLX's fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/).
 pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
 /// The 32-column GEMM (src/narrow/).
@@ -99,10 +95,6 @@ pub const lane_attn_f64 = @import("attention/lane_attn_f64.zig");
 pub const narrow_f64 = @import("narrow/narrow_f64.zig");
 /// MLX's fused NAX GEMM against float64, with planted controls (src/mlx_gemm/).
 pub const mlx_gemm_f64 = @import("mlx_gemm/mlx_gemm_f64.zig");
-/// The verify GEMM's NAX m16 tile against float64, with planted controls (src/linear/).
-pub const vqmm_nax_f64 = @import("linear/vqmm_nax_f64.zig");
-/// The lane GEMM against float64, with planted controls (src/qmm/).
-pub const lane_qmm_f64 = @import("qmm/lane_qmm_f64.zig");
 /// The gathered MoE GEMM and fused gate+up on the matrix units over a consumer's weight-row decoder (GGUF's gather_nax) (src/decoded_gather/).
 pub const decoded_gather = @import("decoded_gather/decoded_gather.zig");
 /// Packed-KV (affine 4/8-bit) attention through matmul2d, t_q 1..8, head dim 256 (src/attention/).
@@ -113,16 +105,6 @@ pub const nax_attention = @import("attention/nax_attention.zig");
 pub const int8_attn = @import("dit/int8_attn.zig");
 /// Decode attention with the one-row step's bits on every row (src/attention/).
 pub const lane_attn = @import("attention/lane_attn.zig");
-/// The opt-in, lossy int8-activation prefill of 2-bit Prism packs (src/qmm/).
-pub const qmm_int8 = @import("qmm/qmm_int8.zig");
-/// The row-exact lane GEMM (4, 5, 6 and 8 bits, 1 to 128 rows, the tiled weight's prompt and int8 prefill) (src/qmm/).
-pub const lane_qmm = @import("qmm/lane_qmm.zig");
-/// The verify GEMM's NAX m16 tile over affine banks (src/linear/).
-pub const vqmm_nax = @import("linear/vqmm_nax.zig");
-/// The 2-bit few-row NAX GEMM of Prism packs at verify widths 6 to 16 (src/qmm/).
-pub const qmv_nax2 = @import("qmm/qmv_nax2.zig");
-/// The MPP layout test: every launched (descriptor, simdgroups, types) against this OS's MPP map (src/mpp.metal's rule).
-pub const mpp_layout = @import("mpp_layout.zig");
 
 pub const Kind = tune.Kind;
 pub const Config = tune.Config;

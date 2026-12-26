@@ -86,18 +86,17 @@ struct qs_rpar_unwrap_in<::QsChain<Pro, Mid, Epi>> {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 
 /// Exact 2-bucket `HOT_MIN_M` tile split helper shared between `L303` (`PAR_SINGLE_PASS=1`)
-/// and `L314` (`PAR_SINGLE_PASS=0`).
+/// and `L314` (`PAR_SINGLE_PASS=0`). Compile-time template params preserve LLVM range proofs.
+template <uint tile_bm, uint hot_min_m>
 static QS_DEVICE QS_FORCEINLINE void qs_rpar_compute_tile_counts(
     uint count,
-    uint tile_bm,
-    uint hot_min_m,
     thread uint& nt_big,
     thread uint& nt_sml
 ) {
     nt_big = 0u;
     nt_sml = 0u;
     if (count > 0u) {
-        if (tile_bm == 32u) {
+        if constexpr (tile_bm == 32u) {
             const uint q32 = count >> 5;
             const uint r32 = count & 31u;
             if (r32 >= hot_min_m) {
@@ -116,10 +115,10 @@ static QS_DEVICE QS_FORCEINLINE void qs_rpar_compute_tile_counts(
 }
 
 /// Exact tile + `TILE_META[4]` emitter shared between `L303` and `L314`.
+template <uint tile_bm, uint hot_min_m>
 static QS_DEVICE QS_FORCEINLINE void qs_rpar_emit_tiles_and_meta(
     uint tid,
     uint count,
-    uint tile_bm,
     uint max_tiles,
     uint p_base,
     uint nt_big,
@@ -140,14 +139,24 @@ static QS_DEVICE QS_FORCEINLINE void qs_rpar_emit_tiles_and_meta(
                 uint4(tid, p_base + j * tile_bm, metal::min(tile_bm, count - j * tile_bm), 0u);
         }
     }
-    if (nt_sml != 0u) {
-        const uint p_sml0 = p_base + nt_big * tile_bm;
-        const uint c_rem = count - nt_big * tile_bm;
-        for (uint j = 0u; j < nt_sml; ++j) {
-            const uint dst_t = ts_base + j;
-            if (dst_t < max_tiles) {
-                ((device uint4*)tiles_ptr)[dst_t] =
-                    uint4(tid, p_sml0 + j * 16u, metal::min(16u, c_rem - j * 16u), 0u);
+    if constexpr (tile_bm == 32u && hot_min_m <= 17u) {
+        // r32 < hot_min_m <= 17 implies nt_sml is at most 1 (matches v1 straight-line store).
+        if (nt_sml != 0u && ts_base < max_tiles) {
+            const uint p_sml0 = p_base + nt_big * tile_bm;
+            const uint c_rem = count - nt_big * tile_bm;
+            ((device uint4*)tiles_ptr)[ts_base] =
+                uint4(tid, p_sml0, metal::min(16u, c_rem), 0u);
+        }
+    } else {
+        if (nt_sml != 0u) {
+            const uint p_sml0 = p_base + nt_big * tile_bm;
+            const uint c_rem = count - nt_big * tile_bm;
+            for (uint j = 0u; j < nt_sml; ++j) {
+                const uint dst_t = ts_base + j;
+                if (dst_t < max_tiles) {
+                    ((device uint4*)tiles_ptr)[dst_t] =
+                        uint4(tid, p_sml0 + j * 16u, metal::min(16u, c_rem - j * 16u), 0u);
+                }
             }
         }
     }
@@ -228,12 +237,143 @@ struct MoeRouteParPass1Core {
     }
 };
 
-/// `L303` (`RouteParSinglePassHook`, 17,536 B SMEM) & `L314` (`RouteParTwoPassHook`, 1,152 B SMEM):
-/// Deterministic Parallel Route (`HINT4_MOE_MODE == 39, EMIT_INV_PAIR == 1`).
+/// `L303` (`RouteParSinglePassHook`, typed SMEM 17,536 B, `.minimal_tidx`):
+/// Single-TG Deterministic Parallel Route (`HINT4_MOE_MODE == 39, PAR_SINGLE_PASS=1, EMIT_INV_PAIR=1`).
+struct MoeRouteParFastCore {
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_atomic_u32) masks,
+        QS_SHARED_PTR(qs_u32) exp_off,
+        QS_SHARED_PTR(qs_u32) w_pair,
+        QS_SHARED_PTR(qs_u32) w_tbig,
+        QS_SHARED_PTR(qs_u32) w_tsml,
+        QS_SHARED_PTR(qs_u32) w_act
+        QS_METAL_MIN_TIDX_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        typedef typename qs_rpar_unwrap_in<typename Binding::in_t>::loader_t Loader;
+        constexpr uint E = Loader::kE;
+        constexpr uint TILE_BM = Loader::kTileBm;
+        constexpr uint TOPK = Loader::kTopK;
+        constexpr uint HOT_MIN_M = Loader::kHotMinM;
+        static_assert(E >= 1u && E <= 256u && (TILE_BM == 16u || TILE_BM == 32u) && TOPK >= 1u && HOT_MIN_M >= 1u && HOT_MIN_M <= 32u, "invalid MODE 39 args");
+
+        const uint tid = QS_THREAD_IDX_FLAT();
+        const uint sg = qs_sgi;
+        const uint lane = qs_lane;
+        const uint total_pairs = p.qs__op_total_pairs;
+        const uint max_tiles = (TILE_BM == 32u && HOT_MIN_M <= 17u)
+            ? metal::max(1u, metal::min(E, total_pairs) + total_pairs / 32u)
+            : metal::max(1u, metal::min(E, total_pairs) + total_pairs / 16u);
+
+        const uint groups = (total_pairs + 31u) >> 5;
+        for (uint j = 0u; j < groups; ++j) {
+            metal::atomic_store_explicit(&masks[j * 256u + tid], 0u, metal::memory_order_relaxed);
+        }
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        const uint ex0 = (tid < total_pairs) ? uint(b.qs__op_inds[tid]) : E;
+        const uint ex1 = (tid + 256u < total_pairs) ? uint(b.qs__op_inds[tid + 256u]) : E;
+        if (ex0 < E) {
+            metal::atomic_fetch_or_explicit(&masks[sg * 256u + ex0], 1u << lane, metal::memory_order_relaxed);
+        }
+        if (ex1 < E) {
+            metal::atomic_fetch_or_explicit(&masks[(sg + 8u) * 256u + ex1], 1u << lane, metal::memory_order_relaxed);
+        }
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        uint count = 0u;
+        if (tid < E) {
+            for (uint j = 0u; j < groups; ++j) {
+                count += metal::popcount(metal::atomic_load_explicit(&masks[j * 256u + tid], metal::memory_order_relaxed));
+            }
+        }
+
+        uint nt_big = 0u;
+        uint nt_sml = 0u;
+        qs_rpar_compute_tile_counts<TILE_BM, HOT_MIN_M>(count, nt_big, nt_sml);
+        const uint is_a = (count > 0u) ? 1u : 0u;
+
+        const uint p_pre = metal::simd_prefix_exclusive_sum(count);
+        const uint tb_pre = metal::simd_prefix_exclusive_sum(nt_big);
+        const uint ts_pre = metal::simd_prefix_exclusive_sum(nt_sml);
+        const uint act_pre = metal::simd_prefix_exclusive_sum(is_a);
+        if (lane == 31u) {
+            w_pair[sg] = p_pre + count;
+            w_tbig[sg] = tb_pre + nt_big;
+            w_tsml[sg] = ts_pre + nt_sml;
+            w_act[sg] = act_pre + is_a;
+        }
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        uint wp_l = 0u, wtb_l = 0u, wts_l = 0u, wa_l = 0u;
+        if (lane < 8u) {
+            wp_l = w_pair[lane];
+            wtb_l = w_tbig[lane];
+            wts_l = w_tsml[lane];
+            wa_l = w_act[lane];
+        }
+        const uint p_off = metal::simd_broadcast(metal::simd_prefix_exclusive_sum(wp_l), ushort(sg));
+        const uint tb_scan = metal::simd_prefix_exclusive_sum(wtb_l);
+        const uint tb_off = metal::simd_broadcast(tb_scan, ushort(sg));
+        const uint tot_big = metal::simd_broadcast(tb_scan + wtb_l, ushort(7));
+        const uint ts_off = metal::simd_broadcast(metal::simd_prefix_exclusive_sum(wts_l), ushort(sg));
+        const uint act_off = metal::simd_broadcast(metal::simd_prefix_exclusive_sum(wa_l), ushort(sg));
+        const uint p_base = p_off + p_pre;
+        const uint tb_base = tb_off + tb_pre;
+        const uint ts_base = tot_big + ts_off + ts_pre;
+
+        exp_off[tid] = p_base;
+        qs_rpar_emit_tiles_and_meta<TILE_BM, HOT_MIN_M>(
+            tid, count, max_tiles, p_base, nt_big, nt_sml, tb_base, ts_base, tot_big,
+            act_off, act_pre, is_a, b.qs__op_tiles, b.qs__op_tile_meta
+        );
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        const uint lane_mask = (1u << lane) - 1u;
+        if (ex0 < E) {
+            uint r0 = metal::popcount(metal::atomic_load_explicit(&masks[sg * 256u + ex0], metal::memory_order_relaxed) & lane_mask);
+            for (uint g = 0u; g < sg; ++g) {
+                r0 += metal::popcount(metal::atomic_load_explicit(&masks[g * 256u + ex0], metal::memory_order_relaxed));
+            }
+            const uint wp0 = exp_off[ex0] + r0;
+            b.qs__op_sorted_pair[wp0] = tid;
+            b.qs__op_rmap[wp0] = tid / TOPK;
+            b.qs__op_inv_pair[tid] = wp0;
+        }
+        if (ex1 < E) {
+            const uint sg1 = sg + 8u;
+            uint r1 = metal::popcount(metal::atomic_load_explicit(&masks[sg1 * 256u + ex1], metal::memory_order_relaxed) & lane_mask);
+            for (uint g = 0u; g < sg1; ++g) {
+                r1 += metal::popcount(metal::atomic_load_explicit(&masks[g * 256u + ex1], metal::memory_order_relaxed));
+            }
+            const uint p1 = tid + 256u;
+            const uint wp1 = exp_off[ex1] + r1;
+            b.qs__op_sorted_pair[wp1] = p1;
+            b.qs__op_rmap[wp1] = p1 / TOPK;
+            b.qs__op_inv_pair[p1] = wp1;
+        }
+#else
+        (void)b;
+        (void)p;
+        (void)masks;
+        (void)exp_off;
+        (void)w_pair;
+        (void)w_tbig;
+        (void)w_tsml;
+        (void)w_act;
+#endif
+    }
+};
+
+/// `L314` (`RouteParTwoPassHook`, 1,152 B SMEM):
+/// Multi-TG Deterministic Parallel Route Pass 2 (`HINT4_MOE_MODE == 39, PAR_SINGLE_PASS=0, EMIT_INV_PAIR=1`).
 struct MoeRouteParCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
-        return qs_rpar_unwrap_in<typename Binding::in_t>::mode_t::kSinglePass ? 17536u : 1152u;
+        return 1152u;
     }
 
     template <typename Binding, typename Bindings, typename Params>
@@ -246,6 +386,7 @@ struct MoeRouteParCore {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         typedef typename qs_rpar_unwrap_in<typename Binding::in_t>::loader_t Loader;
         typedef typename qs_rpar_unwrap_in<typename Binding::in_t>::mode_t ModeHook;
+        static_assert(!ModeHook::kSinglePass, "Single-pass L303 uses MoeRouteParFastCore");
 
         constexpr uint E = Loader::kE;
         constexpr uint TILE_BM = Loader::kTileBm;
@@ -261,104 +402,7 @@ struct MoeRouteParCore {
             ? metal::max(1u, metal::min(E, total_pairs) + total_pairs / 32u)
             : metal::max(1u, metal::min(E, total_pairs) + total_pairs / 16u);
 
-        if constexpr (ModeHook::kSinglePass) {
-            threadgroup metal::atomic_uint* masks = reinterpret_cast<threadgroup metal::atomic_uint*>(smem);
-            threadgroup uint* exp_off = reinterpret_cast<threadgroup uint*>(smem + 16384u);
-            threadgroup uint* w_pair = exp_off + 256;
-            threadgroup uint* w_tbig = w_pair + 8;
-            threadgroup uint* w_tsml = w_tbig + 8;
-            threadgroup uint* w_act = w_tsml + 8;
-
-            const uint groups = (total_pairs + 31u) >> 5;
-            for (uint j = 0u; j < groups; ++j) {
-                metal::atomic_store_explicit(&masks[j * 256u + tid], 0u, metal::memory_order_relaxed);
-            }
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-
-            const uint ex0 = (tid < total_pairs) ? uint(b.qs__op_inds[tid]) : E;
-            const uint ex1 = (tid + 256u < total_pairs) ? uint(b.qs__op_inds[tid + 256u]) : E;
-            if (ex0 < E) {
-                metal::atomic_fetch_or_explicit(&masks[sg * 256u + ex0], 1u << lane, metal::memory_order_relaxed);
-            }
-            if (ex1 < E) {
-                metal::atomic_fetch_or_explicit(&masks[(sg + 8u) * 256u + ex1], 1u << lane, metal::memory_order_relaxed);
-            }
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-
-            uint count = 0u;
-            if (tid < E) {
-                for (uint j = 0u; j < groups; ++j) {
-                    count += metal::popcount(metal::atomic_load_explicit(&masks[j * 256u + tid], metal::memory_order_relaxed));
-                }
-            }
-
-            uint nt_big = 0u;
-            uint nt_sml = 0u;
-            qs_rpar_compute_tile_counts(count, TILE_BM, HOT_MIN_M, nt_big, nt_sml);
-            const uint is_a = (count > 0u) ? 1u : 0u;
-
-            const uint p_pre = metal::simd_prefix_exclusive_sum(count);
-            const uint tb_pre = metal::simd_prefix_exclusive_sum(nt_big);
-            const uint ts_pre = metal::simd_prefix_exclusive_sum(nt_sml);
-            const uint act_pre = metal::simd_prefix_exclusive_sum(is_a);
-            if (lane == 31u) {
-                w_pair[sg] = p_pre + count;
-                w_tbig[sg] = tb_pre + nt_big;
-                w_tsml[sg] = ts_pre + nt_sml;
-                w_act[sg] = act_pre + is_a;
-            }
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-
-            uint p_off = 0u, tb_off = 0u, ts_off = 0u, act_off = 0u, tot_big = 0u;
-            #pragma clang loop unroll(full)
-            for (uint s_idx = 0u; s_idx < 8u; ++s_idx) {
-                const uint wp_s = w_pair[s_idx];
-                const uint wtb_s = w_tbig[s_idx];
-                const uint wts_s = w_tsml[s_idx];
-                const uint wa_s = w_act[s_idx];
-                tot_big += wtb_s;
-                if (s_idx < sg) {
-                    p_off += wp_s;
-                    tb_off += wtb_s;
-                    ts_off += wts_s;
-                    act_off += wa_s;
-                }
-            }
-            const uint p_base = p_off + p_pre;
-            const uint tb_base = tb_off + tb_pre;
-            const uint ts_base = tot_big + ts_off + ts_pre;
-
-            exp_off[tid] = p_base;
-            qs_rpar_emit_tiles_and_meta(
-                tid, count, TILE_BM, max_tiles, p_base, nt_big, nt_sml, tb_base, ts_base, tot_big,
-                act_off, act_pre, is_a, b.qs__op_tiles, b.qs__op_tile_meta
-            );
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-
-            const uint lane_mask = (1u << lane) - 1u;
-            if (ex0 < E) {
-                uint r0 = metal::popcount(metal::atomic_load_explicit(&masks[sg * 256u + ex0], metal::memory_order_relaxed) & lane_mask);
-                for (uint g = 0u; g < sg; ++g) {
-                    r0 += metal::popcount(metal::atomic_load_explicit(&masks[g * 256u + ex0], metal::memory_order_relaxed));
-                }
-                const uint wp0 = exp_off[ex0] + r0;
-                b.qs__op_sorted_pair[wp0] = tid;
-                b.qs__op_rmap[wp0] = tid / TOPK;
-                b.qs__op_inv_pair[tid] = wp0;
-            }
-            if (ex1 < E) {
-                const uint sg1 = sg + 8u;
-                uint r1 = metal::popcount(metal::atomic_load_explicit(&masks[sg1 * 256u + ex1], metal::memory_order_relaxed) & lane_mask);
-                for (uint g = 0u; g < sg1; ++g) {
-                    r1 += metal::popcount(metal::atomic_load_explicit(&masks[g * 256u + ex1], metal::memory_order_relaxed));
-                }
-                const uint p1 = tid + 256u;
-                const uint wp1 = exp_off[ex1] + r1;
-                b.qs__op_sorted_pair[wp1] = p1;
-                b.qs__op_rmap[wp1] = p1 / TOPK;
-                b.qs__op_inv_pair[p1] = wp1;
-            }
-        } else {
+        {
             const uint blk = qs_tgid3.x;
             const uint num_blocks = (total_pairs + 255u) >> 8;
 
@@ -390,7 +434,7 @@ struct MoeRouteParCore {
             uint ts_pre = 0u;
             uint act_pre = 0u;
             if (blk == 0u) {
-                qs_rpar_compute_tile_counts(count, TILE_BM, HOT_MIN_M, nt_big, nt_sml);
+                qs_rpar_compute_tile_counts<TILE_BM, HOT_MIN_M>(count, nt_big, nt_sml);
                 is_a = (count > 0u) ? 1u : 0u;
                 tb_pre = metal::simd_prefix_exclusive_sum(nt_big);
                 ts_pre = metal::simd_prefix_exclusive_sum(nt_sml);
@@ -427,8 +471,8 @@ struct MoeRouteParCore {
                 }
                 const uint tb_base = tb_off + tb_pre;
                 const uint ts_base = tot_big + ts_off + ts_pre;
-                qs_rpar_emit_tiles_and_meta(
-                    tid, count, TILE_BM, max_tiles, p_base, nt_big, nt_sml, tb_base, ts_base, tot_big,
+                qs_rpar_emit_tiles_and_meta<TILE_BM, HOT_MIN_M>(
+                    tid, count, max_tiles, p_base, nt_big, nt_sml, tb_base, ts_base, tot_big,
                     act_off, act_pre, is_a, b.qs__op_tiles, b.qs__op_tile_meta
                 );
             }

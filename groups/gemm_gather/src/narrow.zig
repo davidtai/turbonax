@@ -123,7 +123,7 @@ fn dispatchNarrow(
     const grid: [3]u32 = .{ 1, common.ceilDiv(dims.l_rows, 16), 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
 
-    try enc.bindPipeline(ticket, pso);
+    try common.bindPipelineFc(enc, ticket, pso, &fc);
     try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
     try enc.setTensorReadOnly(spec.w, comptime common.bufSlot(root, "w"));
     try enc.setTensor(spec.y, comptime common.bufSlot(root, "y"));

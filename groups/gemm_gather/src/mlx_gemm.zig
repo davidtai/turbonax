@@ -64,7 +64,7 @@ pub const MlxGemmDims = struct {
     blocked: bool,
 };
 
-const MlxGemmCheckParams = struct {
+pub const MlxGemmCheckParams = struct {
     mma_dtype: qs.DType,
     out_round: qs.DType,
     blocked: bool,
@@ -214,7 +214,7 @@ fn dispatchMlxGemm(
     const grid: [3]u32 = .{ tiles_n * swz_m, common.ceilDiv(tiles_m, swz_m), 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
 
-    try enc.bindPipeline(ticket, pso);
+    try common.bindPipelineFc(enc, ticket, pso, &fc);
     try enc.setTensorReadOnly(spec.a, comptime common.bufSlot(root, "a"));
     try enc.setTensorReadOnly(spec.b, comptime common.bufSlot(root, "b"));
     try enc.setTensor(spec.y, comptime common.bufSlot(root, "y"));

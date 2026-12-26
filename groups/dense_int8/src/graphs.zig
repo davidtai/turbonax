@@ -595,6 +595,7 @@ pub const graph_dense_i8_fold_64x128_sg8_s0_k2048_bf16 = makeDenseGraph(
     &node_fold_store_bf16,
 );
 
+// Kept runtime params: M5 Ultra qwen4#73 proof measured +3.6% to +4.2% regression with compile-time N/K.
 pub const graph_dense_i8_narrow_16x64_sg4_bf16 = makeDenseGraph(
     "dense_i8_narrow_16x64_sg4_bf16",
     "DenseInt8NarrowCore",

@@ -7,7 +7,7 @@
 Built from the KGDAG as `MapCore` roots (`tree.MapCore.initMinimalMetal`) in `groups/gemm_gather/src/graphs.zig`:
 - 1 tile-scan graph (`gemm_gather_qmm_tile_scan`, runtime `BM`).
 - 60 seg/db graphs (`6 formats x (4 plain + 6 paired)` schedules).
-- 88 staged FP4 graphs (`2 FP4 formats x 22 staged/wide tile configs x (plain/scatter + paired)`).
+- 64 staged FP4 graphs (`2 FP4 formats x 16 register-staged/wide tile configs x (plain/scatter + paired)`).
 
 ```mermaid
 flowchart LR
@@ -49,14 +49,14 @@ flowchart LR
 | Slot | What a part must provide | Owner of the list |
 |---|---|---|
 | `in` (seg/db) | `Impl` exporting `kSched`, `kBM`, `kBK`, `kPad`, `kIsFp4`, `kBits`, `kFp4Gs`, `kThreads`, `kLT` | `groups/gemm_gather/src/graphs.zig`, `gather_qmm_nax_core.qkh.hpp` |
-| `in` (staged) | `Impl` exporting `kBM`, `kWM`, `kWN`, `kBN`, `kBK`, `kTgA`, `kFp4Gs` | Same files |
+| `in` (staged) | `Impl` exporting `kBM`, `kWM`, `kWN`, `kBN`, `kBK`, `kFp4Gs` | Same files |
 | `store` | `kPair` trait (`GatherQmmPlainStore` vs `GatherQmmPairedActStore`) | Same files |
 
 ## Dispatch
 
 - Tile scan: grid `(1, 1, 1)`, TG `(1024, 1, 1)`, SMEM `16,512 B`.
 - Seg/db: grid `(gx ? gx : cols, gx ? ceil(max_tiles/gx)*cols : max_tiles, 1)`, TG `(2 * BM, 1, 1)`, SMEM `9,216 B` (`seg64`) to `25,600 B` (`seg128_k128` with `PAD=8192`).
-- Staged: grid `(gx ? gx : cols, gx ? ceil(max_tiles/gx)*cols : max_tiles, 1)`, TG `(WM * WN * 32, 1, 1)`, SMEM `18,432 B` to `27,648 B` (`<= 32,768 B`).
+- Staged: grid `(gx ? gx : cols, gx ? ceil(max_tiles/gx)*cols : max_tiles, 1)`, TG `(WM * WN * 32, 1, 1)`, SMEM `10,240 B` to `24,576 B` (`<= 32,768 B`).
 - Zig dispatch: `encodeTileScan`, `encodeGatherQmm`, `encodeGatherQmmPaired`, `encodeGatherQmmStaged`, `encodeGatherQmmStagedPaired` in `groups/gemm_gather/src/gather_qmm.zig`.
 
 ## Exactness

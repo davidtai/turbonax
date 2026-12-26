@@ -670,6 +670,11 @@ noinline fn emitOneGraph(
     }
     try msl.appendSlice(allocator, qs_kernel_h);
     try msl.append(allocator, '\n');
+    const fc_push = codegen.metalFnConstParamRefPush(abi);
+    if (fc_push.len > 0) {
+        try msl.appendSlice(allocator, fc_push);
+        try msl.append(allocator, '\n');
+    }
     if (std.mem.indexOf(u8, qs_kernel_h, "QS_METAL_MIN_U16_ATTRS") == null) {
         try msl.appendSlice(allocator,
             \\#ifndef QS_METAL_MIN_U16_ATTRS

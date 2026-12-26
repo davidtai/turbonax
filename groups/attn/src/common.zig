@@ -242,8 +242,18 @@ pub fn compileAndValidatePipelineFc(
     return .{ .pso = pso, .metrics = metrics };
 }
 
-/// Single centralized bind helper for all Package A attention pipelines (including
-/// function-constant specialized PSOs) so checked bind-path migrations touch one site.
+/// Centralized bind helper for unspecialized (`FnConstants.none`) Package A attention pipelines.
 pub fn bindPipeline(enc: *qs.Encoder, ticket: anytype, compiled: CompiledPipeline) qs.Error!void {
     try enc.bindPipeline(ticket, compiled.pso);
+}
+
+/// Centralized bind helper for function-constant specialized Package A attention pipelines;
+/// validates `compiled.pso` against caller-supplied expected `fc` via `bindSpecializedPipeline`.
+pub fn bindPipelineFc(
+    enc: *qs.Encoder,
+    ticket: anytype,
+    compiled: CompiledPipeline,
+    fc: *const qs.FnConstants,
+) qs.Error!void {
+    try enc.bindSpecializedPipeline(ticket, compiled.pso, fc);
 }

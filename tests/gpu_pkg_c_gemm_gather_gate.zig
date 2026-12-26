@@ -18,15 +18,16 @@
 //!        aligned & unaligned (`N=96, K=160/192`), plain (`db32/db64/db96/seg64`) & row-mapped, paired separate & fused bank,
 //!        SwiGLU (`limit=0, 1, 10`), weighted (`row_wt`), per-expert scales (`esc=1, 2, 3`), routed `moe_act` —
 //!        0-ULP vs v1 `gather_qmm_nax{,_mapped}.metal` with verbatim kit `fp4_scale.metal` + f64 oracle.
-//!      - `Staged`: all 22 unique staged/wide tiles (`tg_a=false/true`) x BOTH `MXFP4` & `NVFP4` (88/88 graphs),
+//!      - `Staged`: all 16 unique register-staged/wide tiles x BOTH `MXFP4` & `NVFP4` (64/64 graphs),
 //!        plain + token-order scatter (`k in {1, 2, 4, 6, 8}`) + paired routed, SwiGLU (`limit=0, 10`, `esc=2, 3`),
 //!        weighted SwiGLU, `gx={0, 16, 32}` including `max_tiles > gx` wraparound —
 //!        0-ULP vs v1 `gather_qmm_nax_staged.metal` (and v1 `mapped` for weighted) + f64 oracle.
 //!   5. 24 compiled GPU mutants across all 4 sub-families + TileScan/SegDb/Staged/Scatter + NVFP4 e4m3 subnormal mutant.
-//!   6. 12-row standard per-row speed gate vs verbatim v1 Metal via `harness.SpeedGate` (`-Dmicrobench=<dir>`).
+//!   6. 13-row standard per-row speed gate vs verbatim v1 Metal via `harness.SpeedGate` (`-Dmicrobench=<dir>`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const gg = @import("turbonax_gemm_gather");
 const nax_bf16 = @import("turbonax_nax_bf16");
 const fusion_gen = @import("turbonax_fusion_generated");
@@ -255,10 +256,10 @@ fn expectExactU32(v1: []const u32, v2: []const u32, label: []const u8) !void {
     }
 }
 
-// ── Verbatim v1 Metal Compilation Helpers (via `qs.custom_kernel.generateSource`) ──
+// ── Verbatim v1 Metal Compilation Helpers (via `qmlx.custom_kernel.generateSource`) ──
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -269,12 +270,12 @@ const V1Compiled = struct {
 fn compileV1(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
-    desc: qs.custom_kernel.KernelDesc,
+    desc: qmlx.custom_kernel.KernelDesc,
     ins: []const qs.Tensor,
     outs: []const qs.Tensor,
-    targs: []const qs.custom_kernel.TemplateBinding,
+    targs: []const qmlx.custom_kernel.TemplateBinding,
 ) !V1Compiled {
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, targs);
     errdefer gen.deinit(allocator);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = gen.fn_name_z,
@@ -294,7 +295,7 @@ fn encodeV1(
     tg: [3]u32,
 ) !void {
     const grid_threads: [3]u32 = .{ grid_tg[0] * tg[0], grid_tg[1] * tg[1], grid_tg[2] * tg[2] };
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, enc, v1.pso, v1.gen.shape_infos, ins, outs, grid_threads, tg, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, enc, v1.pso, v1.gen.shape_infos, ins, outs, grid_threads, tg, null);
 }
 
 const V1_DECODED_HEADER =
@@ -345,7 +346,7 @@ test "gpu-pkg-c-parity: 1/5 narrow gemmN32 0-ULP vs v1 + f64 oracle across L={1,
 
             const ins = [_]qs.Tensor{ x, w };
             const outs = [_]qs.Tensor{y1.view};
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "OT", .value = .{ .dtype = dt } },
                 .{ .name = "KD", .value = .{ .int = @intCast(sh.k) } },
@@ -500,7 +501,7 @@ test "gpu-pkg-c-parity: 2/5 mlx_gemm NT 0-ULP vs v1 + f64 oracle across DeepSeek
 
         const ins = [_]qs.Tensor{ a, b };
         const outs = [_]qs.Tensor{y1.view};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = c.mma } },
             .{ .name = "TA", .value = .{ .dtype = c.ta } },
             .{ .name = "TB", .value = .{ .dtype = c.tb } },
@@ -664,7 +665,7 @@ test "gpu-pkg-c-parity: 3/5 decoded_gather plain & GU 0-ULP vs v1 + f64 oracle (
             const o2 = try harness.allocGuardedTensor(&arena, &.{ P, N }, dt, true);
             const ins = [_]qs.Tensor{ x, wg, offs, tiles };
             const outs = [_]qs.Tensor{o1.view};
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = dt } },
                 .{ .name = "K", .value = .{ .int = K } },
                 .{ .name = "N", .value = .{ .int = N } },
@@ -729,7 +730,7 @@ test "gpu-pkg-c-parity: 3/5 decoded_gather plain & GU 0-ULP vs v1 + f64 oracle (
             const o2 = try harness.allocGuardedTensor(&arena, &.{ P, N }, dt, true);
             const ins = [_]qs.Tensor{ x, wg, wu, offs, tiles, wts, lim };
             const outs = [_]qs.Tensor{o1.view};
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = dt } },
                 .{ .name = "K", .value = .{ .int = K } },
                 .{ .name = "N", .value = .{ .int = N } },
@@ -828,7 +829,7 @@ test "gpu-pkg-c-parity: 3/5 decoded_gather plain & GU 0-ULP vs v1 + f64 oracle (
             const hs: []u16 = @alignCast(std.mem.bytesAsSlice(u16, bank.hostSlice(u8).?));
             for (hs, 0..) |*v, i| v.* = f32ToF16(@as(f32, @floatFromInt(@as(i32, @intCast((i *% 31 +% bi *% 17) % 101)) - 50)) * 0.0025);
         }
-        const targs1 = [_]qs.custom_kernel.TemplateBinding{
+        const targs1 = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "K", .value = .{ .int = K } },
             .{ .name = "N", .value = .{ .int = N } },
@@ -943,7 +944,7 @@ fn fillSortedCounts(idx: []u32, counts: []const u32) void {
     std.debug.assert(pos == idx.len);
 }
 
-test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilogues) + Staged (all 22 tiles + scatter) 0-ULP vs v1" {
+test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilogues) + Staged (all 16 tiles + scatter) 0-ULP vs v1" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -979,7 +980,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
 
             const ins = [_]qs.Tensor{ idx, params_t };
             const outs = [_]qs.Tensor{ t1.view, c1.view };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "BM", .value = .{ .int = @intCast(bm) } },
                 .{ .name = "MAXE", .value = .{ .int = 2048 } },
             };
@@ -1182,7 +1183,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
 
             if (!sc.mapped and !sc.paired) {
                 const ins_v1 = [_]qs.Tensor{ x, w, scales, if (sc.fmt.mx) dummy_bf16 else biases, tiles, tile_count, v1_params };
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                     .{ .name = "GS", .value = .{ .int = @intCast(sc.fmt.group) } },
                     .{ .name = "BITS", .value = .{ .int = @intCast(sc.fmt.bits) } },
@@ -1237,7 +1238,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
                     if ((sc.esc & 1) != 0) gsc else sigtab, if ((sc.esc & 2) != 0) usc else sigtab,
                     if (sc.epi_kind == .routed) rw else dummy_f32, if (sc.epi_kind == .swiglu_weighted) row_wt else dummy_f32,
                 };
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                     .{ .name = "GS", .value = .{ .int = @intCast(sc.fmt.group) } },
                     .{ .name = "BITS", .value = .{ .int = @intCast(sc.fmt.bits) } },
@@ -1416,7 +1417,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
         }
     }
 
-    // 4c. Staged FP4: ALL 22 unique tiles x BOTH MXFP4 & NVFP4 (88/88 graphs), independent v1 scan,
+    // 4c. Staged FP4: ALL 16 unique register-staged tiles x BOTH MXFP4 & NVFP4 (64/64 graphs), independent v1 scan,
     //     f64 oracle, all-256 e4m3 codes + subnormals, paired SwiGLU & weighted, scatter k in {1,2,4,6,8},
     //     and gx={0,16,32} wraparound with max_tiles > gx.
     {
@@ -1503,10 +1504,10 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
         @memset(dummy_f32.hostSlice(f32).?, 0.0);
         @memset(dummy_bf16.hostSlice(u16).?, 0);
 
-        // (i) All 22 tiles x BOTH MXFP4 & NVFP4 (plain + paired routed = 88/88 Staged graphs),
+        // (i) All 16 tiles x BOTH MXFP4 & NVFP4 (plain + paired routed = 64/64 Staged graphs),
         //     with v1 and v2 each running their own TileScan!
         for (gg.graphs.STAGED_TILES, 0..) |st, ti| {
-            const tile: gg.gather_qmm.StagedTile = .{ .bm = st.bm, .wm = st.wm, .wn = st.wn, .gx = 32, .tg_a = st.tg_a, .bn = st.bn, .bk = st.bk };
+            const tile: gg.gather_qmm.StagedTile = .{ .bm = st.bm, .wm = st.wm, .wn = st.wn, .gx = 32, .bn = st.bn, .bk = st.bk };
             var tile_arena = try ctx.createArena(16 * 1024 * 1024);
             defer tile_arena.deinit();
 
@@ -1522,7 +1523,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
                 scan_params.hostSlice(i32).?[2] = @intCast(max_tiles);
                 const scan_ins = [_]qs.Tensor{ idx, scan_params };
                 const scan_outs = [_]qs.Tensor{ tiles_v1, tile_count_v1 };
-                const scan_targs = [_]qs.custom_kernel.TemplateBinding{
+                const scan_targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "BM", .value = .{ .int = @intCast(tile.bm) } },
                     .{ .name = "MAXE", .value = .{ .int = 2048 } },
                 };
@@ -1570,7 +1571,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
                     const grid_y = ((max_tiles + tile.gx - 1) / tile.gx) * cols;
                     const outs_v1 = [_]qs.Tensor{y1.view};
                     const ins_v1 = [_]qs.Tensor{ x, w_plain, sc_plain, dummy_bf16, w_plain, sc_plain, dummy_bf16, tiles_v1, tile_count_v1, v1_params, dummy_bf16, rmap, dummy_bf16, dummy_bf16, dummy_f32 };
-                    const targs = [_]qs.custom_kernel.TemplateBinding{
+                    const targs = [_]qmlx.custom_kernel.TemplateBinding{
                         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                         .{ .name = "GS", .value = .{ .int = @intCast(fmt.group) } },
                         .{ .name = "BITS", .value = .{ .int = 4 } },
@@ -1581,7 +1582,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
                         .{ .name = "BN", .value = .{ .int = @intCast(tile.bn) } },
                         .{ .name = "BK", .value = .{ .int = @intCast(tile.bk) } },
                         .{ .name = "GX", .value = .{ .int = @intCast(tile.gx) } },
-                        .{ .name = "AS", .value = .{ .int = @intFromBool(tile.tg_a) } },
+                        .{ .name = "AS", .value = .{ .int = 0 } },
                         .{ .name = "NW", .value = .{ .int = N } },
                         .{ .name = "KD", .value = .{ .int = K } },
                         .{ .name = "EPI", .value = .{ .int = 0 } },
@@ -1656,7 +1657,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
                         x_tok, w_fused, sc_fused, dummy_bf16, w_fused, sc_fused, dummy_bf16, tiles_v1, tile_count_v1, v1_params, dummy_bf16, rmap,
                         if (is_nv) gsc else dummy_bf16, if (is_nv) usc else dummy_bf16, rw,
                     };
-                    const targs = [_]qs.custom_kernel.TemplateBinding{
+                    const targs = [_]qmlx.custom_kernel.TemplateBinding{
                         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                         .{ .name = "GS", .value = .{ .int = @intCast(fmt.group) } },
                         .{ .name = "BITS", .value = .{ .int = 4 } },
@@ -1667,7 +1668,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
                         .{ .name = "BN", .value = .{ .int = @intCast(tile.bn) } },
                         .{ .name = "BK", .value = .{ .int = @intCast(tile.bk) } },
                         .{ .name = "GX", .value = .{ .int = @intCast(tile.gx) } },
-                        .{ .name = "AS", .value = .{ .int = @intFromBool(tile.tg_a) } },
+                        .{ .name = "AS", .value = .{ .int = 0 } },
                         .{ .name = "NW", .value = .{ .int = 2 * N } },
                         .{ .name = "KD", .value = .{ .int = K } },
                         .{ .name = "EPI", .value = .{ .int = -1 } },
@@ -1753,7 +1754,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
 
         // (ii) Staged paired SwiGLU (limit=0 esc=3, limit=10 esc=2) vs v1 staged + weighted SwiGLU vs v1 mapped + all-256 e4m3 codes
         {
-            const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .tg_a = false, .bn = 64, .bk = 64 };
+            const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .bn = 64, .bk = 64 };
             const max_tiles = gg.gather_qmm.maxTilesFor(M, E, tile.bm);
             var epi_arena = try ctx.createArena(16 * 1024 * 1024);
             defer epi_arena.deinit();
@@ -1786,7 +1787,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
                     if ((scw.esc & 1) != 0) gsc else sigtab, if ((scw.esc & 2) != 0) usc else sigtab, rw,
                 };
                 const outs_v1 = [_]qs.Tensor{y1.view};
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                     .{ .name = "GS", .value = .{ .int = @intCast(fmt.group) } },
                     .{ .name = "BITS", .value = .{ .int = 4 } },
@@ -1860,7 +1861,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
                     x_tok, w_fused, sc_nv_fused, dummy_bf16, w_fused, sc_nv_fused, dummy_bf16, tiles, tile_count, v1_params, sigtab, rmap, gsc, usc, dummy_f32, row_wt,
                 };
                 const outs_v1 = [_]qs.Tensor{y1.view};
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                     .{ .name = "GS", .value = .{ .int = 16 } },
                     .{ .name = "BITS", .value = .{ .int = 4 } },
@@ -1933,7 +1934,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
                 const grid_y = ((max_tiles + tile.gx - 1) / tile.gx) * cols;
                 const ins_v1 = [_]qs.Tensor{ x_nan, w_plain, sc_all256, dummy_bf16, w_plain, sc_all256, dummy_bf16, tiles, tile_count, v1_params, dummy_bf16, rmap, dummy_bf16, dummy_bf16, dummy_f32 };
                 const outs_v1 = [_]qs.Tensor{y1.view};
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                     .{ .name = "GS", .value = .{ .int = 16 } },
                     .{ .name = "BITS", .value = .{ .int = 4 } },
@@ -1989,7 +1990,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
             defer scat_arena.deinit();
             const s_tok: u32 = 16;
             const s_m: u32 = s_tok * scat_k;
-            const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .tg_a = false, .bn = 64, .bk = 64 };
+            const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .bn = 64, .bk = 64 };
             const s_max_tiles = gg.gather_qmm.maxTilesFor(s_m, E, tile.bm);
             const s_idx = try scat_arena.allocTensor(&.{@intCast(s_m)}, .uint32);
             const s_rmap = try scat_arena.allocTensor(&.{@intCast(s_m)}, .uint32);
@@ -2042,7 +2043,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
             const grid_y = ((s_max_tiles + tile.gx - 1) / tile.gx) * cols;
             const ins_v1 = [_]qs.Tensor{ s_x, w_plain, sc_nv_plain, dummy_bf16, w_plain, sc_nv_plain, dummy_bf16, s_tiles, s_tc, v1_params, dummy_bf16, s_rmap, dummy_bf16, dummy_bf16, dummy_f32, s_ridx };
             const outs_v1 = [_]qs.Tensor{y1.view};
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "GS", .value = .{ .int = 16 } },
                 .{ .name = "BITS", .value = .{ .int = 4 } },
@@ -2140,13 +2141,13 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
             for ([_]u32{ 0, 16, 32 }) |gx_val| {
                 try y1.resetSentinel();
                 try y2.resetSentinel();
-                const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = gx_val, .tg_a = false, .bn = 64, .bk = 64 };
+                const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = gx_val, .bn = 64, .bk = 64 };
                 const cols = (2 * GX_N) / tile.bn;
                 const grid_x = if (gx_val > 0) gx_val else cols;
                 const grid_y = if (gx_val > 0) ((gx_max_tiles + gx_val - 1) / gx_val) * cols else gx_max_tiles;
                 const ins_v1 = [_]qs.Tensor{ gx_x, gx_w, gx_sc, dummy_bf16, gx_w, gx_sc, dummy_bf16, gx_tiles, gx_tc, v1_params, dummy_bf16, gx_rmap, gx_gsc, gx_usc, gx_rw };
                 const outs_v1 = [_]qs.Tensor{y1.view};
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                     .{ .name = "GS", .value = .{ .int = 16 } },
                     .{ .name = "BITS", .value = .{ .int = 4 } },
@@ -2242,7 +2243,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
                 const y2 = try harness.allocGuardedTensor(&e1_arena, &.{ M1, 1, N1 }, .bfloat16, true);
                 const ins_v1 = [_]qs.Tensor{ x1, w1, sc1, dummy_bf16, t1, tc1, v1_p1 };
                 const outs_v1 = [_]qs.Tensor{y1.view};
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                     .{ .name = "GS", .value = .{ .int = 16 } },
                     .{ .name = "BITS", .value = .{ .int = 4 } },
@@ -2288,12 +2289,12 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
             }
             // E=1 Staged NVFP4 plain
             {
-                const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .tg_a = false, .bn = 64, .bk = 64 };
+                const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .bn = 64, .bk = 64 };
                 const y1 = try harness.allocGuardedTensor(&e1_arena, &.{ M1, 1, N1 }, .bfloat16, false);
                 const y2 = try harness.allocGuardedTensor(&e1_arena, &.{ M1, 1, N1 }, .bfloat16, true);
                 const ins_v1 = [_]qs.Tensor{ x1, w1, sc1, dummy_bf16, w1, sc1, dummy_bf16, t1, tc1, v1_p1, dummy_bf16, rmap1, dummy_bf16, dummy_bf16, dummy_f32 };
                 const outs_v1 = [_]qs.Tensor{y1.view};
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                     .{ .name = "GS", .value = .{ .int = 16 } },
                     .{ .name = "BITS", .value = .{ .int = 4 } },
@@ -2344,7 +2345,7 @@ test "gpu-pkg-c-parity: 4/5 gather_qmm TileScan + SegDb (all formats/plans/epilo
             }
         }
     }
-    std.debug.print("[PKG-C] 4/5 gather_qmm TileScan(6 BMs) + 17 SegDb + 88/88 Staged + SwiGLU/weighted + scatter k={{1,2,4,6,8}} + gx={{0,16,32}} wrap + E=1 + f64 oracle: PASS\n", .{});
+    std.debug.print("[PKG-C] 4/5 gather_qmm TileScan(6 BMs) + 17 SegDb + 64/64 Staged + SwiGLU/weighted + scatter k={{1,2,4,6,8}} + gx={{0,16,32}} wrap + E=1 + f64 oracle: PASS\n", .{});
 }
 
 // ============================================================================
@@ -2405,7 +2406,7 @@ fn runGpuMutantSuiteFc(
     outputs: []const harness.OutputPair,
     cases: []const harness.MutantExpectation,
     user_ctx: CtxT,
-    runFn: *const fn (*qs.Context, qs.Pipeline, CtxT) anyerror!void,
+    runFn: *const fn (*qs.Context, qs.Pipeline, *const qs.FnConstants, CtxT) anyerror!void,
 ) !void {
     try expectMissingFnConstantsRefused(ctx, fn_name_z, msl_src, math_mode);
     for (cases) |c| {
@@ -2421,7 +2422,7 @@ fn runGpuMutantSuiteFc(
         );
         defer mut_pso.deinit();
         for (outputs) |o| try o.v2.resetSentinel();
-        try runFn(ctx, mut_pso, user_ctx);
+        try runFn(ctx, mut_pso, fc, user_ctx);
         for (c.killed_outputs) |ko| {
             const pair = outputs[ko.output_idx];
             try checkGuardTail(pair.v1);
@@ -2578,7 +2579,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
         }
         const NarrowCtx = struct { x: qs.Tensor, w: qs.Tensor, y: qs.Tensor };
         const runNarrow = struct {
-            fn f(c: *qs.Context, pso: qs.Pipeline, u: NarrowCtx) anyerror!void {
+            fn f(c: *qs.Context, pso: qs.Pipeline, fc: *const qs.FnConstants, u: NarrowCtx) anyerror!void {
                 const facts: qs.op_contract.Facts(gg.narrow.NarrowArg) = .init(.{
                     .x = u.x.facts(),
                     .w = u.w.facts(),
@@ -2589,7 +2590,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 const p: gg.graphs.NarrowGemmN32Params = .{ .l_rows = 37 };
                 var cb = try c.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                try enc.bindPipeline(tk, pso);
+                try enc.bindSpecializedPipeline(tk, pso, fc);
                 try enc.setTensorReadOnly(u.x, comptime gg.common.bufSlot(root, "x"));
                 try enc.setTensorReadOnly(u.w, comptime gg.common.bufSlot(root, "w"));
                 try enc.setTensor(u.y, comptime gg.common.bufSlot(root, "y"));
@@ -2650,7 +2651,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
             );
             defer mut_pso.deinit();
             try y_mut.resetSentinel();
-            try runNarrow(&ctx, mut_pso, .{ .x = x, .w = w, .y = y_mut.view });
+            try runNarrow(&ctx, mut_pso, &narrow_fc, .{ .x = x, .w = w, .y = y_mut.view });
             try assertDropLastRowKilled(y_ref, y_mut, (L - 1) * 32, 32);
         }
         // Swapped-slot mutant (`x` <-> `w` on L=32, K=512 where both buffers have identical byte size).
@@ -2677,7 +2678,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
             const p: gg.graphs.NarrowGemmN32Params = .{ .l_rows = 32 };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(tk, pso);
+            try enc.bindSpecializedPipeline(tk, pso, &narrow_fc);
             try enc.setTensorReadOnly(w, comptime gg.common.bufSlot(root, "x"));
             try enc.setTensorReadOnly(xs, comptime gg.common.bufSlot(root, "w"));
             try enc.setTensor(ys_mut.view, comptime gg.common.bufSlot(root, "y"));
@@ -2712,7 +2713,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
         }
         const MlxCtx = struct { a: qs.Tensor, b: qs.Tensor, y: qs.Tensor };
         const runMlx = struct {
-            fn f(c: *qs.Context, pso: qs.Pipeline, u: MlxCtx) anyerror!void {
+            fn f(c: *qs.Context, pso: qs.Pipeline, fc: *const qs.FnConstants, u: MlxCtx) anyerror!void {
                 const facts: qs.op_contract.Facts(gg.mlx_gemm.MlxGemmArg) = .init(.{
                     .a = u.a.facts(),
                     .b = u.b.facts(),
@@ -2723,7 +2724,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 const p: gg.graphs.MlxGemmNtParams = .{ .m_rows = 40, .n_cols = 128, .k_dim = 512 };
                 var cb = try c.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                try enc.bindPipeline(tk, pso);
+                try enc.bindSpecializedPipeline(tk, pso, fc);
                 try enc.setTensorReadOnly(u.a, comptime gg.common.bufSlot(root, "a"));
                 try enc.setTensorReadOnly(u.b, comptime gg.common.bufSlot(root, "b"));
                 try enc.setTensor(u.y, comptime gg.common.bufSlot(root, "y"));
@@ -2787,7 +2788,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
             );
             defer mut_pso.deinit();
             try y_mut.resetSentinel();
-            try runMlx(&ctx, mut_pso, .{ .a = a, .b = b, .y = y_mut.view });
+            try runMlx(&ctx, mut_pso, &mlx_fc, .{ .a = a, .b = b, .y = y_mut.view });
             try assertDropLastRowKilled(y_ref, y_mut, (M - 1) * N, N);
         }
         // Swapped-slot mutant (`a` <-> `b` on square 64x64x256 with distinct asymmetric operands).
@@ -2821,7 +2822,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
             const p: gg.graphs.MlxGemmNtParams = .{ .m_rows = 64, .n_cols = 64, .k_dim = 256 };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try enc.bindPipeline(tk, pso);
+            try enc.bindSpecializedPipeline(tk, pso, &mlx_sq_fc);
             try enc.setTensorReadOnly(bsq, comptime gg.common.bufSlot(root, "a"));
             try enc.setTensorReadOnly(asq, comptime gg.common.bufSlot(root, "b"));
             try enc.setTensor(ysq_mut.view, comptime gg.common.bufSlot(root, "y"));
@@ -3026,7 +3027,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
         }
         const GqCtx = struct { x: qs.Tensor, w: qs.Tensor, sc: qs.Tensor, tiles: qs.Tensor, tile_count: qs.Tensor, gsc: qs.Tensor, usc: qs.Tensor, rw: qs.Tensor, dummy_f32: qs.Tensor, y: qs.Tensor };
         const runGq = struct {
-            fn f(c: *qs.Context, pso: qs.Pipeline, u: GqCtx) anyerror!void {
+            fn f(c: *qs.Context, pso: qs.Pipeline, fc: *const qs.FnConstants, u: GqCtx) anyerror!void {
                 const facts: qs.op_contract.Facts(gg.gather_qmm.GatherPairedArg) = .init(.{
                     .x = u.x.facts(),
                     .w = u.w.facts(),
@@ -3062,7 +3063,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 };
                 var cb = try c.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                try enc.bindPipeline(tk, pso);
+                try enc.bindSpecializedPipeline(tk, pso, fc);
                 try enc.setTensorReadOnly(u.x, comptime gg.common.bufSlot(root, "x"));
                 try enc.setTensorReadOnly(u.w, comptime gg.common.bufSlot(root, "w"));
                 try enc.setTensorReadOnly(u.sc, comptime gg.common.bufSlot(root, "scales"));
@@ -3139,7 +3140,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
             );
             defer mut_pso.deinit();
             try y_mut.resetSentinel();
-            try runGq(&ctx, mut_pso, .{ .x = x, .w = w, .sc = sc, .tiles = tiles, .tile_count = tile_count, .gsc = gsc, .usc = usc, .rw = rw, .dummy_f32 = dummy_f32, .y = y_mut.view });
+            try runGq(&ctx, mut_pso, &segdb_fc, .{ .x = x, .w = w, .sc = sc, .tiles = tiles, .tile_count = tile_count, .gsc = gsc, .usc = usc, .rw = rw, .dummy_f32 = dummy_f32, .y = y_mut.view });
             try assertDropLastRowKilled(y_ref, y_mut, (M - E) * N, E * N);
         }
         // SegDb swapped-slot mutant (`w`/`scales` <-> `up_w`/`up_scales` on split banks: SwiGLU(g, u) != SwiGLU(u, g)).
@@ -3286,7 +3287,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
         const M: u32 = 160;
         const N: u32 = 128;
         const K: u32 = 128;
-        const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .tg_a = false, .bn = 64, .bk = 64 };
+        const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .bn = 64, .bk = 64 };
         const x = try arena.allocTensor(&.{ M, 1, K }, .bfloat16);
         const w_g = try arena.allocTensor(&.{ E, N, K / 8 }, .uint32);
         const sc_g = try arena.allocTensor(&.{ E, N, K / 16 }, .uint8);
@@ -3346,7 +3347,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
         }
         const StgCtx = struct { x: qs.Tensor, w_g: qs.Tensor, sc_g: qs.Tensor, w_u: qs.Tensor, sc_u: qs.Tensor, tiles: qs.Tensor, tile_count: qs.Tensor, gsc: qs.Tensor, usc: qs.Tensor, rw: qs.Tensor, dummy_f32: qs.Tensor, y: qs.Tensor };
         const runStg = struct {
-            fn f(c: *qs.Context, pso: qs.Pipeline, u: StgCtx) anyerror!void {
+            fn f(c: *qs.Context, pso: qs.Pipeline, fc: *const qs.FnConstants, u: StgCtx) anyerror!void {
                 const facts: qs.op_contract.Facts(gg.gather_qmm.StagedPairedArg) = .init(.{
                     .x = u.x.facts(),
                     .w = u.w_g.facts(),
@@ -3380,7 +3381,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 };
                 var cb = try c.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                try enc.bindPipeline(tk, pso);
+                try enc.bindSpecializedPipeline(tk, pso, fc);
                 try enc.setTensorReadOnly(u.x, comptime gg.common.bufSlot(root, "x"));
                 try enc.setTensorReadOnly(u.w_g, comptime gg.common.bufSlot(root, "w"));
                 try enc.setTensorReadOnly(u.sc_g, comptime gg.common.bufSlot(root, "scales"));
@@ -3467,7 +3468,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
             );
             defer mut_pso.deinit();
             try y_mut.resetSentinel();
-            try runStg(&ctx, mut_pso, .{ .x = x, .w_g = w_g, .sc_g = sc_g, .w_u = w_u, .sc_u = sc_u, .tiles = tiles, .tile_count = tile_count, .gsc = gsc, .usc = usc, .rw = rw, .dummy_f32 = dummy_f32, .y = y_mut.view });
+            try runStg(&ctx, mut_pso, &stg_fc, .{ .x = x, .w_g = w_g, .sc_g = sc_g, .w_u = w_u, .sc_u = sc_u, .tiles = tiles, .tile_count = tile_count, .gsc = gsc, .usc = usc, .rw = rw, .dummy_f32 = dummy_f32, .y = y_mut.view });
             try assertDropLastRowKilled(y_ref, y_mut, (M - E) * N, E * N);
         }
         // Staged swapped-slot mutant (`w`/`scales` <-> `up_w`/`up_scales`).
@@ -3478,7 +3479,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 .math_mode = fusion_gen.gemm_gather_staged_nvfp4_b64_w4x1_n64_k64_paired_metal_math_mode,
             }, &stg_fc);
             try y_mut.resetSentinel();
-            try runStg(&ctx, pso, .{ .x = x, .w_g = w_u, .sc_g = sc_u, .w_u = w_g, .sc_u = sc_g, .tiles = tiles, .tile_count = tile_count, .gsc = gsc, .usc = usc, .rw = rw, .dummy_f32 = dummy_f32, .y = y_mut.view });
+            try runStg(&ctx, pso, &stg_fc, .{ .x = x, .w_g = w_u, .sc_g = sc_u, .w_u = w_g, .sc_u = sc_g, .tiles = tiles, .tile_count = tile_count, .gsc = gsc, .usc = usc, .rw = rw, .dummy_f32 = dummy_f32, .y = y_mut.view });
             try assertSwapSlotKilled(y_ref, y_mut);
         }
     }
@@ -3493,7 +3494,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
         const E: u32 = 4;
         const N: u32 = 128;
         const K: u32 = 128;
-        const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .tg_a = false, .bn = 64, .bk = 64 };
+        const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .bn = 64, .bk = 64 };
         var idx_h: [M]u32 = undefined;
         var rmap_h: [M]u32 = undefined;
         var ridx_h: [TOKENS * TOPK]u32 = undefined;
@@ -3553,7 +3554,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
         }
         const ScatCtx = struct { x: qs.Tensor, w: qs.Tensor, sc: qs.Tensor, tiles: qs.Tensor, tile_count: qs.Tensor, rmap: qs.Tensor, ridx: qs.Tensor, y: qs.Tensor };
         const runScat = struct {
-            fn f(c: *qs.Context, pso: qs.Pipeline, u: ScatCtx) anyerror!void {
+            fn f(c: *qs.Context, pso: qs.Pipeline, fc: *const qs.FnConstants, u: ScatCtx) anyerror!void {
                 const facts: qs.op_contract.Facts(gg.gather_qmm.StagedPlainArg) = .init(.{
                     .x = u.x.facts(),
                     .w = u.w.facts(),
@@ -3576,7 +3577,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
                 const p: gg.graphs.GatherQmmStagedPlainParams = .{ .qs__empty = 0 };
                 var cb = try c.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                try enc.bindPipeline(tk, pso);
+                try enc.bindSpecializedPipeline(tk, pso, fc);
                 try enc.setTensorReadOnly(u.x, comptime gg.common.bufSlot(root, "x"));
                 try enc.setTensorReadOnly(u.w, comptime gg.common.bufSlot(root, "w"));
                 try enc.setTensorReadOnly(u.sc, comptime gg.common.bufSlot(root, "scales"));
@@ -3637,7 +3638,7 @@ test "gpu-pkg-c-parity: 5/5 compiled GPU mutants killed across all 4 Package C s
             );
             defer mut_pso.deinit();
             try y_mut.resetSentinel();
-            try runScat(&ctx, mut_pso, .{ .x = x, .w = w, .sc = sc, .tiles = tiles, .tile_count = tile_count, .rmap = rmap, .ridx = ridx, .y = y_mut.view });
+            try runScat(&ctx, mut_pso, &scat_fc, .{ .x = x, .w = w, .sc = sc, .tiles = tiles, .tile_count = tile_count, .rmap = rmap, .ridx = ridx, .y = y_mut.view });
             try assertDropLastRowKilled(y_ref, y_mut, (M - 2 * E) * N, 2 * E * N);
         }
     }
@@ -3687,7 +3688,7 @@ test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Pa
 
             const ins = [_]qs.Tensor{ x, w };
             const outs = [_]qs.Tensor{y_shared};
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "OT", .value = .{ .dtype = nr.ot } },
                 .{ .name = "KD", .value = .{ .int = @intCast(nr.k) } },
@@ -3768,7 +3769,7 @@ test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Pa
 
             const ins = [_]qs.Tensor{ a, b };
             const outs = [_]qs.Tensor{y_shared};
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = mr.mma } },
                 .{ .name = "TA", .value = .{ .dtype = mr.ta } },
                 .{ .name = "TB", .value = .{ .dtype = mr.tb } },
@@ -3875,7 +3876,7 @@ test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Pa
             for (hs, 0..) |*v, i| v.* = f32ToF16(@as(f32, @floatFromInt(@as(i32, @intCast((i *% 29 +% bi *% 13) % 97)) - 48)) * 0.002);
         }
 
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "K", .value = .{ .int = K } },
             .{ .name = "N", .value = .{ .int = N } },
@@ -3991,7 +3992,7 @@ test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Pa
         const ins = [_]qs.Tensor{ idx, params_t };
         const outs_p = [_]qs.Tensor{ t1, c1 };
         const outs_shared = [_]qs.Tensor{ t_shared, c_shared };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "BM", .value = .{ .int = BM } },
             .{ .name = "MAXE", .value = .{ .int = 2048 } },
         };
@@ -4044,7 +4045,7 @@ test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Pa
         _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "gather_qmm_tile_scan_M2048_E128_bm64", &rc, encOld, encNew, &parity, .{});
     }
 
-    // Rows 9-12: GatherQmm SegDb (MXFP4 plain, NVFP4 paired routed) & Staged (NVFP4 w4x1 paired routed, MXFP4 tg_a plain)
+    // Rows 9-11: GatherQmm SegDb (MXFP4 plain, NVFP4 paired routed) & Staged (NVFP4 w4x1 paired routed)
     {
         var arena = try ctx.createArena(128 * 1024 * 1024);
         defer arena.deinit();
@@ -4104,7 +4105,7 @@ test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Pa
             v1_params.hostSlice(i32).?[3] = 0;
             const ins = [_]qs.Tensor{ x, w_plain, sc_mx_plain, dummy_bf16, tiles, tile_count, v1_params };
             const outs = [_]qs.Tensor{y_shared};
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "GS", .value = .{ .int = 32 } },
                 .{ .name = "BITS", .value = .{ .int = 4 } },
@@ -4189,7 +4190,7 @@ test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Pa
             v1_params.hostSlice(i32).?[3] = @bitCast(@as(f32, 7.0));
             const ins = [_]qs.Tensor{ x, w_fused, sc_nv_fused, dummy_bf16, w_fused, sc_nv_fused, dummy_bf16, tiles, tile_count, v1_params, dummy_bf16, rmap, gsc, usc, rw, dummy_f32 };
             const outs = [_]qs.Tensor{y_shared};
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "GS", .value = .{ .int = 16 } },
                 .{ .name = "BITS", .value = .{ .int = 4 } },
@@ -4297,7 +4298,7 @@ test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Pa
 
         // Row 11: GatherQmmStaged NVFP4 paired routed (E=16, M=1024, N=512, K=1024, bm=64 wm=4 wn=1)
         {
-            const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .tg_a = false, .bn = 64, .bk = 64 };
+            const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 4, .wn = 1, .gx = 32, .bn = 64, .bk = 64 };
             const v1_params = try arena.allocTensor(&.{4}, .int32);
             v1_params.hostSlice(i32).?[0] = 2 * N;
             v1_params.hostSlice(i32).?[1] = K;
@@ -4305,7 +4306,7 @@ test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Pa
             v1_params.hostSlice(i32).?[3] = @bitCast(@as(f32, 7.0));
             const ins = [_]qs.Tensor{ x, w_fused, sc_nv_fused, dummy_bf16, w_fused, sc_nv_fused, dummy_bf16, tiles, tile_count, v1_params, dummy_bf16, rmap, gsc, usc, rw };
             const outs = [_]qs.Tensor{y_shared};
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "GS", .value = .{ .int = 16 } },
                 .{ .name = "BITS", .value = .{ .int = 4 } },
@@ -4403,103 +4404,212 @@ test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Pa
             }.f;
             _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "gather_qmm_staged_nvfp4_E16_M1024", &rc, encOld, encNew, &parity, .{});
         }
-
-        // Row 12: GatherQmmStaged MXFP4 plain tg_a=true (E=16, M=1024, N=512, K=1024, bm=64 wm=2 wn=2)
-        {
-            const tile: gg.gather_qmm.StagedTile = .{ .bm = 64, .wm = 2, .wn = 2, .gx = 32, .tg_a = true, .bn = 64, .bk = 64 };
-            const v1_params = try arena.allocTensor(&.{4}, .int32);
-            v1_params.hostSlice(i32).?[0] = N;
-            v1_params.hostSlice(i32).?[1] = K;
-            v1_params.hostSlice(i32).?[2] = 0;
-            v1_params.hostSlice(i32).?[3] = 0;
-            const ins = [_]qs.Tensor{ x, w_plain, sc_mx_plain, dummy_bf16, w_plain, sc_mx_plain, dummy_bf16, tiles, tile_count, v1_params, dummy_bf16, rmap, gsc, usc, rw };
-            const outs = [_]qs.Tensor{y_shared};
-            const targs = [_]qs.custom_kernel.TemplateBinding{
-                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
-                .{ .name = "GS", .value = .{ .int = 32 } },
-                .{ .name = "BITS", .value = .{ .int = 4 } },
-                .{ .name = "MX", .value = .{ .int = 1 } },
-                .{ .name = "BM", .value = .{ .int = 64 } },
-                .{ .name = "WM", .value = .{ .int = 2 } },
-                .{ .name = "WN", .value = .{ .int = 2 } },
-                .{ .name = "BN", .value = .{ .int = 64 } },
-                .{ .name = "BK", .value = .{ .int = 64 } },
-                .{ .name = "GX", .value = .{ .int = 32 } },
-                .{ .name = "AS", .value = .{ .int = 1 } },
-                .{ .name = "NW", .value = .{ .int = N } },
-                .{ .name = "KD", .value = .{ .int = K } },
-                .{ .name = "EPI", .value = .{ .int = 0 } },
-                .{ .name = "MAP", .value = .{ .bool_ = false } },
-                .{ .name = "ESC", .value = .{ .int = 0 } },
-            };
-            var v1 = try compileV1(allocator, &ctx, .{
-                .name = "msv_gqmm_staged_tga_v1_bench",
-                .input_names = &.{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "gsc", "usc", "rw" },
-                .output_names = &.{"y"},
-                .source = v1_gqmm_staged_metal,
-                .header = v1_staged_hdr,
-                .atomic_outputs = false,
-                .math_mode = .mlx_safe,
-            }, &ins, &outs, &targs);
-            defer v1.deinit(allocator);
-
-            const cols = N / tile.bn;
-            const grid_x = tile.gx;
-            const grid_y = ((max_tiles + tile.gx - 1) / tile.gx) * cols;
-            const Ctx = struct {
-                qs_ctx: *qs.Context,
-                v1: *const V1Compiled,
-                ins: []const qs.Tensor,
-                outs: []const qs.Tensor,
-                gx: u32,
-                gy: u32,
-                x: qs.Tensor,
-                w: qs.Tensor,
-                sc: qs.Tensor,
-                tiles: qs.Tensor,
-                tile_count: qs.Tensor,
-                y: qs.Tensor,
-                tile: gg.gather_qmm.StagedTile,
-            };
-            var rc: Ctx = .{
-                .qs_ctx = &ctx,
-                .v1 = &v1,
-                .ins = &ins,
-                .outs = &outs,
-                .gx = grid_x,
-                .gy = grid_y,
-                .x = x,
-                .w = w_plain,
-                .sc = sc_mx_plain,
-                .tiles = tiles,
-                .tile_count = tile_count,
-                .y = y_shared,
-                .tile = tile,
-            };
-            const encOld = struct {
-                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
-                    try encodeV1(s.qs_ctx, enc, s.v1, s.ins, s.outs, .{ s.gx, s.gy, 1 }, .{ 32, 2, 2 });
-                }
-            }.f;
-            const encNew = struct {
-                fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
-                    _ = try gg.encodeGatherQmmStaged(s.qs_ctx.dev, &s.qs_ctx.pipelines, enc, .{
-                        .format = .{ .bits = 4, .group = 32, .mx = true },
-                        .x = s.x,
-                        .w = s.w,
-                        .scales = s.sc,
-                        .tiles = s.tiles,
-                        .tile_count = s.tile_count,
-                        .y = s.y,
-                        .override_tile = s.tile,
-                    });
-                }
-            }.f;
-            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "gather_qmm_staged_mxfp4_tga_E16_M1024", &rc, encOld, encNew, &parity, .{});
-        }
     }
 
-    try gate.finish(12, "pkg_c_gemm_gather");
+    // Rows 12-13: DeepSeek served MXFP4 stagedPlan (b64_w4x1_n64_k64) and wide_down (b64_w4x1_n64_k32)
+    try runStagedMxfp4SpeedRows(allocator, &ctx, &gate);
+
+    try gate.finish(13, "pkg_c_gemm_gather");
+    try harness.doneSpeedGate();
+    speed_done = true;
+}
+
+/// Shared runner for the two served DeepSeek MXFP4 staged down-projection tiles:
+///   - `stagedPlan`: `bm=64, wm=4, wn=1, gx=32, bn=64, bk=64` (E=16, M=1024, N=512, K=1024)
+///   - `wide_down`:  `bm=64, wm=4, wn=1, gx=32, bn=64, bk=32` (E=16, M=1536, N=512, K=1024; M/E = 96 >= 96)
+fn runStagedMxfp4SpeedRows(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    gate: *harness.SpeedGate,
+) !void {
+    const v1_nax_hdr = try buildV1Fp4Header(allocator);
+    defer allocator.free(v1_nax_hdr);
+    const v1_mapped_hdr = try std.fmt.allocPrint(allocator, "{s}\n{s}\n", .{ v1_nax_hdr, v1_gqmm_mapped_hdr_metal });
+    defer allocator.free(v1_mapped_hdr);
+    const v1_staged_hdr = try std.fmt.allocPrint(allocator, "{s}\n#define GQMM_SCAT 0\n{s}\n", .{ v1_mapped_hdr, v1_gqmm_staged_hdr_metal });
+    defer allocator.free(v1_staged_hdr);
+
+    const RowSpec = struct {
+        label: []const u8,
+        v1_name: [:0]const u8,
+        m_rows: u32,
+        use_wide_down: bool,
+    };
+    const specs = [_]RowSpec{
+        .{
+            .label = "gather_qmm_staged_mxfp4_w4x1_k64_E16_M1024",
+            .v1_name = "msv_gqmm_staged_mxfp4_k64_v1_bench",
+            .m_rows = 1024,
+            .use_wide_down = false,
+        },
+        .{
+            .label = "gather_qmm_staged_mxfp4_wide_down_k32_E16_M1536",
+            .v1_name = "msv_gqmm_staged_mxfp4_k32_v1_bench",
+            .m_rows = 1536,
+            .use_wide_down = true,
+        },
+    };
+
+    for (specs) |sp| {
+        var arena = try ctx.createArena(64 * 1024 * 1024);
+        defer arena.deinit();
+        const E: u32 = 16;
+        const M: u32 = sp.m_rows;
+        const N: u32 = 512;
+        const K: u32 = 1024;
+        const tile: gg.gather_qmm.StagedTile = if (sp.use_wide_down)
+            gg.gather_qmm.stagedDownWide(M, E).?
+        else
+            gg.gather_qmm.stagedPlan(M, E);
+
+        const x = try arena.allocTensor(&.{ @intCast(M), 1, K }, .bfloat16);
+        const w_plain = try arena.allocTensor(&.{ E, N, K / 8 }, .uint32);
+        const sc_mx_plain = try arena.allocTensor(&.{ E, N, K / 32 }, .uint8);
+        const idx = try arena.allocTensor(&.{@intCast(M)}, .uint32);
+        const rmap = try arena.allocTensor(&.{@intCast(M)}, .uint32);
+        const gsc = try arena.allocTensor(&.{E}, .bfloat16);
+        const usc = try arena.allocTensor(&.{E}, .bfloat16);
+        const rw = try arena.allocTensor(&.{@intCast(M)}, .float32);
+        const dummy_bf16 = try arena.allocTensor(&.{16}, .bfloat16);
+        const y_shared = try arena.allocTensor(&.{ @intCast(M), 1, N }, .bfloat16);
+
+        harness.fillDeterministicBf16(x.hostSlice(u16).?, 0xE401, 0.25);
+        fillPackedWeights(w_plain.hostSlice(u32).?, 0xE402);
+        fillFp4Scales(sc_mx_plain.hostSlice(u8).?, 0xE408, false, false);
+        harness.fillDeterministicBf16(gsc.hostSlice(u16).?, 0xE404, 0.9);
+        harness.fillDeterministicBf16(usc.hostSlice(u16).?, 0xE405, 0.9);
+        harness.fillDeterministicF32(rw.hostSlice(f32).?, 0xE406, 0.5);
+        @memset(dummy_bf16.hostSlice(u16).?, 0);
+        const per_e = M / E;
+        const idx_h = idx.hostSlice(u32).?;
+        const rmap_h = rmap.hostSlice(u32).?;
+        for (0..M) |r| {
+            idx_h[r] = @intCast(r / per_e);
+            rmap_h[r] = @intCast(r);
+        }
+
+        const max_tiles = gg.gather_qmm.maxTilesFor(M, E, tile.bm);
+        const tiles = try arena.allocTensor(&.{@intCast(max_tiles * 4)}, .uint32);
+        const tile_count = try arena.allocTensor(&.{1}, .uint32);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try gg.encodeTileScan(ctx.dev, &ctx.pipelines, &enc, .{
+                .idx = idx,
+                .tiles = tiles,
+                .tile_count = tile_count,
+                .n_experts = E,
+                .bm = tile.bm,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const v1_params = try arena.allocTensor(&.{4}, .int32);
+        v1_params.hostSlice(i32).?[0] = N;
+        v1_params.hostSlice(i32).?[1] = K;
+        v1_params.hostSlice(i32).?[2] = 0;
+        v1_params.hostSlice(i32).?[3] = 0;
+        const ins = [_]qs.Tensor{ x, w_plain, sc_mx_plain, dummy_bf16, w_plain, sc_mx_plain, dummy_bf16, tiles, tile_count, v1_params, dummy_bf16, rmap, gsc, usc, rw };
+        const outs = [_]qs.Tensor{y_shared};
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "GS", .value = .{ .int = 32 } },
+            .{ .name = "BITS", .value = .{ .int = 4 } },
+            .{ .name = "MX", .value = .{ .int = 1 } },
+            .{ .name = "BM", .value = .{ .int = @intCast(tile.bm) } },
+            .{ .name = "WM", .value = .{ .int = @intCast(tile.wm) } },
+            .{ .name = "WN", .value = .{ .int = @intCast(tile.wn) } },
+            .{ .name = "BN", .value = .{ .int = @intCast(tile.bn) } },
+            .{ .name = "BK", .value = .{ .int = @intCast(tile.bk) } },
+            .{ .name = "GX", .value = .{ .int = @intCast(tile.gx) } },
+            .{ .name = "AS", .value = .{ .int = 0 } },
+            .{ .name = "NW", .value = .{ .int = N } },
+            .{ .name = "KD", .value = .{ .int = K } },
+            .{ .name = "EPI", .value = .{ .int = 0 } },
+            .{ .name = "MAP", .value = .{ .bool_ = false } },
+            .{ .name = "ESC", .value = .{ .int = 0 } },
+        };
+        var v1 = try compileV1(allocator, ctx, .{
+            .name = sp.v1_name,
+            .input_names = &.{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "gsc", "usc", "rw" },
+            .output_names = &.{"y"},
+            .source = v1_gqmm_staged_metal,
+            .header = v1_staged_hdr,
+            .atomic_outputs = false,
+            .math_mode = .mlx_safe,
+        }, &ins, &outs, &targs);
+        defer v1.deinit(allocator);
+
+        const cols = N / tile.bn;
+        const grid_x = tile.gx;
+        const grid_y = ((max_tiles + tile.gx - 1) / tile.gx) * cols;
+        const Ctx = struct {
+            qs_ctx: *qs.Context,
+            v1: *const V1Compiled,
+            ins: []const qs.Tensor,
+            outs: []const qs.Tensor,
+            gx: u32,
+            gy: u32,
+            x: qs.Tensor,
+            w: qs.Tensor,
+            sc: qs.Tensor,
+            tiles: qs.Tensor,
+            tile_count: qs.Tensor,
+            y: qs.Tensor,
+            override_tile: ?gg.gather_qmm.StagedTile,
+        };
+        var rc: Ctx = .{
+            .qs_ctx = ctx,
+            .v1 = &v1,
+            .ins = &ins,
+            .outs = &outs,
+            .gx = grid_x,
+            .gy = grid_y,
+            .x = x,
+            .w = w_plain,
+            .sc = sc_mx_plain,
+            .tiles = tiles,
+            .tile_count = tile_count,
+            .y = y_shared,
+            .override_tile = if (sp.use_wide_down) tile else null,
+        };
+        const encOld = struct {
+            fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                try encodeV1(s.qs_ctx, enc, s.v1, s.ins, s.outs, .{ s.gx, s.gy, 1 }, .{ 32, 1, 4 });
+            }
+        }.f;
+        const encNew = struct {
+            fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
+                _ = try gg.encodeGatherQmmStaged(s.qs_ctx.dev, &s.qs_ctx.pipelines, enc, .{
+                    .format = .{ .bits = 4, .group = 32, .mx = true },
+                    .x = s.x,
+                    .w = s.w,
+                    .scales = s.sc,
+                    .tiles = s.tiles,
+                    .tile_count = s.tile_count,
+                    .y = s.y,
+                    .override_tile = s.override_tile,
+                });
+            }
+        }.f;
+        const parity = [_]harness.ParityBuffer{harness.parityBuffer("y", y_shared)};
+        _ = try harness.runStandardSpeedRow(allocator, gate, ctx, sp.label, &rc, encOld, encNew, &parity, .{});
+    }
+}
+
+test "gpu-pkg-c-staged-mxfp4-gate: DeepSeek served MXFP4 stagedPlan (k64) and wide_down (k32) vs verbatim v1" {
+    const allocator = std.testing.allocator;
+    try harness.initSpeedGate();
+    var speed_done = false;
+    errdefer if (!speed_done) harness.unwindSpeedGate();
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    var gate: harness.SpeedGate = .{};
+    try runStagedMxfp4SpeedRows(allocator, &ctx, &gate);
+    try gate.finish(2, "pkg_c_staged_mxfp4");
     try harness.doneSpeedGate();
     speed_done = true;
 }

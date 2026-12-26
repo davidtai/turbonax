@@ -6,8 +6,8 @@
 //!   4. `GatherQmmTileScanCore` — parallel expert-run tile scanner (1 graph, runtime BM).
 //!   5. `GatherQmmSegDbCore`   — segmented & double-buffered gathered MoE QMM across affine 2/3/4/8-bit
 //!                               (g=32/64/128), MXFP4 (g=32), NVFP4 (g=16), plain & paired (60 graphs).
-//!   6. `GatherQmmStagedCore`  — register-staged & TG-A-staged FP4 gathered MoE QMM across all 22 staged/wide
-//!                               tile configs, plain (+ token-order scatter) & paired (88 graphs).
+//!   6. `GatherQmmStagedCore`  — register-staged FP4 gathered MoE QMM across all 16 staged/wide
+//!                               tile configs, plain (+ token-order scatter) & paired (64 graphs).
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
@@ -596,7 +596,7 @@ pub const GatherQmmPlainParams = params.HostParamsType(segDbGraph(.affine4, .db6
 pub const GatherQmmPairedParams = params.HostParamsType(segDbGraph(.affine4, .db64, true).single);
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 6. Gather QMM NAX Staged FP4 (`GatherQmmStagedCore`, 88 graphs)
+// 6. Gather QMM NAX Staged FP4 (`GatherQmmStagedCore`, 64 graphs)
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub const StagedFp4Fmt = enum(u8) { mxfp4, nvfp4 };
@@ -609,32 +609,25 @@ pub const StagedTileSpec = struct {
     wn: u32,
     bn: u32,
     bk: u32,
-    tg_a: bool,
 };
 
 pub const STAGED_TILES = [_]StagedTileSpec{
-    .{ .slug = "b16_w1x2_n64_k64", .sym = "B16W1x2N64K64", .bm = 16, .wm = 1, .wn = 2, .bn = 64, .bk = 64, .tg_a = false },
-    .{ .slug = "b32_w1x2_n64_k64", .sym = "B32W1x2N64K64", .bm = 32, .wm = 1, .wn = 2, .bn = 64, .bk = 64, .tg_a = false },
-    .{ .slug = "b32_w2x1_n64_k64", .sym = "B32W2x1N64K64", .bm = 32, .wm = 2, .wn = 1, .bn = 64, .bk = 64, .tg_a = false },
-    .{ .slug = "b32_w2x2_n64_k64", .sym = "B32W2x2N64K64", .bm = 32, .wm = 2, .wn = 2, .bn = 64, .bk = 64, .tg_a = false },
-    .{ .slug = "b64_w4x1_n64_k64", .sym = "B64W4x1N64K64", .bm = 64, .wm = 4, .wn = 1, .bn = 64, .bk = 64, .tg_a = false },
-    .{ .slug = "b128_w8x1_n64_k64", .sym = "B128W8x1N64K64", .bm = 128, .wm = 8, .wn = 1, .bn = 64, .bk = 64, .tg_a = false },
-    .{ .slug = "b256_w16x1_n64_k64", .sym = "B256W16x1N64K64", .bm = 256, .wm = 16, .wn = 1, .bn = 64, .bk = 64, .tg_a = false },
-    .{ .slug = "b64_w4x1_n64_k64_tga", .sym = "B64W4x1N64K64Tga", .bm = 64, .wm = 4, .wn = 1, .bn = 64, .bk = 64, .tg_a = true },
-    .{ .slug = "b64_w2x1_n64_k64_tga", .sym = "B64W2x1N64K64Tga", .bm = 64, .wm = 2, .wn = 1, .bn = 64, .bk = 64, .tg_a = true },
-    .{ .slug = "b64_w2x2_n64_k64_tga", .sym = "B64W2x2N64K64Tga", .bm = 64, .wm = 2, .wn = 2, .bn = 64, .bk = 64, .tg_a = true },
-    .{ .slug = "b128_w8x1_n64_k64_tga", .sym = "B128W8x1N64K64Tga", .bm = 128, .wm = 8, .wn = 1, .bn = 64, .bk = 64, .tg_a = true },
-    .{ .slug = "b128_w4x1_n64_k64_tga", .sym = "B128W4x1N64K64Tga", .bm = 128, .wm = 4, .wn = 1, .bn = 64, .bk = 64, .tg_a = true },
-    .{ .slug = "b128_w4x2_n64_k64_tga", .sym = "B128W4x2N64K64Tga", .bm = 128, .wm = 4, .wn = 2, .bn = 64, .bk = 64, .tg_a = true },
-    .{ .slug = "b64_w4x1_n64_k32", .sym = "B64W4x1N64K32", .bm = 64, .wm = 4, .wn = 1, .bn = 64, .bk = 32, .tg_a = false },
-    .{ .slug = "b64_w4x2_n128_k32", .sym = "B64W4x2N128K32", .bm = 64, .wm = 4, .wn = 2, .bn = 128, .bk = 32, .tg_a = false },
-    .{ .slug = "b128_w8x2_n128_k32", .sym = "B128W8x2N128K32", .bm = 128, .wm = 8, .wn = 2, .bn = 128, .bk = 32, .tg_a = false },
-    .{ .slug = "b128_w4x2_n64_k32", .sym = "B128W4x2N64K32", .bm = 128, .wm = 4, .wn = 2, .bn = 64, .bk = 32, .tg_a = false },
-    .{ .slug = "b128_w4x4_n128_k32", .sym = "B128W4x4N128K32", .bm = 128, .wm = 4, .wn = 4, .bn = 128, .bk = 32, .tg_a = false },
-    .{ .slug = "b64_w2x2_n64_k32", .sym = "B64W2x2N64K32", .bm = 64, .wm = 2, .wn = 2, .bn = 64, .bk = 32, .tg_a = false },
-    .{ .slug = "b64_w2x4_n128_k32", .sym = "B64W2x4N128K32", .bm = 64, .wm = 2, .wn = 4, .bn = 128, .bk = 32, .tg_a = false },
-    .{ .slug = "b32_w2x4_n128_k32", .sym = "B32W2x4N128K32", .bm = 32, .wm = 2, .wn = 4, .bn = 128, .bk = 32, .tg_a = false },
-    .{ .slug = "b64_w4x4_n256_k16", .sym = "B64W4x4N256K16", .bm = 64, .wm = 4, .wn = 4, .bn = 256, .bk = 16, .tg_a = false },
+    .{ .slug = "b16_w1x2_n64_k64", .sym = "B16W1x2N64K64", .bm = 16, .wm = 1, .wn = 2, .bn = 64, .bk = 64 },
+    .{ .slug = "b32_w1x2_n64_k64", .sym = "B32W1x2N64K64", .bm = 32, .wm = 1, .wn = 2, .bn = 64, .bk = 64 },
+    .{ .slug = "b32_w2x1_n64_k64", .sym = "B32W2x1N64K64", .bm = 32, .wm = 2, .wn = 1, .bn = 64, .bk = 64 },
+    .{ .slug = "b32_w2x2_n64_k64", .sym = "B32W2x2N64K64", .bm = 32, .wm = 2, .wn = 2, .bn = 64, .bk = 64 },
+    .{ .slug = "b64_w4x1_n64_k64", .sym = "B64W4x1N64K64", .bm = 64, .wm = 4, .wn = 1, .bn = 64, .bk = 64 },
+    .{ .slug = "b128_w8x1_n64_k64", .sym = "B128W8x1N64K64", .bm = 128, .wm = 8, .wn = 1, .bn = 64, .bk = 64 },
+    .{ .slug = "b256_w16x1_n64_k64", .sym = "B256W16x1N64K64", .bm = 256, .wm = 16, .wn = 1, .bn = 64, .bk = 64 },
+    .{ .slug = "b64_w4x1_n64_k32", .sym = "B64W4x1N64K32", .bm = 64, .wm = 4, .wn = 1, .bn = 64, .bk = 32 },
+    .{ .slug = "b64_w4x2_n128_k32", .sym = "B64W4x2N128K32", .bm = 64, .wm = 4, .wn = 2, .bn = 128, .bk = 32 },
+    .{ .slug = "b128_w8x2_n128_k32", .sym = "B128W8x2N128K32", .bm = 128, .wm = 8, .wn = 2, .bn = 128, .bk = 32 },
+    .{ .slug = "b128_w4x2_n64_k32", .sym = "B128W4x2N64K32", .bm = 128, .wm = 4, .wn = 2, .bn = 64, .bk = 32 },
+    .{ .slug = "b128_w4x4_n128_k32", .sym = "B128W4x4N128K32", .bm = 128, .wm = 4, .wn = 4, .bn = 128, .bk = 32 },
+    .{ .slug = "b64_w2x2_n64_k32", .sym = "B64W2x2N64K32", .bm = 64, .wm = 2, .wn = 2, .bn = 64, .bk = 32 },
+    .{ .slug = "b64_w2x4_n128_k32", .sym = "B64W2x4N128K32", .bm = 64, .wm = 2, .wn = 4, .bn = 128, .bk = 32 },
+    .{ .slug = "b32_w2x4_n128_k32", .sym = "B32W2x4N128K32", .bm = 32, .wm = 2, .wn = 4, .bn = 128, .bk = 32 },
+    .{ .slug = "b64_w4x4_n256_k16", .sym = "B64W4x4N256K16", .bm = 64, .wm = 4, .wn = 4, .bn = 256, .bk = 16 },
 };
 
 const STAGED_PLAIN_SCALARS = [_]c.OperandDecl{};
@@ -655,10 +648,7 @@ const STAGED_FP4_PLAIN_OPS = [_]c.OperandDecl{
 };
 
 pub fn stagedSmemBytes(comptime spec: StagedTileSpec) u32 {
-    return if (spec.tg_a)
-        (spec.bn * (spec.bk + 8) + spec.bm * (spec.bk + 8)) * 2
-    else
-        2 * spec.bn * (spec.bk + 8) * 2;
+    return 2 * spec.bn * (spec.bk + 8) * 2;
 }
 
 pub fn stagedGraph(comptime f: StagedFp4Fmt, comptime tile_idx: usize, comptime paired: bool) tree.Graph {
@@ -678,7 +668,7 @@ pub const GatherQmmStagedPlainParams = params.HostParamsType(stagedGraph(.nvfp4,
 pub const GatherQmmStagedPairedParams = params.HostParamsType(stagedGraph(.nvfp4, 4, true).single);
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Complete Graph Table (182 graphs)
+// Complete Graph Table (158 graphs)
 // ═══════════════════════════════════════════════════════════════════════════
 
 const BASE_GRAPHS = [_]GraphEntry{
@@ -760,9 +750,9 @@ const STAGED_GRAPHS = blk: {
 
 pub const GRAPHS = BASE_GRAPHS ++ SEGDB_GRAPHS ++ STAGED_GRAPHS;
 
-test "gemm_gather/graphs: all 182 graphs validate comptime ABI layout" {
+test "gemm_gather/graphs: all 158 graphs validate comptime ABI layout" {
     @setEvalBranchQuota(5_000_000);
-    try std.testing.expectEqual(@as(usize, 182), GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 158), GRAPHS.len);
     inline for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = comptime params.deriveRootAbiLayout(root, .metal);

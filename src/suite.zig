@@ -296,7 +296,7 @@ pub fn w8a8MatchesGemmI8() !void {
 
 // ── the block folds (gemmI8Block) ──
 
-const bf64 = @import("w8a8/w8a8_block_f64.zig");
+const bf64 = @import("w8a8_block_f64");
 
 /// One block-format GEMM's operands: random codes and f32 scales in the oracle's layouts (`bf64.randomQuant`), on
 /// the host and as MLX arrays.
@@ -825,7 +825,7 @@ pub fn gemmI8NarrowCorrectness() !void {
 
 // ── the retrofit converters (w8a8/hint8_convert.zig) ──
 
-const retrofit = @import("pack/retrofit.zig");
+const retrofit = @import("retrofit");
 const convert = @import("w8a8/hint8_convert.zig");
 
 /// A retrofit source as MLX arrays: `w` the u32 words, `sc` the u8 scale codes (NVFP4 e4m3, MXFP8 ue8m0) or the
