@@ -1196,6 +1196,25 @@ pub fn build(b: *std.Build) void {
     run_issue38_parity.has_side_effects = true;
     gpu_issue38_parity_step.dependOn(&run_issue38_parity.step);
 
+    // qwen4#84: the HINT4L experts of a check step of 4 to 8 rows against plain decode, one row at a time.
+    const hint4l_check_rows_test = addStrictTest(b, .{
+        .name = "turbonax-hint4l-check-rows",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_hint4l_check_rows_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            },
+        }),
+        .filters = &.{"gpu-hint4l-check-rows:"},
+    });
+    b.step("gpu-hint4l-check-rows-compile", "Compile gpu-hint4l-check-rows without running it").dependOn(&b.addInstallArtifact(hint4l_check_rows_test, .{}).step);
+    const run_hint4l_check_rows = b.addRunArtifact(hint4l_check_rows_test);
+    run_hint4l_check_rows.has_side_effects = true;
+    b.step("gpu-hint4l-check-rows", "Run the HINT4L experts of 4 to 8 rows against plain decode, bit for bit (qwen4#84)").dependOn(&run_hint4l_check_rows.step);
+
     // PR #15 DFlash2 + M=4..8 MoE + GDN linear/tree verify + Q2 LM-head GPU gate
     const v1_dflash2_wf = b.addWriteFiles();
     const v1_dflash2_lazy: std.Build.LazyPath = if (v1_dflash2_path_opt) |p|
