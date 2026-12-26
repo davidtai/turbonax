@@ -1202,13 +1202,13 @@ pub fn build(b: *std.Build) void {
         .filters = &.{"gpu-qsa-tree-dec-solo-repeatability:"},
     });
     const gpu_tree_dec_solo_rep_compile_step = b.step(
-        "gpu-qsa-tree-dec-solo-repeatability-compile",
+        "gpu-qsa-tree-dec-solo-repeatability-parity-compile",
         "Compile QSA d2_rawml positive control (160 TGs) + TreeDecSoloMultiq w8/w6 (80/160/512 TGs) & DecodePartsTree (M=7,8) 999x repeatability GPU gate",
     );
     gpu_tree_dec_solo_rep_compile_step.dependOn(&tree_dec_solo_rep_test.step);
 
     const gpu_tree_dec_solo_rep_step = b.step(
-        "gpu-qsa-tree-dec-solo-repeatability",
+        "gpu-qsa-tree-dec-solo-repeatability-parity",
         "Run QSA d2_rawml positive control (160 TGs) + TreeDecSoloMultiq w8/w6 (80/160/512 TGs) & DecodePartsTree (M=7,8) 999x repeatability GPU gate",
     );
     const run_tree_dec_solo_rep = b.addRunArtifact(tree_dec_solo_rep_test);
