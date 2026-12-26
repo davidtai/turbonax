@@ -184,9 +184,11 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", 1 },
-    // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`): verbatim-v1-matched
-    // MPP accumulators (`acc_g[32]`, `acc_u[32]`, BM=32, BN=256, NSG=8 -> CAP=32).
+    // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`) & Pre-allocated Coop
+    // Stage-1 (`L367`, `FUSED_MOE_MODE==20`): verbatim-v1-matched MPP accumulators
+    // (`BM=32, BN=256, NSG=8 -> CAP=32`).
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
+    .{ "nax_int8_moe_coop_stage1_pre_b256", 1 },
     // Grouped & Cold HINT4L MoE Stage-1 (`L9`/`L167`, `HINT4_MOE_MODE==17`): verbatim-v1-matched
     // lane-0 store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6699-6701`).
     .{ "nax_int8_hint4l_moe_grouped_gemv_fast_bf16", 3 },
@@ -207,6 +209,8 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // instead costs an opaque `get_element_pointer` call per access):
     // - `hc_prefill_*_down_split_*`: `float acc[32]` plus v1's per-row arrays (`ssq`, `pinj`, `inj_s`,
     //   `ir_reg`, `rot_v[8]`, `iwa`/`iwb`) where the variant keeps them (`src/qwen4/hc.metal`).
+    // - `hc_smallm_down_splitk_f16_bm{32,64}` (`L268/L269/L307`, `HC_MODE==22`): 1 verbatim-v1-matched
+    //   MPP `cooperative_tensor` `float acc[CAP]` accumulator array (`src/qwen4/hc.metal`).
     // - `hc_silu_quant_rf_part_*`: 1 `float rot_v[8]` for the shared FWHT256.
     // - `hc_up_mix_prefill_from_h_*`: 2 (`float mix_acc[CAP]` + tail `bfloat h_reg[CAP]`).
     // - `dense_i8_fold_*`: 2 `qs_dense_i8_acc<32>` (full-tile and edge-tile bodies, `src/kernels/gemm.metal`).
@@ -214,6 +218,11 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "hc_prefill_write_down_split_inj_f16", 8 },
     .{ "hc_prefill_down_split_inj_f16", 7 },
     .{ "hc_prefill_down_split_noinj_f16", 3 },
+    .{ "hc_smallm_down_splitk_f16_bm32", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm64", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm32_sk16", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm64_sk16", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm64_sk8", 1 },
     .{ "hc_silu_quant_rf_part_inj_f16", 1 },
     .{ "hc_silu_quant_rf_part_f16", 1 },
     .{ "hc_up_mix_prefill_from_h_bn128_swz1", 2 },
@@ -3675,13 +3684,19 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp", .max_calls = 7, .reason = "existing integer min/clamp; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/hc/kernels/hc_prefill_down_core.qkh.hpp", .max_calls = 6, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/hc/kernels/hc_silu_quant_rf_part_core.qkh.hpp", .max_calls = 5, .reason = "existing quant max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_smallm_down_splitk_core.qkh.hpp", .max_calls = 3, .reason = "Package D v1-exact port (integer min on tile bounds); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_smallm_norm_quant_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (Family 6 quant max); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_smallm_silu_quant_rf_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (Family 6 quant max); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/hc/kernels/hc_up_mix_prefill_from_h_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/hc/kernels/ple_core.qkh.hpp", .max_calls = 2, .reason = "Family 1: PLE gate/norm" },
     .{ .rel_path = "groups/nax_bf16/kernels/nax_bf16_q4_row_invariant_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_bf16/kernels/nax_bf16_row_exact_bf16_gemv_core.qkh.hpp", .max_calls = 1, .reason = "existing integer max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_grouped_s1_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_regdirect_s1_core.qkh.hpp", .max_calls = 4, .reason = "Package D v1-exact port (integer min on row clamps); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_regdirect_s2_core.qkh.hpp", .max_calls = 4, .reason = "Package D v1-exact port (integer min on row clamps); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_coop_stage1_b256_core.qkh.hpp", .max_calls = 4, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_coop_stage1_pre_b256_core.qkh.hpp", .max_calls = 13, .reason = "Package D v1-exact port (integer min + Family 6 quant max); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_coop_stage2_det5_b256_core.qkh.hpp", .max_calls = 12, .reason = "Family 2: DET_I32=2 / DET5 MoE scatter" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_dense_stage1_b256_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_group_small_m_core.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
@@ -3690,6 +3705,7 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/nax_int8/kernels/moe_route_par_core.qkh.hpp", .max_calls = 11, .reason = "integer-only uint tile/count min/max (5 added in #153 at :139/:148/:158/:268-269/:402-403, no float logits)" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_router_prefill_i8_core.qkh.hpp", .max_calls = 26, .reason = "Family 7: router top-K" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_router_softmax_core.qkh.hpp", .max_calls = 17, .reason = "Family 7: router top-K" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_swiglu_quant_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (Family 6 quant max); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
@@ -3703,6 +3719,7 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_bf16_core.qkh.hpp", .max_calls = 5, .reason = "Families 4 & 5: attention softmax + QSA indexer ReLU" },
     .{ .rel_path = "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp", .max_calls = 14, .reason = "Family 4: attention split-merge & softmax" },
     .{ .rel_path = "groups/qsa/kernels/qsa_decode_core.qkh.hpp", .max_calls = 30, .reason = "Family 4: attention split-merge & softmax" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_dense_causal_nax_i8_paired_core.qkh.hpp", .max_calls = 40, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_int8_row_quant_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp", .max_calls = 33, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_oq4e_attn_decode_core.qkh.hpp", .max_calls = 4, .reason = "existing integer/float max/min; migrate per kernel-nonfinite" },
@@ -3712,7 +3729,9 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_select_packed_core.qkh.hpp", .max_calls = 6, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_select_split_core.qkh.hpp", .max_calls = 7, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp", .max_calls = 6, .reason = "Family 4: attention split-merge & softmax" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_small_s_parts_core.qkh.hpp", .max_calls = 10, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_tree_decode_parts_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/quant/kernels/hint8_convert_core.qkh.hpp", .max_calls = 21, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/quant/kernels/quant_h256_hooks.qkh.hpp", .max_calls = 8, .reason = "Family 6: symmetric INT8 quantizers" },

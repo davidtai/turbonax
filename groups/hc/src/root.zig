@@ -15,6 +15,7 @@ pub const up_mix_prefill = @import("up_mix_prefill.zig");
 pub const ple = @import("ple.zig");
 pub const ple_conv = @import("ple_conv.zig");
 pub const hc_mix = @import("hc_mix.zig");
+pub const legacy_hc = @import("legacy_hc.zig");
 
 pub const encodeHcL1Fast = l1_fast.encodeHcL1Fast;
 pub const HcL1FastSpec = l1_fast.HcL1FastSpec;
@@ -53,6 +54,16 @@ pub const encodePleConv = ple_conv.encodePleConv;
 pub const PleConvSpec = ple_conv.PleConvSpec;
 pub const encodeHcMix = hc_mix.encodeHcMix;
 pub const HcMixSpec = hc_mix.HcMixSpec;
+pub const encodeHcSmallMNormQuant = legacy_hc.encodeHcSmallMNormQuant;
+pub const HcSmallMNormQuantSpec = legacy_hc.HcSmallMNormQuantSpec;
+pub const encodeHcSmallMDownSplitKF16 = legacy_hc.encodeHcSmallMDownSplitKF16;
+pub const HcSmallMDownSplitKF16Spec = legacy_hc.HcSmallMDownSplitKF16Spec;
+pub const encodeHcSmallMSiluQuantRfF16 = legacy_hc.encodeHcSmallMSiluQuantRfF16;
+pub const HcSmallMSiluQuantRfF16Spec = legacy_hc.HcSmallMSiluQuantRfF16Spec;
+pub const encodeHcNormRotDown = legacy_hc.encodeHcNormRotDown;
+pub const HcNormRotDownSpec = legacy_hc.HcNormRotDownSpec;
+pub const encodeHcSiluRotUpMix2 = legacy_hc.encodeHcSiluRotUpMix2;
+pub const HcSiluRotUpMix2Spec = legacy_hc.HcSiluRotUpMix2Spec;
 pub const DispatchResult = common.DispatchResult;
 pub const DispatchError = common.DispatchError;
 
@@ -71,4 +82,5 @@ test {
     _ = ple;
     _ = ple_conv;
     _ = hc_mix;
+    _ = legacy_hc;
 }

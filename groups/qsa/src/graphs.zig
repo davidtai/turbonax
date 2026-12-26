@@ -66,6 +66,7 @@ comptime {
 
 const bf16_qsa_graphs = @import("bf16_qsa_graphs.zig");
 const oq4e_attn_graphs = @import("oq4e_attn_graphs.zig");
+pub const legacy_qsa_graphs = @import("legacy_qsa_graphs.zig");
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
@@ -2672,7 +2673,18 @@ const OQ4E_ATTN_GRAPHS = [_]GraphEntry{
     .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_attn_gate_mul_bf16 },
 };
 
-pub const GRAPHS = SERVED_GRAPHS ++ OQ4E_ATTN_GRAPHS ++ blk: {
+const LEGACY_QSA_GRAPHS = blk: {
+    var out: [legacy_qsa_graphs.GRAPHS.len]GraphEntry = undefined;
+    for (legacy_qsa_graphs.GRAPHS, 0..) |e, i| {
+        out[i] = .{
+            .graph = e.graph,
+            .served_base_name = e.served_base_name,
+        };
+    }
+    break :blk out;
+};
+
+pub const GRAPHS = SERVED_GRAPHS ++ OQ4E_ATTN_GRAPHS ++ LEGACY_QSA_GRAPHS ++ blk: {
     var out: [bf16_qsa_graphs.GRAPHS.len]GraphEntry = undefined;
     for (bf16_qsa_graphs.GRAPHS, 0..) |e, i| {
         out[i] = .{

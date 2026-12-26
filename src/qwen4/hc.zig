@@ -13,6 +13,7 @@ const bf64 = @import("w8a8_block_f64");
 const host = @import("../host.zig");
 const arrays = @import("../arrays.zig");
 const hint8_gemv = @import("../w8a8/hint8_gemv.zig");
+const pkg_d_v1_refusal = @import("../pkg_d_v1_refusal.zig");
 const SIGN_LUT_HEADER = @import("sign_lut").SIGN_LUT_HEADER;
 
 pub const SOURCE = @embedFile("hc.metal");
@@ -1813,11 +1814,8 @@ fn launchUpMixCoreWithCfg(
     l2_ntg_opt: ?c_int,
     st: mlx.mlx_stream,
 ) !UpMixWithRotOut {
-    if (rot_out_mode > 2) return error.TurboNaxBadShape;
+    if (!pkg_d_v1_refusal.hcSiluRotUpMix2Ok(hc, hidden, m_rows, rot_out_mode, up_jhs, rot_dt == .bfloat16 or rot_dt == .float32)) return error.TurboNaxBadShape;
     const with_rot = rot_out_mode != 0;
-    if (m_rows < 1 or m_rows > 64 or hc < 1 or hc > 8 or hidden < 16 or (if (with_rot) @rem(hidden, 256) != 0 else @rem(hidden, 16) != 0)) return error.TurboNaxBadShape;
-    if (with_rot and (rot_dt != .bfloat16 and rot_dt != .float32)) return error.TurboNaxBadShape;
-    if (rot_out_mode == 2 and (hc != 4 or !up_jhs)) return error.TurboNaxBadShape;
     if (nsg_opt == null and l2_ntg_opt == null) {
         const u2v_mode = hcL2U2vMode();
         if (u2v_mode != 0 and canUseUpMixU2v(hc, hidden, m_rows, u2v_mode)) {
@@ -2974,7 +2972,7 @@ pub fn hcNormRotDownWithCfg(
 ) !NormRotDownOut {
     const with_write = prev_out != null and prev_inj != null;
     const with_inj = inj_w != null;
-    if (m_rows < 1 or m_rows > 64 or hc < 1 or hc > 16 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0 or n_down < 8 or @rem(n_down, 8) != 0) {
+    if (!pkg_d_v1_refusal.hcNormRotDownOk(hc, hidden, n_down, m_rows)) {
         return error.TurboNaxBadShape;
     }
     if (nsg_opt == null and rows_sg_opt == null and ksplit_opt == null) {
@@ -3192,10 +3190,7 @@ pub fn hcSmallMMaxM() c_int {
 }
 
 pub fn canUseHcSmallMNax(hc: c_int, hidden: c_int, n_down: c_int, m_rows: c_int) bool {
-    if (hc < 1 or hc > 8 or n_down != 256) return false;
-    if (m_rows < 1 or m_rows > hcSmallMMaxM()) return false;
-    if (hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0) return false;
-    return true;
+    return pkg_d_v1_refusal.canUseHcSmallMNaxCore(hc, hidden, n_down, m_rows, hcSmallMMaxM());
 }
 
 pub const SmallMNormQuantOut = struct {
@@ -3373,7 +3368,7 @@ pub fn hcSmallMNormQuant(
     eps: f32,
     st: mlx.mlx_stream,
 ) !SmallMNormQuantOut {
-    if (m_rows < 1 or hc < 1 or hc > 8 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0) {
+    if (!pkg_d_v1_refusal.hcSmallMNormQuantOk(hc, hidden, m_rows)) {
         return error.TurboNaxBadShape;
     }
     const with_write = prev_out != null and prev_inj != null;
@@ -3506,7 +3501,7 @@ pub fn hcSmallMDownSplitK(
     m_rows: c_int,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (m_rows < 1 or k_tot < 256 or @rem(k_tot, 256) != 0) return error.TurboNaxBadShape;
+    if (!pkg_d_v1_refusal.hcSmallMDownSplitKOk(k_tot, m_rows)) return error.TurboNaxBadShape;
     const m192_sk_mode: c_int = if (m_rows >= 192 and k_tot == 8192) hcSmallMM192Sk4() else 0;
     const part_f16 = (hcSmallMPartF16() != 0);
     const kern = try getSmallMDownSplitKKernel(part_f16);
@@ -3601,9 +3596,8 @@ pub fn hcSmallMSiluQuantRf(
     m_rows: c_int,
     st: mlx.mlx_stream,
 ) !SmallMSiluQuantRfOut {
-    if (m_rows < 1 or hc < 1 or hc > 8) return error.TurboNaxBadShape;
     const dp_dt = mlx.mlx_array_dtype(down_part);
-    if (dp_dt != .float32 and dp_dt != .float16) return error.TurboNaxBadShape;
+    if (!pkg_d_v1_refusal.hcSmallMSiluQuantRfOk(hc, m_rows, dp_dt == .float32 or dp_dt == .float16)) return error.TurboNaxBadShape;
     const part_f16 = (dp_dt == .float16);
     const with_inj = inj_part_opt != null;
     const kern = try getSmallMSiluQuantRfKernel(with_inj, part_f16);
@@ -3974,7 +3968,7 @@ pub fn hcSmallMNormDownFused(
     fuse_mode: c_int,
     st: mlx.mlx_stream,
 ) !SmallMNormDownFusedOut {
-    if (m_rows < 1 or hc < 1 or hc > 8 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0) {
+    if (!pkg_d_v1_refusal.hcSmallMNormQuantOk(hc, hidden, m_rows)) {
         return error.TurboNaxBadShape;
     }
     const with_write = prev_out != null and prev_inj != null;
@@ -5759,7 +5753,7 @@ pub fn hcDownSiluQuantRfPrefillWithBm(
     bm_opt: ?c_int,
     st: mlx.mlx_stream,
 ) !SiluQuantRfOut {
-    if (m_rows < 1 or k_tot < 256 or @rem(k_tot, 256) != 0) return error.TurboNaxBadShape;
+    if (!pkg_d_v1_refusal.hcSmallMDownSplitKOk(k_tot, m_rows)) return error.TurboNaxBadShape;
     const nb = @divExact(k_tot, 256);
     const xq_sh = mlx.getShape(xq);
     const xs_sh = mlx.getShape(xs);

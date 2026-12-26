@@ -36,6 +36,52 @@ static QS_DEVICE QS_FORCEINLINE void tnx_hc_fwht256_scaled(thread float (&v)[8],
     #pragma clang loop unroll(full)
     for (int r = 0; r < 8; ++r) v[r] *= inv_s256;
 }
+
+/// Pure-register `float4` pair overload of `tnx_hc_fwht256_scaled` (0 stack allocas,
+/// identical butterfly + shuffle + 1/16 scale order).
+static QS_DEVICE QS_FORCEINLINE void tnx_hc_fwht256_scaled_f4(
+    thread float4& v0,
+    thread float4& v1,
+    uint lane
+) {
+    // bit = 1
+    {
+        const float4 t0 = float4(v0.x + v0.y, v0.x - v0.y, v0.z + v0.w, v0.z - v0.w);
+        const float4 t1 = float4(v1.x + v1.y, v1.x - v1.y, v1.z + v1.w, v1.z - v1.w);
+        v0 = t0;
+        v1 = t1;
+    }
+    // bit = 2
+    {
+        const float4 t0 = float4(v0.x + v0.z, v0.y + v0.w, v0.x - v0.z, v0.y - v0.w);
+        const float4 t1 = float4(v1.x + v1.z, v1.y + v1.w, v1.x - v1.z, v1.y - v1.w);
+        v0 = t0;
+        v1 = t1;
+    }
+    // bit = 4
+    {
+        const float4 p = v0;
+        const float4 q = v1;
+        v0 = p + q;
+        v1 = p - q;
+    }
+    // bits = 8, 16, 32, 64, 128 -> lb = 1, 2, 4, 8, 16
+    #pragma clang loop unroll(full)
+    for (ushort lb = 1u; lb <= 16u; lb <<= 1u) {
+        const bool hi = (lane & lb) != 0u;
+        { const float o = metal::simd_shuffle_xor(v0.x, lb); v0.x = hi ? (o - v0.x) : (v0.x + o); }
+        { const float o = metal::simd_shuffle_xor(v0.y, lb); v0.y = hi ? (o - v0.y) : (v0.y + o); }
+        { const float o = metal::simd_shuffle_xor(v0.z, lb); v0.z = hi ? (o - v0.z) : (v0.z + o); }
+        { const float o = metal::simd_shuffle_xor(v0.w, lb); v0.w = hi ? (o - v0.w) : (v0.w + o); }
+        { const float o = metal::simd_shuffle_xor(v1.x, lb); v1.x = hi ? (o - v1.x) : (v1.x + o); }
+        { const float o = metal::simd_shuffle_xor(v1.y, lb); v1.y = hi ? (o - v1.y) : (v1.y + o); }
+        { const float o = metal::simd_shuffle_xor(v1.z, lb); v1.z = hi ? (o - v1.z) : (v1.z + o); }
+        { const float o = metal::simd_shuffle_xor(v1.w, lb); v1.w = hi ? (o - v1.w) : (v1.w + o); }
+    }
+    const float inv_s256 = as_type<float>(0x3D800000u);
+    v0 *= inv_s256;
+    v1 *= inv_s256;
+}
 #endif
 
 } // namespace qs_hooks

@@ -14,6 +14,7 @@ const host = @import("../host.zig");
 const arrays = @import("../arrays.zig");
 const hint8_gemv = @import("hint8_gemv.zig");
 const hint8_moe = @import("hint8_moe.zig");
+const pkg_d_v1_refusal = @import("../pkg_d_v1_refusal.zig");
 const SIGN_LUT_HEADER = @import("sign_lut").SIGN_LUT_HEADER;
 const H4L_LUT_HEADER = @embedFile("../hint4l/lut.metal");
 
@@ -2627,15 +2628,14 @@ pub fn moeAddSharedGate(
     out_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (m_rows < 1 or k_dim < 4 or @rem(k_dim, 4) != 0) return error.TurboNaxBadShape;
     const rt_dt = mlx.mlx_array_dtype(routed);
     const sh_dt = mlx.mlx_array_dtype(shared_down);
     const gt_dt = mlx.mlx_array_dtype(gate_logit);
-    if ((rt_dt != .float32 and rt_dt != .bfloat16 and rt_dt != .float16) or
-        (sh_dt != .float32 and sh_dt != .bfloat16 and sh_dt != .float16) or
-        (gt_dt != .float32 and gt_dt != .bfloat16 and gt_dt != .float16) or
-        (out_dt != .float32 and out_dt != .bfloat16 and out_dt != .float16))
-    {
+    const dtypes_ok = (rt_dt == .float32 or rt_dt == .bfloat16 or rt_dt == .float16) and
+        (sh_dt == .float32 or sh_dt == .bfloat16 or sh_dt == .float16) and
+        (gt_dt == .float32 or gt_dt == .bfloat16 or gt_dt == .float16) and
+        (out_dt == .float32 or out_dt == .bfloat16 or out_dt == .float16);
+    if (!pkg_d_v1_refusal.moeAddSharedGateOk(m_rows, k_dim, dtypes_ok)) {
         return error.TurboNaxBadShape;
     }
 
@@ -3999,10 +3999,9 @@ fn coopGemmStage1SwigluQuantB256BmOpts(
     opts: Stage1Opts,
     st: mlx.mlx_stream,
 ) !QuantI8 {
-    if (total_pairs < 1 or max_tiles < 1 or inter < 256 or @rem(inter, 256) != 0 or k_dim < 256 or @rem(k_dim, 256) != 0) {
+    if (!pkg_d_v1_refusal.moeCoopStage1PreOk(total_pairs, max_tiles, inter, k_dim, bm_tile)) {
         return error.TurboNaxBadShape;
     }
-    if (bm_tile != 32 and bm_tile != 64 and bm_tile != 128) return error.TurboNaxBadShape;
     const can_pre = !is_mapped or (mlx.mlx_array_ndim(xq) == 2 and mlx.mlx_array_ndim(xs) == 2 and mlx.mlx_array_shape(xq)[0] == mlx.mlx_array_shape(xs)[1]);
     if (bm_tile == 128 and !can_pre) return error.TurboNaxBadShape;
     const split_w = (opts.w_hi != null);
@@ -4672,12 +4671,12 @@ pub fn swigluQuantHint8(
     st: mlx.mlx_stream,
 ) !QuantI8 {
     const sh = mlx.getShape(y1);
-    if (sh.len != 2 or sh[0] < 1 or sh[1] < 64 or @rem(sh[1], 2) != 0) return error.TurboNaxBadShape;
     const in_dt = mlx.mlx_array_dtype(y1);
-    if (in_dt != .bfloat16 and in_dt != .float16 and in_dt != .float32) return error.TurboNaxBadShape;
+    const in_dt_ok = in_dt == .bfloat16 or in_dt == .float16 or in_dt == .float32;
+    const inter_ok = sh.len == 2 and sh[1] >= 64 and @rem(sh[1], 2) == 0 and fmt_i.invalid(@intCast(@divExact(sh[1], 2))) == null;
+    if (!pkg_d_v1_refusal.moeSwigluQuantOk(sh, in_dt_ok, inter_ok)) return error.TurboNaxBadShape;
     const total_pairs = sh[0];
     const inter = @divExact(sh[1], 2);
-    if (fmt_i.invalid(@intCast(inter)) != null) return error.TurboNaxBadShape;
     const b_blk: c_int = if (fmt_i.scale == .row) 0 else @intCast(fmt_i.b);
 
     const h_val: c_int = @intCast(fmt_i.h);
