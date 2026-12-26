@@ -330,11 +330,32 @@ struct Hint4lMoeDecodeS2WsumInlineSharedCore {
 
 /// The sums of `Hint4lMoeDecodeS2WsumInlineSharedCore` for the 4 to 8 rows of a drafted check step in one launch, so
 /// that every row has the bits of plain decode. The weights of the shared expert are read once for all rows.
+///
+/// Rows 0-3 and rows 4-7 are one group each. An expert that several rows of a group have is unpacked once: the first of
+/// these rows also computes the products of the others and parks them, one FP32 per thread. A row adds the products in
+/// the order of its own list, as plain decode does, so the parking does not change a bit.
 struct Hint4lMoeDecodeS2RowsCore {
+    QS_STATIC_CONSTEXPR int kGroup = 4;
+    QS_STATIC_CONSTEXPR qs_u32 kParkedOff = TNX_H4_DECODE_S2_SMEM_BYTES;
+
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
-        return qs_u32(TNX_H4_DECODE_S2_SMEM_BYTES);
+        // graphs.H4_DECODE_S2_ROWS_SMEM_BYTES
+        return qs_u32(kParkedOff + qs_u32(kGroup - 1) * TNX_H4_DECODE_S2_TOPK * 256u * 4u);
     }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    /// The product of one 16-value slice of a row's activation with unpacked weights, times the block scale.
+    static QS_DEVICE QS_FORCEINLINE float product(
+        const device bfloat* x, float4 w0, float4 w1, float4 w2, float4 w3, float ws
+    ) {
+        const float4 x0 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(x));
+        const float4 x1 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(x + 4u));
+        const float4 x2 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(x + 8u));
+        const float4 x3 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(x + 12u));
+        return metal::fma(metal::dot(w0, x0) + metal::dot(w1, x1) + metal::dot(w2, x2) + metal::dot(w3, x3), ws, 0.0f);
+    }
+#endif
 
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
@@ -354,7 +375,7 @@ struct Hint4lMoeDecodeS2RowsCore {
         constexpr int TOPK = Loader::kTopk;
         constexpr int M_TOK = Policy::kMTok;
         constexpr int NB = INTER / 256;
-        // The expert and score tables in threadgroup memory have 64 entries.
+        // The pair and score tables in threadgroup memory have 64 entries.
         static_assert(M_TOK >= 4 && M_TOK * TOPK <= 64, "Hint4lMoeDecodeS2RowsCore expects M_TOK in 4..8");
         static_assert(NB == 2, "Hint4lMoeDecodeS2RowsCore expects INTER == 512 (NB == 2)");
 
@@ -362,15 +383,34 @@ struct Hint4lMoeDecodeS2RowsCore {
         const uint lane = qs_lane;
         const uint tid = sgid * 32u + lane;
 
+        // One entry per pair (row * 8 + place in the row's list): the expert in bits 0-15, the next pair of the group
+        // with the same expert in bits 16-23 (NONE: there is none), and PARKED if an earlier row has the expert.
+        constexpr uint NONE = 0xFFu;
+        constexpr uint PARKED = 1u << 24;
+
         threadgroup float* lut_tg = reinterpret_cast<threadgroup float*>(smem);
-        threadgroup uint* ex_tg_s = reinterpret_cast<threadgroup uint*>(smem + 1024u);
-        threadgroup float* sc_tg_s = reinterpret_cast<threadgroup float*>(smem + 1280u);
+        threadgroup uint* pair_tg = reinterpret_cast<threadgroup uint*>(smem + 1024u);
+        threadgroup float* sc_tg = reinterpret_cast<threadgroup float*>(smem + 1280u);
+        // [24 pairs of the rows 1-3 of a group][256 threads]; a thread reads only what it has written.
+        threadgroup float* parked = reinterpret_cast<threadgroup float*>(smem + kParkedOff);
 
         lut_tg[tid] = float(TNX_HINT4_LUT_G16_I8[tid]);
         if (int(tid) < M_TOK * TOPK) {
             const device bfloat* scores = reinterpret_cast<const device bfloat*>(b.qs__op_scores);
-            ex_tg_s[tid] = uint(b.qs__op_inds[tid]);
-            sc_tg_s[tid] = float(scores[tid]);
+            const uint ex = uint(b.qs__op_inds[tid]);
+            const uint first = tid - tid % uint(kGroup * TOPK);
+            const uint group_end = first + uint(kGroup * TOPK);
+            const uint end = group_end < uint(M_TOK * TOPK) ? group_end : uint(M_TOK * TOPK);
+            uint next = NONE;
+            uint is_parked = 0u;
+            for (uint q = first; q < end; ++q) {
+                if (uint(b.qs__op_inds[q]) != ex) continue;
+                // Row 0 of a group has no place for parked products, also if its list has an expert twice.
+                if (q < tid && tid >= first + uint(TOPK)) is_parked = PARKED;
+                if (q > tid && q >= first + uint(TOPK) && next == NONE) next = q;
+            }
+            pair_tg[tid] = ex | (next << 16) | is_parked;
+            sc_tg[tid] = float(scores[tid]);
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -380,6 +420,7 @@ struct Hint4lMoeDecodeS2RowsCore {
         if (n >= K_OUT) return;
 
         const device bfloat* act_rot = reinterpret_cast<const device bfloat*>(b.qs__op_act_rot);
+        const device bfloat* gate = reinterpret_cast<const device bfloat*>(b.qs__op_gate);
         const uint k0_s = half_sg * 256u + sub * 16u;
         const uint4 wqs = *reinterpret_cast<const device uint4*>(b.qs__op_w_sdn + size_t(n) * size_t(INTER) + k0_s);
         const float4 w0 = float4(as_type<char4>(wqs.x));
@@ -390,15 +431,38 @@ struct Hint4lMoeDecodeS2RowsCore {
         device bfloat* out = Store::out_ptr(b);
 
         for (int tok = 0; tok < M_TOK; ++tok) {
-            const device bfloat* sx = act_rot + size_t(M_TOK * TOPK + tok) * size_t(INTER) + k0_s;
-            const float4 x0 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx));
-            const float4 x1 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx + 4u));
-            const float4 x2 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx + 8u));
-            const float4 x3 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(sx + 12u));
-            const float dot_s = metal::dot(w0, x0) + metal::dot(w1, x1) + metal::dot(w2, x2) + metal::dot(w3, x3);
-            const float sh_tot = metal::simd_sum(metal::fma(dot_s, ws_s, 0.0f));
-            qs_h4_s2_run_routed_token<K_OUT, INTER, TOPK, NB>(
-                b, act_rot, lut_tg, ex_tg_s + tok * TOPK, sc_tg_s + tok * TOPK, out, tok, n, lane, half_sg, sub, sh_tot);
+            const float sh_tot = metal::simd_sum(
+                product(act_rot + size_t(M_TOK * TOPK + tok) * size_t(INTER) + k0_s, w0, w1, w2, w3, ws_s));
+
+            const uint first_parked = uint(tok / kGroup * kGroup + 1) * uint(TOPK);
+            float tok_acc = 0.0f;
+            for (int t = 0; t < TOPK; ++t) {
+                const uint pair = uint(tok * TOPK + t);
+                const uint entry = pair_tg[pair];
+                float expert_acc;
+                if ((entry & PARKED) != 0u) {
+                    expert_acc = parked[(pair - first_parked) * 256u + tid];
+                } else {
+                    const size_t row = size_t(entry & 0xFFFFu) * size_t(K_OUT) + size_t(n);
+                    const device uchar* w_row = b.qs__op_w_dn + row * size_t(INTER / 2);
+                    const uint2 pw = *reinterpret_cast<const device uint2*>(w_row + (k0_s >> 1));
+                    const ulong m64 = ulong(b.qs__op_ms_dn[row * size_t(NB) + half_sg]);
+                    const float ws = b.qs__op_ws_dn[row * size_t(NB) + half_sg];
+                    float4 r0, r1, r2, r3;
+                    qs_h4_s2_decode_g16_tg_f32_16(pw, m64, sub, lut_tg, r0, r1, r2, r3);
+                    expert_acc = product(act_rot + size_t(pair) * size_t(INTER) + k0_s, r0, r1, r2, r3, ws);
+                    for (uint q = (entry >> 16) & 0xFFu; q != NONE; q = (pair_tg[q] >> 16) & 0xFFu) {
+                        parked[(q - first_parked) * 256u + tid] =
+                            product(act_rot + size_t(q) * size_t(INTER) + k0_s, r0, r1, r2, r3, ws);
+                    }
+                }
+                tok_acc = metal::fma(expert_acc, sc_tg[pair], tok_acc);
+            }
+            const float total = metal::simd_sum(tok_acc);
+            if (lane == 0u) {
+                const float sg = qs_h4_s2_sigmoid_gate(float(gate[tok]));
+                out[size_t(tok) * size_t(K_OUT) + size_t(n)] = bfloat(metal::fma(float(bfloat(sh_tot)), sg, total));
+            }
         }
 #else
         (void)b;

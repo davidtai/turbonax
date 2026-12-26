@@ -135,6 +135,9 @@ pub const H4_DECODE_S2_K_OUT: u32 = 2048;
 pub const H4_DECODE_S2_INTER: u32 = 512;
 pub const H4_DECODE_S2_TOPK: u32 = 8;
 pub const H4_DECODE_S2_SMEM_BYTES: u32 = 1536;
+/// `Hint4lMoeDecodeS2RowsCore`: the tables of 1 to 3 rows, and one FP32 per thread for each of the 24 products that 3
+/// rows can wait for (`kGroup`, `kParkedOff` in the header).
+pub const H4_DECODE_S2_ROWS_SMEM_BYTES: u32 = H4_DECODE_S2_SMEM_BYTES + 3 * H4_DECODE_S2_TOPK * 256 * 4;
 /// Plain decode and short check steps: 1 to 3 rows. Drafted check steps: 4 to 8 rows (`Hint4lMoeDecodeS2RowsCore`).
 pub const H4_DECODE_MAX_M: u32 = 8;
 
@@ -4259,7 +4262,7 @@ fn makeH4DecodeS2Graph(comptime id: []const u8, comptime loader: *const tree.Ker
                     .cpp_header = "nax_int8/hint4l_moe_decode_s2_core.qkh.hpp",
                 },
                 H4_DECODE_OPERAND_CONSTRAINTS,
-                H4_DECODE_S2_SMEM_BYTES,
+                if (m_tok <= 3) H4_DECODE_S2_SMEM_BYTES else H4_DECODE_S2_ROWS_SMEM_BYTES,
                 refHint4lDecode,
                 METAL_ONLY_BACKEND,
                 .{ .in = loader, .store = &node_h4_decode_s2_store },

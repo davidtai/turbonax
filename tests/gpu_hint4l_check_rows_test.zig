@@ -58,9 +58,28 @@ fn fillX(t: qs.Tensor, r: std.Random, values: Values) void {
     });
 }
 
-/// The first `common` of a row's 8 experts are shared by all rows; the others are the row's own while there are enough.
-fn fillInds(inds: []u32, common: usize) void {
-    for (inds, 0..) |*v, i| v.* = @intCast((if (i % TOPK < common) i % TOPK else i) % E);
+/// The expert lists of the rows. 0 to 8: this many experts are shared by all rows, each at another place in every row's
+/// list; the others are the row's own while there are enough. 9 and 10: 8 random experts of 20 or 12, so that many
+/// experts are shared by some rows only.
+const LISTS = TOPK + 3;
+
+fn fillInds(inds: []u32, list: usize) void {
+    if (list <= TOPK) {
+        for (inds, 0..) |*v, i| {
+            const row = i / TOPK;
+            const place = (i % TOPK * (2 * row + 1) + row) % TOPK;
+            v.* = @intCast((if (place < list) place else row * TOPK + place) % E);
+        }
+        return;
+    }
+    var pool: [20]u32 = undefined;
+    for (&pool, 0..) |*v, i| v.* = @intCast(i);
+    var prng = std.Random.DefaultPrng.init(0x84_7004 + list);
+    const n: usize = if (list == TOPK + 1) 20 else 12;
+    for (0..inds.len / TOPK) |row| {
+        prng.random().shuffle(u32, pool[0..n]);
+        @memcpy(inds[row * TOPK ..][0..TOPK], pool[0..TOPK]);
+    }
 }
 
 const Step = struct {
@@ -107,7 +126,7 @@ test "gpu-hint4l-check-rows: grouped stage 1 has plain decode's bits for the rou
             const pairs = try arena.allocTensor(&.{n * TOPK}, .uint32);
             const y = try arena.allocTensor(&.{ n * TOPK, 1024 }, .bfloat16);
             const y1 = try arena.allocTensor(&.{ n * (TOPK + 1), 1024 }, .bfloat16);
-            for (0..TOPK + 1) |common| {
+            for (0..LISTS) |common| {
                 fillInds(inds.hostSlice(u32).?, common);
                 @memset(y.hostSlice(u16).?, 0x7FC0);
                 @memset(y1.hostSlice(u16).?, 0x7FC0);
@@ -152,7 +171,7 @@ test "gpu-hint4l-check-rows: grouped stage 1 has plain decode's bits for the rou
                 if (values == .ties) half_way += countHalfWay(x, w, inds.hostSlice(u32).?, m);
                 if (bad > 0) {
                     failed = true;
-                    std.debug.print("[hint4l check rows] stage 1, {s}, {d} rows, {d} shared experts: {d} of {d} values differ\n", .{ @tagName(values), m, common, bad, m * TOPK * 1024 });
+                    std.debug.print("[hint4l check rows] stage 1, {s}, {d} rows, expert lists {d}: {d} of {d} values differ\n", .{ @tagName(values), m, common, bad, m * TOPK * 1024 });
                 }
             }
         }
@@ -257,7 +276,7 @@ test "gpu-hint4l-check-rows: all stages have plain decode's bits, and repeat the
             const first = try alloc.alloc(u16, m * 2048);
             defer alloc.free(first);
 
-            for (0..TOPK + 1) |common| {
+            for (0..LISTS) |common| {
                 fillInds(inds.hostSlice(u32).?, common);
                 {
                     var step = try Step.begin(&ctx);
@@ -326,7 +345,7 @@ test "gpu-hint4l-check-rows: all stages have plain decode's bits, and repeat the
                 }
                 if (bad + bad_shared + changed > 0) {
                     failed = true;
-                    std.debug.print("[hint4l check rows] all stages, {s}, {d} rows, {d} shared experts: {d} of {d} outputs differ, {d} values of the shared expert's stage 1 differ, {d} of {d} repeats changed\n", .{ @tagName(values), m, common, bad, m * 2048, bad_shared, changed, RUNS - 1 });
+                    std.debug.print("[hint4l check rows] all stages, {s}, {d} rows, expert lists {d}: {d} of {d} outputs differ, {d} values of the shared expert's stage 1 differ, {d} of {d} repeats changed\n", .{ @tagName(values), m, common, bad, m * 2048, bad_shared, changed, RUNS - 1 });
                 }
             }
         }

@@ -93,11 +93,13 @@ The three graphs declare no scalar operands and have no params binding (`assertZ
 
 The graphs `nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16` to `_m8_bf16` run the same sums for the 4 to 8 rows of a drafted check step in one launch, so that every row has the bits of the M=1 graph.
 
-- The policy hooks are `Stage2DecodeM4Hook` to `Stage2DecodeM8Hook`. Buffers, grid, threadgroup, threadgroup memory and dispatcher are those of M = 1 to 3; `stage2BundleForM` picks the graph.
-- The routed path is the shared function `qs_h4_s2_run_routed_token`, called once per row. The shared path is the arithmetic of the M = 1 to 3 core. Its weights are read once and used for all rows.
-- `ex_tg_s` and `sc_tg_s` have 64 entries, which is the limit of `M * 8`. The header checks it at compile time.
+- The policy hooks are `Stage2DecodeM4Hook` to `Stage2DecodeM8Hook`. Buffers, grid, threadgroup and dispatcher are those of M = 1 to 3; `stage2BundleForM` picks the graph.
+- The arithmetic of the routed and the shared path is that of the M = 1 to 3 core. The weights of the shared expert are read once and used for all rows.
+- Rows 0-3 and rows 4-7 are one group each. The weights of a routed expert are unpacked once per group. The first row that has the expert also computes the products of the later rows of the group and parks them in threadgroup memory. Each row adds its 8 products in the order of its own list, as M = 1 does. Adding expert by expert would change the bits.
+- Threadgroup memory: 26112 bytes (`H4_DECODE_S2_ROWS_SMEM_BYTES`). `lut_tg` and `sc_tg` are as for M = 1 to 3. `pair_tg[64]` U32 at 1024 holds the expert, the next pair of the group with the same expert, and whether the product is parked. `parked[24][256]` FP32 at 1536 has one value per waiting pair and thread. A thread reads only its own values, so no barrier is needed. A group of 8 rows would need 58880 bytes, more than the 32 KiB limit.
+- The pair and score tables have 64 entries, which is the limit of `M * 8`. The header checks it at compile time.
 - `act_rot` must hold the routed pairs in rows `0..M*8` and the shared expert in rows `M*8..M*9`, as `Hint4lMoeGroupedS1Core` and `Hint4lMoeDecodeS1SharedRowsCore` write them after the activation.
-- Test: `gpu-hint4l-check-rows: all stages have plain decode's bits, and repeat them` in `tests/gpu_hint4l_check_rows_test.zig`, for 4 to 8 rows, 0 to 8 experts in common, 20 runs each.
+- Test: `gpu-hint4l-check-rows: all stages have plain decode's bits, and repeat them` in `tests/gpu_hint4l_check_rows_test.zig`, for 4 to 8 rows, 0 to 8 experts in common at different places of the rows' lists, and random lists of 20 and 12 experts, 20 runs each.
 
 ## Limits
 
