@@ -16,6 +16,21 @@
 #include <metal_simdgroup>
 #endif
 
+namespace qs_q2_lm_detail {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+struct Q2FiniteBits {
+    // Bit-level IEEE-754 f32 finiteness check (paired with the bundle's IEEE-safe math mode to preserve NaN/Inf).
+    static QS_DEVICE QS_FORCEINLINE bool is_finite(float v) {
+        return (as_type<uint>(v) & 0x7F800000u) != 0x7F800000u;
+    }
+    // True iff `v` is NaN, +Inf, or -Inf with an active (non-empty) token index.
+    static QS_DEVICE QS_FORCEINLINE bool is_nonfinite_payload(float v, int idx, int vocab) {
+        return !is_finite(v) && (as_type<uint>(v) != 0xFF800000u || idx != vocab);
+    }
+};
+#endif
+} // namespace qs_q2_lm_detail
+
 namespace qs_hooks {
 
 // ── 1. Hint8ToQ2G64 loader / store ──
@@ -350,6 +365,7 @@ struct Q2G64NaxSmallMCore {
             int top_i = VOCAB;
             float acc_max = -INFINITY;
             float acc_sum = 0.0f;
+            uint row_nf = 0u;
 #pragma clang loop unroll(full)
             for (int c32 = 0; c32 < 2; ++c32) {
                 const int sg_c = c32 * 2 + int(lane >> 4);
@@ -362,9 +378,11 @@ struct Q2G64NaxSmallMCore {
                     if (has_mask) is_masked = (b.qs__op_mask[col_n] != 0u);
                     if (!is_masked) {
                         const float cval = float(bfloat(scores_all[sg_c * (16 * BN_SG) + r * BN_SG + local_col]));
-                        if (isfinite(cval)) {
+                        if (qs_q2_lm_detail::Q2FiniteBits::is_finite(cval)) {
                             val = cval;
                             idx = col_n;
+                        } else {
+                            row_nf = 1u;
                         }
                     }
                 }
@@ -437,16 +455,18 @@ struct Q2G64NaxSmallMCore {
                     }
                 }
             }
+            const bool tg_row_nonfinite = simd_any(row_nf != 0u);
             if constexpr (NEED_LSE) {
                 if (lane == 0u) {
-                    b.qs__op_out_max[ms_idx] = acc_max;
-                    b.qs__op_out_sum[ms_idx] = acc_sum;
+                    b.qs__op_out_max[ms_idx] = tg_row_nonfinite ? NAN : acc_max;
+                    b.qs__op_out_sum[ms_idx] = tg_row_nonfinite ? NAN : acc_sum;
                 }
             }
             if (lane < uint(TOP_K_P1)) {
                 const size_t base_k = ms_idx * size_t(TOP_K_P1);
-                b.qs__op_out_v[base_k + size_t(lane)] = top_v;
-                b.qs__op_out_i[base_k + size_t(lane)] = isfinite(top_v) ? top_i : VOCAB;
+                const bool poison_slot = tg_row_nonfinite && (lane == 0u);
+                b.qs__op_out_v[base_k + size_t(lane)] = poison_slot ? NAN : top_v;
+                b.qs__op_out_i[base_k + size_t(lane)] = (!poison_slot && qs_q2_lm_detail::Q2FiniteBits::is_finite(top_v)) ? top_i : VOCAB;
             }
         }
 #else
@@ -662,16 +682,18 @@ struct Q2G64GemvTop32Core {
             const bool active = (lk == 0) && live_n && !masked;
             const int tg_row32 = int(sgi) * ROWS_SG + row_in_sg;
             if (lk == 0) {
-#define Q2_GEMV_STORE_TG(M_, ACC_)                                     \
-                do {                                                   \
-                    float val_ = -INFINITY;                            \
-                    int idx_ = VOCAB;                                  \
-                    if (active) {                                      \
-                        const float cval_ = float(bfloat((ACC_)));     \
-                        if (isfinite(cval_)) { val_ = cval_; idx_ = n; } \
-                    }                                                  \
-                    sm.tg_v[(M_) * ROWS_PASS + tg_row32] = val_;       \
-                    sm.tg_i[(M_) * ROWS_PASS + tg_row32] = idx_;       \
+#define Q2_GEMV_STORE_TG(M_, ACC_)                                                   \
+                do {                                                                 \
+                    float val_ = -INFINITY;                                          \
+                    int idx_ = VOCAB;                                                \
+                    if (active) {                                                    \
+                        const float cval_ = float(bfloat((ACC_)));                   \
+                        const bool fin_ = qs_q2_lm_detail::Q2FiniteBits::is_finite(cval_); \
+                        val_ = fin_ ? cval_ : INFINITY;                              \
+                        idx_ = fin_ ? n : -1;                                        \
+                    }                                                                \
+                    sm.tg_v[(M_) * ROWS_PASS + tg_row32] = val_;                     \
+                    sm.tg_i[(M_) * ROWS_PASS + tg_row32] = idx_;                     \
                 } while (0)
                 Q2_GEMV_STORE_TG(0, acc0);
                 if constexpr (BM > 1) Q2_GEMV_STORE_TG(1, acc1);
@@ -743,16 +765,17 @@ struct Q2G64GemvTop32Core {
 
         if (int(sgi) < BM) {
             const size_t ms_idx = size_t(sgi) * size_t(NUM_TGS) + size_t(tgid);
+            const bool is_nf = (as_type<uint>(top_v_0) == 0x7F800000u);
             if constexpr (NEED_LSE) {
                 if (lane == 0u) {
-                    b.qs__op_out_max[ms_idx] = acc_max_0;
-                    b.qs__op_out_sum[ms_idx] = acc_sum_0;
+                    b.qs__op_out_max[ms_idx] = is_nf ? NAN : acc_max_0;
+                    b.qs__op_out_sum[ms_idx] = is_nf ? NAN : acc_sum_0;
                 }
             }
             if (lane < uint(TOP_K_P1)) {
                 const size_t base_k = ms_idx * size_t(TOP_K_P1);
-                b.qs__op_out_v[base_k + size_t(lane)] = top_v_0;
-                b.qs__op_out_i[base_k + size_t(lane)] = isfinite(top_v_0) ? top_i_0 : VOCAB;
+                b.qs__op_out_v[base_k + size_t(lane)] = is_nf ? NAN : top_v_0;
+                b.qs__op_out_i[base_k + size_t(lane)] = (!is_nf && qs_q2_lm_detail::Q2FiniteBits::is_finite(top_v_0)) ? top_i_0 : VOCAB;
             }
         }
 #else
@@ -836,16 +859,20 @@ struct Q2Top32RerankBlkCore {
                 const size_t ms_idx = row_off + size_t(col);
                 const float bm = b.qs__op_out_max[ms_idx];
                 const float bs = b.qs__op_out_sum[ms_idx];
-                if (isfinite(bm) && isfinite(bs) && bs > 0.0f) {
-                    if (cur_m == -INFINITY) {
-                        cur_m = bm;
-                        cur_s = bs;
-                    } else if (bm > cur_m) {
-                        cur_s = cur_s * exp(cur_m - bm) + bs;
-                        cur_m = bm;
-                    } else {
-                        cur_s += bs * exp(bm - cur_m);
+                if (qs_q2_lm_detail::Q2FiniteBits::is_finite(bm) && qs_q2_lm_detail::Q2FiniteBits::is_finite(bs)) {
+                    if (bs > 0.0f) {
+                        if (cur_m == -INFINITY) {
+                            cur_m = bm;
+                            cur_s = bs;
+                        } else if (bm > cur_m) {
+                            cur_s = cur_s * exp(cur_m - bm) + bs;
+                            cur_m = bm;
+                        } else {
+                            cur_s += bs * exp(bm - cur_m);
+                        }
                     }
+                } else if (as_type<uint>(bm) != 0xFF800000u || !qs_q2_lm_detail::Q2FiniteBits::is_finite(bs)) {
+                    cur_m = INFINITY;
                 }
             }
             const float sg_m = simd_max(cur_m);
@@ -876,7 +903,7 @@ struct Q2Top32RerankBlkCore {
         for (uint i = tid; i < total_cands; i += TG_SIZE) {
             const float fv = b.qs__op_out_v[cand_base + size_t(i)];
             const int iv = b.qs__op_out_i[cand_base + size_t(i)];
-            if (isfinite(fv) && iv >= 0 && iv < VOCAB) {
+            if (qs_q2_lm_detail::Q2FiniteBits::is_finite(fv) && uint(iv) < uint(VOCAB)) {
                 if (fv > lv7 || (fv == lv7 && iv < li7)) {
                     float cv = fv;
                     int ci = iv;
@@ -885,6 +912,9 @@ struct Q2Top32RerankBlkCore {
                     Q2_INS_SLOT(lv4, li4); Q2_INS_SLOT(lv5, li5);
                     Q2_INS_SLOT(lv6, li6); Q2_INS_SLOT(lv7, li7);
                 }
+            } else if (qs_q2_lm_detail::Q2FiniteBits::is_nonfinite_payload(fv, iv, VOCAB)) {
+                lv0 = INFINITY;
+                li0 = -1;
             }
         }
 #undef Q2_INS_SLOT
@@ -953,8 +983,9 @@ struct Q2Top32RerankBlkCore {
                     }
                 }
                 if (lane == 0u) {
-                    const bool valid = isfinite(best) && (best_idu < uint(VOCAB));
-                    tg_cand_ids[r] = valid ? int(best_idu) : VOCAB;
+                    const bool is_nf = (as_type<uint>(best) == 0x7F800000u);
+                    const bool valid = !is_nf && isfinite(best) && (best_idu < uint(VOCAB));
+                    tg_cand_ids[r] = is_nf ? -1 : (valid ? int(best_idu) : VOCAB);
                     if constexpr (NEED_LSE) {
                         threadgroup RerankLseSmem& sml = *reinterpret_cast<threadgroup RerankLseSmem*>(smem_raw);
                         sml.tg_cand_q2[r] = valid ? best : -INFINITY;
@@ -1000,7 +1031,7 @@ struct Q2Top32RerankBlkCore {
         for (int pass = 0; pass < N_PASSES; ++pass) {
             const int r = pass * 16 + int(sgi) * ROWS_SG + row_in_sg;
             const int cand_id = tg_cand_ids[r];
-            if (cand_id < VOCAB) {
+            if (uint(cand_id) < uint(VOCAB)) {
                 const device int8_t* w_row = b.qs__op_wq + size_t(cand_id) * size_t(K);
                 float acc = 0.0f;
                 for (int blk = 0; blk < nb; ++blk) {
@@ -1037,10 +1068,10 @@ struct Q2Top32RerankBlkCore {
                 }
                 if (lk == 0) {
                     const float cval = float(bfloat(acc));
-                    tg_h8_v[r] = isfinite(cval) ? cval : -INFINITY;
+                    tg_h8_v[r] = qs_q2_lm_detail::Q2FiniteBits::is_finite(cval) ? cval : INFINITY;
                 }
             } else {
-                if (lk == 0) tg_h8_v[r] = -INFINITY;
+                if (lk == 0) tg_h8_v[r] = (cand_id < 0) ? INFINITY : -INFINITY;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1052,8 +1083,18 @@ struct Q2Top32RerankBlkCore {
         if constexpr (NEED_LSE) {
             threadgroup RerankLseSmem& sml = *reinterpret_cast<threadgroup RerankLseSmem*>(smem_raw);
             const float h8_max = simd_max(v);
-            const float s32_h8 = simd_sum((isfinite(v) && isfinite(h8_max)) ? exp(v - h8_max) : 0.0f);
             const float q2_gm = sml.tg_q2_gmax;
+            if (as_type<uint>(h8_max) == 0x7F800000u || as_type<uint>(q2_gm) == 0x7F800000u) {
+                if (lane == 0u) {
+                    for (int r = 0; r < TOPK; ++r) {
+                        const size_t out_at = size_t(m) * size_t(TOPK) + size_t(r);
+                        b.qs__op_top_ids[out_at] = VOCAB;
+                        b.qs__op_top_lps[out_at] = NAN;
+                    }
+                }
+                return;
+            }
+            const float s32_h8 = simd_sum((isfinite(v) && isfinite(h8_max)) ? exp(v - h8_max) : 0.0f);
             const float tail_rel = (isfinite(q2_gm) && isfinite(h8_max)) ? (sml.tg_tail_q2 * exp(q2_gm - h8_max)) : 0.0f;
             const float z_tot = s32_h8 + tail_rel;
             const float lse = (h8_max > -INFINITY && z_tot > 0.0f) ? (h8_max + log(z_tot)) : 0.0f;
@@ -1076,7 +1117,11 @@ struct Q2Top32RerankBlkCore {
             const float best = simd_max(v);
             const uint best_idu = simd_min((v == best) ? uint(id) : 0xFFFFFFFFu);
             if (lane == 0u) {
-                b.qs__op_top_ids[m] = (isfinite(best) && best_idu < uint(VOCAB)) ? int(best_idu) : 0;
+                if (as_type<uint>(best) == 0x7F800000u) {
+                    b.qs__op_top_ids[m] = VOCAB;
+                } else {
+                    b.qs__op_top_ids[m] = (qs_q2_lm_detail::Q2FiniteBits::is_finite(best) && best_idu < uint(VOCAB)) ? int(best_idu) : 0;
+                }
             }
         }
 #else

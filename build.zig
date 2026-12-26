@@ -1899,6 +1899,29 @@ pub fn build(b: *std.Build) void {
     run_moe_det5_hover_guard_parity.has_side_effects = true;
     gpu_moe_det5_hover_guard_parity_step.dependOn(&run_moe_det5_hover_guard_parity.step);
 
+    // Q2-G64 LM-Head & HINT8 Rerank Non-Finite Propagation Gate (#127)
+    const q2_nonfinite_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_q2_lm_head_nonfinite_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    const q2_nonfinite_test = addStrictTest(b, .{
+        .name = "turbonax-q2-nonfinite-parity",
+        .root_module = q2_nonfinite_gate_mod,
+        .filters = &.{v2_filter orelse "gpu-q2-nonfinite:"},
+    });
+    const gpu_q2_nonfinite_compile_step = b.step("gpu-q2-nonfinite-compile", "Compile Q2 LM-head non-finite propagation GPU gate without running");
+    gpu_q2_nonfinite_compile_step.dependOn(&q2_nonfinite_test.step);
+
+    const gpu_q2_nonfinite_parity_step = b.step("gpu-q2-nonfinite-parity", "Run Q2 LM-head non-finite propagation & revert-mutant GPU gate (#127)");
+    const run_q2_nonfinite_parity = b.addRunArtifact(q2_nonfinite_test);
+    run_q2_nonfinite_parity.has_side_effects = true;
+    gpu_q2_nonfinite_parity_step.dependOn(&run_q2_nonfinite_parity.step);
+
     // Attach canonical `microbench_core` (or fail-closed stub when `-Dmicrobench` is omitted)
     // to every GPU gate test module so all speed gates share one timer interface.
     for ([_]*std.Build.Module{
@@ -1926,6 +1949,7 @@ pub fn build(b: *std.Build) void {
         qsa_decode_tree_mod,
         oq4e_gdn_attn_lm_mod,
         oq4e_verify_parity_mod,
+        q2_nonfinite_gate_mod,
     }) |gate_mod| {
         gate_mod.addImport("microbench_core", mb_core_mod);
     }
