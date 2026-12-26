@@ -116,7 +116,7 @@ fn validateInt8Quant(
     };
 }
 
-const INT8_QUANT_CONTRACT: op_contract.OpContract(Int8QuantArg, Route, Int8QuantMeta, Int8QuantDims) = .{
+pub const INT8_QUANT_CONTRACT: op_contract.OpContract(Int8QuantArg, Route, Int8QuantMeta, Int8QuantDims) = .{
     .args = .init(.{
         .x = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = BF16_F16, .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
         .mean = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = BF16_F16, .dtype_as = @intFromEnum(Int8QuantArg.x), .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
@@ -197,7 +197,7 @@ pub fn encodeInt8Quant(
     const tg = [3]u32{ v.dims.sg_per_tg * 32, 1, 1 };
     const root = graphs.graph_attn_int8_quant_q1_d128_bf16.single;
     const ticket = v.ticket();
-    try common.bindPipeline(enc, ticket, compiled);
+    try common.bindPipelineFc(enc, ticket, compiled, &fc);
     try enc.setTensorReadOnly(bufs.x, comptime common.bufSlot(root, "x"));
     try enc.setTensorReadOnly(bufs.mean, comptime common.bufSlot(root, "mean"));
     try enc.setTensor(bufs.q, comptime common.bufSlot(root, "q"));
@@ -239,7 +239,7 @@ fn validateInt8Vprep(
     };
 }
 
-const INT8_VPREP_CONTRACT: op_contract.OpContract(Int8VprepArg, Route, Int8VprepMeta, qs.DType) = .{
+pub const INT8_VPREP_CONTRACT: op_contract.OpContract(Int8VprepArg, Route, Int8VprepMeta, qs.DType) = .{
     .args = .init(.{
         .v = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = BF16_F16, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .vm = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
@@ -331,7 +331,7 @@ fn validateFlashInt8(
     };
 }
 
-const FLASH_INT8_CONTRACT: op_contract.OpContract(FlashInt8Arg, Route, FlashInt8Meta, qs.DType) = .{
+pub const FLASH_INT8_CONTRACT: op_contract.OpContract(FlashInt8Arg, Route, FlashInt8Meta, qs.DType) = .{
     .args = .init(.{
         .qi = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .ki = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },

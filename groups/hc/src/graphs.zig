@@ -469,7 +469,7 @@ fn makeHcL2Graph(comptime bm: u32, comptime with_inj: bool) tree.Graph {
                 METAL_ONLY_BACKEND,
                 .{ .in = &loader_node, .store = &store_node },
                 makeMapSlots(&tiles, VT_F32, VT_BF16),
-            ),
+            ).withFnConstParams(if (with_inj) &.{ "n_parts", "inj_dim2" } else &.{"n_parts"}),
         },
     };
 }
@@ -1445,6 +1445,7 @@ fn makeHcAffineQ8G64L2Graph(
     };
 }
 
+// Kept runtime-Params: M5 Ultra Tier-2 proof measured zero gain for HC affine Q8-G64 L1/L2.
 pub const graph_hc_affine_q8g64_l1_noinj_rps1 = makeHcAffineQ8G64L1Graph(false, false, 1);
 pub const graph_hc_affine_q8g64_l1_noinj_rps2 = makeHcAffineQ8G64L1Graph(false, false, 2);
 pub const graph_hc_affine_q8g64_l1_noinj_rps4 = makeHcAffineQ8G64L1Graph(false, false, 4);

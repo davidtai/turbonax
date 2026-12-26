@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) · [Numbered kernel modes](modes.md) · [HINT8](../formats/hint8.md) · [HINT4](../formats/hint4.md) · [Integer math](../integer-math.md) · [Deterministic scatter](../det-i32.md)
 
-Start with the operation below. Each family guide explains the algorithm, shapes and checks. The source tables pair the Zig dispatch code with its Metal implementation. They cover the 68 files in [digests.txt](../../src/digests.txt), including headers, shared fragments and a layout probe. Several files can form one launch, and one file can supply many kernels.
+Start with the operation below. Each family guide explains the algorithm, shapes and checks. The source tables pair the Zig dispatch code with its Metal implementation. They cover the files in [digests.txt](../../src/digests.txt), including headers and shared fragments. Several files can form one launch, and one file can supply many kernels.
 
 ## Table of contents
 
@@ -16,7 +16,6 @@ Start with the operation below. Each family guide explains the algorithm, shapes
 | [Qwen4 layer operations](qwen4.md) | [Source map](#qwen4-layer-operations) · [Entry points](qwen4.md#entry-points) | [Example](qwen4.md#worked-example) · [Tests](qwen4.md#how-we-know-it-is-right) |
 | [Attention and KV state](attention.md) | [Source map](#attention-and-kv-state) · [Entry points](attention.md#entry-points) | [Example](attention.md#worked-example) · [Tests](attention.md#how-we-know-it-is-right) |
 | [Gathered expert matmuls](gather.md) | [Source map](#gathered-expert-matmuls) · [Entry points](gather.md#entry-points) | [Example](gather.md#worked-example) · [Tests](gather.md#how-we-know-it-is-right) |
-| [Affine quantized matmuls](qmm.md) | [Source map](#affine-quantized-matmuls) · [Entry points](qmm.md#entry-points) | [Example](qmm.md#worked-example) · [Tests](qmm.md#how-we-know-it-is-right) |
 | [Floating-point matmuls](bf16-gemms.md) | [Source map](#floating-point-matmuls) · [Entry points](bf16-gemms.md#entry-points) | [Example](bf16-gemms.md#worked-example) · [Tests](bf16-gemms.md#how-we-know-it-is-right) |
 | [Conversion and pack preparation](pack.md) | [Source map](#conversion-and-pack-preparation) · [Entry points](pack.md#entry-points) | [Example](pack.md#worked-example) · [Tests](pack.md#how-we-know-it-is-right) |
 
@@ -127,30 +126,14 @@ Choose between an indexed source bank and already decoded weights. A sorted inpu
 | [`gather_qmm_nax_staged_header.metal`](../../src/gather/gather_qmm_nax_staged_header.metal), [`gather_qmm_nax_staged.metal`](../../src/gather/gather_qmm_nax_staged.metal) | Stage operands before the gathered matrix operation. |
 | [`gather_nax.metal`](../../src/decoded_gather/gather_nax.metal), [`gather_nax_gu.metal`](../../src/decoded_gather/gather_nax_gu.metal) | Multiply decoded expert weights, including a gate/up variant. |
 
-## Affine quantized matmuls
-
-Affine weight groups carry a bias term. Preserve the corresponding activation sums when changing the dot-product implementation.
-
-[Affine quantized matmuls guide](qmm.md) · [lane_qmm.zig](../../src/qmm/lane_qmm.zig) · [qmm_int8.zig](../../src/qmm/qmm_int8.zig) · [qmv_nax2.zig](../../src/qmm/qmv_nax2.zig) · [vqmm_nax.zig](../../src/linear/vqmm_nax.zig)
-
-| Metal source | Responsibility |
-|---|---|
-| [`qmm_int8_quant.metal`](../../src/qmm/qmm_int8_quant.metal), [`qmm_int8_rotq.metal`](../../src/qmm/qmm_int8_rotq.metal), [`qmm_int8.metal`](../../src/qmm/qmm_int8.metal) | Prepare int8 activations with the required rotation policy, then perform the group-scaled product. |
-| [`lane_qmm_row_sum_g.metal`](../../src/qmm/lane_qmm_row_sum_g.metal), [`lane_qmm_row_sums.metal`](../../src/qmm/lane_qmm_row_sums.metal) | Compute sums for affine bias correction. |
-| [`lane_qmm_int8_head.metal`](../../src/qmm/lane_qmm_int8_head.metal), [`lane_qmm_int8_quant.metal`](../../src/qmm/lane_qmm_int8_quant.metal), [`lane_qmm_int8.metal`](../../src/qmm/lane_qmm_int8.metal) | Provide lane arithmetic, activation quantization and the integer product. |
-| [`lane_qmm_coop_head.metal`](../../src/qmm/lane_qmm_coop_head.metal), [`lane_qmm_coop_body.metal`](../../src/qmm/lane_qmm_coop_body.metal) | Construct the cooperative lane matmul from its declarations and body. |
-| [`lane_qmm_narrow_head.metal`](../../src/qmm/lane_qmm_narrow_head.metal), [`lane_qmm_narrow_body.metal`](../../src/qmm/lane_qmm_narrow_body.metal), [`lane_qmm_prefill.metal`](../../src/qmm/lane_qmm_prefill.metal) | Specialize lane matmul for short batches or prompt processing. |
-| [`qmv_nax2_narrow.metal`](../../src/qmm/qmv_nax2_narrow.metal), [`vqmm_nax.metal`](../../src/linear/vqmm_nax.metal) | Evaluate narrow quantized matrix-vector work and the verify tile. |
-
 ## Floating-point matmuls
 
 Use these paths when operands are floating point. Accumulation order matters when comparing against an MLX result.
 
-[Floating-point matmuls guide](bf16-gemms.md) · [batched.zig](../../src/batched/batched.zig) · [mlx_gemm.zig](../../src/mlx_gemm/mlx_gemm.zig) · [narrow.zig](../../src/narrow/narrow.zig)
+[Floating-point matmuls guide](bf16-gemms.md) · [mlx_gemm.zig](../../src/mlx_gemm/mlx_gemm.zig) · [narrow.zig](../../src/narrow/narrow.zig)
 
 | Metal source | Responsibility |
 |---|---|
-| [`bmm.metal`](../../src/batched/bmm.metal) | Multiply independent batches of matrices. |
 | [`mlx_gemm_loop.metal`](../../src/mlx_gemm/mlx_gemm_loop.metal), [`mlx_gemm_nt.metal`](../../src/mlx_gemm/mlx_gemm_nt.metal) | Implement the MLX-order loop and non-transposed by transposed product. |
 | [`gemm_n32.metal`](../../src/narrow/gemm_n32.metal) | Compute a narrow bf16 product with 32 output columns. |
 
@@ -166,13 +149,13 @@ Conversion changes the stored representation. Keep its cost and accuracy measure
 
 ## Shared Metal support
 
-These files support several families. The layout probe validates fragment coordinates independently of a model.
+These files support several families.
 
-[Shared Metal support guide](../../README.md#tests) · [sources.zig](../../src/sources.zig) · [mpp_layout.zig](../../src/mpp_layout.zig) · [digests.zig](../../src/digests.zig)
+[Shared Metal support guide](../../README.md#tests) · [sources.zig](../../src/sources.zig) · [digests.zig](../../src/digests.zig)
 
 | Metal source | Responsibility |
 |---|---|
-| [`mpp.metal`](../../src/mpp.metal), [`mpp_layout.metal`](../../src/mpp_layout.metal) | Provide tensor-operation definitions and inspect cooperative fragment layout. |
+| [`mpp.metal`](../../src/mpp.metal) | Provide tensor-operation definitions. |
 
 ## Maintaining this catalog
 

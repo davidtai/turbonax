@@ -1051,7 +1051,7 @@ pub const graph_gdn_norm_gate_rot_bf16: tree.Graph = .{
                 .store = &node_gdn_ngr_bf16_store,
             },
             makeMapSlots(&TILES_NGR, VT_BF16, VT_BF16),
-        ),
+        ).withFnConstParams(&.{ "hv", "z_off", "z_stride", "eps_bits" }),
     },
 };
 
@@ -1136,7 +1136,7 @@ pub const node_gdn_d1d_bf16_store: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
-fn makeD1dGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime tl: u32, comptime smem: u32) tree.Graph {
+fn makeD1dGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime tl: u32, comptime smem: u32, comptime fn_const_params: []const []const u8) tree.Graph {
     return .{
         .single = .{
             .map = tree.MapCore.initMinimalMetal(
@@ -1175,15 +1175,19 @@ fn makeD1dGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode
                     .store = &node_gdn_d1d_bf16_store,
                 },
                 makeMapSlots(&TILES_D1D, VT_BF16, VT_BF16),
-            ),
+            ).withFnConstParams(fn_const_params),
         },
     };
 }
 
+const DECODE_1DISP_TL1_FN_CONSTS = [_][]const u8{
+    "qs_stride", "ab_stride", "a_off", "b_off", "z_off", "z_stride", "eps_bits",
+};
+
 pub const graph_gdn_decode_1disp_strided_tl1_bf16 =
-    makeD1dGraph("gdn_decode_1disp_strided_tl1_bf16", &node_gdn_d1d_bf16_tl1_loader, 1, DECODE_1DISP_TL1_SMEM_BYTES);
+    makeD1dGraph("gdn_decode_1disp_strided_tl1_bf16", &node_gdn_d1d_bf16_tl1_loader, 1, DECODE_1DISP_TL1_SMEM_BYTES, &DECODE_1DISP_TL1_FN_CONSTS);
 pub const graph_gdn_decode_1disp_strided_tl8_bf16 =
-    makeD1dGraph("gdn_decode_1disp_strided_tl8_bf16", &node_gdn_d1d_bf16_tl8_loader, 8, DECODE_1DISP_TL8_SMEM_BYTES);
+    makeD1dGraph("gdn_decode_1disp_strided_tl8_bf16", &node_gdn_d1d_bf16_tl8_loader, 8, DECODE_1DISP_TL8_SMEM_BYTES, &.{});
 
 // ============================================================================
 // 8. GdnVerify1DispCore (`tnx_gdn_verify_1disp_fused_ab[_final]`, linear TL=2..8, tree TL=3..8)
@@ -1359,6 +1363,7 @@ pub const node_gdn_v1d_bf16_store: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+// Kept runtime params: M5 Ultra qwen4#73 proof measured +20.8% (tl=4) / +6.8% (tl=8) regression with compile-time dims/strides.
 fn makeV1dGraphWithStore(comptime id: []const u8, comptime loader: *const tree.KernelNode, comptime store: *const tree.KernelNode, comptime tl: u32, comptime smem: u32) tree.Graph {
     return .{
         .single = .{
@@ -1622,7 +1627,7 @@ pub const graph_gdn_bf16_norm_gate_bf16: tree.Graph = .{
                 .store = &node_gdn_bf16_norm_gate_store,
             },
             makeMapSlots(&TILES_REPLAY, VT_BF16, VT_BF16),
-        ),
+        ).withFnConstParams(&.{ "hv", "head_dim" }),
     },
 };
 

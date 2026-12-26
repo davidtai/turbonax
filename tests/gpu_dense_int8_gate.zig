@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const dense = @import("turbonax_dense_int8");
 const fusion_gen = @import("turbonax_fusion_generated");
 const table = @import("generated_served_dispatch_table.zig");
@@ -54,7 +55,7 @@ fn foldScheduleForSpec(s: table.DenseFoldSpec) !dense.DenseFoldSchedule {
 }
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -78,7 +79,7 @@ fn compileV1Fold(
     defer allocator.free(src_full);
     const in_names = [_][]const u8{ "x", "w", "xs", "ws" };
     const out_names = [_][]const u8{"y"};
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = base_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -87,12 +88,12 @@ fn compileV1Fold(
         .atomic_outputs = false,
         .math_mode = math_mode,
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "N", .value = .{ .int = @intCast(n_dim) } },
         .{ .name = "K", .value = .{ .int = @intCast(k_dim) } },
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
     if (expected_pipeline) |exp| try std.testing.expectEqualStrings(exp, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -117,7 +118,7 @@ fn compileV1Narrow(
     defer allocator.free(src_full);
     const in_names = [_][]const u8{ "xq", "wq", "xs", "ws" };
     const out_names = [_][]const u8{"y"};
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = base_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -126,10 +127,10 @@ fn compileV1Narrow(
         .atomic_outputs = false,
         .math_mode = math_mode,
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
     if (expected_pipeline) |exp| try std.testing.expectEqualStrings(exp, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -331,7 +332,7 @@ fn verifyFoldShape(
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, grid_th, tg_th, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, grid_th, tg_th, null);
         const res = try dense.encodeDenseFold(ctx.dev, &ctx.pipelines, &enc, .{
             .x = x,
             .w = w,
@@ -365,7 +366,7 @@ fn verifyFoldShape(
             fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
                 const a_ins = [_]qs.Tensor{ a.x, a.w, a.xs, a.ws };
                 const a_outs = [_]qs.Tensor{a.y};
-                try qs.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, enc, a.v1.pso, a.v1.gen.shape_infos, &a_ins, &a_outs, a.grid_th, a.tg_th, null);
+                try qmlx.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, enc, a.v1.pso, a.v1.gen.shape_infos, &a_ins, &a_outs, a.grid_th, a.tg_th, null);
             }
             fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                 _ = try dense.encodeDenseFold(a.ctx.dev, &a.ctx.pipelines, enc, .{
@@ -449,7 +450,7 @@ fn verifyNarrowShape(
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, grid_th, tg_th, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, grid_th, tg_th, null);
         const res = try dense.encodeDenseNarrow(ctx.dev, &ctx.pipelines, &enc, .{
             .xq = xq,
             .wq = wq,
@@ -483,7 +484,7 @@ fn verifyNarrowShape(
             fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
                 const a_ins = [_]qs.Tensor{ a.xq, a.wq, a.xs, a.ws };
                 const a_outs = [_]qs.Tensor{a.y};
-                try qs.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, enc, a.v1.pso, a.v1.gen.shape_infos, &a_ins, &a_outs, a.grid_th, a.tg_th, null);
+                try qmlx.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, enc, a.v1.pso, a.v1.gen.shape_infos, &a_ins, &a_outs, a.grid_th, a.tg_th, null);
             }
             fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                 _ = try dense.encodeDenseNarrow(a.ctx.dev, &a.ctx.pipelines, enc, .{
@@ -553,7 +554,7 @@ fn runOracleAndMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *q
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, .{ tgs * 256, 1, 1 }, .{ 256, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, .{ tgs * 256, 1, 1 }, .{ 256, 1, 1 }, null);
             _ = try dense.encodeDenseFold(ctx.dev, &ctx.pipelines, &enc, .{
                 .x = x,
                 .w = w,
@@ -631,7 +632,7 @@ fn runOracleAndMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *q
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, .{ tgs * 128, 1, 1 }, .{ 128, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, .{ tgs * 128, 1, 1 }, .{ 128, 1, 1 }, null);
             _ = try dense.encodeDenseNarrow(ctx.dev, &ctx.pipelines, &enc, .{
                 .xq = xq,
                 .wq = wq,

@@ -138,7 +138,7 @@ fn validateQkvMpp(
 const BF16_F16 = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16 });
 const ANY_RANK = op_contract.Rank.range(1, 4);
 
-const QKV_MPP_CONTRACT: op_contract.OpContract(QkvMppArg, Route, QkvMppMeta, QkvMppDims) = .{
+pub const QKV_MPP_CONTRACT: op_contract.OpContract(QkvMppArg, Route, QkvMppMeta, QkvMppDims) = .{
     .args = .init(.{
         .q = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = BF16_F16, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .kq = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
@@ -260,7 +260,7 @@ pub fn encodeQkvMpp(
     const tg = [3]u32{ 256, 1, 1 };
     const root = graphs.graph_attn_qkv_mpp_b4_m8_bf16.single;
     const ticket = v.ticket();
-    try common.bindPipeline(enc, ticket, compiled);
+    try common.bindPipelineFc(enc, ticket, compiled, &fc);
     try enc.setTensorReadOnly(bufs.q, comptime common.bufSlot(root, "q"));
     try enc.setTensorReadOnly(bufs.kq, comptime common.bufSlot(root, "kq"));
     try enc.setTensorReadOnly(bufs.ksc, comptime common.bufSlot(root, "ksc"));

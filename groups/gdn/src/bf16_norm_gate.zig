@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
 const graphs = @import("graphs.zig");
 const common = @import("common.zig");
@@ -82,7 +83,44 @@ pub const BF16_GDN_NORM_GATE_CONTRACT: op_contract.OpContract(Bf16GdnNormGateArg
     .dims = validateBf16GdnNormGateDims,
 };
 
-pub fn encodeBf16GdnNormGate(
+pub fn buildBf16GdnNormGateFnConstants(hv: u32, head_dim: u32) qs.Error!qs.FnConstants {
+    const root = graphs.graph_gdn_bf16_norm_gate_bf16.single;
+    comptime {
+        if (fusion.params.hasFnConst(root, "m_rows")) {
+            @compileError("GdnBf16NormGateCore must never mark m_rows as a function constant");
+        }
+        if (fusion.params.fnConstSlot(root, "hv") != 0 or fusion.params.fnConstSlot(root, "head_dim") != 1) {
+            @compileError("GdnBf16NormGateCore fn_const_params slot mismatch");
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "hv", &fc, hv);
+    try fusion.params.putFnConst(root, "head_dim", &fc, head_dim);
+    return fc;
+}
+
+/// Pre-compiles and caches the `(hv, head_dim)`-specialized `GdnBf16NormGateCore` Metal pipeline at model load.
+pub fn prewarmBf16GdnNormGateFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    hv: u32,
+    head_dim: u32,
+) common.DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (hv == 0 or head_dim == 0) return error.InvalidShape;
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = fusion_gen.gdn_bf16_norm_gate_bf16_metal_fn,
+        .msl_source = fusion_gen.gdn_bf16_norm_gate_bf16_metal_msl,
+        .math_mode = fusion_gen.gdn_bf16_norm_gate_bf16_metal_math_mode,
+    };
+    const fc = try buildBf16GdnNormGateFnConstants(hv, head_dim);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
+    return pso;
+}
+
+fn encodeBf16GdnNormGateImpl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -101,15 +139,6 @@ pub fn encodeBf16GdnNormGate(
         .msl_source = fusion_gen.gdn_bf16_norm_gate_bf16_metal_msl,
         .math_mode = fusion_gen.gdn_bf16_norm_gate_bf16_metal_math_mode,
     };
-    const pso = try cache.getOrCompileBundle(dev, bundle);
-    const metrics: common.PsoMetrics = .{
-        .max_total_threads_per_threadgroup = pso.max_tg_threads,
-        .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = 0,
-    };
-    if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
-    if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
-
     const root = graphs.graph_gdn_bf16_norm_gate_bf16.single;
     const p: graphs.Bf16GdnNormGateParams = .{
         .m_rows = v.dims.m_rows,
@@ -120,14 +149,50 @@ pub fn encodeBf16GdnNormGate(
     const grid: [3]u32 = .{ v.dims.hv, v.dims.m_rows, 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
 
-    try enc.bindPipeline(v.ticket(), pso);
+    const pso = if (comptime require_fc) blk: {
+        const fc = try buildBf16GdnNormGateFnConstants(v.dims.hv, v.dims.head_dim);
+        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        try enc.bindPipeline(v.ticket(), pso_rt);
+        try enc.setValue(graphs.Bf16GdnNormGateParams, &p, comptime common.paramsSlot(root));
+        break :blk pso_rt;
+    };
+    const metrics: common.PsoMetrics = .{
+        .max_total_threads_per_threadgroup = pso.max_tg_threads,
+        .thread_execution_width = pso.simd_width,
+        .static_tg_memory_bytes = 0,
+    };
+    if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
+    if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
+
     try enc.setTensorReadOnly(spec.y_in, comptime common.bufSlot(root, "y_in"));
     try enc.setTensorReadOnly(spec.z_in, comptime common.bufSlot(root, "z_in"));
     try enc.setTensorReadOnly(spec.norm_w, comptime common.bufSlot(root, "norm_w"));
     try enc.setTensor(spec.y_out, comptime common.bufSlot(root, "y_out"));
-    try enc.setValue(graphs.Bf16GdnNormGateParams, &p, comptime common.paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
+}
+
+/// Encodes unspecialized runtime-Params `GdnBf16NormGateCore`.
+pub fn encodeBf16GdnNormGate(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Bf16GdnNormGateSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeBf16GdnNormGateImpl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed request-path dispatch for prewarmed `(hv, head_dim)`-specialized `GdnBf16NormGateCore`.
+/// Returns `Error.PipelineNotPrepared` if missing; never falls back.
+pub fn encodeBf16GdnNormGateFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Bf16GdnNormGateSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeBf16GdnNormGateImpl(true, dev, cache, enc, spec);
 }
 
 test "gdn/bf16_norm_gate: comptime ABI slots and fail-closed contract" {

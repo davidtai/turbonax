@@ -172,6 +172,56 @@ fn buildRetiredFloatAtomicMsl(alloc: std.mem.Allocator, det_msl: []const u8) ![:
     return out;
 }
 
+const RetiredFloatAtomicArg = enum {
+    expert_offsets,
+    token_indices,
+    x_in,
+    w_q,
+    w_scales,
+    w_biases,
+    scatter_indices,
+    route_weights,
+    y_f32,
+    y_hi_dummy,
+    y_ovf_dummy,
+    y_rovf_dummy,
+};
+
+const RETIRED_FLOAT_ATOMIC_CONTRACT: qs.op_contract.OpContract(
+    RetiredFloatAtomicArg,
+    bf16.moe_dispatch.MoeRoute,
+    void,
+    void,
+) = .{
+    .args = .init(.{
+        .expert_offsets = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(1), .dtypes = qs.op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .token_indices = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(1), .dtypes = qs.op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .x_in = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .w_q = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .w_scales = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .w_biases = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .scatter_indices = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(1), .dtypes = qs.op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .route_weights = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(1), .dtypes = qs.op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .y_f32 = .{ .role = .buffer_rw, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .y_hi_dummy = .{ .role = .buffer_rw, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .y_ovf_dummy = .{ .role = .buffer_rw, .required = true, .rank = qs.op_contract.Rank.exact(1), .dtypes = qs.op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .y_rovf_dummy = .{ .role = .buffer_rw, .required = true, .rank = qs.op_contract.Rank.exact(1), .dtypes = qs.op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+    }),
+    .kernels = .init(.{ .metal = &.{bf16.moe_dispatch.SUPPORTED_MOE_COMPOSITIONS[@intFromEnum(bf16.moe_dispatch.MoeGraphId.moe_q4_g64_scatter_det_i32)].kernel_symbol} }),
+    .dims = struct {
+        fn run(facts: *const qs.op_contract.Facts(RetiredFloatAtomicArg), _: void) qs.op_contract.Error!qs.op_contract.Need(RetiredFloatAtomicArg, void) {
+            var elems: std.EnumArray(RetiredFloatAtomicArg, u64) = std.EnumArray(RetiredFloatAtomicArg, u64).initFill(0);
+            inline for (std.enums.values(RetiredFloatAtomicArg)) |tag| {
+                const af = facts.get(tag) orelse return error.InvalidShape;
+                var n: u64 = 1;
+                for (0..af.ndim) |di| n = try qs.op_contract.checkedMulU64(n, try qs.op_contract.checkedPosDimU32(af.shape[di]));
+                elems.set(tag, n);
+            }
+            return .{ .dims = {}, .elems = elems };
+        }
+    }.run,
+};
+
 fn encodeRetiredFloatAtomic(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -199,7 +249,47 @@ fn encodeRetiredFloatAtomic(
             @compileError("missing slot " ++ name);
         }
     }.find;
-    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
+    const ticket: qs.op_contract.DispatchTicket = if (y_f32.dtype == .int32) blk: {
+        const c_det = comptime bf16.moe_dispatch.moeGraphContract(.moe_q4_g64_scatter_det_i32);
+        const facts: qs.op_contract.Facts(bf16.moe_dispatch.MoeArg) = .init(.{
+            .expert_offsets = routing.expert_offsets.facts(),
+            .token_indices = routing.token_indices.facts(),
+            .x_in = x.facts(),
+            .w0 = wq.facts(),
+            .w1 = ws.facts(),
+            .w2 = wb.facts(),
+            .scatter_indices = scatter_indices.facts(),
+            .route_weights = route_weights.facts(),
+            .y_out = y_f32.facts(),
+            .y_hi = y_hi_dummy.facts(),
+            .y_ovf = y_ovf_dummy.facts(),
+            .y_row_ovf = y_rovf_dummy.facts(),
+        });
+        const v = try qs.op_contract.validate(&c_det, .metal, &facts, .{
+            .weight_format = .mlx_q4_g64,
+            .epilogue = .det_i32_scatter,
+            .max_m_tiles_per_expert = plan.grid[1],
+        });
+        break :blk v.ticket();
+    } else blk: {
+        const facts: qs.op_contract.Facts(RetiredFloatAtomicArg) = .init(.{
+            .expert_offsets = routing.expert_offsets.facts(),
+            .token_indices = routing.token_indices.facts(),
+            .x_in = x.facts(),
+            .w_q = wq.facts(),
+            .w_scales = ws.facts(),
+            .w_biases = wb.facts(),
+            .scatter_indices = scatter_indices.facts(),
+            .route_weights = route_weights.facts(),
+            .y_f32 = y_f32.facts(),
+            .y_hi_dummy = y_hi_dummy.facts(),
+            .y_ovf_dummy = y_ovf_dummy.facts(),
+            .y_rovf_dummy = y_rovf_dummy.facts(),
+        });
+        const v = try qs.op_contract.validate(&RETIRED_FLOAT_ATOMIC_CONTRACT, .metal, &facts, {});
+        break :blk v.ticket();
+    };
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(routing.expert_offsets, comptime slotOf("expert_offsets"));
     try enc.setTensorReadOnly(routing.token_indices, comptime slotOf("token_indices"));
     try enc.setTensorReadOnly(x, comptime slotOf("x_in"));
@@ -213,7 +303,7 @@ fn encodeRetiredFloatAtomic(
     try enc.setTensor(y_ovf_dummy, comptime slotOf("y_ovf"));
     try enc.setTensor(y_rovf_dummy, comptime slotOf("y_row_ovf"));
     try enc.setValue(bf16.NaxBf16MoeParams, &plan.params, comptime abi.params_buffer_index);
-    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, plan.grid, plan.tg);
+    try enc.launchThreadgroups(ticket, plan.grid, plan.tg);
 }
 
 fn patchMslSingle(alloc: std.mem.Allocator, src: []const u8, needle: []const u8, repl: []const u8) ![:0]u8 {
@@ -622,4 +712,33 @@ test "gpu-bf16-moe-det-gate: 20x repeatability + retired float-atomic positive c
     try verifyOverflowAndF64Oracle(alloc, &ctx);
     try runRepeatForM(alloc, &ctx, 2600, true);
     try runRepeatForM(alloc, &ctx, 17725, true);
+}
+
+test "host: RETIRED_FLOAT_ATOMIC_CONTRACT matches 12-slot ABI and rejects wrong dtype or kernel" {
+    const harness = @import("gpu_gate_harness.zig");
+    var a: harness.HostArena = .{};
+    const good: qs.op_contract.Facts(RetiredFloatAtomicArg) = .init(.{
+        .expert_offsets = a.allocFacts(&.{257}, .uint32),
+        .token_indices = a.allocFacts(&.{64}, .uint32),
+        .x_in = a.allocFacts(&.{ 64, 512 }, .bfloat16),
+        .w_q = a.allocFacts(&.{ 256 * 2048, 64 }, .uint32),
+        .w_scales = a.allocFacts(&.{ 256 * 2048, 8 }, .bfloat16),
+        .w_biases = a.allocFacts(&.{ 256 * 2048, 8 }, .bfloat16),
+        .scatter_indices = a.allocFacts(&.{64}, .uint32),
+        .route_weights = a.allocFacts(&.{64}, .float32),
+        .y_f32 = a.allocFacts(&.{ 8, 2048 }, .float32),
+        .y_hi_dummy = a.allocFacts(&.{ 8, 2048 }, .int32),
+        .y_ovf_dummy = a.allocFacts(&.{1}, .uint32),
+        .y_rovf_dummy = a.allocFacts(&.{1}, .uint32),
+    });
+    const v = try qs.op_contract.validate(&RETIRED_FLOAT_ATOMIC_CONTRACT, .metal, &good, {});
+    const sym = bf16.moe_dispatch.SUPPORTED_MOE_COMPOSITIONS[@intFromEnum(bf16.moe_dispatch.MoeGraphId.moe_q4_g64_scatter_det_i32)].kernel_symbol;
+    try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId(sym));
+    try std.testing.expectError(
+        error.UnvalidatedDispatch,
+        qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("wrong_retired_kernel")),
+    );
+    var bad_dt = good;
+    bad_dt.set(.y_f32, a.allocFacts(&.{ 8, 2048 }, .bfloat16));
+    try std.testing.expectError(error.InvalidDType, qs.op_contract.validate(&RETIRED_FLOAT_ATOMIC_CONTRACT, .metal, &bad_dt, {}));
 }

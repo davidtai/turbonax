@@ -119,6 +119,9 @@ static QS_DEVICE QS_FORCEINLINE void qs_b256_sort_experts_desc(
 }
 
 /// Exact 2-level simd prefix sum over 256 experts (`my_cnt`, `my_nt`) shared by `L369` & `L160`.
+/// Uses a single threadgroup barrier: after warp totals land in `warp_e[0..7]` / `warp_t[0..7]`,
+/// every active warp (`sg < 8`) scans the 8 totals in registers via `simd_prefix_exclusive_sum`
+/// + `simd_broadcast`, avoiding a second barrier and SMEM round-trip.
 static QS_DEVICE QS_FORCEINLINE void qs_b256_prefix_counts_and_tiles(
     uint tid,
     uint sg,
@@ -147,20 +150,23 @@ static QS_DEVICE QS_FORCEINLINE void qs_b256_prefix_counts_and_tiles(
         }
     }
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        const uint we = (lane < 8u) ? warp_e[lane] : 0u;
-        const uint wt = (lane < 8u) ? warp_t[lane] : 0u;
-        const uint pe_w = metal::simd_prefix_exclusive_sum(we);
-        const uint pt_w = metal::simd_prefix_exclusive_sum(wt);
+    uint base_e = 0u;
+    uint base_t = 0u;
+    if (tid < 256u) {
+        uint we = 0u;
+        uint wt = 0u;
         if (lane < 8u) {
-            warp_e[lane] = pe_w;
-            warp_t[lane] = pt_w;
+            we = warp_e[lane];
+            wt = warp_t[lane];
         }
+        const uint off_e = metal::simd_broadcast(metal::simd_prefix_exclusive_sum(we), ushort(sg));
+        const uint off_t = metal::simd_broadcast(metal::simd_prefix_exclusive_sum(wt), ushort(sg));
+        base_e = pe + off_e;
+        base_t = pt + off_t;
     }
-    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     out_my_nt = my_nt;
-    out_base_e = (tid < 256u) ? (pe + warp_e[sg]) : 0u;
-    out_base_t = (tid < 256u) ? (pt + warp_t[sg]) : 0u;
+    out_base_e = base_e;
+    out_base_t = base_t;
 }
 
 #endif // __METAL_VERSION__ >= 400
@@ -186,24 +192,24 @@ struct MoeRouteTilesB256Core {
         constexpr int NSG = 16;
         static_assert(E >= 1 && E <= 256 && (BM == 32 || BM == 64 || BM == 128) && TOPK >= 1, "invalid MODE 7 args");
 
-        const int total_pairs = int(p.qs__op_total_pairs);
+        const uint total_pairs = p.qs__op_total_pairs;
         const uint tid = QS_THREAD_IDX_FLAT();
         const uint sg = qs_sgi;
         const uint lane = qs_lane;
 
-        for (int i = int(tid); i < NSG * 256; i += 512) {
+        for (uint i = tid; i < uint(NSG) * 256u; i += 512u) {
             metal::atomic_store_explicit(&sg_cnt[i], 0u, metal::memory_order_relaxed);
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-        const int per_sg = (total_pairs + NSG - 1) / NSG;
-        const int s_lo = int(sg) * per_sg;
-        const int s_hi = metal::min(total_pairs, s_lo + per_sg);
+        const uint per_sg = (total_pairs + uint(NSG) - 1u) / uint(NSG);
+        const uint s_lo = sg * per_sg;
+        const uint s_hi = metal::min(total_pairs, s_lo + per_sg);
 
-        for (int i = s_lo + int(lane); i < s_hi; i += 32) {
+        for (uint i = s_lo + lane; i < s_hi; i += 32u) {
             const uint ex = uint(b.qs__op_inds[i]);
             if (ex < uint(E)) {
-                metal::atomic_fetch_add_explicit(&sg_cnt[int(sg) * 256 + int(ex)], 1u, metal::memory_order_relaxed);
+                metal::atomic_fetch_add_explicit(&sg_cnt[sg * 256u + ex], 1u, metal::memory_order_relaxed);
             }
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -241,11 +247,11 @@ struct MoeRouteTilesB256Core {
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-        for (int i = s_lo + int(lane); i < s_hi; i += 32) {
+        for (uint i = s_lo + lane; i < s_hi; i += 32u) {
             const uint ex = uint(b.qs__op_inds[i]);
             if (ex < uint(E)) {
-                const uint pos = metal::atomic_fetch_add_explicit(&sg_cnt[int(sg) * 256 + int(ex)], 1u, metal::memory_order_relaxed);
-                b.qs__op_rmap[pos] = uint(i / TOPK);
+                const uint pos = metal::atomic_fetch_add_explicit(&sg_cnt[sg * 256u + ex], 1u, metal::memory_order_relaxed);
+                b.qs__op_rmap[pos] = i / uint(TOPK);
                 b.qs__op_order[pos] = uint(i);
             }
         }

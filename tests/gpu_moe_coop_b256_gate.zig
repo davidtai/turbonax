@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const nax_int8 = @import("turbonax_nax_int8");
 const fusion_gen = @import("turbonax_fusion_generated");
 const table = @import("generated_served_dispatch_table.zig");
@@ -229,7 +230,7 @@ fn fillCoopRouting(
 // ── Verbatim v1 Metal Compilation Helpers ───────────────────────────────────
 
 const CompiledV1 = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *CompiledV1, allocator: std.mem.Allocator) void {
@@ -264,7 +265,7 @@ fn compileV1Stage1(
     const outs = [_]qs.Tensor{act_sw};
     const out_names = [_][]const u8{"ACT_SW"};
 
-    const tpls_single = [_]qs.custom_kernel.TemplateBinding{
+    const tpls_single = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "OUT_T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "K", .value = .{ .int = @intCast(K_DIM) } },
         .{ .name = "INTER", .value = .{ .int = @intCast(INTER_DIM) } },
@@ -277,7 +278,7 @@ fn compileV1Stage1(
         .{ .name = "M36_OPA", .value = .{ .int = 0 } },
         .{ .name = "M36_OVERLAP_T", .value = .{ .int = 0 } },
     };
-    const tpls_split = [_]qs.custom_kernel.TemplateBinding{
+    const tpls_split = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "OUT_T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "K", .value = .{ .int = @intCast(K_DIM) } },
         .{ .name = "INTER", .value = .{ .int = @intCast(INTER_DIM) } },
@@ -292,7 +293,7 @@ fn compileV1Stage1(
         .{ .name = "E_HALF", .value = .{ .int = @intCast(e_half) } },
     };
 
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         allocator,
         .{
             .name = row.base_name,
@@ -339,7 +340,7 @@ fn compileV1Stage2(
     const in_names = [_][]const u8{ "ACT_Q", "W_DN", "ACT_S", "WS_DN", "TILES", "TCOUNT", "ORDER", "SCORES" };
     const outs = [_]qs.Tensor{ y, ovf_idx, ovf_val, ovf_cnt };
     const out_names = [_][]const u8{ "Y", "OVF_IDX", "OVF_VAL", "OVF_CNT" };
-    const tpls = [_]qs.custom_kernel.TemplateBinding{
+    const tpls = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "K_IN", .value = .{ .int = @intCast(INTER_DIM) } },
         .{ .name = "N_OUT", .value = .{ .int = @intCast(K_DIM) } },
         .{ .name = "TOPK", .value = .{ .int = @intCast(TOPK) } },
@@ -361,7 +362,7 @@ fn compileV1Stage2(
         .{ .name = "KG2_OVERLAP_T", .value = .{ .int = 1 } },
     };
 
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         allocator,
         .{
             .name = row.base_name,
@@ -402,7 +403,7 @@ fn dispatchStage1V1(
     const ins_single = [_]qs.Tensor{ xq, w_lo, xs, ws_gu, tiles, tcount, rmap };
     const ins_split = [_]qs.Tensor{ xq, w_lo, w_hi_opt orelse w_lo, xs, ws_gu, tiles, tcount, rmap };
     const outs = [_]qs.Tensor{act_sw};
-    try qs.custom_kernel.dispatchPsoRw(
+    try qmlx.custom_kernel.dispatchPsoRw(
         ctx.dev,
         &ctx.pipelines,
         &enc,
@@ -483,7 +484,7 @@ fn dispatchStage2V1(
     var enc = try cb.beginCompute();
     const ins = [_]qs.Tensor{ act_q, w_dn, act_s, ws_dn, tiles, tcount, order, scores };
     const outs = [_]qs.Tensor{ y, ovf_idx, ovf_val, ovf_cnt };
-    try qs.custom_kernel.dispatchPsoRw(
+    try qmlx.custom_kernel.dispatchPsoRw(
         ctx.dev,
         &ctx.pipelines,
         &enc,
@@ -1000,7 +1001,7 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
                         const ins_s = [_]qs.Tensor{ a.xq, a.w_lo, a.xs, a.ws_gu, a.tiles, a.tcount, a.rmap };
                         const ins_sp = [_]qs.Tensor{ a.xq, a.w_lo, a.w_hi_opt orelse a.w_lo, a.xs, a.ws_gu, a.tiles, a.tcount, a.rmap };
                         const outs_a = [_]qs.Tensor{a.y1};
-                        try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, if (a.split_w) &ins_sp else &ins_s, &outs_a, .{ a.max_tiles * coop.S1_NT, coop.S1_N_TILES, 1 }, .{ coop.S1_NT, 1, 1 }, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, if (a.split_w) &ins_sp else &ins_s, &outs_a, .{ a.max_tiles * coop.S1_NT, coop.S1_N_TILES, 1 }, .{ coop.S1_NT, 1, 1 }, null);
                     }
                     fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                         if (a.split_w) {
@@ -1179,7 +1180,7 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
                     fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
                         const ins = [_]qs.Tensor{ a.act_q, a.w_dn, a.act_s, a.ws_dn, a.tiles, a.tcount, a.order, a.scores };
                         const outs_a = [_]qs.Tensor{ a.y1, a.oi1, a.ov1, a.oc1 };
-                        try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins, &outs_a, .{ a.max_tiles * a.sub_n * coop.S2_NT, coop.S2_N_BLOCKS, 1 }, .{ coop.S2_NT, 1, 1 }, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins, &outs_a, .{ a.max_tiles * a.sub_n * coop.S2_NT, coop.S2_N_BLOCKS, 1 }, .{ coop.S2_NT, 1, 1 }, null);
                     }
                     fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                         _ = try coop.encodeMoeCoopStage2Det5B256(a.c.dev, &a.c.pipelines, enc, .{

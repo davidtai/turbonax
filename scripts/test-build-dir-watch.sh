@@ -97,7 +97,7 @@ zig build test
 echo "PASS T1: warm cache caught added unlisted MLX kernel under groups/ and recovered on delete"
 
 # ── T2: Warm cache + add unlisted .metal under src/ turns digests red ────────
-probe_metal="$WORK/src/qmm/unlisted_probe.metal"
+probe_metal="$WORK/src/w8a8/unlisted_probe.metal"
 printf 'kernel void unlisted_probe() {}\n' > "$probe_metal"
 assert_test_fail "T2" "digests" "KernelFileUnlisted"
 rm -f "$probe_metal"

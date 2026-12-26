@@ -1273,3 +1273,25 @@ test "gpu-nax-bf16-moe-prefill-parity: route pack, 0-ULP parity, determinism, an
 test "gpu-nax-bf16-moe-prefill-speed: Qwen4 M-sweep standard speed gate" {
     try runMoePrefillGate(true);
 }
+
+test "host: StockQmmRef.CONTRACT authorizes stock NAX QMM kernel and enforces exact 2D facts" {
+    const src = qs.metal_units.get(.kg_gather_quantized_qmm_nax).source;
+    try std.testing.expect(std.mem.indexOf(u8, src, "affine_qmm_t_nax") != null);
+    var a: harness.HostArena = .{};
+    const good: qs.op_contract.Facts(StockQmmRef.Arg) = .init(.{
+        .w_q = a.allocFacts(&.{ 1024, 256 }, .uint32),
+        .w_s = a.allocFacts(&.{ 1024, 32 }, .bfloat16),
+        .w_b = a.allocFacts(&.{ 1024, 32 }, .bfloat16),
+        .x_in = a.allocFacts(&.{ 64, 2048 }, .bfloat16),
+        .y_out = a.allocFacts(&.{ 64, 1024 }, .bfloat16),
+    });
+    const v = try qs.op_contract.validate(&StockQmmRef.CONTRACT, .metal, &good, .{ .m = 64, .n = 1024, .k = 2048 });
+    try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId(StockQmmRef.FN_NAME));
+    try std.testing.expectError(
+        error.UnvalidatedDispatch,
+        qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("wrong_stock_qmm_kernel")),
+    );
+    var bad_dt = good;
+    bad_dt.set(.w_q, a.allocFacts(&.{ 1024, 256 }, .uint8));
+    try std.testing.expectError(error.InvalidDType, qs.op_contract.validate(&StockQmmRef.CONTRACT, .metal, &bad_dt, .{ .m = 64, .n = 1024, .k = 2048 }));
+}

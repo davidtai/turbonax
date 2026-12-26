@@ -5,7 +5,7 @@
 //!   - `L164` `hint4l_moe_group_small_m_hybrid` -> `nax_int8_moe_group_small_m_hybrid_e256_th4`
 //!
 //! For every covered row:
-//!   1. Compiles verbatim v1 Metal sources via `qs.custom_kernel.generateSource` (`L12`/`L29`
+//!   1. Compiles verbatim v1 Metal sources via `qmlx.custom_kernel.generateSource` (`L12`/`L29`
 //!      from SHA-256 verified kit `26.11.4` `router*.metal` files; `L164` from verbatim
 //!      `src/hint4l/moe.metal`) and asserts `gen.fn_name_z == row.pipeline` on every row.
 //!   2. Enforces 0-ULP bit-exact parity vs v1 with distinct sentinels and untouched guard tails.
@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const nax_int8 = @import("turbonax_nax_int8");
 const fusion_gen = @import("turbonax_fusion_generated");
 const table = @import("generated_served_dispatch_table.zig");
@@ -160,7 +161,7 @@ fn formatV1RouterSource(allocator: std.mem.Allocator, has_gate: bool) ![]u8 {
 }
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -368,7 +369,7 @@ fn compileV1RouterSoftmax(
     const gate_in = [_][]const u8{ "logits", "gx", "gw" };
     const plain_out = [_][]const u8{ "inds", "scores" };
     const gate_out = [_][]const u8{ "inds", "scores", "glogit" };
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = if (sp.has_gate) &gate_in else &plain_in,
         .output_names = if (sp.has_gate) &gate_out else &plain_out,
@@ -377,14 +378,14 @@ fn compileV1RouterSoftmax(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const plain_targs = [_]qs.custom_kernel.TemplateBinding{
+    const plain_targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "TOUT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "NE", .value = .{ .int = @intCast(sp.ne) } },
         .{ .name = "NK", .value = .{ .int = @intCast(sp.nk) } },
         .{ .name = "TG", .value = .{ .int = @intCast(sp.tg) } },
         .{ .name = "NORM", .value = .{ .int = @intFromBool(sp.norm) } },
     };
-    const gate_targs = [_]qs.custom_kernel.TemplateBinding{
+    const gate_targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "GK", .value = .{ .int = @intCast(sp.gate_k) } },
         .{ .name = "TOUT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "NE", .value = .{ .int = @intCast(sp.ne) } },
@@ -392,7 +393,7 @@ fn compileV1RouterSoftmax(
         .{ .name = "TG", .value = .{ .int = @intCast(sp.tg) } },
         .{ .name = "NORM", .value = .{ .int = @intFromBool(sp.norm) } },
     };
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         allocator,
         desc,
         ins,
@@ -607,7 +608,7 @@ fn verifyRouterSoftmaxRow(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, shape.grid, shape.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, shape.grid, shape.tg, null);
             const res = if (sp.has_gate)
                 try nax_int8.encodeMoeRouterSoftmaxGate(ctx.dev, &ctx.pipelines, &enc, .{
                     .logits = logits,
@@ -776,7 +777,7 @@ fn verifyRouterSoftmaxRow(
                 grid: [3]u32,
                 tg: [3]u32,
                 fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
-                    try qs.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, enc, a.v1.pso, a.v1.gen.shape_infos, a.v1_ins, a.v1_outs, a.grid, a.tg, null);
+                    try qmlx.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, enc, a.v1.pso, a.v1.gen.shape_infos, a.v1_ins, a.v1_outs, a.grid, a.tg, null);
                 }
                 fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                     if (a.has_gate) {
@@ -855,7 +856,7 @@ fn verifyRouterSoftmaxRow(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, .{ 256, @intCast(sm), 1 }, .{ 256, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, .{ 256, @intCast(sm), 1 }, .{ 256, 1, 1 }, null);
             if (sp.has_gate) {
                 _ = try nax_int8.encodeMoeRouterSoftmaxGate(ctx.dev, &ctx.pipelines, &enc, .{
                     .logits = logits,
@@ -917,7 +918,7 @@ fn compileV1GroupSmallMHybrid(
     const sp = row.group_small_m_hybrid orelse return error.MissingGroupSmallMHybridSpec;
     const in_names = [_][]const u8{"INDS"};
     const out_names = [_][]const u8{ "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "INV_PAIR", "HOT_TILES", "HOT_META" };
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -926,11 +927,11 @@ fn compileV1GroupSmallMHybrid(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "E", .value = .{ .int = @intCast(sp.e_cnt) } },
         .{ .name = "T_HOT", .value = .{ .int = @intCast(sp.t_hot) } },
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
     errdefer gen.deinit(allocator);
     if (assert_pipeline) try assertPipelineMatches(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -1132,7 +1133,7 @@ fn verifyGroupSmallMHybridCase(
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid, tg, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid, tg, null);
         const res = try nax_int8.encodeMoeGroupSmallMHybrid(ctx.dev, &ctx.pipelines, &enc, v2_spec);
         try std.testing.expectEqualStrings(v2_id, res.graph_name);
         try std.testing.expectEqual([3]u32{ 1, 1, 1 }, res.grid);
@@ -1256,7 +1257,7 @@ fn verifyGroupSmallMHybridCase(
             grid: [3]u32,
             tg: [3]u32,
             fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
-                try qs.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, enc, a.v1.pso, a.v1.gen.shape_infos, a.v1_ins, a.v1_outs, a.grid, a.tg, null);
+                try qmlx.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, enc, a.v1.pso, a.v1.gen.shape_infos, a.v1_ins, a.v1_outs, a.grid, a.tg, null);
             }
             fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                 _ = try nax_int8.encodeMoeGroupSmallMHybrid(a.ctx.dev, &a.ctx.pipelines, enc, a.v2_spec);

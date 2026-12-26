@@ -338,6 +338,7 @@ fn makeSharedMapGraph(
                 .smem_decls = &.{},
                 .metal_attrs = .full,
                 .metal_std = .metal3_2,
+                .fn_const_params = &.{},
                 .consumed_slots = tree.MapConsumedSlots.standard,
                 .index_slots = tree.MapIndexSlots.none,
                 .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,

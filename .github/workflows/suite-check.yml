@@ -12,9 +12,20 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request ends the run of its older head. A run on main has a group of its own and is never ended.
+concurrency:
+  group: suite-check-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  suite-check:
+  # The long parts run side by side; one after the other they took 18 minutes.
+  part:
+    name: ${{ matrix.part }}
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, dir-watch, gpu-gates-compile]
     env:
       ZIG_VERSION: 0.17.1
       # sha256 of zig-x86_64-linux-0.17.1.tar.xz, as https://ziglang.org/download/index.json publishes it
@@ -31,8 +42,29 @@ jobs:
           tar xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/zig-x86_64-linux-$ZIG_VERSION" >> "$GITHUB_PATH"
       - run: test "$(zig version)" = "$ZIG_VERSION"
-      - run: python3 scripts/gen_served_dispatch_table.py --check --self-test
-      - run: bash scripts/test-build-dir-watch.sh
-      - run: zig build test --summary all
-      - run: zig build suite-check -Dsuite --summary all
-      - run: zig build gpu-gates-compile -Dsuite --summary all
+      - name: Table check, host tests and v1 suite check
+        if: matrix.part == 'tests'
+        run: |
+          set -euo pipefail
+          python3 scripts/gen_served_dispatch_table.py --check --self-test
+          zig build test --summary all
+          zig build suite-check -Dsuite --summary all
+      - name: Cached checks see a changed source tree
+        if: matrix.part == 'dir-watch'
+        run: bash scripts/test-build-dir-watch.sh
+      - name: Compile every GPU gate
+        if: matrix.part == 'gpu-gates-compile'
+        run: zig build gpu-gates-compile -Dsuite --summary all
+
+  # The required check. It always runs, because a skipped check counts as passed for the branch rule. The result of `part` is
+  # "success" only if each of its parts is; failed, cancelled and skipped are not.
+  suite-check:
+    needs: part
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULT: ${{ needs.part.result }}
+        run: |
+          echo "tests, dir-watch and gpu-gates-compile together: $RESULT"
+          test "$RESULT" = success

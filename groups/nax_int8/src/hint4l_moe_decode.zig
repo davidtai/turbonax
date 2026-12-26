@@ -388,7 +388,7 @@ pub const Hint4lDecodeS2Spec = struct {
     w_sdn: qs.Tensor,
     /// `[2, 2048]` f32 (shared expert block scales, `[NB, K_OUT]` layout).
     ws_sdn: qs.Tensor,
-    /// `[M]` bf16 (`constant` address space, shared gate logit).
+    /// `[M]` bf16 (shared gate logit), at any row of a larger buffer.
     gate: qs.Tensor,
     /// `[M, 2048]` bf16.
     out: qs.Tensor,

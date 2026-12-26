@@ -142,7 +142,7 @@ fn validateDenseNaxMeta(
 const BF16_F16 = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16 });
 const ANY_RANK = op_contract.Rank.range(1, 4);
 
-const DENSE_NAX_CONTRACT: op_contract.OpContract(DenseNaxArg, Route, DenseNaxMeta, DenseNaxDims) = .{
+pub const DENSE_NAX_CONTRACT: op_contract.OpContract(DenseNaxArg, Route, DenseNaxMeta, DenseNaxDims) = .{
     .args = .init(.{
         .q = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = BF16_F16, .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
         .k = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = BF16_F16, .dtype_as = @intFromEnum(DenseNaxArg.q), .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
@@ -273,7 +273,7 @@ pub fn encodeDenseNax(
     const tg = [3]u32{ 128, 1, 1 };
     const root = graphs.graph_attn_dense_nax_dk128_dv128_wn1_bf16.single;
     const ticket = v.ticket();
-    try common.bindPipeline(enc, ticket, compiled);
+    try common.bindPipelineFc(enc, ticket, compiled, &fc);
     try enc.setTensorReadOnly(bufs.q, comptime common.bufSlot(root, "q"));
     try enc.setTensorReadOnly(bufs.k, comptime common.bufSlot(root, "k"));
     try enc.setTensorReadOnly(bufs.v, comptime common.bufSlot(root, "v"));
@@ -367,7 +367,7 @@ fn validateDenseNax256Q8Meta(
     };
 }
 
-const DENSE_256Q8_CONTRACT: op_contract.OpContract(DenseNax256Q8Arg, Route, DenseNax256Q8Meta, DenseNax256Q8Dims) = .{
+pub const DENSE_256Q8_CONTRACT: op_contract.OpContract(DenseNax256Q8Arg, Route, DenseNax256Q8Meta, DenseNax256Q8Dims) = .{
     .args = .init(.{
         .qi = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .ki = .{ .role = .buffer_ro, .required = true, .rank = ANY_RANK, .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
@@ -459,7 +459,7 @@ pub fn encodeDenseNax256Q8(
     const tg = [3]u32{ 256, 1, 1 };
     const root = graphs.graph_attn_dense_nax_256q8_wm4_bf16.single;
     const ticket = v.ticket();
-    try common.bindPipeline(enc, ticket, compiled);
+    try common.bindPipelineFc(enc, ticket, compiled, &fc);
     try enc.setTensorReadOnly(bufs.qi, comptime common.bufSlot(root, "qi"));
     try enc.setTensorReadOnly(bufs.ki, comptime common.bufSlot(root, "ki"));
     try enc.setTensorReadOnly(bufs.qs_buf, comptime common.bufSlot(root, "qs"));

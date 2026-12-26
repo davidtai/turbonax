@@ -26,7 +26,7 @@ Single-pass GPU converters from packed 4-bit or 8-bit model weights into HINT8 (
 
 ## Numerical Contract
 
-- **0-ULP bit-exact** against `src/pack/retrofit.zig` + `w8a8_block_f64.quantize` and verbatim v1 `hint8_convert_bank.metal` & `hint8_convert_linear.metal`:
+- **0-ULP bit-exact** against `tests/ref/retrofit.zig` + `w8a8_block_f64.quantize` and verbatim v1 `hint8_convert_bank.metal` & `hint8_convert_linear.metal`:
   - `e2m1` LUT preserves `-0.0f` for code `8`.
   - `e4m3` and `ue8m0` (with `e = 0 -> 2^-127 = 0x00400000`) match `retrofit.zig`.
   - Affine-8 scales are restricted to 16-bit (`bfloat16` / `float16`); `float32` scales are refused fail-closed by `op_contract`.

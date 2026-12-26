@@ -11,6 +11,7 @@
 //! Quicksilver's `op_contract` (CBC memory ready; zero internal GPU allocations).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
@@ -313,7 +314,36 @@ pub const DenseScalars = struct {
     weight_format: WeightFormat,
     epilogue: EpilogueKind,
     is_gemv: bool,
+    /// Required divisibility of output width `N` (`64` for `narrow_m16_bn64` where
+    /// `NaxMatmulDispatch<false, true>` skips partial tiles `n0 + BN > N`; `1` otherwise).
+    n_multiple: u32,
 };
+
+pub const DenseRefusal = struct {
+    buf: [128]u8,
+    len: usize,
+
+    pub fn message(self: *const DenseRefusal) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+threadlocal var last_dense_refusal: ?DenseRefusal = null;
+
+pub fn takeLastDenseRefusal() ?DenseRefusal {
+    defer last_dense_refusal = null;
+    return last_dense_refusal;
+}
+
+fn recordDenseRefusal(comptime fmt: []const u8, args: anytype) void {
+    var r: DenseRefusal = .{ .buf = @splat(0), .len = 0 };
+    const s = std.fmt.bufPrint(&r.buf, fmt, args) catch r.buf[0..0];
+    r.len = s.len;
+    last_dense_refusal = r;
+    if (!builtin.is_test) {
+        std.log.err("{s}", .{s});
+    }
+}
 
 pub const DenseDims = struct {
     m: u32,
@@ -322,6 +352,7 @@ pub const DenseDims = struct {
 };
 
 fn validateDenseDims(facts: *const op_contract.Facts(Arg), sc: DenseScalars) op_contract.Error!op_contract.Need(Arg, DenseDims) {
+    if (sc.n_multiple == 0) return error.InvalidShape;
     const xf = facts.get(.x_in) orelse return error.InvalidShape;
     const yf = facts.get(.y_out) orelse return error.InvalidShape;
     const w0f = facts.get(.w0) orelse return error.InvalidShape;
@@ -332,6 +363,13 @@ fn validateDenseDims(facts: *const op_contract.Facts(Arg), sc: DenseScalars) op_
     const ym = try op_contract.checkedPosDimU32(yf.shape[0]);
     const n = try op_contract.checkedPosDimU32(yf.shape[1]);
     if (ym != m) return error.InvalidShape;
+    if (sc.n_multiple > 1 and (n % sc.n_multiple) != 0) {
+        recordDenseRefusal(
+            "turbonax-nax-int8: dense narrow matmul requires N to be a multiple of {d}, got N={d}",
+            .{ sc.n_multiple, n },
+        );
+        return error.InvalidShape;
+    }
 
     if (sc.is_gemv) {
         if (xf.dtype != .bfloat16) return error.InvalidDType;
@@ -481,6 +519,14 @@ fn encodeMatmulCommon(
         .gemv => 0,
         else => unreachable,
     };
+    const tc_paired_n: bool = switch (root) {
+        .matmul => |m| m.tile_config.paired_n,
+        .gemv => false,
+        else => unreachable,
+    };
+    // `NaxMatmulDispatch<false, true>` (BM=16 narrow) returns early when `n0 + BN > N`,
+    // and `NaxMatmulDispatch<true, false>` (paired N) drops `INTER % BN`; enforce full-tile `N`.
+    const tc_n_multiple: u32 = if (!is_gemv and (tc_bm == 16 or tc_paired_n)) tc_bn else 1;
 
     var w0: qs.Tensor = undefined;
     var w1: ?qs.Tensor = null;
@@ -518,6 +564,7 @@ fn encodeMatmulCommon(
         .weight_format = weight.format(),
         .epilogue = epilogue.kind(),
         .is_gemv = is_gemv,
+        .n_multiple = tc_n_multiple,
     });
 
     const compiled = try compileAndValidate(dev, cache, bundle, tc_nsg);
@@ -1122,4 +1169,74 @@ test "turbonax-nax-int8 dispatch: Stage-2 scatter contracts accept y_rows = M <=
     const f_det5_ok = makeScatterFacts(M, true);
     const v_det5 = try op_contract.validate(&c_det5, .metal, &f_det5_ok, .{ .weight_format = .i8_b256f, .epilogue = .det5_scatter, .max_m_tiles_per_expert = 1 });
     try std.testing.expectEqual(@as(u32, TA), v_det5.dims.num_tokens);
+}
+
+test "turbonax-nax-int8 generic_dispatch: narrow_m16_bn64 refuses N % 64 != 0 with message naming N and 64 (#145)" {
+    const makeDenseFacts = struct {
+        fn build(m: i32, n: i32, k: i32) op_contract.Facts(Arg) {
+            const nb: i32 = @divExact(k, 256);
+            return .init(.{
+                .x_in = .{ .dtype = .int8, .ndim = 2, .shape = .{ m, k, 0, 0, 0, 0, 0, 0 }, .strides = .{ k, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 1, .byte_offset = 0 },
+                .x_s = .{ .dtype = .float32, .ndim = 2, .shape = .{ nb, m, 0, 0, 0, 0, 0, 0 }, .strides = .{ m, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 2, .byte_offset = 0 },
+                .w0 = .{ .dtype = .int8, .ndim = 2, .shape = .{ n, k, 0, 0, 0, 0, 0, 0 }, .strides = .{ k, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 3, .byte_offset = 0 },
+                .w1 = .{ .dtype = .float32, .ndim = 2, .shape = .{ nb, n, 0, 0, 0, 0, 0, 0 }, .strides = .{ n, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 4, .byte_offset = 0 },
+                .w2 = null,
+                .epi = null,
+                .y_out = .{ .dtype = .bfloat16, .ndim = 2, .shape = .{ m, n, 0, 0, 0, 0, 0, 0 }, .strides = .{ n, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 5, .byte_offset = 0 },
+            });
+        }
+    }.build;
+
+    const c_narrow = comptime denseContract(fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_fn);
+    const c_dense = comptime denseContract(fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_fn);
+
+    // Non-multiples of 64 MUST fail closed with a message naming both N and 64.
+    for ([_]i32{ 1, 32, 63, 65, 80, 127 }) |bad_n| {
+        const f = makeDenseFacts(4, bad_n, 256);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&c_narrow, .metal, &f, .{
+            .weight_format = .i8_b256f,
+            .epilogue = .none,
+            .is_gemv = false,
+            .n_multiple = 64,
+        }));
+        const ref = takeLastDenseRefusal() orelse return error.TestUnexpectedResult;
+        const msg = ref.message();
+        var n_tok_buf: [24]u8 = undefined;
+        const n_tok = try std.fmt.bufPrint(&n_tok_buf, "N={d}", .{bad_n});
+        try std.testing.expect(std.mem.indexOf(u8, msg, n_tok) != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "64") != null);
+        try std.testing.expect(takeLastDenseRefusal() == null);
+
+        // Sibling `dense_bm64` (`n_multiple = 1`) accepts non-multiples of 64 cleanly.
+        const v_dense = try op_contract.validate(&c_dense, .metal, &f, .{
+            .weight_format = .i8_b256f,
+            .epilogue = .none,
+            .is_gemv = false,
+            .n_multiple = 1,
+        });
+        try std.testing.expectEqual(@as(u32, @intCast(bad_n)), v_dense.dims.n);
+        try std.testing.expect(takeLastDenseRefusal() == null);
+    }
+
+    // Multiples of 64 pass cleanly for `narrow_m16_bn64`.
+    for ([_]i32{ 64, 128, 256 }) |ok_n| {
+        const f = makeDenseFacts(4, ok_n, 256);
+        const v = try op_contract.validate(&c_narrow, .metal, &f, .{
+            .weight_format = .i8_b256f,
+            .epilogue = .none,
+            .is_gemv = false,
+            .n_multiple = 64,
+        });
+        try std.testing.expectEqual(@as(u32, @intCast(ok_n)), v.dims.n);
+        try std.testing.expect(takeLastDenseRefusal() == null);
+    }
+
+    // `n_multiple == 0` fails closed.
+    const f_ok = makeDenseFacts(4, 64, 256);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&c_narrow, .metal, &f_ok, .{
+        .weight_format = .i8_b256f,
+        .epilogue = .none,
+        .is_gemv = false,
+        .n_multiple = 0,
+    }));
 }

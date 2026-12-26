@@ -140,18 +140,56 @@ pub fn kernelBundle(dtype: DTypeKind) qs.KernelBundle {
     };
 }
 
+pub fn buildQ4RowInvFnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
+    const root = graphs.graph_nax_bf16_q4_g64_row_inv_bf16.single;
+    comptime {
+        const roots = [_]fusion.tree.Root{
+            graphs.graph_nax_bf16_q4_g64_row_inv_bf16.single,
+            graphs.graph_nax_bf16_q4_g64_row_inv_f16.single,
+            graphs.graph_nax_bf16_q4_g64_row_inv_f32.single,
+        };
+        for (roots) |r| {
+            if (fusion.params.hasFnConst(r, "m_dim")) {
+                @compileError("Q4G64RowInvariantGemvCore must never mark m_dim as a function constant");
+            }
+            if (fusion.params.fnConstSlot(r, "n_dim") != 0 or fusion.params.fnConstSlot(r, "k_dim") != 1) {
+                @compileError("Q4G64RowInvariantGemvCore fn_const_params slot mismatch");
+            }
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "n_dim", &fc, n_dim);
+    try fusion.params.putFnConst(root, "k_dim", &fc, k_dim);
+    return fc;
+}
+
+/// Pre-compiles and caches the `(n_dim, k_dim)`-specialized `Q4G64RowInvariantGemvCore` Metal
+/// pipeline at model load so `encodeFc` binds via `requireAndBindSpecialized` with zero
+/// request-time compilation.
+pub fn prewarmQ4RowInvFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    dtype: DTypeKind,
+    n_dim: u32,
+    k_dim: u32,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (n_dim == 0 or k_dim < 64 or (k_dim % 64) != 0) return error.InvalidShape;
+    const fc = try buildQ4RowInvFnConstants(n_dim, k_dim);
+    const pso = try cache.getOrCompileBundleFc(dev, kernelBundle(dtype), &fc);
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
+    return pso;
+}
+
 fn encodeForRoot(
     comptime root: fusion.tree.Root,
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     v: anytype,
     spec: Q4RowInvSpec,
 ) DispatchError!DispatchResult {
-    const pso = try cache.getOrCompileBundle(dev, kernelBundle(v.dims.dtype));
-    if (pso.max_tg_threads < 64) {
-        return error.OccupancyFloorViolated;
-    }
     const p: Q4RowInvParams = .{
         .m_dim = v.dims.m,
         .n_dim = v.dims.n,
@@ -159,19 +197,32 @@ fn encodeForRoot(
     };
     const grid: [3]u32 = .{ v.dims.m, (v.dims.n + 7) / 8, 1 };
     const tg: [3]u32 = .{ 64, 1, 1 };
+    const bundle = kernelBundle(v.dims.dtype);
 
-    try enc.bindPipeline(v.ticket(), pso);
+    const pso = if (comptime require_fc) blk: {
+        const fc = try buildQ4RowInvFnConstants(v.dims.n, v.dims.k);
+        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        try enc.bindPipeline(v.ticket(), pso_rt);
+        try enc.setValue(Q4RowInvParams, &p, comptime paramsSlot(root));
+        break :blk pso_rt;
+    };
+    if (pso.max_tg_threads < 64) {
+        return error.OccupancyFloorViolated;
+    }
+
     try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.scales, comptime bufSlot(root, "scales"));
     try enc.setTensorReadOnly(spec.biases, comptime bufSlot(root, "biases"));
     try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
-    try enc.setValue(Q4RowInvParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
-pub fn encode(
+fn encodeImpl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -186,8 +237,29 @@ pub fn encode(
     });
     const v = try op_contract.validate(&CONTRACT, .metal, &facts, {});
     return switch (v.dims.dtype) {
-        .bf16 => encodeForRoot(graphs.graph_nax_bf16_q4_g64_row_inv_bf16.single, dev, cache, enc, v, spec),
-        .f16 => encodeForRoot(graphs.graph_nax_bf16_q4_g64_row_inv_f16.single, dev, cache, enc, v, spec),
-        .f32 => encodeForRoot(graphs.graph_nax_bf16_q4_g64_row_inv_f32.single, dev, cache, enc, v, spec),
+        .bf16 => encodeForRoot(graphs.graph_nax_bf16_q4_g64_row_inv_bf16.single, require_fc, dev, cache, enc, v, spec),
+        .f16 => encodeForRoot(graphs.graph_nax_bf16_q4_g64_row_inv_f16.single, require_fc, dev, cache, enc, v, spec),
+        .f32 => encodeForRoot(graphs.graph_nax_bf16_q4_g64_row_inv_f32.single, require_fc, dev, cache, enc, v, spec),
     };
+}
+
+/// Encodes unspecialized runtime-Params `Q4G64RowInvariantGemvCore`.
+pub fn encode(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Q4RowInvSpec,
+) DispatchError!DispatchResult {
+    return encodeImpl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed request-path dispatch for prewarmed `(n_dim, k_dim)`-specialized
+/// `Q4G64RowInvariantGemvCore`. Returns `Error.PipelineNotPrepared` if missing; never falls back.
+pub fn encodeFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Q4RowInvSpec,
+) DispatchError!DispatchResult {
+    return encodeImpl(true, dev, cache, enc, spec);
 }

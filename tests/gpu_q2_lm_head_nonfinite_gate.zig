@@ -271,20 +271,22 @@ test "gpu-q2-nonfinite: Pass-1 Q2G64NaxSmallMCore propagates NaN/+Inf/-Inf/f16-o
             const os_n = os_nf.hostSlice(f32).?;
 
             for (0..m_rows) |r| {
-                // Poisoned TGs 0, 1, 2, 3 (and tail TG 8): slot 0 MUST be NaN / VOCAB; LSE must be NaN.
+                // Poisoned TGs 0, 1, 2, 3 (and tail TG 8): slot 0 MUST be +Inf (never NaN) / 0; LSE must be +Inf.
                 for ([_]u32{ 0, 1, 2, 3 }) |t| {
                     const base = (r * num_tgs + t) * 4;
-                    try std.testing.expect(std.math.isNan(ov_n[base + 0]));
-                    try std.testing.expectEqual(@as(i32, @intCast(vocab)), oi_n[base + 0]);
+                    try std.testing.expect(std.math.isPositiveInf(ov_n[base + 0]));
+                    try std.testing.expect(!std.math.isNan(ov_n[base + 0]));
+                    try std.testing.expectEqual(@as(i32, 0), oi_n[base + 0]);
                     if (need_lse) {
-                        try std.testing.expect(std.math.isNan(om_n[r * num_tgs + t]));
-                        try std.testing.expect(std.math.isNan(os_n[r * num_tgs + t]));
+                        try std.testing.expect(std.math.isPositiveInf(om_n[r * num_tgs + t]));
+                        try std.testing.expect(std.math.isPositiveInf(os_n[r * num_tgs + t]));
                     }
                 }
                 if (vocab == 513) {
                     const base_tail = (r * num_tgs + 8) * 4;
-                    try std.testing.expect(std.math.isNan(ov_n[base_tail + 0]));
-                    try std.testing.expectEqual(@as(i32, @intCast(vocab)), oi_n[base_tail + 0]);
+                    try std.testing.expect(std.math.isPositiveInf(ov_n[base_tail + 0]));
+                    try std.testing.expect(!std.math.isNan(ov_n[base_tail + 0]));
+                    try std.testing.expectEqual(@as(i32, 0), oi_n[base_tail + 0]);
                 }
                 // Unaffected TGs 4..7 MUST remain 0-ULP bit-identical to the finite baseline.
                 for (4..8) |t| {
@@ -478,17 +480,19 @@ test "gpu-q2-nonfinite: Pass-1 Q2G64GemvTop32Core propagates NaN/+Inf/-Inf acros
                 for (0..bm) |r| {
                     for ([_]u32{ 0, 1, 2 }) |t| {
                         const base = (r * num_tgs + t) * 4;
-                        try std.testing.expect(std.math.isNan(ov_n[base + 0]));
-                        try std.testing.expectEqual(@as(i32, @intCast(vocab)), oi_n[base + 0]);
+                        try std.testing.expect(std.math.isPositiveInf(ov_n[base + 0]));
+                        try std.testing.expect(!std.math.isNan(ov_n[base + 0]));
+                        try std.testing.expectEqual(@as(i32, 0), oi_n[base + 0]);
                         if (need_lse) {
-                            try std.testing.expect(std.math.isNan(om_n[r * num_tgs + t]));
-                            try std.testing.expect(std.math.isNan(os_n[r * num_tgs + t]));
+                            try std.testing.expect(std.math.isPositiveInf(om_n[r * num_tgs + t]));
+                            try std.testing.expect(std.math.isPositiveInf(os_n[r * num_tgs + t]));
                         }
                     }
                     if (vocab == 1025) {
                         const base_tail = (r * num_tgs + 8) * 4;
-                        try std.testing.expect(std.math.isNan(ov_n[base_tail + 0]));
-                        try std.testing.expectEqual(@as(i32, @intCast(vocab)), oi_n[base_tail + 0]);
+                        try std.testing.expect(std.math.isPositiveInf(ov_n[base_tail + 0]));
+                        try std.testing.expect(!std.math.isNan(ov_n[base_tail + 0]));
+                        try std.testing.expectEqual(@as(i32, 0), oi_n[base_tail + 0]);
                     }
                     for (3..8) |t| {
                         const base = (r * num_tgs + t) * 4;
@@ -758,8 +762,8 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
             .{ "m1_nax_row_nf", "row_nf = 1u;", "row_nf = 0u;" },
             .{
                 "m2_nax_poison_slot",
-                "const bool poison_slot = tg_row_nonfinite && (lane == 0u);\n                b.qs__op_out_v[base_k + size_t(lane)] = poison_slot ? NAN : top_v;",
-                "const bool poison_slot = false;\n                b.qs__op_out_v[base_k + size_t(lane)] = poison_slot ? NAN : top_v;",
+                "const bool poison_slot = tg_row_nonfinite && (lane == 0u);\n                b.qs__op_out_v[base_k + size_t(lane)] = poison_slot ? INFINITY : top_v;",
+                "const bool poison_slot = false;\n                b.qs__op_out_v[base_k + size_t(lane)] = poison_slot ? INFINITY : top_v;",
             },
         };
         for (nax_patches) |mp| {
@@ -816,8 +820,8 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
             try std.testing.expect(!scanOutVNonFinite(ov.hostSlice(f32).?, bm, num_tgs, vocab, 128));
         }
 
-        // M4: exact Pass-1 contract on lse1 — clean kernel stores NaN in ov[0]/om[0]/os[0] and VOCAB in oi[0];
-        //     forcing is_nf=false leaks +Inf (not NaN) in ov[0] and leaves finite (wrong) om[0]/os[0].
+        // M4: exact Pass-1 contract on lse1 — clean kernel stores +Inf in ov[0]/om[0]/os[0] and 0 in oi[0];
+        //     forcing is_nf=false leaves finite (wrong) om[0]/os[0].
         {
             const clean_lse1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_gemv_bm1_lse1_bundle);
             const lse1_spec: q2.Q2Pass1Spec = .{ .m_rows = bm, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = true };
@@ -827,10 +831,11 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
                 try q2.encodeQ2GemvTop32WithPso(&enc, clean_lse1, lse1_spec, x_rot, wq_q2, ws_q2, wb_q2, mask, ov, oi, om, os);
                 enc.end();
                 _ = try cb.commitAndWait();
-                try std.testing.expect(std.math.isNan(ov.hostSlice(f32).?[0]));
-                try std.testing.expectEqual(@as(i32, @intCast(vocab)), oi.hostSlice(i32).?[0]);
-                try std.testing.expect(std.math.isNan(om.hostSlice(f32).?[0]));
-                try std.testing.expect(std.math.isNan(os.hostSlice(f32).?[0]));
+                try std.testing.expect(std.math.isPositiveInf(ov.hostSlice(f32).?[0]));
+                try std.testing.expect(!std.math.isNan(ov.hostSlice(f32).?[0]));
+                try std.testing.expectEqual(@as(i32, 0), oi.hostSlice(i32).?[0]);
+                try std.testing.expect(std.math.isPositiveInf(om.hostSlice(f32).?[0]));
+                try std.testing.expect(std.math.isPositiveInf(os.hostSlice(f32).?[0]));
             }
             const patched = try applyUniquePatch(
                 allocator,
@@ -847,7 +852,6 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
             enc.end();
             _ = try cb.commitAndWait();
             try std.testing.expect(std.math.isPositiveInf(ov.hostSlice(f32).?[0]));
-            try std.testing.expect(!std.math.isNan(ov.hostSlice(f32).?[0]));
             try std.testing.expect(std.math.isFinite(om.hostSlice(f32).?[0]));
             try std.testing.expect(std.math.isFinite(os.hostSlice(f32).?[0]));
         }
@@ -904,10 +908,12 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
         }
         const cand0: usize = @intCast(top_ids_nolse.hostSlice(i32).?[0]);
 
-        // Mutant 6: single-site `:872` LSE `out_max`/`out_sum` non-finite check (poison ONLY `om[0]` = NaN
-        //           while `ov` stays 100% finite so `:924` does not fire; clean catches it, mutant misses it!)
+        // Mutant 6: single-site final `q2_gm` +Inf check (poison ONLY `om[0] = +Inf, os[0] = +Inf`
+        //           while `ov` stays 100% finite so candidate path does not fire; clean catches it, mutant misses it!)
         const saved_om0 = om.hostSlice(f32).?[0];
-        om.hostSlice(f32).?[0] = std.math.nan(f32);
+        const saved_os0 = os.hostSlice(f32).?[0];
+        om.hostSlice(f32).?[0] = std.math.inf(f32);
+        os.hostSlice(f32).?[0] = std.math.inf(f32);
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -920,9 +926,9 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
             const patched = try applyUniquePatch(
                 allocator,
                 q2.q2_rerank_blk_lse_bundle.msl_source.?,
-                "m6_rerank_lse_bm_bs_check",
-                "} else if (as_type<uint>(bm) != 0xFF800000u || !qs_q2_lm_detail::Q2FiniteBits::is_finite(bs)) {",
-                "} else if (false) {",
+                "m6_rerank_lse_q2_gm_check",
+                "if (as_type<uint>(h8_max) == 0x7F800000u || as_type<uint>(q2_gm) == 0x7F800000u) {",
+                "if (as_type<uint>(h8_max) == 0x7F800000u || false) {",
             );
             defer allocator.free(patched);
             const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, q2.q2_rerank_blk_lse_bundle.fn_name_z, q2.q2_rerank_blk_lse_bundle.math_mode);
@@ -935,13 +941,14 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
             try std.testing.expect(std.math.isFinite(top_lps.hostSlice(f32).?[0]));
         }
         om.hostSlice(f32).?[0] = saved_om0;
+        os.hostSlice(f32).?[0] = saved_os0;
 
-        // Mutant 7: single-site `:924` `is_nonfinite_payload` in `nolse_k16` (only Pass-1 non-finite check
-        //           in k16 mode; deleting `:924` causes `top_ids_nolse[0]` to drop from VOCAB back to a valid id!)
+        // Mutant 7: single-site candidate-loop `+Inf` passthrough in `nolse_k16` (restoring the old
+        //           `isfinite(fv)` filter drops Pass-1's `(+Inf, 0)` poison and returns a valid token id < vocab!)
         const saved_ov0 = ov.hostSlice(f32).?[0];
         const saved_oi0 = oi.hostSlice(i32).?[0];
-        ov.hostSlice(f32).?[0] = std.math.nan(f32);
-        oi.hostSlice(i32).?[0] = @intCast(vocab);
+        ov.hostSlice(f32).?[0] = std.math.inf(f32);
+        oi.hostSlice(i32).?[0] = 0;
         {
             const clean_k16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_rerank_blk_nolse_k16_bundle);
             var cb = try ctx.beginCommandBuffer(false);
@@ -954,9 +961,9 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
             const patched = try applyUniquePatch(
                 allocator,
                 q2.q2_rerank_blk_nolse_k16_bundle.msl_source.?,
-                "m7_rerank_k16_payload_check",
-                "} else if (qs_q2_lm_detail::Q2FiniteBits::is_nonfinite_payload(fv, iv, VOCAB)) {",
-                "} else if (false) {",
+                "m7_rerank_k16_accept_inf",
+                "if (uint(iv) < uint(VOCAB)) {\n                if (fv > lv7 || (fv == lv7 && iv < li7)) {",
+                "if (isfinite(fv) && uint(iv) < uint(VOCAB)) {\n                if (fv > lv7 || (fv == lv7 && iv < li7)) {",
             );
             defer allocator.free(patched);
             const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, q2.q2_rerank_blk_nolse_k16_bundle.fn_name_z, q2.q2_rerank_blk_nolse_k16_bundle.math_mode);

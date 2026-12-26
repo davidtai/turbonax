@@ -183,7 +183,7 @@ static QS_DEVICE QS_FORCEINLINE void qs_h4_s2_run_routed_token(
     }
     const float total = metal::simd_sum(tok_acc);
     if (lane == 0u) {
-        const constant bfloat* gate = reinterpret_cast<const constant bfloat*>(b.qs__op_gate);
+        const device bfloat* gate = reinterpret_cast<const device bfloat*>(b.qs__op_gate);
         const float sg = qs_h4_s2_sigmoid_gate(float(gate[tok]));
         out[size_t(tok) * size_t(K_OUT) + size_t(n)] = bfloat(metal::fma(float(bfloat(sh_tot_val)), sg, total));
     }
@@ -412,7 +412,7 @@ struct Hint4lMoeDecodeS2ExactCore {
         const device uchar* W = b.qs__op_w_dn;
         const device ulong* MS = b.qs__op_ms_dn;
         const device float* WS = b.qs__op_ws_dn;
-        const constant bfloat* gate = reinterpret_cast<const constant bfloat*>(b.qs__op_gate);
+        const device bfloat* gate = reinterpret_cast<const device bfloat*>(b.qs__op_gate);
         device bfloat* out = Store::out_ptr(b);
 
         float tok_acc = 0.0f;

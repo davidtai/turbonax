@@ -87,13 +87,12 @@ Most entry points fail a call outside their limits with `error.TurboNaxBadShape`
 returns the reason in words. The `gather` entry points return null instead, and the caller then runs MLX's own gather. A
 few checks return other named errors; for example, an invalid DET_I32 call returns `error.TurboNaxSlotScatterRefused`.
 The first call for each config, N, K and output type compiles a Metal pipeline, and later calls with any M reuse it. The
-dense GEMM's kernel cache holds 1,024 kernels, and one more fails with `error.TurboNaxTooManyKernels`. The batched GEMM
-has its own cache of 256 kernels.
+dense GEMM's kernel cache holds 1,024 kernels, and one more fails with `error.TurboNaxTooManyKernels`.
 
 Several modules take a mutex around their kernel caches. They are `root.zig` (the dense GEMMs, the split-K pass, the
 quantizer, the sign tables and the machine key), `w8a8`, `hint8_gemv`, `hint8_decode`, `hint8_w8a16_b256`,
 `hint8_convert`, `hint8_moe_fused`, `bf16_moe`, `hint4l.moe`, the four `qwen4` modules and `qsa`. The other modules,
-`batched`, `gather`, `hint8_moe` and the modules moved from mlx-serve, have no lock. Call those from one thread.
+`gather`, `hint8_moe` and the modules moved from mlx-serve, have no lock. Call those from one thread.
 
 ## The tuning table
 
@@ -117,7 +116,6 @@ config `router_small_m`, outside the table.
 | `rows` | 2 | Qwen4-35B-A3B's hyper-connection up projection (`hc_up`, N 8,192, K 256) |
 | `rows` | 25 | DeepSeek-V4.1-Flash's five HINT8-RF trunk projections at 1,024 to 16,384 rows, int8 |
 | `rows` | 4 | the square-size defaults below |
-| `bmm_rows` | 10, and one default | GLM-5.3's attend_wk and w_v |
 | `block_rows` | 50 | fold tiles for Inkling 2 (16), its vision encoder (12), DFlash2 (8) and Qwen4-35B-A3B (12), and 2 generic fallbacks |
 
 The four default rows select tile shapes for square workloads:

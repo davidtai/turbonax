@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
 const graphs = @import("graphs.zig");
 const common = @import("common.zig");
@@ -110,9 +111,66 @@ pub const HINT8_ROT_CONTRACT: op_contract.OpContract(Hint8RotArg, common.Route, 
     .dims = validateHint8RotDims,
 };
 
+pub fn buildHint8RotGenericFnConstants(k_dim: u32) qs.Error!qs.FnConstants {
+    const root = graphs.graph_quant_hint8_rot_generic_bf16.single;
+    comptime {
+        const roots = [_]fusion.tree.Root{
+            graphs.graph_quant_hint8_rot_generic_bf16.single,
+            graphs.graph_quant_hint8_rot_generic_f16.single,
+            graphs.graph_quant_hint8_rot_generic_f32.single,
+        };
+        for (roots) |r| {
+            if (fusion.params.hasFnConst(r, "m_rows")) {
+                @compileError("Hint8RotGeneric must never mark m_rows as a function constant");
+            }
+            if (fusion.params.fnConstSlot(r, "k_dim") != 0) {
+                @compileError("Hint8RotGeneric fn_const_params slot mismatch");
+            }
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "k_dim", &fc, k_dim);
+    return fc;
+}
+
+/// Pre-compiles and caches the `k_dim`-specialized generic `Hint8RotCore` Metal pipeline at
+/// model load (for `k_dim` not handled by the compile-time `K=2048` fast path).
+pub fn prewarmHint8RotGenericFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    k_dim: u32,
+    out_dtype: op_contract.DType,
+) common.DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (k_dim < FWHT_BLOCK or (k_dim % FWHT_BLOCK) != 0) return error.InvalidShape;
+    const bundle: qs.KernelBundle = switch (out_dtype) {
+        .bfloat16 => .{
+            .fn_name_z = fusion_gen.quant_hint8_rot_generic_bf16_metal_fn,
+            .msl_source = fusion_gen.quant_hint8_rot_generic_bf16_metal_msl,
+            .math_mode = fusion_gen.quant_hint8_rot_generic_bf16_metal_math_mode,
+        },
+        .float16 => .{
+            .fn_name_z = fusion_gen.quant_hint8_rot_generic_f16_metal_fn,
+            .msl_source = fusion_gen.quant_hint8_rot_generic_f16_metal_msl,
+            .math_mode = fusion_gen.quant_hint8_rot_generic_f16_metal_math_mode,
+        },
+        .float32 => .{
+            .fn_name_z = fusion_gen.quant_hint8_rot_generic_f32_metal_fn,
+            .msl_source = fusion_gen.quant_hint8_rot_generic_f32_metal_msl,
+            .math_mode = fusion_gen.quant_hint8_rot_generic_f32_metal_math_mode,
+        },
+        else => return error.UnsupportedDType,
+    };
+    const fc = try buildHint8RotGenericFnConstants(k_dim);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
+    return pso;
+}
+
 fn dispatchHint8RotGraph(
-    comptime root: @import("quickgroup_fusion").tree.Root,
+    comptime root: fusion.tree.Root,
     comptime ParamsT: type,
+    comptime require_fc: bool,
     bundle: qs.KernelBundle,
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -122,7 +180,19 @@ fn dispatchHint8RotGraph(
     dims: Hint8RotDims,
     p: ParamsT,
 ) common.DispatchError!common.DispatchResult {
-    const pso = try cache.getOrCompileBundle(dev, bundle);
+    const nb = dims.k_dim / FWHT_BLOCK;
+    const grid: [3]u32 = .{ common.ceilDiv(nb, graphs.ROT_NSG), dims.m_rows, 1 };
+    const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
+
+    const pso = if (comptime require_fc) blk: {
+        const fc = try buildHint8RotGenericFnConstants(dims.k_dim);
+        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, ticket, bundle, &fc, &p);
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        try enc.bindPipeline(ticket, pso_rt);
+        try enc.setValue(ParamsT, &p, comptime common.paramsSlot(root));
+        break :blk pso_rt;
+    };
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
@@ -131,21 +201,14 @@ fn dispatchHint8RotGraph(
     if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
     if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
 
-    const nb = dims.k_dim / FWHT_BLOCK;
-    const grid: [3]u32 = .{ common.ceilDiv(nb, graphs.ROT_NSG), dims.m_rows, 1 };
-    const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
-
-    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
     try enc.setTensor(spec.x_rot, comptime common.bufSlot(root, "x_rot"));
-    try enc.setValue(ParamsT, &p, comptime common.paramsSlot(root));
     try enc.launchThreadgroups(ticket, grid, tg);
     return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
 }
 
-/// Encodes `quant_hint8_rot_{bf16,f16,f32}` (compile-time K=2048 fast path) or
-/// `quant_hint8_rot_generic_{bf16,f16,f32}` (runtime K >= 256, K % 256 == 0).
-pub fn encodeHint8Rot(
+fn encodeHint8RotImpl(
+    comptime require_generic_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -163,6 +226,7 @@ pub fn encodeHint8Rot(
             .bfloat16 => dispatchHint8RotGraph(
                 graphs.graph_quant_hint8_rot_bf16.single,
                 graphs.QuantParams,
+                false,
                 .{
                     .fn_name_z = fusion_gen.quant_hint8_rot_bf16_metal_fn,
                     .msl_source = fusion_gen.quant_hint8_rot_bf16_metal_msl,
@@ -179,6 +243,7 @@ pub fn encodeHint8Rot(
             .float16 => dispatchHint8RotGraph(
                 graphs.graph_quant_hint8_rot_f16.single,
                 graphs.QuantParams,
+                false,
                 .{
                     .fn_name_z = fusion_gen.quant_hint8_rot_f16_metal_fn,
                     .msl_source = fusion_gen.quant_hint8_rot_f16_metal_msl,
@@ -195,6 +260,7 @@ pub fn encodeHint8Rot(
             .float32 => dispatchHint8RotGraph(
                 graphs.graph_quant_hint8_rot_f32.single,
                 graphs.QuantParams,
+                false,
                 .{
                     .fn_name_z = fusion_gen.quant_hint8_rot_f32_metal_fn,
                     .msl_source = fusion_gen.quant_hint8_rot_f32_metal_msl,
@@ -217,6 +283,7 @@ pub fn encodeHint8Rot(
         .bfloat16 => dispatchHint8RotGraph(
             graphs.graph_quant_hint8_rot_generic_bf16.single,
             graphs.QuantRotGenericParams,
+            require_generic_fc,
             .{
                 .fn_name_z = fusion_gen.quant_hint8_rot_generic_bf16_metal_fn,
                 .msl_source = fusion_gen.quant_hint8_rot_generic_bf16_metal_msl,
@@ -233,6 +300,7 @@ pub fn encodeHint8Rot(
         .float16 => dispatchHint8RotGraph(
             graphs.graph_quant_hint8_rot_generic_f16.single,
             graphs.QuantRotGenericParams,
+            require_generic_fc,
             .{
                 .fn_name_z = fusion_gen.quant_hint8_rot_generic_f16_metal_fn,
                 .msl_source = fusion_gen.quant_hint8_rot_generic_f16_metal_msl,
@@ -249,6 +317,7 @@ pub fn encodeHint8Rot(
         .float32 => dispatchHint8RotGraph(
             graphs.graph_quant_hint8_rot_generic_f32.single,
             graphs.QuantRotGenericParams,
+            require_generic_fc,
             .{
                 .fn_name_z = fusion_gen.quant_hint8_rot_generic_f32_metal_fn,
                 .msl_source = fusion_gen.quant_hint8_rot_generic_f32_metal_msl,
@@ -264,6 +333,29 @@ pub fn encodeHint8Rot(
         ),
         else => error.UnsupportedDType,
     };
+}
+
+/// Encodes `quant_hint8_rot_{bf16,f16,f32}` (compile-time K=2048 fast path) or
+/// unspecialized runtime-K `quant_hint8_rot_generic_{bf16,f16,f32}`.
+pub fn encodeHint8Rot(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint8RotSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeHint8RotImpl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed request-path dispatch for `Hint8RotCore`: uses compile-time K=2048 fast path
+/// when `K == 2048`, and strictly requires the prewarmed `k_dim`-specialized generic pipeline
+/// (`Error.PipelineNotPrepared` on miss; never falls back) for all other `K`.
+pub fn encodeHint8RotFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint8RotSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeHint8RotImpl(true, dev, cache, enc, spec);
 }
 
 test "quant/hint8_rot: single-owner Domain, runtime-K generic path, overflow, alignment, and aliasing" {

@@ -13,7 +13,7 @@ inline fn kernelSource(comptime name: []const u8) @TypeOf(@embedFile(name)) {
     return @embedFile(name);
 }
 
-pub const HEADER = kernelSource("../mpp.metal");
+pub const HEADER = @embedFile("mpp_metal");
 
 /// Keys per block: the K scale granularity and the attention kernel's step.
 const BK: c_int = 32;

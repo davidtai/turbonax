@@ -58,6 +58,10 @@ pub const PrefillNaxI8PairedSpec = prefill.PrefillNaxI8PairedSpec;
 
 pub const QsaDecodeSplitPlan = decode.QsaDecodeSplitPlan;
 pub const encodeDecodeParts = decode.encodeDecodeParts;
+pub const encodeDecodePartsFc = decode.encodeDecodePartsFc;
+pub const prewarmDecodePartsFc = decode.prewarmDecodePartsFc;
+pub const buildDecodePartsFnConstants = decode.buildDecodePartsFnConstants;
+pub const DecodePartsFcKey = decode.DecodePartsFcKey;
 pub const DecodePartsSpec = decode.DecodePartsSpec;
 pub const encodeDecodeMerge = decode.encodeDecodeMerge;
 pub const DecodeMergeSpec = decode.DecodeMergeSpec;
