@@ -26,6 +26,12 @@ const bf64 = @import("w8a8_block_f64");
 const hint8_gemv = @import("hint8_gemv.zig");
 const f5a_refusal = @import("f5a_refusal.zig");
 const f5a_rules = @import("f5a_rules");
+const f5b_refusal = @import("f5b_refusal.zig");
+
+fn toF5bMask(mask_opt: ?mlx.mlx_array) ?f5b_refusal.MaskDesc {
+    const mk = mask_opt orelse return null;
+    return .{ .shape = mlx.getShape(mk), .is_bool = mlx.mlx_array_dtype(mk) == .bool_ };
+}
 
 fn toF5aDt(dt: mlx.mlx_dtype) f5a_refusal.DType {
     return switch (dt) {
@@ -1213,10 +1219,7 @@ pub fn gemvHint8Fused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, ou
 
 /// Why `gemvHint8Argmax` refuses a call, or null when it takes it.
 pub fn refusalArgmax(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int, shards: c_int) ?[]const u8 {
-    if (hint8_gemv.refusal(x, wq, ws, out)) |why| return why;
-    if (vocab < 1 or vocab > mlx.getShape(wq)[0]) return "vocab must be 1..N";
-    if (shards < 1 or shards > 4096) return "shards must be 1..4096";
-    return null;
+    return f5b_refusal.refusalArgmax(toF5aDesc(x), toF5aDesc(wq), toF5aDesc(ws), toF5aDt(out), vocab, shards);
 }
 
 fn runBlockArgmaxReduce(
@@ -1398,14 +1401,10 @@ pub fn quantizeHint8ToQ4G64(
     ws: mlx.mlx_array,
     s: mlx.mlx_stream,
 ) !Q4G64Weight {
+    if (f5b_refusal.refusalHint8ToQ4G64(toF5aDesc(wq), toF5aDesc(ws)) != null) return error.TurboNaxBadShape;
     const wqs = mlx.getShape(wq);
-    const wss = mlx.getShape(ws);
-    if (wqs.len != 2 or wss.len != 2) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_dtype(wq) != .int8 or mlx.mlx_array_dtype(ws) != .float32) return error.TurboNaxBadShape;
     const n = wqs[0];
     const k = wqs[1];
-    if (n < 1 or k < 256 or @rem(k, 256) != 0) return error.TurboNaxBadShape;
-    if (wss[0] != @divExact(k, 256) or wss[1] != n) return error.TurboNaxBadShape;
 
     const kern = try hint8ToQ4Kernel();
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -1447,16 +1446,9 @@ pub fn gemvQ4G64BlockArgmax(
     shards: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
+    if (f5b_refusal.refusalQ4G64BlockArgmax(toF5aDesc(x), toF5aDesc(wq_q4), toF5aDesc(ws_q4), vocab, shards, toF5bMask(mask_opt)) != null) return error.TurboNaxBadShape;
     const xs = mlx.getShape(x);
-    const wqs = mlx.getShape(wq_q4);
-    const wss = mlx.getShape(ws_q4);
-    if (xs.len != 2 or wqs.len != 2 or wss.len != 2) return error.TurboNaxBadShape;
     const m = xs[0];
-    const k = xs[1];
-    if (m < 1 or m > max_m or k < 256 or @rem(k, 256) != 0) return error.TurboNaxBadShape;
-    if (wqs[1] != @divExact(k, 2) or wss[0] != wqs[0] or wss[1] != @divExact(k, 64)) return error.TurboNaxBadShape;
-    if (vocab < 1 or vocab > wqs[0] or shards < 1) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_dtype(wq_q4) != .uint8 or mlx.mlx_array_dtype(ws_q4) != .float16) return error.TurboNaxBadShape;
 
     const x_rot = try hint8_gemv.rotateHint8XWithDtype(x, .float16, s);
     defer _ = mlx.mlx_array_free(x_rot);
@@ -1467,9 +1459,6 @@ pub fn gemvQ4G64BlockArgmax(
     defer if (!has_mask) {
         _ = mlx.mlx_array_free(mask_arr);
     };
-    if (has_mask and (mlx.mlx_array_dtype(mask_arr) != .bool_ or mlx.getShape(mask_arr).len != 1 or mlx.getShape(mask_arr)[0] < vocab)) {
-        return error.TurboNaxBadShape;
-    }
 
     const bn: c_int = 32; // NSG=8 * ROWS_SG=4
     const num_tgs = @divTrunc(vocab + bn - 1, bn);
@@ -1541,17 +1530,9 @@ pub fn gemvQ4G64TopK(
     suppress_mask_opt: ?mlx.mlx_array,
     s: mlx.mlx_stream,
 ) !TopKResult {
+    if (f5b_refusal.refusalQ4G64TopK(toF5aDesc(x), toF5aDesc(w_q4), toF5aDesc(s_q4), toF5aDt(out_dt), vocab, top_k, toF5bMask(suppress_mask_opt)) != null) return error.TurboNaxBadShape;
     const xs = mlx.getShape(x);
-    const wqs = mlx.getShape(w_q4);
-    const wss = mlx.getShape(s_q4);
-    if (xs.len != 2 or wqs.len != 2 or wss.len != 2) return error.TurboNaxBadShape;
     const m = xs[0];
-    const k = xs[1];
-    if (m < 1 or m > max_m or k < 256 or @rem(k, 256) != 0) return error.TurboNaxBadShape;
-    if (wqs[1] != @divExact(k, 2) or wss[0] != wqs[0] or wss[1] != @divExact(k, 64)) return error.TurboNaxBadShape;
-    if (vocab < 1 or vocab > wqs[0] or top_k < 1 or top_k > 8 or top_k > vocab) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_dtype(w_q4) != .uint8 or mlx.mlx_array_dtype(s_q4) != .float16) return error.TurboNaxBadShape;
-    if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
 
     const x_rot = try hint8_gemv.rotateHint8XWithDtype(x, .float16, s);
     defer _ = mlx.mlx_array_free(x_rot);
@@ -1562,9 +1543,6 @@ pub fn gemvQ4G64TopK(
     defer if (!has_mask) {
         _ = mlx.mlx_array_free(mask_arr);
     };
-    if (has_mask and (mlx.mlx_array_dtype(mask_arr) != .bool_ or mlx.getShape(mask_arr).len != 1 or mlx.getShape(mask_arr)[0] < vocab)) {
-        return error.TurboNaxBadShape;
-    }
 
     const bn: c_int = 32;
     const num_tgs = @divTrunc(vocab + bn - 1, bn);
@@ -1878,23 +1856,10 @@ fn q2Pass1ScanImpl(
     sum64_tg: bool,
     s: mlx.mlx_stream,
 ) !Q2Pass1Out {
+    if (f5b_refusal.refusalQ2Pass1(toF5aDesc(x), toF5aDesc(q2_w), toF5aDesc(q2_s), toF5aDesc(q2_b), toF5aDt(out_dt), vocab, top_k_p1_in, stage_x, sum64_tg, toF5bMask(suppress_mask_opt)) != null) return error.TurboNaxBadShape;
     const xs = mlx.getShape(x);
-    const wqs = mlx.getShape(q2_w);
-    const wss = mlx.getShape(q2_s);
-    const wbs = mlx.getShape(q2_b);
-    if (xs.len != 2 or wqs.len != 2 or wss.len != 2 or wbs.len != 2) return error.TurboNaxBadShape;
     const m = xs[0];
     const k = xs[1];
-    if (m < 1 or m > q2_max_m or k < 256 or @rem(k, 256) != 0) return error.TurboNaxBadShape;
-    if (stage_x > 2 or (stage_x == 1 and (m > 7 or k > 2048)) or (stage_x == 2 and (m > 8 or k > 2048))) return error.TurboNaxBadShape;
-    if (sum64_tg and k > 2048) return error.TurboNaxBadShape;
-    if (wqs[1] != @divExact(k, 4) or wss[0] != wqs[0] or wss[1] != @divExact(k, 64) or wbs[0] != wqs[0] or wbs[1] != @divExact(k, 64)) return error.TurboNaxBadShape;
-    if (vocab < 1 or vocab > wqs[0]) return error.TurboNaxBadShape;
-    if (top_k_p1_in) |tk| {
-        if (tk < 1 or tk > 32) return error.TurboNaxBadShape;
-    }
-    if (mlx.mlx_array_dtype(q2_w) != .uint8 or mlx.mlx_array_dtype(q2_s) != .float16 or mlx.mlx_array_dtype(q2_b) != .float16) return error.TurboNaxBadShape;
-    if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
 
     const is_wide = (m > max_m);
     const nax_avail = sdk.mlx_device.naxAvailable();
@@ -2103,17 +2068,11 @@ pub fn q2Top32RerankPass2WithOpts(
     return_topk: bool,
     s: mlx.mlx_stream,
 ) !mlx.mlx_vector_array {
-    const wqs = mlx.getShape(p1.x_rot);
+    if (f5b_refusal.refusalQ2Top32RerankPass2(toF5aDesc(p1.x_rot), toF5aDesc(h8_q), toF5aDesc(h8_s), vocab, p1.top_k_p1, top_k, need_lse, return_topk) != null) return error.TurboNaxBadShape;
     const h8qs = mlx.getShape(h8_q);
     const h8ss = mlx.getShape(h8_s);
-    const k = wqs[1];
-    if (vocab < 1 or h8qs.len != 2 or h8qs[1] != k or h8qs[0] < vocab) return error.TurboNaxBadShape;
-    if (p1.top_k_p1 < 1 or p1.top_k_p1 > 32) return error.TurboNaxBadShape;
     const eff_return_topk = need_lse or return_topk;
-    if (eff_return_topk and (top_k < 1 or top_k > 32 or top_k > vocab)) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_dtype(h8_q) != .int8 or mlx.mlx_array_dtype(h8_s) != .float32) return error.TurboNaxBadShape;
     const is_row = (h8ss.len == 1 and h8ss[0] == h8qs[0]);
-    if (!is_row and (h8ss.len != 2 or h8ss[0] != @divExact(k, 256) or h8ss[1] != h8qs[0])) return error.TurboNaxBadShape;
 
     const cap_bits: u32 = 0;
     const inv_cap_bits: u32 = 0;

@@ -615,6 +615,30 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_f5a_refusal.step);
     step.dependOn(&run_f5a_refusal.step);
 
+    const f5b_refusal_test = addStrictTest(b, .{
+        .name = "turbonax-f5b-refusal-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/f5b_lmhead_refusal_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+                .{ .name = "refusal_grid", .module = refusal_grid_mod },
+                .{ .name = "v1_f5b_refusal", .module = b.createModule(.{
+                    .root_source_file = b.path("src/w8a8/f5b_refusal.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{.{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod }},
+                }) },
+            },
+        }),
+        .filters = v2_filters,
+    });
+    const run_f5b_refusal = b.addRunArtifact(f5b_refusal_test);
+    v2_step.dependOn(&run_f5b_refusal.step);
+    step.dependOn(&run_f5b_refusal.step);
+
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{
         "python3",
@@ -2176,6 +2200,45 @@ pub fn build(b: *std.Build) void {
     run_f5a_abba.has_side_effects = true;
     gpu_f5a_gate_step.dependOn(&run_f5a_abba.step);
 
+    // Package E F5b (`nax_int8` LM Head, 23 graphs) GPU 0-ULP Parity, Mutants, & Standard Speed Gate
+    const f5b_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_f5b_lmhead_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    f5b_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
+    f5b_gate_mod.addAnonymousImport("v1_hint8_decode_metal", .{ .root_source_file = b.path("src/w8a8/hint8_decode.metal") });
+
+    const f5b_parity_test = addStrictTest(b, .{
+        .name = "turbonax-f5b-lmhead-parity",
+        .root_module = f5b_gate_mod,
+        .filters = &.{"gpu-f5b-parity:"},
+    });
+    const f5b_abba_test = addStrictTest(b, .{
+        .name = "turbonax-f5b-lmhead-gate",
+        .root_module = f5b_gate_mod,
+        .filters = &.{"gpu-f5b-abba:"},
+    });
+    const gpu_f5b_compile_step = b.step("gpu-f5b-lmhead-compile", "Compile Package E F5b (nax_int8 LM Head) GPU parity and standard speed gate");
+    gpu_f5b_compile_step.dependOn(&b.addInstallArtifact(f5b_parity_test, .{}).step);
+    gpu_f5b_compile_step.dependOn(&b.addInstallArtifact(f5b_abba_test, .{}).step);
+
+    const gpu_f5b_parity_step = b.step("gpu-f5b-lmhead-parity", "Run Package E F5b (nax_int8 LM Head) 23-graph 0-ULP parity + 7 GPU mutants");
+    const run_f5b_parity = b.addRunArtifact(f5b_parity_test);
+    run_f5b_parity.has_side_effects = true;
+    gpu_f5b_parity_step.dependOn(&run_f5b_parity.step);
+
+    const gpu_f5b_gate_step = b.step("gpu-f5b-lmhead-gate", "Run Package E F5b (nax_int8 LM Head) 14-row standard microbench speed gate vs verbatim v1");
+    const run_f5b_abba = b.addRunArtifact(f5b_abba_test);
+    run_f5b_abba.has_side_effects = true;
+    gpu_f5b_gate_step.dependOn(&run_f5b_abba.step);
+
     // Package C (`groups/gemm_gather/`) GPU 0-ULP Parity, f64 Oracle, GPU Mutants, & Standard Speed Gate
     const pkg_c_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_pkg_c_gemm_gather_gate.zig"),
@@ -2272,6 +2335,7 @@ pub fn build(b: *std.Build) void {
         oq4e_gdn_attn_lm_mod,
         oq4e_verify_parity_mod,
         f5a_gate_mod,
+        f5b_gate_mod,
         pkg_c_gate_mod,
     }) |gate_mod| {
         gate_mod.addImport("microbench_core", mb_core_mod);

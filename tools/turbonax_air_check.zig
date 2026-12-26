@@ -282,6 +282,11 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", 1 },
     .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", 1 },
     .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", 1 },
+    // Package E F5b (`nax_int8` LM Head, 23 graphs): 20 graphs enforce 0 allocas;
+    // the 3 BM=16 dynamic-M graphs pin exact v1-matched `[16 x float]` accumulator arrays.
+    .{ "nax_int8_f5b_s6_blk_argmax_f16_bm16", 2 },
+    .{ "nax_int8_f5b_s10_q4_argmax_f16_bm16", 1 },
+    .{ "nax_int8_f5b_s12_q4_topk_p1_f16_bm16", 1 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
@@ -328,6 +333,9 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", " = alloca [16 x float]," },
     .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", " = alloca [16 x float]," },
     .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5b_s6_blk_argmax_f16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5b_s10_q4_argmax_f16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5b_s12_q4_topk_p1_f16_bm16", " = alloca [16 x float]," },
 });
 
 /// Shader families whose every variant keeps the same array: the decode Hyper-Connection cores run
@@ -3800,7 +3808,7 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_moe_core.qkh.hpp", .max_calls = 3, .reason = "Family 2: DET_I32=2 / DET5 MoE scatter" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_moe_router_core.qkh.hpp", .max_calls = 15, .reason = "Family 7: router top-K" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_w8a16_core.qkh.hpp", .max_calls = 6, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/nax_int8/kernels/q2_lm_head_core.qkh.hpp", .max_calls = 73, .reason = "existing q2_lm_head (#131); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/q2_lm_head_core.qkh.hpp", .max_calls = 70, .reason = "existing q2_lm_head (#131); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_attn_prefill_qkv_prep_core.qkh.hpp", .max_calls = 11, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_bf16_core.qkh.hpp", .max_calls = 5, .reason = "Families 4 & 5: attention softmax + QSA indexer ReLU" },
