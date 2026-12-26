@@ -5,6 +5,20 @@
 const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
+const f5a_refusal = @import("f5a_refusal.zig");
+
+fn toRefusalDt(dt: mlx.mlx_dtype) f5a_refusal.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        .int8 => .int8,
+        .uint8 => .uint8,
+        .int32 => .int32,
+        .uint32 => .uint32,
+        else => .other,
+    };
+}
 
 const MOE_SRC = @embedFile("hint8_moe.metal");
 const MPP_HEADER = @embedFile("mpp_metal");
@@ -67,6 +81,7 @@ pub fn coopGemmB256(
     out_dt: mlx.mlx_dtype,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
+    if (f5a_refusal.refusalMoeCoopB256(total_pairs, max_tiles, n, k, 256, toRefusalDt(out_dt)) != null) return error.TurboNaxBadShape;
     const kern = try getCoopGemmKernel();
     const kcfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(kcfg);
@@ -109,6 +124,7 @@ pub fn moeGemvB256(
     out_dt: mlx.mlx_dtype,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
+    if (f5a_refusal.refusalMoeGemvB256(total_pairs, n, k, topk, is_stage1, toRefusalDt(out_dt)) != null) return error.TurboNaxBadShape;
     const kern = try getMoeGemvKernel();
     const kcfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(kcfg);
