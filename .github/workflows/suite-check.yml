@@ -51,7 +51,7 @@ jobs:
           zig build suite-check -Dsuite --summary all
       - name: Cached checks see a changed source tree
         if: matrix.part == 'dir-watch'
-        run: echo "fails on purpose, to show the red case" && exit 1
+        run: bash scripts/test-build-dir-watch.sh
       - name: Compile every GPU gate
         if: matrix.part == 'gpu-gates-compile'
         run: zig build gpu-gates-compile -Dsuite --summary all
