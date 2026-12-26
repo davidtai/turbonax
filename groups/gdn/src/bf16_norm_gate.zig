@@ -18,7 +18,8 @@ const common = @import("common.zig");
 const op_contract = qs.op_contract;
 
 pub const SIMD_WIDTH: u32 = 32;
-pub const TG_THREADS: u32 = 32;
+pub const HEADS_PER_TG: u32 = 4;
+pub const TG_THREADS: u32 = SIMD_WIDTH * HEADS_PER_TG; // 128 threads = (32, 4, 1)
 
 pub const Bf16GdnNormGateSpec = struct {
     /// GDN output `[M, HV, D]`, BF16, row-contiguous.
@@ -156,8 +157,8 @@ fn encodeBf16GdnNormGateImpl(
         .head_dim = v.dims.head_dim,
         .eps = spec.eps,
     };
-    const grid: [3]u32 = .{ v.dims.hv, v.dims.m_rows, 1 };
-    const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
+    const grid: [3]u32 = .{ common.ceilDiv(v.dims.hv, HEADS_PER_TG), v.dims.m_rows, 1 };
+    const tg: [3]u32 = .{ SIMD_WIDTH, HEADS_PER_TG, 1 };
 
     const pso = if (comptime require_fc) blk: {
         const fc = try buildBf16GdnNormGateFnConstants(v.dims.hv, v.dims.head_dim);
@@ -246,6 +247,15 @@ test "gdn/bf16_norm_gate: comptime ABI slots and fail-closed contract" {
 
     // Math mode MUST be `.mlx_safe` (RED on `.fast` before #161).
     try std.testing.expectEqual(qs.types.MathMode.mlx_safe, fusion_gen.gdn_bf16_norm_gate_bf16_metal_math_mode);
+
+    // 4 heads/TG geometry checks (`TG=(32, 4, 1)`, `grid_x = ceilDiv(hv, 4)`).
+    try std.testing.expectEqual(@as(u32, 4), HEADS_PER_TG);
+    try std.testing.expectEqual(@as(u32, 128), TG_THREADS);
+    try std.testing.expectEqual(@as(u32, 1), common.ceilDiv(1, HEADS_PER_TG));
+    try std.testing.expectEqual(@as(u32, 1), common.ceilDiv(3, HEADS_PER_TG));
+    try std.testing.expectEqual(@as(u32, 1), common.ceilDiv(4, HEADS_PER_TG));
+    try std.testing.expectEqual(@as(u32, 2), common.ceilDiv(5, HEADS_PER_TG));
+    try std.testing.expectEqual(@as(u32, 8), common.ceilDiv(32, HEADS_PER_TG));
 
     // Misaligned 8-byte offset refused on fast 1-pass `head_dim == 128` vec4 path.
     var bad_align = ok;

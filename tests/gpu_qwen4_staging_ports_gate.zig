@@ -1010,8 +1010,9 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
     //     D in {64, 193, 256} (2-level simd_sum fallback matching Stock MLX `rms_single_row`).
     const cases = [_]struct { m: u32, hv: u32, d: u32 }{
         .{ .m = 1, .hv = 4, .d = 64 },
+        .{ .m = 2, .hv = 1, .d = 128 }, // non-multiple-of-4 HV on 4-heads/TG fast path
         .{ .m = 7, .hv = 8, .d = 128 },
-        .{ .m = 3, .hv = 3, .d = 193 },
+        .{ .m = 3, .hv = 3, .d = 193 }, // non-multiple-of-4 HV on 4-heads/TG fallback
         .{ .m = 5, .hv = 16, .d = 256 },
         .{ .m = 1, .hv = 32, .d = 128 }, // Qwen4 decode
         .{ .m = 8, .hv = 32, .d = 128 }, // Qwen4 verify
@@ -1076,10 +1077,11 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         try expectBitsExactU16("GdnBf16NormGate vs Stock MLX 0.33.0 GPU", mlx_out.hostSlice(u16).?, out_g.view.hostSlice(u16).?);
     }
 
-    // (b) Live GPU A/B on ALL 65,536 BF16 z_in patterns on D=128 fast path:
-    //     GdnBf16NormGateCore vs verbatim Stock MLX 0.33.0 `Sigmoid<bfloat16_t>` (`.mlx_stock`)
-    //     proving 0-ULP match across all 65,536 patterns including GPU DAZ/FTZ on `0xC2AF..0xC2B1`
-    //     and O3/O5 |z| > 90 saturation & NaN propagation.
+    // (b) Live GPU A/B on ALL 65,536 BF16 z_in patterns on D=128 fast path (2x repeatability):
+    //     y_in = 1.0, norm_w = 1.0, eps = 1e-6 -> y_scaled_bf = bfloat(1.0 * rsqrt(1 + 1e-6)) = 0x3F80
+    //     (exact 1.0) and y_norm_bf == 1.0 identically, so y_out == sig_bf directly with zero
+    //     y_norm * sig rounding masking any diff. Verifies run1 == run2 == Stock MLX 0.33.0 `.mlx_stock`
+    //     across all 65,536 patterns including GPU DAZ/FTZ on `0xC2AF..0xC2B1` and O3/O5 edge cases.
     {
         var arena = try ctx.createArena(8 * 1024 * 1024);
         defer arena.deinit();
@@ -1090,6 +1092,7 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         const z = try arena.allocTensor(&.{ 1, hv, d }, .bfloat16);
         const nw = try arena.allocTensor(&.{d}, .bfloat16);
         const out_g = try harness.allocGuardedTensor(&arena, &.{ 1, hv, d }, .bfloat16, true);
+        const out_g2 = try harness.allocGuardedTensor(&arena, &.{ 1, hv, d }, .bfloat16, false);
         const mlx_sig_all = try arena.allocTensor(&.{ 1, hv, d }, .bfloat16);
         @memset(y.hostSlice(u16).?, 0x3F80); // 1.0 -> y_norm_bf = 1.0 (0x3F80) exact at eps=1e-6
         @memset(nw.hostSlice(u16).?, 0x3F80);
@@ -1105,11 +1108,15 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         try enc.launchThreads(mlx_ticket, .{ n_all, 1, 1 }, .{ 256, 1, 1 });
 
         _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_g.view, .eps = 1e-6 });
+        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_g2.view, .eps = 1e-6 });
         enc.end();
         _ = try cb_enc.commitAndWait();
         try checkGuardTail(out_g);
+        try checkGuardTail(out_g2);
 
         const got = out_g.view.hostSlice(u16).?;
+        const got2 = out_g2.view.hostSlice(u16).?;
+        try std.testing.expectEqualSlices(u16, got, got2);
         const mlx_got = mlx_sig_all.hostSlice(u16).?;
         for (0..65536) |raw| {
             const bits: u16 = @intCast(raw);
@@ -1227,7 +1234,49 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         _ = try cb_enc.commitAndWait();
         try std.testing.expectEqualSlices(u16, out1.hostSlice(u16).?, out4.hostSlice(u16).?[0 .. 8 * 128]);
     }
-    std.debug.print("[STAGING-PORTS] 5/10 gdn encodeBf16GdnNormGate (0-ULP live A/B vs Stock MLX 0.33.0 GPU rmsbfloat16+Sigmoid+Multiply D=64/128/193/256 + 65536 BF16 + O3/O5 + Qwen4 HV=32 D=128 + b07cbc0f RED witness): PASS\n", .{});
+
+    // (e) Misaligned 2-byte-offset fallback views (D=64, D=256): exercises runtime `uintptr_t`
+    //     alignment guard in Pass-1 fallback (`vec4_aligned == false`) and verifies 0-ULP bit-exact
+    //     match against 8-byte-aligned fallback.
+    for ([_]u32{ 64, 256 }) |d| {
+        var arena = try ctx.createArena(4 * 1024 * 1024);
+        defer arena.deinit();
+        const m: u32 = 2;
+        const hv: u32 = 5; // non-multiple of 4
+        const n_elems: usize = @as(usize, m) * hv * d;
+        const y_aligned = try arena.allocTensor(&.{ @intCast(m), @intCast(hv), @intCast(d) }, .bfloat16);
+        const y_pad = try arena.allocTensor(&.{@intCast(n_elems + 1)}, .bfloat16);
+        const z = try arena.allocTensor(&.{ @intCast(m), @intCast(hv), @intCast(d) }, .bfloat16);
+        const nw = try arena.allocTensor(&.{@intCast(d)}, .bfloat16);
+        harness.fillDeterministicBf16(y_aligned.hostSlice(u16).?, 0x5601 +% d, 1.3);
+        harness.fillDeterministicBf16(z.hostSlice(u16).?, 0x5602 +% d, 2.0);
+        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0x5603 +% d, 0.9);
+        const y_pad_s = y_pad.hostSlice(u16).?;
+        y_pad_s[0] = 0x7FC0; // canary before offset +2B
+        @memcpy(y_pad_s[1 .. n_elems + 1], y_aligned.hostSlice(u16).?);
+        const y_misaligned = try qs.Tensor.initContiguous(
+            y_pad.mtlBuf(),
+            y_pad.byteOffset() + 2,
+            @ptrFromInt(@intFromPtr(y_pad.hostPtr().?) + 2),
+            &.{ @intCast(m), @intCast(hv), @intCast(d) },
+            .bfloat16,
+        );
+        try std.testing.expectEqual(@as(usize, 2), y_misaligned.byteOffset() & 7);
+
+        const out_aligned = try harness.allocGuardedTensor(&arena, &.{ @intCast(m), @intCast(hv), @intCast(d) }, .bfloat16, false);
+        const out_misaligned = try harness.allocGuardedTensor(&arena, &.{ @intCast(m), @intCast(hv), @intCast(d) }, .bfloat16, true);
+
+        var cb_enc = try ctx.beginCommandBuffer(false);
+        var enc = try cb_enc.beginCompute();
+        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y_aligned, .z_in = z, .norm_w = nw, .y_out = out_aligned.view, .eps = 1e-6 });
+        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y_misaligned, .z_in = z, .norm_w = nw, .y_out = out_misaligned.view, .eps = 1e-6 });
+        enc.end();
+        _ = try cb_enc.commitAndWait();
+        try checkGuardTail(out_aligned);
+        try checkGuardTail(out_misaligned);
+        try expectBitsExactU16("GdnBf16NormGate 2B-misaligned fallback", out_aligned.view.hostSlice(u16).?, out_misaligned.view.hostSlice(u16).?);
+    }
+    std.debug.print("[STAGING-PORTS] 5/10 gdn encodeBf16GdnNormGate (0-ULP live A/B vs Stock MLX 0.33.0 GPU rmsbfloat16+Sigmoid+Multiply D=64/128/193/256 + 2x 65536 BF16 + 2B-misaligned fallback + O3/O5 + Qwen4 HV=32 D=128 + b07cbc0f RED witness): PASS\n", .{});
 }
 
 // ============================================================================
@@ -2140,7 +2189,11 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
             try enc_m.setTensorReadOnly(nw, comptime gdn.common.bufSlot(root, "norm_w"));
             try enc_m.setTensor(out_mut, comptime gdn.common.bufSlot(root, "y_out"));
             try enc_m.setValue(gdn.graphs.Bf16GdnNormGateParams, &p, comptime gdn.common.paramsSlot(root));
-            try enc_m.launchThreadgroups(v.ticket(), .{ 4, 2, 1 }, .{ 32, 1, 1 });
+            try enc_m.launchThreadgroups(
+                v.ticket(),
+                .{ gdn.common.ceilDiv(p.hv, gdn.bf16_norm_gate.HEADS_PER_TG), p.m_rows, 1 },
+                .{ gdn.bf16_norm_gate.SIMD_WIDTH, gdn.bf16_norm_gate.HEADS_PER_TG, 1 },
+            );
             enc_m.end();
             _ = try cb_enc_m.commitAndWait();
             var diffs: usize = 0;
@@ -2395,7 +2448,11 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         try enc_m.setTensorReadOnly(nw, comptime gdn.common.bufSlot(root, "norm_w"));
         try enc_m.setTensor(out_mut, comptime gdn.common.bufSlot(root, "y_out"));
         try enc_m.setValue(gdn.graphs.Bf16GdnNormGateParams, &p, comptime gdn.common.paramsSlot(root));
-        try enc_m.launchThreadgroups(v.ticket(), .{ 4, 2, 1 }, .{ 32, 1, 1 });
+        try enc_m.launchThreadgroups(
+            v.ticket(),
+            .{ gdn.common.ceilDiv(p.hv, gdn.bf16_norm_gate.HEADS_PER_TG), p.m_rows, 1 },
+            .{ gdn.bf16_norm_gate.SIMD_WIDTH, gdn.bf16_norm_gate.HEADS_PER_TG, 1 },
+        );
         enc_m.end();
         _ = try cb_m.commitAndWait();
 

@@ -15,12 +15,16 @@
 //   - Single-pass DRAM read: each of the 32 lanes caches its 4 contiguous elements (`lane * 4 + 0..3`,
 //     exact MLX `rms_single_row` reduction order) in `float4` registers via one coalesced
 //     `vec<bfloat, 4>` load (`-4.03 GB` DRAM traffic at 16K prefill vs 2-pass reload).
-//   - All loads (`y_in`, `z_in`, `norm_w`) are issued before `simd_sum` / `rsqrt` (`S9`), and
-//     outputs are written with a single coalesced `vec<bfloat, 4>` store (`S4`).
-// Generic fallback (`head_dim != 128`): exact same BF16 rounding steps and `Sigmoid<bfloat>`.
+//   - Loads `z_in` and `norm_w` via `vec<bfloat, 4>` after `inv_rms` to minimize live registers across
+//     the reduction, and writes outputs via one coalesced `vec<bfloat, 4>` store (`S4`).
+//   - Uses exact power-of-two scaling `sum_sq * (1.0f / 128.0f) + eps` (bit-identical to `/ 128.0f`).
+// Generic fallback (`head_dim != 128`): exact same BF16 rounding steps, `Sigmoid<bfloat>`, and
+// exact IEEE `sum_sq / float(head_dim)`; uses `vec<bfloat, 4>` Pass-1 loads when `(head_dim & 3) == 0`
+// and `y_in` is 8-byte aligned (runtime alignment guard keeps 2-byte-aligned fallback views safe).
 //
 // Zero threadgroup memory (`smem_bytes() == 0`), zero barriers, zero private stack allocas.
-// Grid: `(hv, m_rows, 1)` threadgroups, Threadgroup: `(32, 1, 1)` — 1 simdgroup per `(token, head)`.
+// Grid: `(ceilDiv(hv, 4), m_rows, 1)` threadgroups, Threadgroup: `(32, 4, 1)` — 4 simdgroups (128
+// threads), 4 heads per threadgroup (`h = (tgid.x << 2) + sgi`, `m = tgid.y`).
 
 #ifndef QS_GDN_BF16_NORM_GATE_CORE_QKH_HPP
 #define QS_GDN_BF16_NORM_GATE_CORE_QKH_HPP
@@ -110,6 +114,19 @@ struct GdnBf16NormGateCore {
     // matches Stock MLX 0.33.0 on Metal GPU 0-ULP across all 65,536 BF16 bit patterns (including
     // Apple GPU hardware DAZ/FTZ flushing `0xC2AF..0xC2B1` subnormal outputs to `0.0`),
     // saturates `|z| > 90` cleanly to `1.0` / `0.0` (O5), and preserves NaN as `0x7FC0` (O3/F12).
+    //
+    // Why `metal::fast::divide(1.0f, float(den))` is used ONLY here (never on `inv_rms`) and is
+    // mathematically 0-ULP identical to `precise::divide` for all 65,536 BF16 inputs:
+    //   - `den = bfloat(1.0f + float(ex))` depends solely on `z_bf` and lies in `[1, +inf]`
+    //     (never 0 or denormal). Its 7-bit mantissa `(1 + m/128) * 2^e` (`m in 0..127`) yields
+    //     exact `2^-e` at `m = 0`, and for `m in 1..127` has minimum distance `1/(512*255) =
+    //     1/130560 ≈ 7.66e-6` (at `m = 127`, relative `1/65536 ≈ 1.526e-5`) from any BF16
+    //     rounding midpoint — `128.5` FP32 ULPs, `>51x` wider than Metal's `<= 2.5` FP32 ULP
+    //     (`1.490e-7`) `fast::divide` error bound.
+    //   - Edge cases: `+-0` & denormal `z -> den = 2 -> sy = 0.5`; `+-Inf -> den = +inf -> 0`;
+    //     NaNs -> `0x7FC0`; `den > 2^126` (`0xC2AF..0xC2B1`, `z` near `-87.5..-88.5`) -> hardware
+    //     DAZ/FTZ flushes to `0.0`, matching Stock MLX 0.33.0. Exhaustively verified 0-ULP on
+    //     all 65,536 BF16 patterns in `tests/gpu_qwen4_staging_ports_gate.zig`.
     static QS_DEVICE QS_FORCEINLINE bfloat sigmoid_bf16_exact(bfloat z_bf) {
         const ushort bits = as_type<ushort>(z_bf);
         const ushort abs_bits = bits & 0x7FFFu;
@@ -118,7 +135,7 @@ struct GdnBf16NormGateCore {
         const float ax = float(as_type<bfloat>(abs_bits));
         const bfloat ex = bfloat(metal::precise::exp(ax));
         const bfloat den = bfloat(1.0f + float(ex));
-        const bfloat sy = bfloat(metal::precise::divide(1.0f, float(den)));
+        const bfloat sy = bfloat(metal::fast::divide(1.0f, float(den)));
         const bfloat res = (g < 0.0f) ? sy : bfloat(1.0f - float(sy));
         return is_nan ? as_type<bfloat>(ushort(0x7FC0u)) : res;
     }
@@ -146,7 +163,7 @@ struct GdnBf16NormGateCore {
         typedef typename Binding::in_t Loader;
         typedef typename Binding::store_t Store;
 
-        const uint h = QS_BLOCK_IDX_X();
+        const uint h = (QS_BLOCK_IDX_X() << 2) + QS_HW_WARP_ID();
         const uint m = QS_BLOCK_IDX_Y();
         const uint lane = QS_HW_LANE_ID();
 
@@ -162,12 +179,9 @@ struct GdnBf16NormGateCore {
             const uint d_base = lane << 2;
             const size_t off = (head_idx << 7) + size_t(d_base);
 
-            // Issue all 3 loads before `simd_sum` / `rsqrt` (`S9`), caching `y_in` in `float4`
-            // registers so `[M, HV, 128]` is read once from DRAM.
+            // Cache `y_in` in `float4` registers so `[M, HV, 128]` is read once from DRAM; load
+            // `z_in` and `norm_w` after `inv_rms` to minimize live registers across `simd_sum`.
             const metal::vec<bfloat, 4> y4 = Loader::loadY4(b, off);
-            const metal::vec<bfloat, 4> z4 = Loader::loadZ4(b, off);
-            const metal::vec<bfloat, 4> nw4 = Loader::loadNormW4(b, d_base);
-
             const float4 yv = float4(float(y4[0]), float(y4[1]), float(y4[2]), float(y4[3]));
 
             float sum_sq = 0.0f;
@@ -176,7 +190,10 @@ struct GdnBf16NormGateCore {
             sum_sq = metal::fma(yv.z, yv.z, sum_sq);
             sum_sq = metal::fma(yv.w, yv.w, sum_sq);
             sum_sq = metal::simd_sum(sum_sq);
-            const float inv_rms = metal::precise::rsqrt(sum_sq / 128.0f + eps);
+            const float inv_rms = metal::precise::rsqrt(sum_sq * (1.0f / 128.0f) + eps);
+
+            const metal::vec<bfloat, 4> z4 = Loader::loadZ4(b, off);
+            const metal::vec<bfloat, 4> nw4 = Loader::loadNormW4(b, d_base);
 
             const metal::vec<bfloat, 4> out4(
                 norm_gate_bf16(yv.x, inv_rms, nw4[0], z4[0]),
@@ -188,17 +205,31 @@ struct GdnBf16NormGateCore {
         } else {
             // Match Stock MLX `rms_single_row<bfloat16_t>` (N_READS=4, 2-level simd_sum over 128-elem
             // simdgroup blocks) for 0-ULP bit-exact reduction order on all `head_dim <= 4096`.
+            // When `head_dim % 4 == 0`, `(off + d0) * 2` is always 8-byte aligned, so a single
+            // base-pointer alignment check safely enables `vec<bfloat, 4>` Pass-1 loads while
+            // preserving 2-byte-aligned fallback views.
             const size_t off = head_idx * size_t(head_dim);
+            const bool vec4_aligned =
+                ((head_dim & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(b.qs__op_y_in) & 7u) == 0u);
             float sg_slot = 0.0f;
             uint g = 0u;
             for (uint base = 0u; base < head_dim; base += 128u, ++g) {
                 const uint d0 = base + (lane << 2);
                 float lane_acc = 0.0f;
+                if (vec4_aligned && (d0 + 4u <= head_dim)) {
+                    const metal::vec<bfloat, 4> y4 = Loader::loadY4(b, off + size_t(d0));
+                    const float4 yv = float4(float(y4[0]), float(y4[1]), float(y4[2]), float(y4[3]));
+                    lane_acc = metal::fma(yv.x, yv.x, lane_acc);
+                    lane_acc = metal::fma(yv.y, yv.y, lane_acc);
+                    lane_acc = metal::fma(yv.z, yv.z, lane_acc);
+                    lane_acc = metal::fma(yv.w, yv.w, lane_acc);
+                } else {
 #pragma clang loop unroll(full)
-                for (uint i = 0u; i < 4u; ++i) {
-                    const uint d = d0 + i;
-                    const float yv = (d < head_dim) ? Loader::loadY(b, off + size_t(d)) : 0.0f;
-                    lane_acc = metal::fma(yv, yv, lane_acc);
+                    for (uint i = 0u; i < 4u; ++i) {
+                        const uint d = d0 + i;
+                        const float yv = (d < head_dim) ? Loader::loadY(b, off + size_t(d)) : 0.0f;
+                        lane_acc = metal::fma(yv, yv, lane_acc);
+                    }
                 }
                 const float sg_sum = metal::simd_sum(lane_acc);
                 if (g < 32u) {
