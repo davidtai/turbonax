@@ -122,7 +122,7 @@ struct QsaScoreDecodeCore {
                 d += simd_shuffle_xor(d, ushort(2));
                 d += simd_shuffle_xor(d, ushort(4));
                 d += simd_shuffle_xor(d, ushort(8));
-                return (!(d <= 0.0f)) ? d : 0.0f;
+                return qs_relu_nan_f32(d);
             };
 
             const bool q_vec = (reinterpret_cast<ulong>(q_buf) & 15ul) == 0ul;
@@ -215,7 +215,7 @@ struct QsaScoreDecodeCore {
                         d += simd_shuffle_xor(d, ushort(2));
                         d += simd_shuffle_xor(d, ushort(4));
                         d += simd_shuffle_xor(d, ushort(8));
-                        sum_r += (!(d <= 0.0f)) ? d : 0.0f;
+                        sum_r += qs_relu_nan_f32(d);
                     }
                     if (lk == 0u) *out_p = sum_r;
                     q_r += 128ul;
@@ -362,7 +362,7 @@ struct QsaScoreDecodeCore {
                     dh += simd_shuffle_xor(dh, ushort(2));
                     dh += simd_shuffle_xor(dh, ushort(4));
                     dh += simd_shuffle_xor(dh, ushort(8));
-                    total += (!(dh <= 0.0f)) ? dh : 0.0f;
+                    total += qs_relu_nan_f32(dh);
                 };
                 accum_head(q_h0);
                 accum_head(q_h0 + h_stride);
