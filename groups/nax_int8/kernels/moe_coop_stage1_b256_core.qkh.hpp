@@ -358,8 +358,8 @@ struct MoeCoopStage1DirectB256Core {
             threadgroup float* sw1 = sw0 + KG * BN;
             threadgroup float* sx = sw1 + KG * BN;
 
-            const int r0_ld = int(tid) / VEC_PER_ROW;
-            const int k_ld = (int(tid) % VEC_PER_ROW) * 16;
+            const int r0_ld = int(tid / uint(VEC_PER_ROW));
+            const int k_ld = int((tid % uint(VEC_PER_ROW)) << 4);
 
             using a_tensor = metal::tensor<threadgroup int8_t, metal::extents<int, BK, BM>, metal::tensor_inline>;
             using mat_i8_t = metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
@@ -381,9 +381,9 @@ struct MoeCoopStage1DirectB256Core {
             if (int(tid) < BM) {
                 rmap_s[tid] = b.qs__op_rmap[size_t(row_s0) + size_t(metal::min(int(tid), tr0 - 1))];
             }
-            for (int i = int(tid); i < KG * BN; i += NT) {
-                const int col = i / KG;
-                const int g_idx = i % KG;
+            for (uint i = tid; i < uint(KG * BN); i += uint(NT)) {
+                const int col = int(i / uint(KG));
+                const int g_idx = int(i % uint(KG));
                 const size_t ws_off = (size_t(ex) * size_t(2 * INTER) + size_t(col_base + col)) * size_t(KG) + size_t(g_idx);
                 sw0[g_idx * BN + col] = b.qs__op_ws_gu[ws_off];
                 sw1[g_idx * BN + col] = b.qs__op_ws_gu[ws_off + size_t(INTER) * size_t(KG)];
@@ -400,9 +400,9 @@ struct MoeCoopStage1DirectB256Core {
             float acc_g[CAP];
             float acc_u[CAP];
 
-            for (int i = int(tid); i < KG * BM; i += NT) {
-                const int b_i = i / BM;
-                const int r = i % BM;
+            for (uint i = tid; i < uint(KG * BM); i += uint(NT)) {
+                const int b_i = int(i / uint(BM));
+                const int r = int(i % uint(BM));
                 sx[b_i * BM + r] = b.qs__op_xs[size_t(b_i) * xs_rows + size_t(rmap_s[r])];
             }
             *reinterpret_cast<threadgroup uint4*>(xa + size_t(r0_ld) * size_t(BK) + size_t(k_ld)) =
@@ -550,7 +550,7 @@ struct MoeCoopStage1DirectB256Core {
             threadgroup uint* rmap_s = reinterpret_cast<threadgroup uint*>(smem + OFF_RMAP);
             threadgroup float* sx_cur = reinterpret_cast<threadgroup float*>(smem + OFF_SX);
 
-            const int f_eff = (tr0 + BM - 1) / BM;
+            const int f_eff = int((uint(tr0) + uint(BM - 1)) / uint(BM));
 
             using a_tensor = metal::tensor<threadgroup int8_t, metal::extents<int, BK, BM>, metal::tensor_inline>;
             using b_tg_tensor = metal::tensor<threadgroup int8_t, metal::extents<int, BK, BN>, metal::tensor_inline>;
@@ -567,16 +567,16 @@ struct MoeCoopStage1DirectB256Core {
             const bool hfull = (hm == TNX_FULL_MASK(CAP));
 
 #pragma clang loop unroll(full)
-            for (int i = int(tid); i < KG * BN; i += NT) {
-                const int col = i / KG;
-                const int g_idx = i % KG;
+            for (uint i = tid; i < uint(KG * BN); i += uint(NT)) {
+                const int col = int(i / uint(KG));
+                const int g_idx = int(i % uint(KG));
                 const size_t ws_off = (size_t(ex) * size_t(2 * INTER) + size_t(col_base + col)) * size_t(KG) + size_t(g_idx);
                 sw0[g_idx * BN + col] = b.qs__op_ws_gu[ws_off];
                 sw1[g_idx * BN + col] = b.qs__op_ws_gu[ws_off + size_t(INTER) * size_t(KG)];
             }
-            if (int(tid) < F * BM) {
-                const int f = int(tid) / BM;
-                const int r = int(tid) % BM;
+            if (tid < uint(F * BM)) {
+                const int f = int(tid / uint(BM));
+                const int r = int(tid % uint(BM));
                 const int tr_f = metal::clamp(tr0 - f * BM, 0, BM);
                 if (tr_f > 0) {
                     rmap_s[tid] = b.qs__op_rmap[size_t(row_s0 + f * BM) + size_t(metal::min(r, tr_f - 1))];
@@ -585,8 +585,8 @@ struct MoeCoopStage1DirectB256Core {
                 }
             }
 
-            const int r0_ld = int(tid) / VEC_PER_ROW;
-            const int k_ld = (int(tid) % VEC_PER_ROW) * 16;
+            const int r0_ld = int(tid / uint(VEC_PER_ROW));
+            const int k_ld = int((tid % uint(VEC_PER_ROW)) << 4);
 
             const uint c_in_row = tid & 7u;
             const uint r_w = tid >> 3;

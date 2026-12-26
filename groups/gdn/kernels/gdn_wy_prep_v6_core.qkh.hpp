@@ -319,10 +319,10 @@ struct GdnWyPrepV6Core {
         const int b = (int)QS_BLOCK_IDX_Z();
         const uint sg = QS_HW_WARP_ID();
         const uint lane = QS_HW_LANE_ID();
-        const int tid = int(sg * 32u + lane);
+        const uint tid = sg * 32u + lane;
 
         const int S = (int)p.qs__op_seq_len;
-        const int n_chunks = (S + (BT - 1)) / BT;
+        const int n_chunks = int((p.qs__op_seq_len + uint(BT - 1)) >> 6);
         const int S_qk = n_chunks * BT;
         const float qk_eps = as_type<float>(InLoader::kEpsBits);
         const bfloat q_sc = InLoader::loadQScale(b_args);
@@ -553,7 +553,7 @@ struct GdnWyPrepV6Core {
         float m1_gc = 0.0f, m1_bt = 0.0f, m1_en = 0.0f, m1_elb = 0.0f;
         int m1_ok = 1;
         if constexpr (GQA >= 2) {
-            if (tid < 64) {
+            if (tid < 64u) {
                 m1_gc = smem.wy.meta[1].g_cum_s[tid];
                 m1_bt = smem.wy.meta[1].beta_s[tid];
                 m1_en = smem.wy.meta[1].exp_neg_s[tid];
@@ -566,12 +566,12 @@ struct GdnWyPrepV6Core {
             const int hv = hk * GQA + gqa_i;
             const size_t ch_base = (((size_t(b) * size_t(HV) + size_t(hv)) * size_t(n_chunks) + size_t(c)) * 64u) * 128u;
             if (gqa_i == 1) {
-                if (tid < 64) {
+                if (tid < 64u) {
                     smem.wy.meta[0].g_cum_s[tid] = m1_gc;
                     smem.wy.meta[0].beta_s[tid] = m1_bt;
                     smem.wy.meta[0].exp_neg_s[tid] = m1_en;
                     smem.wy.meta[0].exp_lb_s[tid] = m1_elb;
-                    if (tid == 0) smem.wy.meta[0].ok_flag = m1_ok;
+                    if (tid == 0u) smem.wy.meta[0].ok_flag = m1_ok;
                 }
                 metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             } else if (gqa_i >= 2 || (GQA > 2 && gqa_i == 0)) {
@@ -621,8 +621,8 @@ struct GdnWyPrepV6Core {
 
             // Step 0: 4x4 -> 8x8 diagonal inverse in SIMD shuffles.
             {
-                const int pair = int(sg) / 4;
-                const int b8 = (int(sg) % 4) * 8;
+                const uint pair = sg >> 2;
+                const int b8 = int((sg & 3u) << 3);
                 threadgroup float* blk = smem.wy.top.f_blk[pair];
                 const bool hi = (lane >= 16u);
                 const uint l16 = lane & 15u;
@@ -672,11 +672,11 @@ struct GdnWyPrepV6Core {
 
             // Step 1: 8x8 -> 16x16.
             {
-                const int pair = tid / 128;
-                const int lid = tid % 128;
-                const int sub = (lid / 64) * 16;
-                const int r = (lid % 64) / 8;
-                const int cc = lid % 8;
+                const uint pair = tid >> 7;
+                const uint lid = tid & 127u;
+                const int sub = int((lid >> 6) << 4);
+                const int r = int((lid & 63u) >> 3);
+                const int cc = int(lid & 7u);
                 threadgroup float* blk = smem.wy.top.f_blk[pair];
                 float s = 0.0f;
                 for (int kk = 0; kk <= r; ++kk) {
@@ -694,14 +694,14 @@ struct GdnWyPrepV6Core {
 
             // Step 2 (WY_STEP2_NAX == 0): 16x16 -> 32x32 in f32 SMEM.
             {
-                const int pair = tid / 128;
-                const int lid = tid % 128;
+                const uint pair = tid >> 7;
+                const uint lid = tid & 127u;
                 threadgroup float* blk = smem.wy.top.f_blk[pair];
 #pragma clang loop unroll(full)
-                for (int e = 0; e < 2; ++e) {
-                    const int idx = lid + e * 128;
-                    const int r = idx / 16;
-                    const int cc = idx % 16;
+                for (uint e = 0u; e < 2u; ++e) {
+                    const uint idx = lid + (e << 7);
+                    const int r = int(idx >> 4);
+                    const int cc = int(idx & 15u);
                     float s = 0.0f;
                     for (int kk = 0; kk <= r; ++kk) {
                         s = metal::fma(blk[(16 + r) * F_STR + (16 + kk)], blk[(16 + kk) * F_STR + cc], s);
@@ -710,10 +710,10 @@ struct GdnWyPrepV6Core {
                 }
                 metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 #pragma clang loop unroll(full)
-                for (int e = 0; e < 2; ++e) {
-                    const int idx = lid + e * 128;
-                    const int r = idx / 16;
-                    const int cc = idx % 16;
+                for (uint e = 0u; e < 2u; ++e) {
+                    const uint idx = lid + (e << 7);
+                    const int r = int(idx >> 4);
+                    const int cc = int(idx & 15u);
                     float s = 0.0f;
                     for (int kk = cc; kk < 16; ++kk) {
                         s = metal::fma(blk[r * F_STR + (16 + kk)], blk[kk * F_STR + cc], s);
@@ -724,8 +724,8 @@ struct GdnWyPrepV6Core {
             }
 
             // Step 3: pack T00/T11 into bf16 and compute T10 = -(T11 @ L10) @ T00 via NAX 32x32.
-            const int r_s3 = tid / 8;
-            const int c4_s3 = (tid % 8) * 4;
+            const int r_s3 = int(tid >> 3);
+            const int c4_s3 = int((tid & 7u) << 2);
             const bool upper_zero = ((r_s3 & ~3) < c4_s3);
             const float4 f0 = upper_zero ? float4(0.0f) : *reinterpret_cast<const threadgroup float4*>(smem.wy.top.f_blk[0] + r_s3 * F_STR + c4_s3);
             const float4 f1 = upper_zero ? float4(0.0f) : *reinterpret_cast<const threadgroup float4*>(smem.wy.top.f_blk[1] + r_s3 * F_STR + c4_s3);

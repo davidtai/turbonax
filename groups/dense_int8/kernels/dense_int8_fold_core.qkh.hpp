@@ -183,7 +183,7 @@ struct DenseInt8FoldCore {
             const int n0 = tn * BN;
             const int rows = metal::min(BM, m_rows - m0);
             const int cols = metal::min(BN, n_cols - n0);
-            const int tid = int(QS_HW_WARP_ID()) * 32 + int(QS_HW_LANE_ID());
+            const uint tid = QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID();
 
             threadgroup float* sx = reinterpret_cast<threadgroup float*>(smem_raw);
             threadgroup float* sw = sx + SG_B * BM;
@@ -233,7 +233,7 @@ struct DenseInt8FoldCore {
             const int n0 = tn * BN;
             const int rows = metal::min(BM, m_rows - m0);
             const int cols = metal::min(BN, n_cols - n0);
-            const int tid = int(QS_HW_WARP_ID()) * 32 + int(QS_HW_LANE_ID());
+            const uint tid = QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID();
 
             threadgroup float* sx = reinterpret_cast<threadgroup float*>(smem_raw);
             threadgroup float* sw = sx + SG_B * BM;
