@@ -150,8 +150,7 @@ struct QsaPrefillVmScaleBf16Store {
             + (size_t)kvh * (size_t)vm_s1 + (size_t)(dh * DH_DIM_P) * (size_t)vm_s2;
         device bfloat* out_base = reinterpret_cast<device bfloat*>(b.qs__op_out);
         auto load_vm = [&](int col) __attribute__((always_inline)) -> float {
-            const float v = vm_ptr[(size_t)col * (size_t)vm_s2];
-            return ((v > 1e-20f) || !(v >= -FLT_MAX)) ? v : 1e-20f;
+            return qs_floor_nonfinite_f32(vm_ptr[(size_t)col * (size_t)vm_s2], 1e-20f);
         };
         auto write_ch = [&](device bfloat* o_ptr, int col, float4 vals, float rr) __attribute__((always_inline)) {
             const float4 vm4 = float4(
