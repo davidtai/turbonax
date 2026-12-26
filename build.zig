@@ -661,6 +661,30 @@ pub fn build(b: *std.Build) void {
     run_pr1_gpu.has_side_effects = true;
     gpu_pr1_gate_step.dependOn(&run_pr1_gpu.step);
 
+    const router_sort_gpu_parity_test = addStrictTest(b, .{
+        .name = "turbonax-router-sort-served-parity",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-router-sort-parity:"},
+    });
+    const gpu_router_sort_compile_step = b.step("gpu-router-sort-compile", "Compile PR 7 decode router/sort GPU parity gate");
+    gpu_router_sort_compile_step.dependOn(&b.addInstallArtifact(router_sort_gpu_parity_test, .{}).step);
+    const gpu_router_sort_parity_step = b.step("gpu-router-sort-parity", "Run PR 7 decode router/sort GPU 0-ULP parity + stock ties + CPU oracle + GPU mutants (no timing)");
+    const run_router_sort_parity = b.addRunArtifact(router_sort_gpu_parity_test);
+    run_router_sort_parity.has_side_effects = true;
+    gpu_router_sort_parity_step.dependOn(&run_router_sort_parity.step);
+
+    const prefill_router_sort_gpu_parity_test = addStrictTest(b, .{
+        .name = "turbonax-prefill-router-sort-served-parity",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-prefill-router-sort-parity:"},
+    });
+    const gpu_prefill_router_sort_compile_step = b.step("gpu-prefill-router-sort-compile", "Compile PR 8 prefill router/sort GPU parity gate");
+    gpu_prefill_router_sort_compile_step.dependOn(&b.addInstallArtifact(prefill_router_sort_gpu_parity_test, .{}).step);
+    const gpu_prefill_router_sort_parity_step = b.step("gpu-prefill-router-sort-parity", "Run PR 8 prefill router/sort GPU 0-ULP parity + CPU oracles + GPU mutants (no timing)");
+    const run_prefill_router_sort_parity = b.addRunArtifact(prefill_router_sort_gpu_parity_test);
+    run_prefill_router_sort_parity.has_side_effects = true;
+    gpu_prefill_router_sort_parity_step.dependOn(&run_prefill_router_sort_parity.step);
+
     const gdn_gpu_parity_test = addStrictTest(b, .{
         .name = "turbonax-gdn-served-parity",
         .root_module = pr1_gate_mod,
