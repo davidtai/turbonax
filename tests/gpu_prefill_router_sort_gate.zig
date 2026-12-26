@@ -211,6 +211,18 @@ fn fillSplitNSoftmaxLogitsF32(
     var tmp_t: BranchTracker(RouterLogitBranch) = .{};
     harness.fillRouterLogitsF32(base_row_buf, m_rows, e_cnt, 8, seed, .adversarial_all_edges, &tmp_t);
 
+    // Row 5 (qwen4#31 acceptance row): 7 experts at 4.0, rest at -10.0, with neighbouring BF16
+    // logits 0x3F02 (0.5078125) at expert 10 and 0x3F01 (0.50390625) at expert 200. Both round
+    // to identical BF16 softmax probability (~0.004303), so highest index (200) must win 8th place.
+    // All values are exact dyadic floats so `v / 4` folds back bit-identically for `split_k == 4`.
+    if (m_rows >= 6) {
+        const r5 = base_row_buf[5 * e_cnt .. 6 * e_cnt];
+        @memset(r5, -10.0);
+        for (0..7) |e| r5[e] = 4.0;
+        r5[10] = bf16BitsToF32(0x3F02);
+        r5[200] = bf16BitsToF32(0x3F01);
+    }
+
     if (split_k == 1) {
         @memcpy(dst[0 .. m_rows * e_cnt], base_row_buf);
     } else {
@@ -791,22 +803,31 @@ fn runPrefillRouterF64OracleCheck(
 
         var denom: f64 = 0.0;
         for (logits) |v| denom += @exp(v - max_l);
+        var probs_bf: [e_cnt]u16 = undefined;
+        for (0..e_cnt) |e| {
+            // Metal `fast::exp` flushes subnormal f32 (< 2^-126) to 0.0f on Apple GPUs.
+            var bits = harness.f32ToBf16Bits(@floatCast(@exp(logits[e] - max_l) / denom));
+            if ((bits & 0x7F80) == 0) bits = 0;
+            probs_bf[e] = bits;
+        }
         var used: [e_cnt]bool = @splat(false);
         var top_idx: [nk]u32 = undefined;
         var top_w: [nk]f64 = undefined;
         var tot_w: f64 = 0.0;
         for (0..nk) |k_i| {
-            var best_v: f64 = -std.math.inf(f64);
+            var best_bits: u16 = 0;
             var best_e: usize = 0;
+            var found = false;
             for (0..e_cnt) |e| {
-                if (!used[e] and logits[e] >= best_v) {
-                    best_v = logits[e];
+                if (!used[e] and (!found or probs_bf[e] >= best_bits)) {
+                    best_bits = probs_bf[e];
                     best_e = e;
+                    found = true;
                 }
             }
             used[best_e] = true;
             top_idx[k_i] = @intCast(best_e);
-            top_w[k_i] = @exp(best_v - max_l) / denom;
+            top_w[k_i] = @exp(logits[best_e] - max_l) / denom;
             tot_w += top_w[k_i];
         }
         const inv_tot = if (tot_w > 0.0) 1.0 / tot_w else 0.0;
@@ -1421,17 +1442,20 @@ fn compareSplitNSoftmaxShape(
     };
     try verifyAllOutputsExact(&outs, "splitn_softmax");
 
-    // Verify adversarial rows on M >= 4: row 0 = -50 tie (255..248), row 1 = -inf clamp tail (E-1),
+    // Verify adversarial rows on M >= 4: row 0 = -50 tie (255..248), row 1 = -inf tail (prob=0 -> 255, 253),
     // row 2 = all-NaN clamp (E-1), row 3 = 4-way tie ({255, 49, 17, 0}).
     const got_i = inds2.view.hostSlice(u32).?;
     for (0..8) |k_i| try std.testing.expectEqual(@as(u32, @intCast(255 - k_i)), got_i[k_i]);
     try std.testing.expectEqual(@as(u32, 255), got_i[8 + 6]);
-    try std.testing.expectEqual(@as(u32, 255), got_i[8 + 7]);
+    try std.testing.expectEqual(@as(u32, 253), got_i[8 + 7]);
     for (0..8) |k_i| try std.testing.expectEqual(@as(u32, 255), got_i[16 + k_i]);
     try std.testing.expectEqual(@as(u32, 255), got_i[24 + 0]);
     try std.testing.expectEqual(@as(u32, 49), got_i[24 + 1]);
     try std.testing.expectEqual(@as(u32, 17), got_i[24 + 2]);
     try std.testing.expectEqual(@as(u32, 0), got_i[24 + 3]);
+    if (m_rows >= 6) {
+        try std.testing.expectEqual(@as(u32, 200), got_i[40 + 7]);
+    }
 
     const sg = speed_gate orelse return;
     const Ctx = struct { c: *qs.Context, v1p: *const V1Compiled, ins: [4]qs.Tensor, outs1: [3]qs.Tensor, outs2: [3]qs.Tensor, split_k: u32, grid: [3]u32, tg: [3]u32 };
@@ -2172,8 +2196,8 @@ fn runAllCoreMathGpuMutants(
                     .patch = .{
                         .name = "L132_topk_tie_break",
                         .site_class = .tie_break,
-                        .needle = "        if (m7 >= best) { best = m7; bslot = 7u; }",
-                        .replacement = "        if (m7 > best) { best = m7; bslot = 7u; }",
+                        .needle = "        const uint best = metal::simd_max(metal::max(b01, b23));",
+                        .replacement = "        const uint best_hi = metal::simd_max(metal::max(b01, b23)) & ~255u; const uint l01 = metal::min(metal::min((k0 & ~255u) == best_hi ? k0 : 0xFFFFFFFFu, (k1 & ~255u) == best_hi ? k1 : 0xFFFFFFFFu), metal::min((k2 & ~255u) == best_hi ? k2 : 0xFFFFFFFFu, (k3 & ~255u) == best_hi ? k3 : 0xFFFFFFFFu)); const uint l23 = metal::min(metal::min((k4 & ~255u) == best_hi ? k4 : 0xFFFFFFFFu, (k5 & ~255u) == best_hi ? k5 : 0xFFFFFFFFu), metal::min((k6 & ~255u) == best_hi ? k6 : 0xFFFFFFFFu, (k7 & ~255u) == best_hi ? k7 : 0xFFFFFFFFu)); const uint best = metal::simd_min(metal::min(l01, l23));",
                     },
                     .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 4 }},
                     .unchanged_outputs = &.{2},
@@ -2406,8 +2430,8 @@ fn runAllCoreMathGpuMutants(
                 .patch = .{
                     .name = "L301_topk_tie_break",
                     .site_class = .tie_break,
-                    .needle = "        if (m7 >= best) { best = m7; bslot = 7u; }",
-                    .replacement = "        if (m7 > best) { best = m7; bslot = 7u; }",
+                    .needle = "        const uint best = metal::simd_max(metal::max(b01, b23));",
+                    .replacement = "        const uint best_hi = metal::simd_max(metal::max(b01, b23)) & ~255u; const uint l01 = metal::min(metal::min((k0 & ~255u) == best_hi ? k0 : 0xFFFFFFFFu, (k1 & ~255u) == best_hi ? k1 : 0xFFFFFFFFu), metal::min((k2 & ~255u) == best_hi ? k2 : 0xFFFFFFFFu, (k3 & ~255u) == best_hi ? k3 : 0xFFFFFFFFu)); const uint l23 = metal::min(metal::min((k4 & ~255u) == best_hi ? k4 : 0xFFFFFFFFu, (k5 & ~255u) == best_hi ? k5 : 0xFFFFFFFFu), metal::min((k6 & ~255u) == best_hi ? k6 : 0xFFFFFFFFu, (k7 & ~255u) == best_hi ? k7 : 0xFFFFFFFFu)); const uint best = metal::simd_min(metal::min(l01, l23));",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 4 }},
                 .unchanged_outputs = &.{2},
@@ -2428,8 +2452,8 @@ fn runAllCoreMathGpuMutants(
                 .patch = .{
                     .name = "L752_topk_tie_break",
                     .site_class = .tie_break,
-                    .needle = "        if (m7 >= best) { best = m7; bslot = 7u; }",
-                    .replacement = "        if (m7 > best) { best = m7; bslot = 7u; }",
+                    .needle = "        const uint best = metal::simd_max(metal::max(b01, b23));",
+                    .replacement = "        const uint best_hi = metal::simd_max(metal::max(b01, b23)) & ~255u; const uint l01 = metal::min(metal::min((k0 & ~255u) == best_hi ? k0 : 0xFFFFFFFFu, (k1 & ~255u) == best_hi ? k1 : 0xFFFFFFFFu), metal::min((k2 & ~255u) == best_hi ? k2 : 0xFFFFFFFFu, (k3 & ~255u) == best_hi ? k3 : 0xFFFFFFFFu)); const uint l23 = metal::min(metal::min((k4 & ~255u) == best_hi ? k4 : 0xFFFFFFFFu, (k5 & ~255u) == best_hi ? k5 : 0xFFFFFFFFu), metal::min((k6 & ~255u) == best_hi ? k6 : 0xFFFFFFFFu, (k7 & ~255u) == best_hi ? k7 : 0xFFFFFFFFu)); const uint best = metal::simd_min(metal::min(l01, l23));",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 4 }},
                 .unchanged_outputs = &.{2},

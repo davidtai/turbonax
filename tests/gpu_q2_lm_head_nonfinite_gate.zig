@@ -696,7 +696,27 @@ test "gpu-q2-nonfinite: Pass-2 Q2Top32RerankBlkCore propagates Pass-1 and Pass-2
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try std.testing.expect(!scanOutVNonFinite(ov.hostSlice(f32).?, m_rows, num_tgs, vocab, 128));
+        // TG 4 (all 128 rows masked) and tail-TG padding slots (`rem=1`, slots 1..3) MUST emit
+        // legitimate -INFINITY / vocab; every other valid slot (including TG 0 where only poisoned
+        // row 37 is masked) MUST remain strictly finite across all `m_rows`.
+        const ov_sl = ov.hostSlice(f32).?;
+        const oi_sl = oi.hostSlice(i32).?;
+        const rem = vocab % 128;
+        const row_stride: usize = @as(usize, num_tgs) * 4;
+        for (0..m_rows) |r| {
+            for (0..num_tgs) |tg| {
+                const valid_slots: usize = if (tg + 1 == num_tgs and rem > 0 and rem < 4) @as(usize, rem) else 4;
+                for (0..4) |slot| {
+                    const idx = r * row_stride + tg * 4 + slot;
+                    if (tg == 4 or slot >= valid_slots) {
+                        try std.testing.expect(std.math.isNegativeInf(ov_sl[idx]));
+                        try std.testing.expectEqual(@as(i32, @intCast(vocab)), oi_sl[idx]);
+                    } else {
+                        try std.testing.expect(std.math.isFinite(ov_sl[idx]));
+                    }
+                }
+            }
+        }
         for (top_lps.hostSlice(f32).?) |lp| try std.testing.expect(std.math.isFinite(lp));
         for (top_ids.hostSlice(i32).?) |tid| try std.testing.expect(tid >= 0 and tid < @as(i32, @intCast(vocab)));
         for (top_ids_nolse.hostSlice(i32).?) |tid| try std.testing.expect(tid >= 0 and tid < @as(i32, @intCast(vocab)));
