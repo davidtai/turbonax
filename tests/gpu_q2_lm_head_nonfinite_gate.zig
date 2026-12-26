@@ -622,7 +622,8 @@ test "gpu-q2-nonfinite: Pass-2 Q2Top32RerankBlkCore propagates Pass-1 and Pass-2
         for (top_lps.hostSlice(f32).?) |lp| try std.testing.expect(std.math.isFinite(lp));
         for (top_ids.hostSlice(i32).?) |tid| try std.testing.expect(tid >= 0 and tid < @as(i32, @intCast(vocab)));
         for (top_ids_nolse.hostSlice(i32).?) |tid| try std.testing.expect(tid >= 0 and tid < @as(i32, @intCast(vocab)));
-        const cand_id_hit: usize = @intCast(top_ids.hostSlice(i32).?[0]);
+        // Pick from nolse_k16's winner so the candidate is guaranteed to be in both Pass-1 top-16 and top-32.
+        const cand_id_hit: usize = @intCast(top_ids_nolse.hostSlice(i32).?[0]);
 
         // 2. Pass-2-only non-finite: Pass-1 is 100% finite; plant NaN, +Inf, direct active -Inf,
         //    and exact f32-to-bf16 overflow (0x7F7F8000 = 3.3961514e38, finite f32 -> bf16 +Inf).
@@ -735,7 +736,11 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
 
         const nax_patches = [_][3][]const u8{
             .{ "m1_nax_row_nf", "row_nf = 1u;", "row_nf = 0u;" },
-            .{ "m2_nax_poison_slot", "const bool poison_slot = tg_row_nonfinite && (lane == 0u);", "const bool poison_slot = false;" },
+            .{
+                "m2_nax_poison_slot",
+                "const bool poison_slot = tg_row_nonfinite && (lane == 0u);\n                b.qs__op_out_v[base_k + size_t(lane)] = poison_slot ? NAN : top_v;",
+                "const bool poison_slot = false;\n                b.qs__op_out_v[base_k + size_t(lane)] = poison_slot ? NAN : top_v;",
+            },
         };
         for (nax_patches) |mp| {
             const patched = try applyUniquePatch(allocator, q2.q2_nax_smallm_lse0_bundle.msl_source.?, mp[0], mp[1], mp[2]);
@@ -773,7 +778,11 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
         const gemv_patches = [_][3][]const u8{
             .{ "m3_gemv_idx_sentinel", "idx_ = -1;", "idx_ = VOCAB;" },
             .{ "m4_gemv_id_lt_zero", "if (id < 0) {", "if (false && id < 0) {" },
-            .{ "m5_gemv_poison_slot", "const bool poison_slot = tg_row_nonfinite && (lane == 0u);", "const bool poison_slot = false;" },
+            .{
+                "m5_gemv_poison_slot",
+                "const bool poison_slot = tg_row_nonfinite && (lane == 0u);\n                b.qs__op_out_v[base_k + size_t(lane)] = poison_slot ? NAN : top_v_0;",
+                "const bool poison_slot = false;\n                b.qs__op_out_v[base_k + size_t(lane)] = poison_slot ? NAN : top_v_0;",
+            },
         };
         for (gemv_patches) |mp| {
             const patched = try applyUniquePatch(allocator, q2.q2_gemv_bm1_lse0_bundle.msl_source.?, mp[0], mp[1], mp[2]);
@@ -826,16 +835,18 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
         const p2_nolse_spec: q2.Q2RerankBlkSpec = .{ .m_rows = m_rows, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .num_tgs = num_tgs, .topk = 1, .need_lse = false };
 
         const clean_lse = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_rerank_blk_lse_bundle);
+        const clean_k16_init = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_rerank_blk_nolse_k16_bundle);
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             try q2.encodeQ2GemvTop32WithPso(&enc, p1_pso, p1_spec, x_f16, wq_q2, ws_q2, wb_q2, mask, ov, oi, om, os);
             enc.memoryBarrierBuffers();
             try q2.encodeQ2RerankBlkWithPso(&enc, clean_lse, p2_lse_spec, x_f16, wq_h8, ws_h8, ov, oi, om, os, top_ids, top_lps);
+            try q2.encodeQ2RerankBlkWithPso(&enc, clean_k16_init, p2_nolse_spec, x_f16, wq_h8, ws_h8, ov, oi, null, null, top_ids_nolse, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
-        const cand0: usize = @intCast(top_ids.hostSlice(i32).?[0]);
+        const cand0: usize = @intCast(top_ids_nolse.hostSlice(i32).?[0]);
 
         // Mutant 6: single-site `:872` LSE `out_max`/`out_sum` non-finite check (poison ONLY `om[0]` = NaN
         //           while `ov` stays 100% finite so `:924` does not fire; clean catches it, mutant misses it!)
