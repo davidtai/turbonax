@@ -235,8 +235,8 @@ test "gpu-gdn-1disp-grid-parity: decode_1disp split4 (128 TGs) 0-ULP vs 1-disp (
                 .patch = .{
                     .name = "d1d_split4_delta_beta",
                     .site_class = .sign_or_scale,
-                    .needle = "Store::storeYOut4(b, b_idx, TL, t, hv_idx, dv_base, metal::vec<bfloat, 4>(y0, y1, y2, y3));",
-                    .replacement = "Store::storeYOut4(b, b_idx, TL, t, hv_idx, dv_base, metal::vec<bfloat, 4>(bfloat(float(y0) + 0.5f), y1, y2, y3));",
+                    .needle = "Store::storeYOut4At(y_out_b, t, metal::vec<bfloat, 4>(y0, y1, y2, y3));",
+                    .replacement = "Store::storeYOut4At(y_out_b, t, metal::vec<bfloat, 4>(bfloat(float(y0) + 0.5f), y1, y2, y3));",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 64 }},
                 .unchanged_outputs = &.{ 1, 2 },

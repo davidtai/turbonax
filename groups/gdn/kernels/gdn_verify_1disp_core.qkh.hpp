@@ -111,6 +111,134 @@ struct GdnVerify1DispSplitYBf16Store {
 namespace qs_cores {
 
 struct GdnVerify1DispCore {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE float split_run_sub_ab(
+        const device bfloat* xr,
+        const device bfloat* w_col,
+        uint w_str,
+        uint sub_chunk,
+        uint c_idx
+    ) {
+        float acc = 0.0f;
+        const uint k_start = c_idx * sub_chunk;
+        const uint k_end = k_start + sub_chunk;
+        for (uint k = k_start; k < k_end; k += 4u) {
+            const metal::vec<bfloat, 4> x4 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(xr + k);
+            const device bfloat* wk = w_col + k * w_str;
+#pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+                const float xv = float(x4[r]);
+                const float wv = float(wk[r * w_str]);
+                acc = metal::fma(xv, wv, acc);
+            }
+        }
+        return acc;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> split_load_tap4(
+        const device bfloat* conv_state_b,
+        const device bfloat* qkv_b,
+        uint c_dim,
+        uint qs_stride,
+        int w_row,
+        uint ch_base
+    ) {
+        return (w_row < 3)
+            ? *reinterpret_cast<const device metal::vec<bfloat, 4>*>(conv_state_b + size_t(w_row) * size_t(c_dim) + ch_base)
+            : *reinterpret_cast<const device metal::vec<bfloat, 4>*>(qkv_b + size_t(w_row - 3) * size_t(qs_stride) + ch_base);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE bfloat split_conv_silu_elem(
+        const device bfloat* conv_w,
+        uint ch_base,
+        uint i,
+        metal::vec<bfloat, 4> tap0,
+        metal::vec<bfloat, 4> tap1,
+        metal::vec<bfloat, 4> tap2,
+        metal::vec<bfloat, 4> tap3
+    ) {
+        const metal::vec<bfloat, 4> cw = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(
+            conv_w + size_t(ch_base + i) * 4u);
+        float acc = 0.0f;
+        acc += float(tap0[i]) * float(cw[0]);
+        acc += float(tap1[i]) * float(cw[1]);
+        acc += float(tap2[i]) * float(cw[2]);
+        acc += float(tap3[i]) * float(cw[3]);
+        const bfloat conv = bfloat(acc);
+        const bfloat ac = bfloat(metal::fabs(float(conv)));
+        const bfloat sy = bfloat(1) / (bfloat(1) + bfloat(metal::exp(float(ac))));
+        const bfloat sig = (conv < bfloat(0)) ? sy : (bfloat(1) - sy);
+        return conv * sig;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE bfloat split_conv_silu_qk_elem(
+        const device bfloat* conv_w,
+        uint ch_base,
+        uint i,
+        metal::vec<bfloat, 4> tap0,
+        metal::vec<bfloat, 4> tap1,
+        metal::vec<bfloat, 4> tap2,
+        metal::vec<bfloat, 4> tap3,
+        thread float& sumsq
+    ) {
+        const bfloat act_v = split_conv_silu_elem(conv_w, ch_base, i, tap0, tap1, tap2, tap3);
+        const float vf = float(act_v);
+        sumsq += vf * vf;
+        return act_v;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float4 split_load_st4(
+        const device bfloat* state_in_b,
+        uint hv_idx,
+        uint dv_base,
+        uint lane,
+        uint r_off
+    ) {
+        const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + r_off)) * 128u + size_t(lane) * 4u;
+        const metal::vec<bfloat, 4> s4 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(state_in_b + base);
+        return float4(float(s4[0]), float(s4[1]), float(s4[2]), float(s4[3]));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE bfloat split_step_row(
+        thread float4& st,
+        float vt_r,
+        float4 kk,
+        float4 qq,
+        float g,
+        float beta
+    ) {
+        float kv_mem = 0.0f;
+        st.x = st.x * g; kv_mem += st.x * kk.x;
+        st.y = st.y * g; kv_mem += st.y * kk.y;
+        st.z = st.z * g; kv_mem += st.z * kk.z;
+        st.w = st.w * g; kv_mem += st.w * kk.w;
+        kv_mem = metal::simd_sum(kv_mem);
+        const float delta = (vt_r - kv_mem) * beta;
+        float out = 0.0f;
+        st.x = st.x + kk.x * delta; out += st.x * qq.x;
+        st.y = st.y + kk.y * delta; out += st.y * qq.y;
+        st.z = st.z + kk.z * delta; out += st.z * qq.z;
+        st.w = st.w + kk.w * delta; out += st.w * qq.w;
+        out = metal::simd_sum(out);
+        const metal::vec<bfloat, 4> sr = metal::vec<bfloat, 4>(bfloat(st.x), bfloat(st.y), bfloat(st.z), bfloat(st.w));
+        st = float4(float(sr[0]), float(sr[1]), float(sr[2]), float(sr[3]));
+        return bfloat(out);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void split_store_st4(
+        device bfloat* state_out_b,
+        uint hv_idx,
+        uint dv_base,
+        uint lane,
+        uint r_off,
+        float4 st
+    ) {
+        const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + r_off)) * 128u + size_t(lane) * 4u;
+        *reinterpret_cast<device metal::vec<bfloat, 4>*>(state_out_b + base) =
+            metal::vec<bfloat, 4>(bfloat(st.x), bfloat(st.y), bfloat(st.z), bfloat(st.w));
+    }
+#endif
+
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
         typedef typename Binding::in_t::Impl InLoader;
@@ -790,54 +918,38 @@ struct GdnVerify1DispCore {
                 const uint is_b = lane >> 4;
                 const uint sub_chunk = k_dim >> 7;
                 const device bfloat* xr = x_in_b + size_t(sg_t) * size_t(k_dim);
-                const size_t w_str = size_t(2 * HV);
-                const size_t h_col = size_t(hv_idx) + (is_b != 0u ? size_t(HV) : 0ul);
-
-                auto run_sub = [&](uint c_idx) __attribute__((always_inline)) -> float {
-                    float acc = 0.0f;
-                    const uint k_start = c_idx * sub_chunk;
-                    const uint k_end = k_start + sub_chunk;
-                    for (uint k = k_start; k < k_end; k += 4u) {
-                        const vec<bfloat, 4> x4 = *reinterpret_cast<const device vec<bfloat, 4>*>(xr + k);
-#pragma clang loop unroll(full)
-                        for (int r = 0; r < 4; ++r) {
-                            const float xv = float(x4[r]);
-                            const float wv = float(w_ab[size_t(k + uint(r)) * w_str + h_col]);
-                            acc = fma(xv, wv, acc);
-                        }
-                    }
-                    return acc;
-                };
+                const uint w_str = uint(2 * HV);
+                const device bfloat* w_col = w_ab + (hv_idx + (is_b != 0u ? uint(HV) : 0u));
 
                 float acc = 0.0f;
                 if constexpr (N_K_SG == 4) {
                     const uint c0 = (k_sg * 16u + slot16) * 2u;
-                    const float e0 = run_sub(c0 + 0u);
-                    const float e1 = run_sub(c0 + 1u);
+                    const float e0 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 0u);
+                    const float e1 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 1u);
                     {
 #pragma clang fp reassociate(off)
                         acc = e0 + e1;
                     }
                 } else if constexpr (N_K_SG == 2) {
                     const uint c0 = (k_sg * 16u + slot16) * 4u;
-                    const float p0 = run_sub(c0 + 0u);
-                    const float p1 = run_sub(c0 + 1u);
-                    const float p2 = run_sub(c0 + 2u);
-                    const float p3 = run_sub(c0 + 3u);
+                    const float p0 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 0u);
+                    const float p1 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 1u);
+                    const float p2 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 2u);
+                    const float p3 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 3u);
                     {
 #pragma clang fp reassociate(off)
                         acc = (p0 + p1) + (p2 + p3);
                     }
                 } else {
                     const uint c0 = slot16 * 8u;
-                    const float p0 = run_sub(c0 + 0u);
-                    const float p1 = run_sub(c0 + 1u);
-                    const float p2 = run_sub(c0 + 2u);
-                    const float p3 = run_sub(c0 + 3u);
-                    const float p4 = run_sub(c0 + 4u);
-                    const float p5 = run_sub(c0 + 5u);
-                    const float p6 = run_sub(c0 + 6u);
-                    const float p7 = run_sub(c0 + 7u);
+                    const float p0 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 0u);
+                    const float p1 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 1u);
+                    const float p2 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 2u);
+                    const float p3 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 3u);
+                    const float p4 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 4u);
+                    const float p5 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 5u);
+                    const float p6 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 6u);
+                    const float p7 = split_run_sub_ab(xr, w_col, w_str, sub_chunk, c0 + 7u);
                     {
 #pragma clang fp reassociate(off)
                         acc = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
@@ -866,23 +978,21 @@ struct GdnVerify1DispCore {
                 if (jc < 2) {
                     const uint cb = (jc == 0) ? (hk_idx * 128u) : (uint(HK * 128) + hk_idx * 128u);
                     const uint ch_base = cb + lane * 4u;
-                    auto load_tap = [&](int w_row) __attribute__((always_inline)) -> vec<bfloat, 4> {
-                        return (w_row < 3)
-                            ? *reinterpret_cast<const device vec<bfloat, 4>*>(conv_state_b + size_t(w_row) * size_t(C_DIM) + ch_base)
-                            : *reinterpret_cast<const device vec<bfloat, 4>*>(qkv_b + size_t(w_row - 3) * size_t(qs_stride) + ch_base);
-                    };
-                    const vec<bfloat, 4> tap0 = load_tap(t + 0);
-                    const vec<bfloat, 4> tap1 = load_tap(t + 1);
-                    const vec<bfloat, 4> tap2 = load_tap(t + 2);
-                    const vec<bfloat, 4> tap3 = load_tap(t + 3);
+                    const vec<bfloat, 4> tap0 = split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, t + 0, ch_base);
+                    const vec<bfloat, 4> tap1 = split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, t + 1, ch_base);
+                    const vec<bfloat, 4> tap2 = split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, t + 2, ch_base);
+                    const vec<bfloat, 4> tap3 = split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, t + 3, ch_base);
                     const vec<bfloat, 4> cur_qkv = *reinterpret_cast<const device vec<bfloat, 4>*>(
                         qkv_b + size_t(t) * size_t(qs_stride) + ch_base);
 
                     if (write_hk) {
                         if (t == 0) {
-                            *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(0) * size_t(C_DIM) + ch_base) = load_tap(TL + 0);
-                            *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(1) * size_t(C_DIM) + ch_base) = load_tap(TL + 1);
-                            *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(2) * size_t(C_DIM) + ch_base) = load_tap(TL + 2);
+                            *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(0) * size_t(C_DIM) + ch_base) =
+                                split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, TL + 0, ch_base);
+                            *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(1) * size_t(C_DIM) + ch_base) =
+                                split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, TL + 1, ch_base);
+                            *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(2) * size_t(C_DIM) + ch_base) =
+                                split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, TL + 2, ch_base);
                         }
                         *reinterpret_cast<device vec<bfloat, 4>*>(conv_in_b + size_t(3 + t) * size_t(C_DIM) + ch_base) = cur_qkv;
                         for (int r = t; r < 3; r += TL) {
@@ -892,26 +1002,10 @@ struct GdnVerify1DispCore {
                     }
 
                     float sumsq = 0.0f;
-                    auto conv_silu_lane = [&](uint i) __attribute__((always_inline)) -> bfloat {
-                        const vec<bfloat, 4> cw = *reinterpret_cast<const device vec<bfloat, 4>*>(conv_w + size_t(ch_base + i) * 4u);
-                        float acc = 0.0f;
-                        acc += float(tap0[i]) * float(cw[0]);
-                        acc += float(tap1[i]) * float(cw[1]);
-                        acc += float(tap2[i]) * float(cw[2]);
-                        acc += float(tap3[i]) * float(cw[3]);
-                        const bfloat conv = bfloat(acc);
-                        const bfloat ac = bfloat(fabs(float(conv)));
-                        const bfloat sy = bfloat(1) / (bfloat(1) + bfloat(exp(float(ac))));
-                        const bfloat sig = (conv < bfloat(0)) ? sy : (bfloat(1) - sy);
-                        const bfloat act_v = conv * sig;
-                        const float vf = float(act_v);
-                        sumsq += vf * vf;
-                        return act_v;
-                    };
-                    const bfloat act0 = conv_silu_lane(0u);
-                    const bfloat act1 = conv_silu_lane(1u);
-                    const bfloat act2 = conv_silu_lane(2u);
-                    const bfloat act3 = conv_silu_lane(3u);
+                    const bfloat act0 = split_conv_silu_qk_elem(conv_w, ch_base, 0u, tap0, tap1, tap2, tap3, sumsq);
+                    const bfloat act1 = split_conv_silu_qk_elem(conv_w, ch_base, 1u, tap0, tap1, tap2, tap3, sumsq);
+                    const bfloat act2 = split_conv_silu_qk_elem(conv_w, ch_base, 2u, tap0, tap1, tap2, tap3, sumsq);
+                    const bfloat act3 = split_conv_silu_qk_elem(conv_w, ch_base, 3u, tap0, tap1, tap2, tap3, sumsq);
 
                     sumsq = simd_sum(sumsq);
                     const float inv = precise::rsqrt(sumsq / 128.0f + 1e-6f);
@@ -929,22 +1023,20 @@ struct GdnVerify1DispCore {
                     }
                 } else if (lane < uint(DV_TILE / 4)) {
                     const uint ch_base = uint(2 * HK * 128) + hv_idx * 128u + dv_tile * uint(DV_TILE) + lane * 4u;
-                    auto load_tap = [&](int w_row) __attribute__((always_inline)) -> vec<bfloat, 4> {
-                        return (w_row < 3)
-                            ? *reinterpret_cast<const device vec<bfloat, 4>*>(conv_state_b + size_t(w_row) * size_t(C_DIM) + ch_base)
-                            : *reinterpret_cast<const device vec<bfloat, 4>*>(qkv_b + size_t(w_row - 3) * size_t(qs_stride) + ch_base);
-                    };
-                    const vec<bfloat, 4> tap0 = load_tap(t + 0);
-                    const vec<bfloat, 4> tap1 = load_tap(t + 1);
-                    const vec<bfloat, 4> tap2 = load_tap(t + 2);
-                    const vec<bfloat, 4> tap3 = load_tap(t + 3);
+                    const vec<bfloat, 4> tap0 = split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, t + 0, ch_base);
+                    const vec<bfloat, 4> tap1 = split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, t + 1, ch_base);
+                    const vec<bfloat, 4> tap2 = split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, t + 2, ch_base);
+                    const vec<bfloat, 4> tap3 = split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, t + 3, ch_base);
                     const vec<bfloat, 4> cur_qkv = *reinterpret_cast<const device vec<bfloat, 4>*>(
                         qkv_b + size_t(t) * size_t(qs_stride) + ch_base);
 
                     if (t == 0) {
-                        *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(0) * size_t(C_DIM) + ch_base) = load_tap(TL + 0);
-                        *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(1) * size_t(C_DIM) + ch_base) = load_tap(TL + 1);
-                        *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(2) * size_t(C_DIM) + ch_base) = load_tap(TL + 2);
+                        *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(0) * size_t(C_DIM) + ch_base) =
+                            split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, TL + 0, ch_base);
+                        *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(1) * size_t(C_DIM) + ch_base) =
+                            split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, TL + 1, ch_base);
+                        *reinterpret_cast<device vec<bfloat, 4>*>(conv_out_b + size_t(2) * size_t(C_DIM) + ch_base) =
+                            split_load_tap4(conv_state_b, qkv_b, C_DIM, qs_stride, TL + 2, ch_base);
                     }
                     *reinterpret_cast<device vec<bfloat, 4>*>(conv_in_b + size_t(3 + t) * size_t(C_DIM) + ch_base) = cur_qkv;
                     for (int r = t; r < 3; r += TL) {
@@ -952,23 +1044,10 @@ struct GdnVerify1DispCore {
                             *reinterpret_cast<const device vec<bfloat, 4>*>(conv_state_b + size_t(r) * size_t(C_DIM) + ch_base);
                     }
 
-                    auto conv_silu_v = [&](uint i) __attribute__((always_inline)) -> bfloat {
-                        const vec<bfloat, 4> cw = *reinterpret_cast<const device vec<bfloat, 4>*>(conv_w + size_t(ch_base + i) * 4u);
-                        float acc = 0.0f;
-                        acc += float(tap0[i]) * float(cw[0]);
-                        acc += float(tap1[i]) * float(cw[1]);
-                        acc += float(tap2[i]) * float(cw[2]);
-                        acc += float(tap3[i]) * float(cw[3]);
-                        const bfloat conv = bfloat(acc);
-                        const bfloat ac = bfloat(fabs(float(conv)));
-                        const bfloat sy = bfloat(1) / (bfloat(1) + bfloat(exp(float(ac))));
-                        const bfloat sig = (conv < bfloat(0)) ? sy : (bfloat(1) - sy);
-                        return conv * sig;
-                    };
-                    const bfloat act0 = conv_silu_v(0u);
-                    const bfloat act1 = conv_silu_v(1u);
-                    const bfloat act2 = conv_silu_v(2u);
-                    const bfloat act3 = conv_silu_v(3u);
+                    const bfloat act0 = split_conv_silu_elem(conv_w, ch_base, 0u, tap0, tap1, tap2, tap3);
+                    const bfloat act1 = split_conv_silu_elem(conv_w, ch_base, 1u, tap0, tap1, tap2, tap3);
+                    const bfloat act2 = split_conv_silu_elem(conv_w, ch_base, 2u, tap0, tap1, tap2, tap3);
+                    const bfloat act3 = split_conv_silu_elem(conv_w, ch_base, 3u, tap0, tap1, tap2, tap3);
                     *reinterpret_cast<threadgroup vec<bfloat, 4>*>(smem.v_smem[t] + lane * 4u) = vec<bfloat, 4>(act0, act1, act2, act3);
                     *reinterpret_cast<device float4*>(pv_b + (size_t(t) * size_t(HV) + hv_idx) * 128u + dv_tile * uint(DV_TILE) + lane * 4u) =
                         float4(float(act0), float(act1), float(act2), float(act3));
@@ -1027,15 +1106,10 @@ struct GdnVerify1DispCore {
             }
 
             // Stage 3: Prefetch 4 state rows (16 float regs/thread), barrier, linear recurrence -> y_out & state_out.
-            auto load_st4 = [&](uint r_off) __attribute__((always_inline)) -> float4 {
-                const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + r_off)) * 128u + size_t(lane) * 4u;
-                const vec<bfloat, 4> s4 = *reinterpret_cast<const device vec<bfloat, 4>*>(state_in_b + base);
-                return float4(float(s4[0]), float(s4[1]), float(s4[2]), float(s4[3]));
-            };
-            float4 st0 = load_st4(0u);
-            float4 st1 = load_st4(1u);
-            float4 st2 = load_st4(2u);
-            float4 st3 = load_st4(3u);
+            float4 st0 = split_load_st4(state_in_b, hv_idx, dv_base, lane, 0u);
+            float4 st1 = split_load_st4(state_in_b, hv_idx, dv_base, lane, 1u);
+            float4 st2 = split_load_st4(state_in_b, hv_idx, dv_base, lane, 2u);
+            float4 st3 = split_load_st4(state_in_b, hv_idx, dv_base, lane, 3u);
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1049,29 +1123,10 @@ struct GdnVerify1DispCore {
                 const float beta = smem.b_smem[t];
                 const vec<bfloat, 4> vn0 = *reinterpret_cast<const threadgroup vec<bfloat, 4>*>(smem.v_smem[t] + sgid * 4u);
 
-                auto step_row = [&](thread float4& st, float vt_r) __attribute__((always_inline)) -> bfloat {
-                    float kv_mem = 0.0f;
-                    st.x = st.x * g; kv_mem += st.x * kk.x;
-                    st.y = st.y * g; kv_mem += st.y * kk.y;
-                    st.z = st.z * g; kv_mem += st.z * kk.z;
-                    st.w = st.w * g; kv_mem += st.w * kk.w;
-                    kv_mem = simd_sum(kv_mem);
-                    const float delta = (vt_r - kv_mem) * beta;
-                    float out = 0.0f;
-                    st.x = st.x + kk.x * delta; out += st.x * qq.x;
-                    st.y = st.y + kk.y * delta; out += st.y * qq.y;
-                    st.z = st.z + kk.z * delta; out += st.z * qq.z;
-                    st.w = st.w + kk.w * delta; out += st.w * qq.w;
-                    out = simd_sum(out);
-                    const vec<bfloat, 4> sr = vec<bfloat, 4>(bfloat(st.x), bfloat(st.y), bfloat(st.z), bfloat(st.w));
-                    st = float4(float(sr[0]), float(sr[1]), float(sr[2]), float(sr[3]));
-                    return bfloat(out);
-                };
-
-                const bfloat y0 = step_row(st0, float(vn0[0]));
-                const bfloat y1 = step_row(st1, float(vn0[1]));
-                const bfloat y2 = step_row(st2, float(vn0[2]));
-                const bfloat y3 = step_row(st3, float(vn0[3]));
+                const bfloat y0 = split_step_row(st0, float(vn0[0]), kk, qq, g, beta);
+                const bfloat y1 = split_step_row(st1, float(vn0[1]), kk, qq, g, beta);
+                const bfloat y2 = split_step_row(st2, float(vn0[2]), kk, qq, g, beta);
+                const bfloat y3 = split_step_row(st3, float(vn0[3]), kk, qq, g, beta);
                 if (lane == 0u) {
                     const size_t y_off = (size_t(t) * size_t(HV) + size_t(hv_idx)) * 128u + size_t(dv_base);
                     *reinterpret_cast<device vec<bfloat, 4>*>(y_out_b + y_off) = vec<bfloat, 4>(y0, y1, y2, y3);
@@ -1080,15 +1135,10 @@ struct GdnVerify1DispCore {
 
             device bfloat* state_out_b = reinterpret_cast<device bfloat*>(b.qs__op_state_out) +
                 size_t(b_idx) * size_t(HV) * 128u * 128u;
-            auto store_st4 = [&](uint r_off, float4 st) __attribute__((always_inline)) {
-                const size_t base = (size_t(hv_idx) * 128u + size_t(dv_base + r_off)) * 128u + size_t(lane) * 4u;
-                *reinterpret_cast<device vec<bfloat, 4>*>(state_out_b + base) =
-                    vec<bfloat, 4>(bfloat(st.x), bfloat(st.y), bfloat(st.z), bfloat(st.w));
-            };
-            store_st4(0u, st0);
-            store_st4(1u, st1);
-            store_st4(2u, st2);
-            store_st4(3u, st3);
+            split_store_st4(state_out_b, hv_idx, dv_base, lane, 0u, st0);
+            split_store_st4(state_out_b, hv_idx, dv_base, lane, 1u, st1);
+            split_store_st4(state_out_b, hv_idx, dv_base, lane, 2u, st2);
+            split_store_st4(state_out_b, hv_idx, dv_base, lane, 3u, st3);
         }
 #else
         (void)b;

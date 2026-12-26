@@ -2197,8 +2197,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "Store::storeYOut4(b, b_idx, TL, t, hv_idx, dv_base, metal::vec<bfloat, 4>(y0, y1, y2, y3));",
-        .mut_replacement = "Store::storeYOut4(b, b_idx, TL, t, hv_idx, dv_base, metal::vec<bfloat, 4>(bfloat(float(y0) + 1.0f), y1, y2, y3));",
+        .mut_needle = "Store::storeYOut4At(y_out_b, t, metal::vec<bfloat, 4>(y0, y1, y2, y3));",
+        .mut_replacement = "Store::storeYOut4At(y_out_b, t, metal::vec<bfloat, 4>(bfloat(float(y0) + 1.0f), y1, y2, y3));",
         .file_gen = "air_gdn_d1d_split4_gen.metal",
         .file_dir = "air_gdn_d1d_split4_dir.metal",
         .file_mut = "air_gdn_d1d_split4_mut.metal",

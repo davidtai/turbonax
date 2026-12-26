@@ -261,6 +261,36 @@ struct GdnOq4eDecodeStepCore {
         l2acc = bfloat(float(l2acc) + float(sqv));
         return act;
     }
+
+    static QS_DEVICE QS_FORCEINLINE bfloat split_step_row(
+        thread float4& st,
+        bfloat vt_bf,
+        float gt,
+        float bt,
+        const threadgroup bfloat* k_,
+        const threadgroup bfloat* q_
+    ) {
+        float kv_mem = decay_dot4(st, gt, k_);
+        {
+#pragma clang fp reassociate(off)
+            kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(1));
+            kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(2));
+            kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(4));
+            kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(8));
+            kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(16));
+        }
+        const float delta = (float(vt_bf) - kv_mem) * bt;
+        float row_out = update_dot4(st, delta, k_, q_);
+        {
+#pragma clang fp reassociate(off)
+            row_out += metal::simd_shuffle_xor(row_out, ushort(1));
+            row_out += metal::simd_shuffle_xor(row_out, ushort(2));
+            row_out += metal::simd_shuffle_xor(row_out, ushort(4));
+            row_out += metal::simd_shuffle_xor(row_out, ushort(8));
+            row_out += metal::simd_shuffle_xor(row_out, ushort(16));
+        }
+        return bfloat(row_out);
+    }
 #endif
 
     template <typename Binding>
@@ -587,18 +617,12 @@ struct GdnOq4eDecodeStepCore {
                     const bfloat a3 = conv_silu_ch<kMaxS>(ch0 + 3u, t, s_steps, write_conv, conv_state, conv_w, qkv, ncs0_3, ncs1_3, ncs2_3, l2acc);
 
                     if (write_conv) {
-                        conv_out[ch0 + 0u] = ncs0_0;
-                        conv_out[ch0 + 1u] = ncs0_1;
-                        conv_out[ch0 + 2u] = ncs0_2;
-                        conv_out[ch0 + 3u] = ncs0_3;
-                        conv_out[C + ch0 + 0u] = ncs1_0;
-                        conv_out[C + ch0 + 1u] = ncs1_1;
-                        conv_out[C + ch0 + 2u] = ncs1_2;
-                        conv_out[C + ch0 + 3u] = ncs1_3;
-                        conv_out[2u * C + ch0 + 0u] = ncs2_0;
-                        conv_out[2u * C + ch0 + 1u] = ncs2_1;
-                        conv_out[2u * C + ch0 + 2u] = ncs2_2;
-                        conv_out[2u * C + ch0 + 3u] = ncs2_3;
+                        *reinterpret_cast<device metal::vec<bfloat, 4>*>(conv_out + ch0) =
+                            metal::vec<bfloat, 4>(ncs0_0, ncs0_1, ncs0_2, ncs0_3);
+                        *reinterpret_cast<device metal::vec<bfloat, 4>*>(conv_out + C + ch0) =
+                            metal::vec<bfloat, 4>(ncs1_0, ncs1_1, ncs1_2, ncs1_3);
+                        *reinterpret_cast<device metal::vec<bfloat, 4>*>(conv_out + 2u * C + ch0) =
+                            metal::vec<bfloat, 4>(ncs2_0, ncs2_1, ncs2_2, ncs2_3);
                     }
 
                     const float tv_sum = l2_row_sum_bf16(l2acc);
@@ -610,15 +634,14 @@ struct GdnOq4eDecodeStepCore {
                     const bfloat l3 = bfloat(float(a3) * float(inv));
                     const uint dst = t * DK + lane * 4u;
                     if (is_q) {
-                        tq[dst + 0u] = bfloat(float(l0) * float(q_scale));
-                        tq[dst + 1u] = bfloat(float(l1) * float(q_scale));
-                        tq[dst + 2u] = bfloat(float(l2) * float(q_scale));
-                        tq[dst + 3u] = bfloat(float(l3) * float(q_scale));
+                        *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(tq + dst) = metal::vec<bfloat, 4>(
+                            bfloat(float(l0) * float(q_scale)),
+                            bfloat(float(l1) * float(q_scale)),
+                            bfloat(float(l2) * float(q_scale)),
+                            bfloat(float(l3) * float(q_scale)));
                     } else {
-                        tk[dst + 0u] = l0;
-                        tk[dst + 1u] = l1;
-                        tk[dst + 2u] = l2;
-                        tk[dst + 3u] = l3;
+                        *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(tk + dst) =
+                            metal::vec<bfloat, 4>(l0, l1, l2, l3);
                     }
                 } else {
                     const uint ch = 2u * HK * DK + hv * DV + dv_tile * DV_TILE + lane;
@@ -655,33 +678,10 @@ struct GdnOq4eDecodeStepCore {
                 const threadgroup bfloat* k_ = tk + t * DK + lane * 4u;
                 const threadgroup bfloat* tv_sg = tv + t * DV_TILE + sg * ROWS_PER_SG;
 
-                auto step_row = [&](thread float4& st, bfloat vt_bf) __attribute__((always_inline)) -> bfloat {
-                    float kv_mem = decay_dot4(st, gt, k_);
-                    {
-#pragma clang fp reassociate(off)
-                        kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(1));
-                        kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(2));
-                        kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(4));
-                        kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(8));
-                        kv_mem += metal::simd_shuffle_xor(kv_mem, ushort(16));
-                    }
-                    const float delta = (float(vt_bf) - kv_mem) * bt;
-                    float row_out = update_dot4(st, delta, k_, q_);
-                    {
-#pragma clang fp reassociate(off)
-                        row_out += metal::simd_shuffle_xor(row_out, ushort(1));
-                        row_out += metal::simd_shuffle_xor(row_out, ushort(2));
-                        row_out += metal::simd_shuffle_xor(row_out, ushort(4));
-                        row_out += metal::simd_shuffle_xor(row_out, ushort(8));
-                        row_out += metal::simd_shuffle_xor(row_out, ushort(16));
-                    }
-                    return bfloat(row_out);
-                };
-
-                const bfloat y0 = step_row(st0, tv_sg[0]);
-                const bfloat y1 = step_row(st1, tv_sg[1]);
-                const bfloat y2 = step_row(st2, tv_sg[2]);
-                const bfloat y3 = step_row(st3, tv_sg[3]);
+                const bfloat y0 = split_step_row(st0, tv_sg[0], gt, bt, k_, q_);
+                const bfloat y1 = split_step_row(st1, tv_sg[1], gt, bt, k_, q_);
+                const bfloat y2 = split_step_row(st2, tv_sg[2], gt, bt, k_, q_);
+                const bfloat y3 = split_step_row(st3, tv_sg[3], gt, bt, k_, q_);
                 if (lane == 0u) {
                     const size_t y_off = (size_t(t) * size_t(HV) + size_t(hv)) * size_t(DV) + size_t(dv_base);
                     *reinterpret_cast<device metal::vec<bfloat, 4>*>(y_out + y_off) = metal::vec<bfloat, 4>(y0, y1, y2, y3);
@@ -703,6 +703,15 @@ struct GdnOq4eDecodeStepCore {
 };
 
 struct GdnOq4eNormGateCore {
+#if defined(__METAL_VERSION__)
+    static QS_DEVICE QS_FORCEINLINE bfloat gate_elem(float x, bfloat nw, bfloat zb, float inv) {
+        const bfloat n = nw * bfloat(x * inv);
+        const float z = float(zb);
+        const float s = 1.0f / (1.0f + metal::precise::exp(metal::fabs(z)));
+        return bfloat(float(n) * ((z < 0.0f) ? s : (1.0f - s)));
+    }
+#endif
+
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
         return 0u;
@@ -730,7 +739,10 @@ struct GdnOq4eNormGateCore {
         const float eps = p.qs__op_eps;
 
         const size_t base = (size_t(t) * size_t(HV) + size_t(hv)) * size_t(DV) + size_t(lane) * 4u;
+        // Issue all loads before simd_sum / rsqrt to hide memory latency (S9).
         const metal::vec<bfloat, 4> y4 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(y_in + base);
+        const metal::vec<bfloat, 4> nw4 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(norm_w + size_t(lane) * 4u);
+        const metal::vec<bfloat, 4> z4 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(z_in + base);
         const float x0 = float(y4[0]);
         const float x1 = float(y4[1]);
         const float x2 = float(y4[2]);
@@ -744,21 +756,11 @@ struct GdnOq4eNormGateCore {
         sumsq = metal::simd_sum(sumsq);
         const float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
 
-        const metal::vec<bfloat, 4> nw4 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(norm_w + size_t(lane) * 4u);
-        const metal::vec<bfloat, 4> z4 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(z_in + base);
-
-        auto gate_elem = [&](float x, bfloat nw, bfloat zb) __attribute__((always_inline)) -> bfloat {
-            const bfloat n = nw * bfloat(x * inv);
-            const float z = float(zb);
-            const float s = 1.0f / (1.0f + metal::precise::exp(metal::fabs(z)));
-            return bfloat(float(n) * ((z < 0.0f) ? s : (1.0f - s)));
-        };
-
         *reinterpret_cast<device metal::vec<bfloat, 4>*>(out + base) = metal::vec<bfloat, 4>(
-            gate_elem(x0, nw4[0], z4[0]),
-            gate_elem(x1, nw4[1], z4[1]),
-            gate_elem(x2, nw4[2], z4[2]),
-            gate_elem(x3, nw4[3], z4[3]));
+            gate_elem(x0, nw4[0], z4[0], inv),
+            gate_elem(x1, nw4[1], z4[1], inv),
+            gate_elem(x2, nw4[2], z4[2], inv),
+            gate_elem(x3, nw4[3], z4[3], inv));
 #else
         (void)b;
         (void)p;
