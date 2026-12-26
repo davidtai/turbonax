@@ -25,11 +25,12 @@ static_assert(TNX_HC_COUNT == 4 && TNX_HC_N_DOWN == 256, "HcSmallMSiluQuantRfCor
 
 namespace qs_hooks {
 
-template <bool WithInj>
+template <bool WithInj, int SkCnt = 0>
 struct HcSmallMSiluQuantRfLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool kWithInj = WithInj;
+    QS_STATIC_CONSTEXPR int kSkCnt = SkCnt;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -88,8 +89,9 @@ struct HcSmallMSiluQuantRfStore {
 #endif
 };
 
-struct HcSmallMSiluQuantRfNoInjLoader { typedef HcSmallMSiluQuantRfLoader<false> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
-struct HcSmallMSiluQuantRfInjLoader   { typedef HcSmallMSiluQuantRfLoader<true>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMSiluQuantRfNoInjLoader     { typedef HcSmallMSiluQuantRfLoader<false, 0>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMSiluQuantRfNoInjSk16Loader { typedef HcSmallMSiluQuantRfLoader<false, 16> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMSiluQuantRfInjLoader       { typedef HcSmallMSiluQuantRfLoader<true, 0>   Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
 struct HcSmallMSiluQuantRfNoInjStore  { typedef HcSmallMSiluQuantRfStore<false>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
 struct HcSmallMSiluQuantRfInjStore    { typedef HcSmallMSiluQuantRfStore<true>   Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
 
@@ -113,9 +115,9 @@ struct HcSmallMSiluQuantRfCore {
         typedef typename Binding::in_t::Impl Loader;
         typedef typename Binding::store_t::Impl Store;
         constexpr bool WITH_INJ = Loader::kWithInj;
+        constexpr int FIXED_SK = Loader::kSkCnt;
         constexpr float FLOOR_S = 1e-20f;
 
-        const int sk_cnt = int(p.qs__op_sk_cnt);
         const int m_rows = int(p.qs__op_m_rows);
         const int m_idx = int(QS_BLOCK_IDX_X());
         if (m_idx >= m_rows) return;
@@ -127,7 +129,27 @@ struct HcSmallMSiluQuantRfCore {
 
         float4 d0 = float4(0.0f);
         float4 d1 = float4(0.0f);
-        if (sk_cnt == 16) {
+        if constexpr (FIXED_SK == 16) {
+            float4 a0 = float4(0.0f), a1 = float4(0.0f);
+            float4 b0 = float4(0.0f), b1 = float4(0.0f);
+            float4 c0 = float4(0.0f), c1 = float4(0.0f);
+            float4 e0 = float4(0.0f), e1 = float4(0.0f);
+            #pragma clang loop unroll(full)
+            for (int k_i = 0; k_i < 4; ++k_i) {
+                const uint4 u0 = Loader::loadDownPart8(b, size_t(k_i * 4 + 0) * m_stride + base);
+                const uint4 u1 = Loader::loadDownPart8(b, size_t(k_i * 4 + 1) * m_stride + base);
+                const uint4 u2 = Loader::loadDownPart8(b, size_t(k_i * 4 + 2) * m_stride + base);
+                const uint4 u3 = Loader::loadDownPart8(b, size_t(k_i * 4 + 3) * m_stride + base);
+                a0 += float4(as_type<half4>(u0.xy)); a1 += float4(as_type<half4>(u0.zw));
+                b0 += float4(as_type<half4>(u1.xy)); b1 += float4(as_type<half4>(u1.zw));
+                c0 += float4(as_type<half4>(u2.xy)); c1 += float4(as_type<half4>(u2.zw));
+                e0 += float4(as_type<half4>(u3.xy)); e1 += float4(as_type<half4>(u3.zw));
+            }
+            d0 = (a0 + b0) + (c0 + e0);
+            d1 = (a1 + b1) + (c1 + e1);
+        } else {
+            const int sk_cnt = int(p.qs__op_sk_cnt);
+            if (sk_cnt == 16) {
             float4 a0 = float4(0.0f), a1 = float4(0.0f);
             float4 b0 = float4(0.0f), b1 = float4(0.0f);
             float4 c0 = float4(0.0f), c1 = float4(0.0f);
@@ -178,13 +200,27 @@ struct HcSmallMSiluQuantRfCore {
                 d1 += float4(as_type<half4>(u.zw));
             }
         }
+        }
 
         const uint smask = tnx_sign_mask8(col_off);
         float4 sw0, sw1;
-        #pragma clang loop unroll(disable)
-        for (int ri = 0; ri < 4; ++ri) {
-            sw0[ri] = metal::fast::divide(d0[ri], 1.0f + metal::fast::exp(-d0[ri]));
-            sw1[ri] = metal::fast::divide(d1[ri], 1.0f + metal::fast::exp(-d1[ri]));
+        if constexpr (FIXED_SK > 0) {
+            sw0 = float4(
+                metal::fast::divide(d0.x, 1.0f + metal::fast::exp(-d0.x)),
+                metal::fast::divide(d0.y, 1.0f + metal::fast::exp(-d0.y)),
+                metal::fast::divide(d0.z, 1.0f + metal::fast::exp(-d0.z)),
+                metal::fast::divide(d0.w, 1.0f + metal::fast::exp(-d0.w)));
+            sw1 = float4(
+                metal::fast::divide(d1.x, 1.0f + metal::fast::exp(-d1.x)),
+                metal::fast::divide(d1.y, 1.0f + metal::fast::exp(-d1.y)),
+                metal::fast::divide(d1.z, 1.0f + metal::fast::exp(-d1.z)),
+                metal::fast::divide(d1.w, 1.0f + metal::fast::exp(-d1.w)));
+        } else {
+            #pragma clang loop unroll(disable)
+            for (int ri = 0; ri < 4; ++ri) {
+                sw0[ri] = metal::fast::divide(d0[ri], 1.0f + metal::fast::exp(-d0[ri]));
+                sw1[ri] = metal::fast::divide(d1[ri], 1.0f + metal::fast::exp(-d1[ri]));
+            }
         }
         float4 v0 = float4(
             ((smask & 1u) != 0u) ? -sw0.x : sw0.x,

@@ -443,6 +443,7 @@ pub const SMALLM_SILU_QUANT_RF_F16_CONTRACT: op_contract.OpContract(SmallMSiluAr
     .kernels = .init(.{
         .metal = &.{
             fusion_gen.hc_smallm_silu_quant_rf_f16_metal_fn,
+            fusion_gen.hc_smallm_silu_quant_rf_sk16_f16_metal_fn,
             fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_fn,
         },
     }),
@@ -452,6 +453,7 @@ pub const SMALLM_SILU_QUANT_RF_F16_CONTRACT: op_contract.OpContract(SmallMSiluAr
 fn bindSmallMSilu(
     comptime root: anytype,
     comptime with_inj: bool,
+    comptime fixed_sk: bool,
     bundle: qs.KernelBundle,
     dev: qs.Device,
     pipelines: *qs.PipelineCache,
@@ -467,8 +469,13 @@ fn bindSmallMSilu(
     try enc.setTensor(spec.act_q, comptime common.bufSlot(root, "act_q"));
     try enc.setTensor(spec.act_s, comptime common.bufSlot(root, "act_s"));
     if (with_inj) try enc.setTensor(spec.inj.?, comptime common.bufSlot(root, "inj"));
-    const p: graphs.HcSmallMSiluQuantRfParams = .{ .m_rows = v.dims.m_rows, .sk_cnt = v.dims.sk_cnt };
-    try enc.setValue(graphs.HcSmallMSiluQuantRfParams, &p, comptime common.paramsSlot(root));
+    if (fixed_sk) {
+        const p: graphs.HcSmallMSiluQuantRfFixedParams = .{ .m_rows = v.dims.m_rows };
+        try enc.setValue(graphs.HcSmallMSiluQuantRfFixedParams, &p, comptime common.paramsSlot(root));
+    } else {
+        const p: graphs.HcSmallMSiluQuantRfParams = .{ .m_rows = v.dims.m_rows, .sk_cnt = v.dims.sk_cnt };
+        try enc.setValue(graphs.HcSmallMSiluQuantRfParams, &p, comptime common.paramsSlot(root));
+    }
     const grid = [3]u32{ v.dims.m_rows, 1, 1 };
     const tg = [3]u32{ 32, 1, 1 };
     try enc.launchThreadgroups(v.ticket(), grid, tg);
@@ -500,13 +507,20 @@ pub fn encodeHcSmallMSiluQuantRfF16(
     });
     const v = try op_contract.validate(&SMALLM_SILU_QUANT_RF_F16_CONTRACT, .metal, &facts, {});
     if (v.dims.with_inj) {
-        return bindSmallMSilu(graphs.graph_hc_smallm_silu_quant_rf_inj_f16.single, true, .{
+        return bindSmallMSilu(graphs.graph_hc_smallm_silu_quant_rf_inj_f16.single, true, false, .{
             .fn_name_z = fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_fn,
             .msl_source = fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_msl,
             .math_mode = fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_math_mode,
         }, dev, pipelines, enc, spec, v);
     }
-    return bindSmallMSilu(graphs.graph_hc_smallm_silu_quant_rf_f16.single, false, .{
+    if (v.dims.sk_cnt == 16) {
+        return bindSmallMSilu(graphs.graph_hc_smallm_silu_quant_rf_sk16_f16.single, false, true, .{
+            .fn_name_z = fusion_gen.hc_smallm_silu_quant_rf_sk16_f16_metal_fn,
+            .msl_source = fusion_gen.hc_smallm_silu_quant_rf_sk16_f16_metal_msl,
+            .math_mode = fusion_gen.hc_smallm_silu_quant_rf_sk16_f16_metal_math_mode,
+        }, dev, pipelines, enc, spec, v);
+    }
+    return bindSmallMSilu(graphs.graph_hc_smallm_silu_quant_rf_f16.single, false, false, .{
         .fn_name_z = fusion_gen.hc_smallm_silu_quant_rf_f16_metal_fn,
         .msl_source = fusion_gen.hc_smallm_silu_quant_rf_f16_metal_msl,
         .math_mode = fusion_gen.hc_smallm_silu_quant_rf_f16_metal_math_mode,

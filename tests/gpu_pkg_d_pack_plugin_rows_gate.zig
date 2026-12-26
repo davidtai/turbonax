@@ -142,6 +142,8 @@ fn dispatchV1Once(
 const SpeedRowReq = struct {
     gate: *harness.SpeedGate,
     label: []const u8,
+    rounds: usize = 7,
+    min_cb_ns: f64 = 1_000_000.0,
 };
 
 const SpeedPairReq = struct {
@@ -181,7 +183,7 @@ fn runStandardRow(
         Arm.encOld,
         Arm.encNew,
         parity_outputs,
-        .{},
+        .{ .rounds = req.rounds, .min_cb_ns = req.min_cb_ns },
     );
 }
 
@@ -960,7 +962,12 @@ fn runHcSmallMSiluQuantRf(
     const out_names: []const []const u8 = if (with_inj) &.{ "act_q", "act_s", "inj" } else &.{ "act_q", "act_s" };
     const kname = if (with_inj) "tnx_hc_smallm_silu_quant_rf_inj_f16" else "tnx_hc_smallm_silu_quant_rf_f16";
 
-    const v2_mode = if (with_inj) fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_math_mode else fusion_gen.hc_smallm_silu_quant_rf_f16_metal_math_mode;
+    const v2_mode = if (with_inj)
+        fusion_gen.hc_smallm_silu_quant_rf_inj_f16_metal_math_mode
+    else if (split_k == 16)
+        fusion_gen.hc_smallm_silu_quant_rf_sk16_f16_metal_math_mode
+    else
+        fusion_gen.hc_smallm_silu_quant_rf_f16_metal_math_mode;
     const math_mode = try servedMathModeChecked(kname, v2_mode);
     var v1 = try compileV1(allocator, ctx, kname, math_mode, in_names, out_names, v1_hc_src, hdr, ins, outs, &.{});
     defer v1.deinit(allocator);
@@ -4977,6 +4984,47 @@ test "gpu-pkg-d-abba: standard microbench speed gate across all 29 legacy plugin
     try runMoeSwigluQuant(allocator, &ctx, &arena, rnd, 64, false, .{ .gate = &gate, .label = "L370_hint8_moe_swiglu_quant" });
 
     try gate.finish(29, "pkg_d_29rows");
+    try harness.doneSpeedGate();
+    speed_done = true;
+}
+
+test "gpu-pkg-d-abba-3rows: focused standard microbench speed gate for L283, L277, L278 (15 rounds)" {
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(384 * 1024 * 1024);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0xD500_0003);
+    const rnd = prng.random();
+    const pair_lut_hdr = try buildH4lPairLutHeader(allocator);
+    defer allocator.free(pair_lut_hdr);
+
+    var gate: harness.SpeedGate = .{};
+
+    try runHcSmallMSiluQuantRf(allocator, &ctx, &arena, rnd, 64, 16, false, false, .{
+        .gate = &gate,
+        .label = "L283_hc_smallm_silu_quant_rf_f16",
+        .rounds = 15,
+        .min_cb_ns = 2_000_000.0,
+    });
+    try runHint4lRegdirectS1(allocator, &ctx, &arena, rnd, pair_lut_hdr, 64, 512, 272, false, .{
+        .gate = &gate,
+        .label = "L277_hint4l_moe_regdirect_s1_swiglu",
+        .rounds = 15,
+        .min_cb_ns = 2_000_000.0,
+    });
+    try runHint4lRegdirectS2(allocator, &ctx, &arena, rnd, pair_lut_hdr, 512, 272, false, .{
+        .gate = &gate,
+        .label = "L278_hint4l_moe_regdirect_s2_sorted",
+        .rounds = 15,
+        .min_cb_ns = 2_000_000.0,
+    });
+
+    try gate.finish(3, "pkg_d_3rows");
     try harness.doneSpeedGate();
     speed_done = true;
 }

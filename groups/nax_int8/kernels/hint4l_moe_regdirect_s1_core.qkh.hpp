@@ -187,7 +187,7 @@ struct Hint4lMoeRegdirectS1Core {
         auto decode_row = [&](int r, uint m32, int s, uint lh) __attribute__((always_inline)) {
             const uint mb = (m32 >> (8u * uint(s))) & 0xFFu;
             const uint b_lo = ::qs_hooks::tnx_hint4l_g16_decode4_pair((mb & 0xFu) << 8, lh);
-            const uint b_hi = ::qs_hooks::tnx_hint4l_g16_decode4_pair(((mb >> 4) & 0xFu) << 8, lh >> 16);
+            const uint b_hi = ::qs_hooks::tnx_hint4l_g16_decode4_pair((mb & 0xF0u) << 4, lh >> 16);
             store4(bT, r * 4, b_lo);
             store4(bT, 8 + r * 4, b_hi);
         };
@@ -295,6 +295,8 @@ struct Hint4lMoeRegdirectS1Core {
             float4 acc1_lo = float4(0.0f), acc1_hi = float4(0.0f);
             const device int8_t* x0_0 = LoaderT::xq_ptr(b, size_t(tok0) * size_t(K) + size_t(fn));
             const device int8_t* x1_0 = LoaderT::xq_ptr(b, size_t(tok1) * size_t(K) + size_t(fn));
+            const device int8_t* x2_0 = LoaderT::xq_ptr(b, size_t(tok2) * size_t(K) + size_t(fn));
+            const device int8_t* x3_0 = LoaderT::xq_ptr(b, size_t(tok3) * size_t(K) + size_t(fn));
             uint a_lo0 = *reinterpret_cast<const device uint*>(x0_0);
             uint a_lo1 = *reinterpret_cast<const device uint*>(x1_0);
             uint a_hi0 = *reinterpret_cast<const device uint*>(x0_0 + 16);
@@ -316,7 +318,7 @@ struct Hint4lMoeRegdirectS1Core {
                     for (int s = 0; s < 4; ++s) {
                         const int sl = g * 8 + h * 4 + s;
                         const bool has_nxt = (h == 0) || (s < 3) || (g + 1 < KG);
-                        const size_t k_fn = size_t(sl) * 32ul + size_t(fn);
+                        const int k_off = sl * 32;
 
                         store4(ct_a, 0, a_lo0);
                         store4(ct_a, 4, a_lo1);
@@ -325,8 +327,8 @@ struct Hint4lMoeRegdirectS1Core {
                         decode_row(0, m0, s, ws0[s]);
                         decode_row(1, m1, s, ws1[s]);
 
-                        const device int8_t* x2p = LoaderT::xq_ptr(b, size_t(tok2) * size_t(K) + k_fn);
-                        const device int8_t* x3p = LoaderT::xq_ptr(b, size_t(tok3) * size_t(K) + k_fn);
+                        const device int8_t* x2p = x2_0 + k_off;
+                        const device int8_t* x3p = x3_0 + k_off;
                         const uint b_lo0 = *reinterpret_cast<const device uint*>(x2p);
                         const uint b_lo1 = *reinterpret_cast<const device uint*>(x3p);
                         const uint b_hi0 = *reinterpret_cast<const device uint*>(x2p + 16);
@@ -342,9 +344,9 @@ struct Hint4lMoeRegdirectS1Core {
 
                         uint n_lo0 = 0u, n_lo1 = 0u, n_hi0 = 0u, n_hi1 = 0u;
                         if (has_nxt) {
-                            const size_t kn_fn = size_t(sl + 1) * 32ul + size_t(fn);
-                            const device int8_t* x0p = LoaderT::xq_ptr(b, size_t(tok0) * size_t(K) + kn_fn);
-                            const device int8_t* x1p = LoaderT::xq_ptr(b, size_t(tok1) * size_t(K) + kn_fn);
+                            const int kn_off = (sl + 1) * 32;
+                            const device int8_t* x0p = x0_0 + kn_off;
+                            const device int8_t* x1p = x1_0 + kn_off;
                             n_lo0 = *reinterpret_cast<const device uint*>(x0p);
                             n_lo1 = *reinterpret_cast<const device uint*>(x1p);
                             n_hi0 = *reinterpret_cast<const device uint*>(x0p + 16);
