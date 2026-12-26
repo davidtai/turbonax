@@ -174,6 +174,7 @@ pub fn build(b: *std.Build) void {
         .@"precompile-metal" = precompile_metal,
     });
     const qs_mod = qs_dep.module("quicksilver");
+    const qmlx_mod = qs_dep.module("quickmlx");
     const fusion_mod = qs_dep.module("quickgroup_fusion");
 
     const host_target = b.graph.host;
@@ -279,7 +280,7 @@ pub fn build(b: *std.Build) void {
     const gen_cmd = b.addRunArtifact(fusion_gen_exe);
     gen_cmd.setName("turbonax-fusion-gen");
     const gen_out_dir = gen_cmd.addOutputDirectoryArg("turbonax_fusion_generated");
-    gen_cmd.addFileArg(qs_dep.path("packages/groups/common/include/qs_kernel.h"));
+    gen_cmd.addFileArg(qs_dep.namedLazyPath("qs_kernel_h"));
     gen_cmd.addFileArg(b.path("groups/common/mpp.metal"));
     for (groups_files) |rel| {
         if (std.mem.endsWith(u8, rel, ".qkh.hpp")) {
@@ -516,13 +517,18 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&table_check_cmd.step);
     step.dependOn(&table_check_cmd.step);
 
-    // Metal 4.0 AIR zero-overhead proof (m1 + m4) & strict 0-alloca all-shader lint.
+    // Metal 4.0 AIR zero-overhead proof (m1 + m4), strict 0-alloca all-shader lint, and
+    // shared `qs_nonfinite_lint` source gate over `groups/` kernel headers.
+    const nonfinite_lint_host_mod = qs_host_dep.module("qs_nonfinite_lint");
     const air_check_exe = b.addExecutable(.{
         .name = "turbonax-air-check",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/turbonax_air_check.zig"),
             .target = host_target,
             .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "qs_nonfinite_lint", .module = nonfinite_lint_host_mod },
+            },
         }),
     });
     const air_check_test = addStrictTest(b, .{
@@ -531,6 +537,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/turbonax_air_check.zig"),
             .target = host_target,
             .optimize = optimize,
+            .imports = &.{
+                .{ .name = "qs_nonfinite_lint", .module = nonfinite_lint_host_mod },
+            },
         }),
     });
     const run_air_check_test = b.addRunArtifact(air_check_test);
@@ -539,12 +548,13 @@ pub fn build(b: *std.Build) void {
 
     const run_air_check = b.addRunArtifact(air_check_exe);
     run_air_check.setName("turbonax-air-check");
+    run_air_check.addArg("--groups-dir");
+    run_air_check.addDirectoryArg(b.path("groups"));
     run_air_check.addDirectoryArg(gen_out_dir);
     _ = run_air_check.addOutputFileArg("turbonax_air_check.ok");
-    if (host_target.result.os.tag == .macos) {
-        v2_step.dependOn(&run_air_check.step);
-        step.dependOn(&run_air_check.step);
-    }
+    addTrackedFileInputs(b, run_air_check, groups_files, &.{ ".qkh.hpp", ".qk.hpp", ".h", ".hpp", ".metal" });
+    v2_step.dependOn(&run_air_check.step);
+    step.dependOn(&run_air_check.step);
 
     const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite and GDN L16 gate steps") orelse false;
     const microbench_dir = b.option([]const u8, "microbench", "Path to external microbench core directory containing SHA-256 pinned core.zig, gputime.zig, pipeinfo_core.zig (required for GPU speed gates)");
@@ -582,6 +592,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
@@ -694,6 +705,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickmlx", .module = qmlx_mod },
                 .{ .name = "microbench_core", .module = mb_core_mod },
             },
         }),
@@ -841,6 +853,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_hc", .module = hc_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
         },
@@ -875,6 +888,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_hc", .module = hc_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
         },
@@ -909,6 +923,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
         },
@@ -942,6 +957,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_quant", .module = quant_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "v1_sign_lut", .module = sign_lut_mod },
@@ -995,6 +1011,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_quant", .module = quant_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
@@ -1064,6 +1081,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
@@ -1102,6 +1120,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
@@ -1126,6 +1145,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
@@ -1176,6 +1196,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
             .{ .name = "v1_sign_lut", .module = sign_lut_mod },
@@ -1251,6 +1272,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
@@ -1277,6 +1299,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_dflash2", .module = dflash2_mod },
@@ -1344,6 +1367,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "v1_sign_lut", .module = sign_lut_mod },
         },
@@ -1384,6 +1408,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "sign_lut", .module = sign_lut_mod },
@@ -1423,6 +1448,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "sign_lut", .module = sign_lut_mod },
@@ -1462,6 +1488,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "sign_lut", .module = sign_lut_mod },
@@ -1504,6 +1531,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
         },
     });
@@ -1538,6 +1566,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
@@ -1574,6 +1603,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
         },
@@ -1610,6 +1640,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
@@ -1652,6 +1683,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "microbench_core", .module = mb_core_mod },
             .{ .name = "turbonax_attn", .module = attn_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
@@ -1705,6 +1737,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
         },
     });
@@ -1728,6 +1761,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
         },
     });
@@ -1762,6 +1796,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
@@ -1791,6 +1826,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
         },
     });
@@ -1807,6 +1843,28 @@ pub fn build(b: *std.Build) void {
     run_qsa_decode_tree_parity.has_side_effects = true;
     gpu_qsa_decode_tree_parity_step.dependOn(&run_qsa_decode_tree_parity.step);
 
+    // Family 3 Non-Finite Propagation Gate (`QsaPrefillNaxI8PairedCore`)
+    const qsa_prefill_nonfinite_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_prefill_nonfinite_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const qsa_prefill_nonfinite_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-prefill-nonfinite",
+        .root_module = qsa_prefill_nonfinite_mod,
+        .filters = &.{"gpu-qsa-prefill-nonfinite:"},
+    });
+    const gpu_qsa_prefill_nonfinite_compile_step = b.step("gpu-qsa-prefill-nonfinite-compile", "Compile Family 3 QSA prefill non-finite GPU test without touching GPU");
+    gpu_qsa_prefill_nonfinite_compile_step.dependOn(&b.addInstallArtifact(qsa_prefill_nonfinite_test, .{}).step);
+    const gpu_qsa_prefill_nonfinite_parity_step = b.step("gpu-qsa-prefill-nonfinite-parity", "Run Family 3 QSA prefill NaN/Inf propagation GPU test");
+    const run_qsa_prefill_nonfinite = b.addRunArtifact(qsa_prefill_nonfinite_test);
+    run_qsa_prefill_nonfinite.has_side_effects = true;
+    gpu_qsa_prefill_nonfinite_parity_step.dependOn(&run_qsa_prefill_nonfinite.step);
+
     // 16-Way Split Radix QSA Select 0-ULP Parity, Auto-Routing & Live Shader Mutant Gate
     const qsa_split_select_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qsa_split_select_parity.zig"),
@@ -1814,6 +1872,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
         },
     });
@@ -1837,6 +1896,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
@@ -1902,6 +1962,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
@@ -1926,6 +1987,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
         },
     });

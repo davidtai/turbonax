@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const nax_int8 = @import("turbonax_nax_int8");
 const table = @import("generated_served_dispatch_table.zig");
 const harness = @import("gpu_gate_harness.zig");
@@ -219,7 +220,7 @@ fn fillRoutingInds(dst: []u32, e_cnt: u32, seed: u64) void {
 // ── Verbatim v1 Metal Compilation Helpers ───────────────────────────────────
 
 const CompiledV1 = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *CompiledV1, allocator: std.mem.Allocator) void {
@@ -248,7 +249,7 @@ fn compileV1Stage1(
 
     const in_names = [_][]const u8{ "X_ROT", "W", "MS", "WS", "INDS", "W_SGU", "WS_SGU" };
     const out_names = [_][]const u8{"Y"};
-    const tmpls = [_]qs.custom_kernel.TemplateBinding{
+    const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "XT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "K", .value = .{ .int = S1_K } },
@@ -260,7 +261,7 @@ fn compileV1Stage1(
     };
     const ins = [_]qs.Tensor{ x_rot, w, ms, ws, inds, w_sgu, ws_sgu };
     const outs = [_]qs.Tensor{y};
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         allocator,
         .{
             .name = row.base_name,
@@ -302,7 +303,7 @@ fn compileV1Stage2(
 
     const in_names = [_][]const u8{ "ACT_ROT", "W_DN", "MS_DN", "WS_DN", "INDS", "SCORES", "W_SDN", "WS_SDN", "GATE" };
     const out_names = [_][]const u8{"OUT"};
-    const tmpls = [_]qs.custom_kernel.TemplateBinding{
+    const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "AT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "K_OUT", .value = .{ .int = S2_K_OUT } },
@@ -314,7 +315,7 @@ fn compileV1Stage2(
     };
     const ins = [_]qs.Tensor{ act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate };
     const outs = [_]qs.Tensor{out};
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         allocator,
         .{
             .name = row.base_name,
@@ -351,7 +352,7 @@ fn dispatchS1V1(
     var enc = try cb.beginCompute();
     const ins = [_]qs.Tensor{ x_rot, w, ms, ws, inds, w_sgu, ws_sgu };
     const outs = [_]qs.Tensor{y};
-    try qs.custom_kernel.dispatchPsoRw(
+    try qmlx.custom_kernel.dispatchPsoRw(
         ctx.dev,
         &ctx.pipelines,
         &enc,
@@ -413,7 +414,7 @@ fn dispatchS2V1(
     var enc = try cb.beginCompute();
     const ins = [_]qs.Tensor{ act_rot, w_dn, ms_dn, ws_dn, inds, scores, w_sdn, ws_sdn, gate };
     const outs = [_]qs.Tensor{out};
-    try qs.custom_kernel.dispatchPsoRw(
+    try qmlx.custom_kernel.dispatchPsoRw(
         ctx.dev,
         &ctx.pipelines,
         &enc,
@@ -821,7 +822,7 @@ fn verifySingleS1Row(
             fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
                 const ins = [_]qs.Tensor{ a.x_rot, a.w, a.ms, a.ws, a.inds, a.w_sgu, a.ws_sgu };
                 const outs_a = [_]qs.Tensor{a.y1};
-                try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins, &outs_a, .{ 32, h4dec.S1_N_BLOCKS * h4dec.S1_SGS, a.m_tok * (h4dec.S1_TOPK + 1) }, .{ 32, h4dec.S1_SGS, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins, &outs_a, .{ 32, h4dec.S1_N_BLOCKS * h4dec.S1_SGS, a.m_tok * (h4dec.S1_TOPK + 1) }, .{ 32, h4dec.S1_SGS, 1 }, null);
             }
             fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                 _ = try h4dec.encodeHint4lMoeDecodeS1SharedFast(a.c.dev, &a.c.pipelines, enc, .{
@@ -1021,7 +1022,7 @@ pub fn runHint4lDecodePerRowVerification(run_timing: bool) !void {
                 fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
                     const ins = [_]qs.Tensor{ a.act_rot, a.w_dn, a.ms_dn, a.ws_dn, a.inds, a.scores, a.w_sdn, a.ws_sdn, a.gate };
                     const outs_a = [_]qs.Tensor{a.out1};
-                    try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins, &outs_a, .{ h4dec.S2_N_BLOCKS * h4dec.S2_NT, 1, 1 }, .{ h4dec.S2_NT, 1, 1 }, null);
+                    try qmlx.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, &ins, &outs_a, .{ h4dec.S2_N_BLOCKS * h4dec.S2_NT, 1, 1 }, .{ h4dec.S2_NT, 1, 1 }, null);
                 }
                 fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                     _ = try h4dec.encodeHint4lMoeDecodeS2WsumInlineShared(a.c.dev, &a.c.pipelines, enc, .{

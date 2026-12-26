@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const nax_int8 = @import("turbonax_nax_int8");
 const hyb = nax_int8.hint4l_moe_hybrid;
 const grp = nax_int8.hint4l_moe_grouped;
@@ -158,7 +159,7 @@ fn extractH4lFastHeader(allocator: std.mem.Allocator) ![]u8 {
 }
 
 const CompiledV1 = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *CompiledV1, allocator: std.mem.Allocator) void {
@@ -204,13 +205,13 @@ fn compileV1Custom(
     source: []const u8,
     in_names: []const []const u8,
     out_names: []const []const u8,
-    tmpls: []const qs.custom_kernel.TemplateBinding,
+    tmpls: []const qmlx.custom_kernel.TemplateBinding,
     ins: []const qs.Tensor,
     outs: []const qs.Tensor,
 ) !CompiledV1 {
     const sliced = try sliceMoeModeSource(allocator, source, header);
     defer if (sliced) |s| allocator.free(s);
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         allocator,
         .{
             .name = name,
@@ -471,8 +472,8 @@ fn runHybridCase(
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_cs1.pso, v1_cs1.gen.shape_infos, &cs1_ins, &cs1_outs, .{ 32, s1_n / 2, max_u }, .{ 32, 8, 1 }, null);
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_hs1.pso, v1_hs1.gen.shape_infos, &hs1_ins, &hs1_outs, .{ (s1_n / 64) * 128, max_ht, 1 }, .{ 128, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_cs1.pso, v1_cs1.gen.shape_infos, &cs1_ins, &cs1_outs, .{ 32, s1_n / 2, max_u }, .{ 32, 8, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_hs1.pso, v1_hs1.gen.shape_infos, &hs1_ins, &hs1_outs, .{ (s1_n / 64) * 128, max_ht, 1 }, .{ 128, 1, 1 }, null);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -537,8 +538,8 @@ fn runHybridCase(
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_cs2.pso, v1_cs2.gen.shape_infos, &cs2_ins, &cs2_outs, .{ 32, s2_n / 4, max_u }, .{ 32, 8, 1 }, null);
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_hs2.pso, v1_hs2.gen.shape_infos, &hs2_ins, &hs2_outs, .{ (s2_n / 64) * 128, max_ht, 1 }, .{ 128, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_cs2.pso, v1_cs2.gen.shape_infos, &cs2_ins, &cs2_outs, .{ 32, s2_n / 4, max_u }, .{ 32, 8, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_hs2.pso, v1_hs2.gen.shape_infos, &hs2_ins, &hs2_outs, .{ (s2_n / 64) * 128, max_ht, 1 }, .{ 128, 1, 1 }, null);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -869,10 +870,10 @@ fn runHybridCase(
     if (do_timing and is_served_shape) {
         const HybridTimingCtx = struct {
             ctx: *qs.Context,
-            p_cs1: qs.Pipeline, s_cs1: []const qs.custom_kernel.ShapeInfo, i_cs1: []const qs.Tensor, o_cs1: []const qs.Tensor,
-            p_hs1: qs.Pipeline, s_hs1: []const qs.custom_kernel.ShapeInfo, i_hs1: []const qs.Tensor, o_hs1: []const qs.Tensor,
-            p_cs2: qs.Pipeline, s_cs2: []const qs.custom_kernel.ShapeInfo, i_cs2: []const qs.Tensor, o_cs2: []const qs.Tensor,
-            p_hs2: qs.Pipeline, s_hs2: []const qs.custom_kernel.ShapeInfo, i_hs2: []const qs.Tensor, o_hs2: []const qs.Tensor,
+            p_cs1: qs.Pipeline, s_cs1: []const qmlx.custom_kernel.ShapeInfo, i_cs1: []const qs.Tensor, o_cs1: []const qs.Tensor,
+            p_hs1: qs.Pipeline, s_hs1: []const qmlx.custom_kernel.ShapeInfo, i_hs1: []const qs.Tensor, o_hs1: []const qs.Tensor,
+            p_cs2: qs.Pipeline, s_cs2: []const qmlx.custom_kernel.ShapeInfo, i_cs2: []const qs.Tensor, o_cs2: []const qs.Tensor,
+            p_hs2: qs.Pipeline, s_hs2: []const qmlx.custom_kernel.ShapeInfo, i_hs2: []const qs.Tensor, o_hs2: []const qs.Tensor,
             mu: u32, mht: u32,
             v2_cs1: qs.Pipeline, sp_cs1: hyb.Hint4lColdS1Spec,
             v2_hs1: qs.Pipeline, sp_hs1: hyb.Hint4lHotS1Spec,
@@ -880,11 +881,11 @@ fn runHybridCase(
             v2_hs2: qs.Pipeline, sp_hs2: hyb.Hint4lHotS2Spec,
 
             fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
-                try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p_cs1, self.s_cs1, self.i_cs1, self.o_cs1, .{ 32, hyb.S1_N / 2, self.mu }, .{ 32, 8, 1 }, null);
-                try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p_hs1, self.s_hs1, self.i_hs1, self.o_hs1, .{ (hyb.S1_N / 64) * 128, self.mht, 1 }, .{ 128, 1, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p_cs1, self.s_cs1, self.i_cs1, self.o_cs1, .{ 32, hyb.S1_N / 2, self.mu }, .{ 32, 8, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p_hs1, self.s_hs1, self.i_hs1, self.o_hs1, .{ (hyb.S1_N / 64) * 128, self.mht, 1 }, .{ 128, 1, 1 }, null);
                 enc.memoryBarrierBuffers();
-                try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p_cs2, self.s_cs2, self.i_cs2, self.o_cs2, .{ 32, hyb.S2_N / 4, self.mu }, .{ 32, 8, 1 }, null);
-                try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p_hs2, self.s_hs2, self.i_hs2, self.o_hs2, .{ (hyb.S2_N / 64) * 128, self.mht, 1 }, .{ 128, 1, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p_cs2, self.s_cs2, self.i_cs2, self.o_cs2, .{ 32, hyb.S2_N / 4, self.mu }, .{ 32, 8, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p_hs2, self.s_hs2, self.i_hs2, self.o_hs2, .{ (hyb.S2_N / 64) * 128, self.mht, 1 }, .{ 128, 1, 1 }, null);
             }
             fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                 _ = try hyb.encodeHint4lMoeColdS1WithPso(enc, self.v2_cs1, self.sp_cs1);
@@ -1068,7 +1069,7 @@ fn runAll(do_timing: bool) !void {
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_gs1.pso, v1_gs1.gen.shape_infos, &gs1_ins, &gs1_outs, .{ 32, hyb.S1_N / 2, mu }, .{ 32, 8, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_gs1.pso, v1_gs1.gen.shape_infos, &gs1_ins, &gs1_outs, .{ 32, hyb.S1_N / 2, mu }, .{ 32, 8, 1 }, null);
             _ = try grp.encodeHint4lMoeGroupedS1(ctx.dev, &ctx.pipelines, &enc, .{
                 .x_rot = g_x1.t, .w = w1.t, .ms = ms1.t, .ws = ws1.t,
                 .active_exp = g_ae.t, .exp_off = g_eo.t, .num_active = g_na.t, .sorted_pair = g_sp.t, .y = gy1_v2.t,
@@ -1093,7 +1094,7 @@ fn runAll(do_timing: bool) !void {
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_gs2.pso, v1_gs2.gen.shape_infos, &gs2_ins, &gs2_outs, .{ 32, hyb.S2_N / 4, mu }, .{ 32, 8, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_gs2.pso, v1_gs2.gen.shape_infos, &gs2_ins, &gs2_outs, .{ 32, hyb.S2_N / 4, mu }, .{ 32, 8, 1 }, null);
             _ = try grp.encodeHint4lMoeGroupedS2(ctx.dev, &ctx.pipelines, &enc, .{
                 .x_rot = g_act.t, .w = w2.t, .ms = ms2.t, .ws = ws2.t,
                 .active_exp = g_ae.t, .exp_off = g_eo.t, .num_active = g_na.t, .sorted_pair = g_sp.t, .scores = g_sc.t, .y = gy2_v2.t,
@@ -1117,16 +1118,16 @@ fn runAll(do_timing: bool) !void {
             const gtag = std.fmt.bufPrint(&gtag_buf, "grouped_m{d}", .{gm}) catch "grouped_m";
             const GrpTimingCtx = struct {
                 ctx: *qs.Context,
-                p1: qs.Pipeline, s1: []const qs.custom_kernel.ShapeInfo, in1: []const qs.Tensor, o1: []const qs.Tensor,
-                p2: qs.Pipeline, s2: []const qs.custom_kernel.ShapeInfo, in2: []const qs.Tensor, o2: []const qs.Tensor,
+                p1: qs.Pipeline, s1: []const qmlx.custom_kernel.ShapeInfo, in1: []const qs.Tensor, o1: []const qs.Tensor,
+                p2: qs.Pipeline, s2: []const qmlx.custom_kernel.ShapeInfo, in2: []const qs.Tensor, o2: []const qs.Tensor,
                 mu_v: u32,
                 v2_p1: qs.Pipeline, sp1: grp.Hint4lGroupedS1Spec,
                 v2_p2: qs.Pipeline, sp2: grp.Hint4lGroupedS2Spec,
 
                 fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
-                    try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p1, self.s1, self.in1, self.o1, .{ 32, hyb.S1_N / 2, self.mu_v }, .{ 32, 8, 1 }, null);
+                    try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p1, self.s1, self.in1, self.o1, .{ 32, hyb.S1_N / 2, self.mu_v }, .{ 32, 8, 1 }, null);
                     enc.memoryBarrierBuffers();
-                    try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p2, self.s2, self.in2, self.o2, .{ 32, hyb.S2_N / 4, self.mu_v }, .{ 32, 8, 1 }, null);
+                    try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p2, self.s2, self.in2, self.o2, .{ 32, hyb.S2_N / 4, self.mu_v }, .{ 32, 8, 1 }, null);
                 }
                 fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                     _ = try grp.encodeHint4lMoeGroupedS1WithPso(enc, self.v2_p1, self.sp1);

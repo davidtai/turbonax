@@ -27,6 +27,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const nonfinite_lint = @import("qs_nonfinite_lint");
 
 const MAX_SRC_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IR_BYTES: usize = 16 * 1024 * 1024;
@@ -3651,6 +3652,186 @@ fn ensureDirExists(cwd: std.Io.Dir, io: std.Io, path: []const u8) !void {
     try cwd.createDirPath(io, path);
 }
 
+/// Explicit, monotonically shrinking non-finite source lint allowlist for `groups/` kernel files.
+/// Enforced via Quicksilver's shared `qs_nonfinite_lint` scanner (`src/metal/nonfinite_lint.zig`)
+/// with `check_stale = true` so migrating any family strictly shrinks or deletes its entry.
+pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
+    .{ .rel_path = "groups/attn/kernels/attn_dense_nax_256q8_core.qkh.hpp", .max_calls = 9, .reason = "existing integer/float min/max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/attn/kernels/attn_dense_nax_core.qkh.hpp", .max_calls = 9, .reason = "existing integer/float min/max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/attn/kernels/attn_flash_int8_d128_core.qkh.hpp", .max_calls = 9, .reason = "existing integer/float min/max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/attn/kernels/attn_int8_quant_core.qkh.hpp", .max_calls = 23, .reason = "existing integer/float min/max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/attn/kernels/attn_int8_vprep_core.qkh.hpp", .max_calls = 1, .reason = "existing float max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/attn/kernels/attn_lane_bf16_core.qkh.hpp", .max_calls = 24, .reason = "existing integer/float min/max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/attn/kernels/attn_qkv_mpp_core.qkh.hpp", .max_calls = 5, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/attn/kernels/attn_tiles.qkh.hpp", .max_calls = 1, .reason = "existing float max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/dense_int8/kernels/dense_int8_fold_core.qkh.hpp", .max_calls = 4, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/dense_int8/kernels/dense_int8_hooks.qkh.hpp", .max_calls = 10, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/dense_int8/kernels/dense_int8_narrow_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp", .max_calls = 5, .reason = "Family 4: attention split-merge & softmax" },
+    .{ .rel_path = "groups/dflash2/kernels/dflash2_map_hooks.qkh.hpp", .max_calls = 1, .reason = "Family 4: attention split-merge & softmax" },
+    .{ .rel_path = "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp", .max_calls = 15, .reason = "existing selector isfinite/max/min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
+    .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_generic_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
+    .{ .rel_path = "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp", .max_calls = 7, .reason = "existing integer min/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_prefill_down_core.qkh.hpp", .max_calls = 6, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_silu_quant_rf_part_core.qkh.hpp", .max_calls = 5, .reason = "existing quant max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_up_mix_prefill_from_h_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/ple_core.qkh.hpp", .max_calls = 2, .reason = "Family 1: PLE gate/norm" },
+    .{ .rel_path = "groups/nax_bf16/kernels/nax_bf16_q4_row_invariant_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_bf16/kernels/nax_bf16_row_exact_bf16_gemv_core.qkh.hpp", .max_calls = 1, .reason = "existing integer max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_grouped_s1_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_coop_stage1_b256_core.qkh.hpp", .max_calls = 4, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_coop_stage2_det5_b256_core.qkh.hpp", .max_calls = 12, .reason = "Family 2: DET_I32=2 / DET5 MoE scatter" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_dense_stage1_b256_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_group_small_m_core.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_group_small_m_hybrid_core.qkh.hpp", .max_calls = 6, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_route_b256_core.qkh.hpp", .max_calls = 9, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_route_par_core.qkh.hpp", .max_calls = 11, .reason = "integer-only uint tile/count min/max (5 added in #153 at :139/:148/:158/:268-269/:402-403, no float logits)" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_router_prefill_i8_core.qkh.hpp", .max_calls = 26, .reason = "Family 7: router top-K" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_router_softmax_core.qkh.hpp", .max_calls = 17, .reason = "Family 7: router top-K" },
+    .{ .rel_path = "groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp", .max_calls = 9, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/nax_int8_moe_core.qkh.hpp", .max_calls = 3, .reason = "Family 2: DET_I32=2 / DET5 MoE scatter" },
+    .{ .rel_path = "groups/nax_int8/kernels/nax_int8_moe_router_core.qkh.hpp", .max_calls = 15, .reason = "Family 7: router top-K" },
+    .{ .rel_path = "groups/nax_int8/kernels/nax_w8a16_core.qkh.hpp", .max_calls = 6, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/q2_lm_head_core.qkh.hpp", .max_calls = 73, .reason = "existing q2_lm_head (#131); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_attn_prefill_qkv_prep_core.qkh.hpp", .max_calls = 11, .reason = "Family 6: symmetric INT8 quantizers" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_core.qkh.hpp", .max_calls = 5, .reason = "Families 4 & 5: attention softmax + QSA indexer ReLU" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp", .max_calls = 14, .reason = "Family 4: attention split-merge & softmax" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_decode_core.qkh.hpp", .max_calls = 30, .reason = "Family 4: attention split-merge & softmax" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_int8_row_quant_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp", .max_calls = 33, .reason = "Family 6: symmetric INT8 quantizers" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_oq4e_attn_decode_core.qkh.hpp", .max_calls = 4, .reason = "existing integer/float max/min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_prefill_nax_i8_paired_core.qkh.hpp", .max_calls = 24, .reason = "Family 3 fixed: 14 int min/max/clamp + 10 softmax max guarded by per-row poison_0/1" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_score_decode_core.qkh.hpp", .max_calls = 3, .reason = "Family 5: QSA indexer ReLU" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp", .max_calls = 4, .reason = "existing integer/float max/min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_select_packed_core.qkh.hpp", .max_calls = 6, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_select_split_core.qkh.hpp", .max_calls = 7, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp", .max_calls = 6, .reason = "Family 4: attention split-merge & softmax" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/quant/kernels/hint8_convert_core.qkh.hpp", .max_calls = 21, .reason = "Family 6: symmetric INT8 quantizers" },
+    .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
+    .{ .rel_path = "groups/quant/kernels/quant_h256_hooks.qkh.hpp", .max_calls = 8, .reason = "Family 6: symmetric INT8 quantizers" },
+};
+
+const NonFiniteLintSummary = struct {
+    files_scanned: usize = 0,
+    total_allowlisted_calls: usize = 0,
+};
+
+fn runNonFiniteSourceLint(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: std.Io.Dir,
+    groups_dir_path: []const u8,
+    allowlist: []const nonfinite_lint.AllowlistEntry,
+    check_stale: bool,
+    quiet: bool,
+) !NonFiniteLintSummary {
+    var dir = try cwd.openDir(io, groups_dir_path, .{ .iterate = true });
+    defer dir.close(io);
+
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+
+    var rel_paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (rel_paths.items) |p| allocator.free(p);
+        rel_paths.deinit(allocator);
+    }
+
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!nonfinite_lint.isKernelSourcePath(entry.basename)) continue;
+        const rel = try std.fmt.allocPrint(allocator, "groups/{s}", .{entry.path});
+        try rel_paths.append(allocator, rel);
+    }
+    std.mem.sort([]u8, rel_paths.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    const hits = try allocator.alloc(usize, allowlist.len);
+    defer allocator.free(hits);
+    @memset(hits, 0);
+
+    var summary: NonFiniteLintSummary = .{};
+    var first_err: ?anyerror = null;
+
+    for (rel_paths.items) |rel| {
+        const sub = rel["groups/".len..];
+        const bytes = try dir.readFileAlloc(io, sub, allocator, .limited(MAX_SRC_BYTES));
+        defer allocator.free(bytes);
+        summary.files_scanned += 1;
+
+        const verdict = try nonfinite_lint.checkFile(allocator, rel, bytes, allowlist, check_stale);
+        switch (verdict) {
+            .skipped_owner_header => {},
+            .ok => |ok| {
+                summary.total_allowlisted_calls += ok.count;
+                if (ok.allowlist_idx) |idx| hits[idx] += 1;
+            },
+            .exceeded_allowlist => |ex| {
+                hits[ex.allowlist_idx] += 1;
+                if (!quiet) {
+                    std.debug.print(
+                        "[turbonax-air-check] NONFINITE FAIL {s}:{d}: unsafe calls={d} exceeds allowlist ({d}); first '{s}'; use qs_nonfinite.h\n",
+                        .{ rel, ex.scan.first_line, ex.observed, ex.allowed, ex.scan.firstIdent() },
+                    );
+                }
+                if (first_err == null) first_err = error.ForbiddenNonfiniteUnsafeCall;
+            },
+            .stale_allowlist => |st| {
+                hits[st.allowlist_idx] += 1;
+                if (!quiet) {
+                    std.debug.print(
+                        "[turbonax-air-check] NONFINITE FAIL stale allowlist '{s}': observed={d} < allowlist ({d}); shrink NONFINITE_ALLOWLIST\n",
+                        .{ rel, st.observed, st.allowed },
+                    );
+                }
+                if (first_err == null) first_err = error.StaleNonfiniteAllowlist;
+            },
+            .unallowlisted => |u| {
+                if (!quiet) {
+                    std.debug.print(
+                        "[turbonax-air-check] NONFINITE FAIL {s}:{d}: forbidden non-finite-unsafe {s} call '{s}' (count={d}); use qs_nonfinite.h\n",
+                        .{ rel, u.scan.first_line, @tagName(u.scan.first_kind), u.scan.firstIdent(), u.scan.total },
+                    );
+                }
+                if (first_err == null) first_err = error.ForbiddenNonfiniteUnsafeCall;
+            },
+        }
+    }
+
+    if (check_stale) {
+        for (allowlist, 0..) |entry, idx| {
+            if (hits[idx] == 0) {
+                if (!quiet) {
+                    std.debug.print(
+                        "[turbonax-air-check] NONFINITE FAIL stale allowlist '{s}': file not found or 0 matches\n",
+                        .{entry.rel_path},
+                    );
+                }
+                if (first_err == null) first_err = error.StaleNonfiniteAllowlist;
+            }
+        }
+    }
+
+    if (first_err) |e| return e;
+    if (!quiet) {
+        std.debug.print(
+            "[turbonax-air-check] PASS (nonfinite-lint): {d} kernel files scanned ({d} allowlisted files, {d} tracked calls)\n",
+            .{ summary.files_scanned, allowlist.len, summary.total_allowlisted_calls },
+        );
+    }
+    return summary;
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -3658,31 +3839,46 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(args);
 
     var require_metal4 = false;
+    var groups_dir: ?[]const u8 = null;
     var generated_dir: ?[]const u8 = null;
     var out_ok_path: ?[]const u8 = null;
 
-    for (args[1..]) |arg| {
+    var arg_i: usize = 1;
+    while (arg_i < args.len) : (arg_i += 1) {
+        const arg = args[arg_i];
         if (std.mem.eql(u8, arg, "--require-metal4")) {
             require_metal4 = true;
+        } else if (std.mem.eql(u8, arg, "--groups-dir")) {
+            arg_i += 1;
+            if (arg_i >= args.len) {
+                std.debug.print("usage: turbonax-air-check [--require-metal4] [--groups-dir <dir>] <generated_dir> [out_ok_path]\n", .{});
+                std.process.exit(2);
+            }
+            groups_dir = args[arg_i];
         } else if (std.mem.startsWith(u8, arg, "-")) {
-            std.debug.print("usage: turbonax-air-check [--require-metal4] <generated_dir> [out_ok_path]\n", .{});
+            std.debug.print("usage: turbonax-air-check [--require-metal4] [--groups-dir <dir>] <generated_dir> [out_ok_path]\n", .{});
             std.process.exit(2);
         } else if (generated_dir == null) {
             generated_dir = arg;
         } else if (out_ok_path == null) {
             out_ok_path = arg;
         } else {
-            std.debug.print("usage: turbonax-air-check [--require-metal4] <generated_dir> [out_ok_path]\n", .{});
+            std.debug.print("usage: turbonax-air-check [--require-metal4] [--groups-dir <dir>] <generated_dir> [out_ok_path]\n", .{});
             std.process.exit(2);
         }
     }
 
     const gen_dir = generated_dir orelse {
-        std.debug.print("usage: turbonax-air-check [--require-metal4] <generated_dir> [out_ok_path]\n", .{});
+        std.debug.print("usage: turbonax-air-check [--require-metal4] [--groups-dir <dir>] <generated_dir> [out_ok_path]\n", .{});
         std.process.exit(2);
     };
 
     const cwd = std.Io.Dir.cwd();
+
+    // Phase 0 (cross-platform): enforce non-finite source lint over `groups/` kernel headers.
+    if (groups_dir) |gdir| {
+        _ = try runNonFiniteSourceLint(allocator, io, cwd, gdir, &NONFINITE_ALLOWLIST, true, false);
+    }
     const tmp_root = init.environ_map.get("TMPDIR") orelse "/tmp";
     const owned_work_dir: ?[]u8 = if (out_ok_path == null)
         try std.fs.path.join(allocator, &.{ tmp_root, "turbonax-air-check" })
@@ -4150,5 +4346,67 @@ test "turbonax-air-check: allows Metal function_constant air.static_init stub an
     try std.testing.expectError(
         error.UnintendedOutlinedFunction,
         lintShaderAir("demo_fc", "qs_fus__demo_fc", .mlx_safe, bad_outlined_ir, null),
+    );
+}
+
+test "turbonax-air-check: NONFINITE_ALLOWLIST is sorted, unique, and enforces red-first lint" {
+    for (1..NONFINITE_ALLOWLIST.len) |i| {
+        try std.testing.expect(std.mem.order(u8, NONFINITE_ALLOWLIST[i - 1].rel_path, NONFINITE_ALLOWLIST[i].rel_path) == .lt);
+        try std.testing.expect(NONFINITE_ALLOWLIST[i].max_calls > 0);
+        try std.testing.expect(NONFINITE_ALLOWLIST[i].reason.len > 0);
+    }
+
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+
+    try tmp.dir.createDirPath(io, "demo/kernels");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "demo/kernels/clean.qkh.hpp",
+        .data = "float f(float a, float b) { return qs_max_nan_f32(a, b); }\n",
+    });
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_path);
+
+    const cwd = std.Io.Dir.cwd();
+    const empty_allow = [_]nonfinite_lint.AllowlistEntry{};
+    const ok_sum = try runNonFiniteSourceLint(a, io, cwd, tmp_path, &empty_allow, true, true);
+    try std.testing.expectEqual(@as(usize, 1), ok_sum.files_scanned);
+    try std.testing.expectEqual(@as(usize, 0), ok_sum.total_allowlisted_calls);
+
+    // Unallowlisted raw metal::max fails closed.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "demo/kernels/bad.qkh.hpp",
+        .data = "float f(float a, float b) { return metal::max(a, b); }\n",
+    });
+    try std.testing.expectError(
+        error.ForbiddenNonfiniteUnsafeCall,
+        runNonFiniteSourceLint(a, io, cwd, tmp_path, &empty_allow, true, true),
+    );
+
+    // Exact allowlist passes; exceeded allowlist fails; stale allowlist (higher max_calls or missing file) fails.
+    const exact_allow = [_]nonfinite_lint.AllowlistEntry{
+        .{ .rel_path = "groups/demo/kernels/bad.qkh.hpp", .max_calls = 1, .reason = "unit test" },
+    };
+    const exact_sum = try runNonFiniteSourceLint(a, io, cwd, tmp_path, &exact_allow, true, true);
+    try std.testing.expectEqual(@as(usize, 1), exact_sum.total_allowlisted_calls);
+
+    const stale_high = [_]nonfinite_lint.AllowlistEntry{
+        .{ .rel_path = "groups/demo/kernels/bad.qkh.hpp", .max_calls = 2, .reason = "unit test" },
+    };
+    try std.testing.expectError(
+        error.StaleNonfiniteAllowlist,
+        runNonFiniteSourceLint(a, io, cwd, tmp_path, &stale_high, true, true),
+    );
+
+    const stale_missing = [_]nonfinite_lint.AllowlistEntry{
+        .{ .rel_path = "groups/demo/kernels/bad.qkh.hpp", .max_calls = 1, .reason = "unit test" },
+        .{ .rel_path = "groups/demo/kernels/deleted.qkh.hpp", .max_calls = 1, .reason = "unit test" },
+    };
+    try std.testing.expectError(
+        error.StaleNonfiniteAllowlist,
+        runNonFiniteSourceLint(a, io, cwd, tmp_path, &stale_missing, true, true),
     );
 }
