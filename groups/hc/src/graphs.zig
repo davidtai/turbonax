@@ -1976,7 +1976,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_affine_q8g64_l2_inj_no32 },
     .{ .graph = graph_hc_affine_q8g64_l2_inj_no64 },
     .{ .graph = graph_hc_affine_q8g64_l2_inj_no128 },
-    .{ .graph = graph_ple_conv_bf16, .unserved_math_mode = "fast" },
+    .{ .graph = graph_ple_conv_bf16 },
     .{ .graph = graph_hc_mix_bf16, .unserved_math_mode = "fast" },
     .{ .graph = graph_hc_affine_q8g64_prefill_norm_noinj },
     .{ .graph = graph_hc_affine_q8g64_prefill_norm_inj },

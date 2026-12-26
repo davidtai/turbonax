@@ -70,6 +70,49 @@ fn f32UlpDiff(a: f32, b: f32) u32 {
     return if (ua > ub) ua - ub else ub - ua;
 }
 
+/// Apple Silicon Metal GPU FP32/BF16 arithmetic executes in DAZ/FTZ mode:
+/// non-zero subnormals (`0 < |x| < 2^-126`) flush to signed zero on input and output.
+fn metalFtzF32(x: f32) f32 {
+    const bits: u32 = @bitCast(x);
+    const abs_bits = bits & 0x7FFF_FFFF;
+    if (abs_bits > 0 and abs_bits < 0x0080_0000) {
+        return @bitCast(bits & 0x8000_0000);
+    }
+    return x;
+}
+
+fn f32ToBf16BitsMetalFtz(x: f32) u16 {
+    return harness.f32ToBf16Bits(metalFtzF32(x));
+}
+
+/// Exact stock MLX `Sigmoid<bfloat>` step-by-step rounding on Apple Silicon Metal GPU (DAZ/FTZ).
+/// Matches `sigtab[65536]` on all 65,533 non-subnormal-output patterns (all 1,089 F8 normal diffs)
+/// and flushes the 3 subnormal outputs (`0xC2AF..0xC2B1`, `1/den < 2^-126`) to `0.0` matching AGX hardware.
+fn mlxSigmoidBf16Bits(bits: u16) u16 {
+    if ((bits & 0x7FFF) > 0x7F80) return 0x7FC0;
+    const x = metalFtzF32(harness.bf16BitsToF32(bits));
+    const ex = harness.bf16BitsToF32(f32ToBf16BitsMetalFtz(@exp(@abs(x))));
+    const den = harness.bf16BitsToF32(f32ToBf16BitsMetalFtz(1.0 + ex));
+    const sy = f32ToBf16BitsMetalFtz(1.0 / den);
+    if (x < 0.0) return sy;
+    return f32ToBf16BitsMetalFtz(1.0 - harness.bf16BitsToF32(sy));
+}
+
+fn pleEpilogueStockBf16(acc: f32, gv_bits: u16, stm_bits: u16) u16 {
+    const conv_bits = f32ToBf16BitsMetalFtz(acc);
+    const sig_bits = mlxSigmoidBf16Bits(conv_bits);
+    const conv_act = f32ToBf16BitsMetalFtz(metalFtzF32(harness.bf16BitsToF32(conv_bits)) * metalFtzF32(harness.bf16BitsToF32(sig_bits)));
+    const addend = f32ToBf16BitsMetalFtz(metalFtzF32(harness.bf16BitsToF32(gv_bits)) + metalFtzF32(harness.bf16BitsToF32(conv_act)));
+    return f32ToBf16BitsMetalFtz(metalFtzF32(harness.bf16BitsToF32(stm_bits)) + metalFtzF32(harness.bf16BitsToF32(addend)));
+}
+
+fn gdnNormGateStockBf16(yv: f32, inv_rms: f32, nw_bits: u16, z_bits: u16) u16 {
+    const y_scaled = f32ToBf16BitsMetalFtz(metalFtzF32(yv) * metalFtzF32(inv_rms));
+    const y_norm = f32ToBf16BitsMetalFtz(metalFtzF32(harness.bf16BitsToF32(nw_bits)) * metalFtzF32(harness.bf16BitsToF32(y_scaled)));
+    const sig_bits = mlxSigmoidBf16Bits(z_bits);
+    return f32ToBf16BitsMetalFtz(metalFtzF32(harness.bf16BitsToF32(y_norm)) * metalFtzF32(harness.bf16BitsToF32(sig_bits)));
+}
+
 fn fwht256F64(buf: *[256]f64) void {
     var len: usize = 1;
     while (len < 256) : (len <<= 1) {
@@ -450,17 +493,19 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeNormGateQuant 0-ULP vs prefill +
 }
 
 // ============================================================================
-// 5. turbonax_gdn: encodeBf16GdnNormGate vs f64 oracle
+// 5. turbonax_gdn: encodeBf16GdnNormGate (stock MLX 0-ULP F1/F8, O3/O5, M=1 vs M=4)
 // ============================================================================
 
-test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate vs f64 oracle" {
+test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate stock MLX F1/F8 (all 65536 BF16), O3/O5, and M=1 vs M=4" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
+    // (a) Stress shapes: D=128 (1-pass float4 + vec<bfloat,4> fast path) and D in {64, 193, 256} (scalar fallback)
     const cases = [_]struct { m: u32, hv: u32, d: u32 }{
         .{ .m = 1, .hv = 4, .d = 64 },
         .{ .m = 7, .hv = 8, .d = 128 },
+        .{ .m = 3, .hv = 3, .d = 193 },
         .{ .m = 5, .hv = 16, .d = 256 },
     };
     for (cases) |tc| {
@@ -475,10 +520,10 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate vs f64 oracle" {
 
         const out_g = try harness.allocGuardedTensor(&arena, &.{ @intCast(tc.m), @intCast(tc.hv), @intCast(tc.d) }, .bfloat16, true);
         var cb_enc = try ctx.beginCommandBuffer(false);
-            var enc = try cb_enc.beginCompute();
+        var enc = try cb_enc.beginCompute();
         _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_g.view, .eps = 1e-6 });
         enc.end();
-            _ = try cb_enc.commitAndWait();
+        _ = try cb_enc.commitAndWait();
         try checkGuardTail(out_g);
 
         const y_b = y.hostSlice(u16).?;
@@ -493,19 +538,125 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate vs f64 oracle" {
                     const yf: f64 = harness.bf16BitsToF32(y_b[base + d]);
                     ssq += yf * yf;
                 }
-                const inv_rms = 1.0 / @sqrt(ssq / @as(f64, @floatFromInt(tc.d)) + 1e-6);
+                const inv_rms: f32 = @floatCast(1.0 / @sqrt(ssq / @as(f64, @floatFromInt(tc.d)) + 1e-6));
                 for (0..tc.d) |d| {
-                    const yf: f64 = harness.bf16BitsToF32(y_b[base + d]);
-                    const zf: f64 = harness.bf16BitsToF32(z_b[base + d]);
-                    const wf: f64 = harness.bf16BitsToF32(nw_b[d]);
-                    const sig = 1.0 / (1.0 + @exp(-zf));
-                    const ref_u16 = harness.f32ToBf16Bits(@floatCast((yf * inv_rms * wf) * sig));
+                    const ref_u16 = gdnNormGateStockBf16(harness.bf16BitsToF32(y_b[base + d]), inv_rms, nw_b[d], z_b[base + d]);
                     try std.testing.expect(bf16UlpDiff(ref_u16, got_b[base + d]) <= 1);
                 }
             }
         }
     }
-    std.debug.print("[STAGING-PORTS] 5/9 gdn encodeBf16GdnNormGate: PASS\n", .{});
+
+    // (b) Exhaustive all 65,536 BF16 z_in patterns on D=128 fast path (F8: 1,089 patterns RED on origin/main!)
+    //     + O3/O5 |z| > 90 saturation and NaN propagation verified simultaneously across all 65,536 bit patterns.
+    {
+        var arena = try ctx.createArena(8 * 1024 * 1024);
+        defer arena.deinit();
+        const hv: u32 = 512; // 512 * 128 = 65536
+        const d: u32 = 128;
+        const y = try arena.allocTensor(&.{ 1, hv, d }, .bfloat16);
+        const z = try arena.allocTensor(&.{ 1, hv, d }, .bfloat16);
+        const nw = try arena.allocTensor(&.{d}, .bfloat16);
+        const out_g = try harness.allocGuardedTensor(&arena, &.{ 1, hv, d }, .bfloat16, true);
+        @memset(y.hostSlice(u16).?, 0x3F80); // 1.0 -> y_norm_bf = 1.0 (0x3F80) exact at eps=1e-6
+        @memset(nw.hostSlice(u16).?, 0x3F80);
+        for (z.hostSlice(u16).?, 0..) |*slot, raw| slot.* = @intCast(raw);
+
+        var cb_enc = try ctx.beginCommandBuffer(false);
+        var enc = try cb_enc.beginCompute();
+        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_g.view, .eps = 1e-6 });
+        enc.end();
+        _ = try cb_enc.commitAndWait();
+        try checkGuardTail(out_g);
+
+        const got = out_g.view.hostSlice(u16).?;
+        for (0..65536) |raw| {
+            const bits: u16 = @intCast(raw);
+            if ((bits & 0x7FFF) > 0x7F80) {
+                try std.testing.expect(std.math.isNan(harness.bf16BitsToF32(got[raw])));
+            } else {
+                const want = mlxSigmoidBf16Bits(bits);
+                try std.testing.expectEqual(want, got[raw]);
+            }
+        }
+        // Spot-check F8 landmarks and O3/O5 saturation
+        try std.testing.expectEqual(@as(u16, 0x3F00), got[0x3C01]); // MLX = 0x3F00 vs naive F32 = 0x3F01
+        try std.testing.expectEqual(@as(u16, 0x3DDA), got[0xC008]); // -2.125
+        try std.testing.expectEqual(@as(u16, 0x3EC3), got[0xBEFC]); // -0.4921875
+        try std.testing.expectEqual(@as(u16, 0x3F80), got[harness.f32ToBf16Bits(100.0)]); // +100 -> 1.0
+        try std.testing.expectEqual(@as(u16, 0x0000), got[harness.f32ToBf16Bits(-100.0)]); // -100 -> 0.0
+        try std.testing.expectEqual(@as(u16, 0x3F80), got[harness.f32ToBf16Bits(1000.0)]); // +1000 -> 1.0
+        try std.testing.expectEqual(@as(u16, 0x0000), got[harness.f32ToBf16Bits(-1000.0)]); // -1000 -> 0.0
+    }
+
+    // (c) F1 intermediate BF16 round trap + O3/O5 on BOTH D=128 fast path and D=64 scalar fallback (RED on origin/main!)
+    //     y = 1.0, eps = 8.0 -> inv_rms = 1/3; nw = 0x3F82 (1.015625), z = 0x3F80 (1.0)
+    //     Stock MLX (with y_scaled_bf & y_norm_bf rounds) = 0x3E7E; dropping round / legacy F32 = 0x3E7D.
+    for ([_]u32{ 128, 64 }) |d| {
+        var arena = try ctx.createArena(4 * 1024 * 1024);
+        defer arena.deinit();
+        const y = try arena.allocTensor(&.{ 1, 2, @intCast(d) }, .bfloat16);
+        const z = try arena.allocTensor(&.{ 1, 2, @intCast(d) }, .bfloat16);
+        const nw = try arena.allocTensor(&.{@intCast(d)}, .bfloat16);
+        const out_g = try harness.allocGuardedTensor(&arena, &.{ 1, 2, @intCast(d) }, .bfloat16, true);
+        @memset(y.hostSlice(u16).?, 0x3F80); // 1.0
+        @memset(nw.hostSlice(u16).?, 0x3F82); // 1.015625
+        const z_s = z.hostSlice(u16).?;
+        @memset(z_s[0..d], 0x3F80); // head 0: F1 trap
+        for (0..d) |i| {
+            z_s[d + i] = switch (i & 3) {
+                0 => harness.f32ToBf16Bits(100.0),
+                1 => harness.f32ToBf16Bits(-100.0),
+                2 => 0x7FC1, // qNaN with payload
+                else => 0x3C01, // F8 landmark
+            };
+        }
+
+        var cb_enc = try ctx.beginCommandBuffer(false);
+        var enc = try cb_enc.beginCompute();
+        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_g.view, .eps = 8.0 });
+        enc.end();
+        _ = try cb_enc.commitAndWait();
+        try checkGuardTail(out_g);
+
+        const got = out_g.view.hostSlice(u16).?;
+        for (0..d) |i| {
+            try std.testing.expectEqual(@as(u16, 0x3E7E), got[i]);
+            switch (i & 3) {
+                0 => try std.testing.expectEqual(gdnNormGateStockBf16(1.0, 1.0 / 3.0, 0x3F82, harness.f32ToBf16Bits(100.0)), got[d + i]),
+                1 => try std.testing.expectEqual(@as(u16, 0x0000), got[d + i]),
+                2 => try std.testing.expect(std.math.isNan(harness.bf16BitsToF32(got[d + i]))),
+                else => try std.testing.expectEqual(gdnNormGateStockBf16(1.0, 1.0 / 3.0, 0x3F82, 0x3C01), got[d + i]),
+            }
+        }
+    }
+
+    // (d) Row invariance: M=1 solo equals row 0 of M=4 (0-ULP)
+    {
+        var arena = try ctx.createArena(4 * 1024 * 1024);
+        defer arena.deinit();
+        const y4 = try arena.allocTensor(&.{ 4, 8, 128 }, .bfloat16);
+        const z4 = try arena.allocTensor(&.{ 4, 8, 128 }, .bfloat16);
+        const nw = try arena.allocTensor(&.{128}, .bfloat16);
+        harness.fillDeterministicBf16(y4.hostSlice(u16).?, 0x5501, 1.3);
+        harness.fillDeterministicBf16(z4.hostSlice(u16).?, 0x5502, 2.0);
+        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0x5503, 0.9);
+        const y1 = try arena.allocTensor(&.{ 1, 8, 128 }, .bfloat16);
+        const z1 = try arena.allocTensor(&.{ 1, 8, 128 }, .bfloat16);
+        @memcpy(y1.hostSlice(u16).?, y4.hostSlice(u16).?[0 .. 8 * 128]);
+        @memcpy(z1.hostSlice(u16).?, z4.hostSlice(u16).?[0 .. 8 * 128]);
+        const out4 = try arena.allocTensor(&.{ 4, 8, 128 }, .bfloat16);
+        const out1 = try arena.allocTensor(&.{ 1, 8, 128 }, .bfloat16);
+
+        var cb_enc = try ctx.beginCommandBuffer(false);
+        var enc = try cb_enc.beginCompute();
+        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y4, .z_in = z4, .norm_w = nw, .y_out = out4, .eps = 1e-6 });
+        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y1, .z_in = z1, .norm_w = nw, .y_out = out1, .eps = 1e-6 });
+        enc.end();
+        _ = try cb_enc.commitAndWait();
+        try std.testing.expectEqualSlices(u16, out1.hostSlice(u16).?, out4.hostSlice(u16).?[0 .. 8 * 128]);
+    }
+    std.debug.print("[STAGING-PORTS] 5/9 gdn encodeBf16GdnNormGate (stock MLX F1/F8 65536 + O3/O5 + M=1 vs M=4): PASS\n", .{});
 }
 
 // ============================================================================
@@ -613,91 +764,14 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeGdnChunk all d_per_lane 1..8 vs 
 }
 
 // ============================================================================
-// 7. turbonax_hc: encodePleConv (has_prev=false/true + chunk continuity)
+// 7. turbonax_hc: encodePleConv (0-ULP stock MLX F1/F8, vec4 vs scalar, O3/O5)
 // ============================================================================
 
-test "gpu-qwen4-staging-ports-parity: hc encodePleConv (has_prev false/true, non-mult-128 C) vs f64 oracle" {
+test "gpu-qwen4-staging-ports-parity: hc encodePleConv 0-ULP stock MLX (vec4 & scalar, all 65536 BF16, F1/O3/O5)" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
 
-    const b: u32 = 2;
-    const s1: u32 = 5;
-    const s2: u32 = 13;
-    const c_tot: u32 = 193; // non-multiple of 128
-    const k_size: u32 = 4;
-    const dilation: u32 = 3;
-    const state_len: u32 = (k_size - 1) * dilation; // 9
-
-    var arena = try ctx.createArena(8 * 1024 * 1024);
-    defer arena.deinit();
-
-    const conv_w = try arena.allocTensor(&.{ c_tot, k_size }, .bfloat16);
-    harness.fillDeterministicBf16(conv_w.hostSlice(u16).?, 0x7001, 0.5);
-
-    const prev_dummy = try arena.allocTensor(&.{ b, state_len, c_tot }, .bfloat16);
-    harness.fillDeterministicBf16(prev_dummy.hostSlice(u16).?, 0x7002, 1.0); // must be ignored when has_prev=false
-
-    // Chunk 1: has_prev=false (S=5 < state_len=9)
-    const gvn1 = try arena.allocTensor(&.{ b, s1, c_tot }, .bfloat16);
-    const gv1 = try arena.allocTensor(&.{ b, s1, c_tot }, .bfloat16);
-    const st1 = try arena.allocTensor(&.{ b, s1, c_tot }, .bfloat16);
-    harness.fillDeterministicBf16(gvn1.hostSlice(u16).?, 0x7010, 0.8);
-    harness.fillDeterministicBf16(gv1.hostSlice(u16).?, 0x7011, 0.8);
-    harness.fillDeterministicBf16(st1.hostSlice(u16).?, 0x7012, 0.8);
-
-    const out1 = try harness.allocGuardedTensor(&arena, &.{ b, s1, c_tot }, .bfloat16, true);
-    const ns1 = try harness.allocGuardedTensor(&arena, &.{ b, state_len, c_tot }, .bfloat16, true);
-
-    var cb_enc1 = try ctx.beginCommandBuffer(false);
-            var enc1 = try cb_enc1.beginCompute();
-    _ = try hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc1, .{
-        .gvn_in = gvn1,
-        .prev_state = prev_dummy,
-        .conv_w = conv_w,
-        .gv_in = gv1,
-        .stream_in = st1,
-        .out = out1.view,
-        .next_state = ns1.view,
-        .dilation = dilation,
-        .has_prev = false,
-    });
-    enc1.end();
-            _ = try cb_enc1.commitAndWait();
-    try checkGuardTail(out1);
-    try checkGuardTail(ns1);
-
-    // Chunk 2: has_prev=true consuming ns1 (S=13 > state_len=9)
-    const gvn2 = try arena.allocTensor(&.{ b, s2, c_tot }, .bfloat16);
-    const gv2 = try arena.allocTensor(&.{ b, s2, c_tot }, .bfloat16);
-    const st2 = try arena.allocTensor(&.{ b, s2, c_tot }, .bfloat16);
-    harness.fillDeterministicBf16(gvn2.hostSlice(u16).?, 0x7020, 0.8);
-    harness.fillDeterministicBf16(gv2.hostSlice(u16).?, 0x7021, 0.8);
-    harness.fillDeterministicBf16(st2.hostSlice(u16).?, 0x7022, 0.8);
-
-    const out2 = try harness.allocGuardedTensor(&arena, &.{ b, s2, c_tot }, .bfloat16, true);
-    const ns2 = try harness.allocGuardedTensor(&arena, &.{ b, state_len, c_tot }, .bfloat16, true);
-
-    var cb_enc2 = try ctx.beginCommandBuffer(false);
-            var enc2 = try cb_enc2.beginCompute();
-    _ = try hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc2, .{
-        .gvn_in = gvn2,
-        .prev_state = ns1.view,
-        .conv_w = conv_w,
-        .gv_in = gv2,
-        .stream_in = st2,
-        .out = out2.view,
-        .next_state = ns2.view,
-        .dilation = dilation,
-        .has_prev = true,
-    });
-    enc2.end();
-            _ = try cb_enc2.commitAndWait();
-    try checkGuardTail(out2);
-    try checkGuardTail(ns2);
-
-    // Verify chunk 1 and chunk 2 against f64 oracle (including exact state roll)
-    const cw_b = conv_w.hostSlice(u16).?;
     const check_chunk = struct {
         fn verify(
             bb: u32,
@@ -718,20 +792,18 @@ test "gpu-qwen4-staging-ports-parity: hc encodePleConv (has_prev false/true, non
             for (0..bb) |bi| {
                 for (0..cc) |ci| {
                     for (0..ss) |ti| {
-                        var acc: f64 = 0.0;
+                        var acc: f32 = 0.0;
                         for (0..ks) |ki| {
                             const idx = ti + ki * dil;
-                            const xv: f64 = if (idx < sl)
+                            const xv: f32 = if (idx < sl)
                                 (if (has_p) harness.bf16BitsToF32(prev_b[(bi * sl + idx) * cc + ci]) else 0.0)
                             else
                                 harness.bf16BitsToF32(gvn_b[(bi * ss + (idx - sl)) * cc + ci]);
-                            acc += xv * @as(f64, harness.bf16BitsToF32(w_b[ci * ks + ki]));
+                            acc = metalFtzF32(@mulAdd(f32, metalFtzF32(xv), metalFtzF32(harness.bf16BitsToF32(w_b[ci * ks + ki])), metalFtzF32(acc)));
                         }
-                        const silu = acc / (1.0 + @exp(-acc));
                         const off = (bi * ss + ti) * cc + ci;
-                        const res = @as(f64, harness.bf16BitsToF32(stm_b[off])) + @as(f64, harness.bf16BitsToF32(gv_b[off])) + silu;
-                        const ref_u16 = harness.f32ToBf16Bits(@floatCast(res));
-                        try std.testing.expect(bf16UlpDiff(ref_u16, out_got[off]) <= 1);
+                        const ref_u16 = pleEpilogueStockBf16(acc, gv_b[off], stm_b[off]);
+                        try std.testing.expectEqual(ref_u16, out_got[off]);
                     }
                     for (0..sl) |ti| {
                         const idx = ss + ti;
@@ -746,9 +818,228 @@ test "gpu-qwen4-staging-ports-parity: hc encodePleConv (has_prev false/true, non
         }
     }.verify;
 
-    try check_chunk(b, s1, c_tot, k_size, dilation, state_len, false, prev_dummy.hostSlice(u16).?, gvn1.hostSlice(u16).?, gv1.hostSlice(u16).?, st1.hostSlice(u16).?, cw_b, out1.view.hostSlice(u16).?, ns1.view.hostSlice(u16).?);
-    try check_chunk(b, s2, c_tot, k_size, dilation, state_len, true, ns1.view.hostSlice(u16).?, gvn2.hostSlice(u16).?, gv2.hostSlice(u16).?, st2.hostSlice(u16).?, cw_b, out2.view.hostSlice(u16).?, ns2.view.hostSlice(u16).?);
-    std.debug.print("[STAGING-PORTS] 7/9 hc encodePleConv (chunk continuity & non-mult-128 C): PASS\n", .{});
+    // (a) Chunk continuity & strict 0-ULP stock-MLX parity on:
+    //     - C=256, K=4 (vec<bfloat,4> fast path)
+    //     - C=193, K=4 (scalar fallback, non-mult-128 & non-mult-4)
+    //     - C=128, K=3 (scalar fallback, K != 4)
+    const shape_cases = [_]struct { c_tot: u32, k_size: u32, dil: u32 }{
+        .{ .c_tot = 256, .k_size = 4, .dil = 3 },
+        .{ .c_tot = 193, .k_size = 4, .dil = 3 },
+        .{ .c_tot = 128, .k_size = 3, .dil = 2 },
+    };
+    for (shape_cases) |sc| {
+        const b: u32 = 2;
+        const s1: u32 = 5;
+        const s2: u32 = 13;
+        const state_len: u32 = (sc.k_size - 1) * sc.dil;
+
+        var arena = try ctx.createArena(8 * 1024 * 1024);
+        defer arena.deinit();
+
+        const conv_w = try arena.allocTensor(&.{ @intCast(sc.c_tot), @intCast(sc.k_size) }, .bfloat16);
+        harness.fillDeterministicBf16(conv_w.hostSlice(u16).?, 0x7001 +% sc.c_tot, 0.5);
+
+        const prev_dummy = try arena.allocTensor(&.{ b, @intCast(state_len), @intCast(sc.c_tot) }, .bfloat16);
+        harness.fillDeterministicBf16(prev_dummy.hostSlice(u16).?, 0x7002 +% sc.c_tot, 1.0);
+
+        const gvn1 = try arena.allocTensor(&.{ b, s1, @intCast(sc.c_tot) }, .bfloat16);
+        const gv1 = try arena.allocTensor(&.{ b, s1, @intCast(sc.c_tot) }, .bfloat16);
+        const st1 = try arena.allocTensor(&.{ b, s1, @intCast(sc.c_tot) }, .bfloat16);
+        harness.fillDeterministicBf16(gvn1.hostSlice(u16).?, 0x7010 +% sc.c_tot, 0.8);
+        harness.fillDeterministicBf16(gv1.hostSlice(u16).?, 0x7011 +% sc.c_tot, 0.8);
+        harness.fillDeterministicBf16(st1.hostSlice(u16).?, 0x7012 +% sc.c_tot, 0.8);
+
+        const out1 = try harness.allocGuardedTensor(&arena, &.{ b, s1, @intCast(sc.c_tot) }, .bfloat16, true);
+        const ns1 = try harness.allocGuardedTensor(&arena, &.{ b, @intCast(state_len), @intCast(sc.c_tot) }, .bfloat16, true);
+
+        var cb_enc1 = try ctx.beginCommandBuffer(false);
+        var enc1 = try cb_enc1.beginCompute();
+        _ = try hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc1, .{
+            .gvn_in = gvn1,
+            .prev_state = prev_dummy,
+            .conv_w = conv_w,
+            .gv_in = gv1,
+            .stream_in = st1,
+            .out = out1.view,
+            .next_state = ns1.view,
+            .dilation = sc.dil,
+            .has_prev = false,
+        });
+        enc1.end();
+        _ = try cb_enc1.commitAndWait();
+        try checkGuardTail(out1);
+        try checkGuardTail(ns1);
+
+        const gvn2 = try arena.allocTensor(&.{ b, s2, @intCast(sc.c_tot) }, .bfloat16);
+        const gv2 = try arena.allocTensor(&.{ b, s2, @intCast(sc.c_tot) }, .bfloat16);
+        const st2 = try arena.allocTensor(&.{ b, s2, @intCast(sc.c_tot) }, .bfloat16);
+        harness.fillDeterministicBf16(gvn2.hostSlice(u16).?, 0x7020 +% sc.c_tot, 0.8);
+        harness.fillDeterministicBf16(gv2.hostSlice(u16).?, 0x7021 +% sc.c_tot, 0.8);
+        harness.fillDeterministicBf16(st2.hostSlice(u16).?, 0x7022 +% sc.c_tot, 0.8);
+
+        const out2 = try harness.allocGuardedTensor(&arena, &.{ b, s2, @intCast(sc.c_tot) }, .bfloat16, true);
+        const ns2 = try harness.allocGuardedTensor(&arena, &.{ b, @intCast(state_len), @intCast(sc.c_tot) }, .bfloat16, true);
+
+        var cb_enc2 = try ctx.beginCommandBuffer(false);
+        var enc2 = try cb_enc2.beginCompute();
+        _ = try hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc2, .{
+            .gvn_in = gvn2,
+            .prev_state = ns1.view,
+            .conv_w = conv_w,
+            .gv_in = gv2,
+            .stream_in = st2,
+            .out = out2.view,
+            .next_state = ns2.view,
+            .dilation = sc.dil,
+            .has_prev = true,
+        });
+        enc2.end();
+        _ = try cb_enc2.commitAndWait();
+        try checkGuardTail(out2);
+        try checkGuardTail(ns2);
+
+        const cw_b = conv_w.hostSlice(u16).?;
+        try check_chunk(b, s1, sc.c_tot, sc.k_size, sc.dil, state_len, false, prev_dummy.hostSlice(u16).?, gvn1.hostSlice(u16).?, gv1.hostSlice(u16).?, st1.hostSlice(u16).?, cw_b, out1.view.hostSlice(u16).?, ns1.view.hostSlice(u16).?);
+        try check_chunk(b, s2, sc.c_tot, sc.k_size, sc.dil, state_len, true, ns1.view.hostSlice(u16).?, gvn2.hostSlice(u16).?, gv2.hostSlice(u16).?, st2.hostSlice(u16).?, cw_b, out2.view.hostSlice(u16).?, ns2.view.hostSlice(u16).?);
+    }
+
+    // (b) Exhaustive all 65,536 BF16 F8 sigmoid inputs + O3/O5 |x|>90 & NaN on C=65536, K=4 (RED on origin/main!)
+    {
+        var arena = try ctx.createArena(8 * 1024 * 1024);
+        defer arena.deinit();
+        const c_all: u32 = 65536;
+        const gvn = try arena.allocTensor(&.{ 1, 1, c_all }, .bfloat16);
+        const prev = try arena.allocTensor(&.{ 1, 3, c_all }, .bfloat16);
+        const cw = try arena.allocTensor(&.{ c_all, 4 }, .bfloat16);
+        const gv = try arena.allocTensor(&.{ 1, 1, c_all }, .bfloat16);
+        const stm = try arena.allocTensor(&.{ 1, 1, c_all }, .bfloat16);
+        const out_g = try harness.allocGuardedTensor(&arena, &.{ 1, 1, c_all }, .bfloat16, true);
+        const ns_g = try harness.allocGuardedTensor(&arena, &.{ 1, 3, c_all }, .bfloat16, true);
+
+        for (gvn.hostSlice(u16).?, 0..) |*slot, raw| slot.* = @intCast(raw);
+        @memset(prev.hostSlice(u16).?, 0);
+        @memset(gv.hostSlice(u16).?, 0);
+        @memset(stm.hostSlice(u16).?, 0);
+        const cw_s = cw.hostSlice(u16).?;
+        @memset(cw_s, 0);
+        for (0..c_all) |ci| cw_s[ci * 4 + 3] = 0x3F80; // pass gvn[ci] verbatim into conv_bf
+
+        var cb_enc = try ctx.beginCommandBuffer(false);
+        var enc = try cb_enc.beginCompute();
+        _ = try hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{
+            .gvn_in = gvn,
+            .prev_state = prev,
+            .conv_w = cw,
+            .gv_in = gv,
+            .stream_in = stm,
+            .out = out_g.view,
+            .next_state = ns_g.view,
+            .dilation = 1,
+            .has_prev = false,
+        });
+        enc.end();
+        _ = try cb_enc.commitAndWait();
+        try checkGuardTail(out_g);
+        try checkGuardTail(ns_g);
+
+        const got = out_g.view.hostSlice(u16).?;
+        for (0..65536) |raw| {
+            const bits: u16 = @intCast(raw);
+            // GPU conv tap `fma(float(gvn), 1.0f, 0.0f)` flushes subnormal inputs and turns `-0.0` into `+0.0`.
+            const acc = metalFtzF32(@mulAdd(f32, metalFtzF32(harness.bf16BitsToF32(bits)), 1.0, 0.0));
+            const want = pleEpilogueStockBf16(acc, 0, 0);
+            if ((want & 0x7FFF) > 0x7F80) {
+                try std.testing.expect(std.math.isNan(harness.bf16BitsToF32(got[raw])));
+            } else {
+                try std.testing.expectEqual(want, got[raw]);
+            }
+        }
+        // O5 saturation: +100 -> +100 * 1.0 = +100; -100 -> -100 * 0.0 = 0.0
+        try std.testing.expectEqual(harness.f32ToBf16Bits(100.0), got[harness.f32ToBf16Bits(100.0)]);
+        try std.testing.expectEqual(@as(f32, 0.0), harness.bf16BitsToF32(got[harness.f32ToBf16Bits(-100.0)]));
+    }
+
+    // (c) F1 intermediate BF16 `addend` round trap on BOTH vec4 fast path (C=128) and scalar path (C=193)
+    //     conv=0x3F81, gv=0x3F80, stream=0x3F83 -> exact stock MLX = 0x4030; dropping addend BF16 round = 0x4031 (RED on origin/main!)
+    for ([_]u32{ 128, 193 }) |cc| {
+        var arena = try ctx.createArena(4 * 1024 * 1024);
+        defer arena.deinit();
+        const gvn = try arena.allocTensor(&.{ 1, 1, @intCast(cc) }, .bfloat16);
+        const prev = try arena.allocTensor(&.{ 1, 3, @intCast(cc) }, .bfloat16);
+        const cw = try arena.allocTensor(&.{ @intCast(cc), 4 }, .bfloat16);
+        const gv = try arena.allocTensor(&.{ 1, 1, @intCast(cc) }, .bfloat16);
+        const stm = try arena.allocTensor(&.{ 1, 1, @intCast(cc) }, .bfloat16);
+        const out_g = try harness.allocGuardedTensor(&arena, &.{ 1, 1, @intCast(cc) }, .bfloat16, true);
+        const ns_g = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(cc) }, .bfloat16, true);
+
+        @memset(gvn.hostSlice(u16).?, 0x3F81);
+        @memset(prev.hostSlice(u16).?, 0);
+        @memset(gv.hostSlice(u16).?, 0x3F80);
+        @memset(stm.hostSlice(u16).?, 0x3F83);
+        const cw_s = cw.hostSlice(u16).?;
+        @memset(cw_s, 0);
+        for (0..cc) |ci| cw_s[ci * 4 + 3] = 0x3F80;
+
+        var cb_enc = try ctx.beginCommandBuffer(false);
+        var enc = try cb_enc.beginCompute();
+        _ = try hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{
+            .gvn_in = gvn,
+            .prev_state = prev,
+            .conv_w = cw,
+            .gv_in = gv,
+            .stream_in = stm,
+            .out = out_g.view,
+            .next_state = ns_g.view,
+            .dilation = 1,
+            .has_prev = false,
+        });
+        enc.end();
+        _ = try cb_enc.commitAndWait();
+        try checkGuardTail(out_g);
+        try checkGuardTail(ns_g);
+
+        for (out_g.view.hostSlice(u16).?) |got_u16| {
+            try std.testing.expectEqual(@as(u16, 0x4030), got_u16);
+        }
+    }
+
+    // (d) Row invariance: S=1 solo equals row 0 of S=4 (0-ULP)
+    {
+        var arena = try ctx.createArena(4 * 1024 * 1024);
+        defer arena.deinit();
+        const cc: u32 = 256;
+        const cw = try arena.allocTensor(&.{ cc, 4 }, .bfloat16);
+        const prev = try arena.allocTensor(&.{ 1, 9, cc }, .bfloat16);
+        const gvn4 = try arena.allocTensor(&.{ 1, 4, cc }, .bfloat16);
+        const gv4 = try arena.allocTensor(&.{ 1, 4, cc }, .bfloat16);
+        const st4 = try arena.allocTensor(&.{ 1, 4, cc }, .bfloat16);
+        harness.fillDeterministicBf16(cw.hostSlice(u16).?, 0x7701, 0.5);
+        harness.fillDeterministicBf16(prev.hostSlice(u16).?, 0x7702, 0.7);
+        harness.fillDeterministicBf16(gvn4.hostSlice(u16).?, 0x7703, 0.8);
+        harness.fillDeterministicBf16(gv4.hostSlice(u16).?, 0x7704, 0.8);
+        harness.fillDeterministicBf16(st4.hostSlice(u16).?, 0x7705, 0.8);
+
+        const gvn1 = try arena.allocTensor(&.{ 1, 1, cc }, .bfloat16);
+        const gv1 = try arena.allocTensor(&.{ 1, 1, cc }, .bfloat16);
+        const st1 = try arena.allocTensor(&.{ 1, 1, cc }, .bfloat16);
+        @memcpy(gvn1.hostSlice(u16).?, gvn4.hostSlice(u16).?[0..cc]);
+        @memcpy(gv1.hostSlice(u16).?, gv4.hostSlice(u16).?[0..cc]);
+        @memcpy(st1.hostSlice(u16).?, st4.hostSlice(u16).?[0..cc]);
+
+        const out4 = try arena.allocTensor(&.{ 1, 4, cc }, .bfloat16);
+        const ns4 = try arena.allocTensor(&.{ 1, 9, cc }, .bfloat16);
+        const out1 = try arena.allocTensor(&.{ 1, 1, cc }, .bfloat16);
+        const ns1 = try arena.allocTensor(&.{ 1, 9, cc }, .bfloat16);
+
+        var cb_enc = try ctx.beginCommandBuffer(false);
+        var enc = try cb_enc.beginCompute();
+        _ = try hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{ .gvn_in = gvn4, .prev_state = prev, .conv_w = cw, .gv_in = gv4, .stream_in = st4, .out = out4, .next_state = ns4, .dilation = 3, .has_prev = true });
+        _ = try hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{ .gvn_in = gvn1, .prev_state = prev, .conv_w = cw, .gv_in = gv1, .stream_in = st1, .out = out1, .next_state = ns1, .dilation = 3, .has_prev = true });
+        enc.end();
+        _ = try cb_enc.commitAndWait();
+        try std.testing.expectEqualSlices(u16, out1.hostSlice(u16).?, out4.hostSlice(u16).?[0..cc]);
+    }
+    std.debug.print("[STAGING-PORTS] 7/9 hc encodePleConv (0-ULP stock MLX vec4+scalar, 65536 F8, F1/O3/O5, S=1 vs S=4): PASS\n", .{});
 }
 
 // ============================================================================
@@ -962,43 +1253,57 @@ test "gpu-qwen4-staging-ports-parity: 7 compiled core-math GPU mutants killed" {
         if (diffs == 0) return error.MutantSurvived;
     }
 
-    // 4) gdn_bf16_norm_gate_bf16: flip sigmoid sign
+    // 4) gdn_bf16_norm_gate_bf16: kill 3 mutants (sigmoid sign flip, F1 drop y_scaled_bf round, F8 naive F32 sigmoid)
     {
         const y = try arena.allocTensor(&.{ 2, 4, 128 }, .bfloat16);
         const z = try arena.allocTensor(&.{ 2, 4, 128 }, .bfloat16);
         const nw = try arena.allocTensor(&.{128}, .bfloat16);
-        harness.fillDeterministicBf16(y.hostSlice(u16).?, 0x9006, 1.0);
-        harness.fillDeterministicBf16(z.hostSlice(u16).?, 0x9007, 1.5);
-        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0x9008, 0.8);
+        @memset(y.hostSlice(u16).?, 0x3F80); // 1.0 -> with eps=8.0, inv_rms=1/3 triggers F1 trap
+        @memset(nw.hostSlice(u16).?, 0x3F82); // 1.015625
+        for (z.hostSlice(u16).?, 0..) |*slot, i| {
+            slot.* = switch (i & 3) {
+                0 => 0x3F80, // F1 trap
+                1 => 0x3C01, // F8 landmark (MLX=0x3F00 vs F32=0x3F01)
+                2 => 0xC008, // F8 landmark (-2.125)
+                else => 0xBEFC, // F8 landmark (-0.4921875)
+            };
+        }
         const out_ok = try arena.allocTensor(&.{ 2, 4, 128 }, .bfloat16);
         const out_mut = try arena.allocTensor(&.{ 2, 4, 128 }, .bfloat16);
         var cb_enc = try ctx.beginCommandBuffer(false);
-            var enc = try cb_enc.beginCompute();
-        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_ok, .eps = 1e-6 });
+        var enc = try cb_enc.beginCompute();
+        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_ok, .eps = 8.0 });
         enc.end();
-            _ = try cb_enc.commitAndWait();
+        _ = try cb_enc.commitAndWait();
 
-        const mut_msl = try runMutatedPatch(allocator, fusion_gen.gdn_bf16_norm_gate_bf16_metal_msl, "metal::precise::exp(-zv)", "metal::precise::exp(zv)");
-        defer allocator.free(mut_msl);
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.gdn_bf16_norm_gate_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.gdn_bf16_norm_gate_bf16_metal_math_mode });
+        const gdn_mutants = [_]struct { needle: []const u8, repl: []const u8 }{
+            .{ .needle = "(g < 0.0f) ? sy : bfloat(1.0f - float(sy))", .repl = "(g >= 0.0f) ? sy : bfloat(1.0f - float(sy))" },
+            .{ .needle = "const bfloat y_scaled_bf = bfloat(yv * inv_rms);\n        const bfloat y_norm_bf = bfloat(float(nw_bf) * float(y_scaled_bf));", .repl = "const bfloat y_norm_bf = bfloat((yv * inv_rms) * float(nw_bf));" },
+            .{ .needle = "const bfloat sig_bf = sigmoid_bf16_exact(zv_bf);", .repl = "const bfloat sig_bf = bfloat(1.0f / (1.0f + metal::precise::exp(-float(zv_bf))));" },
+        };
         const root = gdn.graphs.graph_gdn_bf16_norm_gate_bf16.single;
         const facts: qs.op_contract.Facts(gdn.bf16_norm_gate.Bf16GdnNormGateArg) = .init(.{ .y_in = y.facts(), .z_in = z.facts(), .norm_w = nw.facts(), .y_out = out_mut.facts() });
-        const v = try qs.op_contract.validate(&gdn.bf16_norm_gate.BF16_GDN_NORM_GATE_CONTRACT, .metal, &facts, 1e-6);
-        const p: gdn.graphs.Bf16GdnNormGateParams = .{ .m_rows = 2, .hv = 4, .head_dim = 128, .eps = 1e-6 };
-        var cb_enc_m = try ctx.beginCommandBuffer(false);
+        const v = try qs.op_contract.validate(&gdn.bf16_norm_gate.BF16_GDN_NORM_GATE_CONTRACT, .metal, &facts, 8.0);
+        const p: gdn.graphs.Bf16GdnNormGateParams = .{ .m_rows = 2, .hv = 4, .head_dim = 128, .eps = 8.0 };
+        for (gdn_mutants) |mut| {
+            const mut_msl = try runMutatedPatch(allocator, fusion_gen.gdn_bf16_norm_gate_bf16_metal_msl, mut.needle, mut.repl);
+            defer allocator.free(mut_msl);
+            const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.gdn_bf16_norm_gate_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.gdn_bf16_norm_gate_bf16_metal_math_mode });
+            var cb_enc_m = try ctx.beginCommandBuffer(false);
             var enc_m = try cb_enc_m.beginCompute();
-        try enc_m.bindPipeline(v.ticket(), pso);
-        try enc_m.setTensorReadOnly(y, comptime gdn.common.bufSlot(root, "y_in"));
-        try enc_m.setTensorReadOnly(z, comptime gdn.common.bufSlot(root, "z_in"));
-        try enc_m.setTensorReadOnly(nw, comptime gdn.common.bufSlot(root, "norm_w"));
-        try enc_m.setTensor(out_mut, comptime gdn.common.bufSlot(root, "y_out"));
-        try enc_m.setValue(gdn.graphs.Bf16GdnNormGateParams, &p, comptime gdn.common.paramsSlot(root));
-        try enc_m.launchThreadgroups(v.ticket(), .{ 4, 2, 1 }, .{ 32, 1, 1 });
-        enc_m.end();
+            try enc_m.bindPipeline(v.ticket(), pso);
+            try enc_m.setTensorReadOnly(y, comptime gdn.common.bufSlot(root, "y_in"));
+            try enc_m.setTensorReadOnly(z, comptime gdn.common.bufSlot(root, "z_in"));
+            try enc_m.setTensorReadOnly(nw, comptime gdn.common.bufSlot(root, "norm_w"));
+            try enc_m.setTensor(out_mut, comptime gdn.common.bufSlot(root, "y_out"));
+            try enc_m.setValue(gdn.graphs.Bf16GdnNormGateParams, &p, comptime gdn.common.paramsSlot(root));
+            try enc_m.launchThreadgroups(v.ticket(), .{ 4, 2, 1 }, .{ 32, 1, 1 });
+            enc_m.end();
             _ = try cb_enc_m.commitAndWait();
-        var diffs: usize = 0;
-        for (out_ok.hostSlice(u16).?, out_mut.hostSlice(u16).?) |a, b| if (a != b) { diffs += 1; };
-        if (diffs == 0) return error.MutantSurvived;
+            var diffs: usize = 0;
+            for (out_ok.hostSlice(u16).?, out_mut.hostSlice(u16).?) |a, b| if (a != b) { diffs += 1; };
+            if (diffs == 0) return error.MutantSurvived;
+        }
     }
 
     // 5) gdn_chunk_inplace_bf16: perturb delta sign (v_cur - v_pred) -> (v_cur + v_pred)
@@ -1052,7 +1357,7 @@ test "gpu-qwen4-staging-ports-parity: 7 compiled core-math GPU mutants killed" {
         if (diffs == 0) return error.MutantSurvived;
     }
 
-    // 6) ple_conv_bf16: drop silu term in residual add
+    // 6) ple_conv_bf16: kill 3 mutants (flip silu residual sign, F1 drop addend BF16 round, F8 naive F32 sigmoid)
     {
         const gvn = try arena.allocTensor(&.{ 1, 4, 128 }, .bfloat16);
         const prev = try arena.allocTensor(&.{ 1, 9, 128 }, .bfloat16);
@@ -1063,41 +1368,57 @@ test "gpu-qwen4-staging-ports-parity: 7 compiled core-math GPU mutants killed" {
         const ns_ok = try arena.allocTensor(&.{ 1, 9, 128 }, .bfloat16);
         const out_mut = try arena.allocTensor(&.{ 1, 4, 128 }, .bfloat16);
         const ns_mut = try arena.allocTensor(&.{ 1, 9, 128 }, .bfloat16);
-        harness.fillDeterministicBf16(gvn.hostSlice(u16).?, 0x9020, 1.0);
-        harness.fillDeterministicBf16(prev.hostSlice(u16).?, 0x9021, 1.0);
-        harness.fillDeterministicBf16(cw.hostSlice(u16).?, 0x9022, 0.8);
-        harness.fillDeterministicBf16(gv.hostSlice(u16).?, 0x9023, 0.5);
-        harness.fillDeterministicBf16(stm.hostSlice(u16).?, 0x9024, 0.5);
+        @memset(prev.hostSlice(u16).?, 0);
+        const cw_s = cw.hostSlice(u16).?;
+        @memset(cw_s, 0);
+        for (0..128) |ci| cw_s[ci * 4 + 3] = 0x3F80;
+        for (gvn.hostSlice(u16).?, 0..) |*slot, i| {
+            slot.* = switch (i & 3) {
+                0 => 0x3F81, // F1 addend trap
+                1 => 0xC008, // F8 landmark (-2.125)
+                2 => 0xBEFC, // F8 landmark (-0.4921875)
+                else => 0x3C01, // F8 landmark
+            };
+        }
+        for (gv.hostSlice(u16).?, 0..) |*slot, i| slot.* = if ((i & 3) == 0) 0x3F80 else 0x0000;
+        for (stm.hostSlice(u16).?, 0..) |*slot, i| slot.* = if ((i & 3) == 0) 0x3F83 else 0x0000;
         var cb_enc = try ctx.beginCommandBuffer(false);
-            var enc = try cb_enc.beginCompute();
+        var enc = try cb_enc.beginCompute();
         _ = try hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{ .gvn_in = gvn, .prev_state = prev, .conv_w = cw, .gv_in = gv, .stream_in = stm, .out = out_ok, .next_state = ns_ok, .dilation = 3, .has_prev = true });
         enc.end();
-            _ = try cb_enc.commitAndWait();
+        _ = try cb_enc.commitAndWait();
 
-        const mut_msl = try runMutatedPatch(allocator, fusion_gen.ple_conv_bf16_metal_msl, "+ silu;", "- silu;");
-        defer allocator.free(mut_msl);
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.ple_conv_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.ple_conv_bf16_metal_math_mode });
+        const ple_mutants = [_]struct { needle: []const u8, repl: []const u8 }{
+            .{ .needle = "float(gv_bf) + float(conv_act)", .repl = "float(gv_bf) - float(conv_act)" },
+            .{ .needle = "const bfloat addend = bfloat(float(gv_bf) + float(conv_act));\n        return bfloat(float(stream_bf) + float(addend));", .repl = "return bfloat(float(stream_bf) + float(gv_bf) + float(conv_act));" },
+            .{ .needle = "const bfloat sig_bf = sigmoid_bf16_exact(conv_bf);", .repl = "const bfloat sig_bf = bfloat(1.0f / (1.0f + metal::precise::exp(-float(conv_bf))));" },
+        };
         const root = hc.graphs.graph_ple_conv_bf16.single;
         const facts: qs.op_contract.Facts(hc.ple_conv.PleConvArg) = .init(.{ .gvn_in = gvn.facts(), .prev_state = prev.facts(), .conv_w = cw.facts(), .gv_in = gv.facts(), .stream_in = stm.facts(), .out = out_mut.facts(), .next_state = ns_mut.facts() });
         const v_p = try qs.op_contract.validate(&hc.ple_conv.PLE_CONV_CONTRACT, .metal, &facts, .{ .dilation = 3, .has_prev = true });
         const p: hc.graphs.PleConvParams = .{ .b_cnt = 1, .seq_len = 4, .c_tot = 128, .k_size = 4, .dilation = 3, .has_prev = 1 };
-        var cb_enc_m = try ctx.beginCommandBuffer(false);
+        for (ple_mutants) |mut| {
+            const mut_msl = try runMutatedPatch(allocator, fusion_gen.ple_conv_bf16_metal_msl, mut.needle, mut.repl);
+            defer allocator.free(mut_msl);
+            const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.ple_conv_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.ple_conv_bf16_metal_math_mode });
+            var cb_enc_m = try ctx.beginCommandBuffer(false);
             var enc_m = try cb_enc_m.beginCompute();
-        try enc_m.bindPipeline(v_p.ticket(), pso);
-        try enc_m.setTensorReadOnly(gvn, comptime hc.common.bufSlot(root, "gvn_in"));
-        try enc_m.setTensorReadOnly(prev, comptime hc.common.bufSlot(root, "prev_state"));
-        try enc_m.setTensorReadOnly(cw, comptime hc.common.bufSlot(root, "conv_w"));
-        try enc_m.setTensorReadOnly(gv, comptime hc.common.bufSlot(root, "gv_in"));
-        try enc_m.setTensorReadOnly(stm, comptime hc.common.bufSlot(root, "stream_in"));
-        try enc_m.setTensor(out_mut, comptime hc.common.bufSlot(root, "out"));
-        try enc_m.setTensor(ns_mut, comptime hc.common.bufSlot(root, "next_state"));
-        try enc_m.setValue(hc.graphs.PleConvParams, &p, comptime hc.common.paramsSlot(root));
-        try enc_m.launchThreadgroups(v_p.ticket(), .{ 1, 9, 1 }, .{ 128, 1, 1 });
-        enc_m.end();
+            try enc_m.bindPipeline(v_p.ticket(), pso);
+            try enc_m.setTensorReadOnly(gvn, comptime hc.common.bufSlot(root, "gvn_in"));
+            try enc_m.setTensorReadOnly(prev, comptime hc.common.bufSlot(root, "prev_state"));
+            try enc_m.setTensorReadOnly(cw, comptime hc.common.bufSlot(root, "conv_w"));
+            try enc_m.setTensorReadOnly(gv, comptime hc.common.bufSlot(root, "gv_in"));
+            try enc_m.setTensorReadOnly(stm, comptime hc.common.bufSlot(root, "stream_in"));
+            try enc_m.setTensor(out_mut, comptime hc.common.bufSlot(root, "out"));
+            try enc_m.setTensor(ns_mut, comptime hc.common.bufSlot(root, "next_state"));
+            try enc_m.setValue(hc.graphs.PleConvParams, &p, comptime hc.common.paramsSlot(root));
+            try enc_m.launchThreadgroups(v_p.ticket(), .{ 1, 9, 1 }, .{ 128, 1, 1 });
+            enc_m.end();
             _ = try cb_enc_m.commitAndWait();
-        var diffs: usize = 0;
-        for (out_ok.hostSlice(u16).?, out_mut.hostSlice(u16).?) |a, b| if (a != b) { diffs += 1; };
-        if (diffs == 0) return error.MutantSurvived;
+            var diffs: usize = 0;
+            for (out_ok.hostSlice(u16).?, out_mut.hostSlice(u16).?) |a, b| if (a != b) { diffs += 1; };
+            if (diffs == 0) return error.MutantSurvived;
+        }
     }
 
     // 7) hc_mix_bf16: perturb mix accumulate

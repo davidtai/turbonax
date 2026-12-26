@@ -1910,7 +1910,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_oq4e_decode_step_s4_f32 },
     .{ .graph = graph_gdn_oq4e_decode_step_s16_f32 },
     .{ .graph = graph_gdn_norm_gate_quant_generic_bf16 },
-    .{ .graph = graph_gdn_bf16_norm_gate_bf16, .unserved_math_mode = "fast" },
+    .{ .graph = graph_gdn_bf16_norm_gate_bf16 },
     .{ .graph = graph_gdn_chunk_inplace_bf16, .unserved_math_mode = "fast" },
 };
 

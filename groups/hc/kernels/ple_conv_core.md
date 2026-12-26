@@ -47,13 +47,15 @@ flowchart LR
 
 | Item | Value |
 |---|---|
-| Grid | `(ceilDiv(C, 128), max(S, state_len), B)` threadgroups. |
+| Grid | `(ceilDiv(C, ((C & 3) == 0 && K == 4) ? 512 : 128), max(S, state_len), B)` threadgroups. |
 | Threadgroup | `(128, 1, 1)` = 4 simdgroups. |
 | Threadgroup memory | 0 bytes (`smem_bytes() == 0`). No barrier, 0 stack allocas. |
-| Math mode | `fast` (`MTLMathModeFast` + `QS_FAST_MATH=1`, via `unserved_math_mode = "fast"`). |
+| Math mode | `mlx_safe` (`MTLMathModeSafe` + `QS_REQUIRE_PRECISE=1` + `QS_FP_CONTRACT_ON=1`). |
+| Arithmetic | Exact 4-round BF16 tail (`conv_bf = bf16(acc)` -> MLX `Sigmoid<bfloat>` -> `conv_act = bf16(conv_bf * sig_bf)` -> `addend = bf16(gv + conv_act)` -> `out = bf16(stream + addend)`), 0-ULP vs stock MLX and `PleTreeConvAddCore`. |
+| Vectorization | Coalesced `vec<bfloat, 4>` across all 7 buffers on `(C & 3) == 0 && K == 4` (8-byte alignment enforced fail-closed by `PLE_CONV_CONTRACT`); scalar fallback for arbitrary `C`/`K`. |
 | Zig dispatcher | `encodePleConv` in `groups/hc/src/ple_conv.zig` (`PLE_CONV_CONTRACT`). |
 
 ## Tests
 
-- Host contract & comptime ABI test in `groups/hc/src/ple_conv.zig`.
-- GPU `f64` oracle parity (`has_prev = false/true`, 2-chunk state continuity, non-multiple-of-128 `C`) and compiled core-math mutant in `tests/gpu_qwen4_staging_ports_gate.zig`.
+- Host contract, alignment, `.mlx_safe` math-mode, & comptime ABI test in `groups/hc/src/ple_conv.zig`.
+- GPU 0-ULP stock-MLX oracle parity (`has_prev = false/true`, 2-chunk state continuity, `C=128/193`, F1 rounding traps, all 65,536 BF16 F8 sigmoid inputs, `|x|>90` & NaN O3/O5 edge cases, and compiled core-math + F1/F8 mutants) in `tests/gpu_qwen4_staging_ports_gate.zig`.

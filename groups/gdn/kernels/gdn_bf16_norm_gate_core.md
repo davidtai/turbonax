@@ -1,9 +1,12 @@
 # gdn_bf16_norm_gate_core
 
-`GdnBf16NormGateCore` computes per-head BF16 RMSNorm multiplied by `norm_w` and `sigmoid(z_in)` without FWHT rotation or quantization:
+`GdnBf16NormGateCore` computes per-head BF16 RMSNorm multiplied by `norm_w` and `Sigmoid<bfloat>(z_in)` without FWHT rotation or quantization, 0-ULP bit-identical to stock MLX `rms_norm(y, norm_w) * sigmoid(z)`:
 
 `inv_rms[m, h] = precise::rsqrt(mean_d(float(y_in[m, h, d])^2) + eps)`
-`y_out[m, h, d] = bf16((float(y_in[m, h, d]) * inv_rms * float(norm_w[d])) * sigmoid(float(z_in[m, h, d])))`
+`y_scaled_bf = bf16(float(y_in[m, h, d]) * inv_rms)`
+`y_norm_bf = bf16(float(norm_w[d]) * float(y_scaled_bf))`
+`sig_bf = Sigmoid<bfloat>(z_in[m, h, d])` (exact step-by-step MLX BF16 sigmoid, 0-ULP vs `sigtab[65536]`)
+`y_out[m, h, d] = bf16(float(y_norm_bf) * float(sig_bf))`
 
 ## Graph
 
@@ -43,10 +46,11 @@ flowchart LR
 | Grid | `(HV, M, 1)` threadgroups. |
 | Threadgroup | `(32, 1, 1)` = 1 simdgroup per `(token, head)`. |
 | Threadgroup memory | 0 bytes (`smem_bytes() == 0`). No barrier, 0 stack allocas. |
-| Math mode | `fast` (`MTLMathModeFast` + `QS_FAST_MATH=1`, via `unserved_math_mode = "fast"`). |
+| Math mode | `mlx_safe` (`MTLMathModeSafe` + `QS_REQUIRE_PRECISE=1` + `QS_FP_CONTRACT_ON=1`). |
+| Fast path (`D == 128`) | Single-pass `float4` register cache of `y_in` (reads `[M, HV, 128]` once from DRAM), hoisted `vec<bfloat, 4>` loads before `simd_sum` (`S9`), `vec<bfloat, 4>` store (`S4`), exact MLX `rms_single_row` reduction order (`lane * 4 + 0..3`). 8-byte alignment enforced fail-closed by `BF16_GDN_NORM_GATE_CONTRACT`. |
 | Zig dispatcher | `encodeBf16GdnNormGate` in `groups/gdn/src/bf16_norm_gate.zig` (`BF16_GDN_NORM_GATE_CONTRACT`). |
 
 ## Tests
 
-- Host contract & comptime ABI test in `groups/gdn/src/bf16_norm_gate.zig`.
-- GPU `f64` oracle parity (`D in {64, 128, 256}`) and compiled core-math mutant in `tests/gpu_qwen4_staging_ports_gate.zig`.
+- Host contract, alignment, `.mlx_safe` math-mode, & comptime ABI test in `groups/gdn/src/bf16_norm_gate.zig`.
+- GPU 0-ULP stock-MLX oracle parity (`D in {64, 128, 256}`, F1 intermediate BF16 round traps, all 65,536 BF16 F8 sigmoid inputs, `|z| > 90` & NaN O3/O5 edge cases, and compiled core-math + F1/F8 mutants) in `tests/gpu_qwen4_staging_ports_gate.zig`.
