@@ -1800,6 +1800,28 @@ pub fn build(b: *std.Build) void {
     run_qsa_decode_tree_parity.has_side_effects = true;
     gpu_qsa_decode_tree_parity_step.dependOn(&run_qsa_decode_tree_parity.step);
 
+    // Family 3 Non-Finite Propagation Gate (`QsaPrefillNaxI8PairedCore`)
+    const qsa_prefill_nonfinite_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_prefill_nonfinite_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const qsa_prefill_nonfinite_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-prefill-nonfinite",
+        .root_module = qsa_prefill_nonfinite_mod,
+        .filters = &.{"gpu-qsa-prefill-nonfinite:"},
+    });
+    const gpu_qsa_prefill_nonfinite_compile_step = b.step("gpu-qsa-prefill-nonfinite-compile", "Compile Family 3 QSA prefill non-finite GPU test without touching GPU");
+    gpu_qsa_prefill_nonfinite_compile_step.dependOn(&b.addInstallArtifact(qsa_prefill_nonfinite_test, .{}).step);
+    const gpu_qsa_prefill_nonfinite_parity_step = b.step("gpu-qsa-prefill-nonfinite-parity", "Run Family 3 QSA prefill NaN/Inf propagation GPU test");
+    const run_qsa_prefill_nonfinite = b.addRunArtifact(qsa_prefill_nonfinite_test);
+    run_qsa_prefill_nonfinite.has_side_effects = true;
+    gpu_qsa_prefill_nonfinite_parity_step.dependOn(&run_qsa_prefill_nonfinite.step);
+
     // 16-Way Split Radix QSA Select 0-ULP Parity, Auto-Routing & Live Shader Mutant Gate
     const qsa_split_select_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qsa_split_select_parity.zig"),
