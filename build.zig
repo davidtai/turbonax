@@ -1785,10 +1785,52 @@ pub fn build(b: *std.Build) void {
         gate_mod.addImport("microbench_core", mb_core_mod);
     }
 
+    // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
+    legacy_suite: {
+        const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
+        const check_step = b.step("suite-check", "Compile the GPU suite over the pinned kit, no binary and no MLX: -Dsuite");
+        const opts: SuiteOptions = .{
+            .target = target,
+            .optimize = optimize,
+            .slow_tests = b.option(bool, "slow-tests", "The suite also runs the tests that need tens of GB of Metal memory") orelse false,
+        };
+        const mlx_lib = b.option([]const u8, "mlx-lib", "The directory holding libmlx.dylib and libmlxc.dylib, with the MLX build stamp at ../.version");
+        const only = b.option([]const u8, "suite-filter", "Build and run only the suite tests whose names hold this text");
+        const filters: []const []const u8 = if (only) |f| b.dupeStrings(&.{f}) else &.{};
+        if (!fetch) {
+            const fail = b.addFail("the suite steps build over the pinned kit, which only -Dsuite fetches");
+            suite_step.dependOn(&fail.step);
+            check_step.dependOn(&fail.step);
+            break :legacy_suite;
+        }
+        const check_root = suiteOf(b, b, opts) orelse break :legacy_suite;
+        check_step.dependOn(&b.addTest(.{ .name = "turbonax-suite-check", .root_module = check_root, .filters = filters }).step);
+
+        const lib = mlx_lib orelse {
+            suite_step.dependOn(&b.addFail("zig build suite needs -Dmlx-lib=<dir with libmlx and libmlxc>").step);
+            break :legacy_suite;
+        };
+        const kit = b.dependencyLazy("mlx_serve_kit", .{}) catch break :legacy_suite;
+        if (mlxStampRefusal(b, kit, lib)) |why| {
+            suite_step.dependOn(&b.addFail(why).step);
+            break :legacy_suite;
+        }
+        const root = suiteOf(b, b, opts) orelse break :legacy_suite;
+        root.addLibraryPath(.{ .cwd_relative = lib });
+        root.addRPath(.{ .cwd_relative = lib });
+        root.linkSystemLibrary("mlxc", .{});
+        root.linkSystemLibrary("mlx", .{});
+        for ([_][]const u8{ "CoreFoundation", "IOKit", "Metal", "Foundation" }) |f| root.linkFramework(f, .{});
+        const run = b.addRunArtifact(b.addTest(.{ .name = "turbonax-suite", .root_module = root, .filters = filters }));
+        run.has_side_effects = true;
+        suite_step.dependOn(&run.step);
+    }
+
     // Aggregate compile step covering EVERY GPU gate and parity binary registered in build.zig.
-    // Collected dynamically from `b.top_level_steps` so any new `gpu-*-compile` step added later
-    // is included automatically without maintaining a second list, plus an unfiltered compile of
-    // `pr1_gate_mod` so every sub-gate test block (`router-sort`, `pr8`..`pr13`) is type-checked.
+    // Runs at the end of `build()` over `b.top_level_steps` so any `gpu-*-compile` step declared
+    // anywhere above is collected automatically without maintaining a second list, plus an
+    // unfiltered compile of `pr1_gate_mod` so every sub-gate test block (`router-sort`, `pr8`..`pr13`)
+    // is type-checked.
     const pr1_all_gates_compile = addStrictTest(b, .{
         .name = "turbonax-pr1-all-gates-compile",
         .root_module = pr1_gate_mod,
@@ -1805,45 +1847,6 @@ pub fn build(b: *std.Build) void {
         if (!fetch_staging and std.mem.eql(u8, name, "gpu-qwen4-staging-ports-compile")) continue;
         gpu_gates_compile_step.dependOn(&tls.step);
     }
-
-    // ── Existing v1 MLX GPU Suite (untouched) ─────────────────────────────────
-    const suite_step = b.step("suite", "Run the GPU suite (src/tests.zig) over the pinned kit: -Dsuite -Dmlx-lib=<dir with libmlx, libmlxc; its ../.version>");
-    const check_step = b.step("suite-check", "Compile the GPU suite over the pinned kit, no binary and no MLX: -Dsuite");
-    const opts: SuiteOptions = .{
-        .target = target,
-        .optimize = optimize,
-        .slow_tests = b.option(bool, "slow-tests", "The suite also runs the tests that need tens of GB of Metal memory") orelse false,
-    };
-    const mlx_lib = b.option([]const u8, "mlx-lib", "The directory holding libmlx.dylib and libmlxc.dylib, with the MLX build stamp at ../.version");
-    const only = b.option([]const u8, "suite-filter", "Build and run only the suite tests whose names hold this text");
-    const filters: []const []const u8 = if (only) |f| b.dupeStrings(&.{f}) else &.{};
-    if (!fetch) {
-        const fail = b.addFail("the suite steps build over the pinned kit, which only -Dsuite fetches");
-        suite_step.dependOn(&fail.step);
-        check_step.dependOn(&fail.step);
-        return;
-    }
-    const check_root = suiteOf(b, b, opts) orelse return;
-    check_step.dependOn(&b.addTest(.{ .name = "turbonax-suite-check", .root_module = check_root, .filters = filters }).step);
-
-    const lib = mlx_lib orelse {
-        suite_step.dependOn(&b.addFail("zig build suite needs -Dmlx-lib=<dir with libmlx and libmlxc>").step);
-        return;
-    };
-    const kit = b.dependencyLazy("mlx_serve_kit", .{}) catch return;
-    if (mlxStampRefusal(b, kit, lib)) |why| {
-        suite_step.dependOn(&b.addFail(why).step);
-        return;
-    }
-    const root = suiteOf(b, b, opts) orelse return;
-    root.addLibraryPath(.{ .cwd_relative = lib });
-    root.addRPath(.{ .cwd_relative = lib });
-    root.linkSystemLibrary("mlxc", .{});
-    root.linkSystemLibrary("mlx", .{});
-    for ([_][]const u8{ "CoreFoundation", "IOKit", "Metal", "Foundation" }) |f| root.linkFramework(f, .{});
-    const run = b.addRunArtifact(b.addTest(.{ .name = "turbonax-suite", .root_module = root, .filters = filters }));
-    run.has_side_effects = true;
-    suite_step.dependOn(&run.step);
 }
 
 pub const SuiteOptions = struct {

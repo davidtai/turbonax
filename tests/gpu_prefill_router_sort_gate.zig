@@ -3340,7 +3340,7 @@ pub fn runPrefillRouterSortPerRowVerification(run_timing: bool) !void {
     };
     try std.testing.expectEqual(@as(usize, 12), rows_checked);
     try std.testing.expectEqual(@as(usize, 31), shapes_checked);
-    try std.testing.expectEqual(EXPECTED_PR8_TIMED_ROWS, visited_timed_shapes);
+    try harness.expectVisitedShapes(EXPECTED_PR8_TIMED_ROWS, visited_timed_shapes);
 
     // ── 2. Synthetic Contract Boundary v1-vs-v2 Compares (0-ULP vs v1, NOT oracle-only!) ──
     {

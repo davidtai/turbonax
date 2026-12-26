@@ -2341,7 +2341,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
         }
         break :blk n;
     };
-    try std.testing.expectEqual(EXPECTED_HC_TIMED_ROWS, total_shapes);
+    try harness.expectVisitedShapes(EXPECTED_HC_TIMED_ROWS, total_shapes);
 
     if (run_timing) {
         try speed_gate.finish(EXPECTED_HC_TIMED_ROWS, "hc");

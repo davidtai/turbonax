@@ -2035,7 +2035,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
         }
         break :blk n;
     };
-    try std.testing.expectEqual(EXPECTED_PR1_TIMED_ROWS, visited_timed_shapes);
+    try harness.expectVisitedShapes(EXPECTED_PR1_TIMED_ROWS, visited_timed_shapes);
 
     if (run_timing) {
         try speed_gate.finish(EXPECTED_PR1_TIMED_ROWS, "PR1-SERVED");

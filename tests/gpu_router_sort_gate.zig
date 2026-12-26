@@ -1357,7 +1357,7 @@ pub fn runRouterSortPerRowVerification(comptime run_timing: bool) !void {
         break :blk n;
     };
     try std.testing.expectEqual(@as(usize, 3), checked);
-    try std.testing.expectEqual(EXPECTED_ROUTER_SORT_ROWS, visited_timed_shapes);
+    try harness.expectVisitedShapes(EXPECTED_ROUTER_SORT_ROWS, visited_timed_shapes);
     if (run_timing) {
         try speed_gate.finish(EXPECTED_ROUTER_SORT_ROWS, "router_sort");
         try harness.doneSpeedGate();
