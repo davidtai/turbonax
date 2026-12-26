@@ -25,13 +25,14 @@ static_assert((TNX_HC_COUNT * TNX_HC_HIDDEN) == 8192 && TNX_HC_N_DOWN == 256, "H
 
 namespace qs_hooks {
 
-template <int Bm, int Bn, int Nsg>
+template <int Bm, int Bn, int Nsg, int SplitK = 0>
 struct HcSmallMDownSplitKLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
     QS_STATIC_CONSTEXPR int kBm = Bm;
     QS_STATIC_CONSTEXPR int kBn = Bn;
     QS_STATIC_CONSTEXPR int kNsg = Nsg;
+    QS_STATIC_CONSTEXPR int kSplitK = SplitK;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -39,6 +40,15 @@ struct HcSmallMDownSplitKLoader {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Params>
+    static QS_DEVICE QS_FORCEINLINE int getSplitK(QS_PARAM_REF(Params) p) {
+        if constexpr (SplitK > 0) {
+            (void)p;
+            return SplitK;
+        } else {
+            return int(p.qs__op_split_k);
+        }
+    }
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE const device int8_t* xqPtr(QS_CONST_REF(Bindings) b) {
         return reinterpret_cast<const device int8_t*>(b.qs__op_xq);
@@ -80,10 +90,13 @@ struct HcSmallMDownSplitKF16Store {
 #endif
 };
 
-struct HcSmallMDownSplitKBm32Bn32Nsg4Loader { typedef HcSmallMDownSplitKLoader<32, 32, 4> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
-struct HcSmallMDownSplitKBm64Bn32Nsg4Loader { typedef HcSmallMDownSplitKLoader<64, 32, 4> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
-struct HcSmallMDownSplitKBm32Bn32F16Store   { typedef HcSmallMDownSplitKF16Store<32, 32>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
-struct HcSmallMDownSplitKBm64Bn32F16Store   { typedef HcSmallMDownSplitKF16Store<64, 32>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
+struct HcSmallMDownSplitKBm32Bn32Nsg4Loader     { typedef HcSmallMDownSplitKLoader<32, 32, 4, 0>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMDownSplitKBm64Bn32Nsg4Loader     { typedef HcSmallMDownSplitKLoader<64, 32, 4, 0>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMDownSplitKBm32Bn32Nsg4Sk16Loader { typedef HcSmallMDownSplitKLoader<32, 32, 4, 16> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMDownSplitKBm64Bn32Nsg4Sk16Loader { typedef HcSmallMDownSplitKLoader<64, 32, 4, 16> Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMDownSplitKBm64Bn32Nsg4Sk8Loader  { typedef HcSmallMDownSplitKLoader<64, 32, 4, 8>  Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(C) ctx) { return Impl::apply(ctx); } };
+struct HcSmallMDownSplitKBm32Bn32F16Store       { typedef HcSmallMDownSplitKF16Store<32, 32>      Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
+struct HcSmallMDownSplitKBm64Bn32F16Store       { typedef HcSmallMDownSplitKF16Store<64, 32>      Impl; template <typename C> static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(C) ctx) { return Impl::apply(v, ctx); } };
 
 } // namespace qs_hooks
 
@@ -132,7 +145,7 @@ struct HcSmallMDownSplitKCore {
         constexpr int XS_SLOT = MAX_SG_B * BM;
 
         const int m_rows = int(p.qs__op_m_rows);
-        const int split_k = int(p.qs__op_split_k);
+        const int split_k = Loader::getSplitK(p);
         const int n0 = int(QS_BLOCK_IDX_X()) * BN;
         const int m0 = int(QS_BLOCK_IDX_Y()) * BM;
         const int sk_idx = int(QS_BLOCK_IDX_Z());
@@ -267,6 +280,7 @@ struct HcSmallMDownSplitKCore {
 #else
         (void)b;
         (void)p;
+        (void)smem_raw;
 #endif
     }
 };

@@ -17,6 +17,12 @@
 #include <metal_simdgroup>
 #endif
 
+#ifndef TNX_SUPPORTED_K_OUT
+#error "TNX_SUPPORTED_K_OUT must be defined by turbonax-fusion-gen"
+#endif
+
+static_assert((TNX_SUPPORTED_K_OUT % 256) == 0 && TNX_SUPPORTED_K_OUT == 2048, "MoeGatherXCore serves K == 2048");
+
 namespace qs_hooks {
 
 struct MoeGatherXI8Loader {
@@ -36,17 +42,17 @@ struct MoeGatherXI8Loader {
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE const device uint4* xq_row_u4(
-        QS_CONST_REF(Bindings) b, uint src_row, uint k_dim
+        QS_CONST_REF(Bindings) b, uint src_row
     ) {
         return reinterpret_cast<const device uint4*>(
-            reinterpret_cast<const device int8_t*>(b.qs__op_xq) + size_t(src_row) * size_t(k_dim));
+            reinterpret_cast<const device int8_t*>(b.qs__op_xq) + size_t(src_row) * size_t(TNX_SUPPORTED_K_OUT));
     }
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE float load_xs(
-        QS_CONST_REF(Bindings) b, uint g, uint m_rows, uint src_row
+        QS_CONST_REF(Bindings) b, uint idx
     ) {
-        return reinterpret_cast<const device float*>(b.qs__op_xs)[size_t(g) * size_t(m_rows) + size_t(src_row)];
+        return reinterpret_cast<const device float*>(b.qs__op_xs)[idx];
     }
 #endif
 };
@@ -64,17 +70,17 @@ struct MoeGatherXI8Store {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE device uint4* xq_s_row_u4(
-        QS_CONST_REF(Bindings) b, uint row, uint k_dim
+        QS_CONST_REF(Bindings) b, uint row
     ) {
         return reinterpret_cast<device uint4*>(
-            reinterpret_cast<device int8_t*>(b.qs__op_xq_s) + size_t(row) * size_t(k_dim));
+            reinterpret_cast<device int8_t*>(b.qs__op_xq_s) + size_t(row) * size_t(TNX_SUPPORTED_K_OUT));
     }
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_xs_s(
-        QS_CONST_REF(Bindings) b, uint g, uint total_pairs, uint row, float val
+        QS_CONST_REF(Bindings) b, uint idx, float val
     ) {
-        reinterpret_cast<device float*>(b.qs__op_xs_s)[size_t(g) * size_t(total_pairs) + size_t(row)] = val;
+        reinterpret_cast<device float*>(b.qs__op_xs_s)[idx] = val;
     }
 #endif
 };
@@ -99,6 +105,8 @@ struct MoeGatherXCore {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         typedef typename Binding::in_t LoaderT;
         typedef typename Binding::store_t StoreT;
+        constexpr uint K = TNX_SUPPORTED_K_OUT;
+        constexpr uint KG = K / 256u;
 
         const uint sg = QS_HW_WARP_ID();
         const uint lane = QS_HW_LANE_ID();
@@ -113,36 +121,27 @@ struct MoeGatherXCore {
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-        const uint k_dim = p.qs__op_k_dim;
         if (row < total_pairs) {
             const uint src_row = s_src[sg];
-            const device uint4* src = LoaderT::xq_row_u4(b, src_row, k_dim);
-            device uint4* dst = StoreT::xq_s_row_u4(b, row, k_dim);
-            const uint k4 = k_dim >> 4;
-            uint i = lane;
-            for (; i + 96u < k4; i += 128u) {
-                const uint4 v0 = src[i];
-                const uint4 v1 = src[i + 32u];
-                const uint4 v2 = src[i + 64u];
-                const uint4 v3 = src[i + 96u];
-                dst[i] = v0;
-                dst[i + 32u] = v1;
-                dst[i + 64u] = v2;
-                dst[i + 96u] = v3;
-            }
-            for (; i < k4; i += 32u) {
-                dst[i] = src[i];
-            }
+            const device uint4* src = LoaderT::xq_row_u4(b, src_row);
+            device uint4* dst = StoreT::xq_s_row_u4(b, row);
+            const uint4 v0 = src[lane];
+            const uint4 v1 = src[lane + 32u];
+            const uint4 v2 = src[lane + 64u];
+            const uint4 v3 = src[lane + 96u];
+            dst[lane] = v0;
+            dst[lane + 32u] = v1;
+            dst[lane + 64u] = v2;
+            dst[lane + 96u] = v3;
         }
         const uint tid = sg * 32u + lane;
-        const uint kg = p.qs__op_kg;
         const uint m_rows = p.qs__op_m_rows;
-        for (uint idx = tid; idx < 8u * kg; idx += 256u) {
-            const uint r_l = idx & 7u;
-            const uint g = idx >> 3u;
+        if (tid < 8u * KG) {
+            const uint r_l = tid & 7u;
+            const uint g = tid >> 3u;
             const uint r_g = row_base + r_l;
             if (r_g < total_pairs) {
-                StoreT::store_xs_s(b, g, total_pairs, r_g, LoaderT::load_xs(b, g, m_rows, s_src[r_l]));
+                StoreT::store_xs_s(b, g * total_pairs + r_g, LoaderT::load_xs(b, g * m_rows + s_src[r_l]));
             }
         }
 #else

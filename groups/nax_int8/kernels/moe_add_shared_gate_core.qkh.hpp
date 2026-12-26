@@ -16,6 +16,12 @@
 #include <metal_simdgroup>
 #endif
 
+#ifndef TNX_SUPPORTED_K_OUT
+#error "TNX_SUPPORTED_K_OUT must be defined by turbonax-fusion-gen"
+#endif
+
+static_assert((TNX_SUPPORTED_K_OUT & 7) == 0 && TNX_SUPPORTED_K_OUT == 2048, "MoeAddSharedGateCore serves K_DIM == 2048");
+
 namespace qs_hooks {
 
 struct MoeAddSharedGateF32Bf16Loader {
@@ -46,8 +52,9 @@ struct MoeAddSharedGateF32Bf16Loader {
         const device bfloat* shared = reinterpret_cast<const device bfloat*>(b.qs__op_shared);
         r0 = *reinterpret_cast<const device float4*>(routed + base);
         r1 = *reinterpret_cast<const device float4*>(routed + base + 4u);
-        s0 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(shared + base));
-        s1 = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(shared + base + 4u));
+        const uint4 su = *reinterpret_cast<const device uint4*>(shared + base);
+        s0 = float4(as_type<metal::vec<bfloat, 4>>(su.xy));
+        s1 = float4(as_type<metal::vec<bfloat, 4>>(su.zw));
     }
 #endif
 };
@@ -69,8 +76,9 @@ struct MoeAddSharedGateBf16Store {
         QS_CONST_REF(Bindings) b, size_t base, float4 y0, float4 y1
     ) {
         device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_out);
-        *reinterpret_cast<device metal::vec<bfloat, 4>*>(out + base) = metal::vec<bfloat, 4>(y0);
-        *reinterpret_cast<device metal::vec<bfloat, 4>*>(out + base + 4u) = metal::vec<bfloat, 4>(y1);
+        const metal::vec<bfloat, 4> b0 = metal::vec<bfloat, 4>(y0);
+        const metal::vec<bfloat, 4> b1 = metal::vec<bfloat, 4>(y1);
+        *reinterpret_cast<device uint4*>(out + base) = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
     }
 #endif
 };
@@ -94,6 +102,7 @@ struct MoeAddSharedGateCore {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         typedef typename Binding::in_t LoaderT;
         typedef typename Binding::store_t StoreT;
+        constexpr uint K_DIM = TNX_SUPPORTED_K_OUT;
 
         const uint c_idx = QS_BLOCK_IDX_X() * 256u + (QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID());
         const uint row = QS_BLOCK_IDX_Y();
@@ -103,9 +112,9 @@ struct MoeAddSharedGateCore {
             ? (1.0f / (1.0f + metal::exp(-LoaderT::load_gate(b, row))))
             : 0.0f;
         const float sg = metal::simd_broadcast(sg_lane0, ushort(0));
-        if (c_idx * 8u >= p.qs__op_k_dim) return;
+        if (c_idx * 8u >= K_DIM) return;
 
-        const size_t base = size_t(row) * size_t(p.qs__op_k_dim) + size_t(c_idx) * 8ul;
+        const size_t base = size_t(row) * size_t(K_DIM) + size_t(c_idx) * 8ul;
         float4 r0, r1, s0, s1;
         LoaderT::load_vec8(b, base, r0, r1, s0, s1);
         StoreT::store_vec8(

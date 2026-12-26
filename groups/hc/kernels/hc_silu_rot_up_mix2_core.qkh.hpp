@@ -74,7 +74,6 @@ struct HcSiluRotUpMix2Loader {
     static QS_DEVICE QS_FORCEINLINE void sumDownPartRow(
         QS_CONST_REF(Bindings) b,
         int m_row,
-        int n_parts,
         uint lane,
         thread float4& dp0,
         thread float4& dp1
@@ -82,8 +81,9 @@ struct HcSiluRotUpMix2Loader {
         const device float* down_part = reinterpret_cast<const device float*>(b.qs__op_down_part);
         dp0 = float4(0.0f);
         dp1 = float4(0.0f);
-        for (int s_i = 0; s_i < n_parts; ++s_i) {
-            const size_t dp_off = (size_t(m_row) * size_t(n_parts) + size_t(s_i)) * 256u + size_t(lane) * 8u;
+        #pragma clang loop unroll(disable)
+        for (int s_i = 0; s_i < TNX_HC_COUNT; ++s_i) {
+            const size_t dp_off = (size_t(m_row) * size_t(TNX_HC_COUNT) + size_t(s_i)) * 256u + size_t(lane) * 8u;
             dp0 += *reinterpret_cast<const device float4*>(down_part + dp_off);
             dp1 += *reinterpret_cast<const device float4*>(down_part + dp_off + 4u);
         }
@@ -184,11 +184,10 @@ struct HcSiluRotUpMix2Core {
         if constexpr (BM >= 3) xnv.z = Loader::loadN4Elem(b, m_base + 2, h, j, part);
         if constexpr (BM >= 4) xnv.w = Loader::loadN4Elem(b, m_base + 3, h, j, part);
 
-        const int n_parts = int(params.qs__op_n_parts);
         for (int m_i = int(sgid); m_i < BM; m_i += NSG) {
             const int m_row = m_base + m_i;
             float4 dp0, dp1;
-            Loader::sumDownPartRow(b, m_row, n_parts, lane, dp0, dp1);
+            Loader::sumDownPartRow(b, m_row, lane, dp0, dp1);
             const metal::vec<bfloat, 4> d0_v = metal::vec<bfloat, 4>(bfloat(dp0.x), bfloat(dp0.y), bfloat(dp0.z), bfloat(dp0.w));
             const metal::vec<bfloat, 4> d1_v = metal::vec<bfloat, 4>(bfloat(dp1.x), bfloat(dp1.y), bfloat(dp1.z), bfloat(dp1.w));
             const uint smask = tnx_sign_mask8(size_t(lane) * 8u);
@@ -223,35 +222,18 @@ struct HcSiluRotUpMix2Core {
 
         if constexpr (Loader::kWithInj) {
             if (tg_x == 0u) {
-                const int inj_dim2 = int(params.qs__op_inj_dim2);
-                if (inj_dim2 == HC * 8) {
-                    for (int idx = int(sgid); idx < BM * HC; idx += NSG) {
-                        const int m_row = m_base + idx / HC;
-                        const int o = idx % HC;
-                        float p_s = 0.0f;
-                        for (uint k = lane; k < uint(HC * 8); k += 32u) {
-                            p_s += Loader::loadInjPartElem(b, (size_t(m_row) * size_t(HC) + size_t(o)) * size_t(HC * 8) + size_t(k));
-                        }
-                        const float tot = metal::simd_sum(p_s);
-                        if (lane == 0u) {
-                            const float raw_bf = float(bfloat(tot));
-                            Store::storeInj(b, m_row, o, bfloat(2.0f / (1.0f + metal::fast::exp(-raw_bf))));
-                        }
+                const uint tid_inj = sgid * 32u + lane;
+                if (tid_inj < uint(BM * HC)) {
+                    const int m_i = int(tid_inj) / HC;
+                    const int o = int(tid_inj) % HC;
+                    const int m_row = m_base + m_i;
+                    float tot = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (int s_idx = 0; s_idx < HC; ++s_idx) {
+                        tot += Loader::loadInjPartElem(b, (size_t(m_row) * size_t(HC) + size_t(s_idx)) * size_t(HC) + size_t(o));
                     }
-                } else {
-                    const uint tid_inj = sgid * 32u + lane;
-                    if (tid_inj < uint(BM * HC)) {
-                        const int m_i = int(tid_inj) / HC;
-                        const int o = int(tid_inj) % HC;
-                        const int m_row = m_base + m_i;
-                        float tot = 0.0f;
-                        #pragma clang loop unroll(full)
-                        for (int s_idx = 0; s_idx < HC; ++s_idx) {
-                            tot += Loader::loadInjPartElem(b, (size_t(m_row) * size_t(HC) + size_t(s_idx)) * size_t(HC) + size_t(o));
-                        }
-                        const float raw_bf = float(bfloat(tot));
-                        Store::storeInj(b, m_row, o, bfloat(2.0f / (1.0f + metal::fast::exp(-raw_bf))));
-                    }
+                    const float raw_bf = float(bfloat(tot));
+                    Store::storeInj(b, m_row, o, bfloat(2.0f / (1.0f + metal::fast::exp(-raw_bf))));
                 }
             }
         }
@@ -269,23 +251,12 @@ struct HcSiluRotUpMix2Core {
                              metal::dot(w3, float4(as_type<metal::vec<bfloat, 4>>(av1_.zw)));            \
             } while (0)
 
-        {
-            const uint k0 = part * 16u;
-            const char4 c0 = as_type<char4>(wv0.x), c1 = as_type<char4>(wv0.y);
-            const char4 c2 = as_type<char4>(wv0.z), c3 = as_type<char4>(wv0.w);
-            const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
-            const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
-            const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));
-            const float4 w3 = float4(float(c3.x), float(c3.y), float(c3.z), float(c3.w));
-            TNX_HC3_ACC_ROW(0, k0);
-            if constexpr (BM >= 2) TNX_HC3_ACC_ROW(1, k0);
-            if constexpr (BM >= 3) TNX_HC3_ACC_ROW(2, k0);
-            if constexpr (BM >= 4) TNX_HC3_ACC_ROW(3, k0);
-        }
-        {
-            const uint k0 = 128u + part * 16u;
-            const char4 c0 = as_type<char4>(wv1.x), c1 = as_type<char4>(wv1.y);
-            const char4 c2 = as_type<char4>(wv1.z), c3 = as_type<char4>(wv1.w);
+        #pragma clang loop unroll(disable)
+        for (int wi = 0; wi < 2; ++wi) {
+            const uint k0 = uint(wi) * 128u + part * 16u;
+            const uint4 wvc = (wi == 0) ? wv0 : wv1;
+            const char4 c0 = as_type<char4>(wvc.x), c1 = as_type<char4>(wvc.y);
+            const char4 c2 = as_type<char4>(wvc.z), c3 = as_type<char4>(wvc.w);
             const float4 w0 = float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
             const float4 w1 = float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
             const float4 w2 = float4(float(c2.x), float(c2.y), float(c2.z), float(c2.w));

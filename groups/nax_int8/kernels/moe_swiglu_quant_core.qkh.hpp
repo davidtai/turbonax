@@ -20,33 +20,31 @@
 #include <metal_simdgroup>
 #endif
 
+#ifndef TNX_SUPPORTED_INTER
+#error "TNX_SUPPORTED_INTER must be defined by turbonax-fusion-gen"
+#endif
+
+static_assert((TNX_SUPPORTED_INTER % 256) == 0 && TNX_SUPPORTED_INTER == 512, "MoeSwigluQuantCore serves INTER == 512");
+
 namespace qs_moe_swq_detail {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-static QS_DEVICE QS_FORCEINLINE float splitmix_sign_f32(ulong k_idx) {
-    ulong z = k_idx + 0x9E3779B97F4A7C15ul;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
-    z = z ^ (z >> 31);
-    return (z & 1ul) == 0ul ? 1.0f : -1.0f;
-}
-
 static QS_DEVICE QS_FORCEINLINE void fwht256_scaled_f4(
-    thread float4& v0, thread float4& v1, ushort lane, float inv_b
+    thread float4& v0, thread float4& v1, ushort lane
 ) {
     // bit = 1
     {
-        const float p0 = v0.x, q0 = v0.y; v0.x = p0 + q0; v0.y = p0 - q0;
-        const float p1 = v0.z, q1 = v0.w; v0.z = p1 + q1; v0.w = p1 - q1;
-        const float p2 = v1.x, q2 = v1.y; v1.x = p2 + q2; v1.y = p2 - q2;
-        const float p3 = v1.z, q3 = v1.w; v1.z = p3 + q3; v1.w = p3 - q3;
+        const float4 t0 = float4(v0.x + v0.y, v0.x - v0.y, v0.z + v0.w, v0.z - v0.w);
+        const float4 t1 = float4(v1.x + v1.y, v1.x - v1.y, v1.z + v1.w, v1.z - v1.w);
+        v0 = t0;
+        v1 = t1;
     }
     // bit = 2
     {
-        const float p0 = v0.x, q0 = v0.z; v0.x = p0 + q0; v0.z = p0 - q0;
-        const float p1 = v0.y, q1 = v0.w; v0.y = p1 + q1; v0.w = p1 - q1;
-        const float p2 = v1.x, q2 = v1.z; v1.x = p2 + q2; v1.z = p2 - q2;
-        const float p3 = v1.y, q3 = v1.w; v1.y = p3 + q3; v1.w = p3 - q3;
+        const float4 t0 = float4(v0.x + v0.z, v0.y + v0.w, v0.x - v0.z, v0.y - v0.w);
+        const float4 t1 = float4(v1.x + v1.z, v1.y + v1.w, v1.x - v1.z, v1.y - v1.w);
+        v0 = t0;
+        v1 = t1;
     }
     // bit = 4
     {
@@ -55,23 +53,20 @@ static QS_DEVICE QS_FORCEINLINE void fwht256_scaled_f4(
         v0 = p + q;
         v1 = p - q;
     }
-    // bits 8, 16, 32, 64, 128 -> lane xor 1, 2, 4, 8, 16
+    // bits 8, 16, 32, 64, 128 -> lane xor 1, 2, 4, 8, 16 (scalar-at-a-time keeps 1 float live)
     #pragma clang loop unroll(full)
     for (ushort lb = 1u; lb <= 16u; lb <<= 1u) {
         const bool hi = (lane & lb) != 0u;
-        const float4 o0 = float4(
-            metal::simd_shuffle_xor(v0.x, lb),
-            metal::simd_shuffle_xor(v0.y, lb),
-            metal::simd_shuffle_xor(v0.z, lb),
-            metal::simd_shuffle_xor(v0.w, lb));
-        const float4 o1 = float4(
-            metal::simd_shuffle_xor(v1.x, lb),
-            metal::simd_shuffle_xor(v1.y, lb),
-            metal::simd_shuffle_xor(v1.z, lb),
-            metal::simd_shuffle_xor(v1.w, lb));
-        v0 = hi ? (o0 - v0) : (v0 + o0);
-        v1 = hi ? (o1 - v1) : (v1 + o1);
+        { const float o = metal::simd_shuffle_xor(v0.x, lb); v0.x = hi ? (o - v0.x) : (v0.x + o); }
+        { const float o = metal::simd_shuffle_xor(v0.y, lb); v0.y = hi ? (o - v0.y) : (v0.y + o); }
+        { const float o = metal::simd_shuffle_xor(v0.z, lb); v0.z = hi ? (o - v0.z) : (v0.z + o); }
+        { const float o = metal::simd_shuffle_xor(v0.w, lb); v0.w = hi ? (o - v0.w) : (v0.w + o); }
+        { const float o = metal::simd_shuffle_xor(v1.x, lb); v1.x = hi ? (o - v1.x) : (v1.x + o); }
+        { const float o = metal::simd_shuffle_xor(v1.y, lb); v1.y = hi ? (o - v1.y) : (v1.y + o); }
+        { const float o = metal::simd_shuffle_xor(v1.z, lb); v1.z = hi ? (o - v1.z) : (v1.z + o); }
+        { const float o = metal::simd_shuffle_xor(v1.w, lb); v1.w = hi ? (o - v1.w) : (v1.w + o); }
     }
+    const float inv_b = as_type<float>(0x3D800000u);
     v0 *= inv_b;
     v1 *= inv_b;
 }
@@ -92,8 +87,8 @@ struct MoeSwigluQuantBf16Loader {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE float load_y1(QS_CONST_REF(Bindings) b, size_t idx) {
-        return float(reinterpret_cast<const device bfloat*>(b.qs__op_y1)[idx]);
+    static QS_DEVICE QS_FORCEINLINE uint4 load_y1_u4(QS_CONST_REF(Bindings) b, size_t off) {
+        return *reinterpret_cast<const device uint4*>(reinterpret_cast<const device bfloat*>(b.qs__op_y1) + off);
     }
 #endif
 };
@@ -110,8 +105,8 @@ struct MoeSwigluQuantI8Store {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void store_q(QS_CONST_REF(Bindings) b, size_t idx, int8_t val) {
-        reinterpret_cast<device int8_t*>(b.qs__op_act_q)[idx] = val;
+    static QS_DEVICE QS_FORCEINLINE void store_q_u2(QS_CONST_REF(Bindings) b, size_t off, uint2 val) {
+        *reinterpret_cast<device uint2*>(reinterpret_cast<device int8_t*>(b.qs__op_act_q) + off) = val;
     }
 
     template <typename Bindings>
@@ -141,56 +136,54 @@ struct MoeSwigluQuantCore {
         typedef typename Binding::in_t LoaderT;
         typedef typename Binding::store_t StoreT;
 
-        constexpr int NSG = 8;
+        constexpr uint INTER = TNX_SUPPORTED_INTER;
+        constexpr uint NSEG = INTER / 256u;
         constexpr float FLOOR_S = 1e-20f;
         const uint total_rows = p.qs__op_total_rows;
-        const uint inter = p.qs__op_inter;
         const uint m = QS_BLOCK_IDX_X();
         if (m >= total_rows) return;
 
         const uint sgi = QS_HW_WARP_ID();
+        if (sgi >= NSEG) return;
         const ushort lane = ushort(QS_HW_LANE_ID());
-        const size_t in_row = size_t(m) * size_t(2u * inter);
-        const size_t out_row = size_t(m) * size_t(inter);
-        const int nseg = int(inter >> 8);
-        const float inv_b = as_type<float>(p.qs__op_invb_bits);
+        const size_t in_row = size_t(m) * size_t(2u * INTER);
+        const size_t out_row = size_t(m) * size_t(INTER);
+        const uint k0 = sgi * 256u + uint(lane) * 8u;
 
-        for (int seg = int(sgi); seg < nseg; seg += NSG) {
-            const int k0 = seg * 256 + int(lane) * 8;
-            float4 v0, v1;
-            #pragma clang loop unroll(full)
-            for (int r = 0; r < 4; ++r) {
-                const float g0 = LoaderT::load_y1(b, in_row + size_t(k0 + r));
-                const float u0 = LoaderT::load_y1(b, in_row + size_t(inter) + size_t(k0 + r));
-                const float sw0 = (g0 / (1.0f + metal::exp(-g0))) * u0;
-                v0[r] = sw0 * ::qs_moe_swq_detail::splitmix_sign_f32(ulong(k0 + r));
+        const uint4 g_u4 = LoaderT::load_y1_u4(b, in_row + size_t(k0));
+        const uint4 u_u4 = LoaderT::load_y1_u4(b, in_row + size_t(INTER) + size_t(k0));
+        const metal::vec<bfloat, 4> g0 = as_type<metal::vec<bfloat, 4>>(g_u4.xy);
+        const metal::vec<bfloat, 4> g1 = as_type<metal::vec<bfloat, 4>>(g_u4.zw);
+        const metal::vec<bfloat, 4> u0 = as_type<metal::vec<bfloat, 4>>(u_u4.xy);
+        const metal::vec<bfloat, 4> u1 = as_type<metal::vec<bfloat, 4>>(u_u4.zw);
+        const uint smask = tnx_sign_mask8(size_t(k0));
 
-                const float g1 = LoaderT::load_y1(b, in_row + size_t(k0 + 4 + r));
-                const float u1 = LoaderT::load_y1(b, in_row + size_t(inter) + size_t(k0 + 4 + r));
-                const float sw1 = (g1 / (1.0f + metal::exp(-g1))) * u1;
-                v1[r] = sw1 * ::qs_moe_swq_detail::splitmix_sign_f32(ulong(k0 + 4 + r));
-            }
+        float4 v0, v1;
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) {
+            const float gv0 = float(g0[r]);
+            const float sw0 = (gv0 / (1.0f + metal::exp(-gv0))) * float(u0[r]);
+            v0[r] = (((smask >> uint(r)) & 1u) != 0u) ? -sw0 : sw0;
 
-            ::qs_moe_swq_detail::fwht256_scaled_f4(v0, v1, lane, inv_b);
+            const float gv1 = float(g1[r]);
+            const float sw1 = (gv1 / (1.0f + metal::exp(-gv1))) * float(u1[r]);
+            v1[r] = (((smask >> uint(4 + r)) & 1u) != 0u) ? -sw1 : sw1;
+        }
 
-            float t = metal::max(
-                metal::max(metal::max(metal::abs(v0.x), metal::abs(v0.y)),
-                           metal::max(metal::abs(v0.z), metal::abs(v0.w))),
-                metal::max(metal::max(metal::abs(v1.x), metal::abs(v1.y)),
-                           metal::max(metal::abs(v1.z), metal::abs(v1.w))));
-            const float a = metal::simd_max(t);
-            const float sv = metal::max(metal::precise::divide(a, 127.0f), FLOOR_S);
-            const float inv = metal::precise::divide(1.0f, sv);
-            #pragma clang loop unroll(full)
-            for (int r = 0; r < 4; ++r) {
-                StoreT::store_q(b, out_row + size_t(k0 + r),
-                                int8_t(metal::clamp(metal::rint(v0[r] * inv), -127.0f, 127.0f)));
-                StoreT::store_q(b, out_row + size_t(k0 + 4 + r),
-                                int8_t(metal::clamp(metal::rint(v1[r] * inv), -127.0f, 127.0f)));
-            }
-            if (lane == 0u) {
-                StoreT::store_s(b, size_t(seg) * size_t(total_rows) + size_t(m), sv);
-            }
+        ::qs_moe_swq_detail::fwht256_scaled_f4(v0, v1, lane);
+
+        const float4 am = metal::max(metal::abs(v0), metal::abs(v1));
+        const float t = metal::max(metal::max(am.x, am.y), metal::max(am.z, am.w));
+        const float a = metal::simd_max(t);
+        const float sv = metal::max(metal::precise::divide(a, 127.0f), FLOOR_S);
+        const float inv = metal::precise::divide(1.0f, sv);
+        const float4 s0 = metal::clamp(metal::rint(v0 * inv), float4(-127.0f), float4(127.0f));
+        const float4 s1 = metal::clamp(metal::rint(v1 * inv), float4(-127.0f), float4(127.0f));
+        const char4 q0 = char4(char(s0.x), char(s0.y), char(s0.z), char(s0.w));
+        const char4 q1 = char4(char(s1.x), char(s1.y), char(s1.z), char(s1.w));
+        StoreT::store_q_u2(b, out_row + size_t(k0), uint2(as_type<uint>(q0), as_type<uint>(q1)));
+        if (lane == 0u) {
+            StoreT::store_s(b, size_t(sgi) * size_t(total_rows) + size_t(m), sv);
         }
 #else
         (void)b;

@@ -870,7 +870,14 @@ fn runHcSmallMDownSplitK(
         .{ .name = "NSG", .value = .{ .int = 4 } },
         .{ .name = "SPLIT_K", .value = .{ .int = @intCast(split_k) } },
     };
-    const v2_mode = if (bm == 32) fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_math_mode else fusion_gen.hc_smallm_down_splitk_f16_bm64_metal_math_mode;
+    const v2_mode = if (bm == 32)
+        (if (split_k == 16) fusion_gen.hc_smallm_down_splitk_f16_bm32_sk16_metal_math_mode else fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_math_mode)
+    else if (split_k == 16)
+        fusion_gen.hc_smallm_down_splitk_f16_bm64_sk16_metal_math_mode
+    else if (split_k == 8)
+        fusion_gen.hc_smallm_down_splitk_f16_bm64_sk8_metal_math_mode
+    else
+        fusion_gen.hc_smallm_down_splitk_f16_bm64_metal_math_mode;
     const math_mode = try servedMathModeChecked("tnx_hc_smallm_down_splitk_f16", v2_mode);
     var v1 = try compileV1(allocator, ctx, "tnx_hc_smallm_down_splitk_f16", math_mode, &.{ "xq", "xs", "down_q", "down_s" }, &.{"down_part"}, v1_hc_src, hdr, &ins, &outs, &targs);
     defer v1.deinit(allocator);
@@ -2004,16 +2011,16 @@ fn runQsaDenseCausalNaxI8Paired(
     speed: ?SpeedRowReq,
 ) !void {
     try arena.reset();
-    const hk: u32 = 2;
-    const hq: u32 = 16;
-    const hd: u32 = 256;
+    const hk: u32 = if (speed == null) 4 else 2;
+    const hq: u32 = hk * 8;
+    const hd = 256;
     const scale: f32 = 1.0 / 16.0;
 
-    const q_q = try allocInputTensor(arena, &.{ 1, hq, @intCast(q_len), hd }, .int8, strided_vm_offset);
+    const q_q = try allocInputTensor(arena, &.{ 1, @intCast(hq), @intCast(q_len), hd }, .int8, strided_vm_offset);
     const q_s = try allocInputTensor(arena, &.{@intCast(hq * q_len)}, .float32, strided_vm_offset);
-    const k_q = try allocInputTensor(arena, &.{ 1, hk, @intCast(k_len), hd }, .int8, strided_vm_offset);
+    const k_q = try allocInputTensor(arena, &.{ 1, @intCast(hk), @intCast(k_len), hd }, .int8, strided_vm_offset);
     const k_s = try allocInputTensor(arena, &.{@intCast(hk * k_len)}, .float32, strided_vm_offset);
-    const v_q = try allocInputTensor(arena, &.{ 1, hk, @intCast(k_len), hd }, .int8, strided_vm_offset);
+    const v_q = try allocInputTensor(arena, &.{ 1, @intCast(hk), @intCast(k_len), hd }, .int8, strided_vm_offset);
     fillI8(q_q, rnd);
     fillF32(q_s, rnd, 0.01, 0.15);
     fillI8(k_q, rnd);
@@ -2021,25 +2028,24 @@ fn runQsaDenseCausalNaxI8Paired(
     fillI8(v_q, rnd);
     if (speed == null) {
         // 1. Isolated q_s edges across independent heads hq=0..4 (all map to hk=0, whose k_s stays finite):
-        injectIsolatedF32Blocks(q_s, 0, q_len, 1, hq);
+        injectIsolatedF32Blocks(q_s, 0, q_len, 1, 8);
         // 2. All-zero int8 query row on hq=5, qi=0 (zero-dot-product path):
         @memset(q_q.hostSlice(i8).?[5 * q_len * hd ..][0..hd], 0);
-        // 3. k_s edges on independent KV head hk=1 at staggered causal positions (no NaN masks earlier qi):
-        //    when offset==0: qi=0 sees +0.0 only, qi=1 adds -Inf, qi=2 adds +Inf, qi=3 adds qNaN;
-        //    also place -0.0 at k_pos=4 for qi>=4.
-        if (k_len >= 5) {
+        // 3. k_s edges on separate KV heads so -Inf, +Inf, and qNaN each appear in a softmax row
+        //    without any of the others (hk=1: +0/-0/-Inf, hk=2: +Inf only, hk=3: qNaN only):
+        if (k_len >= 3) {
             const ks_u32 = k_s.hostSlice(u32).?;
-            ks_u32[k_len + 0] = F32_POS_ZERO;
-            ks_u32[k_len + 1] = F32_NEG_INF;
-            ks_u32[k_len + 2] = F32_POS_INF;
-            ks_u32[k_len + 3] = F32_QNAN;
-            ks_u32[k_len + 4] = F32_NEG_ZERO;
+            ks_u32[1 * k_len + 0] = F32_POS_ZERO;
+            ks_u32[1 * k_len + 1] = F32_NEG_ZERO;
+            ks_u32[1 * k_len + 2] = F32_NEG_INF;
+            ks_u32[2 * k_len + 1] = F32_POS_INF;
+            ks_u32[3 * k_len + 1] = F32_QNAN;
         }
     }
 
     var vm: qs.Tensor = undefined;
     if (!strided_vm_offset) {
-        vm = try arena.allocTensor(&.{ 1, hk, hd }, .float32);
+        vm = try arena.allocTensor(&.{ 1, @intCast(hk), hd }, .float32);
         fillF32(vm, rnd, 0.01, 0.25);
         if (speed == null) {
             // 4. Isolated per-channel vm edges on hk=0 (each column d is independent, zero cross-col masking):
@@ -2051,7 +2057,7 @@ fn runQsaDenseCausalNaxI8Paired(
             vm_u32[4] = F32_QNAN;
         }
     } else {
-        const vm_full = try allocInputTensor(arena, &.{ 1, hk, 544 }, .float32, true);
+        const vm_full = try allocInputTensor(arena, &.{ 1, @intCast(hk), 544 }, .float32, true);
         fillF32(vm_full, rnd, 0.01, 0.25);
         if (speed == null) {
             const vm_u32 = vm_full.hostSlice(u32).?;
@@ -2067,8 +2073,8 @@ fn runQsaDenseCausalNaxI8Paired(
         vm.strides[2] = 2; // non-unit vm inner stride + non-zero head padding + non-zero byteOffset
     }
 
-    const out_v1 = try allocGuardedMaybeOffset(arena, &.{ 1, hq, @intCast(q_len), hd }, .bfloat16, false, strided_vm_offset);
-    const out_v2 = try allocGuardedMaybeOffset(arena, &.{ 1, hq, @intCast(q_len), hd }, .bfloat16, true, strided_vm_offset);
+    const out_v1 = try allocGuardedMaybeOffset(arena, &.{ 1, @intCast(hq), @intCast(q_len), hd }, .bfloat16, false, strided_vm_offset);
+    const out_v2 = try allocGuardedMaybeOffset(arena, &.{ 1, @intCast(hq), @intCast(q_len), hd }, .bfloat16, true, strided_vm_offset);
 
     const spec: qsa.legacy_qsa.DenseCausalNaxI8PairedSpec = .{
         .q_q = q_q,
@@ -3129,7 +3135,7 @@ test "gpu-pkg-d-parity: compiled GPU mutants across HC, QSA, and MoE" {
                 try enc.setTensorReadOnly(mc.shared, comptime hc.common.bufSlot(root, "shared"));
                 try enc.setTensorReadOnly(mc.gate, comptime hc.common.bufSlot(root, "gate"));
                 try enc.setTensor(mc.out, comptime hc.common.bufSlot(root, "out"));
-                const prm: nax_int8.legacy_moe_graphs.MoeAddSharedGateParams = .{ .m_rows = mc.m_rows, .k_dim = 2048 };
+                const prm: nax_int8.legacy_moe_graphs.MoeAddSharedGateParams = .{ .m_rows = mc.m_rows };
                 try enc.setValue(nax_int8.legacy_moe_graphs.MoeAddSharedGateParams, &prm, comptime hc.common.paramsSlot(root));
                 try enc.launchThreadgroups(ticket, .{ 1, mc.m_rows, 1 }, .{ 256, 1, 1 });
                 enc.end();
@@ -3186,7 +3192,7 @@ test "gpu-pkg-d-parity: compiled GPU mutants across HC, QSA, and MoE" {
             try enc.setTensorReadOnly(gate, comptime hc.common.bufSlot(root, "shared")); // swapped!
             try enc.setTensorReadOnly(shared, comptime hc.common.bufSlot(root, "gate")); // swapped!
             try enc.setTensor(out_swap.view, comptime hc.common.bufSlot(root, "out"));
-            const prm: nax_int8.legacy_moe_graphs.MoeAddSharedGateParams = .{ .m_rows = m_rows, .k_dim = 2048 };
+            const prm: nax_int8.legacy_moe_graphs.MoeAddSharedGateParams = .{ .m_rows = m_rows };
             try enc.setValue(nax_int8.legacy_moe_graphs.MoeAddSharedGateParams, &prm, comptime hc.common.paramsSlot(root));
             try enc.launchThreadgroups(ticket, .{ 1, m_rows, 1 }, .{ 256, 1, 1 });
             enc.end();
@@ -3618,7 +3624,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
                 try enc.setTensorReadOnly(if (x.swap) x.dp else x.us, comptime hc.common.bufSlot(root, "up_s"));
                 try enc.setTensorReadOnly(x.n4, comptime hc.common.bufSlot(root, "n4"));
                 try enc.setTensor(x.mixed, comptime hc.common.bufSlot(root, "mixed"));
-                const prm: hc.graphs.HcSiluRotUpMix2Params = .{ .m_rows = m_rows, .n_parts = 4, .inj_dim2 = 4 };
+                const prm: hc.graphs.HcSiluRotUpMix2Params = .{ .m_rows = m_rows };
                 try enc.setValue(hc.graphs.HcSiluRotUpMix2Params, &prm, comptime hc.common.paramsSlot(root));
                 try enc.launchThreadgroups(ticket, .{ 256, m_rows, 1 }, .{ 256, 1, 1 });
                 enc.end();
@@ -4393,7 +4399,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
                 try enc.setTensorReadOnly(if (x.swap) x.r else x.s, comptime hc.common.bufSlot(root, "shared"));
                 try enc.setTensorReadOnly(x.g, comptime hc.common.bufSlot(root, "gate"));
                 try enc.setTensor(x.o, comptime hc.common.bufSlot(root, "out"));
-                const prm: nax_int8.legacy_moe_graphs.MoeAddSharedGateParams = .{ .m_rows = m_rows, .k_dim = 2048 };
+                const prm: nax_int8.legacy_moe_graphs.MoeAddSharedGateParams = .{ .m_rows = m_rows };
                 try enc.setValue(nax_int8.legacy_moe_graphs.MoeAddSharedGateParams, &prm, comptime hc.common.paramsSlot(root));
                 try enc.launchThreadgroups(ticket, .{ 1, m_rows, 1 }, .{ 256, 1, 1 });
                 enc.end();
@@ -4431,8 +4437,8 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_fn,
             fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_msl,
             try servedMathModeChecked("hint8_moe_add_shared_gate", fusion_gen.nax_int8_moe_add_shared_gate_bf16_metal_math_mode),
-            "if (c_idx * 8u >= p.qs__op_k_dim) return;",
-            "if ((c_idx + 1u) * 8u >= p.qs__op_k_dim) return;",
+            "if (c_idx * 8u >= K_DIM) return;",
+            "if ((c_idx + 1u) * 8u >= K_DIM) return;",
             out_ref,
             out_m,
             m_rows * 8,
@@ -4483,7 +4489,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
                 try enc.setTensorReadOnly(x.rmap, comptime hc.common.bufSlot(root, "rmap"));
                 try enc.setTensor(x.xqs, comptime hc.common.bufSlot(root, "xq_s"));
                 try enc.setTensor(x.xss, comptime hc.common.bufSlot(root, "xs_s"));
-                const prm: nax_int8.legacy_moe_graphs.MoeGatherXParams = .{ .total_pairs = pairs, .k_dim = 2048, .kg = 8, .m_rows = m_rows };
+                const prm: nax_int8.legacy_moe_graphs.MoeGatherXParams = .{ .total_pairs = pairs, .m_rows = m_rows };
                 try enc.setValue(nax_int8.legacy_moe_graphs.MoeGatherXParams, &prm, comptime hc.common.paramsSlot(root));
                 try enc.launchThreadgroups(ticket, .{ 2, 1, 1 }, .{ 256, 1, 1 });
                 enc.end();
@@ -4549,7 +4555,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
                 try enc.setTensorReadOnly(x.y1, comptime hc.common.bufSlot(root, "y1"));
                 try enc.setTensor(if (x.swap) x.as_big else x.aq, comptime hc.common.bufSlot(root, "act_q"));
                 try enc.setTensor(if (x.swap) x.aq else x.as, comptime hc.common.bufSlot(root, "act_s"));
-                const prm: nax_int8.legacy_moe_graphs.MoeSwigluQuantParams = .{ .total_rows = rows, .inter = 512, .invb_bits = 0x3D800000 };
+                const prm: nax_int8.legacy_moe_graphs.MoeSwigluQuantParams = .{ .total_rows = rows };
                 try enc.setValue(nax_int8.legacy_moe_graphs.MoeSwigluQuantParams, &prm, comptime hc.common.paramsSlot(root));
                 try enc.launchThreadgroups(ticket, .{ rows, 1, 1 }, .{ 256, 1, 1 });
                 enc.end();

@@ -245,7 +245,8 @@ struct QsaDenseCausalNaxI8PairedCore {
         const int nsteps = (tok_end1 + 31) >> 5;
         const int n_full = tok_end0 >> 5;
 
-        auto run_step = [&](int step, bool is_tail) __attribute__((always_inline)) {
+        for (int step = 0; step < nsteps; ++step) {
+            const bool is_tail = (step >= n_full);
             const int cur_sb = step & 1;
             const int k_start = step << 5;
             const uint krow0 = uint(is_tail ? metal::min(k_start + 0 + int(fm), kL - 1) : (k_start + 0 + int(fm)));
@@ -438,13 +439,6 @@ struct QsaDenseCausalNaxI8PairedCore {
                 QSA_K27_PV_CH(3, of12, of13, of14, of15);
                 #undef QSA_K27_PV_CH
             }
-        };
-
-        for (int step = 0; step < n_full; ++step) {
-            run_step(step, false);
-        }
-        for (int step = n_full; step < nsteps; ++step) {
-            run_step(step, true);
         }
 
         const size_t vm_s1 = (size_t)p.qs__op_vm_s1;

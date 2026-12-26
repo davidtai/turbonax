@@ -180,16 +180,12 @@ struct HcSmallMSiluQuantRfCore {
         }
 
         const uint smask = tnx_sign_mask8(col_off);
-        const float4 sw0 = float4(
-            metal::fast::divide(d0.x, 1.0f + metal::fast::exp(-d0.x)),
-            metal::fast::divide(d0.y, 1.0f + metal::fast::exp(-d0.y)),
-            metal::fast::divide(d0.z, 1.0f + metal::fast::exp(-d0.z)),
-            metal::fast::divide(d0.w, 1.0f + metal::fast::exp(-d0.w)));
-        const float4 sw1 = float4(
-            metal::fast::divide(d1.x, 1.0f + metal::fast::exp(-d1.x)),
-            metal::fast::divide(d1.y, 1.0f + metal::fast::exp(-d1.y)),
-            metal::fast::divide(d1.z, 1.0f + metal::fast::exp(-d1.z)),
-            metal::fast::divide(d1.w, 1.0f + metal::fast::exp(-d1.w)));
+        float4 sw0, sw1;
+        #pragma clang loop unroll(disable)
+        for (int ri = 0; ri < 4; ++ri) {
+            sw0[ri] = metal::fast::divide(d0[ri], 1.0f + metal::fast::exp(-d0[ri]));
+            sw1[ri] = metal::fast::divide(d1[ri], 1.0f + metal::fast::exp(-d1[ri]));
+        }
         float4 v0 = float4(
             ((smask & 1u) != 0u) ? -sw0.x : sw0.x,
             (((smask >> 1u) & 1u) != 0u) ? -sw0.y : sw0.y,

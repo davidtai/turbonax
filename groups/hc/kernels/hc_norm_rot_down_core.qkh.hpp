@@ -330,7 +330,7 @@ struct HcNormRotDownCore {
                         uint4(as_type<uint2>(rb0_), as_type<uint2>(rb1_));                                 \
                 } while (0)
 
-            #pragma clang loop unroll(full)
+            #pragma clang loop unroll(disable)
             for (int c = 0; c < MAX_C; ++c) {
                 const int blk = c * NSG + int(sgid);
                 const size_t k_local = size_t(blk) * 256u + size_t(lane) * 8u;
@@ -338,8 +338,10 @@ struct HcNormRotDownCore {
                 const metal::vec<bfloat, 4> nw0 = as_type<metal::vec<bfloat, 4>>(nwu.xy);
                 const metal::vec<bfloat, 4> nw1 = as_type<metal::vec<bfloat, 4>>(nwu.zw);
                 const uint smask = tnx_sign_mask8(nw_off + k_local);
-                TNX_HC8_DOWN_ROT_ROW(0, k_local, nw0, nw1, smask);
-                if constexpr (BM == 2) TNX_HC8_DOWN_ROT_ROW(1, k_local, nw0, nw1, smask);
+                #pragma clang loop unroll(disable)
+                for (int bm_i = 0; bm_i < BM; ++bm_i) {
+                    TNX_HC8_DOWN_ROT_ROW(bm_i, k_local, nw0, nw1, smask);
+                }
             }
             #undef TNX_HC8_DOWN_ROT_ROW
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -362,33 +364,28 @@ struct HcNormRotDownCore {
                     dsb_nxt = Loader::loadDownS(b, ds_off + 1u);
                 }
                 const uint k_rot = (uint(step) * 2u + half_sg) * 256u + sub * 16u;
-                const char4 ca0 = as_type<char4>(wqa_cur.x), ca1 = as_type<char4>(wqa_cur.y), ca2 = as_type<char4>(wqa_cur.z), ca3 = as_type<char4>(wqa_cur.w);
-                const char4 cb0 = as_type<char4>(wqb_cur.x), cb1 = as_type<char4>(wqb_cur.y), cb2 = as_type<char4>(wqb_cur.z), cb3 = as_type<char4>(wqb_cur.w);
-                const float4 wa0 = float4(float(ca0.x), float(ca0.y), float(ca0.z), float(ca0.w));
-                const float4 wa1 = float4(float(ca1.x), float(ca1.y), float(ca1.z), float(ca1.w));
-                const float4 wa2 = float4(float(ca2.x), float(ca2.y), float(ca2.z), float(ca2.w));
-                const float4 wa3 = float4(float(ca3.x), float(ca3.y), float(ca3.z), float(ca3.w));
-                const float4 wb0 = float4(float(cb0.x), float(cb0.y), float(cb0.z), float(cb0.w));
-                const float4 wb1 = float4(float(cb1.x), float(cb1.y), float(cb1.z), float(cb1.w));
-                const float4 wb2 = float4(float(cb2.x), float(cb2.y), float(cb2.z), float(cb2.w));
-                const float4 wb3 = float4(float(cb3.x), float(cb3.y), float(cb3.z), float(cb3.w));
-                #define TNX_HC8_DOT_ROW(bm_i_)                                                             \
+                #define TNX_HC8_DOT_W(wq_, ds_, acc_)                                                      \
                     do {                                                                                   \
-                        const threadgroup uint4* rp4_ = reinterpret_cast<const threadgroup uint4*>(rot_s + size_t(bm_i_) * size_t(HIDDEN) + k_rot); \
-                        const uint4 rv0_ = rp4_[0];                                                        \
-                        const uint4 rv1_ = rp4_[1];                                                        \
-                        const float4 r0_ = float4(as_type<metal::vec<bfloat, 4>>(rv0_.xy));                \
-                        const float4 r1_ = float4(as_type<metal::vec<bfloat, 4>>(rv0_.zw));                \
-                        const float4 r2_ = float4(as_type<metal::vec<bfloat, 4>>(rv1_.xy));                \
-                        const float4 r3_ = float4(as_type<metal::vec<bfloat, 4>>(rv1_.zw));                \
-                        const float da_ = metal::dot(wa0, r0_) + metal::dot(wa1, r1_) + metal::dot(wa2, r2_) + metal::dot(wa3, r3_); \
-                        const float db_ = metal::dot(wb0, r0_) + metal::dot(wb1, r1_) + metal::dot(wb2, r2_) + metal::dot(wb3, r3_); \
-                        acc_a[bm_i_] = metal::fma(da_, dsa_cur, acc_a[bm_i_]);                             \
-                        acc_b[bm_i_] = metal::fma(db_, dsb_cur, acc_b[bm_i_]);                             \
+                        const char4 c0_ = as_type<char4>((wq_).x), c1_ = as_type<char4>((wq_).y),          \
+                                    c2_ = as_type<char4>((wq_).z), c3_ = as_type<char4>((wq_).w);          \
+                        const float4 w0_ = float4(float(c0_.x), float(c0_.y), float(c0_.z), float(c0_.w)); \
+                        const float4 w1_ = float4(float(c1_.x), float(c1_.y), float(c1_.z), float(c1_.w)); \
+                        const float4 w2_ = float4(float(c2_.x), float(c2_.y), float(c2_.z), float(c2_.w)); \
+                        const float4 w3_ = float4(float(c3_.x), float(c3_.y), float(c3_.z), float(c3_.w)); \
+                        for (int bm_i_ = 0; bm_i_ < BM; ++bm_i_) {                                         \
+                            const threadgroup uint4* rp4_ = reinterpret_cast<const threadgroup uint4*>(rot_s + size_t(bm_i_) * size_t(HIDDEN) + k_rot); \
+                            const uint4 rv0_ = rp4_[0], rv1_ = rp4_[1];                                    \
+                            const float4 r0_ = float4(as_type<metal::vec<bfloat, 4>>(rv0_.xy));            \
+                            const float4 r1_ = float4(as_type<metal::vec<bfloat, 4>>(rv0_.zw));            \
+                            const float4 r2_ = float4(as_type<metal::vec<bfloat, 4>>(rv1_.xy));            \
+                            const float4 r3_ = float4(as_type<metal::vec<bfloat, 4>>(rv1_.zw));            \
+                            const float d_ = metal::dot(w0_, r0_) + metal::dot(w1_, r1_) + metal::dot(w2_, r2_) + metal::dot(w3_, r3_); \
+                            (acc_)[bm_i_] = metal::fma(d_, (ds_), (acc_)[bm_i_]);                          \
+                        }                                                                                  \
                     } while (0)
-                TNX_HC8_DOT_ROW(0);
-                if constexpr (BM == 2) TNX_HC8_DOT_ROW(1);
-                #undef TNX_HC8_DOT_ROW
+                TNX_HC8_DOT_W(wqa_cur, dsa_cur, acc_a);
+                TNX_HC8_DOT_W(wqb_cur, dsb_cur, acc_b);
+                #undef TNX_HC8_DOT_W
                 wqa_cur = wqa_nxt;
                 wqb_cur = wqb_nxt;
                 dsa_cur = dsa_nxt;
@@ -573,6 +570,7 @@ struct HcNormRotDownCore {
 #else
         (void)b;
         (void)p;
+        (void)smem_raw;
 #endif
     }
 };

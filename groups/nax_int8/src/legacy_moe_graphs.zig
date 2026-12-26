@@ -209,7 +209,6 @@ pub const graph_nax_int8_moe_add_shared_gate_bf16: tree.Graph = .{
                 .output_transform = .none,
                 .operands = &.{
                     .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
-                    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
                 },
                 .needs_context = c.ContextMask.empty,
                 .load_schedule = .default,
@@ -302,8 +301,6 @@ pub const graph_nax_int8_moe_gather_x_i8: tree.Graph = .{
                 .output_transform = .none,
                 .operands = &.{
                     .{ .name = "total_pairs", .spec = .scalar_u32, .required = true },
-                    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
-                    .{ .name = "kg", .spec = .scalar_u32, .required = true },
                     .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
                 },
                 .needs_context = c.ContextMask.empty,
@@ -395,8 +392,6 @@ pub const graph_nax_int8_moe_swiglu_quant_bf16: tree.Graph = .{
                 .output_transform = .none,
                 .operands = &.{
                     .{ .name = "total_rows", .spec = .scalar_u32, .required = true },
-                    .{ .name = "inter", .spec = .scalar_u32, .required = true },
-                    .{ .name = "invb_bits", .spec = .scalar_u32, .required = true },
                 },
                 .needs_context = c.ContextMask.empty,
                 .load_schedule = .default,

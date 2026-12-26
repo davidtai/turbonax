@@ -92,7 +92,7 @@ fn validateAddSharedDims(
     const of = facts.get(.out) orelse return error.InvalidShape;
     const m = try op_contract.checkedPosDimU32(rf.shape[0]);
     const k = try op_contract.checkedPosDimU32(rf.shape[1]);
-    if ((k & 7) != 0) return error.InvalidShape;
+    if (k != graphs.SUPPORTED_K_OUT) return error.InvalidShape;
     if (sf.shape[0] != m or sf.shape[1] != k or of.shape[0] != m or of.shape[1] != k) return error.InvalidShape;
     if (gf.shape[0] != m) return error.InvalidShape;
     return .{
@@ -142,7 +142,7 @@ pub fn encodeMoeAddSharedGate(
     if (pso.simd_width != dispatch.SIMD_WIDTH or pso.max_tg_threads < tg_x) return error.OccupancyFloorFailed;
 
     const root = lg.graph_nax_int8_moe_add_shared_gate_bf16.single;
-    const p: lg.MoeAddSharedGateParams = .{ .m_rows = v.dims.m_rows, .k_dim = v.dims.k_dim };
+    const p: lg.MoeAddSharedGateParams = .{ .m_rows = v.dims.m_rows };
     const grid = [3]u32{ (n_vec + tg_x - 1) / tg_x, v.dims.m_rows, 1 };
     const tg = [3]u32{ tg_x, 1, 1 };
     try enc.bindPipeline(v.ticket(), pso);
@@ -186,7 +186,7 @@ fn validateGatherXDims(
     const k = try op_contract.checkedPosDimU32(xqf.shape[1]);
     const kg = try op_contract.checkedPosDimU32(xsf.shape[0]);
     const p = try op_contract.checkedPosDimU32(rf.shape[0]);
-    if ((k % 256) != 0 or kg != k / 256 or xsf.shape[1] != m) return error.InvalidShape;
+    if (k != graphs.SUPPORTED_K_OUT or kg != graphs.SUPPORTED_K_OUT / 256 or xsf.shape[1] != m) return error.InvalidShape;
     if (xqsf.shape[0] != p or xqsf.shape[1] != k or xssf.shape[0] != kg or xssf.shape[1] != p) return error.InvalidShape;
     return .{
         .dims = .{ .total_pairs = p, .k_dim = k, .kg = kg, .m_rows = m },
@@ -238,8 +238,6 @@ pub fn encodeMoeGatherX(
     const root = lg.graph_nax_int8_moe_gather_x_i8.single;
     const p: lg.MoeGatherXParams = .{
         .total_pairs = v.dims.total_pairs,
-        .k_dim = v.dims.k_dim,
-        .kg = v.dims.kg,
         .m_rows = v.dims.m_rows,
     };
     const grid = [3]u32{ (v.dims.total_pairs + 7) / 8, 1, 1 };
@@ -281,7 +279,7 @@ fn validateSwigluQuantDims(
     const asf = facts.get(.act_s) orelse return error.InvalidShape;
     const rows = try op_contract.checkedPosDimU32(yf.shape[0]);
     const inter = try op_contract.checkedPosDimU32(aqf.shape[1]);
-    if ((inter % 256) != 0) return error.InvalidShape;
+    if (inter != graphs.SUPPORTED_INTER) return error.InvalidShape;
     if (yf.shape[1] != @as(i32, @intCast(2 * inter)) or aqf.shape[0] != rows) return error.InvalidShape;
     if (asf.shape[0] != @as(i32, @intCast(inter / 256)) or asf.shape[1] != rows) return error.InvalidShape;
     return .{
@@ -311,6 +309,7 @@ pub fn encodeMoeSwigluQuant(
     spec: MoeSwigluQuantSpec,
 ) dispatch.DispatchError!dispatch.DispatchResult {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (spec.invb_bits != 0x3D800000) return error.InvalidShape;
     const facts: op_contract.Facts(SwigluQuantArg) = .init(.{
         .y1 = spec.y1.facts(),
         .act_q = spec.act_q.facts(),
@@ -328,8 +327,6 @@ pub fn encodeMoeSwigluQuant(
     const root = lg.graph_nax_int8_moe_swiglu_quant_bf16.single;
     const p: lg.MoeSwigluQuantParams = .{
         .total_rows = v.dims.total_rows,
-        .inter = v.dims.inter,
-        .invb_bits = spec.invb_bits,
     };
     const grid = [3]u32{ v.dims.total_rows, 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };

@@ -2035,10 +2035,23 @@ fn makeHcSmallMNormQuantGraph(comptime with_write: bool, comptime with_inj: bool
     };
 }
 
-fn makeHcSmallMDownSplitKF16Graph(comptime bm: u32) tree.Graph {
-    const id_str = if (bm == 32) "hc_smallm_down_splitk_f16_bm32" else "hc_smallm_down_splitk_f16_bm64";
-    const loader_sym = if (bm == 32) "HcSmallMDownSplitKBm32Bn32Nsg4Loader" else "HcSmallMDownSplitKBm64Bn32Nsg4Loader";
+fn makeHcSmallMDownSplitKF16Graph(comptime bm: u32, comptime split_k: u32) tree.Graph {
+    const id_str = switch (split_k) {
+        0 => if (bm == 32) "hc_smallm_down_splitk_f16_bm32" else "hc_smallm_down_splitk_f16_bm64",
+        16 => if (bm == 32) "hc_smallm_down_splitk_f16_bm32_sk16" else "hc_smallm_down_splitk_f16_bm64_sk16",
+        8 => if (bm == 64) "hc_smallm_down_splitk_f16_bm64_sk8" else @compileError("unsupported bm for sk8"),
+        else => @compileError("unsupported split_k"),
+    };
+    const loader_sym = switch (split_k) {
+        0 => if (bm == 32) "HcSmallMDownSplitKBm32Bn32Nsg4Loader" else "HcSmallMDownSplitKBm64Bn32Nsg4Loader",
+        16 => if (bm == 32) "HcSmallMDownSplitKBm32Bn32Nsg4Sk16Loader" else "HcSmallMDownSplitKBm64Bn32Nsg4Sk16Loader",
+        8 => "HcSmallMDownSplitKBm64Bn32Nsg4Sk8Loader",
+        else => @compileError("unsupported split_k"),
+    };
     const store_sym = if (bm == 32) "HcSmallMDownSplitKBm32Bn32F16Store" else "HcSmallMDownSplitKBm64Bn32F16Store";
+    const core_ops_dyn = [_]c.OperandDecl{ scalarU32("m_rows"), scalarU32("split_k") };
+    const core_ops_fix = [_]c.OperandDecl{scalarU32("m_rows")};
+    const core_ops: []const c.OperandDecl = if (split_k == 0) &core_ops_dyn else &core_ops_fix;
     const in_ops = [_]c.OperandDecl{
         roBuf("xq", VT_I8),
         roBuf("xs", VT_F32),
@@ -2107,7 +2120,7 @@ fn makeHcSmallMDownSplitKF16Graph(comptime bm: u32) tree.Graph {
                     .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
                     .width_ratio = RATIO_1_1,
                     .output_transform = .none,
-                    .operands = &.{ scalarU32("m_rows"), scalarU32("split_k") },
+                    .operands = core_ops,
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
                     .block_m = bm,
@@ -2397,7 +2410,7 @@ fn makeHcSiluRotUpMix2Graph(comptime bm: u32, comptime with_inj: bool) tree.Grap
                     .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
                     .width_ratio = RATIO_1_1,
                     .output_transform = .none,
-                    .operands = &.{ scalarU32("m_rows"), scalarU32("n_parts"), scalarU32("inj_dim2") },
+                    .operands = &.{scalarU32("m_rows")},
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
                     .block_m = bm,
@@ -2420,8 +2433,11 @@ pub const graph_hc_smallm_norm_quant_bf16 = makeHcSmallMNormQuantGraph(false, fa
 pub const graph_hc_smallm_norm_quant_inj_bf16 = makeHcSmallMNormQuantGraph(false, true);
 pub const graph_hc_smallm_norm_quant_write_bf16 = makeHcSmallMNormQuantGraph(true, false);
 pub const graph_hc_smallm_norm_quant_write_inj_bf16 = makeHcSmallMNormQuantGraph(true, true);
-pub const graph_hc_smallm_down_splitk_f16_bm32 = makeHcSmallMDownSplitKF16Graph(32);
-pub const graph_hc_smallm_down_splitk_f16_bm64 = makeHcSmallMDownSplitKF16Graph(64);
+pub const graph_hc_smallm_down_splitk_f16_bm32 = makeHcSmallMDownSplitKF16Graph(32, 0);
+pub const graph_hc_smallm_down_splitk_f16_bm64 = makeHcSmallMDownSplitKF16Graph(64, 0);
+pub const graph_hc_smallm_down_splitk_f16_bm32_sk16 = makeHcSmallMDownSplitKF16Graph(32, 16);
+pub const graph_hc_smallm_down_splitk_f16_bm64_sk16 = makeHcSmallMDownSplitKF16Graph(64, 16);
+pub const graph_hc_smallm_down_splitk_f16_bm64_sk8 = makeHcSmallMDownSplitKF16Graph(64, 8);
 pub const graph_hc_smallm_silu_quant_rf_f16 = makeHcSmallMSiluQuantRfF16Graph(false);
 pub const graph_hc_smallm_silu_quant_rf_inj_f16 = makeHcSmallMSiluQuantRfF16Graph(true);
 pub const graph_hc_norm_rot_down_bm1_bf16 = makeHcNormRotDownGraph(1, false);
@@ -2435,6 +2451,7 @@ pub const graph_hc_silu_rot_up_mix2_inj_bm4_bf16 = makeHcSiluRotUpMix2Graph(4, t
 
 pub const HcSmallMNormQuantParams = params.HostParamsType(graph_hc_smallm_norm_quant_bf16.single);
 pub const HcSmallMDownSplitKParams = params.HostParamsType(graph_hc_smallm_down_splitk_f16_bm32.single);
+pub const HcSmallMDownSplitKFixedParams = params.HostParamsType(graph_hc_smallm_down_splitk_f16_bm32_sk16.single);
 pub const HcSmallMSiluQuantRfParams = params.HostParamsType(graph_hc_smallm_silu_quant_rf_f16.single);
 pub const HcNormRotDownParams = params.HostParamsType(graph_hc_norm_rot_down_bm1_bf16.single);
 pub const HcSiluRotUpMix2Params = params.HostParamsType(graph_hc_silu_rot_up_mix2_bm1_bf16.single);
@@ -2507,6 +2524,9 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_smallm_norm_quant_write_inj_bf16 },
     .{ .graph = graph_hc_smallm_down_splitk_f16_bm32 },
     .{ .graph = graph_hc_smallm_down_splitk_f16_bm64 },
+    .{ .graph = graph_hc_smallm_down_splitk_f16_bm32_sk16 },
+    .{ .graph = graph_hc_smallm_down_splitk_f16_bm64_sk16 },
+    .{ .graph = graph_hc_smallm_down_splitk_f16_bm64_sk8 },
     .{ .graph = graph_hc_smallm_silu_quant_rf_f16 },
     .{ .graph = graph_hc_smallm_silu_quant_rf_inj_f16 },
     .{ .graph = graph_hc_norm_rot_down_bm1_bf16 },
@@ -2557,6 +2577,9 @@ comptime {
         .{ .g = graph_hc_smallm_norm_quant_write_inj_bf16, .sz = @sizeOf(HcSmallMNormQuantParams) },
         .{ .g = graph_hc_smallm_down_splitk_f16_bm32, .sz = @sizeOf(HcSmallMDownSplitKParams) },
         .{ .g = graph_hc_smallm_down_splitk_f16_bm64, .sz = @sizeOf(HcSmallMDownSplitKParams) },
+        .{ .g = graph_hc_smallm_down_splitk_f16_bm32_sk16, .sz = @sizeOf(HcSmallMDownSplitKFixedParams) },
+        .{ .g = graph_hc_smallm_down_splitk_f16_bm64_sk16, .sz = @sizeOf(HcSmallMDownSplitKFixedParams) },
+        .{ .g = graph_hc_smallm_down_splitk_f16_bm64_sk8, .sz = @sizeOf(HcSmallMDownSplitKFixedParams) },
         .{ .g = graph_hc_smallm_silu_quant_rf_f16, .sz = @sizeOf(HcSmallMSiluQuantRfParams) },
         .{ .g = graph_hc_smallm_silu_quant_rf_inj_f16, .sz = @sizeOf(HcSmallMSiluQuantRfParams) },
         .{ .g = graph_hc_norm_rot_down_bm1_bf16, .sz = @sizeOf(HcNormRotDownParams) },
@@ -2577,7 +2600,7 @@ comptime {
     }
 }
 
-test "hc graphs: all 77 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
+test "hc graphs: all 80 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
     inline for (GRAPHS) |entry| {
         const abi = comptime blk: {
             @setEvalBranchQuota(200_000);

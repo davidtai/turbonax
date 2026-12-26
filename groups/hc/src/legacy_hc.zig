@@ -288,6 +288,9 @@ pub const SMALLM_DOWN_SPLITK_F16_CONTRACT: op_contract.OpContract(SmallMDownArg,
         .metal = &.{
             fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_fn,
             fusion_gen.hc_smallm_down_splitk_f16_bm64_metal_fn,
+            fusion_gen.hc_smallm_down_splitk_f16_bm32_sk16_metal_fn,
+            fusion_gen.hc_smallm_down_splitk_f16_bm64_sk16_metal_fn,
+            fusion_gen.hc_smallm_down_splitk_f16_bm64_sk8_metal_fn,
         },
     }),
     .dims = validateSmallMDown,
@@ -295,6 +298,7 @@ pub const SMALLM_DOWN_SPLITK_F16_CONTRACT: op_contract.OpContract(SmallMDownArg,
 
 fn bindSmallMDown(
     comptime root: anytype,
+    comptime fixed_sk: bool,
     bundle: qs.KernelBundle,
     dev: qs.Device,
     pipelines: *qs.PipelineCache,
@@ -310,8 +314,13 @@ fn bindSmallMDown(
     try enc.setTensorReadOnly(spec.down_q, comptime common.bufSlot(root, "down_q"));
     try enc.setTensorReadOnly(spec.down_s, comptime common.bufSlot(root, "down_s"));
     try enc.setTensor(spec.down_part, comptime common.bufSlot(root, "down_part"));
-    const p: graphs.HcSmallMDownSplitKParams = .{ .m_rows = v.dims.m_rows, .split_k = v.dims.split_k };
-    try enc.setValue(graphs.HcSmallMDownSplitKParams, &p, comptime common.paramsSlot(root));
+    if (fixed_sk) {
+        const p: graphs.HcSmallMDownSplitKFixedParams = .{ .m_rows = v.dims.m_rows };
+        try enc.setValue(graphs.HcSmallMDownSplitKFixedParams, &p, comptime common.paramsSlot(root));
+    } else {
+        const p: graphs.HcSmallMDownSplitKParams = .{ .m_rows = v.dims.m_rows, .split_k = v.dims.split_k };
+        try enc.setValue(graphs.HcSmallMDownSplitKParams, &p, comptime common.paramsSlot(root));
+    }
     const grid = [3]u32{ N_DOWN / 32, common.ceilDiv(v.dims.m_rows, v.dims.bm), v.dims.split_k };
     const tg = [3]u32{ 128, 1, 1 };
     try enc.launchThreadgroups(v.ticket(), grid, tg);
@@ -343,13 +352,34 @@ pub fn encodeHcSmallMDownSplitKF16(
     });
     const v = try op_contract.validate(&SMALLM_DOWN_SPLITK_F16_CONTRACT, .metal, &facts, spec.bm);
     if (v.dims.bm == 32) {
-        return bindSmallMDown(graphs.graph_hc_smallm_down_splitk_f16_bm32.single, .{
+        if (v.dims.split_k == 16) {
+            return bindSmallMDown(graphs.graph_hc_smallm_down_splitk_f16_bm32_sk16.single, true, .{
+                .fn_name_z = fusion_gen.hc_smallm_down_splitk_f16_bm32_sk16_metal_fn,
+                .msl_source = fusion_gen.hc_smallm_down_splitk_f16_bm32_sk16_metal_msl,
+                .math_mode = fusion_gen.hc_smallm_down_splitk_f16_bm32_sk16_metal_math_mode,
+            }, dev, pipelines, enc, spec, v);
+        }
+        return bindSmallMDown(graphs.graph_hc_smallm_down_splitk_f16_bm32.single, false, .{
             .fn_name_z = fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_fn,
             .msl_source = fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_msl,
             .math_mode = fusion_gen.hc_smallm_down_splitk_f16_bm32_metal_math_mode,
         }, dev, pipelines, enc, spec, v);
     }
-    return bindSmallMDown(graphs.graph_hc_smallm_down_splitk_f16_bm64.single, .{
+    if (v.dims.split_k == 16) {
+        return bindSmallMDown(graphs.graph_hc_smallm_down_splitk_f16_bm64_sk16.single, true, .{
+            .fn_name_z = fusion_gen.hc_smallm_down_splitk_f16_bm64_sk16_metal_fn,
+            .msl_source = fusion_gen.hc_smallm_down_splitk_f16_bm64_sk16_metal_msl,
+            .math_mode = fusion_gen.hc_smallm_down_splitk_f16_bm64_sk16_metal_math_mode,
+        }, dev, pipelines, enc, spec, v);
+    }
+    if (v.dims.split_k == 8) {
+        return bindSmallMDown(graphs.graph_hc_smallm_down_splitk_f16_bm64_sk8.single, true, .{
+            .fn_name_z = fusion_gen.hc_smallm_down_splitk_f16_bm64_sk8_metal_fn,
+            .msl_source = fusion_gen.hc_smallm_down_splitk_f16_bm64_sk8_metal_msl,
+            .math_mode = fusion_gen.hc_smallm_down_splitk_f16_bm64_sk8_metal_math_mode,
+        }, dev, pipelines, enc, spec, v);
+    }
+    return bindSmallMDown(graphs.graph_hc_smallm_down_splitk_f16_bm64.single, false, .{
         .fn_name_z = fusion_gen.hc_smallm_down_splitk_f16_bm64_metal_fn,
         .msl_source = fusion_gen.hc_smallm_down_splitk_f16_bm64_metal_msl,
         .math_mode = fusion_gen.hc_smallm_down_splitk_f16_bm64_metal_math_mode,
@@ -766,7 +796,7 @@ fn bindSiluRotUpMix2(
     if (with_inj) try enc.setTensorReadOnly(spec.inj_part.?, comptime common.bufSlot(root, "inj_part"));
     try enc.setTensor(spec.mixed, comptime common.bufSlot(root, "mixed"));
     if (with_inj) try enc.setTensor(spec.inj.?, comptime common.bufSlot(root, "inj"));
-    const p: graphs.HcSiluRotUpMix2Params = .{ .m_rows = v.dims.m_rows, .n_parts = HC, .inj_dim2 = HC };
+    const p: graphs.HcSiluRotUpMix2Params = .{ .m_rows = v.dims.m_rows };
     try enc.setValue(graphs.HcSiluRotUpMix2Params, &p, comptime common.paramsSlot(root));
     const grid = [3]u32{ HIDDEN / 8, common.ceilDiv(v.dims.m_rows, v.dims.bm), 1 };
     const tg = [3]u32{ 256, 1, 1 };
