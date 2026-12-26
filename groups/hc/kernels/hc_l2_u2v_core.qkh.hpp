@@ -260,20 +260,39 @@ struct HcL2U2vCore {
             const float sw6 = a6 / (1.0f + metal::fast::exp(-a6));
             const float sw7 = a7 / (1.0f + metal::fast::exp(-a7));
 
-            float v0 = ((smask & 1u) != 0u) ? -sw0 : sw0;
-            float v1 = (((smask >> 1u) & 1u) != 0u) ? -sw1 : sw1;
-            float v2 = (((smask >> 2u) & 1u) != 0u) ? -sw2 : sw2;
-            float v3 = (((smask >> 3u) & 1u) != 0u) ? -sw3 : sw3;
-            float v4 = (((smask >> 4u) & 1u) != 0u) ? -sw4 : sw4;
-            float v5 = (((smask >> 5u) & 1u) != 0u) ? -sw5 : sw5;
-            float v6 = (((smask >> 6u) & 1u) != 0u) ? -sw6 : sw6;
-            float v7 = (((smask >> 7u) & 1u) != 0u) ? -sw7 : sw7;
+            if constexpr (BM == 1 && !Loader::kWithInj) {
+                // Keep exact array FWHT256 for L211 (`hc_l2_u2v_bm1`, tracked in davidtai/turbonax#187).
+                float v[8];
+                v[0] = ((smask & 1u) != 0u) ? -sw0 : sw0;
+                v[1] = (((smask >> 1u) & 1u) != 0u) ? -sw1 : sw1;
+                v[2] = (((smask >> 2u) & 1u) != 0u) ? -sw2 : sw2;
+                v[3] = (((smask >> 3u) & 1u) != 0u) ? -sw3 : sw3;
+                v[4] = (((smask >> 4u) & 1u) != 0u) ? -sw4 : sw4;
+                v[5] = (((smask >> 5u) & 1u) != 0u) ? -sw5 : sw5;
+                v[6] = (((smask >> 6u) & 1u) != 0u) ? -sw6 : sw6;
+                v[7] = (((smask >> 7u) & 1u) != 0u) ? -sw7 : sw7;
 
-            qs_hooks::tnx_hc_fwht256_scaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-            const metal::vec<bfloat, 4> ab0 = metal::vec<bfloat, 4>(bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3));
-            const metal::vec<bfloat, 4> ab1 = metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
-            *reinterpret_cast<threadgroup uint4*>(act_tg + size_t(m_i) * 256u + size_t(lane) * 8u) =
-                uint4(as_type<uint2>(ab0), as_type<uint2>(ab1));
+                qs_hooks::tnx_hc_fwht256_scaled(v, lane);
+                const metal::vec<bfloat, 4> ab0 = metal::vec<bfloat, 4>(bfloat(v[0]), bfloat(v[1]), bfloat(v[2]), bfloat(v[3]));
+                const metal::vec<bfloat, 4> ab1 = metal::vec<bfloat, 4>(bfloat(v[4]), bfloat(v[5]), bfloat(v[6]), bfloat(v[7]));
+                *reinterpret_cast<threadgroup uint4*>(act_tg + size_t(m_i) * 256u + size_t(lane) * 8u) =
+                    uint4(as_type<uint2>(ab0), as_type<uint2>(ab1));
+            } else {
+                float v0 = ((smask & 1u) != 0u) ? -sw0 : sw0;
+                float v1 = (((smask >> 1u) & 1u) != 0u) ? -sw1 : sw1;
+                float v2 = (((smask >> 2u) & 1u) != 0u) ? -sw2 : sw2;
+                float v3 = (((smask >> 3u) & 1u) != 0u) ? -sw3 : sw3;
+                float v4 = (((smask >> 4u) & 1u) != 0u) ? -sw4 : sw4;
+                float v5 = (((smask >> 5u) & 1u) != 0u) ? -sw5 : sw5;
+                float v6 = (((smask >> 6u) & 1u) != 0u) ? -sw6 : sw6;
+                float v7 = (((smask >> 7u) & 1u) != 0u) ? -sw7 : sw7;
+
+                qs_hooks::tnx_hc_fwht256_scaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+                const metal::vec<bfloat, 4> ab0 = metal::vec<bfloat, 4>(bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3));
+                const metal::vec<bfloat, 4> ab1 = metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
+                *reinterpret_cast<threadgroup uint4*>(act_tg + size_t(m_i) * 256u + size_t(lane) * 8u) =
+                    uint4(as_type<uint2>(ab0), as_type<uint2>(ab1));
+            }
         }
 
         if constexpr (Loader::kWithInj) {

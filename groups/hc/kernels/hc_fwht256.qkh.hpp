@@ -10,6 +10,35 @@
 namespace qs_hooks {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+// Array-based FWHT256 kept for L211 (`hc_l2_u2v_bm1`) and L133 (`hc_prefill_write_down_split_inj_f16`),
+// where scalarizing regressed M5 Ultra latency (tracked in davidtai/turbonax#187).
+static QS_DEVICE QS_FORCEINLINE void tnx_hc_fwht256_scaled(thread float (&v)[8], uint lane) {
+    #pragma clang loop unroll(full)
+    for (int bit = 1; bit < 256; bit <<= 1) {
+        if (bit < 8) {
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < 8; ++r) {
+                if ((r & bit) == 0) {
+                    const float p = v[r];
+                    const float q = v[r + bit];
+                    v[r] = p + q;
+                    v[r + bit] = p - q;
+                }
+            }
+        } else {
+            const ushort lb = ushort(bit / 8);
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < 8; ++r) {
+                const float o = metal::simd_shuffle_xor(v[r], lb);
+                v[r] = (lane & lb) != 0 ? o - v[r] : v[r] + o;
+            }
+        }
+    }
+    const float inv_s256 = as_type<float>(0x3D800000u);
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < 8; ++r) v[r] *= inv_s256;
+}
+
 static QS_DEVICE QS_FORCEINLINE void tnx_hc_fwht256_bfly(thread float& a, thread float& b) {
     const float p = a;
     const float q = b;
