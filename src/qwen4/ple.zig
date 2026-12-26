@@ -7,6 +7,21 @@ const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const host = @import("../host.zig");
 const arrays = @import("../arrays.zig");
+const ple_refusal = @import("ple_refusal.zig");
+
+fn toRefusalDesc(a: mlx.mlx_array) ple_refusal.ArrayDesc {
+    const dt: ple_refusal.DType = switch (mlx.mlx_array_dtype(a)) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        .int8 => .int8,
+        .uint8 => .uint8,
+        .int32 => .int32,
+        .uint32 => .uint32,
+        else => .other,
+    };
+    return .{ .shape = mlx.getShape(a), .dtype = dt };
+}
 
 pub const SOURCE = @embedFile("ple.metal");
 
@@ -247,7 +262,7 @@ fn launchGateNorm(
     st: mlx.mlx_stream,
 ) !GateNormOut {
     const m_rows = batch * seq_len;
-    if (m_rows < 1 or hc < 1 or hc > 8 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0) {
+    if (ple_refusal.refusalGateNorm(m_rows, hc, hidden) != null) {
         return error.TurboNaxBadShape;
     }
     const has_joined = j_out_opt != null;
@@ -420,22 +435,19 @@ fn pleDilatedConvAddOutOnlyImpl(
     dilation: c_int,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (batch < 1 or seq_len < 1 or c_tot < 4 or @rem(c_tot, 4) != 0 or k_size < 1 or k_size > 8 or dilation < 1) {
-        return error.TurboNaxBadShape;
-    }
+    if (ple_refusal.refusalDilatedConvOutOnly(
+        batch,
+        seq_len,
+        c_tot,
+        k_size,
+        dilation,
+        if (row_map_opt) |rm| toRefusalDesc(rm) else null,
+        if (lane_modes_opt) |lm| toRefusalDesc(lm) else null,
+    ) != null) return error.TurboNaxBadShape;
     const state_len: c_int = (k_size - 1) * dilation;
     const has_prev = prev_state_opt != null;
     const use_row_map = row_map_opt != null;
     const use_fork_tree = lane_modes_opt != null;
-    if (use_fork_tree and seq_len > 4) return error.TurboNaxBadShape;
-    if (row_map_opt) |rm| {
-        const rm_sh = mlx.getShape(rm);
-        if (rm_sh.len != 1 or rm_sh[0] != batch or mlx.mlx_array_dtype(rm) != .int32) return error.TurboNaxBadShape;
-    }
-    if (lane_modes_opt) |lm| {
-        const lm_sh = mlx.getShape(lm);
-        if (lm_sh.len != 1 or lm_sh[0] != batch or mlx.mlx_array_dtype(lm) != .int32) return error.TurboNaxBadShape;
-    }
     const kern = try getConvAddOutOnlyKernel(has_prev, use_row_map, use_fork_tree);
     const key = ConvAddOutOnlyCfgKey{
         .batch = batch,
@@ -546,30 +558,18 @@ fn pleCommitBatchImpl(
     c_tot: c_int,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (state_cap < 1 or state_cap > 256 or state_len < 1 or state_len > 64 or c_tot < 4 or @rem(c_tot, 4) != 0) {
-        return error.TurboNaxBadShape;
-    }
-    const gvn_sh = mlx.getShape(gvn_bat);
-    if (gvn_sh.len != 3 or gvn_sh[0] < 1 or gvn_sh[0] > state_cap or gvn_sh[1] < 1 or gvn_sh[2] != c_tot) {
-        return error.TurboNaxBadShape;
-    }
-    if (mlx.mlx_array_dtype(gvn_bat) != .bfloat16) return error.TurboNaxBadShape;
-    const batch = gvn_sh[0];
+    if (ple_refusal.refusalCommitBatch(
+        if (prev_conv_opt) |pc| toRefusalDesc(pc) else null,
+        toRefusalDesc(gvn_bat),
+        toRefusalDesc(path_lens),
+        if (row_map_opt) |rm| toRefusalDesc(rm) else null,
+        state_cap,
+        state_len,
+        c_tot,
+    ) != null) return error.TurboNaxBadShape;
+    const batch = mlx.getShape(gvn_bat)[0];
     const has_prev = prev_conv_opt != null;
     const use_row_map = row_map_opt != null;
-    if (!use_row_map and state_cap != batch) return error.TurboNaxBadShape;
-    if (prev_conv_opt) |pc| {
-        const psh = mlx.getShape(pc);
-        if (psh.len != 3 or psh[0] != state_cap or psh[1] != state_len or psh[2] != c_tot or mlx.mlx_array_dtype(pc) != .bfloat16) {
-            return error.TurboNaxBadShape;
-        }
-    }
-    const pl_sh = mlx.getShape(path_lens);
-    if (pl_sh.len != 1 or pl_sh[0] != batch or mlx.mlx_array_dtype(path_lens) != .int32) return error.TurboNaxBadShape;
-    if (row_map_opt) |rm| {
-        const rm_sh = mlx.getShape(rm);
-        if (rm_sh.len != 1 or rm_sh[0] != batch or mlx.mlx_array_dtype(rm) != .int32) return error.TurboNaxBadShape;
-    }
 
     const kern = try getPleCommitBatchKernel(has_prev, use_row_map, path_pack);
     const key = PleCommitBatchCfgKey{
@@ -666,10 +666,7 @@ pub fn pleGateNormJoinedV2(
     st: mlx.mlx_stream,
 ) !GateNormOut {
     const m_rows = batch * seq_len;
-    if (m_rows < 1 or hc < 1 or hc > 8 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0) {
-        return error.TurboNaxBadShape;
-    }
-    if ((prev_out_opt != null) != (prev_inj_opt != null)) {
+    if (ple_refusal.refusalGateNormV2(m_rows, hc, hidden, prev_out_opt != null, prev_inj_opt != null) != null) {
         return error.TurboNaxBadShape;
     }
     const has_write = prev_out_opt != null;
@@ -730,11 +727,10 @@ pub fn pleDilatedConvAddV2(
     dilation: c_int,
     st: mlx.mlx_stream,
 ) !ConvAddOut {
-    if (batch < 1 or seq_len < 1 or c_tot < 4 or @rem(c_tot, 4) != 0 or k_size < 2 or k_size > 8 or dilation < 1) {
+    if (ple_refusal.refusalDilatedConvV2(batch, seq_len, c_tot, k_size, dilation) != null) {
         return error.TurboNaxBadShape;
     }
     const state_len: c_int = (k_size - 1) * dilation;
-    if (seq_len < state_len) return error.TurboNaxBadShape;
     const has_prev = prev_state_opt != null;
     const kern = try getConvAddV2Kernel(has_prev);
     const key = ConvAddV2CfgKey{
