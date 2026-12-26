@@ -205,17 +205,15 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "gdn_verify_1disp_fused_ab_tree_tl8_bf16", 3 },
     // Fixed float arrays, as v1 keeps them (the AIR keeps the alloca; a `cooperative_tensor<float>`
     // instead costs an opaque `get_element_pointer` call per access):
-    // - `hc_prefill_*_down_split_*`: `float acc[32]` plus v1's per-row arrays (`ssq`, `pinj`, `inj_s`,
-    //   `ir_reg`, `rot_v[8]`, `iwa`/`iwb`) where the variant keeps them (`src/qwen4/hc.metal`).
-    // - `hc_silu_quant_rf_part_*`: 1 `float rot_v[8]` for the shared FWHT256.
+    // - `hc_prefill_*_down_split_*`: only the single MPP `float acc[32]` accumulator (all per-row
+    //   arrays and FWHT256 `rot_v[8]` scalarized to 0 allocas).
+    // - `hc_l1_fast_*`, `hc_l2_u2v_*`, `hc_silu_quant_rf_part_*`: 0 allocas (scalarized FWHT256).
     // - `hc_up_mix_prefill_from_h_*`: 2 (`float mix_acc[CAP]` + tail `bfloat h_reg[CAP]`).
     // - `dense_i8_fold_*`: 2 `qs_dense_i8_acc<32>` (full-tile and edge-tile bodies, `src/kernels/gemm.metal`).
     // - `dense_i8_narrow_*`: 1 `qs_dense_i8_acc<32>` (`src/w8a8/hint8_decode_narrow.metal`).
-    .{ "hc_prefill_write_down_split_inj_f16", 8 },
-    .{ "hc_prefill_down_split_inj_f16", 7 },
-    .{ "hc_prefill_down_split_noinj_f16", 3 },
-    .{ "hc_silu_quant_rf_part_inj_f16", 1 },
-    .{ "hc_silu_quant_rf_part_f16", 1 },
+    .{ "hc_prefill_write_down_split_inj_f16", 1 },
+    .{ "hc_prefill_down_split_inj_f16", 1 },
+    .{ "hc_prefill_down_split_noinj_f16", 1 },
     .{ "hc_up_mix_prefill_from_h_bn128_swz1", 2 },
     .{ "hc_up_mix_prefill_from_h_bn32_swz0", 2 },
     .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", 2 },
@@ -289,8 +287,9 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", " = alloca [32 x float]," },
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", " = alloca [32 x float]," },
-    .{ "hc_silu_quant_rf_part_inj_f16", " = alloca [8 x float]," },
-    .{ "hc_silu_quant_rf_part_f16", " = alloca [8 x float]," },
+    .{ "hc_prefill_write_down_split_inj_f16", " = alloca [32 x float]," },
+    .{ "hc_prefill_down_split_inj_f16", " = alloca [32 x float]," },
+    .{ "hc_prefill_down_split_noinj_f16", " = alloca [32 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k2048_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k4096_bf16", " = alloca [32 x float]," },
@@ -305,12 +304,9 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "dense_i8_narrow_16x64_sg4_xsbm_bf16", " = alloca [32 x float]," },
 });
 
-/// Shader families whose every variant keeps the same array: the decode Hyper-Connection cores run
-/// the shared FWHT256 (`hc/hc_fwht256.qkh.hpp`) on one `float[8]` per lane.
+/// Shader families whose every variant keeps the same array.
 const PrefixAllocaBudget = struct { prefix: []const u8, count: usize, pinned_type: []const u8 };
 const PREFIX_ALLOCA_BUDGETS = [_]PrefixAllocaBudget{
-    .{ .prefix = "hc_l1_fast_", .count = 1, .pinned_type = " = alloca [8 x float]," },
-    .{ .prefix = "hc_l2_u2v_", .count = 1, .pinned_type = " = alloca [8 x float]," },
     // Split-K DenseInt8FoldCore producers keep the exact 2 `float[32]` fold accumulators (full + edge) as SPLIT=1.
     .{ .prefix = "dense_i8_fold_", .count = 2, .pinned_type = " = alloca [32 x float]," },
     // NaxW8A16Core B256F keeps the exact 1 `float[16]` accumulator matching v1 `hint8_w8a16_b256.metal`
@@ -1211,8 +1207,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "for (int r = 0; r < 8; ++r) v[r] *= inv_s256;",
-        .mut_replacement = "for (int r = 0; r < 8; ++r) v[r] *= (inv_s256 + 1.0f);",
+        .mut_needle = "const float inv_s256 = as_type<float>(0x3D800000u);",
+        .mut_replacement = "const float inv_s256 = as_type<float>(0x3D800000u) + 1.0f;",
         .file_gen = "air_hc_l1_fast_gen.metal",
         .file_dir = "air_hc_l1_fast_dir.metal",
         .file_mut = "air_hc_l1_fast_mut.metal",
@@ -3673,8 +3669,8 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_generic_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp", .max_calls = 7, .reason = "existing integer min/clamp; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/hc/kernels/hc_prefill_down_core.qkh.hpp", .max_calls = 6, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/hc/kernels/hc_silu_quant_rf_part_core.qkh.hpp", .max_calls = 5, .reason = "existing quant max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_prefill_down_core.qkh.hpp", .max_calls = 5, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_silu_quant_rf_part_core.qkh.hpp", .max_calls = 4, .reason = "existing quant max/clamp; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/hc/kernels/hc_up_mix_prefill_from_h_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/hc/kernels/ple_core.qkh.hpp", .max_calls = 2, .reason = "Family 1: PLE gate/norm" },
     .{ .rel_path = "groups/nax_bf16/kernels/nax_bf16_q4_row_invariant_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },

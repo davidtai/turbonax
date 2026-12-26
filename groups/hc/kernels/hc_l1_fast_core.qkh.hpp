@@ -288,17 +288,18 @@ struct HcL1FastCore {
         constexpr int NSG = 8;
         constexpr int N_RG = N_DOWN / NSG;       // 32
 
-        const int tg_x = Loader::kRowPar ? int(tg_y_in) : int(tg_x_in);
+        const uint tg_x_u = Loader::kRowPar ? tg_y_in : tg_x_in;
+        const int tg_x = int(tg_x_u);
         const int m_idx = Loader::kRowPar ? int(tg_x_in) : int(tg_y_in);
         const int m_tot = int(params.qs__op_m_rows);
-        if (tg_x >= HC * (N_RG + 1) || m_idx >= m_tot) return;
+        if (tg_x_u >= uint(HC * (N_RG + 1)) || m_idx >= m_tot) return;
 
         const uint tid = sgid * 32u + lane;
         const float eps = as_type<float>(uint(TNX_HC_EPS_BITS));
-        const bool is_down = (tg_x >= HC);
-        const int d_idx = tg_x - HC;
-        const int s_idx = is_down ? (d_idx % HC) : tg_x;
-        const int rg = is_down ? (d_idx / HC) : 0;
+        const bool is_down = (tg_x_u >= uint(HC));
+        const uint d_idx_u = tg_x_u - uint(HC);
+        const int s_idx = is_down ? int(d_idx_u & 3u) : tg_x;
+        const int rg = is_down ? int(d_idx_u >> 2u) : 0;
         const size_t nw_off = size_t(s_idx) * size_t(HIDDEN);
         const size_t stream_off = (size_t(m_idx) * size_t(HC) + size_t(s_idx)) * size_t(HIDDEN);
         const size_t k_local = size_t(sgid) * 256u + size_t(lane) * 8u;
@@ -345,19 +346,18 @@ struct HcL1FastCore {
             const bfloat bf6 = bfloat(float(bfloat(float(x1[2]) * inv_rms)) * float(nw1[2]));
             const bfloat bf7 = bfloat(float(bfloat(float(x1[3]) * inv_rms)) * float(nw1[3]));
 
-            float r[8];
-            r[0] = ((smask & 1u) != 0u) ? -float(bf0) : float(bf0);
-            r[1] = (((smask >> 1u) & 1u) != 0u) ? -float(bf1) : float(bf1);
-            r[2] = (((smask >> 2u) & 1u) != 0u) ? -float(bf2) : float(bf2);
-            r[3] = (((smask >> 3u) & 1u) != 0u) ? -float(bf3) : float(bf3);
-            r[4] = (((smask >> 4u) & 1u) != 0u) ? -float(bf4) : float(bf4);
-            r[5] = (((smask >> 5u) & 1u) != 0u) ? -float(bf5) : float(bf5);
-            r[6] = (((smask >> 6u) & 1u) != 0u) ? -float(bf6) : float(bf6);
-            r[7] = (((smask >> 7u) & 1u) != 0u) ? -float(bf7) : float(bf7);
+            float r0 = ((smask & 1u) != 0u) ? -float(bf0) : float(bf0);
+            float r1 = (((smask >> 1u) & 1u) != 0u) ? -float(bf1) : float(bf1);
+            float r2 = (((smask >> 2u) & 1u) != 0u) ? -float(bf2) : float(bf2);
+            float r3 = (((smask >> 3u) & 1u) != 0u) ? -float(bf3) : float(bf3);
+            float r4 = (((smask >> 4u) & 1u) != 0u) ? -float(bf4) : float(bf4);
+            float r5 = (((smask >> 5u) & 1u) != 0u) ? -float(bf5) : float(bf5);
+            float r6 = (((smask >> 6u) & 1u) != 0u) ? -float(bf6) : float(bf6);
+            float r7 = (((smask >> 7u) & 1u) != 0u) ? -float(bf7) : float(bf7);
 
-            qs_hooks::tnx_hc_fwht256_scaled(r, lane);
-            const metal::vec<bfloat, 4> rb0 = metal::vec<bfloat, 4>(bfloat(r[0]), bfloat(r[1]), bfloat(r[2]), bfloat(r[3]));
-            const metal::vec<bfloat, 4> rb1 = metal::vec<bfloat, 4>(bfloat(r[4]), bfloat(r[5]), bfloat(r[6]), bfloat(r[7]));
+            qs_hooks::tnx_hc_fwht256_scaled(r0, r1, r2, r3, r4, r5, r6, r7, lane);
+            const metal::vec<bfloat, 4> rb0 = metal::vec<bfloat, 4>(bfloat(r0), bfloat(r1), bfloat(r2), bfloat(r3));
+            const metal::vec<bfloat, 4> rb1 = metal::vec<bfloat, 4>(bfloat(r4), bfloat(r5), bfloat(r6), bfloat(r7));
             *reinterpret_cast<threadgroup uint4*>(rot_s + k_local) = uint4(as_type<uint2>(rb0), as_type<uint2>(rb1));
 
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
