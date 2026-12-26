@@ -96,165 +96,6 @@ struct GemmGatherBaseNaxFrag {
             Cn1[i] = c[8 + i];
         }
     }
-
-    template <typename T, typename U, int LD, int STRIDE>
-    static QS_DEVICE QS_FORCEINLINE void load_tgp_frag(
-        thread metal::vec<T, 8>& dst,
-        const threadgroup U* p,
-        short2 xy
-    ) {
-        const threadgroup U* r0 = p + int(xy.y) * LD + int(xy.x) * STRIDE;
-        const threadgroup U* r1 = p + int(xy.y + 8) * LD + int(xy.x) * STRIDE;
-        if constexpr (STRIDE == 1 && metal::is_same<T, U>::value) {
-            const metal::vec<U, 4> v0 = *reinterpret_cast<const threadgroup metal::vec<U, 4>*>(r0);
-            const metal::vec<U, 4> v1 = *reinterpret_cast<const threadgroup metal::vec<U, 4>*>(r1);
-            dst[0] = v0[0];
-            dst[1] = v0[1];
-            dst[2] = v0[2];
-            dst[3] = v0[3];
-            dst[4] = v1[0];
-            dst[5] = v1[1];
-            dst[6] = v1[2];
-            dst[7] = v1[3];
-        } else {
-            dst[0] = static_cast<T>(r0[0 * STRIDE]);
-            dst[1] = static_cast<T>(r0[1 * STRIDE]);
-            dst[2] = static_cast<T>(r0[2 * STRIDE]);
-            dst[3] = static_cast<T>(r0[3 * STRIDE]);
-            dst[4] = static_cast<T>(r1[0 * STRIDE]);
-            dst[5] = static_cast<T>(r1[1 * STRIDE]);
-            dst[6] = static_cast<T>(r1[2 * STRIDE]);
-            dst[7] = static_cast<T>(r1[3 * STRIDE]);
-        }
-    }
-
-    template <typename T, typename U>
-    static QS_DEVICE QS_FORCEINLINE void load_dev_frag(
-        thread metal::vec<T, 8>& dst,
-        const device U* p,
-        int ld,
-        short2 xy
-    ) {
-        const device U* r0 = p + int(xy.y) * ld + int(xy.x);
-        const device U* r1 = p + int(xy.y + 8) * ld + int(xy.x);
-        dst[0] = static_cast<T>(r0[0]);
-        dst[1] = static_cast<T>(r0[1]);
-        dst[2] = static_cast<T>(r0[2]);
-        dst[3] = static_cast<T>(r0[3]);
-        dst[4] = static_cast<T>(r1[0]);
-        dst[5] = static_cast<T>(r1[1]);
-        dst[6] = static_cast<T>(r1[2]);
-        dst[7] = static_cast<T>(r1[3]);
-    }
-
-    template <typename T, typename U>
-    static QS_DEVICE QS_FORCEINLINE void load_dev_safe_frag(
-        thread metal::vec<T, 8>& dst,
-        const device U* p,
-        int ld,
-        short2 xy,
-        short2 lim
-    ) {
-        const int r0 = int(xy.y);
-        const int r1 = int(xy.y) + 8;
-        const int c0 = int(xy.x);
-        const device U* p0 = p + r0 * ld + c0;
-        const device U* p1 = p + r1 * ld + c0;
-        dst[0] = (r0 < int(lim.y) && c0 + 0 < int(lim.x)) ? static_cast<T>(p0[0]) : T(0);
-        dst[1] = (r0 < int(lim.y) && c0 + 1 < int(lim.x)) ? static_cast<T>(p0[1]) : T(0);
-        dst[2] = (r0 < int(lim.y) && c0 + 2 < int(lim.x)) ? static_cast<T>(p0[2]) : T(0);
-        dst[3] = (r0 < int(lim.y) && c0 + 3 < int(lim.x)) ? static_cast<T>(p0[3]) : T(0);
-        dst[4] = (r1 < int(lim.y) && c0 + 0 < int(lim.x)) ? static_cast<T>(p1[0]) : T(0);
-        dst[5] = (r1 < int(lim.y) && c0 + 1 < int(lim.x)) ? static_cast<T>(p1[1]) : T(0);
-        dst[6] = (r1 < int(lim.y) && c0 + 2 < int(lim.x)) ? static_cast<T>(p1[2]) : T(0);
-        dst[7] = (r1 < int(lim.y) && c0 + 3 < int(lim.x)) ? static_cast<T>(p1[3]) : T(0);
-    }
-
-    template <typename T, typename U>
-    static QS_DEVICE QS_FORCEINLINE void store_dev_frag(
-        const thread metal::vec<T, 8>& src,
-        device U* p,
-        int ld,
-        short2 xy
-    ) {
-        device U* r0 = p + int(xy.y) * ld + int(xy.x);
-        device U* r1 = p + int(xy.y + 8) * ld + int(xy.x);
-        r0[0] = static_cast<U>(src[0]);
-        r0[1] = static_cast<U>(src[1]);
-        r0[2] = static_cast<U>(src[2]);
-        r0[3] = static_cast<U>(src[3]);
-        r1[0] = static_cast<U>(src[4]);
-        r1[1] = static_cast<U>(src[5]);
-        r1[2] = static_cast<U>(src[6]);
-        r1[3] = static_cast<U>(src[7]);
-    }
-
-    template <typename T, typename U>
-    static QS_DEVICE QS_FORCEINLINE void store_dev_vec4_frag(
-        const thread metal::vec<T, 8>& src,
-        device U* p,
-        int ld,
-        short2 xy
-    ) {
-        device U* r0 = p + int(xy.y) * ld + int(xy.x);
-        device U* r1 = p + int(xy.y + 8) * ld + int(xy.x);
-        metal::vec<U, 4> v0(static_cast<U>(src[0]), static_cast<U>(src[1]), static_cast<U>(src[2]), static_cast<U>(src[3]));
-        metal::vec<U, 4> v1(static_cast<U>(src[4]), static_cast<U>(src[5]), static_cast<U>(src[6]), static_cast<U>(src[7]));
-        *reinterpret_cast<device metal::vec<U, 4>*>(r0) = v0;
-        *reinterpret_cast<device metal::vec<U, 4>*>(r1) = v1;
-    }
-
-    template <typename T, typename U>
-    static QS_DEVICE QS_FORCEINLINE void store_dev_safe_frag(
-        const thread metal::vec<T, 8>& src,
-        device U* p,
-        int ld,
-        short2 xy,
-        short2 lim
-    ) {
-        const int r0 = int(xy.y);
-        const int r1 = int(xy.y) + 8;
-        const int c0 = int(xy.x);
-        device U* p0 = p + r0 * ld + c0;
-        device U* p1 = p + r1 * ld + c0;
-        if (r0 < int(lim.y)) {
-            if (c0 + 0 < int(lim.x)) p0[0] = static_cast<U>(src[0]);
-            if (c0 + 1 < int(lim.x)) p0[1] = static_cast<U>(src[1]);
-            if (c0 + 2 < int(lim.x)) p0[2] = static_cast<U>(src[2]);
-            if (c0 + 3 < int(lim.x)) p0[3] = static_cast<U>(src[3]);
-        }
-        if (r1 < int(lim.y)) {
-            if (c0 + 0 < int(lim.x)) p1[0] = static_cast<U>(src[4]);
-            if (c0 + 1 < int(lim.x)) p1[1] = static_cast<U>(src[5]);
-            if (c0 + 2 < int(lim.x)) p1[2] = static_cast<U>(src[6]);
-            if (c0 + 3 < int(lim.x)) p1[3] = static_cast<U>(src[7]);
-        }
-    }
-
-    template <typename T, typename U>
-    static QS_DEVICE QS_FORCEINLINE void store_dev_safe_vec4_frag(
-        const thread metal::vec<T, 8>& src,
-        device U* p,
-        int ld,
-        short2 xy,
-        short2 lim
-    ) {
-        const int r0 = int(xy.y);
-        const int r1 = int(xy.y) + 8;
-        const int c0 = int(xy.x);
-        if (c0 + 4 <= int(lim.x)) {
-            if (r0 < int(lim.y)) {
-                metal::vec<U, 4> v0(static_cast<U>(src[0]), static_cast<U>(src[1]), static_cast<U>(src[2]), static_cast<U>(src[3]));
-                *reinterpret_cast<device metal::vec<U, 4>*>(p + r0 * ld + c0) = v0;
-            }
-            if (r1 < int(lim.y)) {
-                metal::vec<U, 4> v1(static_cast<U>(src[4]), static_cast<U>(src[5]), static_cast<U>(src[6]), static_cast<U>(src[7]));
-                *reinterpret_cast<device metal::vec<U, 4>*>(p + r1 * ld + c0) = v1;
-            }
-        } else {
-            store_dev_safe_frag<T, U>(src, p, ld, xy, lim);
-        }
-    }
 };
 
 template <typename T, short R, short C>
@@ -301,147 +142,237 @@ struct GemmGatherNaxTile {
 
     template <typename U, int LD, int STRIDE, short IDX>
     struct LoadTgpRec {
-        static QS_DEVICE QS_FORCEINLINE void run(thread frag_type (&d)[R * C], const threadgroup U* p, short2 xy) {
+        static QS_DEVICE QS_FORCEINLINE void run(thread frag_type (&d)[R * C], const threadgroup U* src) {
             if constexpr (IDX < R * C) {
-                constexpr short r = IDX / C;
-                constexpr short c = IDX % C;
-                GemmGatherBaseNaxFrag::load_tgp_frag<T, U, LD, STRIDE>(
-                    d[IDX], p + (int(r) * 16) * LD + (int(c) * 16) * STRIDE, xy
-                );
-                LoadTgpRec<U, LD, STRIDE, IDX + 1>::run(d, p, xy);
+                constexpr int r0 = (IDX / C) * 16;
+                constexpr int c0 = (IDX % C) * 16;
+                const threadgroup U* p0 = src + r0 * LD + c0 * STRIDE;
+                const threadgroup U* p1 = src + (r0 + 8) * LD + c0 * STRIDE;
+                if constexpr (STRIDE == 1 && metal::is_same<T, U>::value) {
+                    const metal::vec<U, 4> v0 = *reinterpret_cast<const threadgroup metal::vec<U, 4>*>(p0);
+                    const metal::vec<U, 4> v1 = *reinterpret_cast<const threadgroup metal::vec<U, 4>*>(p1);
+                    d[IDX][0] = v0[0];
+                    d[IDX][1] = v0[1];
+                    d[IDX][2] = v0[2];
+                    d[IDX][3] = v0[3];
+                    d[IDX][4] = v1[0];
+                    d[IDX][5] = v1[1];
+                    d[IDX][6] = v1[2];
+                    d[IDX][7] = v1[3];
+                } else {
+                    d[IDX][0] = static_cast<T>(p0[0 * STRIDE]);
+                    d[IDX][1] = static_cast<T>(p0[1 * STRIDE]);
+                    d[IDX][2] = static_cast<T>(p0[2 * STRIDE]);
+                    d[IDX][3] = static_cast<T>(p0[3 * STRIDE]);
+                    d[IDX][4] = static_cast<T>(p1[0 * STRIDE]);
+                    d[IDX][5] = static_cast<T>(p1[1 * STRIDE]);
+                    d[IDX][6] = static_cast<T>(p1[2 * STRIDE]);
+                    d[IDX][7] = static_cast<T>(p1[3 * STRIDE]);
+                }
+                LoadTgpRec<U, LD, STRIDE, IDX + 1>::run(d, src);
             }
         }
     };
 
     template <typename U, int LD, int STRIDE>
     QS_DEVICE QS_FORCEINLINE void load_tgp(const threadgroup U* p) thread {
-        LoadTgpRec<U, LD, STRIDE, 0>::run(data, p, GemmGatherBaseNaxFrag::get_coord());
+        const short2 xy = GemmGatherBaseNaxFrag::get_coord();
+        LoadTgpRec<U, LD, STRIDE, 0>::run(data, p + int(xy.y) * LD + int(xy.x) * STRIDE);
     }
 
     template <typename U, short IDX>
     struct LoadDevRec {
-        static QS_DEVICE QS_FORCEINLINE void run(thread frag_type (&d)[R * C], const device U* p, int ld, short2 xy) {
+        static QS_DEVICE QS_FORCEINLINE void run(thread frag_type (&d)[R * C], const device U* src, int ld) {
             if constexpr (IDX < R * C) {
-                constexpr short r = IDX / C;
-                constexpr short c = IDX % C;
-                GemmGatherBaseNaxFrag::load_dev_frag<T, U>(
-                    d[IDX], p + (int(r) * 16) * ld + int(c) * 16, ld, xy
-                );
-                LoadDevRec<U, IDX + 1>::run(d, p, ld, xy);
+                constexpr int r0 = (IDX / C) * 16;
+                constexpr int c0 = (IDX % C) * 16;
+                const device U* p0 = src + r0 * ld + c0;
+                const device U* p1 = src + (r0 + 8) * ld + c0;
+                d[IDX][0] = static_cast<T>(p0[0]);
+                d[IDX][1] = static_cast<T>(p0[1]);
+                d[IDX][2] = static_cast<T>(p0[2]);
+                d[IDX][3] = static_cast<T>(p0[3]);
+                d[IDX][4] = static_cast<T>(p1[0]);
+                d[IDX][5] = static_cast<T>(p1[1]);
+                d[IDX][6] = static_cast<T>(p1[2]);
+                d[IDX][7] = static_cast<T>(p1[3]);
+                LoadDevRec<U, IDX + 1>::run(d, src, ld);
             }
         }
     };
 
     template <typename U>
     QS_DEVICE QS_FORCEINLINE void load_dev(const device U* p, int ld) thread {
-        LoadDevRec<U, 0>::run(data, p, ld, GemmGatherBaseNaxFrag::get_coord());
+        const short2 xy = GemmGatherBaseNaxFrag::get_coord();
+        LoadDevRec<U, 0>::run(data, p + int(xy.y) * ld + int(xy.x), ld);
     }
 
     template <typename U, short IDX>
     struct LoadDevSafeRec {
-        static QS_DEVICE QS_FORCEINLINE void run(thread frag_type (&d)[R * C], const device U* p, int ld, short2 xy, short2 dims) {
+        static QS_DEVICE QS_FORCEINLINE void run(thread frag_type (&d)[R * C], const device U* src, int ld, int lx, int ly) {
             if constexpr (IDX < R * C) {
-                constexpr short r = IDX / C;
-                constexpr short c = IDX % C;
-                GemmGatherBaseNaxFrag::load_dev_safe_frag<T, U>(
-                    d[IDX],
-                    p + (int(r) * 16) * ld + int(c) * 16,
-                    ld,
-                    xy,
-                    short2(dims.x - c * 16, dims.y - r * 16)
-                );
-                LoadDevSafeRec<U, IDX + 1>::run(d, p, ld, xy, dims);
+                constexpr int r0 = (IDX / C) * 16;
+                constexpr int c0 = (IDX % C) * 16;
+                const device U* p0 = src + r0 * ld + c0;
+                const device U* p1 = src + (r0 + 8) * ld + c0;
+                d[IDX][0] = (r0 < lx && c0 + 0 < ly) ? static_cast<T>(p0[0]) : T(0);
+                d[IDX][1] = (r0 < lx && c0 + 1 < ly) ? static_cast<T>(p0[1]) : T(0);
+                d[IDX][2] = (r0 < lx && c0 + 2 < ly) ? static_cast<T>(p0[2]) : T(0);
+                d[IDX][3] = (r0 < lx && c0 + 3 < ly) ? static_cast<T>(p0[3]) : T(0);
+                d[IDX][4] = (r0 + 8 < lx && c0 + 0 < ly) ? static_cast<T>(p1[0]) : T(0);
+                d[IDX][5] = (r0 + 8 < lx && c0 + 1 < ly) ? static_cast<T>(p1[1]) : T(0);
+                d[IDX][6] = (r0 + 8 < lx && c0 + 2 < ly) ? static_cast<T>(p1[2]) : T(0);
+                d[IDX][7] = (r0 + 8 < lx && c0 + 3 < ly) ? static_cast<T>(p1[3]) : T(0);
+                LoadDevSafeRec<U, IDX + 1>::run(d, src, ld, lx, ly);
             }
         }
     };
 
     template <typename U>
     QS_DEVICE QS_FORCEINLINE void load_dev_safe(const device U* p, int ld, short2 dims) thread {
-        LoadDevSafeRec<U, 0>::run(data, p, ld, GemmGatherBaseNaxFrag::get_coord(), dims);
+        const short2 xy = GemmGatherBaseNaxFrag::get_coord();
+        LoadDevSafeRec<U, 0>::run(
+            data,
+            p + int(xy.y) * ld + int(xy.x),
+            ld,
+            int(dims.y) - int(xy.y),
+            int(dims.x) - int(xy.x)
+        );
     }
 
     template <typename U, short IDX>
     struct StoreDevRec {
-        static QS_DEVICE QS_FORCEINLINE void run(const thread frag_type (&d)[R * C], device U* p, int ld, short2 xy) {
+        static QS_DEVICE QS_FORCEINLINE void run(const thread frag_type (&d)[R * C], device U* dst, int ld) {
             if constexpr (IDX < R * C) {
-                constexpr short r = IDX / C;
-                constexpr short c = IDX % C;
-                GemmGatherBaseNaxFrag::store_dev_frag<T, U>(
-                    d[IDX], p + (int(r) * 16) * ld + int(c) * 16, ld, xy
-                );
-                StoreDevRec<U, IDX + 1>::run(d, p, ld, xy);
+                constexpr int r0 = (IDX / C) * 16;
+                constexpr int c0 = (IDX % C) * 16;
+                device U* p0 = dst + r0 * ld + c0;
+                device U* p1 = dst + (r0 + 8) * ld + c0;
+                p0[0] = static_cast<U>(d[IDX][0]);
+                p0[1] = static_cast<U>(d[IDX][1]);
+                p0[2] = static_cast<U>(d[IDX][2]);
+                p0[3] = static_cast<U>(d[IDX][3]);
+                p1[0] = static_cast<U>(d[IDX][4]);
+                p1[1] = static_cast<U>(d[IDX][5]);
+                p1[2] = static_cast<U>(d[IDX][6]);
+                p1[3] = static_cast<U>(d[IDX][7]);
+                StoreDevRec<U, IDX + 1>::run(d, dst, ld);
             }
         }
     };
 
     template <typename U>
     QS_DEVICE QS_FORCEINLINE void store_dev(device U* p, int ld) const thread {
-        StoreDevRec<U, 0>::run(data, p, ld, GemmGatherBaseNaxFrag::get_coord());
+        const short2 xy = GemmGatherBaseNaxFrag::get_coord();
+        StoreDevRec<U, 0>::run(data, p + int(xy.y) * ld + int(xy.x), ld);
     }
 
     template <typename U, short IDX>
     struct StoreDevVec4Rec {
-        static QS_DEVICE QS_FORCEINLINE void run(const thread frag_type (&d)[R * C], device U* p, int ld, short2 xy) {
+        static QS_DEVICE QS_FORCEINLINE void run(const thread frag_type (&d)[R * C], device U* dst, int ld) {
             if constexpr (IDX < R * C) {
-                constexpr short r = IDX / C;
-                constexpr short c = IDX % C;
-                GemmGatherBaseNaxFrag::store_dev_vec4_frag<T, U>(
-                    d[IDX], p + (int(r) * 16) * ld + int(c) * 16, ld, xy
-                );
-                StoreDevVec4Rec<U, IDX + 1>::run(d, p, ld, xy);
+                constexpr int r0 = (IDX / C) * 16;
+                constexpr int c0 = (IDX % C) * 16;
+                device U* p0 = dst + r0 * ld + c0;
+                device U* p1 = dst + (r0 + 8) * ld + c0;
+                metal::vec<U, 4> v0(static_cast<U>(d[IDX][0]), static_cast<U>(d[IDX][1]), static_cast<U>(d[IDX][2]), static_cast<U>(d[IDX][3]));
+                metal::vec<U, 4> v1(static_cast<U>(d[IDX][4]), static_cast<U>(d[IDX][5]), static_cast<U>(d[IDX][6]), static_cast<U>(d[IDX][7]));
+                *reinterpret_cast<device metal::vec<U, 4>*>(p0) = v0;
+                *reinterpret_cast<device metal::vec<U, 4>*>(p1) = v1;
+                StoreDevVec4Rec<U, IDX + 1>::run(d, dst, ld);
             }
         }
     };
 
     template <typename U>
     QS_DEVICE QS_FORCEINLINE void store_dev_vec4(device U* p, int ld) const thread {
-        StoreDevVec4Rec<U, 0>::run(data, p, ld, GemmGatherBaseNaxFrag::get_coord());
+        const short2 xy = GemmGatherBaseNaxFrag::get_coord();
+        StoreDevVec4Rec<U, 0>::run(data, p + int(xy.y) * ld + int(xy.x), ld);
     }
 
     template <typename U, short IDX>
     struct StoreDevSafeRec {
-        static QS_DEVICE QS_FORCEINLINE void run(const thread frag_type (&d)[R * C], device U* p, int ld, short2 xy, short2 dims) {
+        static QS_DEVICE QS_FORCEINLINE void run(const thread frag_type (&d)[R * C], device U* dst, int ld, int lx, int ly) {
             if constexpr (IDX < R * C) {
-                constexpr short r = IDX / C;
-                constexpr short c = IDX % C;
-                GemmGatherBaseNaxFrag::store_dev_safe_frag<T, U>(
-                    d[IDX],
-                    p + (int(r) * 16) * ld + int(c) * 16,
-                    ld,
-                    xy,
-                    short2(dims.x - c * 16, dims.y - r * 16)
-                );
-                StoreDevSafeRec<U, IDX + 1>::run(d, p, ld, xy, dims);
+                constexpr int r0 = (IDX / C) * 16;
+                constexpr int c0 = (IDX % C) * 16;
+                device U* p0 = dst + r0 * ld + c0;
+                device U* p1 = dst + (r0 + 8) * ld + c0;
+                if (r0 < lx) {
+                    if (c0 + 0 < ly) p0[0] = static_cast<U>(d[IDX][0]);
+                    if (c0 + 1 < ly) p0[1] = static_cast<U>(d[IDX][1]);
+                    if (c0 + 2 < ly) p0[2] = static_cast<U>(d[IDX][2]);
+                    if (c0 + 3 < ly) p0[3] = static_cast<U>(d[IDX][3]);
+                }
+                if (r0 + 8 < lx) {
+                    if (c0 + 0 < ly) p1[0] = static_cast<U>(d[IDX][4]);
+                    if (c0 + 1 < ly) p1[1] = static_cast<U>(d[IDX][5]);
+                    if (c0 + 2 < ly) p1[2] = static_cast<U>(d[IDX][6]);
+                    if (c0 + 3 < ly) p1[3] = static_cast<U>(d[IDX][7]);
+                }
+                StoreDevSafeRec<U, IDX + 1>::run(d, dst, ld, lx, ly);
             }
         }
     };
 
     template <typename U>
     QS_DEVICE QS_FORCEINLINE void store_dev_safe(device U* p, int ld, short2 dims) const thread {
-        StoreDevSafeRec<U, 0>::run(data, p, ld, GemmGatherBaseNaxFrag::get_coord(), dims);
+        const short2 xy = GemmGatherBaseNaxFrag::get_coord();
+        StoreDevSafeRec<U, 0>::run(
+            data,
+            p + int(xy.y) * ld + int(xy.x),
+            ld,
+            int(dims.y) - int(xy.y),
+            int(dims.x) - int(xy.x)
+        );
     }
 
     template <typename U, short IDX>
     struct StoreDevSafeVec4Rec {
-        static QS_DEVICE QS_FORCEINLINE void run(const thread frag_type (&d)[R * C], device U* p, int ld, short2 xy, short2 dims) {
+        static QS_DEVICE QS_FORCEINLINE void run(const thread frag_type (&d)[R * C], device U* dst, int ld, int lx, int ly) {
             if constexpr (IDX < R * C) {
-                constexpr short r = IDX / C;
-                constexpr short c = IDX % C;
-                GemmGatherBaseNaxFrag::store_dev_safe_vec4_frag<T, U>(
-                    d[IDX],
-                    p + (int(r) * 16) * ld + int(c) * 16,
-                    ld,
-                    xy,
-                    short2(dims.x - c * 16, dims.y - r * 16)
-                );
-                StoreDevSafeVec4Rec<U, IDX + 1>::run(d, p, ld, xy, dims);
+                constexpr int r0 = (IDX / C) * 16;
+                constexpr int c0 = (IDX % C) * 16;
+                device U* p0 = dst + r0 * ld + c0;
+                device U* p1 = dst + (r0 + 8) * ld + c0;
+                if (c0 + 4 <= ly) {
+                    if (r0 < lx) {
+                        metal::vec<U, 4> v0(static_cast<U>(d[IDX][0]), static_cast<U>(d[IDX][1]), static_cast<U>(d[IDX][2]), static_cast<U>(d[IDX][3]));
+                        *reinterpret_cast<device metal::vec<U, 4>*>(p0) = v0;
+                    }
+                    if (r0 + 8 < lx) {
+                        metal::vec<U, 4> v1(static_cast<U>(d[IDX][4]), static_cast<U>(d[IDX][5]), static_cast<U>(d[IDX][6]), static_cast<U>(d[IDX][7]));
+                        *reinterpret_cast<device metal::vec<U, 4>*>(p1) = v1;
+                    }
+                } else {
+                    if (r0 < lx) {
+                        if (c0 + 0 < ly) p0[0] = static_cast<U>(d[IDX][0]);
+                        if (c0 + 1 < ly) p0[1] = static_cast<U>(d[IDX][1]);
+                        if (c0 + 2 < ly) p0[2] = static_cast<U>(d[IDX][2]);
+                        if (c0 + 3 < ly) p0[3] = static_cast<U>(d[IDX][3]);
+                    }
+                    if (r0 + 8 < lx) {
+                        if (c0 + 0 < ly) p1[0] = static_cast<U>(d[IDX][4]);
+                        if (c0 + 1 < ly) p1[1] = static_cast<U>(d[IDX][5]);
+                        if (c0 + 2 < ly) p1[2] = static_cast<U>(d[IDX][6]);
+                        if (c0 + 3 < ly) p1[3] = static_cast<U>(d[IDX][7]);
+                    }
+                }
+                StoreDevSafeVec4Rec<U, IDX + 1>::run(d, dst, ld, lx, ly);
             }
         }
     };
 
     template <typename U>
     QS_DEVICE QS_FORCEINLINE void store_dev_safe_vec4(device U* p, int ld, short2 dims) const thread {
-        StoreDevSafeVec4Rec<U, 0>::run(data, p, ld, GemmGatherBaseNaxFrag::get_coord(), dims);
+        const short2 xy = GemmGatherBaseNaxFrag::get_coord();
+        StoreDevSafeVec4Rec<U, 0>::run(
+            data,
+            p + int(xy.y) * ld + int(xy.x),
+            ld,
+            int(dims.y) - int(xy.y),
+            int(dims.x) - int(xy.x)
+        );
     }
 };
 

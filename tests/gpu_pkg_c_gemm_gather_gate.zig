@@ -3726,7 +3726,11 @@ test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Pa
                 }
             }.f;
             const parity = [_]harness.ParityBuffer{harness.parityBuffer("y", y_shared)};
-            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, nr.name, &rc, encOld, encNew, &parity, .{});
+            const row_cfg: harness.GateConfig = if (nr.l == 1)
+                .{ .rounds = 15, .min_cb_ns = 2_000_000.0 }
+            else
+                .{};
+            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, nr.name, &rc, encOld, encNew, &parity, row_cfg);
         }
     }
 
@@ -4278,7 +4282,17 @@ test "gpu-pkg-c-gate: standard per-row speed gate vs verbatim v1 across all 4 Pa
                     });
                 }
             }.f;
-            _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "gather_qmm_segdb_nvfp4_db64_paired_E16_M1024", &rc, encOld, encNew, &parity, .{});
+            _ = try harness.runStandardSpeedRow(
+                allocator,
+                &gate,
+                &ctx,
+                "gather_qmm_segdb_nvfp4_db64_paired_E16_M1024",
+                &rc,
+                encOld,
+                encNew,
+                &parity,
+                .{ .rounds = 15, .min_cb_ns = 2_000_000.0 },
+            );
         }
 
         // Row 11: GatherQmmStaged NVFP4 paired routed (E=16, M=1024, N=512, K=1024, bm=64 wm=4 wn=1)

@@ -161,7 +161,7 @@ struct NarrowGemmN32Core {
         const device bfloat* wr10 = w + uint(16 + int(fm)) * uint(KD) + uint(k0);
         const device bfloat* wr11 = w + uint(24 + int(fm)) * uint(KD) + uint(k0);
 
-        #pragma clang loop unroll_count(4)
+        #pragma clang loop unroll_count(2)
         for (int kk = 0; kk < KQ; kk += 32) {
             const metal::vec<bfloat, 8> wv00 = *reinterpret_cast<const device metal::vec<bfloat, 8>*>(wr00 + kk);
             const metal::vec<bfloat, 8> wv01 = *reinterpret_cast<const device metal::vec<bfloat, 8>*>(wr01 + kk);

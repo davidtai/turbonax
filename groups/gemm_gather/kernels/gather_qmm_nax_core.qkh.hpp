@@ -1222,7 +1222,7 @@ struct GatherQmmSegDbCore {
                     loader.fetch(kb + 1);
                 }
                 const threadgroup bfloat* wb = wsg + (kb & 1) * kTile;
-                #pragma clang loop unroll(disable)
+                #pragma clang loop unroll(full)
                 for (int kk1 = 0; kk1 < kBK; kk1 += 32) {
                     db_sub_step<BKP>(D, xs, wb + kk1, kb * kBK + kk1, m_frags, x00, x01, x10, x11);
                 }
@@ -1702,7 +1702,7 @@ struct GatherQmmStagedCore {
                     AlRec<kAL, kThreads, AKP, 0>::fetch(a_raw, a_src, x, (kb + 1) * BK);
                 }
                 if (m_frags > 0) {
-                    #pragma clang loop unroll(disable)
+                    #pragma clang loop unroll(full)
                     for (short s = 0; s < KS; ++s) {
                         metal::vec<bfloat, 8> a_fr[TM];
                         TgaLoadARec<TM, AKP, 0>::run(a_fr, asg + int(s) * 16);
