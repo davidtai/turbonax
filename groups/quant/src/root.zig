@@ -8,8 +8,14 @@ pub const quant_b256 = @import("quant_b256.zig");
 pub const hint8_convert = @import("hint8_convert.zig");
 
 pub const encodeHint8Rot = hint8_rot.encodeHint8Rot;
+pub const encodeHint8RotFc = hint8_rot.encodeHint8RotFc;
+pub const prewarmHint8RotGenericFc = hint8_rot.prewarmHint8RotGenericFc;
+pub const buildHint8RotGenericFnConstants = hint8_rot.buildHint8RotGenericFnConstants;
 pub const Hint8RotSpec = hint8_rot.Hint8RotSpec;
 pub const encodeQuantB256 = quant_b256.encodeQuantB256;
+pub const encodeQuantB256Fc = quant_b256.encodeQuantB256Fc;
+pub const prewarmQuantB256GenericFc = quant_b256.prewarmQuantB256GenericFc;
+pub const buildQuantB256GenericFnConstants = quant_b256.buildQuantB256GenericFnConstants;
 pub const QuantB256Spec = quant_b256.QuantB256Spec;
 pub const QuantB256Variant = quant_b256.QuantB256Variant;
 pub const encodeQuantSmallMB256 = quant_b256.encodeQuantSmallMB256;
