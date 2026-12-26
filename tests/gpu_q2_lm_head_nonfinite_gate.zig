@@ -775,7 +775,7 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
         }
     }
 
-    // Mutants 3 & 4: Q2G64GemvTop32Core — (M3) `val_ = fin_ ? cval_ : INFINITY;`, (M4) `is_nf` poison store
+    // Mutants 3 & 4: Q2G64GemvTop32Core — (M3) `val_ = fin_ ? cval_ : INFINITY;`, (M4) `is_nf` Pass-1 NaN/LSE poison contract
     {
         try arena.reset();
         const vocab: u32 = 1024;
@@ -788,6 +788,8 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
         const mask = try arena.allocTensor(&.{ @intCast(vocab) }, .uint8);
         const ov = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs), 4 }, .float32);
         const oi = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs), 4 }, .int32);
+        const om = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs) }, .float32);
+        const os = try arena.allocTensor(&.{ @intCast(bm), @intCast(num_tgs) }, .float32);
         fillF16Deterministic(x_rot.hostSlice(u16).?, 0x127D_0011, 0.5);
         fillU8Deterministic(wq_q2.hostSlice(u8).?, 0x127D_0012);
         fillPositiveF16(ws_q2.hostSlice(u16).?, 0x127D_0013, 0.02, 0.2);
@@ -795,16 +797,15 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
         @memset(mask.hostSlice(u8).?, 0);
         ws_q2.hostSlice(u16).?[37 * ng64 + 0] = F16_NAN_BITS;
 
-        const gemv_patches = [_][3][]const u8{
-            .{ "m3_gemv_inf_sentinel", "val_ = fin_ ? cval_ : INFINITY;", "val_ = fin_ ? cval_ : -INFINITY;" },
-            .{
-                "m4_gemv_poison_slot",
-                "const bool is_nf = (as_type<uint>(top_v_0) == 0x7F800000u);\n            if constexpr (NEED_LSE) {",
-                "const bool is_nf = false;\n            if constexpr (NEED_LSE) {",
-            },
-        };
-        for (gemv_patches) |mp| {
-            const patched = try applyUniquePatch(allocator, q2.q2_gemv_bm1_lse0_bundle.msl_source.?, mp[0], mp[1], mp[2]);
+        // M3: replacing in-band +Inf sentinel with -Inf silently swallows the NaN in TG 0.
+        {
+            const patched = try applyUniquePatch(
+                allocator,
+                q2.q2_gemv_bm1_lse0_bundle.msl_source.?,
+                "m3_gemv_inf_sentinel",
+                "val_ = fin_ ? cval_ : INFINITY;",
+                "val_ = fin_ ? cval_ : -INFINITY;",
+            );
             defer allocator.free(patched);
             const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, q2.q2_gemv_bm1_lse0_bundle.fn_name_z, q2.q2_gemv_bm1_lse0_bundle.math_mode);
             var cb = try ctx.beginCommandBuffer(false);
@@ -813,6 +814,42 @@ test "gpu-q2-nonfinite: 10 single-site revert-mutants prove every detection and 
             enc.end();
             _ = try cb.commitAndWait();
             try std.testing.expect(!scanOutVNonFinite(ov.hostSlice(f32).?, bm, num_tgs, vocab, 128));
+        }
+
+        // M4: exact Pass-1 contract on lse1 — clean kernel stores NaN in ov[0]/om[0]/os[0] and VOCAB in oi[0];
+        //     forcing is_nf=false leaks +Inf (not NaN) in ov[0] and leaves finite (wrong) om[0]/os[0].
+        {
+            const clean_lse1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_gemv_bm1_lse1_bundle);
+            const lse1_spec: q2.Q2Pass1Spec = .{ .m_rows = bm, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = true };
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try q2.encodeQ2GemvTop32WithPso(&enc, clean_lse1, lse1_spec, x_rot, wq_q2, ws_q2, wb_q2, mask, ov, oi, om, os);
+                enc.end();
+                _ = try cb.commitAndWait();
+                try std.testing.expect(std.math.isNan(ov.hostSlice(f32).?[0]));
+                try std.testing.expectEqual(@as(i32, @intCast(vocab)), oi.hostSlice(i32).?[0]);
+                try std.testing.expect(std.math.isNan(om.hostSlice(f32).?[0]));
+                try std.testing.expect(std.math.isNan(os.hostSlice(f32).?[0]));
+            }
+            const patched = try applyUniquePatch(
+                allocator,
+                q2.q2_gemv_bm1_lse1_bundle.msl_source.?,
+                "m4_gemv_poison_slot",
+                "const bool is_nf = (as_type<uint>(top_v_0) == 0x7F800000u);\n            if constexpr (NEED_LSE) {",
+                "const bool is_nf = false;\n            if constexpr (NEED_LSE) {",
+            );
+            defer allocator.free(patched);
+            const mut_pso = try ctx.pipelines.getOrCompile(ctx.dev, patched, q2.q2_gemv_bm1_lse1_bundle.fn_name_z, q2.q2_gemv_bm1_lse1_bundle.math_mode);
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try q2.encodeQ2GemvTop32WithPso(&enc, mut_pso, lse1_spec, x_rot, wq_q2, ws_q2, wb_q2, mask, ov, oi, om, os);
+            enc.end();
+            _ = try cb.commitAndWait();
+            try std.testing.expect(std.math.isPositiveInf(ov.hostSlice(f32).?[0]));
+            try std.testing.expect(!std.math.isNan(ov.hostSlice(f32).?[0]));
+            try std.testing.expect(std.math.isFinite(om.hostSlice(f32).?[0]));
+            try std.testing.expect(std.math.isFinite(os.hostSlice(f32).?[0]));
         }
     }
 
