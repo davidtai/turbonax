@@ -1636,6 +1636,66 @@ pub fn build(b: *std.Build) void {
     run_pkg_a_attn_abba.has_side_effects = true;
     gpu_pkg_a_attn_gate_step.dependOn(&run_pkg_a_attn_abba.step);
 
+    // Package E: All Remaining v1 Kernels & Unserved Modes 0-ULP Parity, Mutant & Speed Gate
+    const pkg_e_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_pkg_e_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_quant", .module = quant_mod },
+            .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "sign_lut", .module = sign_lut_mod },
+            .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
+        },
+    });
+    pkg_e_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_bf16_moe_metal", .{ .root_source_file = b.path("src/w8a8/bf16_moe.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_hint8_moe_metal", .{ .root_source_file = b.path("src/w8a8/hint8_moe.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_rq_metal", .{ .root_source_file = b.path("src/w8a8/rq.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_w8a8_gemm_body_metal", .{ .root_source_file = b.path("src/w8a8/w8a8_gemm_body.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_w8a8_epi_plain_metal", .{ .root_source_file = b.path("src/w8a8/w8a8_epi_plain.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_w8a8_epi_swiglu_metal", .{ .root_source_file = b.path("src/w8a8/w8a8_epi_swiglu.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_w8a8_fold_metal", .{ .root_source_file = b.path("src/w8a8/w8a8_fold.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_w8a8_quant_metal", .{ .root_source_file = b.path("src/w8a8/w8a8_quant.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_gemm_metal", .{ .root_source_file = b.path("src/kernels/gemm.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_hint8_gemv_metal", .{ .root_source_file = b.path("src/w8a8/hint8_gemv.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_hint8_decode_metal", .{ .root_source_file = b.path("src/w8a8/hint8_decode.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_hint8_decode_narrow_metal", .{ .root_source_file = b.path("src/w8a8/hint8_decode_narrow.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_hint8_nax_narrow_metal", .{ .root_source_file = b.path("src/w8a8/hint8_nax_narrow.metal") });
+    pkg_e_gate_mod.addAnonymousImport("v1_ple_metal", .{ .root_source_file = b.path("src/qwen4/ple.metal") });
+
+    const pkg_e_parity_test = addStrictTest(b, .{
+        .name = "turbonax-pkg-e-parity",
+        .root_module = pkg_e_gate_mod,
+        .filters = &.{"gpu-pkg-e-parity:"},
+    });
+    const pkg_e_abba_test = addStrictTest(b, .{
+        .name = "turbonax-pkg-e-abba",
+        .root_module = pkg_e_gate_mod,
+        .filters = &.{"gpu-pkg-e-abba:"},
+    });
+    const install_pkg_e_parity = b.addInstallArtifact(pkg_e_parity_test, .{});
+    const install_pkg_e_abba = b.addInstallArtifact(pkg_e_abba_test, .{});
+    const gpu_pkg_e_compile_step = b.step("gpu-pkg-e-compile", "Compile Package E GPU 0-ULP parity, mutant & -Dmicrobench speed gates");
+    gpu_pkg_e_compile_step.dependOn(&install_pkg_e_parity.step);
+    gpu_pkg_e_compile_step.dependOn(&install_pkg_e_abba.step);
+
+    const gpu_pkg_e_parity_step = b.step("gpu-pkg-e-parity", "Run Package E 0-ULP GPU parity vs v1 Metal + f64 oracle + negative/mutant controls");
+    const run_pkg_e_parity = b.addRunArtifact(pkg_e_parity_test);
+    run_pkg_e_parity.has_side_effects = true;
+    gpu_pkg_e_parity_step.dependOn(&run_pkg_e_parity.step);
+
+    const gpu_pkg_e_gate_step = b.step("gpu-pkg-e-gate", "Run Package E -Dmicrobench paired A/B/B/A GPU speed gate");
+    const run_pkg_e_abba = b.addRunArtifact(pkg_e_abba_test);
+    run_pkg_e_abba.has_side_effects = true;
+    gpu_pkg_e_gate_step.dependOn(&run_pkg_e_abba.step);
+
     // 1M-context QSA (>256K / 1,048,576 tokens) synthetic CPU-ref + Metal GPU overflow & parity gate
     const qsa_1m_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/qsa_1m_context_gate.zig"),
