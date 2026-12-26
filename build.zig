@@ -106,16 +106,25 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const hint8_format_mod = b.createModule(.{
+        .root_source_file = b.path("groups/quant/src/hint8_format.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const w8a8_block_f64_mod = b.createModule(.{
         .root_source_file = b.path("tests/ref/w8a8_block_f64.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "hint8_format", .module = hint8_format_mod }},
     });
     const retrofit_mod = b.createModule(.{
         .root_source_file = b.path("tests/ref/retrofit.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod }},
+        .imports = &.{
+            .{ .name = "hint8_format", .module = hint8_format_mod },
+            .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
+        },
     });
 
     const step = b.step("test", "Run all MLX-free v1 + v2 PR 1 host tests, table checks, and Metal 4.0 AIR lint");
@@ -344,6 +353,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "hint8_format", .module = hint8_format_mod },
+            .{ .name = "sign_lut", .module = sign_lut_mod },
         },
     });
     const dflash2_mod = b.addModule("turbonax_dflash2", .{
@@ -385,6 +396,7 @@ pub fn build(b: *std.Build) void {
     const v2_step = b.step("v2-test", "Run PR 1 host tests, served-dispatch table check/self-test, and Metal 4.0 AIR lint");
     inline for (.{
         .{ "sign_lut", sign_lut_mod },
+        .{ "hint8_format", hint8_format_mod },
         .{ "w8a8_block_f64", w8a8_block_f64_mod },
         .{ "retrofit", retrofit_mod },
     }) |ref_entry| {
@@ -2122,16 +2134,25 @@ fn suiteOf(b: *std.Build, owner: *std.Build, opts: SuiteOptions) ?*std.Build.Mod
         .target = opts.target,
         .optimize = opts.optimize,
     });
+    const suite_hint8_format_mod = b.createModule(.{
+        .root_source_file = owner.path("groups/quant/src/hint8_format.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    });
     const suite_w8a8_block_f64_mod = b.createModule(.{
         .root_source_file = owner.path("tests/ref/w8a8_block_f64.zig"),
         .target = opts.target,
         .optimize = opts.optimize,
+        .imports = &.{.{ .name = "hint8_format", .module = suite_hint8_format_mod }},
     });
     const suite_retrofit_mod = b.createModule(.{
         .root_source_file = owner.path("tests/ref/retrofit.zig"),
         .target = opts.target,
         .optimize = opts.optimize,
-        .imports = &.{.{ .name = "w8a8_block_f64", .module = suite_w8a8_block_f64_mod }},
+        .imports = &.{
+            .{ .name = "hint8_format", .module = suite_hint8_format_mod },
+            .{ .name = "w8a8_block_f64", .module = suite_w8a8_block_f64_mod },
+        },
     });
     const nax = b.createModule(.{
         .root_source_file = owner.path("src/root.zig"),
