@@ -445,17 +445,15 @@ struct MoeCoopStage2Det5B256Core {
                                 const float v1 = ot_row[32] * w_row;
                                 const float v2 = ot_row[64] * w_row;
                                 const float v3 = ot_row[96] * w_row;
-                                const float vmax = metal::max(
-                                    metal::max(metal::abs(v0), metal::abs(v1)),
-                                    metal::max(metal::abs(v2), metal::abs(v3)));
-                                const bool any_ovf = (!hover) && !(vmax < 32.0f);
+                                const uint vmax_bits = metal::max(
+                                    metal::max(as_type<uint>(v0) & 0x7FFFFFFFu, as_type<uint>(v1) & 0x7FFFFFFFu),
+                                    metal::max(as_type<uint>(v2) & 0x7FFFFFFFu, as_type<uint>(v3) & 0x7FFFFFFFu));
+                                const bool any_ovf = hover | (vmax_bits >= 0x42000000u);
                                 if (!metal::simd_any(any_ovf)) {
-                                    if (!hover) {
-                                        metal::atomic_fetch_add_explicit(&y_ptr[0], int(metal::rint(v0 * 4194304.0f)), metal::memory_order_relaxed);
-                                        metal::atomic_fetch_add_explicit(&y_ptr[32], int(metal::rint(v1 * 4194304.0f)), metal::memory_order_relaxed);
-                                        metal::atomic_fetch_add_explicit(&y_ptr[64], int(metal::rint(v2 * 4194304.0f)), metal::memory_order_relaxed);
-                                        metal::atomic_fetch_add_explicit(&y_ptr[96], int(metal::rint(v3 * 4194304.0f)), metal::memory_order_relaxed);
-                                    }
+                                    metal::atomic_fetch_add_explicit(&y_ptr[0], int(metal::rint(v0 * 4194304.0f)), metal::memory_order_relaxed);
+                                    metal::atomic_fetch_add_explicit(&y_ptr[32], int(metal::rint(v1 * 4194304.0f)), metal::memory_order_relaxed);
+                                    metal::atomic_fetch_add_explicit(&y_ptr[64], int(metal::rint(v2 * 4194304.0f)), metal::memory_order_relaxed);
+                                    metal::atomic_fetch_add_explicit(&y_ptr[96], int(metal::rint(v3 * 4194304.0f)), metal::memory_order_relaxed);
                                 } else {
                                     Store::det5_atomic_scatter(b, &y_ptr[0], v0, hover);
                                     Store::det5_atomic_scatter(b, &y_ptr[32], v1, hover);
@@ -631,17 +629,15 @@ struct MoeCoopStage2Det5B256Core {
                                 const float vh1 = ot_row[32] * w_row;
                                 const float vh2 = ot_row[64] * w_row;
                                 const float vh3 = ot_row[96] * w_row;
-                                const float vmax = metal::max(
-                                    metal::max(metal::abs(vh0), metal::abs(vh1)),
-                                    metal::max(metal::abs(vh2), metal::abs(vh3)));
-                                const bool any_ovf = (!hover) && !(vmax < 32.0f);
+                                const uint vmax_bits = metal::max(
+                                    metal::max(as_type<uint>(vh0) & 0x7FFFFFFFu, as_type<uint>(vh1) & 0x7FFFFFFFu),
+                                    metal::max(as_type<uint>(vh2) & 0x7FFFFFFFu, as_type<uint>(vh3) & 0x7FFFFFFFu));
+                                const bool any_ovf = hover | (vmax_bits >= 0x42000000u);
                                 if (!metal::simd_any(any_ovf)) {
-                                    if (!hover) {
-                                        metal::atomic_fetch_add_explicit(&y_ptr[0], int(metal::rint(vh0 * 4194304.0f)), metal::memory_order_relaxed);
-                                        metal::atomic_fetch_add_explicit(&y_ptr[32], int(metal::rint(vh1 * 4194304.0f)), metal::memory_order_relaxed);
-                                        metal::atomic_fetch_add_explicit(&y_ptr[64], int(metal::rint(vh2 * 4194304.0f)), metal::memory_order_relaxed);
-                                        metal::atomic_fetch_add_explicit(&y_ptr[96], int(metal::rint(vh3 * 4194304.0f)), metal::memory_order_relaxed);
-                                    }
+                                    metal::atomic_fetch_add_explicit(&y_ptr[0], int(metal::rint(vh0 * 4194304.0f)), metal::memory_order_relaxed);
+                                    metal::atomic_fetch_add_explicit(&y_ptr[32], int(metal::rint(vh1 * 4194304.0f)), metal::memory_order_relaxed);
+                                    metal::atomic_fetch_add_explicit(&y_ptr[64], int(metal::rint(vh2 * 4194304.0f)), metal::memory_order_relaxed);
+                                    metal::atomic_fetch_add_explicit(&y_ptr[96], int(metal::rint(vh3 * 4194304.0f)), metal::memory_order_relaxed);
                                 } else {
                                     Store::det5_atomic_scatter(b, &y_ptr[0], vh0, hover);
                                     Store::det5_atomic_scatter(b, &y_ptr[32], vh1, hover);

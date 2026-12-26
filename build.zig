@@ -188,6 +188,12 @@ pub fn build(b: *std.Build) void {
         .optimize = .debug,
         .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
     });
+    const attn_host_graphs = b.createModule(.{
+        .root_source_file = b.path("groups/attn/src/graphs.zig"),
+        .target = host_target,
+        .optimize = .debug,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
 
     const sign_lut_host_mod = b.createModule(.{
         .root_source_file = b.path("src/w8a8/sign_lut.zig"),
@@ -217,6 +223,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quant_graphs", .module = quant_host_graphs },
                 .{ .name = "dflash2_graphs", .module = dflash2_host_graphs },
                 .{ .name = "nax_bf16_graphs", .module = nax_bf16_host_graphs },
+                .{ .name = "attn_graphs", .module = attn_host_graphs },
                 .{ .name = "sign_lut", .module = sign_lut_host_mod },
                 .{ .name = "served_dispatch_table", .module = served_table_host_mod },
             },
@@ -329,6 +336,16 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
     });
+    const attn_mod = b.addModule("turbonax_attn", .{
+        .root_source_file = b.path("groups/attn/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
 
     // v2 host unit tests (fail-closed BM/N/K/dtype contracts + comptime ABI).
     const group_test_runner: ?std.Build.Step.Compile.TestRunner = if (v2_filters.len == 0)
@@ -425,6 +442,16 @@ pub fn build(b: *std.Build) void {
     const run_nax_bf16_unit = b.addRunArtifact(nax_bf16_unit_test);
     v2_step.dependOn(&run_nax_bf16_unit.step);
     step.dependOn(&run_nax_bf16_unit.step);
+
+    const attn_unit_test = b.addTest(.{
+        .name = "turbonax-attn-test",
+        .root_module = attn_mod,
+        .filters = v2_filters,
+        .test_runner = group_test_runner,
+    });
+    const run_attn_unit = b.addRunArtifact(attn_unit_test);
+    v2_step.dependOn(&run_attn_unit.step);
+    step.dependOn(&run_attn_unit.step);
 
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{
@@ -678,6 +705,30 @@ pub fn build(b: *std.Build) void {
     const run_pr1_gpu = b.addRunArtifact(pr1_gpu_abba_test);
     run_pr1_gpu.has_side_effects = true;
     gpu_pr1_gate_step.dependOn(&run_pr1_gpu.step);
+
+    const router_sort_gpu_parity_test = addStrictTest(b, .{
+        .name = "turbonax-router-sort-served-parity",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-router-sort-parity:"},
+    });
+    const gpu_router_sort_compile_step = b.step("gpu-router-sort-compile", "Compile PR 7 decode router/sort GPU parity gate");
+    gpu_router_sort_compile_step.dependOn(&b.addInstallArtifact(router_sort_gpu_parity_test, .{}).step);
+    const gpu_router_sort_parity_step = b.step("gpu-router-sort-parity", "Run PR 7 decode router/sort GPU 0-ULP parity + stock ties + CPU oracle + GPU mutants (no timing)");
+    const run_router_sort_parity = b.addRunArtifact(router_sort_gpu_parity_test);
+    run_router_sort_parity.has_side_effects = true;
+    gpu_router_sort_parity_step.dependOn(&run_router_sort_parity.step);
+
+    const prefill_router_sort_gpu_parity_test = addStrictTest(b, .{
+        .name = "turbonax-prefill-router-sort-served-parity",
+        .root_module = pr1_gate_mod,
+        .filters = &.{"gpu-prefill-router-sort-parity:"},
+    });
+    const gpu_prefill_router_sort_compile_step = b.step("gpu-prefill-router-sort-compile", "Compile PR 8 prefill router/sort GPU parity gate");
+    gpu_prefill_router_sort_compile_step.dependOn(&b.addInstallArtifact(prefill_router_sort_gpu_parity_test, .{}).step);
+    const gpu_prefill_router_sort_parity_step = b.step("gpu-prefill-router-sort-parity", "Run PR 8 prefill router/sort GPU 0-ULP parity + CPU oracles + GPU mutants (no timing)");
+    const run_prefill_router_sort_parity = b.addRunArtifact(prefill_router_sort_gpu_parity_test);
+    run_prefill_router_sort_parity.has_side_effects = true;
+    gpu_prefill_router_sort_parity_step.dependOn(&run_prefill_router_sort_parity.step);
 
     const gdn_gpu_parity_test = addStrictTest(b, .{
         .name = "turbonax-gdn-served-parity",
@@ -1550,6 +1601,59 @@ pub fn build(b: *std.Build) void {
     run_splitk_w8a16_gate.has_side_effects = true;
     gpu_splitk_w8a16_gate_step.dependOn(&run_splitk_w8a16_gate.step);
 
+    // Package A (`groups/attn/`) GPU 0-ULP Parity, Rule-7 QSA Parity, Mutant & Speed Gate
+    const pkg_a_attn_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_pkg_a_attn_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+            .{ .name = "turbonax_attn", .module = attn_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_nax_tiles_metal", .{ .root_source_file = b.path("src/attention/nax_tiles.metal") });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_nax_attention_metal", .{ .root_source_file = b.path("src/attention/nax_attention.metal") });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_nax_attention_entry_metal", .{ .root_source_file = b.path("src/attention/nax_attention_entry.metal") });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_nax_attention_256q8_entry_metal", .{ .root_source_file = b.path("src/attention/nax_attention_256q8_entry.metal") });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_lane_attn_partial_metal", .{ .root_source_file = b.path("src/attention/lane_attn_partial.metal") });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_lane_attn_tail_metal", .{ .root_source_file = b.path("src/attention/lane_attn_tail.metal") });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_lane_attn_merge_metal", .{ .root_source_file = b.path("src/attention/lane_attn_merge.metal") });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_qsa_score_header_metal", .{ .root_source_file = b.path("src/attention/qsa_score_header.metal") });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_qkv_mpp_metal", .{ .root_source_file = b.path("src/attention/qkv_mpp.metal") });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_int8_attn_quant_metal", .{ .root_source_file = b.path("src/dit/int8_attn_quant.metal") });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_int8_attn_vprep_metal", .{ .root_source_file = b.path("src/dit/int8_attn_vprep.metal") });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_int8_attn_metal", .{ .root_source_file = b.path("src/dit/int8_attn.metal") });
+
+    const pkg_a_attn_parity_test = addStrictTest(b, .{
+        .name = "turbonax-pkg-a-attn-parity",
+        .root_module = pkg_a_attn_gate_mod,
+        .filters = &.{"gpu-pkg-a-attn-parity:"},
+    });
+    const pkg_a_attn_abba_test = addStrictTest(b, .{
+        .name = "turbonax-pkg-a-attn-abba",
+        .root_module = pkg_a_attn_gate_mod,
+        .filters = &.{"gpu-pkg-a-attn-abba:"},
+    });
+    const install_pkg_a_attn_parity = b.addInstallArtifact(pkg_a_attn_parity_test, .{});
+    const install_pkg_a_attn_abba = b.addInstallArtifact(pkg_a_attn_abba_test, .{});
+    const gpu_pkg_a_attn_compile_step = b.step("gpu-pkg-a-attn-compile", "Compile Package A attention & DiT GPU parity, mutant & A/B/B/A speed gates");
+    gpu_pkg_a_attn_compile_step.dependOn(&install_pkg_a_attn_parity.step);
+    gpu_pkg_a_attn_compile_step.dependOn(&install_pkg_a_attn_abba.step);
+
+    const gpu_pkg_a_attn_parity_step = b.step("gpu-pkg-a-attn-parity", "Run Package A attention & DiT 0-ULP GPU parity, Rule-7 QSA parity & mutant gate");
+    const run_pkg_a_attn_parity = b.addRunArtifact(pkg_a_attn_parity_test);
+    run_pkg_a_attn_parity.has_side_effects = true;
+    gpu_pkg_a_attn_parity_step.dependOn(&run_pkg_a_attn_parity.step);
+
+    const gpu_pkg_a_attn_gate_step = b.step("gpu-pkg-a-attn-gate", "Run Package A attention & DiT null-validated paired A/B/B/A GPU speed gate");
+    const run_pkg_a_attn_abba = b.addRunArtifact(pkg_a_attn_abba_test);
+    run_pkg_a_attn_abba.has_side_effects = true;
+    gpu_pkg_a_attn_gate_step.dependOn(&run_pkg_a_attn_abba.step);
+
     // 1M-context QSA (>256K / 1,048,576 tokens) synthetic CPU-ref + Metal GPU overflow & parity gate
     const qsa_1m_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/qsa_1m_context_gate.zig"),
@@ -1771,6 +1875,29 @@ pub fn build(b: *std.Build) void {
     const run_oq4e_verify_parity = b.addRunArtifact(oq4e_verify_parity_test);
     run_oq4e_verify_parity.has_side_effects = true;
     gpu_oq4e_verify_parity_step.dependOn(&run_oq4e_verify_parity.step);
+
+    // Focused Coop Stage-2 DET5 `hover` Guard & NaN Propagation GPU Parity Gate
+    const moe_det5_hover_guard_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_moe_det5_hover_guard_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    const moe_det5_hover_guard_test = addStrictTest(b, .{
+        .name = "turbonax-moe-det5-hover-guard-parity",
+        .root_module = moe_det5_hover_guard_mod,
+        .filters = &.{"gpu-moe-det5-hover-guard-parity:"},
+    });
+    const gpu_moe_det5_hover_guard_compile_step = b.step("gpu-moe-det5-hover-guard-compile", "Compile Coop Stage-2 DET5 hover guard & NaN propagation GPU parity gate");
+    gpu_moe_det5_hover_guard_compile_step.dependOn(&moe_det5_hover_guard_test.step);
+
+    const gpu_moe_det5_hover_guard_parity_step = b.step("gpu-moe-det5-hover-guard-parity", "Run Coop Stage-2 DET5 hover guard & NaN propagation GPU parity gate");
+    const run_moe_det5_hover_guard_parity = b.addRunArtifact(moe_det5_hover_guard_test);
+    run_moe_det5_hover_guard_parity.has_side_effects = true;
+    gpu_moe_det5_hover_guard_parity_step.dependOn(&run_moe_det5_hover_guard_parity.step);
 
     // Package D: 29 legacy plugin rows (17 HC + 6 QSA + 6 MoE) 0-ULP parity, GPU mutants, & standard speed gate.
     const pkg_d_gate_mod = b.createModule(.{

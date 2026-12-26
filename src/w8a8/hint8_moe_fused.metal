@@ -6183,7 +6183,7 @@ if (tid < 32u) {
   float mine[EPL];
   for (uint i = 0; i < EPL; ++i) {
     const uint e = lane + 32u * i;
-    mine[i] = (e < uint(E)) ? rk[e] : -INFINITY;
+    mine[i] = (e < uint(E)) ? float(bfloat(fast::exp(rk[e] - smax) * snorm)) : -INFINITY;
   }
   for (int r = 0; r < NK; ++r) {
     float best = -INFINITY;
@@ -8740,7 +8740,7 @@ for (int r = int(sgid); r < rows; r += NSG) {
   float mine[EPL];
   for (uint i = 0; i < EPL; ++i) {
     const uint e = lane + 32u * i;
-    mine[i] = (e < uint(E)) ? float(rk[e]) : -INFINITY;
+    mine[i] = (e < uint(E)) ? float(bfloat(fast::exp(float(rk[e]) - smax) * snorm)) : -INFINITY;
   }
   uint my_sel_idx = 0u;
   float my_sel_val = 0.0f;
@@ -9006,6 +9006,10 @@ for (int h = 0; h < N_CH; ++h) {
       acc_s += (e < uint(E)) ? fast::exp(mine[i] - smax) : 0.0f;
     }
     const float snorm = 1.0f / simd_sum(acc_s);
+    for (uint i = 0; i < EPL; ++i) {
+      const uint e = lane + 32u * i;
+      mine[i] = (e < uint(E)) ? float(bfloat(fast::exp(mine[i] - smax) * snorm)) : -INFINITY;
+    }
 
     uint my_sel_idx = 0u;
     float my_sel_val = 0.0f;
@@ -10973,7 +10977,7 @@ if (tid < 32u) {
   float mine[EPL];
   for (uint i = 0; i < EPL; ++i) {
     const uint e = lane + 32u * i;
-    mine[i] = (e < uint(E)) ? rk[e] : -INFINITY;
+    mine[i] = (e < uint(E)) ? float(bfloat(fast::exp(rk[e] - smax) * snorm)) : -INFINITY;
   }
   uint my_sel_idx = 0u;
   float my_sel_val = 0.0f;
@@ -11558,6 +11562,10 @@ if (sgid == 0u) {
     acc_s += (e < uint(E)) ? fast::exp(mine[i] - smax) : 0.0f;
   }
   const float snorm = 1.0f / simd_sum(acc_s);
+  for (uint i = 0; i < EPL; ++i) {
+    const uint e = lane + 32u * i;
+    mine[i] = (e < uint(E)) ? float(bfloat(fast::exp(mine[i] - smax) * snorm)) : -INFINITY;
+  }
 
   uint my_sel_idx = 0u;
   float my_sel_val = 0.0f;
@@ -11848,6 +11856,11 @@ for (uint i = 0; i < EPL; ++i) {
   acc_s += (e < uint(E)) ? fast::exp(mine[i] - smax) : 0.0f;
 }
 const float snorm = 1.0f / simd_sum(acc_s);
+float prob[EPL];
+for (uint i = 0; i < EPL; ++i) {
+  const uint e = lane + 32u * i;
+  prob[i] = (e < uint(E)) ? float(bfloat(fast::exp(mine[i] - smax) * snorm)) : -INFINITY;
+}
 
 uint my_sel_idx = 0u;
 float my_sel_val = 0.0f;
@@ -11855,7 +11868,7 @@ for (int k_r = 0; k_r < NK; ++k_r) {
   float best = -INFINITY;
   uint bslot = 0xFFFFFFFFu;
   for (uint i = 0; i < EPL; ++i) {
-    if (mine[i] >= best) { best = mine[i]; bslot = i; }
+    if (prob[i] >= best) { best = prob[i]; bslot = i; }
   }
   const float gmax = simd_max(best);
   const uint cand = (best == gmax) ? (lane + 32u * bslot) : 0u;
@@ -11866,7 +11879,7 @@ for (int k_r = 0; k_r < NK; ++k_r) {
     const float owner_val = ((gidx % 32u) == lane) ? mine[gidx / 32u] : 0.0f;
     sel_val = simd_shuffle(owner_val, ushort(gidx % 32u));
   }
-  if ((gidx % 32u) == lane) mine[gidx / 32u] = -INFINITY;
+  if ((gidx % 32u) == lane) prob[gidx / 32u] = -INFINITY;
   if (int(lane) == k_r) {
     my_sel_idx = gidx;
     if constexpr (SPLIT_K > 1) {

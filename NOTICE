@@ -94,6 +94,11 @@ under `src/` and `groups/` incorporate or adapt MLX Metal kernel code:
   * src/qmm/lane_qmm_prefill.metal, src/qmm/lane_qmm_int8_head.metal,
     src/qmm/lane_qmm_int8.metal, src/qmm/lane_qmm_int8_quant.metal
     (from quantized_nax.h, via mlx-serve).
+  * groups/attn/kernels/attn_tiles.qkh.hpp,
+    groups/attn/kernels/attn_dense_nax_core.qkh.hpp,
+    groups/attn/kernels/attn_dense_nax_256q8_core.qkh.hpp
+    (from steel/attn/kernels/steel_attention_nax.h, steel/{attn,gemm}/nax.h,
+    and steel/utils/integral_constant.h, via oMLX).
   * groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp,
     groups/nax_bf16/kernels/nax_bf16_row_exact_qmv_core.qkh.hpp,
     groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp
@@ -121,18 +126,18 @@ Licensed under the MIT License (see LICENSE-MIT).
 
 src/qmm/lane_qmm.zig and its kernels port the row-exact tensor-unit lane matmul of
 TensorFold's `lane_qmm.py` and the 5/6/8-bit group widening of `lane_widen.py`, and
-src/attention/lane_attn.zig the lane/stream attention of `lane_attention.py` and
-`stream_attention.py`, by way of mlx-serve.
+src/attention/lane_attn.zig and groups/attn/kernels/attn_lane_bf16_core.qkh.hpp the
+lane/stream attention of `lane_attention.py` and `stream_attention.py`, by way of mlx-serve.
 
 --------------------------------------------------------------------------------
 Inco Splash
 https://github.com/incoai/splash
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-src/attention/qkv_mpp.metal follows the structure of Splash's q8 attention tile
-(runtime/metal/kernels/common/q8_attention_tile.h): per-page QK and PV through
-the MetalPerformancePrimitives tensor op with an online softmax and split-KV
-partials, re-implemented by mlx-serve over MLX's affine group-quantized cache.
+src/attention/qkv_mpp.metal and groups/attn/kernels/attn_qkv_mpp_core.qkh.hpp follow
+the structure of Splash's q8 attention tile (runtime/metal/kernels/common/q8_attention_tile.h):
+per-page QK and PV through the MetalPerformancePrimitives tensor op with an online softmax
+and split-KV partials, re-implemented by mlx-serve over MLX's affine group-quantized cache.
 
 --------------------------------------------------------------------------------
 ExLlamaV3
