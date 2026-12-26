@@ -69,16 +69,17 @@ struct MlxAffineLoaderImpl {
         }
     }
 
-    // Vectorized 16-element Q8 dequantization (`uint4` -> `2 x uint4` BF16).
-    // Exact MLX `affine_dequantize` (`scale * d + bias` in `bfloat`, 0-ULP under `.mlx_safe`).
+    // Vectorized 16-element Q4/Q6/Q8 dequantization -> `2 x uint4` BF16 (32 bytes coalesced store).
+    // Exact MLX `affine_dequantize` arithmetic in `bfloat` (0-ULP under `.mlx_safe`).
     static QS_DEVICE QS_FORCEINLINE void dequant_pack16(
-        const device uint4* w_u4,
+        const device qs_u32* w_q,
+        size_t p_idx,
         bfloat scale,
         bfloat bias,
         device uint4* out_u4
     ) {
         if constexpr (BITS == 8u) {
-            const uint4 w = *w_u4;
+            const uint4 w = *(reinterpret_cast<const device uint4*>(w_q) + p_idx);
             const uchar4 d0 = as_type<uchar4>(w.x);
             const uchar4 d1 = as_type<uchar4>(w.y);
             const uchar4 d2 = as_type<uchar4>(w.z);
@@ -106,6 +107,67 @@ struct MlxAffineLoaderImpl {
                 scale * d3.y + bias,
                 scale * d3.z + bias,
                 scale * d3.w + bias
+            );
+            out_u4[0] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+            out_u4[1] = uint4(as_type<uint2>(b2), as_type<uint2>(b3));
+        } else if constexpr (BITS == 6u) {
+            const device uint32_t* wp = w_q + (p_idx * 3u);
+            const uint32_t w0 = wp[0];
+            const uint32_t w1 = wp[1];
+            const uint32_t w2 = wp[2];
+            const vec<bfloat, 4> b0(
+                (w0 & 0x3fu) * scale + bias,
+                ((w0 >> 6u) & 0x3fu) * scale + bias,
+                ((w0 >> 12u) & 0x3fu) * scale + bias,
+                ((w0 >> 18u) & 0x3fu) * scale + bias
+            );
+            const vec<bfloat, 4> b1(
+                ((w0 >> 24u) & 0x3fu) * scale + bias,
+                (((w0 >> 30u) & 0x03u) + ((w1 & 0x0fu) << 2u)) * scale + bias,
+                ((w1 >> 4u) & 0x3fu) * scale + bias,
+                ((w1 >> 10u) & 0x3fu) * scale + bias
+            );
+            const vec<bfloat, 4> b2(
+                ((w1 >> 16u) & 0x3fu) * scale + bias,
+                ((w1 >> 22u) & 0x3fu) * scale + bias,
+                (((w1 >> 28u) & 0x0fu) + ((w2 & 0x03u) << 4u)) * scale + bias,
+                ((w2 >> 2u) & 0x3fu) * scale + bias
+            );
+            const vec<bfloat, 4> b3(
+                ((w2 >> 8u) & 0x3fu) * scale + bias,
+                ((w2 >> 14u) & 0x3fu) * scale + bias,
+                ((w2 >> 20u) & 0x3fu) * scale + bias,
+                ((w2 >> 26u) & 0x3fu) * scale + bias
+            );
+            out_u4[0] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
+            out_u4[1] = uint4(as_type<uint2>(b2), as_type<uint2>(b3));
+        } else if constexpr (BITS == 4u) {
+            const uint2 w = *(reinterpret_cast<const device uint2*>(w_q) + p_idx);
+            const uint32_t w0 = w.x;
+            const uint32_t w1 = w.y;
+            const vec<bfloat, 4> b0(
+                scale * static_cast<uint8_t>(w0 & 0x0fu) + bias,
+                scale * static_cast<uint8_t>((w0 >> 4u) & 0x0fu) + bias,
+                scale * static_cast<uint8_t>((w0 >> 8u) & 0x0fu) + bias,
+                scale * static_cast<uint8_t>((w0 >> 12u) & 0x0fu) + bias
+            );
+            const vec<bfloat, 4> b1(
+                scale * static_cast<uint8_t>((w0 >> 16u) & 0x0fu) + bias,
+                scale * static_cast<uint8_t>((w0 >> 20u) & 0x0fu) + bias,
+                scale * static_cast<uint8_t>((w0 >> 24u) & 0x0fu) + bias,
+                scale * static_cast<uint8_t>((w0 >> 28u) & 0x0fu) + bias
+            );
+            const vec<bfloat, 4> b2(
+                scale * static_cast<uint8_t>(w1 & 0x0fu) + bias,
+                scale * static_cast<uint8_t>((w1 >> 4u) & 0x0fu) + bias,
+                scale * static_cast<uint8_t>((w1 >> 8u) & 0x0fu) + bias,
+                scale * static_cast<uint8_t>((w1 >> 12u) & 0x0fu) + bias
+            );
+            const vec<bfloat, 4> b3(
+                scale * static_cast<uint8_t>((w1 >> 16u) & 0x0fu) + bias,
+                scale * static_cast<uint8_t>((w1 >> 20u) & 0x0fu) + bias,
+                scale * static_cast<uint8_t>((w1 >> 24u) & 0x0fu) + bias,
+                scale * static_cast<uint8_t>((w1 >> 28u) & 0x0fu) + bias
             );
             out_u4[0] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
             out_u4[1] = uint4(as_type<uint2>(b2), as_type<uint2>(b3));
@@ -563,12 +625,13 @@ struct MlxAffineG64LoaderImpl {
         ImplT::dequant_embed_pack(w_byte, scale, bias, out);                                           \
     }                                                                                                  \
     static QS_DEVICE QS_FORCEINLINE void dequant_pack16(                                               \
-        const device uint4* w_u4,                                                                      \
+        const device qs_u32* w_q,                                                                      \
+        size_t p_idx,                                                                                  \
         bfloat scale,                                                                                  \
         bfloat bias,                                                                                   \
         device uint4* out_u4                                                                           \
     ) {                                                                                                \
-        ImplT::dequant_pack16(w_u4, scale, bias, out_u4);                                              \
+        ImplT::dequant_pack16(w_q, p_idx, scale, bias, out_u4);                                        \
     }                                                                                                  \
     template <bool FAST, int NA, int NB>                                                               \
     static QS_DEVICE QS_FORCEINLINE float4 qmv_rows(                                                   \

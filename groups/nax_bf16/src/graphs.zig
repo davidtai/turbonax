@@ -465,6 +465,13 @@ fn makeAffineDequantGraph(comptime bits: u32, comptime gs: u32) tree.Graph {
     ) } };
 }
 
+pub const graph_dequant_q4_g32_bf16 = makeAffineDequantGraph(4, 32);
+pub const graph_dequant_q4_g64_bf16 = makeAffineDequantGraph(4, 64);
+pub const graph_dequant_q4_g128_bf16 = makeAffineDequantGraph(4, 128);
+pub const graph_dequant_q6_g32_bf16 = makeAffineDequantGraph(6, 32);
+pub const graph_dequant_q6_g64_bf16 = makeAffineDequantGraph(6, 64);
+pub const graph_dequant_q6_g128_bf16 = makeAffineDequantGraph(6, 128);
+pub const graph_dequant_q8_g32_bf16 = makeAffineDequantGraph(8, 32);
 pub const graph_dequant_q8_g64_bf16 = makeAffineDequantGraph(8, 64);
 pub const graph_dequant_q8_g128_bf16 = makeAffineDequantGraph(8, 128);
 
@@ -473,6 +480,13 @@ const EMBED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_embed_q8_g128_bf16 },
     .{ .graph = graph_embed_q6_g64_bf16 },
     .{ .graph = graph_embed_q4_g32_bf16 },
+    .{ .graph = graph_dequant_q4_g32_bf16 },
+    .{ .graph = graph_dequant_q4_g64_bf16 },
+    .{ .graph = graph_dequant_q4_g128_bf16 },
+    .{ .graph = graph_dequant_q6_g32_bf16 },
+    .{ .graph = graph_dequant_q6_g64_bf16 },
+    .{ .graph = graph_dequant_q6_g128_bf16 },
+    .{ .graph = graph_dequant_q8_g32_bf16 },
     .{ .graph = graph_dequant_q8_g64_bf16 },
     .{ .graph = graph_dequant_q8_g128_bf16 },
 };

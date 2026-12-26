@@ -43,7 +43,7 @@ struct MlxAffineDequantCore {
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         typedef typename Binding::in_t WL;
-        QS_STATIC_ASSERT(WL::bits == 8u, "MlxAffineDequantCore currently requires 8-bit affine weights");
+        QS_STATIC_ASSERT(WL::bits == 4u || WL::bits == 6u || WL::bits == 8u, "MlxAffineDequantCore requires 4/6/8-bit affine weights");
         QS_STATIC_ASSERT((WL::group_size % 16u) == 0u, "MlxAffineDequantCore requires group_size % 16 == 0");
 
         constexpr qs_u32 PACKS_PER_GROUP = WL::group_size / 16u;
@@ -52,15 +52,14 @@ struct MlxAffineDequantCore {
         const qs_u32 pack_idx = QS_BLOCK_IDX_X() * 256u + tid;
         if (pack_idx >= p.qs__op_total_packs16) return;
 
+        const qs_u32 g_idx = pack_idx / PACKS_PER_GROUP;
         const size_t p_idx = static_cast<size_t>(pack_idx);
-        const size_t g_idx = p_idx / static_cast<size_t>(PACKS_PER_GROUP);
 
-        const device uint4* w_u4 = reinterpret_cast<const device uint4*>(b.qs__op_w_q) + p_idx;
         const bfloat scale = reinterpret_cast<const device bfloat*>(b.qs__op_w_scales)[g_idx];
         const bfloat bias = reinterpret_cast<const device bfloat*>(b.qs__op_w_biases)[g_idx];
         device uint4* out_u4 = reinterpret_cast<device uint4*>(b.qs__op_out) + (p_idx * 2u);
 
-        WL::dequant_pack16(w_u4, scale, bias, out_u4);
+        WL::dequant_pack16(b.qs__op_w_q, p_idx, scale, bias, out_u4);
 #else
         (void)b;
         (void)p;

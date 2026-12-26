@@ -2,10 +2,10 @@
 //! Fail-closed Quicksilver Metal 4.0 OpContract dispatcher for flat vectorized MLX affine
 //! quantized weight dequantization (`groups/nax_bf16/`).
 //!
-//! Dequantizes row-contiguous Q8 weights `w_q[N, K/4]` (`uint32`) + BF16 `w_scales[N, K/G]` +
-//! `w_biases[N, K/G]` (`G in {64, 128}`) into transient BF16 `out[N, K]` using 128-bit
-//! coalesced `uint4` loads/stores (16 elements/thread) and Apple MLX's exact `bfloat`
-//! `scale * d + bias` arithmetic (0-ULP bit-exact with `affine_dequantize`).
+//! Dequantizes row-contiguous Q4/Q6/Q8 weights `w_q[N, K * BITS / 32]` (`uint32`) + BF16
+//! `w_scales[N, K/G]` + `w_biases[N, K/G]` (`G in {32, 64, 128}`) into transient BF16 `out[N, K]`
+//! using vectorized coalesced loads and 128-bit `uint4` stores (16 elements/thread) with Apple
+//! MLX's exact `bfloat` `scale * d + bias` arithmetic (0-ULP bit-exact with `affine_dequantize`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -54,10 +54,24 @@ fn bundleFor(comptime id: []const u8) qs.KernelBundle {
     };
 }
 
+pub const dequant_q4_g32_bundle = bundleFor("nax_bf16_affine_dequant_q4_g32_bf16");
+pub const dequant_q4_g64_bundle = bundleFor("nax_bf16_affine_dequant_q4_g64_bf16");
+pub const dequant_q4_g128_bundle = bundleFor("nax_bf16_affine_dequant_q4_g128_bf16");
+pub const dequant_q6_g32_bundle = bundleFor("nax_bf16_affine_dequant_q6_g32_bf16");
+pub const dequant_q6_g64_bundle = bundleFor("nax_bf16_affine_dequant_q6_g64_bf16");
+pub const dequant_q6_g128_bundle = bundleFor("nax_bf16_affine_dequant_q6_g128_bf16");
+pub const dequant_q8_g32_bundle = bundleFor("nax_bf16_affine_dequant_q8_g32_bf16");
 pub const dequant_q8_g64_bundle = bundleFor("nax_bf16_affine_dequant_q8_g64_bf16");
 pub const dequant_q8_g128_bundle = bundleFor("nax_bf16_affine_dequant_q8_g128_bf16");
 
 pub fn bundleForFormat(fmt: AffineFormat) Error!qs.KernelBundle {
+    if (fmt.bits == 4 and fmt.group_size == 32) return dequant_q4_g32_bundle;
+    if (fmt.bits == 4 and fmt.group_size == 64) return dequant_q4_g64_bundle;
+    if (fmt.bits == 4 and fmt.group_size == 128) return dequant_q4_g128_bundle;
+    if (fmt.bits == 6 and fmt.group_size == 32) return dequant_q6_g32_bundle;
+    if (fmt.bits == 6 and fmt.group_size == 64) return dequant_q6_g64_bundle;
+    if (fmt.bits == 6 and fmt.group_size == 128) return dequant_q6_g128_bundle;
+    if (fmt.bits == 8 and fmt.group_size == 32) return dequant_q8_g32_bundle;
     if (fmt.bits == 8 and fmt.group_size == 64) return dequant_q8_g64_bundle;
     if (fmt.bits == 8 and fmt.group_size == 128) return dequant_q8_g128_bundle;
     return error.UnsupportedFormat;
@@ -66,6 +80,13 @@ pub fn bundleForFormat(fmt: AffineFormat) Error!qs.KernelBundle {
 pub fn allServedBundles() []const qs.KernelBundle {
     const S = struct {
         const list = [_]qs.KernelBundle{
+            dequant_q4_g32_bundle,
+            dequant_q4_g64_bundle,
+            dequant_q4_g128_bundle,
+            dequant_q6_g32_bundle,
+            dequant_q6_g64_bundle,
+            dequant_q6_g128_bundle,
+            dequant_q8_g32_bundle,
             dequant_q8_g64_bundle,
             dequant_q8_g128_bundle,
         };
@@ -109,6 +130,13 @@ const DEQUANT_CONTRACT: op_contract.OpContract(DequantArg, Route, void, void) = 
         .out = woArg(.bfloat16),
     }),
     .kernels = .init(.{ .metal = &.{
+        gen.nax_bf16_affine_dequant_q4_g32_bf16_metal_fn,
+        gen.nax_bf16_affine_dequant_q4_g64_bf16_metal_fn,
+        gen.nax_bf16_affine_dequant_q4_g128_bf16_metal_fn,
+        gen.nax_bf16_affine_dequant_q6_g32_bf16_metal_fn,
+        gen.nax_bf16_affine_dequant_q6_g64_bf16_metal_fn,
+        gen.nax_bf16_affine_dequant_q6_g128_bf16_metal_fn,
+        gen.nax_bf16_affine_dequant_q8_g32_bf16_metal_fn,
         gen.nax_bf16_affine_dequant_q8_g64_bf16_metal_fn,
         gen.nax_bf16_affine_dequant_q8_g128_bf16_metal_fn,
     } }),
@@ -258,8 +286,15 @@ pub fn encodeAffineDequantWithPso(
 // ── Comptime ABI Verification ──
 
 comptime {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(400_000);
     for ([_]fusion.tree.Graph{
+        graphs.graph_dequant_q4_g32_bf16,
+        graphs.graph_dequant_q4_g64_bf16,
+        graphs.graph_dequant_q4_g128_bf16,
+        graphs.graph_dequant_q6_g32_bf16,
+        graphs.graph_dequant_q6_g64_bf16,
+        graphs.graph_dequant_q6_g128_bf16,
+        graphs.graph_dequant_q8_g32_bf16,
         graphs.graph_dequant_q8_g64_bf16,
         graphs.graph_dequant_q8_g128_bf16,
     }) |g| {
@@ -303,8 +338,22 @@ test "host: affine_dequant valid plans and fail-closed refusals" {
     try std.testing.expectEqual(@as(u32, 65536), plan128.total_packs16);
     try std.testing.expectEqual(@as(u32, 256), plan128.grid[0]);
 
+    // Verify all 9 supported (bits in {4, 6, 8}) x (group_size in {32, 64, 128}) formats
+    for (graphs.SUPPORTED_BITS) |bits| {
+        for (graphs.SUPPORTED_GROUP_SIZES) |gs| {
+            const fmt: AffineFormat = .{ .bits = bits, .group_size = gs };
+            const wq = dummyTensor2d(10, 0, 256, @intCast(fmt.packedWordsPerRow(2048)), .uint32);
+            const ws = dummyTensor2d(11, 0, 256, @intCast(fmt.groupsPerRow(2048)), .bfloat16);
+            const wb = dummyTensor2d(12, 0, 256, @intCast(fmt.groupsPerRow(2048)), .bfloat16);
+            const y_out = dummyTensor2d(13, 0, 256, 2048, .bfloat16);
+            const p = try validateOperands(fmt, wq, ws, wb, y_out);
+            try std.testing.expectEqual(@as(u32, (256 * 2048) / 16), p.total_packs16);
+        }
+    }
+
     // Refusals: unsupported format, bad dtype, shape mismatch, unaligned 16B, alias
-    try std.testing.expectError(error.UnsupportedFormat, validateOperands(.{ .bits = 4, .group_size = 64 }, w_q, w_s64, w_b64, out));
+    try std.testing.expectError(error.UnsupportedFormat, validateOperands(.{ .bits = 3, .group_size = 64 }, w_q, w_s64, w_b64, out));
+    try std.testing.expectError(error.UnsupportedFormat, validateOperands(.{ .bits = 8, .group_size = 16 }, w_q, w_s64, w_b64, out));
     const bad_out = dummyTensor2d(4, 0, 8192, 2048, .float16);
     try std.testing.expectError(error.UnsupportedDtype, validateOperands(q8_g64, w_q, w_s64, w_b64, bad_out));
     const bad_shape = dummyTensor2d(4, 0, 4096, 2048, .bfloat16);

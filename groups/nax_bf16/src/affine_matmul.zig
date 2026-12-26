@@ -28,13 +28,18 @@ const Tensor = qs.Tensor;
 
 pub const AffineFormat = graphs.AffineFormat;
 
-/// Switch thresholds for `.qmm_dq_thin` (measured on M5 Ultra across all 13 oQ4e dense Q8 shapes):
-/// Q8 (`bits == 8`, `group_size in {64, 128}`) tiny-N (`N <= 32`) projections at `M >= 4096`
-/// dequantize once into transient scratch (`<= 512 KiB` for `K <= 8192`) and run stock's thin NAX
-/// BF16 GEMM (`0` split-K scratch), winning 1.07x-2.50x with 0 regressions at any M.
-pub const DQ_THIN_MIN_M: u32 = 4096;
-pub const DQ_THIN_MAX_N: u32 = 32;
-pub const DQ_THIN_MAX_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
+/// Switch thresholds for `.qmm_dq_fused` (generalized `prefillDqGemm` across Q4/Q6/Q8):
+/// - Wide prefill (`M >= 2048` when `min(N, K) < 4096` or `K >= 3*N`, else `max(2048, min(N, K) * 9 / 10)`
+///   on dual-die Ultra NAX, matching `mlx-serve` `prefillDqGemmRowFloor`): dequantizes `[N, K]` once into
+///   transient BF16 scratch (`MlxAffineDequantCore`) and dispatches dense NAX BF16 GEMM (`bf16GemmMlxNax`,
+///   selecting `qs_mlx_gemm_fused_nax` / `splitk` / `thin`).
+/// - Tiny-N (`N <= 4`, `M >= 64`): eliminates non-NAX `affine_qmm_t_splitk` (`split_k = 16..128`) on
+///   `shared_expert_gate` `[1, 2048]` and `hc_block_inject` `[4, 8192]` via `qs_mlx_gemm_thin_nax`.
+/// Falls back cleanly to stock `affine_qmm_t_*` whenever caller scratch is `null` or too small.
+pub const DQ_FUSED_MIN_M: u32 = 2048;
+pub const DQ_FUSED_TINY_N_MIN_M: u32 = 64;
+pub const DQ_FUSED_TINY_N_MAX_N: u32 = 4;
+pub const DQ_FUSED_MAX_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 
 pub const Route = enum { metal };
 
@@ -60,7 +65,7 @@ pub const ScheduleKind = enum {
     qmm_staged,
     qmm_splitk,
     qmm_splitk_stock,
-    qmm_dq_thin,
+    qmm_dq_fused,
     qmm_tgp_bm64,
     qmm_tgp_bm32,
 };
@@ -112,6 +117,8 @@ pub const AffineMatmulPlan = struct {
     tg: [3]u32,
     smem_bytes: u32,
     scratch_bytes: usize,
+    dq_w_bytes: usize = 0,
+    gemm_splitk_elems: usize = 0,
 };
 
 fn ceilDiv(a: u32, b: u32) u32 {
@@ -269,99 +276,131 @@ fn makeFullFormatBundles(comptime fmt: AffineFormat) FormatBundleSet {
     };
 }
 
+const BUNDLES_Q8_G32 = makeFullFormatBundles(.{ .bits = 8, .group_size = 32 });
 const BUNDLES_Q8_G64 = makeFullFormatBundles(.{ .bits = 8, .group_size = 64 });
 const BUNDLES_Q8_G128 = makeFullFormatBundles(.{ .bits = 8, .group_size = 128 });
+const BUNDLES_Q6_G32 = makeFullFormatBundles(.{ .bits = 6, .group_size = 32 });
 const BUNDLES_Q6_G64 = makeFullFormatBundles(.{ .bits = 6, .group_size = 64 });
-const BUNDLES_Q4_G32: FormatBundleSet = .{
-    .staged = stockQmmNaxStagedBundle(.{ .bits = 4, .group_size = 32 }),
-    .splitk = null,
-    .splitk_stock = .{ null, null },
-    .tgp_bm64 = .{ null, null },
-    .tgp_bm32 = .{ null, null },
-    .qmv_fast = .{ stockQmvFastBundle(.{ .bits = 4, .group_size = 32 }, 0), stockQmvFastBundle(.{ .bits = 4, .group_size = 32 }, 1) },
-    .qmv_general = null,
-    .qmv_wide = .{ null, null, stockQmvWideBundle(.{ .bits = 4, .group_size = 32 }, 4), null, null, null, null },
-    .qmv_nax = stockQmvNaxBundle(.{ .bits = 4, .group_size = 32 }),
+const BUNDLES_Q6_G128 = makeFullFormatBundles(.{ .bits = 6, .group_size = 128 });
+const BUNDLES_Q4_G32 = makeFullFormatBundles(.{ .bits = 4, .group_size = 32 });
+const BUNDLES_Q4_G64 = makeFullFormatBundles(.{ .bits = 4, .group_size = 64 });
+const BUNDLES_Q4_G128 = makeFullFormatBundles(.{ .bits = 4, .group_size = 128 });
+
+const ALL_FORMAT_BUNDLES = [_]*const FormatBundleSet{
+    &BUNDLES_Q8_G32,
+    &BUNDLES_Q8_G64,
+    &BUNDLES_Q8_G128,
+    &BUNDLES_Q6_G32,
+    &BUNDLES_Q6_G64,
+    &BUNDLES_Q6_G128,
+    &BUNDLES_Q4_G32,
+    &BUNDLES_Q4_G64,
+    &BUNDLES_Q4_G128,
 };
 
 fn formatBundles(fmt: AffineFormat) Error!*const FormatBundleSet {
     if (!fmt.isSupportedParameter()) return error.UnsupportedFormat;
+    if (fmt.bits == 8 and fmt.group_size == 32) return &BUNDLES_Q8_G32;
     if (fmt.bits == 8 and fmt.group_size == 64) return &BUNDLES_Q8_G64;
     if (fmt.bits == 8 and fmt.group_size == 128) return &BUNDLES_Q8_G128;
+    if (fmt.bits == 6 and fmt.group_size == 32) return &BUNDLES_Q6_G32;
     if (fmt.bits == 6 and fmt.group_size == 64) return &BUNDLES_Q6_G64;
+    if (fmt.bits == 6 and fmt.group_size == 128) return &BUNDLES_Q6_G128;
     if (fmt.bits == 4 and fmt.group_size == 32) return &BUNDLES_Q4_G32;
+    if (fmt.bits == 4 and fmt.group_size == 64) return &BUNDLES_Q4_G64;
+    if (fmt.bits == 4 and fmt.group_size == 128) return &BUNDLES_Q4_G128;
     return error.UnsupportedFormat;
 }
+
+fn formatBundleSlice(comptime bset: *const FormatBundleSet) [19]qs.KernelBundle {
+    return .{
+        bset.staged,
+        bset.splitk.?,
+        bset.splitk_stock[0].?,
+        bset.splitk_stock[1].?,
+        bset.tgp_bm64[0].?,
+        bset.tgp_bm64[1].?,
+        bset.tgp_bm32[0].?,
+        bset.tgp_bm32[1].?,
+        bset.qmv_fast[0].?,
+        bset.qmv_fast[1].?,
+        bset.qmv_general.?,
+        bset.qmv_wide[0].?,
+        bset.qmv_wide[1].?,
+        bset.qmv_wide[2].?,
+        bset.qmv_wide[3].?,
+        bset.qmv_wide[4].?,
+        bset.qmv_wide[5].?,
+        bset.qmv_wide[6].?,
+        bset.qmv_nax,
+    };
+}
+
+fn countNtKernelNames(comptime names: []const [:0]const u8) usize {
+    @setEvalBranchQuota(100_000);
+    var n: usize = 0;
+    for (names) |nm| {
+        if (std.mem.indexOf(u8, nm, "_nt_") != null) n += 1;
+    }
+    return n;
+}
+
+const DQ_FUSED_NT_BUNDLES = blk: {
+    @setEvalBranchQuota(500_000);
+    const n_fused = countNtKernelNames(&qs.mlx_nax_gemm.FUSED_KERNEL_NAMES);
+    const n_splitk = countNtKernelNames(&qs.mlx_nax_gemm.SPLITK_KERNEL_NAMES);
+    var arr: [4 + n_fused + n_splitk + 1]qs.KernelBundle = undefined;
+    var i: usize = 0;
+    // Thin NT (sn1 for M < 2048, sn2 for M >= 2048, general & aligned_nk)
+    for ([_][:0]const u8{
+        "qs_mlx_gemm_thin_nax_nt_sn1_bf16",
+        "qs_mlx_gemm_thin_nax_nt_sn1_ank_bf16",
+        "qs_mlx_gemm_thin_nax_nt_sn2_bf16",
+        "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16",
+    }) |nm| {
+        arr[i] = qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.THIN_SOURCE, nm, .mlx, .native);
+        i += 1;
+    }
+    // Fused NT (all tile configs x am/an)
+    for (qs.mlx_nax_gemm.FUSED_KERNEL_NAMES) |nm| {
+        if (std.mem.indexOf(u8, nm, "_nt_") != null) {
+            arr[i] = qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.FUSED_SOURCE, nm, .mlx, .native);
+            i += 1;
+        }
+    }
+    // Split-K NT (all tile configs x am/an) + split-K accum in mlx_nax_gemm's primary mode
+    for (qs.mlx_nax_gemm.SPLITK_KERNEL_NAMES) |nm| {
+        if (std.mem.indexOf(u8, nm, "_nt_") != null) {
+            arr[i] = qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.SPLITK_SOURCE, nm, .mlx, .native);
+            i += 1;
+        }
+    }
+    arr[i] = qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.SPLITK_ACCUM_SOURCE, "qs_mlx_gemm_splitk_accum_bf16_f32", .mlx, .native);
+    i += 1;
+    std.debug.assert(i == arr.len);
+    break :blk arr;
+};
 
 /// Complete AOT bundle list for build-time precompilation (`rt_jit == 0`).
 pub fn allServedBundles() []const qs.KernelBundle {
     const S = struct {
-        const list = [_]qs.KernelBundle{
-            BUNDLES_Q8_G64.staged,
-            BUNDLES_Q8_G64.splitk.?,
-            BUNDLES_Q8_G64.splitk_stock[0].?,
-            BUNDLES_Q8_G64.splitk_stock[1].?,
-            BUNDLES_Q8_G64.tgp_bm64[0].?,
-            BUNDLES_Q8_G64.tgp_bm64[1].?,
-            BUNDLES_Q8_G64.tgp_bm32[0].?,
-            BUNDLES_Q8_G64.tgp_bm32[1].?,
-            BUNDLES_Q8_G64.qmv_fast[0].?,
-            BUNDLES_Q8_G64.qmv_fast[1].?,
-            BUNDLES_Q8_G64.qmv_general.?,
-            BUNDLES_Q8_G64.qmv_wide[0].?,
-            BUNDLES_Q8_G64.qmv_wide[1].?,
-            BUNDLES_Q8_G64.qmv_wide[2].?,
-            BUNDLES_Q8_G64.qmv_wide[3].?,
-            BUNDLES_Q8_G64.qmv_wide[4].?,
-            BUNDLES_Q8_G64.qmv_wide[5].?,
-            BUNDLES_Q8_G64.qmv_wide[6].?,
-            BUNDLES_Q8_G64.qmv_nax,
-            BUNDLES_Q8_G128.staged,
-            BUNDLES_Q8_G128.splitk.?,
-            BUNDLES_Q8_G128.splitk_stock[0].?,
-            BUNDLES_Q8_G128.splitk_stock[1].?,
-            BUNDLES_Q8_G128.tgp_bm64[0].?,
-            BUNDLES_Q8_G128.tgp_bm64[1].?,
-            BUNDLES_Q8_G128.tgp_bm32[0].?,
-            BUNDLES_Q8_G128.tgp_bm32[1].?,
-            BUNDLES_Q8_G128.qmv_fast[0].?,
-            BUNDLES_Q8_G128.qmv_fast[1].?,
-            BUNDLES_Q8_G128.qmv_general.?,
-            BUNDLES_Q8_G128.qmv_wide[0].?,
-            BUNDLES_Q8_G128.qmv_wide[1].?,
-            BUNDLES_Q8_G128.qmv_wide[2].?,
-            BUNDLES_Q8_G128.qmv_wide[3].?,
-            BUNDLES_Q8_G128.qmv_wide[4].?,
-            BUNDLES_Q8_G128.qmv_wide[5].?,
-            BUNDLES_Q8_G128.qmv_wide[6].?,
-            BUNDLES_Q8_G128.qmv_nax,
-            BUNDLES_Q6_G64.staged,
-            BUNDLES_Q6_G64.splitk.?,
-            BUNDLES_Q6_G64.splitk_stock[0].?,
-            BUNDLES_Q6_G64.splitk_stock[1].?,
-            BUNDLES_Q6_G64.tgp_bm64[0].?,
-            BUNDLES_Q6_G64.tgp_bm64[1].?,
-            BUNDLES_Q6_G64.tgp_bm32[0].?,
-            BUNDLES_Q6_G64.tgp_bm32[1].?,
-            BUNDLES_Q6_G64.qmv_fast[0].?,
-            BUNDLES_Q6_G64.qmv_fast[1].?,
-            BUNDLES_Q6_G64.qmv_general.?,
-            BUNDLES_Q6_G64.qmv_wide[0].?,
-            BUNDLES_Q6_G64.qmv_wide[1].?,
-            BUNDLES_Q6_G64.qmv_wide[2].?,
-            BUNDLES_Q6_G64.qmv_wide[3].?,
-            BUNDLES_Q6_G64.qmv_wide[4].?,
-            BUNDLES_Q6_G64.qmv_wide[5].?,
-            BUNDLES_Q6_G64.qmv_wide[6].?,
-            BUNDLES_Q6_G64.qmv_nax,
-            BUNDLES_Q4_G32.staged,
-            BUNDLES_Q4_G32.qmv_fast[0].?,
-            BUNDLES_Q4_G32.qmv_fast[1].?,
-            BUNDLES_Q4_G32.qmv_wide[2].?,
-            BUNDLES_Q4_G32.qmv_nax,
-            splitk_accum_bundle,
-            qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.THIN_SOURCE, "qs_mlx_gemm_thin_nax_nt_sn2_bf16", .mlx, .native),
-            qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.THIN_SOURCE, "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16", .mlx, .native),
+        const list = blk: {
+            @setEvalBranchQuota(1_000_000);
+            const per_fmt = 19;
+            const total = ALL_FORMAT_BUNDLES.len * per_fmt + 1 + DQ_FUSED_NT_BUNDLES.len;
+            var arr: [total]qs.KernelBundle = undefined;
+            var idx: usize = 0;
+            for (ALL_FORMAT_BUNDLES) |bset| {
+                const slice = formatBundleSlice(bset);
+                @memcpy(arr[idx .. idx + per_fmt], &slice);
+                idx += per_fmt;
+            }
+            arr[idx] = splitk_accum_bundle;
+            idx += 1;
+            @memcpy(arr[idx .. idx + DQ_FUSED_NT_BUNDLES.len], &DQ_FUSED_NT_BUNDLES);
+            idx += DQ_FUSED_NT_BUNDLES.len;
+            std.debug.assert(idx == total);
+            break :blk arr;
         };
     };
     return &S.list;
@@ -400,10 +439,19 @@ fn woArg(comptime dt: op_contract.DType) op_contract.ArgContract(Route) {
 
 fn makeAllServedKernelNames() []const [:0]const u8 {
     const S = struct {
-        const bundles = allServedBundles();
         const names = blk: {
-            var arr: [bundles.len][:0]const u8 = undefined;
-            for (bundles, 0..) |b, i| arr[i] = b.fn_name_z;
+            @setEvalBranchQuota(1_000_000);
+            const per_fmt = 19;
+            var arr: [ALL_FORMAT_BUNDLES.len * per_fmt][:0]const u8 = undefined;
+            var idx: usize = 0;
+            for (ALL_FORMAT_BUNDLES) |bset| {
+                const slice = formatBundleSlice(bset);
+                for (slice) |b| {
+                    arr[idx] = b.fn_name_z;
+                    idx += 1;
+                }
+            }
+            std.debug.assert(idx == arr.len);
             break :blk arr;
         };
     };
@@ -568,8 +616,48 @@ fn planQmv(bset: *const FormatBundleSet, fmt: AffineFormat, m: u32, n: u32, k: u
     };
 }
 
+/// Minimum row count `M` from which `.qmm_dq_fused` takes over from stock `affine_qmm_t_*`.
+/// Matches `mlx-serve` `prefillDqGemmRowFloor` (`prefill_dq_gemm.zig:39-46`) for wide prefill
+/// (`M >= 2048` when `min(N, K) < 4096` or `K >= 3*N`, else `max(2048, min(N, K) * 9 / 10)` on
+/// dual-die Ultra NAX), plus `M >= 64` for tiny-N (`N <= 4`) projections where stock falls back
+/// to non-NAX `affine_qmm_t_splitk` (`split_k = 16..128` on `shared_expert_gate` and `hc_block_inject`).
+pub fn dqFusedRowFloor(prof: DeviceProfile, n: u32, k: u32) u32 {
+    if (n <= DQ_FUSED_TINY_N_MAX_N) return DQ_FUSED_TINY_N_MIN_M;
+    const is_ultra = prof.supports_nax and prof.arch_size == 'd';
+    const min_nk = @min(n, k);
+    if (!is_ultra or min_nk < 4096 or @as(u64, k) >= 3 * @as(u64, n)) {
+        return DQ_FUSED_MIN_M;
+    }
+    return @max(DQ_FUSED_MIN_M, @as(u32, @intCast((@as(u64, min_nk) * 9) / 10)));
+}
+
+pub const DqFusedScratchLayout = struct {
+    w_bytes: usize,
+    gemm_splitk_elems: usize,
+    total_bytes: usize,
+};
+
+/// Exact transient scratch bytes required by `.qmm_dq_fused` for `(m, n, k)`:
+/// `N * K * 2` bytes for dequantized BF16 weights (`16B` aligned), plus `split_k * M * N * 4`
+/// bytes only when `qs.mlx_nax_gemm.selectKind(m, n, k, true) == .splitk` (e.g. `K >= 3 * max(M, N)`).
+pub fn dqFusedScratchLayout(m: u32, n: u32, k: u32) Error!DqFusedScratchLayout {
+    const w_elems = std.math.mul(usize, @as(usize, n), @as(usize, k)) catch return error.InvalidShape;
+    const w_bytes = std.math.mul(usize, w_elems, 2) catch return error.InvalidShape;
+    const gemm_splitk_elems = qs.mlx_nax_gemm.splitKScratchElemsFor(m, n, k, true);
+    const gemm_splitk_bytes = std.math.mul(usize, gemm_splitk_elems, @sizeOf(f32)) catch return error.InvalidShape;
+    const total_bytes = std.math.add(usize, w_bytes, gemm_splitk_bytes) catch return error.InvalidShape;
+    return .{
+        .w_bytes = w_bytes,
+        .gemm_splitk_elems = gemm_splitk_elems,
+        .total_bytes = total_bytes,
+    };
+}
+
 /// Deterministic, fail-closed schedule planner matching Apple MLX 0.33.0's `chooseQmm`
-/// for `bfloat16` transposed affine quantized matmul (`y[M, N] = x[M, K] @ dequant(W[N, K])^T`).
+/// for `bfloat16` transposed affine quantized matmul (`y[M, N] = x[M, K] @ dequant(W[N, K])^T`),
+/// with generalized `.qmm_dq_fused` (`prefillDqGemm`) when `available_scratch_bytes` fits.
+/// Passing `available_scratch_bytes = null` (or too small for `dqFusedScratchLayout`) falls back
+/// cleanly to Apple MLX's stock `affine_qmm_t_*` route.
 pub fn planAffineMatmul(
     prof: DeviceProfile,
     fmt: AffineFormat,
@@ -578,6 +666,7 @@ pub fn planAffineMatmul(
     k: u32,
     x_offset: usize,
     w_offset: usize,
+    available_scratch_bytes: ?usize,
 ) Error!AffineMatmulPlan {
     if (!prof.supports_nax) return error.UnsupportedFormat;
     if (m == 0 or n == 0 or k == 0) return error.InvalidShape;
@@ -610,6 +699,45 @@ pub fn planAffineMatmul(
         return planQmv(bset, fmt, m, n, k);
     }
 
+    // 2b. Generalized `prefillDqGemm` (`.qmm_dq_fused`) across Q4/Q6/Q8 (`group_size in {32, 64, 128}`):
+    // dequantize weights once via `MlxAffineDequantCore` into transient 16B-aligned BF16 scratch and
+    // dispatch Apple MLX's dense BF16 NAX GEMM (`bf16GemmMlxNax`: `fused` 64x128x512 / 128x64x512,
+    // `splitk`, or `thin`). Placed before stock `nax_splitk` so shapes like `hc_mix_down` `[256, 8192]`
+    // at `M = 2048` and `in_proj_ab` `[64, 2048]` take `.qmm_dq_fused` when scratch fits; falls back
+    // cleanly to stock `affine_qmm_t_*` whenever caller scratch is `null` or too small.
+    if (available_scratch_bytes) |avail| {
+        if (m >= dqFusedRowFloor(prof, n, k) and (w_offset % 16) == 0 and
+            m <= std.math.maxInt(i32) and n <= std.math.maxInt(i32) and k <= std.math.maxInt(i32))
+        {
+            const layout = try dqFusedScratchLayout(m, n, k);
+            const total_packs16_u64 = (@as(u64, n) * @as(u64, k)) / 16;
+            const mn_u64 = @as(u64, m) * @as(u64, n);
+            const splitk_ok = layout.gemm_splitk_elems == 0 or
+                (layout.gemm_splitk_elems <= std.math.maxInt(i32) and mn_u64 <= std.math.maxInt(i32));
+            if ((layout.w_bytes % 16) == 0 and
+                layout.total_bytes <= @min(avail, DQ_FUSED_MAX_SCRATCH_BYTES) and
+                total_packs16_u64 > 0 and total_packs16_u64 <= std.math.maxInt(u32) and
+                splitk_ok)
+            {
+                const dq_bundle = try affine_dequant.bundleForFormat(fmt);
+                return .{
+                    .format = fmt,
+                    .kind = .qmm_dq_fused,
+                    .m = m,
+                    .n = n,
+                    .k = k,
+                    .bundle = dq_bundle,
+                    .grid = .{ ceilDiv(@intCast(total_packs16_u64), graphs.DEQUANT_TG_THREADS), 1, 1 },
+                    .tg = .{ graphs.DEQUANT_TG_THREADS, 1, 1 },
+                    .smem_bytes = 0,
+                    .scratch_bytes = layout.total_bytes,
+                    .dq_w_bytes = layout.w_bytes,
+                    .gemm_splitk_elems = layout.gemm_splitk_elems,
+                };
+            }
+        }
+    }
+
     // 3. NAX Split-K route (`split_k > 1`, `N % 64 == 0`, `x_offset % 8 == 0`, staged schedule).
     if (nax_splitk and (x_offset % 8) == 0) {
         const split_k = qmmNaxKPartitions(prof, m, n, k, fmt.group_size);
@@ -631,34 +759,6 @@ pub fn planAffineMatmul(
                     .scratch_bytes = try splitKScratchBytes(split_k, m, n),
                 };
             }
-        }
-    }
-
-    // 3b. Small-N long-prefill Q8 (`bits == 8`, `group_size in {64, 128}`, `M >= 4096`, `N <= 32`,
-    // 16B-aligned `w_q`): dequantize once via `MlxAffineDequantCore` into transient scratch and
-    // run stock's thin NAX BF16 GEMM (`0` split-K scratch). 0-ULP vs stock `affine_dequantize` +
-    // `bf16GemmMlxNax`.
-    if (fmt.bits == 8 and (fmt.group_size == 64 or fmt.group_size == 128) and
-        m >= DQ_THIN_MIN_M and n <= DQ_THIN_MAX_N and (w_offset % 16) == 0 and
-        qs.mlx_nax_gemm.selectKind(m, n, k, true) == .thin)
-    {
-        const w_elems = std.math.mul(usize, @as(usize, n), @as(usize, k)) catch return error.InvalidShape;
-        const scratch_bytes = std.math.mul(usize, w_elems, 2) catch return error.InvalidShape;
-        const total_packs16_u64 = (@as(u64, n) * @as(u64, k)) / 16;
-        if (scratch_bytes <= DQ_THIN_MAX_SCRATCH_BYTES and total_packs16_u64 > 0 and total_packs16_u64 <= std.math.maxInt(u32)) {
-            const dq_bundle = try affine_dequant.bundleForFormat(fmt);
-            return .{
-                .format = fmt,
-                .kind = .qmm_dq_thin,
-                .m = m,
-                .n = n,
-                .k = k,
-                .bundle = dq_bundle,
-                .grid = .{ ceilDiv(@intCast(total_packs16_u64), graphs.DEQUANT_TG_THREADS), 1, 1 },
-                .tg = .{ graphs.DEQUANT_TG_THREADS, 1, 1 },
-                .smem_bytes = 0,
-                .scratch_bytes = scratch_bytes,
-            };
         }
     }
 
@@ -740,7 +840,8 @@ pub fn stockKernelName(plan: AffineMatmulPlan, buf: []u8) [:0]const u8 {
     return std.fmt.bufPrintSentinel(buf, "{s}", .{plan.bundle.fn_name_z}, 0) catch unreachable;
 }
 
-/// Scratch bytes required by `encodeAffineMatmul` (`0` for non-split-K routes; `split_k * M * N * 4` for split-K).
+/// Scratch bytes required by `encodeAffineMatmul` given an optional caller scratch budget
+/// `available_scratch_bytes` (`null` disables optional `.qmm_dq_fused` and reports stock split-K bytes only).
 pub fn scratchBytesNeeded(
     dev: *const qs.Device,
     fmt: AffineFormat,
@@ -749,8 +850,9 @@ pub fn scratchBytesNeeded(
     k: u32,
     x_offset: usize,
     w_offset: usize,
+    available_scratch_bytes: ?usize,
 ) Error!usize {
-    const plan = try planAffineMatmul(DeviceProfile.fromDevice(dev), fmt, m, n, k, x_offset, w_offset);
+    const plan = try planAffineMatmul(DeviceProfile.fromDevice(dev), fmt, m, n, k, x_offset, w_offset, available_scratch_bytes);
     return plan.scratch_bytes;
 }
 
@@ -828,7 +930,7 @@ fn validatePlanAndScratch(
 ) Error!void {
     if (plan.scratch_bytes > 0) {
         const sc = scratch orelse return error.InsufficientScratch;
-        if (plan.kind == .qmm_dq_thin) {
+        if (plan.kind == .qmm_dq_fused) {
             if (sc.dtype != .float32 and sc.dtype != .bfloat16) return error.UnsupportedDtype;
             if ((sc.byteOffset() % 16) != 0) return error.UnalignedBuffer;
         } else {
@@ -962,10 +1064,26 @@ pub fn encodeAffineMatmul(
     scratch: ?Tensor,
 ) Error!AffineMatmulPlan {
     const dims = try validateOperands(fmt, x, w_q, w_scales, w_biases, y);
-    const plan = try planAffineMatmul(DeviceProfile.fromDevice(dev), fmt, dims.m, dims.n, dims.k, x.byteOffset(), w_q.byteOffset());
+    const avail_dq_scratch: ?usize = blk: {
+        const sc = scratch orelse break :blk null;
+        if (sc.dtype != .float32 and sc.dtype != .bfloat16) break :blk null;
+        if ((sc.byteOffset() % 16) != 0) break :blk null;
+        checkNoAlias(sc, sc.nbytes(), &.{ x, w_q, w_scales, w_biases, y }) catch break :blk null;
+        break :blk sc.nbytes();
+    };
+    const plan = try planAffineMatmul(
+        DeviceProfile.fromDevice(dev),
+        fmt,
+        dims.m,
+        dims.n,
+        dims.k,
+        x.byteOffset(),
+        w_q.byteOffset(),
+        avail_dq_scratch,
+    );
     try validatePlanAndScratch(plan, x, w_q, w_scales, w_biases, y, scratch);
     const pso = try pipelines.getOrCompileBundle(dev.*, plan.bundle);
-    if (plan.kind == .qmm_dq_thin) {
+    if (plan.kind == .qmm_dq_fused) {
         const sc = scratch orelse return error.InsufficientScratch;
         var w_bf16 = try Tensor.initContiguous(
             sc.mtlBuf(),
@@ -977,7 +1095,19 @@ pub fn encodeAffineMatmul(
         w_bf16.owner = sc.owner;
         _ = try affine_dequant.encodeAffineDequantWithPso(enc, pso, plan.format, w_q, w_scales, w_biases, w_bf16);
         enc.memoryBarrierBuffers();
-        try qs.mlx_nax_gemm.bf16GemmMlxNax(dev.*, pipelines, enc, x, w_bf16, y, null, true, .mlx);
+        const gemm_sc: ?Tensor = if (plan.gemm_splitk_elems > 0) blk: {
+            const hp: ?[*]u8 = if (sc.hostPtr()) |p| p + plan.dq_w_bytes else null;
+            var t = try Tensor.initContiguous(
+                sc.mtlBuf(),
+                sc.byteOffset() + plan.dq_w_bytes,
+                hp,
+                &.{@intCast(plan.gemm_splitk_elems)},
+                .float32,
+            );
+            t.owner = sc.owner;
+            break :blk t;
+        } else null;
+        try qs.mlx_nax_gemm.bf16GemmMlxNax(dev.*, pipelines, enc, x, w_bf16, y, gemm_sc, true, .mlx);
         return plan;
     }
     const accum_pso: ?qs.Pipeline = if (plan.accum_bundle) |ab| try pipelines.getOrCompileBundle(dev.*, ab) else null;
@@ -998,7 +1128,7 @@ pub fn encodeAffineMatmulWithPlanAndPso(
     y: Tensor,
     scratch: ?Tensor,
 ) Error!void {
-    if (plan.kind == .qmm_dq_thin) return error.UnsupportedFormat;
+    if (plan.kind == .qmm_dq_fused) return error.UnsupportedFormat;
     const dims = try validateOperands(plan.format, x, w_q, w_scales, w_biases, y);
     if (dims.m != plan.m or dims.n != plan.n or dims.k != plan.k) return error.InvalidShape;
     try validatePlanAndScratch(plan, x, w_q, w_scales, w_biases, y, scratch);
@@ -1020,71 +1150,71 @@ test "host: affine_matmul MLX 0.33.0 routing covers all oQ4e shapes & regimes" {
     const q4_g32: AffineFormat = .{ .bits = 4, .group_size = 32 };
 
     // M = 1 fast QMV
-    const p1 = try planAffineMatmul(m5_ultra, q8_g64, 1, 4096, 2048, 0, 0);
+    const p1 = try planAffineMatmul(m5_ultra, q8_g64, 1, 4096, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmv_fast, p1.kind);
     try std.testing.expectEqual(@as(usize, 0), p1.scratch_bytes);
 
     // M = 1 general QMV (K=192 not divisible by 256)
-    const p1g = try planAffineMatmul(m5_ultra, q8_g64, 1, 4096, 192, 0, 0);
+    const p1g = try planAffineMatmul(m5_ultra, q8_g64, 1, 4096, 192, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmv_general, p1g.kind);
 
     // M = 2..5 Q8-G64 -> qmv_wide (weights unpacked once)
-    const p4 = try planAffineMatmul(m5_ultra, q8_g64, 4, 4096, 2048, 0, 0);
+    const p4 = try planAffineMatmul(m5_ultra, q8_g64, 4, 4096, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmv_wide, p4.kind);
     try std.testing.expectEqual(@as(u32, 4), p4.vecs_per_tg);
 
     // M = 6..16 Q8-G64 (N>=512, K>=1024, aligned) -> qmv_nax
-    const p8 = try planAffineMatmul(m5_ultra, q8_g64, 8, 4096, 2048, 0, 0);
+    const p8 = try planAffineMatmul(m5_ultra, q8_g64, 8, 4096, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmv_nax, p8.kind);
     try std.testing.expectEqual(@as(u32, 0), p8.smem_bytes);
 
     // M = 8 Q8-G128 (512x2048) -> qmv_nax; (2048x512, K<1024): M=7 -> qmv_wide v7, M=8 (mid_rows, M*N>=16384) -> qmm_splitk
-    const p8_g128_a = try planAffineMatmul(m5_ultra, q8_g128, 8, 512, 2048, 0, 0);
+    const p8_g128_a = try planAffineMatmul(m5_ultra, q8_g128, 8, 512, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmv_nax, p8_g128_a.kind);
-    const p7_g128_b = try planAffineMatmul(m5_ultra, q8_g128, 7, 2048, 512, 0, 0);
+    const p7_g128_b = try planAffineMatmul(m5_ultra, q8_g128, 7, 2048, 512, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmv_wide, p7_g128_b.kind);
     try std.testing.expectEqual(@as(u32, 7), p7_g128_b.vecs_per_tg);
-    const p8_g128_b = try planAffineMatmul(m5_ultra, q8_g128, 8, 2048, 512, 0, 0);
+    const p8_g128_b = try planAffineMatmul(m5_ultra, q8_g128, 8, 2048, 512, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmm_splitk, p8_g128_b.kind);
 
     // Q6-G64 lm_head (N=248320, K=2048): M=1 -> qmv_fast, M=2..5 -> qmv_wide, M=6..8 -> qmv_nax
-    const lm1 = try planAffineMatmul(m5_ultra, q6_g64, 1, 248320, 2048, 0, 0);
+    const lm1 = try planAffineMatmul(m5_ultra, q6_g64, 1, 248320, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmv_fast, lm1.kind);
-    const lm4 = try planAffineMatmul(m5_ultra, q6_g64, 4, 248320, 2048, 0, 0);
+    const lm4 = try planAffineMatmul(m5_ultra, q6_g64, 4, 248320, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmv_wide, lm4.kind);
-    const lm8 = try planAffineMatmul(m5_ultra, q6_g64, 8, 248320, 2048, 0, 0);
+    const lm8 = try planAffineMatmul(m5_ultra, q6_g64, 8, 248320, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmv_nax, lm8.kind);
 
     // Prefill NAX split-K (M=64, N=512, K=2048 -> tiles=8, split_k=4)
-    const p_sk = try planAffineMatmul(m5_ultra, q8_g64, 64, 512, 2048, 0, 0);
+    const p_sk = try planAffineMatmul(m5_ultra, q8_g64, 64, 512, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmm_splitk, p_sk.kind);
     try std.testing.expect(p_sk.split_k > 1);
     try std.testing.expectEqual(@as(usize, p_sk.split_k) * 64 * 512 * 4, p_sk.scratch_bytes);
 
     // Prefill NAX staged (M=512, N=4096, K=2048 -> tiles=512 > 128, split_k=1)
-    const p_st = try planAffineMatmul(m5_ultra, q8_g64, 512, 4096, 2048, 0, 0);
+    const p_st = try planAffineMatmul(m5_ultra, q8_g64, 512, 4096, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmm_staged, p_st.kind);
     try std.testing.expectEqual(@as(usize, 0), p_st.scratch_bytes);
 
     // Prefill unaligned N (oQ4e N=1, 4, 32): stock's non-NAX split-K, then the TGP kernel once one partition is left
-    const p_n32 = try planAffineMatmul(m5_ultra, q8_g64, 512, 32, 2048, 0, 0);
+    const p_n32 = try planAffineMatmul(m5_ultra, q8_g64, 512, 32, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmm_splitk_stock, p_n32.kind);
     try std.testing.expectEqual(@as(u32, 32), p_n32.split_k);
     try std.testing.expectEqual(@as(usize, 32) * 512 * 32 * 4, p_n32.scratch_bytes);
-    const p_n4 = try planAffineMatmul(m5_ultra, q8_g64, 16, 4, 8192, 0, 0);
+    const p_n4 = try planAffineMatmul(m5_ultra, q8_g64, 16, 4, 8192, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmm_splitk_stock, p_n4.kind);
     try std.testing.expectEqual(@as(u32, 128), p_n4.split_k);
-    const p_n1 = try planAffineMatmul(m5_ultra, q8_g64, 16, 1, 2048, 0, 0);
+    const p_n1 = try planAffineMatmul(m5_ultra, q8_g64, 16, 1, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmv_wide, p_n1.kind);
-    const p_tgp64 = try planAffineMatmul(m5_ultra, q8_g64, 65, 16416, 2048, 0, 0);
+    const p_tgp64 = try planAffineMatmul(m5_ultra, q8_g64, 65, 16416, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmm_tgp_bm64, p_tgp64.kind);
-    const p_tgp32 = try planAffineMatmul(m5_ultra, q8_g64, 24, 16416, 2048, 0, 0);
+    const p_tgp32 = try planAffineMatmul(m5_ultra, q8_g64, 24, 16416, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmm_tgp_bm32, p_tgp32.kind);
 
     // Q4-G32 proof routes (M=4 -> qmv_nax since bits==4 min_rows=4; M=512 -> qmm_staged)
-    const p_q4_4 = try planAffineMatmul(m5_ultra, q4_g32, 4, 512, 2048, 0, 0);
+    const p_q4_4 = try planAffineMatmul(m5_ultra, q4_g32, 4, 512, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmv_nax, p_q4_4.kind);
-    const p_q4_512 = try planAffineMatmul(m5_ultra, q4_g32, 512, 4096, 2048, 0, 0);
+    const p_q4_512 = try planAffineMatmul(m5_ultra, q4_g32, 512, 4096, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmm_staged, p_q4_512.kind);
 }
 
@@ -1171,7 +1301,7 @@ test "host: every oQ4e linear x M runs the kernel MLX 0.33.0 runs (hand-written 
     var mismatches: usize = 0;
     for (profiles) |prof| {
         for (OQ4E_STOCK_ROUTES) |row| {
-            const plan = try planAffineMatmul(prof, row.fmt, row.m, row.n, row.k, 0, 0);
+            const plan = try planAffineMatmul(prof, row.fmt, row.m, row.n, row.k, 0, 0, null);
             var buf: [160]u8 = undefined;
             const got = stockKernelName(plan, &buf);
             if (!std.mem.eql(u8, got, row.stock) or !std.mem.eql(u8, plan.bundle.fn_name_z, row.stock)) {
@@ -1188,13 +1318,13 @@ test "host: affine_matmul fail-closed refusals (format, shape, dtype, alignment,
     const q8_g64: AffineFormat = .{ .bits = 8, .group_size = 64 };
 
     // Unsupported bits / group_size / non-NAX device
-    try std.testing.expectError(error.UnsupportedFormat, planAffineMatmul(m5_ultra, .{ .bits = 3, .group_size = 64 }, 1, 256, 256, 0, 0));
-    try std.testing.expectError(error.UnsupportedFormat, planAffineMatmul(m5_ultra, .{ .bits = 8, .group_size = 16 }, 1, 256, 256, 0, 0));
-    try std.testing.expectError(error.UnsupportedFormat, planAffineMatmul(.{ .supports_nax = false }, q8_g64, 1, 256, 256, 0, 0));
+    try std.testing.expectError(error.UnsupportedFormat, planAffineMatmul(m5_ultra, .{ .bits = 3, .group_size = 64 }, 1, 256, 256, 0, 0, null));
+    try std.testing.expectError(error.UnsupportedFormat, planAffineMatmul(m5_ultra, .{ .bits = 8, .group_size = 16 }, 1, 256, 256, 0, 0, null));
+    try std.testing.expectError(error.UnsupportedFormat, planAffineMatmul(.{ .supports_nax = false }, q8_g64, 1, 256, 256, 0, 0, null));
 
     // Invalid shapes (M=0, K not divisible by group_size)
-    try std.testing.expectError(error.InvalidShape, planAffineMatmul(m5_ultra, q8_g64, 0, 256, 256, 0, 0));
-    try std.testing.expectError(error.InvalidShape, planAffineMatmul(m5_ultra, q8_g64, 1, 256, 96, 0, 0));
+    try std.testing.expectError(error.InvalidShape, planAffineMatmul(m5_ultra, q8_g64, 0, 256, 256, 0, 0, null));
+    try std.testing.expectError(error.InvalidShape, planAffineMatmul(m5_ultra, q8_g64, 1, 256, 96, 0, 0, null));
 
     // Operand validation refusals
     const x = dummyTensor2d(1, 0, 64, 256, .bfloat16);
@@ -1226,51 +1356,97 @@ test "host: affine_matmul fail-closed refusals (format, shape, dtype, alignment,
     try std.testing.expectError(error.AliasedOutput, validateOperands(q8_g64, x, w_q, w_s, w_b, alias_y));
 
     // Missing / too-small scratch for split-K plan
-    const sk_plan = try planAffineMatmul(m5_ultra, q8_g64, 64, 512, 2048, 0, 0);
+    const sk_plan = try planAffineMatmul(m5_ultra, q8_g64, 64, 512, 2048, 0, 0, null);
     try std.testing.expectEqual(ScheduleKind.qmm_splitk, sk_plan.kind);
     try std.testing.expectError(error.InsufficientScratch, validatePlanAndScratch(sk_plan, x, w_q, w_s, w_b, y, null));
     const tiny_sc = dummyTensor2d(6, 0, 1, 32, .float32);
     try std.testing.expectError(error.InsufficientScratch, validatePlanAndScratch(sk_plan, x, w_q, w_s, w_b, y, tiny_sc));
 }
 
-test "host: affine_matmul qmm_dq_thin switch rows, boundaries, and scratch refusals" {
+test "host: affine_matmul qmm_dq_fused generalizes prefillDqGemm (Q8/Q6/Q4 + N<=4) and falls back cleanly" {
     const m5_ultra: DeviceProfile = .{ .supports_nax = true, .arch_gen = 17, .arch_size = 'd', .gpu_cores = 80 };
+    const m5_max: DeviceProfile = .{ .supports_nax = true, .arch_gen = 17, .arch_size = 's', .gpu_cores = 40 };
     const q8_g64: AffineFormat = .{ .bits = 8, .group_size = 64 };
     const q8_g128: AffineFormat = .{ .bits = 8, .group_size = 128 };
     const q6_g64: AffineFormat = .{ .bits = 6, .group_size = 64 };
+    const q4_g64: AffineFormat = .{ .bits = 4, .group_size = 64 };
+    const q4_g32: AffineFormat = .{ .bits = 4, .group_size = 32 };
 
-    const SwitchShape = struct { fmt: AffineFormat, n: u32, k: u32 };
-    const tiny_shapes = [_]SwitchShape{
-        .{ .fmt = q8_g64, .n = 32, .k = 2048 }, // in_proj_ab
-        .{ .fmt = q8_g64, .n = 4, .k = 8192 }, // hc_block_inject
-        .{ .fmt = q8_g64, .n = 1, .k = 2048 }, // shared_expert_gate
-        .{ .fmt = q8_g128, .n = 32, .k = 2048 }, // Q8-G128 tiny-N
-    };
+    const BIG_SCRATCH: usize = 64 * 1024 * 1024; // 64 MiB
+    const TRUNK_32M: usize = 32 * 1024 * 1024; // current qwen4 TRUNK_SPLITK_FLOATS = 8M f32
 
-    for (tiny_shapes) |sh| {
-        // Below switch threshold (M=512, 2048, 4095): stays on stock split-K / TGP
-        for ([_]u32{ 512, 2048, 4095 }) |m_below| {
-            const p = try planAffineMatmul(m5_ultra, sh.fmt, m_below, sh.n, sh.k, 0, 0);
-            try std.testing.expect(p.kind != .qmm_dq_thin);
-        }
-        // At and above switch threshold (M=4096, 8192, 17725): switches to qmm_dq_thin
-        for ([_]u32{ 4096, 8192, 17725 }) |m_above| {
-            const p = try planAffineMatmul(m5_ultra, sh.fmt, m_above, sh.n, sh.k, 0, 0);
-            try std.testing.expectEqual(ScheduleKind.qmm_dq_thin, p.kind);
-            try std.testing.expectEqual(@as(usize, sh.n) * @as(usize, sh.k) * 2, p.scratch_bytes);
-            try std.testing.expectEqual(@as(u32, 1), p.split_k);
-        }
+    // 1. Row floor matches mlx-serve prefillDqGemmRowFloor + N <= 4 -> 64
+    try std.testing.expectEqual(@as(u32, 64), dqFusedRowFloor(m5_ultra, 1, 2048));
+    try std.testing.expectEqual(@as(u32, 64), dqFusedRowFloor(m5_ultra, 4, 8192));
+    try std.testing.expectEqual(@as(u32, 2048), dqFusedRowFloor(m5_ultra, 32, 2048));
+    try std.testing.expectEqual(@as(u32, 2048), dqFusedRowFloor(m5_ultra, 12288, 2048));
+    try std.testing.expectEqual(@as(u32, 2048), dqFusedRowFloor(m5_ultra, 256, 8192));
+    try std.testing.expectEqual(@as(u32, 2048), dqFusedRowFloor(m5_ultra, 5120, 17408)); // K >= 3N -> base 2048
+    try std.testing.expectEqual(@as(u32, 4608), dqFusedRowFloor(m5_ultra, 17408, 5120)); // Ultra min(N,K)>=4096 -> 0.9*5120
+    try std.testing.expectEqual(@as(u32, 2048), dqFusedRowFloor(m5_max, 17408, 5120)); // non-Ultra -> base 2048
+
+    // 2. Qwen4 oQ4e key shapes engage .qmm_dq_fused when scratch fits and fall back cleanly when null/too small
+    //    (a) in_proj_qkvz: M=16384, K=2048, N=12288 -> 48 MiB BF16 weight
+    const qkvz_ok = try planAffineMatmul(m5_ultra, q8_g64, 16384, 12288, 2048, 0, 0, 48 * 1024 * 1024);
+    try std.testing.expectEqual(ScheduleKind.qmm_dq_fused, qkvz_ok.kind);
+    try std.testing.expectEqual(@as(usize, 48 * 1024 * 1024), qkvz_ok.dq_w_bytes);
+    try std.testing.expectEqual(@as(usize, 0), qkvz_ok.gemm_splitk_elems);
+    try std.testing.expectEqual(@as(usize, 48 * 1024 * 1024), qkvz_ok.scratch_bytes);
+    //        32 MiB (too small) and null -> clean fallback to qmm_staged
+    try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q8_g64, 16384, 12288, 2048, 0, 0, TRUNK_32M)).kind);
+    try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q8_g64, 16384, 12288, 2048, 0, 0, null)).kind);
+
+    //    (b) hc_mix_down: M=16384, K=8192, N=256 -> 4 MiB BF16 weight (fused BF16 GEMM, 0 splitk)
+    const hcd_16k = try planAffineMatmul(m5_ultra, q8_g64, 16384, 256, 8192, 0, 0, TRUNK_32M);
+    try std.testing.expectEqual(ScheduleKind.qmm_dq_fused, hcd_16k.kind);
+    try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), hcd_16k.dq_w_bytes);
+    try std.testing.expectEqual(@as(usize, 0), hcd_16k.gemm_splitk_elems);
+    try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), hcd_16k.scratch_bytes);
+    try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q8_g64, 16384, 256, 8192, 0, 0, 4 * 1024 * 1024 - 1)).kind);
+    try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q8_g64, 16384, 256, 8192, 0, 0, null)).kind);
+
+    //        hc_mix_down at M=2048: K=8192 >= 3*max(2048,256) -> bf16GemmMlxNax runs .splitk (4 MiB W + 8 MiB splitk = 12 MiB)
+    const hcd_2k = try planAffineMatmul(m5_ultra, q8_g64, 2048, 256, 8192, 0, 0, TRUNK_32M);
+    try std.testing.expectEqual(ScheduleKind.qmm_dq_fused, hcd_2k.kind);
+    try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), hcd_2k.dq_w_bytes);
+    try std.testing.expectEqual(@as(usize, 4 * 2048 * 256), hcd_2k.gemm_splitk_elems);
+    try std.testing.expectEqual(@as(usize, 12 * 1024 * 1024), hcd_2k.scratch_bytes);
+    //        8 MiB scratch (too small for 12 MiB) -> falls back to stock qmm_splitk
+    try std.testing.expectEqual(ScheduleKind.qmm_splitk, (try planAffineMatmul(m5_ultra, q8_g64, 2048, 256, 8192, 0, 0, 8 * 1024 * 1024)).kind);
+
+    //    (c) shared_expert_gate: M=1024, K=2048, N=1 -> 4 KiB BF16 weight (kills non-NAX split_k=16!)
+    const seg_1k = try planAffineMatmul(m5_ultra, q8_g64, 1024, 1, 2048, 0, 0, TRUNK_32M);
+    try std.testing.expectEqual(ScheduleKind.qmm_dq_fused, seg_1k.kind);
+    try std.testing.expectEqual(@as(usize, 4096), seg_1k.scratch_bytes);
+    //        Verify stock fallback at M=1024 was indeed non-NAX split_k=16
+    const seg_1k_stock = try planAffineMatmul(m5_ultra, q8_g64, 1024, 1, 2048, 0, 0, null);
+    try std.testing.expectEqual(ScheduleKind.qmm_splitk_stock, seg_1k_stock.kind);
+    try std.testing.expectEqual(@as(u32, 16), seg_1k_stock.split_k);
+    //        Boundary: M=63 stays stock, M=64 switches to .qmm_dq_fused
+    try std.testing.expectEqual(ScheduleKind.qmm_splitk_stock, (try planAffineMatmul(m5_ultra, q8_g64, 63, 1, 2048, 0, 0, TRUNK_32M)).kind);
+    try std.testing.expectEqual(ScheduleKind.qmm_dq_fused, (try planAffineMatmul(m5_ultra, q8_g64, 64, 1, 2048, 0, 0, TRUNK_32M)).kind);
+    try std.testing.expectEqual(ScheduleKind.qmm_splitk_stock, (try planAffineMatmul(m5_ultra, q8_g64, 64, 1, 2048, 0, 0, 2048)).kind);
+
+    //    (d) hc_block_inject: N=4, K=8192 -> M=63 stock, M=64..16384 .qmm_dq_fused (64 KiB)
+    try std.testing.expectEqual(ScheduleKind.qmm_splitk_stock, (try planAffineMatmul(m5_ultra, q8_g64, 63, 4, 8192, 0, 0, TRUNK_32M)).kind);
+    const hbi_64 = try planAffineMatmul(m5_ultra, q8_g64, 64, 4, 8192, 0, 0, TRUNK_32M);
+    try std.testing.expectEqual(ScheduleKind.qmm_dq_fused, hbi_64.kind);
+    try std.testing.expectEqual(@as(usize, 65536), hbi_64.scratch_bytes);
+
+    //    (e) in_proj_a_b (N=32) and wide Q8/Q6/Q4 linears: M=2047 stays stock, M=2048 switches to .qmm_dq_fused
+    for ([_]AffineFormat{ q8_g64, q8_g128, q6_g64, q4_g64, q4_g32 }) |fmt| {
+        try std.testing.expect((try planAffineMatmul(m5_ultra, fmt, 2047, 4096, 2048, 0, 0, BIG_SCRATCH)).kind != .qmm_dq_fused);
+        const p2k = try planAffineMatmul(m5_ultra, fmt, 2048, 4096, 2048, 0, 0, BIG_SCRATCH);
+        try std.testing.expectEqual(ScheduleKind.qmm_dq_fused, p2k.kind);
+        try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024), p2k.scratch_bytes);
     }
 
-    // Large-N (N >= 64), non-8-bit, and unaligned w_offset stay on stock even at M=17725
-    try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q8_g64, 17725, 64, 2048, 0, 0)).kind);
-    try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q8_g64, 17725, 8192, 2048, 0, 0)).kind);
-    try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q8_g128, 17725, 512, 2048, 0, 0)).kind);
-    try std.testing.expect((try planAffineMatmul(m5_ultra, q6_g64, 17725, 32, 2048, 0, 0)).kind != .qmm_dq_thin);
-    try std.testing.expect((try planAffineMatmul(m5_ultra, q8_g64, 17725, 32, 2048, 0, 4)).kind != .qmm_dq_thin);
+    //    (f) Unaligned w_offset (not 16B aligned) and oversized lm_head stay on stock
+    try std.testing.expect((try planAffineMatmul(m5_ultra, q8_g64, 4096, 32, 2048, 0, 4, BIG_SCRATCH)).kind != .qmm_dq_fused);
+    try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q6_g64, 2048, 248320, 2048, 0, 0, BIG_SCRATCH)).kind);
 
-    // Scratch validation for qmm_dq_thin: accepts f32 or bf16 16B-aligned, refuses null/small/unaligned/wrong-dtype/alias
-    const dq_plan = try planAffineMatmul(m5_ultra, q8_g64, 4096, 32, 2048, 0, 0);
+    // 3. Scratch validation for qmm_dq_fused: accepts f32 or bf16 16B-aligned, refuses null/small/unaligned/wrong-dtype/alias
+    const dq_plan = try planAffineMatmul(m5_ultra, q8_g64, 4096, 32, 2048, 0, 0, BIG_SCRATCH);
     const x = dummyTensor2d(1, 0, 4096, 2048, .bfloat16);
     const w_q = dummyTensor2d(2, 0, 32, 512, .uint32);
     const w_s = dummyTensor2d(3, 0, 32, 32, .bfloat16);

@@ -133,7 +133,7 @@ fn stockSpecForPlan(plan: affine_matmul.AffineMatmulPlan) StockKernelSpec {
         .qmv_nax, .qmm_tgp_bm64, .qmm_tgp_bm32 => {},
         .qmm_staged, .qmm_splitk => spec.tg = .{ 128, 1, 1 },
         .qmm_splitk_stock => spec.unit = .kg_gather_quantized_qmm,
-        .qmm_dq_thin => unreachable,
+        .qmm_dq_fused => unreachable,
     }
     return spec;
 }
@@ -374,6 +374,7 @@ fn runMatmulParityCase(ctx: *qs.Context, tc: MatmulCase, seed: u64) !void {
         tc.k,
         x.t.byteOffset(),
         w_q.t.byteOffset(),
+        null,
     );
     const stock_spec = stockSpecForPlan(plan);
     if (!std.mem.eql(u8, stock_spec.fnNameZ(), tc.stock)) {
@@ -755,11 +756,141 @@ fn runCoreMutants(allocator: std.mem.Allocator, ctx: *qs.Context) !void {
         );
         std.debug.print("  [MUTANT PASS] nax_bf16_affine_dequant_core_q8_g64 killed\n", .{});
     }
+
+    // 4. MlxAffineDequantCore Q6-G64 (16-elem 3xuint32 unpack branch)
+    {
+        const n: u32 = 32;
+        const k: u32 = 2048;
+        var w_q = try allocInput(ctx, &.{ @intCast(n), @intCast(q6_g64.packedWordsPerRow(k)) }, .uint32);
+        defer w_q.deinit();
+        var w_s = try allocInput(ctx, &.{ @intCast(n), @intCast(q6_g64.groupsPerRow(k)) }, .bfloat16);
+        defer w_s.deinit();
+        var w_b = try allocInput(ctx, &.{ @intCast(n), @intCast(q6_g64.groupsPerRow(k)) }, .bfloat16);
+        defer w_b.deinit();
+        fillDeterministicU32(w_q.slice(u32), 0x8911);
+        harness.fillDeterministicBf16(w_s.slice(u16), 0x8912, 0.02);
+        harness.fillDeterministicBf16(w_b.slice(u16), 0x8913, 0.05);
+
+        var o1 = try allocGuarded(ctx, &.{ @intCast(n), @intCast(k) }, .bfloat16, false);
+        defer o1.deinit();
+        var o2 = try allocGuarded(ctx, &.{ @intCast(n), @intCast(k) }, .bfloat16, true);
+        defer o2.deinit();
+
+        const dq_pso = try compileStockDequantPso(ctx, q6_g64);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try encodeStockDequantWithPso(&enc, dq_pso, q6_g64, w_q.t, w_s.t, w_b.t, o1.t, n, k);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const Ctx = struct { fmt: AffineFormat, w_q: qs.Tensor, w_s: qs.Tensor, w_b: qs.Tensor, out: qs.Tensor };
+        const dispatch = struct {
+            fn run(cx: *qs.Context, pso: qs.Pipeline, u: Ctx) !void {
+                var cb = try cx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try affine_dequant.encodeAffineDequantWithPso(&enc, pso, u.fmt, u.w_q, u.w_s, u.w_b, u.out);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+        }.run;
+        const bundle = try affine_dequant.bundleForFormat(q6_g64);
+        const outputs = [_]harness.OutputPair{.{ .name = "out", .v1 = o1.gt, .v2 = o2.gt }};
+        try harness.runGpuMutantSuite(
+            Ctx,
+            allocator,
+            ctx,
+            "nax_bf16_affine_dequant_core_q6_g64",
+            bundle.fn_name_z,
+            bundle.msl_source.?,
+            bundle.math_mode,
+            &outputs,
+            &.{.{
+                .patch = .{
+                    .name = "affine_dequant_q6_bias_sign",
+                    .site_class = .sign_or_scale,
+                    .needle = "(w0 & 0x3fu) * scale + bias,",
+                    .replacement = "(w0 & 0x3fu) * scale - bias,",
+                },
+                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+            }},
+            .{ .fmt = q6_g64, .w_q = w_q.t, .w_s = w_s.t, .w_b = w_b.t, .out = o2.t },
+            dispatch,
+        );
+        std.debug.print("  [MUTANT PASS] nax_bf16_affine_dequant_core_q6_g64 killed\n", .{});
+    }
+
+    // 5. MlxAffineDequantCore Q4-G32 (16-elem uint2 unpack branch)
+    {
+        const q4_g32: AffineFormat = .{ .bits = 4, .group_size = 32 };
+        const n: u32 = 32;
+        const k: u32 = 2048;
+        var w_q = try allocInput(ctx, &.{ @intCast(n), @intCast(q4_g32.packedWordsPerRow(k)) }, .uint32);
+        defer w_q.deinit();
+        var w_s = try allocInput(ctx, &.{ @intCast(n), @intCast(q4_g32.groupsPerRow(k)) }, .bfloat16);
+        defer w_s.deinit();
+        var w_b = try allocInput(ctx, &.{ @intCast(n), @intCast(q4_g32.groupsPerRow(k)) }, .bfloat16);
+        defer w_b.deinit();
+        fillDeterministicU32(w_q.slice(u32), 0x8921);
+        harness.fillDeterministicBf16(w_s.slice(u16), 0x8922, 0.02);
+        harness.fillDeterministicBf16(w_b.slice(u16), 0x8923, 0.05);
+
+        var o1 = try allocGuarded(ctx, &.{ @intCast(n), @intCast(k) }, .bfloat16, false);
+        defer o1.deinit();
+        var o2 = try allocGuarded(ctx, &.{ @intCast(n), @intCast(k) }, .bfloat16, true);
+        defer o2.deinit();
+
+        const dq_pso = try compileStockDequantPso(ctx, q4_g32);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try encodeStockDequantWithPso(&enc, dq_pso, q4_g32, w_q.t, w_s.t, w_b.t, o1.t, n, k);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const Ctx = struct { fmt: AffineFormat, w_q: qs.Tensor, w_s: qs.Tensor, w_b: qs.Tensor, out: qs.Tensor };
+        const dispatch = struct {
+            fn run(cx: *qs.Context, pso: qs.Pipeline, u: Ctx) !void {
+                var cb = try cx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try affine_dequant.encodeAffineDequantWithPso(&enc, pso, u.fmt, u.w_q, u.w_s, u.w_b, u.out);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+        }.run;
+        const bundle = try affine_dequant.bundleForFormat(q4_g32);
+        const outputs = [_]harness.OutputPair{.{ .name = "out", .v1 = o1.gt, .v2 = o2.gt }};
+        try harness.runGpuMutantSuite(
+            Ctx,
+            allocator,
+            ctx,
+            "nax_bf16_affine_dequant_core_q4_g32",
+            bundle.fn_name_z,
+            bundle.msl_source.?,
+            bundle.math_mode,
+            &outputs,
+            &.{.{
+                .patch = .{
+                    .name = "affine_dequant_q4_bias_sign",
+                    .site_class = .sign_or_scale,
+                    .needle = "scale * static_cast<uint8_t>(w0 & 0x0fu) + bias,",
+                    .replacement = "scale * static_cast<uint8_t>(w0 & 0x0fu) - bias,",
+                },
+                .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+            }},
+            .{ .fmt = q4_g32, .w_q = w_q.t, .w_s = w_s.t, .w_b = w_b.t, .out = o2.t },
+            dispatch,
+        );
+        std.debug.print("  [MUTANT PASS] nax_bf16_affine_dequant_core_q4_g32 killed\n", .{});
+    }
 }
 
-fn runDqThinParityCase(ctx: *qs.Context, label: []const u8, fmt: AffineFormat, m: u32, n: u32, k: u32, seed: u64) !void {
+fn runDqFusedParityCase(ctx: *qs.Context, label: []const u8, fmt: AffineFormat, m: u32, n: u32, k: u32, seed: u64) !void {
     const w_cols = fmt.packedWordsPerRow(k);
     const g_cols = fmt.groupsPerRow(k);
+    const layout = try affine_matmul.dqFusedScratchLayout(m, n, k);
 
     var x = try allocInput(ctx, &.{ @intCast(m), @intCast(k) }, .bfloat16);
     defer x.deinit();
@@ -777,43 +908,138 @@ fn runDqThinParityCase(ctx: *qs.Context, label: []const u8, fmt: AffineFormat, m
 
     var dq_ref = try allocGuarded(ctx, &.{ @intCast(n), @intCast(k) }, .bfloat16, false);
     defer dq_ref.deinit();
-    var sc_f32 = try allocGuarded(ctx, &.{@intCast((@as(usize, n) * @as(usize, k) + 1) / 2)}, .float32, true);
+    var gemm_sc_ref: ?OwnedGuarded = null;
+    defer if (gemm_sc_ref) |*s| s.deinit();
+    if (layout.gemm_splitk_elems > 0) {
+        gemm_sc_ref = try allocInput(ctx, &.{@intCast(layout.gemm_splitk_elems)}, .float32);
+    }
+    const sc_f32_elems: usize = (layout.total_bytes + @sizeOf(f32) - 1) / @sizeOf(f32);
+    var sc_f32 = try allocGuarded(ctx, &.{@intCast(sc_f32_elems)}, .float32, true);
     defer sc_f32.deinit();
     var y_v1 = try allocGuarded(ctx, &.{ @intCast(m), @intCast(n) }, .bfloat16, false);
     defer y_v1.deinit();
     var y_v2 = try allocGuarded(ctx, &.{ @intCast(m), @intCast(n) }, .bfloat16, true);
     defer y_v2.deinit();
 
-    // Reference arm: Stock MLX affine_dequantize + Stock MLX thin NAX BF16 GEMM (`prefillDqGemm`)
+    // Reference arm: Stock MLX affine_dequantize + Stock MLX NAX BF16 GEMM (`prefillDqGemm`)
     const dq_pso = try compileStockDequantPso(ctx, fmt);
     {
+        try y_v1.gt.resetSentinel();
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         try encodeStockDequantWithPso(&enc, dq_pso, fmt, w_q.t, w_s.t, w_b.t, dq_ref.t, n, k);
         enc.memoryBarrierBuffers();
-        try qs.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, x.t, dq_ref.t, y_v1.t, null, true, .mlx);
+        try qs.mlx_nax_gemm.bf16GemmMlxNax(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            x.t,
+            dq_ref.t,
+            y_v1.t,
+            if (gemm_sc_ref) |s| s.t else null,
+            true,
+            .mlx,
+        );
         enc.end();
         _ = try cb.commitAndWait();
     }
 
-    // Production arm: `affine_matmul.encodeAffineMatmul` selecting `.qmm_dq_thin` with `rt_jit == 0`
+    // Production arm: `affine_matmul.encodeAffineMatmul` selecting `.qmm_dq_fused` with `rt_jit == 0`
     const jit_before = ctx.dev.runtimeCompileCount();
     var plan: affine_matmul.AffineMatmulPlan = undefined;
     {
+        try y_v2.gt.resetSentinelWith(.primary);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         plan = try affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, fmt, x.t, w_q.t, w_s.t, w_b.t, y_v2.t, sc_f32.t);
         enc.end();
         _ = try cb.commitAndWait();
+        if (plan.kind != .qmm_dq_fused) return error.UnexpectedScheduleKind;
+        const mis = try harness.assertGuardedEqualAndUntouched(y_v1.gt, y_v2.gt, label);
+        if (mis != 0) return error.ParityMismatch;
+    }
+    {
+        try y_v2.gt.resetSentinelWith(.alt);
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        plan = try affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, fmt, x.t, w_q.t, w_s.t, w_b.t, y_v2.t, sc_f32.t);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try assertBf16AltSentinelEqual(y_v1.gt, y_v2.gt, label);
     }
     const jit_after = ctx.dev.runtimeCompileCount();
-    if (plan.kind != .qmm_dq_thin) return error.UnexpectedScheduleKind;
     if (jit_after != jit_before) return error.UnexpectedRuntimeJit;
 
+    try verifyMatmulF64Oracle(fmt, x.slice(u16), w_q.slice(u32), w_s.slice(u16), w_b.slice(u16), y_v2.slice(u16), m, n, k);
+    std.debug.print("  [DQ-FUSED PARITY OK] {s} (Q{d}-G{d} M={d} N={d} K={d} sc={d}B): 0-ULP vs stock prefillDqGemm, f64=OK, rt_jit=0\n", .{
+        label, fmt.bits, fmt.group_size, m, n, k, plan.scratch_bytes,
+    });
+}
+
+fn runDqFusedFallbackParityCase(ctx: *qs.Context, label: []const u8, fmt: AffineFormat, m: u32, n: u32, k: u32, small_scratch_bytes: ?usize, seed: u64) !void {
+    const w_cols = fmt.packedWordsPerRow(k);
+    const g_cols = fmt.groupsPerRow(k);
+
+    var x = try allocInput(ctx, &.{ @intCast(m), @intCast(k) }, .bfloat16);
+    defer x.deinit();
+    var w_q = try allocInput(ctx, &.{ @intCast(n), @intCast(w_cols) }, .uint32);
+    defer w_q.deinit();
+    var w_s = try allocInput(ctx, &.{ @intCast(n), @intCast(g_cols) }, .bfloat16);
+    defer w_s.deinit();
+    var w_b = try allocInput(ctx, &.{ @intCast(n), @intCast(g_cols) }, .bfloat16);
+    defer w_b.deinit();
+    harness.fillDeterministicBf16(x.slice(u16), seed ^ 0x1111, 0.5);
+    fillDeterministicU32(w_q.slice(u32), seed ^ 0x2222);
+    harness.fillDeterministicBf16(w_s.slice(u16), seed ^ 0x3333, 0.02);
+    harness.fillDeterministicBf16(w_b.slice(u16), seed ^ 0x4444, 0.05);
+
+    var y_v1 = try allocGuarded(ctx, &.{ @intCast(m), @intCast(n) }, .bfloat16, false);
+    defer y_v1.deinit();
+    var y_v2 = try allocGuarded(ctx, &.{ @intCast(m), @intCast(n) }, .bfloat16, true);
+    defer y_v2.deinit();
+
+    var small_sc: ?OwnedGuarded = null;
+    defer if (small_sc) |*s| s.deinit();
+    if (small_scratch_bytes) |sb| {
+        small_sc = try allocInput(ctx, &.{@intCast(@max(sb / @sizeOf(f32), 1))}, .float32);
+    }
+
+    const stock_plan = try affine_matmul.planAffineMatmul(
+        affine_matmul.DeviceProfile.fromDevice(&ctx.dev),
+        fmt,
+        m,
+        n,
+        k,
+        x.t.byteOffset(),
+        w_q.t.byteOffset(),
+        null,
+    );
+    const stock_spec = stockSpecForPlan(stock_plan);
+    const stock_pso = try compileStockMatmulPso(ctx, &stock_spec);
+    {
+        try y_v1.gt.resetSentinel();
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try encodeStockMatmulWithPso(&enc, &stock_spec, stock_pso, null, x.t, w_q.t, w_s.t, w_b.t, y_v1.t, null, m, n, k);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const jit_before = ctx.dev.runtimeCompileCount();
+    var plan: affine_matmul.AffineMatmulPlan = undefined;
+    {
+        try y_v2.gt.resetSentinelWith(.primary);
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        plan = try affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, fmt, x.t, w_q.t, w_s.t, w_b.t, y_v2.t, if (small_sc) |s| s.t else null);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    if (plan.kind != stock_plan.kind) return error.UnexpectedScheduleKind;
+    if (ctx.dev.runtimeCompileCount() != jit_before) return error.UnexpectedRuntimeJit;
     const mis = try harness.assertGuardedEqualAndUntouched(y_v1.gt, y_v2.gt, label);
     if (mis != 0) return error.ParityMismatch;
-    try verifyMatmulF64Oracle(fmt, x.slice(u16), w_q.slice(u32), w_s.slice(u16), w_b.slice(u16), y_v2.slice(u16), m, n, k);
-    std.debug.print("  [DQ-THIN PARITY OK] {s}: 0-ULP vs stock prefillDqGemm, f64=OK, rt_jit=0\n", .{label});
+    std.debug.print("  [DQ-FUSED FALLBACK OK] {s} ({s}): 0-ULP vs stock, rt_jit=0\n", .{ label, @tagName(plan.kind) });
 }
 
 // ── Standard Per-Row Speed Gate (microbench_core via gpu_gate_harness.zig) ──
@@ -828,7 +1054,133 @@ const GateMatmulRow = struct {
     calls: f64,
 };
 
+fn runGateDqFusedRow(allocator: std.mem.Allocator, ctx: *qs.Context, row: GateMatmulRow, gate: *harness.SpeedGate, seed: u64) !void {
+    const w_cols = row.fmt.packedWordsPerRow(row.k);
+    const g_cols = row.fmt.groupsPerRow(row.k);
+    const prof = affine_matmul.DeviceProfile.fromDevice(&ctx.dev);
+    const layout = try affine_matmul.dqFusedScratchLayout(row.m, row.n, row.k);
+
+    var x = try allocInput(ctx, &.{ @intCast(row.m), @intCast(row.k) }, .bfloat16);
+    defer x.deinit();
+    var w_q = try allocInput(ctx, &.{ @intCast(row.n), @intCast(w_cols) }, .uint32);
+    defer w_q.deinit();
+    var w_s = try allocInput(ctx, &.{ @intCast(row.n), @intCast(g_cols) }, .bfloat16);
+    defer w_s.deinit();
+    var w_b = try allocInput(ctx, &.{ @intCast(row.n), @intCast(g_cols) }, .bfloat16);
+    defer w_b.deinit();
+    harness.fillDeterministicBf16(x.slice(u16), seed ^ 0x11, 0.5);
+    fillDeterministicU32(w_q.slice(u32), seed ^ 0x22);
+    harness.fillDeterministicBf16(w_s.slice(u16), seed ^ 0x33, 0.02);
+    harness.fillDeterministicBf16(w_b.slice(u16), seed ^ 0x44, 0.05);
+
+    var dq_ref = try allocGuarded(ctx, &.{ @intCast(row.n), @intCast(row.k) }, .bfloat16, false);
+    defer dq_ref.deinit();
+    var gemm_sc_ref: ?OwnedGuarded = null;
+    defer if (gemm_sc_ref) |*s| s.deinit();
+    if (layout.gemm_splitk_elems > 0) {
+        gemm_sc_ref = try allocInput(ctx, &.{@intCast(layout.gemm_splitk_elems)}, .float32);
+    }
+
+    var y1 = try allocGuarded(ctx, &.{ @intCast(row.m), @intCast(row.n) }, .bfloat16, false);
+    defer y1.deinit();
+    var y2 = try allocGuarded(ctx, &.{ @intCast(row.m), @intCast(row.n) }, .bfloat16, true);
+    defer y2.deinit();
+
+    const stock_plan = try affine_matmul.planAffineMatmul(prof, row.fmt, row.m, row.n, row.k, 0, 0, null);
+    const dq_plan = try affine_matmul.planAffineMatmul(prof, row.fmt, row.m, row.n, row.k, 0, 0, layout.total_bytes);
+    if (dq_plan.kind != .qmm_dq_fused) return error.UnexpectedScheduleKind;
+
+    var stock_sc: ?OwnedGuarded = null;
+    defer if (stock_sc) |*s| s.deinit();
+    if (stock_plan.scratch_bytes > 0) {
+        stock_sc = try allocInput(ctx, &.{@intCast(stock_plan.scratch_bytes / @sizeOf(f32))}, .float32);
+    }
+    const dq_sc_elems: usize = (layout.total_bytes + @sizeOf(f32) - 1) / @sizeOf(f32);
+    var dq_sc = try allocInput(ctx, &.{@intCast(dq_sc_elems)}, .float32);
+    defer dq_sc.deinit();
+
+    // 0-ULP parity vs stock affine_dequantize + bf16GemmMlxNax + independent f64 oracle first
+    const dq_pso = try compileStockDequantPso(ctx, row.fmt);
+    try y1.gt.resetSentinel();
+    try y2.gt.resetSentinel();
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try encodeStockDequantWithPso(&enc, dq_pso, row.fmt, w_q.t, w_s.t, w_b.t, dq_ref.t, row.n, row.k);
+        enc.memoryBarrierBuffers();
+        try qs.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, x.t, dq_ref.t, y1.t, if (gemm_sc_ref) |s| s.t else null, true, .mlx);
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const jit_before = ctx.dev.runtimeCompileCount();
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        const got_plan = try affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, row.fmt, x.t, w_q.t, w_s.t, w_b.t, y2.t, dq_sc.t);
+        if (got_plan.kind != .qmm_dq_fused) return error.UnexpectedScheduleKind;
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    if (ctx.dev.runtimeCompileCount() != jit_before) return error.UnexpectedRuntimeJit;
+    const mis = try harness.assertGuardedEqualAndUntouched(y1.gt, y2.gt, row.name);
+    if (mis != 0) return error.ParityMismatch;
+    try verifyMatmulF64Oracle(row.fmt, x.slice(u16), w_q.slice(u32), w_s.slice(u16), w_b.slice(u16), y2.slice(u16), row.m, row.n, row.k);
+
+    const stock_spec = stockSpecForPlan(stock_plan);
+    const stock_pso = try compileStockMatmulPso(ctx, &stock_spec);
+    const stock_acc: ?qs.Pipeline = if (stock_spec.split_k > 1) try compileStockAccumPso(ctx) else null;
+
+    const DqTimingCtx = struct {
+        ctx: *qs.Context,
+        spec: *const StockKernelSpec,
+        stock_pso: qs.Pipeline,
+        stock_acc: ?qs.Pipeline,
+        fmt: AffineFormat,
+        x: qs.Tensor,
+        wq: qs.Tensor,
+        ws: qs.Tensor,
+        wb: qs.Tensor,
+        y: qs.Tensor,
+        stock_sc: ?qs.Tensor,
+        dq_sc: qs.Tensor,
+        m: u32,
+        n: u32,
+        k: u32,
+
+        fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+            try encodeStockMatmulWithPso(enc, self.spec, self.stock_pso, self.stock_acc, self.x, self.wq, self.ws, self.wb, self.y, self.stock_sc, self.m, self.n, self.k);
+        }
+        fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
+            _ = try affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.fmt, self.x, self.wq, self.ws, self.wb, self.y, self.dq_sc);
+        }
+    };
+    const tctx: DqTimingCtx = .{
+        .ctx = ctx,
+        .spec = &stock_spec,
+        .stock_pso = stock_pso,
+        .stock_acc = stock_acc,
+        .fmt = row.fmt,
+        .x = x.t,
+        .wq = w_q.t,
+        .ws = w_s.t,
+        .wb = w_b.t,
+        .y = y2.t,
+        .stock_sc = if (stock_sc) |s| s.t else null,
+        .dq_sc = dq_sc.t,
+        .m = row.m,
+        .n = row.n,
+        .k = row.k,
+    };
+    // 0-ULP parity vs stock prefillDqGemm + f64 oracle verified above; old arm is stock affine_qmm_t_*.
+    _ = try harness.runStandardSpeedRow(allocator, gate, ctx, row.name, &tctx, DqTimingCtx.runOld, DqTimingCtx.runNew, &.{}, .{});
+}
+
 fn runGateMatmulRow(allocator: std.mem.Allocator, ctx: *qs.Context, row: GateMatmulRow, gate: *harness.SpeedGate, seed: u64) !void {
+    const prof = affine_matmul.DeviceProfile.fromDevice(&ctx.dev);
+    if (row.m >= affine_matmul.dqFusedRowFloor(prof, row.n, row.k)) {
+        return runGateDqFusedRow(allocator, ctx, row, gate, seed);
+    }
+
     const w_cols = row.fmt.packedWordsPerRow(row.k);
     const g_cols = row.fmt.groupsPerRow(row.k);
 
@@ -851,13 +1203,14 @@ fn runGateMatmulRow(allocator: std.mem.Allocator, ctx: *qs.Context, row: GateMat
     defer y2.deinit();
 
     const plan = try affine_matmul.planAffineMatmul(
-        affine_matmul.DeviceProfile.fromDevice(&ctx.dev),
+        prof,
         row.fmt,
         row.m,
         row.n,
         row.k,
         0,
         0,
+        null,
     );
     var sc1: ?OwnedGuarded = null;
     var sc2: ?OwnedGuarded = null;
@@ -1087,8 +1440,8 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
         // Stock's non-NAX split-K (N % 64 != 0): the served in_proj_a_b, hc_block_inject and shared_expert_gate shapes
         .{ .label = "q8_g64_m512_splitk_stock_in_proj_a_b", .fmt = q8_g64, .m = 512, .n = 32, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32", .check_f64 = true },
         .{ .label = "q8_g64_m16_splitk_stock_hc_block_inject", .fmt = q8_g64, .m = 16, .n = 4, .k = 8192, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32", .check_f64 = true },
-        .{ .label = "q8_g64_m512_splitk_stock_hc_block_inject", .fmt = q8_g64, .m = 512, .n = 4, .k = 8192, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
-        .{ .label = "q8_g64_m512_splitk_stock_shared_expert_gate", .fmt = q8_g64, .m = 512, .n = 1, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+        .{ .label = "q8_g64_m48_splitk_stock_hc_block_inject", .fmt = q8_g64, .m = 48, .n = 4, .k = 8192, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+        .{ .label = "q8_g64_m48_splitk_stock_shared_expert_gate", .fmt = q8_g64, .m = 48, .n = 1, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
         .{ .label = "q8_g64_m65_splitk_stock_n32", .fmt = q8_g64, .m = 65, .n = 32, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
         .{ .label = "q8_g64_m28_splitk_stock_n32_k4096", .fmt = q8_g64, .m = 28, .n = 32, .k = 4096, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
         // N % 64 != 0 with one partition left (513 column tiles): the TGP NAX kernels
@@ -1139,16 +1492,35 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
     try runEmbedGatherParityCase(&ctx, q6_g64, 1024, 8, 2048, true, 0xE006);
     try runEmbedGatherParityCase(&ctx, q4_g32, 1024, 8, 2048, true, 0xE007);
 
-    // Small-N long-prefill `.qmm_dq_thin` switch rows (0-ULP vs stock affine_dequantize + bf16GemmMlxNax)
-    try runDqThinParityCase(&ctx, "q8_g64_in_proj_ab_m4096", q8_g64, 4096, 32, 2048, 0xD001);
-    try runDqThinParityCase(&ctx, "q8_g64_hc_block_inject_m4096", q8_g64, 4096, 4, 8192, 0xD002);
-    try runDqThinParityCase(&ctx, "q8_g64_shared_exp_gate_m4096", q8_g64, 4096, 1, 2048, 0xD003);
-    try runDqThinParityCase(&ctx, "q8_g128_tiny_n32_m4096", q8_g128, 4096, 32, 2048, 0xD004);
+    // Generalized `.qmm_dq_fused` (`prefillDqGemm`) parity across Q8/Q6/Q4 and M=64..16K (0-ULP vs stock affine_dequantize + bf16GemmMlxNax)
+    const q4_g64: AffineFormat = .{ .bits = 4, .group_size = 64 };
+    try runDqFusedParityCase(&ctx, "q8_g64_shared_exp_gate_m64", q8_g64, 64, 1, 2048, 0xD001);
+    try runDqFusedParityCase(&ctx, "q8_g64_shared_exp_gate_m1024", q8_g64, 1024, 1, 2048, 0xD002);
+    try runDqFusedParityCase(&ctx, "q8_g64_shared_exp_gate_m16384", q8_g64, 16384, 1, 2048, 0xD003);
+    try runDqFusedParityCase(&ctx, "q8_g64_hc_block_inject_m64", q8_g64, 64, 4, 8192, 0xD004);
+    try runDqFusedParityCase(&ctx, "q8_g64_hc_block_inject_m1024", q8_g64, 1024, 4, 8192, 0xD005);
+    try runDqFusedParityCase(&ctx, "q8_g64_in_proj_ab_m2048", q8_g64, 2048, 32, 2048, 0xD006);
+    try runDqFusedParityCase(&ctx, "q8_g64_hc_mix_down_m2048_splitk", q8_g64, 2048, 256, 8192, 0xD007);
+    try runDqFusedParityCase(&ctx, "q8_g64_hc_mix_down_m8192", q8_g64, 8192, 256, 8192, 0xD008);
+    try runDqFusedParityCase(&ctx, "q8_g64_hc_mix_down_m16384", q8_g64, 16384, 256, 8192, 0xD009);
+    try runDqFusedParityCase(&ctx, "q8_g64_in_proj_z_m2048", q8_g64, 2048, 4096, 2048, 0xD00A);
+    try runDqFusedParityCase(&ctx, "q8_g64_in_proj_qkvz_m2048", q8_g64, 2048, 12288, 2048, 0xD00B);
+    try runDqFusedParityCase(&ctx, "q8_g64_in_proj_qkvz_m16384", q8_g64, 16384, 12288, 2048, 0xD00C);
+    try runDqFusedParityCase(&ctx, "q8_g128_shared_gate_up_m2048", q8_g128, 2048, 512, 2048, 0xD00D);
+    try runDqFusedParityCase(&ctx, "q6_g64_prefill_m2048", q6_g64, 2048, 512, 2048, 0xD00E);
+    try runDqFusedParityCase(&ctx, "q6_g64_tiny_n1_m1024", q6_g64, 1024, 1, 2048, 0xD00F);
+    try runDqFusedParityCase(&ctx, "q4_g64_prefill_m2048", q4_g64, 2048, 512, 2048, 0xD010);
+    try runDqFusedParityCase(&ctx, "q4_g32_prefill_m2048", q4_g32, 2048, 512, 2048, 0xD011);
+    try runDqFusedParityCase(&ctx, "q4_g32_tiny_n4_m64", q4_g32, 64, 4, 2048, 0xD012);
 
-    // Compiled GPU source mutants for MlxAffineEmbedGatherCore (Q8-G64 + Q6-G64) & MlxAffineDequantCore (Q8-G64)
+    // Graceful fallback when caller scratch is null or too small (0-ULP vs stock affine_qmm_t_nax)
+    try runDqFusedFallbackParityCase(&ctx, "q8_g64_in_proj_qkvz_m2048_null_sc", q8_g64, 2048, 12288, 2048, null, 0xD101);
+    try runDqFusedFallbackParityCase(&ctx, "q8_g64_in_proj_qkvz_m2048_32m_sc", q8_g64, 2048, 12288, 2048, 32 * 1024 * 1024, 0xD102);
+
+    // Compiled GPU source mutants for MlxAffineEmbedGatherCore (Q8/Q6) & MlxAffineDequantCore (Q8/Q6/Q4)
     try runCoreMutants(allocator, &ctx);
 
-    std.debug.print("[NAX-BF16 AFFINE PARITY] ALL {d} matmul + 4 dq_thin + 7 embed_gather + 3 GPU mutants PASS (0-ULP, rt_jit=0)\n", .{matmul_cases.len});
+    std.debug.print("[NAX-BF16 AFFINE PARITY] ALL {d} matmul + 18 dq_fused + 2 fallback + 7 embed_gather + 5 GPU mutants PASS (0-ULP, rt_jit=0)\n", .{matmul_cases.len});
 }
 
 /// oQ4e affine linears (Qwen4-35B-A3B-oQ4e pack safetensors headers): `(N, K)` and the number of
@@ -1242,6 +1614,90 @@ test "gpu-nax-bf16-affine-abba: standard speed gate vs MLX 0.33.0" {
     try harness.expectVisitedShapes(EXPECTED_ROWS, @as(usize, row_line));
     std.debug.print("[GATE-PARITY-SUMMARY] rows={d} parity_failures={d}\n", .{ row_line, parity_failures });
     const speed_result = gate.finish(EXPECTED_ROWS, "nax_bf16_oq4e_affine_vs_mlx");
+    try harness.doneSpeedGate();
+    speed_done = true;
+    if (parity_failures != 0) return error.ParityMismatch;
+    try speed_result;
+}
+
+/// Focused `-Dmicrobench` A/B speed gate for generalized `.qmm_dq_fused` (`prefillDqGemm`)
+/// across Qwen4 oQ4e prefill shapes (M = 1K, 2K, 8K, 16K) + Q6/Q4 vs stock `affine_qmm_t_*`.
+const DQ_FUSED_GATE_ROWS = [_]GateMatmulRow{
+    // N <= 4 tiny-N shapes across M = 1K, 2K, 8K, 16K (kills non-NAX split_k=16 at M=1K!)
+    .{ .row_line = 1, .name = "dq_q8_g64_shared_expert_gate_m1024_1x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1024, .n = 1, .k = 2048, .calls = 40 },
+    .{ .row_line = 2, .name = "dq_q8_g64_shared_expert_gate_m2048_1x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 1, .k = 2048, .calls = 40 },
+    .{ .row_line = 3, .name = "dq_q8_g64_shared_expert_gate_m8192_1x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 1, .k = 2048, .calls = 40 },
+    .{ .row_line = 4, .name = "dq_q8_g64_shared_expert_gate_m16384_1x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 1, .k = 2048, .calls = 40 },
+    .{ .row_line = 5, .name = "dq_q8_g64_hc_block_inject_m1024_4x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 1024, .n = 4, .k = 8192, .calls = 80 },
+    .{ .row_line = 6, .name = "dq_q8_g64_hc_block_inject_m2048_4x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 4, .k = 8192, .calls = 80 },
+    .{ .row_line = 7, .name = "dq_q8_g64_hc_block_inject_m8192_4x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 4, .k = 8192, .calls = 80 },
+    .{ .row_line = 8, .name = "dq_q8_g64_hc_block_inject_m16384_4x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 4, .k = 8192, .calls = 80 },
+    // Qwen4 oQ4e prefill shapes across M = 2K, 8K, 16K
+    .{ .row_line = 9, .name = "dq_q8_g64_in_proj_a_b_m2048_32x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 32, .k = 2048, .calls = 60 },
+    .{ .row_line = 10, .name = "dq_q8_g64_in_proj_a_b_m8192_32x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 32, .k = 2048, .calls = 60 },
+    .{ .row_line = 11, .name = "dq_q8_g64_in_proj_a_b_m16384_32x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 32, .k = 2048, .calls = 60 },
+    .{ .row_line = 12, .name = "dq_q8_g64_hc_mix_down_m2048_256x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 256, .k = 8192, .calls = 81 },
+    .{ .row_line = 13, .name = "dq_q8_g64_hc_mix_down_m8192_256x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 256, .k = 8192, .calls = 81 },
+    .{ .row_line = 14, .name = "dq_q8_g64_hc_mix_down_m16384_256x8192", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 256, .k = 8192, .calls = 81 },
+    .{ .row_line = 15, .name = "dq_q8_g64_hc_mix_up_m2048_8192x256", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 8192, .k = 256, .calls = 81 },
+    .{ .row_line = 16, .name = "dq_q8_g64_hc_mix_up_m8192_8192x256", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 8192, .k = 256, .calls = 81 },
+    .{ .row_line = 17, .name = "dq_q8_g64_hc_mix_up_m16384_8192x256", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 8192, .k = 256, .calls = 81 },
+    .{ .row_line = 18, .name = "dq_q8_g128_shared_gate_up_m2048_512x2048", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 2048, .n = 512, .k = 2048, .calls = 80 },
+    .{ .row_line = 19, .name = "dq_q8_g128_shared_gate_up_m8192_512x2048", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 8192, .n = 512, .k = 2048, .calls = 80 },
+    .{ .row_line = 20, .name = "dq_q8_g128_shared_gate_up_m16384_512x2048", .fmt = .{ .bits = 8, .group_size = 128 }, .m = 16384, .n = 512, .k = 2048, .calls = 80 },
+    .{ .row_line = 21, .name = "dq_q8_g64_in_proj_z_m2048_4096x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 4096, .k = 2048, .calls = 30 },
+    .{ .row_line = 22, .name = "dq_q8_g64_in_proj_z_m8192_4096x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 4096, .k = 2048, .calls = 30 },
+    .{ .row_line = 23, .name = "dq_q8_g64_in_proj_z_m16384_4096x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 4096, .k = 2048, .calls = 30 },
+    .{ .row_line = 24, .name = "dq_q8_g64_out_o_proj_m2048_2048x4096", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 2048, .k = 4096, .calls = 40 },
+    .{ .row_line = 25, .name = "dq_q8_g64_out_o_proj_m8192_2048x4096", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 2048, .k = 4096, .calls = 40 },
+    .{ .row_line = 26, .name = "dq_q8_g64_out_o_proj_m16384_2048x4096", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 2048, .k = 4096, .calls = 40 },
+    .{ .row_line = 27, .name = "dq_q8_g64_qkv_q_ple_key_m2048_8192x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 8192, .k = 2048, .calls = 41 },
+    .{ .row_line = 28, .name = "dq_q8_g64_qkv_q_ple_key_m8192_8192x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 8192, .k = 2048, .calls = 41 },
+    .{ .row_line = 29, .name = "dq_q8_g64_qkv_q_ple_key_m16384_8192x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 8192, .k = 2048, .calls = 41 },
+    .{ .row_line = 30, .name = "dq_q8_g64_in_proj_qkvz_m2048_12288x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 2048, .n = 12288, .k = 2048, .calls = 30 },
+    .{ .row_line = 31, .name = "dq_q8_g64_in_proj_qkvz_m8192_12288x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 8192, .n = 12288, .k = 2048, .calls = 30 },
+    .{ .row_line = 32, .name = "dq_q8_g64_in_proj_qkvz_m16384_12288x2048", .fmt = .{ .bits = 8, .group_size = 64 }, .m = 16384, .n = 12288, .k = 2048, .calls = 30 },
+    // Q6-G64 and Q4-G64/G32 prefill coverage
+    .{ .row_line = 33, .name = "dq_q6_g64_prefill_m2048_4096x2048", .fmt = .{ .bits = 6, .group_size = 64 }, .m = 2048, .n = 4096, .k = 2048, .calls = 1 },
+    .{ .row_line = 34, .name = "dq_q6_g64_prefill_m8192_4096x2048", .fmt = .{ .bits = 6, .group_size = 64 }, .m = 8192, .n = 4096, .k = 2048, .calls = 1 },
+    .{ .row_line = 35, .name = "dq_q4_g64_prefill_m2048_4096x2048", .fmt = .{ .bits = 4, .group_size = 64 }, .m = 2048, .n = 4096, .k = 2048, .calls = 1 },
+    .{ .row_line = 36, .name = "dq_q4_g64_prefill_m8192_4096x2048", .fmt = .{ .bits = 4, .group_size = 64 }, .m = 8192, .n = 4096, .k = 2048, .calls = 1 },
+    .{ .row_line = 37, .name = "dq_q4_g32_prefill_m2048_4096x2048", .fmt = .{ .bits = 4, .group_size = 32 }, .m = 2048, .n = 4096, .k = 2048, .calls = 1 },
+    .{ .row_line = 38, .name = "dq_q4_g32_prefill_m8192_4096x2048", .fmt = .{ .bits = 4, .group_size = 32 }, .m = 8192, .n = 4096, .k = 2048, .calls = 1 },
+};
+
+test "gpu-nax-bf16-dq-fused-abba: prefillDqGemm M=1K..16K A/B speed gate vs stock affine_qmm" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
+    for (nax_bf16.allServedBundles()) |b| {
+        _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, b);
+    }
+
+    var gate: harness.SpeedGate = .{};
+    var parity_failures: usize = 0;
+    var visited: usize = 0;
+
+    for (DQ_FUSED_GATE_ROWS) |row| {
+        visited += 1;
+        runGateDqFusedRow(allocator, &ctx, row, &gate, 0xC000 + @as(u64, row.row_line) * 31) catch |err| switch (err) {
+            error.ParityMismatch => {
+                std.debug.print("  [DQ-GATE-PARITY-FAIL] L{d} {s}\n", .{ row.row_line, row.name });
+                _ = gate.recordParityFailure(row.name);
+                parity_failures += 1;
+            },
+            else => return err,
+        };
+    }
+
+    try harness.expectVisitedShapes(DQ_FUSED_GATE_ROWS.len, visited);
+    std.debug.print("[DQ-FUSED-GATE-SUMMARY] rows={d} parity_failures={d}\n", .{ visited, parity_failures });
+    const speed_result = gate.finish(DQ_FUSED_GATE_ROWS.len, "nax_bf16_dq_fused_vs_stock_qmm");
     try harness.doneSpeedGate();
     speed_done = true;
     if (parity_failures != 0) return error.ParityMismatch;
