@@ -13,6 +13,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const gen = @import("turbonax_fusion_generated");
+const fc_pipeline = @import("fc_pipeline");
 const graphs = @import("ple_ext_graphs.zig");
 const common = @import("common.zig");
 
@@ -208,6 +209,14 @@ fn checkGnSep(f: *const op_contract.Facts(GnSepArg), meta: GnSepMeta) op_contrac
     };
 }
 
+fn gnFnConstants(hc: u32, hidden: u32, eps_bits: u32) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putInt32(0, @intCast(hc));
+    try fc.putInt32(1, @intCast(hidden));
+    try fc.putUint32(2, eps_bits);
+    return fc;
+}
+
 pub fn encodePleGateNormUnjoinedWithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -221,13 +230,12 @@ pub fn encodePleGateNormUnjoinedWithPso(
     const v = try op_contract.validate(&GN_SEP_CONTRACT, .metal, &facts, .{ .hc = spec.hc, .hidden = spec.hidden, .eps = spec.eps });
     const d = v.dims;
     const row = GN_SEP_TABLE[d.table_idx];
-    if (pso.kernel_id != op_contract.kernelId(row.bundle.fn_name_z)) return error.UnvalidatedDispatch;
-    if (pso.simd_width != 32 or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
+    const expected_fc = try gnFnConstants(d.hc, d.hidden, d.eps_bits);
+    try fc_pipeline.bindChecked(enc, v.ticket(), row.bundle, pso, &expected_fc, TG_THREADS);
 
     const p = graphs.PleExtMRowsParams{ .m_rows = d.m_rows };
     const grid = gateNormGrid(d.hc, d.m_rows);
     const tg = [3]u32{ TG_THREADS, 1, 1 };
-    try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(spec.key_in, GN_SEP_SLOTS.key_in);
     try enc.setTensorReadOnly(spec.val_in, GN_SEP_SLOTS.val_in);
     try enc.setTensorReadOnly(spec.stream_in, GN_SEP_SLOTS.stream_in);
@@ -260,13 +268,9 @@ pub fn encodePleGateNormUnjoined(
     });
     const v = try op_contract.validate(&GN_SEP_CONTRACT, .metal, &facts, .{ .hc = spec.hc, .hidden = spec.hidden, .eps = spec.eps });
     const d = v.dims;
-    var fc: qs.FnConstants = .{};
-    try fc.putInt32(0, @intCast(d.hc));
-    try fc.putInt32(1, @intCast(d.hidden));
-    try fc.putUint32(2, d.eps_bits);
+    const fc = try gnFnConstants(d.hc, d.hidden, d.eps_bits);
     const row = GN_SEP_TABLE[d.table_idx];
-    const target = row.bundle.sourceFor(dev.vt.kind) orelse return error.UnsupportedOperation;
-    const pso = try cache.getOrCompileStaticFc(dev, target.lang, target.src, row.bundle.fn_name_z, row.bundle.math_mode, &fc);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, row.bundle, &fc);
     return encodePleGateNormUnjoinedWithPso(enc, pso, spec);
 }
 
@@ -427,13 +431,12 @@ pub fn encodePleGateNormV2WithPso(
     const v = try op_contract.validate(&GN_V2_CONTRACT, .metal, &facts, .{ .hc = spec.hc, .hidden = spec.hidden, .eps = spec.eps });
     const d = v.dims;
     const row = GN_V2_TABLE[d.table_idx];
-    if (pso.kernel_id != op_contract.kernelId(row.bundle.fn_name_z)) return error.UnvalidatedDispatch;
-    if (pso.simd_width != 32 or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
+    const expected_fc = try gnFnConstants(d.hc, d.hidden, d.eps_bits);
+    try fc_pipeline.bindChecked(enc, v.ticket(), row.bundle, pso, &expected_fc, TG_THREADS);
 
     const p = graphs.PleExtMRowsParams{ .m_rows = d.m_rows };
     const grid = gateNormGrid(d.hc, d.m_rows);
     const tg = [3]u32{ TG_THREADS, 1, 1 };
-    try enc.bindPipeline(v.ticket(), pso);
     if (d.has_write) {
         try enc.setTensorReadOnly(spec.j_out, GN_V2_WR_SLOTS.j_out);
         try enc.setTensorReadOnly(spec.stream_in, GN_V2_WR_SLOTS.stream_in);
@@ -480,13 +483,9 @@ pub fn encodePleGateNormV2(
     });
     const v = try op_contract.validate(&GN_V2_CONTRACT, .metal, &facts, .{ .hc = spec.hc, .hidden = spec.hidden, .eps = spec.eps });
     const d = v.dims;
-    var fc: qs.FnConstants = .{};
-    try fc.putInt32(0, @intCast(d.hc));
-    try fc.putInt32(1, @intCast(d.hidden));
-    try fc.putUint32(2, d.eps_bits);
+    const fc = try gnFnConstants(d.hc, d.hidden, d.eps_bits);
     const row = GN_V2_TABLE[d.table_idx];
-    const target = row.bundle.sourceFor(dev.vt.kind) orelse return error.UnsupportedOperation;
-    const pso = try cache.getOrCompileStaticFc(dev, target.lang, target.src, row.bundle.fn_name_z, row.bundle.math_mode, &fc);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, row.bundle, &fc);
     return encodePleGateNormV2WithPso(enc, pso, spec);
 }
 
@@ -647,6 +646,15 @@ fn bindC2Variant(comptime idx: usize, enc: *qs.Encoder, spec: PleDilatedConvOutO
     try enc.setValue(graphs.PleExtSeqLenParams, p, comptime common.paramsSlot(root));
 }
 
+fn convFnConstants(c_tot: u32, state_len: u32, k_size: u32, dilation: u32) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putInt32(3, @intCast(c_tot));
+    try fc.putInt32(4, @intCast(state_len));
+    try fc.putInt32(5, @intCast(k_size));
+    try fc.putInt32(6, @intCast(dilation));
+    return fc;
+}
+
 pub fn encodePleDilatedConvOutOnlyWithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -662,13 +670,12 @@ pub fn encodePleDilatedConvOutOnlyWithPso(
     const v = try op_contract.validate(&C2_CONTRACT, .metal, &facts, .{ .k_size = spec.k_size, .dilation = spec.dilation });
     const d = v.dims;
     const row = C2_TABLE[d.table_idx];
-    if (pso.kernel_id != op_contract.kernelId(row.bundle.fn_name_z)) return error.UnvalidatedDispatch;
-    if (pso.simd_width != 32 or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
+    const expected_fc = try convFnConstants(d.c_tot, d.state_len, d.k_size, d.dilation);
+    try fc_pipeline.bindChecked(enc, v.ticket(), row.bundle, pso, &expected_fc, TG_THREADS);
 
     const p = graphs.PleExtSeqLenParams{ .seq_len = d.seq_len };
     const grid = c2Grid(d.c_tot, d.seq_len, d.batch);
     const tg = [3]u32{ TG_THREADS, 1, 1 };
-    try enc.bindPipeline(v.ticket(), pso);
     switch (d.table_idx) {
         0 => try bindC2Variant(0, enc, spec, &p),
         1 => try bindC2Variant(1, enc, spec, &p),
@@ -703,14 +710,9 @@ pub fn encodePleDilatedConvOutOnly(
     });
     const v = try op_contract.validate(&C2_CONTRACT, .metal, &facts, .{ .k_size = spec.k_size, .dilation = spec.dilation });
     const d = v.dims;
-    var fc: qs.FnConstants = .{};
-    try fc.putInt32(3, @intCast(d.c_tot));
-    try fc.putInt32(4, @intCast(d.state_len));
-    try fc.putInt32(5, @intCast(d.k_size));
-    try fc.putInt32(6, @intCast(d.dilation));
+    const fc = try convFnConstants(d.c_tot, d.state_len, d.k_size, d.dilation);
     const row = C2_TABLE[d.table_idx];
-    const target = row.bundle.sourceFor(dev.vt.kind) orelse return error.UnsupportedOperation;
-    const pso = try cache.getOrCompileStaticFc(dev, target.lang, target.src, row.bundle.fn_name_z, row.bundle.math_mode, &fc);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, row.bundle, &fc);
     return encodePleDilatedConvOutOnlyWithPso(enc, pso, spec);
 }
 
@@ -869,13 +871,12 @@ pub fn encodePleDilatedConvV2WithPso(
     const v = try op_contract.validate(&C4_CONTRACT, .metal, &facts, .{ .k_size = spec.k_size, .dilation = spec.dilation });
     const d = v.dims;
     const row = C4_TABLE[d.table_idx];
-    if (pso.kernel_id != op_contract.kernelId(row.bundle.fn_name_z)) return error.UnvalidatedDispatch;
-    if (pso.simd_width != 32 or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
+    const expected_fc = try convFnConstants(d.c_tot, d.state_len, d.k_size, d.dilation);
+    try fc_pipeline.bindChecked(enc, v.ticket(), row.bundle, pso, &expected_fc, TG_THREADS);
 
     const p = graphs.PleExtSeqLenParams{ .seq_len = d.seq_len };
     const grid = c4Grid(d.c_tot, d.seq_len, d.dilation, d.batch);
     const tg = [3]u32{ TG_THREADS, 1, 1 };
-    try enc.bindPipeline(v.ticket(), pso);
     if (d.has_prev) {
         try enc.setTensorReadOnly(spec.gvn, C4_P_SLOTS.gvn);
         try enc.setTensorReadOnly(spec.stream_gv, C4_P_SLOTS.stream_gv);
@@ -915,14 +916,9 @@ pub fn encodePleDilatedConvV2(
     });
     const v = try op_contract.validate(&C4_CONTRACT, .metal, &facts, .{ .k_size = spec.k_size, .dilation = spec.dilation });
     const d = v.dims;
-    var fc: qs.FnConstants = .{};
-    try fc.putInt32(3, @intCast(d.c_tot));
-    try fc.putInt32(4, @intCast(d.state_len));
-    try fc.putInt32(5, @intCast(d.k_size));
-    try fc.putInt32(6, @intCast(d.dilation));
+    const fc = try convFnConstants(d.c_tot, d.state_len, d.k_size, d.dilation);
     const row = C4_TABLE[d.table_idx];
-    const target = row.bundle.sourceFor(dev.vt.kind) orelse return error.UnsupportedOperation;
-    const pso = try cache.getOrCompileStaticFc(dev, target.lang, target.src, row.bundle.fn_name_z, row.bundle.math_mode, &fc);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, row.bundle, &fc);
     return encodePleDilatedConvV2WithPso(enc, pso, spec);
 }
 
@@ -1055,6 +1051,13 @@ fn bindC6Variant(comptime idx: usize, enc: *qs.Encoder, spec: PleCommitBatchSpec
     try enc.setValue(graphs.PleExtWLenParams, p, comptime common.paramsSlot(root));
 }
 
+fn commitFnConstants(c_tot: u32, state_len: u32) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putInt32(3, @intCast(c_tot));
+    try fc.putInt32(4, @intCast(state_len));
+    return fc;
+}
+
 pub fn encodePleCommitBatchWithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -1069,13 +1072,12 @@ pub fn encodePleCommitBatchWithPso(
     const v = try op_contract.validate(&C6_CONTRACT, .metal, &facts, .{ .path_pack = spec.path_pack });
     const d = v.dims;
     const row = C6_TABLE[d.table_idx];
-    if (pso.kernel_id != op_contract.kernelId(row.bundle.fn_name_z)) return error.UnvalidatedDispatch;
-    if (pso.simd_width != 32 or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
+    const expected_fc = try commitFnConstants(d.c_tot, d.state_len);
+    try fc_pipeline.bindChecked(enc, v.ticket(), row.bundle, pso, &expected_fc, TG_THREADS);
 
     const p = graphs.PleExtWLenParams{ .w_len = d.w_len };
     const grid = c6Grid(d.c_tot, d.state_len, d.batch);
     const tg = [3]u32{ TG_THREADS, 1, 1 };
-    try enc.bindPipeline(v.ticket(), pso);
     switch (d.table_idx) {
         0 => try bindC6Variant(0, enc, spec, &p),
         1 => try bindC6Variant(1, enc, spec, &p),
@@ -1109,12 +1111,9 @@ pub fn encodePleCommitBatch(
     });
     const v = try op_contract.validate(&C6_CONTRACT, .metal, &facts, .{ .path_pack = spec.path_pack });
     const d = v.dims;
-    var fc: qs.FnConstants = .{};
-    try fc.putInt32(3, @intCast(d.c_tot));
-    try fc.putInt32(4, @intCast(d.state_len));
+    const fc = try commitFnConstants(d.c_tot, d.state_len);
     const row = C6_TABLE[d.table_idx];
-    const target = row.bundle.sourceFor(dev.vt.kind) orelse return error.UnsupportedOperation;
-    const pso = try cache.getOrCompileStaticFc(dev, target.lang, target.src, row.bundle.fn_name_z, row.bundle.math_mode, &fc);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, row.bundle, &fc);
     return encodePleCommitBatchWithPso(enc, pso, spec);
 }
 

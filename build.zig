@@ -307,6 +307,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
+    const fc_pipeline_mod = b.createModule(.{
+        .root_source_file = b.path("groups/common/fc_pipeline.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
 
     const nax_int8_mod = b.addModule("turbonax_nax_int8", .{
         .root_source_file = b.path("groups/nax_int8/src/root.zig"),
@@ -316,6 +322,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const qsa_mod = b.addModule("turbonax_qsa", .{
@@ -346,6 +353,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const dense_int8_mod = b.addModule("turbonax_dense_int8", .{
@@ -356,6 +364,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const quant_mod = b.addModule("turbonax_quant", .{
@@ -368,6 +377,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "hint8_format", .module = hint8_format_mod },
             .{ .name = "sign_lut", .module = sign_lut_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const dflash2_mod = b.addModule("turbonax_dflash2", .{
@@ -388,6 +398,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const gemm_gather_mod = b.addModule("turbonax_gemm_gather", .{
@@ -419,6 +430,7 @@ pub fn build(b: *std.Build) void {
     const v2_step = b.step("v2-test", "Run PR 1 host tests, served-dispatch table check/self-test, and Metal 4.0 AIR lint");
     inline for (.{
         .{ "sign_lut", sign_lut_mod },
+        .{ "fc_pipeline", fc_pipeline_mod },
         .{ "hint8_format", hint8_format_mod },
         .{ "w8a8_block_f64", w8a8_block_f64_mod },
         .{ "retrofit", retrofit_mod },

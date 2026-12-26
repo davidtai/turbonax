@@ -1030,4 +1030,5 @@ test "gpu-ple-ext-abba: standard -Dmicrobench paired speed gate (12 served Qwen4
     }
 
     try gate.finish(12, "ple_ext");
+    try harness.doneSpeedGate();
 }

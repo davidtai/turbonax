@@ -306,10 +306,11 @@ struct PleConvWRegK4 {
 
     template <typename Bindings>
     QS_DEVICE QS_FORCEINLINE void preload(QS_CONST_REF(Bindings) b, qs_u32 c0, qs_u32 k_size) {
-        const device bfloat* p0 = b.qs__op_conv_w + ((size_t)c0 + 0ul) * (size_t)k_size;
-        const device bfloat* p1 = b.qs__op_conv_w + ((size_t)c0 + 1ul) * (size_t)k_size;
-        const device bfloat* p2 = b.qs__op_conv_w + ((size_t)c0 + 2ul) * (size_t)k_size;
-        const device bfloat* p3 = b.qs__op_conv_w + ((size_t)c0 + 3ul) * (size_t)k_size;
+        const device bfloat* cw = reinterpret_cast<const device bfloat*>(b.qs__op_conv_w);
+        const device bfloat* p0 = cw + ((size_t)c0 + 0ul) * (size_t)k_size;
+        const device bfloat* p1 = cw + ((size_t)c0 + 1ul) * (size_t)k_size;
+        const device bfloat* p2 = cw + ((size_t)c0 + 2ul) * (size_t)k_size;
+        const device bfloat* p3 = cw + ((size_t)c0 + 3ul) * (size_t)k_size;
 #pragma clang loop unroll(full)
         for (int k = 0; k < 4; ++k) {
             if (qs_u32(k) < k_size) {
