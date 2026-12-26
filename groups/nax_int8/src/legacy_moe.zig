@@ -647,6 +647,7 @@ fn validateRegdirS2Dims(
     const n_out = graphs.SUPPORTED_K_OUT;
     const kg = k_in / 256;
     const pairs = try op_contract.checkedPosDimU32(aqf.shape[0]);
+    if (@as(u64, pairs) * k_in > std.math.maxInt(u32)) return error.InvalidShape;
     const n_exp = try op_contract.checkedPosDimU32(wqf.shape[0]);
     if (aqf.shape[1] != k_in or asf.shape[0] != kg or asf.shape[1] != pairs) return error.InvalidShape;
     if (wqf.shape[1] != n_out or wqf.shape[2] != k_in / 2) return error.InvalidShape;

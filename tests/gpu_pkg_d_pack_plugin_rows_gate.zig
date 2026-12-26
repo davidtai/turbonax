@@ -31,6 +31,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const hc = @import("turbonax_hc");
 const qsa = @import("turbonax_qsa");
 const nax_int8 = @import("turbonax_nax_int8");
@@ -84,7 +85,7 @@ fn servedMathModeChecked(base_name: []const u8, v2_mode: qs.MathMode) !qs.MathMo
 }
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -103,9 +104,9 @@ fn compileV1(
     header: []const u8,
     ins: []const qs.Tensor,
     outs: []const qs.Tensor,
-    targs: []const qs.custom_kernel.TemplateBinding,
+    targs: []const qmlx.custom_kernel.TemplateBinding,
 ) !V1Compiled {
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = name,
         .input_names = in_names,
         .output_names = out_names,
@@ -114,7 +115,7 @@ fn compileV1(
         .atomic_outputs = false,
         .math_mode = math_mode,
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, targs);
     errdefer gen.deinit(allocator);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = gen.fn_name_z,
@@ -134,7 +135,7 @@ fn dispatchV1Once(
 ) !void {
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, grid_threads, tg_threads, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, grid_threads, tg_threads, null);
     enc.end();
     _ = try cb.commitAndWait();
 }
@@ -632,7 +633,7 @@ const V1DispatchCtx = struct {
 };
 
 fn v1DispatchCb(ctx: *qs.Context, enc: *qs.Encoder, d: V1DispatchCtx) !void {
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, enc, d.v1.pso, d.v1.gen.shape_infos, d.ins, d.outs, d.grid, d.tg, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, enc, d.v1.pso, d.v1.gen.shape_infos, d.ins, d.outs, d.grid, d.tg, null);
 }
 
 // ============================================================================
@@ -760,7 +761,7 @@ fn runHcSmallMNormQuant(
         n_out += 1;
     }
 
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "HC", .value = .{ .int = 4 } },
         .{ .name = "HIDDEN", .value = .{ .int = 2048 } },
         .{ .name = "EPS_BITS", .value = .{ .int = 897988541 } },
@@ -865,7 +866,7 @@ fn runHcSmallMDownSplitK(
     defer allocator.free(hdr);
     const ins = [_]qs.Tensor{ xq, xs, down_q, down_s };
     const outs = [_]qs.Tensor{dp_v1.view};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "K", .value = .{ .int = 8192 } },
         .{ .name = "BM", .value = .{ .int = @intCast(bm) } },
         .{ .name = "BN", .value = .{ .int = 32 } },
@@ -1078,7 +1079,7 @@ fn runHcNormRotDown(
     const out_names: []const []const u8 = if (with_write) &.{ "h_next", "n4", "down_part", "inj_part" } else &.{ "n4", "down_part", "inj_part" };
     const kname = if (with_write) "tnx_hc_norm_rot_down_write" else "tnx_hc_norm_rot_down";
 
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "HC", .value = .{ .int = 4 } },
         .{ .name = "HIDDEN", .value = .{ .int = 2048 } },
         .{ .name = "N_DOWN", .value = .{ .int = 256 } },
@@ -1202,7 +1203,7 @@ fn runHcSiluRotUpMix2(
     const out_names: []const []const u8 = if (with_inj) &.{ "mixed", "inj" } else &.{"mixed"};
     const kname = if (with_inj) "tnx_hc_silu_rot_up_mix2_inj" else "tnx_hc_silu_rot_up_mix2";
 
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "UP_VEC", .value = .{ .int = 1 } },
         .{ .name = "UP_JHS", .value = .{ .int = 1 } },
         .{ .name = "NSG", .value = .{ .int = 8 } },
@@ -1299,7 +1300,7 @@ fn runHcUpMixPrefillFromHDbRule7(
     defer allocator.free(hdr);
     const ins = [_]qs.Tensor{ act_q, act_s, up_q, up_s, h_cur, norm_w, inv_rms };
     const outs = [_]qs.Tensor{mix_v1.view};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "HC", .value = .{ .int = 4 } },
         .{ .name = "HIDDEN", .value = .{ .int = 2048 } },
         .{ .name = "BM", .value = .{ .int = 64 } },
@@ -1478,7 +1479,7 @@ fn runQsaPrefillQkvPrep(
 
     const ins = [_]qs.Tensor{ q_proj, k_proj, v_proj, qw, kw, params_arr };
     const outs = [_]qs.Tensor{ oq_v1.view, ok_v1.view, ov_v1.view };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "QT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "KT", .value = .{ .dtype = .bfloat16 } },
@@ -1646,7 +1647,7 @@ fn runQsaSmallSParts(
     defer allocator.free(hdr_v1);
     const ins = [_]qs.Tensor{ q, k, v, blocks, params_arr };
     const outs = [_]qs.Tensor{ pacc_v1.view, pml_v1.view };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "NSG", .value = .{ .int = 1 } },
         .{ .name = "BK", .value = .{ .int = 16 } },
@@ -1848,7 +1849,7 @@ fn runQsaTreeDecodeParts(
     defer allocator.free(hdr_v1);
     const ins = [_]qs.Tensor{ q, hk_t, hv_t, nk_t, nv_t, blocks, anc_mask, params_arr };
     const outs = [_]qs.Tensor{ pacc_v1.view, pml_v1.view };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "GQA", .value = .{ .int = 8 } },
         .{ .name = "CH", .value = .{ .int = @intCast(ch) } },
@@ -1953,7 +1954,7 @@ fn runQsaSelectSplitPair(
 
     const loc_ins = [_]qs.Tensor{ scores, params_arr };
     const loc_outs = [_]qs.Tensor{loc_v1.view};
-    const loc_targs = [_]qs.custom_kernel.TemplateBinding{
+    const loc_targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .float32 } },
         .{ .name = "TGS", .value = .{ .int = 512 } },
         .{ .name = "K", .value = .{ .int = 512 } },
@@ -1965,7 +1966,7 @@ fn runQsaSelectSplitPair(
 
     const mrg_ins = [_]qs.Tensor{ scores, loc_v1.view };
     const mrg_outs = [_]qs.Tensor{mrg_v1.view};
-    const mrg_targs = [_]qs.custom_kernel.TemplateBinding{
+    const mrg_targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .float32 } },
         .{ .name = "TGS", .value = .{ .int = 1024 } },
         .{ .name = "K", .value = .{ .int = 512 } },
@@ -2109,7 +2110,7 @@ fn runQsaDenseCausalNaxI8Paired(
     defer allocator.free(hdr_v1);
     const ins = [_]qs.Tensor{ q_q, q_s, k_q, k_s, v_q, vm, params_arr };
     const outs = [_]qs.Tensor{out_v1.view};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "GQA", .value = .{ .int = 8 } },
         .{ .name = "K27_MODE", .value = .{ .int = 0 } },
@@ -2182,7 +2183,7 @@ fn runMoeAddSharedGate(
 
     const ins = [_]qs.Tensor{ routed, shared, gate };
     const outs = [_]qs.Tensor{out_v1.view};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "RT_T", .value = .{ .dtype = .float32 } },
         .{ .name = "SH_T", .value = .{ .dtype = .bfloat16 } },
@@ -2252,7 +2253,7 @@ fn runMoeGatherX(
 
     const ins = [_]qs.Tensor{ xq, xs, rmap };
     const outs = [_]qs.Tensor{ xqs_v1.view, xss_v1.view };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "K", .value = .{ .int = 2048 } },
         .{ .name = "KG", .value = .{ .int = 8 } },
         .{ .name = "M_ROWS", .value = .{ .int = @intCast(m_rows) } },
@@ -2329,7 +2330,7 @@ fn runMoeSwigluQuant(
     defer allocator.free(hdr);
     const ins = [_]qs.Tensor{y1};
     const outs = [_]qs.Tensor{ aq_v1.view, as_v1.view };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "IN_T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "INTER", .value = .{ .int = 512 } },
         .{ .name = "H", .value = .{ .int = 256 } },
@@ -2445,7 +2446,7 @@ fn runMoeCoopStage1PreB256(
     defer allocator.free(hdr);
     const ins = [_]qs.Tensor{ xq, w_gu, xs, ws_gu, tiles, tcount };
     const outs = [_]qs.Tensor{ aq_v1.view, as_v1.view };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "K", .value = .{ .int = 2048 } },
         .{ .name = "INTER", .value = .{ .int = 512 } },
         .{ .name = "TILE_X", .value = .{ .int = 0 } },
@@ -2561,7 +2562,7 @@ fn runHint4lRegdirectS1(
     defer allocator.free(hdr);
     const ins = [_]qs.Tensor{ xq, w_q, w_m, xs, ws, tiles, tile_meta, rmap };
     const outs = [_]qs.Tensor{out_v1.view};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "K", .value = .{ .int = 2048 } },
         .{ .name = "INTER", .value = .{ .int = 512 } },
         .{ .name = "TILE_BM_T", .value = .{ .int = 32 } },
@@ -2671,7 +2672,7 @@ fn runHint4lRegdirectS2(
     defer allocator.free(hdr);
     const ins = [_]qs.Tensor{ act_q, w_dn_q, w_dn_m, act_s, ws_dn, tiles, tile_meta, sorted_pair, scores };
     const outs = [_]qs.Tensor{out_v1.view};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "K_IN", .value = .{ .int = 512 } },
         .{ .name = "N_OUT", .value = .{ .int = 2048 } },
         .{ .name = "TILE_BM_T", .value = .{ .int = 32 } },
@@ -3951,7 +3952,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
                     .pacc = x.pa.facts(),
                     .pml = x.pm.facts(),
                 });
-                const ticket = (try qs.op_contract.validate(&qsa.legacy_qsa.SMALL_S_PARTS_CONTRACT, .metal, &facts, .{ .ratio = 4, .scale = 1.0 / 16.0 })).ticket();
+                const ticket = (try qs.op_contract.validate(&qsa.legacy_qsa.SMALL_S_PARTS_CONTRACT, .metal, &facts, .{ .offset = @intCast(k_len - q_len), .ratio = 4, .scale = 1.0 / 16.0 })).ticket();
                 var cb = try c.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
                 try enc.bindPipeline(ticket, pso);

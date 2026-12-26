@@ -259,7 +259,7 @@ pub const SmallSPartsSpec = struct {
 };
 
 pub const SmallSPartsArg = enum(u8) { q, k, v, blocks, pacc, pml };
-pub const SmallSPartsOpts = struct { ratio: u32, scale: f32 };
+pub const SmallSPartsOpts = struct { offset: i32, ratio: u32, scale: f32 };
 pub const SmallSPartsDims = struct {
     q_len: u32,
     hq: u32,
@@ -296,6 +296,8 @@ fn validateSmallSPartsDims(
     const hk = try op_contract.checkedPosDimU32(kf.shape[1]);
     const k_len = try op_contract.checkedPosDimU32(kf.shape[2]);
     const kb = try op_contract.checkedPosDimU32(bf.shape[2]);
+    if (q_len > 16 or k_len < q_len) return error.InvalidShape;
+    if (@as(i64, opts.offset) != @as(i64, k_len) - @as(i64, q_len)) return error.InvalidShape;
     if ((hq % hk) != 0 or hq / hk > 8) return error.InvalidShape;
     if (qf.shape[3] != lg.HEAD_DIM or kf.shape[3] != lg.HEAD_DIM or vf.shape[3] != lg.HEAD_DIM) return error.InvalidShape;
     if (vf.shape[1] != hk or vf.shape[2] != k_len or bf.shape[1] != q_len) return error.InvalidShape;
@@ -363,7 +365,7 @@ pub fn encodeSmallSParts(
         .pacc = spec.pacc.facts(),
         .pml = spec.pml.facts(),
     });
-    const v = try op_contract.validate(&SMALL_S_PARTS_CONTRACT, .metal, &facts, .{ .ratio = spec.ratio, .scale = spec.scale });
+    const v = try op_contract.validate(&SMALL_S_PARTS_CONTRACT, .metal, &facts, .{ .offset = spec.offset, .ratio = spec.ratio, .scale = spec.scale });
     const bundle: qs.KernelBundle = .{
         .fn_name_z = fusion_gen.qsa_small_s_parts_bf16_nsg1_bk16_ns16_metal_fn,
         .msl_source = fusion_gen.qsa_small_s_parts_bf16_nsg1_bk16_ns16_metal_msl,
@@ -439,7 +441,7 @@ pub const TreeDecodePartsSpec = struct {
 };
 
 pub const TreeDecArg = enum(u8) { q, hk, hv, nk, nv, blocks, anc_mask, pacc, pml };
-pub const TreeDecOpts = struct { p0: i32, ratio: u32, scale: f32, ns: u32, ch: u32, tree_mode: bool };
+pub const TreeDecOpts = struct { p0: i32, ratio: u32, scale: f32, nb_blk_limit: i32 = 0, ns: u32, ch: u32, tree_mode: bool };
 pub const TreeDecDims = struct {
     q_len: u32,
     hk_n: u32,
@@ -468,7 +470,7 @@ fn validateTreeDecDims(
     facts: *const op_contract.Facts(TreeDecArg),
     opts: TreeDecOpts,
 ) op_contract.Error!op_contract.Need(TreeDecArg, TreeDecDims) {
-    if (opts.p0 < 0 or opts.ratio == 0 or opts.ns == 0 or opts.ch != 32) return error.InvalidShape;
+    if (opts.p0 < 0 or opts.ratio == 0 or opts.ns == 0 or opts.ns > 4096 or opts.ch != 32) return error.InvalidShape;
     if (!std.math.isFinite(opts.scale)) return error.InvalidShape;
     const qf = facts.get(.q) orelse return error.InvalidShape;
     const hkf = facts.get(.hk) orelse return error.InvalidShape;
@@ -486,6 +488,22 @@ fn validateTreeDecDims(
     const hk_n = try op_contract.checkedPosDimU32(nkf.shape[1]);
     const nk_len = try op_contract.checkedPosDimU32(nkf.shape[2]);
     const kb = try op_contract.checkedPosDimU32(bf.shape[2]);
+    if (q_len > 16) return error.InvalidShape;
+    if (opts.tree_mode) {
+        if (nk_len < q_len or nk_len > 16) return error.InvalidShape;
+    } else if (nk_len != q_len) {
+        return error.InvalidShape;
+    }
+    if (hkf.shape[2] < opts.p0 or hvf.shape[2] < opts.p0) return error.InvalidShape;
+    const complete_nb: i64 = @divTrunc(@as(i64, opts.p0), @as(i64, opts.ratio));
+    const extra_blks: i64 = if (opts.nb_blk_limit > 0)
+        @max(@as(i64, 1), @as(i64, opts.nb_blk_limit) - complete_nb)
+    else
+        @divTrunc(@as(i64, q_len) + @as(i64, opts.ratio) - 1, @as(i64, opts.ratio));
+    const max_sel: i64 = @min(complete_nb + extra_blks, @as(i64, kb));
+    const max_l: i64 = max_sel * @as(i64, opts.ratio) + @as(i64, opts.ratio) + 16;
+    const req_ns: i64 = @max(@as(i64, 1), @divTrunc(max_l + @as(i64, opts.ch) - 1, @as(i64, opts.ch)));
+    if (req_ns > 4096 or @as(i64, opts.ns) < req_ns) return error.InvalidShape;
     if (hq != hk_n * 8) return error.InvalidShape;
     if (qf.shape[3] != lg.HEAD_DIM or hkf.shape[3] != lg.HEAD_DIM or hvf.shape[3] != lg.HEAD_DIM or
         nkf.shape[3] != lg.HEAD_DIM or nvf.shape[3] != lg.HEAD_DIM) return error.InvalidShape;
@@ -582,6 +600,7 @@ pub fn encodeTreeDecodeParts(
         .p0 = spec.p0,
         .ratio = spec.ratio,
         .scale = spec.scale,
+        .nb_blk_limit = spec.nb_blk_limit,
         .ns = spec.ns,
         .ch = spec.ch,
         .tree_mode = spec.tree_mode,
@@ -689,7 +708,7 @@ fn validateDenseCausalDims(
     const q_len = try op_contract.checkedPosDimU32(qqf.shape[2]);
     const hkv = try op_contract.checkedPosDimU32(kqf.shape[1]);
     const k_len = try op_contract.checkedPosDimU32(kqf.shape[2]);
-    if (hq != hkv * 8) return error.InvalidShape;
+    if (q_len < 2 or hq != hkv * 8) return error.InvalidShape;
     if (@as(u64, @intCast(opts.offset)) + q_len > k_len) return error.InvalidShape;
     if (qqf.shape[3] != lg.HEAD_DIM or kqf.shape[3] != lg.HEAD_DIM or vqf.shape[3] != lg.HEAD_DIM or of.shape[3] != lg.HEAD_DIM) return error.InvalidShape;
     if (vqf.shape[1] != hkv or vqf.shape[2] != k_len) return error.InvalidShape;
@@ -835,8 +854,8 @@ test "legacy_qsa: contract validators accept served shapes and refuse bad bounda
             .pacc = fakeFacts(&.{ 16, 3, 16, 256 }, .float32, 5),
             .pml = fakeFacts(&.{ 16, 3, 16, 2 }, .float32, 6),
         });
-        _ = try op_contract.validate(&SMALL_S_PARTS_CONTRACT, .metal, &f, .{ .ratio = 4, .scale = 0.0625 });
-        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SMALL_S_PARTS_CONTRACT, .metal, &f, .{ .ratio = 0, .scale = 0.0625 }));
+        _ = try op_contract.validate(&SMALL_S_PARTS_CONTRACT, .metal, &f, .{ .offset = 61, .ratio = 4, .scale = 0.0625 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SMALL_S_PARTS_CONTRACT, .metal, &f, .{ .offset = 61, .ratio = 0, .scale = 0.0625 }));
     }
     // 3. L275
     {
@@ -917,7 +936,7 @@ test "legacy_qsa: contract validators enforce byte_offset alignment per slot" {
             .pacc = fakeFacts(&.{ 16, 3, 16, 256 }, .float32, 5),
             .pml = fakeFacts(&.{ 16, 3, 16, 2 }, .float32, 6),
         });
-        const opts: SmallSPartsOpts = .{ .ratio = 4, .scale = 0.0625 };
+        const opts: SmallSPartsOpts = .{ .offset = 61, .ratio = 4, .scale = 0.0625 };
         try checkAlign(&SMALL_S_PARTS_CONTRACT, f, opts, .q, 2);
         try checkAlign(&SMALL_S_PARTS_CONTRACT, f, opts, .k, 2);
         try checkAlign(&SMALL_S_PARTS_CONTRACT, f, opts, .v, 2);

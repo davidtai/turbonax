@@ -111,6 +111,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const pkg_d_v1_refusal_mod = b.createModule(.{
+        .root_source_file = b.path("src/pkg_d_v1_refusal.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const hint8_format_mod = b.createModule(.{
         .root_source_file = b.path("groups/quant/src/hint8_format.zig"),
         .target = target,
@@ -529,6 +534,29 @@ pub fn build(b: *std.Build) void {
     }));
     v2_step.dependOn(&run_refusal_grid_test.step);
     step.dependOn(&run_refusal_grid_test.step);
+
+    const pkg_d_refusal_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/pkg_d_refusal_parity_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "refusal_grid", .module = refusal_grid_mod },
+            .{ .name = "pkg_d_v1_refusal", .module = pkg_d_v1_refusal_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const run_pkg_d_refusal_parity = b.addRunArtifact(addStrictTest(b, .{
+        .name = "turbonax-pkg-d-refusal-parity-test",
+        .root_module = pkg_d_refusal_parity_mod,
+        .filters = v2_filters,
+    }));
+    const pkg_d_refusal_parity_step = b.step("pkg-d-refusal-parity-test", "Run Package D host v1-vs-v2 refusal-parity grid tests");
+    pkg_d_refusal_parity_step.dependOn(&run_pkg_d_refusal_parity.step);
+    v2_step.dependOn(&run_pkg_d_refusal_parity.step);
+    step.dependOn(&run_pkg_d_refusal_parity.step);
 
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{
@@ -2041,6 +2069,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_hc", .module = hc_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },

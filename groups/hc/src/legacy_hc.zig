@@ -75,6 +75,7 @@ fn validateSmallMNormQuant(
     const xsf = facts.get(.xs) orelse return error.InvalidShape;
 
     const m = try op_contract.checkedPosDimU32(hif.shape[0]);
+    if (m > 1024) return error.InvalidShape;
     if (hif.shape[1] != HC or hif.shape[2] != HIDDEN) return error.InvalidShape;
     if (nwf.shape[0] != HC or nwf.shape[1] != HIDDEN) return error.InvalidShape;
     if (irf.shape[0] != m or irf.shape[1] != HC) return error.InvalidShape;
@@ -263,8 +264,9 @@ fn validateSmallMDown(
     const dsf = facts.get(.down_s) orelse return error.InvalidShape;
     const dpf = facts.get(.down_part) orelse return error.InvalidShape;
     const m = try op_contract.checkedPosDimU32(xqf.shape[0]);
+    if (m > 1024) return error.InvalidShape;
     const sk = try op_contract.checkedPosDimU32(dpf.shape[0]);
-    if (sk > NB_TOT) return error.InvalidShape;
+    if (sk != 1 and sk != 4 and sk != 8 and sk != 16) return error.InvalidShape;
     if (xqf.shape[1] != K_DIM) return error.InvalidShape;
     if (xsf.shape[0] != NB_TOT or xsf.shape[1] != m) return error.InvalidShape;
     if (dqf.shape[0] != N_DOWN or dqf.shape[1] != K_DIM) return error.InvalidShape;
@@ -418,6 +420,7 @@ fn validateSmallMSilu(
     const asf = facts.get(.act_s) orelse return error.InvalidShape;
     const sk = try op_contract.checkedPosDimU32(dpf.shape[0]);
     const m = try op_contract.checkedPosDimU32(dpf.shape[1]);
+    if (m > 1024) return error.InvalidShape;
     if (dpf.shape[2] != N_DOWN) return error.InvalidShape;
     if (aqf.shape[0] != m or aqf.shape[1] != N_DOWN) return error.InvalidShape;
     if (asf.shape[0] != m) return error.InvalidShape;
@@ -574,7 +577,7 @@ fn validateNormRotDown(
     const dpf = facts.get(.down_part) orelse return error.InvalidShape;
     const ipf = facts.get(.inj_part) orelse return error.InvalidShape;
     const m = try op_contract.checkedPosDimU32(hif.shape[0]);
-    if ((m % bm) != 0) return error.InvalidShape;
+    if (m > 64 or (m % bm) != 0) return error.InvalidShape;
     if (hif.shape[1] != HC or hif.shape[2] != HIDDEN) return error.InvalidShape;
     if (nwf.shape[0] != HC or nwf.shape[1] != HIDDEN) return error.InvalidShape;
     if (dqf.shape[0] != N_DOWN or dqf.shape[1] != K_DIM) return error.InvalidShape;
@@ -759,7 +762,7 @@ fn validateSiluRotUpMix2(
     const n4f = facts.get(.n4) orelse return error.InvalidShape;
     const mxf = facts.get(.mixed) orelse return error.InvalidShape;
     const m = try op_contract.checkedPosDimU32(n4f.shape[0]);
-    if ((m % bm) != 0) return error.InvalidShape;
+    if (m > 64 or (m % bm) != 0) return error.InvalidShape;
     if (dpf.shape[0] != m or dpf.shape[1] != HC or dpf.shape[2] != N_DOWN) return error.InvalidShape;
     if (uqf.shape[0] != K_DIM or uqf.shape[1] != N_DOWN) return error.InvalidShape;
     if (usf.shape[0] != K_DIM) return error.InvalidShape;
