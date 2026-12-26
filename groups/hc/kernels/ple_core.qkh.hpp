@@ -1350,9 +1350,12 @@ struct PleCommitBatchCore {
         (void)pack;
         if constexpr (Loader::kPathPack) {
             pack = int(b.qs__op_path_lens[b_idx]);
-            L_safe = clamp(int(uint(pack) & 7u), 0, min(w_len, 4));
+            const int raw_l = int(uint(pack) & 7u);
+            const int lim_l = (w_len < 4) ? w_len : 4;
+            L_safe = (raw_l < 0) ? 0 : ((raw_l > lim_l) ? lim_l : raw_l);
         } else {
-            L_safe = clamp(int(b.qs__op_path_lens[b_idx]), 0, w_len);
+            const int raw_l = int(b.qs__op_path_lens[b_idx]);
+            L_safe = (raw_l < 0) ? 0 : ((raw_l > w_len) ? w_len : raw_l);
         }
         const int src_idx = L_safe + int(t);
         vec<bfloat, 4> sv;
@@ -1361,7 +1364,9 @@ struct PleCommitBatchCore {
         } else {
             int g_t = src_idx - int(state_len);
             if constexpr (Loader::kPathPack) {
-                g_t = min(int((uint(pack) >> (4u + 2u * uint(src_idx - int(state_len)))) & 3u), w_len - 1);
+                const int raw_g = int((uint(pack) >> (4u + 2u * uint(src_idx - int(state_len)))) & 3u);
+                const int max_g = w_len - 1;
+                g_t = (raw_g < max_g) ? raw_g : max_g;
             }
             sv = *(const device vec<bfloat, 4>*)(b.qs__op_gvn + ((size_t)b_idx * (size_t)w_len + (size_t)g_t) * (size_t)c_tot + (size_t)c0);
         }
