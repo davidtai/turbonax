@@ -6,11 +6,11 @@
 //!   1. All 3 bank sources (`nvfp4`, `mxfp8`, `affine8` bf16/f16 with & without bias) across
 //!      `H in {64, 128, 256}` and all `K` regimes (`K == H`, `K <= 512`, `K == 1024`, `K == 2048`,
 //!      `K == 4096`, `K == 8192`, non-power-of-2 `K = 384/768/1152/1536`, partial tail TGs) —
-//!      0-ULP bit-exact against BOTH `src/pack/retrofit.zig` + `w8a8_block_f64.quantize` AND
+//!      0-ULP bit-exact against BOTH `tests/ref/retrofit.zig` + `w8a8_block_f64.quantize` AND
 //!      verbatim v1 `src/w8a8/hint8_convert_bank.metal`.
 //!   2. Both linear sources (`mxfp8`, `affine8` bf16/f16 with & without bias) across `.block`
 //!      (`I8-H<H>-B<H>F`) and `.row` (`I8-H<H>-RF`) and all `K` regimes — 0-ULP bit-exact against
-//!      BOTH `src/pack/retrofit.zig` + `w8a8_block_f64.quantize` AND verbatim v1
+//!      BOTH `tests/ref/retrofit.zig` + `w8a8_block_f64.quantize` AND verbatim v1
 //!      `src/w8a8/hint8_convert_linear.metal`, plus zero-row `FLOOR_S=1e-20f`.
 //!   3. Compiled core-math GPU mutants killed (9/9) via `harness.runGpuMutantSuite` (with
 //!      dual-sentinel unmutated positive controls and strict non-sentinel kill counts) plus
@@ -23,8 +23,8 @@ const qs = @import("quicksilver");
 const quant = @import("turbonax_quant");
 const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
-const f64_ref = @import("pack_root").w8a8_block_f64;
-const retrofit = @import("pack_root").retrofit;
+const f64_ref = @import("w8a8_block_f64");
+const retrofit = @import("retrofit");
 const v1_convert_bank_src = @embedFile("v1_convert_bank_metal");
 const v1_convert_linear_src = @embedFile("v1_convert_linear_metal");
 
@@ -299,7 +299,7 @@ fn verifyBankCase(
         _ = try cb.commitAndWait();
     }
 
-    // 2. CPU golden oracle (`src/pack/retrofit.zig` + `w8a8_block_f64.quantize`)
+    // 2. CPU golden oracle (`tests/ref/retrofit.zig` + `w8a8_block_f64.quantize`)
     const deq_f32 = try allocator.alloc(f32, total_rows * k);
     defer allocator.free(deq_f32);
     const sc_f32_tmp = try allocator.alloc(f32, sc_cols);
@@ -494,7 +494,7 @@ fn verifyLinearCase(
         _ = try cb.commitAndWait();
     }
 
-    // 2. CPU golden oracle (`src/pack/retrofit.zig` + `w8a8_block_f64.quantize`)
+    // 2. CPU golden oracle (`tests/ref/retrofit.zig` + `w8a8_block_f64.quantize`)
     const deq_f32 = try allocator.alloc(f32, @as(usize, n) * k);
     defer allocator.free(deq_f32);
     const sc_f32_tmp = try allocator.alloc(f32, sc_cols);

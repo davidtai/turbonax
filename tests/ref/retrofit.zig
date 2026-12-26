@@ -13,7 +13,7 @@
 //! - NaN codes (e4m3 0x7F, 0xFF) are outside the definition and refused.
 //! - Affine-8 with f32 scales is outside the definition (q * s may round there); the converters refuse them.
 const std = @import("std");
-const bf64 = @import("../w8a8/w8a8_block_f64.zig");
+const bf64 = @import("w8a8_block_f64");
 
 pub const Source = enum { nvfp4, mxfp8, affine8 };
 

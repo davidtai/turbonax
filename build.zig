@@ -101,10 +101,39 @@ pub fn build(b: *std.Build) void {
     const src_files = collectTrackedDirFiles(b, "src");
     const groups_files = collectTrackedDirFiles(b, "groups");
 
+    const sign_lut_mod = b.createModule(.{
+        .root_source_file = b.path("groups/common/sign_lut.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const w8a8_block_f64_mod = b.createModule(.{
+        .root_source_file = b.path("tests/ref/w8a8_block_f64.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const retrofit_mod = b.createModule(.{
+        .root_source_file = b.path("tests/ref/retrofit.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod }},
+    });
+
     const step = b.step("test", "Run all MLX-free v1 + v2 PR 1 host tests, table checks, and Metal 4.0 AIR lint");
     for ([_][]const u8{ "tune", "host", "dispatch_env", "digests", "pack_test" }) |name| {
         const libc = std.mem.eql(u8, name, "pack_test");
-        const t = addStrictTest(b, .{ .name = name, .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})), .target = target, .optimize = optimize, .link_libc = libc }) });
+        const mod = b.createModule(.{
+            .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = libc,
+            .imports = &.{
+                .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
+                .{ .name = "retrofit", .module = retrofit_mod },
+                .{ .name = "sign_lut", .module = sign_lut_mod },
+            },
+        });
+        mod.addAnonymousImport("mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
+        const t = addStrictTest(b, .{ .name = name, .root_module = mod });
         const run = b.addRunArtifact(t);
         run.setCwd(b.path("."));
         if (std.mem.eql(u8, name, "digests")) {
@@ -116,8 +145,16 @@ pub fn build(b: *std.Build) void {
         }
         step.dependOn(&run.step);
     }
-    for ([_][]const u8{ "w8a8_block_f64", "hint8_gemv_f64" }) |name| {
-        const t = addStrictTest(b, .{ .name = name, .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/w8a8/{s}.zig", .{name})), .target = target, .optimize = optimize }) });
+    {
+        const t = addStrictTest(b, .{
+            .name = "hint8_gemv_f64",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/w8a8/hint8_gemv_f64.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod }},
+            }),
+        });
         step.dependOn(&b.addRunArtifact(t).step);
     }
 
@@ -196,7 +233,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const sign_lut_host_mod = b.createModule(.{
-        .root_source_file = b.path("src/w8a8/sign_lut.zig"),
+        .root_source_file = b.path("groups/common/sign_lut.zig"),
         .target = host_target,
         .optimize = .debug,
     });
@@ -234,7 +271,7 @@ pub fn build(b: *std.Build) void {
     gen_cmd.setName("turbonax-fusion-gen");
     const gen_out_dir = gen_cmd.addOutputDirectoryArg("turbonax_fusion_generated");
     gen_cmd.addFileArg(qs_dep.path("packages/groups/common/include/qs_kernel.h"));
-    gen_cmd.addFileArg(b.path("src/mpp.metal"));
+    gen_cmd.addFileArg(b.path("groups/common/mpp.metal"));
     for (groups_files) |rel| {
         if (std.mem.endsWith(u8, rel, ".qkh.hpp")) {
             gen_cmd.addFileArg(b.path(rel));
@@ -346,6 +383,21 @@ pub fn build(b: *std.Build) void {
     else
         null;
     const v2_step = b.step("v2-test", "Run PR 1 host tests, served-dispatch table check/self-test, and Metal 4.0 AIR lint");
+    inline for (.{
+        .{ "sign_lut", sign_lut_mod },
+        .{ "w8a8_block_f64", w8a8_block_f64_mod },
+        .{ "retrofit", retrofit_mod },
+    }) |ref_entry| {
+        const ref_t = b.addTest(.{
+            .name = ref_entry[0],
+            .root_module = ref_entry[1],
+            .filters = v2_filters,
+            .test_runner = group_test_runner,
+        });
+        const run_ref = b.addRunArtifact(ref_t);
+        v2_step.dependOn(&run_ref.step);
+        step.dependOn(&run_ref.step);
+    }
     const nax_int8_unit_test = b.addTest(.{
         .name = "turbonax-nax-int8-test",
         .root_module = nax_int8_mod,
@@ -482,17 +534,6 @@ pub fn build(b: *std.Build) void {
         step.dependOn(&run_air_check.step);
     }
 
-    // Verbatim v1 Metal source (exposes `src/w8a8/hint8_gemv.metal` directly with zero copy & zero edits to `src/`).
-    const sign_lut_mod = b.createModule(.{
-        .root_source_file = b.path("src/w8a8/sign_lut.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const w8a8_block_f64_mod = b.createModule(.{
-        .root_source_file = b.path("src/w8a8/w8a8_block_f64.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
     const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite and GDN L16 gate steps") orelse false;
     const microbench_dir = b.option([]const u8, "microbench", "Path to external microbench core directory containing SHA-256 pinned core.zig, gputime.zig, pipeinfo_core.zig (required for GPU speed gates)");
     const mb_core_mod: *std.Build.Module = if (microbench_dir) |mb_dir| blk: {
@@ -605,7 +646,7 @@ pub fn build(b: *std.Build) void {
         v1_kit_digests_path = kit.path("src/kernels/digests.txt");
     }
     pr1_gate_mod.addAnonymousImport("v1_mpp_metal", .{
-        .root_source_file = b.path("src/mpp.metal"),
+        .root_source_file = b.path("groups/common/mpp.metal"),
     });
     pr1_gate_mod.addAnonymousImport("v1_decode_k1r_metal", .{
         .root_source_file = v1_decode_k1r_path,
@@ -883,11 +924,6 @@ pub fn build(b: *std.Build) void {
     const run_nax_bf16_moe_prefill_gate = b.addRunArtifact(nax_bf16_moe_prefill_gate_test);
     run_nax_bf16_moe_prefill_gate.has_side_effects = true;
     gpu_nax_bf16_moe_prefill_gate_step.dependOn(&run_nax_bf16_moe_prefill_gate.step);
-    const w8a8_f64_mod = b.createModule(.{
-        .root_source_file = b.path("src/w8a8/w8a8_block_f64.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
     const quant_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_quant_gate.zig"),
         .target = target,
@@ -897,7 +933,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_quant", .module = quant_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "v1_sign_lut", .module = sign_lut_mod },
-            .{ .name = "w8a8_block_f64", .module = w8a8_f64_mod },
+            .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
         },
     });
     quant_gate_mod.addAnonymousImport("v1_hint8_gemv_metal", .{
@@ -913,7 +949,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/w8a8/hint8_moe_fused.metal"),
     });
     quant_gate_mod.addAnonymousImport("v1_mpp_metal", .{
-        .root_source_file = b.path("src/mpp.metal"),
+        .root_source_file = b.path("groups/common/mpp.metal"),
     });
 
     const quant_gpu_parity_test = addStrictTest(b, .{
@@ -941,12 +977,6 @@ pub fn build(b: *std.Build) void {
     gpu_quant_gate_step.dependOn(&run_quant_gpu.step);
 
     // Retrofit HINT8 converters GPU parity, mutant, and paired A/B/B/A speed gate
-    const pack_root_mod = b.createModule(.{
-        .root_source_file = b.path("src/pack_test.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
     const hint8_convert_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_hint8_convert_gate.zig"),
         .target = target,
@@ -955,7 +985,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_quant", .module = quant_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
-            .{ .name = "pack_root", .module = pack_root_mod },
+            .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
+            .{ .name = "retrofit", .module = retrofit_mod },
         },
     });
     hint8_convert_gate_mod.addAnonymousImport("v1_convert_bank_metal", .{
@@ -1099,7 +1130,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/attention/qsa.metal"),
     });
     prefill_shared_attn_gate_mod.addAnonymousImport("v1_mpp_metal", .{
-        .root_source_file = b.path("src/mpp.metal"),
+        .root_source_file = b.path("groups/common/mpp.metal"),
     });
 
     const prefill_shared_attn_parity_test = addStrictTest(b, .{
@@ -1244,7 +1275,7 @@ pub fn build(b: *std.Build) void {
     pr15_gate_mod.addAnonymousImport("v1_hint4l_moe_zig", .{ .root_source_file = b.path("src/hint4l/moe.zig") });
     pr15_gate_mod.addAnonymousImport("v1_epilogue_metal", .{ .root_source_file = b.path("src/qwen4/epilogue.metal") });
     pr15_gate_mod.addAnonymousImport("v1_hint8_decode_metal", .{ .root_source_file = b.path("src/w8a8/hint8_decode.metal") });
-    pr15_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
+    pr15_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
 
     const pr15_parity_test = addStrictTest(b, .{
         .name = "turbonax-pr15-dflash2-verify-parity",
@@ -1308,7 +1339,7 @@ pub fn build(b: *std.Build) void {
     hybrid_moe_gate_mod.addAnonymousImport("v1_hint4l_moe_metal", .{ .root_source_file = b.path("src/hint4l/moe.metal") });
     hybrid_moe_gate_mod.addAnonymousImport("v1_hint4l_moe_zig", .{ .root_source_file = b.path("src/hint4l/moe.zig") });
     hybrid_moe_gate_mod.addAnonymousImport("v1_hint4l_lut_metal", .{ .root_source_file = b.path("src/hint4l/lut.metal") });
-    hybrid_moe_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
+    hybrid_moe_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
 
     const hybrid_moe_parity_test = addStrictTest(b, .{
         .name = "turbonax-hint4l-moe-hybrid-parity",
@@ -1576,8 +1607,8 @@ pub fn build(b: *std.Build) void {
     splitk_w8a16_gate_mod.addAnonymousImport("v1_reduce_metal", .{ .root_source_file = b.path("src/kernels/reduce.metal") });
     splitk_w8a16_gate_mod.addAnonymousImport("v1_w8a16_b256_metal", .{ .root_source_file = b.path("src/w8a8/hint8_w8a16_b256.metal") });
     splitk_w8a16_gate_mod.addAnonymousImport("v1_w8a16_hw_metal", .{ .root_source_file = b.path("src/w8a8/hint8_w8a16_hw.metal") });
-    splitk_w8a16_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
-    splitk_w8a16_gate_mod.addAnonymousImport("v1_sign_lut", .{ .root_source_file = b.path("src/w8a8/sign_lut.zig") });
+    splitk_w8a16_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
+    splitk_w8a16_gate_mod.addImport("v1_sign_lut", sign_lut_mod);
     const splitk_w8a16_parity_test = addStrictTest(b, .{
         .name = "turbonax-splitk-w8a16-parity",
         .root_module = splitk_w8a16_gate_mod,
@@ -1615,7 +1646,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
     });
-    pkg_a_attn_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
+    pkg_a_attn_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
     pkg_a_attn_gate_mod.addAnonymousImport("v1_nax_tiles_metal", .{ .root_source_file = b.path("src/attention/nax_tiles.metal") });
     pkg_a_attn_gate_mod.addAnonymousImport("v1_nax_attention_metal", .{ .root_source_file = b.path("src/attention/nax_attention.metal") });
     pkg_a_attn_gate_mod.addAnonymousImport("v1_nax_attention_entry_metal", .{ .root_source_file = b.path("src/attention/nax_attention_entry.metal") });
@@ -2086,13 +2117,35 @@ fn suiteOf(b: *std.Build, owner: *std.Build, opts: SuiteOptions) ?*std.Build.Mod
     const kit = owner.dependencyLazy("mlx_serve_kit", .{}) catch return null;
     const options = b.addOptions();
     options.addOption(bool, "slow_tests", opts.slow_tests);
+    const suite_sign_lut_mod = b.createModule(.{
+        .root_source_file = owner.path("groups/common/sign_lut.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    });
+    const suite_w8a8_block_f64_mod = b.createModule(.{
+        .root_source_file = owner.path("tests/ref/w8a8_block_f64.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    });
+    const suite_retrofit_mod = b.createModule(.{
+        .root_source_file = owner.path("tests/ref/retrofit.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+        .imports = &.{.{ .name = "w8a8_block_f64", .module = suite_w8a8_block_f64_mod }},
+    });
     const nax = b.createModule(.{
         .root_source_file = owner.path("src/root.zig"),
         .target = opts.target,
         .optimize = opts.optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "build_options", .module = options.createModule() }},
+        .imports = &.{
+            .{ .name = "build_options", .module = options.createModule() },
+            .{ .name = "sign_lut", .module = suite_sign_lut_mod },
+            .{ .name = "w8a8_block_f64", .module = suite_w8a8_block_f64_mod },
+            .{ .name = "retrofit", .module = suite_retrofit_mod },
+        },
     });
+    nax.addAnonymousImport("mpp_metal", .{ .root_source_file = owner.path("groups/common/mpp.metal") });
     _ = kit_build.kitModule(b, kit, opts.target, opts.optimize, nax);
     return b.createModule(.{
         .root_source_file = owner.path("src/tests.zig"),

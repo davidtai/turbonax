@@ -1,6 +1,6 @@
 """The HINT pack spec on the quantizer side, numpy only.
 
-The rules follow TurboNAX's host oracle (`src/w8a8/w8a8_block_f64.zig`) and the format pages docs/formats/hint8.md
+The rules follow TurboNAX's host oracle (`tests/ref/w8a8_block_f64.zig`) and the format pages docs/formats/hint8.md
 and docs/formats/hint4.md:
 
 - rotation `splitmix64-fwht` at block h: signs of the global column index, radix-2 FWHT inside each h block

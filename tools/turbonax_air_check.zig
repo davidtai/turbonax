@@ -659,7 +659,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_qsa_kvprep_blk_dir.metal",
         .file_mut = "air_qsa_kvprep_blk_mut.metal",
     },
-    // Proof 10: QSA NAX INT8 Block Scorer (`QsaScoreI8NaxCore`, `src/mpp.metal`).
+    // Proof 10: QSA NAX INT8 Block Scorer (`QsaScoreI8NaxCore`, `groups/common/mpp.metal`).
     .{
         .name = "qsa_score_i8_nax_nsg4_f16",
         .filename = "qsa_score_i8_nax_nsg4_f16_metal.metal",
@@ -783,7 +783,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_qsa_select_split_merge_dir.metal",
         .file_mut = "air_qsa_select_split_merge_mut.metal",
     },
-    // Proof 12: QSA Paired NAX INT8 Prefill (`QsaPrefillNaxI8PairedCore`, `K21_MODE=11`, `src/mpp.metal`).
+    // Proof 12: QSA Paired NAX INT8 Prefill (`QsaPrefillNaxI8PairedCore`, `K21_MODE=11`, `groups/common/mpp.metal`).
     .{
         .name = "qsa_prefill_nax_i8_paired_m11_bf16",
         .filename = "qsa_prefill_nax_i8_paired_m11_bf16_metal.metal",
