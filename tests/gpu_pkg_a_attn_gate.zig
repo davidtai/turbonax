@@ -265,6 +265,16 @@ fn verifyGuardedExact(label: []const u8, v1: harness.GuardedTensor, v2: harness.
     try std.testing.expectEqual(@as(usize, 0), mis);
 }
 
+fn expectMissingFcCompileError(dev: qs.Device, msl: []const u8, fn_name_z: [:0]const u8) !void {
+    if (dev.compileKernelFc(.msl, msl, fn_name_z, .mlx_safe, &.none)) |p_bad| {
+        var p_mut = p_bad;
+        p_mut.deinit();
+        return error.MissingFnConstantWasNotRefused;
+    } else |err| {
+        try std.testing.expectEqual(qs.Error.PipelineCompileFailed, err);
+    }
+}
+
 fn patchSingleOccurrence(allocator: std.mem.Allocator, src: []const u8, needle: []const u8, repl: []const u8) ![]u8 {
     const pos = std.mem.indexOf(u8, src, needle) orelse return error.MutantNeedleNotFound;
     if (std.mem.indexOfPos(u8, src, pos + 1, needle) != null) return error.MutantNeedleAmbiguous;
@@ -488,11 +498,7 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
     // Deliberate GPU mutant: drop last key block in dk192_wn2 -> must diverge from v1!
     try arena.reset();
     // Rule-2 fail-closed check: missing required function constants MUST fail pipeline creation.
-    if (ctx.dev.compileKernelFc(.msl, fusion_gen.attn_dense_nax_dk192_dv128_wn2_bf16_metal_msl, fusion_gen.attn_dense_nax_dk192_dv128_wn2_bf16_metal_fn, .mlx_safe, &.none)) |p_bad| {
-        var p_mut = p_bad;
-        p_mut.deinit();
-        return error.MissingFnConstantWasNotRefused;
-    } else |_| {}
+    try expectMissingFcCompileError(ctx.dev, fusion_gen.attn_dense_nax_dk192_dv128_wn2_bf16_metal_msl, fusion_gen.attn_dense_nax_dk192_dv128_wn2_bf16_metal_fn);
 
     const mut_src = try patchSingleOccurrence(alloc, fusion_gen.attn_dense_nax_dk192_dv128_wn2_bf16_metal_msl, "for (int kb = kb_lo; kb < kb_hi; ++kb)", "for (int kb = kb_lo; kb + 1 < kb_hi; ++kb)");
     defer alloc.free(mut_src);
@@ -533,7 +539,7 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
     {
         const p: attn.AttnDenseNaxParams = .{
             .H = 4, .gqa_factor = 2, .scale = meta.scale, .NQ = 2, .NK = 4, .NQ_aligned = 2, .NK_aligned = 4,
-            .qL_rem = 0, .kL_rem = 0, .qL_off = 64, .kb_begin = 0, .kb_end = 4, .window = 0, .flags = 1 | 4 | 8 | 16 | 32,
+            .qL_rem = 0, .kL_rem = 0, .qL_off = 64, .kb_begin = 0, .kb_end = 4, .window = 0,
             .q_str0_lo = 4 * 64 * 192, .q_str0_hi = 0, .q_str1_lo = 64 * 192, .q_str1_hi = 0, .q_str2_lo = 192, .q_str2_hi = 0,
             .k_str0_lo = 2 * 128 * 192, .k_str0_hi = 0, .k_str1_lo = 128 * 192, .k_str1_hi = 0, .k_str2_lo = 192, .k_str2_hi = 0,
             .v_str0_lo = 2 * 128 * 128, .v_str0_hi = 0, .v_str1_lo = 128 * 128, .v_str1_hi = 0, .v_str2_lo = 128, .v_str2_hi = 0,
@@ -795,11 +801,7 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + HKV>1 + stride
     // Compiled GPU mutant: drop last key block in 256q8_wm4_bf16 -> must diverge.
     {
         try arena.reset();
-        if (ctx.dev.compileKernelFc(.msl, fusion_gen.attn_dense_nax_256q8_wm4_bf16_metal_msl, fusion_gen.attn_dense_nax_256q8_wm4_bf16_metal_fn, .mlx_safe, &.none)) |p_bad| {
-            var p_mut = p_bad;
-            p_mut.deinit();
-            return error.MissingFnConstantWasNotRefused;
-        } else |_| {}
+        try expectMissingFcCompileError(ctx.dev, fusion_gen.attn_dense_nax_256q8_wm4_bf16_metal_msl, fusion_gen.attn_dense_nax_256q8_wm4_bf16_metal_fn);
         const mut_src = try patchSingleOccurrence(alloc, fusion_gen.attn_dense_nax_256q8_wm4_bf16_metal_msl, "for (int kb = kb_lo; kb < kb_hi; ++kb)", "for (int kb = kb_lo; kb + 1 < kb_hi; ++kb)");
         defer alloc.free(mut_src);
         var q8_mut_fc: qs.FnConstants = .{};
@@ -834,7 +836,7 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + HKV>1 + stride
         {
             const p: attn.AttnDenseNax256Q8Params = .{
                 .H = 6, .qL = 64, .kL = 128, .gqa_factor = 6, .scale = 1.0 / 16.0, .NQ = 1, .NK = 4, .NQ_aligned = 1, .NK_aligned = 4,
-                .qL_rem = 0, .kL_rem = 0, .qL_off = 64, .kb_begin = 0, .kb_end = 4, .window = 0, .flags = 1 | 4 | 8 | 16 | 32,
+                .qL_rem = 0, .kL_rem = 0, .qL_off = 64, .kb_begin = 0, .kb_end = 4,
                 .v_str0_lo = 128 * 256, .v_str0_hi = 0, .v_str1_lo = 128 * 256, .v_str1_hi = 0, .v_str2_lo = 256, .v_str2_hi = 0,
                 .o_str0_lo = 64 * 6 * 256, .o_str0_hi = 0, .o_str1_lo = 256, .o_str1_hi = 0, .o_str2_lo = 6 * 256, .o_str2_hi = 0,
             };
@@ -1197,11 +1199,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
         try std.testing.expect(kp_vsh > 100);
 
         // Mutant 3b: lane_tail drops last key -> reads CLEAN poa_ok/pma_ok/pla_ok, writes ONLY to pob_m/pmb_m/plb_m
-        if (ctx.dev.compileKernelFc(.msl, fusion_gen.attn_lane_tail_d256_bf16_metal_msl, fusion_gen.attn_lane_tail_d256_bf16_metal_fn, .mlx_safe, &.none)) |p_bad| {
-            var p_mut = p_bad;
-            p_mut.deinit();
-            return error.MissingFnConstantWasNotRefused;
-        } else |_| {}
+        try expectMissingFcCompileError(ctx.dev, fusion_gen.attn_lane_tail_d256_bf16_metal_msl, fusion_gen.attn_lane_tail_d256_bf16_metal_fn);
         var lt_fc: qs.FnConstants = .{};
         try lt_fc.putInt32(0, @intCast(plan.gqa));
         try lt_fc.putInt32(1, @intCast(plan.maxd));
@@ -1210,8 +1208,8 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
         var mt_pso = try ctx.dev.compileKernelFc(.msl, mt_src, fusion_gen.attn_lane_tail_d256_bf16_metal_fn, .mlx_safe, &lt_fc);
         defer mt_pso.deinit();
         const pt_base: attn.AttnLaneTailParams = .{
-            .gqa = @intCast(plan.gqa), .P = @intCast(plan.p), .PT = @intCast(plan.pt), .W = @intCast(plan.w),
-            .ncb = @intCast(plan.ncb), .ca = @intCast(@max(plan.ca, 1)), .rpa = @intCast(plan.rp), .maxd = @intCast(plan.maxd), .tsg = 4, .scale = 1.0 / 16.0,
+            .P = @intCast(plan.p), .PT = @intCast(plan.pt), .W = @intCast(plan.w),
+            .ncb = @intCast(plan.ncb), .ca = @intCast(@max(plan.ca, 1)), .rpa = @intCast(plan.rp), .scale = 1.0 / 16.0,
             .k_sh_lo = attn.common.packI64Lo(k_sh), .k_sh_hi = attn.common.packI64Hi(k_sh), .k_ss_lo = 256, .k_ss_hi = 0,
             .v_sh_lo = attn.common.packI64Lo(v_sh), .v_sh_hi = attn.common.packI64Hi(v_sh), .v_ss_lo = 256, .v_ss_hi = 0,
         };
@@ -1288,22 +1286,18 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
         try verifyGuardedExact("lane_merge_clean_ctrl", out_ok_g, out_ctrl_g, 24 * 16 * 256);
 
         // Mutant 3c: lane_merge skips last tail chunk -> reads CLEAN poa_ok..plb_ok, must diverge from out_ok_g
-        if (ctx.dev.compileKernelFc(.msl, fusion_gen.attn_lane_merge_d256_bf16_metal_msl, fusion_gen.attn_lane_merge_d256_bf16_metal_fn, .mlx_safe, &.none)) |p_bad| {
-            var p_mut = p_bad;
-            p_mut.deinit();
-            return error.MissingFnConstantWasNotRefused;
-        } else |_| {}
+        try expectMissingFcCompileError(ctx.dev, fusion_gen.attn_lane_merge_d256_bf16_metal_msl, fusion_gen.attn_lane_merge_d256_bf16_metal_fn);
         var lm_fc: qs.FnConstants = .{};
         try lm_fc.putInt32(0, @intCast(plan.gqa));
-        const mm_src = try patchSingleOccurrence(alloc, fusion_gen.attn_lane_merge_d256_bf16_metal_msl, "for (int c = 0; c < p.qs__op_ncb; ++c)", "for (int c = 0; c + 1 < p.qs__op_ncb; ++c)");
+        const mm_src = try patchSingleOccurrence(alloc, fusion_gen.attn_lane_merge_d256_bf16_metal_msl, "for (uint c = 0; c < ncb; ++c, row_b += step_b)", "for (uint c = 0; c + 1u < ncb; ++c, row_b += step_b)");
         defer alloc.free(mm_src);
         var mm_pso = try ctx.dev.compileKernelFc(.msl, mm_src, fusion_gen.attn_lane_merge_d256_bf16_metal_fn, .mlx_safe, &lm_fc);
         defer mm_pso.deinit();
         {
             const root = attn.graphs.graph_attn_lane_merge_d256_bf16.single;
             const pm: attn.AttnLaneMergeParams = .{
-                .hkv = 4, .gqa = @intCast(plan.gqa), .w = @intCast(plan.w), .pt = @intCast(plan.pt),
-                .ck = 512, .ca = @intCast(@max(plan.ca, 1)), .rpa = @intCast(plan.rp), .ncb = @intCast(plan.ncb),
+                .w = @intCast(plan.w), .pt = @intCast(plan.pt),
+                .ca = @intCast(@max(plan.ca, 1)), .rpa = @intCast(plan.rp), .ncb = @intCast(plan.ncb),
             };
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -1466,11 +1460,7 @@ test "gpu-pkg-a-attn-parity: 4. qkv_mpp packed affine KV (all 28/28 graphs + str
     //   (4a) dropping the last page, (4b) conflating `vq_sh = kq_sh` (stays strictly in-bounds of vq_raw).
     {
         try arena.reset();
-        if (ctx.dev.compileKernelFc(.msl, fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_msl, fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_fn, .mlx_safe, &.none)) |p_bad| {
-            var p_mut = p_bad;
-            p_mut.deinit();
-            return error.MissingFnConstantWasNotRefused;
-        } else |_| {}
+        try expectMissingFcCompileError(ctx.dev, fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_msl, fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_fn);
         var qkv_mut_fc: qs.FnConstants = .{};
         try qkv_mut_fc.putInt32(0, 64);
         try qkv_mut_fc.putInt32(1, 6);
@@ -1540,7 +1530,7 @@ test "gpu-pkg-a-attn-parity: 4. qkv_mpp packed affine KV (all 28/28 graphs + str
         const short_diffs = try harness.assertGuardedEqualAndUntouched(o_ok_g, o_sh_g, "qkv_mpp_one_page_fewer");
         try std.testing.expect(short_diffs > 100);
         const pq_base: attn.AttnQkvMppParams = .{
-            .tk = 700, .gqa = 6, .tq = 4, .gs = 64, .nsplit = 2, .scale = 1.0 / 16.0,
+            .tk = 700, .nsplit = 2, .scale = 1.0 / 16.0,
             .kq_sh_lo = 768 * 64, .kq_sh_hi = 0, .kq_ss_lo = 64, .kq_ss_hi = 0,
             .ks_sh_lo = 768 * 4, .ks_sh_hi = 0, .ks_ss_lo = 4, .ks_ss_hi = 0,
             .vq_sh_lo = 896 * 64, .vq_sh_hi = 0, .vq_ss_lo = 64, .vq_ss_hi = 0,
@@ -1837,11 +1827,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
             // 1. On arm 0's exact pinned input (H=4, L=96), must flip EXACTLY the host-recounted RNE ties (`countHostDivideFlips`).
             // 2. On an H=8, L=256 `tieBlocks` input, must flip EXACTLY the host-recounted RNE ties (`> 100`).
             if (ai == 0) {
-                if (ctx.dev.compileKernelFc(.msl, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_msl, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_fn, .mlx_safe, &.none)) |p_bad| {
-                    var p_mut = p_bad;
-                    p_mut.deinit();
-                    return error.MissingFnConstantWasNotRefused;
-                } else |_| {}
+                try expectMissingFcCompileError(ctx.dev, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_msl, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_fn);
                 const m_div_src = try patchSingleOccurrence(alloc, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_msl, "const float4 s0 = DIVIDE ? (y0 / sc) : (y0 * inv);", "const float4 s0 = (!DIVIDE) ? (y0 / sc) : (y0 * inv);");
                 defer alloc.free(m_div_src);
                 var q1_mut_fc: qs.FnConstants = .{};
@@ -1857,7 +1843,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
                     const q_arm0_m = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(pa.h), @intCast(pa.l), @intCast(pa.d) }, .int8, true);
                     const s_arm0_m = try harness.allocGuardedTensor(&arena, &.{@intCast(blocks)}, .float32, true);
                     const pq0: attn.AttnInt8QuantParams = .{
-                        .B = 1, .H = pa.h, .L = pa.l, .sg_per_tg = 8, .contig = 1, .eps = pa.eps,
+                        .B = 1, .H = pa.h, .L = pa.l, .eps = pa.eps,
                         .s0_lo = attn.common.packI64Lo(x.strides[0]), .s0_hi = attn.common.packI64Hi(x.strides[0]),
                         .s1_lo = attn.common.packI64Lo(x.strides[1]), .s1_hi = attn.common.packI64Hi(x.strides[1]),
                         .s2_lo = attn.common.packI64Lo(x.strides[2]), .s2_hi = attn.common.packI64Hi(x.strides[2]),
@@ -1908,7 +1894,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
                     _ = try cb.commitAndWait();
                 }
                 const pq: attn.AttnInt8QuantParams = .{
-                    .B = 1, .H = mh, .L = ml, .sg_per_tg = 8, .contig = 1, .eps = pa.eps,
+                    .B = 1, .H = mh, .L = ml, .eps = pa.eps,
                     .s0_lo = attn.common.packI64Lo(mx.strides[0]), .s0_hi = attn.common.packI64Hi(mx.strides[0]),
                     .s1_lo = attn.common.packI64Lo(mx.strides[1]), .s1_hi = attn.common.packI64Hi(mx.strides[1]),
                     .s2_lo = attn.common.packI64Lo(mx.strides[2]), .s2_hi = attn.common.packI64Hi(mx.strides[2]),
@@ -1946,7 +1932,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
                 defer m_fl_pso.deinit();
                 const root = attn.graphs.graph_attn_int8_quant_q64_d256_bf16.single;
                 const pq: attn.AttnInt8QuantParams = .{
-                    .B = 1, .H = pa.h, .L = pa.l, .sg_per_tg = 1, .contig = 0, .eps = pa.eps,
+                    .B = 1, .H = pa.h, .L = pa.l, .eps = pa.eps,
                     .s0_lo = attn.common.packI64Lo(x.strides[0]), .s0_hi = attn.common.packI64Hi(x.strides[0]),
                     .s1_lo = attn.common.packI64Lo(x.strides[1]), .s1_hi = attn.common.packI64Hi(x.strides[1]),
                     .s2_lo = attn.common.packI64Lo(x.strides[2]), .s2_hi = attn.common.packI64Hi(x.strides[2]),
@@ -2133,7 +2119,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
         {
             const root = attn.graphs.graph_attn_int8_quant_q1_d128_bf16.single;
             const pq: attn.AttnInt8QuantParams = .{
-                .B = 1, .H = 4, .L = 64, .sg_per_tg = 8, .contig = 1, .eps = 1e-20,
+                .B = 1, .H = 4, .L = 64, .eps = 1e-20,
                 .s0_lo = 4 * 64 * 128, .s0_hi = 0, .s1_lo = 64 * 128, .s1_hi = 0, .s2_lo = 128, .s2_hi = 0, .s3_lo = 1, .s3_hi = 0,
             };
             var cb = try ctx.beginCommandBuffer(false);

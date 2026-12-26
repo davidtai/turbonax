@@ -18,6 +18,17 @@ pub const MAX_ROWS: u32 = 16; // Matches v1 `row_attn.MAX_ROWS` (`src/attention/
 pub const TILES_PER_GROUP: u32 = 16;
 pub const TAIL_SG: u32 = 4;
 
+comptime {
+    const want_tsg = std.fmt.comptimePrint("QS_STATIC_CONSTEXPR int kTSG = {d};", .{TAIL_SG});
+    if (std.mem.indexOf(u8, gen.attn_lane_tail_d256_bf16_metal_msl, want_tsg) == null)
+        @compileError("lane_attn.TAIL_SG does not match AttnLaneTailLoaderD256::kTSG in generated MSL");
+    const want_ck = std.fmt.comptimePrint("QS_STATIC_CONSTEXPR int kCK = {d};", .{CK});
+    if (std.mem.indexOf(u8, gen.attn_lane_tail_d256_bf16_metal_msl, want_ck) == null)
+        @compileError("lane_attn.CK does not match AttnLaneTailLoaderD256::kCK in generated MSL");
+    if (std.mem.indexOf(u8, gen.attn_lane_merge_d256_bf16_metal_msl, want_ck) == null)
+        @compileError("lane_attn.CK does not match AttnLaneMergeD256Loader::kCK in generated MSL");
+}
+
 pub const LanePlan = struct {
     hkv: u32,
     gqa: u32,
@@ -292,9 +303,6 @@ pub fn encodeLaneTail(
         .ncb = @intCast(meta.plan.ncb),
         .ca = @intCast(@max(meta.plan.ca, 1)),
         .rpa = @intCast(meta.plan.rp),
-        .gqa = @intCast(meta.plan.gqa),
-        .maxd = @intCast(meta.plan.maxd),
-        .tsg = @intCast(TAIL_SG),
         .k_sh_lo = common.packI64Lo(meta.k_sh),
         .k_sh_hi = common.packI64Hi(meta.k_sh),
         .k_ss_lo = common.packI64Lo(meta.k_ss),
@@ -400,11 +408,8 @@ pub fn encodeLaneMerge(
         &fc,
     );
     const p: graphs.AttnLaneMergeParams = .{
-        .hkv = @intCast(plan.hkv),
-        .gqa = @intCast(plan.gqa),
         .w = @intCast(plan.w),
         .pt = @intCast(plan.pt),
-        .ck = @intCast(CK),
         .ncb = @intCast(plan.ncb),
         .ca = @intCast(@max(plan.ca, 1)),
         .rpa = @intCast(plan.rp),
@@ -463,6 +468,19 @@ test "attn/lane_attn: LanePlan geometry and negative rejection" {
     var bad_rp = plan;
     bad_rp.rp = 16;
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&LANE_MERGE_CONTRACT, .metal, &mfacts, bad_rp));
+
+    // 2^32 output elements MUST be rejected by op_contract Step 4 before 32-bit lane_merge indexing.
+    const huge_plan = try LanePlan.init(4096 * 16, 4096, 16, 4096, 15);
+    const huge_mfacts: op_contract.Facts(LaneMergeArg) = .init(.{
+        .poa = common.makeFakeFacts(&.{ 1 << 20, 4096 }, .float32, 1),
+        .pma = common.makeFakeFacts(&.{1 << 24}, .float32, 2),
+        .pla = common.makeFakeFacts(&.{1 << 24}, .float32, 3),
+        .pob = common.makeFakeFacts(&.{ 1 << 20, 256 }, .float32, 4),
+        .pmb = common.makeFakeFacts(&.{1 << 20}, .float32, 5),
+        .plb = common.makeFakeFacts(&.{1 << 20}, .float32, 6),
+        .out = common.makeFakeFacts(&.{ 4096 * 16, 16, 256 }, .bfloat16, 7),
+    });
+    try std.testing.expectError(error.ElementLimitExceeded, op_contract.validate(&LANE_MERGE_CONTRACT, .metal, &huge_mfacts, huge_plan));
 
     const pfacts: op_contract.Facts(LanePartialArg) = .init(.{
         .q = common.makeFakeFacts(&.{1 << 22}, .bfloat16, 1),

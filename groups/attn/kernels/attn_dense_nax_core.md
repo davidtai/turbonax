@@ -32,10 +32,10 @@ flowchart LR
 | `q` | bf16 / f16 | `[B, H, qL, DK]` | Arbitrary 3D strides (`q_str0..2`), contiguous head dim `DK in {128, 192}`. |
 | `k` | bf16 / f16 | `[B, HKV, kL, DK]` | Arbitrary 3D strides (`k_str0..2`), `H % HKV == 0`. |
 | `v` | bf16 / f16 | `[B, HKV, kL, 128]` | Arbitrary 3D strides (`v_str0..2`). |
-| `sinks` | bf16 / f16 | `[H]` (or 1-elem dummy) | Per-head learned sink logits when `FLAG_HAS_SINKS` is set. |
-| `state_in` | f32 | `[B, H, NQ*BQ, 130]` (or dummy) | Online-softmax carry-in `(O[128], max, sum)` when `!FLAG_FIRST`. |
-| `out` | bf16 / f16 | `[B, qL, H, 128]` (or dummy) | Written when `FLAG_LAST` is set via `o_str0..2`. |
-| `state_out` | f32 | `[B, H, NQ*BQ, 130]` (or dummy) | Written when `!FLAG_LAST`. |
+| `sinks` | bf16 / f16 | `[H]` (or 1-elem dummy) | Per-head learned sink logits when function constant `has_sinks` is true. |
+| `state_in` | f32 | `[B, H, NQ*BQ, 130]` (or dummy) | Online-softmax carry-in `(O[128], max, sum)` when function constant `first_pass` is false. |
+| `out` | bf16 / f16 | `[B, qL, H, 128]` (or dummy) | Written when function constant `last_pass` is true via `o_str0..2`. |
+| `state_out` | f32 | `[B, H, NQ*BQ, 130]` (or dummy) | Written when function constant `last_pass` is false. |
 
 ## Parts that can be swapped
 

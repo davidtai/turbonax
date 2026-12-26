@@ -237,9 +237,6 @@ pub fn encodeQkvMpp(
     const p: graphs.AttnQkvMppParams = .{
         .nsplit = meta.nsplit,
         .tk = @intCast(meta.t_k),
-        .gqa = @intCast(meta.gqa),
-        .tq = @intCast(meta.t_q),
-        .gs = @intCast(meta.gs),
         .scale = meta.scale,
         .kq_sh_lo = common.packI64Lo(meta.kq_sh),
         .kq_sh_hi = common.packI64Hi(meta.kq_sh),

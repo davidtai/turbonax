@@ -16,13 +16,6 @@ pub const PASS_KEYS: u32 = 8192;
 pub const PASS_MIN_GROUPS: u32 = 512;
 pub const MAX_PASSES: usize = 64;
 
-pub const FLAG_CAUSAL: u32 = 1;
-pub const FLAG_HAS_SINKS: u32 = 2;
-pub const FLAG_FIRST: u32 = 4;
-pub const FLAG_LAST: u32 = 8;
-pub const FLAG_ALIGN_Q: u32 = 16;
-pub const FLAG_ALIGN_K: u32 = 32;
-
 /// Key-block pass boundaries matching `src/attention/nax_attention.zig:passEdges`.
 pub fn passEdges(out: *[MAX_PASSES + 1]u32, groups: u32, nk: u32, window: u32) []const u32 {
     const n_pass: u32 = if (window > 0 or groups < PASS_MIN_GROUPS or nk == 0)
@@ -235,13 +228,6 @@ pub fn encodeDenseNax(
 
     const nq_aligned = meta.qL / v.dims.bq;
     const nk_aligned = meta.kL / BK;
-    var flags: u32 = 0;
-    if (meta.do_causal) flags |= FLAG_CAUSAL;
-    if (meta.has_sinks) flags |= FLAG_HAS_SINKS;
-    if (meta.first_pass) flags |= FLAG_FIRST;
-    if (meta.last_pass) flags |= FLAG_LAST;
-    if (align_q) flags |= FLAG_ALIGN_Q;
-    if (align_k) flags |= FLAG_ALIGN_K;
 
     const p: graphs.AttnDenseNaxParams = .{
         .H = @intCast(meta.H),
@@ -257,7 +243,6 @@ pub fn encodeDenseNax(
         .kb_begin = @intCast(meta.kb_begin),
         .kb_end = @intCast(meta.kb_end),
         .window = @intCast(meta.window),
-        .flags = flags,
         .q_str0_lo = common.packI64Lo(meta.q_strides[0]),
         .q_str0_hi = common.packI64Hi(meta.q_strides[0]),
         .q_str1_lo = common.packI64Lo(meta.q_strides[1]),
@@ -440,9 +425,6 @@ pub fn encodeDenseNax256Q8(
 
     const nq_aligned = meta.qL / 64;
     const nk_aligned = meta.kL / BK;
-    var flags: u32 = FLAG_CAUSAL | FLAG_FIRST | FLAG_LAST;
-    if (align_q) flags |= FLAG_ALIGN_Q;
-    if (align_k) flags |= FLAG_ALIGN_K;
 
     const p: graphs.AttnDenseNax256Q8Params = .{
         .H = @intCast(meta.H),
@@ -459,8 +441,6 @@ pub fn encodeDenseNax256Q8(
         .qL_off = @as(i32, @intCast(meta.kL)) - @as(i32, @intCast(meta.qL)),
         .kb_begin = 0,
         .kb_end = @intCast(v.dims.nk),
-        .window = 0,
-        .flags = flags,
         .v_str0_lo = common.packI64Lo(meta.v_strides[0]),
         .v_str0_hi = common.packI64Hi(meta.v_strides[0]),
         .v_str1_lo = common.packI64Lo(meta.v_strides[1]),

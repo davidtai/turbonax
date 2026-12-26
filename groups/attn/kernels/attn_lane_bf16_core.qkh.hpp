@@ -357,7 +357,7 @@ struct AttnLanePartialBf16Core {
     }
 };
 
-/// Lane BF16 verify-tree tail core (`10,240 B <= 16 KiB` SMEM, hoisted `qT` and `S`).
+/// Lane BF16 verify-tree tail core (`18,432 B` SMEM matching v1 32-row K / 64-row V staging).
 /// `Binding::in_t` = `QsChain<AttnNaxTilePrologue, AttnLaneTailLoaderD256, AttnTreePathResolverHook>`.
 /// Grid: `(hkv, ncb, w)`, TG: `(128, 1, 1)`.
 struct AttnLaneTailBf16Core {
@@ -395,6 +395,7 @@ struct AttnLaneTailBf16Core {
         const int gqa_val = tnx_fc_lane_gqa;
         const int maxd_val = tnx_fc_lane_maxd;
         constexpr int tsg_val = Loader::kTSG;
+        static_assert(tsg_val == 4, "AttnLaneTailBf16Core staging loops assume 4 simdgroups (128 threads)");
 
         const device int* paths = Loader::paths_ptr(b);
         const device int* depths = Loader::depths_ptr(b);
@@ -457,22 +458,17 @@ struct AttnLaneTailBf16Core {
             for (int q = 0; q < 16; ++q) {
                 const int row = fm + (q & 1) * 8;
                 if (row >= gqa_val) continue;
-                const device float* src = POA + (baseA + int64_t(row) * p.qs__op_W) * D + (q >> 1) * 16 + fn;
+                const device float* src = POA + (baseA + row * p.qs__op_W) * D + (q >> 1) * 16 + fn;
                 for (int j = 0; j < 4; ++j) {
                     Olo[4 * q + j] = src[j];
                     Ohi[4 * q + j] = src[128 + j];
                 }
             }
-            if (r0 < gqa_val) { m0 = PMA[baseA + int64_t(r0) * p.qs__op_W]; l0 = PLA[baseA + int64_t(r0) * p.qs__op_W]; }
-            if (r1 < gqa_val) { m1 = PMA[baseA + int64_t(r1) * p.qs__op_W]; l1 = PLA[baseA + int64_t(r1) * p.qs__op_W]; }
+            if (r0 < gqa_val) { m0 = PMA[baseA + r0 * p.qs__op_W]; l0 = PLA[baseA + r0 * p.qs__op_W]; }
+            if (r1 < gqa_val) { m1 = PMA[baseA + r1 * p.qs__op_W]; l1 = PLA[baseA + r1 * p.qs__op_W]; }
         }
 
         const uint stride_threads = uint(32 * tsg_val);
-        auto qT = opS.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-        auto S = opS.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(qT)>, decltype(tK32), float>();
-        if (tsg == 0) {
-            qT.load(tQ);
-        }
         for (int kt = kbeg; kt < kend; kt += TK) {
             static_assert(TK / K_STAGE_ROWS == 2, "AttnLaneTailBf16Core assumes TK=64, K_STAGE_ROWS=32");
             static_assert(V_STAGE_ROWS == TK, "AttnLaneTailBf16Core assumes V_STAGE_ROWS=TK=64");
@@ -493,7 +489,8 @@ struct AttnLaneTailBf16Core {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (tsg == 0) {
-                    opS.run(qT, tK32, S);
+                    auto S = opS.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK32), float>();
+                    opS.run(tQ, tK32, S);
                     const float4 va0 = float4(S[0], S[1], S[2], S[3]);
                     const float4 vb0 = float4(S[4], S[5], S[6], S[7]);
                     const float4 va1 = float4(S[8], S[9], S[10], S[11]);
@@ -632,65 +629,70 @@ struct AttnLaneMergeBf16Core {
         const uint lane = QS_HW_LANE_ID();
         const uint hk = QS_BLOCK_IDX_X();
         const uint r = QS_BLOCK_IDX_Y();
-        const int gqa_val = tnx_fc_lane_gqa;
-        if (int(hk) >= p.qs__op_hkv || int(r) >= gqa_val * p.qs__op_w) return;
+        const uint gqa_val = uint(tnx_fc_lane_gqa);
+        const uint ct = uint(p.qs__op_pt) >> 9u;
+        const uint w = uint(p.qs__op_w);
+        const uint ncb = uint(p.qs__op_ncb);
+        const uint ca = uint(p.qs__op_ca);
+        const uint rpa = uint(p.qs__op_rpa);
+        const uint node = r / gqa_val;
+        const uint g = r % gqa_val;
 
-        const int ct = p.qs__op_pt / Loader::kCK;
-        const int node = int(r) / gqa_val;
-        const int g = int(r) % gqa_val;
-
-        const device float* poa = Loader::poa_ptr(b);
+        const device float* poa = Loader::poa_ptr(b) + lane * uint(DP);
         const device float* pma = Loader::pma_ptr(b);
         const device float* pla = Loader::pla_ptr(b);
-        const device float* pob = Loader::pob_ptr(b);
+        const device float* pob = Loader::pob_ptr(b) + lane * uint(DP);
         const device float* pmb = Loader::pmb_ptr(b);
         const device float* plb = Loader::plb_ptr(b);
         device bfloat* out = Store::out_ptr(b);
 
-        static_assert(DP == 8, "AttnLaneMergeBf16Core assumes D=256 (DP=8)");
+        static_assert(DP == 8 && Loader::kCK == 512, "AttnLaneMergeBf16Core assumes D=256 (DP=8), CK=512");
         float m = -INFINITY;
         float l = 0.0f;
         float4 o0 = float4(0.0f);
         float4 o1 = float4(0.0f);
 
-        for (int c = 0; c < ct; ++c) {
-            const int64_t row = (int64_t(hk) * p.qs__op_ca + c) * p.qs__op_rpa + g * p.qs__op_w + node;
-            const float mc = pma[row];
+        // 32-bit element indices are guaranteed strictly < 2^32 by op_contract Step 4 (ElementLimitExceeded).
+        uint row_a = (hk * ca) * rpa + g * w + node;
+        for (uint c = 0; c < ct; ++c, row_a += rpa) {
+            const float mc = pma[row_a];
             if (mc == -INFINITY) continue;
-            const float lc = pla[row];
+            const float lc = pla[row_a];
             const float nm = metal::max(m, mc);
             const float e1 = metal::fast::exp(m - nm);
             const float e2 = metal::fast::exp(mc - nm);
             l = l * e1 + lc * e2;
-            const device float* src = poa + row * D + int(lane) * DP;
+            const device float* src = poa + row_a * uint(D);
             o0 = o0 * e1 + *(const device float4*)(src + 0) * e2;
             o1 = o1 * e1 + *(const device float4*)(src + 4) * e2;
             m = nm;
         }
 
-        for (int c = 0; c < p.qs__op_ncb; ++c) {
-            const int64_t row = ((int64_t(hk) * p.qs__op_ncb + c) * p.qs__op_w + node) * 16 + g;
-            const float mc = pmb[row];
+        uint row_b = ((hk * ncb) * w + node) * 16u + g;
+        const uint step_b = w * 16u;
+        for (uint c = 0; c < ncb; ++c, row_b += step_b) {
+            const float mc = pmb[row_b];
             if (mc == -INFINITY) continue;
-            const float lc = plb[row];
+            const float lc = plb[row_b];
             const float nm = metal::max(m, mc);
             const float e1 = metal::fast::exp(m - nm);
             const float e2 = metal::fast::exp(mc - nm);
             l = l * e1 + lc * e2;
-            const device float* src = pob + row * D + int(lane) * DP;
+            const device float* src = pob + row_b * uint(D);
             o0 = o0 * e1 + *(const device float4*)(src + 0) * e2;
             o1 = o1 * e1 + *(const device float4*)(src + 4) * e2;
             m = nm;
         }
 
-        const int h = int(hk) * gqa_val + g;
-        device bfloat* dst = out + (int64_t(h) * p.qs__op_w + node) * D + int(lane) * DP;
-        *(device vec<bfloat, 4>*)(dst + 0) = vec<bfloat, 4>(
+        const uint h = hk * gqa_val + g;
+        device bfloat* dst = out + (h * w + node) * uint(D) + lane * uint(DP);
+        const vec<bfloat, 4> b0(
             static_cast<bfloat>(o0.x / l), static_cast<bfloat>(o0.y / l),
             static_cast<bfloat>(o0.z / l), static_cast<bfloat>(o0.w / l));
-        *(device vec<bfloat, 4>*)(dst + 4) = vec<bfloat, 4>(
+        const vec<bfloat, 4> b1(
             static_cast<bfloat>(o1.x / l), static_cast<bfloat>(o1.y / l),
             static_cast<bfloat>(o1.z / l), static_cast<bfloat>(o1.w / l));
+        *(device ulong2*)dst = ulong2(as_type<ulong>(b0), as_type<ulong>(b1));
 #else
         (void)b;
         (void)p;

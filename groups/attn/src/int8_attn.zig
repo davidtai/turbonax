@@ -90,7 +90,8 @@ fn validateInt8Quant(
     const elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(bh, meta.L), d);
     try common.checkStridedBuffer4(xf, .{ meta.B, meta.H, meta.L, d }, meta.strides);
     if (meta.contig) {
-        if (elems > std.math.maxInt(u32)) return error.InvalidShape;
+        // op_contract Step 4 enforces x/q element count <= maxInt(u32) (error.ElementLimitExceeded),
+        // keeping the 32-bit contiguous element offset strictly in-bounds.
         if ((try op_contract.layoutOf(xf)) != .row_contiguous) return error.InvalidShape;
         const exp_s2: i64 = @intCast(d);
         const exp_s1: i64 = @intCast(try op_contract.checkedMulU64(meta.L, d));
@@ -182,8 +183,6 @@ pub fn encodeInt8Quant(
         .B = meta.B,
         .H = meta.H,
         .L = meta.L,
-        .sg_per_tg = v.dims.sg_per_tg,
-        .contig = @intFromBool(meta.contig),
         .eps = meta.eps,
         .s0_lo = common.packI64Lo(meta.strides[0]),
         .s0_hi = common.packI64Hi(meta.strides[0]),
@@ -472,5 +471,16 @@ test "attn/int8_attn: negative contracts reject L < 32, mismatched GQA, bad quan
     // OOB padded stride MUST be rejected.
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &qfacts_strided, .{
         .kind = .q1_d128, .B = 1, .H = 4, .L = 64, .contig = false, .eps = 1e-20, .strides = .{ 4 * 64 * 128, 1 << 20, 128, 1 },
+    }));
+    // 2^32 contiguous elements MUST be rejected by op_contract Step 4 before 32-bit kernel indexing.
+    const qfacts_u32_limit: op_contract.Facts(Int8QuantArg) = .init(.{
+        .x = common.makeFakeFacts(&.{ 1, 32, 1 << 20, 128 }, .bfloat16, 1),
+        .mean = common.makeFakeFacts(&.{ 1, 32, 1, 128 }, .bfloat16, 2),
+        .q = common.makeFakeFacts(&.{ 1, 32, 1 << 20, 128 }, .int8, 3),
+        .scales = common.makeFakeFacts(&.{ 32 * (1 << 20) }, .float32, 4),
+    });
+    try std.testing.expectError(error.ElementLimitExceeded, op_contract.validate(&INT8_QUANT_CONTRACT, .metal, &qfacts_u32_limit, .{
+        .kind = .q1_d128, .B = 1, .H = 32, .L = 1 << 20, .contig = true, .eps = 1e-20,
+        .strides = .{ 32 * (1 << 20) * 128, (1 << 20) * 128, 128, 1 },
     }));
 }
