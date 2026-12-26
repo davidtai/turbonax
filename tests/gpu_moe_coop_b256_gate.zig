@@ -883,6 +883,7 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
     const row_s2_64 = row_s2_64_opt orelse return error.MissingStage2Bm64Row;
 
     var speed_gate: harness.SpeedGate = .{};
+    var visited_shapes: usize = 0;
 
     // ── A. Stage-1 Rows (L157 single-W & L315 split-W) ──────────────────────
     for ([_]table.DispatchRow{ row_s1, row_s1_sw }) |row| {
@@ -1018,6 +1019,7 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
                     .xs = xs, .ws_gu = ws_gu, .tiles = tiles, .tcount = tcount, .rmap = rmap, .y1 = y1.view, .y2 = y2.view,
                 }, Arm.encOld, Arm.encNew, &.{}, .{});
             }
+            visited_shapes += 1;
         }
     }
 
@@ -1194,21 +1196,24 @@ pub fn runCoopB256PerRowVerification(run_timing: bool) !void {
                     .y2 = y2.view, .oi2 = oi2.view, .ov2 = ov2.view, .oc2 = oc2.view,
                 }, Arm.encOld, Arm.encNew, &.{}, .{});
             }
+            visited_shapes += 1;
         }
     }
+
+    const EXPECTED_COOP_B256_ROWS: usize = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var n: usize = 0;
+        for (table.ROWS) |row| {
+            if (row.family == .moe_coop_b256) n += row.shapes.len;
+        }
+        break :blk n;
+    };
+    try std.testing.expectEqual(EXPECTED_COOP_B256_ROWS, visited_shapes);
 
     // Core-math GPU mutant suite across all 4 variants.
     try runCoopB256GpuMutants(allocator, &ctx, &arena, row_s1, row_s1_sw, row_s2_32, row_s2_64);
 
     if (run_timing) {
-        const EXPECTED_COOP_B256_ROWS: usize = comptime blk: {
-            @setEvalBranchQuota(200_000);
-            var n: usize = 0;
-            for (table.ROWS) |row| {
-                if (row.family == .moe_coop_b256) n += row.shapes.len;
-            }
-            break :blk n;
-        };
         try speed_gate.finish(EXPECTED_COOP_B256_ROWS, "PR10-COOP-B256");
         try harness.doneSpeedGate();
         speed_done = true;

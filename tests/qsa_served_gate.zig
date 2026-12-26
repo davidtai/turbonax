@@ -342,7 +342,7 @@ pub fn runQsaRow(
     speed_gate: ?*harness.SpeedGate,
 ) !usize {
     const q = row.qsa orelse return error.MissingQsaSpec;
-    var timed_rows: usize = 0;
+    var visited_shapes: usize = 0;
 
     switch (row.family) {
         .qsa_prep_idx_q => {
@@ -421,10 +421,10 @@ pub fn runQsaRow(
                     var lbl_buf: [160]u8 = undefined;
                     const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:nq{d}_C{d}", .{ row.record_line, v2_id, n_q, c_dim }) catch v2_id;
                     _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
-                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} n_q={d:<6} C={d:<5} guard=OK PASS\n", .{ row.record_line, row.base_name, n_q, c_dim });
                 }
+                visited_shapes += 1;
             }
         },
 
@@ -482,10 +482,10 @@ pub fn runQsaRow(
                     var lbl_buf: [160]u8 = undefined;
                     const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:kv{d}_sp{d}", .{ row.record_line, v2_id, kv_len, n_splits }) catch v2_id;
                     _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
-                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} kv_len={d:<6} splits={d:<3} guard=OK PASS\n", .{ row.record_line, row.base_name, kv_len, n_splits });
                 }
+                visited_shapes += 1;
             }
         },
 
@@ -562,11 +562,11 @@ pub fn runQsaRow(
                     try assertGuardUntouched(km2.raw, elems, 2);
                     try assertGuardUntouched(vm2.raw, elems, 2);
 
+                    if (ki == 0) visited_shapes += 1;
                     if (run_timing and ki == 0) {
                         var lbl_buf: [160]u8 = undefined;
                         const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:hkv{d}_sp{d}", .{ row.record_line, v2_id, hkv, n_splits }) catch v2_id;
                         _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
-                        timed_rows += 1;
                     } else if (!run_timing) {
                         std.debug.print("  [0-ULP] L{d:<4} {s:<30} hkv={d:<3} splits={d:<3} kv_len={d:<5} guard=OK PASS\n", .{ row.record_line, row.base_name, hkv, n_splits, kv_len });
                     }
@@ -654,10 +654,10 @@ pub fn runQsaRow(
                     var lbl_buf: [160]u8 = undefined;
                     const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:kv{d}_hkv{d}", .{ row.record_line, v2_id, kv_len, hkv }) catch v2_id;
                     _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
-                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} kv_len={d:<6} blk={d} guard=OK PASS\n", .{ row.record_line, row.base_name, kv_len, @intFromBool(q.blk_kv) });
                 }
+                visited_shapes += 1;
             }
         },
 
@@ -766,10 +766,10 @@ pub fn runQsaRow(
                     var lbl_buf: [160]u8 = undefined;
                     const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:r{d}_nb{d}", .{ row.record_line, v2_id, rows_q, nb }) catch v2_id;
                     _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
-                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} rows={d:<6} nb={d:<5} off={d:<5} nsh={d:<3} guard=OK PASS\n", .{ row.record_line, row.base_name, rows_q, nb, causal_off, nsh });
                 }
+                visited_shapes += 1;
             }
         },
 
@@ -858,10 +858,10 @@ pub fn runQsaRow(
                     var lbl_buf: [160]u8 = undefined;
                     const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:s{d}_nb{d}", .{ row.record_line, v2_id, seq_len, nb }) catch v2_id;
                     _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
-                    timed_rows += 1;
                 } else if (si < 4 or si + 1 == row.shapes.len) {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} seq={d:<5} nb={d:<5} K={d:<3} ({d}/{d}) guard=OK PASS\n", .{ row.record_line, row.base_name, seq_len, nb, kb, si + 1, row.shapes.len });
                 }
+                visited_shapes += 1;
             }
         },
 
@@ -971,10 +971,10 @@ pub fn runQsaRow(
                     var lbl_buf: [160]u8 = undefined;
                     const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:q{d}_kv{d}", .{ row.record_line, v2_id, q_len, kv_len }) catch v2_id;
                     _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
-                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} q_len={d:<6} kv_len={d:<6} guard=OK PASS\n", .{ row.record_line, row.base_name, q_len, kv_len });
                 }
+                visited_shapes += 1;
             }
         },
 
@@ -1069,10 +1069,10 @@ pub fn runQsaRow(
                     var lbl_buf: [160]u8 = undefined;
                     const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:ns{d}_hkv{d}", .{ row.record_line, v2_id, ns, hkv }) catch v2_id;
                     _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
-                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} ns={d:<3} hkv={d:<2} guard=OK PASS\n", .{ row.record_line, row.base_name, ns, hkv });
                 }
+                visited_shapes += 1;
             }
         },
 
@@ -1145,17 +1145,17 @@ pub fn runQsaRow(
                     var lbl_buf: [160]u8 = undefined;
                     const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:hq{d}_ns{d}", .{ row.record_line, v2_id, hq, ns }) catch v2_id;
                     _ = try harness.runStandardSpeedRow(allocator, speed_gate.?, ctx, lbl, st, State.encOld, State.encNew, &.{}, .{});
-                    timed_rows += 1;
                 } else {
                     std.debug.print("  [0-ULP] L{d:<4} {s:<30} hq={d:<3} ns={d:<3} guard=OK PASS\n", .{ row.record_line, row.base_name, hq, ns });
                 }
+                visited_shapes += 1;
             }
         },
 
         else => return error.UnexpectedFamily,
     }
 
-    return timed_rows;
+    return visited_shapes;
 }
 
 /// Standalone 15-row QSA served-dispatch verification, f64/domain/mutant suite, and
@@ -1180,23 +1180,25 @@ pub fn runQsaPerRowVerification(comptime run_timing: bool) !void {
 
     var gate: harness.SpeedGate = .{};
     var qsa_rows: usize = 0;
+    var visited_shapes: usize = 0;
     for (table.ROWS) |row| {
         if (!isQsaFamily(row.family)) continue;
         const v2_id = row.v2_graph orelse return error.MissingQsaV2Graph;
-        _ = try runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing, if (run_timing) &gate else null);
+        visited_shapes += try runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing, if (run_timing) &gate else null);
         qsa_rows += 1;
     }
+    const EXPECTED_QSA_TIMED_ROWS: usize = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var n: usize = 0;
+        for (table.ROWS) |row| {
+            if (isQsaFamily(row.family)) n += row.shapes.len;
+        }
+        break :blk n;
+    };
     try std.testing.expectEqual(@as(usize, 15), qsa_rows);
+    try std.testing.expectEqual(EXPECTED_QSA_TIMED_ROWS, visited_shapes);
     try runQsaSyntheticAndOracleTests(allocator, &ctx, &arena);
     if (run_timing) {
-        const EXPECTED_QSA_TIMED_ROWS: usize = comptime blk: {
-            @setEvalBranchQuota(200_000);
-            var n: usize = 0;
-            for (table.ROWS) |row| {
-                if (isQsaFamily(row.family)) n += row.shapes.len;
-            }
-            break :blk n;
-        };
         try gate.finish(EXPECTED_QSA_TIMED_ROWS, "QSA-15ROW");
         try harness.doneSpeedGate();
         speed_done = true;

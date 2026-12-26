@@ -1354,6 +1354,7 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
 
     var tracker: harness.BranchTracker(Det5Branch) = .{};
     var speed_gate: harness.SpeedGate = .{};
+    var visited_timed_shapes: usize = 0;
 
     // ------------------------------------------------------------------------
     // A. L154 `hint8_moe_det5_build_table` — exactness, boundaries, collisions, & timing
@@ -1566,6 +1567,7 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
                 .{},
             );
         }
+        visited_timed_shapes += 1;
     }
 
     // ------------------------------------------------------------------------
@@ -1741,8 +1743,20 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
                     .{},
                 );
             }
+            visited_timed_shapes += 1;
         }
     }
+
+    const EXPECTED_DET5_TIMED_ROWS: usize = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var n: usize = 0;
+        for (table.ROWS) |row| {
+            if (row.family == .moe_det5_build_table) n += 1;
+            if (row.family == .moe_det_i32_fin_det5) n += row.shapes.len;
+        }
+        break :blk n;
+    };
+    try std.testing.expectEqual(EXPECTED_DET5_TIMED_ROWS, visited_timed_shapes);
 
     // Verify all 14 audited branches were genuinely reached.
     try tracker.assertAllReached("moe_det5_finalize_all_branches");
@@ -1753,15 +1767,6 @@ pub fn runMoeDet5FinalizePerRowVerification(run_timing: bool) !void {
     try runAllDet5GpuMutants(allocator, &ctx, &arena, row_bt, row_sh, row_f32);
 
     if (run_timing) {
-        const EXPECTED_DET5_TIMED_ROWS: usize = comptime blk: {
-            @setEvalBranchQuota(200_000);
-            var n: usize = 0;
-            for (table.ROWS) |row| {
-                if (row.family == .moe_det5_build_table) n += 1;
-                if (row.family == .moe_det_i32_fin_det5) n += row.shapes.len;
-            }
-            break :blk n;
-        };
         try speed_gate.finish(EXPECTED_DET5_TIMED_ROWS, "PR9-DET5-FINALIZE");
         try harness.doneSpeedGate();
         speed_done = true;

@@ -915,15 +915,17 @@ pub fn runQuantPerRowVerification(run_timing: bool) !void {
     try runF64Oracles(allocator, &ctx, &arena);
     try runGpuMutants(allocator, &ctx, &arena);
 
+    const EXPECTED_QUANT_TIMED_ROWS: usize = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var n: usize = 0;
+        for (table.ROWS) |row| {
+            if (row.family == .quant_rot) n += row.shapes.len;
+        }
+        break :blk n;
+    };
+    try std.testing.expectEqual(EXPECTED_QUANT_TIMED_ROWS, total_shapes);
+
     if (run_timing) {
-        const EXPECTED_QUANT_TIMED_ROWS: usize = comptime blk: {
-            @setEvalBranchQuota(200_000);
-            var n: usize = 0;
-            for (table.ROWS) |row| {
-                if (row.family == .quant_rot) n += row.shapes.len;
-            }
-            break :blk n;
-        };
         try gate.finish(EXPECTED_QUANT_TIMED_ROWS, "turbonax_quant");
         try harness.doneSpeedGate();
         speed_done = true;
