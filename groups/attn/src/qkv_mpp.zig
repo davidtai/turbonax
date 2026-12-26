@@ -263,7 +263,7 @@ pub fn encodeQkvMpp(
     const tg = [3]u32{ 256, 1, 1 };
     const root = graphs.graph_attn_qkv_mpp_b4_m8_bf16.single;
     const ticket = v.ticket();
-    try enc.bindPipeline(ticket, compiled.pso);
+    try common.bindPipeline(enc, ticket, compiled);
     try enc.setTensorReadOnly(bufs.q, comptime common.bufSlot(root, "q"));
     try enc.setTensorReadOnly(bufs.kq, comptime common.bufSlot(root, "kq"));
     try enc.setTensorReadOnly(bufs.ksc, comptime common.bufSlot(root, "ksc"));

@@ -16,13 +16,8 @@
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
-constant bool tnx_fc_256q8_do_causal  [[function_constant(0)]];
-constant bool tnx_fc_256q8_has_sinks  [[function_constant(1)]];
-constant bool tnx_fc_256q8_first_pass [[function_constant(2)]];
-constant bool tnx_fc_256q8_last_pass  [[function_constant(3)]];
-constant bool tnx_fc_256q8_align_q    [[function_constant(4)]];
-constant bool tnx_fc_256q8_align_k    [[function_constant(5)]];
-constant bool tnx_fc_256q8_has_window [[function_constant(6)]];
+constant bool tnx_fc_256q8_align_q [[function_constant(0)]];
+constant bool tnx_fc_256q8_align_k [[function_constant(1)]];
 #endif
 
 namespace qs_hooks {
@@ -215,14 +210,14 @@ struct AttnDenseNax256Q8Core {
         const uint simd_lane_id = QS_HW_LANE_ID();
         const uint3 tid = qs_tgid3;
 
-        const bool do_causal  = is_function_constant_defined(tnx_fc_256q8_do_causal)  ? tnx_fc_256q8_do_causal  : ((p.qs__op_flags & 1u) != 0u);
-        const bool has_sinks  = is_function_constant_defined(tnx_fc_256q8_has_sinks)  ? tnx_fc_256q8_has_sinks  : ((p.qs__op_flags & 2u) != 0u);
-        const bool first_pass = is_function_constant_defined(tnx_fc_256q8_first_pass) ? tnx_fc_256q8_first_pass : ((p.qs__op_flags & 4u) != 0u);
-        const bool last_pass  = is_function_constant_defined(tnx_fc_256q8_last_pass)  ? tnx_fc_256q8_last_pass  : ((p.qs__op_flags & 8u) != 0u);
-        const bool align_Q    = is_function_constant_defined(tnx_fc_256q8_align_q)    ? tnx_fc_256q8_align_q    : ((p.qs__op_flags & 16u) != 0u);
-        const bool align_K    = is_function_constant_defined(tnx_fc_256q8_align_k)    ? tnx_fc_256q8_align_k    : ((p.qs__op_flags & 32u) != 0u);
-        const bool has_window = is_function_constant_defined(tnx_fc_256q8_has_window) ? tnx_fc_256q8_has_window : (p.qs__op_window > 0);
-        const int eff_window  = has_window ? p.qs__op_window : 0;
+        constexpr bool do_causal  = true;
+        constexpr bool has_sinks  = false;
+        constexpr bool first_pass = true;
+        constexpr bool last_pass  = true;
+        constexpr bool has_window = false;
+        constexpr int eff_window  = 0;
+        const bool align_Q = tnx_fc_256q8_align_q;
+        const bool align_K = tnx_fc_256q8_align_k;
 
         const int64_t v_str0 = TileOps::unpack_i64(p.qs__op_v_str0_lo, p.qs__op_v_str0_hi);
         const int64_t v_str1 = TileOps::unpack_i64(p.qs__op_v_str1_lo, p.qs__op_v_str1_hi);

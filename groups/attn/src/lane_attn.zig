@@ -170,7 +170,7 @@ pub fn encodeLanePartial(
     const tg = [3]u32{ meta.plan.sg * 32, 1, 1 };
     const root = graphs.graph_attn_lane_partial_d256_bf16.single;
     const ticket = v.ticket();
-    try enc.bindPipeline(ticket, compiled.pso);
+    try common.bindPipeline(enc, ticket, compiled);
     try enc.setTensorReadOnly(bufs.q, comptime common.bufSlot(root, "q"));
     try enc.setTensorReadOnly(bufs.k, comptime common.bufSlot(root, "k"));
     try enc.setTensorReadOnly(bufs.v, comptime common.bufSlot(root, "v"));
@@ -276,7 +276,6 @@ pub fn encodeLaneTail(
     var fc: qs.FnConstants = .{};
     try fc.putInt32(0, @intCast(meta.plan.gqa));
     try fc.putInt32(1, @intCast(meta.plan.maxd));
-    try fc.putInt32(2, @intCast(TAIL_SG));
     const compiled = try common.compileAndValidatePipelineFc(
         dev,
         cache,
@@ -309,7 +308,7 @@ pub fn encodeLaneTail(
     const tg = [3]u32{ TAIL_SG * 32, 1, 1 };
     const root = graphs.graph_attn_lane_tail_d256_bf16.single;
     const ticket = v.ticket();
-    try enc.bindPipeline(ticket, compiled.pso);
+    try common.bindPipeline(enc, ticket, compiled);
     try enc.setTensorReadOnly(bufs.q, comptime common.bufSlot(root, "q"));
     try enc.setTensorReadOnly(bufs.k, comptime common.bufSlot(root, "k"));
     try enc.setTensorReadOnly(bufs.v, comptime common.bufSlot(root, "v"));
@@ -414,7 +413,7 @@ pub fn encodeLaneMerge(
     const tg = [3]u32{ 32, 1, 1 };
     const root = graphs.graph_attn_lane_merge_d256_bf16.single;
     const ticket = v.ticket();
-    try enc.bindPipeline(ticket, compiled.pso);
+    try common.bindPipeline(enc, ticket, compiled);
     try enc.setTensorReadOnly(bufs.poa, comptime common.bufSlot(root, "poa"));
     try enc.setTensorReadOnly(bufs.pma, comptime common.bufSlot(root, "pma"));
     try enc.setTensorReadOnly(bufs.pla, comptime common.bufSlot(root, "pla"));

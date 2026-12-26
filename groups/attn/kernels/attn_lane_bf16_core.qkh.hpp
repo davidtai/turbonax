@@ -18,7 +18,6 @@
 
 constant int tnx_fc_lane_gqa  [[function_constant(0)]];
 constant int tnx_fc_lane_maxd [[function_constant(1)]];
-constant int tnx_fc_lane_tsg  [[function_constant(2)]];
 #endif
 
 namespace qs_hooks {
@@ -56,6 +55,7 @@ struct AttnLaneTailLoaderD256 {
     QS_STATIC_CONSTEXPR int kTK = 64;
     QS_STATIC_CONSTEXPR int kKStageRows = 32;
     QS_STATIC_CONSTEXPR int kVStageRows = 64;
+    QS_STATIC_CONSTEXPR int kTSG = 4;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 x, QS_CONST_REF(CtxT) ctx) {
@@ -392,9 +392,9 @@ struct AttnLaneTailBf16Core {
         const uint cb = tgid.y;
         const uint node = tgid.z;
 
-        const int gqa_val = is_function_constant_defined(tnx_fc_lane_gqa) ? tnx_fc_lane_gqa : p.qs__op_gqa;
-        const int maxd_val = is_function_constant_defined(tnx_fc_lane_maxd) ? tnx_fc_lane_maxd : p.qs__op_maxd;
-        const int tsg_val = is_function_constant_defined(tnx_fc_lane_tsg) ? tnx_fc_lane_tsg : p.qs__op_tsg;
+        const int gqa_val = tnx_fc_lane_gqa;
+        const int maxd_val = tnx_fc_lane_maxd;
+        constexpr int tsg_val = Loader::kTSG;
 
         const device int* paths = Loader::paths_ptr(b);
         const device int* depths = Loader::depths_ptr(b);
@@ -632,7 +632,7 @@ struct AttnLaneMergeBf16Core {
         const uint lane = QS_HW_LANE_ID();
         const uint hk = QS_BLOCK_IDX_X();
         const uint r = QS_BLOCK_IDX_Y();
-        const int gqa_val = is_function_constant_defined(tnx_fc_lane_gqa) ? tnx_fc_lane_gqa : p.qs__op_gqa;
+        const int gqa_val = tnx_fc_lane_gqa;
         if (int(hk) >= p.qs__op_hkv || int(r) >= gqa_val * p.qs__op_w) return;
 
         const int ct = p.qs__op_pt / Loader::kCK;

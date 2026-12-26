@@ -241,3 +241,9 @@ pub fn compileAndValidatePipelineFc(
     try validatePsoOccupancy(metrics, occupancy);
     return .{ .pso = pso, .metrics = metrics };
 }
+
+/// Single centralized bind helper for all Package A attention pipelines (including
+/// function-constant specialized PSOs) so checked bind-path migrations touch one site.
+pub fn bindPipeline(enc: *qs.Encoder, ticket: anytype, compiled: CompiledPipeline) qs.Error!void {
+    try enc.bindPipeline(ticket, compiled.pso);
+}

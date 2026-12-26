@@ -184,8 +184,8 @@ struct AttnInt8QuantCore {
         const uint B = p.qs__op_B;
         const uint Hx = p.qs__op_H;
         const uint L = p.qs__op_L;
-        const bool contig = is_function_constant_defined(tnx_fc_i8q_contig) ? tnx_fc_i8q_contig : (p.qs__op_contig != 0u);
-        const uint sg_per_tg = is_function_constant_defined(tnx_fc_i8q_sg) ? tnx_fc_i8q_sg : p.qs__op_sg_per_tg;
+        const bool contig = tnx_fc_i8q_contig;
+        const uint sg_per_tg = tnx_fc_i8q_sg;
         const uint nb = (ROWS == 1) ? L : ((L + uint(ROWS) - 1u) / uint(ROWS));
         const uint id = QS_BLOCK_IDX_X() * sg_per_tg + QS_HW_WARP_ID();
         if (id >= B * Hx * nb) return;
@@ -195,7 +195,7 @@ struct AttnInt8QuantCore {
         const int64_t s1 = unpack_i64(p.qs__op_s1_lo, p.qs__op_s1_hi);
         const int64_t rs = unpack_i64(p.qs__op_s2_lo, p.qs__op_s2_hi);
         const int64_t cs = unpack_i64(p.qs__op_s3_lo, p.qs__op_s3_hi);
-        const bool cs1 = is_function_constant_defined(tnx_fc_i8q_cs1) ? tnx_fc_i8q_cs1 : (cs == 1);
+        const bool cs1 = tnx_fc_i8q_cs1;
 
         const bool fast_row_id = (ROWS == 1 && !HAS_MEAN && contig);
         const uint bh = fast_row_id ? 0u : (id / nb);

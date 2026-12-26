@@ -198,7 +198,7 @@ pub fn encodeInt8Quant(
     const tg = [3]u32{ v.dims.sg_per_tg * 32, 1, 1 };
     const root = graphs.graph_attn_int8_quant_q1_d128_bf16.single;
     const ticket = v.ticket();
-    try enc.bindPipeline(ticket, compiled.pso);
+    try common.bindPipeline(enc, ticket, compiled);
     try enc.setTensorReadOnly(bufs.x, comptime common.bufSlot(root, "x"));
     try enc.setTensorReadOnly(bufs.mean, comptime common.bufSlot(root, "mean"));
     try enc.setTensor(bufs.q, comptime common.bufSlot(root, "q"));
@@ -280,7 +280,7 @@ pub fn encodeInt8Vprep(
     const tg = [3]u32{ 256, 1, 1 };
     const root = graphs.graph_attn_int8_vprep_d128_bf16.single;
     const ticket = v.ticket();
-    try enc.bindPipeline(ticket, compiled.pso);
+    try common.bindPipeline(enc, ticket, compiled);
     try enc.setTensorReadOnly(bufs.v, comptime common.bufSlot(root, "v"));
     try enc.setTensorReadOnly(bufs.vm, comptime common.bufSlot(root, "vm"));
     try enc.setTensor(bufs.vi, comptime common.bufSlot(root, "vi"));
@@ -384,7 +384,7 @@ pub fn encodeFlashInt8D128(
     const tg = [3]u32{ 128, 1, 1 };
     const root = graphs.graph_attn_flash_int8_d128_bf16.single;
     const ticket = v.ticket();
-    try enc.bindPipeline(ticket, compiled.pso);
+    try common.bindPipeline(enc, ticket, compiled);
     try enc.setTensorReadOnly(bufs.qi, comptime common.bufSlot(root, "qi"));
     try enc.setTensorReadOnly(bufs.ki, comptime common.bufSlot(root, "ki"));
     try enc.setTensorReadOnly(bufs.vi, comptime common.bufSlot(root, "vi"));

@@ -487,9 +487,25 @@ test "gpu-pkg-a-attn-parity: 1. nax_attention dense dk128/192 wn1/2 (bf16 + f16 
 
     // Deliberate GPU mutant: drop last key block in dk192_wn2 -> must diverge from v1!
     try arena.reset();
+    // Rule-2 fail-closed check: missing required function constants MUST fail pipeline creation.
+    if (ctx.dev.compileKernelFc(.msl, fusion_gen.attn_dense_nax_dk192_dv128_wn2_bf16_metal_msl, fusion_gen.attn_dense_nax_dk192_dv128_wn2_bf16_metal_fn, .mlx_safe, &.none)) |p_bad| {
+        var p_mut = p_bad;
+        p_mut.deinit();
+        return error.MissingFnConstantWasNotRefused;
+    } else |_| {}
+
     const mut_src = try patchSingleOccurrence(alloc, fusion_gen.attn_dense_nax_dk192_dv128_wn2_bf16_metal_msl, "for (int kb = kb_lo; kb < kb_hi; ++kb)", "for (int kb = kb_lo; kb + 1 < kb_hi; ++kb)");
     defer alloc.free(mut_src);
-    const mut_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_dense_nax_dk192_dv128_wn2_bf16_metal_fn, .msl_source = mut_src, .math_mode = .mlx_safe });
+    var dense_mut_fc: qs.FnConstants = .{};
+    try dense_mut_fc.putBool(0, true);
+    try dense_mut_fc.putBool(1, false);
+    try dense_mut_fc.putBool(2, true);
+    try dense_mut_fc.putBool(3, true);
+    try dense_mut_fc.putBool(4, true);
+    try dense_mut_fc.putBool(5, true);
+    try dense_mut_fc.putBool(6, false);
+    var mut_pso = try ctx.dev.compileKernelFc(.msl, mut_src, fusion_gen.attn_dense_nax_dk192_dv128_wn2_bf16_metal_fn, .mlx_safe, &dense_mut_fc);
+    defer mut_pso.deinit();
     const q = try arena.allocTensor(&.{ 1, 4, 64, 192 }, .bfloat16);
     const k = try arena.allocTensor(&.{ 1, 2, 128, 192 }, .bfloat16);
     const v = try arena.allocTensor(&.{ 1, 2, 128, 128 }, .bfloat16);
@@ -779,9 +795,18 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + HKV>1 + stride
     // Compiled GPU mutant: drop last key block in 256q8_wm4_bf16 -> must diverge.
     {
         try arena.reset();
+        if (ctx.dev.compileKernelFc(.msl, fusion_gen.attn_dense_nax_256q8_wm4_bf16_metal_msl, fusion_gen.attn_dense_nax_256q8_wm4_bf16_metal_fn, .mlx_safe, &.none)) |p_bad| {
+            var p_mut = p_bad;
+            p_mut.deinit();
+            return error.MissingFnConstantWasNotRefused;
+        } else |_| {}
         const mut_src = try patchSingleOccurrence(alloc, fusion_gen.attn_dense_nax_256q8_wm4_bf16_metal_msl, "for (int kb = kb_lo; kb < kb_hi; ++kb)", "for (int kb = kb_lo; kb + 1 < kb_hi; ++kb)");
         defer alloc.free(mut_src);
-        const mut_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_dense_nax_256q8_wm4_bf16_metal_fn, .msl_source = mut_src, .math_mode = .mlx_safe });
+        var q8_mut_fc: qs.FnConstants = .{};
+        try q8_mut_fc.putBool(0, true);
+        try q8_mut_fc.putBool(1, true);
+        var mut_pso = try ctx.dev.compileKernelFc(.msl, mut_src, fusion_gen.attn_dense_nax_256q8_wm4_bf16_metal_fn, .mlx_safe, &q8_mut_fc);
+        defer mut_pso.deinit();
         const qi = try arena.allocTensor(&.{ 1, 6, 64, 256 }, .int8);
         const ki = try arena.allocTensor(&.{ 1, 1, 128, 256 }, .int8);
         const qs_t = try arena.allocTensor(&.{6}, .float32);
@@ -1172,9 +1197,18 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
         try std.testing.expect(kp_vsh > 100);
 
         // Mutant 3b: lane_tail drops last key -> reads CLEAN poa_ok/pma_ok/pla_ok, writes ONLY to pob_m/pmb_m/plb_m
+        if (ctx.dev.compileKernelFc(.msl, fusion_gen.attn_lane_tail_d256_bf16_metal_msl, fusion_gen.attn_lane_tail_d256_bf16_metal_fn, .mlx_safe, &.none)) |p_bad| {
+            var p_mut = p_bad;
+            p_mut.deinit();
+            return error.MissingFnConstantWasNotRefused;
+        } else |_| {}
+        var lt_fc: qs.FnConstants = .{};
+        try lt_fc.putInt32(0, @intCast(plan.gqa));
+        try lt_fc.putInt32(1, @intCast(plan.maxd));
         const mt_src = try patchSingleOccurrence(alloc, fusion_gen.attn_lane_tail_d256_bf16_metal_msl, "(base_key + 0 < lim) ? (v.x * p.qs__op_scale) : -INFINITY,", "(base_key + 1 < lim) ? (v.x * p.qs__op_scale) : -INFINITY,");
         defer alloc.free(mt_src);
-        const mt_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_lane_tail_d256_bf16_metal_fn, .msl_source = mt_src, .math_mode = .mlx_safe });
+        var mt_pso = try ctx.dev.compileKernelFc(.msl, mt_src, fusion_gen.attn_lane_tail_d256_bf16_metal_fn, .mlx_safe, &lt_fc);
+        defer mt_pso.deinit();
         const pt_base: attn.AttnLaneTailParams = .{
             .gqa = @intCast(plan.gqa), .P = @intCast(plan.p), .PT = @intCast(plan.pt), .W = @intCast(plan.w),
             .ncb = @intCast(plan.ncb), .ca = @intCast(@max(plan.ca, 1)), .rpa = @intCast(plan.rp), .maxd = @intCast(plan.maxd), .tsg = 4, .scale = 1.0 / 16.0,
@@ -1214,7 +1248,8 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             "const int64_t v_sh = k_sh;\n        const int64_t v_ss = TileOps::unpack_i64(p.qs__op_v_ss_lo, p.qs__op_v_ss_hi);\n\n        const device bfloat* kbase",
         );
         defer alloc.free(mt_vsh_src);
-        const mt_vsh_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_lane_tail_d256_bf16_metal_fn, .msl_source = mt_vsh_src, .math_mode = .mlx_safe });
+        var mt_vsh_pso = try ctx.dev.compileKernelFc(.msl, mt_vsh_src, fusion_gen.attn_lane_tail_d256_bf16_metal_fn, .mlx_safe, &lt_fc);
+        defer mt_vsh_pso.deinit();
         {
             const root = attn.graphs.graph_attn_lane_tail_d256_bf16.single;
             var cb = try ctx.beginCommandBuffer(false);
@@ -1253,9 +1288,17 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
         try verifyGuardedExact("lane_merge_clean_ctrl", out_ok_g, out_ctrl_g, 24 * 16 * 256);
 
         // Mutant 3c: lane_merge skips last tail chunk -> reads CLEAN poa_ok..plb_ok, must diverge from out_ok_g
+        if (ctx.dev.compileKernelFc(.msl, fusion_gen.attn_lane_merge_d256_bf16_metal_msl, fusion_gen.attn_lane_merge_d256_bf16_metal_fn, .mlx_safe, &.none)) |p_bad| {
+            var p_mut = p_bad;
+            p_mut.deinit();
+            return error.MissingFnConstantWasNotRefused;
+        } else |_| {}
+        var lm_fc: qs.FnConstants = .{};
+        try lm_fc.putInt32(0, @intCast(plan.gqa));
         const mm_src = try patchSingleOccurrence(alloc, fusion_gen.attn_lane_merge_d256_bf16_metal_msl, "for (int c = 0; c < p.qs__op_ncb; ++c)", "for (int c = 0; c + 1 < p.qs__op_ncb; ++c)");
         defer alloc.free(mm_src);
-        const mm_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_lane_merge_d256_bf16_metal_fn, .msl_source = mm_src, .math_mode = .mlx_safe });
+        var mm_pso = try ctx.dev.compileKernelFc(.msl, mm_src, fusion_gen.attn_lane_merge_d256_bf16_metal_fn, .mlx_safe, &lm_fc);
+        defer mm_pso.deinit();
         {
             const root = attn.graphs.graph_attn_lane_merge_d256_bf16.single;
             const pm: attn.AttnLaneMergeParams = .{
@@ -1423,12 +1466,23 @@ test "gpu-pkg-a-attn-parity: 4. qkv_mpp packed affine KV (all 28/28 graphs + str
     //   (4a) dropping the last page, (4b) conflating `vq_sh = kq_sh` (stays strictly in-bounds of vq_raw).
     {
         try arena.reset();
+        if (ctx.dev.compileKernelFc(.msl, fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_msl, fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_fn, .mlx_safe, &.none)) |p_bad| {
+            var p_mut = p_bad;
+            p_mut.deinit();
+            return error.MissingFnConstantWasNotRefused;
+        } else |_| {}
+        var qkv_mut_fc: qs.FnConstants = .{};
+        try qkv_mut_fc.putInt32(0, 64);
+        try qkv_mut_fc.putInt32(1, 6);
+        try qkv_mut_fc.putInt32(2, 4);
         const mq_src = try patchSingleOccurrence(alloc, fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_msl, "for (int page = pb; page < pe; ++page)", "for (int page = pb; page + 1 < pe; ++page)");
         defer alloc.free(mq_src);
-        const mq_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_fn, .msl_source = mq_src, .math_mode = .mlx_safe });
+        var mq_pso = try ctx.dev.compileKernelFc(.msl, mq_src, fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_fn, .mlx_safe, &qkv_mut_fc);
+        defer mq_pso.deinit();
         const mq_vsh_src = try patchSingleOccurrence(alloc, fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_msl, "const int64_t vq_sh = TileOps::unpack_i64(p.qs__op_vq_sh_lo, p.qs__op_vq_sh_hi);", "const int64_t vq_sh = kq_sh;");
         defer alloc.free(mq_vsh_src);
-        const mq_vsh_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_fn, .msl_source = mq_vsh_src, .math_mode = .mlx_safe });
+        var mq_vsh_pso = try ctx.dev.compileKernelFc(.msl, mq_vsh_src, fusion_gen.attn_qkv_mpp_b8_m24_bf16_metal_fn, .mlx_safe, &qkv_mut_fc);
+        defer mq_vsh_pso.deinit();
         const q = try arena.allocTensor(&.{ 4, 24, 256 }, .bfloat16);
         const kq_raw = try arena.allocTensor(&.{ 1, 4, 768, 64 }, .uint32);
         const ksc_raw = try arena.allocTensor(&.{ 1, 4, 768, 4 }, .bfloat16);
@@ -1783,9 +1837,19 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
             // 1. On arm 0's exact pinned input (H=4, L=96), must flip EXACTLY the host-recounted RNE ties (`countHostDivideFlips`).
             // 2. On an H=8, L=256 `tieBlocks` input, must flip EXACTLY the host-recounted RNE ties (`> 100`).
             if (ai == 0) {
+                if (ctx.dev.compileKernelFc(.msl, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_msl, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_fn, .mlx_safe, &.none)) |p_bad| {
+                    var p_mut = p_bad;
+                    p_mut.deinit();
+                    return error.MissingFnConstantWasNotRefused;
+                } else |_| {}
                 const m_div_src = try patchSingleOccurrence(alloc, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_msl, "const float4 s0 = DIVIDE ? (y0 / sc) : (y0 * inv);", "const float4 s0 = (!DIVIDE) ? (y0 / sc) : (y0 * inv);");
                 defer alloc.free(m_div_src);
-                const m_div_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_int8_quant_q1_d128_bf16_metal_fn, .msl_source = m_div_src, .math_mode = .mlx_safe });
+                var q1_mut_fc: qs.FnConstants = .{};
+                try q1_mut_fc.putBool(0, true);
+                try q1_mut_fc.putUint32(1, 8);
+                try q1_mut_fc.putBool(2, true);
+                var m_div_pso = try ctx.dev.compileKernelFc(.msl, m_div_src, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_fn, .mlx_safe, &q1_mut_fc);
+                defer m_div_pso.deinit();
                 const root = attn.graphs.graph_attn_int8_quant_q1_d128_bf16.single;
 
                 // (1) Arm 0 exact planted tie count
@@ -1874,7 +1938,12 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
                 const s_fl_m = try harness.allocGuardedTensor(&arena, &.{@intCast(blocks)}, .float32, true);
                 const m_fl_src = try patchSingleOccurrence(alloc, fusion_gen.attn_int8_quant_q64_d256_bf16_metal_msl, "const float sc = max(amax, p.qs__op_eps) / 127.0f;", "const float sc = amax / 127.0f;");
                 defer alloc.free(m_fl_src);
-                const m_fl_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_int8_quant_q64_d256_bf16_metal_fn, .msl_source = m_fl_src, .math_mode = .mlx_safe });
+                var q64_mut_fc: qs.FnConstants = .{};
+                try q64_mut_fc.putBool(0, false);
+                try q64_mut_fc.putUint32(1, 1);
+                try q64_mut_fc.putBool(2, true);
+                var m_fl_pso = try ctx.dev.compileKernelFc(.msl, m_fl_src, fusion_gen.attn_int8_quant_q64_d256_bf16_metal_fn, .mlx_safe, &q64_mut_fc);
+                defer m_fl_pso.deinit();
                 const root = attn.graphs.graph_attn_int8_quant_q64_d256_bf16.single;
                 const pq: attn.AttnInt8QuantParams = .{
                     .B = 1, .H = pa.h, .L = pa.l, .sg_per_tg = 1, .contig = 0, .eps = pa.eps,
@@ -2055,7 +2124,12 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
         }
         const m_q_src = try patchSingleOccurrence(alloc, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_msl, "*(device char4*)(ob + 0) = char4(clamp(int4(rint(s0)), int4(-127), int4(127)));", "*(device char4*)(ob + 0) = char4(clamp(int4(trunc(s0)), int4(-127), int4(127)));");
         defer alloc.free(m_q_src);
-        const m_q_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_int8_quant_q1_d128_bf16_metal_fn, .msl_source = m_q_src, .math_mode = .mlx_safe });
+        var q1_rint_fc: qs.FnConstants = .{};
+        try q1_rint_fc.putBool(0, true);
+        try q1_rint_fc.putUint32(1, 8);
+        try q1_rint_fc.putBool(2, true);
+        var m_q_pso = try ctx.dev.compileKernelFc(.msl, m_q_src, fusion_gen.attn_int8_quant_q1_d128_bf16_metal_fn, .mlx_safe, &q1_rint_fc);
+        defer m_q_pso.deinit();
         {
             const root = attn.graphs.graph_attn_int8_quant_q1_d128_bf16.single;
             const pq: attn.AttnInt8QuantParams = .{

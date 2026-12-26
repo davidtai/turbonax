@@ -221,13 +221,13 @@ struct AttnDenseNaxCore {
         const uint simd_lane_id = QS_HW_LANE_ID();
         const uint3 tid = qs_tgid3;
 
-        const bool do_causal  = is_function_constant_defined(tnx_fc_dense_do_causal)  ? tnx_fc_dense_do_causal  : ((p.qs__op_flags & 1u) != 0u);
-        const bool has_sinks  = is_function_constant_defined(tnx_fc_dense_has_sinks)  ? tnx_fc_dense_has_sinks  : ((p.qs__op_flags & 2u) != 0u);
-        const bool first_pass = is_function_constant_defined(tnx_fc_dense_first_pass) ? tnx_fc_dense_first_pass : ((p.qs__op_flags & 4u) != 0u);
-        const bool last_pass  = is_function_constant_defined(tnx_fc_dense_last_pass)  ? tnx_fc_dense_last_pass  : ((p.qs__op_flags & 8u) != 0u);
-        const bool align_Q    = is_function_constant_defined(tnx_fc_dense_align_q)    ? tnx_fc_dense_align_q    : ((p.qs__op_flags & 16u) != 0u);
-        const bool align_K    = is_function_constant_defined(tnx_fc_dense_align_k)    ? tnx_fc_dense_align_k    : ((p.qs__op_flags & 32u) != 0u);
-        const bool has_window = is_function_constant_defined(tnx_fc_dense_has_window) ? tnx_fc_dense_has_window : (p.qs__op_window > 0);
+        const bool do_causal  = tnx_fc_dense_do_causal;
+        const bool has_sinks  = tnx_fc_dense_has_sinks;
+        const bool first_pass = tnx_fc_dense_first_pass;
+        const bool last_pass  = tnx_fc_dense_last_pass;
+        const bool align_Q    = tnx_fc_dense_align_q;
+        const bool align_K    = tnx_fc_dense_align_k;
+        const bool has_window = tnx_fc_dense_has_window;
         const int eff_window  = has_window ? p.qs__op_window : 0;
 
         constexpr bool kUseLazyGrouped = (WN == 2 && DK > 128);
