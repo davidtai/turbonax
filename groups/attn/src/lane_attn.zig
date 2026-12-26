@@ -19,6 +19,7 @@ pub const TILES_PER_GROUP: u32 = 16;
 pub const TAIL_SG: u32 = 4;
 
 comptime {
+    @setEvalBranchQuota(2_000_000);
     const want_tsg = std.fmt.comptimePrint("QS_STATIC_CONSTEXPR int kTSG = {d};", .{TAIL_SG});
     if (std.mem.indexOf(u8, gen.attn_lane_tail_d256_bf16_metal_msl, want_tsg) == null)
         @compileError("lane_attn.TAIL_SG does not match AttnLaneTailLoaderD256::kTSG in generated MSL");
