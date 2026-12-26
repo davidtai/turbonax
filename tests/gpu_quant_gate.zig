@@ -25,6 +25,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const quant = @import("turbonax_quant");
 const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
@@ -38,7 +39,7 @@ const v1_sign_lut = @import("v1_sign_lut");
 const f64_ref = @import("w8a8_block_f64");
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -83,7 +84,7 @@ fn compileV1QuantRot(
         .hint8_rot => {
             const in_names = [_][]const u8{"x"};
             const out_names = [_][]const u8{"x_rot"};
-            const desc: qs.custom_kernel.KernelDesc = .{
+            const desc: qmlx.custom_kernel.KernelDesc = .{
                 .name = base_name,
                 .input_names = &in_names,
                 .output_names = &out_names,
@@ -92,12 +93,12 @@ fn compileV1QuantRot(
                 .atomic_outputs = false,
                 .math_mode = math_mode,
             };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "H_BLK", .value = .{ .int = 256 } },
                 .{ .name = "INVB", .value = .{ .int = 1031798784 } },
                 .{ .name = "OT", .value = .{ .dtype = try parseDType(sp.out_dtype) } },
             };
-            var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
+            var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
             errdefer gen.deinit(allocator);
             if (recorded_pipeline) |rp| try std.testing.expectEqualStrings(rp, gen.fn_name_z);
             const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -112,7 +113,7 @@ fn compileV1QuantRot(
             const out_names = [_][]const u8{ "q", "s" };
             const hdr = try std.fmt.allocPrint(allocator, "{s}{s}", .{ sp.v1_defines, v1_mpp_header });
             defer allocator.free(hdr);
-            const desc: qs.custom_kernel.KernelDesc = .{
+            const desc: qmlx.custom_kernel.KernelDesc = .{
                 .name = base_name,
                 .input_names = &in_names,
                 .output_names = &out_names,
@@ -121,13 +122,13 @@ fn compileV1QuantRot(
                 .atomic_outputs = false,
                 .math_mode = math_mode,
             };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "K", .value = .{ .int = @intCast(k_dim) } },
                 .{ .name = "H", .value = .{ .int = 256 } },
                 .{ .name = "B", .value = .{ .int = 256 } },
                 .{ .name = "INVB", .value = .{ .int = 1031798784 } },
             };
-            var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
+            var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
             errdefer gen.deinit(allocator);
             if (recorded_pipeline) |rp| try std.testing.expectEqualStrings(rp, gen.fn_name_z);
             const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -140,7 +141,7 @@ fn compileV1QuantRot(
         .quant_smallm_b256 => {
             const in_names = [_][]const u8{"x"};
             const out_names = [_][]const u8{ "xq", "xs" };
-            const desc: qs.custom_kernel.KernelDesc = .{
+            const desc: qmlx.custom_kernel.KernelDesc = .{
                 .name = base_name,
                 .input_names = &in_names,
                 .output_names = &out_names,
@@ -149,7 +150,7 @@ fn compileV1QuantRot(
                 .atomic_outputs = false,
                 .math_mode = math_mode,
             };
-            var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, &.{});
+            var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &.{});
             errdefer gen.deinit(allocator);
             if (recorded_pipeline) |rp| try std.testing.expectEqualStrings(rp, gen.fn_name_z);
             const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -164,7 +165,7 @@ fn compileV1QuantRot(
             const out_names = [_][]const u8{ "ACT_Q", "ACT_S" };
             const hdr = try std.fmt.allocPrint(allocator, "{s}{s}", .{ sp.v1_defines, v1_sign_lut.SIGN_LUT_HEADER });
             defer allocator.free(hdr);
-            const desc: qs.custom_kernel.KernelDesc = .{
+            const desc: qmlx.custom_kernel.KernelDesc = .{
                 .name = base_name,
                 .input_names = &in_names,
                 .output_names = &out_names,
@@ -173,11 +174,11 @@ fn compileV1QuantRot(
                 .atomic_outputs = false,
                 .math_mode = math_mode,
             };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "IN_T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "INTER", .value = .{ .int = @intCast(k_dim) } },
             };
-            var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
+            var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
             errdefer gen.deinit(allocator);
             if (recorded_pipeline) |rp| try std.testing.expectEqualStrings(rp, gen.fn_name_z);
             const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -294,7 +295,7 @@ fn runV1VsV2Once(
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, launch.grid, launch.tg, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, v1_outs, launch.grid, launch.tg, null);
         try encodeV2QuantRot(ctx, &enc, sp.kind, x, g2_0.view, if (g2_1) |s2| s2.view else null);
         enc.end();
         _ = try cb.commitAndWait();
@@ -359,7 +360,7 @@ fn runV1VsV2Once(
     };
     const encOld = struct {
         fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(s.ctx.dev, &s.ctx.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, s.v1_ins, s.shared_outs, s.grid, s.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(s.ctx.dev, &s.ctx.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, s.v1_ins, s.shared_outs, s.grid, s.tg, null);
         }
     }.f;
     const encNew = struct {
@@ -606,7 +607,7 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &.{x}, &.{y1.view}, l1.grid, l1.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &.{x}, &.{y1.view}, l1.grid, l1.tg, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -801,7 +802,7 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, &v1_outs, l1.grid, l1.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, v1_ins, &v1_outs, l1.grid, l1.tg, null);
             enc.end();
             _ = try cb.commitAndWait();
         }

@@ -12,7 +12,7 @@
 //!   5. `tnx_hc_up_mix_prefill_from_h` (`HC_MODE 6 FROM_H=1`, 2 rows: L131 `BN=128 SWZ=1`, L252 `BN=32 SWZ=0`)
 //!
 //! For EVERY covered HC row:
-//!   - Compiles verbatim v1 via `qs.custom_kernel.generateSource` over `src/qwen4/hc.metal`,
+//!   - Compiles verbatim v1 via `qmlx.custom_kernel.generateSource` over `src/qwen4/hc.metal`,
 //!     asserting `gen.fn_name_z == row.pipeline` (exact recorded pipeline identity).
 //!   - Runs v1 and v2 into distinct-sentinel guarded outputs (`0x5A5A` vs `0xA5A5` for bf16/f16,
 //!     `0x5A` vs `0xA5` for i8, `0x5A5A5A5A` vs `0xA5A5A5A5` for f32), asserts 0-ULP bit-exact
@@ -25,6 +25,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const hc = @import("turbonax_hc");
 const fusion_gen = @import("turbonax_fusion_generated");
 const table = @import("generated_served_dispatch_table.zig");
@@ -288,7 +289,7 @@ fn compileMutatedV2Pso(
 }
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -570,7 +571,7 @@ pub fn runHcHostContractTests() !void {
 }
 
 // =============================================================================
-// Verbatim v1 Compilers (src/qwen4/hc.metal via qs.custom_kernel.generateSource)
+// Verbatim v1 Compilers (src/qwen4/hc.metal via qmlx.custom_kernel.generateSource)
 // =============================================================================
 
 fn compileV1HcL1Fast(
@@ -589,7 +590,7 @@ fn compileV1HcL1Fast(
     const out_nw = [_][]const u8{ "n4", "down_part", "inj_part" };
     const out_wr = [_][]const u8{ "h_next", "n4", "down_part", "inj_part" };
 
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = if (s.with_write) &in_wr else &in_nw,
         .output_names = if (s.with_write) &out_wr else &out_nw,
@@ -598,7 +599,7 @@ fn compileV1HcL1Fast(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "HC", .value = .{ .int = @intCast(s.hc) } },
         .{ .name = "HIDDEN", .value = .{ .int = @intCast(s.hidden) } },
         .{ .name = "N_DOWN", .value = .{ .int = @intCast(s.n_down) } },
@@ -609,7 +610,7 @@ fn compileV1HcL1Fast(
         .{ .name = "FAST3", .value = .{ .int = @intCast(s.fast3) } },
         .{ .name = "ROW_PAR", .value = .{ .int = @intFromBool(s.row_par) } },
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, desc.math_mode);
@@ -632,7 +633,7 @@ fn compileV1HcL2U2v(
     const out_ni = [_][]const u8{"mixed"};
     const out_ij = [_][]const u8{ "mixed", "inj" };
 
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = if (s.with_inj) &in_ij else &in_ni,
         .output_names = if (s.with_inj) &out_ij else &out_ni,
@@ -641,7 +642,7 @@ fn compileV1HcL2U2v(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "HC", .value = .{ .int = @intCast(s.hc) } },
         .{ .name = "HIDDEN", .value = .{ .int = @intCast(s.hidden) } },
         .{ .name = "BM", .value = .{ .int = @intCast(s.bm) } },
@@ -649,7 +650,7 @@ fn compileV1HcL2U2v(
         .{ .name = "UP_JHS", .value = .{ .int = @intCast(s.up_jhs) } },
         .{ .name = "U2V_MODE", .value = .{ .int = @intCast(s.u2v_mode) } },
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, desc.math_mode);
@@ -672,7 +673,7 @@ fn compileV1HcPrefillDown(
     const out_nw = [_][]const u8{ "inv_rms", "down_part", "inj_part" };
     const out_wr = [_][]const u8{ "h_next", "inv_rms", "down_part", "inj_part" };
 
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = if (s.with_write) &in_wr else &in_nw,
         .output_names = if (s.with_write) &out_wr else &out_nw,
@@ -681,7 +682,7 @@ fn compileV1HcPrefillDown(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "MEGA_SWZ_SK", .value = .{ .int = @intCast(s.mega_swz_sk) } },
         .{ .name = "HC", .value = .{ .int = @intCast(s.hc) } },
         .{ .name = "HIDDEN", .value = .{ .int = @intCast(s.hidden) } },
@@ -694,7 +695,7 @@ fn compileV1HcPrefillDown(
         .{ .name = "MEGA_FAST", .value = .{ .int = @intCast(s.mega_fast) } },
         .{ .name = "MEGA_1PASS", .value = .{ .int = @intCast(s.mega_1pass) } },
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, desc.math_mode);
@@ -714,7 +715,7 @@ fn compileV1HcSiluQuantRfPart(
 
     const in_names = [_][]const u8{ "down_part", "inj_part" };
     const out_names = [_][]const u8{ "act_q", "act_s", "inj" };
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -723,7 +724,7 @@ fn compileV1HcSiluQuantRfPart(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, &.{});
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &.{});
     errdefer gen.deinit(allocator);
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, desc.math_mode);
@@ -743,7 +744,7 @@ fn compileV1HcUpMixPrefillFromH(
 
     const in_names = [_][]const u8{ "act_q", "act_s", "up_q", "up_s", "h_cur", "norm_w", "inv_rms" };
     const out_names = [_][]const u8{"mixed"};
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -752,7 +753,7 @@ fn compileV1HcUpMixPrefillFromH(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "HC", .value = .{ .int = @intCast(s.hc) } },
         .{ .name = "HIDDEN", .value = .{ .int = @intCast(s.hidden) } },
         .{ .name = "BM", .value = .{ .int = @intCast(s.bm) } },
@@ -768,7 +769,7 @@ fn compileV1HcUpMixPrefillFromH(
         .{ .name = "UP_EXP2", .value = .{ .int = @intCast(s.up_exp2) } },
         .{ .name = "UP_VEC4", .value = .{ .int = @intCast(s.up_vec4) } },
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, desc.math_mode);
@@ -1662,7 +1663,7 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
         defer allocator.free(hdr);
         // Unmapped non-served no-inj variant: read served _inj sibling's TSV math_mode.
         const pd_mm = try harness.servedMathModeForBaseName("tnx_hc15_norm_down_silu_quant_rf_prefill_split_inj_f16");
-        const desc: qs.custom_kernel.KernelDesc = .{
+        const desc: qmlx.custom_kernel.KernelDesc = .{
             .name = "tnx_hc15_norm_down_silu_quant_rf_prefill_split_f16",
             .input_names = &.{ "h_in", "norm_w", "down_q", "down_s", "inj_w" },
             .output_names = &.{ "inv_rms", "down_part" },
@@ -1671,7 +1672,7 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
             .atomic_outputs = false,
             .math_mode = pd_mm,
         };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "MEGA_SWZ_SK", .value = .{ .int = 1 } },
             .{ .name = "HC", .value = .{ .int = 4 } },
             .{ .name = "HIDDEN", .value = .{ .int = 2048 } },
@@ -1684,13 +1685,13 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
             .{ .name = "MEGA_FAST", .value = .{ .int = 1 } },
             .{ .name = "MEGA_1PASS", .value = .{ .int = 1 } },
         };
-        var gen = try qs.custom_kernel.generateSource(allocator, desc, &ins, &outs, &targs);
+        var gen = try qmlx.custom_kernel.generateSource(allocator, desc, &ins, &outs, &targs);
         defer gen.deinit(allocator);
         const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, pd_mm);
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_pso, gen.shape_infos, &ins, &outs, .{ 4 * 256, 1, 1 }, .{ 256, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_pso, gen.shape_infos, &ins, &outs, .{ 4 * 256, 1, 1 }, .{ 256, 1, 1 }, null);
         _ = try hc.encodeHcPrefillDown(ctx.dev, &ctx.pipelines, &enc, .{
             .h_in = h_in,
             .norm_w = norm_w,
@@ -1732,7 +1733,7 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
         defer allocator.free(hdr);
         // Unmapped non-served no-inj variant: read served _inj sibling's TSV math_mode.
         const sq_mm = try harness.servedMathModeForBaseName("tnx_hc_silu_quant_rf_part_inj_f16");
-        const desc: qs.custom_kernel.KernelDesc = .{
+        const desc: qmlx.custom_kernel.KernelDesc = .{
             .name = "tnx_hc_silu_quant_rf_part_f16",
             .input_names = &.{"down_part"},
             .output_names = &.{ "act_q", "act_s" },
@@ -1741,13 +1742,13 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
             .atomic_outputs = false,
             .math_mode = sq_mm,
         };
-        var gen = try qs.custom_kernel.generateSource(allocator, desc, &ins, &outs, &.{});
+        var gen = try qmlx.custom_kernel.generateSource(allocator, desc, &ins, &outs, &.{});
         defer gen.deinit(allocator);
         const v1_pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, sq_mm);
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_pso, gen.shape_infos, &ins, &outs, .{ 5 * 128, 1, 1 }, .{ 128, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_pso, gen.shape_infos, &ins, &outs, .{ 5 * 128, 1, 1 }, .{ 128, 1, 1 }, null);
         _ = try hc.encodeHcSiluQuantRfPart(ctx.dev, &ctx.pipelines, &enc, .{
             .down_part = dp,
             .act_q = aq2.view,
@@ -1805,7 +1806,7 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, grid_th, .{ 128, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, grid_th, .{ 128, 1, 1 }, null);
         _ = try hc.encodeHcUpMixPrefillFromH(ctx.dev, &ctx.pipelines, &enc, .{
             .act_q = aq,
             .act_s = as,
@@ -1889,7 +1890,7 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
 
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, .{ m_u * 256, hc.l1_fast.TOTAL_TGS, 1 }, .{ 256, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, .{ m_u * 256, hc.l1_fast.TOTAL_TGS, 1 }, .{ 256, 1, 1 }, null);
             _ = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
                 .h_in = h_in,
                 .norm_w = norm_w,
@@ -2030,7 +2031,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                     {
                         var cb = try ctx.beginCommandBuffer(false);
                         var enc = try cb.beginCompute();
-                        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, shape.grid, shape.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, shape.grid, shape.tg, null);
                         const res = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, v2_spec);
                         try std.testing.expectEqualStrings(v2_id, res.graph_name);
                         try std.testing.expectEqual([3]u32{ shape.grid[0] / shape.tg[0], shape.grid[1] / shape.tg[1], shape.grid[2] / shape.tg[2] }, res.grid);
@@ -2052,7 +2053,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                             sh: table.RecordedShape,
                             v2s: hc.HcL1FastSpec,
                             fn encOld(self: @This(), enc: *qs.Encoder) anyerror!void {
-                                try qs.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
+                                try qmlx.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
                             }
                             fn encNew(self: @This(), enc: *qs.Encoder) anyerror!void {
                                 _ = try hc.encodeHcL1Fast(self.c.dev, &self.c.pipelines, enc, self.v2s);
@@ -2115,7 +2116,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                     {
                         var cb = try ctx.beginCommandBuffer(false);
                         var enc = try cb.beginCompute();
-                        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, shape.grid, shape.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, shape.grid, shape.tg, null);
                         const res = try hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, v2_spec);
                         try std.testing.expectEqualStrings(v2_id, res.graph_name);
                         try std.testing.expectEqual([3]u32{ shape.grid[0] / shape.tg[0], shape.grid[1] / shape.tg[1], shape.grid[2] / shape.tg[2] }, res.grid);
@@ -2135,7 +2136,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                             sh: table.RecordedShape,
                             v2s: hc.HcL2U2vSpec,
                             fn encOld(self: @This(), enc: *qs.Encoder) anyerror!void {
-                                try qs.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
+                                try qmlx.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
                             }
                             fn encNew(self: @This(), enc: *qs.Encoder) anyerror!void {
                                 _ = try hc.encodeHcL2U2v(self.c.dev, &self.c.pipelines, enc, self.v2s);
@@ -2209,7 +2210,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                     {
                         var cb = try ctx.beginCommandBuffer(false);
                         var enc = try cb.beginCompute();
-                        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, shape.grid, shape.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, shape.grid, shape.tg, null);
                         const res = try hc.encodeHcPrefillDown(ctx.dev, &ctx.pipelines, &enc, v2_spec);
                         try std.testing.expectEqualStrings(v2_id, res.graph_name);
                         try std.testing.expectEqual([3]u32{ shape.grid[0] / shape.tg[0], shape.grid[1] / shape.tg[1], shape.grid[2] / shape.tg[2] }, res.grid);
@@ -2231,7 +2232,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                             sh: table.RecordedShape,
                             v2s: hc.HcPrefillDownSpec,
                             fn encOld(self: @This(), enc: *qs.Encoder) anyerror!void {
-                                try qs.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
+                                try qmlx.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
                             }
                             fn encNew(self: @This(), enc: *qs.Encoder) anyerror!void {
                                 _ = try hc.encodeHcPrefillDown(self.c.dev, &self.c.pipelines, enc, self.v2s);
@@ -2271,7 +2272,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                     {
                         var cb = try ctx.beginCommandBuffer(false);
                         var enc = try cb.beginCompute();
-                        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, shape.grid, shape.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, shape.grid, shape.tg, null);
                         const res = try hc.encodeHcSiluQuantRfPart(ctx.dev, &ctx.pipelines, &enc, v2_spec);
                         try std.testing.expectEqualStrings(v2_id, res.graph_name);
                         try std.testing.expectEqual([3]u32{ shape.grid[0] / shape.tg[0], shape.grid[1] / shape.tg[1], shape.grid[2] / shape.tg[2] }, res.grid);
@@ -2292,7 +2293,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                             sh: table.RecordedShape,
                             v2s: hc.HcSiluQuantRfPartSpec,
                             fn encOld(self: @This(), enc: *qs.Encoder) anyerror!void {
-                                try qs.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
+                                try qmlx.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
                             }
                             fn encNew(self: @This(), enc: *qs.Encoder) anyerror!void {
                                 _ = try hc.encodeHcSiluQuantRfPart(self.c.dev, &self.c.pipelines, enc, self.v2s);
@@ -2344,7 +2345,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                     {
                         var cb = try ctx.beginCommandBuffer(false);
                         var enc = try cb.beginCompute();
-                        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, shape.grid, shape.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, shape.grid, shape.tg, null);
                         const res = try hc.encodeHcUpMixPrefillFromH(ctx.dev, &ctx.pipelines, &enc, v2_spec);
                         try std.testing.expectEqualStrings(v2_id, res.graph_name);
                         try std.testing.expectEqual([3]u32{ shape.grid[0] / shape.tg[0], shape.grid[1] / shape.tg[1], shape.grid[2] / shape.tg[2] }, res.grid);
@@ -2363,7 +2364,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                             sh: table.RecordedShape,
                             v2s: hc.HcUpMixPrefillFromHSpec,
                             fn encOld(self: @This(), enc: *qs.Encoder) anyerror!void {
-                                try qs.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
+                                try qmlx.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
                             }
                             fn encNew(self: @This(), enc: *qs.Encoder) anyerror!void {
                                 _ = try hc.encodeHcUpMixPrefillFromH(self.c.dev, &self.c.pipelines, enc, self.v2s);

@@ -43,6 +43,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const nax_int8 = @import("turbonax_nax_int8");
 const fusion_gen = @import("turbonax_fusion_generated");
 const table = @import("generated_served_dispatch_table.zig");
@@ -454,7 +455,7 @@ fn fillParRouteInds(
 // ---------------------------------------------------------------------------
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -470,12 +471,12 @@ fn compileV1Kernel(
     v1_header: []const u8,
     input_names: []const []const u8,
     output_names: []const []const u8,
-    targs: []const qs.custom_kernel.TemplateBinding,
+    targs: []const qmlx.custom_kernel.TemplateBinding,
     inputs: []const qs.Tensor,
     outputs: []const qs.Tensor,
     assert_exact_pipeline: bool,
 ) !V1Compiled {
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = input_names,
         .output_names = output_names,
@@ -484,7 +485,7 @@ fn compileV1Kernel(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, targs);
     errdefer gen.deinit(allocator);
     if (assert_exact_pipeline) {
         try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
@@ -1211,7 +1212,7 @@ fn compareL132Shape(
 
     const in_names = [_][]const u8{ "XQ", "XS", "WR_Q", "WR_S", "WSG_ROT" };
     const out_names = [_][]const u8{ "INDS", "SCORES", "SG_LOGIT" };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "TOUT", .value = .{ .dtype = try parseDType(spec.tout) } },
         .{ .name = "K", .value = .{ .int = @intCast(k_dim) } },
         .{ .name = "E", .value = .{ .int = @intCast(e_cnt) } },
@@ -1229,7 +1230,7 @@ fn compareL132Shape(
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
     const res = try pri8.encodeMoeRouterTopkGatePrefillI8(ctx.dev, &ctx.pipelines, &enc, .{
         .xq = xq, .xs = xs, .wr_q = wr_q, .wr_s = wr_s, .wsg_rot = wsg,
         .inds = inds2.view, .scores = sc2.view, .sg_logit = sg2.view,
@@ -1265,7 +1266,7 @@ fn compareL132Shape(
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ inds2.view, sc2.view, sg2.view }, .grid = grid_v1, .tg = tg_v1 };
     try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
@@ -1316,7 +1317,7 @@ fn compareSplitNGemmShape(
 
     const in_names = [_][]const u8{ "XQ", "XS", "WR_Q", "WR_S" };
     const out_names = [_][]const u8{"LOGITS"};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "K", .value = .{ .int = @intCast(k_dim) } },
         .{ .name = "E", .value = .{ .int = @intCast(e_cnt) } },
         .{ .name = "BM_T", .value = .{ .int = @intCast(spec.bm_t) } },
@@ -1334,7 +1335,7 @@ fn compareSplitNGemmShape(
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
     const res = try pri8.encodeMoeRouterSplitNGemmI8(ctx.dev, &ctx.pipelines, &enc, .{
         .xq = xq, .xs = xs, .wr_q = wr_q, .wr_s = wr_s, .logits = log2.view, .split_k = spec.split_k,
     });
@@ -1353,7 +1354,7 @@ fn compareSplitNGemmShape(
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .out1 = v1_outs, .out2 = log2.view, .split_k = spec.split_k, .grid = grid_v1, .tg = tg_v1 };
     try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.out1, x.grid, x.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.out1, x.grid, x.tg, null);
         }
     }.f, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
@@ -1407,7 +1408,7 @@ fn compareSplitNSoftmaxShape(
 
     const in_names = [_][]const u8{ "LOGITS", "XQ", "XS", "WSG_ROT" };
     const out_names = [_][]const u8{ "INDS", "SCORES", "SG_LOGIT" };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "TOUT", .value = .{ .dtype = try parseDType(spec.tout) } },
         .{ .name = "K", .value = .{ .int = @intCast(k_dim) } },
         .{ .name = "E", .value = .{ .int = @intCast(e_cnt) } },
@@ -1424,7 +1425,7 @@ fn compareSplitNSoftmaxShape(
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
     const res = try pri8.encodeMoeRouterSplitNSoftmaxI8(ctx.dev, &ctx.pipelines, &enc, .{
         .logits = logits, .xq = xq, .xs = xs, .wsg_rot = wsg,
         .inds = inds2.view, .scores = sc2.view, .sg_logit = sg2.view, .split_k = spec.split_k,
@@ -1462,7 +1463,7 @@ fn compareSplitNSoftmaxShape(
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ inds2.view, sc2.view, sg2.view }, .split_k = spec.split_k, .grid = grid_v1, .tg = tg_v1 };
     try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
@@ -1511,7 +1512,7 @@ fn compareB256TilesShape(
 
     const in_names = [_][]const u8{"INDS"};
     const out_names = [_][]const u8{ "TILES", "TCOUNT", "RMAP", "ORDER" };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "E", .value = .{ .int = @intCast(spec.e_cnt) } },
         .{ .name = "TOPK", .value = .{ .int = @intCast(spec.topk) } },
         .{ .name = "BM", .value = .{ .int = @intCast(spec.bm) } },
@@ -1527,8 +1528,8 @@ fn compareB256TilesShape(
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs_a, grid_v1, tg_v1, null);
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs_b, grid_v1, tg_v1, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs_a, grid_v1, tg_v1, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs_b, grid_v1, tg_v1, null);
     const res = try prs.encodeMoeRouteTilesB256(ctx.dev, &ctx.pipelines, &enc, .{
         .inds = inds, .tiles = t2.view, .tcount = tc2.view, .rmap = rm2.view, .order = ord2.view,
     });
@@ -1554,7 +1555,7 @@ fn compareB256TilesShape(
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs_a, .outs2 = .{ t2.view, tc2.view, rm2.view, ord2.view }, .grid = grid_v1, .tg = tg_v1 };
     try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
@@ -1593,7 +1594,7 @@ fn compareB256HistShape(
 
     const in_names = [_][]const u8{"INDS"};
     const out_names = [_][]const u8{ "TG_CNT", "SG_OFF" };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "E", .value = .{ .int = @intCast(spec.e_cnt) } },
         .{ .name = "NTG", .value = .{ .int = @intCast(spec.ntg) } },
     };
@@ -1607,7 +1608,7 @@ fn compareB256HistShape(
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
     const res = try prs.encodeMoeRouteHistB256(ctx.dev, &ctx.pipelines, &enc, .{
         .inds = inds, .tg_cnt = tgc2.view, .sg_off = sgo2.view,
     });
@@ -1627,7 +1628,7 @@ fn compareB256HistShape(
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ tgc2.view, sgo2.view }, .grid = grid_v1, .tg = tg_v1 };
     try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
@@ -1678,7 +1679,7 @@ fn compareB256ScanShape(
 
     const in_names = [_][]const u8{"TG_CNT"};
     const out_names = [_][]const u8{ "TILES", "TCOUNT", "TG_BASE" };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "E", .value = .{ .int = @intCast(spec.e_cnt) } },
         .{ .name = "BM", .value = .{ .int = @intCast(spec.bm) } },
         .{ .name = "NTG", .value = .{ .int = @intCast(spec.ntg) } },
@@ -1693,7 +1694,7 @@ fn compareB256ScanShape(
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
     const res = try prs.encodeMoeRouteScanB256(ctx.dev, &ctx.pipelines, &enc, .{
         .total_pairs = p_pair, .tg_cnt = tg_cnt, .tiles = t2.view, .tcount = tc2.view, .tg_base = tb2.view,
     });
@@ -1716,7 +1717,7 @@ fn compareB256ScanShape(
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .p_pair = p_pair, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ t2.view, tc2.view, tb2.view }, .grid = grid_v1, .tg = tg_v1 };
     try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
@@ -1772,7 +1773,7 @@ fn compareB256ScatterShape(
 
     const in_names = [_][]const u8{ "INDS", "TG_BASE", "SG_OFF" };
     const out_names = [_][]const u8{ "RMAP", "ORDER" };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "E", .value = .{ .int = @intCast(spec.e_cnt) } },
         .{ .name = "TOPK", .value = .{ .int = @intCast(spec.topk) } },
         .{ .name = "NTG", .value = .{ .int = @intCast(spec.ntg) } },
@@ -1788,8 +1789,8 @@ fn compareB256ScatterShape(
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs_a, grid_v1, tg_v1, null);
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs_b, grid_v1, tg_v1, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs_a, grid_v1, tg_v1, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs_b, grid_v1, tg_v1, null);
     const res = try prs.encodeMoeRouteScatterB256(ctx.dev, &ctx.pipelines, &enc, .{
         .inds = inds, .tg_base = tg_base, .sg_off = sg_off, .rmap = rm2.view, .order = ord2.view,
     });
@@ -1809,7 +1810,7 @@ fn compareB256ScatterShape(
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs_a, .outs2 = .{ rm2.view, ord2.view }, .grid = grid_v1, .tg = tg_v1 };
     try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
@@ -1862,7 +1863,7 @@ fn compareParFastInvShape(
 
     const in_names = [_][]const u8{"INDS"};
     const out_names = [_][]const u8{ "SORTED_PAIR", "RMAP", "TILES", "TILE_META", "INV_PAIR" };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "E", .value = .{ .int = @intCast(spec.e_cnt) } },
         .{ .name = "TILE_BM", .value = .{ .int = @intCast(spec.tile_bm) } },
         .{ .name = "TOPK", .value = .{ .int = @intCast(spec.topk) } },
@@ -1878,7 +1879,7 @@ fn compareParFastInvShape(
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
     const res = try prs.encodeMoeRouteParFastInv(ctx.dev, &ctx.pipelines, &enc, .{
         .inds = inds, .sorted_pair = sp2.view, .rmap = rm2.view, .tiles = t2.view, .tile_meta = tm2.view, .inv_pair = ip2.view,
     });
@@ -1913,7 +1914,7 @@ fn compareParFastInvShape(
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ sp2.view, rm2.view, t2.view, tm2.view, ip2.view }, .grid = grid_v1, .tg = tg_v1 };
     try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
@@ -1956,7 +1957,7 @@ fn compareParPass1Shape(
 
     const in_names = [_][]const u8{"INDS"};
     const out_names = [_][]const u8{ "LOCAL_RANK", "BLOCK_HIST" };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "E", .value = .{ .int = @intCast(spec.e_cnt) } },
     };
     const v1_ins = [_]qs.Tensor{inds};
@@ -1969,7 +1970,7 @@ fn compareParPass1Shape(
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
     const res = try prs.encodeMoeRouteParPass1(ctx.dev, &ctx.pipelines, &enc, .{
         .inds = inds, .local_rank = lr2.view, .block_hist = bh2.view,
     });
@@ -1989,7 +1990,7 @@ fn compareParPass1Shape(
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ lr2.view, bh2.view }, .grid = grid_v1, .tg = tg_v1 };
     try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
@@ -2049,7 +2050,7 @@ fn compareParPass2InvShape(
 
     const in_names = [_][]const u8{ "INDS", "LOCAL_RANK", "BLOCK_HIST" };
     const out_names = [_][]const u8{ "SORTED_PAIR", "RMAP", "TILES", "TILE_META", "INV_PAIR" };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "E", .value = .{ .int = @intCast(spec.e_cnt) } },
         .{ .name = "TILE_BM", .value = .{ .int = @intCast(spec.tile_bm) } },
         .{ .name = "TOPK", .value = .{ .int = @intCast(spec.topk) } },
@@ -2065,7 +2066,7 @@ fn compareParPass2InvShape(
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_v1, tg_v1, null);
     const res = try prs.encodeMoeRouteParPass2Inv(ctx.dev, &ctx.pipelines, &enc, .{
         .inds = inds, .local_rank = lr, .block_hist = bh,
         .sorted_pair = sp2.view, .rmap = rm2.view, .tiles = t2.view, .tile_meta = tm2.view, .inv_pair = ip2.view,
@@ -2101,7 +2102,7 @@ fn compareParPass2InvShape(
     const tc: Ctx = .{ .c = ctx, .v1p = &v1, .ins = v1_ins, .outs1 = v1_outs, .outs2 = .{ sp2.view, rm2.view, t2.view, tm2.view, ip2.view }, .grid = grid_v1, .tg = tg_v1 };
     try runStandardRow(allocator, sg, ctx, row_label, tc, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(x.c.dev, &x.c.pipelines, enc_t, x.v1p.pso, x.v1p.gen.shape_infos, &x.ins, &x.outs1, x.grid, x.tg, null);
         }
     }.f, struct {
         fn f(x: Ctx, enc_t: *qs.Encoder) anyerror!void {
@@ -2151,7 +2152,7 @@ fn runAllCoreMathGpuMutants(
 
         const in_names = [_][]const u8{ "XQ", "XS", "WR_Q", "WR_S", "WSG_ROT" };
         const out_names = [_][]const u8{ "INDS", "SCORES", "SG_LOGIT" };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "TOUT", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "K", .value = .{ .int = 2048 } },
             .{ .name = "E", .value = .{ .int = 256 } },
@@ -2166,7 +2167,7 @@ fn runAllCoreMathGpuMutants(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 256, 1, 1 }, .{ 256, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 256, 1, 1 }, .{ 256, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2274,7 +2275,7 @@ fn runAllCoreMathGpuMutants(
 
         const in_names = [_][]const u8{ "XQ", "XS", "WR_Q", "WR_S" };
         const out_names = [_][]const u8{"LOGITS"};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "K", .value = .{ .int = 2048 } },
             .{ .name = "E", .value = .{ .int = 256 } },
             .{ .name = "BM_T", .value = .{ .int = 32 } },
@@ -2290,7 +2291,7 @@ fn runAllCoreMathGpuMutants(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 8 * 128, gm_y, cfg.sk }, .{ 128, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 8 * 128, gm_y, cfg.sk }, .{ 128, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2383,7 +2384,7 @@ fn runAllCoreMathGpuMutants(
 
         const in_names = [_][]const u8{ "LOGITS", "XQ", "XS", "WSG_ROT" };
         const out_names = [_][]const u8{ "INDS", "SCORES", "SG_LOGIT" };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "TOUT", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "K", .value = .{ .int = 2048 } },
             .{ .name = "E", .value = .{ .int = 256 } },
@@ -2397,7 +2398,7 @@ fn runAllCoreMathGpuMutants(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ m * 32, 1, 1 }, .{ 32, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ m * 32, 1, 1 }, .{ 32, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2533,7 +2534,7 @@ fn runAllCoreMathGpuMutants(
 
         const in_names = [_][]const u8{"INDS"};
         const out_names = [_][]const u8{ "TILES", "TCOUNT", "RMAP", "ORDER" };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "E", .value = .{ .int = 256 } },
             .{ .name = "TOPK", .value = .{ .int = 8 } },
             .{ .name = "BM", .value = .{ .int = 64 } },
@@ -2545,7 +2546,7 @@ fn runAllCoreMathGpuMutants(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 512, 1, 1 }, .{ 512, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 512, 1, 1 }, .{ 512, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2629,7 +2630,7 @@ fn runAllCoreMathGpuMutants(
             const spec = row.route_b256.?;
             const in_names = [_][]const u8{"INDS"};
             const out_names = [_][]const u8{ "TG_CNT", "SG_OFF" };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "E", .value = .{ .int = 256 } },
                 .{ .name = "NTG", .value = .{ .int = 16 } },
             };
@@ -2639,7 +2640,7 @@ fn runAllCoreMathGpuMutants(
             defer v1.deinit(allocator);
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 8192, 1, 1 }, .{ 512, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 8192, 1, 1 }, .{ 512, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2711,7 +2712,7 @@ fn runAllCoreMathGpuMutants(
             const spec = row.route_b256.?;
             const in_names = [_][]const u8{"TG_CNT"};
             const out_names = [_][]const u8{ "TILES", "TCOUNT", "TG_BASE" };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "E", .value = .{ .int = 256 } },
                 .{ .name = "BM", .value = .{ .int = 64 } },
                 .{ .name = "NTG", .value = .{ .int = 16 } },
@@ -2722,7 +2723,7 @@ fn runAllCoreMathGpuMutants(
             defer v1.deinit(allocator);
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 512, 1, 1 }, .{ 512, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 512, 1, 1 }, .{ 512, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2826,7 +2827,7 @@ fn runAllCoreMathGpuMutants(
                 const spec = row.route_b256.?;
                 const in_names = [_][]const u8{ "INDS", "TG_BASE", "SG_OFF" };
                 const out_names = [_][]const u8{ "RMAP", "ORDER" };
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "E", .value = .{ .int = 256 } },
                     .{ .name = "TOPK", .value = .{ .int = 8 } },
                     .{ .name = "NTG", .value = .{ .int = 16 } },
@@ -2837,7 +2838,7 @@ fn runAllCoreMathGpuMutants(
                 defer v1.deinit(allocator);
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 8192, 1, 1 }, .{ 512, 1, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 8192, 1, 1 }, .{ 512, 1, 1 }, null);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -2929,7 +2930,7 @@ fn runAllCoreMathGpuMutants(
 
         const in_names = [_][]const u8{"INDS"};
         const out_names = [_][]const u8{ "SORTED_PAIR", "RMAP", "TILES", "TILE_META", "INV_PAIR" };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "E", .value = .{ .int = 256 } },
             .{ .name = "TILE_BM", .value = .{ .int = 32 } },
             .{ .name = "TOPK", .value = .{ .int = 8 } },
@@ -2942,7 +2943,7 @@ fn runAllCoreMathGpuMutants(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 256, 1, 1 }, .{ 256, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 256, 1, 1 }, .{ 256, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -3048,14 +3049,14 @@ fn runAllCoreMathGpuMutants(
             const spec = row.route_par.?;
             const in_names = [_][]const u8{"INDS"};
             const out_names = [_][]const u8{ "LOCAL_RANK", "BLOCK_HIST" };
-            const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "E", .value = .{ .int = 256 } }};
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{.{ .name = "E", .value = .{ .int = 256 } }};
             const v1_ins = [_]qs.Tensor{inds};
             const v1_outs = [_]qs.Tensor{ lr1.view, bh1.view };
             var v1 = try compileV1Kernel(allocator, ctx, row, v1_hint4l_moe_src, spec.v1_defines, &in_names, &out_names, &targs, &v1_ins, &v1_outs, true);
             defer v1.deinit(allocator);
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ nb * 256, 1, 1 }, .{ 256, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ nb * 256, 1, 1 }, .{ 256, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -3132,7 +3133,7 @@ fn runAllCoreMathGpuMutants(
             const spec = row.route_par.?;
             const in_names = [_][]const u8{ "INDS", "LOCAL_RANK", "BLOCK_HIST" };
             const out_names = [_][]const u8{ "SORTED_PAIR", "RMAP", "TILES", "TILE_META", "INV_PAIR" };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "E", .value = .{ .int = 256 } },
                 .{ .name = "TILE_BM", .value = .{ .int = 32 } },
                 .{ .name = "TOPK", .value = .{ .int = 8 } },
@@ -3144,7 +3145,7 @@ fn runAllCoreMathGpuMutants(
             defer v1.deinit(allocator);
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ nb * 256, 1, 1 }, .{ 256, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ nb * 256, 1, 1 }, .{ 256, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }

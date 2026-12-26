@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const nax_int8 = @import("turbonax_nax_int8");
 const harness = @import("gpu_gate_harness.zig");
 const sign_lut = @import("sign_lut");
@@ -45,7 +46,7 @@ const SERVED_UNPACK_W2_PIPELINE = "qs_ck_hint4l_moe_unpack_i8_v4_3_512_16_524288
 // timed as a second informational reference (`[SERVER-REF]`) alongside served v1 `hint4l_moe_unpack_i8_v4_3`.
 
 const CompiledV1Unpack = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
     grid_x: u32,
 
@@ -63,7 +64,7 @@ const CompiledV1Unpack = struct {
     ) !void {
         const ins = [_]qs.Tensor{ w_pack, ms };
         const outs = [_]qs.Tensor{q_out};
-        try qs.custom_kernel.dispatchPsoRw(
+        try qmlx.custom_kernel.dispatchPsoRw(
             ctx.dev,
             &ctx.pipelines,
             enc,
@@ -99,14 +100,14 @@ fn compileServedV1Unpack(
     const out_names = [_][]const u8{"Q"};
     const ins = [_]qs.Tensor{ w_pack, ms };
     const outs = [_]qs.Tensor{q_out};
-    const tmpls = [_]qs.custom_kernel.TemplateBinding{
+    const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "K", .value = .{ .int = @intCast(k_dim) } },
         .{ .name = "GROUP_SIZE", .value = .{ .int = 16 } },
         .{ .name = "TOTAL_ROWS", .value = .{ .int = @intCast(total_rows) } },
         .{ .name = "ROW_OFF", .value = .{ .int = 0 } },
     };
 
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         alloc,
         .{
             .name = "hint4l_moe_unpack_i8_v4_3",

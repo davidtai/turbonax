@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const dense = @import("turbonax_dense_int8");
 const nax_int8 = @import("turbonax_nax_int8");
 const fusion_gen = @import("turbonax_fusion_generated");
@@ -101,7 +102,7 @@ fn readTensorElemF64(t: qs.Tensor, idx: usize) f64 {
 }
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -119,9 +120,9 @@ fn compileV1Custom(
     header: []const u8,
     inputs: []const qs.Tensor,
     outputs: []const qs.Tensor,
-    targs: []const qs.custom_kernel.TemplateBinding,
+    targs: []const qmlx.custom_kernel.TemplateBinding,
 ) !V1Compiled {
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = name,
         .input_names = in_names,
         .output_names = out_names,
@@ -130,7 +131,7 @@ fn compileV1Custom(
         .atomic_outputs = false,
         .math_mode = .mlx_safe,
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, targs);
     errdefer gen.deinit(allocator);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = gen.fn_name_z,
@@ -150,7 +151,7 @@ fn execV1Once(
 ) !void {
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, inputs, outputs, grid_th, tg_th, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, inputs, outputs, grid_th, tg_th, null);
     enc.end();
     _ = try cb.commitAndWait();
 }
@@ -205,7 +206,7 @@ fn verifyDenseSplitKCase(
 
     const gemm_ins = [_]qs.Tensor{ x, w, xs, ws };
     const gemm_outs_v1 = [_]qs.Tensor{p_v1.view};
-    const gemm_targs = [_]qs.custom_kernel.TemplateBinding{
+    const gemm_targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "N", .value = .{ .int = @intCast(n) } },
         .{ .name = "K", .value = .{ .int = @intCast(k) } },
         .{ .name = "T", .value = .{ .dtype = .float32 } },
@@ -228,7 +229,7 @@ fn verifyDenseSplitKCase(
     defer allocator.free(red_src);
     const red_ins_v1 = [_]qs.Tensor{p_v1.view};
     const red_outs_v1 = [_]qs.Tensor{y_v1.view};
-    const red_targs = [_]qs.custom_kernel.TemplateBinding{
+    const red_targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "N", .value = .{ .int = @intCast(n) } },
         .{ .name = "S", .value = .{ .int = @intCast(n_splits) } },
         .{ .name = "T", .value = .{ .dtype = out_dt } },
@@ -346,7 +347,7 @@ fn verifyReduceModeCase(
     const red_src = try std.fmt.allocPrint(allocator, "{s}{s}", .{ defs, v1_reduce_src });
     defer allocator.free(red_src);
 
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "N", .value = .{ .int = @intCast(n) } },
         .{ .name = "S", .value = .{ .int = @intCast(n_splits) } },
         .{ .name = "T", .value = .{ .dtype = out_dt } },
@@ -438,7 +439,7 @@ fn verifyW8A16B256Single(
 
     const ins = [_]qs.Tensor{ x_rot, wq, ws };
     const outs_v1 = [_]qs.Tensor{y_v1.view};
-    const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = out_dt } }};
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = out_dt } }};
     var v1 = try compileV1Custom(allocator, ctx, "v1_w8a16_b256", &.{ "x_rot", "wq", "ws" }, &.{"y"}, src, v1_mpp_header, &ins, &outs_v1, &targs);
     defer v1.deinit(allocator);
 
@@ -537,7 +538,7 @@ fn verifyW8A16B256Multi3(
 
     const ins = [_]qs.Tensor{ x0, x1, x2, wq, ws };
     const outs_v1 = [_]qs.Tensor{y_v1.view};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = out_dt } },
         .{ .name = "N_SPLIT0", .value = .{ .int = @intCast(sp0) } },
         .{ .name = "N_SPLIT1", .value = .{ .int = @intCast(sp1) } },
@@ -615,7 +616,7 @@ fn verifyW8A16B256RotX(
 
     const ins = [_]qs.Tensor{ x, wq, ws };
     const outs_v1 = [_]qs.Tensor{y_v1.view};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = out_dt } },
         .{ .name = "XT", .value = .{ .dtype = x_dt } },
         .{ .name = "MAX_M", .value = .{ .int = @intCast(max_m_u) } },
@@ -679,7 +680,7 @@ fn verifyW8A16Hw(
 
     const ins = [_]qs.Tensor{ x_rot, wq, ws };
     const outs_v1 = [_]qs.Tensor{y_v1.view};
-    const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = out_dt } }};
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = out_dt } }};
     var v1 = try compileV1Custom(allocator, ctx, "v1_w8a16_hw", &.{ "x_rot", "wq", "ws" }, &.{"y"}, src, v1_mpp_header, &ins, &outs_v1, &targs);
     defer v1.deinit(allocator);
 
@@ -766,7 +767,7 @@ fn verifyW8A16HwMulti3(
 
     const ins = [_]qs.Tensor{ x0, x1, x2, wq, ws };
     const outs_v1 = [_]qs.Tensor{y_v1.view};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "N_SPLIT0", .value = .{ .int = @intCast(sp0) } },
         .{ .name = "N_SPLIT1", .value = .{ .int = @intCast(sp1) } },
@@ -921,7 +922,7 @@ fn runMutantChecks(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Ar
         defer allocator.free(gemm_src);
         const ins = [_]qs.Tensor{ x, w, xs, ws };
         const outs = [_]qs.Tensor{p_v1.view};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "N", .value = .{ .int = @intCast(n) } },
             .{ .name = "K", .value = .{ .int = @intCast(k) } },
             .{ .name = "T", .value = .{ .dtype = .float32 } },
@@ -971,7 +972,7 @@ fn runMutantChecks(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Ar
         defer allocator.free(red_src);
         const ins = [_]qs.Tensor{part};
         const outs = [_]qs.Tensor{y_v1.view};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "N", .value = .{ .int = @intCast(n) } },
             .{ .name = "S", .value = .{ .int = @intCast(s) } },
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
@@ -1024,7 +1025,7 @@ fn runMutantChecks(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Ar
         defer allocator.free(src);
         const ins = [_]qs.Tensor{ x_rot, wq, ws };
         const outs = [_]qs.Tensor{y_v1.view};
-        const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
         var v1 = try compileV1Custom(allocator, ctx, "v1_mut_w8a16_b256", &.{ "x_rot", "wq", "ws" }, &.{"y"}, src, v1_mpp_header, &ins, &outs, &targs);
         defer v1.deinit(allocator);
         try execV1Once(ctx, &v1, &ins, &outs, .{ 2 * 128, 1, 1 }, .{ 128, 1, 1 });
@@ -1073,7 +1074,7 @@ fn runMutantChecks(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Ar
         defer allocator.free(src);
         const ins = [_]qs.Tensor{ x_rot, wq, ws };
         const outs = [_]qs.Tensor{y_v1.view};
-        const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
         var v1 = try compileV1Custom(allocator, ctx, "v1_mut_w8a16_hw", &.{ "x_rot", "wq", "ws" }, &.{"y"}, src, v1_mpp_header, &ins, &outs, &targs);
         defer v1.deinit(allocator);
         try execV1Once(ctx, &v1, &ins, &outs, .{ 128, 1, 1 }, .{ 128, 1, 1 });
@@ -1138,7 +1139,7 @@ fn measureW8A16B256Speed(
     defer allocator.free(src);
     const ins = [_]qs.Tensor{ x_rot, wq, ws };
     const outs = [_]qs.Tensor{y};
-    const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
     var v1 = try compileV1Custom(allocator, ctx, "v1_spd_w8a16", &.{ "x_rot", "wq", "ws" }, &.{"y"}, src, v1_mpp_header, &ins, &outs, &targs);
     defer v1.deinit(allocator);
 
@@ -1154,7 +1155,7 @@ fn measureW8A16B256Speed(
         spec: nax_int8.W8A16B256Spec,
 
         fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.ins, self.outs, self.grid_v1, self.tg_v1, null);
+            try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.ins, self.outs, self.grid_v1, self.tg_v1, null);
         }
         fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
             _ = try nax_int8.encodeW8A16B256PreRotated(self.ctx.dev, &self.ctx.pipelines, enc, self.spec);
@@ -1208,7 +1209,7 @@ fn measureW8A16B256RotXSpeed(
     defer allocator.free(rot_hdr);
     const ins = [_]qs.Tensor{ x, wq, ws };
     const outs = [_]qs.Tensor{y};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "XT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "MAX_M", .value = .{ .int = @intCast(max_m_u) } },
@@ -1228,7 +1229,7 @@ fn measureW8A16B256RotXSpeed(
         spec: nax_int8.W8A16B256RotXSpec,
 
         fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.ins, self.outs, self.grid_v1, self.tg_v1, null);
+            try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.ins, self.outs, self.grid_v1, self.tg_v1, null);
         }
         fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
             _ = try nax_int8.encodeW8A16B256RotX(self.ctx.dev, &self.ctx.pipelines, enc, self.spec);
@@ -1283,7 +1284,7 @@ fn measureW8A16HwSpeed(
     defer allocator.free(src);
     const ins = [_]qs.Tensor{ x_rot, wq, ws };
     const outs = [_]qs.Tensor{y};
-    const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
     var v1 = try compileV1Custom(allocator, ctx, "v1_spd_w8a16_hw", &.{ "x_rot", "wq", "ws" }, &.{"y"}, src, v1_mpp_header, &ins, &outs, &targs);
     defer v1.deinit(allocator);
 
@@ -1297,7 +1298,7 @@ fn measureW8A16HwSpeed(
         spec: nax_int8.W8A16HwSpec,
 
         fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.ins, self.outs, self.grid_v1, .{ 128, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.ins, self.outs, self.grid_v1, .{ 128, 1, 1 }, null);
         }
         fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
             _ = try nax_int8.encodeW8A16HwPreRotated(self.ctx.dev, &self.ctx.pipelines, enc, self.spec);
@@ -1350,7 +1351,7 @@ fn measureDenseSplitKSpeed(
     defer allocator.free(gemm_src);
     const gemm_ins = [_]qs.Tensor{ x, w, xs, ws };
     const gemm_outs = [_]qs.Tensor{part};
-    const gemm_targs = [_]qs.custom_kernel.TemplateBinding{
+    const gemm_targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "N", .value = .{ .int = @intCast(n) } },
         .{ .name = "K", .value = .{ .int = @intCast(k) } },
         .{ .name = "T", .value = .{ .dtype = .float32 } },
@@ -1362,7 +1363,7 @@ fn measureDenseSplitKSpeed(
     defer allocator.free(red_src);
     const red_ins = [_]qs.Tensor{part};
     const red_outs = [_]qs.Tensor{y};
-    const red_targs = [_]qs.custom_kernel.TemplateBinding{
+    const red_targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "N", .value = .{ .int = @intCast(n) } },
         .{ .name = "S", .value = .{ .int = @intCast(n_splits) } },
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
@@ -1389,9 +1390,9 @@ fn measureDenseSplitKSpeed(
         y: qs.Tensor,
 
         fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
-            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1_p.pso, self.v1_p.gen.shape_infos, self.g_ins, self.g_outs, self.grid_p, .{ 256, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1_p.pso, self.v1_p.gen.shape_infos, self.g_ins, self.g_outs, self.grid_p, .{ 256, 1, 1 }, null);
             enc.memoryBarrierBuffers();
-            try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1_r.pso, self.v1_r.gen.shape_infos, self.r_ins, self.r_outs, self.grid_r, .{ 256, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1_r.pso, self.v1_r.gen.shape_infos, self.r_ins, self.r_outs, self.grid_r, .{ 256, 1, 1 }, null);
         }
         fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
             _ = try dense.encodeDenseFoldSplitKAndReduce(self.ctx.dev, &self.ctx.pipelines, enc, self.prod_spec, self.y);

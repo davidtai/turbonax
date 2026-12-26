@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const qsa = @import("turbonax_qsa");
 const hc = @import("turbonax_hc");
 const table = @import("generated_served_dispatch_table.zig");
@@ -102,7 +103,7 @@ fn fillAngles(dst: []f32, seq_len: usize, offset: usize, theta: f64) void {
 }
 
 const CompiledV1 = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *CompiledV1, allocator: std.mem.Allocator) void {
@@ -120,7 +121,7 @@ fn dispatchV1Custom(
 ) !void {
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(
+    try qmlx.custom_kernel.dispatchPsoRw(
         ctx.dev,
         &ctx.pipelines,
         &enc,
@@ -151,7 +152,7 @@ fn compileV1Qk256(
 ) !CompiledV1 {
     const in_names = [_][]const u8{ "q", "k", "v", "qw", "kw", "vw", "angles", "eps" };
     const out_names = [_][]const u8{ "oq", "ok", "ov" };
-    const tmpls = [_]qs.custom_kernel.TemplateBinding{
+    const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "HQ", .value = .{ .int = @intCast(qk256.HQ) } },
         .{ .name = "HK", .value = .{ .int = @intCast(qk256.HK) } },
@@ -160,7 +161,7 @@ fn compileV1Qk256(
         .{ .name = "RD", .value = .{ .int = @intCast(qk256.ROPE_DIMS) } },
         .{ .name = "NORM", .value = .{ .bool_ = true } },
     };
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         allocator,
         .{
             .name = "mlxserve_qk_norm_rope_256",
@@ -363,7 +364,7 @@ fn verifyQk256Family(
                 pso: qs.Pipeline,
                 spec: qk256.QkNormRope256Spec,
                 fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
-                    try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, a.ins, a.outs, a.grid, a.tg, null);
+                    try qmlx.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, a.ins, a.outs, a.grid, a.tg, null);
                 }
                 fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                     _ = try qk256.encodeQkNormRope256WithPso(enc, a.pso, a.spec);
@@ -472,12 +473,12 @@ fn compileV1PleGateNormJoined(
     const ps = row.ple_layer2.?;
     const in_names = [_][]const u8{ "j_out", "stream_in", "norm_key", "norm_query", "norm_conv" };
     const out_names = [_][]const u8{ "gv", "gvn" };
-    const tmpls = [_]qs.custom_kernel.TemplateBinding{
+    const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "HC", .value = .{ .int = @intCast(ps.hc) } },
         .{ .name = "HIDDEN", .value = .{ .int = @intCast(ps.hidden) } },
         .{ .name = "EPS_BITS", .value = .{ .int = @intCast(ps.eps_bits) } },
     };
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         allocator,
         .{
             .name = row.base_name,
@@ -507,13 +508,13 @@ fn compileV1PleDilatedConvAdd(
     const ps = row.ple_layer2.?;
     const in_names = [_][]const u8{ "prev_state", "gvn", "gv", "stream_in", "conv_w" };
     const out_names = [_][]const u8{ "out", "new_state" };
-    const tmpls = [_]qs.custom_kernel.TemplateBinding{
+    const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "C_TOT", .value = .{ .int = @intCast(ps.hc * ps.hidden) } },
         .{ .name = "STATE_LEN", .value = .{ .int = @intCast(ps.state_len) } },
         .{ .name = "K_SIZE", .value = .{ .int = @intCast(ps.k_size) } },
         .{ .name = "DILATION", .value = .{ .int = @intCast(ps.dilation) } },
     };
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         allocator,
         .{
             .name = row.base_name,
@@ -545,7 +546,7 @@ fn compileV1PleV2(
     const in_names_nw = [_][]const u8{ "prev_state", "j_out", "stream_in", "norm_key", "norm_query", "norm_conv", "conv_w" };
     const in_names_wr = [_][]const u8{ "prev_state", "j_out", "stream_in", "norm_key", "norm_query", "norm_conv", "conv_w", "prev_out", "prev_inj" };
     const out_names = [_][]const u8{ "out", "new_state" };
-    const tmpls = [_]qs.custom_kernel.TemplateBinding{
+    const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "HC", .value = .{ .int = @intCast(ps.hc) } },
         .{ .name = "HIDDEN", .value = .{ .int = @intCast(ps.hidden) } },
         .{ .name = "EPS_BITS", .value = .{ .int = @intCast(ps.eps_bits) } },
@@ -553,7 +554,7 @@ fn compileV1PleV2(
         .{ .name = "K_SIZE", .value = .{ .int = @intCast(ps.k_size) } },
         .{ .name = "DILATION", .value = .{ .int = @intCast(ps.dilation) } },
     };
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         allocator,
         .{
             .name = row.base_name,
@@ -873,7 +874,7 @@ fn verifyPleFamily(
                             pso: qs.Pipeline,
                             spec: ple.PleGateNormJoinedSpec,
                             fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
-                                try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, a.ins, a.outs, a.grid, a.tg, null);
+                                try qmlx.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, a.ins, a.outs, a.grid, a.tg, null);
                             }
                             fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                                 _ = try ple.encodePleGateNormJoinedWithPso(enc, a.pso, a.spec);
@@ -1004,7 +1005,7 @@ fn verifyPleFamily(
                             pso: qs.Pipeline,
                             spec: ple.PleDilatedConvAddSpec,
                             fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
-                                try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, a.ins, a.outs, a.grid, a.tg, null);
+                                try qmlx.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, a.ins, a.outs, a.grid, a.tg, null);
                             }
                             fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                                 _ = try ple.encodePleDilatedConvAddWithPso(enc, a.pso, a.spec);
@@ -1166,7 +1167,7 @@ fn verifyPleFamily(
                             pso: qs.Pipeline,
                             spec: ple.PleGateNormConvAddV2Spec,
                             fn encOld(a: @This(), enc: *qs.Encoder) anyerror!void {
-                                try qs.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, a.ins, a.outs, a.grid, a.tg, null);
+                                try qmlx.custom_kernel.dispatchPsoRw(a.c.dev, &a.c.pipelines, enc, a.v1p.pso, a.v1p.gen.shape_infos, a.ins, a.outs, a.grid, a.tg, null);
                             }
                             fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
                                 _ = try ple.encodePleGateNormConvAddV2WithPso(enc, a.pso, a.spec);

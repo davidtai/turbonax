@@ -3,12 +3,13 @@
 //! for `groups/qsa/` (all 15 served QSA rows: L51, L234, L237, L253, L254, L257, L258,
 //! L262, L263, L271, L274, L308, L350, L759, L761).
 //!
-//! Compiles EVERY v1 baseline via Quicksilver's ACTUAL `qs.custom_kernel.generateSource` over
+//! Compiles EVERY v1 baseline via Quicksilver's ACTUAL `qmlx.custom_kernel.generateSource` over
 //! verbatim `src/attention/qsa.metal` + `row.qsa.?.v1_header_define` + `row.qsa.?.v1_defines`
 //! and asserts `gen.fn_name_z == row.pipeline` on every single row.
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const qsa = @import("turbonax_qsa");
 const table = @import("generated_served_dispatch_table.zig");
 const harness = @import("gpu_gate_harness.zig");
@@ -20,7 +21,7 @@ const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -258,7 +259,7 @@ fn compileVerbatimV1Qsa(
     out_names: []const []const u8,
     inputs: []const qs.Tensor,
     outputs: []const qs.Tensor,
-    targs: []const qs.custom_kernel.TemplateBinding,
+    targs: []const qmlx.custom_kernel.TemplateBinding,
     check_pipeline_name: bool,
 ) !V1Compiled {
     const q = row.qsa orelse return error.MissingQsaSpec;
@@ -267,7 +268,7 @@ fn compileVerbatimV1Qsa(
     const src = try std.fmt.allocPrint(allocator, "{s}{s}", .{ q.v1_defines, v1_qsa_src });
     defer allocator.free(src);
 
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = in_names,
         .output_names = out_names,
@@ -276,7 +277,7 @@ fn compileVerbatimV1Qsa(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, targs);
     errdefer gen.deinit(allocator);
     if (check_pipeline_name) {
         try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
@@ -375,7 +376,7 @@ pub fn runQsaRow(
 
                 const in_names = [_][]const u8{ "QK", "QNORM", "POS", "PARAMS" };
                 const out_names = [_][]const u8{"OUT"};
-                const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "QNORM_T", .value = .{ .dtype = .bfloat16 } }};
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{.{ .name = "QNORM_T", .value = .{ .dtype = .bfloat16 } }};
                 const ins = [_]qs.Tensor{ qk, q_norm, pos, params };
                 const outs1 = [_]qs.Tensor{o1.view};
                 var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &in_names, &out_names, &ins, &outs1, &targs, true);
@@ -394,7 +395,7 @@ pub fn runQsaRow(
                     offset: i32,
                     fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const o = [_]qs.Tensor{s.o1};
-                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
                     }
                     fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const res = try qsa.prep.encodePrepIdxQ(s.c.dev, &s.c.pipelines, enc, .{
@@ -448,7 +449,7 @@ pub fn runQsaRow(
 
                 const in_names = [_][]const u8{ "k", "v", "params" };
                 const out_names = [_][]const u8{"part"};
-                const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
                 const ins = [_]qs.Tensor{ k_t, v_t, params };
                 const outs1 = [_]qs.Tensor{p1.view};
                 var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &in_names, &out_names, &ins, &outs1, &targs, true);
@@ -464,7 +465,7 @@ pub fn runQsaRow(
                     v2_id: []const u8,
                     fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const o = [_]qs.Tensor{s.p1};
-                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
                     }
                     fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const res = try qsa.prep.encodeKvStatsPart(s.c.dev, &s.c.pipelines, enc, .{ .k = s.ins[0], .v = s.ins[1], .part = s.p2 });
@@ -528,7 +529,7 @@ pub fn runQsaRow(
 
                     const in_names = [_][]const u8{ "part", "params" };
                     const out_names = [_][]const u8{ "k_mu", "vm" };
-                    const targs = [_]qs.custom_kernel.TemplateBinding{};
+                    const targs = [_]qmlx.custom_kernel.TemplateBinding{};
                     const ins = [_]qs.Tensor{ part, params };
                     const outs1 = [_]qs.Tensor{ km1.view, vm1.view };
                     var v1 = try compileVerbatimV1Qsa(allocator, ctx, row, &in_names, &out_names, &ins, &outs1, &targs, true);
@@ -545,7 +546,7 @@ pub fn runQsaRow(
                         shape: table.RecordedShape,
                         v2_id: []const u8,
                         fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
-                            try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &s.outs1, s.shape.grid, s.shape.tg, null);
+                            try qmlx.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &s.outs1, s.shape.grid, s.shape.tg, null);
                         }
                         fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
                             const res = try qsa.prep.encodeKvStatsMerge(s.c.dev, &s.c.pipelines, enc, .{ .part = s.ins[0], .k_mu = s.km2, .vm = s.vm2, .k_len = s.kv_len });
@@ -598,7 +599,7 @@ pub fn runQsaRow(
 
                 const in_names = [_][]const u8{ "k", "v", "k_mu", "vm" };
                 const out_names = [_][]const u8{ "kq", "ks", "vq" };
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                     .{ .name = "BLK_KV", .value = .{ .int = @intFromBool(q.blk_kv) } },
                     .{ .name = "BLK_KV_VEC", .value = .{ .int = 0 } },
@@ -620,7 +621,7 @@ pub fn runQsaRow(
                     shape: table.RecordedShape,
                     v2_id: []const u8,
                     fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
-                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &s.outs1, s.shape.grid, s.shape.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &s.outs1, s.shape.grid, s.shape.tg, null);
                     }
                     fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const res = try qsa.prep.encodeKvPrep256(s.c.dev, &s.c.pipelines, enc, .{
@@ -695,7 +696,7 @@ pub fn runQsaRow(
 
                 const in_names = [_][]const u8{ "Q_Q", "Q_S", "POOL_Q", "POOL_S", "PARAMS" };
                 const out_names = [_][]const u8{"OUT"};
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "NSGVAL", .value = .{ .int = 4 } },
                     .{ .name = "K12_MODE", .value = .{ .int = @intCast(q.k_mode) } },
                     .{ .name = "OUT_T", .value = .{ .dtype = .float16 } },
@@ -716,7 +717,7 @@ pub fn runQsaRow(
                     v2_id: []const u8,
                     fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const o = [_]qs.Tensor{s.o1};
-                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
                     }
                     fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const res = try qsa.score_select.encodeScoreI8(s.c.dev, &s.c.pipelines, enc, .{
@@ -810,7 +811,7 @@ pub fn runQsaRow(
 
                 const in_names = [_][]const u8{ "scores", "params" };
                 const out_names = [_][]const u8{"ids"};
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "T", .value = .{ .dtype = elem_dt } },
                     .{ .name = "TGS", .value = .{ .int = @intCast(q.tgs) } },
                     .{ .name = "K", .value = .{ .int = @intCast(kb) } },
@@ -835,7 +836,7 @@ pub fn runQsaRow(
                     v2_id: []const u8,
                     fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const o = [_]qs.Tensor{s.o1};
-                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
                     }
                     fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const res = try qsa.score_select.encodeSelectPacked(s.c.dev, &s.c.pipelines, enc, .{
@@ -910,7 +911,7 @@ pub fn runQsaRow(
 
                 const in_names = [_][]const u8{ "q_q", "q_s", "k_q", "k_s", "v_q", "vm", "blocks", "params" };
                 const out_names = [_][]const u8{"out"};
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                     .{ .name = "GQA", .value = .{ .int = @intCast(q.gqa) } },
                     .{ .name = "TOPK_CAP", .value = .{ .int = @intCast(kb) } },
@@ -940,7 +941,7 @@ pub fn runQsaRow(
                     v2_id: []const u8,
                     fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const o = [_]qs.Tensor{s.o1};
-                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
                     }
                     fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const res = try qsa.prefill.encodePrefillNaxI8Paired(s.c.dev, &s.c.pipelines, enc, .{
@@ -1015,7 +1016,7 @@ pub fn runQsaRow(
 
                 const in_names = [_][]const u8{ "q", "k", "v", "blocks", "params" };
                 const out_names = [_][]const u8{ "pacc", "pml" };
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                     .{ .name = "GQA", .value = .{ .int = @intCast(q.gqa) } },
                     .{ .name = "CH", .value = .{ .int = @intCast(q.ch) } },
@@ -1040,7 +1041,7 @@ pub fn runQsaRow(
                     shape: table.RecordedShape,
                     v2_id: []const u8,
                     fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
-                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &s.outs1, s.shape.grid, s.shape.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &s.outs1, s.shape.grid, s.shape.tg, null);
                     }
                     fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const res = try qsa.decode.encodeDecodeParts(s.c.dev, &s.c.pipelines, enc, .{
@@ -1101,7 +1102,7 @@ pub fn runQsaRow(
 
                 const in_names = [_][]const u8{ "pacc", "pml" };
                 const out_names = [_][]const u8{"out"};
-                const targs = [_]qs.custom_kernel.TemplateBinding{
+                const targs = [_]qmlx.custom_kernel.TemplateBinding{
                     .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                     .{ .name = "NS", .value = .{ .int = @intCast(ns) } },
                 };
@@ -1123,7 +1124,7 @@ pub fn runQsaRow(
                     v2_id: []const u8,
                     fn encOld(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const o = [_]qs.Tensor{s.o1};
-                        try qs.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(s.c.dev, &s.c.pipelines, enc, s.v1.pso, s.v1.gen.shape_infos, &s.ins, &o, s.shape.grid, s.shape.tg, null);
                     }
                     fn encNew(s: @This(), enc: *qs.Encoder) anyerror!void {
                         const res = try qsa.decode.encodeDecodeMerge(s.c.dev, &s.c.pipelines, enc, .{
@@ -1174,7 +1175,7 @@ pub fn runQsaPerRowVerification(comptime run_timing: bool) !void {
 
     const mode_label: []const u8 = if (run_timing) "0-ULP + standard per-row speed gate" else "0-ULP Parity Only";
     std.debug.print(
-        "\n=== TurboNAX QSA Served-Dispatch 15-Row Verification ({s}; qs.custom_kernel.generateSource over verbatim src/attention/qsa.metal) ===\n",
+        "\n=== TurboNAX QSA Served-Dispatch 15-Row Verification ({s}; qmlx.custom_kernel.generateSource over verbatim src/attention/qsa.metal) ===\n",
         .{mode_label},
     );
 
@@ -1648,7 +1649,7 @@ fn runQsaDomainCoverageVsV1(
         defer v1.deinit(allocator);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs1, .{ n_q * 128, 1, 1 }, .{ 128, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs1, .{ n_q * 128, 1, 1 }, .{ 128, 1, 1 }, null);
         _ = try qsa.prep.encodePrepIdxQ(ctx.dev, &ctx.pipelines, &enc, .{ .qk = qk, .q_norm = q_norm, .pos = pos, .out = o2.view, .rope_theta = theta, .eps = eps, .offset = 0 });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1688,7 +1689,7 @@ fn runQsaDomainCoverageVsV1(
         defer v1_p.deinit(allocator);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_p.pso, v1_p.gen.shape_infos, &ins_p, &outs_p1, .{ n_splits * 32, 2 * hkv * 8, 1 }, .{ 32, 8, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_p.pso, v1_p.gen.shape_infos, &ins_p, &outs_p1, .{ n_splits * 32, 2 * hkv * 8, 1 }, .{ 32, 8, 1 }, null);
         _ = try qsa.prep.encodeKvStatsPart(ctx.dev, &ctx.pipelines, &enc, .{ .k = k_view, .v = v_view, .part = p2.view });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1706,7 +1707,7 @@ fn runQsaDomainCoverageVsV1(
         defer v1_m.deinit(allocator);
         var cb2 = try ctx.beginCommandBuffer(false);
         var enc2 = try cb2.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc2, v1_m.pso, v1_m.gen.shape_infos, &ins_m, &outs_m1, .{ 256, hkv, 1 }, .{ 256, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc2, v1_m.pso, v1_m.gen.shape_infos, &ins_m, &outs_m1, .{ 256, hkv, 1 }, .{ 256, 1, 1 }, null);
         _ = try qsa.prep.encodeKvStatsMerge(ctx.dev, &ctx.pipelines, &enc2, .{ .part = p2.view, .k_mu = km2.view, .vm = vm2.view, .k_len = k_len });
         enc2.end();
         _ = try cb2.commitAndWait();
@@ -1747,7 +1748,7 @@ fn runQsaDomainCoverageVsV1(
         const vq2 = try allocGuarded(arena, &.{ 1, hkv, kv_pad, 256 }, .int8, 2);
         const ins = [_]qs.Tensor{ k_view, v_view, k_mu, vm };
         const outs1 = [_]qs.Tensor{ kq1.view, ks1.view, vq1.view };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "BLK_KV", .value = .{ .int = @intFromBool(tc.blk_kv) } },
             .{ .name = "BLK_KV_VEC", .value = .{ .int = 0 } },
@@ -1757,7 +1758,7 @@ fn runQsaDomainCoverageVsV1(
         const gx: u32 = ((hkv * kv_pad + 7) / 8) * 256;
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs1, .{ gx, 1, 1 }, .{ 256, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs1, .{ gx, 1, 1 }, .{ 256, 1, 1 }, null);
         _ = try qsa.prep.encodeKvPrep256(ctx.dev, &ctx.pipelines, &enc, .{ .k = k_view, .v = v_view, .k_mu = k_mu, .vm = vm, .kq = kq2.view, .ks = ks2.view, .vq = vq2.view, .blk_kv = tc.blk_kv });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1800,7 +1801,7 @@ fn runQsaDomainCoverageVsV1(
         const o2 = try allocGuarded(arena, &.{ 1, rows_q, nb }, .float16, 2);
         const ins = [_]qs.Tensor{ q_q, q_s, pool_q, pool_s, params };
         const outs1 = [_]qs.Tensor{o1.view};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "NSGVAL", .value = .{ .int = 4 } },
             .{ .name = "K12_MODE", .value = .{ .int = 3 } },
             .{ .name = "OUT_T", .value = .{ .dtype = .float16 } },
@@ -1810,7 +1811,7 @@ fn runQsaDomainCoverageVsV1(
         const nsh = qsa.score_select.computeScoreI8Nsh(rows_q, nb);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs1, .{ nsh * 128, (rows_q + 63) / 64, 1 }, .{ 128, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs1, .{ nsh * 128, (rows_q + 63) / 64, 1 }, .{ 128, 1, 1 }, null);
         _ = try qsa.score_select.encodeScoreI8(ctx.dev, &ctx.pipelines, &enc, .{ .q_q = q_q, .q_s = q_s, .pool_q = pool_q, .pool_s = pool_s, .out = o2.view, .causal_off = causal_off, .causal_ratio = 4 });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1858,7 +1859,7 @@ fn runQsaDomainCoverageVsV1(
         const o2 = try allocGuarded(arena, &.{ 1, tc.seq, 512 }, .int32, 2);
         const ins = [_]qs.Tensor{ scores, params };
         const outs1 = [_]qs.Tensor{o1.view};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = tc.dt } },
             .{ .name = "TGS", .value = .{ .int = @intCast(q_s.tgs) } },
             .{ .name = "K", .value = .{ .int = 512 } },
@@ -1870,7 +1871,7 @@ fn runQsaDomainCoverageVsV1(
         defer v1.deinit(allocator);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs1, .{ q_s.tgs, tc.seq, 1 }, .{ q_s.tgs, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs1, .{ q_s.tgs, tc.seq, 1 }, .{ q_s.tgs, 1, 1 }, null);
         _ = try qsa.score_select.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{ .scores = scores, .ids = o2.view, .policy = tc.policy, .q_offset = tc.q_off, .ratio = 4 });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1925,7 +1926,7 @@ fn runQsaDomainCoverageVsV1(
         const o2 = try allocGuarded(arena, &.{ 1, hq, tc.q_len, 256 }, .bfloat16, 2);
         const ins = [_]qs.Tensor{ q_q, q_s, k_q, k_s, v_q, vm, blocks, params };
         const outs1 = [_]qs.Tensor{o1.view};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "GQA", .value = .{ .int = 8 } },
             .{ .name = "TOPK_CAP", .value = .{ .int = 512 } },
@@ -1940,7 +1941,7 @@ fn runQsaDomainCoverageVsV1(
         defer v1.deinit(allocator);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs1, .{ ((tc.q_len + 1) / 2) * 128, hkv, 1 }, .{ 128, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs1, .{ ((tc.q_len + 1) / 2) * 128, hkv, 1 }, .{ 128, 1, 1 }, null);
         _ = try qsa.prefill.encodePrefillNaxI8Paired(ctx.dev, &ctx.pipelines, &enc, .{
             .q_q = q_q,
             .q_s = q_s,
@@ -2021,7 +2022,7 @@ fn runQsaDomainCoverageVsV1(
         const pm2 = try allocGuarded(arena, &.{ hq, plan.n_splits, 2 }, .float32, 2);
         const ins = [_]qs.Tensor{ q_t, k_view, v_view, blocks, params };
         const outs1 = [_]qs.Tensor{ pa1.view, pm1.view };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "GQA", .value = .{ .int = 8 } },
             .{ .name = "CH", .value = .{ .int = 32 } },
@@ -2031,7 +2032,7 @@ fn runQsaDomainCoverageVsV1(
         defer v1.deinit(allocator);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs1, .{ plan.n_splits * 256, hkv, 1 }, .{ 256, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs1, .{ plan.n_splits * 256, hkv, 1 }, .{ 256, 1, 1 }, null);
         _ = try qsa.decode.encodeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{ .q = q_t, .k = k_view, .v = v_view, .blocks = blocks, .pacc = pa2.view, .pml = pm2.view, .plan = plan, .scale = scale });
         enc.end();
         _ = try cb.commitAndWait();
@@ -2157,7 +2158,7 @@ fn runQsaKernelMutantTests(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ n_q * 128, 1, 1 }, .{ 128, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ n_q * 128, 1, 1 }, .{ 128, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2205,7 +2206,7 @@ fn runQsaKernelMutantTests(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 32, 32, 1 }, .{ 32, 8, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 32, 32, 1 }, .{ 32, 8, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2253,7 +2254,7 @@ fn runQsaKernelMutantTests(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 256, 2, 1 }, .{ 256, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 256, 2, 1 }, .{ 256, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2302,7 +2303,7 @@ fn runQsaKernelMutantTests(
         const vq_v2 = try allocGuarded(arena, &.{ 1, 2, kv_pad, 256 }, .int8, 2);
         const ins_v1 = [_]qs.Tensor{ k_t, v_t, k_mu, vm };
         const outs_v1 = [_]qs.Tensor{ kq_v1.view, ks_v1.view, vq_v1.view };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "BLK_KV", .value = .{ .int = 1 } },
             .{ .name = "BLK_KV_VEC", .value = .{ .int = 0 } },
@@ -2313,7 +2314,7 @@ fn runQsaKernelMutantTests(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ tgs * 256, 1, 1 }, .{ 256, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ tgs * 256, 1, 1 }, .{ 256, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2366,7 +2367,7 @@ fn runQsaKernelMutantTests(
         const out_v2 = try allocGuarded(arena, &.{ 1, rows, nb }, .float16, 2);
         const ins_v1 = [_]qs.Tensor{ q_q, q_s, pool_q, pool_s, v1_params };
         const outs_v1 = [_]qs.Tensor{out_v1.view};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "NSGVAL", .value = .{ .int = 4 } },
             .{ .name = "K12_MODE", .value = .{ .int = 3 } },
             .{ .name = "OUT_T", .value = .{ .dtype = .float16 } },
@@ -2377,7 +2378,7 @@ fn runQsaKernelMutantTests(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ nsh * 128, 1, 1 }, .{ 128, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ nsh * 128, 1, 1 }, .{ 128, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2420,7 +2421,7 @@ fn runQsaKernelMutantTests(
         const ids_v2 = try allocGuarded(arena, &.{ 1, 2, 512 }, .int32, 2);
         const ins_v1 = [_]qs.Tensor{ scores, v1_params };
         const outs_v1 = [_]qs.Tensor{ids_v1.view};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .float16 } },
             .{ .name = "TGS", .value = .{ .int = 512 } },
             .{ .name = "K", .value = .{ .int = 512 } },
@@ -2433,7 +2434,7 @@ fn runQsaKernelMutantTests(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 512, 2, 1 }, .{ 512, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 512, 2, 1 }, .{ 512, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2495,7 +2496,7 @@ fn runQsaKernelMutantTests(
         const out_v2 = try allocGuarded(arena, &.{ 1, 16, q_len, 256 }, .bfloat16, 2);
         const ins_v1 = [_]qs.Tensor{ q_q, q_s, k_q, k_s, v_q, vm, blocks, v1_params };
         const outs_v1 = [_]qs.Tensor{out_v1.view};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "GQA", .value = .{ .int = 8 } },
             .{ .name = "TOPK_CAP", .value = .{ .int = 512 } },
@@ -2511,7 +2512,7 @@ fn runQsaKernelMutantTests(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ (q_len / 2) * 128, 2, 1 }, .{ 128, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ (q_len / 2) * 128, 2, 1 }, .{ 128, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2567,7 +2568,7 @@ fn runQsaKernelMutantTests(
         const pm_v2 = try allocGuarded(arena, &.{ 16, 64, 2 }, .float32, 2);
         const ins_v1 = [_]qs.Tensor{ q_t, k_t, v_t, blocks, v1_params };
         const outs_v1 = [_]qs.Tensor{ pa_v1.view, pm_v1.view };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "GQA", .value = .{ .int = 8 } },
             .{ .name = "CH", .value = .{ .int = 32 } },
@@ -2578,7 +2579,7 @@ fn runQsaKernelMutantTests(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 64 * 256, 2, 1 }, .{ 256, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 64 * 256, 2, 1 }, .{ 256, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2622,7 +2623,7 @@ fn runQsaKernelMutantTests(
         const out_v2 = try allocGuarded(arena, &.{ 1, 16, 1, 256 }, .bfloat16, 2);
         const ins_v1 = [_]qs.Tensor{ pacc, pml };
         const outs_v1 = [_]qs.Tensor{out_v1.view};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "NS", .value = .{ .int = 65 } },
         };
@@ -2631,7 +2632,7 @@ fn runQsaKernelMutantTests(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 16 * 256, 1, 1 }, .{ 256, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 16 * 256, 1, 1 }, .{ 256, 1, 1 }, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2698,7 +2699,7 @@ fn runQsaKernelMutantTests(
 
         const ins_v1 = [_]qs.Tensor{ q_row, k_row, v_row, bl_row, v1_params };
         const outs_v1 = [_]qs.Tensor{ pa_row, pm_row };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "GQA", .value = .{ .int = 8 } },
             .{ .name = "CH", .value = .{ .int = 32 } },
@@ -2752,7 +2753,7 @@ fn runQsaKernelMutantTests(
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 65 * 256, 2, 1 }, .{ 256, 1, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins_v1, &outs_v1, .{ 65 * 256, 2, 1 }, .{ 256, 1, 1 }, null);
                 enc.end();
                 _ = try cb.commitAndWait();
             }

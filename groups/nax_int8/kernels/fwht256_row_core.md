@@ -50,7 +50,7 @@ Buffer slots are 0 `y1`, 1 `act_rot`, 2 params (`swiglu_rot.zig` test). The comp
 - Grid: `(INTER / 256, M, 1)`, which is `(2, M, 1)` at `INTER = 512`. Threadgroup: `(32, 1, 1)`, one simdgroup per row and 256-column block.
 - Threadgroup memory: 0 bytes (`smem_bytes()` returns 0); no barrier.
 - Each lane loads eight BF16 gate/up pairs at `k0 = block_x * 256 + lane * 8`. Three local butterfly stages on the eight registers are followed by five `metal::simd_shuffle_xor` stages (`lb = 1, 2, 4, 8, 16`) and a multiply by `0.0625f` (`1 / sqrt(256)`).
-- Defines from the build: `TNX_SUPPORTED_INTER`, and `SIGN_LUT_HEADER` from `src/w8a8/sign_lut.zig` (`TNX_SIGN_BITS`, `tnx_sign_mask8_lut`, `tnx_splitmix_sign`), which `turbonax-fusion-gen` adds when the unit names `tnx_splitmix_sign`.
+- Defines from the build: `TNX_SUPPORTED_INTER`, and `SIGN_LUT_HEADER` from `groups/common/sign_lut.zig` (`TNX_SIGN_BITS`, `tnx_sign_mask8_lut`, `tnx_splitmix_sign`), which `turbonax-fusion-gen` adds when the unit names `tnx_splitmix_sign`.
 - Chips: Metal 4.0 only. The body is inside `__METAL_VERSION__ >= 400`.
 - Zig dispatcher: `encodeSwigluRot` in `groups/nax_int8/src/swiglu_rot.zig` (re-exported as `nax_int8.encodeSwigluRot`). It refuses a non-Metal device first (`UnsupportedOperation`), then validates `SWIGLU_ROT_CONTRACT`, compiles `fusion_gen.nax_int8_moe_swiglu_rot_512_bf16_metal_msl`, and checks SIMD width 32 and at least 32 threads per threadgroup.
 

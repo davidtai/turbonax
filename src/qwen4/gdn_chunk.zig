@@ -8,9 +8,9 @@ const dispatch_env = @import("../dispatch_env.zig");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const host = @import("../host.zig");
-const sign_lut = @import("../w8a8/sign_lut.zig");
+const sign_lut = @import("sign_lut");
 
-const MPP_HEADER = @embedFile("../mpp.metal");
+const MPP_HEADER = @embedFile("mpp_metal");
 const SIGN_LUT_HEADER = sign_lut.SIGN_LUT_HEADER;
 pub const SOURCE = @embedFile("gdn_chunk.metal");
 

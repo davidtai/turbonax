@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const gdn = @import("turbonax_gdn");
 const qsa = @import("turbonax_qsa");
 const sign_lut = @import("v1_sign_lut");
@@ -66,7 +67,7 @@ fn expectGuardedExact(a: harness.GuardedTensor, b: harness.GuardedTensor, label:
 }
 
 const CompiledV1 = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *CompiledV1, allocator: std.mem.Allocator) void {
@@ -83,7 +84,7 @@ fn encodeV1Custom(
     grid_threads: [3]u32,
     tg: [3]u32,
 ) !void {
-    try qs.custom_kernel.dispatchPsoRw(
+    try qmlx.custom_kernel.dispatchPsoRw(
         ctx.dev,
         &ctx.pipelines,
         enc,
@@ -171,7 +172,7 @@ fn compileV1GdnVerify1Disp(
         "x_rot", "pk", "pv", "pg", "conv_in", "conv_out", "state_out",
     };
     const eps_bits_i32: i32 = @bitCast(eps);
-    const tmpls = [_]qs.custom_kernel.TemplateBinding{
+    const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "StT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "GT", .value = .{ .dtype = .float32 } },
@@ -191,7 +192,7 @@ fn compileV1GdnVerify1Disp(
         .{ .name = "K", .value = .{ .int = 2048 } },
     };
     const hdr = sign_lut.SIGN_LUT_HEADER ++ "#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 2\n";
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         allocator,
         .{
             .name = "tnx_gdn_verify_1disp_fused_ab_final",
@@ -495,14 +496,14 @@ fn verifyAttnGateMulRot(
 
         const v1_ins = [_]qs.Tensor{ a_t, q_t };
         const v1_outs = [_]qs.Tensor{v1_o.view};
-        const tmpls = [_]qs.custom_kernel.TemplateBinding{
+        const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "AT", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "QT", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "ROT_T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "H_COUNT", .value = .{ .int = 16 } },
             .{ .name = "Q_STRIDE", .value = .{ .int = @intCast(tc.q_stride) } },
         };
-        var gen = try qs.custom_kernel.generateSource(
+        var gen = try qmlx.custom_kernel.generateSource(
             allocator,
             .{
                 .name = "tnx_attn_gate_mul_rot",
@@ -651,7 +652,7 @@ fn verifyAttnPrepJoined(
 
             const v1_ins = [_]qs.Tensor{ j_t, qw_t, kw_t, ang_t };
             const v1_outs = [_]qs.Tensor{ v1_oq.view, v1_ok.view, v1_ov.view, v1_kr.view };
-            const tmpls = [_]qs.custom_kernel.TemplateBinding{
+            const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "QT", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "KT", .value = .{ .dtype = .bfloat16 } },
@@ -664,7 +665,7 @@ fn verifyAttnPrepJoined(
                 .{ .name = "IDX_HD", .value = .{ .int = 128 } },
                 .{ .name = "EPS_BITS", .value = .{ .int = eps_bits_i32 } },
             };
-            var gen = try qs.custom_kernel.generateSource(
+            var gen = try qmlx.custom_kernel.generateSource(
                 allocator,
                 .{
                     .name = "tnx_attn_prep_from_joined_kraw",
@@ -782,7 +783,7 @@ fn verifyAttnPrepJoined(
 
             const v1_ins = [_]qs.Tensor{ j_t, qw_t, kw_t, ang_t, iqw_t };
             const v1_outs = [_]qs.Tensor{ v1_oq.view, v1_ok.view, v1_ov.view, v1_kr.view, v1_iq.view };
-            const tmpls = [_]qs.custom_kernel.TemplateBinding{
+            const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "QT", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "KT", .value = .{ .dtype = .bfloat16 } },
@@ -798,7 +799,7 @@ fn verifyAttnPrepJoined(
                 .{ .name = "IDXQ_OFF", .value = .{ .int = 9216 } },
                 .{ .name = "N_IDX", .value = .{ .int = 4 } },
             };
-            var gen = try qs.custom_kernel.generateSource(
+            var gen = try qmlx.custom_kernel.generateSource(
                 allocator,
                 .{
                     .name = "tnx_attn_prep_from_joined_kraw_idxq",
@@ -995,10 +996,10 @@ fn verifyScoreDecode(
 
         const v1_ins = [_]qs.Tensor{ q_t, pool_t };
         const v1_outs = [_]qs.Tensor{v1_o.view};
-        const tmpls = [_]qs.custom_kernel.TemplateBinding{
+        const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "ROWS", .value = .{ .int = @intCast(tc.n_q) } },
         };
-        var gen = try qs.custom_kernel.generateSource(
+        var gen = try qmlx.custom_kernel.generateSource(
             allocator,
             .{
                 .name = "tnx_qsa_score_decode",
@@ -1158,11 +1159,11 @@ fn verifyScoreDecode(
 
         const v1_ins = [_]qs.Tensor{ q_t, pool_t, tail_t, kraw_t, knorm_t, gids_t, vflags_t, params_t };
         const v1_outs = [_]qs.Tensor{v1_o.view};
-        const tmpls = [_]qs.custom_kernel.TemplateBinding{
+        const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "ROWS", .value = .{ .int = @intCast(tc.n_q) } },
             .{ .name = "KNORM_T", .value = .{ .dtype = .bfloat16 } },
         };
-        var gen = try qs.custom_kernel.generateSource(
+        var gen = try qmlx.custom_kernel.generateSource(
             allocator,
             .{
                 .name = "tnx_qsa_score_decode_extra",
@@ -1552,13 +1553,13 @@ fn verifyTreeSdpaAndMerge(
 
         const v1_p_ins = [_]qs.Tensor{ q_t, nk_t, nv_t, blk_t, anc_t, meta_t, hk_t, hv_t };
         const v1_p_outs = [_]qs.Tensor{ v1_pacc.view, v1_pml.view };
-        const p_tmpls = [_]qs.custom_kernel.TemplateBinding{
+        const p_tmpls = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "GQA", .value = .{ .int = 8 } },
             .{ .name = "NS", .value = .{ .int = @intCast(ns) } },
             .{ .name = "MAX_W", .value = .{ .int = @intCast(max_w) } },
         };
-        var gen_p = try qs.custom_kernel.generateSource(
+        var gen_p = try qmlx.custom_kernel.generateSource(
             allocator,
             .{
                 .name = "tnx_qsa_tree_dec_solo_multiq",
@@ -1579,10 +1580,10 @@ fn verifyTreeSdpaAndMerge(
 
         const v1_m_ins = [_]qs.Tensor{ v1_pacc.view, v1_pml.view };
         const v1_m_outs = [_]qs.Tensor{v1_out.view};
-        const m_tmpls = [_]qs.custom_kernel.TemplateBinding{
+        const m_tmpls = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         };
-        var gen_m = try qs.custom_kernel.generateSource(
+        var gen_m = try qmlx.custom_kernel.generateSource(
             allocator,
             .{
                 .name = "tnx_qsa_small_s_merge",
@@ -1854,8 +1855,8 @@ fn verifyTreeSdpaAndMerge(
         }
         const v1_ins = [_]qs.Tensor{ pacc_t, pml_t };
         const v1_outs = [_]qs.Tensor{v1_o.view};
-        const m_tmpls = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
-        var gen_m = try qs.custom_kernel.generateSource(
+        const m_tmpls = [_]qmlx.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = .bfloat16 } }};
+        var gen_m = try qmlx.custom_kernel.generateSource(
             allocator,
             .{
                 .name = "tnx_qsa_small_s_merge",

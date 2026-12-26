@@ -7,7 +7,7 @@ const sdk = @import("sdk");
 const mlx = sdk.mlx;
 
 const MOE_SRC = @embedFile("hint8_moe.metal");
-const MPP_HEADER = @embedFile("../mpp.metal");
+const MPP_HEADER = @embedFile("mpp_metal");
 
 var coop_gemm_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var moe_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;

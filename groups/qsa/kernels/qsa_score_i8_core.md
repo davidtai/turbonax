@@ -43,7 +43,7 @@ The core calls `Loader::load_q_scale`, `Loader::load_pool_q_vec16`, `Loader::loa
 | `in` | A source loader with `kNsg` (number of simdgroups, 4 here, so `TGN = 128`), `load_q_scale(b, idx)`, `load_pool_q_vec16(b, blk, k_off)`, `load_pool_scale(b, blk)` and `q_head_ptr(b, h, q_tot_rows, q_row_off, qrow0)`. | `groups/qsa/src/graphs.zig` (`node_qsa_score_i8_loader`) |
 | `store` | A store hook with `store_tile(b, qr0, qr1, rows, nb, n0, c0, c1, acc0..acc3)` and `store_elem(b, row, col, rows, nb, val)`. | Same file (`node_qsa_score_half_store`) |
 
-The core uses `src/mpp.metal`, which the generator prepends to the generated source automatically.
+The core uses `groups/common/mpp.metal`, which the generator prepends to the generated source automatically.
 
 ## Dispatch
 
