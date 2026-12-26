@@ -252,16 +252,41 @@ struct Dflash2AttnPartCore {
 #undef DF2_PV_MMA
         }
 
+        uint q_nf = 0u;
+#define DF2_CHECK_Q(DB_)                                                                 \
+        q_nf |= (qs_is_nonfinite_f32(float(q_frag_##DB_.thread_elements()[0])) |         \
+                 qs_is_nonfinite_f32(float(q_frag_##DB_.thread_elements()[1]))) ? 1u : 0u;
+        DF2_FOR_DB16(DF2_CHECK_Q)
+#undef DF2_CHECK_Q
+        q_nf |= simd_shuffle_xor(q_nf, ushort(1));
+        q_nf |= simd_shuffle_xor(q_nf, ushort(8));
+        if (q_nf != 0u || qs_is_nonfinite_f32(row_max) || qs_is_nonfinite_f32(row_sum)) {
+            row_max = qs_qnan_f32();
+            row_sum = qs_qnan_f32();
+        }
+
         if (row_ok) {
             if constexpr (Binding::in_t::Impl::kSinglePass) {
                 const size_t at = size_t(fm) * size_t(HQ) + size_t(head);
-                const bool has_s = (row_sum > 0.0f);
+                const bool rs_nf = qs_is_nonfinite_f32(row_sum);
+                const bool has_s = (!rs_nf && row_sum > 0.0f);
                 device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_out);
-#define DF2_STORE_SP(DB_)                                                                \
-                out[at * size_t(D) + size_t((DB_) * 8) + size_t(fn)] = bfloat(has_s ? (acc_##DB_.thread_elements()[0] / row_sum) : 0.0f); \
-                out[at * size_t(D) + size_t((DB_) * 8) + size_t(fn) + 1u] = bfloat(has_s ? (acc_##DB_.thread_elements()[1] / row_sum) : 0.0f);
-                DF2_FOR_DB16(DF2_STORE_SP)
-#undef DF2_STORE_SP
+                if (has_s) {
+#define DF2_STORE_SP_OK(DB_)                                                             \
+                    out[at * size_t(D) + size_t((DB_) * 8) + size_t(fn)] = bfloat(acc_##DB_.thread_elements()[0] / row_sum); \
+                    out[at * size_t(D) + size_t((DB_) * 8) + size_t(fn) + 1u] = bfloat(acc_##DB_.thread_elements()[1] / row_sum);
+                    DF2_FOR_DB16(DF2_STORE_SP_OK)
+#undef DF2_STORE_SP_OK
+                } else {
+                    auto norm_cold = [&](float v) __attribute__((always_inline)) -> bfloat {
+                        return bfloat(rs_nf ? qs_qnan_f32() : (qs_is_nonfinite_f32(v) ? v : 0.0f));
+                    };
+#define DF2_STORE_SP_COLD(DB_)                                                           \
+                    out[at * size_t(D) + size_t((DB_) * 8) + size_t(fn)] = norm_cold(acc_##DB_.thread_elements()[0]); \
+                    out[at * size_t(D) + size_t((DB_) * 8) + size_t(fn) + 1u] = norm_cold(acc_##DB_.thread_elements()[1]);
+                    DF2_FOR_DB16(DF2_STORE_SP_COLD)
+#undef DF2_STORE_SP_COLD
+                }
             } else {
                 const size_t at = (size_t(split) * size_t(Q_LEN) + size_t(fm)) * size_t(HQ) + size_t(head);
 #define DF2_STORE_PART(DB_)                                                              \
