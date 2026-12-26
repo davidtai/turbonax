@@ -336,11 +336,35 @@ const PREFIX_ALLOCA_BUDGETS = [_]PrefixAllocaBudget{
     .{ .prefix = "dense_narrow_ext_64x64_sg2", .count = 1, .pinned_type = " = alloca [64 x float]," },
     .{ .prefix = "dense_narrow_ext_64x64_sg4", .count = 1, .pinned_type = " = alloca [32 x float]," },
     .{ .prefix = "dense_narrow_ext_64x128_sg4", .count = 1, .pinned_type = " = alloca [64 x float]," },
+    // Package E `nax_int8` multi-row / NAX MPP accumulators matching v1 (`bm1`, `moe_gemv`, `s11`, `s7`,
+    // `s9`, `s13`, `s15_w2a16`, `s16`, `s17`, `s19` enforce strictly 0 allocas; all 67 multi-row/MPP
+    // shaders are pinned to their exact LLVM IR array type):
+    .{ .prefix = "nax_int8_pkg_e_moe_coop_", .count = 1, .pinned_type = " = alloca [32 x float]," },
+    .{ .prefix = "nax_int8_pkg_e_s18_q4aff_", .count = 1, .pinned_type = " = alloca [16 x float]," },
+    .{ .prefix = "nax_int8_pkg_e_lmh_s15_w2a8_bn64_", .count = 1, .pinned_type = " = alloca [8 x float]," },
+    .{ .prefix = "nax_int8_pkg_e_lmh_s15_w2a8_bn128_", .count = 1, .pinned_type = " = alloca [16 x float]," },
+};
+
+const SuffixAllocaBudget = struct { prefix: []const u8, suffix: []const u8, count: usize, pinned_type: []const u8 };
+const SUFFIX_ALLOCA_BUDGETS = [_]SuffixAllocaBudget{
+    .{ .prefix = "nax_int8_pkg_e_gemv_s2_", .suffix = "_bm16", .count = 2, .pinned_type = " = alloca [16 x float]," },
+    .{ .prefix = "nax_int8_pkg_e_gemv_smemx_", .suffix = "_bm8", .count = 1, .pinned_type = " = alloca [8 x float]," },
+    .{ .prefix = "nax_int8_pkg_e_gemv_m3_", .suffix = "_bm16", .count = 1, .pinned_type = " = alloca [16 x float]," },
+    .{ .prefix = "nax_int8_pkg_e_s3_frot_", .suffix = "_bm16", .count = 1, .pinned_type = " = alloca [16 x float]," },
+    .{ .prefix = "nax_int8_pkg_e_s8_i8sm_", .suffix = "_bm16", .count = 1, .pinned_type = " = alloca [16 x float]," },
+    .{ .prefix = "nax_int8_pkg_e_lmh_s6_", .suffix = "_bm16", .count = 2, .pinned_type = " = alloca [16 x float]," },
+    .{ .prefix = "nax_int8_pkg_e_lmh_s10_", .suffix = "_bm16", .count = 1, .pinned_type = " = alloca [16 x float]," },
+    .{ .prefix = "nax_int8_pkg_e_lmh_s12_", .suffix = "_bm16", .count = 1, .pinned_type = " = alloca [16 x float]," },
 };
 
 fn prefixAllocaBudget(id: []const u8) ?PrefixAllocaBudget {
     for (PREFIX_ALLOCA_BUDGETS) |p| {
         if (std.mem.startsWith(u8, id, p.prefix)) return p;
+    }
+    for (SUFFIX_ALLOCA_BUDGETS) |s| {
+        if (std.mem.startsWith(u8, id, s.prefix) and std.mem.endsWith(u8, id, s.suffix)) {
+            return .{ .prefix = s.prefix, .count = s.count, .pinned_type = s.pinned_type };
+        }
     }
     return null;
 }

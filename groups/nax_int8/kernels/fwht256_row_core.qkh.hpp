@@ -143,6 +143,62 @@ struct Fwht256TransformHook {
         v6 *= inv_s256;
         v7 *= inv_s256;
     }
+
+    static QS_DEVICE QS_FORCEINLINE void fwht128_scaled(
+        thread float& v0,
+        thread float& v1,
+        thread float& v2,
+        thread float& v3,
+        qs_u32 lane,
+        float inv_s
+    ) {
+        {
+            const float t0 = v0 + v1; const float t1 = v0 - v1;
+            const float t2 = v2 + v3; const float t3 = v2 - v3;
+            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+        }
+        {
+            const float t0 = v0 + v2; const float t2 = v0 - v2;
+            const float t1 = v1 + v3; const float t3 = v1 - v3;
+            v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+        }
+        auto shuf4 = [&](ushort lb) __attribute__((always_inline)) {
+            const bool hi = (lane & (qs_u32)lb) != 0u;
+            const float o0 = metal::simd_shuffle_xor(v0, lb); v0 = hi ? (o0 - v0) : (v0 + o0);
+            const float o1 = metal::simd_shuffle_xor(v1, lb); v1 = hi ? (o1 - v1) : (v1 + o1);
+            const float o2 = metal::simd_shuffle_xor(v2, lb); v2 = hi ? (o2 - v2) : (v2 + o2);
+            const float o3 = metal::simd_shuffle_xor(v3, lb); v3 = hi ? (o3 - v3) : (v3 + o3);
+        };
+        shuf4(1u);
+        shuf4(2u);
+        shuf4(4u);
+        shuf4(8u);
+        shuf4(16u);
+        v0 *= inv_s; v1 *= inv_s; v2 *= inv_s; v3 *= inv_s;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void fwht64_scaled(
+        thread float& v0,
+        thread float& v1,
+        qs_u32 lane,
+        float inv_s
+    ) {
+        {
+            const float t0 = v0 + v1; const float t1 = v0 - v1;
+            v0 = t0; v1 = t1;
+        }
+        auto shuf2 = [&](ushort lb) __attribute__((always_inline)) {
+            const bool hi = (lane & (qs_u32)lb) != 0u;
+            const float o0 = metal::simd_shuffle_xor(v0, lb); v0 = hi ? (o0 - v0) : (v0 + o0);
+            const float o1 = metal::simd_shuffle_xor(v1, lb); v1 = hi ? (o1 - v1) : (v1 + o1);
+        };
+        shuf2(1u);
+        shuf2(2u);
+        shuf2(4u);
+        shuf2(8u);
+        shuf2(16u);
+        v0 *= inv_s; v1 *= inv_s;
+    }
 #endif
 };
 

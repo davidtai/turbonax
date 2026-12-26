@@ -31,7 +31,51 @@
 #include <metal_stdlib>
 #endif
 
+#include "nax_int8/nax_int8_pkg_e_common.qkh.hpp"
+
 namespace qs_hooks {
+
+template <int kXDt, int kMaxMVal, bool kMulti3Val>
+struct H8GemvExtLoaderImpl {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kIsExt = true;
+    QS_STATIC_CONSTEXPR int kXDtCode = kXDt; // 0 = bf16, 1 = f32
+    QS_STATIC_CONSTEXPR int kMaxM = kMaxMVal;
+    QS_STATIC_CONSTEXPR bool kMulti3 = kMulti3Val;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        if constexpr (kMulti3Val) {
+            if constexpr (kXDt == 0) return qs_bf16_to_f32(ctx.qs__op_x0[ctx.col_idx]);
+            else return ctx.qs__op_x0[ctx.col_idx];
+        } else {
+            if constexpr (kXDt == 0) return qs_bf16_to_f32(ctx.qs__op_x_rot[ctx.col_idx]);
+            else return ctx.qs__op_x_rot[ctx.col_idx];
+        }
+    }
+};
+#define QS_DEF_H8_GEMV_EXT_LOADER(NAME_, XDT_, MAXM_, M3_)                  \
+struct NAME_ {                                                              \
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;                       \
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;                      \
+    QS_STATIC_CONSTEXPR bool kIsExt = true;                                 \
+    QS_STATIC_CONSTEXPR int kXDtCode = XDT_;                                \
+    QS_STATIC_CONSTEXPR int kMaxM = MAXM_;                                  \
+    QS_STATIC_CONSTEXPR bool kMulti3 = M3_;                                 \
+    template <typename CtxT>                                                \
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {   \
+        return H8GemvExtLoaderImpl<XDT_, MAXM_, M3_>::apply(ctx);           \
+    }                                                                       \
+};
+QS_DEF_H8_GEMV_EXT_LOADER(H8GemvExtBf16Bm1Loader, 0, 1, false)
+QS_DEF_H8_GEMV_EXT_LOADER(H8GemvExtBf16Bm16Loader, 0, 16, false)
+QS_DEF_H8_GEMV_EXT_LOADER(H8GemvExtF32Bm1Loader, 1, 1, false)
+QS_DEF_H8_GEMV_EXT_LOADER(H8GemvExtF32Bm16Loader, 1, 16, false)
+QS_DEF_H8_GEMV_EXT_LOADER(H8GemvM3Bf16Bm1Loader, 0, 1, true)
+QS_DEF_H8_GEMV_EXT_LOADER(H8GemvM3Bf16Bm16Loader, 0, 16, true)
+QS_DEF_H8_GEMV_EXT_LOADER(H8GemvM3F32Bm1Loader, 1, 1, true)
+QS_DEF_H8_GEMV_EXT_LOADER(H8GemvM3F32Bm16Loader, 1, 16, true)
+#undef QS_DEF_H8_GEMV_EXT_LOADER
 
 struct Bf16DenseActLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
@@ -200,11 +244,227 @@ struct qs_i8_gemv_unwrap_store<::QsChain<Pro, Mid, Epi>> {
     typedef Epi type;
 };
 
+template <typename T>
+struct qs_i8_gemv_void_t {
+    typedef void type;
+};
+
+template <typename B, typename = void>
+struct qs_i8_gemv_is_ext {
+    QS_STATIC_CONSTEXPR bool value = false;
+};
+
+template <typename B>
+struct qs_i8_gemv_is_ext<B, typename qs_i8_gemv_void_t<typename B::in_t>::type> {
+    QS_STATIC_CONSTEXPR bool value = B::in_t::kIsExt;
+};
+
 struct NaxInt8GemvCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
         return 0u;
     }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename XT, typename OutT, int kMaxM, bool kMulti3, int B_BLK, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void run_ext_bblk(
+        QS_CONST_REF(Bindings) b,
+        uint tgid_x,
+        uint sgi,
+        uint lane,
+        thread float (&acc0)[kMaxM],
+        thread float (&acc1)[kMulti3 ? 1 : kMaxM]
+    ) {
+        constexpr int LPR = B_BLK / 16;
+        constexpr int BASE_ROWS_SG = 32 / LPR;
+        const int N = int(tnx_fc_n8g_n);
+        const int K = int(tnx_fc_n8g_k);
+        const int M = (kMaxM == 1) ? 1 : metal::min(int(tnx_fc_n8g_m), kMaxM);
+        const bool is_row = (tnx_fc_n8g_row != 0u);
+        const int NSG = int(tnx_fc_n8g_nsg);
+        const uint fast = kMulti3 ? 0u : tnx_fc_n8g_fast; // 0=plain, 1=RPT2, 2=PAIR1
+        const int nb = K / B_BLK;
+        const int row_in_sg = int(lane) / LPR;
+        const int lk = int(lane) & (LPR - 1);
+
+        if constexpr (!kMulti3) {
+        if (fast == 1u) {
+            // RPT = 2 interleaved prefetch (`GEMV_RPT=2, GEMV_PAIR=0, GEMV_SMEM_X=0`)
+            constexpr int ROWS_SG = BASE_ROWS_SG * 2;
+            const int n_tg = int(tgid_x) * (NSG * ROWS_SG);
+            const int n_row0 = n_tg + int(sgi) * ROWS_SG + row_in_sg;
+            const int n_row1 = n_row0 + BASE_ROWS_SG;
+            const bool live0 = (n_row0 < N);
+            const bool live1 = (n_row1 < N);
+            const int n_safe0 = metal::min(n_row0, N - 1);
+            const int n_safe1 = metal::min(n_row1, N - 1);
+            const size_t w_off0 = size_t(n_safe0) * size_t(K);
+            const size_t w_off1 = size_t(n_safe1) * size_t(K);
+            const device XT* x_rot = reinterpret_cast<const device XT*>(b.qs__op_x_rot);
+
+            for (int m = 0; m < M; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+            if (nb > 0) {
+                const int k_init = lk * 16;
+                uint4 w4_c0 = *reinterpret_cast<const device uint4*>(b.qs__op_wq + w_off0 + k_init);
+                uint4 w4_c1 = *reinterpret_cast<const device uint4*>(b.qs__op_wq + w_off1 + k_init);
+                float ws_c0 = is_row ? 1.0f : float(b.qs__op_ws[size_t(n_safe0)]);
+                float ws_c1 = is_row ? 1.0f : float(b.qs__op_ws[size_t(n_safe1)]);
+                for (int blk = 0; blk < nb; ++blk) {
+                    uint4 w4_n0 = uint4(0u), w4_n1 = uint4(0u);
+                    float ws_n0 = 0.0f, ws_n1 = 0.0f;
+                    if (blk + 1 < nb) {
+                        const int k_nxt = (blk + 1) * B_BLK + k_init;
+                        w4_n0 = *reinterpret_cast<const device uint4*>(b.qs__op_wq + w_off0 + k_nxt);
+                        w4_n1 = *reinterpret_cast<const device uint4*>(b.qs__op_wq + w_off1 + k_nxt);
+                        if (!is_row) {
+                            ws_n0 = float(b.qs__op_ws[size_t(blk + 1) * size_t(N) + size_t(n_safe0)]);
+                            ws_n1 = float(b.qs__op_ws[size_t(blk + 1) * size_t(N) + size_t(n_safe1)]);
+                        }
+                    }
+                    const int k = blk * B_BLK + k_init;
+                    if constexpr (kMaxM == 1) {
+                        float4 x0, x1, x2, x3;
+                        qs_hooks::tnx_h8_load_x16<XT>(x_rot + k, x0, x1, x2, x3);
+                        {
+                            const float d = metal::dot(x0, float4(as_type<char4>(w4_c0.x))) +
+                                            metal::dot(x1, float4(as_type<char4>(w4_c0.y))) +
+                                            metal::dot(x2, float4(as_type<char4>(w4_c0.z))) +
+                                            metal::dot(x3, float4(as_type<char4>(w4_c0.w)));
+                            acc0[0] = is_row ? (acc0[0] + d) : metal::fma(d, ws_c0, acc0[0]);
+                        }
+                        {
+                            const float d = metal::dot(x0, float4(as_type<char4>(w4_c1.x))) +
+                                            metal::dot(x1, float4(as_type<char4>(w4_c1.y))) +
+                                            metal::dot(x2, float4(as_type<char4>(w4_c1.z))) +
+                                            metal::dot(x3, float4(as_type<char4>(w4_c1.w)));
+                            acc1[0] = is_row ? (acc1[0] + d) : metal::fma(d, ws_c1, acc1[0]);
+                        }
+                    } else {
+                        for (int m = 0; m < M; ++m) {
+                            const float d = qs_hooks::tnx_h8_dot_x16_w4<XT>(x_rot + size_t(m) * size_t(K) + k, w4_c0);
+                            acc0[m] = is_row ? (acc0[m] + d) : metal::fma(d, ws_c0, acc0[m]);
+                        }
+                        for (int m = 0; m < M; ++m) {
+                            const float d = qs_hooks::tnx_h8_dot_x16_w4<XT>(x_rot + size_t(m) * size_t(K) + k, w4_c1);
+                            acc1[m] = is_row ? (acc1[m] + d) : metal::fma(d, ws_c1, acc1[m]);
+                        }
+                    }
+                    w4_c0 = w4_n0; w4_c1 = w4_n1;
+                    ws_c0 = ws_n0; ws_c1 = ws_n1;
+                }
+            }
+            for (int m = 0; m < M; ++m) {
+#pragma clang loop unroll(full)
+                for (ushort off = 1u; off < ushort(LPR); off <<= 1u) {
+                    acc0[m] += metal::simd_shuffle_xor(acc0[m], off);
+                    acc1[m] += metal::simd_shuffle_xor(acc1[m], off);
+                }
+            }
+            if (lk == 0) {
+                device OutT* y = reinterpret_cast<device OutT*>(b.qs__op_y);
+                if (live0) {
+                    const float ws0 = is_row ? float(b.qs__op_ws[n_row0]) : 1.0f;
+                    for (int m = 0; m < M; ++m)
+                        y[size_t(m) * size_t(N) + size_t(n_row0)] = OutT(is_row ? (acc0[m] * ws0) : acc0[m]);
+                }
+                if (live1) {
+                    const float ws1 = is_row ? float(b.qs__op_ws[n_row1]) : 1.0f;
+                    for (int m = 0; m < M; ++m)
+                        y[size_t(m) * size_t(N) + size_t(n_row1)] = OutT(is_row ? (acc1[m] * ws1) : acc1[m]);
+                }
+            }
+            return;
+        }
+        }
+
+        const int n_tg = int(tgid_x) * (NSG * BASE_ROWS_SG);
+        const int n_row = n_tg + int(sgi) * BASE_ROWS_SG + row_in_sg;
+        const bool live_n = (n_row < N);
+        const int n_safe = metal::min(n_row, N - 1);
+        const device int8_t* w_row = b.qs__op_wq + size_t(n_safe) * size_t(K);
+        const device XT* x_src;
+        if constexpr (kMulti3) {
+            const int n0_split = int(tnx_fc_n8g_n0);
+            const int n01_split = int(tnx_fc_n8g_n01);
+            x_src = (n_safe < n0_split)
+                ? reinterpret_cast<const device XT*>(b.qs__op_x0)
+                : ((n_safe < n01_split)
+                    ? reinterpret_cast<const device XT*>(b.qs__op_x1)
+                    : reinterpret_cast<const device XT*>(b.qs__op_x2));
+        } else {
+            x_src = reinterpret_cast<const device XT*>(b.qs__op_x_rot);
+        }
+
+        for (int m = 0; m < M; ++m) acc0[m] = 0.0f;
+
+        if (!kMulti3 && fast == 2u) {
+            // Paired 2-block lookahead (`GEMV_PAIR=1`)
+            if (nb > 0) {
+                uint4 w4_c0 = *reinterpret_cast<const device uint4*>(w_row + lk * 16);
+                float ws_c0 = is_row ? 1.0f : float(b.qs__op_ws[size_t(n_safe)]);
+                uint4 w4_c1 = uint4(0u);
+                float ws_c1 = 0.0f;
+                if (1 < nb) {
+                    w4_c1 = *reinterpret_cast<const device uint4*>(w_row + B_BLK + lk * 16);
+                    if (!is_row) ws_c1 = float(b.qs__op_ws[size_t(N) + size_t(n_safe)]);
+                }
+                for (int blk = 0; blk < nb; blk += 2) {
+                    uint4 w4_n0 = uint4(0u), w4_n1 = uint4(0u);
+                    float ws_n0 = 0.0f, ws_n1 = 0.0f;
+                    if (blk + 2 < nb) {
+                        w4_n0 = *reinterpret_cast<const device uint4*>(w_row + (blk + 2) * B_BLK + lk * 16);
+                        if (!is_row) ws_n0 = float(b.qs__op_ws[size_t(blk + 2) * size_t(N) + size_t(n_safe)]);
+                    }
+                    if (blk + 3 < nb) {
+                        w4_n1 = *reinterpret_cast<const device uint4*>(w_row + (blk + 3) * B_BLK + lk * 16);
+                        if (!is_row) ws_n1 = float(b.qs__op_ws[size_t(blk + 3) * size_t(N) + size_t(n_safe)]);
+                    }
+                    {
+                        const int k = blk * B_BLK + lk * 16;
+                        for (int m = 0; m < M; ++m) {
+                            const float d = qs_hooks::tnx_h8_dot_x16_w4<XT>(x_src + size_t(m) * size_t(K) + k, w4_c0);
+                            acc0[m] = is_row ? (acc0[m] + d) : metal::fma(d, ws_c0, acc0[m]);
+                        }
+                    }
+                    if (blk + 1 < nb) {
+                        const int k1 = (blk + 1) * B_BLK + lk * 16;
+                        for (int m = 0; m < M; ++m) {
+                            const float d = qs_hooks::tnx_h8_dot_x16_w4<XT>(x_src + size_t(m) * size_t(K) + k1, w4_c1);
+                            acc0[m] = is_row ? (acc0[m] + d) : metal::fma(d, ws_c1, acc0[m]);
+                        }
+                    }
+                    w4_c0 = w4_n0; w4_c1 = w4_n1;
+                    ws_c0 = ws_n0; ws_c1 = ws_n1;
+                }
+            }
+        } else {
+            // Plain STEP 2 or STEP 5 Multi3
+            for (int blk = 0; blk < nb; ++blk) {
+                const int k = blk * B_BLK + lk * 16;
+                const uint4 w4 = *reinterpret_cast<const device uint4*>(w_row + k);
+                const float w_scale = is_row ? 1.0f : float(b.qs__op_ws[size_t(blk) * size_t(N) + size_t(n_safe)]);
+                for (int m = 0; m < M; ++m) {
+                    const float d = qs_hooks::tnx_h8_dot_x16_w4<XT>(x_src + size_t(m) * size_t(K) + k, w4);
+                    acc0[m] = is_row ? (acc0[m] + d) : metal::fma(d, w_scale, acc0[m]);
+                }
+            }
+        }
+
+        for (int m = 0; m < M; ++m) {
+#pragma clang loop unroll(full)
+            for (ushort off = 1u; off < ushort(LPR); off <<= 1u) {
+                acc0[m] += metal::simd_shuffle_xor(acc0[m], off);
+            }
+        }
+        if (lk == 0 && live_n) {
+            const float ws_row = is_row ? float(b.qs__op_ws[n_row]) : 1.0f;
+            device OutT* y = reinterpret_cast<device OutT*>(b.qs__op_y);
+            for (int m = 0; m < M; ++m) {
+                y[size_t(m) * size_t(N) + size_t(n_row)] = OutT(is_row ? (acc0[m] * ws_row) : acc0[m]);
+            }
+        }
+    }
+#endif
 
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
@@ -213,6 +473,36 @@ struct NaxInt8GemvCore {
         QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        if constexpr (qs_i8_gemv_is_ext<Binding>::value) {
+            typedef typename Binding::store_t::OutT OutT;
+            constexpr int kXDt = Binding::in_t::kXDtCode;
+            constexpr int kMaxM = Binding::in_t::kMaxM;
+            constexpr bool kMulti3 = Binding::in_t::kMulti3;
+            float acc0[kMaxM];
+            float acc1[kMulti3 ? 1 : kMaxM];
+            const uint tgid_x = uint(QS_BLOCK_IDX_X());
+            const uint sgi = uint(QS_HW_WARP_ID());
+            const uint lane = uint(QS_HW_LANE_ID());
+            if constexpr (kXDt == 0) {
+                if (tnx_fc_n8g_bblk == 64u) {
+                    run_ext_bblk<bfloat, OutT, kMaxM, kMulti3, 64>(b, tgid_x, sgi, lane, acc0, acc1);
+                } else if (tnx_fc_n8g_bblk == 128u) {
+                    run_ext_bblk<bfloat, OutT, kMaxM, kMulti3, 128>(b, tgid_x, sgi, lane, acc0, acc1);
+                } else {
+                    run_ext_bblk<bfloat, OutT, kMaxM, kMulti3, 256>(b, tgid_x, sgi, lane, acc0, acc1);
+                }
+            } else {
+                if (tnx_fc_n8g_bblk == 64u) {
+                    run_ext_bblk<float, OutT, kMaxM, kMulti3, 64>(b, tgid_x, sgi, lane, acc0, acc1);
+                } else if (tnx_fc_n8g_bblk == 128u) {
+                    run_ext_bblk<float, OutT, kMaxM, kMulti3, 128>(b, tgid_x, sgi, lane, acc0, acc1);
+                } else {
+                    run_ext_bblk<float, OutT, kMaxM, kMulti3, 256>(b, tgid_x, sgi, lane, acc0, acc1);
+                }
+            }
+            (void)p;
+            return;
+        } else {
         typedef typename Binding::Tile T;
         typedef typename Binding::act_t ActLoader;
         typedef typename Binding::weight_t WeightLoader;
@@ -559,6 +849,7 @@ struct NaxInt8GemvCore {
             if constexpr (BM >= 10u) Store::store_gemv_elem(b, 9, n_row, N, a9);
             if constexpr (BM >= 11u) Store::store_gemv_elem(b, 10, n_row, N, a10);
             if constexpr (BM >= 12u) Store::store_gemv_elem(b, 11, n_row, N, a11);
+        }
         }
 #else
         (void)b;

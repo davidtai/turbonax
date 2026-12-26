@@ -13,9 +13,79 @@
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+constant uint tnx_fc_n8m_n [[function_constant(200)]];
+constant uint tnx_fc_n8m_k [[function_constant(201)]];
+constant uint tnx_fc_n8m_fg [[function_constant(202)]];
+constant uint tnx_fc_n8m_ktop [[function_constant(203)]];
+constant uint tnx_fc_n8m_s1 [[function_constant(204)]];
 #endif
 
 namespace qs_hooks {
+
+#define QS_DEF_H8_MOE_COOP_LOADER(NAME_, MAP_)                              \
+struct NAME_ {                                                              \
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;                       \
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;                      \
+    QS_STATIC_CONSTEXPR bool kIsV1Coop = true;                              \
+    QS_STATIC_CONSTEXPR bool kMap = MAP_;                                   \
+    template <typename CtxT>                                                \
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {   \
+        return (float)ctx.qs__op_xq[ctx.col_idx];                           \
+    }                                                                       \
+};
+QS_DEF_H8_MOE_COOP_LOADER(Hint8MoeV1CoopDirectLoader, false)
+QS_DEF_H8_MOE_COOP_LOADER(Hint8MoeV1CoopMappedLoader, true)
+#undef QS_DEF_H8_MOE_COOP_LOADER
+
+struct Hint8MoeV1GemvLoader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_rot[ctx.col_idx];
+    }
+};
+
+struct Hint8MoeV1StoreBf16 {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    typedef bfloat OutT;
+#endif
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        const qs_bf16 o = qs_f32_to_bf16_rne(v);
+        ctx.qs__op_y[ctx.col_idx] = o;
+        return o;
+    }
+};
+
+struct Hint8MoeV1StoreF16 {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    typedef half OutT;
+#endif
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_f16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        const qs_f16 o = { as_type<ushort>(half(v)) };
+#else
+        const qs_f16 o = { 0u };
+        (void)v;
+#endif
+        ctx.qs__op_y[ctx.col_idx] = o;
+        return o;
+    }
+};
+
+struct Hint8MoeV1StoreF32 {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    typedef float OutT;
+#endif
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_y[ctx.col_idx] = v;
+        return v;
+    }
+};
 
 /// Overflow-flag companion node (`VT_F32 -> VT_U32`) chained ahead of `NaxInt8MoeDetI32ScatterStore`
 /// so `y_ovf` (`[1] u32`) and `y_row_ovf` (`[ceil(num_tokens / 32)] u32`) satisfy strict writable-buffer
@@ -395,7 +465,23 @@ struct qs_i8_moe_unwrap_store<::QsChain<Pro, Mid, Epi>> {
     typedef Epi type;
 };
 
-/// Composable INT8 MoE Grouped-GEMM NAX Core (`BM=32, BN=64, BK=32, NSG=4`, `<= 10,752B` SRAM).
+template <typename T>
+struct qs_i8_moe_void_t {
+    typedef void type;
+};
+
+template <typename B, typename = void>
+struct qs_i8_moe_is_v1_coop {
+    QS_STATIC_CONSTEXPR bool value = false;
+};
+
+template <typename B>
+struct qs_i8_moe_is_v1_coop<B, typename qs_i8_moe_void_t<typename B::in_t>::type> {
+    QS_STATIC_CONSTEXPR bool value = B::in_t::kIsV1Coop;
+};
+
+/// Composable INT8 MoE Grouped-GEMM NAX Core (`BM=32, BN=64, BK=32, NSG=4`, `<= 10,752B` SRAM;
+/// plus v1 `hint8_moe.metal` mode 3 `BM=64, BN=128, NSG=8` coop path via `Hint8MoeV1Coop*Loader`).
 /// Reads `Binding::Tile`, `Binding::act_t`, `Binding::weight_t`, `Binding::k_fold_t`, and `Binding::store_t`.
 /// - Gathers `x_in[token_indices[sorted_row], :]` into double-buffered padded `a_tg` (`3,072B`).
 /// - Stages expert weights `expert * N + n0` via `WeightLoader::stage_tgp` (or direct `uint4` copy
@@ -431,10 +517,256 @@ struct NaxInt8MoeCore {
 
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
-        return scale_smem_bytes<Binding>() + tile_smem_bytes<Binding>();
+        if constexpr (qs_i8_moe_is_v1_coop<Binding>::value) {
+            return Binding::in_t::kMap ? 32768u : 24576u;
+        } else {
+            return scale_smem_bytes<Binding>() + tile_smem_bytes<Binding>();
+        }
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename OutT, typename CoopT, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_v1_coop(
+        QS_CONST_REF(Bindings) b,
+        QS_SHARED_PTR(qs_u8) smem,
+        thread CoopT& cT,
+        const thread float (&acc)[32],
+        ulong hm,
+        bool hfull,
+        bool hover,
+        int row_start,
+        int tile_rows,
+        int n0,
+        int N,
+        uint tid
+    ) {
+        constexpr int BM = 64, BN = 128, CAP = 32, OTP = BN + 4;
+        threadgroup float* ot = reinterpret_cast<threadgroup float*>(smem);
+        for (int h = 0; h < BM / 32; ++h) {
+            if (32 * h >= tile_rows) break;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (hfull) {
+#pragma clang loop unroll(full)
+                for (short i = 0; i < CAP; ++i) {
+                    const auto idx = cT.get_multidimensional_index(i);
+                    const int r = int(idx[1]) - 32 * h;
+                    if (r >= 0 && r < 32) ot[r * OTP + int(idx[0])] = hover ? as_type<float>(0x7fc00000u) : acc[i];
+                }
+            } else {
+#pragma clang loop unroll(full)
+                for (short i = 0; i < CAP; ++i) {
+                    if (((hm >> i) & 1ul) != 0ul) {
+                        const auto idx = cT.get_multidimensional_index(i);
+                        const int r = int(idx[1]) - 32 * h;
+                        if (r >= 0 && r < 32) ot[r * OTP + int(idx[0])] = hover ? as_type<float>(0x7fc00000u) : acc[i];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int lr = int(tid) / 8;
+            const int c0 = 16 * (int(tid) % 8);
+            const int row = 32 * h + lr;
+            if (tid < 256u && row < tile_rows) {
+                device OutT* dst = reinterpret_cast<device OutT*>(b.qs__op_y) +
+                    size_t(row_start + row) * size_t(N) + size_t(n0 + c0);
+#pragma clang loop unroll(full)
+                for (short q = 0; q < 4; ++q) {
+                    metal::vec<OutT, 4> out_v;
+#pragma clang loop unroll(full)
+                    for (short c = 0; c < 4; ++c) out_v[c] = OutT(ot[lr * OTP + c0 + 4 * q + c]);
+                    *reinterpret_cast<device metal::vec<OutT, 4>*>(dst + 4 * q) = out_v;
+                }
+            }
+        }
+    }
+
+    template <bool MAP, int FG, typename OutT, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run_v1_coop_fg(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem,
+        uint tgid_x,
+        uint tgid_y,
+        uint sgid,
+        uint lane,
+        thread float (&acc)[32]
+    ) {
+        using namespace mpp::tensor_ops;
+        constexpr int BM = 64, BN = 128, NSG = 8, NT = 32 * NSG, CAP = 32;
+        constexpr int AK = MAP ? 128 : FG;
+        constexpr int SPA = FG / AK;
+        constexpr int C_A = MAP ? (2 * BM * AK) : 0;
+
+        const int N = int(tnx_fc_n8m_n);
+        const int K = int(tnx_fc_n8m_k);
+        const int KG = K / FG;
+        const int NSL = K / AK;
+        const uint tid = sgid * 32u + lane;
+        const uint tile = tgid_y;
+        if (tile >= b.qs__op_tcount[0]) return;
+
+        const uint4 td = reinterpret_cast<const device uint4*>(b.qs__op_tiles)[tile];
+        const int row_start = int(td.x);
+        const uint ex = td.y;
+        const int tile_rows = int(td.z);
+        const int n0 = int(tgid_x) * BN;
+
+#pragma clang loop unroll(full)
+        for (short i = 0; i < CAP; ++i) acc[i] = 0.0f;
+        bool hover = false;
+
+        threadgroup float* xs_t = reinterpret_cast<threadgroup float*>(smem + C_A);
+        threadgroup float* ws_t = xs_t + BM * KG;
+        const size_t xs_rows = size_t(p.qs__op_xs_rows);
+        for (uint i = tid; i < uint(BM * KG); i += uint(NT)) {
+            const int g = int(i) / BM;
+            const int xr_raw = int(i) % BM;
+            const int xr = metal::min(xr_raw, tile_rows - 1);
+            size_t x_row;
+            if constexpr (MAP) {
+                x_row = size_t(b.qs__op_rmap[row_start + xr]);
+            } else {
+                x_row = size_t(row_start + xr);
+            }
+            xs_t[xr_raw * KG + g] = b.qs__op_xs[size_t(g) * xs_rows + x_row];
+        }
+        for (uint i = tid; i < uint(BN * KG); i += uint(NT)) {
+            ws_t[i] = b.qs__op_ws[(size_t(ex) * size_t(N) + size_t(n0)) * size_t(KG) + size_t(i)];
+        }
+
+        metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline> tW(
+            const_cast<device int8_t*>(b.qs__op_w) + (size_t(ex) * size_t(N) + size_t(n0)) * size_t(K),
+            metal::dextents<int32_t, 2>(K, BN),
+            metal::array<int32_t, 2>({1, K})
+        );
+
+        constexpr auto desc_mul = matmul2d_descriptor(
+            BM, BN, AK, false, true, false, matmul2d_descriptor::mode::multiply
+        );
+        matmul2d<desc_mul, execution_simdgroups<NSG>> op;
+
+        if constexpr (MAP) {
+            constexpr auto desc_acc = matmul2d_descriptor(
+                BM, BN, AK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
+            );
+            matmul2d<desc_acc, execution_simdgroups<NSG>> op_acc;
+            using a_tensor = metal::tensor<threadgroup int8_t, metal::extents<int, AK, BM>, metal::tensor_inline>;
+            threadgroup int8_t* abuf = reinterpret_cast<threadgroup int8_t*>(smem);
+            const int ar = metal::min(int(tid) / 4, tile_rows - 1);
+            const size_t a_row = size_t(b.qs__op_rmap[row_start + ar]);
+            const device uint4* asrc = reinterpret_cast<const device uint4*>(
+                b.qs__op_xq + a_row * size_t(K) + size_t(tid % 4u) * 32u
+            );
+            threadgroup uint4* adst = reinterpret_cast<threadgroup uint4*>(
+                abuf + (tid / 4u) * uint(AK) + (tid % 4u) * 32u
+            );
+            uint4 r0 = asrc[0];
+            uint4 r1 = asrc[1];
+            adst[0] = r0;
+            adst[1] = r1;
+
+            auto cT = op.template get_destination_cooperative_tensor<
+                a_tensor, decltype(tW.template slice<AK, BN>(0, 0)), int
+            >();
+            const ulong hm = qs_i8_moe_held_mask<CAP>(cT, hover);
+            const bool hfull = (hm == ((1ul << CAP) - 1ul));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int sl = 0; sl < NSL; ++sl) {
+                const bool more = (sl + 1 < NSL);
+                if (more) {
+                    r0 = asrc[((sl + 1) * AK) / 16];
+                    r1 = asrc[((sl + 1) * AK) / 16 + 1];
+                }
+                a_tensor sA(abuf + (sl & 1) * (BM * AK), metal::extents<int, AK, BM>(), metal::array<int, 2>({1, AK}));
+                auto sW = tW.template slice<AK, BN>(sl * AK, 0);
+                if constexpr (SPA == 1) {
+                    op.run(sA, sW, cT);
+                    if (hfull) {
+#pragma clang loop unroll(full)
+                        for (short i = 0; i < CAP; ++i) {
+                            const auto idx = cT.get_multidimensional_index(i);
+                            acc[i] = metal::fma(float(cT[i]), xs_t[int(idx[1]) * KG + sl] * ws_t[int(idx[0]) * KG + sl], acc[i]);
+                        }
+                    } else {
+#pragma clang loop unroll(full)
+                        for (short i = 0; i < CAP; ++i)
+                            if (((hm >> i) & 1ul) != 0ul) {
+                                const auto idx = cT.get_multidimensional_index(i);
+                                acc[i] = metal::fma(float(cT[i]), xs_t[int(idx[1]) * KG + sl] * ws_t[int(idx[0]) * KG + sl], acc[i]);
+                            }
+                    }
+                } else {
+                    if ((sl & 1) == 0) {
+                        op.run(sA, sW, cT);
+                    } else {
+                        op_acc.run(sA, sW, cT);
+                        const int g = sl / SPA;
+                        if (hfull) {
+#pragma clang loop unroll(full)
+                            for (short i = 0; i < CAP; ++i) {
+                                const auto idx = cT.get_multidimensional_index(i);
+                                acc[i] = metal::fma(float(cT[i]), xs_t[int(idx[1]) * KG + g] * ws_t[int(idx[0]) * KG + g], acc[i]);
+                            }
+                        } else {
+#pragma clang loop unroll(full)
+                            for (short i = 0; i < CAP; ++i)
+                                if (((hm >> i) & 1ul) != 0ul) {
+                                    const auto idx = cT.get_multidimensional_index(i);
+                                    acc[i] = metal::fma(float(cT[i]), xs_t[int(idx[1]) * KG + g] * ws_t[int(idx[0]) * KG + g], acc[i]);
+                                }
+                        }
+                    }
+                }
+                if (more) {
+                    threadgroup uint4* nd = reinterpret_cast<threadgroup uint4*>(
+                        reinterpret_cast<threadgroup int8_t*>(adst) + ((sl + 1) & 1) * (BM * AK)
+                    );
+                    nd[0] = r0;
+                    nd[1] = r1;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            store_v1_coop<OutT>(b, smem, cT, acc, hm, hfull, hover, row_start, tile_rows, n0, N, tid);
+        } else {
+            metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline> tX(
+                const_cast<device int8_t*>(b.qs__op_xq) + size_t(row_start) * size_t(K),
+                metal::dextents<int32_t, 2>(K, tile_rows),
+                metal::array<int32_t, 2>({1, K})
+            );
+            auto cT = op.template get_destination_cooperative_tensor<
+                decltype(tX.template slice<AK, BM>(0, 0)),
+                decltype(tW.template slice<AK, BN>(0, 0)),
+                int
+            >();
+            const ulong hm = qs_i8_moe_held_mask<CAP>(cT, hover);
+            const bool hfull = (hm == ((1ul << CAP) - 1ul));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int g = 0; g < KG; ++g) {
+                auto sA = tX.template slice<AK, BM>(g * AK, 0);
+                auto sW = tW.template slice<AK, BN>(g * AK, 0);
+                op.run(sA, sW, cT);
+                if (hfull) {
+#pragma clang loop unroll(full)
+                    for (short i = 0; i < CAP; ++i) {
+                        const auto idx = cT.get_multidimensional_index(i);
+                        acc[i] = metal::fma(float(cT[i]), xs_t[int(idx[1]) * KG + g] * ws_t[int(idx[0]) * KG + g], acc[i]);
+                    }
+                } else {
+#pragma clang loop unroll(full)
+                    for (short i = 0; i < CAP; ++i)
+                        if (((hm >> i) & 1ul) != 0ul) {
+                            const auto idx = cT.get_multidimensional_index(i);
+                            acc[i] = metal::fma(float(cT[i]), xs_t[int(idx[1]) * KG + g] * ws_t[int(idx[0]) * KG + g], acc[i]);
+                        }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            store_v1_coop<OutT>(b, smem, cT, acc, hm, hfull, hover, row_start, tile_rows, n0, N, tid);
+        }
+    }
+
     template <qs_u32 BM, qs_u32 BK, qs_u32 BK_PAD, qs_u32 NT, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void stage_gathered_a(
         QS_CONST_REF(Bindings) b,
@@ -510,6 +842,21 @@ struct NaxInt8MoeCore {
         QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        if constexpr (qs_i8_moe_is_v1_coop<Binding>::value) {
+            typedef typename Binding::store_t::OutT OutT;
+            constexpr bool MAP = Binding::in_t::kMap;
+            float acc[32];
+            const uint tgid_x = uint(QS_BLOCK_IDX_X());
+            const uint tgid_y = uint(QS_BLOCK_IDX_Y());
+            const uint sgid = uint(QS_HW_WARP_ID());
+            const uint lane = uint(QS_HW_LANE_ID());
+            if (tnx_fc_n8m_fg == 128u) {
+                run_v1_coop_fg<MAP, 128, OutT>(b, p, smem, tgid_x, tgid_y, sgid, lane, acc);
+            } else {
+                run_v1_coop_fg<MAP, 256, OutT>(b, p, smem, tgid_x, tgid_y, sgid, lane, acc);
+            }
+            return;
+        } else {
         using namespace mpp::tensor_ops;
         typedef typename Binding::Tile T;
         typedef typename Binding::act_t ActLoader;
@@ -701,10 +1048,78 @@ struct NaxInt8MoeCore {
         Store::template store_tile<BM, BN, CAP>(
             op_m, a0, b0, acc, rn_pack, hm, all_held, over, b, row_end, N, sorted_m0, n0_local, tile_m_len, tile_n_len, 0
         );
+        }
 #else
         (void)b;
         (void)p;
         (void)smem;
+#endif
+    }
+};
+
+/// `hint8_moe.metal` mode 4 (`moeGemvB256`): coalesced uint4 gather-GEMV over pre-rotated f32 `X_ROT`
+/// (`K >= 512 && K % 512 == 0`, 0 SMEM, 0 allocas, exact v1 `IS_STAGE1 in {0, 1}` & `bf16/f16/f32` out).
+struct Hint8MoeV1GemvCore {
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() { return 0u; }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        typedef typename Binding::store_t::OutT OutT;
+        const int N = int(tnx_fc_n8m_n);
+        const int K = int(tnx_fc_n8m_k);
+        const uint K_TOP = tnx_fc_n8m_ktop;
+        const bool is_stage1 = (tnx_fc_n8m_s1 != 0u);
+
+        const uint sgid = uint(QS_HW_WARP_ID());
+        const uint lane = uint(QS_HW_LANE_ID());
+        const int n = int(QS_BLOCK_IDX_X()) * 8 + int(sgid);
+        if (n >= N) return;
+
+        const uint pair = uint(QS_BLOCK_IDX_Y());
+        const uint ex = b.qs__op_inds[pair];
+        const uint x_row = is_stage1 ? (pair / K_TOP) : pair;
+
+        const uint half_sg = lane >> 4u;
+        const uint sub = lane & 15u;
+        const device int8_t* w_row = b.qs__op_w + (size_t(ex) * size_t(N) + size_t(n)) * size_t(K);
+        const device float* ws_row = b.qs__op_ws + (size_t(ex) * size_t(N) + size_t(n)) * size_t(K / 256);
+        const device float* x_ptr = b.qs__op_x_rot + size_t(x_row) * size_t(K);
+
+        float acc = 0.0f;
+        const int n_pairs = K / 512;
+        for (int step = 0; step < n_pairs; ++step) {
+            const uint k0 = uint(step) * 512u + half_sg * 256u + sub * 16u;
+            const uint g = uint(step) * 2u + half_sg;
+            const uint4 wq = *reinterpret_cast<const device uint4*>(w_row + k0);
+            const float4 x0 = *reinterpret_cast<const device float4*>(x_ptr + k0);
+            const float4 x1 = *reinterpret_cast<const device float4*>(x_ptr + k0 + 4u);
+            const float4 x2 = *reinterpret_cast<const device float4*>(x_ptr + k0 + 8u);
+            const float4 x3 = *reinterpret_cast<const device float4*>(x_ptr + k0 + 12u);
+            const char4 c0 = as_type<char4>(wq.x);
+            const char4 c1 = as_type<char4>(wq.y);
+            const char4 c2 = as_type<char4>(wq.z);
+            const char4 c3 = as_type<char4>(wq.w);
+            const float dot_val =
+                float(c0.x) * x0.x + float(c0.y) * x0.y + float(c0.z) * x0.z + float(c0.w) * x0.w +
+                float(c1.x) * x1.x + float(c1.y) * x1.y + float(c1.z) * x1.z + float(c1.w) * x1.w +
+                float(c2.x) * x2.x + float(c2.y) * x2.y + float(c2.z) * x2.z + float(c2.w) * x2.w +
+                float(c3.x) * x3.x + float(c3.y) * x3.y + float(c3.z) * x3.z + float(c3.w) * x3.w;
+            acc = metal::fma(dot_val, ws_row[g], acc);
+        }
+        const float total = metal::simd_sum(acc);
+        if (lane == 0u) {
+            reinterpret_cast<device OutT*>(b.qs__op_y)[size_t(pair) * size_t(N) + size_t(n)] = OutT(total);
+        }
+        (void)p;
+#else
+        (void)b;
+        (void)p;
 #endif
     }
 };
