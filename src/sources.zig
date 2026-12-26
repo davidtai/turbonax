@@ -2,7 +2,7 @@
 //! lines of a config in front of one.
 
 /// The header of every kernel: Apple's tensor ops (MetalPerformancePrimitives) and the held-element rule (src/mpp.metal).
-pub const header = @embedFile("mpp.metal");
+pub const header = @embedFile("mpp_metal");
 /// The library's GEMM (src/root.zig).
 pub const gemm = @embedFile("kernels/gemm.metal");
 /// The split-K pass (src/root.zig).

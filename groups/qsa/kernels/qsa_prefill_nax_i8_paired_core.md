@@ -52,7 +52,7 @@ The core reads inputs through loader helpers and writes `out` with `Store::store
 
 - Grid: `(ceilDiv(q_len, 2), 2, 1)` threadgroups. Threadgroup: `(128, 1, 1)` (4 simdgroups, `dh = 0..3`, each owning 64 output dims).
 - Threadgroup memory: `12592` bytes (`QsaK21Smem11`, `static_assert` <= 16384).
-- Template macros: `TNX_QSA_HEAD_DIM` (256), `TNX_QSA_GQA_SERVED` (8), `TNX_QSA_PREFILL_TOPK_CAP` (512), `TNX_QSA_PREFILL_CAP_R` (514), `static_assert` checked. The generator prepends `src/mpp.metal` (NAX `matmul2d` helpers and mask macros). Kernel params: `q_len`, `offset`, `k_len`, `kb`, `scale`, `h_blk_stride`, `bl_s1`, `bl_s2`, `vm_s1`, `vm_s2`; `h_blk_stride = 0` means `n_blk`.
+- Template macros: `TNX_QSA_HEAD_DIM` (256), `TNX_QSA_GQA_SERVED` (8), `TNX_QSA_PREFILL_TOPK_CAP` (512), `TNX_QSA_PREFILL_CAP_R` (514), `static_assert` checked. The generator prepends `groups/common/mpp.metal` (NAX `matmul2d` helpers and mask macros). Kernel params: `q_len`, `offset`, `k_len`, `kb`, `scale`, `h_blk_stride`, `bl_s1`, `bl_s2`, `vm_s1`, `vm_s2`; `h_blk_stride = 0` means `n_blk`.
 - Chips: Metal 4.0 with NAX support (`supportsNax()`), else `UnsupportedOperation`. PSO must have SIMD width 32 and at least 128 threads per threadgroup.
 - Zig dispatch: `encodePrefillNaxI8Paired` in `groups/qsa/src/prefill.zig`.
 

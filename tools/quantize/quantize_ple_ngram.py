@@ -8,7 +8,7 @@ Two row formats (--format), each one table row of 128 values in one block, no ro
     bytes 64..67  selectors, u32 little-endian: nibble g (bits 4g..4g+3) is the table row of values 16g..16g+15
     bytes 68..71  scale s, f32 little-endian
   hint4xl  L4G16M8-B128F, 76 bytes (4.75 bits per value), the 256-row HINT4_LUT_G16_M8 (g16-m8-v1, the HINT4XL
-           experts' table, src/hint4l/lut_g16_m8_v1.npy):
+           experts' table, tools/quantize/data/lut_g16_m8_v1.npy):
     bytes  0..63  codes, as above
     bytes 64..71  selectors, one u8 per group: byte 64 + g is the table row of values 16g..16g+15
     bytes 72..75  scale s, f32 little-endian
@@ -150,7 +150,7 @@ def fmt_of(key: str) -> Fmt:
         elif key == "hint4xl":
             import hint_spec  # the g16-m8-v1 table's id and sha256 (docs/formats/hint4.md)
 
-            path = Path(__file__).resolve().parent.parent.parent / "src" / "hint4l" / "lut_g16_m8_v1.npy"
+            path = Path(__file__).resolve().parent / "data" / "lut_g16_m8_v1.npy"
             lut = np.load(path)
             if lut.dtype != np.int8 or lut.shape != (256, 16):
                 raise SystemExit(f"STOP {path}: the M8 table must be int8 [256, 16], got {lut.dtype} {lut.shape}")

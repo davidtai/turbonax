@@ -42,7 +42,7 @@ pub const Config = struct {
 };
 
 /// `cfg`'s tile with the fold of format `f` (whose rotation is the caller's), or null when `f` has no fold (`R`).
-pub fn withFormat(cfg: Config, f: @import("w8a8/w8a8_block_f64.zig").Format) ?Config {
+pub fn withFormat(cfg: Config, f: @import("w8a8_block_f64").Format) ?Config {
     var c = cfg;
     switch (f.scale) {
         .row => return null,
@@ -538,7 +538,7 @@ pub fn b64DenseOverrideConfig(m: c_int, n: c_int, k: c_int) ?Config {
 ///       `M = 257..512`, halving activation reads and doubling `CAP=32`).
 ///     - `(12288, 2048)` and `(9856, 2048)` use `BM=64, BN=128, NSG=8, swz=3, two=true, split=1` (0% M-padding waste at `M=192`).
 /// Mode `0` returns `null` so default `block_rows` selection is untouched until A/B-verified.
-pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8/w8a8_block_f64.zig").Format, m: c_int, n: c_int, k: c_int) ?Config {
+pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8_block_f64").Format, m: c_int, n: c_int, k: c_int) ?Config {
     if (mode < 1 or mode > 7) return null;
     const mode6_max_m: c_int = if (mode >= 6) smallMBlockMode6MaxM() else 512;
     if (m < 16 or (mode <= 4 and m > 128) or (mode <= 5 and m > 256) or m > mode6_max_m) return null;
@@ -866,7 +866,7 @@ test "turbonax tune: a shape row beats the default, the largest m_min at or belo
 }
 
 test "turbonax tune: a fold tile takes its format's fold (HINT8 B256F, B and B/R), a row-scaled format none; every block candidate keeps 64 accumulators a thread or fewer" {
-    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const F = @import("w8a8_block_f64").Format;
     const t = block_fallback;
     const h8 = withFormat(t, F.hint8(2304).?).?;
     try std.testing.expect(h8.fold == 1 and h8.fb == 256 and !h8.wrow);
@@ -882,7 +882,7 @@ test "turbonax tune: a fold tile takes its format's fold (HINT8 B256F, B and B/R
 }
 
 test "turbonax tune: every row in rows and block_rows keeps K/split alignment and its fold, and is the config picked at its own shape and m_min (no row shadows another)" {
-    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const F = @import("w8a8_block_f64").Format;
     for (rows) |row_entry| {
         const rc = row_entry.cfg;
         try std.testing.expect(rc.mode == 0 or rc.mode == 1);
@@ -956,7 +956,7 @@ test "turbonax tune: TNX_GEMM_W17H_OVR takes the served spec and refuses a malfo
 }
 
 test "turbonax tune: qwen4SmallMBlockConfig returns valid mode-2 B256F tiles and stays off at mode 0" {
-    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const F = @import("w8a8_block_f64").Format;
     const fmt = F{ .h = 256, .scale = .block, .b = 256 };
     const shapes = [_][2]c_int{
         .{ 2048, 4096 },
@@ -1036,7 +1036,7 @@ test "turbonax tune: qwen4SmallMBlockConfig returns valid mode-2 B256F tiles and
 }
 
 test "turbonax tune: qwen4SmallMBlockConfig modes 5 (M=16..256) and 6 (M=16..512) tiles" {
-    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const F = @import("w8a8_block_f64").Format;
     const fmt = F{ .h = 256, .scale = .block, .b = 256 };
     defer setB64DenseQkvBm256Override(null);
     defer setB64DenseOutSplit2Override(null);
@@ -1150,7 +1150,7 @@ test "turbonax tune: qwen4SmallMBlockConfig modes 5 (M=16..256) and 6 (M=16..512
 }
 
 test "turbonax tune: qwen4SmallMBlockConfig mode 6 opt-in M=513..1024 extension" {
-    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const F = @import("w8a8_block_f64").Format;
     const fmt = F{ .h = 256, .scale = .block, .b = 256 };
     defer setSmallMBlkMaxMOverride(null);
 
@@ -1182,7 +1182,7 @@ test "turbonax tune: qwen4SmallMBlockConfig mode 6 opt-in M=513..1024 extension"
 }
 
 test "turbonax tune: qwen4SmallMBlockConfig mode 7 M=129..256 dense tile fix" {
-    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const F = @import("w8a8_block_f64").Format;
     const fmt = F{ .h = 256, .scale = .block, .b = 256 };
     defer setSmallMBlkMaxMOverride(null);
     defer setB64DenseQkvBm256Override(null);
@@ -1252,7 +1252,7 @@ test "turbonax tune: qwen4SmallMBlockConfig mode 7 M=129..256 dense tile fix" {
 }
 
 test "turbonax tune: Wave 20 B=64 M=160..256 granular dense env gates (QKV BM256 and OUT split-K)" {
-    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const F = @import("w8a8_block_f64").Format;
     const fmt = F{ .h = 256, .scale = .block, .b = 256 };
     defer setB64DenseQkvBm256Override(null);
     defer setB64DenseOutSplit2Override(null);
@@ -1334,7 +1334,7 @@ test "turbonax tune: Wave 20 B=64 M=160..256 granular dense env gates (QKV BM256
 }
 
 test "turbonax tune: Wave 28B TNX_W28_TUNE_FIX dense tile cliff fixes" {
-    const F = @import("w8a8/w8a8_block_f64.zig").Format;
+    const F = @import("w8a8_block_f64").Format;
     const fmt = F{ .h = 256, .scale = .block, .b = 256 };
     defer setW28TuneFixOverride(null);
     defer setB64DenseQkvBm256Override(null);

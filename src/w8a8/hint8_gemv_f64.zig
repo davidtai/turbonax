@@ -3,7 +3,7 @@
 //! and the GPU suite (`hint8_gemv_test.zig`) compares the kernels against `computeF64Ref`.
 
 const std = @import("std");
-const bf64 = @import("w8a8_block_f64.zig");
+const bf64 = @import("w8a8_block_f64");
 
 fn fwht64(row: []f64, h: u32) void {
     const hh: usize = h;

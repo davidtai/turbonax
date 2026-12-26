@@ -74,11 +74,11 @@ pub const pack = struct {
     pub const rf = @import("pack/rf.zig");
     pub const files = @import("pack/files.zig");
     pub const writer = @import("pack/writer.zig");
-    pub const retrofit = @import("pack/retrofit.zig");
+    pub const retrofit = @import("retrofit");
 };
 /// The int8 GEMM formats of docs/int8-formats.md on the host, to the bit (`HINT8`, names, the H<h> rotation, the F
 /// quantizer, the R, B and B/R folds, the arm list), and their float64 study with planted controls (src/w8a8/).
-pub const w8a8_block_f64 = @import("w8a8/w8a8_block_f64.zig");
+pub const w8a8_block_f64 = @import("w8a8_block_f64");
 /// MLX's fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/).
 pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
 /// The 32-column GEMM (src/narrow/).

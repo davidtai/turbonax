@@ -3,9 +3,9 @@
 const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
-const sign_lut = @import("../w8a8/sign_lut.zig");
+const sign_lut = @import("sign_lut");
 const SIGN_LUT_HEADER = sign_lut.SIGN_LUT_HEADER;
-const MPP_HEADER = @embedFile("../mpp.metal");
+const MPP_HEADER = @embedFile("mpp_metal");
 const host = @import("../host.zig");
 
 pub const SOURCE = @embedFile("epilogue.metal");
