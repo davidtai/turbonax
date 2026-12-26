@@ -1241,7 +1241,7 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_SHARED(qs_u8, qs__tg_smem, 512u) __attribute__((aligned(16)));
         \\    const ::qs_gen__hc_l2_u2v_bm1__metal::Params qs__p_eff = {
         \\        is_function_constant_defined(qs__fc__hc_l2_u2v_bm1__n_parts) ? qs__fc__hc_l2_u2v_bm1__n_parts : qs__params.qs__op_n_parts,
-        \\        is_function_constant_defined(qs__fc__hc_l2_u2v_bm1__inj_dim2) ? qs__fc__hc_l2_u2v_bm1__inj_dim2 : qs__params.qs__op_inj_dim2
+        \\        qs__params.qs__op_inj_dim2
         \\    };
         \\    ::qs_cores::HcL2U2vCore::template run<QsDirectHcL2U2vBm1Binding>(qs__b, qs__p_eff, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
         \\}

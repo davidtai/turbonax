@@ -469,7 +469,7 @@ fn makeHcL2Graph(comptime bm: u32, comptime with_inj: bool) tree.Graph {
                 METAL_ONLY_BACKEND,
                 .{ .in = &loader_node, .store = &store_node },
                 makeMapSlots(&tiles, VT_F32, VT_BF16),
-            ).withFnConstParams(&.{ "n_parts", "inj_dim2" }),
+            ).withFnConstParams(if (with_inj) &.{ "n_parts", "inj_dim2" } else &.{"n_parts"}),
         },
     };
 }

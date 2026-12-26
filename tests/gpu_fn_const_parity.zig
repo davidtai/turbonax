@@ -192,10 +192,15 @@ test "gpu-fn-const-parity: comptime contract for specialized vs runtime-kept gra
     try std.testing.expect(comptime fusion.params.hasFnConst(bng, "hv"));
     try std.testing.expect(comptime fusion.params.hasFnConst(bng, "head_dim"));
 
-    // Rank 21: HcL2U2v specializes (n_parts, inj_dim2); HcAffineQ8G64 L1/L2 stay runtime.
-    const hcl2 = hc.graphs.graph_hc_l2_u2v_bm1_inj.single;
-    try std.testing.expect(comptime fusion.params.hasFnConst(hcl2, "n_parts"));
-    try std.testing.expect(comptime fusion.params.hasFnConst(hcl2, "inj_dim2"));
+    // Rank 21: HcL2U2v specializes (n_parts, inj_dim2) when with_inj=true, and (n_parts) only
+    // when with_inj=false (where inj_dim2 is inside `if constexpr (WITH_INJ)` and DCE'd by Metal).
+    // HcAffineQ8G64 L1/L2 stay runtime.
+    const hcl2_inj = hc.graphs.graph_hc_l2_u2v_bm1_inj.single;
+    const hcl2_noinj = hc.graphs.graph_hc_l2_u2v_bm1.single;
+    try std.testing.expect(comptime fusion.params.hasFnConst(hcl2_inj, "n_parts"));
+    try std.testing.expect(comptime fusion.params.hasFnConst(hcl2_inj, "inj_dim2"));
+    try std.testing.expect(comptime fusion.params.hasFnConst(hcl2_noinj, "n_parts"));
+    try std.testing.expect(!comptime fusion.params.hasFnConst(hcl2_noinj, "inj_dim2"));
     try std.testing.expect(!comptime fusion.params.hasFnConst(hc.graphs.graph_hc_affine_q8g64_l1_write_inj_rps1.single, "n_dim"));
     try std.testing.expect(!comptime fusion.params.hasFnConst(hc.graphs.graph_hc_affine_q8g64_l2_inj_no32.single, "n_dim"));
 
@@ -775,68 +780,72 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
         try expectBitsEqual(u16, y_base.hostSlice(u16).?, y_fc.hostSlice(u16).?);
     }
 
-    // ── Tier 2 Rank 21: HcL2U2vCore (bm1_inj & bm8_inj) ──
+    // ── Tier 2 Rank 21: HcL2U2vCore (bm1 & bm8, BOTH with_inj=false and with_inj=true) ──
     for ([_]u32{ 1, 8 }) |m| {
-        try arena.reset();
-        const down_part = try arena.allocTensor(&.{ @intCast(m), 4, 256 }, .float32);
-        const up_q = try arena.allocTensor(&.{ 2048, 4, 256 }, .int8);
-        const up_s = try arena.allocTensor(&.{ 2048, 4 }, .float32);
-        const n4 = try arena.allocTensor(&.{ @intCast(m), 4, 2048 }, .bfloat16);
-        const inj_part = try arena.allocTensor(&.{ @intCast(m), 4, 4 }, .float32);
-        const mixed_base = try arena.allocTensor(&.{ @intCast(m), 2048 }, .bfloat16);
-        const inj_base = try arena.allocTensor(&.{ @intCast(m), 4 }, .bfloat16);
-        const mixed_fc = try arena.allocTensor(&.{ @intCast(m), 2048 }, .bfloat16);
-        const inj_fc = try arena.allocTensor(&.{ @intCast(m), 4 }, .bfloat16);
-        fillF32Range(down_part.hostSlice(f32).?, 1400 + m, -1.0, 1.0);
-        fillI8(up_q.hostSlice(i8).?, 1401 + m);
-        fillF32Range(up_s.hostSlice(f32).?, 1402 + m, 0.002, 0.015);
-        fillBf16(n4.hostSlice(u16).?, 1403 + m, 0.5);
-        fillF32Range(inj_part.hostSlice(f32).?, 1404 + m, -1.0, 1.0);
+        for ([_]bool{ false, true }) |with_inj| {
+            try arena.reset();
+            const down_part = try arena.allocTensor(&.{ @intCast(m), 4, 256 }, .float32);
+            const up_q = try arena.allocTensor(&.{ 2048, 4, 256 }, .int8);
+            const up_s = try arena.allocTensor(&.{ 2048, 4 }, .float32);
+            const n4 = try arena.allocTensor(&.{ @intCast(m), 4, 2048 }, .bfloat16);
+            const inj_part: ?qs.Tensor = if (with_inj) try arena.allocTensor(&.{ @intCast(m), 4, 4 }, .float32) else null;
+            const mixed_base = try arena.allocTensor(&.{ @intCast(m), 2048 }, .bfloat16);
+            const inj_base: ?qs.Tensor = if (with_inj) try arena.allocTensor(&.{ @intCast(m), 4 }, .bfloat16) else null;
+            const mixed_fc = try arena.allocTensor(&.{ @intCast(m), 2048 }, .bfloat16);
+            const inj_fc: ?qs.Tensor = if (with_inj) try arena.allocTensor(&.{ @intCast(m), 4 }, .bfloat16) else null;
+            fillF32Range(down_part.hostSlice(f32).?, 1400 + m, -1.0, 1.0);
+            fillI8(up_q.hostSlice(i8).?, 1401 + m);
+            fillF32Range(up_s.hostSlice(f32).?, 1402 + m, 0.002, 0.015);
+            fillBf16(n4.hostSlice(u16).?, 1403 + m, 0.5);
+            if (inj_part) |ip| fillF32Range(ip.hostSlice(f32).?, 1404 + m, -1.0, 1.0);
 
-        const base_spec: hc.HcL2U2vSpec = .{
-            .down_part = down_part,
-            .up_q = up_q,
-            .up_s = up_s,
-            .n4 = n4,
-            .inj_part = inj_part,
-            .mixed = mixed_base,
-            .inj = inj_base,
-        };
-        var fc_spec = base_spec;
-        fc_spec.mixed = mixed_fc;
-        fc_spec.inj = inj_fc;
+            const base_spec: hc.HcL2U2vSpec = .{
+                .down_part = down_part,
+                .up_q = up_q,
+                .up_s = up_s,
+                .n4 = n4,
+                .inj_part = inj_part,
+                .mixed = mixed_base,
+                .inj = inj_base,
+            };
+            var fc_spec = base_spec;
+            fc_spec.mixed = mixed_fc;
+            fc_spec.inj = inj_fc;
 
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try std.testing.expectError(
-                qs.Error.PipelineNotPrepared,
-                hc.encodeHcL2U2vFc(ctx.dev, &ctx.pipelines, &enc, fc_spec),
-            );
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, base_spec);
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        const count_after_base = ctx.pipelines.count();
-        _ = try hc.prewarmHcL2U2vFc(ctx.dev, &ctx.pipelines, m, true, 4, 4);
-        try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try std.testing.expectError(
+                    qs.Error.PipelineNotPrepared,
+                    hc.encodeHcL2U2vFc(ctx.dev, &ctx.pipelines, &enc, fc_spec),
+                );
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, base_spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            const count_after_base = ctx.pipelines.count();
+            _ = try hc.prewarmHcL2U2vFc(ctx.dev, &ctx.pipelines, m, with_inj, 4, if (with_inj) 4 else 0);
+            try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
 
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try hc.encodeHcL2U2vFc(ctx.dev, &ctx.pipelines, &enc, fc_spec);
-            enc.end();
-            _ = try cb.commitAndWait();
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try hc.encodeHcL2U2vFc(ctx.dev, &ctx.pipelines, &enc, fc_spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
+            try expectBitsEqual(u16, mixed_base.hostSlice(u16).?, mixed_fc.hostSlice(u16).?);
+            if (with_inj) {
+                try expectBitsEqual(u16, inj_base.?.hostSlice(u16).?, inj_fc.?.hostSlice(u16).?);
+            }
         }
-        try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
-        try expectBitsEqual(u16, mixed_base.hostSlice(u16).?, mixed_fc.hostSlice(u16).?);
-        try expectBitsEqual(u16, inj_base.hostSlice(u16).?, inj_fc.hostSlice(u16).?);
     }
 
     // ── Tier 2 Rank 9: QsaDecodePartsCore (M=1, kv_len=16384, kb=512, ratio=4) ──
