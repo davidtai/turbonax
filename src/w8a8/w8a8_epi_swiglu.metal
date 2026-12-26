@@ -1,6 +1,6 @@
 // Every tile stores here, at coordinates (no store()). The hand layout: a thread's elements 4j .. 4j + 3 are four
-// adjacent columns of one row, the first at a multiple of 4 (two whole gate/up pairs; src/mpp_layout.zig checks it
-// against MPP's map). A run whose four elements are not all used, or a capacity past CAP, writes NaN.
+// adjacent columns of one row, the first at a multiple of 4 (two whole gate/up pairs). A run whose four elements are
+// not all used, or a capacity past CAP, writes NaN.
 const int NO = N / 2;
 constexpr int CAP = BM * BN / 128;
 bool over = false;

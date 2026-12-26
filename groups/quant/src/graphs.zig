@@ -324,7 +324,7 @@ pub const node_store_rot_f32 = makeRotOutStoreNode("rot_out_f32_store", "RotOutF
 pub const node_store_quant_bm = makeQuantStoreNode("quant_block_major_store", "QuantBlockMajorStore");
 pub const node_store_quant_rm = makeQuantStoreNode("quant_row_major_store", "QuantRowMajorStore");
 
-fn makeQuantGraphWithOperands(
+fn makeQuantGraphWithOperandsAndFnConsts(
     comptime id: []const u8,
     comptime cpp_symbol: []const u8,
     comptime cpp_header: []const u8,
@@ -332,6 +332,7 @@ fn makeQuantGraphWithOperands(
     comptime store_node: *const tree.KernelNode,
     comptime store_vt: c.ValueType,
     comptime core_operands: []const c.OperandDecl,
+    comptime fn_const_params: []const []const u8,
 ) tree.Graph {
     return .{
         .single = .{
@@ -360,9 +361,21 @@ fn makeQuantGraphWithOperands(
                 METAL_ONLY_BACKEND,
                 .{ .in = in_node, .store = store_node },
                 makeMapSlots(store_vt),
-            ),
+            ).withFnConstParams(fn_const_params),
         },
     };
+}
+
+fn makeQuantGraphWithOperands(
+    comptime id: []const u8,
+    comptime cpp_symbol: []const u8,
+    comptime cpp_header: []const u8,
+    comptime in_node: *const tree.KernelNode,
+    comptime store_node: *const tree.KernelNode,
+    comptime store_vt: c.ValueType,
+    comptime core_operands: []const c.OperandDecl,
+) tree.Graph {
+    return makeQuantGraphWithOperandsAndFnConsts(id, cpp_symbol, cpp_header, in_node, store_node, store_vt, core_operands, &.{});
 }
 
 fn makeQuantGraph(
@@ -396,11 +409,15 @@ pub const graph_quant_smallm_b256_bf16 = makeQuantGraph("quant_smallm_b256_bf16"
 pub const graph_quant_moe_rot256_fast2_bf16 = makeQuantGraph("quant_moe_rot256_fast2_bf16", "QuantMoeRot256Fast2Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k512, &node_store_quant_bm, VT_I8);
 
 // ── 4 Runtime-K Generic Graphs (arbitrary K >= 256, K % 256 == 0) ──
+// Specialize model-fixed `k_dim` via Metal function constants (M5 Ultra Tier-2 proof: 7-15% faster
+// across K=4096 and K=512 at M=1 and M=8); token count `m_rows` stays runtime.
 
-pub const graph_quant_hint8_rot_generic_bf16 = makeQuantGraphWithOperands("quant_hint8_rot_generic_bf16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_rot_bf16, VT_BF16, &.{ scalarU32("m_rows"), scalarU32("k_dim") });
-pub const graph_quant_hint8_rot_generic_f16 = makeQuantGraphWithOperands("quant_hint8_rot_generic_f16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_rot_f16, VT_F16, &.{ scalarU32("m_rows"), scalarU32("k_dim") });
-pub const graph_quant_hint8_rot_generic_f32 = makeQuantGraphWithOperands("quant_hint8_rot_generic_f32", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_rot_f32, VT_F32, &.{ scalarU32("m_rows"), scalarU32("k_dim") });
-pub const graph_quant_b256_generic_bf16 = makeQuantGraphWithOperands("quant_b256_generic_bf16", "QuantB256GenericCore", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_quant_bm, VT_I8, &.{ scalarU32("m_rows"), scalarU32("k_dim"), scalarF32("floor_s") });
+const GENERIC_K_FN_CONSTS = [_][]const u8{"k_dim"};
+
+pub const graph_quant_hint8_rot_generic_bf16 = makeQuantGraphWithOperandsAndFnConsts("quant_hint8_rot_generic_bf16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_rot_bf16, VT_BF16, &.{ scalarU32("m_rows"), scalarU32("k_dim") }, &GENERIC_K_FN_CONSTS);
+pub const graph_quant_hint8_rot_generic_f16 = makeQuantGraphWithOperandsAndFnConsts("quant_hint8_rot_generic_f16", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_rot_f16, VT_F16, &.{ scalarU32("m_rows"), scalarU32("k_dim") }, &GENERIC_K_FN_CONSTS);
+pub const graph_quant_hint8_rot_generic_f32 = makeQuantGraphWithOperandsAndFnConsts("quant_hint8_rot_generic_f32", "Hint8RotCore", "quant/hint8_rot_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_rot_f32, VT_F32, &.{ scalarU32("m_rows"), scalarU32("k_dim") }, &GENERIC_K_FN_CONSTS);
+pub const graph_quant_b256_generic_bf16 = makeQuantGraphWithOperandsAndFnConsts("quant_b256_generic_bf16", "QuantB256GenericCore", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_runtime_k, &node_store_quant_bm, VT_I8, &.{ scalarU32("m_rows"), scalarU32("k_dim"), scalarF32("floor_s") }, &GENERIC_K_FN_CONSTS);
 
 // ── 24 Retrofit HINT8 Weight Converter Graphs (`Hint8ConvertBlockCore` & `Hint8ConvertRowCore`) ──
 

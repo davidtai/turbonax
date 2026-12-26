@@ -13,7 +13,7 @@ const sdk = @import("sdk");
 const mlx = sdk.mlx;
 
 /// The tensor ops' header (Metal Performance Primitives) and the held-element rule (src/mpp.metal).
-pub const HEADER = @embedFile("../mpp.metal");
+pub const HEADER = @embedFile("mpp_metal");
 
 /// A BM x BN output tile per threadgroup (four simdgroups share one tensor op),
 /// K stepped by 64, tiles row-major. The epilogue follows (`EPI_*`).

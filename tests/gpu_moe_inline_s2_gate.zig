@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const nax_int8 = @import("turbonax_nax_int8");
 const harness = @import("gpu_gate_harness.zig");
 const sign_lut = @import("sign_lut");
@@ -39,112 +40,10 @@ const EQUAL_LAYER_WEIGHT: f64 = 40.0;
 
 const SERVED_UNPACK_W2_PIPELINE = "qs_ck_hint4l_moe_unpack_i8_v4_3_512_16_524288_0_uint8_t_uint64_t_int8_t";
 
-// Exact server unpack (`qs_fus__qwen4_hint4l_unpack_g16_u64`), timed as `[SERVER-REF]` alongside v4_3.
-const QSRV_UNPACK_MSL: [:0]const u8 =
-    \\#include <metal_stdlib>
-    \\#include <metal_simdgroup>
-    \\using namespace metal;
-    \\constant int8_t QSRV_HINT4_LUT_G16[256] = {
-    \\     -36,  -27,  -21,  -16,  -12,   -9,   -5,   -2,    2,    5,    9,   12,   16,   21,   27,   36,
-    \\     -42,  -32,  -25,  -19,  -14,  -10,   -6,   -2,    2,    6,   10,   14,   19,   25,   32,   42,
-    \\     -48,  -36,  -28,  -22,  -16,  -11,   -7,   -2,    2,    7,   11,   16,   22,   28,   36,   48,
-    \\     -54,  -41,  -32,  -25,  -19,  -13,   -8,   -3,    3,    8,   13,   19,   25,   32,   41,   54,
-    \\     -60,  -45,  -35,  -28,  -21,  -14,   -9,   -3,    3,    9,   14,   21,   28,   35,   45,   60,
-    \\     -66,  -50,  -39,  -30,  -23,  -16,   -9,   -3,    3,    9,   16,   23,   30,   39,   50,   66,
-    \\     -72,  -55,  -43,  -33,  -25,  -17,  -10,   -3,    3,   10,   17,   25,   33,   43,   55,   72,
-    \\     -78,  -59,  -46,  -36,  -27,  -19,  -11,   -4,    4,   11,   19,   27,   36,   46,   59,   78,
-    \\     -83,  -64,  -50,  -39,  -29,  -20,  -12,   -4,    4,   12,   20,   29,   39,   50,   64,   83,
-    \\     -90,  -68,  -54,  -42,  -31,  -22,  -13,   -4,    4,   13,   22,   31,   42,   54,   68,   90,
-    \\    -100,  -71,  -57,  -44,  -33,  -23,  -14,   -5,    5,   14,   23,   33,   44,   57,   71,  100,
-    \\     -94,  -78,  -61,  -47,  -35,  -25,  -15,   -5,    5,   15,   25,   35,   47,   61,   78,   94,
-    \\    -110,  -76,  -64,  -50,  -37,  -26,  -15,   -5,    5,   15,   26,   37,   50,   64,   76,  110,
-    \\    -104,  -84,  -68,  -53,  -40,  -28,  -16,   -5,    5,   16,   28,   40,   53,   68,   84,  104,
-    \\    -117,  -88,  -73,  -56,  -42,  -29,  -17,   -6,    6,   17,   29,   42,   56,   73,   88,  117,
-    \\    -127,  -91,  -75,  -58,  -44,  -31,  -18,   -6,    6,   18,   31,   44,   58,   75,   91,  127
-    \\};
-    \\struct QsrvUnpackParams { uint total_rows; uint k_dim; };
-    \\kernel void qs_fus__qwen4_hint4l_unpack_g16_u64(
-    \\    const device uint2* w_pack [[buffer(0)]],
-    \\    const device ulong* m_scales [[buffer(1)]],
-    \\    device uint4* q_out [[buffer(2)]],
-    \\    constant QsrvUnpackParams& p [[buffer(3)]],
-    \\    uint3 tgid [[threadgroup_position_in_grid]],
-    \\    uint simd_lane [[thread_index_in_simdgroup]],
-    \\    uint simd_id [[simdgroup_index_in_threadgroup]])
-    \\{
-    \\    const uint lane = simd_lane;
-    \\    const uint tid = simd_id * 32u + lane;
-    \\    const size_t total_chunks16 = size_t(p.total_rows) * (size_t(p.k_dim) >> 4);
-    \\    threadgroup ushort lut_u16[4096] __attribute__((aligned(16)));
-    \\    {
-    \\        const uint lo_nib = tid & 0xFu;
-    \\        const uint hi_nib = tid >> 4;
-    \\#pragma clang loop unroll(full)
-    \\        for (uint m = 0u; m < 16u; ++m) {
-    \\            const uint base_m = m << 4;
-    \\            const uchar v0 = uchar(QSRV_HINT4_LUT_G16[base_m | lo_nib]);
-    \\            const uchar v1 = uchar(QSRV_HINT4_LUT_G16[base_m | hi_nib]);
-    \\            lut_u16[(m << 8) | tid] = ushort(v0) | (ushort(v1) << 8);
-    \\        }
-    \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    constexpr uint CHUNKS16_PER_THREAD = 32u;
-    \\    const size_t base16 = size_t(tgid.x) * (256u * CHUNKS16_PER_THREAD) + size_t(tid);
-    \\    const size_t sg_base16 = base16 - size_t(lane);
-    \\    const bool fast_full = (sg_base16 + size_t(CHUNKS16_PER_THREAD - 1u) * 256u + 31u) < total_chunks16;
-    \\    if (fast_full) {
-    \\        const ushort sg_half = ushort(lane >> 4);
-    \\        const uint m_sh = (lane & 15u) << 2;
-    \\        uint2 pw_cur = w_pack[base16];
-    \\        const size_t m_word0 = sg_base16 >> 4;
-    \\        uint2 mu_cur = (lane < 2u) ? as_type<uint2>(m_scales[m_word0 + lane]) : uint2(0u);
-    \\#pragma clang loop unroll_count(4)
-    \\        for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
-    \\            const size_t idx16 = base16 + size_t(u) * 256u;
-    \\            uint2 pw_nxt = uint2(0u);
-    \\            uint2 mu_nxt = uint2(0u);
-    \\            if (u + 1u < CHUNKS16_PER_THREAD) {
-    \\                const size_t nxt16 = idx16 + 256u;
-    \\                pw_nxt = w_pack[nxt16];
-    \\                const size_t m_word_nxt = (sg_base16 + size_t(u + 1u) * 256u) >> 4;
-    \\                mu_nxt = (lane < 2u) ? as_type<uint2>(m_scales[m_word_nxt + lane]) : uint2(0u);
-    \\            }
-    \\            const uint2 mu_bcast = simd_shuffle(mu_cur, sg_half);
-    \\            const ulong m64 = as_type<ulong>(mu_bcast);
-    \\            const uint m4 = uint((m64 >> m_sh) & 0xFul);
-    \\            const threadgroup ushort* t = lut_u16 + (m4 << 8);
-    \\            const uint a_w = pw_cur.x;
-    \\            const uint b_w = pw_cur.y;
-    \\            const uint p0 = uint(t[a_w & 0xFFu]) | (uint(t[(a_w >> 8) & 0xFFu]) << 16);
-    \\            const uint p1 = uint(t[(a_w >> 16) & 0xFFu]) | (uint(t[a_w >> 24]) << 16);
-    \\            const uint p2 = uint(t[b_w & 0xFFu]) | (uint(t[(b_w >> 8) & 0xFFu]) << 16);
-    \\            const uint p3 = uint(t[(b_w >> 16) & 0xFFu]) | (uint(t[b_w >> 24]) << 16);
-    \\            q_out[idx16] = uint4(p0, p1, p2, p3);
-    \\            pw_cur = pw_nxt;
-    \\            mu_cur = mu_nxt;
-    \\        }
-    \\    } else {
-    \\        for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
-    \\            const size_t idx16 = base16 + size_t(u) * 256u;
-    \\            const bool valid = (idx16 < total_chunks16);
-    \\            const uint2 pw = valid ? w_pack[idx16] : uint2(0u);
-    \\            const ulong m64 = valid ? m_scales[idx16 >> 4] : 0ul;
-    \\            const uint m4 = uint((m64 >> ((idx16 & 15u) << 2)) & 0xFul);
-    \\            const threadgroup ushort* t = lut_u16 + (m4 << 8);
-    \\            const uint a_w = pw.x;
-    \\            const uint b_w = pw.y;
-    \\            const uint p0 = uint(t[a_w & 0xFFu]) | (uint(t[(a_w >> 8) & 0xFFu]) << 16);
-    \\            const uint p1 = uint(t[(a_w >> 16) & 0xFFu]) | (uint(t[a_w >> 24]) << 16);
-    \\            const uint p2 = uint(t[b_w & 0xFFu]) | (uint(t[(b_w >> 8) & 0xFFu]) << 16);
-    \\            const uint p3 = uint(t[(b_w >> 16) & 0xFFu]) | (uint(t[b_w >> 24]) << 16);
-    \\            if (valid) q_out[idx16] = uint4(p0, p1, p2, p3);
-    \\        }
-    \\    }
-    \\}
-;
+// Exact server unpack (`harness.QSRV_UNPACK_FN_NAME` / `harness.encodeQsrvUnpack`), timed as `[SERVER-REF]` alongside v4_3.
 
 const CompiledV1Unpack = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
     grid_x: u32,
 
@@ -162,7 +61,7 @@ const CompiledV1Unpack = struct {
     ) !void {
         const ins = [_]qs.Tensor{ w_pack, ms };
         const outs = [_]qs.Tensor{q_out};
-        try qs.custom_kernel.dispatchPsoRw(
+        try qmlx.custom_kernel.dispatchPsoRw(
             ctx.dev,
             &ctx.pipelines,
             enc,
@@ -198,14 +97,14 @@ fn compileServedV1Unpack(
     const out_names = [_][]const u8{"Q"};
     const ins = [_]qs.Tensor{ w_pack, ms };
     const outs = [_]qs.Tensor{q_out};
-    const tmpls = [_]qs.custom_kernel.TemplateBinding{
+    const tmpls = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "K", .value = .{ .int = @intCast(k_dim) } },
         .{ .name = "GROUP_SIZE", .value = .{ .int = 16 } },
         .{ .name = "TOTAL_ROWS", .value = .{ .int = @intCast(total_rows) } },
         .{ .name = "ROW_OFF", .value = .{ .int = 0 } },
     };
 
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         alloc,
         .{
             .name = "hint4l_moe_unpack_i8_v4_3",
@@ -227,27 +126,6 @@ fn compileServedV1Unpack(
     const num_tgs: u64 = (total_chunks16 + chunks_per_tg - 1) / chunks_per_tg;
     const grid_x: u32 = @intCast(num_tgs * 256);
     return .{ .gen = gen, .pso = pso, .grid_x = grid_x };
-}
-
-fn encodeQsrvUnpack(
-    enc: *qs.Encoder,
-    pso: qs.Pipeline,
-    w_pack: qs.Tensor,
-    ms: qs.Tensor,
-    q_out: qs.Tensor,
-    total_rows: u32,
-    k_dim: u32,
-) !void {
-    const p: [2]u32 = .{ total_rows, k_dim };
-    const total_chunks16: u64 = @as(u64, total_rows) * @as(u64, k_dim / 16);
-    const chunks_per_tg: u64 = 256 * 32;
-    const n_tg: u32 = @intCast((total_chunks16 + chunks_per_tg - 1) / chunks_per_tg);
-    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
-    try enc.setTensorReadOnly(w_pack, 0);
-    try enc.setTensorReadOnly(ms, 1);
-    try enc.setTensor(q_out, 2);
-    try enc.setValue([2]u32, &p, 3);
-    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ n_tg, 1, 1 }, .{ 256, 1, 1 });
 }
 
 fn b256MaxTiles(total_pairs: usize, e_cnt: usize) usize {
@@ -700,15 +578,15 @@ fn verifyQsrvUnpackW2BitExact(
     var v1_unp = try compileServedV1Unpack(alloc, ctx, w2_math, w_pack.t, ms.t, q_v1.t, @intCast(K_IN), @intCast(rows));
     defer v1_unp.deinit(alloc);
     const pso_qsrv = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_fus__qwen4_hint4l_unpack_g16_u64",
-        .msl_source = QSRV_UNPACK_MSL,
+        .fn_name_z = harness.QSRV_UNPACK_FN_NAME,
+        .msl_source = harness.QSRV_UNPACK_MSL,
         .math_mode = w2_math,
     });
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     try v1_unp.encode(ctx, &enc, w_pack.t, ms.t, q_v1.t);
-    try encodeQsrvUnpack(&enc, pso_qsrv, w_pack.t, ms.t, q_srv.t, @intCast(rows), @intCast(K_IN));
+    try harness.encodeQsrvUnpack(&enc, pso_qsrv, w_pack.t, ms.t, q_srv.t, @intCast(rows), @intCast(K_IN));
     enc.end();
     _ = try cb.commitAndWait();
 

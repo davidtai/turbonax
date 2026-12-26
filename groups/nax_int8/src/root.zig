@@ -24,7 +24,14 @@ pub const pkg_e_graphs = @import("pkg_e_graphs.zig");
 pub const pkg_e_dispatch = @import("pkg_e_dispatch.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
+pub const encodeGemvFc = dispatch.encodeGemvFc;
+pub const prewarmGemvFc = dispatch.prewarmGemvFc;
+pub const buildGemvFnConstants = dispatch.buildGemvFnConstants;
 pub const GemvSpec = dispatch.GemvSpec;
+pub const Q2RerankBlkFcKey = q2_lm_head.Q2RerankBlkFcKey;
+pub const buildQ2RerankBlkLseFnConstants = q2_lm_head.buildQ2RerankBlkLseFnConstants;
+pub const prewarmQ2RerankBlkLseFc = q2_lm_head.prewarmQ2RerankBlkLseFc;
+pub const encodeQ2RerankBlkLseFc = q2_lm_head.encodeQ2RerankBlkLseFc;
 pub const encodeSwigluRot = swiglu_rot.encodeSwigluRot;
 pub const SwigluRotSpec = swiglu_rot.SwigluRotSpec;
 pub const encodeSumTopkShared = sum_topk_shared.encodeSumTopkShared;

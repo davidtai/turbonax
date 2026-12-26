@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const harness = @import("gpu_gate_harness.zig");
 const gen = @import("turbonax_fusion_generated");
 const nax_bf16 = @import("turbonax_nax_bf16");
@@ -39,7 +40,7 @@ fn v1InvSqrtBits(h: u32) u32 {
 }
 
 const CompiledV1 = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *CompiledV1, allocator: std.mem.Allocator) void {
@@ -57,9 +58,9 @@ fn compileV1(
     source: []const u8,
     inputs: []const qs.Tensor,
     outputs: []const qs.Tensor,
-    targs: []const qs.custom_kernel.TemplateBinding,
+    targs: []const qmlx.custom_kernel.TemplateBinding,
 ) !CompiledV1 {
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = name,
         .input_names = in_names,
         .output_names = out_names,
@@ -68,7 +69,7 @@ fn compileV1(
         .atomic_outputs = false,
         .math_mode = .mlx_safe,
     };
-    var g = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, targs);
+    var g = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, targs);
     errdefer g.deinit(allocator);
     const pso = try ctx.pipelines.getOrCompileLang(ctx.dev, .msl, g.source, g.fn_name_z, .mlx_safe);
     return .{ .gen = g, .pso = pso };
@@ -83,7 +84,7 @@ fn dispatchV1(
     grid_threads: [3]u32,
     tg_threads: [3]u32,
 ) !void {
-    try qs.custom_kernel.dispatchPsoRw(
+    try qmlx.custom_kernel.dispatchPsoRw(
         ctx.dev, &ctx.pipelines, enc, compiled.pso, compiled.gen.shape_infos,
         inputs, outputs, grid_threads, tg_threads, null,
     );
@@ -252,7 +253,7 @@ fn runBf16MoeS1Case(
     const v1_tg = [3]u32{ 256, 1, 1 };
     const v1_ins = [_]qs.Tensor{ x, w, inds };
     const v1_outs = [_]qs.Tensor{act_v1};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "IND_T", .value = .{ .dtype = ind_dt } },
         .{ .name = "INTER", .value = .{ .int = @intCast(inter) } },
         .{ .name = "K", .value = .{ .int = @intCast(k) } },
@@ -310,7 +311,7 @@ fn runBf16MoeS2Case(
     const v1_grid_threads = [3]u32{ n_blocks_v1 * 256, m, 1 };
     const v1_tg = [3]u32{ 256, 1, 1 };
     const v1_outs = [_]qs.Tensor{out_v1};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "IND_T", .value = .{ .dtype = row.ind_dtype } },
         .{ .name = "ST", .value = .{ .dtype = row.score_dtype } },
         .{ .name = "K_OUT", .value = .{ .int = @intCast(k_out) } },
@@ -557,7 +558,7 @@ test "gpu-pkg-e-parity: 2 ple_ext ALL 26 graphs (modes 1/2/3/4/6) + ROW_MAP + ke
             const eps_bits: u32 = @bitCast(@as(f32, 1e-6));
             const v1_ins = [_]qs.Tensor{ key_in, val_in, stream_in, nk, nq, nc };
             const v1_outs = [_]qs.Tensor{ gv_v1, gvn_v1 };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "HC", .value = .{ .int = @intCast(hc_cnt) } },
                 .{ .name = "HIDDEN", .value = .{ .int = @intCast(test_h) } },
                 .{ .name = "EPS_BITS", .value = .{ .int = @as(i32, @bitCast(eps_bits)) } },
@@ -610,7 +611,7 @@ test "gpu-pkg-e-parity: 2 ple_ext ALL 26 graphs (modes 1/2/3/4/6) + ROW_MAP + ke
 
             const eps_bits: u32 = @bitCast(@as(f32, 1e-6));
             const v1_outs = [_]qs.Tensor{ sgv_v1, gvn_v1 };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "HC", .value = .{ .int = @intCast(hc_cnt) } },
                 .{ .name = "HIDDEN", .value = .{ .int = @intCast(test_h) } },
                 .{ .name = "EPS_BITS", .value = .{ .int = @as(i32, @bitCast(eps_bits)) } },
@@ -705,7 +706,7 @@ test "gpu-pkg-e-parity: 2 ple_ext ALL 26 graphs (modes 1/2/3/4/6) + ROW_MAP + ke
         // v1 launch grid from src/qwen4/ple.zig:462: (ceil((c_tot/4)/256)*256, seq_len, batch), TG=(256,1,1)
         const n_tg_x = ((c_tot / 4) + 255) / 256;
         const v1_outs = [_]qs.Tensor{out_v1};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "C_TOT", .value = .{ .int = @intCast(c_tot) } },
             .{ .name = "STATE_LEN", .value = .{ .int = @intCast(state_len) } },
             .{ .name = "K_SIZE", .value = .{ .int = @intCast(k_size) } },
@@ -764,7 +765,7 @@ test "gpu-pkg-e-parity: 2 ple_ext ALL 26 graphs (modes 1/2/3/4/6) + ROW_MAP + ke
         const v1_ins = [_]qs.Tensor{ if (row.has_prev) prev_s else gvn, gvn, sgv, cw };
         const v1_outs = [_]qs.Tensor{ out_v1, ns_v1 };
         const hdr = if (row.has_prev) "#define PLE_MODE 4\n#define HAS_PREV 1\n" else "#define PLE_MODE 4\n#define HAS_PREV 0\n";
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "C_TOT", .value = .{ .int = @intCast(c_tot) } },
             .{ .name = "STATE_LEN", .value = .{ .int = @intCast(state_len) } },
             .{ .name = "K_SIZE", .value = .{ .int = @intCast(k_size) } },
@@ -832,7 +833,7 @@ test "gpu-pkg-e-parity: 2 ple_ext ALL 26 graphs (modes 1/2/3/4/6) + ROW_MAP + ke
         const v1_ins4 = [_]qs.Tensor{ if (row.has_prev) prev_c else gvn, gvn, pl, rm };
         const v1_outs = [_]qs.Tensor{nc_v1};
         const n_tg_x = ((c_tot / 4) + 255) / 256;
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "C_TOT", .value = .{ .int = @intCast(c_tot) } },
             .{ .name = "STATE_LEN", .value = .{ .int = @intCast(state_len) } },
         };
@@ -991,7 +992,7 @@ fn runSmallMRfCase(
     const nsg_q: u32 = if (nb <= 16) nb else 16;
     const v1_ins = [_]qs.Tensor{x};
     const v1_outs = [_]qs.Tensor{ q1, s1 };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "K", .value = .{ .int = @intCast(k) } },
         .{ .name = "NSG_Q", .value = .{ .int = @intCast(nsg_q) } },
     };
@@ -1094,7 +1095,7 @@ fn runQuantGenCase(
 
     if (rot_dt) |rd| {
         const v1_outs = [_]qs.Tensor{ q1, s1, r1.? };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "K", .value = .{ .int = @intCast(k) } },
             .{ .name = "H", .value = .{ .int = @intCast(h_val) } },
             .{ .name = "B", .value = .{ .int = @intCast(b_val) } },
@@ -1106,7 +1107,7 @@ fn runQuantGenCase(
         try runOne(ctx, dispatchV1, .{ ctx, c1, &v1_ins, &v1_outs, [3]u32{ grid_x, grid_y, 1 }, [3]u32{ 256, 1, 1 } });
     } else {
         const v1_outs = [_]qs.Tensor{ q1, s1 };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "K", .value = .{ .int = @intCast(k) } },
             .{ .name = "H", .value = .{ .int = @intCast(h_val) } },
             .{ .name = "B", .value = .{ .int = @intCast(b_val) } },
@@ -1157,7 +1158,7 @@ fn runRotGenCase(
     const invb = v1InvSqrtBits(h_blk);
     const v1_ins = [_]qs.Tensor{x};
     const v1_outs = [_]qs.Tensor{xr1};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "H_BLK", .value = .{ .int = @intCast(h_blk) } },
         .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(invb)) } },
         .{ .name = "OT", .value = .{ .dtype = out_dt } },
@@ -1217,7 +1218,7 @@ test "gpu-pkg-e-parity: family 3 (quant: SmallMRf, SmallMB256, QuantGeneral, Hin
         ;
         const v1_ins = [_]qs.Tensor{x};
         const v1_outs = [_]qs.Tensor{ q_rq, s_rq };
-        const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "K", .value = .{ .int = @intCast(K) } }};
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{.{ .name = "K", .value = .{ .int = @intCast(K) } }};
         var c_rq = try compileV1(alloc, &ctx, "v1_rq_ref", &.{"x"}, &.{ "q", "s" }, v1_rq, rq_body, &v1_ins, &v1_outs, &targs);
         defer c_rq.deinit(alloc);
         try runOne(&ctx, dispatchV1, .{ &ctx, c_rq, &v1_ins, &v1_outs, [3]u32{ M * nb * 32, 1, 1 }, [3]u32{ nb * 32, 1, 1 } });
@@ -1451,7 +1452,7 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 133 graphs vs verbatim v1 + mu
         );
         defer alloc.free(defs);
         const v1_t_dt: qs.DType = if (row.split_gt1) .bfloat16 else row.out_dt;
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "N", .value = .{ .int = @intCast(N) } },
             .{ .name = "K", .value = .{ .int = @intCast(K) } },
             .{ .name = "T", .value = .{ .dtype = v1_t_dt } },
@@ -1509,7 +1510,7 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 133 graphs vs verbatim v1 + mu
         defer alloc.free(defs);
         const v1_ins = [_]qs.Tensor{ x, w, xs, ws };
         const v1_outs = [_]qs.Tensor{y1};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "N", .value = .{ .int = @intCast(N) } },
             .{ .name = "K", .value = .{ .int = @intCast(K) } },
             .{ .name = "FB", .value = .{ .int = @intCast(fb) } },
@@ -1568,7 +1569,7 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 133 graphs vs verbatim v1 + mu
         );
         defer alloc.free(defs);
         const v1_t_dt: qs.DType = if (row.split_gt1) .bfloat16 else row.out_dt;
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "N", .value = .{ .int = @intCast(N) } },
             .{ .name = "K", .value = .{ .int = @intCast(K) } },
             .{ .name = "T", .value = .{ .dtype = v1_t_dt } },
@@ -1670,7 +1671,7 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 133 graphs vs verbatim v1 + mu
             );
             defer alloc.free(defs);
             const v1_ins = [_]qs.Tensor{ xq0, wq, xs0, ws };
-            const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = row.out_dt } }};
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = row.out_dt } }};
             var c1 = try compileV1(alloc, &ctx, name, &.{ "xq", "wq", "xs", "ws" }, &.{"y"}, defs, v1_hint8_decode_narrow, &v1_ins, &v1_outs, &targs);
             defer c1.deinit(alloc);
             try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ tm * tn * tg_x, 1, 1 }, [3]u32{ tg_x, 1, 1 } });
@@ -1681,7 +1682,7 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 133 graphs vs verbatim v1 + mu
             );
             defer alloc.free(defs);
             const v1_ins = [_]qs.Tensor{ xq0, xs0, xq1.?, xs1.?, xq2.?, xs2.?, wq, ws };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "N0", .value = .{ .int = @intCast(row.bn) } },
                 .{ .name = "N01", .value = .{ .int = @intCast(row.bn * 2) } },
                 .{ .name = "T", .value = .{ .dtype = row.out_dt } },
@@ -1696,7 +1697,7 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 133 graphs vs verbatim v1 + mu
             );
             defer alloc.free(defs);
             const v1_ins = [_]qs.Tensor{ xq0, wq, xs0, ws };
-            const targs = [_]qs.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = row.out_dt } }};
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{.{ .name = "T", .value = .{ .dtype = row.out_dt } }};
             var c1 = try compileV1(alloc, &ctx, name, &.{ "xq", "wq", "xs", "ws" }, &.{"y"}, defs, v1_hint8_nax_narrow, &v1_ins, &v1_outs, &targs);
             defer c1.deinit(alloc);
             try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ tm * tn * tg_x, 1, 1 }, [3]u32{ tg_x, 1, 1 } });
@@ -1743,7 +1744,7 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 133 graphs vs verbatim v1 + mu
         defer alloc.free(defs);
         const v1_ins = [_]qs.Tensor{ x, wq, ws };
         const v1_outs = [_]qs.Tensor{y1};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = row.y_dt } },
             .{ .name = "MAX_M", .value = .{ .int = if (M <= 8) 8 else 16 } },
         };
@@ -1959,7 +1960,7 @@ test "gpu-pkg-e-parity: 5a hint8_moe modes 3 & 4 (all 9 graphs, FG=128/256, stag
             defer alloc.free(hdr);
             const v1_ins = [_]qs.Tensor{ xq, w, xs, ws, tiles, tcount, rmap };
             const v1_outs = [_]qs.Tensor{y1};
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = out_dt } },
                 .{ .name = "K", .value = .{ .int = @intCast(K) } },
                 .{ .name = "N", .value = .{ .int = @intCast(N) } },
@@ -2011,7 +2012,7 @@ test "gpu-pkg-e-parity: 5a hint8_moe modes 3 & 4 (all 9 graphs, FG=128/256, stag
 
             const v1_ins = [_]qs.Tensor{ x_rot, w, ws, inds };
             const v1_outs = [_]qs.Tensor{y1};
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "T", .value = .{ .dtype = out_dt } },
                 .{ .name = "K", .value = .{ .int = @intCast(K) } },
                 .{ .name = "N", .value = .{ .int = @intCast(N) } },
@@ -2086,7 +2087,7 @@ test "gpu-pkg-e-parity: 5b hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 36 grap
         defer alloc.free(defs);
         const v1_ins = [_]qs.Tensor{ x_rot, wq, ws };
         const v1_outs = [_]qs.Tensor{y1};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "BM", .value = .{ .int = @intCast(M) } },
             .{ .name = "B_BLK", .value = .{ .int = @intCast(b_blk) } },
             .{ .name = "XT", .value = .{ .dtype = x_dt } },
@@ -2142,7 +2143,7 @@ test "gpu-pkg-e-parity: 5b hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 36 grap
         defer alloc.free(defs);
         const v1_ins = [_]qs.Tensor{ x_rot, wq, ws };
         const v1_outs = [_]qs.Tensor{y1};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "BM", .value = .{ .int = @intCast(M) } },
             .{ .name = "B_BLK", .value = .{ .int = @intCast(b_blk) } },
             .{ .name = "XT", .value = .{ .dtype = x_dt } },
@@ -2202,7 +2203,7 @@ test "gpu-pkg-e-parity: 5b hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 36 grap
         defer alloc.free(defs);
         const v1_ins = [_]qs.Tensor{ x0, x1, x2, wq, ws };
         const v1_outs = [_]qs.Tensor{y1};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "BM", .value = .{ .int = @intCast(M) } },
             .{ .name = "B_BLK", .value = .{ .int = @intCast(b_blk) } },
             .{ .name = "N0", .value = .{ .int = @intCast(N0) } },
@@ -2271,7 +2272,7 @@ test "gpu-pkg-e-parity: 5c hint8_decode STEP 3, 8, 11, 18 (all 51 graphs)" {
         defer alloc.free(hdr);
         const v1_ins = [_]qs.Tensor{ x, wq, ws };
         const v1_outs = [_]qs.Tensor{y1};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "BM", .value = .{ .int = @intCast(M) } },
             .{ .name = "B_BLK", .value = .{ .int = @intCast(b_blk) } },
             .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(v1InvSqrtBits(b_blk))) } },
@@ -2321,7 +2322,7 @@ test "gpu-pkg-e-parity: 5c hint8_decode STEP 3, 8, 11, 18 (all 51 graphs)" {
         defer alloc.free(defs);
         const v1_ins = [_]qs.Tensor{ xq, wq, xs, ws };
         const v1_outs = [_]qs.Tensor{y1};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "BM", .value = .{ .int = @intCast(M) } },
             .{ .name = "TY", .value = .{ .dtype = out_dt } },
         };
@@ -2364,7 +2365,7 @@ test "gpu-pkg-e-parity: 5c hint8_decode STEP 3, 8, 11, 18 (all 51 graphs)" {
         defer alloc.free(hdr);
         const v1_ins = [_]qs.Tensor{ x_gu, wq, ws };
         const v1_outs = [_]qs.Tensor{y1};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "BM", .value = .{ .int = @intCast(M) } },
             .{ .name = "K", .value = .{ .int = 512 } },
             .{ .name = "XT", .value = .{ .dtype = x_dt } },
@@ -2418,7 +2419,7 @@ test "gpu-pkg-e-parity: 5c hint8_decode STEP 3, 8, 11, 18 (all 51 graphs)" {
             defer alloc.free(defs);
             const v1_ins = [_]qs.Tensor{ x_rot, w, scales, biases };
             const v1_outs = [_]qs.Tensor{y1};
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "BM", .value = .{ .int = @intCast(M) } },
                 .{ .name = "K_DIM", .value = .{ .int = @intCast(K) } },
                 .{ .name = "XT", .value = .{ .dtype = x_dt } },
@@ -2502,7 +2503,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
             defer alloc.free(defs);
             const v1_ins = [_]qs.Tensor{ x_rot, wq, ws, mask };
             const v1_outs = [_]qs.Tensor{ ov1, oi1 };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "BM", .value = .{ .int = @intCast(M) } },
                 .{ .name = "B_BLK", .value = .{ .int = @intCast(b_blk) } },
                 .{ .name = "HAS_MASK", .value = .{ .int = @intFromBool(has_mask) } },
@@ -2550,7 +2551,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
 
         const v1_ins = [_]qs.Tensor{ ov, oi };
         const v1_outs = [_]qs.Tensor{pm1};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "VOCAB", .value = .{ .int = @intCast(VOCAB) } },
             .{ .name = "NUM_TGS", .value = .{ .int = @intCast(NUM_TGS) } },
             .{ .name = "SHARDS", .value = .{ .int = @intCast(SHARDS) } },
@@ -2636,7 +2637,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
 
         const v1_ins = [_]qs.Tensor{ x_rot, wq_q4, ws_q4, mask };
         const v1_outs = [_]qs.Tensor{ ov1, oi1 };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "BM", .value = .{ .int = @intCast(M) } },
             .{ .name = "HAS_MASK", .value = .{ .int = @intFromBool(has_mask) } },
             .{ .name = "VOCAB", .value = .{ .int = @intCast(VOCAB) } },
@@ -2704,7 +2705,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
 
         const v1_ins = [_]qs.Tensor{ x_rot, wq_q4, ws_q4, mask };
         const v1_outs = [_]qs.Tensor{ ov1, oi1, om1, os1 };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "BM", .value = .{ .int = @intCast(M) } },
             .{ .name = "TOPK", .value = .{ .int = @intCast(TOPK) } },
             .{ .name = "HAS_MASK", .value = .{ .int = @intFromBool(has_mask) } },
@@ -2770,7 +2771,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
 
         const v1_ins = [_]qs.Tensor{ ov, oi, om, os };
         const v1_outs = [_]qs.Tensor{ id1, lp1 };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "TOPK", .value = .{ .int = @intCast(TOPK) } },
             .{ .name = "VOCAB", .value = .{ .int = @intCast(VOCAB) } },
             .{ .name = "NUM_TGS", .value = .{ .int = @intCast(NUM_TGS) } },
@@ -2855,7 +2856,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
         // Exact v1 grid (`src/w8a8/hint8_decode.zig:2002-2003`): (num_tgs * 128, 1, 1), tg (128, 1, 1).
         if (entry.is_w2a8) {
             const v1_ins = [_]qs.Tensor{ x_in, xs_sum_opt.?, wq_q2, ws_q2, wb_q2, mask };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "HAS_MASK", .value = .{ .int = @intFromBool(has_mask) } },
                 .{ .name = "VOCAB", .value = .{ .int = @intCast(VOCAB) } },
                 .{ .name = "NUM_TGS", .value = .{ .int = @intCast(NUM_TGS) } },
@@ -2877,7 +2878,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
             }
         } else {
             const v1_ins = [_]qs.Tensor{ x_in, wq_q2, ws_q2, wb_q2, mask };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "HAS_MASK", .value = .{ .int = @intFromBool(has_mask) } },
                 .{ .name = "VOCAB", .value = .{ .int = @intCast(VOCAB) } },
                 .{ .name = "NUM_TGS", .value = .{ .int = @intCast(NUM_TGS) } },
@@ -2941,7 +2942,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
 
         const v1_ins = [_]qs.Tensor{ ov, oi };
         const v1_outs = [_]qs.Tensor{id1};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "VOCAB", .value = .{ .int = @intCast(VOCAB) } },
             .{ .name = "NUM_TGS", .value = .{ .int = @intCast(NUM_TGS) } },
         };
@@ -3041,7 +3042,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
                 @intFromBool(is_row), mode_defs,
             });
             defer alloc.free(hdr);
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "VOCAB", .value = .{ .int = @intCast(VOCAB) } },
                 .{ .name = "NUM_TGS", .value = .{ .int = @intCast(NUM_TGS) } },
                 .{ .name = "TOP_K_P1", .value = .{ .int = @intCast(TOPK_P1) } },
@@ -3136,7 +3137,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
         defer alloc.free(hdr);
         const v1_ins = [_]qs.Tensor{x};
         const v1_outs = [_]qs.Tensor{ xr1, xq1, xs1 };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "H_BLK", .value = .{ .int = @intCast(h_blk) } },
             .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(v1InvSqrtBits(h_blk))) } },
             .{ .name = "OT", .value = .{ .dtype = out_dt } },
@@ -3608,7 +3609,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
 
         const v1_ins = [_]qs.Tensor{ x, w, inds };
         const v1_outs = [_]qs.Tensor{out_y};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "IND_T", .value = .{ .dtype = .uint32 } },
             .{ .name = "INTER", .value = .{ .int = @intCast(INTER) } },
             .{ .name = "K", .value = .{ .int = @intCast(K) } },
@@ -3655,7 +3656,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
 
         const v1_ins = [_]qs.Tensor{ act, w_dn, inds, scores, shared, gate_t };
         const v1_outs = [_]qs.Tensor{out_y};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "IND_T", .value = .{ .dtype = .uint32 } },
             .{ .name = "ST", .value = .{ .dtype = .float32 } },
             .{ .name = "K_OUT", .value = .{ .int = @intCast(KO) } },
@@ -3705,7 +3706,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         const eps_bits: u32 = @bitCast(@as(f32, 1e-6));
         const v1_ins = [_]qs.Tensor{ j_out, st, nk, nq, nc, po, pi };
         const v1_outs = [_]qs.Tensor{ sgv, gvn };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "HC", .value = .{ .int = @intCast(HC) } },
             .{ .name = "HIDDEN", .value = .{ .int = @intCast(H) } },
             .{ .name = "EPS_BITS", .value = .{ .int = @as(i32, @bitCast(eps_bits)) } },
@@ -3740,7 +3741,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         fillSignTable(sgn);
         const v1_ins = [_]qs.Tensor{ x, sgn };
         const v1_outs = [_]qs.Tensor{ q, s, xr };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "K", .value = .{ .int = @intCast(K) } },
             .{ .name = "H", .value = .{ .int = 256 } },
             .{ .name = "B", .value = .{ .int = 256 } },
@@ -3773,7 +3774,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         fillF16Rand(x, 8500, 2.0);
         const v1_ins = [_]qs.Tensor{x};
         const v1_outs = [_]qs.Tensor{xr};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "H_BLK", .value = .{ .int = 128 } },
             .{ .name = "INVB", .value = .{ .int = @as(i32, @bitCast(v1InvSqrtBits(128))) } },
             .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
@@ -3813,7 +3814,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         defer alloc.free(defs);
         const v1_ins = [_]qs.Tensor{ x, w, xs, ws };
         const v1_outs = [_]qs.Tensor{y};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "N", .value = .{ .int = @intCast(N) } },
             .{ .name = "K", .value = .{ .int = @intCast(K) } },
             .{ .name = "FB", .value = .{ .int = 256 } },
@@ -3852,7 +3853,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         defer alloc.free(defs);
         const v1_ins = [_]qs.Tensor{ x, wq, ws };
         const v1_outs = [_]qs.Tensor{y};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "MAX_M", .value = .{ .int = 8 } },
         };
@@ -3903,7 +3904,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         defer alloc.free(hdr);
         const v1_ins = [_]qs.Tensor{ xq, w, xs, ws, tiles, tcount, rmap };
         const v1_outs = [_]qs.Tensor{y};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "K", .value = .{ .int = @intCast(K) } },
             .{ .name = "N", .value = .{ .int = @intCast(N) } },
@@ -3945,7 +3946,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         fillExpertInds(inds, E, 8903);
         const v1_ins = [_]qs.Tensor{ x_rot, w, ws, inds };
         const v1_outs = [_]qs.Tensor{y};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "K", .value = .{ .int = @intCast(K) } },
             .{ .name = "N", .value = .{ .int = @intCast(N) } },
@@ -3983,7 +3984,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         fillPosF32Rand(ws, 9002, 0.02);
         const v1_ins = [_]qs.Tensor{ x_rot, wq, ws };
         const v1_outs = [_]qs.Tensor{y};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "BM", .value = .{ .int = 1 } },
             .{ .name = "B_BLK", .value = .{ .int = 256 } },
             .{ .name = "XT", .value = .{ .dtype = .bfloat16 } },
@@ -4022,7 +4023,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         fillBf16Rand(biases, 9103, 0.04);
         const v1_ins = [_]qs.Tensor{ x_rot, w, scales, biases };
         const v1_outs = [_]qs.Tensor{y};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "BM", .value = .{ .int = 1 } },
             .{ .name = "K_DIM", .value = .{ .int = @intCast(K) } },
             .{ .name = "XT", .value = .{ .dtype = .bfloat16 } },
@@ -4071,7 +4072,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         defer alloc.free(hdr);
         const v1_ins = [_]qs.Tensor{ xq, xs_sum, wq_q2, ws_q2, wb_q2, mask };
         const v1_outs = [_]qs.Tensor{ ov, oi };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "HAS_MASK", .value = .{ .int = 0 } },
             .{ .name = "VOCAB", .value = .{ .int = @intCast(VOCAB) } },
             .{ .name = "NUM_TGS", .value = .{ .int = @intCast(NUM_TGS) } },
