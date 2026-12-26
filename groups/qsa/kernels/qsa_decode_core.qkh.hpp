@@ -633,11 +633,6 @@ struct QsaDecodePartsCore {
         float l_acc = 0.0f;
         float4 acc_lo = float4(0.0f);
         float4 acc_hi = float4(0.0f);
-        bool poison =
-            qs_is_nonfinite_f32(qf_lo.x) | qs_is_nonfinite_f32(qf_lo.y) |
-            qs_is_nonfinite_f32(qf_lo.z) | qs_is_nonfinite_f32(qf_lo.w) |
-            qs_is_nonfinite_f32(qf_hi.x) | qs_is_nonfinite_f32(qf_hi.y) |
-            qs_is_nonfinite_f32(qf_hi.z) | qs_is_nonfinite_f32(qf_hi.w);
 
         if constexpr (!Loader::kHasTree) {
         const int kL = Loader::resolve_k_len(p, row);
@@ -701,7 +696,6 @@ struct QsaDecodePartsCore {
                     const uint slot_idx = (uint)(lane >> 2u);
                     const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
                     const float y = lane_valid ? total : -INFINITY;
-                    poison |= (lane_valid & qs_is_nonfinite_f32(y));
                     float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
                     bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                     bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
@@ -768,7 +762,6 @@ struct QsaDecodePartsCore {
                     const uint slot_idx = (uint)(lane >> 2u);
                     const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
                     const float y = lane_valid ? total : -INFINITY;
-                    poison |= (lane_valid & qs_is_nonfinite_f32(y));
                     float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
                     bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                     bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
@@ -979,7 +972,6 @@ struct QsaDecodePartsCore {
                         const uint slot_idx = (uint)(lane >> 2u);
                         const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
                         const float y = lane_valid ? total : -INFINITY;
-                        poison |= (lane_valid & qs_is_nonfinite_f32(y));
                         float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
                         bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                         bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
@@ -1032,7 +1024,6 @@ struct QsaDecodePartsCore {
                         const uint slot_idx = (uint)(lane >> 2u);
                         const bool lane_valid = (((tok_mask >> slot_idx) & 1u) != 0u) && (jb + (int)slot_idx < j_hi);
                         const float y = lane_valid ? total : -INFINITY;
-                        poison |= (lane_valid & qs_is_nonfinite_f32(y));
                         float bm = metal::max(y, metal::simd_shuffle_xor(y, ushort(4)));
                         bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                         bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
@@ -1066,7 +1057,12 @@ struct QsaDecodePartsCore {
             }
         }
 
-        if (metal::simd_any(poison)) {
+        const bool q_nf =
+            qs_is_nonfinite_f32(qf_lo.x) | qs_is_nonfinite_f32(qf_lo.y) |
+            qs_is_nonfinite_f32(qf_lo.z) | qs_is_nonfinite_f32(qf_lo.w) |
+            qs_is_nonfinite_f32(qf_hi.x) | qs_is_nonfinite_f32(qf_hi.y) |
+            qs_is_nonfinite_f32(qf_hi.z) | qs_is_nonfinite_f32(qf_hi.w);
+        if (metal::simd_any(q_nf) || qs_is_nonfinite_f32(m_acc) || qs_is_nonfinite_f32(l_acc)) {
             m_acc = qs_qnan_f32();
             l_acc = qs_qnan_f32();
         }

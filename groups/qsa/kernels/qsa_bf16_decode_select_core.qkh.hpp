@@ -774,12 +774,8 @@ struct SparseDecodePartsCore {
 
         float qf[8];
         Loader::load_q_vec8(b, q_base, q_s3, q_vec, lane, qf);
-        bool poison = false;
 #pragma clang loop unroll(full)
-        for (int d = 0; d < 8; ++d) {
-            qf[d] *= scale_log2e;
-            poison |= qs_is_nonfinite_f32(qf[d]);
-        }
+        for (int d = 0; d < 8; ++d) qf[d] *= scale_log2e;
 
         float m_acc = -3.0e38f;
         float l_acc = 0.0f;
@@ -843,7 +839,6 @@ struct SparseDecodePartsCore {
                 const float total = ::qs_qsa_served_detail::reduce8(part, lane);
                 const bool lane_valid = tok_ok[lane >> 2] && (jb + int(lane >> 2) < j_hi);
                 const float y = lane_valid ? total : -INFINITY;
-                poison |= (lane_valid & qs_is_nonfinite_f32(y));
                 float bm = metal::max(y, simd_shuffle_xor(y, 4));
                 bm = metal::max(bm, simd_shuffle_xor(bm, 8));
                 bm = metal::max(bm, simd_shuffle_xor(bm, 16));
@@ -868,7 +863,10 @@ struct SparseDecodePartsCore {
             }
         }
 
-        if (metal::simd_any(poison)) {
+        bool q_nf = false;
+#pragma clang loop unroll(full)
+        for (int d = 0; d < 8; ++d) q_nf |= qs_is_nonfinite_f32(qf[d]);
+        if (metal::simd_any(q_nf) || qs_is_nonfinite_f32(m_acc) || qs_is_nonfinite_f32(l_acc)) {
             m_acc = qs_qnan_f32();
             l_acc = qs_qnan_f32();
         }

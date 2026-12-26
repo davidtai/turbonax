@@ -144,7 +144,6 @@ struct Dflash2AttnPartCore {
 
         float row_max = -1e30f;
         float row_sum = 0.0f;
-        uint poison = 0u;
 
         for (int k0i = kbeg; k0i < kend; k0i += BK) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -204,7 +203,6 @@ struct Dflash2AttnPartCore {
                     vis_ = is_causal ? (diff_ >= 0 && diff_ < window) : (abs(diff_) < window); \
                 }                                                                        \
                 const float s_ = vis_ ? ((SC_).thread_elements()[(E_)] * qscale) : -INFINITY; \
-                poison |= (vis_ & qs_is_nonfinite_f32(s_)) ? 1u : 0u;                    \
                 (SC_).thread_elements()[(E_)] = s_;                                      \
                 tile_max = max(tile_max, s_);                                            \
             }
@@ -254,9 +252,7 @@ struct Dflash2AttnPartCore {
 #undef DF2_PV_MMA
         }
 
-        poison |= simd_shuffle_xor(poison, ushort(1));
-        poison |= simd_shuffle_xor(poison, ushort(8));
-        if (poison != 0u) {
+        if (qs_is_nonfinite_f32(row_max) || qs_is_nonfinite_f32(row_sum)) {
             row_max = qs_qnan_f32();
             row_sum = qs_qnan_f32();
         }

@@ -457,10 +457,10 @@ test "gpu-attn-nonfinite: Family 4 attention split-merge and softmax propagate N
         defer allocator.free(base_sp);
         for (base_sp) |b| try std.testing.expect(!isBf16NonFinite(b));
 
-        // Poison own key `kb` at kvh=0, tok=2 (causally masked for fm=0,1; visible for fm=2,3).
+        // Poison own key `kb` at kvh=0, tok=2 with NaN (causally masked for fm=0,1; visible for fm=2,3).
         const kb_idx: usize = (0 * ql + 2) * d + 7;
         const kb_saved = kb.hostSlice(u16).?[kb_idx];
-        kb.hostSlice(u16).?[kb_idx] = BF16_POS_INF;
+        kb.hostSlice(u16).?[kb_idx] = BF16_QNAN;
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
@@ -472,7 +472,7 @@ test "gpu-attn-nonfinite: Family 4 attention split-merge and softmax propagate N
         // fm=0, head=0..7 MUST be bit-identical; fm=2, head=0..7 MUST be non-finite; kvh=1 (head=8..15) bit-identical!
         for (0..8) |h| {
             try std.testing.expectEqualSlices(u16, base_sp[(0 * hq + h) * d .. (0 * hq + h + 1) * d], got_sp[(0 * hq + h) * d .. (0 * hq + h + 1) * d]);
-            try expectRowNonFinite(got_sp, (2 * hq + h) * d, d, "Dflash2AttnPartSp kb=+Inf");
+            try expectRowNonFinite(got_sp, (2 * hq + h) * d, d, "Dflash2AttnPartSp kb=NaN");
         }
         for (8..16) |h| {
             try std.testing.expectEqualSlices(u16, base_sp[(2 * hq + h) * d .. (2 * hq + h + 1) * d], got_sp[(2 * hq + h) * d .. (2 * hq + h + 1) * d]);
@@ -492,8 +492,25 @@ test "gpu-attn-nonfinite: Family 4 attention split-merge and softmax propagate N
         kb.hostSlice(u16).?[kb_idx] = kb_saved;
         const got_sk = out_sk.hostSlice(u16).?;
         for (0..8) |h| {
-            try expectRowNonFinite(got_sk, (2 * hq + h) * d, d, "Dflash2AttnSplitK+Merge kb=+Inf");
+            try expectRowNonFinite(got_sk, (2 * hq + h) * d, d, "Dflash2AttnSplitK+Merge kb=NaN");
         }
+
+        // Also verify positive score +Inf overflow (q > 0, kb = +Inf) propagates non-finite in single-pass!
+        const q_pos_idx: usize = (0 * ql + 2) * d + 7;
+        const q_pos_saved = q.hostSlice(u16).?[q_pos_idx];
+        q.hostSlice(u16).?[q_pos_idx] = 0x3F80; // +1.0 bf16
+        kb.hostSlice(u16).?[kb_idx] = BF16_POS_INF;
+        meta.hostSlice(i32).?[3] = 64;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try dflash2.dispatch.encodeAttnPartSpWithPso(&enc, pso_sp, .{ .q_len = ql, .cap = cap, .splits = 1, .is_causal = true }, q, kb, vb, k_ctx, v_ctx, meta, out_sp);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        q.hostSlice(u16).?[q_pos_idx] = q_pos_saved;
+        kb.hostSlice(u16).?[kb_idx] = kb_saved;
+        try expectRowNonFinite(out_sp.hostSlice(u16).?, (2 * hq + 0) * d, d, "Dflash2AttnPartSp kb=+Inf q=+1");
     }
 
     std.debug.print("[GPU-ATTN-NONFINITE] all Family 4 attention split-merge & softmax non-finite cases PASS\n", .{});
