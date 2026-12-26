@@ -56,12 +56,12 @@ struct PleGateNormJoinedLoader {
     static QS_DEVICE QS_FORCEINLINE constexpr uint eps_bits() { return (uint)TNX_HC_EPS_BITS; }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> loadKey(QS_CONST_REF(Bindings) b, size_t off) {
-        return *(const device metal::vec<bfloat, 4>*)(b.qs__op_j_out + off);
+    static QS_DEVICE QS_FORCEINLINE const device qs_bf16* keyBase(QS_CONST_REF(Bindings) b) {
+        return b.qs__op_j_out;
     }
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> loadVal(QS_CONST_REF(Bindings) b, size_t off) {
-        return *(const device metal::vec<bfloat, 4>*)(b.qs__op_j_out + off);
+    static QS_DEVICE QS_FORCEINLINE const device qs_bf16* valBase(QS_CONST_REF(Bindings) b) {
+        return b.qs__op_j_out;
     }
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE float loadPrevInj(QS_CONST_REF(Bindings), size_t) { return 0.0f; }
@@ -82,8 +82,17 @@ struct PleGateNormJoinedStore {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void storeGv(QS_CONST_REF(Bindings) b, size_t off, metal::vec<bfloat, 4> gv4, float4) {
-        *(device metal::vec<bfloat, 4>*)(b.qs__op_gv + off) = gv4;
+    static QS_DEVICE QS_FORCEINLINE void storeGvPair(
+        QS_CONST_REF(Bindings) b,
+        size_t stream_off,
+        size_t k_loc,
+        metal::vec<bfloat, 4> gv0,
+        metal::vec<bfloat, 4> gv1,
+        const thread float4&,
+        const thread float4&
+    ) {
+        *(device metal::vec<bfloat, 4>*)(b.qs__op_gv + stream_off + k_loc) = gv0;
+        *(device metal::vec<bfloat, 4>*)(b.qs__op_gv + stream_off + k_loc + 4ul) = gv1;
     }
 #endif
 };
@@ -126,28 +135,6 @@ struct PleDilatedConvAddServedLoaderImpl {
     static QS_DEVICE QS_FORCEINLINE qs_u32 mapRow(QS_CONST_REF(Bindings), qs_u32 b_idx) { return b_idx; }
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE qs_u32 forkBaseT(QS_CONST_REF(Bindings), qs_u32, qs_u32 t) { return t; }
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> loadTap(
-        QS_CONST_REF(Bindings) b,
-        qs_u32,
-        qs_u32,
-        qs_u32,
-        qs_u32 c_tot_v,
-        qs_u32 state_len_v,
-        qs_u32,
-        qs_u32 dilation_v,
-        qs_u32 c0,
-        qs_u32 t,
-        qs_u32,
-        qs_u32 k
-    ) {
-        const qs_u32 idx = t + k * dilation_v;
-        if (idx < state_len_v) {
-            return loadPrev(b, (size_t)idx * (size_t)c_tot_v + (size_t)c0);
-        }
-        const qs_u32 g_t = idx - state_len_v;
-        return *(const device metal::vec<bfloat, 4>*)(b.qs__op_gvn + (size_t)g_t * (size_t)c_tot_v + (size_t)c0);
-    }
 #endif
 };
 
@@ -243,23 +230,6 @@ struct PleMath {
         const bfloat sig_bf = bfloat(1.0f / (1.0f + metal::exp(-c_f)));
         return bfloat(c_f * float(sig_bf));
     }
-
-    template <qs_u32 kFixedK, typename StepFn>
-    static QS_DEVICE QS_FORCEINLINE float4 accumulate_k(qs_u32 k_size, StepFn step) {
-        float4 acc = float4(0.0f);
-        if constexpr (kFixedK > 0u) {
-#pragma clang loop unroll(full)
-            for (qs_u32 k = 0u; k < kFixedK; ++k) acc = step(k, acc);
-        } else {
-            if (k_size == 4u) {
-#pragma clang loop unroll(full)
-                for (qs_u32 k = 0u; k < 4u; ++k) acc = step(k, acc);
-            } else {
-                for (qs_u32 k = 0u; k < k_size; ++k) acc = step(k, acc);
-            }
-        }
-        return acc;
-    }
 };
 
 template <qs_u32 kFixedK>
@@ -267,14 +237,9 @@ struct PleConvWeightCache {
     template <typename Bindings>
     QS_DEVICE QS_FORCEINLINE void preload(QS_CONST_REF(Bindings), qs_u32) {}
 
-    template <typename Bindings>
-    QS_DEVICE QS_FORCEINLINE float4 load(QS_CONST_REF(Bindings) b, qs_u32 c0, qs_u32 k_size, qs_u32 k) const {
-        return float4(
-            qs_bf16_to_f32(b.qs__op_conv_w[((size_t)c0 + 0ul) * (size_t)k_size + (size_t)k]),
-            qs_bf16_to_f32(b.qs__op_conv_w[((size_t)c0 + 1ul) * (size_t)k_size + (size_t)k]),
-            qs_bf16_to_f32(b.qs__op_conv_w[((size_t)c0 + 2ul) * (size_t)k_size + (size_t)k]),
-            qs_bf16_to_f32(b.qs__op_conv_w[((size_t)c0 + 3ul) * (size_t)k_size + (size_t)k])
-        );
+    template <int R, typename Bindings>
+    QS_DEVICE QS_FORCEINLINE float tap(QS_CONST_REF(Bindings) b, qs_u32 c0, qs_u32 k_size, qs_u32 k) const {
+        return qs_bf16_to_f32(b.qs__op_conv_w[((size_t)c0 + (size_t)R) * (size_t)k_size + (size_t)k]);
     }
 };
 
@@ -293,9 +258,12 @@ struct PleConvWeightCache<4u> {
         cw3 = float4(*(const device metal::vec<bfloat, 4>*)(b.qs__op_conv_w + ((size_t)c0 + 3ul) * 4ul));
     }
 
-    template <typename Bindings>
-    QS_DEVICE QS_FORCEINLINE float4 load(QS_CONST_REF(Bindings), qs_u32, qs_u32, qs_u32 k) const {
-        return float4(cw0[k], cw1[k], cw2[k], cw3[k]);
+    template <int R, typename Bindings>
+    QS_DEVICE QS_FORCEINLINE float tap(QS_CONST_REF(Bindings), qs_u32, qs_u32, qs_u32 k) const {
+        if constexpr (R == 0) return cw0[k];
+        else if constexpr (R == 1) return cw1[k];
+        else if constexpr (R == 2) return cw2[k];
+        else return cw3[k];
     }
 };
 #endif
@@ -339,11 +307,12 @@ struct PleGateNormJoinedCore {
         const size_t k_loc = (size_t)sgid * 256ul + (size_t)lane * 8ul;
         const size_t stream_off = ((size_t)m_idx * (size_t)hc_cnt + (size_t)s_idx) * (size_t)hidden;
         const size_t nw_off = (size_t)s_idx * (size_t)hidden;
+        const size_t j_row = (size_t)m_idx * (size_t)((hc_cnt + 1u) * hidden);
         const size_t key_off = Loader::kHasJoined
-            ? ((size_t)m_idx * (size_t)((hc_cnt + 1u) * hidden) + (size_t)s_idx * (size_t)hidden)
+            ? (j_row + (size_t)s_idx * (size_t)hidden)
             : stream_off;
         const size_t val_off = Loader::kHasJoined
-            ? ((size_t)m_idx * (size_t)((hc_cnt + 1u) * hidden) + (size_t)hc_cnt * (size_t)hidden)
+            ? (j_row + (size_t)hc_cnt * (size_t)hidden)
             : ((size_t)m_idx * (size_t)hidden);
 
         threadgroup float* red_k = (threadgroup float*)smem_raw;
@@ -351,16 +320,15 @@ struct PleGateNormJoinedCore {
         threadgroup float* red_dot = red_q + TNX_PLE_NSG;
         threadgroup float* red_gv = red_dot + TNX_PLE_NSG;
 
-        constexpr bool kAlwaysLive = !Loader::kDynamicShapes;
-        const bool live = kAlwaysLive || (sgid < nb_stream);
+        const bool live = !Loader::kDynamicShapes || (sgid < nb_stream);
 
         float4 kf0 = float4(0.0f), kf1 = float4(0.0f);
         float4 qf0 = float4(0.0f), qf1 = float4(0.0f);
         float sum_sq_k = 0.0f;
         float sum_sq_q = 0.0f;
         if (live) {
-            const vec<bfloat, 4> k0 = Loader::loadKey(b, key_off + k_loc);
-            const vec<bfloat, 4> k1 = Loader::loadKey(b, key_off + k_loc + 4ul);
+            const vec<bfloat, 4> k0 = *(const device vec<bfloat, 4>*)(Loader::keyBase(b) + key_off + k_loc);
+            const vec<bfloat, 4> k1 = *(const device vec<bfloat, 4>*)(Loader::keyBase(b) + key_off + k_loc + 4ul);
             vec<bfloat, 4> s0 = *(const device vec<bfloat, 4>*)(b.qs__op_stream_in + stream_off + k_loc);
             vec<bfloat, 4> s1 = *(const device vec<bfloat, 4>*)(b.qs__op_stream_in + stream_off + k_loc + 4ul);
             if constexpr (Loader::kHasWrite) {
@@ -431,12 +399,12 @@ struct PleGateNormJoinedCore {
         const float g_signed = metal::sqrt(g_abs) * g_sgn;
         const float g_sig = float(bfloat(1.0f / (1.0f + metal::exp(-g_signed))));
 
-        vec<bfloat, 4> gv0 = vec<bfloat, 4>(bfloat(0.0f));
-        vec<bfloat, 4> gv1 = vec<bfloat, 4>(bfloat(0.0f));
         float sum_sq_gv = 0.0f;
+        vec<bfloat, 4> gv1;
+        vec<bfloat, 4> gv0;
         if (live) {
-            const vec<bfloat, 4> v0 = Loader::loadVal(b, val_off + k_loc);
-            const vec<bfloat, 4> v1 = Loader::loadVal(b, val_off + k_loc + 4ul);
+            const vec<bfloat, 4> v0 = *(const device vec<bfloat, 4>*)(Loader::valBase(b) + val_off + k_loc);
+            const vec<bfloat, 4> v1 = *(const device vec<bfloat, 4>*)(Loader::valBase(b) + val_off + k_loc + 4ul);
 #pragma clang loop unroll(full)
             for (int r = 0; r < 4; ++r) {
                 const bfloat b0 = bfloat(g_sig * float(v0[r]));
@@ -446,8 +414,7 @@ struct PleGateNormJoinedCore {
                 sum_sq_gv = metal::fma(float(b0), float(b0), sum_sq_gv);
                 sum_sq_gv = metal::fma(float(b1), float(b1), sum_sq_gv);
             }
-            Store::storeGv(b, stream_off + k_loc, gv0, qf0);
-            Store::storeGv(b, stream_off + k_loc + 4ul, gv1, qf1);
+            Store::storeGvPair(b, stream_off, k_loc, gv0, gv1, qf0, qf1);
         }
 
         sum_sq_gv = simd_sum(sum_sq_gv);
@@ -526,15 +493,36 @@ struct PleDilatedConvAddCore {
             wcache.preload(b, c0);
             const qs_u32 dr = Loader::forkBaseT(b, b_idx, t);
 
-            const float4 acc = PleMath::accumulate_k<Loader::kFixedK>(k_size, [&](qs_u32 k, float4 a) __attribute__((always_inline)) -> float4 {
-                const vec<bfloat, 4> xv = Loader::loadTap(b, b_idx, s_row, s_len, c_tot, state_len, k_size, dilation, c0, t, dr, k);
-                const float4 w = wcache.load(b, c0, k_size, k);
-                a[0] = metal::fma(float(xv[0]), w[0], a[0]);
-                a[1] = metal::fma(float(xv[1]), w[1], a[1]);
-                a[2] = metal::fma(float(xv[2]), w[2], a[2]);
-                a[3] = metal::fma(float(xv[3]), w[3], a[3]);
-                return a;
-            });
+            float4 acc = float4(0.0f);
+            if constexpr (Loader::kFixedK > 0u) {
+#pragma clang loop unroll(full)
+                for (qs_u32 k = 0u; k < Loader::kFixedK; ++k) {
+                    vec<bfloat, 4> xv;
+                    if constexpr (!Loader::kDynamicShapes) {
+                        const qs_u32 idx = t + k * dilation;
+                        if (idx < state_len) {
+                            xv = Loader::loadPrev(b, (size_t)idx * (size_t)c_tot + (size_t)c0);
+                        } else {
+                            const qs_u32 g_t = idx - state_len;
+                            xv = *(const device vec<bfloat, 4>*)(b.qs__op_gvn + (size_t)g_t * (size_t)c_tot + (size_t)c0);
+                        }
+                    } else {
+                        xv = Loader::loadTap(b, b_idx, s_row, s_len, c_tot, state_len, k_size, dilation, c0, t, dr, k);
+                    }
+                    acc[0] = metal::fma(float(xv[0]), wcache.template tap<0>(b, c0, k_size, k), acc[0]);
+                    acc[1] = metal::fma(float(xv[1]), wcache.template tap<1>(b, c0, k_size, k), acc[1]);
+                    acc[2] = metal::fma(float(xv[2]), wcache.template tap<2>(b, c0, k_size, k), acc[2]);
+                    acc[3] = metal::fma(float(xv[3]), wcache.template tap<3>(b, c0, k_size, k), acc[3]);
+                }
+            } else {
+                for (qs_u32 k = 0u; k < k_size; ++k) {
+                    const vec<bfloat, 4> xv = Loader::loadTap(b, b_idx, s_row, s_len, c_tot, state_len, k_size, dilation, c0, t, dr, k);
+                    acc[0] = metal::fma(float(xv[0]), wcache.template tap<0>(b, c0, k_size, k), acc[0]);
+                    acc[1] = metal::fma(float(xv[1]), wcache.template tap<1>(b, c0, k_size, k), acc[1]);
+                    acc[2] = metal::fma(float(xv[2]), wcache.template tap<2>(b, c0, k_size, k), acc[2]);
+                    acc[3] = metal::fma(float(xv[3]), wcache.template tap<3>(b, c0, k_size, k), acc[3]);
+                }
+            }
 
             const size_t row_off = ((size_t)b_idx * (size_t)s_len + (size_t)t) * (size_t)c_tot + (size_t)c0;
             const vec<bfloat, 4> gv4 = *(const device vec<bfloat, 4>*)(b.qs__op_gv + row_off);

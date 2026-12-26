@@ -48,19 +48,19 @@ struct PleGateNormExtLoaderImpl {
     static QS_DEVICE QS_FORCEINLINE uint eps_bits() { return tnx_fc_ple_eps_bits; }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> loadKey(QS_CONST_REF(Bindings) b, size_t off) {
+    static QS_DEVICE QS_FORCEINLINE const device qs_bf16* keyBase(QS_CONST_REF(Bindings) b) {
         if constexpr (kJoined) {
-            return *(const device metal::vec<bfloat, 4>*)(b.qs__op_j_out + off);
+            return b.qs__op_j_out;
         } else {
-            return *(const device metal::vec<bfloat, 4>*)(b.qs__op_key_in + off);
+            return b.qs__op_key_in;
         }
     }
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> loadVal(QS_CONST_REF(Bindings) b, size_t off) {
+    static QS_DEVICE QS_FORCEINLINE const device qs_bf16* valBase(QS_CONST_REF(Bindings) b) {
         if constexpr (kJoined) {
-            return *(const device metal::vec<bfloat, 4>*)(b.qs__op_j_out + off);
+            return b.qs__op_j_out;
         } else {
-            return *(const device metal::vec<bfloat, 4>*)(b.qs__op_val_in + off);
+            return b.qs__op_val_in;
         }
     }
     template <typename Bindings>
@@ -104,11 +104,23 @@ struct PleGateNormV2Store {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void storeGv(QS_CONST_REF(Bindings) b, size_t off, metal::vec<bfloat, 4> gv4, float4 qf) {
-        metal::vec<bfloat, 4> sgv;
+    static QS_DEVICE QS_FORCEINLINE void storeGvPair(
+        QS_CONST_REF(Bindings) b,
+        size_t stream_off,
+        size_t k_loc,
+        metal::vec<bfloat, 4> gv0,
+        metal::vec<bfloat, 4> gv1,
+        const thread float4& qf0,
+        const thread float4& qf1
+    ) {
+        metal::vec<bfloat, 4> sgv0, sgv1;
 #pragma clang loop unroll(full)
-        for (int r = 0; r < 4; ++r) sgv[r] = bfloat(qf[r] + float(gv4[r]));
-        *(device metal::vec<bfloat, 4>*)(b.qs__op_stream_gv + off) = sgv;
+        for (int r = 0; r < 4; ++r) {
+            sgv0[r] = bfloat(qf0[r] + float(gv0[r]));
+            sgv1[r] = bfloat(qf1[r] + float(gv1[r]));
+        }
+        *(device metal::vec<bfloat, 4>*)(b.qs__op_stream_gv + stream_off + k_loc) = sgv0;
+        *(device metal::vec<bfloat, 4>*)(b.qs__op_stream_gv + stream_off + k_loc + 4ul) = sgv1;
     }
 #endif
 };
