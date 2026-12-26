@@ -418,11 +418,11 @@ pub const ATTN_PREFILL_QKV_PREP_BF16_BUNDLE: qs.KernelBundle = .{
 };
 
 /// Single-dispatch dense-prefill Q/K/V split + QK-norm + partial RoPE(64) + KV-append
-/// writing BF16 `oq [1, 16, S, 256]` and BF16 `ok`/`ov [1, 2, kv_cap, 256]` (`S = 64..65536`).
-pub fn encodeAttnPrefillQkvPrepBf16(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
+/// writing BF16 `oq [1, 16, S, 256]` and BF16 `ok`/`ov [1, 2, kv_cap, 256]` (`S = 64..65536`),
+/// using a caller-supplied precompiled pipeline (validated by `ATTN_PREFILL_QKV_PREP_BF16_CONTRACT`).
+pub fn encodeAttnPrefillQkvPrepBf16WithPso(
     enc: *qs.Encoder,
+    pso: qs.Pipeline,
     spec: AttnPrefillQkvPrepBf16Spec,
 ) prep.DispatchError!prep.DispatchResult {
     if (!std.math.isFinite(spec.rope_theta) or spec.rope_theta <= 0.0 or
@@ -446,9 +446,6 @@ pub fn encodeAttnPrefillQkvPrepBf16(
         .kv_write_off = spec.kv_write_off,
     };
     const v = try op_contract.validate(&ATTN_PREFILL_QKV_PREP_BF16_CONTRACT, .metal, &facts, opts);
-
-    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    const pso = try cache.getOrCompileBundle(dev, ATTN_PREFILL_QKV_PREP_BF16_BUNDLE);
     if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
 
     const p: graphs.AttnPrefillQkvPrepBf16Params = .{
@@ -496,6 +493,19 @@ pub fn encodeAttnPrefillQkvPrepBf16(
             .static_tg_memory_bytes = 512,
         },
     };
+}
+
+/// Single-dispatch dense-prefill Q/K/V split + QK-norm + partial RoPE(64) + KV-append
+/// writing BF16 `oq [1, 16, S, 256]` and BF16 `ok`/`ov [1, 2, kv_cap, 256]` (`S = 64..65536`).
+pub fn encodeAttnPrefillQkvPrepBf16(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: AttnPrefillQkvPrepBf16Spec,
+) prep.DispatchError!prep.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const pso = try cache.getOrCompileBundle(dev, ATTN_PREFILL_QKV_PREP_BF16_BUNDLE);
+    return encodeAttnPrefillQkvPrepBf16WithPso(enc, pso, spec);
 }
 
 test "qsa/attn_prefill_qkv_prep: contract accepts joined qkvi & direct KV cache write and refuses OOB/small S/bad stride/misalignment" {

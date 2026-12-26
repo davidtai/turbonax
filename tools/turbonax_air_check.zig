@@ -2212,7 +2212,6 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_pf_red_dir.metal",
         .file_mut = "air_moe_pf_red_mut.metal",
     },
-<<<<<<< HEAD
     // Proof 44: oQ4e Dense SDPA Plan 1 Combine 4-way D=256 Split (`AttnOq4eDenseSdpaCombineCore` + `AttnDenseSdpaPlan1CombineHook`, 0 stack allocas).
     .{
         .name = "qsa_oq4e_dense_sdpa_p1_combine_bf16",
