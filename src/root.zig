@@ -79,6 +79,7 @@ pub const pack = struct {
 /// The int8 GEMM formats of docs/int8-formats.md on the host, to the bit (`HINT8`, names, the H<h> rotation, the F
 /// quantizer, the R, B and B/R folds, the arm list), and their float64 study with planted controls (src/w8a8/).
 pub const w8a8_block_f64 = @import("w8a8_block_f64");
+pub const dense_rf_v1_refusal = @import("dense_rf_v1_refusal.zig");
 /// MLX's fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/).
 pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
 /// The 32-column GEMM (src/narrow/).
@@ -176,31 +177,54 @@ fn dims(x: mlx.mlx_array, w: mlx.mlx_array) error{TurboNaxBadShape}!Dims {
     return .{ .m = xs[0], .n = ws[0], .k = xs[1] };
 }
 
+fn mlxDTypeToRfRefusal(dt: mlx.mlx_dtype) dense_rf_v1_refusal.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        .int8 => .int8,
+        .int32 => .int32,
+        else => .other,
+    };
+}
+
+fn mlxArrayToRfDesc(arr: mlx.mlx_array, buf: *[8]i32) dense_rf_v1_refusal.ArrayDesc {
+    const sh = mlx.getShape(arr);
+    const n = @min(sh.len, buf.len);
+    for (0..n) |i| buf[i] = @intCast(sh[i]);
+    return .{
+        .shape = buf[0..n],
+        .dtype = mlxDTypeToRfRefusal(mlx.mlx_array_dtype(arr)),
+    };
+}
+
 /// Why `gemmWith` refuses a call, or null when it takes it.
+/// Delegates directly to `src/dense_rf_v1_refusal.zig` so v1 runtime and host refusal parity share one source.
 pub fn refusal(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: ?mlx.mlx_array, ws: ?mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    const d = dims(x, w) catch return "x and w must be [M, K] and [N, K]";
-    if (d.m < 1 or d.n < 1) return "M and N must be at least 1";
-    if (d.k < 64 or @rem(d.k, 64) != 0 or d.k > max_k) return "K must be a multiple of 64 from 64 to 65536";
-    if (cfg.mode != 0 and cfg.mode != 1) return "the config's mode must be 0 or 1";
-    if (cfg.fold != 0) return "a fold config goes through gemmI8Block";
-    if (cfg.bm < 16 or cfg.bn < 16 or cfg.nsg < 1 or cfg.swz < 0 or cfg.swz > 8 or cfg.bk < 16 or cfg.split < 1 or cfg.split > 16) return "the config is out of range";
-    if (@rem(d.k, cfg.split) != 0 or @rem(@divTrunc(d.k, cfg.split), 64) != 0) return "K / split must be a multiple of 64";
-    if (cfg.mode == 1 and @rem(@divTrunc(d.k, cfg.split), cfg.bk) != 0) return "K / split must be a multiple of the config's slice depth";
-    if (gemmThreadgroups(cfg, d.m, d.n, noDeadTgEnabled()) * cfg.split * cfg.nsg * 32 > std.math.maxInt(c_int)) return "the grid is too large";
-    if (@as(i64, d.m) * cfg.split > std.math.maxInt(c_int)) return "M x split is too large";
-    if (cfg.split > 1 and @as(i64, d.m) * d.n > std.math.maxInt(c_int) - 256) return "M x N is too large for split-K";
-    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
-    const want: mlx.mlx_dtype = if (kind == .int8) .int8 else .bfloat16;
-    if (mlx.mlx_array_dtype(x) != want or mlx.mlx_array_dtype(w) != want) return "x and w must be int8 (gemmI8) or bf16 (gemmBf16)";
-    if (kind == .int8) {
-        const a = xs orelse return "gemmI8 needs xs and ws";
-        const b = ws orelse return "gemmI8 needs xs and ws";
-        const sa = mlx.getShape(a);
-        const sb = mlx.getShape(b);
-        if (sa.len != 1 or sa[0] != d.m or sb.len != 1 or sb[0] != d.n) return "xs must be [M] and ws [N]";
-        if (mlx.mlx_array_dtype(a) != .float32 or mlx.mlx_array_dtype(b) != .float32) return "xs and ws must be f32";
-    }
-    return null;
+    var xb: [8]i32 = undefined;
+    var wb: [8]i32 = undefined;
+    var xsb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return dense_rf_v1_refusal.refusalGemmMode01(
+        if (kind == .int8) .int8 else .bf16,
+        .{
+            .mode = @intCast(cfg.mode),
+            .fold = @intCast(cfg.fold),
+            .bm = @intCast(cfg.bm),
+            .bn = @intCast(cfg.bn),
+            .nsg = @intCast(cfg.nsg),
+            .bk = @intCast(cfg.bk),
+            .swz = @intCast(cfg.swz),
+            .two = cfg.two,
+            .split = @intCast(cfg.split),
+        },
+        mlxArrayToRfDesc(x, &xb),
+        mlxArrayToRfDesc(w, &wb),
+        if (xs) |a| mlxArrayToRfDesc(a, &xsb) else null,
+        if (ws) |b| mlxArrayToRfDesc(b, &wsb) else null,
+        mlxDTypeToRfRefusal(out),
+        noDeadTgEnabled(),
+    );
 }
 
 /// The threadgroups of one K slice of a launch (the grid padded to whole tile groups or blocks, as gemm.metal reads
@@ -351,7 +375,7 @@ var reduce_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 fn reduceKernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_kern_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
-    const slot = &reduce_kernels[@intFromEnum(kind)];
+    const slot = &reduce_kernels[@backingInt(kind)];
     if (slot.*) |kern| return kern;
     const a = std.heap.c_allocator;
     const i8k = kind == .int8;

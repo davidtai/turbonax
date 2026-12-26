@@ -578,6 +578,32 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_refusal_grid_test.step);
     step.dependOn(&run_refusal_grid_test.step);
 
+    const f4_rf_v1_refusal_mod = b.createModule(.{
+        .root_source_file = b.path("src/dense_rf_v1_refusal.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const f4_rf_refusal_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/f4_rf_refusal_parity_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "refusal_grid", .module = refusal_grid_mod },
+            .{ .name = "dense_rf_v1_refusal", .module = f4_rf_v1_refusal_mod },
+            .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
+        },
+    });
+    const run_f4_rf_refusal_parity = b.addRunArtifact(addStrictTest(b, .{
+        .name = "turbonax-f4-rf-refusal-parity-test",
+        .root_module = f4_rf_refusal_parity_mod,
+        .filters = v2_filters,
+    }));
+    const f4_rf_refusal_parity_step = b.step("f4-rf-refusal-parity-test", "Run F4-A dense_int8 RF host v1-vs-v2 refusal-parity grid tests");
+    f4_rf_refusal_parity_step.dependOn(&run_f4_rf_refusal_parity.step);
+    v2_step.dependOn(&run_f4_rf_refusal_parity.step);
+    step.dependOn(&run_f4_rf_refusal_parity.step);
+
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{
         "python3",
@@ -1167,6 +1193,49 @@ pub fn build(b: *std.Build) void {
     const run_dense_int8_gpu = b.addRunArtifact(dense_int8_gpu_abba_test);
     run_dense_int8_gpu.has_side_effects = true;
     gpu_dense_int8_gate_step.dependOn(&run_dense_int8_gpu.step);
+
+    const f4_rf_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_f4_rf_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    f4_rf_gate_mod.addAnonymousImport("v1_gemm_metal", .{
+        .root_source_file = b.path("src/kernels/gemm.metal"),
+    });
+    f4_rf_gate_mod.addAnonymousImport("v1_mpp_metal", .{
+        .root_source_file = b.path("groups/common/mpp.metal"),
+    });
+    const f4_rf_gpu_parity_test = addStrictTest(b, .{
+        .name = "turbonax-f4-rf-parity",
+        .root_module = f4_rf_gate_mod,
+        .filters = &.{"gpu-f4-rf-parity:"},
+    });
+    const f4_rf_gpu_abba_test = addStrictTest(b, .{
+        .name = "turbonax-f4-rf-abba",
+        .root_module = f4_rf_gate_mod,
+        .filters = &.{"gpu-f4-rf-abba:"},
+    });
+    const install_f4_rf_parity = b.addInstallArtifact(f4_rf_gpu_parity_test, .{});
+    const install_f4_rf_abba = b.addInstallArtifact(f4_rf_gpu_abba_test, .{});
+    const gpu_f4_rf_compile_step = b.step("gpu-f4-rf-compile", "Compile F4-A dense_int8 RF GPU parity and A/B/B/A gate");
+    gpu_f4_rf_compile_step.dependOn(&install_f4_rf_parity.step);
+    gpu_f4_rf_compile_step.dependOn(&install_f4_rf_abba.step);
+
+    const gpu_f4_rf_parity_step = b.step("gpu-f4-rf-parity", "Run F4-A dense_int8 RF 16-graph GPU 0-ULP parity + code mutants (no timing)");
+    const run_f4_rf_parity = b.addRunArtifact(f4_rf_gpu_parity_test);
+    run_f4_rf_parity.has_side_effects = true;
+    gpu_f4_rf_parity_step.dependOn(&run_f4_rf_parity.step);
+
+    const gpu_f4_rf_gate_step = b.step("gpu-f4-rf-gate", "Run F4-A dense_int8 RF real-caller paired A/B/B/A speed gate");
+    const run_f4_rf_abba = b.addRunArtifact(f4_rf_gpu_abba_test);
+    run_f4_rf_abba.has_side_effects = true;
+    gpu_f4_rf_gate_step.dependOn(&run_f4_rf_abba.step);
 
     const bf16_lmhead_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_bf16_lmhead_gate.zig"),

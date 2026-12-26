@@ -6,6 +6,8 @@ pub const graphs = @import("graphs.zig");
 pub const dense_fold = @import("dense_fold.zig");
 pub const dense_narrow = @import("dense_narrow.zig");
 pub const dense_splitk = @import("dense_splitk.zig");
+pub const rf_graphs = @import("rf_graphs.zig");
+pub const rf_dispatch = @import("rf_dispatch.zig");
 
 pub const DenseFoldSchedule = dense_fold.DenseFoldSchedule;
 pub const DenseFoldSpec = dense_fold.DenseFoldSpec;
@@ -26,9 +28,19 @@ pub const encodeDenseSplitKReduce = dense_splitk.encodeDenseSplitKReduce;
 pub const DenseFoldSplitKAndReduceResult = dense_splitk.DenseFoldSplitKAndReduceResult;
 pub const encodeDenseFoldSplitKAndReduce = dense_splitk.encodeDenseFoldSplitKAndReduce;
 
+pub const GemmMode01Tile = rf_dispatch.GemmMode01Tile;
+pub const GemmMode01Meta = rf_dispatch.GemmMode01Meta;
+pub const GemmMode01Spec = rf_dispatch.GemmMode01Spec;
+pub const encodeGemmMode01 = rf_dispatch.encodeGemmMode01;
+pub const encodeGemmMode01WithPso = rf_dispatch.encodeGemmMode01WithPso;
+pub const makeGemmMode01FnConstants = rf_dispatch.makeGemmMode01FnConstants;
+pub const gemmSliceThreadgroups = rf_dispatch.gemmSliceThreadgroups;
+
 test {
     _ = graphs;
     _ = dense_fold;
     _ = dense_narrow;
     _ = dense_splitk;
+    _ = rf_graphs;
+    _ = rf_dispatch;
 }
