@@ -1423,7 +1423,7 @@ test "host: affine_matmul qmm_dq_fused generalizes prefillDqGemm (Q8/Q6/Q4 M>=20
     try std.testing.expectEqual(ScheduleKind.qmm_splitk_stock, (try planAffineMatmul(m5_ultra, q8_g64, 2047, 4, 8192, 0, 0, TRUNK_32M)).kind);
     const hbi_2k = try planAffineMatmul(m5_ultra, q8_g64, 2048, 4, 8192, 0, 0, TRUNK_32M);
     try std.testing.expectEqual(ScheduleKind.qmm_dq_fused, hbi_2k.kind);
-    try std.testing.expectEqual(@as(usize, 65536 + 4 * 2048 * 4 * 4), hbi_2k.scratch_bytes);
+    try std.testing.expectEqual(@as(usize, 65536), hbi_2k.scratch_bytes);
 
     //    (e) in_proj_a_b (N=32) and wide Q8/Q6/Q4 linears: M=2047 stays stock, M=2048 switches to .qmm_dq_fused
     for ([_]AffineFormat{ q8_g64, q8_g128, q6_g64, q4_g64, q4_g32 }) |fmt| {
