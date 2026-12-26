@@ -1231,6 +1231,7 @@ test "dflash2: fail-closed domain, alignment, and alias checks" {
     try std.testing.expectError(error.BufferTooSmall, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, rk_pos, dummyTensor(53, 0, 2 * 63 * 128, .bfloat16), rk_vr));
     try std.testing.expectError(error.UnsupportedDtype, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, rk_pos, dummyTensor(53, 0, 2 * 64 * 128, .float32), rk_vr));
     try std.testing.expectError(error.UnalignedBuffer, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, dummyTensor(52, 2, 2, .int32), rk_kr, rk_vr));
+    const rk_kv_full = dummyTensor(55, 0, 64 * 512, .bfloat16);
     try std.testing.expectError(error.AliasedOutput, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, rk_pos, rk_kr, rk_kr));
-    try std.testing.expectError(error.AliasedOutput, validateKvNormRopeRing(.{ .b_len = 8, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv, rk_kn, rk_pos, rk_kv, rk_vr));
+    try std.testing.expectError(error.AliasedOutput, validateKvNormRopeRing(.{ .b_len = 64, .write_start = 0, .ring_cap = 64, .eps = 1e-6, .rope_theta = 10_000.0 }, rk_kv_full, rk_kn, rk_pos, rk_kv_full, rk_vr));
 }

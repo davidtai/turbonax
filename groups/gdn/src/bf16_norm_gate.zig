@@ -384,6 +384,56 @@ pub fn encodeBf16GdnNormGateStridedZ(
     return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
 }
 
+/// Single-owner routing rule selecting `encodeBf16GdnNormGateStridedZ` vs `encodeBf16GdnNormGate`.
+/// Measured on M5 Ultra (`-Dmicrobench`, jobs 1927 & 1942):
+///   - Joined / strided `z` (`z_off != 0` or `z_stride != hv * head_dim`, e.g. joined `qkvz`
+///     with `z_stride=12288, z_off=8192`): `-16.3%` to `-59.3%` faster across `M = 1..16384`
+///     (eliminates `stridedSliceCopyBf16` + barrier). Always uses strided-Z.
+///   - Contiguous standalone `z` (`z_off == 0` and `z_stride == hv * head_dim`): slower at
+///     `M=128 (+1.6%)`, `M=512 (+4.9%)`, `M=1024 (+11.0%)`, `M=2048 (+10.3%)`, `M=4096 (+9.5..11.6%)`.
+///     Stays on `encodeBf16GdnNormGate` at every `M`.
+pub fn shouldUseStridedZNormGate(z_stride: u32, z_off: u32, hv: u32, head_dim: u32) bool {
+    const dense_cols: u64 = @as(u64, hv) * @as(u64, head_dim);
+    return z_off != 0 or @as(u64, z_stride) != dense_cols;
+}
+
+/// Single-owner auto router: dispatches strided/joined `z_buf` to `encodeBf16GdnNormGateStridedZ`
+/// and contiguous standalone `z_buf` to `encodeBf16GdnNormGate` per `shouldUseStridedZNormGate`.
+pub fn encodeBf16GdnNormGateAuto(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Bf16GdnNormGateStridedZSpec,
+) common.DispatchError!common.DispatchResult {
+    const facts: op_contract.Facts(Bf16GdnNormGateStridedZArg) = .init(.{
+        .y_in = spec.y_in.facts(),
+        .z_buf = spec.z_buf.facts(),
+        .norm_w = spec.norm_w.facts(),
+        .y_out = spec.y_out.facts(),
+    });
+    const v = try op_contract.validate(&BF16_GDN_NORM_GATE_STRIDED_Z_CONTRACT, .metal, &facts, .{
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    });
+    if (shouldUseStridedZNormGate(v.dims.z_stride, v.dims.z_off, v.dims.hv, v.dims.head_dim)) {
+        return encodeBf16GdnNormGateStridedZ(dev, cache, enc, spec);
+    }
+    const shape3 = [3]i32{ @intCast(v.dims.m_rows), @intCast(v.dims.hv), @intCast(v.dims.head_dim) };
+    var y3 = try qs.Tensor.initContiguous(spec.y_in.mtlBuf(), spec.y_in.byteOffset(), spec.y_in.hostPtr(), &shape3, .bfloat16);
+    y3.owner = spec.y_in.owner;
+    var z3 = try qs.Tensor.initContiguous(spec.z_buf.mtlBuf(), spec.z_buf.byteOffset(), spec.z_buf.hostPtr(), &shape3, .bfloat16);
+    z3.owner = spec.z_buf.owner;
+    var o3 = try qs.Tensor.initContiguous(spec.y_out.mtlBuf(), spec.y_out.byteOffset(), spec.y_out.hostPtr(), &shape3, .bfloat16);
+    o3.owner = spec.y_out.owner;
+    return encodeBf16GdnNormGate(dev, cache, enc, .{
+        .y_in = y3,
+        .z_in = z3,
+        .norm_w = spec.norm_w,
+        .y_out = o3,
+        .eps = spec.eps,
+    });
+}
+
 test "gdn/bf16_norm_gate: comptime ABI slots and fail-closed contract" {
     const root = graphs.graph_gdn_bf16_norm_gate_bf16.single;
     try std.testing.expectEqual(@as(u32, 0), comptime common.bufSlot(root, "y_in"));
@@ -519,4 +569,9 @@ test "gdn/bf16_norm_gate_strided_z: comptime ABI slots and fail-closed contract"
         error.InvalidDType,
         op_contract.validate(&BF16_GDN_NORM_GATE_STRIDED_Z_CONTRACT, .metal, &bad_dt, .{ .z_off = 8192, .eps = 1e-6 }),
     );
+
+    // Single-owner routing rule: joined/strided Z -> true; contiguous standalone Z -> false.
+    try std.testing.expect(shouldUseStridedZNormGate(12288, 8192, 32, 128));
+    try std.testing.expect(shouldUseStridedZNormGate(8192, 0, 32, 128));
+    try std.testing.expect(!shouldUseStridedZNormGate(4096, 0, 32, 128));
 }

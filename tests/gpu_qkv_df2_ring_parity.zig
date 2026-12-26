@@ -83,17 +83,19 @@ fn verifyQkvPrepOracleCpuF64(
     const hk: usize = 2;
     const hd: usize = 256;
     const half_rd: usize = 32;
-    const log_theta_f64: f64 = @log(@as(f64, rope_theta));
+    // Match `QsaAttnPrefillQkvPrepQuantCore` / `v1_attn_qkv_prep31` exact f32 `exp2/log2` RoPE angle arithmetic.
+    const inv_half_dim_f32: f32 = 1.0 / @as(f32, @floatFromInt(half_rd));
+    const log2_theta_f32: f32 = @log2(rope_theta);
 
     for (0..seq_len) |t| {
-        const pos_f64: f64 = @as(f64, @floatFromInt(offset + @as(i32, @intCast(t))));
+        const pos_f32: f32 = @floatFromInt(offset + @as(i32, @intCast(t)));
         var cs: [half_rd]f64 = undefined;
         var sn: [half_rd]f64 = undefined;
         for (0..half_rd) |d| {
-            const inv_freq = @exp(-(@as(f64, @floatFromInt(d)) / @as(f64, @floatFromInt(half_rd))) * log_theta_f64);
-            const ang = pos_f64 * inv_freq;
-            cs[d] = @cos(ang);
-            sn[d] = @sin(ang);
+            const inv_freq_f32: f32 = @exp2(-@as(f32, @floatFromInt(d)) * inv_half_dim_f32 * log2_theta_f32);
+            const ang_f32: f32 = pos_f32 * inv_freq_f32;
+            cs[d] = @as(f64, @cos(ang_f32));
+            sn[d] = @as(f64, @sin(ang_f32));
         }
 
         // Verify Q heads: RMSNorm + partial RoPE(64)
@@ -121,7 +123,17 @@ fn verifyQkvPrepOracleCpuF64(
                     normed[d];
                 const ref_bf = f32ToBf16(@floatCast(ref_f64));
                 const got_bf = oq[dst_base + d];
-                if (bf16UlpDiff(got_bf, ref_bf) > 1) {
+                // Orthogonal RoPE rotation can cancel O(1) terms near 0 where 1 f32 trig ULP (~1e-5)
+                // spans >1 BF16 ULP of the tiny residual; bound rotated dims by exact input scale.
+                const pair_scale: f64 = if (d < half_rd)
+                    @abs(normed[d]) + @abs(normed[d + half_rd])
+                else if (d < 2 * half_rd)
+                    @abs(normed[d - half_rd]) + @abs(normed[d])
+                else
+                    0.0;
+                const got_f64: f64 = @as(f64, bf16ToF32(got_bf));
+                const trig_eps: f64 = 1e-4 * pair_scale;
+                if (bf16UlpDiff(got_bf, ref_bf) > 1 and @abs(got_f64 - ref_f64) > trig_eps) {
                     std.debug.print(
                         "[qkv-prep-bf16 oracle Q] S={d} t={d} h={d} d={d} got=0x{x:0>4} ({d}) ref=0x{x:0>4} ({d})\n",
                         .{ seq_len, t, h, d, got_bf, bf16ToF32(got_bf), ref_bf, bf16ToF32(ref_bf) },
@@ -159,7 +171,15 @@ fn verifyQkvPrepOracleCpuF64(
                     normed[d];
                 const ref_bf = f32ToBf16(@floatCast(ref_f64));
                 const got_bf = ok[kv_dst + d];
-                if (bf16UlpDiff(got_bf, ref_bf) > 1) {
+                const pair_scale: f64 = if (d < half_rd)
+                    @abs(normed[d]) + @abs(normed[d + half_rd])
+                else if (d < 2 * half_rd)
+                    @abs(normed[d - half_rd]) + @abs(normed[d])
+                else
+                    0.0;
+                const got_f64: f64 = @as(f64, bf16ToF32(got_bf));
+                const trig_eps: f64 = 1e-4 * pair_scale;
+                if (bf16UlpDiff(got_bf, ref_bf) > 1 and @abs(got_f64 - ref_f64) > trig_eps) {
                     std.debug.print(
                         "[qkv-prep-bf16 oracle K] S={d} t={d} hk={d} d={d} got=0x{x:0>4} ref=0x{x:0>4}\n",
                         .{ seq_len, t, h, d, got_bf, ref_bf },
@@ -451,37 +471,22 @@ test "gpu-qkv-df2-ring-parity: Part A AttnPrefillQkvPrepBf16 0-ULP + f64 oracle 
                 var cb = try c.beginCommandBuffer(false);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
-                const p: qsa.graphs.AttnPrefillQkvPrepBf16Params = .{
-                    .seq_len = s_u32,
+                _ = try qsa.attn_prefill_qkv_prep.encodeAttnPrefillQkvPrepBf16WithPso(&enc, pso, .{
+                    .q_proj = mc.qkvi,
+                    .k_proj = mc.qkvi,
+                    .v_proj = mc.qkvi,
+                    .q_norm = mc.qn,
+                    .k_norm = mc.kn,
+                    .oq = mc.oq,
+                    .ok = mc.ok,
+                    .ov = mc.ov,
                     .offset = offset,
-                    .rope_dims = 64,
                     .rope_theta = rope_theta,
                     .eps = eps,
-                    .hq = 16,
-                    .hk = 2,
-                    .q_s1 = 9856,
-                    .q_s2 = 1,
-                    .k_s1 = 9856,
-                    .k_s2 = 1,
                     .k_col_off = 8192,
-                    .v_s1 = 9856,
-                    .v_s2 = 1,
                     .v_col_off = 8704,
-                    .kv_cap = kv_cap,
                     .kv_write_off = kv_off,
-                };
-                const total_tgs: u32 = 2 * s_u32 + ((s_u32 + 1) >> 1);
-                try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
-                try enc.setTensor(mc.qkvi, 0);
-                try enc.setTensor(mc.qkvi, 1);
-                try enc.setTensor(mc.qkvi, 2);
-                try enc.setTensor(mc.qn, 3);
-                try enc.setTensor(mc.kn, 4);
-                try enc.setTensor(mc.oq, 5);
-                try enc.setTensor(mc.ok, 6);
-                try enc.setTensor(mc.ov, 7);
-                try enc.setValue(qsa.graphs.AttnPrefillQkvPrepBf16Params, &p, 8);
-                try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ total_tgs, 1, 1 }, .{ 256, 1, 1 });
+                });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -751,21 +756,22 @@ test "gpu-qkv-df2-ring-parity: Part B DFlash2 kv_norm_rope circular-ring Store 0
                 var cb = try c.beginCommandBuffer(false);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
-                const log_theta: f32 = @floatCast(@log(@as(f64, rope_theta)));
-                const p: dflash2.dispatch.KvNormRopeRingParams = .{
-                    .eps_bits = @bitCast(eps),
-                    .log_theta_bits = @bitCast(log_theta),
-                    .write_start = write_start,
-                    .ring_cap = ring_cap,
-                };
-                try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
-                try enc.setTensor(mc.kv, 0);
-                try enc.setTensor(mc.k_norm, 1);
-                try enc.setTensor(mc.pos_arr, 2);
-                try enc.setTensor(mc.k_ring, 3);
-                try enc.setTensor(mc.v_ring, 4);
-                try enc.setValue(dflash2.dispatch.KvNormRopeRingParams, &p, 5);
-                try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, .{ 1, b_len, 2 * dflash2.graphs.SUPPORTED_HKV }, .{ 32, 1, 1 });
+                try dflash2.encodeKvNormRopeRingWithPso(
+                    &enc,
+                    pso,
+                    .{
+                        .b_len = b_len,
+                        .write_start = write_start,
+                        .ring_cap = ring_cap,
+                        .eps = eps,
+                        .rope_theta = rope_theta,
+                    },
+                    mc.kv,
+                    mc.k_norm,
+                    mc.pos_arr,
+                    mc.k_ring,
+                    mc.v_ring,
+                );
                 enc.end();
                 _ = try cb.commitAndWait();
             }
