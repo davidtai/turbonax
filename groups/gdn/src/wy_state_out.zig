@@ -388,5 +388,5 @@ test "gdn/wy_state_out: comptime ABI slots and fail-closed contract" {
     huge_nc.set(.a, common.makeFakeFacts(&.{ 1, 32, huge_nc_i, 64, 64 }, .bfloat16, 5));
     huge_nc.set(.g_cum, common.makeFakeFacts(&.{ 1, 32, huge_nc_i, 64 }, .float32, 6));
     huge_nc.set(.y, common.makeFakeFacts(&.{ 1, huge_s, 32, 128 }, .bfloat16, 7));
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &huge_nc, {}));
+    try std.testing.expectError(error.ElementLimitExceeded, op_contract.validate(&WY_STATE_OUT_CONTRACT, .metal, &huge_nc, {}));
 }

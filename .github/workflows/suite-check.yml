@@ -35,3 +35,4 @@ jobs:
       - run: bash scripts/test-build-dir-watch.sh
       - run: zig build test --summary all
       - run: zig build suite-check -Dsuite --summary all
+      - run: zig build gpu-gates-compile -Dsuite --summary all
