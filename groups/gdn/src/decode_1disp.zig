@@ -427,7 +427,7 @@ pub fn encodeDecode1DispStridedWithPso(
     const grid: [3]u32 = .{ 1, SUPPORTED_HV / 2, v.dims.batch };
     const tg: [3]u32 = .{ SIMD_WIDTH, 32, 1 };
 
-    try enc.bindPipeline(v.ticket(), pso);
+    try fusion.params.bindSpecialized(root, enc, v.ticket(), pso, &p);
     try enc.setTensorReadOnly(spec.qkv, comptime common.bufSlot(root, "qkv"));
     try enc.setTensorReadOnly(spec.a_in, comptime common.bufSlot(root, "a_in"));
     try enc.setTensorReadOnly(spec.b_in, comptime common.bufSlot(root, "b_in"));
@@ -443,7 +443,6 @@ pub fn encodeDecode1DispStridedWithPso(
     try enc.setTensor(spec.x_rot, comptime common.bufSlot(root, "x_rot"));
     try enc.setTensor(spec.conv_out, comptime common.bufSlot(root, "conv_out"));
     try enc.setTensor(spec.state_out, comptime common.bufSlot(root, "state_out"));
-    try enc.setValue(graphs.Decode1DispParams, &p, comptime common.paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{ .graph_name = common.graphNameFromBundle(bundle), .grid = grid, .tg = tg, .metrics = metrics };
 }
@@ -486,10 +485,30 @@ pub fn prewarmDecode1DispTl1Fc(
     if (!std.math.isFinite(eps) or eps <= 0.0) return error.InvalidShape;
     const bundle = try bundleForTl(1);
     const fc = try buildDecode1DispTl1FnConstants(key);
-    return cache.getOrCompileBundleFc(dev, bundle, &fc);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
+    return pso;
 }
 
+/// Encodes unspecialized runtime-Params `GdnDecode1DispCore` (`tl=1` or `tl=8`).
 pub fn encodeDecode1DispStrided(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Decode1DispSpec,
+) common.DispatchError!common.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const qkv_rc = try extract2dOr3d(spec.qkv.facts());
+    const tl = try op_contract.checkedPosDimU32(qkv_rc.rows);
+    const bundle = try bundleForTl(tl);
+    const pso = try cache.getOrCompileBundle(dev, bundle);
+    return encodeDecode1DispStridedWithPso(enc, pso, spec);
+}
+
+/// Fail-closed request-path dispatch for `GdnDecode1DispCore`: at `tl == 1` requires the
+/// prewarmed specialized pipeline (`Error.PipelineNotPrepared` on miss; never falls back);
+/// at `tl == 8` uses runtime-kept `tl8`.
+pub fn encodeDecode1DispStridedFc(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -512,7 +531,7 @@ pub fn encodeDecode1DispStrided(
             .eps_bits = @bitCast(spec.eps),
         };
         const fc = try buildDecode1DispTl1FnConstants(key);
-        break :blk cache.findBundleFc(dev, bundle, &fc) orelse try cache.getOrCompileBundle(dev, bundle);
+        break :blk try cache.requireBundleFc(dev, bundle, &fc);
     } else try cache.getOrCompileBundle(dev, bundle);
     return encodeDecode1DispStridedWithPso(enc, pso, spec);
 }

@@ -1051,7 +1051,7 @@ pub const graph_gdn_norm_gate_rot_bf16: tree.Graph = .{
                 .store = &node_gdn_ngr_bf16_store,
             },
             makeMapSlots(&TILES_NGR, VT_BF16, VT_BF16),
-        ),
+        ).withFnConstParams(&.{ "hv", "z_off", "z_stride", "eps_bits" }),
     },
 };
 
@@ -1627,7 +1627,7 @@ pub const graph_gdn_bf16_norm_gate_bf16: tree.Graph = .{
                 .store = &node_gdn_bf16_norm_gate_store,
             },
             makeMapSlots(&TILES_REPLAY, VT_BF16, VT_BF16),
-        ),
+        ).withFnConstParams(&.{ "hv", "head_dim" }),
     },
 };
 

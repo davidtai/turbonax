@@ -317,7 +317,7 @@ pub fn encodeLaneTail(
     const tg = [3]u32{ TAIL_SG * 32, 1, 1 };
     const root = graphs.graph_attn_lane_tail_d256_bf16.single;
     const ticket = v.ticket();
-    try common.bindPipeline(enc, ticket, compiled);
+    try common.bindPipelineFc(enc, ticket, compiled, &fc);
     try enc.setTensorReadOnly(bufs.q, comptime common.bufSlot(root, "q"));
     try enc.setTensorReadOnly(bufs.k, comptime common.bufSlot(root, "k"));
     try enc.setTensorReadOnly(bufs.v, comptime common.bufSlot(root, "v"));
@@ -419,7 +419,7 @@ pub fn encodeLaneMerge(
     const tg = [3]u32{ 32, 1, 1 };
     const root = graphs.graph_attn_lane_merge_d256_bf16.single;
     const ticket = v.ticket();
-    try common.bindPipeline(enc, ticket, compiled);
+    try common.bindPipelineFc(enc, ticket, compiled, &fc);
     try enc.setTensorReadOnly(bufs.poa, comptime common.bufSlot(root, "poa"));
     try enc.setTensorReadOnly(bufs.pma, comptime common.bufSlot(root, "pma"));
     try enc.setTensorReadOnly(bufs.pla, comptime common.bufSlot(root, "pla"));

@@ -1693,7 +1693,7 @@ pub fn build(b: *std.Build) void {
     run_qsa_decode_batched_speed.has_side_effects = true;
     gpu_qsa_decode_batched_speed_step.dependOn(&run_qsa_decode_batched_speed.step);
 
-    // Function-constant specialization 0-ULP GPU parity & zero-request-compile proof (Ranks 1, 3, 6)
+    // Function-constant specialization 0-ULP GPU parity, fail-closed refusal, and zero-request-compile proof (Tier 1 + Tier 2)
     const fn_const_parity_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_fn_const_parity.zig"),
         .target = target,
@@ -1703,7 +1703,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_quant", .module = quant_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
             .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
         },
     });
@@ -1714,7 +1717,7 @@ pub fn build(b: *std.Build) void {
     });
     const gpu_fn_const_compile_step = b.step("gpu-fn-const-compile", "Compile function-constant 0-ULP parity test without touching GPU");
     gpu_fn_const_compile_step.dependOn(&b.addInstallArtifact(fn_const_parity_test, .{}).step);
-    const gpu_fn_const_parity_step = b.step("gpu-fn-const-parity", "Run function-constant 0-ULP GPU parity and zero-request-compile proof (Ranks 1, 3, 6)");
+    const gpu_fn_const_parity_step = b.step("gpu-fn-const-parity", "Run function-constant 0-ULP GPU parity and fail-closed proof (Tier 1 + Tier 2)");
     const run_fn_const_parity = b.addRunArtifact(fn_const_parity_test);
     run_fn_const_parity.has_side_effects = true;
     gpu_fn_const_parity_step.dependOn(&run_fn_const_parity.step);

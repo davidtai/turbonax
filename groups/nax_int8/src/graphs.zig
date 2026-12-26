@@ -5027,7 +5027,7 @@ fn q2U32Param(comptime name: []const u8) c.OperandDecl {
     return .{ .name = name, .spec = .scalar_u32, .required = true };
 }
 
-fn makeQ2MapGraph(
+fn makeQ2MapGraphWithFnConsts(
     comptime id: []const u8,
     comptime loader_sym: []const u8,
     comptime store_sym: []const u8,
@@ -5038,6 +5038,7 @@ fn makeQ2MapGraph(
     comptime smem_bytes: u32,
     comptime in_vt: c.ValueType,
     comptime out_vt: c.ValueType,
+    comptime fn_const_params: []const []const u8,
 ) tree.Graph {
     const tiles = [_]c.TileShape{.{ .m = 1, .n = 64, .k = SUPPORTED_K_OUT }};
     const slots: tree.MapSlotContracts = .{
@@ -5137,9 +5138,24 @@ fn makeQ2MapGraph(
                 METAL_ONLY_BACKEND,
                 .{ .in = &loader_node, .store = &store_node },
                 slots,
-            ),
+            ).withFnConstParams(fn_const_params),
         },
     };
+}
+
+fn makeQ2MapGraph(
+    comptime id: []const u8,
+    comptime loader_sym: []const u8,
+    comptime store_sym: []const u8,
+    comptime core_sym: []const u8,
+    comptime in_ops: []const c.OperandDecl,
+    comptime out_ops: []const c.OperandDecl,
+    comptime core_ops: []const c.OperandDecl,
+    comptime smem_bytes: u32,
+    comptime in_vt: c.ValueType,
+    comptime out_vt: c.ValueType,
+) tree.Graph {
+    return makeQ2MapGraphWithFnConsts(id, loader_sym, store_sym, core_sym, in_ops, out_ops, core_ops, smem_bytes, in_vt, out_vt, &.{});
 }
 
 pub const graph_nax_int8_hint8_to_q2_g64 = makeQ2MapGraph(
@@ -5193,6 +5209,7 @@ pub const graph_nax_int8_q2_g64_nax_smallm_lse1_f16 = makeQ2MapGraph(
     VT_F32,
 );
 
+// Kept runtime-Params: M5 Ultra Tier-2 proof measured zero gain for Q2 Pass-1 (gemv_top32 & nax_smallm).
 pub const graph_nax_int8_q2_g64_gemv_top32_bm1_lse0_f16 = makeQ2MapGraph("nax_int8_q2_g64_gemv_top32_bm1_lse0_f16", "Q2G64GemvBm1Lse0Loader", "Q2G64Pass1Store", "Q2G64GemvTop32Core", &q2_p1_in_ops, &q2_p1_out_lse0, &q2_gemv_core_ops, Q2_GEMV_BM1_SMEM_BYTES, VT_F16, VT_F32);
 pub const graph_nax_int8_q2_g64_gemv_top32_bm1_lse1_f16 = makeQ2MapGraph("nax_int8_q2_g64_gemv_top32_bm1_lse1_f16", "Q2G64GemvBm1Lse1Loader", "Q2G64Pass1Store", "Q2G64GemvTop32Core", &q2_p1_in_ops, &q2_p1_out_lse1, &q2_gemv_core_ops, Q2_GEMV_BM1_SMEM_BYTES, VT_F16, VT_F32);
 pub const graph_nax_int8_q2_g64_gemv_top32_bm2_lse0_f16 = makeQ2MapGraph("nax_int8_q2_g64_gemv_top32_bm2_lse0_f16", "Q2G64GemvBm2Lse0Loader", "Q2G64Pass1Store", "Q2G64GemvTop32Core", &q2_p1_in_ops, &q2_p1_out_lse0, &q2_gemv_core_ops, Q2_GEMV_BM2_SMEM_BYTES, VT_F16, VT_F32);
@@ -5200,7 +5217,10 @@ pub const graph_nax_int8_q2_g64_gemv_top32_bm2_lse1_f16 = makeQ2MapGraph("nax_in
 pub const graph_nax_int8_q2_g64_gemv_top32_bm3_lse0_f16 = makeQ2MapGraph("nax_int8_q2_g64_gemv_top32_bm3_lse0_f16", "Q2G64GemvBm3Lse0Loader", "Q2G64Pass1Store", "Q2G64GemvTop32Core", &q2_p1_in_ops, &q2_p1_out_lse0, &q2_gemv_core_ops, Q2_GEMV_BM3_SMEM_BYTES, VT_F16, VT_F32);
 pub const graph_nax_int8_q2_g64_gemv_top32_bm3_lse1_f16 = makeQ2MapGraph("nax_int8_q2_g64_gemv_top32_bm3_lse1_f16", "Q2G64GemvBm3Lse1Loader", "Q2G64Pass1Store", "Q2G64GemvTop32Core", &q2_p1_in_ops, &q2_p1_out_lse1, &q2_gemv_core_ops, Q2_GEMV_BM3_SMEM_BYTES, VT_F16, VT_F32);
 
-pub const graph_nax_int8_q2_top32_rerank_blk_lse_f16 = makeQ2MapGraph(
+const Q2_RERANK_LSE_FN_CONSTS = [_][]const u8{ "vocab", "num_tgs", "n_tot", "k_dim", "topk" };
+
+// Specialized via Metal function constants (M5 Ultra Tier-2 proof: 2-6% faster for Q2 rerank LSE).
+pub const graph_nax_int8_q2_top32_rerank_blk_lse_f16 = makeQ2MapGraphWithFnConsts(
     "nax_int8_q2_top32_rerank_blk_lse_f16",
     "Q2Top32RerankBlkLseLoader",
     "Q2Top32RerankStore",
@@ -5211,8 +5231,10 @@ pub const graph_nax_int8_q2_top32_rerank_blk_lse_f16 = makeQ2MapGraph(
     Q2_RERANK_LSE_SMEM_BYTES,
     VT_F16,
     VT_I32,
+    &Q2_RERANK_LSE_FN_CONSTS,
 );
 
+// Kept runtime-Params: M5 Ultra Tier-2 proof showed gain on LSE rerank only (nolse_k16 unchanged).
 pub const graph_nax_int8_q2_top32_rerank_blk_nolse_k16_f16 = makeQ2MapGraph(
     "nax_int8_q2_top32_rerank_blk_nolse_k16_f16",
     "Q2Top32RerankBlkNoLseK16Loader",
@@ -5226,7 +5248,7 @@ pub const graph_nax_int8_q2_top32_rerank_blk_nolse_k16_f16 = makeQ2MapGraph(
     VT_I32,
 );
 
-pub const graph_nax_int8_q2_top32_rerank_blk_lse_bf16 = makeQ2MapGraph(
+pub const graph_nax_int8_q2_top32_rerank_blk_lse_bf16 = makeQ2MapGraphWithFnConsts(
     "nax_int8_q2_top32_rerank_blk_lse_bf16",
     "Q2Top32RerankBlkLseBf16Loader",
     "Q2Top32RerankStore",
@@ -5237,6 +5259,7 @@ pub const graph_nax_int8_q2_top32_rerank_blk_lse_bf16 = makeQ2MapGraph(
     Q2_RERANK_LSE_SMEM_BYTES,
     VT_BF16,
     VT_I32,
+    &Q2_RERANK_LSE_FN_CONSTS,
 );
 
 pub const graph_nax_int8_q2_top32_rerank_blk_nolse_k16_bf16 = makeQ2MapGraph(

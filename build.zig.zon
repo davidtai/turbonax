@@ -28,7 +28,7 @@
         // Pinned Quicksilver runtime, op_contract (CBC), and quickgroup_fusion DAG compiler for v2 groups
         // (includes #1444 shared precompiled .metallib manifest API and runtime JIT tracking).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#7dfcb11215e625c6999c2cbe5fe54950b2aec870",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#99ede81d6d59699c6a379aa03e75a64cb838531f",
             .hash = "quicksilver-0.1.0-v3PSM0iRrgKrJTh_VZKUPzgzLvWn-70hjiykhkLYaBNx",
         },
         // Lazy test-only staging baseline (`b07cbc0f`) for 0-ULP A/B & speed verification of

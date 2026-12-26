@@ -195,7 +195,8 @@ pub fn buildQ8G64FnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
 }
 
 /// Pre-compiles and caches the `(n_dim, k_dim)`-specialized single Q8-G64 Metal pipeline for
-/// `m_rows` at model load so `encodeQ8G64` hits `findBundleFc` with zero request-time compilation.
+/// `m_rows` at model load so `encodeQ8G64Fc` binds via `requireAndBindSpecialized` with zero
+/// request-time compilation.
 pub fn prewarmQ8G64Fc(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -226,13 +227,16 @@ pub fn prewarmQ8G64Fc(
             .math_mode = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_math_mode,
         };
     const fc = try buildQ8G64FnConstants(n_dim, k_dim);
-    return cache.getOrCompileBundleFc(dev, bundle, &fc);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
+    return pso;
 }
 
 fn launchSingle(
     comptime root: fusion.tree.Root,
     comptime rows_per_tg: u32,
     comptime rps: u32,
+    comptime require_fc: bool,
     bundle: qs.KernelBundle,
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -240,28 +244,30 @@ fn launchSingle(
     v: anytype,
     spec: SingleSpec,
 ) DispatchError!DispatchResult {
-    const pso = if (comptime fusion.params.hasFnConst(root, "n_dim")) blk: {
-        const fc = try buildQ8G64FnConstants(v.dims.n, v.dims.k);
-        break :blk cache.findBundleFc(dev, bundle, &fc) orelse try cache.getOrCompileBundle(dev, bundle);
-    } else try cache.getOrCompileBundle(dev, bundle);
-    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     const p: RowExactSingleParams = .{ .m_dim = v.dims.m, .n_dim = v.dims.n, .k_dim = v.dims.k };
     const grid: [3]u32 = .{ 1, ceilDiv(v.dims.m, rows_per_tg), ceilDiv(v.dims.n, 2 * rps) };
     const tg: [3]u32 = .{ 32, 2, 1 };
-    try enc.bindPipeline(v.ticket(), pso);
+    const pso = if (comptime require_fc and fusion.params.hasFnConst(root, "n_dim")) blk: {
+        const fc = try buildQ8G64FnConstants(v.dims.n, v.dims.k);
+        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        try enc.bindPipeline(v.ticket(), pso_rt);
+        try enc.setValue(RowExactSingleParams, &p, comptime paramsSlot(root));
+        break :blk pso_rt;
+    };
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.scales, comptime bufSlot(root, "scales"));
     try enc.setTensorReadOnly(spec.biases, comptime bufSlot(root, "biases"));
     try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
-    try enc.setValue(RowExactSingleParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
-/// Encodes single-matrix row-exact Q8-G64 mat-vec (`1..16` rows, `K % 256 == 0`).
-/// Picks narrow RPS=1 for M=1 (`out_proj`/`o_proj` saturation), RPS=2 for wide N or M=2..16.
-pub fn encodeQ8G64(
+fn encodeQ8G64Impl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -277,24 +283,45 @@ pub fn encodeQ8G64(
     const v = try op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &facts, {});
     const m = v.dims.m;
     if (m == 1) {
-        return launchSingle(rq.graph_q8_g64_r1_rps1_bf16.single, 1, 1, .{
+        return launchSingle(rq.graph_q8_g64_r1_rps1_bf16.single, 1, 1, require_fc, .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
     if (m == 2) {
-        return launchSingle(rq.graph_q8_g64_r2_rps2_bf16.single, 2, 2, .{
+        return launchSingle(rq.graph_q8_g64_r2_rps2_bf16.single, 2, 2, require_fc, .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    return launchSingle(rq.graph_q8_g64_r4_rps2_bf16.single, 4, 2, .{
+    return launchSingle(rq.graph_q8_g64_r4_rps2_bf16.single, 4, 2, require_fc, .{
         .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_fn,
         .msl_source = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_msl,
         .math_mode = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_math_mode,
     }, dev, cache, enc, v, spec);
+}
+
+/// Encodes unspecialized runtime-Params single-matrix row-exact Q8-G64 mat-vec (`1..16` rows, `K % 256 == 0`).
+pub fn encodeQ8G64(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SingleSpec,
+) DispatchError!DispatchResult {
+    return encodeQ8G64Impl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed request-path dispatch for prewarmed `(n_dim, k_dim)`-specialized single Q8-G64 mat-vec.
+/// Returns `Error.PipelineNotPrepared` if `prewarmQ8G64Fc` was not called at model load; never falls back.
+pub fn encodeQ8G64Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: SingleSpec,
+) DispatchError!DispatchResult {
+    return encodeQ8G64Impl(true, dev, cache, enc, spec);
 }
 
 /// Encodes single-matrix row-exact Q6-G64 mat-vec (`lm_head`, `1..16` rows, `K % 256 == 0`).
@@ -316,54 +343,54 @@ pub fn encodeQ6G64(
     const m = v.dims.m;
     if (v.dims.f32_out) {
         if (m == 1) {
-            return launchSingle(rq.graph_q6_g64_r1_rps4_f32.single, 1, 4, .{
+            return launchSingle(rq.graph_q6_g64_r1_rps4_f32.single, 1, 4, false, .{
                 .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r1_rps4_f32_metal_fn,
                 .msl_source = gen.nax_bf16_row_exact_q6_g64_r1_rps4_f32_metal_msl,
                 .math_mode = gen.nax_bf16_row_exact_q6_g64_r1_rps4_f32_metal_math_mode,
             }, dev, cache, enc, v, spec);
         }
         if (m == 2) {
-            return launchSingle(rq.graph_q6_g64_r2_rps4_f32.single, 2, 4, .{
+            return launchSingle(rq.graph_q6_g64_r2_rps4_f32.single, 2, 4, false, .{
                 .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_fn,
                 .msl_source = gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_msl,
                 .math_mode = gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_math_mode,
             }, dev, cache, enc, v, spec);
         }
         if (m == 3 or m == 6 or m == 9) {
-            return launchSingle(rq.graph_q6_g64_r3_rps4_f32.single, 3, 4, .{
+            return launchSingle(rq.graph_q6_g64_r3_rps4_f32.single, 3, 4, false, .{
                 .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_fn,
                 .msl_source = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_msl,
                 .math_mode = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_math_mode,
             }, dev, cache, enc, v, spec);
         }
-        return launchSingle(rq.graph_q6_g64_r4_rps4_f32.single, 4, 4, .{
+        return launchSingle(rq.graph_q6_g64_r4_rps4_f32.single, 4, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
     if (m == 1) {
-        return launchSingle(rq.graph_q6_g64_r1_rps4_bf16.single, 1, 4, .{
+        return launchSingle(rq.graph_q6_g64_r1_rps4_bf16.single, 1, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
     if (m == 2) {
-        return launchSingle(rq.graph_q6_g64_r2_rps4_bf16.single, 2, 4, .{
+        return launchSingle(rq.graph_q6_g64_r2_rps4_bf16.single, 2, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
     if (m == 3 or m == 6 or m == 9) {
-        return launchSingle(rq.graph_q6_g64_r3_rps4_bf16.single, 3, 4, .{
+        return launchSingle(rq.graph_q6_g64_r3_rps4_bf16.single, 3, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    return launchSingle(rq.graph_q6_g64_r4_rps4_bf16.single, 4, 4, .{
+    return launchSingle(rq.graph_q6_g64_r4_rps4_bf16.single, 4, 4, false, .{
         .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_fn,
         .msl_source = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_msl,
         .math_mode = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_math_mode,
@@ -524,13 +551,16 @@ pub fn prewarmGroup4Q8G64M1Fc(
         .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_math_mode,
     };
     const fc = try buildGroup4M1FnConstants(k_dim, n0, n1, n2, n3);
-    return cache.getOrCompileBundleFc(dev, bundle, &fc);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
+    return pso;
 }
 
 fn launchGroup4(
     comptime root: fusion.tree.Root,
     comptime rows_per_tg: u32,
     comptime rps: u32,
+    comptime require_fc: bool,
     bundle: qs.KernelBundle,
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -538,11 +568,6 @@ fn launchGroup4(
     v: anytype,
     spec: Group4Spec,
 ) DispatchError!DispatchResult {
-    const pso = if (comptime fusion.params.hasFnConst(root, "k_dim")) blk: {
-        const fc = try buildGroup4M1FnConstants(v.dims.k, v.dims.n0, v.dims.n1, v.dims.n2, v.dims.n3);
-        break :blk cache.findBundleFc(dev, bundle, &fc) orelse try cache.getOrCompileBundle(dev, bundle);
-    } else try cache.getOrCompileBundle(dev, bundle);
-    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     const p: RowExactGroup4Params = .{
         .m_dim = v.dims.m,
         .k_dim = v.dims.k,
@@ -554,7 +579,16 @@ fn launchGroup4(
     const tiles = ceilDiv(v.dims.n0, 2 * rps) + ceilDiv(v.dims.n1, 2 * rps) + ceilDiv(v.dims.n2, 2 * rps) + ceilDiv(v.dims.n3, 2 * rps);
     const grid: [3]u32 = .{ 1, ceilDiv(v.dims.m, rows_per_tg), tiles };
     const tg: [3]u32 = .{ 32, 2, 1 };
-    try enc.bindPipeline(v.ticket(), pso);
+    const pso = if (comptime require_fc and fusion.params.hasFnConst(root, "k_dim")) blk: {
+        const fc = try buildGroup4M1FnConstants(v.dims.k, v.dims.n0, v.dims.n1, v.dims.n2, v.dims.n3);
+        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        try enc.bindPipeline(v.ticket(), pso_rt);
+        try enc.setValue(RowExactGroup4Params, &p, comptime paramsSlot(root));
+        break :blk pso_rt;
+    };
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensorReadOnly(spec.m0.w_q, comptime bufSlot(root, "w0"));
     try enc.setTensorReadOnly(spec.m0.scales, comptime bufSlot(root, "s0"));
@@ -572,13 +606,12 @@ fn launchGroup4(
     try enc.setTensor(spec.y1, comptime bufSlot(root, "y1"));
     try enc.setTensor(spec.y2, comptime bufSlot(root, "y2"));
     try enc.setTensor(spec.y3, comptime bufSlot(root, "y3"));
-    try enc.setValue(RowExactGroup4Params, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
-/// Encodes 4 same-input Q8-G64 projections in a single GPU launch (`1..16` rows, `K % 256 == 0`).
-pub fn encodeGroup4Q8G64(
+fn encodeGroup4Q8G64Impl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -606,22 +639,44 @@ pub fn encodeGroup4Q8G64(
     const v = try op_contract.validate(&GROUP4_Q8_CONTRACT, .metal, &facts, {});
     const m = v.dims.m;
     if (m == 1) {
-        return launchGroup4(rq.graph_group4_q8_g64_r1_rps2_bf16.single, 1, 2, .{
+        return launchGroup4(rq.graph_group4_q8_g64_r1_rps2_bf16.single, 1, 2, require_fc, .{
             .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
     if (m == 2) {
-        return launchGroup4(rq.graph_group4_q8_g64_r2_rps4_bf16.single, 2, 4, .{
+        return launchGroup4(rq.graph_group4_q8_g64_r2_rps4_bf16.single, 2, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    return launchGroup4(rq.graph_group4_q8_g64_r4_rps4_bf16.single, 4, 4, .{
+    return launchGroup4(rq.graph_group4_q8_g64_r4_rps4_bf16.single, 4, 4, false, .{
         .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_fn,
         .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_msl,
         .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_math_mode,
     }, dev, cache, enc, v, spec);
+}
+
+/// Encodes unspecialized runtime-Params 4-matrix Q8-G64 projection (`1..16` rows, `K % 256 == 0`).
+pub fn encodeGroup4Q8G64(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Group4Spec,
+) DispatchError!DispatchResult {
+    return encodeGroup4Q8G64Impl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed request-path dispatch for Group4 Q8-G64: at `M == 1` requires the prewarmed
+/// `(k_dim, n0..n3)`-specialized `r1_rps2` pipeline (`Error.PipelineNotPrepared` if missing;
+/// never falls back); at `M >= 2` uses runtime-kept `r2_rps4`/`r4_rps4` per M5 Ultra proof.
+pub fn encodeGroup4Q8G64Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Group4Spec,
+) DispatchError!DispatchResult {
+    return encodeGroup4Q8G64Impl(true, dev, cache, enc, spec);
 }

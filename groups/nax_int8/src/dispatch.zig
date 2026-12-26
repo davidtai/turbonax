@@ -286,7 +286,8 @@ pub fn buildGemvFnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
 }
 
 /// Pre-compiles and caches the `(n_dim, k_dim)`-specialized `NaxInt8GemvCore` Metal pipeline at
-/// model load so subsequent `encodeGemv` calls hit `findBundleFc` with zero request-time compilation.
+/// model load so `encodeGemvFc` binds via `requireAndBindSpecialized` with zero request-time
+/// compilation.
 pub fn prewarmGemvFc(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -304,10 +305,15 @@ pub fn prewarmGemvFc(
     if (y_dtype == .bfloat16 and n_dim >= LARGE_N_FAST1_THRESHOLD and bm != 1) return error.InvalidShape;
     const sel = selectGemv(bm, n_dim, y_dtype);
     const fc = try buildGemvFnConstants(n_dim, k_dim);
-    return cache.getOrCompileBundleFc(dev, sel.bundle, &fc);
+    const pso = try cache.getOrCompileBundleFc(dev, sel.bundle, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < SIMD_WIDTH * GEMV_NSG) {
+        return error.OccupancyFloorFailed;
+    }
+    return pso;
 }
 
-pub fn encodeGemv(
+fn encodeGemvImpl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -322,16 +328,6 @@ pub fn encodeGemv(
     });
     const v = try op_contract.validate(&GEMV_CONTRACT, .metal, &facts, {});
     const sel = selectGemv(v.dims.m, v.dims.n, v.dims.y_dtype);
-    const fc = try buildGemvFnConstants(v.dims.n, v.dims.k);
-    const pso = cache.findBundleFc(dev, sel.bundle, &fc) orelse try cache.getOrCompileBundle(dev, sel.bundle);
-    const metrics: PsoMetrics = .{
-        .max_total_threads_per_threadgroup = pso.max_tg_threads,
-        .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = 0,
-    };
-    if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
-    if (metrics.max_total_threads_per_threadgroup < SIMD_WIDTH * GEMV_NSG) return error.OccupancyFloorFailed;
-
     const root = graphs.graph_nax_int8_gemv_i8_b256f_m1_bf16.single;
     const p: graphs.GemvParams = .{
         .m_dim = v.dims.m,
@@ -341,14 +337,51 @@ pub fn encodeGemv(
     const grid: [3]u32 = .{ ceilDiv(v.dims.n, sel.bn), 1, 1 };
     const tg: [3]u32 = .{ SIMD_WIDTH, GEMV_NSG, 1 };
 
-    try enc.bindPipeline(v.ticket(), pso);
+    const pso = if (comptime require_fc) blk: {
+        const fc = try buildGemvFnConstants(v.dims.n, v.dims.k);
+        const pso_fc = try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), sel.bundle, &fc, &p);
+        break :blk pso_fc;
+    } else blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, sel.bundle);
+        try enc.bindPipeline(v.ticket(), pso_rt);
+        try enc.setValue(graphs.GemvParams, &p, comptime paramsSlot(root));
+        break :blk pso_rt;
+    };
+    const metrics: PsoMetrics = .{
+        .max_total_threads_per_threadgroup = pso.max_tg_threads,
+        .thread_execution_width = pso.simd_width,
+        .static_tg_memory_bytes = 0,
+    };
+    if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
+    if (metrics.max_total_threads_per_threadgroup < SIMD_WIDTH * GEMV_NSG) return error.OccupancyFloorFailed;
+
     try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.w_s, comptime bufSlot(root, "w_s"));
     try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
-    try enc.setValue(graphs.GemvParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{ .graph_name = graphNameFromBundle(sel.bundle), .grid = grid, .tg = tg, .metrics = metrics };
+}
+
+/// Encodes unspecialized runtime-Params `NaxInt8GemvCore` (for tests and callers without model-fixed prewarm).
+pub fn encodeGemv(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: GemvSpec,
+) DispatchError!DispatchResult {
+    return encodeGemvImpl(false, dev, cache, enc, spec);
+}
+
+/// Fail-closed request-path dispatch for prewarmed `(n_dim, k_dim)`-specialized `NaxInt8GemvCore`.
+/// Returns `Error.PipelineNotPrepared` if `prewarmGemvFc` was not called at model load; never falls back.
+pub fn encodeGemvFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: GemvSpec,
+) DispatchError!DispatchResult {
+    return encodeGemvImpl(true, dev, cache, enc, spec);
 }
 
 pub fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize) op_contract.ArgFacts {

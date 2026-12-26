@@ -395,7 +395,8 @@ pub const graph_q6_g64_r2_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64
 pub const graph_q6_g64_r3_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r3_rps4_bf16", &node_q6_r3_rps4, &node_store_bf16, VT_BF16, &.{});
 pub const graph_q6_g64_r4_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r4_rps4_bf16", &node_q6_r4_rps4, &node_store_bf16, VT_BF16, &.{});
 
-// Single Q6-G64 BF16-rounded F32 graphs (direct logits_f32 without separate cast)
+// Single Q6-G64 BF16-rounded F32 graphs (direct logits_f32 without separate cast).
+// Kept runtime-Params: M5 Ultra Tier-2 proof measured zero gain for Q6 lm_head (no constant without a gain).
 pub const graph_q6_g64_r1_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r1_rps4_f32", &node_q6_r1_rps4, &node_store_bf16_as_f32, VT_F32, &.{});
 pub const graph_q6_g64_r2_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r2_rps4_f32", &node_q6_r2_rps4, &node_store_bf16_as_f32, VT_F32, &.{});
 pub const graph_q6_g64_r3_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r3_rps4_f32", &node_q6_r3_rps4, &node_store_bf16_as_f32, VT_F32, &.{});

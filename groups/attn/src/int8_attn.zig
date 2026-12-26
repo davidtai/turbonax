@@ -197,7 +197,7 @@ pub fn encodeInt8Quant(
     const tg = [3]u32{ v.dims.sg_per_tg * 32, 1, 1 };
     const root = graphs.graph_attn_int8_quant_q1_d128_bf16.single;
     const ticket = v.ticket();
-    try common.bindPipeline(enc, ticket, compiled);
+    try common.bindPipelineFc(enc, ticket, compiled, &fc);
     try enc.setTensorReadOnly(bufs.x, comptime common.bufSlot(root, "x"));
     try enc.setTensorReadOnly(bufs.mean, comptime common.bufSlot(root, "mean"));
     try enc.setTensor(bufs.q, comptime common.bufSlot(root, "q"));

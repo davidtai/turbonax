@@ -256,6 +256,7 @@ fn makeMapGraph(
                 .index_slot_contracts = tree.MapIndexSlotContracts.default_contracts,
                 .slots = .{ .in = in_node, .store = store_node },
                 .slot_contracts = MAP_SLOTS_ATTN,
+                .fn_const_params = &.{},
             },
         },
     };

@@ -273,7 +273,7 @@ pub fn encodeDenseNax(
     const tg = [3]u32{ 128, 1, 1 };
     const root = graphs.graph_attn_dense_nax_dk128_dv128_wn1_bf16.single;
     const ticket = v.ticket();
-    try common.bindPipeline(enc, ticket, compiled);
+    try common.bindPipelineFc(enc, ticket, compiled, &fc);
     try enc.setTensorReadOnly(bufs.q, comptime common.bufSlot(root, "q"));
     try enc.setTensorReadOnly(bufs.k, comptime common.bufSlot(root, "k"));
     try enc.setTensorReadOnly(bufs.v, comptime common.bufSlot(root, "v"));
@@ -459,7 +459,7 @@ pub fn encodeDenseNax256Q8(
     const tg = [3]u32{ 256, 1, 1 };
     const root = graphs.graph_attn_dense_nax_256q8_wm4_bf16.single;
     const ticket = v.ticket();
-    try common.bindPipeline(enc, ticket, compiled);
+    try common.bindPipelineFc(enc, ticket, compiled, &fc);
     try enc.setTensorReadOnly(bufs.qi, comptime common.bufSlot(root, "qi"));
     try enc.setTensorReadOnly(bufs.ki, comptime common.bufSlot(root, "ki"));
     try enc.setTensorReadOnly(bufs.qs_buf, comptime common.bufSlot(root, "qs"));
