@@ -85,7 +85,10 @@ test "refusal-parity: family 1 bf16_moe S1 & S2 boundary grid" {
             .{ .shape = &x_sh, .dtype = .bfloat16 },
             .{ .shape = &w_sh, .dtype = .bfloat16 },
             .{ .shape = &i_sh, .dtype = s.ind_dt },
-            s.m * s.topk, s.inter, s.k, s.topk,
+            s.m * s.topk,
+            s.inter,
+            s.k,
+            s.topk,
         );
         const f: oc.Facts(bm.S1Arg) = .init(.{
             .x = makeFacts(&x_sh, .bfloat16, 1),
@@ -94,7 +97,9 @@ test "refusal-parity: family 1 bf16_moe S1 & S2 boundary grid" {
             .act = makeFacts(&a_sh, .bfloat16, 4),
         });
         const v2_res = oc.validate(&bm.S1_CONTRACT, .metal, &f, .{
-            .num_experts = 4, .inter = @intCast(@max(s.inter, 0)), .topk = @intCast(@max(s.topk, 0)),
+            .num_experts = 4,
+            .inter = @intCast(@max(s.inter, 0)),
+            .topk = @intCast(@max(s.topk, 0)),
         });
         cases[n] = mkCase(s.name, v1_why, v2_res);
         n += 1;
@@ -125,7 +130,10 @@ test "refusal-parity: family 1 bf16_moe S1 & S2 boundary grid" {
             .{ .shape = &sc_sh, .dtype = s.sc_dt },
             if (s.sh) .{ .shape = &sh_sh, .dtype = .bfloat16 } else null,
             if (s.gt) .{ .shape = &gt_sh, .dtype = .float16 } else null,
-            s.m, s.ko, s.inter, s.topk,
+            s.m,
+            s.ko,
+            s.inter,
+            s.topk,
         );
         const f: oc.Facts(bm.S2Arg) = .init(.{
             .act = makeFacts(&act_sh, .bfloat16, 1),
@@ -137,7 +145,8 @@ test "refusal-parity: family 1 bf16_moe S1 & S2 boundary grid" {
             .out = makeFacts(&sh_sh, .bfloat16, 7),
         });
         const v2_res = oc.validate(&bm.S2_CONTRACT, .metal, &f, .{
-            .num_experts = 20, .topk = @intCast(@max(s.topk, 0)),
+            .num_experts = 20,
+            .topk = @intCast(@max(s.topk, 0)),
         });
         cases[n] = mkCase(s.name, v1_why, v2_res);
         n += 1;
@@ -161,10 +170,15 @@ test "refusal-parity: family 1 bf16_moe S1 & S2 boundary grid" {
             .{ .shape = &x_sh, .dtype = .bfloat16 },
             .{ .shape = &w_sh, .dtype = .bfloat16 },
             .{ .shape = &i_sh, .dtype = .uint32 },
-            2, 8, 256, 2,
+            2,
+            8,
+            256,
+            2,
         );
         cases[n] = mkCase("s1_unaligned_x_offset2", v1_why, oc.validate(&bm.S1_CONTRACT, .metal, &f, .{
-            .num_experts = 4, .inter = 8, .topk = 2,
+            .num_experts = 4,
+            .inter = 8,
+            .topk = 2,
         }));
         n += 1;
     }
@@ -210,7 +224,9 @@ test "refusal-parity: family 2 ple_ext boundary grid" {
             .gvn = makeFacts(&.{ s.m, c_tot }, .bfloat16, 8),
         });
         const v2_res = oc.validate(&pe.GN_SEP_CONTRACT, .metal, &f, .{
-            .hc = @intCast(@max(s.hc, 0)), .hidden = @intCast(@max(s.h, 0)), .eps = 1e-6,
+            .hc = @intCast(@max(s.hc, 0)),
+            .hidden = @intCast(@max(s.h, 0)),
+            .eps = 1e-6,
         });
         cases[n] = mkCase(s.name, v1_why, v2_res);
         n += 1;
@@ -229,7 +245,12 @@ test "refusal-parity: family 2 ple_ext boundary grid" {
     for (c2_specs) |s| {
         const lm_sh = [_]i32{s.b};
         const v1_why = v1.refusalPleDilatedConvOutOnly(
-            s.b, s.s, s.c, s.k, s.d, null,
+            s.b,
+            s.s,
+            s.c,
+            s.k,
+            s.d,
+            null,
             if (s.fork) .{ .shape = &lm_sh, .dtype = .int32 } else null,
         );
         const f: oc.Facts(pe.C2Arg) = .init(.{
@@ -243,7 +264,8 @@ test "refusal-parity: family 2 ple_ext boundary grid" {
             .out = makeFacts(&.{ s.b, s.s, @max(s.c, 1) }, .bfloat16, 6),
         });
         const v2_res = oc.validate(&pe.C2_CONTRACT, .metal, &f, .{
-            .k_size = @intCast(@max(s.k, 0)), .dilation = @intCast(@max(s.d, 0)),
+            .k_size = @intCast(@max(s.k, 0)),
+            .dilation = @intCast(@max(s.d, 0)),
         });
         cases[n] = mkCase(s.name, v1_why, v2_res);
         n += 1;
@@ -269,7 +291,8 @@ test "refusal-parity: family 2 ple_ext boundary grid" {
             .new_state = makeFacts(&.{ 2, sl, s.c }, .bfloat16, 5),
         });
         const v2_res = oc.validate(&pe.C4_CONTRACT, .metal, &f, .{
-            .k_size = @intCast(@max(s.k, 0)), .dilation = @intCast(@max(s.d, 0)),
+            .k_size = @intCast(@max(s.k, 0)),
+            .dilation = @intCast(@max(s.d, 0)),
         });
         cases[n] = mkCase(s.name, v1_why, v2_res);
         n += 1;
@@ -399,7 +422,9 @@ test "refusal-parity: family 3 quant boundary grid" {
             .x_rot = null,
         });
         cases[n] = mkCase(s.name, v1_why, oc.validate(&qd.QUANT_GEN_CONTRACT, .metal, &f, .{
-            .h_val = s.h, .b_val = s.b, .fast_mode = 0,
+            .h_val = s.h,
+            .b_val = s.b,
+            .fast_mode = 0,
         }));
         n += 1;
     }
@@ -430,9 +455,9 @@ test "refusal-parity: family 3 quant boundary grid" {
 // =============================================================================
 // Family 4: Dense-Int8 (incl. C1 det5 final-DN & C3 nsg=2 at 64x128!)
 // =============================================================================
-test "refusal-parity: family 4 dense_int8 boundary grid (incl. C1 & C3)" {
+test "refusal-parity: family 4 dense_int8 boundary grid (incl. C1, C3 & item-3 tiles)" {
     const dd = dense_int8.pkg_e_dispatch;
-    var cases: [48]rg.GridOutcome = undefined;
+    var cases: [72]rg.GridOutcome = undefined;
     var n: usize = 0;
 
     // 4a. FoldExt + DET5 final-DN (C1!): v1 requires fb=256, K=512, N=2048, M<=1048576, split=1, !wrow, bf16
@@ -465,8 +490,16 @@ test "refusal-parity: family 4 dense_int8 boundary grid (incl. C1 & C3)" {
         const gm = [_]i32{s.m};
 
         const cfg: v1.GemmConfig = .{
-            .mode = 2, .fold = 1, .fb = s.fb, .wrow = s.wrow,
-            .bm = 64, .bn = 128, .nsg = 8, .swz = 2, .two = false, .split = s.split,
+            .mode = 2,
+            .fold = 1,
+            .fb = s.fb,
+            .wrow = s.wrow,
+            .bm = 64,
+            .bn = 128,
+            .nsg = 8,
+            .swz = 2,
+            .two = false,
+            .split = s.split,
         };
         const v1_why = v1.refusalBlockWithFinalDn(
             cfg,
@@ -499,7 +532,11 @@ test "refusal-parity: family 4 dense_int8 boundary grid (incl. C1 & C3)" {
             .dn_gate = makeFacts(&gm, .bfloat16, 11),
         });
         const v2_res = oc.validate(&dd.FOLD_EXT_CONTRACT, .metal, &f, .{
-            .tile = .t64x128_sg8, .fb = @intCast(s.fb), .wrow = s.wrow, .swz = 2, .split = @intCast(s.split),
+            .tile = .t64x128_sg8,
+            .fb = @intCast(s.fb),
+            .wrow = s.wrow,
+            .swz = 2,
+            .split = @intCast(s.split),
         });
         cases[n] = mkCase(s.name, v1_why, v2_res);
         n += 1;
@@ -526,7 +563,9 @@ test "refusal-parity: family 4 dense_int8 boundary grid (incl. C1 & C3)" {
             .{ .shape = &w_sh, .dtype = .int8 },
             .{ .shape = &xs_sh, .dtype = .float32 },
             .{ .shape = &ws_sh, .dtype = .float32 },
-            .bfloat16, false, null,
+            .bfloat16,
+            false,
+            null,
         );
         const f: oc.Facts(dd.FoldSmemArg) = .init(.{
             .x = makeFacts(&x_sh, .int8, 1),
@@ -536,7 +575,8 @@ test "refusal-parity: family 4 dense_int8 boundary grid (incl. C1 & C3)" {
             .y = makeFacts(&.{ s.m, s.n }, .bfloat16, 5),
         });
         cases[n] = mkCase(s.name, v1_why, oc.validate(&dd.FOLD_SMEM_CONTRACT, .metal, &f, .{
-            .fb = @intCast(s.fb), .wrow = false,
+            .fb = @intCast(s.fb),
+            .wrow = false,
         }));
         n += 1;
     }
@@ -561,18 +601,26 @@ test "refusal-parity: family 4 dense_int8 boundary grid (incl. C1 & C3)" {
             .{ .shape = &xs_sh, .dtype = .float32 },
             .{ .shape = &w_sh, .dtype = .int8 },
             .{ .shape = &ws_sh, .dtype = .float32 },
-            .bfloat16, @intCast(s.bn), @intCast(s.nsg),
+            .bfloat16,
+            @intCast(s.bn),
+            @intCast(s.nsg),
         );
         const f: oc.Facts(dd.NarrowExtArg) = .init(.{
             .xq = makeFacts(&x_sh, .int8, 1),
             .xs = makeFacts(&xs_sh, .float32, 2),
-            .xq1 = null, .xs1 = null, .xq2 = null, .xs2 = null,
+            .xq1 = null,
+            .xs1 = null,
+            .xq2 = null,
+            .xs2 = null,
             .wq = makeFacts(&w_sh, .int8, 3),
             .ws = makeFacts(&ws_sh, .float32, 4),
             .y = makeFacts(&.{ s.m, s.n }, .bfloat16, 5),
         });
         cases[n] = mkCase(s.name, v1_why, oc.validate(&dd.NARROW_EXT_CONTRACT, .metal, &f, .{
-            .bm = s.bm, .bn = s.bn, .nsg = s.nsg, .is_block = false,
+            .bm = s.bm,
+            .bn = s.bn,
+            .nsg = s.nsg,
+            .is_block = false,
         }));
         n += 1;
     }
@@ -606,13 +654,22 @@ test "refusal-parity: family 4 dense_int8 boundary grid (incl. C1 & C3)" {
         n += 1;
     }
 
-    // 4e. GemmMode01 (mode 0/1, INT8 & BF16, K at/under/over 64..65536, split divisibility)
-    const m01_specs = [_]struct { name: []const u8, is_i8: bool, mode: u8, m: i32, n: i32, k: i32, split: u32, swz: u32 }{
-        .{ .name = "m01_i8_k64_ok", .is_i8 = true, .mode = 0, .m = 4, .n = 64, .k = 64, .split = 1, .swz = 0 },
-        .{ .name = "m01_bf16_k65536_ok", .is_i8 = false, .mode = 1, .m = 4, .n = 64, .k = 65536, .split = 2, .swz = 4 },
-        .{ .name = "m01_k63_under", .is_i8 = true, .mode = 0, .m = 4, .n = 64, .k = 63, .split = 1, .swz = 0 },
-        .{ .name = "m01_k65600_over", .is_i8 = false, .mode = 0, .m = 4, .n = 64, .k = 65600, .split = 1, .swz = 0 },
-        .{ .name = "m01_split_bad_kl", .is_i8 = false, .mode = 1, .m = 4, .n = 64, .k = 192, .split = 2, .swz = 0 },
+    // 4e. GemmMode01 (mode 0/1, INT8 & BF16, K at/under/over 64..65536, split divisibility + item-3 tiles)
+    const m01_specs = [_]struct { name: []const u8, is_i8: bool, mode: u8, tile: dd.GemmMode01Tile, bm: i32, bn: i32, nsg: i32, m: i32, n: i32, k: i32, split: u32, swz: u32 }{
+        .{ .name = "m01_i8_k64_ok", .is_i8 = true, .mode = 0, .tile = .t64x128_sg4, .bm = 64, .bn = 128, .nsg = 4, .m = 4, .n = 64, .k = 64, .split = 1, .swz = 0 },
+        .{ .name = "m01_bf16_k65536_ok", .is_i8 = false, .mode = 1, .tile = .t64x128_sg4, .bm = 64, .bn = 128, .nsg = 4, .m = 4, .n = 64, .k = 65536, .split = 2, .swz = 4 },
+        .{ .name = "m01_k63_under", .is_i8 = true, .mode = 0, .tile = .t64x128_sg4, .bm = 64, .bn = 128, .nsg = 4, .m = 4, .n = 64, .k = 63, .split = 1, .swz = 0 },
+        .{ .name = "m01_k65600_over", .is_i8 = false, .mode = 0, .tile = .t64x128_sg4, .bm = 64, .bn = 128, .nsg = 4, .m = 4, .n = 64, .k = 65600, .split = 1, .swz = 0 },
+        .{ .name = "m01_split_bad_kl", .is_i8 = false, .mode = 1, .tile = .t64x128_sg4, .bm = 64, .bn = 128, .nsg = 4, .m = 4, .n = 64, .k = 192, .split = 2, .swz = 0 },
+        // Item-3 tiles: BF16 32x32/sg4 router_small_m (K=2304, split=9 ok & split=8 bad) + INT8 32x128..256x128/128x256
+        .{ .name = "m01_bf16_32x32_split9_ok", .is_i8 = false, .mode = 0, .tile = .t32x32_sg4, .bm = 32, .bn = 32, .nsg = 4, .m = 8, .n = 128, .k = 2304, .split = 9, .swz = 0 },
+        .{ .name = "m01_bf16_32x32_split8_bad_kl", .is_i8 = false, .mode = 0, .tile = .t32x32_sg4, .bm = 32, .bn = 32, .nsg = 4, .m = 8, .n = 128, .k = 2304, .split = 8, .swz = 0 },
+        .{ .name = "m01_i8_32x128_sg4_ok", .is_i8 = true, .mode = 1, .tile = .t32x128_sg4, .bm = 32, .bn = 128, .nsg = 4, .m = 33, .n = 128, .k = 512, .split = 2, .swz = 2 },
+        .{ .name = "m01_i8_64x128_sg8_ok", .is_i8 = true, .mode = 0, .tile = .t64x128_sg8, .bm = 64, .bn = 128, .nsg = 8, .m = 64, .n = 128, .k = 256, .split = 1, .swz = 2 },
+        .{ .name = "m01_i8_128x128_sg8_ok", .is_i8 = true, .mode = 1, .tile = .t128x128_sg8, .bm = 128, .bn = 128, .nsg = 8, .m = 129, .n = 256, .k = 512, .split = 1, .swz = 4 },
+        .{ .name = "m01_i8_256x64_sg8_ok", .is_i8 = true, .mode = 0, .tile = .t256x64_sg8, .bm = 256, .bn = 64, .nsg = 8, .m = 260, .n = 128, .k = 512, .split = 2, .swz = 2 },
+        .{ .name = "m01_i8_256x128_sg16_ok", .is_i8 = true, .mode = 1, .tile = .t256x128_sg16, .bm = 256, .bn = 128, .nsg = 16, .m = 260, .n = 256, .k = 512, .split = 1, .swz = 2 },
+        .{ .name = "m01_i8_128x256_sg16_ok", .is_i8 = true, .mode = 0, .tile = .t128x256_sg16, .bm = 128, .bn = 256, .nsg = 16, .m = 130, .n = 260, .k = 512, .split = 2, .swz = 2 },
     };
     for (m01_specs) |s| {
         const x_sh = [_]i32{ s.m, s.k };
@@ -622,14 +679,16 @@ test "refusal-parity: family 4 dense_int8 boundary grid (incl. C1 & C3)" {
         const y_sh = [_]i32{ s.m * @as(i32, @intCast(s.split)), s.n };
         const in_dt: v1.DType = if (s.is_i8) .int8 else .bfloat16;
         const y_dt: v1.DType = if (s.split > 1) (if (s.is_i8) .int32 else .float32) else .bfloat16;
-        const cfg: v1.GemmConfig = .{ .mode = s.mode, .fold = 0, .bm = 64, .bn = 128, .nsg = 4, .bk = 64, .swz = @intCast(s.swz), .split = @intCast(s.split) };
+        const cfg: v1.GemmConfig = .{ .mode = s.mode, .fold = 0, .bm = s.bm, .bn = s.bn, .nsg = s.nsg, .bk = 64, .swz = @intCast(s.swz), .split = @intCast(s.split) };
         const v1_why = v1.refusalGemmMode01(
-            if (s.is_i8) .int8 else .bf16, cfg,
+            if (s.is_i8) .int8 else .bf16,
+            cfg,
             .{ .shape = &x_sh, .dtype = in_dt },
             .{ .shape = &w_sh, .dtype = in_dt },
             if (s.is_i8) .{ .shape = &xs_sh, .dtype = .float32 } else null,
             if (s.is_i8) .{ .shape = &ws_sh, .dtype = .float32 } else null,
-            .bfloat16, false,
+            .bfloat16,
+            false,
         );
         const f: oc.Facts(dd.GemmMode01Arg) = .init(.{
             .x = makeFacts(&x_sh, in_dt, 1),
@@ -639,7 +698,87 @@ test "refusal-parity: family 4 dense_int8 boundary grid (incl. C1 & C3)" {
             .y = makeFacts(&y_sh, y_dt, 5),
         });
         cases[n] = mkCase(s.name, v1_why, oc.validate(&dd.GEMM_MODE01_CONTRACT, .metal, &f, .{
-            .mode = s.mode, .tile = .t64x128_sg4, .swz = s.swz, .split = s.split,
+            .mode = s.mode,
+            .tile = s.tile,
+            .swz = s.swz,
+            .split = s.split,
+        }));
+        n += 1;
+    }
+
+    // 4f. Item-3 FoldExt tiles (`32x32/sg4`, `32x64/sg4` split=4, `64x32/sg4` det5, `64x64/sg4`, `256x64/sg8`)
+    const fext_item3_specs = [_]struct { name: []const u8, tile: dd.FoldExtTile, bm: i32, bn: i32, nsg: i32, m: i32, n_dim: i32, k: i32, fb: i32, wrow: bool, split: i32, swz: u32, det5: bool }{
+        .{ .name = "fext_32x32_sg4_ok", .tile = .t32x32_sg4, .bm = 32, .bn = 32, .nsg = 4, .m = 33, .n_dim = 64, .k = 512, .fb = 64, .wrow = false, .split = 1, .swz = 2, .det5 = false },
+        .{ .name = "fext_32x64_sg4_split4_ok", .tile = .t32x64_sg4, .bm = 32, .bn = 64, .nsg = 4, .m = 67, .n_dim = 128, .k = 1024, .fb = 256, .wrow = false, .split = 4, .swz = 0, .det5 = false },
+        .{ .name = "fext_32x64_sg4_split4_bad_kl", .tile = .t32x64_sg4, .bm = 32, .bn = 64, .nsg = 4, .m = 67, .n_dim = 128, .k = 512, .fb = 256, .wrow = false, .split = 4, .swz = 0, .det5 = false },
+        .{ .name = "fext_64x32_sg4_det5_ok", .tile = .t64x32_sg4, .bm = 64, .bn = 32, .nsg = 4, .m = 64, .n_dim = 2048, .k = 512, .fb = 256, .wrow = false, .split = 1, .swz = 2, .det5 = true },
+        .{ .name = "fext_64x32_sg4_det5_n1024_bad", .tile = .t64x32_sg4, .bm = 64, .bn = 32, .nsg = 4, .m = 64, .n_dim = 1024, .k = 512, .fb = 256, .wrow = false, .split = 1, .swz = 2, .det5 = true },
+        .{ .name = "fext_64x64_sg4_ok", .tile = .t64x64_sg4, .bm = 64, .bn = 64, .nsg = 4, .m = 67, .n_dim = 131, .k = 512, .fb = 128, .wrow = false, .split = 2, .swz = 2, .det5 = false },
+        .{ .name = "fext_256x64_sg8_wrow_ok", .tile = .t256x64_sg8, .bm = 256, .bn = 64, .nsg = 8, .m = 263, .n_dim = 131, .k = 512, .fb = 64, .wrow = true, .split = 1, .swz = 2, .det5 = false },
+    };
+    for (fext_item3_specs) |s| {
+        const nb = @divTrunc(@max(s.k, s.fb), s.fb);
+        const x_sh = [_]i32{ s.m, s.k };
+        const w_sh = [_]i32{ s.n_dim, s.k };
+        const xs_sh = [_]i32{ nb, s.m };
+        const ws_sh_2 = [_]i32{ nb, s.n_dim };
+        const ws_sh_1 = [_]i32{s.n_dim};
+        const ws_sh: []const i32 = if (s.wrow) &ws_sh_1 else &ws_sh_2;
+        const y_sh = [_]i32{ s.m * s.split, s.n_dim };
+        const y_dt: v1.DType = if (s.split > 1) .float32 else .bfloat16;
+        const acc_sh = [_]i32{ s.m, s.n_dim };
+        const k524 = [_]i32{524288};
+        const b4096 = [_]i32{4096};
+        const s1 = [_]i32{1};
+        const gm = [_]i32{s.m};
+        const cfg: v1.GemmConfig = .{
+            .mode = 2,
+            .fold = 1,
+            .fb = s.fb,
+            .wrow = s.wrow,
+            .bm = s.bm,
+            .bn = s.bn,
+            .nsg = s.nsg,
+            .swz = @intCast(s.swz),
+            .two = false,
+            .split = s.split,
+        };
+        const v1_why = v1.refusalBlockWithFinalDn(
+            cfg,
+            .{ .shape = &x_sh, .dtype = .int8 },
+            .{ .shape = &w_sh, .dtype = .int8 },
+            .{ .shape = &xs_sh, .dtype = .float32 },
+            .{ .shape = ws_sh, .dtype = .float32 },
+            .bfloat16,
+            false,
+            if (s.det5) .{
+                .y_acc = .{ .shape = &acc_sh, .dtype = .int32 },
+                .ht_key = .{ .shape = &k524, .dtype = .uint32 },
+                .ht_val = .{ .shape = &k524, .dtype = .int32 },
+                .ovf_bloom = .{ .shape = &b4096, .dtype = .uint32 },
+                .ht_stat = .{ .shape = &s1, .dtype = .uint32 },
+                .gate = .{ .shape = &gm, .dtype = .bfloat16 },
+            } else null,
+        );
+        const f: oc.Facts(dd.FoldExtArg) = .init(.{
+            .x = makeFacts(&x_sh, .int8, 1),
+            .w = makeFacts(&w_sh, .int8, 2),
+            .xs = makeFacts(&xs_sh, .float32, 3),
+            .ws = makeFacts(ws_sh, .float32, 4),
+            .y = makeFacts(&y_sh, y_dt, 5),
+            .dn_acc = if (s.det5) makeFacts(&acc_sh, .int32, 6) else null,
+            .dn_keys = if (s.det5) makeFacts(&k524, .uint32, 7) else null,
+            .dn_vals = if (s.det5) makeFacts(&k524, .int32, 8) else null,
+            .dn_bloom = if (s.det5) makeFacts(&b4096, .uint32, 9) else null,
+            .dn_stat = if (s.det5) makeFacts(&s1, .uint32, 10) else null,
+            .dn_gate = if (s.det5) makeFacts(&gm, .bfloat16, 11) else null,
+        });
+        cases[n] = mkCase(s.name, v1_why, oc.validate(&dd.FOLD_EXT_CONTRACT, .metal, &f, .{
+            .tile = s.tile,
+            .fb = @intCast(s.fb),
+            .wrow = s.wrow,
+            .swz = s.swz,
+            .split = @intCast(s.split),
         }));
         n += 1;
     }
@@ -650,9 +789,9 @@ test "refusal-parity: family 4 dense_int8 boundary grid (incl. C1 & C3)" {
 // =============================================================================
 // Family 5: NAX-Int8 (incl. C2 STEP 15 Pass 1 K >= 256 & K % 256 == 0!)
 // =============================================================================
-test "refusal-parity: family 5 nax_int8 boundary grid (incl. C2)" {
+test "refusal-parity: family 5 nax_int8 boundary grid (incl. C2 & item-3 S15 SIMT GEMV)" {
     const pd = nax_int8.pkg_e_dispatch;
-    var cases: [40]rg.GridOutcome = undefined;
+    var cases: [64]rg.GridOutcome = undefined;
     var n: usize = 0;
 
     // 5a. STEP 15 Pass 1 (C2!): v1 requires K >= 256 and K % 256 == 0, M in 1..128, topk_p1 in 1..16
@@ -680,7 +819,9 @@ test "refusal-parity: family 5 nax_int8 boundary grid (incl. C2)" {
             .{ .shape = &wq_sh, .dtype = .uint8 },
             .{ .shape = &ws_sh, .dtype = .float16 },
             .{ .shape = &ws_sh, .dtype = .float16 },
-            .bfloat16, s.vocab, s.tk,
+            .bfloat16,
+            s.vocab,
+            s.tk,
         );
         const f: oc.Facts(pd.LmhS15Arg) = .init(.{
             .x_rot = makeFacts(&x_sh, .float16, 1),
@@ -694,9 +835,13 @@ test "refusal-parity: family 5 nax_int8 boundary grid (incl. C2)" {
             .out_sum = null,
         });
         const v2_res = oc.validate(&pd.LMH_S15_CONTRACT, .metal, &f, .{
-            .bn = 64, .need_lse = false,
-            .vocab = @intCast(@max(s.vocab, 0)), .topk_p1 = @intCast(@max(s.tk, 0)),
-            .has_mask = false, .logit_dt = .bfloat16, .softcap = 0.0,
+            .bn = 64,
+            .need_lse = false,
+            .vocab = @intCast(@max(s.vocab, 0)),
+            .topk_p1 = @intCast(@max(s.tk, 0)),
+            .has_mask = false,
+            .logit_dt = .bfloat16,
+            .softcap = 0.0,
         });
         cases[n] = mkCase(s.name, v1_why, v2_res);
         n += 1;
@@ -723,7 +868,8 @@ test "refusal-parity: family 5 nax_int8 boundary grid (incl. C2)" {
             .{ .shape = &xs_sh, .dtype = .float32 },
             .{ .shape = &w_sh, .dtype = .int8 },
             .{ .shape = &ws_sh, .dtype = .float32 },
-            .bfloat16, s.nsg,
+            .bfloat16,
+            s.nsg,
         );
         const f: oc.Facts(pd.S8Arg) = .init(.{
             .xq = makeFacts(&x_sh, .int8, 1),
@@ -792,7 +938,8 @@ test "refusal-parity: family 5 nax_int8 boundary grid (incl. C2)" {
             .y = makeFacts(&.{ s.m, 64 }, .bfloat16, 5),
         });
         cases[n] = mkCase(s.name, v1_why, oc.validate(&pd.Q4_AFFINE_S18_CONTRACT, .metal, &f, .{
-            .stage_x = false, .sum64_tg = false,
+            .stage_x = false,
+            .sum64_tg = false,
         }));
         n += 1;
     }
@@ -815,7 +962,8 @@ test "refusal-parity: family 5 nax_int8 boundary grid (incl. C2)" {
             .{ .shape = &x_sh, .dtype = .bfloat16 },
             .{ .shape = &w_sh, .dtype = .int8 },
             .{ .shape = ws_sh, .dtype = .float32 },
-            .bfloat16, @intCast(s.nsg),
+            .bfloat16,
+            @intCast(s.nsg),
         );
         const f: oc.Facts(pd.GemvS2Arg) = .init(.{
             .x_rot = makeFacts(&x_sh, .bfloat16, 1),
@@ -824,7 +972,65 @@ test "refusal-parity: family 5 nax_int8 boundary grid (incl. C2)" {
             .y = makeFacts(&.{ s.m, 64 }, .bfloat16, 4),
         });
         cases[n] = mkCase(s.name, v1_why, oc.validate(&pd.GEMV_S2_CONTRACT, .metal, &f, .{
-            .b_blk = s.b_blk, .is_row_mode = s.row, .nsg = s.nsg, .fast_mode = 0,
+            .b_blk = s.b_blk,
+            .is_row_mode = s.row,
+            .nsg = s.nsg,
+            .fast_mode = 0,
+        }));
+        n += 1;
+    }
+
+    // 5f. Item-3 STEP 15 Q2-G64 SIMT GEMV / WideGemv (`LMH_S15_GEMV_CONTRACT` vs `v1.refusalLmhS15Pass1Base`)
+    const s15g_specs = [_]struct { name: []const u8, m: i32, vocab: i32, k: i32, tk: i32, sum64: bool, wide_reg_w: bool }{
+        .{ .name = "s15g_m1_k256_ok", .m = 1, .vocab = 128, .k = 256, .tk = 4, .sum64 = false, .wide_reg_w = false },
+        .{ .name = "s15g_m16_sum64_k2048_ok", .m = 16, .vocab = 200, .k = 2048, .tk = 32, .sum64 = true, .wide_reg_w = false },
+        .{ .name = "s15g_m128_k4096_ok", .m = 128, .vocab = 200, .k = 4096, .tk = 16, .sum64 = false, .wide_reg_w = false },
+        .{ .name = "s15g_m129_over", .m = 129, .vocab = 128, .k = 256, .tk = 4, .sum64 = false, .wide_reg_w = false },
+        .{ .name = "s15g_k192_under", .m = 4, .vocab = 128, .k = 192, .tk = 4, .sum64 = false, .wide_reg_w = false },
+        .{ .name = "s15g_sum64_k2304_over", .m = 4, .vocab = 128, .k = 2304, .tk = 4, .sum64 = true, .wide_reg_w = false },
+        .{ .name = "s15g_tk33_over", .m = 4, .vocab = 128, .k = 256, .tk = 33, .sum64 = false, .wide_reg_w = false },
+        .{ .name = "s15g_vocab_over_n", .m = 4, .vocab = 201, .k = 256, .tk = 4, .sum64 = false, .wide_reg_w = false },
+        .{ .name = "s15g_wide_reg_w_m17_ok", .m = 17, .vocab = 128, .k = 2048, .tk = 8, .sum64 = true, .wide_reg_w = true },
+    };
+    for (s15g_specs) |s| {
+        const n_rows: i32 = 200;
+        const num_tgs: i32 = @divTrunc(s.vocab + 127, 128);
+        const x_sh = [_]i32{ s.m, s.k };
+        const wq_sh = [_]i32{ n_rows, @divTrunc(s.k, 4) };
+        const ws_sh = [_]i32{ n_rows, @divTrunc(s.k, 64) };
+        const mk_sh = [_]i32{s.vocab};
+        const o_sh = [_]i32{ s.m, @max(num_tgs, 1), @max(s.tk, 1) };
+        const v1_why = v1.refusalLmhS15Pass1Base(
+            .{ .shape = &x_sh, .dtype = .float16 },
+            .{ .shape = &wq_sh, .dtype = .uint8 },
+            .{ .shape = &ws_sh, .dtype = .float16 },
+            .{ .shape = &ws_sh, .dtype = .float16 },
+            .bfloat16,
+            s.vocab,
+            s.tk,
+            0,
+            s.sum64,
+        );
+        const f: oc.Facts(pd.LmhS15GemvArg) = .init(.{
+            .x_rot = makeFacts(&x_sh, .float16, 1),
+            .wq_q2 = makeFacts(&wq_sh, .uint8, 2),
+            .ws_q2 = makeFacts(&ws_sh, .float16, 3),
+            .wb_q2 = makeFacts(&ws_sh, .float16, 4),
+            .mask = makeFacts(&mk_sh, .uint8, 5),
+            .out_v = makeFacts(&o_sh, .float32, 6),
+            .out_i = makeFacts(&o_sh, .int32, 7),
+            .out_max = null,
+            .out_sum = null,
+        });
+        cases[n] = mkCase(s.name, v1_why, oc.validate(&pd.LMH_S15_GEMV_CONTRACT, .metal, &f, .{
+            .need_lse = false,
+            .sum64_tg = s.sum64,
+            .wide_reg_w = s.wide_reg_w,
+            .vocab = @intCast(@max(s.vocab, 0)),
+            .topk_p1 = @intCast(@max(s.tk, 0)),
+            .has_mask = false,
+            .logit_dt = .bfloat16,
+            .softcap = 0.0,
         }));
         n += 1;
     }

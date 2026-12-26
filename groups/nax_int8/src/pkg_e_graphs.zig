@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Package E KGDAG graphs for `groups/nax_int8/` (144 graphs, zero copied cores):
+//! Package E KGDAG graphs for `groups/nax_int8/` (150 graphs, zero copied cores):
 //!   1. `hint8_moe.metal` modes 3 (`NaxInt8MoeCore` ext, 6 graphs) & 4 (`Hint8MoeV1GemvCore`, 3 graphs)
 //!   2. `hint8_gemv.metal` STEP 2 (`NaxInt8GemvCore` ext, 12 graphs), `GEMV_SMEM_X=1` (`NaxInt8GenericGemvCore` ext, 12 graphs),
 //!      STEP 5 Multi3 (`NaxInt8GemvCore` ext, 12 graphs)
 //!   3. `hint8_decode.metal` STEP 3 (`Hint8FusedRotGemvCore`, 18 graphs), STEP 8 (`Hint8I8SmallMGemvCore`, 6 graphs),
 //!      STEP 11 (`Hint8SwigluRotGemvCore`, 9 graphs), STEP 18 (`Hint8Q4G64AffineGemvCore`, 18 graphs)
 //!   4. `hint8_decode.metal` LM-head STEP 6 (6), STEP 7 (1), STEP 9 (1), STEP 10 (6), STEP 12 (6), STEP 13 (1),
-//!      STEP 15 (`Q2G64NaxSmallMCore` ext, 8), STEP 16 (1), STEP 17 (`Q2Top32RerankBlkCore` ext, 9), STEP 19 (9)
+//!      STEP 15 (`Q2G64NaxSmallMCore` ext 8 + `Q2G64GemvTop32Core` ext SIMT/WideGemv 6), STEP 16 (1),
+//!      STEP 17 (`Q2Top32RerankBlkCore` ext, 9), STEP 19 (9)
 //! Note: `HINT8_STEP == 4` is dead in v1 (wrapper removed in commit `de2605a`, zero callers in `src/`).
 
 const std = @import("std");
@@ -898,6 +899,57 @@ pub const LMH_S15_TABLE = [_]LmhS15Entry{
     makeS15Entry(128, true),
 };
 
+// STEP 15 SIMT GEMV & WideGemv (`Q2G64GemvTop32Core` extended: STAGE_X=0, SUM64_TG=0|1, M=1..128, WIDE_REG_W=0|1)
+pub const LmhS15GemvEntry = struct {
+    id: [:0]const u8,
+    tm: u32, // 1 or 8
+    wide_reg_w: bool,
+    need_lse: bool,
+    smem: u32,
+    graph: tree.Graph,
+};
+
+fn makeS15GemvEntry(comptime tm: u32, comptime wide_reg_w: bool, comptime need_lse: bool) LmhS15GemvEntry {
+    const mtag = if (wide_reg_w) "widereg_" else if (tm == 1) "tm1_" else "tm8_";
+    const id = "nax_int8_pkg_e_lmh_s15_gemv_" ++ mtag ++ (if (need_lse) "lse" else "nolse");
+    const loader = if (wide_reg_w)
+        (if (need_lse) "Q2GemvExtWideRegLseLoader" else "Q2GemvExtWideRegNoLseLoader")
+    else if (tm == 1)
+        (if (need_lse) "Q2GemvExtTm1LseLoader" else "Q2GemvExtTm1NoLseLoader")
+    else
+        (if (need_lse) "Q2GemvExtTm8LseLoader" else "Q2GemvExtTm8NoLseLoader");
+    const smem: u32 = if (wide_reg_w) (if (need_lse) 27648 else 26624) else tm * 384;
+    return .{
+        .id = id,
+        .tm = tm,
+        .wide_reg_w = wide_reg_w,
+        .need_lse = need_lse,
+        .smem = smem,
+        .graph = makeMapGraph(
+            id,
+            HDR_Q2,
+            "Q2G64GemvTop32Core",
+            loader,
+            "Q2G64Pass1Store",
+            VT_F16,
+            VT_F32,
+            &OPS_S15_W2A16,
+            if (need_lse) &OUT_VIMS else &OUT_VI,
+            &PARAM_MROWS_SOFTCAP,
+            smem,
+        ),
+    };
+}
+
+pub const LMH_S15_GEMV_TABLE = [_]LmhS15GemvEntry{
+    makeS15GemvEntry(1, false, false),
+    makeS15GemvEntry(1, false, true),
+    makeS15GemvEntry(8, false, false),
+    makeS15GemvEntry(8, false, true),
+    makeS15GemvEntry(8, true, false),
+    makeS15GemvEntry(8, true, true),
+};
+
 pub const graph_lmh_s16_q2_fast_merge = makeMapGraph("nax_int8_pkg_e_lmh_s16_q2_fast_merge", HDR_LMH, "Q2G64FastMergeCore", "LmhOutVLoader", "LmhTopIdsStore", VT_F32, VT_I32, &OPS_S7_S16, &OUT_TOPIDS, &PARAM_NONE, 64);
 
 // STEP 17 (`Q2Top32RerankBlkCore` extended: {f16, bf16, f32} x {lse, topk, greedy})
@@ -1059,7 +1111,7 @@ pub const GRAPHS = blk: {
     const total = MOE_COOP_TABLE.len + MOE_GEMV_TABLE.len +
         GEMV_STEP2_TABLE.len + GEMV_SMEMX_TABLE.len + GEMV_MULTI3_TABLE.len +
         FUSED_ROT_S3_TABLE.len + I8_SMALLM_S8_TABLE.len + SWIGLU_ROT_S11_TABLE.len + Q4_AFFINE_S18_TABLE.len +
-        LMH_S6_TABLE.len + 2 + LMH_S10_TABLE.len + LMH_S12_TABLE.len + 1 + LMH_S15_TABLE.len + 1 +
+        LMH_S6_TABLE.len + 2 + LMH_S10_TABLE.len + LMH_S12_TABLE.len + 1 + LMH_S15_TABLE.len + LMH_S15_GEMV_TABLE.len + 1 +
         LMH_S17_TABLE.len + LMH_S19_TABLE.len;
     var out: [total]GraphEntry = undefined;
     var idx: usize = 0;
@@ -1079,6 +1131,7 @@ pub const GRAPHS = blk: {
     for (LMH_S12_TABLE) |e| { out[idx] = .{ .graph = e.graph }; idx += 1; }
     out[idx] = .{ .graph = graph_lmh_s13_q4_pass2 }; idx += 1;
     for (LMH_S15_TABLE) |e| { out[idx] = .{ .graph = e.graph }; idx += 1; }
+    for (LMH_S15_GEMV_TABLE) |e| { out[idx] = .{ .graph = e.graph }; idx += 1; }
     out[idx] = .{ .graph = graph_lmh_s16_q2_fast_merge }; idx += 1;
     for (LMH_S17_TABLE) |e| { out[idx] = .{ .graph = e.graph }; idx += 1; }
     for (LMH_S19_TABLE) |e| { out[idx] = .{ .graph = e.graph }; idx += 1; }

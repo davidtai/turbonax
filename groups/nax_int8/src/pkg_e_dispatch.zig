@@ -2012,6 +2012,223 @@ pub fn encodeLmhS15(
 }
 
 // =============================================================================
+// 14b. LM-Head STEP 15 SIMT GEMV & WideGemv (`Q2G64GemvTop32Core` extended)
+// =============================================================================
+pub const LmhS15GemvSpec = struct {
+    need_lse: bool,
+    sum64_tg: bool,
+    wide_reg_w: bool = false,
+    vocab: u32,
+    topk_p1: u32, // 1..32 (1..8 when wide_reg_w)
+    has_mask: bool = false,
+    logit_dt: op_contract.DType = .bfloat16,
+    softcap: f32 = 0.0,
+};
+
+pub const LmhS15GemvArg = enum { x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max, out_sum };
+const LmhS15GemvDims = struct { row_idx: usize, m: u32, k: u32, num_tgs: u32, out_dt_code: u32, smem: u32 };
+pub const LMH_S15_GEMV_BUNDLES = tableBundles(g.LMH_S15_GEMV_TABLE);
+const LMH_S15_GEMV_KERNELS = tableKernelNames(g.LMH_S15_GEMV_TABLE);
+comptime {
+    assertTableSlotsEqual([_]g.LmhS15GemvEntry{ g.LMH_S15_GEMV_TABLE[0], g.LMH_S15_GEMV_TABLE[2], g.LMH_S15_GEMV_TABLE[4] }, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask", "out_v", "out_i" }, true);
+    assertTableSlotsEqual([_]g.LmhS15GemvEntry{ g.LMH_S15_GEMV_TABLE[1], g.LMH_S15_GEMV_TABLE[3], g.LMH_S15_GEMV_TABLE[5] }, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask", "out_v", "out_i", "out_max", "out_sum" }, true);
+}
+
+pub fn selectLmhS15GemvIndex(m: u32, wide_reg_w: bool, need_lse: bool) ?usize {
+    const want_tm: u32 = if (!wide_reg_w and m == 1) 1 else 8;
+    for (g.LMH_S15_GEMV_TABLE, 0..) |e, i| {
+        if (e.tm == want_tm and e.wide_reg_w == wide_reg_w and e.need_lse == need_lse) return i;
+    }
+    return null;
+}
+
+fn validateLmhS15GemvDims(facts: *const op_contract.Facts(LmhS15GemvArg), spec: LmhS15GemvSpec) op_contract.Error!op_contract.Need(LmhS15GemvArg, LmhS15GemvDims) {
+    const out_code = try qsDtToOutCode(spec.logit_dt);
+    const xf = facts.get(.x_rot).?;
+    const q2f = facts.get(.wq_q2).?;
+    const s2f = facts.get(.ws_q2).?;
+    const b2f = facts.get(.wb_q2).?;
+    const mf = facts.get(.mask).?;
+    const ovf = facts.get(.out_v).?;
+    const oif = facts.get(.out_i).?;
+    const m = try op_contract.checkedPosDimU32(xf.shape[0]);
+    const k = try op_contract.checkedPosDimU32(xf.shape[1]);
+    const n_tot = try op_contract.checkedPosDimU32(q2f.shape[0]);
+
+    // Exact v1 refusal parity (`src/w8a8/hint8_decode.zig:1869-1941`):
+    if (m < 1 or m > 128 or k < 256 or (k % 256) != 0) return error.InvalidShape;
+    if (spec.sum64_tg and k > 2048) return error.InvalidShape;
+    if (spec.wide_reg_w) {
+        if (m <= 16 or !spec.sum64_tg or k > 2048 or spec.topk_p1 < 1 or spec.topk_p1 > 8) return error.InvalidShape;
+    } else {
+        if (spec.topk_p1 < 1 or spec.topk_p1 > 32) return error.InvalidShape;
+    }
+    if (q2f.shape[1] != k / 4 or s2f.shape[0] != n_tot or s2f.shape[1] != k / 64) return error.InvalidShape;
+    if (b2f.shape[0] != n_tot or b2f.shape[1] != k / 64) return error.InvalidShape;
+    if (spec.vocab == 0 or spec.vocab > n_tot) return error.InvalidShape;
+    const ridx = selectLmhS15GemvIndex(m, spec.wide_reg_w, spec.need_lse) orelse return error.InvalidShape;
+
+    const num_tgs = ceilDiv(spec.vocab, 128);
+    const topk1 = (!spec.need_lse) and (spec.topk_p1 == 1);
+    const ms_elems = try op_contract.checkedMulU64(m, num_tgs);
+    const out_elems = if (topk1) ms_elems else try op_contract.checkedMulU64(ms_elems, spec.topk_p1);
+    if (topk1) {
+        if (ovf.ndim != 2 or ovf.shape[0] != m or ovf.shape[1] != num_tgs) return error.InvalidShape;
+        if (oif.ndim != 2 or oif.shape[0] != m or oif.shape[1] != num_tgs) return error.InvalidShape;
+    } else {
+        if (ovf.ndim != 3 or ovf.shape[0] != m or ovf.shape[1] != num_tgs or ovf.shape[2] != spec.topk_p1) return error.InvalidShape;
+        if (oif.ndim != 3 or oif.shape[0] != m or oif.shape[1] != num_tgs or oif.shape[2] != spec.topk_p1) return error.InvalidShape;
+    }
+
+    if (!op_contract.isByteOffsetAligned(xf, 8) or !op_contract.isByteOffsetAligned(q2f, 16) or
+        !op_contract.isByteOffsetAligned(s2f, 2) or !op_contract.isByteOffsetAligned(b2f, 2) or
+        !op_contract.isByteOffsetAligned(ovf, 4) or !op_contract.isByteOffsetAligned(oif, 4)) return error.InvalidShape;
+    if (spec.has_mask and mf.shape[0] < spec.vocab) return error.InvalidShape;
+
+    var lse_elems: u64 = 0;
+    if (spec.need_lse) {
+        const omf = facts.get(.out_max) orelse return error.InvalidShape;
+        const osf = facts.get(.out_sum) orelse return error.InvalidShape;
+        if (!op_contract.isByteOffsetAligned(omf, 4) or !op_contract.isByteOffsetAligned(osf, 4)) return error.InvalidShape;
+        if (omf.shape[0] != m or omf.shape[1] != num_tgs or osf.shape[0] != m or osf.shape[1] != num_tgs) return error.InvalidShape;
+        lse_elems = ms_elems;
+    } else {
+        if (facts.get(.out_max) != null or facts.get(.out_sum) != null) return error.InvalidShape;
+    }
+    return .{
+        .dims = .{ .row_idx = ridx, .m = m, .k = k, .num_tgs = num_tgs, .out_dt_code = out_code, .smem = g.LMH_S15_GEMV_TABLE[ridx].smem },
+        .elems = .init(.{
+            .x_rot = try op_contract.checkedMulU64(m, k),
+            .wq_q2 = try op_contract.checkedMulU64(n_tot, k / 4),
+            .ws_q2 = try op_contract.checkedMulU64(n_tot, k / 64),
+            .wb_q2 = try op_contract.checkedMulU64(n_tot, k / 64),
+            .mask = if (spec.has_mask) spec.vocab else 1,
+            .out_v = out_elems,
+            .out_i = out_elems,
+            .out_max = lse_elems,
+            .out_sum = lse_elems,
+        }),
+    };
+}
+
+pub const LMH_S15_GEMV_CONTRACT: op_contract.OpContract(LmhS15GemvArg, Route, LmhS15GemvSpec, LmhS15GemvDims) = .{
+    .args = .init(.{
+        .x_rot = roArg(op_contract.Rank.exact(2), op_contract.DTypeSet.only(.float16), true),
+        .wq_q2 = roArg(op_contract.Rank.exact(2), op_contract.DTypeSet.only(.uint8), true),
+        .ws_q2 = roArg(op_contract.Rank.exact(2), op_contract.DTypeSet.only(.float16), true),
+        .wb_q2 = roArg(op_contract.Rank.exact(2), op_contract.DTypeSet.only(.float16), true),
+        .mask = roArg(op_contract.Rank.exact(1), ALL_RO_U8, true),
+        .out_v = woArg(op_contract.Rank.range(2, 3), op_contract.DTypeSet.only(.float32), true),
+        .out_i = woArg(op_contract.Rank.range(2, 3), op_contract.DTypeSet.only(.int32), true),
+        .out_max = woArg(op_contract.Rank.exact(2), op_contract.DTypeSet.only(.float32), false),
+        .out_sum = woArg(op_contract.Rank.exact(2), op_contract.DTypeSet.only(.float32), false),
+    }),
+    .kernels = .init(.{ .metal = &LMH_S15_GEMV_KERNELS }),
+    .dims = validateLmhS15GemvDims,
+};
+
+pub fn encodeLmhS15GemvWithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: LmhS15GemvSpec,
+    x_rot: qs.Tensor,
+    wq_q2: qs.Tensor,
+    ws_q2: qs.Tensor,
+    wb_q2: qs.Tensor,
+    mask: qs.Tensor,
+    out_v: qs.Tensor,
+    out_i: qs.Tensor,
+    out_max_opt: ?qs.Tensor,
+    out_sum_opt: ?qs.Tensor,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(LmhS15GemvArg) = .init(.{
+        .x_rot = x_rot.facts(),
+        .wq_q2 = wq_q2.facts(),
+        .ws_q2 = ws_q2.facts(),
+        .wb_q2 = wb_q2.facts(),
+        .mask = mask.facts(),
+        .out_v = out_v.facts(),
+        .out_i = out_i.facts(),
+        .out_max = if (out_max_opt) |t| t.facts() else null,
+        .out_sum = if (out_sum_opt) |t| t.facts() else null,
+    });
+    const v = try op_contract.validate(&LMH_S15_GEMV_CONTRACT, .metal, &facts, spec);
+    if (pso.kernel_id != op_contract.kernelId(LMH_S15_GEMV_BUNDLES[v.dims.row_idx].fn_name_z)) return error.InvalidShape;
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 256) return error.OccupancyFloorFailed;
+    const sc = softcapBits(spec.softcap);
+    const p: g.PkgEMRowsSoftcapParams = .{ .m_rows = v.dims.m, .softcap_bits = sc.cap, .inv_softcap_bits = sc.inv_cap };
+    try enc.bindPipeline(v.ticket(), pso);
+    if (!spec.need_lse) {
+        const r0 = comptime g.LMH_S15_GEMV_TABLE[0].graph.single;
+        try enc.setTensorReadOnly(x_rot, comptime bufSlot(r0, "x_rot"));
+        try enc.setTensorReadOnly(wq_q2, comptime bufSlot(r0, "wq_q2"));
+        try enc.setTensorReadOnly(ws_q2, comptime bufSlot(r0, "ws_q2"));
+        try enc.setTensorReadOnly(wb_q2, comptime bufSlot(r0, "wb_q2"));
+        try enc.setTensorReadOnly(mask, comptime bufSlot(r0, "mask"));
+        try enc.setTensor(out_v, comptime bufSlot(r0, "out_v"));
+        try enc.setTensor(out_i, comptime bufSlot(r0, "out_i"));
+        try enc.setValue(g.PkgEMRowsSoftcapParams, &p, comptime paramsSlot(r0));
+    } else {
+        const r0 = comptime g.LMH_S15_GEMV_TABLE[1].graph.single;
+        try enc.setTensorReadOnly(x_rot, comptime bufSlot(r0, "x_rot"));
+        try enc.setTensorReadOnly(wq_q2, comptime bufSlot(r0, "wq_q2"));
+        try enc.setTensorReadOnly(ws_q2, comptime bufSlot(r0, "ws_q2"));
+        try enc.setTensorReadOnly(wb_q2, comptime bufSlot(r0, "wb_q2"));
+        try enc.setTensorReadOnly(mask, comptime bufSlot(r0, "mask"));
+        try enc.setTensor(out_v, comptime bufSlot(r0, "out_v"));
+        try enc.setTensor(out_i, comptime bufSlot(r0, "out_i"));
+        try enc.setTensor(out_max_opt.?, comptime bufSlot(r0, "out_max"));
+        try enc.setTensor(out_sum_opt.?, comptime bufSlot(r0, "out_sum"));
+        try enc.setValue(g.PkgEMRowsSoftcapParams, &p, comptime paramsSlot(r0));
+    }
+    const grid: [3]u32 = .{ v.dims.num_tgs, 1, 1 };
+    const tg: [3]u32 = .{ 256, 1, 1 };
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return makeResult(g.LMH_S15_GEMV_TABLE[v.dims.row_idx].id, grid, tg, pso, v.dims.smem);
+}
+
+pub fn encodeLmhS15Gemv(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: LmhS15GemvSpec,
+    x_rot: qs.Tensor,
+    wq_q2: qs.Tensor,
+    ws_q2: qs.Tensor,
+    wb_q2: qs.Tensor,
+    mask: qs.Tensor,
+    out_v: qs.Tensor,
+    out_i: qs.Tensor,
+    out_max_opt: ?qs.Tensor,
+    out_sum_opt: ?qs.Tensor,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(LmhS15GemvArg) = .init(.{
+        .x_rot = x_rot.facts(),
+        .wq_q2 = wq_q2.facts(),
+        .ws_q2 = ws_q2.facts(),
+        .wb_q2 = wb_q2.facts(),
+        .mask = mask.facts(),
+        .out_v = out_v.facts(),
+        .out_i = out_i.facts(),
+        .out_max = if (out_max_opt) |t| t.facts() else null,
+        .out_sum = if (out_sum_opt) |t| t.facts() else null,
+    });
+    const v = try op_contract.validate(&LMH_S15_GEMV_CONTRACT, .metal, &facts, spec);
+    const topk1 = (!spec.need_lse) and (spec.topk_p1 == 1);
+    var fc: qs.FnConstants = .none;
+    try fc.putUint32(206, v.dims.k);
+    if (!spec.wide_reg_w) try fc.putUint32(216, @intFromBool(spec.sum64_tg));
+    try fc.putUint32(217, spec.vocab);
+    try fc.putUint32(218, v.dims.num_tgs);
+    try fc.putUint32(221, spec.topk_p1);
+    try fc.putUint32(222, @intFromBool(spec.has_mask));
+    try fc.putUint32(223, v.dims.out_dt_code);
+    if (!spec.need_lse) try fc.putUint32(225, @intFromBool(topk1));
+    const pso = try getPsoFc(dev, cache, LMH_S15_GEMV_BUNDLES[v.dims.row_idx], &fc);
+    return encodeLmhS15GemvWithPso(enc, pso, spec, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt);
+}
+
+// =============================================================================
 // 15. LM-Head STEP 16 (`Q2G64FastMergeCore`)
 // =============================================================================
 pub const LmhS16Arg = enum { out_v, out_i, top_ids };
@@ -2525,4 +2742,41 @@ test "pkg_e nax_int8: BM=1 never picked for M > 1 and STEP 17 rerank_k=16 only f
         error.InvalidShape,
         op_contract.validate(&LMH_S17_CONTRACT, .metal, &f17, .{ .mode = .lse, .vocab = 64, .num_tgs = 2, .topk_p1 = 4, .topk = 4, .rerank_k = 16 }),
     );
+}
+
+test "pkg_e nax_int8: STEP 15 SIMT GEMV & WideGemv refusal matches v1 boundaries" {
+    const mk = struct {
+        fn run(m: u32, k: u32, vocab: u32, topk_p1: u32, need_lse: bool) op_contract.Facts(LmhS15GemvArg) {
+            const num_tgs: u32 = (vocab + 127) / 128;
+            const topk1 = (!need_lse) and (topk_p1 == 1);
+            return .init(.{
+                .x_rot = makeFacts(.float16, &.{ m, k }, 0, 1),
+                .wq_q2 = makeFacts(.uint8, &.{ vocab, k / 4 }, 0, 2),
+                .ws_q2 = makeFacts(.float16, &.{ vocab, k / 64 }, 0, 3),
+                .wb_q2 = makeFacts(.float16, &.{ vocab, k / 64 }, 0, 4),
+                .mask = makeFacts(.uint8, &.{vocab}, 0, 5),
+                .out_v = if (topk1) makeFacts(.float32, &.{ m, num_tgs }, 0, 6) else makeFacts(.float32, &.{ m, num_tgs, topk_p1 }, 0, 6),
+                .out_i = if (topk1) makeFacts(.int32, &.{ m, num_tgs }, 0, 7) else makeFacts(.int32, &.{ m, num_tgs, topk_p1 }, 0, 7),
+                .out_max = if (need_lse) makeFacts(.float32, &.{ m, num_tgs }, 0, 8) else null,
+                .out_sum = if (need_lse) makeFacts(.float32, &.{ m, num_tgs }, 0, 9) else null,
+            });
+        }
+    }.run;
+
+    // K=192 (<256) and K=320 (not %256) refused; K=256 and K=4096 (sum64=false) accepted
+    const f_k192 = mk(4, 192, 256, 4, false);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&LMH_S15_GEMV_CONTRACT, .metal, &f_k192, .{ .need_lse = false, .sum64_tg = true, .vocab = 256, .topk_p1 = 4 }));
+    const f_k4096 = mk(4, 4096, 256, 4, false);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&LMH_S15_GEMV_CONTRACT, .metal, &f_k4096, .{ .need_lse = false, .sum64_tg = true, .vocab = 256, .topk_p1 = 4 }));
+    _ = try op_contract.validate(&LMH_S15_GEMV_CONTRACT, .metal, &f_k4096, .{ .need_lse = false, .sum64_tg = false, .vocab = 256, .topk_p1 = 4 });
+
+    // M=129 (>128) refused; WIDE_REG_W requires M>16, sum64_tg, K<=2048, topk_p1<=8
+    const f_m129 = mk(129, 256, 256, 4, false);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&LMH_S15_GEMV_CONTRACT, .metal, &f_m129, .{ .need_lse = false, .sum64_tg = true, .vocab = 256, .topk_p1 = 4 }));
+    const f_m16 = mk(16, 256, 256, 4, false);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&LMH_S15_GEMV_CONTRACT, .metal, &f_m16, .{ .need_lse = false, .sum64_tg = true, .wide_reg_w = true, .vocab = 256, .topk_p1 = 4 }));
+    const f_m17_k9 = mk(17, 256, 256, 9, false);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&LMH_S15_GEMV_CONTRACT, .metal, &f_m17_k9, .{ .need_lse = false, .sum64_tg = true, .wide_reg_w = true, .vocab = 256, .topk_p1 = 9 }));
+    const f_m17 = mk(17, 2048, 256, 8, true);
+    _ = try op_contract.validate(&LMH_S15_GEMV_CONTRACT, .metal, &f_m17, .{ .need_lse = true, .sum64_tg = true, .wide_reg_w = true, .vocab = 256, .topk_p1 = 8 });
 }
