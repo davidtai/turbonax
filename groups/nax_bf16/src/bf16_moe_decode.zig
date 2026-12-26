@@ -11,6 +11,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const gen = @import("turbonax_fusion_generated");
+const fc_pipeline = @import("fc_pipeline");
 const graphs = @import("bf16_moe_decode_graphs.zig");
 
 const op_contract = qs.op_contract;
@@ -220,6 +221,14 @@ fn checkS1(
     };
 }
 
+fn s1FnConstants(d: S1Dims) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putInt32(0, @intCast(d.k));
+    try fc.putInt32(1, @intCast(d.inter));
+    try fc.putInt32(2, @intCast(d.topk));
+    return fc;
+}
+
 pub fn encodeBf16MoeS1SwigluWithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -238,10 +247,8 @@ pub fn encodeBf16MoeS1SwigluWithPso(
     });
     const d = v.dims;
     const row = S1_GRAPH_TABLE[d.table_idx];
-    if (pso.kernel_id != op_contract.kernelId(row.bundle.fn_name_z)) return error.UnvalidatedDispatch;
-    if (pso.simd_width != 32 or pso.max_tg_threads < graphs.S1_TG_THREADS) return error.OccupancyFloorFailed;
-
-    try enc.bindPipeline(v.ticket(), pso);
+    const expected_fc = try s1FnConstants(d);
+    try fc_pipeline.bindChecked(enc, v.ticket(), row.bundle, pso, &expected_fc, graphs.S1_TG_THREADS);
     try enc.setTensorReadOnly(spec.x, S1_SLOTS.x);
     try enc.setTensorReadOnly(spec.w, S1_SLOTS.w);
     try enc.setTensorReadOnly(spec.inds, S1_SLOTS.inds);
@@ -272,14 +279,9 @@ pub fn encodeBf16MoeS1Swiglu(
         .topk = spec.topk,
     });
     const d = v.dims;
-    var fc: qs.FnConstants = .{};
-    try fc.putInt32(0, @intCast(d.k));
-    try fc.putInt32(1, @intCast(d.inter));
-    try fc.putInt32(2, @intCast(d.topk));
-
+    const fc = try s1FnConstants(d);
     const row = S1_GRAPH_TABLE[d.table_idx];
-    const target = row.bundle.sourceFor(dev.vt.kind) orelse return error.UnsupportedOperation;
-    const pso = try cache.getOrCompileStaticFc(dev, target.lang, target.src, row.bundle.fn_name_z, row.bundle.math_mode, &fc);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, row.bundle, &fc);
     return encodeBf16MoeS1SwigluWithPso(enc, pso, spec);
 }
 
@@ -472,6 +474,14 @@ fn checkS2(
     };
 }
 
+fn s2FnConstants(d: S2Dims) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putInt32(3, @intCast(d.k_out));
+    try fc.putInt32(4, @intCast(d.inter));
+    try fc.putInt32(5, @intCast(d.topk));
+    return fc;
+}
+
 pub fn encodeBf16MoeS2WsumWithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
@@ -492,10 +502,8 @@ pub fn encodeBf16MoeS2WsumWithPso(
     });
     const d = v.dims;
     const row = S2_GRAPH_TABLE[d.table_idx];
-    if (pso.kernel_id != op_contract.kernelId(row.bundle.fn_name_z)) return error.UnvalidatedDispatch;
-    if (pso.simd_width != 32 or pso.max_tg_threads < graphs.S2_TG_THREADS) return error.OccupancyFloorFailed;
-
-    try enc.bindPipeline(v.ticket(), pso);
+    const expected_fc = try s2FnConstants(d);
+    try fc_pipeline.bindChecked(enc, v.ticket(), row.bundle, pso, &expected_fc, graphs.S2_TG_THREADS);
     if (d.has_shared) {
         try enc.setTensorReadOnly(spec.act, S2_SHARED_SLOTS.act);
         try enc.setTensorReadOnly(spec.w_dn, S2_SHARED_SLOTS.w_dn);
@@ -539,14 +547,9 @@ pub fn encodeBf16MoeS2Wsum(
         .topk = spec.topk,
     });
     const d = v.dims;
-    var fc: qs.FnConstants = .{};
-    try fc.putInt32(3, @intCast(d.k_out));
-    try fc.putInt32(4, @intCast(d.inter));
-    try fc.putInt32(5, @intCast(d.topk));
-
+    const fc = try s2FnConstants(d);
     const row = S2_GRAPH_TABLE[d.table_idx];
-    const target = row.bundle.sourceFor(dev.vt.kind) orelse return error.UnsupportedOperation;
-    const pso = try cache.getOrCompileStaticFc(dev, target.lang, target.src, row.bundle.fn_name_z, row.bundle.math_mode, &fc);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, row.bundle, &fc);
     return encodeBf16MoeS2WsumWithPso(enc, pso, spec);
 }
 

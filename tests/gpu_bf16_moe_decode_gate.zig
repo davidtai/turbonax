@@ -616,4 +616,5 @@ test "gpu-bf16-moe-decode-abba: standard -Dmicrobench paired speed gate" {
     }
 
     try gate.finish(12, "bf16_moe_decode");
+    try harness.doneSpeedGate();
 }
