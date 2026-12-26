@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const attn = @import("turbonax_attn");
 const qsa = @import("turbonax_qsa");
 const fusion_gen = @import("turbonax_fusion_generated");
@@ -205,7 +206,7 @@ fn fillF32Pos(dst: []f32, seed: u64, lo: f32, hi: f32) void {
 }
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -223,9 +224,9 @@ fn compileV1(
     header: []const u8,
     inputs: []const qs.Tensor,
     outputs: []const qs.Tensor,
-    targs: []const qs.custom_kernel.TemplateBinding,
+    targs: []const qmlx.custom_kernel.TemplateBinding,
 ) !V1Compiled {
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = name,
         .input_names = in_names,
         .output_names = out_names,
@@ -234,7 +235,7 @@ fn compileV1(
         .atomic_outputs = false,
         .math_mode = .mlx_safe,
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, targs);
     errdefer gen.deinit(allocator);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = gen.fn_name_z,
@@ -254,7 +255,7 @@ fn execV1(
 ) !void {
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, inputs, outputs, grid_th, tg_th, null);
+    try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, inputs, outputs, grid_th, tg_th, null);
     enc.end();
     _ = try cb.commitAndWait();
 }
@@ -409,7 +410,7 @@ fn runDenseNaxCase(
         };
         @memcpy(params_t.hostSlice(i32).?, &pvals);
 
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = dt } },
             .{ .name = "WM", .value = .{ .int = @intCast(wm) } },
             .{ .name = "WN", .value = .{ .int = @intCast(wn) } },
@@ -777,7 +778,7 @@ test "gpu-pkg-a-attn-parity: 2. nax_attention 256q8 (bf16 + f16 + HKV>1 + stride
         };
         @memcpy(params_t.hostSlice(i32).?, &pvals);
 
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = cs.dt } },
             .{ .name = "WM", .value = .{ .int = 4 } },
             .{ .name = "ALIGN_Q", .value = .{ .bool_ = (cs.ql % 64) == 0 } },
@@ -977,7 +978,7 @@ fn runLaneCase(
         @memcpy(da.hostSlice(i32).?, &[_]i32{ @intCast(plan.pt), @intCast(plan.ca), @intCast(w), @intCast(plan.sga) });
         const ins = [_]qs.Tensor{ q, k_view, v_view, scale_t, da };
         const outs = [_]qs.Tensor{ poa_v1, pma_v1, pla_v1 };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "G", .value = .{ .int = @intCast(plan.gqa) } },
             .{ .name = "D", .value = .{ .int = 256 } },
             .{ .name = "CK", .value = .{ .int = 512 } },
@@ -993,7 +994,7 @@ fn runLaneCase(
     {
         const ins = [_]qs.Tensor{ q, k_view, v_view, scale_t, db, paths_t, depths_t, poa_v1, pma_v1, pla_v1 };
         const outs = [_]qs.Tensor{ pob_v1, pmb_v1, plb_v1 };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "G", .value = .{ .int = @intCast(plan.gqa) } },
             .{ .name = "D", .value = .{ .int = 256 } },
             .{ .name = "CK", .value = .{ .int = 512 } },
@@ -1008,7 +1009,7 @@ fn runLaneCase(
     {
         const ins = [_]qs.Tensor{ poa_v1, pma_v1, pla_v1, pob_v1, pmb_v1, plb_v1, db };
         const outs = [_]qs.Tensor{out_v1_g.view};
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "G", .value = .{ .int = @intCast(plan.gqa) } },
             .{ .name = "D", .value = .{ .int = 256 } },
             .{ .name = "CK", .value = .{ .int = 512 } },
@@ -1433,7 +1434,7 @@ fn runQkvMppCase(
 
     const ins_v1 = [_]qs.Tensor{ q, kq, ksc, kbi, vq, vsc, vbi, scl_t, tk_t };
     const outs_v1 = [_]qs.Tensor{ m_v1.view, l_v1.view, o_v1.view };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = dt } },
         .{ .name = "BITS", .value = .{ .int = @intCast(bits) } },
         .{ .name = "GS", .value = .{ .int = @intCast(gs) } },
@@ -1731,7 +1732,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
 
         const ins_v1 = [_]qs.Tensor{ x, if (qc.kind.hasMean()) mean else x, eps_t };
         const outs_v1 = [_]qs.Tensor{ q_v1.view, s_v1.view };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "SG", .value = .{ .int = @intCast(sg) } },
             .{ .name = "T", .value = .{ .dtype = qc.dt } },
             .{ .name = "D", .value = .{ .int = @intCast(d) } },
@@ -1853,7 +1854,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
 
             const ins_v1 = [_]qs.Tensor{ x, if (pa.key) mean else x, eps_t };
             const outs_v1 = [_]qs.Tensor{ q_v1.view, s_v1.view };
-            const targs = [_]qs.custom_kernel.TemplateBinding{
+            const targs = [_]qmlx.custom_kernel.TemplateBinding{
                 .{ .name = "SG", .value = .{ .int = @intCast(sg) } },
                 .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
                 .{ .name = "D", .value = .{ .int = @intCast(pa.d) } },
@@ -2484,7 +2485,7 @@ test "gpu-pkg-a-attn-abba: standard per-row speed gate (all 10 entry points)" {
         @memcpy(pt.hostSlice(i32).?, &[_]i32{ 1, @intCast(h), @intCast(ds.dk), @intCast(ds.ql), @intCast(ds.kl), @intCast(h / hk), @bitCast(scale), @intCast(nq), @intCast(nk), @intCast(nq), @intCast(nk), 0, 0, @as(i32, @intCast(ds.kl)) - @as(i32, @intCast(ds.ql)), 0, @intCast(nk) });
         const ins_v1 = [_]qs.Tensor{ q, k, v, sk, sti, pt };
         const outs_v1 = [_]qs.Tensor{ out, sto };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } }, .{ .name = "WM", .value = .{ .int = @intCast(wm) } },
             .{ .name = "WN", .value = .{ .int = @intCast(ds.wn) } }, .{ .name = "WINDOW", .value = .{ .int = 0 } },
             .{ .name = "DK", .value = .{ .int = @intCast(ds.dk) } }, .{ .name = "ALIGN_Q", .value = .{ .bool_ = true } },
@@ -2497,7 +2498,7 @@ test "gpu-pkg-a-attn-abba: standard per-row speed gate (all 10 entry points)" {
             c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
             bufs: attn.nax_attention.DenseNaxBuffers, meta: attn.nax_attention.DenseNaxMeta,
             fn runV1(u: @This(), e: *qs.Encoder) anyerror!void {
-                try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 128, 1, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 128, 1, 1 }, null);
             }
             fn runV2(u: @This(), e: *qs.Encoder) anyerror!void {
                 _ = try attn.nax_attention.encodeDenseNax(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta);
@@ -2548,7 +2549,7 @@ test "gpu-pkg-a-attn-abba: standard per-row speed gate (all 10 entry points)" {
         @memcpy(pt.hostSlice(i32).?, &[_]i32{ 1, @intCast(h), 256, @intCast(ql), @intCast(kl), @intCast(h / hk), @bitCast(scale), @intCast(nq), @intCast(nk), @intCast(nq), @intCast(nk), 0, 0, @as(i32, @intCast(kl)) - @as(i32, @intCast(ql)), 0, @intCast(nk) });
         const ins_v1 = [_]qs.Tensor{ qd, kd, v, sk, sti, pt, qi, ki, qs_b, ks_b };
         const outs_v1 = [_]qs.Tensor{ out, sto };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } }, .{ .name = "WM", .value = .{ .int = 4 } },
             .{ .name = "ALIGN_Q", .value = .{ .bool_ = true } }, .{ .name = "ALIGN_K", .value = .{ .bool_ = true } },
         };
@@ -2558,7 +2559,7 @@ test "gpu-pkg-a-attn-abba: standard per-row speed gate (all 10 entry points)" {
             c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
             bufs: attn.nax_attention.DenseNax256Q8Buffers, meta: attn.nax_attention.DenseNax256Q8Meta,
             fn runV1(u: @This(), e: *qs.Encoder) anyerror!void {
-                try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 256, 1, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 256, 1, 1 }, null);
             }
             fn runV2(u: @This(), e: *qs.Encoder) anyerror!void {
                 _ = try attn.nax_attention.encodeDenseNax256Q8(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta);
@@ -2617,7 +2618,7 @@ test "gpu-pkg-a-attn-abba: standard per-row speed gate (all 10 entry points)" {
             const U = struct {
                 c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, tg: [3]u32,
                 bufs: attn.lane_attn.LanePartialBuffers, meta: attn.lane_attn.LanePartialMeta,
-                fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, u.tg, null); }
+                fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qmlx.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, u.tg, null); }
                 fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.lane_attn.encodeLanePartial(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta); }
             };
             const u: U = .{
@@ -2643,7 +2644,7 @@ test "gpu-pkg-a-attn-abba: standard per-row speed gate (all 10 entry points)" {
             const U = struct {
                 c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
                 bufs: attn.lane_attn.LaneTailBuffers, meta: attn.lane_attn.LaneTailMeta,
-                fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 128, 1, 1 }, null); }
+                fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qmlx.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 128, 1, 1 }, null); }
                 fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.lane_attn.encodeLaneTail(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta); }
             };
             const u: U = .{
@@ -2667,7 +2668,7 @@ test "gpu-pkg-a-attn-abba: standard per-row speed gate (all 10 entry points)" {
             const U = struct {
                 c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
                 bufs: attn.lane_attn.LaneMergeBuffers, plan_v: attn.lane_attn.LanePlan,
-                fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 32, 1, 1 }, null); }
+                fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qmlx.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 32, 1, 1 }, null); }
                 fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.lane_attn.encodeLaneMerge(u.c.dev, &u.c.pipelines, e, u.bufs, u.plan_v); }
             };
             const u: U = .{
@@ -2723,7 +2724,7 @@ test "gpu-pkg-a-attn-abba: standard per-row speed gate (all 10 entry points)" {
         const U = struct {
             c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
             bufs: attn.qkv_mpp.QkvMppBuffers, meta: attn.qkv_mpp.QkvMppMeta,
-            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 256, 1, 1 }, null); }
+            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qmlx.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 256, 1, 1 }, null); }
             fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.qkv_mpp.encodeQkvMpp(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta); }
         };
         const u: U = .{
@@ -2787,7 +2788,7 @@ test "gpu-pkg-a-attn-abba: standard per-row speed gate (all 10 entry points)" {
         const U = struct {
             c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, tg: [3]u32,
             bufs: attn.int8_attn.Int8QuantBuffers, meta: attn.int8_attn.Int8QuantMeta,
-            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, u.tg, null); }
+            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qmlx.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, u.tg, null); }
             fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.int8_attn.encodeInt8Quant(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta); }
         };
         const u: U = .{
@@ -2818,7 +2819,7 @@ test "gpu-pkg-a-attn-abba: standard per-row speed gate (all 10 entry points)" {
         const U = struct {
             c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
             bufs: attn.int8_attn.Int8VprepBuffers, meta: attn.int8_attn.Int8VprepMeta,
-            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 256, 1, 1 }, null); }
+            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qmlx.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 256, 1, 1 }, null); }
             fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.int8_attn.encodeInt8Vprep(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta); }
         };
         const u: U = .{
@@ -2856,7 +2857,7 @@ test "gpu-pkg-a-attn-abba: standard per-row speed gate (all 10 entry points)" {
         const U = struct {
             c: *qs.Context, v1: *const V1Compiled, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32,
             bufs: attn.int8_attn.FlashInt8Buffers, meta: attn.int8_attn.FlashInt8Meta,
-            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qs.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 128, 1, 1 }, null); }
+            fn runV1(u: @This(), e: *qs.Encoder) anyerror!void { try qmlx.custom_kernel.dispatchPsoRw(u.c.dev, &u.c.pipelines, e, u.v1.pso, u.v1.gen.shape_infos, u.ins, u.outs, u.grid, .{ 128, 1, 1 }, null); }
             fn runV2(u: @This(), e: *qs.Encoder) anyerror!void { _ = try attn.int8_attn.encodeFlashInt8D128(u.c.dev, &u.c.pipelines, e, u.bufs, u.meta); }
         };
         const u: U = .{
