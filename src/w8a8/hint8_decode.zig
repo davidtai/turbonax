@@ -22,14 +22,14 @@
 const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
-const bf64 = @import("w8a8_block_f64.zig");
+const bf64 = @import("w8a8_block_f64");
 const hint8_gemv = @import("hint8_gemv.zig");
 const lib = @import("../root.zig");
-const SIGN_LUT_HEADER = @import("sign_lut.zig").SIGN_LUT_HEADER;
+const SIGN_LUT_HEADER = @import("sign_lut").SIGN_LUT_HEADER;
 
 /// The GEMV kernels' text (`HINT8_STEP` 2, 3 and 6 to 18).
 pub const SOURCE = @embedFile("hint8_decode.metal");
-pub const HEADER = @embedFile("../mpp.metal");
+pub const HEADER = @embedFile("mpp_metal");
 /// The narrow NAX GEMMs' text (`NARROW_OP` 1 with `WS_BLK_MAJOR` and optional `XS_BLK_MAJOR`, and `NARROW_OP` 3, the fused quantizer + GEMM).
 pub const NARROW_SOURCE = @embedFile("hint8_decode_narrow.metal");
 pub const W8A16_HW_SOURCE = @embedFile("hint8_w8a16_hw.metal");

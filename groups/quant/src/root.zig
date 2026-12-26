@@ -6,6 +6,15 @@ pub const common = @import("common.zig");
 pub const hint8_rot = @import("hint8_rot.zig");
 pub const quant_b256 = @import("quant_b256.zig");
 pub const hint8_convert = @import("hint8_convert.zig");
+pub const hint8_format = @import("hint8_format");
+pub const sign_lut = @import("sign_lut");
+
+pub const Format = hint8_format.Format;
+pub const Scale = hint8_format.Scale;
+pub const maxHad = hint8_format.maxHad;
+pub const parseFormat = hint8_format.parse;
+pub const armsFor = hint8_format.armsFor;
+pub const RetrofitSource = hint8_format.RetrofitSource;
 
 pub const encodeHint8Rot = hint8_rot.encodeHint8Rot;
 pub const encodeHint8RotFc = hint8_rot.encodeHint8RotFc;
@@ -38,4 +47,14 @@ test {
     _ = hint8_rot;
     _ = quant_b256;
     _ = hint8_convert;
+}
+
+test "turbonax_quant exports Format, RetrofitSource, and sign_lut" {
+    const std = @import("std");
+    const fmt = Format.hint8(2048) orelse return error.MissingHint8Format;
+    try std.testing.expectEqual(@as(u32, 256), fmt.h);
+    try std.testing.expectEqual(@as(u32, 256), fmt.b);
+    const src_tag: RetrofitSource = .mxfp8;
+    try std.testing.expectEqual(RetrofitSource.mxfp8, src_tag);
+    try std.testing.expectEqual(sign_lut.table_words, sign_lut.sign_words.len);
 }

@@ -18,6 +18,7 @@ const dense_int8_graphs = @import("dense_int8_graphs");
 const quant_graphs = @import("quant_graphs");
 const dflash2_graphs = @import("dflash2_graphs");
 const nax_bf16_graphs = @import("nax_bf16_graphs");
+const gemm_gather_graphs = @import("gemm_gather_graphs");
 const attn_graphs = @import("attn_graphs");
 const sign_lut = @import("sign_lut");
 const served_table = @import("served_dispatch_table");
@@ -803,6 +804,9 @@ pub fn main(init: std.process.Init) !void {
     inline for (nax_bf16_graphs.GRAPHS) |entry| {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
+    inline for (gemm_gather_graphs.GRAPHS) |entry| {
+        try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
+    }
     inline for (attn_graphs.GRAPHS) |entry| {
         try emitOneGraph(allocator, io, cwd, out_dir, zw, qs_kernel_h, mpp_metal, units.items, entry);
     }
@@ -814,7 +818,7 @@ pub fn main(init: std.process.Init) !void {
             "};\n" ++
             "const GRAPH_MATH_MODES = [_]GraphMathModeEntry{\n",
     );
-    @setEvalBranchQuota(100_000);
+    @setEvalBranchQuota(1_000_000);
     inline for (.{
         nax_int8_graphs.GRAPHS,
         qsa_graphs.GRAPHS,
@@ -824,6 +828,7 @@ pub fn main(init: std.process.Init) !void {
         quant_graphs.GRAPHS,
         dflash2_graphs.GRAPHS,
         nax_bf16_graphs.GRAPHS,
+        gemm_gather_graphs.GRAPHS,
         attn_graphs.GRAPHS,
     }) |group_graphs| {
         inline for (group_graphs) |entry| {
