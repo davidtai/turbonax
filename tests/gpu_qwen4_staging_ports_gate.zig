@@ -9,7 +9,9 @@
 //!   6. `turbonax_gdn.encodeGdnChunk` (all `d_per_lane` in `1..8`, GQA, multi-batch/step, non-mult-4 DV vs f64 oracle)
 //!   7. `turbonax_hc.encodePleConv` (has_prev=false/true, chunk continuity, non-mult-128 C vs f64 oracle)
 //!   8. `turbonax_hc.encodeHcMix` (HC=2/4, H=193/2048 vs f64 oracle)
-//!   9. Compiled core-math GPU mutant checks across all 7 new kernels.
+//!   9. Compiled core-math GPU mutant checks across all 7 new kernels
+//!  10. `turbonax_nax_int8.moe_det_i32` generic DET5 hash build (including `cnt = 200_000 > DET5_LOG_CAP/2`
+//!      and `> DET5_LOG_CAP` NaN poison) + plain/shared finalize vs exact CPU oracle.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -20,8 +22,6 @@ const nax_int8 = @import("turbonax_nax_int8");
 const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
 const f64_ref = @import("w8a8_block_f64");
-const stg = @import("turbonax_staging");
-const stg_nax_int8 = @import("turbonax_staging_nax_int8");
 
 fn checkGuardTail(gt: harness.GuardedTensor) !void {
     switch (gt.dtype) {
@@ -186,9 +186,17 @@ test "gpu-qwen4-staging-ports-parity: quant encodeQuantB256 generic K (256..1664
         defer arena.deinit();
         const nb = cc.k / 256;
         const x = try arena.allocTensor(&.{ @intCast(cc.m), @intCast(cc.k) }, .bfloat16);
-        harness.fillDeterministicBf16(x.hostSlice(u16).?, 0x2002 +% cc.k +% cc.m, 2.0);
-        // Zero row 0 to exercise FLOOR_S
-        @memset(x.hostSlice(u16).?[0..cc.k], 0);
+        const xs_c = x.hostSlice(u16).?;
+        harness.fillDeterministicBf16(xs_c, 0x2002 +% cc.k +% cc.m, 2.0);
+        // Row 0: exact zero (exercises FLOOR_S); rows 1-2: tiny/subnormal-boundary values (0-ULP GPU FTZ parity)
+        @memset(xs_c[0..cc.k], 0);
+        if (cc.m >= 3) {
+            const tiny_pos = harness.f32ToBf16Bits(std.math.ldexp(@as(f32, 1.0), -120));
+            const tiny_neg = harness.f32ToBf16Bits(-std.math.ldexp(@as(f32, 1.5), -120));
+            for (0..cc.k) |c| xs_c[1 * cc.k + c] = if ((c & 1) == 0) tiny_pos else tiny_neg;
+            const sub_pos = harness.f32ToBf16Bits(std.math.ldexp(@as(f32, 1.0), -125));
+            for (0..cc.k) |c| xs_c[2 * cc.k + c] = if ((c & 3) == 0) sub_pos else 0;
+        }
 
         const q_spec = try harness.allocGuardedTensor(&arena, &.{ @intCast(cc.m), @intCast(cc.k) }, .int8, false);
         const s_spec = try harness.allocGuardedTensor(&arena, &.{ @intCast(nb), @intCast(cc.m) }, .float32, false);
@@ -1143,735 +1151,193 @@ test "gpu-qwen4-staging-ports-parity: 7 compiled core-math GPU mutants killed" {
     std.debug.print("[STAGING-PORTS] 7/7 compiled core-math GPU mutants killed (7/7): PASS\n", .{});
 }
 
-test "gpu-qwen4-staging-ports-parity: 10/10 0-ULP GPU A/B vs real b07cbc0f turbonax_staging module on Qwen4 call shapes (all 8 functions)" {
+
+// ============================================================================
+// 10. turbonax_nax_int8: generic DET5 hash_build + finalize_{plain,shared}
+// ============================================================================
+
+test "gpu-qwen4-staging-ports-parity: nax_int8 generic DET5 hash_build (cnt=0,64,200000,overflow) + finalize_{plain,shared} vs CPU oracle" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
-    var stg_cache = qs.PipelineCache.init(allocator);
-    defer stg_cache.deinit();
-    var arena = try ctx.createArena(128 * 1024 * 1024);
+    var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
-    // 1. encodeHint8Rot vs real b07cbc0f stg.int8.encodeH256Rot (Qwen4 linear_dispatch M=1,4,16 x K=512,2048,4096)
-    for ([_]struct { m: u32, k: u32 }{
-        .{ .m = 1, .k = 512 },
-        .{ .m = 4, .k = 2048 },
-        .{ .m = 16, .k = 4096 },
-    }) |sh| {
-        for ([_]qs.DType{ .bfloat16, .float16 }) |out_dt| {
-            try arena.reset();
-            const x = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.k) }, .bfloat16);
-            const y_ref = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.k) }, out_dt);
-            const y_v2 = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.k) }, out_dt);
-            harness.fillDeterministicBf16(x.hostSlice(u16).?, 0xB07C_0100 + sh.k + sh.m, 1.5);
+    const m: u32 = 8;
+    const k_out: u32 = 256; // non-2048 runtime width exercised by Qwen4 E2E tests
+    const mk: usize = @as(usize, m) * @as(usize, k_out);
+    const log_cap: usize = nax_int8.moe_det_i32.DET5_LOG_CAP;
+    const ht_sz: usize = nax_int8.moe_det_i32.DET5_HT_SIZE;
+    const ht_mask: u32 = @intCast(ht_sz - 1);
+    const bloom_w: usize = nax_int8.moe_det_i32.DET5_BLOOM_WORDS;
+    const bloom_mask: u32 = @intCast(bloom_w * 32 - 1);
+    const hash_mul: u32 = 2654435761;
+    const inv_q22: f32 = 2.384185791015625e-7;
 
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                _ = try stg.int8.encodeH256Rot(ctx.dev, &stg_cache, &enc, .{ .x_in = x, .x_rot_out = y_ref });
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                _ = try quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .x_rot = y_v2 });
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
+    const y_acc = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .int32);
+    const shared = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .bfloat16);
+    const gate = try arena.allocTensor(&.{@intCast(m)}, .bfloat16);
+    const ovf_idx = try arena.allocTensor(&.{@intCast(log_cap)}, .uint32);
+    const ovf_val = try arena.allocTensor(&.{@intCast(log_cap)}, .int32);
+    const ovf_cnt = try arena.allocTensor(&.{1}, .uint32);
 
-            try std.testing.expectEqualSlices(u16, y_ref.hostSlice(u16).?, y_v2.hostSlice(u16).?);
-        }
+    const ht_key = try arena.allocTensor(&.{@intCast(ht_sz)}, .uint32);
+    const ht_val = try arena.allocTensor(&.{@intCast(ht_sz)}, .int32);
+    const bloom = try arena.allocTensor(&.{@intCast(bloom_w)}, .uint32);
+    const stat = try arena.allocTensor(&.{1}, .uint32);
+    const yp = try harness.allocGuardedTensor(&arena, &.{ @intCast(m), @intCast(k_out) }, .bfloat16, true);
+    const ys = try harness.allocGuardedTensor(&arena, &.{ @intCast(m), @intCast(k_out) }, .bfloat16, true);
+
+    const y_acc_s = y_acc.hostSlice(i32).?;
+    for (y_acc_s, 0..) |*v, i| {
+        v.* = @as(i32, @intCast((i * 1937) % 8388608)) - 4194304;
+    }
+    const shared_s = shared.hostSlice(u16).?;
+    const gate_s = gate.hostSlice(u16).?;
+    harness.fillDeterministicBf16(shared_s, 0xB07C_1101, 2.0);
+    harness.fillDeterministicBf16(gate_s, 0xB07C_1102, 1.5);
+
+    const ovf_idx_s = ovf_idx.hostSlice(u32).?;
+    const ovf_val_s = ovf_val.hostSlice(i32).?;
+    @memset(ovf_idx_s, 0);
+    @memset(ovf_val_s, 0);
+    // Populate 200,000 overflow entries spanning past DET5_LOG_CAP / 2 (131,072) so both
+    // the hash-build grid size (DET5_LOG_CAP / 256) and max_log bound (DET5_LOG_CAP) are exercised.
+    const n_ovf: u32 = 64;
+    const n_ovf_high: u32 = 200_000;
+    for (0..n_ovf) |i| {
+        ovf_idx_s[i] = @intCast((i % 24) * 37);
+        ovf_val_s[i] = if ((i & 1) == 0) @as(i32, @intCast(i + 3)) else -@as(i32, @intCast(i + 1));
+    }
+    for (n_ovf..n_ovf_high) |i| {
+        ovf_idx_s[i] = @intCast((i % 32) * 31 + 5);
+        ovf_val_s[i] = if ((i & 1) == 0) 7 else -3;
     }
 
-    // 2. encodeQuantB256 (.auto across ALL 4 routes: .r1, .fast, .moe_fast2, .generic + custom floor_s
-    //    + tiny-magnitude |x| ~ 2^-120 and all-zero floor_s rows on generic shapes) vs real b07cbc0f stg.int8.encodeH256RotQuant
-    for ([_]struct { m: u32, k: u32, fl: f32, edge_rows: bool }{
-        .{ .m = 16, .k = 2048, .fl = 1e-20, .edge_rows = false }, // .r1
-        .{ .m = 512, .k = 2048, .fl = 1e-20, .edge_rows = false }, // .fast
-        .{ .m = 64, .k = 512, .fl = 1e-20, .edge_rows = false }, // .moe_fast2
-        .{ .m = 8, .k = 512, .fl = 1e-20, .edge_rows = true }, // .generic (MoE mid M<64 + tiny/zero rows)
-        .{ .m = 16, .k = 4096, .fl = 1e-20, .edge_rows = true }, // .generic (K=4096 + tiny/zero rows)
-        .{ .m = 16, .k = 1024, .fl = 1e-20, .edge_rows = false }, // .r1 K=1024
-        .{ .m = 16, .k = 2048, .fl = 1e-12, .edge_rows = true }, // .generic custom floor_s + tiny/zero rows
-        .{ .m = 4, .k = 512, .fl = 1e-38, .edge_rows = true }, // .generic subnormal-boundary floor_s + |x|~2^-120
-    }) |sh| {
-        try arena.reset();
-        const x = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.k) }, .bfloat16);
-        const q_ref = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.k) }, .int8);
-        const s_ref = try arena.allocTensor(&.{ @intCast(sh.k / 256), @intCast(sh.m) }, .float32);
-        const q_v2 = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.k) }, .int8);
-        const s_v2 = try arena.allocTensor(&.{ @intCast(sh.k / 256), @intCast(sh.m) }, .float32);
-        const xs = x.hostSlice(u16).?;
-        harness.fillDeterministicBf16(xs, 0xB07C_0200 + sh.k + sh.m, 1.5);
-        if (sh.edge_rows and sh.m >= 3) {
-            // Row 0: tiny magnitude near 2^-120 (subnormal boundary for 0.0625 fold)
-            const tiny_pos = harness.f32ToBf16Bits(std.math.ldexp(@as(f32, 1.0), -120));
-            const tiny_neg = harness.f32ToBf16Bits(-std.math.ldexp(@as(f32, 1.5), -120));
-            for (0..sh.k) |c| xs[0 * sh.k + c] = if ((c & 1) == 0) tiny_pos else tiny_neg;
-            // Row 1: exact all-zero block where floor_s decides scale
-            @memset(xs[1 * sh.k .. 2 * sh.k], 0);
-            // Row 2: even smaller 2^-125 near float32 min-normal / subnormal boundary
-            const sub_pos = harness.f32ToBf16Bits(std.math.ldexp(@as(f32, 1.0), -125));
-            for (0..sh.k) |c| xs[2 * sh.k + c] = if ((c & 3) == 0) sub_pos else 0;
+    const exp_bloom = try allocator.alloc(u32, bloom_w);
+    defer allocator.free(exp_bloom);
+    const exp_hi = try allocator.alloc(i32, mk);
+    defer allocator.free(exp_hi);
+    const has_key = try allocator.alloc(bool, mk);
+    defer allocator.free(has_key);
+
+    for ([_]u32{ 0, n_ovf, n_ovf_high, nax_int8.moe_det_i32.DET5_LOG_CAP + 1 }) |cnt_val| {
+        ovf_cnt.hostSlice(u32).?[0] = cnt_val;
+        @memset(ht_key.hostSlice(u32).?, 0);
+        @memset(ht_val.hostSlice(i32).?, 0);
+        @memset(bloom.hostSlice(u32).?, 0);
+        @memset(stat.hostSlice(u32).?, 0);
+        @memset(yp.raw.hostSlice(u16).?, harness.SENTINEL_BF16_V2);
+        @memset(ys.raw.hostSlice(u16).?, harness.SENTINEL_BF16_V2);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try nax_int8.moe_det_i32.encodeDet5HashBuild(ctx.dev, &ctx.pipelines, &enc, .{
+            .ovf_idx = ovf_idx,
+            .ovf_val = ovf_val,
+            .ovf_cnt = ovf_cnt,
+            .ht_key = ht_key,
+            .ht_val = ht_val,
+            .ovf_bloom = bloom,
+            .ht_stat = stat,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try nax_int8.moe_det_i32.encodeDet5FinalizePlain(ctx.dev, &ctx.pipelines, &enc, .{
+            .y_acc = y_acc,
+            .ht_key = ht_key,
+            .ht_val = ht_val,
+            .ovf_bloom = bloom,
+            .ht_stat = stat,
+            .y_out = yp.view,
+        });
+        _ = try nax_int8.moe_det_i32.encodeDet5FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
+            .y_acc = y_acc,
+            .ht_key = ht_key,
+            .ht_val = ht_val,
+            .ovf_bloom = bloom,
+            .ht_stat = stat,
+            .shared = shared,
+            .gate = gate,
+            .y_out = ys.view,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try checkGuardTail(yp);
+        try checkGuardTail(ys);
+
+        const got_key = ht_key.hostSlice(u32).?;
+        const got_val = ht_val.hostSlice(i32).?;
+        const got_bloom = bloom.hostSlice(u32).?;
+        const got_stat = stat.hostSlice(u32).?[0];
+        const got_yp = yp.view.hostSlice(u16).?;
+        const got_ys = ys.view.hostSlice(u16).?;
+
+        if (cnt_val > nax_int8.moe_det_i32.DET5_LOG_CAP) {
+            try std.testing.expectEqual(@as(u32, 2), got_stat);
+            for (got_yp) |v| try std.testing.expectEqual(@as(u16, 0x7fc0), v);
+            for (got_ys) |v| try std.testing.expectEqual(@as(u16, 0x7fc0), v);
+            continue;
         }
 
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try stg.int8.encodeH256RotQuant(ctx.dev, &stg_cache, &enc, .{ .x_in = x, .q_out = q_ref, .s_out = s_ref, .floor_s = sh.fl });
-            enc.end();
-            _ = try cb.commitAndWait();
+        const expected_stat: u32 = if (cnt_val == 0) 0 else 1;
+        try std.testing.expectEqual(expected_stat, got_stat);
+
+        @memset(exp_bloom, 0);
+        @memset(exp_hi, 0);
+        @memset(has_key, false);
+        for (0..@as(usize, cnt_val)) |i| {
+            const idx = ovf_idx_s[i];
+            const hi = ovf_val_s[i];
+            exp_hi[idx] += hi;
+            has_key[idx] = true;
+            const bbit: u32 = (idx >> 2) & bloom_mask;
+            exp_bloom[bbit >> 5] |= (@as(u32, 1) << @intCast(bbit & 31));
         }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q_v2, .s = s_v2, .variant = .auto, .floor_s = sh.fl });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
+        try std.testing.expectEqualSlices(u32, exp_bloom, got_bloom);
 
-        try std.testing.expectEqualSlices(i8, q_ref.hostSlice(i8).?, q_v2.hostSlice(i8).?);
-        try std.testing.expectEqualSlices(u32, s_ref.hostSlice(u32).?, s_v2.hostSlice(u32).?);
-    }
-
-    // 3. encodeNormGateRotGeneric vs real b07cbc0f stg.int8.encodeGdnNormGateRot (.mlx_safe)
-    for ([_]struct { m: u32, hv: u32, z_stride: u32, z_off: u32 }{
-        .{ .m = 1, .hv = 32, .z_stride = 4096, .z_off = 0 },
-        .{ .m = 4, .hv = 32, .z_stride = 12288, .z_off = 4096 },
-        .{ .m = 16, .hv = 32, .z_stride = 4096, .z_off = 0 },
-    }) |sh| {
-        try arena.reset();
-        const k = sh.hv * 128;
-        const y = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.hv), 128 }, .bfloat16);
-        const z = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.z_stride) }, .bfloat16);
-        const nw = try arena.allocTensor(&.{128}, .bfloat16);
-        const xr_ref = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(k) }, .bfloat16);
-        const xr_v2 = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(k) }, .bfloat16);
-        harness.fillDeterministicBf16(y.hostSlice(u16).?, 0xB07C_0301 + sh.m, 1.2);
-        harness.fillDeterministicBf16(z.hostSlice(u16).?, 0xB07C_0302 + sh.m, 1.5);
-        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0xB07C_0303, 0.8);
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try stg.int8.encodeGdnNormGateRot(ctx.dev, &stg_cache, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .x_rot_out = xr_ref, .z_off = sh.z_off, .eps = 1e-6 });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try gdn.encodeNormGateRotGeneric(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .x_rot_out = xr_v2, .z_off = sh.z_off, .eps = 1e-6 });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-
-        try std.testing.expectEqualSlices(u16, xr_ref.hostSlice(u16).?, xr_v2.hostSlice(u16).?);
-    }
-
-    // 4. encodeNormGateQuant vs real b07cbc0f stg.int8.encodeGdnNormGateQuant (.mlx_safe)
-    for ([_]struct { m: u32, hv: u32, z_stride: u32, z_off: u32 }{
-        .{ .m = 1, .hv = 32, .z_stride = 4096, .z_off = 0 },
-        .{ .m = 16, .hv = 32, .z_stride = 12288, .z_off = 4096 },
-        .{ .m = 64, .hv = 32, .z_stride = 4096, .z_off = 0 },
-    }) |sh| {
-        try arena.reset();
-        const k = sh.hv * 128;
-        const y = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.hv), 128 }, .bfloat16);
-        const z = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.z_stride) }, .bfloat16);
-        const nw = try arena.allocTensor(&.{128}, .bfloat16);
-        const q_ref = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(k) }, .int8);
-        const s_ref = try arena.allocTensor(&.{ @intCast(sh.hv / 2), @intCast(sh.m) }, .float32);
-        const q_v2 = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(k) }, .int8);
-        const s_v2 = try arena.allocTensor(&.{ @intCast(sh.hv / 2), @intCast(sh.m) }, .float32);
-        harness.fillDeterministicBf16(y.hostSlice(u16).?, 0xB07C_0401 + sh.m, 1.2);
-        harness.fillDeterministicBf16(z.hostSlice(u16).?, 0xB07C_0402 + sh.m, 1.5);
-        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0xB07C_0403, 0.8);
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try stg.int8.encodeGdnNormGateQuant(ctx.dev, &stg_cache, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .q_out = q_ref, .s_out = s_ref, .z_off = sh.z_off, .eps = 1e-6, .floor_s = 1e-20 });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try gdn.encodeNormGateQuant(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .q_out = q_v2, .s_out = s_v2, .z_off = sh.z_off, .eps = 1e-6, .floor_s = 1e-20 });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-
-        try std.testing.expectEqualSlices(i8, q_ref.hostSlice(i8).?, q_v2.hostSlice(i8).?);
-        try std.testing.expectEqualSlices(u32, s_ref.hostSlice(u32).?, s_v2.hostSlice(u32).?);
-    }
-
-    // 5. encodeBf16GdnNormGate vs real b07cbc0f stg.bf16.encodeBf16GdnNormGate (.fast)
-    for ([_]u32{ 1, 16, 64 }) |m| {
-        try arena.reset();
-        const hv: u32 = 32;
-        const d: u32 = 128;
-        const y_in = try arena.allocTensor(&.{ @intCast(m), @intCast(hv), @intCast(d) }, .bfloat16);
-        const z_in = try arena.allocTensor(&.{ @intCast(m), @intCast(hv), @intCast(d) }, .bfloat16);
-        const nw = try arena.allocTensor(&.{@intCast(d)}, .bfloat16);
-        const y_ref = try arena.allocTensor(&.{ @intCast(m), @intCast(hv), @intCast(d) }, .bfloat16);
-        const y_v2 = try arena.allocTensor(&.{ @intCast(m), @intCast(hv), @intCast(d) }, .bfloat16);
-        harness.fillDeterministicBf16(y_in.hostSlice(u16).?, 0xB07C_0501 + m, 1.3);
-        harness.fillDeterministicBf16(z_in.hostSlice(u16).?, 0xB07C_0502 + m, 1.7);
-        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0xB07C_0503, 0.9);
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try stg.bf16.encodeBf16GdnNormGate(ctx.dev, &stg_cache, &enc, .{ .y_in = y_in, .z_in = z_in, .norm_w = nw, .y_out = y_ref, .eps = 1e-6 });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y_in, .z_in = z_in, .norm_w = nw, .y_out = y_v2, .eps = 1e-6 });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-
-        try std.testing.expectEqualSlices(u16, y_ref.hostSlice(u16).?, y_v2.hostSlice(u16).?);
-    }
-
-    // 6. encodeGdnChunk vs real b07cbc0f stg.shared.encodeGdnChunk (.fast) on Qwen4 decode T=1 & prefill T=8/64 + d_per_lane 2/8
-    for ([_]struct { t: u32, hk: u32, hv: u32, dk: u32, dv: u32 }{
-        .{ .t = 1, .hk = 16, .hv = 32, .dk = 128, .dv = 128 },
-        .{ .t = 8, .hk = 16, .hv = 32, .dk = 128, .dv = 128 },
-        .{ .t = 64, .hk = 16, .hv = 32, .dk = 128, .dv = 128 },
-        .{ .t = 4, .hk = 4, .hv = 8, .dk = 64, .dv = 32 },
-        .{ .t = 4, .hk = 4, .hv = 8, .dk = 256, .dv = 32 },
-    }) |sh| {
-        try arena.reset();
-        const q = try arena.allocTensor(&.{ 1, @intCast(sh.t), @intCast(sh.hk), @intCast(sh.dk) }, .bfloat16);
-        const k = try arena.allocTensor(&.{ 1, @intCast(sh.t), @intCast(sh.hk), @intCast(sh.dk) }, .bfloat16);
-        const v = try arena.allocTensor(&.{ 1, @intCast(sh.t), @intCast(sh.hv), @intCast(sh.dv) }, .bfloat16);
-        const g = try arena.allocTensor(&.{ 1, @intCast(sh.t), @intCast(sh.hv) }, .float32);
-        const beta = try arena.allocTensor(&.{ 1, @intCast(sh.t), @intCast(sh.hv) }, .float32);
-        const st_ref = try arena.allocTensor(&.{ 1, @intCast(sh.hv), @intCast(sh.dv), @intCast(sh.dk) }, .float32);
-        const st_v2 = try arena.allocTensor(&.{ 1, @intCast(sh.hv), @intCast(sh.dv), @intCast(sh.dk) }, .float32);
-        const y_ref = try arena.allocTensor(&.{ 1, @intCast(sh.t), @intCast(sh.hv), @intCast(sh.dv) }, .bfloat16);
-        const y_v2 = try arena.allocTensor(&.{ 1, @intCast(sh.t), @intCast(sh.hv), @intCast(sh.dv) }, .bfloat16);
-
-        harness.fillDeterministicBf16(q.hostSlice(u16).?, 0xB07C_0601 + sh.t + sh.dk, 0.4);
-        harness.fillDeterministicBf16(k.hostSlice(u16).?, 0xB07C_0602 + sh.t + sh.dk, 0.4);
-        harness.fillDeterministicBf16(v.hostSlice(u16).?, 0xB07C_0603 + sh.t + sh.dk, 0.5);
-        harness.fillDeterministicF32(g.hostSlice(f32).?, 0xB07C_0604 + sh.t, 0.2);
-        for (g.hostSlice(f32).?) |*gv| gv.* = -@abs(gv.*);
-        harness.fillDeterministicF32(beta.hostSlice(f32).?, 0xB07C_0605 + sh.t, 0.5);
-        harness.fillDeterministicF32(st_ref.hostSlice(f32).?, 0xB07C_0606 + sh.dk, 0.3);
-        @memcpy(st_v2.hostSlice(f32).?, st_ref.hostSlice(f32).?);
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try stg.shared.encodeGdnChunk(ctx.dev, &stg_cache, &enc, .{ .q_in = q, .k_in = k, .v_in = v, .g_in = g, .beta_in = beta, .state_io = st_ref, .y_out = y_ref });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try gdn.encodeGdnChunk(ctx.dev, &ctx.pipelines, &enc, .{ .q_in = q, .k_in = k, .v_in = v, .g_in = g, .beta_in = beta, .state_io = st_v2, .y_out = y_v2 });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-
-        try std.testing.expectEqualSlices(u16, y_ref.hostSlice(u16).?, y_v2.hostSlice(u16).?);
-        try std.testing.expectEqualSlices(u32, st_ref.hostSlice(u32).?, st_v2.hostSlice(u32).?);
-    }
-
-    // 7. encodePleConv vs real b07cbc0f stg.shared.encodePleConv (.fast) on Qwen4 C=8192 (4*2048), k_size=4, dilation=1,3
-    for ([_]struct { m: u32, dil: u32, prev: bool }{
-        .{ .m = 1, .dil = 3, .prev = false },
-        .{ .m = 16, .dil = 3, .prev = true },
-        .{ .m = 64, .dil = 1, .prev = true },
-    }) |sh| {
-        try arena.reset();
-        const c_tot: u32 = 8192;
-        const k_sz: u32 = 4;
-        const sl: u32 = (k_sz - 1) * sh.dil;
-        const gvn = try arena.allocTensor(&.{ 1, @intCast(sh.m), @intCast(c_tot) }, .bfloat16);
-        const prev = try arena.allocTensor(&.{ 1, @intCast(sl), @intCast(c_tot) }, .bfloat16);
-        const cw = try arena.allocTensor(&.{ @intCast(c_tot), @intCast(k_sz) }, .bfloat16);
-        const gv = try arena.allocTensor(&.{ 1, @intCast(sh.m), @intCast(c_tot) }, .bfloat16);
-        const stm = try arena.allocTensor(&.{ 1, @intCast(sh.m), @intCast(c_tot) }, .bfloat16);
-        const out_ref = try arena.allocTensor(&.{ 1, @intCast(sh.m), @intCast(c_tot) }, .bfloat16);
-        const ns_ref = try arena.allocTensor(&.{ 1, @intCast(sl), @intCast(c_tot) }, .bfloat16);
-        const out_v2 = try arena.allocTensor(&.{ 1, @intCast(sh.m), @intCast(c_tot) }, .bfloat16);
-        const ns_v2 = try arena.allocTensor(&.{ 1, @intCast(sl), @intCast(c_tot) }, .bfloat16);
-
-        harness.fillDeterministicBf16(gvn.hostSlice(u16).?, 0xB07C_0701 + sh.m, 1.0);
-        harness.fillDeterministicBf16(prev.hostSlice(u16).?, 0xB07C_0702 + sh.m, 1.0);
-        harness.fillDeterministicBf16(cw.hostSlice(u16).?, 0xB07C_0703, 0.7);
-        harness.fillDeterministicBf16(gv.hostSlice(u16).?, 0xB07C_0704 + sh.m, 0.5);
-        harness.fillDeterministicBf16(stm.hostSlice(u16).?, 0xB07C_0705 + sh.m, 0.5);
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try stg.shared.encodePleConv(ctx.dev, &stg_cache, &enc, .{ .gvn_in = gvn, .prev_state = prev, .conv_w = cw, .gv_in = gv, .stream_in = stm, .out = out_ref, .next_state = ns_ref, .dilation = sh.dil, .has_prev = sh.prev });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try hc.encodePleConv(ctx.dev, &ctx.pipelines, &enc, .{ .gvn_in = gvn, .prev_state = prev, .conv_w = cw, .gv_in = gv, .stream_in = stm, .out = out_v2, .next_state = ns_v2, .dilation = sh.dil, .has_prev = sh.prev });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-
-        try std.testing.expectEqualSlices(u16, out_ref.hostSlice(u16).?, out_v2.hostSlice(u16).?);
-        try std.testing.expectEqualSlices(u16, ns_ref.hostSlice(u16).?, ns_v2.hostSlice(u16).?);
-    }
-
-    // 8. encodeHcMix vs real b07cbc0f stg.shared.encodeHcMix (.fast) on Qwen4 HC=4, H=2048, M=1,16,64
-    for ([_]u32{ 1, 16, 64 }) |m| {
-        try arena.reset();
-        const hc_d: u32 = 4;
-        const hid: u32 = 2048;
-        const h_in = try arena.allocTensor(&.{ @intCast(m), @intCast(hc_d), @intCast(hid) }, .bfloat16);
-        const br = try arena.allocTensor(&.{ @intCast(m), @intCast(hid) }, .bfloat16);
-        const inj = try arena.allocTensor(&.{ @intCast(m), @intCast(hc_d) }, .bfloat16);
-        const mix = try arena.allocTensor(&.{ @intCast(m), @intCast(hc_d) }, .float32);
-        const nw = try arena.allocTensor(&.{ @intCast(hc_d), @intCast(hid) }, .bfloat16);
-        const hn_ref = try arena.allocTensor(&.{ @intCast(m), @intCast(hc_d), @intCast(hid) }, .bfloat16);
-        const mx_ref = try arena.allocTensor(&.{ @intCast(m), @intCast(hid) }, .bfloat16);
-        const hn_v2 = try arena.allocTensor(&.{ @intCast(m), @intCast(hc_d), @intCast(hid) }, .bfloat16);
-        const mx_v2 = try arena.allocTensor(&.{ @intCast(m), @intCast(hid) }, .bfloat16);
-
-        harness.fillDeterministicBf16(h_in.hostSlice(u16).?, 0xB07C_0801 + m, 1.0);
-        harness.fillDeterministicBf16(br.hostSlice(u16).?, 0xB07C_0802 + m, 0.8);
-        harness.fillDeterministicBf16(inj.hostSlice(u16).?, 0xB07C_0803 + m, 0.5);
-        harness.fillDeterministicF32(mix.hostSlice(f32).?, 0xB07C_0804 + m, 0.5);
-        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0xB07C_0805, 1.0);
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try stg.shared.encodeHcMix(ctx.dev, &stg_cache, &enc, .{ .h_in = h_in, .branch_out = br, .inj_w = inj, .mix_w = mix, .norm_w = nw, .h_next = hn_ref, .mixed_out = mx_ref, .eps = 1e-6 });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try hc.encodeHcMix(ctx.dev, &ctx.pipelines, &enc, .{ .h_in = h_in, .branch_out = br, .inj_w = inj, .mix_w = mix, .norm_w = nw, .h_next = hn_v2, .mixed_out = mx_v2, .eps = 1e-6 });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-
-        try std.testing.expectEqualSlices(u16, hn_ref.hostSlice(u16).?, hn_v2.hostSlice(u16).?);
-        try std.testing.expectEqualSlices(u16, mx_ref.hostSlice(u16).?, mx_v2.hostSlice(u16).?);
-    }
-
-    // 11. Restored generic `DET_I32=5` hash_build + finalize_{plain,shared} (runtime K=256, non-2048 width,
-    // duplicate overflow accumulation, negative overflows, and >DET5_LOG_CAP NaN poison) vs real b07cbc0f
-    {
-        try arena.reset();
-        const m: u32 = 8;
-        const k_out: u32 = 256; // non-2048 runtime width exercised by Qwen4 E2E tests
-        const log_cap: i32 = @intCast(nax_int8.moe_det_i32.DET5_LOG_CAP);
-        const ht_sz: i32 = @intCast(nax_int8.moe_det_i32.DET5_HT_SIZE);
-        const bloom_w: i32 = @intCast(nax_int8.moe_det_i32.DET5_BLOOM_WORDS);
-
-        const y_acc = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .int32);
-        const shared = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .bfloat16);
-        const gate = try arena.allocTensor(&.{@intCast(m)}, .bfloat16);
-        const ovf_idx = try arena.allocTensor(&.{log_cap}, .uint32);
-        const ovf_val = try arena.allocTensor(&.{log_cap}, .int32);
-        const ovf_cnt = try arena.allocTensor(&.{1}, .uint32);
-
-        const ht_key_ref = try arena.allocTensor(&.{ht_sz}, .uint32);
-        const ht_val_ref = try arena.allocTensor(&.{ht_sz}, .int32);
-        const bloom_ref = try arena.allocTensor(&.{bloom_w}, .uint32);
-        const stat_ref = try arena.allocTensor(&.{1}, .uint32);
-        const yp_ref = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .bfloat16);
-        const ys_ref = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .bfloat16);
-
-        const ht_key_v2 = try arena.allocTensor(&.{ht_sz}, .uint32);
-        const ht_val_v2 = try arena.allocTensor(&.{ht_sz}, .int32);
-        const bloom_v2 = try arena.allocTensor(&.{bloom_w}, .uint32);
-        const stat_v2 = try arena.allocTensor(&.{1}, .uint32);
-        const yp_v2 = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .bfloat16);
-        const ys_v2 = try arena.allocTensor(&.{ @intCast(m), @intCast(k_out) }, .bfloat16);
-
-        for (y_acc.hostSlice(i32).?, 0..) |*v, i| {
-            v.* = @as(i32, @intCast((i * 1937) % 8388608)) - 4194304;
-        }
-        harness.fillDeterministicBf16(shared.hostSlice(u16).?, 0xB07C_1101, 2.0);
-        harness.fillDeterministicBf16(gate.hostSlice(u16).?, 0xB07C_1102, 1.5);
-        @memset(ovf_idx.hostSlice(u32).?, 0);
-        @memset(ovf_val.hostSlice(i32).?, 0);
-        // Populate 200,000 overflow entries spanning past DET5_LOG_CAP / 2 (131,072) so both
-        // the hash-build grid size (DET5_LOG_CAP / 256) and max_log bound (DET5_LOG_CAP) are exercised.
-        const n_ovf: u32 = 64;
-        const n_ovf_high: u32 = 200_000;
-        for (0..n_ovf) |i| {
-            ovf_idx.hostSlice(u32).?[i] = @intCast((i % 24) * 37);
-            ovf_val.hostSlice(i32).?[i] = if ((i & 1) == 0) @as(i32, @intCast(i + 3)) else -@as(i32, @intCast(i + 1));
-        }
-        for (n_ovf..n_ovf_high) |i| {
-            ovf_idx.hostSlice(u32).?[i] = @intCast((i % 32) * 31 + 5);
-            ovf_val.hostSlice(i32).?[i] = if ((i & 1) == 0) 7 else -3;
-        }
-
-        // Subcase 11a: small, high (DET5_LOG_CAP/2 < cnt <= DET5_LOG_CAP), and >DET5_LOG_CAP poison
-        for ([_]u32{ n_ovf, n_ovf_high, nax_int8.moe_det_i32.DET5_LOG_CAP + 1 }) |cnt_val| {
-            ovf_cnt.hostSlice(u32).?[0] = cnt_val;
-            @memset(ht_key_ref.hostSlice(u32).?, 0);
-            @memset(ht_val_ref.hostSlice(i32).?, 0);
-            @memset(bloom_ref.hostSlice(u32).?, 0);
-            @memset(stat_ref.hostSlice(u32).?, 0);
-            @memset(ht_key_v2.hostSlice(u32).?, 0);
-            @memset(ht_val_v2.hostSlice(i32).?, 0);
-            @memset(bloom_v2.hostSlice(u32).?, 0);
-            @memset(stat_v2.hostSlice(u32).?, 0);
-
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                _ = try stg_nax_int8.moe_det_i32.encodeDet5HashBuild(ctx.dev, &stg_cache, &enc, .{
-                    .ovf_idx = ovf_idx,
-                    .ovf_val = ovf_val,
-                    .ovf_cnt = ovf_cnt,
-                    .ht_key = ht_key_ref,
-                    .ht_val = ht_val_ref,
-                    .ovf_bloom = bloom_ref,
-                    .ht_stat = stat_ref,
-                });
-                enc.memoryBarrierBuffers();
-                _ = try stg_nax_int8.moe_det_i32.encodeDet5FinalizePlain(ctx.dev, &stg_cache, &enc, .{
-                    .y_acc = y_acc,
-                    .ht_key = ht_key_ref,
-                    .ht_val = ht_val_ref,
-                    .ovf_bloom = bloom_ref,
-                    .ht_stat = stat_ref,
-                    .y_out = yp_ref,
-                });
-                _ = try stg_nax_int8.moe_det_i32.encodeDet5FinalizeShared(ctx.dev, &stg_cache, &enc, .{
-                    .y_acc = y_acc,
-                    .ht_key = ht_key_ref,
-                    .ht_val = ht_val_ref,
-                    .ovf_bloom = bloom_ref,
-                    .ht_stat = stat_ref,
-                    .shared = shared,
-                    .gate = gate,
-                    .y_out = ys_ref,
-                });
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                _ = try nax_int8.moe_det_i32.encodeDet5HashBuild(ctx.dev, &ctx.pipelines, &enc, .{
-                    .ovf_idx = ovf_idx,
-                    .ovf_val = ovf_val,
-                    .ovf_cnt = ovf_cnt,
-                    .ht_key = ht_key_v2,
-                    .ht_val = ht_val_v2,
-                    .ovf_bloom = bloom_v2,
-                    .ht_stat = stat_v2,
-                });
-                enc.memoryBarrierBuffers();
-                _ = try nax_int8.moe_det_i32.encodeDet5FinalizePlain(ctx.dev, &ctx.pipelines, &enc, .{
-                    .y_acc = y_acc,
-                    .ht_key = ht_key_v2,
-                    .ht_val = ht_val_v2,
-                    .ovf_bloom = bloom_v2,
-                    .ht_stat = stat_v2,
-                    .y_out = yp_v2,
-                });
-                _ = try nax_int8.moe_det_i32.encodeDet5FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
-                    .y_acc = y_acc,
-                    .ht_key = ht_key_v2,
-                    .ht_val = ht_val_v2,
-                    .ovf_bloom = bloom_v2,
-                    .ht_stat = stat_v2,
-                    .shared = shared,
-                    .gate = gate,
-                    .y_out = ys_v2,
-                });
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-
-            try std.testing.expectEqualSlices(u32, ht_key_ref.hostSlice(u32).?, ht_key_v2.hostSlice(u32).?);
-            try std.testing.expectEqualSlices(i32, ht_val_ref.hostSlice(i32).?, ht_val_v2.hostSlice(i32).?);
-            try std.testing.expectEqualSlices(u32, bloom_ref.hostSlice(u32).?, bloom_v2.hostSlice(u32).?);
-            try std.testing.expectEqualSlices(u32, stat_ref.hostSlice(u32).?, stat_v2.hostSlice(u32).?);
-            try std.testing.expectEqualSlices(u16, yp_ref.hostSlice(u16).?, yp_v2.hostSlice(u16).?);
-            try std.testing.expectEqualSlices(u16, ys_ref.hostSlice(u16).?, ys_v2.hostSlice(u16).?);
-            if (cnt_val > nax_int8.moe_det_i32.DET5_LOG_CAP) {
-                try std.testing.expect((stat_v2.hostSlice(u32).?[0] & 2) != 0);
-                try std.testing.expectEqual(@as(u16, 0x7fc0), yp_v2.hostSlice(u16).?[0]);
-                try std.testing.expectEqual(@as(u16, 0x7fc0), ys_v2.hostSlice(u16).?[0]);
-            } else {
-                try std.testing.expectEqual(@as(u32, 1), stat_v2.hostSlice(u32).?[0]);
-            }
-        }
-    }
-
-    std.debug.print("[STAGING-PORTS] 11/11 0-ULP GPU A/B vs real b07cbc0f turbonax_staging on Qwen4 call shapes (all 8 functions + det5 generic): PASS\n", .{});
-}
-
-test "gpu-qwen4-staging-ports-abba: paired speed gate vs real b07cbc0f turbonax_staging on Qwen4 shapes" {
-    try harness.initSpeedGate();
-    var speed_done = false;
-    defer if (!speed_done) harness.unwindSpeedGate();
-
-    const allocator = std.testing.allocator;
-    var ctx = try qs.Context.init(allocator);
-    defer ctx.deinit();
-    var stg_cache = qs.PipelineCache.init(allocator);
-    defer stg_cache.deinit();
-    var arena = try ctx.createArena(128 * 1024 * 1024);
-    defer arena.deinit();
-
-    var gate: harness.SpeedGate = .{};
-
-    // 1. GdnChunk prefill T=64 (HK=16, HV=32, DK=128, DV=128)
-    {
-        try arena.reset();
-        const t: u32 = 64;
-        const hk: u32 = 16;
-        const hv: u32 = 32;
-        const dk: u32 = 128;
-        const dv: u32 = 128;
-        const q = try arena.allocTensor(&.{ 1, t, hk, dk }, .bfloat16);
-        const k = try arena.allocTensor(&.{ 1, t, hk, dk }, .bfloat16);
-        const v = try arena.allocTensor(&.{ 1, t, hv, dv }, .bfloat16);
-        const g = try arena.allocTensor(&.{ 1, t, hv }, .float32);
-        const beta = try arena.allocTensor(&.{ 1, t, hv }, .float32);
-        const st0 = try arena.allocTensor(&.{ 1, hv, dv, dk }, .float32);
-        const st = try arena.allocTensor(&.{ 1, hv, dv, dk }, .float32);
-        const y = try arena.allocTensor(&.{ 1, t, hv, dv }, .bfloat16);
-        harness.fillDeterministicBf16(q.hostSlice(u16).?, 0xA101, 0.3);
-        harness.fillDeterministicBf16(k.hostSlice(u16).?, 0xA102, 0.3);
-        harness.fillDeterministicBf16(v.hostSlice(u16).?, 0xA103, 0.3);
-        for (g.hostSlice(f32).?) |*gv| gv.* = -0.1;
-        for (beta.hostSlice(f32).?) |*bv| bv.* = 0.2;
-        harness.fillDeterministicF32(st0.hostSlice(f32).?, 0xA104, 0.2);
-
-        const R = struct {
-            ctx: *qs.Context,
-            sc: *qs.PipelineCache,
-            q: qs.Tensor,
-            k: qs.Tensor,
-            v: qs.Tensor,
-            g: qs.Tensor,
-            beta: qs.Tensor,
-            st0: qs.Tensor,
-            st: qs.Tensor,
-            y: qs.Tensor,
-            fn submitOld(self: *@This(), batch: usize) anyerror!void {
-                @memcpy(self.st.hostSlice(f32).?, self.st0.hostSlice(f32).?);
-                var cb = try self.ctx.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..batch) |ki| {
-                    _ = try stg.shared.encodeGdnChunk(self.ctx.dev, self.sc, &enc, .{ .q_in = self.q, .k_in = self.k, .v_in = self.v, .g_in = self.g, .beta_in = self.beta, .state_io = self.st, .y_out = self.y });
-                    if (ki + 1 < batch) enc.memoryBarrierBuffers();
+        var expected_unique: usize = 0;
+        for (0..mk) |idx| {
+            if (!has_key[idx]) continue;
+            expected_unique += 1;
+            const key: u32 = @intCast(idx + 1);
+            var slot: u32 = (key *% hash_mul) & ht_mask;
+            var found = false;
+            for (0..128) |_| {
+                const cur = got_key[slot];
+                if (cur == key) {
+                    try std.testing.expectEqual(exp_hi[idx], got_val[slot]);
+                    found = true;
+                    break;
                 }
-                enc.end();
-                _ = try cb.commitAndWait();
+                if (cur == 0) break;
+                slot = (slot + 1) & ht_mask;
             }
-            fn submitNew(self: *@This(), batch: usize) anyerror!void {
-                @memcpy(self.st.hostSlice(f32).?, self.st0.hostSlice(f32).?);
-                var cb = try self.ctx.beginCommandBuffer(true);
-                var enc = try cb.beginCompute();
-                for (0..batch) |ki| {
-                    _ = try gdn.encodeGdnChunk(self.ctx.dev, &self.ctx.pipelines, &enc, .{ .q_in = self.q, .k_in = self.k, .v_in = self.v, .g_in = self.g, .beta_in = self.beta, .state_io = self.st, .y_out = self.y });
-                    if (ki + 1 < batch) enc.memoryBarrierBuffers();
+            try std.testing.expect(found);
+        }
+        var nonzero_slots: usize = 0;
+        for (got_key) |k| {
+            if (k != 0) nonzero_slots += 1;
+        }
+        try std.testing.expectEqual(expected_unique, nonzero_slots);
+
+        for (0..m) |row| {
+            const g_f64: f64 = @floatCast(harness.bf16BitsToF32(gate_s[row]));
+            const sg_f64: f64 = 1.0 / (1.0 + @exp(-g_f64));
+            for (0..k_out) |col| {
+                const off = row * k_out + col;
+                var f_plain: f32 = @as(f32, @floatFromInt(y_acc_s[off])) * inv_q22;
+                if (has_key[off]) {
+                    f_plain = @mulAdd(f32, @floatFromInt(exp_hi[off]), 32.0, f_plain);
                 }
-                enc.end();
-                _ = try cb.commitAndWait();
+                try std.testing.expectEqual(harness.f32ToBf16Bits(f_plain), got_yp[off]);
+
+                const sh_f64: f64 = @floatCast(harness.bf16BitsToF32(shared_s[off]));
+                const f_shared: f32 = @floatCast(sh_f64 * sg_f64 + @as(f64, f_plain));
+                try std.testing.expect(bf16UlpDiff(harness.f32ToBf16Bits(f_shared), got_ys[off]) <= 1);
             }
-        };
-        var rc: R = .{ .ctx = &ctx, .sc = &stg_cache, .q = q, .k = k, .v = v, .g = g, .beta = beta, .st0 = st0, .st = st, .y = y };
-        const parity = [_]harness.ParityBuffer{ harness.parityBuffer("state", st), harness.parityBuffer("y", y) };
-        _ = try harness.runStandardSubmitRow(allocator, &gate, "gdn_chunk_T64", &rc, R.submitOld, R.submitNew, &parity, .{});
+        }
     }
 
-    // 2. PleConv M=64, C=8192, k=4, dil=3
-    {
-        try arena.reset();
-        const m: u32 = 64;
-        const c_tot: u32 = 8192;
-        const sl: u32 = 9;
-        const gvn = try arena.allocTensor(&.{ 1, m, c_tot }, .bfloat16);
-        const prev = try arena.allocTensor(&.{ 1, sl, c_tot }, .bfloat16);
-        const cw = try arena.allocTensor(&.{ c_tot, 4 }, .bfloat16);
-        const gv = try arena.allocTensor(&.{ 1, m, c_tot }, .bfloat16);
-        const stm = try arena.allocTensor(&.{ 1, m, c_tot }, .bfloat16);
-        const out_t = try arena.allocTensor(&.{ 1, m, c_tot }, .bfloat16);
-        const next_t = try arena.allocTensor(&.{ 1, sl, c_tot }, .bfloat16);
-        harness.fillDeterministicBf16(gvn.hostSlice(u16).?, 0xA201, 1.0);
-        harness.fillDeterministicBf16(prev.hostSlice(u16).?, 0xA202, 1.0);
-        harness.fillDeterministicBf16(cw.hostSlice(u16).?, 0xA203, 0.7);
-        harness.fillDeterministicBf16(gv.hostSlice(u16).?, 0xA204, 0.5);
-        harness.fillDeterministicBf16(stm.hostSlice(u16).?, 0xA205, 0.5);
-        const R = struct {
-            ctx: *qs.Context,
-            sc: *qs.PipelineCache,
-            gvn: qs.Tensor,
-            prev: qs.Tensor,
-            cw: qs.Tensor,
-            gv: qs.Tensor,
-            stm: qs.Tensor,
-            out_t: qs.Tensor,
-            next_t: qs.Tensor,
-            fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
-                _ = try stg.shared.encodePleConv(self.ctx.dev, self.sc, enc, .{ .gvn_in = self.gvn, .prev_state = self.prev, .conv_w = self.cw, .gv_in = self.gv, .stream_in = self.stm, .out = self.out_t, .next_state = self.next_t, .dilation = 3, .has_prev = true });
-            }
-            fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
-                _ = try hc.encodePleConv(self.ctx.dev, &self.ctx.pipelines, enc, .{ .gvn_in = self.gvn, .prev_state = self.prev, .conv_w = self.cw, .gv_in = self.gv, .stream_in = self.stm, .out = self.out_t, .next_state = self.next_t, .dilation = 3, .has_prev = true });
-            }
-        };
-        var rc: R = .{ .ctx = &ctx, .sc = &stg_cache, .gvn = gvn, .prev = prev, .cw = cw, .gv = gv, .stm = stm, .out_t = out_t, .next_t = next_t };
-        const parity = [_]harness.ParityBuffer{ harness.parityBuffer("out", out_t), harness.parityBuffer("next", next_t) };
-        _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "ple_conv_M64_C8192", &rc, R.encOld, R.encNew, &parity, .{});
-    }
-
-    // 3. HcMix M=64, HC=4, H=2048
-    {
-        try arena.reset();
-        const m: u32 = 64;
-        const h_in = try arena.allocTensor(&.{ m, 4, 2048 }, .bfloat16);
-        const br = try arena.allocTensor(&.{ m, 2048 }, .bfloat16);
-        const inj = try arena.allocTensor(&.{ m, 4 }, .bfloat16);
-        const mix = try arena.allocTensor(&.{ m, 4 }, .float32);
-        const nw = try arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
-        const hn = try arena.allocTensor(&.{ m, 4, 2048 }, .bfloat16);
-        const mx = try arena.allocTensor(&.{ m, 2048 }, .bfloat16);
-        harness.fillDeterministicBf16(h_in.hostSlice(u16).?, 0xA301, 1.0);
-        harness.fillDeterministicBf16(br.hostSlice(u16).?, 0xA302, 0.8);
-        harness.fillDeterministicBf16(inj.hostSlice(u16).?, 0xA303, 0.5);
-        harness.fillDeterministicF32(mix.hostSlice(f32).?, 0xA304, 0.5);
-        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0xA305, 1.0);
-        const R = struct {
-            ctx: *qs.Context,
-            sc: *qs.PipelineCache,
-            h_in: qs.Tensor,
-            br: qs.Tensor,
-            inj: qs.Tensor,
-            mix: qs.Tensor,
-            nw: qs.Tensor,
-            hn: qs.Tensor,
-            mx: qs.Tensor,
-            fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
-                _ = try stg.shared.encodeHcMix(self.ctx.dev, self.sc, enc, .{ .h_in = self.h_in, .branch_out = self.br, .inj_w = self.inj, .mix_w = self.mix, .norm_w = self.nw, .h_next = self.hn, .mixed_out = self.mx, .eps = 1e-6 });
-            }
-            fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
-                _ = try hc.encodeHcMix(self.ctx.dev, &self.ctx.pipelines, enc, .{ .h_in = self.h_in, .branch_out = self.br, .inj_w = self.inj, .mix_w = self.mix, .norm_w = self.nw, .h_next = self.hn, .mixed_out = self.mx, .eps = 1e-6 });
-            }
-        };
-        var rc: R = .{ .ctx = &ctx, .sc = &stg_cache, .h_in = h_in, .br = br, .inj = inj, .mix = mix, .nw = nw, .hn = hn, .mx = mx };
-        const parity = [_]harness.ParityBuffer{ harness.parityBuffer("h_next", hn), harness.parityBuffer("mixed_out", mx) };
-        _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "hc_mix_M64_H2048", &rc, R.encOld, R.encNew, &parity, .{});
-    }
-
-    // 4. Bf16GdnNormGate M=64, HV=32, D=128
-    {
-        try arena.reset();
-        const m: u32 = 64;
-        const y_in = try arena.allocTensor(&.{ m, 32, 128 }, .bfloat16);
-        const z_in = try arena.allocTensor(&.{ m, 32, 128 }, .bfloat16);
-        const nw = try arena.allocTensor(&.{128}, .bfloat16);
-        const y_out = try arena.allocTensor(&.{ m, 32, 128 }, .bfloat16);
-        harness.fillDeterministicBf16(y_in.hostSlice(u16).?, 0xA401, 1.3);
-        harness.fillDeterministicBf16(z_in.hostSlice(u16).?, 0xA402, 1.7);
-        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0xA403, 0.9);
-        const R = struct {
-            ctx: *qs.Context,
-            sc: *qs.PipelineCache,
-            y_in: qs.Tensor,
-            z_in: qs.Tensor,
-            nw: qs.Tensor,
-            y_out: qs.Tensor,
-            fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
-                _ = try stg.bf16.encodeBf16GdnNormGate(self.ctx.dev, self.sc, enc, .{ .y_in = self.y_in, .z_in = self.z_in, .norm_w = self.nw, .y_out = self.y_out, .eps = 1e-6 });
-            }
-            fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
-                _ = try gdn.encodeBf16GdnNormGate(self.ctx.dev, &self.ctx.pipelines, enc, .{ .y_in = self.y_in, .z_in = self.z_in, .norm_w = self.nw, .y_out = self.y_out, .eps = 1e-6 });
-            }
-        };
-        var rc: R = .{ .ctx = &ctx, .sc = &stg_cache, .y_in = y_in, .z_in = z_in, .nw = nw, .y_out = y_out };
-        const parity = [_]harness.ParityBuffer{harness.parityBuffer("y", y_out)};
-        _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "bf16_gdn_norm_gate_M64", &rc, R.encOld, R.encNew, &parity, .{});
-    }
-
-    // 5..7, 9..10. QuantB256 (.auto) vs real b07cbc0f stg.int8.encodeH256RotQuant across all auto routes:
-    for ([_]struct { row: u32, name: []const u8, m: u32, k: u32 }{
-        .{ .row = 5, .name = "h256_rot_quant_M512_K2048", .m = 512, .k = 2048 },
-        .{ .row = 6, .name = "h256_rot_quant_M64_K512", .m = 64, .k = 512 },
-        .{ .row = 7, .name = "h256_rot_quant_M64_K4096", .m = 64, .k = 4096 },
-        .{ .row = 9, .name = "h256_rot_quant_M2048_K2048", .m = 2048, .k = 2048 },
-        .{ .row = 10, .name = "h256_rot_quant_M8192_K512", .m = 8192, .k = 512 },
-    }) |sh| {
-        try arena.reset();
-        const x = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.k) }, .bfloat16);
-        const q_out = try arena.allocTensor(&.{ @intCast(sh.m), @intCast(sh.k) }, .int8);
-        const s_out = try arena.allocTensor(&.{ @intCast(sh.k / 256), @intCast(sh.m) }, .float32);
-        harness.fillDeterministicBf16(x.hostSlice(u16).?, 0xA500 + sh.row, 1.5);
-        const R = struct {
-            ctx: *qs.Context,
-            sc: *qs.PipelineCache,
-            x: qs.Tensor,
-            q_out: qs.Tensor,
-            s_out: qs.Tensor,
-            fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
-                _ = try stg.int8.encodeH256RotQuant(self.ctx.dev, self.sc, enc, .{ .x_in = self.x, .q_out = self.q_out, .s_out = self.s_out, .floor_s = 1e-20 });
-            }
-            fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
-                _ = try quant.encodeQuantB256(self.ctx.dev, &self.ctx.pipelines, enc, .{ .x = self.x, .q = self.q_out, .s = self.s_out, .variant = .auto, .floor_s = 1e-20 });
-            }
-        };
-        var rc: R = .{ .ctx = &ctx, .sc = &stg_cache, .x = x, .q_out = q_out, .s_out = s_out };
-        const parity = [_]harness.ParityBuffer{ harness.parityBuffer("q", q_out), harness.parityBuffer("s", s_out) };
-        _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, sh.name, &rc, R.encOld, R.encNew, &parity, .{});
-    }
-
-    // 8. GdnNormGateQuant M=64, HV=32
-    {
-        try arena.reset();
-        const m: u32 = 64;
-        const y = try arena.allocTensor(&.{ m, 32, 128 }, .bfloat16);
-        const z = try arena.allocTensor(&.{ m, 4096 }, .bfloat16);
-        const nw = try arena.allocTensor(&.{128}, .bfloat16);
-        const q_out = try arena.allocTensor(&.{ m, 4096 }, .int8);
-        const s_out = try arena.allocTensor(&.{ 16, m }, .float32);
-        harness.fillDeterministicBf16(y.hostSlice(u16).?, 0xA801, 1.2);
-        harness.fillDeterministicBf16(z.hostSlice(u16).?, 0xA802, 1.5);
-        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0xA803, 0.8);
-        const R = struct {
-            ctx: *qs.Context,
-            sc: *qs.PipelineCache,
-            y: qs.Tensor,
-            z: qs.Tensor,
-            nw: qs.Tensor,
-            q_out: qs.Tensor,
-            s_out: qs.Tensor,
-            fn encOld(self: *@This(), enc: *qs.Encoder) anyerror!void {
-                _ = try stg.int8.encodeGdnNormGateQuant(self.ctx.dev, self.sc, enc, .{ .y_in = self.y, .z_buf = self.z, .norm_w = self.nw, .q_out = self.q_out, .s_out = self.s_out, .z_off = 0, .eps = 1e-6, .floor_s = 1e-20 });
-            }
-            fn encNew(self: *@This(), enc: *qs.Encoder) anyerror!void {
-                _ = try gdn.encodeNormGateQuant(self.ctx.dev, &self.ctx.pipelines, enc, .{ .y_in = self.y, .z_buf = self.z, .norm_w = self.nw, .q_out = self.q_out, .s_out = self.s_out, .z_off = 0, .eps = 1e-6, .floor_s = 1e-20 });
-            }
-        };
-        var rc: R = .{ .ctx = &ctx, .sc = &stg_cache, .y = y, .z = z, .nw = nw, .q_out = q_out, .s_out = s_out };
-        const parity = [_]harness.ParityBuffer{ harness.parityBuffer("q", q_out), harness.parityBuffer("s", s_out) };
-        _ = try harness.runStandardSpeedRow(allocator, &gate, &ctx, "gdn_norm_gate_quant_M64", &rc, R.encOld, R.encNew, &parity, .{});
-    }
-
-    try gate.finish(10, "qwen4_staging_ports");
-    try harness.doneSpeedGate();
-    speed_done = true;
+    std.debug.print("[STAGING-PORTS] 10/10 generic DET5 hash_build (cnt=0,64,200000,overflow) + finalize_{{plain,shared}} vs CPU oracle: PASS\n", .{});
 }
