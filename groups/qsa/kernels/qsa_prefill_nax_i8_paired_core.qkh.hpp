@@ -149,31 +149,41 @@ struct QsaPrefillVmScaleBf16Store {
         const device float* vm_ptr = reinterpret_cast<const device float*>(b.qs__op_vm)
             + (size_t)kvh * (size_t)vm_s1 + (size_t)(dh * DH_DIM_P) * (size_t)vm_s2;
         device bfloat* out_base = reinterpret_cast<device bfloat*>(b.qs__op_out);
-        auto write_ch = [&](device bfloat* o_ptr, int col, float4 vals, float rr) __attribute__((always_inline)) {
-            const float4 vm4 = float4(
-                metal::max(vm_ptr[(size_t)(col + 0) * (size_t)vm_s2], 1e-20f),
-                metal::max(vm_ptr[(size_t)(col + 1) * (size_t)vm_s2], 1e-20f),
-                metal::max(vm_ptr[(size_t)(col + 2) * (size_t)vm_s2], 1e-20f),
-                metal::max(vm_ptr[(size_t)(col + 3) * (size_t)vm_s2], 1e-20f));
+        auto load_vm = [&](int col) __attribute__((always_inline)) -> float {
+            const float v = vm_ptr[(size_t)col * (size_t)vm_s2];
+            return qs_is_nonfinite_f32(v) ? qs_qnan_f32() : ((v > 1e-20f) ? v : 1e-20f);
+        };
+        auto load_vm4 = [&](int col) __attribute__((always_inline)) -> float4 {
+            return float4(load_vm(col + 0), load_vm(col + 1), load_vm(col + 2), load_vm(col + 3));
+        };
+        const float4 vm_c0a = load_vm4(0 * 16 + int(fn));
+        const float4 vm_c0b = load_vm4(1 * 16 + int(fn));
+        const float4 vm_c1a = load_vm4(2 * 16 + int(fn));
+        const float4 vm_c1b = load_vm4(3 * 16 + int(fn));
+        auto write_ch = [&](device bfloat* o_ptr, int col, float4 vals, float4 vm4, float rr) __attribute__((always_inline)) {
             const float4 scaled = vals * (vm4 * rr);
             *reinterpret_cast<device metal::vec<bfloat, 4>*>(o_ptr + col) =
                 metal::vec<bfloat, 4>(bfloat(scaled.x), bfloat(scaled.y), bfloat(scaled.z), bfloat(scaled.w));
         };
         {
-            const float rr0 = (sum_s.x > 0.0f) ? (1.0f / (127.0f * sum_s.x)) : 0.0f;
+            const float rr0 = qs_is_nonfinite_f32(sum_s.x)
+                ? qs_qnan_f32()
+                : ((sum_s.x > 0.0f) ? (1.0f / (127.0f * sum_s.x)) : 0.0f);
             device bfloat* o_ptr0 = out_base + ((long)h0 * (long)qL + (long)t0) * D + dh * DH_DIM_P;
-            write_ch(o_ptr0, 0 * 16 + int(fn), of.c0_a0, rr0);
-            write_ch(o_ptr0, 1 * 16 + int(fn), of.c0_b0, rr0);
-            write_ch(o_ptr0, 2 * 16 + int(fn), of.c1_a0, rr0);
-            write_ch(o_ptr0, 3 * 16 + int(fn), of.c1_b0, rr0);
+            write_ch(o_ptr0, 0 * 16 + int(fn), of.c0_a0, vm_c0a, rr0);
+            write_ch(o_ptr0, 1 * 16 + int(fn), of.c0_b0, vm_c0b, rr0);
+            write_ch(o_ptr0, 2 * 16 + int(fn), of.c1_a0, vm_c1a, rr0);
+            write_ch(o_ptr0, 3 * 16 + int(fn), of.c1_b0, vm_c1b, rr0);
         }
         if (has1) {
-            const float rr1 = (sum_s.y > 0.0f) ? (1.0f / (127.0f * sum_s.y)) : 0.0f;
+            const float rr1 = qs_is_nonfinite_f32(sum_s.y)
+                ? qs_qnan_f32()
+                : ((sum_s.y > 0.0f) ? (1.0f / (127.0f * sum_s.y)) : 0.0f);
             device bfloat* o_ptr1 = out_base + ((long)h0 * (long)qL + (long)t1) * D + dh * DH_DIM_P;
-            write_ch(o_ptr1, 0 * 16 + int(fn), of.c0_a1, rr1);
-            write_ch(o_ptr1, 1 * 16 + int(fn), of.c0_b1, rr1);
-            write_ch(o_ptr1, 2 * 16 + int(fn), of.c1_a1, rr1);
-            write_ch(o_ptr1, 3 * 16 + int(fn), of.c1_b1, rr1);
+            write_ch(o_ptr1, 0 * 16 + int(fn), of.c0_a1, vm_c0a, rr1);
+            write_ch(o_ptr1, 1 * 16 + int(fn), of.c0_b1, vm_c0b, rr1);
+            write_ch(o_ptr1, 2 * 16 + int(fn), of.c1_a1, vm_c1a, rr1);
+            write_ch(o_ptr1, 3 * 16 + int(fn), of.c1_b1, vm_c1b, rr1);
         }
     }
 #endif
@@ -340,6 +350,8 @@ struct QsaPrefillNaxI8PairedCore {
 
         const float qs0_sc = Loader::load_q_scale(b, (size_t)h0 * (size_t)qL + (size_t)t0) * scale2;
         const float qs1_sc = has1 ? (Loader::load_q_scale(b, (size_t)h0 * (size_t)qL + (size_t)t1) * scale2) : 0.0f;
+        uint poison_pair = (qs_is_nonfinite_f32(qs0_sc) ? 1u : 0u)
+            | ((has1 && qs_is_nonfinite_f32(qs1_sc)) ? 2u : 0u);
 
         ::qs_qsa_k21_detail::QsaK21OfTile of = {
             float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f),
@@ -350,10 +362,7 @@ struct QsaPrefillNaxI8PairedCore {
 
         const int n_blk_k = (kL > 0) ? ((kL + 3) >> 2) : 0;
         // Latent guard #1: empty KV / zero visible blocks (`LA == 0 && LB == 0` or `n_blk_k == 0`).
-        if (n_blk_k == 0 || (LA == 0 && LB == 0)) {
-            Store::store_pair(b, kvh, h0, qL, t0, t1, has1, dh, fn, p.qs__op_vm_s1, p.qs__op_vm_s2, of, sum_s);
-            return;
-        }
+        if (n_blk_k != 0 && (LA != 0 || LB != 0)) {
 
         const int h_blk_stride = (h_blk_stride_param > 0) ? h_blk_stride_param : n_blk_k;
         const int L_pad_k = n_blk_k * 4;
@@ -527,6 +536,18 @@ struct QsaPrefillNaxI8PairedCore {
                     for (short i = 0; i < 2; ++i) {
                         const float4 s_a = (i == 0) ? sc_f0_i0 : sc_f0_i1;
                         const float4 s_b = (i == 0) ? sc_f1_i0 : sc_f1_i1;
+                        const int nv_a = (i == 0) ? nvis0.x : nvis1.x;
+                        const int nv_b = (i == 0) ? nvis0.y : nvis1.y;
+                        const bool nf_step =
+                            ((0 < nv_a) & qs_is_nonfinite_f32(s_a.x)) |
+                            ((1 < nv_a) & qs_is_nonfinite_f32(s_a.y)) |
+                            ((2 < nv_a) & qs_is_nonfinite_f32(s_a.z)) |
+                            ((3 < nv_a) & qs_is_nonfinite_f32(s_a.w)) |
+                            ((0 < nv_b) & qs_is_nonfinite_f32(s_b.x)) |
+                            ((1 < nv_b) & qs_is_nonfinite_f32(s_b.y)) |
+                            ((2 < nv_b) & qs_is_nonfinite_f32(s_b.z)) |
+                            ((3 < nv_b) & qs_is_nonfinite_f32(s_b.w));
+                        poison_pair |= nf_step ? (1u << uint(i)) : 0u;
                         float mb = metal::max(
                             metal::max(metal::max(s_a.x, s_a.y), metal::max(s_a.z, s_a.w)),
                             metal::max(metal::max(s_b.x, s_b.y), metal::max(s_b.z, s_b.w)));
@@ -537,8 +558,6 @@ struct QsaPrefillNaxI8PairedCore {
                         fac[i] = (max_s[i] == -FLT_MAX || mn == -FLT_MAX) ? 0.0f : metal::fast::exp2(max_s[i] - mn);
                         bs[i] = (!mb_ok || mn == -FLT_MAX) ? 0.0f : metal::fast::exp2(mb - mn);
                         const float off = mb_ok ? (LOG127 - mb) : -100.0f;
-                        const int nv_a = (i == 0) ? nvis0.x : nvis1.x;
-                        const int nv_b = (i == 0) ? nvis0.y : nvis1.y;
                         const float4 f0 = mb_ok ? float4(
                             (0 < nv_a) ? metal::fast::exp2(s_a.x + off) : 0.0f,
                             (1 < nv_a) ? metal::fast::exp2(s_a.y + off) : 0.0f,
@@ -716,6 +735,12 @@ struct QsaPrefillNaxI8PairedCore {
             }
             run_merged_steps(U, (ia < LA || ib < LB));
         }
+        } // end non-empty KV
+
+        poison_pair |= metal::simd_shuffle_xor(poison_pair, ushort(1));
+        poison_pair |= metal::simd_shuffle_xor(poison_pair, ushort(8));
+        if ((poison_pair & 1u) != 0u) sum_s.x = qs_qnan_f32();
+        if ((poison_pair & 2u) != 0u) sum_s.y = qs_qnan_f32();
 
         Store::store_pair(b, kvh, h0, qL, t0, t1, has1, dh, fn, p.qs__op_vm_s1, p.qs__op_vm_s2, of, sum_s);
 #else
