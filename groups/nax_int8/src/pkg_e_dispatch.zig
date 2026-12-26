@@ -184,7 +184,7 @@ pub const MoeCoopSpec = struct {
     xs_rows: u32,
 };
 
-const MoeCoopArg = enum { xq, xs, w, ws, tiles, tcount, rmap, y };
+pub const MoeCoopArg = enum { xq, xs, w, ws, tiles, tcount, rmap, y };
 const MoeCoopDims = struct { row_idx: usize, n: u32, k: u32, fg: u32, max_tiles: u32, xs_rows: u32, smem: u32 };
 pub const MOE_COOP_BUNDLES = tableBundles(g.MOE_COOP_TABLE);
 const MOE_COOP_KERNELS = tableKernelNames(g.MOE_COOP_TABLE);
@@ -364,7 +364,7 @@ pub const MoeGemvSpec = struct {
     is_stage1: bool,
 };
 
-const MoeGemvArg = enum { x_rot, w, ws, inds, y };
+pub const MoeGemvArg = enum { x_rot, w, ws, inds, y };
 const MoeGemvDims = struct { row_idx: usize, total_pairs: u32, n: u32, k: u32 };
 pub const MOE_GEMV_BUNDLES = tableBundles(g.MOE_GEMV_TABLE);
 const MOE_GEMV_KERNELS = tableKernelNames(g.MOE_GEMV_TABLE);
@@ -490,9 +490,9 @@ pub const GemvStep2Spec = struct {
     fast_mode: u8 = 0, // 0=plain, 1=RPT2, 2=PAIR1, 3=SMEM_X
 };
 
-const GemvS2Arg = enum { x_rot, wq, ws, y };
+pub const GemvS2Arg = enum { x_rot, wq, ws, y };
 const GemvS2Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, smem_x: bool, smem: u32 };
-pub pub const GEMV_S2_BUNDLES = tableBundles(g.GEMV_STEP2_TABLE);
+pub const GEMV_S2_BUNDLES = tableBundles(g.GEMV_STEP2_TABLE);
 pub const GEMV_SMEMX_BUNDLES = tableBundles(g.GEMV_SMEMX_TABLE);
 const GEMV_S2_ALL_KERNELS = tableKernelNames(g.GEMV_STEP2_TABLE) ++ tableKernelNames(g.GEMV_SMEMX_TABLE);
 comptime {
@@ -523,7 +523,7 @@ fn validateGemvS2Dims(facts: *const op_contract.Facts(GemvS2Arg), spec: GemvStep
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wqf.shape[0]);
     if (m < 1 or m > (if (smem_x) @as(u32, 8) else @as(u32, 16))) return error.InvalidShape;
-    if (n < 1 or k < spec.b_blk or (k % spec.b_blk) != 0 or wqf.shape[1] != k) return error.InvalidShape;
+    if (n < 1 or k < spec.b_blk or (k % spec.b_blk) != 0 or k > 65536 or wqf.shape[1] != k) return error.InvalidShape;
     if (yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
 
     const ridx = selectGemvStep2Index(xf.dtype, yf.dtype, m, smem_x) orelse return error.InvalidDType;
@@ -644,7 +644,7 @@ pub const GemvMulti3Spec = struct {
     n01: u32,
 };
 
-const GemvM3Arg = enum { x0, x1, x2, wq, ws, y };
+pub const GemvM3Arg = enum { x0, x1, x2, wq, ws, y };
 const GemvM3Dims = struct { row_idx: usize, m: u32, n: u32, k: u32 };
 const GEMV_M3_BUNDLES = tableBundles(g.GEMV_MULTI3_TABLE);
 const GEMV_M3_KERNELS = tableKernelNames(g.GEMV_MULTI3_TABLE);
@@ -671,7 +671,7 @@ fn validateGemvM3Dims(facts: *const op_contract.Facts(GemvM3Arg), spec: GemvMult
     const m = try op_contract.checkedPosDimU32(x0f.shape[0]);
     const k = try op_contract.checkedPosDimU32(x0f.shape[1]);
     const n = try op_contract.checkedPosDimU32(wqf.shape[0]);
-    if (m < 1 or m > 16 or n < 3 or k < spec.b_blk or (k % spec.b_blk) != 0) return error.InvalidShape;
+    if (m < 1 or m > 16 or n < 3 or k < spec.b_blk or (k % spec.b_blk) != 0 or k > 65536) return error.InvalidShape;
     if (x1f.dtype != x0f.dtype or x2f.dtype != x0f.dtype) return error.InvalidDType;
     if (x1f.shape[0] != m or x1f.shape[1] != k or x2f.shape[0] != m or x2f.shape[1] != k) return error.InvalidShape;
     if (wqf.shape[1] != k or yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
@@ -763,7 +763,7 @@ pub const FusedRotS3Spec = struct {
     is_row_mode: bool = false,
 };
 
-const S3Arg = enum { x, wq, ws, y };
+pub const S3Arg = enum { x, wq, ws, y };
 const S3Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, smem: u32 };
 const S3_BUNDLES = tableBundles(g.FUSED_ROT_S3_TABLE);
 const S3_KERNELS = tableKernelNames(g.FUSED_ROT_S3_TABLE);
@@ -787,7 +787,7 @@ fn validateS3Dims(facts: *const op_contract.Facts(S3Arg), spec: FusedRotS3Spec) 
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wqf.shape[0]);
-    if (m < 1 or m > 16 or n < 1 or k < spec.b_blk or (k % spec.b_blk) != 0) return error.InvalidShape;
+    if (m < 1 or m > 16 or n < 1 or k < spec.b_blk or (k % spec.b_blk) != 0 or k > 65536) return error.InvalidShape;
     if (wqf.shape[1] != k or yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
     const ridx = selectFusedRotS3Index(xf.dtype, yf.dtype, m) orelse return error.InvalidDType;
     const smem = g.FUSED_ROT_S3_TABLE[ridx].smem;
@@ -858,7 +858,7 @@ pub const I8SmallMS8Spec = struct {
     nsg: u32 = 4,
 };
 
-const S8Arg = enum { xq, xs, wq, ws, y };
+pub const S8Arg = enum { xq, xs, wq, ws, y };
 const S8Dims = struct { row_idx: usize, m: u32, n: u32, k: u32 };
 const S8_BUNDLES = tableBundles(g.I8_SMALLM_S8_TABLE);
 const S8_KERNELS = tableKernelNames(g.I8_SMALLM_S8_TABLE);
@@ -883,7 +883,7 @@ fn validateS8Dims(facts: *const op_contract.Facts(S8Arg), spec: I8SmallMS8Spec) 
     const m = try op_contract.checkedPosDimU32(xqf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xqf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wqf.shape[0]);
-    if (m < 1 or m > 16 or n < 1 or k < 256 or (k % 256) != 0) return error.InvalidShape;
+    if (m < 1 or m > 16 or n < 1 or k < 256 or (k % 256) != 0 or k > 65536) return error.InvalidShape;
     if (wqf.shape[1] != k or xsf.shape[0] != m or xsf.shape[1] != k / 256) return error.InvalidShape;
     if (wsf.shape[0] != k / 256 or wsf.shape[1] != n or yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
     const ridx = selectI8SmallMS8Index(yf.dtype, m) orelse return error.InvalidDType;
@@ -950,7 +950,7 @@ pub fn encodeI8SmallMS8(
 // =============================================================================
 // 7. STEP 11 SwiGLU + FWHT256 + HINT8 GEMV (`Hint8SwigluRotGemvCore`, K=512, M=1..4)
 // =============================================================================
-const S11Arg = enum { x_gu, wq, ws, y };
+pub const S11Arg = enum { x_gu, wq, ws, y };
 const S11Dims = struct { row_idx: usize, m: u32, n: u32 };
 const S11_BUNDLES = tableBundles(g.SWIGLU_ROT_S11_TABLE);
 const S11_KERNELS = tableKernelNames(g.SWIGLU_ROT_S11_TABLE);
@@ -1035,7 +1035,7 @@ pub const Q4AffineS18Spec = struct {
     sum64_tg: bool = false,
 };
 
-const S18Arg = enum { x_rot, w, scales, biases, y };
+pub const S18Arg = enum { x_rot, w, scales, biases, y };
 const S18Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, smem: u32 };
 const S18_BUNDLES = tableBundles(g.Q4_AFFINE_S18_TABLE);
 const S18_KERNELS = tableKernelNames(g.Q4_AFFINE_S18_TABLE);
@@ -1060,7 +1060,7 @@ fn validateS18Dims(facts: *const op_contract.Facts(S18Arg), spec: Q4AffineS18Spe
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wf.shape[0]);
-    if (m < 1 or m > 16 or n < 1 or k < 256 or (k % 256) != 0) return error.InvalidShape;
+    if (m < 1 or m > 16 or n < 1 or k < 256 or (k % 256) != 0 or k > 65536) return error.InvalidShape;
     if (wf.shape[1] != k / 8 or sf.shape[0] != n or sf.shape[1] != k / 64) return error.InvalidShape;
     if (bf.shape[0] != n or bf.shape[1] != k / 64 or yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
     if (sf.dtype != bf.dtype) return error.InvalidDType;
@@ -1159,7 +1159,7 @@ pub const LmhS6Spec = struct {
     softcap: f32 = 0.0,
 };
 
-const LmhS6Arg = enum { x_rot, wq, ws, mask, out_v, out_i };
+pub const LmhS6Arg = enum { x_rot, wq, ws, mask, out_v, out_i };
 const LmhS6Dims = struct { row_idx: usize, m: u32, n_tot: u32, k: u32, num_tgs: u32, nsg: u32, out_dt_code: u32, smem: u32 };
 pub const LMH_S6_BUNDLES = tableBundles(g.LMH_S6_TABLE);
 const LMH_S6_KERNELS = tableKernelNames(g.LMH_S6_TABLE);
@@ -1316,7 +1316,7 @@ pub const LmhS7Spec = struct {
     shards: u32,
 };
 
-const LmhS7Arg = enum { out_v, out_i, pmass };
+pub const LmhS7Arg = enum { out_v, out_i, pmass };
 const LmhS7Dims = struct { m: u32, num_tgs: u32 };
 const LMH_S7_BUNDLE = makeBundle("nax_int8_pkg_e_lmh_s7_pass2");
 
@@ -1383,7 +1383,7 @@ pub fn encodeLmhS7(
 // =============================================================================
 // 11. LM-Head STEP 9 (`Hint8ToQ4G64Core`)
 // =============================================================================
-const LmhS9Arg = enum { wq, ws, wq_q4, ws_q4 };
+pub const LmhS9Arg = enum { wq, ws, wq_q4, ws_q4 };
 const LmhS9Dims = struct { n: u32, k: u32 };
 const LMH_S9_BUNDLE = makeBundle("nax_int8_pkg_e_lmh_s9_h8_to_q4");
 
@@ -1463,7 +1463,7 @@ pub const LmhS10Spec = struct {
     softcap: f32 = 0.0,
 };
 
-const LmhS10Arg = enum { x_rot, wq_q4, ws_q4, mask, out_v, out_i };
+pub const LmhS10Arg = enum { x_rot, wq_q4, ws_q4, mask, out_v, out_i };
 const LmhS10Dims = struct { row_idx: usize, m: u32, k: u32, num_tgs: u32, out_dt_code: u32, smem: u32 };
 const LMH_S10_BUNDLES = tableBundles(g.LMH_S10_TABLE);
 const LMH_S10_KERNELS = tableKernelNames(g.LMH_S10_TABLE);
@@ -1583,7 +1583,7 @@ pub const LmhS12Spec = struct {
     softcap: f32 = 0.0,
 };
 
-const LmhS12Arg = enum { x_rot, wq_q4, ws_q4, mask, out_v, out_i, out_max, out_sum };
+pub const LmhS12Arg = enum { x_rot, wq_q4, ws_q4, mask, out_v, out_i, out_max, out_sum };
 const LmhS12Dims = struct { row_idx: usize, m: u32, k: u32, num_tgs: u32, out_dt_code: u32, smem: u32 };
 const LMH_S12_BUNDLES = tableBundles(g.LMH_S12_TABLE);
 const LMH_S12_KERNELS = tableKernelNames(g.LMH_S12_TABLE);
@@ -1719,7 +1719,7 @@ pub const LmhS13Spec = struct {
     topk: u32,
 };
 
-const LmhS13Arg = enum { out_v, out_i, out_max, out_sum, top_ids, top_lps };
+pub const LmhS13Arg = enum { out_v, out_i, out_max, out_sum, top_ids, top_lps };
 const LmhS13Dims = struct { m: u32, num_tgs: u32 };
 const LMH_S13_BUNDLE = makeBundle("nax_int8_pkg_e_lmh_s13_q4_pass2");
 
@@ -1804,10 +1804,9 @@ pub fn encodeLmhS13(
 }
 
 // =============================================================================
-// 14. LM-Head STEP 15 (`Q2G64NaxSmallMCore` extended: W2A16 + W2A8, BN=64 & BN=128, M=1..1024)
+// 14. LM-Head STEP 15 (`Q2G64NaxSmallMCore` extended: W2A16, BN=64 & BN=128, M=1..128)
 // =============================================================================
 pub const LmhS15Spec = struct {
-    is_w2a8: bool,
     bn: u32, // 64 or 128
     need_lse: bool,
     vocab: u32,
@@ -1817,21 +1816,19 @@ pub const LmhS15Spec = struct {
     softcap: f32 = 0.0,
 };
 
-const LmhS15Arg = enum { x_or_xq, xs_sum, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max, out_sum };
+pub const LmhS15Arg = enum { x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max, out_sum };
 const LmhS15Dims = struct { row_idx: usize, m: u32, k: u32, num_tgs: u32, out_dt_code: u32, smem: u32 };
 pub const LMH_S15_BUNDLES = tableBundles(g.LMH_S15_TABLE);
 const LMH_S15_KERNELS = tableKernelNames(g.LMH_S15_TABLE);
 comptime {
-    // Verify BN=64 and BN=128 share identical ABI slots for each (is_w2a8, need_lse) pair
+    // Verify BN=64 and BN=128 share identical ABI slots for each need_lse mode
     assertTableSlotsEqual([_]g.LmhS15Entry{ g.LMH_S15_TABLE[0], g.LMH_S15_TABLE[2] }, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask", "out_v", "out_i" }, true);
     assertTableSlotsEqual([_]g.LmhS15Entry{ g.LMH_S15_TABLE[1], g.LMH_S15_TABLE[3] }, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask", "out_v", "out_i", "out_max", "out_sum" }, true);
-    assertTableSlotsEqual([_]g.LmhS15Entry{ g.LMH_S15_TABLE[4], g.LMH_S15_TABLE[6] }, &.{ "xq", "xs_sum", "wq_q2", "ws_q2", "wb_q2", "mask", "out_v", "out_i" }, true);
-    assertTableSlotsEqual([_]g.LmhS15Entry{ g.LMH_S15_TABLE[5], g.LMH_S15_TABLE[7] }, &.{ "xq", "xs_sum", "wq_q2", "ws_q2", "wb_q2", "mask", "out_v", "out_i", "out_max", "out_sum" }, true);
 }
 
-pub fn selectLmhS15Index(is_w2a8: bool, bn: u32, need_lse: bool) ?usize {
+pub fn selectLmhS15Index(bn: u32, need_lse: bool) ?usize {
     for (g.LMH_S15_TABLE, 0..) |e, i| {
-        if (e.is_w2a8 == is_w2a8 and e.bn == bn and e.need_lse == need_lse) return i;
+        if (e.bn == bn and e.need_lse == need_lse) return i;
     }
     return null;
 }
@@ -1840,9 +1837,9 @@ fn validateLmhS15Dims(facts: *const op_contract.Facts(LmhS15Arg), spec: LmhS15Sp
     const out_code = try qsDtToOutCode(spec.logit_dt);
     if (spec.bn != 64 and spec.bn != 128) return error.InvalidShape;
     if (spec.topk_p1 < 1 or spec.topk_p1 > 16) return error.InvalidShape;
-    const ridx = selectLmhS15Index(spec.is_w2a8, spec.bn, spec.need_lse) orelse return error.InvalidShape;
+    const ridx = selectLmhS15Index(spec.bn, spec.need_lse) orelse return error.InvalidShape;
 
-    const xf = facts.get(.x_or_xq).?;
+    const xf = facts.get(.x_rot).?;
     const q2f = facts.get(.wq_q2).?;
     const s2f = facts.get(.ws_q2).?;
     const b2f = facts.get(.wb_q2).?;
@@ -1852,7 +1849,8 @@ fn validateLmhS15Dims(facts: *const op_contract.Facts(LmhS15Arg), spec: LmhS15Sp
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n_tot = try op_contract.checkedPosDimU32(q2f.shape[0]);
-    if (m < 1 or m > 1024 or k < 64 or (k % 64) != 0) return error.InvalidShape;
+    // Exact v1 STEP 15 Pass 1 refusal (`src/w8a8/hint8_decode.zig:1869`): M in 1..128, K >= 256 multiple of 256.
+    if (m < 1 or m > 128 or k < 256 or (k % 256) != 0) return error.InvalidShape;
     if (q2f.shape[1] != k / 4 or s2f.shape[0] != n_tot or s2f.shape[1] != k / 64) return error.InvalidShape;
     if (b2f.shape[0] != n_tot or b2f.shape[1] != k / 64) return error.InvalidShape;
     if (spec.vocab == 0 or spec.vocab > n_tot) return error.InvalidShape;
@@ -1868,16 +1866,6 @@ fn validateLmhS15Dims(facts: *const op_contract.Facts(LmhS15Arg), spec: LmhS15Sp
         if (oif.ndim != 3 or oif.shape[0] != m or oif.shape[1] != num_tgs or oif.shape[2] != spec.topk_p1) return error.InvalidShape;
     }
 
-    var xss_elems: u64 = 0;
-    if (spec.is_w2a8) {
-        if (xf.dtype != .int8) return error.InvalidDType;
-        const xssf = facts.get(.xs_sum) orelse return error.InvalidShape;
-        if (!op_contract.isByteOffsetAligned(xssf, 8)) return error.InvalidShape;
-        if (xssf.shape[0] != k / 64 or xssf.shape[1] != m or xssf.shape[2] != 2) return error.InvalidShape;
-        xss_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(k / 64, m), 2);
-    } else {
-        if (xf.dtype != .float16) return error.InvalidDType;
-    }
     if (!op_contract.isByteOffsetAligned(xf, 16) or !op_contract.isByteOffsetAligned(q2f, 16) or
         !op_contract.isByteOffsetAligned(s2f, 2) or !op_contract.isByteOffsetAligned(b2f, 2) or
         !op_contract.isByteOffsetAligned(ovf, 4) or !op_contract.isByteOffsetAligned(oif, 4)) return error.InvalidShape;
@@ -1894,8 +1882,7 @@ fn validateLmhS15Dims(facts: *const op_contract.Facts(LmhS15Arg), spec: LmhS15Sp
     return .{
         .dims = .{ .row_idx = ridx, .m = m, .k = k, .num_tgs = num_tgs, .out_dt_code = out_code, .smem = g.LMH_S15_TABLE[ridx].smem },
         .elems = .init(.{
-            .x_or_xq = try op_contract.checkedMulU64(m, k),
-            .xs_sum = xss_elems,
+            .x_rot = try op_contract.checkedMulU64(m, k),
             .wq_q2 = try op_contract.checkedMulU64(n_tot, k / 4),
             .ws_q2 = try op_contract.checkedMulU64(n_tot, k / 64),
             .wb_q2 = try op_contract.checkedMulU64(n_tot, k / 64),
@@ -1908,11 +1895,9 @@ fn validateLmhS15Dims(facts: *const op_contract.Facts(LmhS15Arg), spec: LmhS15Sp
     };
 }
 
-const F16_OR_I8 = op_contract.DTypeSet.fromSlice(&.{ .float16, .int8 });
 pub const LMH_S15_CONTRACT: op_contract.OpContract(LmhS15Arg, Route, LmhS15Spec, LmhS15Dims) = .{
     .args = .init(.{
-        .x_or_xq = roArg(op_contract.Rank.exact(2), F16_OR_I8, true),
-        .xs_sum = roArg(op_contract.Rank.exact(3), op_contract.DTypeSet.only(.float32), false),
+        .x_rot = roArg(op_contract.Rank.exact(2), op_contract.DTypeSet.only(.float16), true),
         .wq_q2 = roArg(op_contract.Rank.exact(2), op_contract.DTypeSet.only(.uint8), true),
         .ws_q2 = roArg(op_contract.Rank.exact(2), op_contract.DTypeSet.only(.float16), true),
         .wb_q2 = roArg(op_contract.Rank.exact(2), op_contract.DTypeSet.only(.float16), true),
@@ -1930,8 +1915,7 @@ pub fn encodeLmhS15WithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
     spec: LmhS15Spec,
-    x_or_xq: qs.Tensor,
-    xs_sum_opt: ?qs.Tensor,
+    x_rot: qs.Tensor,
     wq_q2: qs.Tensor,
     ws_q2: qs.Tensor,
     wb_q2: qs.Tensor,
@@ -1942,8 +1926,7 @@ pub fn encodeLmhS15WithPso(
     out_sum_opt: ?qs.Tensor,
 ) DispatchError!DispatchResult {
     const facts: op_contract.Facts(LmhS15Arg) = .init(.{
-        .x_or_xq = x_or_xq.facts(),
-        .xs_sum = if (xs_sum_opt) |t| t.facts() else null,
+        .x_rot = x_rot.facts(),
         .wq_q2 = wq_q2.facts(),
         .ws_q2 = ws_q2.facts(),
         .wb_q2 = wb_q2.facts(),
@@ -1959,32 +1942,9 @@ pub fn encodeLmhS15WithPso(
     const sc = softcapBits(spec.softcap);
     const p: g.PkgEMRowsSoftcapParams = .{ .m_rows = v.dims.m, .softcap_bits = sc.cap, .inv_softcap_bits = sc.inv_cap };
     try enc.bindPipeline(v.ticket(), pso);
-    if (!spec.is_w2a8 and !spec.need_lse) {
+    if (!spec.need_lse) {
         const r0 = comptime g.LMH_S15_TABLE[0].graph.single;
-        try enc.setTensorReadOnly(x_or_xq, comptime bufSlot(r0, "x_rot"));
-        try enc.setTensorReadOnly(wq_q2, comptime bufSlot(r0, "wq_q2"));
-        try enc.setTensorReadOnly(ws_q2, comptime bufSlot(r0, "ws_q2"));
-        try enc.setTensorReadOnly(wb_q2, comptime bufSlot(r0, "wb_q2"));
-        try enc.setTensorReadOnly(mask, comptime bufSlot(r0, "mask"));
-        try enc.setTensor(out_v, comptime bufSlot(r0, "out_v"));
-        try enc.setTensor(out_i, comptime bufSlot(r0, "out_i"));
-        try enc.setValue(g.PkgEMRowsSoftcapParams, &p, comptime paramsSlot(r0));
-    } else if (!spec.is_w2a8 and spec.need_lse) {
-        const r0 = comptime g.LMH_S15_TABLE[1].graph.single;
-        try enc.setTensorReadOnly(x_or_xq, comptime bufSlot(r0, "x_rot"));
-        try enc.setTensorReadOnly(wq_q2, comptime bufSlot(r0, "wq_q2"));
-        try enc.setTensorReadOnly(ws_q2, comptime bufSlot(r0, "ws_q2"));
-        try enc.setTensorReadOnly(wb_q2, comptime bufSlot(r0, "wb_q2"));
-        try enc.setTensorReadOnly(mask, comptime bufSlot(r0, "mask"));
-        try enc.setTensor(out_v, comptime bufSlot(r0, "out_v"));
-        try enc.setTensor(out_i, comptime bufSlot(r0, "out_i"));
-        try enc.setTensor(out_max_opt.?, comptime bufSlot(r0, "out_max"));
-        try enc.setTensor(out_sum_opt.?, comptime bufSlot(r0, "out_sum"));
-        try enc.setValue(g.PkgEMRowsSoftcapParams, &p, comptime paramsSlot(r0));
-    } else if (spec.is_w2a8 and !spec.need_lse) {
-        const r0 = comptime g.LMH_S15_TABLE[4].graph.single;
-        try enc.setTensorReadOnly(x_or_xq, comptime bufSlot(r0, "xq"));
-        try enc.setTensorReadOnly(xs_sum_opt.?, comptime bufSlot(r0, "xs_sum"));
+        try enc.setTensorReadOnly(x_rot, comptime bufSlot(r0, "x_rot"));
         try enc.setTensorReadOnly(wq_q2, comptime bufSlot(r0, "wq_q2"));
         try enc.setTensorReadOnly(ws_q2, comptime bufSlot(r0, "ws_q2"));
         try enc.setTensorReadOnly(wb_q2, comptime bufSlot(r0, "wb_q2"));
@@ -1993,9 +1953,8 @@ pub fn encodeLmhS15WithPso(
         try enc.setTensor(out_i, comptime bufSlot(r0, "out_i"));
         try enc.setValue(g.PkgEMRowsSoftcapParams, &p, comptime paramsSlot(r0));
     } else {
-        const r0 = comptime g.LMH_S15_TABLE[5].graph.single;
-        try enc.setTensorReadOnly(x_or_xq, comptime bufSlot(r0, "xq"));
-        try enc.setTensorReadOnly(xs_sum_opt.?, comptime bufSlot(r0, "xs_sum"));
+        const r0 = comptime g.LMH_S15_TABLE[1].graph.single;
+        try enc.setTensorReadOnly(x_rot, comptime bufSlot(r0, "x_rot"));
         try enc.setTensorReadOnly(wq_q2, comptime bufSlot(r0, "wq_q2"));
         try enc.setTensorReadOnly(ws_q2, comptime bufSlot(r0, "ws_q2"));
         try enc.setTensorReadOnly(wb_q2, comptime bufSlot(r0, "wb_q2"));
@@ -2017,8 +1976,7 @@ pub fn encodeLmhS15(
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     spec: LmhS15Spec,
-    x_or_xq: qs.Tensor,
-    xs_sum_opt: ?qs.Tensor,
+    x_rot: qs.Tensor,
     wq_q2: qs.Tensor,
     ws_q2: qs.Tensor,
     wb_q2: qs.Tensor,
@@ -2029,8 +1987,7 @@ pub fn encodeLmhS15(
     out_sum_opt: ?qs.Tensor,
 ) DispatchError!DispatchResult {
     const facts: op_contract.Facts(LmhS15Arg) = .init(.{
-        .x_or_xq = x_or_xq.facts(),
-        .xs_sum = if (xs_sum_opt) |t| t.facts() else null,
+        .x_rot = x_rot.facts(),
         .wq_q2 = wq_q2.facts(),
         .ws_q2 = ws_q2.facts(),
         .wb_q2 = wb_q2.facts(),
@@ -2051,13 +2008,13 @@ pub fn encodeLmhS15(
     try fc.putUint32(223, v.dims.out_dt_code);
     if (!spec.need_lse) try fc.putUint32(225, @intFromBool(topk1));
     const pso = try getPsoFc(dev, cache, LMH_S15_BUNDLES[v.dims.row_idx], &fc);
-    return encodeLmhS15WithPso(enc, pso, spec, x_or_xq, xs_sum_opt, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt);
+    return encodeLmhS15WithPso(enc, pso, spec, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt);
 }
 
 // =============================================================================
 // 15. LM-Head STEP 16 (`Q2G64FastMergeCore`)
 // =============================================================================
-const LmhS16Arg = enum { out_v, out_i, top_ids };
+pub const LmhS16Arg = enum { out_v, out_i, top_ids };
 const LmhS16Dims = struct { m: u32, num_tgs: u32 };
 const LMH_S16_BUNDLE = makeBundle("nax_int8_pkg_e_lmh_s16_q2_fast_merge");
 
@@ -2127,7 +2084,7 @@ pub const LmhS17Spec = struct {
     softcap: f32 = 0.0,
 };
 
-const LmhS17Arg = enum { x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps };
+pub const LmhS17Arg = enum { x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps };
 const LmhS17Dims = struct { row_idx: usize, m: u32, n_tot: u32, k: u32, out_dt_code: u32, smem: u32 };
 pub const LMH_S17_BUNDLES = tableBundles(g.LMH_S17_TABLE);
 const LMH_S17_KERNELS = tableKernelNames(g.LMH_S17_TABLE);
@@ -2350,7 +2307,7 @@ pub const LmhS19Spec = struct {
     h_blk: u32 = 256,
 };
 
-const LmhS19Arg = enum { x, x_rot, xq, xs_sum };
+pub const LmhS19Arg = enum { x, x_rot, xq, xs_sum };
 const LmhS19Dims = struct { row_idx: usize, m: u32, k: u32 };
 pub const LMH_S19_BUNDLES = tableBundles(g.LMH_S19_TABLE);
 const LMH_S19_KERNELS = tableKernelNames(g.LMH_S19_TABLE);

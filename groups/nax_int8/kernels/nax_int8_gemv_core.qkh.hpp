@@ -280,21 +280,9 @@ struct qs_gemv_ext_store {
     }
 };
 
-/// Zero-alloca scalar SSA accumulator for served BM <= 6 (`kUseSsa == true`) vs array accumulator (`kUseSsa == false`).
-template <int kMaxM, bool kUseSsa>
-struct qs_gemv_acc_bank {
-    float arr[kMaxM];
-    QS_DEVICE QS_FORCEINLINE void zero(int M) {
-        for (int m = 0; m < M; ++m) arr[m] = 0.0f;
-    }
-    template <typename Fn>
-    QS_DEVICE QS_FORCEINLINE void for_each(int M, Fn fn) {
-        for (int m = 0; m < M; ++m) fn(m, arr[m]);
-    }
-};
-
+/// Zero-alloca scalar SSA accumulator for served BM <= 6 (`kUseSsa == true`).
 template <int kMaxM>
-struct qs_gemv_acc_bank<kMaxM, true> {
+struct qs_gemv_ssa_bank {
     float v0, v1, v2, v3, v4, v5;
     QS_DEVICE QS_FORCEINLINE void zero(int) {
         v0 = 0.0f;
@@ -314,6 +302,19 @@ struct qs_gemv_acc_bank<kMaxM, true> {
         if constexpr (kMaxM >= 6) fn(5, v5);
     }
 };
+
+/// Non-owning view over a caller-owned `float acc[kMaxM]` so multi-branch FC dispatch shares one `[kMaxM x float]` alloca.
+template <int kMaxM>
+struct qs_gemv_arr_view {
+    thread float* arr;
+    QS_DEVICE QS_FORCEINLINE void zero(int M) {
+        for (int m = 0; m < M; ++m) arr[m] = 0.0f;
+    }
+    template <typename Fn>
+    QS_DEVICE QS_FORCEINLINE void for_each(int M, Fn fn) {
+        for (int m = 0; m < M; ++m) fn(m, arr[m]);
+    }
+};
 #endif
 
 struct NaxInt8GemvCore {
@@ -325,12 +326,14 @@ struct NaxInt8GemvCore {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     /// Single unified RPT=2 interleaved-prefetch GEMV body (served `fast1` + ext `fast == 1`).
     template <
-        bool kIsExt, typename XT, int kMaxM, int FG, bool kUseSsa,
-        typename WeightLoader, typename KFold, typename Store, typename Bindings
+        bool kIsExt, typename XT, int kMaxM, int FG,
+        typename AccBank, typename WeightLoader, typename KFold, typename Store, typename Bindings
     >
     static QS_DEVICE QS_FORCEINLINE void run_rpt2_body(
         QS_CONST_REF(Bindings) b,
         const device XT* x_rot,
+        thread AccBank& acc0,
+        thread AccBank& acc1,
         int M, int N, int K, int NSG,
         uint tgid_x, uint sgi, uint lane
     ) {
@@ -348,8 +351,6 @@ struct NaxInt8GemvCore {
         const int n_safe0 = metal::min(n_row0, N - 1);
         const int n_safe1 = metal::min(n_row1, N - 1);
 
-        qs_gemv_acc_bank<kMaxM, kUseSsa> acc0;
-        qs_gemv_acc_bank<kMaxM, kUseSsa> acc1;
         acc0.zero(M);
         acc1.zero(M);
 
@@ -430,11 +431,12 @@ struct NaxInt8GemvCore {
     /// Single unified RPT=1 GEMV body (`PAIR` lookahead + plain loop, shared by served & ext/Multi3).
     template <
         bool kIsExt, typename XT, int kMaxM, int FG, bool kUseSsa, bool kPairStatic,
-        typename WeightLoader, typename KFold, typename Store, typename Bindings
+        typename AccBank, typename WeightLoader, typename KFold, typename Store, typename Bindings
     >
     static QS_DEVICE QS_FORCEINLINE void run_rpt1_body(
         QS_CONST_REF(Bindings) b,
         const device XT* x_src,
+        thread AccBank& acc,
         int M, int N, int K, int NSG,
         bool use_pair,
         uint tgid_x, uint sgi, uint lane
@@ -448,7 +450,6 @@ struct NaxInt8GemvCore {
         const bool live_n = (n_row < N);
         const int n_safe = metal::min(n_row, N - 1);
 
-        qs_gemv_acc_bank<kMaxM, kUseSsa> acc;
         acc.zero(M);
 
         auto accum_blk = [&](int k_off, uint4 w4, float ws) __attribute__((always_inline)) {
@@ -536,9 +537,12 @@ struct NaxInt8GemvCore {
         }
     }
 
-    template <typename XT, typename OutT, int kMaxM, bool kMulti3, int B_BLK, typename Bindings>
+    template <typename XT, typename OutT, int kMaxM, bool kMulti3, int B_BLK, typename AccBank, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void dispatch_ext_bblk(
-        QS_CONST_REF(Bindings) b, uint tgid_x, uint sgi, uint lane
+        QS_CONST_REF(Bindings) b,
+        thread AccBank& acc0,
+        thread AccBank& acc1,
+        uint tgid_x, uint sgi, uint lane
     ) {
         const int N = int(tnx_fc_n8g_n);
         const int K = int(tnx_fc_n8g_k);
@@ -548,8 +552,8 @@ struct NaxInt8GemvCore {
         if constexpr (!kMulti3) {
             if (fast == 1u) {
                 const device XT* x_rot = reinterpret_cast<const device XT*>(b.qs__op_x_rot);
-                run_rpt2_body<true, XT, kMaxM, B_BLK, (kMaxM == 1), qs_gemv_ext_weight, qs_gemv_ext_fold, qs_gemv_ext_store<OutT>>(
-                    b, x_rot, M, N, K, NSG, tgid_x, sgi, lane);
+                run_rpt2_body<true, XT, kMaxM, B_BLK, AccBank, qs_gemv_ext_weight, qs_gemv_ext_fold, qs_gemv_ext_store<OutT>>(
+                    b, x_rot, acc0, acc1, M, N, K, NSG, tgid_x, sgi, lane);
                 return;
             }
         }
@@ -558,8 +562,8 @@ struct NaxInt8GemvCore {
         const int n_row = int(tgid_x) * (NSG * ROWS_SG) + int(sgi) * ROWS_SG + (int(lane) / LPR);
         const int n_safe = metal::min(n_row, N - 1);
         const device XT* x_src = qs_gemv_ext_act<XT, kMulti3>::x_src_for(b, n_safe);
-        run_rpt1_body<true, XT, kMaxM, B_BLK, (kMaxM == 1), false, qs_gemv_ext_weight, qs_gemv_ext_fold, qs_gemv_ext_store<OutT>>(
-            b, x_src, M, N, K, NSG, (!kMulti3 && fast == 2u), tgid_x, sgi, lane);
+        run_rpt1_body<true, XT, kMaxM, B_BLK, (kMaxM == 1), false, AccBank, qs_gemv_ext_weight, qs_gemv_ext_fold, qs_gemv_ext_store<OutT>>(
+            b, x_src, acc0, M, N, K, NSG, (!kMulti3 && fast == 2u), tgid_x, sgi, lane);
     }
 #endif
 
@@ -579,14 +583,30 @@ struct NaxInt8GemvCore {
             constexpr int kXDt = Binding::in_t::kXDtCode;
             constexpr int kMaxM = Binding::in_t::kMaxM;
             constexpr bool kMulti3 = Binding::in_t::kMulti3;
-            if constexpr (kXDt == 0) {
-                if (tnx_fc_n8g_bblk == 64u) dispatch_ext_bblk<bfloat, OutT, kMaxM, kMulti3, 64>(b, tgid_x, sgi, lane);
-                else if (tnx_fc_n8g_bblk == 128u) dispatch_ext_bblk<bfloat, OutT, kMaxM, kMulti3, 128>(b, tgid_x, sgi, lane);
-                else dispatch_ext_bblk<bfloat, OutT, kMaxM, kMulti3, 256>(b, tgid_x, sgi, lane);
+            auto go_ext = [&](thread auto& a0, thread auto& a1) __attribute__((always_inline)) {
+                if constexpr (kXDt == 0) {
+                    if (tnx_fc_n8g_bblk == 64u) dispatch_ext_bblk<bfloat, OutT, kMaxM, kMulti3, 64>(b, a0, a1, tgid_x, sgi, lane);
+                    else if (tnx_fc_n8g_bblk == 128u) dispatch_ext_bblk<bfloat, OutT, kMaxM, kMulti3, 128>(b, a0, a1, tgid_x, sgi, lane);
+                    else dispatch_ext_bblk<bfloat, OutT, kMaxM, kMulti3, 256>(b, a0, a1, tgid_x, sgi, lane);
+                } else {
+                    if (tnx_fc_n8g_bblk == 64u) dispatch_ext_bblk<float, OutT, kMaxM, kMulti3, 64>(b, a0, a1, tgid_x, sgi, lane);
+                    else if (tnx_fc_n8g_bblk == 128u) dispatch_ext_bblk<float, OutT, kMaxM, kMulti3, 128>(b, a0, a1, tgid_x, sgi, lane);
+                    else dispatch_ext_bblk<float, OutT, kMaxM, kMulti3, 256>(b, a0, a1, tgid_x, sgi, lane);
+                }
+            };
+            if constexpr (kMaxM == 1) {
+                qs_gemv_ssa_bank<1> a0, a1;
+                go_ext(a0, a1);
+            } else if constexpr (kMulti3) {
+                float buf0[kMaxM];
+                qs_gemv_arr_view<kMaxM> a0{ buf0 };
+                go_ext(a0, a0);
             } else {
-                if (tnx_fc_n8g_bblk == 64u) dispatch_ext_bblk<float, OutT, kMaxM, kMulti3, 64>(b, tgid_x, sgi, lane);
-                else if (tnx_fc_n8g_bblk == 128u) dispatch_ext_bblk<float, OutT, kMaxM, kMulti3, 128>(b, tgid_x, sgi, lane);
-                else dispatch_ext_bblk<float, OutT, kMaxM, kMulti3, 256>(b, tgid_x, sgi, lane);
+                float buf0[kMaxM];
+                float buf1[kMaxM];
+                qs_gemv_arr_view<kMaxM> a0{ buf0 };
+                qs_gemv_arr_view<kMaxM> a1{ buf1 };
+                go_ext(a0, a1);
             }
             (void)p;
         } else {
@@ -617,11 +637,18 @@ struct NaxInt8GemvCore {
             const int K = (int)p.qs__op_k_dim;
             const device bfloat* x_rot = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
             if constexpr (RPT == 2u) {
-                run_rpt2_body<false, bfloat, (int)BM, (int)FG, true, WeightLoader, KFold, Store>(
-                    b, x_rot, (int)BM, N, K, (int)NSG, tgid_x, sgi, lane);
+                qs_gemv_ssa_bank<(int)BM> a0, a1;
+                run_rpt2_body<false, bfloat, (int)BM, (int)FG, qs_gemv_ssa_bank<(int)BM>, WeightLoader, KFold, Store>(
+                    b, x_rot, a0, a1, (int)BM, N, K, (int)NSG, tgid_x, sgi, lane);
+            } else if constexpr (BM <= 4u) {
+                qs_gemv_ssa_bank<(int)BM> a0;
+                run_rpt1_body<false, bfloat, (int)BM, (int)FG, true, PAIR, qs_gemv_ssa_bank<(int)BM>, WeightLoader, KFold, Store>(
+                    b, x_rot, a0, (int)BM, N, K, (int)NSG, PAIR, tgid_x, sgi, lane);
             } else {
-                run_rpt1_body<false, bfloat, (int)BM, (int)FG, (BM <= 4u), PAIR, WeightLoader, KFold, Store>(
-                    b, x_rot, (int)BM, N, K, (int)NSG, PAIR, tgid_x, sgi, lane);
+                float buf0[(int)BM];
+                qs_gemv_arr_view<(int)BM> a0{ buf0 };
+                run_rpt1_body<false, bfloat, (int)BM, (int)FG, false, PAIR, qs_gemv_arr_view<(int)BM>, WeightLoader, KFold, Store>(
+                    b, x_rot, a0, (int)BM, N, K, (int)NSG, PAIR, tgid_x, sgi, lane);
             }
         }
 #else

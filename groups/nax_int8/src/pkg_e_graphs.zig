@@ -720,6 +720,7 @@ pub const Q4_AFFINE_S18_TABLE = [_]Q4AffS18Entry{
     makeS18Entry(.float16, .float16, .float32, false),
     makeS18Entry(.float32, .float32, .float32, false),
     makeS18Entry(.float32, .bfloat16, .bfloat16, false),
+    makeS18Entry(.bfloat16, .float16, .bfloat16, false),
     makeS18Entry(.bfloat16, .float16, .float32, false),
     makeS18Entry(.float16, .bfloat16, .bfloat16, false),
     // Staged (smem = 16384, STAGE_X=1, SUM64 in {0, 1})
@@ -729,6 +730,7 @@ pub const Q4_AFFINE_S18_TABLE = [_]Q4AffS18Entry{
     makeS18Entry(.float16, .float16, .float16, true),
     makeS18Entry(.float16, .float16, .bfloat16, true),
     makeS18Entry(.float16, .float16, .float32, true),
+    makeS18Entry(.bfloat16, .float16, .bfloat16, true),
     makeS18Entry(.bfloat16, .float16, .float32, true),
     makeS18Entry(.float16, .bfloat16, .bfloat16, true),
 };
@@ -850,35 +852,26 @@ pub const LMH_S12_TABLE = [_]LmhXRotEntry{
 const OPS_S13 = [_]c.OperandDecl{ roBuf("out_v", VT_F32), roBuf("out_i", VT_I32), roBuf("out_max", VT_F32), roBuf("out_sum", VT_F32) };
 pub const graph_lmh_s13_q4_pass2 = makeMapGraph("nax_int8_pkg_e_lmh_s13_q4_pass2", HDR_LMH, "Q4G64TopKPass2Core", "LmhOutVLoader", "LmhTopIdsStore", VT_F32, VT_I32, &OPS_S13, &OUT_TOPK, &PARAM_NONE, 576);
 
-// STEP 15 (`Q2G64NaxSmallMCore` extended: W2A16 + W2A8, BN=64 & BN=128, M=1..1024)
+// STEP 15 (`Q2G64NaxSmallMCore` extended: W2A16, BN=64 & BN=128, M=1..128; Q2_WIDE_NAX_I8 dropped as unused)
 const OPS_S15_W2A16 = [_]c.OperandDecl{ roBuf("x_rot", VT_F16), roBuf("wq_q2", VT_U8), roBuf("ws_q2", VT_F16), roBuf("wb_q2", VT_F16), roBuf("mask", VT_U8) };
-const OPS_S15_W2A8 = [_]c.OperandDecl{ roBuf("xq", VT_I8), roBuf("xs_sum", VT_F32), roBuf("wq_q2", VT_U8), roBuf("ws_q2", VT_F16), roBuf("wb_q2", VT_F16), roBuf("mask", VT_U8) };
 
 pub const LmhS15Entry = struct {
     id: [:0]const u8,
-    is_w2a8: bool,
     bn: u32,
     need_lse: bool,
     smem: u32,
     graph: tree.Graph,
 };
 
-fn makeS15Entry(comptime is_w2a8: bool, comptime bn: u32, comptime need_lse: bool) LmhS15Entry {
-    const id = "nax_int8_pkg_e_lmh_s15_" ++ (if (is_w2a8) "w2a8_" else "w2a16_") ++ (if (bn == 64) "bn64_" else "bn128_") ++ (if (need_lse) "lse" else "nolse");
-    const loader = if (!is_w2a8)
-        (if (bn == 64)
-            (if (need_lse) "Q2NaxExtW2A16Bn64LseLoader" else "Q2NaxExtW2A16Bn64NoLseLoader")
-        else
-            (if (need_lse) "Q2NaxExtW2A16Bn128LseLoader" else "Q2NaxExtW2A16Bn128NoLseLoader"))
+fn makeS15Entry(comptime bn: u32, comptime need_lse: bool) LmhS15Entry {
+    const id = "nax_int8_pkg_e_lmh_s15_w2a16_" ++ (if (bn == 64) "bn64_" else "bn128_") ++ (if (need_lse) "lse" else "nolse");
+    const loader = if (bn == 64)
+        (if (need_lse) "Q2NaxExtW2A16Bn64LseLoader" else "Q2NaxExtW2A16Bn64NoLseLoader")
     else
-        (if (bn == 64)
-            (if (need_lse) "Q2NaxExtW2A8Bn64LseLoader" else "Q2NaxExtW2A8Bn64NoLseLoader")
-        else
-            (if (need_lse) "Q2NaxExtW2A8Bn128LseLoader" else "Q2NaxExtW2A8Bn128NoLseLoader"));
-    const smem: u32 = if (!is_w2a8) (if (bn == 64) 9216 else 18432) else (if (bn == 64) 5376 else 10752);
+        (if (need_lse) "Q2NaxExtW2A16Bn128LseLoader" else "Q2NaxExtW2A16Bn128NoLseLoader");
+    const smem: u32 = if (bn == 64) 9216 else 18432;
     return .{
         .id = id,
-        .is_w2a8 = is_w2a8,
         .bn = bn,
         .need_lse = need_lse,
         .smem = smem,
@@ -888,9 +881,9 @@ fn makeS15Entry(comptime is_w2a8: bool, comptime bn: u32, comptime need_lse: boo
             "Q2G64NaxSmallMCore",
             loader,
             "Q2G64Pass1Store",
-            if (is_w2a8) VT_I8 else VT_F16,
+            VT_F16,
             VT_F32,
-            if (is_w2a8) &OPS_S15_W2A8 else &OPS_S15_W2A16,
+            &OPS_S15_W2A16,
             if (need_lse) &OUT_VIMS else &OUT_VI,
             &PARAM_MROWS_SOFTCAP,
             smem,
@@ -899,14 +892,10 @@ fn makeS15Entry(comptime is_w2a8: bool, comptime bn: u32, comptime need_lse: boo
 }
 
 pub const LMH_S15_TABLE = [_]LmhS15Entry{
-    makeS15Entry(false, 64, false),
-    makeS15Entry(false, 64, true),
-    makeS15Entry(false, 128, false),
-    makeS15Entry(false, 128, true),
-    makeS15Entry(true, 64, false),
-    makeS15Entry(true, 64, true),
-    makeS15Entry(true, 128, false),
-    makeS15Entry(true, 128, true),
+    makeS15Entry(64, false),
+    makeS15Entry(64, true),
+    makeS15Entry(128, false),
+    makeS15Entry(128, true),
 };
 
 pub const graph_lmh_s16_q2_fast_merge = makeMapGraph("nax_int8_pkg_e_lmh_s16_q2_fast_merge", HDR_LMH, "Q2G64FastMergeCore", "LmhOutVLoader", "LmhTopIdsStore", VT_F32, VT_I32, &OPS_S7_S16, &OUT_TOPIDS, &PARAM_NONE, 64);

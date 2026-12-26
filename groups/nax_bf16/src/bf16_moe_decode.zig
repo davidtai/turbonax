@@ -147,11 +147,11 @@ const S1_KERNELS: [S1_GRAPH_TABLE.len][:0]const u8 = blk: {
     break :blk out;
 };
 
-const S1Arg = enum(u8) { x, w, inds, act };
+pub const S1Arg = enum(u8) { x, w, inds, act };
 const S1Dims = struct { m: u32, k: u32, inter: u32, topk: u32, experts: u32, table_idx: usize };
-const S1Meta = struct { num_experts: u32, inter: u32, topk: u32 };
+pub const S1Meta = struct { num_experts: u32, inter: u32, topk: u32 };
 
-const S1_CONTRACT: op_contract.OpContract(S1Arg, Route, S1Meta, S1Dims) = .{
+pub const S1_CONTRACT: op_contract.OpContract(S1Arg, Route, S1Meta, S1Dims) = .{
     .args = .init(.{
         .x = argSpec(.buffer_ro, true, op_contract.Rank.exact(2), op_contract.DTypeSet.only(.bfloat16)),
         .w = argSpec(.buffer_ro, true, op_contract.Rank.exact(3), op_contract.DTypeSet.only(.bfloat16)),
@@ -420,11 +420,11 @@ const S2_KERNELS: [S2_GRAPH_TABLE.len][:0]const u8 = blk: {
     break :blk out;
 };
 
-const S2Arg = enum(u8) { act, w_dn, inds, scores, shared, gate, out };
+pub const S2Arg = enum(u8) { act, w_dn, inds, scores, shared, gate, out };
 const S2Dims = struct { m: u32, k_out: u32, inter: u32, topk: u32, experts: u32, has_shared: bool, table_idx: usize };
-const S2Meta = struct { num_experts: u32, topk: u32 };
+pub const S2Meta = struct { num_experts: u32, topk: u32 };
 
-const S2_CONTRACT: op_contract.OpContract(S2Arg, Route, S2Meta, S2Dims) = .{
+pub const S2_CONTRACT: op_contract.OpContract(S2Arg, Route, S2Meta, S2Dims) = .{
     .args = .init(.{
         .act = argSpec(.buffer_ro, true, op_contract.Rank.range(2, 3), op_contract.DTypeSet.only(.bfloat16)),
         .w_dn = argSpec(.buffer_ro, true, op_contract.Rank.exact(3), op_contract.DTypeSet.only(.bfloat16)),

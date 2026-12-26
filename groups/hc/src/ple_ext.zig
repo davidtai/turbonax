@@ -147,12 +147,12 @@ fn checkNormShape(f: op_contract.ArgFacts, hc: u32, hidden: u32) op_contract.Err
     return error.InvalidShape;
 }
 
-const GnSepArg = enum(u8) { key_in, val_in, stream_in, norm_key, norm_query, norm_conv, gv, gvn };
-const GnSepMeta = struct { hc: u32, hidden: u32, eps: f32 };
+pub const GnSepArg = enum(u8) { key_in, val_in, stream_in, norm_key, norm_query, norm_conv, gv, gvn };
+pub const GnSepMeta = struct { hc: u32, hidden: u32, eps: f32 };
 const GnSepDims = struct { m_rows: u32, hc: u32, hidden: u32, eps_bits: u32, table_idx: usize };
 const GN_SEP_KERNELS = kernelsFrom(GnSepRow, &GN_SEP_TABLE);
 
-const GN_SEP_CONTRACT: op_contract.OpContract(GnSepArg, Route, GnSepMeta, GnSepDims) = .{
+pub const GN_SEP_CONTRACT: op_contract.OpContract(GnSepArg, Route, GnSepMeta, GnSepDims) = .{
     .args = .init(.{
         .key_in = argSpec(.buffer_ro, true, op_contract.Rank.range(2, 3), op_contract.DTypeSet.only(.bfloat16)),
         .val_in = argSpec(.buffer_ro, true, op_contract.Rank.range(2, 3), op_contract.DTypeSet.only(.bfloat16)),
@@ -340,11 +340,11 @@ fn findGnV2Row(has_write: bool, hidden: u32) ?usize {
     return null;
 }
 
-const GnV2Arg = enum(u8) { j_out, stream_in, norm_key, norm_query, norm_conv, prev_out, prev_inj, stream_gv, gvn };
+pub const GnV2Arg = enum(u8) { j_out, stream_in, norm_key, norm_query, norm_conv, prev_out, prev_inj, stream_gv, gvn };
 const GnV2Dims = struct { m_rows: u32, hc: u32, hidden: u32, eps_bits: u32, has_write: bool, table_idx: usize };
 const GN_V2_KERNELS = kernelsFrom(GnV2Row, &GN_V2_TABLE);
 
-const GN_V2_CONTRACT: op_contract.OpContract(GnV2Arg, Route, GnSepMeta, GnV2Dims) = .{
+pub const GN_V2_CONTRACT: op_contract.OpContract(GnV2Arg, Route, GnSepMeta, GnV2Dims) = .{
     .args = .init(.{
         .j_out = argSpec(.buffer_ro, true, op_contract.Rank.range(2, 3), op_contract.DTypeSet.only(.bfloat16)),
         .stream_in = argSpec(.buffer_ro, true, op_contract.Rank.range(2, 3), op_contract.DTypeSet.only(.bfloat16)),
@@ -550,12 +550,12 @@ fn findC2Row(has_prev: bool, has_map: bool, has_fork: bool) ?usize {
     return null;
 }
 
-const C2Arg = enum(u8) { prev_state, gvn, gv, stream_in, conv_w, row_map, lane_modes, out };
-const C2Meta = struct { k_size: u32, dilation: u32 };
+pub const C2Arg = enum(u8) { prev_state, gvn, gv, stream_in, conv_w, row_map, lane_modes, out };
+pub const C2Meta = struct { k_size: u32, dilation: u32 };
 const C2Dims = struct { batch: u32, seq_len: u32, c_tot: u32, state_len: u32, k_size: u32, dilation: u32, table_idx: usize };
 const C2_KERNELS = kernelsFrom(C2Row, &C2_TABLE);
 
-const C2_CONTRACT: op_contract.OpContract(C2Arg, Route, C2Meta, C2Dims) = .{
+pub const C2_CONTRACT: op_contract.OpContract(C2Arg, Route, C2Meta, C2Dims) = .{
     .args = .init(.{
         .prev_state = argSpec(.buffer_ro, false, op_contract.Rank.exact(3), op_contract.DTypeSet.only(.bfloat16)),
         .gvn = argSpec(.buffer_ro, true, op_contract.Rank.exact(3), op_contract.DTypeSet.only(.bfloat16)),
@@ -787,11 +787,11 @@ fn findC4Row(has_prev: bool, k_size: u32) ?usize {
     return null;
 }
 
-const C4Arg = enum(u8) { prev_state, gvn, stream_gv, conv_w, out, new_state };
+pub const C4Arg = enum(u8) { prev_state, gvn, stream_gv, conv_w, out, new_state };
 const C4Dims = struct { batch: u32, seq_len: u32, c_tot: u32, state_len: u32, k_size: u32, dilation: u32, has_prev: bool, table_idx: usize };
 const C4_KERNELS = kernelsFrom(C4Row, &C4_TABLE);
 
-const C4_CONTRACT: op_contract.OpContract(C4Arg, Route, C2Meta, C4Dims) = .{
+pub const C4_CONTRACT: op_contract.OpContract(C4Arg, Route, C2Meta, C4Dims) = .{
     .args = .init(.{
         .prev_state = argSpec(.buffer_ro, false, op_contract.Rank.exact(3), op_contract.DTypeSet.only(.bfloat16)),
         .gvn = argSpec(.buffer_ro, true, op_contract.Rank.exact(3), op_contract.DTypeSet.only(.bfloat16)),
@@ -985,12 +985,12 @@ fn findC6Row(has_prev: bool, has_map: bool, path_pack: bool) ?usize {
     return null;
 }
 
-const C6Arg = enum(u8) { prev_conv, gvn, path_lens, row_map, next_conv };
-const C6Meta = struct { path_pack: bool };
+pub const C6Arg = enum(u8) { prev_conv, gvn, path_lens, row_map, next_conv };
+pub const C6Meta = struct { path_pack: bool };
 const C6Dims = struct { batch: u32, state_cap: u32, w_len: u32, state_len: u32, c_tot: u32, table_idx: usize };
 const C6_KERNELS = kernelsFrom(C6Row, &C6_TABLE);
 
-const C6_CONTRACT: op_contract.OpContract(C6Arg, Route, C6Meta, C6Dims) = .{
+pub const C6_CONTRACT: op_contract.OpContract(C6Arg, Route, C6Meta, C6Dims) = .{
     .args = .init(.{
         .prev_conv = argSpec(.buffer_ro, false, op_contract.Rank.exact(3), op_contract.DTypeSet.only(.bfloat16)),
         .gvn = argSpec(.buffer_ro, true, op_contract.Rank.exact(3), op_contract.DTypeSet.only(.bfloat16)),

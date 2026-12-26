@@ -1268,8 +1268,12 @@ test "gpu-pkg-e-parity: family 3 (quant: SmallMRf, SmallMB256, QuantGeneral, Hin
         const h_row: u32 = if (sg == 32) 32 else sg;
         try runQuantGenCase(alloc, &ctx, &arena, name2, row.x_dt, row.rot_dt, 2, sg * 2, h_row, 0, 0, 3300 + idx);
     }
-    // Extra QuantGeneral coverage: H < B (H=64, B=256), B < H (H=256, B=64), 2-pass B=0 (K=5120 > 8*256), QUANT_FAST=1 and 2
+    // Extra QuantGeneral coverage: H in {2, 16} (sub-warp power-of-two H), H < B (H=64, B=256), B < H (H=256, B=64), 2-pass B=0 (K=5120 > 8*256), QUANT_FAST=1 and 2
     {
+        try arena.reset();
+        try runQuantGenCase(alloc, &ctx, &arena, "qgen_h2_b0", .bfloat16, .bfloat16, 2, 64, 2, 0, 0, 3399);
+        try arena.reset();
+        try runQuantGenCase(alloc, &ctx, &arena, "qgen_h16_b32", .bfloat16, null, 2, 64, 16, 32, 0, 3400);
         try arena.reset();
         try runQuantGenCase(alloc, &ctx, &arena, "qgen_h64_b256", .bfloat16, .bfloat16, 2, 512, 64, 256, 0, 3401);
         try arena.reset();
@@ -1537,8 +1541,9 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 133 graphs vs verbatim v1 + mu
     for (dense_int8.pkg_e_dispatch.FOLD_EXT_TABLE, 0..) |row, idx| {
         try arena.reset();
         const M: u32 = 67;
-        const N: u32 = 131; // row & column edge tails
-        const fb: u32 = fb_cycle[idx % 4];
+        // Exact v1 DET5 final_dn refusal requires N=2048, K=512, fb=256 (`src/v1_refusal.zig`).
+        const N: u32 = if (row.det5_dn) 2048 else 131; // row & column edge tails
+        const fb: u32 = if (row.det5_dn) 256 else fb_cycle[idx % 4];
         const split: u32 = if (row.split_gt1) 2 else 1;
         // Exercise NB > 16 chunked SG_B staging when idx == 0 (fb=32, K=640 -> NB=20 > 16)
         const K: u32 = if (idx == 0) 640 else 512;
@@ -1632,6 +1637,8 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 133 graphs vs verbatim v1 + mu
         const nb = K / 256;
         const N: u32 = if (row.multi3) row.bn * 3 else (if (row.bm > 16 and row.bn == 128) 192 else row.bn * 2);
         const nsg_run: u32 = if (row.nsg != 0) row.nsg else (if (row.bn == 128) @as(u32, 2) else if (!row.multi3 and idx % 3 == 0) @as(u32, 1) else if (idx % 2 == 0) @as(u32, 2) else @as(u32, 4));
+        // Exercise C3 promotion (v1 promotes nsg=2 -> 4 at 64x128) on the bf16 64x128 single row.
+        const v2_req_nsg: u32 = if (row.bm == 64 and row.bn == 128 and !row.multi3 and row.out_dt == .bfloat16) 2 else nsg_run;
         const is_block: bool = (idx % 2) == 0;
         // For BM=16 single B256F with NSG=1 or ws_blk/xs_blk, compare against `hint8_decode_narrow.metal`; else `hint8_nax_narrow.metal`.
         const use_decode_v1 = (row.bm == 16 and !row.multi3 and row.bn <= 64 and (nsg_run == 1 or (is_block and (idx % 4 == 0))));
@@ -1706,7 +1713,7 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 133 graphs vs verbatim v1 + mu
         const sp: dense_int8.pkg_e_dispatch.NarrowExtSpec = .{
             .xq = xq0, .xs = xs0, .xq1 = xq1, .xs1 = xs1, .xq2 = xq2, .xs2 = xs2, .wq = wq, .ws = ws, .y = y2,
             .meta = .{
-                .bm = row.bm, .bn = row.bn, .nsg = nsg_run, .is_block = is_block,
+                .bm = row.bm, .bn = row.bn, .nsg = v2_req_nsg, .is_block = is_block,
                 .ws_blk_major = ws_blk, .xs_blk_major = xs_blk,
                 .n0_split = if (row.multi3) row.bn else 0,
                 .n01_split = if (row.multi3) row.bn * 2 else 0,
@@ -1790,7 +1797,7 @@ test "gpu-pkg-e-parity: family 4 (dense_int8: all 133 graphs vs verbatim v1 + mu
                 _ = try dense_int8.pkg_e_dispatch.encodeGemmMode01(c.dev, &c.pipelines, enc, s);
             }
         }.go, .{ &ctx, sp_m01 });
-        const fc_m01 = try dense_int8.pkg_e_dispatch.makeGemmMode01FnConstants(128, 0, 1, false, false, 1);
+        const fc_m01 = try dense_int8.pkg_e_dispatch.makeGemmMode01FnConstants(128, sp_m01.meta);
         const pso_m01_mut = try compileMutatedKernel(
             alloc, ctx.dev, &mut_cache, dense_int8.pkg_e_dispatch.GEMM_MODE01_TABLE[0].bundle,
             &fc_m01, "float(cT[i_]) * float(b.qs__op_xs[m]) * float(b.qs__op_ws[n])",
@@ -2791,11 +2798,11 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
         try expectBitExact("lmh_s13_lps", lp1, lp2);
     }
 
-    // 7. STEP 15: ALL 8 graphs in LMH_S15_TABLE (W2A16/W2A8 x BN=64/128 x LSE=0/1), testing M=70 (> 64!)
-    //    plus TOP_K_P1=1 (`TOP_K_P1_IS_1=1`), HAS_MASK=1, SOFTCAP=30.0, vocab=200 tail!
+    // 7. STEP 15: ALL 4 graphs in LMH_S15_TABLE (W2A16 x BN=64/128 x LSE=0/1; W2A8 removed as unused),
+    //    testing M=70 (> 64!) plus TOP_K_P1=1 (`TOP_K_P1_IS_1=1`), HAS_MASK=1, SOFTCAP=30.0, vocab=200 tail!
     for (pg.LMH_S15_TABLE, 0..) |entry, idx| {
         try arena.reset();
-        const M: u32 = 70; // > 64: tests multi-chunk M loop on both BN=64 & BN=128, W2A16 & W2A8!
+        const M: u32 = 70; // > 64: tests multi-chunk M loop on both BN=64 & BN=128 W2A16!
         const VOCAB: u32 = 200;
         const K: u32 = 256;
         const NUM_TGS: u32 = (VOCAB + entry.bn - 1) / entry.bn;
@@ -2805,8 +2812,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
         const softcap: f32 = if ((idx % 2) == 0) 30.0 else 0.0;
         const sc = pd.softcapBits(softcap);
 
-        const x_in = if (entry.is_w2a8) try allocZero(&arena, &.{ M, K }, .int8) else try allocZero(&arena, &.{ M, K }, .float16);
-        const xs_sum_opt: ?qs.Tensor = if (entry.is_w2a8) try allocZero(&arena, &.{ K / 64, M, 2 }, .float32) else null;
+        const x_in = try allocZero(&arena, &.{ M, K }, .float16);
         const wq_q2 = try allocZero(&arena, &.{ VOCAB, K / 4 }, .uint8);
         const ws_q2 = try allocZero(&arena, &.{ VOCAB, K / 64 }, .float16);
         const wb_q2 = try allocZero(&arena, &.{ VOCAB, K / 64 }, .float16);
@@ -2820,12 +2826,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
         const om2: ?qs.Tensor = if (entry.need_lse) try allocZero(&arena, &.{ M, NUM_TGS }, .float32) else null;
         const os2: ?qs.Tensor = if (entry.need_lse) try allocZero(&arena, &.{ M, NUM_TGS }, .float32) else null;
 
-        if (entry.is_w2a8) {
-            fillI8Rand(x_in, 6400 + idx * 7);
-            fillPosF32Rand(xs_sum_opt.?, 6401 + idx * 7, 0.02);
-        } else {
-            fillF16Rand(x_in, 6400 + idx * 7, 1.0);
-        }
+        fillF16Rand(x_in, 6400 + idx * 7, 1.0);
         fillU8Rand(wq_q2, 6402 + idx * 7);
         fillF16Rand(ws_q2, 6403 + idx * 7, 0.04);
         fillF16Rand(wb_q2, 6404 + idx * 7, 0.04);
@@ -2841,10 +2842,7 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
             fillSentinel(os2.?, 0x5A);
         }
 
-        const v1_mode_def: []const u8 = if (entry.is_w2a8)
-            (if (entry.bn == 64) "#define Q2_WIDE_NAX_I8_M128 1\n" else "#define Q2_WIDE_NAX_I8 1\n#define MAX_TILES 4\n")
-        else
-            (if (entry.bn == 64) "#define Q2_WIDE_NAX_M128_BN64 1\n" else "#define Q2_WIDE_NAX_M128 1\n");
+        const v1_mode_def: []const u8 = if (entry.bn == 64) "#define Q2_WIDE_NAX_M128_BN64 1\n" else "#define Q2_WIDE_NAX_M128 1\n";
         const eff_k1: u32 = @intFromBool(!entry.need_lse and topk_p1 == 1);
         const hdr = try std.fmt.allocPrint(alloc, "{s}\n#define HINT8_STEP 15\n#define IS_ROW_MODE 0\n{s}#define NEED_LSE {d}\n#define TOP_K_P1_IS_1 {d}\n", .{
             v1_mpp, v1_mode_def, @intFromBool(entry.need_lse), eff_k1,
@@ -2853,57 +2851,31 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
 
         var lbl: [96]u8 = undefined;
         const name = try std.fmt.bufPrint(&lbl, "lmh_s15_{d}", .{idx});
-        // Exact v1 grid (`src/w8a8/hint8_decode.zig:2002-2003`): (num_tgs * 128, 1, 1), tg (128, 1, 1).
-        if (entry.is_w2a8) {
-            const v1_ins = [_]qs.Tensor{ x_in, xs_sum_opt.?, wq_q2, ws_q2, wb_q2, mask };
-            const targs = [_]qmlx.custom_kernel.TemplateBinding{
-                .{ .name = "HAS_MASK", .value = .{ .int = @intFromBool(has_mask) } },
-                .{ .name = "VOCAB", .value = .{ .int = @intCast(VOCAB) } },
-                .{ .name = "NUM_TGS", .value = .{ .int = @intCast(NUM_TGS) } },
-                .{ .name = "TOP_K_P1", .value = .{ .int = @intCast(topk_p1) } },
-                .{ .name = "SOFTCAP_BITS", .value = .{ .int = @as(i32, @bitCast(sc.cap)) } },
-                .{ .name = "INV_SOFTCAP_BITS", .value = .{ .int = @as(i32, @bitCast(sc.inv_cap)) } },
-                .{ .name = "TY", .value = .{ .dtype = logit_dt } },
-            };
-            if (entry.need_lse) {
-                const v1_outs = [_]qs.Tensor{ ov1, oi1, om1.?, os1.? };
-                var c1 = try compileV1(alloc, &ctx, name, &.{ "xq", "xs_sum", "wq_q2", "ws_q2", "wb_q2", "mask" }, &.{ "out_v", "out_i", "out_max", "out_sum" }, hdr, v1_hint8_decode, &v1_ins, &v1_outs, &targs);
-                defer c1.deinit(alloc);
-                try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ NUM_TGS * 128, 1, 1 }, [3]u32{ 128, 1, 1 } });
-            } else {
-                const v1_outs = [_]qs.Tensor{ ov1, oi1 };
-                var c1 = try compileV1(alloc, &ctx, name, &.{ "xq", "xs_sum", "wq_q2", "ws_q2", "wb_q2", "mask" }, &.{ "out_v", "out_i" }, hdr, v1_hint8_decode, &v1_ins, &v1_outs, &targs);
-                defer c1.deinit(alloc);
-                try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ NUM_TGS * 128, 1, 1 }, [3]u32{ 128, 1, 1 } });
-            }
+        const v1_ins = [_]qs.Tensor{ x_in, wq_q2, ws_q2, wb_q2, mask };
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
+            .{ .name = "HAS_MASK", .value = .{ .int = @intFromBool(has_mask) } },
+            .{ .name = "VOCAB", .value = .{ .int = @intCast(VOCAB) } },
+            .{ .name = "NUM_TGS", .value = .{ .int = @intCast(NUM_TGS) } },
+            .{ .name = "TOP_K_P1", .value = .{ .int = @intCast(topk_p1) } },
+            .{ .name = "SOFTCAP_BITS", .value = .{ .int = @as(i32, @bitCast(sc.cap)) } },
+            .{ .name = "INV_SOFTCAP_BITS", .value = .{ .int = @as(i32, @bitCast(sc.inv_cap)) } },
+            .{ .name = "XT", .value = .{ .dtype = .float16 } },
+            .{ .name = "TY", .value = .{ .dtype = logit_dt } },
+        };
+        const v1_tg_x: u32 = if (entry.bn == 128) 256 else 128; // Q2_WIDE_NAX_M128 uses NSG=8 (256); BN64 uses NSG=4 (128)
+        if (entry.need_lse) {
+            const v1_outs = [_]qs.Tensor{ ov1, oi1, om1.?, os1.? };
+            var c1 = try compileV1(alloc, &ctx, name, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, &.{ "out_v", "out_i", "out_max", "out_sum" }, hdr, v1_hint8_decode, &v1_ins, &v1_outs, &targs);
+            defer c1.deinit(alloc);
+            try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ NUM_TGS * v1_tg_x, 1, 1 }, [3]u32{ v1_tg_x, 1, 1 } });
         } else {
-            const v1_ins = [_]qs.Tensor{ x_in, wq_q2, ws_q2, wb_q2, mask };
-            const targs = [_]qmlx.custom_kernel.TemplateBinding{
-                .{ .name = "HAS_MASK", .value = .{ .int = @intFromBool(has_mask) } },
-                .{ .name = "VOCAB", .value = .{ .int = @intCast(VOCAB) } },
-                .{ .name = "NUM_TGS", .value = .{ .int = @intCast(NUM_TGS) } },
-                .{ .name = "TOP_K_P1", .value = .{ .int = @intCast(topk_p1) } },
-                .{ .name = "SOFTCAP_BITS", .value = .{ .int = @as(i32, @bitCast(sc.cap)) } },
-                .{ .name = "INV_SOFTCAP_BITS", .value = .{ .int = @as(i32, @bitCast(sc.inv_cap)) } },
-                .{ .name = "XT", .value = .{ .dtype = .float16 } },
-                .{ .name = "TY", .value = .{ .dtype = logit_dt } },
-            };
-            const v1_tg_x: u32 = if (entry.bn == 128) 256 else 128; // Q2_WIDE_NAX_M128 uses NSG=8 (256); BN64 uses NSG=4 (128)
-            if (entry.need_lse) {
-                const v1_outs = [_]qs.Tensor{ ov1, oi1, om1.?, os1.? };
-                var c1 = try compileV1(alloc, &ctx, name, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, &.{ "out_v", "out_i", "out_max", "out_sum" }, hdr, v1_hint8_decode, &v1_ins, &v1_outs, &targs);
-                defer c1.deinit(alloc);
-                try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ NUM_TGS * v1_tg_x, 1, 1 }, [3]u32{ v1_tg_x, 1, 1 } });
-            } else {
-                const v1_outs = [_]qs.Tensor{ ov1, oi1 };
-                var c1 = try compileV1(alloc, &ctx, name, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, &.{ "out_v", "out_i" }, hdr, v1_hint8_decode, &v1_ins, &v1_outs, &targs);
-                defer c1.deinit(alloc);
-                try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ NUM_TGS * v1_tg_x, 1, 1 }, [3]u32{ v1_tg_x, 1, 1 } });
-            }
+            const v1_outs = [_]qs.Tensor{ ov1, oi1 };
+            var c1 = try compileV1(alloc, &ctx, name, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, &.{ "out_v", "out_i" }, hdr, v1_hint8_decode, &v1_ins, &v1_outs, &targs);
+            defer c1.deinit(alloc);
+            try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, &v1_outs, [3]u32{ NUM_TGS * v1_tg_x, 1, 1 }, [3]u32{ v1_tg_x, 1, 1 } });
         }
 
         const sp: pd.LmhS15Spec = .{
-            .is_w2a8 = entry.is_w2a8,
             .bn = entry.bn,
             .need_lse = entry.need_lse,
             .vocab = VOCAB,
@@ -2913,10 +2885,10 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
             .softcap = softcap,
         };
         try runOne(&ctx, struct {
-            fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.LmhS15Spec, a0: qs.Tensor, a1: ?qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor, a6: qs.Tensor, a7: qs.Tensor, a8: ?qs.Tensor, a9: ?qs.Tensor) !void {
-                _ = try pd.encodeLmhS15(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.LmhS15Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor, a6: qs.Tensor, a7: ?qs.Tensor, a8: ?qs.Tensor) !void {
+                _ = try pd.encodeLmhS15(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3, a4, a5, a6, a7, a8);
             }
-        }.go, .{ &ctx, sp, x_in, xs_sum_opt, wq_q2, ws_q2, wb_q2, mask, ov2, oi2, om2, os2 });
+        }.go, .{ &ctx, sp, x_in, wq_q2, ws_q2, wb_q2, mask, ov2, oi2, om2, os2 });
         try expectBitExact(name, ov1, ov2);
         try expectBitExact(name, oi1, oi2);
         if (entry.need_lse) {
@@ -3007,9 +2979,15 @@ test "gpu-pkg-e-parity: 5d hint8_decode LM-head STEP 6, 7, 9, 10, 12, 13, 15, 16
             for (wq.hostSlice(i8).?[id_drop * K .. (id_drop + 1) * K]) |*wv| wv.* = 127;
             ws.hostSlice(f32).?[id_drop] = 500.0;
             switch (x_dt) {
-                .float16 => for (x_rot.hostSlice(f16).?[0..K]) |*xv| xv.* = @floatCast(@as(f32, 0.5)),
-                .bfloat16 => for (x_rot.hostSlice(u16).?[0..K]) |*xv| xv.* = qs.f32ToBf16(0.5),
-                .float32 => for (x_rot.hostSlice(f32).?[0..K]) |*xv| xv.* = 0.5,
+                .float16 => {
+                    for (x_rot.hostSlice(f16).?[0..K]) |*xv| xv.* = @floatCast(@as(f32, 0.5));
+                },
+                .bfloat16 => {
+                    for (x_rot.hostSlice(u16).?[0..K]) |*xv| xv.* = qs.f32ToBf16(0.5);
+                },
+                .float32 => {
+                    for (x_rot.hostSlice(f32).?[0..K]) |*xv| xv.* = 0.5;
+                },
                 else => unreachable,
             }
             for (0..M) |m_i| {
@@ -3546,10 +3524,10 @@ test "gpu-pkg-e-parity: 5e Family 5 real compiled kernel-code mutants" {
         fillU8Rand(wq_q2, 6881);
         fillF16Rand(ws_q2, 6882, 0.04);
         fillF16Rand(wb_q2, 6883, 0.04);
-        const sp: pd.LmhS15Spec = .{ .is_w2a8 = false, .bn = 64, .need_lse = false, .vocab = VOCAB, .topk_p1 = 4, .has_mask = false, .logit_dt = .bfloat16, .softcap = 0.0 };
+        const sp: pd.LmhS15Spec = .{ .bn = 64, .need_lse = false, .vocab = VOCAB, .topk_p1 = 4, .has_mask = false, .logit_dt = .bfloat16, .softcap = 0.0 };
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.LmhS15Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor, a6: qs.Tensor) !void {
-                _ = try pd.encodeLmhS15(c.dev, &c.pipelines, enc, s, a0, null, a1, a2, a3, a4, a5, a6, null, null);
+                _ = try pd.encodeLmhS15(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3, a4, a5, a6, null, null);
             }
         }.go, .{ &ctx, sp, x_in, wq_q2, ws_q2, wb_q2, mask, ov_ok, oi_ok });
         var fc: qs.FnConstants = .none;
@@ -3567,7 +3545,7 @@ test "gpu-pkg-e-parity: 5e Family 5 real compiled kernel-code mutants" {
         );
         try runOne(&ctx, struct {
             fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS15Spec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor, a6: qs.Tensor) !void {
-                _ = try pd.encodeLmhS15WithPso(enc, pso, s, a0, null, a1, a2, a3, a4, a5, a6, null, null);
+                _ = try pd.encodeLmhS15WithPso(enc, pso, s, a0, a1, a2, a3, a4, a5, a6, null, null);
             }
         }.go, .{ pso_mut, sp, x_in, wq_q2, ws_q2, wb_q2, mask, ov_mut, oi_mut });
         try expectNotEqualBytes("lmh_s15_code_mutant", ov_ok, ov_mut);
@@ -4047,7 +4025,7 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         }.f, &.{harness.parityBuffer("y", y)}, cfg);
     }
 
-    // Row 12: Q2-G64 W2A8 NAX LM-head STEP 15 BN=64 (M=16, VOCAB=4096, K=2048, no LSE)
+    // Row 12: Q2-G64 W2A16 NAX LM-head STEP 15 BN=64 (M=16, VOCAB=4096, K=2048, no LSE)
     {
         try arena.reset();
         const pd = nax_int8.pkg_e_dispatch;
@@ -4055,22 +4033,20 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
         const VOCAB: u32 = 4096;
         const K: u32 = 2048;
         const NUM_TGS: u32 = VOCAB / 64;
-        const xq = try allocZero(&arena, &.{ M, K }, .int8);
-        const xs_sum = try allocZero(&arena, &.{ K / 64, M, 2 }, .float32);
+        const x_rot = try allocZero(&arena, &.{ M, K }, .float16);
         const wq_q2 = try allocZero(&arena, &.{ VOCAB, K / 4 }, .uint8);
         const ws_q2 = try allocZero(&arena, &.{ VOCAB, K / 64 }, .float16);
         const wb_q2 = try allocZero(&arena, &.{ VOCAB, K / 64 }, .float16);
         const mask = try allocZero(&arena, &.{1}, .uint8);
         const ov = try allocZero(&arena, &.{ M, NUM_TGS, 4 }, .float32);
         const oi = try allocZero(&arena, &.{ M, NUM_TGS, 4 }, .int32);
-        fillI8Rand(xq, 9200);
-        fillPosF32Rand(xs_sum, 9201, 0.02);
+        fillF16Rand(x_rot, 9200, 1.0);
         fillU8Rand(wq_q2, 9202);
         fillF16Rand(ws_q2, 9203, 0.04);
         fillF16Rand(wb_q2, 9204, 0.04);
-        const hdr = try std.fmt.allocPrint(alloc, "{s}\n#define HINT8_STEP 15\n#define IS_ROW_MODE 0\n#define Q2_WIDE_NAX_I8_M128 1\n#define NEED_LSE 0\n#define TOP_K_P1_IS_1 0\n", .{v1_mpp});
+        const hdr = try std.fmt.allocPrint(alloc, "{s}\n#define HINT8_STEP 15\n#define IS_ROW_MODE 0\n#define Q2_WIDE_NAX_M128_BN64 1\n#define NEED_LSE 0\n#define TOP_K_P1_IS_1 0\n", .{v1_mpp});
         defer alloc.free(hdr);
-        const v1_ins = [_]qs.Tensor{ xq, xs_sum, wq_q2, ws_q2, wb_q2, mask };
+        const v1_ins = [_]qs.Tensor{ x_rot, wq_q2, ws_q2, wb_q2, mask };
         const v1_outs = [_]qs.Tensor{ ov, oi };
         const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "HAS_MASK", .value = .{ .int = 0 } },
@@ -4079,20 +4055,21 @@ test "gpu-pkg-e-abba: standard -Dmicrobench paired speed gate" {
             .{ .name = "TOP_K_P1", .value = .{ .int = 4 } },
             .{ .name = "SOFTCAP_BITS", .value = .{ .int = 0 } },
             .{ .name = "INV_SOFTCAP_BITS", .value = .{ .int = 0 } },
+            .{ .name = "XT", .value = .{ .dtype = .float16 } },
             .{ .name = "TY", .value = .{ .dtype = .bfloat16 } },
         };
-        var c12 = try compileV1(alloc, &ctx, "ab_q2_s15_w2a8", &.{ "xq", "xs_sum", "wq_q2", "ws_q2", "wb_q2", "mask" }, &.{ "out_v", "out_i" }, hdr, v1_hint8_decode, &v1_ins, &v1_outs, &targs);
+        var c12 = try compileV1(alloc, &ctx, "ab_q2_s15_w2a16", &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, &.{ "out_v", "out_i" }, hdr, v1_hint8_decode, &v1_ins, &v1_outs, &targs);
         defer c12.deinit(alloc);
-        const sp: pd.LmhS15Spec = .{ .is_w2a8 = true, .bn = 64, .need_lse = false, .vocab = VOCAB, .topk_p1 = 4, .has_mask = false, .logit_dt = .bfloat16, .softcap = 0.0 };
-        const Ctx12 = struct { ctx: *qs.Context, c12: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, sp: pd.LmhS15Spec, xq: qs.Tensor, xss: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, wb: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor };
-        const rctx = Ctx12{ .ctx = &ctx, .c12 = c12, .ins = &v1_ins, .outs = &v1_outs, .sp = sp, .xq = xq, .xss = xs_sum, .wq = wq_q2, .ws = ws_q2, .wb = wb_q2, .m = mask, .ov = ov, .oi = oi };
-        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "12_q2_lmh_s15_w2a8_bn64_m16_v4096_k2048", rctx, struct {
+        const sp: pd.LmhS15Spec = .{ .bn = 64, .need_lse = false, .vocab = VOCAB, .topk_p1 = 4, .has_mask = false, .logit_dt = .bfloat16, .softcap = 0.0 };
+        const Ctx12 = struct { ctx: *qs.Context, c12: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, sp: pd.LmhS15Spec, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, wb: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor };
+        const rctx = Ctx12{ .ctx = &ctx, .c12 = c12, .ins = &v1_ins, .outs = &v1_outs, .sp = sp, .xr = x_rot, .wq = wq_q2, .ws = ws_q2, .wb = wb_q2, .m = mask, .ov = ov, .oi = oi };
+        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, "12_q2_lmh_s15_w2a16_bn64_m16_v4096_k2048", rctx, struct {
             fn f(a: Ctx12, enc: *qs.Encoder) !void {
                 try dispatchV1(enc, a.ctx, a.c12, a.ins, a.outs, .{ NUM_TGS * 128, 1, 1 }, .{ 128, 1, 1 });
             }
         }.f, struct {
             fn f(a: Ctx12, enc: *qs.Encoder) !void {
-                _ = try pd.encodeLmhS15(a.ctx.dev, &a.ctx.pipelines, enc, a.sp, a.xq, a.xss, a.wq, a.ws, a.wb, a.m, a.ov, a.oi, null, null);
+                _ = try pd.encodeLmhS15(a.ctx.dev, &a.ctx.pipelines, enc, a.sp, a.xr, a.wq, a.ws, a.wb, a.m, a.ov, a.oi, null, null);
             }
         }.f, &.{ harness.parityBuffer("ov", ov), harness.parityBuffer("oi", oi) }, cfg);
     }

@@ -24,12 +24,13 @@
 
 // Fail-closed Metal function constants for Package E general quant & RF small-M cores.
 // Served H=256 graphs do not reference these constants and continue compiling with FnConstants.none.
-constant int  tnx_fc_q_k    [[function_constant(0)]];
-constant int  tnx_fc_q_nsg  [[function_constant(1)]];
-constant int  tnx_fc_q_h    [[function_constant(2)]];
-constant int  tnx_fc_q_b    [[function_constant(3)]];
-constant uint tnx_fc_q_invb [[function_constant(4)]];
-constant int  tnx_fc_q_fast [[function_constant(5)]];
+// Indices 150..155 stay disjoint from generator auto-FCs (0..23) and dense_int8/nax_int8 FCs.
+constant int  tnx_fc_q_k    [[function_constant(150)]];
+constant int  tnx_fc_q_nsg  [[function_constant(151)]];
+constant int  tnx_fc_q_h    [[function_constant(152)]];
+constant int  tnx_fc_q_b    [[function_constant(153)]];
+constant uint tnx_fc_q_invb [[function_constant(154)]];
+constant int  tnx_fc_q_fast [[function_constant(155)]];
 #endif
 
 namespace qs_hooks {

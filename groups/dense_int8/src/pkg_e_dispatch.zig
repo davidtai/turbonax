@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
 const pkg_e_graphs = @import("pkg_e_graphs.zig");
 const common = @import("common.zig");
@@ -581,9 +582,8 @@ fn validateFoldExt(facts: *const op_contract.Facts(FoldExtArg), meta: FoldExtMet
 
     const has_det5 = facts.get(.dn_acc) != null;
     if (has_det5) {
-        if (meta.wrow or split_gt1 or yf.dtype != .bfloat16) return error.InvalidShape;
-        // Match v1 DET5 M cap and ensure `uint off_dn = rr * n + cc` never wraps u32.
-        if (m > 1_048_576) return error.InvalidShape;
+        // Exact v1 final_dn refusal (`src/v1_refusal.zig` / `src/root.zig`): mode=2, split=1, !wrow, fb=256, bf16, K=512, N=2048, M<=1048576.
+        if (meta.wrow or split_gt1 or meta.fb != 256 or yf.dtype != .bfloat16 or k != 512 or n != 2048 or m > 1_048_576) return error.InvalidShape;
         const dn_elems = try op_contract.checkedMulU64(m, n);
         if (dn_elems > std.math.maxInt(u32)) return error.InvalidShape;
         const accf = facts.get(.dn_acc) orelse return error.InvalidShape;
@@ -901,8 +901,9 @@ fn validateNarrowExt(facts: *const op_contract.Facts(NarrowExtArg), meta: Narrow
         if (meta.bn == 128 and meta.nsg > 2) return error.InvalidShape; // v1 static_assert: no 16x128 sg4!
     } else {
         if (meta.nsg != 2 and meta.nsg != 4) return error.InvalidShape;
-        if (meta.bm == 64 and meta.bn == 128 and meta.nsg != 4) return error.InvalidShape;
     }
+    // Match v1 (`src/w8a8/hint8_gemv.zig:821`): accept nsg=2 at 64x128 and promote to 4.
+    const eff_nsg: u32 = if (meta.bm == 64 and meta.bn == 128) 4 else meta.nsg;
 
     const xqf = facts.get(.xq) orelse return error.InvalidShape;
     const xsf = facts.get(.xs) orelse return error.InvalidShape;
@@ -970,7 +971,7 @@ fn validateNarrowExt(facts: *const op_contract.Facts(NarrowExtArg), meta: Narrow
 
     var row_idx: ?usize = null;
     for (NARROW_EXT_TABLE, 0..) |row, i| {
-        const nsg_ok = (row.nsg == 0) or (row.nsg == meta.nsg);
+        const nsg_ok = (row.nsg == 0) or (row.nsg == eff_nsg);
         if (row.bm == meta.bm and row.bn == meta.bn and nsg_ok and row.multi3 == multi3 and row.out_dt == yf.dtype) {
             row_idx = i;
             break;
@@ -979,7 +980,7 @@ fn validateNarrowExt(facts: *const op_contract.Facts(NarrowExtArg), meta: Narrow
     const ridx = row_idx orelse return error.InvalidDType;
     const xq_elems = try op_contract.checkedMulU64(m, k);
     return .{
-        .dims = .{ .m = m, .n = n, .k = k, .bm = meta.bm, .bn = meta.bn, .nsg = meta.nsg, .multi3 = multi3, .row_idx = ridx },
+        .dims = .{ .m = m, .n = n, .k = k, .bm = meta.bm, .bn = meta.bn, .nsg = eff_nsg, .multi3 = multi3, .row_idx = ridx },
         .elems = .init(.{
             .xq = xq_elems,
             .xs = xs_elems,
@@ -1309,7 +1310,7 @@ test "dense_int8/pkg_e: NarrowExt rejects 16x128 sg4 and bad swz/split on GemmMo
 }
 
 comptime {
-    @setEvalBranchQuota(500_000);
+    @setEvalBranchQuota(5_000_000);
     // Comptime ABI slot-equality invariants for FOLD_EXT_TABLE (non-det5, split, and det5 subsets)
     const f_plain_roots = [_]fusion.tree.Root{
         pkg_e_graphs.g_fext_64x128_w0_bf16.single, pkg_e_graphs.g_fext_64x128_w0_f16.single, pkg_e_graphs.g_fext_64x128_w0_f32.single,

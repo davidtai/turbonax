@@ -15,16 +15,20 @@ const op_contract = qs.op_contract;
 const SIMD_WIDTH: u32 = 32;
 
 // ── Function constant indices matching `groups/quant/kernels/quant_h256_hooks.qkh.hpp` ──
-pub const FC_Q_K: u16 = 0;
-pub const FC_Q_NSG: u16 = 1;
-pub const FC_Q_H: u16 = 2;
-pub const FC_Q_B: u16 = 3;
-pub const FC_Q_INVB: u16 = 4;
-pub const FC_Q_FAST: u16 = 5;
+pub const FC_Q_K: u16 = 150;
+pub const FC_Q_NSG: u16 = 151;
+pub const FC_Q_H: u16 = 152;
+pub const FC_Q_B: u16 = 153;
+pub const FC_Q_INVB: u16 = 154;
+pub const FC_Q_FAST: u16 = 155;
 
 pub fn invSqrtBits(h: u32) u32 {
     return switch (h) {
         0 => 0,
+        2 => @bitCast(@as(f32, @floatCast(1.0 / @sqrt(@as(f64, 2.0))))),
+        4 => @bitCast(@as(f32, 0.5)),
+        8 => @bitCast(@as(f32, @floatCast(1.0 / @sqrt(@as(f64, 8.0))))),
+        16 => @bitCast(@as(f32, 0.25)),
         32 => @bitCast(@as(f32, @floatCast(1.0 / @sqrt(@as(f64, 32.0))))),
         64 => 0x3E000000, // 0.125f exact
         128 => @bitCast(@as(f32, @floatCast(1.0 / @sqrt(@as(f64, 128.0))))),
@@ -101,6 +105,7 @@ fn validateSmallMRf(
 
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
+    if (m > 64) return error.InvalidShape;
     if (k < 256 or (k % 256) != 0 or k > 65536) return error.InvalidShape;
     if (qf.shape[0] != xf.shape[0] or qf.shape[1] != xf.shape[1]) return error.InvalidShape;
     if (sf.shape[0] != xf.shape[0]) return error.InvalidShape;
@@ -260,6 +265,7 @@ fn validateSmallMB256(
 
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
+    if (m > 64) return error.InvalidShape;
     if (k < 256 or (k % 256) != 0 or k > 65536) return error.InvalidShape;
     const nb = k / 256;
     if (qf.shape[0] != xf.shape[0] or qf.shape[1] != xf.shape[1]) return error.InvalidShape;
@@ -453,7 +459,11 @@ pub const QuantGenDims = struct {
     row_idx: usize,
 };
 
-fn isValidHB(v: u32) bool {
+fn isValidH(v: u32) bool {
+    return v == 0 or (std.math.isPowerOfTwo(v) and v >= 2 and v <= 256);
+}
+
+fn isValidB(v: u32) bool {
     return v == 0 or v == 32 or v == 64 or v == 128 or v == 256;
 }
 
@@ -461,7 +471,7 @@ fn validateQuantGen(
     facts: *const op_contract.Facts(QuantGenArg),
     meta: QuantGenMeta,
 ) op_contract.Error!op_contract.Need(QuantGenArg, QuantGenDims) {
-    if (!isValidHB(meta.h_val) or !isValidHB(meta.b_val)) return error.InvalidShape;
+    if (!isValidH(meta.h_val) or !isValidB(meta.b_val)) return error.InvalidShape;
     if (meta.fast_mode > 2) return error.InvalidShape;
     if (meta.fast_mode != 0 and (meta.h_val != 256 or meta.b_val != 256)) return error.InvalidShape;
 
@@ -476,7 +486,8 @@ fn validateQuantGen(
     const sg0: u32 = if (meta.h_val > 32) meta.h_val else 32;
     const sg: u32 = if (meta.b_val > sg0) meta.b_val else sg0;
     const rr: u32 = sg / 32;
-    if (k < sg or (k % sg) != 0 or k > 65536) return error.InvalidShape;
+    // Match v1 `refusalQuant` (`src/root.zig:753`): K must be a multiple of 64 in 64..65536 (and multiple of sg).
+    if (k < 64 or (k % 64) != 0 or k < sg or (k % sg) != 0 or k > 65536) return error.InvalidShape;
     if (meta.h_val > 0 and (k % meta.h_val) != 0) return error.InvalidShape;
     if (meta.b_val > 0 and (k % meta.b_val) != 0) return error.InvalidShape;
     const nseg = k / sg;

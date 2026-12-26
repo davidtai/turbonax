@@ -230,6 +230,7 @@ struct NaxInt8GenericGemvCore {
         QS_CONST_REF(Bindings) b,
         QS_SHARED_PTR(qs_u8) smem,
         const device XT* x_rot,
+        thread float (&acc)[BM],
         int M,
         int N,
         int K,
@@ -251,7 +252,6 @@ struct NaxInt8GenericGemvCore {
         const int slot_elems = (kIsExt ? M : (int)BM) * (int)FG;
         threadgroup XT* x_smem = reinterpret_cast<threadgroup XT*>(smem);
 
-        float acc[BM];
         if constexpr (!kIsExt) {
 #pragma clang loop unroll(full)
             for (qs_u32 m = 0u; m < BM; ++m) acc[m] = 0.0f;
@@ -359,29 +359,30 @@ struct NaxInt8GenericGemvCore {
             const int N = int(tnx_fc_n8g_n);
             const int K = int(tnx_fc_n8g_k);
             const int M = (kMaxM == 1u) ? 1 : metal::min(int(tnx_fc_n8g_m), int(kMaxM));
+            float acc[kMaxM];
             if constexpr (kXDt == 0) {
                 const device bfloat* x_rot = reinterpret_cast<const device bfloat*>(b.qs__op_x_rot);
                 if (tnx_fc_n8g_bblk == 64u) {
                     run_pingpong<true, bfloat, kMaxM, 64u, 4u, qs_ggemv_ext_weight<64>, qs_ggemv_ext_fold, qs_ggemv_ext_store<OutT>>(
-                        b, smem, x_rot, M, N, K, tgid_x, sgi, lane);
+                        b, smem, x_rot, acc, M, N, K, tgid_x, sgi, lane);
                 } else if (tnx_fc_n8g_bblk == 128u) {
                     run_pingpong<true, bfloat, kMaxM, 128u, 4u, qs_ggemv_ext_weight<128>, qs_ggemv_ext_fold, qs_ggemv_ext_store<OutT>>(
-                        b, smem, x_rot, M, N, K, tgid_x, sgi, lane);
+                        b, smem, x_rot, acc, M, N, K, tgid_x, sgi, lane);
                 } else {
                     run_pingpong<true, bfloat, kMaxM, 256u, 4u, qs_ggemv_ext_weight<256>, qs_ggemv_ext_fold, qs_ggemv_ext_store<OutT>>(
-                        b, smem, x_rot, M, N, K, tgid_x, sgi, lane);
+                        b, smem, x_rot, acc, M, N, K, tgid_x, sgi, lane);
                 }
             } else {
                 const device float* x_rot = reinterpret_cast<const device float*>(b.qs__op_x_rot);
                 if (tnx_fc_n8g_bblk == 64u) {
                     run_pingpong<true, float, kMaxM, 64u, 4u, qs_ggemv_ext_weight<64>, qs_ggemv_ext_fold, qs_ggemv_ext_store<OutT>>(
-                        b, smem, x_rot, M, N, K, tgid_x, sgi, lane);
+                        b, smem, x_rot, acc, M, N, K, tgid_x, sgi, lane);
                 } else if (tnx_fc_n8g_bblk == 128u) {
                     run_pingpong<true, float, kMaxM, 128u, 4u, qs_ggemv_ext_weight<128>, qs_ggemv_ext_fold, qs_ggemv_ext_store<OutT>>(
-                        b, smem, x_rot, M, N, K, tgid_x, sgi, lane);
+                        b, smem, x_rot, acc, M, N, K, tgid_x, sgi, lane);
                 } else {
                     run_pingpong<true, float, kMaxM, 256u, 4u, qs_ggemv_ext_weight<256>, qs_ggemv_ext_fold, qs_ggemv_ext_store<OutT>>(
-                        b, smem, x_rot, M, N, K, tgid_x, sgi, lane);
+                        b, smem, x_rot, acc, M, N, K, tgid_x, sgi, lane);
                 }
             }
             (void)p;
@@ -418,8 +419,9 @@ struct NaxInt8GenericGemvCore {
             if ((K % (int)FG) != 0) return;
 
             const device bfloat* x_rot = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
+            float acc[BM];
             run_pingpong<false, bfloat, BM, FG, NSG, WeightLoader, KFold, Store>(
-                b, smem, x_rot, M, N, K, tgid_x, sgi, lane);
+                b, smem, x_rot, acc, M, N, K, tgid_x, sgi, lane);
         }
 #else
         (void)b;

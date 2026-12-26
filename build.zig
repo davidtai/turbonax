@@ -568,6 +568,40 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_air_check.step);
     step.dependOn(&run_air_check.step);
 
+    // Pure-Zig Package E v1-vs-v2 refusal parity host test (uses shared `groups/common/refusal_grid.zig`).
+    const v1_refusal_mod = b.createModule(.{
+        .root_source_file = b.path("src/v1_refusal.zig"),
+        .target = host_target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
+        },
+    });
+    const pkg_e_refusal_parity_test = addStrictTest(b, .{
+        .name = "turbonax-pkg-e-refusal-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/pkg_e_refusal_parity_test.zig"),
+            .target = host_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "refusal_grid", .module = refusal_grid_mod },
+                .{ .name = "v1_refusal", .module = v1_refusal_mod },
+                .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
+                .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+                .{ .name = "turbonax_hc", .module = hc_mod },
+                .{ .name = "turbonax_quant", .module = quant_mod },
+                .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
+                .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            },
+        }),
+    });
+    const run_pkg_e_refusal_parity = b.addRunArtifact(pkg_e_refusal_parity_test);
+    const pkg_e_refusal_step = b.step("pkg-e-refusal-parity-test", "Run Package E v1-vs-v2 refusal parity host test");
+    pkg_e_refusal_step.dependOn(&run_pkg_e_refusal_parity.step);
+    v2_step.dependOn(&run_pkg_e_refusal_parity.step);
+    step.dependOn(&run_pkg_e_refusal_parity.step);
+
     const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite and GDN L16 gate steps") orelse false;
     const microbench_dir = b.option([]const u8, "microbench", "Path to external microbench core directory containing SHA-256 pinned core.zig, gputime.zig, pipeinfo_core.zig (required for GPU speed gates)");
     const mb_core_mod: *std.Build.Module = if (microbench_dir) |mb_dir| blk: {

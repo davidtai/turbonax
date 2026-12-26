@@ -45,6 +45,7 @@ struct DenseInt8FoldCore {
         thread TB& tB,
         threadgroup float* sx,
         threadgroup float* sw,
+        thread ::qs_hooks::qs_dense_i8_acc<(BM * BN) / (NSG * 32)>& acc,
         int ks, int m0, int n0, int rows, int cols,
         int m_rows, int n_cols, int nb_dyn, int tid
     ) {
@@ -60,7 +61,6 @@ struct DenseInt8FoldCore {
         const ulong hm = ::qs_hooks::qs_dense_i8_held_mask<CAP>(c0, over);
         const bool all_held = (hm == TNX_FULL_MASK(CAP));
 
-        ::qs_hooks::qs_dense_i8_acc<CAP> acc;
         ::qs_hooks::qs_dense_i8_acc_zero<CAP>(acc);
 
         auto fold_ct = [&](thread decltype(c0)& ct, int bi) __attribute__((always_inline)) {
@@ -164,6 +164,7 @@ struct DenseInt8FoldCore {
         QS_CONST_REF(Bindings) b,
         threadgroup float* sx,
         threadgroup float* sw,
+        thread ::qs_hooks::qs_dense_i8_acc<(BM * BN) / (NSG * 32)>& acc,
         int ks, int m0, int n0, int rows, int cols,
         int m_rows, int n_cols, int k_dim, int kl, int tid
     ) {
@@ -181,7 +182,7 @@ struct DenseInt8FoldCore {
         constexpr auto desc = matmul2d_descriptor(BM, BN, FB, false, true, false, matmul2d_descriptor::mode::multiply);
         matmul2d<desc, execution_simdgroups<NSG>> op;
         run_fold_tile<BM, BN, NSG, FB, WROW, SPLIT_GT1, 0, true, Store>(
-            b, op, tA, tB, sx, sw, ks, m0, n0, rows, cols, m_rows, n_cols, kl / FB, tid
+            b, op, tA, tB, sx, sw, acc, ks, m0, n0, rows, cols, m_rows, n_cols, kl / FB, tid
         );
     }
 #endif
@@ -230,14 +231,15 @@ struct DenseInt8FoldCore {
             const int cols = metal::min(BN, n_cols - n0);
             const int k_dim = tnx_fc_di8_k;
             const int kl = k_dim / tnx_fc_di8_split;
+            ::qs_hooks::qs_dense_i8_acc<CAP> acc;
             if (tnx_fc_di8_fb == 32) {
-                dispatch_ext_fb<BM, BN, NSG, 32, Loader::kWrow, Loader::kSplitGt1, Store>(b, sx, sw, ks, m0, n0, rows, cols, m_rows, n_cols, k_dim, kl, tid);
+                dispatch_ext_fb<BM, BN, NSG, 32, Loader::kWrow, Loader::kSplitGt1, Store>(b, sx, sw, acc, ks, m0, n0, rows, cols, m_rows, n_cols, k_dim, kl, tid);
             } else if (tnx_fc_di8_fb == 64) {
-                dispatch_ext_fb<BM, BN, NSG, 64, Loader::kWrow, Loader::kSplitGt1, Store>(b, sx, sw, ks, m0, n0, rows, cols, m_rows, n_cols, k_dim, kl, tid);
+                dispatch_ext_fb<BM, BN, NSG, 64, Loader::kWrow, Loader::kSplitGt1, Store>(b, sx, sw, acc, ks, m0, n0, rows, cols, m_rows, n_cols, k_dim, kl, tid);
             } else if (tnx_fc_di8_fb == 128) {
-                dispatch_ext_fb<BM, BN, NSG, 128, Loader::kWrow, Loader::kSplitGt1, Store>(b, sx, sw, ks, m0, n0, rows, cols, m_rows, n_cols, k_dim, kl, tid);
+                dispatch_ext_fb<BM, BN, NSG, 128, Loader::kWrow, Loader::kSplitGt1, Store>(b, sx, sw, acc, ks, m0, n0, rows, cols, m_rows, n_cols, k_dim, kl, tid);
             } else {
-                dispatch_ext_fb<BM, BN, NSG, 256, Loader::kWrow, Loader::kSplitGt1, Store>(b, sx, sw, ks, m0, n0, rows, cols, m_rows, n_cols, k_dim, kl, tid);
+                dispatch_ext_fb<BM, BN, NSG, 256, Loader::kWrow, Loader::kSplitGt1, Store>(b, sx, sw, acc, ks, m0, n0, rows, cols, m_rows, n_cols, k_dim, kl, tid);
             }
         } else {
             int ks = 0, tm = 0, tn = 0;
@@ -273,8 +275,9 @@ struct DenseInt8FoldCore {
                 tensor<device int8_t, extents<int32_t, KL, BN>, tensor_inline> tB(
                     wp, extents<int32_t, KL, BN>(), array<int32_t, 2>({1, K_DIM})
                 );
+                ::qs_hooks::qs_dense_i8_acc<CAP> acc_full;
                 run_fold_tile<BM, BN, NSG, FB, false, (SPLIT > 1), NB, false, Store>(
-                    b, op, tA, tB, sx, sw, ks, m0, n0, BM, BN, m_rows, n_cols, NB, tid
+                    b, op, tA, tB, sx, sw, acc_full, ks, m0, n0, BM, BN, m_rows, n_cols, NB, tid
                 );
             } else {
                 tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
@@ -283,8 +286,9 @@ struct DenseInt8FoldCore {
                 tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
                     wp, dextents<int32_t, 2>(KL, cols), array<int32_t, 2>({1, K_DIM})
                 );
+                ::qs_hooks::qs_dense_i8_acc<CAP> acc_edge;
                 run_fold_tile<BM, BN, NSG, FB, false, (SPLIT > 1), NB, false, Store>(
-                    b, op, tA, tB, sx, sw, ks, m0, n0, rows, cols, m_rows, n_cols, NB, tid
+                    b, op, tA, tB, sx, sw, acc_edge, ks, m0, n0, rows, cols, m_rows, n_cols, NB, tid
                 );
             }
         }

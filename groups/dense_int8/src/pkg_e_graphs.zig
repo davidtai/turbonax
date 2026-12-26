@@ -450,9 +450,9 @@ const OPS_NF_BF16 = [_]c.OperandDecl{ roBuf("x", VT_BF16), roBuf("wq", VT_I8), r
 const OPS_NF_F16 = [_]c.OperandDecl{ roBuf("x", VT_F16), roBuf("wq", VT_I8), roBuf("ws", VT_F32) };
 const OPS_NF_F32 = [_]c.OperandDecl{ roBuf("x", VT_F32), roBuf("wq", VT_I8), roBuf("ws", VT_F32) };
 
-const ld_nf_bf16 = makeLoader("dense_nf_bf16_ld", "DenseNarrowFusedBf16Loader", HDR_HOOKS, VT_BF16, &OPS_NF_BF16);
-const ld_nf_f16 = makeLoader("dense_nf_f16_ld", "DenseNarrowFusedF16Loader", HDR_HOOKS, VT_F16, &OPS_NF_F16);
-const ld_nf_f32 = makeLoader("dense_nf_f32_ld", "DenseNarrowFusedF32Loader", HDR_HOOKS, VT_F32, &OPS_NF_F32);
+const ld_nf_bf16 = makeLoader("dense_nf_bf16_ld", "DenseNarrowFusedBf16Loader", HDR_NARROW, VT_BF16, &OPS_NF_BF16);
+const ld_nf_f16 = makeLoader("dense_nf_f16_ld", "DenseNarrowFusedF16Loader", HDR_NARROW, VT_F16, &OPS_NF_F16);
+const ld_nf_f32 = makeLoader("dense_nf_f32_ld", "DenseNarrowFusedF32Loader", HDR_NARROW, VT_F32, &OPS_NF_F32);
 
 const st_narrow_wrow_bf16 = makeStore("dense_narrow_wrow_bf16_store", "DenseNarrowWrowBf16Store", HDR_HOOKS, VT_BF16, &.{woBuf("y", VT_BF16)});
 const st_narrow_wrow_f16 = makeStore("dense_narrow_wrow_f16_store", "DenseNarrowWrowF16Store", HDR_HOOKS, VT_F16, &.{woBuf("y", VT_F16)});
