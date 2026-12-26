@@ -958,7 +958,7 @@ struct MlxAffineMoeDecodeGateUpCore {
 
             const uint e_lo = (simd_lid < win_pairs) ? rhs_win[simd_lid] : 0xFFFFFFFFu;
             const uint e_hi = ((simd_lid + 32u) < win_pairs) ? rhs_win[simd_lid + 32u] : 0xFFFFFFFFu;
-            const uint64_t valid_mask = (win_pairs == 64u) ? ~0ull : ((1ull << win_pairs) - 1ull);
+            const uint64_t valid_mask = (win_pairs == 64u) ? ~uint64_t(0) : ((uint64_t(1) << win_pairs) - uint64_t(1));
             const uint64_t match_mask = valid_mask & (
                 static_cast<uint64_t>(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(e_lo == expert_u))) |
                 (static_cast<uint64_t>(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(e_hi == expert_u))) << 32)
@@ -1130,7 +1130,7 @@ struct MlxAffineMoeDecodeDownCombineCore {
         const uint win_pairs = win_m * static_cast<uint>(TOPK);
         const uint e_lo = (simd_lid < win_pairs) ? rhs_win[simd_lid] : 0xFFFFFFFFu;
         const uint e_hi = ((simd_lid + 32u) < win_pairs) ? rhs_win[simd_lid + 32u] : 0xFFFFFFFFu;
-        uint64_t remaining = (win_pairs == 64u) ? ~0ull : ((1ull << win_pairs) - 1ull);
+        uint64_t remaining = (win_pairs == 64u) ? ~uint64_t(0) : ((uint64_t(1) << win_pairs) - uint64_t(1));
         uint unique_idx = 0u;
 
         while (remaining != 0ull) {
