@@ -25,11 +25,11 @@
             .hash = "mlx_serve_kit-26.11.4-AfHnuhFQZwBZuqwA7Ukv7A7C0_44VIYo-YL6wRuS-gXU",
             .lazy = true,
         },
-        // Pinned Quicksilver runtime, op_contract (CBC), and quickgroup_fusion DAG compiler for v2 groups
-        // (includes #1444 shared precompiled .metallib manifest API and runtime JIT tracking).
+        // Pinned Quicksilver runtime, op_contract (CBC), quickgroup_fusion DAG compiler,
+        // single-owner `qs_nonfinite.h` / `qs_nonfinite_lint` (#1749), and Batch 28 (#1764/#1766/#1774).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#99ede81d6d59699c6a379aa03e75a64cb838531f",
-            .hash = "quicksilver-0.1.0-v3PSM0iRrgKrJTh_VZKUPzgzLvWn-70hjiykhkLYaBNx",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#f5a732c0e71209c5fbf78447e37f576ed793b2c3",
+            .hash = "quicksilver-0.1.0-v3PSM9O5ugLdajVgP0GXyISm0rUlsag3H4TJKPMbATm3",
         },
         // Lazy test-only staging baseline (`b07cbc0f`) for 0-ULP A/B & speed verification of
         // the Qwen4 staging-retirement ports (`-Dstaging-ab`).
