@@ -10,7 +10,7 @@
 //!   5. `tnx_gdn_wy_state_out_fused_v6_dv8_smem` (L185, L744..L747; 5 rows + synthetic f32_tail_init S=1279)
 //!
 //! For EVERY GDN kernel (including L16 `decode_replay` from the SHA-256 verified pinned kit):
-//!   - Compiles verbatim v1 via `qs.custom_kernel.generateSource` over the in-tree `.metal` or
+//!   - Compiles verbatim v1 via `qmlx.custom_kernel.generateSource` over the in-tree `.metal` or
 //!     SHA-256 verified kit `decode_k1r.metal` + `log1p.metal`, asserting `gen.fn_name_z == row.pipeline`
 //!     (or exact 255-byte prefix match for the 255-char truncated `wy_prep_v6` names).
 //!   - Fails closed if the pinned kit `decode_k1r.metal` / `log1p.metal` / `digests.txt` is absent
@@ -25,6 +25,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const gdn = @import("turbonax_gdn");
 const fusion_gen = @import("turbonax_fusion_generated");
 const table = @import("generated_served_dispatch_table.zig");
@@ -107,7 +108,7 @@ fn scalarView(base: qs.Tensor) !qs.Tensor {
 }
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -361,7 +362,7 @@ fn compileV1DecodeReplay(
     const sp = row.gdn_decode_replay orelse return error.MissingGdnSpec;
     const in_names = [_][]const u8{ "state_in", "pk", "pv", "pg", "path", "n_path", "conv_in", "conv_rows" };
     const out_names = [_][]const u8{ "state_out", "conv_out" };
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -370,7 +371,7 @@ fn compileV1DecodeReplay(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "StT", .value = .{ .dtype = try parseDType(sp.st_t) } },
         .{ .name = "HK", .value = .{ .int = @intCast(sp.hk) } },
         .{ .name = "HV", .value = .{ .int = @intCast(sp.hv) } },
@@ -378,7 +379,7 @@ fn compileV1DecodeReplay(
         .{ .name = "DV", .value = .{ .int = @intCast(sp.dv) } },
         .{ .name = "C", .value = .{ .int = @intCast(sp.conv_c) } },
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
     errdefer gen.deinit(allocator);
     if (check_pipeline_name) try assertPipelineMatches(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -510,7 +511,7 @@ fn verifyDecodeReplayCase(
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1c.pso, v1c.gen.shape_infos, &v1_ins, &v1_outs, shape_grid, shape_tg, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1c.pso, v1c.gen.shape_infos, &v1_ins, &v1_outs, shape_grid, shape_tg, null);
         const res = try gdn.encodeDecodeReplay(ctx.dev, &ctx.pipelines, &enc, v2_spec);
         try std.testing.expectEqualStrings(v2_id, res.graph_name);
         try std.testing.expectEqual([3]u32{ shape_grid[0] / shape_tg[0], shape_grid[1] / shape_tg[1], shape_grid[2] / shape_tg[2] }, res.grid);
@@ -660,7 +661,7 @@ fn verifyDecodeReplayCase(
             tg: [3]u32,
 
             fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
-                try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, self.grid, self.tg, null);
+                try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, self.grid, self.tg, null);
             }
             fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                 _ = try gdn.encodeDecodeReplay(self.ctx.dev, &self.ctx.pipelines, enc, self.v2_spec);
@@ -781,7 +782,7 @@ fn compileV1RotAndAb(
 
     const in_names = [_][]const u8{ "X", "W_AB" };
     const out_names = [_][]const u8{ "X_ROT", "A_OUT", "B_OUT" };
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -790,14 +791,14 @@ fn compileV1RotAndAb(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "K", .value = .{ .int = @intCast(sp.k_dim) } },
         .{ .name = "HV", .value = .{ .int = @intCast(sp.hv) } },
         .{ .name = "ROT_T", .value = .{ .dtype = rot_dt } },
     };
     const ins = [_]qs.Tensor{ x, w_ab };
     const outs = [_]qs.Tensor{ x_rot, a_out, b_out };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, &ins, &outs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, &ins, &outs, &targs);
     errdefer gen.deinit(allocator);
     try assertPipelineMatches(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -879,7 +880,7 @@ fn verifyRotAndAbRow(
             var enc = try cb.beginCompute();
             const ins = [_]qs.Tensor{ x, w_ab };
             const outs = [_]qs.Tensor{ xr1.view, a1.view, b1.view };
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, shape.grid, shape.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, shape.grid, shape.tg, null);
             const res = try gdn.encodeRotAndAb(ctx.dev, &ctx.pipelines, &enc, .{
                 .x = x,
                 .w_ab = w_ab,
@@ -979,7 +980,7 @@ fn verifyRotAndAbRow(
                 fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                     const ins = [_]qs.Tensor{ self.x, self.w_ab };
                     const outs = [_]qs.Tensor{ self.xr, self.a_out, self.b_out };
-                    try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, &ins, &outs, self.grid, self.tg, null);
+                    try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, &ins, &outs, self.grid, self.tg, null);
                 }
                 fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                     _ = try gdn.encodeRotAndAb(self.ctx.dev, &self.ctx.pipelines, enc, .{
@@ -1041,7 +1042,7 @@ fn verifyRotAndAbRow(
         var enc = try cb.beginCompute();
         const ins = [_]qs.Tensor{ x, w_ab };
         const outs = [_]qs.Tensor{ xr1.view, a1.view, b1.view };
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, s_grid, s_tg, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, s_grid, s_tg, null);
         _ = try gdn.encodeRotAndAb(ctx.dev, &ctx.pipelines, &enc, .{
             .x = x,
             .w_ab = w_ab,
@@ -1078,7 +1079,7 @@ fn compileV1NormGateQuant(
 
     const in_names = [_][]const u8{ "y", "z_buf", "norm_w" };
     const out_names = [_][]const u8{ "xq", "xs" };
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -1087,7 +1088,7 @@ fn compileV1NormGateQuant(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "YT", .value = .{ .dtype = try parseDType(sp.yt) } },
         .{ .name = "ZT", .value = .{ .dtype = try parseDType(sp.zt) } },
         .{ .name = "NT", .value = .{ .dtype = try parseDType(sp.nt) } },
@@ -1100,7 +1101,7 @@ fn compileV1NormGateQuant(
     };
     const ins = [_]qs.Tensor{ y, z_buf, norm_w };
     const outs = [_]qs.Tensor{ xq, xs };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, &ins, &outs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, &ins, &outs, &targs);
     errdefer gen.deinit(allocator);
     try assertPipelineMatches(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -1152,7 +1153,7 @@ fn verifyNormGateQuantRow(
             var enc = try cb.beginCompute();
             const ins = [_]qs.Tensor{ y, z_buf, norm_w };
             const outs = [_]qs.Tensor{ xq1.view, xs1.view };
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, shape.grid, shape.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, shape.grid, shape.tg, null);
             const res = try gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
                 .y = y,
                 .z_buf = z_buf,
@@ -1329,7 +1330,7 @@ fn verifyNormGateQuantRow(
                 fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                     const ins = [_]qs.Tensor{ self.y, self.z_buf, self.norm_w };
                     const outs = [_]qs.Tensor{ self.xq, self.xs };
-                    try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, &ins, &outs, self.grid, self.tg, null);
+                    try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, &ins, &outs, self.grid, self.tg, null);
                 }
                 fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                     _ = try gdn.encodeNormGateQuantPrefill(self.ctx.dev, &self.ctx.pipelines, enc, .{
@@ -1402,7 +1403,7 @@ fn verifyNormGateQuantRow(
             var enc = try cb.beginCompute();
             const ins = [_]qs.Tensor{ y, z3, norm_w };
             const outs = [_]qs.Tensor{ xq1.view, xs1.view };
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, s_grid, s_tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, s_grid, s_tg, null);
             const res = try gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
                 .y = y,
                 .z_buf = if (sm == 1 or sm == 31) z2 else z3,
@@ -1438,7 +1439,7 @@ fn compileV1WyPrep(
 
     const in_names = [_][]const u8{ "qkv", "conv_state", "conv_w", "a_in", "b_in", "A_log", "dt_bias", "q_scale", "k_scale" };
     const out_names = [_][]const u8{ "w", "u", "a", "g_cum", "q_out", "k_out", "conv_out" };
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = sp.v1_kernel_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -1447,7 +1448,7 @@ fn compileV1WyPrep(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "InT", .value = .{ .dtype = try parseDType(sp.in_t) } },
         .{ .name = "HK", .value = .{ .int = @intCast(sp.hk) } },
         .{ .name = "HV", .value = .{ .int = @intCast(sp.hv) } },
@@ -1462,7 +1463,7 @@ fn compileV1WyPrep(
         .{ .name = "HAS_CONV_INIT", .value = .{ .int = if (sp.has_conv_init) 1 else 0 } },
         .{ .name = "WY_STEP2_NAX", .value = .{ .int = @intCast(sp.wy_step2_nax) } },
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
     errdefer gen.deinit(allocator);
     try assertPipelineMatches(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -1609,7 +1610,7 @@ fn verifyWyPrepRow(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, shape.grid, shape.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, shape.grid, shape.tg, null);
             const res = try gdn.encodeWyPrepV6(ctx.dev, &ctx.pipelines, &enc, v2_spec);
             try std.testing.expectEqualStrings(v2_id, res.graph_name);
             try std.testing.expectEqual([3]u32{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 }, res.grid);
@@ -1826,7 +1827,7 @@ fn verifyWyPrepRow(
                 tg: [3]u32,
 
                 fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
-                    try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, self.grid, self.tg, null);
+                    try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, self.grid, self.tg, null);
                 }
                 fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                     _ = try gdn.encodeWyPrepV6(self.ctx.dev, &self.ctx.pipelines, enc, self.v2_spec);
@@ -1878,7 +1879,7 @@ fn compileV1WyStateOut(
 
     const in_names = [_][]const u8{ "q", "k", "w", "u", "a", "g_cum", "state_in", "s_out_p" };
     const out_names = [_][]const u8{ "y", "state_out" };
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -1887,7 +1888,7 @@ fn compileV1WyStateOut(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "StT", .value = .{ .dtype = try parseDType(sp.st_t) } },
         .{ .name = "OutT", .value = .{ .dtype = try parseDType(sp.out_t) } },
         .{ .name = "HK", .value = .{ .int = @intCast(sp.hk) } },
@@ -1899,7 +1900,7 @@ fn compileV1WyStateOut(
         .{ .name = "QK_CHUNK", .value = .{ .int = @intCast(sp.qk_chunk) } },
         .{ .name = "HAS_SSM_INIT", .value = .{ .int = if (sp.has_ssm_init) 1 else 0 } },
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
     errdefer gen.deinit(allocator);
     try assertPipelineMatches(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -2003,7 +2004,7 @@ fn verifyWyStateOutRow(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, shape.grid, shape.tg, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, shape.grid, shape.tg, null);
             const res = try gdn.encodeWyStateOutV6Dv8(ctx.dev, &ctx.pipelines, &enc, v2_spec);
             try std.testing.expectEqualStrings(v2_id, res.graph_name);
             try std.testing.expectEqual([3]u32{ shape.grid[0] / shape.tg[0], shape.grid[1], 1 }, res.grid);
@@ -2148,7 +2149,7 @@ fn verifyWyStateOutRow(
                 tg: [3]u32,
 
                 fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
-                    try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, self.grid, self.tg, null);
+                    try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, self.grid, self.tg, null);
                 }
                 fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                     _ = try gdn.encodeWyStateOutV6Dv8(self.ctx.dev, &self.ctx.pipelines, enc, self.v2_spec);
@@ -2214,7 +2215,7 @@ fn verifyWyStateOutRow(
         const s_tg = row.shapes[0].tg;
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, s_grid, s_tg, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, s_grid, s_tg, null);
         _ = try gdn.encodeWyStateOutV6Dv8(ctx.dev, &ctx.pipelines, &enc, .{
             .q = q,
             .k = k,
@@ -2255,7 +2256,7 @@ fn compileV1WyStateOutDirect(
     defer allocator.free(hdr);
     const in_names = [_][]const u8{ "q", "k", "w", "u", "a", "g_cum", "state_in", "s_out_p" };
     const out_names = [_][]const u8{ "y", "state_out" };
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = "tnx_gdn_wy_state_out_fused_v6_dv8_smem",
         .input_names = &in_names,
         .output_names = &out_names,
@@ -2264,7 +2265,7 @@ fn compileV1WyStateOutDirect(
         .atomic_outputs = false,
         .math_mode = try harness.servedMathModeForBaseName("tnx_gdn_wy_state_out_fused_v6_dv8_smem"),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "StT", .value = .{ .dtype = st_dt } },
         .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "HK", .value = .{ .int = gdn.graphs.SUPPORTED_HK } },
@@ -2276,7 +2277,7 @@ fn compileV1WyStateOutDirect(
         .{ .name = "QK_CHUNK", .value = .{ .int = 0 } },
         .{ .name = "HAS_SSM_INIT", .value = .{ .int = if (has_ssm_init) 1 else 0 } },
     };
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = gen.fn_name_z,
@@ -2348,7 +2349,7 @@ fn verifyAllBf16WyStateOutAndPrepInit(allocator: std.mem.Allocator, ctx: *qs.Con
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_th, tg_th, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_th, tg_th, null);
         const res = try gdn.encodeWyStateOutV6Dv8(ctx.dev, &ctx.pipelines, &enc, .{
             .q = q,
             .k = k,
@@ -2423,7 +2424,7 @@ fn verifyAllBf16WyStateOutAndPrepInit(allocator: std.mem.Allocator, ctx: *qs.Con
         const out_names = [_][]const u8{ "w", "u", "a", "g_cum", "q_out", "k_out", "conv_out" };
         const v1_ins = [_]qs.Tensor{ qkv, conv_st, conv_w, ab, ab, a_log, dt_bias, try scalarView(q_sc), try scalarView(k_sc) };
         const v1_outs = [_]qs.Tensor{ w1.view, u_out1.view, a1.view, gc1.view, qo1.view, ko1.view, co1.view };
-        const targs = [_]qs.custom_kernel.TemplateBinding{
+        const targs = [_]qmlx.custom_kernel.TemplateBinding{
             .{ .name = "InT", .value = .{ .dtype = .bfloat16 } },
             .{ .name = "HK", .value = .{ .int = gdn.graphs.SUPPORTED_HK } },
             .{ .name = "HV", .value = .{ .int = gdn.graphs.SUPPORTED_HV } },
@@ -2439,7 +2440,7 @@ fn verifyAllBf16WyStateOutAndPrepInit(allocator: std.mem.Allocator, ctx: *qs.Con
             .{ .name = "WY_STEP2_NAX", .value = .{ .int = 0 } },
         };
         const wp_mm = try harness.servedMathModeForKernelName("tnx_gdn_wy_prep_prework_fused_v6");
-        var gen = try qs.custom_kernel.generateSource(allocator, .{
+        var gen = try qmlx.custom_kernel.generateSource(allocator, .{
             .name = "tnx_gdn_wy_prep_prework_fused_v6",
             .input_names = &in_names,
             .output_names = &out_names,
@@ -2457,7 +2458,7 @@ fn verifyAllBf16WyStateOutAndPrepInit(allocator: std.mem.Allocator, ctx: *qs.Con
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, pso, gen.shape_infos, &v1_ins, &v1_outs, .{ gdn.graphs.SUPPORTED_HK * 256, @intCast(nc), 1 }, .{ 256, 1, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, pso, gen.shape_infos, &v1_ins, &v1_outs, .{ gdn.graphs.SUPPORTED_HK * 256, @intCast(nc), 1 }, .{ 256, 1, 1 }, null);
         const res = try gdn.encodeWyPrepV6(ctx.dev, &ctx.pipelines, &enc, .{
             .qkv = qkv,
             .conv_state = conv_st,
@@ -2512,7 +2513,7 @@ fn compileV1NormGateRot(
     defer allocator.free(hdr);
     const in_names = [_][]const u8{ "y", "z_buf", "norm_w" };
     const out_names = [_][]const u8{"x_rot"};
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "YT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "ZT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "NT", .value = .{ .dtype = .bfloat16 } },
@@ -2524,7 +2525,7 @@ fn compileV1NormGateRot(
     };
     // Unmapped non-served variant: read served sibling's TSV math_mode (never v2's mode).
     const ngr_mm = try harness.servedMathModeForBaseName("tnx_gdn_norm_gate_quant_prefill");
-    var gen = try qs.custom_kernel.generateSource(allocator, .{
+    var gen = try qmlx.custom_kernel.generateSource(allocator, .{
         .name = "tnx_gdn_norm_gate_rot",
         .input_names = &in_names,
         .output_names = &out_names,
@@ -2655,7 +2656,7 @@ fn verifyNormGateRot(
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_th, .{ 32, 1, 1 }, null);
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, grid_th, .{ 32, 1, 1 }, null);
             const res = try gdn.encodeNormGateRot(ctx.dev, &ctx.pipelines, &enc, v2_spec);
             try std.testing.expectEqualStrings("gdn_norm_gate_rot_bf16", res.graph_name);
             try std.testing.expectEqual([3]u32{ gdn.norm_gate_rot.SUPPORTED_HV / 2, cs.m, 1 }, res.grid);
@@ -2752,7 +2753,7 @@ fn verifyNormGateRot(
                     grid_th: [3]u32,
 
                     fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
-                        try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, self.grid_th, .{ 32, 1, 1 }, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, self.grid_th, .{ 32, 1, 1 }, null);
                     }
                     fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                         _ = try gdn.encodeNormGateRot(self.ctx.dev, &self.ctx.pipelines, enc, self.v2_spec);
@@ -2804,7 +2805,7 @@ fn compileV1Decode1Disp(
         "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "parents", "z_buf", "norm_w",
     };
     const out_names = [_][]const u8{ "x_rot", "conv_out", "state_out" };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "StT", .value = .{ .dtype = st_dt } },
         .{ .name = "GT", .value = .{ .dtype = .float32 } },
@@ -2826,7 +2827,7 @@ fn compileV1Decode1Disp(
         .{ .name = "BOFF", .value = .{ .int = @intCast(b_off) } },
     };
     const d1d_mm = try harness.servedMathModeForKernelName("tnx_gdn_decode_1disp_strided");
-    var gen = try qs.custom_kernel.generateSource(allocator, .{
+    var gen = try qmlx.custom_kernel.generateSource(allocator, .{
         .name = "tnx_gdn_decode_1disp_strided",
         .input_names = &in_names,
         .output_names = &out_names,
@@ -2965,7 +2966,7 @@ fn verifyDecode1DispCase(
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 32, 512, 1 }, .{ 32, 32, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 32, 512, 1 }, .{ 32, 32, 1 }, null);
         const res = try gdn.encodeDecode1DispStrided(ctx.dev, &ctx.pipelines, &enc, v2_spec);
         try std.testing.expectEqualStrings(want_graph, res.graph_name);
         try std.testing.expectEqual([3]u32{ 1, 16, 1 }, res.grid);
@@ -3139,7 +3140,7 @@ fn verifyDecode1DispCase(
             v2_spec: gdn.decode_1disp.Decode1DispSpec,
 
             fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
-                try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, .{ 32, 512, 1 }, .{ 32, 32, 1 }, null);
+                try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, self.v1_ins, self.v1_outs, .{ 32, 512, 1 }, .{ 32, 32, 1 }, null);
             }
             fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                 _ = try gdn.encodeDecode1DispStrided(self.ctx.dev, &self.ctx.pipelines, enc, self.v2_spec);
@@ -3334,7 +3335,7 @@ fn verifyDecode1DispZeroTapNegWeightEdge(
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 32, 512, 1 }, .{ 32, 32, 1 }, null);
+        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &v1_ins, &v1_outs, .{ 32, 512, 1 }, .{ 32, 32, 1 }, null);
         _ = try gdn.encodeDecode1DispStrided(ctx.dev, &ctx.pipelines, &enc, v2_spec);
         enc.end();
         _ = try cb.commitAndWait();

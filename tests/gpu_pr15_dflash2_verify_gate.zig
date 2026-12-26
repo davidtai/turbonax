@@ -38,6 +38,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const nax_int8 = @import("turbonax_nax_int8");
 const gdn = @import("turbonax_gdn");
 const dflash2 = @import("turbonax_dflash2");
@@ -256,7 +257,7 @@ fn scalarView(base: qs.Tensor) !qs.Tensor {
 }
 
 const CompiledV1 = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
     math_mode: qs.MathMode,
 
@@ -274,7 +275,7 @@ fn encodeV1Custom(
     grid_threads: [3]u32,
     tg: [3]u32,
 ) !void {
-    try qs.custom_kernel.dispatchPsoRw(
+    try qmlx.custom_kernel.dispatchPsoRw(
         ctx.dev,
         &ctx.pipelines,
         enc,
@@ -393,11 +394,11 @@ fn compileV1Custom(
     source: []const u8,
     in_names: []const []const u8,
     out_names: []const []const u8,
-    tmpls: []const qs.custom_kernel.TemplateBinding,
+    tmpls: []const qmlx.custom_kernel.TemplateBinding,
     ins: []const qs.Tensor,
     outs: []const qs.Tensor,
 ) !CompiledV1 {
-    var gen = try qs.custom_kernel.generateSource(
+    var gen = try qmlx.custom_kernel.generateSource(
         allocator,
         .{
             .name = name,
