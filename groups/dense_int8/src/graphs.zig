@@ -800,9 +800,22 @@ pub const GRAPHS = [_]GraphEntry{
 
 test "dense_int8/graphs: all 172 graphs validate comptime ABI layout" {
     @setEvalBranchQuota(1_000_000);
-    inline for (GRAPHS) |entry| {
+    inline for (GRAPHS, 0..) |entry, idx| {
         const root = entry.graph.single;
         const abi = comptime params.deriveRootAbiLayout(root, .metal);
-        try std.testing.expect(abi.params_buffer_index >= 2);
+        if (idx < 33) {
+            const rid = root.id();
+            const expected_slot: u32 = if (std.mem.startsWith(u8, rid, "dense_splitk_reduce_i32_scale_"))
+                4
+            else if (std.mem.startsWith(u8, rid, "dense_splitk_reduce_wrow_"))
+                3
+            else if (std.mem.startsWith(u8, rid, "dense_splitk_reduce_f32_"))
+                2
+            else
+                5;
+            try std.testing.expectEqual(expected_slot, abi.params_buffer_index);
+        } else {
+            try std.testing.expect(abi.params_buffer_index >= 2);
+        }
     }
 }

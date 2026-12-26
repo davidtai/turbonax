@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Package E Unique Dense-Int8 KGDAG Cores (`groups/dense_int8/`):
-//   1. `DenseInt8RfGemmCore`: unified core for `w8a8_gemm_body.metal` + `w8a8_epi_{plain,swiglu}.metal`
-//      AND `src/kernels/gemm.metal` MODE 0 & MODE 1 (`INT8=0|1`, `SPLIT=1|>1`, `NO_DEAD_TG`, `SWZ`, `ORDER2D`).
+//   1. `DenseInt8RfGemmCore`: `src/kernels/gemm.metal` MODE 0 & MODE 1 (`INT8=0|1`, `SPLIT=1|>1`,
+//      `NO_DEAD_TG`, `SWZ`, `ORDER2D`).
 //   2. `W8A8FoldSmemCore`: `src/w8a8/w8a8_fold.metal` (layout S / config mode 3, double-buffered SMEM weight
 //      staging, `FB in {32,64,128,256}`, `WROW in {0,1}`, supports half last tile `N % 64 == 0`).
-//   3. `DenseInt8NarrowFusedCore`: `src/w8a8/hint8_decode_narrow.metal` (`NARROW_OP == 3`, `M=1..16`,
-//      reusing `QuantFwht256FixedKHook<256u>` via `#include "quant/quant_h256_hooks.qkh.hpp"`, all 9 `(x, y)` dtypes).
 
 #ifndef QS_DENSE_INT8_PKG_E_CORE_QKH_HPP
 #define QS_DENSE_INT8_PKG_E_CORE_QKH_HPP
 
 #include "dense_int8/dense_int8_hooks.qkh.hpp"
-#include "quant/quant_h256_hooks.qkh.hpp"
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
@@ -22,21 +19,20 @@ namespace qs_hooks {
 
 // ── 1. DenseInt8RfGemmCore loaders & stores ──────────────────────────────────
 
-template <int BM_V, int BN_V, int NSG_V, bool IS_INT8_V, bool IS_W8A8_BODY_V, bool SPLIT_GT1_V>
+template <int BM_V, int BN_V, int NSG_V, bool IS_INT8_V, bool SPLIT_GT1_V>
 struct DenseRfGemmLoaderImpl {
     QS_STATIC_CONSTEXPR int kBm = BM_V;
     QS_STATIC_CONSTEXPR int kBn = BN_V;
     QS_STATIC_CONSTEXPR int kNsg = NSG_V;
     QS_STATIC_CONSTEXPR bool kIsInt8 = IS_INT8_V;
-    QS_STATIC_CONSTEXPR bool kIsW8A8Body = IS_W8A8_BODY_V;
     QS_STATIC_CONSTEXPR bool kSplitGt1 = SPLIT_GT1_V;
 };
 
-#define QS_DEFINE_RF_GEMM_LOADER(NAME, BM_V, BN_V, NSG_V, IS_I8, IS_BODY, SP_GT1) \
+#define QS_DEFINE_RF_GEMM_LOADER(NAME, BM_V, BN_V, NSG_V, IS_I8, SP_GT1) \
 struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false; \
-    typedef DenseRfGemmLoaderImpl<BM_V, BN_V, NSG_V, IS_I8, IS_BODY, SP_GT1> Impl; \
+    typedef DenseRfGemmLoaderImpl<BM_V, BN_V, NSG_V, IS_I8, SP_GT1> Impl; \
     template <typename CtxT> \
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { \
         if constexpr (IS_I8) return float(ctx.qs__op_x[0]); \
@@ -44,18 +40,17 @@ struct NAME { \
     } \
 };
 
-QS_DEFINE_RF_GEMM_LOADER(DenseW8A8Body64x64Loader,       64,  64, 4, true,  true,  false)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_64x128Sg4Loader,    64, 128, 4, true,  false, false)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x64Sg8Loader,   128,  64, 8, true,  false, false)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_64x128Sg4SpLoader,  64, 128, 4, true,  false, true)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x64Sg8SpLoader, 128,  64, 8, true,  false, true)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_64x128Sg4Loader,  64, 128, 4, false, false, false)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_128x64Sg8Loader, 128,  64, 8, false, false, false)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_64x128Sg4SpLoader,64, 128, 4, false, false, true)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_128x64Sg8SpLoader,128, 64, 8, false, false, true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_64x128Sg4Loader,    64, 128, 4, true,  false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x64Sg8Loader,   128,  64, 8, true,  false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_64x128Sg4SpLoader,  64, 128, 4, true,  true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x64Sg8SpLoader, 128,  64, 8, true,  true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_64x128Sg4Loader,  64, 128, 4, false, false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_128x64Sg8Loader, 128,  64, 8, false, false)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_64x128Sg4SpLoader,64, 128, 4, false, true)
+QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_128x64Sg8SpLoader,128, 64, 8, false, true)
 #undef QS_DEFINE_RF_GEMM_LOADER
 
-// Store policy kinds for DenseInt8RfGemmCore: 0=plain, 1=swiglu, 2=split
+// Store policy kinds for DenseInt8RfGemmCore: 0=plain, 2=split
 template <typename OutMtlT, int kKind>
 struct DenseRfGemmStoreImpl {
     QS_STATIC_CONSTEXPR int kStoreKind = kKind;
@@ -74,18 +69,12 @@ struct NAME { \
 QS_DEFINE_RF_GEMM_STORE(DenseRfPlainBf16Store,  qs_bf16, bfloat,  0)
 QS_DEFINE_RF_GEMM_STORE(DenseRfPlainF16Store,   qs_f16,  half,    0)
 QS_DEFINE_RF_GEMM_STORE(DenseRfPlainF32Store,   float,   float,   0)
-QS_DEFINE_RF_GEMM_STORE(DenseRfSwigluBf16Store, qs_bf16, bfloat,  1)
-QS_DEFINE_RF_GEMM_STORE(DenseRfSwigluF16Store,  qs_f16,  half,    1)
-QS_DEFINE_RF_GEMM_STORE(DenseRfSwigluF32Store,  float,   float,   1)
 QS_DEFINE_RF_GEMM_STORE(DenseRfSplitI32Store,   qs_i32,  int32_t, 2)
 QS_DEFINE_RF_GEMM_STORE(DenseRfSplitF32Store,   float,   float,   2)
 #else
 QS_DEFINE_RF_GEMM_STORE(DenseRfPlainBf16Store,  qs_bf16, qs_bf16, 0)
 QS_DEFINE_RF_GEMM_STORE(DenseRfPlainF16Store,   qs_f16,  qs_f16,  0)
 QS_DEFINE_RF_GEMM_STORE(DenseRfPlainF32Store,   float,   float,   0)
-QS_DEFINE_RF_GEMM_STORE(DenseRfSwigluBf16Store, qs_bf16, qs_bf16, 1)
-QS_DEFINE_RF_GEMM_STORE(DenseRfSwigluF16Store,  qs_f16,  qs_f16,  1)
-QS_DEFINE_RF_GEMM_STORE(DenseRfSwigluF32Store,  float,   float,   1)
 QS_DEFINE_RF_GEMM_STORE(DenseRfSplitI32Store,   qs_i32,  qs_i32,  2)
 QS_DEFINE_RF_GEMM_STORE(DenseRfSplitF32Store,   float,   float,   2)
 #endif
@@ -114,49 +103,12 @@ struct W8A8FoldSmemW1Loader {
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return float(ctx.qs__op_x[0]); }
 };
 
-// ── 3. DenseInt8NarrowFusedCore loaders ──────────────────────────────────────
-
-template <int kInKind> // 0=bf16, 1=f16, 2=f32
-struct DenseNarrowFusedLoaderImpl {
-    QS_STATIC_CONSTEXPR int kKind = kInKind;
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE float load1(QS_CONST_REF(Bindings) b, size_t idx) {
-        if constexpr (kInKind == 0) return float(reinterpret_cast<const device bfloat*>(b.qs__op_x)[idx]);
-        else if constexpr (kInKind == 1) return float(reinterpret_cast<const device half*>(b.qs__op_x)[idx]);
-        else return reinterpret_cast<const device float*>(b.qs__op_x)[idx];
-    }
-#endif
-};
-
-struct DenseNarrowFusedBf16Loader {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
-    typedef DenseNarrowFusedLoaderImpl<0> Impl;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return qs_bf16_to_f32(ctx.qs__op_x[0]); }
-};
-struct DenseNarrowFusedF16Loader {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
-    typedef DenseNarrowFusedLoaderImpl<1> Impl;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { (void)ctx; return 0.0f; }
-};
-struct DenseNarrowFusedF32Loader {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
-    typedef DenseNarrowFusedLoaderImpl<2> Impl;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return ctx.qs__op_x[0]; }
-};
-
 } // namespace qs_hooks
 
 namespace qs_cores {
 
 // =============================================================================
-// Core 1: DenseInt8RfGemmCore (`w8a8_gemm_body` plain/swiglu + `gemm.metal` MODE 0/1)
+// Core 1: DenseInt8RfGemmCore (`src/kernels/gemm.metal` MODE 0/1)
 // =============================================================================
 struct DenseInt8RfGemmCore {
     template <typename Binding>
@@ -187,31 +139,8 @@ struct DenseInt8RfGemmCore {
                     if (m < m_rows && n < n_cols) part[base + size_t(m) * size_t(n_cols) + size_t(n)] = cT[i_];
                 }
             }
-        } else if constexpr (STORE_KIND == 1) {
-            // `src/w8a8/w8a8_epi_swiglu.metal` verbatim
-            const int no = n_cols / 2;
-            constexpr int CAP = (BM * BN) / (NSG * 32);
-            bool over = false;
-            const ulong hm = ::qs_hooks::qs_dense_i8_held_mask<CAP>(cT, over);
-            device OutT* y = reinterpret_cast<device OutT*>(b.qs__op_y);
-#pragma clang loop unroll(full)
-            TNX_FOR_HELD_IN(hm, CAP, cT, i_, r_, c_) {
-                if ((i_ & 3) != 0) continue;
-                const int n = n0 + c_;
-                const int m = m0 + r_;
-                if (m >= m_rows || n >= n_cols) continue;
-                const float xsm = float(b.qs__op_xs[m]);
-                const float g0 = float(cT[i_]) * xsm * float(b.qs__op_ws[n]);
-                const float u0 = float(cT[i_ + 1]) * xsm * float(b.qs__op_ws[n + 1]);
-                const float g1 = float(cT[i_ + 2]) * xsm * float(b.qs__op_ws[n + 2]);
-                const float u1 = float(cT[i_ + 3]) * xsm * float(b.qs__op_ws[n + 3]);
-                const bool bad = over || ((hm >> i_) & 15ul) != 15ul;
-                *reinterpret_cast<device metal::vec<OutT, 2>*>(y + size_t(m) * size_t(no) + size_t(n / 2)) =
-                    bad ? metal::vec<OutT, 2>(OutT(TNX_NAN), OutT(TNX_NAN))
-                        : metal::vec<OutT, 2>(OutT(g0 / (1.0f + metal::exp(-g0)) * u0), OutT(g1 / (1.0f + metal::exp(-g1)) * u1));
-            }
         } else {
-            // Plain epilogue (`w8a8_epi_plain.metal` / `gemm.metal:383-401`)
+            // Plain epilogue (`gemm.metal:383-401`)
             auto dT = op.template get_destination_cooperative_tensor<AT, BT, OutT>();
             if constexpr (IS_INT8) {
                 TNX_FOR_HELD(cT, i_, r_, c_) {
@@ -261,22 +190,12 @@ struct DenseInt8RfGemmCore {
 
         const int m_rows = int(p.qs__op_m_rows);
         const int n_cols = int(p.qs__op_n_cols);
-        int ks = 0, m0 = 0, n0 = 0, k_dim = 0, kl = 0;
-
-        if constexpr (Loader::kIsW8A8Body) {
-            m0 = int(QS_BLOCK_IDX_Y()) * BM;
-            n0 = int(QS_BLOCK_IDX_X()) * BN;
-            if (m0 >= m_rows || n0 >= n_cols) return;
-            k_dim = int(p.qs__op_k_dim);
-            kl = k_dim;
-        } else {
-            int tm = 0, tn = 0;
-            if (!::qs_hooks::qs_di8_decode_tile_fc(int(QS_BLOCK_IDX_X()), m_rows, n_cols, BM, BN, ks, tm, tn)) return;
-            m0 = tm * BM;
-            n0 = tn * BN;
-            k_dim = tnx_fc_di8_k;
-            kl = k_dim / tnx_fc_di8_split;
-        }
+        int ks = 0, tm = 0, tn = 0;
+        if (!::qs_hooks::qs_di8_decode_tile_fc(int(QS_BLOCK_IDX_X()), m_rows, n_cols, BM, BN, ks, tm, tn)) return;
+        const int m0 = tm * BM;
+        const int n0 = tn * BN;
+        const int k_dim = tnx_fc_di8_k;
+        const int kl = k_dim / tnx_fc_di8_split;
 
         const int rows = metal::min(BM, m_rows - m0);
         const int cols = metal::min(BN, n_cols - n0);
@@ -285,20 +204,7 @@ struct DenseInt8RfGemmCore {
         tensor<device TX, dextents<int32_t, 2>, tensor_inline> tA(x_ptr, dextents<int32_t, 2>(kl, rows), array<int32_t, 2>({1, k_dim}));
         tensor<device TX, dextents<int32_t, 2>, tensor_inline> tB(w_ptr, dextents<int32_t, 2>(kl, cols), array<int32_t, 2>({1, k_dim}));
 
-        if constexpr (Loader::kIsW8A8Body) {
-            constexpr auto desc = matmul2d_descriptor(BM, BN, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-            matmul2d<desc, execution_simdgroups<NSG>> op;
-            auto a0 = tA.template slice<64, BM>(0, 0);
-            auto b0 = tB.template slice<64, BN>(0, 0);
-            auto cT = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), TACC>();
-            TNX_FOR_HELD_V(cT, i_) cT[i_] = 0;
-            for (int k0 = 0; k0 < kl; k0 += 64) {
-                auto sa = tA.template slice<64, BM>(k0, 0);
-                auto sb = tB.template slice<64, BN>(k0, 0);
-                op.run(sa, sb, cT);
-            }
-            emit_out<BM, BN, NSG, IS_INT8, Store::kStoreKind, OutT>(b, op, a0, b0, cT, ks, m0, n0, rows, cols, m_rows, n_cols);
-        } else if (tnx_fc_di8_mode == 0) {
+        if (tnx_fc_di8_mode == 0) {
             constexpr auto desc = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply);
             matmul2d<desc, execution_simdgroups<NSG>> op;
             auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), TACC>();
@@ -508,198 +414,6 @@ struct W8A8FoldSmemCore {
                         *reinterpret_cast<device metal::vec<OutT, 4>*>(y + size_t(m0 + lr) * size_t(n_cols) + size_t(col)) = v;
                     }
                 }
-            }
-        }
-#else
-        (void)b; (void)p; (void)smem_raw;
-#endif
-    }
-};
-
-// =============================================================================
-// Core 3: DenseInt8NarrowFusedCore (`hint8_decode_narrow.metal` NARROW_OP 3, M=1..16)
-// =============================================================================
-struct DenseInt8NarrowFusedCore {
-    template <typename Binding>
-    static constexpr qs_u32 smem_bytes() {
-        // NSG=4, MAX_M=16, SG_STRIDE=272: TG_XQ=17408 B, TG_XS=256 B -> P1=17664 B > P2=12288 B
-        return 17664u;
-    }
-
-    template <typename Binding, typename Bindings, typename Params>
-    static QS_DEVICE QS_FORCEINLINE void run(
-        QS_CONST_REF(Bindings) b,
-        QS_PARAM_REF(Params) p,
-        QS_SHARED_PTR(qs_u8) smem_raw
-        QS_METAL_MIN_ATTRS
-    ) {
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-        using namespace mpp::tensor_ops;
-        typedef typename Binding::in_t::Impl Loader;
-        typedef typename Binding::store_t::Impl Store;
-        typedef typename Store::OutT OutT;
-        typedef ::qs_hooks::QuantFwht256FixedKHook<256u> Fwht256;
-
-        constexpr int NSG = 4;
-        constexpr int MAX_M = 16;
-        constexpr int SG_STRIDE = 272;
-        constexpr int TG_XQ_BYTES = NSG * MAX_M * SG_STRIDE; // 17,408 B
-        constexpr float FLOOR_S = 1e-20f;
-
-        const int m_rows = int(p.qs__op_m_rows);
-        const int n_cols = int(p.qs__op_n_cols);
-        const int k_dim = int(p.qs__op_k_dim);
-        const int n0 = int(QS_BLOCK_IDX_X()) * 64;
-        if (m_rows <= 0 || n0 >= n_cols) return;
-
-        const uint sg = QS_HW_WARP_ID();
-        const uint lane = QS_HW_LANE_ID();
-        const short qid = short(lane >> 2);
-        const short fm = short((qid & 4) | ((lane >> 1) & 3));
-        const short fn = short(((qid & 2) | (lane & 1)) * 4);
-
-        threadgroup int8_t* sg_xq_base = reinterpret_cast<threadgroup int8_t*>(smem_raw) + size_t(sg) * size_t(MAX_M) * size_t(SG_STRIDE);
-        threadgroup float* sg_xs_base = reinterpret_cast<threadgroup float*>(smem_raw + TG_XQ_BYTES) + size_t(sg) * size_t(MAX_M);
-
-        const int xr0 = int(fm);
-        const int xr1 = xr0 + 8;
-        const bool live0 = xr0 < m_rows;
-        const bool live1 = xr1 < m_rows;
-        const threadgroup int8_t* pa = sg_xq_base + size_t(live0 ? xr0 : 0) * size_t(SG_STRIDE) + fn;
-        const threadgroup int8_t* pb = sg_xq_base + size_t(live1 ? xr1 : 0) * size_t(SG_STRIDE) + fn;
-
-        constexpr auto mm_desc = matmul2d_descriptor(16, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-        matmul2d<mm_desc, metal::execution_simdgroup> mm;
-        using b_extents = extents<int, 32, 64>;
-        using b_tensor = tensor<device int8_t, b_extents, tensor_inline>;
-        auto ct_a = mm.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
-        auto ct_c = mm.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, b_tensor, int>();
-
-        bool over = false;
-        const ulong hm = ::qs_hooks::qs_dense_i8_held_mask<32>(ct_c, over);
-        const bool all_held = (hm == TNX_FULL_MASK(32));
-#pragma clang loop unroll(full)
-        TNX_FOR_HELD_IN_V(hm, 32, idx_) ct_c[idx_] = 0;
-
-        const int nb = k_dim / 256;
-        const int per = (nb + NSG - 1) / NSG;
-        const int g0 = int(sg) * per;
-        const int g1 = metal::min(nb, g0 + per);
-        ::qs_hooks::qs_dense_i8_acc<32> acc;
-        ::qs_hooks::qs_dense_i8_acc_zero<32>(acc);
-
-        device int8_t* wq = const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_wq));
-
-        for (int g = g0; g < g1; ++g) {
-            const uint k0 = uint(g * 256) + lane * 8u;
-            const uint mask8 = tnx_sign_mask8(size_t(k0));
-            for (int m = 0; m < m_rows; ++m) {
-                const size_t base = size_t(m) * size_t(k_dim) + size_t(k0);
-                float v0 = Loader::load1(b, base + 0u);
-                float v1 = Loader::load1(b, base + 1u);
-                float v2 = Loader::load1(b, base + 2u);
-                float v3 = Loader::load1(b, base + 3u);
-                float v4 = Loader::load1(b, base + 4u);
-                float v5 = Loader::load1(b, base + 5u);
-                float v6 = Loader::load1(b, base + 6u);
-                float v7 = Loader::load1(b, base + 7u);
-                Fwht256::apply_sign_mask8(mask8, v0, v1, v2, v3, v4, v5, v6, v7);
-                Fwht256::fwht256_scaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-
-                float t = 0.0f;
-                t = metal::max(t, metal::abs(v0)); t = metal::max(t, metal::abs(v1));
-                t = metal::max(t, metal::abs(v2)); t = metal::max(t, metal::abs(v3));
-                t = metal::max(t, metal::abs(v4)); t = metal::max(t, metal::abs(v5));
-                t = metal::max(t, metal::abs(v6)); t = metal::max(t, metal::abs(v7));
-                const float a = metal::simd_max(t);
-                const float sv = metal::max(metal::precise::divide(a, 127.0f), FLOOR_S);
-                const float inv = metal::precise::divide(1.0f, sv);
-                if (lane == 0u) sg_xs_base[m] = sv;
-
-                const char4 q0(
-                    char(metal::clamp(metal::rint(v0 * inv), -127.0f, 127.0f)),
-                    char(metal::clamp(metal::rint(v1 * inv), -127.0f, 127.0f)),
-                    char(metal::clamp(metal::rint(v2 * inv), -127.0f, 127.0f)),
-                    char(metal::clamp(metal::rint(v3 * inv), -127.0f, 127.0f))
-                );
-                const char4 q1(
-                    char(metal::clamp(metal::rint(v4 * inv), -127.0f, 127.0f)),
-                    char(metal::clamp(metal::rint(v5 * inv), -127.0f, 127.0f)),
-                    char(metal::clamp(metal::rint(v6 * inv), -127.0f, 127.0f)),
-                    char(metal::clamp(metal::rint(v7 * inv), -127.0f, 127.0f))
-                );
-                *reinterpret_cast<threadgroup uint2*>(sg_xq_base + size_t(m) * size_t(SG_STRIDE) + size_t(lane) * 8u) =
-                    uint2(as_type<uint>(q0), as_type<uint>(q1));
-            }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
-
-#pragma clang loop unroll(full)
-            for (int st = 0; st < 8; ++st) {
-                const int k_loc = st * 32;
-                const int k = g * 256 + k_loc;
-                const uint a_lo0 = live0 ? *reinterpret_cast<const threadgroup uint*>(pa + k_loc) : 0u;
-                const uint a_hi0 = live0 ? *reinterpret_cast<const threadgroup uint*>(pa + k_loc + 16) : 0u;
-                const uint a_lo1 = live1 ? *reinterpret_cast<const threadgroup uint*>(pb + k_loc) : 0u;
-                const uint a_hi1 = live1 ? *reinterpret_cast<const threadgroup uint*>(pb + k_loc + 16) : 0u;
-                const char4 c_lo0 = as_type<char4>(a_lo0), c_hi0 = as_type<char4>(a_hi0);
-                const char4 c_lo1 = as_type<char4>(a_lo1), c_hi1 = as_type<char4>(a_hi1);
-#pragma clang loop unroll(full)
-                for (short c = 0; c < 4; ++c) {
-                    ct_a[c] = c_lo0[c]; ct_a[4 + c] = c_lo1[c];
-                    ct_a[8 + c] = c_hi0[c]; ct_a[12 + c] = c_hi1[c];
-                }
-                b_tensor tB(wq + size_t(n0) * size_t(k_dim) + k, b_extents(), array<int, 2>{1, k_dim});
-                mm.run(ct_a, tB, ct_c);
-            }
-
-            if (all_held) {
-#pragma clang loop unroll(full)
-                TNX_FOR_ALL_IN(32, ct_c, idx_, row_, col_) {
-                    (void)col_;
-                    const float xsv = (row_ < m_rows) ? sg_xs_base[row_] : 0.0f;
-                    acc[idx_] = metal::fma(float(ct_c[idx_]), xsv, acc[idx_]);
-                    ct_c[idx_] = 0;
-                }
-            } else {
-#pragma clang loop unroll(full)
-                TNX_FOR_HELD_IN(hm, 32, ct_c, idx_, row_, col_) {
-                    (void)col_;
-                    const float xsv = (row_ < m_rows) ? sg_xs_base[row_] : 0.0f;
-                    acc[idx_] = metal::fma(float(ct_c[idx_]), xsv, acc[idx_]);
-                    ct_c[idx_] = 0;
-                }
-            }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup float* red = reinterpret_cast<threadgroup float*>(smem_raw);
-        if (sg > 0u) {
-#pragma clang loop unroll(full)
-            TNX_FOR_HELD_IN_V(hm, 32, idx_) red[size_t(sg - 1u) * 1024u + size_t(idx_) * 32u + lane] = acc[idx_];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg != 0u) return;
-#pragma clang loop unroll(full)
-        for (int s = 1; s < NSG; ++s) {
-#pragma clang loop unroll(full)
-            TNX_FOR_HELD_IN_V(hm, 32, idx_) acc[idx_] += red[size_t(s - 1) * 1024u + size_t(idx_) * 32u + lane];
-        }
-
-        device OutT* y = reinterpret_cast<device OutT*>(b.qs__op_y);
-        if (over) {
-            TNX_FOR_HELD(ct_c, idx_, row_, col_) {
-                if (row_ < m_rows && n0 + col_ < n_cols) y[size_t(row_) * size_t(n_cols) + size_t(n0 + col_)] = OutT(TNX_NAN);
-            }
-        } else if (all_held) {
-#pragma clang loop unroll(full)
-            TNX_FOR_ALL_IN(32, ct_c, idx_, row_, col_) {
-                if (row_ < m_rows && n0 + col_ < n_cols) y[size_t(row_) * size_t(n_cols) + size_t(n0 + col_)] = OutT(acc[idx_] * float(b.qs__op_ws[n0 + col_]));
-            }
-        } else {
-#pragma clang loop unroll(full)
-            TNX_FOR_HELD_IN(hm, 32, ct_c, idx_, row_, col_) {
-                if (row_ < m_rows && n0 + col_ < n_cols) y[size_t(row_) * size_t(n_cols) + size_t(n0 + col_)] = OutT(acc[idx_] * float(b.qs__op_ws[n0 + col_]));
             }
         }
 #else

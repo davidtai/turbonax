@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed single-table runtime dispatchers for Package E `turbonax_dense_int8` kernels:
-//!   1. `encodeW8A8Body` (`w8a8_gemm_body` plain + SwiGLU, 6 graphs)
-//!   2. `encodeGemmMode01` (`gemm.metal` MODE 0/1 INT8 & BF16, split/unsplit, 16 graphs)
-//!   3. `encodeW8A8FoldSmem` (`w8a8_fold.metal` layout S / mode 3, half-tile `N % 64 == 0`, 6 graphs)
-//!   4. `encodeDenseFoldExt` (`gemm.metal` MODE 2 extended + `TNX_FINAL_DN` with `i32 dn_vals`, 18 graphs)
-//!   5. `encodeDenseNarrowExt` (`hint8_nax_narrow` NARROW_OP 1/3 + `hint8_decode_narrow` NARROW_OP 1, 84 graphs)
-//!   6. `encodeDenseNarrowFused` (`hint8_decode_narrow` NARROW_OP 3, `M=1..16`, all 9 `(x,y)` dtypes, 9 graphs)
+//!   1. `encodeGemmMode01` (`gemm.metal` MODE 0/1 INT8 & BF16, split/unsplit, 16 graphs)
+//!   2. `encodeW8A8FoldSmem` (`w8a8_fold.metal` layout S / mode 3, half-tile `N % 64 == 0`, 6 graphs)
+//!   3. `encodeDenseFoldExt` (`gemm.metal` MODE 2 extended + `TNX_FINAL_DN` with `i32 dn_vals`, 18 graphs)
+//!   4. `encodeDenseNarrowExt` (`hint8_nax_narrow` NARROW_OP 1/3 + `hint8_decode_narrow` NARROW_OP 1, 84 graphs)
+//!   5. `encodeDenseNarrowFused` (`hint8_decode_narrow` NARROW_OP 3, `M=1..16`, all 9 `(x,y)` dtypes, 9 graphs)
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -56,173 +55,7 @@ pub fn gemmSliceThreadgroups(bm: u32, bn: u32, swz: u32, order2d: bool, no_dead_
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 1. W8A8 Body Plain & SwiGLU (`w8a8_gemm_body` + `w8a8_epi_{plain,swiglu}`)
-// ═════════════════════════════════════════════════════════════════════════════
-
-pub const W8A8BodyGraphRow = struct {
-    swiglu: bool,
-    out_dt: op_contract.DType,
-    bundle: qs.KernelBundle,
-};
-
-pub const W8A8_BODY_TABLE = [_]W8A8BodyGraphRow{
-    .{ .swiglu = false, .out_dt = .bfloat16, .bundle = makeBundle("dense_w8a8_plain_bf16") },
-    .{ .swiglu = false, .out_dt = .float16, .bundle = makeBundle("dense_w8a8_plain_f16") },
-    .{ .swiglu = false, .out_dt = .float32, .bundle = makeBundle("dense_w8a8_plain_f32") },
-    .{ .swiglu = true, .out_dt = .bfloat16, .bundle = makeBundle("dense_w8a8_swiglu_bf16") },
-    .{ .swiglu = true, .out_dt = .float16, .bundle = makeBundle("dense_w8a8_swiglu_f16") },
-    .{ .swiglu = true, .out_dt = .float32, .bundle = makeBundle("dense_w8a8_swiglu_f32") },
-};
-
-comptime {
-    const ref = pkg_e_graphs.g_w8a8_plain_bf16.single;
-    const others = [_]@import("quickgroup_fusion").tree.Root{
-        pkg_e_graphs.g_w8a8_plain_f16.single,
-        pkg_e_graphs.g_w8a8_plain_f32.single,
-        pkg_e_graphs.g_w8a8_swiglu_bf16.single,
-        pkg_e_graphs.g_w8a8_swiglu_f16.single,
-        pkg_e_graphs.g_w8a8_swiglu_f32.single,
-    };
-    for (others) |r| {
-        if (common.bufSlot(ref, "x") != common.bufSlot(r, "x") or
-            common.bufSlot(ref, "w") != common.bufSlot(r, "w") or
-            common.bufSlot(ref, "xs") != common.bufSlot(r, "xs") or
-            common.bufSlot(ref, "ws") != common.bufSlot(r, "ws") or
-            common.bufSlot(ref, "y") != common.bufSlot(r, "y") or
-            common.paramsSlot(ref) != common.paramsSlot(r))
-        {
-            @compileError("W8A8_BODY_TABLE slot mismatch");
-        }
-    }
-}
-
-pub const W8A8BodySpec = struct {
-    x: qs.Tensor,
-    w: qs.Tensor,
-    xs: qs.Tensor,
-    ws: qs.Tensor,
-    y: qs.Tensor,
-    swiglu: bool = false,
-};
-
-pub const W8A8BodyArg = enum(u8) { x, w, xs, ws, y };
-pub const W8A8BodyDims = struct { m: u32, n: u32, k: u32, row_idx: usize };
-
-fn validateW8A8Body(facts: *const op_contract.Facts(W8A8BodyArg), swiglu: bool) op_contract.Error!op_contract.Need(W8A8BodyArg, W8A8BodyDims) {
-    const xf = facts.get(.x) orelse return error.InvalidShape;
-    const wf = facts.get(.w) orelse return error.InvalidShape;
-    const xsf = facts.get(.xs) orelse return error.InvalidShape;
-    const wsf = facts.get(.ws) orelse return error.InvalidShape;
-    const yf = facts.get(.y) orelse return error.InvalidShape;
-
-    const m = try op_contract.checkedPosDimU32(xf.shape[0]);
-    const k = try op_contract.checkedPosDimU32(xf.shape[1]);
-    const n = try op_contract.checkedPosDimU32(wf.shape[0]);
-    if (wf.shape[1] != xf.shape[1]) return error.InvalidShape;
-    if (k < 64 or (k % 64) != 0 or k > 65536) return error.InvalidShape;
-    if (swiglu and (n < 4 or (n % 4) != 0)) return error.InvalidShape;
-    if (xsf.shape[0] != xf.shape[0] or wsf.shape[0] != wf.shape[0]) return error.InvalidShape;
-    const out_n: u32 = if (swiglu) n / 2 else n;
-    if (yf.shape[0] != xf.shape[0] or yf.shape[1] != @as(i32, @intCast(out_n))) return error.InvalidShape;
-
-    // Alignment: SwiGLU writes vec<T, 2> -> byteSize() * 2; plain writes scalar/tensor -> byteSize().
-    const y_align: usize = if (swiglu) yf.dtype.byteSize() * 2 else yf.dtype.byteSize();
-    if (!op_contract.isByteOffsetAligned(xsf, 4) or !op_contract.isByteOffsetAligned(wsf, 4) or !op_contract.isByteOffsetAligned(yf, y_align)) {
-        return error.InvalidShape;
-    }
-
-    var row_idx: ?usize = null;
-    for (W8A8_BODY_TABLE, 0..) |row, i| {
-        if (row.swiglu == swiglu and row.out_dt == yf.dtype) {
-            row_idx = i;
-            break;
-        }
-    }
-    const ridx = row_idx orelse return error.InvalidDType;
-    return .{
-        .dims = .{ .m = m, .n = n, .k = k, .row_idx = ridx },
-        .elems = .init(.{
-            .x = try op_contract.checkedMulU64(m, k),
-            .w = try op_contract.checkedMulU64(n, k),
-            .xs = m,
-            .ws = n,
-            .y = try op_contract.checkedMulU64(m, out_n),
-        }),
-    };
-}
-
-pub const W8A8_BODY_CONTRACT: op_contract.OpContract(W8A8BodyArg, common.Route, bool, W8A8BodyDims) = .{
-    .args = .init(.{
-        .x = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .w = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .xs = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .ws = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .y = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = FLOAT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-    }),
-    .kernels = .init(.{
-        .metal = &.{
-            fusion_gen.dense_w8a8_plain_bf16_metal_fn,
-            fusion_gen.dense_w8a8_plain_f16_metal_fn,
-            fusion_gen.dense_w8a8_plain_f32_metal_fn,
-            fusion_gen.dense_w8a8_swiglu_bf16_metal_fn,
-            fusion_gen.dense_w8a8_swiglu_f16_metal_fn,
-            fusion_gen.dense_w8a8_swiglu_f32_metal_fn,
-        },
-    }),
-    .dims = validateW8A8Body,
-};
-
-pub fn encodeW8A8BodyWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: W8A8BodySpec) common.DispatchError!common.DispatchResult {
-    const facts: op_contract.Facts(W8A8BodyArg) = .init(.{
-        .x = spec.x.facts(),
-        .w = spec.w.facts(),
-        .xs = spec.xs.facts(),
-        .ws = spec.ws.facts(),
-        .y = spec.y.facts(),
-    });
-    const v = try op_contract.validate(&W8A8_BODY_CONTRACT, .metal, &facts, spec.swiglu);
-    const row = &W8A8_BODY_TABLE[v.dims.row_idx];
-    if (pso.kernel_id != op_contract.kernelId(row.bundle.fn_name_z)) return error.InvalidShape;
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
-
-    const root = pkg_e_graphs.g_w8a8_plain_bf16.single;
-    const p: pkg_e_graphs.MnkParams = .{ .m_rows = v.dims.m, .n_cols = v.dims.n, .k_dim = v.dims.k };
-    const grid: [3]u32 = .{ common.ceilDiv(v.dims.n, 64), common.ceilDiv(v.dims.m, 64), 1 };
-    const tg: [3]u32 = .{ 128, 1, 1 };
-
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
-    try enc.setTensorReadOnly(spec.w, comptime common.bufSlot(root, "w"));
-    try enc.setTensorReadOnly(spec.xs, comptime common.bufSlot(root, "xs"));
-    try enc.setTensorReadOnly(spec.ws, comptime common.bufSlot(root, "ws"));
-    try enc.setTensor(spec.y, comptime common.bufSlot(root, "y"));
-    try enc.setValue(pkg_e_graphs.MnkParams, &p, comptime common.paramsSlot(root));
-    try enc.launchThreadgroups(v.ticket(), grid, tg);
-    return .{
-        .graph_name = common.graphNameFromBundle(row.bundle),
-        .grid = grid,
-        .tg = tg,
-        .metrics = .{ .max_total_threads_per_threadgroup = pso.max_tg_threads, .thread_execution_width = pso.simd_width, .static_tg_memory_bytes = 0 },
-    };
-}
-
-pub fn encodeW8A8Body(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, spec: W8A8BodySpec) common.DispatchError!common.DispatchResult {
-    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    const facts: op_contract.Facts(W8A8BodyArg) = .init(.{
-        .x = spec.x.facts(),
-        .w = spec.w.facts(),
-        .xs = spec.xs.facts(),
-        .ws = spec.ws.facts(),
-        .y = spec.y.facts(),
-    });
-    const v = try op_contract.validate(&W8A8_BODY_CONTRACT, .metal, &facts, spec.swiglu);
-    const row = &W8A8_BODY_TABLE[v.dims.row_idx];
-    const pso = try cache.getOrCompileBundle(dev, row.bundle);
-    return encodeW8A8BodyWithPso(enc, pso, spec);
-}
-
-// ═════════════════════════════════════════════════════════════════════════════
-// 2. Gemm MODE 0/1 (`src/kernels/gemm.metal`, 16 graphs)
+// 1. Gemm MODE 0/1 (`src/kernels/gemm.metal`, 16 graphs)
 // ═════════════════════════════════════════════════════════════════════════════
 
 pub const GemmMode01Tile = enum(u8) { t64x128_sg4, t128x64_sg8 };
@@ -502,13 +335,14 @@ comptime {
 
 pub const W8A8FoldSmemMeta = struct { fb: u32 = 256, wrow: bool = false };
 pub const W8A8FoldSmemSpec = struct { x: qs.Tensor, w: qs.Tensor, xs: qs.Tensor, ws: qs.Tensor, y: qs.Tensor, meta: W8A8FoldSmemMeta = .{} };
+pub const FoldSmemArg = enum(u8) { x, w, xs, ws, y };
 pub const FoldSmemDims = struct { m: u32, n: u32, k: u32, row_idx: usize };
 
 fn isValidFb(fb: u32) bool {
     return fb == 32 or fb == 64 or fb == 128 or fb == 256;
 }
 
-fn validateFoldSmem(facts: *const op_contract.Facts(W8A8BodyArg), meta: W8A8FoldSmemMeta) op_contract.Error!op_contract.Need(W8A8BodyArg, FoldSmemDims) {
+fn validateFoldSmem(facts: *const op_contract.Facts(FoldSmemArg), meta: W8A8FoldSmemMeta) op_contract.Error!op_contract.Need(FoldSmemArg, FoldSmemDims) {
     if (!isValidFb(meta.fb)) return error.InvalidShape;
     const xf = facts.get(.x) orelse return error.InvalidShape;
     const wf = facts.get(.w) orelse return error.InvalidShape;
@@ -565,7 +399,7 @@ fn validateFoldSmem(facts: *const op_contract.Facts(W8A8BodyArg), meta: W8A8Fold
     };
 }
 
-pub const FOLD_SMEM_CONTRACT: op_contract.OpContract(W8A8BodyArg, common.Route, W8A8FoldSmemMeta, FoldSmemDims) = .{
+pub const FOLD_SMEM_CONTRACT: op_contract.OpContract(FoldSmemArg, common.Route, W8A8FoldSmemMeta, FoldSmemDims) = .{
     .args = .init(.{
         .x = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .w = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -594,7 +428,7 @@ pub fn makeFoldSmemFnConstants(k_dim: u32, fb: u32) qs.Error!qs.FnConstants {
 }
 
 pub fn encodeW8A8FoldSmemWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: W8A8FoldSmemSpec) common.DispatchError!common.DispatchResult {
-    const facts: op_contract.Facts(W8A8BodyArg) = .init(.{
+    const facts: op_contract.Facts(FoldSmemArg) = .init(.{
         .x = spec.x.facts(),
         .w = spec.w.facts(),
         .xs = spec.xs.facts(),
@@ -629,7 +463,7 @@ pub fn encodeW8A8FoldSmemWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: W8A8F
 
 pub fn encodeW8A8FoldSmem(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, spec: W8A8FoldSmemSpec) common.DispatchError!common.DispatchResult {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    const facts: op_contract.Facts(W8A8BodyArg) = .init(.{
+    const facts: op_contract.Facts(FoldSmemArg) = .init(.{
         .x = spec.x.facts(),
         .w = spec.w.facts(),
         .xs = spec.xs.facts(),
@@ -748,6 +582,10 @@ fn validateFoldExt(facts: *const op_contract.Facts(FoldExtArg), meta: FoldExtMet
     const has_det5 = facts.get(.dn_acc) != null;
     if (has_det5) {
         if (meta.wrow or split_gt1 or yf.dtype != .bfloat16) return error.InvalidShape;
+        // Match v1 DET5 M cap and ensure `uint off_dn = rr * n + cc` never wraps u32.
+        if (m > 1_048_576) return error.InvalidShape;
+        const dn_elems = try op_contract.checkedMulU64(m, n);
+        if (dn_elems > std.math.maxInt(u32)) return error.InvalidShape;
         const accf = facts.get(.dn_acc) orelse return error.InvalidShape;
         const keysf = facts.get(.dn_keys) orelse return error.InvalidShape;
         const valsf = facts.get(.dn_vals) orelse return error.InvalidShape;
@@ -1417,35 +1255,18 @@ pub fn encodeDenseNarrowFused(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs
 // Host Contract Tests
 // ═════════════════════════════════════════════════════════════════════════════
 
-test "dense_int8/pkg_e: W8A8Body SwiGLU rejects N%4!=0 and misaligned vec2 y" {
-    const x = common.makeFakeFacts(&.{ 4, 128 }, .int8, 1);
-    const w = common.makeFakeFacts(&.{ 66, 128 }, .int8, 2);
-    const xs = common.makeFakeFacts(&.{4}, .float32, 3);
-    const ws = common.makeFakeFacts(&.{66}, .float32, 4);
-    const y = common.makeFakeFacts(&.{ 4, 33 }, .bfloat16, 5);
-    const bad_n: op_contract.Facts(W8A8BodyArg) = .init(.{ .x = x, .w = w, .xs = xs, .ws = ws, .y = y });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&W8A8_BODY_CONTRACT, .metal, &bad_n, true));
-
-    const w_ok = common.makeFakeFacts(&.{ 64, 128 }, .int8, 2);
-    const ws_ok = common.makeFakeFacts(&.{64}, .float32, 4);
-    var y_mis = common.makeFakeFacts(&.{ 4, 32 }, .bfloat16, 5);
-    y_mis.byte_offset = 2; // violates 4B vec<bfloat, 2> store
-    const bad_align: op_contract.Facts(W8A8BodyArg) = .init(.{ .x = x, .w = w_ok, .xs = xs, .ws = ws_ok, .y = y_mis });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&W8A8_BODY_CONTRACT, .metal, &bad_align, true));
-}
-
 test "dense_int8/pkg_e: FoldSmem accepts half last tile N=192 and checks vec4 y alignment" {
     const x = common.makeFakeFacts(&.{ 8, 256 }, .int8, 1);
     const w = common.makeFakeFacts(&.{ 192, 256 }, .int8, 2);
     const xs = common.makeFakeFacts(&.{ 4, 8 }, .float32, 3);
     const ws = common.makeFakeFacts(&.{ 4, 192 }, .float32, 4);
     const y = common.makeFakeFacts(&.{ 8, 192 }, .float32, 5);
-    const ok: op_contract.Facts(W8A8BodyArg) = .init(.{ .x = x, .w = w, .xs = xs, .ws = ws, .y = y });
+    const ok: op_contract.Facts(FoldSmemArg) = .init(.{ .x = x, .w = w, .xs = xs, .ws = ws, .y = y });
     _ = try op_contract.validate(&FOLD_SMEM_CONTRACT, .metal, &ok, .{ .fb = 64, .wrow = false });
 
     var y_bad = y;
     y_bad.byte_offset = 8; // violates 16B float4 store
-    const bad: op_contract.Facts(W8A8BodyArg) = .init(.{ .x = x, .w = w, .xs = xs, .ws = ws, .y = y_bad });
+    const bad: op_contract.Facts(FoldSmemArg) = .init(.{ .x = x, .w = w, .xs = xs, .ws = ws, .y = y_bad });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&FOLD_SMEM_CONTRACT, .metal, &bad, .{ .fb = 64, .wrow = false }));
 }
 
@@ -1466,4 +1287,82 @@ test "dense_int8/pkg_e: NarrowExt rejects 16x128 sg4 and bad swz/split on GemmMo
     const f2: op_contract.Facts(GemmMode01Arg) = .init(.{ .x = x2, .w = w2, .xs = null, .ws = null, .y = y2 });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMM_MODE01_CONTRACT, .metal, &f2, .{ .mode = 1, .split = 2 }));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMM_MODE01_CONTRACT, .metal, &f2, .{ .mode = 0, .swz = 5, .split = 1 }));
+
+    // DET5 rejects m > 1_048_576 and m * n > maxInt(u32) so uint off_dn cannot wrap.
+    const x_big = common.makeFakeFacts(&.{ 1_048_577, 256 }, .int8, 1);
+    const w_big = common.makeFakeFacts(&.{ 128, 256 }, .int8, 2);
+    const xs_big = common.makeFakeFacts(&.{ 1, 1_048_577 }, .float32, 3);
+    const ws_big = common.makeFakeFacts(&.{ 1, 128 }, .float32, 4);
+    const y_big = common.makeFakeFacts(&.{ 1_048_577, 128 }, .bfloat16, 5);
+    const dn_acc = common.makeFakeFacts(&.{ 1_048_577, 128 }, .int32, 6);
+    const dn_keys = common.makeFakeFacts(&.{524288}, .uint32, 7);
+    const dn_vals = common.makeFakeFacts(&.{524288}, .int32, 8);
+    const dn_bloom = common.makeFakeFacts(&.{4096}, .uint32, 9);
+    const dn_stat = common.makeFakeFacts(&.{1}, .uint32, 10);
+    const dn_gate = common.makeFakeFacts(&.{1_048_577}, .bfloat16, 11);
+    const f_det5: op_contract.Facts(FoldExtArg) = .init(.{
+        .x = x_big, .w = w_big, .xs = xs_big, .ws = ws_big, .y = y_big,
+        .dn_acc = dn_acc, .dn_keys = dn_keys, .dn_vals = dn_vals,
+        .dn_bloom = dn_bloom, .dn_stat = dn_stat, .dn_gate = dn_gate,
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&FOLD_EXT_CONTRACT, .metal, &f_det5, .{ .tile = .t64x128_sg8, .fb = 256 }));
+}
+
+comptime {
+    @setEvalBranchQuota(500_000);
+    // Comptime ABI slot-equality invariants for FOLD_EXT_TABLE (non-det5, split, and det5 subsets)
+    const f_plain_roots = [_]fusion.tree.Root{
+        pkg_e_graphs.g_fext_64x128_w0_bf16.single, pkg_e_graphs.g_fext_64x128_w0_f16.single, pkg_e_graphs.g_fext_64x128_w0_f32.single,
+        pkg_e_graphs.g_fext_128x64_w0_bf16.single, pkg_e_graphs.g_fext_128x64_w0_f16.single, pkg_e_graphs.g_fext_128x64_w0_f32.single,
+        pkg_e_graphs.g_fext_64x128_w1_bf16.single, pkg_e_graphs.g_fext_64x128_w1_f16.single, pkg_e_graphs.g_fext_64x128_w1_f32.single,
+        pkg_e_graphs.g_fext_128x64_w1_bf16.single, pkg_e_graphs.g_fext_128x64_w1_f16.single, pkg_e_graphs.g_fext_128x64_w1_f32.single,
+    };
+    const fp0 = f_plain_roots[0];
+    for (f_plain_roots[1..]) |r| {
+        if (common.bufSlot(r, "x") != common.bufSlot(fp0, "x") or
+            common.bufSlot(r, "w") != common.bufSlot(fp0, "w") or
+            common.bufSlot(r, "xs") != common.bufSlot(fp0, "xs") or
+            common.bufSlot(r, "ws") != common.bufSlot(fp0, "ws") or
+            common.bufSlot(r, "y") != common.bufSlot(fp0, "y") or
+            common.paramsSlot(r) != common.paramsSlot(fp0))
+            @compileError("FOLD_EXT plain ABI slot mismatch");
+    }
+    const f_sp_roots = [_]fusion.tree.Root{
+        pkg_e_graphs.g_fext_64x128_w0_sp.single, pkg_e_graphs.g_fext_128x64_w0_sp.single,
+        pkg_e_graphs.g_fext_64x128_w1_sp.single, pkg_e_graphs.g_fext_128x64_w1_sp.single,
+    };
+    const fs0 = f_sp_roots[0];
+    for (f_sp_roots[1..]) |r| {
+        if (common.bufSlot(r, "x") != common.bufSlot(fs0, "x") or
+            common.bufSlot(r, "w") != common.bufSlot(fs0, "w") or
+            common.bufSlot(r, "xs") != common.bufSlot(fs0, "xs") or
+            common.bufSlot(r, "ws") != common.bufSlot(fs0, "ws") or
+            common.bufSlot(r, "part") != common.bufSlot(fs0, "part") or
+            common.paramsSlot(r) != common.paramsSlot(fs0))
+            @compileError("FOLD_EXT split ABI slot mismatch");
+    }
+    const f_dn0 = pkg_e_graphs.g_fext_64x128_det5_bf16.single;
+    const f_dn1 = pkg_e_graphs.g_fext_128x64_det5_bf16.single;
+    for ([_][]const u8{ "x", "w", "xs", "ws", "y", "dn_acc", "dn_keys", "dn_vals", "dn_bloom", "dn_stat", "dn_gate" }) |nm| {
+        if (common.bufSlot(f_dn1, nm) != common.bufSlot(f_dn0, nm)) @compileError("FOLD_EXT det5 ABI slot mismatch: " ++ nm);
+    }
+    if (common.paramsSlot(f_dn1) != common.paramsSlot(f_dn0)) @compileError("FOLD_EXT det5 params slot mismatch");
+
+    // Comptime ABI slot-equality invariants for all 84 NARROW_EXT_GRAPHS (single vs multi3)
+    const n_s0 = pkg_e_graphs.NARROW_EXT_GRAPHS[0].graph.single;
+    const n_m0 = pkg_e_graphs.NARROW_EXT_GRAPHS[9].graph.single;
+    for (pkg_e_graphs.NARROW_EXT_GRAPHS, 0..) |entry, idx| {
+        const r = entry.graph.single;
+        if (NARROW_EXT_TABLE[idx].multi3) {
+            for ([_][]const u8{ "xq0", "xs0", "xq1", "xs1", "xq2", "xs2", "wq", "ws", "y" }) |nm| {
+                if (common.bufSlot(r, nm) != common.bufSlot(n_m0, nm)) @compileError("NARROW_EXT multi3 ABI slot mismatch: " ++ nm);
+            }
+            if (common.paramsSlot(r) != common.paramsSlot(n_m0)) @compileError("NARROW_EXT multi3 params slot mismatch");
+        } else {
+            for ([_][]const u8{ "xq", "wq", "xs", "ws", "y" }) |nm| {
+                if (common.bufSlot(r, nm) != common.bufSlot(n_s0, nm)) @compileError("NARROW_EXT single ABI slot mismatch: " ++ nm);
+            }
+            if (common.paramsSlot(r) != common.paramsSlot(n_s0)) @compileError("NARROW_EXT single params slot mismatch");
+        }
+    }
 }

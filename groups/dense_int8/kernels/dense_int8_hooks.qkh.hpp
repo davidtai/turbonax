@@ -18,6 +18,8 @@
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "nax_int8/det5_lookup.qkh.hpp"
+#include "quant/fwht_butterfly.qkh.hpp"
 
 // Fail-closed Metal function constants for Package E extended `dense_int8` cores (indices 100..111,
 // disjoint from `quant_h256_hooks.qkh.hpp` indices 0..5 so cross-group includes never collide).
@@ -497,6 +499,7 @@ struct DenseFoldBf16Store {
 template <bool XS_BLK_MAJOR_V>
 struct DenseNarrowB256LoaderImpl {
     QS_STATIC_CONSTEXPR bool kIsExt = false;
+    QS_STATIC_CONSTEXPR bool kIsFused = false;
     QS_STATIC_CONSTEXPR bool kMulti3 = false;
     QS_STATIC_CONSTEXPR int kBm = 16;
     QS_STATIC_CONSTEXPR int kBn = 64;
@@ -505,7 +508,7 @@ struct DenseNarrowB256LoaderImpl {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE const device int8_t* xq_ptr(QS_CONST_REF(Bindings) b) {
+    static QS_DEVICE QS_FORCEINLINE const device int8_t* xq_ptr_for(QS_CONST_REF(Bindings) b, int) {
         return reinterpret_cast<const device int8_t*>(b.qs__op_xq);
     }
 
@@ -515,8 +518,9 @@ struct DenseNarrowB256LoaderImpl {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE float load_xs(
+    static QS_DEVICE QS_FORCEINLINE float load_xs_blk(
         QS_CONST_REF(Bindings) b,
+        int,
         int g,
         int row,
         int m_rows,
@@ -531,11 +535,12 @@ struct DenseNarrowB256LoaderImpl {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE float load_ws(
+    static QS_DEVICE QS_FORCEINLINE float load_ws_blk(
         QS_CONST_REF(Bindings) b,
         int g,
         int col,
-        int n_cols
+        int n_cols,
+        int
     ) {
         return float(b.qs__op_ws[size_t(g) * size_t(n_cols) + size_t(col)]);
     }
@@ -843,20 +848,9 @@ struct DenseFoldDet5DnBf16Store {
                 if ((st_dn & 2u) != 0u) {
                     routed_dn = TNX_NAN;
                 } else if ((st_dn & 1u) != 0u) {
-                    const uint bit_dn = (off_dn >> 2u) & 131071u;
-                    if ((b.qs__op_dn_bloom[bit_dn >> 5u] & (1u << (bit_dn & 31u))) != 0u) {
-                        const uint key_dn = off_dn + 1u;
-                        uint slot_dn = (key_dn * 2654435761u) & 524287u;
-                        for (uint p_dn = 0u; p_dn < 128u; ++p_dn) {
-                            const uint found_dn = b.qs__op_dn_keys[slot_dn];
-                            if (found_dn == key_dn) {
-                                routed_dn = metal::fma(float(b.qs__op_dn_vals[slot_dn]), 32.0f, routed_dn);
-                                break;
-                            }
-                            if (found_dn == 0u) break;
-                            slot_dn = (slot_dn + 1u) & 524287u;
-                        }
-                    }
+                    routed_dn = ::qs_det5::lookup_elem(
+                        off_dn, routed_dn, b.qs__op_dn_bloom, b.qs__op_dn_keys, b.qs__op_dn_vals
+                    );
                 }
                 const float gate_dn = 1.0f / (1.0f + metal::exp(-float(dn_gate[rr])));
                 dT[i_] = bfloat(metal::fma(float(bfloat(acc[i_])), gate_dn, routed_dn));
@@ -890,6 +884,7 @@ struct DenseFoldDet5DnBf16Store {
 template <int BM_V, int BN_V, int NSG_V, bool MULTI3_V>
 struct DenseNarrowExtLoaderImpl {
     QS_STATIC_CONSTEXPR bool kIsExt = true;
+    QS_STATIC_CONSTEXPR bool kIsFused = false;
     QS_STATIC_CONSTEXPR int kBm = BM_V;
     QS_STATIC_CONSTEXPR int kBn = BN_V;
     QS_STATIC_CONSTEXPR int kNsg = NSG_V;
@@ -994,7 +989,83 @@ QS_DEFINE_DENSE_NARROW_EXT_LOADER(DenseNarrow64x64Sg4M3Loader, 64,  64, 4, true)
 QS_DEFINE_DENSE_NARROW_EXT_LOADER(DenseNarrow64x128Sg4M3Loader,64, 128, 4, true)
 #undef QS_DEFINE_DENSE_NARROW_EXT_LOADER
 
-#define QS_DEFINE_DENSE_NARROW_TYPED_STORE(NAME, HOST_T, MTL_T) \
+/// Fused on-the-fly FWHT-256 + symmetric int8 quantizer loader for `DenseInt8NarrowCore`
+/// (`src/w8a8/hint8_decode_narrow.metal` NARROW_OP 3, `M=1..16`, `BM=16, BN=64, NSG=4`).
+/// Shares `qs_fwht::rot_quant_b256_u2` with `QuantSmallMB256Core` (zero duplicated quant code).
+template <int kInKind> // 0=bf16, 1=f16, 2=f32
+struct DenseNarrowFusedLoaderImpl {
+    QS_STATIC_CONSTEXPR bool kIsExt = false;
+    QS_STATIC_CONSTEXPR bool kIsFused = true;
+    QS_STATIC_CONSTEXPR bool kMulti3 = false;
+    QS_STATIC_CONSTEXPR int kBm = 16;
+    QS_STATIC_CONSTEXPR int kBn = 64;
+    QS_STATIC_CONSTEXPR int kNsg = 4;
+    QS_STATIC_CONSTEXPR int kSgStride = 272;
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE device int8_t* wq_ptr(QS_CONST_REF(Bindings) b) {
+        return const_cast<device int8_t*>(reinterpret_cast<const device int8_t*>(b.qs__op_wq));
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float load1(QS_CONST_REF(Bindings) b, size_t idx) {
+        if constexpr (kInKind == 0) return float(reinterpret_cast<const device bfloat*>(b.qs__op_x)[idx]);
+        else if constexpr (kInKind == 1) return float(reinterpret_cast<const device half*>(b.qs__op_x)[idx]);
+        else return reinterpret_cast<const device float*>(b.qs__op_x)[idx];
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void prepare_block_smem(
+        QS_CONST_REF(Bindings) b,
+        int g,
+        int m_rows,
+        int k_dim,
+        qs_u32 lane,
+        threadgroup int8_t* sg_xq_base,
+        threadgroup float* sg_xs_base
+    ) {
+        const uint k0 = uint(g * 256) + lane * 8u;
+        const uint mask8 = tnx_sign_mask8(size_t(k0));
+        for (int m = 0; m < m_rows; ++m) {
+            const size_t base = size_t(m) * size_t(k_dim) + size_t(k0);
+            float sv = 0.0f;
+            const uint2 packed = ::qs_fwht::rot_quant_b256_u2(
+                mask8, lane,
+                load1(b, base + 0u), load1(b, base + 1u), load1(b, base + 2u), load1(b, base + 3u),
+                load1(b, base + 4u), load1(b, base + 5u), load1(b, base + 6u), load1(b, base + 7u),
+                sv
+            );
+            if (lane == 0u) sg_xs_base[m] = sv;
+            *reinterpret_cast<threadgroup uint2*>(sg_xq_base + size_t(m) * size_t(kSgStride) + size_t(lane) * 8u) = packed;
+        }
+    }
+#endif
+};
+
+struct DenseNarrowFusedBf16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
+    typedef DenseNarrowFusedLoaderImpl<0> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return qs_bf16_to_f32(ctx.qs__op_x[0]); }
+};
+struct DenseNarrowFusedF16Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
+    typedef DenseNarrowFusedLoaderImpl<1> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { (void)ctx; return 0.0f; }
+};
+struct DenseNarrowFusedF32Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;
+    typedef DenseNarrowFusedLoaderImpl<2> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return ctx.qs__op_x[0]; }
+};
+
+#define QS_DEFINE_DENSE_NARROW_TYPED_STORE(NAME, HOST_T, MTL_T, WROW_V) \
 struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
     typedef MTL_T OutT; \
@@ -1013,23 +1084,35 @@ struct NAME { \
         } else if (all_held) { \
             _Pragma("clang loop unroll(full)") \
             TNX_FOR_ALL_IN(CAP_V, ct_c, idx_, row_, col_) { \
-                if (m0 + row_ < m_rows && n0 + col_ < n_cols) y[size_t(m0 + row_) * size_t(n_cols) + size_t(n0 + col_)] = MTL_T(acc[idx_]); \
+                if (m0 + row_ < m_rows && n0 + col_ < n_cols) { \
+                    const float val = WROW_V ? (acc[idx_] * float(b.qs__op_ws[n0 + col_])) : acc[idx_]; \
+                    y[size_t(m0 + row_) * size_t(n_cols) + size_t(n0 + col_)] = MTL_T(val); \
+                } \
             } \
         } else { \
             _Pragma("clang loop unroll(full)") \
             TNX_FOR_HELD_IN(hm, CAP_V, ct_c, idx_, row_, col_) { \
-                if (m0 + row_ < m_rows && n0 + col_ < n_cols) y[size_t(m0 + row_) * size_t(n_cols) + size_t(n0 + col_)] = MTL_T(acc[idx_]); \
+                if (m0 + row_ < m_rows && n0 + col_ < n_cols) { \
+                    const float val = WROW_V ? (acc[idx_] * float(b.qs__op_ws[n0 + col_])) : acc[idx_]; \
+                    y[size_t(m0 + row_) * size_t(n_cols) + size_t(n0 + col_)] = MTL_T(val); \
+                } \
             } \
         } \
     } \
 };
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowF16Store, qs_f16, half)
-QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowF32Store, float,  float)
+QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowF16Store,      qs_f16,  half,   false)
+QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowF32Store,      float,   float,  false)
+QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowWrowBf16Store, qs_bf16, bfloat, true)
+QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowWrowF16Store,  qs_f16,  half,   true)
+QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowWrowF32Store,  float,   float,  true)
 #else
-QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowF16Store, qs_f16, qs_f16)
-QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowF32Store, float,  float)
+QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowF16Store,      qs_f16,  qs_f16,  false)
+QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowF32Store,      float,   float,   false)
+QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowWrowBf16Store, qs_bf16, qs_bf16, true)
+QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowWrowF16Store,  qs_f16,  qs_f16,  true)
+QS_DEFINE_DENSE_NARROW_TYPED_STORE(DenseNarrowWrowF32Store,  float,   float,   true)
 #endif
 #undef QS_DEFINE_DENSE_NARROW_TYPED_STORE
 

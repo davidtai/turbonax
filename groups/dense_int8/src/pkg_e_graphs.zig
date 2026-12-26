@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Package E KGDAG graph registrations for `turbonax_dense_int8`:
-//!   1. `DenseInt8RfGemmCore`: `w8a8_gemm_body` (plain + SwiGLU, 6 graphs) & `gemm.metal` MODE 0/1 (16 graphs)
+//!   1. `DenseInt8RfGemmCore`: `gemm.metal` MODE 0/1 (16 graphs)
 //!   2. `W8A8FoldSmemCore`: `w8a8_fold.metal` layout S / config mode 3 (6 graphs, half-tile `N % 64 == 0`)
 //!   3. `DenseInt8FoldCore` extended: `gemm.metal` MODE 2 (WROW=0/1, SPLIT=1/>1, `TNX_FINAL_DN` with `i32 dn_vals`, 18 graphs)
 //!   4. `DenseInt8NarrowCore` extended: `hint8_nax_narrow` NARROW_OP 1/3 + `hint8_decode_narrow` NARROW_OP 1 (84 graphs)
-//!   5. `DenseInt8NarrowFusedCore`: `hint8_decode_narrow` NARROW_OP 3 (`M=1..16`, all 9 `(x, y)` dtypes, 9 graphs)
+//!   5. `DenseInt8NarrowCore` fused: `hint8_decode_narrow` NARROW_OP 3 (`M=1..16`, all 9 `(x, y)` dtypes, 9 graphs)
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
@@ -277,9 +277,6 @@ const HDR_PKGE = "dense_int8/dense_int8_pkg_e_core.qkh.hpp";
 const st_rf_plain_bf16 = makeStore("dense_rf_plain_bf16_store", "DenseRfPlainBf16Store", HDR_PKGE, VT_BF16, &.{woBuf("y", VT_BF16)});
 const st_rf_plain_f16 = makeStore("dense_rf_plain_f16_store", "DenseRfPlainF16Store", HDR_PKGE, VT_F16, &.{woBuf("y", VT_F16)});
 const st_rf_plain_f32 = makeStore("dense_rf_plain_f32_store", "DenseRfPlainF32Store", HDR_PKGE, VT_F32, &.{woBuf("y", VT_F32)});
-const st_rf_swiglu_bf16 = makeStore("dense_rf_swiglu_bf16_store", "DenseRfSwigluBf16Store", HDR_PKGE, VT_BF16, &.{woBuf("y", VT_BF16)});
-const st_rf_swiglu_f16 = makeStore("dense_rf_swiglu_f16_store", "DenseRfSwigluF16Store", HDR_PKGE, VT_F16, &.{woBuf("y", VT_F16)});
-const st_rf_swiglu_f32 = makeStore("dense_rf_swiglu_f32_store", "DenseRfSwigluF32Store", HDR_PKGE, VT_F32, &.{woBuf("y", VT_F32)});
 const st_rf_split_i32 = makeStore("dense_rf_split_i32_store", "DenseRfSplitI32Store", HDR_PKGE, VT_I32, &.{woBuf("y", VT_I32)});
 const st_rf_split_f32 = makeStore("dense_rf_split_f32_store", "DenseRfSplitF32Store", HDR_PKGE, VT_F32, &.{woBuf("y", VT_F32)});
 
@@ -296,8 +293,7 @@ const st_narrow_bf16 = makeStore("dense_narrow_ext_bf16_store", "DenseNarrowBf16
 const st_narrow_f16 = makeStore("dense_narrow_ext_f16_store", "DenseNarrowF16Store", HDR_HOOKS, VT_F16, &.{woBuf("y", VT_F16)});
 const st_narrow_f32 = makeStore("dense_narrow_ext_f32_store", "DenseNarrowF32Store", HDR_HOOKS, VT_F32, &.{woBuf("y", VT_F32)});
 
-// ── 1. DenseInt8RfGemmCore (6 w8a8_gemm_body + 16 gemm.metal MODE 0/1 = 22 graphs) ──
-const ld_w8a8_body = makeLoader("dense_w8a8_body_64x64_ld", "DenseW8A8Body64x64Loader", HDR_PKGE, VT_I8, &OPS_I8_SCALED);
+// ── 1. DenseInt8RfGemmCore (16 gemm.metal MODE 0/1 graphs) ──
 const ld_gemm_i8_64x128 = makeLoader("dense_gemm_i8_64x128_ld", "DenseGemmI8_64x128Sg4Loader", HDR_PKGE, VT_I8, &OPS_I8_SCALED);
 const ld_gemm_i8_128x64 = makeLoader("dense_gemm_i8_128x64_ld", "DenseGemmI8_128x64Sg8Loader", HDR_PKGE, VT_I8, &OPS_I8_SCALED);
 const ld_gemm_i8_64x128_sp = makeLoader("dense_gemm_i8_64x128_sp_ld", "DenseGemmI8_64x128Sg4SpLoader", HDR_PKGE, VT_I8, &OPS_I8_RAW);
@@ -306,13 +302,6 @@ const ld_gemm_bf16_64x128 = makeLoader("dense_gemm_bf16_64x128_ld", "DenseGemmBf
 const ld_gemm_bf16_128x64 = makeLoader("dense_gemm_bf16_128x64_ld", "DenseGemmBf16_128x64Sg8Loader", HDR_PKGE, VT_BF16, &OPS_BF16_RAW);
 const ld_gemm_bf16_64x128_sp = makeLoader("dense_gemm_bf16_64x128_sp_ld", "DenseGemmBf16_64x128Sg4SpLoader", HDR_PKGE, VT_BF16, &OPS_BF16_RAW);
 const ld_gemm_bf16_128x64_sp = makeLoader("dense_gemm_bf16_128x64_sp_ld", "DenseGemmBf16_128x64Sg8SpLoader", HDR_PKGE, VT_BF16, &OPS_BF16_RAW);
-
-pub const g_w8a8_plain_bf16 = makeGraph("dense_w8a8_plain_bf16", "DenseInt8RfGemmCore", HDR_PKGE, 0, VT_I8, VT_BF16, &ld_w8a8_body, &st_rf_plain_bf16, &OPS_MNK);
-pub const g_w8a8_plain_f16 = makeGraph("dense_w8a8_plain_f16", "DenseInt8RfGemmCore", HDR_PKGE, 0, VT_I8, VT_F16, &ld_w8a8_body, &st_rf_plain_f16, &OPS_MNK);
-pub const g_w8a8_plain_f32 = makeGraph("dense_w8a8_plain_f32", "DenseInt8RfGemmCore", HDR_PKGE, 0, VT_I8, VT_F32, &ld_w8a8_body, &st_rf_plain_f32, &OPS_MNK);
-pub const g_w8a8_swiglu_bf16 = makeGraph("dense_w8a8_swiglu_bf16", "DenseInt8RfGemmCore", HDR_PKGE, 0, VT_I8, VT_BF16, &ld_w8a8_body, &st_rf_swiglu_bf16, &OPS_MNK);
-pub const g_w8a8_swiglu_f16 = makeGraph("dense_w8a8_swiglu_f16", "DenseInt8RfGemmCore", HDR_PKGE, 0, VT_I8, VT_F16, &ld_w8a8_body, &st_rf_swiglu_f16, &OPS_MNK);
-pub const g_w8a8_swiglu_f32 = makeGraph("dense_w8a8_swiglu_f32", "DenseInt8RfGemmCore", HDR_PKGE, 0, VT_I8, VT_F32, &ld_w8a8_body, &st_rf_swiglu_f32, &OPS_MNK);
 
 pub const g_gemm_i8_64x128_bf16 = makeGraph("dense_gemm_i8_64x128_bf16", "DenseInt8RfGemmCore", HDR_PKGE, 0, VT_I8, VT_BF16, &ld_gemm_i8_64x128, &st_rf_plain_bf16, &OPS_MN);
 pub const g_gemm_i8_64x128_f16 = makeGraph("dense_gemm_i8_64x128_f16", "DenseInt8RfGemmCore", HDR_PKGE, 0, VT_I8, VT_F16, &ld_gemm_i8_64x128, &st_rf_plain_f16, &OPS_MN);
@@ -456,36 +445,34 @@ pub const NARROW_EXT_GRAPHS: [NARROW_TILES.len * NARROW_OUTS.len]graphs.GraphEnt
     break :blk arr;
 };
 
-// ── 5. DenseInt8NarrowFusedCore (`hint8_decode_narrow` NARROW_OP 3, 9 graphs) ──
+// ── 5. DenseInt8NarrowCore fused (`hint8_decode_narrow` NARROW_OP 3, 9 graphs, unified single body) ──
 const OPS_NF_BF16 = [_]c.OperandDecl{ roBuf("x", VT_BF16), roBuf("wq", VT_I8), roBuf("ws", VT_F32) };
 const OPS_NF_F16 = [_]c.OperandDecl{ roBuf("x", VT_F16), roBuf("wq", VT_I8), roBuf("ws", VT_F32) };
 const OPS_NF_F32 = [_]c.OperandDecl{ roBuf("x", VT_F32), roBuf("wq", VT_I8), roBuf("ws", VT_F32) };
 
-const ld_nf_bf16 = makeLoader("dense_nf_bf16_ld", "DenseNarrowFusedBf16Loader", HDR_PKGE, VT_BF16, &OPS_NF_BF16);
-const ld_nf_f16 = makeLoader("dense_nf_f16_ld", "DenseNarrowFusedF16Loader", HDR_PKGE, VT_F16, &OPS_NF_F16);
-const ld_nf_f32 = makeLoader("dense_nf_f32_ld", "DenseNarrowFusedF32Loader", HDR_PKGE, VT_F32, &OPS_NF_F32);
+const ld_nf_bf16 = makeLoader("dense_nf_bf16_ld", "DenseNarrowFusedBf16Loader", HDR_HOOKS, VT_BF16, &OPS_NF_BF16);
+const ld_nf_f16 = makeLoader("dense_nf_f16_ld", "DenseNarrowFusedF16Loader", HDR_HOOKS, VT_F16, &OPS_NF_F16);
+const ld_nf_f32 = makeLoader("dense_nf_f32_ld", "DenseNarrowFusedF32Loader", HDR_HOOKS, VT_F32, &OPS_NF_F32);
 
-pub const g_nf_bf16_bf16 = makeGraph("dense_nf_bf16_bf16", "DenseInt8NarrowFusedCore", HDR_PKGE, NARROW_FUSED_SMEM_BYTES, VT_BF16, VT_BF16, &ld_nf_bf16, &st_rf_plain_bf16, &OPS_MNK);
-pub const g_nf_bf16_f16 = makeGraph("dense_nf_bf16_f16", "DenseInt8NarrowFusedCore", HDR_PKGE, NARROW_FUSED_SMEM_BYTES, VT_BF16, VT_F16, &ld_nf_bf16, &st_rf_plain_f16, &OPS_MNK);
-pub const g_nf_bf16_f32 = makeGraph("dense_nf_bf16_f32", "DenseInt8NarrowFusedCore", HDR_PKGE, NARROW_FUSED_SMEM_BYTES, VT_BF16, VT_F32, &ld_nf_bf16, &st_rf_plain_f32, &OPS_MNK);
-pub const g_nf_f16_bf16 = makeGraph("dense_nf_f16_bf16", "DenseInt8NarrowFusedCore", HDR_PKGE, NARROW_FUSED_SMEM_BYTES, VT_F16, VT_BF16, &ld_nf_f16, &st_rf_plain_bf16, &OPS_MNK);
-pub const g_nf_f16_f16 = makeGraph("dense_nf_f16_f16", "DenseInt8NarrowFusedCore", HDR_PKGE, NARROW_FUSED_SMEM_BYTES, VT_F16, VT_F16, &ld_nf_f16, &st_rf_plain_f16, &OPS_MNK);
-pub const g_nf_f16_f32 = makeGraph("dense_nf_f16_f32", "DenseInt8NarrowFusedCore", HDR_PKGE, NARROW_FUSED_SMEM_BYTES, VT_F16, VT_F32, &ld_nf_f16, &st_rf_plain_f32, &OPS_MNK);
-pub const g_nf_f32_bf16 = makeGraph("dense_nf_f32_bf16", "DenseInt8NarrowFusedCore", HDR_PKGE, NARROW_FUSED_SMEM_BYTES, VT_F32, VT_BF16, &ld_nf_f32, &st_rf_plain_bf16, &OPS_MNK);
-pub const g_nf_f32_f16 = makeGraph("dense_nf_f32_f16", "DenseInt8NarrowFusedCore", HDR_PKGE, NARROW_FUSED_SMEM_BYTES, VT_F32, VT_F16, &ld_nf_f32, &st_rf_plain_f16, &OPS_MNK);
-pub const g_nf_f32_f32 = makeGraph("dense_nf_f32_f32", "DenseInt8NarrowFusedCore", HDR_PKGE, NARROW_FUSED_SMEM_BYTES, VT_F32, VT_F32, &ld_nf_f32, &st_rf_plain_f32, &OPS_MNK);
+const st_narrow_wrow_bf16 = makeStore("dense_narrow_wrow_bf16_store", "DenseNarrowWrowBf16Store", HDR_HOOKS, VT_BF16, &.{woBuf("y", VT_BF16)});
+const st_narrow_wrow_f16 = makeStore("dense_narrow_wrow_f16_store", "DenseNarrowWrowF16Store", HDR_HOOKS, VT_F16, &.{woBuf("y", VT_F16)});
+const st_narrow_wrow_f32 = makeStore("dense_narrow_wrow_f32_store", "DenseNarrowWrowF32Store", HDR_HOOKS, VT_F32, &.{woBuf("y", VT_F32)});
+
+pub const g_nf_bf16_bf16 = makeGraph("dense_nf_bf16_bf16", "DenseInt8NarrowCore", HDR_NARROW, NARROW_FUSED_SMEM_BYTES, VT_BF16, VT_BF16, &ld_nf_bf16, &st_narrow_wrow_bf16, &OPS_MNK);
+pub const g_nf_bf16_f16 = makeGraph("dense_nf_bf16_f16", "DenseInt8NarrowCore", HDR_NARROW, NARROW_FUSED_SMEM_BYTES, VT_BF16, VT_F16, &ld_nf_bf16, &st_narrow_wrow_f16, &OPS_MNK);
+pub const g_nf_bf16_f32 = makeGraph("dense_nf_bf16_f32", "DenseInt8NarrowCore", HDR_NARROW, NARROW_FUSED_SMEM_BYTES, VT_BF16, VT_F32, &ld_nf_bf16, &st_narrow_wrow_f32, &OPS_MNK);
+pub const g_nf_f16_bf16 = makeGraph("dense_nf_f16_bf16", "DenseInt8NarrowCore", HDR_NARROW, NARROW_FUSED_SMEM_BYTES, VT_F16, VT_BF16, &ld_nf_f16, &st_narrow_wrow_bf16, &OPS_MNK);
+pub const g_nf_f16_f16 = makeGraph("dense_nf_f16_f16", "DenseInt8NarrowCore", HDR_NARROW, NARROW_FUSED_SMEM_BYTES, VT_F16, VT_F16, &ld_nf_f16, &st_narrow_wrow_f16, &OPS_MNK);
+pub const g_nf_f16_f32 = makeGraph("dense_nf_f16_f32", "DenseInt8NarrowCore", HDR_NARROW, NARROW_FUSED_SMEM_BYTES, VT_F16, VT_F32, &ld_nf_f16, &st_narrow_wrow_f32, &OPS_MNK);
+pub const g_nf_f32_bf16 = makeGraph("dense_nf_f32_bf16", "DenseInt8NarrowCore", HDR_NARROW, NARROW_FUSED_SMEM_BYTES, VT_F32, VT_BF16, &ld_nf_f32, &st_narrow_wrow_bf16, &OPS_MNK);
+pub const g_nf_f32_f16 = makeGraph("dense_nf_f32_f16", "DenseInt8NarrowCore", HDR_NARROW, NARROW_FUSED_SMEM_BYTES, VT_F32, VT_F16, &ld_nf_f32, &st_narrow_wrow_f16, &OPS_MNK);
+pub const g_nf_f32_f32 = makeGraph("dense_nf_f32_f32", "DenseInt8NarrowCore", HDR_NARROW, NARROW_FUSED_SMEM_BYTES, VT_F32, VT_F32, &ld_nf_f32, &st_narrow_wrow_f32, &OPS_MNK);
 
 pub const MnParams = params.HostParamsType(g_gemm_i8_64x128_bf16.single);
-pub const MnkParams = params.HostParamsType(g_w8a8_plain_bf16.single);
+pub const MnkParams = params.HostParamsType(g_nf_bf16_bf16.single);
 pub const MnkM3Params = params.HostParamsType(NARROW_EXT_GRAPHS[9].graph.single);
 
 pub const BASE_PKG_E_GRAPHS = [_]graphs.GraphEntry{
-    .{ .graph = g_w8a8_plain_bf16 },
-    .{ .graph = g_w8a8_plain_f16 },
-    .{ .graph = g_w8a8_plain_f32 },
-    .{ .graph = g_w8a8_swiglu_bf16 },
-    .{ .graph = g_w8a8_swiglu_f16 },
-    .{ .graph = g_w8a8_swiglu_f32 },
     .{ .graph = g_gemm_i8_64x128_bf16 },
     .{ .graph = g_gemm_i8_64x128_f16 },
     .{ .graph = g_gemm_i8_64x128_f32 },
