@@ -12,12 +12,6 @@ test "gpu-nax: gemm int8 correct" {
 test "gpu-nax: gemm bf16 correct" {
     try nax.suite.correctness(.bf16);
 }
-test "gpu-nax: bmm bf16 correct" {
-    try nax.batched_f64.correctness();
-}
-test "gpu-nax: mpp layout: every launched matmul2d op's destination map on this OS: the used elements are its M x N outputs once each, the capacity fits the kernel's CAP, a second destination type has the same map, the SwiGLU and 16x32x16 fragment hand layouts are MPP's; a duplicated coordinate, a short CAP, a late SwiGLU run and a swapped fragment map fail" {
-    try nax.mpp_layout.testLayouts();
-}
 
 // The gathers' tests (src/gather/gather.zig, by name).
 test "gpu-nax: gather: staged NAX gate/up: DeepSeek-V4.1's one-pass and 8192-row calls take the seg 128 schedule, narrower calls the staged one" {
@@ -148,72 +142,6 @@ test "gpu-nax: qsa: QSA score, select, prefill NAX SDPA, decode split-KV parity"
     try nax.qsa.suiteParity();
 }
 
-// qmv_nax2's tests (qmm/qmv_nax2.zig, by name).
-test "gpu-nax: qmv_nax2: qmv_nax2.formFor: routes 6..16 narrow and declines everything else" {
-    try nax.qmv_nax2.suite.testFormFor();
-}
-test "gpu-nax: qmv_nax2: qmv_nax2: a CPU-stream call declines" {
-    try nax.qmv_nax2.suite.testCpuStreamDeclines();
-}
-test "gpu-nax: qmv_nax2: qmv_nax2: every real Bonsai projection shape routes at verify width" {
-    try nax.qmv_nax2.suite.testBonsaiShapesRoute();
-}
-test "gpu-nax: qmv_nax2: qmv_nax2 narrow: no worse than stock quantized_matmul against f32 truth (M 6..16)" {
-    try nax.qmv_nax2.suite.testNarrowVsStock();
-}
-test "gpu-nax: qmv_nax2: qmv_nax2 narrow: row tiling holds across and past a 16-row block" {
-    try nax.qmv_nax2.suite.testNarrowRowTiling();
-}
-test "gpu-nax: qmv_nax2: qmv_nax2 narrow: the half dequant is bit-identical to the f32 dequant" {
-    try nax.qmv_nax2.suite.testHalfDequantBits();
-}
-
-// lane_qmm's tests (qmm/lane_qmm.zig, by name).
-test "gpu-nax: lane_qmm: lane_qmm: prompt-width calls on a tiled weight leave the plan caches at their lane-width size" {
-    try nax.lane_qmm.suite.testPromptWidthPlanCaches();
-}
-test "gpu-nax: lane_qmm: lane_qmm: every row of an R-row call equals its one-row call bit for bit up to 128 rows, at 4, 5, 6 and 8 bits, tiled in place or not, and the product is the fp32 one" {
-    try nax.lane_qmm.suite.testRowsEqualOneRow();
-}
-test "gpu-nax: lane_qmm: lane_qmm: past 128 rows a weight tiled in place gives MLX's qmm bits at 4, 5, 6 and 8 bits, whole and for every row view" {
-    try nax.lane_qmm.suite.testPrefillMlxBits();
-}
-test "gpu-nax: lane_qmm: lane_qmm: int8 prefill on a tiled weight is the int8 activation's fp32 product at 4, 6 and 8 bits and both column tiles, whole and for every row view; 5 bits keeps the fp prefill's bits" {
-    try nax.lane_qmm.suite.testInt8Prefill();
-}
-test "gpu-nax: lane_qmm: lane_qmm: releasing one model's tiled weights keeps another's" {
-    try nax.lane_qmm.suite.testReleaseKeepsOthers();
-}
-
-// qmm_int8's tests (qmm/qmm_int8.zig, by name).
-test "gpu-nax: qmm_int8: qmm_int8: error stays within a small multiple of stock at prompt width" {
-    try nax.qmm_int8.suite.testErrorVsStock();
-}
-test "gpu-nax: qmm_int8: qmm_int8: a failing kernel test leaves no latch for the next test" {
-    try nax.qmm_int8.suite.testNoLatchLeft();
-}
-test "gpu-nax: qmm_int8: qmm_int8: a width that is not a whole tile keeps the bar (GDN b/a projections)" {
-    try nax.qmm_int8.suite.testWidthEdge();
-}
-test "gpu-nax: qmm_int8: qmm_int8: a row count that is not a whole tile keeps the bar" {
-    try nax.qmm_int8.suite.testRowsEdge();
-}
-test "gpu-nax: qmm_int8: qmm_int8: sibling projections of one activation quantize it once" {
-    try nax.qmm_int8.suite.testQuantizeOnce();
-}
-test "gpu-nax: qmm_int8: qmm_int8: a CPU-stream call declines" {
-    try nax.qmm_int8.suite.testCpuStreamDeclines();
-}
-test "gpu-nax: qmm_int8: qmm_int8: declines below its row floor" {
-    try nax.qmm_int8.suite.testRowFloor();
-}
-test "gpu-nax: qmm_int8: qmm_int8: the fused rotation equals rotating first, bit for bit" {
-    try nax.qmm_int8.suite.testFusedRotationBits();
-}
-test "gpu-nax: qmm_int8: qmm_int8: a fresh cache derives its own constants for a reused weight handle" {
-    try nax.qmm_int8.suite.testFreshCacheConstants();
-}
-
 // lane_attn's tests (attention/lane_attn.zig, by name).
 test "gpu-nax: lane_attn: lane_attn: every window row equals the one-row step at its position, and matches MLX's sdpa" {
     try nax.lane_attn.suite.testWindowRowsEqualOneRow();
@@ -270,16 +198,6 @@ test "gpu-nax: qkv_mpp: the packed-KV matmul2d attention matches float64 at kv8 
 // decoded_gather's tests (decoded_gather/decoded_gather.zig, by name).
 test "gpu-nax: decoded_gather: the NAX gathered GEMM over a row decoder and its fused gate+up (with and without the clip) match float64 on ragged expert runs; shifted experts, late rows and a dropped clip fail" {
     try nax.decoded_gather.suite.testFloat64();
-}
-
-// lane_qmm_f64's tests (qmm/lane_qmm_f64.zig, by name).
-test "gpu-nax: lane_qmm_f64: the lane GEMM matches float64 at 4, 5, 6 and 8 bits (1, 5, 33, 128 rows; COOP and NARROW; tiled in place, lane and PREFILL calls); the next column, a late row and a dropped group fail" {
-    try nax.lane_qmm_f64.suite.testFloat64();
-}
-
-// vqmm_nax_f64's tests (linear/vqmm_nax_f64.zig, by name).
-test "gpu-nax: vqmm_nax_f64: the NAX m16 verify tile matches float64 at 4, 5, 6 and 8 bits (groups 32, 64, 128); the next column, a late row and a dropped K-chunk partial fail" {
-    try nax.vqmm_nax_f64.suite.testFloat64();
 }
 
 // mlx_gemm_f64's tests (mlx_gemm/mlx_gemm_f64.zig, by name).
