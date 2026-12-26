@@ -1104,7 +1104,7 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
     }));
 
     // 6. encodeOq4eDenseSdpaGate: n_keys < rows (InvalidShape), n_keys >= 16384 (UnsupportedPlan),
-    //    and unaligned p1_outs (not 16B aligned) / p2_partials (not 4B aligned) -> UnalignedBuffer.
+    //    and unaligned p1_outs (not 16B) / p2_partials (not 4B) / gate_sig (not 8B) / out (not 8B) -> InvalidShape.
     const p_maxs = try arena.allocTensor(&.{2 * fx.ATTN_HQ * 128}, .float32);
     const p_sums = try arena.allocTensor(&.{2 * fx.ATTN_HQ * 128}, .float32);
     const p_p1 = try arena.allocTensor(&.{2 * fx.ATTN_HQ * 32 * fx.ATTN_HD + 4}, .float32);
@@ -1139,7 +1139,7 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .float32,
     );
     p_p1_unaligned.owner = p_p1.owner;
-    try std.testing.expectError(error.UnalignedBuffer, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+    try std.testing.expectError(error.InvalidShape, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
         .queries = p_q,
         .kv_k_cache = p_kvk,
         .kv_v_cache = p_kvv,
@@ -1157,7 +1157,7 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .bfloat16,
     );
     p_p2_unaligned.owner = p_p2.owner;
-    try std.testing.expectError(error.UnalignedBuffer, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+    try std.testing.expectError(error.InvalidShape, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
         .queries = p_q,
         .kv_k_cache = p_kvk2,
         .kv_v_cache = p_kvv2,
@@ -1166,6 +1166,42 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .n_keys = 1025,
         .scale = 0.0625,
         .scratch = .{ .maxs = p_maxs, .sums = p_sums, .p1_outs = p_p1, .p2_partials = p_p2_unaligned },
+    }));
+    var p_gs_unaligned = try qs.Tensor.initContiguous(
+        p_gs.mtlBuf(),
+        p_gs.byteOffset() + 2,
+        null,
+        &.{ 2, fx.ATTN_HQ * fx.ATTN_HD },
+        .bfloat16,
+    );
+    p_gs_unaligned.owner = p_gs.owner;
+    try std.testing.expectError(error.InvalidShape, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+        .queries = p_q,
+        .kv_k_cache = p_kvk,
+        .kv_v_cache = p_kvv,
+        .gate_sig = p_gs_unaligned,
+        .out = p_out,
+        .n_keys = 8,
+        .scale = 0.0625,
+        .scratch = .{ .maxs = p_maxs, .sums = p_sums, .p1_outs = p_p1, .p2_partials = p_p2 },
+    }));
+    var p_out_unaligned = try qs.Tensor.initContiguous(
+        p_out.mtlBuf(),
+        p_out.byteOffset() + 2,
+        null,
+        &.{ 2, fx.ATTN_HQ * fx.ATTN_HD },
+        .bfloat16,
+    );
+    p_out_unaligned.owner = p_out.owner;
+    try std.testing.expectError(error.InvalidShape, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+        .queries = p_q,
+        .kv_k_cache = p_kvk,
+        .kv_v_cache = p_kvv,
+        .gate_sig = p_gs,
+        .out = p_out_unaligned,
+        .n_keys = 8,
+        .scale = 0.0625,
+        .scratch = .{ .maxs = p_maxs, .sums = p_sums, .p1_outs = p_p1, .p2_partials = p_p2 },
     }));
 
     enc.end();

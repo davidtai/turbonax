@@ -1292,12 +1292,45 @@ pub fn encodeVerify1DispSplitState(
 
 /// 2-dispatch split-DV linear verify (128-TG state recurrence + barrier + `GdnNormGateRotCore`),
 /// bit-exact 0-ULP with `encodeVerify1Disp` across all 7 outputs while scaling 16 TGs -> 128 TGs.
+/// Validates both contracts (`VERIFY_1DISP_SPLIT4_CONTRACT` and `NORM_GATE_ROT_CONTRACT`) up front
+/// so any bad `z_buf`/`norm_w`/`x_rot`/`z_off`/`eps` refuses before encoding the state dispatch.
 pub fn encodeVerify1DispSplit2Disp(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     spec: Verify1DispSplit2DispSpec,
 ) common.DispatchError!common.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const state_facts: op_contract.Facts(Verify1DispSplitArg) = .init(.{
+        .qkv = spec.qkv.facts(),
+        .x_in = spec.x_in.facts(),
+        .w_ab = spec.w_ab.facts(),
+        .conv_state = spec.conv_state.facts(),
+        .state_in = spec.state_in.facts(),
+        .conv_w = spec.conv_w.facts(),
+        .a_log = spec.a_log.facts(),
+        .dt_bias = spec.dt_bias.facts(),
+        .q_scale = spec.q_scale.facts(),
+        .k_scale = spec.k_scale.facts(),
+        .y_out = spec.y_scratch.facts(),
+        .pk = spec.pk.facts(),
+        .pv = spec.pv.facts(),
+        .pg = spec.pg.facts(),
+        .conv_in = spec.conv_in.facts(),
+        .conv_out = spec.conv_out.facts(),
+        .state_out = spec.state_out.facts(),
+    });
+    _ = try op_contract.validate(&VERIFY_1DISP_SPLIT4_CONTRACT, .metal, &state_facts, {});
+    const ngr_facts: op_contract.Facts(norm_gate_rot.NormGateRotArg) = .init(.{
+        .y = spec.y_scratch.facts(),
+        .z_buf = spec.z_buf.facts(),
+        .norm_w = spec.norm_w.facts(),
+        .x_rot = spec.x_rot.facts(),
+    });
+    _ = try op_contract.validate(&norm_gate_rot.NORM_GATE_ROT_CONTRACT, .metal, &ngr_facts, .{
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    });
     const res = try encodeVerify1DispSplitState(dev, cache, enc, .{
         .qkv = spec.qkv,
         .x_in = spec.x_in,
@@ -1587,4 +1620,48 @@ test "gdn/verify_1disp_split4: comptime ABI slots, TL={2..8} domain, read-only a
         error.UnvalidatedDispatch,
         encodeVerify1DispSplitStateWithPso(&dummy_enc, tl2_pso, tl4_spec),
     );
+
+    // Upfront refusal in encodeVerify1DispSplit2Disp: bad norm-gate-rot args (bad z_off,
+    // negative eps, 2-byte misaligned x_rot) must fail BEFORE compiling or encoding state dispatch.
+    var dummy_dev: qs.Device = undefined;
+    var dummy_vt: @TypeOf(dummy_dev.vt.*) = undefined;
+    dummy_vt.kind = .metal;
+    dummy_dev.vt = &dummy_vt;
+    var dummy_cache: qs.PipelineCache = undefined;
+    const qkv4 = makeDummyTensor(&.{ 1, 4, graphs.SUPPORTED_QKV_STRIDE }, .bfloat16, 1);
+    const base_2disp: Verify1DispSplit2DispSpec = .{
+        .qkv = qkv4,
+        .x_in = makeDummyTensor(&.{ 1, 4, SUPPORTED_K_DIM }, .bfloat16, 2),
+        .w_ab = makeDummyTensor(&.{ SUPPORTED_K_DIM, 2 * SUPPORTED_HV }, .bfloat16, 3),
+        .conv_state = makeDummyTensor(&.{ 1, SUPPORTED_CONV_STATE_ROWS, SUPPORTED_CONV_DIM }, .bfloat16, 4),
+        .state_in = makeDummyTensor(&.{ MAX_BATCH, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .bfloat16, 5),
+        .conv_w = makeDummyTensor(&.{ SUPPORTED_CONV_DIM, SUPPORTED_CONV_TAPS }, .bfloat16, 6),
+        .a_log = makeDummyTensor(&.{SUPPORTED_HV}, .bfloat16, 7),
+        .dt_bias = makeDummyTensor(&.{SUPPORTED_HV}, .bfloat16, 8),
+        .q_scale = makeDummyTensor(&.{1}, .bfloat16, 9),
+        .k_scale = makeDummyTensor(&.{1}, .bfloat16, 10),
+        .z_buf = qkv4,
+        .norm_w = makeDummyTensor(&.{SUPPORTED_DV}, .bfloat16, 11),
+        .y_scratch = makeDummyTensor(&.{ 4, SUPPORTED_HV, SUPPORTED_DV }, .bfloat16, 12),
+        .x_rot = makeDummyTensor(&.{ 4, SUPPORTED_ROW_DIM }, .bfloat16, 13),
+        .pk = makeDummyTensor(&.{ 1, 4, SUPPORTED_HK, SUPPORTED_DK }, .float32, 14),
+        .pv = makeDummyTensor(&.{ 1, 4, SUPPORTED_HV, SUPPORTED_DV }, .float32, 15),
+        .pg = makeDummyTensor(&.{ 1, 4, SUPPORTED_HV, 2 }, .float32, 16),
+        .conv_in = makeDummyTensor(&.{ 1, SUPPORTED_CONV_STATE_ROWS + 4, SUPPORTED_CONV_DIM }, .bfloat16, 17),
+        .conv_out = makeDummyTensor(&.{ 1, SUPPORTED_CONV_STATE_ROWS, SUPPORTED_CONV_DIM }, .bfloat16, 18),
+        .state_out = makeDummyTensor(&.{ MAX_BATCH, SUPPORTED_HV, SUPPORTED_DV, SUPPORTED_DK }, .bfloat16, 19),
+        .z_off = graphs.SUPPORTED_Z_OFF,
+    };
+
+    var bad_zoff = base_2disp;
+    bad_zoff.z_off = 123;
+    try std.testing.expectError(error.InvalidShape, encodeVerify1DispSplit2Disp(dummy_dev, &dummy_cache, &dummy_enc, bad_zoff));
+
+    var bad_eps = base_2disp;
+    bad_eps.eps = -1.0;
+    try std.testing.expectError(error.InvalidShape, encodeVerify1DispSplit2Disp(dummy_dev, &dummy_cache, &dummy_enc, bad_eps));
+
+    var bad_xrot = base_2disp;
+    bad_xrot.x_rot = qs.Tensor.initContiguous(@ptrFromInt(13 * 4096), 2, null, &.{ 4, SUPPORTED_ROW_DIM }, .bfloat16) catch unreachable;
+    try std.testing.expectError(error.InvalidShape, encodeVerify1DispSplit2Disp(dummy_dev, &dummy_cache, &dummy_enc, bad_xrot));
 }
