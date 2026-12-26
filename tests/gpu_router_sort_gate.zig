@@ -563,7 +563,6 @@ fn verifyRouterSoftmaxRow(
     row: table.DispatchRow,
     comptime run_timing: bool,
     speed_gate: *harness.SpeedGate,
-    timed_rows: *usize,
 ) !void {
     try verifyAllKitRouterSources();
     const sp = row.router_softmax orelse return error.MissingRouterSoftmaxSpec;
@@ -813,7 +812,6 @@ fn verifyRouterSoftmaxRow(
                 .grid = shape.grid,
                 .tg = shape.tg,
             }, Arm.encOld, Arm.encNew, &.{}, .{});
-            timed_rows.* += 1;
         } else {
             std.debug.print(
                 "  [RS-0ULP] L{d:<4} {s:<38} M={d:<3} cnt={d:<5} oracle=OK guard=OK mismatches=0 PASS\n",
@@ -1078,7 +1076,6 @@ fn verifyGroupSmallMHybridCase(
     run_mutant: bool,
     comptime run_timing: bool,
     speed_gate: ?*harness.SpeedGate,
-    timed_rows: ?*usize,
     label: []const u8,
     route_branches: *harness.BranchTracker(harness.RouteIndsBranch),
 ) !void {
@@ -1274,7 +1271,6 @@ fn verifyGroupSmallMHybridCase(
             .grid = grid,
             .tg = tg,
         }, Arm.encOld, Arm.encNew, &.{}, .{});
-        timed_rows.?.* += 1;
     } else {
         std.debug.print(
             "  [RS-0ULP] L{d:<4} {s:<38} {s:<9} P={d:<4} active={d:<3} hot={d:<2}/{d:<2} oracle=OK guard=OK mis=0 PASS\n",
@@ -1289,7 +1285,6 @@ fn verifyGroupSmallMHybridRow(
     row: table.DispatchRow,
     comptime run_timing: bool,
     speed_gate: *harness.SpeedGate,
-    timed_rows: *usize,
 ) !void {
     _ = row.v2_graph orelse return error.MissingV2Graph;
     var arena = try ctx.createArena(16 * 1024 * 1024);
@@ -1309,7 +1304,6 @@ fn verifyGroupSmallMHybridRow(
             !mut_done,
             run_timing,
             if (run_timing) speed_gate else null,
-            if (run_timing) timed_rows else null,
             "recorded",
             &route_branches,
         );
@@ -1331,7 +1325,6 @@ fn verifyGroupSmallMHybridRow(
             0,
             false,
             false,
-            null,
             null,
             "synth",
             &route_branches,
@@ -1356,25 +1349,47 @@ pub fn runRouterSortPerRowVerification(comptime run_timing: bool) !void {
     try verifyStockTies(&ctx);
 
     var checked: usize = 0;
-    var timed_rows: usize = 0;
+    var visited_timed_shapes: usize = 0;
     var speed_gate: harness.SpeedGate = .{};
     for (table.ROWS) |row| {
         if (row.v2_graph == null) continue;
         switch (row.family) {
             .moe_router_softmax => {
-                try verifyRouterSoftmaxRow(allocator, &ctx, row, run_timing, &speed_gate, &timed_rows);
+                try verifyRouterSoftmaxRow(allocator, &ctx, row, run_timing, &speed_gate);
+                visited_timed_shapes += row.shapes.len;
                 checked += 1;
             },
             .moe_group_small_m_hybrid => {
-                try verifyGroupSmallMHybridRow(allocator, &ctx, row, run_timing, &speed_gate, &timed_rows);
+                try verifyGroupSmallMHybridRow(allocator, &ctx, row, run_timing, &speed_gate);
+                for (row.shapes) |sh| {
+                    if (sh.count > 0) visited_timed_shapes += 1;
+                }
                 checked += 1;
             },
             else => {},
         }
     }
+    const EXPECTED_ROUTER_SORT_ROWS: usize = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var n: usize = 0;
+        for (table.ROWS) |row| {
+            if (row.v2_graph == null) continue;
+            switch (row.family) {
+                .moe_router_softmax => n += row.shapes.len,
+                .moe_group_small_m_hybrid => {
+                    for (row.shapes) |sh| {
+                        if (sh.count > 0) n += 1;
+                    }
+                },
+                else => {},
+            }
+        }
+        break :blk n;
+    };
     try std.testing.expectEqual(@as(usize, 3), checked);
+    try harness.expectVisitedShapes(EXPECTED_ROUTER_SORT_ROWS, visited_timed_shapes);
     if (run_timing) {
-        try speed_gate.finish(timed_rows, "router_sort");
+        try speed_gate.finish(EXPECTED_ROUTER_SORT_ROWS, "router_sort");
         try harness.doneSpeedGate();
         speed_done = true;
     } else {

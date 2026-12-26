@@ -47,22 +47,51 @@ case "$cfg0" in
 esac
 echo "PASS T0: warm cache populated and unchanged rebuild hit step cache"
 
+# Assert that `zig build test` fails on the exact expected test step and error
+# without depending on parallel step completion/stderr interleaving order.
+assert_test_fail() {
+  local label="$1"
+  local step_name="$2"
+  local expected_err="$3"
+  local log_file="$TMP_REAL/${label}.txt"
+  local rc=0
+  set +e
+  zig build test --summary all > "$log_file" 2>&1
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    echo "FAIL ${label}: expected ${step_name} to fail with ${expected_err}, but zig build test passed" >&2
+    exit 1
+  fi
+  if ! grep -Eq "run test ${step_name} .*fail" "$log_file"; then
+    echo "FAIL ${label}: expected failing step 'run test ${step_name}', got:" >&2
+    grep -E "run test |Build Summary|error:|FAIL:" "$log_file" | tail -n 30 >&2 || tail -n 30 "$log_file" >&2
+    exit 1
+  fi
+  if grep -Fq "$expected_err" "$log_file"; then
+    return 0
+  fi
+  # Under parallel `--listen=-` execution, Zig 0.17.1 Step.Run can process
+  # `.test_results` on stdout before draining the child's stderr pipe
+  # ("failed without output"). Re-run with `-j1` on the same warm cache to
+  # verify the exact error deterministically without masking wrong errors.
+  local log_j1="$TMP_REAL/${label}_j1.txt"
+  local rc_j1=0
+  set +e
+  zig build test -j1 --summary all > "$log_j1" 2>&1
+  rc_j1=$?
+  set -e
+  if [ "$rc_j1" -eq 0 ] || ! grep -Fq "$expected_err" "$log_j1"; then
+    echo "FAIL ${label}: expected ${expected_err} from ${step_name}, got:" >&2
+    grep -E "run test |Build Summary|error:|FAIL:" "$log_j1" | tail -n 30 >&2 || tail -n 30 "$log_j1" >&2
+    exit 1
+  fi
+}
+
 # ── T1: Warm cache + add unlisted MLX .qkh.hpp under groups/ turns red ───────
 probe_mlx="$WORK/groups/nax_bf16/kernels/unlisted_mlx_probe.qkh.hpp"
 printf '// port of qmv_fast_impl with 0x00f0 mask\n' > "$probe_mlx"
-set +e
-out_t1="$(zig build test 2>&1)"
-rc_t1=$?
-set -e
-if [ "$rc_t1" -eq 0 ]; then
-  echo "FAIL T1: adding unlisted MLX kernel under groups/ passed with warm cache" >&2
-  exit 1
-fi
-if ! grep -Fq "UnclassifiedMlxReference" <<<"$out_t1"; then
-  echo "FAIL T1: expected UnclassifiedMlxReference, got:" >&2
-  tail -n 20 <<<"$out_t1" >&2
-  exit 1
-fi
+assert_test_fail "T1" "digests" "UnclassifiedMlxReference"
 rm -f "$probe_mlx"
 zig build test
 echo "PASS T1: warm cache caught added unlisted MLX kernel under groups/ and recovered on delete"
@@ -70,19 +99,7 @@ echo "PASS T1: warm cache caught added unlisted MLX kernel under groups/ and rec
 # ── T2: Warm cache + add unlisted .metal under src/ turns digests red ────────
 probe_metal="$WORK/src/qmm/unlisted_probe.metal"
 printf 'kernel void unlisted_probe() {}\n' > "$probe_metal"
-set +e
-out_t2="$(zig build test 2>&1)"
-rc_t2=$?
-set -e
-if [ "$rc_t2" -eq 0 ]; then
-  echo "FAIL T2: adding unlisted .metal under src/ passed with warm cache" >&2
-  exit 1
-fi
-if ! grep -Fq "KernelFileUnlisted" <<<"$out_t2"; then
-  echo "FAIL T2: expected KernelFileUnlisted, got:" >&2
-  tail -n 20 <<<"$out_t2" >&2
-  exit 1
-fi
+assert_test_fail "T2" "digests" "KernelFileUnlisted"
 rm -f "$probe_metal"
 zig build test
 echo "PASS T2: warm cache caught added unlisted .metal under src/ and recovered on delete"
@@ -90,19 +107,7 @@ echo "PASS T2: warm cache caught added unlisted .metal under src/ and recovered 
 # ── T3: Warm cache + add atomic_float .qkh.hpp under groups/ turns red ───────
 probe_atomic="$WORK/groups/nax_int8/kernels/bad_atomic_probe.qkh.hpp"
 printf 'struct Bad { atomic_float acc; };\n' > "$probe_atomic"
-set +e
-out_t3="$(zig build test 2>&1)"
-rc_t3=$?
-set -e
-if [ "$rc_t3" -eq 0 ]; then
-  echo "FAIL T3: adding atomic_float kernel under groups/ passed with warm cache" >&2
-  exit 1
-fi
-if ! grep -Fq "NondeterministicFloatAtomicForbidden" <<<"$out_t3"; then
-  echo "FAIL T3: expected NondeterministicFloatAtomicForbidden, got:" >&2
-  tail -n 20 <<<"$out_t3" >&2
-  exit 1
-fi
+assert_test_fail "T3" "turbonax-no-float-atomics-test" "NondeterministicFloatAtomicForbidden"
 rm -f "$probe_atomic"
 zig build test
 echo "PASS T3: warm cache caught added atomic_float kernel under groups/ and recovered on delete"
@@ -121,19 +126,7 @@ case "$cfg_before_edit" in
     fi
     ;;
 esac
-set +e
-out_t4="$(zig build test 2>&1)"
-rc_t4=$?
-set -e
-if [ "$rc_t4" -eq 0 ]; then
-  echo "FAIL T4: removing Apple Inc. MIT header in-place passed with warm cache" >&2
-  exit 1
-fi
-if ! grep -Fq "MissingMlxAttributionHeader" <<<"$out_t4"; then
-  echo "FAIL T4: expected MissingMlxAttributionHeader, got:" >&2
-  tail -n 20 <<<"$out_t4" >&2
-  exit 1
-fi
+assert_test_fail "T4" "digests" "MissingMlxAttributionHeader"
 cp "$TMP_REAL/loaders.orig" "$target_hdr"
 zig build test
 echo "PASS T4: in-place header removal turned attribution red and recovered on restore"
