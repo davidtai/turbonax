@@ -32,8 +32,8 @@
 //! Non-circular v1 provenance:
 //!   - Families A, B, D compile verbatim in-tree `src/hint4l/moe.metal`, `src/qwen4/epilogue.metal`,
 //!     and `src/w8a8/hint8_decode.metal`.
-//!   - Family C extracts verbatim Metal sources from `-Dv1-dflash2=<dflash2.zig>` and
-//!     `-Dv1-draft-overlap=<draft_overlap.zig>` pinned to the served plugin revision (14487ec6),
+//!   - Family C embeds the 16 verbatim v1 Metal shader snippets extracted from the served
+//!     14487ec6 reference (`tests/data/v1_dflash2_14487ec6/`), each SHA-256 verified at runtime.
 //!     verifying both SHA-256 digests and failing closed if missing or altered.
 
 const std = @import("std");
@@ -50,13 +50,51 @@ const v1_hint4l_moe_zig = @embedFile("v1_hint4l_moe_zig");
 const v1_epilogue_src = @embedFile("v1_epilogue_metal");
 const v1_hint8_decode_src = @embedFile("v1_hint8_decode_metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
-const v1_dflash2_zig = @embedFile("v1_dflash2_zig");
-const v1_draft_overlap_zig = @embedFile("v1_draft_overlap_zig");
 const served_dispatches_tsv = @embedFile("data/qwen4-served-dispatches.tsv");
 
-// Served plugin revision 14487ec6 digests (matches tests/data/qwen4-served-dispatches.tsv header)
-const PINNED_DFLASH2_SHA256 = "6fe27c1ab8af7634ec4c8b70482fa142bf90518e91cf01b32a8227e01d438265";
-const PINNED_DRAFT_OVERLAP_SHA256 = "02a2d4e5b1916add257debae567362bd7885c9bae395c4d202bdbad63acbda32";
+// Verbatim v1 Metal shader snippets from served reference revision 14487ec6
+// (matches tests/data/qwen4-served-dispatches.tsv header; zero external flags required).
+const v1_df_dyn_conv_v2 = @embedFile("data/v1_dflash2_14487ec6/dyn_conv_v2.metal");
+const v1_df_qk_norm_rope_hdr = @embedFile("data/v1_dflash2_14487ec6/qk_norm_rope_hdr.metal");
+const v1_df_qk_norm_rope_mid = @embedFile("data/v1_dflash2_14487ec6/qk_norm_rope_mid.metal");
+const v1_df_qk_norm_rope_tail = @embedFile("data/v1_dflash2_14487ec6/qk_norm_rope_tail.metal");
+const v1_df_k_norm_rope_pos = @embedFile("data/v1_dflash2_14487ec6/k_norm_rope_pos.metal");
+const v1_df_k_norm_rope_body = @embedFile("data/v1_dflash2_14487ec6/k_norm_rope_body.metal");
+const v1_df_swiglu = @embedFile("data/v1_dflash2_14487ec6/swiglu.metal");
+const v1_df_sdpa_pro = @embedFile("data/v1_dflash2_14487ec6/sdpa_pro.metal");
+const v1_df_sdpa_body = @embedFile("data/v1_dflash2_14487ec6/sdpa_body.metal");
+const v1_df_sdpa_epi_sp = @embedFile("data/v1_dflash2_14487ec6/sdpa_epi_sp.metal");
+const v1_df_sdpa_epi_mp = @embedFile("data/v1_dflash2_14487ec6/sdpa_epi_mp.metal");
+const v1_df_attn_merge = @embedFile("data/v1_dflash2_14487ec6/attn_merge.metal");
+const v1_df_edges_probs = @embedFile("data/v1_dflash2_14487ec6/edges_probs.metal");
+const v1_df_scatter_probs = @embedFile("data/v1_dflash2_14487ec6/scatter_probs.metal");
+const v1_df_sampled_select = @embedFile("data/v1_dflash2_14487ec6/sampled_select.metal");
+const v1_df_verdict = @embedFile("data/v1_dflash2_14487ec6/verdict.metal");
+
+const V1Dflash2Pin = struct {
+    name: []const u8,
+    bytes: []const u8,
+    sha256_hex: [64]u8,
+};
+
+const V1_DFLASH2_14487EC6_PINS = [_]V1Dflash2Pin{
+    .{ .name = "dyn_conv_v2.metal", .bytes = v1_df_dyn_conv_v2, .sha256_hex = "3ecc2cf8b9aa1962caaca8dfeac3584c9f02d74e67a2ec2e2e7c3d68bfe580c1".* },
+    .{ .name = "qk_norm_rope_hdr.metal", .bytes = v1_df_qk_norm_rope_hdr, .sha256_hex = "640e70bab137a3037394a2e711e384c3768fe37c4be2092e45cfb8b74aff8005".* },
+    .{ .name = "qk_norm_rope_mid.metal", .bytes = v1_df_qk_norm_rope_mid, .sha256_hex = "d848c5e86eeb5208e5213c6b9844c8b9ab22ac5386b71f474b4e7ce0584d66e5".* },
+    .{ .name = "qk_norm_rope_tail.metal", .bytes = v1_df_qk_norm_rope_tail, .sha256_hex = "c1322bfd8011131fb96c4dc7a87876e08f4e99faaa60fb71a8acaafb0e492209".* },
+    .{ .name = "k_norm_rope_pos.metal", .bytes = v1_df_k_norm_rope_pos, .sha256_hex = "38e8c255cfd58747ea18e2baa4367377b4344d66faa4433ec21f6da7ef12f01e".* },
+    .{ .name = "k_norm_rope_body.metal", .bytes = v1_df_k_norm_rope_body, .sha256_hex = "d1fd4d154c74e13aad43f8603876ed42d5f5aba1964ffaffdcb1b15709fc6563".* },
+    .{ .name = "swiglu.metal", .bytes = v1_df_swiglu, .sha256_hex = "c2c2feed27750e82c09c2f1e6fec1b3cc88a966c4f6fb6f4eddd8a4b084621cf".* },
+    .{ .name = "sdpa_pro.metal", .bytes = v1_df_sdpa_pro, .sha256_hex = "c6b8610204d489c324f2c0395e53ffe3dc633f3cc29996f70e5df7c63ea153f9".* },
+    .{ .name = "sdpa_body.metal", .bytes = v1_df_sdpa_body, .sha256_hex = "bc0c4e3e7c46df68c3a2416cf302888dc937e11c4418a3cf35ca4547f4e3d33e".* },
+    .{ .name = "sdpa_epi_sp.metal", .bytes = v1_df_sdpa_epi_sp, .sha256_hex = "8d5487ca274db391482aaab3627b49ef057c4f095cdc3dc3946ee7d66fac8b5d".* },
+    .{ .name = "sdpa_epi_mp.metal", .bytes = v1_df_sdpa_epi_mp, .sha256_hex = "3cc24168854c9345c7f3bd073de804786156fbd331e7b740d583c38b0c628d2a".* },
+    .{ .name = "attn_merge.metal", .bytes = v1_df_attn_merge, .sha256_hex = "55b2b81c10fe89de844b53b00a91fcba62e5d705719bd5526c92f0502d59d7c6".* },
+    .{ .name = "edges_probs.metal", .bytes = v1_df_edges_probs, .sha256_hex = "0f65c3b1ba555f98e4be7ef10c31ace2dce8f1f9dae8cad4ea6c8c892994c97b".* },
+    .{ .name = "scatter_probs.metal", .bytes = v1_df_scatter_probs, .sha256_hex = "7d14aa75ae67c5fb52dec2eea1fbd23c07cf9a0da782f8353a16a2ee3d97ad36".* },
+    .{ .name = "sampled_select.metal", .bytes = v1_df_sampled_select, .sha256_hex = "5be799823a87fca5436a77739f7a034e45863479d67478f13749a99241e2851d".* },
+    .{ .name = "verdict.metal", .bytes = v1_df_verdict, .sha256_hex = "ab343d6f3b68af693e08da44c22154d1327a030a4c3eb02879ea33406bc8b9a4".* },
+};
 
 const FAMILY_C_EXPECTED_TIMED_ROWS: usize = 394;
 const EXPECTED_TIMED_ROWS: usize = 18 + 10 + FAMILY_C_EXPECTED_TIMED_ROWS + 55; // 477 exact (row, shape) entries (77,175 served calls)
@@ -304,31 +342,21 @@ fn checkExactU16(name: []const u8, v1: []const u16, v2: []const u16) !void {
     }
 }
 
-// ── Verbatim Served Source Provenance Verification (Plugin 14487ec6) ──
+// ── Verbatim Served Source Provenance Verification (14487ec6) ──
 
 fn verifyServedPluginDigests() !void {
-    if (v1_dflash2_zig.len == 0) {
-        std.debug.print("[PR15-GATE] FAIL: MissingV1Dflash2Source — pass -Dv1-dflash2=<dflash2.zig>\n", .{});
-        return error.MissingV1Dflash2Source;
-    }
-    var d1: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(v1_dflash2_zig, &d1, .{});
-    const h1 = std.fmt.bytesToHex(d1, .lower);
-    if (!std.mem.eql(u8, &h1, PINNED_DFLASH2_SHA256)) {
-        std.debug.print("[PR15-GATE] FAIL: V1Dflash2DigestMismatch got={s} want={s}\n", .{ h1, PINNED_DFLASH2_SHA256 });
-        return error.V1Dflash2DigestMismatch;
-    }
-
-    if (v1_draft_overlap_zig.len == 0) {
-        std.debug.print("[PR15-GATE] FAIL: MissingV1DraftOverlapSource — pass -Dv1-draft-overlap=<draft_overlap.zig>\n", .{});
-        return error.MissingV1DraftOverlapSource;
-    }
-    var d2: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(v1_draft_overlap_zig, &d2, .{});
-    const h2 = std.fmt.bytesToHex(d2, .lower);
-    if (!std.mem.eql(u8, &h2, PINNED_DRAFT_OVERLAP_SHA256)) {
-        std.debug.print("[PR15-GATE] FAIL: V1DraftOverlapDigestMismatch got={s} want={s}\n", .{ h2, PINNED_DRAFT_OVERLAP_SHA256 });
-        return error.V1DraftOverlapDigestMismatch;
+    for (V1_DFLASH2_14487EC6_PINS) |pin| {
+        if (pin.bytes.len == 0) {
+            std.debug.print("[PR15-GATE] FAIL: MissingV1Dflash2Source ({s})\n", .{pin.name});
+            return error.MissingV1Dflash2Source;
+        }
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(pin.bytes, &digest, .{});
+        const got = std.fmt.bytesToHex(digest, .lower);
+        if (!std.mem.eql(u8, &got, &pin.sha256_hex)) {
+            std.debug.print("[PR15-GATE] FAIL: V1Dflash2DigestMismatch ({s}) got={s} want={s}\n", .{ pin.name, got, pin.sha256_hex });
+            return error.V1Dflash2DigestMismatch;
+        }
     }
 }
 
@@ -1307,8 +1335,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
     // 1. DynConv V2 (L38 stage=0, L39 stage=1): served L in {8, 4, 2, 3} + served templates (no L/LB template)
     {
-        const src = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const DYN_CONV_V2_SOURCE:");
-        defer allocator.free(src);
+        const src = v1_df_dyn_conv_v2;
         const DynCase = struct { l: u32, calls: u64, s0_tag: []const u8, s1_tag: []const u8 };
         const cases = [_]DynCase{
             .{ .l = 8, .calls = 3612, .s0_tag = "L38_dyn_s0_l8", .s1_tag = "L39_dyn_s1_l8" },
@@ -1469,14 +1496,8 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
     // 2. KV Norm+RoPE (L24): ALL 16 served B values at exact counts (sum = 8,977)
     {
-        const hdr_part = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const int B_len = pos_arr_shape[0];\n    else");
-        defer allocator.free(hdr_part);
         const pos_part = "const int pos = pos_arr[0] + t;\n";
-        const mid_part = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "return header ++ \"\\n\" ++");
-        defer allocator.free(mid_part);
-        const tail_part = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "++ \"\\n\" ++ pos_decl ++ \"\\n\" ++");
-        defer allocator.free(tail_part);
-        const src = try std.fmt.allocPrint(allocator, "{s}\n{s}\n{s}\n{s}\n", .{ hdr_part, mid_part, pos_part, tail_part });
+        const src = try std.fmt.allocPrint(allocator, "{s}\n{s}\n{s}\n{s}\n", .{ v1_df_qk_norm_rope_hdr, v1_df_qk_norm_rope_mid, pos_part, v1_df_qk_norm_rope_tail });
         defer allocator.free(src);
 
         const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.kv_norm_rope_bundle);
@@ -1603,11 +1624,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
     // 3. QKV Norm+RoPE (L65): served Q in {8, 4, 2, 3} with served templates (no B template)
     {
-        const p_part = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const float pos = float(pos_arr[bi] + t);\n    else");
-        defer allocator.free(p_part);
-        const b_part = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const float pos = float(pos_arr[0] + t);\n    ;\n\n    const body =");
-        defer allocator.free(b_part);
-        const src = try std.fmt.allocPrint(allocator, "{s}\n{s}\n", .{ p_part, b_part });
+        const src = try std.fmt.allocPrint(allocator, "{s}\n{s}\n", .{ v1_df_k_norm_rope_pos, v1_df_k_norm_rope_body });
         defer allocator.free(src);
 
         const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.qkv_norm_rope_bundle);
@@ -1729,8 +1746,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
     // 4. SwiGLU (L66): served B in {8, 4, 2, 3} with served templates (no B template)
     {
-        const src = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const DFLASH_SWIGLU_SOURCE:");
-        defer allocator.free(src);
+        const src = v1_df_swiglu;
         const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.swiglu_bundle);
         const SwCase = struct { b: u32, calls: u64, tag: []const u8 };
         const sw_cases = [_]SwCase{
@@ -1814,20 +1830,11 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
     // 5. Split-K Attention Part (L64 + L371 SP) & Merge (L63): ALL 10 served (Q, splits) + splits=1 SP
     {
-        const p_pro = try extractZigMultilineAfter(allocator, v1_dflash2_zig, ".single, .single_dep =>");
-        defer allocator.free(p_pro);
-        const p_body = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const body =");
-        defer allocator.free(p_body);
-        const p_epi_sp = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const epilogue = if (single_pass) (if (is_batch)\n        \\\\\n        \\\\if (row_ok) {\n        \\\\  const size_t at = (size_t(bi) * Q_LEN + size_t(fm)) * HQ + head;\n        \\\\  const bool has_s = row_sum > 0.0f;\n        \\\\  for (int db = 0; db < D / 8; ++db) {\n        \\\\    const float o0 = acc[db].thread_elements()[0];\n        \\\\    const float o1 = acc[db].thread_elements()[1];\n        \\\\    out[at * D + db * 8 + fn] = T(has_s ? (o0 / row_sum) : 0.0f);\n        \\\\    out[at * D + db * 8 + fn + 1] = T(has_s ? (o1 / row_sum) : 0.0f);\n        \\\\  }\n        \\\\}\n    else");
-        defer allocator.free(p_epi_sp);
-        const p_epi_mp = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const size_t at = ((size_t(split) * size_t(q_shape[0]) + size_t(bi)) * Q_LEN + size_t(fm)) * HQ + head;\n        \\\\  for (int db = 0; db < D / 8; ++db) {\n        \\\\    part[at * D + db * 8 + fn] = acc[db].thread_elements()[0];\n        \\\\    part[at * D + db * 8 + fn + 1] = acc[db].thread_elements()[1];\n        \\\\  }\n        \\\\  if (fn == 0) {\n        \\\\    ml[at * 2] = row_max;\n        \\\\    ml[at * 2 + 1] = row_sum;\n        \\\\  }\n        \\\\}\n    else");
-        defer allocator.free(p_epi_mp);
-        const src_mp = try std.fmt.allocPrint(allocator, "{s}\n{s}\n{s}\n", .{ p_pro, p_body, p_epi_mp });
+        const src_mp = try std.fmt.allocPrint(allocator, "{s}\n{s}\n{s}\n", .{ v1_df_sdpa_pro, v1_df_sdpa_body, v1_df_sdpa_epi_mp });
         defer allocator.free(src_mp);
-        const src_sp = try std.fmt.allocPrint(allocator, "{s}\n{s}\n{s}\n", .{ p_pro, p_body, p_epi_sp });
+        const src_sp = try std.fmt.allocPrint(allocator, "{s}\n{s}\n{s}\n", .{ v1_df_sdpa_pro, v1_df_sdpa_body, v1_df_sdpa_epi_sp });
         defer allocator.free(src_sp);
-        const src_merge = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const DFLASH_ATTN_MERGE_SOURCE:");
-        defer allocator.free(src_merge);
+        const src_merge = v1_df_attn_merge;
 
         const pso_part = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_bundle);
         const pso_sp = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_sp_bundle);
@@ -2175,8 +2182,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
         // 6a. L117 edges_probs: ALL 4 served R values {7, 1, 2, 3} (sum = 369) + TRUE_MASS=1 parity
         {
-            const src = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const DFLASH_EDGES_PROBS_SOURCE:");
-            defer allocator.free(src);
+            const src = v1_df_edges_probs;
             const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.edges_probs_bundle);
             const EdgeCase = struct { r: u32, calls: u64, tag: []const u8 };
             const edge_cases = [_]EdgeCase{
@@ -2305,8 +2311,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
         // 6b. L172 scatter_probs: ALL 4 served row counts {3, 2, 1, 7} (sum = 112), V=248320
         {
-            const src = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const DFLASH_SCATTER_PROBS_SOURCE:");
-            defer allocator.free(src);
+            const src = v1_df_scatter_probs;
             const vocab_s: u32 = 248320;
             const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.scatter_probs_bundle);
             const ScCase = struct { rows: u32, calls: u64, tag: []const u8 };
@@ -2395,8 +2400,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
         // 6c. L174 sampled_select: ALL 3 served EFF values {3, 1, 2} (sum = 110) + batch=2 per-row seeds + all filters
         {
-            const src = try extractZigMultilineAfter(allocator, v1_dflash2_zig, "const DFLASH_SAMPLED_SELECT_SOURCE:");
-            defer allocator.free(src);
+            const src = v1_df_sampled_select;
             const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.sampled_select_bundle);
 
             const SelCase = struct { batch: u32, eff: u32, top_k: u32, top_p: f32, min_p: f32, softcap: f32, tm: bool, calls: u64, tag: []const u8 };
@@ -2648,8 +2652,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
         // 6d. Overlap Verdict (`msv_q4dflash2_overlap_verdict`, ALL 330 served (W,P,Q) tuples from TSV, 1,021 calls)
         {
-            const src = try extractZigMultilineAfter(allocator, v1_draft_overlap_zig, "const VERDICT_SOURCE:");
-            defer allocator.free(src);
+            const src = v1_df_verdict;
             const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.overlap_verdict_bundle);
 
             const ov_cases = try parseOverlapServedCases(allocator);

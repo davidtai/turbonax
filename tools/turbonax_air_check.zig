@@ -3687,7 +3687,7 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/nax_int8/kernels/moe_group_small_m_core.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_group_small_m_hybrid_core.qkh.hpp", .max_calls = 6, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_route_b256_core.qkh.hpp", .max_calls = 9, .reason = "existing integer min; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/nax_int8/kernels/moe_route_par_core.qkh.hpp", .max_calls = 6, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_route_par_core.qkh.hpp", .max_calls = 11, .reason = "integer-only uint tile/count min/max (5 added in #153 at :139/:148/:158/:268-269/:402-403, no float logits)" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_router_prefill_i8_core.qkh.hpp", .max_calls = 26, .reason = "Family 7: router top-K" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_router_softmax_core.qkh.hpp", .max_calls = 17, .reason = "Family 7: router top-K" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },

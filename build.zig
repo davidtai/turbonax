@@ -532,8 +532,6 @@ pub fn build(b: *std.Build) void {
         });
     };
     const v1_kit_dir = b.option([]const u8, "v1-kit", "Optional local path to the pinned mlx_serve_kit directory for offline GDN L16 decode_replay gating (SHA-256 verified against kit digests.txt)");
-    const v1_dflash2_path_opt = b.option([]const u8, "v1-dflash2", "Path to verbatim served v1 dflash2.zig for PR #15 DFlash2 GPU parity/gate (SHA-256 verified)");
-    const v1_draft_overlap_path_opt = b.option([]const u8, "v1-draft-overlap", "Path to verbatim served v1 draft_overlap.zig for PR #15 overlap_verdict GPU parity/gate (SHA-256 verified)");
 
     const pr1_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_served_dispatch_gate.zig"),
@@ -1219,16 +1217,7 @@ pub fn build(b: *std.Build) void {
     gpu_issue38_parity_step.dependOn(&run_issue38_parity.step);
 
     // PR #15 DFlash2 + M=4..8 MoE + GDN linear/tree verify + Q2 LM-head GPU gate
-    const v1_dflash2_wf = b.addWriteFiles();
-    const v1_dflash2_lazy: std.Build.LazyPath = if (v1_dflash2_path_opt) |p|
-        .{ .cwd_relative = p }
-    else
-        v1_dflash2_wf.add("empty_dflash2.zig", "");
-    const v1_draft_overlap_lazy: std.Build.LazyPath = if (v1_draft_overlap_path_opt) |p|
-        .{ .cwd_relative = p }
-    else
-        v1_dflash2_wf.add("empty_draft_overlap.zig", "");
-
+    // (100% self-contained: verbatim served 14487ec6 Metal snippets are SHA-256 pinned in tests/data/v1_dflash2_14487ec6/)
     const pr15_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_pr15_dflash2_verify_gate.zig"),
         .target = target,
@@ -1247,8 +1236,6 @@ pub fn build(b: *std.Build) void {
     pr15_gate_mod.addAnonymousImport("v1_epilogue_metal", .{ .root_source_file = b.path("src/qwen4/epilogue.metal") });
     pr15_gate_mod.addAnonymousImport("v1_hint8_decode_metal", .{ .root_source_file = b.path("src/w8a8/hint8_decode.metal") });
     pr15_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("src/mpp.metal") });
-    pr15_gate_mod.addAnonymousImport("v1_dflash2_zig", .{ .root_source_file = v1_dflash2_lazy });
-    pr15_gate_mod.addAnonymousImport("v1_draft_overlap_zig", .{ .root_source_file = v1_draft_overlap_lazy });
 
     const pr15_parity_test = addStrictTest(b, .{
         .name = "turbonax-pr15-dflash2-verify-parity",
