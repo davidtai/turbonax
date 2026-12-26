@@ -1319,40 +1319,46 @@ pub fn runRouterSortPerRowVerification(comptime run_timing: bool) !void {
     try verifyStockTies(&ctx);
 
     var checked: usize = 0;
+    var visited_timed_shapes: usize = 0;
     var speed_gate: harness.SpeedGate = .{};
     for (table.ROWS) |row| {
         if (row.v2_graph == null) continue;
         switch (row.family) {
             .moe_router_softmax => {
                 try verifyRouterSoftmaxRow(allocator, &ctx, row, run_timing, &speed_gate);
+                visited_timed_shapes += row.shapes.len;
                 checked += 1;
             },
             .moe_group_small_m_hybrid => {
                 try verifyGroupSmallMHybridRow(allocator, &ctx, row, run_timing, &speed_gate);
+                for (row.shapes) |sh| {
+                    if (sh.count > 0) visited_timed_shapes += 1;
+                }
                 checked += 1;
             },
             else => {},
         }
     }
-    try std.testing.expectEqual(@as(usize, 3), checked);
-    if (run_timing) {
-        const EXPECTED_ROUTER_SORT_ROWS: usize = comptime blk: {
-            @setEvalBranchQuota(200_000);
-            var n: usize = 0;
-            for (table.ROWS) |row| {
-                if (row.v2_graph == null) continue;
-                switch (row.family) {
-                    .moe_router_softmax => n += row.shapes.len,
-                    .moe_group_small_m_hybrid => {
-                        for (row.shapes) |sh| {
-                            if (sh.count > 0) n += 1;
-                        }
-                    },
-                    else => {},
-                }
+    const EXPECTED_ROUTER_SORT_ROWS: usize = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var n: usize = 0;
+        for (table.ROWS) |row| {
+            if (row.v2_graph == null) continue;
+            switch (row.family) {
+                .moe_router_softmax => n += row.shapes.len,
+                .moe_group_small_m_hybrid => {
+                    for (row.shapes) |sh| {
+                        if (sh.count > 0) n += 1;
+                    }
+                },
+                else => {},
             }
-            break :blk n;
-        };
+        }
+        break :blk n;
+    };
+    try std.testing.expectEqual(@as(usize, 3), checked);
+    try std.testing.expectEqual(EXPECTED_ROUTER_SORT_ROWS, visited_timed_shapes);
+    if (run_timing) {
         try speed_gate.finish(EXPECTED_ROUTER_SORT_ROWS, "router_sort");
         try harness.doneSpeedGate();
         speed_done = true;

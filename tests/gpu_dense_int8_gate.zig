@@ -778,6 +778,7 @@ pub fn runDenseInt8PerRowVerification(comptime run_timing: bool) !void {
 
     var speed_gate: harness.SpeedGate = .{};
     var rows_tested: usize = 0;
+    var visited_shapes: usize = 0;
 
     std.debug.print("\n=== TurboNAX PR #2 Dense INT8 Served-Dispatch Verification (17 rows; {s}) ===\n", .{
         if (run_timing) "0-ULP + standard per-row speed gate" else "0-ULP Parity + Edge + Oracle + Mutants",
@@ -845,22 +846,24 @@ pub fn runDenseInt8PerRowVerification(comptime run_timing: bool) !void {
                     row.record_line, row.base_name, sh.m_dim, sh.n_dim, sh.k_dim, sh.count,
                 });
             }
+            visited_shapes += 1;
         }
     }
+    const EXPECTED_DENSE_INT8_ROWS: usize = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var n: usize = 0;
+        for (table.ROWS) |row| {
+            if (row.family == .dense_i8_fold or row.family == .dense_i8_narrow) {
+                n += row.shapes.len;
+            }
+        }
+        break :blk n;
+    };
     try std.testing.expectEqual(@as(usize, 17), rows_tested);
+    try std.testing.expectEqual(EXPECTED_DENSE_INT8_ROWS, visited_shapes);
     try runEdgeCases(allocator, &ctx, &arena);
     try runOracleAndMutants(allocator, &ctx, &arena);
     if (run_timing) {
-        const EXPECTED_DENSE_INT8_ROWS: usize = comptime blk: {
-            @setEvalBranchQuota(200_000);
-            var n: usize = 0;
-            for (table.ROWS) |row| {
-                if (row.family == .dense_i8_fold or row.family == .dense_i8_narrow) {
-                    n += row.shapes.len;
-                }
-            }
-            break :blk n;
-        };
         try speed_gate.finish(EXPECTED_DENSE_INT8_ROWS, "dense_int8");
         try harness.doneSpeedGate();
         speed_done = true;

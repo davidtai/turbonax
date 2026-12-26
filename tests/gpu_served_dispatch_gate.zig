@@ -957,6 +957,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
     var covered_gemv_rows: usize = 0;
     var sum_topk_rows: usize = 0;
     var covered_sum_topk_rows: usize = 0;
+    var visited_timed_shapes: usize = 0;
     var speed_gate: harness.SpeedGate = .{};
 
     for (table.ROWS) |row| {
@@ -1016,7 +1017,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
         }
 
         if (qsa_gate.isQsaFamily(row.family)) {
-            _ = try qsa_gate.runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing, if (run_timing) &speed_gate else null);
+            visited_timed_shapes += try qsa_gate.runQsaRow(allocator, &ctx, &arena, row, v2_id, run_timing, if (run_timing) &speed_gate else null);
             continue;
         }
 
@@ -1169,6 +1170,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                         .{ row.record_line, row.base_name, total_pairs, e_cnt, na_v2, shape.count },
                     );
                 }
+                visited_timed_shapes += 1;
             }
 
             // Synthetic contract-boundary 0-ULP + CPU-oracle verification across full
@@ -1473,6 +1475,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                         .{ row.record_line, row.base_name, m_rows, k_dim, e_cnt, shape.count },
                     );
                 }
+                visited_timed_shapes += 1;
             }
 
             // Synthetic contract-boundary check at `M = ROUTER_MAX_M` (16) against verbatim v1.
@@ -1641,6 +1644,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                         .{ row.record_line, row.base_name, m_rows, inter, shape.count, out_v1.len },
                     );
                 }
+                visited_timed_shapes += 1;
             }
             continue;
         }
@@ -1868,6 +1872,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                         .{ row.record_line, row.base_name, m_tokens, k_out, shape.count, out_v1.len },
                     );
                 }
+                visited_timed_shapes += 1;
             }
             continue;
         }
@@ -1998,6 +2003,7 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
                     .{ row.record_line, row.base_name, m_dim, n_dim, k_dim, shape.count, out_elems },
                 );
             }
+            visited_timed_shapes += 1;
         }
 
         if (row.shape_count_remainder > 0) {
@@ -2008,28 +2014,30 @@ fn runPerRowVerification(comptime run_timing: bool) !void {
         }
     }
 
-    if (run_timing) {
-        const EXPECTED_PR1_TIMED_ROWS: usize = comptime blk: {
-            @setEvalBranchQuota(200_000);
-            var n: usize = 0;
-            for (table.ROWS) |row| {
-                if (row.v2_graph == null) continue;
-                if (qsa_gate.isQsaFamily(row.family)) {
-                    n += row.shapes.len;
-                    continue;
-                }
-                switch (row.family) {
-                    .hint8_gemv,
-                    .moe_swiglu_rot,
-                    .moe_sum_topk_shared,
-                    .moe_group_small_m_desc,
-                    .moe_rot_router_gate,
-                    => n += row.shapes.len,
-                    else => {},
-                }
+    const EXPECTED_PR1_TIMED_ROWS: usize = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var n: usize = 0;
+        for (table.ROWS) |row| {
+            if (row.v2_graph == null) continue;
+            if (qsa_gate.isQsaFamily(row.family)) {
+                n += row.shapes.len;
+                continue;
             }
-            break :blk n;
-        };
+            switch (row.family) {
+                .hint8_gemv,
+                .moe_swiglu_rot,
+                .moe_sum_topk_shared,
+                .moe_group_small_m_desc,
+                .moe_rot_router_gate,
+                => n += row.shapes.len,
+                else => {},
+            }
+        }
+        break :blk n;
+    };
+    try std.testing.expectEqual(EXPECTED_PR1_TIMED_ROWS, visited_timed_shapes);
+
+    if (run_timing) {
         try speed_gate.finish(EXPECTED_PR1_TIMED_ROWS, "PR1-SERVED");
         try harness.doneSpeedGate();
         speed_done = true;

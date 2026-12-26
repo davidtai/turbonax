@@ -994,6 +994,7 @@ fn runAll(do_timing: bool) !void {
     defer if (do_timing and !speed_done) harness.unwindSpeedGate();
 
     var served_gate: harness.SpeedGate = .{};
+    var visited_served_rows: usize = 0;
 
     for (cases) |cs| {
         try runHybridCase(
@@ -1002,6 +1003,7 @@ fn runAll(do_timing: bool) !void {
             &served_gate,
             w1.t, ms1.t, ws1.t, w2.t, ms2.t, ws2.t,
         );
+        if (cs.served) visited_served_rows += 1;
     }
 
     // Also verify raised GROUPED_MAX_M = 16 (M=13..16 grouped S1/S2 0-ULP vs verbatim v1 MODE 17)
@@ -1144,15 +1146,17 @@ fn runAll(do_timing: bool) !void {
         } else {
             std.debug.print("  [GROUPED-PARITY] M={d:2} (raised max_m=16) S1+S2 0-ULP PASS\n", .{gm});
         }
+        visited_served_rows += 1;
     }
+    const EXPECTED_HYBRID_TIMED_ROWS: usize = comptime blk: {
+        var n: usize = grouped_ms.len;
+        for (cases) |cs| {
+            if (cs.served) n += 1;
+        }
+        break :blk n;
+    };
+    try std.testing.expectEqual(EXPECTED_HYBRID_TIMED_ROWS, visited_served_rows);
     if (do_timing) {
-        const EXPECTED_HYBRID_TIMED_ROWS: usize = comptime blk: {
-            var n: usize = grouped_ms.len;
-            for (cases) |cs| {
-                if (cs.served) n += 1;
-            }
-            break :blk n;
-        };
         try served_gate.finish(EXPECTED_HYBRID_TIMED_ROWS, "pr62_hybrid_served_L165_L168");
         try harness.doneSpeedGate();
         speed_done = true;
