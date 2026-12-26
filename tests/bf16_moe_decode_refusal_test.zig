@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+//! BF16 MoE Decode v1-vs-v2 Refusal Parity Host Test (`tests/bf16_moe_decode_refusal_test.zig`).
+//!
+//! Calls v1's split pure-Zig refusal functions (`src/w8a8/bf16_moe_refusal.zig`, called
+//! directly by `src/w8a8/bf16_moe.zig`) and v2's `op_contract.validate()` over identical
+//! boundary grids using the shared `groups/common/refusal_grid.zig` helper.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const oc = qs.op_contract;
+const v1 = @import("v1_bf16_moe_refusal");
+const rg = @import("refusal_grid");
+const nax_bf16 = @import("turbonax_nax_bf16");
+
+fn toOcDt(dt: v1.DType) oc.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        .int8 => .int8,
+        .uint8 => .uint8,
+        .int32 => .int32,
+        .uint32 => .uint32,
+        .other => unreachable,
+    };
+}
+
+fn makeFacts(shape: []const i32, dt: v1.DType, handle: usize) oc.ArgFacts {
+    var dims: [oc.MAX_DIMS]i32 = @splat(0);
+    var strides: [oc.MAX_DIMS]i64 = @splat(0);
+    for (shape, 0..) |d, i| dims[i] = d;
+    if (shape.len > 0) {
+        strides[shape.len - 1] = 1;
+        var i: usize = shape.len - 1;
+        while (i > 0) : (i -= 1) {
+            const next_d: i64 = if (shape[i] > 0) shape[i] else 1;
+            strides[i - 1] = strides[i] * next_d;
+        }
+    }
+    return .{
+        .dtype = toOcDt(dt),
+        .ndim = @intCast(shape.len),
+        .shape = dims,
+        .strides = strides,
+        .buffer_id = handle,
+        .byte_offset = 0,
+    };
+}
+
+fn mkCase(name: []const u8, v1_why: ?[]const u8, v2_res: anytype) rg.GridOutcome {
+    const v2_ok = if (v2_res) |_| true else |_| false;
+    return .{ .name = name, .v1_ok = (v1_why == null), .v2_ok = v2_ok };
+}
+
+test "refusal-parity: bf16_moe S1 & S2 boundary grid" {
+    const bm = nax_bf16.bf16_moe_decode;
+    var cases: [16]rg.GridOutcome = undefined;
+    var n: usize = 0;
+
+    // S1: K at/under/over 256 multiple, inter=1/0, inds u32/i32/i8
+    const s1_specs = [_]struct { name: []const u8, m: i32, k: i32, inter: i32, topk: i32, ind_dt: v1.DType }{
+        .{ .name = "s1_k256_ok", .m = 1, .k = 256, .inter = 1, .topk = 1, .ind_dt = .uint32 },
+        .{ .name = "s1_k255_under", .m = 1, .k = 255, .inter = 8, .topk = 2, .ind_dt = .uint32 },
+        .{ .name = "s1_k257_over", .m = 1, .k = 257, .inter = 8, .topk = 2, .ind_dt = .uint32 },
+        .{ .name = "s1_k512_i32_ok", .m = 2, .k = 512, .inter = 261, .topk = 4, .ind_dt = .int32 },
+        .{ .name = "s1_inter0_under", .m = 1, .k = 256, .inter = 0, .topk = 2, .ind_dt = .uint32 },
+        .{ .name = "s1_ind_i8_bad", .m = 1, .k = 256, .inter = 8, .topk = 2, .ind_dt = .int8 },
+    };
+    for (s1_specs) |s| {
+        const x_sh = [_]i32{ s.m, s.k };
+        const w_sh = [_]i32{ 4, s.inter * 2, s.k };
+        const i_sh = [_]i32{ s.m, s.topk };
+        const a_sh = [_]i32{ s.m * s.topk, s.inter };
+        const v1_why = v1.refusalS1(
+            .{ .shape = &x_sh, .dtype = .bfloat16 },
+            .{ .shape = &w_sh, .dtype = .bfloat16 },
+            .{ .shape = &i_sh, .dtype = s.ind_dt },
+            s.m * s.topk, s.inter, s.k, s.topk,
+        );
+        const f: oc.Facts(bm.S1Arg) = .init(.{
+            .x = makeFacts(&x_sh, .bfloat16, 1),
+            .w = makeFacts(&w_sh, .bfloat16, 2),
+            .inds = makeFacts(&i_sh, s.ind_dt, 3),
+            .act = makeFacts(&a_sh, .bfloat16, 4),
+        });
+        const v2_res = oc.validate(&bm.S1_CONTRACT, .metal, &f, .{
+            .num_experts = 4, .inter = @intCast(@max(s.inter, 0)), .topk = @intCast(@max(s.topk, 0)),
+        });
+        cases[n] = mkCase(s.name, v1_why, v2_res);
+        n += 1;
+    }
+
+    // S2: inter at/under/over 256 multiple, shared/gate pairing, k_out=1/0, topk=16/17
+    const s2_specs = [_]struct { name: []const u8, m: i32, ko: i32, inter: i32, topk: i32, sh: bool, gt: bool, sc_dt: v1.DType }{
+        .{ .name = "s2_inter256_ok", .m = 1, .ko = 1, .inter = 256, .topk = 16, .sh = false, .gt = false, .sc_dt = .float32 },
+        .{ .name = "s2_topk17_ok", .m = 2, .ko = 64, .inter = 256, .topk = 17, .sh = true, .gt = true, .sc_dt = .bfloat16 },
+        .{ .name = "s2_inter255_under", .m = 1, .ko = 64, .inter = 255, .topk = 4, .sh = false, .gt = false, .sc_dt = .float32 },
+        .{ .name = "s2_inter257_over", .m = 1, .ko = 64, .inter = 257, .topk = 4, .sh = false, .gt = false, .sc_dt = .float32 },
+        .{ .name = "s2_ko0_under", .m = 1, .ko = 0, .inter = 256, .topk = 4, .sh = false, .gt = false, .sc_dt = .float32 },
+        .{ .name = "s2_half_shared_bad", .m = 1, .ko = 64, .inter = 256, .topk = 4, .sh = true, .gt = false, .sc_dt = .float32 },
+        .{ .name = "s2_sc_i32_bad", .m = 1, .ko = 64, .inter = 256, .topk = 4, .sh = false, .gt = false, .sc_dt = .int32 },
+    };
+    for (s2_specs) |s| {
+        const p = s.m * s.topk;
+        const act_sh = [_]i32{ p, s.inter };
+        const w_sh = [_]i32{ 20, s.ko, s.inter };
+        const i_sh = [_]i32{p};
+        const sc_sh = [_]i32{p};
+        const sh_sh = [_]i32{ s.m, s.ko };
+        const gt_sh = [_]i32{s.m};
+        const v1_why = v1.refusalS2(
+            .{ .shape = &act_sh, .dtype = .bfloat16 },
+            .{ .shape = &w_sh, .dtype = .bfloat16 },
+            .{ .shape = &i_sh, .dtype = .uint32 },
+            .{ .shape = &sc_sh, .dtype = s.sc_dt },
+            if (s.sh) .{ .shape = &sh_sh, .dtype = .bfloat16 } else null,
+            if (s.gt) .{ .shape = &gt_sh, .dtype = .float16 } else null,
+            s.m, s.ko, s.inter, s.topk,
+        );
+        const f: oc.Facts(bm.S2Arg) = .init(.{
+            .act = makeFacts(&act_sh, .bfloat16, 1),
+            .w_dn = makeFacts(&w_sh, .bfloat16, 2),
+            .inds = makeFacts(&i_sh, .uint32, 3),
+            .scores = makeFacts(&sc_sh, s.sc_dt, 4),
+            .shared = if (s.sh) makeFacts(&sh_sh, .bfloat16, 5) else null,
+            .gate = if (s.gt) makeFacts(&gt_sh, .float16, 6) else null,
+            .out = makeFacts(&sh_sh, .bfloat16, 7),
+        });
+        const v2_res = oc.validate(&bm.S2_CONTRACT, .metal, &f, .{
+            .num_experts = 20, .topk = @intCast(@max(s.topk, 0)),
+        });
+        cases[n] = mkCase(s.name, v1_why, v2_res);
+        n += 1;
+    }
+
+    // Named stricter-alignment exception: checkS1 (`bf16_moe_decode.zig:206`) enforces 8-byte byte_offset alignment on x/w (`bfloat4` loads).
+    {
+        const x_sh = [_]i32{ 1, 256 };
+        const w_sh = [_]i32{ 4, 16, 256 };
+        const i_sh = [_]i32{ 1, 2 };
+        const a_sh = [_]i32{ 2, 8 };
+        var x_unaligned = makeFacts(&x_sh, .bfloat16, 1);
+        x_unaligned.byte_offset = 2;
+        const f: oc.Facts(bm.S1Arg) = .init(.{
+            .x = x_unaligned,
+            .w = makeFacts(&w_sh, .bfloat16, 2),
+            .inds = makeFacts(&i_sh, .uint32, 3),
+            .act = makeFacts(&a_sh, .bfloat16, 4),
+        });
+        const v1_why = v1.refusalS1(
+            .{ .shape = &x_sh, .dtype = .bfloat16 },
+            .{ .shape = &w_sh, .dtype = .bfloat16 },
+            .{ .shape = &i_sh, .dtype = .uint32 },
+            2, 8, 256, 2,
+        );
+        cases[n] = mkCase("s1_unaligned_x_offset2", v1_why, oc.validate(&bm.S1_CONTRACT, .metal, &f, .{
+            .num_experts = 4, .inter = 8, .topk = 2,
+        }));
+        n += 1;
+    }
+
+    const allowed = [_]rg.AllowedDiff{.{
+        .name = "s1_unaligned_x_offset2",
+        .v1_ok = true,
+        .v2_ok = false,
+        .reason = "v2 enforces 8-byte byte_offset alignment for bfloat4 device loads in bf16_moe S1",
+    }};
+    try rg.checkRefusalGrid(cases[0..n], &allowed);
+
+    // Verify deterministic frozen table generation from live v1 answers for #79.
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try rg.writeFrozenTable(&aw.writer, "BF16_MOE_DECODE_FROZEN", cases[0..n]);
+    const rendered = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "s1_k255_under") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "s2_inter255_under") != null);
+}
