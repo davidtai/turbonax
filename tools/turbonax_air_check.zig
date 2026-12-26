@@ -2242,6 +2242,162 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_oq4e_sdpa_p2_comb_dir.metal",
         .file_mut = "air_oq4e_sdpa_p2_comb_mut.metal",
     },
+    // Proof 46: GDN Decode 128-TG Split-DV State Recurrence (`GdnDecode1DispCore` + `Split4Bf16Tl1Loader`, 0 allocas).
+    .{
+        .name = "gdn_decode_1disp_split4_tl1_bf16",
+        .filename = "gdn_decode_1disp_split4_tl1_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__gdn_decode_1disp_split4_tl1_bf16(",
+        .gen_fn = "qs_fus__gdn_decode_1disp_split4_tl1_bf16",
+        .dir_fn = "qs_direct__gdn_decode_1disp_split4_tl1_bf16",
+        .direct_tail =
+        \\struct QsDirectGdnDecodeSplit4Tl1Binding {
+        \\    typedef ::qs_hooks::GdnDecode1DispSplit4Bf16Tl1Loader in_t;
+        \\    typedef ::qs_hooks::GdnDecode1DispSplitYBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__gdn_decode_1disp_split4_tl1_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_qkv, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_a_in, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_b_in, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_conv_state, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_state_in, 4),
+        \\    QS_BUF_IN(qs_bf16, qs__op_conv_w, 5),
+        \\    QS_BUF_IN(qs_bf16, qs__op_a_log, 6),
+        \\    QS_BUF_IN(qs_bf16, qs__op_dt_bias, 7),
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_scale, 8),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_scale, 9),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 10),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_conv_out, 11),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_state_out, 12),
+        \\    QS_PARAM(::qs_gen__gdn_decode_1disp_split4_tl1_bf16__metal::Params, qs__params, 13)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::GdnDecode1DispCore::template smem_bytes<QsDirectGdnDecodeSplit4Tl1Binding>()];
+        \\    ::qs_gen__gdn_decode_1disp_split4_tl1_bf16__metal::Bindings qs__b = { qs__op_qkv, qs__op_a_in, qs__op_b_in, qs__op_conv_state, qs__op_state_in, qs__op_conv_w, qs__op_a_log, qs__op_dt_bias, qs__op_q_scale, qs__op_k_scale, qs__op_y_out, qs__op_conv_out, qs__op_state_out };
+        \\    ::qs_cores::GdnDecode1DispCore::template run<QsDirectGdnDecodeSplit4Tl1Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "Store::storeYOut4At(y_out_b, t, metal::vec<bfloat, 4>(y0, y1, y2, y3));",
+        .mut_replacement = "Store::storeYOut4At(y_out_b, t, metal::vec<bfloat, 4>(bfloat(float(y0) + 1.0f), y1, y2, y3));",
+        .file_gen = "air_gdn_d1d_split4_gen.metal",
+        .file_dir = "air_gdn_d1d_split4_dir.metal",
+        .file_mut = "air_gdn_d1d_split4_mut.metal",
+    },
+    // Proof 47: GDN Linear Verify 128-TG Split-DV (`GdnVerify1DispCore` + `Split4Bf16Tl4Loader`, 0 allocas).
+    .{
+        .name = "gdn_verify_1disp_split4_tl4_bf16",
+        .filename = "gdn_verify_1disp_split4_tl4_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__gdn_verify_1disp_split4_tl4_bf16(",
+        .gen_fn = "qs_fus__gdn_verify_1disp_split4_tl4_bf16",
+        .dir_fn = "qs_direct__gdn_verify_1disp_split4_tl4_bf16",
+        .direct_tail =
+        \\struct QsDirectGdnVerifySplit4Tl4Binding {
+        \\    typedef ::qs_hooks::GdnVerify1DispSplit4Bf16Tl4Loader in_t;
+        \\    typedef ::qs_hooks::GdnVerify1DispSplitYBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__gdn_verify_1disp_split4_tl4_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_qkv, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_ab, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_conv_state, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_state_in, 4),
+        \\    QS_BUF_IN(qs_bf16, qs__op_conv_w, 5),
+        \\    QS_BUF_IN(qs_bf16, qs__op_a_log, 6),
+        \\    QS_BUF_IN(qs_bf16, qs__op_dt_bias, 7),
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_scale, 8),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_scale, 9),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 10),
+        \\    QS_BUF_OUT(float, qs__op_pk, 11),
+        \\    QS_BUF_OUT(float, qs__op_pv, 12),
+        \\    QS_BUF_OUT(float, qs__op_pg, 13),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_conv_in, 14),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_conv_out, 15),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_state_out, 16),
+        \\    QS_PARAM(::qs_gen__gdn_verify_1disp_split4_tl4_bf16__metal::Params, qs__params, 17)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::GdnVerify1DispCore::template smem_bytes<QsDirectGdnVerifySplit4Tl4Binding>()];
+        \\    ::qs_gen__gdn_verify_1disp_split4_tl4_bf16__metal::Bindings qs__b = { qs__op_qkv, qs__op_x_in, qs__op_w_ab, qs__op_conv_state, qs__op_state_in, qs__op_conv_w, qs__op_a_log, qs__op_dt_bias, qs__op_q_scale, qs__op_k_scale, qs__op_y_out, qs__op_pk, qs__op_pv, qs__op_pg, qs__op_conv_in, qs__op_conv_out, qs__op_state_out };
+        \\    ::qs_cores::GdnVerify1DispCore::template run<QsDirectGdnVerifySplit4Tl4Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "*reinterpret_cast<device vec<bfloat, 4>*>(y_out_b + y_off) = vec<bfloat, 4>(y0, y1, y2, y3);",
+        .mut_replacement = "*reinterpret_cast<device vec<bfloat, 4>*>(y_out_b + y_off) = vec<bfloat, 4>(bfloat(float(y0) + 1.0f), y1, y2, y3);",
+        .file_gen = "air_gdn_v1d_split4_gen.metal",
+        .file_dir = "air_gdn_v1d_split4_dir.metal",
+        .file_mut = "air_gdn_v1d_split4_mut.metal",
+    },
+    // Proof 48: oQ4e GDN 128-TG Split-DV F32 State Recurrence (`GdnOq4eDecodeStepCore` + `Split4S1Loader`, 0 allocas).
+    .{
+        .name = "gdn_oq4e_decode_step_split4_s1_f32",
+        .filename = "gdn_oq4e_decode_step_split4_s1_f32_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__gdn_oq4e_decode_step_split4_s1_f32(",
+        .gen_fn = "qs_fus__gdn_oq4e_decode_step_split4_s1_f32",
+        .dir_fn = "qs_direct__gdn_oq4e_decode_step_split4_s1_f32",
+        .direct_tail =
+        \\struct QsDirectGdnOq4eSplit4S1Binding {
+        \\    typedef ::qs_hooks::GdnOq4eStepSplit4S1Loader in_t;
+        \\    typedef ::qs_hooks::GdnOq4eStepSplit4YStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__gdn_oq4e_decode_step_split4_s1_f32(
+        \\    QS_BUF_IN(qs_bf16, qs__op_qkv, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_b_in, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_a_in, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_conv_state, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_conv_w, 4),
+        \\    QS_BUF_IN(qs_bf16, qs__op_a_log, 5),
+        \\    QS_BUF_IN(qs_bf16, qs__op_dt_bias, 6),
+        \\    QS_BUF_IN(float, qs__op_state_in, 7),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_conv_out, 8),
+        \\    QS_BUF_OUT(float, qs__op_state_out, 9),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 10),
+        \\    QS_PARAM(::qs_gen__gdn_oq4e_decode_step_split4_s1_f32__metal::Params, qs__params, 11)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::GdnOq4eDecodeStepCore::template smem_bytes<QsDirectGdnOq4eSplit4S1Binding>()];
+        \\    ::qs_gen__gdn_oq4e_decode_step_split4_s1_f32__metal::Bindings qs__b = { qs__op_qkv, qs__op_b_in, qs__op_a_in, qs__op_conv_state, qs__op_conv_w, qs__op_a_log, qs__op_dt_bias, qs__op_state_in, qs__op_conv_out, qs__op_state_out, qs__op_y_out };
+        \\    ::qs_cores::GdnOq4eDecodeStepCore::template run<QsDirectGdnOq4eSplit4S1Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "*reinterpret_cast<device metal::vec<bfloat, 4>*>(y_out + y_off) = metal::vec<bfloat, 4>(y0, y1, y2, y3);",
+        .mut_replacement = "*reinterpret_cast<device metal::vec<bfloat, 4>*>(y_out + y_off) = metal::vec<bfloat, 4>(bfloat(float(y0) + 1.0f), y1, y2, y3);",
+        .file_gen = "air_gdn_oq4e_split4_gen.metal",
+        .file_dir = "air_gdn_oq4e_split4_dir.metal",
+        .file_mut = "air_gdn_oq4e_split4_mut.metal",
+    },
+    // Proof 49: oQ4e GDN Coalesced Norm-Gate (`GdnOq4eNormGateCore`, 0 allocas, 0 SMEM).
+    .{
+        .name = "gdn_oq4e_norm_gate_bf16",
+        .filename = "gdn_oq4e_norm_gate_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__gdn_oq4e_norm_gate_bf16(",
+        .gen_fn = "qs_fus__gdn_oq4e_norm_gate_bf16",
+        .dir_fn = "qs_direct__gdn_oq4e_norm_gate_bf16",
+        .direct_tail =
+        \\struct QsDirectGdnOq4eNormGateBinding {
+        \\    typedef ::qs_hooks::GdnOq4eNormGateLoader in_t;
+        \\    typedef ::qs_hooks::GdnOq4eNormGateStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__gdn_oq4e_norm_gate_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_y_in, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_z_in, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_norm_w, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_out, 3),
+        \\    QS_PARAM(::qs_gen__gdn_oq4e_norm_gate_bf16__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__gdn_oq4e_norm_gate_bf16__metal::Bindings qs__b = { qs__op_y_in, qs__op_z_in, qs__op_norm_w, qs__op_out };
+        \\    ::qs_cores::GdnOq4eNormGateCore::template run<QsDirectGdnOq4eNormGateBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "return bfloat(float(n) * ((z < 0.0f) ? s : (1.0f - s)));",
+        .mut_replacement = "return bfloat(float(n) * ((z < 0.0f) ? s : (1.0f - s)) + 1.0f);",
+        .file_gen = "air_gdn_oq4e_ng_gen.metal",
+        .file_dir = "air_gdn_oq4e_ng_dir.metal",
+        .file_mut = "air_gdn_oq4e_ng_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {
