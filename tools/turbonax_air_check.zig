@@ -2212,6 +2212,72 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_pf_red_dir.metal",
         .file_mut = "air_moe_pf_red_mut.metal",
     },
+    // Proof 44: oQ4e Dense SDPA Plan 1 Combine 4-way D=256 Split (`AttnOq4eDenseSdpaCombineCore` + `AttnDenseSdpaPlan1CombineHook`, 0 stack allocas).
+    .{
+        .name = "qsa_oq4e_dense_sdpa_p1_combine_bf16",
+        .filename = "qsa_oq4e_dense_sdpa_p1_combine_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_oq4e_dense_sdpa_p1_combine_bf16(",
+        .gen_fn = "qs_fus__qsa_oq4e_dense_sdpa_p1_combine_bf16",
+        .dir_fn = "qs_direct__qsa_oq4e_dense_sdpa_p1_combine_bf16",
+        .direct_tail =
+        \\struct QsDirectOq4eDenseSdpaP1CombineBinding {
+        \\    typedef ::qs_hooks::AttnDenseSdpaPlan1CombineHook in_t;
+        \\    typedef ::qs_hooks::AttnDenseSdpaCombineStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_oq4e_dense_sdpa_p1_combine_bf16(
+        \\    QS_BUF_IN(float, qs__op_maxs, 0),
+        \\    QS_BUF_IN(float, qs__op_sums, 1),
+        \\    QS_BUF_IN(float, qs__op_outs, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_gate_sig, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_out, 4),
+        \\    QS_PARAM(::qs_gen__qsa_oq4e_dense_sdpa_p1_combine_bf16__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::AttnOq4eDenseSdpaCombineCore::template smem_bytes<QsDirectOq4eDenseSdpaP1CombineBinding>()];
+        \\    ::qs_gen__qsa_oq4e_dense_sdpa_p1_combine_bf16__metal::Bindings qs__b = { qs__op_maxs, qs__op_sums, qs__op_outs, qs__op_gate_sig, qs__op_out };
+        \\    ::qs_cores::AttnOq4eDenseSdpaCombineCore::template run<QsDirectOq4eDenseSdpaP1CombineBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(o0) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
+        .mut_replacement = "bfloat(o0 + 1.0f) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
+        .file_gen = "air_oq4e_sdpa_p1_comb_gen.metal",
+        .file_dir = "air_oq4e_sdpa_p1_comb_dir.metal",
+        .file_mut = "air_oq4e_sdpa_p1_comb_mut.metal",
+    },
+    // Proof 45: oQ4e Dense SDPA Plan 2 Combine 4-way D=256 Split (`AttnOq4eDenseSdpaCombineCore` + `AttnDenseSdpaPlan2CombineHook`, 0 stack allocas).
+    .{
+        .name = "qsa_oq4e_dense_sdpa_p2_combine_bf16",
+        .filename = "qsa_oq4e_dense_sdpa_p2_combine_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_oq4e_dense_sdpa_p2_combine_bf16(",
+        .gen_fn = "qs_fus__qsa_oq4e_dense_sdpa_p2_combine_bf16",
+        .dir_fn = "qs_direct__qsa_oq4e_dense_sdpa_p2_combine_bf16",
+        .direct_tail =
+        \\struct QsDirectOq4eDenseSdpaP2CombineBinding {
+        \\    typedef ::qs_hooks::AttnDenseSdpaPlan2CombineHook in_t;
+        \\    typedef ::qs_hooks::AttnDenseSdpaCombineStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_oq4e_dense_sdpa_p2_combine_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_partials, 0),
+        \\    QS_BUF_IN(float, qs__op_sums, 1),
+        \\    QS_BUF_IN(float, qs__op_maxs, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_gate_sig, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_out, 4),
+        \\    QS_PARAM(::qs_gen__qsa_oq4e_dense_sdpa_p2_combine_bf16__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::AttnOq4eDenseSdpaCombineCore::template smem_bytes<QsDirectOq4eDenseSdpaP2CombineBinding>()];
+        \\    ::qs_gen__qsa_oq4e_dense_sdpa_p2_combine_bf16__metal::Bindings qs__b = { qs__op_partials, qs__op_sums, qs__op_maxs, qs__op_gate_sig, qs__op_out };
+        \\    ::qs_cores::AttnOq4eDenseSdpaCombineCore::template run<QsDirectOq4eDenseSdpaP2CombineBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(o0) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
+        .mut_replacement = "bfloat(o0 + 1.0f) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
+        .file_gen = "air_oq4e_sdpa_p2_comb_gen.metal",
+        .file_dir = "air_oq4e_sdpa_p2_comb_dir.metal",
+        .file_mut = "air_oq4e_sdpa_p2_comb_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {

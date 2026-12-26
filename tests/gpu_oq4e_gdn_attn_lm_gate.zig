@@ -1103,11 +1103,14 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .kv_pos = 0,
     }));
 
-    // 6. encodeOq4eDenseSdpaGate: n_keys < rows (InvalidShape) and n_keys >= 16384 (UnsupportedPlan)
+    // 6. encodeOq4eDenseSdpaGate: n_keys < rows (InvalidShape), n_keys >= 16384 (UnsupportedPlan),
+    //    and unaligned p1_outs (not 16B aligned) / p2_partials (not 4B aligned) -> UnalignedBuffer.
     const p_maxs = try arena.allocTensor(&.{2 * fx.ATTN_HQ * 128}, .float32);
     const p_sums = try arena.allocTensor(&.{2 * fx.ATTN_HQ * 128}, .float32);
-    const p_p1 = try arena.allocTensor(&.{2 * fx.ATTN_HQ * 32 * fx.ATTN_HD}, .float32);
-    const p_p2 = try arena.allocTensor(&.{2 * fx.ATTN_HQ * 128 * fx.ATTN_HD}, .bfloat16);
+    const p_p1 = try arena.allocTensor(&.{2 * fx.ATTN_HQ * 32 * fx.ATTN_HD + 4}, .float32);
+    const p_p2 = try arena.allocTensor(&.{2 * fx.ATTN_HQ * 128 * fx.ATTN_HD + 4}, .bfloat16);
+    const p_kvk2 = try arena.allocTensor(&.{ 1, fx.ATTN_HKV, 1025, fx.ATTN_HD }, .bfloat16);
+    const p_kvv2 = try arena.allocTensor(&.{ 1, fx.ATTN_HKV, 1025, fx.ATTN_HD }, .bfloat16);
     try std.testing.expectError(error.InvalidShape, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
         .queries = p_q,
         .kv_k_cache = p_kvk,
@@ -1128,9 +1131,218 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .scale = 0.0625,
         .scratch = .{ .maxs = p_maxs, .sums = p_sums, .p1_outs = p_p1, .p2_partials = p_p2 },
     }));
+    var p_p1_unaligned = try qs.Tensor.initContiguous(
+        p_p1.mtlBuf(),
+        p_p1.byteOffset() + 4,
+        null,
+        &.{2 * fx.ATTN_HQ * 32 * fx.ATTN_HD},
+        .float32,
+    );
+    p_p1_unaligned.owner = p_p1.owner;
+    try std.testing.expectError(error.UnalignedBuffer, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+        .queries = p_q,
+        .kv_k_cache = p_kvk,
+        .kv_v_cache = p_kvv,
+        .gate_sig = p_gs,
+        .out = p_out,
+        .n_keys = 8,
+        .scale = 0.0625,
+        .scratch = .{ .maxs = p_maxs, .sums = p_sums, .p1_outs = p_p1_unaligned, .p2_partials = p_p2 },
+    }));
+    var p_p2_unaligned = try qs.Tensor.initContiguous(
+        p_p2.mtlBuf(),
+        p_p2.byteOffset() + 2,
+        null,
+        &.{2 * fx.ATTN_HQ * 128 * fx.ATTN_HD},
+        .bfloat16,
+    );
+    p_p2_unaligned.owner = p_p2.owner;
+    try std.testing.expectError(error.UnalignedBuffer, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+        .queries = p_q,
+        .kv_k_cache = p_kvk2,
+        .kv_v_cache = p_kvv2,
+        .gate_sig = p_gs,
+        .out = p_out,
+        .n_keys = 1025,
+        .scale = 0.0625,
+        .scratch = .{ .maxs = p_maxs, .sums = p_sums, .p1_outs = p_p1, .p2_partials = p_p2_unaligned },
+    }));
 
     enc.end();
     cb.release();
+}
+
+test "gpu-oq4e-gdn-attn-lm-parity: dense SDPA D=256 4-split combine boundary & grid geometry (Plan 1 & Plan 2)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!nax(&ctx)) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const HQ: usize = fx.ATTN_HQ;
+    const KH: usize = fx.ATTN_HKV;
+    const D: usize = fx.ATTN_HD;
+    const MAX_M: usize = 4;
+    const KV_MAX: usize = 1152;
+    const scale: f32 = 0.0625; // 1 / sqrt(256)
+
+    const kv_k = try arena.allocTensor(&.{ 1, KH, KV_MAX, D }, .bfloat16);
+    const kv_v = try arena.allocTensor(&.{ 1, KH, KV_MAX, D }, .bfloat16);
+    const gate_all = try arena.allocTensor(&.{ MAX_M, HQ * D }, .bfloat16);
+    const out_all = try arena.allocTensor(&.{ MAX_M, HQ * D }, .bfloat16);
+    const sc_maxs = try arena.allocTensor(&.{MAX_M * HQ * qsa.oq4e_attn_decode.TWO_PASS_BLOCKS}, .float32);
+    const sc_sums = try arena.allocTensor(&.{MAX_M * HQ * qsa.oq4e_attn_decode.TWO_PASS_BLOCKS}, .float32);
+    const sc_p1 = try arena.allocTensor(&.{MAX_M * HQ * D * 32}, .float32);
+    const sc_p2 = try arena.allocTensor(&.{MAX_M * HQ * qsa.oq4e_attn_decode.TWO_PASS_BLOCKS * D}, .bfloat16);
+
+    // Populate unique non-zero per-(row, head, d) gate values across all 4 D=256 slices.
+    const gs = gate_all.hostSlice(u16).?;
+    for (0..MAX_M) |r| {
+        for (0..HQ) |h| {
+            for (0..D) |d| {
+                const sign: f32 = if (((r + h + d) & 1) == 0) 1.0 else -1.0;
+                const mag: f32 = 0.25 + @as(f32, @floatFromInt((d * 7 + h * 13 + r * 31) % 192)) / 256.0;
+                gs[(r * HQ + h) * D + d] = qs.f32ToBf16(sign * mag);
+            }
+        }
+    }
+
+    // Populate unique non-zero per-(kv, t, d) V values so every D index and every chain/block
+    // has a distinct signature across all 4 D-slice boundaries (63/64, 127/128, 191/192, 255).
+    const vv = kv_v.hostSlice(u16).?;
+    for (0..KH) |kvh| {
+        for (0..KV_MAX) |t| {
+            for (0..D) |d| {
+                const sign: f32 = if (((kvh + t + d) & 1) == 0) 1.0 else -1.0;
+                const mag: f32 = 0.5 + @as(f32, @floatFromInt((d * 11 + t * 5 + kvh * 29) % 224)) / 128.0;
+                vv[(kvh * KV_MAX + t) * D + d] = qs.f32ToBf16(sign * mag);
+            }
+        }
+    }
+
+    // Test both M=1 and M=4 across Plan 1 edges (1, 31, 32, 33, 1023) and Plan 2 edges (1024, 1025, 1152),
+    // targeting impulse keys across distinct chains (0, 31) and partitions (0, 31, 64, 127).
+    const Case = struct { m: usize, n_keys: u32, k_stars: [4]usize };
+    const cases = [_]Case{
+        .{ .m = 1, .n_keys = 1, .k_stars = .{ 0, 0, 0, 0 } },
+        .{ .m = 1, .n_keys = 31, .k_stars = .{ 30, 0, 0, 0 } },
+        .{ .m = 1, .n_keys = 32, .k_stars = .{ 31, 0, 0, 0 } },
+        .{ .m = 1, .n_keys = 33, .k_stars = .{ 32, 0, 0, 0 } },
+        .{ .m = 1, .n_keys = 1023, .k_stars = .{ 1022, 0, 0, 0 } },
+        .{ .m = 4, .n_keys = 68, .k_stars = .{ 0, 31, 32, 67 } },
+        .{ .m = 1, .n_keys = 1024, .k_stars = .{ 0, 0, 0, 0 } },
+        .{ .m = 1, .n_keys = 1024, .k_stars = .{ 1023, 0, 0, 0 } },
+        .{ .m = 1, .n_keys = 1025, .k_stars = .{ 1024, 0, 0, 0 } },
+        .{ .m = 1, .n_keys = 1152, .k_stars = .{ 1151, 0, 0, 0 } },
+        .{ .m = 4, .n_keys = 1152, .k_stars = .{ 0, 31, 64, 1151 } },
+    };
+
+    const bf_pos4 = qs.f32ToBf16(4.0);
+    const bf_neg4 = qs.f32ToBf16(-4.0);
+
+    for (cases) |cs| {
+        const q_t = try arena.allocTensor(&.{ 1, HQ, @intCast(cs.m), D }, .bfloat16);
+        const qs_buf = q_t.hostSlice(u16).?;
+        @memset(qs_buf, 0);
+        const kk = kv_k.hostSlice(u16).?;
+        @memset(kk, 0);
+
+        // Assign each row r a disjoint 64-dim orthogonal subspace so score(k_star) = +64
+        // and score(other) = -64 -> exp(-128) == 0.0f in FP32 -> exact impulse on k_star[r].
+        for (0..cs.m) |r| {
+            const d_lo = r * 64;
+            for (0..HQ) |h| {
+                const q_row = qs_buf[(h * cs.m + r) * D ..][0..D];
+                @memset(q_row[d_lo .. d_lo + 64], bf_pos4);
+            }
+            for (0..KH) |kvh| {
+                for (0..cs.n_keys) |t| {
+                    const val: u16 = if (t == cs.k_stars[r]) bf_pos4 else bf_neg4;
+                    const k_row = kk[(kvh * KV_MAX + t) * D ..][0..D];
+                    @memset(k_row[d_lo .. d_lo + 64], val);
+                }
+            }
+        }
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const res = try qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+            .queries = q_t,
+            .kv_k_cache = kv_k,
+            .kv_v_cache = kv_v,
+            .gate_sig = firstRows(gate_all, cs.m),
+            .out = firstRows(out_all, cs.m),
+            .n_keys = cs.n_keys,
+            .scale = scale,
+            .scratch = .{ .maxs = sc_maxs, .sums = sc_sums, .p1_outs = sc_p1, .p2_partials = sc_p2 },
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // Assert 4-way D=256 split launch geometry (64 TGs at M=1, 64*M TGs at M>1, TG=256).
+        try std.testing.expectEqual([3]u32{ @intCast(HQ), qsa.oq4e_attn_decode.COMBINE_D_SPLITS, @intCast(cs.m) }, res.grid);
+        try std.testing.expectEqual([3]u32{ qsa.oq4e_attn_decode.COMBINE_TG_THREADS, 1, 1 }, res.tg);
+        try std.testing.expect(res.max_tg_threads >= qsa.oq4e_attn_decode.COMBINE_TG_THREADS);
+
+        const got = out_all.hostSlice(u16).?;
+        for (0..cs.m) |r| {
+            const ks = cs.k_stars[r];
+            for (0..HQ) |h| {
+                const kvh = h / qsa.oq4e_attn_decode.GQA;
+                for (0..D) |d| {
+                    const v_bf = vv[(kvh * KV_MAX + ks) * D + d];
+                    const g_bf = gs[(r * HQ + h) * D + d];
+                    const want = qs.f32ToBf16(fx.toF32(v_bf) * fx.toF32(g_bf));
+                    const actual = got[(r * HQ + h) * D + d];
+                    try std.testing.expectEqual(want, actual);
+                }
+            }
+        }
+    }
+
+    // Mutant check across every D-slice boundary (63/64, 127/128, 191/192, 255) on Plan 2 (n_keys=1024):
+    // flipping 1 LSB in V[0, 0, d_b] must alter ONLY the corresponding output elements at d == d_b.
+    {
+        const q_t = try arena.allocTensor(&.{ 1, HQ, 1, D }, .bfloat16);
+        const qs_buf = q_t.hostSlice(u16).?;
+        @memset(qs_buf, 0);
+        const kk = kv_k.hostSlice(u16).?;
+        @memset(kk, 0);
+        for (0..HQ) |h| @memset(qs_buf[h * D ..][0..64], bf_pos4);
+        for (0..KH) |kvh| {
+            for (0..1024) |t| {
+                @memset(kk[(kvh * KV_MAX + t) * D ..][0..64], if (t == 0) bf_pos4 else bf_neg4);
+            }
+        }
+        const boundary_ds = [_]usize{ 0, 63, 64, 127, 128, 191, 192, 255 };
+        for (boundary_ds) |db| {
+            const orig_v = vv[db];
+            vv[db] = orig_v ^ 2;
+            defer vv[db] = orig_v;
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+                .queries = q_t,
+                .kv_k_cache = kv_k,
+                .kv_v_cache = kv_v,
+                .gate_sig = firstRows(gate_all, 1),
+                .out = firstRows(out_all, 1),
+                .n_keys = 1024,
+                .scale = scale,
+                .scratch = .{ .maxs = sc_maxs, .sums = sc_sums, .p1_outs = sc_p1, .p2_partials = sc_p2 },
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            // Head 0 (kv=0) at d == db MUST differ from unmutated expectation.
+            const unmut_want = qs.f32ToBf16(fx.toF32(orig_v) * fx.toF32(gs[db]));
+            const mut_want = qs.f32ToBf16(fx.toF32(orig_v ^ 2) * fx.toF32(gs[db]));
+            try std.testing.expect(unmut_want != mut_want);
+            try std.testing.expectEqual(mut_want, out_all.hostSlice(u16).?[db]);
+        }
+    }
 }
 
 fn viewBhsdFromMhd(t: qs.Tensor, m: i32, h: i32, d: i32) qs.Tensor {
