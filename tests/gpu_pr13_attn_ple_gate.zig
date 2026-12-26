@@ -266,7 +266,7 @@ fn verifyQk256Family(
     arena: *qs.Arena,
     run_timing: bool,
     speed_gate: *harness.SpeedGate,
-) !void {
+) !usize {
     try verifyKitKernelDigest(
         v1_kit_digests_txt,
         "kernels/rope/qk_norm_rope_256.metal",
@@ -455,6 +455,7 @@ fn verifyQk256Family(
             dispatch_fn,
         );
     }
+    return rows_found;
 }
 
 // =============================================================================
@@ -739,7 +740,7 @@ fn verifyPleFamily(
     arena: *qs.Arena,
     run_timing: bool,
     speed_gate: *harness.SpeedGate,
-) !void {
+) !usize {
     const pso_gn = try ctx.pipelines.getOrCompileBundle(ctx.dev, ple.pleGateNormJoinedBundle());
     const pso_conv_prev = try ctx.pipelines.getOrCompileBundle(ctx.dev, ple.pleDilatedConvAddBundle(true));
     const pso_conv_noprev = try ctx.pipelines.getOrCompileBundle(ctx.dev, ple.pleDilatedConvAddBundle(false));
@@ -747,6 +748,7 @@ fn verifyPleFamily(
     const pso_v2_wr = try ctx.pipelines.getOrCompileBundle(ctx.dev, ple.pleGateNormConvAddV2Bundle(true));
 
     var rows_found: usize = 0;
+    var timed_eligible: usize = 0;
     for (table.ROWS) |row| {
         if (row.family != .ple_layer2) continue;
         const ps = row.ple_layer2 orelse return error.MissingPleSpec;
@@ -857,6 +859,7 @@ fn verifyPleFamily(
                         );
                     }
 
+                    if (item.count > 0) timed_eligible += 1;
                     if (run_timing and item.count > 0) {
                         var lbl_buf: [160]u8 = undefined;
                         const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:M{d}", .{ row.record_line, row.v2_graph.?, m }) catch row.v2_graph.?;
@@ -987,6 +990,7 @@ fn verifyPleFamily(
                         );
                     }
 
+                    if (item.count > 0) timed_eligible += 1;
                     if (run_timing and item.count > 0) {
                         var lbl_buf: [160]u8 = undefined;
                         const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:S{d}", .{ row.record_line, row.v2_graph.?, s_len }) catch row.v2_graph.?;
@@ -1148,6 +1152,7 @@ fn verifyPleFamily(
                         );
                     }
 
+                    if (item.count > 0) timed_eligible += 1;
                     if (run_timing and item.count > 0) {
                         var lbl_buf: [160]u8 = undefined;
                         const lbl = std.fmt.bufPrint(&lbl_buf, "L{d}:{s}:S{d}", .{ row.record_line, row.v2_graph.?, s_len }) catch row.v2_graph.?;
@@ -1176,6 +1181,7 @@ fn verifyPleFamily(
         }
     }
     try std.testing.expectEqual(@as(usize, 5), rows_found);
+    return timed_eligible;
 }
 
 pub fn runPr13AttnPleVerification(run_timing: bool) !void {
@@ -1191,13 +1197,29 @@ pub fn runPr13AttnPleVerification(run_timing: bool) !void {
 
     var speed_gate: harness.SpeedGate = .{};
     // Run the kit-free PLE family first so missing -Dv1-kit does not block PLE verification.
-    try verifyPleFamily(allocator, &ctx, &arena, run_timing, &speed_gate);
+    const ple_visited = try verifyPleFamily(allocator, &ctx, &arena, run_timing, &speed_gate);
     std.debug.print("[PR13-PLE] PASS (5/5 served rows L103/L110/L296/L311/L753 + M/S max boundaries + S=128 window mutant)\n", .{});
-    try verifyQk256Family(allocator, &ctx, &arena, run_timing, &speed_gate);
+    const qk_visited = try verifyQk256Family(allocator, &ctx, &arena, run_timing, &speed_gate);
     std.debug.print("[PR13-QK256] PASS (3/3 served rows L123/L243/L242 0-ULP + f64 oracle + GPU mutant)\n", .{});
 
+    const EXPECTED_PR13_TIMED_ROWS: usize = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var n: usize = 0;
+        for (table.ROWS) |row| {
+            if (row.family == .ple_layer2) {
+                for (row.shapes) |sh| {
+                    if (sh.count > 0) n += 1;
+                }
+            } else if (row.family == .qsa_qk_norm_rope_256) {
+                n += row.shapes.len;
+            }
+        }
+        break :blk n;
+    };
+    try harness.expectVisitedShapes(EXPECTED_PR13_TIMED_ROWS, ple_visited + qk_visited);
+
     if (run_timing) {
-        try speed_gate.finish(speed_gate.rows_recorded, "PR13-ATTN-PLE");
+        try speed_gate.finish(EXPECTED_PR13_TIMED_ROWS, "PR13-ATTN-PLE");
         try harness.doneSpeedGate();
         speed_done = true;
     }

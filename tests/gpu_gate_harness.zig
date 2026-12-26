@@ -184,7 +184,7 @@ pub const GateRow = if (has_microbench) mb.GateRow else struct {
     verdict: GateVerdict,
 };
 
-pub const SpeedGate = if (has_microbench) mb.SpeedGate else struct {
+const StubSpeedGate = struct {
     rows_recorded: usize = 0,
     passed_rows: usize = 0,
     failed_rows: usize = 0,
@@ -210,6 +210,52 @@ pub const SpeedGate = if (has_microbench) mb.SpeedGate else struct {
         return error.MicrobenchRequired;
     }
 };
+
+/// Standalone per-row speed gate wrapper.
+///
+/// Enforces a compile-time non-zero `expected_rows` on `finish()` so passing a runtime
+/// counter (such as `rows_recorded` or `timed_rows`) is a compile error rather than a
+/// silent tautology when rows stop being timed.
+pub const SpeedGate = struct {
+    const Inner = if (has_microbench) mb.SpeedGate else StubSpeedGate;
+
+    inner: Inner = .{},
+    quiet: bool = false,
+
+    pub fn record(self: *SpeedGate, r: GateRow) GateVerdict {
+        self.inner.quiet = self.quiet;
+        return self.inner.record(r);
+    }
+
+    pub fn recordParityFailure(self: *SpeedGate, label: []const u8) GateVerdict {
+        self.inner.quiet = self.quiet;
+        return self.inner.recordParityFailure(label);
+    }
+
+    pub fn finish(
+        self: *const SpeedGate,
+        comptime expected_rows: usize,
+        suite_label: []const u8,
+    ) !void {
+        comptime {
+            if (expected_rows == 0) @compileError("SpeedGate.finish requires comptime expected_rows > 0");
+        }
+        if (comptime !has_microbench) return error.MicrobenchRequired;
+        var copy = self.inner;
+        copy.quiet = self.quiet;
+        return copy.finish(expected_rows, suite_label);
+    }
+};
+
+/// Asserts in both parity and timing modes that a gate visited the exact compile-time
+/// non-zero `expected_shapes` count. Fails at compile time if `expected_shapes == 0` or
+/// is not comptime-known, so a drifted filter cannot silently pass as `expectEqual(0, 0)`.
+pub fn expectVisitedShapes(comptime expected_shapes: usize, visited_shapes: usize) !void {
+    comptime {
+        if (expected_shapes == 0) @compileError("expectVisitedShapes requires comptime expected_shapes > 0");
+    }
+    try std.testing.expectEqual(expected_shapes, visited_shapes);
+}
 
 var speed_gate_depth: usize = 0;
 
@@ -2053,6 +2099,31 @@ test "host: float16 GuardedTensor checks exactness, mismatches, guard tails, and
 }
 
 test "host: standard speed gate interface fails closed without -Dmicrobench and enforces per-row rules with it" {
+    // Structural compile-time contract: SpeedGate.finish's expected_rows parameter MUST be comptime
+    // so finish(rows_recorded) / finish(timed_rows) cannot compile. In Zig 0.17.1, a function with
+    // all concrete param_types is generic iff at least one parameter is comptime.
+    const finish_fn = @typeInfo(@TypeOf(SpeedGate.finish)).@"fn";
+    comptime {
+        if (!finish_fn.is_generic or finish_fn.param_types.len != 3 or
+            finish_fn.param_types[0] != *const SpeedGate or
+            finish_fn.param_types[1] != usize or
+            finish_fn.param_types[2] != []const u8)
+        {
+            @compileError("SpeedGate.finish expected_rows parameter must be comptime usize");
+        }
+    }
+    const visited_fn = @typeInfo(@TypeOf(expectVisitedShapes)).@"fn";
+    comptime {
+        if (!visited_fn.is_generic or visited_fn.param_types.len != 2 or
+            visited_fn.param_types[0] != usize or
+            visited_fn.param_types[1] != usize)
+        {
+            @compileError("expectVisitedShapes expected_shapes parameter must be comptime usize");
+        }
+    }
+    try expectVisitedShapes(3, 3);
+    try std.testing.expectError(error.TestExpectedEqual, expectVisitedShapes(3, 2));
+
     if (comptime !has_microbench) {
         try std.testing.expectError(error.MicrobenchRequired, initSpeedGate());
         try std.testing.expectError(error.MicrobenchRequired, doneSpeedGate());
@@ -2094,12 +2165,13 @@ test "host: standard speed gate interface fails closed without -Dmicrobench and 
     _ = g_noisy.record(mk("noisy_fast", 10_000, 8_000, -0.20, 0.006));
     try std.testing.expectError(error.SpeedGateNoiseTooHigh, g_noisy.finish(1, "noisy_fail"));
 
-    // Equal / noise-within-limit rows PASS; incomplete row count fails closed.
+    // Equal / noise-within-limit rows PASS; dropped or extra row count fails closed with IncompleteGateRowCount.
     var g_ok: SpeedGate = .{ .quiet = true };
     _ = g_ok.record(mk("ok1", 10_000, 10_020, 0.002, 0.003));
     _ = g_ok.record(mk("ok2", 10_000, 9_500, -0.05, 0.002));
     try g_ok.finish(2, "ok");
-    try std.testing.expectError(error.IncompleteGateRowCount, g_ok.finish(3, "incomplete"));
+    try std.testing.expectError(error.IncompleteGateRowCount, g_ok.finish(3, "dropped_row"));
+    try std.testing.expectError(error.IncompleteGateRowCount, g_ok.finish(1, "extra_row"));
 }
 
 test "host: single TSV-generated MATH_MODE reader positive and negative cases" {
