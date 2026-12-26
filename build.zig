@@ -1847,7 +1847,7 @@ pub fn build(b: *std.Build) void {
     const install_staging_ports_parity = b.addInstallArtifact(staging_ports_parity_test, .{});
     gpu_staging_ports_compile_step.dependOn(&install_staging_ports_parity.step);
 
-    const gpu_staging_ports_parity_step = b.step("gpu-qwen4-staging-ports-parity", "Run Qwen4 staging-retirement ports GPU f64/CPU oracle parity, DET5 200k hash build, and 7 core-math mutants");
+    const gpu_staging_ports_parity_step = b.step("gpu-qwen4-staging-ports-parity", "Run Qwen4 staging-retirement ports GPU 0-ULP b07cbc0f v1 anchor + oracle parity, DET5 200k hash build, and 12 GPU mutants");
     const run_staging_ports_parity = b.addRunArtifact(staging_ports_parity_test);
     run_staging_ports_parity.has_side_effects = true;
     gpu_staging_ports_parity_step.dependOn(&run_staging_ports_parity.step);
