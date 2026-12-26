@@ -24,6 +24,24 @@ const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const bf64 = @import("w8a8_block_f64");
 const hint8_gemv = @import("hint8_gemv.zig");
+const f5a_refusal = @import("f5a_refusal.zig");
+
+fn toF5aDt(dt: mlx.mlx_dtype) f5a_refusal.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        .int8 => .int8,
+        .uint8 => .uint8,
+        .int32 => .int32,
+        .uint32 => .uint32,
+        else => .other,
+    };
+}
+
+fn toF5aDesc(arr: mlx.mlx_array) f5a_refusal.ArrayDesc {
+    return .{ .shape = mlx.getShape(arr), .dtype = toF5aDt(mlx.mlx_array_dtype(arr)) };
+}
 const lib = @import("../root.zig");
 const SIGN_LUT_HEADER = @import("sign_lut").SIGN_LUT_HEADER;
 
@@ -2309,23 +2327,15 @@ pub fn gemvHint8SwigluRotInput(
     out: mlx.mlx_dtype,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    const xqs = mlx.getShape(x_gu);
-    const wqs = mlx.getShape(wq);
-    const wss = mlx.getShape(ws);
-    if (xqs.len != 2 or wqs.len != 2 or wss.len != 2) return error.TurboNaxBadShape;
-    const m = xqs[0];
-    const k_gu = xqs[1];
-    const n = wqs[0];
-    const k = wqs[1];
-    if (m < 1 or m > 4 or n < 1 or k != 512 or k_gu != 1024) return error.TurboNaxBadShape;
-    if (wss[0] != 2 or wss[1] != n) return error.TurboNaxBadShape;
-    const x_dt = mlx.mlx_array_dtype(x_gu);
-    if ((x_dt != .bfloat16 and x_dt != .float16 and x_dt != .float32) or
-        mlx.mlx_array_dtype(wq) != .int8 or mlx.mlx_array_dtype(ws) != .float32)
-    {
+    if (f5a_refusal.refusalSwigluRotS11(toF5aDesc(x_gu), toF5aDesc(wq), toF5aDesc(ws), toF5aDt(out)) != null) {
         return error.TurboNaxBadShape;
     }
-    if (out != .bfloat16 and out != .float16 and out != .float32) return error.TurboNaxBadShape;
+    const xqs = mlx.getShape(x_gu);
+    const wqs = mlx.getShape(wq);
+    const m = xqs[0];
+    const n = wqs[0];
+    const k = wqs[1];
+    const x_dt = mlx.mlx_array_dtype(x_gu);
 
     const kern = try swigluGemvKernel();
     const key = SwigluGemvCfgKey{ .m = m, .n = n, .x_dt = x_dt, .out_dt = out };
@@ -2362,10 +2372,6 @@ pub fn gemvHint8SwigluRotInput(
     return y;
 }
 
-fn isValidQ4FloatDt(dt: mlx.mlx_dtype) bool {
-    return dt == .bfloat16 or dt == .float16 or dt == .float32;
-}
-
 /// Why `gemvQ4G64PreRotated` refuses a call, or null when it takes it.
 pub fn refusalQ4G64PreRotated(
     x_rot: mlx.mlx_array,
@@ -2374,28 +2380,13 @@ pub fn refusalQ4G64PreRotated(
     biases: mlx.mlx_array,
     out_dt: mlx.mlx_dtype,
 ) ?[]const u8 {
-    const xs = mlx.getShape(x_rot);
-    const ws = mlx.getShape(w);
-    const ss = mlx.getShape(scales);
-    const bs = mlx.getShape(biases);
-    if (xs.len != 2 or ws.len != 2 or ss.len != 2 or bs.len != 2) return "x_rot, w, scales, biases must be 2D";
-    const m = xs[0];
-    const k = xs[1];
-    const n = ws[0];
-    if (m < 1 or m > max_m) return "M must be 1 to 16";
-    if (n < 1) return "N must be at least 1";
-    if (k < 256 or @rem(k, 256) != 0 or k > max_k) return "K must be a multiple of 256 from 256 to 65536";
-    if (ws[1] != @divExact(k, 8)) return "w must be [N, K/8]";
-    const ng64 = @divExact(k, 64);
-    if (ss[0] != n or ss[1] != ng64 or bs[0] != n or bs[1] != ng64) return "scales and biases must be [N, K/64]";
-    if (!isValidQ4FloatDt(mlx.mlx_array_dtype(x_rot))) return "x_rot must be bf16, f16, or f32";
-    if (mlx.mlx_array_dtype(w) != .uint32) return "w must be uint32";
-    if (!isValidQ4FloatDt(mlx.mlx_array_dtype(scales)) or !isValidQ4FloatDt(mlx.mlx_array_dtype(biases))) {
-        return "scales and biases must be bf16, f16, or f32";
-    }
-    if (!isValidQ4FloatDt(out_dt)) return "out_dt must be bf16, f16, or f32";
-    if (@divTrunc(@as(i64, n) + 15, 16) * 128 > std.math.maxInt(c_int)) return "grid is too large";
-    return null;
+    return f5a_refusal.refusalQ4G64PreRotated(
+        toF5aDesc(x_rot),
+        toF5aDesc(w),
+        toF5aDesc(scales),
+        toF5aDesc(biases),
+        toF5aDt(out_dt),
+    );
 }
 
 /// Coalesced multi-row affine Q4-G64 GEMV (`M = 1..16`, `K % 256 == 0`):
@@ -2663,24 +2654,13 @@ pub fn gemmI8NarrowB256FBlkMajorXs(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx
 
 /// Why `gemvI8B256SmallM` refuses a call, or null when it takes it.
 pub fn refusalGemvI8B256SmallM(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    const xqs = mlx.getShape(xq);
-    const wqs = mlx.getShape(wq);
-    if (xqs.len != 2 or wqs.len != 2 or xqs[1] != wqs[1]) return "xq and wq must be [M, K] and [N, K]";
-    const m = xqs[0];
-    const n = wqs[0];
-    const k = xqs[1];
-    if (m < 1 or m > max_m) return "M must be 1 to 16";
-    if (n < 1) return "N must be at least 1";
-    if (k < 256 or @rem(k, 256) != 0 or k > max_k) return "K must be a multiple of 256 from 256 to 65536";
-    if (mlx.mlx_array_dtype(xq) != .int8 or mlx.mlx_array_dtype(wq) != .int8) return "xq and wq must be int8";
-    if (mlx.mlx_array_dtype(xs) != .float32 or mlx.mlx_array_dtype(ws) != .float32) return "xs and ws must be f32";
-    const xss = mlx.getShape(xs);
-    const wss = mlx.getShape(ws);
-    const nb = @divExact(k, 256);
-    if (xss.len != 2 or xss[0] != m or xss[1] != nb) return "xs must be [M, K/256]";
-    if (wss.len != 2 or wss[0] != nb or wss[1] != n) return "ws must be [K/256, N]";
-    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
-    return null;
+    return f5a_refusal.refusalGemvI8B256SmallM(
+        toF5aDesc(xq),
+        toF5aDesc(xs),
+        toF5aDesc(wq),
+        toF5aDesc(ws),
+        toF5aDt(out),
+    );
 }
 
 /// Small-M (1..16) W8A8 SIMD GEMV (`int8 x int8 -> int32` per 256-block) over `xq [M, K]` int8,
