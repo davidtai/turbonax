@@ -3138,8 +3138,46 @@ fn makeRouteParGraph(comptime id: []const u8, comptime loader: *const tree.Kerne
     };
 }
 
-pub const graph_nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17 =
-    makeRouteParGraph("nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17", &node_route_par_inds_fast_loader, 17536);
+const SMEM_ROUTE_PAR_FAST = [_]c.SmemArrayDecl{
+    .{ .name = "masks", .elem_type = .atomic_u32, .count = 16 * 256 },
+    .{ .name = "exp_off", .elem_type = .u32, .count = 256 },
+    .{ .name = "w_pair", .elem_type = .u32, .count = 8 },
+    .{ .name = "w_tbig", .elem_type = .u32, .count = 8 },
+    .{ .name = "w_tsml", .elem_type = .u32, .count = 8 },
+    .{ .name = "w_act", .elem_type = .u32, .count = 8 },
+};
+
+pub const graph_nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initTypedSmem(
+            "nax_int8_moe_route_par_fast_inv_e256_bm32_k8_h17",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES_ROUTE_PAR,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{.{ .name = "total_pairs", .spec = .scalar_u32, .required = true }},
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = ROUTE_PAR_MAX_PAIRS,
+                .cpp_symbol = "MoeRouteParFastCore",
+                .cpp_header = "nax_int8/moe_route_par_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            &SMEM_ROUTE_PAR_FAST,
+            .minimal_tidx,
+            refPrefillRouterSort,
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_route_par_inds_fast_loader, .store = &node_route_par_inv_store },
+            MAP_SLOTS_ROUTE_PAR,
+        ),
+    },
+};
 pub const graph_nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17 =
     makeRouteParGraph("nax_int8_moe_route_par_pass2_inv_e256_bm32_k8_h17", &node_route_par_pass2_loader, 1152);
 
