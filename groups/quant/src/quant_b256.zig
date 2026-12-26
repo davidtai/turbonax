@@ -480,7 +480,11 @@ test "quant/quant_b256: single-owner domains (min/max/one-past, served K, generi
                 .q = common.makeFakeFacts(&.{ dom.max_m + 1, k }, .int8, 2),
                 .s = common.makeFakeFacts(&.{ nb, dom.max_m + 1 }, .float32, 3),
             });
-            try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &over_m, .{ .variant = variant }));
+            const over_err: op_contract.Error = if (@as(u64, dom.max_m + 1) * k > std.math.maxInt(u32))
+                error.ElementLimitExceeded
+            else
+                error.InvalidShape;
+            try std.testing.expectError(over_err, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &over_m, .{ .variant = variant }));
         }
         // Unserved K refused on explicit specialized variant
         const bad_k: usize = if (variant == .moe_fast2) 2048 else 512;
