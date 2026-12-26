@@ -542,6 +542,328 @@ test "gpu-oq4e-gdn-attn-lm-parity: LM head Q6-G64 0-ULP vs stock MLX 0.33.0 (BF1
     try std.testing.expectEqual(@as(usize, 0), total_wrong);
 }
 
+fn tailSplitMix64(state: *u64) u64 {
+    state.* +%= 0x9e3779b97f4a7c15;
+    var z = state.*;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+fn fillExactDyadicX(dst: []u16, seed: u64) void {
+    var st = seed;
+    for (dst) |*v| {
+        const idx: i32 = @as(i32, @intCast(tailSplitMix64(&st) % 9)) - 4; // [-4..4] exact integer
+        v.* = qs.f32ToBf16(@floatFromInt(idx));
+    }
+}
+
+fn fillExactDyadicAffine(arena: *qs.Arena, comptime bits: u32, n: usize, k: usize, seed: u64) !AffineTensors {
+    const w_cols: usize = (k * bits) / 32;
+    const g_cols: usize = k / 64;
+    const w = try arena.allocTensor(&.{ @intCast(n), @intCast(w_cols) }, .uint32);
+    const s = try arena.allocTensor(&.{ @intCast(n), @intCast(g_cols) }, .bfloat16);
+    const b = try arena.allocTensor(&.{ @intCast(n), @intCast(g_cols) }, .bfloat16);
+    var st = seed;
+    for (w.hostSlice(u32).?) |*v| v.* = @truncate(tailSplitMix64(&st));
+    const scale_lut = [_]f32{ 0.0625, 0.125, 0.25, 0.5 };
+    const bias_lut = [_]f32{ -1.0, -0.5, -0.25, 0.0, 0.25, 0.5 };
+    for (s.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(scale_lut[tailSplitMix64(&st) % scale_lut.len]);
+    for (b.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(bias_lut[tailSplitMix64(&st) % bias_lut.len]);
+    return .{ .w_q = w, .scales = s, .biases = b };
+}
+
+fn cpuRefAffineQmv(
+    comptime bits: u32,
+    m: usize,
+    n: usize,
+    k: usize,
+    x_bf16: []const u16,
+    w_u32: []const u32,
+    scales_bf16: []const u16,
+    biases_bf16: []const u16,
+    out_bf16: []u16,
+) void {
+    const w_row_bytes: usize = (k * bits) / 8;
+    const g_cols: usize = k / 64;
+    const w_bytes = std.mem.sliceAsBytes(w_u32);
+    for (0..m) |r| {
+        for (0..n) |c| {
+            var acc: f32 = 0.0;
+            const row_w = w_bytes[c * w_row_bytes ..][0..w_row_bytes];
+            for (0..g_cols) |g| {
+                const sv = fx.toF32(scales_bf16[c * g_cols + g]);
+                const bv = fx.toF32(biases_bf16[c * g_cols + g]);
+                var gdot: f32 = 0.0;
+                var gsum: f32 = 0.0;
+                for (0..64) |gi| {
+                    const ki = g * 64 + gi;
+                    const xv = fx.toF32(x_bf16[r * k + ki]);
+                    const q_val: u32 = if (bits == 8)
+                        row_w[ki]
+                    else blk: {
+                        const bit_off = ki * 6;
+                        const bo = bit_off >> 3;
+                        const sh: u4 = @intCast(bit_off & 7);
+                        const lo_byte: u16 = row_w[bo];
+                        const hi_byte: u16 = if (bo + 1 < w_row_bytes) row_w[bo + 1] else 0;
+                        const word: u16 = lo_byte | (hi_byte << 8);
+                        break :blk (word >> sh) & 0x3f;
+                    };
+                    gdot += xv * @as(f32, @floatFromInt(q_val));
+                    gsum += xv;
+                }
+                acc += sv * gdot + gsum * bv;
+            }
+            out_bf16[r * n + c] = qs.f32ToBf16(acc);
+        }
+    }
+}
+
+test "gpu-oq4e-gdn-attn-lm-parity: RowExact scalar-tail (n_out % RPS != 0) 0-ULP vs exact CPU & stock MLX M=1" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!nax(&ctx)) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const K: usize = 512;
+    const MAX_M: usize = 6; // rows 0..m-1 active; rows m..MAX_M-1 canary sentinel
+    const MS = [_]usize{ 1, 2, 3, 4, 5 };
+    const CANARY_U16: u16 = 0xDEAD;
+    const CANARY_F32_BITS: u32 = 0xDEAD0000;
+    const CANARY_F32: f32 = @bitCast(CANARY_F32_BITS);
+
+    const x_exact = try arena.allocTensor(&.{ MAX_M, K }, .bfloat16);
+    fillExactDyadicX(x_exact.hostSlice(u16).?, 0xC001);
+
+    const x_rand = try arena.allocTensor(&.{ MAX_M, K }, .bfloat16);
+    {
+        var st: u64 = 0xC002;
+        for (x_rand.hostSlice(u16).?) |*v| {
+            const signed_v: i32 = @as(i32, @intCast(tailSplitMix64(&st) % 4096)) - 2048;
+            v.* = qs.f32ToBf16(@as(f32, @floatFromInt(signed_v)) * 0x1p-10);
+        }
+    }
+    const x_one = try arena.allocTensor(&.{ 1, K }, .bfloat16);
+
+    var total_wrong: usize = 0;
+
+    // 1. Single Q8-G64 (`RPS=1` at M=1, `RPS=2` at M=2..5): odd `n_out in {5, 13}` hits `store_row_tail`.
+    for ([_]usize{ 5, 13 }) |n_out| {
+        const w_ex = try fillExactDyadicAffine(&arena, 8, n_out, K, 0xD100 + n_out);
+        const a_rnd: fx.Affine = .{ .seed = 0xE100 + n_out, .bits = 8, .group = 64, .unit = 0x1p-10, .n = n_out, .k = K };
+        const w_rnd = try allocAffine(&arena, a_rnd);
+
+        const cpu_ref = try std.testing.allocator.alloc(u16, MAX_M * n_out);
+        defer std.testing.allocator.free(cpu_ref);
+        cpuRefAffineQmv(8, MAX_M, n_out, K, x_exact.hostSlice(u16).?, w_ex.w_q.hostSlice(u32).?, w_ex.scales.hostSlice(u16).?, w_ex.biases.hostSlice(u16).?, cpu_ref);
+
+        const stock_ref = try std.testing.allocator.alloc(u16, MAX_M * n_out);
+        defer std.testing.allocator.free(stock_ref);
+        const y_one = try arena.allocTensor(&.{ 1, @intCast(n_out) }, .bfloat16);
+        for (0..MAX_M) |r| {
+            @memcpy(x_one.hostSlice(u16).?, x_rand.hostSlice(u16).?[r * K ..][0..K]);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, x_one, w_rnd.w_q, w_rnd.scales, w_rnd.biases, y_one, null);
+            enc.end();
+            _ = try cb.commitAndWait();
+            @memcpy(stock_ref[r * n_out ..][0..n_out], y_one.hostSlice(u16).?);
+        }
+
+        const y_ex = try arena.allocTensor(&.{ MAX_M, @intCast(n_out) }, .bfloat16);
+        const y_rnd = try arena.allocTensor(&.{ MAX_M, @intCast(n_out) }, .bfloat16);
+        for (MS) |m| {
+            @memset(y_ex.hostSlice(u16).?, CANARY_U16);
+            @memset(y_rnd.hostSlice(u16).?, CANARY_U16);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try rq.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = firstRows(x_exact, m),
+                .w_q = w_ex.w_q,
+                .scales = w_ex.scales,
+                .biases = w_ex.biases,
+                .y_out = firstRows(y_ex, m),
+            });
+            _ = try rq.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = firstRows(x_rand, m),
+                .w_q = w_rnd.w_q,
+                .scales = w_rnd.scales,
+                .biases = w_rnd.biases,
+                .y_out = firstRows(y_rnd, m),
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            total_wrong += checkDiff("tail.q8_single.cpu_exact", m, firstRows(y_ex, m), cpu_ref[0 .. m * n_out]);
+            total_wrong += checkDiff("tail.q8_single.stock_m1", m, firstRows(y_rnd, m), stock_ref[0 .. m * n_out]);
+            for (y_ex.hostSlice(u16).?[m * n_out ..]) |c| try std.testing.expectEqual(CANARY_U16, c);
+            for (y_rnd.hostSlice(u16).?[m * n_out ..]) |c| try std.testing.expectEqual(CANARY_U16, c);
+        }
+    }
+
+    // 2. Single Q6-G64 (`RPS=4` across M=1..5, both BF16 & direct F32): `n_out in {5, 6, 7, 15}` hits every `store_row_tail` branch.
+    for ([_]usize{ 5, 6, 7, 15 }) |n_out| {
+        const w_ex = try fillExactDyadicAffine(&arena, 6, n_out, K, 0xD200 + n_out);
+        const a_rnd: fx.Affine = .{ .seed = 0xE200 + n_out, .bits = 6, .group = 64, .unit = 0x1p-10, .n = n_out, .k = K };
+        const w_rnd = try allocAffine(&arena, a_rnd);
+
+        const cpu_ref = try std.testing.allocator.alloc(u16, MAX_M * n_out);
+        defer std.testing.allocator.free(cpu_ref);
+        cpuRefAffineQmv(6, MAX_M, n_out, K, x_exact.hostSlice(u16).?, w_ex.w_q.hostSlice(u32).?, w_ex.scales.hostSlice(u16).?, w_ex.biases.hostSlice(u16).?, cpu_ref);
+
+        const stock_ref = try std.testing.allocator.alloc(u16, MAX_M * n_out);
+        defer std.testing.allocator.free(stock_ref);
+        const y_one = try arena.allocTensor(&.{ 1, @intCast(n_out) }, .bfloat16);
+        for (0..MAX_M) |r| {
+            @memcpy(x_one.hostSlice(u16).?, x_rand.hostSlice(u16).?[r * K ..][0..K]);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 6, .group_size = 64 }, x_one, w_rnd.w_q, w_rnd.scales, w_rnd.biases, y_one, null);
+            enc.end();
+            _ = try cb.commitAndWait();
+            @memcpy(stock_ref[r * n_out ..][0..n_out], y_one.hostSlice(u16).?);
+        }
+
+        const y_ex_bf16 = try arena.allocTensor(&.{ MAX_M, @intCast(n_out) }, .bfloat16);
+        const y_ex_f32 = try arena.allocTensor(&.{ MAX_M, @intCast(n_out) }, .float32);
+        const y_rnd_bf16 = try arena.allocTensor(&.{ MAX_M, @intCast(n_out) }, .bfloat16);
+        const y_rnd_f32 = try arena.allocTensor(&.{ MAX_M, @intCast(n_out) }, .float32);
+        for (MS) |m| {
+            @memset(y_ex_bf16.hostSlice(u16).?, CANARY_U16);
+            @memset(y_ex_f32.hostSlice(f32).?, CANARY_F32);
+            @memset(y_rnd_bf16.hostSlice(u16).?, CANARY_U16);
+            @memset(y_rnd_f32.hostSlice(f32).?, CANARY_F32);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try rq.encodeQ6G64(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = firstRows(x_exact, m),
+                .w_q = w_ex.w_q,
+                .scales = w_ex.scales,
+                .biases = w_ex.biases,
+                .y_out = firstRows(y_ex_bf16, m),
+            });
+            _ = try rq.encodeQ6G64(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = firstRows(x_exact, m),
+                .w_q = w_ex.w_q,
+                .scales = w_ex.scales,
+                .biases = w_ex.biases,
+                .y_out = firstRows(y_ex_f32, m),
+            });
+            _ = try rq.encodeQ6G64(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = firstRows(x_rand, m),
+                .w_q = w_rnd.w_q,
+                .scales = w_rnd.scales,
+                .biases = w_rnd.biases,
+                .y_out = firstRows(y_rnd_bf16, m),
+            });
+            _ = try rq.encodeQ6G64(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = firstRows(x_rand, m),
+                .w_q = w_rnd.w_q,
+                .scales = w_rnd.scales,
+                .biases = w_rnd.biases,
+                .y_out = firstRows(y_rnd_f32, m),
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            total_wrong += checkDiff("tail.q6_single.bf16.cpu_exact", m, firstRows(y_ex_bf16, m), cpu_ref[0 .. m * n_out]);
+            total_wrong += checkDiff("tail.q6_single.bf16.stock_m1", m, firstRows(y_rnd_bf16, m), stock_ref[0 .. m * n_out]);
+            for (y_ex_f32.hostSlice(f32).?[0 .. m * n_out], cpu_ref[0 .. m * n_out]) |got_f, want_bf16| {
+                if (@as(u32, @bitCast(got_f)) != (@as(u32, want_bf16) << 16)) total_wrong += 1;
+            }
+            for (y_rnd_f32.hostSlice(f32).?[0 .. m * n_out], stock_ref[0 .. m * n_out]) |got_f, want_bf16| {
+                if (@as(u32, @bitCast(got_f)) != (@as(u32, want_bf16) << 16)) total_wrong += 1;
+            }
+            for (y_ex_bf16.hostSlice(u16).?[m * n_out ..]) |c| try std.testing.expectEqual(CANARY_U16, c);
+            for (y_rnd_bf16.hostSlice(u16).?[m * n_out ..]) |c| try std.testing.expectEqual(CANARY_U16, c);
+            for (y_ex_f32.hostSlice(f32).?[m * n_out ..]) |c| try std.testing.expectEqual(CANARY_F32_BITS, @as(u32, @bitCast(c)));
+            for (y_rnd_f32.hostSlice(f32).?[m * n_out ..]) |c| try std.testing.expectEqual(CANARY_F32_BITS, @as(u32, @bitCast(c)));
+        }
+    }
+
+    // 3. Group4 Q8-G64 (`r1_rps2` RPS=2 at M=1; `r2_rps4`/`r4_rps4` RPS=4 at M=2..5):
+    //    `n = (5, 6, 7, 15)` mixes rem 1/2/3 mod 4 + odd/even + multi-tile in one launch.
+    {
+        const G4_NS = [_]usize{ 5, 6, 7, 15 };
+        var w_ex: [4]AffineTensors = undefined;
+        var w_rnd: [4]AffineTensors = undefined;
+        var y_ex: [4]qs.Tensor = undefined;
+        var y_rnd: [4]qs.Tensor = undefined;
+        var cpu_refs: [4][]u16 = undefined;
+        var stock_refs: [4][]u16 = undefined;
+        for (G4_NS, 0..) |n_out, idx| {
+            w_ex[idx] = try fillExactDyadicAffine(&arena, 8, n_out, K, 0xD300 + idx * 17 + n_out);
+            const a_rnd: fx.Affine = .{ .seed = 0xE300 + idx * 17 + n_out, .bits = 8, .group = 64, .unit = 0x1p-10, .n = n_out, .k = K };
+            w_rnd[idx] = try allocAffine(&arena, a_rnd);
+            y_ex[idx] = try arena.allocTensor(&.{ MAX_M, @intCast(n_out) }, .bfloat16);
+            y_rnd[idx] = try arena.allocTensor(&.{ MAX_M, @intCast(n_out) }, .bfloat16);
+            cpu_refs[idx] = try std.testing.allocator.alloc(u16, MAX_M * n_out);
+            stock_refs[idx] = try std.testing.allocator.alloc(u16, MAX_M * n_out);
+            cpuRefAffineQmv(8, MAX_M, n_out, K, x_exact.hostSlice(u16).?, w_ex[idx].w_q.hostSlice(u32).?, w_ex[idx].scales.hostSlice(u16).?, w_ex[idx].biases.hostSlice(u16).?, cpu_refs[idx]);
+
+            const y_one = try arena.allocTensor(&.{ 1, @intCast(n_out) }, .bfloat16);
+            for (0..MAX_M) |r| {
+                @memcpy(x_one.hostSlice(u16).?, x_rand.hostSlice(u16).?[r * K ..][0..K]);
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 8, .group_size = 64 }, x_one, w_rnd[idx].w_q, w_rnd[idx].scales, w_rnd[idx].biases, y_one, null);
+                enc.end();
+                _ = try cb.commitAndWait();
+                @memcpy(stock_refs[idx][r * n_out ..][0..n_out], y_one.hostSlice(u16).?);
+            }
+        }
+        defer for (0..4) |idx| {
+            std.testing.allocator.free(cpu_refs[idx]);
+            std.testing.allocator.free(stock_refs[idx]);
+        };
+
+        for (MS) |m| {
+            for (0..4) |idx| {
+                @memset(y_ex[idx].hostSlice(u16).?, CANARY_U16);
+                @memset(y_rnd[idx].hostSlice(u16).?, CANARY_U16);
+            }
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try rq.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = firstRows(x_exact, m),
+                .m0 = w_ex[0].asWeights(),
+                .m1 = w_ex[1].asWeights(),
+                .m2 = w_ex[2].asWeights(),
+                .m3 = w_ex[3].asWeights(),
+                .y0 = firstRows(y_ex[0], m),
+                .y1 = firstRows(y_ex[1], m),
+                .y2 = firstRows(y_ex[2], m),
+                .y3 = firstRows(y_ex[3], m),
+            });
+            _ = try rq.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = firstRows(x_rand, m),
+                .m0 = w_rnd[0].asWeights(),
+                .m1 = w_rnd[1].asWeights(),
+                .m2 = w_rnd[2].asWeights(),
+                .m3 = w_rnd[3].asWeights(),
+                .y0 = firstRows(y_rnd[0], m),
+                .y1 = firstRows(y_rnd[1], m),
+                .y2 = firstRows(y_rnd[2], m),
+                .y3 = firstRows(y_rnd[3], m),
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            for (G4_NS, 0..) |n_out, idx| {
+                total_wrong += checkDiff("tail.group4.cpu_exact", m, firstRows(y_ex[idx], m), cpu_refs[idx][0 .. m * n_out]);
+                total_wrong += checkDiff("tail.group4.stock_m1", m, firstRows(y_rnd[idx], m), stock_refs[idx][0 .. m * n_out]);
+                for (y_ex[idx].hostSlice(u16).?[m * n_out ..]) |c| try std.testing.expectEqual(CANARY_U16, c);
+                for (y_rnd[idx].hostSlice(u16).?[m * n_out ..]) |c| try std.testing.expectEqual(CANARY_U16, c);
+            }
+        }
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), total_wrong);
+}
+
 test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -568,7 +890,7 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
 
-    // 1. encodeQ8G64: M=17 and K not multiple of 256
+    // 1. encodeQ8G64: M=17, K not multiple of 256, and unaligned byte_offset
     try std.testing.expectError(error.InvalidShape, rq.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
         .x_in = x_bad_m,
         .w_q = w_q,
@@ -583,8 +905,34 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .biases = b,
         .y_out = y_ok,
     }));
+    {
+        const x_unaligned = try x_ok.advanceBytes(8);
+        try std.testing.expectError(error.InvalidShape, rq.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_unaligned,
+            .w_q = w_q,
+            .scales = s,
+            .biases = b,
+            .y_out = y_ok,
+        }));
+        const w_unaligned = try w_q.advanceBytes(4);
+        try std.testing.expectError(error.InvalidShape, rq.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_ok,
+            .w_q = w_unaligned,
+            .scales = s,
+            .biases = b,
+            .y_out = y_ok,
+        }));
+        const y_unaligned = try y_ok.advanceBytes(4);
+        try std.testing.expectError(error.InvalidShape, rq.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_ok,
+            .w_q = w_q,
+            .scales = s,
+            .biases = b,
+            .y_out = y_unaligned,
+        }));
+    }
 
-    // 2. encodeGroup4Q8G64: M=17 and mismatched K
+    // 2. encodeGroup4Q8G64: M=17, mismatched K, and unaligned byte_offset
     const mw: rq.MatrixWeights = .{ .w_q = w_q, .scales = s, .biases = b };
     try std.testing.expectError(error.InvalidShape, rq.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, .{
         .x_in = x_bad_m,
@@ -608,8 +956,35 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .y2 = y_ok,
         .y3 = y_ok,
     }));
+    {
+        const w_unaligned = try w_q.advanceBytes(4);
+        const mw_bad: rq.MatrixWeights = .{ .w_q = w_unaligned, .scales = s, .biases = b };
+        try std.testing.expectError(error.InvalidShape, rq.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_ok,
+            .m0 = mw,
+            .m1 = mw,
+            .m2 = mw_bad,
+            .m3 = mw,
+            .y0 = y_ok,
+            .y1 = y_ok,
+            .y2 = y_ok,
+            .y3 = y_ok,
+        }));
+        const y_unaligned = try y_ok.advanceBytes(4);
+        try std.testing.expectError(error.InvalidShape, rq.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_ok,
+            .m0 = mw,
+            .m1 = mw,
+            .m2 = mw,
+            .m3 = mw,
+            .y0 = y_ok,
+            .y1 = y_ok,
+            .y2 = y_ok,
+            .y3 = y_unaligned,
+        }));
+    }
 
-    // 3. encodeQ6G64: M=17 and wrong w_q cols (Q8 w_q passed to Q6)
+    // 3. encodeQ6G64: M=17, wrong w_q cols (Q8 w_q passed to Q6), and unaligned byte_offset
     try std.testing.expectError(error.InvalidShape, rq.encodeQ6G64(ctx.dev, &ctx.pipelines, &enc, .{
         .x_in = x_bad_m,
         .w_q = w_q6,
@@ -624,6 +999,24 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .biases = b,
         .y_out = y_ok,
     }));
+    {
+        const w6_unaligned = try w_q6.advanceBytes(1);
+        try std.testing.expectError(error.InvalidShape, rq.encodeQ6G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_ok,
+            .w_q = w6_unaligned,
+            .scales = s,
+            .biases = b,
+            .y_out = y_ok,
+        }));
+        const y_f32_unaligned = try (try arena.allocTensor(&.{ 1, 64 }, .float32)).advanceBytes(8);
+        try std.testing.expectError(error.InvalidShape, rq.encodeQ6G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_ok,
+            .w_q = w_q6,
+            .scales = s,
+            .biases = b,
+            .y_out = y_f32_unaligned,
+        }));
+    }
 
     // 4. encodeOq4eDecodeStep: conv_out == conv_state aliasing MUST be refused (cross-TG race!),
     //    plus wrong state dtype (.bfloat16)

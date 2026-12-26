@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qmlx = @import("quickmlx");
 const nax_int8 = @import("turbonax_nax_int8");
 const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
@@ -44,7 +45,7 @@ fn fillDeterministicPosF32(dst: []f32, seed: u64) void {
 }
 
 const V1Compiled = struct {
-    gen: qs.custom_kernel.GeneratedKernel,
+    gen: qmlx.custom_kernel.GeneratedKernel,
     pso: qs.Pipeline,
 
     fn deinit(self: *V1Compiled, allocator: std.mem.Allocator) void {
@@ -68,7 +69,7 @@ fn compileV1GemvRow(
     defer allocator.free(src_full);
     const in_names = [_][]const u8{ "x_rot", "wq", "ws" };
     const out_names = [_][]const u8{"y"};
-    const desc: qs.custom_kernel.KernelDesc = .{
+    const desc: qmlx.custom_kernel.KernelDesc = .{
         .name = row.base_name,
         .input_names = &in_names,
         .output_names = &out_names,
@@ -77,7 +78,7 @@ fn compileV1GemvRow(
         .atomic_outputs = false,
         .math_mode = toQsMathMode(row.math_mode),
     };
-    const targs = [_]qs.custom_kernel.TemplateBinding{
+    const targs = [_]qmlx.custom_kernel.TemplateBinding{
         .{ .name = "BM", .value = .{ .int = @intCast(g.bm) } },
         .{ .name = "B_BLK", .value = .{ .int = @intCast(g.b_blk) } },
         .{ .name = "XT", .value = .{ .dtype = xt_dt } },
@@ -85,7 +86,7 @@ fn compileV1GemvRow(
     };
     const ins = [_]qs.Tensor{ x_rot, wq, ws };
     const outs = [_]qs.Tensor{y_v1};
-    var gen = try qs.custom_kernel.generateSource(allocator, desc, &ins, &outs, &targs);
+    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, &ins, &outs, &targs);
     errdefer gen.deinit(allocator);
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
     const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -107,15 +108,22 @@ const GemvMutCtx = struct {
 };
 
 fn dispatchGemvMut(ctx: *qs.Context, pso: qs.Pipeline, u: GemvMutCtx) !void {
+    const facts: qs.op_contract.Facts(nax_int8.dispatch.GemvArg) = .init(.{
+        .x_in = u.x_rot.facts(),
+        .w_q = u.wq.facts(),
+        .w_s = u.ws.facts(),
+        .y_out = u.y_v2.facts(),
+    });
+    const v = try qs.op_contract.validate(&nax_int8.dispatch.GEMV_CONTRACT, .metal, &facts, {});
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
-    try enc.bindPipeline(.{ .dispatch_ticket_kernels = null }, pso);
+    try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(u.x_rot, 0);
     try enc.setTensorReadOnly(u.wq, 1);
     try enc.setTensorReadOnly(u.ws, 2);
     try enc.setTensor(u.y_v2, 3);
     try enc.setValue(nax_int8.graphs.GemvParams, &u.params, 4);
-    try enc.launchThreadgroups(.{ .dispatch_ticket_kernels = null }, u.grid, u.tg);
+    try enc.launchThreadgroups(v.ticket(), u.grid, u.tg);
     enc.end();
     _ = try cb.commitAndWait();
 }
@@ -170,7 +178,7 @@ fn runGate(comptime run_timing: bool) !void {
                 var enc = try cb.beginCompute();
                 const ins = [_]qs.Tensor{ x_rot, wq, ws };
                 const outs = [_]qs.Tensor{y1.view};
-                try qs.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, sh.grid, sh.tg, null);
+                try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, sh.grid, sh.tg, null);
                 const res = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
                     .x_in = x_rot,
                     .w_q = wq,
@@ -275,7 +283,7 @@ fn runGate(comptime run_timing: bool) !void {
                     fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                         const ins = [_]qs.Tensor{ self.x_rot, self.wq, self.ws };
                         const outs = [_]qs.Tensor{self.y_out};
-                        try qs.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, &ins, &outs, self.v1_grid, self.v1_tg, null);
+                        try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.v1.pso, self.v1.gen.shape_infos, &ins, &outs, self.v1_grid, self.v1_tg, null);
                     }
                     fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                         _ = try nax_int8.encodeGemv(self.ctx.dev, &self.ctx.pipelines, enc, .{ .x_in = self.x_rot, .w_q = self.wq, .w_s = self.ws, .y_out = self.y_out });
