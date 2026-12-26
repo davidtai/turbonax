@@ -1146,6 +1146,12 @@ pub fn build(b: *std.Build) void {
     pr14_gate_mod.addAnonymousImport("v1_qsa_metal", .{
         .root_source_file = b.path("src/attention/qsa.metal"),
     });
+    pr14_gate_mod.addAnonymousImport("qs_kernel_h", .{
+        .root_source_file = qs_dep.path("packages/groups/common/include/qs_kernel.h"),
+    });
+    pr14_gate_mod.addAnonymousImport("qsa_146_positive_control_metal", .{
+        .root_source_file = b.path("tests/fixtures/qsa_146_positive_control.metal"),
+    });
 
     const pr14_parity_test = addStrictTest(b, .{
         .name = "turbonax-pr14-mtp-verify-parity",
@@ -1197,13 +1203,13 @@ pub fn build(b: *std.Build) void {
     });
     const gpu_tree_dec_solo_rep_compile_step = b.step(
         "gpu-qsa-tree-dec-solo-repeatability-compile",
-        "Compile QSA TreeDecSoloMultiq (w8 NS=40,80; w6 NS=40) & DecodePartsTree (M=7,8) 999x repeatability GPU gate",
+        "Compile QSA d2_rawml positive control (160 TGs) + TreeDecSoloMultiq w8/w6 (80/160/512 TGs) & DecodePartsTree (M=7,8) 999x repeatability GPU gate",
     );
     gpu_tree_dec_solo_rep_compile_step.dependOn(&tree_dec_solo_rep_test.step);
 
     const gpu_tree_dec_solo_rep_step = b.step(
         "gpu-qsa-tree-dec-solo-repeatability",
-        "Run QSA TreeDecSoloMultiq (w8 NS=40,80; w6 NS=40) & DecodePartsTree (M=7,8) 999x repeatability GPU gate",
+        "Run QSA d2_rawml positive control (160 TGs) + TreeDecSoloMultiq w8/w6 (80/160/512 TGs) & DecodePartsTree (M=7,8) 999x repeatability GPU gate",
     );
     const run_tree_dec_solo_rep = b.addRunArtifact(tree_dec_solo_rep_test);
     run_tree_dec_solo_rep.has_side_effects = true;

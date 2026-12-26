@@ -24,6 +24,7 @@ const harness = @import("gpu_gate_harness.zig");
 
 const v1_epilogue_src = @embedFile("v1_epilogue_metal");
 const v1_qsa_src = @embedFile("v1_qsa_metal");
+const qsa_146_positive_control_src = @embedFile("qs_kernel_h") ++ "\n" ++ @embedFile("qsa_146_positive_control_metal");
 
 const allocGuardedTensor = harness.allocGuardedTensor;
 const f32ToBf16Bits = harness.f32ToBf16Bits;
@@ -1797,13 +1798,13 @@ fn verifyTreeSdpaAndMerge(
     std.debug.print("[PR14] PASS L83+/L49 tree_dec_solo_multiq (W=2..8, linear+tree, NS=3/9/40) + small_s_merge (NS=16,40,65,130,256, 0-ULP + f64 oracle + 2 mutants)\n", .{});
 }
 
-const Ns80StressCfg = struct { ns: u32, m_chunk: u32, q_len: u32, p0: u32, kb: u32 };
-const Ns80StressDims = struct { bl_s2: u32 };
+const NsStressCfg = struct { ns: u32, m_chunk: u32, q_len: u32, p0: u32, kb: u32 };
+const NsStressDims = struct { bl_s2: u32 };
 
-fn validateNs80Stress(
+fn validateNsStress(
     facts: *const qs.op_contract.Facts(qsa.verify_tree_sdpa.TreeDecSoloArg),
-    cfg: Ns80StressCfg,
-) qs.op_contract.Error!qs.op_contract.Need(qsa.verify_tree_sdpa.TreeDecSoloArg, Ns80StressDims) {
+    cfg: NsStressCfg,
+) qs.op_contract.Error!qs.op_contract.Need(qsa.verify_tree_sdpa.TreeDecSoloArg, NsStressDims) {
     const ts = qsa.verify_tree_sdpa;
     const op_contract = qs.op_contract;
     const blf = facts.get(.blkb) orelse return error.InvalidShape;
@@ -1829,11 +1830,11 @@ fn validateNs80Stress(
     };
 }
 
-const NS80_STRESS_CONTRACT: qs.op_contract.OpContract(
+const NS_STRESS_CONTRACT: qs.op_contract.OpContract(
     qsa.verify_tree_sdpa.TreeDecSoloArg,
     qsa.prep.Route,
-    Ns80StressCfg,
-    Ns80StressDims,
+    NsStressCfg,
+    NsStressDims,
 ) = .{
     .args = .init(.{
         .qb = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(4), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .strided }), .extent = .at_least, .in_place_with = null },
@@ -1846,11 +1847,14 @@ const NS80_STRESS_CONTRACT: qs.op_contract.OpContract(
         .pacc = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(4), .dtypes = qs.op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .pml = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(4), .dtypes = qs.op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
-    .kernels = .init(.{ .metal = &.{(qsa.verify_tree_sdpa.treeSoloBundleForQLen(8) catch unreachable).fn_name_z} }),
-    .dims = validateNs80Stress,
+    .kernels = .init(.{ .metal = &.{
+        (qsa.verify_tree_sdpa.treeSoloBundleForQLen(6) catch unreachable).fn_name_z,
+        (qsa.verify_tree_sdpa.treeSoloBundleForQLen(8) catch unreachable).fn_name_z,
+    } }),
+    .dims = validateNsStress,
 };
 
-fn encodeTreeDecSoloNs80Stress(
+fn encodeTreeDecSoloNsStress(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
     spec: qsa.verify_tree_sdpa.TreeDecSoloSpec,
@@ -1870,7 +1874,7 @@ fn encodeTreeDecSoloNs80Stress(
         .pacc = spec.pacc.facts(),
         .pml = spec.pml.facts(),
     });
-    const v = try op_contract.validate(&NS80_STRESS_CONTRACT, .metal, &facts, .{
+    const v = try op_contract.validate(&NS_STRESS_CONTRACT, .metal, &facts, .{
         .ns = n_splits_override,
         .m_chunk = spec.m_chunk,
         .q_len = spec.q_len,
@@ -1914,6 +1918,133 @@ fn encodeTreeDecSoloNs80Stress(
     try enc.setTensor(spec.pml, comptime qsa.prep.bufSlot(root, "pml"));
     try enc.setValue(qsa.graphs.TreeDecSoloMultiqParams, &p, comptime qsa.prep.paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), .{ n_splits_override, ts.HK_COUNT, 1 }, .{ ts.TG_THREADS, 1, 1 });
+}
+
+extern "c" fn memcmp(a: *const anyopaque, b: *const anyopaque, n: usize) c_int;
+extern "c" fn memset(dst: *anyopaque, c: c_int, n: usize) *anyopaque;
+
+fn eqlSliceFast(comptime T: type, a: []const T, b: []const T) bool {
+    if (a.len != b.len) return false;
+    if (a.len == 0) return true;
+    return memcmp(a.ptr, b.ptr, a.len * @sizeOf(T)) == 0;
+}
+
+fn memsetBytesFast(dst: []u8, val: u8) void {
+    if (dst.len == 0) return;
+    _ = memset(dst.ptr, @intCast(val), dst.len);
+}
+
+fn verifyQsa146PositiveControl(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    arena: *qs.Arena,
+    repeats: usize,
+) !void {
+    const ts = qsa.verify_tree_sdpa;
+    const pos_repeats: usize = @min(repeats, 499);
+    const fn_name_z = (try ts.treeSoloBundleForQLen(8)).fn_name_z;
+    // Compile verbatim d2_rawml positive control with MTLMathModeSafe + precise FP + QS_FP_CONTRACT_ON=1.
+    const pso_pos = try ctx.pipelines.getOrCompile(ctx.dev, qsa_146_positive_control_src, fn_name_z, .mlx_stock);
+
+    try arena.reset();
+    const ql: u32 = 8;
+    const p0: u32 = 4096;
+    const kb: u32 = 128;
+    const ns: u32 = 80; // 80x2 = 160 TGs
+    const scale: f32 = 0.0625;
+
+    const q_t = try arena.allocTensor(&.{ 1, 16, @intCast(ql), 256 }, .bfloat16);
+    const nk_t = try arena.allocTensor(&.{ 1, 2, @intCast(ql), 256 }, .bfloat16);
+    const nv_t = try arena.allocTensor(&.{ 1, 2, @intCast(ql), 256 }, .bfloat16);
+    const blk_t = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(kb) }, .int32);
+    const anc_t = try arena.allocTensor(&.{@intCast(ql)}, .uint32);
+    const hk_t = try arena.allocTensor(&.{ 1, 2, @intCast(p0), 256 }, .bfloat16);
+    const hv_t = try arena.allocTensor(&.{ 1, 2, @intCast(p0), 256 }, .bfloat16);
+    const pacc_t = try arena.allocTensor(&.{ 16, @intCast(ql), @intCast(ns), 256 }, .float32);
+    const pml_t = try arena.allocTensor(&.{ 16, @intCast(ql), @intCast(ns), 2 }, .float32);
+
+    fillBf16(q_t.hostSlice(u16).?, 0x1460001, 2.0);
+    fillBf16(nk_t.hostSlice(u16).?, 0x1460002, 0.3);
+    fillBf16(nv_t.hostSlice(u16).?, 0x1460003, 0.3);
+    fillBf16(hk_t.hostSlice(u16).?, 0x1460004, 0.3);
+    fillBf16(hv_t.hostSlice(u16).?, 0x1460005, 0.3);
+    @memset(blk_t.hostSlice(i32).?, 0);
+    @memset(anc_t.hostSlice(u32).?, 0);
+
+    const spec: ts.TreeDecSoloSpec = .{
+        .qb = q_t,
+        .nkb = nk_t,
+        .nvb = nv_t,
+        .blkb = blk_t,
+        .ancb = anc_t,
+        .hk0 = hk_t,
+        .hv0 = hv_t,
+        .pacc = pacc_t,
+        .pml = pml_t,
+        .ratio = 4,
+        .scale = scale,
+        .m_chunk = ql,
+        .chunk_row0 = 0,
+        .row_off = 0,
+        .q_len = ql,
+        .p0 = p0,
+        .nb_blk_limit = 0,
+        .nk_len = ql,
+        .tree_mode = false,
+        .kb = kb,
+    };
+
+    const pacc_ref = try allocator.alloc(u32, pacc_t.hostSlice(u32).?.len);
+    defer allocator.free(pacc_ref);
+    const pml_ref = try allocator.alloc(u32, pml_t.hostSlice(u32).?.len);
+    defer allocator.free(pml_ref);
+
+    var bad_runs: usize = 0;
+    var pacc_bad: usize = 0;
+    var row7_pml_diffs: usize = 0;
+    for (0..pos_repeats + 1) |rep| {
+        memsetBytesFast(pacc_t.hostSlice(u8).?, 0xA5);
+        memsetBytesFast(pml_t.hostSlice(u8).?, 0x5A);
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try encodeTreeDecSoloNsStress(&enc, pso_pos, spec, ns);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const pa = pacc_t.hostSlice(u32).?;
+        const pm = pml_t.hostSlice(u32).?;
+        if (rep == 0) {
+            @memcpy(pacc_ref, pa);
+            @memcpy(pml_ref, pm);
+        } else {
+            if (!eqlSliceFast(u32, pacc_ref, pa)) pacc_bad += 1;
+            if (!eqlSliceFast(u32, pml_ref, pm)) {
+                bad_runs += 1;
+                for (0..16) |h| {
+                    for (0..8) |s| {
+                        for (0..ns) |sp| {
+                            const pidx = (h * 8 + s) * ns + sp;
+                            if (pml_ref[pidx * 2] != pm[pidx * 2] or pml_ref[pidx * 2 + 1] != pm[pidx * 2 + 1]) {
+                                if (s == 7) row7_pml_diffs += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (bad_runs == 0) {
+        std.debug.print(
+            "[REPEATABILITY] POSITIVE CONTROL FAIL d2_rawml (160 TGs) on {s}: bad_runs=0/{d} (pacc_bad={d}) — fault did not reproduce on this GPU/driver\n",
+            .{ ctx.dev.info.name(), pos_repeats, pacc_bad },
+        );
+        return error.PositiveControlDidNotTrigger;
+    }
+    std.debug.print(
+        "[REPEATABILITY] POSITIVE CONTROL PASS d2_rawml (160 TGs): {d}/{d} corrupted runs ({d} row-7 pml diffs, pacc_bad={d}) — fault active on this GPU/driver ({s})\n",
+        .{ bad_runs, pos_repeats, row7_pml_diffs, pacc_bad, ctx.dev.info.name() },
+    );
 }
 
 fn verifyHead0TreeSdpaOracle(
@@ -2010,7 +2141,10 @@ fn verifyTreeSdpaRepeatability(
     const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, ts.SMALL_S_MERGE_BUNDLE);
     const scale: f32 = 0.0625;
 
-    // 1. QsaTreeDecSoloMultiqCore (w8 NS=40=80 TGs, w8 NS=80=160 TGs, w6 NS=40=80 TGs) + encodeSmallSMerge
+    // 0. Positive control: d2_rawml at 160 TGs (80x2) must fail in the same run.
+    try verifyQsa146PositiveControl(allocator, ctx, arena, repeats);
+
+    // 1. QsaTreeDecSoloMultiqCore (w8 & w6 at served 80 TGs, 160 TGs, and 512 TGs) + encodeSmallSMerge
     const SoloCase = struct {
         label: []const u8,
         q_len: u32,
@@ -2024,7 +2158,10 @@ fn verifyTreeSdpaRepeatability(
     const solo_cases = [_]SoloCase{
         .{ .label = "tree_dec_solo_w8_ns40", .q_len = 8, .p0 = 4099, .kb = 512, .ns = 40, .tree_mode = true, .nb_blk_limit = 1026, .override_ns = false },
         .{ .label = "tree_dec_solo_w8_ns80", .q_len = 8, .p0 = 4099, .kb = 512, .ns = 80, .tree_mode = true, .nb_blk_limit = 1026, .override_ns = true },
+        .{ .label = "tree_dec_solo_w8_ns256", .q_len = 8, .p0 = 4099, .kb = 512, .ns = 256, .tree_mode = true, .nb_blk_limit = 1026, .override_ns = true },
         .{ .label = "tree_dec_solo_w6_ns40", .q_len = 6, .p0 = 4099, .kb = 512, .ns = 40, .tree_mode = true, .nb_blk_limit = 1026, .override_ns = false },
+        .{ .label = "tree_dec_solo_w6_ns80", .q_len = 6, .p0 = 4099, .kb = 512, .ns = 80, .tree_mode = true, .nb_blk_limit = 1026, .override_ns = true },
+        .{ .label = "tree_dec_solo_w6_ns256", .q_len = 6, .p0 = 4099, .kb = 512, .ns = 256, .tree_mode = true, .nb_blk_limit = 1026, .override_ns = true },
     };
 
     for (solo_cases, 0..) |rc, ci| {
@@ -2136,7 +2273,7 @@ fn verifyTreeSdpaRepeatability(
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
             if (rc.override_ns) {
-                try encodeTreeDecSoloNs80Stress(&enc, pso_tree, spec, ns);
+                try encodeTreeDecSoloNsStress(&enc, pso_tree, spec, ns);
             } else {
                 _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_tree, spec);
             }
@@ -2154,7 +2291,7 @@ fn verifyTreeSdpaRepeatability(
                 @memcpy(out_ref, oa);
                 try verifyHead0TreeSdpaOracle(allocator, rc.label, q_t, hk_t, hv_t, nk_t, nv_t, blk_t, anc_t, oa, ql, p0, rc.kb, rc.tree_mode, scale);
             } else {
-                if (!std.mem.eql(u32, pacc_ref, pa)) {
+                if (!eqlSliceFast(u32, pacc_ref, pa)) {
                     for (pacc_ref, pa, 0..) |r0, rv, idx| {
                         if (r0 != rv) {
                             std.debug.print("[REPEATABILITY FAIL {s}] rep={d}/{d} pacc[{d}] ref=0x{x:0>8} got=0x{x:0>8}\n", .{ rc.label, rep, repeats, idx, r0, rv });
@@ -2162,7 +2299,7 @@ fn verifyTreeSdpaRepeatability(
                         }
                     }
                 }
-                if (!std.mem.eql(u32, pml_ref, pm)) {
+                if (!eqlSliceFast(u32, pml_ref, pm)) {
                     for (pml_ref, pm, 0..) |r0, rv, idx| {
                         if (r0 != rv) {
                             std.debug.print("[REPEATABILITY FAIL {s}] rep={d}/{d} pml[{d}] ref=0x{x:0>8} got=0x{x:0>8}\n", .{ rc.label, rep, repeats, idx, r0, rv });
@@ -2170,7 +2307,7 @@ fn verifyTreeSdpaRepeatability(
                         }
                     }
                 }
-                if (!std.mem.eql(u16, out_ref, oa)) {
+                if (!eqlSliceFast(u16, out_ref, oa)) {
                     for (out_ref, oa, 0..) |r0, rv, idx| {
                         if (r0 != rv) {
                             std.debug.print("[REPEATABILITY FAIL {s}] rep={d}/{d} out[{d}] ref=0x{x:0>4} got=0x{x:0>4}\n", .{ rc.label, rep, repeats, idx, r0, rv });
@@ -2295,7 +2432,7 @@ fn verifyTreeSdpaRepeatability(
                 @memcpy(out_ref, oa);
                 try verifyHead0TreeSdpaOracle(allocator, label, q_t, hk_t, hv_t, nk_t, nv_t, blk_t, anc_t, oa, ql, p0, kb, true, scale);
             } else {
-                if (!std.mem.eql(u32, pacc_ref, pa)) {
+                if (!eqlSliceFast(u32, pacc_ref, pa)) {
                     for (pacc_ref, pa, 0..) |r0, rv, idx| {
                         if (r0 != rv) {
                             std.debug.print("[REPEATABILITY FAIL {s}] rep={d}/{d} pacc[{d}] ref=0x{x:0>8} got=0x{x:0>8}\n", .{ label, rep, repeats, idx, r0, rv });
@@ -2303,7 +2440,7 @@ fn verifyTreeSdpaRepeatability(
                         }
                     }
                 }
-                if (!std.mem.eql(u32, pml_ref, pm)) {
+                if (!eqlSliceFast(u32, pml_ref, pm)) {
                     for (pml_ref, pm, 0..) |r0, rv, idx| {
                         if (r0 != rv) {
                             std.debug.print("[REPEATABILITY FAIL {s}] rep={d}/{d} pml[{d}] ref=0x{x:0>8} got=0x{x:0>8}\n", .{ label, rep, repeats, idx, r0, rv });
@@ -2311,7 +2448,7 @@ fn verifyTreeSdpaRepeatability(
                         }
                     }
                 }
-                if (!std.mem.eql(u16, out_ref, oa)) {
+                if (!eqlSliceFast(u16, out_ref, oa)) {
                     for (out_ref, oa, 0..) |r0, rv, idx| {
                         if (r0 != rv) {
                             std.debug.print("[REPEATABILITY FAIL {s}] rep={d}/{d} out[{d}] ref=0x{x:0>4} got=0x{x:0>4}\n", .{ label, rep, repeats, idx, r0, rv });
@@ -2384,6 +2521,6 @@ test "gpu-qsa-tree-dec-solo-parity: W=2..8 0-ULP vs v1 + f64 oracle + 2 GPU muta
     try runTreeSdpaParityOnlyGate();
 }
 
-test "gpu-qsa-tree-dec-solo-repeatability: w8 (NS=40,80), w6 (NS=40) & decode_parts_tree (M=7,8) 999x" {
+test "gpu-qsa-tree-dec-solo-repeatability: d2_rawml positive control (160 TGs) + w8/w6 (80/160/512 TGs) & decode_parts_tree (M=7,8) 999x" {
     try runTreeSdpaRepeatabilityGate();
 }
