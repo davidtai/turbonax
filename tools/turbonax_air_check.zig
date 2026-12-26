@@ -2398,6 +2398,37 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_gdn_oq4e_ng_dir.metal",
         .file_mut = "air_gdn_oq4e_ng_mut.metal",
     },
+    // Proof 50: GDN BF16 Norm-Gate Strided-Z (`GdnBf16NormGateCore` + `GdnBf16NormGateStridedZLoader`, TG=32).
+    .{
+        .name = "gdn_bf16_norm_gate_strided_z_bf16",
+        .filename = "gdn_bf16_norm_gate_strided_z_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__gdn_bf16_norm_gate_strided_z_bf16(",
+        .gen_fn = "qs_fus__gdn_bf16_norm_gate_strided_z_bf16",
+        .dir_fn = "qs_direct__gdn_bf16_norm_gate_strided_z_bf16",
+        .direct_tail =
+        \\struct QsDirectGdnBf16NormGateStridedZBinding {
+        \\    typedef ::qs_hooks::GdnBf16NormGateStridedZLoader in_t;
+        \\    typedef ::qs_hooks::GdnBf16NormGateStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__gdn_bf16_norm_gate_strided_z_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_y_in, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_z_buf, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_norm_w, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 3),
+        \\    QS_PARAM(::qs_gen__gdn_bf16_norm_gate_strided_z_bf16__metal::Params, qs__params, 4)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__gdn_bf16_norm_gate_strided_z_bf16__metal::Bindings qs__b = { qs__op_y_in, qs__op_z_buf, qs__op_norm_w, qs__op_y_out };
+        \\    ::qs_cores::GdnBf16NormGateCore::template run<QsDirectGdnBf16NormGateStridedZBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "metal::precise::exp(-zv4.x)",
+        .mut_replacement = "metal::precise::exp(zv4.x)",
+        .file_gen = "air_gdn_bf16_ng_stridedz_gen.metal",
+        .file_dir = "air_gdn_bf16_ng_stridedz_dir.metal",
+        .file_mut = "air_gdn_bf16_ng_stridedz_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {

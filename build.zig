@@ -1915,6 +1915,30 @@ pub fn build(b: *std.Build) void {
     run_moe_det5_hover_guard_parity.has_side_effects = true;
     gpu_moe_det5_hover_guard_parity_step.dependOn(&run_moe_det5_hover_guard_parity.step);
 
+    // GDN BF16 Norm-Gate Strided-Z (`GdnBf16NormGateStridedZLoader`, TG=32) GPU parity & mutant gate
+    const gdn_normgate_stridedz_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_gdn_normgate_stridedz_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    const gdn_normgate_stridedz_test = addStrictTest(b, .{
+        .name = "gpu-gdn-normgate-stridedz-parity",
+        .root_module = gdn_normgate_stridedz_mod,
+        .filters = &.{"gpu-gdn-normgate-stridedz-parity:"},
+    });
+    const gpu_gdn_normgate_stridedz_compile_step = b.step("gpu-gdn-normgate-stridedz-compile", "Compile GDN BF16 norm-gate strided-Z GPU parity and mutant gate without running");
+    gpu_gdn_normgate_stridedz_compile_step.dependOn(&b.addInstallArtifact(gdn_normgate_stridedz_test, .{}).step);
+
+    const gpu_gdn_normgate_stridedz_parity_step = b.step("gpu-gdn-normgate-stridedz-parity", "Run GDN BF16 norm-gate strided-Z GPU parity, fallback, and 3-mutant gate");
+    const run_gdn_normgate_stridedz_parity = b.addRunArtifact(gdn_normgate_stridedz_test);
+    run_gdn_normgate_stridedz_parity.has_side_effects = true;
+    gpu_gdn_normgate_stridedz_parity_step.dependOn(&run_gdn_normgate_stridedz_parity.step);
+
     // Attach canonical `microbench_core` (or fail-closed stub when `-Dmicrobench` is omitted)
     // to every GPU gate test module so all speed gates share one timer interface.
     for ([_]*std.Build.Module{
@@ -1943,6 +1967,7 @@ pub fn build(b: *std.Build) void {
         oq4e_gdn_attn_lm_mod,
         gdn_1disp_grid_mod,
         oq4e_verify_parity_mod,
+        gdn_normgate_stridedz_mod,
     }) |gate_mod| {
         gate_mod.addImport("microbench_core", mb_core_mod);
     }
