@@ -106,6 +106,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const refusal_grid_mod = b.createModule(.{
+        .root_source_file = b.path("groups/common/refusal_grid.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const hint8_format_mod = b.createModule(.{
         .root_source_file = b.path("groups/quant/src/hint8_format.zig"),
         .target = target,
@@ -499,6 +504,13 @@ pub fn build(b: *std.Build) void {
     const run_attn_unit = b.addRunArtifact(attn_unit_test);
     v2_step.dependOn(&run_attn_unit.step);
     step.dependOn(&run_attn_unit.step);
+
+    const run_refusal_grid_test = b.addRunArtifact(addStrictTest(b, .{
+        .name = "turbonax-refusal-grid-test",
+        .root_module = refusal_grid_mod,
+    }));
+    v2_step.dependOn(&run_refusal_grid_test.step);
+    step.dependOn(&run_refusal_grid_test.step);
 
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{
