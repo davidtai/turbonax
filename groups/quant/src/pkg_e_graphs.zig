@@ -289,29 +289,31 @@ pub const node_gen_f32_rr1 = makeLoaderNode("quant_gen_f32_rr1_loader", "QuantGe
 pub const node_gen_f32_rr2 = makeLoaderNode("quant_gen_f32_rr2_loader", "QuantGenF32Rr2Loader", VT_F32, null);
 pub const node_gen_f32_rr4 = makeLoaderNode("quant_gen_f32_rr4_loader", "QuantGenF32Rr4Loader", VT_F32, null);
 pub const node_gen_f32_rr8 = makeLoaderNode("quant_gen_f32_rr8_loader", "QuantGenF32Rr8Loader", VT_F32, null);
+pub const node_gen_rf_bf16 = makeLoaderNode("quant_gen_rf_bf16_loader", "QuantGenRfBf16Loader", VT_BF16, null);
+pub const node_gen_rf_f32 = makeLoaderNode("quant_gen_rf_f32_loader", "QuantGenRfF32Loader", VT_F32, null);
 
 pub const node_store_gen_plain = makeGenStoreNode("quant_gen_plain_store", "QuantGenPlainStore", null);
 pub const node_store_gen_rot_bf16 = makeGenStoreNode("quant_gen_rot_bf16_store", "QuantGenRotBf16Store", VT_BF16);
 pub const node_store_gen_rot_f32 = makeGenStoreNode("quant_gen_rot_f32_store", "QuantGenRotF32Store", VT_F32);
 
-// ── 1. Small-M RF (2 graphs) ──
+// ── 1. Small-M RF (2 graphs, unified into `QuantGeneralCore` via `QuantGenRf*Loader`) ──
 pub const graph_quant_smallm_rf_bf16 = makeCoreGraph(
     "quant_smallm_rf_bf16",
-    "QuantSmallMRfCore",
+    "QuantGeneralCore",
     "quant/quant_b256_core.qkh.hpp",
     SMALLM_RF_SMEM_BYTES,
-    &graphs.node_in_bf16_runtime_k,
-    &graphs.node_store_quant_rm,
+    &node_gen_rf_bf16,
+    &node_store_gen_plain,
     VT_I8,
     &.{scalarU32("m_rows")},
 );
 pub const graph_quant_smallm_rf_f32 = makeCoreGraph(
     "quant_smallm_rf_f32",
-    "QuantSmallMRfCore",
+    "QuantGeneralCore",
     "quant/quant_b256_core.qkh.hpp",
     SMALLM_RF_SMEM_BYTES,
-    &node_in_f32_h256,
-    &graphs.node_store_quant_rm,
+    &node_gen_rf_f32,
+    &node_store_gen_plain,
     VT_I8,
     &.{scalarU32("m_rows")},
 );
