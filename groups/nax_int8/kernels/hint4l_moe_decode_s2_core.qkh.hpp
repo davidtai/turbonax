@@ -391,7 +391,8 @@ struct Hint4lMoeDecodeS2RowsCore {
         threadgroup float* lut_tg = reinterpret_cast<threadgroup float*>(smem);
         threadgroup uint* pair_tg = reinterpret_cast<threadgroup uint*>(smem + 1024u);
         threadgroup float* sc_tg = reinterpret_cast<threadgroup float*>(smem + 1280u);
-        // [24 pairs of the rows 1-3 of a group][256 threads]; a thread reads only what it has written.
+        // [24 pairs of the rows 1-3 of a group][256 threads]. A thread reads only what it has written, so no barrier is
+        // needed. It is thread-private data: a private array with an index known only at run time would go to the stack.
         threadgroup float* parked = reinterpret_cast<threadgroup float*>(smem + kParkedOff);
 
         lut_tg[tid] = float(TNX_HINT4_LUT_G16_I8[tid]);

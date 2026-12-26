@@ -437,6 +437,93 @@ test "gpu-hint4l-check-rows: another sum order in the shared expert's stage 1 is
     );
 }
 
+test "gpu-hint4l-check-rows: a parked product of another expert is seen" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    var arena = try ctx.createArena(96 * 1024 * 1024);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x84_7005);
+    const r = prng.random();
+
+    const M = 8;
+    const want = try harness.allocGuardedTensor(&arena, &.{ M, 2048 }, .bfloat16, false);
+    const got = try harness.allocGuardedTensor(&arena, &.{ M, 2048 }, .bfloat16, true);
+    const spec: dec.Hint4lDecodeS2Spec = .{
+        .act_rot = try arena.allocTensor(&.{ M * (TOPK + 1), 512 }, .bfloat16),
+        .w_dn = try arena.allocTensor(&.{ E, 2048, 256 }, .uint8),
+        .ms_dn = try arena.allocTensor(&.{ E, 2048, 2 }, .uint64),
+        .ws_dn = try arena.allocTensor(&.{ E, 2048, 2 }, .float32),
+        .inds = try arena.allocTensor(&.{M * TOPK}, .uint32),
+        .scores = try arena.allocTensor(&.{M * TOPK}, .bfloat16),
+        .w_sdn = try arena.allocTensor(&.{ 2048, 512 }, .int8),
+        .ws_sdn = try arena.allocTensor(&.{ 2, 2048 }, .float32),
+        .gate = try arena.allocTensor(&.{M}, .bfloat16),
+        .out = got.view,
+    };
+    fillX(spec.act_rot, r, .random);
+    for ([_]qs.Tensor{ spec.w_dn, spec.ms_dn, spec.w_sdn }) |t| r.bytes(t.hostPtr().?[0..t.nbytes()]);
+    for ([_]qs.Tensor{ spec.ws_dn, spec.ws_sdn }) |t| {
+        for (t.hostSlice(f32).?) |*v| v.* = 0.0005 + r.float(f32) * 0.0005;
+    }
+    for (spec.scores.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(0.05 + r.float(f32) * 0.2);
+    for (spec.gate.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(r.float(f32) * 4 - 2);
+    // All rows have the same 8 experts, so that every place for a parked product is used.
+    fillInds(spec.inds.hostSlice(u32).?, TOPK);
+
+    // Plain decode takes a row's 8 routed activations and the shared one behind them.
+    const act1 = try arena.allocTensor(&.{ M * (TOPK + 1), 512 }, .bfloat16);
+    const act = spec.act_rot.hostSlice(u16).?;
+    for (0..M) |row| {
+        const dst = act1.hostSlice(u16).?[row * (TOPK + 1) * 512 ..][0 .. (TOPK + 1) * 512];
+        @memcpy(dst[0 .. TOPK * 512], act[row * TOPK * 512 ..][0 .. TOPK * 512]);
+        @memcpy(dst[TOPK * 512 ..], act[(M * TOPK + row) * 512 ..][0..512]);
+    }
+    {
+        var step = try Step.begin(&ctx);
+        for (0..M) |row| {
+            var one = spec;
+            one.act_rot = try view(act1, row * (TOPK + 1) * 512 * 2, &.{ TOPK + 1, 512 }, .bfloat16);
+            one.inds = try view(spec.inds, row * TOPK * 4, &.{TOPK}, .uint32);
+            one.scores = try view(spec.scores, row * TOPK * 2, &.{TOPK}, .bfloat16);
+            one.gate = try view(spec.gate, row * 2, &.{1}, .bfloat16);
+            one.out = try view(want.view, row * 2048 * 2, &.{ 1, 2048 }, .bfloat16);
+            _ = try dec.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, &ctx.pipelines, &step.enc, one);
+        }
+        try step.end();
+    }
+
+    const bundle = try dec.stage2BundleForM(M);
+    try harness.runGpuMutantSuite(
+        dec.Hint4lDecodeS2Spec,
+        alloc,
+        &ctx,
+        "hint4l_s2_rows",
+        bundle.fn_name_z,
+        bundle.msl_source orelse return error.MissingMslSource,
+        bundle.math_mode,
+        &.{.{ .name = "out", .v1 = want, .v2 = got }},
+        &.{.{
+            .patch = .{
+                .name = "parked_product_of_the_neighbour",
+                .site_class = .indexing,
+                .needle = "parked[(pair - first_parked) * 256u + tid]",
+                .replacement = "parked[((pair - first_parked) ^ 1u) * 256u + tid]",
+            },
+            .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+        }},
+        spec,
+        struct {
+            fn run(c: *qs.Context, pso: qs.Pipeline, s: dec.Hint4lDecodeS2Spec) !void {
+                var step = try Step.begin(c);
+                _ = try dec.encodeHint4lMoeDecodeS2WsumInlineSharedWithPso(&step.enc, pso, s);
+                try step.end();
+            }
+        }.run,
+    );
+}
+
 /// The upper half of each row of the kernels' weight table; the lower half is its mirror image.
 const LUT_HIGH = [16][8]i64{
     .{ 2, 5, 9, 12, 16, 21, 27, 36 },
