@@ -914,20 +914,17 @@ struct SparseDecodeMergeCore {
             constexpr int SLOTS = (NS + 31) / 32;
             float ms[SLOTS], ls[SLOTS];
             float M = -3.0e38f;
-            bool bad = false;
+            bool m_ok = true;
 #pragma clang loop unroll(full)
             for (int s_i = 0; s_i < SLOTS; ++s_i) {
                 const int j = int(lane) + s_i * 32;
                 const long r_i = long(head) * long(NS) + long(j);
                 ms[s_i] = (j < NS) ? Loader::load_pml(b, r_i * 2l) : -3.0e38f;
                 ls[s_i] = (j < NS) ? Loader::load_pml(b, r_i * 2l + 1l) : 0.0f;
-                if (j < NS) {
-                    bad |= qs_is_nonfinite_f32(ls[s_i]) | qs_isnan_f32(ms[s_i]) | ((ls[s_i] > 0.0f) & qs_is_nonfinite_f32(ms[s_i]));
-                }
-                if (ls[s_i] > 0.0f && ms[s_i] > M) M = ms[s_i];
+                m_ok &= (ls[s_i] > 0.0f) ? (ms[s_i] >= -3.402823466e+38f) : (ms[s_i] == ms[s_i]);
+                if (ls[s_i] > 0.0f) M = metal::max(M, ms[s_i]);
             }
-            const bool any_bad = simd_any(bad);
-            M = qs_simd_max_nan_f32(M);
+            M = simd_max(M);
             float Z = 0.0f;
 #pragma clang loop unroll(full)
             for (int s_i = 0; s_i < SLOTS; ++s_i) {
@@ -936,8 +933,8 @@ struct SparseDecodeMergeCore {
                 if (j < NS) wts[j] = w;
                 Z += w * ls[s_i];
             }
-            Z = simd_sum(Z);
-            if (lane == 0u) zsum[0] = (any_bad || qs_is_nonfinite_f32(Z)) ? qs_qnan_f32() : Z;
+            Z = simd_sum(m_ok ? Z : qs_qnan_f32());
+            if (lane == 0u) zsum[0] = (metal::fabs(Z) <= 3.402823466e+38f) ? Z : qs_qnan_f32();
         }
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -949,9 +946,7 @@ struct SparseDecodeMergeCore {
         }
         const float denom = zsum[0];
         const float num = (a[0] + a[1]) + (a[2] + a[3]);
-        const float val = qs_is_nonfinite_f32(denom)
-            ? qs_qnan_f32()
-            : qs_safe_div_or_zero_f32(num, (denom > 0.0f) ? denom : 0.0f);
+        const float val = (denom > 0.0f) ? (num / denom) : (num * 0.0f + denom);
         Store::store_elem(b, long(head) * 256l + long(d), val);
         (void)p;
 #else
