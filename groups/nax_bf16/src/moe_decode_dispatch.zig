@@ -78,6 +78,7 @@ pub const GateUpSpec = struct {
     ni_dim: u32,
     ns_dim: u32,
     topk: u32,
+    allow_dedup: bool = true,
 };
 
 pub const DownCombineSpec = struct {
@@ -91,6 +92,7 @@ pub const DownCombineSpec = struct {
     ni_dim: u32,
     ns_dim: u32,
     topk: u32,
+    allow_dedup: bool = true,
 };
 
 pub const DispatchResult = struct {
@@ -323,6 +325,7 @@ const GateUpScalars = struct {
     ni_dim: u32,
     ns_dim: u32,
     topk: u32,
+    allow_dedup: bool,
 };
 
 const GateUpDims = struct {
@@ -416,7 +419,7 @@ fn validateGateUpDims(
     }
 
     const total_blocks: u32 = (s.topk * s.ni_dim) / GU_ROWS + (if (folded) (1 + s.ns_dim / GU_ROWS) else 0);
-    const use_dedup = m >= 2;
+    const use_dedup = s.allow_dedup and m >= 2;
     const variant: GateUpVariant = switch (s.shared_mode) {
         .folded_q8g128_gate_q8g64 => if (use_dedup) .folded_q8g128_gate_q8g64_dedup else .folded_q8g128_gate_q8g64,
         .folded_q8g128_gate_bf16 => if (use_dedup) .folded_q8g128_gate_bf16_dedup else .folded_q8g128_gate_bf16,
@@ -602,6 +605,7 @@ fn validateGateUpSpec(spec: GateUpSpec) DispatchError!op_contract.Validated(Rout
         .ni_dim = spec.ni_dim,
         .ns_dim = spec.ns_dim,
         .topk = spec.topk,
+        .allow_dedup = spec.allow_dedup,
     });
 }
 
@@ -677,6 +681,7 @@ const DownScalars = struct {
     ni_dim: u32,
     ns_dim: u32,
     topk: u32,
+    allow_dedup: bool,
 };
 
 const DownDims = struct {
@@ -758,17 +763,23 @@ fn validateDownDims(
         elems.set(.sg_logit, m);
     }
 
-    const use_dedup = m >= 2;
-    const rps = downRowsPerSimdgroup(m);
+    const use_dedup = s.allow_dedup and m >= 2;
+    const rps: u32 = if (use_dedup or m == 1) 2 else 4;
     const variant: DownVariant = if (use_dedup)
         (if (s.folded)
             (if (routed_fast) .fast_folded_dedup_rps2 else .gen_folded_dedup_rps2)
         else
             .fast_external_dedup_rps2)
-    else if (s.folded)
-        (if (routed_fast) .fast_folded_rps2 else .gen_folded_rps2)
+    else if (m == 1)
+        (if (s.folded)
+            (if (routed_fast) .fast_folded_rps2 else .gen_folded_rps2)
+        else
+            .fast_external_rps2)
     else
-        .fast_external_rps2;
+        (if (s.folded)
+            (if (routed_fast) .fast_folded_rps4 else .gen_folded_rps4)
+        else
+            .fast_external_rps4);
     const num_wins: u32 = (m + 7) / 8;
     const grid_y: u32 = if (use_dedup)
         (n / rps) * num_wins
@@ -914,6 +925,7 @@ fn validateDownSpec(spec: DownCombineSpec) DispatchError!op_contract.Validated(R
         .ni_dim = spec.ni_dim,
         .ns_dim = spec.ns_dim,
         .topk = spec.topk,
+        .allow_dedup = spec.allow_dedup,
     });
 }
 

@@ -1964,6 +1964,49 @@ pub fn build(b: *std.Build) void {
     run_qkv_df2_ring_parity.has_side_effects = true;
     gpu_qkv_df2_ring_parity_step.dependOn(&run_qkv_df2_ring_parity.step);
 
+    // Unified #128 Standard `-Dmicrobench` 42-Row Speed Gate + Combined Parity/Compile Steps
+    const speed_128_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_128_speed_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_dflash2", .module = dflash2_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    const speed_128_gate_test = addStrictTest(b, .{
+        .name = "turbonax-128-speed-gate",
+        .root_module = speed_128_gate_mod,
+        .filters = &.{"gpu-128-speed-gate:"},
+    });
+    const install_128_gate = b.addInstallArtifact(speed_128_gate_test, .{});
+    const gpu_128_gate_compile_step = b.step("gpu-128-gate-compile", "Compile only the unified #128 42-row -Dmicrobench speed gate binary");
+    gpu_128_gate_compile_step.dependOn(&install_128_gate.step);
+
+    const gpu_128_compile_step = b.step("gpu-128-compile", "Compile all #128 GPU parity suites and the unified 42-row -Dmicrobench speed gate");
+    gpu_128_compile_step.dependOn(&install_128_gate.step);
+    gpu_128_compile_step.dependOn(&gdn_1disp_grid_parity_test.step);
+    gpu_128_compile_step.dependOn(&gdn_normgate_stridedz_test.step);
+    gpu_128_compile_step.dependOn(&oq4e_moe_decode_parity_test.step);
+    gpu_128_compile_step.dependOn(&oq4e_gdn_attn_lm_parity_test.step);
+    gpu_128_compile_step.dependOn(&qkv_df2_ring_parity_test.step);
+
+    const gpu_128_parity_step = b.step("gpu-128-parity", "Run all five #128 GPU 0-ULP parity and live shader mutant suites");
+    gpu_128_parity_step.dependOn(&run_gdn_1disp_grid_parity.step);
+    gpu_128_parity_step.dependOn(&run_gdn_normgate_stridedz_parity.step);
+    gpu_128_parity_step.dependOn(&run_oq4e_moe_decode_parity.step);
+    gpu_128_parity_step.dependOn(&run_oq4e_gdn_attn_lm_parity.step);
+    gpu_128_parity_step.dependOn(&run_qkv_df2_ring_parity.step);
+
+    const gpu_128_gate_step = b.step("gpu-128-gate", "Run unified #128 42-row -Dmicrobench speed gate (enforcing <= 0.25% max loss)");
+    const run_128_gate = b.addRunArtifact(speed_128_gate_test);
+    run_128_gate.has_side_effects = true;
+    gpu_128_gate_step.dependOn(&run_128_gate.step);
+
     // Attach canonical `microbench_core` (or fail-closed stub when `-Dmicrobench` is omitted)
     // to every GPU gate test module so all speed gates share one timer interface.
     for ([_]*std.Build.Module{
@@ -1994,6 +2037,7 @@ pub fn build(b: *std.Build) void {
         oq4e_verify_parity_mod,
         gdn_normgate_stridedz_mod,
         qkv_df2_ring_parity_mod,
+        speed_128_gate_mod,
     }) |gate_mod| {
         gate_mod.addImport("microbench_core", mb_core_mod);
     }
