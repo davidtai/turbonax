@@ -89,6 +89,21 @@ fn validatePleConvDims(
     const seq_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(b, s), c_tot);
     const state_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(b, state_len), c_tot);
     const cw_elems = try op_contract.checkedMulU64(c_tot, k_size);
+    if (std.math.cast(u32, cw_elems) == null) return error.InvalidShape;
+
+    // Fast vec<bfloat, 4> path (`(c_tot & 3) == 0 && k_size == 4`) requires 8-byte aligned tensor offsets.
+    if (((c_tot & 3) == 0) and (k_size == 4)) {
+        if (!op_contract.isByteOffsetAligned(gvnf, 8) or
+            !op_contract.isByteOffsetAligned(psf, 8) or
+            !op_contract.isByteOffsetAligned(cwf, 8) or
+            !op_contract.isByteOffsetAligned(gvf, 8) or
+            !op_contract.isByteOffsetAligned(stf, 8) or
+            !op_contract.isByteOffsetAligned(of, 8) or
+            !op_contract.isByteOffsetAligned(nsf, 8))
+        {
+            return error.InvalidShape;
+        }
+    }
 
     return .{
         .dims = .{ .b_cnt = b, .seq_len = s, .c_tot = c_tot, .k_size = k_size, .state_len = state_len, .dilation = cfg.dilation },
@@ -163,7 +178,9 @@ pub fn encodePleConv(
         .dilation = v.dims.dilation,
         .has_prev = if (spec.has_prev) 1 else 0,
     };
-    const grid: [3]u32 = .{ common.ceilDiv(v.dims.c_tot, 128), @max(v.dims.seq_len, v.dims.state_len), v.dims.b_cnt };
+    const vec4_k4 = ((v.dims.c_tot & 3) == 0) and (v.dims.k_size == 4);
+    const grid_x = if (vec4_k4) common.ceilDiv(v.dims.c_tot, 512) else common.ceilDiv(v.dims.c_tot, 128);
+    const grid: [3]u32 = .{ grid_x, @max(v.dims.seq_len, v.dims.state_len), v.dims.b_cnt };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
 
     try enc.bindPipeline(v.ticket(), pso);
@@ -219,4 +236,29 @@ test "hc/ple_conv: comptime ABI slots and fail-closed contract" {
     var bad_alias = ok;
     bad_alias.set(.next_state, common.makeFakeFacts(&.{ 2, 9, 256 }, .bfloat16, 2));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_CONV_CONTRACT, .metal, &bad_alias, .{ .dilation = 3, .has_prev = true }));
+
+    // Math mode MUST be `.mlx_safe` (RED on `.fast` before #161).
+    try std.testing.expectEqual(qs.types.MathMode.mlx_safe, fusion_gen.ple_conv_bf16_metal_math_mode);
+
+    // Misaligned 8-byte offset refused on fast vec4+k4 path (`c_tot % 4 == 0 && k_size == 4`).
+    var bad_align = ok;
+    var gvn_off = common.makeFakeFacts(&.{ 2, 5, 256 }, .bfloat16, 1);
+    gvn_off.byte_offset = 2;
+    bad_align.set(.gvn_in, gvn_off);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_CONV_CONTRACT, .metal, &bad_align, .{ .dilation = 3, .has_prev = true }));
+
+    // Non-multiple-of-4 c_tot takes scalar fallback and accepts 2-byte aligned offset.
+    var scalar_ok: op_contract.Facts(PleConvArg) = .init(.{
+        .gvn_in = common.makeFakeFacts(&.{ 1, 3, 193 }, .bfloat16, 1),
+        .prev_state = common.makeFakeFacts(&.{ 1, 9, 193 }, .bfloat16, 2),
+        .conv_w = common.makeFakeFacts(&.{ 193, 4 }, .bfloat16, 3),
+        .gv_in = common.makeFakeFacts(&.{ 1, 3, 193 }, .bfloat16, 4),
+        .stream_in = common.makeFakeFacts(&.{ 1, 3, 193 }, .bfloat16, 5),
+        .out = common.makeFakeFacts(&.{ 1, 3, 193 }, .bfloat16, 6),
+        .next_state = common.makeFakeFacts(&.{ 1, 9, 193 }, .bfloat16, 7),
+    });
+    var gvn_scalar_off = common.makeFakeFacts(&.{ 1, 3, 193 }, .bfloat16, 1);
+    gvn_scalar_off.byte_offset = 2;
+    scalar_ok.set(.gvn_in, gvn_scalar_off);
+    _ = try op_contract.validate(&PLE_CONV_CONTRACT, .metal, &scalar_ok, .{ .dilation = 3, .has_prev = true });
 }
