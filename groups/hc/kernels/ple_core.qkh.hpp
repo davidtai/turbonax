@@ -473,6 +473,10 @@ struct PleGateNormJoinedCore {
         typedef typename qs_ple_unwrap<typename Binding::in_t>::type Loader;
         typedef typename Binding::store_t Store;
         static_assert(TNX_PLE_NSG == 8, "PleGateNormJoinedCore requires NSG == 8");
+        if constexpr (!Loader::kDynamicShapes) {
+            static_assert(TNX_HC_COUNT == 4, "Served PleGateNormJoinedCore requires HC == 4");
+            static_assert(TNX_HC_HIDDEN == 2048, "Served PleGateNormJoinedCore requires HIDDEN == 2048");
+        }
 
         const qs_u32 hc_cnt = Loader::kDynamicShapes ? qs_u32(tnx_fc_ple_hc) : qs_u32(TNX_HC_COUNT);
         const qs_u32 hidden = Loader::kDynamicShapes ? qs_u32(tnx_fc_ple_hidden) : qs_u32(TNX_HC_HIDDEN);
@@ -715,6 +719,10 @@ struct PleDilatedConvAddCore {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace metal;
         typedef typename qs_ple_unwrap<typename Binding::in_t>::type Loader;
+        if constexpr (!Loader::kDynamicShapes) {
+            static_assert(TNX_HC_COUNT == 4 && TNX_HC_HIDDEN == 2048, "Served PleDilatedConvCore requires C_TOT == 8192");
+            static_assert(TNX_PLE_K_SIZE == 4 && TNX_PLE_DILATION == 3 && TNX_PLE_STATE_LEN == 9, "Served PleDilatedConvCore requires K=4, DIL=3, STATE_LEN=9");
+        }
 
         const qs_u32 c_tot = Loader::kDynamicShapes ? qs_u32(tnx_fc_ple_c_tot) : qs_u32(TNX_HC_COUNT * TNX_HC_HIDDEN);
         const qs_u32 state_len = Loader::kDynamicShapes ? qs_u32(tnx_fc_ple_state_len) : qs_u32(TNX_PLE_STATE_LEN);

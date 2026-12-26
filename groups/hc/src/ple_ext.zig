@@ -106,7 +106,7 @@ const GN_SEP_SLOTS = struct {
 };
 
 pub fn gateNormGrid(hc: u32, m_rows: u32) [3]u32 {
-    // Matches v1 src/qwen4/ple.zig:270 & :592 and served groups/hc/src/ple.zig:268: {hc, m_rows, 1}
+    // Matches v1 src/qwen4/ple.zig:267 & :689 and served groups/hc/src/ple.zig:268: {hc, m_rows, 1}
     return .{ hc, m_rows, 1 };
 }
 
@@ -571,8 +571,10 @@ const C2_CONTRACT: op_contract.OpContract(C2Arg, Route, C2Meta, C2Dims) = .{
 };
 
 fn checkC2(f: *const op_contract.Facts(C2Arg), meta: C2Meta) op_contract.Error!op_contract.Need(C2Arg, C2Dims) {
-    if (meta.k_size < 1 or meta.k_size > 8 or meta.dilation < 1) return error.InvalidShape;
-    const state_len = (meta.k_size - 1) * meta.dilation;
+    if (meta.k_size < 1 or meta.k_size > 8 or meta.dilation < 1 or meta.dilation > std.math.maxInt(i32)) return error.InvalidShape;
+    const state_len_u64 = try op_contract.checkedMulU64(meta.k_size - 1, meta.dilation);
+    if (state_len_u64 > std.math.maxInt(i32)) return error.InvalidShape;
+    const state_len: u32 = @intCast(state_len_u64);
 
     const gvnf = f.get(.gvn) orelse return error.InvalidShape;
     const gvf = f.get(.gv) orelse return error.InvalidShape;
@@ -770,11 +772,12 @@ const C4_P_SLOTS = struct {
 };
 
 pub fn c4Grid(c_tot: u32, seq_len: u32, dilation: u32, batch: u32) [3]u32 {
-    // Matches v1 src/qwen4/ple.zig:654: (ceil((c_tot/4)/256), dilation * ceil(seq_len / (32 * dilation)), batch)
+    // Matches v1 src/qwen4/ple.zig:766: (ceil((c_tot/4)/256), dilation * ceil(seq_len / (32 * dilation)), batch)
     const n_c4 = c_tot / 4;
-    const tile_span = T_TILE * dilation;
-    const n_blk = (seq_len + tile_span - 1) / tile_span;
-    return .{ (n_c4 + 255) / 256, dilation * n_blk, batch };
+    const tile_span: u64 = @as(u64, T_TILE) * @as(u64, dilation);
+    const n_blk: u64 = (@as(u64, seq_len) + tile_span - 1) / tile_span;
+    const gy: u64 = @as(u64, dilation) * n_blk;
+    return .{ (n_c4 + 255) / 256, @intCast(gy), batch };
 }
 
 fn findC4Row(has_prev: bool, k_size: u32) ?usize {
@@ -802,8 +805,10 @@ const C4_CONTRACT: op_contract.OpContract(C4Arg, Route, C2Meta, C4Dims) = .{
 };
 
 fn checkC4(f: *const op_contract.Facts(C4Arg), meta: C2Meta) op_contract.Error!op_contract.Need(C4Arg, C4Dims) {
-    if (meta.k_size < 2 or meta.k_size > 8 or meta.dilation < 1) return error.InvalidShape;
-    const state_len = (meta.k_size - 1) * meta.dilation;
+    if (meta.k_size < 2 or meta.k_size > 8 or meta.dilation < 1 or meta.dilation > std.math.maxInt(i32)) return error.InvalidShape;
+    const state_len_u64 = try op_contract.checkedMulU64(meta.k_size - 1, meta.dilation);
+    if (state_len_u64 > std.math.maxInt(i32)) return error.InvalidShape;
+    const state_len: u32 = @intCast(state_len_u64);
 
     const pf_opt = f.get(.prev_state);
     const tidx = findC4Row(pf_opt != null, meta.k_size) orelse return error.InvalidShape;
@@ -817,6 +822,9 @@ fn checkC4(f: *const op_contract.Facts(C4Arg), meta: C2Meta) op_contract.Error!o
     const seq_len = try op_contract.checkedPosDimU32(gvnf.shape[1]);
     const c_tot = try op_contract.checkedPosDimU32(gvnf.shape[2]);
     if (c_tot < 4 or (c_tot % 4) != 0 or seq_len < state_len or batch > 65535) return error.InvalidShape;
+    const tile_span = try op_contract.checkedMulU64(T_TILE, meta.dilation);
+    const n_blk = (@as(u64, seq_len) + tile_span - 1) / tile_span;
+    if (try op_contract.checkedMulU64(meta.dilation, n_blk) > std.math.maxInt(u32)) return error.InvalidShape;
 
     for ([_]op_contract.ArgFacts{ sgvf, of }) |af| {
         if (try op_contract.checkedPosDimU32(af.shape[0]) != batch or
@@ -965,7 +973,7 @@ const C6_ROOTS = [_]fusion.tree.Root{
 };
 
 pub fn c6Grid(c_tot: u32, state_len: u32, batch: u32) [3]u32 {
-    // Matches v1 src/qwen4/ple.zig:553: (ceil((c_tot/4)/256), state_len, batch)
+    // Matches v1 src/qwen4/ple.zig:595: (ceil((c_tot/4)/256), state_len, batch)
     const n_c4 = c_tot / 4;
     return .{ (n_c4 + 255) / 256, state_len, batch };
 }
@@ -1244,4 +1252,29 @@ test "ple_ext: table-driven contracts, grids, h%256, prev_state batch, and c6 st
         .next_conv = fakeFacts(&.{ 5, 9, 256 }, .bfloat16, 5, 0),
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&C6_CONTRACT, .metal, &c6_nomap_bad, .{ .path_pack = false }));
+
+    // C2 and C4 refuse dilation overflow / i32 wrap without panicking
+    const c2_bad_dil: op_contract.Facts(C2Arg) = .init(.{
+        .prev_state = null,
+        .gvn = fakeFacts(&.{ 1, 2, 256 }, .bfloat16, 2, 0),
+        .gv = fakeFacts(&.{ 1, 2, 256 }, .bfloat16, 3, 0),
+        .stream_in = fakeFacts(&.{ 1, 2, 256 }, .bfloat16, 4, 0),
+        .conv_w = fakeFacts(&.{ 256, 4 }, .bfloat16, 5, 0),
+        .row_map = null,
+        .lane_modes = null,
+        .out = fakeFacts(&.{ 1, 2, 256 }, .bfloat16, 6, 0),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&C2_CONTRACT, .metal, &c2_bad_dil, .{ .k_size = 4, .dilation = 0x8000_0000 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&C2_CONTRACT, .metal, &c2_bad_dil, .{ .k_size = 4, .dilation = 0x4000_0000 }));
+
+    const c4_bad_dil: op_contract.Facts(C4Arg) = .init(.{
+        .prev_state = null,
+        .gvn = fakeFacts(&.{ 1, 16, 256 }, .bfloat16, 2, 0),
+        .stream_gv = fakeFacts(&.{ 1, 16, 256 }, .bfloat16, 3, 0),
+        .conv_w = fakeFacts(&.{ 256, 4 }, .bfloat16, 5, 0),
+        .out = fakeFacts(&.{ 1, 16, 256 }, .bfloat16, 6, 0),
+        .new_state = fakeFacts(&.{ 1, 9, 256 }, .bfloat16, 7, 0),
+    });
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&C4_CONTRACT, .metal, &c4_bad_dil, .{ .k_size = 4, .dilation = 0x8000_0000 }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&C4_CONTRACT, .metal, &c4_bad_dil, .{ .k_size = 4, .dilation = 0x4000_0000 }));
 }
