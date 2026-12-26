@@ -1,11 +1,11 @@
 # fwht_butterfly
 
-`fwht_butterfly.qkh.hpp` is the single-owner Apple Metal 4.0 device helper header for unscaled multi-`H` radix-2 Fast Walsh-Hadamard Transform (FWHT) butterflies, branchless IEEE-754 sign-bit flips, `1/sqrt(H)` scaling, symmetric scale calculation, and `[-127, 127]` INT8 packing across `turbonax_quant` (and `groups/nax_int8`).
+`fwht_butterfly.qkh.hpp` is the single-owner Apple Metal 4.0 device helper header inside `groups/quant` for unscaled multi-`H` radix-2 Fast Walsh-Hadamard Transform (FWHT) butterflies, branchless IEEE-754 sign-bit flips, `1/sqrt(H)` scaling, symmetric scale calculation, and `[-127, 127]` INT8 packing.
 
 ## Namespace Ownership Split (`qs_fwht`)
 
-- **Quicksilver `qs_kernel.h`**: owns `splitmix64_*`, `fwht256_in_reg` (scaled `H = 256` `float[8]` array), and `block256_quant_scale` (array-based), used by `groups/nax_int8` epilogues and LUTs.
-- **`fwht_butterfly.qkh.hpp`**: extends `namespace qs_fwht` with zero symbol overlap for unscaled, parameterized `H in {64, 128, 256}` SSA-register-ref (`0` stack allocas) primitives needed for scale-folded `B=256`, single-pass `QuantRowRfCore`, and `H = 64` rotation.
+- **Quicksilver `qs_kernel.h`**: owns `splitmix64_*`, `fwht256_in_reg` (scaled `H = 256` `float[8]` array), and `block256_quant_scale` (array-based), which `groups/nax_int8` currently uses on `main`.
+- **`fwht_butterfly.qkh.hpp`**: extends `namespace qs_fwht` with zero symbol overlap for `groups/quant` with unscaled, parameterized `H in {64, 128, 256}` SSA-register-ref (`0` stack allocas) primitives needed for scale-folded `B=256`, single-pass `QuantRowRfCore`, and `H = 64` rotation.
 
 ## Architecture
 
@@ -42,4 +42,4 @@ flowchart LR
 
 - Zero threadgroup memory, zero barriers, zero stack allocas.
 - Requires 32-lane simdgroups (`__METAL_VERSION__ >= 400`).
-- Preserves byte-identical Apple Metal 4.0 LLVM AIR for all 12 existing `turbonax_quant` graphs (8 served fixed-K + 4 generic runtime-K).
+- Preserves 0 kernel-body instruction diffs in Apple Metal 4.0 LLVM AIR across all 12 existing `turbonax_quant` graphs (8 served fixed-K + 4 generic runtime-K; the 6 rotation shaders are byte-identical and the 6 B=256 shaders differ only in module-footer `declare` ordering).

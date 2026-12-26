@@ -1155,7 +1155,7 @@ pub fn build(b: *std.Build) void {
     gpu_f3_quant_compile_step.dependOn(&b.addInstallArtifact(f3_quant_parity_test, .{}).step);
     gpu_f3_quant_compile_step.dependOn(&f3_quant_speed_test.step);
 
-    const gpu_f3_quant_parity_step = b.step("gpu-f3-quant-parity", "Run F3 Option-B quant/rot 23-graph 0-ULP GPU parity + f64 oracle + GPU mutants");
+    const gpu_f3_quant_parity_step = b.step("gpu-f3-quant-parity", "Run F3 Option-B quant/rot 29-graph 0-ULP GPU parity + f64 oracle + GPU mutants");
     const run_f3_quant_parity = b.addRunArtifact(f3_quant_parity_test);
     run_f3_quant_parity.has_side_effects = true;
     gpu_f3_quant_parity_step.dependOn(&run_f3_quant_parity.step);

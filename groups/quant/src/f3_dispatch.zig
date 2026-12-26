@@ -333,9 +333,7 @@ pub const QuantF3RowKind = enum(u8) {
     rf_h256_rot_bf16_f32,
     rf_h64_f32,
     rf_r0_bf16_rr8,
-    rf_r0_bf16_rr2,
     rf_r0_f32_rr8,
-    rf_r0_f32_rr2,
 };
 
 pub const QuantF3Meta = struct {
@@ -434,9 +432,9 @@ fn resolveQuantF3Kind(
                 .float32 => .rf_h64_f32,
                 else => null,
             },
-            0 => switch (x_dt) {
-                .bfloat16 => if ((k_dim % 256) == 0) .rf_r0_bf16_rr8 else .rf_r0_bf16_rr2,
-                .float32 => if ((k_dim % 256) == 0) .rf_r0_f32_rr8 else .rf_r0_f32_rr2,
+            0 => if ((k_dim % 256) != 0) null else switch (x_dt) {
+                .bfloat16 => .rf_r0_bf16_rr8,
+                .float32 => .rf_r0_f32_rr8,
                 else => null,
             },
             else => null,
@@ -484,7 +482,7 @@ fn validateQuantF3(
 
     const kind = resolveQuantF3Kind(meta.h_val, meta.b_val, k, xf.dtype, rot_dt, meta.fast_mode) orelse return error.InvalidShape;
     const rr: u32 = switch (kind) {
-        .rf_h64_f32, .rf_r0_bf16_rr2, .rf_r0_f32_rr2 => 2,
+        .rf_h64_f32 => 2,
         else => 8,
     };
 
@@ -550,9 +548,7 @@ pub const QUANT_F3_CONTRACT: op_contract.OpContract(QuantF3Arg, common.Route, Qu
             fusion_gen.quant_rf_h256_rot_bf16_f32_metal_fn,
             fusion_gen.quant_rf_h64_f32_metal_fn,
             fusion_gen.quant_rf_r0_bf16_rr8_metal_fn,
-            fusion_gen.quant_rf_r0_bf16_rr2_metal_fn,
             fusion_gen.quant_rf_r0_f32_rr8_metal_fn,
-            fusion_gen.quant_rf_r0_f32_rr2_metal_fn,
         },
     }),
     .dims = validateQuantF3,
@@ -631,9 +627,7 @@ pub fn prewarmQuantI8Fc(
         .rf_h256_rot_bf16_f32 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_rf_h256_rot_bf16_f32"), &try buildKDimFnConstants(f3.graph_quant_rf_h256_rot_bf16_f32.single, k_dim)),
         .rf_h64_f32 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_rf_h64_f32"), &try buildKDimFnConstants(f3.graph_quant_rf_h64_f32.single, k_dim)),
         .rf_r0_bf16_rr8 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_rf_r0_bf16_rr8"), &try buildKDimFnConstants(f3.graph_quant_rf_r0_bf16_rr8.single, k_dim)),
-        .rf_r0_bf16_rr2 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_rf_r0_bf16_rr2"), &try buildKDimFnConstants(f3.graph_quant_rf_r0_bf16_rr2.single, k_dim)),
         .rf_r0_f32_rr8 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_rf_r0_f32_rr8"), &try buildKDimFnConstants(f3.graph_quant_rf_r0_f32_rr8.single, k_dim)),
-        .rf_r0_f32_rr2 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_rf_r0_f32_rr2"), &try buildKDimFnConstants(f3.graph_quant_rf_r0_f32_rr2.single, k_dim)),
     };
     if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < graphs.QUANT_TG_THREADS) return error.OccupancyFloorFailed;
     return pso;
@@ -684,9 +678,7 @@ fn encodeQuantI8Impl(
         .rf_h256_rot_bf16_f32 => dispatchQuantF3Graph(f3.graph_quant_rf_h256_rot_bf16_f32.single, "quant_rf_h256_rot_bf16_f32", true, f3.ROW_RF_SMEM_BYTES, strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
         .rf_h64_f32 => dispatchQuantF3Graph(f3.graph_quant_rf_h64_f32.single, "quant_rf_h64_f32", false, f3.ROW_RF_SMEM_BYTES, strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
         .rf_r0_bf16_rr8 => dispatchQuantF3Graph(f3.graph_quant_rf_r0_bf16_rr8.single, "quant_rf_r0_bf16_rr8", false, f3.ROW_RF_SMEM_BYTES, strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
-        .rf_r0_bf16_rr2 => dispatchQuantF3Graph(f3.graph_quant_rf_r0_bf16_rr2.single, "quant_rf_r0_bf16_rr2", false, f3.ROW_RF_SMEM_BYTES, strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
         .rf_r0_f32_rr8 => dispatchQuantF3Graph(f3.graph_quant_rf_r0_f32_rr8.single, "quant_rf_r0_f32_rr8", false, f3.ROW_RF_SMEM_BYTES, strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
-        .rf_r0_f32_rr2 => dispatchQuantF3Graph(f3.graph_quant_rf_r0_f32_rr2.single, "quant_rf_r0_f32_rr2", false, f3.ROW_RF_SMEM_BYTES, strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
     };
 }
 
@@ -724,9 +716,16 @@ pub const RotHDims = struct {
 
 const ROT_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 });
 
-fn rotDTypePairSupported(in_dt: op_contract.DType, out_dt: op_contract.DType) bool {
+fn rotDTypePairSupported(h_blk: u32, in_dt: op_contract.DType, out_dt: op_contract.DType) bool {
+    const valid_out = (out_dt == .bfloat16 or out_dt == .float16 or out_dt == .float32);
+    if (!valid_out) return false;
+    if (h_blk == 256) {
+        return in_dt == .bfloat16 or in_dt == .float16 or in_dt == .float32;
+    }
+    // H=64 caller is Inkling 2 `rotateHint8Arr` (`kernels.zig:4870-4880`), where all 6 call sites
+    // (`:4936, :5493, :5531, :5695, :5697, :5814`) pass `out_dt == ops.dtype(x)`.
     return switch (in_dt) {
-        .bfloat16 => out_dt == .bfloat16 or out_dt == .float16 or out_dt == .float32,
+        .bfloat16 => true,
         .float16 => out_dt == .float16,
         .float32 => out_dt == .float32,
         else => false,
@@ -740,7 +739,7 @@ fn validateRotH(
     if (h_blk != 64 and h_blk != 256) return error.InvalidShape;
     const xf = facts.get(.x) orelse return error.InvalidShape;
     const xrf = facts.get(.x_rot) orelse return error.InvalidShape;
-    if (!rotDTypePairSupported(xf.dtype, xrf.dtype)) return error.InvalidDType;
+    if (!rotDTypePairSupported(h_blk, xf.dtype, xrf.dtype)) return error.InvalidDType;
 
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
@@ -774,7 +773,11 @@ pub const HINT8_ROT_H_CONTRACT: op_contract.OpContract(RotHArg, common.Route, u3
             fusion_gen.quant_hint8_rot_generic_bf16_metal_fn,
             fusion_gen.quant_hint8_rot_generic_f16_metal_fn,
             fusion_gen.quant_hint8_rot_generic_f32_metal_fn,
+            fusion_gen.quant_hint8_rot_h256_f16_bf16_metal_fn,
             fusion_gen.quant_hint8_rot_h256_f16_f16_metal_fn,
+            fusion_gen.quant_hint8_rot_h256_f16_f32_metal_fn,
+            fusion_gen.quant_hint8_rot_h256_f32_bf16_metal_fn,
+            fusion_gen.quant_hint8_rot_h256_f32_f16_metal_fn,
             fusion_gen.quant_hint8_rot_h256_f32_f32_metal_fn,
             fusion_gen.quant_hint8_rot_h64_bf16_metal_fn,
             fusion_gen.quant_hint8_rot_h64_f16_metal_fn,
@@ -806,7 +809,7 @@ pub fn prewarmHint8RotHFc(
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     if (h_blk != 64 and h_blk != 256) return error.InvalidShape;
     if (k_dim < h_blk or (k_dim % h_blk) != 0 or k_dim > F3_MAX_K) return error.InvalidShape;
-    if (!rotDTypePairSupported(in_dtype, out_dtype)) return error.UnsupportedDType;
+    if (!rotDTypePairSupported(h_blk, in_dtype, out_dtype)) return error.UnsupportedDType;
     if (h_blk == 256 and in_dtype == .bfloat16) {
         if (k_dim == 2048) {
             return switch (out_dtype) {
@@ -819,8 +822,18 @@ pub fn prewarmHint8RotHFc(
         return hint8_rot.prewarmHint8RotGenericFc(dev, cache, k_dim, out_dtype);
     }
     const pso = if (h_blk == 256) switch (in_dtype) {
-        .float16 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_hint8_rot_h256_f16_f16"), &try buildKDimFnConstants(f3.graph_quant_hint8_rot_h256_f16_f16.single, k_dim)),
-        .float32 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_hint8_rot_h256_f32_f32"), &try buildKDimFnConstants(f3.graph_quant_hint8_rot_h256_f32_f32.single, k_dim)),
+        .float16 => switch (out_dtype) {
+            .bfloat16 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_hint8_rot_h256_f16_bf16"), &try buildKDimFnConstants(f3.graph_quant_hint8_rot_h256_f16_bf16.single, k_dim)),
+            .float16 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_hint8_rot_h256_f16_f16"), &try buildKDimFnConstants(f3.graph_quant_hint8_rot_h256_f16_f16.single, k_dim)),
+            .float32 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_hint8_rot_h256_f16_f32"), &try buildKDimFnConstants(f3.graph_quant_hint8_rot_h256_f16_f32.single, k_dim)),
+            else => return error.UnsupportedDType,
+        },
+        .float32 => switch (out_dtype) {
+            .bfloat16 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_hint8_rot_h256_f32_bf16"), &try buildKDimFnConstants(f3.graph_quant_hint8_rot_h256_f32_bf16.single, k_dim)),
+            .float16 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_hint8_rot_h256_f32_f16"), &try buildKDimFnConstants(f3.graph_quant_hint8_rot_h256_f32_f16.single, k_dim)),
+            .float32 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_hint8_rot_h256_f32_f32"), &try buildKDimFnConstants(f3.graph_quant_hint8_rot_h256_f32_f32.single, k_dim)),
+            else => return error.UnsupportedDType,
+        },
         else => return error.UnsupportedDType,
     } else switch (in_dtype) {
         .bfloat16 => switch (out_dtype) {
@@ -894,8 +907,18 @@ fn encodeHint8RotHImpl(
                 }
                 break :blk_bf hint8_rot.encodeHint8RotFc(dev, cache, enc, .{ .x = spec.x, .x_rot = spec.x_rot });
             },
-            .float16 => dispatchRotH(f3.graph_quant_hint8_rot_h256_f16_f16.single, "quant_hint8_rot_h256_f16_f16", strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
-            .float32 => dispatchRotH(f3.graph_quant_hint8_rot_h256_f32_f32.single, "quant_hint8_rot_h256_f32_f32", strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
+            .float16 => switch (v.dims.out_dtype) {
+                .bfloat16 => dispatchRotH(f3.graph_quant_hint8_rot_h256_f16_bf16.single, "quant_hint8_rot_h256_f16_bf16", strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
+                .float16 => dispatchRotH(f3.graph_quant_hint8_rot_h256_f16_f16.single, "quant_hint8_rot_h256_f16_f16", strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
+                .float32 => dispatchRotH(f3.graph_quant_hint8_rot_h256_f16_f32.single, "quant_hint8_rot_h256_f16_f32", strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
+                else => error.UnsupportedDType,
+            },
+            .float32 => switch (v.dims.out_dtype) {
+                .bfloat16 => dispatchRotH(f3.graph_quant_hint8_rot_h256_f32_bf16.single, "quant_hint8_rot_h256_f32_bf16", strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
+                .float16 => dispatchRotH(f3.graph_quant_hint8_rot_h256_f32_f16.single, "quant_hint8_rot_h256_f32_f16", strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
+                .float32 => dispatchRotH(f3.graph_quant_hint8_rot_h256_f32_f32.single, "quant_hint8_rot_h256_f32_f32", strict_fc, dev, cache, enc, v.ticket(), spec, v.dims),
+                else => error.UnsupportedDType,
+            },
             else => error.UnsupportedDType,
         };
     }

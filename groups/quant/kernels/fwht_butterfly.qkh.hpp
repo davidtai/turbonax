@@ -4,11 +4,10 @@
 // Ownership split with Quicksilver's `qs_kernel.h` (`namespace qs_fwht`):
 //   - `qs_kernel.h` (pinned Quicksilver runtime) owns `splitmix64_*`, `fwht256_in_reg`
 //     (scaled `H = 256` `float[8]` array), and `block256_quant_scale` (array-based),
-//     used by `groups/nax_int8` epilogues/LUTs.
-//   - This header extends `namespace qs_fwht` with ZERO symbol overlap for TurboNAX's
-//     unscaled, multi-H (`H in {64, 128, 256}`), SSA-register-ref (`0` stack allocas)
-//     radix-2 butterfly and shared scaling/quantization primitives across `groups/quant`
-//     and `groups/nax_int8`:
+//     which `groups/nax_int8` epilogues/LUTs currently use on `main`.
+//   - This header extends `namespace qs_fwht` with ZERO symbol overlap for `groups/quant`
+//     (and future F5a `groups/nax_int8` consumers once merged) with unscaled, multi-H
+//     (`H in {64, 128, 256}`), SSA-register-ref (`0` stack allocas) primitives:
 //       - `qs_fwht::butterfly_unscaled<RR, kFixedH>`: 3 local + 5 shuffle stages.
 //       - `qs_fwht::apply_sign_mask8` / `apply_sign_mask2`: branchless sign-bit XOR.
 //       - `qs_fwht::scale_vec8` / `scale_vec2`: 1/sqrt(H) scaling loop (single owner).

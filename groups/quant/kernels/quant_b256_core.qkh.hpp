@@ -3,7 +3,9 @@
 //
 // Single-body-per-computation design:
 //   - `quant_b256_detail::transform_and_quant_b256`: single owner of sign + FWHT-256 + optional
-//     `x_rot` store + folded-0.0625f scale + symmetric int8 pack.
+//     `x_rot` store + symmetric scale + int8 pack (`kFoldScale = true` folds `1/sqrt(H)` for
+//     `R1`/`Fast`/`SmallM`; `kFoldScale = false` multiplies first for `QuantB256GenericCore` so
+//     extreme runtime `floor_s` stays exact and served generic AIR has 0 body instruction diffs).
 //   - `quant_b256_detail::quant_b256_block`: single block-256 body shared by `QuantB256R1Core`,
 //     `QuantSmallMB256Core`, and `QuantB256GenericCore` (zero duplicated arithmetic; compile-time
 //     `K` preserved via `RotT::kDim != 0u` for byte-identical served AIR).

@@ -1705,8 +1705,8 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         const mut_msl = try runMutatedPatch(
             allocator,
             fusion_gen.quant_hint8_rot_generic_bf16_metal_msl,
-            "metal::vec<bfloat, 2>(bfloat(v0), bfloat(v1));",
-            "metal::vec<bfloat, 2>(as_type<bfloat>(ushort(as_type<uint>(v0) >> 16u)), as_type<bfloat>(ushort(as_type<uint>(v1) >> 16u)));",
+            "(out + 0u) = metal::vec<bfloat, 2>(bfloat(v0), bfloat(v1));",
+            "(out + 0u) = metal::vec<bfloat, 2>(as_type<bfloat>(ushort(as_type<uint>(v0) >> 16u)), as_type<bfloat>(ushort(as_type<uint>(v1) >> 16u)));",
         );
         defer allocator.free(mut_msl);
         const pso_m = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.quant_hint8_rot_generic_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.quant_hint8_rot_generic_bf16_metal_math_mode });

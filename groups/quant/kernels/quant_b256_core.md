@@ -82,7 +82,7 @@ Slot contracts are in `makeMapSlots` in `groups/quant/src/graphs.zig`: row-segme
 - Codes: `char(metal::clamp(metal::rint(v_i * inv), -127.0f, 127.0f))` for each of the 8 values; scales are the `sv` of that block.
 - `QuantB256FastCore` stores `sv` for its 8 rows through lane `r` (`if (lane == r) sv_lanes = sv`) and writes `n_valid = min(8, m_rows - m_base)` scales from lanes below `n_valid`. `QuantMoeRot256Fast2Core` uses the same 8-rows-per-simdgroup idea with `sgi` choosing the 8-row group and no cross-lane scale gather (lane 0 writes each scale).
 - `QuantSmallMB256Core` uses `simd_max` across the single 32-lane simdgroup; it has no `sgi` component and all lanes compute the same segment.
-- The file header states 0-ULP bit-exact match with `w8a8_quant.metal` and `w8a8_block_f64`, using the folded scale (`fwht256_unscaled` + `a * 0.0625f` + `precise::divide(0.0625f, sv)`).
+- `R1`, `Fast`, `SmallM`, and `MoeRot256Fast2` use `kFoldScale = true` (`fwht256_unscaled` + `a * 0.0625f` + `precise::divide(0.0625f, sv)`), matching `w8a8_quant.metal` and `w8a8_block_f64` 0-ULP. `QuantB256GenericCore` uses `kFoldScale = false` (multiplies by `0.0625f` before `max_abs8` and divides `1.0f / sv`) so extreme runtime `floor_s` values stay exact without subnormal underflow in `0.0625f / sv`.
 
 ## Tests
 
