@@ -301,7 +301,7 @@ struct AttnOq4eDenseSdpaChainsCore {
         thread QsSdpaBf8& vs
     ) {
         if (idx < n_keys) {
-            const size_t step = size_t((idx - first) / kStride) * kv_step;
+            const size_t step = size_t(uint(idx - first) / uint(kStride)) * kv_step;
             ks = load_bf8(kp + step);
             vs = load_bf8(vp + step);
         }
@@ -317,7 +317,7 @@ struct AttnOq4eDenseSdpaChainsCore {
         thread QsSdpaBf8& ks
     ) {
         if (idx < n_keys) {
-            ks = load_bf8(kp + size_t((idx - first) / kStride) * kv_step);
+            ks = load_bf8(kp + size_t(uint(idx - first) / uint(kStride)) * kv_step);
         }
     }
 
@@ -331,7 +331,7 @@ struct AttnOq4eDenseSdpaChainsCore {
         thread QsSdpaBf8& vs
     ) {
         if (idx < n_keys) {
-            vs = load_bf8(vp + size_t((idx - first) / kStride) * kv_step);
+            vs = load_bf8(vp + size_t(uint(idx - first) / uint(kStride)) * kv_step);
         }
     }
 
@@ -407,8 +407,9 @@ struct AttnOq4eDenseSdpaChainsCore {
             head0 = kv * kGqa + hg * kHpt;
         } else {
             kv = int(QS_BLOCK_IDX_X());
-            first = int(QS_BLOCK_IDX_Z()) % kStride;
-            row = int(QS_BLOCK_IDX_Z()) / kStride;
+            const uint gz = QS_BLOCK_IDX_Z();
+            first = int(gz % uint(kStride));
+            row = int(gz / uint(kStride));
             head0 = kv * kGqa + int(sg);
         }
 

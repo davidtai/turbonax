@@ -342,8 +342,8 @@ struct MoeRouterTopkGatePrefillI8Core {
 
         constexpr int TPR = NT / BM;
         constexpr int KPT = FG / TPR;
-        const int r_sg = int(tid) / TPR;
-        const int k_sg = (int(tid) % TPR) * KPT;
+        const int r_sg = int(tid / uint(TPR));
+        const int k_sg = int((tid % uint(TPR)) * uint(KPT));
         const bool sg_row_valid = (r_sg < rows);
         const size_t x_sg_base = sg_row_valid ? (size_t(m0 + r_sg) * size_t(K) + size_t(k_sg)) : 0u;
         float sg_acc = 0.0f;
@@ -355,15 +355,15 @@ struct MoeRouterTopkGatePrefillI8Core {
         for (int g0 = 0; g0 < KG; g0 += SG_B) {
             if (g0 > 0) metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             const int cnt = metal::min(SG_B, KG - g0);
-            for (int idx = int(tid); idx < cnt * BM; idx += NT) {
-                const int bk = idx / BM;
-                const int rk_i = idx % BM;
+            for (uint idx = tid; idx < uint(cnt * BM); idx += uint(NT)) {
+                const int bk = int(idx / uint(BM));
+                const int rk_i = int(idx % uint(BM));
                 sx[bk * BM + rk_i] = float(XS[size_t(g0 + bk) * size_t(M) + size_t(metal::min(m0 + rk_i, M - 1))]);
             }
             if constexpr (E == BN) {
-                for (int idx = int(tid); idx < cnt * 64; idx += NT) {
-                    const int bk = idx / 64;
-                    const int c4 = (idx % 64) * 4;
+                for (uint idx = tid; idx < uint(cnt * 64); idx += uint(NT)) {
+                    const int bk = int(idx >> 6);
+                    const int c4 = int((idx & 63u) << 2);
                     *(threadgroup float4*)(sw + bk * BN + c4) =
                         *(const device float4*)(WR_S + size_t(g0 + bk) * size_t(E) + size_t(c4));
                 }
@@ -618,15 +618,15 @@ struct MoeRouterSplitNGemmI8Core {
         for (int g0 = g_begin; g0 < g_end; g0 += SG_B) {
             if (g0 > g_begin) metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
             const int cnt = metal::min(SG_B, g_end - g0);
-            for (int idx = int(tid); idx < cnt * BM; idx += NT) {
-                const int bk = idx / BM;
-                const int rk_i = idx % BM;
+            for (uint idx = tid; idx < uint(cnt * BM); idx += uint(NT)) {
+                const int bk = int(idx / uint(BM));
+                const int rk_i = int(idx % uint(BM));
                 sx[bk * BM + rk_i] = float(XS[size_t(g0 + bk) * size_t(M) + size_t(metal::min(m0 + rk_i, M - 1))]);
             }
             constexpr int BN4 = BN / 4;
-            for (int idx = int(tid); idx < cnt * BN4; idx += NT) {
-                const int bk = idx / BN4;
-                const int c4 = (idx % BN4) * 4;
+            for (uint idx = tid; idx < uint(cnt * BN4); idx += uint(NT)) {
+                const int bk = int(idx / uint(BN4));
+                const int c4 = int((idx % uint(BN4)) << 2);
                 if (n0 + c4 + 4 <= E) {
                     *(threadgroup float4*)(sw + bk * BN + c4) =
                         *(const device float4*)(WR_S + size_t(g0 + bk) * size_t(E) + size_t(n0 + c4));
