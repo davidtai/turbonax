@@ -162,6 +162,17 @@ struct MlxAffineLoaderImpl {
         return sum;
     }
 
+    static QS_DEVICE QS_FORCEINLINE void qmv_qdot_q4_u16(
+        uint16_t w0,
+        float4 v,
+        thread float& accum
+    ) {
+        accum += (v.x * (w0 & 0x000fu) +
+                  v.y * (w0 & 0x00f0u) +
+                  v.z * (w0 & 0x0f00u) +
+                  v.w * (w0 & 0xf000u));
+    }
+
     static QS_DEVICE QS_FORCEINLINE void qmv_qdot_chunk4(
         const device uint8_t* w,
         float4 v,
@@ -169,10 +180,7 @@ struct MlxAffineLoaderImpl {
     ) {
         if constexpr (BITS == 4u) {
             const uint16_t w0 = *reinterpret_cast<const device uint16_t*>(w);
-            accum += (v.x * (w0 & 0x000fu) +
-                      v.y * (w0 & 0x00f0u) +
-                      v.z * (w0 & 0x0f00u) +
-                      v.w * (w0 & 0xf000u));
+            qmv_qdot_q4_u16(w0, v, accum);
         } else if constexpr (BITS == 8u) {
             accum += v.x * w[0];
             accum += v.y * w[1];
@@ -321,6 +329,400 @@ struct MlxAffineLoaderImpl {
         if constexpr (NA + NB >= 3) r2 = metal::simd_sum(r2);
         if constexpr (NA + NB >= 4) r3 = metal::simd_sum(r3);
         return float4(r0, r1, r2, r3);
+    }
+
+    // Register-cached weight slice for one output row at one K-step (`VPT` elements).
+    // Preserves 0-ULP bit-identical arithmetic to `qmv_qdot` while loading weights,
+    // scale, and bias from device memory ONCE across up to 8 input vectors (0 allocas).
+    struct QmvWeightCache {
+        uint32_t w0;
+        uint32_t w1;
+        float scale;
+        float bias;
+    };
+
+    // Per-input-row output bundle (`m0..m7`, each holding up to 4 output rows in `.xyzw`).
+    struct QmvMulti8Result {
+        float4 m0;
+        float4 m1;
+        float4 m2;
+        float4 m3;
+        float4 m4;
+        float4 m5;
+        float4 m6;
+        float4 m7;
+    };
+
+    template <int VPT>
+    static QS_DEVICE QS_FORCEINLINE QmvWeightCache qmv_load_weight(
+        const device uint8_t* w,
+        const device bfloat* s,
+        const device bfloat* b
+    ) {
+        QS_STATIC_ASSERT(BITS == 4u || BITS == 8u, "qmv_load_weight supports 4-bit and 8-bit");
+        QS_STATIC_ASSERT(VPT == 4 || VPT == 8 || VPT == 16, "qmv_load_weight supports VPT in {4, 8, 16}");
+        QmvWeightCache wc;
+        wc.scale = float(s[0]);
+        wc.bias = float(b[0]);
+        if constexpr (BITS == 4u) {
+            if constexpr (VPT == 16) {
+                const device uint32_t* wu = reinterpret_cast<const device uint32_t*>(w);
+                wc.w0 = wu[0];
+                wc.w1 = wu[1];
+            } else if constexpr (VPT == 8) {
+                wc.w0 = *reinterpret_cast<const device uint32_t*>(w);
+                wc.w1 = 0u;
+            } else {
+                wc.w0 = static_cast<uint32_t>(*reinterpret_cast<const device uint16_t*>(w));
+                wc.w1 = 0u;
+            }
+        } else {
+            const device uint32_t* wu = reinterpret_cast<const device uint32_t*>(w);
+            if constexpr (VPT == 8) {
+                wc.w0 = wu[0];
+                wc.w1 = wu[1];
+            } else {
+                wc.w0 = wu[0];
+                wc.w1 = 0u;
+            }
+        }
+        return wc;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void qmv_qdot_q8_u32(
+        uint32_t word,
+        float4 v,
+        thread float& accum
+    ) {
+        const uchar4 d = as_type<uchar4>(word);
+        accum += v.x * d.x;
+        accum += v.y * d.y;
+        accum += v.z * d.z;
+        accum += v.w * d.w;
+    }
+
+    template <int VPT>
+    static QS_DEVICE QS_FORCEINLINE float qmv_qdot_cached(
+        QmvWeightCache wc,
+        const thread QmvVec& xv,
+        float sum
+    ) {
+        float accum = 0.0f;
+        if constexpr (BITS == 4u) {
+            qmv_qdot_q4_u16(static_cast<uint16_t>(wc.w0 & 0xffffu), xv.v0, accum);
+            if constexpr (VPT >= 8) {
+                qmv_qdot_q4_u16(static_cast<uint16_t>(wc.w0 >> 16), xv.v1, accum);
+            }
+            if constexpr (VPT >= 16) {
+                qmv_qdot_q4_u16(static_cast<uint16_t>(wc.w1 & 0xffffu), xv.v2, accum);
+                qmv_qdot_q4_u16(static_cast<uint16_t>(wc.w1 >> 16), xv.v3, accum);
+            }
+        } else if constexpr (BITS == 8u) {
+            qmv_qdot_q8_u32(wc.w0, xv.v0, accum);
+            if constexpr (VPT >= 8) {
+                qmv_qdot_q8_u32(wc.w1, xv.v1, accum);
+            }
+        }
+        return wc.scale * accum + sum * wc.bias;
+    }
+
+    template <int VPT, int NA, int NB>
+    static QS_DEVICE QS_FORCEINLINE void qmv_load_weight_set(
+        const device uint8_t* wa,
+        const device bfloat* sa,
+        const device bfloat* ba,
+        const device uint8_t* wb,
+        const device bfloat* sb,
+        const device bfloat* bb,
+        size_t in_vec_size_w,
+        size_t in_vec_size_g,
+        thread QmvWeightCache& wc0,
+        thread QmvWeightCache& wc1,
+        thread QmvWeightCache& wc2,
+        thread QmvWeightCache& wc3
+    ) {
+        if constexpr (NA >= 1) {
+            wc0 = qmv_load_weight<VPT>(wa, sa, ba);
+        }
+        if constexpr (NA >= 2) {
+            wc1 = qmv_load_weight<VPT>(wa + in_vec_size_w, sa + in_vec_size_g, ba + in_vec_size_g);
+        }
+        if constexpr (NA >= 3) {
+            wc2 = qmv_load_weight<VPT>(wa + 2u * in_vec_size_w, sa + 2u * in_vec_size_g, ba + 2u * in_vec_size_g);
+        }
+        if constexpr (NA >= 4) {
+            wc3 = qmv_load_weight<VPT>(wa + 3u * in_vec_size_w, sa + 3u * in_vec_size_g, ba + 3u * in_vec_size_g);
+        }
+        if constexpr (NB >= 1) {
+            const QmvWeightCache wb0 = qmv_load_weight<VPT>(wb, sb, bb);
+            if constexpr (NA == 1) wc1 = wb0;
+            else if constexpr (NA == 2) wc2 = wb0;
+            else if constexpr (NA == 3) wc3 = wb0;
+        }
+        if constexpr (NB >= 2) {
+            const QmvWeightCache wb1 = qmv_load_weight<VPT>(wb + in_vec_size_w, sb + in_vec_size_g, bb + in_vec_size_g);
+            if constexpr (NA == 1) wc2 = wb1;
+            else if constexpr (NA == 2) wc3 = wb1;
+        }
+        (void)wb;
+        (void)sb;
+        (void)bb;
+        (void)in_vec_size_w;
+        (void)in_vec_size_g;
+        (void)wc1;
+        (void)wc2;
+        (void)wc3;
+    }
+
+    template <int VPT, int NROWS>
+    static QS_DEVICE QS_FORCEINLINE void qmv_accum_cached_one_x(
+        const device bfloat* xp,
+        QmvWeightCache wc0,
+        QmvWeightCache wc1,
+        QmvWeightCache wc2,
+        QmvWeightCache wc3,
+        thread float4& acc
+    ) {
+        QmvVec xv;
+        const float sum = qmv_load_vector<VPT>(xp, xv);
+        if constexpr (NROWS >= 1) acc.x += qmv_qdot_cached<VPT>(wc0, xv, sum);
+        if constexpr (NROWS >= 2) acc.y += qmv_qdot_cached<VPT>(wc1, xv, sum);
+        if constexpr (NROWS >= 3) acc.z += qmv_qdot_cached<VPT>(wc2, xv, sum);
+        if constexpr (NROWS >= 4) acc.w += qmv_qdot_cached<VPT>(wc3, xv, sum);
+        (void)wc1;
+        (void)wc2;
+        (void)wc3;
+    }
+
+    template <int NROWS>
+    static QS_DEVICE QS_FORCEINLINE float4 qmv_simd_sum_f4(float4 v) {
+        v.x = metal::simd_sum(v.x);
+        if constexpr (NROWS >= 2) v.y = metal::simd_sum(v.y);
+        if constexpr (NROWS >= 3) v.z = metal::simd_sum(v.z);
+        if constexpr (NROWS >= 4) v.w = metal::simd_sum(v.w);
+        return v;
+    }
+
+    // Weight-dedup multi-row QMV over a warp-uniform 8-bit `row_mask` of strided input rows
+    // (`x_win + r * x_stride`). Loads each K-step weight tile ONCE into registers and reuses it
+    // across all active rows in `row_mask` with 0-ULP parity to `qmv_rows` and 0 stack allocas.
+    template <bool FAST, int NA, int NB>
+    static QS_DEVICE QS_FORCEINLINE QmvMulti8Result qmv_rows_masked8(
+        const device uint8_t* wa,
+        const device bfloat* sa,
+        const device bfloat* ba,
+        size_t row_a,
+        const device uint8_t* wb,
+        const device bfloat* sb,
+        const device bfloat* bb,
+        size_t row_b,
+        const device bfloat* x_win,
+        size_t x_stride,
+        int K,
+        uint row_mask,
+        uint simd_lid
+    ) {
+        QS_STATIC_ASSERT(BITS == 4u || BITS == 8u, "qmv_rows_masked8 supports 4-bit and 8-bit affine loaders");
+        QS_STATIC_ASSERT(NA >= 1 && NB >= 0 && (NA + NB) <= 4, "qmv_rows_masked8 supports 1..4 total output rows");
+        constexpr int NROWS = NA + NB;
+        constexpr int PACK_FACTOR = static_cast<int>(pack_factor_32);
+        constexpr int BYTES_PER_PACK = static_cast<int>(bytes_per_pack_32);
+        constexpr int GS = static_cast<int>(GROUP_SIZE);
+        constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;
+        constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;
+        constexpr int BLOCK_SIZE = VALUES_PER_THREAD * 32;
+        constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;
+        QS_STATIC_ASSERT((GS % VALUES_PER_THREAD) == 0, "GROUP_SIZE must be divisible by VALUES_PER_THREAD");
+
+        const size_t in_vec_size_w = static_cast<size_t>(K) * static_cast<size_t>(BYTES_PER_PACK) / static_cast<size_t>(PACK_FACTOR);
+        const size_t in_vec_size_g = static_cast<size_t>(K) / static_cast<size_t>(GS);
+        const size_t lane_w = static_cast<size_t>(simd_lid) * static_cast<size_t>(PACKS_PER_THREAD * BYTES_PER_PACK);
+        const size_t lane_g = static_cast<size_t>(simd_lid) / static_cast<size_t>(SCALE_STEP_PER_THREAD);
+
+        wa += row_a * in_vec_size_w + lane_w;
+        sa += row_a * in_vec_size_g + lane_g;
+        ba += row_a * in_vec_size_g + lane_g;
+        if constexpr (NB > 0) {
+            wb += row_b * in_vec_size_w + lane_w;
+            sb += row_b * in_vec_size_g + lane_g;
+            bb += row_b * in_vec_size_g + lane_g;
+        }
+        (void)row_b;
+        const device bfloat* x_base = x_win + static_cast<size_t>(simd_lid) * static_cast<size_t>(VALUES_PER_THREAD);
+
+        QmvMulti8Result res;
+        res.m0 = float4(0.0f); res.m1 = float4(0.0f); res.m2 = float4(0.0f); res.m3 = float4(0.0f);
+        res.m4 = float4(0.0f); res.m5 = float4(0.0f); res.m6 = float4(0.0f); res.m7 = float4(0.0f);
+
+        int k = 0;
+        const int full_limit = FAST ? K : (K - BLOCK_SIZE + 1);
+        for (; k < full_limit; k += BLOCK_SIZE) {
+            QmvWeightCache wc0 = { 0u, 0u, 0.0f, 0.0f };
+            QmvWeightCache wc1 = wc0;
+            QmvWeightCache wc2 = wc0;
+            QmvWeightCache wc3 = wc0;
+            qmv_load_weight_set<VALUES_PER_THREAD, NA, NB>(
+                wa, sa, ba, wb, sb, bb, in_vec_size_w, in_vec_size_g, wc0, wc1, wc2, wc3
+            );
+            const device bfloat* xk = x_base + static_cast<size_t>(k);
+            if (row_mask & 0x01u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 0u * x_stride, wc0, wc1, wc2, wc3, res.m0);
+            if (row_mask & 0x02u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 1u * x_stride, wc0, wc1, wc2, wc3, res.m1);
+            if (row_mask & 0x04u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 2u * x_stride, wc0, wc1, wc2, wc3, res.m2);
+            if (row_mask & 0x08u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 3u * x_stride, wc0, wc1, wc2, wc3, res.m3);
+            if (row_mask & 0xF0u) {
+                if (row_mask & 0x10u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 4u * x_stride, wc0, wc1, wc2, wc3, res.m4);
+                if (row_mask & 0x20u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 5u * x_stride, wc0, wc1, wc2, wc3, res.m5);
+                if (row_mask & 0x40u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 6u * x_stride, wc0, wc1, wc2, wc3, res.m6);
+                if (row_mask & 0x80u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 7u * x_stride, wc0, wc1, wc2, wc3, res.m7);
+            }
+            wa += static_cast<size_t>(BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR);
+            sa += static_cast<size_t>(BLOCK_SIZE / GS);
+            ba += static_cast<size_t>(BLOCK_SIZE / GS);
+            if constexpr (NB > 0) {
+                wb += static_cast<size_t>(BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR);
+                sb += static_cast<size_t>(BLOCK_SIZE / GS);
+                bb += static_cast<size_t>(BLOCK_SIZE / GS);
+            }
+        }
+        if constexpr (!FAST) {
+            if (k < K && static_cast<int>(simd_lid) * VALUES_PER_THREAD < (K - k)) {
+                QmvWeightCache wc0 = { 0u, 0u, 0.0f, 0.0f };
+                QmvWeightCache wc1 = wc0;
+                QmvWeightCache wc2 = wc0;
+                QmvWeightCache wc3 = wc0;
+                qmv_load_weight_set<VALUES_PER_THREAD, NA, NB>(
+                    wa, sa, ba, wb, sb, bb, in_vec_size_w, in_vec_size_g, wc0, wc1, wc2, wc3
+                );
+                const device bfloat* xk = x_base + static_cast<size_t>(k);
+                if (row_mask & 0x01u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 0u * x_stride, wc0, wc1, wc2, wc3, res.m0);
+                if (row_mask & 0x02u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 1u * x_stride, wc0, wc1, wc2, wc3, res.m1);
+                if (row_mask & 0x04u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 2u * x_stride, wc0, wc1, wc2, wc3, res.m2);
+                if (row_mask & 0x08u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 3u * x_stride, wc0, wc1, wc2, wc3, res.m3);
+                if (row_mask & 0xF0u) {
+                    if (row_mask & 0x10u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 4u * x_stride, wc0, wc1, wc2, wc3, res.m4);
+                    if (row_mask & 0x20u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 5u * x_stride, wc0, wc1, wc2, wc3, res.m5);
+                    if (row_mask & 0x40u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 6u * x_stride, wc0, wc1, wc2, wc3, res.m6);
+                    if (row_mask & 0x80u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NROWS>(xk + 7u * x_stride, wc0, wc1, wc2, wc3, res.m7);
+                }
+            }
+        }
+        if (row_mask & 0x01u) res.m0 = qmv_simd_sum_f4<NROWS>(res.m0);
+        if (row_mask & 0x02u) res.m1 = qmv_simd_sum_f4<NROWS>(res.m1);
+        if (row_mask & 0x04u) res.m2 = qmv_simd_sum_f4<NROWS>(res.m2);
+        if (row_mask & 0x08u) res.m3 = qmv_simd_sum_f4<NROWS>(res.m3);
+        if (row_mask & 0xF0u) {
+            if (row_mask & 0x10u) res.m4 = qmv_simd_sum_f4<NROWS>(res.m4);
+            if (row_mask & 0x20u) res.m5 = qmv_simd_sum_f4<NROWS>(res.m5);
+            if (row_mask & 0x40u) res.m6 = qmv_simd_sum_f4<NROWS>(res.m6);
+            if (row_mask & 0x80u) res.m7 = qmv_simd_sum_f4<NROWS>(res.m7);
+        }
+        return res;
+    }
+
+    // Weight-dedup multi-input QMV over `cnt` (`1..8`) arbitrary element offsets `o0..o7`
+    // relative to `x_win` (for colliding routed experts in Launch-2 down projection).
+    template <bool FAST, int NA>
+    static QS_DEVICE QS_FORCEINLINE QmvMulti8Result qmv_rows_indexed8(
+        const device uint8_t* wa,
+        const device bfloat* sa,
+        const device bfloat* ba,
+        size_t row_a,
+        const device bfloat* x_win,
+        int K,
+        uint cnt,
+        uint32_t o0,
+        uint32_t o1,
+        uint32_t o2,
+        uint32_t o3,
+        uint32_t o4,
+        uint32_t o5,
+        uint32_t o6,
+        uint32_t o7,
+        uint simd_lid
+    ) {
+        QS_STATIC_ASSERT(BITS == 4u || BITS == 8u, "qmv_rows_indexed8 supports 4-bit and 8-bit affine loaders");
+        QS_STATIC_ASSERT(NA >= 1 && NA <= 4, "qmv_rows_indexed8 supports 1..4 output rows");
+        constexpr int PACK_FACTOR = static_cast<int>(pack_factor_32);
+        constexpr int BYTES_PER_PACK = static_cast<int>(bytes_per_pack_32);
+        constexpr int GS = static_cast<int>(GROUP_SIZE);
+        constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;
+        constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;
+        constexpr int BLOCK_SIZE = VALUES_PER_THREAD * 32;
+        constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;
+        QS_STATIC_ASSERT((GS % VALUES_PER_THREAD) == 0, "GROUP_SIZE must be divisible by VALUES_PER_THREAD");
+
+        const size_t in_vec_size_w = static_cast<size_t>(K) * static_cast<size_t>(BYTES_PER_PACK) / static_cast<size_t>(PACK_FACTOR);
+        const size_t in_vec_size_g = static_cast<size_t>(K) / static_cast<size_t>(GS);
+        const size_t lane_w = static_cast<size_t>(simd_lid) * static_cast<size_t>(PACKS_PER_THREAD * BYTES_PER_PACK);
+        const size_t lane_g = static_cast<size_t>(simd_lid) / static_cast<size_t>(SCALE_STEP_PER_THREAD);
+
+        wa += row_a * in_vec_size_w + lane_w;
+        sa += row_a * in_vec_size_g + lane_g;
+        ba += row_a * in_vec_size_g + lane_g;
+        const device bfloat* x_base = x_win + static_cast<size_t>(simd_lid) * static_cast<size_t>(VALUES_PER_THREAD);
+
+        QmvMulti8Result res;
+        res.m0 = float4(0.0f); res.m1 = float4(0.0f); res.m2 = float4(0.0f); res.m3 = float4(0.0f);
+        res.m4 = float4(0.0f); res.m5 = float4(0.0f); res.m6 = float4(0.0f); res.m7 = float4(0.0f);
+
+        int k = 0;
+        const int full_limit = FAST ? K : (K - BLOCK_SIZE + 1);
+        for (; k < full_limit; k += BLOCK_SIZE) {
+            QmvWeightCache wc0 = { 0u, 0u, 0.0f, 0.0f };
+            QmvWeightCache wc1 = wc0;
+            QmvWeightCache wc2 = wc0;
+            QmvWeightCache wc3 = wc0;
+            qmv_load_weight_set<VALUES_PER_THREAD, NA, 0>(
+                wa, sa, ba, wa, sa, ba, in_vec_size_w, in_vec_size_g, wc0, wc1, wc2, wc3
+            );
+            const device bfloat* xk = x_base + static_cast<size_t>(k);
+            qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o0), wc0, wc1, wc2, wc3, res.m0);
+            if (cnt > 1u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o1), wc0, wc1, wc2, wc3, res.m1);
+            if (cnt > 2u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o2), wc0, wc1, wc2, wc3, res.m2);
+            if (cnt > 3u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o3), wc0, wc1, wc2, wc3, res.m3);
+            if (cnt > 4u) {
+                qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o4), wc0, wc1, wc2, wc3, res.m4);
+                if (cnt > 5u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o5), wc0, wc1, wc2, wc3, res.m5);
+                if (cnt > 6u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o6), wc0, wc1, wc2, wc3, res.m6);
+                if (cnt > 7u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o7), wc0, wc1, wc2, wc3, res.m7);
+            }
+            wa += static_cast<size_t>(BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR);
+            sa += static_cast<size_t>(BLOCK_SIZE / GS);
+            ba += static_cast<size_t>(BLOCK_SIZE / GS);
+        }
+        if constexpr (!FAST) {
+            if (k < K && static_cast<int>(simd_lid) * VALUES_PER_THREAD < (K - k)) {
+                QmvWeightCache wc0 = { 0u, 0u, 0.0f, 0.0f };
+                QmvWeightCache wc1 = wc0;
+                QmvWeightCache wc2 = wc0;
+                QmvWeightCache wc3 = wc0;
+                qmv_load_weight_set<VALUES_PER_THREAD, NA, 0>(
+                    wa, sa, ba, wa, sa, ba, in_vec_size_w, in_vec_size_g, wc0, wc1, wc2, wc3
+                );
+                const device bfloat* xk = x_base + static_cast<size_t>(k);
+                qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o0), wc0, wc1, wc2, wc3, res.m0);
+                if (cnt > 1u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o1), wc0, wc1, wc2, wc3, res.m1);
+                if (cnt > 2u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o2), wc0, wc1, wc2, wc3, res.m2);
+                if (cnt > 3u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o3), wc0, wc1, wc2, wc3, res.m3);
+                if (cnt > 4u) {
+                    qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o4), wc0, wc1, wc2, wc3, res.m4);
+                    if (cnt > 5u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o5), wc0, wc1, wc2, wc3, res.m5);
+                    if (cnt > 6u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o6), wc0, wc1, wc2, wc3, res.m6);
+                    if (cnt > 7u) qmv_accum_cached_one_x<VALUES_PER_THREAD, NA>(xk + static_cast<size_t>(o7), wc0, wc1, wc2, wc3, res.m7);
+                }
+            }
+        }
+        res.m0 = qmv_simd_sum_f4<NA>(res.m0);
+        if (cnt > 1u) res.m1 = qmv_simd_sum_f4<NA>(res.m1);
+        if (cnt > 2u) res.m2 = qmv_simd_sum_f4<NA>(res.m2);
+        if (cnt > 3u) res.m3 = qmv_simd_sum_f4<NA>(res.m3);
+        if (cnt > 4u) {
+            res.m4 = qmv_simd_sum_f4<NA>(res.m4);
+            if (cnt > 5u) res.m5 = qmv_simd_sum_f4<NA>(res.m5);
+            if (cnt > 6u) res.m6 = qmv_simd_sum_f4<NA>(res.m6);
+            if (cnt > 7u) res.m7 = qmv_simd_sum_f4<NA>(res.m7);
+        }
+        return res;
     }
 #endif
 };
@@ -570,6 +972,7 @@ struct MlxAffineG64LoaderImpl {
     ) {                                                                                                \
         ImplT::dequant_pack16(w_u4, scale, bias, out_u4);                                              \
     }                                                                                                  \
+    typedef typename ImplT::QmvMulti8Result QmvMulti8Result;                                           \
     template <bool FAST, int NA, int NB>                                                               \
     static QS_DEVICE QS_FORCEINLINE float4 qmv_rows(                                                   \
         const device uint8_t* wa,                                                                      \
@@ -585,6 +988,49 @@ struct MlxAffineG64LoaderImpl {
         uint simd_lid                                                                                  \
     ) {                                                                                                \
         return ImplT::template qmv_rows<FAST, NA, NB>(wa, sa, ba, row_a, wb, sb, bb, row_b, x, K, simd_lid); \
+    }                                                                                                  \
+    template <bool FAST, int NA, int NB>                                                               \
+    static QS_DEVICE QS_FORCEINLINE QmvMulti8Result qmv_rows_masked8(                                  \
+        const device uint8_t* wa,                                                                      \
+        const device bfloat* sa,                                                                       \
+        const device bfloat* ba,                                                                       \
+        size_t row_a,                                                                                  \
+        const device uint8_t* wb,                                                                      \
+        const device bfloat* sb,                                                                       \
+        const device bfloat* bb,                                                                       \
+        size_t row_b,                                                                                  \
+        const device bfloat* x_win,                                                                    \
+        size_t x_stride,                                                                               \
+        int K,                                                                                         \
+        uint row_mask,                                                                                 \
+        uint simd_lid                                                                                  \
+    ) {                                                                                                \
+        return ImplT::template qmv_rows_masked8<FAST, NA, NB>(                                         \
+            wa, sa, ba, row_a, wb, sb, bb, row_b, x_win, x_stride, K, row_mask, simd_lid               \
+        );                                                                                             \
+    }                                                                                                  \
+    template <bool FAST, int NA>                                                                       \
+    static QS_DEVICE QS_FORCEINLINE QmvMulti8Result qmv_rows_indexed8(                                 \
+        const device uint8_t* wa,                                                                      \
+        const device bfloat* sa,                                                                       \
+        const device bfloat* ba,                                                                       \
+        size_t row_a,                                                                                  \
+        const device bfloat* x_win,                                                                    \
+        int K,                                                                                         \
+        uint cnt,                                                                                      \
+        uint32_t o0,                                                                                   \
+        uint32_t o1,                                                                                   \
+        uint32_t o2,                                                                                   \
+        uint32_t o3,                                                                                   \
+        uint32_t o4,                                                                                   \
+        uint32_t o5,                                                                                   \
+        uint32_t o6,                                                                                   \
+        uint32_t o7,                                                                                   \
+        uint simd_lid                                                                                  \
+    ) {                                                                                                \
+        return ImplT::template qmv_rows_indexed8<FAST, NA>(                                            \
+            wa, sa, ba, row_a, x_win, K, cnt, o0, o1, o2, o3, o4, o5, o6, o7, simd_lid                 \
+        );                                                                                             \
     }
 
 #define QS_MLX_AFFINE_G64_METAL4_METHODS(ImplT)                                                        \

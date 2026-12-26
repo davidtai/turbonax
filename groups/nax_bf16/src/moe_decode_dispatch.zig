@@ -105,9 +105,10 @@ pub fn scratchStride(topk: u32, ni_dim: u32, ns_dim: u32, folded: bool) u32 {
     return if (folded) topk * ni_dim + ns_dim + 1 else topk * ni_dim;
 }
 
-/// Down rows per simdgroup (`2` for single-token decode, `4` for multi-row verify windows).
+/// Down rows per simdgroup (`2` for single-token decode and multi-row weight-dedup windows).
 pub fn downRowsPerSimdgroup(m: u32) u32 {
-    return if (m == 1) 2 else 4;
+    _ = m;
+    return 2;
 }
 
 fn bundleFor(comptime id: []const u8) qs.KernelBundle {
@@ -121,26 +122,38 @@ fn bundleFor(comptime id: []const u8) qs.KernelBundle {
 pub const bundle_gu_q8g128_g_q8g64 = bundleFor("nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16");
 pub const bundle_gu_q8g128_g_bf16 = bundleFor("nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16");
 pub const bundle_gu_routed = bundleFor("nax_bf16_moe_dec_gu_q4g64_routed_bf16");
+pub const bundle_gu_dedup_q8g128_g_q8g64 = bundleFor("nax_bf16_moe_dec_gu_dedup_q4g64_sh_q8g128_g_q8g64_bf16");
+pub const bundle_gu_dedup_q8g128_g_bf16 = bundleFor("nax_bf16_moe_dec_gu_dedup_q4g64_sh_q8g128_g_bf16_bf16");
+pub const bundle_gu_dedup_routed = bundleFor("nax_bf16_moe_dec_gu_dedup_q4g64_routed_bf16");
 pub const bundle_dn_fast_sh_rps2 = bundleFor("nax_bf16_moe_dec_dn_q4g64_fast_sh_q8g128_rps2_bf16");
 pub const bundle_dn_fast_sh_rps4 = bundleFor("nax_bf16_moe_dec_dn_q4g64_fast_sh_q8g128_rps4_bf16");
 pub const bundle_dn_fast_ext_rps2 = bundleFor("nax_bf16_moe_dec_dn_q4g64_fast_ext_rps2_bf16");
 pub const bundle_dn_fast_ext_rps4 = bundleFor("nax_bf16_moe_dec_dn_q4g64_fast_ext_rps4_bf16");
 pub const bundle_dn_gen_sh_rps2 = bundleFor("nax_bf16_moe_dec_dn_q4g64_gen_sh_q8g128_rps2_bf16");
 pub const bundle_dn_gen_sh_rps4 = bundleFor("nax_bf16_moe_dec_dn_q4g64_gen_sh_q8g128_rps4_bf16");
+pub const bundle_dn_dedup_fast_sh_rps2 = bundleFor("nax_bf16_moe_dec_dn_dedup_q4g64_fast_sh_q8g128_rps2_bf16");
+pub const bundle_dn_dedup_fast_ext_rps2 = bundleFor("nax_bf16_moe_dec_dn_dedup_q4g64_fast_ext_rps2_bf16");
+pub const bundle_dn_dedup_gen_sh_rps2 = bundleFor("nax_bf16_moe_dec_dn_dedup_q4g64_gen_sh_q8g128_rps2_bf16");
 
-/// All 9 AOT-precompiled KGDAG bundles for MLX-exact oQ4e MoE decode (`rt_jit == 0`).
+/// All 15 AOT-precompiled KGDAG bundles for MLX-exact oQ4e MoE decode (`rt_jit == 0`).
 pub fn allServedBundles() []const qs.KernelBundle {
     const S = struct {
         const list = [_]qs.KernelBundle{
             bundle_gu_q8g128_g_q8g64,
             bundle_gu_q8g128_g_bf16,
             bundle_gu_routed,
+            bundle_gu_dedup_q8g128_g_q8g64,
+            bundle_gu_dedup_q8g128_g_bf16,
+            bundle_gu_dedup_routed,
             bundle_dn_fast_sh_rps2,
             bundle_dn_fast_sh_rps4,
             bundle_dn_fast_ext_rps2,
             bundle_dn_fast_ext_rps4,
             bundle_dn_gen_sh_rps2,
             bundle_dn_gen_sh_rps4,
+            bundle_dn_dedup_fast_sh_rps2,
+            bundle_dn_dedup_fast_ext_rps2,
+            bundle_dn_dedup_gen_sh_rps2,
         };
     };
     return &S.list;
@@ -274,6 +287,15 @@ pub const GateUpVariant = enum(u8) {
     folded_q8g128_gate_q8g64,
     folded_q8g128_gate_bf16,
     routed_only,
+    folded_q8g128_gate_q8g64_dedup,
+    folded_q8g128_gate_bf16_dedup,
+    routed_only_dedup,
+};
+
+const GateUpSharedMode = enum(u8) {
+    folded_q8g128_gate_q8g64,
+    folded_q8g128_gate_bf16,
+    routed_only,
 };
 
 pub const GateUpArg = enum(u8) {
@@ -296,7 +318,7 @@ pub const GateUpArg = enum(u8) {
 };
 
 const GateUpScalars = struct {
-    variant: GateUpVariant,
+    shared_mode: GateUpSharedMode,
     num_experts: u32,
     ni_dim: u32,
     ns_dim: u32,
@@ -311,6 +333,8 @@ const GateUpDims = struct {
     topk: u32,
     num_experts: u32,
     total_blocks: u32,
+    grid_y: u32,
+    variant: GateUpVariant,
 };
 
 fn validateGateUpDims(
@@ -334,11 +358,11 @@ fn validateGateUpDims(
     // Routed Q4-G64 gate_up uses qmv_fast -> K must be a multiple of 512.
     if (k < 512 or (k % 512) != 0) return error.InvalidShape;
 
-    const folded = s.variant != .routed_only;
+    const folded = s.shared_mode != .routed_only;
     if (folded) {
         if (s.ns_dim == 0 or (s.ns_dim % GU_ROWS) != 0) return error.InvalidShape;
     }
-    if (s.variant == .folded_q8g128_gate_bf16) {
+    if (s.shared_mode == .folded_q8g128_gate_bf16) {
         // Dense BF16 split-8 gemv_t requires K % 1024 == 0 (exact MLX dispatch rule).
         if ((k % 1024) != 0) return error.InvalidShape;
     }
@@ -361,7 +385,7 @@ fn validateGateUpDims(
     elems.set(.w_biases, wb_elems);
     elems.set(.y_out, try op_contract.checkedMulU64(m, expected_y_cols));
 
-    switch (s.variant) {
+    switch (s.shared_mode) {
         .folded_q8g128_gate_q8g64 => {
             if (facts.get(.g_w) != null) return error.InvalidShape;
             elems.set(.sg_w_q, try validateMatrix2d(facts.get(.sg_w_q) orelse return error.InvalidShape, .uint32, s.ns_dim, k / 4));
@@ -392,6 +416,18 @@ fn validateGateUpDims(
     }
 
     const total_blocks: u32 = (s.topk * s.ni_dim) / GU_ROWS + (if (folded) (1 + s.ns_dim / GU_ROWS) else 0);
+    const use_dedup = m >= 2;
+    const variant: GateUpVariant = switch (s.shared_mode) {
+        .folded_q8g128_gate_q8g64 => if (use_dedup) .folded_q8g128_gate_q8g64_dedup else .folded_q8g128_gate_q8g64,
+        .folded_q8g128_gate_bf16 => if (use_dedup) .folded_q8g128_gate_bf16_dedup else .folded_q8g128_gate_bf16,
+        .routed_only => if (use_dedup) .routed_only_dedup else .routed_only,
+    };
+    const num_wins: u32 = (m + 7) / 8;
+    const grid_y: u32 = if (use_dedup)
+        (if (folded) (1 + s.ns_dim / GU_ROWS) * num_wins else 0) + ((s.ni_dim / GU_ROWS) * s.topk * m)
+    else
+        total_blocks * m;
+
     return .{
         .dims = .{
             .m = m,
@@ -401,6 +437,8 @@ fn validateGateUpDims(
             .topk = s.topk,
             .num_experts = s.num_experts,
             .total_blocks = total_blocks,
+            .grid_y = grid_y,
+            .variant = variant,
         },
         .elems = elems,
     };
@@ -429,6 +467,9 @@ const GATE_UP_CONTRACT: op_contract.OpContract(GateUpArg, Route, GateUpScalars, 
         gen.nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16_metal_fn,
         gen.nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16_metal_fn,
         gen.nax_bf16_moe_dec_gu_q4g64_routed_bf16_metal_fn,
+        gen.nax_bf16_moe_dec_gu_dedup_q4g64_sh_q8g128_g_q8g64_bf16_metal_fn,
+        gen.nax_bf16_moe_dec_gu_dedup_q4g64_sh_q8g128_g_bf16_bf16_metal_fn,
+        gen.nax_bf16_moe_dec_gu_dedup_q4g64_routed_bf16_metal_fn,
     } }),
     .dims = validateGateUpDims,
 };
@@ -438,10 +479,13 @@ pub fn gateUpBundle(variant: GateUpVariant) qs.KernelBundle {
         .folded_q8g128_gate_q8g64 => bundle_gu_q8g128_g_q8g64,
         .folded_q8g128_gate_bf16 => bundle_gu_q8g128_g_bf16,
         .routed_only => bundle_gu_routed,
+        .folded_q8g128_gate_q8g64_dedup => bundle_gu_dedup_q8g128_g_q8g64,
+        .folded_q8g128_gate_bf16_dedup => bundle_gu_dedup_q8g128_g_bf16,
+        .routed_only_dedup => bundle_gu_dedup_routed,
     };
 }
 
-fn gateUpVariantOf(shared: SharedGateUpSpec) GateUpVariant {
+fn gateUpSharedModeOf(shared: SharedGateUpSpec) GateUpSharedMode {
     return switch (shared) {
         .folded_q8g128_gate_q8g64 => .folded_q8g128_gate_q8g64,
         .folded_q8g128_gate_bf16 => .folded_q8g128_gate_bf16,
@@ -465,7 +509,7 @@ fn encodeGateUpRoot(
         .topk = v.dims.topk,
         .num_experts = v.dims.num_experts,
     };
-    const grid: [3]u32 = .{ 1, v.dims.total_blocks * v.dims.m, 1 };
+    const grid: [3]u32 = .{ 1, v.dims.grid_y, 1 };
     const tg: [3]u32 = .{ 32, GU_NSG, 1 };
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
@@ -503,11 +547,8 @@ fn encodeGateUpRoot(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads, .rps = GU_RPS };
 }
 
-fn validateGateUpSpec(spec: GateUpSpec) DispatchError!struct {
-    variant: GateUpVariant,
-    validated: op_contract.Validated(Route, GateUpDims),
-} {
-    const variant = gateUpVariantOf(spec.shared);
+fn validateGateUpSpec(spec: GateUpSpec) DispatchError!op_contract.Validated(Route, GateUpDims) {
+    const shared_mode = gateUpSharedModeOf(spec.shared);
     var facts: op_contract.Facts(GateUpArg) = .initFill(null);
     facts.set(.x_in, spec.x_in.facts());
     facts.set(.rhs, spec.rhs.facts());
@@ -527,10 +568,10 @@ fn validateGateUpSpec(spec: GateUpSpec) DispatchError!struct {
             facts.set(.g_w_scales, sh.shared_expert_gate.scales.facts());
             facts.set(.g_w_biases, sh.shared_expert_gate.biases.facts());
             try checkNoAlias(spec.y_out, spec.y_out.nbytes(), &.{
-                spec.x_in,                 spec.rhs,                  spec.routed_gu.w_q,
-                spec.routed_gu.scales,     spec.routed_gu.biases,     sh.shared_gate.w_q,
-                sh.shared_gate.scales,     sh.shared_gate.biases,     sh.shared_up.w_q,
-                sh.shared_up.scales,       sh.shared_up.biases,       sh.shared_expert_gate.w_q,
+                spec.x_in,                    spec.rhs,                  spec.routed_gu.w_q,
+                spec.routed_gu.scales,        spec.routed_gu.biases,     sh.shared_gate.w_q,
+                sh.shared_gate.scales,        sh.shared_gate.biases,     sh.shared_up.w_q,
+                sh.shared_up.scales,          sh.shared_up.biases,       sh.shared_expert_gate.w_q,
                 sh.shared_expert_gate.scales, sh.shared_expert_gate.biases,
             });
         },
@@ -555,14 +596,13 @@ fn validateGateUpSpec(spec: GateUpSpec) DispatchError!struct {
             });
         },
     }
-    const v = try op_contract.validate(&GATE_UP_CONTRACT, .metal, &facts, .{
-        .variant = variant,
+    return op_contract.validate(&GATE_UP_CONTRACT, .metal, &facts, .{
+        .shared_mode = shared_mode,
         .num_experts = spec.num_experts,
         .ni_dim = spec.ni_dim,
         .ns_dim = spec.ns_dim,
         .topk = spec.topk,
     });
-    return .{ .variant = variant, .validated = v };
 }
 
 pub fn encodeGateUpWithPso(
@@ -570,13 +610,16 @@ pub fn encodeGateUpWithPso(
     pso: qs.Pipeline,
     spec: GateUpSpec,
 ) DispatchError!DispatchResult {
-    const res = try validateGateUpSpec(spec);
-    const expected_fn = gateUpBundle(res.variant).fn_name_z;
+    const v = try validateGateUpSpec(spec);
+    const expected_fn = gateUpBundle(v.dims.variant).fn_name_z;
     if (pso.kernel_id != op_contract.kernelId(expected_fn)) return error.InvalidKernelId;
-    return switch (res.variant) {
-        .folded_q8g128_gate_q8g64 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16.single, enc, res.validated, pso, spec),
-        .folded_q8g128_gate_bf16 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16.single, enc, res.validated, pso, spec),
-        .routed_only => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_routed_bf16.single, enc, res.validated, pso, spec),
+    return switch (v.dims.variant) {
+        .folded_q8g128_gate_q8g64 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16.single, enc, v, pso, spec),
+        .folded_q8g128_gate_bf16 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16.single, enc, v, pso, spec),
+        .routed_only => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_routed_bf16.single, enc, v, pso, spec),
+        .folded_q8g128_gate_q8g64_dedup => encodeGateUpRoot(graphs.graph_moe_dec_gu_dedup_q4g64_sh_q8g128_g_q8g64_bf16.single, enc, v, pso, spec),
+        .folded_q8g128_gate_bf16_dedup => encodeGateUpRoot(graphs.graph_moe_dec_gu_dedup_q4g64_sh_q8g128_g_bf16_bf16.single, enc, v, pso, spec),
+        .routed_only_dedup => encodeGateUpRoot(graphs.graph_moe_dec_gu_dedup_q4g64_routed_bf16.single, enc, v, pso, spec),
     };
 }
 
@@ -587,12 +630,15 @@ pub fn encodeGateUp(
     spec: GateUpSpec,
 ) DispatchError!DispatchResult {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    const res = try validateGateUpSpec(spec);
-    const pso = try cache.getOrCompileBundle(dev, gateUpBundle(res.variant));
-    return switch (res.variant) {
-        .folded_q8g128_gate_q8g64 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16.single, enc, res.validated, pso, spec),
-        .folded_q8g128_gate_bf16 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16.single, enc, res.validated, pso, spec),
-        .routed_only => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_routed_bf16.single, enc, res.validated, pso, spec),
+    const v = try validateGateUpSpec(spec);
+    const pso = try cache.getOrCompileBundle(dev, gateUpBundle(v.dims.variant));
+    return switch (v.dims.variant) {
+        .folded_q8g128_gate_q8g64 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_bf16.single, enc, v, pso, spec),
+        .folded_q8g128_gate_bf16 => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_sh_q8g128_g_bf16_bf16.single, enc, v, pso, spec),
+        .routed_only => encodeGateUpRoot(graphs.graph_moe_dec_gu_q4g64_routed_bf16.single, enc, v, pso, spec),
+        .folded_q8g128_gate_q8g64_dedup => encodeGateUpRoot(graphs.graph_moe_dec_gu_dedup_q4g64_sh_q8g128_g_q8g64_bf16.single, enc, v, pso, spec),
+        .folded_q8g128_gate_bf16_dedup => encodeGateUpRoot(graphs.graph_moe_dec_gu_dedup_q4g64_sh_q8g128_g_bf16_bf16.single, enc, v, pso, spec),
+        .routed_only_dedup => encodeGateUpRoot(graphs.graph_moe_dec_gu_dedup_q4g64_routed_bf16.single, enc, v, pso, spec),
     };
 }
 
@@ -605,6 +651,9 @@ pub const DownVariant = enum(u8) {
     fast_external_rps4,
     gen_folded_rps2,
     gen_folded_rps4,
+    fast_folded_dedup_rps2,
+    fast_external_dedup_rps2,
+    gen_folded_dedup_rps2,
 };
 
 pub const DownArg = enum(u8) {
@@ -639,6 +688,7 @@ const DownDims = struct {
     variant: DownVariant,
     rps: u32,
     npart: u32,
+    grid_y: u32,
 };
 
 fn validateDownDims(
@@ -708,14 +758,22 @@ fn validateDownDims(
         elems.set(.sg_logit, m);
     }
 
+    const use_dedup = m >= 2;
     const rps = downRowsPerSimdgroup(m);
-    const variant: DownVariant = if (s.folded)
-        (if (routed_fast)
-            (if (rps == 2) .fast_folded_rps2 else .fast_folded_rps4)
+    const variant: DownVariant = if (use_dedup)
+        (if (s.folded)
+            (if (routed_fast) .fast_folded_dedup_rps2 else .gen_folded_dedup_rps2)
         else
-            (if (rps == 2) .gen_folded_rps2 else .gen_folded_rps4))
+            .fast_external_dedup_rps2)
+    else if (s.folded)
+        (if (routed_fast) .fast_folded_rps2 else .gen_folded_rps2)
     else
-        (if (rps == 2) .fast_external_rps2 else .fast_external_rps4);
+        .fast_external_rps2;
+    const num_wins: u32 = (m + 7) / 8;
+    const grid_y: u32 = if (use_dedup)
+        (n / rps) * num_wins
+    else
+        (n / rps) * m;
 
     return .{
         .dims = .{
@@ -727,6 +785,7 @@ fn validateDownDims(
             .variant = variant,
             .rps = rps,
             .npart = if (s.folded) s.topk + 1 else s.topk,
+            .grid_y = grid_y,
         },
         .elems = elems,
     };
@@ -754,6 +813,9 @@ const DOWN_CONTRACT: op_contract.OpContract(DownArg, Route, DownScalars, DownDim
         gen.nax_bf16_moe_dec_dn_q4g64_fast_ext_rps4_bf16_metal_fn,
         gen.nax_bf16_moe_dec_dn_q4g64_gen_sh_q8g128_rps2_bf16_metal_fn,
         gen.nax_bf16_moe_dec_dn_q4g64_gen_sh_q8g128_rps4_bf16_metal_fn,
+        gen.nax_bf16_moe_dec_dn_dedup_q4g64_fast_sh_q8g128_rps2_bf16_metal_fn,
+        gen.nax_bf16_moe_dec_dn_dedup_q4g64_fast_ext_rps2_bf16_metal_fn,
+        gen.nax_bf16_moe_dec_dn_dedup_q4g64_gen_sh_q8g128_rps2_bf16_metal_fn,
     } }),
     .dims = validateDownDims,
 };
@@ -766,6 +828,9 @@ pub fn downBundle(variant: DownVariant) qs.KernelBundle {
         .fast_external_rps4 => bundle_dn_fast_ext_rps4,
         .gen_folded_rps2 => bundle_dn_gen_sh_rps2,
         .gen_folded_rps4 => bundle_dn_gen_sh_rps4,
+        .fast_folded_dedup_rps2 => bundle_dn_dedup_fast_sh_rps2,
+        .fast_external_dedup_rps2 => bundle_dn_dedup_fast_ext_rps2,
+        .gen_folded_dedup_rps2 => bundle_dn_dedup_gen_sh_rps2,
     };
 }
 
@@ -785,7 +850,7 @@ fn encodeDownRoot(
         .n_dim = v.dims.n,
         .num_experts = v.dims.num_experts,
     };
-    const grid: [3]u32 = .{ 1, (v.dims.n / v.dims.rps) * v.dims.m, 1 };
+    const grid: [3]u32 = .{ 1, v.dims.grid_y, 1 };
     const tg: [3]u32 = .{ 32, v.dims.npart, 1 };
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
@@ -867,6 +932,9 @@ pub fn encodeDownCombineWithPso(
         .fast_external_rps4 => encodeDownRoot(graphs.graph_moe_dec_dn_q4g64_fast_ext_rps4_bf16.single, enc, v, pso, spec),
         .gen_folded_rps2 => encodeDownRoot(graphs.graph_moe_dec_dn_q4g64_gen_sh_q8g128_rps2_bf16.single, enc, v, pso, spec),
         .gen_folded_rps4 => encodeDownRoot(graphs.graph_moe_dec_dn_q4g64_gen_sh_q8g128_rps4_bf16.single, enc, v, pso, spec),
+        .fast_folded_dedup_rps2 => encodeDownRoot(graphs.graph_moe_dec_dn_dedup_q4g64_fast_sh_q8g128_rps2_bf16.single, enc, v, pso, spec),
+        .fast_external_dedup_rps2 => encodeDownRoot(graphs.graph_moe_dec_dn_dedup_q4g64_fast_ext_rps2_bf16.single, enc, v, pso, spec),
+        .gen_folded_dedup_rps2 => encodeDownRoot(graphs.graph_moe_dec_dn_dedup_q4g64_gen_sh_q8g128_rps2_bf16.single, enc, v, pso, spec),
     };
 }
 
@@ -886,6 +954,9 @@ pub fn encodeDownCombine(
         .fast_external_rps4 => encodeDownRoot(graphs.graph_moe_dec_dn_q4g64_fast_ext_rps4_bf16.single, enc, v, pso, spec),
         .gen_folded_rps2 => encodeDownRoot(graphs.graph_moe_dec_dn_q4g64_gen_sh_q8g128_rps2_bf16.single, enc, v, pso, spec),
         .gen_folded_rps4 => encodeDownRoot(graphs.graph_moe_dec_dn_q4g64_gen_sh_q8g128_rps4_bf16.single, enc, v, pso, spec),
+        .fast_folded_dedup_rps2 => encodeDownRoot(graphs.graph_moe_dec_dn_dedup_q4g64_fast_sh_q8g128_rps2_bf16.single, enc, v, pso, spec),
+        .fast_external_dedup_rps2 => encodeDownRoot(graphs.graph_moe_dec_dn_dedup_q4g64_fast_ext_rps2_bf16.single, enc, v, pso, spec),
+        .gen_folded_dedup_rps2 => encodeDownRoot(graphs.graph_moe_dec_dn_dedup_q4g64_gen_sh_q8g128_rps2_bf16.single, enc, v, pso, spec),
     };
 }
 
@@ -899,9 +970,29 @@ comptime {
     if (gu_abi.buffers.len != 15 or gu_abi.params_buffer_index != 15) @compileError("GateUp folded Q8-G64 ABI buffer count drifted");
     if (gu_abi.params_size != @sizeOf(MoeDecodeGateUpParams)) @compileError("MoeDecodeGateUpParams size mismatch");
 
+    const gu_dedup_abi = fusion.params.deriveRootAbiLayout(graphs.graph_moe_dec_gu_dedup_q4g64_sh_q8g128_g_q8g64_bf16.single, .metal);
+    if (gu_dedup_abi.buffers.len != 15 or gu_dedup_abi.params_buffer_index != 15) @compileError("GateUp dedup folded Q8-G64 ABI buffer count drifted");
+    if (gu_dedup_abi.params_size != @sizeOf(MoeDecodeGateUpParams)) @compileError("MoeDecodeGateUpParams dedup size mismatch");
+
+    const gu_dedup_bf16_abi = fusion.params.deriveRootAbiLayout(graphs.graph_moe_dec_gu_dedup_q4g64_sh_q8g128_g_bf16_bf16.single, .metal);
+    if (gu_dedup_bf16_abi.buffers.len != 13 or gu_dedup_bf16_abi.params_buffer_index != 13) @compileError("GateUp dedup folded BF16 gate ABI buffer count drifted");
+    if (gu_dedup_bf16_abi.params_size != @sizeOf(MoeDecodeGateUpParams)) @compileError("MoeDecodeGateUpParams dedup BF16 size mismatch");
+
+    const gu_dedup_routed_abi = fusion.params.deriveRootAbiLayout(graphs.graph_moe_dec_gu_dedup_q4g64_routed_bf16.single, .metal);
+    if (gu_dedup_routed_abi.buffers.len != 6 or gu_dedup_routed_abi.params_buffer_index != 6) @compileError("GateUp dedup routed ABI buffer count drifted");
+    if (gu_dedup_routed_abi.params_size != @sizeOf(MoeDecodeGateUpParams)) @compileError("MoeDecodeGateUpParams dedup routed size mismatch");
+
     const dn_abi = fusion.params.deriveRootAbiLayout(graphs.graph_moe_dec_dn_q4g64_fast_sh_q8g128_rps2_bf16.single, .metal);
     if (dn_abi.buffers.len != 10 or dn_abi.params_buffer_index != 10) @compileError("DownCombine folded ABI buffer count drifted");
     if (dn_abi.params_size != @sizeOf(MoeDecodeDownParams)) @compileError("MoeDecodeDownParams size mismatch");
+
+    const dn_dedup_abi = fusion.params.deriveRootAbiLayout(graphs.graph_moe_dec_dn_dedup_q4g64_fast_sh_q8g128_rps2_bf16.single, .metal);
+    if (dn_dedup_abi.buffers.len != 10 or dn_dedup_abi.params_buffer_index != 10) @compileError("DownCombine dedup folded ABI buffer count drifted");
+    if (dn_dedup_abi.params_size != @sizeOf(MoeDecodeDownParams)) @compileError("MoeDecodeDownParams dedup size mismatch");
+
+    const dn_dedup_ext_abi = fusion.params.deriveRootAbiLayout(graphs.graph_moe_dec_dn_dedup_q4g64_fast_ext_rps2_bf16.single, .metal);
+    if (dn_dedup_ext_abi.buffers.len != 9 or dn_dedup_ext_abi.params_buffer_index != 9) @compileError("DownCombine dedup external ABI buffer count drifted");
+    if (dn_dedup_ext_abi.params_size != @sizeOf(MoeDecodeDownParams)) @compileError("MoeDecodeDownParams dedup external size mismatch");
 }
 
 // ── Host Contract Unit Tests ──
@@ -938,15 +1029,15 @@ test "host: moe_decode_dispatch valid plans and fail-closed refusals (M=1..16)" 
     const sd_s = dummyTensor(18, &.{ @intCast(H), @intCast(NS / 128) }, .bfloat16);
     const sd_b = dummyTensor(19, &.{ @intCast(H), @intCast(NS / 128) }, .bfloat16);
 
-    // Valid M=1 and M=16 folded Q8-G64 gate + BF16 gate
-    for ([_]u32{ 1, 2, 4, 8, 16 }) |m| {
+    // Valid M=1..16 folded Q8-G64 gate + BF16 gate (M=1 non-dedup, M=2..16 dedup)
+    for ([_]u32{ 1, 2, 3, 4, 8, 9, 16 }) |m| {
         const x = dummyTensor(20, &.{ @intCast(m), @intCast(H) }, .bfloat16);
         const rhs = dummyTensor(21, &.{@intCast(m * TOPK)}, .uint32);
         const scores = dummyTensor(22, &.{@intCast(m * TOPK)}, .bfloat16);
         const h_buf = dummyTensor(23, &.{ @intCast(m), @intCast(scratchStride(TOPK, NI, NS, true)) }, .bfloat16);
         const y_buf = dummyTensor(24, &.{ @intCast(m), @intCast(H) }, .bfloat16);
 
-        const gu_res = try validateGateUpSpec(.{
+        const gu_v = try validateGateUpSpec(.{
             .x_in = x,
             .rhs = rhs,
             .routed_gu = .{ .w_q = w_gu_q, .scales = w_gu_s, .biases = w_gu_b },
@@ -961,9 +1052,16 @@ test "host: moe_decode_dispatch valid plans and fail-closed refusals (M=1..16)" 
             .ns_dim = NS,
             .topk = TOPK,
         });
-        try std.testing.expectEqual(@as(u32, 1 + 128 + 1024), gu_res.validated.dims.total_blocks);
+        try std.testing.expectEqual(@as(u32, 1 + 128 + 1024), gu_v.dims.total_blocks);
+        try std.testing.expectEqual(
+            if (m == 1) GateUpVariant.folded_q8g128_gate_q8g64 else GateUpVariant.folded_q8g128_gate_q8g64_dedup,
+            gu_v.dims.variant,
+        );
+        const expected_wins: u32 = (m + 7) / 8;
+        const expected_gu_grid: u32 = if (m == 1) (1 + 128 + 1024) else ((1 + 128) * expected_wins + 1024 * m);
+        try std.testing.expectEqual(expected_gu_grid, gu_v.dims.grid_y);
 
-        _ = try validateGateUpSpec(.{
+        const gu_bf16_v = try validateGateUpSpec(.{
             .x_in = x,
             .rhs = rhs,
             .routed_gu = .{ .w_q = w_gu_q, .scales = w_gu_s, .biases = w_gu_b },
@@ -978,6 +1076,10 @@ test "host: moe_decode_dispatch valid plans and fail-closed refusals (M=1..16)" 
             .ns_dim = NS,
             .topk = TOPK,
         });
+        try std.testing.expectEqual(
+            if (m == 1) GateUpVariant.folded_q8g128_gate_bf16 else GateUpVariant.folded_q8g128_gate_bf16_dedup,
+            gu_bf16_v.dims.variant,
+        );
 
         const dn_v = try validateDownSpec(.{
             .x_in = h_buf,
@@ -991,8 +1093,13 @@ test "host: moe_decode_dispatch valid plans and fail-closed refusals (M=1..16)" 
             .ns_dim = NS,
             .topk = TOPK,
         });
-        try std.testing.expectEqual(if (m == 1) DownVariant.fast_folded_rps2 else DownVariant.fast_folded_rps4, dn_v.dims.variant);
+        try std.testing.expectEqual(
+            if (m == 1) DownVariant.fast_folded_rps2 else DownVariant.fast_folded_dedup_rps2,
+            dn_v.dims.variant,
+        );
+        try std.testing.expectEqual(@as(u32, 2), dn_v.dims.rps);
         try std.testing.expectEqual(@as(u32, 9), dn_v.dims.npart);
+        try std.testing.expectEqual((H / 2) * expected_wins, dn_v.dims.grid_y);
     }
 
     // Fail-closed refusals: M=17, wrong topk, aliased output, bad dtype, bad K alignment
