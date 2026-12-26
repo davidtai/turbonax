@@ -237,7 +237,7 @@ const V1UnpackRoute = enum { metal };
 const V1_UNPACK_CONTRACT: qs.op_contract.OpContract(V1UnpackArg, V1UnpackRoute, void, void) = .{
     .args = .init(.{
         .w_pack = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.range(1, 3), .dtypes = qs.op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .ms = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.range(1, 3), .dtypes = qs.op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
+        .ms = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.range(1, 3), .dtypes = qs.op_contract.DTypeSet.only(.uint64), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .q_out = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.range(1, 3), .dtypes = qs.op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
     }),
     .kernels = .init(.{ .metal = &.{qs.op_contract.CUSTOM_KERNEL_FAMILY_NAME} }),

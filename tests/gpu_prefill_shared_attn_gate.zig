@@ -88,7 +88,25 @@ const V1_QKV_PREP_CONTRACT: qs.op_contract.OpContract(V1QkvPrepArg, V1Route, voi
         .oov = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(4), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
     }),
     .kernels = .init(.{ .metal = &.{"v1_attn_qkv_prep31"} }),
-    .dims = v1ElemsDims(V1QkvPrepArg),
+    .dims = struct {
+        fn run(facts: *const qs.op_contract.Facts(V1QkvPrepArg), _: void) qs.op_contract.Error!qs.op_contract.Need(V1QkvPrepArg, void) {
+            var elems: std.EnumArray(V1QkvPrepArg, u64) = std.EnumArray(V1QkvPrepArg, u64).initFill(0);
+            inline for (std.enums.values(V1QkvPrepArg)) |tag| {
+                const af = facts.get(tag) orelse return error.InvalidShape;
+                if ((tag == .tk or tag == .tv) and af.ndim == 2 and af.shape[1] == 9856) {
+                    const s = try qs.op_contract.checkedPosDimU32(af.shape[0]);
+                    // Joined QKVI view is advanced by k_col_off/v_col_off inside the [s, 9856]
+                    // slab and reads 512 columns per row: span is (s - 1) * 9856 + 512 elements.
+                    elems.set(tag, @as(u64, s - 1) * 9856 + 512);
+                } else {
+                    var n: u64 = 1;
+                    for (0..af.ndim) |di| n = try qs.op_contract.checkedMulU64(n, try qs.op_contract.checkedPosDimU32(af.shape[di]));
+                    elems.set(tag, n);
+                }
+            }
+            return .{ .dims = {}, .elems = elems };
+        }
+    }.run,
 };
 
 fn fillI8(dst: []i8, seed: u64) void {
