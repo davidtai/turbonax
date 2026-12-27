@@ -1055,3 +1055,32 @@ test "gpu-f3-quant-speed-changed: Option-B changed H=256 and noisy H=64 M5 Ultra
     try harness.doneSpeedGate();
     speed_done = true;
 }
+
+test "gpu-f3-quant-speed-fast: Option-B QuantB256FastCore 8-row re-gate" {
+    if (!harness.speedGateEnabled()) return;
+    try harness.beginSpeedGate("f3_quant_option_b_fast");
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(256 * 1024 * 1024);
+    defer arena.deinit();
+    var gate: harness.SpeedGate = .{};
+
+    // All 8 QuantB256FastCore F3 rows (the 4 previously-slower bf16 rows + their 4 neighbours;
+    // all 30 other passing F3 rows and all 12 existing served shaders have 0 AIR diffs).
+    try checkQuantPair(allocator, &ctx, &arena, "ds41_b256_fast_bf16_m512_k5120", 512, 5120, 256, 256, 1, .bfloat16, null, 0x50F, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_bf16_m512_k1024", 512, 1024, 256, 256, 1, .bfloat16, null, 0x534, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "ds41_head_b256_fast_f32_m4096_k5120", 4096, 5120, 256, 256, 1, .float32, null, 0x510, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_f32_m512_k2048", 512, 2048, 256, 256, 1, .float32, null, 0x513, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_rot_bf16_bf16_m512_k2048", 512, 2048, 256, 256, 1, .bfloat16, .bfloat16, 0x535, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_rot_bf16_bf16_m2048_k2048", 2048, 2048, 256, 256, 1, .bfloat16, .bfloat16, 0x518, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_rot_bf16_f32_m512_k2048", 512, 2048, 256, 256, 1, .bfloat16, .float32, 0x536, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_rot_bf16_f32_m2048_k2048", 2048, 2048, 256, 256, 1, .bfloat16, .float32, 0x519, false, &gate);
+
+    try gate.finish(8, "f3_quant_option_b_fast");
+    try harness.doneSpeedGate();
+    speed_done = true;
+}

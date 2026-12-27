@@ -219,10 +219,19 @@ struct ScaleInv {
 };
 
 /// Single-owner symmetric int8 scale + inverse (`sv = max(a / 127, floor_s)`, `inv = num / sv`).
+/// When `kRecipMul == true` and `num` is an exact power of 2 (e.g. `1/sqrt(256) = 0.0625f`),
+/// computes `precise::divide(1.0f, sv) * num` (bit-identical for all `sv >= 1e-20f`, avoiding a
+/// general software FP division in favor of reciprocal + power-of-2 exponent adjust).
+template <bool kRecipMul = false>
 QS_DEVICE QS_FORCEINLINE ScaleInv compute_quant_scale(float a, float floor_s, float num) {
     ScaleInv out;
     out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);
-    out.inv = metal::precise::divide(num, out.sv);
+    if constexpr (kRecipMul) {
+        const float r = metal::precise::divide(1.0f, out.sv);
+        out.inv = (num == 1.0f) ? r : (r * num);
+    } else {
+        out.inv = metal::precise::divide(num, out.sv);
+    }
     return out;
 }
 
