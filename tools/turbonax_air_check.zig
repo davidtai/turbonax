@@ -185,9 +185,11 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", 1 },
-    // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`): verbatim-v1-matched
-    // MPP accumulators (`acc_g[32]`, `acc_u[32]`, BM=32, BN=256, NSG=8 -> CAP=32).
+    // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`) & Pre-allocated Coop
+    // Stage-1 (`L367`, `FUSED_MOE_MODE==20`): verbatim-v1-matched MPP accumulators
+    // (`BM=32, BN=256, NSG=8 -> CAP=32`).
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
+    .{ "nax_int8_moe_coop_stage1_pre_b256", 1 },
     // Grouped & Cold HINT4L MoE Stage-1 (`L9`/`L167`, `HINT4_MOE_MODE==17`): verbatim-v1-matched
     // lane-0 store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6699-6701`).
     .{ "nax_int8_hint4l_moe_grouped_gemv_fast_bf16", 3 },
@@ -196,6 +198,9 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // MPP accumulators (`acc0..acc3[8]`, `BM_STEP=16, BN=64, NSG=4 -> CAP=8`; `tok_r0..3` scalarized to 0 allocas).
     .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", 4 },
     .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", 4 },
+    // L278 (`HINT4_MOE_MODE == 37`, `hint4l_moe_regdirect_s2_sorted`): verbatim v1 kernel body
+    // (`acc[8]`, `acc0[8]`, `acc1[8]`) kept untouched for identical AIR/speed; KGDAG refactor in #189.
+    .{ "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", 3 },
     // Branching-tree GDN verify (`L87/L85/L94/L114/L135/L202`, `LINEAR==0`): verbatim-v1-matched
     // single-pass recurrence arrays (`st[8][4]`, `kept[TL][8]`, `vt[8]`, `src/qwen4/epilogue.metal:2580-2765`).
     .{ "gdn_verify_1disp_fused_ab_tree_tl3_bf16", 3 },
@@ -206,17 +211,25 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "gdn_verify_1disp_fused_ab_tree_tl8_bf16", 3 },
     // Fixed float arrays, as v1 keeps them (the AIR keeps the alloca; a `cooperative_tensor<float>`
     // instead costs an opaque `get_element_pointer` call per access):
-    // - `hc_prefill_*_down_split_*`: `float acc[32]` plus v1's per-row arrays (`ssq`, `pinj`, `inj_s`,
-    //   `ir_reg`, `rot_v[8]`, `iwa`/`iwb`) where the variant keeps them (`src/qwen4/hc.metal`).
-    // - `hc_silu_quant_rf_part_*`: 1 `float rot_v[8]` for the shared FWHT256.
+    // - `hc_prefill_write_down_split_inj_f16`: restored baseline (8 allocas; tracked in #187).
+    // - `hc_prefill_down_split_{inj,noinj}_f16`: only the single MPP `float acc[32]` accumulator
+    //   (all per-row arrays and FWHT256 `rot_v[8]` scalarized to 0 allocas).
+    // - `hc_l2_u2v_bm1`: restored baseline 1 `float v[8]` (tracked in #187).
+    // - `hc_l1_fast_*`, other `hc_l2_u2v_*`, `hc_silu_quant_rf_part_*`: 0 allocas (scalarized FWHT256).
+    // - `hc_smallm_down_splitk_f16_bm{32,64}` (`L268/L269/L307`, `HC_MODE==22`): 1 verbatim-v1-matched
+    //   MPP `cooperative_tensor` `float acc[CAP]` accumulator array (`src/qwen4/hc.metal`).
     // - `hc_up_mix_prefill_from_h_*`: 2 (`float mix_acc[CAP]` + tail `bfloat h_reg[CAP]`).
     // - `dense_i8_fold_*`: 2 `qs_dense_i8_acc<32>` (full-tile and edge-tile bodies, `src/kernels/gemm.metal`).
     // - `dense_i8_narrow_*`: 1 `qs_dense_i8_acc<32>` (`src/w8a8/hint8_decode_narrow.metal`).
     .{ "hc_prefill_write_down_split_inj_f16", 8 },
-    .{ "hc_prefill_down_split_inj_f16", 7 },
-    .{ "hc_prefill_down_split_noinj_f16", 3 },
-    .{ "hc_silu_quant_rf_part_inj_f16", 1 },
-    .{ "hc_silu_quant_rf_part_f16", 1 },
+    .{ "hc_prefill_down_split_inj_f16", 1 },
+    .{ "hc_prefill_down_split_noinj_f16", 1 },
+    .{ "hc_l2_u2v_bm1", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm32", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm64", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm32_sk16", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm64_sk16", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm64_sk8", 1 },
     .{ "hc_up_mix_prefill_from_h_bn128_swz1", 2 },
     .{ "hc_up_mix_prefill_from_h_bn32_swz0", 2 },
     .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", 2 },
@@ -269,6 +282,19 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "attn_dense_nax_dk192_dv128_wn2_f16", 7 },
     .{ "attn_dense_nax_256q8_wm4_bf16", 8 },
     .{ "attn_dense_nax_256q8_wm4_f16", 8 },
+    // Package E F5a (`nax_int8` GEMV & MoE, 21 graphs): 10 graphs enforce 0 allocas;
+    // the 11 multi-M/MPP graphs below pin exact v1-matched accumulator arrays.
+    .{ "nax_int8_f5a_moe_coop_dir_bf16", 1 },
+    .{ "nax_int8_f5a_moe_coop_map_bf16", 1 },
+    .{ "nax_int8_f5a_gemv_s2_bf16_bf16_bm16", 2 },
+    .{ "nax_int8_f5a_gemv_s2_bf16_f32_bm16", 2 },
+    .{ "nax_int8_f5a_gemv_s2_f32_bf16_bm16", 2 },
+    .{ "nax_int8_f5a_gemv_s2_f32_f32_bm16", 2 },
+    .{ "nax_int8_f5a_gemv_smemx_bf16_f32_bm8", 1 },
+    .{ "nax_int8_f5a_gemv_m3_bf16_bf16_bm16", 1 },
+    .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", 1 },
+    .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", 1 },
+    .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", 1 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
@@ -281,6 +307,7 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_det5_hash_build", " = alloca i32," },
     .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16", " = alloca [8 x float]," },
@@ -290,8 +317,9 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", " = alloca [32 x float]," },
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", " = alloca [32 x float]," },
-    .{ "hc_silu_quant_rf_part_inj_f16", " = alloca [8 x float]," },
-    .{ "hc_silu_quant_rf_part_f16", " = alloca [8 x float]," },
+    .{ "hc_prefill_down_split_inj_f16", " = alloca [32 x float]," },
+    .{ "hc_prefill_down_split_noinj_f16", " = alloca [32 x float]," },
+    .{ "hc_l2_u2v_bm1", " = alloca [8 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k2048_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k4096_bf16", " = alloca [32 x float]," },
@@ -304,14 +332,22 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "dense_i8_fold_64x128_sg8_s0_k2048_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_narrow_16x64_sg4_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_narrow_16x64_sg4_xsbm_bf16", " = alloca [32 x float]," },
+    .{ "nax_int8_f5a_moe_coop_dir_bf16", " = alloca [32 x float]," },
+    .{ "nax_int8_f5a_moe_coop_map_bf16", " = alloca [32 x float]," },
+    .{ "nax_int8_f5a_gemv_s2_bf16_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_gemv_s2_bf16_f32_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_gemv_s2_f32_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_gemv_s2_f32_f32_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_gemv_smemx_bf16_f32_bm8", " = alloca [8 x float]," },
+    .{ "nax_int8_f5a_gemv_m3_bf16_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", " = alloca [16 x float]," },
 });
 
-/// Shader families whose every variant keeps the same array: the decode Hyper-Connection cores run
-/// the shared FWHT256 (`hc/hc_fwht256.qkh.hpp`) on one `float[8]` per lane.
+/// Shader families whose every variant keeps the same array.
 const PrefixAllocaBudget = struct { prefix: []const u8, count: usize, pinned_type: []const u8 };
 const PREFIX_ALLOCA_BUDGETS = [_]PrefixAllocaBudget{
-    .{ .prefix = "hc_l1_fast_", .count = 1, .pinned_type = " = alloca [8 x float]," },
-    .{ .prefix = "hc_l2_u2v_", .count = 1, .pinned_type = " = alloca [8 x float]," },
     // Split-K DenseInt8FoldCore producers keep the exact 2 `float[32]` fold accumulators (full + edge) as SPLIT=1.
     .{ .prefix = "dense_i8_fold_", .count = 2, .pinned_type = " = alloca [32 x float]," },
     // NaxW8A16Core B256F keeps the exact 1 `float[16]` accumulator matching v1 `hint8_w8a16_b256.metal`
@@ -1212,8 +1248,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "for (int r = 0; r < 8; ++r) v[r] *= inv_s256;",
-        .mut_replacement = "for (int r = 0; r < 8; ++r) v[r] *= (inv_s256 + 1.0f);",
+        .mut_needle = "const float inv_s256 = as_type<float>(0x3D800000u);",
+        .mut_replacement = "const float inv_s256 = as_type<float>(0x3D800000u) + 1.0f;",
         .file_gen = "air_hc_l1_fast_gen.metal",
         .file_dir = "air_hc_l1_fast_dir.metal",
         .file_mut = "air_hc_l1_fast_mut.metal",
@@ -3742,8 +3778,7 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_fold_core.qkh.hpp", .max_calls = 4, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_hooks.qkh.hpp", .max_calls = 10, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_narrow_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp", .max_calls = 5, .reason = "Family 4: attention split-merge & softmax" },
-    .{ .rel_path = "groups/dflash2/kernels/dflash2_map_hooks.qkh.hpp", .max_calls = 1, .reason = "Family 4: attention split-merge & softmax" },
+    .{ .rel_path = "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed: 1 int min + 4 softmax max guarded by per-row poison" },
     .{ .rel_path = "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp", .max_calls = 15, .reason = "existing selector isfinite/max/min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_generic_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
@@ -3752,15 +3787,21 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/gemm_gather/kernels/gather_qmm_nax_core.qkh.hpp", .max_calls = 29, .reason = "27 integer min/max + 2 mlx_safe v1-exact moe_act clip min/clamp; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/gemm_gather/kernels/mlx_gemm_nt_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/gemm_gather/kernels/narrow_gemm_n32_core.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/hc/kernels/hc_prefill_down_core.qkh.hpp", .max_calls = 6, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/hc/kernels/hc_silu_quant_rf_part_core.qkh.hpp", .max_calls = 5, .reason = "existing quant max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_prefill_down_core.qkh.hpp", .max_calls = 6, .reason = "existing integer min/max + restored baseline hc_prefill_write_down_split_inj_f16 simd_max (#187); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_silu_quant_rf_part_core.qkh.hpp", .max_calls = 4, .reason = "existing quant max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_smallm_down_splitk_core.qkh.hpp", .max_calls = 3, .reason = "Package D v1-exact port (integer min on tile bounds); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_smallm_norm_quant_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (Family 6 quant max); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_smallm_silu_quant_rf_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (Family 6 quant max); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/hc/kernels/hc_up_mix_prefill_from_h_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/hc/kernels/ple_core.qkh.hpp", .max_calls = 2, .reason = "Family 1: PLE gate/norm" },
     .{ .rel_path = "groups/nax_bf16/kernels/nax_bf16_q4_row_invariant_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_bf16/kernels/nax_bf16_row_exact_bf16_gemv_core.qkh.hpp", .max_calls = 1, .reason = "existing integer max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_grouped_s1_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_regdirect_s1_core.qkh.hpp", .max_calls = 4, .reason = "Package D v1-exact port (integer min on row clamps); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_regdirect_s2_core.qkh.hpp", .max_calls = 4, .reason = "Package D v1-exact port (integer min on row clamps); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_coop_stage1_b256_core.qkh.hpp", .max_calls = 4, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_coop_stage1_pre_b256_core.qkh.hpp", .max_calls = 13, .reason = "Package D v1-exact port (integer min + Family 6 quant max); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_coop_stage2_det5_b256_core.qkh.hpp", .max_calls = 12, .reason = "Family 2: DET_I32=2 / DET5 MoE scatter" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_dense_stage1_b256_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_group_small_m_core.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
@@ -3769,6 +3810,7 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/nax_int8/kernels/moe_route_par_core.qkh.hpp", .max_calls = 11, .reason = "integer-only uint tile/count min/max (5 added in #153 at :139/:148/:158/:268-269/:402-403, no float logits)" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_router_prefill_i8_core.qkh.hpp", .max_calls = 26, .reason = "Family 7: router top-K" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_router_softmax_core.qkh.hpp", .max_calls = 17, .reason = "Family 7: router top-K" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_swiglu_quant_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (Family 6 quant max); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
@@ -3779,9 +3821,10 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/nax_int8/kernels/q2_lm_head_core.qkh.hpp", .max_calls = 64, .reason = "existing q2_lm_head (#131); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_attn_prefill_qkv_prep_core.qkh.hpp", .max_calls = 11, .reason = "Family 6: symmetric INT8 quantizers" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_core.qkh.hpp", .max_calls = 5, .reason = "Families 4 & 5: attention softmax + QSA indexer ReLU" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp", .max_calls = 14, .reason = "Family 4: attention split-merge & softmax" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_decode_core.qkh.hpp", .max_calls = 30, .reason = "Family 4: attention split-merge & softmax" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed (exp propagates NaN/+Inf into l; 1 softmax max kept in loop); 1 ReLU (Family 5) + 3 int min remaining" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp", .max_calls = 14, .reason = "Family 4 fixed: 8 int min/clamp + 4 partial softmax max + 2 merge max/simd_max guarded by Z/m_ok" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_decode_core.qkh.hpp", .max_calls = 30, .reason = "Family 4 fixed: 12 int min/clamp + 16 partial softmax max + 2 merge max/simd_max guarded by Z/m_ok" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_dense_causal_nax_i8_paired_core.qkh.hpp", .max_calls = 40, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_int8_row_quant_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp", .max_calls = 33, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_oq4e_attn_decode_core.qkh.hpp", .max_calls = 4, .reason = "existing integer/float max/min; migrate per kernel-nonfinite" },
@@ -3790,8 +3833,10 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp", .max_calls = 4, .reason = "existing integer/float max/min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_select_packed_core.qkh.hpp", .max_calls = 6, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_select_split_core.qkh.hpp", .max_calls = 7, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp", .max_calls = 6, .reason = "Family 4: attention split-merge & softmax" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed: 4 merge max + 1 simd_max in NS<=128 fast path guarded by Z/m_ok" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_small_s_parts_core.qkh.hpp", .max_calls = 10, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_tree_decode_parts_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/quant/kernels/hint8_convert_core.qkh.hpp", .max_calls = 21, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/quant/kernels/quant_h256_hooks.qkh.hpp", .max_calls = 8, .reason = "Family 6: symmetric INT8 quantizers" },

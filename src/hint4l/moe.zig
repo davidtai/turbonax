@@ -15,6 +15,7 @@ const arrays = @import("../arrays.zig");
 const hint8_gemv = @import("../w8a8/hint8_gemv.zig");
 const hint8_moe = @import("../w8a8/hint8_moe.zig");
 const hint8_moe_fused = @import("../w8a8/hint8_moe_fused.zig");
+const pkg_d_v1_refusal = @import("../pkg_d_v1_refusal.zig");
 
 const SIGN_LUT_HEADER = @import("sign_lut").SIGN_LUT_HEADER;
 
@@ -6688,11 +6689,6 @@ fn regDirectS1Dispatch(
 ) !mlx.mlx_array {
     const inter_tg: c_int = nsg * @divExact(bn_sg, 2);
     const tg_threads: c_int = nsg * 32;
-    if (total_pairs < 1 or grid_tiles < 1 or (tile_bm != 16 and tile_bm != 32) or
-        inter < inter_tg or @rem(inter, inter_tg) != 0 or k_dim < 256 or @rem(k_dim, 256) != 0)
-    {
-        return error.TurboNaxBadShape;
-    }
     if (mlx.mlx_array_dtype(xq) != .int8 or mlx.mlx_array_dtype(w_gu_q) != .uint8 or mlx.mlx_array_dtype(w_gu_m) != .uint64 or
         mlx.mlx_array_dtype(xs) != .float32 or mlx.mlx_array_dtype(ws_gu) != .float32)
     {
@@ -6701,19 +6697,12 @@ fn regDirectS1Dispatch(
     const wq_sh = mlx.getShape(w_gu_q);
     const wm_sh = mlx.getShape(w_gu_m);
     const ws_sh = mlx.getShape(ws_gu);
-    if (wq_sh.len != 3 or wq_sh[0] < 1 or wq_sh[1] != 2 * inter or wq_sh[2] != @divExact(k_dim, 2)) {
-        return error.TurboNaxBadShape;
-    }
-    const e_cnt = wq_sh[0];
-    const kg = @divExact(k_dim, 256);
-    if (wm_sh.len != 3 or wm_sh[0] != e_cnt or wm_sh[1] != 2 * inter or wm_sh[2] != kg) return error.TurboNaxBadShape;
-    if (ws_sh.len != 3 or ws_sh[0] != e_cnt or ws_sh[1] != 2 * inter or ws_sh[2] != kg) return error.TurboNaxBadShape;
     const xq_sh = mlx.getShape(xq);
     const xs_sh = mlx.getShape(xs);
-    if (xq_sh.len < 2 or xq_sh[xq_sh.len - 1] != k_dim) return error.TurboNaxBadShape;
-    if (xs_sh.len != 2 or xs_sh[0] != kg or xs_sh[1] < 1) return error.TurboNaxBadShape;
     const rmap_sh = mlx.getShape(route.rmap);
-    if (rmap_sh.len != 1 or rmap_sh[0] != total_pairs) return error.TurboNaxBadShape;
+    if (!pkg_d_v1_refusal.hint4lRegDirectS1Ok(total_pairs, grid_tiles, tile_bm, inter, k_dim, nsg, bn_sg, wq_sh, wm_sh, ws_sh, xq_sh, xs_sh, rmap_sh)) {
+        return error.TurboNaxBadShape;
+    }
 
     const inplace = (inplace_in_opt != null);
     const key = RegDirectS1CfgKey{
@@ -7030,11 +7019,6 @@ fn regDirectS2Dispatch(
 ) !mlx.mlx_array {
     const bn_tg: c_int = nsg * bn_sg;
     const tg_threads: c_int = nsg * 32;
-    if (total_pairs < 1 or grid_tiles < 1 or (tile_bm != 16 and tile_bm != 32) or
-        inter < 256 or @rem(inter, 256) != 0 or k_dim < bn_tg or @rem(k_dim, bn_tg) != 0)
-    {
-        return error.TurboNaxBadShape;
-    }
     if (mlx.mlx_array_dtype(act_q) != .int8 or mlx.mlx_array_dtype(w_dn_q) != .uint8 or mlx.mlx_array_dtype(w_dn_m) != .uint64 or
         mlx.mlx_array_dtype(act_s) != .float32 or mlx.mlx_array_dtype(ws_dn) != .float32)
     {
@@ -7045,21 +7029,28 @@ fn regDirectS2Dispatch(
     if (out_dt != .float32 and out_dt != .bfloat16 and out_dt != .float16) return error.TurboNaxBadShape;
 
     const wq_sh = mlx.getShape(w_dn_q);
-    if (wq_sh.len != 3 or wq_sh[0] < 1 or wq_sh[1] != k_dim or wq_sh[2] != @divExact(inter, 2)) {
-        return error.TurboNaxBadShape;
-    }
-    const e_cnt = wq_sh[0];
-    const kg_dn = @divExact(inter, 256);
     const wm_sh = mlx.getShape(w_dn_m);
     const ws_sh = mlx.getShape(ws_dn);
-    if (wm_sh.len != 3 or wm_sh[0] != e_cnt or wm_sh[1] != k_dim or wm_sh[2] != kg_dn) return error.TurboNaxBadShape;
-    if (ws_sh.len != 3 or ws_sh[0] != e_cnt or ws_sh[1] != k_dim or ws_sh[2] != kg_dn) return error.TurboNaxBadShape;
     const aq_sh = mlx.getShape(act_q);
     const as_sh = mlx.getShape(act_s);
-    if (aq_sh.len != 2 or aq_sh[0] < total_pairs or aq_sh[1] != inter) return error.TurboNaxBadShape;
-    if (as_sh.len != 2 or as_sh[0] != kg_dn or as_sh[1] < total_pairs) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_size(route.sorted_pair) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_size(scores) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
+    if (!pkg_d_v1_refusal.hint4lRegDirectS2Ok(
+        total_pairs,
+        grid_tiles,
+        tile_bm,
+        k_dim,
+        inter,
+        nsg,
+        bn_sg,
+        wq_sh,
+        wm_sh,
+        ws_sh,
+        aq_sh,
+        as_sh,
+        mlx.mlx_array_size(route.sorted_pair),
+        mlx.mlx_array_size(scores),
+    )) {
+        return error.TurboNaxBadShape;
+    }
 
     const inplace = (inplace_in_opt != null);
     const key = RegDirectS2CfgKey{

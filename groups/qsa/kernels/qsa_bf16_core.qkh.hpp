@@ -209,11 +209,18 @@ struct SparseGatherSdpaPrefillCore {
             }
         }
 
-        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        bool q_nf = false;
+        for (uint i = 0u; i < d_per_lane; ++i) q_nf |= qs_is_nonfinite_f32(q_reg[i]);
+        if (metal::simd_any(q_nf)) l = qs_qnan_f32();
+        const bool l_nf = qs_is_nonfinite_f32(l);
+        const float inv_l = (!l_nf && l > 0.0f) ? (1.0f / l) : 0.0f;
         const size_t o_row = (size_t(hq) * size_t(s_len) + size_t(s)) * size_t(d_head) + size_t(lane) * size_t(d_per_lane);
         for (uint i = 0u; i < d_per_lane; ++i) {
+            const float ov = l_nf
+                ? qs_qnan_f32()
+                : ((l > 0.0f) ? (o_reg[i] * inv_l) : (qs_is_nonfinite_f32(o_reg[i]) ? o_reg[i] : 0.0f));
             coord.col_idx = (qs_u32)(o_row + i);
-            (void)Binding::eval_store(qs_f32_to_bf16_rne(o_reg[i] * inv_l), b, p, coord);
+            (void)Binding::eval_store(qs_f32_to_bf16_rne(ov), b, p, coord);
         }
 #else
         (void)b;

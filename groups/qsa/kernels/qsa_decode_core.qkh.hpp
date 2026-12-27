@@ -1057,6 +1057,15 @@ struct QsaDecodePartsCore {
             }
         }
 
+        const bool q_nf =
+            qs_is_nonfinite_f32(qf_lo.x) | qs_is_nonfinite_f32(qf_lo.y) |
+            qs_is_nonfinite_f32(qf_lo.z) | qs_is_nonfinite_f32(qf_lo.w) |
+            qs_is_nonfinite_f32(qf_hi.x) | qs_is_nonfinite_f32(qf_hi.y) |
+            qs_is_nonfinite_f32(qf_hi.z) | qs_is_nonfinite_f32(qf_hi.w);
+        if (metal::simd_any(q_nf) || qs_is_nonfinite_f32(m_acc) || qs_is_nonfinite_f32(l_acc)) {
+            m_acc = qs_qnan_f32();
+            l_acc = qs_qnan_f32();
+        }
         const long row_out = Loader::out_row_idx(p, row, head, NS, split);
         Store::store_partial(b, row_out, lane, acc_lo, acc_hi, m_acc, l_acc);
 #else
@@ -1123,7 +1132,7 @@ struct QsaDecodeMergeCore {
                 Z += w * lv;
             }
             Z = metal::simd_sum(Z);
-            if (lane == 0u) zsum[0] = Z;
+            if (lane == 0u) zsum[0] = (metal::fabs(Z) <= 3.402823466e+38f) ? Z : qs_qnan_f32();
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -1140,7 +1149,7 @@ struct QsaDecodeMergeCore {
             else a3 = metal::fma(w, pv, a3);
         }
         const float denom = zsum[0];
-        const float out_val = (denom > 0.0f) ? (((a0 + a1) + (a2 + a3)) / denom) : 0.0f;
+        const float out_val = (denom == 0.0f) ? 0.0f : (((a0 + a1) + (a2 + a3)) / denom);
         Store::store_elem(b, Loader::out_elem_idx(p, head, row, d), out_val);
 #else
         (void)b;
