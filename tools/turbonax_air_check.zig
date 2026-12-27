@@ -4077,7 +4077,7 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/nax_int8/kernels/moe_router_softmax_core.qkh.hpp", .max_calls = 17, .reason = "Family 7: router top-K" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_swiglu_quant_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (Family 6 quant max); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/nax_int8/kernels/nax_int8_f5b_common.qkh.hpp", .max_calls = 3, .reason = "1 integer-only uint simd_min + 1 integer-only int min + 1 hardware simd_max on pre-filtered finite values guarded by #131 row_nf poison in verbatim-v1 Q2G64NaxSmallMLseCore" },
+    .{ .rel_path = "groups/nax_int8/kernels/nax_int8_f5b_common.qkh.hpp", .max_calls = 4, .reason = "1 integer-only uint simd_min + 2 integer-only int min/max + 1 hardware simd_max on pre-filtered finite values guarded by #131 row_nf poison in verbatim-v1 Q2G64NaxSmallMLseCore/Q2G64NaxBn128Core" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp", .max_calls = 9, .reason = "existing integer min; migrate per kernel-nonfinite" },

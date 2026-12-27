@@ -31,6 +31,7 @@ namespace qs_hooks {
 static QS_DEVICE QS_FORCEINLINE int tnx_lmh_imin(int a, int b) { return (a < b) ? a : b; }
 static QS_DEVICE QS_FORCEINLINE int tnx_lmh_imax(int a, int b) { return (a > b) ? a : b; }
 static QS_DEVICE QS_FORCEINLINE int tnx_lmh_imin_v1(int a, int b) { return metal::min(a, b); }
+static QS_DEVICE QS_FORCEINLINE int tnx_lmh_imax_v1(int a, int b) { return metal::max(a, b); }
 static QS_DEVICE QS_FORCEINLINE bool tnx_lmh_isfinite(float x) {
     return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u;
 }

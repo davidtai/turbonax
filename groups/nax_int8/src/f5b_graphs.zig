@@ -181,7 +181,7 @@ fn makeMapGraph(
             null,
         );
     };
-    const core_hdr = if (std.mem.eql(u8, core_sym, "Q2G64NaxSmallMLseCore")) HDR_Q2_EXT else if (std.mem.eql(u8, hdr, HDR_Q2_EXT)) HDR_Q2_CORE else hdr;
+    const core_hdr = if (std.mem.eql(u8, core_sym, "Q2G64NaxSmallMLseCore") or std.mem.eql(u8, core_sym, "Q2G64NaxBn128Core")) HDR_Q2_EXT else if (std.mem.eql(u8, hdr, HDR_Q2_EXT)) HDR_Q2_CORE else hdr;
     return .{ .single = .{ .map = tree.MapCore.initMinimalMetal(
         id,
         .{
@@ -279,8 +279,8 @@ pub const LMH_S15_TABLE = [_]LmhS15Entry{
     makeS15NaxEntry("bn64", "Q2G64NaxSmallMLseCore", "Q2NaxExtBn64LseLoader", 9216, true),
     makeS15NaxEntry("m128_bn64", "Q2G64NaxSmallMCore", "Q2NaxExtM128Bn64NoLseLoader", 9216, false),
     makeS15NaxEntry("m128_bn64", "Q2G64NaxSmallMCore", "Q2NaxExtM128Bn64LseLoader", 9216, true),
-    makeS15NaxEntry("bn128", "Q2G64NaxSmallMCore", "Q2NaxExtBn128NoLseLoader", 18432, false),
-    makeS15NaxEntry("bn128", "Q2G64NaxSmallMCore", "Q2NaxExtBn128LseLoader", 18432, true),
+    makeS15NaxEntry("bn128", "Q2G64NaxBn128Core", "Q2NaxExtBn128NoLseLoader", 18432, false),
+    makeS15NaxEntry("bn128", "Q2G64NaxBn128Core", "Q2NaxExtBn128LseLoader", 18432, true),
     makeS15GemvEntry("bm1", "Q2GemvExtBm1", 1, false),
     makeS15GemvEntry("bm1", "Q2GemvExtBm1", 1, true),
     makeS15GemvEntry("bm2", "Q2GemvExtBm2", 2, false),
