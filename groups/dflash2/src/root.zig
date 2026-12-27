@@ -3,6 +3,7 @@
 
 pub const graphs = @import("graphs.zig");
 pub const dispatch = @import("dispatch.zig");
+pub const sampled_select_dispatch = @import("sampled_select_dispatch.zig");
 
 pub const Error = dispatch.Error;
 pub const AttnSplitPlan = dispatch.AttnSplitPlan;
@@ -63,11 +64,15 @@ pub const encodeEdgesProbsWithPso = dispatch.encodeEdgesProbsWithPso;
 pub const validateScatterProbs = dispatch.validateScatterProbs;
 pub const encodeScatterProbsWithPso = dispatch.encodeScatterProbsWithPso;
 pub const validateSampledSelect = dispatch.validateSampledSelect;
-pub const encodeSampledSelectWithPso = dispatch.encodeSampledSelectWithPso;
+pub const sampledSelectFnConstants = sampled_select_dispatch.sampledSelectFnConstants;
+pub const compileSampledSelectPipeline = sampled_select_dispatch.compileSampledSelectPipeline;
+pub const encodeSampledSelectWithPso = sampled_select_dispatch.encodeSampledSelectWithPso;
+pub const encodeSampledSelect = sampled_select_dispatch.encodeSampledSelect;
 pub const validateOverlapVerdict = dispatch.validateOverlapVerdict;
 pub const encodeOverlapVerdictWithPso = dispatch.encodeOverlapVerdictWithPso;
 
 test {
     _ = graphs;
     _ = dispatch;
+    _ = sampled_select_dispatch;
 }

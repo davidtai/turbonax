@@ -82,7 +82,7 @@ Slot contracts are in `makeSimpleMapGraph` in `groups/dflash2/src/graphs.zig`: r
 |---|---|---|---|
 | EdgesProbs | `(k_sel, r, 1)` (dispatcher passes `spec.r` rows) | `(32, 1, 1)` | `sc[64]` floats = 256 B |
 | ScatterProbs | `(ceil(vocab_size / 256), rows, 1)` | `(256, 1, 1)` | `ScatterSmem` = 64 int + 64 float + 4 uint words = 528 B |
-| SampledSelect | `(1, batch, 1)` | `(256, 1, 1)` | `SampledSelSmem` = 8 arrays of 64 floats/ints plus `tg_chosen_tok` and pad = 2,064 B |
+| SampledSelect | `(1, batch, 1)` | `(256, 1, 1)` | `SampledSelSmem` = 4 arrays of 64 floats/ints plus `tg_chosen_tok` and pad = 1,040 B (`tid == 0` sort/filter arrays are thread-local; `K`, `TOP_K`, `TRUE_MASS` specialized via `[[function_constant(0..2)]]`) |
 | OverlapVerdict | `(1, 1, 1)` | `(32, 1, 1)` | 0 B |
 
 - Template arguments: none; constants are fixed in each core (`RANK = 256`, `K <= 64`, `EFF`, `TOP_K`).
