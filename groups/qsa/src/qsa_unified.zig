@@ -47,7 +47,9 @@ pub const DENSE_SDPA_P2_BLOCKS: u32 = ug.DENSE_SDPA_P2_BLOCKS;
 pub const MAX_DENSE_VERIFY_KV_POS: u32 = ug.MAX_DENSE_VERIFY_KV_POS;
 pub const MAX_MERGE_SPLITS: u32 = ug.MAX_MERGE_SPLITS;
 pub const MAX_PREFILL_ROWS: u32 = 65536;
+pub const ATTN_GATE_EPI_MAX_M: u32 = MAX_PREFILL_ROWS;
 pub const MAX_PREP_SEQ: u32 = 32;
+pub const ATTN_PREP_JOINED_MAX_S: u32 = MAX_PREP_SEQ;
 
 const DT_BF16 = op_contract.DTypeSet.only(.bfloat16);
 const DT_F32 = op_contract.DTypeSet.only(.float32);

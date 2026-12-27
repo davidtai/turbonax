@@ -3,10 +3,6 @@
 
 pub const graphs = @import("graphs.zig");
 pub const common = @import("common.zig");
-pub const l1_fast = @import("l1_fast.zig");
-pub const l2_u2v = @import("l2_u2v.zig");
-pub const affine_q8g64_l1 = @import("affine_q8g64_l1.zig");
-pub const affine_q8g64_l2 = @import("affine_q8g64_l2.zig");
 pub const affine_q8g64_prefill_norm = @import("affine_q8g64_prefill_norm.zig");
 pub const affine_q8g64_prefill_upmix = @import("affine_q8g64_prefill_upmix.zig");
 pub const prefill_down = @import("prefill_down.zig");
@@ -21,17 +17,6 @@ pub const ple_conv = @import("ple_conv.zig");
 pub const hc_mix = @import("hc_mix.zig");
 pub const legacy_hc = @import("legacy_hc.zig");
 
-pub const encodeHcL1Fast = l1_fast.encodeHcL1Fast;
-pub const HcL1FastSpec = l1_fast.HcL1FastSpec;
-pub const encodeHcL2U2v = l2_u2v.encodeHcL2U2v;
-pub const encodeHcL2U2vFc = l2_u2v.encodeHcL2U2vFc;
-pub const prewarmHcL2U2vFc = l2_u2v.prewarmHcL2U2vFc;
-pub const buildHcL2U2vFnConstants = l2_u2v.buildHcL2U2vFnConstants;
-pub const HcL2U2vSpec = l2_u2v.HcL2U2vSpec;
-pub const encodeHcAffineQ8G64L1 = affine_q8g64_l1.encodeHcAffineQ8G64L1;
-pub const HcAffineQ8G64L1Spec = affine_q8g64_l1.HcAffineQ8G64L1Spec;
-pub const encodeHcAffineQ8G64L2 = affine_q8g64_l2.encodeHcAffineQ8G64L2;
-pub const HcAffineQ8G64L2Spec = affine_q8g64_l2.HcAffineQ8G64L2Spec;
 pub const encodeHcAffineQ8G64PrefillNorm = affine_q8g64_prefill_norm.encodeHcAffineQ8G64PrefillNorm;
 pub const HcAffineQ8G64PrefillNormSpec = affine_q8g64_prefill_norm.HcAffineQ8G64PrefillNormSpec;
 pub const encodeHcAffineQ8G64PrefillUpMix = affine_q8g64_prefill_upmix.encodeHcAffineQ8G64PrefillUpMix;
@@ -93,10 +78,6 @@ pub const DispatchError = common.DispatchError;
 test {
     _ = graphs;
     _ = common;
-    _ = l1_fast;
-    _ = l2_u2v;
-    _ = affine_q8g64_l1;
-    _ = affine_q8g64_l2;
     _ = affine_q8g64_prefill_norm;
     _ = affine_q8g64_prefill_upmix;
     _ = prefill_down;

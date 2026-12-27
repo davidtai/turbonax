@@ -721,117 +721,6 @@ pub fn encodeDecodePartsBatched(
     };
 }
 
-pub const DecodeMergeBatchedSpec = struct {
-    /// `[m_rows, hq, 65, 256]` F32, row-contiguous.
-    pacc: qs.Tensor,
-    /// `[m_rows, hq, 65, 2]` F32, row-contiguous.
-    pml: qs.Tensor,
-    /// `[1, hq, m_rows, 256]` BF16, row-contiguous, non-aliasing.
-    out: qs.Tensor,
-    plan: QsaDecodeBatchedSplitPlan,
-};
-
-pub const DecodeMergeBatchedDims = struct {
-    hq: u32,
-    m_rows: u32,
-};
-
-fn validateDecodeMergeBatchedDims(
-    facts: *const op_contract.Facts(DecodeMergeArg),
-    plan: QsaDecodeBatchedSplitPlan,
-) op_contract.Error!op_contract.Need(DecodeMergeArg, DecodeMergeBatchedDims) {
-    const expected = try QsaDecodeBatchedSplitPlan.init(plan.kv_len_base, plan.m_rows, plan.kb, plan.ratio);
-    if (plan.n_splits != expected.n_splits) return error.InvalidShape;
-    const paf = facts.get(.pacc) orelse return error.InvalidShape;
-    const pmf = facts.get(.pml) orelse return error.InvalidShape;
-    const of = facts.get(.out) orelse return error.InvalidShape;
-
-    const hq = try op_contract.checkedPosDimU32(paf.shape[1]);
-    if (hq != 2 * graphs.GQA_SERVED) return error.InvalidShape;
-    if (try op_contract.checkedPosDimU32(paf.shape[0]) != plan.m_rows or
-        try op_contract.checkedPosDimU32(paf.shape[2]) != plan.n_splits or
-        try op_contract.checkedPosDimU32(paf.shape[3]) != graphs.HEAD_DIM)
-    {
-        return error.InvalidShape;
-    }
-    if (try op_contract.checkedPosDimU32(pmf.shape[0]) != plan.m_rows or
-        try op_contract.checkedPosDimU32(pmf.shape[1]) != hq or
-        try op_contract.checkedPosDimU32(pmf.shape[2]) != plan.n_splits or
-        try op_contract.checkedPosDimU32(pmf.shape[3]) != 2)
-    {
-        return error.InvalidShape;
-    }
-    if (of.shape[0] != 1 or
-        try op_contract.checkedPosDimU32(of.shape[1]) != hq or
-        try op_contract.checkedPosDimU32(of.shape[2]) != plan.m_rows or
-        try op_contract.checkedPosDimU32(of.shape[3]) != graphs.HEAD_DIM)
-    {
-        return error.InvalidShape;
-    }
-
-    const slots = try op_contract.checkedMulU64(plan.m_rows, hq);
-    const slot_splits = try op_contract.checkedMulU64(slots, plan.n_splits);
-    return .{
-        .dims = .{ .hq = hq, .m_rows = plan.m_rows },
-        .elems = .init(.{
-            .pacc = try op_contract.checkedMulU64(slot_splits, graphs.HEAD_DIM),
-            .pml = try op_contract.checkedMulU64(slot_splits, 2),
-            .out = try op_contract.checkedMulU64(slots, graphs.HEAD_DIM),
-        }),
-    };
-}
-
-pub const DECODE_MERGE_BATCHED_CONTRACT: op_contract.OpContract(DecodeMergeArg, prep.Route, QsaDecodeBatchedSplitPlan, DecodeMergeBatchedDims) = .{
-    .args = .init(.{
-        .pacc = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .pml = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-    }),
-    .kernels = .init(.{ .metal = &.{fusion_gen.qsa_decode_merge_batched_ns65_bf16_metal_fn} }),
-    .dims = validateDecodeMergeBatchedDims,
-};
-
-pub const DECODE_MERGE_BATCHED_BUNDLE: qs.KernelBundle = .{
-    .fn_name_z = fusion_gen.qsa_decode_merge_batched_ns65_bf16_metal_fn,
-    .msl_source = fusion_gen.qsa_decode_merge_batched_ns65_bf16_metal_msl,
-    .math_mode = fusion_gen.qsa_decode_merge_batched_ns65_bf16_metal_math_mode,
-};
-
-pub fn encodeDecodeMergeBatched(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: DecodeMergeBatchedSpec,
-) prep.DispatchError!prep.DispatchResult {
-    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    const facts: op_contract.Facts(DecodeMergeArg) = .init(.{
-        .pacc = spec.pacc.facts(),
-        .pml = spec.pml.facts(),
-        .out = spec.out.facts(),
-    });
-    const v = try op_contract.validate(&DECODE_MERGE_BATCHED_CONTRACT, .metal, &facts, spec.plan);
-    const pso = try cache.getOrCompileBundle(dev, DECODE_MERGE_BATCHED_BUNDLE);
-    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < 256) return error.OccupancyFloorFailed;
-
-    const root = graphs.graph_qsa_decode_merge_batched_ns65_bf16.single;
-    const p: graphs.DecodeMergeBatchedParams = .{ .hq = v.dims.hq, .m_rows = v.dims.m_rows };
-    const grid = [3]u32{ v.dims.hq, v.dims.m_rows, 1 };
-    const tg = [3]u32{ graphs.HEAD_DIM, 1, 1 };
-
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(spec.pacc, comptime prep.bufSlot(root, "pacc"));
-    try enc.setTensorReadOnly(spec.pml, comptime prep.bufSlot(root, "pml"));
-    try enc.setTensor(spec.out, comptime prep.bufSlot(root, "out"));
-    try enc.setValue(graphs.DecodeMergeBatchedParams, &p, comptime prep.paramsSlot(root));
-    try enc.launchThreadgroups(v.ticket(), grid, tg);
-    return .{
-        .graph_name = prep.graphNameFromBundle(DECODE_MERGE_BATCHED_BUNDLE),
-        .grid = grid,
-        .tg = tg,
-        .metrics = .{ .max_total_threads_per_threadgroup = pso.max_tg_threads, .thread_execution_width = pso.simd_width, .static_tg_memory_bytes = 272 },
-    };
-}
-
 // ── 4. Batched Tree/Linear Separate-KV Verify `QsaDecodePartsTree` (`M = 1..8`) ──
 
 pub const MAX_TREE_NK_LEN: u32 = 16;
@@ -1197,115 +1086,6 @@ pub fn encodeDecodePartsTree(
     return encodeDecodePartsTreeWithPso(dev, pso, enc, spec);
 }
 
-pub const DecodeMergeTreeSpec = struct {
-    /// `[m_rows, hq, 65, 256]` F32, row-contiguous.
-    pacc: qs.Tensor,
-    /// `[m_rows, hq, 65, 2]` F32, row-contiguous.
-    pml: qs.Tensor,
-    /// `[1, hq, m_rows, 256]` BF16, row-contiguous, non-aliasing.
-    out: qs.Tensor,
-    plan: QsaDecodeTreeSplitPlan,
-};
-
-fn validateDecodeMergeTreeDims(
-    facts: *const op_contract.Facts(DecodeMergeArg),
-    plan: QsaDecodeTreeSplitPlan,
-) op_contract.Error!op_contract.Need(DecodeMergeArg, DecodeMergeBatchedDims) {
-    const expected = try QsaDecodeTreeSplitPlan.init(
-        plan.p0,
-        plan.m_rows,
-        plan.nk_len,
-        plan.nb_blk_limit,
-        plan.tree_mode,
-        plan.kb,
-        plan.ratio,
-    );
-    if (plan.n_splits != expected.n_splits) return error.InvalidShape;
-    const paf = facts.get(.pacc) orelse return error.InvalidShape;
-    const pmf = facts.get(.pml) orelse return error.InvalidShape;
-    const of = facts.get(.out) orelse return error.InvalidShape;
-
-    const hq = try op_contract.checkedPosDimU32(paf.shape[1]);
-    if (hq != 2 * graphs.GQA_SERVED) return error.InvalidShape;
-    if (try op_contract.checkedPosDimU32(paf.shape[0]) != plan.m_rows or
-        try op_contract.checkedPosDimU32(paf.shape[2]) != plan.n_splits or
-        try op_contract.checkedPosDimU32(paf.shape[3]) != graphs.HEAD_DIM)
-    {
-        return error.InvalidShape;
-    }
-    if (try op_contract.checkedPosDimU32(pmf.shape[0]) != plan.m_rows or
-        try op_contract.checkedPosDimU32(pmf.shape[1]) != hq or
-        try op_contract.checkedPosDimU32(pmf.shape[2]) != plan.n_splits or
-        try op_contract.checkedPosDimU32(pmf.shape[3]) != 2)
-    {
-        return error.InvalidShape;
-    }
-    if (of.shape[0] != 1 or
-        try op_contract.checkedPosDimU32(of.shape[1]) != hq or
-        try op_contract.checkedPosDimU32(of.shape[2]) != plan.m_rows or
-        try op_contract.checkedPosDimU32(of.shape[3]) != graphs.HEAD_DIM)
-    {
-        return error.InvalidShape;
-    }
-
-    const slots = try op_contract.checkedMulU64(plan.m_rows, hq);
-    const slot_splits = try op_contract.checkedMulU64(slots, plan.n_splits);
-    return .{
-        .dims = .{ .hq = hq, .m_rows = plan.m_rows },
-        .elems = .init(.{
-            .pacc = try op_contract.checkedMulU64(slot_splits, graphs.HEAD_DIM),
-            .pml = try op_contract.checkedMulU64(slot_splits, 2),
-            .out = try op_contract.checkedMulU64(slots, graphs.HEAD_DIM),
-        }),
-    };
-}
-
-pub const DECODE_MERGE_TREE_CONTRACT: op_contract.OpContract(DecodeMergeArg, prep.Route, QsaDecodeTreeSplitPlan, DecodeMergeBatchedDims) = .{
-    .args = .init(.{
-        .pacc = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .pml = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-    }),
-    .kernels = .init(.{ .metal = &.{fusion_gen.qsa_decode_merge_batched_ns65_bf16_metal_fn} }),
-    .dims = validateDecodeMergeTreeDims,
-};
-
-/// Reuses `DECODE_MERGE_BATCHED_BUNDLE` (`qsa_decode_merge_batched_ns65_bf16`) with `QsaDecodeTreeSplitPlan`.
-pub fn encodeDecodeMergeTree(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: DecodeMergeTreeSpec,
-) prep.DispatchError!prep.DispatchResult {
-    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    const facts: op_contract.Facts(DecodeMergeArg) = .init(.{
-        .pacc = spec.pacc.facts(),
-        .pml = spec.pml.facts(),
-        .out = spec.out.facts(),
-    });
-    const v = try op_contract.validate(&DECODE_MERGE_TREE_CONTRACT, .metal, &facts, spec.plan);
-    const pso = try cache.getOrCompileBundle(dev, DECODE_MERGE_BATCHED_BUNDLE);
-    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < 256) return error.OccupancyFloorFailed;
-
-    const root = graphs.graph_qsa_decode_merge_batched_ns65_bf16.single;
-    const p: graphs.DecodeMergeBatchedParams = .{ .hq = v.dims.hq, .m_rows = v.dims.m_rows };
-    const grid = [3]u32{ v.dims.hq, v.dims.m_rows, 1 };
-    const tg = [3]u32{ graphs.HEAD_DIM, 1, 1 };
-
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(spec.pacc, comptime prep.bufSlot(root, "pacc"));
-    try enc.setTensorReadOnly(spec.pml, comptime prep.bufSlot(root, "pml"));
-    try enc.setTensor(spec.out, comptime prep.bufSlot(root, "out"));
-    try enc.setValue(graphs.DecodeMergeBatchedParams, &p, comptime prep.paramsSlot(root));
-    try enc.launchThreadgroups(v.ticket(), grid, tg);
-    return .{
-        .graph_name = prep.graphNameFromBundle(DECODE_MERGE_BATCHED_BUNDLE),
-        .grid = grid,
-        .tg = tg,
-        .metrics = .{ .max_total_threads_per_threadgroup = pso.max_tg_threads, .thread_execution_width = pso.simd_width, .static_tg_memory_bytes = 272 },
-    };
-}
-
 test "qsa/decode: tree separate-KV split plan and fail-closed contracts" {
     const plan_b = try QsaDecodeTreeSplitPlan.init(2047, 5, 5, 513, true, 512, 4);
     try std.testing.expectEqual(@as(u32, 65), plan_b.n_splits);
@@ -1329,12 +1109,6 @@ test "qsa/decode: tree separate-KV split plan and fail-closed contracts" {
         .pml = prep.makeFakeFacts(&.{ 1, 16, 65, 2 }, .float32, 9),
     });
     _ = try op_contract.validate(&DECODE_PARTS_TREE_CONTRACT, .metal, &f_m1_parts, plan_m1);
-    const f_m1_merge: op_contract.Facts(DecodeMergeArg) = .init(.{
-        .pacc = prep.makeFakeFacts(&.{ 1, 16, 65, 256 }, .float32, 1),
-        .pml = prep.makeFakeFacts(&.{ 1, 16, 65, 2 }, .float32, 2),
-        .out = prep.makeFakeFacts(&.{ 1, 16, 1, 256 }, .bfloat16, 3),
-    });
-    _ = try op_contract.validate(&DECODE_MERGE_TREE_CONTRACT, .metal, &f_m1_merge, plan_m1);
 
     // Refuses M=0, M=9, nk_len<m_rows, nk_len>16, tail+nk>16,
     // small p0 where hist_complete+max_extra < 512, nb_blk_limit==0 (both tree and linear), bad nb_blk_limit, bad kb/ratio.
@@ -1351,17 +1125,6 @@ test "qsa/decode: tree separate-KV split plan and fail-closed contracts" {
     try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 4, 4, 514, true, 512, 4)); // nb_blk_limit > hist_complete + max_extra
     try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 4, 4, 512, true, 510, 4));
     try std.testing.expectError(error.InvalidShape, QsaDecodeTreeSplitPlan.init(2048, 4, 4, 512, true, 512, 8));
-
-    // Forged n_splits=64 refused fail-closed.
-    const forged: QsaDecodeTreeSplitPlan = .{
-        .p0 = 17725, .m_rows = 4, .nk_len = 4, .nb_blk_limit = 4432, .tree_mode = true, .kb = 512, .ratio = 4, .n_splits = 64,
-    };
-    const f_merge_bad: op_contract.Facts(DecodeMergeArg) = .init(.{
-        .pacc = prep.makeFakeFacts(&.{ 4, 16, 64, 256 }, .float32, 1),
-        .pml = prep.makeFakeFacts(&.{ 4, 16, 64, 2 }, .float32, 2),
-        .out = prep.makeFakeFacts(&.{ 1, 16, 4, 256 }, .bfloat16, 3),
-    });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_MERGE_TREE_CONTRACT, .metal, &f_merge_bad, forged));
 
     // ancb length < m_rows refused when tree_mode=true; accepted when tree_mode=false with len>=1.
     const plan_t = try QsaDecodeTreeSplitPlan.init(17725, 5, 5, 4432, true, 512, 4);
@@ -1393,23 +1156,6 @@ test "qsa/decode: batched linear-verify split plan and fail-closed contracts" {
     try std.testing.expectError(error.InvalidShape, QsaDecodeBatchedSplitPlan.init(2047, 4, 512, 4));
     try std.testing.expectError(error.InvalidShape, QsaDecodeBatchedSplitPlan.init(2048, 4, 510, 4));
     try std.testing.expectError(error.InvalidShape, QsaDecodeBatchedSplitPlan.init(2048, 4, 512, 8));
-
-    // Forged n_splits=64 refused fail-closed.
-    const forged: QsaDecodeBatchedSplitPlan = .{ .kv_len_base = 2048, .m_rows = 4, .kb = 512, .ratio = 4, .n_splits = 64 };
-    const f_merge_bad: op_contract.Facts(DecodeMergeArg) = .init(.{
-        .pacc = prep.makeFakeFacts(&.{ 4, 16, 64, 256 }, .float32, 1),
-        .pml = prep.makeFakeFacts(&.{ 4, 16, 64, 2 }, .float32, 2),
-        .out = prep.makeFakeFacts(&.{ 1, 16, 4, 256 }, .bfloat16, 3),
-    });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_MERGE_BATCHED_CONTRACT, .metal, &f_merge_bad, forged));
-
-    const plan4 = try QsaDecodeBatchedSplitPlan.init(17724, 4, 512, 4);
-    const f_merge_ok: op_contract.Facts(DecodeMergeArg) = .init(.{
-        .pacc = prep.makeFakeFacts(&.{ 4, 16, 65, 256 }, .float32, 1),
-        .pml = prep.makeFakeFacts(&.{ 4, 16, 65, 2 }, .float32, 2),
-        .out = prep.makeFakeFacts(&.{ 1, 16, 4, 256 }, .bfloat16, 3),
-    });
-    _ = try op_contract.validate(&DECODE_MERGE_BATCHED_CONTRACT, .metal, &f_merge_ok, plan4);
 }
 
 test "qsa/decode: single-owner QsaDecodeSplitPlan ties parts and merge NS=64/65 (A2)" {

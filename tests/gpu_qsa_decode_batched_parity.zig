@@ -118,14 +118,16 @@ fn runParityCase(
     const blocks_batched = try arena.allocTensor(&.{ 1, @intCast(m_rows), @intCast(KB) }, .int32);
     const pacc_batched = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(HQ), @intCast(NS_BATCHED), @intCast(HD) }, .float32);
     const pml_batched = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(HQ), @intCast(NS_BATCHED), 2 }, .float32);
-    const out_batched = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(m_rows), @intCast(HD) }, .bfloat16);
+    const gate_ones = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(HQ * HD) }, .bfloat16);
+    @memset(gate_ones.hostSlice(u16).?, 0x3F80);
+    const out_batched = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(HQ * HD) }, .bfloat16);
 
     fillBlocksPerRow(blocks_batched.hostSlice(i32).?, kv_len_base, m_rows, 0x4004 + kv_len_base, with_sentinels_row);
     fillBf16Prng(q_batched.hostSlice(u16).?, 0x1001 + kv_len_base + m_rows, 0.75);
     fillKvCacheFast(k_cache.hostSlice(u16).?, kv_cap, blocks_batched.hostSlice(i32).?, m_rows, kv_len_base, 0x2002 + kv_len_base, 0.50);
     fillKvCacheFast(v_cache.hostSlice(u16).?, kv_cap, blocks_batched.hostSlice(i32).?, m_rows, kv_len_base, 0x3003 + kv_len_base, 0.50);
 
-    // 1) Batched M-row launch (single CB)
+    // 1) Batched M-row launch (single CB): PartsBatched -> unified MergeGate (gate_ones = 1.0)
     const bplan = try turbonax_qsa.QsaDecodeBatchedSplitPlan.init(kv_len_base, m_rows, KB, RATIO);
     {
         var cb = try ctx.beginCommandBuffer(true);
@@ -141,11 +143,13 @@ fn runParityCase(
             .plan = bplan,
         });
         enc.memoryBarrierBuffers();
-        _ = try turbonax_qsa.encodeDecodeMergeBatched(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try turbonax_qsa.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{
             .pacc = pacc_batched,
             .pml = pml_batched,
+            .gate_in = gate_ones,
             .out = out_batched,
-            .plan = bplan,
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -205,10 +209,7 @@ fn runParityCase(
         _ = try cb.commitAndWait();
 
         const o1_s = out_one.hostSlice(u16).?;
-        for (0..HQ) |h| {
-            const dst_off = (h * m_rows + r) * HD;
-            @memcpy(ref_all[dst_off .. dst_off + HD], o1_s[h * HD .. (h + 1) * HD]);
-        }
+        @memcpy(ref_all[r * HQ * HD .. (r + 1) * HQ * HD], o1_s[0 .. HQ * HD]);
     }
 
     const got_s = out_batched.hostSlice(u16).?;
@@ -286,6 +287,9 @@ test "gpu-qsa-decode-batched-speed: standard speed gate M=1..8 vs TreeDecSoloMul
             const pacc_b = try arena.allocTensor(&.{ @intCast(m), @intCast(HQ), @intCast(NS_BATCHED), @intCast(HD) }, .float32);
             const pml_b = try arena.allocTensor(&.{ @intCast(m), @intCast(HQ), @intCast(NS_BATCHED), 2 }, .float32);
             const out_b = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(m), @intCast(HD) }, .bfloat16);
+            const gate_ones_s = try arena.allocTensor(&.{ @intCast(m), @intCast(HQ * HD) }, .bfloat16);
+            @memset(gate_ones_s.hostSlice(u16).?, 0x3F80);
+            const out_mg = try arena.allocTensor(&.{ @intCast(m), @intCast(HQ * HD) }, .bfloat16);
 
             fillBlocksPerRow(blocks.hostSlice(i32).?, kv_base, m, 0xa000 + m + kv_base, null);
             fillBf16Prng(q.hostSlice(u16).?, 0x7000 + m, 0.75);
@@ -312,6 +316,8 @@ test "gpu-qsa-decode-batched-speed: standard speed gate M=1..8 vs TreeDecSoloMul
                     pacc_b: qs.Tensor,
                     pml_b: qs.Tensor,
                     out: qs.Tensor,
+                    gate_ones: qs.Tensor,
+                    out_mg: qs.Tensor,
                     scale: f32,
                     plan1: turbonax_qsa.QsaDecodeSplitPlan,
                     bplan: turbonax_qsa.QsaDecodeBatchedSplitPlan,
@@ -330,15 +336,15 @@ test "gpu-qsa-decode-batched-speed: standard speed gate M=1..8 vs TreeDecSoloMul
                             .q = self.q, .k = self.k, .v = self.v, .blocks = self.bl, .pacc = self.pacc_b, .pml = self.pml_b, .scale = self.scale, .plan = self.bplan,
                         });
                         enc.memoryBarrierBuffers();
-                        _ = try turbonax_qsa.encodeDecodeMergeBatched(self.ctx.dev, &self.ctx.pipelines, enc, .{
-                            .pacc = self.pacc_b, .pml = self.pml_b, .out = self.out, .plan = self.bplan,
+                        _ = try turbonax_qsa.encodeDecodeMergeGate(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                            .pacc = self.pacc_b, .pml = self.pml_b, .gate_in = self.gate_ones, .out = self.out_mg, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16,
                         });
                     }
                 };
                 const tctx: M1Ctx = .{
                     .ctx = &ctx, .q = q, .k = k_cache, .v = v_cache, .bl = blocks,
                     .pacc1 = pacc1, .pml1 = pml1, .pacc_b = pacc_b, .pml_b = pml_b,
-                    .out = out_b, .scale = scale, .plan1 = plan1, .bplan = bplan,
+                    .out = out_b, .gate_ones = gate_ones_s, .out_mg = out_mg, .scale = scale, .plan1 = plan1, .bplan = bplan,
                 };
                 const row_name = std.fmt.bufPrint(&name_buf, "qsa_decode_batched_{s}_m{d}_vs_m1", .{ cc.tag, m }) catch "qsa_decode_batched_m1";
                 _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row_name, &tctx, M1Ctx.runOld, M1Ctx.runNew, &.{}, .{});
@@ -368,6 +374,8 @@ test "gpu-qsa-decode-batched-speed: standard speed gate M=1..8 vs TreeDecSoloMul
                     pacc_b: qs.Tensor,
                     pml_b: qs.Tensor,
                     out: qs.Tensor,
+                    gate_ones: qs.Tensor,
+                    out_mg: qs.Tensor,
                     scale: f32,
                     m: u32,
                     p0: u32,
@@ -390,8 +398,8 @@ test "gpu-qsa-decode-batched-speed: standard speed gate M=1..8 vs TreeDecSoloMul
                             .q = self.q, .k = self.k_cache, .v = self.v_cache, .blocks = self.bl, .pacc = self.pacc_b, .pml = self.pml_b, .scale = self.scale, .plan = self.bplan,
                         });
                         enc.memoryBarrierBuffers();
-                        _ = try turbonax_qsa.encodeDecodeMergeBatched(self.ctx.dev, &self.ctx.pipelines, enc, .{
-                            .pacc = self.pacc_b, .pml = self.pml_b, .out = self.out, .plan = self.bplan,
+                        _ = try turbonax_qsa.encodeDecodeMergeGate(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                            .pacc = self.pacc_b, .pml = self.pml_b, .gate_in = self.gate_ones, .out = self.out_mg, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16,
                         });
                     }
                 };
@@ -399,7 +407,7 @@ test "gpu-qsa-decode-batched-speed: standard speed gate M=1..8 vs TreeDecSoloMul
                     .ctx = &ctx, .q = q, .nk = nk, .nv = nv, .k_cache = k_cache, .v_cache = v_cache,
                     .hk = hk_act, .hv = hv_act, .bl = blocks, .anc = ancb,
                     .pacc_t = pacc_t, .pml_t = pml_t, .pacc_b = pacc_b, .pml_b = pml_b,
-                    .out = out_b, .scale = scale, .m = m, .p0 = p0, .bplan = bplan,
+                    .out = out_b, .gate_ones = gate_ones_s, .out_mg = out_mg, .scale = scale, .m = m, .p0 = p0, .bplan = bplan,
                 };
                 const row_name = std.fmt.bufPrint(&name_buf, "qsa_decode_batched_{s}_m{d}_vs_tree_solo", .{ cc.tag, m }) catch "qsa_decode_batched_tree";
                 _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row_name, &tctx, TreeCtx.runOld, TreeCtx.runNew, &.{}, .{});

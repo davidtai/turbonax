@@ -18,12 +18,11 @@
 //      (`4 KiB` at M=1, SLC-resident) stays in `encodeHint8Rot` rather than collapsing the GEMV
 //      grid from 128 TGs to 8 TGs (which would leave 90% of M5 Ultra idle during the 2 MiB `up_w`
 //      read).
-//   4. 0-ULP bit-exact parity against existing dedicated HC kernels (`HcL1FastCore`, `HcL2U2vCore`,
-//      `HcAffineQ8G64L1Core`, `HcAffineQ8G64L2Core`) AND 0-ULP row invariance (`M = 2..8` == `M = 1`).
+//   4. 0-ULP bit-exact parity against pre-cutover dedicated HC kernels (pinned by N4 SHA-256
+//      fixtures in `tests/n4_sha256_fixture.zig`) AND 0-ULP row invariance (`M = 2..8` == `M = 1`).
 //
-// Replacement plan (Rule 3):
-//   Once parity + M5 Ultra speed gates pass cutover, `HcL1UnifiedCore` + `HcL2UnifiedCore` replace
-//   `hc_l1_fast_core`, `hc_l2_u2v_core`, `hc_affine_q8g64_l1_core`, and `hc_affine_q8g64_l2_core`.
+// Legacy decode HC cores (`HcL1FastCore`, `HcL2U2vCore`, `HcAffineQ8G64L1Core`, `HcAffineQ8G64L2Core`)
+// were removed in Commit 5 after cutover.
 //
 // Documented Prefill Fusion Hook Slots (for follow-up prefill cutover slice — existing prefill
 // `.qkh.hpp` files remain untouched in this slice for 0-byte AIR diff):

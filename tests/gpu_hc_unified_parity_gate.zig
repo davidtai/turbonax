@@ -23,6 +23,7 @@ const hc = @import("turbonax_hc");
 const quant_mod = @import("turbonax_quant");
 const sign_lut = @import("sign_lut");
 const harness = @import("gpu_gate_harness.zig");
+const n4 = @import("n4_sha256_fixture.zig");
 
 const HC: usize = 4;
 const H: usize = 2048;
@@ -318,13 +319,11 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
     fillF32(h8_up_s.hostSlice(f32).?, 0x2004, 0.0025);
     fillBf16(h8_inj_w.hostSlice(u16).?, 0x2005, 0.05);
 
-    // Guarded output buffers for HINT8 comparison
-    const ref_h_next = try allocGuardedBf16(&arena, &.{ MAX_M, HC, H });
+    // Guarded output buffers for HINT8 verification (ref_* used by mutant test below)
     const ref_n4 = try allocGuardedBf16(&arena, &.{ MAX_M, HC, H });
     const ref_dp = try allocGuardedF32(&arena, &.{ MAX_M, HC, R });
     const ref_ip = try allocGuardedF32(&arena, &.{ MAX_M, HC, HC });
     const ref_mixed = try allocGuardedBf16(&arena, &.{ MAX_M, H });
-    const ref_inj = try allocGuardedBf16(&arena, &.{ MAX_M, HC });
 
     const uni_h_next = try allocGuardedBf16(&arena, &.{ MAX_M, HC, H });
     const uni_n4 = try allocGuardedBf16(&arena, &.{ MAX_M, HC, H });
@@ -337,7 +336,19 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
     var cpu_rot_ref = try std.testing.allocator.alloc(u16, MAX_M * H);
     defer std.testing.allocator.free(cpu_rot_ref);
 
-    // Verify HINT8 across all M = 1..8, {no_write, write}, {no_inj, inj}, {id, rot}
+    // Closed-form `main` TG counts of the superseded legacy L1/L2 dispatchers.
+    const mainAutoRps = struct {
+        fn get(m: u32) u32 {
+            return if (m <= 1) 1 else if (m <= 3) 2 else 4;
+        }
+    }.get;
+    const mainAutoNo = struct {
+        fn get(m: u32) u32 {
+            return if (m <= 1) 32 else if (m <= 3) 64 else 128;
+        }
+    }.get;
+
+    // Verify HINT8 across all M = 1..8, {no_write, write}, {no_inj, inj}, {id, rot} against N4 legacy goldens
     {
         const quant: hc.HcQuant = .hint8;
         for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 }) |m| {
@@ -348,13 +359,6 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
 
             for ([_]bool{ false, true }) |with_write| {
                 for ([_]bool{ false, true }) |with_inj| {
-                    const rh_n = try viewSlice(ref_h_next, &.{ mi, HC, H }, .bfloat16);
-                    const rn4 = try viewSlice(ref_n4, &.{ mi, HC, H }, .bfloat16);
-                    const rdp = try viewSlice(ref_dp, &.{ mi, HC, R }, .float32);
-                    const rip = try viewSlice(ref_ip, &.{ mi, HC, HC }, .float32);
-                    const rmx = try viewSlice(ref_mixed, &.{ mi, H }, .bfloat16);
-                    const rij = try viewSlice(ref_inj, &.{ mi, HC }, .bfloat16);
-
                     const uh_n = try viewSlice(uni_h_next, &.{ mi, HC, H }, .bfloat16);
                     const un4 = try viewSlice(uni_n4, &.{ mi, HC, H }, .bfloat16);
                     const udp = try viewSlice(uni_dp, &.{ mi, HC, R }, .float32);
@@ -363,12 +367,6 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
                     const umr = try viewSlice(uni_mixed_rot, &.{ mi, H }, .bfloat16);
                     const uij = try viewSlice(uni_inj, &.{ mi, HC }, .bfloat16);
 
-                    resetGuardedBf16(ref_h_next);
-                    resetGuardedBf16(ref_n4);
-                    resetGuardedF32(ref_dp);
-                    resetGuardedF32(ref_ip);
-                    resetGuardedBf16(ref_mixed);
-                    resetGuardedBf16(ref_inj);
                     resetGuardedBf16(uni_h_next);
                     resetGuardedBf16(uni_n4);
                     resetGuardedF32(uni_dp);
@@ -380,30 +378,6 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
                     var cmd = try ctx.beginCommandBuffer(false);
                     defer cmd.release();
                     var enc = try cmd.beginComputeConcurrent();
-                    const ref_l1 = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
-                        .h_in = h_in,
-                        .norm_w = norm_w,
-                        .down_q = h8_down_q,
-                        .down_s = h8_down_s,
-                        .inj_w = if (with_inj) h8_inj_w else null,
-                        .prev_out = if (with_write) prev_out else null,
-                        .prev_inj = if (with_write) prev_inj else null,
-                        .h_next = if (with_write) rh_n else null,
-                        .n4 = rn4,
-                        .down_part = rdp,
-                        .inj_part = rip,
-                    });
-                    enc.memoryBarrierBuffers();
-                    const ref_l2 = try hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, .{
-                        .down_part = rdp,
-                        .up_q = h8_up_q,
-                        .up_s = h8_up_s,
-                        .n4 = rn4,
-                        .inj_part = if (with_inj) rip else null,
-                        .mixed = rmx,
-                        .inj = if (with_inj) rij else null,
-                    });
-                    enc.memoryBarrierBuffers();
 
                     const r_l1 = try hc.encodeHcL1Unified(ctx.dev, &ctx.pipelines, &enc, .{
                         .quant = quant,
@@ -422,7 +396,7 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
                     const exp_l1 = hc.hc_unified.l1Schedule(quant, with_inj, m);
                     try std.testing.expectEqual(exp_l1.grid, r_l1.grid);
                     try std.testing.expectEqual(exp_l1.tg, r_l1.tg);
-                    const ref_l1_tgs: u32 = ref_l1.grid[0] * ref_l1.grid[1] * ref_l1.grid[2];
+                    const ref_l1_tgs: u32 = hc.unified_graphs.L1_HINT_TGS * m;
                     const uni_l1_tgs: u32 = r_l1.grid[0] * r_l1.grid[1] * r_l1.grid[2];
                     const is_exc_l1 = (m == 2 or m == 3 or m == 4);
                     if (is_exc_l1) {
@@ -446,7 +420,7 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
                     const exp_l2 = hc.hc_unified.l2Schedule(quant, m);
                     try std.testing.expectEqual(exp_l2.grid, r_l2.grid);
                     try std.testing.expectEqual(exp_l2.tg, r_l2.tg);
-                    const ref_l2_tgs: u32 = ref_l2.grid[0] * ref_l2.grid[1] * ref_l2.grid[2];
+                    const ref_l2_tgs: u32 = hc.unified_graphs.L2_ID_TGS;
                     const uni_l2_tgs: u32 = r_l2.grid[0] * r_l2.grid[1] * r_l2.grid[2];
                     try std.testing.expect(uni_l2_tgs >= ref_l2_tgs);
                     // Non-starving rotated output path: 128-TG L2 -> barrier -> encodeHint8Rot on SLC `mixed`.
@@ -459,13 +433,17 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
                     _ = try cmd.commitAndWait();
 
                     const m_usize: usize = @intCast(m);
-                    if (with_write) try expectBitsEqU16(.{ .phase = "L1", .quant = quant, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "h_next" }, uh_n.hostSlice(u16).?[0 .. m_usize * K], rh_n.hostSlice(u16).?[0 .. m_usize * K]);
-                    try expectBitsEqU16(.{ .phase = "L1", .quant = quant, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "n4" }, un4.hostSlice(u16).?[0 .. m_usize * K], rn4.hostSlice(u16).?[0 .. m_usize * K]);
-                    try expectBitsEqU32(.{ .phase = "L1", .quant = quant, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "down_part" }, udp.hostSlice(u32).?[0 .. m_usize * HC * R], rdp.hostSlice(u32).?[0 .. m_usize * HC * R]);
-                    try expectBitsEqU32(.{ .phase = "L1", .quant = quant, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "inj_part" }, uip.hostSlice(u32).?[0 .. m_usize * HC * HC], rip.hostSlice(u32).?[0 .. m_usize * HC * HC]);
-                    try expectBitsEqU16(.{ .phase = "L2-id", .quant = quant, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "mixed" }, umx.hostSlice(u16).?[0 .. m_usize * H], rmx.hostSlice(u16).?[0 .. m_usize * H]);
-                    if (with_inj) try expectBitsEqU16(.{ .phase = "L2-id", .quant = quant, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "inj" }, uij.hostSlice(u16).?[0 .. m_usize * HC], rij.hostSlice(u16).?[0 .. m_usize * HC]);
-                    cpuFwht256RowExact(rmx.hostSlice(u16).?[0 .. m_usize * H], cpu_rot_ref[0 .. m_usize * H], m_usize);
+                    {
+                        var st: n4.Stream = .{};
+                        if (with_write) st.updateSlice(u16, uh_n.hostSlice(u16).?[0 .. m_usize * K]);
+                        st.updateSlice(u16, un4.hostSlice(u16).?[0 .. m_usize * K]);
+                        st.updateSlice(u32, udp.hostSlice(u32).?[0 .. m_usize * HC * R]);
+                        st.updateSlice(u32, uip.hostSlice(u32).?[0 .. m_usize * HC * HC]);
+                        st.updateSlice(u16, umx.hostSlice(u16).?[0 .. m_usize * H]);
+                        if (with_inj) st.updateSlice(u16, uij.hostSlice(u16).?[0 .. m_usize * HC]);
+                        try n4.expectHexKeyFmt("hc_t1_h8_m{d}_w{d}_i{d}", .{ m, @intFromBool(with_write), @intFromBool(with_inj) }, st.finalHex());
+                    }
+                    cpuFwht256RowExact(umx.hostSlice(u16).?[0 .. m_usize * H], cpu_rot_ref[0 .. m_usize * H], m_usize);
                     try expectBitsEqU16(.{ .phase = "L2+Hint8Rot", .quant = quant, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "mixed_rot" }, umr.hostSlice(u16).?[0 .. m_usize * H], cpu_rot_ref[0 .. m_usize * H]);
 
                     try checkGuardBf16(.{ .phase = "guard", .quant = quant, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "h_next" }, uni_h_next);
@@ -511,23 +489,12 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
 
         for ([_]bool{ false, true }) |with_write| {
             for ([_]bool{ false, true }) |with_inj| {
-                const rh_n = try viewSlice(ref_h_next, &.{ mi, HC, H }, .bfloat16);
-                const rxn = try viewSlice(ref_n4, &.{ mi, HC, H }, .bfloat16);
-                const rpt = try viewSlice(ref_parts, &.{ mi, HC, R + HC }, .float32);
-                const rmx = try viewSlice(ref_mixed, &.{ mi, H }, .bfloat16);
-                const rij = try viewSlice(ref_inj, &.{ mi, HC }, .bfloat16);
-
                 const uh_n = try viewSlice(uni_h_next, &.{ mi, HC, H }, .bfloat16);
                 const uxn = try viewSlice(uni_n4, &.{ mi, HC, H }, .bfloat16);
                 const upt = try viewSlice(uni_parts, &.{ mi, HC, R + HC }, .float32);
                 const umx = try viewSlice(uni_mixed, &.{ mi, H }, .bfloat16);
                 const uij = try viewSlice(uni_inj, &.{ mi, HC }, .bfloat16);
 
-                resetGuardedBf16(ref_h_next);
-                resetGuardedBf16(ref_n4);
-                resetGuardedF32(ref_parts);
-                resetGuardedBf16(ref_mixed);
-                resetGuardedBf16(ref_inj);
                 resetGuardedBf16(uni_h_next);
                 resetGuardedBf16(uni_n4);
                 resetGuardedF32(uni_parts);
@@ -537,32 +504,6 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
                 var cmd = try ctx.beginCommandBuffer(false);
                 defer cmd.release();
                 var enc = try cmd.beginComputeConcurrent();
-                const ref_l1 = try hc.encodeHcAffineQ8G64L1(ctx.dev, &ctx.pipelines, &enc, .{
-                    .h_in = h_in,
-                    .norm_w = norm_w,
-                    .down_w = q8_down_w,
-                    .down_s = q8_down_s,
-                    .down_b = q8_down_b,
-                    .inject_w = if (with_inj) q8_inj_w else null,
-                    .inject_s = if (with_inj) q8_inj_s else null,
-                    .inject_b = if (with_inj) q8_inj_b else null,
-                    .prev_out = if (with_write) prev_out else null,
-                    .prev_inj = if (with_write) prev_inj else null,
-                    .h_next = if (with_write) rh_n else null,
-                    .xn = rxn,
-                    .parts = rpt,
-                });
-                enc.memoryBarrierBuffers();
-                const ref_l2 = try hc.encodeHcAffineQ8G64L2(ctx.dev, &ctx.pipelines, &enc, .{
-                    .xn = rxn,
-                    .parts = rpt,
-                    .up_w = q8_up_w,
-                    .up_s = q8_up_s,
-                    .up_b = q8_up_b,
-                    .mixed = rmx,
-                    .inj = if (with_inj) rij else null,
-                });
-                enc.memoryBarrierBuffers();
 
                 const r_l1 = try hc.encodeHcL1Unified(ctx.dev, &ctx.pipelines, &enc, .{
                     .quant = .q8g64,
@@ -583,7 +524,9 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
                 const exp_l1 = hc.hc_unified.l1Schedule(.q8g64, with_inj, m);
                 try std.testing.expectEqual(exp_l1.grid, r_l1.grid);
                 try std.testing.expectEqual(exp_l1.tg, r_l1.tg);
-                const ref_l1_tgs: u32 = ref_l1.grid[0] * ref_l1.grid[1] * ref_l1.grid[2];
+                const rps = mainAutoRps(m);
+                const ndg: u32 = @as(u32, R) / (8 * rps);
+                const ref_l1_tgs: u32 = @as(u32, HC) * (ndg + @intFromBool(with_inj)) * m;
                 const uni_l1_tgs: u32 = r_l1.grid[0] * r_l1.grid[1] * r_l1.grid[2];
                 if (m == 2 and with_inj) {
                     try std.testing.expect(uni_l1_tgs < ref_l1_tgs);
@@ -605,25 +548,28 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
                 const exp_l2 = hc.hc_unified.l2Schedule(.q8g64, m);
                 try std.testing.expectEqual(exp_l2.grid, r_l2.grid);
                 try std.testing.expectEqual(exp_l2.tg, r_l2.tg);
-                const ref_l2_tgs: u32 = ref_l2.grid[0] * ref_l2.grid[1] * ref_l2.grid[2];
+                const ref_l2_tgs: u32 = (@as(u32, K) / mainAutoNo(m)) * m;
                 const uni_l2_tgs: u32 = r_l2.grid[0] * r_l2.grid[1] * r_l2.grid[2];
                 try std.testing.expect(uni_l2_tgs >= ref_l2_tgs);
                 enc.end();
                 _ = try cmd.commitAndWait();
 
                 const m_usize: usize = @intCast(m);
-                if (with_write) try expectBitsEqU16(.{ .phase = "L1", .quant = .q8g64, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "h_next" }, uh_n.hostSlice(u16).?[0 .. m_usize * K], rh_n.hostSlice(u16).?[0 .. m_usize * K]);
-                try expectBitsEqU16(.{ .phase = "L1", .quant = .q8g64, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "xn" }, uxn.hostSlice(u16).?[0 .. m_usize * K], rxn.hostSlice(u16).?[0 .. m_usize * K]);
                 const u_parts_u32 = upt.hostSlice(u32).?;
-                const r_parts_u32 = rpt.hostSlice(u32).?;
                 const cols_p: usize = R + HC;
                 const active_p: usize = if (with_inj) cols_p else R;
-                for (0..m_usize * HC) |s_idx| {
-                    const base = s_idx * cols_p;
-                    try expectBitsEqU32(.{ .phase = "L1", .quant = .q8g64, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "parts" }, u_parts_u32[base .. base + active_p], r_parts_u32[base .. base + active_p]);
+                {
+                    var st: n4.Stream = .{};
+                    if (with_write) st.updateSlice(u16, uh_n.hostSlice(u16).?[0 .. m_usize * K]);
+                    st.updateSlice(u16, uxn.hostSlice(u16).?[0 .. m_usize * K]);
+                    for (0..m_usize * HC) |s_idx| {
+                        const base = s_idx * cols_p;
+                        st.updateSlice(u32, u_parts_u32[base .. base + active_p]);
+                    }
+                    st.updateSlice(u16, umx.hostSlice(u16).?[0 .. m_usize * H]);
+                    if (with_inj) st.updateSlice(u16, uij.hostSlice(u16).?[0 .. m_usize * HC]);
+                    try n4.expectHexKeyFmt("hc_t1_q8_m{d}_w{d}_i{d}", .{ m, @intFromBool(with_write), @intFromBool(with_inj) }, st.finalHex());
                 }
-                try expectBitsEqU16(.{ .phase = "L2", .quant = .q8g64, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "mixed" }, umx.hostSlice(u16).?[0 .. m_usize * H], rmx.hostSlice(u16).?[0 .. m_usize * H]);
-                if (with_inj) try expectBitsEqU16(.{ .phase = "L2", .quant = .q8g64, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "inj" }, uij.hostSlice(u16).?[0 .. m_usize * HC], rij.hostSlice(u16).?[0 .. m_usize * HC]);
 
                 try checkGuardBf16(.{ .phase = "guard", .quant = .q8g64, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "h_next" }, uni_h_next);
                 try checkGuardBf16(.{ .phase = "guard", .quant = .q8g64, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "xn" }, uni_n4);
@@ -1067,73 +1013,70 @@ test "gpu-hc-unified-parity: independent >1M-output/case check vs main 1-row dec
                             const pi_r = try viewRowSliceBf16(prev_inj_all, r, HC, &.{ 1, HC });
                             const hn_r = try viewRowSliceBf16(ref_h_next, r, K, &.{ 1, HC, H });
                             const n4_r = try viewRowSliceBf16(ref_n4, r, K, &.{ 1, HC, H });
-                            if (quant == .q8g64) {
-                                const pt_r = try viewRowSliceF32(ref_parts_q8, r, HC * (R + HC), &.{ 1, HC, R + HC });
-                                _ = try hc.encodeHcAffineQ8G64L1(ctx.dev, &ctx.pipelines, &enc_ref, .{
-                                    .h_in = h_r,
-                                    .norm_w = norm_w,
-                                    .down_w = q8_down_w,
-                                    .down_s = q8_down_s,
-                                    .down_b = q8_down_b,
-                                    .inject_w = if (with_inj) q8_inj_w else null,
-                                    .inject_s = if (with_inj) q8_inj_s else null,
-                                    .inject_b = if (with_inj) q8_inj_b else null,
-                                    .prev_out = if (with_write) po_r else null,
-                                    .prev_inj = if (with_write) pi_r else null,
-                                    .h_next = if (with_write) hn_r else null,
-                                    .xn = n4_r,
-                                    .parts = pt_r,
-                                });
-                            } else {
-                                const dp_r = try viewRowSliceF32(ref_dp_hint, r, HC * R, &.{ 1, HC, R });
-                                const ip_r = try viewRowSliceF32(ref_ip_hint, r, HC * HC, &.{ 1, HC, HC });
-                                _ = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc_ref, .{
-                                    .h_in = h_r,
-                                    .norm_w = norm_w,
-                                    .down_q = h8_down_q,
-                                    .down_s = h8_down_s,
-                                    .inj_w = if (with_inj) h8_inj_w else null,
-                                    .prev_out = if (with_write) po_r else null,
-                                    .prev_inj = if (with_write) pi_r else null,
-                                    .h_next = if (with_write) hn_r else null,
-                                    .n4 = n4_r,
-                                    .down_part = dp_r,
-                                    .inj_part = ip_r,
-                                });
-                            }
+                            const dp_r = if (quant == .q8g64)
+                                try viewRowSliceF32(ref_parts_q8, r, HC * (R + HC), &.{ 1, HC, R + HC })
+                            else
+                                try viewRowSliceF32(ref_dp_hint, r, HC * R, &.{ 1, HC, R });
+                            const ip_r = try viewRowSliceF32(ref_ip_hint, r, HC * HC, &.{ 1, HC, HC });
+                            _ = try hc.encodeHcL1Unified(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                                .quant = quant,
+                                .h_in = h_r,
+                                .norm_w = norm_w,
+                                .down_w = switch (quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+                                .down_s = if (quant == .q8g64) q8_down_s else h8_down_s,
+                                .down_b = if (quant == .q8g64) q8_down_b else null,
+                                .inj_w = if (with_inj) (if (quant == .q8g64) q8_inj_w else h8_inj_w) else null,
+                                .inj_s = if (with_inj and quant == .q8g64) q8_inj_s else null,
+                                .inj_b = if (with_inj and quant == .q8g64) q8_inj_b else null,
+                                .prev_out = if (with_write) po_r else null,
+                                .prev_inj = if (with_write) pi_r else null,
+                                .h_next = if (with_write) hn_r else null,
+                                .n4_out = n4_r,
+                                .down_part = dp_r,
+                                .inj_part = if (quant == .q8g64) null else ip_r,
+                            });
                         }
                         enc_ref.memoryBarrierBuffers();
                         for (0..N_ROWS) |r| {
                             const n4_r = try viewRowSliceBf16(ref_n4, r, K, &.{ 1, HC, H });
                             const mx_r = try viewRowSliceBf16(ref_mixed, r, H, &.{ 1, H });
                             const ij_r = try viewRowSliceBf16(ref_inj, r, HC, &.{ 1, HC });
-                            if (quant == .q8g64) {
-                                const pt_r = try viewRowSliceF32(ref_parts_q8, r, HC * (R + HC), &.{ 1, HC, R + HC });
-                                _ = try hc.encodeHcAffineQ8G64L2(ctx.dev, &ctx.pipelines, &enc_ref, .{
-                                    .xn = n4_r,
-                                    .parts = pt_r,
-                                    .up_w = q8_up_w,
-                                    .up_s = q8_up_s,
-                                    .up_b = q8_up_b,
-                                    .mixed = mx_r,
-                                    .inj = if (with_inj) ij_r else null,
-                                });
-                            } else {
-                                const dp_r = try viewRowSliceF32(ref_dp_hint, r, HC * R, &.{ 1, HC, R });
-                                const ip_r = try viewRowSliceF32(ref_ip_hint, r, HC * HC, &.{ 1, HC, HC });
-                                _ = try hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc_ref, .{
-                                    .down_part = dp_r,
-                                    .up_q = h8_up_q,
-                                    .up_s = h8_up_s,
-                                    .n4 = n4_r,
-                                    .inj_part = if (with_inj) ip_r else null,
-                                    .mixed = mx_r,
-                                    .inj = if (with_inj) ij_r else null,
-                                });
-                            }
+                            const dp_r = if (quant == .q8g64)
+                                try viewRowSliceF32(ref_parts_q8, r, HC * (R + HC), &.{ 1, HC, R + HC })
+                            else
+                                try viewRowSliceF32(ref_dp_hint, r, HC * R, &.{ 1, HC, R });
+                            const ip_r = try viewRowSliceF32(ref_ip_hint, r, HC * HC, &.{ 1, HC, HC });
+                            _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                                .quant = quant,
+                                .down_part = dp_r,
+                                .up_w = switch (quant) { .hint8 => h8_up_q, .q8g64 => q8_up_w },
+                                .up_s = if (quant == .q8g64) q8_up_s else h8_up_s,
+                                .up_b = if (quant == .q8g64) q8_up_b else null,
+                                .n4 = n4_r,
+                                .inj_part = if (with_inj and quant != .q8g64) ip_r else null,
+                                .mixed = mx_r,
+                                .inj = if (with_inj) ij_r else null,
+                            });
                         }
                         enc_ref.end();
                         _ = try cmd_ref.commitAndWait();
+                        var st: n4.Stream = .{};
+                        if (with_write) st.updateSlice(u16, ref_h_next.hostSlice(u16).?[0 .. N_ROWS * K]);
+                        st.updateSlice(u16, ref_n4.hostSlice(u16).?[0 .. N_ROWS * K]);
+                        if (quant == .q8g64) {
+                            const cols_p: usize = R + HC;
+                            const active_p: usize = if (with_inj) cols_p else R;
+                            const rp = ref_parts_q8.hostSlice(u32).?;
+                            for (0..N_ROWS * HC) |s_idx| {
+                                st.updateSlice(u32, rp[s_idx * cols_p ..][0..active_p]);
+                            }
+                        } else {
+                            st.updateSlice(u32, ref_dp_hint.hostSlice(u32).?[0 .. N_ROWS * HC * R]);
+                            st.updateSlice(u32, ref_ip_hint.hostSlice(u32).?[0 .. N_ROWS * HC * HC]);
+                        }
+                        st.updateSlice(u16, ref_mixed.hostSlice(u16).?[0 .. N_ROWS * H]);
+                        if (with_inj) st.updateSlice(u16, ref_inj.hostSlice(u16).?[0 .. N_ROWS * HC]);
+                        try n4.expectHexKeyFmt("hc_t2_s{d}_{s}_w{d}_i{d}", .{ wseed_idx, @tagName(quant), @intFromBool(with_write), @intFromBool(with_inj) }, st.finalHex());
                     }
 
                     // Step 2: Compare unified L1 + L2 across EVERY row count M = 1..8 against main's 1-row oracle!
@@ -1584,73 +1527,70 @@ test "gpu-hc-unified-parity: chunked M = 9, 12, 16 (zero new pipelines) + cancel
                             const pi_r = try viewRowSliceBf16(prev_inj_all, r, HC, &.{ 1, HC });
                             const hn_r = try viewRowSliceBf16(ref_h_next, r, K, &.{ 1, HC, H });
                             const n4_r = try viewRowSliceBf16(ref_n4, r, K, &.{ 1, HC, H });
-                            if (quant == .q8g64) {
-                                const pt_r = try viewRowSliceF32(ref_parts_q8, r, HC * (R + HC), &.{ 1, HC, R + HC });
-                                _ = try hc.encodeHcAffineQ8G64L1(ctx.dev, &ctx.pipelines, &enc, .{
-                                    .h_in = h_r,
-                                    .norm_w = norm_w,
-                                    .down_w = q8_down_w,
-                                    .down_s = q8_down_s,
-                                    .down_b = q8_down_b,
-                                    .inject_w = if (with_inj) q8_inj_w else null,
-                                    .inject_s = if (with_inj) q8_inj_s else null,
-                                    .inject_b = if (with_inj) q8_inj_b else null,
-                                    .prev_out = if (with_write) po_r else null,
-                                    .prev_inj = if (with_write) pi_r else null,
-                                    .h_next = if (with_write) hn_r else null,
-                                    .xn = n4_r,
-                                    .parts = pt_r,
-                                });
-                            } else {
-                                const dp_r = try viewRowSliceF32(ref_dp_hint, r, HC * R, &.{ 1, HC, R });
-                                const ip_r = try viewRowSliceF32(ref_ip_hint, r, HC * HC, &.{ 1, HC, HC });
-                                _ = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
-                                    .h_in = h_r,
-                                    .norm_w = norm_w,
-                                    .down_q = h8_down_q,
-                                    .down_s = h8_down_s,
-                                    .inj_w = if (with_inj) h8_inj_w else null,
-                                    .prev_out = if (with_write) po_r else null,
-                                    .prev_inj = if (with_write) pi_r else null,
-                                    .h_next = if (with_write) hn_r else null,
-                                    .n4 = n4_r,
-                                    .down_part = dp_r,
-                                    .inj_part = ip_r,
-                                });
-                            }
+                            const dp_r = if (quant == .q8g64)
+                                try viewRowSliceF32(ref_parts_q8, r, HC * (R + HC), &.{ 1, HC, R + HC })
+                            else
+                                try viewRowSliceF32(ref_dp_hint, r, HC * R, &.{ 1, HC, R });
+                            const ip_r = try viewRowSliceF32(ref_ip_hint, r, HC * HC, &.{ 1, HC, HC });
+                            _ = try hc.encodeHcL1Unified(ctx.dev, &ctx.pipelines, &enc, .{
+                                .quant = quant,
+                                .h_in = h_r,
+                                .norm_w = norm_w,
+                                .down_w = switch (quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+                                .down_s = if (quant == .q8g64) q8_down_s else h8_down_s,
+                                .down_b = if (quant == .q8g64) q8_down_b else null,
+                                .inj_w = if (with_inj) (if (quant == .q8g64) q8_inj_w else h8_inj_w) else null,
+                                .inj_s = if (with_inj and quant == .q8g64) q8_inj_s else null,
+                                .inj_b = if (with_inj and quant == .q8g64) q8_inj_b else null,
+                                .prev_out = if (with_write) po_r else null,
+                                .prev_inj = if (with_write) pi_r else null,
+                                .h_next = if (with_write) hn_r else null,
+                                .n4_out = n4_r,
+                                .down_part = dp_r,
+                                .inj_part = if (quant == .q8g64) null else ip_r,
+                            });
                         }
                         enc.memoryBarrierBuffers();
                         for (0..MAX_DISPATCH_M) |r| {
                             const n4_r = try viewRowSliceBf16(ref_n4, r, K, &.{ 1, HC, H });
                             const mx_r = try viewRowSliceBf16(ref_mixed, r, H, &.{ 1, H });
                             const ij_r = try viewRowSliceBf16(ref_inj, r, HC, &.{ 1, HC });
-                            if (quant == .q8g64) {
-                                const pt_r = try viewRowSliceF32(ref_parts_q8, r, HC * (R + HC), &.{ 1, HC, R + HC });
-                                _ = try hc.encodeHcAffineQ8G64L2(ctx.dev, &ctx.pipelines, &enc, .{
-                                    .xn = n4_r,
-                                    .parts = pt_r,
-                                    .up_w = q8_up_w,
-                                    .up_s = q8_up_s,
-                                    .up_b = q8_up_b,
-                                    .mixed = mx_r,
-                                    .inj = if (with_inj) ij_r else null,
-                                });
-                            } else {
-                                const dp_r = try viewRowSliceF32(ref_dp_hint, r, HC * R, &.{ 1, HC, R });
-                                const ip_r = try viewRowSliceF32(ref_ip_hint, r, HC * HC, &.{ 1, HC, HC });
-                                _ = try hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, .{
-                                    .down_part = dp_r,
-                                    .up_q = h8_up_q,
-                                    .up_s = h8_up_s,
-                                    .n4 = n4_r,
-                                    .inj_part = if (with_inj) ip_r else null,
-                                    .mixed = mx_r,
-                                    .inj = if (with_inj) ij_r else null,
-                                });
-                            }
+                            const dp_r = if (quant == .q8g64)
+                                try viewRowSliceF32(ref_parts_q8, r, HC * (R + HC), &.{ 1, HC, R + HC })
+                            else
+                                try viewRowSliceF32(ref_dp_hint, r, HC * R, &.{ 1, HC, R });
+                            const ip_r = try viewRowSliceF32(ref_ip_hint, r, HC * HC, &.{ 1, HC, HC });
+                            _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
+                                .quant = quant,
+                                .down_part = dp_r,
+                                .up_w = switch (quant) { .hint8 => h8_up_q, .q8g64 => q8_up_w },
+                                .up_s = if (quant == .q8g64) q8_up_s else h8_up_s,
+                                .up_b = if (quant == .q8g64) q8_up_b else null,
+                                .n4 = n4_r,
+                                .inj_part = if (with_inj and quant != .q8g64) ip_r else null,
+                                .mixed = mx_r,
+                                .inj = if (with_inj) ij_r else null,
+                            });
                         }
                         enc.end();
                         _ = try cb.commitAndWait();
+                        var st: n4.Stream = .{};
+                        if (with_write) st.updateSlice(u16, ref_h_next.hostSlice(u16).?[0 .. MAX_DISPATCH_M * K]);
+                        st.updateSlice(u16, ref_n4.hostSlice(u16).?[0 .. MAX_DISPATCH_M * K]);
+                        if (quant == .q8g64) {
+                            const cols_p: usize = R + HC;
+                            const active_p: usize = if (with_inj) cols_p else R;
+                            const rp = ref_parts_q8.hostSlice(u32).?;
+                            for (0..MAX_DISPATCH_M * HC) |s_idx| {
+                                st.updateSlice(u32, rp[s_idx * cols_p ..][0..active_p]);
+                            }
+                        } else {
+                            st.updateSlice(u32, ref_dp_hint.hostSlice(u32).?[0 .. MAX_DISPATCH_M * HC * R]);
+                            st.updateSlice(u32, ref_ip_hint.hostSlice(u32).?[0 .. MAX_DISPATCH_M * HC * HC]);
+                        }
+                        st.updateSlice(u16, ref_mixed.hostSlice(u16).?[0 .. MAX_DISPATCH_M * H]);
+                        if (with_inj) st.updateSlice(u16, ref_inj.hostSlice(u16).?[0 .. MAX_DISPATCH_M * HC]);
+                        try n4.expectHexKeyFmt("hc_t3_r{d}_{s}_w{d}_i{d}", .{ r_idx, @tagName(quant), @intFromBool(with_write), @intFromBool(with_inj) }, st.finalHex());
                     }
 
                     // Run single encodeHcL1Unified -> barrier -> encodeHcL2Unified for each M in round.ms!
@@ -2005,26 +1945,41 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
                 const pi_r = try viewRowSliceBf16(prev_inj_full, r, HC, &.{ 1, HC });
                 const hn_r = try viewRowSliceBf16(ref_hn, r, K, &.{ 1, HC, H });
                 const n4_r = try viewRowSliceBf16(ref_n4, r, K, &.{ 1, HC, H });
-                if (suite.quant == .q8g64) {
-                    const pt_r = try viewRowSliceF32(ref_pt, r, HC * (R + HC), &.{ 1, HC, R + HC });
-                    _ = try hc.encodeHcAffineQ8G64L1(ctx.dev, &ctx.pipelines, &enc, .{
-                        .h_in = h_r, .norm_w = norm_w, .down_w = q8_down_w, .down_s = q8_down_s, .down_b = q8_down_b,
-                        .inject_w = q8_inj_w, .inject_s = q8_inj_s, .inject_b = q8_inj_b,
-                        .prev_out = po_r, .prev_inj = pi_r, .h_next = hn_r, .xn = n4_r, .parts = pt_r,
-                    });
-                } else {
-                    const dp_r = try viewRowSliceF32(ref_dp, r, HC * R, &.{ 1, HC, R });
-                    const ip_r = try viewRowSliceF32(ref_ip, r, HC * HC, &.{ 1, HC, HC });
-                    _ = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
-                        .h_in = h_r, .norm_w = norm_w,
-                        .down_q = h8_down_q,
-                        .down_s = h8_down_s, .inj_w = h8_inj_w,
-                        .prev_out = po_r, .prev_inj = pi_r, .h_next = hn_r, .n4 = n4_r, .down_part = dp_r, .inj_part = ip_r,
-                    });
-                }
+                const dp_r = if (suite.quant == .q8g64)
+                    try viewRowSliceF32(ref_pt, r, HC * (R + HC), &.{ 1, HC, R + HC })
+                else
+                    try viewRowSliceF32(ref_dp, r, HC * R, &.{ 1, HC, R });
+                const ip_r = try viewRowSliceF32(ref_ip, r, HC * HC, &.{ 1, HC, HC });
+                _ = try hc.encodeHcL1Unified(ctx.dev, &ctx.pipelines, &enc, .{
+                    .quant = suite.quant,
+                    .h_in = h_r,
+                    .norm_w = norm_w,
+                    .down_w = switch (suite.quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+                    .down_s = if (suite.quant == .q8g64) q8_down_s else h8_down_s,
+                    .down_b = if (suite.quant == .q8g64) q8_down_b else null,
+                    .inj_w = if (suite.quant == .q8g64) q8_inj_w else h8_inj_w,
+                    .inj_s = if (suite.quant == .q8g64) q8_inj_s else null,
+                    .inj_b = if (suite.quant == .q8g64) q8_inj_b else null,
+                    .prev_out = po_r,
+                    .prev_inj = pi_r,
+                    .h_next = hn_r,
+                    .n4_out = n4_r,
+                    .down_part = dp_r,
+                    .inj_part = if (suite.quant == .q8g64) null else ip_r,
+                });
             }
             enc.end();
             _ = try cb.commitAndWait();
+            var st: n4.Stream = .{};
+            st.updateSlice(u16, ref_hn.hostSlice(u16).?[0 .. m_us * K]);
+            st.updateSlice(u16, ref_n4.hostSlice(u16).?[0 .. m_us * K]);
+            if (suite.quant == .q8g64) {
+                st.updateSlice(u32, ref_pt.hostSlice(u32).?[0 .. m_us * HC * (R + HC)]);
+            } else {
+                st.updateSlice(u32, ref_dp.hostSlice(u32).?[0 .. m_us * HC * R]);
+                st.updateSlice(u32, ref_ip.hostSlice(u32).?[0 .. m_us * HC * HC]);
+            }
+            try n4.expectHexKeyFmt("hc_t4_l1_{s}_m{d}", .{ @tagName(suite.quant), m }, st.finalHex());
         }
 
         const bundle = l1BundleFor(suite.quant, true, true);
@@ -2205,47 +2160,54 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
             for (0..m_us) |r| {
                 const h_r = try viewRowSliceBf16(h_in_full, r, K, &.{ 1, HC, H });
                 const n4_r = try viewRowSliceBf16(ref_n4, r, K, &.{ 1, HC, H });
-                if (suite.quant == .q8g64) {
-                    const pt_r = try viewRowSliceF32(ref_pt, r, HC * (R + HC), &.{ 1, HC, R + HC });
-                    _ = try hc.encodeHcAffineQ8G64L1(ctx.dev, &ctx.pipelines, &enc, .{
-                        .h_in = h_r, .norm_w = norm_w, .down_w = q8_down_w, .down_s = q8_down_s, .down_b = q8_down_b,
-                        .inject_w = q8_inj_w, .inject_s = q8_inj_s, .inject_b = q8_inj_b,
-                        .xn = n4_r, .parts = pt_r,
-                    });
-                } else {
-                    const dp_r = try viewRowSliceF32(ref_dp, r, HC * R, &.{ 1, HC, R });
-                    const ip_r = try viewRowSliceF32(ref_ip, r, HC * HC, &.{ 1, HC, HC });
-                    _ = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
-                        .h_in = h_r, .norm_w = norm_w,
-                        .down_q = h8_down_q,
-                        .down_s = h8_down_s, .inj_w = h8_inj_w,
-                        .n4 = n4_r, .down_part = dp_r, .inj_part = ip_r,
-                    });
-                }
+                const dp_r = if (suite.quant == .q8g64)
+                    try viewRowSliceF32(ref_pt, r, HC * (R + HC), &.{ 1, HC, R + HC })
+                else
+                    try viewRowSliceF32(ref_dp, r, HC * R, &.{ 1, HC, R });
+                const ip_r = try viewRowSliceF32(ref_ip, r, HC * HC, &.{ 1, HC, HC });
+                _ = try hc.encodeHcL1Unified(ctx.dev, &ctx.pipelines, &enc, .{
+                    .quant = suite.quant,
+                    .h_in = h_r,
+                    .norm_w = norm_w,
+                    .down_w = switch (suite.quant) { .hint8 => h8_down_q, .q8g64 => q8_down_w },
+                    .down_s = if (suite.quant == .q8g64) q8_down_s else h8_down_s,
+                    .down_b = if (suite.quant == .q8g64) q8_down_b else null,
+                    .inj_w = if (suite.quant == .q8g64) q8_inj_w else h8_inj_w,
+                    .inj_s = if (suite.quant == .q8g64) q8_inj_s else null,
+                    .inj_b = if (suite.quant == .q8g64) q8_inj_b else null,
+                    .n4_out = n4_r,
+                    .down_part = dp_r,
+                    .inj_part = if (suite.quant == .q8g64) null else ip_r,
+                });
             }
             enc.memoryBarrierBuffers();
             for (0..m_us) |r| {
                 const n4_r = try viewRowSliceBf16(ref_n4, r, K, &.{ 1, HC, H });
                 const mx_r = try viewRowSliceBf16(ref_mx, r, H, &.{ 1, H });
                 const ij_r = try viewRowSliceBf16(ref_ij, r, HC, &.{ 1, HC });
-                if (suite.quant == .q8g64) {
-                    const pt_r = try viewRowSliceF32(ref_pt, r, HC * (R + HC), &.{ 1, HC, R + HC });
-                    _ = try hc.encodeHcAffineQ8G64L2(ctx.dev, &ctx.pipelines, &enc, .{
-                        .xn = n4_r, .parts = pt_r, .up_w = q8_up_w, .up_s = q8_up_s, .up_b = q8_up_b,
-                        .mixed = mx_r, .inj = ij_r,
-                    });
-                } else {
-                    const dp_r = try viewRowSliceF32(ref_dp, r, HC * R, &.{ 1, HC, R });
-                    const ip_r = try viewRowSliceF32(ref_ip, r, HC * HC, &.{ 1, HC, HC });
-                    _ = try hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, .{
-                        .down_part = dp_r,
-                        .up_q = h8_up_q,
-                        .up_s = h8_up_s, .n4 = n4_r, .inj_part = ip_r, .mixed = mx_r, .inj = ij_r,
-                    });
-                }
+                const dp_r = if (suite.quant == .q8g64)
+                    try viewRowSliceF32(ref_pt, r, HC * (R + HC), &.{ 1, HC, R + HC })
+                else
+                    try viewRowSliceF32(ref_dp, r, HC * R, &.{ 1, HC, R });
+                const ip_r = try viewRowSliceF32(ref_ip, r, HC * HC, &.{ 1, HC, HC });
+                _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, .{
+                    .quant = suite.quant,
+                    .down_part = dp_r,
+                    .up_w = switch (suite.quant) { .hint8 => h8_up_q, .q8g64 => q8_up_w },
+                    .up_s = if (suite.quant == .q8g64) q8_up_s else h8_up_s,
+                    .up_b = if (suite.quant == .q8g64) q8_up_b else null,
+                    .n4 = n4_r,
+                    .inj_part = if (suite.quant == .q8g64) null else ip_r,
+                    .mixed = mx_r,
+                    .inj = ij_r,
+                });
             }
             enc.end();
             _ = try cb.commitAndWait();
+            var st: n4.Stream = .{};
+            st.updateSlice(u16, ref_mx.hostSlice(u16).?[0 .. m_us * H]);
+            st.updateSlice(u16, ref_ij.hostSlice(u16).?[0 .. m_us * HC]);
+            try n4.expectHexKeyFmt("hc_t4_l2_{s}_m{d}", .{ @tagName(suite.quant), m }, st.finalHex());
         }
 
         const bundle = l2BundleFor(suite.quant, true);

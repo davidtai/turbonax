@@ -49,6 +49,12 @@ pub const SUPPORTED_CONV_TAPS: u32 = graphs.SUPPORTED_CONV_TAPS; // 4
 pub const SUPPORTED_CONV_STATE_ROWS: u32 = graphs.SUPPORTED_CONV_STATE_ROWS; // 3
 pub const SUPPORTED_ROW_DIM: u32 = SUPPORTED_HV * SUPPORTED_DV; // 4096
 pub const SUPPORTED_K_DIM: u32 = graphs.SUPPORTED_ROT_K; // 2048
+pub const SUPPORTED_Z_OFF: u32 = graphs.SUPPORTED_Z_OFF; // 8192
+pub const SUPPORTED_Z_STRIDE: u32 = graphs.SUPPORTED_Z_STRIDE; // 12288
+pub const SUPPORTED_QKV_STRIDE: u32 = graphs.SUPPORTED_QKV_STRIDE; // 12288
+pub const SUPPORTED_AB_STRIDE: u32 = graphs.SUPPORTED_AB_STRIDE; // 64
+pub const SUPPORTED_A_OFF: u32 = graphs.SUPPORTED_A_OFF; // 0
+pub const SUPPORTED_B_OFF: u32 = graphs.SUPPORTED_B_OFF; // 32
 pub const MAX_FWHT_HV: u32 = 128; // 128 * 128 == 16384 (exact LUT bound for tnx_sign_mask8_lut)
 pub const MAX_BATCH: u32 = 1;
 
@@ -57,6 +63,21 @@ pub const STEP_MAX_TL: u32 = decoder_hooks.MAX_DECODE_VERIFY_M; // 8 (Rule 2: si
 pub const DEC_BF16_TLS = unified.DEC_BF16_TLS; // { 1, 8 }
 pub const VER_LIN_BF16_TLS = unified.VER_LIN_BF16_TLS; // { 2..8 }
 pub const VER_TREE_BF16_TLS = unified.VER_TREE_BF16_TLS; // { 3..8 }
+
+pub fn isServedDecodeTl(tl: u32) bool {
+    inline for (DEC_BF16_TLS) |t| if (t == tl) return true;
+    return false;
+}
+
+pub fn isServedVerifyTl(tl: u32) bool {
+    inline for (VER_LIN_BF16_TLS) |t| if (t == tl) return true;
+    return false;
+}
+
+pub fn isServedTreeTl(tl: u32) bool {
+    inline for (VER_TREE_BF16_TLS) |t| if (t == tl) return true;
+    return false;
+}
 
 pub const SERVED_QS_STRIDES = [_]u32{ SUPPORTED_CONV_DIM, graphs.SUPPORTED_QKV_STRIDE };
 

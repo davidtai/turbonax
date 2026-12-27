@@ -10,7 +10,6 @@ pub const decode = @import("decode.zig");
 pub const attn_prefill_epilogue = @import("attn_prefill_epilogue.zig");
 pub const attn_prefill_qkv_prep = @import("attn_prefill_qkv_prep.zig");
 pub const qk_norm_rope_256 = @import("qk_norm_rope_256.zig");
-pub const verify_attn_epi = @import("verify_attn_epi.zig");
 pub const verify_score_decode = @import("verify_score_decode.zig");
 pub const verify_tree_sdpa = @import("verify_tree_sdpa.zig");
 pub const bf16 = @import("bf16_qsa.zig");
@@ -84,15 +83,11 @@ pub const DecodeMergeSpec = decode.DecodeMergeSpec;
 pub const QsaDecodeBatchedSplitPlan = decode.QsaDecodeBatchedSplitPlan;
 pub const encodeDecodePartsBatched = decode.encodeDecodePartsBatched;
 pub const DecodePartsBatchedSpec = decode.DecodePartsBatchedSpec;
-pub const encodeDecodeMergeBatched = decode.encodeDecodeMergeBatched;
-pub const DecodeMergeBatchedSpec = decode.DecodeMergeBatchedSpec;
 pub const QsaDecodeTreeSplitPlan = decode.QsaDecodeTreeSplitPlan;
 pub const DECODE_PARTS_TREE_BUNDLE = decode.DECODE_PARTS_TREE_BUNDLE;
 pub const encodeDecodePartsTree = decode.encodeDecodePartsTree;
 pub const encodeDecodePartsTreeWithPso = decode.encodeDecodePartsTreeWithPso;
 pub const DecodePartsTreeSpec = decode.DecodePartsTreeSpec;
-pub const encodeDecodeMergeTree = decode.encodeDecodeMergeTree;
-pub const DecodeMergeTreeSpec = decode.DecodeMergeTreeSpec;
 
 pub const encodeAttnGateMulQuantPrefill = attn_prefill_epilogue.encodeAttnGateMulQuantPrefill;
 pub const AttnGateMulQuantPrefillSpec = attn_prefill_epilogue.AttnGateMulQuantPrefillSpec;
@@ -106,16 +101,6 @@ pub const qkNormRope256Bundle = qk_norm_rope_256.qkNormRope256Bundle;
 pub const encodeQkNormRope256 = qk_norm_rope_256.encodeQkNormRope256;
 pub const encodeQkNormRope256WithPso = qk_norm_rope_256.encodeQkNormRope256WithPso;
 pub const QkNormRope256Spec = qk_norm_rope_256.QkNormRope256Spec;
-
-pub const encodeAttnGateMulRot = verify_attn_epi.encodeAttnGateMulRot;
-pub const encodeAttnGateMulRotWithPso = verify_attn_epi.encodeAttnGateMulRotWithPso;
-pub const AttnGateMulRotSpec = verify_attn_epi.AttnGateMulRotSpec;
-pub const encodeAttnPrepJoinedKraw = verify_attn_epi.encodeAttnPrepJoinedKraw;
-pub const encodeAttnPrepJoinedKrawWithPso = verify_attn_epi.encodeAttnPrepJoinedKrawWithPso;
-pub const AttnPrepJoinedKrawSpec = verify_attn_epi.AttnPrepJoinedKrawSpec;
-pub const encodeAttnPrepJoinedKrawIdxQ = verify_attn_epi.encodeAttnPrepJoinedKrawIdxQ;
-pub const encodeAttnPrepJoinedKrawIdxQWithPso = verify_attn_epi.encodeAttnPrepJoinedKrawIdxQWithPso;
-pub const AttnPrepJoinedKrawIdxQSpec = verify_attn_epi.AttnPrepJoinedKrawIdxQSpec;
 
 pub const encodeScoreDecode = verify_score_decode.encodeScoreDecode;
 pub const encodeScoreDecodeWithPso = verify_score_decode.encodeScoreDecodeWithPso;
@@ -133,14 +118,7 @@ pub const encodeSmallSMergeWithPso = verify_tree_sdpa.encodeSmallSMergeWithPso;
 pub const SmallSMergeSpec = verify_tree_sdpa.SmallSMergeSpec;
 
 pub const encodeOq4ePrepQk = oq4e_attn_decode.encodeOq4ePrepQk;
-pub const encodeOq4eDenseSdpaGate = oq4e_attn_decode.encodeOq4eDenseSdpaGate;
-pub const encodeOq4eAttnGateMul = oq4e_attn_decode.encodeOq4eAttnGateMul;
-pub const selectDenseSdpaPlan = oq4e_attn_decode.selectDenseSdpaPlan;
 pub const Oq4ePrepQkSpec = oq4e_attn_decode.PrepQkSpec;
-pub const Oq4eDenseSdpaGateSpec = oq4e_attn_decode.DenseSdpaGateSpec;
-pub const Oq4eAttnGateMulSpec = oq4e_attn_decode.AttnGateMulSpec;
-pub const Oq4eDenseSdpaScratch = oq4e_attn_decode.DenseSdpaScratch;
-pub const Oq4eDenseSdpaPlan = oq4e_attn_decode.DenseSdpaPlan;
 
 pub const encodeAttnPrefillQkvPrepBf16 = legacy_qsa.encodeAttnPrefillQkvPrepBf16;
 pub const AttnPrefillQkvPrepBf16Spec = legacy_qsa.AttnPrefillQkvPrepBf16Spec;
@@ -152,6 +130,9 @@ pub const encodeDenseCausalNaxI8Paired = legacy_qsa.encodeDenseCausalNaxI8Paired
 pub const DenseCausalNaxI8PairedSpec = legacy_qsa.DenseCausalNaxI8PairedSpec;
 
 pub const MAX_SLICED_PROMPT_M = qsa_unified.MAX_SLICED_PROMPT_M;
+pub const MAX_PREP_SEQ = qsa_unified.MAX_PREP_SEQ;
+pub const ATTN_PREP_JOINED_MAX_S = qsa_unified.ATTN_PREP_JOINED_MAX_S;
+pub const ATTN_GATE_EPI_MAX_M = qsa_unified.ATTN_GATE_EPI_MAX_M;
 pub const OutEpilogueKind = qsa_unified.OutEpilogueKind;
 pub const GateMode = qsa_unified.GateMode;
 pub const PartialSlotLayout = qsa_unified.PartialSlotLayout;
@@ -190,7 +171,6 @@ test {
     _ = attn_prefill_epilogue;
     _ = attn_prefill_qkv_prep;
     _ = qk_norm_rope_256;
-    _ = verify_attn_epi;
     _ = verify_score_decode;
     _ = verify_tree_sdpa;
     _ = bf16;

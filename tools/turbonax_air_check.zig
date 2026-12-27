@@ -198,9 +198,8 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // (`BM=32, BN=256, NSG=8 -> CAP=32`).
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
     .{ "nax_int8_moe_coop_stage1_pre_b256", 1 },
-    // Grouped & Cold HINT4L MoE Stage-1 (`L9`/`L167`, `HINT4_MOE_MODE==17`): verbatim-v1-matched
+    // Cold HINT4L MoE Stage-1 (`L167`, `HINT4_MOE_MODE==17`): verbatim-v1-matched
     // lane-0 store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6699-6701`).
-    .{ "nax_int8_hint4l_moe_grouped_gemv_fast_bf16", 3 },
     .{ "nax_int8_hint4l_moe_s1_sorted_out_cold_bf16", 3 },
     // Wave 11 Hot BF16 NAX MoE Stage-1 (`MODE 24`) & Stage-2 (`MODE 25`): verbatim-v1-matched
     // MPP accumulators (`acc0..acc3[8]`, `BM_STEP=16, BN=64, NSG=4 -> CAP=8`; `tok_r0..3` scalarized to 0 allocas).
@@ -209,21 +208,12 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // L278 (`HINT4_MOE_MODE == 37`, `hint4l_moe_regdirect_s2_sorted`): verbatim v1 kernel body
     // (`acc[8]`, `acc0[8]`, `acc1[8]`) kept untouched for identical AIR/speed; KGDAG refactor in #189.
     .{ "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", 3 },
-    // Branching-tree GDN verify (`L87/L85/L94/L114/L135/L202`, `LINEAR==0`): verbatim-v1-matched
-    // single-pass recurrence arrays (`st[8][4]`, `kept[TL][8]`, `vt[8]`, `src/qwen4/epilogue.metal:2580-2765`).
-    .{ "gdn_verify_1disp_fused_ab_tree_tl3_bf16", 3 },
-    .{ "gdn_verify_1disp_fused_ab_tree_tl4_bf16", 3 },
-    .{ "gdn_verify_1disp_fused_ab_tree_tl5_bf16", 3 },
-    .{ "gdn_verify_1disp_fused_ab_tree_tl6_bf16", 3 },
-    .{ "gdn_verify_1disp_fused_ab_tree_tl7_bf16", 3 },
-    .{ "gdn_verify_1disp_fused_ab_tree_tl8_bf16", 3 },
     // Fixed float arrays, as v1 keeps them (the AIR keeps the alloca; a `cooperative_tensor<float>`
     // instead costs an opaque `get_element_pointer` call per access):
     // - `hc_prefill_write_down_split_inj_f16`: restored baseline (8 allocas; tracked in #187).
     // - `hc_prefill_down_split_{inj,noinj}_f16`: only the single MPP `float acc[32]` accumulator
     //   (all per-row arrays and FWHT256 `rot_v[8]` scalarized to 0 allocas).
-    // - `hc_l2_u2v_bm1`: restored baseline 1 `float v[8]` (tracked in #187).
-    // - `hc_l1_fast_*`, other `hc_l2_u2v_*`, `hc_silu_quant_rf_part_*`: 0 allocas (scalarized FWHT256).
+    // - `hc_silu_quant_rf_part_*`: 0 allocas (scalarized FWHT256).
     // - `hc_smallm_down_splitk_f16_bm{32,64}` (`L268/L269/L307`, `HC_MODE==22`): 1 verbatim-v1-matched
     //   MPP `cooperative_tensor` `float acc[CAP]` accumulator array (`src/qwen4/hc.metal`).
     // - `hc_up_mix_prefill_from_h_*`: 2 (`float mix_acc[CAP]` + tail `bfloat h_reg[CAP]`).
@@ -232,7 +222,6 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "hc_prefill_write_down_split_inj_f16", 8 },
     .{ "hc_prefill_down_split_inj_f16", 1 },
     .{ "hc_prefill_down_split_noinj_f16", 1 },
-    .{ "hc_l2_u2v_bm1", 1 },
     .{ "hc_smallm_down_splitk_f16_bm32", 1 },
     .{ "hc_smallm_down_splitk_f16_bm64", 1 },
     .{ "hc_smallm_down_splitk_f16_bm32_sk16", 1 },
@@ -325,7 +314,6 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", " = alloca [32 x float]," },
     .{ "hc_prefill_down_split_inj_f16", " = alloca [32 x float]," },
     .{ "hc_prefill_down_split_noinj_f16", " = alloca [32 x float]," },
-    .{ "hc_l2_u2v_bm1", " = alloca [8 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k2048_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k4096_bf16", " = alloca [32 x float]," },
@@ -576,70 +564,6 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_moe_swiglu_rot_gen.metal",
         .file_dir = "air_moe_swiglu_rot_dir.metal",
         .file_mut = "air_moe_swiglu_rot_mut.metal",
-    },
-    // Proof 5: MoE Top-K Sum + Chained Shared Sigmoid-Gate Add + Bf16Vec8Store (`MoeSumTopkCore`).
-    .{
-        .name = "nax_int8_moe_sum_topk_shared_v4_bf16",
-        .filename = "nax_int8_moe_sum_topk_shared_v4_bf16_metal.metal",
-        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_sum_topk_shared_v4_bf16(",
-        .gen_fn = "qs_fus__nax_int8_moe_sum_topk_shared_v4_bf16",
-        .dir_fn = "qs_direct__nax_int8_moe_sum_topk_shared_v4_bf16",
-        .direct_tail =
-        \\struct QsDirectMoeSumTopkBinding {
-        \\    typedef ::qs_hooks::ContigTopk8Bf16Loader in_t;
-        \\    typedef ::QsChain<::qs_hooks::SharedSigmoidGateAddHook, ::qs_hooks::Bf16Vec8Store, ::QsIdentityHook> store_t;
-        \\};
-        \\QS_KERNEL qs_direct__nax_int8_moe_sum_topk_shared_v4_bf16(
-        \\    QS_BUF_IN(qs_bf16, qs__op_y_pairs, 0),
-        \\    QS_BUF_IN(qs_bf16, qs__op_shared, 1),
-        \\    QS_BUF_IN(qs_bf16, qs__op_gate, 2),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_out, 3),
-        \\    QS_PARAM(::qs_gen__nax_int8_moe_sum_topk_shared_v4_bf16__metal::Params, qs__params, 4)
-        \\    QS_METAL_MIN_ATTRS
-        \\) {
-        \\    ::qs_gen__nax_int8_moe_sum_topk_shared_v4_bf16__metal::Bindings qs__b = { qs__op_y_pairs, qs__op_shared, qs__op_gate, qs__op_out };
-        \\    ::qs_cores::MoeSumTopkCore::template run<QsDirectMoeSumTopkBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
-        \\}
-        \\
-        ,
-        .mut_needle = "metal::fma(st.sh0, float4(st.sg), acc0)",
-        .mut_replacement = "metal::fma(st.sh0, float4(st.sg), acc0 + float4(1.0f))",
-        .file_gen = "air_moe_sum_topk_gen.metal",
-        .file_dir = "air_moe_sum_topk_dir.metal",
-        .file_mut = "air_moe_sum_topk_mut.metal",
-    },
-    // Proof 6: Small-M MoE Expert Grouping (`MoeGroupSmallMCore` + `DescCountSortPolicyHook`).
-    .{
-        .name = "nax_int8_moe_group_small_m_desc_e256",
-        .filename = "nax_int8_moe_group_small_m_desc_e256_metal.metal",
-        .k_marker = "QS_KERNEL qs_fus__nax_int8_moe_group_small_m_desc_e256(",
-        .gen_fn = "qs_fus__nax_int8_moe_group_small_m_desc_e256",
-        .dir_fn = "qs_direct__nax_int8_moe_group_small_m_desc_e256",
-        .direct_tail =
-        \\struct QsDirectMoeGroupSmallMBinding {
-        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::RouteIndsU32Loader, ::qs_hooks::DescCountSortPolicyHook> in_t;
-        \\    typedef ::qs_hooks::RouteGroupedStore store_t;
-        \\};
-        \\QS_KERNEL qs_direct__nax_int8_moe_group_small_m_desc_e256(
-        \\    QS_BUF_IN(qs_u32, qs__op_inds, 0),
-        \\    QS_BUF_OUT(qs_u32, qs__op_active_exp, 1),
-        \\    QS_BUF_OUT(qs_u32, qs__op_exp_off, 2),
-        \\    QS_BUF_OUT(qs_u32, qs__op_num_active, 3),
-        \\    QS_BUF_OUT(qs_u32, qs__op_sorted_pair, 4),
-        \\    QS_PARAM(::qs_gen__nax_int8_moe_group_small_m_desc_e256__metal::Params, qs__params, 5)
-        \\    QS_METAL_MIN_ATTRS
-        \\) {
-        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::MoeGroupSmallMCore::template smem_bytes<QsDirectMoeGroupSmallMBinding>()];
-        \\    ::qs_gen__nax_int8_moe_group_small_m_desc_e256__metal::Bindings qs__b = { qs__op_inds, qs__op_active_exp, qs__op_exp_off, qs__op_num_active, qs__op_sorted_pair };
-        \\    ::qs_cores::MoeGroupSmallMCore::template run<QsDirectMoeGroupSmallMBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
-        \\}
-        \\
-        ,
-        .mut_needle = "b.qs__op_num_active[0] = tot_u;",
-        .mut_replacement = "b.qs__op_num_active[0] = tot_u + 1u;",
-        .file_gen = "air_moe_group_small_m_gen.metal",
-        .file_dir = "air_moe_group_small_m_dir.metal",
-        .file_mut = "air_moe_group_small_m_mut.metal",
     },
     // Proof 7: Fused MoE Prologue (`MoeRotRouterGateCore` + chained `Fwht256TransformHook` + `RouterGateLogitsStoreHook`).
     .{
@@ -1079,38 +1003,6 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_gdn_rot_and_ab_dir.metal",
         .file_mut = "air_gdn_rot_and_ab_mut.metal",
     },
-    // Proof 17: GDN Prefill Norm-Gate-Quant RPS=4 (`GdnNormGateQuantCore`, `tnx_gdn_norm_gate_quant_prefill` counterpart).
-    .{
-        .name = "gdn_norm_gate_quant_prefill_rps4_bf16",
-        .filename = "gdn_norm_gate_quant_prefill_rps4_bf16_metal.metal",
-        .k_marker = "QS_KERNEL qs_fus__gdn_norm_gate_quant_prefill_rps4_bf16(",
-        .gen_fn = "qs_fus__gdn_norm_gate_quant_prefill_rps4_bf16",
-        .dir_fn = "qs_direct__gdn_norm_gate_quant_prefill_rps4_bf16",
-        .direct_tail =
-        \\struct QsDirectGdnNgqRps4Binding {
-        \\    typedef ::qs_hooks::GdnNormGateQuantRps4Loader in_t;
-        \\    typedef ::qs_hooks::GdnB256fI8Store store_t;
-        \\};
-        \\QS_KERNEL qs_direct__gdn_norm_gate_quant_prefill_rps4_bf16(
-        \\    QS_BUF_IN(qs_bf16, qs__op_y, 0),
-        \\    QS_BUF_IN(qs_bf16, qs__op_z_buf, 1),
-        \\    QS_BUF_IN(qs_bf16, qs__op_norm_w, 2),
-        \\    QS_BUF_OUT(qs_i8, qs__op_xq, 3),
-        \\    QS_BUF_OUT(float, qs__op_xs, 4),
-        \\    QS_PARAM(::qs_gen__gdn_norm_gate_quant_prefill_rps4_bf16__metal::Params, qs__params, 5)
-        \\    QS_METAL_MIN_ATTRS
-        \\) {
-        \\    ::qs_gen__gdn_norm_gate_quant_prefill_rps4_bf16__metal::Bindings qs__b = { qs__op_y, qs__op_z_buf, qs__op_norm_w, qs__op_xq, qs__op_xs };
-        \\    ::qs_cores::GdnNormGateQuantCore::template run<QsDirectGdnNgqRps4Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
-        \\}
-        \\
-        ,
-        .mut_needle = "metal::fast::clamp(metal::fast::rint(v0 * inv), -127.0f, 127.0f)",
-        .mut_replacement = "metal::fast::clamp(metal::fast::rint((v0 + 1.0f) * inv), -127.0f, 127.0f)",
-        .file_gen = "air_gdn_ngq_rps4_gen.metal",
-        .file_dir = "air_gdn_ngq_rps4_dir.metal",
-        .file_mut = "air_gdn_ngq_rps4_mut.metal",
-    },
     // Proof 18: GDN Prefill Stage 1 WY-Prep v6 (`GdnWyPrepV6Core`, `tnx_gdn_wy_prep_prework_fused_v6` counterpart).
     .{
         .name = "gdn_wy_prep_v6_bf16",
@@ -1290,78 +1182,6 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_moe_group_small_m_hybrid_gen.metal",
         .file_dir = "air_moe_group_small_m_hybrid_dir.metal",
         .file_mut = "air_moe_group_small_m_hybrid_mut.metal",
-    },
-    // Proof 23: HC Decode Launch 1 Fast (`HcL1FastCore`, `tnx_hc_l1_fast` counterpart).
-    .{
-        .name = "hc_l1_fast_noinj_row0",
-        .filename = "hc_l1_fast_noinj_row0_metal.metal",
-        .k_marker = "QS_KERNEL qs_fus__hc_l1_fast_noinj_row0(",
-        .gen_fn = "qs_fus__hc_l1_fast_noinj_row0",
-        .dir_fn = "qs_direct__hc_l1_fast_noinj_row0",
-        .direct_tail =
-        \\struct QsDirectHcL1FastBinding {
-        \\    typedef ::qs_hooks::HcL1NoWriteNoInjRow0Loader in_t;
-        \\    typedef ::qs_hooks::HcL1NoWriteNoInjStore store_t;
-        \\};
-        \\QS_KERNEL qs_direct__hc_l1_fast_noinj_row0(
-        \\    QS_BUF_IN(qs_bf16, qs__op_h_in, 0),
-        \\    QS_BUF_IN(qs_bf16, qs__op_norm_w, 1),
-        \\    QS_BUF_IN(qs_i8, qs__op_down_q, 2),
-        \\    QS_BUF_IN(float, qs__op_down_s, 3),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_n4, 4),
-        \\    QS_BUF_OUT(float, qs__op_down_part, 5),
-        \\    QS_BUF_OUT(float, qs__op_inj_part, 6),
-        \\    QS_PARAM(::qs_gen__hc_l1_fast_noinj_row0__metal::Params, qs__params, 7)
-        \\    QS_METAL_MIN_ATTRS
-        \\) {
-        \\    ::qs_gen__hc_l1_fast_noinj_row0__metal::Bindings qs__b = { qs__op_h_in, qs__op_norm_w, qs__op_down_q, qs__op_down_s, qs__op_n4, qs__op_down_part, qs__op_inj_part };
-        \\    QS_SHARED(qs_u8, qs__tg_smem, 4160u) __attribute__((aligned(16)));
-        \\    ::qs_cores::HcL1FastCore::template run<QsDirectHcL1FastBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
-        \\}
-        \\
-        ,
-        .mut_needle = "const float inv_s256 = as_type<float>(0x3D800000u);",
-        .mut_replacement = "const float inv_s256 = as_type<float>(0x3D800000u) + 1.0f;",
-        .file_gen = "air_hc_l1_fast_gen.metal",
-        .file_dir = "air_hc_l1_fast_dir.metal",
-        .file_mut = "air_hc_l1_fast_mut.metal",
-    },
-    // Proof 24: HC Decode Launch 2 U2V (`HcL2U2vCore`, `tnx_hc_silu_rot_up_mix2_u2v` counterpart).
-    .{
-        .name = "hc_l2_u2v_bm1",
-        .filename = "hc_l2_u2v_bm1_metal.metal",
-        .k_marker = "QS_KERNEL qs_fus__hc_l2_u2v_bm1(",
-        .gen_fn = "qs_fus__hc_l2_u2v_bm1",
-        .dir_fn = "qs_direct__hc_l2_u2v_bm1",
-        .direct_tail =
-        \\struct QsDirectHcL2U2vBm1Binding {
-        \\    typedef ::qs_hooks::HcL2U2vBm1NoInjLoader in_t;
-        \\    typedef ::qs_hooks::HcL2U2vBm1NoInjStore store_t;
-        \\};
-        \\QS_KERNEL qs_direct__hc_l2_u2v_bm1(
-        \\    QS_BUF_IN(float, qs__op_down_part, 0),
-        \\    QS_BUF_IN(qs_i8, qs__op_up_q, 1),
-        \\    QS_BUF_IN(float, qs__op_up_s, 2),
-        \\    QS_BUF_IN(qs_bf16, qs__op_n4, 3),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_mixed, 4),
-        \\    QS_PARAM(::qs_gen__hc_l2_u2v_bm1__metal::Params, qs__params, 5)
-        \\    QS_METAL_MIN_ATTRS
-        \\) {
-        \\    ::qs_gen__hc_l2_u2v_bm1__metal::Bindings qs__b = { qs__op_down_part, qs__op_up_q, qs__op_up_s, qs__op_n4, qs__op_mixed };
-        \\    QS_SHARED(qs_u8, qs__tg_smem, 512u) __attribute__((aligned(16)));
-        \\    const ::qs_gen__hc_l2_u2v_bm1__metal::Params qs__p_eff = {
-        \\        is_function_constant_defined(qs__fc__hc_l2_u2v_bm1__n_parts) ? qs__fc__hc_l2_u2v_bm1__n_parts : qs__params.qs__op_n_parts,
-        \\        qs__params.qs__op_inj_dim2
-        \\    };
-        \\    ::qs_cores::HcL2U2vCore::template run<QsDirectHcL2U2vBm1Binding>(qs__b, qs__p_eff, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
-        \\}
-        \\
-        ,
-        .mut_needle = "bfloat(mv_ * 0.25f)",
-        .mut_replacement = "bfloat(mv_ * 0.25f + 1.0f)",
-        .file_gen = "air_hc_l2_u2v_gen.metal",
-        .file_dir = "air_hc_l2_u2v_dir.metal",
-        .file_mut = "air_hc_l2_u2v_mut.metal",
     },
     // Proof 25: HC Prefill Mega-Down Split-K FP16 (`HcPrefillDownCore`, `HC_MODE 15` counterpart).
     .{
@@ -1939,84 +1759,6 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_attn_qkv_prep_dir.metal",
         .file_mut = "air_attn_qkv_prep_mut.metal",
     },
-    // Proof 38: HC Affine Q8-G64 Decode Launch 1 (`HcAffineQ8G64L1Core`).
-    .{
-        .name = "hc_affine_q8g64_l1_write_inj_rps1",
-        .filename = "hc_affine_q8g64_l1_write_inj_rps1_metal.metal",
-        .k_marker = "QS_KERNEL qs_fus__hc_affine_q8g64_l1_write_inj_rps1(",
-        .gen_fn = "qs_fus__hc_affine_q8g64_l1_write_inj_rps1",
-        .dir_fn = "qs_direct__hc_affine_q8g64_l1_write_inj_rps1",
-        .direct_tail =
-        \\struct QsDirectHcAffineQ8G64L1Binding {
-        \\    typedef ::qs_hooks::HcAffineQ8L1WriteWithInjRps1Loader in_t;
-        \\    typedef ::qs_hooks::HcAffineQ8L1WriteStore store_t;
-        \\};
-        \\QS_KERNEL qs_direct__hc_affine_q8g64_l1_write_inj_rps1(
-        \\    QS_BUF_IN(qs_bf16, qs__op_h_in, 0),
-        \\    QS_BUF_IN(qs_bf16, qs__op_norm_w, 1),
-        \\    QS_BUF_IN(qs_u32, qs__op_down_w, 2),
-        \\    QS_BUF_IN(qs_bf16, qs__op_down_s, 3),
-        \\    QS_BUF_IN(qs_bf16, qs__op_down_b, 4),
-        \\    QS_BUF_IN(qs_u32, qs__op_inject_w, 5),
-        \\    QS_BUF_IN(qs_bf16, qs__op_inject_s, 6),
-        \\    QS_BUF_IN(qs_bf16, qs__op_inject_b, 7),
-        \\    QS_BUF_IN(qs_bf16, qs__op_prev_out, 8),
-        \\    QS_BUF_IN(qs_bf16, qs__op_prev_inj, 9),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_h_next, 10),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_xn, 11),
-        \\    QS_BUF_OUT(float, qs__op_parts, 12),
-        \\    QS_PARAM(::qs_gen__hc_affine_q8g64_l1_write_inj_rps1__metal::Params, qs__params, 13)
-        \\    QS_METAL_MIN_TIDX_ATTRS
-        \\) {
-        \\    ::qs_gen__hc_affine_q8g64_l1_write_inj_rps1__metal::Bindings qs__b = { qs__op_h_in, qs__op_norm_w, qs__op_down_w, qs__op_down_s, qs__op_down_b, qs__op_inject_w, qs__op_inject_s, qs__op_inject_b, qs__op_prev_out, qs__op_prev_inj, qs__op_h_next, qs__op_xn, qs__op_parts };
-        \\    QS_SHARED(qs_native_bf16, qs__tg_xs, 2048u) __attribute__((aligned(16)));
-        \\    QS_SHARED(float, qs__tg_npart, 8u) __attribute__((aligned(16)));
-        \\    ::qs_cores::HcAffineQ8G64L1Core::template run<QsDirectHcAffineQ8G64L1Binding>(qs__b, qs__params, qs__tg_xs, qs__tg_npart QS_METAL_MIN_TIDX_PASS_ATTRS);
-        \\}
-        \\
-        ,
-        .mut_needle = "r0 += qdotU8x8(wq, x0, x1, float(sp[0]), float(bp[0]), sum);",
-        .mut_replacement = "r0 += qdotU8x8(wq, x0, x1, float(sp[0]), float(bp[0]), sum) + 1.0f;",
-        .file_gen = "air_hc_affine_q8g64_l1_gen.metal",
-        .file_dir = "air_hc_affine_q8g64_l1_dir.metal",
-        .file_mut = "air_hc_affine_q8g64_l1_mut.metal",
-    },
-    // Proof 39: HC Affine Q8-G64 Decode Launch 2 (`HcAffineQ8G64L2Core`).
-    .{
-        .name = "hc_affine_q8g64_l2_inj_no32",
-        .filename = "hc_affine_q8g64_l2_inj_no32_metal.metal",
-        .k_marker = "QS_KERNEL qs_fus__hc_affine_q8g64_l2_inj_no32(",
-        .gen_fn = "qs_fus__hc_affine_q8g64_l2_inj_no32",
-        .dir_fn = "qs_direct__hc_affine_q8g64_l2_inj_no32",
-        .direct_tail =
-        \\struct QsDirectHcAffineQ8G64L2Binding {
-        \\    typedef ::qs_hooks::HcAffineQ8L2WithInjNo32Loader in_t;
-        \\    typedef ::qs_hooks::HcAffineQ8L2WithInjStore store_t;
-        \\};
-        \\QS_KERNEL qs_direct__hc_affine_q8g64_l2_inj_no32(
-        \\    QS_BUF_IN(qs_bf16, qs__op_xn, 0),
-        \\    QS_BUF_IN(float, qs__op_parts, 1),
-        \\    QS_BUF_IN(qs_u32, qs__op_up_w, 2),
-        \\    QS_BUF_IN(qs_bf16, qs__op_up_s, 3),
-        \\    QS_BUF_IN(qs_bf16, qs__op_up_b, 4),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_mixed, 5),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_inj, 6),
-        \\    QS_PARAM(::qs_gen__hc_affine_q8g64_l2_inj_no32__metal::Params, qs__params, 7)
-        \\    QS_METAL_MIN_TIDX_ATTRS
-        \\) {
-        \\    ::qs_gen__hc_affine_q8g64_l2_inj_no32__metal::Bindings qs__b = { qs__op_xn, qs__op_parts, qs__op_up_w, qs__op_up_s, qs__op_up_b, qs__op_mixed, qs__op_inj };
-        \\    QS_SHARED(qs_native_bf16, qs__tg_acts, 256u) __attribute__((aligned(16)));
-        \\    QS_SHARED(float, qs__tg_q, 1056u) __attribute__((aligned(16)));
-        \\    ::qs_cores::HcAffineQ8G64L2Core::template run<QsDirectHcAffineQ8G64L2Binding>(qs__b, qs__params, qs__tg_acts, qs__tg_q QS_METAL_MIN_TIDX_PASS_ATTRS);
-        \\}
-        \\
-        ,
-        .mut_needle = "bfloat(v / float(HC))",
-        .mut_replacement = "bfloat(v / float(HC) + 1.0f)",
-        .file_gen = "air_hc_affine_q8g64_l2_gen.metal",
-        .file_dir = "air_hc_affine_q8g64_l2_dir.metal",
-        .file_mut = "air_hc_affine_q8g64_l2_mut.metal",
-    },
     // Proof 40: Split-K Dense Reduction (`DenseSplitKReduceCore`, `src/kernels/reduce.metal` counterpart).
     .{
         .name = "dense_splitk_reduce_f32_bf16",
@@ -2325,72 +2067,6 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_pf_red_dir.metal",
         .file_mut = "air_moe_pf_red_mut.metal",
     },
-    // Proof 44: oQ4e Dense SDPA Plan 1 Combine 4-way D=256 Split (`AttnOq4eDenseSdpaCombineCore` + `AttnDenseSdpaPlan1CombineHook`, 0 stack allocas).
-    .{
-        .name = "qsa_oq4e_dense_sdpa_p1_combine_bf16",
-        .filename = "qsa_oq4e_dense_sdpa_p1_combine_bf16_metal.metal",
-        .k_marker = "QS_KERNEL qs_fus__qsa_oq4e_dense_sdpa_p1_combine_bf16(",
-        .gen_fn = "qs_fus__qsa_oq4e_dense_sdpa_p1_combine_bf16",
-        .dir_fn = "qs_direct__qsa_oq4e_dense_sdpa_p1_combine_bf16",
-        .direct_tail =
-        \\struct QsDirectOq4eDenseSdpaP1CombineBinding {
-        \\    typedef ::qs_hooks::AttnDenseSdpaPlan1CombineHook in_t;
-        \\    typedef ::qs_hooks::AttnDenseSdpaCombineStore store_t;
-        \\};
-        \\QS_KERNEL qs_direct__qsa_oq4e_dense_sdpa_p1_combine_bf16(
-        \\    QS_BUF_IN(float, qs__op_maxs, 0),
-        \\    QS_BUF_IN(float, qs__op_sums, 1),
-        \\    QS_BUF_IN(float, qs__op_outs, 2),
-        \\    QS_BUF_IN(qs_bf16, qs__op_gate_sig, 3),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_out, 4),
-        \\    QS_PARAM(::qs_gen__qsa_oq4e_dense_sdpa_p1_combine_bf16__metal::Params, qs__params, 5)
-        \\    QS_METAL_MIN_ATTRS
-        \\) {
-        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::AttnOq4eDenseSdpaCombineCore::template smem_bytes<QsDirectOq4eDenseSdpaP1CombineBinding>()];
-        \\    ::qs_gen__qsa_oq4e_dense_sdpa_p1_combine_bf16__metal::Bindings qs__b = { qs__op_maxs, qs__op_sums, qs__op_outs, qs__op_gate_sig, qs__op_out };
-        \\    ::qs_cores::AttnOq4eDenseSdpaCombineCore::template run<QsDirectOq4eDenseSdpaP1CombineBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
-        \\}
-        \\
-        ,
-        .mut_needle = "bfloat(o0) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
-        .mut_replacement = "bfloat(o0 + 1.0f) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
-        .file_gen = "air_oq4e_sdpa_p1_comb_gen.metal",
-        .file_dir = "air_oq4e_sdpa_p1_comb_dir.metal",
-        .file_mut = "air_oq4e_sdpa_p1_comb_mut.metal",
-    },
-    // Proof 45: oQ4e Dense SDPA Plan 2 Combine 4-way D=256 Split (`AttnOq4eDenseSdpaCombineCore` + `AttnDenseSdpaPlan2CombineHook`, 0 stack allocas).
-    .{
-        .name = "qsa_oq4e_dense_sdpa_p2_combine_bf16",
-        .filename = "qsa_oq4e_dense_sdpa_p2_combine_bf16_metal.metal",
-        .k_marker = "QS_KERNEL qs_fus__qsa_oq4e_dense_sdpa_p2_combine_bf16(",
-        .gen_fn = "qs_fus__qsa_oq4e_dense_sdpa_p2_combine_bf16",
-        .dir_fn = "qs_direct__qsa_oq4e_dense_sdpa_p2_combine_bf16",
-        .direct_tail =
-        \\struct QsDirectOq4eDenseSdpaP2CombineBinding {
-        \\    typedef ::qs_hooks::AttnDenseSdpaPlan2CombineHook in_t;
-        \\    typedef ::qs_hooks::AttnDenseSdpaCombineStore store_t;
-        \\};
-        \\QS_KERNEL qs_direct__qsa_oq4e_dense_sdpa_p2_combine_bf16(
-        \\    QS_BUF_IN(qs_bf16, qs__op_partials, 0),
-        \\    QS_BUF_IN(float, qs__op_sums, 1),
-        \\    QS_BUF_IN(float, qs__op_maxs, 2),
-        \\    QS_BUF_IN(qs_bf16, qs__op_gate_sig, 3),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_out, 4),
-        \\    QS_PARAM(::qs_gen__qsa_oq4e_dense_sdpa_p2_combine_bf16__metal::Params, qs__params, 5)
-        \\    QS_METAL_MIN_ATTRS
-        \\) {
-        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::AttnOq4eDenseSdpaCombineCore::template smem_bytes<QsDirectOq4eDenseSdpaP2CombineBinding>()];
-        \\    ::qs_gen__qsa_oq4e_dense_sdpa_p2_combine_bf16__metal::Bindings qs__b = { qs__op_partials, qs__op_sums, qs__op_maxs, qs__op_gate_sig, qs__op_out };
-        \\    ::qs_cores::AttnOq4eDenseSdpaCombineCore::template run<QsDirectOq4eDenseSdpaP2CombineBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
-        \\}
-        \\
-        ,
-        .mut_needle = "bfloat(o0) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
-        .mut_replacement = "bfloat(o0 + 1.0f) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
-        .file_gen = "air_oq4e_sdpa_p2_comb_gen.metal",
-        .file_dir = "air_oq4e_sdpa_p2_comb_dir.metal",
-        .file_mut = "air_oq4e_sdpa_p2_comb_mut.metal",
-    },
     // Proof 46: Dense Prefill Attention Q/K/V Prep BF16 Store (`QsaAttnPrefillQkvPrepQuantCore` + `AttnQkvPrepBf16Store`).
     .{
         .name = "qsa_attn_prefill_qkv_prep_kv_bf16",
@@ -2490,51 +2166,6 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_gen = "air_df2_kv_norm_rope_ring_gen.metal",
         .file_dir = "air_df2_kv_norm_rope_ring_dir.metal",
         .file_mut = "air_df2_kv_norm_rope_ring_mut.metal",
-    },
-    // Proof 49: GDN Linear Verify 128-TG Split-DV (`GdnVerify1DispCore` + `Split4Bf16Tl4Loader`, 0 allocas).
-    .{
-        .name = "gdn_verify_1disp_split4_tl4_bf16",
-        .filename = "gdn_verify_1disp_split4_tl4_bf16_metal.metal",
-        .k_marker = "QS_KERNEL qs_fus__gdn_verify_1disp_split4_tl4_bf16(",
-        .gen_fn = "qs_fus__gdn_verify_1disp_split4_tl4_bf16",
-        .dir_fn = "qs_direct__gdn_verify_1disp_split4_tl4_bf16",
-        .direct_tail =
-        \\struct QsDirectGdnVerifySplit4Tl4Binding {
-        \\    typedef ::qs_hooks::GdnVerify1DispSplit4Bf16Tl4Loader in_t;
-        \\    typedef ::qs_hooks::GdnVerify1DispSplitYBf16Store store_t;
-        \\};
-        \\QS_KERNEL qs_direct__gdn_verify_1disp_split4_tl4_bf16(
-        \\    QS_BUF_IN(qs_bf16, qs__op_qkv, 0),
-        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 1),
-        \\    QS_BUF_IN(qs_bf16, qs__op_w_ab, 2),
-        \\    QS_BUF_IN(qs_bf16, qs__op_conv_state, 3),
-        \\    QS_BUF_IN(qs_bf16, qs__op_state_in, 4),
-        \\    QS_BUF_IN(qs_bf16, qs__op_conv_w, 5),
-        \\    QS_BUF_IN(qs_bf16, qs__op_a_log, 6),
-        \\    QS_BUF_IN(qs_bf16, qs__op_dt_bias, 7),
-        \\    QS_BUF_IN(qs_bf16, qs__op_q_scale, 8),
-        \\    QS_BUF_IN(qs_bf16, qs__op_k_scale, 9),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 10),
-        \\    QS_BUF_OUT(float, qs__op_pk, 11),
-        \\    QS_BUF_OUT(float, qs__op_pv, 12),
-        \\    QS_BUF_OUT(float, qs__op_pg, 13),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_conv_in, 14),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_conv_out, 15),
-        \\    QS_BUF_OUT(qs_bf16, qs__op_state_out, 16),
-        \\    QS_PARAM(::qs_gen__gdn_verify_1disp_split4_tl4_bf16__metal::Params, qs__params, 17)
-        \\    QS_METAL_MIN_ATTRS
-        \\) {
-        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::GdnVerify1DispCore::template smem_bytes<QsDirectGdnVerifySplit4Tl4Binding>()];
-        \\    ::qs_gen__gdn_verify_1disp_split4_tl4_bf16__metal::Bindings qs__b = { qs__op_qkv, qs__op_x_in, qs__op_w_ab, qs__op_conv_state, qs__op_state_in, qs__op_conv_w, qs__op_a_log, qs__op_dt_bias, qs__op_q_scale, qs__op_k_scale, qs__op_y_out, qs__op_pk, qs__op_pv, qs__op_pg, qs__op_conv_in, qs__op_conv_out, qs__op_state_out };
-        \\    ::qs_cores::GdnVerify1DispCore::template run<QsDirectGdnVerifySplit4Tl4Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
-        \\}
-        \\
-        ,
-        .mut_needle = "*reinterpret_cast<device vec<bfloat, 4>*>(y_out_b + y_off) = vec<bfloat, 4>(y0, y1, y2, y3);",
-        .mut_replacement = "*reinterpret_cast<device vec<bfloat, 4>*>(y_out_b + y_off) = vec<bfloat, 4>(bfloat(float(y0) + 1.0f), y1, y2, y3);",
-        .file_gen = "air_gdn_v1d_split4_gen.metal",
-        .file_dir = "air_gdn_v1d_split4_dir.metal",
-        .file_mut = "air_gdn_v1d_split4_mut.metal",
     },
 };
 
@@ -4072,7 +3703,6 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_rf_core.qkh.hpp", .max_calls = 1, .reason = "integer-only int rf_imin over metal::min (no float overloads); emits @air.min.s.i32 instead of @llvm.smin.i32" },
     .{ .rel_path = "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed: 1 int min + 4 softmax max guarded by per-row poison" },
     .{ .rel_path = "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp", .max_calls = 15, .reason = "existing selector isfinite/max/min; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp", .max_calls = 7, .reason = "existing integer min/clamp; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/gemm_gather/kernels/decoded_gather_core.qkh.hpp", .max_calls = 10, .reason = "8 integer min + 2 mlx_safe v1-exact SwiGLU clip min/clamp; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/gemm_gather/kernels/gather_qmm_nax_core.qkh.hpp", .max_calls = 29, .reason = "27 integer min/max + 2 mlx_safe v1-exact moe_act clip min/clamp; migrate per kernel-nonfinite" },
@@ -4095,7 +3725,6 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/nax_int8/kernels/moe_coop_stage1_pre_b256_core.qkh.hpp", .max_calls = 13, .reason = "Package D v1-exact port (integer min + Family 6 quant max); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_coop_stage2_det5_b256_core.qkh.hpp", .max_calls = 12, .reason = "Family 2: DET_I32=2 / DET5 MoE scatter" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_dense_stage1_b256_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
-    .{ .rel_path = "groups/nax_int8/kernels/moe_group_small_m_core.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_group_small_m_hybrid_core.qkh.hpp", .max_calls = 6, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_route_b256_core.qkh.hpp", .max_calls = 9, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_route_par_core.qkh.hpp", .max_calls = 11, .reason = "integer-only uint tile/count min/max (5 added in #153 at :139/:148/:158/:268-269/:402-403, no float logits)" },
@@ -4118,7 +3747,6 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_dense_sdpa_unified_core.qkh.hpp", .max_calls = 1, .reason = "online softmax max in K-loop (exp(score - new_max) propagates NaN into sum_e and o)" },
     .{ .rel_path = "groups/qsa/kernels/qsa_int8_row_quant_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp", .max_calls = 33, .reason = "Family 6: symmetric INT8 quantizers" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_oq4e_attn_decode_core.qkh.hpp", .max_calls = 4, .reason = "existing integer/float max/min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_prefill_nax_i8_paired_core.qkh.hpp", .max_calls = 39, .reason = "Family 3 fixed: 29 int min/max/clamp/simd_max (incl. u32 ks_hi scan) + 10 softmax max guarded by per-row poison_0/1" },
     .{ .rel_path = "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp", .max_calls = 4, .reason = "existing integer/float max/min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_select_packed_core.qkh.hpp", .max_calls = 6, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },

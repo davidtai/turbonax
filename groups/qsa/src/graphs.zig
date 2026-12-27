@@ -1497,7 +1497,6 @@ fn makeDecodeMergeLoader(comptime id: []const u8, comptime sym: []const u8) tree
 
 pub const node_qsa_decode_merge_ns65_loader = makeDecodeMergeLoader("qsa_decode_merge_ns65_loader", "QsaDecodeMergeNs65Loader");
 pub const node_qsa_decode_merge_ns64_loader = makeDecodeMergeLoader("qsa_decode_merge_ns64_loader", "QsaDecodeMergeNs64Loader");
-pub const node_qsa_decode_merge_ns65_batched_loader = makeDecodeMergeLoader("qsa_decode_merge_ns65_batched_loader", "QsaDecodeMergeNs65BatchedLoader");
 
 pub const node_qsa_decode_merge_bf16_store: tree.KernelNode = tree.KernelNode.init(
     "qsa_decode_merge_bf16_store",
@@ -1564,40 +1563,6 @@ pub const graph_qsa_decode_merge_ns65_bf16 =
     makeDecodeMergeGraph("qsa_decode_merge_ns65_bf16", &node_qsa_decode_merge_ns65_loader, DECODE_NS_65);
 pub const graph_qsa_decode_merge_ns64_bf16 =
     makeDecodeMergeGraph("qsa_decode_merge_ns64_bf16", &node_qsa_decode_merge_ns64_loader, DECODE_NS_64);
-
-pub const graph_qsa_decode_merge_batched_ns65_bf16: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "qsa_decode_merge_batched_ns65_bf16",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES_QSA,
-                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{
-                    .{ .name = "hq", .spec = .scalar_u32, .required = true },
-                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
-                },
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = HEAD_DIM,
-                .cpp_symbol = "QsaDecodeMergeCore",
-                .cpp_header = "qsa/qsa_decode_core.qkh.hpp",
-            },
-            ROOT_OPERAND_CONSTRAINTS,
-            ((DECODE_NS_65 + 1) * 4 + 15) & ~@as(u32, 15),
-            makeRef("qsa_decode_merge_core"),
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_qsa_decode_merge_ns65_batched_loader, .store = &node_qsa_decode_merge_bf16_store },
-            MAP_SLOTS_QSA,
-        ),
-    },
-};
 
 // ── 9. Prefill Attention Gate-Mul + FWHT-256 + INT8 Quant (`L215`/`L729`) ────
 
@@ -1995,275 +1960,6 @@ pub const graph_qsa_qk_norm_rope_256_bf16: tree.Graph = .{
         ),
     },
 };
-
-// ── 12. Verify Attention Gate-Mul + FWHT-256 (`L33`, `EPI_MODE == 2`) ────────
-
-pub const node_qsa_attn_gate_mul_rot_loader: tree.KernelNode = tree.KernelNode.init(
-    "qsa_attn_gate_mul_rot_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_QSA,
-        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            bufRo("attn_out", VT_BF16),
-            bufRo("q_proj", VT_BF16),
-        },
-        .needs_context = COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = HEAD_DIM,
-        .cpp_symbol = "QsaAttnGateMulRotLoader",
-        .cpp_header = "qsa/qsa_attn_gate_mul_rot_core.qkh.hpp",
-    },
-    makeRef("qsa_attn_gate_mul_rot_loader"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
-
-pub const node_qsa_attn_gate_mul_rot_store: tree.KernelNode = tree.KernelNode.init(
-    "qsa_attn_gate_mul_rot_store",
-    .{
-        .role = .hook_epilogue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_QSA,
-        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            bufWo("x_rot", VT_BF16),
-        },
-        .needs_context = COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = HEAD_DIM,
-        .cpp_symbol = "QsaAttnGateMulRotStore",
-        .cpp_header = "qsa/qsa_attn_gate_mul_rot_core.qkh.hpp",
-    },
-    makeRef("qsa_attn_gate_mul_rot_store"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
-
-// Kept runtime-Params: M5 Ultra Tier-2 proof measured zero gain for QSA attn_gate_mul_rot.
-pub const graph_qsa_attn_gate_mul_rot_bf16: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "qsa_attn_gate_mul_rot_bf16",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES_QSA,
-                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{
-                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
-                    .{ .name = "q_stride", .spec = .scalar_u32, .required = true },
-                },
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = HEAD_DIM,
-                .cpp_symbol = "QsaAttnGateMulRotCore",
-                .cpp_header = "qsa/qsa_attn_gate_mul_rot_core.qkh.hpp",
-            },
-            ROOT_OPERAND_CONSTRAINTS,
-            0,
-            makeRef("qsa_attn_gate_mul_rot_core"),
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_qsa_attn_gate_mul_rot_loader, .store = &node_qsa_attn_gate_mul_rot_store },
-            MAP_SLOTS_QSA,
-        ),
-    },
-};
-
-// ── 12. Verify Joined Attention Prep (`L60` kraw, `L50` kraw+idxq) ───────────
-
-pub const ATTN_PREP_JOINED_SMEM_BYTES: u32 = 16;
-
-pub const node_qsa_attn_prep_joined_kraw_loader: tree.KernelNode = tree.KernelNode.init(
-    "qsa_attn_prep_joined_kraw_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_QSA,
-        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            bufRo("j_all", VT_BF16),
-            bufRo("qw", VT_BF16),
-            bufRo("kw", VT_BF16),
-            bufRo("angles", VT_F32),
-        },
-        .needs_context = COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = HEAD_DIM,
-        .cpp_symbol = "QsaAttnPrepJoinedKrawLoader",
-        .cpp_header = "qsa/qsa_attn_prep_joined_core.qkh.hpp",
-    },
-    makeRef("qsa_attn_prep_joined_kraw_loader"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
-
-pub const node_qsa_attn_prep_joined_kraw_idxq_loader: tree.KernelNode = tree.KernelNode.init(
-    "qsa_attn_prep_joined_kraw_idxq_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_QSA,
-        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            bufRo("j_all", VT_BF16),
-            bufRo("qw", VT_BF16),
-            bufRo("kw", VT_BF16),
-            bufRo("angles", VT_F32),
-            bufRo("iqw", VT_BF16),
-        },
-        .needs_context = COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = HEAD_DIM,
-        .cpp_symbol = "QsaAttnPrepJoinedKrawIdxQLoader",
-        .cpp_header = "qsa/qsa_attn_prep_joined_core.qkh.hpp",
-    },
-    makeRef("qsa_attn_prep_joined_kraw_idxq_loader"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
-
-pub const node_qsa_attn_prep_joined_kraw_store: tree.KernelNode = tree.KernelNode.init(
-    "qsa_attn_prep_joined_kraw_store",
-    .{
-        .role = .hook_epilogue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_QSA,
-        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            bufWo("oq", VT_BF16),
-            bufWo("ok", VT_BF16),
-            bufWo("ov", VT_BF16),
-            bufWo("ok_raw", VT_BF16),
-        },
-        .needs_context = COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = HEAD_DIM,
-        .cpp_symbol = "QsaAttnPrepJoinedKrawStore",
-        .cpp_header = "qsa/qsa_attn_prep_joined_core.qkh.hpp",
-    },
-    makeRef("qsa_attn_prep_joined_kraw_store"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
-
-pub const node_qsa_attn_prep_joined_kraw_idxq_store: tree.KernelNode = tree.KernelNode.init(
-    "qsa_attn_prep_joined_kraw_idxq_store",
-    .{
-        .role = .hook_epilogue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_QSA,
-        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            bufWo("oq", VT_BF16),
-            bufWo("ok", VT_BF16),
-            bufWo("ov", VT_BF16),
-            bufWo("ok_raw", VT_BF16),
-            bufWo("oq_idx", VT_BF16),
-        },
-        .needs_context = COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = HEAD_DIM,
-        .cpp_symbol = "QsaAttnPrepJoinedKrawIdxQStore",
-        .cpp_header = "qsa/qsa_attn_prep_joined_core.qkh.hpp",
-    },
-    makeRef("qsa_attn_prep_joined_kraw_idxq_store"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
-
-fn makeAttnPrepJoinedGraph(
-    comptime id: []const u8,
-    comptime loader: *const tree.KernelNode,
-    comptime store: *const tree.KernelNode,
-) tree.Graph {
-    return .{
-        .single = .{
-            .map = tree.MapCore.initMinimalMetal(
-                id,
-                .{
-                    .role = .core_map,
-                    .in_arity = 1,
-                    .out_arity = 1,
-                    .granularity = .row_segment,
-                    .supported_tiles = &TILES_QSA,
-                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
-                    .width_ratio = RATIO_1_1,
-                    .output_transform = .none,
-                    .operands = &.{
-                        .{ .name = "seq_len", .spec = .scalar_u32, .required = true },
-                        .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
-                    },
-                    .needs_context = c.ContextMask.empty,
-                    .load_schedule = .default,
-                    .block_m = 1,
-                    .block_k = HEAD_DIM,
-                    .cpp_symbol = "QsaAttnPrepJoinedCore",
-                    .cpp_header = "qsa/qsa_attn_prep_joined_core.qkh.hpp",
-                },
-                ROOT_OPERAND_CONSTRAINTS,
-                ATTN_PREP_JOINED_SMEM_BYTES,
-                makeRef("qsa_attn_prep_joined_core"),
-                METAL_ONLY_BACKEND,
-                .{ .in = loader, .store = store },
-                MAP_SLOTS_QSA,
-            ),
-        },
-    };
-}
-
-pub const graph_qsa_attn_prep_joined_kraw_bf16 = makeAttnPrepJoinedGraph(
-    "qsa_attn_prep_joined_kraw_bf16",
-    &node_qsa_attn_prep_joined_kraw_loader,
-    &node_qsa_attn_prep_joined_kraw_store,
-);
-pub const graph_qsa_attn_prep_joined_kraw_idxq_bf16 = makeAttnPrepJoinedGraph(
-    "qsa_attn_prep_joined_kraw_idxq_bf16",
-    &node_qsa_attn_prep_joined_kraw_idxq_loader,
-    &node_qsa_attn_prep_joined_kraw_idxq_store,
-);
 
 // ── 13. Verify/Decode QSA Block Score (`L113`+ base, `L89`+ extra) ───────────
 
@@ -2689,14 +2385,10 @@ const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_decode_parts_tree_gqa8_ch32_bf16 },
     .{ .graph = graph_qsa_decode_merge_ns65_bf16 },
     .{ .graph = graph_qsa_decode_merge_ns64_bf16 },
-    .{ .graph = graph_qsa_decode_merge_batched_ns65_bf16 },
     .{ .graph = graph_qsa_attn_gate_mul_quant_prefill_bf16 },
     .{ .graph = graph_qsa_attn_prefill_qkv_prep_quant_bf16 },
     .{ .graph = graph_qsa_attn_prefill_qkv_prep_kv_bf16, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_qk_norm_rope_256_bf16 },
-    .{ .graph = graph_qsa_attn_gate_mul_rot_bf16 },
-    .{ .graph = graph_qsa_attn_prep_joined_kraw_bf16, .served_base_name = "tnx_attn_prep_from_joined_kraw" },
-    .{ .graph = graph_qsa_attn_prep_joined_kraw_idxq_bf16, .served_base_name = "tnx_attn_prep_from_joined_kraw_idxq" },
     .{ .graph = graph_qsa_score_decode_bf16, .served_base_name = "tnx_qsa_score_decode" },
     .{ .graph = graph_qsa_score_decode_extra_bf16, .served_base_name = "tnx_qsa_score_decode_extra" },
     .{ .graph = graph_qsa_small_s_merge_bf16, .served_base_name = "tnx_qsa_small_s_merge" },
@@ -2710,11 +2402,6 @@ const SERVED_GRAPHS = [_]GraphEntry{
 
 const OQ4E_ATTN_GRAPHS = [_]GraphEntry{
     .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_prep_qk_bf16 },
-    .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p1_chains_bf16 },
-    .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p1_combine_bf16 },
-    .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p2_chains_bf16 },
-    .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p2_combine_bf16 },
-    .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_attn_gate_mul_bf16 },
 };
 
 const LEGACY_QSA_GRAPHS = blk: {
@@ -2765,13 +2452,10 @@ pub const DecodePartsParams = params.HostParamsType(graph_qsa_decode_parts_gqa8_
 pub const DecodePartsBatchedParams = params.HostParamsType(graph_qsa_decode_parts_batched_gqa8_ch32_bf16.single);
 pub const DecodePartsTreeParams = params.HostParamsType(graph_qsa_decode_parts_tree_gqa8_ch32_bf16.single);
 pub const DecodeMergeParams = params.HostParamsType(graph_qsa_decode_merge_ns65_bf16.single);
-pub const DecodeMergeBatchedParams = params.HostParamsType(graph_qsa_decode_merge_batched_ns65_bf16.single);
 pub const AttnGateMulQuantPrefillParams = params.HostParamsType(graph_qsa_attn_gate_mul_quant_prefill_bf16.single);
 pub const AttnPrefillQkvPrepQuantParams = params.HostParamsType(graph_qsa_attn_prefill_qkv_prep_quant_bf16.single);
 pub const AttnPrefillQkvPrepKvBf16Params = params.HostParamsType(graph_qsa_attn_prefill_qkv_prep_kv_bf16.single);
 pub const QkNormRope256Params = params.HostParamsType(graph_qsa_qk_norm_rope_256_bf16.single);
-pub const AttnGateMulRotParams = params.HostParamsType(graph_qsa_attn_gate_mul_rot_bf16.single);
-pub const AttnPrepJoinedParams = params.HostParamsType(graph_qsa_attn_prep_joined_kraw_bf16.single);
 pub const ScoreDecodeParams = params.HostParamsType(graph_qsa_score_decode_bf16.single);
 pub const ScoreDecodeExtraParams = params.HostParamsType(graph_qsa_score_decode_extra_bf16.single);
 pub const SmallSMergeParams = params.HostParamsType(graph_qsa_small_s_merge_bf16.single);
@@ -2799,14 +2483,10 @@ comptime {
         .{ .g = graph_qsa_decode_parts_tree_gqa8_ch32_bf16, .sz = @sizeOf(DecodePartsTreeParams) },
         .{ .g = graph_qsa_decode_merge_ns65_bf16, .sz = @sizeOf(DecodeMergeParams) },
         .{ .g = graph_qsa_decode_merge_ns64_bf16, .sz = @sizeOf(DecodeMergeParams) },
-        .{ .g = graph_qsa_decode_merge_batched_ns65_bf16, .sz = @sizeOf(DecodeMergeBatchedParams) },
         .{ .g = graph_qsa_attn_gate_mul_quant_prefill_bf16, .sz = @sizeOf(AttnGateMulQuantPrefillParams) },
         .{ .g = graph_qsa_attn_prefill_qkv_prep_quant_bf16, .sz = @sizeOf(AttnPrefillQkvPrepQuantParams) },
         .{ .g = graph_qsa_attn_prefill_qkv_prep_kv_bf16, .sz = @sizeOf(AttnPrefillQkvPrepKvBf16Params) },
         .{ .g = graph_qsa_qk_norm_rope_256_bf16, .sz = @sizeOf(QkNormRope256Params) },
-        .{ .g = graph_qsa_attn_gate_mul_rot_bf16, .sz = @sizeOf(AttnGateMulRotParams) },
-        .{ .g = graph_qsa_attn_prep_joined_kraw_bf16, .sz = @sizeOf(AttnPrepJoinedParams) },
-        .{ .g = graph_qsa_attn_prep_joined_kraw_idxq_bf16, .sz = @sizeOf(AttnPrepJoinedParams) },
         .{ .g = graph_qsa_score_decode_bf16, .sz = @sizeOf(ScoreDecodeParams) },
         .{ .g = graph_qsa_score_decode_extra_bf16, .sz = @sizeOf(ScoreDecodeExtraParams) },
         .{ .g = graph_qsa_small_s_merge_bf16, .sz = @sizeOf(SmallSMergeParams) },
@@ -2817,11 +2497,6 @@ comptime {
         .{ .g = graph_qsa_tree_dec_solo_multiq_w6_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
         .{ .g = graph_qsa_tree_dec_solo_multiq_w8_bf16, .sz = @sizeOf(TreeDecSoloMultiqParams) },
         .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_prep_qk_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4ePrepQkParams) },
-        .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p1_chains_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4eDenseSdpaChainsParams) },
-        .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p1_combine_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4eDenseSdpaCombineParams) },
-        .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p2_chains_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4eDenseSdpaChainsParams) },
-        .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_dense_sdpa_p2_combine_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4eDenseSdpaCombineParams) },
-        .{ .g = oq4e_attn_graphs.graph_qsa_oq4e_attn_gate_mul_bf16, .sz = @sizeOf(oq4e_attn_graphs.AttnOq4eGateMulParams) },
     };
     for (checks) |ck| {
         @setEvalBranchQuota(200_000);

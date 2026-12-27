@@ -327,15 +327,15 @@ test "gpu-oq4e-verify-parity: Dense SDPA 1024-key straddle split 0-ULP M=2..8 vs
     if (!nax(&ctx)) return error.SkipZigTest;
 
     // Verify plan selection: straddle across 1024 uses .split_p1_p2; >= 16384 is refused (null).
-    try std.testing.expectEqual(@as(?qsa.Oq4eDenseSdpaPlan, .split_p1_p2), qsa.selectDenseSdpaPlan(1021, 1028));
-    try std.testing.expectEqual(@as(?qsa.Oq4eDenseSdpaPlan, null), qsa.selectDenseSdpaPlan(16380, 16384));
+    try std.testing.expectEqual(@as(?qsa.DenseSdpaUnifiedPlan, .split_p1_p2), qsa.selectDenseSdpaUnifiedPlan(1021, 1028, .bf16));
+    try std.testing.expectEqual(@as(?qsa.DenseSdpaUnifiedPlan, null), qsa.selectDenseSdpaUnifiedPlan(16380, 16384, .bf16));
 
     var arena = try ctx.createArena(128 * 1024 * 1024);
     defer arena.deinit();
 
-    const HQ: usize = qsa.oq4e_attn_decode.HQ;
-    const KH: usize = qsa.oq4e_attn_decode.KH;
-    const D: usize = qsa.oq4e_attn_decode.HEAD_DIM;
+    const HQ: usize = qsa.qsa_unified.HQ;
+    const KH: usize = qsa.qsa_unified.HKV;
+    const D: usize = qsa.qsa_unified.HEAD_DIM;
     const MAX_M: usize = 8;
     const KV_POS: usize = 1020; // rows 0..2 see 1021..1023 (Plan 1), rows 3..7 see 1024..1028 (Plan 2)
     const KV_MAX: usize = KV_POS + MAX_M;
@@ -350,10 +350,10 @@ test "gpu-oq4e-verify-parity: Dense SDPA 1024-key straddle split 0-ULP M=2..8 vs
     fillBf16Random(q_all_raw, 0x6666, 0.5);
     fillBf16Random(gate_all.hostSlice(u16).?, 0x7777, 1.0);
 
-    const sc_maxs = try arena.allocTensor(&.{ MAX_M * HQ * qsa.oq4e_attn_decode.TWO_PASS_BLOCKS }, .float32);
-    const sc_sums = try arena.allocTensor(&.{ MAX_M * HQ * qsa.oq4e_attn_decode.TWO_PASS_BLOCKS }, .float32);
-    const sc_p1 = try arena.allocTensor(&.{ MAX_M * HQ * D * 32 }, .float32);
-    const sc_p2 = try arena.allocTensor(&.{ MAX_M * HQ * qsa.oq4e_attn_decode.TWO_PASS_BLOCKS * D }, .bfloat16);
+    const sc_maxs = try arena.allocTensor(&.{ MAX_M * HQ * qsa.qsa_unified.DENSE_SDPA_P2_BLOCKS }, .float32);
+    const sc_sums = try arena.allocTensor(&.{ MAX_M * HQ * qsa.qsa_unified.DENSE_SDPA_P2_BLOCKS }, .float32);
+    const sc_p1 = try arena.allocTensor(&.{ MAX_M * HQ * D * qsa.qsa_unified.DENSE_SDPA_P1_BLOCKS }, .float32);
+    const sc_p2 = try arena.allocTensor(&.{ MAX_M * HQ * qsa.qsa_unified.DENSE_SDPA_P2_BLOCKS * D }, .bfloat16);
     const scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, D)));
 
     // Sequential M=1 ground truth across keys 1021..1028.
@@ -371,14 +371,16 @@ test "gpu-oq4e-verify-parity: Dense SDPA 1024-key straddle split 0-ULP M=2..8 vs
         @memcpy(gate_one.hostSlice(u16).?, gate_all.hostSlice(u16).?[r * HQ * D ..][0 .. HQ * D]);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
             .queries = q_one,
             .kv_k_cache = kv_k,
             .kv_v_cache = kv_v,
-            .gate_sig = gate_one,
+            .gate_in = gate_one,
             .out = out_one,
             .n_keys = @intCast(KV_POS + r + 1),
             .scale = scale,
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
             .scratch = .{ .maxs = sc_maxs, .sums = sc_sums, .p1_outs = sc_p1, .p2_partials = sc_p2 },
         });
         enc.end();
@@ -398,14 +400,16 @@ test "gpu-oq4e-verify-parity: Dense SDPA 1024-key straddle split 0-ULP M=2..8 vs
         }
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
             .queries = q_m,
             .kv_k_cache = kv_k,
             .kv_v_cache = kv_v,
-            .gate_sig = firstRows(gate_all, m),
+            .gate_in = firstRows(gate_all, m),
             .out = firstRows(out_batch, m),
             .n_keys = @intCast(KV_POS + m),
             .scale = scale,
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
             .scratch = .{ .maxs = sc_maxs, .sums = sc_sums, .p1_outs = sc_p1, .p2_partials = sc_p2 },
         });
         enc.end();
@@ -440,10 +444,12 @@ test "gpu-oq4e-verify-parity: Unrotated BF16 AttnGateMul 0-ULP M=1..8 vs CPU ref
     {
         var cb_bad = try ctx.beginCommandBuffer(true);
         var enc_bad = try cb_bad.beginCompute();
-        try std.testing.expectError(error.InvalidShape, qsa.encodeOq4eAttnGateMul(ctx.dev, &ctx.pipelines, &enc_bad, .{
+        try std.testing.expectError(error.InvalidShape, qsa.encodeAttnGateEpilogue(ctx.dev, &ctx.pipelines, &enc_bad, .{
             .attn_out = attn_m2,
-            .gate_sig = firstRows(gate_all, 1),
+            .gate_in = firstRows(gate_all, 1),
             .out = firstRows(out_all, 2),
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
         }));
         enc_bad.end();
         _ = try cb_bad.commitAndWait();
@@ -468,10 +474,12 @@ test "gpu-oq4e-verify-parity: Unrotated BF16 AttnGateMul 0-ULP M=1..8 vs CPU ref
         }
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try qsa.encodeOq4eAttnGateMul(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try qsa.encodeAttnGateEpilogue(ctx.dev, &ctx.pipelines, &enc, .{
             .attn_out = attn_m,
-            .gate_sig = firstRows(gate_all, m),
+            .gate_in = firstRows(gate_all, m),
             .out = firstRows(out_all, m),
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
         });
         enc.end();
         _ = try cb.commitAndWait();

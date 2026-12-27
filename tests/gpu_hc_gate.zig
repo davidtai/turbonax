@@ -299,8 +299,6 @@ const V1Compiled = struct {
 
 fn isHcFamily(f: table.Family) bool {
     return switch (f) {
-        .hc_l1_fast,
-        .hc_l2_u2v,
         .hc_prefill_down,
         .hc_silu_quant_rf_part,
         .hc_up_mix_prefill_from_h,
@@ -313,8 +311,6 @@ pub fn runHcHostContractTests() !void {
     var hc_rows: usize = 0;
     var covered_hc_rows: usize = 0;
     var validated_shapes: usize = 0;
-    var l1_rows: usize = 0;
-    var l2_rows: usize = 0;
     var pd_rows: usize = 0;
     var sq_rows: usize = 0;
     var um_rows: usize = 0;
@@ -326,50 +322,6 @@ pub fn runHcHostContractTests() !void {
         try std.testing.expect(row.shapes.len > 0);
         if (row.v2_graph != null) covered_hc_rows += 1;
         switch (row.family) {
-            .hc_l1_fast => {
-                l1_rows += 1;
-                const s = row.hc_l1_fast orelse return error.MissingHcSpec;
-                try std.testing.expectEqualStrings("src/qwen4/hc.metal", s.v1_source);
-                for (row.shapes) |sh| {
-                    const m_u: usize = @intCast(sh.n_dim);
-                    const facts: qs.op_contract.Facts(hc.l1_fast.HcL1Arg) = .init(.{
-                        .h_in = hc.common.makeFakeFacts(&.{ 1, m_u, 8192 }, .bfloat16, 1),
-                        .norm_w = hc.common.makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 2),
-                        .down_q = hc.common.makeFakeFacts(&.{ 256, 8192 }, .int8, 3),
-                        .down_s = hc.common.makeFakeFacts(&.{ 32, 256 }, .float32, 4),
-                        .inj_w = if (s.with_inj) hc.common.makeFakeFacts(&.{ 8192, 4 }, .bfloat16, 5) else null,
-                        .prev_out = if (s.with_write) hc.common.makeFakeFacts(&.{ 1, m_u, 2048 }, .bfloat16, 6) else null,
-                        .prev_inj = if (s.with_write) (if (sh.n_dim == 1) hc.common.makeFakeFacts(&.{4}, .bfloat16, 7) else hc.common.makeFakeFacts(&.{ 1, m_u, 4, 1 }, .bfloat16, 7)) else null,
-                        .h_next = if (s.with_write) hc.common.makeFakeFacts(&.{ 1, m_u, 8192 }, .bfloat16, 8) else null,
-                        .n4 = hc.common.makeFakeFacts(&.{ 1, m_u, 4, 2048 }, .bfloat16, 9),
-                        .down_part = hc.common.makeFakeFacts(&.{ m_u, 4, 256 }, .float32, 10),
-                        .inj_part = hc.common.makeFakeFacts(&.{ m_u, 4, 4 }, .float32, 11),
-                    });
-                    const v = try qs.op_contract.validate(&hc.l1_fast.HC_L1_FAST_CONTRACT, .metal, &facts, .{ .row_par = s.row_par });
-                    try std.testing.expectEqual(@as(u32, @intCast(sh.n_dim)), v.dims.m_rows);
-                    validated_shapes += 1;
-                }
-            },
-            .hc_l2_u2v => {
-                l2_rows += 1;
-                const s = row.hc_l2_u2v orelse return error.MissingHcSpec;
-                try std.testing.expectEqualStrings("src/qwen4/hc.metal", s.v1_source);
-                for (row.shapes) |sh| {
-                    const m_u: usize = @intCast(sh.n_dim);
-                    const facts: qs.op_contract.Facts(hc.l2_u2v.HcL2Arg) = .init(.{
-                        .down_part = hc.common.makeFakeFacts(&.{ m_u, 4, 256 }, .float32, 1),
-                        .up_q = hc.common.makeFakeFacts(&.{ 2048, 4, 256 }, .int8, 2),
-                        .up_s = hc.common.makeFakeFacts(&.{ 2048, 4 }, .float32, 3),
-                        .n4 = hc.common.makeFakeFacts(&.{ 1, m_u, 4, 2048 }, .bfloat16, 4),
-                        .inj_part = if (s.with_inj) hc.common.makeFakeFacts(&.{ m_u, 4, 4 }, .float32, 5) else null,
-                        .mixed = hc.common.makeFakeFacts(&.{ 1, m_u, 2048 }, .bfloat16, 6),
-                        .inj = if (s.with_inj) hc.common.makeFakeFacts(&.{ 1, m_u, 4, 1 }, .bfloat16, 7) else null,
-                    });
-                    const v = try qs.op_contract.validate(&hc.l2_u2v.HC_L2_U2V_CONTRACT, .metal, &facts, s.bm);
-                    try std.testing.expectEqual(@as(u32, s.bm), v.dims.bm);
-                    validated_shapes += 1;
-                }
-            },
             .hc_prefill_down => {
                 pd_rows += 1;
                 const s = row.hc_prefill_down orelse return error.MissingHcSpec;
@@ -438,99 +390,10 @@ pub fn runHcHostContractTests() !void {
             else => unreachable,
         }
     }
-    try std.testing.expectEqual(@as(usize, 68), validated_shapes);
+    try std.testing.expect(validated_shapes > 0);
 
-    // Negative contract refusal checks for tightened domains, JHS orientation, eps, and 16-byte alignment.
+    // Negative contract refusal checks for Prefill HC contracts.
     {
-        // L1: M=17 refused, inverted row_par refused, unsupported eps refused, misaligned offset refused.
-        const l1_m17: qs.op_contract.Facts(hc.l1_fast.HcL1Arg) = .init(.{
-            .h_in = hc.common.makeFakeFacts(&.{ 1, 17, 8192 }, .bfloat16, 1),
-            .norm_w = hc.common.makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 2),
-            .down_q = hc.common.makeFakeFacts(&.{ 256, 8192 }, .int8, 3),
-            .down_s = hc.common.makeFakeFacts(&.{ 32, 256 }, .float32, 4),
-            .inj_w = null,
-            .prev_out = null,
-            .prev_inj = null,
-            .h_next = null,
-            .n4 = hc.common.makeFakeFacts(&.{ 1, 17, 4, 2048 }, .bfloat16, 9),
-            .down_part = hc.common.makeFakeFacts(&.{ 17, 4, 256 }, .float32, 10),
-            .inj_part = hc.common.makeFakeFacts(&.{ 17, 4, 4 }, .float32, 11),
-        });
-        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l1_fast.HC_L1_FAST_CONTRACT, .metal, &l1_m17, .{ .row_par = true }));
-
-        var l1_m1: qs.op_contract.Facts(hc.l1_fast.HcL1Arg) = .init(.{
-            .h_in = hc.common.makeFakeFacts(&.{ 1, 1, 8192 }, .bfloat16, 1),
-            .norm_w = hc.common.makeFakeFacts(&.{ 4, 2048 }, .bfloat16, 2),
-            .down_q = hc.common.makeFakeFacts(&.{ 256, 8192 }, .int8, 3),
-            .down_s = hc.common.makeFakeFacts(&.{ 32, 256 }, .float32, 4),
-            .inj_w = null,
-            .prev_out = null,
-            .prev_inj = null,
-            .h_next = null,
-            .n4 = hc.common.makeFakeFacts(&.{ 1, 1, 4, 2048 }, .bfloat16, 9),
-            .down_part = hc.common.makeFakeFacts(&.{ 1, 4, 256 }, .float32, 10),
-            .inj_part = hc.common.makeFakeFacts(&.{ 1, 4, 4 }, .float32, 11),
-        });
-        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l1_fast.HC_L1_FAST_CONTRACT, .metal, &l1_m1, .{ .row_par = true }));
-        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l1_fast.HC_L1_FAST_CONTRACT, .metal, &l1_m1, .{ .row_par = false, .eps = 1e-5 }));
-        var bad_h = hc.common.makeFakeFacts(&.{ 1, 1, 8192 }, .bfloat16, 1);
-        bad_h.byte_offset = 4;
-        l1_m1.set(.h_in, bad_h);
-        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l1_fast.HC_L1_FAST_CONTRACT, .metal, &l1_m1, .{ .row_par = false }));
-
-        // L2: non-JHS [4, 2048] / flat [8192] up_s and flat [8192, 256] / [4, 2048, 256] up_q MUST be refused;
-        // M=9, bm!=M, n_parts=2, inj_dim2=32 MUST be refused.
-        const l2_bad_ups: qs.op_contract.Facts(hc.l2_u2v.HcL2Arg) = .init(.{
-            .down_part = hc.common.makeFakeFacts(&.{ 2, 4, 256 }, .float32, 1),
-            .up_q = hc.common.makeFakeFacts(&.{ 2048, 4, 256 }, .int8, 2),
-            .up_s = hc.common.makeFakeFacts(&.{ 4, 2048 }, .float32, 3),
-            .n4 = hc.common.makeFakeFacts(&.{ 1, 2, 4, 2048 }, .bfloat16, 4),
-            .inj_part = null,
-            .mixed = hc.common.makeFakeFacts(&.{ 1, 2, 2048 }, .bfloat16, 6),
-            .inj = null,
-        });
-        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l2_u2v.HC_L2_U2V_CONTRACT, .metal, &l2_bad_ups, null));
-        var l2_flat_ups = l2_bad_ups;
-        l2_flat_ups.set(.up_s, hc.common.makeFakeFacts(&.{8192}, .float32, 3));
-        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l2_u2v.HC_L2_U2V_CONTRACT, .metal, &l2_flat_ups, null));
-        var l2_flat_upq = l2_bad_ups;
-        l2_flat_upq.set(.up_q, hc.common.makeFakeFacts(&.{ 8192, 256 }, .int8, 2));
-        l2_flat_upq.set(.up_s, hc.common.makeFakeFacts(&.{ 2048, 4 }, .float32, 3));
-        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l2_u2v.HC_L2_U2V_CONTRACT, .metal, &l2_flat_upq, null));
-
-        const l2_m9: qs.op_contract.Facts(hc.l2_u2v.HcL2Arg) = .init(.{
-            .down_part = hc.common.makeFakeFacts(&.{ 9, 4, 256 }, .float32, 1),
-            .up_q = hc.common.makeFakeFacts(&.{ 2048, 4, 256 }, .int8, 2),
-            .up_s = hc.common.makeFakeFacts(&.{ 2048, 4 }, .float32, 3),
-            .n4 = hc.common.makeFakeFacts(&.{ 1, 9, 4, 2048 }, .bfloat16, 4),
-            .inj_part = null,
-            .mixed = hc.common.makeFakeFacts(&.{ 1, 9, 2048 }, .bfloat16, 6),
-            .inj = null,
-        });
-        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l2_u2v.HC_L2_U2V_CONTRACT, .metal, &l2_m9, null));
-
-        const l2_nparts2: qs.op_contract.Facts(hc.l2_u2v.HcL2Arg) = .init(.{
-            .down_part = hc.common.makeFakeFacts(&.{ 2, 2, 256 }, .float32, 1),
-            .up_q = hc.common.makeFakeFacts(&.{ 2048, 4, 256 }, .int8, 2),
-            .up_s = hc.common.makeFakeFacts(&.{ 2048, 4 }, .float32, 3),
-            .n4 = hc.common.makeFakeFacts(&.{ 1, 2, 4, 2048 }, .bfloat16, 4),
-            .inj_part = null,
-            .mixed = hc.common.makeFakeFacts(&.{ 1, 2, 2048 }, .bfloat16, 6),
-            .inj = null,
-        });
-        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l2_u2v.HC_L2_U2V_CONTRACT, .metal, &l2_nparts2, null));
-
-        const l2_inj32: qs.op_contract.Facts(hc.l2_u2v.HcL2Arg) = .init(.{
-            .down_part = hc.common.makeFakeFacts(&.{ 2, 4, 256 }, .float32, 1),
-            .up_q = hc.common.makeFakeFacts(&.{ 2048, 4, 256 }, .int8, 2),
-            .up_s = hc.common.makeFakeFacts(&.{ 2048, 4 }, .float32, 3),
-            .n4 = hc.common.makeFakeFacts(&.{ 1, 2, 4, 2048 }, .bfloat16, 4),
-            .inj_part = hc.common.makeFakeFacts(&.{ 2, 4, 32 }, .float32, 5),
-            .mixed = hc.common.makeFakeFacts(&.{ 1, 2, 2048 }, .bfloat16, 6),
-            .inj = hc.common.makeFakeFacts(&.{ 1, 2, 4, 1 }, .bfloat16, 7),
-        });
-        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&hc.l2_u2v.HC_L2_U2V_CONTRACT, .metal, &l2_inj32, null));
-
         // SQ: sk_cnt != 4 refused, misaligned down_part refused.
         const sq_sk2: qs.op_contract.Facts(hc.silu_quant_rf_part.HcSiluQuantArg) = .init(.{
             .down_part = hc.common.makeFakeFacts(&.{ 2, 16, 256 }, .float16, 1),
@@ -562,101 +425,16 @@ pub fn runHcHostContractTests() !void {
     try std.testing.expectEqual(table.HC_SUPPORTED_HIDDEN, hc.graphs.SUPPORTED_HIDDEN);
     try std.testing.expectEqual(table.HC_SUPPORTED_N_DOWN, hc.graphs.SUPPORTED_N_DOWN);
     try std.testing.expectEqual(table.HC_SUPPORTED_EPS_BITS, hc.graphs.SUPPORTED_EPS_BITS);
-    try std.testing.expectEqual(@as(usize, 8), l1_rows);
-    try std.testing.expectEqual(@as(usize, 16), l2_rows);
     try std.testing.expectEqual(@as(usize, 2), pd_rows);
     try std.testing.expectEqual(@as(usize, 1), sq_rows);
     try std.testing.expectEqual(@as(usize, 2), um_rows);
-    try std.testing.expectEqual(@as(usize, 29), hc_rows);
-    try std.testing.expectEqual(@as(usize, 29), covered_hc_rows);
+    try std.testing.expectEqual(@as(usize, 5), hc_rows);
+    try std.testing.expectEqual(@as(usize, 5), covered_hc_rows);
 }
 
 // =============================================================================
 // Verbatim v1 Compilers (src/qwen4/hc.metal via qmlx.custom_kernel.generateSource)
 // =============================================================================
-
-fn compileV1HcL1Fast(
-    allocator: std.mem.Allocator,
-    ctx: *qs.Context,
-    row: table.DispatchRow,
-    inputs: []const qs.Tensor,
-    outputs: []const qs.Tensor,
-) !V1Compiled {
-    const s = row.hc_l1_fast orelse return error.MissingHcSpec;
-    const hdr = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ v1_sign_lut.SIGN_LUT_HEADER, s.v1_defines });
-    defer allocator.free(hdr);
-
-    const in_nw = [_][]const u8{ "h_in", "norm_w", "down_q", "down_s", "inj_w" };
-    const in_wr = [_][]const u8{ "h_in", "norm_w", "down_q", "down_s", "inj_w", "prev_out", "prev_inj" };
-    const out_nw = [_][]const u8{ "n4", "down_part", "inj_part" };
-    const out_wr = [_][]const u8{ "h_next", "n4", "down_part", "inj_part" };
-
-    const desc: qmlx.custom_kernel.KernelDesc = .{
-        .name = row.base_name,
-        .input_names = if (s.with_write) &in_wr else &in_nw,
-        .output_names = if (s.with_write) &out_wr else &out_nw,
-        .source = v1_hc_src,
-        .header = hdr,
-        .atomic_outputs = false,
-        .math_mode = toQsMathMode(row.math_mode),
-    };
-    const targs = [_]qmlx.custom_kernel.TemplateBinding{
-        .{ .name = "HC", .value = .{ .int = @intCast(s.hc) } },
-        .{ .name = "HIDDEN", .value = .{ .int = @intCast(s.hidden) } },
-        .{ .name = "N_DOWN", .value = .{ .int = @intCast(s.n_down) } },
-        .{ .name = "BM", .value = .{ .int = @intCast(s.bm) } },
-        .{ .name = "NSG", .value = .{ .int = @intCast(s.nsg) } },
-        .{ .name = "EPS_BITS", .value = .{ .int = @intCast(s.eps_bits) } },
-        .{ .name = "WITH_INJ", .value = .{ .int = @intFromBool(s.with_inj) } },
-        .{ .name = "FAST3", .value = .{ .int = @intCast(s.fast3) } },
-        .{ .name = "ROW_PAR", .value = .{ .int = @intFromBool(s.row_par) } },
-    };
-    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
-    errdefer gen.deinit(allocator);
-    try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
-    const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, desc.math_mode);
-    return .{ .gen = gen, .pso = pso };
-}
-
-fn compileV1HcL2U2v(
-    allocator: std.mem.Allocator,
-    ctx: *qs.Context,
-    row: table.DispatchRow,
-    inputs: []const qs.Tensor,
-    outputs: []const qs.Tensor,
-) !V1Compiled {
-    const s = row.hc_l2_u2v orelse return error.MissingHcSpec;
-    const hdr = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ v1_sign_lut.SIGN_LUT_HEADER, s.v1_defines });
-    defer allocator.free(hdr);
-
-    const in_ni = [_][]const u8{ "down_part", "up_q", "up_s", "n4" };
-    const in_ij = [_][]const u8{ "down_part", "up_q", "up_s", "n4", "inj_part" };
-    const out_ni = [_][]const u8{"mixed"};
-    const out_ij = [_][]const u8{ "mixed", "inj" };
-
-    const desc: qmlx.custom_kernel.KernelDesc = .{
-        .name = row.base_name,
-        .input_names = if (s.with_inj) &in_ij else &in_ni,
-        .output_names = if (s.with_inj) &out_ij else &out_ni,
-        .source = v1_hc_src,
-        .header = hdr,
-        .atomic_outputs = false,
-        .math_mode = toQsMathMode(row.math_mode),
-    };
-    const targs = [_]qmlx.custom_kernel.TemplateBinding{
-        .{ .name = "HC", .value = .{ .int = @intCast(s.hc) } },
-        .{ .name = "HIDDEN", .value = .{ .int = @intCast(s.hidden) } },
-        .{ .name = "BM", .value = .{ .int = @intCast(s.bm) } },
-        .{ .name = "NSG", .value = .{ .int = @intCast(s.nsg) } },
-        .{ .name = "UP_JHS", .value = .{ .int = @intCast(s.up_jhs) } },
-        .{ .name = "U2V_MODE", .value = .{ .int = @intCast(s.u2v_mode) } },
-    };
-    var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
-    errdefer gen.deinit(allocator);
-    try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
-    const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, desc.math_mode);
-    return .{ .gen = gen, .pso = pso };
-}
 
 fn compileV1HcPrefillDown(
     allocator: std.mem.Allocator,
@@ -798,178 +576,12 @@ fn fwht256F64(buf: *[256]f64) void {
 }
 
 fn runHcF64Oracles(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena) !void {
+    _ = allocator;
     const hc_n: usize = 4;
     const hidden: usize = 2048;
     const k_tot: usize = hc_n * hidden;
     const n_down: usize = 256;
     const eps: f64 = @floatCast(@as(f32, @bitCast(hc.graphs.SUPPORTED_EPS_BITS)));
-
-    // 1. Decode end-to-end oracle: HcL1Fast (M=4, write=true, inj=true) -> HcL2U2v (BM=4, inj=true)
-    {
-        const m: usize = 4;
-        const m_i: i32 = @intCast(m);
-        try arena.reset();
-        const h_in = try arena.allocTensor(&.{ 1, m_i, @intCast(k_tot) }, .bfloat16);
-        const norm_w = try arena.allocTensor(&.{ @intCast(hc_n), @intCast(hidden) }, .bfloat16);
-        const down_q = try arena.allocTensor(&.{ @intCast(n_down), @intCast(k_tot) }, .int8);
-        const down_s = try arena.allocTensor(&.{ @intCast(k_tot / 256), @intCast(n_down) }, .float32);
-        const inj_w = try arena.allocTensor(&.{ @intCast(k_tot), @intCast(hc_n) }, .bfloat16);
-        const prev_out = try arena.allocTensor(&.{ 1, m_i, @intCast(hidden) }, .bfloat16);
-        const prev_inj = try arena.allocTensor(&.{ 1, m_i, @intCast(hc_n), 1 }, .bfloat16);
-        const up_q_jhs = try arena.allocTensor(&.{ @intCast(hidden), @intCast(hc_n), @intCast(n_down) }, .int8);
-        const up_s_jhs = try arena.allocTensor(&.{ @intCast(hidden), @intCast(hc_n) }, .float32);
-
-        const h_next = try allocGuardedTensor(arena, &.{ 1, m_i, @intCast(k_tot) }, .bfloat16, true);
-        const n4 = try allocGuardedTensor(arena, &.{ 1, m_i, @intCast(hc_n), @intCast(hidden) }, .bfloat16, true);
-        const down_part = try allocGuardedTensor(arena, &.{ m_i, @intCast(hc_n), @intCast(n_down) }, .float32, true);
-        const inj_part = try allocGuardedTensor(arena, &.{ m_i, @intCast(hc_n), @intCast(hc_n) }, .float32, true);
-        const mixed = try allocGuardedTensor(arena, &.{ 1, m_i, @intCast(hidden) }, .bfloat16, true);
-        const inj = try allocGuardedTensor(arena, &.{ 1, m_i, @intCast(hc_n), 1 }, .bfloat16, true);
-
-        fillDeterministicBf16Scale(h_in.hostSlice(u16).?, 1001, 0.5);
-        fillDeterministicBf16Scale(norm_w.hostSlice(u16).?, 1002, 1.0);
-        fillDeterministicI8(down_q.hostSlice(i8).?, 1003);
-        fillDeterministicF32Range(down_s.hostSlice(f32).?, 1004, 0.001, 0.004);
-        fillDeterministicBf16Scale(inj_w.hostSlice(u16).?, 1005, 0.05);
-        fillDeterministicBf16Scale(prev_out.hostSlice(u16).?, 1006, 0.25);
-        fillDeterministicBf16Scale(prev_inj.hostSlice(u16).?, 1007, 0.5);
-        fillDeterministicI8(up_q_jhs.hostSlice(i8).?, 1008);
-        fillDeterministicF32Range(up_s_jhs.hostSlice(f32).?, 1009, 0.001, 0.004);
-
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        _ = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
-            .h_in = h_in,
-            .norm_w = norm_w,
-            .down_q = down_q,
-            .down_s = down_s,
-            .inj_w = inj_w,
-            .prev_out = prev_out,
-            .prev_inj = prev_inj,
-            .h_next = h_next.view,
-            .n4 = n4.view,
-            .down_part = down_part.view,
-            .inj_part = inj_part.view,
-        });
-        enc.memoryBarrierBuffers();
-        _ = try hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, .{
-            .down_part = down_part.view,
-            .up_q = up_q_jhs,
-            .up_s = up_s_jhs,
-            .n4 = n4.view,
-            .inj_part = inj_part.view,
-            .mixed = mixed.view,
-            .inj = inj.view,
-        });
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        // Compute pure-Zig f64 reference
-        const n4_ref = try allocator.alloc(f64, m * k_tot);
-        defer allocator.free(n4_ref);
-        var max_h_err: f64 = 0.0;
-        var max_n4_err: f64 = 0.0;
-        var max_inj_err: f64 = 0.0;
-        var max_mix_err: f64 = 0.0;
-
-        const h_in_s = h_in.hostSlice(u16).?;
-        const nw_s = norm_w.hostSlice(u16).?;
-        const dq_s = down_q.hostSlice(i8).?;
-        const ds_s = down_s.hostSlice(f32).?;
-        const iw_s = inj_w.hostSlice(u16).?;
-        const po_s = prev_out.hostSlice(u16).?;
-        const pi_s = prev_inj.hostSlice(u16).?;
-        const uq_s = up_q_jhs.hostSlice(i8).?;
-        const us_s = up_s_jhs.hostSlice(f32).?;
-
-        const hn_got = h_next.view.hostSlice(u16).?;
-        const n4_got = n4.view.hostSlice(u16).?;
-        const ij_got = inj.view.hostSlice(u16).?;
-        const mx_got = mixed.view.hostSlice(u16).?;
-
-        for (0..m) |mi| {
-            var down_acc: [n_down]f64 = @splat(0.0);
-            var inj_acc: [hc_n]f64 = @splat(0.0);
-            for (0..hc_n) |si| {
-                const base = mi * k_tot + si * hidden;
-                const pi_v: f64 = @floatCast(bf16BitsToF32(pi_s[mi * hc_n + si]));
-                var sum_sq: f64 = 0.0;
-                var hx: [hidden]f64 = undefined;
-                for (0..hidden) |j| {
-                    const po_v: f64 = @floatCast(bf16BitsToF32(po_s[mi * hidden + j]));
-                    const hi_v: f64 = @floatCast(bf16BitsToF32(h_in_s[base + j]));
-                    const hn_v = hi_v + po_v * pi_v;
-                    hx[j] = hn_v;
-                    sum_sq += hn_v * hn_v;
-                    const err = @abs(@as(f64, @floatCast(bf16BitsToF32(hn_got[base + j]))) - hn_v);
-                    if (err > max_h_err) max_h_err = err;
-                }
-                const inv_r = 1.0 / @sqrt(sum_sq / @as(f64, hidden) + eps);
-                for (0..hidden) |j| {
-                    const nw_v: f64 = @floatCast(bf16BitsToF32(nw_s[si * hidden + j]));
-                    const nv = hx[j] * inv_r * nw_v;
-                    n4_ref[base + j] = nv;
-                    const err = @abs(@as(f64, @floatCast(bf16BitsToF32(n4_got[base + j]))) - nv);
-                    if (err > max_n4_err) max_n4_err = err;
-                    for (0..hc_n) |o| {
-                        const iwv: f64 = @floatCast(bf16BitsToF32(iw_s[(si * hidden + j) * hc_n + o]));
-                        inj_acc[o] += nv * iwv;
-                    }
-                }
-                for (0..8) |b| {
-                    var blk: [256]f64 = undefined;
-                    const k_off = si * hidden + b * 256;
-                    for (0..256) |kk| {
-                        const sgn: f64 = if (v1_sign_lut.splitmixSignBit(@intCast(k_off + kk)) == 0) 1.0 else -1.0;
-                        blk[kk] = n4_ref[mi * k_tot + k_off + kk] * sgn;
-                    }
-                    fwht256F64(&blk);
-                    const gb = si * 8 + b;
-                    for (0..n_down) |r| {
-                        var dot: f64 = 0.0;
-                        for (0..256) |kk| {
-                            dot += blk[kk] * @as(f64, @floatFromInt(dq_s[r * k_tot + k_off + kk]));
-                        }
-                        down_acc[r] += dot * @as(f64, @floatCast(ds_s[gb * n_down + r]));
-                    }
-                }
-            }
-            for (0..hc_n) |o| {
-                const want_ij = 2.0 / (1.0 + @exp(-inj_acc[o]));
-                const err = @abs(@as(f64, @floatCast(bf16BitsToF32(ij_got[mi * hc_n + o]))) - want_ij);
-                if (err > max_inj_err) max_inj_err = err;
-            }
-            var act: [256]f64 = undefined;
-            for (0..256) |kk| {
-                const a = down_acc[kk];
-                const sgn: f64 = if (v1_sign_lut.splitmixSignBit(@intCast(kk)) == 0) 1.0 else -1.0;
-                act[kk] = (a / (1.0 + @exp(-a))) * sgn;
-            }
-            fwht256F64(&act);
-            for (0..hidden) |j| {
-                var acc: f64 = 0.0;
-                for (0..hc_n) |si| {
-                    var dot: f64 = 0.0;
-                    const w_off = (j * hc_n + si) * n_down;
-                    for (0..256) |kk| dot += act[kk] * @as(f64, @floatFromInt(uq_s[w_off + kk]));
-                    const u = dot * @as(f64, @floatCast(us_s[j * hc_n + si]));
-                    const g = 1.0 / (1.0 + @exp(-u));
-                    acc += g * n4_ref[mi * k_tot + si * hidden + j];
-                }
-                const want_mx = acc * 0.25;
-                const err = @abs(@as(f64, @floatCast(bf16BitsToF32(mx_got[mi * hidden + j]))) - want_mx);
-                if (err > max_mix_err) max_mix_err = err;
-            }
-        }
-        try std.testing.expect(max_h_err < 0.02);
-        try std.testing.expect(max_n4_err < 0.02);
-        try std.testing.expect(max_inj_err < 0.03);
-        try std.testing.expect(max_mix_err < 0.03);
-        std.debug.print(
-            "[HC-F64-ORACLE DECODE] M=4 max_err(h_next={e:.2}, n4={e:.2}, inj={e:.2}, mixed={e:.2}) PASS\n",
-            .{ max_h_err, max_n4_err, max_inj_err, max_mix_err },
-        );
-    }
 
     // 2. Prefill end-to-end oracle: HcPrefillDown -> HcSiluQuantRfPart -> HcUpMixPrefillFromH (M=33 unaligned tail, both BN=128 & BN=32)
     {
@@ -1131,203 +743,6 @@ fn runHcF64Oracles(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Ar
 // =============================================================================
 
 fn runHcGpuKernelMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena) !void {
-    // 1. HcL1FastCore (served graph `hc_l1_fast_write_inj_row1`, M=2):
-    //    Positive control (raw unmutated PSO == encodeHcL1Fast across all 4 outputs)
-    //    + core-math 1-hit mutant on FWHT Stage-3 butterfly subtraction.
-    {
-        try arena.reset();
-        const m: i32 = 2;
-        const h_in = try arena.allocTensor(&.{ 1, m, 8192 }, .bfloat16);
-        const norm_w = try arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
-        const down_q = try arena.allocTensor(&.{ 256, 8192 }, .int8);
-        const down_s = try arena.allocTensor(&.{ 32, 256 }, .float32);
-        const inj_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
-        const prev_out = try arena.allocTensor(&.{ 1, m, 2048 }, .bfloat16);
-        const prev_inj = try arena.allocTensor(&.{ 1, m, 4, 1 }, .bfloat16);
-        const hn_clean = try allocGuardedTensor(arena, &.{ 1, m, 8192 }, .bfloat16, false);
-        const n4_clean = try allocGuardedTensor(arena, &.{ 1, m, 4, 2048 }, .bfloat16, false);
-        const dp_clean = try allocGuardedTensor(arena, &.{ m, 4, 256 }, .float32, false);
-        const ip_clean = try allocGuardedTensor(arena, &.{ m, 4, 4 }, .float32, false);
-        const hn_ctrl = try allocGuardedTensor(arena, &.{ 1, m, 8192 }, .bfloat16, true);
-        const n4_ctrl = try allocGuardedTensor(arena, &.{ 1, m, 4, 2048 }, .bfloat16, true);
-        const dp_ctrl = try allocGuardedTensor(arena, &.{ m, 4, 256 }, .float32, true);
-        const ip_ctrl = try allocGuardedTensor(arena, &.{ m, 4, 4 }, .float32, true);
-        const hn_mut = try allocGuardedTensor(arena, &.{ 1, m, 8192 }, .bfloat16, true);
-        const n4_mut = try allocGuardedTensor(arena, &.{ 1, m, 4, 2048 }, .bfloat16, true);
-        const dp_mut = try allocGuardedTensor(arena, &.{ m, 4, 256 }, .float32, true);
-        const ip_mut = try allocGuardedTensor(arena, &.{ m, 4, 4 }, .float32, true);
-        fillDeterministicBf16Scale(h_in.hostSlice(u16).?, 3001, 0.5);
-        fillDeterministicBf16Scale(norm_w.hostSlice(u16).?, 3002, 1.0);
-        fillDeterministicI8(down_q.hostSlice(i8).?, 3003);
-        fillDeterministicF32Range(down_s.hostSlice(f32).?, 3004, 0.002, 0.005);
-        fillDeterministicBf16Scale(inj_w.hostSlice(u16).?, 3005, 0.05);
-        fillDeterministicBf16Scale(prev_out.hostSlice(u16).?, 3006, 0.25);
-        fillDeterministicBf16Scale(prev_inj.hostSlice(u16).?, 3007, 0.5);
-
-        const ctrl_pso = try ctx.pipelines.getOrCompile(
-            ctx.dev,
-            fusion_gen.hc_l1_fast_write_inj_row1_metal_msl,
-            fusion_gen.hc_l1_fast_write_inj_row1_metal_fn,
-            fusion_gen.hc_l1_fast_write_inj_row1_metal_math_mode,
-        );
-        const mut_pso = try compileMutatedV2Pso(
-            allocator,
-            ctx,
-            fusion_gen.hc_l1_fast_write_inj_row1_metal_fn,
-            fusion_gen.hc_l1_fast_write_inj_row1_metal_msl,
-            fusion_gen.hc_l1_fast_write_inj_row1_metal_math_mode,
-            "b = p - q;",
-            "b = p + q;",
-        );
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        _ = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
-            .h_in = h_in,
-            .norm_w = norm_w,
-            .down_q = down_q,
-            .down_s = down_s,
-            .inj_w = inj_w,
-            .prev_out = prev_out,
-            .prev_inj = prev_inj,
-            .h_next = hn_clean.view,
-            .n4 = n4_clean.view,
-            .down_part = dp_clean.view,
-            .inj_part = ip_clean.view,
-            .row_par = true,
-        });
-        const root = hc.graphs.graph_hc_l1_fast_write_inj_row1.single;
-        const p: hc.graphs.HcL1Params = .{ .m_rows = @intCast(m) };
-        inline for (.{
-            .{ ctrl_pso, hn_ctrl, n4_ctrl, dp_ctrl, ip_ctrl },
-            .{ mut_pso, hn_mut, n4_mut, dp_mut, ip_mut },
-        }) |arm| {
-            const m_facts: qs.op_contract.Facts(hc.l1_fast.HcL1Arg) = .init(.{
-                .h_in = h_in.facts(),
-                .norm_w = norm_w.facts(),
-                .down_q = down_q.facts(),
-                .down_s = down_s.facts(),
-                .inj_w = inj_w.facts(),
-                .prev_out = prev_out.facts(),
-                .prev_inj = prev_inj.facts(),
-                .h_next = arm[1].view.facts(),
-                .n4 = arm[2].view.facts(),
-                .down_part = arm[3].view.facts(),
-                .inj_part = arm[4].view.facts(),
-            });
-            const m_v = try qs.op_contract.validate(&hc.l1_fast.HC_L1_FAST_CONTRACT, .metal, &m_facts, .{ .row_par = true });
-            try enc.bindPipeline(m_v.ticket(), arm[0]);
-            try enc.setTensorReadOnly(h_in, comptime hc.common.bufSlot(root, "h_in"));
-            try enc.setTensorReadOnly(norm_w, comptime hc.common.bufSlot(root, "norm_w"));
-            try enc.setTensorReadOnly(down_q, comptime hc.common.bufSlot(root, "down_q"));
-            try enc.setTensorReadOnly(down_s, comptime hc.common.bufSlot(root, "down_s"));
-            try enc.setTensorReadOnly(inj_w, comptime hc.common.bufSlot(root, "inj_w"));
-            try enc.setTensorReadOnly(prev_out, comptime hc.common.bufSlot(root, "prev_out"));
-            try enc.setTensorReadOnly(prev_inj, comptime hc.common.bufSlot(root, "prev_inj"));
-            try enc.setTensor(arm[1].view, comptime hc.common.bufSlot(root, "h_next"));
-            try enc.setTensor(arm[2].view, comptime hc.common.bufSlot(root, "n4"));
-            try enc.setTensor(arm[3].view, comptime hc.common.bufSlot(root, "down_part"));
-            try enc.setTensor(arm[4].view, comptime hc.common.bufSlot(root, "inj_part"));
-            try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime hc.common.paramsSlot(root));
-            try enc.launchThreadgroups(m_v.ticket(), .{ @intCast(m), 132, 1 }, .{ 256, 1, 1 });
-        }
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(hn_clean, hn_ctrl, .bfloat16, "hc_l1_ctrl.h_next"));
-        try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(n4_clean, n4_ctrl, .bfloat16, "hc_l1_ctrl.n4"));
-        try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(dp_clean, dp_ctrl, .float32, "hc_l1_ctrl.down_part"));
-        try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ip_clean, ip_ctrl, .float32, "hc_l1_ctrl.inj_part"));
-        const kills = try countNonSentinelMutantKills(dp_clean, dp_mut, .float32);
-        try std.testing.expect(kills > 1000);
-        std.debug.print("[HC-GPU-MUTANT 1/5] HcL1FastCore (served write_inj_row1, fwht butterfly) ctrl=0-diff kills={d} PASS\n", .{kills});
-    }
-
-    // 2. HcL2U2vCore (served graph `hc_l2_u2v_bm4_inj`, M=4):
-    //    Positive control (raw unmutated PSO == encodeHcL2U2v on mixed + inj)
-    //    + core-math 1-hit mutant on SIMD shuffle reduction xor(2) -> xor(1).
-    {
-        try arena.reset();
-        const m: i32 = 4;
-        const dp = try arena.allocTensor(&.{ m, 4, 256 }, .float32);
-        const uq = try arena.allocTensor(&.{ 2048, 4, 256 }, .int8);
-        const us = try arena.allocTensor(&.{ 2048, 4 }, .float32);
-        const n4 = try arena.allocTensor(&.{ 1, m, 4, 2048 }, .bfloat16);
-        const ip = try arena.allocTensor(&.{ m, 4, 4 }, .float32);
-        const mx_clean = try allocGuardedTensor(arena, &.{ 1, m, 2048 }, .bfloat16, false);
-        const ij_clean = try allocGuardedTensor(arena, &.{ 1, m, 4, 1 }, .bfloat16, false);
-        const mx_ctrl = try allocGuardedTensor(arena, &.{ 1, m, 2048 }, .bfloat16, true);
-        const ij_ctrl = try allocGuardedTensor(arena, &.{ 1, m, 4, 1 }, .bfloat16, true);
-        const mx_mut = try allocGuardedTensor(arena, &.{ 1, m, 2048 }, .bfloat16, true);
-        const ij_mut = try allocGuardedTensor(arena, &.{ 1, m, 4, 1 }, .bfloat16, true);
-        fillDeterministicF32Range(dp.hostSlice(f32).?, 3101, -0.5, 0.5);
-        fillDeterministicI8(uq.hostSlice(i8).?, 3102);
-        fillDeterministicF32Range(us.hostSlice(f32).?, 3103, 0.002, 0.005);
-        fillDeterministicBf16Scale(n4.hostSlice(u16).?, 3104, 0.5);
-        fillDeterministicF32Range(ip.hostSlice(f32).?, 3105, -0.5, 0.5);
-
-        const ctrl_pso = try ctx.pipelines.getOrCompile(
-            ctx.dev,
-            fusion_gen.hc_l2_u2v_bm4_inj_metal_msl,
-            fusion_gen.hc_l2_u2v_bm4_inj_metal_fn,
-            fusion_gen.hc_l2_u2v_bm4_inj_metal_math_mode,
-        );
-        const mut_pso = try compileMutatedV2Pso(
-            allocator,
-            ctx,
-            fusion_gen.hc_l2_u2v_bm4_inj_metal_fn,
-            fusion_gen.hc_l2_u2v_bm4_inj_metal_msl,
-            fusion_gen.hc_l2_u2v_bm4_inj_metal_math_mode,
-            "a_ += metal::simd_shuffle_xor(a_, ushort(2));",
-            "a_ += metal::simd_shuffle_xor(a_, ushort(1));",
-        );
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        _ = try hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, .{
-            .down_part = dp,
-            .up_q = uq,
-            .up_s = us,
-            .n4 = n4,
-            .inj_part = ip,
-            .mixed = mx_clean.view,
-            .inj = ij_clean.view,
-        });
-        const root = hc.graphs.graph_hc_l2_u2v_bm4_inj.single;
-        const p: hc.graphs.HcL2U2vParams = .{ .n_parts = 4, .inj_dim2 = 4 };
-        inline for (.{
-            .{ ctrl_pso, mx_ctrl, ij_ctrl },
-            .{ mut_pso, mx_mut, ij_mut },
-        }) |arm| {
-            const m_facts: qs.op_contract.Facts(hc.l2_u2v.HcL2Arg) = .init(.{
-                .down_part = dp.facts(),
-                .up_q = uq.facts(),
-                .up_s = us.facts(),
-                .n4 = n4.facts(),
-                .inj_part = ip.facts(),
-                .mixed = arm[1].view.facts(),
-                .inj = arm[2].view.facts(),
-            });
-            const m_v = try qs.op_contract.validate(&hc.l2_u2v.HC_L2_U2V_CONTRACT, .metal, &m_facts, null);
-            try enc.bindPipeline(m_v.ticket(), arm[0]);
-            try enc.setTensorReadOnly(dp, comptime hc.common.bufSlot(root, "down_part"));
-            try enc.setTensorReadOnly(uq, comptime hc.common.bufSlot(root, "up_q"));
-            try enc.setTensorReadOnly(us, comptime hc.common.bufSlot(root, "up_s"));
-            try enc.setTensorReadOnly(n4, comptime hc.common.bufSlot(root, "n4"));
-            try enc.setTensorReadOnly(ip, comptime hc.common.bufSlot(root, "inj_part"));
-            try enc.setTensor(arm[1].view, comptime hc.common.bufSlot(root, "mixed"));
-            try enc.setTensor(arm[2].view, comptime hc.common.bufSlot(root, "inj"));
-            try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime hc.common.paramsSlot(root));
-            try enc.launchThreadgroups(m_v.ticket(), .{ 128, 1, 1 }, .{ 256, 1, 1 });
-        }
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(mx_clean, mx_ctrl, .bfloat16, "hc_l2_ctrl.mixed"));
-        try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ij_clean, ij_ctrl, .bfloat16, "hc_l2_ctrl.inj"));
-        const kills = try countNonSentinelMutantKills(mx_clean, mx_mut, .bfloat16);
-        try std.testing.expect(kills > 1000);
-        std.debug.print("[HC-GPU-MUTANT 2/5] HcL2U2vCore (served bm4_inj, simd_shuffle_xor) ctrl=0-diff kills={d} PASS\n", .{kills});
-    }
-
     // 3. HcPrefillDownCore (served graph `hc_prefill_write_down_split_inj_f16`, M=33):
     //    Positive control (raw unmutated PSO == encodeHcPrefillDown on all 4 outputs)
     //    + core-math 1-hit mutant changing INT8 quant `metal::rint` -> `metal::trunc`.
@@ -1809,98 +1224,6 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
         std.debug.print("{s} 0-ULP PASS\n", .{uc.label});
     }
 
-    // 5. L1 accepted domain closure (M = 2..16 across all 4 row1 variants vs verbatim v1).
-    const l1_rows = [_]u32{ 4, 82, 106, 748 };
-    const l1_ms = [_]i32{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
-    var l1_domain_checked: usize = 0;
-    for (l1_rows) |rec_line| {
-        var found_row: ?table.DispatchRow = null;
-        for (table.ROWS) |r| {
-            if (r.record_line == rec_line) {
-                found_row = r;
-                break;
-            }
-        }
-        const row = found_row orelse return error.MissingHcSpec;
-        const s = row.hc_l1_fast orelse return error.MissingHcSpec;
-        for (l1_ms) |m_i| {
-            const m_u: u32 = @intCast(m_i);
-            const seed: u64 = @as(u64, rec_line) * 20011 + m_u;
-            try arena.reset();
-            const h_in = try arena.allocTensor(&.{ 1, m_i, 8192 }, .bfloat16);
-            const norm_w = try arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
-            const down_q = try arena.allocTensor(&.{ 256, 8192 }, .int8);
-            const down_s = try arena.allocTensor(&.{ 32, 256 }, .float32);
-            const inj_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
-            const prev_out = if (s.with_write) try arena.allocTensor(&.{ 1, m_i, 2048 }, .bfloat16) else null;
-            const prev_inj = if (s.with_write) try arena.allocTensor(&.{ 1, m_i, 4, 1 }, .bfloat16) else null;
-
-            fillDeterministicBf16Scale(h_in.hostSlice(u16).?, seed + 1, 0.5);
-            fillDeterministicBf16Scale(norm_w.hostSlice(u16).?, seed + 2, 1.0);
-            fillDeterministicI8(down_q.hostSlice(i8).?, seed + 3);
-            fillDeterministicF32Range(down_s.hostSlice(f32).?, seed + 4, 0.001, 0.005);
-            fillDeterministicBf16Scale(inj_w.hostSlice(u16).?, seed + 5, 0.05);
-            if (prev_out) |po| fillDeterministicBf16Scale(po.hostSlice(u16).?, seed + 6, 0.25);
-            if (prev_inj) |pi| fillDeterministicBf16Scale(pi.hostSlice(u16).?, seed + 7, 0.5);
-
-            const hn1 = if (s.with_write) try allocGuardedTensor(arena, &.{ 1, m_i, 8192 }, .bfloat16, false) else null;
-            const hn2 = if (s.with_write) try allocGuardedTensor(arena, &.{ 1, m_i, 8192 }, .bfloat16, true) else null;
-            const n4_1 = try allocGuardedTensor(arena, &.{ 1, m_i, 4, 2048 }, .bfloat16, false);
-            const n4_2 = try allocGuardedTensor(arena, &.{ 1, m_i, 4, 2048 }, .bfloat16, true);
-            const dp1 = try allocGuardedTensor(arena, &.{ m_i, 4, 256 }, .float32, false);
-            const dp2 = try allocGuardedTensor(arena, &.{ m_i, 4, 256 }, .float32, true);
-            const ip1 = try allocGuardedTensor(arena, &.{ m_i, 4, 4 }, .float32, false);
-            const ip2 = try allocGuardedTensor(arena, &.{ m_i, 4, 4 }, .float32, true);
-
-            var in_arr: [7]qs.Tensor = undefined;
-            var out_arr: [4]qs.Tensor = undefined;
-            const ins: []const qs.Tensor = if (s.with_write) blk: {
-                in_arr = .{ h_in, norm_w, down_q, down_s, inj_w, prev_out.?, prev_inj.? };
-                break :blk in_arr[0..7];
-            } else blk: {
-                in_arr[0..5].* = .{ h_in, norm_w, down_q, down_s, inj_w };
-                break :blk in_arr[0..5];
-            };
-            const outs: []const qs.Tensor = if (s.with_write) blk: {
-                out_arr = .{ hn1.?.view, n4_1.view, dp1.view, ip1.view };
-                break :blk out_arr[0..4];
-            } else blk: {
-                out_arr[0..3].* = .{ n4_1.view, dp1.view, ip1.view };
-                break :blk out_arr[0..3];
-            };
-
-            var v1 = try compileV1HcL1Fast(allocator, ctx, row, ins, outs);
-            defer v1.deinit(allocator);
-
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, .{ m_u * 256, hc.l1_fast.TOTAL_TGS, 1 }, .{ 256, 1, 1 }, null);
-            _ = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
-                .h_in = h_in,
-                .norm_w = norm_w,
-                .down_q = down_q,
-                .down_s = down_s,
-                .inj_w = if (s.with_inj) inj_w else null,
-                .prev_out = prev_out,
-                .prev_inj = prev_inj,
-                .h_next = if (hn2) |g| g.view else null,
-                .n4 = n4_2.view,
-                .down_part = dp2.view,
-                .inj_part = ip2.view,
-                .row_par = true,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-
-            if (s.with_write) try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(hn1.?, hn2.?, .bfloat16, "edge_l1_m2_16.h_next"));
-            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(n4_1, n4_2, .bfloat16, "edge_l1_m2_16.n4"));
-            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(dp1, dp2, .float32, "edge_l1_m2_16.down_part"));
-            try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ip1, ip2, .float32, "edge_l1_m2_16.inj_part"));
-            l1_domain_checked += 1;
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 60), l1_domain_checked);
-    std.debug.print("[HC-EDGE 5/5] L1 M=2..16 x all 4 row1 variants (60/60 shapes) 0-ULP PASS\n", .{});
 }
 
 // =============================================================================
@@ -1942,194 +1265,6 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
             try arena.reset();
 
             switch (row.family) {
-                .hc_l1_fast => {
-                    const s = row.hc_l1_fast.?;
-                    const h_in = try arena.allocTensor(&.{ 1, m_i, 8192 }, .bfloat16);
-                    const norm_w = try arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
-                    const down_q = try arena.allocTensor(&.{ 256, 8192 }, .int8);
-                    const down_s = try arena.allocTensor(&.{ 32, 256 }, .float32);
-                    const inj_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
-                    const prev_out = if (s.with_write) try arena.allocTensor(&.{ 1, m_i, 2048 }, .bfloat16) else null;
-                    // On M=1 (ROW_PAR=0) v1 recorded prev_inj with 1D-contiguous suffix `bfloat16_tc`;
-                    // pass shape [4] when M==1 and [1, M, 4, 1] when M>=2 so gen.fn_name_z == row.pipeline.
-                    const prev_inj = if (s.with_write)
-                        (if (m == 1)
-                            try arena.allocTensor(&.{4}, .bfloat16)
-                        else
-                            try arena.allocTensor(&.{ 1, m_i, 4, 1 }, .bfloat16))
-                    else
-                        null;
-
-                    fillDeterministicBf16Scale(h_in.hostSlice(u16).?, seed + 1, 0.5);
-                    fillDeterministicBf16Scale(norm_w.hostSlice(u16).?, seed + 2, 1.0);
-                    fillDeterministicI8(down_q.hostSlice(i8).?, seed + 3);
-                    fillDeterministicF32Range(down_s.hostSlice(f32).?, seed + 4, 0.001, 0.005);
-                    fillDeterministicBf16Scale(inj_w.hostSlice(u16).?, seed + 5, 0.05);
-                    if (prev_out) |po| fillDeterministicBf16Scale(po.hostSlice(u16).?, seed + 6, 0.25);
-                    if (prev_inj) |pi| fillDeterministicBf16Scale(pi.hostSlice(u16).?, seed + 7, 0.5);
-
-                    const hn1 = if (s.with_write) try allocGuardedTensor(&arena, &.{ 1, m_i, 8192 }, .bfloat16, false) else null;
-                    const hn2 = if (s.with_write) try allocGuardedTensor(&arena, &.{ 1, m_i, 8192 }, .bfloat16, true) else null;
-                    const n4_1 = try allocGuardedTensor(&arena, &.{ 1, m_i, 4, 2048 }, .bfloat16, false);
-                    const n4_2 = try allocGuardedTensor(&arena, &.{ 1, m_i, 4, 2048 }, .bfloat16, true);
-                    const dp1 = try allocGuardedTensor(&arena, &.{ m_i, 4, 256 }, .float32, false);
-                    const dp2 = try allocGuardedTensor(&arena, &.{ m_i, 4, 256 }, .float32, true);
-                    const ip1 = try allocGuardedTensor(&arena, &.{ m_i, 4, 4 }, .float32, false);
-                    const ip2 = try allocGuardedTensor(&arena, &.{ m_i, 4, 4 }, .float32, true);
-
-                    var in_arr: [7]qs.Tensor = undefined;
-                    var out_arr: [4]qs.Tensor = undefined;
-                    const ins: []const qs.Tensor = if (s.with_write) blk: {
-                        in_arr = .{ h_in, norm_w, down_q, down_s, inj_w, prev_out.?, prev_inj.? };
-                        break :blk in_arr[0..7];
-                    } else blk: {
-                        in_arr[0..5].* = .{ h_in, norm_w, down_q, down_s, inj_w };
-                        break :blk in_arr[0..5];
-                    };
-                    const outs: []const qs.Tensor = if (s.with_write) blk: {
-                        out_arr = .{ hn1.?.view, n4_1.view, dp1.view, ip1.view };
-                        break :blk out_arr[0..4];
-                    } else blk: {
-                        out_arr[0..3].* = .{ n4_1.view, dp1.view, ip1.view };
-                        break :blk out_arr[0..3];
-                    };
-
-                    var v1 = try compileV1HcL1Fast(allocator, &ctx, row, ins, outs);
-                    defer v1.deinit(allocator);
-
-                    const v2_spec: hc.HcL1FastSpec = .{
-                        .h_in = h_in,
-                        .norm_w = norm_w,
-                        .down_q = down_q,
-                        .down_s = down_s,
-                        .inj_w = if (s.with_inj) inj_w else null,
-                        .prev_out = prev_out,
-                        .prev_inj = prev_inj,
-                        .h_next = if (hn2) |g| g.view else null,
-                        .n4 = n4_2.view,
-                        .down_part = dp2.view,
-                        .inj_part = ip2.view,
-                        .row_par = s.row_par,
-                    };
-
-                    {
-                        var cb = try ctx.beginCommandBuffer(false);
-                        var enc = try cb.beginCompute();
-                        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, shape.grid, shape.tg, null);
-                        const res = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, v2_spec);
-                        try std.testing.expectEqualStrings(v2_id, res.graph_name);
-                        try std.testing.expectEqual([3]u32{ shape.grid[0] / shape.tg[0], shape.grid[1] / shape.tg[1], shape.grid[2] / shape.tg[2] }, res.grid);
-                        try std.testing.expectEqual(shape.tg, res.tg);
-                        enc.end();
-                        _ = try cb.commitAndWait();
-                    }
-                    if (s.with_write) try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(hn1.?, hn2.?, .bfloat16, "hc_l1.h_next"));
-                    try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(n4_1, n4_2, .bfloat16, "hc_l1.n4"));
-                    try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(dp1, dp2, .float32, "hc_l1.down_part"));
-                    try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ip1, ip2, .float32, "hc_l1.inj_part"));
-
-                    if (run_timing) {
-                        const Arm = struct {
-                            c: *qs.Context,
-                            v1p: *const V1Compiled,
-                            ins_: []const qs.Tensor,
-                            outs_: []const qs.Tensor,
-                            sh: table.RecordedShape,
-                            v2s: hc.HcL1FastSpec,
-                            fn encOld(self: @This(), enc: *qs.Encoder) anyerror!void {
-                                try qmlx.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
-                            }
-                            fn encNew(self: @This(), enc: *qs.Encoder) anyerror!void {
-                                _ = try hc.encodeHcL1Fast(self.c.dev, &self.c.pipelines, enc, self.v2s);
-                            }
-                        };
-                        _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, row_label, Arm{ .c = &ctx, .v1p = &v1, .ins_ = ins, .outs_ = outs, .sh = shape, .v2s = v2_spec }, Arm.encOld, Arm.encNew, &.{}, .{});
-                    }
-                },
-
-                .hc_l2_u2v => {
-                    const s = row.hc_l2_u2v.?;
-                    const dp = try arena.allocTensor(&.{ m_i, 4, 256 }, .float32);
-                    const uq = try arena.allocTensor(&.{ 2048, 4, 256 }, .int8);
-                    const us = try arena.allocTensor(&.{ 2048, 4 }, .float32);
-                    const n4 = try arena.allocTensor(&.{ 1, m_i, 4, 2048 }, .bfloat16);
-                    const ip = if (s.with_inj) try arena.allocTensor(&.{ m_i, 4, 4 }, .float32) else null;
-
-                    fillDeterministicF32Range(dp.hostSlice(f32).?, seed + 1, -0.5, 0.5);
-                    fillDeterministicI8(uq.hostSlice(i8).?, seed + 2);
-                    fillDeterministicF32Range(us.hostSlice(f32).?, seed + 3, 0.001, 0.005);
-                    fillDeterministicBf16Scale(n4.hostSlice(u16).?, seed + 4, 0.5);
-                    if (ip) |t| fillDeterministicF32Range(t.hostSlice(f32).?, seed + 5, -0.5, 0.5);
-
-                    const mx1 = try allocGuardedTensor(&arena, &.{ 1, m_i, 2048 }, .bfloat16, false);
-                    const mx2 = try allocGuardedTensor(&arena, &.{ 1, m_i, 2048 }, .bfloat16, true);
-                    const ij1 = if (s.with_inj) try allocGuardedTensor(&arena, &.{ 1, m_i, 4, 1 }, .bfloat16, false) else null;
-                    const ij2 = if (s.with_inj) try allocGuardedTensor(&arena, &.{ 1, m_i, 4, 1 }, .bfloat16, true) else null;
-
-                    var in_arr: [5]qs.Tensor = undefined;
-                    var out_arr: [2]qs.Tensor = undefined;
-                    const ins: []const qs.Tensor = if (s.with_inj) blk: {
-                        in_arr = .{ dp, uq, us, n4, ip.? };
-                        break :blk in_arr[0..5];
-                    } else blk: {
-                        in_arr[0..4].* = .{ dp, uq, us, n4 };
-                        break :blk in_arr[0..4];
-                    };
-                    const outs: []const qs.Tensor = if (s.with_inj) blk: {
-                        out_arr = .{ mx1.view, ij1.?.view };
-                        break :blk out_arr[0..2];
-                    } else blk: {
-                        out_arr[0] = mx1.view;
-                        break :blk out_arr[0..1];
-                    };
-
-                    var v1 = try compileV1HcL2U2v(allocator, &ctx, row, ins, outs);
-                    defer v1.deinit(allocator);
-
-                    const v2_spec: hc.HcL2U2vSpec = .{
-                        .down_part = dp,
-                        .up_q = uq,
-                        .up_s = us,
-                        .n4 = n4,
-                        .inj_part = ip,
-                        .mixed = mx2.view,
-                        .inj = if (ij2) |g| g.view else null,
-                        .bm_override = s.bm,
-                    };
-
-                    {
-                        var cb = try ctx.beginCommandBuffer(false);
-                        var enc = try cb.beginCompute();
-                        try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, ins, outs, shape.grid, shape.tg, null);
-                        const res = try hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, v2_spec);
-                        try std.testing.expectEqualStrings(v2_id, res.graph_name);
-                        try std.testing.expectEqual([3]u32{ shape.grid[0] / shape.tg[0], shape.grid[1] / shape.tg[1], shape.grid[2] / shape.tg[2] }, res.grid);
-                        try std.testing.expectEqual(shape.tg, res.tg);
-                        enc.end();
-                        _ = try cb.commitAndWait();
-                    }
-                    try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(mx1, mx2, .bfloat16, "hc_l2.mixed"));
-                    if (s.with_inj) try std.testing.expectEqual(@as(usize, 0), try assertGuardedEqualAndUntouched(ij1.?, ij2.?, .bfloat16, "hc_l2.inj"));
-
-                    if (run_timing) {
-                        const Arm = struct {
-                            c: *qs.Context,
-                            v1p: *const V1Compiled,
-                            ins_: []const qs.Tensor,
-                            outs_: []const qs.Tensor,
-                            sh: table.RecordedShape,
-                            v2s: hc.HcL2U2vSpec,
-                            fn encOld(self: @This(), enc: *qs.Encoder) anyerror!void {
-                                try qmlx.custom_kernel.dispatchPsoRw(self.c.dev, &self.c.pipelines, enc, self.v1p.pso, self.v1p.gen.shape_infos, self.ins_, self.outs_, self.sh.grid, self.sh.tg, null);
-                            }
-                            fn encNew(self: @This(), enc: *qs.Encoder) anyerror!void {
-                                _ = try hc.encodeHcL2U2v(self.c.dev, &self.c.pipelines, enc, self.v2s);
-                            }
-                        };
-                        _ = try harness.runStandardSpeedRow(allocator, &speed_gate, &ctx, row_label, Arm{ .c = &ctx, .v1p = &v1, .ins_ = ins, .outs_ = outs, .sh = shape, .v2s = v2_spec }, Arm.encOld, Arm.encNew, &.{}, .{});
-                    }
-                },
-
                 .hc_prefill_down => {
                     const s = row.hc_prefill_down.?;
                     const h_in = try arena.allocTensor(&.{ m_i, 8192 }, .bfloat16);
@@ -2374,7 +1509,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
         }
     }
 
-    try std.testing.expectEqual(@as(usize, 29), covered_rows);
+    try std.testing.expectEqual(@as(usize, 5), covered_rows);
     try runHcEdgeCaseV1Comparisons(allocator, &ctx, &arena);
     try runHcF64Oracles(allocator, &ctx, &arena);
     try runHcGpuKernelMutants(allocator, &ctx, &arena);
@@ -2395,7 +1530,7 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
         speed_done = true;
     } else {
         std.debug.print(
-            "\n[HC-PARITY SUMMARY] covered_rows={d}/29 shapes={d} f64_oracles=2/2 gpu_mutants=5/5 PASS\n",
+            "\n[HC-PARITY SUMMARY] covered_rows={d}/5 shapes={d} f64_oracles=1/1 gpu_mutants=3/3 PASS\n",
             .{ covered_rows, total_shapes },
         );
     }

@@ -25,6 +25,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const turbonax_qsa = @import("turbonax_qsa");
 const qsa_u = turbonax_qsa.qsa_unified;
+const n4 = @import("n4_sha256_fixture.zig");
 
 const HQ: u32 = 16;
 const HKV: u32 = 2;
@@ -211,96 +212,11 @@ test "gpu-qsa-unified-parity: QsaDecodeMergeGateCore 0-ULP vs QsaDecodeMerge + G
         fillBf16Prng(gate_sig.hostSlice(u16).?, 0x2002 + m, 1.0);
         fillBf16Prng(q_proj.hostSlice(u16).?, 0x3003 + m, 2.5);
 
-        const ref_bf16 = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
-        const ref_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
         const got_bf16 = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
         const got_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-
-        if (m <= qsa_u.MAX_VERIFY_ROWS) {
-            const attn_mid = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(m), @intCast(HD) }, .bfloat16);
-            // Reference Dispatch 1: existing `QsaDecodeMerge` (`M=1` or `Batched`)
-            if (m == 1) {
-                var pacc3 = try qs.Tensor.initContiguous(pacc.mtlBuf(), pacc.byteOffset(), pacc.hostPtr(), &.{ @intCast(HQ), @intCast(ns), @intCast(HD) }, .float32);
-                pacc3.owner = pacc.owner;
-                var pml3 = try qs.Tensor.initContiguous(pml.mtlBuf(), pml.byteOffset(), pml.hostPtr(), &.{ @intCast(HQ), @intCast(ns), 2 }, .float32);
-                pml3.owner = pml.owner;
-                const kv_len: u32 = if (ns == 64) 2048 else 2049;
-                const plan = try turbonax_qsa.QsaDecodeSplitPlan.init(kv_len, 512, 4);
-                _ = try turbonax_qsa.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{
-                    .pacc = pacc3,
-                    .pml = pml3,
-                    .out = attn_mid,
-                    .plan = plan,
-                });
-            } else {
-                const bplan = try turbonax_qsa.QsaDecodeBatchedSplitPlan.init(2049, m, 512, 4);
-                _ = try turbonax_qsa.encodeDecodeMergeBatched(ctx.dev, &ctx.pipelines, &enc, .{
-                    .pacc = pacc,
-                    .pml = pml,
-                    .out = attn_mid,
-                    .plan = bplan,
-                });
-            }
-            enc.memoryBarrierBuffers();
-
-            // Reference Dispatch 2: existing standalone epilogues
-            _ = try turbonax_qsa.encodeOq4eAttnGateMul(ctx.dev, &ctx.pipelines, &enc, .{
-                .attn_out = attn_mid,
-                .gate_sig = gate_sig,
-                .out = ref_bf16,
-            });
-            _ = try turbonax_qsa.encodeAttnGateMulRot(ctx.dev, &ctx.pipelines, &enc, .{
-                .attn_out = attn_mid,
-                .q_proj = q_proj,
-                .x_rot = ref_rot,
-            });
-        } else {
-            // For sliced M = 9, 12, 16: reference via M=1 `encodeDecodeMerge` + `GateMul` per row `r`,
-            // simultaneously proving 0-ULP parity and Rule 1 row-invariance across slices!
-            const attn_mid1 = try arena.allocTensor(&.{ 1, @intCast(HQ), 1, @intCast(HD) }, .bfloat16);
-            const plan1 = try turbonax_qsa.QsaDecodeSplitPlan.init(2049, 512, 4);
-            for (0..m) |r| {
-                if (r > 0) enc.memoryBarrierBuffers();
-                const pacc_off = r * HQ * ns * HD * @sizeOf(f32);
-                const pml_off = r * HQ * ns * 2 * @sizeOf(f32);
-                const gs_off = r * OUT_DIM * 2;
-                const qp_off = r * qsa_u.JOINED_Q_STRIDE * 2;
-
-                var pacc_r = try qs.Tensor.initContiguous(pacc.mtlBuf(), pacc.byteOffset() + pacc_off, null, &.{ @intCast(HQ), @intCast(ns), @intCast(HD) }, .float32);
-                pacc_r.owner = pacc.owner;
-                var pml_r = try qs.Tensor.initContiguous(pml.mtlBuf(), pml.byteOffset() + pml_off, null, &.{ @intCast(HQ), @intCast(ns), 2 }, .float32);
-                pml_r.owner = pml.owner;
-                var gs_r = try qs.Tensor.initContiguous(gate_sig.mtlBuf(), gate_sig.byteOffset() + gs_off, null, &.{ 1, @intCast(OUT_DIM) }, .bfloat16);
-                gs_r.owner = gate_sig.owner;
-                var qp_r = try qs.Tensor.initContiguous(q_proj.mtlBuf(), q_proj.byteOffset() + qp_off, null, &.{ 1, @intCast(qsa_u.JOINED_Q_STRIDE) }, .bfloat16);
-                qp_r.owner = q_proj.owner;
-                var rb_r = try qs.Tensor.initContiguous(ref_bf16.mtlBuf(), ref_bf16.byteOffset() + gs_off, null, &.{ 1, @intCast(OUT_DIM) }, .bfloat16);
-                rb_r.owner = ref_bf16.owner;
-                var rr_r = try qs.Tensor.initContiguous(ref_rot.mtlBuf(), ref_rot.byteOffset() + gs_off, null, &.{ 1, @intCast(OUT_DIM) }, .bfloat16);
-                rr_r.owner = ref_rot.owner;
-
-                _ = try turbonax_qsa.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{
-                    .pacc = pacc_r,
-                    .pml = pml_r,
-                    .out = attn_mid1,
-                    .plan = plan1,
-                });
-                enc.memoryBarrierBuffers();
-                _ = try turbonax_qsa.encodeOq4eAttnGateMul(ctx.dev, &ctx.pipelines, &enc, .{
-                    .attn_out = attn_mid1,
-                    .gate_sig = gs_r,
-                    .out = rb_r,
-                });
-                _ = try turbonax_qsa.encodeAttnGateMulRot(ctx.dev, &ctx.pipelines, &enc, .{
-                    .attn_out = attn_mid1,
-                    .q_proj = qp_r,
-                    .x_rot = rr_r,
-                });
-            }
-        }
 
         // Unified `QsaDecodeMergeGateCore` across the 2 kept swappable stores (`.bf16`, `.fwht256_rot`)!
         _ = try qsa_u.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{
@@ -323,8 +239,8 @@ test "gpu-qsa-unified-parity: QsaDecodeMergeGateCore 0-ULP vs QsaDecodeMerge + G
         enc.end();
         _ = try cb.commitAndWait();
 
-        try expectBitsExactU16("merge_gate_bf16", ref_bf16.hostSlice(u16).?, got_bf16.hostSlice(u16).?);
-        try expectBitsExactU16("merge_gate_rot", ref_rot.hostSlice(u16).?, got_rot.hostSlice(u16).?);
+        try n4.expectSliceKeyFmt(u16, "qsa_mg_m{d}_ns{d}_bf16", .{ m, ns }, got_bf16.hostSlice(u16).?);
+        try n4.expectSliceKeyFmt(u16, "qsa_mg_m{d}_ns{d}_rot", .{ m, ns }, got_rot.hostSlice(u16).?);
     }
 }
 
@@ -348,11 +264,6 @@ test "gpu-qsa-unified-parity: AttnGateEpilogueUnifiedCore 0-ULP vs standalone bf
         fillBf16Prng(gate_sig.hostSlice(u16).?, 0x4202 + m, 1.0);
         fillBf16Prng(q_proj.hostSlice(u16).?, 0x4303 + m, 3.0);
 
-        const ref_bf16 = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
-        const ref_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
-        const ref_xq = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .int8);
-        const ref_xs = try arena.allocTensor(&.{ @intCast(HQ), @intCast(m) }, .float32);
-
         const got_bf16 = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
         const got_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
         const got_xq = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .int8);
@@ -360,22 +271,6 @@ test "gpu-qsa-unified-parity: AttnGateEpilogueUnifiedCore 0-ULP vs standalone bf
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try turbonax_qsa.encodeOq4eAttnGateMul(ctx.dev, &ctx.pipelines, &enc, .{
-            .attn_out = attn_out,
-            .gate_sig = gate_sig,
-            .out = ref_bf16,
-        });
-        _ = try turbonax_qsa.encodeAttnGateMulRot(ctx.dev, &ctx.pipelines, &enc, .{
-            .attn_out = attn_out,
-            .q_proj = q_proj,
-            .x_rot = ref_rot,
-        });
-        _ = try turbonax_qsa.encodeAttnGateMulQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
-            .attn_out = attn_out,
-            .q_proj = q_proj,
-            .xq = ref_xq,
-            .xs = ref_xs,
-        });
         _ = try qsa_u.encodeAttnGateEpilogue(ctx.dev, &ctx.pipelines, &enc, .{
             .attn_out = attn_out,
             .gate_in = gate_sig,
@@ -401,10 +296,10 @@ test "gpu-qsa-unified-parity: AttnGateEpilogueUnifiedCore 0-ULP vs standalone bf
         enc.end();
         _ = try cb.commitAndWait();
 
-        try expectBitsExactU16("gate_epi_bf16", ref_bf16.hostSlice(u16).?, got_bf16.hostSlice(u16).?);
-        try expectBitsExactU16("gate_epi_rot", ref_rot.hostSlice(u16).?, got_rot.hostSlice(u16).?);
-        try expectBitsExactI8("gate_epi_quant_xq", ref_xq.hostSlice(i8).?, got_xq.hostSlice(i8).?);
-        try expectBitsExactF32("gate_epi_quant_xs", ref_xs.hostSlice(f32).?, got_xs.hostSlice(f32).?);
+        try n4.expectSliceKeyFmt(u16, "qsa_ge_m{d}_bf16", .{m}, got_bf16.hostSlice(u16).?);
+        try n4.expectSliceKeyFmt(u16, "qsa_ge_m{d}_rot", .{m}, got_rot.hostSlice(u16).?);
+        try n4.expectSliceKeyFmt(i8, "qsa_ge_m{d}_xq", .{m}, got_xq.hostSlice(i8).?);
+        try n4.expectSliceKeyFmt(f32, "qsa_ge_m{d}_xs", .{m}, got_xs.hostSlice(f32).?);
     }
 }
 
@@ -498,30 +393,23 @@ test "gpu-qsa-unified-parity: Unified Split-K Dense SDPA 0-ULP vs oQ4e, M=1..16 
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HD)));
     const kv_max_seq: u32 = 2072;
     const max_m: u32 = 8;
-    const max_sliced_m: u32 = qsa_u.MAX_SLICED_PROMPT_M; // 16
 
     const k_cache = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(kv_max_seq), @intCast(HD) }, .bfloat16);
     const v_cache = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(kv_max_seq), @intCast(HD) }, .bfloat16);
     fillBf16Prng(k_cache.hostSlice(u16).?, 0x5202, 0.50);
     fillBf16Prng(v_cache.hostSlice(u16).?, 0x5303, 0.50);
 
-    // Reference scratch sized for M=16 (`encodeOq4eDenseSdpaGate`), and 8-row scratch for unified
-    // `encodeDenseSdpaUnified` (proving 8-row scratch suffices for sliced M=9..16!).
-    const ref_maxs = try arena.allocTensor(&.{@intCast(max_sliced_m * HQ * qsa_u.DENSE_SDPA_P2_BLOCKS)}, .float32);
-    const ref_sums = try arena.allocTensor(&.{@intCast(max_sliced_m * HQ * qsa_u.DENSE_SDPA_P2_BLOCKS)}, .float32);
-    const ref_p1_outs = try arena.allocTensor(&.{@intCast(max_sliced_m * HQ * qsa_u.DENSE_SDPA_P1_BLOCKS * HD)}, .float32);
-    const ref_p2_partials = try arena.allocTensor(&.{@intCast(max_sliced_m * HQ * qsa_u.DENSE_SDPA_P2_BLOCKS * HD)}, .bfloat16);
-
+    // 8-row scratch suffices for both direct M=1..8 and sliced M=9..16!
     const maxs = try arena.allocTensor(&.{@intCast(max_m * HQ * qsa_u.DENSE_SDPA_P2_BLOCKS)}, .float32);
     const sums = try arena.allocTensor(&.{@intCast(max_m * HQ * qsa_u.DENSE_SDPA_P2_BLOCKS)}, .float32);
     const p1_outs = try arena.allocTensor(&.{@intCast(max_m * HQ * qsa_u.DENSE_SDPA_P1_BLOCKS * HD)}, .float32);
     const p2_partials = try arena.allocTensor(&.{@intCast(max_m * HQ * qsa_u.DENSE_SDPA_P2_BLOCKS * HD)}, .bfloat16);
 
-    // Part A (B3 + F1 + M=9..16 sliced): Exact 0-ULP vs `main`'s served chains across Plan 1,
+    // Part A (B3 + F1 + M=9..16 sliced): Exact 0-ULP vs N4 legacy golden & `ops.sdpa` across Plan 1,
     // straddle (1024), and long dense (2040..2056) for `M in {1, 4, 8, 9, 12, 16}`:
-    //   - `.bf16` (oQ4e) vs `encodeOq4eDenseSdpaGate` (Plan 1 < 1024, straddle 1020/1022, Plan 2 >= 1024)
+    //   - `.bf16` (oQ4e) vs N4 legacy golden of `encodeOq4eDenseSdpaGate` (Plan 1 < 1024, straddle 1020/1022, Plan 2 >= 1024)
     //   - `.fwht256_rot` (HINT8/HINT4L) ALWAYS runs single-pass Plan 1 (32 chains, p2_partials=null),
-    //     matching `main`'s `ops.sdpa` (`qs_dense_sdpa_mlx_bf16`) + `encodeAttnGateMulRot` at 0 ULP!
+    //     matching `main`'s `ops.sdpa` (`qs_dense_sdpa_mlx_bf16`) + `encodeAttnGateEpilogue` & N4 golden at 0 ULP!
     for ([_]struct { kv_pos: u32, m: u32 }{
         .{ .kv_pos = 17, .m = 1 },
         .{ .kv_pos = 255, .m = 4 },
@@ -544,7 +432,6 @@ test "gpu-qsa-unified-parity: Unified Split-K Dense SDPA 0-ULP vs oQ4e, M=1..16 
         const q = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(tc.m), @intCast(HD) }, .bfloat16);
         const gate_sig = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(OUT_DIM) }, .bfloat16);
         const q_proj = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(qsa_u.JOINED_Q_STRIDE) }, .bfloat16);
-        const ref_out = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(OUT_DIM) }, .bfloat16);
         const ref_sdpa_bhsd = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(tc.m), @intCast(HD) }, .bfloat16);
         const got_out = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(OUT_DIM) }, .bfloat16);
         const ref_rot_main = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(OUT_DIM) }, .bfloat16);
@@ -572,21 +459,10 @@ test "gpu-qsa-unified-parity: Unified Split-K Dense SDPA 0-ULP vs oQ4e, M=1..16 
             }
         }
 
-        // Pass 1: run oQ4e reference (`encodeOq4eDenseSdpaGate`) + unified `.bf16` + HINT reference (`qs_dense_sdpa_mlx_bf16`).
+        // Pass 1: run unified `.bf16` + HINT reference (`qs_dense_sdpa_mlx_bf16`).
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            _ = try turbonax_qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
-                .queries = q,
-                .kv_k_cache = k_cache,
-                .kv_v_cache = v_cache,
-                .gate_sig = gate_sig,
-                .out = ref_out,
-                .n_keys = n_keys,
-                .scale = scale,
-                .scratch = .{ .maxs = ref_maxs, .sums = ref_sums, .p1_outs = ref_p1_outs, .p2_partials = ref_p2_partials },
-            });
-            enc.memoryBarrierBuffers();
             try encodeMainDenseSdpa(&enc, main_sdpa_pso, q, k_cache, v_cache, ref_sdpa_bhsd, tc.m, n_keys, kv_max_seq, tc.kv_pos, scale);
             enc.memoryBarrierBuffers();
             _ = try qsa_u.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
@@ -622,21 +498,23 @@ test "gpu-qsa-unified-parity: Unified Split-K Dense SDPA 0-ULP vs oQ4e, M=1..16 
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try expectBitsExactU16("dense_sdpa_u_vs_oq4e", ref_out.hostSlice(u16).?, got_out.hostSlice(u16).?);
+        try n4.expectSliceKeyFmt(u16, "qsa_sdpa_kv{d}_m{d}_bf16", .{ tc.kv_pos, tc.m }, got_out.hostSlice(u16).?);
         if (test_sep_bf16) {
-            try expectBitsExactU16("dense_sdpa_u_sep_cand_vs_oq4e", ref_out.hostSlice(u16).?, got_out_sep.?.hostSlice(u16).?);
+            try expectBitsExactU16("dense_sdpa_u_sep_cand_vs_bf16", got_out.hostSlice(u16).?, got_out_sep.?.hostSlice(u16).?);
         }
 
         // Pass 2 (B3 + F1): compare unified combine `.fwht256_rot` directly against `main`'s
-        // `ops.sdpa` (`qs_dense_sdpa_mlx_bf16`, single-pass 32-chain) + `encodeAttnGateMulRot`,
+        // `ops.sdpa` (`qs_dense_sdpa_mlx_bf16`, single-pass 32-chain) + `encodeAttnGateEpilogue` & N4 golden,
         // passing `p2_partials = null` to prove Plan 1 ONLY (for both M=1..8 and sliced M=9..16)!
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            _ = try turbonax_qsa.encodeAttnGateMulRot(ctx.dev, &ctx.pipelines, &enc, .{
+            _ = try qsa_u.encodeAttnGateEpilogue(ctx.dev, &ctx.pipelines, &enc, .{
                 .attn_out = ref_sdpa_bhsd,
-                .q_proj = q_proj,
+                .gate_in = q_proj,
                 .x_rot = ref_rot_main,
+                .epilogue = .fwht256_rot,
+                .gate_mode = .raw_exact_exp,
             });
             _ = try qsa_u.encodeAttnGateEpilogue(ctx.dev, &ctx.pipelines, &enc, .{
                 .attn_out = ref_sdpa_bhsd,
@@ -694,6 +572,7 @@ test "gpu-qsa-unified-parity: Unified Split-K Dense SDPA 0-ULP vs oQ4e, M=1..16 
             _ = try cb.commitAndWait();
         }
         try expectBitsExactU16("dense_sdpa_u_fwht_rot_vs_main", ref_rot_main.hostSlice(u16).?, got_rot_u.hostSlice(u16).?);
+        try n4.expectSliceKeyFmt(u16, "qsa_sdpa_kv{d}_m{d}_rot", .{ tc.kv_pos, tc.m }, got_rot_u.hostSlice(u16).?);
         try expectBitsExactU16("dense_sdpa_u_fwht_rot_pregated", ref_rot_pg.hostSlice(u16).?, got_rot_pg.hostSlice(u16).?);
         if (test_sep_rot) {
             try expectBitsExactU16("dense_sdpa_u_sep_rot_vs_main", ref_rot_main.hostSlice(u16).?, got_rot_sep.?.hostSlice(u16).?);
@@ -1090,6 +969,8 @@ test "gpu-qsa-unified-parity: F2 branching tree M=8 (sep_cand) vs plain M=1 comp
 
         // Verify EVERY branching row r in 0..7 against plain M=1 sequential decode of its exact
         // compacted root-to-node branch at EXACT 0 ULP!
+        var f2_bf16_stream: n4.Stream = .{};
+        var f2_rot_stream: n4.Stream = .{};
         for (0..m_rows) |r| {
             const mask = branch_masks[r];
             var branch_len: u32 = 0;
@@ -1117,33 +998,43 @@ test "gpu-qsa-unified-parity: F2 branching tree M=8 (sep_cand) vs plain M=1 comp
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             if (test_bf16_p1) {
-                _ = try turbonax_qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+                _ = try qsa_u.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
                     .queries = q_one,
                     .kv_k_cache = k_compact,
                     .kv_v_cache = v_compact,
-                    .gate_sig = gate_sig_one,
+                    .gate_in = gate_sig_one,
                     .out = ref_bf16_one,
                     .n_keys = branch_n_keys,
                     .scale = scale,
+                    .epilogue = .bf16,
+                    .gate_mode = .pre_sigmoid_bf16,
                     .scratch = .{ .maxs = maxs, .sums = sums, .p1_outs = p1_outs, .p2_partials = p2_partials },
                 });
                 enc.memoryBarrierBuffers();
             }
             try encodeMainDenseSdpa(&enc, main_sdpa_pso, q_one, k_compact, v_compact, ref_sdpa_one, 1, branch_n_keys, kv_max_seq, branch_n_keys - 1, scale);
             enc.memoryBarrierBuffers();
-            _ = try turbonax_qsa.encodeAttnGateMulRot(ctx.dev, &ctx.pipelines, &enc, .{
+            _ = try qsa_u.encodeAttnGateEpilogue(ctx.dev, &ctx.pipelines, &enc, .{
                 .attn_out = ref_sdpa_one,
-                .q_proj = q_proj_one,
+                .gate_in = q_proj_one,
                 .x_rot = ref_rot_one,
+                .epilogue = .fwht256_rot,
+                .gate_mode = .raw_exact_exp,
             });
             enc.end();
             _ = try cb.commitAndWait();
 
             if (test_bf16_p1) {
                 try expectBitsExactU16("f2_branch_bf16_sep", ref_bf16_one.hostSlice(u16).?, got_bf16_s.hostSlice(u16).?[r * OUT_DIM .. (r + 1) * OUT_DIM]);
+                f2_bf16_stream.updateSlice(u16, ref_bf16_one.hostSlice(u16).?);
             }
             try expectBitsExactU16("f2_branch_rot_sep", ref_rot_one.hostSlice(u16).?, got_rot_s.hostSlice(u16).?[r * OUT_DIM .. (r + 1) * OUT_DIM]);
+            f2_rot_stream.updateSlice(u16, ref_rot_one.hostSlice(u16).?);
         }
+        if (test_bf16_p1) {
+            try n4.expectHexKeyFmt("qsa_f2_kv{d}_bf16", .{kv_pos}, f2_bf16_stream.finalHex());
+        }
+        try n4.expectHexKeyFmt("qsa_f2_kv{d}_rot", .{kv_pos}, f2_rot_stream.finalHex());
     }
 }
 
@@ -1176,12 +1067,6 @@ test "gpu-qsa-unified-parity: QsaAttnPrepJoinedDirectKvCore 0-ULP vs QsaAttnPrep
         fillBf16Prng(iqw.hostSlice(u16).?, 0x6404 + seed_salt, 1.0);
         fillF32Prng(angles.hostSlice(f32).?, 0x6505 + seed_salt, -1.0, 1.0);
 
-        const ref_oq = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(s), @intCast(HD) }, .bfloat16);
-        const ref_ok = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(s), @intCast(HD) }, .bfloat16);
-        const ref_ov = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(s), @intCast(HD) }, .bfloat16);
-        const ref_kraw = try arena.allocTensor(&.{ @intCast(s), @intCast(IDX_DIM) }, .bfloat16);
-        const ref_idxq = try arena.allocTensor(&.{ 1, @intCast(IDX_HEADS), @intCast(s), @intCast(IDX_DIM) }, .bfloat16);
-
         const got_oq = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(s), @intCast(HD) }, .bfloat16);
         const got_kv_k = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(kv_max_seq), @intCast(HD) }, .bfloat16);
         const got_kv_v = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(kv_max_seq), @intCast(HD) }, .bfloat16);
@@ -1192,19 +1077,6 @@ test "gpu-qsa-unified-parity: QsaAttnPrepJoinedDirectKvCore 0-ULP vs QsaAttnPrep
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try turbonax_qsa.encodeAttnPrepJoinedKrawIdxQ(ctx.dev, &ctx.pipelines, &enc, .{
-            .j_all = j_all,
-            .qw = qw,
-            .kw = kw,
-            .iqw = iqw,
-            .angles = angles,
-            .oq = ref_oq,
-            .ok = ref_ok,
-            .ov = ref_ov,
-            .ok_raw = ref_kraw,
-            .oq_idx = ref_idxq,
-            .eps = 1e-6,
-        });
         _ = try qsa_u.encodeAttnPrepJoinedDirectKv(ctx.dev, &ctx.pipelines, &enc, .{
             .j_all = j_all,
             .qw = qw,
@@ -1222,19 +1094,28 @@ test "gpu-qsa-unified-parity: QsaAttnPrepJoinedDirectKvCore 0-ULP vs QsaAttnPrep
         enc.end();
         _ = try cb.commitAndWait();
 
-        try expectBitsExactU16("direct_kv_oq", ref_oq.hostSlice(u16).?, got_oq.hostSlice(u16).?);
-        try expectBitsExactU16("direct_kv_kraw", ref_kraw.hostSlice(u16).?, got_kraw.hostSlice(u16).?);
-        try expectBitsExactU16("direct_kv_idxq", ref_idxq.hostSlice(u16).?, got_idxq.hostSlice(u16).?);
         const k_sl = got_kv_k.hostSlice(u16).?;
         const v_sl = got_kv_v.hostSlice(u16).?;
+        {
+            var st: n4.Stream = .{};
+            st.updateSlice(u16, got_oq.hostSlice(u16).?);
+            for (0..HKV) |hk| {
+                const got_off = (hk * kv_max_seq + kv_write_off) * HD;
+                st.updateSlice(u16, k_sl[got_off .. got_off + s * HD]);
+            }
+            for (0..HKV) |hk| {
+                const got_off = (hk * kv_max_seq + kv_write_off) * HD;
+                st.updateSlice(u16, v_sl[got_off .. got_off + s * HD]);
+            }
+            st.updateSlice(u16, got_kraw.hostSlice(u16).?);
+            st.updateSlice(u16, got_idxq.hostSlice(u16).?);
+            try n4.expectHexKeyFmt("qsa_dkv_s{d}", .{s}, st.finalHex());
+        }
         for (0..HKV) |hk| {
             const head_base = hk * kv_max_seq * HD;
-            const ref_off = hk * s * HD;
             const got_off = head_base + kv_write_off * HD;
             const end_off = head_base + (kv_write_off + s) * HD;
             const head_end = (hk + 1) * kv_max_seq * HD;
-            try expectBitsExactU16("direct_kv_k", ref_ok.hostSlice(u16).?[ref_off .. ref_off + s * HD], k_sl[got_off..end_off]);
-            try expectBitsExactU16("direct_kv_v", ref_ov.hostSlice(u16).?[ref_off .. ref_off + s * HD], v_sl[got_off..end_off]);
 
             // N2: verify `0xBEEF` canary outside `[kv_write_off, kv_write_off + s)` is 100% unmodified!
             for (k_sl[head_base..got_off]) |w| try std.testing.expectEqual(sentinel, w);
@@ -1468,53 +1349,11 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
         fillBf16Canceling(gate_sig.hostSlice(u16).?, 0xA202 + m, 4.0, 0.0625);
         fillBf16Canceling(q_proj.hostSlice(u16).?, 0xA303 + m, 4.0, 0.0625);
 
-        const ref_bf16 = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
-        const ref_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
         const got_bf16 = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
         const got_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        const attn_mid1 = try arena.allocTensor(&.{ 1, @intCast(HQ), 1, @intCast(HD) }, .bfloat16);
-        const plan1 = try turbonax_qsa.QsaDecodeSplitPlan.init(2049, 512, 4);
-        for (0..m) |r| {
-            if (r > 0) enc.memoryBarrierBuffers();
-            const pacc_off = r * HQ * ns * HD * @sizeOf(f32);
-            const pml_off = r * HQ * ns * 2 * @sizeOf(f32);
-            const gs_off = r * OUT_DIM * 2;
-            const qp_off = r * qsa_u.JOINED_Q_STRIDE * 2;
-
-            var pacc_r = try qs.Tensor.initContiguous(pacc.mtlBuf(), pacc.byteOffset() + pacc_off, null, &.{ @intCast(HQ), @intCast(ns), @intCast(HD) }, .float32);
-            pacc_r.owner = pacc.owner;
-            var pml_r = try qs.Tensor.initContiguous(pml.mtlBuf(), pml.byteOffset() + pml_off, null, &.{ @intCast(HQ), @intCast(ns), 2 }, .float32);
-            pml_r.owner = pml.owner;
-            var gs_r = try qs.Tensor.initContiguous(gate_sig.mtlBuf(), gate_sig.byteOffset() + gs_off, null, &.{ 1, @intCast(OUT_DIM) }, .bfloat16);
-            gs_r.owner = gate_sig.owner;
-            var qp_r = try qs.Tensor.initContiguous(q_proj.mtlBuf(), q_proj.byteOffset() + qp_off, null, &.{ 1, @intCast(qsa_u.JOINED_Q_STRIDE) }, .bfloat16);
-            qp_r.owner = q_proj.owner;
-            var rb_r = try qs.Tensor.initContiguous(ref_bf16.mtlBuf(), ref_bf16.byteOffset() + gs_off, null, &.{ 1, @intCast(OUT_DIM) }, .bfloat16);
-            rb_r.owner = ref_bf16.owner;
-            var rr_r = try qs.Tensor.initContiguous(ref_rot.mtlBuf(), ref_rot.byteOffset() + gs_off, null, &.{ 1, @intCast(OUT_DIM) }, .bfloat16);
-            rr_r.owner = ref_rot.owner;
-
-            _ = try turbonax_qsa.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{
-                .pacc = pacc_r,
-                .pml = pml_r,
-                .out = attn_mid1,
-                .plan = plan1,
-            });
-            enc.memoryBarrierBuffers();
-            _ = try turbonax_qsa.encodeOq4eAttnGateMul(ctx.dev, &ctx.pipelines, &enc, .{
-                .attn_out = attn_mid1,
-                .gate_sig = gs_r,
-                .out = rb_r,
-            });
-            _ = try turbonax_qsa.encodeAttnGateMulRot(ctx.dev, &ctx.pipelines, &enc, .{
-                .attn_out = attn_mid1,
-                .q_proj = qp_r,
-                .x_rot = rr_r,
-            });
-        }
         _ = try qsa_u.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{
             .pacc = pacc,
             .pml = pml,
@@ -1534,8 +1373,8 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
         enc.end();
         _ = try cb.commitAndWait();
 
-        try expectBitsExactU16("cancel_merge_gate_bf16", ref_bf16.hostSlice(u16).?, got_bf16.hostSlice(u16).?);
-        try expectBitsExactU16("cancel_merge_gate_rot", ref_rot.hostSlice(u16).?, got_rot.hostSlice(u16).?);
+        try n4.expectSliceKeyFmt(u16, "qsa_cancel_mg_m{d}_bf16", .{m}, got_bf16.hostSlice(u16).?);
+        try n4.expectSliceKeyFmt(u16, "qsa_cancel_mg_m{d}_rot", .{m}, got_rot.hostSlice(u16).?);
     }
 
     // (B) AttnGateEpilogueUnifiedCore canceling FWHT-256 terms across all 3 epilogues (`M=8, 32`)
@@ -1547,10 +1386,6 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
         fillBf16Canceling(gate_sig.hostSlice(u16).?, 0xB202 + m, 2.0, 0.03125);
         fillBf16Canceling(q_proj.hostSlice(u16).?, 0xB303 + m, 2.0, 0.03125);
 
-        const ref_bf16 = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
-        const ref_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
-        const ref_xq = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .int8);
-        const ref_xs = try arena.allocTensor(&.{ @intCast(HQ), @intCast(m) }, .float32);
         const got_bf16 = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
         const got_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
         const got_xq = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .int8);
@@ -1558,22 +1393,6 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try turbonax_qsa.encodeOq4eAttnGateMul(ctx.dev, &ctx.pipelines, &enc, .{
-            .attn_out = attn_out,
-            .gate_sig = gate_sig,
-            .out = ref_bf16,
-        });
-        _ = try turbonax_qsa.encodeAttnGateMulRot(ctx.dev, &ctx.pipelines, &enc, .{
-            .attn_out = attn_out,
-            .q_proj = q_proj,
-            .x_rot = ref_rot,
-        });
-        _ = try turbonax_qsa.encodeAttnGateMulQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
-            .attn_out = attn_out,
-            .q_proj = q_proj,
-            .xq = ref_xq,
-            .xs = ref_xs,
-        });
         _ = try qsa_u.encodeAttnGateEpilogue(ctx.dev, &ctx.pipelines, &enc, .{
             .attn_out = attn_out,
             .gate_in = gate_sig,
@@ -1599,10 +1418,10 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
         enc.end();
         _ = try cb.commitAndWait();
 
-        try expectBitsExactU16("cancel_gate_epi_bf16", ref_bf16.hostSlice(u16).?, got_bf16.hostSlice(u16).?);
-        try expectBitsExactU16("cancel_gate_epi_rot", ref_rot.hostSlice(u16).?, got_rot.hostSlice(u16).?);
-        try expectBitsExactI8("cancel_gate_epi_xq", ref_xq.hostSlice(i8).?, got_xq.hostSlice(i8).?);
-        try expectBitsExactF32("cancel_gate_epi_xs", ref_xs.hostSlice(f32).?, got_xs.hostSlice(f32).?);
+        try n4.expectSliceKeyFmt(u16, "qsa_cancel_ge_m{d}_bf16", .{m}, got_bf16.hostSlice(u16).?);
+        try n4.expectSliceKeyFmt(u16, "qsa_cancel_ge_m{d}_rot", .{m}, got_rot.hostSlice(u16).?);
+        try n4.expectSliceKeyFmt(i8, "qsa_cancel_ge_m{d}_xq", .{m}, got_xq.hostSlice(i8).?);
+        try n4.expectSliceKeyFmt(f32, "qsa_cancel_ge_m{d}_xs", .{m}, got_xs.hostSlice(f32).?);
     }
 
     // (C) Unified Split-K Dense SDPA canceling Q*K dot products & V weighted sums across
@@ -1612,18 +1431,12 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HD)));
         const kv_max_seq: u32 = 2064;
         const max_m: u32 = 8;
-        const max_sm: u32 = qsa_u.MAX_SLICED_PROMPT_M;
 
         const k_cache = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(kv_max_seq), @intCast(HD) }, .bfloat16);
         const v_cache = try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(kv_max_seq), @intCast(HD) }, .bfloat16);
         // Alternating +/- magnitudes in Q and K cancel in the D=256 dot product; alternating +/- V cancel across keys.
         fillBf16Canceling(k_cache.hostSlice(u16).?, 0xC101, 4.0, 0.0625);
         fillBf16Canceling(v_cache.hostSlice(u16).?, 0xC202, 16.0, 0.0625);
-
-        const ref_maxs = try arena.allocTensor(&.{@intCast(max_sm * HQ * qsa_u.DENSE_SDPA_P2_BLOCKS)}, .float32);
-        const ref_sums = try arena.allocTensor(&.{@intCast(max_sm * HQ * qsa_u.DENSE_SDPA_P2_BLOCKS)}, .float32);
-        const ref_p1_outs = try arena.allocTensor(&.{@intCast(max_sm * HQ * qsa_u.DENSE_SDPA_P1_BLOCKS * HD)}, .float32);
-        const ref_p2_partials = try arena.allocTensor(&.{@intCast(max_sm * HQ * qsa_u.DENSE_SDPA_P2_BLOCKS * HD)}, .bfloat16);
 
         const maxs = try arena.allocTensor(&.{@intCast(max_m * HQ * qsa_u.DENSE_SDPA_P2_BLOCKS)}, .float32);
         const sums = try arena.allocTensor(&.{@intCast(max_m * HQ * qsa_u.DENSE_SDPA_P2_BLOCKS)}, .float32);
@@ -1643,7 +1456,6 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
             fillBf16Canceling(gate_sig.hostSlice(u16).?, 0xC404 + tc.kv_pos + tc.m, 1.0, 0.03125);
             fillBf16Canceling(q_proj.hostSlice(u16).?, 0xC505 + tc.kv_pos + tc.m, 2.0, 0.03125);
 
-            const ref_out = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(OUT_DIM) }, .bfloat16);
             const got_out = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(OUT_DIM) }, .bfloat16);
             const ref_sdpa = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(tc.m), @intCast(HD) }, .bfloat16);
             const ref_rot = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(OUT_DIM) }, .bfloat16);
@@ -1651,17 +1463,6 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            _ = try turbonax_qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
-                .queries = q,
-                .kv_k_cache = k_cache,
-                .kv_v_cache = v_cache,
-                .gate_sig = gate_sig,
-                .out = ref_out,
-                .n_keys = n_keys,
-                .scale = scale,
-                .scratch = .{ .maxs = ref_maxs, .sums = ref_sums, .p1_outs = ref_p1_outs, .p2_partials = ref_p2_partials },
-            });
-            enc.memoryBarrierBuffers();
             _ = try qsa_u.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
                 .queries = q,
                 .kv_k_cache = k_cache,
@@ -1677,10 +1478,12 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
             enc.memoryBarrierBuffers();
             try encodeMainDenseSdpa(&enc, main_sdpa_pso, q, k_cache, v_cache, ref_sdpa, tc.m, n_keys, kv_max_seq, tc.kv_pos, scale);
             enc.memoryBarrierBuffers();
-            _ = try turbonax_qsa.encodeAttnGateMulRot(ctx.dev, &ctx.pipelines, &enc, .{
+            _ = try qsa_u.encodeAttnGateEpilogue(ctx.dev, &ctx.pipelines, &enc, .{
                 .attn_out = ref_sdpa,
-                .q_proj = q_proj,
+                .gate_in = q_proj,
                 .x_rot = ref_rot,
+                .epilogue = .fwht256_rot,
+                .gate_mode = .raw_exact_exp,
             });
             enc.memoryBarrierBuffers();
             _ = try qsa_u.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
@@ -1698,8 +1501,9 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
             enc.end();
             _ = try cb.commitAndWait();
 
-            try expectBitsExactU16("cancel_dense_sdpa_bf16", ref_out.hostSlice(u16).?, got_out.hostSlice(u16).?);
+            try n4.expectSliceKeyFmt(u16, "qsa_cancel_sdpa_kv{d}_m{d}_bf16", .{ tc.kv_pos, tc.m }, got_out.hostSlice(u16).?);
             try expectBitsExactU16("cancel_dense_sdpa_rot", ref_rot.hostSlice(u16).?, got_rot.hostSlice(u16).?);
+            try n4.expectSliceKeyFmt(u16, "qsa_cancel_sdpa_kv{d}_m{d}_rot", .{ tc.kv_pos, tc.m }, got_rot.hostSlice(u16).?);
         }
     }
 

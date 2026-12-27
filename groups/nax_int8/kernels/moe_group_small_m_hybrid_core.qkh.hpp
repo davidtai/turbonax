@@ -13,7 +13,7 @@
 //   - Zero stack allocas (`allocas = 0`), zero outlined helpers, `.mlx_safe`.
 //
 // Decomposed KGDAG slots (zero direct buffer accesses in core):
-//   1. `Binding::in_t`    (`RouteIndsU32Loader` from `moe_group_small_m_core.qkh.hpp`): loads `inds[p]`
+//   1. `Binding::in_t`    (`RouteIndsU32Loader`): loads `inds[p]`
 //   2. `Binding::store_t` (`RouteHybridStore`): writes `active_exp`, `exp_off`, `num_active`,
 //                         `sorted_pair`, `inv_pair`, `hot_tiles`, `hot_meta`
 
@@ -44,6 +44,25 @@ static_assert(TNX_ROUTE_HYBRID_MAX_PAIRS >= 1 && TNX_ROUTE_HYBRID_MAX_PAIRS <= 8
 static_assert(TNX_ROUTE_HYBRID_SMEM_BYTES == 16384u, "HINT4_MOE_MODE 23 SMEM must be 16384 B");
 
 namespace qs_hooks {
+
+struct RouteIndsU32Loader {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR qs_u32 kExperts = TNX_SUPPORTED_EXPERTS;
+    QS_STATIC_CONSTEXPR qs_u32 kMaxPairs = TNX_ROUTE_HYBRID_MAX_PAIRS;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_inds[(size_t)ctx.col_idx];
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint load_ind(QS_CONST_REF(Bindings) b, uint p) {
+        return b.qs__op_inds[p];
+    }
+#endif
+};
 
 struct RouteHybridStore {
     QS_STATIC_CONSTEXPR qs_u32 kTHot = TNX_ROUTE_HYBRID_T_HOT;

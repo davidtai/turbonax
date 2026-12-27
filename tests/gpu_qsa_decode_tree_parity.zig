@@ -217,6 +217,9 @@ fn runTreeParityCase(
     fillHistoryKvFast(v_hist.hostSlice(u16).?, kv_cap, blocks.hostSlice(i32).?, m_rows, p0, 0x8100 + p0 + m_rows, 0.5);
 
     const plan = try turbonax_qsa.QsaDecodeTreeSplitPlan.init(p0, m_rows, m_rows, nb_blk_limit, tree_mode, KB, RATIO);
+    const gate_ones = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(HQ * HD) }, .bfloat16);
+    @memset(gate_ones.hostSlice(u16).?, 0x3F80);
+    const out_tree_mg = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(HQ * HD) }, .bfloat16);
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -225,14 +228,15 @@ fn runTreeParityCase(
             .pacc = pacc, .pml = pml, .scale = scale, .plan = plan,
         });
         enc.memoryBarrierBuffers();
-        _ = try turbonax_qsa.encodeDecodeMergeTree(ctx.dev, &ctx.pipelines, &enc, .{
-            .pacc = pacc, .pml = pml, .out = out_tree, .plan = plan,
+        _ = try turbonax_qsa.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{
+            .pacc = pacc, .pml = pml, .gate_in = gate_ones, .out = out_tree_mg, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16,
         });
         enc.end();
         _ = try cb.commitAndWait();
     }
+    _ = out_tree;
 
-    const got_copy = try alloc.dupe(u16, out_tree.hostSlice(u16).?);
+    const got_copy = try alloc.dupe(u16, out_tree_mg.hostSlice(u16).?);
     defer alloc.free(got_copy);
 
     const k_flat_t = if (kv_cap >= p0 + m_rows) k_hist else try arena.allocTensor(&.{ 1, @intCast(HKV), @intCast(flat_cap), @intCast(HD) }, .bfloat16);
@@ -270,7 +274,7 @@ fn runTreeParityCase(
                 @memcpy(vf_all[d_off .. d_off + HD], nv_all[s_off .. s_off + HD]);
             }
         }
-        const out_bat = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(m_rows), @intCast(HD) }, .bfloat16);
+        const out_bat = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(HQ * HD) }, .bfloat16);
         const bplan = try turbonax_qsa.QsaDecodeBatchedSplitPlan.init(p0 + 1, m_rows, KB, RATIO);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -279,8 +283,8 @@ fn runTreeParityCase(
             .pacc = pacc, .pml = pml, .scale = scale, .plan = bplan,
         });
         enc.memoryBarrierBuffers();
-        _ = try turbonax_qsa.encodeDecodeMergeBatched(ctx.dev, &ctx.pipelines, &enc, .{
-            .pacc = pacc, .pml = pml, .out = out_bat, .plan = bplan,
+        _ = try turbonax_qsa.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{
+            .pacc = pacc, .pml = pml, .gate_in = gate_ones, .out = out_bat, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16,
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -361,7 +365,7 @@ fn runTreeParityCase(
 
         const exp_r = out1.hostSlice(u16).?;
         for (0..HQ) |h| {
-            const g_off = (h * m_rows + r) * HD;
+            const g_off = (r * HQ + h) * HD;
             for (0..HD) |d| {
                 if (got_copy[g_off + d] != exp_r[h * HD + d]) exact_diffs += 1;
             }
@@ -403,8 +407,10 @@ fn runLiveShaderMutant(
     const pacc = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(HQ), @intCast(NS_TREE), @intCast(HD) }, .float32);
     const pml = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(HQ), @intCast(NS_TREE), 2 }, .float32);
 
-    const out_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HQ), @intCast(m_rows), @intCast(HD) }, .bfloat16, false);
-    const out_mut = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HQ), @intCast(m_rows), @intCast(HD) }, .bfloat16, true);
+    const out_ref = try harness.allocGuardedTensor(&arena, &.{ @intCast(m_rows), @intCast(HQ * HD) }, .bfloat16, false);
+    const out_mut = try harness.allocGuardedTensor(&arena, &.{ @intCast(m_rows), @intCast(HQ * HD) }, .bfloat16, true);
+    const gate_ones = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(HQ * HD) }, .bfloat16);
+    @memset(gate_ones.hostSlice(u16).?, 0x3F80);
 
     fillBranchingAncMasks(ancb.hostSlice(u32).?, m_rows);
     fillTreeBlocksPerRow(blocks.hostSlice(i32).?, p0, m_rows, ancb.hostSlice(u32).?, tree_mode, nb_blk_limit, 0x9100 + p0, null);
@@ -427,8 +433,8 @@ fn runLiveShaderMutant(
         var enc = try cb.beginCompute();
         _ = try turbonax_qsa.encodeDecodePartsTree(ctx.dev, &ctx.pipelines, &enc, spec_ref);
         enc.memoryBarrierBuffers();
-        _ = try turbonax_qsa.encodeDecodeMergeTree(ctx.dev, &ctx.pipelines, &enc, .{
-            .pacc = pacc, .pml = pml, .out = out_ref.view, .plan = plan,
+        _ = try turbonax_qsa.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{
+            .pacc = pacc, .pml = pml, .gate_in = gate_ones, .out = out_ref.view, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16,
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -436,6 +442,7 @@ fn runLiveShaderMutant(
 
     const MutCtx = struct {
         spec: turbonax_qsa.DecodePartsTreeSpec,
+        gate_ones: qs.Tensor,
         out_v: qs.Tensor,
     };
     const bundle = turbonax_qsa.DECODE_PARTS_TREE_BUNDLE;
@@ -455,15 +462,15 @@ fn runLiveShaderMutant(
         bundle.math_mode,
         &outputs,
         &.{.{ .patch = patch, .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }} }},
-        .{ .spec = spec_ref, .out_v = out_mut.view },
+        .{ .spec = spec_ref, .gate_ones = gate_ones, .out_v = out_mut.view },
         struct {
             fn run(c: *qs.Context, pso: qs.Pipeline, u: MutCtx) !void {
                 var cb = try c.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 _ = try turbonax_qsa.encodeDecodePartsTreeWithPso(c.dev, pso, &enc, u.spec);
                 enc.memoryBarrierBuffers();
-                _ = try turbonax_qsa.encodeDecodeMergeTree(c.dev, &c.pipelines, &enc, .{
-                    .pacc = u.spec.pacc, .pml = u.spec.pml, .out = u.out_v, .plan = u.spec.plan,
+                _ = try turbonax_qsa.encodeDecodeMergeGate(c.dev, &c.pipelines, &enc, .{
+                    .pacc = u.spec.pacc, .pml = u.spec.pml, .gate_in = u.gate_ones, .out = u.out_v, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16,
                 });
                 enc.end();
                 _ = try cb.commitAndWait();
@@ -611,6 +618,9 @@ fn runM1OverlayParityCase(
     fillBf16Prng(v_hist.hostSlice(u16).?, 0xf100 + p0 + n_ovlp, 0.5);
 
     const plan = try turbonax_qsa.QsaDecodeTreeSplitPlan.init(p0, 1, n_ovlp, nb_blk_limit, true, KB, RATIO);
+    const gate_ones = try arena.allocTensor(&.{ 1, @intCast(HQ * HD) }, .bfloat16);
+    @memset(gate_ones.hostSlice(u16).?, 0x3F80);
+    const out_tree_mg = try arena.allocTensor(&.{ 1, @intCast(HQ * HD) }, .bfloat16);
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -619,14 +629,15 @@ fn runM1OverlayParityCase(
             .pacc = pacc, .pml = pml, .scale = scale, .plan = plan,
         });
         enc.memoryBarrierBuffers();
-        _ = try turbonax_qsa.encodeDecodeMergeTree(ctx.dev, &ctx.pipelines, &enc, .{
-            .pacc = pacc, .pml = pml, .out = out_tree, .plan = plan,
+        _ = try turbonax_qsa.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{
+            .pacc = pacc, .pml = pml, .gate_in = gate_ones, .out = out_tree_mg, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16,
         });
         enc.end();
         _ = try cb.commitAndWait();
     }
+    _ = out_tree;
 
-    const got_copy = try alloc.dupe(u16, out_tree.hostSlice(u16).?);
+    const got_copy = try alloc.dupe(u16, out_tree_mg.hostSlice(u16).?);
     defer alloc.free(got_copy);
 
     // Materialize concatenated `[k_hist[0..p0); nk[0..n_ovlp)]` and compare 0-ULP vs M=1 `encodeDecodeParts` + `encodeDecodeMerge`.

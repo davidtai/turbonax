@@ -1472,8 +1472,17 @@ test "hc_unified L2 contract: validates HINT8 and oQ4e across M=1..16 (128 TGs f
 }
 
 test "hc_unified TG floor: unified_tgs >= main_tgs across every (pack, stage, M in 1..8) except explicitly listed M5 Ultra weight-hoist wins" {
-    const affine_l1 = @import("affine_q8g64_l1.zig");
-    const affine_l2 = @import("affine_q8g64_l2.zig");
+    // Closed-form `main` schedule rules of the deleted legacy affine Q8-G64 L1/L2 dispatchers.
+    const mainAutoRps = struct {
+        fn get(m: u32) u32 {
+            return if (m <= 1) 1 else if (m <= 3) 2 else 4;
+        }
+    }.get;
+    const mainAutoNo = struct {
+        fn get(m: u32) u32 {
+            return if (m <= 1) 32 else if (m <= 3) 64 else 128;
+        }
+    }.get;
 
     for ([_]HcQuant{ .hint8, .q8g64 }) |quant| {
         for ([_]bool{ false, true }) |with_inj| {
@@ -1483,7 +1492,7 @@ test "hc_unified TG floor: unified_tgs >= main_tgs across every (pack, stage, M 
                 const main_l1_tgs: u32 = switch (quant) {
                     .hint8 => ugraphs.L1_HINT_TGS * m,
                     .q8g64 => blk: {
-                        const rps = affine_l1.autoRps(m);
+                        const rps = mainAutoRps(m);
                         const ndg = SUPPORTED_N_DOWN / (8 * rps);
                         break :blk SUPPORTED_HC * (ndg + @intFromBool(with_inj)) * m;
                     },
@@ -1507,7 +1516,7 @@ test "hc_unified TG floor: unified_tgs >= main_tgs across every (pack, stage, M 
                 // ── Stage L2 ──
                 const main_l2_tgs: u32 = switch (quant) {
                     .hint8 => ugraphs.L2_ID_TGS,
-                    .q8g64 => (SUPPORTED_K / affine_l2.autoNo(m)) * m,
+                    .q8g64 => (SUPPORTED_K / mainAutoNo(m)) * m,
                 };
                 const uni_l2 = l2Schedule(quant, m);
                 const uni_l2_tgs = uni_l2.totalTgs();

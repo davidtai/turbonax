@@ -17,6 +17,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const gdn = @import("turbonax_gdn");
 const harness = @import("gpu_gate_harness.zig");
+const n4 = @import("n4_sha256_fixture.zig");
 
 const HK: usize = gdn.graphs.SUPPORTED_HK; // 16
 const HV: usize = gdn.graphs.SUPPORTED_HV; // 32
@@ -215,19 +216,11 @@ test "gpu-gdn-unified-parity: norm_gate_unified 0-ULP vs bf16, rot, and quant (R
             @memcpy(zs_u16[r * ROW_DIM .. (r + 1) * ROW_DIM], qkvz_u16[src_off .. src_off + ROW_DIM]);
         }
 
-        const ref_out = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(HV), @intCast(DV) }, .bfloat16, false);
         const uni_std = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(HV), @intCast(DV) }, .bfloat16, true);
-        const uni_strided_fc = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(HV), @intCast(DV) }, .bfloat16, true);
+        const uni_strided_fc = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(HV), @intCast(DV) }, .bfloat16, false);
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{
-            .y_in = y_in,
-            .z_in = z_sliced,
-            .norm_w = norm_w,
-            .y_out = ref_out.view,
-            .eps = 1e-6,
-        });
         _ = try gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{
             .y_in = y_in,
             .z_buf = z_sliced,
@@ -248,13 +241,13 @@ test "gpu-gdn-unified-parity: norm_gate_unified 0-ULP vs bf16, rot, and quant (R
         _ = try cb.commitAndWait();
 
         const pairs = [_]harness.OutputPair{
-            .{ .name = "ng_unified_bf16.standalone", .v1 = ref_out, .v2 = uni_std },
-            .{ .name = "ng_unified_bf16.strided_qkvz_fc", .v1 = ref_out, .v2 = uni_strided_fc },
+            .{ .name = "ng_unified_bf16.strided_qkvz_fc_vs_standalone", .v1 = uni_strided_fc, .v2 = uni_std },
         };
         try harness.verifyAllOutputsExact(&pairs, "norm_gate_unified_bf16");
+        try n4.expectTensorKeyFmt("gdn_ng_bf16_m{d}", .{m}, uni_std.view);
     }
 
-    // 1B. Mode 1 (GdnOutFwht256RotStore) vs legacy encodeNormGateRot (M=1, 4, 8; joined & standalone; FC).
+    // 1B. Mode 1 (GdnOutFwht256RotStore) vs N4 legacy golden (M=1, 4, 8; joined & standalone; RT == FC).
     for ([_]usize{ 1, 4, 8 }) |m| {
         const m_i: i32 = @intCast(m);
         const joined = (m != 4);
@@ -265,20 +258,11 @@ test "gpu-gdn-unified-parity: norm_gate_unified 0-ULP vs bf16, rot, and quant (R
         fillBf16Rand(y_in.hostSlice(u16).?, 400 + m, 0.7);
         fillBf16Rand(z_buf.hostSlice(u16).?, 500 + m, 1.2);
 
-        const ref_xr = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .bfloat16, false);
-        const uni_xr = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .bfloat16, true);
+        const uni_xr = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .bfloat16, false);
         const uni_xr_fc = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .bfloat16, true);
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeNormGateRot(ctx.dev, &ctx.pipelines, &enc, .{
-            .y_in = y_in,
-            .z_buf = z_buf,
-            .norm_w = norm_w,
-            .x_rot_out = ref_xr.view,
-            .z_off = z_off,
-            .eps = 1e-6,
-        });
         _ = try gdn.encodeNormGateUnifiedRot(ctx.dev, &ctx.pipelines, &enc, .{
             .y_in = y_in,
             .z_buf = z_buf,
@@ -299,13 +283,13 @@ test "gpu-gdn-unified-parity: norm_gate_unified 0-ULP vs bf16, rot, and quant (R
         _ = try cb.commitAndWait();
 
         const pairs = [_]harness.OutputPair{
-            .{ .name = "ng_unified_rot.rt", .v1 = ref_xr, .v2 = uni_xr },
-            .{ .name = "ng_unified_rot.fc", .v1 = ref_xr, .v2 = uni_xr_fc },
+            .{ .name = "ng_unified_rot.fc_vs_rt", .v1 = uni_xr, .v2 = uni_xr_fc },
         };
         try harness.verifyAllOutputsExact(&pairs, "norm_gate_unified_rot");
+        try n4.expectTensorKeyFmt("gdn_ng_rot_m{d}", .{m}, uni_xr.view);
     }
 
-    // 1C. Mode 2 (GdnOutFwht256QuantI8Store) vs legacy encodeNormGateQuantPrefill (M=17 RPS1, M=128 RPS4, FC).
+    // 1C. Mode 2 (GdnOutFwht256QuantI8Store) vs N4 legacy golden (M=17 RPS1, M=128 RPS4, RT == FC).
     for ([_]usize{ 17, 128 }) |m| {
         const m_i: i32 = @intCast(m);
         const y_in = try arena.allocTensor(&.{ 1, m_i, @intCast(HV), @intCast(DV) }, .bfloat16);
@@ -313,22 +297,13 @@ test "gpu-gdn-unified-parity: norm_gate_unified 0-ULP vs bf16, rot, and quant (R
         fillBf16Rand(y_in.hostSlice(u16).?, 600 + m, 0.7);
         fillBf16Rand(qkvz.hostSlice(u16).?, 700 + m, 1.1);
 
-        const ref_xq = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .int8, false);
-        const ref_xs = try harness.allocGuardedTensor(&arena, &.{ @intCast(HV / 2), m_i }, .float32, false);
-        const uni_xq = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .int8, true);
-        const uni_xs = try harness.allocGuardedTensor(&arena, &.{ @intCast(HV / 2), m_i }, .float32, true);
+        const uni_xq = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .int8, false);
+        const uni_xs = try harness.allocGuardedTensor(&arena, &.{ @intCast(HV / 2), m_i }, .float32, false);
         const uni_xq_fc = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .int8, true);
         const uni_xs_fc = try harness.allocGuardedTensor(&arena, &.{ @intCast(HV / 2), m_i }, .float32, true);
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
-            .y = y_in,
-            .z_buf = qkvz,
-            .norm_w = norm_w,
-            .xq = ref_xq.view,
-            .xs = ref_xs.view,
-        });
         _ = try gdn.encodeNormGateUnifiedQuant(ctx.dev, &ctx.pipelines, &enc, .{
             .y_in = y_in,
             .z_buf = qkvz,
@@ -353,12 +328,12 @@ test "gpu-gdn-unified-parity: norm_gate_unified 0-ULP vs bf16, rot, and quant (R
         _ = try cb.commitAndWait();
 
         const pairs = [_]harness.OutputPair{
-            .{ .name = "ng_unified_quant.xq_rt", .v1 = ref_xq, .v2 = uni_xq },
-            .{ .name = "ng_unified_quant.xs_rt", .v1 = ref_xs, .v2 = uni_xs },
-            .{ .name = "ng_unified_quant.xq_fc", .v1 = ref_xq, .v2 = uni_xq_fc },
-            .{ .name = "ng_unified_quant.xs_fc", .v1 = ref_xs, .v2 = uni_xs_fc },
+            .{ .name = "ng_unified_quant.xq_fc_vs_rt", .v1 = uni_xq, .v2 = uni_xq_fc },
+            .{ .name = "ng_unified_quant.xs_fc_vs_rt", .v1 = uni_xs, .v2 = uni_xs_fc },
         };
         try harness.verifyAllOutputsExact(&pairs, "norm_gate_unified_quant");
+        try n4.expectTensorKeyFmt("gdn_ng_quant_m{d}_xq", .{m}, uni_xq.view);
+        try n4.expectTensorKeyFmt("gdn_ng_quant_m{d}_xs", .{m}, uni_xs.view);
     }
     std.debug.print("[GDN-UNIFIED] PASS GdnNormGateUnifiedCore (BF16 + strided qkvz + Rot + Quant RPS1/RPS4 + FC, 0-ULP)\n", .{});
 }
@@ -403,10 +378,6 @@ test "gpu-gdn-unified-parity: step_split4_decode_bf16 (128 TGs) 0-ULP vs Decode1
         fillBf16Rand(a_in.hostSlice(u16).?, 830 + tl, 2.0);
         fillBf16Rand(b_in.hostSlice(u16).?, 840 + tl, 1.5);
 
-        const xr_ref = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, false);
-        const co_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, false);
-        const so_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, false);
-
         const y_scr = try arena.allocTensor(&.{ tl_i, @intCast(HV), @intCast(DV) }, .bfloat16);
         const xr_new = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, true);
         const co_new = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, true);
@@ -414,25 +385,6 @@ test "gpu-gdn-unified-parity: step_split4_decode_bf16 (128 TGs) 0-ULP vs Decode1
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeDecode1DispStrided(ctx.dev, &ctx.pipelines, &enc, .{
-            .qkv = qkvz,
-            .a_in = a_in,
-            .b_in = b_in,
-            .conv_state = conv_st,
-            .state_in = state_in,
-            .conv_w = conv_w,
-            .a_log = a_log,
-            .dt_bias = dt_bias,
-            .q_scale = q_sc,
-            .k_scale = k_sc,
-            .z_buf = qkvz,
-            .norm_w = norm_w,
-            .x_rot = xr_ref.view,
-            .conv_out = co_ref.view,
-            .state_out = so_ref.view,
-            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
-            .eps = 1e-6,
-        });
         const res = try gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &enc, .{
             .step = .{
                 .qkv = qkvz,
@@ -461,12 +413,16 @@ test "gpu-gdn-unified-parity: step_split4_decode_bf16 (128 TGs) 0-ULP vs Decode1
         enc.end();
         _ = try cb.commitAndWait();
 
-        const outs = [_]harness.OutputPair{
-            .{ .name = "step_split4_dec.x_rot", .v1 = xr_ref, .v2 = xr_new },
-            .{ .name = "step_split4_dec.conv_out", .v1 = co_ref, .v2 = co_new },
-            .{ .name = "step_split4_dec.state_out", .v1 = so_ref, .v2 = so_new },
-        };
-        try harness.verifyAllOutputsExact(&outs, "step_split4_decode_bf16");
+        try harness.assertGuardTailUntouched(xr_new);
+        try harness.assertGuardTailUntouched(co_new);
+        try harness.assertGuardTailUntouched(so_new);
+        {
+            var s: n4.Stream = .{};
+            s.updateTensor(xr_new.view);
+            s.updateTensor(co_new.view);
+            s.updateTensor(so_new.view);
+            try n4.expectHexKeyFmt("gdn_dec_tl{d}", .{tl}, s.finalHex());
+        }
     }
     std.debug.print("[GDN-UNIFIED] PASS GdnStepSplit4Core DecodeLinear BF16 (128 TGs, TL=1 & TL=8, 0-ULP)\n", .{});
 }
@@ -521,12 +477,6 @@ test "gpu-gdn-unified-parity: step_split4_verify_tree & linear (128 TGs) 0-ULP v
         fillBf16Rand(qkvz.hostSlice(u16).?, 1000 + tl * 10, 0.5);
         fillBf16Rand(x_in.hostSlice(u16).?, 1001 + tl * 10, 0.4);
 
-        const xr_ref = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, false);
-        const pk_ref = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HK), @intCast(DK) }, .float32, false);
-        const pv_ref = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HV), @intCast(DV) }, .float32, false);
-        const pg_ref = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HV), 2 }, .float32, false);
-        const ci_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3 + tl_i, @intCast(C_DIM) }, .bfloat16, false);
-
         const y_scr = try arena.allocTensor(&.{ tl_i, @intCast(HV), @intCast(DV) }, .bfloat16);
         const xr_new = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, true);
         const pk_new = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HK), @intCast(DK) }, .float32, true);
@@ -554,11 +504,6 @@ test "gpu-gdn-unified-parity: step_split4_verify_tree & linear (128 TGs) 0-ULP v
                 buildBranchingParents(p_slice, tl);
             }
 
-            try xr_ref.resetSentinel();
-            try pk_ref.resetSentinel();
-            try pv_ref.resetSentinel();
-            try pg_ref.resetSentinel();
-            try ci_ref.resetSentinel();
             try xr_new.resetSentinel();
             try pk_new.resetSentinel();
             try pv_new.resetSentinel();
@@ -567,28 +512,6 @@ test "gpu-gdn-unified-parity: step_split4_verify_tree & linear (128 TGs) 0-ULP v
 
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try gdn.encodeVerify1DispTree(ctx.dev, &ctx.pipelines, &enc, .{
-                .qkv = qkvz,
-                .x_in = x_in,
-                .w_ab = w_ab,
-                .conv_state = conv_st,
-                .state_in = state_in,
-                .conv_w = conv_w,
-                .a_log = a_log,
-                .dt_bias = dt_bias,
-                .q_scale = q_sc,
-                .k_scale = k_sc,
-                .parents = parents,
-                .z_buf = qkvz,
-                .norm_w = norm_w,
-                .x_rot = xr_ref.view,
-                .pk = pk_ref.view,
-                .pv = pv_ref.view,
-                .pg = pg_ref.view,
-                .conv_in = ci_ref.view,
-                .z_off = gdn.graphs.SUPPORTED_Z_OFF,
-                .eps = 1e-6,
-            });
             const res = try gdn.encodeStepSplit4VerifyTree2Disp(ctx.dev, &ctx.pipelines, &enc, .{
                 .step = .{
                     .qkv = qkvz,
@@ -619,37 +542,32 @@ test "gpu-gdn-unified-parity: step_split4_verify_tree & linear (128 TGs) 0-ULP v
             enc.end();
             _ = try cb.commitAndWait();
 
-            const outs = [_]harness.OutputPair{
-                .{ .name = "step_split4_tree.x_rot", .v1 = xr_ref, .v2 = xr_new },
-                .{ .name = "step_split4_tree.pk", .v1 = pk_ref, .v2 = pk_new },
-                .{ .name = "step_split4_tree.pv", .v1 = pv_ref, .v2 = pv_new },
-                .{ .name = "step_split4_tree.pg", .v1 = pg_ref, .v2 = pg_new },
-                .{ .name = "step_split4_tree.conv_in", .v1 = ci_ref, .v2 = ci_new },
-            };
-            try harness.verifyAllOutputsExact(
-                &outs,
-                if (highest_bank) "step_split4_verify_tree_highest_bank" else "step_split4_verify_tree",
-            );
+            try harness.assertGuardTailUntouched(xr_new);
+            try harness.assertGuardTailUntouched(pk_new);
+            try harness.assertGuardTailUntouched(pv_new);
+            try harness.assertGuardTailUntouched(pg_new);
+            try harness.assertGuardTailUntouched(ci_new);
+            {
+                var s: n4.Stream = .{};
+                s.updateTensor(xr_new.view);
+                s.updateTensor(pk_new.view);
+                s.updateTensor(pv_new.view);
+                s.updateTensor(pg_new.view);
+                s.updateTensor(ci_new.view);
+                try n4.expectHexKeyFmt("gdn_ver_tree_tl{d}_{s}", .{ tl, if (highest_bank) "hb" else "br" }, s.finalHex());
+            }
             try std.testing.expectEqualSlices(u16, conv_snap, conv_st.hostSlice(u16).?);
             try std.testing.expectEqualSlices(u16, st_snap, state_in.hostSlice(u16).?);
         }
     }
 
-    // 3B. Linear Verify (TL = 2..8, 128 TGs vs legacy 16 TGs)
+    // 3B. Linear Verify (TL = 2..8, 128 TGs vs N4 legacy golden)
     for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |tl| {
         const tl_i: i32 = @intCast(tl);
         const qkvz = try arena.allocTensor(&.{ 1, tl_i, @intCast(gdn.graphs.SUPPORTED_QKV_STRIDE) }, .bfloat16);
         const x_in = try arena.allocTensor(&.{ 1, tl_i, @intCast(K_DIM) }, .bfloat16);
         fillBf16Rand(qkvz.hostSlice(u16).?, 1100 + tl * 10, 0.5);
         fillBf16Rand(x_in.hostSlice(u16).?, 1101 + tl * 10, 0.4);
-
-        const xr_ref = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, false);
-        const pk_ref = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HK), @intCast(DK) }, .float32, false);
-        const pv_ref = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HV), @intCast(DV) }, .float32, false);
-        const pg_ref = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HV), 2 }, .float32, false);
-        const ci_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3 + tl_i, @intCast(C_DIM) }, .bfloat16, false);
-        const co_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, false);
-        const so_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, false);
 
         const y_scr = try arena.allocTensor(&.{ tl_i, @intCast(HV), @intCast(DV) }, .bfloat16);
         const xr_new = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, true);
@@ -662,29 +580,6 @@ test "gpu-gdn-unified-parity: step_split4_verify_tree & linear (128 TGs) 0-ULP v
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeVerify1Disp(ctx.dev, &ctx.pipelines, &enc, .{
-            .qkv = qkvz,
-            .x_in = x_in,
-            .w_ab = w_ab,
-            .conv_state = conv_st,
-            .state_in = state_in,
-            .conv_w = conv_w,
-            .a_log = a_log,
-            .dt_bias = dt_bias,
-            .q_scale = q_sc,
-            .k_scale = k_sc,
-            .z_buf = qkvz,
-            .norm_w = norm_w,
-            .x_rot = xr_ref.view,
-            .pk = pk_ref.view,
-            .pv = pv_ref.view,
-            .pg = pg_ref.view,
-            .conv_in = ci_ref.view,
-            .conv_out = co_ref.view,
-            .state_out = so_ref.view,
-            .z_off = gdn.graphs.SUPPORTED_Z_OFF,
-            .eps = 1e-6,
-        });
         const res = try gdn.encodeStepSplit4VerifyLinear2Disp(ctx.dev, &ctx.pipelines, &enc, .{
             .step = .{
                 .qkv = qkvz,
@@ -716,16 +611,24 @@ test "gpu-gdn-unified-parity: step_split4_verify_tree & linear (128 TGs) 0-ULP v
         enc.end();
         _ = try cb.commitAndWait();
 
-        const outs = [_]harness.OutputPair{
-            .{ .name = "step_split4_lin.x_rot", .v1 = xr_ref, .v2 = xr_new },
-            .{ .name = "step_split4_lin.pk", .v1 = pk_ref, .v2 = pk_new },
-            .{ .name = "step_split4_lin.pv", .v1 = pv_ref, .v2 = pv_new },
-            .{ .name = "step_split4_lin.pg", .v1 = pg_ref, .v2 = pg_new },
-            .{ .name = "step_split4_lin.conv_in", .v1 = ci_ref, .v2 = ci_new },
-            .{ .name = "step_split4_lin.conv_out", .v1 = co_ref, .v2 = co_new },
-            .{ .name = "step_split4_lin.state_out", .v1 = so_ref, .v2 = so_new },
-        };
-        try harness.verifyAllOutputsExact(&outs, "step_split4_verify_linear");
+        try harness.assertGuardTailUntouched(xr_new);
+        try harness.assertGuardTailUntouched(pk_new);
+        try harness.assertGuardTailUntouched(pv_new);
+        try harness.assertGuardTailUntouched(pg_new);
+        try harness.assertGuardTailUntouched(ci_new);
+        try harness.assertGuardTailUntouched(co_new);
+        try harness.assertGuardTailUntouched(so_new);
+        {
+            var s: n4.Stream = .{};
+            s.updateTensor(xr_new.view);
+            s.updateTensor(pk_new.view);
+            s.updateTensor(pv_new.view);
+            s.updateTensor(pg_new.view);
+            s.updateTensor(ci_new.view);
+            s.updateTensor(co_new.view);
+            s.updateTensor(so_new.view);
+            try n4.expectHexKeyFmt("gdn_ver_lin_tl{d}", .{tl}, s.finalHex());
+        }
         try std.testing.expectEqualSlices(u16, conv_snap, conv_st.hostSlice(u16).?);
         try std.testing.expectEqualSlices(u16, st_snap, state_in.hostSlice(u16).?);
     }
@@ -1015,34 +918,44 @@ test "gpu-gdn-unified-parity: step_split4_verify_tree GPU mutants (wrong parent,
     const pg_mut = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HV), 2 }, .float32, true);
     const ci_mut = try harness.allocGuardedTensor(&arena, &.{ 1, 3 + tl_i, @intCast(C_DIM) }, .bfloat16, true);
 
-    // Produce legacy v1 baseline outputs once.
+    // Produce unmutated baseline outputs once and pin bit-exact against N4 legacy golden!
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeVerify1DispTree(ctx.dev, &ctx.pipelines, &enc, .{
-            .qkv = qkvz,
-            .x_in = x_in,
-            .w_ab = w_ab,
-            .conv_state = conv_st,
-            .state_in = state_in,
-            .conv_w = conv_w,
-            .a_log = a_log,
-            .dt_bias = dt_bias,
-            .q_scale = q_sc,
-            .k_scale = k_sc,
-            .parents = parents,
+        _ = try gdn.encodeStepSplit4VerifyTree2Disp(ctx.dev, &ctx.pipelines, &enc, .{
+            .step = .{
+                .qkv = qkvz,
+                .x_in = x_in,
+                .w_ab = w_ab,
+                .conv_state = conv_st,
+                .state_in = state_in,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .parents = parents,
+                .y_out = y_scr,
+                .pk = pk_ref.view,
+                .pv = pv_ref.view,
+                .pg = pg_ref.view,
+                .conv_in = ci_ref.view,
+            },
             .z_buf = qkvz,
             .norm_w = norm_w,
             .x_rot = xr_ref.view,
-            .pk = pk_ref.view,
-            .pv = pv_ref.view,
-            .pg = pg_ref.view,
-            .conv_in = ci_ref.view,
             .z_off = gdn.graphs.SUPPORTED_Z_OFF,
             .eps = 1e-6,
         });
         enc.end();
         _ = try cb.commitAndWait();
+        var s: n4.Stream = .{};
+        s.updateTensor(xr_ref.view);
+        s.updateTensor(pk_ref.view);
+        s.updateTensor(pv_ref.view);
+        s.updateTensor(pg_ref.view);
+        s.updateTensor(ci_ref.view);
+        try n4.expectHexKey("gdn_mut_tree_tl8", s.finalHex());
     }
 
     const MutCtx = struct {
@@ -1214,14 +1127,10 @@ test "gpu-gdn-unified-parity: accepted layouts (standalone qkv 8192, standalone 
         fillBf16Rand(z_sa.hostSlice(u16).?, 3110 + tl, 1.3);
         fillBf16Rand(ab_joined.hostSlice(u16).?, 3120 + tl, 2.0);
 
-        const xr_ref = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, false);
-        const co_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, false);
-        const so_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, false);
-
         const y_rt = try arena.allocTensor(&.{ tl_i, @intCast(HV), @intCast(DV) }, .bfloat16);
-        const xr_rt = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, true);
-        const co_rt = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, true);
-        const so_rt = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, true);
+        const xr_rt = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, false);
+        const co_rt = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, false);
+        const so_rt = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, false);
 
         const y_fc = try arena.allocTensor(&.{ tl_i, @intCast(HV), @intCast(DV) }, .bfloat16);
         const xr_fc = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, true);
@@ -1230,27 +1139,6 @@ test "gpu-gdn-unified-parity: accepted layouts (standalone qkv 8192, standalone 
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeDecode1DispStrided(ctx.dev, &ctx.pipelines, &enc, .{
-            .qkv = qkv_sa,
-            .a_in = ab_joined,
-            .b_in = ab_joined,
-            .conv_state = conv_st,
-            .state_in = state_in,
-            .conv_w = conv_w,
-            .a_log = a_log,
-            .dt_bias = dt_bias,
-            .q_scale = q_sc,
-            .k_scale = k_sc,
-            .z_buf = z_sa,
-            .norm_w = norm_w,
-            .x_rot = xr_ref.view,
-            .conv_out = co_ref.view,
-            .state_out = so_ref.view,
-            .a_off = gdn.graphs.SUPPORTED_A_OFF,
-            .b_off = gdn.graphs.SUPPORTED_B_OFF,
-            .z_off = 0,
-            .eps = 1e-6,
-        });
         _ = try gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &enc, .{
             .step = .{
                 .qkv = qkv_sa,
@@ -1306,14 +1194,18 @@ test "gpu-gdn-unified-parity: accepted layouts (standalone qkv 8192, standalone 
         _ = try cb.commitAndWait();
 
         const outs = [_]harness.OutputPair{
-            .{ .name = "layout_dec_rt.x_rot", .v1 = xr_ref, .v2 = xr_rt },
-            .{ .name = "layout_dec_rt.conv_out", .v1 = co_ref, .v2 = co_rt },
-            .{ .name = "layout_dec_rt.state_out", .v1 = so_ref, .v2 = so_rt },
-            .{ .name = "layout_dec_fc.x_rot", .v1 = xr_ref, .v2 = xr_fc },
-            .{ .name = "layout_dec_fc.conv_out", .v1 = co_ref, .v2 = co_fc },
-            .{ .name = "layout_dec_fc.state_out", .v1 = so_ref, .v2 = so_fc },
+            .{ .name = "layout_dec_fc_vs_rt.x_rot", .v1 = xr_rt, .v2 = xr_fc },
+            .{ .name = "layout_dec_fc_vs_rt.conv_out", .v1 = co_rt, .v2 = co_fc },
+            .{ .name = "layout_dec_fc_vs_rt.state_out", .v1 = so_rt, .v2 = so_fc },
         };
         try harness.verifyAllOutputsExact(&outs, "layout_decode_standalone_qkv_z_joined_ab");
+        {
+            var s: n4.Stream = .{};
+            s.updateTensor(xr_rt.view);
+            s.updateTensor(co_rt.view);
+            s.updateTensor(so_rt.view);
+            try n4.expectHexKeyFmt("gdn_layout_dec_tl{d}", .{tl}, s.finalHex());
+        }
     }
 
     // 6B. Linear Verify (TL = 4): standalone qkv (8192) + standalone z (4096, z_off=0).
@@ -1326,14 +1218,6 @@ test "gpu-gdn-unified-parity: accepted layouts (standalone qkv 8192, standalone 
         fillBf16Rand(z_sa.hostSlice(u16).?, 3202, 1.1);
         fillBf16Rand(x_in.hostSlice(u16).?, 3203, 0.4);
 
-        const xr_ref = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, false);
-        const pk_ref = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HK), @intCast(DK) }, .float32, false);
-        const pv_ref = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HV), @intCast(DV) }, .float32, false);
-        const pg_ref = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HV), 2 }, .float32, false);
-        const ci_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3 + tl_i, @intCast(C_DIM) }, .bfloat16, false);
-        const co_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, false);
-        const so_ref = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, false);
-
         const y_scr = try arena.allocTensor(&.{ tl_i, @intCast(HV), @intCast(DV) }, .bfloat16);
         const xr_new = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, true);
         const pk_new = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HK), @intCast(DK) }, .float32, true);
@@ -1345,29 +1229,6 @@ test "gpu-gdn-unified-parity: accepted layouts (standalone qkv 8192, standalone 
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeVerify1Disp(ctx.dev, &ctx.pipelines, &enc, .{
-            .qkv = qkv_sa,
-            .x_in = x_in,
-            .w_ab = w_ab,
-            .conv_state = conv_st,
-            .state_in = state_in,
-            .conv_w = conv_w,
-            .a_log = a_log,
-            .dt_bias = dt_bias,
-            .q_scale = q_sc,
-            .k_scale = k_sc,
-            .z_buf = z_sa,
-            .norm_w = norm_w,
-            .x_rot = xr_ref.view,
-            .pk = pk_ref.view,
-            .pv = pv_ref.view,
-            .pg = pg_ref.view,
-            .conv_in = ci_ref.view,
-            .conv_out = co_ref.view,
-            .state_out = so_ref.view,
-            .z_off = 0,
-            .eps = 1e-6,
-        });
         _ = try gdn.encodeStepSplit4VerifyLinear2Disp(ctx.dev, &ctx.pipelines, &enc, .{
             .step = .{
                 .qkv = qkv_sa,
@@ -1397,16 +1258,24 @@ test "gpu-gdn-unified-parity: accepted layouts (standalone qkv 8192, standalone 
         enc.end();
         _ = try cb.commitAndWait();
 
-        const outs = [_]harness.OutputPair{
-            .{ .name = "layout_ver_lin.x_rot", .v1 = xr_ref, .v2 = xr_new },
-            .{ .name = "layout_ver_lin.pk", .v1 = pk_ref, .v2 = pk_new },
-            .{ .name = "layout_ver_lin.pv", .v1 = pv_ref, .v2 = pv_new },
-            .{ .name = "layout_ver_lin.pg", .v1 = pg_ref, .v2 = pg_new },
-            .{ .name = "layout_ver_lin.conv_in", .v1 = ci_ref, .v2 = ci_new },
-            .{ .name = "layout_ver_lin.conv_out", .v1 = co_ref, .v2 = co_new },
-            .{ .name = "layout_ver_lin.state_out", .v1 = so_ref, .v2 = so_new },
-        };
-        try harness.verifyAllOutputsExact(&outs, "layout_verify_linear_standalone_qkv_z");
+        try harness.assertGuardTailUntouched(xr_new);
+        try harness.assertGuardTailUntouched(pk_new);
+        try harness.assertGuardTailUntouched(pv_new);
+        try harness.assertGuardTailUntouched(pg_new);
+        try harness.assertGuardTailUntouched(ci_new);
+        try harness.assertGuardTailUntouched(co_new);
+        try harness.assertGuardTailUntouched(so_new);
+        {
+            var s: n4.Stream = .{};
+            s.updateTensor(xr_new.view);
+            s.updateTensor(pk_new.view);
+            s.updateTensor(pv_new.view);
+            s.updateTensor(pg_new.view);
+            s.updateTensor(ci_new.view);
+            s.updateTensor(co_new.view);
+            s.updateTensor(so_new.view);
+            try n4.expectHexKey("gdn_layout_ver_lin_tl4", s.finalHex());
+        }
     }
 
     // 6C. Tree Verify (TL = 8, highest-bank topology): standalone qkv (8192) + standalone z (4096, z_off=0).
@@ -1422,12 +1291,6 @@ test "gpu-gdn-unified-parity: accepted layouts (standalone qkv 8192, standalone 
         fillBf16Rand(x_in.hostSlice(u16).?, 3303, 0.4);
         buildHighestBankParents(parents.hostSlice(i32).?, tl);
 
-        const xr_ref = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, false);
-        const pk_ref = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HK), @intCast(DK) }, .float32, false);
-        const pv_ref = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HV), @intCast(DV) }, .float32, false);
-        const pg_ref = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HV), 2 }, .float32, false);
-        const ci_ref = try harness.allocGuardedTensor(&arena, &.{ 1, 3 + tl_i, @intCast(C_DIM) }, .bfloat16, false);
-
         const y_scr = try arena.allocTensor(&.{ tl_i, @intCast(HV), @intCast(DV) }, .bfloat16);
         const xr_new = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, true);
         const pk_new = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HK), @intCast(DK) }, .float32, true);
@@ -1437,28 +1300,6 @@ test "gpu-gdn-unified-parity: accepted layouts (standalone qkv 8192, standalone 
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeVerify1DispTree(ctx.dev, &ctx.pipelines, &enc, .{
-            .qkv = qkv_sa,
-            .x_in = x_in,
-            .w_ab = w_ab,
-            .conv_state = conv_st,
-            .state_in = state_in,
-            .conv_w = conv_w,
-            .a_log = a_log,
-            .dt_bias = dt_bias,
-            .q_scale = q_sc,
-            .k_scale = k_sc,
-            .parents = parents,
-            .z_buf = z_sa,
-            .norm_w = norm_w,
-            .x_rot = xr_ref.view,
-            .pk = pk_ref.view,
-            .pv = pv_ref.view,
-            .pg = pg_ref.view,
-            .conv_in = ci_ref.view,
-            .z_off = 0,
-            .eps = 1e-6,
-        });
         _ = try gdn.encodeStepSplit4VerifyTree2Disp(ctx.dev, &ctx.pipelines, &enc, .{
             .step = .{
                 .qkv = qkv_sa,
@@ -1487,49 +1328,37 @@ test "gpu-gdn-unified-parity: accepted layouts (standalone qkv 8192, standalone 
         enc.end();
         _ = try cb.commitAndWait();
 
-        const outs = [_]harness.OutputPair{
-            .{ .name = "layout_ver_tree.x_rot", .v1 = xr_ref, .v2 = xr_new },
-            .{ .name = "layout_ver_tree.pk", .v1 = pk_ref, .v2 = pk_new },
-            .{ .name = "layout_ver_tree.pv", .v1 = pv_ref, .v2 = pv_new },
-            .{ .name = "layout_ver_tree.pg", .v1 = pg_ref, .v2 = pg_new },
-            .{ .name = "layout_ver_tree.conv_in", .v1 = ci_ref, .v2 = ci_new },
-        };
-        try harness.verifyAllOutputsExact(&outs, "layout_verify_tree_standalone_qkv_z");
+        try harness.assertGuardTailUntouched(xr_new);
+        try harness.assertGuardTailUntouched(pk_new);
+        try harness.assertGuardTailUntouched(pv_new);
+        try harness.assertGuardTailUntouched(pg_new);
+        try harness.assertGuardTailUntouched(ci_new);
+        {
+            var s: n4.Stream = .{};
+            s.updateTensor(xr_new.view);
+            s.updateTensor(pk_new.view);
+            s.updateTensor(pv_new.view);
+            s.updateTensor(pg_new.view);
+            s.updateTensor(ci_new.view);
+            try n4.expectHexKey("gdn_layout_ver_tree_tl8", s.finalHex());
+        }
     }
 
-    // 6D. QuantI8 (M=17 RPS1, M=128 RPS4; RT & FC): standalone z (4096, z_off=0) vs legacy encodeNormGateQuantPrefill.
+    // 6D. QuantI8 (M=17 RPS1, M=128 RPS4; RT & FC): standalone z (4096, z_off=0) vs N4 legacy golden.
     for ([_]usize{ 17, 128 }) |m| {
         const m_i: i32 = @intCast(m);
         const y_in = try arena.allocTensor(&.{ 1, m_i, @intCast(HV), @intCast(DV) }, .bfloat16);
         const z_sa = try arena.allocTensor(&.{ 1, m_i, @intCast(ROW_DIM) }, .bfloat16);
-        const qkvz_ref = try arena.allocTensor(&.{ 1, m_i, @intCast(gdn.graphs.SUPPORTED_Z_STRIDE) }, .bfloat16);
         fillBf16Rand(y_in.hostSlice(u16).?, 3400 + m, 0.7);
         fillBf16Rand(z_sa.hostSlice(u16).?, 3500 + m, 1.1);
-        fillBf16Rand(qkvz_ref.hostSlice(u16).?, 3550 + m, 0.3);
-        // Copy standalone z_sa into qkvz_ref[8192..12288] so legacy encodeNormGateQuantPrefill reads identical z.
-        const z_u16 = z_sa.hostSlice(u16).?;
-        const qkvz_u16 = qkvz_ref.hostSlice(u16).?;
-        for (0..m) |r| {
-            const dst_off = r * gdn.graphs.SUPPORTED_Z_STRIDE + gdn.graphs.SUPPORTED_Z_OFF;
-            @memcpy(qkvz_u16[dst_off .. dst_off + ROW_DIM], z_u16[r * ROW_DIM .. (r + 1) * ROW_DIM]);
-        }
 
-        const ref_xq = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .int8, false);
-        const ref_xs = try harness.allocGuardedTensor(&arena, &.{ @intCast(HV / 2), m_i }, .float32, false);
-        const uni_xq = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .int8, true);
-        const uni_xs = try harness.allocGuardedTensor(&arena, &.{ @intCast(HV / 2), m_i }, .float32, true);
+        const uni_xq = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .int8, false);
+        const uni_xs = try harness.allocGuardedTensor(&arena, &.{ @intCast(HV / 2), m_i }, .float32, false);
         const uni_xq_fc = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .int8, true);
         const uni_xs_fc = try harness.allocGuardedTensor(&arena, &.{ @intCast(HV / 2), m_i }, .float32, true);
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
-            .y = y_in,
-            .z_buf = qkvz_ref,
-            .norm_w = norm_w,
-            .xq = ref_xq.view,
-            .xs = ref_xs.view,
-        });
         _ = try gdn.encodeNormGateUnifiedQuant(ctx.dev, &ctx.pipelines, &enc, .{
             .y_in = y_in,
             .z_buf = z_sa,
@@ -1554,12 +1383,12 @@ test "gpu-gdn-unified-parity: accepted layouts (standalone qkv 8192, standalone 
         _ = try cb.commitAndWait();
 
         const pairs = [_]harness.OutputPair{
-            .{ .name = "layout_quant_sa_z.xq_rt", .v1 = ref_xq, .v2 = uni_xq },
-            .{ .name = "layout_quant_sa_z.xs_rt", .v1 = ref_xs, .v2 = uni_xs },
-            .{ .name = "layout_quant_sa_z.xq_fc", .v1 = ref_xq, .v2 = uni_xq_fc },
-            .{ .name = "layout_quant_sa_z.xs_fc", .v1 = ref_xs, .v2 = uni_xs_fc },
+            .{ .name = "layout_quant_sa_z.xq_fc_vs_rt", .v1 = uni_xq, .v2 = uni_xq_fc },
+            .{ .name = "layout_quant_sa_z.xs_fc_vs_rt", .v1 = uni_xs, .v2 = uni_xs_fc },
         };
         try harness.verifyAllOutputsExact(&pairs, "layout_quant_standalone_z");
+        try n4.expectTensorKeyFmt("gdn_layout_quant_m{d}_xq", .{m}, uni_xq.view);
+        try n4.expectTensorKeyFmt("gdn_layout_quant_m{d}_xs", .{m}, uni_xs.view);
     }
     std.debug.print("[GDN-UNIFIED] PASS accepted layouts (standalone qkv 8192, standalone z 4096, joined ab 64, 0-ULP)\n", .{});
 }
@@ -1614,8 +1443,6 @@ test "gpu-gdn-unified-parity: norm_gate_unified_quant NaN/Inf rule (keeps NaN, f
         y_u16[(poisons[2].row * HV + poisons[2].blk * 2) * DV + 31] = BF16_NEG_INF;
         z_u16[poisons[3].row * gdn.graphs.SUPPORTED_Z_STRIDE + gdn.graphs.SUPPORTED_Z_OFF + (poisons[3].blk * 2) * DV + 5] = BF16_QNAN;
 
-        const ref_xq = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .int8, false);
-        const ref_xs = try harness.allocGuardedTensor(&arena, &.{ @intCast(n_blk), m_i }, .float32, false);
         const uni_xq = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .int8, true);
         const uni_xs = try harness.allocGuardedTensor(&arena, &.{ @intCast(n_blk), m_i }, .float32, true);
         const uni_xq_fc = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .int8, true);
@@ -1623,13 +1450,6 @@ test "gpu-gdn-unified-parity: norm_gate_unified_quant NaN/Inf rule (keeps NaN, f
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
-            .y = y_in,
-            .z_buf = qkvz,
-            .norm_w = norm_w,
-            .xq = ref_xq.view,
-            .xs = ref_xs.view,
-        });
         _ = try gdn.encodeNormGateUnifiedQuant(ctx.dev, &ctx.pipelines, &enc, .{
             .y_in = y_in,
             .z_buf = qkvz,
@@ -1653,20 +1473,17 @@ test "gpu-gdn-unified-parity: norm_gate_unified_quant NaN/Inf rule (keeps NaN, f
         enc.end();
         _ = try cb.commitAndWait();
 
-        try harness.assertGuardTailUntouched(ref_xq);
-        try harness.assertGuardTailUntouched(ref_xs);
         try harness.assertGuardTailUntouched(uni_xq);
         try harness.assertGuardTailUntouched(uni_xs);
         try harness.assertGuardTailUntouched(uni_xq_fc);
         try harness.assertGuardTailUntouched(uni_xs_fc);
 
-        const r_xq = ref_xq.raw.hostSlice(i8).?;
-        const r_xs = ref_xs.raw.hostSlice(f32).?;
         const u_xq = uni_xq.raw.hostSlice(i8).?;
         const u_xs = uni_xs.raw.hostSlice(f32).?;
         const f_xq = uni_xq_fc.raw.hostSlice(i8).?;
         const f_xs = uni_xs_fc.raw.hostSlice(f32).?;
 
+        var fin_stream: n4.Stream = .{};
         for (0..n_blk) |blk| {
             for (0..m) |row| {
                 const is_poisoned = blk_p: {
@@ -1692,18 +1509,18 @@ test "gpu-gdn-unified-parity: norm_gate_unified_quant NaN/Inf rule (keeps NaN, f
                         try std.testing.expect(qv != harness.SENTINEL_I8_V2);
                     }
                 } else {
-                    // All finite blocks in the same dispatch MUST match legacy at exact 0-ULP!
-                    const r_bits: u32 = @bitCast(r_xs[xs_idx]);
+                    // All finite blocks in the same dispatch MUST match N4 legacy golden & RT == FC at exact 0-ULP!
                     const u_bits: u32 = @bitCast(u_xs[xs_idx]);
                     const f_bits: u32 = @bitCast(f_xs[xs_idx]);
-                    try std.testing.expectEqual(r_bits, u_bits);
-                    try std.testing.expectEqual(r_bits, f_bits);
+                    try std.testing.expectEqual(u_bits, f_bits);
                     const q_off = row * ROW_DIM + blk * 256;
-                    try std.testing.expectEqualSlices(i8, r_xq[q_off .. q_off + 256], u_xq[q_off .. q_off + 256]);
-                    try std.testing.expectEqualSlices(i8, r_xq[q_off .. q_off + 256], f_xq[q_off .. q_off + 256]);
+                    try std.testing.expectEqualSlices(i8, u_xq[q_off .. q_off + 256], f_xq[q_off .. q_off + 256]);
+                    fin_stream.updateSlice(u32, &.{u_bits});
+                    fin_stream.updateSlice(i8, u_xq[q_off .. q_off + 256]);
                 }
             }
         }
+        try n4.expectHexKeyFmt("gdn_nan_finite_m{d}", .{m}, fin_stream.finalHex());
     }
 
     // 7B. Two +Inf entries entering FWHT-256 via `norm_w[0] = +Inf` (both heads in each 256-block
@@ -2015,21 +1832,13 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
         }
 
         if (m <= 8) {
-            const ref_bf = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(HV), @intCast(DV) }, .bfloat16, false);
             const uni_bf = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(HV), @intCast(DV) }, .bfloat16, true);
-            const ref_rot = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .bfloat16, false);
             const uni_rot = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .bfloat16, true);
 
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{
-                .y_in = y_in, .z_in = z_sl, .norm_w = norm_w, .y_out = ref_bf.view, .eps = 1e-6,
-            });
             _ = try gdn.encodeNormGateUnifiedBf16Fc(ctx.dev, &ctx.pipelines, &enc, .{
                 .y_in = y_in, .z_buf = qkvz, .norm_w = norm_w, .y_out = uni_bf.view, .z_off = gdn.graphs.SUPPORTED_Z_OFF, .eps = 1e-6,
-            });
-            _ = try gdn.encodeNormGateRot(ctx.dev, &ctx.pipelines, &enc, .{
-                .y_in = y_in, .z_buf = qkvz, .norm_w = norm_w, .x_rot_out = ref_rot.view, .z_off = gdn.graphs.SUPPORTED_Z_OFF, .eps = 1e-6,
             });
             _ = try gdn.encodeNormGateUnifiedRotFc(ctx.dev, &ctx.pipelines, &enc, .{
                 .y_in = y_in, .z_buf = qkvz, .norm_w = norm_w, .x_rot_out = uni_rot.view, .z_off = gdn.graphs.SUPPORTED_Z_OFF, .eps = 1e-6,
@@ -2037,24 +1846,18 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
             enc.end();
             _ = try cb.commitAndWait();
 
-            const pairs = [_]harness.OutputPair{
-                .{ .name = "cancel_ng.bf16", .v1 = ref_bf, .v2 = uni_bf },
-                .{ .name = "cancel_ng.rot", .v1 = ref_rot, .v2 = uni_rot },
-            };
-            try harness.verifyAllOutputsExact(&pairs, "cancel_norm_gate_bf16_rot");
+            try harness.assertGuardTailUntouched(uni_bf);
+            try harness.assertGuardTailUntouched(uni_rot);
+            try n4.expectTensorKeyFmt("gdn_cancel_ng_bf16_m{d}", .{m}, uni_bf.view);
+            try n4.expectTensorKeyFmt("gdn_cancel_ng_rot_m{d}", .{m}, uni_rot.view);
         } else {
             const y_4d = try y_in.reshape(&.{ 1, m_i, @intCast(HV), @intCast(DV) });
             const qkvz_3d = try qkvz.reshape(&.{ 1, m_i, @intCast(gdn.graphs.SUPPORTED_Z_STRIDE) });
-            const ref_xq = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .int8, false);
-            const ref_xs = try harness.allocGuardedTensor(&arena, &.{ @intCast(HV / 2), m_i }, .float32, false);
             const uni_xq = try harness.allocGuardedTensor(&arena, &.{ m_i, @intCast(ROW_DIM) }, .int8, true);
             const uni_xs = try harness.allocGuardedTensor(&arena, &.{ @intCast(HV / 2), m_i }, .float32, true);
 
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
-                .y = y_4d, .z_buf = qkvz_3d, .norm_w = norm_w, .xq = ref_xq.view, .xs = ref_xs.view,
-            });
             _ = try gdn.encodeNormGateUnifiedQuantFc(ctx.dev, &ctx.pipelines, &enc, .{
                 .y_in = y_4d, .z_buf = qkvz_3d, .norm_w = norm_w, .xq_out = uni_xq.view, .xs_out = uni_xs.view,
                 .z_off = gdn.graphs.SUPPORTED_Z_OFF, .eps = 1e-6, .floor_s = 1e-20,
@@ -2062,11 +1865,10 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
             enc.end();
             _ = try cb.commitAndWait();
 
-            const pairs = [_]harness.OutputPair{
-                .{ .name = "cancel_ng.xq", .v1 = ref_xq, .v2 = uni_xq },
-                .{ .name = "cancel_ng.xs", .v1 = ref_xs, .v2 = uni_xs },
-            };
-            try harness.verifyAllOutputsExact(&pairs, "cancel_norm_gate_quant");
+            try harness.assertGuardTailUntouched(uni_xq);
+            try harness.assertGuardTailUntouched(uni_xs);
+            try n4.expectTensorKeyFmt("gdn_cancel_ng_xq_m{d}", .{m}, uni_xq.view);
+            try n4.expectTensorKeyFmt("gdn_cancel_ng_xs_m{d}", .{m}, uni_xs.view);
         }
     }
 
@@ -2097,9 +1899,6 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
         fillBf16Rand(a_in.hostSlice(u16).?, 9410 + tl, 2.0);
         fillBf16Rand(b_in.hostSlice(u16).?, 9420 + tl, 2.0);
 
-        const ref_xr = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, false);
-        const ref_co = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, false);
-        const ref_so = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, false);
         const uni_y = try arena.allocTensor(&.{ tl_i, @intCast(HV), @intCast(DV) }, .bfloat16);
         const uni_xr = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, true);
         const uni_co = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, true);
@@ -2107,12 +1906,6 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeDecode1DispStrided(ctx.dev, &ctx.pipelines, &enc, .{
-            .qkv = qkvz, .a_in = a_in, .b_in = b_in, .conv_state = conv_st, .state_in = st_in,
-            .conv_w = conv_w, .a_log = a_log, .dt_bias = dt_bias, .q_scale = q_sc, .k_scale = k_sc,
-            .z_buf = qkvz, .norm_w = norm_w, .x_rot = ref_xr.view, .conv_out = ref_co.view, .state_out = ref_so.view,
-            .a_off = 0, .b_off = 0, .z_off = gdn.graphs.SUPPORTED_Z_OFF, .eps = 1e-6,
-        });
         _ = try gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &enc, .{
             .step = .{
                 .qkv = qkvz, .a_in = a_in, .b_in = b_in, .conv_state = conv_st, .state_in = st_in,
@@ -2125,12 +1918,16 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
         enc.end();
         _ = try cb.commitAndWait();
 
-        const pairs = [_]harness.OutputPair{
-            .{ .name = "cancel_step_dec.x_rot", .v1 = ref_xr, .v2 = uni_xr },
-            .{ .name = "cancel_step_dec.conv_out", .v1 = ref_co, .v2 = uni_co },
-            .{ .name = "cancel_step_dec.state_out", .v1 = ref_so, .v2 = uni_so },
-        };
-        try harness.verifyAllOutputsExact(&pairs, "cancel_step_split4_decode");
+        try harness.assertGuardTailUntouched(uni_xr);
+        try harness.assertGuardTailUntouched(uni_co);
+        try harness.assertGuardTailUntouched(uni_so);
+        {
+            var s: n4.Stream = .{};
+            s.updateTensor(uni_xr.view);
+            s.updateTensor(uni_co.view);
+            s.updateTensor(uni_so.view);
+            try n4.expectHexKeyFmt("gdn_cancel_dec_tl{d}", .{tl}, s.finalHex());
+        }
     }
 
     {
@@ -2139,14 +1936,6 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
         const x_in = try arena.allocTensor(&.{ 1, tl_i, @intCast(K_DIM) }, .bfloat16);
         fillBf16Canceling(qkvz.hostSlice(u16).?, 9501, 8.0, 0.02);
         fillBf16Canceling(x_in.hostSlice(u16).?, 9502, 2.0, 0.02);
-
-        const ref_xr = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, false);
-        const ref_pk = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HK), @intCast(DK) }, .float32, false);
-        const ref_pv = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HV), @intCast(DV) }, .float32, false);
-        const ref_pg = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HV), 2 }, .float32, false);
-        const ref_ci = try harness.allocGuardedTensor(&arena, &.{ 1, 3 + tl_i, @intCast(C_DIM) }, .bfloat16, false);
-        const ref_co = try harness.allocGuardedTensor(&arena, &.{ 1, 3, @intCast(C_DIM) }, .bfloat16, false);
-        const ref_so = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(HV), @intCast(DV), @intCast(DK) }, .bfloat16, false);
 
         const uni_y = try arena.allocTensor(&.{ tl_i, @intCast(HV), @intCast(DV) }, .bfloat16);
         const uni_xr = try harness.allocGuardedTensor(&arena, &.{ tl_i, @intCast(ROW_DIM) }, .bfloat16, true);
@@ -2159,14 +1948,6 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeVerify1Disp(ctx.dev, &ctx.pipelines, &enc, .{
-            .qkv = qkvz, .x_in = x_in, .w_ab = w_ab, .conv_state = conv_st, .state_in = st_in,
-            .conv_w = conv_w, .a_log = a_log, .dt_bias = dt_bias, .q_scale = q_sc, .k_scale = k_sc,
-            .z_buf = qkvz, .norm_w = norm_w, .x_rot = ref_xr.view,
-            .pk = ref_pk.view, .pv = ref_pv.view, .pg = ref_pg.view, .conv_in = ref_ci.view,
-            .conv_out = ref_co.view, .state_out = ref_so.view,
-            .z_off = gdn.graphs.SUPPORTED_Z_OFF, .eps = 1e-6,
-        });
         _ = try gdn.encodeStepSplit4VerifyLinear2Disp(ctx.dev, &ctx.pipelines, &enc, .{
             .step = .{
                 .qkv = qkvz, .x_in = x_in, .w_ab = w_ab, .conv_state = conv_st, .state_in = st_in,
@@ -2180,16 +1961,24 @@ test "gpu-gdn-unified-parity: canceling-sum 0-ULP order proof across NormGate an
         enc.end();
         _ = try cb.commitAndWait();
 
-        const pairs = [_]harness.OutputPair{
-            .{ .name = "cancel_step_ver.x_rot", .v1 = ref_xr, .v2 = uni_xr },
-            .{ .name = "cancel_step_ver.pk", .v1 = ref_pk, .v2 = uni_pk },
-            .{ .name = "cancel_step_ver.pv", .v1 = ref_pv, .v2 = uni_pv },
-            .{ .name = "cancel_step_ver.pg", .v1 = ref_pg, .v2 = uni_pg },
-            .{ .name = "cancel_step_ver.conv_in", .v1 = ref_ci, .v2 = uni_ci },
-            .{ .name = "cancel_step_ver.conv_out", .v1 = ref_co, .v2 = uni_co },
-            .{ .name = "cancel_step_ver.state_out", .v1 = ref_so, .v2 = uni_so },
-        };
-        try harness.verifyAllOutputsExact(&pairs, "cancel_step_split4_verify_linear");
+        try harness.assertGuardTailUntouched(uni_xr);
+        try harness.assertGuardTailUntouched(uni_pk);
+        try harness.assertGuardTailUntouched(uni_pv);
+        try harness.assertGuardTailUntouched(uni_pg);
+        try harness.assertGuardTailUntouched(uni_ci);
+        try harness.assertGuardTailUntouched(uni_co);
+        try harness.assertGuardTailUntouched(uni_so);
+        {
+            var s: n4.Stream = .{};
+            s.updateTensor(uni_xr.view);
+            s.updateTensor(uni_pk.view);
+            s.updateTensor(uni_pv.view);
+            s.updateTensor(uni_pg.view);
+            s.updateTensor(uni_ci.view);
+            s.updateTensor(uni_co.view);
+            s.updateTensor(uni_so.view);
+            try n4.expectHexKey("gdn_cancel_ver_lin_tl4", s.finalHex());
+        }
     }
     std.debug.print("[GDN-UNIFIED] PASS canceling-sum 0-ULP order proof (NormGate BF16/Rot/Quant + StepSplit4 Decode/VerifyLinear)\n", .{});
 }
