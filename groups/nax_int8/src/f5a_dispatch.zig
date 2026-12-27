@@ -149,7 +149,7 @@ fn checkWsHint8(wsf: op_contract.ArgFacts, fmt: rules.Hint8FormatDims, n: u32, k
 }
 
 // =============================================================================
-// 1. hint8_moe.metal mode 3 (`NaxInt8MoeCore` ext, 2 graphs: dir_bf16, map_bf16)
+// 1. hint8_moe.metal mode 3 (`NaxInt8MoeCore` ext, 1 graph: map_bf16)
 // =============================================================================
 pub const MoeCoopSpec = struct {
     fg: u32,
@@ -281,28 +281,16 @@ pub fn encodeMoeCoopWithPso(
     try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, 256);
 
     const p: g.F5aXsRowsParams = .{ .xs_rows = v.dims.xs_rows };
-    if (spec.mapped) {
-        const r0 = comptime g.MOE_COOP_TABLE[1].graph.single;
-        try enc.setTensorReadOnly(xq, comptime bufSlot(r0, "xq"));
-        try enc.setTensorReadOnly(xs, comptime bufSlot(r0, "xs"));
-        try enc.setTensorReadOnly(w, comptime bufSlot(r0, "w"));
-        try enc.setTensorReadOnly(ws, comptime bufSlot(r0, "ws"));
-        try enc.setTensorReadOnly(tiles, comptime bufSlot(r0, "tiles"));
-        try enc.setTensorReadOnly(tcount, comptime bufSlot(r0, "tcount"));
-        try enc.setTensorReadOnly(rmap_opt.?, comptime bufSlot(r0, "rmap"));
-        try enc.setTensor(y, comptime bufSlot(r0, "y"));
-        try enc.setValue(g.F5aXsRowsParams, &p, comptime paramsSlot(r0));
-    } else {
-        const r0 = comptime g.MOE_COOP_TABLE[0].graph.single;
-        try enc.setTensorReadOnly(xq, comptime bufSlot(r0, "xq"));
-        try enc.setTensorReadOnly(xs, comptime bufSlot(r0, "xs"));
-        try enc.setTensorReadOnly(w, comptime bufSlot(r0, "w"));
-        try enc.setTensorReadOnly(ws, comptime bufSlot(r0, "ws"));
-        try enc.setTensorReadOnly(tiles, comptime bufSlot(r0, "tiles"));
-        try enc.setTensorReadOnly(tcount, comptime bufSlot(r0, "tcount"));
-        try enc.setTensor(y, comptime bufSlot(r0, "y"));
-        try enc.setValue(g.F5aXsRowsParams, &p, comptime paramsSlot(r0));
-    }
+    const r0 = comptime g.MOE_COOP_TABLE[0].graph.single;
+    try enc.setTensorReadOnly(xq, comptime bufSlot(r0, "xq"));
+    try enc.setTensorReadOnly(xs, comptime bufSlot(r0, "xs"));
+    try enc.setTensorReadOnly(w, comptime bufSlot(r0, "w"));
+    try enc.setTensorReadOnly(ws, comptime bufSlot(r0, "ws"));
+    try enc.setTensorReadOnly(tiles, comptime bufSlot(r0, "tiles"));
+    try enc.setTensorReadOnly(tcount, comptime bufSlot(r0, "tcount"));
+    try enc.setTensorReadOnly(rmap_opt.?, comptime bufSlot(r0, "rmap"));
+    try enc.setTensor(y, comptime bufSlot(r0, "y"));
+    try enc.setValue(g.F5aXsRowsParams, &p, comptime paramsSlot(r0));
     const grid: [3]u32 = .{ v.dims.n / 128, v.dims.max_tiles, 1 };
     const tg: [3]u32 = .{ 256, 1, 1 };
     try enc.launchThreadgroups(v.ticket(), grid, tg);

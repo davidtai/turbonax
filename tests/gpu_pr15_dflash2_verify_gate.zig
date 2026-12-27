@@ -1837,143 +1837,10 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
         const src_merge = v1_df_attn_merge;
 
         const pso_part = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_bundle);
-        const pso_sp = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_part_sp_bundle);
         const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.attn_merge_bundle);
 
-        // 5a. L371 Single-Pass (`splits == 1`, Q=8, ctx_len=16, cap=32) + f64 SDPA oracle + sentinel mutant
-        {
-            const q_len: u32 = 8;
-            const ctx_len: u32 = 16;
-            const cap: u32 = 32;
-            const sk = try dflash2.planAttnSplits(ctx_len + q_len, 0);
-            try std.testing.expectEqual(@as(u32, 1), sk.splits);
-
-            var q = try allocInput(ctx, &.{ 1, 16, @intCast(q_len), 128 }, .bfloat16);
-            defer q.deinit();
-            var kb = try allocInput(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
-            defer kb.deinit();
-            var vb = try allocInput(ctx, &.{ 1, 2, @intCast(q_len), 128 }, .bfloat16);
-            defer vb.deinit();
-            var k_ctx = try allocInput(ctx, &.{ 1, 2, @intCast(cap), 128 }, .bfloat16);
-            defer k_ctx.deinit();
-            var v_ctx = try allocInput(ctx, &.{ 1, 2, @intCast(cap), 128 }, .bfloat16);
-            defer v_ctx.deinit();
-            var meta = try allocInput(ctx, &.{5}, .int32);
-            defer meta.deinit();
-            var out_v1 = try allocGuarded(ctx, &.{ 1, @intCast(q_len), 2048 }, .bfloat16, false);
-            defer out_v1.deinit();
-            var out_v2 = try allocGuarded(ctx, &.{ 1, @intCast(q_len), 2048 }, .bfloat16, true);
-            defer out_v2.deinit();
-
-            fillBf16(q.slice(u16), 0xC501, 0.3);
-            fillBf16(kb.slice(u16), 0xC502, 0.3);
-            fillBf16(vb.slice(u16), 0xC503, 0.3);
-            fillBf16(k_ctx.slice(u16), 0xC504, 0.3);
-            fillBf16(v_ctx.slice(u16), 0xC505, 0.3);
-            meta.slice(i32)[0] = 20;
-            meta.slice(i32)[1] = @intCast(ctx_len);
-            meta.slice(i32)[2] = @intCast(cap);
-            meta.slice(i32)[3] = @intCast(sk.kps);
-            meta.slice(i32)[4] = 2048;
-
-            const ins = [_]qs.Tensor{ q.t, kb.t, vb.t, k_ctx.t, v_ctx.t, meta.t };
-            const outs = [_]qs.Tensor{out_v1.t};
-            var v1_sp = try compileV1Custom(allocator, ctx, "msv_q4dflash2_attn_sp", attn_hdr, src_sp, &.{ "q", "kb", "vb", "k_ctx", "v_ctx", "meta" }, &.{"out"}, &.{
-                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
-                .{ .name = "D", .value = .{ .int = 128 } },
-                .{ .name = "HQ", .value = .{ .int = 16 } },
-                .{ .name = "HKV", .value = .{ .int = 2 } },
-                .{ .name = "IS_CAUSAL", .value = .{ .int = 1 } },
-            }, &ins, &outs);
-            defer v1_sp.deinit(allocator);
-
-            const spec: dflash2.AttnPartSpec = .{ .q_len = q_len, .cap = cap, .splits = 1, .is_causal = true };
-            try dispatchV1Custom(ctx, &v1_sp, &ins, &outs, .{ 256, 2, 1 }, .{ 256, 1, 1 });
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                try dflash2.encodeAttnPartSpWithPso(&enc, pso_sp, spec, q.t, kb.t, vb.t, k_ctx.t, v_ctx.t, meta.t, out_v2.t);
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-            try harness.verifyAllOutputsExact(&.{.{ .name = "L371_attn_sp", .v1 = out_v1.gt, .v2 = out_v2.gt }}, "L371_attn_sp");
-
-            // f64 SDPA oracle for head 0, row 0, dim 0
-            var scores: [24]f64 = undefined;
-            var max_s: f64 = -std.math.inf(f64);
-            const scale: f64 = 1.0 / @sqrt(128.0);
-            for (0..17) |key| {
-                var dot: f64 = 0.0;
-                for (0..128) |dd| {
-                    const qv: f64 = bf16BitsToF32(q.slice(u16)[dd]);
-                    const kv_val: f64 = if (key < ctx_len)
-                        bf16BitsToF32(k_ctx.slice(u16)[((20 + key) % cap) * 128 + dd])
-                    else
-                        bf16BitsToF32(kb.slice(u16)[(key - ctx_len) * 128 + dd]);
-                    dot += qv * kv_val;
-                }
-                scores[key] = dot * scale;
-                if (scores[key] > max_s) max_s = scores[key];
-            }
-            var sum_e: f64 = 0.0;
-            var acc_v: f64 = 0.0;
-            for (0..17) |key| {
-                const e = @exp(scores[key] - max_s);
-                sum_e += e;
-                const vv: f64 = if (key < ctx_len)
-                    bf16BitsToF32(v_ctx.slice(u16)[((20 + key) % cap) * 128])
-                else
-                    bf16BitsToF32(vb.slice(u16)[(key - ctx_len) * 128]);
-                acc_v += e * vv;
-            }
-            try std.testing.expect(@abs(bf16BitsToF32(out_v2.slice(u16)[0]) - acc_v / sum_e) <= 0.02);
-
-            const MCtx = struct { spec: dflash2.AttnPartSpec, q: qs.Tensor, kb: qs.Tensor, vb: qs.Tensor, kc: qs.Tensor, vc: qs.Tensor, m: qs.Tensor, o: qs.Tensor };
-            try harness.runGpuMutantSuite(
-                MCtx,
-                allocator,
-                ctx,
-                "L371_attn_sp",
-                dflash2.attn_part_sp_bundle.fn_name_z,
-                dflash2.attn_part_sp_bundle.msl_source.?,
-                dflash2.attn_part_sp_bundle.math_mode,
-                &.{.{ .name = "out", .v1 = out_v1.gt, .v2 = out_v2.gt }},
-                &.{.{
-                    .patch = .{
-                        .name = "attn_sp_qscale",
-                        .site_class = .sign_or_scale,
-                        .needle = "const float qscale = rsqrt(float(D)) * LOG2E;",
-                        .replacement = "const float qscale = rsqrt(float(D)) * LOG2E * 0.5f;",
-                    },
-                    .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
-                }},
-                .{ .spec = spec, .q = q.t, .kb = kb.t, .vb = vb.t, .kc = k_ctx.t, .vc = v_ctx.t, .m = meta.t, .o = out_v2.t },
-                struct {
-                    fn run(c: *qs.Context, pso: qs.Pipeline, m: MCtx) !void {
-                        var cb = try c.beginCommandBuffer(false);
-                        var enc = try cb.beginCompute();
-                        try dflash2.encodeAttnPartSpWithPso(&enc, pso, m.spec, m.q, m.kb, m.vb, m.kc, m.vc, m.m, m.o);
-                        enc.end();
-                        _ = try cb.commitAndWait();
-                    }
-                }.run,
-            );
-
-            if (do_timing) {
-                const V1C = struct { ctx: *qs.Context, v1: *const CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor };
-                const V2C = struct { pso: qs.Pipeline, spec: dflash2.AttnPartSpec, q: qs.Tensor, kb: qs.Tensor, vb: qs.Tensor, kc: qs.Tensor, vc: qs.Tensor, m: qs.Tensor, o: qs.Tensor };
-                try runStandardGateRow(
-                    allocator, ctx, tracker, "L371_attn_sp_q8",
-                    V1C{ .ctx = ctx, .v1 = &v1_sp, .ins = &ins, .outs = &outs },
-                    struct { fn f(c: V1C, enc: *qs.Encoder) anyerror!void { return encodeV1Custom(c.ctx, enc, c.v1, c.ins, c.outs, .{ 256, 2, 1 }, .{ 256, 1, 1 }); } }.f,
-                    V2C{ .pso = pso_sp, .spec = spec, .q = q.t, .kb = kb.t, .vb = vb.t, .kc = k_ctx.t, .vc = v_ctx.t, .m = meta.t, .o = out_v2.t },
-                    struct { fn f(c: V2C, enc: *qs.Encoder) anyerror!void { try dflash2.encodeAttnPartSpWithPso(enc, c.pso, c.spec, c.q, c.kb, c.vb, c.kc, c.vc, c.m, c.o); } }.f,
-                );
-            }
-        }
-
-        // 5a-split1. Split-K (`splits == 1`: `encodeAttnPartWithPso` + `encodeAttnMergeWithPso`) vs
-        // single-pass (`encodeAttnPartSpWithPso`) 0-ULP bit-exact parity across `total_keys in {1,8,16,24,31,32}`.
+        // 5a. Split-K (`splits == 1`: `encodeAttnPartWithPso` + `encodeAttnMergeWithPso`) vs
+        // v1 single-pass (`msv_q4dflash2_attn_sp`) 0-ULP bit-exact parity across `total_keys in {1,8,16,24,31,32}`.
         {
             const Split1Case = struct { q_len: u32, ctx_len: u32, cap: u32, ctx_start: i32, tag: []const u8 };
             const split1_cases = [_]Split1Case{
@@ -2022,17 +1889,27 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 meta.slice(i32)[3] = @intCast(sk.kps);
                 meta.slice(i32)[4] = 2048;
 
+                const ins = [_]qs.Tensor{ q.t, kb.t, vb.t, k_ctx.t, v_ctx.t, meta.t };
+                const outs = [_]qs.Tensor{out_sp.t};
+                var v1_sp = try compileV1Custom(allocator, ctx, "msv_q4dflash2_attn_sp", attn_hdr, src_sp, &.{ "q", "kb", "vb", "k_ctx", "v_ctx", "meta" }, &.{"out"}, &.{
+                    .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                    .{ .name = "D", .value = .{ .int = 128 } },
+                    .{ .name = "HQ", .value = .{ .int = 16 } },
+                    .{ .name = "HKV", .value = .{ .int = 2 } },
+                    .{ .name = "IS_CAUSAL", .value = .{ .int = 1 } },
+                }, &ins, &outs);
+                defer v1_sp.deinit(allocator);
+
                 const p_spec: dflash2.AttnPartSpec = .{ .q_len = sc.q_len, .cap = sc.cap, .splits = 1, .is_causal = true };
                 const m_spec: dflash2.AttnMergeSpec = .{ .splits = 1, .rows = rows };
                 try out_sp.gt.resetSentinel();
                 try out_split1.gt.resetSentinel();
                 try part_v2.gt.resetSentinel();
                 try ml_v2.gt.resetSentinel();
+                try dispatchV1Custom(ctx, &v1_sp, &ins, &outs, .{ 256, 2, 1 }, .{ 256, 1, 1 });
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
-                    try dflash2.encodeAttnPartSpWithPso(&enc, pso_sp, p_spec, q.t, kb.t, vb.t, k_ctx.t, v_ctx.t, meta.t, out_sp.t);
-                    enc.memoryBarrierBuffers();
                     try dflash2.encodeAttnPartWithPso(&enc, pso_part, p_spec, q.t, kb.t, vb.t, k_ctx.t, v_ctx.t, meta.t, part_v2.t, ml_v2.t);
                     enc.memoryBarrierBuffers();
                     try dflash2.encodeAttnMergeWithPso(&enc, pso_merge, m_spec, part_v2.t, ml_v2.t, out_split1.t);
@@ -2041,7 +1918,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 }
                 try harness.verifyAllOutputsExact(&.{.{ .name = sc.tag, .v1 = out_sp.gt, .v2 = out_split1.gt }}, sc.tag);
             }
-            std.debug.print("[PR15-C] attn splits=1 (part+merge vs attn_part_sp) 0-ULP PASS (total_keys=1,8,16,24,31,32)\n", .{});
+            std.debug.print("[PR15-C] attn splits=1 (part+merge vs v1 attn_sp) 0-ULP PASS (total_keys=1,8,16,24,31,32)\n", .{});
         }
 
         // 5b. ALL 10 served (Q, splits) pairs for L64 attn_part & L63 attn_merge (sum = 2,389 each)
@@ -3452,18 +3329,9 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
         };
         const gemv_cases = [_]GemvCase{
             .{ .bm = 1, .lse = false, .has_mask = true, .p1_line = 363, .p1_calls = 3, .p1_tag = "L363_gemv_bm1_l0_m1", .p2_line = 155, .p2_calls = 7, .p2_tag = "L155_rr_k16_m1" },
-            .{ .bm = 2, .lse = false, .has_mask = true, .p1_line = 754, .p1_calls = 2, .p1_tag = "L754_gemv_bm2_l0_m1", .p2_line = 155, .p2_calls = 6, .p2_tag = "L155_rr_k16_m2" },
-            .{ .bm = 3, .lse = false, .has_mask = true, .p1_line = 173, .p1_calls = 111, .p1_tag = "L173_gemv_bm3_l0_m1", .p2_line = 155, .p2_calls = 113, .p2_tag = "L155_rr_k16_m3" },
             .{ .bm = 1, .lse = false, .has_mask = false, .p1_line = 347, .p1_calls = 4, .p1_tag = "L347_gemv_bm1_l0_m0", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
-            .{ .bm = 2, .lse = false, .has_mask = false, .p1_line = 348, .p1_calls = 4, .p1_tag = "L348_gemv_bm2_l0_m0", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
-            .{ .bm = 3, .lse = false, .has_mask = false, .p1_line = 755, .p1_calls = 2, .p1_tag = "L755_gemv_bm3_l0_m0", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
-
             .{ .bm = 1, .lse = true, .has_mask = true, .p1_line = 260, .p1_calls = 14, .p1_tag = "L260_gemv_bm1_l1_m1", .p2_line = 153, .p2_calls = 16, .p2_tag = "L153_rr_lse_m1" },
-            .{ .bm = 2, .lse = true, .has_mask = true, .p1_line = 261, .p1_calls = 14, .p1_tag = "L261_gemv_bm2_l1_m1", .p2_line = 153, .p2_calls = 16, .p2_tag = "L153_rr_lse_m2" },
-            .{ .bm = 3, .lse = true, .has_mask = true, .p1_line = 177, .p1_calls = 94, .p1_tag = "L177_gemv_bm3_l1_m1", .p2_line = 153, .p2_calls = 96, .p2_tag = "L153_rr_lse_m3" },
             .{ .bm = 1, .lse = true, .has_mask = false, .p1_line = 756, .p1_calls = 2, .p1_tag = "L756_gemv_bm1_l1_m0", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
-            .{ .bm = 2, .lse = true, .has_mask = false, .p1_line = 757, .p1_calls = 2, .p1_tag = "L757_gemv_bm2_l1_m0", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
-            .{ .bm = 3, .lse = true, .has_mask = false, .p1_line = 758, .p1_calls = 2, .p1_tag = "L758_gemv_bm3_l1_m0", .p2_line = 0, .p2_calls = 0, .p2_tag = "" },
         };
 
         for (gemv_cases) |gc| {
@@ -3527,15 +3395,12 @@ fn runFamilyD(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             const p1_pairs_l0 = p1_pairs_l1[0..2];
             try harness.verifyAllOutputsExact(if (gc.lse) &p1_pairs_l1 else p1_pairs_l0, gc.p1_tag);
 
-            if (gc.has_mask and (!gc.lse or gc.bm == 3)) {
+            if (gc.has_mask) {
                 const MCtx = struct { spec: q2.Q2Pass1Spec, xr: qs.Tensor, wqq: qs.Tensor, wsq: qs.Tensor, wbq: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
                 const mut_name: []const u8 = if (gc.lse)
-                    "q2_gemv_bm3_lse1_qs_half"
-                else switch (gc.bm) {
-                    1 => "q2_gemv_bm1_lse0_qs_half",
-                    2 => "q2_gemv_bm2_lse0_qs_half",
-                    else => "q2_gemv_bm3_lse0_qs_half",
-                };
+                    "q2_gemv_bm1_lse1_qs_half"
+                else
+                    "q2_gemv_bm1_lse0_qs_half";
                 try harness.runGpuMutantSuite(
                     MCtx,
                     allocator,

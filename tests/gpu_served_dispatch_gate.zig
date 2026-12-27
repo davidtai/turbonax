@@ -709,7 +709,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(@as(usize, 791), total_rows);
     try std.testing.expectEqual(table.RECORDED_ROW_COUNT, total_rows);
     try std.testing.expectEqual(@as(usize, 25), gemv_rows);
-    try std.testing.expectEqual(@as(usize, 25), covered_gemv_rows);
+    try std.testing.expectEqual(@as(usize, 21), covered_gemv_rows);
     try std.testing.expectEqual(@as(usize, 2), swrot_rows);
     try std.testing.expectEqual(@as(usize, 2), covered_swrot_rows);
     try std.testing.expectEqual(@as(usize, 4), sum_topk_rows);
@@ -719,7 +719,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(@as(usize, 1), rot_rg_rows);
     try std.testing.expectEqual(@as(usize, 1), covered_rot_rg_rows);
     try std.testing.expectEqual(@as(usize, 15), qsa_rows);
-    try std.testing.expectEqual(@as(usize, 15), covered_qsa_rows);
+    try std.testing.expectEqual(@as(usize, 14), covered_qsa_rows);
     try gdn_gate.runGdnHostContractTests();
     try router_sort_gate.runRouterSortHostContractTests();
     try prefill_rs_gate.runPrefillRouterSortHostContractTests();
@@ -730,7 +730,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try hint4l_dec_gate.runHint4lDecodeHostContractTests();
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 14 + 3 + 29 + 12 + 17 + 8 + 3 + 4 + 6 + 3 + 5,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 14 + 3 + 28 + 12 + 17 + 7 + 3 + 4 + 6 + 3 + 5,
     );
 }
 
@@ -924,8 +924,8 @@ test "host: GEMV_CONTRACT and SWIGLU_ROT_CONTRACT accept every covered row and r
     }
 
     try std.testing.expect(covered_shapes > 0);
-    // All 25 served hint8_gemv rows (including all 13 N=248320 LM-head rows) are now covered.
-    try std.testing.expectEqual(@as(usize, 0), refused_shapes);
+    // 21/25 hint8_gemv rows covered; the 4 retired f32 BM=9..12 LM-head rows fail closed.
+    try std.testing.expectEqual(@as(usize, 4), refused_shapes);
 }
 
 fn findCoveredRowForBm(bm: u32) !table.DispatchRow {

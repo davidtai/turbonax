@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Package E F5a (`nax_int8` GEMV & MoE, 21 graphs) v1-vs-v2 Refusal Parity Host Test.
+//! Package E F5a (`nax_int8` GEMV & MoE, 20 graphs) v1-vs-v2 Refusal Parity Host Test.
 //!
 //! Runs v1's refusal functions (`src/w8a8/f5a_refusal.zig`, delegated by
 //! `src/w8a8/{hint8_gemv,hint8_decode}.zig`; live v1 `hint8_moe.zig` has no refusals
@@ -53,7 +53,7 @@ fn mkCase(name: []const u8, v1_why: ?[]const u8, v2_res: anytype) rg.GridOutcome
     return .{ .name = name, .v1_ok = (v1_why == null), .v2_ok = v2_ok };
 }
 
-test "refusal-parity: family 5a nax_int8 GEMV & MoE (21 caller-backed graphs) boundary grid" {
+test "refusal-parity: family 5a nax_int8 GEMV & MoE (20 caller-backed graphs) boundary grid" {
     const pd = nax_int8.f5a_dispatch;
     const rules = nax_int8.f5a_rules;
     var cases: [96]rg.GridOutcome = undefined;
@@ -72,16 +72,16 @@ test "refusal-parity: family 5a nax_int8 GEMV & MoE (21 caller-backed graphs) bo
 
     // 1. MOE_COOP (live v1 `hint8_moe.zig:coopGemmB256` has no refusal check -> v1_ok=true; v2 checks are named diffs)
     const mcoop_specs = [_]struct { name: []const u8, n: i32, k: i32, fg: i32, tiles: i32, mapped: bool, out_dt: v1.DType }{
-        .{ .name = "mcoop_fg256_ok", .n = 128, .k = 512, .fg = 256, .tiles = 1, .mapped = false, .out_dt = .bfloat16 },
+        .{ .name = "mcoop_fg256_dir_retired", .n = 128, .k = 512, .fg = 256, .tiles = 1, .mapped = false, .out_dt = .bfloat16 },
         .{ .name = "mcoop_fg256_map_ok", .n = 256, .k = 512, .fg = 256, .tiles = 2, .mapped = true, .out_dt = .bfloat16 },
         .{ .name = "mcoop_fg128_uncalled", .n = 256, .k = 256, .fg = 128, .tiles = 2, .mapped = true, .out_dt = .bfloat16 },
-        .{ .name = "mcoop_fg64_v2_refuse", .n = 128, .k = 256, .fg = 64, .tiles = 1, .mapped = false, .out_dt = .bfloat16 },
-        .{ .name = "mcoop_n64_v2_refuse", .n = 64, .k = 256, .fg = 256, .tiles = 1, .mapped = false, .out_dt = .bfloat16 },
-        .{ .name = "mcoop_k128_fg256_v2_refuse", .n = 128, .k = 128, .fg = 256, .tiles = 1, .mapped = false, .out_dt = .bfloat16 },
-        .{ .name = "mcoop_tiles_65535_ok", .n = 128, .k = 256, .fg = 256, .tiles = 65535, .mapped = false, .out_dt = .bfloat16 },
-        .{ .name = "mcoop_tiles_65536_grid_y", .n = 128, .k = 256, .fg = 256, .tiles = 65536, .mapped = false, .out_dt = .bfloat16 },
-        .{ .name = "mcoop_out_f16_uncalled", .n = 128, .k = 256, .fg = 256, .tiles = 1, .mapped = false, .out_dt = .float16 },
-        .{ .name = "mcoop_out_f32_uncalled", .n = 128, .k = 256, .fg = 256, .tiles = 1, .mapped = false, .out_dt = .float32 },
+        .{ .name = "mcoop_fg64_v2_refuse", .n = 128, .k = 256, .fg = 64, .tiles = 1, .mapped = true, .out_dt = .bfloat16 },
+        .{ .name = "mcoop_n64_v2_refuse", .n = 64, .k = 256, .fg = 256, .tiles = 1, .mapped = true, .out_dt = .bfloat16 },
+        .{ .name = "mcoop_k128_fg256_v2_refuse", .n = 128, .k = 128, .fg = 256, .tiles = 1, .mapped = true, .out_dt = .bfloat16 },
+        .{ .name = "mcoop_tiles_65535_ok", .n = 128, .k = 256, .fg = 256, .tiles = 65535, .mapped = true, .out_dt = .bfloat16 },
+        .{ .name = "mcoop_tiles_65536_grid_y", .n = 128, .k = 256, .fg = 256, .tiles = 65536, .mapped = true, .out_dt = .bfloat16 },
+        .{ .name = "mcoop_out_f16_uncalled", .n = 128, .k = 256, .fg = 256, .tiles = 1, .mapped = true, .out_dt = .float16 },
+        .{ .name = "mcoop_out_f32_uncalled", .n = 128, .k = 256, .fg = 256, .tiles = 1, .mapped = true, .out_dt = .float32 },
     };
     for (mcoop_specs) |s| {
         const kg = @divTrunc(@max(s.k, @max(s.fg, 1)), @max(s.fg, 1));
@@ -111,11 +111,11 @@ test "refusal-parity: family 5a nax_int8 GEMV & MoE (21 caller-backed graphs) bo
             .ws = makeFacts(&.{ 2, 128, 1 }, .float32, 4),
             .tiles = makeFacts(&.{ 1, 4 }, .uint32, 5),
             .tcount = makeFacts(&.{1}, .uint32, 6),
-            .rmap = null,
+            .rmap = makeFacts(&.{64}, .uint32, 7),
             .y = makeFacts(&.{ 64, 128 }, .bfloat16, 8),
         });
         cases[n] = mkCase("mcoop_unaligned_xq_offset1", null, oc.validate(&pd.MOE_COOP_CONTRACT, .metal, &f, .{
-            .fg = 256, .mapped = false, .n = 128, .k = 256, .max_tiles = 1, .xs_rows = 64,
+            .fg = 256, .mapped = true, .n = 128, .k = 256, .max_tiles = 1, .xs_rows = 64,
         }));
         n += 1;
     }
@@ -356,6 +356,7 @@ test "refusal-parity: family 5a nax_int8 GEMV & MoE (21 caller-backed graphs) bo
 
     const allowed = [_]rg.AllowedDiff{
         // Live v1 `hint8_moe.zig:coopGemmB256` and `moeGemvB256` perform no input validation; v2 enforces fail-closed contracts:
+        .{ .name = "mcoop_fg256_dir_retired", .v1_ok = true, .v2_ok = false, .reason = "direct (mapped=false) v2 graph retired; only mapped bf16 graph retained" },
         .{ .name = "mcoop_fg128_uncalled", .v1_ok = true, .v2_ok = false, .reason = "v1 coopGemmB256 always passes FG=256; FG=128 has no caller or v1 reference" },
         .{ .name = "mcoop_fg64_v2_refuse", .v1_ok = true, .v2_ok = false, .reason = "v1 coopGemmB256 has no refusal check; v2 fail-closes invalid fg!=256" },
         .{ .name = "mcoop_n64_v2_refuse", .v1_ok = true, .v2_ok = false, .reason = "v1 coopGemmB256 has no refusal check; v2 fail-closes N<128 or N%128!=0" },
@@ -390,6 +391,6 @@ test "refusal-parity: family 5a nax_int8 GEMV & MoE (21 caller-backed graphs) bo
     var frozen: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer frozen.deinit();
     try rg.writeFrozenTable(&frozen.writer, "FROZEN_F5A_V1_REFUSAL", cases[0..n]);
-    try std.testing.expect(std.mem.indexOf(u8, frozen.written(), "mcoop_fg256_ok") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frozen.written(), "mcoop_fg256_map_ok") != null);
     try std.testing.expect(std.mem.indexOf(u8, frozen.written(), "s18_m4_k2048_mode1_ok") != null);
 }

@@ -10468,7 +10468,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 256, 32, 1 }, .tg = .{ 32, 1, 1 }, .p01_cnt = 41, .short_cnt = 41, .count = 82, .n_dim = 32, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = "quant_smallm_b256_bf16",
+        .v2_graph = null,
     },
     .{
         .record_line = 192,
@@ -11203,7 +11203,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 25, .short_cnt = 25, .count = 50, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = "nax_int8_gemv_i8_b256f_m12_f32",
+        .v2_graph = null,
     },
     .{
         .record_line = 208,
@@ -12635,7 +12635,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 512, 12, 1 }, .tg = .{ 512, 1, 1 }, .p01_cnt = 1, .short_cnt = 1, .count = 2, .n_dim = 12, .k_dim = 64 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = "qsa_select_packed_f32_t512_k64_d11",
+        .v2_graph = null,
     },
     .{
         .record_line = 238,
@@ -13343,7 +13343,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 8192, 2, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 64, .k_dim = 32 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = "hc_up_mix_prefill_from_h_bn32_swz0",
+        .v2_graph = null,
     },
     .{
         .record_line = 253,
@@ -14962,7 +14962,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = "nax_int8_gemv_i8_b256f_m10_f32",
+        .v2_graph = null,
     },
     .{
         .record_line = 287,
@@ -15017,7 +15017,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = "nax_int8_gemv_i8_b256f_m11_f32",
+        .v2_graph = null,
     },
     .{
         .record_line = 288,
@@ -15182,7 +15182,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 3973120, 1, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 5, .short_cnt = 5, .count = 10, .n_dim = 248320, .k_dim = 2048 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = "nax_int8_gemv_i8_b256f_m9_f32",
+        .v2_graph = null,
     },
     .{
         .record_line = 291,

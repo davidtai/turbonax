@@ -247,15 +247,15 @@ const FormatBundleSet = struct {
     qmv_nax: qs.KernelBundle,
 };
 
-fn makeFullFormatBundles(comptime fmt: AffineFormat) FormatBundleSet {
+fn makeAlignedNFormatBundles(comptime fmt: AffineFormat) FormatBundleSet {
     return .{
         .staged = stockQmmNaxStagedBundle(fmt),
         .splitk = stockQmmNaxSplitKBundle(fmt),
-        .splitk_stock = .{ stockQmmSplitKBundle(fmt, 0), stockQmmSplitKBundle(fmt, 1) },
-        .tgp_bm64 = .{ stockQmmNaxTgpBundle(fmt, 64, 0), stockQmmNaxTgpBundle(fmt, 64, 1) },
-        .tgp_bm32 = .{ stockQmmNaxTgpBundle(fmt, 32, 0), stockQmmNaxTgpBundle(fmt, 32, 1) },
-        .qmv_fast = .{ stockQmvFastBundle(fmt, 0), stockQmvFastBundle(fmt, 1) },
-        .qmv_general = stockQmvGeneralBundle(fmt),
+        .splitk_stock = .{ null, stockQmmSplitKBundle(fmt, 1) },
+        .tgp_bm64 = .{ null, stockQmmNaxTgpBundle(fmt, 64, 1) },
+        .tgp_bm32 = .{ null, stockQmmNaxTgpBundle(fmt, 32, 1) },
+        .qmv_fast = .{ stockQmvFastBundle(fmt, 0), null },
+        .qmv_general = null,
         .qmv_wide = .{
             stockQmvWideBundle(fmt, 2),
             stockQmvWideBundle(fmt, 3),
@@ -269,16 +269,23 @@ fn makeFullFormatBundles(comptime fmt: AffineFormat) FormatBundleSet {
     };
 }
 
-const BUNDLES_Q8_G64 = makeFullFormatBundles(.{ .bits = 8, .group_size = 64 });
-const BUNDLES_Q8_G128 = makeFullFormatBundles(.{ .bits = 8, .group_size = 128 });
-const BUNDLES_Q6_G64 = makeFullFormatBundles(.{ .bits = 6, .group_size = 64 });
+const BUNDLES_Q8_G64: FormatBundleSet = blk: {
+    var b = makeAlignedNFormatBundles(.{ .bits = 8, .group_size = 64 });
+    b.splitk_stock[0] = stockQmmSplitKBundle(.{ .bits = 8, .group_size = 64 }, 0);
+    b.tgp_bm64[0] = stockQmmNaxTgpBundle(.{ .bits = 8, .group_size = 64 }, 64, 0);
+    b.tgp_bm32[0] = stockQmmNaxTgpBundle(.{ .bits = 8, .group_size = 64 }, 32, 0);
+    b.qmv_fast[1] = stockQmvFastBundle(.{ .bits = 8, .group_size = 64 }, 1);
+    break :blk b;
+};
+const BUNDLES_Q8_G128 = makeAlignedNFormatBundles(.{ .bits = 8, .group_size = 128 });
+const BUNDLES_Q6_G64 = makeAlignedNFormatBundles(.{ .bits = 6, .group_size = 64 });
 const BUNDLES_Q4_G32: FormatBundleSet = .{
     .staged = stockQmmNaxStagedBundle(.{ .bits = 4, .group_size = 32 }),
     .splitk = null,
     .splitk_stock = .{ null, null },
     .tgp_bm64 = .{ null, null },
     .tgp_bm32 = .{ null, null },
-    .qmv_fast = .{ stockQmvFastBundle(.{ .bits = 4, .group_size = 32 }, 0), stockQmvFastBundle(.{ .bits = 4, .group_size = 32 }, 1) },
+    .qmv_fast = .{ stockQmvFastBundle(.{ .bits = 4, .group_size = 32 }, 0), null },
     .qmv_general = null,
     .qmv_wide = .{ null, null, stockQmvWideBundle(.{ .bits = 4, .group_size = 32 }, 4), null, null, null, null },
     .qmv_nax = stockQmvNaxBundle(.{ .bits = 4, .group_size = 32 }),
@@ -307,7 +314,6 @@ pub fn allServedBundles() []const qs.KernelBundle {
             BUNDLES_Q8_G64.tgp_bm32[1].?,
             BUNDLES_Q8_G64.qmv_fast[0].?,
             BUNDLES_Q8_G64.qmv_fast[1].?,
-            BUNDLES_Q8_G64.qmv_general.?,
             BUNDLES_Q8_G64.qmv_wide[0].?,
             BUNDLES_Q8_G64.qmv_wide[1].?,
             BUNDLES_Q8_G64.qmv_wide[2].?,
@@ -318,15 +324,10 @@ pub fn allServedBundles() []const qs.KernelBundle {
             BUNDLES_Q8_G64.qmv_nax,
             BUNDLES_Q8_G128.staged,
             BUNDLES_Q8_G128.splitk.?,
-            BUNDLES_Q8_G128.splitk_stock[0].?,
             BUNDLES_Q8_G128.splitk_stock[1].?,
-            BUNDLES_Q8_G128.tgp_bm64[0].?,
             BUNDLES_Q8_G128.tgp_bm64[1].?,
-            BUNDLES_Q8_G128.tgp_bm32[0].?,
             BUNDLES_Q8_G128.tgp_bm32[1].?,
             BUNDLES_Q8_G128.qmv_fast[0].?,
-            BUNDLES_Q8_G128.qmv_fast[1].?,
-            BUNDLES_Q8_G128.qmv_general.?,
             BUNDLES_Q8_G128.qmv_wide[0].?,
             BUNDLES_Q8_G128.qmv_wide[1].?,
             BUNDLES_Q8_G128.qmv_wide[2].?,
@@ -337,15 +338,10 @@ pub fn allServedBundles() []const qs.KernelBundle {
             BUNDLES_Q8_G128.qmv_nax,
             BUNDLES_Q6_G64.staged,
             BUNDLES_Q6_G64.splitk.?,
-            BUNDLES_Q6_G64.splitk_stock[0].?,
             BUNDLES_Q6_G64.splitk_stock[1].?,
-            BUNDLES_Q6_G64.tgp_bm64[0].?,
             BUNDLES_Q6_G64.tgp_bm64[1].?,
-            BUNDLES_Q6_G64.tgp_bm32[0].?,
             BUNDLES_Q6_G64.tgp_bm32[1].?,
             BUNDLES_Q6_G64.qmv_fast[0].?,
-            BUNDLES_Q6_G64.qmv_fast[1].?,
-            BUNDLES_Q6_G64.qmv_general.?,
             BUNDLES_Q6_G64.qmv_wide[0].?,
             BUNDLES_Q6_G64.qmv_wide[1].?,
             BUNDLES_Q6_G64.qmv_wide[2].?,
@@ -356,7 +352,6 @@ pub fn allServedBundles() []const qs.KernelBundle {
             BUNDLES_Q6_G64.qmv_nax,
             BUNDLES_Q4_G32.staged,
             BUNDLES_Q4_G32.qmv_fast[0].?,
-            BUNDLES_Q4_G32.qmv_fast[1].?,
             BUNDLES_Q4_G32.qmv_wide[2].?,
             BUNDLES_Q4_G32.qmv_nax,
             splitk_accum_bundle,
@@ -1028,9 +1023,14 @@ test "host: affine_matmul MLX 0.33.0 routing covers all oQ4e shapes & regimes" {
     try std.testing.expectEqual(ScheduleKind.qmv_fast, p1.kind);
     try std.testing.expectEqual(@as(usize, 0), p1.scratch_bytes);
 
-    // M = 1 general QMV (K=192 not divisible by 256)
-    const p1g = try planAffineMatmul(m5_ultra, q8_g64, 1, 4096, 192, 0, 0);
-    try std.testing.expectEqual(ScheduleKind.qmv_general, p1g.kind);
+    // M = 1 unaligned K (K=192 not divisible by 256): retired qmv_general bundle fails closed
+    try std.testing.expectError(error.UnsupportedFormat, planAffineMatmul(m5_ultra, q8_g64, 1, 4096, 192, 0, 0));
+    try std.testing.expectError(error.UnsupportedFormat, planAffineMatmul(m5_ultra, q8_g128, 1, 512, 128, 0, 0));
+    try std.testing.expectError(error.UnsupportedFormat, planAffineMatmul(m5_ultra, q6_g64, 1, 248320, 192, 0, 0));
+    // Retired unaligned-N Q8-G128 / Q6-G64 / Q4-G32 bundles fail closed
+    try std.testing.expectError(error.UnsupportedFormat, planAffineMatmul(m5_ultra, q8_g128, 1, 5, 2048, 0, 0));
+    try std.testing.expectError(error.UnsupportedFormat, planAffineMatmul(m5_ultra, q6_g64, 1, 5, 2048, 0, 0));
+    try std.testing.expectError(error.UnsupportedFormat, planAffineMatmul(m5_ultra, q4_g32, 1, 5, 2048, 0, 0));
 
     // M = 2..5 Q8-G64 -> qmv_wide (weights unpacked once)
     const p4 = try planAffineMatmul(m5_ultra, q8_g64, 4, 4096, 2048, 0, 0);
@@ -1270,7 +1270,8 @@ test "host: affine_matmul qmm_dq_thin switch rows, boundaries, and scratch refus
     try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q8_g64, 17725, 64, 2048, 0, 0)).kind);
     try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q8_g64, 17725, 8192, 2048, 0, 0)).kind);
     try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q8_g128, 17725, 512, 2048, 0, 0)).kind);
-    try std.testing.expect((try planAffineMatmul(m5_ultra, q6_g64, 17725, 32, 2048, 0, 0)).kind != .qmm_dq_thin);
+    try std.testing.expectEqual(ScheduleKind.qmm_staged, (try planAffineMatmul(m5_ultra, q6_g64, 17725, 64, 2048, 0, 0)).kind);
+    try std.testing.expectError(error.UnsupportedFormat, planAffineMatmul(m5_ultra, q6_g64, 17725, 32, 2048, 0, 0));
     try std.testing.expect((try planAffineMatmul(m5_ultra, q8_g64, 17725, 32, 2048, 0, 4)).kind != .qmm_dq_thin);
 
     // Scratch validation for qmm_dq_thin: accepts f32 or bf16 16B-aligned, refuses null/small/unaligned/wrong-dtype/alias

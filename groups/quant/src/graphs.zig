@@ -405,7 +405,6 @@ pub const graph_quant_hint8_rot_f32 = makeQuantGraph("quant_hint8_rot_f32", "Hin
 pub const graph_quant_b256_k2048_bf16 = makeQuantGraph("quant_b256_k2048_bf16", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k2048, &node_store_quant_bm, VT_I8);
 pub const graph_quant_b256_k1024_bf16 = makeQuantGraph("quant_b256_k1024_bf16", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k1024, &node_store_quant_bm, VT_I8);
 pub const graph_quant_b256_fast_bf16 = makeQuantGraph("quant_b256_fast_bf16", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k2048, &node_store_quant_bm, VT_I8);
-pub const graph_quant_smallm_b256_bf16 = makeQuantGraph("quant_smallm_b256_bf16", "QuantSmallMB256Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k2048, &node_store_quant_rm, VT_I8);
 pub const graph_quant_moe_rot256_fast2_bf16 = makeQuantGraph("quant_moe_rot256_fast2_bf16", "QuantMoeRot256Fast2Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k512, &node_store_quant_bm, VT_I8);
 
 // ── 4 Runtime-K Generic Graphs (arbitrary K >= 256, K % 256 == 0) ──
@@ -604,7 +603,6 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_quant_b256_k2048_bf16 },
     .{ .graph = graph_quant_b256_k1024_bf16 },
     .{ .graph = graph_quant_b256_fast_bf16 },
-    .{ .graph = graph_quant_smallm_b256_bf16 },
     .{ .graph = graph_quant_moe_rot256_fast2_bf16 },
     .{ .graph = graph_quant_hint8_rot_generic_bf16 },
     .{ .graph = graph_quant_hint8_rot_generic_f16 },
