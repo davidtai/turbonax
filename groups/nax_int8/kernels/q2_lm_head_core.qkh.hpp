@@ -84,6 +84,7 @@ struct Q2G64GemvTop32LoaderBase {
     static_assert(kBmVal >= 1 && kBmVal <= 3, "Q2G64GemvTop32 supports BM in 1..3");
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kIsExt = false;
     QS_STATIC_CONSTEXPR int kBm = kBmVal;
     QS_STATIC_CONSTEXPR bool kNeedLse = kNeedLseVal;
     template <typename CtxT>
@@ -105,6 +106,7 @@ struct Q2Top32RerankBlkLoaderBase {
     static_assert(kRerankKVal == 16 || kRerankKVal == 32, "RERANK_K must be 16 or 32");
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool kIsExt = false;
     QS_STATIC_CONSTEXPR bool kNeedLse = kNeedLseVal;
     QS_STATIC_CONSTEXPR int kRerankK = kRerankKVal;
     QS_STATIC_CONSTEXPR bool kIsBf16 = kIsBf16Val;
@@ -112,6 +114,17 @@ struct Q2Top32RerankBlkLoaderBase {
     static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) {
         return ctx.qs__op_x_rot[(size_t)ctx.row_idx * 2048u + (size_t)ctx.col_idx];
     }
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Params> static QS_DEVICE QS_FORCEINLINE int vocab(QS_PARAM_REF(Params) p) { return int(p.qs__op_vocab); }
+    template <typename Params> static QS_DEVICE QS_FORCEINLINE int num_tgs(QS_PARAM_REF(Params) p) { return int(p.qs__op_num_tgs); }
+    template <typename Params> static QS_DEVICE QS_FORCEINLINE int n_tot(QS_PARAM_REF(Params) p) { return int(p.qs__op_n_tot); }
+    template <typename Params> static QS_DEVICE QS_FORCEINLINE int k_dim(QS_PARAM_REF(Params) p) { return int(p.qs__op_k_dim); }
+    template <typename Params> static QS_DEVICE QS_FORCEINLINE int topk(QS_PARAM_REF(Params) p) { return int(p.qs__op_topk); }
+    static QS_DEVICE QS_FORCEINLINE constexpr int topk_p1() { return 4; }
+    static QS_DEVICE QS_FORCEINLINE constexpr bool is_row() { return false; }
+    static QS_DEVICE QS_FORCEINLINE constexpr uint rerank_k() { return uint(kRerankKVal); }
+    template <typename Params> static QS_DEVICE QS_FORCEINLINE float round_score(float sc, QS_PARAM_REF(Params)) { return float(bfloat(sc)); }
+#endif
 };
 
 struct Q2Top32RerankBlkLseLoader { typedef Q2Top32RerankBlkLoaderBase<true, 32, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
@@ -483,8 +496,13 @@ struct Q2G64NaxSmallMCore {
 struct Q2G64GemvTop32Core {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
-        constexpr qs_u32 BM = qs_u32(Binding::in_t::Impl::kBm);
-        return BM * (512u * 8u + 32u * 4u + 2u * 32u * 4u); // BM * 4480 B
+        typedef typename Binding::in_t::Impl Loader;
+        if constexpr (Loader::kIsExt) {
+            return Loader::kSmemBytes;
+        } else {
+            constexpr qs_u32 BM = qs_u32(Loader::kBm);
+            return BM * (512u * 8u + 32u * 4u + 2u * 32u * 4u); // BM * 4480 B
+        }
     }
 
     template <typename Binding, typename Bindings, typename Params>
@@ -495,6 +513,10 @@ struct Q2G64GemvTop32Core {
         QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        typedef typename Binding::in_t::Impl Loader;
+        if constexpr (Loader::kIsExt) {
+            Loader::run_ext(b, p, smem_raw, int(QS_BLOCK_IDX_X()), uint(QS_HW_WARP_ID()), uint(QS_HW_LANE_ID()));
+        } else {
         using namespace metal;
         constexpr int BM = Binding::in_t::Impl::kBm;
         constexpr bool NEED_LSE = Binding::in_t::Impl::kNeedLse;
@@ -778,6 +800,7 @@ struct Q2G64GemvTop32Core {
                 b.qs__op_out_i[base_k + size_t(lane)] = (!is_nf && qs_q2_lm_detail::Q2FiniteBits::is_finite(top_v_0)) ? top_i_0 : VOCAB;
             }
         }
+        }
 #else
         (void)b;
         (void)p;
@@ -787,64 +810,47 @@ struct Q2G64GemvTop32Core {
 };
 
 // =============================================================================
-// Core 4: Q2Top32RerankBlkCore (`L115`/`L124`/`L153`/`L155`, HINT8_STEP == 17)
+// Core 4: Q2Top32RerankBlkCore (`L115`/`L124`/`L153`/`L155` served + F5b f16)
 // =============================================================================
 struct Q2Top32RerankBlkCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
-        return Binding::in_t::Impl::kNeedLse ? 2512u : 1152u;
+        typedef typename Binding::in_t::Impl Loader;
+        if constexpr (Loader::kIsExt) {
+            return Loader::kSmemBytes;
+        } else {
+            return Loader::kNeedLse ? 2512u : 1152u;
+        }
     }
 
-    template <typename Binding, typename Bindings, typename Params>
-    static QS_DEVICE QS_FORCEINLINE void run(
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Loader, uint TOPK32, typename RerankLseSmem, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run_rerank_body(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
         QS_SHARED_PTR(qs_u8) smem_raw
         QS_METAL_MIN_ATTRS
     ) {
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace metal;
-        constexpr bool NEED_LSE = Binding::in_t::Impl::kNeedLse;
-        constexpr uint TOPK32 = uint(Binding::in_t::Impl::kRerankK); // 32 or 16
-        constexpr bool IS_BF16 = Binding::in_t::Impl::kIsBf16;
+        constexpr bool NEED_LSE = Loader::kNeedLse;
+        constexpr bool IS_BF16 = Loader::kIsBf16;
         constexpr uint TG_SIZE = 256u;
         constexpr uint SIMD_SIZE = 32u;
         constexpr uint NSIMD = TG_SIZE / SIMD_SIZE; // 8
         constexpr uint PB = (NSIMD * TOPK32) / SIMD_SIZE; // 8 or 4
-        constexpr int TOP_K_P1 = 4;
 
-        const int VOCAB = int(p.qs__op_vocab);
-        const int NUM_TGS = int(p.qs__op_num_tgs);
-        const int N_TOT = int(p.qs__op_n_tot);
-        const int K = int(p.qs__op_k_dim);
-        const int TOPK = int(p.qs__op_topk);
+        const int VOCAB = Loader::vocab(p);
+        const int NUM_TGS = Loader::num_tgs(p);
+        const int N_TOT = Loader::n_tot(p);
+        const int K = Loader::k_dim(p);
+        const int TOPK = Loader::topk(p);
+        const int TOP_K_P1 = Loader::topk_p1();
+        const bool is_row = Loader::is_row();
         const uint m = uint(QS_BLOCK_IDX_Y());
         const uint tid = uint(QS_HW_WARP_ID()) * 32u + uint(QS_HW_LANE_ID());
         const uint lane = uint(QS_HW_LANE_ID());
         const uint sgi = uint(QS_HW_WARP_ID());
         const size_t row_off = size_t(m) * size_t(NUM_TGS);
-
-        struct RerankLseSmem {
-            float sc_v[NSIMD * 32];
-            int sc_i[NSIMD * 32];
-            int tg_cand_ids[32];
-            float tg_h8_v[32];
-            float tg_cand_q2[32];
-            float tg_m[NSIMD];
-            float tg_s[NSIMD];
-            float tg_q2_gmax;
-            float tg_q2_gsum;
-            float tg_tail_q2;
-            float pad;
-        };
-        struct RerankNoLseK16Smem {
-            float sc_v[NSIMD * 16];
-            int sc_i[NSIMD * 16];
-            int tg_cand_ids[16];
-            float tg_h8_v[16];
-        };
-        static_assert(sizeof(RerankLseSmem) == 2512u, "RerankLseSmem size");
-        static_assert(sizeof(RerankNoLseK16Smem) == 1152u, "RerankNoLseK16Smem size");
 
         threadgroup float* sc_v = reinterpret_cast<threadgroup float*>(smem_raw);
         threadgroup int* sc_i = reinterpret_cast<threadgroup int*>(sc_v + NSIMD * TOPK32);
@@ -1059,7 +1065,9 @@ struct Q2Top32RerankBlkCore {
                         d = dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1)
                           + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
                     }
-                    const float ws_cur = float(b.qs__op_ws[size_t(blk) * size_t(N_TOT) + size_t(cand_id)]);
+                    const float ws_cur = is_row
+                        ? float(b.qs__op_ws[size_t(cand_id)])
+                        : float(b.qs__op_ws[size_t(blk) * size_t(N_TOT) + size_t(cand_id)]);
                     acc = fma(d, ws_cur, acc);
                 }
 #pragma clang loop unroll(full)
@@ -1067,7 +1075,7 @@ struct Q2Top32RerankBlkCore {
                     acc += simd_shuffle_xor(acc, off);
                 }
                 if (lk == 0) {
-                    const float cval = float(bfloat(acc));
+                    const float cval = Loader::round_score(acc, p);
                     tg_h8_v[r] = qs_q2_lm_detail::Q2FiniteBits::is_finite(cval) ? cval : INFINITY;
                 }
             } else {
@@ -1124,6 +1132,42 @@ struct Q2Top32RerankBlkCore {
                 }
             }
         }
+    }
+#endif
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem_raw
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        typedef typename Binding::in_t::Impl Loader;
+        constexpr uint NSIMD = 8u;
+        struct RerankLseSmem {
+            float sc_v[NSIMD * 32];
+            int sc_i[NSIMD * 32];
+            int tg_cand_ids[32];
+            float tg_h8_v[32];
+            float tg_cand_q2[32];
+            float tg_m[NSIMD];
+            float tg_s[NSIMD];
+            float tg_q2_gmax;
+            float tg_q2_gsum;
+            float tg_tail_q2;
+            float pad;
+        };
+        struct RerankNoLseK16Smem {
+            float sc_v[NSIMD * 16];
+            int sc_i[NSIMD * 16];
+            int tg_cand_ids[16];
+            float tg_h8_v[16];
+        };
+        static_assert(sizeof(RerankLseSmem) == 2512u, "RerankLseSmem size");
+        static_assert(sizeof(RerankNoLseK16Smem) == 1152u, "RerankNoLseK16Smem size");
+
+        run_rerank_body<Loader, uint(Loader::kRerankK), RerankLseSmem>(b, p, smem_raw QS_METAL_MIN_PASS_ATTRS);
 #else
         (void)b;
         (void)p;
