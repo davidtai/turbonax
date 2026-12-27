@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) · [Numbered kernel modes](modes.md) · [HINT8](../formats/hint8.md) · [HINT4](../formats/hint4.md) · [Integer math](../integer-math.md) · [Deterministic scatter](../det-i32.md)
 
-Start with the operation below. Each family guide explains the algorithm, shapes and checks. The source tables pair the Zig dispatch code with its Metal implementation. They cover the files in [digests.txt](../../src/digests.txt), including headers and shared fragments. Several files can form one launch, and one file can supply many kernels.
+Start with the operation below. Each family guide explains the algorithm, shapes and checks. The source tables pair the Zig dispatch code with its Metal implementation. They cover the files in [digests.txt](../../src/digests.txt), including headers and shared fragments, and name the kernel group of a family that has left `src/`. Several files can form one launch, and one file can supply many kernels.
 
 ## Table of contents
 
@@ -114,26 +114,23 @@ Choose by KV representation, causal or tree semantics and whether all keys or on
 
 Choose between an indexed source bank and already decoded weights. A sorted input needs a mapping back to its original row order.
 
-[Gathered expert matmuls guide](gather.md) · [gather.zig](../../src/gather/gather.zig) · [decoded_gather.zig](../../src/decoded_gather/decoded_gather.zig)
+[Gathered expert matmuls guide](gather.md) · [gather_qmm.zig](../../groups/gemm_gather/src/gather_qmm.zig) · [decoded_gather.zig](../../groups/gemm_gather/src/decoded_gather.zig)
 
-| Metal source | Responsibility |
+| Kernel source | Responsibility |
 |---|---|
-| [`gather_qmm_nax_scan.metal`](../../src/gather/gather_qmm_nax_scan.metal) | Scan expert assignments to construct tile work. |
-| [`gather_qmm_nax_header.metal`](../../src/gather/gather_qmm_nax_header.metal), [`gather_qmm_nax.metal`](../../src/gather/gather_qmm_nax.metal) | Supply the primitives and body for gathered quantized matmul. |
-| [`gather_qmm_nax_mapped_header.metal`](../../src/gather/gather_qmm_nax_mapped_header.metal), [`gather_qmm_nax_mapped.metal`](../../src/gather/gather_qmm_nax_mapped.metal) | Use an explicit row mapping for gathered work. |
-| [`gather_qmm_nax_staged_header.metal`](../../src/gather/gather_qmm_nax_staged_header.metal), [`gather_qmm_nax_staged.metal`](../../src/gather/gather_qmm_nax_staged.metal) | Stage operands before the gathered matrix operation. |
-| [`gather_nax.metal`](../../src/decoded_gather/gather_nax.metal), [`gather_nax_gu.metal`](../../src/decoded_gather/gather_nax_gu.metal) | Multiply decoded expert weights, including a gate/up variant. |
+| [`gather_qmm_nax_core.qkh.hpp`](../../groups/gemm_gather/kernels/gather_qmm_nax_core.qkh.hpp) | Scan expert assignments into tiles and multiply quantized expert banks: plain, row-mapped, paired gate/up and staged. |
+| [`decoded_gather_core.qkh.hpp`](../../groups/gemm_gather/kernels/decoded_gather_core.qkh.hpp) | Multiply decoded expert weights, including a gate/up variant. |
 
 ## Floating-point matmuls
 
 Use these paths when operands are floating point. Accumulation order matters when comparing against an MLX result.
 
-[Floating-point matmuls guide](bf16-gemms.md) · [mlx_gemm.zig](../../src/mlx_gemm/mlx_gemm.zig) · [narrow.zig](../../src/narrow/narrow.zig)
+[Floating-point matmuls guide](bf16-gemms.md) · [mlx_gemm.zig](../../groups/gemm_gather/src/mlx_gemm.zig) · [narrow.zig](../../groups/gemm_gather/src/narrow.zig)
 
-| Metal source | Responsibility |
+| Kernel source | Responsibility |
 |---|---|
-| [`mlx_gemm_loop.metal`](../../src/mlx_gemm/mlx_gemm_loop.metal), [`mlx_gemm_nt.metal`](../../src/mlx_gemm/mlx_gemm_nt.metal) | Implement the MLX-order loop and non-transposed by transposed product. |
-| [`gemm_n32.metal`](../../src/narrow/gemm_n32.metal) | Compute a narrow bf16 product with 32 output columns. |
+| [`mlx_gemm_nt_core.qkh.hpp`](../../groups/gemm_gather/kernels/mlx_gemm_nt_core.qkh.hpp) | Implement the MLX-order loop and non-transposed by transposed product. |
+| [`narrow_gemm_n32_core.qkh.hpp`](../../groups/gemm_gather/kernels/narrow_gemm_n32_core.qkh.hpp) | Compute a narrow bf16 product with 32 output columns. |
 
 ## Conversion and pack preparation
 

@@ -240,7 +240,6 @@ pub const SMALLM_B256_GENERIC_CONTRACT: op_contract.OpContract(SmallMArg, common
     }),
     .kernels = .init(.{
         .metal = &.{
-            fusion_gen.quant_smallm_b256_bf16_metal_fn,
             fusion_gen.quant_smallm_b256_generic_bf16_metal_fn,
         },
     }),
@@ -273,9 +272,6 @@ fn encodeQuantSmallMB256GenericImpl(
         .s = spec.s.facts(),
     });
     const v = try op_contract.validate(&SMALLM_B256_GENERIC_CONTRACT, .metal, &facts, {});
-    if (v.dims.k_dim == 2048) {
-        return quant_b256.encodeQuantSmallMB256(dev, cache, enc, .{ .x = spec.x, .q = spec.q, .s = spec.s });
-    }
     const root = f3.graph_quant_smallm_b256_generic_bf16.single;
     const bundle = makeBundle("quant_smallm_b256_generic_bf16");
     const p: f3.F3QuantParams = .{ .m_rows = v.dims.m_rows, .k_dim = v.dims.k_dim };

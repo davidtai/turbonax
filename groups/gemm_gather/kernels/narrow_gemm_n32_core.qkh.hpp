@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Composable Apple Metal 4.0 NAX 32-Column Narrow BF16 GEMM Core (`groups/gemm_gather/`).
-// Bit-identical KGDAG port of `src/narrow/gemm_n32.metal` (`turbonax.narrow.gemmN32`):
+// Bit-identical KGDAG port of v1's `gemm_n32.metal`:
 //   y[L, 32] (bf16 | f16 | f32) = x[L, K] (bf16) . w[32, K]^T (bf16), K % 256 == 0, any L >= 1.
 //
 // Schedule:

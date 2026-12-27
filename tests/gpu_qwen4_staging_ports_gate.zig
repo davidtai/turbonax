@@ -804,176 +804,6 @@ test "gpu-qwen4-staging-ports-parity: quant encodeQuantB256 generic K (256..1664
 }
 
 // ============================================================================
-// 3. turbonax_gdn: encodeNormGateRotGeneric (0-ULP vs served + arbitrary HV/M)
-// ============================================================================
-
-test "gpu-qwen4-staging-ports-parity: gdn encodeNormGateRotGeneric (HV=2,4,8,32, M=1,17, standalone & joined z)" {
-    const allocator = std.testing.allocator;
-    var ctx = try qs.Context.init(allocator);
-    defer ctx.deinit();
-
-    // 0-ULP bit-exact check against served encodeNormGateRot at HV=32, M=5, joined z
-    {
-        var arena = try ctx.createArena(8 * 1024 * 1024);
-        defer arena.deinit();
-        const m: u32 = 5;
-        const hv: u32 = 32;
-        const y = try arena.allocTensor(&.{ m, hv, 128 }, .bfloat16);
-        const z = try arena.allocTensor(&.{ m, 12288 }, .bfloat16);
-        const nw = try arena.allocTensor(&.{128}, .bfloat16);
-        harness.fillDeterministicBf16(y.hostSlice(u16).?, 0x3001, 1.0);
-        harness.fillDeterministicBf16(z.hostSlice(u16).?, 0x3002, 1.5);
-        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0x3003, 0.8);
-
-        const out_srv = try harness.allocGuardedTensor(&arena, &.{ m, hv * 128 }, .bfloat16, false);
-        const out_gen = try harness.allocGuardedTensor(&arena, &.{ m, hv * 128 }, .bfloat16, true);
-        var cb_enc = try ctx.beginCommandBuffer(false);
-            var enc = try cb_enc.beginCompute();
-        _ = try gdn.encodeNormGateRot(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .x_rot_out = out_srv.view, .z_off = 8192 });
-        _ = try gdn.encodeNormGateRotGeneric(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .x_rot_out = out_gen.view, .z_off = 8192 });
-        enc.end();
-            _ = try cb_enc.commitAndWait();
-        try checkGuardTail(out_srv);
-        try checkGuardTail(out_gen);
-        try std.testing.expectEqualSlices(u16, out_srv.view.hostSlice(u16).?, out_gen.view.hostSlice(u16).?);
-    }
-
-    // Small/non-served HV & M > 12 vs f64 oracle
-    const cases = [_]struct { m: u32, hv: u32 }{
-        .{ .m = 1, .hv = 2 },
-        .{ .m = 17, .hv = 4 },
-        .{ .m = 15, .hv = 8 },
-    };
-    for (cases) |tc| {
-        var arena = try ctx.createArena(8 * 1024 * 1024);
-        defer arena.deinit();
-        const k_tot = tc.hv * 128;
-        const y = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(tc.hv), 128 }, .bfloat16);
-        const z = try arena.allocTensor(&.{ @intCast(tc.m), @intCast(k_tot) }, .bfloat16);
-        const nw = try arena.allocTensor(&.{128}, .bfloat16);
-        harness.fillDeterministicBf16(y.hostSlice(u16).?, 0x3100 +% tc.hv, 1.0);
-        harness.fillDeterministicBf16(z.hostSlice(u16).?, 0x3200 +% tc.hv, 1.5);
-        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0x3300 +% tc.hv, 0.8);
-
-        const out_g = try harness.allocGuardedTensor(&arena, &.{ @intCast(tc.m), @intCast(k_tot) }, .bfloat16, true);
-        var cb_enc = try ctx.beginCommandBuffer(false);
-            var enc = try cb_enc.beginCompute();
-        _ = try gdn.encodeNormGateRotGeneric(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .x_rot_out = out_g.view, .z_off = 0, .eps = 1e-6 });
-        enc.end();
-            _ = try cb_enc.commitAndWait();
-        try checkGuardTail(out_g);
-
-        const y_b = y.hostSlice(u16).?;
-        const z_b = z.hostSlice(u16).?;
-        const nw_b = nw.hostSlice(u16).?;
-        const got_b = out_g.view.hostSlice(u16).?;
-        for (0..tc.m) |row| {
-            for (0..(tc.hv / 2)) |blk| {
-                var v: [256]f64 = undefined;
-                for (0..2) |half| {
-                    const h = blk * 2 + half;
-                    var ssq: f64 = 0.0;
-                    for (0..128) |d| {
-                        const yf: f64 = harness.bf16BitsToF32(y_b[(row * tc.hv + h) * 128 + d]);
-                        ssq += yf * yf;
-                    }
-                    const inv_rms = 1.0 / @sqrt(ssq / 128.0 + 1e-6);
-                    for (0..128) |d| {
-                        const yf: f64 = harness.bf16BitsToF32(y_b[(row * tc.hv + h) * 128 + d]);
-                        const zf: f64 = harness.bf16BitsToF32(z_b[row * k_tot + h * 128 + d]);
-                        const wf: f64 = harness.bf16BitsToF32(nw_b[d]);
-                        const yn_bf: f64 = harness.bf16BitsToF32(harness.f32ToBf16Bits(@floatCast(yf * inv_rms)));
-                        const sig = 1.0 / (1.0 + @exp(-zf));
-                        const prod_bf: f64 = harness.bf16BitsToF32(harness.f32ToBf16Bits(@floatCast(yn_bf * wf * sig)));
-                        const k_idx = blk * 256 + half * 128 + d;
-                        v[half * 128 + d] = prod_bf * @as(f64, f64_ref.sign(k_idx));
-                    }
-                }
-                fwht256F64(&v);
-                for (0..256) |j| {
-                    const ref_u16 = harness.f32ToBf16Bits(@floatCast(v[j]));
-                    try std.testing.expect(bf16UlpDiff(ref_u16, got_b[row * k_tot + blk * 256 + j]) <= 1);
-                }
-            }
-        }
-    }
-    std.debug.print("[STAGING-PORTS] 3/9 gdn encodeNormGateRotGeneric: PASS\n", .{});
-}
-
-// ============================================================================
-// 4. turbonax_gdn: encodeNormGateQuant (0-ULP vs encodeNormGateQuantPrefill + generic)
-// ============================================================================
-
-test "gpu-qwen4-staging-ports-parity: gdn encodeNormGateQuant 0-ULP vs prefill + standalone z & custom floor_s" {
-    const allocator = std.testing.allocator;
-    var ctx = try qs.Context.init(allocator);
-    defer ctx.deinit();
-
-    // 0-ULP bit-exact cross-check against served encodeNormGateQuantPrefill (M=17 & M=70)
-    for ([_]u32{ 17, 70 }) |m| {
-        var arena = try ctx.createArena(16 * 1024 * 1024);
-        defer arena.deinit();
-        const hv: u32 = 32;
-        const y4 = try arena.allocTensor(&.{ 1, @intCast(m), hv, 128 }, .bfloat16);
-        const z = try arena.allocTensor(&.{ 1, @intCast(m), 12288 }, .bfloat16);
-        const nw = try arena.allocTensor(&.{128}, .bfloat16);
-        harness.fillDeterministicBf16(y4.hostSlice(u16).?, 0x4001 +% m, 1.0);
-        harness.fillDeterministicBf16(z.hostSlice(u16).?, 0x4002 +% m, 1.5);
-        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0x4003, 0.8);
-
-        const q_srv = try harness.allocGuardedTensor(&arena, &.{ @intCast(m), hv * 128 }, .int8, false);
-        const s_srv = try harness.allocGuardedTensor(&arena, &.{ hv / 2, @intCast(m) }, .float32, false);
-        const q_gen = try harness.allocGuardedTensor(&arena, &.{ @intCast(m), hv * 128 }, .int8, true);
-        const s_gen = try harness.allocGuardedTensor(&arena, &.{ hv / 2, @intCast(m) }, .float32, true);
-
-        var cb_enc = try ctx.beginCommandBuffer(false);
-            var enc = try cb_enc.beginCompute();
-        _ = try gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{ .y = y4, .z_buf = z, .norm_w = nw, .xq = q_srv.view, .xs = s_srv.view });
-        _ = try gdn.encodeNormGateQuant(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y4, .z_buf = z, .norm_w = nw, .q_out = q_gen.view, .s_out = s_gen.view, .z_off = 8192, .eps = 1e-6, .floor_s = 1e-20 });
-        enc.end();
-            _ = try cb_enc.commitAndWait();
-
-        try checkGuardTail(q_srv);
-        try checkGuardTail(s_srv);
-        try checkGuardTail(q_gen);
-        try checkGuardTail(s_gen);
-        try std.testing.expectEqualSlices(i8, q_srv.view.hostSlice(i8).?, q_gen.view.hostSlice(i8).?);
-        try std.testing.expectEqualSlices(u32, s_srv.view.hostSlice(u32).?, s_gen.view.hostSlice(u32).?);
-    }
-
-    // Standalone z (z_off=0) + HV=4 + custom floor_s=1e-4 + zero row 0
-    {
-        var arena = try ctx.createArena(4 * 1024 * 1024);
-        defer arena.deinit();
-        const m: u32 = 9;
-        const hv: u32 = 4;
-        const k_tot = hv * 128;
-        const y = try arena.allocTensor(&.{ m, hv, 128 }, .bfloat16);
-        const z = try arena.allocTensor(&.{ m, k_tot }, .bfloat16);
-        const nw = try arena.allocTensor(&.{128}, .bfloat16);
-        harness.fillDeterministicBf16(y.hostSlice(u16).?, 0x4100, 1.0);
-        harness.fillDeterministicBf16(z.hostSlice(u16).?, 0x4200, 1.5);
-        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0x4300, 0.8);
-        @memset(y.hostSlice(u16).?[0..k_tot], 0);
-
-        const q_g = try harness.allocGuardedTensor(&arena, &.{ m, k_tot }, .int8, true);
-        const s_g = try harness.allocGuardedTensor(&arena, &.{ hv / 2, m }, .float32, true);
-        var cb_enc = try ctx.beginCommandBuffer(false);
-            var enc = try cb_enc.beginCompute();
-        _ = try gdn.encodeNormGateQuant(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .q_out = q_g.view, .s_out = s_g.view, .z_off = 0, .eps = 1e-6, .floor_s = 1e-4 });
-        enc.end();
-            _ = try cb_enc.commitAndWait();
-        try checkGuardTail(q_g);
-        try checkGuardTail(s_g);
-        // Zero row 0 hits floor_s exactly
-        for (0..(hv / 2)) |blk| {
-            try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 1e-4))), s_g.view.hostSlice(u32).?[blk * m + 0]);
-        }
-    }
-    std.debug.print("[STAGING-PORTS] 4/9 gdn encodeNormGateQuant (0-ULP vs prefill + generic): PASS\n", .{});
-}
-
-// ============================================================================
 // 5. turbonax_gdn: encodeBf16GdnNormGate (Stock MLX 0-ULP F1/F8 65536, O3/O5, M=1 vs M=4, Qwen4 HV=32 D=128 + b07cbc0f RED witness)
 // ============================================================================
 
@@ -985,14 +815,11 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
 
     // Compile verbatim vendored Stock MLX 0.33.0 GPU reference kernels in `.mlx_stock` mode:
     // `rmsbfloat16` (`rms_norm.metal`), `Sigmoid`, and `Multiply` (`COMPILED_JIT_PREAMBLE_MSL`).
-    const pso_mlx_rms = try ctx.pipelines.getOrCompileStaticFc(
-        ctx.dev,
-        .msl,
-        qs.metal_units.get(.kg_ops_rms_norm_mlx).source,
-        "rmsbfloat16",
-        .mlx_stock,
-        &.none,
-    );
+    const pso_mlx_rms = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "rmsbfloat16",
+        .msl_source = qs.metal_units.get(.kg_ops_rms_norm_mlx).source,
+        .math_mode = .mlx_stock,
+    });
     const pso_mlx_sig = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = "mlx_stock_sigmoid_bf16",
         .msl_source = StockMlxRefMsl,
@@ -2048,7 +1875,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
 
         const mut_msl = try runMutatedPatch(allocator, fusion_gen.quant_hint8_rot_generic_bf16_metal_msl, "return tnx_sign_mask8((size_t)col_off);", "return 0u;");
         defer allocator.free(mut_msl);
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.quant_hint8_rot_generic_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.quant_hint8_rot_generic_bf16_metal_math_mode });
+        const pso = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.quant_hint8_rot_generic_bf16_metal_fn, fusion_gen.quant_hint8_rot_generic_bf16_metal_math_mode);
         const root = quant.graphs.graph_quant_hint8_rot_generic_bf16.single;
         const facts: qs.op_contract.Facts(quant.hint8_rot.Hint8RotArg) = .init(.{ .x = x.facts(), .x_rot = y_mut.facts() });
         const v = try qs.op_contract.validate(&quant.hint8_rot.HINT8_ROT_CONTRACT, .metal, &facts, {});
@@ -2083,7 +1910,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
 
         const mut_msl = try runMutatedPatch(allocator, fusion_gen.quant_b256_generic_bf16_metal_msl, "out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);", "out.sv = metal::max(metal::precise::divide(a, 63.0f), floor_s);");
         defer allocator.free(mut_msl);
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.quant_b256_generic_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.quant_b256_generic_bf16_metal_math_mode });
+        const pso = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.quant_b256_generic_bf16_metal_fn, fusion_gen.quant_b256_generic_bf16_metal_math_mode);
         const root = quant.graphs.graph_quant_b256_generic_bf16.single;
         const facts: qs.op_contract.Facts(quant.quant_b256.QuantArg) = .init(.{ .x = x.facts(), .q = q_mut.facts(), .s = s_mut.facts() });
         const v = try qs.op_contract.validate(&quant.quant_b256.QUANT_B256_CONTRACT, .metal, &facts, .{ .variant = .generic, .floor_s = 1e-20 });
@@ -2095,48 +1922,6 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         try enc_m.setTensor(q_mut, comptime quant.common.bufSlot(root, "q"));
         try enc_m.setTensor(s_mut, comptime quant.common.bufSlot(root, "s"));
         try enc_m.setValue(quant.graphs.QuantB256GenericParams, &p, comptime quant.common.paramsSlot(root));
-        try enc_m.launchThreadgroups(v.ticket(), .{ 2, 1, 1 }, .{ 128, 1, 1 });
-        enc_m.end();
-            _ = try cb_enc_m.commitAndWait();
-        var diffs: usize = 0;
-        for (q_ok.hostSlice(i8).?, q_mut.hostSlice(i8).?) |a, b| if (a != b) { diffs += 1; };
-        if (diffs == 0) return error.MutantSurvived;
-    }
-
-    // 3) gdn_norm_gate_quant_generic_bf16: perturb sigmoid sign -float(zv) -> +float(zv)
-    {
-        const y = try arena.allocTensor(&.{ 2, 4, 128 }, .bfloat16);
-        const z = try arena.allocTensor(&.{ 2, 512 }, .bfloat16);
-        const nw = try arena.allocTensor(&.{128}, .bfloat16);
-        harness.fillDeterministicBf16(y.hostSlice(u16).?, 0x9003, 1.0);
-        harness.fillDeterministicBf16(z.hostSlice(u16).?, 0x9004, 1.5);
-        harness.fillDeterministicBf16(nw.hostSlice(u16).?, 0x9005, 0.8);
-        const q_ok = try arena.allocTensor(&.{ 2, 512 }, .int8);
-        const s_ok = try arena.allocTensor(&.{ 2, 2 }, .float32);
-        const q_mut = try arena.allocTensor(&.{ 2, 512 }, .int8);
-        const s_mut = try arena.allocTensor(&.{ 2, 2 }, .float32);
-        var cb_enc = try ctx.beginCommandBuffer(false);
-            var enc = try cb_enc.beginCompute();
-        _ = try gdn.encodeNormGateQuant(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .q_out = q_ok, .s_out = s_ok });
-        enc.end();
-            _ = try cb_enc.commitAndWait();
-
-        const mut_msl = try runMutatedPatch(allocator, fusion_gen.gdn_norm_gate_quant_generic_bf16_metal_msl, "metal::fast::exp(-float(zv))", "metal::fast::exp(float(zv))");
-        defer allocator.free(mut_msl);
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.gdn_norm_gate_quant_generic_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.gdn_norm_gate_quant_generic_bf16_metal_math_mode });
-        const root = gdn.graphs.graph_gdn_norm_gate_quant_generic_bf16.single;
-        const facts: qs.op_contract.Facts(gdn.norm_gate_quant.NormGateQuantGenericArg) = .init(.{ .y_in = y.facts(), .z_buf = z.facts(), .norm_w = nw.facts(), .q_out = q_mut.facts(), .s_out = s_mut.facts() });
-        const v = try qs.op_contract.validate(&gdn.norm_gate_quant.NORM_GATE_QUANT_GENERIC_CONTRACT, .metal, &facts, .{});
-        const p: gdn.graphs.NormGateQuantGenericParams = .{ .hv = 4, .m_rows = 2, .z_stride = 512, .z_off = 0, .eps_bits = @bitCast(@as(f32, 1e-6)), .floor_s = 1e-20 };
-        var cb_enc_m = try ctx.beginCommandBuffer(false);
-            var enc_m = try cb_enc_m.beginCompute();
-        try enc_m.bindPipeline(v.ticket(), pso);
-        try enc_m.setTensorReadOnly(y, comptime gdn.common.bufSlot(root, "y_in"));
-        try enc_m.setTensorReadOnly(z, comptime gdn.common.bufSlot(root, "z_buf"));
-        try enc_m.setTensorReadOnly(nw, comptime gdn.common.bufSlot(root, "norm_w"));
-        try enc_m.setTensor(q_mut, comptime gdn.common.bufSlot(root, "q_out"));
-        try enc_m.setTensor(s_mut, comptime gdn.common.bufSlot(root, "s_out"));
-        try enc_m.setValue(gdn.graphs.NormGateQuantGenericParams, &p, comptime gdn.common.paramsSlot(root));
         try enc_m.launchThreadgroups(v.ticket(), .{ 2, 1, 1 }, .{ 128, 1, 1 });
         enc_m.end();
             _ = try cb_enc_m.commitAndWait();
@@ -2180,7 +1965,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         for (gdn_mutants) |mut| {
             const mut_msl = try runMutatedPatch(allocator, fusion_gen.gdn_bf16_norm_gate_bf16_metal_msl, mut.needle, mut.repl);
             defer allocator.free(mut_msl);
-            const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.gdn_bf16_norm_gate_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.gdn_bf16_norm_gate_bf16_metal_math_mode });
+            const pso = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.gdn_bf16_norm_gate_bf16_metal_fn, fusion_gen.gdn_bf16_norm_gate_bf16_metal_math_mode);
             var cb_enc_m = try ctx.beginCommandBuffer(false);
             var enc_m = try cb_enc_m.beginCompute();
             try enc_m.bindPipeline(v.ticket(), pso);
@@ -2229,7 +2014,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
 
         const mut_msl = try runMutatedPatch(allocator, fusion_gen.gdn_chunk_inplace_bf16_metal_msl, "beta * (v_cur - v_pred)", "beta * (v_cur + v_pred)");
         defer allocator.free(mut_msl);
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.gdn_chunk_inplace_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.gdn_chunk_inplace_bf16_metal_math_mode });
+        const pso = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.gdn_chunk_inplace_bf16_metal_fn, fusion_gen.gdn_chunk_inplace_bf16_metal_math_mode);
         const root = gdn.graphs.graph_gdn_chunk_inplace_bf16.single;
         const facts: qs.op_contract.Facts(gdn.chunk_inplace.GdnChunkArg) = .init(.{ .q_in = q.facts(), .k_in = k.facts(), .v_in = v.facts(), .g_in = g.facts(), .beta_in = beta.facts(), .state_io = st_mut.facts(), .y_out = y_mut.facts() });
         const v_c = try qs.op_contract.validate(&gdn.chunk_inplace.GDN_CHUNK_CONTRACT, .metal, &facts, {});
@@ -2296,7 +2081,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         for (ple_mutants) |mut| {
             const mut_msl = try runMutatedPatch(allocator, fusion_gen.ple_conv_bf16_metal_msl, mut.needle, mut.repl);
             defer allocator.free(mut_msl);
-            const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.ple_conv_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.ple_conv_bf16_metal_math_mode });
+            const pso = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.ple_conv_bf16_metal_fn, fusion_gen.ple_conv_bf16_metal_math_mode);
             var cb_enc_m = try ctx.beginCommandBuffer(false);
             var enc_m = try cb_enc_m.beginCompute();
             try enc_m.bindPipeline(v_p.ticket(), pso);
@@ -2341,7 +2126,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
 
         const mut_msl = try runMutatedPatch(allocator, fusion_gen.hc_mix_bf16_metal_msl, "metal::fma(mw, normed, acc);", "metal::fma(-mw, normed, acc);");
         defer allocator.free(mut_msl);
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.hc_mix_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.hc_mix_bf16_metal_math_mode });
+        const pso = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.hc_mix_bf16_metal_fn, fusion_gen.hc_mix_bf16_metal_math_mode);
         const root = hc.graphs.graph_hc_mix_bf16.single;
         const facts: qs.op_contract.Facts(hc.hc_mix.HcMixArg) = .init(.{ .h_in = h_in.facts(), .branch_out = br.facts(), .inj_w = inj.facts(), .mix_w = mix.facts(), .norm_w = nw.facts(), .h_next = hn_mut.facts(), .mixed_out = mx_mut.facts() });
         const v_h = try qs.op_contract.validate(&hc.hc_mix.HC_MIX_CONTRACT, .metal, &facts, 1e-6);
@@ -2382,7 +2167,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
             "(out + 0u) = metal::vec<bfloat, 2>(as_type<bfloat>(ushort(as_type<uint>(v0) >> 16u)), as_type<bfloat>(ushort(as_type<uint>(v1) >> 16u)));",
         );
         defer allocator.free(mut_msl);
-        const pso_m = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.quant_hint8_rot_generic_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.quant_hint8_rot_generic_bf16_metal_math_mode });
+        const pso_m = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.quant_hint8_rot_generic_bf16_metal_fn, fusion_gen.quant_hint8_rot_generic_bf16_metal_math_mode);
         const root = quant.graphs.graph_quant_hint8_rot_generic_bf16.single;
         const facts: qs.op_contract.Facts(quant.hint8_rot.Hint8RotArg) = .init(.{ .x = x.facts(), .x_rot = y_mut.facts() });
         const v = try qs.op_contract.validate(&quant.hint8_rot.HINT8_ROT_CONTRACT, .metal, &facts, {});
@@ -2433,7 +2218,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
             "return as_type<bfloat>(ushort(as_type<uint>(float(y_norm_bf) * float(sig_bf)) >> 16u));",
         );
         defer allocator.free(mut_msl);
-        const pso_m = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.gdn_bf16_norm_gate_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.gdn_bf16_norm_gate_bf16_metal_math_mode });
+        const pso_m = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.gdn_bf16_norm_gate_bf16_metal_fn, fusion_gen.gdn_bf16_norm_gate_bf16_metal_math_mode);
         const root = gdn.graphs.graph_gdn_bf16_norm_gate_bf16.single;
         const facts: qs.op_contract.Facts(gdn.bf16_norm_gate.Bf16GdnNormGateArg) = .init(.{ .y_in = y.facts(), .z_in = z.facts(), .norm_w = nw.facts(), .y_out = out_mut.facts() });
         const v = try qs.op_contract.validate(&gdn.bf16_norm_gate.BF16_GDN_NORM_GATE_CONTRACT, .metal, &facts, 1e-6);
@@ -2502,7 +2287,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
                 "            if constexpr (D_PER_LANE > 0u) { s0 *= decay; k0 = Loader::loadK(b, qk_off + 0u); q0 = Loader::loadQ(b, qk_off + 0u); v_pred = metal::fma(k0, s0, v_pred); }",
         );
         defer allocator.free(mut_msl);
-        const pso_m = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.gdn_chunk_inplace_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.gdn_chunk_inplace_bf16_metal_math_mode });
+        const pso_m = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.gdn_chunk_inplace_bf16_metal_fn, fusion_gen.gdn_chunk_inplace_bf16_metal_math_mode);
         const root = gdn.graphs.graph_gdn_chunk_inplace_bf16.single;
         const facts: qs.op_contract.Facts(gdn.chunk_inplace.GdnChunkArg) = .init(.{ .q_in = q.facts(), .k_in = k.facts(), .v_in = v.facts(), .g_in = g.facts(), .beta_in = beta.facts(), .state_io = st_mut.facts(), .y_out = y_mut.facts() });
         const v_c = try qs.op_contract.validate(&gdn.chunk_inplace.GDN_CHUNK_CONTRACT, .metal, &facts, {});
@@ -2564,7 +2349,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
             "return as_type<bfloat>(ushort(as_type<uint>(float(stream_bf) + float(addend)) >> 16u));",
         );
         defer allocator.free(mut_msl);
-        const pso_m = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.ple_conv_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.ple_conv_bf16_metal_math_mode });
+        const pso_m = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.ple_conv_bf16_metal_fn, fusion_gen.ple_conv_bf16_metal_math_mode);
         const root = hc.graphs.graph_ple_conv_bf16.single;
         const facts: qs.op_contract.Facts(hc.ple_conv.PleConvArg) = .init(.{ .gvn_in = gvn.facts(), .prev_state = prev.facts(), .conv_w = cw.facts(), .gv_in = gv.facts(), .stream_in = stm.facts(), .out = out_mut.facts(), .next_state = ns_mut.facts() });
         const v_p = try qs.op_contract.validate(&hc.ple_conv.PLE_CONV_CONTRACT, .metal, &facts, .{ .dilation = 3, .has_prev = true });
@@ -2626,7 +2411,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
             "reinterpret_cast<device bfloat*>(b.qs__op_mixed_out)[off] = as_type<bfloat>(ushort(as_type<uint>(v) >> 16u));",
         );
         defer allocator.free(mut_msl);
-        const pso_m = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.hc_mix_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.hc_mix_bf16_metal_math_mode });
+        const pso_m = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.hc_mix_bf16_metal_fn, fusion_gen.hc_mix_bf16_metal_math_mode);
         const root = hc.graphs.graph_hc_mix_bf16.single;
         const facts: qs.op_contract.Facts(hc.hc_mix.HcMixArg) = .init(.{ .h_in = h_in.facts(), .branch_out = br.facts(), .inj_w = inj.facts(), .mix_w = mix.facts(), .norm_w = nw.facts(), .h_next = hn_mut.facts(), .mixed_out = mx_mut.facts() });
         const v_h = try qs.op_contract.validate(&hc.hc_mix.HC_MIX_CONTRACT, .metal, &facts, 1e-6);

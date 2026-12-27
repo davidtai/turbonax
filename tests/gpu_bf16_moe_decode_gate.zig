@@ -169,7 +169,7 @@ fn expectNotEqualBytes(label: []const u8, a: qs.Tensor, b: qs.Tensor) !void {
 fn expectFcNoneFailsClosed(ctx: *qs.Context, fn_name_z: [:0]const u8, msl: []const u8, math_mode: qs.MathMode) !void {
     try std.testing.expectError(
         error.PipelineCompileFailed,
-        ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, msl, fn_name_z, math_mode, &.none),
+        harness.compileRuntimeMslFc(ctx, msl, fn_name_z, math_mode, &.none),
     );
 }
 
@@ -190,7 +190,7 @@ fn compileMutatedKernel(
     }
     const mutated = try std.mem.replaceOwned(u8, allocator, src, needle, replacement);
     defer allocator.free(mutated);
-    return try mut_cache.getOrCompileStaticFc(dev, .msl, mutated, bundle.fn_name_z, bundle.math_mode, fc);
+    return try harness.compileRuntimeMslWithCache(dev, mut_cache, mutated, bundle.fn_name_z, bundle.math_mode, fc);
 }
 
 fn runBf16MoeS1Case(

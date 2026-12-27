@@ -416,7 +416,8 @@ pub fn runHcHostContractTests() !void {
                 um_rows += 1;
                 const s = row.hc_up_mix_prefill_from_h orelse return error.MissingHcSpec;
                 try std.testing.expectEqualStrings("src/qwen4/hc.metal", s.v1_source);
-                const variant: hc.up_mix_prefill.TileVariant = if (s.bn == 128) .bn128_swz1 else .bn32_swz0;
+                if (s.bn != 128) continue;
+                const variant: hc.up_mix_prefill.TileVariant = .bn128_swz1;
                 for (row.shapes) |sh| {
                     const m_u: usize = @intCast(sh.n_dim);
                     const facts: qs.op_contract.Facts(hc.up_mix_prefill.HcUpMixArg) = .init(.{
@@ -437,7 +438,7 @@ pub fn runHcHostContractTests() !void {
             else => unreachable,
         }
     }
-    try std.testing.expectEqual(@as(usize, 71), validated_shapes);
+    try std.testing.expectEqual(@as(usize, 68), validated_shapes);
 
     // Negative contract refusal checks for tightened domains, JHS orientation, eps, and 16-byte alignment.
     {
@@ -993,7 +994,6 @@ fn runHcF64Oracles(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Ar
         const act_s = try allocGuardedTensor(arena, &.{m_i}, .float32, true);
         const inj = try allocGuardedTensor(arena, &.{ 1, m_i, @intCast(hc_n), 1 }, .bfloat16, true);
         const mixed_128 = try allocGuardedTensor(arena, &.{ 1, m_i, @intCast(hidden) }, .bfloat16, true);
-        const mixed_32 = try allocGuardedTensor(arena, &.{ 1, m_i, @intCast(hidden) }, .bfloat16, true);
 
         fillDeterministicBf16Scale(h_in.hostSlice(u16).?, 2001, 0.5);
         fillDeterministicBf16Scale(norm_w.hostSlice(u16).?, 2002, 1.0);
@@ -1040,31 +1040,11 @@ fn runHcF64Oracles(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Ar
             .mixed = mixed_128.view,
             .variant = .bn128_swz1,
         });
-        _ = try hc.encodeHcUpMixPrefillFromH(ctx.dev, &ctx.pipelines, &enc, .{
-            .act_q = act_q.view,
-            .act_s = act_s.view,
-            .up_q = up_q,
-            .up_s = up_s,
-            .h_cur = h_next.view,
-            .norm_w = norm_w,
-            .inv_rms = inv_rms.view,
-            .mixed = mixed_32.view,
-            .variant = .bn32_swz0,
-        });
         enc.end();
         _ = try cb.commitAndWait();
 
-        // Check row 0 and unaligned tail row 32 against pure-Zig f64 oracle; also check BN=128 == BN=32 bit-exact!
+        // Check row 0 and unaligned tail row 32 against pure-Zig f64 oracle.
         const mx128_s = mixed_128.view.hostSlice(u16).?;
-        const mx32_s = mixed_32.view.hostSlice(u16).?;
-        var bn_diffs: usize = 0;
-        for (mx128_s, mx32_s) |a, b| {
-            if (a != b) bn_diffs += 1;
-        }
-        if (bn_diffs != 0) {
-            std.debug.print("[HC-F64-ORACLE PREFILL] FAIL bn128 vs bn32 diffs={d}\n", .{bn_diffs});
-            try std.testing.expectEqual(@as(usize, 0), bn_diffs);
-        }
 
         var max_ir_err: f64 = 0.0;
         var max_mix_err: f64 = 0.0;
@@ -1763,10 +1743,10 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
         std.debug.print("[HC-EDGE 2/4] MODE5 no_inj M=17 tail + zero-row FLOOR_S 0-ULP PASS\n", .{});
     }
 
-    // 3 & 4. MODE 6 cross-boundary shapes: BN=128 at M=17 (< BM=32 tail) and BN=32 at M=77 (> 64 multi-tile + tail).
+    // 3 & 4. MODE 6 cross-boundary shapes: BN=128 at M=17 (< BM=32 tail) and v1 BN=32 vs v2 BN=128 at M=77 (> 64 multi-tile + tail).
     const um_cases = [_]struct { record_line: u32, m: i32, variant: hc.up_mix_prefill.TileVariant, label: []const u8 }{
         .{ .record_line = 131, .m = 17, .variant = .bn128_swz1, .label = "[HC-EDGE 3/4] MODE6 BN=128 SWZ=1 M=17 (<32 tail)" },
-        .{ .record_line = 252, .m = 77, .variant = .bn32_swz0, .label = "[HC-EDGE 4/4] MODE6 BN=32 SWZ=0 M=77 (>64 multi-tile+tail)" },
+        .{ .record_line = 252, .m = 77, .variant = .bn128_swz1, .label = "[HC-EDGE 4/4] MODE6 v1 BN=32 vs v2 BN=128 SWZ=1 M=77 (>64 multi-tile+tail)" },
     };
     for (um_cases, 0..) |uc, ci| {
         var found_row: ?table.DispatchRow = null;
@@ -1800,9 +1780,13 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
         var v1 = try compileV1HcUpMixPrefillFromH(allocator, ctx, row, &ins, &outs);
         defer v1.deinit(allocator);
 
+        const s_um = row.hc_up_mix_prefill_from_h orelse return error.MissingHcSpec;
         const m_tiles: u32 = (@as(u32, @intCast(uc.m)) + 31) / 32;
-        const d_tiles: u32 = if (uc.variant == .bn128_swz1) 16 else 64;
-        const grid_th: [3]u32 = .{ d_tiles * 128, m_tiles, 1 };
+        const d_tiles: u32 = 2048 / s_um.bn;
+        const grid_th: [3]u32 = if (s_um.hc6_swz != 0)
+            .{ d_tiles * m_tiles * 128, 1, 1 }
+        else
+            .{ d_tiles * 128, m_tiles, 1 };
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
@@ -2329,7 +2313,9 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                     var v1 = try compileV1HcUpMixPrefillFromH(allocator, &ctx, row, &ins, &outs);
                     defer v1.deinit(allocator);
 
-                    const variant: hc.up_mix_prefill.TileVariant = if (s.bn == 128) .bn128_swz1 else .bn32_swz0;
+                    // Both v1 BN=128 (L131) and retired v1 BN=32 (L252) are served by v2 `.bn128_swz1`.
+                    try std.testing.expect(s.bn == 128 or s.bn == 32);
+                    const variant: hc.up_mix_prefill.TileVariant = .bn128_swz1;
                     const v2_spec: hc.HcUpMixPrefillFromHSpec = .{
                         .act_q = aq,
                         .act_s = as,
@@ -2348,7 +2334,9 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                         try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, shape.grid, shape.tg, null);
                         const res = try hc.encodeHcUpMixPrefillFromH(ctx.dev, &ctx.pipelines, &enc, v2_spec);
                         try std.testing.expectEqualStrings(v2_id, res.graph_name);
-                        try std.testing.expectEqual([3]u32{ shape.grid[0] / shape.tg[0], shape.grid[1] / shape.tg[1], shape.grid[2] / shape.tg[2] }, res.grid);
+                        const m_u: u32 = @intCast(m_i);
+                        const exp_v2_grid: [3]u32 = .{ (2048 / 128) * ((m_u + 31) / 32), 1, 1 };
+                        try std.testing.expectEqual(exp_v2_grid, res.grid);
                         try std.testing.expectEqual(shape.tg, res.tg);
                         enc.end();
                         _ = try cb.commitAndWait();
@@ -2495,7 +2483,7 @@ test "gpu-hc-parity: 1ff1b38 HC_MODE 6 1000 adversarial tie sets are bit-equal a
         .norm_w = norm_w,
         .inv_rms = inv_rms,
         .mixed = mixed,
-        .variant = .bn32_swz0,
+        .variant = .bn128_swz1,
     };
 
     var fail_sets: usize = 0;
@@ -2581,5 +2569,5 @@ test "gpu-hc-parity: 1ff1b38 HC_MODE 6 1000 adversarial tie sets are bit-equal a
         );
         return error.ParityMismatch;
     }
-    std.debug.print("[HC-TIE1000] 1000 adversarial tie sets (32 identical rows x 2048 cols) on hc_up_mix_prefill_from_h_bn32_swz0: PASS\n", .{});
+    std.debug.print("[HC-TIE1000] 1000 adversarial tie sets (32 identical rows x 2048 cols) on hc_up_mix_prefill_from_h_bn128_swz1: PASS\n", .{});
 }

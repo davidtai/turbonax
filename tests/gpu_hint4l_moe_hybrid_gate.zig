@@ -1104,8 +1104,8 @@ fn runAll(do_timing: bool) !void {
         }
         try harness.verifyAllOutputsExact(&.{.{ .name = "grp_y2", .v1 = gy2_v1.gt, .v2 = gy2_v2.gt }}, "grouped_m13_16_s2");
         if (do_timing) {
-            const pso_gs1 = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, grp.GROUPED_S1_BUNDLE.msl_source.?, grp.GROUPED_S1_BUNDLE.fn_name_z, grp.GROUPED_S1_BUNDLE.math_mode);
-            const pso_gs2 = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, grp.GROUPED_S2_BUNDLE.msl_source.?, grp.GROUPED_S2_BUNDLE.fn_name_z, grp.GROUPED_S2_BUNDLE.math_mode);
+            const pso_gs1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, grp.GROUPED_S1_BUNDLE);
+            const pso_gs2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, grp.GROUPED_S2_BUNDLE);
             const gs1_spec: grp.Hint4lGroupedS1Spec = .{
                 .x_rot = g_x1.t, .w = w1.t, .ms = ms1.t, .ws = ws1.t,
                 .active_exp = g_ae.t, .exp_off = g_eo.t, .num_active = g_na.t, .sorted_pair = g_sp.t, .y = gy1_v2.t,

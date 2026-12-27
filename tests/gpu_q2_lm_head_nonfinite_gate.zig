@@ -10,7 +10,7 @@
 //! `rem=0` & tail `rem=1`, direct active `-Inf`, finite `f16` dequant overflow, `f32`-to-`bf16`
 //! overflow, masked Pass-1+Pass-2 negative controls, and per-row isolation):
 //!   1. `Q2G64NaxSmallMCore` (`lse0`/`lse1`, `M=4`, `vocab=512` & tail `vocab=513`, per-row isolation)
-//!   2. `Q2G64GemvTop32Core` (`BM=1,2,3` x `lse0`/`lse1`, `vocab=1024` & tail `vocab=1025`, per-row isolation)
+//!   2. `Q2G64GemvTop32Core` (`BM=1` x `lse0`/`lse1`, `vocab=1024` & tail `vocab=1025`; `BM=2..3` refused)
 //!   3. `Q2Top32RerankBlkCore` (`lse`/`nolse_k16`, `f16`/`bf16`, Pass-1 -> Pass-2 + Pass-2-only NaN/+Inf/-Inf/bf16-ovf, `top_ids == vocab`, masked Pass-1+Pass-2 control)
 //!   4. 10 single-site compiled revert-mutants covering every detection and output-poisoning site.
 
@@ -362,17 +362,22 @@ test "gpu-q2-nonfinite: Pass-1 Q2G64NaxSmallMCore propagates NaN/+Inf/-Inf/f16-o
     std.debug.print("[Q2-NF] Pass-1 Q2G64NaxSmallMCore (lse0/lse1, rem=0/1, direct -Inf, f16-ovf, row isolation, masked control) PASS\n", .{});
 }
 
-test "gpu-q2-nonfinite: Pass-1 Q2G64GemvTop32Core propagates NaN/+Inf/-Inf across BM=1..3 with row isolation" {
+test "gpu-q2-nonfinite: Pass-1 Q2G64GemvTop32Core propagates NaN/+Inf/-Inf at BM=1 (BM=2..3 retired)" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
+    // BM=2..3 GEMV bundles are retired (M >= 2 uses Q2G64NaxSmallMCore, verified in Test 1).
+    try std.testing.expectError(error.InvalidShape, q2.q2GemvBundleFor(2, false));
+    try std.testing.expectError(error.InvalidShape, q2.q2GemvBundleFor(3, true));
+
     const k_dim: u32 = 256;
     const ng64: u32 = k_dim / 64;
 
-    for ([_]u32{ 1, 2, 3 }) |bm| {
+    const bm: u32 = 1;
+    {
         for ([_]u32{ 1024, 1025 }) |vocab| {
             const num_tgs = q2.numTgsForGemv(vocab); // 8 or 9 (tail rem=1)
             for ([_]bool{ false, true }) |need_lse| {
@@ -422,32 +427,7 @@ test "gpu-q2-nonfinite: Pass-1 Q2G64GemvTop32Core propagates NaN/+Inf/-Inf acros
                 }
                 try std.testing.expect(!scanOutVNonFinite(ov_base.hostSlice(f32).?, bm, num_tgs, vocab, 128));
 
-                // 2. Per-row isolation on BM=3: poison x_rot row 1 ONLY -> row 1 NaN, rows 0 & 2 0-ULP finite!
-                if (bm == 3 and vocab == 1024) {
-                    const saved_x = x_rot.hostSlice(u16).?[1 * k_dim + 0];
-                    x_rot.hostSlice(u16).?[1 * k_dim + 0] = F16_NAN_BITS;
-                    {
-                        var cb = try ctx.beginCommandBuffer(false);
-                        var enc = try cb.beginCompute();
-                        try q2.encodeQ2GemvTop32WithPso(&enc, pso, spec, x_rot, wq_q2, ws_q2, wb_q2, mask, ov_nf, oi_nf, if (need_lse) om_nf else null, if (need_lse) os_nf else null);
-                        enc.end();
-                        _ = try cb.commitAndWait();
-                    }
-                    x_rot.hostSlice(u16).?[1 * k_dim + 0] = saved_x;
-
-                    try std.testing.expect(!scanRowOutVNonFinite(ov_nf.hostSlice(f32).?, 0, num_tgs, vocab, 128));
-                    try std.testing.expect(scanRowOutVNonFinite(ov_nf.hostSlice(f32).?, 1, num_tgs, vocab, 128));
-                    try std.testing.expect(!scanRowOutVNonFinite(ov_nf.hostSlice(f32).?, 2, num_tgs, vocab, 128));
-                    for ([_]usize{ 0, 2 }) |r| {
-                        for (0..num_tgs * 4) |idx| {
-                            const off = r * num_tgs * 4 + idx;
-                            try std.testing.expectEqual(@as(u32, @bitCast(ov_base.hostSlice(f32).?[off])), @as(u32, @bitCast(ov_nf.hostSlice(f32).?[off])));
-                            try std.testing.expectEqual(oi_base.hostSlice(i32).?[off], oi_nf.hostSlice(i32).?[off]);
-                        }
-                    }
-                }
-
-                // 3. Partial single-row weight NaN, direct +Inf, and direct -Inf alongside 127 finite rows per TG
+                // 2. Partial single-row weight NaN, direct +Inf, and direct -Inf alongside 127 finite rows per TG
                 const ws_sl = ws_q2.hostSlice(u16).?;
                 const wb_sl = wb_q2.hostSlice(u16).?;
                 ws_sl[37 * ng64 + 0] = F16_NAN_BITS; // TG 0: NaN
@@ -549,7 +529,7 @@ test "gpu-q2-nonfinite: Pass-1 Q2G64GemvTop32Core propagates NaN/+Inf/-Inf acros
             }
         }
     }
-    std.debug.print("[Q2-NF] Pass-1 Q2G64GemvTop32Core (BM=1..3, lse0/lse1, rem=0/1, direct -Inf, row isolation, masked LSE match) PASS\n", .{});
+    std.debug.print("[Q2-NF] Pass-1 Q2G64GemvTop32Core (BM=1, lse0/lse1, rem=0/1, direct -Inf, masked LSE match; BM=2..3 refused) PASS\n", .{});
 }
 
 test "gpu-q2-nonfinite: Pass-2 Q2Top32RerankBlkCore propagates Pass-1 and Pass-2 HINT8 non-finite (lse & nolse_k16, f16/bf16)" {
@@ -562,8 +542,8 @@ test "gpu-q2-nonfinite: Pass-2 Q2Top32RerankBlkCore propagates Pass-1 and Pass-2
     const m_rows: u32 = 2;
     const k_dim: u32 = 256;
     const ng64: u32 = k_dim / 64;
-    const vocab: u32 = 1025; // 9 GEMV TGs, tail rem=1 (exercises legitimate -INFINITY/VOCAB padding!)
-    const num_tgs = q2.numTgsForGemv(vocab);
+    const vocab: u32 = 1025; // 17 NAX Small-M TGs (BN=64), tail rem=1 (exercises legitimate -INFINITY/VOCAB padding!)
+    const num_tgs = q2.numTgsForNaxSmallM(vocab);
     const topk: u32 = 4;
 
     for ([_]qs.DType{ .float16, .bfloat16 }) |x_dt| {
@@ -599,7 +579,7 @@ test "gpu-q2-nonfinite: Pass-2 Q2Top32RerankBlkCore propagates Pass-1 and Pass-2
         const top_lps = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(topk) }, .float32);
         const top_ids_nolse = try arena.allocTensor(&.{ @intCast(m_rows) }, .int32);
 
-        const p1_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, try q2.q2GemvBundleFor(m_rows, true));
+        const p1_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2.q2_nax_smallm_lse1_bundle);
         const p2_lse_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, try q2.q2RerankBlkBundleFor(true, x_dt));
         const p2_nolse_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, try q2.q2RerankBlkBundleFor(false, x_dt));
 
@@ -611,14 +591,14 @@ test "gpu-q2-nonfinite: Pass-2 Q2Top32RerankBlkCore propagates Pass-1 and Pass-2
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try q2.encodeQ2GemvTop32WithPso(&enc, p1_pso, p1_spec, x_p1, wq_q2, ws_q2, wb_q2, mask, ov, oi, om, os);
+            try q2.encodeQ2NaxSmallMWithPso(&enc, p1_pso, p1_spec, x_p1, wq_q2, ws_q2, wb_q2, mask, ov, oi, om, os);
             enc.memoryBarrierBuffers();
             try q2.encodeQ2RerankBlkWithPso(&enc, p2_lse_pso, p2_lse_spec, x_p2, wq_h8, ws_h8, ov, oi, om, os, top_ids, top_lps);
             try q2.encodeQ2RerankBlkWithPso(&enc, p2_nolse_pso, p2_nolse_spec, x_p2, wq_h8, ws_h8, ov, oi, null, null, top_ids_nolse, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try std.testing.expect(!scanOutVNonFinite(ov.hostSlice(f32).?, m_rows, num_tgs, vocab, 128));
+        try std.testing.expect(!scanOutVNonFinite(ov.hostSlice(f32).?, m_rows, num_tgs, vocab, 64));
         for (top_lps.hostSlice(f32).?) |lp| try std.testing.expect(std.math.isFinite(lp));
         for (top_ids.hostSlice(i32).?) |tid| try std.testing.expect(tid >= 0 and tid < @as(i32, @intCast(vocab)));
         for (top_ids_nolse.hostSlice(i32).?) |tid| try std.testing.expect(tid >= 0 and tid < @as(i32, @intCast(vocab)));
@@ -661,47 +641,47 @@ test "gpu-q2-nonfinite: Pass-2 Q2Top32RerankBlkCore propagates Pass-1 and Pass-2
         }
         ws_h8.hostSlice(f32).?[cand_id_hit] = saved_ws;
 
-        // 3. Pass-1 -> Pass-2 propagation: plant single partial NaN in Pass-1 TG 0 alongside 127 finite rows;
+        // 3. Pass-1 -> Pass-2 propagation: plant single partial NaN in Pass-1 TG 0 alongside 63 finite rows;
         //    BOTH LSE (`top_lps == NaN`, `top_ids == VOCAB`) AND `nolse_k16` (`top_ids_nolse == VOCAB`) must fail closed!
         ws_q2.hostSlice(u16).?[37 * ng64 + 0] = F16_NAN_BITS;
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try q2.encodeQ2GemvTop32WithPso(&enc, p1_pso, p1_spec, x_p1, wq_q2, ws_q2, wb_q2, mask, ov, oi, om, os);
+            try q2.encodeQ2NaxSmallMWithPso(&enc, p1_pso, p1_spec, x_p1, wq_q2, ws_q2, wb_q2, mask, ov, oi, om, os);
             enc.memoryBarrierBuffers();
             try q2.encodeQ2RerankBlkWithPso(&enc, p2_lse_pso, p2_lse_spec, x_p2, wq_h8, ws_h8, ov, oi, om, os, top_ids, top_lps);
             try q2.encodeQ2RerankBlkWithPso(&enc, p2_nolse_pso, p2_nolse_spec, x_p2, wq_h8, ws_h8, ov, oi, null, null, top_ids_nolse, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
-        try std.testing.expect(scanOutVNonFinite(ov.hostSlice(f32).?, m_rows, num_tgs, vocab, 128));
+        try std.testing.expect(scanOutVNonFinite(ov.hostSlice(f32).?, m_rows, num_tgs, vocab, 64));
         for (top_lps.hostSlice(f32).?) |lp| try std.testing.expect(std.math.isNan(lp));
         for (top_ids.hostSlice(i32).?) |tid| try std.testing.expectEqual(@as(i32, @intCast(vocab)), tid);
         for (top_ids_nolse.hostSlice(i32).?) |tid| try std.testing.expectEqual(@as(i32, @intCast(vocab)), tid);
 
-        // 4. Combined Pass-1 + Pass-2 masked negative control: mask poisoned row 37 AND all 128 rows
+        // 4. Combined Pass-1 + Pass-2 masked negative control: mask poisoned row 37 AND all 64 rows
         //    of TG 4 (emitting legitimate -INFINITY/VOCAB); Pass-2 (LSE and nolse_k16) must stay finite
         //    with valid token IDs < vocab.
         const mask_sl = mask.hostSlice(u8).?;
         mask_sl[37] = 1;
-        for (4 * 128 .. 5 * 128) |idx| mask_sl[idx] = 1;
+        for (4 * 64 .. 5 * 64) |idx| mask_sl[idx] = 1;
         const p1_spec_masked: q2.Q2Pass1Spec = .{ .m_rows = m_rows, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = true, .need_lse = true };
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            try q2.encodeQ2GemvTop32WithPso(&enc, p1_pso, p1_spec_masked, x_p1, wq_q2, ws_q2, wb_q2, mask, ov, oi, om, os);
+            try q2.encodeQ2NaxSmallMWithPso(&enc, p1_pso, p1_spec_masked, x_p1, wq_q2, ws_q2, wb_q2, mask, ov, oi, om, os);
             enc.memoryBarrierBuffers();
             try q2.encodeQ2RerankBlkWithPso(&enc, p2_lse_pso, p2_lse_spec, x_p2, wq_h8, ws_h8, ov, oi, om, os, top_ids, top_lps);
             try q2.encodeQ2RerankBlkWithPso(&enc, p2_nolse_pso, p2_nolse_spec, x_p2, wq_h8, ws_h8, ov, oi, null, null, top_ids_nolse, null);
             enc.end();
             _ = try cb.commitAndWait();
         }
-        // TG 4 (all 128 rows masked) and tail-TG padding slots (`rem=1`, slots 1..3) MUST emit
+        // TG 4 (all 64 rows masked) and tail-TG padding slots (`rem=1`, slots 1..3) MUST emit
         // legitimate -INFINITY / vocab; every other valid slot (including TG 0 where only poisoned
         // row 37 is masked) MUST remain strictly finite across all `m_rows`.
         const ov_sl = ov.hostSlice(f32).?;
         const oi_sl = oi.hostSlice(i32).?;
-        const rem = vocab % 128;
+        const rem = vocab % 64;
         const row_stride: usize = @as(usize, num_tgs) * 4;
         for (0..m_rows) |r| {
             for (0..num_tgs) |tg| {
