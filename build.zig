@@ -138,13 +138,11 @@ pub fn build(b: *std.Build) void {
     });
 
     const step = b.step("test", "Run all MLX-free v1 + v2 PR 1 host tests, table checks, and Metal 4.0 AIR lint");
-    for ([_][]const u8{ "tune", "host", "dispatch_env", "digests", "pack_test" }) |name| {
-        const libc = std.mem.eql(u8, name, "pack_test");
+    for ([_][]const u8{ "tune", "host", "dispatch_env", "digests" }) |name| {
         const mod = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
             .target = target,
             .optimize = optimize,
-            .link_libc = libc,
             .imports = &.{
                 .{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod },
                 .{ .name = "retrofit", .module = retrofit_mod },
@@ -711,12 +709,7 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_pkg_d_refusal_parity.step);
     step.dependOn(&run_pkg_d_refusal_parity.step);
 
-    // Pure-Zig BF16 MoE Decode v1-vs-v2 refusal-parity host test (uses shared `groups/common/refusal_grid.zig`).
-    const v1_bf16_moe_refusal_mod = b.createModule(.{
-        .root_source_file = b.path("src/w8a8/bf16_moe_refusal.zig"),
-        .target = host_target,
-        .optimize = optimize,
-    });
+    // Pure-Zig BF16 MoE Decode v1-vs-v2 refusal-parity host test (frozen live v1 answers, `groups/common/refusal_grid.zig`).
     const bf16_moe_decode_refusal_test = addStrictTest(b, .{
         .name = "turbonax-bf16-moe-decode-refusal-test",
         .root_module = b.createModule(.{
@@ -726,7 +719,6 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "refusal_grid", .module = refusal_grid_mod },
-                .{ .name = "v1_bf16_moe_refusal", .module = v1_bf16_moe_refusal_mod },
                 .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             },
         }),
@@ -1407,12 +1399,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "retrofit", .module = retrofit_mod },
         },
     });
-    hint8_convert_gate_mod.addAnonymousImport("v1_convert_bank_metal", .{
-        .root_source_file = b.path("src/w8a8/hint8_convert_bank.metal"),
-    });
-    hint8_convert_gate_mod.addAnonymousImport("v1_convert_linear_metal", .{
-        .root_source_file = b.path("src/w8a8/hint8_convert_linear.metal"),
-    });
 
     const hint8_convert_parity_test = addStrictTest(b, .{
         .name = "turbonax-hint8-convert-parity",
@@ -2056,7 +2042,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
         },
     });
-    bf16_moe_decode_gate_mod.addAnonymousImport("v1_bf16_moe_metal", .{ .root_source_file = b.path("src/w8a8/bf16_moe.metal") });
     const bf16_moe_decode_parity_test = addStrictTest(b, .{
         .name = "turbonax-bf16-moe-decode-parity",
         .root_module = bf16_moe_decode_gate_mod,
@@ -2177,15 +2162,6 @@ pub fn build(b: *std.Build) void {
         },
     });
     pkg_a_attn_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
-    pkg_a_attn_gate_mod.addAnonymousImport("v1_nax_tiles_metal", .{ .root_source_file = b.path("src/attention/nax_tiles.metal") });
-    pkg_a_attn_gate_mod.addAnonymousImport("v1_nax_attention_metal", .{ .root_source_file = b.path("src/attention/nax_attention.metal") });
-    pkg_a_attn_gate_mod.addAnonymousImport("v1_nax_attention_entry_metal", .{ .root_source_file = b.path("src/attention/nax_attention_entry.metal") });
-    pkg_a_attn_gate_mod.addAnonymousImport("v1_nax_attention_256q8_entry_metal", .{ .root_source_file = b.path("src/attention/nax_attention_256q8_entry.metal") });
-    pkg_a_attn_gate_mod.addAnonymousImport("v1_lane_attn_partial_metal", .{ .root_source_file = b.path("src/attention/lane_attn_partial.metal") });
-    pkg_a_attn_gate_mod.addAnonymousImport("v1_lane_attn_tail_metal", .{ .root_source_file = b.path("src/attention/lane_attn_tail.metal") });
-    pkg_a_attn_gate_mod.addAnonymousImport("v1_lane_attn_merge_metal", .{ .root_source_file = b.path("src/attention/lane_attn_merge.metal") });
-    pkg_a_attn_gate_mod.addAnonymousImport("v1_qsa_score_header_metal", .{ .root_source_file = b.path("src/attention/qsa_score_header.metal") });
-    pkg_a_attn_gate_mod.addAnonymousImport("v1_qkv_mpp_metal", .{ .root_source_file = b.path("src/attention/qkv_mpp.metal") });
     pkg_a_attn_gate_mod.addAnonymousImport("v1_int8_attn_quant_metal", .{ .root_source_file = b.path("src/dit/int8_attn_quant.metal") });
     pkg_a_attn_gate_mod.addAnonymousImport("v1_int8_attn_vprep_metal", .{ .root_source_file = b.path("src/dit/int8_attn_vprep.metal") });
     pkg_a_attn_gate_mod.addAnonymousImport("v1_int8_attn_metal", .{ .root_source_file = b.path("src/dit/int8_attn.metal") });

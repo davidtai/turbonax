@@ -43,14 +43,8 @@ pub const hint8_gemv = @import("w8a8/hint8_gemv.zig");
 /// with their argmax and top-k (HINT8, Q4-G64, Q2-G64), the affine Q4-G64 GEMV, the hardware W8A16 GEMV, and the
 /// block-major B256F and fused narrow int8 GEMMs (src/w8a8/hint8_decode.zig).
 pub const hint8_decode = @import("w8a8/hint8_decode.zig");
-/// The retrofit converters: an NVFP4, MXFP8 or 8-bit affine expert bank or linear to `I8-H<h>-RF` on the GPU, in one
-/// pass (src/w8a8/hint8_convert.zig).
-pub const hint8_convert = @import("w8a8/hint8_convert.zig");
 /// HINT8 3D MoE kernels: the prefill cooperative NAX GEMM and the decode gather-GEMV (src/w8a8/hint8_moe.zig).
 pub const hint8_moe = @import("w8a8/hint8_moe.zig");
-/// Fused BF16 3D MoE decode gather-GEMV kernels (`M = 1..4`, Stage 1 + SwiGLU and the Stage 2 weighted sum)
-/// (src/w8a8/bf16_moe.zig).
-pub const bf16_moe = @import("w8a8/bf16_moe.zig");
 /// Fused HINT8 MoE prefill (Stage 1 SwiGLU + H256 quantizer, Stage 2 scatter-reduce) and the multi-row decode GEMVs
 /// (src/w8a8/hint8_moe_fused.zig).
 pub const hint8_moe_fused = @import("w8a8/hint8_moe_fused.zig");
@@ -64,14 +58,6 @@ pub const qwen4 = @import("qwen4/qwen4.zig");
 /// Query-sparse attention (QSA): the fused block score, the radix top-k select, and the sparse prefill and decode
 /// gather SDPA (src/attention/qsa.zig).
 pub const qsa = @import("attention/qsa.zig");
-/// The `hint8-rf` pack (README "The hint8-rf pack"), MLX-free: its reader (`rf`), safetensors files (`files`), writer
-/// (`writer`) and the retrofit sources' dequantize (`retrofit`) (src/pack/).
-pub const pack = struct {
-    pub const rf = @import("pack/rf.zig");
-    pub const files = @import("pack/files.zig");
-    pub const writer = @import("pack/writer.zig");
-    pub const retrofit = @import("retrofit");
-};
 /// The int8 GEMM formats of docs/int8-formats.md on the host, to the bit (`HINT8`, names, the H<h> rotation, the F
 /// quantizer, the R, B and B/R folds, the arm list), and their float64 study with planted controls (src/w8a8/).
 pub const w8a8_block_f64 = @import("w8a8_block_f64");
@@ -79,18 +65,8 @@ pub const dense_rf_v1_refusal = @import("dense_rf_v1_refusal.zig");
 pub const dense_rf_rules = @import("dense_rf_rules.zig");
 /// The int8 attention against float64 over its own codes, with planted controls (src/dit/).
 pub const int8_attn_f64 = @import("dit/int8_attn_f64.zig");
-/// The NAX prefill attention against float64, with planted controls (src/attention/).
-pub const nax_attention_f64 = @import("attention/nax_attention_f64.zig");
-/// The lane decode attention against float64, with planted controls (src/attention/).
-pub const lane_attn_f64 = @import("attention/lane_attn_f64.zig");
-/// Packed-KV (affine 4/8-bit) attention through matmul2d, t_q 1..8, head dim 256 (src/attention/).
-pub const qkv_mpp = @import("attention/qkv_mpp.zig");
-/// The NAX prefill attention (q/k 192 or 128, v 128; hd-256 int8 QK), MLX's steel attention by way of oMLX (src/attention/).
-pub const nax_attention = @import("attention/nax_attention.zig");
 /// The media DiTs' int8 attention, SageAttention's recipe (src/dit/).
 pub const int8_attn = @import("dit/int8_attn.zig");
-/// Decode attention with the one-row step's bits on every row (src/attention/).
-pub const lane_attn = @import("attention/lane_attn.zig");
 
 pub const Kind = tune.Kind;
 pub const Config = tune.Config;
