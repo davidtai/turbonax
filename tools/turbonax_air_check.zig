@@ -28,6 +28,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const nonfinite_lint = @import("qs_nonfinite_lint");
+const fn_const_check = @import("air_fn_const_check.zig");
 
 const MAX_SRC_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IR_BYTES: usize = 16 * 1024 * 1024;
@@ -3577,6 +3578,9 @@ fn lintWorkerCaptured(ctx: *ParallelLintCtx) void {
             outcome.err = err;
             ctx.outcomes[idx] = outcome;
             continue;
+        };
+        fn_const_check.checkShader(ctx.allocator, ctx.io, src_path, ir_stdout) catch |err| {
+            outcome.err = err;
         };
 
         ctx.outcomes[idx] = outcome;
