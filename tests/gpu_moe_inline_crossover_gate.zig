@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Inline 4-bit HINT4L-G16 Coop Stage-1 (`dual-wb`, 32 barriers, 30,976 B SMEM) & Stage-2 DET5 (`bm64`)
-//! 0-ULP Parity, Live Contract Refusals, 3 Compiled Stage-1 GPU Mutants, and M5 Ultra Crossover Sweep.
+//! 0-ULP Parity, Live Contract Refusals and Compiled Stage-1 GPU Mutants.
 //!
-//! Measures Stage 1 (`s1_f1_dualwb` vs `v4_3+L157` and `qsrv+L157`) and Stage 2 (`s2_f1_bm64` vs
-//! `v4_3+L213` and `qsrv+L213`) separately across `M in {3402, 4096, 4608, 5120, 5632, 6144, 7168, 7680, 8192}`
-//! using captured 40-layer Qwen4 expert histograms (`QWEN4_ROUTING_FILE`) so `STAGE1_HINT4L_MAX_M` and
-//! `STAGE2_HINT4L_MAX_M` are pinned strictly by measurement.
-//!
-//! Steps:
-//!   - `zig build gpu-moe-inline-crossover-parity`: 0-ULP parity across boundaries + DET5 overflow + 3 S1 mutants (no timing).
-//!   - `zig build gpu-moe-inline-crossover-gate`:   0-ULP pre-check + M5 Ultra paired A/B/B/A crossover sweep (3402..8192).
+//! Step: `zig build gpu-moe-inline-crossover-parity`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -32,7 +25,6 @@ const S2_KG: usize = coop.S2_KG; // 2
 const BM_TILE: u32 = coop.S1_BM; // 64
 const S2_MAX_OVF: usize = coop.S2_MAX_OVF; // 262144
 const E_SERVED: usize = 256;
-const N_LAYERS_MODEL: f64 = 40.0;
 
 const SERVED_UNPACK_W13_PIPELINE = "qs_ck_hint4l_moe_unpack_i8_v4_3_2048_16_262144_0_uint8_t_uint64_t_int8_t";
 const SERVED_UNPACK_W2_PIPELINE = "qs_ck_hint4l_moe_unpack_i8_v4_3_512_16_524288_0_uint8_t_uint64_t_int8_t";

@@ -20,8 +20,8 @@
 //   3. An unused element is skipped. It never gets a sentinel index.
 //   4. cooperative_tensor::store() writes only the used elements, so a full tile stored with it needs no check.
 // At runtime, tnx_held_mask<CAP> catches get_capacity() > CAP and poisons outputs with TNX_NAN (rule 2).
-// No standalone v1 host layout probe remains after src/mpp_layout.zig was removed (#156); only
-// qsa_prefill_nax_i8_paired currently runs an in-kernel destination-layout check (`mpp_layout_ok`).
+// tests/gpu_mpp_map_test.zig checks the installed macOS's map (`zig build gpu-mpp-map-parity`, once per macOS version).
+// qsa_prefill_nax_i8_paired also checks its own destination layout in the kernel (`mpp_layout_ok`).
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
