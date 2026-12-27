@@ -64,6 +64,10 @@ pub const encodeSelectSplit = score_select.encodeSelectSplit;
 pub const encodeSelectAuto = score_select.encodeSelectAuto;
 
 pub const encodePrefillNaxI8Paired = prefill.encodePrefillNaxI8Paired;
+pub const encodePrefillNaxI8PairedFc = prefill.encodePrefillNaxI8PairedFc;
+pub const prewarmPrefillNaxI8PairedFc = prefill.prewarmPrefillNaxI8PairedFc;
+pub const buildPrefillNaxI8PairedFnConstants = prefill.buildPrefillNaxI8PairedFnConstants;
+pub const PrefillNaxI8PairedFcKey = prefill.PrefillNaxI8PairedFcKey;
 pub const PrefillNaxI8PairedSpec = prefill.PrefillNaxI8PairedSpec;
 
 pub const QsaDecodeSplitPlan = decode.QsaDecodeSplitPlan;
