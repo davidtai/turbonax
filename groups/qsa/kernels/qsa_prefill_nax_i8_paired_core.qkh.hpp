@@ -727,9 +727,6 @@ struct QsaPrefillNaxI8PairedCore {
                 continue;
             }
             {
-                auto umax_u32 = [](uint a, uint b) __attribute__((always_inline)) -> uint {
-                    return (a > b) ? a : b;
-                };
                 uint ks_hi0_local = 0u;
                 uint ks_hi1_local = 0u;
                 const bool ks_aligned16 = ((reinterpret_cast<ulong>(ks_base) & 15ul) == 0ul);
@@ -753,33 +750,25 @@ struct QsaPrefillNaxI8PairedCore {
                     const uint b3 = (as_type<uint>(kv4.w) & 0x7FFFFFFFu) >> 16u;
                     if (n0_v != 0u) {
                         uint m = b0;
-                        if (n0_v > 1u) m = umax_u32(m, b1);
-                        if (n0_v > 2u) m = umax_u32(m, b2);
-                        if (n0_v > 3u) m = umax_u32(m, b3);
-                        ks_hi0_local = umax_u32(ks_hi0_local, m);
+                        if (n0_v > 1u) m = metal::max(m, b1);
+                        if (n0_v > 2u) m = metal::max(m, b2);
+                        if (n0_v > 3u) m = metal::max(m, b3);
+                        ks_hi0_local = metal::max(ks_hi0_local, m);
                     }
                     if (n1_v != 0u) {
                         uint m = b0;
-                        if (n1_v > 1u) m = umax_u32(m, b1);
-                        if (n1_v > 2u) m = umax_u32(m, b2);
-                        if (n1_v > 3u) m = umax_u32(m, b3);
-                        ks_hi1_local = umax_u32(ks_hi1_local, m);
+                        if (n1_v > 1u) m = metal::max(m, b1);
+                        if (n1_v > 2u) m = metal::max(m, b2);
+                        if (n1_v > 3u) m = metal::max(m, b3);
+                        ks_hi1_local = metal::max(ks_hi1_local, m);
                     }
                 }
-                auto simd_umax_u32 = [&](uint v) __attribute__((always_inline)) -> uint {
-                    v = umax_u32(v, metal::simd_shuffle_xor(v, ushort(16)));
-                    v = umax_u32(v, metal::simd_shuffle_xor(v, ushort(8)));
-                    v = umax_u32(v, metal::simd_shuffle_xor(v, ushort(4)));
-                    v = umax_u32(v, metal::simd_shuffle_xor(v, ushort(2)));
-                    v = umax_u32(v, metal::simd_shuffle_xor(v, ushort(1)));
-                    return v;
-                };
-                const uint sg_hi0 = simd_umax_u32(ks_hi0_local);
-                const uint sg_hi1 = simd_umax_u32(ks_hi1_local);
+                const uint sg_hi0 = metal::simd_max(ks_hi0_local);
+                const uint sg_hi1 = metal::simd_max(ks_hi1_local);
                 if (lane == 0u) {
                     const uint prev = s11.uni[2 * CAP_R + int(dh)];
-                    const uint merged_hi0 = umax_u32(prev & 0xFFFFu, sg_hi0);
-                    const uint merged_hi1 = umax_u32(prev >> 16u, sg_hi1);
+                    const uint merged_hi0 = metal::max(prev & 0xFFFFu, sg_hi0);
+                    const uint merged_hi1 = metal::max(prev >> 16u, sg_hi1);
                     s11.uni[2 * CAP_R + int(dh)] = merged_hi0 | (merged_hi1 << 16u);
                 }
             }
@@ -790,13 +779,8 @@ struct QsaPrefillNaxI8PairedCore {
         const uint u1 = s11.uni[2 * CAP_R + 1];
         const uint u2 = s11.uni[2 * CAP_R + 2];
         const uint u3 = s11.uni[2 * CAP_R + 3];
-        auto umax4_u32 = [](uint a, uint b, uint c, uint d) __attribute__((always_inline)) -> uint {
-            const uint ab = (a > b) ? a : b;
-            const uint cd = (c > d) ? c : d;
-            return (ab > cd) ? ab : cd;
-        };
-        const uint ks_hi0 = umax4_u32(u0 & 0xFFFFu, u1 & 0xFFFFu, u2 & 0xFFFFu, u3 & 0xFFFFu);
-        const uint ks_hi1 = umax4_u32(u0 >> 16u, u1 >> 16u, u2 >> 16u, u3 >> 16u);
+        const uint ks_hi0 = metal::max(metal::max(u0 & 0xFFFFu, u1 & 0xFFFFu), metal::max(u2 & 0xFFFFu, u3 & 0xFFFFu));
+        const uint ks_hi1 = metal::max(metal::max(u0 >> 16u, u1 >> 16u), metal::max(u2 >> 16u, u3 >> 16u));
         const float ks_mag0 = as_type<float>(ks_hi0 << 16u);
         const float ks_mag1 = as_type<float>(ks_hi1 << 16u);
         if (qs_is_nonfinite_f32(qs0_sc * ks_mag0) || qs_is_nonfinite_f32(max_s.x)) sum_s.x = qs_qnan_f32();
