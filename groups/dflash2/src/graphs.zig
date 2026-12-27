@@ -38,7 +38,7 @@ pub const SUPPORTED_WINDOW: u32 = 2048;
 pub const ATTN_PART_SMEM_BYTES: u32 = 10496;
 pub const EDGES_PROBS_SMEM_BYTES: u32 = 256;
 pub const SCATTER_PROBS_SMEM_BYTES: u32 = 528;
-pub const SAMPLED_SELECT_SMEM_BYTES: u32 = 2064;
+pub const SAMPLED_SELECT_SMEM_BYTES: u32 = 1040;
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
