@@ -2,12 +2,12 @@
 //! Host refusal-parity suite for Package C (`turbonax_gemm_gather`).
 //!
 //! Enforces that v1's refusal specification is the contract for every ported Package C kernel:
-//! imports the shared `groups/common/refusal_grid.zig` checker and calls the real host-only
-//! refusal predicates shared directly with v1's live launchers (`src/{narrow,mlx_gemm,
-//! gather}/refusal.zig`) plus the written header-comment specification for `decoded_gather`
-//! (`src/decoded_gather/refusal.zig`, where v1 has no runtime launcher) against v2's
-//! `op_contract.validate()` over identical boundary shapes (at, just under, and just over
-//! every limit).
+//! compares v1's recorded answers (`v1_refusal_frozen.zig`) with v2's `op_contract.validate()`
+//! over boundary shapes (at, just under, and just over every limit), through the shared
+//! `groups/common/refusal_grid.zig` checker.
+//!
+//! v1's code is gone, so its answers are fixed to the inputs that each grid row has now. Do not
+//! change the inputs of a row: v1's answer for the new inputs is not known.
 //!
 //! Deliberate differences between v1 and v2 are permitted only as explicit named entries in
 //! `refusal_grid.AllowedDiff` with an exact `(v1_ok, v2_ok)` direction and justification.
@@ -16,10 +16,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const gg = @import("turbonax_gemm_gather");
 const refusal_grid = @import("refusal_grid");
-const v1_narrow = @import("v1_narrow_refusal");
-const v1_mlx_gemm = @import("v1_mlx_gemm_refusal");
-const v1_decoded_gather = @import("v1_decoded_gather_refusal");
-const v1_gather = @import("v1_gather_refusal");
+const v1_frozen = @import("v1_refusal_frozen.zig");
 
 const op_contract = qs.op_contract;
 const DType = op_contract.DType;
@@ -33,41 +30,23 @@ const AllowedDiff = refusal_grid.AllowedDiff;
 const GridOutcome = refusal_grid.GridOutcome;
 const checkRefusalGrid = refusal_grid.checkRefusalGrid;
 
-fn toNarrowDType(dt: DType) v1_narrow.DType {
-    return switch (dt) {
-        .bfloat16 => .bfloat16,
-        .float16 => .float16,
-        .float32 => .float32,
-        else => .other,
-    };
+/// v1's recorded answer for row `i` of a grid of `grid_len` cases. The table and the grid must have the same rows in the
+/// same order, so a new, dropped or renamed case fails here.
+fn v1Answer(table: []const refusal_grid.FrozenRow, grid_len: usize, i: usize, name: []const u8) !bool {
+    if (table.len != grid_len) return error.FrozenTableLength;
+    if (!std.mem.eql(u8, table[i].name, name)) {
+        std.debug.print("[refusal-parity] row {d}: the grid has '{s}', v1's record '{s}'\n", .{ i, name, table[i].name });
+        return error.FrozenRowName;
+    }
+    return table[i].v1_ok;
 }
 
-fn toMlxGemmDType(dt: DType) v1_mlx_gemm.DType {
-    return switch (dt) {
-        .bfloat16 => .bfloat16,
-        .float16 => .float16,
-        .float32 => .float32,
-        else => .other,
-    };
-}
-
-fn toDecodedGatherDType(dt: DType) v1_decoded_gather.DType {
-    return switch (dt) {
-        .bfloat16 => .bfloat16,
-        .float16 => .float16,
-        else => .other,
-    };
-}
-
-fn toGatherDType(dt: DType) v1_gather.DType {
-    return switch (dt) {
-        .bfloat16 => .bfloat16,
-        .float16 => .float16,
-        .float32 => .float32,
-        .uint8 => .uint8,
-        .uint32 => .uint32,
-        else => .other,
-    };
+test "refusal-parity: a frozen table that does not match its grid is refused" {
+    const table = [_]refusal_grid.FrozenRow{ .{ .name = "a", .v1_ok = true }, .{ .name = "b", .v1_ok = false } };
+    try std.testing.expect(try v1Answer(&table, 2, 0, "a"));
+    try std.testing.expect(!try v1Answer(&table, 2, 1, "b"));
+    try std.testing.expectError(error.FrozenRowName, v1Answer(&table, 2, 1, "a"));
+    try std.testing.expectError(error.FrozenTableLength, v1Answer(&table, 3, 0, "a"));
 }
 
 // ── Test 1: NarrowGemmN32 boundary refusal parity ──
@@ -105,15 +84,7 @@ test "refusal-parity: NarrowGemmN32 boundary grid matches v1 (named diffs only)"
 
     var outcomes: [grid.len]GridOutcome = undefined;
     for (grid, 0..) |c, i| {
-        const xs = [_]c_int{ @intCast(c.l), @intCast(c.k) };
-        const ws = [_]c_int{ @intCast(c.w0), @intCast(c.w1) };
-        const v1_ok = v1_narrow.gemmN32Accepts(
-            toNarrowDType(c.x_dt),
-            toNarrowDType(c.w_dt),
-            toNarrowDType(c.out_dt),
-            &xs,
-            &ws,
-        );
+        const v1_ok = try v1Answer(&v1_frozen.NARROW, grid.len, i, c.name);
         const facts: op_contract.Facts(narrow.NarrowArg) = .init(.{
             .x = common.makeFakeFactsAt(&.{ c.l, c.k }, c.x_dt, 1, c.x_off),
             .w = common.makeFakeFactsAt(&.{ c.w0, c.w1 }, c.w_dt, 2, 0),
@@ -168,14 +139,7 @@ test "refusal-parity: MlxGemmNt boundary grid matches v1 (named diffs only)" {
 
     var outcomes: [grid.len]GridOutcome = undefined;
     for (grid, 0..) |c, i| {
-        const as_ = [_]c_int{ @intCast(c.m), @intCast(c.k_a) };
-        const bs = [_]c_int{ @intCast(c.n), @intCast(c.k_b) };
-        const v1_ok = v1_mlx_gemm.shapeOfDims(
-            toMlxGemmDType(c.a_dt),
-            toMlxGemmDType(c.b_dt),
-            &as_,
-            &bs,
-        ) != null;
+        const v1_ok = try v1Answer(&v1_frozen.MLX_GEMM, grid.len, i, c.name);
         const facts: op_contract.Facts(mlx_gemm.MlxGemmArg) = .init(.{
             .a = common.makeFakeFactsAt(&.{ c.m, c.k_a }, c.a_dt, 1, 0),
             .b = common.makeFakeFactsAt(&.{ c.n, c.k_b }, c.b_dt, 2, 0),
@@ -229,14 +193,7 @@ test "refusal-parity: DecodedGather plain & gu boundary grid matches written spe
 
     var outcomes: [grid.len]GridOutcome = undefined;
     for (grid, 0..) |c, i| {
-        const v1_ok = v1_decoded_gather.accepts(
-            toDecodedGatherDType(c.dt),
-            @intCast(c.pairs),
-            @intCast(c.k),
-            @intCast(c.n),
-            @intCast(c.e),
-            c.is_gu,
-        );
+        const v1_ok = try v1Answer(&v1_frozen.DECODED_GATHER, grid.len, i, c.name);
         const v2_ok = if (!c.is_gu) blk: {
             const facts: op_contract.Facts(decoded_gather.PlainArg) = .init(.{
                 .x = common.makeFakeFactsAt(&.{ c.pairs, c.k }, c.dt, 1, 0),
@@ -285,7 +242,7 @@ test "refusal-parity: GatherQmm SegDb plain (non-prompt & prompt) boundary grid 
         x_off: usize = 0,
     };
     const grid = [_]Case{
-        // Non-prompt row-block floor (`M >= 16 && M / E >= 4`, v1 `src/gather/refusal.zig`)
+        // Non-prompt row-block floor (`M >= 16 && M / E >= 4`)
         .{ .name = "plain_np_m12_e2", .m = 12, .e = 2, .prompt = false },
         .{ .name = "plain_np_m15_e1", .m = 15, .e = 1, .prompt = false },
         .{ .name = "plain_np_m16_e4", .m = 16, .e = 4, .prompt = false },
@@ -335,24 +292,7 @@ test "refusal-parity: GatherQmm SegDb plain (non-prompt & prompt) boundary grid 
         const w_cols: usize = c.w_cols_override orelse ((c.k * c.bits) / 32);
         const sc_dt: DType = if (c.mx) .uint8 else .bfloat16;
         const n_groups: usize = c.sc_groups_override orelse (if (c.group > 0) c.k / c.group else 1);
-        const x_shape = [_]c_int{ @intCast(x_rows), 1, @intCast(c.k) };
-        const w_shape = [_]c_int{ @intCast(c.e), @intCast(c.n), @intCast(w_cols) };
-        const sc_shape = [_]c_int{ @intCast(c.e), @intCast(c.n), @intCast(n_groups) };
-        const idx_shape = [_]c_int{@intCast(c.m)};
-        const rmap_shape = [_]c_int{@intCast(rmap_len)};
-        const rmap_meta: ?v1_gather.ArrayMeta = if (has_rmap) .{ .dt = .uint32, .shape = &rmap_shape } else null;
-        const v1_ok = v1_gather.supportedDims(
-            .{ .dt = .bfloat16, .shape = &x_shape },
-            .{ .dt = .uint32, .shape = &w_shape },
-            .{ .dt = toGatherDType(sc_dt), .shape = &sc_shape },
-            if (c.mx) .{ .present = false } else .{ .dt = .bfloat16, .shape = &sc_shape },
-            .{ .dt = .uint32, .shape = &idx_shape },
-            c.bits,
-            c.group,
-            c.mx,
-            rmap_meta,
-            c.prompt,
-        );
+        const v1_ok = try v1Answer(&v1_frozen.GATHER_PLAIN, grid.len, i, c.name);
         const max_t: usize = if (c.m > 0 and c.e > 0) gather_qmm.maxTilesFor(@intCast(c.m), @intCast(c.e), 32) else 16;
         const facts: op_contract.Facts(gather_qmm.GatherPlainArg) = .init(.{
             .x = common.makeFakeFactsAt(&.{ x_rows, 1, c.k }, .bfloat16, 1, c.x_off),
@@ -432,47 +372,7 @@ test "refusal-parity: GatherQmm SegDb paired SwiGLU, Routed & Staged boundary gr
     for (swiglu_sep_grid, 0..) |c, i| {
         const up_n = c.up_n orelse c.n;
         const w_cols: usize = (c.k * 4) / 32;
-        const x_shape = [_]c_int{ @intCast(c.m), 1, @intCast(c.k) };
-        const w_shape = [_]c_int{ @intCast(c.e), @intCast(c.n), @intCast(w_cols) };
-        const up_w_shape = [_]c_int{ @intCast(c.e), @intCast(up_n), @intCast(w_cols) };
-        const sc_shape = [_]c_int{ @intCast(c.e), @intCast(c.n), @intCast(c.k / 16) };
-        const up_sc_shape = [_]c_int{ @intCast(c.e), @intCast(up_n), @intCast(c.k / 16) };
-        const idx_shape = [_]c_int{@intCast(c.m)};
-        const esc_shape = [_]c_int{@intCast(c.e)};
-        const st_shape = [_]c_int{@intCast(c.sigtab_len)};
-        const wt_shape = [_]c_int{@intCast(c.row_wt_len orelse 0)};
-        const gate_esc: ?v1_gather.ArrayMeta = if (c.has_esc) .{ .dt = .bfloat16, .shape = &esc_shape } else null;
-        const row_wt_meta: ?v1_gather.ArrayMeta = if (c.row_wt_len != null) .{ .dt = .float32, .shape = &wt_shape } else null;
-
-        const g_ok = v1_gather.supportedDims(
-            .{ .dt = .bfloat16, .shape = &x_shape },
-            .{ .dt = .uint32, .shape = &w_shape },
-            .{ .dt = .uint8, .shape = &sc_shape },
-            .{ .present = false },
-            .{ .dt = .uint32, .shape = &idx_shape },
-            4,
-            16,
-            true,
-            null,
-            false,
-        );
-        const u_ok = v1_gather.supportedDims(
-            .{ .dt = .bfloat16, .shape = &x_shape },
-            .{ .dt = .uint32, .shape = &up_w_shape },
-            .{ .dt = .uint8, .shape = &up_sc_shape },
-            .{ .present = false },
-            .{ .dt = .uint32, .shape = &idx_shape },
-            4,
-            16,
-            true,
-            null,
-            false,
-        );
-        const v1_ok = g_ok and u_ok and
-            v1_gather.pairedBankMatchOk(&w_shape, &up_w_shape) and
-            v1_gather.sigtabFits(.{ .dt = toGatherDType(c.sigtab_dt), .shape = &st_shape }) and
-            v1_gather.expertScalesFitDims(gate_esc, null, @intCast(c.e), .bfloat16) and
-            v1_gather.validWtDims(row_wt_meta, @intCast(c.m));
+        const v1_ok = try v1Answer(&v1_frozen.GATHER_PAIRED, swiglu_sep_grid.len, i, c.name);
 
         const max_t: usize = gather_qmm.maxTilesFor(@intCast(c.m), @intCast(c.e), 32);
         const facts: op_contract.Facts(gather_qmm.GatherPairedArg) = .init(.{
@@ -536,29 +436,7 @@ test "refusal-parity: GatherQmm SegDb paired SwiGLU, Routed & Staged boundary gr
     for (swiglu_fused_grid, 0..) |c, i| {
         const w_n = c.n * 2;
         const w_cols: usize = (c.k * 4) / 32;
-        const x_shape = [_]c_int{ @intCast(c.m), 1, @intCast(c.k) };
-        const w_shape = [_]c_int{ @intCast(c.e), @intCast(w_n), @intCast(w_cols) };
-        const sc_shape = [_]c_int{ @intCast(c.e), @intCast(w_n), @intCast(c.k / 16) };
-        const idx_shape = [_]c_int{@intCast(c.m)};
-        const st_shape = [_]c_int{@intCast(c.sigtab_len)};
-        const wt_shape = [_]c_int{@intCast(c.row_wt_len orelse 0)};
-        const row_wt_meta: ?v1_gather.ArrayMeta = if (c.row_wt_len != null) .{ .dt = .float32, .shape = &wt_shape } else null;
-
-        const v1_ok = v1_gather.supportedDims(
-            .{ .dt = .bfloat16, .shape = &x_shape },
-            .{ .dt = .uint32, .shape = &w_shape },
-            .{ .dt = .uint8, .shape = &sc_shape },
-            .{ .present = false },
-            .{ .dt = .uint32, .shape = &idx_shape },
-            4,
-            16,
-            true,
-            null,
-            true,
-        ) and
-            v1_gather.sigtabFits(.{ .dt = .bfloat16, .shape = &st_shape }) and
-            v1_gather.validWtDims(row_wt_meta, @intCast(c.m)) and
-            v1_gather.fusedWidthOk(@intCast(w_n));
+        const v1_ok = try v1Answer(&v1_frozen.GATHER_PAIRED_FUSED, swiglu_fused_grid.len, i, c.name);
 
         const max_t: usize = gather_qmm.maxTilesFor(@intCast(c.m), @intCast(c.e), 32);
         const facts: op_contract.Facts(gather_qmm.GatherPairedArg) = .init(.{
@@ -626,35 +504,7 @@ test "refusal-parity: GatherQmm SegDb paired SwiGLU, Routed & Staged boundary gr
         const w_n = c.n * 2;
         const w_cols: usize = (c.k * 4) / 32;
         const rw_len = c.rw_len orelse c.m;
-        const x_shape = [_]c_int{ @intCast(c.m), 1, @intCast(c.k) };
-        const w_shape = [_]c_int{ @intCast(c.e), @intCast(w_n), @intCast(w_cols) };
-        const sc_shape = [_]c_int{ @intCast(c.e), @intCast(w_n), @intCast(c.k / 16) };
-        const idx_shape = [_]c_int{@intCast(c.m)};
-        const esc_shape = [_]c_int{@intCast(c.e)};
-        const rw_shape = [_]c_int{@intCast(rw_len)};
-        const gate_esc: ?v1_gather.ArrayMeta = if (c.has_esc) .{ .dt = .bfloat16, .shape = &esc_shape } else null;
-        const route_meta: v1_gather.ArrayMeta = .{ .dt = toGatherDType(c.rw_dt), .shape = &rw_shape };
-
-        const v1_ok = v1_gather.supportedDims(
-            .{ .dt = .bfloat16, .shape = &x_shape },
-            .{ .dt = .uint32, .shape = &w_shape },
-            .{ .dt = .uint8, .shape = &sc_shape },
-            .{ .present = false },
-            .{ .dt = .uint32, .shape = &idx_shape },
-            4,
-            16,
-            true,
-            null,
-            true,
-        ) and v1_gather.routedBankAndRouteDims(
-            @intCast(w_n),
-            @intCast(c.e),
-            .bfloat16,
-            gate_esc,
-            null,
-            route_meta,
-            @intCast(c.m),
-        ) == .ok;
+        const v1_ok = try v1Answer(&v1_frozen.GATHER_ROUTED, routed_grid.len, i, c.name);
 
         const max_t: usize = gather_qmm.maxTilesFor(@intCast(c.m), @intCast(c.e), 32);
         const facts: op_contract.Facts(gather_qmm.GatherPairedArg) = .init(.{
@@ -741,51 +591,7 @@ test "refusal-parity: GatherQmm SegDb paired SwiGLU, Routed & Staged boundary gr
     for (stg_grid, 0..) |c, i| {
         const w_n: usize = if (c.paired) c.n * 2 else c.n;
         const rw_len = c.rw_len orelse c.m;
-        const x_shape = [_]c_int{ @intCast(c.m), 1, @intCast(c.k) };
-        const w_shape = [_]c_int{ @intCast(c.e), @intCast(w_n), @intCast(c.k / 8) };
-        const sc_shape = [_]c_int{ @intCast(c.e), @intCast(w_n), @intCast(c.k / c.group) };
-        const idx_shape = [_]c_int{@intCast(c.m)};
-        const esc_shape = [_]c_int{@intCast(c.e)};
-        const rw_shape = [_]c_int{@intCast(rw_len)};
-        const gate_esc: ?v1_gather.ArrayMeta = if (c.has_esc) .{ .dt = .bfloat16, .shape = &esc_shape } else null;
-        const route_meta: v1_gather.ArrayMeta = .{ .dt = toGatherDType(c.rw_dt), .shape = &rw_shape };
-        const scat_meta: v1_gather.ArrayMeta = .{ .dt = .uint32, .shape = &idx_shape };
-
-        const base_ok = v1_gather.supportedDims(
-            .{ .dt = .bfloat16, .shape = &x_shape },
-            .{ .dt = .uint32, .shape = &w_shape },
-            .{ .dt = .uint8, .shape = &sc_shape },
-            .{ .present = false },
-            .{ .dt = .uint32, .shape = &idx_shape },
-            4,
-            c.group,
-            c.mx,
-            null,
-            true,
-        );
-        const routed_ok = !c.paired or v1_gather.routedBankAndRouteDims(
-            @intCast(w_n),
-            @intCast(c.e),
-            .bfloat16,
-            gate_esc,
-            null,
-            route_meta,
-            @intCast(c.m),
-        ) == .ok;
-        const fit_ok = v1_gather.stagedFitsDims(
-            @intCast(c.k),
-            @intCast(w_n),
-            c.mx,
-            @intCast(c.tile.bn),
-            @intCast(c.tile.bk),
-        );
-        const scat_ok = c.scat_k == 0 or v1_gather.stagedTokDims(
-            @intCast(c.scat_k),
-            @intCast(c.m),
-            scat_meta,
-            scat_meta,
-        );
-        const v1_ok = base_ok and routed_ok and fit_ok and scat_ok;
+        const v1_ok = try v1Answer(&v1_frozen.GATHER_STAGED, stg_grid.len, i, c.name);
 
         const max_t: usize = gather_qmm.maxTilesFor(@intCast(c.m), @intCast(c.e), c.tile.bm);
         const v2_ok = if (!c.paired) blk: {

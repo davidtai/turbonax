@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Composable Apple Metal 4.0 Pluggable-Decoder Gathered MoE NAX Cores (`groups/gemm_gather/`).
-// Bit-identical KGDAG port of `src/decoded_gather/gather_nax.metal` and `gather_nax_gu.metal`:
+// Bit-identical KGDAG port of v1's `gather_nax.metal` and `gather_nax_gu.metal`:
 //   - `DecodedGatherCore`: plain 64 x 128 single-bank gathered MoE NAX GEMM.
 //   - `DecodedGatherGuCore`: paired 64 x 64 gate+up gathered MoE NAX GEMM with clipped weighted SwiGLU.
 //
@@ -21,7 +21,7 @@
 
 namespace qs_hooks {
 
-/// Reference f16 weight-row decoder (`UNIT = 32, UPB = 1`), matching `src/decoded_gather/decoded_gather.zig`.
+/// Reference f16 weight-row decoder (`UNIT = 32, UPB = 1`), matching v1's f16 test decoder.
 template <typename ElemType>
 struct DecodedF16Unit32DecoderImpl {
     QS_STATIC_CONSTEXPR qs_u32 kUnit = 32u;

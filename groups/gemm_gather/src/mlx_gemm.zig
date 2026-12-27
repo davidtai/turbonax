@@ -2,7 +2,7 @@
 //! Fail-closed Quicksilver CBC runtime dispatch for `MlxGemmNtCore`:
 //!   y[M, N] (f32) = a[M, K] (TA) . b[N, K]^T (TB), MMA in `mma_dtype`, accumulators rounded
 //!   to `out_round` and widened back to f32, optional BK-block accumulation (`blocked`).
-//! Bit-identical to `src/mlx_gemm/mlx_gemm_{loop,nt}.metal` (`turbonax.mlx_gemm.launch`).
+//! Bit-identical to v1's `mlx_gemm_{loop,nt}.metal`.
 
 const std = @import("std");
 const qs = @import("quicksilver");

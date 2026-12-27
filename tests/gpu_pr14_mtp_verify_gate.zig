@@ -2230,7 +2230,7 @@ fn verifyTreeSdpaRepeatability(
     const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, ts.SMALL_S_MERGE_BUNDLE);
     const scale: f32 = 0.0625;
 
-    // 0. Positive control: d2_rawml at 160 TGs (80x2) must fail in the same run.
+    // 0. Positive control: d2_rawml at 160 TGs (80x2) reports whether the fault showed on this run.
     try verifyQsa146PositiveControl(allocator, ctx, arena, repeats);
 
     // 1. QsaTreeDecSoloMultiqCore (w8 & w6 at served 80 TGs, 160 TGs, and 512 TGs) + encodeSmallSMerge
