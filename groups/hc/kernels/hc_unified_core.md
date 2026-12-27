@@ -9,7 +9,7 @@ Twelve graphs in `groups/hc/src/unified_graphs.zig` (re-exported in `groups/hc/s
 - **8x L1 (`HcL1UnifiedCore`, SMEM `4160 B`):** `hc_unified_l1_{hint8,q8g64}{,_write}_{noinj,inj}`
   - `.in`: `HcHint8L1{NoWrite,Write}{NoInj,WithInj}Decoder` or `HcAffineQ8G64L1{NoWrite,Write}{NoInj,WithInj}Decoder`
   - `.store`: `HcUnifiedHintL1{NoWrite,Write}{NoInj,WithInj}Store` or `HcUnifiedAffineL1{NoWrite,Write}Store`
-- **4x L2 (`HcL2UnifiedCore`):** `hc_unified_l2_hint8_{noinj,inj}` (SMEM `4096 B`), `hc_unified_l2_q8g64_{noinj,inj}` (SMEM `17408 B`)
+- **4x L2 (`HcL2UnifiedCore`):** `hc_unified_l2_hint8_{noinj,inj}` (SMEM `4096 B`), `hc_unified_l2_q8g64_{noinj,inj}` (SMEM `4736 B`)
   - `.in`: `HcHint8L2{NoInj,WithInj}Decoder` or `HcAffineQ8G64L2{NoInj,WithInj}Decoder`
   - `.store`: `HcUnifiedL2{NoInj,WithInj}IdStore`
 
@@ -26,7 +26,7 @@ flowchart LR
   subgraph L2["HcL2UnifiedCore (4 graphs)"]
     h2["n4/xn, down_part/parts, up weights<br/>[+ inj_part]"]
     d2["in slot<br/>Hc{Hint8,AffineQ8G64}L2*Decoder"]
-    c2["HcL2UnifiedCore<br/>TG (256 or 320, 1, 1)"]
+    c2["HcL2UnifiedCore<br/>TG (256, 1, 1)"]
     s2["store slot<br/>HcUnifiedL2{NoInj,WithInj}IdStore"]
     o2["mixed BF16 [, inj BF16]"]
     h2 --> d2 --> c2 --> s2 --> o2
@@ -44,7 +44,7 @@ Static Metal function constants (`fc_pipeline`):
 - Slot 0 `tnx_fc_hc_unified_rows` (L1 `rows_per_tg` or L2 HINT8 `m_rows` in `1..8`)
 - Slot 1 `tnx_fc_hc_unified_row_par` (L1 HINT8: `0` -> `(132,1,1)` for `M <= 4`, `1` -> `(M,132,1)` for `M = 5..8`)
 - Slot 2 `tnx_fc_hc_unified_rps` (L1 Q8G64: `1` for `M <= 2`, `2` for `M = 3`, `4` for `M = 4..8`)
-- Slot 3 `tnx_fc_hc_unified_no` (L2 Q8G64: `32` for `M = 1`, `64` for `M = 2..3`, `128` for `M = 4..8`)
+- L2 Q8G64 uses an unspecialized single pipeline (`FnConstants.none`) across all `M = 1..16`.
 
 ## Dispatch
 
@@ -52,7 +52,7 @@ Static Metal function constants (`fc_pipeline`):
 - L1 HINT8: TG `(256,1,1)`, grid `(132,1,1)` (`M <= 4`) or `(M,132,1)` (`M = 5..8`), SMEM `4160 B`.
 - L1 Q8G64: TG `(256,1,1)`, grid `(128 or 132, 1, 1)` (`M <= 2`) or `(1, 4 * (256 / (8 * rps) + inj), M)` (`M = 3..8`), SMEM `4160 B`.
 - L2 HINT8: TG `(256,1,1)`, grid `(128,1,1)`, SMEM `4096 B` (zero `qw` SMEM via `u2v` shuffle).
-- L2 Q8G64: TG `(320,1,1)`, grid `(1, 8192 / no, M)`, SMEM `17408 B`.
+- L2 Q8G64: TG `(256,1,1)`, grid `(1, 256, M)`, SMEM `4736 B` (right-sized `q[32 * 33]`, 1 hidden col / warp, 4-way parallel stream loads).
 - For `M = 9..16`, the outer dispatcher chunks into `<= 8`-row slices reusing the `1..8` pipelines.
 
 ## Exactness and limits

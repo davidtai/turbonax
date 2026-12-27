@@ -59,12 +59,10 @@ static_assert(QS_QUANT_MAX_DECODE_VERIFY_M == 8u, "Rule 2: HcUnified cores stric
 //   - slot 0: `tnx_fc_hc_unified_rows`    (L1: rows_per_tg in 1..8; L2 HINT8: m_rows in 1..8)
 //   - slot 1: `tnx_fc_hc_unified_row_par` (L1 HINT8: 0 => grid=(132,1,1), 1 => grid=(M,132,1))
 //   - slot 2: `tnx_fc_hc_unified_rps`     (L1 q8g64: 1 => weight-hoist M=1..2, 2 => RPS=2 M=3, 4 => RPS=4 M=4..8)
-//   - slot 3: `tnx_fc_hc_unified_no`      (L2 q8g64: NO in {32, 64, 128} => grid=(1, 8192/NO, M), TG=320)
 // When undefined (e.g. unspecialized AIR verification), cores fall back safely without runtime div/rem.
 constant int tnx_fc_hc_unified_rows    [[function_constant(0)]];
 constant int tnx_fc_hc_unified_row_par [[function_constant(1)]];
 constant int tnx_fc_hc_unified_rps     [[function_constant(2)]];
-constant int tnx_fc_hc_unified_no      [[function_constant(3)]];
 #endif
 
 namespace qs_hooks {
@@ -1046,7 +1044,7 @@ struct HcHintL2DecoderImpl {
 #endif
 };
 
-// --- 2B. oQ4e Affine Q8-G64 L2 Decoder (NO-tiled `q[NO * 33]` with `uint2` packed loads, 0-ULP exact) ---
+// --- 2B. oQ4e Affine Q8-G64 L2 Decoder (right-sized `q[32 * 33]`, 4736 B SMEM, TG=256, 4x MLP, 0-ULP exact) ---
 
 template <bool WithInj>
 struct HcAffineQ8G64L2DecoderImpl {
@@ -1064,13 +1062,12 @@ struct HcAffineQ8G64L2DecoderImpl {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE float loadXn(
+    static QS_DEVICE QS_FORCEINLINE float loadXnAt(
         QS_CONST_REF(Bindings) b,
         uint row,
-        uint n
+        uint wrow
     ) {
-        constexpr uint K = uint(TNX_HC_COUNT * TNX_HC_HIDDEN); // 8192
-        return float(reinterpret_cast<const device bfloat*>(b.qs__op_xn)[row * K + n]);
+        return float(reinterpret_cast<const device bfloat*>(b.qs__op_xn)[(row << 13u) + wrow]);
     }
 
     template <typename Bindings>
@@ -1085,20 +1082,14 @@ struct HcAffineQ8G64L2DecoderImpl {
         return pp[idx] + pp[PR + idx] + pp[2u * PR + idx] + pp[3u * PR + idx];
     }
 
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE float upDot8Packed(
-        QS_CONST_REF(Bindings) b,
-        uint nj,
-        uint gq,
-        uint c,
+    static QS_DEVICE QS_FORCEINLINE float dot8FromF32(
+        uint2 w2,
         float4 x0,
         float4 x1,
-        float sum
+        float sum,
+        float sc,
+        float bi
     ) {
-        const uint2 w2 = reinterpret_cast<const device uint2*>(b.qs__op_up_w)[(nj << 5u) + c];
-        const uint gi = (nj << 2u) + gq;
-        const float sc = float(reinterpret_cast<const device bfloat*>(b.qs__op_up_s)[gi]);
-        const float bi = float(reinterpret_cast<const device bfloat*>(b.qs__op_up_b)[gi]);
         const uchar4 c0 = as_type<uchar4>(w2.x);
         const uchar4 c1 = as_type<uchar4>(w2.y);
         float accum = 0.0f;
@@ -1111,6 +1102,43 @@ struct HcAffineQ8G64L2DecoderImpl {
         accum += x1.z * float(c1.z);
         accum += x1.w * float(c1.w);
         return sc * accum + sum * bi;
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void dot4StreamsToQ(
+        QS_CONST_REF(Bindings) b,
+        uint h_w,
+        uint c,
+        uint gq,
+        float4 x0,
+        float4 x1,
+        float sum,
+        threadgroup float* q_base
+    ) {
+        const device uint2* uw = reinterpret_cast<const device uint2*>(b.qs__op_up_w);
+        const device bfloat* us = reinterpret_cast<const device bfloat*>(b.qs__op_up_s);
+        const device bfloat* ub = reinterpret_cast<const device bfloat*>(b.qs__op_up_b);
+        const uint nj0 = (0u << 11u) + h_w;
+        const uint nj1 = (1u << 11u) + h_w;
+        const uint nj2 = (2u << 11u) + h_w;
+        const uint nj3 = (3u << 11u) + h_w;
+        // 4-way parallel device loads across the 4 streams of column `h_w`.
+        const uint2 w0 = uw[(nj0 << 5u) + c];
+        const uint2 w1 = uw[(nj1 << 5u) + c];
+        const uint2 w2 = uw[(nj2 << 5u) + c];
+        const uint2 w3 = uw[(nj3 << 5u) + c];
+        const float sc0 = float(us[(nj0 << 2u) + gq]);
+        const float bi0 = float(ub[(nj0 << 2u) + gq]);
+        const float sc1 = float(us[(nj1 << 2u) + gq]);
+        const float bi1 = float(ub[(nj1 << 2u) + gq]);
+        const float sc2 = float(us[(nj2 << 2u) + gq]);
+        const float bi2 = float(ub[(nj2 << 2u) + gq]);
+        const float sc3 = float(us[(nj3 << 2u) + gq]);
+        const float bi3 = float(ub[(nj3 << 2u) + gq]);
+        q_base[0u * 33u + c] = dot8FromF32(w0, x0, x1, sum, sc0, bi0);
+        q_base[1u * 33u + c] = dot8FromF32(w1, x0, x1, sum, sc1, bi1);
+        q_base[2u * 33u + c] = dot8FromF32(w2, x0, x1, sum, sc2, bi2);
+        q_base[3u * 33u + c] = dot8FromF32(w3, x0, x1, sum, sc3, bi3);
     }
 #endif
 };
@@ -1603,7 +1631,7 @@ struct HcL2UnifiedCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
         return (Binding::in_t::Impl::kQuant == ::qs_hooks::QS_HC_L2_AFFINE_Q8G64)
-            ? 17408u // acts[256] bf16 (512 B) + q[128 * 33] f32 (16896 B)
+            ? 4736u // acts[256] bf16 (512 B) + q[32 * 33] f32 (4224 B) — 3.7x smaller than 17408 B!
             : 4096u; // act_tg[8 * 256] bf16 (4096 B). ZERO `qw[NO * 33]` SMEM staging!
     }
 
@@ -1626,41 +1654,30 @@ struct HcL2UnifiedCore {
         );
 
         if constexpr (Decoder::kQuant == ::qs_hooks::QS_HC_L2_AFFINE_Q8G64) {
-            // ── oQ4e Affine Q8-G64 NO-tiled path (lifted verbatim from HcAffineQ8G64L2Core + uint2 packed loads) ──
-            // Grid: `(1, 8192 / NO, M)`, TG: `(320, 1, 1)`, `NO in {32, 64, 128}` via `tnx_fc_hc_unified_no`.
-            constexpr uint HC = uint(TNX_HC_COUNT); // 4
-            constexpr uint R = uint(TNX_HC_N_DOWN); // 256
-            constexpr uint NC = 32u;
-            constexpr uint NCP = 33u;
-            constexpr uint JS = 10u; // 320 / 32
-
-            const uint k_no = is_function_constant_defined(tnx_fc_hc_unified_no)
-                ? uint(tnx_fc_hc_unified_no)
-                : 32u;
-            const uint hb = k_no >> 2u; // 8, 16, or 32
-            const uint hb_shift = (k_no == 32u) ? 3u : ((k_no == 64u) ? 4u : 5u);
-            const uint hb_mask = hb - 1u;
-
-            const uint sgid = QS_HW_WARP_ID();
-            const uint lane = QS_HW_LANE_ID();
-            const uint tid = (sgid << 5u) + lane;
+            // ── oQ4e Affine Q8-G64 right-sized `q[32 * 33]` path (`4736 B` SMEM, `TG = 256`, 0-ULP exact) ──
+            // Grid: `(1, 256, M)`, TG: `(256, 1, 1)` (8 warps, 0 idle threads in prepActs, 1 hidden col / warp,
+            // 4-way parallel stream loads, single unspecialized pipeline across all M = 1..16).
+            constexpr uint HC = uint(TNX_HC_COUNT);
+            constexpr uint R = uint(TNX_HC_N_DOWN);
             const uint tg_y = QS_BLOCK_IDX_Y();
             const uint r = QS_BLOCK_IDX_Z();
             if (r >= params.qs__op_m_rows) return;
 
-            const uint h0 = tg_y << hb_shift;
-            const uint s = tid & 3u;
-            const uint h = h0 + (tid >> 2u);
-            const uint n = (s << 11u) + h;
+            const uint sgid = QS_HW_WARP_ID();
+            const uint lane = QS_HW_LANE_ID();
+            const uint tid = (sgid << 5u) + lane;
+            const uint h0 = tg_y << 3u;
+            const float inv_hc = params.qs__op_inv_hc;
 
             threadgroup bfloat* acts = reinterpret_cast<threadgroup bfloat*>(smem_raw);
             threadgroup float* q = reinterpret_cast<threadgroup float*>(smem_raw + 512u);
 
-            // Epilogue threads prefetch their normed element before the weight pass.
-            const float xnv = (tid < k_no) ? Decoder::loadXn(b, r, n) : 0.0f;
-            const float inv_hc = params.qs__op_inv_hc;
+            // Epilogue warp prefetches normed elements before Barrier 1.
+            const float xnv = (tid < 32u)
+                ? Decoder::loadXnAt(b, r, ((tid & 3u) << 11u) + h0 + (tid >> 2u))
+                : 0.0f;
 
-            if (tid < R) {
+            {
                 const float v = Decoder::sumPart(b, r, tid) * inv_hc;
                 acts[tid] = bfloat(v / (1.0f + metal::exp(-v)));
             }
@@ -1676,8 +1693,8 @@ struct HcL2UnifiedCore {
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
             {
-                const uint c = lane;      // 0..31
-                const uint gq = c >> 3u;  // 0..3
+                const uint c = lane;
+                const uint gq = c >> 3u;
                 const uint4 xw = *reinterpret_cast<const threadgroup uint4*>(acts + (c << 3u));
                 const metal::vec<bfloat, 4> b0 = as_type<metal::vec<bfloat, 4>>(xw.xy);
                 const metal::vec<bfloat, 4> b1 = as_type<metal::vec<bfloat, 4>>(xw.zw);
@@ -1686,25 +1703,22 @@ struct HcL2UnifiedCore {
                 float sum = 0.0f;
                 sum += x0.x; sum += x0.y; sum += x0.z; sum += x0.w;
                 sum += x1.x; sum += x1.y; sum += x1.z; sum += x1.w;
-                for (uint j = sgid; j < k_no; j += JS) {
-                    const uint nj = ((j >> hb_shift) << 11u) + h0 + (j & hb_mask);
-                    q[j * NCP + c] = Decoder::upDot8Packed(b, nj, gq, c, x0, x1, sum);
-                }
+                Decoder::dot4StreamsToQ(b, h0 + sgid, c, gq, x0, x1, sum, q + (sgid << 2u) * 33u);
             }
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            if (tid >= k_no) return;
-            const threadgroup float* qp = q + ((s << hb_shift) + (tid >> 2u)) * NCP;
+            if (tid >= 32u) return;
+            const threadgroup float* qp = q + tid * 33u;
             float acc = 0.0f;
             #pragma clang loop unroll(full)
-            for (uint c_i = 0u; c_i < NC; ++c_i) {
+            for (uint c_i = 0u; c_i < 32u; ++c_i) {
                 acc += qp[c_i];
             }
             const float gate = 1.0f / (1.0f + metal::exp(-acc));
             float v = gate * xnv;
             v += metal::simd_shuffle_down(v, ushort(1));
             v += metal::simd_shuffle_down(v, ushort(2));
-            if (s == 0u) Store::storeMixed(b, r, h, bfloat(v * 0.25f));
+            if ((tid & 3u) == 0u) Store::storeMixed(b, r, h0 + (tid >> 2u), bfloat(v * 0.25f));
             if constexpr (Decoder::kWithInj) {
                 if (inj_thread) Store::storeInj(b, r, tid, injv);
             }
