@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Caller-scoped Package E F5a KGDAG graphs for `groups/nax_int8/` (21 graphs, zero copied cores):
-//!   1. `hint8_moe.metal` mode 3 (`NaxInt8MoeCore` ext, 2 graphs: `dir_bf16`, `map_bf16`)
+//! Caller-scoped Package E F5a KGDAG graphs for `groups/nax_int8/` (20 graphs, zero copied cores):
+//!   1. `hint8_moe.metal` mode 3 (`NaxInt8MoeCore` ext, 1 graph: `map_bf16`)
 //!   2. `hint8_moe.metal` mode 4 (`Hint8MoeV1GemvCore`, 1 graph: `bf16`)
 //!   3. `hint8_gemv.metal` STEP 2 (`NaxInt8GemvCore` ext, 8 graphs: `{bf16,f32} x {bf16,f32} x {bm1,bm16}`)
 //!   4. `hint8_gemv.metal` `GEMV_SMEM_X` (`NaxInt8GenericGemvCore` ext, 2 graphs: `bf16_f32_{bm1,bm8}`)
@@ -296,7 +296,6 @@ fn makeMoeCoopEntry(comptime mapped: bool) MoeCoopEntry {
 }
 
 pub const MOE_COOP_TABLE = [_]MoeCoopEntry{
-    makeMoeCoopEntry(false),
     makeMoeCoopEntry(true),
 };
 
@@ -593,7 +592,7 @@ pub const TOTAL_GRAPHS: usize =
     Q4_AFFINE_S18_TABLE.len;
 
 comptime {
-    if (TOTAL_GRAPHS != 21) @compileError("F5a must register exactly 21 caller-backed graphs");
+    if (TOTAL_GRAPHS != 20) @compileError("F5a must register exactly 20 caller-backed graphs");
 }
 
 pub const GRAPHS: [TOTAL_GRAPHS]GraphEntry = blk: {

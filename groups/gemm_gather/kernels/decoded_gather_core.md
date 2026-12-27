@@ -1,6 +1,6 @@
 # decoded_gather_core
 
-`DecodedGatherCore` and `DecodedGatherGuCore` are the pluggable-decoder gathered MoE NAX cores ported from `src/decoded_gather/gather_nax.metal` and `gather_nax_gu.metal`. Both multiply expert-sorted activations `x [pairs >= 64, K]` against encoded expert banks decoded on the fly into threadgroup SRAM by a swappable `RowDecoder` hook:
+`DecodedGatherCore` and `DecodedGatherGuCore` are the pluggable-decoder gathered MoE NAX cores ported from v1's `gather_nax.metal` and `gather_nax_gu.metal`. Both multiply expert-sorted activations `x [pairs >= 64, K]` against encoded expert banks decoded on the fly into threadgroup SRAM by a swappable `RowDecoder` hook:
 - `DecodedGatherCore`: plain single-bank 64 x 128 tile gather (`x @ w[e]^T -> out`).
 - `DecodedGatherGuCore`: paired gate+up 64 x 64 tile gather with clipped weighted SwiGLU epilogue (`silu(min(g, lim)) * clamp(u, -lim, lim) * wts[row]`).
 
@@ -60,7 +60,7 @@ flowchart LR
 ## Exactness
 
 - Math mode: `mlx_safe`.
-- Uses MPP `matmul2d_descriptor(32, 32, 2 * UNIT, false, true, true, multiply_accumulate)` with exact 64-row window shift (`a0 = min(m0, pairs - 64)`) and identical `precise::exp` sigmoid SwiGLU epilogue — bit-identical to `src/decoded_gather/gather_nax{,_gu}.metal`.
+- Uses MPP `matmul2d_descriptor(32, 32, 2 * UNIT, false, true, true, multiply_accumulate)` with exact 64-row window shift (`a0 = min(m0, pairs - 64)`) and identical `precise::exp` sigmoid SwiGLU epilogue — bit-identical to v1's `gather_nax{,_gu}.metal`.
 
 ## Limits
 

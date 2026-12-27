@@ -13,55 +13,6 @@ test "gpu-nax: gemm bf16 correct" {
     try nax.suite.correctness(.bf16);
 }
 
-// The gathers' tests (src/gather/gather.zig, by name).
-test "gpu-nax: gather: staged NAX gate/up: DeepSeek-V4.1's one-pass and 8192-row calls take the seg 128 schedule, narrower calls the staged one" {
-    try nax.gather.suite.testStagedGateUpSchedule();
-}
-test "gpu-nax: gather: segmented NAX sorted gather: a failed canary keeps an earlier op's latch and drops its own" {
-    try nax.gather.suite.testCanaryLatch();
-}
-test "gpu-nax: gather: segmented NAX sorted gather planner selects measured shape classes" {
-    try nax.gather.suite.testPlanner();
-}
-test "gpu-nax: gather: segmented NAX sorted gather matches MLX on ragged expert runs" {
-    try nax.gather.suite.testRaggedRuns();
-}
-test "gpu-nax: gather: segmented NAX sorted gather matches stock across Flash Next and quantization shapes" {
-    try nax.gather.suite.testMatchesStock();
-}
-test "gpu-nax: gather: segmented NAX sorted gather matches stock bit for bit on FP4 banks (MXFP4 MiMo shapes, NVFP4 Flash Next shapes)" {
-    try nax.gather.suite.testMatchesStockFp4();
-}
-test "gpu-nax: gather: segmented NAX sorted gather row map and paired SwiGLU match composed projections" {
-    try nax.gather.suite.testRowMapAndPaired();
-}
-test "gpu-nax: gather: segmented NAX sorted gather: a gate/up bank fused along its rows gives the paired kernel's bits" {
-    try nax.gather.suite.testFusedGateUpBank();
-}
-test "gpu-nax: gather: segmented NAX paired SwiGLU with per-expert scales matches the split path (NVFP4 GLM-5.3 Pro and Flash Next shapes, MXFP4)" {
-    try nax.gather.suite.testPairedExpertScales();
-}
-test "gpu-nax: gather: segmented NAX gathers on every fp4 code: all 16 e2m1 codes, every e4m3 / e8m0 scale code (NaNs, subnormals, 2^-127..2^127), NaN rows, the clamp on NaN" {
-    try nax.gather.suite.testEveryFp4Code();
-}
-test "gpu-nax: gather: segmented NAX paired SwiGLU refuses scales it cannot bind" {
-    try nax.gather.suite.testPairedRefusesScales();
-}
-test "gpu-nax: gather: segmented NAX sorted gather: weighted paired SwiGLU matches unweighted times row_wt bit for bit" {
-    try nax.gather.suite.testWeightedPaired();
-}
-test "gpu-nax: gather: staged NAX sorted gather is the seg/db kernels' words at DeepSeek-V4.1's routed experts (NVFP4 and MXFP4, every staged tile, odd prompt rows)" {
-    try nax.gather.suite.testStagedMatchesSegDb();
-}
-test "gpu-nax: gather: staged NAX sorted gather: tiles cut taller than the kernel's tile (a planted plan mismatch) lose rows and differ" {
-    try nax.gather.suite.testStagedPlantedMismatch();
-}
-test "gpu-nax: gather: the sorted and row-mapped gathers match float64 on every format; shifted experts and a late row map fail" {
-    try nax.gather_f64.testFloat64Gathers();
-}
-test "gpu-nax: gather: the paired SwiGLU matches float64 on every format and with NVFP4 per-expert scales; shifted experts and a dropped scale fail" {
-    try nax.gather_f64.testFloat64Paired();
-}
 test "gpu-nax: gemmI8Block: HINT8 (B256F) and B / B/R folds (b 32, 64, 128, 256) give the oracle's bits (full and edge tiles, 128x64 sg8, split-K, one row); x rows one late and the next block's scales fail; the refusals" {
     try nax.suite.blockCorrectness();
 }
@@ -192,21 +143,6 @@ test "gpu-nax: qkv_mpp: the packed-KV matmul2d attention matches float64 at kv8 
     try nax.qkv_mpp.suite.testFloat64();
 }
 
-// decoded_gather's tests (decoded_gather/decoded_gather.zig, by name).
-test "gpu-nax: decoded_gather: the NAX gathered GEMM over a row decoder and its fused gate+up (with and without the clip) match float64 on ragged expert runs; shifted experts, late rows and a dropped clip fail" {
-    try nax.decoded_gather.suite.testFloat64();
-}
-
-// mlx_gemm_f64's tests (mlx_gemm/mlx_gemm_f64.zig, by name).
-test "gpu-nax: mlx_gemm_f64: MLX's fused NAX GEMM matches float64 at deepseek_v41's router (f32 and bf16 MMA, single and blocked sums) and wo_a group shapes; the next column, a late row and a dropped K block fail" {
-    try nax.mlx_gemm_f64.suite.testFloat64();
-}
-
-// narrow_f64's tests (narrow/narrow_f64.zig, by name).
-test "gpu-nax: narrow_f64: the 32-column GEMM matches float64 at K 5,120 and 1,024 (f32 and bf16 out, a partial row tile); the next head, a late row and a dropped K step fail" {
-    try nax.narrow_f64.suite.testFloat64();
-}
-
 // lane_attn_f64's tests (attention/lane_attn_f64.zig, by name).
 test "gpu-nax: lane_attn_f64: the lane decode attention matches float64 on chains (600 keys through strided views, 24 keys) and a tree (150 and 10 committed keys); the next kv head, a row without its newest key and a node without its own row fail" {
     try nax.lane_attn_f64.suite.testFloat64();
@@ -220,15 +156,4 @@ test "gpu-nax: nax_attention_f64: the NAX prefill attention matches float64 at 1
 // int8_attn_f64's tests (dit/int8_attn_f64.zig, by name).
 test "gpu-nax: int8_attn_f64: the int8 attention matches float64 over its own Q/K codes and V's per-channel codes, within P's int8 rounding (GQA 4 with a ragged block, MHA over whole blocks); the next kv head and keys shifted by one against the values fail" {
     try nax.int8_attn_f64.suite.testFloat64();
-}
-
-// gather_fp4_f64's tests (gather/reference_fp4.zig, by name).
-test "gpu-nax: gather_fp4_f64: the routed gate+up (seg/db and staged) and the row-mapped gather match float64 at DeepSeek-V4.1's served shapes in NVFP4 (per-expert scales) and MXFP4; shifted experts, the next pair's weight and a late row map fail" {
-    try nax.gather_fp4_f64.suite.testServedGateUp();
-}
-test "gpu-nax: gather_fp4_f64: the down (seg/db, staged, PF_DOWN_BK32 tile) and the down scattered to token order match float64 at DeepSeek-V4.1's served shapes in NVFP4 and MXFP4; shifted experts and the sorted-order read of a scatter fail" {
-    try nax.gather_fp4_f64.suite.testServedDown();
-}
-test "gpu-nax: gather_fp4_f64: the weighted paired SwiGLU (two banks and a fused bank, limit 0 and 1) matches float64 in NVFP4 and MXFP4; shifted experts and the next row's weight fail" {
-    try nax.gather_fp4_f64.suite.testWeightedPaired();
 }

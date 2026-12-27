@@ -1,10 +1,10 @@
 # dflash2_attn_core
 
-`Dflash2AttnPartCore` is the DFlash2 speculative-decoder attention core. It computes causal sliding-window attention for up to `Q_LEN = 8` query rows against a ring-buffered context KV plus an own-draft KV (`D = 128`, `HQ = 16`, `HKV = 2`), in two modes selected by the `in` node: a split-K mode that writes per-split F32 partials and softmax stats, and a single-pass mode (`kSinglePass = true`) that writes the normalized BF16 output directly. It is used for the drafter's `msv_q4dflash2_attn_part` and `msv_q4dflash2_attn_sp` steps.
+`Dflash2AttnPartCore` is the DFlash2 speculative-decoder attention core. It computes causal sliding-window attention for up to `Q_LEN = 8` query rows against a ring-buffered context KV plus an own-draft KV (`D = 128`, `HQ = 16`, `HKV = 2`), writing per-split F32 partials and softmax stats (`msv_q4dflash2_attn_part`).
 
 ## Graph
 
-Built from the KGDAG. Both graphs are `MapCore` kind in `groups/dflash2/src/graphs.zig`, using the same core file and a pair of loader/store nodes. The example is `dflash2_attn_part_bf16`; `dflash2_attn_part_sp_bf16` swaps in `Dflash2AttnPartSpLoader` and `Dflash2AttnPartSpStore` and outputs `out` instead of `part` and `ml`.
+Built from the KGDAG. `dflash2_attn_part_bf16` is a `MapCore` kind in `groups/dflash2/src/graphs.zig`, using `Dflash2AttnPartLoader` and `Dflash2AttnPartStore`.
 
 ```mermaid
 flowchart LR
@@ -25,7 +25,7 @@ flowchart LR
   st --> ml["ml f32"]
 ```
 
-The loader nodes (`Dflash2AttnPartLoader`, `Dflash2AttnPartSpLoader`) and store nodes have per-element `apply` fallbacks, but the core does not call them: it reads `b.qs__op_q`, `kb`, `vb`, `k_ctx`, `v_ctx`, `meta` and writes `b.qs__op_part`, `ml` (split) or `b.qs__op_out` (single-pass) directly. It reads `Binding::in_t::Impl::kSinglePass` to choose the output path.
+The loader node (`Dflash2AttnPartLoader`) and store node (`Dflash2AttnPartStore`) have per-element `apply` fallbacks, but the core does not call them: it reads `b.qs__op_q`, `kb`, `vb`, `k_ctx`, `v_ctx`, `meta` and writes `b.qs__op_part` and `ml` directly.
 
 ## Inputs and outputs
 
@@ -47,8 +47,8 @@ The loader nodes (`Dflash2AttnPartLoader`, `Dflash2AttnPartSpLoader`) and store 
 
 | Slot | What a part must provide | Owner of the list |
 |---|---|---|
-| `in` | `Impl::kSinglePass` (false for split, true for single-pass), `is_direct_tensor = true`, `uses_tgp_staging = false`, `apply` | `groups/dflash2/src/graphs.zig` (`graph_dflash2_attn_part_bf16`, `graph_dflash2_attn_part_sp_bf16`); structs in `groups/dflash2/kernels/dflash2_attn_core.qkh.hpp` |
-| `store` | `is_direct_tensor = true`, `uses_tgp_staging = false`, `apply` writing `part` (F32) or `out` (BF16) | Same files (`Dflash2AttnPartStore`, `Dflash2AttnPartSpStore`) |
+| `in` | `Impl::kSinglePass` (false), `is_direct_tensor = true`, `uses_tgp_staging = false`, `apply` | `groups/dflash2/src/graphs.zig` (`graph_dflash2_attn_part_bf16`); struct in `groups/dflash2/kernels/dflash2_attn_core.qkh.hpp` |
+| `store` | `is_direct_tensor = true`, `uses_tgp_staging = false`, `apply` writing `part` (F32) | Same files (`Dflash2AttnPartStore`) |
 
 Slot contracts are in `makeSimpleMapGraph` in `groups/dflash2/src/graphs.zig`: row-segment granularity, tile `{ m = 1, n = 128, k = 128 }`, `in` type pair BF16 to BF16, `store` pair F32 to F32 (split) or BF16 to BF16 (single-pass).
 
@@ -59,7 +59,7 @@ Slot contracts are in `makeSimpleMapGraph` in `groups/dflash2/src/graphs.zig`: r
 - Threadgroup memory: `(128 * 24 + 16 * 136) * 2 = 10,496` bytes (`ATTN_PART_SMEM_BYTES`), holding half-precision `Ks[128][24]` and `Vs[16][136]`.
 - Template arguments: `kSinglePass` via the loader `Impl`; `D = 128`, `HQ = 16`, `HKV = 2`, `G = 8`, `BK = 16` are constants in the core.
 - Chips: Metal 4.0, using `metal_simdgroup_matrix` 8x8 fragments; `METAL_ONLY_BACKEND`; dispatcher requires SIMD width 32 and threadgroup limit `>= 256`.
-- Zig dispatch: `encodeAttnPartWithPso` and `encodeAttnPartSpWithPso` in `groups/dflash2/src/dispatch.zig`, with split planning `planAttnSplits(total_keys, splits_cfg)`.
+- Zig dispatch: `encodeAttnPartWithPso` in `groups/dflash2/src/dispatch.zig`, with split planning `planAttnSplits(total_keys, splits_cfg)`.
 
 ## Exactness
 
@@ -74,7 +74,7 @@ Slot contracts are in `makeSimpleMapGraph` in `groups/dflash2/src/graphs.zig`: r
 ## Tests
 
 - `dflash2: planAttnSplits matches v1 computeSplitsAndKps across small and full windows` in `groups/dflash2/src/dispatch.zig`.
-- `dflash2: fail-closed domain, alignment, and alias checks` in `groups/dflash2/src/dispatch.zig` (covers `validateAttnPart` and `validateAttnPartSp`).
+- `dflash2: fail-closed domain, alignment, and alias checks` in `groups/dflash2/src/dispatch.zig` (covers `validateAttnPart`).
 - `gpu-pr15-dflash2-verify-parity: 0-ULP + oracles + 21 sentinel GPU mutants across all 4 families` and `gpu-pr15-dflash2-verify-abba: ...` in `tests/gpu_pr15_dflash2_verify_gate.zig`.
 - `gpu-dflash2-kgdag-parity: 0-ULP + f64 SDPA oracle + 12 sentinel GPU mutants across Family C (DFlash2)` and `gpu-dflash2-kgdag-abba: ...` in the same file.
 

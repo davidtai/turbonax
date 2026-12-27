@@ -165,6 +165,21 @@ pub fn build(b: *std.Build) void {
         step.dependOn(&run.step);
     }
     {
+        // The v1 kernel texts that the gates keep as their bit reference. The test walks most of the tree, so it
+        // always runs.
+        const run = b.addRunArtifact(addStrictTest(b, .{
+            .name = "v1-reference",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/v1_reference_test.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        }));
+        run.setCwd(b.path("."));
+        run.has_side_effects = true;
+        step.dependOn(&run.step);
+    }
+    {
         const t = addStrictTest(b, .{
             .name = "hint8_gemv_f64",
             .root_module = b.createModule(.{
@@ -607,26 +622,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "turbonax_gemm_gather", .module = gemm_gather_mod },
                 .{ .name = "refusal_grid", .module = refusal_grid_mod },
-                .{ .name = "v1_narrow_refusal", .module = b.createModule(.{
-                    .root_source_file = b.path("src/narrow/refusal.zig"),
-                    .target = target,
-                    .optimize = optimize,
-                }) },
-                .{ .name = "v1_mlx_gemm_refusal", .module = b.createModule(.{
-                    .root_source_file = b.path("src/mlx_gemm/refusal.zig"),
-                    .target = target,
-                    .optimize = optimize,
-                }) },
-                .{ .name = "v1_decoded_gather_refusal", .module = b.createModule(.{
-                    .root_source_file = b.path("src/decoded_gather/refusal.zig"),
-                    .target = target,
-                    .optimize = optimize,
-                }) },
-                .{ .name = "v1_gather_refusal", .module = b.createModule(.{
-                    .root_source_file = b.path("src/gather/refusal.zig"),
-                    .target = target,
-                    .optimize = optimize,
-                }) },
             },
         }),
         .filters = v2_filters,
@@ -2664,18 +2659,6 @@ pub fn build(b: *std.Build) void {
     pkg_c_gate_mod.addAnonymousImport("v1_steel_integral_constant_h", .{ .root_source_file = v1_steel_integral_constant_path });
     pkg_c_gate_mod.addAnonymousImport("v1_steel_nax_h", .{ .root_source_file = v1_steel_nax_path });
     pkg_c_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
-    pkg_c_gate_mod.addAnonymousImport("v1_gemm_n32_metal", .{ .root_source_file = b.path("src/narrow/gemm_n32.metal") });
-    pkg_c_gate_mod.addAnonymousImport("v1_mlx_gemm_loop_metal", .{ .root_source_file = b.path("src/mlx_gemm/mlx_gemm_loop.metal") });
-    pkg_c_gate_mod.addAnonymousImport("v1_mlx_gemm_nt_metal", .{ .root_source_file = b.path("src/mlx_gemm/mlx_gemm_nt.metal") });
-    pkg_c_gate_mod.addAnonymousImport("v1_gather_nax_metal", .{ .root_source_file = b.path("src/decoded_gather/gather_nax.metal") });
-    pkg_c_gate_mod.addAnonymousImport("v1_gather_nax_gu_metal", .{ .root_source_file = b.path("src/decoded_gather/gather_nax_gu.metal") });
-    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_hdr_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax_header.metal") });
-    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_mapped_hdr_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax_mapped_header.metal") });
-    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_staged_hdr_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax_staged_header.metal") });
-    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_scan_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax_scan.metal") });
-    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_plain_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax.metal") });
-    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_mapped_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax_mapped.metal") });
-    pkg_c_gate_mod.addAnonymousImport("v1_gqmm_staged_metal", .{ .root_source_file = b.path("src/gather/gather_qmm_nax_staged.metal") });
 
     const pkg_c_parity_test = addStrictTest(b, .{
         .name = "turbonax-pkg-c-parity",
@@ -2888,7 +2871,6 @@ pub fn build(b: *std.Build) void {
         const opts: SuiteOptions = .{
             .target = target,
             .optimize = optimize,
-            .slow_tests = b.option(bool, "slow-tests", "The suite also runs the tests that need tens of GB of Metal memory") orelse false,
         };
         const mlx_lib = b.option([]const u8, "mlx-lib", "The directory holding libmlx.dylib and libmlxc.dylib, with the MLX build stamp at ../.version");
         const only = b.option([]const u8, "suite-filter", "Build and run only the suite tests whose names hold this text");
@@ -3006,7 +2988,6 @@ fn collectGpuStepCompiles(
 pub const SuiteOptions = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-    slow_tests: bool = false,
 };
 
 pub fn suiteModule(b: *std.Build, turbonax_dep: *std.Build.Dependency, opts: SuiteOptions) ?*std.Build.Module {
@@ -3016,8 +2997,6 @@ pub fn suiteModule(b: *std.Build, turbonax_dep: *std.Build.Dependency, opts: Sui
 fn suiteOf(b: *std.Build, owner: *std.Build, opts: SuiteOptions) ?*std.Build.Module {
     const kit_build = owner.lazyImport(@This(), "mlx_serve_kit") orelse return null;
     const kit = owner.dependencyLazy("mlx_serve_kit", .{}) catch return null;
-    const options = b.addOptions();
-    options.addOption(bool, "slow_tests", opts.slow_tests);
     const suite_sign_lut_mod = b.createModule(.{
         .root_source_file = owner.path("groups/common/sign_lut.zig"),
         .target = opts.target,
@@ -3061,7 +3040,6 @@ fn suiteOf(b: *std.Build, owner: *std.Build, opts: SuiteOptions) ?*std.Build.Mod
         .optimize = opts.optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "build_options", .module = options.createModule() },
             .{ .name = "sign_lut", .module = suite_sign_lut_mod },
             .{ .name = "w8a8_block_f64", .module = suite_w8a8_block_f64_mod },
             .{ .name = "retrofit", .module = suite_retrofit_mod },

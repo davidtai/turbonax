@@ -3,10 +3,10 @@
 //! both `bf16` and `f32` outputs, including large-N `lm_head` `fast1` (`RPT=2, BN=16`) and `nsg4` (`RPT=1, BN=8`)).
 //!
 //! Single-owner domain bounds live in `graphs.zig` and are re-exported here:
-//!   - `MIN_GEMV_M .. MAX_COMPILED_BM` (`1..12`)
+//!   - `MIN_GEMV_M .. MAX_COMPILED_BM` (`1..12` BF16; `1..MAX_COMPILED_F32_BM` (`1..8`) F32)
 //!   - Small/medium-N BF16: `MIN_GEMV_N .. MAX_SERVED_NSG4_N` (`1..65535`), `K in 256..4096` (`% 256 == 0`)
-//!   - Large-N LM-head (`LM_HEAD_SHAPES`, `N=248320, K=2048`): exact 13 served `(M, y_dtype)` pairs
-//!     (`(M=1, bf16)` + `(M=1..12, f32)`).
+//!   - Large-N LM-head (`LM_HEAD_SHAPES`, `N=248320, K=2048`): exact 9 served `(M, y_dtype)` pairs
+//!     (`(M=1, bf16)` + `(M=1..8, f32)`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -26,6 +26,7 @@ pub const GemvServedShape = graphs.GemvServedShape;
 pub const LM_HEAD_SHAPES = graphs.LM_HEAD_SHAPES;
 pub const MIN_GEMV_M: u32 = graphs.MIN_GEMV_M;
 pub const MAX_COMPILED_BM: u32 = graphs.MAX_COMPILED_BM;
+pub const MAX_COMPILED_F32_BM: u32 = graphs.MAX_COMPILED_F32_BM;
 pub const FAST1_MAX_BM: u32 = graphs.FAST1_MAX_BM;
 pub const LARGE_N_FAST1_THRESHOLD: u32 = graphs.LARGE_N_FAST1_THRESHOLD;
 pub const MAX_SERVED_NSG4_N: u32 = graphs.MAX_SERVED_NSG4_N;
@@ -41,13 +42,13 @@ pub fn isServedLmHeadShape(n: u32, k: u32) bool {
     return false;
 }
 
-/// Returns true iff `(m, n, k, y_dtype)` matches one of the 13 served large-N `lm_head` rows:
-/// `(M=1, bfloat16)` (`L219`) or `(M=1..12, float32)` (`L299, L246, L247, L176, L284..L290, L207`).
+/// Returns true iff `(m, n, k, y_dtype)` matches one of the 9 served large-N `lm_head` rows:
+/// `(M=1, bfloat16)` (`L219`) or `(M=1..8, float32)` (`L299, L246, L247, L176, L284..L287`).
 pub fn isServedLmHeadPair(m: u32, n: u32, k: u32, y_dtype: op_contract.DType) bool {
     if (!isServedLmHeadShape(n, k)) return false;
     return switch (y_dtype) {
         .bfloat16 => m == 1,
-        .float32 => m >= MIN_GEMV_M and m <= MAX_COMPILED_BM,
+        .float32 => m >= MIN_GEMV_M and m <= MAX_COMPILED_F32_BM,
         else => false,
     };
 }
@@ -156,7 +157,7 @@ fn validateGemvDims(facts: *const op_contract.Facts(GemvArg), _: void) op_contra
     };
 }
 
-const TOTAL_GEMV_KERNELS: usize = MAX_COMPILED_BM + 1 + FAST1_MAX_BM + (MAX_COMPILED_BM - FAST1_MAX_BM);
+const TOTAL_GEMV_KERNELS: usize = MAX_COMPILED_BM + 1 + FAST1_MAX_BM + (MAX_COMPILED_F32_BM - FAST1_MAX_BM);
 
 const GEMV_METAL_KERNELS: [TOTAL_GEMV_KERNELS][:0]const u8 = blk: {
     var fns: [TOTAL_GEMV_KERNELS][:0]const u8 = undefined;
@@ -208,8 +209,8 @@ const GEMV_FAST1_F32_BUNDLES: [FAST1_MAX_BM]qs.KernelBundle = blk: {
     break :blk bundles;
 };
 
-const GEMV_NSG4_F32_BUNDLES: [MAX_COMPILED_BM - FAST1_MAX_BM]qs.KernelBundle = blk: {
-    var bundles: [MAX_COMPILED_BM - FAST1_MAX_BM]qs.KernelBundle = undefined;
+const GEMV_NSG4_F32_BUNDLES: [MAX_COMPILED_F32_BM - FAST1_MAX_BM]qs.KernelBundle = blk: {
+    var bundles: [MAX_COMPILED_F32_BM - FAST1_MAX_BM]qs.KernelBundle = undefined;
     for (graphs.GRAPHS) |entry| {
         const tile = entry.gemv_tile orelse continue;
         const rid = entry.graph.single.id();
@@ -244,6 +245,7 @@ const SelectedGemv = struct {
 fn selectGemv(bm: u32, n: u32, y_dtype: op_contract.DType) SelectedGemv {
     std.debug.assert(bm >= MIN_GEMV_M and bm <= MAX_COMPILED_BM);
     if (y_dtype == .float32) {
+        std.debug.assert(bm <= MAX_COMPILED_F32_BM);
         if (bm <= FAST1_MAX_BM) {
             return .{ .bundle = GEMV_FAST1_F32_BUNDLES[bm - 1], .bn = GEMV_FAST1_BN };
         }
@@ -302,6 +304,7 @@ pub fn prewarmGemvFc(
         return error.InvalidShape;
     }
     if (y_dtype != .bfloat16 and y_dtype != .float32) return error.InvalidDType;
+    if (y_dtype == .float32 and bm > MAX_COMPILED_F32_BM) return error.InvalidShape;
     if (y_dtype == .bfloat16 and n_dim >= LARGE_N_FAST1_THRESHOLD and bm != 1) return error.InvalidShape;
     const sel = selectGemv(bm, n_dim, y_dtype);
     const fc = try buildGemvFnConstants(n_dim, k_dim);
@@ -440,7 +443,7 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain 
             }
         }
     }
-    // (b) exact 13 served LM-head pairs: (M=1, bf16) and (M=1..12, f32); unserved (M=2..12, bf16) MUST fail closed
+    // (b) exact 9 served LM-head pairs: (M=1, bf16) and (M=1..8, f32); unserved (M=2..12, bf16) and (M=9..12, f32) MUST fail closed
     for (LM_HEAD_SHAPES) |sh| {
         {
             const facts: op_contract.Facts(GemvArg) = .init(.{
@@ -462,7 +465,7 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain 
             });
             try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &bad_bf16, {}));
         }
-        for (MIN_GEMV_M..MAX_COMPILED_BM + 1) |m| {
+        for (MIN_GEMV_M..MAX_COMPILED_F32_BM + 1) |m| {
             const facts: op_contract.Facts(GemvArg) = .init(.{
                 .x_in = makeFakeFacts(&.{ m, sh.k }, .bfloat16, 1),
                 .w_q = makeFakeFacts(&.{ sh.n, sh.k }, .int8, 2),
@@ -474,6 +477,15 @@ test "nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain 
             try std.testing.expectEqual(sh.n, v.dims.n);
             try std.testing.expectEqual(sh.k, v.dims.k);
             try std.testing.expectEqual(op_contract.DType.float32, v.dims.y_dtype);
+        }
+        for (MAX_COMPILED_F32_BM + 1..MAX_COMPILED_BM + 1) |m| {
+            const bad_f32: op_contract.Facts(GemvArg) = .init(.{
+                .x_in = makeFakeFacts(&.{ m, sh.k }, .bfloat16, 1),
+                .w_q = makeFakeFacts(&.{ sh.n, sh.k }, .int8, 2),
+                .w_s = makeFakeFacts(&.{ sh.k / ALIGN_GEMV_K, sh.n }, .float32, 3),
+                .y_out = makeFakeFacts(&.{ m, sh.n }, .float32, 4),
+            });
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMV_CONTRACT, .metal, &bad_f32, {}));
         }
     }
 

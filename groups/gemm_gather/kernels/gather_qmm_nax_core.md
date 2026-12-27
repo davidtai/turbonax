@@ -1,6 +1,6 @@
 # gather_qmm_nax_core
 
-`GatherQmmTileScanCore`, `GatherQmmSegDbCore`, and `GatherQmmStagedCore` are the gathered MoE quantized matmul NAX cores ported from `src/gather/gather_qmm_nax*.metal`. They support all six v1 quantization formats — affine `2/3/4/8-bit` (`G in {32, 64, 128}`), `MXFP4` (`G = 32`, e8m0), and `NVFP4` (`G = 16`, e4m3) — across plain, row-mapped, paired gate+up (separate or fused bank, SwiGLU / clamped / per-expert scales / per-row weighted / routed `moe_act`), and token-order scatter (`k in 1..8`) paths.
+`GatherQmmTileScanCore`, `GatherQmmSegDbCore`, and `GatherQmmStagedCore` are the gathered MoE quantized matmul NAX cores ported from v1's `gather_qmm_nax*.metal`. They support all six v1 quantization formats — affine `2/3/4/8-bit` (`G in {32, 64, 128}`), `MXFP4` (`G = 32`, e8m0), and `NVFP4` (`G = 16`, e4m3) — across plain, row-mapped, paired gate+up (separate or fused bank, SwiGLU / clamped / per-expert scales / per-row weighted / routed `moe_act`), and token-order scatter (`k in 1..8`) paths.
 
 ## Graph
 
@@ -62,7 +62,7 @@ flowchart LR
 ## Exactness
 
 - Math mode: `mlx_safe`.
-- Uses `GemmGatherBaseNaxFrag::mma` (`16x32x16` NAX MMA) and exact MLX FP4 `e2m1`/`e4m3`/`e8m0` decode (preserving all NaN and subnormal codes) and exact NaN-preserving clamp + `precise::exp` routed `moe_act` — bit-identical to `src/gather/gather_qmm_nax*.metal`.
+- Uses `GemmGatherBaseNaxFrag::mma` (`16x32x16` NAX MMA) and exact MLX FP4 `e2m1`/`e4m3`/`e8m0` decode (preserving all NaN and subnormal codes) and exact NaN-preserving clamp + `precise::exp` routed `moe_act` — bit-identical to v1's `gather_qmm_nax*.metal`.
 
 ## Limits
 

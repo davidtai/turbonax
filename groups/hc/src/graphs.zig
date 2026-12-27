@@ -839,13 +839,6 @@ pub const graph_hc_up_mix_prefill_from_h_bn128_swz1 = makeHcUpMixGraph(
     "HcUpMixPrefillBn128Swz1Loader",
     "HcUpMixPrefillBn128Store",
 );
-pub const graph_hc_up_mix_prefill_from_h_bn32_swz0 = makeHcUpMixGraph(
-    "hc_up_mix_prefill_from_h_bn32_swz0",
-    32,
-    UP_MIX_BN32_SMEM_BYTES,
-    "HcUpMixPrefillBn32Swz0Loader",
-    "HcUpMixPrefillBn32Store",
-);
 
 // =============================================================================
 // 6. PLE Layer-2 Cores (`PLE_MODE` 1, 2, 5 — 5 graphs covering L103, L110, L296, L311, L753)
@@ -2499,7 +2492,6 @@ const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_hc_silu_quant_rf_part_inj_f16 },
     .{ .graph = graph_hc_silu_quant_rf_part_f16 },
     .{ .graph = graph_hc_up_mix_prefill_from_h_bn128_swz1 },
-    .{ .graph = graph_hc_up_mix_prefill_from_h_bn32_swz0 },
     .{ .graph = graph_ple_gate_norm_joined_bf16 },
     .{ .graph = graph_ple_dilated_conv_add_bf16 },
     .{ .graph = graph_ple_dilated_conv_add_noprev_bf16 },

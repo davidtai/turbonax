@@ -2,7 +2,7 @@
 //! Fail-closed Quicksilver CBC runtime dispatch for `DecodedGatherCore` and `DecodedGatherGuCore`:
 //!   - `encodeDecodedGather`: plain gathered MoE NAX GEMM (64 x 128 tiles) over `DecodedF16Unit32` bank.
 //!   - `encodeDecodedGatherGu`: paired gate+up gathered MoE NAX GEMM (64 x 64 tiles) with clipped weighted SwiGLU.
-//! Bit-identical to `src/decoded_gather/gather_nax.metal` and `gather_nax_gu.metal`.
+//! Bit-identical to v1's `gather_nax.metal` and `gather_nax_gu.metal`.
 
 const std = @import("std");
 const qs = @import("quicksilver");

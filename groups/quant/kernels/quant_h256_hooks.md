@@ -27,7 +27,6 @@ flowchart LR
 | `Hint8RotCore` (`hint8_rot_core.qkh.hpp`) | `QuantBf16Vec8Loader` + `QuantFwht256K2048Hook` | `RotOutBf16Store`, `RotOutF16Store`, `RotOutF32Store` |
 | `QuantB256R1Core` (`quant_b256_core.qkh.hpp`) | `QuantBf16Vec8Loader` + `QuantFwht256K2048Hook` or `QuantFwht256K1024Hook` | `QuantBlockMajorStore` |
 | `QuantB256FastCore` | `QuantBf16Vec8Loader` + `QuantFwht256K2048Hook` | `QuantBlockMajorStore` |
-| `QuantSmallMB256Core` | `QuantBf16Vec8Loader` + `QuantFwht256K2048Hook` | `QuantRowMajorStore` |
 | `QuantMoeRot256Fast2Core` | `QuantBf16Vec8Loader` + `QuantFwht256K512Hook` | `QuantBlockMajorStore` |
 
 ## Inputs and outputs
@@ -51,12 +50,12 @@ Slot contracts are in `makeMapSlots` in `groups/quant/src/graphs.zig`: row-segme
 
 ## Dispatch
 
-None for this header. It contributes static methods that the cores inline; grid, threadgroup size and threadgroup memory come from the calling graph (`encodeHint8Rot`, `encodeQuantB256`, `encodeQuantSmallMB256` in `groups/quant/src/`).
+None for this header. It contributes static methods that the cores inline; grid, threadgroup size and threadgroup memory come from the calling graph (`encodeHint8Rot`, `encodeQuantB256` in `groups/quant/src/`).
 
 | Item | Value |
 |---|---|
 | Grid | Set by the calling core. |
-| Threadgroup | Must be 32-lane simdgroups: 128 threads for `Hint8RotCore`, 256 for the block-major quant cores, 32 for `QuantSmallMB256Core`. |
+| Threadgroup | Must be 32-lane simdgroups: 128 threads for `Hint8RotCore`, 256 for the block-major quant cores. |
 | Threadgroup memory | None (`smem_bytes() == 0` in every calling core). |
 | Template arguments | `K_DIM` on `QuantFwht256FixedKHook` (`512`, `1024` or `2048`) via the `K*Hook` aliases. |
 | Chips | Metal 4.0 (`__METAL_VERSION__ >= 400`) for the vector methods; the `apply` fallbacks compile for any target. |

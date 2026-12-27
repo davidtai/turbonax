@@ -1,16 +1,16 @@
 # q2_lm_head_core
 
-This file holds four KGDAG map cores for the 2-bit Q2-G64 LM-head path and the HINT8 top-32 rerank. `Hint8ToQ2G64Core` quantizes an INT8 LM-head weight to a 2-bit copy with per-64 scales and biases. `Q2G64NaxSmallMCore` (matrix units, M 1 to 16) and `Q2G64GemvTop32Core` (GEMV, M 1 to 3) scan the 2-bit weights with the FP16 rotated hidden state and keep the top-4 candidates per tile plus an optional log-sum-exp summary. `Q2Top32RerankBlkCore` merges the candidates across tiles, rescores them with the exact INT8 weight rows, and writes the top-k ids and log-probabilities.
+This file holds four KGDAG map cores for the 2-bit Q2-G64 LM-head path and the HINT8 top-32 rerank. `Hint8ToQ2G64Core` quantizes an INT8 LM-head weight to a 2-bit copy with per-64 scales and biases. `Q2G64NaxSmallMCore` (matrix units, M 1 to 12) and `Q2G64GemvTop32Core` (GEMV, M = 1) scan the 2-bit weights with the FP16 rotated hidden state and keep the top-4 candidates per tile plus an optional log-sum-exp summary. `Q2Top32RerankBlkCore` merges the candidates across tiles, rescores them with the exact INT8 weight rows, and writes the top-k ids and log-probabilities.
 
 ## Graph
 
-All graphs come from `makeQ2MapGraph` in `groups/nax_int8/src/graphs.zig`: one map core with a marker loader in `in` and a marker store in `store`. Example, `nax_int8_q2_g64_gemv_top32_bm2_lse1_f16` (`bm{1,2,3}` and `lse{0,1}` give six such graphs; `nax_smallm_lse{0,1}_f16` give two more):
+All graphs come from `makeQ2MapGraph` in `groups/nax_int8/src/graphs.zig`: one map core with a marker loader in `in` and a marker store in `store`. Example, `nax_int8_q2_g64_gemv_top32_bm1_lse1_f16` (`bm1` and `lse{0,1}` give two such graphs; `nax_smallm_lse{0,1}_f16` give two more):
 
 ```mermaid
 flowchart LR
-  subgraph G1["graph nax_int8_q2_g64_gemv_top32_bm2_lse1_f16"]
+  subgraph G1["graph nax_int8_q2_g64_gemv_top32_bm1_lse1_f16"]
     src["x_rot, wq_q2, ws_q2, wb_q2, mask"]
-    in1["in slot<br/>Q2G64GemvBm2Lse1Loader"]
+    in1["in slot<br/>Q2G64GemvBm1Lse1Loader"]
     c1["Q2G64GemvTop32Core"]
     st1["store slot<br/>Q2G64Pass1Store"]
     out1["out_v, out_i, out_max, out_sum"]
@@ -20,7 +20,7 @@ flowchart LR
 
 `nax_int8_hint8_to_q2_g64` uses `Hint8ToQ2G64Core` with `Hint8ToQ2G64Loader`, `Hint8ToQ2G64Store` and outputs `wq_q2`, `ws_q2`, `wb_q2`. `nax_int8_q2_top32_rerank_blk_lse_f16` uses `Q2Top32RerankBlkCore` with `Q2Top32RerankBlkLseLoader`, `Q2Top32RerankStore` and outputs `top_ids`, `top_lps`; `nax_int8_q2_top32_rerank_blk_nolse_k16_f16` uses `Q2Top32RerankBlkNoLseK16Loader` and outputs `top_ids`.
 
-The hooks in `qs_hooks` in this file are markers carrying compile-time flags; the cores read the bound buffers directly through `Binding`. The loaders are `Q2G64NaxSmallMLse{0,1}Loader` (`Impl::kNeedLse`), `Q2G64GemvBm{1,2,3}Lse{0,1}Loader` (`Impl::kBm`, `Impl::kNeedLse`), `Q2Top32RerankBlk{Lse,NoLseK16}Loader` (`Impl::kNeedLse`, `Impl::kRerankK` = 32 or 16); the stores are `Q2G64Pass1Store` and `Q2Top32RerankStore`.
+The hooks in `qs_hooks` in this file are markers carrying compile-time flags; the cores read the bound buffers directly through `Binding`. The loaders are `Q2G64NaxSmallMLse{0,1}Loader` (`Impl::kNeedLse`), `Q2G64GemvBm1Lse{0,1}Loader` (`Impl::kBm`, `Impl::kNeedLse`), `Q2Top32RerankBlk{Lse,NoLseK16}Loader` (`Impl::kNeedLse`, `Impl::kRerankK` = 32 or 16); the stores are `Q2G64Pass1Store` and `Q2Top32RerankStore`.
 
 ## Inputs and outputs
 
@@ -53,7 +53,7 @@ The graph list is the `makeQ2MapGraph` calls in `groups/nax_int8/src/graphs.zig`
 
 - `Hint8ToQ2`: grid `(ceil(N * (K / 64) / 256), 1, 1)`, threadgroup `(256, 1, 1)`, 0 bytes SMEM.
 - `Q2G64NaxSmallMCore` (`bm` 1 to 16): grid `(NUM_TGS = ceil(vocab / 64), 1, 1)`, threadgroup `(128, 1, 1)`, 9216 bytes SMEM.
-- `Q2G64GemvTop32Core` (`bm` 1 to 3): grid `(NUM_TGS = ceil(vocab / 128), 1, 1)`, threadgroup `(256, 1, 1)`, `BM * 4480` bytes SMEM.
+- `Q2G64GemvTop32Core` (`bm = 1`): grid `(NUM_TGS = ceil(vocab / 128), 1, 1)`, threadgroup `(256, 1, 1)`, `4480` bytes SMEM.
 - `Q2Top32RerankBlkCore`: grid `(1, M, 1)`, threadgroup `(256, 1, 1)`, 2512 bytes SMEM (lse) or 1152 bytes (nolse k16).
 - Chips: Metal 4.0; `Q2G64NaxSmallMCore` uses `matmul2d` matrix units on half. `checkPso` in `src/q2_lm_head.zig` checks the kernel id, SIMD width 32 and the threadgroup size.
 - Zig dispatchers: `encodeHint8ToQ2WithPso`, `encodeQ2NaxSmallMWithPso`, `encodeQ2GemvTop32WithPso`, `encodeQ2RerankBlkWithPso`. Each validates dtypes, byte alignment, buffer size and output aliasing before it binds. `NUM_TGS` must be at least `MIN_NUM_TGS = 8`.
@@ -76,7 +76,7 @@ The graph list is the `makeQ2MapGraph` calls in `groups/nax_int8/src/graphs.zig`
 ## Limits
 
 - Quantize: `K >= 256` and `K % 256 == 0`, `N >= 1`.
-- Pass 1: `M` 1 to 16 and `K` 256 to 65536 for the NAX small-M core; `M` 1 to 3 and `K` 256 to 2048 for the GEMV core; `K % 256 == 0`; `vocab` 1 to `n_tot`; `NUM_TGS >= 8`. Only `M` values with a compiled graph are accepted (`q2GemvBundleFor` refuses others).
+- Pass 1: `M` 1 to 12 (`lse0`) or 1 to 8 (`lse1`) and `K` 256 to 65536 for the NAX small-M core; `M = 1` and `K` 256 to 2048 for the GEMV core; `K % 256 == 0`; `vocab` 1 to `n_tot`; `NUM_TGS >= 8`. Only `M` values with a compiled graph are accepted (`q2GemvBundleFor` refuses others).
 - Rerank: lse `TOPK` in 1 to 32 and at most `vocab`; nolse requires `topk == 1`, `K >= 256`, `K % 256 == 0`.
 - `mask` must be U8 or bool; an out-of-range mask index is not checked by the kernel beyond `col_n < vocab`.
 - Metal only.

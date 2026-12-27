@@ -41,18 +41,19 @@ const v1_steel_integral_constant_h = @embedFile("v1_steel_integral_constant_h");
 const v1_steel_nax_h = @embedFile("v1_steel_nax_h");
 
 const v1_mpp_metal = @embedFile("v1_mpp_metal");
-const v1_gemm_n32_metal = @embedFile("v1_gemm_n32_metal");
-const v1_mlx_gemm_loop_metal = @embedFile("v1_mlx_gemm_loop_metal");
-const v1_mlx_gemm_nt_metal = @embedFile("v1_mlx_gemm_nt_metal");
-const v1_gather_nax_metal = @embedFile("v1_gather_nax_metal");
-const v1_gather_nax_gu_metal = @embedFile("v1_gather_nax_gu_metal");
-const v1_gqmm_hdr_metal = @embedFile("v1_gqmm_hdr_metal");
-const v1_gqmm_mapped_hdr_metal = @embedFile("v1_gqmm_mapped_hdr_metal");
-const v1_gqmm_staged_hdr_metal = @embedFile("v1_gqmm_staged_hdr_metal");
-const v1_gqmm_scan_metal = @embedFile("v1_gqmm_scan_metal");
-const v1_gqmm_plain_metal = @embedFile("v1_gqmm_plain_metal");
-const v1_gqmm_mapped_metal = @embedFile("v1_gqmm_mapped_metal");
-const v1_gqmm_staged_metal = @embedFile("v1_gqmm_staged_metal");
+// v1's kernel texts, kept unchanged as the bit reference (`ref/v1/ORIGIN.txt`, `v1_reference_test.zig`).
+const v1_gemm_n32_metal = @embedFile("ref/v1/narrow/gemm_n32.metal");
+const v1_mlx_gemm_loop_metal = @embedFile("ref/v1/mlx_gemm/mlx_gemm_loop.metal");
+const v1_mlx_gemm_nt_metal = @embedFile("ref/v1/mlx_gemm/mlx_gemm_nt.metal");
+const v1_gather_nax_metal = @embedFile("ref/v1/decoded_gather/gather_nax.metal");
+const v1_gather_nax_gu_metal = @embedFile("ref/v1/decoded_gather/gather_nax_gu.metal");
+const v1_gqmm_hdr_metal = @embedFile("ref/v1/gather/gather_qmm_nax_header.metal");
+const v1_gqmm_mapped_hdr_metal = @embedFile("ref/v1/gather/gather_qmm_nax_mapped_header.metal");
+const v1_gqmm_staged_hdr_metal = @embedFile("ref/v1/gather/gather_qmm_nax_staged_header.metal");
+const v1_gqmm_scan_metal = @embedFile("ref/v1/gather/gather_qmm_nax_scan.metal");
+const v1_gqmm_plain_metal = @embedFile("ref/v1/gather/gather_qmm_nax.metal");
+const v1_gqmm_mapped_metal = @embedFile("ref/v1/gather/gather_qmm_nax_mapped.metal");
+const v1_gqmm_staged_metal = @embedFile("ref/v1/gather/gather_qmm_nax_staged.metal");
 
 // Pinned mlx_serve_kit-26.11.4 SHA-256 digests for served v1 headers (fail-closed).
 const PINNED_FP4_SCALE_SHA256 = "47b7312d892f23a05c0d5856f036c9dc34600225af96b58172b8fb88444180da";
