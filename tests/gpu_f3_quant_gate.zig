@@ -208,7 +208,7 @@ fn checkNonFinite(ctx: *qs.Context, arena: *qs.Arena) !void {
             var enc = try cb.beginCompute();
             _ = switch (c.call) {
                 .b256 => |v| try quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q[planted], .s = s[planted], .variant = v }),
-                .smallm_b256 => try quant.encodeQuantSmallMB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q[planted], .s = s[planted] }),
+                .smallm_b256 => try f3.encodeQuantSmallMB256Generic(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q[planted], .s = s[planted] }),
                 .smallm_rf => try f3.encodeQuantSmallMRf(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q[planted], .s = s[planted] }),
                 .i8 => |f| try f3.encodeQuantI8(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q[planted], .s = s[planted], .format = f }),
             };

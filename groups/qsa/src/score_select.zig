@@ -190,14 +190,13 @@ pub fn encodeScoreI8(
 pub const SelectPackedPolicy = enum {
     f16_t512_k512_d8,
     f32_t512_k512_d11,
-    f32_t512_k64_d11,
     f16_t128_k512_d8,
     f16_t512_k512_d11,
 
     pub fn dtype(self: SelectPackedPolicy) op_contract.DType {
         return switch (self) {
             .f16_t512_k512_d8, .f16_t128_k512_d8, .f16_t512_k512_d11 => .float16,
-            .f32_t512_k512_d11, .f32_t512_k64_d11 => .float32,
+            .f32_t512_k512_d11 => .float32,
         };
     }
 
@@ -205,7 +204,6 @@ pub const SelectPackedPolicy = enum {
         return switch (self) {
             .f16_t512_k512_d8 => graphs.SELECT_F16_T512_K512_D8,
             .f32_t512_k512_d11 => graphs.SELECT_F32_T512_K512_D11,
-            .f32_t512_k64_d11 => graphs.SELECT_F32_T512_K64_D11,
             .f16_t128_k512_d8 => graphs.SELECT_F16_T128_K512_D8,
             .f16_t512_k512_d11 => graphs.SELECT_F16_T512_K512_D11,
         };
@@ -231,7 +229,6 @@ pub const SelectPackedPolicy = enum {
         return switch (self) {
             .f16_t512_k512_d8 => comptime graphs.selectSmemBytes(graphs.SELECT_F16_T512_K512_D8.tgs, graphs.SELECT_F16_T512_K512_D8.digits),
             .f32_t512_k512_d11 => comptime graphs.selectSmemBytes(graphs.SELECT_F32_T512_K512_D11.tgs, graphs.SELECT_F32_T512_K512_D11.digits),
-            .f32_t512_k64_d11 => comptime graphs.selectSmemBytes(graphs.SELECT_F32_T512_K64_D11.tgs, graphs.SELECT_F32_T512_K64_D11.digits),
             .f16_t128_k512_d8 => comptime graphs.selectSmemBytes(graphs.SELECT_F16_T128_K512_D8.tgs, graphs.SELECT_F16_T128_K512_D8.digits),
             .f16_t512_k512_d11 => comptime graphs.selectSmemBytes(graphs.SELECT_F16_T512_K512_D11.tgs, graphs.SELECT_F16_T512_K512_D11.digits),
         };
@@ -248,11 +245,6 @@ pub const SelectPackedPolicy = enum {
                 .fn_name_z = fusion_gen.qsa_select_packed_f32_t512_k512_d11_metal_fn,
                 .msl_source = fusion_gen.qsa_select_packed_f32_t512_k512_d11_metal_msl,
                 .math_mode = fusion_gen.qsa_select_packed_f32_t512_k512_d11_metal_math_mode,
-            },
-            .f32_t512_k64_d11 => .{
-                .fn_name_z = fusion_gen.qsa_select_packed_f32_t512_k64_d11_metal_fn,
-                .msl_source = fusion_gen.qsa_select_packed_f32_t512_k64_d11_metal_msl,
-                .math_mode = fusion_gen.qsa_select_packed_f32_t512_k64_d11_metal_math_mode,
             },
             .f16_t128_k512_d8 => .{
                 .fn_name_z = fusion_gen.qsa_select_packed_f16_t128_k512_d8_metal_fn,
@@ -308,14 +300,10 @@ fn validateSelectPackedDims(
         return error.InvalidShape;
     }
     // Preserve v1 `qsa.zig:2644` invariant `K = min(nb, block_topk)` and `qsa.zig:2667-2691`
-    // policy windows (`k64` iff `nb == 64`; `DIGITS=8` only within `nb <= TGS * ITEMS_THR`).
-    if (opts.policy == .f32_t512_k64_d11) {
-        if (nb != 64) return error.InvalidShape;
-    } else {
-        if (nb < topk) return error.InvalidShape;
-        if (opts.policy.digits() == 8 and nb > opts.policy.tgs() * opts.policy.itemsThr()) {
-            return error.InvalidShape;
-        }
+    // policy windows (`DIGITS=8` only within `nb <= TGS * ITEMS_THR`).
+    if (nb < topk) return error.InvalidShape;
+    if (opts.policy.digits() == 8 and nb > opts.policy.tgs() * opts.policy.itemsThr()) {
+        return error.InvalidShape;
     }
 
     return .{
@@ -338,7 +326,6 @@ pub const SELECT_PACKED_CONTRACT: op_contract.OpContract(SelectPackedArg, prep.R
     .kernels = .init(.{ .metal = &.{
         fusion_gen.qsa_select_packed_f16_t512_k512_d8_metal_fn,
         fusion_gen.qsa_select_packed_f32_t512_k512_d11_metal_fn,
-        fusion_gen.qsa_select_packed_f32_t512_k64_d11_metal_fn,
         fusion_gen.qsa_select_packed_f16_t128_k512_d8_metal_fn,
         fusion_gen.qsa_select_packed_f16_t512_k512_d11_metal_fn,
     } }),
@@ -358,7 +345,6 @@ pub fn encodeSelectPacked(
         const roots = [_]fusion.tree.Root{
             graphs.graph_qsa_select_packed_f16_t512_k512_d8.single,
             graphs.graph_qsa_select_packed_f32_t512_k512_d11.single,
-            graphs.graph_qsa_select_packed_f32_t512_k64_d11.single,
             graphs.graph_qsa_select_packed_f16_t128_k512_d8.single,
             graphs.graph_qsa_select_packed_f16_t512_k512_d11.single,
         };
@@ -980,17 +966,6 @@ test "qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K/wi
     });
     _ = try op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_stream, .{ .policy = .f16_t512_k512_d11, .q_offset = 0, .ratio = 4 });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_stream, .{ .policy = .f16_t512_k512_d8, .q_offset = 0, .ratio = 4 }));
-    // K=64 requires nb == 64 (v1 qsa.zig:2644 K = min(nb, topk)).
-    const f_k64_bad: op_contract.Facts(SelectPackedArg) = .init(.{
-        .scores = prep.makeFakeFacts(&.{ 1, 4, 37 }, .float32, 1),
-        .ids = prep.makeFakeFacts(&.{ 1, 4, 64 }, .int32, 2),
-    });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_k64_bad, .{ .policy = .f32_t512_k64_d11, .q_offset = 0, .ratio = 4 }));
-    const f_k64_over: op_contract.Facts(SelectPackedArg) = .init(.{
-        .scores = prep.makeFakeFacts(&.{ 1, 4, 128 }, .float32, 1),
-        .ids = prep.makeFakeFacts(&.{ 1, 4, 64 }, .int32, 2),
-    });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&SELECT_PACKED_CONTRACT, .metal, &f_k64_over, .{ .policy = .f32_t512_k64_d11, .q_offset = 0, .ratio = 4 }));
     // nb < topK refused for K=512.
     const f_small_nb: op_contract.Facts(SelectPackedArg) = .init(.{
         .scores = prep.makeFakeFacts(&.{ 1, 4, 256 }, .float16, 1),

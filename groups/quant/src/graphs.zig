@@ -405,7 +405,6 @@ pub const graph_quant_hint8_rot_f32 = makeQuantGraph("quant_hint8_rot_f32", "Hin
 pub const graph_quant_b256_k2048_bf16 = makeQuantGraph("quant_b256_k2048_bf16", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k2048, &node_store_quant_bm, VT_I8);
 pub const graph_quant_b256_k1024_bf16 = makeQuantGraph("quant_b256_k1024_bf16", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k1024, &node_store_quant_bm, VT_I8);
 pub const graph_quant_b256_fast_bf16 = makeQuantGraph("quant_b256_fast_bf16", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k2048, &node_store_quant_bm, VT_I8);
-pub const graph_quant_smallm_b256_bf16 = makeQuantGraph("quant_smallm_b256_bf16", "QuantSmallMB256Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k2048, &node_store_quant_rm, VT_I8);
 pub const graph_quant_moe_rot256_fast2_bf16 = makeQuantGraph("quant_moe_rot256_fast2_bf16", "QuantMoeRot256Fast2Core", "quant/quant_b256_core.qkh.hpp", &node_in_bf16_k512, &node_store_quant_bm, VT_I8);
 
 // ── 4 Runtime-K Generic Graphs (arbitrary K >= 256, K % 256 == 0) ──
@@ -606,7 +605,6 @@ const BASE_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_quant_b256_k2048_bf16 },
     .{ .graph = graph_quant_b256_k1024_bf16 },
     .{ .graph = graph_quant_b256_fast_bf16 },
-    .{ .graph = graph_quant_smallm_b256_bf16 },
     .{ .graph = graph_quant_moe_rot256_fast2_bf16 },
     .{ .graph = graph_quant_hint8_rot_generic_bf16 },
     .{ .graph = graph_quant_hint8_rot_generic_f16 },
@@ -640,9 +638,9 @@ const BASE_GRAPHS = [_]GraphEntry{
 
 pub const GRAPHS = BASE_GRAPHS ++ f3.F3_GRAPHS;
 
-test "quant/graphs: all 65 graphs validate comptime ABI layout" {
+test "quant/graphs: all 64 graphs validate comptime ABI layout" {
     @setEvalBranchQuota(200_000);
-    try std.testing.expectEqual(@as(usize, 65), GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 64), GRAPHS.len);
     inline for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = comptime params.deriveRootAbiLayout(root, .metal);

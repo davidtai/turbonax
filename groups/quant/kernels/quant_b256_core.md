@@ -1,10 +1,10 @@
 # quant_b256_core
 
-`quant_b256_core.qkh.hpp` holds five related symmetric INT8 quantization cores built on a single shared arithmetic helper (`quant_b256_detail::transform_and_quant_b256` + `quant_b256_block`) and the single-owner butterfly header `fwht_butterfly.qkh.hpp`:
+`quant_b256_core.qkh.hpp` holds six related symmetric INT8 quantization cores built on a single shared arithmetic helper (`quant_b256_detail::transform_and_quant_b256` + `quant_b256_block`) and the single-owner butterfly header `fwht_butterfly.qkh.hpp`:
 
 - `QuantB256R1Core`: one row per threadgroup, block-major scales `s [K/256, M]`, compile-time `K in {1024, 2048}` (served L127/L782) plus runtime-K `fn_const_params` (`H in {0, 256}`, `bf16`/`f32`, optional `x_rot` BF16/F32).
 - `QuantB256FastCore`: eight rows per threadgroup with a pipelined next-row load, block-major scales, compile-time `K = 2048` (served L128) plus runtime-K `fn_const_params` and optional `x_rot` BF16/F32.
-- `QuantSmallMB256Core`: one simdgroup per (block, row), row-major scales `s [M, K/256]`, `M <= 64`, compile-time `K = 2048` (served L191) plus runtime-K `fn_const_params` (`K <= 16384`).
+- `QuantSmallMB256Core`: one simdgroup per (block, row), row-major scales `s [M, K/256]`, `M <= 64`, runtime-K `fn_const_params` (`K <= 16384`).
 - `QuantMoeRot256Fast2Core`: 64 rows per threadgroup (8 simdgroups x 8 rows), block-major scales, `K = 512` (served L149).
 - `QuantB256GenericCore`: 4 simdgroups/TG runtime-K helper with configurable `floor_s`.
 - `QuantRowRfCore`: single-pass register-buffered (`static_for` over `RfRegSlot<RR>`, 0 stack allocas up to `K = 16384`) row-scaled (`B = 0`, `s [M]`) core serving both `w8a8_quant` (`NSG = 8`, `H in {0, 64, 256}`, `bf16`/`f32`, optional `x_rot` BF16/F32) and `SmallMRf` (`NSG = min(K / 256, 16)`, `H = 256`, `bf16`, `M <= 64`).
@@ -34,7 +34,6 @@ The other graphs and their nodes:
 | `quant_b256_k2048_bf16` | `QuantB256R1Core` | `QuantBf16Vec8Loader` + `QuantFwht256K2048Hook` | `QuantBlockMajorStore` |
 | `quant_b256_k1024_bf16` | `QuantB256R1Core` | `QuantBf16Vec8Loader` + `QuantFwht256K1024Hook` | `QuantBlockMajorStore` |
 | `quant_b256_fast_bf16` | `QuantB256FastCore` | `QuantBf16Vec8Loader` + `QuantFwht256K2048Hook` | `QuantBlockMajorStore` |
-| `quant_smallm_b256_bf16` | `QuantSmallMB256Core` | `QuantBf16Vec8Loader` + `QuantFwht256K2048Hook` | `QuantRowMajorStore` |
 | `quant_moe_rot256_fast2_bf16` | `QuantMoeRot256Fast2Core` | `QuantBf16Vec8Loader` + `QuantFwht256K512Hook` | `QuantBlockMajorStore` |
 
 Each core unwraps the `in` chain (`qs_quant_b256_unwrap_in`): `loader_t` is `QuantBf16Vec8Loader` and `rot_t` is the FWHT hook, which provides compile-time `kDim` and `kNumBlocks = kDim / 256`.
@@ -64,7 +63,6 @@ Slot contracts are in `makeMapSlots` in `groups/quant/src/graphs.zig`: row-segme
 |---|---|---|---|
 | `QuantB256R1Core` | `(M, ceil(N_BLOCKS / 8), 1)` | 256 (`QUANT_TG_THREADS = 8 * 32`) | 0 bytes |
 | `QuantB256FastCore` | `(ceil(M / 8), ceil(N_BLOCKS / 8), 1)` | 256 | 0 bytes |
-| `QuantSmallMB256Core` | `(N_BLOCKS, M, 1)` | 32 (`QUANT_SMALLM_TG_THREADS`) | 0 bytes |
 | `QuantMoeRot256Fast2Core` | `(ceil(M / 64), N_BLOCKS, 1)` | 256 | 0 bytes |
 | `QuantRowRfCore` (`w8a8_quant B=0`) | `(M, 1, 1)` | 256 (`8 * 32`) | 32 bytes (`red[8]`) |
 | `QuantRowRfCore` (`SmallMRf`) | `(M, 1, 1)` | `min(K/256, 16) * 32` | 64 bytes (`red[16]`) |
@@ -72,7 +70,7 @@ Slot contracts are in `makeMapSlots` in `groups/quant/src/graphs.zig`: row-segme
 - `N_BLOCKS = K / 256`; `QUANT_NSG = 8`, `QUANT_FAST_RPT = 8`, `MOE_ROT_QUANT_RPS = 8`, `MOE_ROT_QUANT_TG_ROWS = 64` are constants in `groups/quant/src/graphs.zig` checked at comptime against the cores.
 - Template arguments: compile-time `K` from the FWHT hook (`512`, `1024` or `2048`); `FLOOR_S = 1e-20f` is fixed in each core.
 - Chips: Metal 4.0 (`__METAL_VERSION__ >= 400`), `METAL_ONLY_BACKEND`; dispatcher requires SIMD width 32 and threadgroup limit at least the core's threadgroup size.
-- Zig dispatch: `encodeQuantB256` and `encodeQuantSmallMB256` in `groups/quant/src/quant_b256.zig`, through `QUANT_B256_CONTRACT` and `QUANT_SMALLM_B256_CONTRACT`. `encodeQuantB256` resolves `variant`: `.auto` picks `.fast` when `K == 2048` and `M >= 2048` (`FAST_M_THRESHOLD`, `>= 256` TGs), `.r1` for other `K in {1024, 2048}`, `.moe_fast2` when `K == 512` and `M >= 8192` (`MOE_FAST2_M_THRESHOLD`, `>= 256` TGs), and `.generic` otherwise (including any custom `floor_s != 1e-20`). Explicit `.r1`/`.fast`/`.moe_fast2`/`.generic` callers bypass `.auto`.
+- Zig dispatch: `encodeQuantB256` in `groups/quant/src/quant_b256.zig`, through `QUANT_B256_CONTRACT`. `encodeQuantB256` resolves `variant`: `.auto` picks `.fast` when `K == 2048` and `M >= 2048` (`FAST_M_THRESHOLD`, `>= 256` TGs), `.r1` for other `K in {1024, 2048}`, `.moe_fast2` when `K == 512` and `M >= 8192` (`MOE_FAST2_M_THRESHOLD`, `>= 256` TGs), and `.generic` otherwise (including any custom `floor_s != 1e-20`). Explicit `.r1`/`.fast`/`.moe_fast2`/`.generic` callers bypass `.auto`.
 
 ## Exactness
 
@@ -94,7 +92,7 @@ Slot contracts are in `makeMapSlots` in `groups/quant/src/graphs.zig`: row-segme
 
 ## Limits
 
-- Domains from `quant_b256.zig`: `R1_DOMAIN` `K in {1024, 2048}`, `M` up to `maxInt(u32) / 2048`; `FAST_DOMAIN` `K = 2048`, same `M` cap; `MOE_FAST2_DOMAIN` `K = 512`, `M` up to `maxInt(u32) / 512`; `SMALLM_DOMAIN` `K = 2048`, `M <= 64`.
+- Domains from `quant_b256.zig`: `R1_DOMAIN` `K in {1024, 2048}`, `M` up to `maxInt(u32) / 2048`; `FAST_DOMAIN` `K = 2048`, same `M` cap; `MOE_FAST2_DOMAIN` `K = 512`, `M` up to `maxInt(u32) / 512`.
 - The block-major contract requires `s [K/256, M]`; the small-M contract requires `s [M, K/256]`. Either is refused with the wrong shape.
 - `x` must be 16-byte aligned and `q` 8-byte aligned at their byte offsets; outputs must not alias any input.
 - `QuantB256FastCore` and `QuantMoeRot256Fast2Core` tail rows past `m_rows` are skipped by row bounds checks; `QuantMoeRot256Fast2Core` starts one `uint4` load only when `row + 1 < m_rows`.

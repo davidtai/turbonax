@@ -22,9 +22,8 @@ flowchart LR
 ```
 
 `HcUpMixPrefillFromHCore` is a `MapCore`. The `in` slot holds `HcUpMixPrefillBn128Swz1Loader` (which wraps
-`HcUpMixPrefillLoader<128, true>`) or `HcUpMixPrefillBn32Swz0Loader` (`HcUpMixPrefillLoader<32, false>`). The
-`store` slot holds `HcUpMixPrefillBn128Store` or `HcUpMixPrefillBn32Store` around `HcUpMixPrefillStore<Bn>`. The 2
-graphs are `hc_up_mix_prefill_from_h_bn128_swz1` and `hc_up_mix_prefill_from_h_bn32_swz0`.
+`HcUpMixPrefillLoader<128, true>`) and the `store` slot holds `HcUpMixPrefillBn128Store` around
+`HcUpMixPrefillStore<128>`. The graph is `hc_up_mix_prefill_from_h_bn128_swz1`.
 
 ## Inputs and outputs
 
@@ -58,9 +57,8 @@ The variants are the tile `BN=128` with a swizzled grid, and `BN=32` with a plai
 | Item | Value |
 |---|---|
 | Grid, `bn128_swz1` | `((2048 / 128) * ceilDiv(M, 32), 1, 1)` = `(16 * tm, 1, 1)`. |
-| Grid, `bn32_swz0` | `(2048 / 32, ceilDiv(M, 32), 1)` = `(64, tm, 1)`. |
 | Threadgroup | `(128, 1, 1)`, 4 simdgroups. |
-| Threadgroup memory | `bn128_swz1`: 3712 B. `bn32_swz0`: 1408 B. |
+| Threadgroup memory | `bn128_swz1`: 3712 B. |
 | Matrix op | `mpp::tensor_ops::matmul2d(32, BN, 256)`, 4 simdgroups. |
 | Template arguments | `HcUpMixPrefillLoader<Bn, Swz>`, `HcUpMixPrefillStore<Bn>`. |
 | Macros | `TNX_HC_COUNT=4`, `TNX_HC_HIDDEN=2048`. |
@@ -79,7 +77,7 @@ The variants are the tile `BN=128` with a swizzled grid, and `BN=32` with a plai
 
 ## Tests
 
-- `hc up_mix_prefill contract: validates bn128_swz1 and bn32_swz0 and refuses bad shapes/alias` in
+- `hc up_mix_prefill contract: validates bn128_swz1 and refuses bad shapes/alias` in
   `up_mix_prefill.zig`.
 - `hc graphs: all 36 composable KGDAG graphs derive valid Metal 4.0 ABI layouts` in `graphs.zig`.
 - `turbonax-air-check` proof 27 (`hc_up_mix_prefill_from_h_bn128_swz1`) in `tools/turbonax_air_check.zig`.
@@ -90,4 +88,4 @@ The variants are the tile `BN=128` with a swizzled grid, and `BN=32` with a plai
 
 - `up_q` must be `[8192, 256]` or `[4, 2048, 256]`. `up_s` and `norm_w` must be 16-byte aligned.
 - `mixed` must not alias an input.
-- `variant` selects `bn128_swz1` or `bn32_swz0` only; a null variant picks `bn128_swz1`.
+- `variant` selects `bn128_swz1` only; a null variant picks `bn128_swz1`.
