@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Composable Standard BF16 NAX kernel-group DAG graphs (`turbonax-nax-bf16`).
 //!
-//! 27 graphs covering dense BM=64, narrow small-M / Split-K BM=16 decode, and BM=32 MoE
-//! grouped-GEMM (+ weighted scatter-add) over swappable BF16, MLX affine Q4/Q8/Q2 G64,
-//! FP8-E4M3, 2D 128x128 FP8-Block128, GGUF Q4_0/Q8_0, and OCP MXFP4 weight loaders.
+//! 14 graphs covering dense BM=64, narrow BM=16, and BM=32 MoE grouped-GEMM (+ deterministic
+//! `DET_I32` scatter) over BF16 and MLX affine Q4-G64 loaders, row-invariant Q4-G64 GEMV
+//! (`bf16`/`f16`/`f32`), and `sigtab` sigmoid-gate / SwiGLU epilogues.
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
@@ -1252,6 +1252,9 @@ pub const GRAPHS = [_]GraphEntry{
 
 comptime {
     @setEvalBranchQuota(200_000);
+    if (GRAPHS.len != 14) {
+        @compileError("oq4e_graphs.GRAPHS count drifted from header comment (expected 14)");
+    }
     for (GRAPHS) |entry| {
         _ = tree.assertValidGraph(entry.graph, .fast_lossless, .metal);
     }

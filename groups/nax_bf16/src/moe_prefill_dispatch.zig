@@ -132,11 +132,12 @@ fn compileAndCheckPso(
     cache: *qs.PipelineCache,
     bundle: qs.KernelBundle,
     required_tg_threads: u32,
+    expected_smem_bytes: u32,
     max_smem_bytes: u32,
 ) (qs.Error || disp.OccupancyError)!qs.Pipeline {
     if (dev.vt.kind != .metal or !dev.info.supportsNax()) return error.UnsupportedOperation;
     const pso = try cache.getOrCompileBundle(dev, bundle);
-    const metrics = disp.psoMetrics(pso);
+    const metrics = disp.psoMetrics(pso, expected_smem_bytes);
     try disp.validatePsoOccupancy(metrics, .{
         .required_tg_threads = required_tg_threads,
         .required_simdgroups = required_tg_threads / disp.SIMD_WIDTH,
@@ -205,6 +206,7 @@ fn routeDims(
     if (tiles_cap < tiles_u32) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(tiles_f, 16)) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(tc_f.shape[0]) < 1) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(r_inds_f, 4)) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(inv_f.shape[0]) < ta) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(rmap_f.shape[0]) < ta) return error.InvalidShape;
 
@@ -340,17 +342,17 @@ pub fn encodeMoePrefillRoutePack(
         .fn_name_z = gen.nax_bf16_moe_prefill_route_hist_metal_fn,
         .msl_source = gen.nax_bf16_moe_prefill_route_hist_metal_msl,
         .math_mode = gen.nax_bf16_moe_prefill_route_hist_metal_math_mode,
-    }, mg.ROUTE_BLOCK_SIZE, disp.MAX_STATIC_TG_SRAM_BYTES);
+    }, mg.ROUTE_BLOCK_SIZE, 1024, disp.MAX_STATIC_TG_SRAM_BYTES);
     const pso_scan = try compileAndCheckPso(dev, cache, .{
         .fn_name_z = gen.nax_bf16_moe_prefill_route_scan_tiles_metal_fn,
         .msl_source = gen.nax_bf16_moe_prefill_route_scan_tiles_metal_msl,
         .math_mode = gen.nax_bf16_moe_prefill_route_scan_tiles_metal_math_mode,
-    }, mg.ROUTE_BLOCK_SIZE, disp.MAX_STATIC_TG_SRAM_BYTES);
+    }, mg.ROUTE_BLOCK_SIZE, 2048, disp.MAX_STATIC_TG_SRAM_BYTES);
     const pso_scat = try compileAndCheckPso(dev, cache, .{
         .fn_name_z = gen.nax_bf16_moe_prefill_route_scatter_metal_fn,
         .msl_source = gen.nax_bf16_moe_prefill_route_scatter_metal_msl,
         .math_mode = gen.nax_bf16_moe_prefill_route_scatter_metal_math_mode,
-    }, mg.ROUTE_BLOCK_SIZE, disp.MAX_STATIC_TG_SRAM_BYTES);
+    }, mg.ROUTE_BLOCK_SIZE, 1024, disp.MAX_STATIC_TG_SRAM_BYTES);
 
     // 1. Per-block histogram.
     {
@@ -703,7 +705,7 @@ pub fn encodeMoeCompactQ4G64GateUpSwigluBundle(
         .plan = spec.plan,
         .pair_swiglu = true,
     });
-    const pso = try compileAndCheckPso(dev, cache, bundle, mg.COMPACT_TG_THREADS, disp.MAX_STATIC_TG_SRAM_BYTES);
+    const pso = try compileAndCheckPso(dev, cache, bundle, mg.COMPACT_TG_THREADS, mg.COMPACT_SMEM_BYTES, disp.MAX_STATIC_TG_SRAM_BYTES);
 
     const root = mg.graph_nax_bf16_moe_compact_q4_g64_gateup_swiglu.single;
     const p: mg.MoeCompactQ4G64Params = .{ .n_dim = v.dims.n_dim, .k_dim = v.dims.k_dim };
@@ -753,7 +755,7 @@ pub fn encodeMoeCompactQ4G64DownBundle(
         .plan = spec.plan,
         .pair_swiglu = false,
     });
-    const pso = try compileAndCheckPso(dev, cache, bundle, mg.COMPACT_TG_THREADS, disp.MAX_STATIC_TG_SRAM_BYTES);
+    const pso = try compileAndCheckPso(dev, cache, bundle, mg.COMPACT_TG_THREADS, mg.COMPACT_SMEM_BYTES, disp.MAX_STATIC_TG_SRAM_BYTES);
 
     const root = mg.graph_nax_bf16_moe_compact_q4_g64_down.single;
     const p: mg.MoeCompactQ4G64Params = .{ .n_dim = v.dims.n_dim, .k_dim = v.dims.k_dim };
@@ -993,7 +995,7 @@ pub fn encodeMoeGatherReduce(
             .fn_name_z = gen.nax_bf16_moe_gather_reduce_shared_bf16_metal_fn,
             .msl_source = gen.nax_bf16_moe_gather_reduce_shared_bf16_metal_msl,
             .math_mode = gen.nax_bf16_moe_gather_reduce_shared_bf16_metal_math_mode,
-        }, mg.GATHER_REDUCE_TG_THREADS, disp.MAX_STATIC_TG_SRAM_BYTES);
+        }, mg.GATHER_REDUCE_TG_THREADS, 0, disp.MAX_STATIC_TG_SRAM_BYTES);
         const root = mg.graph_nax_bf16_moe_gather_reduce_shared_bf16.single;
         try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(spec.down_out, comptime bufSlot(root, "down_out"));
@@ -1010,7 +1012,7 @@ pub fn encodeMoeGatherReduce(
             .fn_name_z = gen.nax_bf16_moe_gather_reduce_plain_bf16_metal_fn,
             .msl_source = gen.nax_bf16_moe_gather_reduce_plain_bf16_metal_msl,
             .math_mode = gen.nax_bf16_moe_gather_reduce_plain_bf16_metal_math_mode,
-        }, mg.GATHER_REDUCE_TG_THREADS, disp.MAX_STATIC_TG_SRAM_BYTES);
+        }, mg.GATHER_REDUCE_TG_THREADS, 0, disp.MAX_STATIC_TG_SRAM_BYTES);
         const root = mg.graph_nax_bf16_moe_gather_reduce_plain_bf16.single;
         try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(spec.down_out, comptime bufSlot(root, "down_out"));

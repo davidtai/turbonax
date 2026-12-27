@@ -2,10 +2,10 @@
 //! Single-owner typed runtime dispatch and Metal PSO occupancy-floor gate for
 //! composable Apple Metal 4.0 Fast 8-bit NAX graphs (`turbonax-nax-int8`).
 //!
-//! Covers:
-//! - Dense & narrow INT8 NAX (`NaxMatmulCore`, 11 graphs)
-//! - Wave-31B 0-ULP ping-pong `x_smem` Decode GEMV (`NaxInt8GemvCore`, 7 graphs)
-//! - Composable MoE Grouped-GEMM + weighted scatter-add (`NaxInt8MoeCore`, 8 graphs)
+//! Covers 14 dispatched graphs:
+//! - Dense & narrow INT8 NAX (`NaxInt8MatmulCore`, 3 graphs)
+//! - Wave-31B 0-ULP ping-pong `x_smem` Decode GEMV (`NaxInt8GemvCore`, 5 graphs)
+//! - Composable MoE Grouped-GEMM + deterministic `DET_I32`/`DET5` scatter (`NaxInt8MoeCore`, 6 graphs)
 //!
 //! All dispatches validate shapes, dtypes, row-contiguity, extent, and aliasing via
 //! Quicksilver's `op_contract` (CBC memory ready; zero internal GPU allocations).
@@ -165,11 +165,21 @@ pub const DispatchResult = struct {
     metrics: PsoMetrics,
 };
 
-pub fn psoMetrics(pso: qs.Pipeline) PsoMetrics {
+pub fn staticSmemBytes(comptime id: []const u8) u32 {
+    if (std.mem.eql(u8, id, "nax_int8_gemm_i8_b256f_bf16")) return 4096;
+    if (std.mem.eql(u8, id, "nax_int8_gemm_hint4l_g16_bf16")) return 14336;
+    if (std.mem.eql(u8, id, "nax_int8_narrow_m16_bn64_bf16")) return 12288;
+    if (std.mem.eql(u8, id, "nax_int8_gemv_hint4l_g16_m1_bf16")) return 1024;
+    if (std.mem.startsWith(u8, id, "nax_int8_gemv_i8_b256f_m")) return 0;
+    if (std.mem.startsWith(u8, id, "nax_int8_moe_")) return 10752;
+    @compileError("missing staticSmemBytes entry for generic_dispatch graph: " ++ id);
+}
+
+pub fn psoMetrics(pso: qs.Pipeline, fallback_static_tg_bytes: u32) PsoMetrics {
     return .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = 0,
+        .static_tg_memory_bytes = pso.staticThreadgroupMemoryLength() orelse fallback_static_tg_bytes,
     };
 }
 
@@ -284,10 +294,11 @@ fn compileAndValidate(
     cache: *qs.PipelineCache,
     bundle: qs.KernelBundle,
     nsg: u32,
+    expected_static_tg_bytes: u32,
 ) (qs.Error || OccupancyError)!struct { pso: qs.Pipeline, metrics: PsoMetrics } {
     if (dev.vt.kind != .metal or !dev.info.supportsNax()) return error.UnsupportedOperation;
     const pso = try cache.getOrCompileBundle(dev, bundle);
-    const metrics = psoMetrics(pso);
+    const metrics = psoMetrics(pso, expected_static_tg_bytes);
     try validatePsoOccupancy(metrics, .{
         .required_tg_threads = nsg * SIMD_WIDTH,
         .required_simdgroups = nsg,
@@ -373,6 +384,7 @@ fn validateDenseDims(facts: *const op_contract.Facts(Arg), sc: DenseScalars) op_
 
     if (sc.is_gemv) {
         if (xf.dtype != .bfloat16) return error.InvalidDType;
+        if (!op_contract.isByteOffsetAligned(xf, 16)) return error.InvalidShape;
     } else {
         if (xf.dtype != .int8) return error.InvalidDType;
     }
@@ -400,6 +412,7 @@ fn validateDenseDims(facts: *const op_contract.Facts(Arg), sc: DenseScalars) op_
     switch (sc.weight_format) {
         .i8_b256f => {
             if (w0f.dtype != .int8) return error.InvalidDType;
+            if (sc.is_gemv and !op_contract.isByteOffsetAligned(w0f, 16)) return error.InvalidShape;
             w0_elems = try op_contract.checkedMulU64(n64, k64);
             const w1f = facts.get(.w1) orelse return error.InvalidShape;
             if (w1f.dtype != .float32) return error.InvalidDType;
@@ -407,6 +420,7 @@ fn validateDenseDims(facts: *const op_contract.Facts(Arg), sc: DenseScalars) op_
         },
         .i8_br => {
             if (w0f.dtype != .int8) return error.InvalidDType;
+            if (sc.is_gemv and !op_contract.isByteOffsetAligned(w0f, 16)) return error.InvalidShape;
             w0_elems = try op_contract.checkedMulU64(n64, k64);
             const w1f = facts.get(.w1) orelse return error.InvalidShape;
             if (w1f.dtype != .float32) return error.InvalidDType;
@@ -414,6 +428,7 @@ fn validateDenseDims(facts: *const op_contract.Facts(Arg), sc: DenseScalars) op_
         },
         .hint4l_g16, .hint4m_g32 => {
             if (w0f.dtype != .uint8) return error.InvalidDType;
+            if (!op_contract.isByteOffsetAligned(w0f, 8)) return error.InvalidShape;
             w0_elems = try op_contract.checkedMulU64(n64, k64 / 2);
             const w1f = facts.get(.w1) orelse return error.InvalidShape;
             const want_ms_dt: qs.DType = if (sc.weight_format == .hint4l_g16) .uint64 else .uint32;
@@ -425,6 +440,7 @@ fn validateDenseDims(facts: *const op_contract.Facts(Arg), sc: DenseScalars) op_
         },
         .hint8_packed => {
             if (w0f.dtype != .uint8) return error.InvalidDType;
+            if (!op_contract.isByteOffsetAligned(w0f, 4)) return error.InvalidShape;
             w0_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(n64, nb), 260);
         },
         .gguf_q8_0 => {
@@ -567,7 +583,7 @@ fn encodeMatmulCommon(
         .n_multiple = tc_n_multiple,
     });
 
-    const compiled = try compileAndValidate(dev, cache, bundle, tc_nsg);
+    const compiled = try compileAndValidate(dev, cache, bundle, tc_nsg, comptime staticSmemBytes(root.id()));
     const p: NaxInt8GemmParams = .{ .m_dim = v.dims.m, .n_dim = v.dims.n, .k_dim = v.dims.k };
     const tm = ceilDiv(v.dims.m, tc_bm);
     const tn = ceilDiv(v.dims.n, tc_bn);
@@ -763,6 +779,8 @@ fn validateMoeDims(facts: *const op_contract.Facts(MoeArg), sc: MoeScalars) op_c
     const k64: u64 = k;
     const en64 = try op_contract.checkedMulU64(e64, n64);
     if (xsf.dtype != .float32) return error.InvalidDType;
+    // `NaxInt8MoeCore::stage_gathered_a` loads `x_in` via `const device uint4*` (16B-aligned).
+    if (!op_contract.isByteOffsetAligned(xf, 16)) return error.InvalidShape;
 
     var w0_elems: u64 = 0;
     var w1_elems: u64 = 0;
@@ -770,6 +788,8 @@ fn validateMoeDims(facts: *const op_contract.Facts(MoeArg), sc: MoeScalars) op_c
     switch (sc.weight_format) {
         .i8_b256f => {
             if (w0f.dtype != .int8) return error.InvalidDType;
+            // `NaxInt8MoeCore::stage_expert_w` loads direct `w_q` via `const device uint4*` (16B-aligned).
+            if (!op_contract.isByteOffsetAligned(w0f, 16)) return error.InvalidShape;
             w0_elems = try op_contract.checkedMulU64(en64, k64);
             const w1f = facts.get(.w1) orelse return error.InvalidShape;
             if (w1f.dtype != .float32) return error.InvalidDType;
@@ -777,6 +797,8 @@ fn validateMoeDims(facts: *const op_contract.Facts(MoeArg), sc: MoeScalars) op_c
         },
         .hint4l_g16, .hint4m_g32 => {
             if (w0f.dtype != .uint8) return error.InvalidDType;
+            // `Hint4lG16/Hint4mG32TgpWeightLoader::stage_tgp` loads `w_packed` via `const device uint2*` (8B-aligned).
+            if (!op_contract.isByteOffsetAligned(w0f, 8)) return error.InvalidShape;
             w0_elems = try op_contract.checkedMulU64(en64, k64 / 2);
             const w1f = facts.get(.w1) orelse return error.InvalidShape;
             const want_ms_dt: qs.DType = if (sc.weight_format == .hint4l_g16) .uint64 else .uint32;
@@ -788,6 +810,7 @@ fn validateMoeDims(facts: *const op_contract.Facts(MoeArg), sc: MoeScalars) op_c
         },
         .hint8_packed => {
             if (w0f.dtype != .uint8) return error.InvalidDType;
+            if (!op_contract.isByteOffsetAligned(w0f, 4)) return error.InvalidShape;
             w0_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(en64, nb), 260);
         },
         .mxfp4_int8 => {
@@ -953,7 +976,7 @@ fn encodeMoeCommon(
         .max_m_tiles_per_expert = max_m_tiles_per_expert,
     });
 
-    const compiled = try compileAndValidate(dev, cache, bundle, tc_nsg);
+    const compiled = try compileAndValidate(dev, cache, bundle, tc_nsg, comptime staticSmemBytes(root.id()));
     const p: NaxInt8MoeParams = .{
         .num_experts = v.dims.num_experts,
         .num_tokens = v.dims.num_tokens,
@@ -1119,11 +1142,87 @@ test "turbonax-nax-int8 dispatch: zero defaults on all public contract structs" 
     }
 }
 
-test "turbonax-nax-int8 dispatch: validatePsoOccupancy positive and negative cases" {
+test "turbonax-nax-int8 dispatch: validatePsoOccupancy and psoMetrics real static TG SRAM" {
     const c4: OccupancyContract = .{ .required_tg_threads = 128, .required_simdgroups = 4, .max_static_tg_sram_bytes = 16384 };
     try validatePsoOccupancy(.{ .max_total_threads_per_threadgroup = 1024, .thread_execution_width = 32, .static_tg_memory_bytes = 10752 }, c4);
     try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(.{ .max_total_threads_per_threadgroup = 1024, .thread_execution_width = 32, .static_tg_memory_bytes = 16385 }, c4));
     try std.testing.expectError(error.OccupancyFloorFailed, validatePsoOccupancy(.{ .max_total_threads_per_threadgroup = 64, .thread_execution_width = 32, .static_tg_memory_bytes = 4096 }, c4));
+
+    var dummy: u8 = 0;
+    const pso_ok: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = 10752, .math_mode = .mlx_safe };
+    const m_ok = psoMetrics(pso_ok, 4096);
+    try std.testing.expectEqual(@as(u32, 10752), m_ok.static_tg_memory_bytes);
+    try validatePsoOccupancy(m_ok, c4);
+
+    // Over-ceiling PSO-reported SRAM fails closed even when fallback is under ceiling.
+    const pso_over: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = 16385, .math_mode = .mlx_safe };
+    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_over, 4096), c4));
+
+    // Plugin backend (`static_tg_memory_bytes == null`) uses graph constant and still enforces ceiling.
+    const pso_plugin: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .mlx_safe };
+    const m_plugin = psoMetrics(pso_plugin, 10752);
+    try std.testing.expectEqual(@as(u32, 10752), m_plugin.static_tg_memory_bytes);
+    try validatePsoOccupancy(m_plugin, c4);
+    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_plugin, 16385), c4));
+}
+
+test "turbonax-nax-int8 generic_dispatch: validateMoeDims refuses misaligned uint4/uint2 byte offsets" {
+    const E: i32 = 2;
+    const TA: i32 = 8;
+    const K: i32 = 256;
+    const N: i32 = 64;
+    const NB: i32 = K / 256;
+    const base_i8: op_contract.Facts(MoeArg) = .init(.{
+        .expert_offsets = .{ .dtype = .uint32, .ndim = 1, .shape = .{ E + 1, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 1, .byte_offset = 0 },
+        .token_indices = .{ .dtype = .uint32, .ndim = 1, .shape = .{ TA, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = 2, .byte_offset = 0 },
+        .x_in = .{ .dtype = .int8, .ndim = 2, .shape = .{ TA, K, 0, 0, 0, 0, 0, 0 }, .strides = .{ K, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 3, .byte_offset = 16 },
+        .x_s = .{ .dtype = .float32, .ndim = 2, .shape = .{ NB, TA, 0, 0, 0, 0, 0, 0 }, .strides = .{ TA, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 4, .byte_offset = 0 },
+        .w0 = .{ .dtype = .int8, .ndim = 2, .shape = .{ E * N, K, 0, 0, 0, 0, 0, 0 }, .strides = .{ K, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 5, .byte_offset = 32 },
+        .w1 = .{ .dtype = .float32, .ndim = 2, .shape = .{ NB, E * N, 0, 0, 0, 0, 0, 0 }, .strides = .{ E * N, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 6, .byte_offset = 0 },
+        .w2 = null,
+        .scatter_indices = null,
+        .route_weights = null,
+        .y_out = .{ .dtype = .bfloat16, .ndim = 2, .shape = .{ TA, N, 0, 0, 0, 0, 0, 0 }, .strides = .{ N, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 9, .byte_offset = 0 },
+        .y_hi = null,
+        .y_ovf = null,
+        .y_row_ovf = null,
+        .ovf_idx = null,
+        .ovf_val = null,
+        .ovf_cnt = null,
+    });
+    const c_i8 = comptime moeContract(fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_fn);
+    const sc_i8: MoeScalars = .{ .weight_format = .i8_b256f, .epilogue = .grouped_bf16, .max_m_tiles_per_expert = 1 };
+    _ = try op_contract.validate(&c_i8, .metal, &base_i8, sc_i8);
+
+    // Unaligned x_in (4B, 8B) refused fail-closed.
+    for ([_]u64{ 1, 4, 8, 12 }) |bad_off| {
+        var f_bad_x = base_i8;
+        var xf = base_i8.get(.x_in).?;
+        xf.byte_offset = bad_off;
+        f_bad_x.set(.x_in, xf);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&c_i8, .metal, &f_bad_x, sc_i8));
+
+        var f_bad_w = base_i8;
+        var wf = base_i8.get(.w0).?;
+        wf.byte_offset = bad_off;
+        f_bad_w.set(.w0, wf);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&c_i8, .metal, &f_bad_w, sc_i8));
+    }
+
+    // Hint4l w_packed requires 8B alignment (uint2 loads).
+    var base_h4 = base_i8;
+    base_h4.set(.w0, .{ .dtype = .uint8, .ndim = 2, .shape = .{ E * N, K / 2, 0, 0, 0, 0, 0, 0 }, .strides = .{ K / 2, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 5, .byte_offset = 8 });
+    base_h4.set(.w1, .{ .dtype = .uint64, .ndim = 2, .shape = .{ E * N, NB, 0, 0, 0, 0, 0, 0 }, .strides = .{ NB, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 6, .byte_offset = 0 });
+    base_h4.set(.w2, .{ .dtype = .float32, .ndim = 2, .shape = .{ E * N, NB, 0, 0, 0, 0, 0, 0 }, .strides = .{ NB, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = 7, .byte_offset = 0 });
+    const c_h4 = comptime moeContract(fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_fn);
+    const sc_h4: MoeScalars = .{ .weight_format = .hint4l_g16, .epilogue = .grouped_bf16, .max_m_tiles_per_expert = 1 };
+    _ = try op_contract.validate(&c_h4, .metal, &base_h4, sc_h4);
+
+    var bad_h4 = base_h4;
+    var w4f = base_h4.get(.w0).?;
+    w4f.byte_offset = 4;
+    bad_h4.set(.w0, w4f);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&c_h4, .metal, &bad_h4, sc_h4));
 }
 
 test "turbonax-nax-int8 dispatch: Stage-2 scatter contracts accept y_rows = M <= ta (num_tokens) without 8x over-allocation" {
