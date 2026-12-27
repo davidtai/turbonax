@@ -461,6 +461,8 @@ pub fn encodeHint4lMoeDecodeS1SharedRowsWithPso(
     const v = try op_contract.validate(&HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT, .metal, &facts, {});
     const tg: [3]u32 = .{ 32, S1_SGS, 1 };
     if (pso.max_tg_threads < tg[0] * tg[1]) return error.InvalidShape;
+    if (pso.simd_width != 32) return error.OccupancyFloorFailed;
+    if (pso.kernel_id != op_contract.kernelId(HINT4L_DECODE_S1_SHARED_ROWS_BUNDLE.fn_name_z)) return error.UnvalidatedDispatch;
     const grid: [3]u32 = .{ 1, S1_N_BLOCKS, v.dims };
 
     try enc.bindPipeline(v.ticket(), pso);
@@ -494,7 +496,7 @@ test "host: HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT accepts 1 to 8 rows and refuse
             });
         }
     }.of;
-    for ([_]usize{ 1, 8 }) |m| {
+    for (1..9) |m| {
         const v = try op_contract.validate(&HINT4L_DECODE_S1_SHARED_ROWS_CONTRACT, .metal, &facts(.{ .m = m }), {});
         try std.testing.expectEqual(@as(u32, @intCast(m)), v.dims);
     }
@@ -789,7 +791,7 @@ fn encodeHint4lMoeDecodeS2Impl(
         .metrics = .{
             .max_total_threads_per_threadgroup = pso.max_tg_threads,
             .thread_execution_width = pso.simd_width,
-            .static_tg_memory_bytes = if (exact_grouped) 0 else S2_SMEM_BYTES,
+            .static_tg_memory_bytes = if (exact_grouped) 0 else if (v.dims.m_tok <= 3) S2_SMEM_BYTES else graphs.H4_DECODE_S2_ROWS_SMEM_BYTES,
         },
     };
 }
@@ -925,7 +927,7 @@ test "host: HINT4L_DECODE_S1_CONTRACT accepts min/max Domain and refuses one-pas
 
 test "host: HINT4L_DECODE_S2_CONTRACT accepts min/max Domain and refuses one-past & misalignments" {
     const dom = HINT4L_DECODE_S2_DOMAIN;
-    for ([_]usize{ dom.min_m, 2, dom.max_m }) |m| {
+    for (dom.min_m..dom.max_m + 1) |m| {
         for ([_]usize{ dom.min_e, dom.max_e }) |e| {
             const f = s2Facts(m, e, 0, 0, 0, 0);
             const v = try op_contract.validate(&HINT4L_DECODE_S2_CONTRACT, .metal, &f, {});
@@ -1003,4 +1005,15 @@ test "host: WithPso refuses mismatched M-specialization PSO kernel_id before bin
         error.UnvalidatedDispatch,
         encodeHint4lMoeDecodeS2WsumInlineSharedWithPso(&dummy_enc, m1_s2_pso, s2_m2_spec),
     );
+
+    const rows_spec: Hint4lDecodeS1SharedRowsSpec = .{
+        .x_rot = makeDummyTensor(&.{ 4, S1_K }, .bfloat16, 1),
+        .w_sgu = makeDummyTensor(&.{ S1_N, S1_K }, .int8, 2),
+        .ws_sgu = makeDummyTensor(&.{ S1_NB, S1_N }, .float32, 3),
+        .y = makeDummyTensor(&.{ 4, S1_N }, .bfloat16, 4),
+    };
+    try std.testing.expectError(error.UnvalidatedDispatch, encodeHint4lMoeDecodeS1SharedRowsWithPso(&dummy_enc, m1_s1_pso, rows_spec));
+    var narrow_pso = m1_s1_pso;
+    narrow_pso.simd_width = 16;
+    try std.testing.expectError(error.OccupancyFloorFailed, encodeHint4lMoeDecodeS1SharedRowsWithPso(&dummy_enc, narrow_pso, rows_spec));
 }

@@ -105,6 +105,7 @@ The graphs `nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m4_bf16` to `_m8_bf16
 
 - `M` must be 1 to 8. M = 0 or M = 9 or more is refused. The exact kernels (`stage2ExactBundleForM`) still take 1 to 3.
 - `E` must be 1 to 256 (`SUPPORTED_EXPERTS`). Every other shape is fixed: `INTER = 512`, `K_OUT = 2048`, top-K = 8.
+- The kernels do not check `inds`: every id must be below `E`. `MoeRouterDecodeCore` limits its ids to `E - 1` for every input, NaN included.
 - Byte offsets: `act_rot`, `w_dn` and `ms_dn` 8-byte aligned; `w_sdn` 16-byte aligned.
 - `stage2BundleForM` reads M from `out.shape[0]`; the contract checks `out.shape[0]` against `M` derived there, and `act_rot.shape[0]` must be `9 * M`.
 - No scalar parameters; the caller must order the dispatch after any earlier write in the same encoder itself.
