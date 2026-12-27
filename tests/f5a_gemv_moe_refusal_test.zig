@@ -369,3 +369,169 @@ test "refusal-parity: family 5a nax_int8 GEMV & MoE (18 shipped graphs) boundary
     try std.testing.expect(std.mem.indexOf(u8, frozen.written(), "mcoop_fg256_ok") != null);
     try std.testing.expect(std.mem.indexOf(u8, frozen.written(), "s18_m4_k2048_mode1_ok") != null);
 }
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+const ScopedEnv = struct {
+    name: [*:0]const u8,
+    prev: ?[:0]u8,
+    alloc: std.mem.Allocator,
+
+    fn save(alloc: std.mem.Allocator, name: [*:0]const u8) !ScopedEnv {
+        const prev: ?[:0]u8 = if (std.c.getenv(name)) |p| blk: {
+            const s = std.mem.sliceTo(p, 0);
+            const buf = try alloc.allocSentinel(u8, s.len, 0);
+            @memcpy(buf, s);
+            break :blk buf;
+        } else null;
+        return .{ .name = name, .prev = prev, .alloc = alloc };
+    }
+
+    fn restore(self: *ScopedEnv) void {
+        if (self.prev) |p| {
+            _ = setenv(self.name, p.ptr, 1);
+            self.alloc.free(p);
+            self.prev = null;
+        } else {
+            _ = unsetenv(self.name);
+        }
+    }
+};
+
+test "f5a-served-plan: public encode matches every #182 served speed row (shape + env)" {
+    const alloc = std.testing.allocator;
+    const pd = nax_int8.f5a_dispatch;
+    const rules = nax_int8.f5a_rules;
+
+    var e_gf = try ScopedEnv.save(alloc, "TNX_H8_GEMV_FAST");
+    defer e_gf.restore();
+
+    // Rows 1-2: MOE_COOP dir (K=2048, N=1024) & map (K=512, N=2048)
+    for ([_]struct { mapped: bool, k: i32, n: i32 }{
+        .{ .mapped = false, .k = 2048, .n = 1024 },
+        .{ .mapped = true, .k = 512, .n = 2048 },
+    }) |r| {
+        const kg = @divExact(r.k, 256);
+        const f: oc.Facts(pd.MoeCoopArg) = .init(.{
+            .xq = makeFacts(&.{ 1024, r.k }, .int8, 1),
+            .xs = makeFacts(&.{ kg, 1024 }, .float32, 2),
+            .w = makeFacts(&.{ 16, r.n, r.k }, .int8, 3),
+            .ws = makeFacts(&.{ 16, r.n, kg }, .float32, 4),
+            .tiles = makeFacts(&.{ 16, 4 }, .uint32, 5),
+            .tcount = makeFacts(&.{1}, .uint32, 6),
+            .rmap = if (r.mapped) makeFacts(&.{1024}, .uint32, 7) else null,
+            .y = makeFacts(&.{ 1024, r.n }, .bfloat16, 8),
+        });
+        _ = try oc.validate(&pd.MOE_COOP_CONTRACT, .metal, &f, .{
+            .fg = 256, .mapped = r.mapped, .n = @intCast(r.n), .k = @intCast(r.k), .max_tiles = 16, .xs_rows = 1024,
+        });
+    }
+
+    // Rows 3-4: MOE_GEMV S1 (K=2048, N=1024) & S2 (K=512, N=2048)
+    for ([_]struct { s1: bool, k: i32, n: i32 }{
+        .{ .s1 = true, .k = 2048, .n = 1024 },
+        .{ .s1 = false, .k = 512, .n = 2048 },
+    }) |r| {
+        const x_rows: i32 = if (r.s1) 1 else 8;
+        const f: oc.Facts(pd.MoeGemvArg) = .init(.{
+            .x_rot = makeFacts(&.{ x_rows, r.k }, .float32, 1),
+            .w = makeFacts(&.{ 16, r.n, r.k }, .int8, 2),
+            .ws = makeFacts(&.{ 16, r.n, @divExact(r.k, 256) }, .float32, 3),
+            .inds = makeFacts(&.{8}, .uint32, 4),
+            .y = makeFacts(&.{ 8, r.n }, .bfloat16, 5),
+        });
+        _ = try oc.validate(&pd.MOE_GEMV_CONTRACT, .metal, &f, .{
+            .total_pairs = 8, .n = @intCast(r.n), .k = @intCast(r.k), .topk = 8, .is_stage1 = r.s1,
+        });
+    }
+
+    // Rows 5-8: STEP 2 & SMEM_X — exact v1_fast_mode, nsg, rpt, smem_x under shipped env
+    const S2Row = struct {
+        env_fast: ?[*:0]const u8,
+        m: u32,
+        n: u32,
+        k: u32,
+        x_bf16: bool,
+        out_f32: bool,
+        want_fm: u8,
+        want_nsg: u32,
+        want_rpt: u32,
+        want_smem: bool,
+    };
+    for ([_]S2Row{
+        // Row 5: DeepSeek wide f32 (unset env AND Qwen4 env=4 both take fast1: RPT=2, NSG=4)
+        .{ .env_fast = null, .m = 1, .n = 65536, .k = 5120, .x_bf16 = true, .out_f32 = true, .want_fm = 1, .want_nsg = 4, .want_rpt = 2, .want_smem = false },
+        .{ .env_fast = "4", .m = 1, .n = 65536, .k = 5120, .x_bf16 = true, .out_f32 = true, .want_fm = 1, .want_nsg = 4, .want_rpt = 2, .want_smem = false },
+        // Row 6: M=4 K=2048 N=4096 bf16->bf16 (plain NSG=4 under Qwen4 env=4 and unset)
+        .{ .env_fast = "4", .m = 4, .n = 4096, .k = 2048, .x_bf16 = true, .out_f32 = false, .want_fm = 0, .want_nsg = 4, .want_rpt = 1, .want_smem = false },
+        .{ .env_fast = null, .m = 4, .n = 4096, .k = 2048, .x_bf16 = true, .out_f32 = false, .want_fm = 0, .want_nsg = 4, .want_rpt = 1, .want_smem = false },
+        // Row 7: M=1 K=2048 N=4096 f32->bf16 (PAIR=1 NSG=4 under shipped Qwen4 env=4)
+        .{ .env_fast = "4", .m = 1, .n = 4096, .k = 2048, .x_bf16 = false, .out_f32 = false, .want_fm = 3, .want_nsg = 4, .want_rpt = 1, .want_smem = false },
+        // Row 8: M=4 K=5120 N=4096 bf16->f32 (SMEM_X under env=5) + DeepSeek N>16384 f32 (SMEM_X with unset env)
+        .{ .env_fast = "5", .m = 4, .n = 4096, .k = 5120, .x_bf16 = true, .out_f32 = true, .want_fm = 5, .want_nsg = 4, .want_rpt = 1, .want_smem = true },
+        .{ .env_fast = null, .m = 4, .n = 32768, .k = 5120, .x_bf16 = true, .out_f32 = true, .want_fm = 5, .want_nsg = 4, .want_rpt = 1, .want_smem = true },
+        // Qwen4 small-N plain (N<=512 -> NSG=2)
+        .{ .env_fast = "4", .m = 4, .n = 512, .k = 2048, .x_bf16 = true, .out_f32 = false, .want_fm = 0, .want_nsg = 2, .want_rpt = 1, .want_smem = false },
+    }) |r| {
+        if (r.env_fast) |v| {
+            _ = setenv("TNX_H8_GEMV_FAST", v, 1);
+        } else {
+            _ = unsetenv("TNX_H8_GEMV_FAST");
+        }
+        const plan = rules.resolveServedGemvStep2Plan(r.m, r.n, r.k, r.x_bf16, r.out_f32);
+        try std.testing.expectEqual(r.want_fm, plan.v1_fast_mode);
+        try std.testing.expectEqual(r.want_nsg, plan.nsg);
+        try std.testing.expectEqual(r.want_rpt, plan.rpt);
+        try std.testing.expectEqual(r.want_smem, plan.smem_x);
+
+        // Also validate through public `GEMV_S2_CONTRACT` with default meta `.{}` (what `encodeGemvStep2` calls)
+        const x_dt: v1.DType = if (r.x_bf16) .bfloat16 else .float32;
+        const y_dt: v1.DType = if (r.out_f32) .float32 else .bfloat16;
+        const f: oc.Facts(pd.GemvS2Arg) = .init(.{
+            .x_rot = makeFacts(&.{ @intCast(r.m), @intCast(r.k) }, x_dt, 1),
+            .wq = makeFacts(&.{ @intCast(r.n), @intCast(r.k) }, .int8, 2),
+            .ws = makeFacts(&.{ @intCast(r.k / 256), @intCast(r.n) }, .float32, 3),
+            .y = makeFacts(&.{ @intCast(r.m), @intCast(r.n) }, y_dt, 4),
+        });
+        const v = try oc.validate(&pd.GEMV_S2_CONTRACT, .metal, &f, .{});
+        try std.testing.expectEqual(r.want_nsg, v.dims.nsg);
+        try std.testing.expectEqual(r.want_rpt, v.dims.rpt);
+        try std.testing.expectEqual(r.want_smem, v.dims.smem_x);
+    }
+
+    // Row 9: GEMV_MULTI3 (M=1, K=2048, N=6144 -> nsg=4; Inkling N<=4096 -> nsg=2)
+    try std.testing.expectEqual(@as(u32, 4), rules.resolveGemvMulti3Nsg(6144));
+    try std.testing.expectEqual(@as(u32, 2), rules.resolveGemvMulti3Nsg(4096));
+    {
+        const f: oc.Facts(pd.GemvM3Arg) = .init(.{
+            .x0 = makeFacts(&.{ 1, 2048 }, .bfloat16, 1),
+            .x1 = makeFacts(&.{ 1, 2048 }, .bfloat16, 2),
+            .x2 = makeFacts(&.{ 1, 2048 }, .bfloat16, 3),
+            .wq = makeFacts(&.{ 6144, 2048 }, .int8, 4),
+            .ws = makeFacts(&.{ 8, 6144 }, .float32, 5),
+            .y = makeFacts(&.{ 1, 6144 }, .bfloat16, 6),
+        });
+        const v = try oc.validate(&pd.GEMV_M3_CONTRACT, .metal, &f, .{ .n0 = 2048, .n01 = 4096 });
+        try std.testing.expectEqual(@as(u32, 4), v.dims.nsg);
+    }
+
+    // Rows 10-11: FUSED_ROT_S3 (M=1, M=4, K=2048, N=4096 -> h_blk=256)
+    const fmt_2048 = rules.resolveHint8FormatDims(2048).?;
+    try std.testing.expectEqual(@as(u32, 256), fmt_2048.h_blk);
+    try std.testing.expectEqual(@as(u32, 256), fmt_2048.scale_blk);
+
+    // Row 12 (was Row 13 before S8 removal): SWIGLU_ROT_S11 (M=1, K=512, N=2048)
+    {
+        const f: oc.Facts(pd.S11Arg) = .init(.{
+            .x_gu = makeFacts(&.{ 1, 1024 }, .bfloat16, 1),
+            .wq = makeFacts(&.{ 2048, 512 }, .int8, 2),
+            .ws = makeFacts(&.{ 2, 2048 }, .float32, 3),
+            .y = makeFacts(&.{ 1, 2048 }, .bfloat16, 4),
+        });
+        _ = try oc.validate(&pd.SWIGLU_ROT_S11_CONTRACT, .metal, &f, {});
+    }
+
+    // Row 13 (was Row 14 before S8 removal): Q4_AFFINE_S18 (M=1, K=2048, N=4096 -> mode=2 STAGE_X=1 SUM64_TG=1)
+    try std.testing.expectEqual(@as(u8, 2), rules.resolveQ4G64Mode(1, 2048, false));
+}

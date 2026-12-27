@@ -194,6 +194,16 @@ pub fn setQ2WideNaxOverride(enable: ?bool) void {
     g_q2_wide_nax_state.store(if (enable) |v| @intFromBool(v) else 255, .release);
 }
 
+/// Removed unserved Q2 M128/I8 routes: always false until downstream plugin call sites are dropped.
+pub fn q2WideNaxM128Enabled() bool {
+    return false;
+}
+
+/// Removed unserved Q2 M128/I8 routes: always false until downstream plugin call sites are dropped.
+pub fn q2WideNaxI8Enabled() bool {
+    return false;
+}
+
 /// Runtime toggle for opt-in compact NSG=4 BM=128 BN=64 NAX Q2-G64 Pass 1 for M > 64 (`TNX_Q2_WIDE_NAX_M128_BN64=1`,
 /// cached atomic, default OFF): 9 KB SMEM (3 TGs/core), 2x fewer Q2 reads/unpacks at M=128/256.
 pub fn q2WideNaxM128Bn64Enabled() bool {
