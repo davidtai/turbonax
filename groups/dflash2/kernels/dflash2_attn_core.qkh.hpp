@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Composable Apple Metal 4.0 DFlash2 Split-K Attention Part (`L64`) & Single-Pass Core.
+// Composable Apple Metal 4.0 DFlash2 Split-K Attention Part (`L64`) Core.
 //
 // Exact 0-ULP port of:
-//   - `msv_q4dflash2_attn_part` (`L64`, 2,389 calls) & single-pass fast path (`L371`):
+//   - `msv_q4dflash2_attn_part` (`L64`, 2,389 calls):
 //     `D=128, HQ=16, HKV=2, BK=16`, SMEM `10,496 B`, TG `(256, 1, 1)`
 // Zero user stack allocas. (`dflash2_attn_merge_bf16` runs on shared `qs_cores::MapCore`
 // via `Dflash2AttnMergeLoader` in `dflash2_map_hooks.qkh.hpp`.)
@@ -18,19 +18,14 @@
 
 namespace qs_hooks {
 
-template <bool kSinglePassVal>
-struct Dflash2AttnPartLoaderBase {
+struct Dflash2AttnPartLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR bool kSinglePass = kSinglePassVal;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
         return ctx.qs__op_q[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx];
     }
 };
-
-struct Dflash2AttnPartLoader { typedef Dflash2AttnPartLoaderBase<false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
-struct Dflash2AttnPartSpLoader { typedef Dflash2AttnPartLoaderBase<true> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
 
 struct Dflash2AttnPartStore {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
@@ -38,16 +33,6 @@ struct Dflash2AttnPartStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
         ctx.qs__op_part[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx] = v;
-        return v;
-    }
-};
-
-struct Dflash2AttnPartSpStore {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
-        ctx.qs__op_out[(size_t)ctx.row_idx * 128u + (size_t)ctx.col_idx] = v;
         return v;
     }
 };
@@ -269,33 +254,19 @@ struct Dflash2AttnPartCore {
         }
 
         if (row_ok) {
-            if constexpr (Binding::in_t::Impl::kSinglePass) {
-                if (!(metal::fabs(row_sum) <= 3.402823466e+38f)) {
-                    row_sum = qs_qnan_f32();
-                }
-                const size_t at = size_t(fm) * size_t(HQ) + size_t(head);
-                const bool is_zero = (row_sum == 0.0f);
-                device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_out);
-#define DF2_STORE_SP(DB_)                                                                \
-                out[at * size_t(D) + size_t((DB_) * 8) + size_t(fn)] = is_zero ? bfloat(0.0f) : bfloat(acc_##DB_.thread_elements()[0] / row_sum); \
-                out[at * size_t(D) + size_t((DB_) * 8) + size_t(fn) + 1u] = is_zero ? bfloat(0.0f) : bfloat(acc_##DB_.thread_elements()[1] / row_sum);
-                DF2_FOR_DB16(DF2_STORE_SP)
-#undef DF2_STORE_SP
-            } else {
-                if (!(metal::fabs(row_max) <= 3.402823466e+38f) || !(metal::fabs(row_sum) <= 3.402823466e+38f)) {
-                    row_max = qs_qnan_f32();
-                    row_sum = qs_qnan_f32();
-                }
-                const size_t at = (size_t(split) * size_t(Q_LEN) + size_t(fm)) * size_t(HQ) + size_t(head);
+            if (!(metal::fabs(row_max) <= 3.402823466e+38f) || !(metal::fabs(row_sum) <= 3.402823466e+38f)) {
+                row_max = qs_qnan_f32();
+                row_sum = qs_qnan_f32();
+            }
+            const size_t at = (size_t(split) * size_t(Q_LEN) + size_t(fm)) * size_t(HQ) + size_t(head);
 #define DF2_STORE_PART(DB_)                                                              \
-                b.qs__op_part[at * size_t(D) + size_t((DB_) * 8) + size_t(fn)] = acc_##DB_.thread_elements()[0]; \
-                b.qs__op_part[at * size_t(D) + size_t((DB_) * 8) + size_t(fn) + 1u] = acc_##DB_.thread_elements()[1];
-                DF2_FOR_DB16(DF2_STORE_PART)
+            b.qs__op_part[at * size_t(D) + size_t((DB_) * 8) + size_t(fn)] = acc_##DB_.thread_elements()[0]; \
+            b.qs__op_part[at * size_t(D) + size_t((DB_) * 8) + size_t(fn) + 1u] = acc_##DB_.thread_elements()[1];
+            DF2_FOR_DB16(DF2_STORE_PART)
 #undef DF2_STORE_PART
-                if (fn == 0) {
-                    b.qs__op_ml[at * 2u] = row_max;
-                    b.qs__op_ml[at * 2u + 1u] = row_sum;
-                }
+            if (fn == 0) {
+                b.qs__op_ml[at * 2u] = row_max;
+                b.qs__op_ml[at * 2u + 1u] = row_sum;
             }
         }
 #undef DF2_FOR_DB16

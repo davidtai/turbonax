@@ -37,9 +37,8 @@ The loader node (`Dflash2AttnPartLoader`) and store node (`Dflash2AttnPartStore`
 | `k_ctx` | bfloat16 | `[HKV, cap, 128]` | Context ring buffer of keys. |
 | `v_ctx` | bfloat16 | `[HKV, cap, 128]` | Context ring buffer of values. |
 | `meta` | int32 | `[5]` | `meta[0] = ctx_start`, `meta[1] = n` (context keys), `meta[2] = cap`, `meta[3] = kps` (keys per split), `meta[4] = window`. |
-| `part` (split) | float32 | `[splits, Q_LEN, HQ, 128]` | Raw attention numerator per split. |
-| `ml` (split) | float32 | `[splits, Q_LEN, HQ, 2]` | Per split: `[0] = row_max`, `[1] = row_sum` in log2 scale. |
-| `out` (single-pass) | bfloat16 | `[Q_LEN, HQ, 128]` | Final normalized output. |
+| `part` | float32 | `[splits, Q_LEN, HQ, 128]` | Raw attention numerator per split. |
+| `ml` | float32 | `[splits, Q_LEN, HQ, 2]` | Per split: `[0] = row_max`, `[1] = row_sum` in log2 scale. |
 
 `Params` is `AttnPartParams` with `q_len` and `is_causal` (u32, 8 bytes). The dispatch requires `is_causal` true.
 
@@ -47,17 +46,17 @@ The loader node (`Dflash2AttnPartLoader`) and store node (`Dflash2AttnPartStore`
 
 | Slot | What a part must provide | Owner of the list |
 |---|---|---|
-| `in` | `Impl::kSinglePass` (false), `is_direct_tensor = true`, `uses_tgp_staging = false`, `apply` | `groups/dflash2/src/graphs.zig` (`graph_dflash2_attn_part_bf16`); struct in `groups/dflash2/kernels/dflash2_attn_core.qkh.hpp` |
+| `in` | `is_direct_tensor = true`, `uses_tgp_staging = false`, `apply` | `groups/dflash2/src/graphs.zig` (`graph_dflash2_attn_part_bf16`); struct in `groups/dflash2/kernels/dflash2_attn_core.qkh.hpp` |
 | `store` | `is_direct_tensor = true`, `uses_tgp_staging = false`, `apply` writing `part` (F32) | Same files (`Dflash2AttnPartStore`) |
 
-Slot contracts are in `makeSimpleMapGraph` in `groups/dflash2/src/graphs.zig`: row-segment granularity, tile `{ m = 1, n = 128, k = 128 }`, `in` type pair BF16 to BF16, `store` pair F32 to F32 (split) or BF16 to BF16 (single-pass).
+Slot contracts are in `makeSimpleMapGraph` in `groups/dflash2/src/graphs.zig`: row-segment granularity, tile `{ m = 1, n = 128, k = 128 }`, `in` type pair BF16 to BF16, `store` pair F32 to F32.
 
 ## Dispatch
 
-- Grid: split mode `(splits, 2, 1)` threadgroups; single-pass `(1, 2, 1)`. Block Y selects the KV head `kvh`; block X is the split index.
+- Grid: `(splits, 2, 1)` threadgroups. Block Y selects the KV head `kvh`; block X is the split index.
 - Threadgroup: 256 threads (`8` simdgroups). Simdgroups `0..7` in each threadgroup serve `head = kvh * 8 + sg`, so one simdgroup covers one query head for up to 8 query rows (`Q_LEN`), 16 keys per tile (`BK`).
 - Threadgroup memory: `(128 * 24 + 16 * 136) * 2 = 10,496` bytes (`ATTN_PART_SMEM_BYTES`), holding half-precision `Ks[128][24]` and `Vs[16][136]`.
-- Template arguments: `kSinglePass` via the loader `Impl`; `D = 128`, `HQ = 16`, `HKV = 2`, `G = 8`, `BK = 16` are constants in the core.
+- Geometry constants in the core: `D = 128`, `HQ = 16`, `HKV = 2`, `G = 8`, `BK = 16`.
 - Chips: Metal 4.0, using `metal_simdgroup_matrix` 8x8 fragments; `METAL_ONLY_BACKEND`; dispatcher requires SIMD width 32 and threadgroup limit `>= 256`.
 - Zig dispatch: `encodeAttnPartWithPso` in `groups/dflash2/src/dispatch.zig`, with split planning `planAttnSplits(total_keys, splits_cfg)`.
 
@@ -68,8 +67,8 @@ Slot contracts are in `makeSimpleMapGraph` in `groups/dflash2/src/graphs.zig`: r
 - QK is `simdgroup_multiply_accumulate` in `half` with `float` accumulators; scores are scaled by `qscale = rsqrt(128.0f) * LOG2E`.
 - Visibility: `diff = (n + row) - key`; visible when `diff >= 0 && diff < window` (causal). Masked elements get `-INFINITY`.
 - Online softmax uses `fast::exp2`, `row_max` updated per tile, `factor = fast::exp2(row_max - new_max)`, `row_sum = row_sum * factor + tile_sum`; probabilities are converted to `half` before the PV multiply. PV accumulates into `float` 8x8 fragments, rescaled by `factor` per tile.
-- Single-pass output: `bfloat(has_s ? acc / row_sum : 0.0f)`, where `has_s = row_sum > 0`. Split output: raw `acc` values plus `ml[at*2] = row_max`, `ml[at*2 + 1] = row_sum` written by `fn == 0`.
-- The file header states exact 0-ULP equivalence with `msv_q4dflash2_attn_part` and the single-pass fast path.
+- Output: raw `acc` values plus `ml[at*2] = row_max`, `ml[at*2 + 1] = row_sum` written by `fn == 0`.
+- The file header states exact 0-ULP equivalence with `msv_q4dflash2_attn_part`.
 
 ## Tests
 
@@ -81,7 +80,7 @@ Slot contracts are in `makeSimpleMapGraph` in `groups/dflash2/src/graphs.zig`: r
 ## Limits
 
 - `q_len` must be `1..8` (`SUPPORTED_ATTN_MAX_Q_LEN`); `cap` must be positive; `is_causal` must be true. A non-causal spec or `q_len > 8` is refused.
-- Split mode requires `splits >= 1` (`splits == 0` returns `error.InvalidSplits`); single-pass requires `splits == 1`.
+- Requires `splits >= 1` (`splits == 0` returns `error.InvalidSplits`).
 - Buffers must hold at least the recorded elements: `q` `HQ * Q_LEN * 128`, `kb`/`vb` `HKV * Q_LEN * 128`, `k_ctx`/`v_ctx` `HKV * cap * 128`, `meta` 5, `part` `splits * Q_LEN * HQ * 128`, `ml` `splits * Q_LEN * HQ * 2` (all count in elements of their dtype). `kb`, `vb`, `k_ctx`, `v_ctx` must be 8-byte aligned, `q` 2-byte aligned, `meta` 4-byte aligned; outputs must not alias inputs.
 - Only `D = 128`, `HQ = 16`, `HKV = 2` are supported.
 - Only causal windowed attention; sliding-window masking assumes `window > 0`.

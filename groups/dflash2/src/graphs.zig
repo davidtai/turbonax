@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Composable Metal 4.0 KGDAG registrations for DFlash2 drafter & selector kernels (`groups/dflash2/`).
 //!
-//! Covers all 9 served DFlash2 dispatches from the Qwen4-35B-A3B DFlash2 recording
-//! (plus the `splits == 1` single-pass attention fast path):
+//! Covers all 9 served DFlash2 dispatches from the Qwen4-35B-A3B DFlash2 recording:
 //!   - `L38`/`L39`: `dflash2_dyn_conv_v2_s{0,1}_bf16`
 //!   - `L24`:       `dflash2_kv_norm_rope_bf16`
 //!   - `L65`:       `dflash2_qkv_norm_rope_bf16`
 //!   - `L66`:       `dflash2_swiglu_bf16`
-//!   - `L64`:       `dflash2_attn_part_bf16` & `dflash2_attn_part_sp_bf16`
+//!   - `L64`:       `dflash2_attn_part_bf16`
 //!   - `L63`:       `dflash2_attn_merge_bf16`
 //!   - `L117`:      `dflash2_edges_probs_bf16`
 //!   - `L172`:      `dflash2_scatter_probs_f32`
@@ -441,7 +440,7 @@ pub const graph_dflash2_swiglu_bf16 = cloneSharedMapWithId(
     "dflash2_swiglu_bf16",
 );
 
-// ── 5. Split-K Attention Part (L64 + Single-Pass) & Merge (L63) ──
+// ── 5. Split-K Attention Part (L64) & Merge (L63) ──
 pub const graph_dflash2_attn_part_bf16 = makeSimpleMapGraph(
     "dflash2_attn_part_bf16",
     "dflash2/dflash2_attn_core.qkh.hpp",
