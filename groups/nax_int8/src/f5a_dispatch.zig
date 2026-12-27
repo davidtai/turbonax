@@ -468,13 +468,32 @@ pub fn encodeMoeGemv(
 // =============================================================================
 // 3. hint8_gemv.metal STEP 2 (8 graphs) & SMEM_X (2 graphs, fallback to plain for M=9..16)
 // =============================================================================
-pub const GemvStep2Spec = struct {
-    nsg: u32 = 4,
-    fast_mode: u8 = 0, // 0=plain, 1=RPT2, 2=PAIR1, 3=SMEM_X (falls back to plain at M=9..16 like v1)
+/// Public STEP 2 spec carries zero tile/mode/nsg fields; all fast-mode, `nsg`, `rpt`, and
+/// `SMEM_X` choices are derived by single-owner `f5a_rules.resolveServedGemvStep2Plan`.
+pub const GemvStep2Spec = struct {};
+
+/// Internal/test-only contract input allowing parity and refusal tests to exercise explicit
+/// `raw_fast_mode` (`0..5`), `from_env`, and `base_nsg` (`2` or `4`, refusing `8`).
+pub const GemvS2ContractMeta = struct {
+    raw_fast_mode: ?u8 = null,
+    from_env: bool = true,
+    base_nsg: ?u32 = null,
 };
 
 pub const GemvS2Arg = enum { x_rot, wq, ws, y };
-const GemvS2Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, b_blk: u32, is_row: bool, smem_x: bool, eff_fast_mode: u8, smem: u32 };
+const GemvS2Dims = struct {
+    row_idx: usize,
+    m: u32,
+    n: u32,
+    k: u32,
+    b_blk: u32,
+    is_row: bool,
+    smem_x: bool,
+    kernel_fast_mode: u8,
+    nsg: u32,
+    rpt: u32,
+    smem: u32,
+};
 pub const GEMV_S2_BUNDLES = tableBundles(g.GEMV_STEP2_TABLE);
 pub const GEMV_SMEMX_BUNDLES = tableBundles(g.GEMV_SMEMX_TABLE);
 const GEMV_S2_ALL_KERNELS = tableKernelNames(g.GEMV_STEP2_TABLE) ++ tableKernelNames(g.GEMV_SMEMX_TABLE);
@@ -491,11 +510,7 @@ pub fn selectGemvStep2Index(x_dt: op_contract.DType, out_dt: op_contract.DType, 
     return null;
 }
 
-fn validateGemvS2Dims(facts: *const op_contract.Facts(GemvS2Arg), spec: GemvStep2Spec) op_contract.Error!op_contract.Need(GemvS2Arg, GemvS2Dims) {
-    if (spec.nsg != 2 and spec.nsg != 4 and spec.nsg != 8) return error.InvalidShape;
-    if (spec.fast_mode > 3) return error.InvalidShape;
-    if (spec.fast_mode == 3 and spec.nsg != 4) return error.InvalidShape;
-
+fn validateGemvS2Dims(facts: *const op_contract.Facts(GemvS2Arg), meta: GemvS2ContractMeta) op_contract.Error!op_contract.Need(GemvS2Arg, GemvS2Dims) {
     const xf = facts.get(.x_rot).?;
     const wqf = facts.get(.wq).?;
     const wsf = facts.get(.ws).?;
@@ -510,18 +525,41 @@ fn validateGemvS2Dims(facts: *const op_contract.Facts(GemvS2Arg), spec: GemvStep
     const ws_info = try checkWsHint8(wsf, fmt, n, k);
     const b_blk = rules.resolveRowBBlk(m, k, ws_info.is_row) orelse return error.InvalidShape;
 
-    // Match v1 `hint8_gemv.zig`: `GEMV_SMEM_X` (fast_mode 3) falls back to plain GEMV for M=9..16.
-    const smem_x = (spec.fast_mode == 3 and m <= 8);
-    const eff_fast_mode: u8 = if (spec.fast_mode == 3 and m > 8) 0 else spec.fast_mode;
-    const ridx = selectGemvStep2Index(xf.dtype, yf.dtype, m, smem_x) orelse return error.InvalidDType;
-    const smem: u32 = if (smem_x) g.GEMV_SMEMX_TABLE[ridx].smem else 0;
-    if (smem_x and 2 * m * b_blk * elemBytes(xf.dtype) > smem) return error.InvalidShape;
+    const plan = if (meta.raw_fast_mode == null and meta.base_nsg == null)
+        rules.resolveServedGemvStep2Plan(m, n, k, xf.dtype == .bfloat16, yf.dtype == .float32)
+    else
+        rules.resolveGemvStep2Plan(
+            m,
+            n,
+            k,
+            xf.dtype == .bfloat16,
+            yf.dtype == .float32,
+            meta.raw_fast_mode orelse 0,
+            meta.from_env,
+            meta.base_nsg orelse (if (n <= 512) 2 else 4),
+        ) orelse return error.InvalidShape;
+
+    const ridx = selectGemvStep2Index(xf.dtype, yf.dtype, m, plan.smem_x) orelse return error.InvalidDType;
+    const smem: u32 = if (plan.smem_x) g.GEMV_SMEMX_TABLE[ridx].smem else 0;
+    if (plan.smem_x and 2 * m * b_blk * elemBytes(xf.dtype) > smem) return error.InvalidShape;
 
     if (!op_contract.isByteOffsetAligned(xf, 16) or !op_contract.isByteOffsetAligned(wqf, 16) or
         !op_contract.isByteOffsetAligned(yf, elemBytes(yf.dtype))) return error.InvalidShape;
 
     return .{
-        .dims = .{ .row_idx = ridx, .m = m, .n = n, .k = k, .b_blk = b_blk, .is_row = ws_info.is_row, .smem_x = smem_x, .eff_fast_mode = eff_fast_mode, .smem = smem },
+        .dims = .{
+            .row_idx = ridx,
+            .m = m,
+            .n = n,
+            .k = k,
+            .b_blk = b_blk,
+            .is_row = ws_info.is_row,
+            .smem_x = plan.smem_x,
+            .kernel_fast_mode = plan.kernel_fast_mode,
+            .nsg = plan.nsg,
+            .rpt = plan.rpt,
+            .smem = smem,
+        },
         .elems = .init(.{
             .x_rot = try op_contract.checkedMulU64(m, k),
             .wq = try op_contract.checkedMulU64(n, k),
@@ -531,7 +569,7 @@ fn validateGemvS2Dims(facts: *const op_contract.Facts(GemvS2Arg), spec: GemvStep
     };
 }
 
-pub const GEMV_S2_CONTRACT: op_contract.OpContract(GemvS2Arg, Route, GemvStep2Spec, GemvS2Dims) = .{
+pub const GEMV_S2_CONTRACT: op_contract.OpContract(GemvS2Arg, Route, GemvS2ContractMeta, GemvS2Dims) = .{
     .args = .init(.{
         .x_rot = roArg(op_contract.Rank.exact(2), BF16_OR_F32, true),
         .wq = roArg(op_contract.Rank.exact(2), op_contract.DTypeSet.only(.int8), true),
@@ -542,7 +580,7 @@ pub const GEMV_S2_CONTRACT: op_contract.OpContract(GemvS2Arg, Route, GemvStep2Sp
     .dims = validateGemvS2Dims,
 };
 
-fn gemvS2FnConstants(d: GemvS2Dims, spec: GemvStep2Spec) qs.Error!qs.FnConstants {
+fn gemvS2FnConstants(d: GemvS2Dims) qs.Error!qs.FnConstants {
     const max_m = if (d.smem_x) g.GEMV_SMEMX_TABLE[d.row_idx].max_m else g.GEMV_STEP2_TABLE[d.row_idx].max_m;
     var fc: qs.FnConstants = .none;
     try fc.putUint32(205, d.n);
@@ -551,16 +589,17 @@ fn gemvS2FnConstants(d: GemvS2Dims, spec: GemvStep2Spec) qs.Error!qs.FnConstants
     try fc.putUint32(208, d.b_blk);
     try fc.putUint32(209, @intFromBool(d.is_row));
     if (!d.smem_x) {
-        try fc.putUint32(210, spec.nsg);
-        try fc.putUint32(211, d.eff_fast_mode);
+        try fc.putUint32(210, d.nsg);
+        try fc.putUint32(211, d.kernel_fast_mode);
     }
     return fc;
 }
 
-pub fn encodeGemvStep2WithPso(
+/// Test-only entry with explicit `GemvS2ContractMeta` (production callers use `encodeGemvStep2WithPso`).
+pub fn encodeGemvStep2WithPsoMode(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
-    spec: GemvStep2Spec,
+    meta: GemvS2ContractMeta,
     x_rot: qs.Tensor,
     wq: qs.Tensor,
     ws: qs.Tensor,
@@ -572,11 +611,11 @@ pub fn encodeGemvStep2WithPso(
         .ws = ws.facts(),
         .y = y.facts(),
     });
-    const v = try op_contract.validate(&GEMV_S2_CONTRACT, .metal, &facts, spec);
+    const v = try op_contract.validate(&GEMV_S2_CONTRACT, .metal, &facts, meta);
     const bundle = if (v.dims.smem_x) GEMV_SMEMX_BUNDLES[v.dims.row_idx] else GEMV_S2_BUNDLES[v.dims.row_idx];
     const id = if (v.dims.smem_x) g.GEMV_SMEMX_TABLE[v.dims.row_idx].id else g.GEMV_STEP2_TABLE[v.dims.row_idx].id;
-    const expected_fc = try gemvS2FnConstants(v.dims, spec);
-    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, spec.nsg * 32);
+    const expected_fc = try gemvS2FnConstants(v.dims);
+    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, v.dims.nsg * 32);
 
     if (v.dims.smem_x) {
         const r0 = comptime g.GEMV_SMEMX_TABLE[0].graph.single;
@@ -592,19 +631,31 @@ pub fn encodeGemvStep2WithPso(
         try enc.setTensor(y, comptime bufSlot(r0, "y"));
     }
     const lpr: u32 = v.dims.b_blk / 16;
-    const rpt: u32 = if (v.dims.eff_fast_mode == 1) 2 else 1;
-    const bn: u32 = spec.nsg * (32 / lpr) * rpt;
+    const bn: u32 = v.dims.nsg * (32 / lpr) * v.dims.rpt;
     const grid: [3]u32 = .{ ceilDiv(v.dims.n, bn), 1, 1 };
-    const tg: [3]u32 = .{ spec.nsg * 32, 1, 1 };
+    const tg: [3]u32 = .{ v.dims.nsg * 32, 1, 1 };
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return makeResult(id, grid, tg, pso, v.dims.smem);
 }
 
-pub fn encodeGemvStep2(
+pub fn encodeGemvStep2WithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    _: GemvStep2Spec,
+    x_rot: qs.Tensor,
+    wq: qs.Tensor,
+    ws: qs.Tensor,
+    y: qs.Tensor,
+) DispatchError!DispatchResult {
+    return encodeGemvStep2WithPsoMode(enc, pso, .{}, x_rot, wq, ws, y);
+}
+
+/// Test-only entry with explicit `GemvS2ContractMeta` (production callers use `encodeGemvStep2`).
+pub fn encodeGemvStep2WithMode(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
-    spec: GemvStep2Spec,
+    meta: GemvS2ContractMeta,
     x_rot: qs.Tensor,
     wq: qs.Tensor,
     ws: qs.Tensor,
@@ -616,24 +667,38 @@ pub fn encodeGemvStep2(
         .ws = ws.facts(),
         .y = y.facts(),
     });
-    const v = try op_contract.validate(&GEMV_S2_CONTRACT, .metal, &facts, spec);
+    const v = try op_contract.validate(&GEMV_S2_CONTRACT, .metal, &facts, meta);
     const bundle = if (v.dims.smem_x) GEMV_SMEMX_BUNDLES[v.dims.row_idx] else GEMV_S2_BUNDLES[v.dims.row_idx];
-    const fc = try gemvS2FnConstants(v.dims, spec);
+    const fc = try gemvS2FnConstants(v.dims);
     const pso = try fc_pipeline.compileStaticFc(dev, cache, bundle, &fc);
-    return encodeGemvStep2WithPso(enc, pso, spec, x_rot, wq, ws, y);
+    return encodeGemvStep2WithPsoMode(enc, pso, meta, x_rot, wq, ws, y);
+}
+
+pub fn encodeGemvStep2(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    _: GemvStep2Spec,
+    x_rot: qs.Tensor,
+    wq: qs.Tensor,
+    ws: qs.Tensor,
+    y: qs.Tensor,
+) DispatchError!DispatchResult {
+    return encodeGemvStep2WithMode(dev, cache, enc, .{}, x_rot, wq, ws, y);
 }
 
 // =============================================================================
 // 4. hint8_gemv.metal STEP 5 Multi3 (`Hint8F5aGemvCore`, 2 graphs: bf16_bf16_{bm1,bm16})
 // =============================================================================
+/// Public Multi3 spec carries only model-level row split boundaries (`n0`, `n01`);
+/// `nsg` is derived by single-owner `f5a_rules.resolveGemvMulti3Nsg(n)`.
 pub const GemvMulti3Spec = struct {
-    nsg: u32 = 4,
     n0: u32,
     n01: u32,
 };
 
 pub const GemvM3Arg = enum { x0, x1, x2, wq, ws, y };
-const GemvM3Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, b_blk: u32, is_row: bool };
+const GemvM3Dims = struct { row_idx: usize, m: u32, n: u32, k: u32, b_blk: u32, nsg: u32, is_row: bool };
 pub const GEMV_M3_BUNDLES = tableBundles(g.GEMV_MULTI3_TABLE);
 const GEMV_M3_KERNELS = tableKernelNames(g.GEMV_MULTI3_TABLE);
 comptime {
@@ -648,7 +713,6 @@ pub fn selectGemvMulti3Index(x_dt: op_contract.DType, out_dt: op_contract.DType,
 }
 
 fn validateGemvM3Dims(facts: *const op_contract.Facts(GemvM3Arg), spec: GemvMulti3Spec) op_contract.Error!op_contract.Need(GemvM3Arg, GemvM3Dims) {
-    if (spec.nsg != 2 and spec.nsg != 4) return error.InvalidShape;
     const x0f = facts.get(.x0).?;
     const x1f = facts.get(.x1).?;
     const x2f = facts.get(.x2).?;
@@ -666,13 +730,14 @@ fn validateGemvM3Dims(facts: *const op_contract.Facts(GemvM3Arg), spec: GemvMult
     const fmt = rules.resolveHint8FormatDims(k) orelse return error.InvalidShape;
     const ws_info = try checkWsHint8(wsf, fmt, n, k);
     const b_blk = rules.resolveRowBBlk(m, k, ws_info.is_row) orelse return error.InvalidShape;
+    const nsg = rules.resolveGemvMulti3Nsg(n);
     const ridx = selectGemvMulti3Index(x0f.dtype, yf.dtype, m) orelse return error.InvalidDType;
     if (!op_contract.isByteOffsetAligned(x0f, 16) or !op_contract.isByteOffsetAligned(x1f, 16) or
         !op_contract.isByteOffsetAligned(x2f, 16) or !op_contract.isByteOffsetAligned(wqf, 16) or
         !op_contract.isByteOffsetAligned(yf, elemBytes(yf.dtype))) return error.InvalidShape;
     const x_elems = try op_contract.checkedMulU64(m, k);
     return .{
-        .dims = .{ .row_idx = ridx, .m = m, .n = n, .k = k, .b_blk = b_blk, .is_row = ws_info.is_row },
+        .dims = .{ .row_idx = ridx, .m = m, .n = n, .k = k, .b_blk = b_blk, .nsg = nsg, .is_row = ws_info.is_row },
         .elems = .init(.{
             .x0 = x_elems,
             .x1 = x_elems,
@@ -704,7 +769,7 @@ fn gemvM3FnConstants(d: GemvM3Dims, spec: GemvMulti3Spec) qs.Error!qs.FnConstant
     if (g.GEMV_MULTI3_TABLE[d.row_idx].max_m > 1) try fc.putUint32(207, d.m);
     try fc.putUint32(208, d.b_blk);
     try fc.putUint32(209, @intFromBool(d.is_row));
-    try fc.putUint32(210, spec.nsg);
+    try fc.putUint32(210, d.nsg);
     try fc.putUint32(212, spec.n0);
     try fc.putUint32(213, spec.n01);
     return fc;
@@ -732,7 +797,7 @@ pub fn encodeGemvMulti3WithPso(
     const v = try op_contract.validate(&GEMV_M3_CONTRACT, .metal, &facts, spec);
     const bundle = GEMV_M3_BUNDLES[v.dims.row_idx];
     const expected_fc = try gemvM3FnConstants(v.dims, spec);
-    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, spec.nsg * 32);
+    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, v.dims.nsg * 32);
 
     const r0 = comptime g.GEMV_MULTI3_TABLE[0].graph.single;
     try enc.setTensorReadOnly(x0, comptime bufSlot(r0, "x0"));
@@ -741,9 +806,9 @@ pub fn encodeGemvMulti3WithPso(
     try enc.setTensorReadOnly(wq, comptime bufSlot(r0, "wq"));
     try enc.setTensorReadOnly(ws, comptime bufSlot(r0, "ws"));
     try enc.setTensor(y, comptime bufSlot(r0, "y"));
-    const bn: u32 = spec.nsg * (32 / (v.dims.b_blk / 16));
+    const bn: u32 = v.dims.nsg * (32 / (v.dims.b_blk / 16));
     const grid: [3]u32 = .{ ceilDiv(v.dims.n, bn), 1, 1 };
-    const tg: [3]u32 = .{ spec.nsg * 32, 1, 1 };
+    const tg: [3]u32 = .{ v.dims.nsg * 32, 1, 1 };
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return makeResult(g.GEMV_MULTI3_TABLE[v.dims.row_idx].id, grid, tg, pso, 0);
 }
@@ -890,125 +955,7 @@ pub fn encodeFusedRotS3(
 }
 
 // =============================================================================
-// 6. STEP 8 W8A8 B256F Small-M SIMD GEMV (`Hint8I8SmallMGemvCore`, 2 graphs: bf16_{bm1,bm16})
-// =============================================================================
-pub const I8SmallMS8Spec = struct {
-    nsg: u32 = 4,
-};
-
-pub const S8Arg = enum { xq, xs, wq, ws, y };
-const S8Dims = struct { row_idx: usize, m: u32, n: u32, k: u32 };
-pub const S8_BUNDLES = tableBundles(g.I8_SMALLM_S8_TABLE);
-const S8_KERNELS = tableKernelNames(g.I8_SMALLM_S8_TABLE);
-comptime {
-    assertTableSlotsEqual(g.I8_SMALLM_S8_TABLE, &.{ "xq", "xs", "wq", "ws", "y" }, false);
-}
-
-pub fn selectI8SmallMS8Index(out_dt: op_contract.DType, m: u32) ?usize {
-    for (g.I8_SMALLM_S8_TABLE, 0..) |e, i| {
-        if (cDtToQs(e.out_dt) == out_dt and m >= e.min_m and m <= e.max_m) return i;
-    }
-    return null;
-}
-
-fn validateS8Dims(facts: *const op_contract.Facts(S8Arg), spec: I8SmallMS8Spec) op_contract.Error!op_contract.Need(S8Arg, S8Dims) {
-    if (spec.nsg != 2 and spec.nsg != 4) return error.InvalidShape;
-    const xqf = facts.get(.xq).?;
-    const xsf = facts.get(.xs).?;
-    const wqf = facts.get(.wq).?;
-    const wsf = facts.get(.ws).?;
-    const yf = facts.get(.y).?;
-    const m = try op_contract.checkedPosDimU32(xqf.shape[0]);
-    const k = try op_contract.checkedPosDimU32(xqf.shape[1]);
-    const n = try op_contract.checkedPosDimU32(wqf.shape[0]);
-    if (m < 1 or m > 16 or n < 1 or k < 256 or (k % 256) != 0 or k > 65536) return error.InvalidShape;
-    if (wqf.shape[1] != k or xsf.shape[0] != m or xsf.shape[1] != k / 256) return error.InvalidShape;
-    if (wsf.shape[0] != k / 256 or wsf.shape[1] != n or yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
-    const ridx = selectI8SmallMS8Index(yf.dtype, m) orelse return error.InvalidDType;
-    if (!op_contract.isByteOffsetAligned(xqf, 16) or !op_contract.isByteOffsetAligned(xsf, 4) or
-        !op_contract.isByteOffsetAligned(wqf, 16) or !op_contract.isByteOffsetAligned(wsf, 4) or
-        !op_contract.isByteOffsetAligned(yf, elemBytes(yf.dtype))) return error.InvalidShape;
-    return .{
-        .dims = .{ .row_idx = ridx, .m = m, .n = n, .k = k },
-        .elems = .init(.{
-            .xq = try op_contract.checkedMulU64(m, k),
-            .xs = try op_contract.checkedMulU64(m, k / 256),
-            .wq = try op_contract.checkedMulU64(n, k),
-            .ws = try op_contract.checkedMulU64(k / 256, n),
-            .y = try op_contract.checkedMulU64(m, n),
-        }),
-    };
-}
-
-pub const I8_SMALLM_S8_CONTRACT: op_contract.OpContract(S8Arg, Route, I8SmallMS8Spec, S8Dims) = .{
-    .args = .init(.{
-        .xq = roArg(op_contract.Rank.exact(2), op_contract.DTypeSet.only(.int8), true),
-        .xs = roArg(op_contract.Rank.exact(2), F32_ONLY, true),
-        .wq = roArg(op_contract.Rank.exact(2), op_contract.DTypeSet.only(.int8), true),
-        .ws = roArg(op_contract.Rank.exact(2), F32_ONLY, true),
-        .y = woArg(op_contract.Rank.exact(2), BF16_ONLY, true),
-    }),
-    .kernels = .init(.{ .metal = &S8_KERNELS }),
-    .dims = validateS8Dims,
-};
-
-fn s8FnConstants(d: S8Dims, spec: I8SmallMS8Spec) qs.Error!qs.FnConstants {
-    var fc: qs.FnConstants = .none;
-    try fc.putUint32(205, d.n);
-    try fc.putUint32(206, d.k);
-    if (g.I8_SMALLM_S8_TABLE[d.row_idx].max_m > 1) try fc.putUint32(207, d.m);
-    try fc.putUint32(210, spec.nsg);
-    return fc;
-}
-
-pub fn encodeI8SmallMS8WithPso(
-    enc: *qs.Encoder,
-    pso: qs.Pipeline,
-    spec: I8SmallMS8Spec,
-    xq: qs.Tensor,
-    xs: qs.Tensor,
-    wq: qs.Tensor,
-    ws: qs.Tensor,
-    y: qs.Tensor,
-) DispatchError!DispatchResult {
-    const facts: op_contract.Facts(S8Arg) = .init(.{ .xq = xq.facts(), .xs = xs.facts(), .wq = wq.facts(), .ws = ws.facts(), .y = y.facts() });
-    const v = try op_contract.validate(&I8_SMALLM_S8_CONTRACT, .metal, &facts, spec);
-    const bundle = S8_BUNDLES[v.dims.row_idx];
-    const expected_fc = try s8FnConstants(v.dims, spec);
-    try fc_pipeline.bindChecked(enc, v.ticket(), bundle, pso, &expected_fc, spec.nsg * 32);
-
-    const r0 = comptime g.I8_SMALLM_S8_TABLE[0].graph.single;
-    try enc.setTensorReadOnly(xq, comptime bufSlot(r0, "xq"));
-    try enc.setTensorReadOnly(xs, comptime bufSlot(r0, "xs"));
-    try enc.setTensorReadOnly(wq, comptime bufSlot(r0, "wq"));
-    try enc.setTensorReadOnly(ws, comptime bufSlot(r0, "ws"));
-    try enc.setTensor(y, comptime bufSlot(r0, "y"));
-    const grid: [3]u32 = .{ ceilDiv(v.dims.n, spec.nsg * 2), 1, 1 };
-    const tg: [3]u32 = .{ spec.nsg * 32, 1, 1 };
-    try enc.launchThreadgroups(v.ticket(), grid, tg);
-    return makeResult(g.I8_SMALLM_S8_TABLE[v.dims.row_idx].id, grid, tg, pso, 0);
-}
-
-pub fn encodeI8SmallMS8(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: I8SmallMS8Spec,
-    xq: qs.Tensor,
-    xs: qs.Tensor,
-    wq: qs.Tensor,
-    ws: qs.Tensor,
-    y: qs.Tensor,
-) DispatchError!DispatchResult {
-    const facts: op_contract.Facts(S8Arg) = .init(.{ .xq = xq.facts(), .xs = xs.facts(), .wq = wq.facts(), .ws = ws.facts(), .y = y.facts() });
-    const v = try op_contract.validate(&I8_SMALLM_S8_CONTRACT, .metal, &facts, spec);
-    const fc = try s8FnConstants(v.dims, spec);
-    const pso = try fc_pipeline.compileStaticFc(dev, cache, S8_BUNDLES[v.dims.row_idx], &fc);
-    return encodeI8SmallMS8WithPso(enc, pso, spec, xq, xs, wq, ws, y);
-}
-
-// =============================================================================
-// 7. STEP 11 SwiGLU + FWHT256 + HINT8 GEMV (`Hint8SwigluRotGemvCore`, 1 graph: bf16_bf16)
+// 6. STEP 11 SwiGLU + FWHT256 + HINT8 GEMV (`Hint8SwigluRotGemvCore`, 1 graph: bf16_bf16)
 // =============================================================================
 pub const S11Arg = enum { x_gu, wq, ws, y };
 const S11Dims = struct { row_idx: usize, m: u32, n: u32 };
