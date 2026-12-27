@@ -740,7 +740,7 @@ pub fn encodeEdgesProbsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: EdgesPr
     try checkPso(pso, edges_probs_bundle, 32);
     const facts: op_contract.Facts(EdgesProbsArg) = .init(.{ .cands = cands.facts(), .unary = unary.facts(), .hp = hp.facts(), .pred = pred.facts(), .succ = succ.facts(), .anchor = anchor.facts(), .probs = probs.facts() });
     const v = try op_contract.validate(&EDGES_PROBS_CONTRACT, .metal, &facts, {});
-    const p: EdgesProbsParams = .{ .k_sel = spec.k_sel, .true_mass = @intFromBool(spec.true_mass) };
+    const p: EdgesProbsParams = .{ .k_sel = spec.k_sel, .true_mass = @intFromBool(spec.true_mass), .vocab_size = spec.vocab_size };
     const root = graphs.graph_dflash2_edges_probs_bf16.single;
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(cands, comptime bufSlot(root, "cands"));
@@ -845,7 +845,7 @@ pub fn encodeSampledSelectWithPso(
     });
     const v = try op_contract.validate(&SAMPLED_SELECT_CONTRACT, .metal, &facts, {});
     const eff_top_k: u32 = if (spec.top_k > 0 and spec.top_k < spec.k_sel) spec.top_k else 0;
-    const p: SampledSelectParams = .{ .eff = spec.eff, .k_sel = spec.k_sel, .top_k = eff_top_k, .true_mass = @intFromBool(spec.true_mass) };
+    const p: SampledSelectParams = .{ .eff = spec.eff, .k_sel = spec.k_sel, .top_k = eff_top_k, .true_mass = @intFromBool(spec.true_mass), .vocab_size = spec.vocab_size };
     const root = graphs.graph_dflash2_sampled_select_bf16.single;
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(cands, comptime bufSlot(root, "cands"));
@@ -1053,6 +1053,7 @@ test "dflash2: fail-closed domain, alignment, and alias checks" {
     const probs = dummyTensor(25, 0, 7 * 16 * 16, .float32);
     try validateEdgesProbs(.{ .r = 7, .k_sel = 16, .vocab_size = 128, .true_mass = true }, cands, unary, hp, cb, cb, anc, probs);
     try std.testing.expectError(error.InvalidSelectorTopK, validateEdgesProbs(.{ .r = 7, .k_sel = 65, .vocab_size = 128, .true_mass = true }, cands, unary, hp, cb, cb, anc, probs));
+    try std.testing.expectError(error.InvalidShape, validateEdgesProbs(.{ .r = 7, .k_sel = 16, .vocab_size = 0, .true_mass = false }, cands, unary, hp, cb, cb, anc, probs));
     try std.testing.expectError(error.InvalidSelectorTopK, validateScatterProbs(.{ .rows = 7, .k_sel = 0, .vocab_size = 128 }, cands, unary, probs));
     // Sampled select requires per-row seeds (`batch * 2` u32)
     try validateSampledSelect(
@@ -1061,6 +1062,12 @@ test "dflash2: fail-closed domain, alignment, and alias checks" {
         dummyTensor(26, 0, 2, .float32), dummyTensor(27, 0, 4, .float32), dummyTensor(28, 0, 4, .uint32),
         dummyTensor(29, 0, 2 * 7, .int32), dummyTensor(30, 0, 2 * 7 * 16, .float32), dummyTensor(31, 0, 2 * 7, .float32),
     );
+    try std.testing.expectError(error.InvalidShape, validateSampledSelect(
+        .{ .batch = 2, .eff = 7, .k_sel = 16, .top_k = 0, .vocab_size = 0, .true_mass = false },
+        cands, unary, hp, cb, cb, anc,
+        dummyTensor(26, 0, 2, .float32), dummyTensor(27, 0, 4, .float32), dummyTensor(28, 0, 4, .uint32),
+        dummyTensor(29, 0, 2 * 7, .int32), dummyTensor(30, 0, 2 * 7 * 16, .float32), dummyTensor(31, 0, 2 * 7, .float32),
+    ));
     try std.testing.expectError(error.BufferTooSmall, validateSampledSelect(
         .{ .batch = 2, .eff = 7, .k_sel = 16, .top_k = 0, .vocab_size = 128, .true_mass = false },
         cands, unary, hp, cb, cb, anc,
