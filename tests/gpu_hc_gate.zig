@@ -30,7 +30,7 @@ const hc = @import("turbonax_hc");
 const fusion_gen = @import("turbonax_fusion_generated");
 const table = @import("generated_served_dispatch_table.zig");
 const harness = @import("gpu_gate_harness.zig");
-const v1_hc_src = @embedFile("v1_hc_metal");
+const v1_hc_src = @embedFile("ref/v1/qwen4/hc.metal");
 const v1_mpp_header = @embedFile("v1_mpp_metal");
 const v1_sign_lut = @import("v1_sign_lut");
 

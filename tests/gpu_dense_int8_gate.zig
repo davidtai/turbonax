@@ -18,8 +18,8 @@ const table = @import("generated_served_dispatch_table.zig");
 const harness = @import("gpu_gate_harness.zig");
 const bf64 = @import("v1_w8a8_block_f64");
 
-const v1_gemm_src = @embedFile("v1_gemm_metal");
-const v1_narrow_src = @embedFile("v1_hint8_decode_narrow_metal");
+const v1_gemm_src = @embedFile("ref/v1/kernels/gemm.metal");
+const v1_narrow_src = @embedFile("ref/v1/w8a8/hint8_decode_narrow.metal");
 const v1_mpp_header = @embedFile("v1_mpp_metal");
 
 fn toQsMathMode(m: table.MathMode) qs.MathMode {

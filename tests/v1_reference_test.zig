@@ -105,7 +105,7 @@ test "v1 reference: nothing outside tests/ names the folder" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var files: usize = 0;
-    for ([_][]const u8{ "src", "groups", "tools", "scripts", "docs", ".github" }) |root| {
+    for ([_][]const u8{ "groups", "tools", "scripts", "docs", ".github" }) |root| {
         var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
         defer dir.close(io);
         var walker = try dir.walk(alloc);

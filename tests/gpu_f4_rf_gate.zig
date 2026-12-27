@@ -14,7 +14,7 @@ const harness = @import("gpu_gate_harness.zig");
 const rf = dense.rf_dispatch;
 const rules = dense.rf_rules;
 const tune = rules.tune;
-const v1_gemm_src = @embedFile("v1_gemm_metal");
+const v1_gemm_src = @embedFile("ref/v1/kernels/gemm.metal");
 const v1_mpp_header = @embedFile("v1_mpp_metal");
 
 fn fillI8(t: qs.Tensor, seed: u64) void {

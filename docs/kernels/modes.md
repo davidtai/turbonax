@@ -8,7 +8,7 @@ Use the Metal selector to locate the arithmetic and the Zig wrapper to check eli
 
 ## Decode and token selection
 
-[Guide](hint8-decode.md) · [HINT8_STEP source](../../src/w8a8/hint8_decode.metal) · [Dispatch](../../src/w8a8/hint8_decode.zig)
+[Guide](hint8-decode.md) · HINT8_STEP source (`src/w8a8/hint8_decode.metal` on `v1.0.0`) · Dispatch (`src/w8a8/hint8_decode.zig` on `v1.0.0`)
 
 | Step | Operation and output |
 |---|---|
@@ -28,7 +28,7 @@ For a greedy-only caller, compare both the winning ID and the tie rule. A succes
 
 ## HINT8 expert pipeline
 
-[Guide](hint8-moe.md) · [FUSED_MOE_MODE source](../../src/w8a8/hint8_moe_fused.metal) · [Dispatch](../../src/w8a8/hint8_moe_fused.zig)
+[Guide](hint8-moe.md) · FUSED_MOE_MODE source (`src/w8a8/hint8_moe_fused.metal` on `v1.0.0`) · Dispatch (`src/w8a8/hint8_moe_fused.zig` on `v1.0.0`)
 
 For M tokens and k expert choices per token there are P = M × k routed pairs. The router selects experts and scores. Grouping schedules pairs that use the same weights together. Stage 1 produces gate and up features. Stage 2 projects the activated features back to hidden width. The reduction combines contributions for the original token.
 
@@ -53,7 +53,7 @@ For M tokens and k expert choices per token there are P = M × k routed pairs. T
 
 ## HINT4 expert pipeline
 
-[Guide](hint4-moe.md) · [HINT4_MOE_MODE source](../../src/hint4l/moe.metal) · [Dispatch](../../src/hint4l/moe.zig) · [Lookup tables](../../src/hint4l/lut.metal)
+[Guide](hint4-moe.md) · HINT4_MOE_MODE source (`src/hint4l/moe.metal` on `v1.0.0`) · Dispatch (`src/hint4l/moe.zig` on `v1.0.0`) · Lookup tables (`src/hint4l/lut.metal` on `v1.0.0`)
 
 | Mode | Work and boundary |
 |---|---|
@@ -72,7 +72,7 @@ For M tokens and k expert choices per token there are P = M × k routed pairs. T
 ### Following one direct int8 call
 
 Start at [the HINT4 entry points](hint4-moe.md#entry-points). The caller chooses
-[`moeInlineI8NaxForward`](../../src/hint4l/moe.zig) for the direct int8 path. This wrapper rejects
+`moeInlineI8NaxForward` for the direct int8 path. This wrapper rejects
 invalid arguments with `error.TurboNaxBadShape`. The caller decides whether to try another path.
 Check for 1–256 experts, positive row and top-k counts, and one int32 or uint32 expert index per
 token-expert pair. The Stage 2 column tile (`s2_bn`) must be 64 or 128.
@@ -86,7 +86,7 @@ Mode 18 decides whether a second tile exists from the descriptor at runtime. Mod
 ### Checking the direct path
 
 For a dispatch mismatch, check `tile_pair` in both `InlineI8NaxS1CfgKey` and `InlineI8NaxS2CfgKey`.
-Both configurations pass it to [Metal](../../src/hint4l/moe.metal) as `TILE_PAIR_T`.
+Both configurations pass it to Metal (`src/hint4l/moe.metal` on `v1.0.0`) as `TILE_PAIR_T`.
 Stage 2 also keys on the column tile. A stale configuration can make a correct branch look wrong.
 
 For a numerical mismatch, use this diagnostic comparison. It is a proposed isolation procedure.
@@ -101,7 +101,7 @@ see [integer math](../integer-math.md) and [deterministic scatter](../det-i32.md
 
 ## Query-sparse attention
 
-[Guide](attention.md) · [QSA_KERNEL source](../../src/attention/qsa.metal) · [Dispatch](../../src/attention/qsa.zig)
+[Guide](attention.md) · QSA_KERNEL source (`src/attention/qsa.metal` on `v1.0.0`) · Dispatch (`src/attention/qsa.zig` on `v1.0.0`)
 
 | Kernel | Work and boundary |
 |---|---|
@@ -124,7 +124,7 @@ A split attention pass returns per-partition accumulators and softmax statistics
 
 ## Qwen4 layer operations
 
-[Guide](qwen4.md) · [HC](../../src/qwen4/hc.zig) · [Epilogue](../../src/qwen4/epilogue.zig) · [GDN](../../src/qwen4/gdn_chunk.zig) · [PLE](../../src/qwen4/ple.zig)
+[Guide](qwen4.md) · HC (`src/qwen4/hc.zig` on `v1.0.0`) · Epilogue (`src/qwen4/epilogue.zig` on `v1.0.0`) · GDN (`src/qwen4/gdn_chunk.zig` on `v1.0.0`) · PLE (`src/qwen4/ple.zig` on `v1.0.0`)
 
 | Selector | Modes | Work and boundary |
 |---|---|---|

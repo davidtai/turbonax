@@ -12,7 +12,7 @@ const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
 const table = @import("generated_served_dispatch_table.zig");
 
-const v1_hint8_gemv_src = @embedFile("v1_hint8_gemv_metal");
+const v1_hint8_gemv_src = @embedFile("ref/v1/w8a8/hint8_gemv.metal");
 
 fn parseDType(name: []const u8) !qs.DType {
     if (std.mem.eql(u8, name, "bfloat16")) return .bfloat16;

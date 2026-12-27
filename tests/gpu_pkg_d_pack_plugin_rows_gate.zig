@@ -39,11 +39,11 @@ const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
 const sign_lut = @import("sign_lut");
 
-const v1_hc_src = @embedFile("v1_hc_metal");
-const v1_qsa_src = @embedFile("v1_qsa_metal");
-const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
-const v1_hint4l_moe_src = @embedFile("v1_hint4l_moe_metal");
-const v1_hint4l_moe_zig = @embedFile("v1_hint4l_moe_zig");
+const v1_hc_src = @embedFile("ref/v1/qwen4/hc.metal");
+const v1_qsa_src = @embedFile("ref/v1/attention/qsa.metal");
+const v1_hint8_moe_fused_src = @embedFile("ref/v1/w8a8/hint8_moe_fused.metal");
+const v1_hint4l_moe_src = @embedFile("ref/v1/hint4l/moe.metal");
+const v1_hint4l_moe_zig = @embedFile("ref/v1/hint4l/moe.zig");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
 
 /// Parses the Zig multiline string literal `H4L_PAIR_LUT_HEADER` from the embedded

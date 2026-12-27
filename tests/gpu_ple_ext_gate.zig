@@ -15,7 +15,7 @@ const harness = @import("gpu_gate_harness.zig");
 const gen = @import("turbonax_fusion_generated");
 const hc = @import("turbonax_hc");
 
-const v1_ple = @embedFile("v1_ple_metal");
+const v1_ple = @embedFile("ref/v1/qwen4/ple.metal");
 
 const CompiledV1 = struct {
     gen: qmlx.custom_kernel.GeneratedKernel,

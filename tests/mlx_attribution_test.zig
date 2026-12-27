@@ -1,48 +1,8 @@
-//! The Metal texts' digests: `src/digests.txt` holds the sha256 of every .metal file under src/ (`shasum -a 256`
-//! format, paths from src/), so a consumer can name the exact kernel bytes a pin ships, and a text cannot change
-//! without its line changing in the same commit. MLX-free; `zig build test` runs it.
+// SPDX-License-Identifier: Apache-2.0
+//! Single-owner MLX attribution classification guard across `groups/` plus LICENSE/NOTICE packaging checks.
+//! MLX-free; `zig build test` runs it.
 
 const std = @import("std");
-
-const Listed = struct { path: []const u8, digest: []const u8, text: []const u8 };
-
-const listed: []const Listed = blk: {
-    @setEvalBranchQuota(1_000_000);
-    var out: []const Listed = &.{};
-    var lines = std.mem.tokenizeScalar(u8, @embedFile("digests.txt"), '\n');
-    while (lines.next()) |line| out = out ++ [_]Listed{.{ .path = line[66..], .digest = line[0..64], .text = @embedFile(line[66..]) }};
-    const final = out[0..out.len].*;
-    break :blk &final;
-};
-
-test "every kernel file still has the bytes digests.txt records" {
-    for (listed) |f| {
-        var h: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(f.text, &h, .{});
-        const hex = std.fmt.bytesToHex(h, .lower);
-        if (!std.mem.eql(u8, &hex, f.digest)) {
-            std.debug.print("kernel text changed; its digests.txt line is now:\n{s}  {s}\n", .{ &hex, f.path });
-            return error.KernelDigestMismatch;
-        }
-    }
-}
-
-test "every .metal file under src/ is in digests.txt" {
-    const io = std.testing.io;
-    var dir = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
-    defer dir.close(io);
-    var walker = try dir.walk(std.testing.allocator);
-    defer walker.deinit();
-    while (try walker.next(io)) |e| {
-        if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".metal")) continue;
-        for (listed) |f| {
-            if (std.mem.eql(u8, f.path, e.path)) break;
-        } else {
-            std.debug.print("src/{s} is missing from src/digests.txt\n", .{e.path});
-            return error.KernelFileUnlisted;
-        }
-    }
-}
 
 fn hasMlxAttributionHeader(src: []const u8) bool {
     var lines = std.mem.splitScalar(u8, src, '\n');
@@ -75,7 +35,7 @@ const MlxClassEntry = struct {
     class: MlxClassification,
 };
 
-/// Single-owner classification table across BOTH `src/` and `groups/`.
+/// Single-owner classification table across `groups/`.
 /// Any `.metal` or `.qkh.hpp` file naming MLX code/concepts must be classified here.
 const mlx_classification_table = [_]MlxClassEntry{
     // MLX-derived files under groups/ (11 files)
@@ -90,15 +50,6 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "groups/gemm_gather/kernels/gemm_gather_nax_common.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/gemm_gather/kernels/mlx_gemm_nt_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/gemm_gather/kernels/gather_qmm_nax_core.qkh.hpp", .class = .mlx_derived },
-    // Original kernels under src/ mentioning MLX only for runtime binding, oMLX namespace, or matching order
-    .{ .path = "src/attention/qsa.metal", .class = .original_matches_order },
-    .{ .path = "src/dit/int8_attn.metal", .class = .original_matches_order },
-    .{ .path = "src/hint4l/moe.metal", .class = .original_matches_order },
-    .{ .path = "src/kernels/gemm.metal", .class = .original_matches_order },
-    .{ .path = "src/w8a8/hint8_decode.metal", .class = .original_matches_order },
-    .{ .path = "src/w8a8/hint8_decode_narrow.metal", .class = .original_matches_order },
-    .{ .path = "src/w8a8/hint8_gemv.metal", .class = .original_matches_order },
-    .{ .path = "src/w8a8/hint8_moe_fused.metal", .class = .original_matches_order },
     // Original kernels under groups/ mentioning MLX only for `.mlx_safe`, packing format, or matching order
     .{ .path = "groups/attn/kernels/attn_flash_int8_d128_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/attn/kernels/attn_int8_quant_core.qkh.hpp", .class = .original_matches_order },
@@ -195,7 +146,7 @@ fn checkKernelMlxAttribution(rel_path: []const u8, src: []const u8, notice: []co
     if (namesMlxCode(rel_path, src)) return error.UnclassifiedMlxReference;
 }
 
-test "src/ and groups/ kernels obey single MLX attribution classification table" {
+test "groups/ kernels obey single MLX attribution classification table" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
@@ -213,28 +164,26 @@ test "src/ and groups/ kernels obey single MLX attribution classification table"
         };
     }
 
-    // Walk every `.metal` and `.qkh.hpp` under both `src/` and `groups/` so any new file
+    // Walk every `.metal` and `.qkh.hpp` under `groups/` so any new file
     // mentioning MLX code without being classified fails closed.
-    for ([_][]const u8{ "src", "groups" }) |root_name| {
-        var dir = try cwd.openDir(io, root_name, .{ .iterate = true });
-        defer dir.close(io);
-        var walker = try dir.walk(alloc);
-        defer walker.deinit();
-        while (try walker.next(io)) |e| {
-            if (e.kind != .file) continue;
-            if (!std.mem.endsWith(u8, e.path, ".metal") and !std.mem.endsWith(u8, e.path, ".qkh.hpp")) continue;
-            const rel = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root_name, e.path });
-            defer alloc.free(rel);
-            for (rel) |*ch| {
-                if (ch.* == '\\') ch.* = '/';
-            }
-            const bytes = try cwd.readFileAlloc(io, rel, alloc, .limited(4 * 1024 * 1024));
-            defer alloc.free(bytes);
-            checkKernelMlxAttribution(rel, bytes, notice) catch |err| {
-                std.debug.print("MLX attribution check failed for {s}: {s}\n", .{ rel, @errorName(err) });
-                return err;
-            };
+    var dir = try cwd.openDir(io, "groups", .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(alloc);
+    defer walker.deinit();
+    while (try walker.next(io)) |e| {
+        if (e.kind != .file) continue;
+        if (!std.mem.endsWith(u8, e.path, ".metal") and !std.mem.endsWith(u8, e.path, ".qkh.hpp")) continue;
+        const rel = try std.fmt.allocPrint(alloc, "groups/{s}", .{e.path});
+        defer alloc.free(rel);
+        for (rel) |*ch| {
+            if (ch.* == '\\') ch.* = '/';
         }
+        const bytes = try cwd.readFileAlloc(io, rel, alloc, .limited(4 * 1024 * 1024));
+        defer alloc.free(bytes);
+        checkKernelMlxAttribution(rel, bytes, notice) catch |err| {
+            std.debug.print("MLX attribution check failed for {s}: {s}\n", .{ rel, @errorName(err) });
+            return err;
+        };
     }
 
     // Red-first mutant 1: removing the Apple Inc. MIT header from a classified mlx_derived file fails per-file.
@@ -246,7 +195,7 @@ test "src/ and groups/ kernels obey single MLX attribution classification table"
         error.MissingMlxAttributionHeader,
         checkKernelMlxAttribution("groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp", "struct S {};\n", notice),
     );
-    // Red-first mutant 2: adding a new unclassified file under groups/ or src/ mentioning MLX fails closed.
+    // Red-first mutant 2: adding a new unclassified file under groups/ mentioning MLX fails closed.
     try std.testing.expectError(
         error.UnclassifiedMlxReference,
         checkKernelMlxAttribution("groups/new_group/kernels/unlisted.qkh.hpp", "// port of qmv_fast_impl with 0x00f0 mask\n", notice),

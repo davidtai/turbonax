@@ -14,7 +14,7 @@ const dense = @import("turbonax_dense_int8");
 const harness = @import("gpu_gate_harness.zig");
 
 const nrf = dense.narrow_rf_dispatch;
-const v1_narrow_src = @embedFile("v1_hint8_nax_narrow_metal");
+const v1_narrow_src = @embedFile("ref/v1/w8a8/hint8_nax_narrow.metal");
 const v1_mpp_header = @embedFile("v1_mpp_metal");
 
 fn fillI8(t: qs.Tensor, seed: u64) void {

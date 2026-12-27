@@ -27,9 +27,9 @@ const v1_lane_tail = @embedFile("ref/v1/attention/lane_attn_tail.metal");
 const v1_lane_merge = @embedFile("ref/v1/attention/lane_attn_merge.metal");
 const v1_qsa_score_hdr = @embedFile("ref/v1/attention/qsa_score_header.metal");
 const v1_qkv_mpp = @embedFile("ref/v1/attention/qkv_mpp.metal");
-const v1_i8_quant = @embedFile("v1_int8_attn_quant_metal");
-const v1_i8_vprep = @embedFile("v1_int8_attn_vprep_metal");
-const v1_i8_attn = @embedFile("v1_int8_attn_metal");
+const v1_i8_quant = @embedFile("ref/v1/dit/int8_attn_quant.metal");
+const v1_i8_vprep = @embedFile("ref/v1/dit/int8_attn_vprep.metal");
+const v1_i8_attn = @embedFile("ref/v1/dit/int8_attn.metal");
 
 fn nax(ctx: *qs.Context) bool {
     return ctx.dev.vt.kind == .metal and ctx.dev.info.supportsNax();

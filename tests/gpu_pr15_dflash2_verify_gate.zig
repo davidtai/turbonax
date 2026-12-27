@@ -44,7 +44,7 @@ const dflash2 = @import("turbonax_dflash2");
 const sign_lut = @import("v1_sign_lut");
 const harness = @import("gpu_gate_harness.zig");
 
-const v1_hint8_decode_src = @embedFile("v1_hint8_decode_metal");
+const v1_hint8_decode_src = @embedFile("ref/v1/w8a8/hint8_decode.metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
 const served_dispatches_tsv = @embedFile("data/qwen4-served-dispatches.tsv");
 

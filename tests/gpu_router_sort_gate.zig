@@ -37,7 +37,7 @@ const f32ToBf16Bits = harness.f32ToBf16Bits;
 const bf16BitsToF32 = harness.bf16BitsToF32;
 const fillDeterministicBf16 = harness.fillDeterministicBf16;
 
-const v1_hint4l_moe_src = @embedFile("v1_hint4l_moe_metal");
+const v1_hint4l_moe_src = @embedFile("ref/v1/hint4l/moe.metal");
 const v1_router_fmt_src = @embedFile("v1_router_fmt_metal");
 const v1_router_gate_dot_src = @embedFile("v1_router_gate_dot_metal");
 const v1_router_softmax_sum_src = @embedFile("v1_router_softmax_sum_metal");

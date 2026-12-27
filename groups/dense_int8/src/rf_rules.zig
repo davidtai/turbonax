@@ -9,7 +9,7 @@
 
 const std = @import("std");
 pub const tune = @import("tune.zig");
-pub const refusal = @import("dense_rf_v1_refusal.zig");
+pub const refusal = @import("rf_refusal.zig");
 
 /// Model-level caller routing for `gemm.metal` MODE 0/1 (`DenseInt8RfGemmCore`).
 pub const RfRoute = enum(u8) {

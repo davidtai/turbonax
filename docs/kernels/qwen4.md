@@ -79,15 +79,15 @@ call them.
 
 | Function | Location |
 |---|---|
-| `hcNormRot`, `hcInject2Sig` | [`src/qwen4/hc.zig`](../../src/qwen4/hc.zig) |
-| `hcSiluRotUpMix` | [`src/qwen4/hc.zig`](../../src/qwen4/hc.zig) |
-| `hcNormQuantDecode`, `hcNormQuantPrefill`, `hcSiluQuantRf` | [`src/qwen4/hc.zig`](../../src/qwen4/hc.zig) |
-| `hcNormWriteDownSiluQuantRfPrefillDet5Fused` | [`src/qwen4/hc.zig`](../../src/qwen4/hc.zig) |
-| `gdnNormGateRot`, `attnGateMulRot` | [`src/qwen4/epilogue.zig`](../../src/qwen4/epilogue.zig) |
-| `gdnNormGateQuantPrefill`, `attnGateMulQuantPrefill` | [`src/qwen4/epilogue.zig`](../../src/qwen4/epilogue.zig) |
-| `gdnDecodeSingleDispatch`, `rmsNormRotH256` | [`src/qwen4/epilogue.zig`](../../src/qwen4/epilogue.zig) |
-| `pleGateNorm`, `pleDilatedConvAdd` | [`src/qwen4/ple.zig`](../../src/qwen4/ple.zig) |
-| `gdnChunkWyPrefill` | [`src/qwen4/gdn_chunk.zig`](../../src/qwen4/gdn_chunk.zig) |
-| `gdnDecodeBatchSingleDispatch` | [`src/qwen4/epilogue.zig`](../../src/qwen4/epilogue.zig) |
-| `gdnChunkWyPreworkPrefill`, `gdnChunkWyPrefillWithDvSplit` | [`src/qwen4/gdn_chunk.zig`](../../src/qwen4/gdn_chunk.zig) |
-| `pleCommitBatch` | [`src/qwen4/ple.zig`](../../src/qwen4/ple.zig) |
+| `hcNormRot`, `hcInject2Sig` | `src/qwen4/hc.zig` |
+| `hcSiluRotUpMix` | `src/qwen4/hc.zig` |
+| `hcNormQuantDecode`, `hcNormQuantPrefill`, `hcSiluQuantRf` | `src/qwen4/hc.zig` |
+| `hcNormWriteDownSiluQuantRfPrefillDet5Fused` | `src/qwen4/hc.zig` |
+| `gdnNormGateRot`, `attnGateMulRot` | `src/qwen4/epilogue.zig` |
+| `gdnNormGateQuantPrefill`, `attnGateMulQuantPrefill` | `src/qwen4/epilogue.zig` |
+| `gdnDecodeSingleDispatch`, `rmsNormRotH256` | `src/qwen4/epilogue.zig` |
+| `pleGateNorm`, `pleDilatedConvAdd` | `src/qwen4/ple.zig` |
+| `gdnChunkWyPrefill` | `src/qwen4/gdn_chunk.zig` |
+| `gdnDecodeBatchSingleDispatch` | `src/qwen4/epilogue.zig` |
+| `gdnChunkWyPreworkPrefill`, `gdnChunkWyPrefillWithDvSplit` | `src/qwen4/gdn_chunk.zig` |
+| `pleCommitBatch` | `src/qwen4/ple.zig` |

@@ -5907,189 +5907,10 @@ def check_generated_text(expected: str, actual: str) -> None:
 def run_negative_self_tests(
     detail_path: pathlib.Path,
     summary_path: pathlib.Path,
-    v1_zig_path: pathlib.Path,
-    v1_metal_path: pathlib.Path,
-    v1_fused_zig_path: pathlib.Path,
-    v1_qsa_zig_path: pathlib.Path,
-    v1_hint4l_moe_zig_path: pathlib.Path,
-    v1_epilogue_zig_path: pathlib.Path,
-    v1_gdn_chunk_zig_path: pathlib.Path,
-    v1_hc_zig_path: pathlib.Path,
-    v1_ple_zig_path: pathlib.Path,
-    v1_root_zig_path: pathlib.Path,
     sizes: V2SupportedSizes,
     rows: list[DispatchRow],
     rendered: str,
 ) -> None:
-    zig_src = v1_zig_path.read_text(encoding="utf-8")
-    metal_src = v1_metal_path.read_text(encoding="utf-8")
-    fused_zig_src = v1_fused_zig_path.read_text(encoding="utf-8")
-    hint4l_zig_src = v1_hint4l_moe_zig_path.read_text(encoding="utf-8")
-    qsa_zig_src = v1_qsa_zig_path.read_text(encoding="utf-8")
-    hint4l_moe_zig_src = v1_hint4l_moe_zig_path.read_text(encoding="utf-8")
-    epilogue_zig_src = v1_epilogue_zig_path.read_text(encoding="utf-8")
-    gdn_chunk_zig_src = v1_gdn_chunk_zig_path.read_text(encoding="utf-8")
-    hc_zig_src = v1_hc_zig_path.read_text(encoding="utf-8")
-    ple_zig_src = v1_ple_zig_path.read_text(encoding="utf-8")
-    root_zig_src = v1_root_zig_path.read_text(encoding="utf-8")
-
-    # Negative test 1a (non-circular): flip fast3 PAIR=1 -> PAIR=0 in BOTH GemvSpec field
-    # AND v1_defines string. Must be caught by direct src/w8a8/hint8_gemv.zig rule parsing!
-    mut_fast3: list[DispatchRow] = []
-    planted_fast3 = False
-    for r in rows:
-        if not planted_fast3 and r.base_name == "tnx_hint8_gemv_blk_fast3" and r.gemv is not None:
-            bad_defs = r.gemv.v1_defines.replace("#define GEMV_PAIR 1\n", "#define GEMV_PAIR 0\n")
-            assert bad_defs != r.gemv.v1_defines
-            bad_gemv = GemvSpec(
-                bm=r.gemv.bm,
-                b_blk=r.gemv.b_blk,
-                xt=r.gemv.xt,
-                ty=r.gemv.ty,
-                hint8_step=r.gemv.hint8_step,
-                is_row_mode=r.gemv.is_row_mode,
-                gemv_nsg=r.gemv.gemv_nsg,
-                gemv_rpt=r.gemv.gemv_rpt,
-                gemv_pair=0,
-                gemv_smem_x=r.gemv.gemv_smem_x,
-                bn=r.gemv.bn,
-                v1_source=r.gemv.v1_source,
-                v1_defines=bad_defs,
-            )
-            mut_fast3.append(
-                DispatchRow(
-                    record_line=r.record_line,
-                    pipeline=r.pipeline,
-                    p01_cnt=r.p01_cnt,
-                    short_cnt=r.short_cnt,
-                    base_name=r.base_name,
-                    templates=r.templates,
-                    math_mode=r.math_mode,
-                    family=r.family,
-                    gemv=bad_gemv,
-                    swiglu_rot=r.swiglu_rot,
-                    sum_topk=r.sum_topk,
-                    group_small_m=r.group_small_m,
-                    group_small_m_hybrid=r.group_small_m_hybrid,
-                    rot_router_gate=r.rot_router_gate,
-                    prefill_router_i8=r.prefill_router_i8,
-                    route_b256=r.route_b256,
-                    route_par=r.route_par,
-                    det5_build_table=r.det5_build_table,
-                    det5_fin=r.det5_fin,
-                    qsa=r.qsa,
-                    router_softmax=r.router_softmax,
-                    gdn_decode_replay=r.gdn_decode_replay,
-                    gdn_decode_1disp_strided=r.gdn_decode_1disp_strided,
-                    gdn_rot_and_ab=r.gdn_rot_and_ab,
-                    gdn_norm_gate_quant=r.gdn_norm_gate_quant,
-                    gdn_wy_prep=r.gdn_wy_prep,
-                    gdn_wy_state_out=r.gdn_wy_state_out,
-                    hc_l1_fast=r.hc_l1_fast,
-                    hc_l2_u2v=r.hc_l2_u2v,
-                    hc_prefill_down=r.hc_prefill_down,
-                    hc_silu_quant_rf_part=r.hc_silu_quant_rf_part,
-                    hc_up_mix_prefill_from_h=r.hc_up_mix_prefill_from_h,
-                    dense_i8_fold=r.dense_i8_fold,
-                    dense_i8_narrow=r.dense_i8_narrow,
-                    shapes=r.shapes,
-                    shape_count_remainder=r.shape_count_remainder,
-                    v2_graph=r.v2_graph,
-                )
-            )
-            planted_fast3 = True
-        else:
-            mut_fast3.append(r)
-    assert planted_fast3, "expected at least one tnx_hint8_gemv_blk_fast3 row"
-    try:
-        verify_define_rules_against_v1_texts(zig_src, metal_src, mut_fast3)
-    except ValueError as exc:
-        print(f"[self-test] PASS fast3 pair=0 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: fast3 pair=0 mutant was NOT caught!")
-
-    # Negative test 1b (non-circular): inject GEMV_SMEM_X=1 onto nsg4 in BOTH field and string.
-    mut_nsg4: list[DispatchRow] = []
-    planted_nsg4 = False
-    for r in rows:
-        if not planted_nsg4 and r.base_name == "tnx_hint8_gemv_blk_nsg4" and r.gemv is not None:
-            bad_gemv = GemvSpec(
-                bm=r.gemv.bm,
-                b_blk=r.gemv.b_blk,
-                xt=r.gemv.xt,
-                ty=r.gemv.ty,
-                hint8_step=r.gemv.hint8_step,
-                is_row_mode=r.gemv.is_row_mode,
-                gemv_nsg=r.gemv.gemv_nsg,
-                gemv_rpt=r.gemv.gemv_rpt,
-                gemv_pair=r.gemv.gemv_pair,
-                gemv_smem_x=1,
-                bn=r.gemv.bn,
-                v1_source=r.gemv.v1_source,
-                v1_defines=r.gemv.v1_defines + "#define GEMV_SMEM_X 1\n",
-            )
-            mut_nsg4.append(
-                DispatchRow(
-                    record_line=r.record_line,
-                    pipeline=r.pipeline,
-                    p01_cnt=r.p01_cnt,
-                    short_cnt=r.short_cnt,
-                    base_name=r.base_name,
-                    templates=r.templates,
-                    math_mode=r.math_mode,
-                    family=r.family,
-                    gemv=bad_gemv,
-                    swiglu_rot=r.swiglu_rot,
-                    sum_topk=r.sum_topk,
-                    group_small_m=r.group_small_m,
-                    group_small_m_hybrid=r.group_small_m_hybrid,
-                    rot_router_gate=r.rot_router_gate,
-                    prefill_router_i8=r.prefill_router_i8,
-                    route_b256=r.route_b256,
-                    route_par=r.route_par,
-                    det5_build_table=r.det5_build_table,
-                    det5_fin=r.det5_fin,
-                    qsa=r.qsa,
-                    router_softmax=r.router_softmax,
-                    gdn_decode_replay=r.gdn_decode_replay,
-                    gdn_decode_1disp_strided=r.gdn_decode_1disp_strided,
-                    gdn_rot_and_ab=r.gdn_rot_and_ab,
-                    gdn_norm_gate_quant=r.gdn_norm_gate_quant,
-                    gdn_wy_prep=r.gdn_wy_prep,
-                    gdn_wy_state_out=r.gdn_wy_state_out,
-                    hc_l1_fast=r.hc_l1_fast,
-                    hc_l2_u2v=r.hc_l2_u2v,
-                    hc_prefill_down=r.hc_prefill_down,
-                    hc_silu_quant_rf_part=r.hc_silu_quant_rf_part,
-                    hc_up_mix_prefill_from_h=r.hc_up_mix_prefill_from_h,
-                    dense_i8_fold=r.dense_i8_fold,
-                    dense_i8_narrow=r.dense_i8_narrow,
-                    shapes=r.shapes,
-                    shape_count_remainder=r.shape_count_remainder,
-                    v2_graph=r.v2_graph,
-                )
-            )
-            planted_nsg4 = True
-        else:
-            mut_nsg4.append(r)
-    assert planted_nsg4, "expected at least one tnx_hint8_gemv_blk_nsg4 row"
-    try:
-        verify_define_rules_against_v1_texts(zig_src, metal_src, mut_nsg4)
-    except ValueError as exc:
-        print(f"[self-test] PASS nsg4 SMEM_X=1 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: nsg4 SMEM_X=1 mutant was NOT caught!")
-
-    # Negative test 1c (non-circular): swap format argument order in v1 hint8_gemv.zig source!
-    mut_zig_swap = zig_src.replace("pair_v, smem_x_v", "smem_x_v, pair_v", 1)
-    assert mut_zig_swap != zig_src
-    try:
-        verify_define_rules_against_v1_texts(mut_zig_swap, metal_src, rows, "<swapped-arg-order-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS swapped v1 zig fmt-arg-order mutant caught: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: swapped v1 zig fmt-arg-order mutant was NOT caught!")
-
     # Negative test 2a (pre-parse): drop one detail line BEFORE parsing!
     det_text = detail_path.read_text(encoding="utf-8")
     det_lines = det_text.splitlines()
@@ -6132,30 +5953,6 @@ def run_negative_self_tests(
         else:
             raise RuntimeError(f"FAIL: pre-parse c2:8 K mutant ({label}) was NOT caught!")
 
-    # Negative test 1d (non-circular): mutate FUSED_MOE_MODE 6 -> 7 in hint8_moe_fused.zig source!
-    mut_fused_sw = fused_zig_src.replace('#define FUSED_MOE_MODE 6\\n" ++ SIGN_LUT_HEADER', '#define FUSED_MOE_MODE 7\\n" ++ SIGN_LUT_HEADER', 1)
-    assert mut_fused_sw != fused_zig_src
-    try:
-        verify_swiglu_rot_rules_against_v1_text(mut_fused_sw, rows, "<mutated-fused-mode-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS swiglu_rot FUSED_MOE_MODE mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: swiglu_rot FUSED_MOE_MODE mutant was NOT caught!")
-
-    # Negative test 1e (non-circular): mutate SUM_TOPK_VEC8 1 -> 0 in hint8_moe_fused.zig source!
-    mut_fused_st = fused_zig_src.replace(
-        "#define FUSED_MOE_MODE 43\\n#define SUM_TOPK_VEC8 1\\n",
-        "#define FUSED_MOE_MODE 43\\n#define SUM_TOPK_VEC8 0\\n",
-        1,
-    )
-    assert mut_fused_st != fused_zig_src
-    try:
-        verify_sum_topk_rules_against_v1_text(mut_fused_st, rows, "<mutated-sum-topk-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS sum_topk SUM_TOPK_VEC8 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: sum_topk SUM_TOPK_VEC8 mutant was NOT caught!")
-
     # Negative test 2c-swrot (pre-parse): edit gy on hint8_moe_swiglu_rot in raw detail TSV BEFORE parsing!
     sw_mut_lines = list(det_lines)
     sw_idx = next(i for i, ln in enumerate(sw_mut_lines) if i >= 2 and "qs_ck_hint8_moe_swiglu_rot_bfloat16_t_" in ln and "\t64\t32\t1\t" in ln)
@@ -6182,34 +5979,6 @@ def run_negative_self_tests(
     else:
         raise RuntimeError("FAIL: pre-parse sum_topk M mutant was NOT caught!")
 
-    # Negative test 1f (non-circular): mutate SORT_DESC 1 -> 0 in hint8_moe_fused.zig!
-    mut_gsm_zig = fused_zig_src.replace(
-        "#define FUSED_MOE_MODE 11\\n#define SORT_DESC 1\\n#include <metal_atomic>\\n",
-        "#define FUSED_MOE_MODE 11\\n#define SORT_DESC 0\\n#include <metal_atomic>\\n",
-        1,
-    )
-    assert mut_gsm_zig != fused_zig_src
-    try:
-        verify_moe_route_gate_rules_against_v1_text(mut_gsm_zig, rows, "<mutated-gsm-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS group_small_m SORT_DESC mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: group_small_m SORT_DESC mutant was NOT caught!")
-
-    # Negative test 1g (non-circular): mutate MODE 17 -> MODE 40 in getRotRouterGateKernel!
-    mut_rrg_zig = fused_zig_src.replace(
-        '"#define FUSED_MOE_MODE 17\\n" ++ SIGN_LUT_HEADER',
-        '"#define FUSED_MOE_MODE 40\\n" ++ SIGN_LUT_HEADER',
-        1,
-    )
-    assert mut_rrg_zig != fused_zig_src
-    try:
-        verify_moe_route_gate_rules_against_v1_text(mut_rrg_zig, rows, "<mutated-rrg-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS rot_router_gate MODE 17 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: rot_router_gate MODE 17 mutant was NOT caught!")
-
     # Negative test 2c-rrg (pre-parse): edit M (gy) on hint8_moe_rot_router_gate BEFORE parsing!
     rrg_mut_lines = list(det_lines)
     rrg_idx = next(i for i, ln in enumerate(rrg_mut_lines) if i >= 2 and "qs_ck_hint8_moe_rot_router_gate_" in ln and "\t8448\t3\t1\t" in ln)
@@ -6220,34 +5989,6 @@ def run_negative_self_tests(
         print(f"[self-test] PASS pre-parse rot_router_gate M mutant caught by b0 check: {exc.args[0]}")
     else:
         raise RuntimeError("FAIL: pre-parse rot_router_gate M mutant was NOT caught!")
-
-    # Negative test 1h (non-circular): mutate QSA_SRC_SELECT_PACKED QSA_KERNEL 2 -> 3 in qsa.zig!
-    mut_qsa_sel = qsa_zig_src.replace(
-        'const QSA_SRC_SELECT_PACKED: [*:0]const u8 = "#define QSA_KERNEL 2\\n#define QSA_SELECT_PACKED 1\\n" ++ QSA_METAL_SRC;',
-        'const QSA_SRC_SELECT_PACKED: [*:0]const u8 = "#define QSA_KERNEL 3\\n#define QSA_SELECT_PACKED 1\\n" ++ QSA_METAL_SRC;',
-        1,
-    )
-    assert mut_qsa_sel != qsa_zig_src
-    try:
-        verify_qsa_rules_against_v1_text(mut_qsa_sel, rows, "<mutated-qsa-select-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS qsa select_packed kernel mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: qsa select_packed kernel mutant was NOT caught!")
-
-    # Negative test 1i (non-circular): mutate QSA_HDR_NAX -> QSA_HDR_STD on prefill_nax_i8_paired in qsa.zig!
-    mut_qsa_hdr = qsa_zig_src.replace(
-        "QSA_SRC_PREFILL_NAX_I8_PAIRED,\n            QSA_HDR_NAX,",
-        "QSA_SRC_PREFILL_NAX_I8_PAIRED,\n            QSA_HDR_STD,",
-        1,
-    )
-    assert mut_qsa_hdr != qsa_zig_src
-    try:
-        verify_qsa_rules_against_v1_text(mut_qsa_hdr, rows, "<mutated-qsa-hdr-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS qsa prefill NAX header mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: qsa prefill NAX header mutant was NOT caught!")
 
     # Negative test 2c-qsa-sel (pre-parse): mutate nb=4431 -> nb=2048 on L274 select_packed BEFORE parsing!
     qs_mut_lines = list(det_lines)
@@ -6306,51 +6047,6 @@ def run_negative_self_tests(
     else:
         raise RuntimeError("FAIL: pre-parse qsa prefill kv_len pair mutant was NOT caught!")
 
-    # Negative test 1j (non-circular): mutate GDN EPI_MODE 5/3 and WY_V6 / WY_DV8_SMEM in v1 zig sources!
-    mut_epi = epilogue_zig_src.replace('SIGN_LUT_HEADER ++ "#define EPI_MODE 5\\n"', 'SIGN_LUT_HEADER ++ "#define EPI_MODE 6\\n"', 1)
-    assert mut_epi != epilogue_zig_src
-    try:
-        verify_gdn_rules_against_v1_texts(mut_epi, gdn_chunk_zig_src, rows, "<mutated-epilogue-zig>", "<gdn-chunk>")
-    except ValueError as exc:
-        print(f"[self-test] PASS gdn_rot_and_ab EPI_MODE mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: gdn_rot_and_ab EPI_MODE mutant was NOT caught!")
-
-    mut_epi3 = epilogue_zig_src.replace('SIGN_LUT_HEADER ++ "#define EPI_MODE 3\\n"', 'SIGN_LUT_HEADER ++ "#define EPI_MODE 4\\n"', 1)
-    assert mut_epi3 != epilogue_zig_src
-    try:
-        verify_gdn_rules_against_v1_texts(mut_epi3, gdn_chunk_zig_src, rows, "<mutated-epilogue3-zig>", "<gdn-chunk>")
-    except ValueError as exc:
-        print(f"[self-test] PASS gdn_norm_gate_quant EPI_MODE 3 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: gdn_norm_gate_quant EPI_MODE 3 mutant was NOT caught!")
-
-    mut_chunk = gdn_chunk_zig_src.replace(
-        'else if (use_dv8_smem)\n            MPP_HEADER ++ "#define WY_KERNEL 2\\n#define WY_FAST 1\\n#define WY_V6 1\\n#define WY_DV8_SMEM 1\\n"',
-        'else if (use_dv8_smem)\n            MPP_HEADER ++ "#define WY_KERNEL 2\\n#define WY_FAST 1\\n#define WY_V6 1\\n#define WY_DV8_SMEM 0\\n"',
-        1,
-    )
-    assert mut_chunk != gdn_chunk_zig_src
-    try:
-        verify_gdn_rules_against_v1_texts(epilogue_zig_src, mut_chunk, rows, "<epilogue>", "<mutated-gdn-chunk-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS gdn_wy_state_out WY_DV8_SMEM mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: gdn_wy_state_out WY_DV8_SMEM mutant was NOT caught!")
-
-    mut_prep_chunk = gdn_chunk_zig_src.replace(
-        'else if (nax and v6)\n        MPP_HEADER ++ "#define WY_KERNEL 1\\n#define PREWORK 1\\n#define WY_PREP_NAX 1\\n#define WY_FAST 1\\n#define WY_V6 1\\n"',
-        'else if (nax and v6)\n        MPP_HEADER ++ "#define WY_KERNEL 1\\n#define PREWORK 1\\n#define WY_PREP_NAX 1\\n#define WY_FAST 1\\n#define WY_V6 0\\n"',
-        1,
-    )
-    assert mut_prep_chunk != gdn_chunk_zig_src
-    try:
-        verify_gdn_rules_against_v1_texts(epilogue_zig_src, mut_prep_chunk, rows, "<epilogue>", "<mutated-gdn-prep-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS gdn_wy_prep WY_V6 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: gdn_wy_prep WY_V6 mutant was NOT caught!")
-
     # Negative test 2c-gdn (pre-parse): edit M on tnx_gdn_norm_gate_quant_prefill and S on wy_prep_v6!
     ngq_mut_lines = list(det_lines)
     ngq_idx = next(i for i, ln in enumerate(ngq_mut_lines) if i >= 2 and "tnx_gdn_norm_gate_quant_prefill" in ln and "c1:16=[1,1279,32,128]" in ln)
@@ -6408,16 +6104,7 @@ def run_negative_self_tests(
     else:
         raise RuntimeError("FAIL: pre-parse gdn_rot_and_ab M mutant was NOT caught!")
 
-    # Negative test 2c-router-sort: verify hint4l hybrid v1 define mutant + router_softmax_gate b1 mutant + hybrid pairs mutant!
-    mut_hyb_zig = hint4l_moe_zig_src.replace("#define EMIT_HOT 1\\n", "#define EMIT_HOT 0\\n", 1)
-    assert mut_hyb_zig != hint4l_moe_zig_src
-    try:
-        verify_group_small_m_hybrid_rules_against_v1_text(mut_hyb_zig, rows, "<mutated-hint4l-moe-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS group_small_m_hybrid EMIT_HOT mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: group_small_m_hybrid EMIT_HOT mutant was NOT caught!")
-
+    # Negative test 2c-router-sort: verify router_softmax_gate M mutant + hybrid pairs mutant!
     rsg_mut_lines = list(det_lines)
     rsg_idx = next(i for i, ln in enumerate(rsg_mut_lines) if i >= 2 and "mlxserve_moe_router_softmax_gate" in ln and "\t256\t12\t1\t" in ln)
     rsg_mut_lines[rsg_idx] = rsg_mut_lines[rsg_idx].replace("\t256\t12\t1\t", "\t256\t4\t1\t", 1)
@@ -6459,63 +6146,6 @@ def run_negative_self_tests(
     if map_v2_graph(GROUP_SMALL_M_HYBRID_BASE, None, group_small_m_hybrid=bad_hyb, sizes=sizes) is not None:
         raise RuntimeError("FAIL: map_v2_graph accepted unsupported hybrid T_HOT=8")
     print("[self-test] PASS map_v2_graph negative specs rejected (NORM=0, TG=128, NK=6, GK=1024, TOUT=float16, T_HOT=8)")
-
-    # Negative test 1k (non-circular): mutate FUSED_MOE_MODE 35 -> 36, MODE 9 -> 10, and PAR_SINGLE_PASS 1 -> 0!
-    mut_ri8 = fused_zig_src.replace('"#define FUSED_MOE_MODE 35\\n" ++ MPP_HEADER', '"#define FUSED_MOE_MODE 36\\n" ++ MPP_HEADER', 1)
-    assert mut_ri8 != fused_zig_src
-    try:
-        verify_prefill_router_sort_rules_against_v1_texts(mut_ri8, hint4l_zig_src, rows, "<mutated-ri8-zig>", "<hint4l>")
-    except ValueError as exc:
-        print(f"[self-test] PASS prefill_router_i8 MODE 35 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: prefill_router_i8 MODE 35 mutant was NOT caught!")
-
-    mut_b256 = fused_zig_src.replace('else\n        "#define FUSED_MOE_MODE 9\\n";', 'else\n        "#define FUSED_MOE_MODE 10\\n";', 1)
-    assert mut_b256 != fused_zig_src
-    try:
-        verify_prefill_router_sort_rules_against_v1_texts(mut_b256, hint4l_zig_src, rows, "<mutated-b256-zig>", "<hint4l>")
-    except ValueError as exc:
-        print(f"[self-test] PASS route_b256 MODE 9 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: route_b256 MODE 9 mutant was NOT caught!")
-
-    mut_par = hint4l_zig_src.replace("#define PAR_SINGLE_PASS 1\\n", "#define PAR_SINGLE_PASS 0\\n", 1)
-    assert mut_par != hint4l_zig_src
-    try:
-        verify_prefill_router_sort_rules_against_v1_texts(fused_zig_src, mut_par, rows, "<fused>", "<mutated-par-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS route_par PAR_SINGLE_PASS mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: route_par PAR_SINGLE_PASS mutant was NOT caught!")
-
-    # Negative test 1l (non-circular): mutate HC_MODE 18 -> 19 and FROM_H 1 -> 0 in src/qwen4/hc.zig!
-    mut_hc_l1 = hc_zig_src.replace('"#define HC_MODE 18\\n#define HC_WITH_WRITE 1\\n"', '"#define HC_MODE 19\\n#define HC_WITH_WRITE 1\\n"', 1)
-    assert mut_hc_l1 != hc_zig_src
-    try:
-        verify_hc_rules_against_v1_text(mut_hc_l1, rows, "<mutated-hc-l1-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS hc_l1_fast HC_MODE mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: hc_l1_fast HC_MODE mutant was NOT caught!")
-
-    mut_hc_um = hc_zig_src.replace('MPP_HEADER ++ "\\n#define HC_MODE 6\\n#define FROM_H 1\\n"', 'MPP_HEADER ++ "\\n#define HC_MODE 6\\n#define FROM_H 0\\n"', 1)
-    assert mut_hc_um != hc_zig_src
-    try:
-        verify_hc_rules_against_v1_text(mut_hc_um, rows, "<mutated-hc-upmix-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS hc_up_mix FROM_H mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: hc_up_mix FROM_H mutant was NOT caught!")
-
-    # Negative test 1m (non-circular): mutate PLE_MODE 5 HAS_WRITE 1 -> 0 in src/qwen4/ple.zig!
-    mut_ple = ple_zig_src.replace('"#define PLE_MODE 5\\n#define HAS_WRITE 1\\n#define HAS_PREV 0\\n"', '"#define PLE_MODE 5\\n#define HAS_WRITE 0\\n#define HAS_PREV 0\\n"', 1)
-    assert mut_ple != ple_zig_src
-    try:
-        verify_ple_rules_against_v1_text(mut_ple, rows, "<mutated-ple-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS ple_layer2 HAS_WRITE mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: ple_layer2 HAS_WRITE mutant was NOT caught!")
 
     # Negative test 2c-prefill-router-sort (pre-parse): mutate M on L132, b1 on L160 scan, and P on L314!
     pr_mut_lines = list(det_lines)
@@ -6579,25 +6209,6 @@ def run_negative_self_tests(
     else:
         raise RuntimeError("FAIL: pre-parse hc_prefill_down M mutant was NOT caught!")
 
-    # Negative test 1l (non-circular): mutate QUANT_FAST 1 -> 9 in src/root.zig and RQ_FAST 2 -> 9 in hint8_moe_fused.zig!
-    mut_root_qf = root_zig_src.replace('1 => "#define QUANT_FAST 1\\n" ++ w8a8.HEADER,', '1 => "#define QUANT_FAST 9\\n" ++ w8a8.HEADER,', 1)
-    assert mut_root_qf != root_zig_src
-    try:
-        verify_quant_rot_rules_against_v1_texts(zig_src, mut_root_qf, fused_zig_src, rows, "<gemv>", "<mut-root>", "<fused>")
-    except ValueError as exc:
-        print(f"[self-test] PASS quant_rot QUANT_FAST mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: quant_rot QUANT_FAST mutant was NOT caught!")
-
-    mut_moe_rq = fused_zig_src.replace('SIGN_LUT_HEADER ++ "#define FUSED_MOE_MODE 26\\n#define RQ_FAST 2\\n"', 'SIGN_LUT_HEADER ++ "#define FUSED_MOE_MODE 26\\n#define RQ_FAST 9\\n"')
-    assert mut_moe_rq != fused_zig_src
-    try:
-        verify_quant_rot_rules_against_v1_texts(zig_src, root_zig_src, mut_moe_rq, rows, "<gemv>", "<root>", "<mut-fused>")
-    except ValueError as exc:
-        print(f"[self-test] PASS quant_rot RQ_FAST mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: quant_rot RQ_FAST mutant was NOT caught!")
-
     # Negative test 2c-qr (pre-parse): mutate M in raw detail TSV on quant_b256_fast (L128) while keeping grid valid -> caught by output buffer bucket check!
     qr_mut = list(det_lines)
     qr_idx = next(i for i, ln in enumerate(qr_mut) if i >= 2 and "turbonax_quant_fast_bf16" in ln and "c1:8=[1279,2048]" in ln)
@@ -6610,75 +6221,6 @@ def run_negative_self_tests(
         print(f"[self-test] PASS pre-parse quant_b256_fast M mutant caught by buf bucket check: {exc.args[0]}")
     else:
         raise RuntimeError("FAIL: pre-parse quant_b256_fast M mutant was NOT caught!")
-
-    # Negative test 1m (non-circular): mutate DET5 build_table MODE 46 and finalize DET_I32_MODE 5 in hint8_moe_fused.zig!
-    mut_det5_bt = fused_zig_src.replace(
-        '"#define FUSED_MOE_MODE 46\\n#include <metal_atomic>\\n"',
-        '"#define FUSED_MOE_MODE 47\\n#include <metal_atomic>\\n"',
-        1,
-    )
-    assert mut_det5_bt != fused_zig_src
-    try:
-        verify_moe_det5_rules_against_v1_text(mut_det5_bt, rows, "<mutated-det5-bt-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS det5_build_table MODE 46 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: det5_build_table MODE 46 mutant was NOT caught!")
-
-    mut_det5_fin = fused_zig_src.replace(
-        '"#define FUSED_MOE_MODE 45\\n#define DET_I32_MODE 5\\n#define WITH_SHARED 1\\n"',
-        '"#define FUSED_MOE_MODE 45\\n#define DET_I32_MODE 4\\n#define WITH_SHARED 1\\n"',
-        1,
-    )
-    assert mut_det5_fin != fused_zig_src
-    try:
-        verify_moe_det5_rules_against_v1_text(mut_det5_fin, rows, "<mutated-det5-fin-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS det5_fin DET_I32_MODE 5 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: det5_fin DET_I32_MODE 5 mutant was NOT caught!")
-
-    # Negative test 1n (non-circular): mutate HINT4L decode S1 & S2 defines in src/hint4l/moe.zig and decode_1disp in epilogue.zig!
-    mut_h4_s1 = hint4l_zig_src.replace(
-        '"#define HINT4_MOE_MODE 15\\n#define HINT4_N_LUT 16\\n#define WITH_SHARED_S1 1\\n#define FAST_ROWS_SG 2\\n"',
-        '"#define HINT4_MOE_MODE 16\\n#define HINT4_N_LUT 16\\n#define WITH_SHARED_S1 1\\n#define FAST_ROWS_SG 2\\n"',
-        1,
-    )
-    assert mut_h4_s1 != hint4l_zig_src
-    try:
-        verify_hint4l_decode_rules_against_v1_text(mut_h4_s1, rows, "<mutated-h4-s1-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS hint4l_decode S1 MODE 15 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: hint4l_decode S1 MODE 15 mutant was NOT caught!")
-
-    mut_h4_s2 = hint4l_zig_src.replace(
-        '"#define HINT4_MOE_MODE 3\\n#define HINT4_N_LUT 16\\n#define WITH_SHARED 2\\n" ++ LUT_HEADER',
-        '"#define HINT4_MOE_MODE 3\\n#define HINT4_N_LUT 16\\n#define WITH_SHARED 1\\n" ++ LUT_HEADER',
-        1,
-    )
-    assert mut_h4_s2 != hint4l_zig_src
-    try:
-        verify_hint4l_decode_rules_against_v1_text(mut_h4_s2, rows, "<mutated-h4-s2-zig>")
-    except ValueError as exc:
-        print(f"[self-test] PASS hint4l_decode S2 WITH_SHARED 2 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: hint4l_decode S2 WITH_SHARED 2 mutant was NOT caught!")
-
-    epi_src = v1_epilogue_zig_path.read_text(encoding="utf-8")
-    gdn_chk_src = v1_gdn_chunk_zig_path.read_text(encoding="utf-8")
-    mut_d1d = epi_src.replace(
-        'SIGN_LUT_HEADER ++ "#define EPI_MODE 11\\n#define FUSE_AB 0\\n#define STATE_OUT 1\\n"',
-        'SIGN_LUT_HEADER ++ "#define EPI_MODE 11\\n#define FUSE_AB 0\\n#define STATE_OUT 2\\n"',
-        1,
-    )
-    assert mut_d1d != epi_src
-    try:
-        verify_gdn_rules_against_v1_texts(mut_d1d, gdn_chk_src, rows, "<mutated-epi-d1d>", "<gdn-chunk>")
-    except ValueError as exc:
-        print(f"[self-test] PASS gdn_decode_1disp STATE_OUT 1 mutant caught vs v1 zig: {exc.args[0].splitlines()[0]}")
-    else:
-        raise RuntimeError("FAIL: gdn_decode_1disp STATE_OUT 1 mutant was NOT caught!")
 
     # Negative test 2c-det5 (pre-parse): mutate b3 on L154 build_table and M on L158 fin_det5_shared!
     bt_mut = list(det_lines)
@@ -6748,66 +6290,6 @@ def main() -> int:
         help="Output generated Zig table path",
     )
     ap.add_argument(
-        "--v1-zig",
-        type=pathlib.Path,
-        default=pathlib.Path("src/w8a8/hint8_gemv.zig"),
-        help="Verbatim v1 host dispatch source for define rule cross-check",
-    )
-    ap.add_argument(
-        "--v1-metal",
-        type=pathlib.Path,
-        default=pathlib.Path("src/w8a8/hint8_gemv.metal"),
-        help="Verbatim v1 Metal shader source for #ifndef default cross-check",
-    )
-    ap.add_argument(
-        "--v1-fused-zig",
-        type=pathlib.Path,
-        default=pathlib.Path("src/w8a8/hint8_moe_fused.zig"),
-        help="Verbatim v1 MoE fused host dispatch source for swiglu_rot and sum_topk define cross-check",
-    )
-    ap.add_argument(
-        "--v1-qsa-zig",
-        type=pathlib.Path,
-        default=pathlib.Path("src/attention/qsa.zig"),
-        help="Verbatim v1 QSA host dispatch source for QSA_KERNEL and QSA_HEADER_* cross-check",
-    )
-    ap.add_argument(
-        "--v1-hint4l-moe-zig",
-        type=pathlib.Path,
-        default=pathlib.Path("src/hint4l/moe.zig"),
-        help="Verbatim v1 HINT4L MoE host dispatch source for hybrid and route_par define cross-check",
-    )
-    ap.add_argument(
-        "--v1-epilogue-zig",
-        type=pathlib.Path,
-        default=pathlib.Path("src/qwen4/epilogue.zig"),
-        help="Verbatim v1 GDN epilogue host dispatch source for rot_and_ab and ngq define cross-check",
-    )
-    ap.add_argument(
-        "--v1-gdn-chunk-zig",
-        type=pathlib.Path,
-        default=pathlib.Path("src/qwen4/gdn_chunk.zig"),
-        help="Verbatim v1 GDN chunk host dispatch source for wy_prep and wy_state_out define cross-check",
-    )
-    ap.add_argument(
-        "--v1-hc-zig",
-        type=pathlib.Path,
-        default=pathlib.Path("src/qwen4/hc.zig"),
-        help="Verbatim v1 HC host dispatch source for HC_MODE 5/6/15/17/18 define cross-check",
-    )
-    ap.add_argument(
-        "--v1-ple-zig",
-        type=pathlib.Path,
-        default=pathlib.Path("src/qwen4/ple.zig"),
-        help="Verbatim v1 PLE host dispatch source for PLE_MODE 1/2/5 define cross-check",
-    )
-    ap.add_argument(
-        "--v1-root-zig",
-        type=pathlib.Path,
-        default=pathlib.Path("src/root.zig"),
-        help="Verbatim v1 root host dispatch source for turbonax_quant_* define cross-check",
-    )
-    ap.add_argument(
         "--graphs-zig",
         type=pathlib.Path,
         default=pathlib.Path("groups/nax_int8/src/graphs.zig"),
@@ -6845,35 +6327,12 @@ def main() -> int:
 
     sizes = read_v2_supported_sizes(args.graphs_zig, args.qsa_graphs_zig, args.gdn_graphs_zig, args.hc_graphs_zig)
     runs_hdr, expected_unique, rows = parse_recording(args.detail, args.tsv, sizes)
-    verify_define_rules_against_v1_zig(
-        args.v1_zig,
-        args.v1_metal,
-        args.v1_fused_zig,
-        args.v1_qsa_zig,
-        args.v1_hint4l_moe_zig,
-        args.v1_epilogue_zig,
-        args.v1_gdn_chunk_zig,
-        args.v1_hc_zig,
-        args.v1_ple_zig,
-        args.v1_root_zig,
-        rows,
-    )
     rendered = render_zig(runs_hdr, expected_unique, sizes, rows)
 
     if args.self_test:
         run_negative_self_tests(
             args.detail,
             args.tsv,
-            args.v1_zig,
-            args.v1_metal,
-            args.v1_fused_zig,
-            args.v1_qsa_zig,
-            args.v1_hint4l_moe_zig,
-            args.v1_epilogue_zig,
-            args.v1_gdn_chunk_zig,
-            args.v1_hc_zig,
-            args.v1_ple_zig,
-            args.v1_root_zig,
             sizes,
             rows,
             rendered,

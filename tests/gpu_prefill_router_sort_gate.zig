@@ -49,8 +49,8 @@ const fusion_gen = @import("turbonax_fusion_generated");
 const table = @import("generated_served_dispatch_table.zig");
 const harness = @import("gpu_gate_harness.zig");
 
-const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
-const v1_hint4l_moe_src = @embedFile("v1_hint4l_moe_metal");
+const v1_hint8_moe_fused_src = @embedFile("ref/v1/w8a8/hint8_moe_fused.metal");
+const v1_hint4l_moe_src = @embedFile("ref/v1/hint4l/moe.metal");
 const v1_mpp_header = @embedFile("v1_mpp_metal");
 
 const GuardedTensor = harness.GuardedTensor;

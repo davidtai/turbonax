@@ -77,7 +77,7 @@ same int8 units, and a model can hold a HINT8 trunk beside HINT4 experts.
 K in int32 and applies the scales once. But one large region of a row then sets the scale for the whole row. `B256F`
 stores 4 bytes per 256 values, which is 0.125 bits per weight, and the kernel does one f32 fold per block. In
 exchange, a large value changes the scale of its own block only. The oracle's test `caseUneven`
-(`src/w8a8/w8a8_block_f64.zig:812`) uses rows in which one 256-value region is 3 times larger than the rest. On them,
+(`tests/ref/w8a8_block_f64.zig:812`) uses rows in which one 256-value region is 3 times larger than the rest. On them,
 the `B256F` error is at least 1.65 times smaller than the `RF` error. HINT4 needs a block scale, because its table
 levels are in the units of that scale.
 
@@ -206,7 +206,7 @@ order of the adds. [integer-math.md](integer-math.md) describes each technique w
 | PLE | Qwen4's per-layer embedding. |
 | Prism packs | The code's name for packs whose linears hold 2-bit MLX affine codes, such as the Bonsai packs; `qmm_int8` and `qmv_nax2` serve them. |
 | Bonsai packs | The 2-bit packs that Layr-Labs' `mlxfast-bonsai2-27b-engine` serves; `qmm_int8` and `qmv_nax2` follow parts of that engine ([NOTICE](../NOTICE)). |
-| DiT | A diffusion transformer. The media DiTs are the diffusion models that mlx-serve serves, and `src/dit/int8_attn.zig` holds their int8 attention. |
+| DiT | A diffusion transformer. The media DiTs are the diffusion models that mlx-serve serves, and `groups/attn/` holds their int8 attention. |
 | MTPLX, oMLX, TensorFold | Open-source projects. mlx-serve ported some of their Metal kernels, and TurboNAX now holds those ports; [NOTICE](../NOTICE) lists the files from each. |
 | GPTQ, YAQA | Two rounding methods that use second-order statistics of the calibration data; the quantizer in `tools/quantize/` uses GPTQ by default. |
 
@@ -216,8 +216,8 @@ The old specification path [int8-formats.md](int8-formats.md) now points to the 
 
 | Path | What it holds | Page |
 |---|---|---|
-| `src/root.zig` | The entry points, the shape limits, the kernel cache, the machine key, and the module exports | [kernels/dense-gemm.md](kernels/dense-gemm.md) |
-| `src/tune.zig` | The tuning tables, their choice rule and the candidate configs | repository [README](../README.md#the-tuning-table) |
-| `src/digests.txt`, `src/digests.zig` | The sha256 of every .metal file and its test | repository [README](../README.md#tests) |
+| `groups/` | Composable Metal 4.0 kernel-group DAGs, contracts, and dispatchers (`nax_int8`, `nax_bf16`, `dense_int8`, `qsa`, `gdn`, `hc`, `quant`, `dflash2`, `gemm_gather`, `attn`) | [kernels/README.md](kernels/README.md) |
+| `groups/dense_int8/src/tune.zig` | The tuning tables, their choice rule and the candidate configs | repository [README](../README.md#the-tuning-table) |
+| `tests/mlx_attribution_test.zig`, `tests/v1_reference_test.zig` | Single-owner MLX attribution guard and frozen v1 reference integrity checks | repository [README](../README.md#tests) |
 | `tools/quantize/` | The HINT4 quantizer, which also writes the HINT8 trunk and HINT8 expert banks | [tools/quantize/README.md](../tools/quantize/README.md), [formats/hint4.md](formats/hint4.md#the-quantizer) |
-| `src/suite.zig`, `src/tests.zig`, `src/host.zig`, `src/arrays.zig` | The v1 tests as functions, the v1 GPU test root, and the CPU references and operands (MLX-free pack tests live in `groups/quant/src/pack/`) | repository [README](../README.md#tests) |
+| `tests/ref/` | Pure-Zig float64 format oracles and refusal helpers (legacy v1 `src/` lives on tag `v1.0.0`) | repository [README](../README.md#tests) |

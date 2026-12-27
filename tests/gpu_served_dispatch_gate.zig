@@ -38,8 +38,8 @@ const coop_b256_gate = @import("gpu_moe_coop_b256_gate.zig");
 const pr13_attn_ple_gate = @import("gpu_pr13_attn_ple_gate.zig");
 const harness = @import("gpu_gate_harness.zig");
 const table = @import("generated_served_dispatch_table.zig");
-const v1_hint8_gemv_src = @embedFile("v1_hint8_gemv_metal");
-const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
+const v1_hint8_gemv_src = @embedFile("ref/v1/w8a8/hint8_gemv.metal");
+const v1_hint8_moe_fused_src = @embedFile("ref/v1/w8a8/hint8_moe_fused.metal");
 const v1_sign_lut = @import("v1_sign_lut");
 
 const SENTINEL_V1: u16 = 0x5A5A;

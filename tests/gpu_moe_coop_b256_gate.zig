@@ -20,7 +20,7 @@ const allocGuardedTensor = harness.allocGuardedTensor;
 const f32ToBf16Bits = harness.f32ToBf16Bits;
 const splitmix64 = harness.splitmix64;
 
-const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
+const v1_hint8_moe_fused_src = @embedFile("ref/v1/w8a8/hint8_moe_fused.metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
 
 const K_DIM: usize = coop.K_DIM; // 2048

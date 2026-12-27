@@ -1,5 +1,5 @@
-# Runs TurboNAX's non-GPU CI checks on Ubuntu Linux (served-dispatch table check/self-test, host v1/v2 unit tests
-# including fusion codegen + zero-atomic_float guard, and compile-only v1 suite-check over the pinned kit).
+# Runs TurboNAX's non-GPU CI checks on Ubuntu Linux (served-dispatch table check/self-test, host v2 unit tests
+# including fusion codegen + zero-atomic_float guard + attribution/v1-ref checks, and GPU gate compile checks).
 # Metal 4.0 AIR checks and live GPU parity/speed gates (with `-Dmicrobench=<dir>`) run on macOS runners before merge.
 name: suite-check
 
@@ -42,13 +42,12 @@ jobs:
           tar xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/zig-x86_64-linux-$ZIG_VERSION" >> "$GITHUB_PATH"
       - run: test "$(zig version)" = "$ZIG_VERSION"
-      - name: Table check, host tests and v1 suite check
+      - name: Table check and host tests
         if: matrix.part == 'tests'
         run: |
           set -euo pipefail
           python3 scripts/gen_served_dispatch_table.py --check --self-test
           zig build test --summary all
-          zig build suite-check -Dsuite --summary all
       - name: Cached checks see a changed source tree
         if: matrix.part == 'dir-watch'
         run: bash scripts/test-build-dir-watch.sh

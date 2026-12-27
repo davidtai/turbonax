@@ -15,9 +15,9 @@ const nax_int8 = @import("turbonax_nax_int8");
 const sign_lut = @import("v1_sign_lut");
 
 const v1_mpp = @embedFile("v1_mpp_metal");
-const v1_hint8_moe = @embedFile("v1_hint8_moe_metal");
-const v1_hint8_gemv = @embedFile("v1_hint8_gemv_metal");
-const v1_hint8_decode = @embedFile("v1_hint8_decode_metal");
+const v1_hint8_moe = @embedFile("ref/v1/w8a8/hint8_moe.metal");
+const v1_hint8_gemv = @embedFile("ref/v1/w8a8/hint8_gemv.metal");
+const v1_hint8_decode = @embedFile("ref/v1/w8a8/hint8_decode.metal");
 
 const CompiledV1 = struct {
     gen: qmlx.custom_kernel.GeneratedKernel,

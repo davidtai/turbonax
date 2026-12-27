@@ -812,8 +812,6 @@ test "dense_int8/graphs: all graphs validate comptime ABI layout" {
             3
         else if (std.mem.startsWith(u8, rid, "dense_splitk_reduce_f32_"))
             2
-        else if (std.mem.startsWith(u8, rid, "dense_i8_narrow_rf_m3_"))
-            9
         else if (std.mem.startsWith(u8, rid, "dense_gemm_bf16_") or std.mem.endsWith(u8, rid, "_sp"))
             3
         else

@@ -1,6 +1,6 @@
 # nax_int8_epilogues
 
-This header holds store and epilogue hooks for the INT8 NAX cores, in namespace `qs_hooks`. It has no core. `NaxStoreBf16` rounds the FP32 accumulator to BF16 and writes it, as a full cooperative-tensor tile store, a bounds-checked element store, or a single GEMV element. It is the only struct here that a graph names. The file also defines a row-scaled store, residual-add and bias-add stores, a split-K partials store with its reduce loader, and the paired SwiGLU + FWHT256 + INT8 quantize store; none of these has a graph node.
+This header holds store and epilogue hooks for the INT8 NAX cores, in namespace `qs_hooks`. It has no core. `NaxStoreBf16` rounds the FP32 accumulator to BF16 and writes it, as a full cooperative-tensor tile store, a bounds-checked element store, or a single GEMV element. It is the only struct here that a graph names. The file also defines a row-scaled store, residual-add and bias-add stores, and a split-K partials store with its reduce loader; none of these has a graph node.
 
 ## Graphs and cores that include it
 
@@ -39,26 +39,23 @@ The four MoE scatter graphs use `NaxInt8MoeDetI32OvfFlags` and `NaxInt8MoeDet5Ov
 | `NaxBiasAddStoreBf16` | `bias`, `y_out` | BF16 | `[N]`, `[M, N]` | `y = bf16(acc + float(bias[n]))`. |
 | `NaxStoreSplitKPartials` | `y_part` | FP32 | `[SPLIT * M, N]` | Slice `ks` starts at `ks * M * N`. |
 | `SplitKReduceLoader` | `part_in`, `split_k` | FP32, u32 | `[split_k, row_len]` | Host `apply` only; sums slices `0 .. split_k - 1` in order. |
-| `NaxSwigluFwhtScale` | `act_s`, `floor_s` | FP32 | per row | Host `apply` only. |
-| `NaxSwigluFwhtQuantStore` | `act_q`, `act_s`, `floor_s` | INT8, FP32, FP32 | `[M, INTER]`, `[INTER/256, M]` | Paired gate/up store: SwiGLU, sign flip, `fwht256_in_reg`, per-256 INT8 quantize. |
 
 ## Parts that can be swapped
 
-Each struct is one choice for the `store` slot. `store_tile<BM, BN, CAP>(op, a0, b0, acc, rn_pack, hm, all_held, over, b, M, N, m0, n0, rows, cols, ks)` serves the single-weight `NaxMatmulCore` body and `NaxInt8MoeCore`; `store_tile<CAP>(ct_c, acc, hm, all_held, over, b, M, N, m0, n0)` serves the narrow body and `NaxW8a16Core`; `store_gemv_elem(b, m, n, N, val)` serves GEMV cores; `store_paired_tile<BM, NSG, CAP>(...)` serves the paired body. Which struct has which method:
+Each struct is one choice for the `store` slot. `store_tile<BM, BN, CAP>(op, a0, b0, acc, rn_pack, hm, all_held, over, b, M, N, m0, n0, rows, cols, ks)` serves the single-weight `NaxMatmulCore` body and `NaxInt8MoeCore`; `store_tile<CAP>(ct_c, acc, hm, all_held, over, b, M, N, m0, n0)` serves the narrow body and `NaxW8a16Core`; `store_gemv_elem(b, m, n, N, val)` serves GEMV cores. Which struct has which method:
 
-| Struct | `store_tile<BM,BN,CAP>` | `store_tile<CAP>` | `store_gemv_elem` | `store_paired_tile` |
-|---|---|---|---|---|
-| `NaxStoreBf16` | yes | yes | yes | |
-| `NaxRowScaleStoreBf16` | yes | | | |
-| `NaxResidualAddStoreBf16`, `NaxBiasAddStoreBf16` | yes | yes | yes | |
-| `NaxStoreSplitKPartials` | yes | | | |
-| `NaxSwigluFwhtQuantStore` | | | | yes |
+| Struct | `store_tile<BM,BN,CAP>` | `store_tile<CAP>` | `store_gemv_elem` |
+|---|---|---|---|
+| `NaxStoreBf16` | yes | yes | yes |
+| `NaxRowScaleStoreBf16` | yes | | |
+| `NaxResidualAddStoreBf16`, `NaxBiasAddStoreBf16` | yes | yes | yes |
+| `NaxStoreSplitKPartials` | yes | | |
 
 The list of choices is the `node_*` declarations in `groups/nax_int8/src/generic_graphs.zig`.
 
 ## Used by
 
-No launch of its own. In `NaxStoreBf16::store_tile<BM, BN, CAP>`, a full tile (`rows == BM && cols == BN`) is stored through a `bfloat` destination cooperative tensor and `dT.store(tC)`. A partial tile is written element by element with `m < M && n < N`. `store_tile<CAP>` writes element by element from `ct_c` indices with the same bounds check. `store_gemv_elem` writes without a bounds check; the GEMV core checks `n_row < N` and `m < M`. `NaxSwigluFwhtQuantStore::store_paired_tile` uses `BM / min(NSG, BM)` passes through `OT_ROWS * 256` FP32 values of the core's threadgroup buffer with barriers.
+No launch of its own. In `NaxStoreBf16::store_tile<BM, BN, CAP>`, a full tile (`rows == BM && cols == BN`) is stored through a `bfloat` destination cooperative tensor and `dT.store(tC)`. A partial tile is written element by element with `m < M && n < N`. `store_tile<CAP>` writes element by element from `ct_c` indices with the same bounds check. `store_gemv_elem` writes without a bounds check; the GEMV core checks `n_row < N` and `m < M`.
 
 ## Callers
 
@@ -75,10 +72,9 @@ The other structs in this file: no caller outside tests in turbonax main 7ce9789
 ## Exactness
 
 - `NaxStoreBf16` rounds with `bfloat(acc)` (round to nearest even), the host `apply` with `qs_f32_to_bf16_rne`.
-- When the cooperative tensor holds more elements than `CAP` (`over`), the BF16 tile stores write qNaN (`0x7fc00000`) to the whole tile, so a wrong tile size fails loudly instead of leaving stale values. The `store_gemv_elem` methods have no `over` path. `NaxSwigluFwhtQuantStore` sets `acc_g` to qNaN and passes `over` to `block256_quant_scale`; its output is INT8, which cannot hold a NaN.
+- When the cooperative tensor holds more elements than `CAP` (`over`), the BF16 tile stores write qNaN (`0x7fc00000`) to the whole tile, so a wrong tile size fails loudly instead of leaving stale values. The `store_gemv_elem` methods have no `over` path.
 - `NaxResidualAddStoreBf16` and `NaxBiasAddStoreBf16` add in FP32 and round once. `NaxRowScaleStoreBf16` multiplies in FP32 and rounds once.
-- `NaxSwigluFwhtQuantStore::store_paired_tile` computes SiLU with `metal::fast::divide` and `metal::fast::exp`. That is fast-math by construction and would not match an `mlx_safe` reference. No graph uses it.
-- The math mode comes from the graph: `fast` for the six graphs that use `NaxStoreBf16` (default `math_mode` in `generic_graphs.GraphEntry`).
+- The math mode comes from the graph: `mlx_safe` for all graphs in `generic_graphs.GraphEntry`.
 
 ## Tests
 
@@ -89,7 +85,7 @@ The other structs in this file: no caller outside tests in turbonax main 7ce9789
 
 ## Limits
 
-- Only `NaxStoreBf16` has a graph node. `NaxRowScaleStoreBf16`, `NaxStoreSplitKPartials`, `SplitKReduceLoader`, `NaxSwigluFwhtScale`, `NaxSwigluFwhtQuantStore`, `NaxResidualAddStoreBf16` and `NaxBiasAddStoreBf16` are not named by any graph in turbonax or qwen4.
+- Only `NaxStoreBf16` has a graph node. `NaxRowScaleStoreBf16`, `NaxStoreSplitKPartials`, `SplitKReduceLoader`, `NaxResidualAddStoreBf16` and `NaxBiasAddStoreBf16` are not named by any graph in turbonax or qwen4.
 - `generic_dispatch` declares `EpilogueKind.residual_add` and `.bias_add`, but `encodeDense` and `encodeGemv` refuse any epilogue other than `.none` with `error.UnsupportedComposition`.
 - Output is BF16 only (`NaxStoreSplitKPartials` writes FP32 partials).
 - `rn_pack` packs the row in the high byte and the column in the low byte, so `BM` and `BN` must be at most 256.

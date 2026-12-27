@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Verify that adding, deleting, or editing files under `src/` or `groups/`
-# invalidates every cached build/test check in TurboNAX that walks those trees
-# (attribution, digests, no-float-atomics, fusion-gen/air-check, dispatch table)
+# Verify that adding, deleting, or editing files under `groups/`
+# invalidates every cached build/test check in TurboNAX that walks that tree
+# (attribution, no-float-atomics, fusion-gen/air-check, dispatch table)
 # without deleting `.zig-cache`.
 set -euo pipefail
 
@@ -26,7 +26,7 @@ cd "$WORK"
 zig build test
 zig build test --summary all > "$TMP_REAL/t0_warm.txt" 2>&1
 for step_pat in \
-  "run test digests.*cached" \
+  "run test mlx-attribution.*cached" \
   "run test turbonax-no-float-atomics-test.*cached" \
   "turbonax-fusion-gen.*cached"; do
   if ! grep -Eq "$step_pat" "$TMP_REAL/t0_warm.txt"; then
@@ -91,28 +91,20 @@ assert_test_fail() {
 # ── T1: Warm cache + add unlisted MLX .qkh.hpp under groups/ turns red ───────
 probe_mlx="$WORK/groups/nax_bf16/kernels/unlisted_mlx_probe.qkh.hpp"
 printf '// port of qmv_fast_impl with 0x00f0 mask\n' > "$probe_mlx"
-assert_test_fail "T1" "digests" "UnclassifiedMlxReference"
+assert_test_fail "T1" "mlx-attribution" "UnclassifiedMlxReference"
 rm -f "$probe_mlx"
 zig build test
 echo "PASS T1: warm cache caught added unlisted MLX kernel under groups/ and recovered on delete"
 
-# ── T2: Warm cache + add unlisted .metal under src/ turns digests red ────────
-probe_metal="$WORK/src/w8a8/unlisted_probe.metal"
-printf 'kernel void unlisted_probe() {}\n' > "$probe_metal"
-assert_test_fail "T2" "digests" "KernelFileUnlisted"
-rm -f "$probe_metal"
-zig build test
-echo "PASS T2: warm cache caught added unlisted .metal under src/ and recovered on delete"
-
-# ── T3: Warm cache + add atomic_float .qkh.hpp under groups/ turns red ───────
+# ── T2: Warm cache + add atomic_float .qkh.hpp under groups/ turns red ───────
 probe_atomic="$WORK/groups/nax_int8/kernels/bad_atomic_probe.qkh.hpp"
 printf 'struct Bad { atomic_float acc; };\n' > "$probe_atomic"
-assert_test_fail "T3" "turbonax-no-float-atomics-test" "NondeterministicFloatAtomicForbidden"
+assert_test_fail "T2" "turbonax-no-float-atomics-test" "NondeterministicFloatAtomicForbidden"
 rm -f "$probe_atomic"
 zig build test
-echo "PASS T3: warm cache caught added atomic_float kernel under groups/ and recovered on delete"
+echo "PASS T2: warm cache caught added atomic_float kernel under groups/ and recovered on delete"
 
-# ── T4: In-place edit invalidates attribution (and preserves cfg cache if on) ─
+# ── T3: In-place edit invalidates attribution (and preserves cfg cache if on) ─
 cfg_before_edit="$(zig build --print-configuration-path)"
 target_hdr="$WORK/groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp"
 cp "$target_hdr" "$TMP_REAL/loaders.orig"
@@ -121,39 +113,39 @@ case "$cfg_before_edit" in
   .zig-cache/c/*|*/.zig-cache/c/*)
     cfg_after_edit="$(zig build --print-configuration-path)"
     if [ "$cfg_before_edit" != "$cfg_after_edit" ]; then
-      echo "FAIL T4: in-place file edit unexpectedly invalidated configure cache ($cfg_before_edit vs $cfg_after_edit)" >&2
+      echo "FAIL T3: in-place file edit unexpectedly invalidated configure cache ($cfg_before_edit vs $cfg_after_edit)" >&2
       exit 1
     fi
     ;;
 esac
-assert_test_fail "T4" "digests" "MissingMlxAttributionHeader"
+assert_test_fail "T3" "mlx-attribution" "MissingMlxAttributionHeader"
 cp "$TMP_REAL/loaders.orig" "$target_hdr"
 zig build test
-echo "PASS T4: in-place header removal turned attribution red and recovered on restore"
+echo "PASS T3: in-place header removal turned attribution red and recovered on restore"
 
-# ── T5: Added/deleted files under groups/ & src/ flow into build graph ───────
+# ── T4: Added/deleted files under groups/ flow into build graph ──────────────
 probe_clean="$WORK/groups/nax_int8/kernels/probe_clean_unit.qkh.hpp"
-probe_src_zig="$WORK/src/probe_dispatch_watch.zig"
+probe_grp_zig="$WORK/groups/nax_int8/src/probe_dispatch_watch.zig"
 printf '// clean synthetic unit\n' > "$probe_clean"
-printf '// clean synthetic zig\n' > "$probe_src_zig"
+printf '// clean synthetic zig\n' > "$probe_grp_zig"
 zig build --print-configuration > "$TMP_REAL/cfg_add.zon"
 if ! grep -Fq "groups/nax_int8/kernels/probe_clean_unit.qkh.hpp" "$TMP_REAL/cfg_add.zon"; then
-  echo "FAIL T5: added .qkh.hpp missing from turbonax-fusion-gen configuration" >&2
+  echo "FAIL T4: added .qkh.hpp missing from turbonax-fusion-gen configuration" >&2
   exit 1
 fi
-if ! grep -Fq "src/probe_dispatch_watch.zig" "$TMP_REAL/cfg_add.zon"; then
-  echo "FAIL T5: added .zig missing from served-dispatch table check configuration" >&2
+if ! grep -Fq "groups/nax_int8/src/probe_dispatch_watch.zig" "$TMP_REAL/cfg_add.zon"; then
+  echo "FAIL T4: added .zig missing from served-dispatch table check configuration" >&2
   exit 1
 fi
-rm -f "$probe_clean" "$probe_src_zig"
+rm -f "$probe_clean" "$probe_grp_zig"
 zig build --print-configuration > "$TMP_REAL/cfg_del.zon"
 if grep -Fq "probe_clean_unit.qkh.hpp" "$TMP_REAL/cfg_del.zon"; then
-  echo "FAIL T5: deleted .qkh.hpp retained in configuration" >&2
+  echo "FAIL T4: deleted .qkh.hpp retained in configuration" >&2
   exit 1
 fi
 if grep -Fq "probe_dispatch_watch.zig" "$TMP_REAL/cfg_del.zon"; then
-  echo "FAIL T5: deleted .zig retained in configuration" >&2
+  echo "FAIL T4: deleted .zig retained in configuration" >&2
   exit 1
 fi
-echo "PASS T5: added/deleted files updated turbonax-fusion-gen and dispatch-table configuration"
+echo "PASS T4: added/deleted files updated turbonax-fusion-gen and dispatch-table configuration"
 echo "turbonax test-build-dir-watch: ALL CHECKS PASSED"

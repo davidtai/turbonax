@@ -22,7 +22,7 @@ const qmlx = @import("quickmlx");
 const qsa = @import("turbonax_qsa");
 const harness = @import("gpu_gate_harness.zig");
 
-const v1_qsa_src = @embedFile("v1_qsa_metal");
+const v1_qsa_src = @embedFile("ref/v1/attention/qsa.metal");
 const qsa_146_positive_control_src = @embedFile("qs_kernel_h") ++ "\n" ++ @embedFile("qsa_146_positive_control_metal");
 
 const allocGuardedTensor = harness.allocGuardedTensor;

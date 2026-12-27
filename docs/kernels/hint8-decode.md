@@ -80,14 +80,14 @@ and Q2 forms.
 
 | Function | Location |
 |---|---|
-| `rotateHint8`, `rotateHint8XWithDtype`, `rotateHint8X` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
-| `resolveRowBBlk` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
-| `gemvHint8PreRotatedWithOptsNsg`, `gemvHint8PreRotated`, `gemvHint8` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
-| `gemvHint8PreRotatedMulti3` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
-| `gemvHint8PreRotatedWithPipe`, `gemvHint8Fused` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
-| `gemvHint8BlockArgmax`, `gemvQ4G64TopK`, `gemvQ2G64Top32RerankHint8` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
-| `gemvHint8SwigluRotInput` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
-| `gemvQ4G64PreRotated` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
-| `gemvHint8W8a16HwPreRotated` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
-| `gemvW8a16B256PreRotated`, `gemvW8a16B256` | [`src/w8a8/hint8_w8a16_b256.zig`](../../src/w8a8/hint8_w8a16_b256.zig) |
-| `q2Pass1Scan`, `q2Top32RerankPass2`, `greedyArgmaxQ2G64Fast` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
+| `rotateHint8`, `rotateHint8XWithDtype`, `rotateHint8X` | `src/w8a8/hint8_gemv.zig` |
+| `resolveRowBBlk` | `src/w8a8/hint8_gemv.zig` |
+| `gemvHint8PreRotatedWithOptsNsg`, `gemvHint8PreRotated`, `gemvHint8` | `src/w8a8/hint8_gemv.zig` |
+| `gemvHint8PreRotatedMulti3` | `src/w8a8/hint8_gemv.zig` |
+| `gemvHint8PreRotatedWithPipe`, `gemvHint8Fused` | `src/w8a8/hint8_decode.zig` |
+| `gemvHint8BlockArgmax`, `gemvQ4G64TopK`, `gemvQ2G64Top32RerankHint8` | `src/w8a8/hint8_decode.zig` |
+| `gemvHint8SwigluRotInput` | `src/w8a8/hint8_decode.zig` |
+| `gemvQ4G64PreRotated` | `src/w8a8/hint8_decode.zig` |
+| `gemvHint8W8a16HwPreRotated` | `src/w8a8/hint8_decode.zig` |
+| `gemvW8a16B256PreRotated`, `gemvW8a16B256` | `src/w8a8/hint8_w8a16_b256.zig` |
+| `q2Pass1Scan`, `q2Top32RerankPass2`, `greedyArgmaxQ2G64Fast` | `src/w8a8/hint8_decode.zig` |

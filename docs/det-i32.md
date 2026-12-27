@@ -53,7 +53,7 @@ part goes into the main accumulator, and the `hi` part goes into a second store.
 | 4 | as mode 2 | `hi` into a 524,288-slot hash table keyed by element index, probed up to 128 slots; one mask bit per 64 elements | 15 | No free slot: the whole output is NaN. |
 | 5 | as mode 2 | Append up to 262,144 `(index, hi)` records. Mode 46 builds a 524,288-slot table and a 131,072-bit filter. | 15 | Too many records or a failed insertion signals failure to the finalizer. |
 
-See [the Metal implementation](../src/w8a8/hint8_moe_fused.metal) and [the host allocations](../src/w8a8/hint8_moe_fused.zig).
+See the v2 implementation in `groups/nax_int8/` (the original v1 `hint8_moe_fused.metal` and `hint8_moe_fused.zig` live on tag `v1.0.0`).
 In mode 5 the capacity counts overflow contributions, even when several records have the same destination.
 The filter uses 4,096 32-bit words. Its capacity in bits differs from the number of hash slots.
 
@@ -103,7 +103,7 @@ f32 atomics (`hint8_moe_fused.zig`).
 | HINT8 Stage-2 scatter (`FUSED_MOE_MODE 2`) | `coopGemmStage2ScatterB256Bm`, `hint8_moe_fused.zig`, and its `WithShared` form | 1, 2, 4, 5 |
 | HINT8 Stage-2 fast path (`FUSED_MOE_MODE 29`, `TNX_MOE_S2_FAST=1`) | the same entry points | 1, 2, 4, 5 |
 | HINT8 Stage-2 with the finalizer deferred | `coopGemmStage2Det5DeferredB256Bm`, `hint8_moe_fused.zig`, finished by `hcNormWriteDownSiluQuantRfPrefillDet5Fused`, `src/qwen4/hc.zig` | 5 |
-| HINT4 ordinary scatter (mode 5) | [`coopGemmHint4lStage2ScatterB256`](../src/hint4l/moe.zig) | A nonzero selector enables the dual-bank path finalized by mode 14. |
+| HINT4 ordinary scatter (mode 5) | `coopGemmHint4lStage2ScatterB256` (`v1.0.0`: `src/hint4l/moe.zig`) | A nonzero selector enables the dual-bank path finalized by mode 14. |
 | HINT4 paired scatter (mode 12) | `coopGemmHint4lStage2ScatterPairM` | 2 or 5 |
 | HINT4 inline and grouped scatter (18, 19, 22) | `coopGemmHint4lStage2Det5InlineB256`, its quad variant and `groupedS2RegLutDet5` | 5 |
 | Direct int8 HINT4 (30) | `moeInlineI8NaxStage2Det2` | 2 |
@@ -132,7 +132,7 @@ does not call it, so the suite binary (`zig build suite`) does not run it.
 - Modes 2, 4 and 5 clamp every addend to ±2^31 before they split it, and set no flag for the clamp
   (`hint8_moe_fused.metal`).
 - In all modes, an element that the kernel cannot hold in its fixed-size arrays (`hover`, from `tnx_held_mask`) is
-  not added. The f32 path adds a NaN there instead, as rule 2 of `src/mpp.metal` asks. So a DET_I32 output can miss
+  not added. The f32 path adds a NaN there instead, as rule 2 of `groups/common/mpp.metal` asks. So a DET_I32 output can miss
   such an element with no NaN to show it (`hint8_moe_fused.metal`).
 - Modes 4 and 5 turn the whole output into NaN when their overflow store is full. A NaN output is the sign of this
   failure.

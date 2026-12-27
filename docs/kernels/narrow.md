@@ -69,12 +69,12 @@ GEMM's own launch (section 6).
 
 | Function | Location |
 |---|---|
-| `selectNarrowBmFor` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
-| `quantizeActSmallM` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig), [`src/root.zig`](../../src/root.zig) |
-| `gemmI8NarrowWithOpts`, `gemmI8Narrow` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
-| `gemmI8NarrowMulti3WithOpts`, `gemmI8NarrowMulti3` | [`src/w8a8/hint8_gemv.zig`](../../src/w8a8/hint8_gemv.zig) |
-| `gemmI8NarrowB256F` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
-| `gemvI8B256SmallM` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
-| `gemmI8NarrowFused` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
+| `selectNarrowBmFor` | `src/w8a8/hint8_gemv.zig` |
+| `quantizeActSmallM` | `src/w8a8/hint8_gemv.zig`, `src/root.zig` |
+| `gemmI8NarrowWithOpts`, `gemmI8Narrow` | `src/w8a8/hint8_gemv.zig` |
+| `gemmI8NarrowMulti3WithOpts`, `gemmI8NarrowMulti3` | `src/w8a8/hint8_gemv.zig` |
+| `gemmI8NarrowB256F` | `src/w8a8/hint8_decode.zig` |
+| `gemvI8B256SmallM` | `src/w8a8/hint8_decode.zig` |
+| `gemmI8NarrowFused` | `src/w8a8/hint8_decode.zig` |
 | `quantizeActSmallMOracle`, `foldNarrowRowMajor` | [`tests/ref/w8a8_block_f64.zig`](../../tests/ref/w8a8_block_f64.zig) |
-| Kernel text | [`src/w8a8/hint8_nax_narrow.metal`](../../src/w8a8/hint8_nax_narrow.metal), [`src/w8a8/hint8_decode_narrow.metal`](../../src/w8a8/hint8_decode_narrow.metal) |
+| Kernel text | `src/w8a8/hint8_nax_narrow.metal`, `src/w8a8/hint8_decode_narrow.metal` |
