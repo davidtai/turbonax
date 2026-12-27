@@ -15,8 +15,7 @@
 //!   - the study (`truth`, `study`, `rowStats`): an arm's output on host operands against their float64 product, with
 //!     its error metrics and the planted controls that must fail.
 //!
-//! Layouts (also the kernels' layouts, src/kernels/gemm.metal MODE 2 and src/w8a8/w8a8_fold.metal): codes row-major
-//! [rows, K]; a per-row scale [rows]; per-block scales block-major [K / b, rows], so one block's scales of a tile are
+//! Layouts (also the kernel's layouts, src/kernels/gemm.metal MODE 2): codes row-major [rows, K]; a per-row scale [rows]; per-block scales block-major [K / b, rows], so one block's scales of a tile are
 //! contiguous.
 //!
 //! The float64 truth is the product of the unrotated, unquantized operands (the bf16 input and the exact weight). The
