@@ -2669,6 +2669,27 @@ pub fn build(b: *std.Build) void {
     run_attn_nonfinite.has_side_effects = true;
     gpu_attn_nonfinite_parity_step.dependOn(&run_attn_nonfinite.step);
 
+    // Family 5 (QSA Indexer ReLU) GPU Non-Finite Propagation & Finite-Isolation Test
+    const qsa_relu_nonfinite_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_relu_nonfinite_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const qsa_relu_nonfinite_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-relu-nonfinite",
+        .root_module = qsa_relu_nonfinite_mod,
+    });
+    const gpu_qsa_relu_nonfinite_compile_step = b.step("gpu-qsa-relu-nonfinite-compile", "Compile Family 5 QSA indexer ReLU GPU non-finite test");
+    gpu_qsa_relu_nonfinite_compile_step.dependOn(&b.addInstallArtifact(qsa_relu_nonfinite_test, .{}).step);
+    const gpu_qsa_relu_nonfinite_parity_step = b.step("gpu-qsa-relu-nonfinite-parity", "Run Family 5 QSA indexer ReLU GPU non-finite propagation test");
+    const run_qsa_relu_nonfinite = b.addRunArtifact(qsa_relu_nonfinite_test);
+    run_qsa_relu_nonfinite.has_side_effects = true;
+    gpu_qsa_relu_nonfinite_parity_step.dependOn(&run_qsa_relu_nonfinite.step);
+
     // Dense-prefill AttnPrefillQkvPrepKvBf16 + DFlash2 circular-ring kv_norm_rope 0-ULP parity & mutant gate
     const qkv_df2_ring_parity_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qkv_df2_ring_parity.zig"),
