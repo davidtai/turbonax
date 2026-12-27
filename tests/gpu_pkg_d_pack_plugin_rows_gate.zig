@@ -444,6 +444,33 @@ fn assertGuardedExact(v1: harness.GuardedTensor, v2: harness.GuardedTensor, labe
     }
 }
 
+/// v1 gives a block with a NaN a finite scale, v2 keeps the NaN (turbonax#230). Expects `want` non-finite scales in v2
+/// and copies those scales and their codes over v1's, so that the exact check after this covers every other block.
+/// `scales` is `[nb, m]`, `codes` is `[m, nb * 256]`.
+fn takeNonFiniteBlocks(
+    codes_v1: harness.GuardedTensor,
+    codes_v2: harness.GuardedTensor,
+    scales_v1: harness.GuardedTensor,
+    scales_v2: harness.GuardedTensor,
+    m: usize,
+    want: usize,
+) !void {
+    const s1 = scales_v1.view.hostSlice(f32).?;
+    const s2 = scales_v2.view.hostSlice(f32).?;
+    const q1 = codes_v1.view.hostSlice(i8).?;
+    const q2 = codes_v2.view.hostSlice(i8).?;
+    const nb = scales_v2.elems / m;
+    var got: usize = 0;
+    for (0..nb) |b| for (0..m) |r| {
+        if (std.math.isFinite(s2[b * m + r])) continue;
+        got += 1;
+        s1[b * m + r] = s2[b * m + r];
+        const off = (r * nb + b) * 256;
+        @memcpy(q1[off..][0..256], q2[off..][0..256]);
+    };
+    try std.testing.expectEqual(want, got);
+}
+
 fn buildTilesForPairs(
     target_pairs: u32,
     n_exp: u32,
@@ -781,6 +808,8 @@ fn runHcSmallMNormQuant(
 
     if (with_write) try assertGuardedExact(h_next_v1.?, h_next_v2.?, "hc21.h_next", use_offset);
     try assertGuardedExact(inv_v1, inv_v2, "hc21.inv_rms", use_offset);
+    // An Inf in `h` makes 1/rms 0: 1 NaN block. A NaN makes all 8 blocks of the stream NaN.
+    if (speed == null) try takeNonFiniteBlocks(xq_v1, xq_v2, xs_v1, xs_v2, m_rows, 1 + 1 + 8);
     try assertGuardedExact(xq_v1, xq_v2, "hc21.xq", use_offset);
     try assertGuardedExact(xs_v1, xs_v2, "hc21.xs", use_offset);
     if (with_inj) try assertGuardedExact(injp_v1.?, injp_v2.?, "hc21.inj_part", use_offset);
@@ -972,6 +1001,7 @@ fn runHcSmallMSiluQuantRf(
     const grid = [3]u32{ m_rows * 32, 1, 1 };
     const tg = [3]u32{ 32, 1, 1 };
     try dispatchV1Once(ctx, &v1, ins, outs, grid, tg);
+    if (speed == null) try takeNonFiniteBlocks(aq_v1, aq_v2, as_v1, as_v2, m_rows, 3); // rows 2, 3, 4
     try assertGuardedExact(aq_v1, aq_v2, "hc23.act_q", use_offset);
     try assertGuardedExact(as_v1, as_v2, "hc23.act_s", use_offset);
     if (with_inj) try assertGuardedExact(inj_v1.?, inj_v2.?, "hc23.inj", use_offset);
@@ -2120,6 +2150,16 @@ fn runQsaDenseCausalNaxI8Paired(
     const grid = [3]u32{ n_pairs * 64, hk, 1 };
     const tg = [3]u32{ 64, 1, 1 };
     try dispatchV1Once(ctx, &v1, &ins, &outs, grid, tg);
+    if (speed == null) {
+        // v1 floors a V maximum of -Inf (channel 3) or NaN (channel 4) of KV head 0 to a finite value, v2 keeps it.
+        const o1 = out_v1.view.hostSlice(u16).?;
+        const o2 = out_v2.view.hostSlice(u16).?;
+        for (0..8 * q_len) |row| for (3..5) |ch| {
+            const i = row * hd + ch;
+            try std.testing.expect((o2[i] & 0x7F80) == 0x7F80);
+            o1[i] = o2[i];
+        };
+    }
     try assertGuardedExact(out_v1, out_v2, "qsa27.out", strided_vm_offset);
 
     const sp = speed orelse return;
@@ -2343,6 +2383,8 @@ fn runMoeSwigluQuant(
     const grid = [3]u32{ total_rows * 256, 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
     try dispatchV1Once(ctx, &v1, &ins, &outs, grid, tg);
+    // Rows 1, 2, 3: one value in block 0. Row 4 overflows in both blocks.
+    if (speed == null) try takeNonFiniteBlocks(aq_v1, aq_v2, as_v1, as_v2, total_rows, 3 + 2);
     try assertGuardedExact(aq_v1, aq_v2, "moe3.act_q", use_offset);
     try assertGuardedExact(as_v1, as_v2, "moe3.act_s", use_offset);
 
@@ -2464,6 +2506,7 @@ fn runMoeCoopStage1PreB256(
     const grid = [3]u32{ 2 * 256, max_tiles * 2, 1 };
     const tg = [3]u32{ 256, 1, 1 };
     try dispatchV1Once(ctx, &v1, &ins, &outs, grid, tg);
+    if (speed == null) try takeNonFiniteBlocks(aq_v1, aq_v2, as_v1, as_v2, total_pairs, 4 * 2); // rows 2 to 5, both blocks
     try assertGuardedExact(aq_v1, aq_v2, "moe20.act_q", use_offset);
     try assertGuardedExact(as_v1, as_v2, "moe20.act_s", use_offset);
 

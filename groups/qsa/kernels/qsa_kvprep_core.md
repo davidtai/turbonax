@@ -79,6 +79,7 @@ The cores call hook helpers on `Bindings`; the slot `apply()` functions are not 
 - Stats part: simdgroup `sg` handles rows `l_beg + sg` stepping by 8; lane owns columns `lane * 8 .. +7`. K accumulates plain sums in f32, V `max(|x|)` starting from 0. Partials meet in `sm[8][256]`; `col = sg * 32 + lane` sums (K) or maxes (V) rows `r = 0..7` in order.
 - Stats merge: `k_sum = sum` over splits in order; `v_mx = max` over splits from 0; `k_mu = k_sum / max(k_len, 1)`; `vm = v_mx`.
 - KV prep: `ky = k - k_mu`; `ksc = max(simd_max(|ky|), 1e-20) / 127`; `kq = clamp(rint(ky / ksc), -127, 127)`. V scale per column `max(vm[col], 1e-20) / 127`; `vq = clamp(rint(v / sc), -127, 127)`. Lane 0 writes `ks[r] = ksc`. Padding rows (`l >= kv_len`, blk store only) write zero `kq`, `vq` and `ks`.
+- NaN and Inf: every maximum and floor above works on the bits, so a NaN or an Inf in V stays in `vm` of its column, and one in K stays in `k_mu` of its column. `k_mu` is the mean over the whole cache, so one NaN in K makes `ks` of every row of that head NaN, also of earlier tokens.
 - Layouts: block-packed `byte_offset = (h * n_blk + (l >> 2)) * 1024 + (lane >> 2) * 128 + (l & 3) * 32 + (lane & 3) * 8` with `n_blk = ceilDiv(kv_len, 4)`; flat `r * 256 + lane * 8`.
 - The file header states 0-ULP equivalence with `tnx_qsa_kvstats_part`, `tnx_qsa_kvstats_merge` and `tnx_qsa_kvprep_256` (`src/attention/qsa.metal`).
 
@@ -87,6 +88,7 @@ The cores call hook helpers on `Bindings`; the slot `apply()` functions are not 
 - `qsa/prep: comptime ABI slots and fail-closed contracts` in `groups/qsa/src/prep.zig`.
 - `tests/qsa_served_gate.zig` families `qsa_kvstats_part`, `qsa_kvstats_merge`, `qsa_kvprep_256` (`runQsaRow`, `runQsaSyntheticAndOracleTests` and mutants M2, M3, M4 in `runQsaKernelMutantTests`): 0-ULP against the verbatim kernels, synthetic `kv_len = 65` f64/f32 oracle. They run from `gpu-parity: served-dispatch PR1 per-row bit-exact (distinct sentinels + guard) + derived f64 oracle` and `gpu-abba: served-dispatch PR1 per-row bit-exact + count-weighted A/B/B/A` in `tests/gpu_served_dispatch_gate.zig`.
 - Zero-overhead proof 9 (`qsa_kvprep_256_blk_bf16`) in `tools/turbonax_air_check.zig`; none found for flat, part or merge.
+- `gpu-quantizer-nonfinite:` in `tests/gpu_quantizer_nonfinite_test.zig`: part, merge, prep and the sparse attention in one run, with a NaN, +Inf or -Inf in K or V.
 
 ## Limits
 

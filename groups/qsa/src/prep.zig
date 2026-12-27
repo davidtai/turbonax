@@ -565,6 +565,8 @@ pub const KvPrep256Spec = struct {
     k: qs.Tensor,
     v: qs.Tensor,
     k_mu: qs.Tensor,
+    /// The largest `|v|` per column, from `encodeKvStatsMerge`: +0, positive, +Inf or NaN. The kernel does not floor a
+    /// negative value or -0.
     vm: qs.Tensor,
     kq: qs.Tensor,
     ks: qs.Tensor,

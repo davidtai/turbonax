@@ -235,26 +235,27 @@ struct AttnInt8QuantCore {
 
         float4 y0 = float4(0.0f);
         float4 y1 = float4(0.0f);
-        float amax = 0.0f;
+        uint amax_bits = 0u;
+        auto absmax4 = [&](float4 v) __attribute__((always_inline)) {
+            amax_bits = qs_absmax_bits_f32(amax_bits, v.x);
+            amax_bits = qs_absmax_bits_f32(amax_bits, v.y);
+            amax_bits = qs_absmax_bits_f32(amax_bits, v.z);
+            amax_bits = qs_absmax_bits_f32(amax_bits, v.w);
+        };
         if constexpr (KEEP1) {
             y0 = load4(0, 0) - m0;
-            amax = max(amax, max(max(fabs(y0.x), fabs(y0.y)), max(fabs(y0.z), fabs(y0.w))));
+            absmax4(y0);
             if constexpr (C4 == 2) {
                 y1 = load4(0, 1) - m1;
-                amax = max(amax, max(max(fabs(y1.x), fabs(y1.y)), max(fabs(y1.z), fabs(y1.w))));
+                absmax4(y1);
             }
         } else {
             for (int t = 0; t < nr; ++t) {
-                const float4 v0 = load4(t, 0) - m0;
-                amax = max(amax, max(max(fabs(v0.x), fabs(v0.y)), max(fabs(v0.z), fabs(v0.w))));
-                if constexpr (C4 == 2) {
-                    const float4 v1 = load4(t, 1) - m1;
-                    amax = max(amax, max(max(fabs(v1.x), fabs(v1.y)), max(fabs(v1.z), fabs(v1.w))));
-                }
+                absmax4(load4(t, 0) - m0);
+                if constexpr (C4 == 2) absmax4(load4(t, 1) - m1);
             }
         }
-        amax = simd_max(amax);
-        const float sc = max(amax, p.qs__op_eps) / 127.0f;
+        const float sc = qs_floor_scale_f32(qs_simd_absmax_f32(amax_bits), p.qs__op_eps) / 127.0f;
         const float inv = 1.0f / sc;
 
         if constexpr (KEEP1) {
