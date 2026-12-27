@@ -1,19 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Single-owner Apple Metal 4.0 Radix-2 FWHT Butterfly & Symmetric Int8 Quant Helpers.
 //
-// Ownership split with Quicksilver's `qs_kernel.h` (`namespace qs_fwht`):
-//   - `qs_kernel.h` (pinned Quicksilver runtime) owns `splitmix64_*`, `fwht256_in_reg`
-//     (scaled `H = 256` `float[8]` array), and `block256_quant_scale` (array-based),
-//     which `groups/nax_int8` epilogues/LUTs currently use on `main`.
-//   - This header extends `namespace qs_fwht` with ZERO symbol overlap for `groups/quant`
-//     (and future F5a `groups/nax_int8` consumers once merged) with unscaled, multi-H
-//     (`H in {64, 128, 256}`), SSA-register-ref (`0` stack allocas) primitives:
-//       - `qs_fwht::butterfly_unscaled<RR, kFixedH>`: 3 local + 5 shuffle stages.
-//       - `qs_fwht::apply_sign_mask8` / `apply_sign_mask2`: branchless sign-bit XOR.
-//       - `qs_fwht::scale_vec8` / `scale_vec2`: 1/sqrt(H) scaling loop (single owner).
-//       - `qs_fwht::max_abs8<kInitZero>`: lane max-abs reduction (single owner).
-//       - `qs_fwht::compute_quant_scale`: symmetric `sv = max(a/127, floor)` + `inv`.
-//       - `qs_fwht::pack_q8_elem` / `pack_q8_u2`: symmetric `[-127, 127]` `rint` + `clamp`.
+// Shared across `groups/nax_int8/` (`Fwht256RowCore`, `Hint8FusedRotGemvCore`) and `groups/quant/`.
+// Supports `H in {32, 64, 128, 256}` with `RR = H / 32` scalar SSA registers (zero stack allocas):
+//   - `qs_fwht::butterfly_unscaled<RR, kFixedH>`: 3 local + 5 shuffle stages.
+//   - `qs_fwht::apply_sign_mask8` / `apply_sign_mask8_neg` / `apply_sign_mask2`: sign-bit flips.
+//   - `qs_fwht::scale_vec8` / `scale_vec2`: 1/sqrt(H) scaling loop (single owner).
+//   - `qs_fwht::max_abs8<kInitZero>`: lane max-abs reduction (single owner).
+//   - `qs_fwht::compute_quant_scale`: symmetric `sv = max(a/127, floor)` + `inv`.
+//   - `qs_fwht::pack_q8_elem` / `pack_q8_u2`: symmetric `[-127, 127]` `rint` + `clamp`.
 //
 // Zero threadgroup memory, zero barriers, zero stack allocas.
 
@@ -78,8 +73,9 @@ QS_DEVICE QS_FORCEINLINE void apply_sign_mask8_neg(
     if (mask8 & 128u) v7 = -v7;
 }
 
+/// Single-owner radix-2 FWHT butterfly (`H in {32, 64, 128, 256}`, `RR = H / 32`, zero allocas).
 template <int RR, int kFixedH = 0>
-QS_DEVICE QS_FORCEINLINE void butterfly_unscaled(
+static QS_DEVICE QS_FORCEINLINE void butterfly_unscaled(
     thread float& v0,
     thread float& v1,
     thread float& v2,
@@ -134,12 +130,10 @@ QS_DEVICE QS_FORCEINLINE void butterfly_unscaled(
     }
 
     // 5 simdgroup shuffle stages (lb = 1, 2, 4, 8, 16; stride = RR * lb)
-    auto shuf_stage = [&](ushort lb) __attribute__((always_inline)) {
+    auto shuf = [&](ushort lb) __attribute__((always_inline)) {
         const bool hi = (lane & (qs_u32)lb) != 0u;
         { const float o0 = metal::simd_shuffle_xor(v0, lb); v0 = hi ? (o0 - v0) : (v0 + o0); }
-        if constexpr (RR >= 2) {
-            const float o1 = metal::simd_shuffle_xor(v1, lb); v1 = hi ? (o1 - v1) : (v1 + o1);
-        }
+        if constexpr (RR >= 2) { const float o1 = metal::simd_shuffle_xor(v1, lb); v1 = hi ? (o1 - v1) : (v1 + o1); }
         if constexpr (RR >= 4) {
             { const float o2 = metal::simd_shuffle_xor(v2, lb); v2 = hi ? (o2 - v2) : (v2 + o2); }
             { const float o3 = metal::simd_shuffle_xor(v3, lb); v3 = hi ? (o3 - v3) : (v3 + o3); }
@@ -151,11 +145,11 @@ QS_DEVICE QS_FORCEINLINE void butterfly_unscaled(
             { const float o7 = metal::simd_shuffle_xor(v7, lb); v7 = hi ? (o7 - v7) : (v7 + o7); }
         }
     };
-    if ((kFixedH >= RR * 2)  || (RR * 1  < H)) shuf_stage(1u);
-    if ((kFixedH >= RR * 4)  || (RR * 2  < H)) shuf_stage(2u);
-    if ((kFixedH >= RR * 8)  || (RR * 4  < H)) shuf_stage(4u);
-    if ((kFixedH >= RR * 16) || (RR * 8  < H)) shuf_stage(8u);
-    if ((kFixedH >= RR * 32) || (RR * 16 < H)) shuf_stage(16u);
+    if ((kFixedH >= RR * 2)  || (RR * 1  < H)) shuf(1u);
+    if ((kFixedH >= RR * 4)  || (RR * 2  < H)) shuf(2u);
+    if ((kFixedH >= RR * 8)  || (RR * 4  < H)) shuf(4u);
+    if ((kFixedH >= RR * 16) || (RR * 8  < H)) shuf(8u);
+    if ((kFixedH >= RR * 32) || (RR * 16 < H)) shuf(16u);
 }
 
 template <int kFixedH>

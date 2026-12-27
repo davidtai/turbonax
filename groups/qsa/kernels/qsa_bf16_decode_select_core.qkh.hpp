@@ -863,6 +863,13 @@ struct SparseDecodePartsCore {
             }
         }
 
+        bool q_nf = false;
+#pragma clang loop unroll(full)
+        for (int d = 0; d < 8; ++d) q_nf |= qs_is_nonfinite_f32(qf[d]);
+        if (metal::simd_any(q_nf) || qs_is_nonfinite_f32(m_acc) || qs_is_nonfinite_f32(l_acc)) {
+            m_acc = qs_qnan_f32();
+            l_acc = qs_qnan_f32();
+        }
         const long row_out = long(head) * long(NS) + long(split);
         Store::store_partial(b, row_out, lane, acc, m_acc, l_acc);
 #else
@@ -925,7 +932,7 @@ struct SparseDecodeMergeCore {
                 Z += w * ls[s_i];
             }
             Z = simd_sum(Z);
-            if (lane == 0u) zsum[0] = Z;
+            if (lane == 0u) zsum[0] = (metal::fabs(Z) <= 3.402823466e+38f) ? Z : qs_qnan_f32();
         }
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -936,7 +943,7 @@ struct SparseDecodeMergeCore {
             a[j & 3] = metal::fma(wts[j], pa[long(j) * 256l], a[j & 3]);
         }
         const float denom = zsum[0];
-        const float val = (denom > 0.0f) ? (((a[0] + a[1]) + (a[2] + a[3])) / denom) : 0.0f;
+        const float val = (denom == 0.0f) ? 0.0f : (((a[0] + a[1]) + (a[2] + a[3])) / denom);
         Store::store_elem(b, long(head) * 256l + long(d), val);
         (void)p;
 #else
