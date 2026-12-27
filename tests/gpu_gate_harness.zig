@@ -809,6 +809,56 @@ fn applyUniqueMutation(
     return out;
 }
 
+/// Single owner for compiling any runtime-built or mutated MSL source in tests.
+/// Always content-hashes the source (`getOrCompileLangFc`) so freed heap buffers
+/// whose addresses are later reused can never alias a stale cached pipeline.
+pub fn compileRuntimeMslWithCache(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    msl_source: []const u8,
+    fn_name_z: [:0]const u8,
+    math_mode: qs.MathMode,
+    fc: *const qs.FnConstants,
+) !qs.Pipeline {
+    return cache.getOrCompileLangFc(dev, .msl, msl_source, fn_name_z, math_mode, fc);
+}
+
+pub fn compileRuntimeMslFc(
+    ctx: *qs.Context,
+    msl_source: []const u8,
+    fn_name_z: [:0]const u8,
+    math_mode: qs.MathMode,
+    fc: *const qs.FnConstants,
+) !qs.Pipeline {
+    return compileRuntimeMslWithCache(ctx.dev, &ctx.pipelines, msl_source, fn_name_z, math_mode, fc);
+}
+
+pub fn compileRuntimeMsl(
+    ctx: *qs.Context,
+    msl_source: []const u8,
+    fn_name_z: [:0]const u8,
+    math_mode: qs.MathMode,
+) !qs.Pipeline {
+    return compileRuntimeMslWithCache(ctx.dev, &ctx.pipelines, msl_source, fn_name_z, math_mode, &.none);
+}
+
+/// Single owner for patching a unique occurrence of `patch.needle` -> `patch.replacement`
+/// and compiling the mutated MSL source via content-hashed `compileRuntimeMslWithCache`.
+pub fn compileMutatedMslWithCache(
+    allocator: std.mem.Allocator,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    fn_name_z: [:0]const u8,
+    msl_source: []const u8,
+    math_mode: qs.MathMode,
+    fc: *const qs.FnConstants,
+    patch: MutantPatch,
+) !qs.Pipeline {
+    const mutated = try applyUniqueMutation(allocator, msl_source, patch);
+    defer allocator.free(mutated);
+    return compileRuntimeMslWithCache(dev, cache, mutated, fn_name_z, math_mode, fc);
+}
+
 fn compileMutatedV2PsoWithFc(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
@@ -818,9 +868,7 @@ fn compileMutatedV2PsoWithFc(
     fc: *const qs.FnConstants,
     patch: MutantPatch,
 ) !qs.Pipeline {
-    const mutated = try applyUniqueMutation(allocator, msl_source, patch);
-    defer allocator.free(mutated);
-    return ctx.pipelines.getOrCompileLangFc(ctx.dev, .msl, mutated, fn_name_z, math_mode, fc);
+    return compileMutatedMslWithCache(allocator, ctx.dev, &ctx.pipelines, fn_name_z, msl_source, math_mode, fc, patch);
 }
 
 /// Counts kills strictly on cells written by BOTH v1 (`va != v1_sentinel`) and the mutant
@@ -1133,8 +1181,8 @@ pub fn runGpuMutantSuiteWithFc(
 
     // 1. Mandatory dual-fill all-output positive controls with the unmutated v2 PSO
     //    (proves both sentinel independence and deterministic repeated execution).
-    //    Content-hash `msl_source` (`getOrCompileLangFc`) because callers may pass heap slices.
-    const ctrl_pso = try ctx.pipelines.getOrCompileLangFc(ctx.dev, .msl, msl_source, fn_name_z, math_mode, fc);
+    //    Content-hash `msl_source` via the single runtime-compile owner because callers may pass heap slices.
+    const ctrl_pso = try compileRuntimeMslFc(ctx, msl_source, fn_name_z, math_mode, fc);
     for ([_]SentinelKind{ .primary, .alt }) |skind| {
         try resetAllV2OutputsWith(outputs, skind);
         try dispatch_fn(ctx, ctrl_pso, user_ctx);
@@ -2745,4 +2793,430 @@ test "host: QsrvUnpack matches its MSL signature and refuses wrong dtype, kernel
     var bad_ms = good;
     bad_ms.set(.ms, arena.allocFacts(&.{ 4, 16, 8 }, .uint8));
     try std.testing.expectError(error.InvalidDType, QsrvUnpack.ticketFor(&bad_ms, launch));
+}
+
+// ============================================================================
+// 5. Permanent Audit: Forbid Address-Keyed PipelineCache Calls on Runtime MSL
+// ============================================================================
+
+const RuntimeCompileAuditError = error{
+    StaticCompileInTests,
+    RuntimeSourceInBundleCompile,
+};
+
+fn isAuditIdentChar(ch: u8) bool {
+    return (ch >= 'a' and ch <= 'z') or
+        (ch >= 'A' and ch <= 'Z') or
+        (ch >= '0' and ch <= '9') or
+        ch == '_';
+}
+
+fn stripZigCommentsAndStrings(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+    var out = try allocator.alloc(u8, src.len);
+    var i: usize = 0;
+    while (i < src.len) {
+        const ch = src[i];
+        if (ch == '/' and i + 1 < src.len and src[i + 1] == '/') {
+            while (i < src.len and src[i] != '\n') : (i += 1) out[i] = ' ';
+            continue;
+        }
+        if (ch == '\\' and i + 1 < src.len and src[i + 1] == '\\') {
+            while (i < src.len and src[i] != '\n') : (i += 1) out[i] = ' ';
+            continue;
+        }
+        if (ch == '"' or ch == '\'') {
+            const q = ch;
+            out[i] = ' ';
+            i += 1;
+            while (i < src.len) {
+                const c = src[i];
+                out[i] = if (c == '\n') '\n' else ' ';
+                i += 1;
+                if (c == '\\' and i < src.len) {
+                    out[i] = if (src[i] == '\n') '\n' else ' ';
+                    i += 1;
+                } else if (c == q) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out[i] = ch;
+        i += 1;
+    }
+    return out;
+}
+
+/// Collects file-scope `const <Name> [: ...] = ("..." | \\... | @embedFile(...) | comptime ...)`
+/// identifiers whose storage is guaranteed immutable static data for the life of the process.
+fn collectTopLevelStaticStringConsts(allocator: std.mem.Allocator, src: []const u8) !std.StringHashMap(void) {
+    var map = std.StringHashMap(void).init(allocator);
+    errdefer map.deinit();
+
+    var i: usize = 0;
+    while (i < src.len) {
+        const line_start = i;
+        const nl = std.mem.indexOfScalarPos(u8, src, i, '\n') orelse src.len;
+        const line = src[line_start..nl];
+        i = if (nl < src.len) nl + 1 else src.len;
+
+        // Top-level only (column 0).
+        const rest: []const u8 = if (std.mem.startsWith(u8, line, "pub const "))
+            line["pub const ".len..]
+        else if (std.mem.startsWith(u8, line, "const "))
+            line["const ".len..]
+        else
+            continue;
+
+        var n_end: usize = 0;
+        while (n_end < rest.len and isAuditIdentChar(rest[n_end])) : (n_end += 1) {}
+        if (n_end == 0) continue;
+        const name = rest[0..n_end];
+
+        const eq_rel = std.mem.indexOfScalarPos(u8, rest, n_end, '=') orelse continue;
+        const eq_abs = (line_start + (line.len - rest.len)) + eq_rel;
+        var rhs = eq_abs + 1;
+        while (rhs < src.len and (src[rhs] == ' ' or src[rhs] == '\t' or src[rhs] == '\r' or src[rhs] == '\n')) : (rhs += 1) {}
+        if (rhs >= src.len) continue;
+
+        const is_static_rhs = blk: {
+            if (src[rhs] == '"' or
+                (src[rhs] == '\\' and rhs + 1 < src.len and src[rhs + 1] == '\\') or
+                std.mem.startsWith(u8, src[rhs..], "@embedFile(") or
+                std.mem.startsWith(u8, src[rhs..], "comptime ") or
+                std.mem.startsWith(u8, src[rhs..], "qs.metal_units."))
+            {
+                break :blk true;
+            }
+            // Transitive comptime concatenation of an earlier top-level static string const (`H ++ ...`).
+            var id_end = rhs;
+            while (id_end < src.len and isAuditIdentChar(src[id_end])) : (id_end += 1) {}
+            if (id_end > rhs and map.contains(src[rhs..id_end])) {
+                var after = id_end;
+                while (after < src.len and (src[after] == ' ' or src[after] == '\t' or src[after] == '\r' or src[after] == '\n')) : (after += 1) {}
+                if (after + 1 < src.len and src[after] == '+' and src[after + 1] == '+') break :blk true;
+            }
+            break :blk false;
+        };
+        if (is_static_rhs) {
+            try map.put(name, {});
+        }
+    }
+    return map;
+}
+
+fn findBalancedClose(code: []const u8, open_idx: usize, open_ch: u8, close_ch: u8) ?usize {
+    var depth: usize = 0;
+    var i: usize = open_idx;
+    while (i < code.len) : (i += 1) {
+        if (code[i] == open_ch) {
+            depth += 1;
+        } else if (code[i] == close_ch) {
+            if (depth == 0) return null;
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+    }
+    return null;
+}
+
+fn lineNumberAt(src: []const u8, byte_idx: usize) usize {
+    return 1 + std.mem.count(u8, src[0..@min(byte_idx, src.len)], "\n");
+}
+
+fn extractMslSourceFieldRange(code: []const u8, struct_start: usize, struct_end: usize) ?struct { start: usize, end: usize } {
+    var pos: usize = struct_start + 1;
+    var depth: usize = 0;
+    while (pos < struct_end) : (pos += 1) {
+        const ch = code[pos];
+        if (ch == '{' or ch == '(' or ch == '[') {
+            depth += 1;
+            continue;
+        }
+        if (ch == '}' or ch == ')' or ch == ']') {
+            if (depth > 0) depth -= 1;
+            continue;
+        }
+        if (depth == 0 and std.mem.startsWith(u8, code[pos..struct_end], ".msl_source")) {
+            const after_name = pos + ".msl_source".len;
+            if (after_name < struct_end and isAuditIdentChar(code[after_name])) continue;
+            var p = after_name;
+            while (p < struct_end and (code[p] == ' ' or code[p] == '\t' or code[p] == '\r' or code[p] == '\n')) : (p += 1) {}
+            if (p >= struct_end or code[p] != '=') continue;
+            p += 1;
+            while (p < struct_end and (code[p] == ' ' or code[p] == '\t' or code[p] == '\r' or code[p] == '\n')) : (p += 1) {}
+            const val_start = p;
+            var vdepth: usize = 0;
+            while (p < struct_end) : (p += 1) {
+                const vc = code[p];
+                if (vc == '(' or vc == '{' or vc == '[') {
+                    vdepth += 1;
+                } else if (vc == ')' or vc == '}' or vc == ']') {
+                    if (vdepth == 0) break;
+                    vdepth -= 1;
+                } else if (vc == ',' and vdepth == 0) {
+                    break;
+                }
+            }
+            var val_end = p;
+            while (val_end > val_start and (code[val_end - 1] == ' ' or code[val_end - 1] == '\t' or code[val_end - 1] == '\r' or code[val_end - 1] == '\n')) : (val_end -= 1) {}
+            return .{ .start = val_start, .end = val_end };
+        }
+    }
+    return null;
+}
+
+fn isProvenStaticMslExpr(
+    raw_src: []const u8,
+    stripped: []const u8,
+    range_start: usize,
+    range_end: usize,
+    static_consts: *const std.StringHashMap(void),
+) bool {
+    // Check raw_src first in case the value is a string/multiline literal (which `stripped` blanked).
+    var rs = range_start;
+    while (rs < raw_src.len and (raw_src[rs] == ' ' or raw_src[rs] == '\t' or raw_src[rs] == '\r' or raw_src[rs] == '\n')) : (rs += 1) {}
+    if (rs < raw_src.len) {
+        if (raw_src[rs] == '"') return true;
+        if (raw_src[rs] == '\\' and rs + 1 < raw_src.len and raw_src[rs + 1] == '\\') return true;
+    }
+
+    const expr = std.mem.trim(u8, stripped[range_start..range_end], " \t\r\n");
+    if (expr.len == 0) return false;
+    if (std.mem.startsWith(u8, expr, "fusion_gen.")) return true;
+    if (std.mem.startsWith(u8, expr, "qs.metal_units.get(")) return true;
+    if (std.mem.startsWith(u8, expr, "harness.")) return true;
+    if (std.mem.startsWith(u8, expr, "comptime ")) return true;
+    if (static_consts.contains(expr)) return true;
+    return false;
+}
+
+fn checkLocalBundleInitStatic(
+    raw_src: []const u8,
+    code: []const u8,
+    call_pos: usize,
+    ident: []const u8,
+    static_consts: *const std.StringHashMap(void),
+    rel: []const u8,
+) !void {
+    // Scan backwards up to 4 KiB before the call for `const <ident> [: ...] = .{ ... }`
+    // so local temporary bundles built from heap MSL cannot bypass the inline-struct check.
+    const scan_start = call_pos -| 4096;
+    var p = scan_start;
+    while (std.mem.indexOfPos(u8, code[0..call_pos], p, ident)) |at| {
+        p = at + ident.len;
+        const prev_ok = (at == 0) or !isAuditIdentChar(code[at - 1]);
+        const next_ok = (p >= code.len) or !isAuditIdentChar(code[p]);
+        if (!prev_ok or !next_ok) continue;
+
+        // Require `const ` or `var ` immediately preceding `ident`.
+        var k = at;
+        while (k > 0 and (code[k - 1] == ' ' or code[k - 1] == '\t')) : (k -= 1) {}
+        const is_decl =
+            (k >= 5 and std.mem.eql(u8, code[k - 5 .. k], "const") and (k == 5 or !isAuditIdentChar(code[k - 6]))) or
+            (k >= 3 and std.mem.eql(u8, code[k - 3 .. k], "var") and (k == 3 or !isAuditIdentChar(code[k - 4])));
+        if (!is_decl) continue;
+
+        // Find `= .{` on this declaration before `;`.
+        const semi = std.mem.indexOfScalarPos(u8, code[0..call_pos], p, ';') orelse call_pos;
+        const eq = std.mem.indexOfScalarPos(u8, code[0..semi], p, '=') orelse continue;
+        var rhs = eq + 1;
+        while (rhs < semi and (code[rhs] == ' ' or code[rhs] == '\t' or code[rhs] == '\r' or code[rhs] == '\n')) : (rhs += 1) {}
+        if (rhs + 1 >= semi or code[rhs] != '.' or code[rhs + 1] != '{') continue;
+        const brace_close = findBalancedClose(code, rhs + 1, '{', '}') orelse continue;
+        if (extractMslSourceFieldRange(code, rhs + 1, brace_close)) |mr| {
+            if (!isProvenStaticMslExpr(raw_src, code, mr.start, mr.end, static_consts)) {
+                std.debug.print(
+                    "FAIL: address-keyed `getOrCompileBundle*` uses local bundle `{s}` with non-static `.msl_source` in {s}:{d}\n",
+                    .{ ident, rel, lineNumberAt(raw_src, at) },
+                );
+                return RuntimeCompileAuditError.RuntimeSourceInBundleCompile;
+            }
+        }
+    }
+}
+
+fn auditTestSourceForAddressKeyedCompile(allocator: std.mem.Allocator, rel: []const u8, src: []const u8) !void {
+    var static_consts = try collectTopLevelStaticStringConsts(allocator, src);
+    defer static_consts.deinit();
+
+    const code = try stripZigCommentsAndStrings(allocator, src);
+    defer allocator.free(code);
+
+    // Rule 1: Zero direct `.getOrCompileStatic(` / `.getOrCompileStaticFc(` calls in `tests/`.
+    for ([_][]const u8{ ".getOrCompileStatic(", ".getOrCompileStaticFc(" }) |needle| {
+        if (std.mem.indexOf(u8, code, needle)) |at| {
+            std.debug.print(
+                "FAIL: `{s}` forbidden in {s}:{d} (use `harness.compileRuntimeMsl*` for runtime/mutated MSL or `getOrCompileBundle` for static bundles)\n",
+                .{ needle, rel, lineNumberAt(src, at) },
+            );
+            return RuntimeCompileAuditError.StaticCompileInTests;
+        }
+    }
+
+    // Rule 2: Every `.getOrCompileBundle(` / `.getOrCompileBundleFc(` call in `tests/` must pass
+    // a static bundle (either a named static bundle or an inline `.{ .msl_source = <static> }`).
+    for ([_][]const u8{ ".getOrCompileBundle(", ".getOrCompileBundleFc(" }) |needle| {
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, code, pos, needle)) |at| {
+            const open_paren = at + needle.len - 1;
+            pos = open_paren + 1;
+            const close_paren = findBalancedClose(code, open_paren, '(', ')') orelse continue;
+
+            // Find the 2nd top-level argument (`bundle`) inside `(...)`.
+            var p = open_paren + 1;
+            var depth: usize = 0;
+            var arg2_start: ?usize = null;
+            var arg2_end: usize = close_paren;
+            while (p < close_paren) : (p += 1) {
+                const ch = code[p];
+                if (ch == '(' or ch == '{' or ch == '[') {
+                    depth += 1;
+                } else if (ch == ')' or ch == '}' or ch == ']') {
+                    if (depth > 0) depth -= 1;
+                } else if (ch == ',' and depth == 0) {
+                    if (arg2_start == null) {
+                        arg2_start = p + 1;
+                    } else {
+                        arg2_end = p;
+                        break;
+                    }
+                }
+            }
+            const a2s = arg2_start orelse continue;
+            var s = a2s;
+            while (s < arg2_end and (code[s] == ' ' or code[s] == '\t' or code[s] == '\r' or code[s] == '\n')) : (s += 1) {}
+            var e = arg2_end;
+            while (e > s and (code[e - 1] == ' ' or code[e - 1] == '\t' or code[e - 1] == '\r' or code[e - 1] == '\n')) : (e -= 1) {}
+            if (s >= e) continue;
+
+            if (e - s >= 2 and code[s] == '.' and code[s + 1] == '{') {
+                const brace_close = findBalancedClose(code, s + 1, '{', '}') orelse continue;
+                if (extractMslSourceFieldRange(code, s + 1, brace_close)) |mr| {
+                    if (!isProvenStaticMslExpr(src, code, mr.start, mr.end, &static_consts)) {
+                        std.debug.print(
+                            "FAIL: address-keyed `{s}` with non-static `.msl_source = {s}` in {s}:{d} (use `harness.compileRuntimeMsl*`)\n",
+                            .{ needle, std.mem.trim(u8, src[mr.start..mr.end], " \t\r\n"), rel, lineNumberAt(src, at) },
+                        );
+                        return RuntimeCompileAuditError.RuntimeSourceInBundleCompile;
+                    }
+                }
+            } else {
+                // Plain identifier argument: verify it wasn't locally initialized with a non-static `.msl_source`.
+                const arg_txt = code[s..e];
+                var all_ident = true;
+                for (arg_txt) |c| {
+                    if (!isAuditIdentChar(c)) {
+                        all_ident = false;
+                        break;
+                    }
+                }
+                if (all_ident) {
+                    try checkLocalBundleInitStatic(src, code, at, arg_txt, &static_consts, rel);
+                }
+            }
+        }
+    }
+}
+
+test "host: audit tests/**/*.zig forbid getOrCompileStatic* and runtime-source getOrCompileBundle*" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    var dir = try cwd.openDir(io, "tests", .{ .iterate = true });
+    defer dir.close(io);
+
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+
+    var checked: usize = 0;
+    while (try walker.next(io)) |ent| {
+        if (ent.kind != .file) continue;
+        if (!std.mem.endsWith(u8, ent.path, ".zig")) continue;
+        const rel = try std.fmt.allocPrint(allocator, "tests/{s}", .{ent.path});
+        defer allocator.free(rel);
+        const src = try cwd.readFileAlloc(io, rel, allocator, .limited(8 * 1024 * 1024));
+        defer allocator.free(src);
+        checked += 1;
+        try auditTestSourceForAddressKeyedCompile(allocator, rel, src);
+    }
+    try std.testing.expect(checked >= 25);
+}
+
+test "host: audit self-tests catch getOrCompileStatic* and runtime-source getOrCompileBundle* patterns" {
+    const allocator = std.testing.allocator;
+
+    // 1. Direct getOrCompileStatic / getOrCompileStaticFc in tests/ is forbidden.
+    try std.testing.expectError(
+        RuntimeCompileAuditError.StaticCompileInTests,
+        auditTestSourceForAddressKeyedCompile(allocator, "tests/fake.zig",
+            \\fn bad(ctx: *qs.Context, src: []const u8) !qs.Pipeline {
+            \\    return ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, src, "k", .mlx_safe);
+            \\}
+        ),
+    );
+    try std.testing.expectError(
+        RuntimeCompileAuditError.StaticCompileInTests,
+        auditTestSourceForAddressKeyedCompile(allocator, "tests/fake.zig",
+            \\fn bad(ctx: *qs.Context, src: []const u8, fc: *const qs.FnConstants) !qs.Pipeline {
+            \\    return ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, src, "k", .mlx_safe, fc);
+            \\}
+        ),
+    );
+
+    // 2. Inline getOrCompileBundle / getOrCompileBundleFc with heap/runtime `.msl_source` is forbidden.
+    try std.testing.expectError(
+        RuntimeCompileAuditError.RuntimeSourceInBundleCompile,
+        auditTestSourceForAddressKeyedCompile(allocator, "tests/fake.zig",
+            \\fn bad(ctx: *qs.Context, mut_msl: []const u8) !qs.Pipeline {
+            \\    return ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "k", .msl_source = mut_msl, .math_mode = .fast });
+            \\}
+        ),
+    );
+    try std.testing.expectError(
+        RuntimeCompileAuditError.RuntimeSourceInBundleCompile,
+        auditTestSourceForAddressKeyedCompile(allocator, "tests/fake.zig",
+            \\fn bad(ctx: *qs.Context, gen: anytype) !qs.Pipeline {
+            \\    return ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = gen.fn_name_z, .msl_source = gen.source, .math_mode = .mlx_safe });
+            \\}
+        ),
+    );
+    try std.testing.expectError(
+        RuntimeCompileAuditError.RuntimeSourceInBundleCompile,
+        auditTestSourceForAddressKeyedCompile(allocator, "tests/fake.zig",
+            \\fn bad(ctx: *qs.Context, patched: []const u8, fc: *const qs.FnConstants) !qs.Pipeline {
+            \\    return ctx.pipelines.getOrCompileBundleFc(ctx.dev, .{ .fn_name_z = "k", .msl_source = patched, .math_mode = .fast }, fc);
+            \\}
+        ),
+    );
+
+    // 3. Local bundle variable built from heap `.msl_source` and passed to getOrCompileBundle is forbidden.
+    try std.testing.expectError(
+        RuntimeCompileAuditError.RuntimeSourceInBundleCompile,
+        auditTestSourceForAddressKeyedCompile(allocator, "tests/fake.zig",
+            \\fn bad(ctx: *qs.Context, mut_src: []const u8) !qs.Pipeline {
+            \\    const b: qs.KernelBundle = .{ .fn_name_z = "k", .msl_source = mut_src, .math_mode = .fast };
+            \\    return ctx.pipelines.getOrCompileBundle(ctx.dev, b);
+            \\}
+        ),
+    );
+
+    // 4. Positive: proven static bundles and `harness.compileRuntimeMsl*` pass cleanly.
+    try auditTestSourceForAddressKeyedCompile(allocator, "tests/good.zig",
+        \\const V1Hdr = @embedFile("hdr.h");
+        \\const V1StaticMsl = V1Hdr ++
+        \\    \\kernel void k() {}
+        \\;
+        \\fn good(ctx: *qs.Context, mut_src: []const u8, gen: anytype) !void {
+        \\    _ = try harness.compileRuntimeMsl(ctx, mut_src, "k", .fast);
+        \\    _ = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, .mlx_safe);
+        \\    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.edges_probs_bundle);
+        \\    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "k", .msl_source = fusion_gen.k_msl, .math_mode = .mlx_safe });
+        \\    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "k", .msl_source = harness.QSRV_UNPACK_MSL, .math_mode = .fast });
+        \\    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "k", .msl_source = qs.metal_units.get(.k).source, .math_mode = .mlx_stock });
+        \\    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "k", .msl_source = comptime op.msl(), .math_mode = .fast });
+        \\    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "k", .msl_source = V1StaticMsl, .math_mode = .mlx_safe });
+        \\}
+    );
 }

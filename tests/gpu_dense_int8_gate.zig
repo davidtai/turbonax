@@ -96,11 +96,7 @@ fn compileV1Fold(
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
     if (expected_pipeline) |exp| try std.testing.expectEqualStrings(exp, gen.fn_name_z);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -133,11 +129,7 @@ fn compileV1Narrow(
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
     if (expected_pipeline) |exp| try std.testing.expectEqualStrings(exp, gen.fn_name_z);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 

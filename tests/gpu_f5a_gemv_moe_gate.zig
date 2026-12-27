@@ -204,10 +204,9 @@ fn expectNotEqualBytes(label: []const u8, a: qs.Tensor, b: qs.Tensor) !void {
 }
 
 fn expectFcNoneFailsClosed(ctx: *qs.Context, bundle: qs.KernelBundle) !void {
-    const src = bundle.msl_source orelse return error.UnsupportedOperation;
     try std.testing.expectError(
         error.PipelineCompileFailed,
-        ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, src, bundle.fn_name_z, bundle.math_mode, &.none),
+        ctx.pipelines.getOrCompileBundleFc(ctx.dev, bundle, &.none),
     );
 }
 
@@ -227,7 +226,7 @@ fn compileMutatedKernel(
     }
     const mutated = try std.mem.replaceOwned(u8, allocator, src, needle, replacement);
     defer allocator.free(mutated);
-    return try mut_cache.getOrCompileLangFc(dev, .msl, mutated, bundle.fn_name_z, bundle.math_mode, fc);
+    return try harness.compileRuntimeMslWithCache(dev, mut_cache, mutated, bundle.fn_name_z, bundle.math_mode, fc);
 }
 
 // =============================================================================
