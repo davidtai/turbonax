@@ -4,7 +4,7 @@
 //! Mirrors every host refusal in `src/w8a8/hint8_decode.zig`:
 //!   - `hint8_to_q2_g64` (`L750`): `K % 256 == 0, K >= 256, N >= 1`
 //!   - `q2_g64_nax_smallm_lse{0,1}_f16` (`L116`, `L126`, `L291`, `L292`): `M in 1..8` (`lse1`) or `M in 1..12` (`lse0`), `K % 256 == 0, BN=64, NUM_TGS=ceil(VOCAB/64)`
-//!   - `q2_g64_gemv_top32_bm{1,2,3}_lse{0,1}_f16` (`L173`, `L177`, `L260`, `L261`, ...): `M in 1..3, K in 256..2048, K % 256 == 0, BN=128, NUM_TGS=ceil(VOCAB/128)`
+//!   - `q2_g64_gemv_top32_bm1_lse{0,1}_f16` (`L173`, `L177`, `L260`, `L261`, ...): `M == 1, K in 256..2048, K % 256 == 0, BN=128, NUM_TGS=ceil(VOCAB/128)`
 //!   - `q2_top32_rerank_blk_{lse,nolse_k16}_f16` (`L115`, `L124`, `L153`, `L155`): `M >= 1, K % 256 == 0, TOPK in 1..32 (lse), vocab <= n_tot`
 
 const std = @import("std");
@@ -54,26 +54,6 @@ pub const q2_gemv_bm1_lse1_bundle: qs.KernelBundle = .{
     .msl_source = gen.nax_int8_q2_g64_gemv_top32_bm1_lse1_f16_metal_msl,
     .math_mode = gen.nax_int8_q2_g64_gemv_top32_bm1_lse1_f16_metal_math_mode,
 };
-pub const q2_gemv_bm2_lse0_bundle: qs.KernelBundle = .{
-    .fn_name_z = gen.nax_int8_q2_g64_gemv_top32_bm2_lse0_f16_metal_fn,
-    .msl_source = gen.nax_int8_q2_g64_gemv_top32_bm2_lse0_f16_metal_msl,
-    .math_mode = gen.nax_int8_q2_g64_gemv_top32_bm2_lse0_f16_metal_math_mode,
-};
-pub const q2_gemv_bm2_lse1_bundle: qs.KernelBundle = .{
-    .fn_name_z = gen.nax_int8_q2_g64_gemv_top32_bm2_lse1_f16_metal_fn,
-    .msl_source = gen.nax_int8_q2_g64_gemv_top32_bm2_lse1_f16_metal_msl,
-    .math_mode = gen.nax_int8_q2_g64_gemv_top32_bm2_lse1_f16_metal_math_mode,
-};
-pub const q2_gemv_bm3_lse0_bundle: qs.KernelBundle = .{
-    .fn_name_z = gen.nax_int8_q2_g64_gemv_top32_bm3_lse0_f16_metal_fn,
-    .msl_source = gen.nax_int8_q2_g64_gemv_top32_bm3_lse0_f16_metal_msl,
-    .math_mode = gen.nax_int8_q2_g64_gemv_top32_bm3_lse0_f16_metal_math_mode,
-};
-pub const q2_gemv_bm3_lse1_bundle: qs.KernelBundle = .{
-    .fn_name_z = gen.nax_int8_q2_g64_gemv_top32_bm3_lse1_f16_metal_fn,
-    .msl_source = gen.nax_int8_q2_g64_gemv_top32_bm3_lse1_f16_metal_msl,
-    .math_mode = gen.nax_int8_q2_g64_gemv_top32_bm3_lse1_f16_metal_math_mode,
-};
 pub const q2_rerank_blk_lse_bundle: qs.KernelBundle = .{
     .fn_name_z = gen.nax_int8_q2_top32_rerank_blk_lse_f16_metal_fn,
     .msl_source = gen.nax_int8_q2_top32_rerank_blk_lse_f16_metal_msl,
@@ -106,8 +86,6 @@ pub fn q2RerankBlkBundleFor(need_lse: bool, x_dtype: qs.DType) Error!qs.KernelBu
 pub fn q2GemvBundleFor(bm: u32, need_lse: bool) Error!qs.KernelBundle {
     return switch (bm) {
         1 => if (need_lse) q2_gemv_bm1_lse1_bundle else q2_gemv_bm1_lse0_bundle,
-        2 => if (need_lse) q2_gemv_bm2_lse1_bundle else q2_gemv_bm2_lse0_bundle,
-        3 => if (need_lse) q2_gemv_bm3_lse1_bundle else q2_gemv_bm3_lse0_bundle,
         else => error.InvalidShape,
     };
 }
@@ -244,7 +222,7 @@ pub fn encodeHint8ToQ2WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: Hint8ToQ
     try enc.launchThreadgroups(v.ticket(), .{ gx, 1, 1 }, .{ 256, 1, 1 });
 }
 
-// ── 2. Q2-G64 Pass 1: NAX Small-M (`M=1..8` lse1 / `M=1..12` lse0, `BN=64`) & GEMV (`M=1..3`, `BN=128`) ──
+// ── 2. Q2-G64 Pass 1: NAX Small-M (`M=1..8` lse1 / `M=1..12` lse0, `BN=64`) & GEMV (`M=1`, `BN=128`) ──
 
 pub const Q2Pass1Spec = struct {
     m_rows: u32,
@@ -266,8 +244,6 @@ const MASK_DTS: op_contract.DTypeSet = op_contract.DTypeSet.fromSlice(&.{ .uint8
 const Q2_P1_LSE0_CONTRACT = makeContract(Q2P1Lse0Arg, &.{
     gen.nax_int8_q2_g64_nax_smallm_lse0_f16_metal_fn,
     gen.nax_int8_q2_g64_gemv_top32_bm1_lse0_f16_metal_fn,
-    gen.nax_int8_q2_g64_gemv_top32_bm2_lse0_f16_metal_fn,
-    gen.nax_int8_q2_g64_gemv_top32_bm3_lse0_f16_metal_fn,
 }, .init(.{
     .x_rot = roArg(op_contract.DTypeSet.only(.float16)),
     .wq_q2 = roArg(op_contract.DTypeSet.only(.uint8)),
@@ -281,8 +257,6 @@ const Q2_P1_LSE0_CONTRACT = makeContract(Q2P1Lse0Arg, &.{
 const Q2_P1_LSE1_CONTRACT = makeContract(Q2P1Lse1Arg, &.{
     gen.nax_int8_q2_g64_nax_smallm_lse1_f16_metal_fn,
     gen.nax_int8_q2_g64_gemv_top32_bm1_lse1_f16_metal_fn,
-    gen.nax_int8_q2_g64_gemv_top32_bm2_lse1_f16_metal_fn,
-    gen.nax_int8_q2_g64_gemv_top32_bm3_lse1_f16_metal_fn,
 }, .init(.{
     .x_rot = roArg(op_contract.DTypeSet.only(.float16)),
     .wq_q2 = roArg(op_contract.DTypeSet.only(.uint8)),
@@ -379,7 +353,7 @@ pub fn encodeQ2NaxSmallMWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: Q2Pass
 }
 
 pub fn validateQ2GemvTop32(spec: Q2Pass1Spec, x_rot: Tensor, wq_q2: Tensor, ws_q2: Tensor, wb_q2: Tensor, mask: Tensor, out_v: Tensor, out_i: Tensor, out_max_opt: ?Tensor, out_sum_opt: ?Tensor) Error!void {
-    try validateQ2Pass1Common(spec, 3, 2048, numTgsForGemv(spec.vocab), x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt);
+    try validateQ2Pass1Common(spec, 1, 2048, numTgsForGemv(spec.vocab), x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max_opt, out_sum_opt);
 }
 
 pub fn encodeQ2GemvTop32WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: Q2Pass1Spec, x_rot: Tensor, wq_q2: Tensor, ws_q2: Tensor, wb_q2: Tensor, mask: Tensor, out_v: Tensor, out_i: Tensor, out_max_opt: ?Tensor, out_sum_opt: ?Tensor) Error!void {
@@ -664,17 +638,17 @@ test "q2_lm_head: fail-closed domain, alignment, and alias checks" {
     try std.testing.expectError(error.InvalidShape, validateQ2NaxSmallM(.{ .m_rows = 13, .k_dim = 2048, .n_tot = 512, .vocab = 512, .has_mask = true, .need_lse = false }, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, null, null));
     // Refuse NUM_TGS < 8 (v1 switches TOP_K_P1 from 4 to 32 below 8 TGs)
     try std.testing.expectError(error.InvalidShape, validateQ2NaxSmallM(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 448, .has_mask = true, .need_lse = false }, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, null, null));
-    try std.testing.expectError(error.InvalidShape, validateQ2GemvTop32(.{ .m_rows = 2, .k_dim = 2048, .n_tot = 1024, .vocab = 896, .has_mask = false, .need_lse = false }, x_rot, dummyTensor(3, 0, 1024 * 512, .uint8), dummyTensor(4, 0, 1024 * 32, .float16), dummyTensor(5, 0, 1024 * 32, .float16), mask, out_v, out_i, null, null));
-    try validateQ2GemvTop32(.{ .m_rows = 2, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = false, .need_lse = false }, x_rot, dummyTensor(3, 0, 1024 * 512, .uint8), dummyTensor(4, 0, 1024 * 32, .float16), dummyTensor(5, 0, 1024 * 32, .float16), mask, out_v, out_i, null, null);
+    try std.testing.expectError(error.InvalidShape, validateQ2GemvTop32(.{ .m_rows = 1, .k_dim = 2048, .n_tot = 1024, .vocab = 896, .has_mask = false, .need_lse = false }, x_rot, dummyTensor(3, 0, 1024 * 512, .uint8), dummyTensor(4, 0, 1024 * 32, .float16), dummyTensor(5, 0, 1024 * 32, .float16), mask, out_v, out_i, null, null));
+    try validateQ2GemvTop32(.{ .m_rows = 1, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = false, .need_lse = false }, x_rot, dummyTensor(3, 0, 1024 * 512, .uint8), dummyTensor(4, 0, 1024 * 32, .float16), dummyTensor(5, 0, 1024 * 32, .float16), mask, out_v, out_i, null, null);
     try std.testing.expectError(error.InvalidShape, validateQ2NaxSmallM(.{ .m_rows = 17, .k_dim = 2048, .n_tot = 512, .vocab = 512, .has_mask = true, .need_lse = false }, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, null, null));
-    try std.testing.expectError(error.InvalidShape, validateQ2GemvTop32(.{ .m_rows = 4, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = false, .need_lse = false }, x_rot, dummyTensor(3, 0, 1024 * 512, .uint8), dummyTensor(4, 0, 1024 * 32, .float16), dummyTensor(5, 0, 1024 * 32, .float16), mask, out_v, out_i, null, null));
+    try std.testing.expectError(error.InvalidShape, validateQ2GemvTop32(.{ .m_rows = 2, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = false, .need_lse = false }, x_rot, dummyTensor(3, 0, 1024 * 512, .uint8), dummyTensor(4, 0, 1024 * 32, .float16), dummyTensor(5, 0, 1024 * 32, .float16), mask, out_v, out_i, null, null));
 
     const top_ids = dummyTensor(20, 0, 7 * 16, .int32);
     const top_lps = dummyTensor(21, 0, 7 * 16, .float32);
     const x_rot_bf16 = dummyTensor(22, 0, 7 * 2048, .bfloat16);
     // Pass 1 has no BF16 kernel -> must fail closed on BF16 x_rot.
     try std.testing.expectError(error.UnsupportedDtype, validateQ2NaxSmallM(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .has_mask = true, .need_lse = false }, x_rot_bf16, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, null, null));
-    try std.testing.expectError(error.UnsupportedDtype, validateQ2GemvTop32(.{ .m_rows = 2, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = false, .need_lse = false }, x_rot_bf16, dummyTensor(3, 0, 1024 * 512, .uint8), dummyTensor(4, 0, 1024 * 32, .float16), dummyTensor(5, 0, 1024 * 32, .float16), mask, out_v, out_i, null, null));
+    try std.testing.expectError(error.UnsupportedDtype, validateQ2GemvTop32(.{ .m_rows = 1, .k_dim = 2048, .n_tot = 1024, .vocab = 1024, .has_mask = false, .need_lse = false }, x_rot_bf16, dummyTensor(3, 0, 1024 * 512, .uint8), dummyTensor(4, 0, 1024 * 32, .float16), dummyTensor(5, 0, 1024 * 32, .float16), mask, out_v, out_i, null, null));
     // Pass 2 rerank accepts both F16 and BF16 x_rot.
     try validateQ2RerankBlk(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 16, .need_lse = true }, x_rot, wq, ws, out_v, out_i, out_m, out_s, top_ids, top_lps);
     try validateQ2RerankBlk(.{ .m_rows = 7, .k_dim = 2048, .n_tot = 512, .vocab = 512, .num_tgs = 8, .topk = 16, .need_lse = true }, x_rot_bf16, wq, ws, out_v, out_i, out_m, out_s, top_ids, top_lps);

@@ -706,10 +706,31 @@ test "gpu-oq4e-gdn-attn-lm-parity: RowExact scalar-tail (n_out % RPS != 0) 0-ULP
     }
 
     // 2. Single Q6-G64 (`RPS=4` across M=1..5, both BF16 & direct F32): `n_out in {5, 6, 7, 15}` hits every `store_row_tail` branch.
+    //    `affine_matmul` retired Q6-G64 unaligned `qmv_fast[1]` (served Q6-G64 `lm_head` has N=248320 % 64 == 0),
+    //    so compute the stock M=1 reference on an 8-aligned padded weight matrix (`n_pad`) and slice rows `0..n_out-1`.
     for ([_]usize{ 5, 6, 7, 15 }) |n_out| {
+        const n_pad: usize = (n_out + 7) & ~@as(usize, 7);
         const w_ex = try fillExactDyadicAffine(&arena, 6, n_out, K, 0xD200 + n_out);
-        const a_rnd: fx.Affine = .{ .seed = 0xE200 + n_out, .bits = 6, .group = 64, .unit = 0x1p-10, .n = n_out, .k = K };
-        const w_rnd = try allocAffine(&arena, a_rnd);
+        const a_rnd: fx.Affine = .{ .seed = 0xE200 + n_out, .bits = 6, .group = 64, .unit = 0x1p-10, .n = n_pad, .k = K };
+        const w_rnd_pad = try allocAffine(&arena, a_rnd);
+        const w_rnd: AffineTensors = .{
+            .w_q = firstRows(w_rnd_pad.w_q, n_out),
+            .scales = firstRows(w_rnd_pad.scales, n_out),
+            .biases = firstRows(w_rnd_pad.biases, n_out),
+        };
+
+        try std.testing.expectError(
+            error.UnsupportedFormat,
+            nax_bf16.affine_matmul.planAffineMatmul(
+                nax_bf16.affine_matmul.DeviceProfile.fromDevice(&ctx.dev),
+                .{ .bits = 6, .group_size = 64 },
+                1,
+                @intCast(n_out),
+                K,
+                0,
+                0,
+            ),
+        );
 
         const cpu_ref = try std.testing.allocator.alloc(u16, MAX_M * n_out);
         defer std.testing.allocator.free(cpu_ref);
@@ -717,15 +738,15 @@ test "gpu-oq4e-gdn-attn-lm-parity: RowExact scalar-tail (n_out % RPS != 0) 0-ULP
 
         const stock_ref = try std.testing.allocator.alloc(u16, MAX_M * n_out);
         defer std.testing.allocator.free(stock_ref);
-        const y_one = try arena.allocTensor(&.{ 1, @intCast(n_out) }, .bfloat16);
+        const y_one = try arena.allocTensor(&.{ 1, @intCast(n_pad) }, .bfloat16);
         for (0..MAX_M) |r| {
             @memcpy(x_one.hostSlice(u16).?, x_rand.hostSlice(u16).?[r * K ..][0..K]);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 6, .group_size = 64 }, x_one, w_rnd.w_q, w_rnd.scales, w_rnd.biases, y_one, null);
+            _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc, .{ .bits = 6, .group_size = 64 }, x_one, w_rnd_pad.w_q, w_rnd_pad.scales, w_rnd_pad.biases, y_one, null);
             enc.end();
             _ = try cb.commitAndWait();
-            @memcpy(stock_ref[r * n_out ..][0..n_out], y_one.hostSlice(u16).?);
+            @memcpy(stock_ref[r * n_out ..][0..n_out], y_one.hostSlice(u16).?[0..n_out]);
         }
 
         const y_ex_bf16 = try arena.allocTensor(&.{ MAX_M, @intCast(n_out) }, .bfloat16);

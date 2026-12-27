@@ -1071,7 +1071,7 @@ test "gpu-issue38-parity: Q2Top32RerankBlk BF16 score-exact + F16 negative contr
     try std.testing.expect(f16_score_diffs > 0);
 
     // 4b. Full Pass 1 + Pass 2 E2E (NO hand-seeded shortlist!) on near-tie rows for BOTH
-    //     Pass-1 GEMV (`M=3`, `q2GemvBundleFor`) and Pass-1 NAX Small-M (`M=8`, `q2_nax_smallm_lse1_bundle`).
+    //     Pass-1 GEMV (`M=1`, `q2GemvBundleFor`) and Pass-1 NAX Small-M (`M=8`, `q2_nax_smallm_lse1_bundle`).
     {
         const p1_v_nax = try arena.allocTensor(&.{ @intCast(m), @intCast(num_tgs_nax), 4 }, .float32);
         const p1_i_nax = try arena.allocTensor(&.{ @intCast(m), @intCast(num_tgs_nax), 4 }, .int32);
@@ -1080,18 +1080,18 @@ test "gpu-issue38-parity: Q2Top32RerankBlk BF16 score-exact + F16 negative contr
         const e2e_ids_nax = try arena.allocTensor(&.{@intCast(m)}, .int32);
         const e2e_lps_nax = try arena.allocTensor(&.{@intCast(m)}, .float32);
 
-        const m3: u32 = 3;
-        const x_rot_f16_m3 = try qs.Tensor.initContiguous(x_rot_f16.mtlBuf(), x_rot_f16.byteOffset(), x_rot_f16.hostPtr(), &.{ @intCast(m3), @intCast(k_dim) }, .float16);
-        const x_rot_bf16_m3 = try qs.Tensor.initContiguous(x_rot_bf16.mtlBuf(), x_rot_bf16.byteOffset(), x_rot_bf16.hostPtr(), &.{ @intCast(m3), @intCast(k_dim) }, .bfloat16);
-        const p1_v_gemv = try arena.allocTensor(&.{ @intCast(m3), @intCast(num_tgs_gemv), 4 }, .float32);
-        const p1_i_gemv = try arena.allocTensor(&.{ @intCast(m3), @intCast(num_tgs_gemv), 4 }, .int32);
-        const p1_m_gemv = try arena.allocTensor(&.{ @intCast(m3), @intCast(num_tgs_gemv) }, .float32);
-        const p1_s_gemv = try arena.allocTensor(&.{ @intCast(m3), @intCast(num_tgs_gemv) }, .float32);
-        const e2e_ids_gemv = try arena.allocTensor(&.{@intCast(m3)}, .int32);
-        const e2e_lps_gemv = try arena.allocTensor(&.{@intCast(m3)}, .float32);
+        const m1: u32 = 1;
+        const x_rot_f16_m1 = try qs.Tensor.initContiguous(x_rot_f16.mtlBuf(), x_rot_f16.byteOffset(), x_rot_f16.hostPtr(), &.{ @intCast(m1), @intCast(k_dim) }, .float16);
+        const x_rot_bf16_m1 = try qs.Tensor.initContiguous(x_rot_bf16.mtlBuf(), x_rot_bf16.byteOffset(), x_rot_bf16.hostPtr(), &.{ @intCast(m1), @intCast(k_dim) }, .bfloat16);
+        const p1_v_gemv = try arena.allocTensor(&.{ @intCast(m1), @intCast(num_tgs_gemv), 4 }, .float32);
+        const p1_i_gemv = try arena.allocTensor(&.{ @intCast(m1), @intCast(num_tgs_gemv), 4 }, .int32);
+        const p1_m_gemv = try arena.allocTensor(&.{ @intCast(m1), @intCast(num_tgs_gemv) }, .float32);
+        const p1_s_gemv = try arena.allocTensor(&.{ @intCast(m1), @intCast(num_tgs_gemv) }, .float32);
+        const e2e_ids_gemv = try arena.allocTensor(&.{@intCast(m1)}, .int32);
+        const e2e_lps_gemv = try arena.allocTensor(&.{@intCast(m1)}, .float32);
 
         const pso_p1_nax = try ctx.pipelines.getOrCompileBundle(ctx.dev, nax_int8.q2_lm_head.q2_nax_smallm_lse1_bundle);
-        const pso_p1_gemv = try ctx.pipelines.getOrCompileBundle(ctx.dev, try nax_int8.q2_lm_head.q2GemvBundleFor(m3, true));
+        const pso_p1_gemv = try ctx.pipelines.getOrCompileBundle(ctx.dev, try nax_int8.q2_lm_head.q2GemvBundleFor(m1, true));
 
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
@@ -1100,19 +1100,19 @@ test "gpu-issue38-parity: Q2Top32RerankBlk BF16 score-exact + F16 negative contr
             .m_rows = m, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = true,
         }, x_rot_f16, wq_q2, ws_q2, wb_q2, mask, p1_v_nax, p1_i_nax, p1_m_nax, p1_s_nax);
         try nax_int8.q2_lm_head.encodeQ2GemvTop32WithPso(&enc, pso_p1_gemv, .{
-            .m_rows = m3, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = true,
-        }, x_rot_f16_m3, wq_q2, ws_q2, wb_q2, mask, p1_v_gemv, p1_i_gemv, p1_m_gemv, p1_s_gemv);
+            .m_rows = m1, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .has_mask = false, .need_lse = true,
+        }, x_rot_f16_m1, wq_q2, ws_q2, wb_q2, mask, p1_v_gemv, p1_i_gemv, p1_m_gemv, p1_s_gemv);
         enc.memoryBarrierBuffers();
         try nax_int8.q2_lm_head.encodeQ2RerankBlkWithPso(&enc, pso_bf16_lse, .{
             .m_rows = m, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .num_tgs = num_tgs_nax, .topk = 1, .need_lse = true,
         }, x_rot_bf16, wq, ws, p1_v_nax, p1_i_nax, p1_m_nax, p1_s_nax, e2e_ids_nax, e2e_lps_nax);
         try nax_int8.q2_lm_head.encodeQ2RerankBlkWithPso(&enc, pso_bf16_lse, .{
-            .m_rows = m3, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .num_tgs = num_tgs_gemv, .topk = 1, .need_lse = true,
-        }, x_rot_bf16_m3, wq, ws, p1_v_gemv, p1_i_gemv, p1_m_gemv, p1_s_gemv, e2e_ids_gemv, e2e_lps_gemv);
+            .m_rows = m1, .k_dim = k_dim, .n_tot = vocab, .vocab = vocab, .num_tgs = num_tgs_gemv, .topk = 1, .need_lse = true,
+        }, x_rot_bf16_m1, wq, ws, p1_v_gemv, p1_i_gemv, p1_m_gemv, p1_s_gemv, e2e_ids_gemv, e2e_lps_gemv);
         enc.end();
         _ = try cb.commitAndWait();
 
         try std.testing.expectEqualSlices(i32, &want_ids, e2e_ids_nax.hostSlice(i32).?);
-        try std.testing.expectEqualSlices(i32, want_ids[0..m3], e2e_ids_gemv.hostSlice(i32).?);
+        try std.testing.expectEqualSlices(i32, want_ids[0..m1], e2e_ids_gemv.hostSlice(i32).?);
     }
 }

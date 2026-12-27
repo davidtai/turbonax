@@ -1803,7 +1803,7 @@ def map_v2_graph(
         if quant_rot.kind == "quant_b256_fast":
             return "quant_b256_fast_bf16"
         if quant_rot.kind == "quant_smallm_b256":
-            return "quant_smallm_b256_bf16"
+            return None
         if quant_rot.kind == "quant_moe_rot256_fast2":
             return "quant_moe_rot256_fast2_bf16"
         return None
@@ -1824,7 +1824,7 @@ def map_v2_graph(
             if qsa.elem_t == "float32" and qsa.tgs == 512 and qsa.topk == 512 and qsa.digits == 11 and qsa.items_thr == 16:
                 return "qsa_select_packed_f32_t512_k512_d11"
             if qsa.elem_t == "float32" and qsa.tgs == 512 and qsa.topk == 64 and qsa.digits == 11 and qsa.items_thr == 16:
-                return "qsa_select_packed_f32_t512_k64_d11"
+                return None
             if qsa.elem_t == "float16" and qsa.tgs == 128 and qsa.topk == 512 and qsa.digits == 8 and qsa.items_thr == 32:
                 return "qsa_select_packed_f16_t128_k512_d8"
             if qsa.elem_t == "float16" and qsa.tgs == 512 and qsa.topk == 512 and qsa.digits == 11 and qsa.items_thr == 16:
@@ -2010,7 +2010,7 @@ def map_v2_graph(
             if hc_up_mix_prefill_from_h.bn == 128 and hc_up_mix_prefill_from_h.hc6_swz == 1:
                 return "hc_up_mix_prefill_from_h_bn128_swz1"
             if hc_up_mix_prefill_from_h.bn == 32 and hc_up_mix_prefill_from_h.hc6_swz == 0:
-                return "hc_up_mix_prefill_from_h_bn32_swz0"
+                return "hc_up_mix_prefill_from_h_bn128_swz1"
         return None
     if dense_i8_fold is not None:
         if (
@@ -2270,7 +2270,7 @@ def map_v2_graph(
     if gemv.ty == "float32":
         if base == "tnx_hint8_gemv_blk_fast1" and 1 <= gemv.bm <= 6:
             return f"nax_int8_gemv_i8_b256f_fast1_m{gemv.bm}_f32"
-        if base == "tnx_hint8_gemv_blk_nsg4" and 7 <= gemv.bm <= sizes.max_compiled_bm:
+        if base == "tnx_hint8_gemv_blk_nsg4" and 7 <= gemv.bm <= 8:
             return f"nax_int8_gemv_i8_b256f_m{gemv.bm}_f32"
         return None
     return None

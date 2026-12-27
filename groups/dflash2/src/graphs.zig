@@ -458,22 +458,6 @@ pub const graph_dflash2_attn_part_bf16 = makeSimpleMapGraph(
     VT_F32,
 );
 
-pub const graph_dflash2_attn_part_sp_bf16 = makeSimpleMapGraph(
-    "dflash2_attn_part_sp_bf16",
-    "dflash2/dflash2_attn_core.qkh.hpp",
-    "Dflash2AttnPartSpLoader",
-    "Dflash2AttnPartSpStore",
-    "Dflash2AttnPartCore",
-    &.{ roBuf("q", VT_BF16), roBuf("kb", VT_BF16), roBuf("vb", VT_BF16), roBuf("k_ctx", VT_BF16), roBuf("v_ctx", VT_BF16), roBuf("meta", VT_I32) },
-    &.{woBuf("out", VT_BF16)},
-    &.{ scalarU32("q_len"), scalarU32("is_causal") },
-    ATTN_PART_SMEM_BYTES,
-    SUPPORTED_HEAD_DIM,
-    SUPPORTED_HEAD_DIM,
-    VT_BF16,
-    VT_BF16,
-);
-
 // Split-K Attention Merge (L63) on shared qs_cores::MapCore + Dflash2AttnMergeLoader + StoreBf16HwElem.
 pub const graph_dflash2_attn_merge_bf16 = makeSharedMapGraph(
     "dflash2_attn_merge_bf16",
@@ -601,7 +585,6 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dflash2_qkv_norm_rope_bf16, .served_base_name = "msv_q4dflash2_qkv_norm_rope" },
     .{ .graph = graph_dflash2_swiglu_bf16, .served_base_name = "msv_q4dflash2_swiglu" },
     .{ .graph = graph_dflash2_attn_part_bf16, .served_base_name = "msv_q4dflash2_attn_part" },
-    .{ .graph = graph_dflash2_attn_part_sp_bf16, .served_base_name = "msv_q4dflash2_attn_sp" },
     .{ .graph = graph_dflash2_attn_merge_bf16, .served_base_name = "msv_q4dflash2_attn_merge" },
     .{ .graph = graph_dflash2_edges_probs_bf16, .served_base_name = "msv_q4dflash2_edges_probs" },
     .{ .graph = graph_dflash2_scatter_probs_f32, .served_base_name = "msv_q4dflash2_scatter_probs" },

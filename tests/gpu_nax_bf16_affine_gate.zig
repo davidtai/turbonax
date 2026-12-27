@@ -1122,7 +1122,6 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
         .{ .label = "q8_g64_m1_fast_n32", .fmt = q8_g64, .m = 1, .n = 32, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
         .{ .label = "q8_g64_m1_fast_n4", .fmt = q8_g64, .m = 1, .n = 4, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_1_r_4" },
         .{ .label = "q8_g64_m1_fast_n1", .fmt = q8_g64, .m = 1, .n = 1, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_1_r_4" },
-        .{ .label = "q8_g64_m1_general_k192", .fmt = q8_g64, .m = 1, .n = 256, .k = 192, .stock = "affine_qmv_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4", .check_f64 = true },
         .{ .label = "q8_g64_m2_wide", .fmt = q8_g64, .m = 2, .n = 2048, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_2_kl_8_batch_0" },
         .{ .label = "q8_g64_m3_wide", .fmt = q8_g64, .m = 3, .n = 2048, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_3_kl_8_batch_0" },
         .{ .label = "q8_g64_m4_wide", .fmt = q8_g64, .m = 4, .n = 2048, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_4_kl_8_batch_0", .check_f64 = true },
@@ -1148,7 +1147,6 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
         .{ .label = "q8_g64_m24_tgp_bm32_n16416", .fmt = q8_g64, .m = 24, .n = 16416, .k = 2048, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_64_wm_2_wn_2" },
         // Q8-G128 (shared expert shapes)
         .{ .label = "q8_g128_m1_fast_512x2048", .fmt = q8_g128, .m = 1, .n = 512, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_128_b_8_hgs_0_batch_0_pr_0_r_4", .check_f64 = true },
-        .{ .label = "q8_g128_m1_general_k384", .fmt = q8_g128, .m = 1, .n = 256, .k = 384, .stock = "affine_qmv_bfloat16_t_gs_128_b_8_hgs_0_batch_0_pr_0_r_4" },
         .{ .label = "q8_g128_m4_wide_512x2048", .fmt = q8_g128, .m = 4, .n = 512, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_128_b_8_hgs_0_nv_4_kl_8_batch_0" },
         .{ .label = "q8_g128_m7_wide_2048x512", .fmt = q8_g128, .m = 7, .n = 2048, .k = 512, .stock = "affine_qmv_wide_bfloat16_t_gs_128_b_8_hgs_0_nv_7_kl_8_batch_0", .check_f64 = true },
         .{ .label = "q8_g128_m8_nax_512x2048", .fmt = q8_g128, .m = 8, .n = 512, .k = 2048, .stock = "affine_qmv_nax_bfloat16_t_gs_128_b_8_hgs_0_wk_8_bn_32", .check_f64 = true },
@@ -1159,7 +1157,6 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
         .{ .label = "q8_g128_m65_splitk_stock_n32", .fmt = q8_g128, .m = 65, .n = 32, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_128_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
         // Q6-G64 (lm_head M=1..8 + prefill)
         .{ .label = "q6_g64_m1_fast_lm_head", .fmt = q6_g64, .m = 1, .n = 248320, .k = 2048, .stock = "affine_qmv_fast_bfloat16_t_gs_64_b_6_hgs_0_batch_0_pr_0_r_4", .check_f64 = true },
-        .{ .label = "q6_g64_m1_general_k192", .fmt = q6_g64, .m = 1, .n = 256, .k = 192, .stock = "affine_qmv_bfloat16_t_gs_64_b_6_hgs_0_batch_0_pr_0_r_4" },
         .{ .label = "q6_g64_m2_wide", .fmt = q6_g64, .m = 2, .n = 4096, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_6_hgs_0_nv_2_kl_8_batch_0" },
         .{ .label = "q6_g64_m3_wide", .fmt = q6_g64, .m = 3, .n = 4096, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_6_hgs_0_nv_3_kl_8_batch_0" },
         .{ .label = "q6_g64_m4_wide_lm_head", .fmt = q6_g64, .m = 4, .n = 248320, .k = 2048, .stock = "affine_qmv_wide_bfloat16_t_gs_64_b_6_hgs_0_nv_4_kl_8_batch_0", .check_f64 = true },
@@ -1170,7 +1167,6 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
         .{ .label = "q6_g64_m64_nax_splitk", .fmt = q6_g64, .m = 64, .n = 512, .k = 2048, .stock = "affine_qmm_t_nax_splitk_bfloat16_t_gs_64_b_6_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .check_f64 = true },
         .{ .label = "q6_g64_m512_staged", .fmt = q6_g64, .m = 512, .n = 2048, .k = 2048, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_6_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1" },
         .{ .label = "q6_g64_m65_splitk_stock_n32", .fmt = q6_g64, .m = 65, .n = 32, .k = 2048, .stock = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_6_hgs_0_alN_1_batch_0_bm_32_bn_32" },
-        .{ .label = "q6_g64_m65_tgp_bm64_n16416", .fmt = q6_g64, .m = 65, .n = 16416, .k = 2048, .stock = "affine_qmm_t_nax_bfloat16_t_gs_64_b_6_hgs_0_alN_0_batch_0_bm_64_bn_64_wm_2_wn_2" },
         // Q4-G32 (proves bits=4, group_size=32 on the exact same parameterized loader)
         .{ .label = "q4_g32_m1_fast", .fmt = q4_g32, .m = 1, .n = 256, .k = 512, .stock = "affine_qmv_fast_bfloat16_t_gs_32_b_4_hgs_0_batch_0_pr_0_r_4", .check_f64 = true },
         .{ .label = "q4_g32_m4_wide", .fmt = q4_g32, .m = 4, .n = 256, .k = 512, .stock = "affine_qmv_wide_bfloat16_t_gs_32_b_4_hgs_0_nv_4_kl_8_batch_0", .check_f64 = true },
@@ -1181,6 +1177,13 @@ test "gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, an
     for (matmul_cases, 0..) |tc, idx| {
         try runMatmulParityCase(&ctx, tc, 0x9000 + @as(u64, idx) * 17);
     }
+
+    // Retired odd-alignment bundles must fail closed with `error.UnsupportedFormat`.
+    const prof = affine_matmul.DeviceProfile.fromDevice(&ctx.dev);
+    try std.testing.expectError(error.UnsupportedFormat, affine_matmul.planAffineMatmul(prof, q8_g64, 1, 256, 192, 0, 0));
+    try std.testing.expectError(error.UnsupportedFormat, affine_matmul.planAffineMatmul(prof, q8_g128, 1, 256, 384, 0, 0));
+    try std.testing.expectError(error.UnsupportedFormat, affine_matmul.planAffineMatmul(prof, q6_g64, 1, 256, 192, 0, 0));
+    try std.testing.expectError(error.UnsupportedFormat, affine_matmul.planAffineMatmul(prof, q6_g64, 65, 16416, 2048, 0, 0));
 
     // Row-selective embedding gather parity across all 4 formats + full V=248320 + OOB safety
     try runEmbedGatherParityCase(&ctx, q8_g64, 1024, 1, 2048, false, 0xE001);
