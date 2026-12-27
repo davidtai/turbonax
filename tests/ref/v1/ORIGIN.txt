@@ -1,0 +1,15 @@
+# The v1 kernel texts that GPU gates still compare with. Not a second v1: only code under tests/ may read this folder.
+# The files are byte for byte what src/ held on main before v1 left. Never edit one; tests/v1_reference_test.zig checks.
+# A line: sha256, path from here, "mlx" if the text derives from MLX (then NOTICE names it) or "own", then its origin.
+4469b60200e9b45c72e745111ffdf021cc2e2e7030bf22708fad07d27c96c26e  decoded_gather/gather_nax.metal  own  src/decoded_gather/gather_nax.metal at main 15d73e71
+8ea043e497e32b059a2fdf92faa3222a1928a28f092792f7325e7aa2ce81ceae  decoded_gather/gather_nax_gu.metal  own  src/decoded_gather/gather_nax_gu.metal at main 15d73e71
+1787cf197d9465f12b4b56a17bdac56455595396701e867f1cca520d810d6bc8  gather/gather_qmm_nax.metal  own  src/gather/gather_qmm_nax.metal at main 15d73e71
+a9febccc8cf41b884b47816c7c2e952dec6ea82031b5f6cceeb55dfa0b173a13  gather/gather_qmm_nax_header.metal  mlx  src/gather/gather_qmm_nax_header.metal at main 15d73e71
+078e4e5b34fc8cd3baee0ce151b057d58f9fb9d3126aa1f7526fd8d891f1d4d1  gather/gather_qmm_nax_mapped.metal  own  src/gather/gather_qmm_nax_mapped.metal at main 15d73e71
+9510a24e87f3705fcf9ae5ce16f7a7d21e5da31c5365d13f3d2991c6250726f3  gather/gather_qmm_nax_mapped_header.metal  mlx  src/gather/gather_qmm_nax_mapped_header.metal at main 15d73e71
+d95f226a1115256c06713fd3138bb5f85501cc4e44d9b19f6717c065e125e6f8  gather/gather_qmm_nax_scan.metal  own  src/gather/gather_qmm_nax_scan.metal at main 15d73e71
+b35e95a1cf9d582bd08924e220f2ec11acb79d6bea7a295b9520c31dbd063a13  gather/gather_qmm_nax_staged.metal  own  src/gather/gather_qmm_nax_staged.metal at main 15d73e71
+1c08fb65cecfcd706b949aa8b3f543e305daee3d403617c6812c1053e8709634  gather/gather_qmm_nax_staged_header.metal  mlx  src/gather/gather_qmm_nax_staged_header.metal at main 15d73e71
+4df10eb5b1d10fababb31f4286db20b7c700be76fc9630e1fe00dd4cadd43c8b  mlx_gemm/mlx_gemm_loop.metal  mlx  src/mlx_gemm/mlx_gemm_loop.metal at main 15d73e71
+0706090a88338971faa1c1399d09e707fbad91aa1229174f6c36769452a0504c  mlx_gemm/mlx_gemm_nt.metal  mlx  src/mlx_gemm/mlx_gemm_nt.metal at main 15d73e71
+edef43ae9efe927dc66a9311cfb8fcf31f5e49b2b757b92d83d211e601826c73  narrow/gemm_n32.metal  own  src/narrow/gemm_n32.metal at main 15d73e71

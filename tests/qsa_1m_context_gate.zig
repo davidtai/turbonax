@@ -121,9 +121,9 @@ fn cpuRefScoreDecodeExtraBlock(
         const sn: f32 = @sin(ang);
         const a = v[lane];
         const b = v[lane + 32];
-        // Stock MLX `rope` (`quicksilver/packages/groups/ops/kernels/ops_norm_reduce_core.qkh.hpp:909-911`)
-        // and `qsa_pool_k_prep` store the rotated pooled key into `.bfloat16` `qsa_k_pool`, so
-        // `QsaScoreDecodeCore` rounds `r0, r1` to BF16 (`130698cc`) for 0-ULP parity with sequential M=1.
+        // Both `mlx-serve` (`22aff56d`: `src/plugins/qwen4_exp/kernels/qsa_pool_rope.metal:24-29`,
+        // `qsa/pooled.zig:202-215`) and stock MLX (`rope.metal:145`, `static_cast<T>(rx1)`) store
+        // the rotated pooled key in `.bfloat16`, so `QsaScoreDecodeCore` rounds `r0, r1` to BF16 (`130698cc`).
         v[lane] = f32RoundBf16(a * cs - b * sn);
         v[lane + 32] = f32RoundBf16(a * sn + b * cs);
     }

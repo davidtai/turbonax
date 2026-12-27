@@ -227,7 +227,7 @@ fn compileMutatedKernel(
     }
     const mutated = try std.mem.replaceOwned(u8, allocator, src, needle, replacement);
     defer allocator.free(mutated);
-    return try mut_cache.getOrCompileStaticFc(dev, .msl, mutated, bundle.fn_name_z, bundle.math_mode, fc);
+    return try mut_cache.getOrCompileLangFc(dev, .msl, mutated, bundle.fn_name_z, bundle.math_mode, fc);
 }
 
 // =============================================================================

@@ -7,7 +7,7 @@
 //!   - `encodeGatherQmmStaged` (`GatherQmmStagedCore`, FP4 plain + optional token-order scatter `k in 1..8`).
 //!   - `encodeGatherQmmStagedPaired` (`GatherQmmStagedCore`, FP4 paired gate+up across all 16 staged/wide tiles).
 //!
-//! Bit-identical to `src/gather/gather.zig` and `gather_qmm_nax*.metal`.
+//! Bit-identical to v1's sorted gather and its `gather_qmm_nax*.metal`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -51,7 +51,7 @@ pub const Plan = struct {
     }
 };
 
-/// Exact port of `src/gather/gather.zig:plan`.
+/// Exact port of v1's gather planner.
 pub fn plan(rows: u32, experts: u32, k: u32, n: u32, paired: bool) Plan {
     if ((k % 64) != 0 or (n % 64) != 0) return .{ .sched = .seg, .bm = 64, .bk = 64, .gx = 0, .pad = 0 };
     const per_expert = rows / @max(experts, 1);
@@ -365,7 +365,7 @@ pub const GatherQmmSpec = struct {
     /// Output `[M, 1, N]` bf16.
     y: qs.Tensor,
     /// Prompt-mode flag: when `false` (default, non-prompt / MTP verify), enforces v1's
-    /// sorted row-block floor (`M >= 16 && M / E >= 4`, `src/gather/gather.zig:93`) because
+    /// sorted row-block floor (`M >= 16 && M / E >= 4`) because
     /// below that MLX runs `gather_qmv` with a different reduction order and served MTP verify
     /// rounds must preserve those bits. When `true` (prompt), no such bits are preserved and
     /// `M < 16` is the caller's speed choice.
@@ -433,8 +433,8 @@ fn validateGatherPlainDims(
 
     const m = try op_contract.checkedPosDimU32(yf.shape[0]);
     if (yf.shape[1] != 1 or yf.shape[2] != wf.shape[1]) return error.InvalidShape;
-    // Non-prompt paths enforce v1's sorted row-block floor (`M >= 16 && M / E >= 4`,
-    // `src/gather/gather.zig:93`): below that, MLX runs `gather_qmv` with another sum order,
+    // Non-prompt paths enforce v1's sorted row-block floor (`M >= 16 && M / E >= 4`):
+    // below that, MLX runs `gather_qmv` with another sum order,
     // and served MTP verify rounds must keep those bits. Prompt paths (`prompt == true`) keep
     // no such bits; any `M < 16` threshold is a caller speed choice.
     if (!cp.prompt and (m < 16 or (m / e) < 4)) return error.InvalidShape;
@@ -631,7 +631,7 @@ pub const GatherQmmPairedSpec = struct {
     /// Dummy `[>= 1]` f32 buffer bound to unread f32 slots (`rw` / `row_wt`).
     dummy_f32: qs.Tensor,
     /// Prompt-mode flag: when `false` (default, non-prompt / MTP verify), enforces v1's
-    /// sorted row-block floor (`M >= 16 && M / E >= 4`, `src/gather/gather.zig:93`).
+    /// sorted row-block floor (`M >= 16 && M / E >= 4`).
     /// When `true` (prompt, e.g. fused-bank prompt/routed), `M < 16` is the caller's speed choice.
     prompt: bool = false,
     override_plan: ?Plan = null,
@@ -738,8 +738,8 @@ fn validateGatherPairedDims(
 
     const m = try op_contract.checkedPosDimU32(yf.shape[0]);
     if (yf.shape[1] != 1 or yf.shape[2] != @as(i32, @intCast(n))) return error.InvalidShape;
-    // Non-prompt paths enforce v1's sorted row-block floor (`M >= 16 && M / E >= 4`,
-    // `src/gather/gather.zig:93`): below that, MLX runs `gather_qmv` with another sum order,
+    // Non-prompt paths enforce v1's sorted row-block floor (`M >= 16 && M / E >= 4`):
+    // below that, MLX runs `gather_qmv` with another sum order,
     // and served MTP verify rounds must keep those bits. Prompt paths (`prompt == true`) keep
     // no such bits; any `M < 16` threshold is a caller speed choice.
     if (!cp.prompt and (m < 16 or (m / e) < 4)) return error.InvalidShape;
@@ -1581,7 +1581,7 @@ pub fn encodeGatherQmmStagedPaired(
 }
 
 test "gemm_gather/gather_qmm: planner, staged gate-up schedule, and contracts match v1" {
-    // Exact port of src/gather/gather.zig casePlanner + caseStagedGateUpSchedule.
+    // Exact port of v1's casePlanner and caseStagedGateUpSchedule tests.
     try std.testing.expectEqual(Plan{ .sched = .db, .bm = 96, .bk = 64, .gx = 32, .pad = 0 }, plan(81920, 512, 2560, 640, false));
     try std.testing.expectEqual(Plan{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 8192 }, plan(81920, 512, 2560, 640, true));
     try std.testing.expectEqual(Plan{ .sched = .db, .bm = 64, .bk = 64, .gx = 0, .pad = 0 }, plan(16384, 512, 2560, 640, false));

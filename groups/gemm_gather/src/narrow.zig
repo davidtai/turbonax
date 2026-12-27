@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed Quicksilver CBC runtime dispatch for `NarrowGemmN32Core`:
 //!   y[L, 32] (bf16 | f16 | f32) = x[L, K] (bf16) . w[32, K]^T (bf16), K % 256 == 0, L >= 1.
-//! Bit-identical to `src/narrow/gemm_n32.metal` (`turbonax.narrow.gemmN32`).
+//! Bit-identical to v1's `gemm_n32.metal`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
