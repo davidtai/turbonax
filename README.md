@@ -40,7 +40,9 @@ under [docs/kernels/](docs/kernels/) says what its tests compare bit for bit.
 
 ## Using it
 
-TurboNAX is one Zig module, `turbonax`, with its root at `src/root.zig`. Besides `std`, it imports one module that the
+TurboNAX is migrating from its v1 MLX-array API (`src/`) to v2 Quicksilver kernel groups (`groups/`); existing v1 consumers stay on `v1.0.0` (or their pinned v1 commit).
+
+TurboNAX's v1 Zig module, `turbonax`, has its root at `src/root.zig`. Besides `std`, it imports one module that the
 consumer supplies, `sdk`. The `sdk` that TurboNAX is tested against is the module of the mlx-serve plugin kit pinned
 in `build.zig.zon` as `mlx_serve_kit`: what that kit's `src/kit.zig` exports (`mlx`, `mlx_device`, `log`, `nax_host`,
 `blocks`, `system`) is the contract, and `zig build suite-check -Dsuite` compiles every use of it. A change that uses
@@ -89,7 +91,7 @@ dense GEMM's kernel cache holds 1,024 kernels, and one more fails with `error.Tu
 
 Several modules take a mutex around their kernel caches. They are `root.zig` (the dense GEMMs, the split-K pass, the
 quantizer, the sign tables and the machine key), `w8a8`, `hint8_gemv`, `hint8_decode`, `hint8_w8a16_b256`,
-`hint8_convert`, `hint8_moe_fused`, `bf16_moe`, `hint4l.moe`, the four `qwen4` modules and `qsa`. The other modules,
+`hint8_moe_fused`, `hint4l.moe`, the `qwen4` modules and `qsa`. The other modules,
 `gather`, `hint8_moe` and the modules moved from mlx-serve, have no lock. Call those from one thread.
 
 ## The tuning table
@@ -139,7 +141,7 @@ from standard harness runs.
 ## Tests
 
 `zig build test` in this repository runs the tests that need no MLX. They cover the table's choice rule, the host
-references, the kernel digests, the `hint8-rf` pack (`src/pack/`), the int8 formats' oracle (`w8a8_block_f64`), and
+references, the kernel digests, the `hint8-rf` pack (`groups/quant/src/pack/`), the int8 formats' oracle (`w8a8_block_f64`), and
 the HINT8 GEMV's float64 reference (`hint8_gemv_f64`). The digest test checks `src/digests.txt`, the sha256 of every
 .metal file under `src/`. It fails when a kernel text changes without its line, or when a .metal file has no line.
 
@@ -161,7 +163,7 @@ Type any @min/@max result before arithmetic: a comptime bound narrows it.
 
 | item | what closes it |
 |---|---|
-| The converters have no check against a real model layer in this repository. | A consumer test that calls `suite.retrofitDiff` on one real layer of each converter, with a logged run. |
+| The converters have no check against a real model layer in this repository. | A consumer test that compares `groups/quant/src/hint8_convert.zig` against `tests/ref/retrofit.zig` on one real layer of each converter, with a logged run. |
 | Table rows in `src/tune.zig` only cover `applegpu_g17d`; other M5-class GPUs use the fallback config. | Standard harness tile races on those GPUs, adding rows to `src/tune.zig`. |
 
 ## Credits

@@ -85,4 +85,4 @@ float64 product, plus the output type's own rounding.
 | `gemmI8Block` | [`src/root.zig`](../../src/root.zig) |
 | `quantizeI8` | [`src/root.zig`](../../src/root.zig) |
 | `tune.pick`, `tune.candidates` | [`src/tune.zig`](../../src/tune.zig) |
-| `w8a8_block_f64.fold`, `.quantize` | [`src/w8a8/w8a8_block_f64.zig`](../../src/w8a8/w8a8_block_f64.zig) |
+| `w8a8_block_f64.fold`, `.quantize` | [`tests/ref/w8a8_block_f64.zig`](../../tests/ref/w8a8_block_f64.zig) |

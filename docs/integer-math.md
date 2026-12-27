@@ -129,14 +129,14 @@ per block).
   its per-channel mean per 32-key block, P per block against its row maximum, and V per channel, all to int8
   (`src/dit/int8_attn.zig:1`). It is lossy.
 - Two kernels give every row the bits of a one-row call, whatever the number of rows. They are `lane_qmm`
-  (`src/qmm/lane_qmm.zig:1`) and `lane_attn` (`src/attention/lane_attn.zig:1`). `nax_attention` runs long key ranges as
-  passes that give the bits of one dispatch (`src/attention/nax_attention.zig:1`).
+  (`src/qmm/lane_qmm.zig:1`) and `lane_attn` (`groups/attn/src/lane_attn.zig:1`). `nax_attention` runs long key ranges as
+  passes that give the bits of one dispatch (`groups/attn/src/nax_attention.zig:1`).
 - The LM-head GEMVs can scan a 2-bit copy of the HINT8 weight for 32 candidates and then rescore those rows with the
   exact HINT8 weight (`gemvQ2G64Top32RerankHint8`, `src/w8a8/hint8_decode.zig:1342`).
 - The QSA block selection breaks score ties by the smaller block index, so its output order is fixed
   (`src/attention/qsa.zig:1356`).
 - The OS's Metal Performance Primitives library decides how many elements of a `matmul2d` result each thread holds. Some
-  kernels keep those elements in arrays of a fixed size, CAP. Rule 2 of `src/mpp.metal` says that when a thread holds
+  kernels keep those elements in arrays of a fixed size, CAP. Rule 2 of `groups/common/mpp.metal` says that when a thread holds
   more than CAP elements, the kernel writes NaN to its outputs, so the loss shows instead of a silent drop. The DET_I32
   paths are the exception ([det-i32.md](det-i32.md#cautions)).
 

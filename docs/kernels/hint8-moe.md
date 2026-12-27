@@ -35,7 +35,7 @@ At decode width (M 1 to 8, or 1 to 16 with the shared expert; `hint8_moe_fused.z
 `moeGemvStage1SwigluRot` gathers each pair's expert rows, applies SwiGLU and rotates the result into f32.
 `moeGemvStage2WeightedSum` then computes each token's `topk` down projections and adds them with the scores, so the
 [M × topk, H] rows never reach memory. Expert-grouped and deduplicated forms load each active expert once when several tokens
-share it. `src/w8a8/bf16_moe.zig` has the same two decode stages for bf16 experts at M 1 to 4, and
+share it. `groups/nax_bf16/src/bf16_moe_decode.zig` has the same two decode stages for bf16 experts at M 1 to 4, and
 `src/w8a8/hint8_moe.zig` has the unfused HINT8 grouped GEMM and gather-GEMV that the tests use as a reference.
 
 The host reads about 90 `TNX_MOE_*` environment variables that pick tiles and kernel variants. The tests set them
@@ -89,6 +89,6 @@ does not call them.
 | `gemmI8BlockSwigluQuant` (dense Stage 1 for a 2-D weight) | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
 | `prewarmPrefillPsos` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
 | `coopGemmB256`, `moeGemvB256` (unfused reference) | [`src/w8a8/hint8_moe.zig`](../../src/w8a8/hint8_moe.zig) |
-| `moeGemvBf16Stage1Swiglu`, `moeGemvBf16Stage2Wsum` | [`src/w8a8/bf16_moe.zig`](../../src/w8a8/bf16_moe.zig) |
+| `encodeBf16MoeS1Swiglu`, `encodeBf16MoeS2Wsum` | [`groups/nax_bf16/src/bf16_moe_decode.zig`](../../groups/nax_bf16/src/bf16_moe_decode.zig) |
 | `moeRouteTilesB256Bm`, `buildPairTiles`, `rotQuant256` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
 | `coopGemmStage2Det5DeferredB256Bm`, `dispatchDetI32Finalize` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
