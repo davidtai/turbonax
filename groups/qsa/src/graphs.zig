@@ -781,13 +781,11 @@ pub const SelectPolicyConfig = struct {
 
 pub const SELECT_F16_T512_K512_D8: SelectPolicyConfig = .{ .tgs = 512, .topk = 512, .digits = 8, .items_thr = 16 };
 pub const SELECT_F32_T512_K512_D11: SelectPolicyConfig = .{ .tgs = 512, .topk = 512, .digits = 11, .items_thr = 16 };
-pub const SELECT_F32_T512_K64_D11: SelectPolicyConfig = .{ .tgs = 512, .topk = 64, .digits = 11, .items_thr = 16 };
 pub const SELECT_F16_T128_K512_D8: SelectPolicyConfig = .{ .tgs = 128, .topk = 512, .digits = 8, .items_thr = 32 };
 pub const SELECT_F16_T512_K512_D11: SelectPolicyConfig = .{ .tgs = 512, .topk = 512, .digits = 11, .items_thr = 16 };
 
 pub const node_qsa_select_f16_t512_k512_d8_loader = makeSelectLoader("qsa_select_f16_t512_k512_d8_loader", "QsaSelectHalf512K512D8Loader", VT_F16);
 pub const node_qsa_select_f32_t512_k512_d11_loader = makeSelectLoader("qsa_select_f32_t512_k512_d11_loader", "QsaSelectF32T512K512D11Loader", VT_F32);
-pub const node_qsa_select_f32_t512_k64_d11_loader = makeSelectLoader("qsa_select_f32_t512_k64_d11_loader", "QsaSelectF32T512K64D11Loader", VT_F32);
 pub const node_qsa_select_f16_t128_k512_d8_loader = makeSelectLoader("qsa_select_f16_t128_k512_d8_loader", "QsaSelectHalf128K512D8Loader", VT_F16);
 pub const node_qsa_select_f16_t512_k512_d11_loader = makeSelectLoader("qsa_select_f16_t512_k512_d11_loader", "QsaSelectHalf512K512D11Loader", VT_F16);
 
@@ -849,8 +847,6 @@ pub const graph_qsa_select_packed_f16_t512_k512_d8 =
     makeSelectGraph("qsa_select_packed_f16_t512_k512_d8", &node_qsa_select_f16_t512_k512_d8_loader, VT_F16, SELECT_F16_T512_K512_D8.tgs, SELECT_F16_T512_K512_D8.digits);
 pub const graph_qsa_select_packed_f32_t512_k512_d11 =
     makeSelectGraph("qsa_select_packed_f32_t512_k512_d11", &node_qsa_select_f32_t512_k512_d11_loader, VT_F32, SELECT_F32_T512_K512_D11.tgs, SELECT_F32_T512_K512_D11.digits);
-pub const graph_qsa_select_packed_f32_t512_k64_d11 =
-    makeSelectGraph("qsa_select_packed_f32_t512_k64_d11", &node_qsa_select_f32_t512_k64_d11_loader, VT_F32, SELECT_F32_T512_K64_D11.tgs, SELECT_F32_T512_K64_D11.digits);
 pub const graph_qsa_select_packed_f16_t128_k512_d8 =
     makeSelectGraph("qsa_select_packed_f16_t128_k512_d8", &node_qsa_select_f16_t128_k512_d8_loader, VT_F16, SELECT_F16_T128_K512_D8.tgs, SELECT_F16_T128_K512_D8.digits);
 pub const graph_qsa_select_packed_f16_t512_k512_d11 =
@@ -2680,7 +2676,6 @@ const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_score_i8_nax_nsg4_f16 },
     .{ .graph = graph_qsa_select_packed_f16_t512_k512_d8 },
     .{ .graph = graph_qsa_select_packed_f32_t512_k512_d11 },
-    .{ .graph = graph_qsa_select_packed_f32_t512_k64_d11 },
     .{ .graph = graph_qsa_select_packed_f16_t128_k512_d8 },
     .{ .graph = graph_qsa_select_packed_f16_t512_k512_d11 },
     .{ .graph = graph_qsa_select_split_local_f32_g16_t512_k512_d8 },
@@ -2780,7 +2775,6 @@ comptime {
         .{ .g = graph_qsa_score_i8_nax_nsg4_f16, .sz = @sizeOf(ScoreI8Params) },
         .{ .g = graph_qsa_select_packed_f16_t512_k512_d8, .sz = @sizeOf(SelectPackedParams) },
         .{ .g = graph_qsa_select_packed_f32_t512_k512_d11, .sz = @sizeOf(SelectPackedParams) },
-        .{ .g = graph_qsa_select_packed_f32_t512_k64_d11, .sz = @sizeOf(SelectPackedParams) },
         .{ .g = graph_qsa_select_packed_f16_t128_k512_d8, .sz = @sizeOf(SelectPackedParams) },
         .{ .g = graph_qsa_select_packed_f16_t512_k512_d11, .sz = @sizeOf(SelectPackedParams) },
         .{ .g = graph_qsa_select_split_local_f32_g16_t512_k512_d8, .sz = @sizeOf(SelectSplitLocalParams) },

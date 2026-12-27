@@ -24,6 +24,7 @@ pub const LM_HEAD_SHAPES = [_]GemvServedShape{
 
 pub const MIN_GEMV_M: u32 = 1;
 pub const MAX_COMPILED_BM: u32 = 12;
+pub const MAX_COMPILED_F32_BM: u32 = 8;
 pub const FAST1_MAX_BM: u32 = 6;
 pub const LARGE_N_FAST1_THRESHOLD: u32 = 65536;
 pub const MAX_SERVED_NSG4_N: u32 = LARGE_N_FAST1_THRESHOLD - 1;
@@ -5253,10 +5254,6 @@ pub const graph_nax_int8_q2_g64_nax_smallm_lse1_f16 = makeQ2MapGraph(
 // Kept runtime-Params: M5 Ultra Tier-2 proof measured zero gain for Q2 Pass-1 (gemv_top32 & nax_smallm).
 pub const graph_nax_int8_q2_g64_gemv_top32_bm1_lse0_f16 = makeQ2MapGraph("nax_int8_q2_g64_gemv_top32_bm1_lse0_f16", "Q2G64GemvBm1Lse0Loader", "Q2G64Pass1Store", "Q2G64GemvTop32Core", &q2_p1_in_ops, &q2_p1_out_lse0, &q2_gemv_core_ops, Q2_GEMV_BM1_SMEM_BYTES, VT_F16, VT_F32);
 pub const graph_nax_int8_q2_g64_gemv_top32_bm1_lse1_f16 = makeQ2MapGraph("nax_int8_q2_g64_gemv_top32_bm1_lse1_f16", "Q2G64GemvBm1Lse1Loader", "Q2G64Pass1Store", "Q2G64GemvTop32Core", &q2_p1_in_ops, &q2_p1_out_lse1, &q2_gemv_core_ops, Q2_GEMV_BM1_SMEM_BYTES, VT_F16, VT_F32);
-pub const graph_nax_int8_q2_g64_gemv_top32_bm2_lse0_f16 = makeQ2MapGraph("nax_int8_q2_g64_gemv_top32_bm2_lse0_f16", "Q2G64GemvBm2Lse0Loader", "Q2G64Pass1Store", "Q2G64GemvTop32Core", &q2_p1_in_ops, &q2_p1_out_lse0, &q2_gemv_core_ops, Q2_GEMV_BM2_SMEM_BYTES, VT_F16, VT_F32);
-pub const graph_nax_int8_q2_g64_gemv_top32_bm2_lse1_f16 = makeQ2MapGraph("nax_int8_q2_g64_gemv_top32_bm2_lse1_f16", "Q2G64GemvBm2Lse1Loader", "Q2G64Pass1Store", "Q2G64GemvTop32Core", &q2_p1_in_ops, &q2_p1_out_lse1, &q2_gemv_core_ops, Q2_GEMV_BM2_SMEM_BYTES, VT_F16, VT_F32);
-pub const graph_nax_int8_q2_g64_gemv_top32_bm3_lse0_f16 = makeQ2MapGraph("nax_int8_q2_g64_gemv_top32_bm3_lse0_f16", "Q2G64GemvBm3Lse0Loader", "Q2G64Pass1Store", "Q2G64GemvTop32Core", &q2_p1_in_ops, &q2_p1_out_lse0, &q2_gemv_core_ops, Q2_GEMV_BM3_SMEM_BYTES, VT_F16, VT_F32);
-pub const graph_nax_int8_q2_g64_gemv_top32_bm3_lse1_f16 = makeQ2MapGraph("nax_int8_q2_g64_gemv_top32_bm3_lse1_f16", "Q2G64GemvBm3Lse1Loader", "Q2G64Pass1Store", "Q2G64GemvTop32Core", &q2_p1_in_ops, &q2_p1_out_lse1, &q2_gemv_core_ops, Q2_GEMV_BM3_SMEM_BYTES, VT_F16, VT_F32);
 
 const Q2_RERANK_LSE_FN_CONSTS = [_][]const u8{ "vocab", "num_tgs", "n_tot", "k_dim", "topk" };
 
@@ -5316,9 +5313,9 @@ pub const graph_nax_int8_q2_top32_rerank_blk_nolse_k16_bf16 = makeQ2MapGraph(
     VT_I32,
 );
 
-const NSG4_F32_COUNT: u32 = MAX_COMPILED_BM - FAST1_MAX_BM; // BM=7..12 -> 6
+const NSG4_F32_COUNT: u32 = MAX_COMPILED_F32_BM - FAST1_MAX_BM; // BM=7..8 -> 2
 const FAST1_BF16_COUNT: u32 = 1; // Only BM=1 (`L219`) is served in BF16 at N=248320
-const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 1 + 6 + 6 = 25
+const TOTAL_GEMV_GRAPHS: u32 = MAX_COMPILED_BM + FAST1_BF16_COUNT + FAST1_MAX_BM + NSG4_F32_COUNT; // 12 + 1 + 6 + 2 = 21
 
 const ExtraGraphSpec = struct {
     graph: tree.Graph,
@@ -5383,10 +5380,6 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_q2_g64_nax_smallm_lse1_f16, .served_base_name = "tnx_q2_g64_nax_smallm_lse1_k10" },
     .{ .graph = graph_nax_int8_q2_g64_gemv_top32_bm1_lse0_f16, .served_base_name = "tnx_q2_g64_gemv_top32_lse0_k10_sx1_sg1" },
     .{ .graph = graph_nax_int8_q2_g64_gemv_top32_bm1_lse1_f16, .served_base_name = "tnx_q2_g64_gemv_top32_lse1_k10_sx1_sg1" },
-    .{ .graph = graph_nax_int8_q2_g64_gemv_top32_bm2_lse0_f16, .served_base_name = "tnx_q2_g64_gemv_top32_lse0_k10_sx1_sg1" },
-    .{ .graph = graph_nax_int8_q2_g64_gemv_top32_bm2_lse1_f16, .served_base_name = "tnx_q2_g64_gemv_top32_lse1_k10_sx1_sg1" },
-    .{ .graph = graph_nax_int8_q2_g64_gemv_top32_bm3_lse0_f16, .served_base_name = "tnx_q2_g64_gemv_top32_lse0_k10_sx1_sg1" },
-    .{ .graph = graph_nax_int8_q2_g64_gemv_top32_bm3_lse1_f16, .served_base_name = "tnx_q2_g64_gemv_top32_lse1_k10_sx1_sg1" },
     .{ .graph = graph_nax_int8_q2_top32_rerank_blk_lse_f16, .served_base_name = "tnx_q2_top32_rerank_blk_lse" },
     .{ .graph = graph_nax_int8_q2_top32_rerank_blk_nolse_k16_f16, .served_base_name = "tnx_q2_top32_rerank_blk_nolse_k16" },
     .{ .graph = graph_nax_int8_q2_top32_rerank_blk_lse_bf16 },
@@ -5422,8 +5415,8 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.
         };
         idx += 1;
     }
-    // 7..12: large-N `nsg4` F32 (`RPT=1, BN=8, PAIR=false`, `NaxStoreF32`)
-    for (FAST1_MAX_BM..MAX_COMPILED_BM) |i| {
+    // 7..8: large-N `nsg4` F32 (`RPT=1, BN=8, PAIR=false`, `NaxStoreF32`)
+    for (FAST1_MAX_BM..MAX_COMPILED_F32_BM) |i| {
         const bm: u32 = @intCast(i + 1);
         const name = std.fmt.comptimePrint("nax_int8_gemv_i8_b256f_m{d}_f32", .{bm});
         entries[idx] = .{
@@ -5545,8 +5538,6 @@ comptime {
         else if (std.mem.startsWith(u8, rid, "nax_int8_moe_i8_b256f_") or
             std.mem.startsWith(u8, rid, "nax_int8_moe_hint4l_g16_"))
             @sizeOf(generic_graphs.NaxInt8MoeParams)
-        else if (std.mem.startsWith(u8, rid, "nax_int8_moe_router_decode_"))
-            @sizeOf(generic_graphs.MoeRouterParams)
         else if (std.mem.startsWith(u8, rid, "nax_int8_moe_det_i32_finalize_") or
             std.mem.startsWith(u8, rid, "nax_int8_moe_det5_finalize_"))
             @sizeOf(generic_graphs.MoeDetI32FinalizeParams)

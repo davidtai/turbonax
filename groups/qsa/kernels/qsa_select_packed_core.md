@@ -1,6 +1,6 @@
 # qsa_select_packed_core
 
-`QsaSelectPackedCore` selects the top-K block ids from one row of QSA indexer scores with a packed multi-pass radix histogram. For each query row it takes the first `vb` entries of the row, finds the K-th largest value threshold, and writes the K indices of the values above the threshold, with ties taken in index order. Five served policies share the one core and differ only in the loader struct (score dtype, threadgroup size, K, radix digits and items per thread). The file also holds the five loader structs and the id store hook.
+`QsaSelectPackedCore` selects the top-K block ids from one row of QSA indexer scores with a packed multi-pass radix histogram. For each query row it takes the first `vb` entries of the row, finds the K-th largest value threshold, and writes the K indices of the values above the threshold, with ties taken in index order. Four served policies share the one core and differ only in the loader struct (score dtype, threadgroup size, K, radix digits and items per thread). The file also holds the loader structs and the id store hook.
 
 ## Graph
 
@@ -28,7 +28,7 @@ The loader macro `QS_DEFINE_QSA_SELECT_LOADER` (`qsa_select_packed_core.qkh.hpp:
 | `scores` | float16 or float32, matching the policy | `[1, seq_len, nb]` | Row-contiguous. Row `r` starts at `scores + r * nb`; each thread reads its `kItemsThr` items at `base_t = tid * kItemsThr` when `nb <= TGS * itemsThr`, else in a streaming fallback over 4-item chunks. |
 | `ids` | int32 | `[1, seq_len, topK]` | Row-contiguous. Row `r` at `ids + r * topK`. Unfilled slots hold the sentinel `2147483647` (when `vb <= topK`). |
 
-`SelectPackedParams` (`groups/qsa/src/graphs.zig:2274`) carries `seq_len`, `nb`, `q_offset` and `ratio`. The policy constants are in `SelectPolicyConfig` (`:770`): `SELECT_F16_T512_K512_D8`, `SELECT_F32_T512_K512_D11`, `SELECT_F32_T512_K64_D11`, `SELECT_F16_T128_K512_D8`, `SELECT_F16_T512_K512_D11`.
+`SelectPackedParams` (`groups/qsa/src/graphs.zig:2274`) carries `seq_len`, `nb`, `q_offset` and `ratio`. The policy constants are in `SelectPolicyConfig` (`:770`): `SELECT_F16_T512_K512_D8`, `SELECT_F32_T512_K512_D11`, `SELECT_F16_T128_K512_D8`, `SELECT_F16_T512_K512_D11`.
 
 ## Parts that can be swapped
 
@@ -64,7 +64,7 @@ A new policy is a new `SelectPolicyConfig` and loader struct; the core body need
 ## Limits
 
 - The dispatch refuses `ratio != 4`, `q_offset < 0`, and a score dtype that does not match the policy.
-- Policy windows: `f32_t512_k64_d11` requires `nb == 64`. The other policies require `nb >= topK`. A policy with 8 digits requires `nb <= tgs * items_thr` (8192 for `t512`, 4096 for `t128`); the 11-digit policies continue to the streaming path for larger `nb`.
+- Policy windows: all policies require `nb >= topK`. A policy with 8 digits requires `nb <= tgs * items_thr` (8192 for `t512`, 4096 for `t128`); the 11-digit policies continue to the streaming path for larger `nb`.
 - `seq_len` must be at least 1. `ids` must not overlap `scores`; the contract's alias check refuses it.
 - One threadgroup per row; there is no cross-threadgroup reduction.
 - The caller must insert a buffer barrier before reading `ids` or reusing inputs; the dispatch does not.

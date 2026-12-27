@@ -148,18 +148,13 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_gemv_i8_b256f_m12_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m7_f32", 1 },
     .{ "nax_int8_gemv_i8_b256f_m8_f32", 1 },
-    .{ "nax_int8_gemv_i8_b256f_m9_f32", 1 },
-    .{ "nax_int8_gemv_i8_b256f_m10_f32", 1 },
-    .{ "nax_int8_gemv_i8_b256f_m11_f32", 1 },
-    .{ "nax_int8_gemv_i8_b256f_m12_f32", 1 },
     // QSA verbatim-v1-matched single mid-end array allocas (promoted by AGX backend):
-    // - `select_packed` (5 served policies): 1 `OrdT u_fast[ITEMS_THR]` register cache (same as v1; all 5 other temp arrays eliminated).
+    // - `select_packed` (4 served policies): 1 `OrdT u_fast[ITEMS_THR]` register cache (same as v1; all 5 other temp arrays eliminated).
     // - `prefill_nax_i8_paired_m11`: 1 `int cached_lowA[5]` for runtime merge loop (all 7 other arrays including `of[32]` eliminated).
     // All other 9 QSA shaders (`prep_idx_q`, `kvstats_part`, `kvstats_merge`, `kvprep_256_blk`,
     // `kvprep_256_flat`, `score_i8`, `decode_parts`, `decode_merge_ns65`, `decode_merge_ns64`) enforce 0 allocas.
     .{ "qsa_select_packed_f16_t512_k512_d8", 1 },
     .{ "qsa_select_packed_f32_t512_k512_d11", 1 },
-    .{ "qsa_select_packed_f32_t512_k64_d11", 1 },
     .{ "qsa_select_packed_f16_t128_k512_d8", 1 },
     .{ "qsa_select_packed_f16_t512_k512_d11", 1 },
     .{ "qsa_prefill_nax_i8_paired_m11_bf16", 1 },
@@ -232,7 +227,6 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "hc_smallm_down_splitk_f16_bm64_sk16", 1 },
     .{ "hc_smallm_down_splitk_f16_bm64_sk8", 1 },
     .{ "hc_up_mix_prefill_from_h_bn128_swz1", 2 },
-    .{ "hc_up_mix_prefill_from_h_bn32_swz0", 2 },
     .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", 2 },
     .{ "dense_i8_fold_128x64_sg8_s3_k2048_bf16", 2 },
     .{ "dense_i8_fold_128x64_sg8_s3_k4096_bf16", 2 },
@@ -262,8 +256,6 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_i8_b256f_bf16", 2 },
     .{ "nax_int8_moe_i8_b256f_scatter_det5", 2 },
     .{ "nax_int8_moe_i8_b256f_scatter_det_i32", 2 },
-    .{ "nax_int8_moe_router_decode_bf16", 4 },
-    .{ "nax_int8_moe_router_decode_f32", 4 },
     .{ "nax_int8_narrow_m16_bn64_bf16", 1 },
     .{ "qsa_gather_decode_merge_bf16", 3 },
     .{ "qsa_gather_decode_partial_bf16", 12 },
@@ -283,9 +275,8 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "attn_dense_nax_dk192_dv128_wn2_f16", 7 },
     .{ "attn_dense_nax_256q8_wm4_bf16", 8 },
     .{ "attn_dense_nax_256q8_wm4_f16", 8 },
-    // Package E F5a (`nax_int8` GEMV & MoE, 21 graphs): 10 graphs enforce 0 allocas;
-    // the 11 multi-M/MPP graphs below pin exact v1-matched accumulator arrays.
-    .{ "nax_int8_f5a_moe_coop_dir_bf16", 1 },
+    // Package E F5a (`nax_int8` GEMV & MoE, 20 graphs): 10 graphs enforce 0 allocas;
+    // the 10 multi-M/MPP graphs below pin exact v1-matched accumulator arrays.
     .{ "nax_int8_f5a_moe_coop_map_bf16", 1 },
     .{ "nax_int8_f5a_gemv_s2_bf16_bf16_bm16", 2 },
     .{ "nax_int8_f5a_gemv_s2_bf16_f32_bm16", 2 },
@@ -336,7 +327,6 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "dense_i8_fold_64x128_sg8_s0_k2048_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_narrow_16x64_sg4_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_narrow_16x64_sg4_xsbm_bf16", " = alloca [32 x float]," },
-    .{ "nax_int8_f5a_moe_coop_dir_bf16", " = alloca [32 x float]," },
     .{ "nax_int8_f5a_moe_coop_map_bf16", " = alloca [32 x float]," },
     .{ "nax_int8_f5a_gemv_s2_bf16_bf16_bm16", " = alloca [16 x float]," },
     .{ "nax_int8_f5a_gemv_s2_bf16_f32_bm16", " = alloca [16 x float]," },
@@ -4039,7 +4029,6 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed: 1 int min + 4 softmax max guarded by per-row poison" },
     .{ .rel_path = "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp", .max_calls = 15, .reason = "existing selector isfinite/max/min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
-    .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_generic_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp", .max_calls = 7, .reason = "existing integer min/clamp; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/gemm_gather/kernels/decoded_gather_core.qkh.hpp", .max_calls = 10, .reason = "8 integer min + 2 mlx_safe v1-exact SwiGLU clip min/clamp; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/gemm_gather/kernels/gather_qmm_nax_core.qkh.hpp", .max_calls = 29, .reason = "27 integer min/max + 2 mlx_safe v1-exact moe_act clip min/clamp; migrate per kernel-nonfinite" },
@@ -4074,7 +4063,6 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp", .max_calls = 9, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_moe_core.qkh.hpp", .max_calls = 3, .reason = "Family 2: DET_I32=2 / DET5 MoE scatter" },
-    .{ .rel_path = "groups/nax_int8/kernels/nax_int8_moe_router_core.qkh.hpp", .max_calls = 15, .reason = "Family 7: router top-K" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_w8a16_core.qkh.hpp", .max_calls = 6, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/q2_lm_head_core.qkh.hpp", .max_calls = 64, .reason = "existing q2_lm_head (#131); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },

@@ -220,9 +220,7 @@ fn encodeV2QuantRot(
         .quant_b256_fast => {
             _ = try quant.encodeQuantB256(ctx.dev, &ctx.pipelines, enc, .{ .x = x, .q = out0, .s = out1.?, .variant = .fast });
         },
-        .quant_smallm_b256 => {
-            _ = try quant.encodeQuantSmallMB256(ctx.dev, &ctx.pipelines, enc, .{ .x = x, .q = out0, .s = out1.? });
-        },
+        .quant_smallm_b256 => return error.RetiredKernel,
         .quant_moe_rot256_fast2 => {
             _ = try quant.encodeQuantB256(ctx.dev, &ctx.pipelines, enc, .{ .x = x, .q = out0, .s = out1.?, .variant = .moe_fast2 });
         },
@@ -432,21 +430,6 @@ fn runF64Oracles(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
             try std.testing.expectEqualSlices(i8, qref.q, q_g.view.hostSlice(i8).?);
             try std.testing.expectEqualSlices(f32, qref.s, s_g.view.hostSlice(f32).?);
         }
-
-        // Row-major small-M oracle vs QuantSmallMB256Core (K=2048)
-        var qsm_ref = try f64_ref.quantizeActSmallMOracle(allocator, x_f32, m, k, true);
-        defer qsm_ref.deinit(allocator);
-        const q_sm = try harness.allocGuardedTensor(arena, &.{ @intCast(m), @intCast(k) }, .int8, true);
-        const s_sm = try harness.allocGuardedTensor(arena, &.{ @intCast(m), @intCast(nb) }, .float32, true);
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try quant.encodeQuantSmallMB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q_sm.view, .s = s_sm.view });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try std.testing.expectEqualSlices(i8, qsm_ref.q, q_sm.view.hostSlice(i8).?);
-        try std.testing.expectEqualSlices(f32, qsm_ref.s, s_sm.view.hostSlice(f32).?);
     }
 
     // 2. K=1024 served domain: QuantB256R1 (L782)
@@ -515,17 +498,14 @@ fn runEdgeAndDomainTests(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
     const rot_k = quant.hint8_rot.Domain.allowed_ks[0];
     const r1_k1024 = quant.quant_b256.R1_DOMAIN.allowed_ks[0];
     const fast_k = quant.quant_b256.FAST_DOMAIN.allowed_ks[0];
-    const sm_k = quant.quant_b256.SMALLM_DOMAIN.allowed_ks[0];
-    const sm_max_m = quant.quant_b256.SMALLM_DOMAIN.max_m;
     const moe_k = quant.quant_b256.MOE_FAST2_DOMAIN.allowed_ks[0];
 
     const cases = [_]EdgeCase{
-        .{ .label = "[QUANT-EDGE 1/6] Hint8Rot min_m=1 K=2048 bf16", .base = "tnx_hint8_rot_bf16", .sp = .{ .kind = .hint8_rot, .out_dtype = "bfloat16", .k_tpl = 0, .v1_source = "src/w8a8/hint8_gemv.metal", .v1_defines = "#define HINT8_STEP 1\n", .v1_needs_sign_lut = false }, .m = quant.hint8_rot.Domain.min_m, .k = rot_k, .zero_r0 = false },
-        .{ .label = "[QUANT-EDGE 2/6] QuantB256R1 min_m=1 K=1024 + zero-row FLOOR_S", .base = "turbonax_quant_bf16", .sp = .{ .kind = .quant_b256_r1, .out_dtype = "int8", .k_tpl = r1_k1024, .v1_source = "src/w8a8/w8a8_quant.metal", .v1_defines = "", .v1_needs_sign_lut = false }, .m = quant.quant_b256.R1_DOMAIN.min_m, .k = r1_k1024, .zero_r0 = true },
-        .{ .label = "[QUANT-EDGE 3/6] QuantB256Fast RPT=8 tail M=9 K=2048 + zero-row FLOOR_S", .base = "turbonax_quant_fast_bf16", .sp = .{ .kind = .quant_b256_fast, .out_dtype = "int8", .k_tpl = fast_k, .v1_source = "src/w8a8/w8a8_quant.metal", .v1_defines = "#define QUANT_FAST 1\n", .v1_needs_sign_lut = false }, .m = 9, .k = fast_k, .zero_r0 = true },
-        .{ .label = "[QUANT-EDGE 4/6] QuantB256Fast RPT=8 partial M=513 K=2048", .base = "turbonax_quant_fast_bf16", .sp = .{ .kind = .quant_b256_fast, .out_dtype = "int8", .k_tpl = fast_k, .v1_source = "src/w8a8/w8a8_quant.metal", .v1_defines = "#define QUANT_FAST 1\n", .v1_needs_sign_lut = false }, .m = 513, .k = fast_k, .zero_r0 = false },
-        .{ .label = "[QUANT-EDGE 5/6] QuantSmallMB256 max_m=64 K=2048 + zero-row FLOOR_S", .base = "tnx_quant_smallm_b256f_bf16", .sp = .{ .kind = .quant_smallm_b256, .out_dtype = "int8", .k_tpl = 0, .v1_source = "src/w8a8/hint8_nax_narrow.metal", .v1_defines = "#define NARROW_OP 2\n#define IS_BLOCK 1\n#define IN_F32 0\n", .v1_needs_sign_lut = false }, .m = sm_max_m, .k = sm_k, .zero_r0 = true },
-        .{ .label = "[QUANT-EDGE 6/6] QuantMoeRot256Fast2 RPS=8 tail M=65 K=512 + zero-row FLOOR_S", .base = "hint8_moe_rot_quant256_fast2", .sp = .{ .kind = .quant_moe_rot256_fast2, .out_dtype = "int8", .k_tpl = moe_k, .v1_source = "src/w8a8/hint8_moe_fused.metal", .v1_defines = "#define FUSED_MOE_MODE 26\n#define RQ_FAST 2\n", .v1_needs_sign_lut = true }, .m = 65, .k = moe_k, .zero_r0 = true },
+        .{ .label = "[QUANT-EDGE 1/5] Hint8Rot min_m=1 K=2048 bf16", .base = "tnx_hint8_rot_bf16", .sp = .{ .kind = .hint8_rot, .out_dtype = "bfloat16", .k_tpl = 0, .v1_source = "src/w8a8/hint8_gemv.metal", .v1_defines = "#define HINT8_STEP 1\n", .v1_needs_sign_lut = false }, .m = quant.hint8_rot.Domain.min_m, .k = rot_k, .zero_r0 = false },
+        .{ .label = "[QUANT-EDGE 2/5] QuantB256R1 min_m=1 K=1024 + zero-row FLOOR_S", .base = "turbonax_quant_bf16", .sp = .{ .kind = .quant_b256_r1, .out_dtype = "int8", .k_tpl = r1_k1024, .v1_source = "src/w8a8/w8a8_quant.metal", .v1_defines = "", .v1_needs_sign_lut = false }, .m = quant.quant_b256.R1_DOMAIN.min_m, .k = r1_k1024, .zero_r0 = true },
+        .{ .label = "[QUANT-EDGE 3/5] QuantB256Fast RPT=8 tail M=9 K=2048 + zero-row FLOOR_S", .base = "turbonax_quant_fast_bf16", .sp = .{ .kind = .quant_b256_fast, .out_dtype = "int8", .k_tpl = fast_k, .v1_source = "src/w8a8/w8a8_quant.metal", .v1_defines = "#define QUANT_FAST 1\n", .v1_needs_sign_lut = false }, .m = 9, .k = fast_k, .zero_r0 = true },
+        .{ .label = "[QUANT-EDGE 4/5] QuantB256Fast RPT=8 partial M=513 K=2048", .base = "turbonax_quant_fast_bf16", .sp = .{ .kind = .quant_b256_fast, .out_dtype = "int8", .k_tpl = fast_k, .v1_source = "src/w8a8/w8a8_quant.metal", .v1_defines = "#define QUANT_FAST 1\n", .v1_needs_sign_lut = false }, .m = 513, .k = fast_k, .zero_r0 = false },
+        .{ .label = "[QUANT-EDGE 5/5] QuantMoeRot256Fast2 RPS=8 tail M=65 K=512 + zero-row FLOOR_S", .base = "hint8_moe_rot_quant256_fast2", .sp = .{ .kind = .quant_moe_rot256_fast2, .out_dtype = "int8", .k_tpl = moe_k, .v1_source = "src/w8a8/hint8_moe_fused.metal", .v1_defines = "#define FUSED_MOE_MODE 26\n#define RQ_FAST 2\n", .v1_needs_sign_lut = true }, .m = 65, .k = moe_k, .zero_r0 = true },
     };
     for (cases, 0..) |ec, ci| {
         try runV1VsV2Once(allocator, ctx, arena, ec.base, null, ec.sp, ec.m, ec.k, 0xED6E00 + ci, ec.zero_r0, null);
@@ -557,23 +537,14 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
                     .q = u.out0.facts(),
                     .s = o1.facts(),
                 });
-                if (u.variant) |variant| {
-                    const v = try qs.op_contract.validate(&quant.quant_b256.QUANT_B256_CONTRACT, .metal, &facts, .{ .variant = variant });
-                    try enc.bindPipeline(v.ticket(), pso);
-                    try enc.setTensorReadOnly(u.x, u.x_slot);
-                    try enc.setTensor(u.out0, u.out0_slot);
-                    try enc.setTensor(o1, u.out1_slot.?);
-                    try enc.setValue(quant.graphs.QuantParams, &u.params, u.p_slot);
-                    try enc.launchThreadgroups(v.ticket(), u.grid, u.tg);
-                } else {
-                    const v = try qs.op_contract.validate(&quant.quant_b256.QUANT_SMALLM_B256_CONTRACT, .metal, &facts, {});
-                    try enc.bindPipeline(v.ticket(), pso);
-                    try enc.setTensorReadOnly(u.x, u.x_slot);
-                    try enc.setTensor(u.out0, u.out0_slot);
-                    try enc.setTensor(o1, u.out1_slot.?);
-                    try enc.setValue(quant.graphs.QuantParams, &u.params, u.p_slot);
-                    try enc.launchThreadgroups(v.ticket(), u.grid, u.tg);
-                }
+                const variant = u.variant orelse return error.RetiredKernel;
+                const v = try qs.op_contract.validate(&quant.quant_b256.QUANT_B256_CONTRACT, .metal, &facts, .{ .variant = variant });
+                try enc.bindPipeline(v.ticket(), pso);
+                try enc.setTensorReadOnly(u.x, u.x_slot);
+                try enc.setTensor(u.out0, u.out0_slot);
+                try enc.setTensor(o1, u.out1_slot.?);
+                try enc.setValue(quant.graphs.QuantParams, &u.params, u.p_slot);
+                try enc.launchThreadgroups(v.ticket(), u.grid, u.tg);
             } else {
                 const facts: qs.op_contract.Facts(quant.hint8_rot.Hint8RotArg) = .init(.{
                     .x = u.x.facts(),
@@ -681,12 +652,11 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
     };
     const r1_root = quant.graphs.graph_quant_b256_k2048_bf16.single;
     const fast_root = quant.graphs.graph_quant_b256_fast_bf16.single;
-    const sm_root = quant.graphs.graph_quant_smallm_b256_bf16.single;
     const moe_root = quant.graphs.graph_quant_moe_rot256_fast2_bf16.single;
 
     const targets = [_]QuantMutTarget{
         .{
-            .label = "[QUANT-MUTANT 2/5] QuantB256R1Core",
+            .label = "[QUANT-MUTANT 2/4] QuantB256R1Core",
             .kind = .quant_b256_r1,
             .variant = .r1,
             .base = "turbonax_quant_bf16",
@@ -706,7 +676,7 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
             .scale_repl = "out.sv = metal::max(metal::precise::divide(a, 126.0f), floor_s);",
         },
         .{
-            .label = "[QUANT-MUTANT 3/5] QuantB256FastCore",
+            .label = "[QUANT-MUTANT 3/4] QuantB256FastCore",
             .kind = .quant_b256_fast,
             .variant = .fast,
             .base = "turbonax_quant_fast_bf16",
@@ -726,27 +696,7 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
             .scale_repl = "out.sv = metal::max(metal::precise::divide(a, 126.0f), floor_s);",
         },
         .{
-            .label = "[QUANT-MUTANT 4/5] QuantSmallMB256Core",
-            .kind = .quant_smallm_b256,
-            .variant = null,
-            .base = "tnx_quant_smallm_b256f_bf16",
-            .sp = .{ .kind = .quant_smallm_b256, .out_dtype = "int8", .k_tpl = 0, .v1_source = "src/w8a8/hint8_nax_narrow.metal", .v1_defines = "#define NARROW_OP 2\n#define IS_BLOCK 1\n#define IN_F32 0\n", .v1_needs_sign_lut = false },
-            .m = 16,
-            .k = 2048,
-            .fn_name_z = fusion_gen.quant_smallm_b256_bf16_metal_fn,
-            .msl_source = fusion_gen.quant_smallm_b256_bf16_metal_msl,
-            .math_mode = fusion_gen.quant_smallm_b256_bf16_metal_math_mode,
-            .x_slot = comptime quant.common.bufSlot(sm_root, "x"),
-            .q_slot = comptime quant.common.bufSlot(sm_root, "q"),
-            .s_slot = comptime quant.common.bufSlot(sm_root, "s"),
-            .p_slot = comptime quant.common.paramsSlot(sm_root),
-            .grid = .{ 8, 16, 1 },
-            .tg = .{ 32, 1, 1 },
-            .scale_needle = "out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);",
-            .scale_repl = "out.sv = metal::max(metal::precise::divide(a, 126.0f), floor_s);",
-        },
-        .{
-            .label = "[QUANT-MUTANT 5/5] QuantMoeRot256Fast2Core",
+            .label = "[QUANT-MUTANT 4/4] QuantMoeRot256Fast2Core",
             .kind = .quant_moe_rot256_fast2,
             .variant = .moe_fast2,
             .base = "hint8_moe_rot_quant256_fast2",
@@ -877,7 +827,7 @@ pub fn runQuantPerRowVerification(run_timing: bool) !void {
     for (table.ROWS) |row| {
         if (row.family != .quant_rot) continue;
         const sp = row.quant_rot orelse return error.MissingQuantRotSpec;
-        const v2_id = row.v2_graph orelse return error.MissingV2Graph;
+        const v2_id = row.v2_graph orelse continue;
         covered_rows += 1;
 
         for (row.shapes, 0..) |sh, si| {
@@ -887,7 +837,7 @@ pub fn runQuantPerRowVerification(run_timing: bool) !void {
                 .hint8_rot => quant.hint8_rot.Domain.accepts(m, k),
                 .quant_b256_r1 => quant.quant_b256.R1_DOMAIN.accepts(m, k),
                 .quant_b256_fast => quant.quant_b256.FAST_DOMAIN.accepts(m, k),
-                .quant_smallm_b256 => quant.quant_b256.SMALLM_DOMAIN.accepts(m, k),
+                .quant_smallm_b256 => false,
                 .quant_moe_rot256_fast2 => quant.quant_b256.MOE_FAST2_DOMAIN.accepts(m, k),
             };
             try std.testing.expect(in_domain);
@@ -911,7 +861,7 @@ pub fn runQuantPerRowVerification(run_timing: bool) !void {
         }
     }
 
-    try std.testing.expectEqual(@as(usize, 8), covered_rows);
+    try std.testing.expectEqual(@as(usize, 7), covered_rows);
     try runEdgeAndDomainTests(allocator, &ctx, &arena);
     try runF64Oracles(allocator, &ctx, &arena);
     try runGpuMutants(allocator, &ctx, &arena);
@@ -920,7 +870,7 @@ pub fn runQuantPerRowVerification(run_timing: bool) !void {
         @setEvalBranchQuota(200_000);
         var n: usize = 0;
         for (table.ROWS) |row| {
-            if (row.family == .quant_rot) n += row.shapes.len;
+            if (row.family == .quant_rot and row.v2_graph != null) n += row.shapes.len;
         }
         break :blk n;
     };
@@ -931,7 +881,7 @@ pub fn runQuantPerRowVerification(run_timing: bool) !void {
         try harness.doneSpeedGate();
         speed_done = true;
     }
-    std.debug.print("[QUANT-SUMMARY] covered_rows={d}/8 shapes={d} edges=6/6 oracle=5/5 mutants=5/5 PASS\n", .{ covered_rows, total_shapes });
+    std.debug.print("[QUANT-SUMMARY] covered_rows={d}/7 shapes={d} edges=5/5 oracle=4/4 mutants=4/4 PASS\n", .{ covered_rows, total_shapes });
 }
 
 test "gpu-quant-parity: all 8 served quant/rot rows 0-ULP + edges + f64 oracle + GPU mutants" {

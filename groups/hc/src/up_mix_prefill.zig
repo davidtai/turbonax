@@ -25,10 +25,8 @@ pub const SUPPORTED_N_DOWN: u32 = graphs.SUPPORTED_N_DOWN; // 256
 pub const PREFILL_BM: u32 = graphs.SUPPORTED_PREFILL_BM; // 32
 
 pub const TileVariant = enum(u8) {
-    /// Served L131 (`BM=32, BN=128, NSG=4, HC6_SWZ=1`, default for large prefill `M >= 64`).
+    /// Served L131 (`BM=32, BN=128, NSG=4, HC6_SWZ=1`, covers all prefill row counts).
     bn128_swz1,
-    /// Served L252 (`BM=32, BN=32, NSG=4, HC6_SWZ=0`, small-M prefill).
-    bn32_swz0,
 };
 
 pub const HcUpMixPrefillFromHSpec = struct {
@@ -145,7 +143,6 @@ pub const HC_UP_MIX_PREFILL_CONTRACT: op_contract.OpContract(HcUpMixArg, common.
     .kernels = .init(.{
         .metal = &.{
             fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_fn,
-            fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_fn,
         },
     }),
     .dims = validateHcUpMixDims,
@@ -170,23 +167,13 @@ pub fn encodeHcUpMixPrefillFromH(
     });
     const v = try op_contract.validate(&HC_UP_MIX_PREFILL_CONTRACT, .metal, &facts, spec.variant);
     const d = v.dims;
-    const bundle: qs.KernelBundle = switch (d.variant) {
-        .bn128_swz1 => .{
-            .fn_name_z = fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_fn,
-            .msl_source = fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_msl,
-            .math_mode = fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_math_mode,
-        },
-        .bn32_swz0 => .{
-            .fn_name_z = fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_fn,
-            .msl_source = fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_msl,
-            .math_mode = fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_math_mode,
-        },
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_fn,
+        .msl_source = fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_msl,
+        .math_mode = fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_math_mode,
     };
     const pso = try cache.getOrCompileBundle(dev, bundle);
-    const smem: u32 = switch (d.variant) {
-        .bn128_swz1 => graphs.UP_MIX_BN128_SMEM_BYTES,
-        .bn32_swz0 => graphs.UP_MIX_BN32_SMEM_BYTES,
-    };
+    const smem: u32 = graphs.UP_MIX_BN128_SMEM_BYTES;
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
@@ -197,10 +184,7 @@ pub fn encodeHcUpMixPrefillFromH(
 
     const p: graphs.HcUpMixPrefillParams = .{ .m_rows = d.m_rows };
     const tm = common.ceilDiv(d.m_rows, PREFILL_BM);
-    const grid: [3]u32 = switch (d.variant) {
-        .bn128_swz1 => .{ (SUPPORTED_HIDDEN / 128) * tm, 1, 1 },
-        .bn32_swz0 => .{ SUPPORTED_HIDDEN / 32, tm, 1 },
-    };
+    const grid: [3]u32 = .{ (SUPPORTED_HIDDEN / 128) * tm, 1, 1 };
     const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
 
     const root = graphs.graph_hc_up_mix_prefill_from_h_bn128_swz1.single;
@@ -237,8 +221,6 @@ test "hc up_mix_prefill contract: validates bn128_swz1 and bn32_swz0 and refuses
     });
     const ok1 = try op_contract.validate(&HC_UP_MIX_PREFILL_CONTRACT, .metal, &base, .bn128_swz1);
     try std.testing.expectEqual(TileVariant.bn128_swz1, ok1.dims.variant);
-    const ok2 = try op_contract.validate(&HC_UP_MIX_PREFILL_CONTRACT, .metal, &base, .bn32_swz0);
-    try std.testing.expectEqual(TileVariant.bn32_swz0, ok2.dims.variant);
 
     var bad_alias = base;
     bad_alias.set(.mixed, common.makeFakeFacts(&.{ 1, 17786, 2048 }, .bfloat16, 5));
