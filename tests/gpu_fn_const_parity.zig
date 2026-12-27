@@ -214,6 +214,39 @@ test "gpu-fn-const-parity: comptime contract for specialized vs runtime-kept gra
     try std.testing.expect(!comptime fusion.params.hasFnConst(qdp, "k_s1"));
     try std.testing.expect(!comptime fusion.params.hasFnConst(qdp, "v_s1"));
     try std.testing.expect(!comptime fusion.params.hasFnConst(qsa.graphs.graph_qsa_attn_gate_mul_rot_bf16.single, "q_stride"));
+
+    // ── qwen4#73 winners: HcSiluQuantRfPartCore, QsaSelectPackedCore, QsaPrepIdxQCore ──
+    // Rank 21: HcSiluQuantRfPartCore specializes sk_cnt; m_rows stays runtime.
+    inline for (.{
+        hc.graphs.graph_hc_silu_quant_rf_part_f16.single,
+        hc.graphs.graph_hc_silu_quant_rf_part_inj_f16.single,
+    }) |r| {
+        try std.testing.expect(comptime fusion.params.hasFnConst(r, "sk_cnt"));
+        try std.testing.expect(!comptime fusion.params.hasFnConst(r, "m_rows"));
+    }
+
+    // Rank 26a: QsaSelectPackedCore (all 4 served policies) specializes ratio; seq_len/nb/q_offset stay runtime.
+    inline for (.{
+        qsa.graphs.graph_qsa_select_packed_f16_t512_k512_d8.single,
+        qsa.graphs.graph_qsa_select_packed_f32_t512_k512_d11.single,
+        qsa.graphs.graph_qsa_select_packed_f16_t128_k512_d8.single,
+        qsa.graphs.graph_qsa_select_packed_f16_t512_k512_d11.single,
+    }) |r| {
+        try std.testing.expect(comptime fusion.params.hasFnConst(r, "ratio"));
+        try std.testing.expect(!comptime fusion.params.hasFnConst(r, "seq_len"));
+        try std.testing.expect(!comptime fusion.params.hasFnConst(r, "nb"));
+        try std.testing.expect(!comptime fusion.params.hasFnConst(r, "q_offset"));
+    }
+
+    // Rank 26b: QsaPrepIdxQCore specializes (rope_dims, use_offset, qk_s1, qk_s2, pos_s0); n_q/offset stay runtime.
+    const piq = qsa.graphs.graph_qsa_prep_idx_q_bf16.single;
+    try std.testing.expect(comptime fusion.params.hasFnConst(piq, "rope_dims"));
+    try std.testing.expect(comptime fusion.params.hasFnConst(piq, "use_offset"));
+    try std.testing.expect(comptime fusion.params.hasFnConst(piq, "qk_s1"));
+    try std.testing.expect(comptime fusion.params.hasFnConst(piq, "qk_s2"));
+    try std.testing.expect(comptime fusion.params.hasFnConst(piq, "pos_s0"));
+    try std.testing.expect(!comptime fusion.params.hasFnConst(piq, "n_q"));
+    try std.testing.expect(!comptime fusion.params.hasFnConst(piq, "offset"));
 }
 
 test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zero request compile (Tier 1 + Tier 2)" {
@@ -923,5 +956,204 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
         try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
         try expectF32BitsEqual(pacc_base.hostSlice(f32).?, pacc_fc.hostSlice(f32).?);
         try expectF32BitsEqual(pml_base.hostSlice(f32).?, pml_fc.hostSlice(f32).?);
+    }
+
+    // ── qwen4#73 Rank 21: HcSiluQuantRfPartCore (with_inj = false & true) ──
+    for ([_]bool{ false, true }) |with_inj| {
+        try arena.reset();
+        const SK: u32 = hc.graphs.SUPPORTED_PREFILL_SPLIT_K;
+        const M: u32 = 64;
+        const down_part = try arena.allocTensor(&.{ SK, M, 256 }, .float16);
+        const inj_part: ?qs.Tensor = if (with_inj) try arena.allocTensor(&.{ SK, M, 4 }, .float32) else null;
+        const aq_base = try arena.allocTensor(&.{ M, 256 }, .int8);
+        const as_base = try arena.allocTensor(&.{M}, .float32);
+        const ij_base: ?qs.Tensor = if (with_inj) try arena.allocTensor(&.{ M, 4 }, .bfloat16) else null;
+        const aq_fc = try arena.allocTensor(&.{ M, 256 }, .int8);
+        const as_fc = try arena.allocTensor(&.{M}, .float32);
+        const ij_fc: ?qs.Tensor = if (with_inj) try arena.allocTensor(&.{ M, 4 }, .bfloat16) else null;
+
+        fillF16(down_part.hostSlice(u16).?, 1701, 0.8);
+        if (inj_part) |ip| fillF32Range(ip.hostSlice(f32).?, 1702, -1.0, 1.0);
+
+        const base_spec: hc.HcSiluQuantRfPartSpec = .{
+            .down_part = down_part,
+            .inj_part = inj_part,
+            .act_q = aq_base,
+            .act_s = as_base,
+            .inj = ij_base,
+        };
+        var fc_spec = base_spec;
+        fc_spec.act_q = aq_fc;
+        fc_spec.act_s = as_fc;
+        fc_spec.inj = ij_fc;
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(
+                qs.Error.PipelineNotPrepared,
+                hc.encodeHcSiluQuantRfPartFc(ctx.dev, &ctx.pipelines, &enc, fc_spec),
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try hc.encodeHcSiluQuantRfPart(ctx.dev, &ctx.pipelines, &enc, base_spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const count_after_base = ctx.pipelines.count();
+        _ = try hc.prewarmHcSiluQuantRfPartFc(ctx.dev, &ctx.pipelines, with_inj, SK);
+        try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try hc.encodeHcSiluQuantRfPartFc(ctx.dev, &ctx.pipelines, &enc, fc_spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
+        try expectBitsEqual(i8, aq_base.hostSlice(i8).?, aq_fc.hostSlice(i8).?);
+        try expectF32BitsEqual(as_base.hostSlice(f32).?, as_fc.hostSlice(f32).?);
+        if (with_inj) try expectBitsEqual(u16, ij_base.?.hostSlice(u16).?, ij_fc.?.hostSlice(u16).?);
+    }
+
+    // ── qwen4#73 Rank 26a: QsaSelectPackedCore (all 4 served policies + encodeSelectAutoFc) ──
+    for ([_]qsa.SelectPackedPolicy{
+        .f16_t512_k512_d8,
+        .f32_t512_k512_d11,
+        .f16_t128_k512_d8,
+        .f16_t512_k512_d11,
+    }) |policy| {
+        try arena.reset();
+        const SEQ: i32 = 4;
+        const NB: i32 = 1024;
+        const TOPK: i32 = @intCast(policy.topK());
+        const scores = try arena.allocTensor(&.{ 1, SEQ, NB }, policy.dtype());
+        const ids_base = try arena.allocTensor(&.{ 1, SEQ, TOPK }, .int32);
+        const ids_fc = try arena.allocTensor(&.{ 1, SEQ, TOPK }, .int32);
+        const ids_auto_fc = try arena.allocTensor(&.{ 1, SEQ, TOPK }, .int32);
+        if (policy.dtype() == .float16) {
+            fillF16(scores.hostSlice(u16).?, @as(u64, 1801) + @intFromEnum(policy), 8.0);
+        } else {
+            fillF32Range(scores.hostSlice(f32).?, @as(u64, 1801) + @intFromEnum(policy), -8.0, 8.0);
+        }
+        const base_spec: qsa.SelectPackedSpec = .{
+            .scores = scores,
+            .ids = ids_base,
+            .q_offset = 2048,
+            .ratio = qsa.graphs.RATIO_SERVED,
+            .policy = policy,
+        };
+        var fc_spec = base_spec;
+        fc_spec.ids = ids_fc;
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(
+                qs.Error.PipelineNotPrepared,
+                qsa.encodeSelectPackedFc(ctx.dev, &ctx.pipelines, &enc, fc_spec),
+            );
+            try std.testing.expectError(
+                qs.Error.PipelineNotPrepared,
+                qsa.encodeSelectAutoFc(ctx.dev, &ctx.pipelines, &enc, .{
+                    .scores = scores,
+                    .ids = ids_auto_fc,
+                    .q_offset = 2048,
+                    .ratio = qsa.graphs.RATIO_SERVED,
+                    .policy = policy,
+                }),
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, base_spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const count_after_base = ctx.pipelines.count();
+        _ = try qsa.prewarmSelectPackedFc(ctx.dev, &ctx.pipelines, policy, qsa.graphs.RATIO_SERVED);
+        try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.encodeSelectPackedFc(ctx.dev, &ctx.pipelines, &enc, fc_spec);
+            const auto_res = try qsa.encodeSelectAutoFc(ctx.dev, &ctx.pipelines, &enc, .{
+                .scores = scores,
+                .ids = ids_auto_fc,
+                .q_offset = 2048,
+                .ratio = qsa.graphs.RATIO_SERVED,
+                .policy = policy,
+            });
+            try std.testing.expect(!auto_res.used_split);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
+        try expectBitsEqual(i32, ids_base.hostSlice(i32).?, ids_fc.hostSlice(i32).?);
+        try expectBitsEqual(i32, ids_base.hostSlice(i32).?, ids_auto_fc.hostSlice(i32).?);
+    }
+
+    // ── qwen4#73 Rank 26b: QsaPrepIdxQCore (M=1 and M=16) ──
+    for ([_]u32{ 1, 16 }) |m| {
+        try arena.reset();
+        const mi: i32 = @intCast(m);
+        const qk = try arena.allocTensor(&.{ 1, mi, 512 }, .bfloat16);
+        const q_norm = try arena.allocTensor(&.{128}, .bfloat16);
+        const pos = try arena.allocTensor(&.{1}, .int32);
+        const out_base = try arena.allocTensor(&.{ 1, 4, mi, 128 }, .bfloat16);
+        const out_fc = try arena.allocTensor(&.{ 1, 4, mi, 128 }, .bfloat16);
+        fillBf16(qk.hostSlice(u16).?, 1901 + m, 0.7);
+        fillBf16Range(q_norm.hostSlice(u16).?, 1902 + m, 0.5, 1.5);
+        pos.hostSlice(i32).?[0] = 0;
+
+        const base_spec: qsa.PrepIdxQSpec = .{
+            .qk = qk,
+            .q_norm = q_norm,
+            .pos = pos,
+            .out = out_base,
+            .rope_dims = 64,
+            .use_offset = true,
+            .offset = 1234,
+        };
+        var fc_spec = base_spec;
+        fc_spec.out = out_fc;
+
+        if (m == 1) {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(
+                qs.Error.PipelineNotPrepared,
+                qsa.encodePrepIdxQFc(ctx.dev, &ctx.pipelines, &enc, fc_spec),
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.encodePrepIdxQ(ctx.dev, &ctx.pipelines, &enc, base_spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const count_before = ctx.pipelines.count();
+        _ = try qsa.prewarmPrepIdxQFc(ctx.dev, &ctx.pipelines, 64, true, 512, 1, 1);
+        const expected_count = if (m == 1) count_before + 1 else count_before;
+        try std.testing.expectEqual(expected_count, ctx.pipelines.count());
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.encodePrepIdxQFc(ctx.dev, &ctx.pipelines, &enc, fc_spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(expected_count, ctx.pipelines.count());
+        try expectBitsEqual(u16, out_base.hostSlice(u16).?, out_fc.hostSlice(u16).?);
     }
 }
