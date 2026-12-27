@@ -66,6 +66,7 @@ comptime {
 
 const bf16_qsa_graphs = @import("bf16_qsa_graphs.zig");
 const oq4e_attn_graphs = @import("oq4e_attn_graphs.zig");
+pub const legacy_qsa_graphs = @import("legacy_qsa_graphs.zig");
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
@@ -1807,8 +1808,8 @@ pub const node_qsa_attn_qkv_prep_store: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
-pub const node_qsa_attn_qkv_prep_bf16_store: tree.KernelNode = tree.KernelNode.init(
-    "qsa_attn_qkv_prep_bf16_store",
+pub const node_qsa_attn_qkv_prep_kv_bf16_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_attn_qkv_prep_kv_bf16_store",
     .{
         .role = .hook_epilogue,
         .in_arity = 1,
@@ -1830,7 +1831,7 @@ pub const node_qsa_attn_qkv_prep_bf16_store: tree.KernelNode = tree.KernelNode.i
         .cpp_symbol = "AttnQkvPrepBf16Store",
         .cpp_header = "qsa/qsa_attn_prefill_qkv_prep_core.qkh.hpp",
     },
-    makeRef("qsa_attn_qkv_prep_bf16_store"),
+    makeRef("qsa_attn_qkv_prep_kv_bf16_store"),
     METAL_ONLY_BACKEND,
     null,
     null,
@@ -1897,10 +1898,10 @@ pub const graph_qsa_attn_prefill_qkv_prep_quant_bf16 = makeAttnPrefillQkvPrepGra
     &node_qsa_attn_qkv_prep_store,
 );
 
-pub const graph_qsa_attn_prefill_qkv_prep_bf16 = makeAttnPrefillQkvPrepGraph(
-    "qsa_attn_prefill_qkv_prep_bf16",
-    "qsa_attn_prefill_qkv_prep_bf16_core",
-    &node_qsa_attn_qkv_prep_bf16_store,
+pub const graph_qsa_attn_prefill_qkv_prep_kv_bf16 = makeAttnPrefillQkvPrepGraph(
+    "qsa_attn_prefill_qkv_prep_kv_bf16",
+    "qsa_attn_prefill_qkv_prep_kv_bf16_core",
+    &node_qsa_attn_qkv_prep_kv_bf16_store,
 );
 
 // ── 11. QsaQkNormRope256Core (L123 S=1, L243 S=8, L242 S=32) ────────────────
@@ -2695,7 +2696,7 @@ const SERVED_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qsa_decode_merge_batched_ns65_bf16 },
     .{ .graph = graph_qsa_attn_gate_mul_quant_prefill_bf16 },
     .{ .graph = graph_qsa_attn_prefill_qkv_prep_quant_bf16 },
-    .{ .graph = graph_qsa_attn_prefill_qkv_prep_bf16, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_qsa_attn_prefill_qkv_prep_kv_bf16, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_qsa_qk_norm_rope_256_bf16 },
     .{ .graph = graph_qsa_attn_gate_mul_rot_bf16 },
     .{ .graph = graph_qsa_attn_prep_joined_kraw_bf16, .served_base_name = "tnx_attn_prep_from_joined_kraw" },
@@ -2720,7 +2721,18 @@ const OQ4E_ATTN_GRAPHS = [_]GraphEntry{
     .{ .graph = oq4e_attn_graphs.graph_qsa_oq4e_attn_gate_mul_bf16 },
 };
 
-pub const GRAPHS = SERVED_GRAPHS ++ OQ4E_ATTN_GRAPHS ++ blk: {
+const LEGACY_QSA_GRAPHS = blk: {
+    var out: [legacy_qsa_graphs.GRAPHS.len]GraphEntry = undefined;
+    for (legacy_qsa_graphs.GRAPHS, 0..) |e, i| {
+        out[i] = .{
+            .graph = e.graph,
+            .served_base_name = e.served_base_name,
+        };
+    }
+    break :blk out;
+};
+
+pub const GRAPHS = SERVED_GRAPHS ++ OQ4E_ATTN_GRAPHS ++ LEGACY_QSA_GRAPHS ++ blk: {
     var out: [bf16_qsa_graphs.GRAPHS.len]GraphEntry = undefined;
     for (bf16_qsa_graphs.GRAPHS, 0..) |e, i| {
         out[i] = .{
@@ -2749,7 +2761,7 @@ pub const DecodeMergeParams = params.HostParamsType(graph_qsa_decode_merge_ns65_
 pub const DecodeMergeBatchedParams = params.HostParamsType(graph_qsa_decode_merge_batched_ns65_bf16.single);
 pub const AttnGateMulQuantPrefillParams = params.HostParamsType(graph_qsa_attn_gate_mul_quant_prefill_bf16.single);
 pub const AttnPrefillQkvPrepQuantParams = params.HostParamsType(graph_qsa_attn_prefill_qkv_prep_quant_bf16.single);
-pub const AttnPrefillQkvPrepBf16Params = params.HostParamsType(graph_qsa_attn_prefill_qkv_prep_bf16.single);
+pub const AttnPrefillQkvPrepKvBf16Params = params.HostParamsType(graph_qsa_attn_prefill_qkv_prep_kv_bf16.single);
 pub const QkNormRope256Params = params.HostParamsType(graph_qsa_qk_norm_rope_256_bf16.single);
 pub const AttnGateMulRotParams = params.HostParamsType(graph_qsa_attn_gate_mul_rot_bf16.single);
 pub const AttnPrepJoinedParams = params.HostParamsType(graph_qsa_attn_prep_joined_kraw_bf16.single);
@@ -2784,7 +2796,7 @@ comptime {
         .{ .g = graph_qsa_decode_merge_batched_ns65_bf16, .sz = @sizeOf(DecodeMergeBatchedParams) },
         .{ .g = graph_qsa_attn_gate_mul_quant_prefill_bf16, .sz = @sizeOf(AttnGateMulQuantPrefillParams) },
         .{ .g = graph_qsa_attn_prefill_qkv_prep_quant_bf16, .sz = @sizeOf(AttnPrefillQkvPrepQuantParams) },
-        .{ .g = graph_qsa_attn_prefill_qkv_prep_bf16, .sz = @sizeOf(AttnPrefillQkvPrepBf16Params) },
+        .{ .g = graph_qsa_attn_prefill_qkv_prep_kv_bf16, .sz = @sizeOf(AttnPrefillQkvPrepKvBf16Params) },
         .{ .g = graph_qsa_qk_norm_rope_256_bf16, .sz = @sizeOf(QkNormRope256Params) },
         .{ .g = graph_qsa_attn_gate_mul_rot_bf16, .sz = @sizeOf(AttnGateMulRotParams) },
         .{ .g = graph_qsa_attn_prep_joined_kraw_bf16, .sz = @sizeOf(AttnPrepJoinedParams) },

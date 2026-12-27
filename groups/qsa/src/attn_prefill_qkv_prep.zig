@@ -66,9 +66,9 @@ pub const AttnPrefillQkvPrepDims = struct {
 };
 
 const ROOT = graphs.graph_qsa_attn_prefill_qkv_prep_quant_bf16.single;
-const ROOT_BF16 = graphs.graph_qsa_attn_prefill_qkv_prep_bf16.single;
+const ROOT_BF16 = graphs.graph_qsa_attn_prefill_qkv_prep_kv_bf16.single;
 
-pub const AttnPrefillQkvPrepBf16Spec = struct {
+pub const AttnPrefillQkvPrepKvBf16Spec = struct {
     /// `[S, q_s1]` bf16 (`q_s1 >= 8192`, e.g. 8192 or 9856 for joined `qkvi`).
     q_proj: qs.Tensor,
     /// `[S, k_s1]` bf16 (`k_col_off + 512 <= k_s1`).
@@ -93,11 +93,11 @@ pub const AttnPrefillQkvPrepBf16Spec = struct {
     kv_write_off: u32 = 0,
 };
 
-pub const AttnPrefillQkvPrepBf16Arg = enum(u8) { q_proj, k_proj, v_proj, q_norm, k_norm, oq, ok, ov };
+pub const AttnPrefillQkvPrepKvBf16Arg = enum(u8) { q_proj, k_proj, v_proj, q_norm, k_norm, oq, ok, ov };
 
 comptime {
-    if (@sizeOf(graphs.AttnPrefillQkvPrepBf16Params) != @sizeOf(graphs.AttnPrefillQkvPrepQuantParams)) {
-        @compileError("AttnPrefillQkvPrepBf16Params size mismatch vs AttnPrefillQkvPrepQuantParams");
+    if (@sizeOf(graphs.AttnPrefillQkvPrepKvBf16Params) != @sizeOf(graphs.AttnPrefillQkvPrepQuantParams)) {
+        @compileError("AttnPrefillQkvPrepKvBf16Params size mismatch vs AttnPrefillQkvPrepQuantParams");
     }
     if (prep.bufSlot(ROOT_BF16, "q_proj") != 0 or
         prep.bufSlot(ROOT_BF16, "k_proj") != 1 or
@@ -109,7 +109,7 @@ comptime {
         prep.bufSlot(ROOT_BF16, "ov") != 7 or
         prep.paramsSlot(ROOT_BF16) != 8)
     {
-        @compileError("unexpected ABI slots for qsa_attn_prefill_qkv_prep_bf16");
+        @compileError("unexpected ABI slots for qsa_attn_prefill_qkv_prep_kv_bf16");
     }
 }
 
@@ -309,9 +309,9 @@ pub fn encodeAttnPrefillQkvPrepQuant(
 }
 
 fn validateDimsBf16(
-    facts: *const op_contract.Facts(AttnPrefillQkvPrepBf16Arg),
+    facts: *const op_contract.Facts(AttnPrefillQkvPrepKvBf16Arg),
     opts: AttnPrefillQkvPrepOpts,
-) op_contract.Error!op_contract.Need(AttnPrefillQkvPrepBf16Arg, AttnPrefillQkvPrepDims) {
+) op_contract.Error!op_contract.Need(AttnPrefillQkvPrepKvBf16Arg, AttnPrefillQkvPrepDims) {
     const qpf = facts.get(.q_proj) orelse return error.InvalidShape;
     const kpf = facts.get(.k_proj) orelse return error.InvalidShape;
     const vpf = facts.get(.v_proj) orelse return error.InvalidShape;
@@ -392,7 +392,7 @@ fn validateDimsBf16(
 }
 
 pub const ATTN_PREFILL_QKV_PREP_BF16_CONTRACT: op_contract.OpContract(
-    AttnPrefillQkvPrepBf16Arg,
+    AttnPrefillQkvPrepKvBf16Arg,
     prep.Route,
     AttnPrefillQkvPrepOpts,
     AttnPrefillQkvPrepDims,
@@ -407,30 +407,30 @@ pub const ATTN_PREFILL_QKV_PREP_BF16_CONTRACT: op_contract.OpContract(
         .ok = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .ov = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(4), .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
     }),
-    .kernels = .init(.{ .metal = &.{fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_fn} }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qsa_attn_prefill_qkv_prep_kv_bf16_metal_fn} }),
     .dims = validateDimsBf16,
 };
 
 pub const ATTN_PREFILL_QKV_PREP_BF16_BUNDLE: qs.KernelBundle = .{
-    .fn_name_z = fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_fn,
-    .msl_source = fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_msl,
-    .math_mode = fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_math_mode,
+    .fn_name_z = fusion_gen.qsa_attn_prefill_qkv_prep_kv_bf16_metal_fn,
+    .msl_source = fusion_gen.qsa_attn_prefill_qkv_prep_kv_bf16_metal_msl,
+    .math_mode = fusion_gen.qsa_attn_prefill_qkv_prep_kv_bf16_metal_math_mode,
 };
 
 /// Single-dispatch dense-prefill Q/K/V split + QK-norm + partial RoPE(64) + KV-append
 /// writing BF16 `oq [1, 16, S, 256]` and BF16 `ok`/`ov [1, 2, kv_cap, 256]` (`S = 64..65536`),
 /// using a caller-supplied precompiled pipeline (validated by `ATTN_PREFILL_QKV_PREP_BF16_CONTRACT`).
-pub fn encodeAttnPrefillQkvPrepBf16WithPso(
+pub fn encodeAttnPrefillQkvPrepKvBf16WithPso(
     enc: *qs.Encoder,
     pso: qs.Pipeline,
-    spec: AttnPrefillQkvPrepBf16Spec,
+    spec: AttnPrefillQkvPrepKvBf16Spec,
 ) prep.DispatchError!prep.DispatchResult {
     if (!std.math.isFinite(spec.rope_theta) or spec.rope_theta <= 0.0 or
         !std.math.isFinite(spec.eps) or spec.eps < 0.0)
     {
         return error.InvalidShape;
     }
-    const facts: op_contract.Facts(AttnPrefillQkvPrepBf16Arg) = .init(.{
+    const facts: op_contract.Facts(AttnPrefillQkvPrepKvBf16Arg) = .init(.{
         .q_proj = spec.q_proj.facts(),
         .k_proj = spec.k_proj.facts(),
         .v_proj = spec.v_proj.facts(),
@@ -448,7 +448,7 @@ pub fn encodeAttnPrefillQkvPrepBf16WithPso(
     const v = try op_contract.validate(&ATTN_PREFILL_QKV_PREP_BF16_CONTRACT, .metal, &facts, opts);
     if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
 
-    const p: graphs.AttnPrefillQkvPrepBf16Params = .{
+    const p: graphs.AttnPrefillQkvPrepKvBf16Params = .{
         .seq_len = v.dims.seq_len,
         .offset = spec.offset,
         .rope_dims = ROPE_DIMS,
@@ -480,7 +480,7 @@ pub fn encodeAttnPrefillQkvPrepBf16WithPso(
     try enc.setTensor(spec.oq, comptime prep.bufSlot(ROOT_BF16, "oq"));
     try enc.setTensor(spec.ok, comptime prep.bufSlot(ROOT_BF16, "ok"));
     try enc.setTensor(spec.ov, comptime prep.bufSlot(ROOT_BF16, "ov"));
-    try enc.setValue(graphs.AttnPrefillQkvPrepBf16Params, &p, comptime prep.paramsSlot(ROOT_BF16));
+    try enc.setValue(graphs.AttnPrefillQkvPrepKvBf16Params, &p, comptime prep.paramsSlot(ROOT_BF16));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
 
     return .{
@@ -497,15 +497,15 @@ pub fn encodeAttnPrefillQkvPrepBf16WithPso(
 
 /// Single-dispatch dense-prefill Q/K/V split + QK-norm + partial RoPE(64) + KV-append
 /// writing BF16 `oq [1, 16, S, 256]` and BF16 `ok`/`ov [1, 2, kv_cap, 256]` (`S = 64..65536`).
-pub fn encodeAttnPrefillQkvPrepBf16(
+pub fn encodeAttnPrefillQkvPrepKvBf16(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
-    spec: AttnPrefillQkvPrepBf16Spec,
+    spec: AttnPrefillQkvPrepKvBf16Spec,
 ) prep.DispatchError!prep.DispatchResult {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     const pso = try cache.getOrCompileBundle(dev, ATTN_PREFILL_QKV_PREP_BF16_BUNDLE);
-    return encodeAttnPrefillQkvPrepBf16WithPso(enc, pso, spec);
+    return encodeAttnPrefillQkvPrepKvBf16WithPso(enc, pso, spec);
 }
 
 test "qsa/attn_prefill_qkv_prep: contract accepts joined qkvi & direct KV cache write and refuses OOB/small S/bad stride/misalignment" {
@@ -596,7 +596,7 @@ test "qsa/attn_prefill_qkv_prep: contract accepts joined qkvi & direct KV cache 
 
 test "qsa/attn_prefill_qkv_prep_bf16: contract accepts joined qkvi & separate buffers and refuses OOB/small S/bad stride/misalignment/dtype/alias" {
     const s: usize = 64;
-    const ok_joined: op_contract.Facts(AttnPrefillQkvPrepBf16Arg) = .init(.{
+    const ok_joined: op_contract.Facts(AttnPrefillQkvPrepKvBf16Arg) = .init(.{
         .q_proj = prep.makeFakeFacts(&.{ s, 9856 }, .bfloat16, 1),
         .k_proj = prep.makeFakeFacts(&.{ s, 9856 }, .bfloat16, 1),
         .v_proj = prep.makeFakeFacts(&.{ s, 9856 }, .bfloat16, 1),
@@ -617,7 +617,7 @@ test "qsa/attn_prefill_qkv_prep_bf16: contract accepts joined qkvi & separate bu
 
     // Separate Q/K/V projections at M=2048 compact KV also accepted.
     const s2048: usize = 2048;
-    const ok_sep: op_contract.Facts(AttnPrefillQkvPrepBf16Arg) = .init(.{
+    const ok_sep: op_contract.Facts(AttnPrefillQkvPrepKvBf16Arg) = .init(.{
         .q_proj = prep.makeFakeFacts(&.{ s2048, 8192 }, .bfloat16, 10),
         .k_proj = prep.makeFakeFacts(&.{ s2048, 512 }, .bfloat16, 11),
         .v_proj = prep.makeFakeFacts(&.{ s2048, 512 }, .bfloat16, 12),
@@ -636,7 +636,7 @@ test "qsa/attn_prefill_qkv_prep_bf16: contract accepts joined qkvi & separate bu
 
     // S=63 (< MIN_SEQ_LEN=64) refuses.
     const small_s: usize = MIN_SEQ_LEN - 1;
-    const bad_s: op_contract.Facts(AttnPrefillQkvPrepBf16Arg) = .init(.{
+    const bad_s: op_contract.Facts(AttnPrefillQkvPrepKvBf16Arg) = .init(.{
         .q_proj = prep.makeFakeFacts(&.{ small_s, 9856 }, .bfloat16, 1),
         .k_proj = prep.makeFakeFacts(&.{ small_s, 9856 }, .bfloat16, 1),
         .v_proj = prep.makeFakeFacts(&.{ small_s, 9856 }, .bfloat16, 1),
@@ -681,7 +681,7 @@ test "qsa/attn_prefill_qkv_prep_bf16: contract accepts joined qkvi & separate bu
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&ATTN_PREFILL_QKV_PREP_BF16_CONTRACT, .metal, &alias_out, ok_opts));
 
     // Alignment negative tests on all 8 operands (all require 16B alignment).
-    const align_cases_bf16 = [_]AttnPrefillQkvPrepBf16Arg{ .q_proj, .k_proj, .v_proj, .q_norm, .k_norm, .oq, .ok, .ov };
+    const align_cases_bf16 = [_]AttnPrefillQkvPrepKvBf16Arg{ .q_proj, .k_proj, .v_proj, .q_norm, .k_norm, .oq, .ok, .ov };
     for (align_cases_bf16) |arg| {
         var f = ok_joined;
         var bad = f.get(arg).?;

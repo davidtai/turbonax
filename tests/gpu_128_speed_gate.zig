@@ -5,7 +5,7 @@
 //!   - Item 4 (`oq4e_sdpa_combine`, 8 rows): Plan 1 (`K=128, 512, 1023`) and Plan 2
 //!     (`K=1024, 2048, 4096`) at `M = {1, 4, 8}` — verbatim `origin/main` 16-TG combine vs
 //!     coalesced `p1` `float4` + 64-TG 4-way `D=256` split combine.
-//!   - Item 5a (`qsa_attn_prefill_qkv_prep_bf16`, 4 rows): `M = {64, 256, 1024, 2048}` vs
+//!   - Item 5a (`qsa_attn_prefill_qkv_prep_kv_bf16`, 4 rows): `M = {64, 256, 1024, 2048}` vs
 //!     6-dispatch dense prefill prep.
 //!   - Item 5b (`dflash2_kv_norm_rope_ring_bf16`, 4 rows): `B = {1 nowrap, 3 wrap, 8 wrap, 64 wrap}`
 //!     vs `encodeKvNormRopeWithPso + copyStrided` circular ring write.
@@ -703,7 +703,7 @@ fn runAllWinnerRows(allocator: std.mem.Allocator, ctx: *qs.Context, smoke_only: 
         }
     }
 
-    // ── Item 5a: Dense-Prefill AttnPrefillQkvPrepBf16 (4 rows) ──────────────
+    // ── Item 5a: Dense-Prefill AttnPrefillQkvPrepKvBf16 (4 rows) ──────────────
     {
         var arena = try ctx.createArena(384 * 1024 * 1024);
         defer arena.deinit();
@@ -776,7 +776,7 @@ fn runAllWinnerRows(allocator: std.mem.Allocator, ctx: *qs.Context, smoke_only: 
                     try qs.ops.kvAppendPairBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.krot_m, self.vb_m, self.ok_m, self.ov_m, 0);
                 }
                 fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
-                    _ = try qsa.encodeAttnPrefillQkvPrepBf16(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    _ = try qsa.encodeAttnPrefillQkvPrepKvBf16(self.ctx.dev, &self.ctx.pipelines, enc, .{
                         .q_proj = self.qkvi_m,
                         .k_proj = self.qkvi_m,
                         .v_proj = self.qkvi_m,

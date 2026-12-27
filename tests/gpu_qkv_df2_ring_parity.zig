@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Dedicated GPU 0-ULP parity + live core-math shader mutant gate for:
-//!   - Part A (`#128` item 5): `turbonax_qsa.encodeAttnPrefillQkvPrepBf16`
+//!   - Part A (`#128` item 5): `turbonax_qsa.encodeAttnPrefillQkvPrepKvBf16`
 //!     (`QsaAttnPrefillQkvPrepQuantCore` + `AttnQkvPrepBf16Store`) vs
 //!     `turbonax_qsa.encodeAttnPrefillQkvPrepQuant` (0-ULP on `ok`/`ov` + 0-ULP row-quant of `oq`
 //!     against `q_q`/`q_s`) and independent CPU `f64` oracle across `S = 64, 65, 127, 2048`
@@ -198,7 +198,7 @@ fn verifyQkvPrepOracleCpuF64(
     }
 }
 
-test "gpu-qkv-df2-ring-parity: Part A AttnPrefillQkvPrepBf16 0-ULP + f64 oracle + 3 live GPU mutants" {
+test "gpu-qkv-df2-ring-parity: Part A AttnPrefillQkvPrepKvBf16 0-ULP + f64 oracle + 3 live GPU mutants" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
@@ -282,7 +282,7 @@ test "gpu-qkv-df2-ring-parity: Part A AttnPrefillQkvPrepBf16 0-ULP + f64 oracle 
                 .v_col_off = v_col_off,
                 .kv_write_off = tc.kv_write_off,
             });
-            _ = try qsa.encodeAttnPrefillQkvPrepBf16(ctx.dev, &ctx.pipelines, &enc, .{
+            _ = try qsa.encodeAttnPrefillQkvPrepKvBf16(ctx.dev, &ctx.pipelines, &enc, .{
                 .q_proj = q_proj,
                 .k_proj = k_proj,
                 .v_proj = v_proj,
@@ -407,7 +407,7 @@ test "gpu-qkv-df2-ring-parity: Part A AttnPrefillQkvPrepBf16 0-ULP + f64 oracle 
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try qsa.encodeAttnPrefillQkvPrepBf16(ctx.dev, &ctx.pipelines, &enc, .{
+            _ = try qsa.encodeAttnPrefillQkvPrepKvBf16(ctx.dev, &ctx.pipelines, &enc, .{
                 .q_proj = qkvi,
                 .k_proj = qkvi,
                 .v_proj = qkvi,
@@ -471,7 +471,7 @@ test "gpu-qkv-df2-ring-parity: Part A AttnPrefillQkvPrepBf16 0-ULP + f64 oracle 
                 var cb = try c.beginCommandBuffer(false);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
-                _ = try qsa.attn_prefill_qkv_prep.encodeAttnPrefillQkvPrepBf16WithPso(&enc, pso, .{
+                _ = try qsa.attn_prefill_qkv_prep.encodeAttnPrefillQkvPrepKvBf16WithPso(&enc, pso, .{
                     .q_proj = mc.qkvi,
                     .k_proj = mc.qkvi,
                     .v_proj = mc.qkvi,
@@ -533,10 +533,10 @@ test "gpu-qkv-df2-ring-parity: Part A AttnPrefillQkvPrepBf16 0-ULP + f64 oracle 
             MutCtx,
             allocator,
             &ctx,
-            "qsa_attn_prefill_qkv_prep_bf16",
-            fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_fn,
-            fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_msl,
-            fusion_gen.qsa_attn_prefill_qkv_prep_bf16_metal_math_mode,
+            "qsa_attn_prefill_qkv_prep_kv_bf16",
+            fusion_gen.qsa_attn_prefill_qkv_prep_kv_bf16_metal_fn,
+            fusion_gen.qsa_attn_prefill_qkv_prep_kv_bf16_metal_msl,
+            fusion_gen.qsa_attn_prefill_qkv_prep_kv_bf16_metal_math_mode,
             &out_pairs,
             &muts,
             .{ .qkvi = qkvi, .qn = qn, .kn = kn, .oq = oq_v2.view, .ok = ok_v2.view, .ov = ov_v2.view },

@@ -17,6 +17,8 @@
 #ifndef QS_NAX_BF16_Q4_ROW_INVARIANT_CORE_QKH_HPP
 #define QS_NAX_BF16_Q4_ROW_INVARIANT_CORE_QKH_HPP
 
+#include "nax_bf16/q4_decode_word8.qkh.hpp"
+
 namespace qs_hooks {
 
 struct Q4RowInvActBf16Loader {
@@ -234,10 +236,9 @@ static QS_DEVICE QS_FORCEINLINE void qs_q4ri_word8(
     thread metal::float4& dp,
     thread metal::float4& xs
 ) {
-    const ushort4 nl = ushort4(uv, uv >> 4, uv >> 8, uv >> 12) & ushort4(0xFu);
-    const ushort4 nh = ushort4(uv >> 16, uv >> 20, uv >> 24, uv >> 28) & ushort4(0xFu);
-    const metal::float4 w0 = metal::float4(as_type<half4>(nl | q4_mask_h) - q4_bias_h);
-    const metal::float4 w1 = metal::float4(as_type<half4>(nh | q4_mask_h) - q4_bias_h);
+    const qs_q4_word8_pair<metal::float4> w = qs_q4_decode_word8<metal::float4>(uv, q4_mask_h, q4_bias_h);
+    const metal::float4 w0 = w.lo;
+    const metal::float4 w1 = w.hi;
     metal::float4 x0, x1;
     ActLoader::load_x8(b, x_row_base, k_idx, x_aligned16, x0, x1);
     dp = metal::fma(x0, w0, dp);
