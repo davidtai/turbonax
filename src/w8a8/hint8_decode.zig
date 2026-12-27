@@ -1300,9 +1300,10 @@ pub fn gemvHint8BlockArgmaxWithFastMode(
     const xs = mlx.getShape(x);
     const m = xs[0];
     const k = xs[1];
-    const f = bf64.Format.hint8(@intCast(k)).?;
     const is_row = mlx.getShape(ws).len == 1;
-    const b_blk = hint8_gemv.resolveRowBBlk(f, m, k, is_row);
+    const raw_mode: u8 = fast_mode_override orelse envArgmaxM1FastMode();
+    const s6_plan = f5a_rules.resolveS6ArgmaxPlan(@intCast(m), @intCast(k), @intCast(vocab), is_row, .{ .argmax_m1_fast = raw_mode }) orelse return error.TurboNaxBadShape;
+    const b_blk: c_int = @intCast(s6_plan.b_blk);
     const x_rot = try hint8_gemv.rotateHint8XWithDtype(x, .float16, s);
     defer _ = mlx.mlx_array_free(x_rot);
 
@@ -1316,20 +1317,9 @@ pub fn gemvHint8BlockArgmaxWithFastMode(
         return error.TurboNaxBadShape;
     }
 
-    const raw_mode: u8 = fast_mode_override orelse envArgmaxM1FastMode();
-    const fast_mode: u8 = if (m == 1 and raw_mode >= 1 and raw_mode <= 3) raw_mode else 0;
-    const nsg: c_int = switch (fast_mode) {
-        1, 3 => 4,
-        else => 8,
-    };
-    const rpt: c_int = switch (fast_mode) {
-        1, 2 => 2,
-        else => 1,
-    };
-    const lpr = @divExact(b_blk, 16);
-    const bn = nsg * @divExact(32, lpr) * rpt;
-    const tg_x = nsg * 32;
-    const num_tgs = @divTrunc(vocab + bn - 1, bn);
+    const fast_mode: u8 = s6_plan.fast_mode;
+    const tg_x: c_int = @intCast(s6_plan.tg_x);
+    const num_tgs: c_int = @intCast(s6_plan.num_tgs);
 
     const kern1 = try blockArgmaxGemvKernel(is_row, fast_mode);
     const xrot_dt = mlx.mlx_array_dtype(x_rot);
@@ -1773,7 +1763,7 @@ pub fn q2Pass1ScanWithStageX(
     const m = xs[0];
     const k = xs[1];
     const stage_x = q2StageXMode(m, k, stage_x_mode_override);
-    const sum64_tg = (k <= 2048);
+    const sum64_tg = f5a_rules.resolveQ2Sum64Tg(@intCast(k));
     return q2Pass1ScanImpl(x, q2_w, q2_s, q2_b, out_dt, vocab, top_k_p1_in, need_lse, suppress_mask_opt, stage_x, sum64_tg, s);
 }
 
@@ -1863,22 +1853,27 @@ fn q2Pass1ScanImpl(
 
     const is_wide = (m > max_m);
     const nax_avail = sdk.mlx_device.naxAvailable();
-    const smallm_nax_mode = q2WideNaxSmallMMode();
+    const lmh_cfg: f5a_rules.LmhSettings = .{
+        .nax_available = nax_avail,
+        .q2_wide_nax = q2WideNaxEnabled(),
+        .q2_wide_nax_smallm = q2WideNaxSmallMMode(),
+        .q2_wide_nax_m128_bn64 = q2WideNaxM128Bn64Enabled(),
+    };
+    const tk_in_u32: ?u32 = if (top_k_p1_in) |tk| @intCast(tk) else null;
+    const base_plan = f5a_rules.resolveQ2Pass1Plan(@intCast(m), @intCast(k), @intCast(vocab), tk_in_u32, lmh_cfg) orelse return error.TurboNaxBadShape;
     const x_in_dt = mlx.mlx_array_dtype(x);
     const x_rot_ok = (x_in_dt == .bfloat16 or x_in_dt == .float16 or x_in_dt == .float32);
     const want_wide_nax_i8_m128 = (m > 64) and q2WideNaxI8M128Enabled() and x_rot_ok and (@rem(k, 64) == 0) and nax_avail;
     const want_wide_nax_i8 = is_wide and !want_wide_nax_i8_m128 and q2WideNaxI8Enabled() and x_rot_ok and (@rem(k, 64) == 0) and nax_avail;
-    const want_smallm_nax64 = (!is_wide) and (m >= 4) and (smallm_nax_mode == 1) and (@rem(k, 64) == 0) and nax_avail;
-    const want_m128_bn64 = (m > 64) and !want_wide_nax_i8_m128 and !want_wide_nax_i8 and q2WideNaxM128Bn64Enabled() and (@rem(k, 64) == 0) and nax_avail;
-    const bn_cand: c_int = if (want_smallm_nax64 or want_m128_bn64 or want_wide_nax_i8_m128) 64 else 128;
-    const num_tgs_cand = @divTrunc(vocab + bn_cand - 1, bn_cand);
-    const top_k_p1_cand: c_int = top_k_p1_in orelse if (num_tgs_cand >= 8) 4 else 32;
-    const use_wide_nax_i8_m128 = want_wide_nax_i8_m128 and (top_k_p1_cand <= 16);
-    const use_smallm_nax64_pre = want_smallm_nax64 and (top_k_p1_cand <= 16);
-    const use_m128_bn64_pre = want_m128_bn64 and (top_k_p1_cand <= 16);
+    const i8_m128_bn_cand: c_int = if (want_wide_nax_i8_m128) 64 else @intCast(base_plan.bn);
+    const i8_m128_ntgs_cand = @divTrunc(vocab + i8_m128_bn_cand - 1, i8_m128_bn_cand);
+    const i8_m128_tk_cand: c_int = top_k_p1_in orelse if (i8_m128_ntgs_cand >= 8) 4 else 32;
+    const use_wide_nax_i8_m128 = want_wide_nax_i8_m128 and (i8_m128_tk_cand <= 16);
+    const use_smallm_nax64_pre = (base_plan.route == .nax_smallm_bn64);
+    const use_m128_bn64_pre = (base_plan.route == .nax_m128_bn64) and !use_wide_nax_i8_m128 and !want_wide_nax_i8;
     const bn: c_int = if (use_smallm_nax64_pre or use_m128_bn64_pre or use_wide_nax_i8_m128) 64 else 128;
-    const num_tgs = @divTrunc(vocab + bn - 1, bn);
-    const top_k_p1: c_int = top_k_p1_in orelse if (num_tgs >= 8) 4 else 32;
+    const num_tgs: c_int = if (bn == @as(c_int, @intCast(base_plan.bn))) @intCast(base_plan.num_tgs) else @divTrunc(vocab + bn - 1, bn);
+    const top_k_p1: c_int = if (bn == @as(c_int, @intCast(base_plan.bn))) @intCast(base_plan.top_k_p1) else (top_k_p1_in orelse if (num_tgs >= 8) 4 else 32);
     const cap_bits: u32 = 0;
     const inv_cap_bits: u32 = 0;
     const top_k_p1_is_1 = (top_k_p1 == 1 and !need_lse);
@@ -1922,9 +1917,12 @@ fn q2Pass1ScanImpl(
     const use_wide_nax_smallm = use_smallm_nax64_pre and (xrot_dt == .float16);
     const use_wide_nax_m128_bn64 = use_m128_bn64_pre and (xrot_dt == .float16);
     const use_wide_nax_m128 = (m > 64) and !uses_nax_i8 and !use_wide_nax_m128_bn64 and q2WideNaxM128Enabled() and (@rem(k, 64) == 0) and (top_k_p1 <= 16) and (xrot_dt == .float16) and nax_avail;
-    const use_wide_nax = ((is_wide and q2WideNaxEnabled()) or ((!is_wide) and (m >= 4) and (smallm_nax_mode == 2))) and !uses_nax_i8 and !use_wide_nax_m128_bn64 and !use_wide_nax_m128 and !use_wide_nax_smallm and (@rem(k, 64) == 0) and (top_k_p1 <= 16) and (xrot_dt == .float16) and nax_avail;
+    const use_wide_nax = (base_plan.route == .nax_bn128) and !uses_nax_i8 and !use_wide_nax_m128_bn64 and !use_wide_nax_m128 and !use_wide_nax_smallm and (xrot_dt == .float16);
     const uses_nax_p1 = uses_nax_i8 or use_wide_nax_m128_bn64 or use_wide_nax_m128 or use_wide_nax or use_wide_nax_smallm;
-    const wide_reg_w = is_wide and !uses_nax_p1 and m <= 128 and sum64_tg and k <= 2048 and top_k_p1 <= 8;
+    const wide_reg_w = if (!uses_nax_p1 and !uses_nax_i8 and !use_wide_nax_m128 and sum64_tg == base_plan.sum64_tg and top_k_p1 == @as(c_int, @intCast(base_plan.top_k_p1)))
+        base_plan.wide_reg_w
+    else
+        (is_wide and !uses_nax_p1 and m <= 128 and sum64_tg and k <= 2048 and top_k_p1 <= 8);
     const wide_cap: c_int = if (m <= 80) 80 else 128;
     const max_tiles_i8: u8 = if (use_wide_nax_i8) (if (m <= 32) 2 else if (m <= 48) 3 else 4) else 0;
     const tg_threads: c_int = if (use_wide_nax_m128) 256 else if (uses_nax_i8 or use_wide_nax_m128_bn64 or use_wide_nax or use_wide_nax_smallm) 128 else 256;
@@ -2076,7 +2074,7 @@ pub fn q2Top32RerankPass2WithOpts(
 
     const cap_bits: u32 = 0;
     const inv_cap_bits: u32 = 0;
-    const rerank_k: u8 = if (!eff_return_topk and q2Pass2GreedyK() == 16) 16 else 32;
+    const rerank_k: u8 = f5a_rules.resolveQ2Pass2RerankK(need_lse, return_topk, .{ .q2_pass2_greedy_k = q2Pass2GreedyK() });
     const kern2 = try q2Top32RerankKernelWithOpts(is_row, need_lse, eff_return_topk, rerank_k);
     const key2 = Top32RerankCfgKey{
         .m = p1.m,

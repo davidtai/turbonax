@@ -62,6 +62,46 @@ static QS_DEVICE QS_FORCEINLINE uint tnx_lmh_simd_umin(uint v) {
     return v;
 }
 
+/// Single-owner online LogSumExp merge used by STEP 13, STEP 15 NAX, and STEP 15 SIMT/WideGemv.
+static QS_DEVICE QS_FORCEINLINE void tnx_lmh_lse_merge(
+    thread float& acc_m,
+    thread float& acc_s,
+    float bm,
+    float bs
+) {
+    using namespace metal;
+    if (acc_m == -INFINITY) {
+        acc_m = bm;
+        acc_s = bs;
+    } else if (bm > acc_m) {
+        acc_s = acc_s * exp(acc_m - bm) + bs;
+        acc_m = bm;
+    } else {
+        acc_s += bs * exp(bm - acc_m);
+    }
+}
+
+/// Single-owner 16-weight 2-bit unpack into 4 `half4` vectors (used by STEP 15 NAX and SIMT/WideGemv).
+static QS_DEVICE QS_FORCEINLINE void tnx_q2_decode16(
+    uint uv,
+    thread half4& h0,
+    thread half4& h1,
+    thread half4& h2,
+    thread half4& h3
+) {
+    using namespace metal;
+    const ushort4 q2_mask_h = ushort4(0x6400u);
+    const half4 q2_bias_h = half4(1024.0h);
+    const ushort4 a0 = ushort4(uv, uv >> 2, uv >> 4, uv >> 6) & ushort4(3u);
+    const ushort4 a1 = ushort4(uv >> 8, uv >> 10, uv >> 12, uv >> 14) & ushort4(3u);
+    const ushort4 a2 = ushort4(uv >> 16, uv >> 18, uv >> 20, uv >> 22) & ushort4(3u);
+    const ushort4 a3 = ushort4(uv >> 24, uv >> 26, uv >> 28, uv >> 30) & ushort4(3u);
+    h0 = as_type<half4>(a0 | q2_mask_h) - q2_bias_h;
+    h1 = as_type<half4>(a1 | q2_mask_h) - q2_bias_h;
+    h2 = as_type<half4>(a2 | q2_mask_h) - q2_bias_h;
+    h3 = as_type<half4>(a3 | q2_mask_h) - q2_bias_h;
+}
+
 /// Exact v1 LM-head dtype rounding + optional FP32 logit softcapping (`out_dt_code`: 0=bf16, 1=f16, 2=f32).
 static QS_DEVICE QS_FORCEINLINE float tnx_lmh_round_cap(
     float raw_acc,

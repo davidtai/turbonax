@@ -683,14 +683,7 @@ struct Q4G64TopKPass2Core {
             const float bm = b.qs__op_out_max[ms_idx];
             const float bs = b.qs__op_out_sum[ms_idx];
             if (bm > -INFINITY && bs > 0.0f) {
-                if (cur_m == -INFINITY) {
-                    cur_m = bm; cur_s = bs;
-                } else if (bm > cur_m) {
-                    cur_s = cur_s * exp(cur_m - bm) + bs;
-                    cur_m = bm;
-                } else {
-                    cur_s += bs * exp(bm - cur_m);
-                }
+                qs_hooks::tnx_lmh_lse_merge(cur_m, cur_s, bm, bs);
             }
 
             const size_t base_k = ms_idx * size_t(TOPK);

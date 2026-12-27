@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Package E F5b KGDAG graphs for `groups/nax_int8/` LM Head (exact 23 caller-backed graphs):
+//! Package E F5b KGDAG graphs for `groups/nax_int8/` LM Head (exact 25 caller-backed graphs):
 //!   - STEP 6  (`Hint8BlockArgmaxCore`, 2 graphs): `f16_{bm1,bm16}` (calls `NaxInt8GemvCore::compute_rpt{1,2}_accum`)
 //!   - STEP 7  (`Hint8BlockArgmaxReduceCore`, 1 graph): `s7_argmax_reduce`
 //!   - STEP 9  (`Hint8ToQ4G64Core`, 1 graph): `s9_hint8_to_q4`
 //!   - STEP 10 (`Q4G64BlockArgmaxCore`, 2 graphs): `f16_{bm1,bm16}`
 //!   - STEP 12 (`Q4G64TopKPass1Core`, 2 graphs): `f16_{bm1,bm16}`
 //!   - STEP 13 (`Q4G64TopKPass2Core`, 1 graph): `s13_q4_topk_p2`
-//!   - STEP 15 NAX (`Q2G64NaxSmallMCore` ext, 4 graphs): `{bn64,bn128} x {nolse,lse}` (`M <= 1024`)
-//!   - STEP 15 GEMV (`Q2G64GemvTop32Core` ext, 6 graphs): `{tm1,tm8,widereg} x {nolse,lse}` (`0 allocas`)
+//!   - STEP 15 NAX (`Q2G64NaxSmallMCore` ext, 6 graphs): `{bn64,m128_bn64,bn128} x {nolse,lse}` (`M <= 1024`)
+//!   - STEP 15 GEMV (`Q2G64GemvTop32Core` ext, 6 graphs): `{widereg,tm1,tm8} x {nolse,lse}` (`0 allocas`)
 //!   - STEP 16 (`Q2G64FastMergeCore`, 1 graph): `s16_q2_fast_merge`
 //!   - STEP 17 (`Q2Top32RerankBlkCore` ext, 3 graphs): `f16_{greedy,topk_nolse,topk_lse}`
 
@@ -343,30 +343,27 @@ pub const graph_f5b_s13_q4_topk_p2 = makeMapGraph(
 );
 
 // =============================================================================
-// 4. STEP 15 W2A16 NAX (`Q2G64NaxSmallMCore` ext: 4 graphs) & SIMT/WideGemv (`Q2G64GemvTop32Core` ext: 6 graphs)
+// 4. STEP 15 Q2-G64 Pass 1 unified table (12 graphs ordered by `f5a_rules.Q2Pass1Route x {nolse,lse}`)
 // =============================================================================
 const OPS_S15 = [_]c.OperandDecl{
     roBuf("x_rot", VT_F16), roBuf("wq_q2", VT_U8), roBuf("ws_q2", VT_F16), roBuf("wb_q2", VT_F16), roBuf("mask", VT_U8),
 };
 
-pub const LmhS15NaxEntry = struct {
+pub const LmhS15Entry = struct {
     id: [:0]const u8,
-    bn: u32, // 64 or 128
+    uses_nax: bool,
+    uses_sum64_fc: bool,
     need_lse: bool,
     smem: u32,
     graph: tree.Graph,
 };
 
-fn makeS15NaxEntry(comptime bn: u32, comptime need_lse: bool) LmhS15NaxEntry {
-    const id = "nax_int8_f5b_s15_nax_" ++ (if (bn == 64) "bn64_" else "bn128_") ++ (if (need_lse) "lse" else "nolse");
-    const loader = if (bn == 64)
-        (if (need_lse) "Q2NaxExtBn64LseLoader" else "Q2NaxExtBn64NoLseLoader")
-    else
-        (if (need_lse) "Q2NaxExtBn128LseLoader" else "Q2NaxExtBn128NoLseLoader");
-    const smem: u32 = if (bn == 64) 9216 else 18432;
+fn makeS15NaxEntry(comptime tag: []const u8, comptime loader: []const u8, comptime smem: u32, comptime need_lse: bool) LmhS15Entry {
+    const id = "nax_int8_f5b_s15_nax_" ++ tag ++ "_" ++ (if (need_lse) "lse" else "nolse");
     return .{
         .id = id,
-        .bn = bn,
+        .uses_nax = true,
+        .uses_sum64_fc = false,
         .need_lse = need_lse,
         .smem = smem,
         .graph = makeMapGraph(
@@ -376,23 +373,7 @@ fn makeS15NaxEntry(comptime bn: u32, comptime need_lse: bool) LmhS15NaxEntry {
     };
 }
 
-pub const LMH_S15_NAX_TABLE = [_]LmhS15NaxEntry{
-    makeS15NaxEntry(64, false),
-    makeS15NaxEntry(64, true),
-    makeS15NaxEntry(128, false),
-    makeS15NaxEntry(128, true),
-};
-
-pub const LmhS15GemvEntry = struct {
-    id: [:0]const u8,
-    tm: u32, // 1 or 8
-    wide_reg_w: bool,
-    need_lse: bool,
-    smem: u32,
-    graph: tree.Graph,
-};
-
-fn makeS15GemvEntry(comptime tm: u32, comptime wide_reg_w: bool, comptime need_lse: bool) LmhS15GemvEntry {
+fn makeS15GemvEntry(comptime tm: u32, comptime wide_reg_w: bool, comptime need_lse: bool) LmhS15Entry {
     const mtag = if (wide_reg_w) "widereg_" else if (tm == 1) "tm1_" else "tm8_";
     const id = "nax_int8_f5b_s15_gemv_" ++ mtag ++ (if (need_lse) "lse" else "nolse");
     const loader = if (wide_reg_w)
@@ -404,8 +385,8 @@ fn makeS15GemvEntry(comptime tm: u32, comptime wide_reg_w: bool, comptime need_l
     const smem: u32 = if (wide_reg_w) (if (need_lse) 27648 else 26624) else tm * 384;
     return .{
         .id = id,
-        .tm = tm,
-        .wide_reg_w = wide_reg_w,
+        .uses_nax = false,
+        .uses_sum64_fc = !wide_reg_w,
         .need_lse = need_lse,
         .smem = smem,
         .graph = makeMapGraph(
@@ -415,13 +396,22 @@ fn makeS15GemvEntry(comptime tm: u32, comptime wide_reg_w: bool, comptime need_l
     };
 }
 
-pub const LMH_S15_GEMV_TABLE = [_]LmhS15GemvEntry{
+/// Ordered identically to `f5a_rules.Q2Pass1Route` (`@intFromEnum(route) * 2 + @intFromBool(need_lse)`):
+///   0..1: `nax_smallm_bn64`, 2..3: `nax_m128_bn64`, 4..5: `nax_bn128`,
+///   6..7: `simt_widereg`, 8..9: `simt_tm1`, 10..11: `simt_tm8`.
+pub const LMH_S15_TABLE = [_]LmhS15Entry{
+    makeS15NaxEntry("bn64", "Q2NaxExtBn64NoLseLoader", 9216, false),
+    makeS15NaxEntry("bn64", "Q2NaxExtBn64LseLoader", 9216, true),
+    makeS15NaxEntry("m128_bn64", "Q2NaxExtM128Bn64NoLseLoader", 9216, false),
+    makeS15NaxEntry("m128_bn64", "Q2NaxExtM128Bn64LseLoader", 9216, true),
+    makeS15NaxEntry("bn128", "Q2NaxExtBn128NoLseLoader", 18432, false),
+    makeS15NaxEntry("bn128", "Q2NaxExtBn128LseLoader", 18432, true),
+    makeS15GemvEntry(8, true, false),
+    makeS15GemvEntry(8, true, true),
     makeS15GemvEntry(1, false, false),
     makeS15GemvEntry(1, false, true),
     makeS15GemvEntry(8, false, false),
     makeS15GemvEntry(8, false, true),
-    makeS15GemvEntry(8, true, false),
-    makeS15GemvEntry(8, true, true),
 };
 
 // =============================================================================
@@ -479,14 +469,14 @@ pub const LMH_S17_TABLE = [_]LmhS17Entry{
 };
 
 // =============================================================================
-// Host Params Types & Aggregate F5b Graph Table (Exact 23 graphs)
+// Host Params Types & Aggregate F5b Graph Table (Exact 25 graphs)
 // =============================================================================
 pub const F5bSoftcapParams = params.HostParamsType(LMH_S6_TABLE[0].graph.single);
-pub const F5bMRowsSoftcapParams = params.HostParamsType(LMH_S15_NAX_TABLE[0].graph.single);
+pub const F5bMRowsSoftcapParams = params.HostParamsType(LMH_S15_TABLE[0].graph.single);
 
 pub const TOTAL_GRAPHS: usize =
     LMH_S6_TABLE.len + 1 + 1 + LMH_S10_TABLE.len + LMH_S12_TABLE.len + 1 +
-    LMH_S15_NAX_TABLE.len + LMH_S15_GEMV_TABLE.len + 1 + LMH_S17_TABLE.len;
+    LMH_S15_TABLE.len + 1 + LMH_S17_TABLE.len;
 
 pub const GRAPHS: [TOTAL_GRAPHS]GraphEntry = blk: {
     @setEvalBranchQuota(500_000);
@@ -498,8 +488,7 @@ pub const GRAPHS: [TOTAL_GRAPHS]GraphEntry = blk: {
     for (LMH_S10_TABLE) |e| { out[idx] = .{ .graph = e.graph }; idx += 1; }
     for (LMH_S12_TABLE) |e| { out[idx] = .{ .graph = e.graph }; idx += 1; }
     out[idx] = .{ .graph = graph_f5b_s13_q4_topk_p2 }; idx += 1;
-    for (LMH_S15_NAX_TABLE) |e| { out[idx] = .{ .graph = e.graph }; idx += 1; }
-    for (LMH_S15_GEMV_TABLE) |e| { out[idx] = .{ .graph = e.graph }; idx += 1; }
+    for (LMH_S15_TABLE) |e| { out[idx] = .{ .graph = e.graph }; idx += 1; }
     out[idx] = .{ .graph = graph_f5b_s16_q2_fast_merge }; idx += 1;
     for (LMH_S17_TABLE) |e| { out[idx] = .{ .graph = e.graph }; idx += 1; }
     if (idx != TOTAL_GRAPHS) @compileError("f5b_graphs.GRAPHS count mismatch");
@@ -507,7 +496,7 @@ pub const GRAPHS: [TOTAL_GRAPHS]GraphEntry = blk: {
 };
 
 comptime {
-    if (TOTAL_GRAPHS != 23) @compileError("f5b_graphs must contain exact 23 caller-backed LM-head graphs");
+    if (TOTAL_GRAPHS != 25) @compileError("f5b_graphs must contain exact 25 caller-backed LM-head graphs");
     if (@sizeOf(F5bSoftcapParams) != 8) @compileError("F5bSoftcapParams must be 8 bytes");
     if (@sizeOf(F5bMRowsSoftcapParams) != 12) @compileError("F5bMRowsSoftcapParams must be 12 bytes");
 }
