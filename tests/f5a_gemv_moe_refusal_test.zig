@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Package E F5a (`nax_int8` GEMV & MoE, 20 graphs) v1-vs-v2 Refusal Parity Host Test.
+//! Package E F5a (`nax_int8` GEMV & MoE, 17 shipped graphs) v1-vs-v2 Refusal Parity Host Test.
 //!
 //! Runs v1's refusal functions (`src/w8a8/f5a_refusal.zig`, delegated by
 //! `src/w8a8/{hint8_gemv,hint8_decode}.zig`; live v1 `hint8_moe.zig` has no refusals
 //! and is untouched) and v2's `op_contract.validate()` over identical boundary grids
-//! across all 9 F5a contracts using the shared `groups/common/refusal_grid.zig` helper.
+//! across all 8 shipped F5a contracts (S8 `gemvI8B256SmallM` removed: zero shipped callers)
+//! using the shared `groups/common/refusal_grid.zig` helper.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -53,7 +54,7 @@ fn mkCase(name: []const u8, v1_why: ?[]const u8, v2_res: anytype) rg.GridOutcome
     return .{ .name = name, .v1_ok = (v1_why == null), .v2_ok = v2_ok };
 }
 
-test "refusal-parity: family 5a nax_int8 GEMV & MoE (20 caller-backed graphs) boundary grid" {
+test "refusal-parity: family 5a nax_int8 GEMV & MoE (17 shipped graphs) boundary grid" {
     const pd = nax_int8.f5a_dispatch;
     const rules = nax_int8.f5a_rules;
     var cases: [96]rg.GridOutcome = undefined;
@@ -69,6 +70,20 @@ test "refusal-parity: family 5a nax_int8 GEMV & MoE (20 caller-backed graphs) bo
     try std.testing.expectEqual(@as(u8, 1), rules.resolveQ4G64Mode(4, 2048, false));
     try std.testing.expectEqual(@as(u8, 0), rules.resolveQ4G64Mode(5, 2048, false));
     try std.testing.expectEqual(@as(u8, 0), rules.resolveQ4G64Mode(1, 2048, true));
+    // Verify single-owner STEP 2 fast-mode / nsg / rpt rules and Multi3 nsg derivation
+    try std.testing.expectEqual(@as(u8, 1), rules.resolveGemvFastMode(4, 6, 248320, 2048, true));
+    try std.testing.expectEqual(@as(u8, 3), rules.resolveGemvFastMode(4, 1, 4096, 2048, true));
+    try std.testing.expectEqual(@as(u8, 0), rules.resolveGemvFastMode(4, 4, 4096, 2048, true));
+    try std.testing.expectEqual(@as(u8, 5), rules.resolveGemvFastMode(5, 4, 65000, 5120, false));
+    try std.testing.expectEqual(@as(u8, 1), rules.resolveGemvFastMode(5, 6, 129280, 5120, false));
+    try std.testing.expectEqual(@as(u8, 0), rules.resolveGemvFastMode(5, 7, 129280, 5120, false));
+    try std.testing.expectEqual(@as(?rules.GemvStep2Plan, null), rules.resolveGemvStep2Plan(1, 512, 512, true, false, 0, false, 8));
+    const fm2_plan = rules.resolveGemvStep2Plan(1, 4096, 2048, true, false, 2, false, 4).?;
+    try std.testing.expectEqual(@as(u32, 8), fm2_plan.nsg);
+    try std.testing.expectEqual(@as(u32, 2), fm2_plan.rpt);
+    try std.testing.expectEqual(@as(u8, 1), fm2_plan.kernel_fast_mode);
+    try std.testing.expectEqual(@as(u32, 2), rules.resolveGemvMulti3Nsg(4096));
+    try std.testing.expectEqual(@as(u32, 4), rules.resolveGemvMulti3Nsg(6144));
 
     // 1. MOE_COOP (live v1 `hint8_moe.zig:coopGemmB256` has no refusal check -> v1_ok=true; v2 checks are named diffs)
     const mcoop_specs = [_]struct { name: []const u8, n: i32, k: i32, fg: i32, tiles: i32, mapped: bool, out_dt: v1.DType }{
@@ -145,27 +160,28 @@ test "refusal-parity: family 5a nax_int8 GEMV & MoE (20 caller-backed graphs) bo
         n += 1;
     }
 
-    // 3. STEP 2 & SMEM_X (`hint8_gemv.zig:refusalPreRotatedNsg` vs `GEMV_S2_CONTRACT`; `b_blk` derived via `f5a_rules`)
-    const s2g_specs = [_]struct { name: []const u8, m: i32, k: i32, row: bool, nsg: u32, fm: u8, x_dt: v1.DType, out_dt: v1.DType }{
-        .{ .name = "s2g_m1_k64_row_ok", .m = 1, .k = 64, .row = true, .nsg = 2, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
-        .{ .name = "s2g_m5_k4096_row_b128_ok", .m = 5, .k = 4096, .row = true, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
-        .{ .name = "s2g_m16_k65536_blk_ok", .m = 16, .k = 65536, .row = false, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
-        .{ .name = "s2g_f32_f32_ok", .m = 4, .k = 512, .row = false, .nsg = 4, .fm = 1, .x_dt = .float32, .out_dt = .float32 },
-        .{ .name = "s2g_k256_blk_bad", .m = 1, .k = 256, .row = false, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
-        .{ .name = "s2g_m17_over", .m = 17, .k = 256, .row = true, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
-        .{ .name = "s2g_k63_under", .m = 1, .k = 63, .row = true, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
-        .{ .name = "s2g_k65600_over", .m = 1, .k = 65600, .row = true, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
-        .{ .name = "s2g_out_f16_uncalled", .m = 1, .k = 512, .row = false, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .float16 },
-        .{ .name = "smemx_bf16_f32_m8_ok", .m = 8, .k = 512, .row = false, .nsg = 4, .fm = 3, .x_dt = .bfloat16, .out_dt = .float32 },
-        .{ .name = "smemx_m9_fallback_plain_ok", .m = 9, .k = 512, .row = false, .nsg = 4, .fm = 3, .x_dt = .bfloat16, .out_dt = .float32 },
-        .{ .name = "smemx_bf16_bf16_uncalled", .m = 4, .k = 512, .row = false, .nsg = 4, .fm = 3, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+    // 3. STEP 2 & SMEM_X (`hint8_gemv.zig:refusalPreRotatedNsg` vs `GEMV_S2_CONTRACT`; `b_blk`, `nsg`, `rpt`, `fast_mode` derived via `f5a_rules`)
+    const s2g_specs = [_]struct { name: []const u8, m: i32, n: i32, k: i32, row: bool, nsg: u32, fm: u8, x_dt: v1.DType, out_dt: v1.DType }{
+        .{ .name = "s2g_m1_k64_row_ok", .m = 1, .n = 64, .k = 64, .row = true, .nsg = 2, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .name = "s2g_m5_k4096_row_b128_ok", .m = 5, .n = 64, .k = 4096, .row = true, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .name = "s2g_m16_k65536_blk_ok", .m = 16, .n = 64, .k = 65536, .row = false, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .name = "s2g_f32_f32_ok", .m = 4, .n = 64, .k = 512, .row = false, .nsg = 4, .fm = 1, .x_dt = .float32, .out_dt = .float32 },
+        .{ .name = "s2g_nsg8_refused", .m = 1, .n = 64, .k = 512, .row = false, .nsg = 8, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .name = "s2g_k256_blk_bad", .m = 1, .n = 64, .k = 256, .row = false, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .name = "s2g_m17_over", .m = 17, .n = 64, .k = 256, .row = true, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .name = "s2g_k63_under", .m = 1, .n = 64, .k = 63, .row = true, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .name = "s2g_k65600_over", .m = 1, .n = 64, .k = 65600, .row = true, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .name = "s2g_out_f16_uncalled", .m = 1, .n = 64, .k = 512, .row = false, .nsg = 4, .fm = 0, .x_dt = .bfloat16, .out_dt = .float16 },
+        .{ .name = "smemx_bf16_f32_m8_ok", .m = 8, .n = 512, .k = 512, .row = false, .nsg = 4, .fm = 5, .x_dt = .bfloat16, .out_dt = .float32 },
+        .{ .name = "smemx_m9_fallback_plain_ok", .m = 9, .n = 512, .k = 512, .row = false, .nsg = 4, .fm = 5, .x_dt = .bfloat16, .out_dt = .float32 },
+        .{ .name = "smemx_bf16_bf16_fallback_ok", .m = 4, .n = 512, .k = 512, .row = false, .nsg = 4, .fm = 5, .x_dt = .bfloat16, .out_dt = .bfloat16 },
     };
     for (s2g_specs) |s| {
         const x_sh = [_]i32{ s.m, s.k };
-        const w_sh = [_]i32{ 64, s.k };
-        const ws1 = [_]i32{64};
+        const w_sh = [_]i32{ s.n, s.k };
+        const ws1 = [_]i32{s.n};
         const scale_blk: i32 = if (s.k > 256 and @rem(s.k, 256) == 0) 256 else 64;
-        const ws2 = [_]i32{ @divTrunc(@max(s.k, scale_blk), scale_blk), 64 };
+        const ws2 = [_]i32{ @divTrunc(@max(s.k, scale_blk), scale_blk), s.n };
         const ws_sh: []const i32 = if (s.row) &ws1 else &ws2;
         const v1_why = v1.refusalGemvPreRotatedNsg(
             .{ .shape = &x_sh, .dtype = s.x_dt },
@@ -178,36 +194,35 @@ test "refusal-parity: family 5a nax_int8 GEMV & MoE (20 caller-backed graphs) bo
             .x_rot = makeFacts(&x_sh, s.x_dt, 1),
             .wq = makeFacts(&w_sh, .int8, 2),
             .ws = makeFacts(ws_sh, .float32, 3),
-            .y = makeFacts(&.{ s.m, 64 }, s.out_dt, 4),
+            .y = makeFacts(&.{ s.m, s.n }, s.out_dt, 4),
         });
         cases[n] = mkCase(s.name, v1_why, oc.validate(&pd.GEMV_S2_CONTRACT, .metal, &f, .{
-            .nsg = s.nsg, .fast_mode = s.fm,
+            .raw_fast_mode = s.fm, .from_env = false, .base_nsg = s.nsg,
         }));
         n += 1;
     }
 
-    // 4. GEMV_M3 (`hint8_gemv.zig:refusalPreRotatedMulti3Nsg` vs `GEMV_M3_CONTRACT`)
-    const gm3_specs = [_]struct { name: []const u8, m: i32, n: i32, n0: i32, n01: i32, nsg: i32, x_dt: v1.DType, out_dt: v1.DType }{
-        .{ .name = "gm3_m1_ok", .m = 1, .n = 64, .n0 = 16, .n01 = 48, .nsg = 4, .x_dt = .bfloat16, .out_dt = .bfloat16 },
-        .{ .name = "gm3_m16_ok", .m = 16, .n = 64, .n0 = 16, .n01 = 48, .nsg = 2, .x_dt = .bfloat16, .out_dt = .bfloat16 },
-        .{ .name = "gm3_m17_over", .m = 17, .n = 64, .n0 = 16, .n01 = 48, .nsg = 4, .x_dt = .bfloat16, .out_dt = .bfloat16 },
-        .{ .name = "gm3_nsg8_bad", .m = 1, .n = 64, .n0 = 16, .n01 = 48, .nsg = 8, .x_dt = .bfloat16, .out_dt = .bfloat16 },
-        .{ .name = "gm3_n0_gt_n01_bad", .m = 1, .n = 64, .n0 = 48, .n01 = 16, .nsg = 4, .x_dt = .bfloat16, .out_dt = .bfloat16 },
-        .{ .name = "gm3_n01_gt_n_bad", .m = 1, .n = 64, .n0 = 16, .n01 = 65, .nsg = 4, .x_dt = .bfloat16, .out_dt = .bfloat16 },
-        .{ .name = "gm3_f32_x_uncalled", .m = 1, .n = 64, .n0 = 16, .n01 = 48, .nsg = 4, .x_dt = .float32, .out_dt = .bfloat16 },
-        .{ .name = "gm3_out_f32_uncalled", .m = 1, .n = 64, .n0 = 16, .n01 = 48, .nsg = 4, .x_dt = .bfloat16, .out_dt = .float32 },
+    // 4. GEMV_M3 (`hint8_gemv.zig:refusalPreRotatedMulti3` vs `GEMV_M3_CONTRACT`; `nsg` derived via `f5a_rules`)
+    const gm3_specs = [_]struct { name: []const u8, m: i32, n: i32, n0: i32, n01: i32, x_dt: v1.DType, out_dt: v1.DType }{
+        .{ .name = "gm3_m1_ok", .m = 1, .n = 64, .n0 = 16, .n01 = 48, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .name = "gm3_m16_ok", .m = 16, .n = 64, .n0 = 16, .n01 = 48, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .name = "gm3_m17_over", .m = 17, .n = 64, .n0 = 16, .n01 = 48, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .name = "gm3_n0_gt_n01_bad", .m = 1, .n = 64, .n0 = 48, .n01 = 16, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .name = "gm3_n01_gt_n_bad", .m = 1, .n = 64, .n0 = 16, .n01 = 65, .x_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .name = "gm3_f32_x_uncalled", .m = 1, .n = 64, .n0 = 16, .n01 = 48, .x_dt = .float32, .out_dt = .bfloat16 },
+        .{ .name = "gm3_out_f32_uncalled", .m = 1, .n = 64, .n0 = 16, .n01 = 48, .x_dt = .bfloat16, .out_dt = .float32 },
     };
     for (gm3_specs) |s| {
         const x_sh = [_]i32{ s.m, 256 };
         const w_sh = [_]i32{ s.n, 256 };
         const ws_sh = [_]i32{s.n};
-        const v1_why = v1.refusalGemvPreRotatedMulti3Nsg(
+        const v1_why = v1.refusalGemvPreRotatedMulti3(
             .{ .shape = &x_sh, .dtype = s.x_dt },
             .{ .shape = &x_sh, .dtype = s.x_dt },
             .{ .shape = &x_sh, .dtype = s.x_dt },
             .{ .shape = &w_sh, .dtype = .int8 },
             .{ .shape = &ws_sh, .dtype = .float32 },
-            s.n0, s.n01, s.out_dt, s.nsg,
+            s.n0, s.n01, s.out_dt,
         );
         const f: oc.Facts(pd.GemvM3Arg) = .init(.{
             .x0 = makeFacts(&x_sh, s.x_dt, 1),
@@ -218,7 +233,7 @@ test "refusal-parity: family 5a nax_int8 GEMV & MoE (20 caller-backed graphs) bo
             .y = makeFacts(&.{ s.m, s.n }, s.out_dt, 6),
         });
         cases[n] = mkCase(s.name, v1_why, oc.validate(&pd.GEMV_M3_CONTRACT, .metal, &f, .{
-            .nsg = @intCast(s.nsg), .n0 = @intCast(s.n0), .n01 = @intCast(s.n01),
+            .n0 = @intCast(s.n0), .n01 = @intCast(s.n01),
         }));
         n += 1;
     }
@@ -256,43 +271,7 @@ test "refusal-parity: family 5a nax_int8 GEMV & MoE (20 caller-backed graphs) bo
         n += 1;
     }
 
-    // 6. STEP 8 I8SmallM (`hint8_decode.zig:refusalGemvI8B256SmallM` vs `I8_SMALLM_S8_CONTRACT`)
-    const s8_specs = [_]struct { name: []const u8, m: i32, k: i32, nsg: i32, out_dt: v1.DType }{
-        .{ .name = "s8_m1_k256_nsg2_ok", .m = 1, .k = 256, .nsg = 2, .out_dt = .bfloat16 },
-        .{ .name = "s8_m16_k65536_nsg4_ok", .m = 16, .k = 65536, .nsg = 4, .out_dt = .bfloat16 },
-        .{ .name = "s8_m17_over", .m = 17, .k = 256, .nsg = 4, .out_dt = .bfloat16 },
-        .{ .name = "s8_k255_under", .m = 1, .k = 255, .nsg = 4, .out_dt = .bfloat16 },
-        .{ .name = "s8_k65792_over", .m = 1, .k = 65792, .nsg = 4, .out_dt = .bfloat16 },
-        .{ .name = "s8_nsg1_bad", .m = 1, .k = 256, .nsg = 1, .out_dt = .bfloat16 },
-        .{ .name = "s8_nsg8_bad", .m = 1, .k = 256, .nsg = 8, .out_dt = .bfloat16 },
-        .{ .name = "s8_out_f16_uncalled", .m = 1, .k = 256, .nsg = 4, .out_dt = .float16 },
-        .{ .name = "s8_out_f32_uncalled", .m = 1, .k = 256, .nsg = 4, .out_dt = .float32 },
-    };
-    for (s8_specs) |s| {
-        const nb = @divTrunc(@max(s.k, 256), 256);
-        const x_sh = [_]i32{ s.m, s.k };
-        const xs_sh = [_]i32{ s.m, nb };
-        const w_sh = [_]i32{ 64, s.k };
-        const ws_sh = [_]i32{ nb, 64 };
-        const v1_why = v1.refusalGemvI8B256SmallMNsg(
-            .{ .shape = &x_sh, .dtype = .int8 },
-            .{ .shape = &xs_sh, .dtype = .float32 },
-            .{ .shape = &w_sh, .dtype = .int8 },
-            .{ .shape = &ws_sh, .dtype = .float32 },
-            s.out_dt, s.nsg,
-        );
-        const f: oc.Facts(pd.S8Arg) = .init(.{
-            .xq = makeFacts(&x_sh, .int8, 1),
-            .xs = makeFacts(&xs_sh, .float32, 2),
-            .wq = makeFacts(&w_sh, .int8, 3),
-            .ws = makeFacts(&ws_sh, .float32, 4),
-            .y = makeFacts(&.{ s.m, 64 }, s.out_dt, 5),
-        });
-        cases[n] = mkCase(s.name, v1_why, oc.validate(&pd.I8_SMALLM_S8_CONTRACT, .metal, &f, .{ .nsg = @intCast(s.nsg) }));
-        n += 1;
-    }
-
-    // 7. STEP 11 SwigluRot (`hint8_decode.zig:gemvHint8SwigluRotInput` vs `SWIGLU_ROT_S11_CONTRACT`)
+    // 6. STEP 11 SwigluRot (`hint8_decode.zig:gemvHint8SwigluRotInput` vs `SWIGLU_ROT_S11_CONTRACT`)
     const s11_specs = [_]struct { name: []const u8, m: i32, k: i32, k_gu: i32, x_dt: v1.DType, out_dt: v1.DType }{
         .{ .name = "s11_m1_ok", .m = 1, .k = 512, .k_gu = 1024, .x_dt = .bfloat16, .out_dt = .bfloat16 },
         .{ .name = "s11_m4_ok", .m = 4, .k = 512, .k_gu = 1024, .x_dt = .bfloat16, .out_dt = .bfloat16 },
@@ -372,13 +351,10 @@ test "refusal-parity: family 5a nax_int8 GEMV & MoE (20 caller-backed graphs) bo
         .{ .name = "mgemv_out_f32_uncalled", .v1_ok = true, .v2_ok = false, .reason = "MOE_GEMV only bf16 out has a caller (qwen4_hint8); f32 out dropped" },
         // Dropped zero-caller dtypes/modes per confirmed F5 scope:
         .{ .name = "s2g_out_f16_uncalled", .v1_ok = true, .v2_ok = false, .reason = "GEMV_STEP2 out=f16 has zero callers; dropped per confirmed F5 scope" },
-        .{ .name = "smemx_bf16_bf16_uncalled", .v1_ok = true, .v2_ok = false, .reason = "GEMV_SMEM_X only bf16->f32 has a caller (ds41_hint8); bf16 out dropped" },
         .{ .name = "gm3_f32_x_uncalled", .v1_ok = true, .v2_ok = false, .reason = "GEMV_MULTI3 only bf16->bf16 has a caller (inkling2_hint8); f32 input dropped" },
         .{ .name = "gm3_out_f32_uncalled", .v1_ok = true, .v2_ok = false, .reason = "GEMV_MULTI3 only bf16->bf16 has a caller (inkling2_hint8); f32 out dropped" },
         .{ .name = "s3_f32_x_uncalled", .v1_ok = true, .v2_ok = false, .reason = "FUSED_ROT_S3 only bf16->bf16 has a caller (qwen4_hint8); f32 input dropped" },
         .{ .name = "s3_out_f32_uncalled", .v1_ok = true, .v2_ok = false, .reason = "FUSED_ROT_S3 only bf16->bf16 has a caller (qwen4_hint8); f32 out dropped" },
-        .{ .name = "s8_out_f16_uncalled", .v1_ok = true, .v2_ok = false, .reason = "I8_SMALLM_S8 only bf16 out has a caller (qwen4_hint8); f16 out dropped" },
-        .{ .name = "s8_out_f32_uncalled", .v1_ok = true, .v2_ok = false, .reason = "I8_SMALLM_S8 only bf16 out has a caller (qwen4_hint8); f32 out dropped" },
         .{ .name = "s11_f16_x_uncalled", .v1_ok = true, .v2_ok = false, .reason = "SWIGLU_ROT_S11 only bf16->bf16 has a caller (qwen4_hint8); f16 input dropped" },
         .{ .name = "s11_out_f32_uncalled", .v1_ok = true, .v2_ok = false, .reason = "SWIGLU_ROT_S11 only bf16->bf16 has a caller (qwen4_hint8); f32 out dropped" },
         .{ .name = "s18_f32_x_unstaged_uncalled", .v1_ok = true, .v2_ok = false, .reason = "Q4_AFFINE_S18 keeps only staged bf16 graph per confirmed F5 scope (mode 0 unstaged dropped)" },
@@ -393,4 +369,179 @@ test "refusal-parity: family 5a nax_int8 GEMV & MoE (20 caller-backed graphs) bo
     try rg.writeFrozenTable(&frozen.writer, "FROZEN_F5A_V1_REFUSAL", cases[0..n]);
     try std.testing.expect(std.mem.indexOf(u8, frozen.written(), "mcoop_fg256_map_ok") != null);
     try std.testing.expect(std.mem.indexOf(u8, frozen.written(), "s18_m4_k2048_mode1_ok") != null);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+const ScopedEnv = struct {
+    name: [*:0]const u8,
+    prev: ?[:0]u8,
+    alloc: std.mem.Allocator,
+
+    fn save(alloc: std.mem.Allocator, name: [*:0]const u8) !ScopedEnv {
+        const prev: ?[:0]u8 = if (std.c.getenv(name)) |p| blk: {
+            const s = std.mem.sliceTo(p, 0);
+            const buf = try alloc.allocSentinel(u8, s.len, 0);
+            @memcpy(buf, s);
+            break :blk buf;
+        } else null;
+        return .{ .name = name, .prev = prev, .alloc = alloc };
+    }
+
+    fn restore(self: *ScopedEnv) void {
+        if (self.prev) |p| {
+            _ = setenv(self.name, p.ptr, 1);
+            self.alloc.free(p);
+            self.prev = null;
+        } else {
+            _ = unsetenv(self.name);
+        }
+    }
+};
+
+test "f5a-served-plan: public encode matches every #182 served speed row (shape + env)" {
+    const alloc = std.testing.allocator;
+    const pd = nax_int8.f5a_dispatch;
+    const rules = nax_int8.f5a_rules;
+
+    var e_gf = try ScopedEnv.save(alloc, "TNX_H8_GEMV_FAST");
+    defer {
+        e_gf.restore();
+        rules.resetEnvCacheForTest();
+    }
+
+    // Row 2: MOE_COOP map (K=512, N=2048); Row 1 (mapped=false, dir) was removed in #210.
+    for ([_]struct { mapped: bool, k: i32, n: i32 }{
+        .{ .mapped = false, .k = 2048, .n = 1024 },
+        .{ .mapped = true, .k = 512, .n = 2048 },
+    }) |r| {
+        const kg = @divExact(r.k, 256);
+        const f: oc.Facts(pd.MoeCoopArg) = .init(.{
+            .xq = makeFacts(&.{ 1024, r.k }, .int8, 1),
+            .xs = makeFacts(&.{ kg, 1024 }, .float32, 2),
+            .w = makeFacts(&.{ 16, r.n, r.k }, .int8, 3),
+            .ws = makeFacts(&.{ 16, r.n, kg }, .float32, 4),
+            .tiles = makeFacts(&.{ 16, 4 }, .uint32, 5),
+            .tcount = makeFacts(&.{1}, .uint32, 6),
+            .rmap = if (r.mapped) makeFacts(&.{1024}, .uint32, 7) else null,
+            .y = makeFacts(&.{ 1024, r.n }, .bfloat16, 8),
+        });
+        const spec: pd.MoeCoopSpec = .{
+            .fg = 256, .mapped = r.mapped, .n = @intCast(r.n), .k = @intCast(r.k), .max_tiles = 16, .xs_rows = 1024,
+        };
+        if (r.mapped) {
+            _ = try oc.validate(&pd.MOE_COOP_CONTRACT, .metal, &f, spec);
+        } else {
+            try std.testing.expectError(error.InvalidShape, oc.validate(&pd.MOE_COOP_CONTRACT, .metal, &f, spec));
+        }
+    }
+
+    // Rows 3-4: MOE_GEMV S1 (K=2048, N=1024) & S2 (K=512, N=2048)
+    for ([_]struct { s1: bool, k: i32, n: i32 }{
+        .{ .s1 = true, .k = 2048, .n = 1024 },
+        .{ .s1 = false, .k = 512, .n = 2048 },
+    }) |r| {
+        const x_rows: i32 = if (r.s1) 1 else 8;
+        const f: oc.Facts(pd.MoeGemvArg) = .init(.{
+            .x_rot = makeFacts(&.{ x_rows, r.k }, .float32, 1),
+            .w = makeFacts(&.{ 16, r.n, r.k }, .int8, 2),
+            .ws = makeFacts(&.{ 16, r.n, @divExact(r.k, 256) }, .float32, 3),
+            .inds = makeFacts(&.{8}, .uint32, 4),
+            .y = makeFacts(&.{ 8, r.n }, .bfloat16, 5),
+        });
+        _ = try oc.validate(&pd.MOE_GEMV_CONTRACT, .metal, &f, .{
+            .total_pairs = 8, .n = @intCast(r.n), .k = @intCast(r.k), .topk = 8, .is_stage1 = r.s1,
+        });
+    }
+
+    // Rows 5-8: STEP 2 & SMEM_X — exact v1_fast_mode, nsg, rpt, smem_x under shipped env
+    const S2Row = struct {
+        env_fast: ?[*:0]const u8,
+        m: u32,
+        n: u32,
+        k: u32,
+        x_bf16: bool,
+        out_f32: bool,
+        want_fm: u8,
+        want_nsg: u32,
+        want_rpt: u32,
+        want_smem: bool,
+    };
+    for ([_]S2Row{
+        // Row 5: DeepSeek wide f32 (unset env AND Qwen4 env=4 both take fast1: RPT=2, NSG=4)
+        .{ .env_fast = null, .m = 1, .n = 65536, .k = 5120, .x_bf16 = true, .out_f32 = true, .want_fm = 1, .want_nsg = 4, .want_rpt = 2, .want_smem = false },
+        .{ .env_fast = "4", .m = 1, .n = 65536, .k = 5120, .x_bf16 = true, .out_f32 = true, .want_fm = 1, .want_nsg = 4, .want_rpt = 2, .want_smem = false },
+        // Row 6: M=4 K=2048 N=4096 bf16->bf16 (plain NSG=4 under Qwen4 env=4 and unset)
+        .{ .env_fast = "4", .m = 4, .n = 4096, .k = 2048, .x_bf16 = true, .out_f32 = false, .want_fm = 0, .want_nsg = 4, .want_rpt = 1, .want_smem = false },
+        .{ .env_fast = null, .m = 4, .n = 4096, .k = 2048, .x_bf16 = true, .out_f32 = false, .want_fm = 0, .want_nsg = 4, .want_rpt = 1, .want_smem = false },
+        // Row 7: M=1 K=2048 N=4096 f32->bf16 (PAIR=1 NSG=4 under shipped Qwen4 env=4)
+        .{ .env_fast = "4", .m = 1, .n = 4096, .k = 2048, .x_bf16 = false, .out_f32 = false, .want_fm = 3, .want_nsg = 4, .want_rpt = 1, .want_smem = false },
+        // Row 8: M=4 K=5120 N=4096 bf16->f32 (SMEM_X under env=5) + DeepSeek N>16384 f32 (SMEM_X with unset env)
+        .{ .env_fast = "5", .m = 4, .n = 4096, .k = 5120, .x_bf16 = true, .out_f32 = true, .want_fm = 5, .want_nsg = 4, .want_rpt = 1, .want_smem = true },
+        .{ .env_fast = null, .m = 4, .n = 32768, .k = 5120, .x_bf16 = true, .out_f32 = true, .want_fm = 5, .want_nsg = 4, .want_rpt = 1, .want_smem = true },
+        // Qwen4 small-N plain (N<=512 -> NSG=2)
+        .{ .env_fast = "4", .m = 4, .n = 512, .k = 2048, .x_bf16 = true, .out_f32 = false, .want_fm = 0, .want_nsg = 2, .want_rpt = 1, .want_smem = false },
+    }) |r| {
+        if (r.env_fast) |v| {
+            _ = setenv("TNX_H8_GEMV_FAST", v, 1);
+        } else {
+            _ = unsetenv("TNX_H8_GEMV_FAST");
+        }
+        rules.resetEnvCacheForTest();
+        const plan = rules.resolveServedGemvStep2Plan(r.m, r.n, r.k, r.x_bf16, r.out_f32);
+        try std.testing.expectEqual(r.want_fm, plan.v1_fast_mode);
+        try std.testing.expectEqual(r.want_nsg, plan.nsg);
+        try std.testing.expectEqual(r.want_rpt, plan.rpt);
+        try std.testing.expectEqual(r.want_smem, plan.smem_x);
+
+        // Also validate through public `GEMV_S2_CONTRACT` with default meta `.{}` (what `encodeGemvStep2` calls)
+        const x_dt: v1.DType = if (r.x_bf16) .bfloat16 else .float32;
+        const y_dt: v1.DType = if (r.out_f32) .float32 else .bfloat16;
+        const f: oc.Facts(pd.GemvS2Arg) = .init(.{
+            .x_rot = makeFacts(&.{ @intCast(r.m), @intCast(r.k) }, x_dt, 1),
+            .wq = makeFacts(&.{ @intCast(r.n), @intCast(r.k) }, .int8, 2),
+            .ws = makeFacts(&.{ @intCast(r.k / 256), @intCast(r.n) }, .float32, 3),
+            .y = makeFacts(&.{ @intCast(r.m), @intCast(r.n) }, y_dt, 4),
+        });
+        const v = try oc.validate(&pd.GEMV_S2_CONTRACT, .metal, &f, .{});
+        try std.testing.expectEqual(r.want_nsg, v.dims.nsg);
+        try std.testing.expectEqual(r.want_rpt, v.dims.rpt);
+        try std.testing.expectEqual(r.want_smem, v.dims.smem_x);
+    }
+
+    // Row 9: GEMV_MULTI3 (M=1, K=2048, N=6144 -> nsg=4; Inkling N<=4096 -> nsg=2)
+    try std.testing.expectEqual(@as(u32, 4), rules.resolveGemvMulti3Nsg(6144));
+    try std.testing.expectEqual(@as(u32, 2), rules.resolveGemvMulti3Nsg(4096));
+    {
+        const f: oc.Facts(pd.GemvM3Arg) = .init(.{
+            .x0 = makeFacts(&.{ 1, 2048 }, .bfloat16, 1),
+            .x1 = makeFacts(&.{ 1, 2048 }, .bfloat16, 2),
+            .x2 = makeFacts(&.{ 1, 2048 }, .bfloat16, 3),
+            .wq = makeFacts(&.{ 6144, 2048 }, .int8, 4),
+            .ws = makeFacts(&.{ 8, 6144 }, .float32, 5),
+            .y = makeFacts(&.{ 1, 6144 }, .bfloat16, 6),
+        });
+        const v = try oc.validate(&pd.GEMV_M3_CONTRACT, .metal, &f, .{ .n0 = 2048, .n01 = 4096 });
+        try std.testing.expectEqual(@as(u32, 4), v.dims.nsg);
+    }
+
+    // Rows 10-11: FUSED_ROT_S3 (M=1, M=4, K=2048, N=4096 -> h_blk=256)
+    const fmt_2048 = rules.resolveHint8FormatDims(2048).?;
+    try std.testing.expectEqual(@as(u32, 256), fmt_2048.h_blk);
+    try std.testing.expectEqual(@as(u32, 256), fmt_2048.scale_blk);
+
+    // Row 12 (was Row 13 before S8 removal): SWIGLU_ROT_S11 (M=1, K=512, N=2048)
+    {
+        const f: oc.Facts(pd.S11Arg) = .init(.{
+            .x_gu = makeFacts(&.{ 1, 1024 }, .bfloat16, 1),
+            .wq = makeFacts(&.{ 2048, 512 }, .int8, 2),
+            .ws = makeFacts(&.{ 2, 2048 }, .float32, 3),
+            .y = makeFacts(&.{ 1, 2048 }, .bfloat16, 4),
+        });
+        _ = try oc.validate(&pd.SWIGLU_ROT_S11_CONTRACT, .metal, &f, {});
+    }
+
+    // Row 13 (was Row 14 before S8 removal): Q4_AFFINE_S18 (M=1, K=2048, N=4096 -> mode=2 STAGE_X=1 SUM64_TG=1)
+    try std.testing.expectEqual(@as(u8, 2), rules.resolveQ4G64Mode(1, 2048, false));
 }

@@ -148,6 +148,18 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_gemv_i8_b256f_m12_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m7_f32", 1 },
     .{ "nax_int8_gemv_i8_b256f_m8_f32", 1 },
+    // F5b STEP 15 DeepSeek SIMT GEMV `bm2..bm8` & `wide` (`nolse`, `M=2..1024`): verbatim-v1-matched
+    // rolled `[BM x float]` accumulators with `#pragma clang loop unroll(full)` promoted by the AGX
+    // backend into registers (`bm1_nolse` and `s17_rerank_f16_greedy_k32` stay 0 allocas; dead
+    // `best_v/best_i/s_grp` allocas are eliminated at FC specialization).
+    .{ "nax_int8_f5b_s15_gemv_bm2_nolse", 5 },
+    .{ "nax_int8_f5b_s15_gemv_bm3_nolse", 5 },
+    .{ "nax_int8_f5b_s15_gemv_bm4_nolse", 5 },
+    .{ "nax_int8_f5b_s15_gemv_bm5_nolse", 5 },
+    .{ "nax_int8_f5b_s15_gemv_bm6_nolse", 5 },
+    .{ "nax_int8_f5b_s15_gemv_bm7_nolse", 5 },
+    .{ "nax_int8_f5b_s15_gemv_bm8_nolse", 5 },
+    .{ "nax_int8_f5b_s15_gemv_wide_nolse", 6 },
     // QSA verbatim-v1-matched single mid-end array allocas (promoted by AGX backend):
     // - `select_packed` (4 served policies): 1 `OrdT u_fast[ITEMS_THR]` register cache (same as v1; all 5 other temp arrays eliminated).
     // - `prefill_nax_i8_paired_m11`: 1 `int cached_lowA[5]` for runtime merge loop (all 7 other arrays including `of[32]` eliminated).
@@ -275,8 +287,8 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "attn_dense_nax_dk192_dv128_wn2_f16", 7 },
     .{ "attn_dense_nax_256q8_wm4_bf16", 8 },
     .{ "attn_dense_nax_256q8_wm4_f16", 8 },
-    // Package E F5a (`nax_int8` GEMV & MoE, 20 graphs): 10 graphs enforce 0 allocas;
-    // the 10 multi-M/MPP graphs below pin exact v1-matched accumulator arrays.
+    // Package E F5a (`nax_int8` GEMV & MoE, 17 shipped graphs): 8 graphs enforce 0 allocas;
+    // the 9 multi-M/MPP graphs below pin exact v1-matched accumulator arrays.
     .{ "nax_int8_f5a_moe_coop_map_bf16", 1 },
     .{ "nax_int8_f5a_gemv_s2_bf16_bf16_bm16", 2 },
     .{ "nax_int8_f5a_gemv_s2_bf16_f32_bm16", 2 },
@@ -285,7 +297,6 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_f5a_gemv_smemx_bf16_f32_bm8", 1 },
     .{ "nax_int8_f5a_gemv_m3_bf16_bf16_bm16", 1 },
     .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", 1 },
-    .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", 1 },
     .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", 1 },
     // DFlash2 sampled_select keeps the 4 verbatim-v1 `tid == 0` thread-local `[64]` sort/filter
     // staging arrays (`ord`, `sv`, `sp_e`, `kept`) off threadgroup SRAM.
@@ -335,7 +346,6 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_f5a_gemv_smemx_bf16_f32_bm8", " = alloca [8 x float]," },
     .{ "nax_int8_f5a_gemv_m3_bf16_bf16_bm16", " = alloca [16 x float]," },
     .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", " = alloca [16 x float]," },
-    .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", " = alloca [16 x float]," },
     .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", " = alloca [16 x float]," },
 });
 
@@ -686,7 +696,18 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__qsa_prep_idx_q_bf16__metal::Bindings qs__b = { qs__op_qk, qs__op_q_norm, qs__op_pos, qs__op_out };
-        \\    ::qs_cores::QsaPrepIdxQCore::template run<QsDirectQsaPrepIdxQBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\    const ::qs_gen__qsa_prep_idx_q_bf16__metal::Params qs__p_eff = {
+        \\        qs__params.qs__op_n_q,
+        \\        is_function_constant_defined(qs__fc__qsa_prep_idx_q_bf16__rope_dims) ? qs__fc__qsa_prep_idx_q_bf16__rope_dims : qs__params.qs__op_rope_dims,
+        \\        qs__params.qs__op_rope_theta,
+        \\        qs__params.qs__op_eps,
+        \\        is_function_constant_defined(qs__fc__qsa_prep_idx_q_bf16__use_offset) ? qs__fc__qsa_prep_idx_q_bf16__use_offset : qs__params.qs__op_use_offset,
+        \\        qs__params.qs__op_offset,
+        \\        is_function_constant_defined(qs__fc__qsa_prep_idx_q_bf16__qk_s1) ? qs__fc__qsa_prep_idx_q_bf16__qk_s1 : qs__params.qs__op_qk_s1,
+        \\        is_function_constant_defined(qs__fc__qsa_prep_idx_q_bf16__qk_s2) ? qs__fc__qsa_prep_idx_q_bf16__qk_s2 : qs__params.qs__op_qk_s2,
+        \\        is_function_constant_defined(qs__fc__qsa_prep_idx_q_bf16__pos_s0) ? qs__fc__qsa_prep_idx_q_bf16__pos_s0 : qs__params.qs__op_pos_s0
+        \\    };
+        \\    ::qs_cores::QsaPrepIdxQCore::template run<QsDirectQsaPrepIdxQBinding>(qs__b, qs__p_eff QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,
@@ -783,7 +804,13 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\) {
         \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::QsaSelectPackedCore::template smem_bytes<QsDirectQsaSelectPackedBinding>()];
         \\    ::qs_gen__qsa_select_packed_f16_t512_k512_d8__metal::Bindings qs__b = { qs__op_scores, qs__op_ids };
-        \\    ::qs_cores::QsaSelectPackedCore::template run<QsDirectQsaSelectPackedBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\    const ::qs_gen__qsa_select_packed_f16_t512_k512_d8__metal::Params qs__p_eff = {
+        \\        qs__params.qs__op_seq_len,
+        \\        qs__params.qs__op_nb,
+        \\        qs__params.qs__op_q_offset,
+        \\        is_function_constant_defined(qs__fc__qsa_select_packed_f16_t512_k512_d8__ratio) ? qs__fc__qsa_select_packed_f16_t512_k512_d8__ratio : qs__params.qs__op_ratio
+        \\    };
+        \\    ::qs_cores::QsaSelectPackedCore::template run<QsDirectQsaSelectPackedBinding>(qs__b, qs__p_eff, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,
@@ -1378,7 +1405,11 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\    QS_METAL_MIN_ATTRS
         \\) {
         \\    ::qs_gen__hc_silu_quant_rf_part_f16__metal::Bindings qs__b = { qs__op_down_part, qs__op_act_q, qs__op_act_s };
-        \\    ::qs_cores::HcSiluQuantRfPartCore::template run<QsDirectHcSiluQuantRfPartBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\    const ::qs_gen__hc_silu_quant_rf_part_f16__metal::Params qs__p_eff = {
+        \\        qs__params.qs__op_m_rows,
+        \\        is_function_constant_defined(qs__fc__hc_silu_quant_rf_part_f16__sk_cnt) ? qs__fc__hc_silu_quant_rf_part_f16__sk_cnt : qs__params.qs__op_sk_cnt
+        \\    };
+        \\    ::qs_cores::HcSiluQuantRfPartCore::template run<QsDirectHcSiluQuantRfPartBinding>(qs__b, qs__p_eff QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,

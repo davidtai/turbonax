@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Package E F5b KGDAG graphs for `groups/nax_int8/` DeepSeek Q2-G64 LM Head (10 graphs):
+//!   - STEP 15 SIMT GEMV (`Q2G64GemvTop32Core` ext, 9 graphs): `{bm1..bm8,wide}_nolse`
+//!     (compile-time `BM` matching v1 `Q2_WIDE_M == 0/1`, `NEED_LSE == 0`)
+//!   - STEP 17 (`Q2Top32RerankBlkCore` ext, 1 graph): `f16_greedy_k32` (`0 allocas`, 2304 B SMEM)
+
+const std = @import("std");
+const fusion = @import("quickgroup_fusion");
+const c = fusion.contract;
+const tree = fusion.tree;
+const params = fusion.params;
+
+pub const GraphEntry = struct {
+    graph: tree.Graph,
+    unserved_math_mode: ?[]const u8 = "mlx_safe",
+};
+
+const ALL_DTYPES = [_]c.DType{ .float32, .float16, .bfloat16, .int8, .uint8, .int32, .uint32 };
+const ALL_QUANTS = [_]c.QuantFormat{};
+const ALL_VT: c.ValueTypeSet = .{ .dtypes = &ALL_DTYPES, .quants = &ALL_QUANTS };
+const ALL_ADDR: c.AddrSpaceSet = .{ .device_global = true, .constant = true, .threadgroup = false };
+const ALL_DOMAINS: c.IndexDomainSet = .{
+    .element = true,
+    .row = true,
+    .col = true,
+    .block = true,
+    .group = true,
+    .tile = true,
+    .flat_param = true,
+    .indexed_list = false,
+    .mask = false,
+    .stencil_state = false,
+};
+const ROOT_CONSTRAINTS: c.OperandConstraints = .{
+    .allowed_value_types = ALL_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS,
+    .max_buffers = 14,
+};
+
+const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
+const VT_F32: c.ValueType = .{ .dtype = .float32 };
+const VT_F16: c.ValueType = .{ .dtype = .float16 };
+const VT_I8: c.ValueType = .{ .dtype = .int8 };
+const VT_U8: c.ValueType = .{ .dtype = .uint8 };
+const VT_I32: c.ValueType = .{ .dtype = .int32 };
+
+const METAL_ONLY: c.BackendImpls = .{
+    .metal = .{ .entry_symbol = "qs_fusion_metal", .source_file = "fusion_metal.qk.hpp" },
+    .cuda = null,
+    .hip = null,
+    .rdna4_hsa = null,
+};
+
+const FULL_CONTEXT: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = true,
+    .batch_idx = true,
+    .group_idx = true,
+    .lane_idx = true,
+    .warp_idx = true,
+    .row_len = true,
+    .head_idx = true,
+};
+const ROW_COL_CONTEXT: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = false,
+    .group_idx = false,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = false,
+    .head_idx = false,
+};
+const TILES = [_]c.TileShape{.{ .m = 1, .n = 32, .k = 256 }};
+
+fn roBuf(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
+    return .{ .name = name, .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .row } }, .required = true };
+}
+fn woBuf(comptime name: []const u8, comptime vt: c.ValueType) c.OperandDecl {
+    return .{ .name = name, .spec = .{ .buffer_wo = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .row } }, .required = true };
+}
+fn scalarU32(comptime name: []const u8) c.OperandDecl {
+    return .{ .name = name, .spec = .scalar_u32, .required = true };
+}
+fn refStub(comptime tag: []const u8) tree.CpuRefFn {
+    return struct {
+        fn run(ctx: *tree.CpuRefContext) anyerror!void {
+            try ctx.record(tag);
+        }
+    }.run;
+}
+
+fn makeSlots(comptime in_vt: c.ValueType, comptime out_vt: c.ValueType) tree.MapSlotContracts {
+    return .{
+        .in = .{
+            .accepted_granularity = .row_segment,
+            .accepted_tiles = &TILES,
+            .accepted_type_pairs = &.{.{ .in = in_vt, .out = VT_F32 }},
+            .accepted_width_ratio = RATIO_1_1,
+            .accepted_transforms = c.TransformSet.only_none,
+            .available_context = FULL_CONTEXT,
+            .operand_constraints = ROOT_CONSTRAINTS,
+            .supports_load_before_prologue = false,
+        },
+        .store = .{
+            .accepted_granularity = .row_segment,
+            .accepted_tiles = &TILES,
+            .accepted_type_pairs = &.{.{ .in = VT_F32, .out = out_vt }},
+            .accepted_width_ratio = RATIO_1_1,
+            .accepted_transforms = c.TransformSet.only_none,
+            .available_context = FULL_CONTEXT,
+            .operand_constraints = ROOT_CONSTRAINTS,
+            .supports_load_before_prologue = false,
+        },
+    };
+}
+
+fn makeMapGraph(
+    comptime id: []const u8,
+    comptime core_sym: []const u8,
+    comptime loader_sym: []const u8,
+    comptime store_sym: []const u8,
+    comptime in_vt: c.ValueType,
+    comptime out_vt: c.ValueType,
+    comptime in_ops: []const c.OperandDecl,
+    comptime out_ops: []const c.OperandDecl,
+    comptime core_ops: []const c.OperandDecl,
+    comptime smem: u32,
+) tree.Graph {
+    const H = struct {
+        const loader = tree.KernelNode.init(
+            id ++ "_loader",
+            .{
+                .role = .source_loader,
+                .in_arity = 0,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES,
+                .type_pairs = &.{.{ .in = in_vt, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = in_ops,
+                .needs_context = ROW_COL_CONTEXT,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 256,
+                .cpp_symbol = loader_sym,
+                .cpp_header = HDR_Q2_EXT,
+            },
+            refStub(id ++ "_loader"),
+            METAL_ONLY,
+            null,
+            null,
+        );
+        const store = tree.KernelNode.init(
+            id ++ "_store",
+            .{
+                .role = .hook_epilogue,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES,
+                .type_pairs = &.{.{ .in = VT_F32, .out = out_vt }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = out_ops,
+                .needs_context = ROW_COL_CONTEXT,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 256,
+                .cpp_symbol = store_sym,
+                .cpp_header = HDR_Q2_CORE,
+            },
+            refStub(id ++ "_store"),
+            METAL_ONLY,
+            null,
+            null,
+        );
+    };
+    return .{ .single = .{ .map = tree.MapCore.initMinimalMetal(
+        id,
+        .{
+            .role = .core_map,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILES,
+            .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = core_ops,
+            .needs_context = c.ContextMask.empty,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 256,
+            .cpp_symbol = core_sym,
+            .cpp_header = HDR_Q2_CORE,
+        },
+        ROOT_CONSTRAINTS,
+        smem,
+        refStub(id),
+        METAL_ONLY,
+        .{ .in = &H.loader, .store = &H.store },
+        makeSlots(in_vt, out_vt),
+    ) } };
+}
+
+const HDR_Q2_EXT = "nax_int8/nax_int8_f5b_q2_ext.qkh.hpp";
+const HDR_Q2_CORE = "nax_int8/q2_lm_head_core.qkh.hpp";
+
+const PARAM_SOFTCAP = [_]c.OperandDecl{ scalarU32("softcap_bits"), scalarU32("inv_softcap_bits") };
+const PARAM_MROWS_SOFTCAP = [_]c.OperandDecl{ scalarU32("m_rows"), scalarU32("softcap_bits"), scalarU32("inv_softcap_bits") };
+
+const OUT_VI = [_]c.OperandDecl{ woBuf("out_v", VT_F32), woBuf("out_i", VT_I32) };
+
+// =============================================================================
+// 1. STEP 15 Q2-G64 Pass 1 SIMT GEMV table (9 DeepSeek nolse graphs)
+// =============================================================================
+const OPS_S15 = [_]c.OperandDecl{
+    roBuf("x_rot", VT_F16), roBuf("wq_q2", VT_U8), roBuf("ws_q2", VT_F16), roBuf("wb_q2", VT_F16), roBuf("mask", VT_U8),
+};
+
+pub const LmhS15Entry = struct {
+    id: [:0]const u8,
+    smem: u32,
+    graph: tree.Graph,
+};
+
+fn makeS15GemvEntry(comptime tag: []const u8, comptime loader_base: []const u8, comptime bm: u32) LmhS15Entry {
+    const id = "nax_int8_f5b_s15_gemv_" ++ tag ++ "_nolse";
+    const loader = loader_base ++ "NoLseLoader";
+    const smem: u32 = bm * 384;
+    return .{
+        .id = id,
+        .smem = smem,
+        .graph = makeMapGraph(
+            id, "Q2G64GemvTop32Core", loader, "Q2G64Pass1Store",
+            VT_F16, VT_F32, &OPS_S15, &OUT_VI, &PARAM_MROWS_SOFTCAP, smem,
+        ),
+    };
+}
+
+/// STEP 15 SIMT GEMV table (9 nolse graphs):
+///   0..7: `gemv_bm1..bm8_nolse` (`M = 1..8`, exact v1 single-chunk `Q2_WIDE_M == 0`),
+///   8:    `gemv_wide_nolse` (`M = 9..1024`, `TM = 8`, exact v1 `Q2_WIDE_M == 1`).
+pub const LMH_S15_TABLE = [_]LmhS15Entry{
+    makeS15GemvEntry("bm1", "Q2GemvExtBm1", 1),
+    makeS15GemvEntry("bm2", "Q2GemvExtBm2", 2),
+    makeS15GemvEntry("bm3", "Q2GemvExtBm3", 3),
+    makeS15GemvEntry("bm4", "Q2GemvExtBm4", 4),
+    makeS15GemvEntry("bm5", "Q2GemvExtBm5", 5),
+    makeS15GemvEntry("bm6", "Q2GemvExtBm6", 6),
+    makeS15GemvEntry("bm7", "Q2GemvExtBm7", 7),
+    makeS15GemvEntry("bm8", "Q2GemvExtBm8", 8),
+    makeS15GemvEntry("wide", "Q2GemvExtWide", 8),
+};
+
+// =============================================================================
+// 2. STEP 17 (`Q2Top32RerankBlkCore` ext: 1 DeepSeek f16 greedy_k32 graph)
+// =============================================================================
+const OUT_TOPIDS = [_]c.OperandDecl{woBuf("top_ids", VT_I32)};
+
+const OPS_S17_NOLSE = [_]c.OperandDecl{
+    roBuf("x_rot", VT_F16), roBuf("wq", VT_I8), roBuf("ws", VT_F32), roBuf("out_v", VT_F32), roBuf("out_i", VT_I32),
+};
+
+pub const LmhS17Entry = struct {
+    id: [:0]const u8,
+    smem: u32,
+    graph: tree.Graph,
+};
+
+pub const LMH_S17_TABLE = [_]LmhS17Entry{
+    .{
+        .id = "nax_int8_f5b_s17_rerank_f16_greedy_k32",
+        .smem = 2304,
+        .graph = makeMapGraph(
+            "nax_int8_f5b_s17_rerank_f16_greedy_k32",
+            "Q2Top32RerankBlkCore",
+            "Q2RerankExtF16GreedyK32Loader",
+            "Q2Top32RerankStore",
+            VT_F16,
+            VT_I32,
+            &OPS_S17_NOLSE,
+            &OUT_TOPIDS,
+            &PARAM_SOFTCAP,
+            2304,
+        ),
+    },
+};
+
+// =============================================================================
+// Host Params Types & Aggregate F5b Graph Table (Exact 10 DeepSeek Q2 LM-head graphs)
+// =============================================================================
+pub const F5bSoftcapParams = params.HostParamsType(LMH_S17_TABLE[0].graph.single);
+pub const F5bMRowsSoftcapParams = params.HostParamsType(LMH_S15_TABLE[0].graph.single);
+
+pub const TOTAL_GRAPHS: usize = LMH_S15_TABLE.len + LMH_S17_TABLE.len;
+
+pub const GRAPHS: [TOTAL_GRAPHS]GraphEntry = blk: {
+    @setEvalBranchQuota(500_000);
+    var out: [TOTAL_GRAPHS]GraphEntry = undefined;
+    var idx: usize = 0;
+    for (LMH_S15_TABLE) |e| { out[idx] = .{ .graph = e.graph }; idx += 1; }
+    for (LMH_S17_TABLE) |e| { out[idx] = .{ .graph = e.graph }; idx += 1; }
+    if (idx != TOTAL_GRAPHS) @compileError("f5b_graphs.GRAPHS count mismatch");
+    break :blk out;
+};
+
+comptime {
+    if (TOTAL_GRAPHS != 10) @compileError("f5b_graphs must contain exact 10 DeepSeek Q2 LM-head graphs");
+    if (@sizeOf(F5bSoftcapParams) != 8) @compileError("F5bSoftcapParams must be 8 bytes");
+    if (@sizeOf(F5bMRowsSoftcapParams) != 12) @compileError("F5bMRowsSoftcapParams must be 12 bytes");
+}
