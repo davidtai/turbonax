@@ -1972,6 +1972,78 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             }
         }
 
+        // 5a-split1. Split-K (`splits == 1`: `encodeAttnPartWithPso` + `encodeAttnMergeWithPso`) vs
+        // single-pass (`encodeAttnPartSpWithPso`) 0-ULP bit-exact parity across `total_keys in {1,8,16,24,31,32}`.
+        {
+            const Split1Case = struct { q_len: u32, ctx_len: u32, cap: u32, ctx_start: i32, tag: []const u8 };
+            const split1_cases = [_]Split1Case{
+                .{ .q_len = 1, .ctx_len = 0, .cap = 1, .ctx_start = 0, .tag = "attn_split1_tk1" },
+                .{ .q_len = 8, .ctx_len = 0, .cap = 8, .ctx_start = 0, .tag = "attn_split1_tk8" },
+                .{ .q_len = 8, .ctx_len = 8, .cap = 32, .ctx_start = 28, .tag = "attn_split1_tk16" },
+                .{ .q_len = 8, .ctx_len = 16, .cap = 32, .ctx_start = 20, .tag = "attn_split1_tk24" },
+                .{ .q_len = 8, .ctx_len = 23, .cap = 32, .ctx_start = 15, .tag = "attn_split1_tk31" },
+                .{ .q_len = 8, .ctx_len = 24, .cap = 32, .ctx_start = 12, .tag = "attn_split1_tk32" },
+            };
+            for (split1_cases, 0..) |sc, si| {
+                const sk = try dflash2.planAttnSplits(sc.ctx_len + sc.q_len, 0);
+                try std.testing.expectEqual(@as(u32, 1), sk.splits);
+                const rows: u32 = sc.q_len * 16;
+
+                var q = try allocInput(ctx, &.{ 1, 16, @intCast(sc.q_len), 128 }, .bfloat16);
+                defer q.deinit();
+                var kb = try allocInput(ctx, &.{ 1, 2, @intCast(sc.q_len), 128 }, .bfloat16);
+                defer kb.deinit();
+                var vb = try allocInput(ctx, &.{ 1, 2, @intCast(sc.q_len), 128 }, .bfloat16);
+                defer vb.deinit();
+                var k_ctx = try allocInput(ctx, &.{ 1, 2, @intCast(sc.cap), 128 }, .bfloat16);
+                defer k_ctx.deinit();
+                var v_ctx = try allocInput(ctx, &.{ 1, 2, @intCast(sc.cap), 128 }, .bfloat16);
+                defer v_ctx.deinit();
+                var meta = try allocInput(ctx, &.{5}, .int32);
+                defer meta.deinit();
+                var part_v2 = try allocGuarded(ctx, &.{ 1, @intCast(rows), 128 }, .float32, true);
+                defer part_v2.deinit();
+                var ml_v2 = try allocGuarded(ctx, &.{ 1, @intCast(rows), 2 }, .float32, true);
+                defer ml_v2.deinit();
+                var out_sp = try allocGuarded(ctx, &.{ 1, @intCast(sc.q_len), 2048 }, .bfloat16, false);
+                defer out_sp.deinit();
+                var out_split1 = try allocGuarded(ctx, &.{ 1, @intCast(sc.q_len), 2048 }, .bfloat16, true);
+                defer out_split1.deinit();
+
+                const seed_base: u64 = 0xC550 + @as(u64, si) * 16;
+                fillBf16(q.slice(u16), seed_base + 1, 0.3);
+                fillBf16(kb.slice(u16), seed_base + 2, 0.3);
+                fillBf16(vb.slice(u16), seed_base + 3, 0.3);
+                fillBf16(k_ctx.slice(u16), seed_base + 4, 0.3);
+                fillBf16(v_ctx.slice(u16), seed_base + 5, 0.3);
+                meta.slice(i32)[0] = sc.ctx_start;
+                meta.slice(i32)[1] = @intCast(sc.ctx_len);
+                meta.slice(i32)[2] = @intCast(sc.cap);
+                meta.slice(i32)[3] = @intCast(sk.kps);
+                meta.slice(i32)[4] = 2048;
+
+                const p_spec: dflash2.AttnPartSpec = .{ .q_len = sc.q_len, .cap = sc.cap, .splits = 1, .is_causal = true };
+                const m_spec: dflash2.AttnMergeSpec = .{ .splits = 1, .rows = rows };
+                try out_sp.gt.resetSentinel();
+                try out_split1.gt.resetSentinel();
+                try part_v2.gt.resetSentinel();
+                try ml_v2.gt.resetSentinel();
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    try dflash2.encodeAttnPartSpWithPso(&enc, pso_sp, p_spec, q.t, kb.t, vb.t, k_ctx.t, v_ctx.t, meta.t, out_sp.t);
+                    enc.memoryBarrierBuffers();
+                    try dflash2.encodeAttnPartWithPso(&enc, pso_part, p_spec, q.t, kb.t, vb.t, k_ctx.t, v_ctx.t, meta.t, part_v2.t, ml_v2.t);
+                    enc.memoryBarrierBuffers();
+                    try dflash2.encodeAttnMergeWithPso(&enc, pso_merge, m_spec, part_v2.t, ml_v2.t, out_split1.t);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                try harness.verifyAllOutputsExact(&.{.{ .name = sc.tag, .v1 = out_sp.gt, .v2 = out_split1.gt }}, sc.tag);
+            }
+            std.debug.print("[PR15-C] attn splits=1 (part+merge vs attn_part_sp) 0-ULP PASS (total_keys=1,8,16,24,31,32)\n", .{});
+        }
+
         // 5b. ALL 10 served (Q, splits) pairs for L64 attn_part & L63 attn_merge (sum = 2,389 each)
         // Includes Q=2,3,4 (row_ok=false lanes), splits=2..4 (start of req), and splits=44,45 (n>2048 window-mask + merge s_sp==0 skip!)
         const AttnCase = struct { q: u32, ctx_len: u32, cap: u32, want_splits: u32, calls: u64, p_tag: []const u8, m_tag: []const u8 };

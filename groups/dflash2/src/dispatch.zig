@@ -602,7 +602,7 @@ const ATTN_MERGE_CONTRACT = makeDummyContract(AttnMergeArg, gen.dflash2_attn_mer
 
 pub fn validateAttnPart(spec: AttnPartSpec, q: Tensor, kb: Tensor, vb: Tensor, k_ctx: Tensor, v_ctx: Tensor, meta: Tensor, part: Tensor, ml: Tensor) Error!void {
     if (spec.q_len == 0 or spec.q_len > graphs.SUPPORTED_ATTN_MAX_Q_LEN or spec.cap == 0 or !spec.is_causal) return error.InvalidShape;
-    if (spec.splits < 2) return error.InvalidSplits;
+    if (spec.splits == 0) return error.InvalidSplits;
     const hq: usize = graphs.SUPPORTED_HQ;
     const hkv: usize = graphs.SUPPORTED_HKV;
     const d: usize = graphs.SUPPORTED_HEAD_DIM;
@@ -682,7 +682,7 @@ pub fn encodeAttnPartSpWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: AttnPar
 pub const AttnMergeSpec = struct { splits: u32, rows: u32 };
 
 pub fn validateAttnMerge(spec: AttnMergeSpec, part: Tensor, ml: Tensor, out: Tensor) Error!void {
-    if (spec.splits < 2) return error.InvalidSplits;
+    if (spec.splits == 0) return error.InvalidSplits;
     if (spec.rows == 0) return error.InvalidShape;
     _ = std.math.mul(u32, spec.rows, graphs.SUPPORTED_HEAD_DIM) catch return error.InvalidShape;
     const d: usize = graphs.SUPPORTED_HEAD_DIM;
@@ -1036,12 +1036,13 @@ test "dflash2: fail-closed domain, alignment, and alias checks" {
     const meta = dummyTensor(15, 0, 5, .int32);
     const part = dummyTensor(16, 0, 2 * 128 * 128, .float32);
     const ml = dummyTensor(17, 0, 2 * 128 * 2, .float32);
+    try validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 1, .is_causal = true }, q, kb, vb, k_ctx, v_ctx, meta, part, ml);
     try validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 2, .is_causal = true }, q, kb, vb, k_ctx, v_ctx, meta, part, ml);
     try std.testing.expectError(error.InvalidShape, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 2, .is_causal = false }, q, kb, vb, k_ctx, v_ctx, meta, part, ml));
     try std.testing.expectError(error.InvalidShape, validateAttnPart(.{ .q_len = 9, .cap = 64, .splits = 2, .is_causal = true }, q, kb, vb, k_ctx, v_ctx, meta, part, ml));
     try std.testing.expectError(error.InvalidSplits, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 0, .is_causal = true }, q, kb, vb, k_ctx, v_ctx, meta, part, ml));
-    try std.testing.expectError(error.InvalidSplits, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 1, .is_causal = true }, q, kb, vb, k_ctx, v_ctx, meta, part, ml));
-    try std.testing.expectError(error.InvalidSplits, validateAttnMerge(.{ .splits = 1, .rows = 128 }, part, ml, y));
+    try validateAttnMerge(.{ .splits = 1, .rows = 128 }, part, ml, y);
+    try std.testing.expectError(error.InvalidSplits, validateAttnMerge(.{ .splits = 0, .rows = 128 }, part, ml, y));
     try std.testing.expectError(error.InvalidShape, validateAttnPartSp(.{ .q_len = 8, .cap = 64, .splits = 1, .is_causal = false }, q, kb, vb, k_ctx, v_ctx, meta, y));
     try std.testing.expectError(error.UnalignedBuffer, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 2, .is_causal = true }, q, kb, vb, dummyTensor(13, 4, 2 * 64 * 128, .bfloat16), v_ctx, meta, part, ml));
 
