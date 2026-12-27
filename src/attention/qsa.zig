@@ -10,6 +10,7 @@ const dispatch_env = @import("../dispatch_env.zig");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const int8_attn = @import("../dit/int8_attn.zig");
+const pkg_d_v1_refusal = @import("../pkg_d_v1_refusal.zig");
 
 const QSA_METAL_SRC = @embedFile("qsa.metal");
 const QSA_HDR_NAX: [*:0]const u8 = "#define QSA_HEADER_NAX\n" ++ QSA_METAL_SRC;
@@ -4542,16 +4543,11 @@ pub fn denseCausalSdpaPrefillI8Prequant(
     const qs = mlx.getShape(q_q);
     const ks = mlx.getShape(k);
     const vs = mlx.getShape(v);
-    if (qs[0] != 1 or ks[0] != 1 or vs[0] != 1) return null;
-    if (qs[3] != QSA_HEAD_DIM or ks[3] != QSA_HEAD_DIM or vs[3] != QSA_HEAD_DIM) return null;
-
+    if (!pkg_d_v1_refusal.qsaDenseCausalNaxI8PairedOk(qs, ks, vs, mlx.mlx_array_size(q_s), offset)) return null;
     const hq = qs[1];
     const hkv = ks[1];
     const seq_len = qs[2];
     const kv_len = ks[2];
-    if (hkv <= 0 or vs[1] != hkv or vs[2] != kv_len or hq != 8 * hkv) return null;
-    if (seq_len < 2 or kv_len <= 0 or offset < 0 or offset + seq_len > kv_len) return null;
-    if (mlx.mlx_array_size(q_s) != hq * seq_len) return null;
 
     const kv_dt = mlx.mlx_array_dtype(k);
     if (mlx.mlx_array_dtype(q_q) != .int8 or mlx.mlx_array_dtype(q_s) != .float32) return null;
@@ -5047,17 +5043,23 @@ pub fn attnPrefillQkvPrep(
     s: mlx.mlx_stream,
 ) !?AttnPrefillQkvOut {
     if (q_proj.ctx == null or k_proj.ctx == null or v_proj.ctx == null or q_norm_w.ctx == null or k_norm_w.ctx == null) return null;
-    if (!mlx.streamIsGpu(s) or hq <= 0 or hk <= 0 or seq_len <= 0) return null;
-    if (rope_dims < 0 or rope_dims > QSA_HEAD_DIM or @rem(rope_dims, 2) != 0) return null;
-    if (mlx.mlx_array_ndim(q_proj) != 3 or mlx.mlx_array_ndim(k_proj) != 3 or mlx.mlx_array_ndim(v_proj) != 3) return null;
+    if (!mlx.streamIsGpu(s)) return null;
     const qs = mlx.getShape(q_proj);
     const ks = mlx.getShape(k_proj);
     const vs = mlx.getShape(v_proj);
-    if (qs[0] != 1 or ks[0] != 1 or vs[0] != 1) return null;
-    if (qs[1] != seq_len or ks[1] != seq_len or vs[1] != seq_len) return null;
-    if (qs[2] < hq * 512 or ks[2] < hk * QSA_HEAD_DIM or vs[2] < hk * QSA_HEAD_DIM) return null;
-    if (mlx.mlx_array_ndim(q_norm_w) != 1 or mlx.mlx_array_size(q_norm_w) != QSA_HEAD_DIM) return null;
-    if (mlx.mlx_array_ndim(k_norm_w) != 1 or mlx.mlx_array_size(k_norm_w) != QSA_HEAD_DIM) return null;
+    if (!pkg_d_v1_refusal.qsaPrefillQkvPrepOk(
+        hq,
+        hk,
+        seq_len,
+        rope_dims,
+        qs,
+        ks,
+        vs,
+        mlx.mlx_array_ndim(q_norm_w),
+        mlx.mlx_array_size(q_norm_w),
+        mlx.mlx_array_ndim(k_norm_w),
+        mlx.mlx_array_size(k_norm_w),
+    )) return null;
 
     const dt = mlx.mlx_array_dtype(q_proj);
     if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(k_proj) != dt or mlx.mlx_array_dtype(v_proj) != dt) return null;
@@ -5319,10 +5321,7 @@ pub fn qsaGatherSdpaDecode(
     const ks = mlx.getShape(k);
     const vs = mlx.getShape(v);
     const bs = mlx.getShape(blocks);
-    if (qs[0] != 1 or ks[0] != 1 or vs[0] != 1 or bs[0] != 1) return error.InvalidShape;
-    if (qs[3] != QSA_HEAD_DIM or ks[3] != QSA_HEAD_DIM or vs[3] != QSA_HEAD_DIM) return error.InvalidShape;
-    if (ks[1] <= 0 or vs[1] != ks[1] or @rem(qs[1], ks[1]) != 0) return error.InvalidShape;
-    if (bs[1] != qs[2] or kv < 0 or kv > ks[2] or kv > vs[2] or ratio <= 0) return error.InvalidShape;
+    if (!pkg_d_v1_refusal.qsaSmallSPartsShapeOk(qs, ks, vs, bs, kv, ratio)) return error.InvalidShape;
 
     const hq = qs[1];
     const hkv = ks[1];
@@ -5786,19 +5785,11 @@ pub fn qsaGatherSdpaTreeExact(
     const nks = mlx.getShape(new_k);
     const nvs = mlx.getShape(new_v);
     const bs = mlx.getShape(blocks);
+    if (!pkg_d_v1_refusal.qsaTreeDecodeShapeOk(qs, nks, nvs, bs, anc_mask != null, ratio, p0)) return error.InvalidShape;
     const hq = qs[1];
     const hkv = nks[1];
     const seq_len = qs[2];
     const kb = bs[2];
-    if (qs[0] != 1 or nks[0] != 1 or nvs[0] != 1 or bs[0] != 1) return error.InvalidShape;
-    if (qs[3] != QSA_HEAD_DIM or nks[3] != QSA_HEAD_DIM or nvs[3] != QSA_HEAD_DIM) return error.InvalidShape;
-    if (hkv <= 0 or nvs[1] != hkv or nvs[2] != nks[2] or @rem(hq, hkv) != 0) return error.InvalidShape;
-    if (anc_mask != null) {
-        if (nks[2] < seq_len or nks[2] > 16) return error.InvalidShape;
-    } else if (nks[2] != seq_len) {
-        return error.InvalidShape;
-    }
-    if (bs[1] != seq_len or ratio <= 0 or p0 < 0) return error.InvalidShape;
 
     const gqa = @divExact(hq, hkv);
     const q_dt = mlx.mlx_array_dtype(q);
@@ -5893,13 +5884,9 @@ pub fn qsaGatherSdpaTreeExact(
             _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
             return err_k;
         };
-        const complete_nb: c_int = @divTrunc(p0, ratio);
-        const extra_blks: c_int = if (nb_blk_limit > 0) @max(@as(c_int, 1), nb_blk_limit - complete_nb) else @divTrunc(seq_len + ratio - 1, ratio);
-        const max_sel: c_int = @min(complete_nb + extra_blks, kb);
-        const max_l: c_int = max_sel * ratio + ratio + 16;
         const ch: c_int = if (seq_len == 1) 32 else 64;
         // A tree decode past QSA_DECODE_MAX_NS splits would drop the keys past the last split: refuse it.
-        const ns: c_int = @max(@as(c_int, 1), @divTrunc(max_l + ch - 1, ch));
+        const ns: c_int = pkg_d_v1_refusal.qsaTreeDecodeRequiredNs(p0, ratio, seq_len, kb, nb_blk_limit, ch);
         if (ns > QSA_DECODE_MAX_NS) {
             _ = std.c.pthread_mutex_unlock(&g_qsa_mu);
             std.debug.print("turbonax: qsa tree decode refused: {d} splits needed, at most {d}\n", .{ ns, QSA_DECODE_MAX_NS });

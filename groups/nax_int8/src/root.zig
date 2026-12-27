@@ -20,6 +20,8 @@ pub const moe_det_i32 = @import("moe_det_i32.zig");
 pub const moe_router = @import("moe_router_decode.zig");
 pub const w8a16_graphs = @import("w8a16_graphs.zig");
 pub const w8a16 = @import("w8a16.zig");
+pub const legacy_moe_graphs = @import("legacy_moe_graphs.zig");
+pub const legacy_moe = @import("legacy_moe.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
 pub const encodeGemvFc = dispatch.encodeGemvFc;
@@ -134,6 +136,18 @@ pub const W8A16HwMulti3Spec = w8a16.W8A16HwMulti3Spec;
 pub const W8A16Bm = w8a16.W8A16Bm;
 pub const W8A16Cfg = w8a16.W8A16Cfg;
 pub const W8A16HwCfg = w8a16.W8A16HwCfg;
+pub const encodeMoeAddSharedGate = legacy_moe.encodeMoeAddSharedGate;
+pub const MoeAddSharedGateSpec = legacy_moe.MoeAddSharedGateSpec;
+pub const encodeMoeGatherX = legacy_moe.encodeMoeGatherX;
+pub const MoeGatherXSpec = legacy_moe.MoeGatherXSpec;
+pub const encodeMoeSwigluQuant = legacy_moe.encodeMoeSwigluQuant;
+pub const MoeSwigluQuantSpec = legacy_moe.MoeSwigluQuantSpec;
+pub const encodeMoeCoopStage1PreB256 = legacy_moe.encodeMoeCoopStage1PreB256;
+pub const MoeCoopStage1PreB256Spec = legacy_moe.MoeCoopStage1PreB256Spec;
+pub const encodeHint4lMoeRegdirectS1 = legacy_moe.encodeHint4lMoeRegdirectS1;
+pub const Hint4lMoeRegdirectS1Spec = legacy_moe.Hint4lMoeRegdirectS1Spec;
+pub const encodeHint4lMoeRegdirectS2 = legacy_moe.encodeHint4lMoeRegdirectS2;
+pub const Hint4lMoeRegdirectS2Spec = legacy_moe.Hint4lMoeRegdirectS2Spec;
 pub const DispatchResult = dispatch.DispatchResult;
 pub const DispatchError = dispatch.DispatchError;
 
@@ -156,4 +170,6 @@ test {
     _ = moe_det_i32;
     _ = moe_router;
     _ = w8a16;
+    _ = legacy_moe_graphs;
+    _ = legacy_moe;
 }
