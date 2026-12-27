@@ -142,8 +142,10 @@ struct Hint8ConvertMath {
         }
     }
 
+    /// Bits of `max |v|` over the lane's values of ONE rotated block. The rotation spreads a NaN over the whole block,
+    /// so the float max has nothing finite to prefer here. Between blocks only a uint max of these bits keeps a NaN.
     template <int RR>
-    static QS_DEVICE QS_FORCEINLINE float lane_absmax(
+    static QS_DEVICE QS_FORCEINLINE uint lane_absmax_bits(
         float v0, float v1, float v2, float v3,
         float v4, float v5, float v6, float v7
     ) {
@@ -158,11 +160,12 @@ struct Hint8ConvertMath {
             m = metal::max(m, metal::abs(v6));
             m = metal::max(m, metal::abs(v7));
         }
-        return m;
+        return as_type<uint>(m);
     }
 
-    static QS_DEVICE QS_FORCEINLINE float row_scale_from_amax(float row_amax) {
-        return metal::max(metal::precise::divide(row_amax, 127.0f), 1e-20f);
+    /// `max(amax / 127, 1e-20)`; a NaN or an Inf in `amax` stays.
+    static QS_DEVICE QS_FORCEINLINE float scale_from_amax(float amax) {
+        return qs_floor_scale_f32(metal::precise::divide(amax, 127.0f), 1e-20f);
     }
 
     template <int RR>
@@ -495,9 +498,8 @@ struct Hint8ConvertBlockCore {
         Loader::dequant_and_sign(b, p, row, k0, v0, v1, v2, v3, v4, v5, v6, v7);
         ::qs_hooks::Hint8ConvertMath::fwht_scaled<RR>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
 
-        const float tmax = ::qs_hooks::Hint8ConvertMath::lane_absmax<RR>(v0, v1, v2, v3, v4, v5, v6, v7);
-        const float amax = metal::simd_max(tmax);
-        const float sv = metal::max(metal::precise::divide(amax, 127.0f), 1e-20f);
+        const float amax = qs_simd_absmax_f32(::qs_hooks::Hint8ConvertMath::lane_absmax_bits<RR>(v0, v1, v2, v3, v4, v5, v6, v7));
+        const float sv = ::qs_hooks::Hint8ConvertMath::scale_from_amax(amax);
         const float inv = metal::precise::divide(1.0f, sv);
 
         const size_t q_off = row * size_t(k_dim) + size_t(k0);
@@ -527,26 +529,27 @@ struct Hint8ConvertRowCore {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    /// Max over the blocks of a row, on the bits of |v|: a NaN block must win over the finite ones.
     static QS_DEVICE QS_FORCEINLINE float reduce_row_amax(
-        threadgroup float* sg_max,
-        float local_max,
+        threadgroup uint* sg_max,
+        uint local_max,
         uint sgid,
         uint lane,
         uint row_in_tg,
         uint sgs_per_row,
         bool live
     ) {
-        const float smax = metal::simd_max(local_max);
-        if (sgs_per_row == 1u) return smax;
+        const uint smax = metal::simd_max(local_max);
+        if (sgs_per_row == 1u) return as_type<float>(smax);
         if (lane == 0u) sg_max[sgid] = smax;
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         if (!live) return 0.0f;
         const uint sg_base = row_in_tg * sgs_per_row;
-        float row_amax = 0.0f;
+        uint row_amax = 0u;
         for (uint i = 0u; i < sgs_per_row; ++i) {
             row_amax = metal::max(row_amax, sg_max[sg_base + i]);
         }
-        return row_amax;
+        return as_type<float>(row_amax);
     }
 
     template <typename Loader, typename Bindings, typename Params>
@@ -558,12 +561,12 @@ struct Hint8ConvertRowCore {
         uint lane,
         thread float& v0, thread float& v1, thread float& v2, thread float& v3,
         thread float& v4, thread float& v5, thread float& v6, thread float& v7,
-        thread float& local_max
+        thread uint& local_max
     ) {
         const uint k0 = seg * uint(Loader::kH) + lane * 8u;
         Loader::dequant_and_sign(b, p, row, k0, v0, v1, v2, v3, v4, v5, v6, v7);
         ::qs_hooks::Hint8ConvertMath::fwht_scaled<8>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-        local_max = metal::max(local_max, ::qs_hooks::Hint8ConvertMath::lane_absmax<8>(v0, v1, v2, v3, v4, v5, v6, v7));
+        local_max = metal::max(local_max, ::qs_hooks::Hint8ConvertMath::lane_absmax_bits<8>(v0, v1, v2, v3, v4, v5, v6, v7));
     }
 
     template <typename Loader, typename Bindings, typename Params>
@@ -574,13 +577,13 @@ struct Hint8ConvertRowCore {
         uint seg,
         uint lane,
         thread float& v0, thread float& v1, thread float& v2, thread float& v3,
-        thread float& local_max
+        thread uint& local_max
     ) {
         const uint k0 = seg * uint(Loader::kH) + lane * 4u;
         float z4, z5, z6, z7;
         Loader::dequant_and_sign(b, p, row, k0, v0, v1, v2, v3, z4, z5, z6, z7);
         ::qs_hooks::Hint8ConvertMath::fwht_scaled<4>(v0, v1, v2, v3, z4, z5, z6, z7, lane);
-        local_max = metal::max(local_max, ::qs_hooks::Hint8ConvertMath::lane_absmax<4>(v0, v1, v2, v3, 0.0f, 0.0f, 0.0f, 0.0f));
+        local_max = metal::max(local_max, ::qs_hooks::Hint8ConvertMath::lane_absmax_bits<4>(v0, v1, v2, v3, 0.0f, 0.0f, 0.0f, 0.0f));
     }
 
     template <typename Loader, typename Bindings, typename Params>
@@ -591,13 +594,13 @@ struct Hint8ConvertRowCore {
         uint seg,
         uint lane,
         thread float& v0, thread float& v1,
-        thread float& local_max
+        thread uint& local_max
     ) {
         const uint k0 = seg * uint(Loader::kH) + lane * 2u;
         float z2, z3, z4, z5, z6, z7;
         Loader::dequant_and_sign(b, p, row, k0, v0, v1, z2, z3, z4, z5, z6, z7);
         ::qs_hooks::Hint8ConvertMath::fwht_scaled<2>(v0, v1, z2, z3, z4, z5, z6, z7, lane);
-        local_max = metal::max(local_max, ::qs_hooks::Hint8ConvertMath::lane_absmax<2>(v0, v1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+        local_max = metal::max(local_max, ::qs_hooks::Hint8ConvertMath::lane_absmax_bits<2>(v0, v1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
     }
 #endif
 
@@ -621,7 +624,7 @@ struct Hint8ConvertRowCore {
         const uint sgid = uint(QS_HW_WARP_ID());
         const uint lane = uint(QS_HW_LANE_ID());
 
-        threadgroup float* sg_max = reinterpret_cast<threadgroup float*>(smem_raw);
+        threadgroup uint* sg_max = reinterpret_cast<threadgroup uint*>(smem_raw);
 
         const uint spr_shift = (k_dim <= 512u) ? 0u : ((k_dim <= 1024u) ? 1u : ((k_dim <= 2048u) ? 2u : 3u));
         const uint sgs_per_row = 1u << spr_shift;
@@ -632,7 +635,7 @@ struct Hint8ConvertRowCore {
         const bool live = (row < n_rows);
 
         if (k_dim <= 4096u) {
-            float local_max = 0.0f;
+            uint local_max = 0u;
             if constexpr (RR == 8) {
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
                 float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f, b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
@@ -644,7 +647,7 @@ struct Hint8ConvertRowCore {
                 }
                 const float row_amax = reduce_row_amax(sg_max, local_max, sgid, lane, row_in_tg, sgs_per_row, live);
                 if (!live) return;
-                const float sv = ::qs_hooks::Hint8ConvertMath::row_scale_from_amax(row_amax);
+                const float sv = ::qs_hooks::Hint8ConvertMath::scale_from_amax(row_amax);
                 const float inv = metal::precise::divide(1.0f, sv);
                 const size_t row_base = row * size_t(k_dim);
                 if (s0 < nseg) {
@@ -671,7 +674,7 @@ struct Hint8ConvertRowCore {
                 }
                 const float row_amax = reduce_row_amax(sg_max, local_max, sgid, lane, row_in_tg, sgs_per_row, live);
                 if (!live) return;
-                const float sv = ::qs_hooks::Hint8ConvertMath::row_scale_from_amax(row_amax);
+                const float sv = ::qs_hooks::Hint8ConvertMath::scale_from_amax(row_amax);
                 const float inv = metal::precise::divide(1.0f, sv);
                 const size_t row_base = row * size_t(k_dim);
                 if (s0 < nseg) ::qs_hooks::Hint8ConvertMath::store_q_seg<4>(b.qs__op_q, row_base + size_t(s0 * uint(H) + lane * 4u), inv, a0, a1, a2, a3, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -704,7 +707,7 @@ struct Hint8ConvertRowCore {
                 }
                 const float row_amax = reduce_row_amax(sg_max, local_max, sgid, lane, row_in_tg, sgs_per_row, live);
                 if (!live) return;
-                const float sv = ::qs_hooks::Hint8ConvertMath::row_scale_from_amax(row_amax);
+                const float sv = ::qs_hooks::Hint8ConvertMath::scale_from_amax(row_amax);
                 const float inv = metal::precise::divide(1.0f, sv);
                 const size_t row_base = row * size_t(k_dim);
                 if (s0 < nseg) ::qs_hooks::Hint8ConvertMath::store_q_seg<2>(b.qs__op_q, row_base + size_t(s0 * uint(H) + lane * 2u), inv, a0, a1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -721,20 +724,20 @@ struct Hint8ConvertRowCore {
         }
 
         // K > 4096: 2-pass streaming without SMEM bloat (1 row/TG, 8 SGs/row).
-        float local_max = 0.0f;
+        uint local_max = 0u;
         if (live) {
             for (uint seg = sub_sg; seg < nseg; seg += sgs_per_row) {
                 const uint k0 = seg * uint(H) + lane * uint(RR);
                 float v0, v1, v2, v3, v4, v5, v6, v7;
                 Loader::dequant_and_sign(b, p, row, k0, v0, v1, v2, v3, v4, v5, v6, v7);
                 ::qs_hooks::Hint8ConvertMath::fwht_scaled<RR>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-                local_max = metal::max(local_max, ::qs_hooks::Hint8ConvertMath::lane_absmax<RR>(v0, v1, v2, v3, v4, v5, v6, v7));
+                local_max = metal::max(local_max, ::qs_hooks::Hint8ConvertMath::lane_absmax_bits<RR>(v0, v1, v2, v3, v4, v5, v6, v7));
             }
         }
         const float row_amax = reduce_row_amax(sg_max, local_max, sgid, lane, row_in_tg, sgs_per_row, live);
         if (!live) return;
 
-        const float sv = ::qs_hooks::Hint8ConvertMath::row_scale_from_amax(row_amax);
+        const float sv = ::qs_hooks::Hint8ConvertMath::scale_from_amax(row_amax);
         const float inv = metal::precise::divide(1.0f, sv);
         const size_t row_base = row * size_t(k_dim);
         for (uint seg = sub_sg; seg < nseg; seg += sgs_per_row) {

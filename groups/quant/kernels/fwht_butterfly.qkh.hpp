@@ -4,9 +4,9 @@
 // Shared across `groups/nax_int8/` (`Fwht256RowCore`, `Hint8FusedRotGemvCore`) and `groups/quant/`.
 // Supports `H in {32, 64, 128, 256}` with `RR = H / 32` scalar SSA registers (zero stack allocas):
 //   - `qs_fwht::butterfly_unscaled<RR, kFixedH>`: 3 local + 5 shuffle stages.
-//   - `qs_fwht::apply_sign_mask8` / `apply_sign_mask8_neg` / `apply_sign_mask2`: sign-bit flips.
+//   - `qs_fwht::apply_sign_mask8` / `apply_sign_mask2`: sign-bit flips.
 //   - `qs_fwht::scale_vec8` / `scale_vec2`: 1/sqrt(H) scaling loop (single owner).
-//   - `qs_fwht::max_abs8<kInitZero>`: lane max-abs reduction (single owner).
+//   - `qs_fwht::absmax8_bits`: lane max-abs reduction on the bits, keeps NaN and Inf (single owner).
 //   - `qs_fwht::compute_quant_scale`: symmetric `sv = max(a/127, floor)` + `inv`.
 //   - `qs_fwht::pack_q8_elem` / `pack_q8_u2`: symmetric `[-127, 127]` `rint` + `clamp`.
 //
@@ -29,30 +29,9 @@ QS_DEVICE QS_FORCEINLINE void apply_sign_mask2(
     v1 = as_type<float>(as_type<uint>(v1) ^ (((mask2 >> 1u) & 1u) << 31u));
 }
 
+/// Negates the values whose bit is set in `mask8`. A select per value: an XOR of the shifted mask bits gives the same
+/// result with 23 integer operations, which made the served 8-row quantizer 5 to 7 % slower.
 QS_DEVICE QS_FORCEINLINE void apply_sign_mask8(
-    uint mask8,
-    thread float& v0,
-    thread float& v1,
-    thread float& v2,
-    thread float& v3,
-    thread float& v4,
-    thread float& v5,
-    thread float& v6,
-    thread float& v7
-) {
-    v0 = as_type<float>(as_type<uint>(v0) ^ ((mask8 & 1u) << 31u));
-    v1 = as_type<float>(as_type<uint>(v1) ^ (((mask8 >> 1u) & 1u) << 31u));
-    v2 = as_type<float>(as_type<uint>(v2) ^ (((mask8 >> 2u) & 1u) << 31u));
-    v3 = as_type<float>(as_type<uint>(v3) ^ (((mask8 >> 3u) & 1u) << 31u));
-    v4 = as_type<float>(as_type<uint>(v4) ^ (((mask8 >> 4u) & 1u) << 31u));
-    v5 = as_type<float>(as_type<uint>(v5) ^ (((mask8 >> 5u) & 1u) << 31u));
-    v6 = as_type<float>(as_type<uint>(v6) ^ (((mask8 >> 6u) & 1u) << 31u));
-    v7 = as_type<float>(as_type<uint>(v7) ^ (((mask8 >> 7u) & 1u) << 31u));
-}
-
-/// Predicated IEEE-754 sign-bit flip (`fneg`) for F3 runtime-K LUT kernels: bit-identical to
-/// `apply_sign_mask8` on all finite, +/-0, Inf, and NaN inputs without 23 scalar shift/and/xor ops.
-QS_DEVICE QS_FORCEINLINE void apply_sign_mask8_neg(
     uint mask8,
     thread float& v0,
     thread float& v1,
@@ -192,24 +171,33 @@ QS_DEVICE QS_FORCEINLINE void scale_vec8(
     v7 *= s;
 }
 
-template <bool kInitZero = false>
-QS_DEVICE QS_FORCEINLINE float max_abs8(
+/// Bits of `max |v|` over the lane's 8 values (`qs_nonfinite.h`): a NaN or an Inf in any of them wins.
+/// `kRotated`: the values come out of the Hadamard rotation, which adds and subtracts every value of the block. One
+/// NaN there makes all of them NaN, so the float max has nothing finite to prefer; it must not start at 0. An Inf
+/// leaves only Inf and NaN. The float max takes `|v|` for free, the uint max needs a mask for each value.
+template <bool kRotated>
+QS_DEVICE QS_FORCEINLINE uint absmax8_bits(
     float v0, float v1, float v2, float v3,
     float v4, float v5, float v6, float v7
 ) {
-    float t;
-    if constexpr (kInitZero) {
-        t = metal::max(0.0f, metal::abs(v0));
-        t = metal::max(t, metal::abs(v1));
-    } else {
-        t = metal::max(metal::abs(v0), metal::abs(v1));
+    if constexpr (kRotated) {
+        float f = metal::max(metal::abs(v0), metal::abs(v1));
+        f = metal::max(f, metal::abs(v2));
+        f = metal::max(f, metal::abs(v3));
+        f = metal::max(f, metal::abs(v4));
+        f = metal::max(f, metal::abs(v5));
+        f = metal::max(f, metal::abs(v6));
+        f = metal::max(f, metal::abs(v7));
+        return as_type<uint>(f);
     }
-    t = metal::max(t, metal::abs(v2));
-    t = metal::max(t, metal::abs(v3));
-    t = metal::max(t, metal::abs(v4));
-    t = metal::max(t, metal::abs(v5));
-    t = metal::max(t, metal::abs(v6));
-    t = metal::max(t, metal::abs(v7));
+    uint t = qs_abs_bits_f32(v0);
+    t = qs_absmax_bits_f32(t, v1);
+    t = qs_absmax_bits_f32(t, v2);
+    t = qs_absmax_bits_f32(t, v3);
+    t = qs_absmax_bits_f32(t, v4);
+    t = qs_absmax_bits_f32(t, v5);
+    t = qs_absmax_bits_f32(t, v6);
+    t = qs_absmax_bits_f32(t, v7);
     return t;
 }
 
@@ -219,13 +207,14 @@ struct ScaleInv {
 };
 
 /// Single-owner symmetric int8 scale + inverse (`sv = max(a / 127, floor_s)`, `inv = num / sv`).
+/// A NaN or Inf in `a` stays in `sv`; the floor must be a positive normal number.
 /// When `kRecipMul == true` and `num` is an exact power of 2 (e.g. `1/sqrt(256) = 0.0625f`),
 /// computes `precise::divide(1.0f, sv) * num` (bit-identical for all `sv >= 1e-20f`, avoiding a
 /// general software FP division in favor of reciprocal + power-of-2 exponent adjust).
 template <bool kRecipMul = false>
 QS_DEVICE QS_FORCEINLINE ScaleInv compute_quant_scale(float a, float floor_s, float num) {
     ScaleInv out;
-    out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);
+    out.sv = qs_floor_scale_f32(metal::precise::divide(a, 127.0f), floor_s);
     if constexpr (kRecipMul) {
         const float r = metal::precise::divide(1.0f, out.sv);
         out.inv = (num == 1.0f) ? r : (r * num);

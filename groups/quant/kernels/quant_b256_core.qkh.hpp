@@ -52,7 +52,7 @@ QS_DEVICE QS_FORCEINLINE void static_for(Fn fn) {
 /// Single-owner sign + FWHT-256 + optional `x_rot` store + symmetric scale + int8 store.
 /// `kFoldScale`: when `true` (default), folds `1/sqrt(H)` into `a` and `inv` (served `R1`/`Fast`/`SmallM`
 /// AIR match); when `false` (`QuantB256GenericCore` with runtime `floor_s`), multiplies by `1/sqrt(H)`
-/// before `max_abs8` so extreme runtime `floor_s` values stay exact and served generic AIR stays identical.
+/// before `absmax8_bits` so extreme runtime `floor_s` values stay exact and served generic AIR stays identical.
 template <typename RotT, typename StoreT, bool kFoldScale = true, bool kRecipMul = false, typename Bindings>
 QS_DEVICE QS_FORCEINLINE float transform_and_quant_b256(
     QS_CONST_REF(Bindings) b,
@@ -76,8 +76,8 @@ QS_DEVICE QS_FORCEINLINE float transform_and_quant_b256(
         StoreT::store_rot8(b, row_off, (size_t)col_off, v0, v1, v2, v3, v4, v5, v6, v7);
     }
     constexpr float kPostScale = (kScaleEarly || RotT::kHasRot == 0u) ? 1.0f : RotT::kInvSqrtH;
-    const float lane_max = ::qs_fwht::max_abs8<RotT::kHasRot == 0u>(v0, v1, v2, v3, v4, v5, v6, v7);
-    const float a = (kPostScale == 1.0f) ? metal::simd_max(lane_max) : (metal::simd_max(lane_max) * kPostScale);
+    const float block_max = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<RotT::kHasRot != 0u>(v0, v1, v2, v3, v4, v5, v6, v7));
+    const float a = (kPostScale == 1.0f) ? block_max : (block_max * kPostScale);
     // QuantB256 symmetric scale
     const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale<kRecipMul>(a, floor_s, kPostScale);
     StoreT::store_q8(b, row_off, (size_t)col_off, sc.inv, v0, v1, v2, v3, v4, v5, v6, v7);
@@ -120,7 +120,7 @@ struct RfRegSlot<8u> {
     float4 hi;
 
     template <typename InT, typename RotT, bool kScaleNow, typename Bindings>
-    QS_DEVICE QS_FORCEINLINE float load_transform(
+    QS_DEVICE QS_FORCEINLINE uint load_transform(
         QS_CONST_REF(Bindings) b,
         size_t row_off,
         uint col_off,
@@ -138,7 +138,7 @@ struct RfRegSlot<8u> {
         }
         lo = float4(v0, v1, v2, v3);
         hi = float4(v4, v5, v6, v7);
-        return ::qs_fwht::max_abs8<true>(v0, v1, v2, v3, v4, v5, v6, v7);
+        return ::qs_fwht::absmax8_bits<RotT::kHasRot != 0u>(v0, v1, v2, v3, v4, v5, v6, v7);
     }
 
     template <typename StoreT, typename Bindings>
@@ -160,7 +160,7 @@ struct RfRegSlot<2u> {
     float2 v;
 
     template <typename InT, typename RotT, bool kScaleNow, typename Bindings>
-    QS_DEVICE QS_FORCEINLINE float load_transform(
+    QS_DEVICE QS_FORCEINLINE uint load_transform(
         QS_CONST_REF(Bindings) b,
         size_t row_off,
         uint col_off,
@@ -177,7 +177,8 @@ struct RfRegSlot<2u> {
             }
         }
         v = float2(v0, v1);
-        return metal::max(metal::max(0.0f, metal::abs(v0)), metal::abs(v1));
+        if constexpr (RotT::kHasRot != 0u) return as_type<uint>(metal::max(metal::abs(v0), metal::abs(v1)));
+        return qs_absmax_bits_f32(qs_abs_bits_f32(v0), v1);
     }
 
     template <typename StoreT, typename Bindings>
@@ -279,49 +280,24 @@ struct QuantB256FastCore {
         typename InT::RawT next_raw = InT::load_raw(b, row_off, (size_t)col_off);
         float sv_lanes = 0.0f;
 
-        if constexpr (RotT::kDim != 0u) {
-            // Preserve served fixed-K=2048 (`quant_b256_fast_bf16`, L128) byte-identical AIR.
-            #pragma clang loop unroll(full)
-            for (qs_u32 r = 0u; r < RPT; ++r) {
-                const qs_u32 m = m_base + r;
-                if (m >= m_rows) break;
-                const typename InT::RawT cur_raw = next_raw;
-                const size_t next_row_off = row_off + (size_t)k_dim;
-                if (r + 1u < RPT && m + 1u < m_rows) {
-                    next_raw = InT::load_raw(b, next_row_off, (size_t)col_off);
-                }
-                float v0, v1, v2, v3, v4, v5, v6, v7;
-                InT::unpack_raw(cur_raw, v0, v1, v2, v3, v4, v5, v6, v7);
-                const float sv = quant_b256_detail::transform_and_quant_b256<RotT, StoreT>(
-                    b, row_off, col_off, mask8, 1e-20f, lane,
-                    v0, v1, v2, v3, v4, v5, v6, v7
-                );
-                if (lane == r) sv_lanes = sv;
-                row_off = next_row_off;
+        // Unpack `next_raw` before the load of row `r + 1`, so that two raw rows are never live together, and use
+        // `kRecipMul = true` (`precise::divide(1, sv) * 0.0625f`, the same bits).
+        const qs_u32 n_iter = metal::min(RPT, m_rows - m_base);
+        for (qs_u32 r = 0u; r < n_iter; ++r) {
+            float v0, v1, v2, v3, v4, v5, v6, v7;
+            InT::unpack_raw(next_raw, v0, v1, v2, v3, v4, v5, v6, v7);
+            const size_t next_row_off = row_off + (size_t)k_dim;
+            if (r + 1u < n_iter) {
+                next_raw = InT::load_raw(b, next_row_off, (size_t)col_off);
             }
-        } else {
-            // Runtime-K F3 fast path: unpack `next_raw` before prefetching row `r+1` (eliminates
-            // live-range overlap of `cur_raw` + `next_raw` and the per-row `m >= m_rows` break)
-            // and use `kRecipMul = true` (`precise::divide(1, sv) * 0.0625f`, 0-ULP identical).
-            const qs_u32 rem_rows = m_rows - m_base;
-            const qs_u32 n_iter = (rem_rows < RPT) ? rem_rows : RPT;
-            for (qs_u32 r = 0u; r < n_iter; ++r) {
-                float v0, v1, v2, v3, v4, v5, v6, v7;
-                InT::unpack_raw(next_raw, v0, v1, v2, v3, v4, v5, v6, v7);
-                const size_t next_row_off = row_off + (size_t)k_dim;
-                if (r + 1u < n_iter) {
-                    next_raw = InT::load_raw(b, next_row_off, (size_t)col_off);
-                }
-                const float sv = quant_b256_detail::transform_and_quant_b256<RotT, StoreT, true, true>(
-                    b, row_off, col_off, mask8, 1e-20f, lane,
-                    v0, v1, v2, v3, v4, v5, v6, v7
-                );
-                if (lane == r) sv_lanes = sv;
-                row_off = next_row_off;
-            }
+            const float sv = quant_b256_detail::transform_and_quant_b256<RotT, StoreT, true, true>(
+                b, row_off, col_off, mask8, 1e-20f, lane,
+                v0, v1, v2, v3, v4, v5, v6, v7
+            );
+            if (lane == r) sv_lanes = sv;
+            row_off = next_row_off;
         }
-        const qs_u32 n_valid = metal::min(RPT, m_rows - m_base);
-        if (lane < n_valid) {
+        if (lane < n_iter) {
             StoreT::store_scale(b, seg, m_base + lane, m_rows, n_blocks, sv_lanes);
         }
 #else
@@ -420,7 +396,7 @@ struct QuantMoeRot256Fast2Core {
             RotT::fwht256_unscaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
             cur4 = nxt4;
 
-            const float a = metal::simd_max(::qs_fwht::max_abs8<false>(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;
+            const float a = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<true>(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;
             const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 0.0625f);
             StoreT::store_q8(b, row_off, (size_t)col_off, sc.inv, v0, v1, v2, v3, v4, v5, v6, v7);
             if (lane == 0u) {
@@ -516,7 +492,7 @@ struct QuantRowRfCore {
         const size_t row_off = (size_t)m * (size_t)k_dim;
 
         quant_b256_detail::RfRegSlot<RR> slots[kMaxSpg];
-        float t = 0.0f;
+        uint t = 0u; // bits of max |v|
         quant_b256_detail::static_for<0u, kMaxSpg>([&](qs_u32 j) __attribute__((always_inline)) {
             const qs_u32 seg = sgi + j * nsg;
             if (j * nsg < nseg && seg < nseg) {
@@ -532,16 +508,18 @@ struct QuantRowRfCore {
         const qs_u32 active_nsg = (nseg < nsg) ? nseg : nsg;
         threadgroup float* red = reinterpret_cast<threadgroup float*>(tg_smem);
         if (sgi < active_nsg) {
-            const float sg_max = (kPostScale == 1.0f) ? metal::simd_max(t) : (metal::simd_max(t) * kPostScale);
+            const float sg_abs = qs_simd_absmax_f32(t);
+            const float sg_max = (kPostScale == 1.0f) ? sg_abs : (sg_abs * kPostScale);
             if (lane == 0u) red[sgi] = sg_max;
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         if (sgi >= active_nsg) return;
 
-        float a_row = 0.0f;
+        uint row_bits = 0u;
         quant_b256_detail::static_for<0u, kMaxNsg>([&](qs_u32 i) __attribute__((always_inline)) {
-            if (i < active_nsg) a_row = metal::max(a_row, red[i]);
+            if (i < active_nsg) row_bits = qs_absmax_bits_f32(row_bits, red[i]);
         });
+        const float a_row = as_type<float>(row_bits);
         // QuantRowRfCore symmetric scale
         const ::qs_fwht::ScaleInv sc_row = ::qs_fwht::compute_quant_scale(a_row, FLOOR_S, kPostScale);
         const float s_row = sc_row.sv;
