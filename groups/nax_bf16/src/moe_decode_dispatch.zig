@@ -164,6 +164,10 @@ fn paramsSlot(comptime root: fusion.tree.Root) u32 {
     return comptime fusion.params.deriveRootAbiLayout(root, .metal).params_buffer_index;
 }
 
+fn checkAlign(t: Tensor, align_bytes: usize) DispatchError!void {
+    if ((t.byteOffset() % align_bytes) != 0) return error.UnalignedBuffer;
+}
+
 fn checkNoAlias(out_t: Tensor, out_bytes: usize, inputs: []const ?Tensor) DispatchError!void {
     const o_lo = out_t.byteOffset();
     const o_hi = o_lo + out_bytes;
@@ -311,6 +315,7 @@ const GateUpDims = struct {
     topk: u32,
     num_experts: u32,
     total_blocks: u32,
+    grid_y: u32,
 };
 
 fn validateGateUpDims(
@@ -391,7 +396,11 @@ fn validateGateUpDims(
         },
     }
 
-    const total_blocks: u32 = (s.topk * s.ni_dim) / GU_ROWS + (if (folded) (1 + s.ns_dim / GU_ROWS) else 0);
+    const routed_blocks: u32 = (s.topk * s.ni_dim) / GU_ROWS;
+    const shared_blocks: u32 = if (folded) (1 + s.ns_dim / GU_ROWS) else 0;
+    const shared_row_tiles: u32 = if (m == 1) 1 else (m + 3) / 4;
+    const total_blocks: u32 = routed_blocks + shared_blocks;
+    const grid_y: u32 = shared_blocks * shared_row_tiles + routed_blocks * m;
     return .{
         .dims = .{
             .m = m,
@@ -401,6 +410,7 @@ fn validateGateUpDims(
             .topk = s.topk,
             .num_experts = s.num_experts,
             .total_blocks = total_blocks,
+            .grid_y = grid_y,
         },
         .elems = elems,
     };
@@ -465,7 +475,7 @@ fn encodeGateUpRoot(
         .topk = v.dims.topk,
         .num_experts = v.dims.num_experts,
     };
-    const grid: [3]u32 = .{ 1, v.dims.total_blocks * v.dims.m, 1 };
+    const grid: [3]u32 = .{ 1, v.dims.grid_y, 1 };
     const tg: [3]u32 = .{ 32, GU_NSG, 1 };
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
@@ -562,6 +572,41 @@ fn validateGateUpSpec(spec: GateUpSpec) DispatchError!struct {
         .ns_dim = spec.ns_dim,
         .topk = spec.topk,
     });
+    // Fail-closed vector-load byte-offset alignment checks matching `MlxAffineMoeDecodeGateUpCore`
+    // and `MlxAffineLoaderImpl` (`K >= 512 && K % 512 == 0` guarantees 16B/8B row strides for M > 1):
+    //   - `x_in`: 16B (`uint4` in `qmv_load_vector<VPT, true>`, `vec<bfloat,4>` in `Bf16Split8GateLoader`)
+    //   - `w_q`, `sg_w_q`, `su_w_q`, `g_w_q`: 8B (`uint2` in `qmv_qdot` / `qmv_qdot_m4`)
+    //   - `g_w`: 8B (`vec<bfloat,4>` in `Bf16Split8GateLoader`)
+    //   - `rhs`: 4B; `scales`/`biases`/`y_out`: 2B (scalar loads/stores)
+    try checkAlign(spec.x_in, 16);
+    try checkAlign(spec.rhs, 4);
+    try checkAlign(spec.routed_gu.w_q, 8);
+    try checkAlign(spec.routed_gu.scales, 2);
+    try checkAlign(spec.routed_gu.biases, 2);
+    try checkAlign(spec.y_out, 2);
+    switch (spec.shared) {
+        .folded_q8g128_gate_q8g64 => |sh| {
+            try checkAlign(sh.shared_gate.w_q, 8);
+            try checkAlign(sh.shared_gate.scales, 2);
+            try checkAlign(sh.shared_gate.biases, 2);
+            try checkAlign(sh.shared_up.w_q, 8);
+            try checkAlign(sh.shared_up.scales, 2);
+            try checkAlign(sh.shared_up.biases, 2);
+            try checkAlign(sh.shared_expert_gate.w_q, 8);
+            try checkAlign(sh.shared_expert_gate.scales, 2);
+            try checkAlign(sh.shared_expert_gate.biases, 2);
+        },
+        .folded_q8g128_gate_bf16 => |sh| {
+            try checkAlign(sh.shared_gate.w_q, 8);
+            try checkAlign(sh.shared_gate.scales, 2);
+            try checkAlign(sh.shared_gate.biases, 2);
+            try checkAlign(sh.shared_up.w_q, 8);
+            try checkAlign(sh.shared_up.scales, 2);
+            try checkAlign(sh.shared_up.biases, 2);
+            try checkAlign(sh.shared_expert_gate_bf16, 8);
+        },
+        .external => {},
+    }
     return .{ .variant = variant, .validated = v };
 }
 
@@ -843,13 +888,40 @@ fn validateDownSpec(spec: DownCombineSpec) DispatchError!op_contract.Validated(R
             });
         },
     }
-    return op_contract.validate(&DOWN_CONTRACT, .metal, &facts, .{
+    const v = try op_contract.validate(&DOWN_CONTRACT, .metal, &facts, .{
         .folded = folded,
         .num_experts = spec.num_experts,
         .ni_dim = spec.ni_dim,
         .ns_dim = spec.ns_dim,
         .topk = spec.topk,
     });
+    // Fail-closed vector-load byte-offset alignment checks matching `MlxAffineMoeDecodeDownCombineCore`:
+    //   - `x_in`: 16B when `X_AL16 == true` (`!folded` or `M == 1` -> `uint4`; row/slot strides are
+    //     multiples of 128B because `K % 64 == 0`), 2B when `folded && M > 1` (`packed_ushort4`).
+    //   - `w_q`: 8B when `routed_fast` (`ni_dim % 512 == 0` -> `uint2`), 4B when `gen` (`uint`).
+    //   - `sd_w_q`: 8B (`uint2`, `ns_dim % 256 == 0` guarantees 8B row stride).
+    //   - `rhs`: 4B; `scores`/`scales`/`biases`/`sh_in`/`sg_logit`/`y_out`: 2B.
+    const x_align: usize = if (!folded or v.dims.m == 1) 16 else 2;
+    const wq_align: usize = if ((spec.ni_dim % 512) == 0) 8 else 4;
+    try checkAlign(spec.x_in, x_align);
+    try checkAlign(spec.rhs, 4);
+    try checkAlign(spec.scores, 2);
+    try checkAlign(spec.routed_dn.w_q, wq_align);
+    try checkAlign(spec.routed_dn.scales, 2);
+    try checkAlign(spec.routed_dn.biases, 2);
+    try checkAlign(spec.y_out, 2);
+    switch (spec.shared) {
+        .folded_q8g128 => |sd| {
+            try checkAlign(sd.w_q, 8);
+            try checkAlign(sd.scales, 2);
+            try checkAlign(sd.biases, 2);
+        },
+        .external => |ext| {
+            try checkAlign(ext.sh_in, 2);
+            try checkAlign(ext.sg_logit, 2);
+        },
+    }
+    return v;
 }
 
 pub fn encodeDownCombineWithPso(
@@ -906,8 +978,12 @@ comptime {
 
 // ── Host Contract Unit Tests ──
 
+fn dummyTensorOff(buf_id: usize, byte_offset: usize, shape: []const i32, dt: qs.DType) Tensor {
+    return Tensor.initContiguous(@ptrFromInt(buf_id * 0x10000), byte_offset, null, shape, dt) catch unreachable;
+}
+
 fn dummyTensor(buf_id: usize, shape: []const i32, dt: qs.DType) Tensor {
-    return Tensor.initContiguous(@ptrFromInt(buf_id * 0x10000), 0, null, shape, dt) catch unreachable;
+    return dummyTensorOff(buf_id, 0, shape, dt);
 }
 
 test "host: moe_decode_dispatch valid plans and fail-closed refusals (M=1..16)" {
@@ -1050,4 +1126,167 @@ test "host: moe_decode_dispatch valid plans and fail-closed refusals (M=1..16)" 
         .ns_dim = NS,
         .topk = 6,
     }));
+
+    // Fail-closed vector-load byte-offset alignment refusals (one per checked argument):
+    // GateUp: x_in (16B), routed w_q (8B), sg_w_q (8B), su_w_q (8B), g_w_q (8B), g_w (8B).
+    {
+        const x_bad = dummyTensorOff(20, 8, &.{ 1, @intCast(H) }, .bfloat16);
+        const wgu_bad = dummyTensorOff(1, 4, &.{ @intCast(E), @intCast(2 * NI), @intCast(H / 8) }, .uint32);
+        const sg_bad = dummyTensorOff(4, 4, &.{ @intCast(NS), @intCast(H / 4) }, .uint32);
+        const su_bad = dummyTensorOff(7, 4, &.{ @intCast(NS), @intCast(H / 4) }, .uint32);
+        const gq_bad = dummyTensorOff(10, 4, &.{ 1, @intCast(H / 4) }, .uint32);
+        const gw_bad = dummyTensorOff(13, 4, &.{ 1, @intCast(H) }, .bfloat16);
+
+        const base_q8: GateUpSpec = .{
+            .x_in = x1,
+            .rhs = rhs1,
+            .routed_gu = .{ .w_q = w_gu_q, .scales = w_gu_s, .biases = w_gu_b },
+            .shared = .{ .folded_q8g128_gate_q8g64 = .{
+                .shared_gate = .{ .w_q = sg_q, .scales = sg_s, .biases = sg_b },
+                .shared_up = .{ .w_q = su_q, .scales = su_s, .biases = su_b },
+                .shared_expert_gate = .{ .w_q = g_q, .scales = g_s, .biases = g_b },
+            } },
+            .y_out = h1,
+            .num_experts = E,
+            .ni_dim = NI,
+            .ns_dim = NS,
+            .topk = TOPK,
+        };
+        var s = base_q8;
+        s.x_in = x_bad;
+        try std.testing.expectError(error.UnalignedBuffer, validateGateUpSpec(s));
+
+        s = base_q8;
+        s.routed_gu.w_q = wgu_bad;
+        try std.testing.expectError(error.UnalignedBuffer, validateGateUpSpec(s));
+
+        s = base_q8;
+        s.shared.folded_q8g128_gate_q8g64.shared_gate.w_q = sg_bad;
+        try std.testing.expectError(error.UnalignedBuffer, validateGateUpSpec(s));
+
+        s = base_q8;
+        s.shared.folded_q8g128_gate_q8g64.shared_up.w_q = su_bad;
+        try std.testing.expectError(error.UnalignedBuffer, validateGateUpSpec(s));
+
+        s = base_q8;
+        s.shared.folded_q8g128_gate_q8g64.shared_expert_gate.w_q = gq_bad;
+        try std.testing.expectError(error.UnalignedBuffer, validateGateUpSpec(s));
+
+        try std.testing.expectError(error.UnalignedBuffer, validateGateUpSpec(.{
+            .x_in = x1,
+            .rhs = rhs1,
+            .routed_gu = .{ .w_q = w_gu_q, .scales = w_gu_s, .biases = w_gu_b },
+            .shared = .{ .folded_q8g128_gate_bf16 = .{
+                .shared_gate = .{ .w_q = sg_q, .scales = sg_s, .biases = sg_b },
+                .shared_up = .{ .w_q = su_q, .scales = su_s, .biases = su_b },
+                .shared_expert_gate_bf16 = gw_bad,
+            } },
+            .y_out = h1,
+            .num_experts = E,
+            .ni_dim = NI,
+            .ns_dim = NS,
+            .topk = TOPK,
+        }));
+    }
+
+    // DownCombine: x_in (16B at M=1 folded and M=4 external; 2B accepted at M=4 folded),
+    // routed_dn.w_q (8B fast; 4B accepted for gen ni=384), sd_w_q (8B).
+    {
+        const sc1 = dummyTensor(22, &.{TOPK}, .bfloat16);
+        const y1 = dummyTensor(24, &.{ 1, @intCast(H) }, .bfloat16);
+        const h1_bad = dummyTensorOff(23, 8, &.{ 1, @intCast(scratchStride(TOPK, NI, NS, true)) }, .bfloat16);
+        const wdn_bad = dummyTensorOff(14, 4, &.{ @intCast(E), @intCast(H), @intCast(NI / 8) }, .uint32);
+        const sd_bad = dummyTensorOff(17, 4, &.{ @intCast(H), @intCast(NS / 4) }, .uint32);
+
+        const base_dn1: DownCombineSpec = .{
+            .x_in = h1,
+            .rhs = rhs1,
+            .scores = sc1,
+            .routed_dn = .{ .w_q = w_dn_q, .scales = w_dn_s, .biases = w_dn_b },
+            .shared = .{ .folded_q8g128 = .{ .w_q = sd_q, .scales = sd_s, .biases = sd_b } },
+            .y_out = y1,
+            .num_experts = E,
+            .ni_dim = NI,
+            .ns_dim = NS,
+            .topk = TOPK,
+        };
+        var d = base_dn1;
+        d.x_in = h1_bad;
+        try std.testing.expectError(error.UnalignedBuffer, validateDownSpec(d));
+
+        d = base_dn1;
+        d.routed_dn.w_q = wdn_bad;
+        try std.testing.expectError(error.UnalignedBuffer, validateDownSpec(d));
+
+        d = base_dn1;
+        d.shared.folded_q8g128.w_q = sd_bad;
+        try std.testing.expectError(error.UnalignedBuffer, validateDownSpec(d));
+
+        // External shared M=4: X_AL16=true -> 8B offset on x_in MUST fail with UnalignedBuffer.
+        const rhs4 = dummyTensor(21, &.{4 * TOPK}, .uint32);
+        const sc4 = dummyTensor(22, &.{4 * TOPK}, .bfloat16);
+        const y4 = dummyTensor(24, &.{ 4, @intCast(H) }, .bfloat16);
+        const h4_ext_bad = dummyTensorOff(23, 8, &.{ 4, @intCast(scratchStride(TOPK, NI, 0, false)) }, .bfloat16);
+        const sh4 = dummyTensor(25, &.{ 4, @intCast(H) }, .bfloat16);
+        const sg4 = dummyTensor(26, &.{4}, .bfloat16);
+        try std.testing.expectError(error.UnalignedBuffer, validateDownSpec(.{
+            .x_in = h4_ext_bad,
+            .rhs = rhs4,
+            .scores = sc4,
+            .routed_dn = .{ .w_q = w_dn_q, .scales = w_dn_s, .biases = w_dn_b },
+            .shared = .{ .external = .{ .sh_in = sh4, .sg_logit = sg4 } },
+            .y_out = y4,
+            .num_experts = E,
+            .ni_dim = NI,
+            .ns_dim = 0,
+            .topk = TOPK,
+        }));
+
+        // Folded M=4: X_AL16=false (`packed_ushort4`) -> 2B offset on x_in IS accepted.
+        const h4_fold_2b = dummyTensorOff(23, 2, &.{ 4, @intCast(scratchStride(TOPK, NI, NS, true)) }, .bfloat16);
+        _ = try validateDownSpec(.{
+            .x_in = h4_fold_2b,
+            .rhs = rhs4,
+            .scores = sc4,
+            .routed_dn = .{ .w_q = w_dn_q, .scales = w_dn_s, .biases = w_dn_b },
+            .shared = .{ .folded_q8g128 = .{ .w_q = sd_q, .scales = sd_s, .biases = sd_b } },
+            .y_out = y4,
+            .num_experts = E,
+            .ni_dim = NI,
+            .ns_dim = NS,
+            .topk = TOPK,
+        });
+
+        // Gen path (`ni_dim = 384`, `routed_fast = false`, `uint` 4B load): 4B offset on w_q accepted, 2B refused.
+        const NI_GEN: u32 = 384;
+        const h1_gen = dummyTensor(23, &.{ 1, @intCast(scratchStride(TOPK, NI_GEN, NS, true)) }, .bfloat16);
+        const wdn_gen_4b = dummyTensorOff(14, 4, &.{ @intCast(E), @intCast(H), @intCast(NI_GEN / 8) }, .uint32);
+        const wdn_gen_2b = dummyTensorOff(14, 2, &.{ @intCast(E), @intCast(H), @intCast(NI_GEN / 8) }, .uint32);
+        const wdn_gen_s = dummyTensor(15, &.{ @intCast(E), @intCast(H), @intCast(NI_GEN / 64) }, .bfloat16);
+        const wdn_gen_b = dummyTensor(16, &.{ @intCast(E), @intCast(H), @intCast(NI_GEN / 64) }, .bfloat16);
+        _ = try validateDownSpec(.{
+            .x_in = h1_gen,
+            .rhs = rhs1,
+            .scores = sc1,
+            .routed_dn = .{ .w_q = wdn_gen_4b, .scales = wdn_gen_s, .biases = wdn_gen_b },
+            .shared = .{ .folded_q8g128 = .{ .w_q = sd_q, .scales = sd_s, .biases = sd_b } },
+            .y_out = y1,
+            .num_experts = E,
+            .ni_dim = NI_GEN,
+            .ns_dim = NS,
+            .topk = TOPK,
+        });
+        try std.testing.expectError(error.UnalignedBuffer, validateDownSpec(.{
+            .x_in = h1_gen,
+            .rhs = rhs1,
+            .scores = sc1,
+            .routed_dn = .{ .w_q = wdn_gen_2b, .scales = wdn_gen_s, .biases = wdn_gen_b },
+            .shared = .{ .folded_q8g128 = .{ .w_q = sd_q, .scales = sd_s, .biases = sd_b } },
+            .y_out = y1,
+            .num_experts = E,
+            .ni_dim = NI_GEN,
+            .ns_dim = NS,
+            .topk = TOPK,
+        }));
+    }
 }

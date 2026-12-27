@@ -123,15 +123,15 @@ struct MlxAffineLoaderImpl {
         float4 v3;
     };
 
-    static QS_DEVICE QS_FORCEINLINE void qmv_load_chunk4(
-        const device bfloat* x,
+    static QS_DEVICE QS_FORCEINLINE void qmv_unpack_chunk4(
+        metal::vec<bfloat, 4> xb,
         thread float4& v,
         thread float& sum
     ) {
-        const float x0 = float(x[0]);
-        const float x1 = float(x[1]);
-        const float x2 = float(x[2]);
-        const float x3 = float(x[3]);
+        const float x0 = float(xb[0]);
+        const float x1 = float(xb[1]);
+        const float x2 = float(xb[2]);
+        const float x3 = float(xb[3]);
         if constexpr (BITS == 4u) {
             sum += x0 + x1 + x2 + x3;
             v = float4(x0, x1 / 16.0f, x2 / 256.0f, x3 / 4096.0f);
@@ -144,41 +144,64 @@ struct MlxAffineLoaderImpl {
         }
     }
 
-    template <int VPT>
+    template <int VPT, bool X_AL16 = true>
     static QS_DEVICE QS_FORCEINLINE float qmv_load_vector(
         const device bfloat* x,
         thread QmvVec& xv
     ) {
         QS_STATIC_ASSERT(VPT == 4 || VPT == 8 || VPT == 16, "qmv_load_vector supports VPT in {4, 8, 16}");
         float sum = 0.0f;
-        qmv_load_chunk4(x, xv.v0, sum);
-        if constexpr (VPT >= 8) {
-            qmv_load_chunk4(x + 4, xv.v1, sum);
-        }
-        if constexpr (VPT >= 16) {
-            qmv_load_chunk4(x + 8, xv.v2, sum);
-            qmv_load_chunk4(x + 12, xv.v3, sum);
+        if constexpr (X_AL16) {
+            if constexpr (VPT == 16) {
+                const uint4 r0 = *reinterpret_cast<const device uint4*>(x);
+                const uint4 r1 = *reinterpret_cast<const device uint4*>(x + 8);
+                qmv_unpack_chunk4(as_type<metal::vec<bfloat, 4>>(r0.xy), xv.v0, sum);
+                qmv_unpack_chunk4(as_type<metal::vec<bfloat, 4>>(r0.zw), xv.v1, sum);
+                qmv_unpack_chunk4(as_type<metal::vec<bfloat, 4>>(r1.xy), xv.v2, sum);
+                qmv_unpack_chunk4(as_type<metal::vec<bfloat, 4>>(r1.zw), xv.v3, sum);
+            } else if constexpr (VPT == 8) {
+                const uint4 r0 = *reinterpret_cast<const device uint4*>(x);
+                qmv_unpack_chunk4(as_type<metal::vec<bfloat, 4>>(r0.xy), xv.v0, sum);
+                qmv_unpack_chunk4(as_type<metal::vec<bfloat, 4>>(r0.zw), xv.v1, sum);
+            } else {
+                const metal::vec<bfloat, 4> r0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x);
+                qmv_unpack_chunk4(r0, xv.v0, sum);
+            }
+        } else {
+            // 2-byte aligned 64-bit packed loads (safe for odd row strides like TOPK*K + KS + 1).
+            const device packed_ushort4* xp = reinterpret_cast<const device packed_ushort4*>(x);
+            qmv_unpack_chunk4(as_type<metal::vec<bfloat, 4>>(ushort4(xp[0])), xv.v0, sum);
+            if constexpr (VPT >= 8) {
+                qmv_unpack_chunk4(as_type<metal::vec<bfloat, 4>>(ushort4(xp[1])), xv.v1, sum);
+            }
+            if constexpr (VPT >= 16) {
+                qmv_unpack_chunk4(as_type<metal::vec<bfloat, 4>>(ushort4(xp[2])), xv.v2, sum);
+                qmv_unpack_chunk4(as_type<metal::vec<bfloat, 4>>(ushort4(xp[3])), xv.v3, sum);
+            }
         }
         return sum;
     }
 
-    static QS_DEVICE QS_FORCEINLINE void qmv_qdot_chunk4(
-        const device uint8_t* w,
+    static QS_DEVICE QS_FORCEINLINE void qmv_qdot_chunk4_u16(
+        uint16_t w0,
         float4 v,
         thread float& accum
     ) {
-        if constexpr (BITS == 4u) {
-            const uint16_t w0 = *reinterpret_cast<const device uint16_t*>(w);
-            accum += (v.x * (w0 & 0x000fu) +
-                      v.y * (w0 & 0x00f0u) +
-                      v.z * (w0 & 0x0f00u) +
-                      v.w * (w0 & 0xf000u));
-        } else if constexpr (BITS == 8u) {
-            accum += v.x * w[0];
-            accum += v.y * w[1];
-            accum += v.z * w[2];
-            accum += v.w * w[3];
-        }
+        accum += (v.x * (w0 & 0x000fu) +
+                  v.y * (w0 & 0x00f0u) +
+                  v.z * (w0 & 0x0f00u) +
+                  v.w * (w0 & 0xf000u));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void qmv_qdot_chunk4_u8(
+        uchar4 c,
+        float4 v,
+        thread float& accum
+    ) {
+        accum += v.x * float(c.x);
+        accum += v.y * float(c.y);
+        accum += v.z * float(c.z);
+        accum += v.w * float(c.w);
     }
 
     template <int VPT>
@@ -189,17 +212,61 @@ struct MlxAffineLoaderImpl {
         float bias,
         float sum
     ) {
-        constexpr int CHUNK_BYTES = (BITS == 4u) ? 2 : 4;
         float accum = 0.0f;
-        qmv_qdot_chunk4(w, xv.v0, accum);
-        if constexpr (VPT >= 8) {
-            qmv_qdot_chunk4(w + CHUNK_BYTES, xv.v1, accum);
-        }
-        if constexpr (VPT >= 16) {
-            qmv_qdot_chunk4(w + 2 * CHUNK_BYTES, xv.v2, accum);
-            qmv_qdot_chunk4(w + 3 * CHUNK_BYTES, xv.v3, accum);
+        if constexpr (BITS == 4u) {
+            if constexpr (VPT == 16) {
+                const uint2 w2 = *reinterpret_cast<const device uint2*>(w);
+                const ushort4 ws = as_type<ushort4>(w2);
+                qmv_qdot_chunk4_u16(ws[0], xv.v0, accum);
+                qmv_qdot_chunk4_u16(ws[1], xv.v1, accum);
+                qmv_qdot_chunk4_u16(ws[2], xv.v2, accum);
+                qmv_qdot_chunk4_u16(ws[3], xv.v3, accum);
+            } else if constexpr (VPT == 8) {
+                const uint w1 = *reinterpret_cast<const device uint*>(w);
+                const ushort2 ws = as_type<ushort2>(w1);
+                qmv_qdot_chunk4_u16(ws[0], xv.v0, accum);
+                qmv_qdot_chunk4_u16(ws[1], xv.v1, accum);
+            } else {
+                const uint16_t w0 = *reinterpret_cast<const device uint16_t*>(w);
+                qmv_qdot_chunk4_u16(w0, xv.v0, accum);
+            }
+        } else if constexpr (BITS == 8u) {
+            if constexpr (VPT == 8) {
+                const uint2 w2 = *reinterpret_cast<const device uint2*>(w);
+                qmv_qdot_chunk4_u8(as_type<uchar4>(w2.x), xv.v0, accum);
+                qmv_qdot_chunk4_u8(as_type<uchar4>(w2.y), xv.v1, accum);
+            } else {
+                const uint w1 = *reinterpret_cast<const device uint*>(w);
+                qmv_qdot_chunk4_u8(as_type<uchar4>(w1), xv.v0, accum);
+            }
         }
         return scale * accum + sum * bias;
+    }
+
+    template <int VPT>
+    static QS_DEVICE QS_FORCEINLINE void qmv_qdot_m4(
+        const device uint8_t* w,
+        float scale,
+        float bias,
+        const thread QmvVec& x0, float s0, thread float& r0,
+        const thread QmvVec& x1, float s1, thread float& r1,
+        const thread QmvVec& x2, float s2, thread float& r2,
+        const thread QmvVec& x3, float s3, thread float& r3
+    ) {
+        if constexpr (BITS == 8u && VPT == 8) {
+            const uint2 w2 = *reinterpret_cast<const device uint2*>(w);
+            const uchar4 c0 = as_type<uchar4>(w2.x);
+            const uchar4 c1 = as_type<uchar4>(w2.y);
+            float a0 = 0.0f; qmv_qdot_chunk4_u8(c0, x0.v0, a0); qmv_qdot_chunk4_u8(c1, x0.v1, a0); r0 += scale * a0 + s0 * bias;
+            float a1 = 0.0f; qmv_qdot_chunk4_u8(c0, x1.v0, a1); qmv_qdot_chunk4_u8(c1, x1.v1, a1); r1 += scale * a1 + s1 * bias;
+            float a2 = 0.0f; qmv_qdot_chunk4_u8(c0, x2.v0, a2); qmv_qdot_chunk4_u8(c1, x2.v1, a2); r2 += scale * a2 + s2 * bias;
+            float a3 = 0.0f; qmv_qdot_chunk4_u8(c0, x3.v0, a3); qmv_qdot_chunk4_u8(c1, x3.v1, a3); r3 += scale * a3 + s3 * bias;
+        } else {
+            r0 += qmv_qdot<VPT>(w, x0, scale, bias, s0);
+            r1 += qmv_qdot<VPT>(w, x1, scale, bias, s1);
+            r2 += qmv_qdot<VPT>(w, x2, scale, bias, s2);
+            r3 += qmv_qdot<VPT>(w, x3, scale, bias, s3);
+        }
     }
 
     template <int VPT, int NA, int NB>
@@ -244,7 +311,7 @@ struct MlxAffineLoaderImpl {
         }
     }
 
-    template <bool FAST, int NA, int NB>
+    template <bool FAST, int NA, int NB, bool X_AL16 = true>
     static QS_DEVICE QS_FORCEINLINE float4 qmv_rows(
         const device uint8_t* wa,
         const device bfloat* sa,
@@ -266,13 +333,17 @@ struct MlxAffineLoaderImpl {
         constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;
         constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;
         constexpr int BLOCK_SIZE = VALUES_PER_THREAD * 32;
-        constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;
+        constexpr uint GS_SHIFT = (GROUP_SIZE == 32u) ? 5u : ((GROUP_SIZE == 64u) ? 6u : 7u);
+        constexpr uint VPT_SHIFT = (VALUES_PER_THREAD == 4) ? 2u : ((VALUES_PER_THREAD == 8) ? 3u : 4u);
+        constexpr uint SCALE_SHIFT = GS_SHIFT - VPT_SHIFT;
         QS_STATIC_ASSERT((GS % VALUES_PER_THREAD) == 0, "GROUP_SIZE must be divisible by VALUES_PER_THREAD");
 
-        const size_t in_vec_size_w = static_cast<size_t>(K) * static_cast<size_t>(BYTES_PER_PACK) / static_cast<size_t>(PACK_FACTOR);
-        const size_t in_vec_size_g = static_cast<size_t>(K) / static_cast<size_t>(GS);
+        const size_t in_vec_size_w = (BITS == 4u)
+            ? (static_cast<size_t>(uint(K)) >> 1u)
+            : static_cast<size_t>(uint(K));
+        const size_t in_vec_size_g = static_cast<size_t>(uint(K) >> GS_SHIFT);
         const size_t lane_w = static_cast<size_t>(simd_lid) * static_cast<size_t>(PACKS_PER_THREAD * BYTES_PER_PACK);
-        const size_t lane_g = static_cast<size_t>(simd_lid) / static_cast<size_t>(SCALE_STEP_PER_THREAD);
+        const size_t lane_g = static_cast<size_t>(simd_lid >> SCALE_SHIFT);
 
         wa += row_a * in_vec_size_w + lane_w;
         sa += row_a * in_vec_size_g + lane_g;
@@ -293,7 +364,7 @@ struct MlxAffineLoaderImpl {
         const int full_limit = FAST ? K : (K - BLOCK_SIZE + 1);
         for (; k < full_limit; k += BLOCK_SIZE) {
             QmvVec xv;
-            const float sum = qmv_load_vector<VALUES_PER_THREAD>(x, xv);
+            const float sum = qmv_load_vector<VALUES_PER_THREAD, X_AL16>(x, xv);
             qmv_step_rows<VALUES_PER_THREAD, NA, NB>(
                 wa, sa, ba, wb, sb, bb, in_vec_size_w, in_vec_size_g, xv, sum, r0, r1, r2, r3
             );
@@ -310,7 +381,7 @@ struct MlxAffineLoaderImpl {
         if constexpr (!FAST) {
             if (k < K && static_cast<int>(simd_lid) * VALUES_PER_THREAD < (K - k)) {
                 QmvVec xv;
-                const float sum = qmv_load_vector<VALUES_PER_THREAD>(x, xv);
+                const float sum = qmv_load_vector<VALUES_PER_THREAD, X_AL16>(x, xv);
                 qmv_step_rows<VALUES_PER_THREAD, NA, NB>(
                     wa, sa, ba, wb, sb, bb, in_vec_size_w, in_vec_size_g, xv, sum, r0, r1, r2, r3
                 );
@@ -321,6 +392,101 @@ struct MlxAffineLoaderImpl {
         if constexpr (NA + NB >= 3) r2 = metal::simd_sum(r2);
         if constexpr (NA + NB >= 4) r3 = metal::simd_sum(r3);
         return float4(r0, r1, r2, r3);
+    }
+
+    // Multi-row (up to 4 rows) weight-amortized QMV for shared expert gate+up (NA=2, NB=2)
+    // and shared gate (NA=1, NB=0). Loads each weight tile ONCE and applies to 4 rows.
+    template <bool FAST, int NA, int NB>
+    static QS_DEVICE QS_FORCEINLINE void qmv_rows_m4(
+        const device uint8_t* wa,
+        const device bfloat* sa,
+        const device bfloat* ba,
+        size_t row_a,
+        const device uint8_t* wb,
+        const device bfloat* sb,
+        const device bfloat* bb,
+        size_t row_b,
+        const device bfloat* x0_p,
+        const device bfloat* x1_p,
+        const device bfloat* x2_p,
+        const device bfloat* x3_p,
+        int K,
+        uint simd_lid,
+        thread float4& out0,
+        thread float4& out1,
+        thread float4& out2,
+        thread float4& out3
+    ) {
+        QS_STATIC_ASSERT(BITS == 8u && FAST, "qmv_rows_m4 serves FAST Q8 shared expert");
+        QS_STATIC_ASSERT((NA == 2 && NB == 2) || (NA == 1 && NB == 0), "qmv_rows_m4 supports (2,2) and (1,0)");
+        constexpr int PACK_FACTOR = static_cast<int>(pack_factor_32);
+        constexpr int BYTES_PER_PACK = static_cast<int>(bytes_per_pack_32);
+        constexpr int GS = static_cast<int>(GROUP_SIZE);
+        constexpr int VALUES_PER_THREAD = PACK_FACTOR * 2;
+        constexpr int BLOCK_SIZE = VALUES_PER_THREAD * 32;
+        constexpr uint GS_SHIFT = (GROUP_SIZE == 32u) ? 5u : ((GROUP_SIZE == 64u) ? 6u : 7u);
+        constexpr uint VPT_SHIFT = (VALUES_PER_THREAD == 4) ? 2u : ((VALUES_PER_THREAD == 8) ? 3u : 4u);
+        constexpr uint SCALE_SHIFT = GS_SHIFT - VPT_SHIFT;
+
+        const size_t in_vec_size_w = static_cast<size_t>(uint(K));
+        const size_t in_vec_size_g = static_cast<size_t>(uint(K) >> GS_SHIFT);
+        const size_t lane_w = static_cast<size_t>(simd_lid) * static_cast<size_t>(2 * BYTES_PER_PACK);
+        const size_t lane_g = static_cast<size_t>(simd_lid >> SCALE_SHIFT);
+        const size_t lane_x = static_cast<size_t>(simd_lid) * static_cast<size_t>(VALUES_PER_THREAD);
+
+        wa += row_a * in_vec_size_w + lane_w;
+        sa += row_a * in_vec_size_g + lane_g;
+        ba += row_a * in_vec_size_g + lane_g;
+        if constexpr (NB > 0) {
+            wb += row_b * in_vec_size_w + lane_w;
+            sb += row_b * in_vec_size_g + lane_g;
+            bb += row_b * in_vec_size_g + lane_g;
+        }
+        x0_p += lane_x; x1_p += lane_x; x2_p += lane_x; x3_p += lane_x;
+
+        float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;
+        float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
+        float b00 = 0.0f, b01 = 0.0f, b02 = 0.0f, b03 = 0.0f;
+        float b10 = 0.0f, b11 = 0.0f, b12 = 0.0f, b13 = 0.0f;
+
+        for (int k = 0; k < K; k += BLOCK_SIZE) {
+            QmvVec xv0, xv1, xv2, xv3;
+            const float s0 = qmv_load_vector<VALUES_PER_THREAD, true>(x0_p, xv0);
+            const float s1 = qmv_load_vector<VALUES_PER_THREAD, true>(x1_p, xv1);
+            const float s2 = qmv_load_vector<VALUES_PER_THREAD, true>(x2_p, xv2);
+            const float s3 = qmv_load_vector<VALUES_PER_THREAD, true>(x3_p, xv3);
+            qmv_qdot_m4<VALUES_PER_THREAD>(wa, float(sa[0]), float(ba[0]), xv0, s0, a00, xv1, s1, a01, xv2, s2, a02, xv3, s3, a03);
+            if constexpr (NA >= 2) {
+                qmv_qdot_m4<VALUES_PER_THREAD>(wa + in_vec_size_w, float(sa[in_vec_size_g]), float(ba[in_vec_size_g]), xv0, s0, a10, xv1, s1, a11, xv2, s2, a12, xv3, s3, a13);
+            }
+            if constexpr (NB >= 1) {
+                qmv_qdot_m4<VALUES_PER_THREAD>(wb, float(sb[0]), float(bb[0]), xv0, s0, b00, xv1, s1, b01, xv2, s2, b02, xv3, s3, b03);
+            }
+            if constexpr (NB >= 2) {
+                qmv_qdot_m4<VALUES_PER_THREAD>(wb + in_vec_size_w, float(sb[in_vec_size_g]), float(bb[in_vec_size_g]), xv0, s0, b10, xv1, s1, b11, xv2, s2, b12, xv3, s3, b13);
+            }
+            wa += static_cast<size_t>(BLOCK_SIZE);
+            sa += static_cast<size_t>(BLOCK_SIZE / GS);
+            ba += static_cast<size_t>(BLOCK_SIZE / GS);
+            if constexpr (NB > 0) {
+                wb += static_cast<size_t>(BLOCK_SIZE);
+                sb += static_cast<size_t>(BLOCK_SIZE / GS);
+                bb += static_cast<size_t>(BLOCK_SIZE / GS);
+            }
+            x0_p += BLOCK_SIZE; x1_p += BLOCK_SIZE; x2_p += BLOCK_SIZE; x3_p += BLOCK_SIZE;
+        }
+
+        if constexpr (NA == 1 && NB == 0) {
+            out0 = float4(metal::simd_sum(a00), 0.0f, 0.0f, 0.0f);
+            out1 = float4(metal::simd_sum(a01), 0.0f, 0.0f, 0.0f);
+            out2 = float4(metal::simd_sum(a02), 0.0f, 0.0f, 0.0f);
+            out3 = float4(metal::simd_sum(a03), 0.0f, 0.0f, 0.0f);
+        } else {
+            out0 = float4(metal::simd_sum(a00), metal::simd_sum(a10), metal::simd_sum(b00), metal::simd_sum(b10));
+            out1 = float4(metal::simd_sum(a01), metal::simd_sum(a11), metal::simd_sum(b01), metal::simd_sum(b11));
+            out2 = float4(metal::simd_sum(a02), metal::simd_sum(a12), metal::simd_sum(b02), metal::simd_sum(b12));
+            out3 = float4(metal::simd_sum(a03), metal::simd_sum(a13), metal::simd_sum(b03), metal::simd_sum(b13));
+        }
     }
 #endif
 };
@@ -570,7 +736,7 @@ struct MlxAffineG64LoaderImpl {
     ) {                                                                                                \
         ImplT::dequant_pack16(w_u4, scale, bias, out_u4);                                              \
     }                                                                                                  \
-    template <bool FAST, int NA, int NB>                                                               \
+    template <bool FAST, int NA, int NB, bool X_AL16 = true>                                             \
     static QS_DEVICE QS_FORCEINLINE float4 qmv_rows(                                                   \
         const device uint8_t* wa,                                                                      \
         const device bfloat* sa,                                                                       \
@@ -584,7 +750,30 @@ struct MlxAffineG64LoaderImpl {
         int K,                                                                                         \
         uint simd_lid                                                                                  \
     ) {                                                                                                \
-        return ImplT::template qmv_rows<FAST, NA, NB>(wa, sa, ba, row_a, wb, sb, bb, row_b, x, K, simd_lid); \
+        return ImplT::template qmv_rows<FAST, NA, NB, X_AL16>(wa, sa, ba, row_a, wb, sb, bb, row_b, x, K, simd_lid); \
+    }                                                                                                  \
+    template <bool FAST, int NA, int NB>                                                               \
+    static QS_DEVICE QS_FORCEINLINE void qmv_rows_m4(                                                  \
+        const device uint8_t* wa,                                                                      \
+        const device bfloat* sa,                                                                       \
+        const device bfloat* ba,                                                                       \
+        size_t row_a,                                                                                  \
+        const device uint8_t* wb,                                                                      \
+        const device bfloat* sb,                                                                       \
+        const device bfloat* bb,                                                                       \
+        size_t row_b,                                                                                  \
+        const device bfloat* x0_p,                                                                     \
+        const device bfloat* x1_p,                                                                     \
+        const device bfloat* x2_p,                                                                     \
+        const device bfloat* x3_p,                                                                     \
+        int K,                                                                                         \
+        uint simd_lid,                                                                                 \
+        thread float4& out0,                                                                           \
+        thread float4& out1,                                                                           \
+        thread float4& out2,                                                                           \
+        thread float4& out3                                                                            \
+    ) {                                                                                                \
+        ImplT::template qmv_rows_m4<FAST, NA, NB>(wa, sa, ba, row_a, wb, sb, bb, row_b, x0_p, x1_p, x2_p, x3_p, K, simd_lid, out0, out1, out2, out3); \
     }
 
 #define QS_MLX_AFFINE_G64_METAL4_METHODS(ImplT)                                                        \

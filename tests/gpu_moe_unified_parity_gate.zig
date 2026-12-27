@@ -1237,12 +1237,13 @@ test "moe unified parity: HINT4L M=1 == served Hint4lDecode + M=2..16 verify For
                     verifyBf16AgainstF64Oracle(&mut_out, cpu_out, 2, 5e-3, 5e-4, "hint4l_m1_1bit_out_mutant"),
                 );
 
-                // Live GPU 1-bit weight mutant: flip 1 sign-class bit (`^= 0x08`) in a single packed
-                // HINT4L nibble of `w_dn` for active expert `inds[0]` at row `mut_idx`, re-run GPU S1+S2,
-                // assert independent CPU oracle catches it, then restore the byte cleanly.
+                // Live GPU 1-bit weight mutant: 1-bit nibble change (`^= 0x08` / `0x80`) in a single
+                // packed HINT4L nibble of `w_dn` for active expert `inds[0]` at row `mut_idx`, re-run
+                // GPU S1+S2, assert independent CPU oracle catches it, then restore the byte cleanly.
                 const e0: usize = inds_all.hostSlice(u32).?[0];
+                try std.testing.expect(e0 < E_TEST);
                 const w_dn_slice = w_dn.hostSlice(u8).?;
-                // Pick the k in 0..INTER with largest |act_routed[0, k]| so 1 nibble flip moves output clearly.
+                // Pick the k in 0..INTER with largest |act_routed[0, k]| so a 1-bit nibble change moves output clearly.
                 var best_k: usize = 0;
                 var best_abs: f64 = -1.0;
                 for (0..INTER) |k| {
@@ -1253,7 +1254,7 @@ test "moe unified parity: HINT4L M=1 == served Hint4lDecode + M=2..16 verify For
                     }
                 }
                 const mut_byte_idx = (e0 * H_DIM + mut_idx) * (INTER / 2) + (best_k >> 1);
-                const bit_mask: u8 = if ((best_k & 1) == 0) 0x08 else 0x80; // exact 1-bit nibble sign flip
+                const bit_mask: u8 = if ((best_k & 1) == 0) 0x08 else 0x80; // 1-bit nibble change
                 w_dn_slice[mut_byte_idx] ^= bit_mask;
                 defer w_dn_slice[mut_byte_idx] ^= bit_mask;
 
