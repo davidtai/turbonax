@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Package E F5b KGDAG graphs for `groups/nax_int8/` Q2-G64 LM Head (28 shipped caller-backed graphs):
-//!   - STEP 15 NAX (`Q2G64NaxSmallMCore` ext, 6 graphs): `{bn64,m128_bn64,bn128} x {nolse,lse}` (`M <= 1024`, 0 allocas)
-//!   - STEP 15 GEMV (`Q2G64GemvTop32Core` ext, 18 graphs): `{bm1..bm8,wide} x {nolse,lse}` (compile-time BM matching v1)
-//!   - STEP 17 (`Q2Top32RerankBlkCore` ext, 4 graphs): `f16_{greedy_k16,greedy_k32,topk_nolse,topk_lse}` (`0 allocas`, exact v1 SMEM)
+//! Package E F5b KGDAG graphs for `groups/nax_int8/` DeepSeek Q2-G64 LM Head (10 graphs):
+//!   - STEP 15 SIMT GEMV (`Q2G64GemvTop32Core` ext, 9 graphs): `{bm1..bm8,wide}_nolse`
+//!     (compile-time `BM` matching v1 `Q2_WIDE_M == 0/1`, `NEED_LSE == 0`)
+//!   - STEP 17 (`Q2Top32RerankBlkCore` ext, 1 graph): `f16_greedy_k32` (`0 allocas`, 2304 B SMEM)
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
@@ -120,7 +120,6 @@ fn makeSlots(comptime in_vt: c.ValueType, comptime out_vt: c.ValueType) tree.Map
 
 fn makeMapGraph(
     comptime id: []const u8,
-    comptime hdr: []const u8,
     comptime core_sym: []const u8,
     comptime loader_sym: []const u8,
     comptime store_sym: []const u8,
@@ -149,7 +148,7 @@ fn makeMapGraph(
                 .block_m = 1,
                 .block_k = 256,
                 .cpp_symbol = loader_sym,
-                .cpp_header = hdr,
+                .cpp_header = HDR_Q2_EXT,
             },
             refStub(id ++ "_loader"),
             METAL_ONLY,
@@ -173,7 +172,7 @@ fn makeMapGraph(
                 .block_m = 1,
                 .block_k = 256,
                 .cpp_symbol = store_sym,
-                .cpp_header = if (std.mem.eql(u8, hdr, HDR_Q2_EXT)) HDR_Q2_CORE else hdr,
+                .cpp_header = HDR_Q2_CORE,
             },
             refStub(id ++ "_store"),
             METAL_ONLY,
@@ -181,7 +180,6 @@ fn makeMapGraph(
             null,
         );
     };
-    const core_hdr = if (std.mem.eql(u8, core_sym, "Q2G64NaxSmallMLseCore") or std.mem.eql(u8, core_sym, "Q2G64NaxBn128Core")) HDR_Q2_EXT else if (std.mem.eql(u8, hdr, HDR_Q2_EXT)) HDR_Q2_CORE else hdr;
     return .{ .single = .{ .map = tree.MapCore.initMinimalMetal(
         id,
         .{
@@ -199,7 +197,7 @@ fn makeMapGraph(
             .block_m = 1,
             .block_k = 256,
             .cpp_symbol = core_sym,
-            .cpp_header = core_hdr,
+            .cpp_header = HDR_Q2_CORE,
         },
         ROOT_CONSTRAINTS,
         smem,
@@ -217,13 +215,9 @@ const PARAM_SOFTCAP = [_]c.OperandDecl{ scalarU32("softcap_bits"), scalarU32("in
 const PARAM_MROWS_SOFTCAP = [_]c.OperandDecl{ scalarU32("m_rows"), scalarU32("softcap_bits"), scalarU32("inv_softcap_bits") };
 
 const OUT_VI = [_]c.OperandDecl{ woBuf("out_v", VT_F32), woBuf("out_i", VT_I32) };
-const OUT_VIMS = [_]c.OperandDecl{
-    woBuf("out_v", VT_F32), woBuf("out_i", VT_I32), woBuf("out_max", VT_F32), woBuf("out_sum", VT_F32),
-};
-const OUT_TOPK = [_]c.OperandDecl{ woBuf("top_ids", VT_I32), woBuf("top_lps", VT_F32) };
 
 // =============================================================================
-// 1. STEP 15 Q2-G64 Pass 1 unified table (10 graphs ordered by `f5a_rules.Q2Pass1Route x {nolse,lse}`)
+// 1. STEP 15 Q2-G64 Pass 1 SIMT GEMV table (9 DeepSeek nolse graphs)
 // =============================================================================
 const OPS_S15 = [_]c.OperandDecl{
     roBuf("x_rot", VT_F16), roBuf("wq_q2", VT_U8), roBuf("ws_q2", VT_F16), roBuf("wb_q2", VT_F16), roBuf("mask", VT_U8),
@@ -231,132 +225,75 @@ const OPS_S15 = [_]c.OperandDecl{
 
 pub const LmhS15Entry = struct {
     id: [:0]const u8,
-    uses_nax: bool,
-    uses_sum64_fc: bool,
-    need_lse: bool,
     smem: u32,
     graph: tree.Graph,
 };
 
-fn makeS15NaxEntry(comptime tag: []const u8, comptime core_sym: []const u8, comptime loader: []const u8, comptime smem: u32, comptime need_lse: bool) LmhS15Entry {
-    const id = "nax_int8_f5b_s15_nax_" ++ tag ++ "_" ++ (if (need_lse) "lse" else "nolse");
-    return .{
-        .id = id,
-        .uses_nax = true,
-        .uses_sum64_fc = false,
-        .need_lse = need_lse,
-        .smem = smem,
-        .graph = makeMapGraph(
-            id, HDR_Q2_EXT, core_sym, loader, "Q2G64Pass1Store",
-            VT_F16, VT_F32, &OPS_S15, if (need_lse) &OUT_VIMS else &OUT_VI, &PARAM_MROWS_SOFTCAP, smem,
-        ),
-    };
-}
-
-fn makeS15GemvEntry(comptime tag: []const u8, comptime loader_base: []const u8, comptime bm: u32, comptime need_lse: bool) LmhS15Entry {
-    const id = "nax_int8_f5b_s15_gemv_" ++ tag ++ "_" ++ (if (need_lse) "lse" else "nolse");
-    const loader = loader_base ++ (if (need_lse) "LseLoader" else "NoLseLoader");
+fn makeS15GemvEntry(comptime tag: []const u8, comptime loader_base: []const u8, comptime bm: u32) LmhS15Entry {
+    const id = "nax_int8_f5b_s15_gemv_" ++ tag ++ "_nolse";
+    const loader = loader_base ++ "NoLseLoader";
     const smem: u32 = bm * 384;
     return .{
         .id = id,
-        .uses_nax = false,
-        .uses_sum64_fc = true,
-        .need_lse = need_lse,
         .smem = smem,
         .graph = makeMapGraph(
-            id, HDR_Q2_EXT, "Q2G64GemvTop32Core", loader, "Q2G64Pass1Store",
-            VT_F16, VT_F32, &OPS_S15, if (need_lse) &OUT_VIMS else &OUT_VI, &PARAM_MROWS_SOFTCAP, smem,
+            id, "Q2G64GemvTop32Core", loader, "Q2G64Pass1Store",
+            VT_F16, VT_F32, &OPS_S15, &OUT_VI, &PARAM_MROWS_SOFTCAP, smem,
         ),
     };
 }
 
-/// STEP 15 table (24 graphs):
-///   0..1: `nax_smallm_bn64`, 2..3: `nax_m128_bn64`, 4..5: `nax_bn128`,
-///   6..21: `gemv_bm1..bm8` (`M = 1..8`, exact v1 single-chunk `Q2_WIDE_M == 0`),
-///   22..23: `gemv_wide` (`M = 9..1024`, `TM = 8`, exact v1 `Q2_WIDE_M == 1`).
+/// STEP 15 SIMT GEMV table (9 nolse graphs):
+///   0..7: `gemv_bm1..bm8_nolse` (`M = 1..8`, exact v1 single-chunk `Q2_WIDE_M == 0`),
+///   8:    `gemv_wide_nolse` (`M = 9..1024`, `TM = 8`, exact v1 `Q2_WIDE_M == 1`).
 pub const LMH_S15_TABLE = [_]LmhS15Entry{
-    makeS15NaxEntry("bn64", "Q2G64NaxSmallMCore", "Q2NaxExtBn64NoLseLoader", 9216, false),
-    makeS15NaxEntry("bn64", "Q2G64NaxSmallMLseCore", "Q2NaxExtBn64LseLoader", 9216, true),
-    makeS15NaxEntry("m128_bn64", "Q2G64NaxSmallMCore", "Q2NaxExtM128Bn64NoLseLoader", 9216, false),
-    makeS15NaxEntry("m128_bn64", "Q2G64NaxSmallMCore", "Q2NaxExtM128Bn64LseLoader", 9216, true),
-    makeS15NaxEntry("bn128", "Q2G64NaxBn128Core", "Q2NaxExtBn128NoLseLoader", 18432, false),
-    makeS15NaxEntry("bn128", "Q2G64NaxBn128Core", "Q2NaxExtBn128LseLoader", 18432, true),
-    makeS15GemvEntry("bm1", "Q2GemvExtBm1", 1, false),
-    makeS15GemvEntry("bm1", "Q2GemvExtBm1", 1, true),
-    makeS15GemvEntry("bm2", "Q2GemvExtBm2", 2, false),
-    makeS15GemvEntry("bm2", "Q2GemvExtBm2", 2, true),
-    makeS15GemvEntry("bm3", "Q2GemvExtBm3", 3, false),
-    makeS15GemvEntry("bm3", "Q2GemvExtBm3", 3, true),
-    makeS15GemvEntry("bm4", "Q2GemvExtBm4", 4, false),
-    makeS15GemvEntry("bm4", "Q2GemvExtBm4", 4, true),
-    makeS15GemvEntry("bm5", "Q2GemvExtBm5", 5, false),
-    makeS15GemvEntry("bm5", "Q2GemvExtBm5", 5, true),
-    makeS15GemvEntry("bm6", "Q2GemvExtBm6", 6, false),
-    makeS15GemvEntry("bm6", "Q2GemvExtBm6", 6, true),
-    makeS15GemvEntry("bm7", "Q2GemvExtBm7", 7, false),
-    makeS15GemvEntry("bm7", "Q2GemvExtBm7", 7, true),
-    makeS15GemvEntry("bm8", "Q2GemvExtBm8", 8, false),
-    makeS15GemvEntry("bm8", "Q2GemvExtBm8", 8, true),
-    makeS15GemvEntry("wide", "Q2GemvExtWide", 8, false),
-    makeS15GemvEntry("wide", "Q2GemvExtWide", 8, true),
+    makeS15GemvEntry("bm1", "Q2GemvExtBm1", 1),
+    makeS15GemvEntry("bm2", "Q2GemvExtBm2", 2),
+    makeS15GemvEntry("bm3", "Q2GemvExtBm3", 3),
+    makeS15GemvEntry("bm4", "Q2GemvExtBm4", 4),
+    makeS15GemvEntry("bm5", "Q2GemvExtBm5", 5),
+    makeS15GemvEntry("bm6", "Q2GemvExtBm6", 6),
+    makeS15GemvEntry("bm7", "Q2GemvExtBm7", 7),
+    makeS15GemvEntry("bm8", "Q2GemvExtBm8", 8),
+    makeS15GemvEntry("wide", "Q2GemvExtWide", 8),
 };
 
 // =============================================================================
-// 2. STEP 17 (`Q2Top32RerankBlkCore` ext: 4 caller-backed f16 graphs)
+// 2. STEP 17 (`Q2Top32RerankBlkCore` ext: 1 DeepSeek f16 greedy_k32 graph)
 // =============================================================================
 const OUT_TOPIDS = [_]c.OperandDecl{woBuf("top_ids", VT_I32)};
 
 const OPS_S17_NOLSE = [_]c.OperandDecl{
     roBuf("x_rot", VT_F16), roBuf("wq", VT_I8), roBuf("ws", VT_F32), roBuf("out_v", VT_F32), roBuf("out_i", VT_I32),
 };
-const OPS_S17_LSE = OPS_S17_NOLSE ++ [_]c.OperandDecl{ roBuf("out_max", VT_F32), roBuf("out_sum", VT_F32) };
 
 pub const LmhS17Entry = struct {
     id: [:0]const u8,
-    need_lse: bool,
-    return_topk: bool,
-    rerank_k: u32,
     smem: u32,
     graph: tree.Graph,
 };
 
-fn makeS17Entry(comptime need_lse: bool, comptime return_topk: bool, comptime rerank_k: u32) LmhS17Entry {
-    const tag = if (need_lse) "topk_lse" else if (return_topk) "topk_nolse" else if (rerank_k == 16) "greedy_k16" else "greedy_k32";
-    const id = "nax_int8_f5b_s17_rerank_f16_" ++ tag;
-    const loader = if (need_lse)
-        "Q2RerankExtF16TopKLseLoader"
-    else if (return_topk)
-        "Q2RerankExtF16TopKNoLseLoader"
-    else if (rerank_k == 16)
-        "Q2RerankExtF16GreedyK16Loader"
-    else
-        "Q2RerankExtF16GreedyK32Loader";
-    const smem: u32 = if (need_lse) 2512 else if (rerank_k == 16) 1152 else 2304;
-    return .{
-        .id = id,
-        .need_lse = need_lse,
-        .return_topk = return_topk,
-        .rerank_k = rerank_k,
-        .smem = smem,
-        .graph = makeMapGraph(
-            id, HDR_Q2_EXT, "Q2Top32RerankBlkCore", loader, "Q2Top32RerankStore",
-            VT_F16, VT_I32,
-            if (need_lse) &OPS_S17_LSE else &OPS_S17_NOLSE,
-            if (need_lse or return_topk) &OUT_TOPK else &OUT_TOPIDS,
-            &PARAM_SOFTCAP, smem,
-        ),
-    };
-}
-
 pub const LMH_S17_TABLE = [_]LmhS17Entry{
-    makeS17Entry(false, false, 16),
-    makeS17Entry(false, false, 32),
-    makeS17Entry(false, true, 32),
-    makeS17Entry(true, true, 32),
+    .{
+        .id = "nax_int8_f5b_s17_rerank_f16_greedy_k32",
+        .smem = 2304,
+        .graph = makeMapGraph(
+            "nax_int8_f5b_s17_rerank_f16_greedy_k32",
+            "Q2Top32RerankBlkCore",
+            "Q2RerankExtF16GreedyK32Loader",
+            "Q2Top32RerankStore",
+            VT_F16,
+            VT_I32,
+            &OPS_S17_NOLSE,
+            &OUT_TOPIDS,
+            &PARAM_SOFTCAP,
+            2304,
+        ),
+    },
 };
 
 // =============================================================================
-// Host Params Types & Aggregate F5b Graph Table (Exact 14 shipped caller-backed graphs)
+// Host Params Types & Aggregate F5b Graph Table (Exact 10 DeepSeek Q2 LM-head graphs)
 // =============================================================================
 pub const F5bSoftcapParams = params.HostParamsType(LMH_S17_TABLE[0].graph.single);
 pub const F5bMRowsSoftcapParams = params.HostParamsType(LMH_S15_TABLE[0].graph.single);
@@ -374,7 +311,7 @@ pub const GRAPHS: [TOTAL_GRAPHS]GraphEntry = blk: {
 };
 
 comptime {
-    if (TOTAL_GRAPHS != 28) @compileError("f5b_graphs must contain exact 28 shipped caller-backed Q2 LM-head graphs");
+    if (TOTAL_GRAPHS != 10) @compileError("f5b_graphs must contain exact 10 DeepSeek Q2 LM-head graphs");
     if (@sizeOf(F5bSoftcapParams) != 8) @compileError("F5bSoftcapParams must be 8 bytes");
     if (@sizeOf(F5bMRowsSoftcapParams) != 12) @compileError("F5bMRowsSoftcapParams must be 12 bytes");
 }

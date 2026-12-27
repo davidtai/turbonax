@@ -2651,7 +2651,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
         },
     });
-    f5b_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
     f5b_gate_mod.addAnonymousImport("v1_hint8_decode_metal", .{ .root_source_file = b.path("src/w8a8/hint8_decode.metal") });
 
     const f5b_parity_test = addStrictTest(b, .{
@@ -2668,12 +2667,12 @@ pub fn build(b: *std.Build) void {
     gpu_f5b_compile_step.dependOn(&b.addInstallArtifact(f5b_parity_test, .{}).step);
     gpu_f5b_compile_step.dependOn(&b.addInstallArtifact(f5b_abba_test, .{}).step);
 
-    const gpu_f5b_parity_step = b.step("gpu-f5b-lmhead-parity", "Run Package E F5b (nax_int8 LM Head) 23-graph 0-ULP parity + 7 GPU mutants");
+    const gpu_f5b_parity_step = b.step("gpu-f5b-lmhead-parity", "Run Package E F5b (nax_int8 DeepSeek LM Head) 10-graph 0-ULP parity + 4 GPU mutants");
     const run_f5b_parity = b.addRunArtifact(f5b_parity_test);
     run_f5b_parity.has_side_effects = true;
     gpu_f5b_parity_step.dependOn(&run_f5b_parity.step);
 
-    const gpu_f5b_gate_step = b.step("gpu-f5b-lmhead-gate", "Run Package E F5b (nax_int8 LM Head) 14-row standard microbench speed gate vs verbatim v1");
+    const gpu_f5b_gate_step = b.step("gpu-f5b-lmhead-gate", "Run Package E F5b (nax_int8 DeepSeek LM Head) standard microbench speed gate vs verbatim v1");
     const run_f5b_abba = b.addRunArtifact(f5b_abba_test);
     run_f5b_abba.has_side_effects = true;
     gpu_f5b_gate_step.dependOn(&run_f5b_abba.step);

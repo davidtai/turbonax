@@ -58,8 +58,6 @@ template <bool kNeedLseVal>
 struct Q2G64NaxSmallMLoaderBase {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR bool kIsExt = false;
-    QS_STATIC_CONSTEXPR qs_u32 kSmemBytes = 4u * 16u * 72u * 2u; // 9,216 B
     QS_STATIC_CONSTEXPR bool kNeedLse = kNeedLseVal;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) {
@@ -110,7 +108,6 @@ struct Q2Top32RerankBlkLoaderBase {
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool kIsExt = false;
     QS_STATIC_CONSTEXPR bool kNeedLse = kNeedLseVal;
-    QS_STATIC_CONSTEXPR bool kReturnTopK = kNeedLseVal;
     QS_STATIC_CONSTEXPR int kRerankK = kRerankKVal;
     QS_STATIC_CONSTEXPR bool kIsBf16 = kIsBf16Val;
     template <typename CtxT>
@@ -127,7 +124,6 @@ struct Q2Top32RerankBlkLoaderBase {
     static QS_DEVICE QS_FORCEINLINE constexpr bool is_row() { return false; }
     static QS_DEVICE QS_FORCEINLINE constexpr uint rerank_k() { return uint(kRerankKVal); }
     template <typename Params> static QS_DEVICE QS_FORCEINLINE float round_score(float sc, QS_PARAM_REF(Params)) { return float(bfloat(sc)); }
-    template <typename Bindings> static QS_DEVICE QS_FORCEINLINE void emit_topk_nolse(QS_CONST_REF(Bindings), int, int, int, uint, float, int) {}
 #endif
 };
 
@@ -243,7 +239,7 @@ struct Q2G64NaxSmallMCore {
     QS_STATIC_CONSTEXPR qs_u32 kSmemBytes = 4u * 16u * 72u * 2u; // 9,216 B
 
     template <typename Binding>
-    static constexpr qs_u32 smem_bytes() { return Binding::in_t::Impl::kSmemBytes; }
+    static constexpr qs_u32 smem_bytes() { return kSmemBytes; }
 
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
@@ -253,10 +249,6 @@ struct Q2G64NaxSmallMCore {
         QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-        typedef typename Binding::in_t::Impl Loader;
-        if constexpr (Loader::kIsExt) {
-            Loader::run_ext(b, p, smem_raw, int(QS_BLOCK_IDX_X()), uint(QS_HW_WARP_ID()), uint(QS_HW_LANE_ID()));
-        } else {
         using namespace metal;
         constexpr bool NEED_LSE = Binding::in_t::Impl::kNeedLse;
         constexpr int NSG = 4;
@@ -489,7 +481,6 @@ struct Q2G64NaxSmallMCore {
                 b.qs__op_out_v[base_k + size_t(lane)] = poison_slot ? NAN : top_v;
                 b.qs__op_out_i[base_k + size_t(lane)] = (!poison_slot && qs_q2_lm_detail::Q2FiniteBits::is_finite(top_v)) ? top_i : VOCAB;
             }
-        }
         }
 #else
         (void)b;
@@ -842,7 +833,6 @@ struct Q2Top32RerankBlkCore {
     ) {
         using namespace metal;
         constexpr bool NEED_LSE = Loader::kNeedLse;
-        constexpr bool RETURN_TOPK = Loader::kReturnTopK;
         constexpr bool IS_BF16 = Loader::kIsBf16;
         constexpr uint TG_SIZE = 256u;
         constexpr uint SIMD_SIZE = 32u;
@@ -1131,8 +1121,6 @@ struct Q2Top32RerankBlkCore {
                     id = VOCAB;
                 }
             }
-        } else if constexpr (RETURN_TOPK) {
-            Loader::emit_topk_nolse(b, m, TOPK, VOCAB, lane, v, id);
         } else {
             const float best = simd_max(v);
             const uint best_idu = simd_min((v == best) ? uint(id) : 0xFFFFFFFFu);

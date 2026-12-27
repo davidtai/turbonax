@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Host v1-vs-v2 Refusal Grid Parity Test for Package E F5b (`nax_int8` Q2-G64 LM Head: STEP 15 & STEP 17).
+//! Host v1-vs-v2 Refusal Grid Parity Test for Package E F5b (`nax_int8` DeepSeek Q2-G64 LM Head: STEP 15 & STEP 17).
 //!
 //! Compares v1's exact pure-Zig refusal rules (`src/w8a8/f5b_refusal.zig`) against v2's
 //! `op_contract.validate()` (`groups/nax_int8/src/f5b_dispatch.zig`) over boundary grids
 //! including `MAX_GRID_X`/`MAX_GRID_Y` (`65535`/`65536`), alignment, and single-owner
-//! `f5a_rules` Q2 routing derivations across all 5 shipped routes.
+//! `f5a_rules` Q2 routing derivations across all 10 DeepSeek graphs.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -40,7 +40,7 @@ fn v1Accepts(res: ?[]const u8) bool {
     return res == null;
 }
 
-test "f5b-refusal: 1. STEP 15 unified Q2 Pass 1 (0 routing diffs + alignment + MAX_GRID_X 65535/65536)" {
+test "f5b-refusal: 1. STEP 15 DeepSeek SIMT GEMV Pass 1 (alignment + MAX_GRID_X 65535/65536)" {
     const Case = struct {
         label: []const u8,
         m: i32,
@@ -48,22 +48,16 @@ test "f5b-refusal: 1. STEP 15 unified Q2 Pass 1 (0 routing diffs + alignment + M
         k: i32,
         vocab: i32,
         tk_p1: ?i32,
-        need_lse: bool = false,
         x_off: u64 = 0,
         wq_off: u64 = 0,
-        settings: rules.LmhSettings = .{},
     };
     const cases = [_]Case{
-        .{ .label = "s15_nax_smallm_m8_ok", .m = 8, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4, .settings = .{ .q2_wide_nax_smallm = true } },
-        .{ .label = "s15_nax_m128_bn64_m96_ok", .m = 96, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4, .settings = .{ .q2_wide_nax_m128_bn64 = true } },
-        .{ .label = "s15_nax128_m1024_ok", .m = 1024, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 16, .need_lse = true, .settings = .{ .q2_wide_nax = true } },
-        .{ .label = "s15_nax128_m1025_bad", .m = 1025, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4, .settings = .{ .q2_wide_nax = true } },
-        // Routing fallbacks (v1 and v2 both accept and route to SIMT -> zero routing AllowedDiffs):
-        .{ .label = "s15_tk17_routes_simt_ok", .m = 16, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 17, .settings = .{ .q2_wide_nax_smallm = true } },
-        .{ .label = "s15_m129_routes_simt_ok", .m = 129, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4 },
-        .{ .label = "s15_m32_tk9_routes_simt_ok", .m = 32, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 9 },
-        .{ .label = "s15_default_tk_null_ok", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = null, .need_lse = true },
-        .{ .label = "s15_gemv_m1_tk32_ok", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 32, .need_lse = true },
+        .{ .label = "s15_gemv_m1_ok", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4 },
+        .{ .label = "s15_gemv_m1_tk1_ok", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 1 },
+        .{ .label = "s15_gemv_m1_tk32_ok", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 32 },
+        .{ .label = "s15_default_tk_null_ok", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = null },
+        .{ .label = "s15_gemv_m8_ok", .m = 8, .n = 256, .k = 2048, .vocab = 256, .tk_p1 = 4 },
+        .{ .label = "s15_gemv_m9_wide_ok", .m = 9, .n = 256, .k = 2048, .vocab = 256, .tk_p1 = 4 },
         .{ .label = "s15_gemv_m1024_ok", .m = 1024, .n = 256, .k = 2048, .vocab = 256, .tk_p1 = 4 },
         .{ .label = "s15_gemv_m1025_bad", .m = 1025, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4 },
         .{ .label = "s15_gemv_m0_bad", .m = 0, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4 },
@@ -72,20 +66,18 @@ test "f5b-refusal: 1. STEP 15 unified Q2 Pass 1 (0 routing diffs + alignment + M
         .{ .label = "s15_gemv_tk33_bad", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 33 },
         .{ .label = "s15_vocab_gt_n_bad", .m = 1, .n = 256, .k = 512, .vocab = 257, .tk_p1 = 4 },
         // DeepSeek V4.1 K=5120 (>2048 -> sum64_tg=false):
-        .{ .label = "s15_ds41_k5120_ok", .m = 8, .n = 256, .k = 5120, .vocab = 256, .tk_p1 = 4 },
+        .{ .label = "s15_ds41_k5120_m8_ok", .m = 8, .n = 256, .k = 5120, .vocab = 256, .tk_p1 = 4 },
+        .{ .label = "s15_ds41_k5120_m16_ok", .m = 16, .n = 256, .k = 5120, .vocab = 256, .tk_p1 = 4 },
         // Alignment enforcement (v2 stricter than v1):
         .{ .label = "s15_x_misaligned_2b", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4, .x_off = 2 },
         .{ .label = "s15_wq_misaligned_4b", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4, .wq_off = 4 },
-        // MAX_GRID_X boundaries: bn=64 -> 65535*64 = 4_194_240 ok, 4_194_241 cap; bn=128 -> 65535*128 = 8_388_480 ok, 8_388_481 cap
-        .{ .label = "s15_nax64_grid_x_65535_ok", .m = 8, .n = 4_194_240, .k = 256, .vocab = 4_194_240, .tk_p1 = 4, .settings = .{ .q2_wide_nax_smallm = true } },
-        .{ .label = "s15_nax64_grid_x_65536_cap", .m = 8, .n = 4_194_241, .k = 256, .vocab = 4_194_241, .tk_p1 = 4, .settings = .{ .q2_wide_nax_smallm = true } },
+        // MAX_GRID_X boundaries: bn=128 -> 65535*128 = 8_388_480 ok, 8_388_481 cap
         .{ .label = "s15_simt_grid_x_65535_ok", .m = 1, .n = 8_388_480, .k = 256, .vocab = 8_388_480, .tk_p1 = 4 },
         .{ .label = "s15_simt_grid_x_65536_cap", .m = 1, .n = 8_388_481, .k = 256, .vocab = 8_388_481, .tk_p1 = 4 },
     };
     const allowed = [_]rg.AllowedDiff{
         .{ .name = "s15_x_misaligned_2b", .v1_ok = true, .v2_ok = false, .reason = "v2 enforces 8-byte alignment on half4 x_rot device loads; v1 relies on MLX base alignment" },
         .{ .name = "s15_wq_misaligned_4b", .v1_ok = true, .v2_ok = false, .reason = "v2 enforces 16-byte alignment on uint4 wq_q2 device loads; v1 relies on MLX base alignment" },
-        .{ .name = "s15_nax64_grid_x_65536_cap", .v1_ok = true, .v2_ok = false, .reason = "v2 enforces MAX_GRID_X=65535 on num_tgs; v1 does not cap num_tgs" },
         .{ .name = "s15_simt_grid_x_65536_cap", .v1_ok = true, .v2_ok = false, .reason = "v2 enforces MAX_GRID_X=65535 on num_tgs; v1 does not cap num_tgs" },
     };
     var rows: [cases.len]rg.GridOutcome = undefined;
@@ -108,12 +100,12 @@ test "f5b-refusal: 1. STEP 15 unified Q2 Pass 1 (0 routing diffs + alignment + M
         ));
         const tk_in_u32: ?u32 = if (c.tk_p1) |t| (if (t >= 0) @intCast(t) else null) else null;
         const plan_opt = if (c.m > 0 and c.k > 0 and c.vocab > 0)
-            rules.resolveQ2Pass1Plan(@intCast(c.m), @intCast(c.k), @intCast(c.vocab), tk_in_u32, c.settings)
+            rules.resolveQ2Pass1Plan(@intCast(c.m), @intCast(c.k), @intCast(c.vocab), tk_in_u32, .{ .nax_available = false })
         else
             null;
         const ntgs: i32 = if (plan_opt) |pl| @intCast(pl.num_tgs) else @max(@divTrunc(c.vocab + 127, 128), 1);
         const tk: i32 = if (plan_opt) |pl| @intCast(pl.top_k_p1) else @max(c.tk_p1 orelse 4, 1);
-        const topk1 = (!c.need_lse and tk == 1);
+        const topk1 = (tk == 1);
         const ov_sh2 = [_]i32{ @max(c.m, 1), ntgs };
         const ov_sh3 = [_]i32{ @max(c.m, 1), ntgs, tk };
         const ov_sh: []const i32 = if (topk1) &ov_sh2 else &ov_sh3;
@@ -125,17 +117,11 @@ test "f5b-refusal: 1. STEP 15 unified Q2 Pass 1 (0 routing diffs + alignment + M
             .mask = makeFacts(&.{1}, .uint8, 5, 0),
             .out_v = makeFacts(ov_sh, .float32, 6, 0),
             .out_i = makeFacts(ov_sh, .int32, 7, 0),
-            .out_max = if (c.need_lse) makeFacts(&ov_sh2, .float32, 8, 0) else null,
-            .out_sum = if (c.need_lse) makeFacts(&ov_sh2, .float32, 9, 0) else null,
         });
         const v2_ok = blk: {
             _ = op_contract.validate(&pd.LMH_S15_CONTRACT, .metal, &facts, .{
-                .spec = .{
-                    .vocab = @intCast(@max(c.vocab, 0)),
-                    .top_k_p1 = tk_in_u32,
-                    .need_lse = c.need_lse,
-                },
-                .settings = c.settings,
+                .vocab = @intCast(@max(c.vocab, 0)),
+                .top_k_p1 = tk_in_u32,
             }) catch break :blk false;
             break :blk true;
         };
@@ -144,7 +130,7 @@ test "f5b-refusal: 1. STEP 15 unified Q2 Pass 1 (0 routing diffs + alignment + M
     try rg.checkRefusalGrid(&rows, &allowed);
 }
 
-test "f5b-refusal: 2. STEP 17 Q2 Rerank Pass 2 (incl. alignment & MAX_GRID_Y 65535/65536)" {
+test "f5b-refusal: 2. STEP 17 DeepSeek Greedy K32 Rerank Pass 2 (alignment + MAX_GRID_Y 65535/65536)" {
     const Case = struct {
         label: []const u8,
         m: i32,
@@ -152,27 +138,20 @@ test "f5b-refusal: 2. STEP 17 Q2 Rerank Pass 2 (incl. alignment & MAX_GRID_Y 655
         k: i32,
         vocab: i32,
         tk_p1: i32,
-        top_k: i32,
-        need_lse: bool,
-        ret_tk: bool,
         is_row: bool,
         wq_off: u64 = 0,
-        settings: rules.LmhSettings = .{},
     };
     const cases = [_]Case{
-        .{ .label = "s17_greedy_blk_ok", .m = 4, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4, .top_k = 1, .need_lse = false, .ret_tk = false, .is_row = false },
-        .{ .label = "s17_greedy_k16_ok", .m = 4, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4, .top_k = 1, .need_lse = false, .ret_tk = false, .is_row = false, .settings = .{ .q2_pass2_greedy_k = 16 } },
-        .{ .label = "s17_ds41_k5120_ok", .m = 8, .n = 256, .k = 5120, .vocab = 256, .tk_p1 = 4, .top_k = 1, .need_lse = false, .ret_tk = false, .is_row = false },
-        .{ .label = "s17_topk_nolse_row_ok", .m = 2, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 8, .top_k = 8, .need_lse = false, .ret_tk = true, .is_row = true },
-        .{ .label = "s17_lse_tk32_ok", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 32, .top_k = 32, .need_lse = true, .ret_tk = true, .is_row = false },
-        .{ .label = "s17_tkp1_0_bad", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 0, .top_k = 1, .need_lse = false, .ret_tk = false, .is_row = false },
-        .{ .label = "s17_tkp1_33_bad", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 33, .top_k = 1, .need_lse = false, .ret_tk = false, .is_row = false },
-        .{ .label = "s17_tk33_bad", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 32, .top_k = 33, .need_lse = true, .ret_tk = true, .is_row = false },
-        .{ .label = "s17_k128_bad", .m = 1, .n = 256, .k = 128, .vocab = 256, .tk_p1 = 4, .top_k = 1, .need_lse = false, .ret_tk = false, .is_row = false },
-        .{ .label = "s17_vocab_gt_n_bad", .m = 1, .n = 256, .k = 512, .vocab = 257, .tk_p1 = 4, .top_k = 1, .need_lse = false, .ret_tk = false, .is_row = false },
-        .{ .label = "s17_wq_misaligned_4b", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4, .top_k = 1, .need_lse = false, .ret_tk = false, .is_row = false, .wq_off = 4 },
-        .{ .label = "s17_grid_y_65535_ok", .m = 65535, .n = 256, .k = 256, .vocab = 256, .tk_p1 = 4, .top_k = 1, .need_lse = false, .ret_tk = false, .is_row = false },
-        .{ .label = "s17_grid_y_65536_cap", .m = 65536, .n = 256, .k = 256, .vocab = 256, .tk_p1 = 4, .top_k = 1, .need_lse = false, .ret_tk = false, .is_row = false },
+        .{ .label = "s17_greedy_blk_ok", .m = 4, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4, .is_row = false },
+        .{ .label = "s17_greedy_row_ok", .m = 2, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 8, .is_row = true },
+        .{ .label = "s17_ds41_k5120_ok", .m = 8, .n = 256, .k = 5120, .vocab = 256, .tk_p1 = 4, .is_row = false },
+        .{ .label = "s17_tkp1_0_bad", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 0, .is_row = false },
+        .{ .label = "s17_tkp1_33_bad", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 33, .is_row = false },
+        .{ .label = "s17_k128_bad", .m = 1, .n = 256, .k = 128, .vocab = 256, .tk_p1 = 4, .is_row = false },
+        .{ .label = "s17_vocab_gt_n_bad", .m = 1, .n = 256, .k = 512, .vocab = 257, .tk_p1 = 4, .is_row = false },
+        .{ .label = "s17_wq_misaligned_4b", .m = 1, .n = 256, .k = 512, .vocab = 256, .tk_p1 = 4, .is_row = false, .wq_off = 4 },
+        .{ .label = "s17_grid_y_65535_ok", .m = 65535, .n = 256, .k = 256, .vocab = 256, .tk_p1 = 4, .is_row = false },
+        .{ .label = "s17_grid_y_65536_cap", .m = 65536, .n = 256, .k = 256, .vocab = 256, .tk_p1 = 4, .is_row = false },
     };
     const allowed = [_]rg.AllowedDiff{
         .{ .name = "s17_wq_misaligned_4b", .v1_ok = true, .v2_ok = false, .reason = "v2 enforces 16-byte alignment on uint4 wq device loads; v1 relies on MLX base alignment" },
@@ -191,35 +170,23 @@ test "f5b-refusal: 2. STEP 17 Q2 Rerank Pass 2 (incl. alignment & MAX_GRID_Y 655
             .{ .shape = ws_sh, .dtype = .float32 },
             c.vocab,
             c.tk_p1,
-            c.top_k,
-            c.need_lse,
-            c.ret_tk,
+            1,
+            false,
+            false,
         ));
         const ntgs: i32 = 4;
-        const eff_tk = c.need_lse or c.ret_tk;
-        const id_sh1 = [_]i32{@max(c.m, 1)};
-        const id_sh2 = [_]i32{ @max(c.m, 1), @max(c.top_k, 1) };
         const facts: op_contract.Facts(pd.LmhS17Arg) = .init(.{
             .x_rot = makeFacts(&x_sh, .float16, 1, 0),
             .wq = makeFacts(&wq_sh, .int8, 2, c.wq_off),
             .ws = makeFacts(ws_sh, .float32, 3, 0),
             .out_v = makeFacts(&.{ @max(c.m, 1), ntgs, @max(c.tk_p1, 1) }, .float32, 4, 0),
             .out_i = makeFacts(&.{ @max(c.m, 1), ntgs, @max(c.tk_p1, 1) }, .int32, 5, 0),
-            .out_max = if (c.need_lse) makeFacts(&.{ @max(c.m, 1), ntgs }, .float32, 6, 0) else null,
-            .out_sum = if (c.need_lse) makeFacts(&.{ @max(c.m, 1), ntgs }, .float32, 7, 0) else null,
-            .top_ids = makeFacts(if (eff_tk) &id_sh2 else &id_sh1, .int32, 8, 0),
-            .top_lps = if (eff_tk) makeFacts(&id_sh2, .float32, 9, 0) else null,
+            .top_ids = makeFacts(&.{@max(c.m, 1)}, .int32, 6, 0),
         });
         const v2_ok = blk: {
             _ = op_contract.validate(&pd.LMH_S17_CONTRACT, .metal, &facts, .{
-                .spec = .{
-                    .vocab = @intCast(@max(c.vocab, 0)),
-                    .top_k_p1 = @intCast(@max(c.tk_p1, 0)),
-                    .top_k = @intCast(@max(c.top_k, 0)),
-                    .need_lse = c.need_lse,
-                    .return_topk = c.ret_tk,
-                },
-                .settings = c.settings,
+                .vocab = @intCast(@max(c.vocab, 0)),
+                .top_k_p1 = @intCast(@max(c.tk_p1, 0)),
             }) catch break :blk false;
             break :blk true;
         };
@@ -228,33 +195,7 @@ test "f5b-refusal: 2. STEP 17 Q2 Rerank Pass 2 (incl. alignment & MAX_GRID_Y 655
     try rg.checkRefusalGrid(&rows, &allowed);
 }
 
-test "f5b-refusal: 3. Single-owner f5a_rules Q2 routing derivations match shipped Qwen4 & DeepSeek envs" {
-    // Shipped qwen4_hint4l.env (WIDE_NAX=1, SMALLM=1, M128_BN64=1, PASS2_GREEDY_K=16)
-    const hint4l_env: rules.LmhSettings = .{
-        .nax_available = true,
-        .q2_wide_nax = true,
-        .q2_wide_nax_smallm = true,
-        .q2_wide_nax_m128_bn64 = true,
-        .q2_pass2_greedy_k = 16,
-    };
-    try std.testing.expectEqual(rules.Q2Pass1Route.simt_tm1, rules.resolveQ2Pass1Plan(1, 2048, 248320, null, hint4l_env).?.route);
-    try std.testing.expectEqual(rules.Q2Pass1Route.simt_tm8, rules.resolveQ2Pass1Plan(3, 2048, 248320, null, hint4l_env).?.route);
-    const p_m8 = rules.resolveQ2Pass1Plan(8, 2048, 248320, null, hint4l_env).?;
-    try std.testing.expectEqual(rules.Q2Pass1Route.nax_smallm_bn64, p_m8.route);
-    try std.testing.expectEqual(@as(u32, 64), p_m8.bn);
-    try std.testing.expectEqual(@as(u32, 4), p_m8.top_k_p1);
-    const p_m32 = rules.resolveQ2Pass1Plan(32, 2048, 248320, null, hint4l_env).?;
-    try std.testing.expectEqual(rules.Q2Pass1Route.nax_bn128, p_m32.route);
-    try std.testing.expectEqual(@as(u32, 128), p_m32.bn);
-    const p_m96 = rules.resolveQ2Pass1Plan(96, 2048, 248320, null, hint4l_env).?;
-    try std.testing.expectEqual(rules.Q2Pass1Route.nax_m128_bn64, p_m96.route);
-    try std.testing.expectEqual(@as(u32, 64), p_m96.bn);
-
-    // Shipped qwen4_hint8.env (WIDE_NAX=1 only -> M=2..16 takes simt_tm8, M=17..1024 takes nax_bn128)
-    const hint8_env: rules.LmhSettings = .{ .nax_available = true, .q2_wide_nax = true };
-    try std.testing.expectEqual(rules.Q2Pass1Route.simt_tm8, rules.resolveQ2Pass1Plan(8, 2048, 248320, null, hint8_env).?.route);
-    try std.testing.expectEqual(rules.Q2Pass1Route.nax_bn128, rules.resolveQ2Pass1Plan(128, 2048, 248320, null, hint8_env).?.route);
-
+test "f5b-refusal: 3. Single-owner f5a_rules Q2 routing derivations match v1 & DeepSeek envs" {
     // DeepSeek V4.1 (ds41_hint8: K=5120 > 2048, V=129280, default settings -> simt_tm1/tm8 with sum64_tg=false)
     const p_ds1 = rules.resolveQ2Pass1Plan(1, 5120, 129280, null, .{}).?;
     try std.testing.expectEqual(rules.Q2Pass1Route.simt_tm1, p_ds1.route);
@@ -263,18 +204,23 @@ test "f5b-refusal: 3. Single-owner f5a_rules Q2 routing derivations match shippe
     try std.testing.expectEqual(rules.Q2Pass1Route.simt_tm8, p_ds8.route);
     try std.testing.expect(!p_ds8.sum64_tg);
 
-    // Fallbacks: top_k_p1=17 -> SIMT; small vocab (num_tgs<8) -> top_k_p1=32 -> SIMT; !nax_available -> simt_tm8
-    try std.testing.expectEqual(rules.Q2Pass1Route.simt_tm8, rules.resolveQ2Pass1Plan(8, 2048, 248320, 17, hint4l_env).?.route);
-    const p_smallv = rules.resolveQ2Pass1Plan(8, 2048, 256, null, hint4l_env).?;
+    // K <= 2048 -> sum64_tg=true; small vocab (num_tgs<8) -> top_k_p1=32
+    const p_smallv = rules.resolveQ2Pass1Plan(8, 2048, 256, null, .{}).?;
     try std.testing.expectEqual(@as(u32, 32), p_smallv.top_k_p1);
+    try std.testing.expect(p_smallv.sum64_tg);
     try std.testing.expectEqual(rules.Q2Pass1Route.simt_tm8, p_smallv.route);
-    try std.testing.expectEqual(rules.Q2Pass1Route.simt_tm8, rules.resolveQ2Pass1Plan(32, 2048, 248320, 4, .{ .nax_available = false, .q2_wide_nax = true }).?.route);
 
-    // S17: rerank_k=16 only for greedy (!need_lse && !return_topk) when q2_pass2_greedy_k==16
+    // v1 shared routing helper check (used by src/w8a8/hint8_decode.zig)
+    const hint4l_env: rules.LmhSettings = .{
+        .nax_available = true,
+        .q2_wide_nax = true,
+        .q2_wide_nax_smallm = true,
+        .q2_wide_nax_m128_bn64 = true,
+        .q2_pass2_greedy_k = 16,
+    };
+    try std.testing.expectEqual(rules.Q2Pass1Route.nax_smallm_bn64, rules.resolveQ2Pass1Plan(8, 2048, 248320, null, hint4l_env).?.route);
     try std.testing.expectEqual(@as(u8, 16), rules.resolveQ2Pass2RerankK(false, false, hint4l_env));
-    try std.testing.expectEqual(@as(u8, 32), rules.resolveQ2Pass2RerankK(false, true, hint4l_env));
-    try std.testing.expectEqual(@as(u8, 32), rules.resolveQ2Pass2RerankK(true, false, hint4l_env));
-    try std.testing.expectEqual(@as(u8, 32), rules.resolveQ2Pass2RerankK(false, false, hint8_env));
+    try std.testing.expectEqual(@as(u8, 32), rules.resolveQ2Pass2RerankK(false, false, .{}));
 }
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;

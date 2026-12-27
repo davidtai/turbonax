@@ -148,26 +148,18 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_gemv_i8_b256f_m12_bf16", 1 },
     .{ "nax_int8_gemv_i8_b256f_m7_f32", 1 },
     .{ "nax_int8_gemv_i8_b256f_m8_f32", 1 },
-    // F5b STEP 15 SIMT GEMV `bm2..bm8` & `wide` (`M=2..1024`): verbatim-v1-matched rolled
-    // `[BM x float]` accumulators with `#pragma clang loop unroll(full)` promoted by the AGX
-    // backend into registers (`bm1` stays 0 allocas; dead `best_v/best_i/s_grp` allocas are
-    // eliminated at FC specialization).
+    // F5b STEP 15 DeepSeek SIMT GEMV `bm2..bm8` & `wide` (`nolse`, `M=2..1024`): verbatim-v1-matched
+    // rolled `[BM x float]` accumulators with `#pragma clang loop unroll(full)` promoted by the AGX
+    // backend into registers (`bm1_nolse` and `s17_rerank_f16_greedy_k32` stay 0 allocas; dead
+    // `best_v/best_i/s_grp` allocas are eliminated at FC specialization).
     .{ "nax_int8_f5b_s15_gemv_bm2_nolse", 5 },
-    .{ "nax_int8_f5b_s15_gemv_bm2_lse", 3 },
     .{ "nax_int8_f5b_s15_gemv_bm3_nolse", 5 },
-    .{ "nax_int8_f5b_s15_gemv_bm3_lse", 3 },
     .{ "nax_int8_f5b_s15_gemv_bm4_nolse", 5 },
-    .{ "nax_int8_f5b_s15_gemv_bm4_lse", 3 },
     .{ "nax_int8_f5b_s15_gemv_bm5_nolse", 5 },
-    .{ "nax_int8_f5b_s15_gemv_bm5_lse", 3 },
     .{ "nax_int8_f5b_s15_gemv_bm6_nolse", 5 },
-    .{ "nax_int8_f5b_s15_gemv_bm6_lse", 3 },
     .{ "nax_int8_f5b_s15_gemv_bm7_nolse", 5 },
-    .{ "nax_int8_f5b_s15_gemv_bm7_lse", 3 },
     .{ "nax_int8_f5b_s15_gemv_bm8_nolse", 5 },
-    .{ "nax_int8_f5b_s15_gemv_bm8_lse", 3 },
     .{ "nax_int8_f5b_s15_gemv_wide_nolse", 6 },
-    .{ "nax_int8_f5b_s15_gemv_wide_lse", 4 },
     // QSA verbatim-v1-matched single mid-end array allocas (promoted by AGX backend):
     // - `select_packed` (4 served policies): 1 `OrdT u_fast[ITEMS_THR]` register cache (same as v1; all 5 other temp arrays eliminated).
     // - `prefill_nax_i8_paired_m11`: 1 `int cached_lowA[5]` for runtime merge loop (all 7 other arrays including `of[32]` eliminated).
@@ -4078,7 +4070,6 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/nax_int8/kernels/moe_router_softmax_core.qkh.hpp", .max_calls = 17, .reason = "Family 7: router top-K" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_swiglu_quant_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (Family 6 quant max); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/nax_int8/kernels/nax_int8_f5b_common.qkh.hpp", .max_calls = 4, .reason = "1 integer-only uint simd_min + 2 integer-only int min/max + 1 hardware simd_max on pre-filtered finite values guarded by #131 row_nf poison in verbatim-v1 Q2G64NaxSmallMLseCore/Q2G64NaxBn128Core" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp", .max_calls = 9, .reason = "existing integer min; migrate per kernel-nonfinite" },
