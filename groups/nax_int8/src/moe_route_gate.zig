@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fail-closed Quicksilver CBC runtime dispatch for composable MoE route/prologue/router kernels:
-//!   - `encodeMoeGroupSmallMDesc`:   `hint8_moe_group_small_m_desc` (`E = SUPPORTED_EXPERTS`,
-//!     `1 <= total_pairs <= ROUTE_SMALL_M_MAX_PAIRS`)
 //!   - `encodeMoeRotRouterGate`:     `hint8_moe_rot_router_gate` (`K = SUPPORTED_K_OUT`,
 //!     `E = SUPPORTED_EXPERTS`, BF16, `1 <= M <= ROUTER_MAX_M`)
 //!   - `encodeMoeRouterSoftmax`:     `mlxserve_moe_router_softmax` (`L29`, `E = 256, K = 8, BF16`,
@@ -12,7 +10,7 @@
 //!     `1 <= total_pairs <= ROUTE_HYBRID_MAX_PAIRS`)
 //!
 //! ## Ordering contracts
-//! All five encoders run on a caller-owned single-CommandBuffer `qs.Encoder`. Whenever any input
+//! All four encoders run on a caller-owned single-CommandBuffer `qs.Encoder`. Whenever any input
 //! tensor (`inds`, `x_in`, `w_r`, `w_sg`, `logits`, `gx`, `gw`) was produced earlier in the same
 //! compute encoder, the caller MUST issue `enc.memoryBarrierBuffers()` before calling the encoder,
 //! and again before any downstream kernel reads its outputs.
@@ -34,7 +32,6 @@ pub const SIMD_WIDTH: u32 = 32;
 pub const TG_THREADS: u32 = 256;
 pub const MAX_EXPERTS: u32 = graphs.SUPPORTED_EXPERTS;
 pub const SUPPORTED_TOPK: u32 = graphs.SUPPORTED_TOPK;
-pub const MAX_SMALL_M_PAIRS: u32 = graphs.ROUTE_SMALL_M_MAX_PAIRS;
 pub const MAX_HYBRID_PAIRS: u32 = graphs.ROUTE_HYBRID_MAX_PAIRS;
 pub const HYBRID_T_HOT: u32 = graphs.ROUTE_HYBRID_T_HOT;
 pub const ROUTER_K_DIM: u32 = graphs.SUPPORTED_K_OUT;

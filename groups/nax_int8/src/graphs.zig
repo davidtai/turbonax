@@ -40,8 +40,6 @@ pub const SUPPORTED_K_OUT: u32 = 2048;
 pub const SUPPORTED_EXPERTS: u32 = 256;
 /// Single-owner served top-K expert count for MoE softmax routing (`L12`, `L29`).
 pub const SUPPORTED_TOPK: u32 = 8;
-/// Single-owner served small-M route pair capacity for `MoeGroupSmallMCore` (`L11`).
-pub const ROUTE_SMALL_M_MAX_PAIRS: u32 = 1024;
 /// Single-owner served small-M hybrid route pair capacity for `MoeGroupSmallMHybridCore` (`L164`, matches v1 `MOE_ROUTE_MAX_PAIRS`).
 pub const ROUTE_HYBRID_MAX_PAIRS: u32 = 8192;
 /// Single-owner served domain bounds for Inline 4-bit HINT4L-G16 Coop Stage-1 (K-outer `ko32_f2` & `ko64_f1`)
@@ -142,7 +140,7 @@ comptime {
     if (SUPPORTED_INTER == 0 or (SUPPORTED_INTER % 256) != 0 or SUPPORTED_INTER > 16384)
         @compileError("SUPPORTED_INTER must be a positive multiple of 256 <= 16384");
     if (SUPPORTED_EXPERTS != 256)
-        @compileError("MoeGroupSmallMCore/MoeRouterSoftmaxCore require SUPPORTED_EXPERTS == 256 == TG threads");
+        @compileError("MoeGroupSmallMHybridCore/MoeRouterSoftmaxCore require SUPPORTED_EXPERTS == 256 == TG threads");
     if (SUPPORTED_TOPK == 0 or SUPPORTED_TOPK > 32 or SUPPORTED_TOPK > SUPPORTED_EXPERTS)
         @compileError("MoeRouterSoftmaxCore requires SUPPORTED_TOPK in 1..32 and <= SUPPORTED_EXPERTS");
     if (SUPPORTED_K_OUT == 0 or (SUPPORTED_K_OUT % 256) != 0 or SUPPORTED_K_OUT > 4096)
@@ -151,8 +149,6 @@ comptime {
         @compileError("MoeRotRouterGateCore requires SUPPORTED_EXPERTS % 8 == 0");
     if (((SUPPORTED_K_OUT / 32) % 4) != 0)
         @compileError("MoeRotRouterGateCore requires K_CHUNK = SUPPORTED_K_OUT / 32 to be a multiple of 4");
-    if (ROUTE_SMALL_M_MAX_PAIRS == 0 or ROUTE_SMALL_M_MAX_PAIRS > 4096)
-        @compileError("ROUTE_SMALL_M_MAX_PAIRS must be in 1..4096");
     if (ROUTE_HYBRID_MAX_PAIRS == 0 or ROUTE_HYBRID_MAX_PAIRS > 8192)
         @compileError("ROUTE_HYBRID_MAX_PAIRS must be in 1..8192");
     if (STAGE1_HINT4L_MIN_M == 0 or STAGE1_HINT4L_MIN_M > STAGE1_HINT4L_KO32_MAX_M or STAGE1_HINT4L_KO32_MAX_M > STAGE1_HINT4L_MAX_M or STAGE1_HINT4L_MAX_M > 5120)
@@ -352,17 +348,8 @@ fn refRouterGateLogitsStoreHook(ctx: *tree.CpuRefContext) anyerror!void {
 fn refXRotBf16Vec8Store(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("xrot_bf16_vec8_store");
 }
-fn refGroupSmallMCore(ctx: *tree.CpuRefContext) anyerror!void {
-    try ctx.record("moe_group_small_m_core");
-}
 fn refRouteIndsU32Loader(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("route_inds_u32_loader");
-}
-fn refDescCountSortPolicyHook(ctx: *tree.CpuRefContext) anyerror!void {
-    try ctx.record("desc_count_sort_policy_hook");
-}
-fn refRouteGroupedStore(ctx: *tree.CpuRefContext) anyerror!void {
-    try ctx.record("route_grouped_store");
 }
 
 const TILES_FWHT256 = [_]c.TileShape{
@@ -375,10 +362,6 @@ const TILES_SUM_TOPK = [_]c.TileShape{
 
 const TILES_ROT_ROUTER_GATE = [_]c.TileShape{
     .{ .m = 1, .n = SUPPORTED_EXPERTS, .k = SUPPORTED_K_OUT },
-};
-
-const TILES_GROUP_SMALL_M = [_]c.TileShape{
-    .{ .m = 1, .n = SUPPORTED_EXPERTS, .k = ROUTE_SMALL_M_MAX_PAIRS },
 };
 
 const TILES_GROUP_SMALL_M_HYBRID = [_]c.TileShape{

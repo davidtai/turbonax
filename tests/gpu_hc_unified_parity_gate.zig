@@ -396,7 +396,8 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
                     const exp_l1 = hc.hc_unified.l1Schedule(quant, with_inj, m);
                     try std.testing.expectEqual(exp_l1.grid, r_l1.grid);
                     try std.testing.expectEqual(exp_l1.tg, r_l1.tg);
-                    const ref_l1_tgs: u32 = hc.unified_graphs.L1_HINT_TGS * m;
+                    const MAIN_L1_HINT_TGS: u32 = 132;
+                    const ref_l1_tgs: u32 = MAIN_L1_HINT_TGS * m;
                     const uni_l1_tgs: u32 = r_l1.grid[0] * r_l1.grid[1] * r_l1.grid[2];
                     const is_exc_l1 = (m == 2 or m == 3 or m == 4);
                     if (is_exc_l1) {
@@ -420,7 +421,8 @@ test "gpu-hc-unified-parity: HINT8 + oQ4e 0-ULP parity vs dedicated HC kernels, 
                     const exp_l2 = hc.hc_unified.l2Schedule(quant, m);
                     try std.testing.expectEqual(exp_l2.grid, r_l2.grid);
                     try std.testing.expectEqual(exp_l2.tg, r_l2.tg);
-                    const ref_l2_tgs: u32 = hc.unified_graphs.L2_ID_TGS;
+                    const MAIN_L2_HINT_TGS: u32 = 128;
+                    const ref_l2_tgs: u32 = MAIN_L2_HINT_TGS;
                     const uni_l2_tgs: u32 = r_l2.grid[0] * r_l2.grid[1] * r_l2.grid[2];
                     try std.testing.expect(uni_l2_tgs >= ref_l2_tgs);
                     // Non-starving rotated output path: 128-TG L2 -> barrier -> encodeHint8Rot on SLC `mixed`.

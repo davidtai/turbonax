@@ -122,6 +122,276 @@ fn fillCollidingRoutes(inds: []u32, scores: []u16, gate: []u16, m_max: usize, se
     }
 }
 
+/// Independent host CPU reference constants & helpers for HINT4L MoE `M = 1` (N26).
+const HINT4_LUT_G16_CPU = [256]i8{
+    -36,  -27, -21, -16, -12, -9,  -5,  -2,  2,   5,   9,   12,  16,  21,  27,  36,
+    -42,  -32, -25, -19, -14, -10, -6,  -2,  2,   6,   10,  14,  19,  25,  32,  42,
+    -48,  -36, -28, -22, -16, -11, -7,  -2,  2,   7,   11,  16,  22,  28,  36,  48,
+    -54,  -41, -32, -25, -19, -13, -8,  -3,  3,   8,   13,  19,  25,  32,  41,  54,
+    -60,  -45, -35, -28, -21, -14, -9,  -3,  3,   9,   14,  21,  28,  35,  45,  60,
+    -66,  -50, -39, -30, -23, -16, -9,  -3,  3,   9,   16,  23,  30,  39,  50,  66,
+    -72,  -55, -43, -33, -25, -17, -10, -3,  3,   10,  17,  25,  33,  43,  55,  72,
+    -78,  -59, -46, -36, -27, -19, -11, -4,  4,   11,  19,  27,  36,  46,  59,  78,
+    -83,  -64, -50, -39, -29, -20, -12, -4,  4,   12,  20,  29,  39,  50,  64,  83,
+    -90,  -68, -54, -42, -31, -22, -13, -4,  4,   13,  22,  31,  42,  54,  68,  90,
+    -100, -71, -57, -44, -33, -23, -14, -5,  5,   14,  23,  33,  44,  57,  71,  100,
+    -94,  -78, -61, -47, -35, -25, -15, -5,  5,   15,  25,  35,  47,  61,  78,  94,
+    -110, -76, -64, -50, -37, -26, -15, -5,  5,   15,  26,  37,  50,  64,  76,  110,
+    -104, -84, -68, -53, -40, -28, -16, -5,  5,   16,  28,  40,  53,  68,  84,  104,
+    -117, -88, -73, -56, -42, -29, -17, -6,  6,   17,  29,  42,  56,  73,  88,  117,
+    -127, -91, -75, -58, -44, -31, -18, -6,  6,   18,  31,  44,  58,  75,  91,  127,
+};
+
+fn splitmixSignF64(k: usize) f64 {
+    var z: u64 = @as(u64, @intCast(k)) +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    z = z ^ (z >> 31);
+    return if ((z & 1) != 0) -1.0 else 1.0;
+}
+
+fn cpuFwht256BlockF64(v: *[256]f64) void {
+    var bit: usize = 1;
+    while (bit < 256) : (bit <<= 1) {
+        var i: usize = 0;
+        while (i < 256) : (i += 1) {
+            if ((i & bit) == 0) {
+                const a = v[i];
+                const b = v[i + bit];
+                v[i] = a + b;
+                v[i + bit] = a - b;
+            }
+        }
+    }
+    for (v) |*e| e.* *= 0.0625; // 1 / sqrt(256) = 1/16
+}
+
+fn cpuDotHint4lG16F64(
+    x_bf16: []const u16,
+    w_row: []const u8,
+    ms_row: []const u64,
+    ws_row: []const f32,
+    dim: usize,
+) f64 {
+    const nb = dim / 256;
+    var total: f64 = 0.0;
+    for (0..nb) |blk| {
+        const m64 = ms_row[blk];
+        const scale: f64 = @floatCast(ws_row[blk]);
+        var blk_sum: f64 = 0.0;
+        for (0..16) |sub| {
+            const m4: usize = @intCast((m64 >> @as(u6, @intCast(sub * 4))) & 0xF);
+            const lut_base = m4 * 16;
+            const k0 = blk * 256 + sub * 16;
+            for (0..16) |j| {
+                const k = k0 + j;
+                const byte = w_row[k >> 1];
+                const nib: usize = if ((k & 1) == 0) (byte & 0xF) else (byte >> 4);
+                const w_val: f64 = @floatFromInt(HINT4_LUT_G16_CPU[lut_base + nib]);
+                const x_val: f64 = @floatCast(qs.bf16ToF32(x_bf16[k]));
+                blk_sum += w_val * x_val;
+            }
+        }
+        total += blk_sum * scale;
+    }
+    return total;
+}
+
+fn cpuDotI8B256F64(
+    x_bf16: []const u16,
+    w_row: []const i8,
+    ws_all: []const f32,
+    row_col: usize,
+    n_tot: usize,
+    dim: usize,
+) f64 {
+    const nb = dim / 256;
+    var total: f64 = 0.0;
+    for (0..nb) |blk| {
+        const scale: f64 = @floatCast(ws_all[blk * n_tot + row_col]);
+        var blk_sum: f64 = 0.0;
+        const k0 = blk * 256;
+        for (0..256) |j| {
+            const w_val: f64 = @floatFromInt(w_row[k0 + j]);
+            const x_val: f64 = @floatCast(qs.bf16ToF32(x_bf16[k0 + j]));
+            blk_sum += w_val * x_val;
+        }
+        total += blk_sum * scale;
+    }
+    return total;
+}
+
+fn cpuSwigluHintF64(gate_f64: f64, up_f64: f64) f64 {
+    const g: f64 = @floatCast(qs.bf16ToF32(qs.f32ToBf16(@floatCast(gate_f64))));
+    const u: f64 = @floatCast(qs.bf16ToF32(qs.f32ToBf16(@floatCast(up_f64))));
+    return (g / (1.0 + @exp(-g))) * u;
+}
+
+fn bf16OrderedU16(bits: u16) u16 {
+    return if ((bits & 0x8000) != 0) ~bits else (bits ^ 0x8000);
+}
+
+fn bf16UlpDist(a: u16, b: u16) u16 {
+    const oa = bf16OrderedU16(a);
+    const ob = bf16OrderedU16(b);
+    return if (oa >= ob) oa - ob else ob - oa;
+}
+
+fn bf16HalfUlpF64(v: f64) f64 {
+    const a = @abs(v);
+    if (a == 0.0) return 0.0;
+    const f: f32 = @floatCast(a);
+    const bits: u32 = @bitCast(f);
+    const exp_u: i32 = @as(i32, @intCast((bits >> 23) & 0xFF)) - 127;
+    return std.math.ldexp(@as(f64, 1.0), exp_u - 8);
+}
+
+/// Independent host f64 CPU reference for 1-row HINT4L MoE (S1 LUT-G16 + SiLU*mul + FWHT-256 +
+/// S2 LUT-G16 weighted sum + inline INT8 shared expert).
+fn cpuHint4lMoe1RowRef(
+    x_row: []const u16,
+    inds: []const u32,
+    scores: []const u16,
+    gate_bf16: u16,
+    w_gu: []const u8,
+    ms_gu: []const u64,
+    ws_gu: []const f32,
+    w_sgu: []const i8,
+    ws_sgu: []const f32,
+    w_dn: []const u8,
+    ms_dn: []const u64,
+    ws_dn: []const f32,
+    w_sdn: []const i8,
+    ws_sdn: []const f32,
+    out_routed_act_f64: []f64,
+    out_shared_act_f64: []f64,
+    out_y_f64: []f64,
+) void {
+    var act_routed_bf16: [TOPK * INTER]u16 = undefined;
+    var act_shared_bf16: [NS_DIM]u16 = undefined;
+    var sw_row: [INTER]f64 = undefined;
+
+    // 1. S1 Routed (LUT-G16) + SiLU*mul + SplitMix64 sign flip + FWHT-256.
+    const gu_row_stride_w = K_DIM / 2;
+    const gu_n_tot = 2 * INTER;
+    for (0..TOPK) |s| {
+        const exp_id = inds[s];
+        if (exp_id >= E_TEST) {
+            @memset(out_routed_act_f64[s * INTER ..][0..INTER], 0.0);
+            @memset(act_routed_bf16[s * INTER ..][0..INTER], 0);
+            continue;
+        }
+        for (0..INTER) |col| {
+            const row_g = @as(usize, exp_id) * gu_n_tot + col;
+            const row_u = row_g + INTER;
+            const g_val = cpuDotHint4lG16F64(
+                x_row,
+                w_gu[row_g * gu_row_stride_w ..][0..gu_row_stride_w],
+                ms_gu[row_g * NB_K ..][0..NB_K],
+                ws_gu[row_g * NB_K ..][0..NB_K],
+                K_DIM,
+            );
+            const u_val = cpuDotHint4lG16F64(
+                x_row,
+                w_gu[row_u * gu_row_stride_w ..][0..gu_row_stride_w],
+                ms_gu[row_u * NB_K ..][0..NB_K],
+                ws_gu[row_u * NB_K ..][0..NB_K],
+                K_DIM,
+            );
+            sw_row[col] = cpuSwigluHintF64(g_val, u_val);
+        }
+        for (0..INTER / 256) |blk| {
+            var v: [256]f64 = undefined;
+            for (0..256) |j| {
+                const k = blk * 256 + j;
+                v[j] = sw_row[k] * splitmixSignF64(k);
+            }
+            cpuFwht256BlockF64(&v);
+            for (0..256) |j| {
+                const k = blk * 256 + j;
+                out_routed_act_f64[s * INTER + k] = v[j];
+                act_routed_bf16[s * INTER + k] = qs.f32ToBf16(@floatCast(v[j]));
+            }
+        }
+    }
+
+    // 2. S1 Shared (INT8 B256F) + SiLU*mul + SplitMix64 sign flip + FWHT-256.
+    const sgu_n_tot = 2 * NS_DIM;
+    var sw_sh: [NS_DIM]f64 = undefined;
+    for (0..NS_DIM) |col| {
+        const g_val = cpuDotI8B256F64(x_row, w_sgu[col * K_DIM ..][0..K_DIM], ws_sgu, col, sgu_n_tot, K_DIM);
+        const u_val = cpuDotI8B256F64(x_row, w_sgu[(NS_DIM + col) * K_DIM ..][0..K_DIM], ws_sgu, NS_DIM + col, sgu_n_tot, K_DIM);
+        sw_sh[col] = cpuSwigluHintF64(g_val, u_val);
+    }
+    for (0..NS_DIM / 256) |blk| {
+        var v: [256]f64 = undefined;
+        for (0..256) |j| {
+            const k = blk * 256 + j;
+            v[j] = sw_sh[k] * splitmixSignF64(k);
+        }
+        cpuFwht256BlockF64(&v);
+        for (0..256) |j| {
+            const k = blk * 256 + j;
+            out_shared_act_f64[k] = v[j];
+            act_shared_bf16[k] = qs.f32ToBf16(@floatCast(v[j]));
+        }
+    }
+
+    // 3. S2 Routed weighted sum (LUT-G16) + Shared (INT8 B256F) * sigmoid(gate).
+    const dn_row_stride_w = INTER / 2;
+    const gate_f64: f64 = @floatCast(qs.bf16ToF32(gate_bf16));
+    const sg_w: f64 = 1.0 / (1.0 + @exp(-gate_f64));
+    for (0..H_DIM) |col| {
+        var acc: f64 = 0.0;
+        for (0..TOPK) |t| {
+            const exp_id = inds[t];
+            if (exp_id >= E_TEST) continue;
+            const sc: f64 = @floatCast(qs.bf16ToF32(scores[t]));
+            const row = @as(usize, exp_id) * H_DIM + col;
+            const d = cpuDotHint4lG16F64(
+                act_routed_bf16[t * INTER ..][0..INTER],
+                w_dn[row * dn_row_stride_w ..][0..dn_row_stride_w],
+                ms_dn[row * NB_I ..][0..NB_I],
+                ws_dn[row * NB_I ..][0..NB_I],
+                INTER,
+            );
+            acc += d * sc;
+        }
+        const sh_tot = cpuDotI8B256F64(&act_shared_bf16, w_sdn[col * NS_DIM ..][0..NS_DIM], ws_sdn, col, H_DIM, NS_DIM);
+        const sh_bf: f64 = @floatCast(qs.bf16ToF32(qs.f32ToBf16(@floatCast(sh_tot))));
+        out_y_f64[col] = acc + sh_bf * sg_w;
+    }
+}
+
+fn verifyBf16AgainstF64Oracle(
+    got: []const u16,
+    ref_f64: []const f64,
+    max_ulp: u16,
+    rel_tol: f64,
+    abs_floor: f64,
+    label: []const u8,
+) !void {
+    try std.testing.expectEqual(got.len, ref_f64.len);
+    for (got, ref_f64, 0..) |g_bits, r_val, i| {
+        const g_f32 = qs.bf16ToF32(g_bits);
+        if (!std.math.isFinite(g_f32)) {
+            std.debug.print("  [CPU ORACLE NON-FINITE {s}] idx={d} got=0x{x:0>4} ref={d:.6}\n", .{ label, i, g_bits, r_val });
+            return error.CpuOracleMismatch;
+        }
+        const r_bf16 = qs.f32ToBf16(@floatCast(r_val));
+        const ulp = bf16UlpDist(g_bits, r_bf16);
+        const err = @abs(@as(f64, g_f32) - r_val);
+        const bound = bf16HalfUlpF64(r_val) + rel_tol * @abs(r_val) + abs_floor;
+        if (err > bound or (ulp > max_ulp and @abs(r_val) > abs_floor * 16.0)) {
+            std.debug.print(
+                "  [CPU ORACLE MISMATCH {s}] idx={d} got=0x{x:0>4}({d:.6}) ref_bf16=0x{x:0>4}({d:.6}) ulp={d} err={e:.3} bound={e:.3}\n",
+                .{ label, i, g_bits, g_f32, r_bf16, r_val, ulp, err, bound },
+            );
+            return error.CpuOracleMismatch;
+        }
+    }
+}
+
 fn countDiffsU16(a: []const u16, b: []const u16, label: []const u8) usize {
     var diffs: usize = 0;
     for (a, b, 0..) |va, vb, i| {
@@ -893,6 +1163,152 @@ test "moe unified parity: HINT4L M=1 == served Hint4lDecode + M=2..16 verify For
     try n4.expectSliceKey(u16, "moe_h4_main_routed_act", ref_routed_act);
     try n4.expectSliceKey(u16, "moe_h4_main_shared_act", ref_shared_act);
     try n4.expectSliceKey(u16, "moe_h4_main_out", ref_out);
+
+    // N26: Verify unified HINT4L M=1 against an independent host f64 CPU reference
+    // (S1 LUT-G16 decode + SiLU*mul + FWHT-256 + S2 LUT-G16 weighted sum + inline INT8 shared)
+    // AND prove 1-bit mutant rejection (both 1-bit live GPU weight flip and 1-bit output flip).
+    {
+        const cpu_routed = try std.testing.allocator.alloc(f64, TOPK * INTER);
+        defer std.testing.allocator.free(cpu_routed);
+        const cpu_shared = try std.testing.allocator.alloc(f64, NS_DIM);
+        defer std.testing.allocator.free(cpu_shared);
+        const cpu_out = try std.testing.allocator.alloc(f64, H_DIM);
+        defer std.testing.allocator.free(cpu_out);
+
+        for ([_]usize{ 0, 1 }) |r| {
+            cpuHint4lMoe1RowRef(
+                x_all.hostSlice(u16).?[r * K_DIM ..][0..K_DIM],
+                inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK],
+                scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK],
+                gate_all.hostSlice(u16).?[r],
+                w_gu.hostSlice(u8).?,
+                ms_gu.hostSlice(u64).?,
+                ws_gu.hostSlice(f32).?,
+                w_sgu.hostSlice(i8).?,
+                ws_sgu.hostSlice(f32).?,
+                w_dn.hostSlice(u8).?,
+                ms_dn.hostSlice(u64).?,
+                ws_dn.hostSlice(f32).?,
+                w_sdn.hostSlice(i8).?,
+                ws_sdn.hostSlice(f32).?,
+                cpu_routed,
+                cpu_shared,
+                cpu_out,
+            );
+            try verifyBf16AgainstF64Oracle(
+                ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER],
+                cpu_routed,
+                1,
+                1e-3,
+                1e-4,
+                "hint4l_m1_cpu_s1_routed",
+            );
+            try verifyBf16AgainstF64Oracle(
+                ref_shared_act[r * NS_DIM ..][0..NS_DIM],
+                cpu_shared,
+                1,
+                1e-3,
+                1e-4,
+                "hint4l_m1_cpu_s1_shared",
+            );
+            try verifyBf16AgainstF64Oracle(
+                ref_out[r * H_DIM ..][0..H_DIM],
+                cpu_out,
+                2,
+                5e-3,
+                5e-4,
+                "hint4l_m1_cpu_s2_out",
+            );
+
+            if (r == 0) {
+                // 1-bit output mutant rejection (flip 1 bit in a single non-trivial output element).
+                var mut_out: [H_DIM]u16 = undefined;
+                @memcpy(&mut_out, ref_out[0..H_DIM]);
+                var mut_idx: usize = 0;
+                for (cpu_out, 0..) |v, idx| {
+                    if (@abs(v) > 0.1) {
+                        mut_idx = idx;
+                        break;
+                    }
+                }
+                mut_out[mut_idx] ^= 0x0010; // single-bit flip (16 ULPs)
+                try std.testing.expectError(
+                    error.CpuOracleMismatch,
+                    verifyBf16AgainstF64Oracle(&mut_out, cpu_out, 2, 5e-3, 5e-4, "hint4l_m1_1bit_out_mutant"),
+                );
+
+                // Live GPU 1-bit weight mutant: flip 1 sign-class bit (`^= 0x08`) in a single packed
+                // HINT4L nibble of `w_dn` for active expert `inds[0]` at row `mut_idx`, re-run GPU S1+S2,
+                // assert independent CPU oracle catches it, then restore the byte cleanly.
+                const e0: usize = inds_all.hostSlice(u32).?[0];
+                const w_dn_slice = w_dn.hostSlice(u8).?;
+                // Pick the k in 0..INTER with largest |act_routed[0, k]| so 1 nibble flip moves output clearly.
+                var best_k: usize = 0;
+                var best_abs: f64 = -1.0;
+                for (0..INTER) |k| {
+                    const a = @abs(cpu_routed[k]);
+                    if (a > best_abs) {
+                        best_abs = a;
+                        best_k = k;
+                    }
+                }
+                const mut_byte_idx = (e0 * H_DIM + mut_idx) * (INTER / 2) + (best_k >> 1);
+                const bit_mask: u8 = if ((best_k & 1) == 0) 0x08 else 0x80; // exact 1-bit nibble sign flip
+                w_dn_slice[mut_byte_idx] ^= bit_mask;
+                defer w_dn_slice[mut_byte_idx] ^= bit_mask;
+
+                @memcpy(x_one.hostSlice(u16).?, x_all.hostSlice(u16).?[0..K_DIM]);
+                @memcpy(inds_one.hostSlice(u32).?, inds_all.hostSlice(u32).?[0..TOPK]);
+                @memcpy(scores_one.hostSlice(u16).?, scores_all.hostSlice(u16).?[0..TOPK]);
+                dec.poison(CANARY_U16);
+                dec.gate.payload()[0] = gate_all.hostSlice(u16).?[0];
+
+                var cb_m = try ctx.beginCommandBuffer(true);
+                var enc_m = try cb_m.beginCompute();
+                _ = try moe_u.encodeMoeUnifiedDecodeS1(ctx.dev, &ctx.pipelines, &enc_m, .{
+                    .pack = .hint4l,
+                    .k_dim = K_DIM,
+                    .inter = INTER,
+                    .ns = NS_DIM,
+                    .e_dim = E_TEST,
+                    .x_in = x_one,
+                    .inds = inds_one,
+                    .w_q = w_gu,
+                    .w_ms = ms_gu,
+                    .w_s = ws_gu,
+                    .w_sgu = w_sgu,
+                    .ws_sgu = ws_sgu,
+                    .sw_scratch_f32 = dec.sw_view,
+                    .act_out = dec.act_view,
+                });
+                enc_m.memoryBarrierBuffers();
+                _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc_m, .{
+                    .pack = .hint4l,
+                    .h_dim = H_DIM,
+                    .inter = INTER,
+                    .ns = NS_DIM,
+                    .e_dim = E_TEST,
+                    .act_in = dec.act_view,
+                    .inds = inds_one,
+                    .scores = scores_one,
+                    .gate = dec.gate_view,
+                    .w_q = w_dn,
+                    .w_ms = ms_dn,
+                    .w_s = ws_dn,
+                    .w_sdn = w_sdn,
+                    .ws_sdn = ws_sdn,
+                    .out = dec.out_view,
+                });
+                enc_m.end();
+                _ = try cb_m.commitAndWait();
+
+                try std.testing.expectError(
+                    error.CpuOracleMismatch,
+                    verifyBf16AgainstF64Oracle(dec.out.payload(), cpu_out, 2, 5e-3, 5e-4, "hint4l_m1_1bit_gpu_weight_mutant"),
+                );
+            }
+        }
+    }
 
     const scratch = try GuardedVerifyScratch.init(&arena, INTER, NS_DIM);
     const act_cap = MAX_VERIFY_M * (TOPK * INTER + NS_DIM);

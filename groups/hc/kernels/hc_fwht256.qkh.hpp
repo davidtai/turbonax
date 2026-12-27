@@ -10,7 +10,7 @@
 namespace qs_hooks {
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-// Array-based FWHT256 kept for L211 (`hc_l2_u2v_bm1`) and L133 (`hc_prefill_write_down_split_inj_f16`),
+// Array-based FWHT256 kept for L133 (`hc_prefill_write_down_split_inj_f16`),
 // where scalarizing regressed M5 Ultra latency (tracked in davidtai/turbonax#187).
 static QS_DEVICE QS_FORCEINLINE void tnx_hc_fwht256_scaled(thread float (&v)[8], uint lane) {
     #pragma clang loop unroll(full)

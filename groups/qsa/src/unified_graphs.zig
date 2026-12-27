@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Composable Metal 4.0 Unified QSA KGDAG graph definitions (`groups/qsa`, Epic `qwen4#208` Slice 3b, 14 served graphs):
+//! Composable Metal 4.0 Unified QSA KGDAG graph definitions (`groups/qsa`, Epic `qwen4#208` Slice 3b, 13 served graphs):
 //!   1. `QsaDecodeMergeGateCore` (2 graphs, `M in 1..8`, swappable `bf16` / `fwht256_rot` stores):
 //!      - `qsa_decode_merge_gate_bf16`
 //!      - `qsa_decode_merge_gate_rot_bf16`
-//!   2. `AttnGateEpilogueUnifiedCore` (3 graphs, standalone prefill/decode/verify gate+epilogue):
+//!   2. `AttnGateEpilogueUnifiedCore` (2 graphs, standalone prefill/decode/verify gate+epilogue):
 //!      - `qsa_attn_gate_epi_bf16`
 //!      - `qsa_attn_gate_epi_rot_bf16`
-//!      - `qsa_attn_gate_epi_quant_i8`
 //!   3. `AttnDenseSdpaUnifiedChainsCore` + `AttnDenseSdpaUnifiedCombineCore` (7 graphs,
 //!      `M in 1..8`, lifted verbatim from `AttnOq4eDenseSdpaChainsCore` / `CombineCore`):
 //!      - `qsa_dense_sdpa_u_p{1,2}_chains_bf16`      (linear causal, contiguous KV, `64*M`/`256*M` TGs, `0 B` SMEM)
@@ -59,11 +58,10 @@ pub const UnifiedGraphEntry = struct {
 
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
-const VT_I8: c.ValueType = .{ .dtype = .int8 };
 const VT_U32: c.ValueType = .{ .dtype = .uint32 };
 const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 
-const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .int8, .uint32 };
+const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .uint32 };
 const ALL_QUANTS = [_]c.QuantFormat{.bf16};
 const ALL_VT: c.ValueTypeSet = .{ .dtypes = &ALL_DTYPES, .quants = &ALL_QUANTS };
 const ALL_ADDR: c.AddrSpaceSet = .{ .device_global = true, .constant = true, .threadgroup = false };
@@ -127,7 +125,6 @@ const ALL_TYPE_PAIRS = [_]c.TypePair{
     .{ .in = VT_BF16, .out = VT_F32 },
     .{ .in = VT_F32, .out = VT_F32 },
     .{ .in = VT_F32, .out = VT_BF16 },
-    .{ .in = VT_F32, .out = VT_I8 },
 };
 
 const MAP_SLOTS: tree.MapSlotContracts = .{
@@ -190,7 +187,7 @@ const DENSE_SDPA_UNIFIED_HDR = "qsa/qsa_dense_sdpa_unified_core.qkh.hpp";
 const POOL_K_TAIL_HDR = "qsa/qsa_pool_k_prep_with_tail_core.qkh.hpp";
 const PREP_DIRECT_KV_HDR = "qsa/qsa_attn_prep_joined_direct_kv_core.qkh.hpp";
 
-// ── Shared Swappable Output Epilogue Store Nodes (3 stores, 1 owner) ─────────
+// ── Shared Swappable Output Epilogue Store Nodes (2 stores, 1 owner) ─────────
 
 pub const node_attn_out_bf16_store: tree.KernelNode = tree.KernelNode.init(
     "qsa_attn_out_bf16_store",
@@ -242,35 +239,7 @@ pub const node_attn_out_fwht256_rot_store: tree.KernelNode = tree.KernelNode.ini
     null,
 );
 
-pub const node_attn_out_fwht256_quant_i8_store: tree.KernelNode = tree.KernelNode.init(
-    "qsa_attn_out_fwht256_quant_i8_store",
-    .{
-        .role = .hook_epilogue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES,
-        .type_pairs = &.{.{ .in = VT_F32, .out = VT_I8 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            bufWo("xq", VT_I8),
-            bufWo("xs", VT_F32),
-        },
-        .needs_context = COL_CTX,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = HEAD_DIM,
-        .cpp_symbol = "AttnOutFwht256QuantI8Store",
-        .cpp_header = MERGE_GATE_HDR,
-    },
-    refStub("AttnOutFwht256QuantI8Store"),
-    METAL_ONLY,
-    null,
-    null,
-);
-
-// ── 1. `QsaDecodeMergeGateCore` Graphs (3 epilogue variants) ─────────────────
+// ── 1. `QsaDecodeMergeGateCore` Graphs (2 epilogue variants) ─────────────────
 
 pub const node_qsa_decode_merge_gate_loader: tree.KernelNode = tree.KernelNode.init(
     "qsa_decode_merge_gate_loader",
@@ -345,7 +314,7 @@ pub const graph_qsa_decode_merge_gate_bf16 =
 pub const graph_qsa_decode_merge_gate_rot_bf16 =
     makeMergeGateGraph("qsa_decode_merge_gate_rot_bf16", &node_attn_out_fwht256_rot_store, MERGE_GATE_FWHT_SMEM_BYTES);
 
-// ── 2. `AttnGateEpilogueUnifiedCore` Graphs (3 epilogue variants) ────────────
+// ── 2. `AttnGateEpilogueUnifiedCore` Graphs (2 epilogue variants) ────────────
 
 pub const node_qsa_attn_gate_epi_loader: tree.KernelNode = tree.KernelNode.init(
     "qsa_attn_gate_epi_loader",
@@ -412,7 +381,6 @@ fn makeGateEpiGraph(comptime id: []const u8, comptime store: *const tree.KernelN
 
 pub const graph_qsa_attn_gate_epi_bf16 = makeGateEpiGraph("qsa_attn_gate_epi_bf16", &node_attn_out_bf16_store);
 pub const graph_qsa_attn_gate_epi_rot_bf16 = makeGateEpiGraph("qsa_attn_gate_epi_rot_bf16", &node_attn_out_fwht256_rot_store);
-pub const graph_qsa_attn_gate_epi_quant_i8 = makeGateEpiGraph("qsa_attn_gate_epi_quant_i8", &node_attn_out_fwht256_quant_i8_store);
 
 // ── 3. Unified Split-K Dense SDPA Chains & Combine Graphs (14 graphs) ────────
 
@@ -923,7 +891,6 @@ pub const GRAPHS = [_]UnifiedGraphEntry{
     .{ .graph = graph_qsa_decode_merge_gate_rot_bf16 },
     .{ .graph = graph_qsa_attn_gate_epi_bf16 },
     .{ .graph = graph_qsa_attn_gate_epi_rot_bf16 },
-    .{ .graph = graph_qsa_attn_gate_epi_quant_i8 },
     .{ .graph = graph_qsa_dense_sdpa_u_p1_chains_bf16 },
     .{ .graph = graph_qsa_dense_sdpa_u_p2_chains_bf16 },
     .{ .graph = graph_qsa_dense_sdpa_u_p1_sep_chains_bf16 },
@@ -943,13 +910,12 @@ pub const PoolKPrepWithTailParams = params.HostParamsType(graph_qsa_pool_k_prep_
 pub const AttnPrepJoinedDirectKvParams = params.HostParamsType(graph_qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16.single);
 
 comptime {
-    if (GRAPHS.len != 14) @compileError("unified_graphs.GRAPHS must contain exactly 14 served unified QSA graphs");
+    if (GRAPHS.len != 13) @compileError("unified_graphs.GRAPHS must contain exactly 13 served unified QSA graphs");
     const checks = [_]struct { g: tree.Graph, sz: usize }{
         .{ .g = graph_qsa_decode_merge_gate_bf16, .sz = @sizeOf(DecodeMergeGateParams) },
         .{ .g = graph_qsa_decode_merge_gate_rot_bf16, .sz = @sizeOf(DecodeMergeGateParams) },
         .{ .g = graph_qsa_attn_gate_epi_bf16, .sz = @sizeOf(AttnGateEpiParams) },
         .{ .g = graph_qsa_attn_gate_epi_rot_bf16, .sz = @sizeOf(AttnGateEpiParams) },
-        .{ .g = graph_qsa_attn_gate_epi_quant_i8, .sz = @sizeOf(AttnGateEpiParams) },
         .{ .g = graph_qsa_dense_sdpa_u_p1_chains_bf16, .sz = @sizeOf(DenseSdpaUnifiedChainsParams) },
         .{ .g = graph_qsa_dense_sdpa_u_p2_chains_bf16, .sz = @sizeOf(DenseSdpaUnifiedChainsParams) },
         .{ .g = graph_qsa_dense_sdpa_u_p1_sep_chains_bf16, .sz = @sizeOf(DenseSdpaUnifiedChainsParams) },

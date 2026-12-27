@@ -4,7 +4,7 @@
 //!   1. `QsaDecodeMergeGateCore` (`bf16` / `fwht256_rot`, `M in {1, 4, 8}` direct + `M in {9, 12, 16}` sliced)
 //!      vs existing `QsaDecodeMerge` (`NS=64, 65`) + `QsaOq4eAttnGateMul` / `QsaAttnGateMulRot`,
 //!      plus Rule 1 row-invariance (`M=2..16` vs `M=1`).
-//!   2. `AttnGateEpilogueUnifiedCore` (`bf16` / `fwht256_rot` / `fwht256_quant_i8`, `rpt in {1, 8}`)
+//!   2. `AttnGateEpilogueUnifiedCore` (`bf16` / `fwht256_rot`, `rpt in {1, 8}`)
 //!      vs existing standalone gate-mul cores.
 //!   3. `AttnDenseSdpaUnifiedChainsCore` + `AttnDenseSdpaUnifiedCombineCore` (`M in 1..16` linear
 //!      contig KV sliced in `<= 8`-row runs, `M in 1..8` `sep_cand` + DFlash2 tree,
@@ -246,7 +246,7 @@ test "gpu-qsa-unified-parity: QsaDecodeMergeGateCore 0-ULP vs QsaDecodeMerge + G
 
 // ── 2. AttnGateEpilogueUnifiedCore 0-ULP Parity vs Standalone Cores ──────────
 
-test "gpu-qsa-unified-parity: AttnGateEpilogueUnifiedCore 0-ULP vs standalone bf16/rot/quant cores" {
+test "gpu-qsa-unified-parity: AttnGateEpilogueUnifiedCore 0-ULP vs standalone bf16/rot cores" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| {
         if (err == error.DeviceUnavailable) return;
         return err;
@@ -266,8 +266,6 @@ test "gpu-qsa-unified-parity: AttnGateEpilogueUnifiedCore 0-ULP vs standalone bf
 
         const got_bf16 = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
         const got_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
-        const got_xq = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .int8);
-        const got_xs = try arena.allocTensor(&.{ @intCast(HQ), @intCast(m) }, .float32);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -285,21 +283,11 @@ test "gpu-qsa-unified-parity: AttnGateEpilogueUnifiedCore 0-ULP vs standalone bf
             .epilogue = .fwht256_rot,
             .gate_mode = .raw_exact_exp,
         });
-        _ = try qsa_u.encodeAttnGateEpilogue(ctx.dev, &ctx.pipelines, &enc, .{
-            .attn_out = attn_out,
-            .gate_in = q_proj,
-            .xq = got_xq,
-            .xs = got_xs,
-            .epilogue = .fwht256_quant_i8,
-            .gate_mode = .raw_fast_exp,
-        });
         enc.end();
         _ = try cb.commitAndWait();
 
         try n4.expectSliceKeyFmt(u16, "qsa_ge_m{d}_bf16", .{m}, got_bf16.hostSlice(u16).?);
         try n4.expectSliceKeyFmt(u16, "qsa_ge_m{d}_rot", .{m}, got_rot.hostSlice(u16).?);
-        try n4.expectSliceKeyFmt(i8, "qsa_ge_m{d}_xq", .{m}, got_xq.hostSlice(i8).?);
-        try n4.expectSliceKeyFmt(f32, "qsa_ge_m{d}_xs", .{m}, got_xs.hostSlice(f32).?);
     }
 }
 
@@ -1377,7 +1365,7 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
         try n4.expectSliceKeyFmt(u16, "qsa_cancel_mg_m{d}_rot", .{m}, got_rot.hostSlice(u16).?);
     }
 
-    // (B) AttnGateEpilogueUnifiedCore canceling FWHT-256 terms across all 3 epilogues (`M=8, 32`)
+    // (B) AttnGateEpilogueUnifiedCore canceling FWHT-256 terms across both epilogues (`M=8, 32`)
     for ([_]u32{ 8, 32 }) |m| {
         const attn_out = try arena.allocTensor(&.{ 1, @intCast(HQ), @intCast(m), @intCast(HD) }, .bfloat16);
         const gate_sig = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
@@ -1388,8 +1376,6 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
 
         const got_bf16 = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
         const got_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .bfloat16);
-        const got_xq = try arena.allocTensor(&.{ @intCast(m), @intCast(OUT_DIM) }, .int8);
-        const got_xs = try arena.allocTensor(&.{ @intCast(HQ), @intCast(m) }, .float32);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -1407,21 +1393,11 @@ test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across 
             .epilogue = .fwht256_rot,
             .gate_mode = .raw_exact_exp,
         });
-        _ = try qsa_u.encodeAttnGateEpilogue(ctx.dev, &ctx.pipelines, &enc, .{
-            .attn_out = attn_out,
-            .gate_in = q_proj,
-            .xq = got_xq,
-            .xs = got_xs,
-            .epilogue = .fwht256_quant_i8,
-            .gate_mode = .raw_fast_exp,
-        });
         enc.end();
         _ = try cb.commitAndWait();
 
         try n4.expectSliceKeyFmt(u16, "qsa_cancel_ge_m{d}_bf16", .{m}, got_bf16.hostSlice(u16).?);
         try n4.expectSliceKeyFmt(u16, "qsa_cancel_ge_m{d}_rot", .{m}, got_rot.hostSlice(u16).?);
-        try n4.expectSliceKeyFmt(i8, "qsa_cancel_ge_m{d}_xq", .{m}, got_xq.hostSlice(i8).?);
-        try n4.expectSliceKeyFmt(f32, "qsa_cancel_ge_m{d}_xs", .{m}, got_xs.hostSlice(f32).?);
     }
 
     // (C) Unified Split-K Dense SDPA canceling Q*K dot products & V weighted sums across

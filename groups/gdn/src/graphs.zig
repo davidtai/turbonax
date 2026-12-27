@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Composable GatedDeltaNet (GDN) Metal 4.0 kernel-group DAG graphs (`turbonax-gdn`).
 //!
-//! Single-owner geometry/shape constants and KGDAG definitions covering all 12 recorded served
-//! Qwen4 GDN pipeline rows across the 5 target kernels:
+//! Single-owner geometry/shape constants and KGDAG definitions covering the 10 surviving
+//! prefill/replay served Qwen4 GDN pipeline rows across the 4 target kernels:
 //!   1. `msv_gdn_decode_replay`                   -> `gdn_decode_replay_bf16` (1 row)
 //!   2. `tnx_gdn_rot_and_ab`                      -> `gdn_rot_and_ab_2048_32_bf16` (1 row)
-//!   3. `tnx_gdn_norm_gate_quant_prefill`         -> `gdn_norm_gate_quant_prefill_rps{1,4}_bf16` (2 rows)
-//!   4. `tnx_gdn_wy_prep_prework_fused_v6`        -> `gdn_wy_prep_v6_{bf16,f32_alog,f32_alog_init}` (3 rows)
-//!   5. `tnx_gdn_wy_state_out_fused_v6_dv8_smem`  -> `gdn_wy_state_out_v6_dv8_{bf16_tail,f32_aligned,f32_aligned_init,f32_tail,f32_tail_init}` (5 rows)
+//!   3. `tnx_gdn_wy_prep_prework_fused_v6`        -> `gdn_wy_prep_v6_{bf16,f32_alog,f32_alog_init}` (3 rows)
+//!   4. `tnx_gdn_wy_state_out_fused_v6_dv8_smem`  -> `gdn_wy_state_out_v6_dv8_{bf16_tail,f32_aligned,f32_aligned_init,f32_tail,f32_tail_init}` (5 rows)
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
@@ -40,44 +39,12 @@ pub const SUPPORTED_ROT_K: u32 = 2048;
 pub const SUPPORTED_ROT_MAX_M: u32 = 512;
 pub const SUPPORTED_FWHT_BLOCK: u32 = 256;
 pub const SUPPORTED_REPLAY_MAX_T: u32 = 12; // served maximum decode_replay window & path length
-pub const SUPPORTED_NGQ_RPS1_MAX_M: u32 = 63; // explicit rps1 valid for M < 64 (M >= 64 uses rps4)
-pub const SUPPORTED_NGR_MIN_M: u32 = 1;
-pub const SUPPORTED_NGR_MAX_M: u32 = 12; // matches nax_int8 MAX_COMPILED_BM (decode/verify norm_gate_rot)
 pub const SUPPORTED_WY_MAX_BATCH: u32 = 1;
-/// Served `tnx_gdn_decode_1disp_strided` sequence lengths (`L93` TL=1, `L203` TL=8).
-pub const SUPPORTED_DECODE_1DISP_TLS = [_]u32{ 1, 8 };
-pub const SUPPORTED_DECODE_1DISP_MAX_BATCH: u32 = 1;
-/// Served `tnx_gdn_verify_1disp_fused_ab_final` linear sequence lengths (`TL=2..8`).
-pub const SUPPORTED_VERIFY_1DISP_TLS = [_]u32{ 2, 3, 4, 5, 6, 7, 8 };
-/// Served `tnx_gdn_verify_1disp_fused_ab` branching-tree sequence lengths (`TL=3..8`).
-pub const SUPPORTED_VERIFY_1DISP_TREE_TLS = [_]u32{ 3, 4, 5, 6, 7, 8 };
-pub const SUPPORTED_VERIFY_1DISP_MAX_BATCH: u32 = 1;
 
 // Single-owner threadgroup shared-memory allocations (fed to MapCore, Metal static_asserts, and dispatch metrics).
 pub const ROT_AND_AB_SMEM_BYTES: u32 = SUPPORTED_ROT_K * 2 + 8 * 2 * 16 * 4; // 5120
 pub const WY_PREP_SMEM_BYTES: u32 = 16384;
 pub const WY_STATE_OUT_SMEM_BYTES: u32 = 8192;
-pub const DECODE_1DISP_ROW_SMEM_BYTES: u32 = (SUPPORTED_DK * 2) + (SUPPORTED_DK * 2) + (2 * SUPPORTED_DV * 2) + (2 * 4) + (2 * 4); // 1040
-pub const DECODE_1DISP_TL1_SMEM_BYTES: u32 = 1 * DECODE_1DISP_ROW_SMEM_BYTES; // 1040
-pub const DECODE_1DISP_TL8_SMEM_BYTES: u32 = 8 * DECODE_1DISP_ROW_SMEM_BYTES; // 8320
-pub const DECODE_1DISP_SPLIT4_DV_SPLIT: u32 = 4;
-pub const DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES: u32 = (SUPPORTED_DK * 2) + (SUPPORTED_DK * 2) + ((SUPPORTED_DV / DECODE_1DISP_SPLIT4_DV_SPLIT) * 2) + 8; // 584
-pub const VERIFY_1DISP_AB_SMEM_BYTES: u32 = 32 * 4 * 4; // 512
-pub const VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES: u32 = 8 * 2 * 4; // 64
-pub const VERIFY_1DISP_TL2_SMEM_BYTES: u32 = 2 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 2592
-pub const VERIFY_1DISP_TL3_SMEM_BYTES: u32 = 3 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 3632
-pub const VERIFY_1DISP_TL4_SMEM_BYTES: u32 = 4 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 4672
-pub const VERIFY_1DISP_TL5_SMEM_BYTES: u32 = 5 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 5712
-pub const VERIFY_1DISP_TL6_SMEM_BYTES: u32 = 6 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 6752
-pub const VERIFY_1DISP_TL7_SMEM_BYTES: u32 = 7 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 7792
-pub const VERIFY_1DISP_TL8_SMEM_BYTES: u32 = 8 * DECODE_1DISP_ROW_SMEM_BYTES + VERIFY_1DISP_AB_SMEM_BYTES; // 8832
-pub const VERIFY_1DISP_SPLIT4_TL2_SMEM_BYTES: u32 = ((2 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 1232
-pub const VERIFY_1DISP_SPLIT4_TL3_SMEM_BYTES: u32 = ((3 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 1824
-pub const VERIFY_1DISP_SPLIT4_TL4_SMEM_BYTES: u32 = ((4 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 2400
-pub const VERIFY_1DISP_SPLIT4_TL5_SMEM_BYTES: u32 = ((5 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 2992
-pub const VERIFY_1DISP_SPLIT4_TL6_SMEM_BYTES: u32 = ((6 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 3568
-pub const VERIFY_1DISP_SPLIT4_TL7_SMEM_BYTES: u32 = ((7 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 4160
-pub const VERIFY_1DISP_SPLIT4_TL8_SMEM_BYTES: u32 = ((8 * DECODE_1DISP_SPLIT4_ROW_SMEM_BYTES + VERIFY_1DISP_SPLIT4_AB_SMEM_BYTES + 15) / 16) * 16; // 4736
 pub const OQ4E_STEP_S1_SMEM_BYTES: u32 = ((1 * 1030 + 15) / 16) * 16; // 1040
 pub const OQ4E_STEP_S4_SMEM_BYTES: u32 = ((4 * 1030 + 15) / 16) * 16; // 4128
 pub const OQ4E_STEP_S16_SMEM_BYTES: u32 = ((16 * 1030 + 15) / 16) * 16; // 16480

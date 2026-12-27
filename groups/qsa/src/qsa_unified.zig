@@ -47,13 +47,11 @@ pub const DENSE_SDPA_P2_BLOCKS: u32 = ug.DENSE_SDPA_P2_BLOCKS;
 pub const MAX_DENSE_VERIFY_KV_POS: u32 = ug.MAX_DENSE_VERIFY_KV_POS;
 pub const MAX_MERGE_SPLITS: u32 = ug.MAX_MERGE_SPLITS;
 pub const MAX_PREFILL_ROWS: u32 = 65536;
-pub const ATTN_GATE_EPI_MAX_M: u32 = MAX_PREFILL_ROWS;
 pub const MAX_PREP_SEQ: u32 = 32;
 pub const ATTN_PREP_JOINED_MAX_S: u32 = MAX_PREP_SEQ;
 
 const DT_BF16 = op_contract.DTypeSet.only(.bfloat16);
 const DT_F32 = op_contract.DTypeSet.only(.float32);
-const DT_I8 = op_contract.DTypeSet.only(.int8);
 const DT_U32 = op_contract.DTypeSet.only(.uint32);
 
 /// Swappable output epilogue mode across `QsaDecodeMergeGateCore`, `AttnGateEpilogueUnifiedCore`,
@@ -63,8 +61,6 @@ pub const OutEpilogueKind = enum(u8) {
     bf16 = 0,
     /// FWHT-256 rotated BF16 `[M, 4096]` (`AttnOutFwht256RotStore`, HINT8/HINT4L decode/verify).
     fwht256_rot = 1,
-    /// FWHT-256 rotated + B256F INT8 quant `xq [M, 4096]` + `xs [16, M]` (`AttnOutFwht256QuantI8Store`).
-    fwht256_quant_i8 = 2,
 };
 
 /// Gate-input sigmoid computation mode bound as Metal static function constant `slot 1`.
@@ -141,39 +137,24 @@ fn validateOutEpilogueBuffers(
     m_rows: u32,
     out_f: ?op_contract.ArgFacts,
     x_rot_f: ?op_contract.ArgFacts,
-    xq_f: ?op_contract.ArgFacts,
-    xs_f: ?op_contract.ArgFacts,
-) op_contract.Error!struct { out_e: u64, x_rot_e: u64, xq_e: u64, xs_e: u64 } {
+) op_contract.Error!struct { out_e: u64, x_rot_e: u64 } {
     const m_out = try op_contract.checkedMulU64(m_rows, OUT_DIM);
-    const h_m = try op_contract.checkedMulU64(HQ, m_rows);
     switch (epilogue) {
         .bf16 => {
             const of = out_f orelse return error.InvalidShape;
-            if (x_rot_f != null or xq_f != null or xs_f != null) return error.InvalidShape;
+            if (x_rot_f != null) return error.InvalidShape;
             if (try op_contract.checkedPosDimU32(of.shape[0]) != m_rows or
                 try op_contract.checkedPosDimU32(of.shape[1]) != OUT_DIM or
                 !op_contract.isByteOffsetAligned(of, 8)) return error.InvalidShape;
-            return .{ .out_e = m_out, .x_rot_e = 0, .xq_e = 0, .xs_e = 0 };
+            return .{ .out_e = m_out, .x_rot_e = 0 };
         },
         .fwht256_rot => {
             const xf = x_rot_f orelse return error.InvalidShape;
-            if (out_f != null or xq_f != null or xs_f != null) return error.InvalidShape;
+            if (out_f != null) return error.InvalidShape;
             if (try op_contract.checkedPosDimU32(xf.shape[0]) != m_rows or
                 try op_contract.checkedPosDimU32(xf.shape[1]) != OUT_DIM or
                 !op_contract.isByteOffsetAligned(xf, 8)) return error.InvalidShape;
-            return .{ .out_e = 0, .x_rot_e = m_out, .xq_e = 0, .xs_e = 0 };
-        },
-        .fwht256_quant_i8 => {
-            const xqf = xq_f orelse return error.InvalidShape;
-            const xsf = xs_f orelse return error.InvalidShape;
-            if (out_f != null or x_rot_f != null) return error.InvalidShape;
-            if (try op_contract.checkedPosDimU32(xqf.shape[0]) != m_rows or
-                try op_contract.checkedPosDimU32(xqf.shape[1]) != OUT_DIM or
-                try op_contract.checkedPosDimU32(xsf.shape[0]) != HQ or
-                try op_contract.checkedPosDimU32(xsf.shape[1]) != m_rows or
-                !op_contract.isByteOffsetAligned(xqf, 4) or
-                !op_contract.isByteOffsetAligned(xsf, 4)) return error.InvalidShape;
-            return .{ .out_e = 0, .x_rot_e = 0, .xq_e = m_out, .xs_e = h_m };
+            return .{ .out_e = 0, .x_rot_e = m_out };
         },
     }
 }
@@ -205,15 +186,12 @@ pub const DecodeMergeGateSpec = struct {
     out: ?Tensor = null,
     /// Output for `.fwht256_rot`: `[M, 4096]` bf16, 8B aligned.
     x_rot: ?Tensor = null,
-    /// Dropped `.fwht256_quant_i8` fields kept null-defaulted so callers passing them are refused fail-closed.
-    xq: ?Tensor = null,
-    xs: ?Tensor = null,
     epilogue: OutEpilogueKind,
     gate_mode: GateMode,
     slot_layout: PartialSlotLayout = .row_major_m_hq,
 };
 
-pub const DecodeMergeGateArg = enum(u8) { pacc, pml, gate_in, out, x_rot, xq, xs };
+pub const DecodeMergeGateArg = enum(u8) { pacc, pml, gate_in, out, x_rot };
 pub const DecodeMergeGateMeta = struct {
     epilogue: OutEpilogueKind,
     gate_mode: GateMode,
@@ -232,9 +210,6 @@ fn validateDecodeMergeGateDims(
     facts: *const op_contract.Facts(DecodeMergeGateArg),
     meta: DecodeMergeGateMeta,
 ) op_contract.Error!op_contract.Need(DecodeMergeGateArg, DecodeMergeGateDims) {
-    // Dropped `qsa_decode_merge_gate_quant_i8` -> fail-closed refusal before launch.
-    if (meta.epilogue == .fwht256_quant_i8) return error.InvalidShape;
-
     const paf = facts.get(.pacc) orelse return error.InvalidShape;
     const pmf = facts.get(.pml) orelse return error.InvalidShape;
     const gf = facts.get(.gate_in) orelse return error.InvalidShape;
@@ -278,8 +253,6 @@ fn validateDecodeMergeGateDims(
         m_rows,
         facts.get(.out),
         facts.get(.x_rot),
-        facts.get(.xq),
-        facts.get(.xs),
     );
     const slots = try op_contract.checkedMulU64(m_rows, HQ);
     const slot_ns = try op_contract.checkedMulU64(slots, ns);
@@ -298,8 +271,6 @@ fn validateDecodeMergeGateDims(
             .gate_in = try op_contract.checkedMulU64(m_rows, q_stride),
             .out = outs.out_e,
             .x_rot = outs.x_rot_e,
-            .xq = outs.xq_e,
-            .xs = outs.xs_e,
         }),
     };
 }
@@ -316,8 +287,6 @@ pub const DECODE_MERGE_GATE_CONTRACT: op_contract.OpContract(
         .gate_in = argSpec(.buffer_ro, true, op_contract.Rank.exact(2), DT_BF16, .exact),
         .out = argSpec(.buffer_wo, false, op_contract.Rank.exact(2), DT_BF16, .exact),
         .x_rot = argSpec(.buffer_wo, false, op_contract.Rank.exact(2), DT_BF16, .exact),
-        .xq = argSpec(.buffer_wo, false, op_contract.Rank.exact(2), DT_I8, .exact),
-        .xs = argSpec(.buffer_wo, false, op_contract.Rank.exact(2), DT_F32, .exact),
     }),
     .kernels = .init(.{ .metal = &.{
         MERGE_GATE_BUNDLES[0].fn_name_z,
@@ -346,7 +315,6 @@ pub fn prewarmDecodeMergeGate(
     gate_mode: GateMode,
     ns: u32,
 ) DispatchError!qs.Pipeline {
-    if (epilogue == .fwht256_quant_i8) return error.InvalidShape;
     if (ns == 0 or ns > MAX_MERGE_SPLITS) return error.InvalidShape;
     try validateGateStride(gate_mode, q_stride);
     const fc = try makeDecodeMergeGateFnConstants(q_stride, gate_mode, ns);
@@ -382,8 +350,6 @@ pub fn encodeDecodeMergeGateWithPso(
         .gate_in = spec.gate_in.facts(),
         .out = if (spec.out) |t| t.facts() else null,
         .x_rot = if (spec.x_rot) |t| t.facts() else null,
-        .xq = if (spec.xq) |t| t.facts() else null,
-        .xs = if (spec.xs) |t| t.facts() else null,
     });
     const v = try op_contract.validate(&DECODE_MERGE_GATE_CONTRACT, .metal, &facts, .{
         .epilogue = spec.epilogue,
@@ -471,8 +437,6 @@ pub fn encodeDecodeMergeGate(
         .gate_in = spec.gate_in.facts(),
         .out = if (spec.out) |t| t.facts() else null,
         .x_rot = if (spec.x_rot) |t| t.facts() else null,
-        .xq = if (spec.xq) |t| t.facts() else null,
-        .xs = if (spec.xs) |t| t.facts() else null,
     });
     const v = try op_contract.validate(&DECODE_MERGE_GATE_CONTRACT, .metal, &facts, .{
         .epilogue = spec.epilogue,
@@ -493,13 +457,11 @@ pub fn encodeDecodeMergeGate(
 pub const GATE_EPI_BUNDLES = [_]qs.KernelBundle{
     bundleFor("qsa_attn_gate_epi_bf16"),
     bundleFor("qsa_attn_gate_epi_rot_bf16"),
-    bundleFor("qsa_attn_gate_epi_quant_i8"),
 };
 
 const GATE_EPI_ROOTS = [_]fusion.tree.Root{
     ug.graph_qsa_attn_gate_epi_bf16.single,
     ug.graph_qsa_attn_gate_epi_rot_bf16.single,
-    ug.graph_qsa_attn_gate_epi_quant_i8.single,
 };
 
 pub const AttnGateEpilogueSpec = struct {
@@ -509,15 +471,13 @@ pub const AttnGateEpilogueSpec = struct {
     gate_in: Tensor,
     out: ?Tensor = null,
     x_rot: ?Tensor = null,
-    xq: ?Tensor = null,
-    xs: ?Tensor = null,
     epilogue: OutEpilogueKind,
     gate_mode: GateMode,
     /// Rows per threadgroup (`1` -> TG=32 for decode/verify, `8` -> TG=256 for prefill; null auto-selects).
     rows_per_tg: ?u32 = null,
 };
 
-pub const AttnGateEpiArg = enum(u8) { attn_out, gate_in, out, x_rot, xq, xs };
+pub const AttnGateEpiArg = enum(u8) { attn_out, gate_in, out, x_rot };
 pub const AttnGateEpiMeta = struct {
     epilogue: OutEpilogueKind,
     gate_mode: GateMode,
@@ -557,8 +517,6 @@ fn validateAttnGateEpiDims(
         m_rows,
         facts.get(.out),
         facts.get(.x_rot),
-        facts.get(.xq),
-        facts.get(.xs),
     );
     return .{
         .dims = .{
@@ -573,8 +531,6 @@ fn validateAttnGateEpiDims(
             .gate_in = try op_contract.checkedMulU64(m_rows, q_stride),
             .out = outs.out_e,
             .x_rot = outs.x_rot_e,
-            .xq = outs.xq_e,
-            .xs = outs.xs_e,
         }),
     };
 }
@@ -590,13 +546,10 @@ pub const ATTN_GATE_EPI_CONTRACT: op_contract.OpContract(
         .gate_in = argSpec(.buffer_ro, true, op_contract.Rank.exact(2), DT_BF16, .exact),
         .out = argSpec(.buffer_wo, false, op_contract.Rank.exact(2), DT_BF16, .exact),
         .x_rot = argSpec(.buffer_wo, false, op_contract.Rank.exact(2), DT_BF16, .exact),
-        .xq = argSpec(.buffer_wo, false, op_contract.Rank.exact(2), DT_I8, .exact),
-        .xs = argSpec(.buffer_wo, false, op_contract.Rank.exact(2), DT_F32, .exact),
     }),
     .kernels = .init(.{ .metal = &.{
         GATE_EPI_BUNDLES[0].fn_name_z,
         GATE_EPI_BUNDLES[1].fn_name_z,
-        GATE_EPI_BUNDLES[2].fn_name_z,
     } }),
     .dims = validateAttnGateEpiDims,
 };
@@ -635,10 +588,6 @@ fn bindGateEpiVariant(
     switch (epi_idx) {
         0 => try enc.setTensor(spec.out.?, comptime prep.bufSlot(root, "out")),
         1 => try enc.setTensor(spec.x_rot.?, comptime prep.bufSlot(root, "x_rot")),
-        2 => {
-            try enc.setTensor(spec.xq.?, comptime prep.bufSlot(root, "xq"));
-            try enc.setTensor(spec.xs.?, comptime prep.bufSlot(root, "xs"));
-        },
         else => unreachable,
     }
     try enc.setValue(ug.AttnGateEpiParams, p, comptime prep.paramsSlot(root));
@@ -654,8 +603,6 @@ pub fn encodeAttnGateEpilogueWithPso(
         .gate_in = spec.gate_in.facts(),
         .out = if (spec.out) |t| t.facts() else null,
         .x_rot = if (spec.x_rot) |t| t.facts() else null,
-        .xq = if (spec.xq) |t| t.facts() else null,
-        .xs = if (spec.xs) |t| t.facts() else null,
     });
     const v = try op_contract.validate(&ATTN_GATE_EPI_CONTRACT, .metal, &facts, .{
         .epilogue = spec.epilogue,
@@ -675,7 +622,6 @@ pub fn encodeAttnGateEpilogueWithPso(
     switch (epi_idx) {
         0 => try bindGateEpiVariant(0, enc, spec, &p),
         1 => try bindGateEpiVariant(1, enc, spec, &p),
-        2 => try bindGateEpiVariant(2, enc, spec, &p),
         else => unreachable,
     }
     try enc.launchThreadgroups(v.ticket(), grid, tg);
@@ -703,8 +649,6 @@ pub fn encodeAttnGateEpilogue(
         .gate_in = spec.gate_in.facts(),
         .out = if (spec.out) |t| t.facts() else null,
         .x_rot = if (spec.x_rot) |t| t.facts() else null,
-        .xq = if (spec.xq) |t| t.facts() else null,
-        .xs = if (spec.xs) |t| t.facts() else null,
     });
     const v = try op_contract.validate(&ATTN_GATE_EPI_CONTRACT, .metal, &facts, .{
         .epilogue = spec.epilogue,
@@ -786,13 +730,11 @@ pub const DenseSdpaRowSchedule = struct {
 /// - HINT8/HINT4L (`.fwht256_rot`) ALWAYS runs single-pass Plan 1 (32 chains, 0 BF16 partial
 ///   rounding) across all dense lengths (`1..16383`), matching `main`'s `ops.sdpa` at 0 ULP.
 /// - Only oQ4e (`.bf16`) switches to Plan 2 at `n_keys >= 1024` (matching `encodeOq4eDenseSdpaGate`).
-/// - `.fwht256_quant_i8` is dropped on Dense SDPA and returns `null`.
 pub fn selectDenseSdpaUnifiedPlan(
     first_keys: u32,
     last_keys: u32,
     epilogue: OutEpilogueKind,
 ) ?DenseSdpaUnifiedPlan {
-    if (epilogue == .fwht256_quant_i8) return null;
     if (first_keys == 0 or first_keys > last_keys or last_keys >= DENSE_SDPA_MAX_KEYS) return null;
     if (epilogue != .bf16) return .plan1;
     if (last_keys < DENSE_SDPA_TWO_PASS_KEYS) return .plan1;
@@ -807,14 +749,12 @@ pub fn selectDenseSdpaUnifiedPlan(
 ///   - `tree_masks == null`: row `r` sees `kv_pos + r + 1` keys, chunked into runs of `<= 8` rows
 ///     splitting cleanly at `1024`.
 ///   - `tree_masks != null`: row `r` sees `kv_pos + @popCount(eff_mask[r])` keys (`M <= 8`).
-/// - `.fwht256_quant_i8` is refused fail-closed.
 pub fn planDenseSdpaRowRuns(
     kv_pos: u32,
     rows: u32,
     epilogue: OutEpilogueKind,
     tree_masks: ?[]const u32,
 ) op_contract.Error!DenseSdpaRowSchedule {
-    if (epilogue == .fwht256_quant_i8) return error.InvalidShape;
     const max_rows: u32 = if (tree_masks != null) MAX_VERIFY_ROWS else MAX_SLICED_PROMPT_M;
     if (rows == 0 or rows > max_rows) return error.InvalidShape;
     const n_keys = std.math.add(u32, kv_pos, rows) catch return error.InvalidShape;
@@ -930,10 +870,6 @@ pub const DenseSdpaUnifiedSpec = struct {
     out: ?Tensor = null,
     /// Output for `.fwht256_rot`: `[M, 4096]` bf16, 8B aligned.
     x_rot: ?Tensor = null,
-    /// Output for `.fwht256_quant_i8`: `xq [M, 4096]` i8, 4B aligned.
-    xq: ?Tensor = null,
-    /// Output for `.fwht256_quant_i8`: `xs [16, M]` f32, 4B aligned.
-    xs: ?Tensor = null,
     /// Total valid keys (`kv_pos + cand_len`; for linear causal with `M` rows, `kv_pos + M`).
     n_keys: u32,
     /// Optional explicit history length `kv_pos` (`null` defaults to `n_keys - M`).
@@ -1095,7 +1031,7 @@ pub const DENSE_SDPA_P2_CHAINS_CONTRACT = makeChainsContract(.plan2, false, fals
 pub const DENSE_SDPA_P1_SEP_CHAINS_CONTRACT = makeChainsContract(.plan1, false, true, 2);
 pub const DENSE_SDPA_P1_SEP_TREE_CHAINS_CONTRACT = makeChainsContract(.plan1, true, true, 3);
 
-pub const DenseSdpaCombineArg = enum(u8) { maxs, sums, third, gate_in, out, x_rot, xq, xs };
+pub const DenseSdpaCombineArg = enum(u8) { maxs, sums, third, gate_in, out, x_rot };
 pub const DenseSdpaCombineMeta = struct {
     epilogue: OutEpilogueKind,
     gate_mode: GateMode,
@@ -1115,7 +1051,6 @@ fn validateDenseSdpaCombineDims(
             facts: *const op_contract.Facts(DenseSdpaCombineArg),
             meta: DenseSdpaCombineMeta,
         ) op_contract.Error!op_contract.Need(DenseSdpaCombineArg, DenseSdpaCombineDims) {
-            if (meta.epilogue == .fwht256_quant_i8) return error.InvalidShape;
             if (plan == .plan2 and meta.epilogue != .bf16) return error.InvalidShape;
 
             const mf = facts.get(.maxs) orelse return error.InvalidShape;
@@ -1139,8 +1074,6 @@ fn validateDenseSdpaCombineDims(
                 rows,
                 facts.get(.out),
                 facts.get(.x_rot),
-                facts.get(.xq),
-                facts.get(.xs),
             );
             const blocks: u64 = if (plan == .plan1) DENSE_SDPA_P1_BLOCKS else DENSE_SDPA_P2_BLOCKS;
             const scratch_rows: u32 = @min(rows, MAX_VERIFY_ROWS);
@@ -1159,8 +1092,6 @@ fn validateDenseSdpaCombineDims(
                     .gate_in = try op_contract.checkedMulU64(rows, q_stride),
                     .out = outs.out_e,
                     .x_rot = outs.x_rot_e,
-                    .xq = outs.xq_e,
-                    .xs = outs.xs_e,
                 }),
             };
         }
@@ -1188,8 +1119,6 @@ fn makeCombineContract(
             .gate_in = argSpec(.buffer_ro, true, op_contract.Rank.exact(2), DT_BF16, .exact),
             .out = argSpec(.buffer_wo, false, op_contract.Rank.exact(2), DT_BF16, .exact),
             .x_rot = argSpec(.buffer_wo, false, op_contract.Rank.exact(2), DT_BF16, .exact),
-            .xq = argSpec(.buffer_wo, false, op_contract.Rank.exact(2), DT_I8, .exact),
-            .xs = argSpec(.buffer_wo, false, op_contract.Rank.exact(2), DT_F32, .exact),
         }),
         .kernels = .init(.{ .metal = metal_kernels }),
         .dims = validateDenseSdpaCombineDims(plan),
@@ -1239,11 +1168,10 @@ pub fn prewarmDenseSdpaUnifiedCombine(
         .plan1 => switch (epilogue) {
             .bf16 => 0,
             .fwht256_rot => 1,
-            .fwht256_quant_i8 => return error.InvalidShape,
         },
         .plan2 => switch (epilogue) {
             .bf16 => 2,
-            .fwht256_rot, .fwht256_quant_i8 => return error.InvalidShape,
+            .fwht256_rot => return error.InvalidShape,
         },
         .split_p1_p2 => return error.InvalidShape,
     };
@@ -1267,7 +1195,6 @@ const DenseSdpaPlan2Validated = struct {
 };
 
 fn validateDenseSdpaPlan1Slice(spec: DenseSdpaUnifiedSpec) op_contract.Error!DenseSdpaPlan1Validated {
-    if (spec.epilogue == .fwht256_quant_i8) return error.InvalidShape;
     const outs = spec.scratch.p1_outs orelse return error.InvalidShape;
     const has_tree = (spec.tree_mask != null);
     const has_sep = (spec.k_cand != null) or (spec.v_cand != null);
@@ -1299,8 +1226,6 @@ fn validateDenseSdpaPlan1Slice(spec: DenseSdpaUnifiedSpec) op_contract.Error!Den
         .gate_in = spec.gate_in.facts(),
         .out = if (spec.out) |t| t.facts() else null,
         .x_rot = if (spec.x_rot) |t| t.facts() else null,
-        .xq = if (spec.xq) |t| t.facts() else null,
-        .xs = if (spec.xs) |t| t.facts() else null,
     });
     const vm = try op_contract.validate(&DENSE_SDPA_P1_COMBINE_CONTRACT, .metal, &m_facts, .{
         .epilogue = spec.epilogue,
@@ -1336,8 +1261,6 @@ fn validateDenseSdpaPlan2Slice(spec: DenseSdpaUnifiedSpec) op_contract.Error!Den
         .gate_in = spec.gate_in.facts(),
         .out = if (spec.out) |t| t.facts() else null,
         .x_rot = if (spec.x_rot) |t| t.facts() else null,
-        .xq = if (spec.xq) |t| t.facts() else null,
-        .xs = if (spec.xs) |t| t.facts() else null,
     });
     const vm = try op_contract.validate(&DENSE_SDPA_P2_COMBINE_CONTRACT, .metal, &m_facts, .{
         .epilogue = spec.epilogue,
@@ -1547,7 +1470,6 @@ pub fn encodeDenseSdpaUnified(
     enc: *qs.Encoder,
     spec: DenseSdpaUnifiedSpec,
 ) DispatchError!DispatchResult {
-    if (spec.epilogue == .fwht256_quant_i8) return error.InvalidShape;
     if (spec.queries.ndim != 4 or spec.queries.shape[2] <= 0) return error.InvalidShape;
     const rows: u32 = @intCast(spec.queries.shape[2]);
     const has_tree = (spec.tree_mask != null);
@@ -2079,12 +2001,13 @@ pub fn encodeAttnPrepJoinedDirectKv(
 // Host Unit & Negative-Contract Tests (zero GPU required)
 // =============================================================================
 
-test "qsa_unified: 14 served graphs registry, 2 dropped FC modes, and MergeGate M=1..16 + dropped-form refusals" {
-    try std.testing.expectEqual(@as(usize, 14), ug.GRAPHS.len);
+test "qsa_unified: 13 served graphs registry, 2 dropped FC modes, and MergeGate M=1..16 + dropped-form refusals" {
+    try std.testing.expectEqual(@as(usize, 13), ug.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 2), @typeInfo(OutEpilogueKind).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 3), @typeInfo(GateMode).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 1), @typeInfo(PartialSlotLayout).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 2), MERGE_GATE_BUNDLES.len);
-    try std.testing.expectEqual(@as(usize, 3), GATE_EPI_BUNDLES.len);
+    try std.testing.expectEqual(@as(usize, 2), GATE_EPI_BUNDLES.len);
     try std.testing.expectEqual(@as(usize, 4), DENSE_SDPA_CHAINS_BUNDLES.len);
     try std.testing.expectEqual(@as(usize, 3), DENSE_SDPA_COMBINE_BUNDLES.len);
 
@@ -2100,8 +2023,6 @@ test "qsa_unified: 14 served graphs registry, 2 dropped FC modes, and MergeGate 
             .gate_in = prep.makeFakeFacts(&.{ m, OUT_DIM }, .bfloat16, 3),
             .out = prep.makeFakeFacts(&.{ m, OUT_DIM }, .bfloat16, 4),
             .x_rot = null,
-            .xq = null,
-            .xs = null,
         });
         const v1 = try op_contract.validate(&DECODE_MERGE_GATE_CONTRACT, .metal, &f_bf16, .{
             .epilogue = .bf16,
@@ -2117,8 +2038,6 @@ test "qsa_unified: 14 served graphs registry, 2 dropped FC modes, and MergeGate 
             .gate_in = prep.makeFakeFacts(&.{ m, JOINED_Q_STRIDE }, .bfloat16, 3),
             .out = null,
             .x_rot = prep.makeFakeFacts(&.{ m, OUT_DIM }, .bfloat16, 4),
-            .xq = null,
-            .xs = null,
         });
         const v2 = try op_contract.validate(&DECODE_MERGE_GATE_CONTRACT, .metal, &f_rot, .{
             .epilogue = .fwht256_rot,
@@ -2128,32 +2047,6 @@ test "qsa_unified: 14 served graphs registry, 2 dropped FC modes, and MergeGate 
         try std.testing.expectEqual(@as(u32, 64), v2.dims.ns);
     }
 
-    // Dropped `qsa_decode_merge_gate_quant_i8` MUST be refused fail-closed before launch!
-    const bad_q8: op_contract.Facts(DecodeMergeGateArg) = .init(.{
-        .pacc = prep.makeFakeFacts(&.{ 4, HQ, 65, HEAD_DIM }, .float32, 1),
-        .pml = prep.makeFakeFacts(&.{ 4, HQ, 65, 2 }, .float32, 2),
-        .gate_in = prep.makeFakeFacts(&.{ 4, STANDALONE_Q_STRIDE }, .bfloat16, 3),
-        .out = null,
-        .x_rot = null,
-        .xq = prep.makeFakeFacts(&.{ 4, OUT_DIM }, .int8, 4),
-        .xs = prep.makeFakeFacts(&.{ HQ, 4 }, .float32, 5),
-    });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_MERGE_GATE_CONTRACT, .metal, &bad_q8, .{
-        .epilogue = .fwht256_quant_i8,
-        .gate_mode = .raw_fast_exp,
-        .slot_layout = .row_major_m_hq,
-    }));
-    try std.testing.expectError(error.InvalidShape, prewarmDecodeMergeGate(dummy_dev, &dummy_cache, .fwht256_quant_i8, STANDALONE_Q_STRIDE, .raw_fast_exp, 65));
-    try std.testing.expectError(error.InvalidShape, encodeDecodeMergeGate(dummy_dev, &dummy_cache, &dummy_enc, .{
-        .pacc = makeDummyTensorOff(&.{ 4, HQ, 65, HEAD_DIM }, .float32, 1, 0),
-        .pml = makeDummyTensorOff(&.{ 4, HQ, 65, 2 }, .float32, 2, 0),
-        .gate_in = makeDummyTensorOff(&.{ 4, STANDALONE_Q_STRIDE }, .bfloat16, 3, 0),
-        .xq = makeDummyTensorOff(&.{ 4, OUT_DIM }, .int8, 4, 0),
-        .xs = makeDummyTensorOff(&.{ HQ, 4 }, .float32, 5, 0),
-        .epilogue = .fwht256_quant_i8,
-        .gate_mode = .raw_fast_exp,
-    }));
-
     // Negative: M = 17 (> MAX_SLICED_PROMPT_M = 16) MUST be refused before launch!
     const bad_m17: op_contract.Facts(DecodeMergeGateArg) = .init(.{
         .pacc = prep.makeFakeFacts(&.{ 17, HQ, 65, HEAD_DIM }, .float32, 1),
@@ -2161,8 +2054,6 @@ test "qsa_unified: 14 served graphs registry, 2 dropped FC modes, and MergeGate 
         .gate_in = prep.makeFakeFacts(&.{ 17, OUT_DIM }, .bfloat16, 3),
         .out = prep.makeFakeFacts(&.{ 17, OUT_DIM }, .bfloat16, 4),
         .x_rot = null,
-        .xq = null,
-        .xs = null,
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_MERGE_GATE_CONTRACT, .metal, &bad_m17, .{
         .epilogue = .bf16,
@@ -2185,8 +2076,6 @@ test "qsa_unified: 14 served graphs registry, 2 dropped FC modes, and MergeGate 
         .gate_in = prep.makeFakeFacts(&.{ 4, OUT_DIM }, .bfloat16, 3),
         .out = prep.makeFakeFacts(&.{ 4, OUT_DIM }, .bfloat16, 4),
         .x_rot = null,
-        .xq = null,
-        .xs = null,
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_MERGE_GATE_CONTRACT, .metal, &bad_hm, .{
         .epilogue = .bf16,
@@ -2201,8 +2090,6 @@ test "qsa_unified: 14 served graphs registry, 2 dropped FC modes, and MergeGate 
         .gate_in = prep.makeFakeFacts(&.{ 1, OUT_DIM }, .bfloat16, 3),
         .out = prep.makeFakeFacts(&.{ 1, OUT_DIM }, .bfloat16, 4),
         .x_rot = null,
-        .xq = null,
-        .xs = null,
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_MERGE_GATE_CONTRACT, .metal, &bad_ns, .{
         .epilogue = .bf16,
@@ -2217,8 +2104,6 @@ test "qsa_unified: 14 served graphs registry, 2 dropped FC modes, and MergeGate 
         .gate_in = prep.makeFakeFacts(&.{ 1, OUT_DIM }, .bfloat16, 3),
         .out = prep.makeFakeFacts(&.{ 1, OUT_DIM }, .bfloat16, 4),
         .x_rot = null,
-        .xq = null,
-        .xs = null,
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&DECODE_MERGE_GATE_CONTRACT, .metal, &bad_gm, .{
         .epilogue = .bf16,
@@ -2246,7 +2131,6 @@ test "qsa_unified: Unified Split-K Dense SDPA contracts, M=9..16 slicing, droppe
     // Plan selection checks:
     // - oQ4e (`.bf16`): Plan 1 (< 1024), straddle split_p1_p2, Plan 2 (>= 1024), OOB >= 16384 -> null.
     // - HINT8/HINT4L (`.fwht256_rot`): ALWAYS Plan 1 across all dense lengths.
-    // - Dropped `.fwht256_quant_i8`: always `null`.
     try std.testing.expectEqual(DenseSdpaUnifiedPlan.plan1, selectDenseSdpaUnifiedPlan(1, 1023, .bf16).?);
     try std.testing.expectEqual(DenseSdpaUnifiedPlan.split_p1_p2, selectDenseSdpaUnifiedPlan(1022, 1025, .bf16).?);
     try std.testing.expectEqual(DenseSdpaUnifiedPlan.split_p1_p2, selectDenseSdpaUnifiedPlan(1021, 1028, .bf16).?);
@@ -2257,16 +2141,13 @@ test "qsa_unified: Unified Split-K Dense SDPA contracts, M=9..16 slicing, droppe
     try std.testing.expectEqual(DenseSdpaUnifiedPlan.plan1, selectDenseSdpaUnifiedPlan(1021, 1028, .fwht256_rot).?);
     try std.testing.expectEqual(DenseSdpaUnifiedPlan.plan1, selectDenseSdpaUnifiedPlan(2041, 2048, .fwht256_rot).?);
     try std.testing.expectEqual(@as(?DenseSdpaUnifiedPlan, null), selectDenseSdpaUnifiedPlan(16380, 16384, .fwht256_rot));
-    try std.testing.expectEqual(@as(?DenseSdpaUnifiedPlan, null), selectDenseSdpaUnifiedPlan(1, 64, .fwht256_quant_i8));
 
     // Prewarm fail-closed refusals for EVERY dropped Chains & Combine graph!
     try std.testing.expectError(error.InvalidShape, prewarmDenseSdpaUnifiedChains(dummy_dev, &dummy_cache, .plan1, true, false)); // p1_tree_chains dropped
     try std.testing.expectError(error.InvalidShape, prewarmDenseSdpaUnifiedChains(dummy_dev, &dummy_cache, .plan2, true, false)); // p2_tree_chains dropped
     try std.testing.expectError(error.InvalidShape, prewarmDenseSdpaUnifiedChains(dummy_dev, &dummy_cache, .plan2, false, true)); // p2_sep_chains dropped
     try std.testing.expectError(error.InvalidShape, prewarmDenseSdpaUnifiedChains(dummy_dev, &dummy_cache, .plan2, true, true)); // p2_sep_tree_chains dropped
-    try std.testing.expectError(error.InvalidShape, prewarmDenseSdpaUnifiedCombine(dummy_dev, &dummy_cache, .plan1, .fwht256_quant_i8, JOINED_Q_STRIDE, .raw_fast_exp)); // p1_combine_quant_i8 dropped
     try std.testing.expectError(error.InvalidShape, prewarmDenseSdpaUnifiedCombine(dummy_dev, &dummy_cache, .plan2, .fwht256_rot, JOINED_Q_STRIDE, .raw_exact_exp)); // p2_combine_rot_bf16 dropped
-    try std.testing.expectError(error.InvalidShape, prewarmDenseSdpaUnifiedCombine(dummy_dev, &dummy_cache, .plan2, .fwht256_quant_i8, JOINED_Q_STRIDE, .raw_fast_exp)); // p2_combine_quant_i8 dropped
 
     // Sliced M = 9, 12, 16 row schedules (linear contiguous KV, each run <= 8 rows, straddling 1024).
     {
@@ -2289,8 +2170,7 @@ test "qsa_unified: Unified Split-K Dense SDPA contracts, M=9..16 slicing, droppe
         };
         try std.testing.expectEqualSlices(DenseSdpaRowRun, &exp_rot, s_m12_rot.slice());
 
-        // Dropped `.fwht256_quant_i8` refused in `planDenseSdpaRowRuns`, and M=17 refused.
-        try std.testing.expectError(error.InvalidShape, planDenseSdpaRowRuns(100, 4, .fwht256_quant_i8, null));
+        // M=17 refused.
         try std.testing.expectError(error.InvalidShape, planDenseSdpaRowRuns(100, 17, .bf16, null));
         // Tree schedule strictly <= 8 rows.
         const tm9 = [_]u32{ 0x01, 0x03, 0x07, 0x0F, 0x1F, 0x3F, 0x7F, 0xFF, 0x1FF };
@@ -2378,17 +2258,6 @@ test "qsa_unified: Unified Split-K Dense SDPA contracts, M=9..16 slicing, droppe
         },
     };
 
-    // Dropped D1: DenseSdpaUnified with `.fwht256_quant_i8` -> refused pre-launch!
-    {
-        var s = base_p1;
-        s.gate_in = makeDummyTensorOff(&.{ rows, JOINED_Q_STRIDE }, .bfloat16, 5, 0);
-        s.out = null;
-        s.xq = makeDummyTensorOff(&.{ rows, OUT_DIM }, .int8, 12, 0);
-        s.xs = makeDummyTensorOff(&.{ HQ, rows }, .float32, 13, 0);
-        s.epilogue = .fwht256_quant_i8;
-        s.gate_mode = .raw_fast_exp;
-        try std.testing.expectError(error.InvalidShape, encodeDenseSdpaUnified(dummy_dev, &dummy_cache, &dummy_enc, s));
-    }
     // Dropped D2: tree_mask with contiguous KV (`k_cand == null`) -> refused pre-launch (Plan 1 & Plan 2)!
     {
         var tm_causal = [_]u32{ 0x01, 0x03, 0x05, 0x0B };

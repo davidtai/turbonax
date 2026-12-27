@@ -4,16 +4,16 @@
 
 ## Graph
 
-This is the graph `nax_int8_hint4l_moe_s2_reuse2_bf16` from `groups/nax_int8/src/graphs.zig`.
+This is the cold hybrid graph `nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16` from `groups/nax_int8/src/graphs.zig`.
 
 ```mermaid
 flowchart LR
-  subgraph G["graph nax_int8_hint4l_moe_s2_reuse2_bf16"]
+  subgraph G["graph nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16"]
     inb["x_rot [M*8, 512] BF16, w [E, 2048, 256] U8, ms [E, 2048, 2] U64,<br/>ws [E, 2048, 2] FP32, scores [M*8] BF16"]
-    lk["active_exp [max_u] U32, exp_off [max_u+1] U32,<br/>num_active [1] U32, sorted_pair [M*8] U32"]
-    in["in slot<br/>Hint4lGroupedS2Bf16Loader<br/>(expert_u = z, pair-order input)"]
+    lk["active_exp [max_u] U32, exp_off [max_u+1] U32,<br/>num_active [1] U32, sorted_pair [M*8] U32, hot_meta [4] U32"]
+    in["in slot<br/>Hint4lColdS2Bf16Loader<br/>(expert_u = z + hot_meta[0], sorted-order input)"]
     core["Hint4lMoeGroupedS2Core<br/>map core, 8 simdgroups, zero SMEM"]
-    st["store slot<br/>Hint4lGroupedS2Bf16Store<br/>(pair-order output)"]
+    st["store slot<br/>Hint4lColdS2Bf16Store<br/>(sorted-order output)"]
     y["y<br/>BF16 [M*8, 2048]"]
     inb --> in --> core
     lk --> core
@@ -23,10 +23,9 @@ flowchart LR
 
 The loader and store structs are compile-time carriers; the core reads the buffers through the generated `Bindings`:
 
-- `Hint4lGroupedS2Bf16Loader` (node `nax_int8_h4_grouped_s2_loader`) fills `in` as a `source_loader`. Its `expert_u(b, z)` returns `z`; it sets `is_cold_offset = false` and `is_sorted_x = false`.
+- `Hint4lColdS2Bf16Loader` (node `nax_int8_h4_cold_s2_loader`) fills `in` as a `source_loader`. Its `expert_u(b, z)` returns `z + hot_meta[0]`; it sets `is_cold_offset = true` and `is_sorted_x = true`.
 - `Hint4lMoeGroupedS2Core` calls `Loader::expert_u(b, block_z)`, checks `Loader::is_sorted_x` and reads `Store::is_out_sorted` as compile-time flags.
-- `Hint4lGroupedS2Bf16Store` (node `nax_int8_h4_grouped_s2_store`) fills `store`; `is_out_sorted = false`.
-- `Hint4lColdS2Bf16Loader` (node `nax_int8_h4_cold_s2_loader`, `expert_u` returns `z + hot_meta[0]`, `is_sorted_x = true`) and `Hint4lColdS2Bf16Store` (node `nax_int8_h4_cold_s2_store`, `is_out_sorted = true`) are the cold variants in this file. They are used by the graph `nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16` in `graphs.zig`.
+- `Hint4lColdS2Bf16Store` (node `nax_int8_h4_cold_s2_store`) fills `store`; `is_out_sorted = true`.
 
 ## Inputs and outputs
 
@@ -42,8 +41,9 @@ From `groups/nax_int8/src/hint4l_moe_hybrid.zig` (`encodeHint4lMoeColdS2`). M is
 | `exp_off` | read only | U32 | `[max_u + 1]` | Pair range `exp_off[u] .. exp_off[u + 1]` of slot `u` |
 | `num_active` | read only | U32 | `[1]` | Number of active experts |
 | `sorted_pair` | read only | U32 | `[M * 8]` | Pair id per sorted position |
+| `hot_meta` | read only | U32 | `[4]` | Hybrid split metadata (`hot_meta[0]` = number of hot experts skipped by cold grid) |
 | `scores` | read only | BF16 | `[M * 8]` or `[M, 8]` | `scores[pair_id]` is the routing score of that pair; the contract accepts rank 1 or 2 (contiguous, same element count) |
-| `y` | write only | BF16 | `[M * 8, 2048]` | Row-contiguous, written in pair-id order in the main graph |
+| `y` | write only | BF16 | `[M * 8, 2048]` | Row-contiguous, written in sorted position order |
 
 The graph declares no scalar operands and has no params binding. Buffer slots are read from the graph ABI with `bufSlot`.
 
@@ -51,8 +51,8 @@ The graph declares no scalar operands and has no params binding. Buffer slots ar
 
 | Slot | What it must provide | Owner of the list |
 |---|---|---|
-| `in` | A loader struct with `expert_u(b, z)`, `is_cold_offset` and `is_sorted_x` | Node declarations in `groups/nax_int8/src/graphs.zig` (`node_h4_grouped_s2_loader`, `node_h4_cold_s2_loader`) |
-| `store` | A store struct with `is_out_sorted` | Same file (`node_h4_grouped_s2_store`, `node_h4_cold_s2_store`) |
+| `in` | A loader struct with `expert_u(b, z)`, `is_cold_offset` and `is_sorted_x` | Node declaration in `groups/nax_int8/src/graphs.zig` (`node_h4_cold_s2_loader`) |
+| `store` | A store struct with `is_out_sorted` | Same file (`node_h4_cold_s2_store`) |
 
 `MAP_SLOTS_H4_GROUPED_S2` in `src/graphs.zig` gives the slot contracts: `in` and `store` are BF16 to BF16 at row-segment granularity with the tile `m = 1, n = 2048, k = 512` (`TILES_H4_GROUPED_S2`). In the cold form `Store::is_out_sorted` is true, so the output rows are written in sorted position order and hold two adjacent output columns per 32-bit store. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
@@ -74,11 +74,10 @@ The graph declares no scalar operands and has no params binding. Buffer slots ar
 
 ## Exactness
 
-- Math mode: the graph `nax_int8_hint4l_moe_s2_reuse2_bf16` is not a served v2 row in the dispatch table; `resolveGraphMathMode` defaults it to `.mlx_safe`. The hybrid gate reads the v1 served row `hint4l_moe_s2_reuse2` math mode (`.mlx_safe`) for the v1 control.
-- The header states 0-ULP equivalence with v1 `hint4l_moe_s2_reuse2` (`HINT4_MOE_MODE == 17`), and the cold form with `hint4l_moe_s2_reuse2_sorted_io_cold`. The header quotes 19,000 served calls across M = 4..12 and `max_u = 32..96`.
-- Accumulation order: each (output row, 256-value block) is `(lo + hi) * ws`, where `lo` sums the lower 16 values and `hi` the upper 16 values. The 16 lanes reduce with XOR shuffles in order 8, 4, 2, 1 (not `simd_sum`). The routing score multiplies the reduced value once: `v * score`. The scores are read as BF16 and widened to FP32.
+- Math mode: `nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16` compiles under `.mlx_safe`.
+- Accumulation order matches verbatim v1 `hint4l_moe_s2_reuse2_sorted_io_cold` (`HINT4_MOE_MODE == 17`): each (output row, 256-value block) is `(lo + hi) * ws`, where `lo` sums the lower 16 values and `hi` the upper 16 values. The 16 lanes reduce with XOR shuffles in order 8, 4, 2, 1 (not `simd_sum`). The routing score multiplies the reduced value once: `v * score`. The scores are read as BF16 and widened to FP32.
 - Output rounding: `bfloat(...)`; the sorted store uses `vec<bfloat, 2>(bfloat(o0), bfloat(o1))`.
-- The header lists zero static SMEM and no stack allocas. The all-shader AIR lint in `tools/turbonax_air_check.zig` gives `nax_int8_hint4l_moe_s2_reuse2_bf16` and `nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16` the default budget of 0 allocas.
+- The header lists zero static SMEM and no stack allocas. The all-shader AIR lint in `tools/turbonax_air_check.zig` gives `nax_int8_hint4l_moe_s2_reuse2_sorted_io_cold_bf16` the default budget of 0 allocas.
 
 ## Tests
 
@@ -87,7 +86,7 @@ The graph declares no scalar operands and has no params binding. Buffer slots ar
 
 ## Limits
 
-- `M` must be 4 to 16 (`GROUPED_MAX_M`), derived as `x_rot.shape[0] / 8`. A pair count not divisible by 8, M below 4 or M above 16 is refused.
+- `M` must be in the hybrid range `17..511`, derived as `x_rot.shape[0] / 8` (dispatched via `encodeHint4lMoeColdS2`; small-M `1..16` is served by `moe_unified_decode_core.qkh.hpp`). A pair count not divisible by 8 or outside `17..511` is refused.
 - `E` must be 1 to 256 (`SUPPORTED_EXPERTS`). `INTER = 512`, `K_OUT = 2048` and top-K = 8 are fixed.
 - `max_u` must equal `min(8 * M, E)`; `active_exp` has length `max_u`, `exp_off` length `max_u + 1`.
 - `scores` may be rank 1 or rank 2 only; other ranks are refused.
