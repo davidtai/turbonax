@@ -322,10 +322,10 @@ test "gpu-oq4e-gdn-attn-lm-parity: full attention dense block 0-ULP vs stock MLX
     const sdpa_out = try arena.allocTensor(&.{ fx.ROWS, fx.ATTN_HQ * fx.ATTN_HD }, .bfloat16);
     const br_out = try arena.allocTensor(&.{ fx.ROWS, fx.H }, .bfloat16);
 
-    const sc_maxs = try arena.allocTensor(&.{fx.ROWS * fx.ATTN_HQ * qsa.oq4e_attn_decode.TWO_PASS_BLOCKS}, .float32);
-    const sc_sums = try arena.allocTensor(&.{fx.ROWS * fx.ATTN_HQ * qsa.oq4e_attn_decode.TWO_PASS_BLOCKS}, .float32);
+    const sc_maxs = try arena.allocTensor(&.{fx.ROWS * fx.ATTN_HQ * qsa.qsa_unified.DENSE_SDPA_P2_BLOCKS}, .float32);
+    const sc_sums = try arena.allocTensor(&.{fx.ROWS * fx.ATTN_HQ * qsa.qsa_unified.DENSE_SDPA_P2_BLOCKS}, .float32);
     const sc_p1_outs = try arena.allocTensor(&.{fx.ROWS * fx.ATTN_HQ * fx.ATTN_HD * 32}, .float32);
-    const sc_p2_parts = try arena.allocTensor(&.{fx.ROWS * fx.ATTN_HQ * qsa.oq4e_attn_decode.TWO_PASS_BLOCKS * fx.ATTN_HD}, .bfloat16);
+    const sc_p2_parts = try arena.allocTensor(&.{fx.ROWS * fx.ATTN_HQ * qsa.qsa_unified.DENSE_SDPA_P2_BLOCKS * fx.ATTN_HD}, .bfloat16);
 
     const sdpa_scale: f32 = @floatCast(1.0 / @sqrt(@as(f64, fx.ATTN_HD)));
     var total_wrong: usize = 0;
@@ -439,14 +439,16 @@ test "gpu-oq4e-gdn-attn-lm-parity: full attention dense block 0-ULP vs stock MLX
                 .eps = fx.EPS,
             });
             enc.memoryBarrierBuffers();
-            _ = try qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+            _ = try qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
                 .queries = q_rot,
                 .kv_k_cache = kv_k_cache,
                 .kv_v_cache = kv_v_cache,
-                .gate_sig = firstRows(gate_sig, m),
+                .gate_in = firstRows(gate_sig, m),
                 .out = firstRows(sdpa_out, m),
                 .n_keys = @intCast(pl.past + m),
                 .scale = sdpa_scale,
+                .epilogue = .bf16,
+                .gate_mode = .pre_sigmoid_bf16,
                 .scratch = .{
                     .maxs = sc_maxs,
                     .sums = sc_sums,
@@ -892,10 +894,10 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
     if (!nax(&ctx)) return error.SkipZigTest;
 
     // Boundary checks on dense SDPA plan selection (incl. 1024 straddle & >= 16384 refusal).
-    try std.testing.expectEqual(@as(?qsa.Oq4eDenseSdpaPlan, .plan1), qsa.selectDenseSdpaPlan(1, 1023));
-    try std.testing.expectEqual(@as(?qsa.Oq4eDenseSdpaPlan, .split_p1_p2), qsa.selectDenseSdpaPlan(1020, 1025));
-    try std.testing.expectEqual(@as(?qsa.Oq4eDenseSdpaPlan, .plan2), qsa.selectDenseSdpaPlan(1024, 16383));
-    try std.testing.expectEqual(@as(?qsa.Oq4eDenseSdpaPlan, null), qsa.selectDenseSdpaPlan(16380, 16385));
+    try std.testing.expectEqual(@as(?qsa.DenseSdpaUnifiedPlan, .plan1), qsa.selectDenseSdpaUnifiedPlan(1, 1023, .bf16));
+    try std.testing.expectEqual(@as(?qsa.DenseSdpaUnifiedPlan, .split_p1_p2), qsa.selectDenseSdpaUnifiedPlan(1020, 1025, .bf16));
+    try std.testing.expectEqual(@as(?qsa.DenseSdpaUnifiedPlan, .plan2), qsa.selectDenseSdpaUnifiedPlan(1024, 16383, .bf16));
+    try std.testing.expectEqual(@as(?qsa.DenseSdpaUnifiedPlan, null), qsa.selectDenseSdpaUnifiedPlan(16380, 16385, .bf16));
 
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
@@ -1125,7 +1127,7 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .kv_pos = 0,
     }));
 
-    // 6. encodeOq4eDenseSdpaGate: n_keys < rows (InvalidShape), n_keys >= 16384 (UnsupportedPlan),
+    // 6. encodeDenseSdpaUnified: n_keys < rows (InvalidShape), n_keys >= 16384 (InvalidShape/UnsupportedPlan),
     //    and unaligned p1_outs (not 16B) / p2_partials (not 4B) / gate_sig (not 8B) / out (not 8B) -> InvalidShape.
     const p_maxs = try arena.allocTensor(&.{2 * fx.ATTN_HQ * 128}, .float32);
     const p_sums = try arena.allocTensor(&.{2 * fx.ATTN_HQ * 128}, .float32);
@@ -1133,24 +1135,28 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
     const p_p2 = try arena.allocTensor(&.{2 * fx.ATTN_HQ * 128 * fx.ATTN_HD + 4}, .bfloat16);
     const p_kvk2 = try arena.allocTensor(&.{ 1, fx.ATTN_HKV, 1025, fx.ATTN_HD }, .bfloat16);
     const p_kvv2 = try arena.allocTensor(&.{ 1, fx.ATTN_HKV, 1025, fx.ATTN_HD }, .bfloat16);
-    try std.testing.expectError(error.InvalidShape, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+    try std.testing.expectError(error.InvalidShape, qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
         .queries = p_q,
         .kv_k_cache = p_kvk,
         .kv_v_cache = p_kvv,
-        .gate_sig = p_gs,
+        .gate_in = p_gs,
         .out = p_out,
         .n_keys = 1,
         .scale = 0.0625,
+        .epilogue = .bf16,
+        .gate_mode = .pre_sigmoid_bf16,
         .scratch = .{ .maxs = p_maxs, .sums = p_sums, .p1_outs = p_p1, .p2_partials = p_p2 },
     }));
-    try std.testing.expectError(error.UnsupportedPlan, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+    try std.testing.expectError(error.InvalidShape, qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
         .queries = p_q,
         .kv_k_cache = p_kvk,
         .kv_v_cache = p_kvv,
-        .gate_sig = p_gs,
+        .gate_in = p_gs,
         .out = p_out,
         .n_keys = 16384,
         .scale = 0.0625,
+        .epilogue = .bf16,
+        .gate_mode = .pre_sigmoid_bf16,
         .scratch = .{ .maxs = p_maxs, .sums = p_sums, .p1_outs = p_p1, .p2_partials = p_p2 },
     }));
     var p_p1_unaligned = try qs.Tensor.initContiguous(
@@ -1161,14 +1167,16 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .float32,
     );
     p_p1_unaligned.owner = p_p1.owner;
-    try std.testing.expectError(error.InvalidShape, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+    try std.testing.expectError(error.InvalidShape, qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
         .queries = p_q,
         .kv_k_cache = p_kvk,
         .kv_v_cache = p_kvv,
-        .gate_sig = p_gs,
+        .gate_in = p_gs,
         .out = p_out,
         .n_keys = 8,
         .scale = 0.0625,
+        .epilogue = .bf16,
+        .gate_mode = .pre_sigmoid_bf16,
         .scratch = .{ .maxs = p_maxs, .sums = p_sums, .p1_outs = p_p1_unaligned, .p2_partials = p_p2 },
     }));
     var p_p2_unaligned = try qs.Tensor.initContiguous(
@@ -1179,14 +1187,16 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .bfloat16,
     );
     p_p2_unaligned.owner = p_p2.owner;
-    try std.testing.expectError(error.InvalidShape, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+    try std.testing.expectError(error.InvalidShape, qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
         .queries = p_q,
         .kv_k_cache = p_kvk2,
         .kv_v_cache = p_kvv2,
-        .gate_sig = p_gs,
+        .gate_in = p_gs,
         .out = p_out,
         .n_keys = 1025,
         .scale = 0.0625,
+        .epilogue = .bf16,
+        .gate_mode = .pre_sigmoid_bf16,
         .scratch = .{ .maxs = p_maxs, .sums = p_sums, .p1_outs = p_p1, .p2_partials = p_p2_unaligned },
     }));
     var p_gs_unaligned = try qs.Tensor.initContiguous(
@@ -1197,14 +1207,16 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .bfloat16,
     );
     p_gs_unaligned.owner = p_gs.owner;
-    try std.testing.expectError(error.InvalidShape, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+    try std.testing.expectError(error.InvalidShape, qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
         .queries = p_q,
         .kv_k_cache = p_kvk,
         .kv_v_cache = p_kvv,
-        .gate_sig = p_gs_unaligned,
+        .gate_in = p_gs_unaligned,
         .out = p_out,
         .n_keys = 8,
         .scale = 0.0625,
+        .epilogue = .bf16,
+        .gate_mode = .pre_sigmoid_bf16,
         .scratch = .{ .maxs = p_maxs, .sums = p_sums, .p1_outs = p_p1, .p2_partials = p_p2 },
     }));
     var p_out_unaligned = try qs.Tensor.initContiguous(
@@ -1215,14 +1227,16 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .bfloat16,
     );
     p_out_unaligned.owner = p_out.owner;
-    try std.testing.expectError(error.InvalidShape, qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+    try std.testing.expectError(error.InvalidShape, qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
         .queries = p_q,
         .kv_k_cache = p_kvk,
         .kv_v_cache = p_kvv,
-        .gate_sig = p_gs,
+        .gate_in = p_gs,
         .out = p_out_unaligned,
         .n_keys = 8,
         .scale = 0.0625,
+        .epilogue = .bf16,
+        .gate_mode = .pre_sigmoid_bf16,
         .scratch = .{ .maxs = p_maxs, .sums = p_sums, .p1_outs = p_p1, .p2_partials = p_p2 },
     }));
 
@@ -1249,10 +1263,10 @@ test "gpu-oq4e-gdn-attn-lm-parity: dense SDPA D=256 4-split combine boundary & g
     const kv_v = try arena.allocTensor(&.{ 1, KH, KV_MAX, D }, .bfloat16);
     const gate_all = try arena.allocTensor(&.{ MAX_M, HQ * D }, .bfloat16);
     const out_all = try arena.allocTensor(&.{ MAX_M, HQ * D }, .bfloat16);
-    const sc_maxs = try arena.allocTensor(&.{MAX_M * HQ * qsa.oq4e_attn_decode.TWO_PASS_BLOCKS}, .float32);
-    const sc_sums = try arena.allocTensor(&.{MAX_M * HQ * qsa.oq4e_attn_decode.TWO_PASS_BLOCKS}, .float32);
+    const sc_maxs = try arena.allocTensor(&.{MAX_M * HQ * qsa.qsa_unified.DENSE_SDPA_P2_BLOCKS}, .float32);
+    const sc_sums = try arena.allocTensor(&.{MAX_M * HQ * qsa.qsa_unified.DENSE_SDPA_P2_BLOCKS}, .float32);
     const sc_p1 = try arena.allocTensor(&.{MAX_M * HQ * D * 32}, .float32);
-    const sc_p2 = try arena.allocTensor(&.{MAX_M * HQ * qsa.oq4e_attn_decode.TWO_PASS_BLOCKS * D}, .bfloat16);
+    const sc_p2 = try arena.allocTensor(&.{MAX_M * HQ * qsa.qsa_unified.DENSE_SDPA_P2_BLOCKS * D}, .bfloat16);
 
     // Populate unique non-zero per-(row, head, d) gate values across all 4 D=256 slices.
     const gs = gate_all.hostSlice(u16).?;
@@ -1325,23 +1339,25 @@ test "gpu-oq4e-gdn-attn-lm-parity: dense SDPA D=256 4-split combine boundary & g
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        const res = try qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+        const res = try qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
             .queries = q_t,
             .kv_k_cache = kv_k,
             .kv_v_cache = kv_v,
-            .gate_sig = firstRows(gate_all, cs.m),
+            .gate_in = firstRows(gate_all, cs.m),
             .out = firstRows(out_all, cs.m),
             .n_keys = cs.n_keys,
             .scale = scale,
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
             .scratch = .{ .maxs = sc_maxs, .sums = sc_sums, .p1_outs = sc_p1, .p2_partials = sc_p2 },
         });
         enc.end();
         _ = try cb.commitAndWait();
 
         // Assert 4-way D=256 split launch geometry (64 TGs at M=1, 64*M TGs at M>1, TG=256).
-        try std.testing.expectEqual([3]u32{ @intCast(HQ), qsa.oq4e_attn_decode.COMBINE_D_SPLITS, @intCast(cs.m) }, res.grid);
-        try std.testing.expectEqual([3]u32{ qsa.oq4e_attn_decode.COMBINE_TG_THREADS, 1, 1 }, res.tg);
-        try std.testing.expect(res.max_tg_threads >= qsa.oq4e_attn_decode.COMBINE_TG_THREADS);
+        try std.testing.expectEqual([3]u32{ @intCast(HQ), 4, @intCast(cs.m) }, res.grid);
+        try std.testing.expectEqual([3]u32{ 256, 1, 1 }, res.tg);
+        try std.testing.expect(res.metrics.max_total_threads_per_threadgroup >= 256);
 
         const got = out_all.hostSlice(u16).?;
         for (0..cs.m) |r| {
@@ -1381,14 +1397,16 @@ test "gpu-oq4e-gdn-attn-lm-parity: dense SDPA D=256 4-split combine boundary & g
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            _ = try qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+            _ = try qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
                 .queries = q_t,
                 .kv_k_cache = kv_k,
                 .kv_v_cache = kv_v,
-                .gate_sig = firstRows(gate_all, 1),
+                .gate_in = firstRows(gate_all, 1),
                 .out = firstRows(out_all, 1),
                 .n_keys = 1024,
                 .scale = scale,
+                .epilogue = .bf16,
+                .gate_mode = .pre_sigmoid_bf16,
                 .scratch = .{ .maxs = sc_maxs, .sums = sc_sums, .p1_outs = sc_p1, .p2_partials = sc_p2 },
             });
             enc.end();
@@ -1688,14 +1706,16 @@ test "gpu-oq4e-gdn-attn-lm-gate: standard micro-speed gate across 1..16 rows" {
                         .eps = fx.EPS,
                     });
                     enc.memoryBarrierBuffers();
-                    _ = try qsa.encodeOq4eDenseSdpaGate(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    _ = try qsa.encodeDenseSdpaUnified(self.ctx.dev, &self.ctx.pipelines, enc, .{
                         .queries = self.q_rot,
                         .kv_k_cache = self.kv_k_cache,
                         .kv_v_cache = self.kv_v_cache,
-                        .gate_sig = firstRows(self.gate_sig, self.m),
+                        .gate_in = firstRows(self.gate_sig, self.m),
                         .out = firstRows(self.sdpa_out, self.m),
                         .n_keys = self.past_u32 + self.m_u32,
                         .scale = self.sdpa_scale,
+                        .epilogue = .bf16,
+                        .gate_mode = .pre_sigmoid_bf16,
                         .scratch = .{ .maxs = self.sc_maxs, .sums = self.sc_sums, .p1_outs = self.sc_p1_outs, .p2_partials = self.sc_p2_parts },
                     });
                     enc.memoryBarrierBuffers();

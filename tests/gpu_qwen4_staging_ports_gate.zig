@@ -542,7 +542,13 @@ const StockMlxRefMsl: []const u8 = qs.metal_units.COMPILED_JIT_PREAMBLE_MSL ++
 ;
 
 const V1H256RotParams = quant.graphs.QuantRotGenericParams;
-const V1Bf16GdnParams = gdn.graphs.Bf16GdnNormGateParams;
+const V1Bf16GdnParams = extern struct {
+    pub const qs_kernel_abi: qs.op_contract.ParamsTag = .stock_mlx;
+    m_rows: u32,
+    hv: u32,
+    head_dim: u32,
+    eps: f32,
+};
 const V1GdnChunkParams = gdn.graphs.GdnChunkParams;
 const V1PleConvParams = hc.graphs.PleConvParams;
 const V1HcMixParams = hc.graphs.HcMixParams;
@@ -895,8 +901,8 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         try enc.setValue(u32, &n_elems, 3);
         try enc.launchThreads(mlx_ticket, .{ n_elems, 1, 1 }, .{ @min(n_elems, 256), 1, 1 });
 
-        // TurboNAX fused arm: GdnBf16NormGateCore
-        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_g.view, .eps = 1e-6 });
+        // TurboNAX fused arm: GdnNormGateUnifiedCore (bf16_norm_gate)
+        _ = try gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .y_out = out_g.view, .z_off = 0, .eps = 1e-6 });
         enc.end();
         _ = try cb_enc.commitAndWait();
         try checkGuardTail(out_g);
@@ -934,8 +940,8 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         try enc.setValue(u32, &n_all, 2);
         try enc.launchThreads(mlx_ticket, .{ n_all, 1, 1 }, .{ 256, 1, 1 });
 
-        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_g.view, .eps = 1e-6 });
-        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_g2.view, .eps = 1e-6 });
+        _ = try gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .y_out = out_g.view, .z_off = 0, .eps = 1e-6 });
+        _ = try gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .y_out = out_g2.view, .z_off = 0, .eps = 1e-6 });
         enc.end();
         _ = try cb_enc.commitAndWait();
         try checkGuardTail(out_g);
@@ -1015,7 +1021,7 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
         try enc.setTensor(out_v1.view, 3);
         try enc.setValue(V1Bf16GdnParams, &v1_p, 4);
         try enc.launchThreadgroups(v1_ticket, .{ 2, 1, 1 }, .{ 32, 1, 1 });
-        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_g.view, .eps = 8.0 });
+        _ = try gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .y_out = out_g.view, .z_off = 0, .eps = 8.0 });
         enc.end();
         _ = try cb_enc.commitAndWait();
         try checkGuardTail(out_v1);
@@ -1055,8 +1061,8 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
 
         var cb_enc = try ctx.beginCommandBuffer(false);
         var enc = try cb_enc.beginCompute();
-        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y4, .z_in = z4, .norm_w = nw, .y_out = out4, .eps = 1e-6 });
-        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y1, .z_in = z1, .norm_w = nw, .y_out = out1, .eps = 1e-6 });
+        _ = try gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y4, .z_buf = z4, .norm_w = nw, .y_out = out4, .z_off = 0, .eps = 1e-6 });
+        _ = try gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y1, .z_buf = z1, .norm_w = nw, .y_out = out1, .z_off = 0, .eps = 1e-6 });
         enc.end();
         _ = try cb_enc.commitAndWait();
         try std.testing.expectEqualSlices(u16, out1.hostSlice(u16).?, out4.hostSlice(u16).?[0 .. 8 * 128]);
@@ -1095,8 +1101,8 @@ test "gpu-qwen4-staging-ports-parity: gdn encodeBf16GdnNormGate Stock MLX F1/F8 
 
         var cb_enc = try ctx.beginCommandBuffer(false);
         var enc = try cb_enc.beginCompute();
-        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y_aligned, .z_in = z, .norm_w = nw, .y_out = out_aligned.view, .eps = 1e-6 });
-        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y_misaligned, .z_in = z, .norm_w = nw, .y_out = out_misaligned.view, .eps = 1e-6 });
+        _ = try gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y_aligned, .z_buf = z, .norm_w = nw, .y_out = out_aligned.view, .z_off = 0, .eps = 1e-6 });
+        _ = try gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y_misaligned, .z_buf = z, .norm_w = nw, .y_out = out_misaligned.view, .z_off = 0, .eps = 1e-6 });
         enc.end();
         _ = try cb_enc.commitAndWait();
         try checkGuardTail(out_aligned);
@@ -1930,7 +1936,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         if (diffs == 0) return error.MutantSurvived;
     }
 
-    // 4) gdn_bf16_norm_gate_bf16: kill 3 mutants (sigmoid sign flip, F1 drop y_scaled_bf round, F8 naive F32 sigmoid)
+    // 4) gdn_norm_gate_unified_bf16: kill 3 mutants (sigmoid sign flip, F1 drop y_scaled_bf round, F8 naive F32 sigmoid)
     {
         const y = try arena.allocTensor(&.{ 2, 4, 128 }, .bfloat16);
         const z = try arena.allocTensor(&.{ 2, 4, 128 }, .bfloat16);
@@ -1949,7 +1955,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         const out_mut = try arena.allocTensor(&.{ 2, 4, 128 }, .bfloat16);
         var cb_enc = try ctx.beginCommandBuffer(false);
         var enc = try cb_enc.beginCompute();
-        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_ok, .eps = 8.0 });
+        _ = try gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y, .z_buf = z, .norm_w = nw, .y_out = out_ok, .z_off = 0, .eps = 8.0 });
         enc.end();
         _ = try cb_enc.commitAndWait();
 
@@ -1958,27 +1964,13 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
             .{ .needle = "const bfloat y_scaled_bf = bfloat(yv * inv_rms);\n        const bfloat y_norm_bf = bfloat(float(nw_bf) * float(y_scaled_bf));", .repl = "const bfloat y_norm_bf = bfloat((yv * inv_rms) * float(nw_bf));" },
             .{ .needle = "const bfloat sig_bf = sigmoid_bf16_exact(zv_bf);", .repl = "const bfloat sig_bf = bfloat(1.0f / (1.0f + metal::precise::exp(-float(zv_bf))));" },
         };
-        const root = gdn.graphs.graph_gdn_bf16_norm_gate_bf16.single;
-        const facts: qs.op_contract.Facts(gdn.bf16_norm_gate.Bf16GdnNormGateArg) = .init(.{ .y_in = y.facts(), .z_in = z.facts(), .norm_w = nw.facts(), .y_out = out_mut.facts() });
-        const v = try qs.op_contract.validate(&gdn.bf16_norm_gate.BF16_GDN_NORM_GATE_CONTRACT, .metal, &facts, 8.0);
-        const p: gdn.graphs.Bf16GdnNormGateParams = .{ .m_rows = 2, .hv = 4, .head_dim = 128, .eps = 8.0 };
         for (gdn_mutants) |mut| {
-            const mut_msl = try runMutatedPatch(allocator, fusion_gen.gdn_bf16_norm_gate_bf16_metal_msl, mut.needle, mut.repl);
+            const mut_msl = try runMutatedPatch(allocator, fusion_gen.gdn_norm_gate_unified_bf16_metal_msl, mut.needle, mut.repl);
             defer allocator.free(mut_msl);
-            const pso = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.gdn_bf16_norm_gate_bf16_metal_fn, fusion_gen.gdn_bf16_norm_gate_bf16_metal_math_mode);
+            const pso = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.gdn_norm_gate_unified_bf16_metal_fn, fusion_gen.gdn_norm_gate_unified_bf16_metal_math_mode);
             var cb_enc_m = try ctx.beginCommandBuffer(false);
             var enc_m = try cb_enc_m.beginCompute();
-            try enc_m.bindPipeline(v.ticket(), pso);
-            try enc_m.setTensorReadOnly(y, comptime gdn.common.bufSlot(root, "y_in"));
-            try enc_m.setTensorReadOnly(z, comptime gdn.common.bufSlot(root, "z_in"));
-            try enc_m.setTensorReadOnly(nw, comptime gdn.common.bufSlot(root, "norm_w"));
-            try enc_m.setTensor(out_mut, comptime gdn.common.bufSlot(root, "y_out"));
-            try enc_m.setValue(gdn.graphs.Bf16GdnNormGateParams, &p, comptime gdn.common.paramsSlot(root));
-            try enc_m.launchThreadgroups(
-                v.ticket(),
-                .{ gdn.common.ceilDiv(p.hv, gdn.bf16_norm_gate.HEADS_PER_TG), p.m_rows, 1 },
-                .{ gdn.bf16_norm_gate.SIMD_WIDTH, gdn.bf16_norm_gate.HEADS_PER_TG, 1 },
-            );
+            _ = try gdn.encodeNormGateUnifiedBf16WithPso(&enc_m, pso, false, .{ .y_in = y, .z_buf = z, .norm_w = nw, .y_out = out_mut, .z_off = 0, .eps = 8.0 });
             enc_m.end();
             _ = try cb_enc_m.commitAndWait();
             var diffs: usize = 0;
@@ -2200,7 +2192,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         try std.testing.expectEqual(@as(u16, 1), max_ulp);
     }
 
-    // 9) Bf16GdnNormGate (R4 truncation instead of RNE): passes <= 1 bf16 ULP, killed by 0-ULP Stock-MLX parity
+    // 9) GdnNormGateUnifiedBf16 (R4 truncation instead of RNE): passes <= 1 bf16 ULP, killed by 0-ULP Stock-MLX parity
     {
         const y = try arena.allocTensor(&.{ 2, 4, 128 }, .bfloat16);
         const z = try arena.allocTensor(&.{ 2, 4, 128 }, .bfloat16);
@@ -2213,31 +2205,17 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
 
         const mut_msl = try runMutatedPatch(
             allocator,
-            fusion_gen.gdn_bf16_norm_gate_bf16_metal_msl,
+            fusion_gen.gdn_norm_gate_unified_bf16_metal_msl,
             "return bfloat(float(y_norm_bf) * float(sig_bf));",
             "return as_type<bfloat>(ushort(as_type<uint>(float(y_norm_bf) * float(sig_bf)) >> 16u));",
         );
         defer allocator.free(mut_msl);
-        const pso_m = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.gdn_bf16_norm_gate_bf16_metal_fn, fusion_gen.gdn_bf16_norm_gate_bf16_metal_math_mode);
-        const root = gdn.graphs.graph_gdn_bf16_norm_gate_bf16.single;
-        const facts: qs.op_contract.Facts(gdn.bf16_norm_gate.Bf16GdnNormGateArg) = .init(.{ .y_in = y.facts(), .z_in = z.facts(), .norm_w = nw.facts(), .y_out = out_mut.facts() });
-        const v = try qs.op_contract.validate(&gdn.bf16_norm_gate.BF16_GDN_NORM_GATE_CONTRACT, .metal, &facts, 1e-6);
-        const p: gdn.graphs.Bf16GdnNormGateParams = .{ .m_rows = 2, .hv = 4, .head_dim = 128, .eps = 1e-6 };
+        const pso_m = try harness.compileRuntimeMsl(&ctx, mut_msl, fusion_gen.gdn_norm_gate_unified_bf16_metal_fn, fusion_gen.gdn_norm_gate_unified_bf16_metal_math_mode);
 
         var cb_m = try ctx.beginCommandBuffer(false);
         var enc_m = try cb_m.beginCompute();
-        _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc_m, .{ .y_in = y, .z_in = z, .norm_w = nw, .y_out = out_ok, .eps = 1e-6 });
-        try enc_m.bindPipeline(v.ticket(), pso_m);
-        try enc_m.setTensorReadOnly(y, comptime gdn.common.bufSlot(root, "y_in"));
-        try enc_m.setTensorReadOnly(z, comptime gdn.common.bufSlot(root, "z_in"));
-        try enc_m.setTensorReadOnly(nw, comptime gdn.common.bufSlot(root, "norm_w"));
-        try enc_m.setTensor(out_mut, comptime gdn.common.bufSlot(root, "y_out"));
-        try enc_m.setValue(gdn.graphs.Bf16GdnNormGateParams, &p, comptime gdn.common.paramsSlot(root));
-        try enc_m.launchThreadgroups(
-            v.ticket(),
-            .{ gdn.common.ceilDiv(p.hv, gdn.bf16_norm_gate.HEADS_PER_TG), p.m_rows, 1 },
-            .{ gdn.bf16_norm_gate.SIMD_WIDTH, gdn.bf16_norm_gate.HEADS_PER_TG, 1 },
-        );
+        _ = try gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc_m, .{ .y_in = y, .z_buf = z, .norm_w = nw, .y_out = out_ok, .z_off = 0, .eps = 1e-6 });
+        _ = try gdn.encodeNormGateUnifiedBf16WithPso(&enc_m, pso_m, false, .{ .y_in = y, .z_buf = z, .norm_w = nw, .y_out = out_mut, .z_off = 0, .eps = 1e-6 });
         enc_m.end();
         _ = try cb_m.commitAndWait();
 

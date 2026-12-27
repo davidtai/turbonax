@@ -1,6 +1,6 @@
 # hint4l_moe_grouped_s1_core
 
-`Hint4lMoeGroupedS1Core` computes the HINT4L-G16 expert stage-1 projection for a grouped decode batch of M = 4 to 16 tokens. It walks the active-expert list: each threadgroup takes one active expert and loads its weight rows once, then multiplies them by the rotated BF16 activations of every routed pair that uses that expert, and writes BF16 gate/up rows `[total_pairs, 1024]`. It is the v2 form of v1 `hint4l_moe_grouped_gemv_fast` (`HINT4_MOE_MODE == 17`, `HINT4_N_LUT == 16`, `GROUP_SIZE == 16`, `K == 2048`, `N == 1024`, `K_TOP == 8`, `IS_STAGE1 == 1`, `APPLY_SCORE == 0`, `S2_ITERS == 1`, `H4_S1_REUSE == 0`, `H4_S1_SWIGLU == 0`, `H4_CNT1_FAST == 0`), the served row `L9`. It is a KGDAG map core. The same file holds two loader variants (grouped and cold-offset) and two store variants (pair order and sorted order).
+`Hint4lMoeGroupedS1Core` computes the HINT4L-G16 expert stage-1 projection for cold experts (`count < 4`) in the hybrid `M = 17..511` MoE path (`nax_int8_hint4l_moe_s1_sorted_out_cold_bf16`, dispatched by `groups/nax_int8/src/hint4l_moe_hybrid.zig`). Small-M decode/verify `M = 1..16` is served by the unified `moe_unified_decode_core.qkh.hpp`.
 
 ## Graph
 
@@ -34,7 +34,7 @@ Two other graph forms are built from the same core in `graphs.zig`:
 
 ## Inputs and outputs
 
-From `Hint4lGroupedS1Spec` and `HINT4L_GROUPED_S1_CONTRACT` in `groups/nax_int8/src/hint4l_moe_grouped.zig`. M is the token count (4 to 16), E the expert count, `total_pairs = 8 * M`, `max_u = min(total_pairs, E)`.
+From `groups/nax_int8/src/hint4l_moe_hybrid.zig` (`encodeHint4lMoeColdS1`). M is the token count (17 to 511), E the expert count, `total_pairs = 8 * M`, `max_u = min(total_pairs, E)`.
 
 | Buffer | Role | Type | Shape | Layout |
 |---|---|---|---|---|
@@ -48,7 +48,7 @@ From `Hint4lGroupedS1Spec` and `HINT4L_GROUPED_S1_CONTRACT` in `groups/nax_int8/
 | `sorted_pair` | read only | U32 | `[M * 8]` | Pair id per sorted position |
 | `y` | write only | BF16 | `[M * 8, 1024]` | Row-contiguous, written in pair order |
 
-The graph declares no scalar operands and has no params binding (`assertZeroParams` in `src/hint4l_moe_grouped.zig`). Buffer slots are read from the graph ABI with `bufSlot`.
+The graph declares no scalar operands and has no params binding. Buffer slots are read from the graph ABI with `bufSlot`.
 
 ## Parts that can be swapped
 
@@ -72,7 +72,7 @@ The graph declares no scalar operands and has no params binding (`assertZeroPara
 - Fold: per 256-value block, `fma(d0 + d1, ws, acc)`, where `d0` and `d1` are two `dot16` sums. A row is reduced across the 32 lanes with `metal::simd_sum`; lane 0 writes `bfloat(t)` for each of the two rows to `y[Store::out_row(p, id) * 1024 + n0]`.
 - Defines from the build: `TNX_H4_DECODE_S1_K`, `TNX_H4_DECODE_S1_N`, `TNX_H4_DECODE_S1_TOPK`, emitted by `turbonax-fusion-gen` from `graphs.H4_DECODE_S1_*`.
 - Chips: Metal 4.0 only (`__METAL_VERSION__ >= 400`).
-- Zig dispatcher: `encodeHint4lMoeGroupedS1` and `encodeHint4lMoeGroupedS1WithPso` in `groups/nax_int8/src/hint4l_moe_grouped.zig` (re-exported as `nax_int8.encodeHint4lMoeGroupedS1`). It validates `HINT4L_GROUPED_S1_CONTRACT`, refuses a PSO whose `kernel_id` is not `GROUPED_S1_BUNDLE` (`UnvalidatedDispatch`), refuses SIMD width other than 32 and fewer than 256 threads per threadgroup (`OccupancyFloorFailed`).
+- Zig dispatcher: `encodeHint4lMoeColdS1` in `groups/nax_int8/src/hint4l_moe_hybrid.zig`.
 
 ## Exactness
 
@@ -85,9 +85,8 @@ The graph declares no scalar operands and has no params binding (`assertZeroPara
 
 ## Tests
 
-- `gpu-hint4l-moe-hybrid-parity: 0-ULP + f64 oracle + 4 GPU mutants across M=17..511` and `gpu-hint4l-moe-hybrid-abba: 0-ULP + A/B/B/A timing across M=17..511` in `tests/gpu_hint4l_moe_hybrid_gate.zig`. `runHybridCase` compares the cold and hot graphs bit for bit with verbatim v1 (with GPU mutants) and runs `encodeSwigluRot` between the stages. In the same file, a grouped section routes M = 13 to 16 tokens with `encodeMoeGroupSmallMDesc`, compares `encodeHint4lMoeGroupedS1` bit for bit with verbatim v1 `hint4l_moe_grouped_gemv_fast` (`grouped_m13_16_s1`), and times `encodeHint4lMoeGroupedS1WithPso` in A/B/B/A against v1.
-- `nax_int8/hint4l_moe_grouped: S1 (L9) and S2 (L10) contracts, boundaries, alignment, and aliasing` in `groups/nax_int8/src/hint4l_moe_grouped.zig`.
-- The all-shader AIR lint in `tools/turbonax_air_check.zig` compiles `nax_int8_hint4l_moe_grouped_gemv_fast_bf16` and `nax_int8_hint4l_moe_s1_sorted_out_cold_bf16`.
+- `gpu-hint4l-moe-hybrid-parity: 0-ULP + f64 oracle + 4 GPU mutants across M=17..511` and `gpu-hint4l-moe-hybrid-abba: 0-ULP + A/B/B/A timing across M=17..511` in `tests/gpu_hint4l_moe_hybrid_gate.zig`. `runHybridCase` compares the cold and hot graphs bit for bit with verbatim v1 (with GPU mutants) and runs `encodeSwigluRot` between the stages.
+- The all-shader AIR lint in `tools/turbonax_air_check.zig` compiles `nax_int8_hint4l_moe_s1_sorted_out_cold_bf16`.
 
 ## Limits
 

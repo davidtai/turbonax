@@ -15,7 +15,6 @@ const qs = @import("quicksilver");
 const qmlx = @import("quickmlx");
 const nax_int8 = @import("turbonax_nax_int8");
 const hyb = nax_int8.hint4l_moe_hybrid;
-const grp = nax_int8.hint4l_moe_grouped;
 const route = nax_int8.moe_route_gate;
 const harness = @import("gpu_gate_harness.zig");
 
@@ -30,8 +29,6 @@ const ServedMathModes = struct {
     hot_s1: qs.MathMode,
     cold_s2: qs.MathMode,
     hot_s2: qs.MathMode,
-    grp_s1: qs.MathMode,
-    grp_s2: qs.MathMode,
 };
 
 const f32ToBf16Bits = harness.f32ToBf16Bits;
@@ -921,15 +918,11 @@ fn runAll(do_timing: bool) !void {
         .hot_s1 = try harness.servedMathModeForBaseName("hint4l_moe_hot_s1_ws_bf16"),
         .cold_s2 = try harness.servedMathModeForBaseName("hint4l_moe_s2_reuse2_sorted_io_cold"),
         .hot_s2 = try harness.servedMathModeForBaseName("hint4l_moe_hot_s2_ws_bf16"),
-        .grp_s1 = try harness.servedMathModeForBaseName("hint4l_moe_grouped_gemv_fast"),
-        .grp_s2 = try harness.servedMathModeForBaseName("hint4l_moe_s2_reuse2"),
     };
     try std.testing.expectEqual(modes.cold_s1, hyb.COLD_S1_BUNDLE.math_mode);
     try std.testing.expectEqual(modes.hot_s1, hyb.HOT_S1_BUNDLE.math_mode);
     try std.testing.expectEqual(modes.cold_s2, hyb.COLD_S2_BUNDLE.math_mode);
     try std.testing.expectEqual(modes.hot_s2, hyb.HOT_S2_BUNDLE.math_mode);
-    try std.testing.expectEqual(modes.grp_s1, grp.GROUPED_S1_BUNDLE.math_mode);
-    try std.testing.expectEqual(modes.grp_s2, grp.GROUPED_S2_BUNDLE.math_mode);
     try std.testing.expectEqual(qs.MathMode.mlx_safe, modes.cold_s1);
     try std.testing.expectEqual(qs.MathMode.mlx_safe, modes.hot_s1);
     try std.testing.expectEqual(qs.MathMode.mlx_safe, modes.cold_s2);
@@ -1007,150 +1000,8 @@ fn runAll(do_timing: bool) !void {
         if (cs.served) visited_served_rows += 1;
     }
 
-    // Also verify raised GROUPED_MAX_M = 16 (M=13..16 grouped S1/S2 0-ULP vs verbatim v1 MODE 17)
-    const grouped_ms = [_]u32{ 13, 14, 15, 16 };
-    for (grouped_ms) |gm| {
-        const tp: u32 = gm * 8;
-        const mu: u32 = @min(tp, 256);
-        var g_inds = try allocInput(&ctx, &.{@intCast(tp)}, .uint32);
-        defer g_inds.deinit();
-        var g_x1 = try allocInput(&ctx, &.{ @intCast(gm), hyb.S1_K }, .bfloat16);
-        defer g_x1.deinit();
-        var g_sc = try allocInput(&ctx, &.{ @intCast(gm), 8 }, .bfloat16);
-        defer g_sc.deinit();
-        var g_dum = try allocInput(&ctx, &.{1}, .float32);
-        defer g_dum.deinit();
-        fillRoutingInds(g_inds.slice(u32), .zipf, gm, 256, 0x9913 +% gm);
-        fillBf16(g_x1.slice(u16), 0x9923 +% gm, 0.35);
-        fillBf16(g_sc.slice(u16), 0x9933 +% gm, 0.5);
-        g_dum.slice(f32)[0] = 1.0;
-
-        var g_ae = try allocInput(&ctx, &.{@intCast(mu)}, .uint32);
-        defer g_ae.deinit();
-        var g_eo = try allocInput(&ctx, &.{@intCast(mu + 1)}, .uint32);
-        defer g_eo.deinit();
-        var g_na = try allocInput(&ctx, &.{1}, .uint32);
-        defer g_na.deinit();
-        var g_sp = try allocInput(&ctx, &.{@intCast(tp)}, .uint32);
-        defer g_sp.deinit();
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try route.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, &enc, .{
-                .inds = g_inds.t, .active_exp = g_ae.t, .exp_off = g_eo.t, .num_active = g_na.t, .sorted_pair = g_sp.t,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        var gy1_v1 = try allocGuarded(&ctx, &.{ @intCast(tp), hyb.S1_N }, .bfloat16, false);
-        defer gy1_v1.deinit();
-        var gy1_v2 = try allocGuarded(&ctx, &.{ @intCast(tp), hyb.S1_N }, .bfloat16, true);
-        defer gy1_v2.deinit();
-        var g_act = try allocInput(&ctx, &.{ @intCast(tp), hyb.S2_K }, .bfloat16);
-        defer g_act.deinit();
-        var gy2_v1 = try allocGuarded(&ctx, &.{ @intCast(tp), hyb.S2_N }, .bfloat16, false);
-        defer gy2_v1.deinit();
-        var gy2_v2 = try allocGuarded(&ctx, &.{ @intCast(tp), hyb.S2_N }, .bfloat16, true);
-        defer gy2_v2.deinit();
-
-        const hdr_gs1 = try std.fmt.allocPrint(allocator, "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n{s}\n", .{h4_fast_hdr});
-        defer allocator.free(hdr_gs1);
-        const hdr_gs2 = try std.fmt.allocPrint(allocator, "#define HINT4_MOE_MODE 17\n#define HINT4_N_LUT 16\n#define GROUP_SIZE 16\n#define H4_S2_REUSE 2\n{s}\n", .{h4_fast_hdr});
-        defer allocator.free(hdr_gs2);
-        const g_in_names = [_][]const u8{ "X_ROT", "W", "MS", "WS", "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR", "SCORES" };
-        const gs1_ins = [_]qs.Tensor{ g_x1.t, w1.t, ms1.t, ws1.t, g_ae.t, g_eo.t, g_na.t, g_sp.t, g_dum.t };
-        const gs1_outs = [_]qs.Tensor{gy1_v1.t};
-        var v1_gs1 = try compileV1Custom(allocator, &ctx, modes.grp_s1, "hint4l_moe_grouped_gemv_fast", hdr_gs1, v1_hint4l_moe_src, &g_in_names, &.{"Y"}, &.{
-            .{ .name = "T", .value = .{ .dtype = .bfloat16 } }, .{ .name = "XT", .value = .{ .dtype = .bfloat16 } }, .{ .name = "ST", .value = .{ .dtype = .float32 } },
-            .{ .name = "K", .value = .{ .int = hyb.S1_K } }, .{ .name = "N", .value = .{ .int = hyb.S1_N } }, .{ .name = "K_TOP", .value = .{ .int = 8 } },
-            .{ .name = "IS_STAGE1", .value = .{ .int = 1 } }, .{ .name = "APPLY_SCORE", .value = .{ .int = 0 } }, .{ .name = "S2_ITERS", .value = .{ .int = 1 } },
-        }, &gs1_ins, &gs1_outs);
-        defer v1_gs1.deinit(allocator);
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_gs1.pso, v1_gs1.gen.shape_infos, &gs1_ins, &gs1_outs, .{ 32, hyb.S1_N / 2, mu }, .{ 32, 8, 1 }, null);
-            _ = try grp.encodeHint4lMoeGroupedS1(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_rot = g_x1.t, .w = w1.t, .ms = ms1.t, .ws = ws1.t,
-                .active_exp = g_ae.t, .exp_off = g_eo.t, .num_active = g_na.t, .sorted_pair = g_sp.t, .y = gy1_v2.t,
-            });
-            enc.memoryBarrierBuffers();
-            _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc, .{ .y1 = gy1_v2.t, .act_rot = g_act.t });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try harness.verifyAllOutputsExact(&.{.{ .name = "grp_y1", .v1 = gy1_v1.gt, .v2 = gy1_v2.gt }}, "grouped_m13_16_s1");
-
-        var g_sc_flat = try qs.Tensor.initContiguous(g_sc.t.mtlBuf(), g_sc.t.byteOffset(), g_sc.t.hostPtr(), &.{@intCast(tp)}, .bfloat16);
-        g_sc_flat.owner = g_sc.t.owner;
-        const gs2_ins = [_]qs.Tensor{ g_act.t, w2.t, ms2.t, ws2.t, g_ae.t, g_eo.t, g_na.t, g_sp.t, g_sc_flat };
-        const gs2_outs = [_]qs.Tensor{gy2_v1.t};
-        var v1_gs2 = try compileV1Custom(allocator, &ctx, modes.grp_s2, "hint4l_moe_s2_reuse2", hdr_gs2, v1_hint4l_moe_src, &g_in_names, &.{"Y"}, &.{
-            .{ .name = "T", .value = .{ .dtype = .bfloat16 } }, .{ .name = "XT", .value = .{ .dtype = .bfloat16 } }, .{ .name = "ST", .value = .{ .dtype = .bfloat16 } },
-            .{ .name = "K", .value = .{ .int = hyb.S2_K } }, .{ .name = "N", .value = .{ .int = hyb.S2_N } }, .{ .name = "K_TOP", .value = .{ .int = 8 } },
-            .{ .name = "IS_STAGE1", .value = .{ .int = 0 } }, .{ .name = "APPLY_SCORE", .value = .{ .int = 1 } }, .{ .name = "S2_ITERS", .value = .{ .int = 2 } },
-        }, &gs2_ins, &gs2_outs);
-        defer v1_gs2.deinit(allocator);
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_gs2.pso, v1_gs2.gen.shape_infos, &gs2_ins, &gs2_outs, .{ 32, hyb.S2_N / 4, mu }, .{ 32, 8, 1 }, null);
-            _ = try grp.encodeHint4lMoeGroupedS2(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_rot = g_act.t, .w = w2.t, .ms = ms2.t, .ws = ws2.t,
-                .active_exp = g_ae.t, .exp_off = g_eo.t, .num_active = g_na.t, .sorted_pair = g_sp.t, .scores = g_sc.t, .y = gy2_v2.t,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try harness.verifyAllOutputsExact(&.{.{ .name = "grp_y2", .v1 = gy2_v1.gt, .v2 = gy2_v2.gt }}, "grouped_m13_16_s2");
-        if (do_timing) {
-            const pso_gs1 = try ctx.pipelines.getOrCompileBundle(ctx.dev, grp.GROUPED_S1_BUNDLE);
-            const pso_gs2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, grp.GROUPED_S2_BUNDLE);
-            const gs1_spec: grp.Hint4lGroupedS1Spec = .{
-                .x_rot = g_x1.t, .w = w1.t, .ms = ms1.t, .ws = ws1.t,
-                .active_exp = g_ae.t, .exp_off = g_eo.t, .num_active = g_na.t, .sorted_pair = g_sp.t, .y = gy1_v2.t,
-            };
-            const gs2_spec: grp.Hint4lGroupedS2Spec = .{
-                .x_rot = g_act.t, .w = w2.t, .ms = ms2.t, .ws = ws2.t,
-                .active_exp = g_ae.t, .exp_off = g_eo.t, .num_active = g_na.t, .sorted_pair = g_sp.t, .scores = g_sc.t, .y = gy2_v2.t,
-            };
-            var gtag_buf: [32]u8 = undefined;
-            const gtag = std.fmt.bufPrint(&gtag_buf, "grouped_m{d}", .{gm}) catch "grouped_m";
-            const GrpTimingCtx = struct {
-                ctx: *qs.Context,
-                p1: qs.Pipeline, s1: []const qmlx.custom_kernel.ShapeInfo, in1: []const qs.Tensor, o1: []const qs.Tensor,
-                p2: qs.Pipeline, s2: []const qmlx.custom_kernel.ShapeInfo, in2: []const qs.Tensor, o2: []const qs.Tensor,
-                mu_v: u32,
-                v2_p1: qs.Pipeline, sp1: grp.Hint4lGroupedS1Spec,
-                v2_p2: qs.Pipeline, sp2: grp.Hint4lGroupedS2Spec,
-
-                fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
-                    try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p1, self.s1, self.in1, self.o1, .{ 32, hyb.S1_N / 2, self.mu_v }, .{ 32, 8, 1 }, null);
-                    enc.memoryBarrierBuffers();
-                    try qmlx.custom_kernel.dispatchPsoRw(self.ctx.dev, &self.ctx.pipelines, enc, self.p2, self.s2, self.in2, self.o2, .{ 32, hyb.S2_N / 4, self.mu_v }, .{ 32, 8, 1 }, null);
-                }
-                fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
-                    _ = try grp.encodeHint4lMoeGroupedS1WithPso(enc, self.v2_p1, self.sp1);
-                    enc.memoryBarrierBuffers();
-                    _ = try grp.encodeHint4lMoeGroupedS2WithPso(enc, self.v2_p2, self.sp2);
-                }
-            };
-            const gtctx: GrpTimingCtx = .{
-                .ctx = &ctx,
-                .p1 = v1_gs1.pso, .s1 = v1_gs1.gen.shape_infos, .in1 = &gs1_ins, .o1 = &gs1_outs,
-                .p2 = v1_gs2.pso, .s2 = v1_gs2.gen.shape_infos, .in2 = &gs2_ins, .o2 = &gs2_outs,
-                .mu_v = mu,
-                .v2_p1 = pso_gs1, .sp1 = gs1_spec,
-                .v2_p2 = pso_gs2, .sp2 = gs2_spec,
-            };
-            _ = try harness.runStandardSpeedRow(allocator, &served_gate, &ctx, gtag, &gtctx, GrpTimingCtx.runOld, GrpTimingCtx.runNew, &.{}, .{});
-        } else {
-            std.debug.print("  [GROUPED-PARITY] M={d:2} (raised max_m=16) S1+S2 0-ULP PASS\n", .{gm});
-        }
-        visited_served_rows += 1;
-    }
     const EXPECTED_HYBRID_TIMED_ROWS: usize = comptime blk: {
-        var n: usize = grouped_ms.len;
+        var n: usize = 0;
         for (cases) |cs| {
             if (cs.served) n += 1;
         }
@@ -1162,7 +1013,7 @@ fn runAll(do_timing: bool) !void {
         try harness.doneSpeedGate();
         speed_done = true;
     }
-    std.debug.print("[HYBRID-GATE] ALL {d} hybrid (incl. served M=32,49) + 4 grouped (M=13..16) shapes PASS (0-ULP vs v1 [TSV mlx_safe] + f64 oracle + 4 GPU mutants)!\n", .{cases.len});
+    std.debug.print("[HYBRID-GATE] ALL {d} hybrid (incl. served M=32,49) shapes PASS (0-ULP vs v1 [TSV mlx_safe] + f64 oracle + 4 GPU mutants)!\n", .{cases.len});
 }
 
 test "gpu-hint4l-moe-hybrid-parity: 0-ULP + f64 oracle + 4 GPU mutants across M=17..511" {

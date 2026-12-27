@@ -500,44 +500,6 @@ QS_DEFINE_QSA_DECODE_MERGE_LOADER(QsaDecodeMergeNs65Loader, TNX_QSA_DECODE_NS_65
 QS_DEFINE_QSA_DECODE_MERGE_LOADER(QsaDecodeMergeNs64Loader, TNX_QSA_DECODE_NS_64);
 #undef QS_DEFINE_QSA_DECODE_MERGE_LOADER
 
-// Batched merge loader (`grid = (hq, M, 1)`, `NS = 65`): merges `pacc[M, hq, 65, 256]` into
-// `out[1, hq, M, 256]`, skipping split 64 when `w == 0.0f` so `tail == 0` is 0-ULP bit-exact with `NS = 64`.
-struct QsaDecodeMergeNs65BatchedLoader {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR int kNs = TNX_QSA_DECODE_NS_65;
-    static QS_DEVICE QS_FORCEINLINE int row_idx_y(qs_u32 by) { return (int)by; }
-    template <typename Params>
-    static QS_DEVICE QS_FORCEINLINE bool row_oob(QS_PARAM_REF(Params) p, int row) {
-        return row >= (int)p.qs__op_m_rows;
-    }
-    template <typename Params>
-    static QS_DEVICE QS_FORCEINLINE int slot_idx(QS_PARAM_REF(Params) p, int head, int row) {
-        return row * (int)p.qs__op_hq + head;
-    }
-    template <typename Params>
-    static QS_DEVICE QS_FORCEINLINE long out_elem_idx(QS_PARAM_REF(Params) p, int head, int row, int d) {
-        return ((long)head * (long)p.qs__op_m_rows + (long)row) * 256l + (long)d;
-    }
-    static QS_DEVICE QS_FORCEINLINE bool skip_zero_tail(int j, float w) {
-        return (j == 64) && (w == 0.0f);
-    }
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        return QsaDecodeMergeNs65Loader::apply(ctx);
-    }
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE float load_pml(QS_CONST_REF(Bindings) b, long idx) {
-        return QsaDecodeMergeNs65Loader::load_pml(b, idx);
-    }
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE const device float* pacc_col_ptr(
-        QS_CONST_REF(Bindings) b, int slot, int d
-    ) {
-        return QsaDecodeMergeNs65Loader::pacc_col_ptr(b, slot, d);
-    }
-};
-
 struct QsaDecodeMergeBf16Store {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {

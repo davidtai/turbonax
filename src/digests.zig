@@ -78,13 +78,15 @@ const MlxClassEntry = struct {
 /// Single-owner classification table across BOTH `src/` and `groups/`.
 /// Any `.metal` or `.qkh.hpp` file naming MLX code/concepts must be classified here.
 const mlx_classification_table = [_]MlxClassEntry{
-    // MLX-derived files under groups/ (9 files)
+    // MLX-derived files under groups/ (11 files)
     .{ .path = "groups/attn/kernels/attn_dense_nax_256q8_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/attn/kernels/attn_dense_nax_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/attn/kernels/attn_tiles.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_row_exact_qmv_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp", .class = .mlx_derived },
+    .{ .path = "groups/nax_int8/kernels/moe_unified_decode_core.qkh.hpp", .class = .mlx_derived },
+    .{ .path = "groups/quant/kernels/quant_decoder_hooks.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/gemm_gather/kernels/gemm_gather_nax_common.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/gemm_gather/kernels/mlx_gemm_nt_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/gemm_gather/kernels/gather_qmm_nax_core.qkh.hpp", .class = .mlx_derived },
@@ -104,8 +106,10 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "groups/attn/kernels/attn_lane_bf16_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/attn/kernels/attn_qkv_mpp_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/dense_int8/kernels/dense_splitk_reduce_core.qkh.hpp", .class = .original_matches_order },
-    .{ .path = "groups/gdn/kernels/gdn_bf16_norm_gate_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/gdn/kernels/gdn_norm_gate_unified_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/gdn/kernels/gdn_oq4e_decode_step_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/gdn/kernels/gdn_step_unified_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/hc/kernels/hc_unified_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/hc/kernels/ple_conv_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_affine_dequant_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_embed_gather_core.qkh.hpp", .class = .original_matches_order },
@@ -118,7 +122,6 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "groups/nax_int8/kernels/moe_coop_stage1_pre_b256_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/moe_dense_stage1_b256_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/moe_gather_x_core.qkh.hpp", .class = .original_matches_order },
-    .{ .path = "groups/nax_int8/kernels/moe_group_small_m_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/moe_group_small_m_hybrid_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/moe_rot_router_gate_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/moe_router_softmax_core.qkh.hpp", .class = .original_matches_order },

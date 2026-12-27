@@ -1,6 +1,6 @@
 # moe_group_small_m_hybrid_core
 
-`MoeGroupSmallMHybridCore` groups the expert index list `inds` of the mid-size M MoE path (hint4l hybrid). It counts each expert, sorts the 256 experts by descending count, writes the active experts and pair offsets, marks the hot experts (count `>= 4`) as 64-pair tiles in `hot_tiles`, and writes both `sorted_pair` and its inverse `inv_pair`. It is a KGDAG map core. The same file holds `RouteHybridStore`; its input loader is `RouteIndsU32Loader` from `moe_group_small_m_core.qkh.hpp`.
+`MoeGroupSmallMHybridCore` groups the expert index list `inds` of the mid-size M MoE path (hint4l hybrid). It counts each expert, sorts the 256 experts by descending count, writes the active experts and pair offsets, marks the hot experts (count `>= 4`) as 64-pair tiles in `hot_tiles`, and writes both `sorted_pair` and its inverse `inv_pair`. It is a KGDAG map core. The same file holds both `RouteIndsU32Loader` and `RouteHybridStore`.
 
 ## Graph
 
@@ -10,7 +10,7 @@ This is the graph `nax_int8_moe_group_small_m_hybrid_e256_th4` from `groups/nax_
 flowchart LR
   subgraph G["graph nax_int8_moe_group_small_m_hybrid_e256_th4"]
     inds["inds<br/>U32 [total_pairs]"]
-    in["in slot<br/>RouteIndsU32Loader<br/>(moe_group_small_m_core)"]
+    in["in slot<br/>RouteIndsU32Loader"]
     core["MoeGroupSmallMHybridCore<br/>map core, 256 threads"]
     st["store slot<br/>RouteHybridStore"]
     ae["active_exp<br/>U32 [max_u]"]

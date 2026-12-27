@@ -149,13 +149,6 @@ test "gpu-fn-const-parity: comptime contract for specialized vs runtime-kept gra
     try std.testing.expect(!comptime fusion.params.hasFnConst(nax_bf16.row_exact_qmv_graphs.graph_group4_q8_g64_r4_rps4_bf16.single, "k_dim"));
     try std.testing.expect(!comptime fusion.params.hasFnConst(nax_bf16.row_exact_qmv_graphs.graph_q6_g64_r1_rps4_f32.single, "n_dim"));
 
-    // Rank 6: GdnDecode1Disp tl=1 specializes layout/eps; GdnVerify1Disp stays runtime.
-    const d1d = gdn.graphs.graph_gdn_decode_1disp_strided_tl1_bf16.single;
-    try std.testing.expect(comptime fusion.params.hasFnConst(d1d, "qs_stride"));
-    try std.testing.expect(comptime fusion.params.hasFnConst(d1d, "eps_bits"));
-    try std.testing.expect(!comptime fusion.params.hasFnConst(gdn.graphs.graph_gdn_verify_1disp_fused_ab_final_tl4_bf16.single, "k_dim"));
-    try std.testing.expect(!comptime fusion.params.hasFnConst(gdn.graphs.graph_gdn_verify_1disp_fused_ab_final_tl8_bf16.single, "qs_stride"));
-
     // Rank 8: DenseInt8NarrowCore stays runtime.
     try std.testing.expect(!comptime fusion.params.hasFnConst(dense_int8.graphs.graph_dense_i8_narrow_16x64_sg4_bf16.single, "n_cols"));
     try std.testing.expect(!comptime fusion.params.hasFnConst(dense_int8.graphs.graph_dense_i8_narrow_16x64_sg4_bf16.single, "k_dim"));
@@ -183,28 +176,7 @@ test "gpu-fn-const-parity: comptime contract for specialized vs runtime-kept gra
     try std.testing.expect(!comptime fusion.params.hasFnConst(q_g, "m_rows"));
     try std.testing.expect(comptime fusion.params.hasFnConst(q_g, "k_dim"));
 
-    // Rank 16: GdnNormGateRot & GdnBf16NormGate specialize model-fixed geometry; m_rows stays runtime.
-    const ngr = gdn.graphs.graph_gdn_norm_gate_rot_bf16.single;
-    const bng = gdn.graphs.graph_gdn_bf16_norm_gate_bf16.single;
-    try std.testing.expect(comptime fusion.params.hasFnConst(ngr, "hv"));
-    try std.testing.expect(comptime fusion.params.hasFnConst(ngr, "eps_bits"));
-    try std.testing.expect(!comptime fusion.params.hasFnConst(bng, "m_rows"));
-    try std.testing.expect(comptime fusion.params.hasFnConst(bng, "hv"));
-    try std.testing.expect(comptime fusion.params.hasFnConst(bng, "head_dim"));
-
-    // Rank 21: HcL2U2v specializes (n_parts, inj_dim2) when with_inj=true, and (n_parts) only
-    // when with_inj=false (where inj_dim2 is inside `if constexpr (WITH_INJ)` and DCE'd by Metal).
-    // HcAffineQ8G64 L1/L2 stay runtime.
-    const hcl2_inj = hc.graphs.graph_hc_l2_u2v_bm1_inj.single;
-    const hcl2_noinj = hc.graphs.graph_hc_l2_u2v_bm1.single;
-    try std.testing.expect(comptime fusion.params.hasFnConst(hcl2_inj, "n_parts"));
-    try std.testing.expect(comptime fusion.params.hasFnConst(hcl2_inj, "inj_dim2"));
-    try std.testing.expect(comptime fusion.params.hasFnConst(hcl2_noinj, "n_parts"));
-    try std.testing.expect(!comptime fusion.params.hasFnConst(hcl2_noinj, "inj_dim2"));
-    try std.testing.expect(!comptime fusion.params.hasFnConst(hc.graphs.graph_hc_affine_q8g64_l1_write_inj_rps1.single, "n_dim"));
-    try std.testing.expect(!comptime fusion.params.hasFnConst(hc.graphs.graph_hc_affine_q8g64_l2_inj_no32.single, "n_dim"));
-
-    // Rank 9: QsaDecodeParts specializes model-fixed geometry/strides; k_len/ns/k_s1/v_s1 stay runtime; QsaAttnGateMulRot stays runtime.
+    // Rank 9: QsaDecodeParts specializes model-fixed geometry/strides; k_len/ns/k_s1/v_s1 stay runtime.
     const qdp = qsa.graphs.graph_qsa_decode_parts_gqa8_ch32_bf16.single;
     try std.testing.expect(comptime fusion.params.hasFnConst(qdp, "ratio"));
     try std.testing.expect(comptime fusion.params.hasFnConst(qdp, "kb"));
@@ -213,7 +185,6 @@ test "gpu-fn-const-parity: comptime contract for specialized vs runtime-kept gra
     try std.testing.expect(!comptime fusion.params.hasFnConst(qdp, "ns"));
     try std.testing.expect(!comptime fusion.params.hasFnConst(qdp, "k_s1"));
     try std.testing.expect(!comptime fusion.params.hasFnConst(qdp, "v_s1"));
-    try std.testing.expect(!comptime fusion.params.hasFnConst(qsa.graphs.graph_qsa_attn_gate_mul_rot_bf16.single, "q_stride"));
 
     // ── qwen4#73 winners: HcSiluQuantRfPartCore, QsaSelectPackedCore, QsaPrepIdxQCore ──
     // Rank 21: HcSiluQuantRfPartCore specializes sk_cnt; m_rows stays runtime.
@@ -480,113 +451,6 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
         try expectBitsEqual(u16, y3_base.hostSlice(u16).?, y3_fc.hostSlice(u16).?);
     }
 
-    // ── Rank 6: GdnDecode1DispCore tl=1 ──
-    {
-        try arena.reset();
-        const qs_stride: u32 = gdn.graphs.SUPPORTED_QKV_STRIDE; // 12288
-        const ab_stride: u32 = gdn.graphs.SUPPORTED_HV; // 32
-        const c_dim: u32 = gdn.graphs.SUPPORTED_CONV_DIM; // 8192
-        const hv: u32 = gdn.graphs.SUPPORTED_HV; // 32
-        const eps_f32: f32 = @bitCast(gdn.graphs.SUPPORTED_EPS_BITS);
-
-        const qkv = try arena.allocTensor(&.{ 1, 1, qs_stride }, .bfloat16);
-        const a_in = try arena.allocTensor(&.{ 1, 1, ab_stride }, .bfloat16);
-        const b_in = try arena.allocTensor(&.{ 1, 1, ab_stride }, .bfloat16);
-        const conv_st = try arena.allocTensor(&.{ 1, 3, c_dim }, .bfloat16);
-        const state_in = try arena.allocTensor(&.{ 1, hv, 128, 128 }, .bfloat16);
-        const conv_w = try arena.allocTensor(&.{ c_dim, 4 }, .bfloat16);
-        const a_log = try arena.allocTensor(&.{hv}, .bfloat16);
-        const dt_bias = try arena.allocTensor(&.{hv}, .bfloat16);
-        const q_sc = try arena.allocTensor(&.{1}, .bfloat16);
-        const k_sc = try arena.allocTensor(&.{1}, .bfloat16);
-        const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
-        const x_rot_base = try arena.allocTensor(&.{ 1, hv * 128 }, .bfloat16);
-        const conv_out_base = try arena.allocTensor(&.{ 1, 3, c_dim }, .bfloat16);
-        const state_out_base = try arena.allocTensor(&.{ 1, hv, 128, 128 }, .bfloat16);
-        const x_rot_fc = try arena.allocTensor(&.{ 1, hv * 128 }, .bfloat16);
-        const conv_out_fc = try arena.allocTensor(&.{ 1, 3, c_dim }, .bfloat16);
-        const state_out_fc = try arena.allocTensor(&.{ 1, hv, 128, 128 }, .bfloat16);
-
-        fillBf16(qkv.hostSlice(u16).?, 901, 0.35);
-        fillBf16(a_in.hostSlice(u16).?, 902, 0.8);
-        fillBf16(b_in.hostSlice(u16).?, 903, 0.8);
-        fillBf16(conv_st.hostSlice(u16).?, 904, 0.35);
-        fillBf16(state_in.hostSlice(u16).?, 905, 0.25);
-        fillBf16(conv_w.hostSlice(u16).?, 906, 0.3);
-        fillBf16Range(a_log.hostSlice(u16).?, 907, -2.5, -0.2);
-        fillBf16Range(dt_bias.hostSlice(u16).?, 908, -1.0, 1.0);
-        q_sc.hostSlice(u16).?[0] = f32ToBf16(1.0 / 128.0);
-        k_sc.hostSlice(u16).?[0] = f32ToBf16(1.0 / @sqrt(128.0));
-        fillBf16(norm_w.hostSlice(u16).?, 909, 1.0);
-
-        const base_spec: gdn.Decode1DispSpec = .{
-            .qkv = qkv,
-            .a_in = a_in,
-            .b_in = b_in,
-            .conv_state = conv_st,
-            .state_in = state_in,
-            .conv_w = conv_w,
-            .a_log = a_log,
-            .dt_bias = dt_bias,
-            .q_scale = q_sc,
-            .k_scale = k_sc,
-            .z_buf = qkv,
-            .norm_w = norm_w,
-            .x_rot = x_rot_base,
-            .conv_out = conv_out_base,
-            .state_out = state_out_base,
-            .a_off = 0,
-            .b_off = 0,
-            .z_off = 8192,
-            .eps = eps_f32,
-        };
-        var fc_spec = base_spec;
-        fc_spec.x_rot = x_rot_fc;
-        fc_spec.conv_out = conv_out_fc;
-        fc_spec.state_out = state_out_fc;
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try std.testing.expectError(
-                qs.Error.PipelineNotPrepared,
-                gdn.encodeDecode1DispStridedFc(ctx.dev, &ctx.pipelines, &enc, fc_spec),
-            );
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try gdn.encodeDecode1DispStrided(ctx.dev, &ctx.pipelines, &enc, base_spec);
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        const count_after_base = ctx.pipelines.count();
-        _ = try gdn.prewarmDecode1DispTl1Fc(ctx.dev, &ctx.pipelines, .{
-            .qs_stride = qs_stride,
-            .ab_stride = ab_stride,
-            .a_off = 0,
-            .b_off = 0,
-            .z_off = 8192,
-            .z_stride = qs_stride,
-            .eps_bits = gdn.graphs.SUPPORTED_EPS_BITS,
-        });
-        try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try gdn.encodeDecode1DispStridedFc(ctx.dev, &ctx.pipelines, &enc, fc_spec);
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
-        try expectBitsEqual(u16, x_rot_base.hostSlice(u16).?, x_rot_fc.hostSlice(u16).?);
-        try expectBitsEqual(u16, conv_out_base.hostSlice(u16).?, conv_out_fc.hostSlice(u16).?);
-        try expectBitsEqual(u16, state_out_base.hostSlice(u16).?, state_out_fc.hostSlice(u16).?);
-    }
-
     // ── Tier 2 Rank 5b: Q4G64RowInvariantGemvCore (sdn 2048x512 & sgu 1024x2048 @ M=1, 8) ──
     for ([_]struct { n: u32, k: u32 }{ .{ .n = 2048, .k = 512 }, .{ .n = 1024, .k = 2048 } }) |sh| {
         for ([_]u32{ 1, 8 }) |m| {
@@ -764,134 +628,6 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
             try expectBitsEqual(u16, xr_base.hostSlice(u16).?, xr_fc.hostSlice(u16).?);
             try expectBitsEqual(i8, q_base.hostSlice(i8).?, q_fc.hostSlice(i8).?);
             try expectF32BitsEqual(s_base.hostSlice(f32).?, s_fc.hostSlice(f32).?);
-        }
-    }
-
-    // ── Tier 2 Rank 16a/16b: GdnNormGateRot & GdnBf16NormGate (M=1, 8) ──
-    for ([_]u32{ 1, 8 }) |m| {
-        try arena.reset();
-        const hv: u32 = 32;
-        const dv: u32 = 128;
-        const y_in = try arena.allocTensor(&.{ @intCast(m), hv, dv }, .bfloat16);
-        const z_joined = try arena.allocTensor(&.{ @intCast(m), 12288 }, .bfloat16);
-        const z_3d = try arena.allocTensor(&.{ @intCast(m), hv, dv }, .bfloat16);
-        const norm_w = try arena.allocTensor(&.{dv}, .bfloat16);
-        const xr_base = try arena.allocTensor(&.{ @intCast(m), hv * dv }, .bfloat16);
-        const xr_fc = try arena.allocTensor(&.{ @intCast(m), hv * dv }, .bfloat16);
-        const y_base = try arena.allocTensor(&.{ @intCast(m), hv, dv }, .bfloat16);
-        const y_fc = try arena.allocTensor(&.{ @intCast(m), hv, dv }, .bfloat16);
-        fillBf16(y_in.hostSlice(u16).?, 1300 + m, 0.5);
-        fillBf16(z_joined.hostSlice(u16).?, 1310 + m, 0.5);
-        fillBf16(z_3d.hostSlice(u16).?, 1320 + m, 0.5);
-        fillBf16Range(norm_w.hostSlice(u16).?, 1330 + m, 0.5, 1.5);
-
-        const eps: f32 = 1e-6;
-        if (m == 1) {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            try std.testing.expectError(
-                qs.Error.PipelineNotPrepared,
-                gdn.encodeNormGateRotFc(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y_in, .z_buf = z_joined, .norm_w = norm_w, .x_rot_out = xr_fc, .z_off = 8192, .eps = eps }),
-            );
-            try std.testing.expectError(
-                qs.Error.PipelineNotPrepared,
-                gdn.encodeBf16GdnNormGateFc(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y_in, .z_in = z_3d, .norm_w = norm_w, .y_out = y_fc, .eps = eps }),
-            );
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try gdn.encodeNormGateRot(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y_in, .z_buf = z_joined, .norm_w = norm_w, .x_rot_out = xr_base, .z_off = 8192, .eps = eps });
-            _ = try gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y_in, .z_in = z_3d, .norm_w = norm_w, .y_out = y_base, .eps = eps });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        const count_before = ctx.pipelines.count();
-        _ = try gdn.prewarmNormGateRotFc(ctx.dev, &ctx.pipelines, .{ .hv = hv, .z_off = 8192, .z_stride = 12288, .eps_bits = @bitCast(eps) });
-        _ = try gdn.prewarmBf16GdnNormGateFc(ctx.dev, &ctx.pipelines, hv, dv);
-        const expected_count = if (m == 1) count_before + 2 else count_before;
-        try std.testing.expectEqual(expected_count, ctx.pipelines.count());
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            var enc = try cb.beginCompute();
-            _ = try gdn.encodeNormGateRotFc(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y_in, .z_buf = z_joined, .norm_w = norm_w, .x_rot_out = xr_fc, .z_off = 8192, .eps = eps });
-            _ = try gdn.encodeBf16GdnNormGateFc(ctx.dev, &ctx.pipelines, &enc, .{ .y_in = y_in, .z_in = z_3d, .norm_w = norm_w, .y_out = y_fc, .eps = eps });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try std.testing.expectEqual(expected_count, ctx.pipelines.count());
-        try expectBitsEqual(u16, xr_base.hostSlice(u16).?, xr_fc.hostSlice(u16).?);
-        try expectBitsEqual(u16, y_base.hostSlice(u16).?, y_fc.hostSlice(u16).?);
-    }
-
-    // ── Tier 2 Rank 21: HcL2U2vCore (bm1 & bm8, BOTH with_inj=false and with_inj=true) ──
-    for ([_]u32{ 1, 8 }) |m| {
-        for ([_]bool{ false, true }) |with_inj| {
-            try arena.reset();
-            const down_part = try arena.allocTensor(&.{ @intCast(m), 4, 256 }, .float32);
-            const up_q = try arena.allocTensor(&.{ 2048, 4, 256 }, .int8);
-            const up_s = try arena.allocTensor(&.{ 2048, 4 }, .float32);
-            const n4 = try arena.allocTensor(&.{ @intCast(m), 4, 2048 }, .bfloat16);
-            const inj_part: ?qs.Tensor = if (with_inj) try arena.allocTensor(&.{ @intCast(m), 4, 4 }, .float32) else null;
-            const mixed_base = try arena.allocTensor(&.{ @intCast(m), 2048 }, .bfloat16);
-            const inj_base: ?qs.Tensor = if (with_inj) try arena.allocTensor(&.{ @intCast(m), 4 }, .bfloat16) else null;
-            const mixed_fc = try arena.allocTensor(&.{ @intCast(m), 2048 }, .bfloat16);
-            const inj_fc: ?qs.Tensor = if (with_inj) try arena.allocTensor(&.{ @intCast(m), 4 }, .bfloat16) else null;
-            fillF32Range(down_part.hostSlice(f32).?, 1400 + m, -1.0, 1.0);
-            fillI8(up_q.hostSlice(i8).?, 1401 + m);
-            fillF32Range(up_s.hostSlice(f32).?, 1402 + m, 0.002, 0.015);
-            fillBf16(n4.hostSlice(u16).?, 1403 + m, 0.5);
-            if (inj_part) |ip| fillF32Range(ip.hostSlice(f32).?, 1404 + m, -1.0, 1.0);
-
-            const base_spec: hc.HcL2U2vSpec = .{
-                .down_part = down_part,
-                .up_q = up_q,
-                .up_s = up_s,
-                .n4 = n4,
-                .inj_part = inj_part,
-                .mixed = mixed_base,
-                .inj = inj_base,
-            };
-            var fc_spec = base_spec;
-            fc_spec.mixed = mixed_fc;
-            fc_spec.inj = inj_fc;
-
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                try std.testing.expectError(
-                    qs.Error.PipelineNotPrepared,
-                    hc.encodeHcL2U2vFc(ctx.dev, &ctx.pipelines, &enc, fc_spec),
-                );
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                _ = try hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, base_spec);
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-            const count_after_base = ctx.pipelines.count();
-            _ = try hc.prewarmHcL2U2vFc(ctx.dev, &ctx.pipelines, m, with_inj, 4, if (with_inj) 4 else 0);
-            try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
-
-            {
-                var cb = try ctx.beginCommandBuffer(false);
-                var enc = try cb.beginCompute();
-                _ = try hc.encodeHcL2U2vFc(ctx.dev, &ctx.pipelines, &enc, fc_spec);
-                enc.end();
-                _ = try cb.commitAndWait();
-            }
-            try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
-            try expectBitsEqual(u16, mixed_base.hostSlice(u16).?, mixed_fc.hostSlice(u16).?);
-            if (with_inj) {
-                try expectBitsEqual(u16, inj_base.?.hostSlice(u16).?, inj_fc.?.hostSlice(u16).?);
-            }
         }
     }
 

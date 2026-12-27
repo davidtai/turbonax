@@ -4,7 +4,7 @@
 
 ## Graph
 
-This is the graph `nax_int8_moe_sum_topk_shared_v4_bf16` from `groups/nax_int8/src/graphs.zig` (`makeSumTopkGraph`). The stack is `ContigTopk8Bf16Loader` then `MoeSumTopkCore` then a store chain `SharedSigmoidGateAddHook` (prologue) and `Bf16Vec8Store` (leaf). The other graph, `nax_int8_moe_sum_topk_shared_inv_v4_bf16`, swaps only the loader for `InvPairTopk8Bf16Loader`.
+This is the graph `nax_int8_moe_sum_topk_shared_inv_v4_bf16` from `groups/nax_int8/src/graphs.zig` (`makeSumTopkGraph`). The stack is `InvPairTopk8Bf16Loader` then `MoeSumTopkCore` then a store chain `SharedSigmoidGateAddHook` (prologue) and `Bf16Vec8Store` (leaf). Small-M contiguous decode/verify reduction is served by `moe_unified_decode_core.qkh.hpp`.
 
 ```mermaid
 flowchart LR
@@ -58,8 +58,8 @@ Buffer slots for the contig graph: 0 `y_pairs`, 1 `shared`, 2 `gate`, 3 `out`, p
 
 - Grid: `(ceil(K_OUT / 8 / 256), M, 1)`, which is `(1, M, 1)` for `K_OUT = 2048`. Threadgroup: `(32, 8, 1)` (256 threads). Threadgroup memory: 0 bytes; no barrier.
 - Scalar param: `SumTopkParams { m_tokens }`. `tok = QS_BLOCK_IDX_Y()` and tokens past `m_tokens` return at once.
-- Chips: Metal 4.0. `encodeSumTopkShared` and `encodeSumTopkSharedInv` in `groups/nax_int8/src/sum_topk_shared.zig` refuse a non-Metal device and check SIMD width 32 and at least 256 threads per threadgroup.
-- Zig dispatchers: `encodeSumTopkShared` and `encodeSumTopkSharedInv` (re-exported from `root.zig`). `SUM_TOPK_CONTRACT` and `SUM_TOPK_INV_CONTRACT` validate shapes and dtypes first. Callers must issue `enc.memoryBarrierBuffers()` before the call when an input was written earlier in the same encoder; the inv form takes no dummy `DEP` buffer.
+- Chips: Metal 4.0. `encodeSumTopkSharedInv` in `groups/nax_int8/src/sum_topk_shared.zig` refuses a non-Metal device and checks SIMD width 32 and at least 256 threads per threadgroup.
+- Zig dispatcher: `encodeSumTopkSharedInv` (re-exported from `root.zig`). `SUM_TOPK_INV_CONTRACT` validates shapes and dtypes first. Callers must issue `enc.memoryBarrierBuffers()` before the call when an input was written earlier in the same encoder; the inv form takes no dummy `DEP` buffer.
 
 ## Exactness
 

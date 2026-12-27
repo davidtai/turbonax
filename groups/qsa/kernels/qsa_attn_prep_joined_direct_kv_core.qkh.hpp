@@ -1,22 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-// Composable Apple Metal 4.0 Joined Attention Prep Core (`QsaAttnPrepJoinedCore`).
+// Unified Apple Metal 4.0 Joined Attention Prep with Direct Persistent KV-Cache Write
+// (`QsaAttnPrepJoinedDirectKvCore`).
 //
-// Exact 0-ULP port of:
-//   - `L60`: `tnx_attn_prep_from_joined_kraw`      (`EPI_MODE == 8, TNX_WITH_KRAW=1, TNX_WITH_IDX_Q=0`, 2,834 calls)
-//   - `L50`: `tnx_attn_prep_from_joined_kraw_idxq` (`EPI_MODE == 8, TNX_WITH_KRAW=1, TNX_WITH_IDX_Q=1`, 3,524 calls)
+// 0-ULP bit-exact replacement for `QsaAttnPrepJoinedCore` + `kvAppendPairBf16` on HINT8/HINT4L:
+//   - Writes normalized+RoPE K and V directly into persistent `kv_k_cache`/`kv_v_cache`
+//     `[1, 2, kv_max_seq, 256]` at `kv_write_off + seq` (killing 10 `kvAppendPairBf16` dispatches +
+//     10 memory barriers per step!).
+//   - Uses 2D grid `(25, S, 1)` (`slot = tgid.x`, `seq = tgid.y`), eliminating runtime
+//     `udiv/urem` (`local_row / S`, `local_row % S`) vs the 1D-grid legacy core.
 //
-// Reads `j_all [S, 9856]` bf16 (`HQ=16, HK=2, HD=256, RD=64, V_OFF=8704, IDXQ_OFF=9216, KRAW_OFF=9728, N_IDX=4, IDX_HD=128`):
-//   - Q (16 heads x 256, strided 512): RMSNorm(256) + partial RoPE(64) -> `oq [1, 16, S, 256]` bf16
-//   - K (2 heads x 256 at 8192):       RMSNorm(256) + partial RoPE(64) -> `ok [1, 2, S, 256]` bf16
-//   - V (2 heads x 256 at 8704):       transpose -> `ov [1, 2, S, 256]` bf16
-//   - K_RAW (128 at 9728):             copy -> `ok_raw [1, S, 128]` bf16
-//   - Optional IDX_Q (4 heads x 128 at 9216): RMSNorm(128) + RoPE(64) -> `oq_idx [1, 4, S, 128]` bf16
-//
-// Uses 16 B SMEM (`local_sums[2]`, 1 barrier) + intra-simdgroup `simd_shuffle_xor(n, 8u)` for RD=64 RoPE.
-// Zero stack allocas. Grid: `((21 + (HasIdxQ ? 4 : 0)) * S, 1, 1)`, TG: `(64, 1, 1)`.
+// 16 B SMEM (`local_sums[2]`, 1 barrier), zero stack allocas, zero runtime div/rem.
+// Grid: `(25, S, 1)`, TG: `(64, 1, 1)`.
 
-#ifndef TURBONAX_QSA_ATTN_PREP_JOINED_CORE_QKH_HPP
-#define TURBONAX_QSA_ATTN_PREP_JOINED_CORE_QKH_HPP
+#ifndef QS_QSA_ATTN_PREP_JOINED_DIRECT_KV_CORE_QKH_HPP
+#define QS_QSA_ATTN_PREP_JOINED_DIRECT_KV_CORE_QKH_HPP
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
@@ -24,25 +21,7 @@
 
 namespace qs_hooks {
 
-struct QsaAttnPrepJoinedKrawLoader {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR bool kHasIdxQ = false;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        return qs_bf16_to_f32(ctx.qs__op_j_all[(size_t)ctx.col_idx]);
-    }
-
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE const device bfloat* iqwPtr(QS_CONST_REF(Bindings)) {
-        return nullptr;
-    }
-#endif
-};
-
-struct QsaAttnPrepJoinedKrawIdxQLoader {
+struct QsaAttnPrepJoinedDirectKvKrawIdxQLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool kHasIdxQ = true;
@@ -60,25 +39,7 @@ struct QsaAttnPrepJoinedKrawIdxQLoader {
 #endif
 };
 
-struct QsaAttnPrepJoinedKrawStore {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
-        (void)ctx;
-        return v;
-    }
-
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE device bfloat* oqIdxPtr(QS_CONST_REF(Bindings)) {
-        return nullptr;
-    }
-#endif
-};
-
-struct QsaAttnPrepJoinedKrawIdxQStore {
+struct QsaAttnPrepJoinedDirectKvKrawIdxQStore {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
 
@@ -100,7 +61,7 @@ struct QsaAttnPrepJoinedKrawIdxQStore {
 
 namespace qs_cores {
 
-struct QsaAttnPrepJoinedCore {
+struct QsaAttnPrepJoinedDirectKvCore {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
         return 16u;
@@ -131,28 +92,26 @@ struct QsaAttnPrepJoinedCore {
         constexpr uint IDX_HD = 128u;
 
         const uint S = p.qs__op_seq_len;
+        const uint kv_write_off = p.qs__op_kv_write_off;
+        const uint kv_max_seq = p.qs__op_kv_max_seq;
         const float eps = as_type<float>(p.qs__op_eps_bits);
-        const uint row = QS_BLOCK_IDX_X();
+        const uint slot = QS_BLOCK_IDX_X();
+        const uint seq = QS_BLOCK_IDX_Y();
+        if (seq >= S) return;
+
         const uint simd_lane = QS_HW_LANE_ID();
         const uint simd_group = QS_HW_WARP_ID();
-        const uint tid = (simd_group << 5) | simd_lane;
-
-        const uint q_rows = HQ * S;
-        const uint k_rows = HK * S;
-        const uint v_rows = HK * S;
-        const uint kraw_rows = S;
+        const uint tid = (simd_group << 5u) | simd_lane;
 
         const device bfloat* j_all = reinterpret_cast<const device bfloat*>(b.qs__op_j_all);
         const device float* angles = b.qs__op_angles;
 
+        // Slots 21..24: optional IDX_Q (4 heads x 128)
         if constexpr (Loader::kHasIdxQ) {
-            if (row >= q_rows + k_rows + v_rows + kraw_rows) {
-                if (tid >= 32u) return;
+            if (slot >= 21u) {
+                const uint ih = slot - 21u;
+                if (ih >= N_IDX || tid >= 32u) return;
                 const uint lane = tid;
-                const uint idx_row = row - q_rows - k_rows - v_rows - kraw_rows;
-                if (idx_row >= N_IDX * S) return;
-                const uint ih = idx_row / S;
-                const uint seq = idx_row % S;
                 const device bfloat* src = j_all + size_t(seq) * size_t(J_STRIDE) + size_t(IDXQ_OFF) + size_t(ih) * size_t(IDX_HD);
                 const device bfloat* iqw = Loader::iqwPtr(b);
                 device bfloat* oq_idx = Store::oqIdxPtr(b);
@@ -176,18 +135,17 @@ struct QsaAttnPrepJoinedCore {
                 v0 = r0;
                 v1 = r1;
 
-                const size_t out_base = (size_t(ih) * size_t(S) + size_t(seq)) * 128u;
-                oq_idx[out_base + lane] = bfloat(v0);
-                oq_idx[out_base + lane + 32u] = bfloat(v1);
-                oq_idx[out_base + lane + 64u] = bfloat(v2);
-                oq_idx[out_base + lane + 96u] = bfloat(v3);
+                const size_t out_base = (size_t(ih) * size_t(S) + size_t(seq)) * 128ul;
+                oq_idx[out_base + size_t(lane)] = bfloat(v0);
+                oq_idx[out_base + size_t(lane + 32u)] = bfloat(v1);
+                oq_idx[out_base + size_t(lane + 64u)] = bfloat(v2);
+                oq_idx[out_base + size_t(lane + 96u)] = bfloat(v3);
                 return;
             }
         }
 
-        if (row >= q_rows + k_rows + v_rows) {
-            const uint seq = row - q_rows - k_rows - v_rows;
-            if (seq >= S) return;
+        // Slot 20: K_RAW copy
+        if (slot == 20u) {
             const device bfloat* src = j_all + size_t(seq) * size_t(J_STRIDE) + size_t(KRAW_OFF);
             device bfloat* dst = reinterpret_cast<device bfloat*>(b.qs__op_ok_raw) + size_t(seq) * size_t(IDX_HD);
             dst[tid] = src[tid];
@@ -195,28 +153,29 @@ struct QsaAttnPrepJoinedCore {
             return;
         }
 
-        if (row >= q_rows + k_rows) {
-            const uint local_row = row - q_rows - k_rows;
-            const uint head = local_row / S;
-            const uint seq = local_row % S;
-            const device bfloat* src = j_all + size_t(seq) * size_t(J_STRIDE) + size_t(V_OFF) + size_t(head) * HD;
-            device bfloat* dst = reinterpret_cast<device bfloat*>(b.qs__op_ov) + size_t(local_row) * HD;
+        // Slots 18..19: V direct write into `kv_v_cache[0, head, kv_write_off + seq, 0..255]`
+        if (slot >= 18u) {
+            const uint head = slot - 18u;
+            if (head >= HK) return;
+            const device bfloat* src = j_all + size_t(seq) * size_t(J_STRIDE) + size_t(V_OFF) + size_t(head) * size_t(HD);
+            device bfloat* dst = reinterpret_cast<device bfloat*>(b.qs__op_kv_v_cache) +
+                (size_t(head) * size_t(kv_max_seq) + size_t(kv_write_off + seq)) * size_t(HD);
             const uint base = tid * 4u;
             *reinterpret_cast<device vec<bfloat, 4>*>(dst + base) =
                 *reinterpret_cast<const device vec<bfloat, 4>*>(src + base);
             return;
         }
 
-        const bool is_q = (row < q_rows);
-        const uint local_row = is_q ? row : (row - q_rows);
-        const uint head = local_row / S;
-        const uint seq = local_row % S;
+        // Slots 0..15: Q (`oq[0, head, seq, 0..255]`), Slots 16..17: K (`kv_k_cache[0, head, kv_write_off + seq, 0..255]`)
+        const bool is_q = (slot < HQ);
+        const uint head = is_q ? slot : (slot - HQ);
         const device bfloat* src = is_q
-            ? (j_all + size_t(seq) * size_t(J_STRIDE) + size_t(head) * 512u)
-            : (j_all + size_t(seq) * size_t(J_STRIDE) + size_t(HQ) * 512u + size_t(head) * HD);
+            ? (j_all + size_t(seq) * size_t(J_STRIDE) + size_t(head) * 512ul)
+            : (j_all + size_t(seq) * size_t(J_STRIDE) + size_t(HQ) * 512ul + size_t(head) * size_t(HD));
         device bfloat* dst = is_q
-            ? (reinterpret_cast<device bfloat*>(b.qs__op_oq) + size_t(local_row) * HD)
-            : (reinterpret_cast<device bfloat*>(b.qs__op_ok) + size_t(local_row) * HD);
+            ? (reinterpret_cast<device bfloat*>(b.qs__op_oq) + (size_t(head) * size_t(S) + size_t(seq)) * size_t(HD))
+            : (reinterpret_cast<device bfloat*>(b.qs__op_kv_k_cache) +
+               (size_t(head) * size_t(kv_max_seq) + size_t(kv_write_off + seq)) * size_t(HD));
         const device bfloat* wptr = is_q
             ? reinterpret_cast<const device bfloat*>(b.qs__op_qw)
             : reinterpret_cast<const device bfloat*>(b.qs__op_kw);
@@ -246,7 +205,6 @@ struct QsaAttnPrepJoinedCore {
         const bfloat n2 = bfloat(wv[2] * bfloat(s2 * inv));
         const bfloat n3 = bfloat(wv[3] * bfloat(s3 * inv));
 
-        // For RD=64, threads 0..15 own elements 0..63 inside simdgroup 0; partner j^32 is lane^8!
         if (simd_group == 0u) {
             const float f0 = float(n0);
             const float f1 = float(n1);
@@ -288,4 +246,4 @@ struct QsaAttnPrepJoinedCore {
 
 } // namespace qs_cores
 
-#endif // TURBONAX_QSA_ATTN_PREP_JOINED_CORE_QKH_HPP
+#endif // QS_QSA_ATTN_PREP_JOINED_DIRECT_KV_CORE_QKH_HPP

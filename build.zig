@@ -211,29 +211,47 @@ pub fn build(b: *std.Build) void {
     });
     const fusion_host_mod = qs_host_dep.module("quickgroup_fusion");
 
+    const quant_decoder_hooks_host_mod = b.createModule(.{
+        .root_source_file = b.path("groups/quant/src/decoder_hooks.zig"),
+        .target = host_target,
+        .optimize = .debug,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
     const nax_int8_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/nax_int8/src/graphs.zig"),
         .target = host_target,
         .optimize = .debug,
-        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_host_mod },
+        },
     });
     const qsa_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/qsa/src/graphs.zig"),
         .target = host_target,
         .optimize = .debug,
-        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_host_mod },
+        },
     });
     const gdn_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/gdn/src/graphs.zig"),
         .target = host_target,
         .optimize = .debug,
-        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_host_mod },
+        },
     });
     const hc_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/hc/src/graphs.zig"),
         .target = host_target,
         .optimize = .debug,
-        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_host_mod },
+        },
     });
     const dense_int8_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/dense_int8/src/graphs.zig"),
@@ -245,7 +263,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("groups/quant/src/graphs.zig"),
         .target = host_target,
         .optimize = .debug,
-        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_host_mod },
+        },
     });
     const dflash2_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/dflash2/src/graphs.zig"),
@@ -333,6 +354,24 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
 
+    const quant_decoder_hooks_mod = b.createModule(.{
+        .root_source_file = b.path("groups/quant/src/decoder_hooks.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_mod }},
+    });
+    const nax_bf16_mod = b.addModule("turbonax_nax_bf16", .{
+        .root_source_file = b.path("groups/nax_bf16/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
+        },
+    });
     const nax_int8_mod = b.addModule("turbonax_nax_int8", .{
         .root_source_file = b.path("groups/nax_int8/src/root.zig"),
         .target = target,
@@ -343,6 +382,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "hint8_format", .module = hint8_format_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
         },
     });
     const qsa_mod = b.addModule("turbonax_qsa", .{
@@ -354,6 +395,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
         },
     });
     const gdn_mod = b.addModule("turbonax_gdn", .{
@@ -365,6 +407,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
         },
     });
     const hc_mod = b.addModule("turbonax_hc", .{
@@ -376,6 +419,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
         },
     });
     const dense_rf_rules_mod = b.createModule(.{
@@ -412,6 +456,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "turbonax_pack", .module = pack_mod },
             .{ .name = "hint8_format", .module = hint8_format_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
             .{ .name = "sign_lut", .module = sign_lut_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
@@ -422,18 +467,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
-            .{ .name = "quickgroup_fusion", .module = fusion_mod },
-            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
-            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
-        },
-    });
-    const nax_bf16_mod = b.addModule("turbonax_nax_bf16", .{
-        .root_source_file = b.path("groups/nax_bf16/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "quicksilver", .module = qs_mod },
-            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
@@ -473,6 +506,7 @@ pub fn build(b: *std.Build) void {
         .{ "fc_pipeline", fc_pipeline_mod },
         .{ "dense_rf_rules", dense_rf_rules_mod },
         .{ "hint8_format", hint8_format_mod },
+        .{ "quant_decoder_hooks", quant_decoder_hooks_mod },
         .{ "w8a8_block_f64", w8a8_block_f64_mod },
         .{ "retrofit", retrofit_mod },
     }) |ref_entry| {
@@ -1153,46 +1187,33 @@ pub fn build(b: *std.Build) void {
     run_hc_parity.has_side_effects = true;
     gpu_hc_parity_step.dependOn(&run_hc_parity.step);
 
-    const gpu_hc_gate_step = b.step("gpu-hc-gate", "Run HC 29-row served-dispatch GPU gate (0-ULP + count-weighted A/B/B/A + f64 oracle + GPU mutants)");
+    const gpu_hc_gate_step = b.step("gpu-hc-gate", "Run HC served-dispatch GPU gate (0-ULP + count-weighted A/B/B/A + f64 oracle + GPU mutants)");
     const run_hc_gpu = b.addRunArtifact(hc_gpu_abba_test);
     run_hc_gpu.has_side_effects = true;
     gpu_hc_gate_step.dependOn(&run_hc_gpu.step);
 
-    const hc_affine_q8g64_gate_mod = b.createModule(.{
-        .root_source_file = b.path("tests/gpu_hc_affine_q8g64_gate.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "quicksilver", .module = qs_mod },
-            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
-            .{ .name = "quickmlx", .module = qmlx_mod },
-            .{ .name = "turbonax_hc", .module = hc_mod },
-            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
-        },
+    const hc_unified_parity_test = addStrictTest(b, .{
+        .name = "turbonax-hc-unified-parity-gate",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_hc_unified_parity_gate.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_hc", .module = hc_mod },
+                .{ .name = "sign_lut", .module = sign_lut_mod },
+                .{ .name = "turbonax_quant", .module = quant_mod },
+                .{ .name = "microbench_core", .module = mb_core_mod },
+            },
+        }),
     });
-    const hc_affine_q8g64_parity_test = addStrictTest(b, .{
-        .name = "turbonax-hc-affine-q8g64-parity",
-        .root_module = hc_affine_q8g64_gate_mod,
-        .filters = &.{"gpu-hc-affine-q8g64-parity:"},
-    });
-    const hc_affine_q8g64_gate_test = addStrictTest(b, .{
-        .name = "turbonax-hc-affine-q8g64-gate",
-        .root_module = hc_affine_q8g64_gate_mod,
-        .filters = &.{"gpu-hc-affine-q8g64-speed:"},
-    });
-    const gpu_hc_affine_q8g64_compile_step = b.step("gpu-hc-affine-q8g64-compile", "Compile affine Q8-G64 2-launch HC parity and speed gates");
-    gpu_hc_affine_q8g64_compile_step.dependOn(&hc_affine_q8g64_parity_test.step);
-    gpu_hc_affine_q8g64_compile_step.dependOn(&hc_affine_q8g64_gate_test.step);
+    const gpu_hc_unified_parity_compile_step = b.step("gpu-hc-unified-compile", "Compile Unified HC (HINT8/HINT4L/oQ4e, BM=1..8) 0-ULP parity gate without touching GPU");
+    gpu_hc_unified_parity_compile_step.dependOn(&b.addInstallArtifact(hc_unified_parity_test, .{}).step);
 
-    const gpu_hc_affine_q8g64_parity_step = b.step("gpu-hc-affine-q8g64-parity", "Run affine Q8-G64 2-launch HC Stock MLX 0.33.0 0-ULP parity (no timing)");
-    const run_hc_affine_q8g64_parity = b.addRunArtifact(hc_affine_q8g64_parity_test);
-    run_hc_affine_q8g64_parity.has_side_effects = true;
-    gpu_hc_affine_q8g64_parity_step.dependOn(&run_hc_affine_q8g64_parity.step);
-
-    const gpu_hc_affine_q8g64_gate_step = b.step("gpu-hc-affine-q8g64-gate", "Run affine Q8-G64 2-launch HC standard speed gate");
-    const run_hc_affine_q8g64_gate = b.addRunArtifact(hc_affine_q8g64_gate_test);
-    run_hc_affine_q8g64_gate.has_side_effects = true;
-    gpu_hc_affine_q8g64_gate_step.dependOn(&run_hc_affine_q8g64_gate.step);
+    const gpu_hc_unified_parity_step = b.step("gpu-hc-unified-parity", "Run Unified HC (HINT8/HINT4L/oQ4e, BM=1..8) 0-ULP parity and row-invariance GPU gate");
+    const run_hc_unified_parity = b.addRunArtifact(hc_unified_parity_test);
+    run_hc_unified_parity.has_side_effects = true;
+    gpu_hc_unified_parity_step.dependOn(&run_hc_unified_parity.step);
 
     const hc_affine_prefill_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_hc_affine_prefill_gate.zig"),
@@ -2171,6 +2192,30 @@ pub fn build(b: *std.Build) void {
     run_oq4e_moe_decode_speed.has_side_effects = true;
     gpu_oq4e_moe_decode_speed_step.dependOn(&run_oq4e_moe_decode_speed.step);
 
+    // Epic qwen4#208 Slice 4: Unified MoE Decode (M=1) + Verify (M=2..16) 0-ULP Parity Gate (HINT8, HINT4L, oQ4e)
+    const moe_unified_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_moe_unified_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+        },
+    });
+    const moe_unified_parity_test = addStrictTest(b, .{
+        .name = "turbonax-moe-unified-parity",
+        .root_module = moe_unified_parity_mod,
+        .filters = &.{"moe unified parity:"},
+    });
+    const gpu_moe_unified_parity_compile_step = b.step("gpu-moe-unified-compile", "Compile Unified MoE Decode (M=1) + Verify (M=2..16) 0-ULP parity gate without touching GPU");
+    gpu_moe_unified_parity_compile_step.dependOn(&b.addInstallArtifact(moe_unified_parity_test, .{}).step);
+
+    const gpu_moe_unified_parity_step = b.step("gpu-moe-unified-parity", "Run Unified MoE Decode (M=1) + Verify (M=2..16) 0-ULP parity gate across HINT8, HINT4L, and oQ4e");
+    const run_moe_unified_parity = b.addRunArtifact(moe_unified_parity_test);
+    run_moe_unified_parity.has_side_effects = true;
+    gpu_moe_unified_parity_step.dependOn(&run_moe_unified_parity.step);
+
     // Split-K dense_int8 + NaxW8A16Core GPU Parity, Mutant & Paired A/B/B/A Gate
     const splitk_w8a16_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_splitk_w8a16_gate.zig"),
@@ -2374,6 +2419,29 @@ pub fn build(b: *std.Build) void {
     run_qsa_decode_tree_parity.has_side_effects = true;
     gpu_qsa_decode_tree_parity_step.dependOn(&run_qsa_decode_tree_parity.step);
 
+    // Unified QSA (Epic qwen4#208 Slice 3b: MergeGate + GateEpi + DenseVerifyCoop + PoolKWithTail + DirectKvPrep) 0-ULP Parity Gate
+    const qsa_unified_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_unified_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const qsa_unified_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-unified-parity",
+        .root_module = qsa_unified_parity_mod,
+        .filters = &.{"gpu-qsa-unified-parity:"},
+    });
+    const gpu_qsa_unified_compile_step = b.step("gpu-qsa-unified-compile", "Compile unified QSA 0-ULP parity gate without touching GPU");
+    gpu_qsa_unified_compile_step.dependOn(&b.addInstallArtifact(qsa_unified_parity_test, .{}).step);
+
+    const gpu_qsa_unified_parity_step = b.step("gpu-qsa-unified-parity", "Run unified QSA 0-ULP parity and Rule 1 row-invariance gate");
+    const run_qsa_unified_parity = b.addRunArtifact(qsa_unified_parity_test);
+    run_qsa_unified_parity.has_side_effects = true;
+    gpu_qsa_unified_parity_step.dependOn(&run_qsa_unified_parity.step);
+
     // Family 3 Non-Finite Propagation Gate (`QsaPrefillNaxI8PairedCore`)
     const qsa_prefill_nonfinite_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qsa_prefill_nonfinite_test.zig"),
@@ -2481,9 +2549,9 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm_gate.has_side_effects = true;
     gpu_oq4e_gdn_attn_lm_gate_step.dependOn(&run_oq4e_gdn_attn_lm_gate.step);
 
-    // GDN 1-Dispatch 128-TG Split-DV Grid Parity, Mutant & Paired Speed Gate (Issue #128 Item 1)
-    const gdn_1disp_grid_mod = b.createModule(.{
-        .root_source_file = b.path("tests/gpu_gdn_1disp_grid_gate.zig"),
+    // Unified GDN NormGate + Split-4 Step/Tree-Verify 0-ULP Parity & Row-Invariance Gate (qwen4#208 Slice 3a)
+    const gdn_unified_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_gdn_unified_parity_gate.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -2491,29 +2559,18 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_gdn", .module = gdn_mod },
         },
     });
-    const gdn_1disp_grid_parity_test = addStrictTest(b, .{
-        .name = "turbonax-gdn-1disp-grid-parity",
-        .root_module = gdn_1disp_grid_mod,
-        .filters = &.{"gpu-gdn-1disp-grid-parity:"},
+    const gdn_unified_parity_test = addStrictTest(b, .{
+        .name = "turbonax-gdn-unified-parity",
+        .root_module = gdn_unified_parity_mod,
+        .filters = &.{"gpu-gdn-unified-parity:"},
     });
-    const gdn_1disp_grid_gate_test = addStrictTest(b, .{
-        .name = "turbonax-gdn-1disp-grid-gate",
-        .root_module = gdn_1disp_grid_mod,
-        .filters = &.{"gpu-gdn-1disp-grid-gate:"},
-    });
-    const gpu_gdn_1disp_grid_compile_step = b.step("gpu-gdn-1disp-grid-compile", "Compile GDN 128-TG split-DV parity and paired speed gate");
-    gpu_gdn_1disp_grid_compile_step.dependOn(&b.addInstallArtifact(gdn_1disp_grid_parity_test, .{}).step);
-    gpu_gdn_1disp_grid_compile_step.dependOn(&b.addInstallArtifact(gdn_1disp_grid_gate_test, .{}).step);
+    const gpu_gdn_unified_compile_step = b.step("gpu-gdn-unified-compile", "Compile unified GDN NormGate + Split-4 Step/Tree-Verify parity gate");
+    gpu_gdn_unified_compile_step.dependOn(&b.addInstallArtifact(gdn_unified_parity_test, .{}).step);
 
-    const gpu_gdn_1disp_grid_parity_step = b.step("gpu-gdn-1disp-grid-parity", "Run GDN 128-TG split-DV 0-ULP parity + readonly + GPU mutant for verify_1disp_split4");
-    const run_gdn_1disp_grid_parity = b.addRunArtifact(gdn_1disp_grid_parity_test);
-    run_gdn_1disp_grid_parity.has_side_effects = true;
-    gpu_gdn_1disp_grid_parity_step.dependOn(&run_gdn_1disp_grid_parity.step);
-
-    const gpu_gdn_1disp_grid_gate_step = b.step("gpu-gdn-1disp-grid-gate", "Run GDN 128-TG split-DV paired speed gate vs 16/32-TG 1-dispatch (-Dmicrobench)");
-    const run_gdn_1disp_grid_gate = b.addRunArtifact(gdn_1disp_grid_gate_test);
-    run_gdn_1disp_grid_gate.has_side_effects = true;
-    gpu_gdn_1disp_grid_gate_step.dependOn(&run_gdn_1disp_grid_gate.step);
+    const gpu_gdn_unified_parity_step = b.step("gpu-gdn-unified-parity", "Run unified GDN NormGate + Split-4 Step/Tree-Verify 0-ULP parity and row-invariance gate");
+    const run_gdn_unified_parity = b.addRunArtifact(gdn_unified_parity_test);
+    run_gdn_unified_parity.has_side_effects = true;
+    gpu_gdn_unified_parity_step.dependOn(&run_gdn_unified_parity.step);
 
     // Qwen4 Staging-Retirement Ports GPU Parity, Oracle & Core-Math Mutant Gate (8 functions + generic DET5)
     const staging_ports_gate_mod = b.createModule(.{
@@ -2890,14 +2947,12 @@ pub fn build(b: *std.Build) void {
     const gpu_128_gate_compile_step = b.step("gpu-128-gate-compile", "Compile only the unified #128 19-row winners -Dmicrobench speed gate binary");
     gpu_128_gate_compile_step.dependOn(&install_128_gate.step);
 
-    const gpu_128_compile_step = b.step("gpu-128-compile", "Compile all #128 Part 1 winners GPU parity suites and the 19-row -Dmicrobench speed gate");
+    const gpu_128_compile_step = b.step("gpu-128-compile", "Compile all #128 Part 1 winners GPU parity suites and the -Dmicrobench speed gate");
     gpu_128_compile_step.dependOn(&install_128_gate.step);
-    gpu_128_compile_step.dependOn(&gdn_1disp_grid_parity_test.step);
     gpu_128_compile_step.dependOn(&oq4e_gdn_attn_lm_parity_test.step);
     gpu_128_compile_step.dependOn(&qkv_df2_ring_parity_test.step);
 
-    const gpu_128_parity_step = b.step("gpu-128-parity", "Run all three #128 Part 1 winners GPU 0-ULP parity and live shader mutant suites");
-    gpu_128_parity_step.dependOn(&run_gdn_1disp_grid_parity.step);
+    const gpu_128_parity_step = b.step("gpu-128-parity", "Run all #128 Part 1 winners GPU 0-ULP parity and live shader mutant suites");
     gpu_128_parity_step.dependOn(&run_oq4e_gdn_attn_lm_parity.step);
     gpu_128_parity_step.dependOn(&run_qkv_df2_ring_parity.step);
 
@@ -2910,7 +2965,6 @@ pub fn build(b: *std.Build) void {
     // to every GPU gate test module so all speed gates share one timer interface.
     for ([_]*std.Build.Module{
         pr1_gate_mod,
-        hc_affine_q8g64_gate_mod,
         hc_affine_prefill_gate_mod,
         nax_bf16_moe_prefill_gate_mod,
         quant_gate_mod,
@@ -2932,7 +2986,6 @@ pub fn build(b: *std.Build) void {
         qsa_decode_batched_mod,
         qsa_decode_tree_mod,
         oq4e_gdn_attn_lm_mod,
-        gdn_1disp_grid_mod,
         oq4e_verify_parity_mod,
         pkg_d_gate_mod,
         f5a_gate_mod,

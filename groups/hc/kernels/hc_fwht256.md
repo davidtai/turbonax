@@ -22,12 +22,10 @@ flowchart LR
   v --> b1 --> b2 --> sc --> out
 ```
 
-The helper is included by four cores:
+The helper is included by two prefill cores:
 
 | Core | File | How it calls the helper |
 |---|---|---|
-| `HcL1FastCore` | `hc_l1_fast_core.qkh.hpp` | On stream rows after sign flip, then stores to `rot_s` in threadgroup memory. |
-| `HcL2U2vCore` | `hc_l2_u2v_core.qkh.hpp` | On SiLU output after sign flip, then stores to `act_tg` in threadgroup memory. |
 | `HcPrefillDownCore` | `hc_prefill_down_core.qkh.hpp` | On norm-weighted streams after sign flip, then quantizes to INT8 in threadgroup memory. |
 | `HcSiluQuantRfPartCore` | `hc_silu_quant_rf_part_core.qkh.hpp` | On SiLU output after sign flip, then quantizes to INT8 in registers. |
 
@@ -51,8 +49,8 @@ Result: `v` in place, multiplied by 1/16 (`0x3D800000`, the float `0.0625`).
 ## Parts that can be swapped
 
 None. The helper is not a node and has no slots. Its rules are fixed in the file. The `#include` lines in
-`hc_l1_fast_core.qkh.hpp:43`, `hc_l2_u2v_core.qkh.hpp:39`, `hc_prefill_down_core.qkh.hpp:37` and
-`hc_silu_quant_rf_part_core.qkh.hpp:36` pull it in. `build.zig:59` lists the file as a generator input.
+`hc_prefill_down_core.qkh.hpp:37` and
+`hc_silu_quant_rf_part_core.qkh.hpp:36` pull it in. `build.zig` passes every `.qkh.hpp` under `groups/` as a generator input.
 
 ## Dispatch
 
@@ -84,8 +82,8 @@ The helper is tested through the kernels that call it, not by its own test.
 
 - `hc graphs: all 36 composable KGDAG graphs derive valid Metal 4.0 ABI layouts` in `groups/hc/src/graphs.zig`
   (derived layout only).
-- `turbonax-air-check` proofs 23 to 26 (`tools/turbonax_air_check.zig`): zero-overhead proofs for the four cores that
-  include the header. The proof 23 mutant changes the `v[r] *= inv_s256` line in this file.
+- `turbonax-air-check` proofs 25 and 26 (`tools/turbonax_air_check.zig`): zero-overhead proofs for the prefill cores that
+  include the header.
 - `gpu-hc-parity: ...` and `gpu-hc-abba: ...` in `tests/gpu_served_dispatch_gate.zig` (`gpu-hc-parity:` and
   `gpu-hc-abba:` filter tests; body `runHcPerRowVerification` in `tests/gpu_hc_gate.zig`): 0-ULP parity of the HC
   kernels against the verbatim `src/qwen4/hc.metal`, plus f64 oracles and GPU mutants.

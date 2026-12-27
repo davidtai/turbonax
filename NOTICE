@@ -83,7 +83,9 @@ under `src/`, `groups/` and `tests/` incorporate or adapt MLX Metal kernel code:
     and steel/utils/integral_constant.h, via oMLX).
   * groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp,
     groups/nax_bf16/kernels/nax_bf16_row_exact_qmv_core.qkh.hpp,
-    groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp
+    groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp,
+    groups/nax_int8/kernels/moe_unified_decode_core.qkh.hpp,
+    groups/quant/kernels/quant_decoder_hooks.qkh.hpp
     (from quantized.h load_vector / qdot / qmv_fast_impl / qmv_loop /
     affine_dequantize and col_reduce_small).
   * groups/gemm_gather/kernels/gemm_gather_nax_common.qkh.hpp,

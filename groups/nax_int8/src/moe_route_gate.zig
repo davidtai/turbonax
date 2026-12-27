@@ -65,130 +65,6 @@ fn graphNameFromBundle(bundle: qs.KernelBundle) []const u8 {
     return if (std.mem.startsWith(u8, fn_name, prefix)) fn_name[prefix.len..] else fn_name;
 }
 
-// ── 1. `hint8_moe_group_small_m_desc` (`E = SUPPORTED_EXPERTS`, `pairs <= ROUTE_SMALL_M_MAX_PAIRS`) ──
-
-pub const GroupSmallMSpec = struct {
-    /// Flattened expert indices `[total_pairs]`, U32, row-contiguous (`1 <= total_pairs <= MAX_SMALL_M_PAIRS`).
-    inds: qs.Tensor,
-    /// Unique active expert IDs sorted descending by count `[max_u]`, U32 (`max_u = min(MAX_EXPERTS, total_pairs)`).
-    active_exp: qs.Tensor,
-    /// Exclusive prefix offsets per active expert `[max_u + 1]`, U32.
-    exp_off: qs.Tensor,
-    /// Scalar count of active experts `[1]`, U32.
-    num_active: qs.Tensor,
-    /// Deterministic ascending-pair permutation `[total_pairs]`, U32.
-    sorted_pair: qs.Tensor,
-};
-
-pub const GroupSmallMArg = enum(u8) { inds, active_exp, exp_off, num_active, sorted_pair };
-
-pub const GroupSmallMDims = struct {
-    total_pairs: u32,
-    max_u: u32,
-};
-
-fn validateGroupSmallMDims(
-    facts: *const op_contract.Facts(GroupSmallMArg),
-    _: void,
-) op_contract.Error!op_contract.Need(GroupSmallMArg, GroupSmallMDims) {
-    const indf = facts.get(.inds) orelse return error.InvalidShape;
-    const aef = facts.get(.active_exp) orelse return error.InvalidShape;
-    const eof = facts.get(.exp_off) orelse return error.InvalidShape;
-    const naf = facts.get(.num_active) orelse return error.InvalidShape;
-    const spf = facts.get(.sorted_pair) orelse return error.InvalidShape;
-
-    const total_pairs = try op_contract.checkedPosDimU32(indf.shape[0]);
-    if (total_pairs > MAX_SMALL_M_PAIRS) return error.InvalidShape;
-    const max_u: u32 = @min(MAX_EXPERTS, total_pairs);
-
-    if (try op_contract.checkedPosDimU32(aef.shape[0]) != max_u) return error.InvalidShape;
-    if (try op_contract.checkedPosDimU32(eof.shape[0]) != max_u + 1) return error.InvalidShape;
-    if (try op_contract.checkedPosDimU32(naf.shape[0]) != 1) return error.InvalidShape;
-    if (try op_contract.checkedPosDimU32(spf.shape[0]) != total_pairs) return error.InvalidShape;
-
-    return .{
-        .dims = .{ .total_pairs = total_pairs, .max_u = max_u },
-        .elems = .init(.{
-            .inds = total_pairs,
-            .active_exp = max_u,
-            .exp_off = max_u + 1,
-            .num_active = 1,
-            .sorted_pair = total_pairs,
-        }),
-    };
-}
-
-/// Fail-closed contract for `nax_int8_moe_group_small_m_desc_e256`.
-/// Caller MUST place `enc.memoryBarrierBuffers()` before calling `encodeMoeGroupSmallMDesc`
-/// whenever `inds` was written earlier in the same compute encoder.
-pub const GROUP_SMALL_M_CONTRACT: op_contract.OpContract(GroupSmallMArg, dispatch.Route, void, GroupSmallMDims) = .{
-    .args = .init(.{
-        .inds = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .active_exp = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .exp_off = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .num_active = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-        .sorted_pair = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(1), .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
-    }),
-    .kernels = .init(.{ .metal = &.{fusion_gen.nax_int8_moe_group_small_m_desc_e256_metal_fn} }),
-    .dims = validateGroupSmallMDims,
-};
-
-pub const GROUP_SMALL_M_BUNDLE: qs.KernelBundle = .{
-    .fn_name_z = fusion_gen.nax_int8_moe_group_small_m_desc_e256_metal_fn,
-    .msl_source = fusion_gen.nax_int8_moe_group_small_m_desc_e256_metal_msl,
-    .math_mode = fusion_gen.nax_int8_moe_group_small_m_desc_e256_metal_math_mode,
-};
-
-/// Encodes `nax_int8_moe_group_small_m_desc_e256` on `enc`.
-/// Ordering contract: caller MUST issue `enc.memoryBarrierBuffers()` before this call if `inds`
-/// was written earlier in the same compute encoder, and after before consuming grouped outputs.
-pub fn encodeMoeGroupSmallMDesc(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: GroupSmallMSpec,
-) dispatch.DispatchError!dispatch.DispatchResult {
-    const facts: op_contract.Facts(GroupSmallMArg) = .init(.{
-        .inds = spec.inds.facts(),
-        .active_exp = spec.active_exp.facts(),
-        .exp_off = spec.exp_off.facts(),
-        .num_active = spec.num_active.facts(),
-        .sorted_pair = spec.sorted_pair.facts(),
-    });
-    const v = try op_contract.validate(&GROUP_SMALL_M_CONTRACT, .metal, &facts, {});
-
-    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    const pso = try cache.getOrCompileBundle(dev, GROUP_SMALL_M_BUNDLE);
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < TG_THREADS) {
-        return error.OccupancyFloorFailed;
-    }
-
-    const root = graphs.graph_nax_int8_moe_group_small_m_desc_e256.single;
-    const p: graphs.MoeGroupSmallMParams = .{ .total_pairs = v.dims.total_pairs };
-    const grid = [3]u32{ 1, 1, 1 };
-    const tg = [3]u32{ TG_THREADS, 1, 1 };
-
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
-    try enc.setTensor(spec.active_exp, comptime bufSlot(root, "active_exp"));
-    try enc.setTensor(spec.exp_off, comptime bufSlot(root, "exp_off"));
-    try enc.setTensor(spec.num_active, comptime bufSlot(root, "num_active"));
-    try enc.setTensor(spec.sorted_pair, comptime bufSlot(root, "sorted_pair"));
-    try enc.setValue(graphs.MoeGroupSmallMParams, &p, comptime paramsSlot(root));
-    try enc.launchThreadgroups(v.ticket(), grid, tg);
-
-    return .{
-        .graph_name = graphNameFromBundle(GROUP_SMALL_M_BUNDLE),
-        .grid = grid,
-        .tg = tg,
-        .metrics = .{
-            .max_total_threads_per_threadgroup = pso.max_tg_threads,
-            .thread_execution_width = pso.simd_width,
-            .static_tg_memory_bytes = 0,
-        },
-    };
-}
-
 // ── 2. `hint8_moe_rot_router_gate` (`K = SUPPORTED_K_OUT, E = SUPPORTED_EXPERTS, BF16`, `M <= ROUTER_MAX_M`) ──
 
 pub const RotRouterGateSpec = struct {
@@ -757,14 +633,6 @@ fn fakeFacts(id: usize, dims: []const usize, dt: op_contract.DType) op_contract.
 }
 
 test "moe_route_gate: comptime ABI slots and single-owner dimensions" {
-    const gsm_root = graphs.graph_nax_int8_moe_group_small_m_desc_e256.single;
-    try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(gsm_root, "inds"));
-    try std.testing.expectEqual(@as(u32, 1), comptime bufSlot(gsm_root, "active_exp"));
-    try std.testing.expectEqual(@as(u32, 2), comptime bufSlot(gsm_root, "exp_off"));
-    try std.testing.expectEqual(@as(u32, 3), comptime bufSlot(gsm_root, "num_active"));
-    try std.testing.expectEqual(@as(u32, 4), comptime bufSlot(gsm_root, "sorted_pair"));
-    try std.testing.expectEqual(@as(u32, 5), comptime paramsSlot(gsm_root));
-
     const rrg_root = graphs.graph_nax_int8_moe_rot_router_gate_k2048_e256_bf16.single;
     try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(rrg_root, "x_in"));
     try std.testing.expectEqual(@as(u32, 1), comptime bufSlot(rrg_root, "w_r"));
@@ -802,46 +670,6 @@ test "moe_route_gate: comptime ABI slots and single-owner dimensions" {
     try std.testing.expectEqual(@as(u32, 6), comptime bufSlot(hyb_root, "hot_tiles"));
     try std.testing.expectEqual(@as(u32, 7), comptime bufSlot(hyb_root, "hot_meta"));
     try std.testing.expectEqual(@as(u32, 8), comptime paramsSlot(hyb_root));
-}
-
-test "moe_route_gate: GROUP_SMALL_M_CONTRACT accepts 1..1024 pairs and refuses 0, 1025, bad shapes, wrong dtype, aliasing" {
-    const ok_facts: op_contract.Facts(GroupSmallMArg) = .init(.{
-        .inds = fakeFacts(1, &.{96}, .uint32),
-        .active_exp = fakeFacts(2, &.{96}, .uint32),
-        .exp_off = fakeFacts(3, &.{97}, .uint32),
-        .num_active = fakeFacts(4, &.{1}, .uint32),
-        .sorted_pair = fakeFacts(5, &.{96}, .uint32),
-    });
-    const v = try op_contract.validate(&GROUP_SMALL_M_CONTRACT, .metal, &ok_facts, {});
-    try std.testing.expectEqual(@as(u32, 96), v.dims.total_pairs);
-    try std.testing.expectEqual(@as(u32, 96), v.dims.max_u);
-
-    const ok_512: op_contract.Facts(GroupSmallMArg) = .init(.{
-        .inds = fakeFacts(1, &.{512}, .uint32),
-        .active_exp = fakeFacts(2, &.{MAX_EXPERTS}, .uint32),
-        .exp_off = fakeFacts(3, &.{MAX_EXPERTS + 1}, .uint32),
-        .num_active = fakeFacts(4, &.{1}, .uint32),
-        .sorted_pair = fakeFacts(5, &.{512}, .uint32),
-    });
-    const v512 = try op_contract.validate(&GROUP_SMALL_M_CONTRACT, .metal, &ok_512, {});
-    try std.testing.expectEqual(MAX_EXPERTS, v512.dims.max_u);
-
-    const over_cap: op_contract.Facts(GroupSmallMArg) = .init(.{
-        .inds = fakeFacts(1, &.{MAX_SMALL_M_PAIRS + 1}, .uint32),
-        .active_exp = fakeFacts(2, &.{MAX_EXPERTS}, .uint32),
-        .exp_off = fakeFacts(3, &.{MAX_EXPERTS + 1}, .uint32),
-        .num_active = fakeFacts(4, &.{1}, .uint32),
-        .sorted_pair = fakeFacts(5, &.{MAX_SMALL_M_PAIRS + 1}, .uint32),
-    });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&GROUP_SMALL_M_CONTRACT, .metal, &over_cap, {}));
-
-    var bad_dt = ok_facts;
-    bad_dt.set(.inds, fakeFacts(1, &.{96}, .int32));
-    try std.testing.expectError(error.InvalidDType, op_contract.validate(&GROUP_SMALL_M_CONTRACT, .metal, &bad_dt, {}));
-
-    var aliased = ok_facts;
-    aliased.set(.sorted_pair, fakeFacts(1, &.{96}, .uint32));
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&GROUP_SMALL_M_CONTRACT, .metal, &aliased, {}));
 }
 
 test "moe_route_gate: ROT_ROUTER_GATE_CONTRACT accepts M=1..16 K=2048 E=256 bf16 and refuses M=17, wrong K/E/dtype, aliasing" {
