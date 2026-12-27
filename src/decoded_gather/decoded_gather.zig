@@ -21,6 +21,7 @@
 const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
+const refusal = @import("refusal.zig");
 
 /// The matrix units' tensor ops, first in the header.
 pub const NAX_INCLUDE = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n";
@@ -31,7 +32,7 @@ pub const BODY_GU = @embedFile("gather_nax_gu.metal");
 pub const INPUTS = [_][*:0]const u8{ "x", "w", "offs", "tiles" };
 pub const INPUTS_GU = [_][*:0]const u8{ "x", "wg", "wu", "offs", "tiles", "wts", "lim" };
 /// Rows per tile.
-pub const TILE_ROWS: c_int = 64;
+pub const TILE_ROWS: c_int = refusal.TILE_ROWS;
 
 // ---- Tests: both bodies against float64, with planted controls ------------------------------------------------------
 //

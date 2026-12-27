@@ -28,6 +28,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const nonfinite_lint = @import("qs_nonfinite_lint");
+const fn_const_check = @import("air_fn_const_check.zig");
 
 const MAX_SRC_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IR_BYTES: usize = 16 * 1024 * 1024;
@@ -127,6 +128,7 @@ const AirLintError = error{
     StackAllocaBudgetExceeded,
     StackAllocaTypeMismatch,
     ScratchCoopTensorInLoop,
+    CoopTensorAnalysisCapacityExceeded,
     FastMathLeakInPreciseShader,
     FastMathMissingInFastShader,
 };
@@ -184,9 +186,11 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_bm64", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", 1 },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", 1 },
-    // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`): verbatim-v1-matched
-    // MPP accumulators (`acc_g[32]`, `acc_u[32]`, BM=32, BN=256, NSG=8 -> CAP=32).
+    // Prefill Dense Stage-1 SwiGLU+Quant (`L129`, `FUSED_MOE_MODE==18`) & Pre-allocated Coop
+    // Stage-1 (`L367`, `FUSED_MOE_MODE==20`): verbatim-v1-matched MPP accumulators
+    // (`BM=32, BN=256, NSG=8 -> CAP=32`).
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", 2 },
+    .{ "nax_int8_moe_coop_stage1_pre_b256", 1 },
     // Grouped & Cold HINT4L MoE Stage-1 (`L9`/`L167`, `HINT4_MOE_MODE==17`): verbatim-v1-matched
     // lane-0 store arrays (`ids_o[8]`, `v0_o[8]`, `v1_o[8]`, `src/hint4l/moe.metal:6699-6701`).
     .{ "nax_int8_hint4l_moe_grouped_gemv_fast_bf16", 3 },
@@ -195,6 +199,9 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     // MPP accumulators (`acc0..acc3[8]`, `BM_STEP=16, BN=64, NSG=4 -> CAP=8`; `tok_r0..3` scalarized to 0 allocas).
     .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", 4 },
     .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", 4 },
+    // L278 (`HINT4_MOE_MODE == 37`, `hint4l_moe_regdirect_s2_sorted`): verbatim v1 kernel body
+    // (`acc[8]`, `acc0[8]`, `acc1[8]`) kept untouched for identical AIR/speed; KGDAG refactor in #189.
+    .{ "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", 3 },
     // Branching-tree GDN verify (`L87/L85/L94/L114/L135/L202`, `LINEAR==0`): verbatim-v1-matched
     // single-pass recurrence arrays (`st[8][4]`, `kept[TL][8]`, `vt[8]`, `src/qwen4/epilogue.metal:2580-2765`).
     .{ "gdn_verify_1disp_fused_ab_tree_tl3_bf16", 3 },
@@ -205,17 +212,25 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "gdn_verify_1disp_fused_ab_tree_tl8_bf16", 3 },
     // Fixed float arrays, as v1 keeps them (the AIR keeps the alloca; a `cooperative_tensor<float>`
     // instead costs an opaque `get_element_pointer` call per access):
-    // - `hc_prefill_*_down_split_*`: `float acc[32]` plus v1's per-row arrays (`ssq`, `pinj`, `inj_s`,
-    //   `ir_reg`, `rot_v[8]`, `iwa`/`iwb`) where the variant keeps them (`src/qwen4/hc.metal`).
-    // - `hc_silu_quant_rf_part_*`: 1 `float rot_v[8]` for the shared FWHT256.
+    // - `hc_prefill_write_down_split_inj_f16`: restored baseline (8 allocas; tracked in #187).
+    // - `hc_prefill_down_split_{inj,noinj}_f16`: only the single MPP `float acc[32]` accumulator
+    //   (all per-row arrays and FWHT256 `rot_v[8]` scalarized to 0 allocas).
+    // - `hc_l2_u2v_bm1`: restored baseline 1 `float v[8]` (tracked in #187).
+    // - `hc_l1_fast_*`, other `hc_l2_u2v_*`, `hc_silu_quant_rf_part_*`: 0 allocas (scalarized FWHT256).
+    // - `hc_smallm_down_splitk_f16_bm{32,64}` (`L268/L269/L307`, `HC_MODE==22`): 1 verbatim-v1-matched
+    //   MPP `cooperative_tensor` `float acc[CAP]` accumulator array (`src/qwen4/hc.metal`).
     // - `hc_up_mix_prefill_from_h_*`: 2 (`float mix_acc[CAP]` + tail `bfloat h_reg[CAP]`).
     // - `dense_i8_fold_*`: 2 `qs_dense_i8_acc<32>` (full-tile and edge-tile bodies, `src/kernels/gemm.metal`).
     // - `dense_i8_narrow_*`: 1 `qs_dense_i8_acc<32>` (`src/w8a8/hint8_decode_narrow.metal`).
     .{ "hc_prefill_write_down_split_inj_f16", 8 },
-    .{ "hc_prefill_down_split_inj_f16", 7 },
-    .{ "hc_prefill_down_split_noinj_f16", 3 },
-    .{ "hc_silu_quant_rf_part_inj_f16", 1 },
-    .{ "hc_silu_quant_rf_part_f16", 1 },
+    .{ "hc_prefill_down_split_inj_f16", 1 },
+    .{ "hc_prefill_down_split_noinj_f16", 1 },
+    .{ "hc_l2_u2v_bm1", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm32", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm64", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm32_sk16", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm64_sk16", 1 },
+    .{ "hc_smallm_down_splitk_f16_bm64_sk8", 1 },
     .{ "hc_up_mix_prefill_from_h_bn128_swz1", 2 },
     .{ "hc_up_mix_prefill_from_h_bn32_swz0", 2 },
     .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", 2 },
@@ -268,6 +283,19 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "attn_dense_nax_dk192_dv128_wn2_f16", 7 },
     .{ "attn_dense_nax_256q8_wm4_bf16", 8 },
     .{ "attn_dense_nax_256q8_wm4_f16", 8 },
+    // Package E F5a (`nax_int8` GEMV & MoE, 21 graphs): 10 graphs enforce 0 allocas;
+    // the 11 multi-M/MPP graphs below pin exact v1-matched accumulator arrays.
+    .{ "nax_int8_f5a_moe_coop_dir_bf16", 1 },
+    .{ "nax_int8_f5a_moe_coop_map_bf16", 1 },
+    .{ "nax_int8_f5a_gemv_s2_bf16_bf16_bm16", 2 },
+    .{ "nax_int8_f5a_gemv_s2_bf16_f32_bm16", 2 },
+    .{ "nax_int8_f5a_gemv_s2_f32_bf16_bm16", 2 },
+    .{ "nax_int8_f5a_gemv_s2_f32_f32_bm16", 2 },
+    .{ "nax_int8_f5a_gemv_smemx_bf16_f32_bm8", 1 },
+    .{ "nax_int8_f5a_gemv_m3_bf16_bf16_bm16", 1 },
+    .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", 1 },
+    .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", 1 },
+    .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", 1 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
@@ -280,6 +308,7 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_det5_hash_build", " = alloca i32," },
     .{ "nax_int8_hint4l_moe_hot_s1_ws_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_hint4l_moe_hot_s2_ws_bf16", " = alloca [8 x float]," },
+    .{ "nax_int8_hint4l_moe_regdirect_s2_sorted_bf16", " = alloca [8 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16", " = alloca [8 x float]," },
@@ -289,8 +318,9 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32", " = alloca [16 x float]," },
     .{ "nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64", " = alloca [32 x float]," },
     .{ "nax_int8_moe_dense_stage1_swiglu_quant_b256_k2048_i512", " = alloca [32 x float]," },
-    .{ "hc_silu_quant_rf_part_inj_f16", " = alloca [8 x float]," },
-    .{ "hc_silu_quant_rf_part_f16", " = alloca [8 x float]," },
+    .{ "hc_prefill_down_split_inj_f16", " = alloca [32 x float]," },
+    .{ "hc_prefill_down_split_noinj_f16", " = alloca [32 x float]," },
+    .{ "hc_l2_u2v_bm1", " = alloca [8 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k512_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k2048_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_fold_128x64_sg8_s3_k4096_bf16", " = alloca [32 x float]," },
@@ -303,14 +333,22 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "dense_i8_fold_64x128_sg8_s0_k2048_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_narrow_16x64_sg4_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_narrow_16x64_sg4_xsbm_bf16", " = alloca [32 x float]," },
+    .{ "nax_int8_f5a_moe_coop_dir_bf16", " = alloca [32 x float]," },
+    .{ "nax_int8_f5a_moe_coop_map_bf16", " = alloca [32 x float]," },
+    .{ "nax_int8_f5a_gemv_s2_bf16_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_gemv_s2_bf16_f32_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_gemv_s2_f32_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_gemv_s2_f32_f32_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_gemv_smemx_bf16_f32_bm8", " = alloca [8 x float]," },
+    .{ "nax_int8_f5a_gemv_m3_bf16_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", " = alloca [16 x float]," },
 });
 
-/// Shader families whose every variant keeps the same array: the decode Hyper-Connection cores run
-/// the shared FWHT256 (`hc/hc_fwht256.qkh.hpp`) on one `float[8]` per lane.
+/// Shader families whose every variant keeps the same array.
 const PrefixAllocaBudget = struct { prefix: []const u8, count: usize, pinned_type: []const u8 };
 const PREFIX_ALLOCA_BUDGETS = [_]PrefixAllocaBudget{
-    .{ .prefix = "hc_l1_fast_", .count = 1, .pinned_type = " = alloca [8 x float]," },
-    .{ .prefix = "hc_l2_u2v_", .count = 1, .pinned_type = " = alloca [8 x float]," },
     // Split-K DenseInt8FoldCore producers keep the exact 2 `float[32]` fold accumulators (full + edge) as SPLIT=1.
     .{ .prefix = "dense_i8_fold_", .count = 2, .pinned_type = " = alloca [32 x float]," },
     // NaxW8A16Core B256F keeps the exact 1 `float[16]` accumulator matching v1 `hint8_w8a16_b256.metal`
@@ -1211,8 +1249,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "for (int r = 0; r < 8; ++r) v[r] *= inv_s256;",
-        .mut_replacement = "for (int r = 0; r < 8; ++r) v[r] *= (inv_s256 + 1.0f);",
+        .mut_needle = "const float inv_s256 = as_type<float>(0x3D800000u);",
+        .mut_replacement = "const float inv_s256 = as_type<float>(0x3D800000u) + 1.0f;",
         .file_gen = "air_hc_l1_fast_gen.metal",
         .file_dir = "air_hc_l1_fast_dir.metal",
         .file_mut = "air_hc_l1_fast_mut.metal",
@@ -2212,6 +2250,217 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_moe_pf_red_dir.metal",
         .file_mut = "air_moe_pf_red_mut.metal",
     },
+    // Proof 44: oQ4e Dense SDPA Plan 1 Combine 4-way D=256 Split (`AttnOq4eDenseSdpaCombineCore` + `AttnDenseSdpaPlan1CombineHook`, 0 stack allocas).
+    .{
+        .name = "qsa_oq4e_dense_sdpa_p1_combine_bf16",
+        .filename = "qsa_oq4e_dense_sdpa_p1_combine_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_oq4e_dense_sdpa_p1_combine_bf16(",
+        .gen_fn = "qs_fus__qsa_oq4e_dense_sdpa_p1_combine_bf16",
+        .dir_fn = "qs_direct__qsa_oq4e_dense_sdpa_p1_combine_bf16",
+        .direct_tail =
+        \\struct QsDirectOq4eDenseSdpaP1CombineBinding {
+        \\    typedef ::qs_hooks::AttnDenseSdpaPlan1CombineHook in_t;
+        \\    typedef ::qs_hooks::AttnDenseSdpaCombineStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_oq4e_dense_sdpa_p1_combine_bf16(
+        \\    QS_BUF_IN(float, qs__op_maxs, 0),
+        \\    QS_BUF_IN(float, qs__op_sums, 1),
+        \\    QS_BUF_IN(float, qs__op_outs, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_gate_sig, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_out, 4),
+        \\    QS_PARAM(::qs_gen__qsa_oq4e_dense_sdpa_p1_combine_bf16__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::AttnOq4eDenseSdpaCombineCore::template smem_bytes<QsDirectOq4eDenseSdpaP1CombineBinding>()];
+        \\    ::qs_gen__qsa_oq4e_dense_sdpa_p1_combine_bf16__metal::Bindings qs__b = { qs__op_maxs, qs__op_sums, qs__op_outs, qs__op_gate_sig, qs__op_out };
+        \\    ::qs_cores::AttnOq4eDenseSdpaCombineCore::template run<QsDirectOq4eDenseSdpaP1CombineBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(o0) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
+        .mut_replacement = "bfloat(o0 + 1.0f) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
+        .file_gen = "air_oq4e_sdpa_p1_comb_gen.metal",
+        .file_dir = "air_oq4e_sdpa_p1_comb_dir.metal",
+        .file_mut = "air_oq4e_sdpa_p1_comb_mut.metal",
+    },
+    // Proof 45: oQ4e Dense SDPA Plan 2 Combine 4-way D=256 Split (`AttnOq4eDenseSdpaCombineCore` + `AttnDenseSdpaPlan2CombineHook`, 0 stack allocas).
+    .{
+        .name = "qsa_oq4e_dense_sdpa_p2_combine_bf16",
+        .filename = "qsa_oq4e_dense_sdpa_p2_combine_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_oq4e_dense_sdpa_p2_combine_bf16(",
+        .gen_fn = "qs_fus__qsa_oq4e_dense_sdpa_p2_combine_bf16",
+        .dir_fn = "qs_direct__qsa_oq4e_dense_sdpa_p2_combine_bf16",
+        .direct_tail =
+        \\struct QsDirectOq4eDenseSdpaP2CombineBinding {
+        \\    typedef ::qs_hooks::AttnDenseSdpaPlan2CombineHook in_t;
+        \\    typedef ::qs_hooks::AttnDenseSdpaCombineStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_oq4e_dense_sdpa_p2_combine_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_partials, 0),
+        \\    QS_BUF_IN(float, qs__op_sums, 1),
+        \\    QS_BUF_IN(float, qs__op_maxs, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_gate_sig, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_out, 4),
+        \\    QS_PARAM(::qs_gen__qsa_oq4e_dense_sdpa_p2_combine_bf16__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::AttnOq4eDenseSdpaCombineCore::template smem_bytes<QsDirectOq4eDenseSdpaP2CombineBinding>()];
+        \\    ::qs_gen__qsa_oq4e_dense_sdpa_p2_combine_bf16__metal::Bindings qs__b = { qs__op_partials, qs__op_sums, qs__op_maxs, qs__op_gate_sig, qs__op_out };
+        \\    ::qs_cores::AttnOq4eDenseSdpaCombineCore::template run<QsDirectOq4eDenseSdpaP2CombineBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "bfloat(o0) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
+        .mut_replacement = "bfloat(o0 + 1.0f) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);",
+        .file_gen = "air_oq4e_sdpa_p2_comb_gen.metal",
+        .file_dir = "air_oq4e_sdpa_p2_comb_dir.metal",
+        .file_mut = "air_oq4e_sdpa_p2_comb_mut.metal",
+    },
+    // Proof 46: Dense Prefill Attention Q/K/V Prep BF16 Store (`QsaAttnPrefillQkvPrepQuantCore` + `AttnQkvPrepBf16Store`).
+    .{
+        .name = "qsa_attn_prefill_qkv_prep_kv_bf16",
+        .filename = "qsa_attn_prefill_qkv_prep_kv_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__qsa_attn_prefill_qkv_prep_kv_bf16(",
+        .gen_fn = "qs_fus__qsa_attn_prefill_qkv_prep_kv_bf16",
+        .dir_fn = "qs_direct__qsa_attn_prefill_qkv_prep_kv_bf16",
+        .direct_tail =
+        \\struct QsDirectAttnQkvPrepBf16Binding {
+        \\    typedef ::QsChain<::QsIdentityHook, ::qs_hooks::AttnQkvStridedLoader, ::qs_hooks::AttnRmsNormRope64Hook> in_t;
+        \\    typedef ::qs_hooks::AttnQkvPrepBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__qsa_attn_prefill_qkv_prep_kv_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_proj, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_proj, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_v_proj, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_norm, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_norm, 4),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_oq, 5),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_ok, 6),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_ov, 7),
+        \\    QS_PARAM(::qs_gen__qsa_attn_prefill_qkv_prep_kv_bf16__metal::Params, qs__params, 8)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__qsa_attn_prefill_qkv_prep_kv_bf16__metal::Bindings qs__b = { qs__op_q_proj, qs__op_k_proj, qs__op_v_proj, qs__op_q_norm, qs__op_k_norm, qs__op_oq, qs__op_ok, qs__op_ov };
+        \\    QS_SHARED(qs_u8, qs__tg_smem, 512u) __attribute__((aligned(16)));
+        \\    ::qs_cores::QsaAttnPrefillQkvPrepQuantCore::template run<QsDirectAttnQkvPrepBf16Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "*(device uint4*)(q_bf_dst + base) = q8_bf;",
+        .mut_replacement = "*(device uint4*)(q_bf_dst + base) = q8_bf + uint4(1u);",
+        .file_gen = "air_attn_qkv_prep_bf16_gen.metal",
+        .file_dir = "air_attn_qkv_prep_bf16_dir.metal",
+        .file_mut = "air_attn_qkv_prep_bf16_mut.metal",
+    },
+    // Proof 47: DFlash2 KV Norm+RoPE Contiguous Store (`Dflash2KvNormRopeCore` + `Dflash2KvNormRopeStore`).
+    .{
+        .name = "dflash2_kv_norm_rope_bf16",
+        .filename = "dflash2_kv_norm_rope_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__dflash2_kv_norm_rope_bf16(",
+        .gen_fn = "qs_fus__dflash2_kv_norm_rope_bf16",
+        .dir_fn = "qs_direct__dflash2_kv_norm_rope_bf16",
+        .direct_tail =
+        \\struct QsDirectDflash2KvNormRopeBinding {
+        \\    typedef ::qs_hooks::Dflash2KvNormRopeLoader in_t;
+        \\    typedef ::qs_hooks::Dflash2KvNormRopeStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__dflash2_kv_norm_rope_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_kv, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_norm, 1),
+        \\    QS_BUF_IN(qs_i32, qs__op_pos_arr, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_k_out, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_v_out, 4),
+        \\    QS_PARAM(::qs_gen__dflash2_kv_norm_rope_bf16__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__dflash2_kv_norm_rope_bf16__metal::Bindings qs__b = { qs__op_kv, qs__op_k_norm, qs__op_pos_arr, qs__op_k_out, qs__op_v_out };
+        \\    ::qs_cores::Dflash2KvNormRopeCore::template run<QsDirectDflash2KvNormRopeBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "dst[i] = bfloat(a * ca - bv * sa);",
+        .mut_replacement = "dst[i] = bfloat(a * ca - bv * sa + 1.0f);",
+        .file_gen = "air_df2_kv_norm_rope_gen.metal",
+        .file_dir = "air_df2_kv_norm_rope_dir.metal",
+        .file_mut = "air_df2_kv_norm_rope_mut.metal",
+    },
+    // Proof 48: DFlash2 KV Norm+RoPE Circular Ring Store (`Dflash2KvNormRopeCore` + `Dflash2KvNormRopeRingStore`).
+    .{
+        .name = "dflash2_kv_norm_rope_ring_bf16",
+        .filename = "dflash2_kv_norm_rope_ring_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__dflash2_kv_norm_rope_ring_bf16(",
+        .gen_fn = "qs_fus__dflash2_kv_norm_rope_ring_bf16",
+        .dir_fn = "qs_direct__dflash2_kv_norm_rope_ring_bf16",
+        .direct_tail =
+        \\struct QsDirectDflash2KvNormRopeRingBinding {
+        \\    typedef ::qs_hooks::Dflash2KvNormRopeLoader in_t;
+        \\    typedef ::qs_hooks::Dflash2KvNormRopeRingStore store_t;
+        \\};
+        \\QS_KERNEL qs_direct__dflash2_kv_norm_rope_ring_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_kv, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_norm, 1),
+        \\    QS_BUF_IN(qs_i32, qs__op_pos_arr, 2),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_k_ring, 3),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_v_ring, 4),
+        \\    QS_PARAM(::qs_gen__dflash2_kv_norm_rope_ring_bf16__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__dflash2_kv_norm_rope_ring_bf16__metal::Bindings qs__b = { qs__op_kv, qs__op_k_norm, qs__op_pos_arr, qs__op_k_ring, qs__op_v_ring };
+        \\    ::qs_cores::Dflash2KvNormRopeCore::template run<QsDirectDflash2KvNormRopeRingBinding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "const uint dst_row = (raw >= ring_cap) ? (raw - ring_cap) : raw;",
+        .mut_replacement = "const uint dst_row = ((raw >= ring_cap) ? (raw - ring_cap) : raw) ^ 1u;",
+        .file_gen = "air_df2_kv_norm_rope_ring_gen.metal",
+        .file_dir = "air_df2_kv_norm_rope_ring_dir.metal",
+        .file_mut = "air_df2_kv_norm_rope_ring_mut.metal",
+    },
+    // Proof 49: GDN Linear Verify 128-TG Split-DV (`GdnVerify1DispCore` + `Split4Bf16Tl4Loader`, 0 allocas).
+    .{
+        .name = "gdn_verify_1disp_split4_tl4_bf16",
+        .filename = "gdn_verify_1disp_split4_tl4_bf16_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__gdn_verify_1disp_split4_tl4_bf16(",
+        .gen_fn = "qs_fus__gdn_verify_1disp_split4_tl4_bf16",
+        .dir_fn = "qs_direct__gdn_verify_1disp_split4_tl4_bf16",
+        .direct_tail =
+        \\struct QsDirectGdnVerifySplit4Tl4Binding {
+        \\    typedef ::qs_hooks::GdnVerify1DispSplit4Bf16Tl4Loader in_t;
+        \\    typedef ::qs_hooks::GdnVerify1DispSplitYBf16Store store_t;
+        \\};
+        \\QS_KERNEL qs_direct__gdn_verify_1disp_split4_tl4_bf16(
+        \\    QS_BUF_IN(qs_bf16, qs__op_qkv, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_w_ab, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_conv_state, 3),
+        \\    QS_BUF_IN(qs_bf16, qs__op_state_in, 4),
+        \\    QS_BUF_IN(qs_bf16, qs__op_conv_w, 5),
+        \\    QS_BUF_IN(qs_bf16, qs__op_a_log, 6),
+        \\    QS_BUF_IN(qs_bf16, qs__op_dt_bias, 7),
+        \\    QS_BUF_IN(qs_bf16, qs__op_q_scale, 8),
+        \\    QS_BUF_IN(qs_bf16, qs__op_k_scale, 9),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 10),
+        \\    QS_BUF_OUT(float, qs__op_pk, 11),
+        \\    QS_BUF_OUT(float, qs__op_pv, 12),
+        \\    QS_BUF_OUT(float, qs__op_pg, 13),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_conv_in, 14),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_conv_out, 15),
+        \\    QS_BUF_OUT(qs_bf16, qs__op_state_out, 16),
+        \\    QS_PARAM(::qs_gen__gdn_verify_1disp_split4_tl4_bf16__metal::Params, qs__params, 17)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::GdnVerify1DispCore::template smem_bytes<QsDirectGdnVerifySplit4Tl4Binding>()];
+        \\    ::qs_gen__gdn_verify_1disp_split4_tl4_bf16__metal::Bindings qs__b = { qs__op_qkv, qs__op_x_in, qs__op_w_ab, qs__op_conv_state, qs__op_state_in, qs__op_conv_w, qs__op_a_log, qs__op_dt_bias, qs__op_q_scale, qs__op_k_scale, qs__op_y_out, qs__op_pk, qs__op_pv, qs__op_pg, qs__op_conv_in, qs__op_conv_out, qs__op_state_out };
+        \\    ::qs_cores::GdnVerify1DispCore::template run<QsDirectGdnVerifySplit4Tl4Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "*reinterpret_cast<device vec<bfloat, 4>*>(y_out_b + y_off) = vec<bfloat, 4>(y0, y1, y2, y3);",
+        .mut_replacement = "*reinterpret_cast<device vec<bfloat, 4>*>(y_out_b + y_off) = vec<bfloat, 4>(bfloat(float(y0) + 1.0f), y1, y2, y3);",
+        .file_gen = "air_gdn_v1d_split4_gen.metal",
+        .file_dir = "air_gdn_v1d_split4_dir.metal",
+        .file_mut = "air_gdn_v1d_split4_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {
@@ -2683,10 +2932,11 @@ fn analyzeCoopTensorsInEntry(
     entry_body: []const u8,
     metrics: *AirLintMetrics,
     first_scratch_out: *[]const u8,
-) void {
-    const MAX_BBS = 512;
-    const MAX_CTS = 64;
-    const MAX_PTRS = 256;
+    overflow_detail_out: *[]const u8,
+) AirLintError!void {
+    const MAX_BBS = 2048;
+    const MAX_CTS = 512;
+    const MAX_HW_TOKENS = 2048;
 
     var bb_labels: [MAX_BBS][]const u8 = undefined;
     var bb_in_loop: [MAX_BBS]bool = @splat(false);
@@ -2697,21 +2947,27 @@ fn analyzeCoopTensorsInEntry(
     var ct_is_hw: [MAX_CTS]bool = @splat(false);
     var ct_count: usize = 0;
 
-    var ptr_names: [MAX_PTRS][]const u8 = undefined;
-    var ptr_ct_idx: [MAX_PTRS]u8 = undefined;
-    var ptr_count: usize = 0;
+    // Track only SSA tokens consumed by hardware NAX ops (`run_cooperative`,
+    // `cooperative_tensor_load`, `cooperative_tensor_store`) plus any bitcast sources feeding
+    // them, so unrolled NAX GEMMs with thousands of element `get_element_pointer` calls do not
+    // overflow before the whole-tensor `-1` operand pointers are reached.
+    // Every fixed table fails closed with `CoopTensorAnalysisCapacityExceeded` on overflow.
+    var hw_tokens: [MAX_HW_TOKENS][]const u8 = undefined;
+    var hw_token_count: usize = 0;
 
-    // Pass 1: discover BBs, backedges (loops), cooperative_tensor_init vars, and derived ptrs.
+    // Pass 1: discover BBs, backedges (loops), cooperative_tensor_init vars, and HW op tokens.
     var cur_bb: usize = 0;
     var it1 = std.mem.splitScalar(u8, entry_body, '\n');
     while (it1.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (extractBbLabel(line)) |lbl| {
-            if (bb_count < MAX_BBS) {
-                cur_bb = bb_count;
-                bb_labels[bb_count] = lbl;
-                bb_count += 1;
+            if (bb_count >= MAX_BBS) {
+                overflow_detail_out.* = "MAX_BBS";
+                return error.CoopTensorAnalysisCapacityExceeded;
             }
+            cur_bb = bb_count;
+            bb_labels[bb_count] = lbl;
+            bb_count += 1;
             continue;
         }
         const trimmed = std.mem.trimStart(u8, line, " \t");
@@ -2740,62 +2996,118 @@ fn analyzeCoopTensorsInEntry(
                         break;
                     }
                 }
-                if (!found and ct_count < MAX_CTS) {
+                if (!found) {
+                    if (ct_count >= MAX_CTS) {
+                        overflow_detail_out.* = "MAX_CTS";
+                        return error.CoopTensorAnalysisCapacityExceeded;
+                    }
                     ct_vars[ct_count] = ct;
                     ct_count += 1;
                 }
             }
-        } else if (std.mem.indexOf(u8, line, "cooperative_tensor_get_element_pointer(") != null) {
-            if (extractLeadingSsaDef(line)) |ret_var| {
-                if (extractFirstPtrSsaArg(line, "cooperative_tensor_get_element_pointer(")) |ct| {
-                    for (ct_vars[0..ct_count], 0..) |v, ci| {
-                        if (std.mem.eql(u8, v, ct) and ptr_count < MAX_PTRS) {
-                            ptr_names[ptr_count] = ret_var;
-                            ptr_ct_idx[ptr_count] = @intCast(ci);
-                            ptr_count += 1;
-                            break;
-                        }
-                    }
-                }
-            }
-        } else if (extractBitcastSrcSsa(line)) |src| {
-            if (extractLeadingSsaDef(line)) |dst| {
-                for (ptr_names[0..ptr_count], 0..) |pn, pi| {
-                    if (std.mem.eql(u8, pn, src) and ptr_count < MAX_PTRS) {
-                        ptr_names[ptr_count] = dst;
-                        ptr_ct_idx[ptr_count] = ptr_ct_idx[pi];
-                        ptr_count += 1;
+        } else if (std.mem.indexOf(u8, line, "run_cooperative") != null or
+            std.mem.indexOf(u8, line, "cooperative_tensor_load") != null or
+            std.mem.indexOf(u8, line, "cooperative_tensor_store") != null)
+        {
+            var pos: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, line, pos, '%')) |pidx| {
+                var end = pidx + 1;
+                while (end < line.len and isSsaNameChar(line[end])) : (end += 1) {}
+                const tok = line[pidx..end];
+                var seen = false;
+                for (hw_tokens[0..hw_token_count]) |ht| {
+                    if (std.mem.eql(u8, ht, tok)) {
+                        seen = true;
                         break;
                     }
                 }
+                if (!seen) {
+                    if (hw_token_count >= MAX_HW_TOKENS) {
+                        overflow_detail_out.* = "MAX_HW_TOKENS";
+                        return error.CoopTensorAnalysisCapacityExceeded;
+                    }
+                    hw_tokens[hw_token_count] = tok;
+                    hw_token_count += 1;
+                }
+                pos = end;
             }
         }
     }
 
     if (ct_count == 0) return;
 
-    // Pass 2: mark any cooperative_tensor used by a hardware NAX op (run/load/store).
+    // Pass 2a: propagate hardware-op tokens backward through bitcasts (bounded chain depth).
+    var round: usize = 0;
+    while (round < 4) : (round += 1) {
+        var added = false;
+        var it_bc = std.mem.splitScalar(u8, entry_body, '\n');
+        while (it_bc.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (extractBitcastSrcSsa(line)) |src| {
+                if (extractLeadingSsaDef(line)) |dst| {
+                    var dst_is_hw = false;
+                    for (hw_tokens[0..hw_token_count]) |ht| {
+                        if (std.mem.eql(u8, ht, dst)) {
+                            dst_is_hw = true;
+                            break;
+                        }
+                    }
+                    if (dst_is_hw) {
+                        var src_seen = false;
+                        for (hw_tokens[0..hw_token_count]) |ht| {
+                            if (std.mem.eql(u8, ht, src)) {
+                                src_seen = true;
+                                break;
+                            }
+                        }
+                        if (!src_seen) {
+                            if (hw_token_count >= MAX_HW_TOKENS) {
+                                overflow_detail_out.* = "MAX_HW_TOKENS";
+                                return error.CoopTensorAnalysisCapacityExceeded;
+                            }
+                            hw_tokens[hw_token_count] = src;
+                            hw_token_count += 1;
+                            added = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!added) break;
+    }
+
+    // Pass 2b: mark any cooperative_tensor used by a hardware NAX op directly or via get_element_pointer.
+    for (ct_vars[0..ct_count], 0..) |v, ci| {
+        for (hw_tokens[0..hw_token_count]) |ht| {
+            if (std.mem.eql(u8, v, ht)) {
+                ct_is_hw[ci] = true;
+                break;
+            }
+        }
+    }
     var it2 = std.mem.splitScalar(u8, entry_body, '\n');
     while (it2.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (std.mem.indexOf(u8, line, "run_cooperative") == null and
-            std.mem.indexOf(u8, line, "cooperative_tensor_load") == null and
-            std.mem.indexOf(u8, line, "cooperative_tensor_store") == null)
-        {
-            continue;
-        }
-        var pos: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, line, pos, '%')) |pidx| {
-            var end = pidx + 1;
-            while (end < line.len and isSsaNameChar(line[end])) : (end += 1) {}
-            const tok = line[pidx..end];
-            for (ct_vars[0..ct_count], 0..) |v, ci| {
-                if (std.mem.eql(u8, v, tok)) ct_is_hw[ci] = true;
+        if (std.mem.indexOf(u8, line, "cooperative_tensor_get_element_pointer(") != null) {
+            if (extractLeadingSsaDef(line)) |ret_var| {
+                var ret_is_hw = false;
+                for (hw_tokens[0..hw_token_count]) |ht| {
+                    if (std.mem.eql(u8, ht, ret_var)) {
+                        ret_is_hw = true;
+                        break;
+                    }
+                }
+                if (ret_is_hw) {
+                    if (extractFirstPtrSsaArg(line, "cooperative_tensor_get_element_pointer(")) |ct| {
+                        for (ct_vars[0..ct_count], 0..) |v, ci| {
+                            if (std.mem.eql(u8, v, ct)) {
+                                ct_is_hw[ci] = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            for (ptr_names[0..ptr_count], 0..) |pn, pi| {
-                if (std.mem.eql(u8, pn, tok)) ct_is_hw[ptr_ct_idx[pi]] = true;
-            }
-            pos = end;
         }
     }
 
@@ -2933,7 +3245,14 @@ fn lintShaderAir(
     }
 
     if (entry_start < entry_end) {
-        analyzeCoopTensorsInEntry(ir_text[entry_start..entry_end], &metrics, &first_scratch_coop);
+        var overflow_detail: []const u8 = "";
+        analyzeCoopTensorsInEntry(ir_text[entry_start..entry_end], &metrics, &first_scratch_coop, &overflow_detail) catch |err| {
+            if (diag_out) |d| {
+                d.metrics = metrics;
+                d.setDetail(overflow_detail);
+            }
+            return err;
+        };
     }
 
     if (metrics.user_alloca_count > metrics.user_alloca_budget) {
@@ -3471,6 +3790,9 @@ fn lintWorkerCaptured(ctx: *ParallelLintCtx) void {
             ctx.outcomes[idx] = outcome;
             continue;
         };
+        fn_const_check.checkShader(ctx.allocator, ctx.io, src_path, ir_stdout) catch |err| {
+            outcome.err = err;
+        };
 
         ctx.outcomes[idx] = outcome;
     }
@@ -3584,6 +3906,10 @@ fn runAllShaderAirLint(
                         outcome.diag.detail(),
                     },
                 ),
+                error.CoopTensorAnalysisCapacityExceeded => std.debug.print(
+                    "[turbonax-air-check] FAIL ({s}, {s}): cooperative_tensor analysis exceeded fixed cap {s} (fail-closed; raise cap before skipping blocks/tensors)\n",
+                    .{ spec.id, spec.math_mode.name(), outcome.diag.detail() },
+                ),
                 error.FastMathLeakInPreciseShader => std.debug.print(
                     "[turbonax-air-check] FAIL ({s}, {s}): fast-math op leaked into precise/safe shader (fp_fast={d}, first: {s})\n",
                     .{ spec.id, spec.math_mode.name(), outcome.diag.metrics.fp_fast, outcome.diag.detail() },
@@ -3667,21 +3993,30 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_fold_core.qkh.hpp", .max_calls = 4, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_hooks.qkh.hpp", .max_calls = 10, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_narrow_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp", .max_calls = 5, .reason = "Family 4: attention split-merge & softmax" },
-    .{ .rel_path = "groups/dflash2/kernels/dflash2_map_hooks.qkh.hpp", .max_calls = 1, .reason = "Family 4: attention split-merge & softmax" },
+    .{ .rel_path = "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed: 1 int min + 4 softmax max guarded by per-row poison" },
     .{ .rel_path = "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp", .max_calls = 15, .reason = "existing selector isfinite/max/min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_generic_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/gdn/kernels/gdn_wy_prep_v6_core.qkh.hpp", .max_calls = 7, .reason = "existing integer min/clamp; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/hc/kernels/hc_prefill_down_core.qkh.hpp", .max_calls = 6, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/hc/kernels/hc_silu_quant_rf_part_core.qkh.hpp", .max_calls = 5, .reason = "existing quant max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/gemm_gather/kernels/decoded_gather_core.qkh.hpp", .max_calls = 10, .reason = "8 integer min + 2 mlx_safe v1-exact SwiGLU clip min/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/gemm_gather/kernels/gather_qmm_nax_core.qkh.hpp", .max_calls = 29, .reason = "27 integer min/max + 2 mlx_safe v1-exact moe_act clip min/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/gemm_gather/kernels/mlx_gemm_nt_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/gemm_gather/kernels/narrow_gemm_n32_core.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_prefill_down_core.qkh.hpp", .max_calls = 6, .reason = "existing integer min/max + restored baseline hc_prefill_write_down_split_inj_f16 simd_max (#187); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_silu_quant_rf_part_core.qkh.hpp", .max_calls = 4, .reason = "existing quant max/clamp; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_smallm_down_splitk_core.qkh.hpp", .max_calls = 3, .reason = "Package D v1-exact port (integer min on tile bounds); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_smallm_norm_quant_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (Family 6 quant max); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/hc/kernels/hc_smallm_silu_quant_rf_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (Family 6 quant max); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/hc/kernels/hc_up_mix_prefill_from_h_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/hc/kernels/ple_core.qkh.hpp", .max_calls = 2, .reason = "Family 1: PLE gate/norm" },
     .{ .rel_path = "groups/nax_bf16/kernels/nax_bf16_q4_row_invariant_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_bf16/kernels/nax_bf16_row_exact_bf16_gemv_core.qkh.hpp", .max_calls = 1, .reason = "existing integer max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_grouped_s1_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_hot_s1_ws_bf16_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_regdirect_s1_core.qkh.hpp", .max_calls = 4, .reason = "Package D v1-exact port (integer min on row clamps); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/hint4l_moe_regdirect_s2_core.qkh.hpp", .max_calls = 4, .reason = "Package D v1-exact port (integer min on row clamps); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_coop_stage1_b256_core.qkh.hpp", .max_calls = 4, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_coop_stage1_pre_b256_core.qkh.hpp", .max_calls = 13, .reason = "Package D v1-exact port (integer min + Family 6 quant max); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_coop_stage2_det5_b256_core.qkh.hpp", .max_calls = 12, .reason = "Family 2: DET_I32=2 / DET5 MoE scatter" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_dense_stage1_b256_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_group_small_m_core.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
@@ -3690,6 +4025,7 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/nax_int8/kernels/moe_route_par_core.qkh.hpp", .max_calls = 11, .reason = "integer-only uint tile/count min/max (5 added in #153 at :139/:148/:158/:268-269/:402-403, no float logits)" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_router_prefill_i8_core.qkh.hpp", .max_calls = 26, .reason = "Family 7: router top-K" },
     .{ .rel_path = "groups/nax_int8/kernels/moe_router_softmax_core.qkh.hpp", .max_calls = 17, .reason = "Family 7: router top-K" },
+    .{ .rel_path = "groups/nax_int8/kernels/moe_swiglu_quant_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (Family 6 quant max); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp", .max_calls = 2, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_gemv_core.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp", .max_calls = 3, .reason = "existing integer min; migrate per kernel-nonfinite" },
@@ -3697,12 +4033,13 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_moe_core.qkh.hpp", .max_calls = 3, .reason = "Family 2: DET_I32=2 / DET5 MoE scatter" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_int8_moe_router_core.qkh.hpp", .max_calls = 15, .reason = "Family 7: router top-K" },
     .{ .rel_path = "groups/nax_int8/kernels/nax_w8a16_core.qkh.hpp", .max_calls = 6, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/nax_int8/kernels/q2_lm_head_core.qkh.hpp", .max_calls = 73, .reason = "existing q2_lm_head (#131); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/nax_int8/kernels/q2_lm_head_core.qkh.hpp", .max_calls = 64, .reason = "existing q2_lm_head (#131); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_attn_prefill_qkv_prep_core.qkh.hpp", .max_calls = 11, .reason = "Family 6: symmetric INT8 quantizers" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_core.qkh.hpp", .max_calls = 5, .reason = "Families 4 & 5: attention softmax + QSA indexer ReLU" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp", .max_calls = 14, .reason = "Family 4: attention split-merge & softmax" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_decode_core.qkh.hpp", .max_calls = 30, .reason = "Family 4: attention split-merge & softmax" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed (exp propagates NaN/+Inf into l; 1 softmax max kept in loop); 1 ReLU (Family 5) + 3 int min remaining" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp", .max_calls = 14, .reason = "Family 4 fixed: 8 int min/clamp + 4 partial softmax max + 2 merge max/simd_max guarded by Z/m_ok" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_decode_core.qkh.hpp", .max_calls = 30, .reason = "Family 4 fixed: 12 int min/clamp + 16 partial softmax max + 2 merge max/simd_max guarded by Z/m_ok" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_dense_causal_nax_i8_paired_core.qkh.hpp", .max_calls = 40, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_int8_row_quant_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp", .max_calls = 33, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_oq4e_attn_decode_core.qkh.hpp", .max_calls = 4, .reason = "existing integer/float max/min; migrate per kernel-nonfinite" },
@@ -3711,8 +4048,10 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp", .max_calls = 4, .reason = "existing integer/float max/min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_select_packed_core.qkh.hpp", .max_calls = 6, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_select_split_core.qkh.hpp", .max_calls = 7, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp", .max_calls = 6, .reason = "Family 4: attention split-merge & softmax" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_small_s_merge_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed: 4 merge max + 1 simd_max in NS<=128 fast path guarded by Z/m_ok" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_small_s_parts_core.qkh.hpp", .max_calls = 10, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_tree_decode_parts_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/quant/kernels/hint8_convert_core.qkh.hpp", .max_calls = 21, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/quant/kernels/quant_h256_hooks.qkh.hpp", .max_calls = 8, .reason = "Family 6: symmetric INT8 quantizers" },
@@ -4321,6 +4660,151 @@ test "turbonax-air-check: red-first mutant catches scratch cooperative_tensor_ge
     );
 }
 
+test "turbonax-air-check: high-unroll cooperative_tensor matmul2d::run_cooperative does not overflow ptr tracking" {
+    const allocator = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+
+    try buf.appendSlice(allocator, "define void @qs_fus__demo_unrolled_nax(i8 addrspace(1)* %x) #0 {\n");
+    try buf.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 0, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_a)\n");
+    try buf.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 1, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_b)\n");
+    try buf.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_c)\n");
+    try buf.appendSlice(allocator, "  br label %loop\nloop:\n");
+    // Emit >300 element pointer lookups before the `-1` whole-tensor operands fed to run_cooperative.
+    for (0..320) |i| {
+        try buf.print(
+            allocator,
+            "  %e{d} = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 0, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_a, i16 {d})\n",
+            .{ i, i % 8 },
+        );
+    }
+    try buf.appendSlice(allocator, "  %pa = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 0, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_a, i16 -1)\n");
+    try buf.appendSlice(allocator, "  %pb = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 1, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_b, i16 -1)\n");
+    try buf.appendSlice(allocator, "  %pc = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_c, i16 -1)\n");
+    try buf.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_run_cooperative_b16_b16_f32_v2(i8* %pa, i8* %pb, i8* %pc)\n");
+    try buf.appendSlice(allocator, "  br label %loop\n}\n");
+
+    const ok_m = try lintShaderAir("demo_unrolled_nax", "qs_fus__demo_unrolled_nax", .mlx_safe, buf.items, null);
+    try std.testing.expectEqual(@as(usize, 0), ok_m.scratch_coop_loop_get_ptr_count);
+
+    // Adding an unused scratch cooperative_tensor in the same high-unroll loop must still fail closed.
+    var bad: std.ArrayList(u8) = .empty;
+    defer bad.deinit(allocator);
+    try bad.appendSlice(allocator, "define void @qs_fus__demo_unrolled_nax(i8 addrspace(1)* %x) #0 {\n");
+    try bad.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 0, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_a)\n");
+    try bad.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch)\n");
+    try bad.appendSlice(allocator, "  br label %loop\nloop:\n");
+    for (0..300) |i| {
+        try bad.print(
+            allocator,
+            "  %e{d} = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 0, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_a, i16 {d})\n",
+            .{ i, i % 8 },
+        );
+    }
+    try bad.appendSlice(allocator, "  %ps = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch, i16 0)\n");
+    try bad.appendSlice(allocator, "  %pa = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 0, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_a, i16 -1)\n");
+    try bad.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_run_cooperative_b16_b16_f32_v2(i8* %pa)\n");
+    try bad.appendSlice(allocator, "  br label %loop\n}\n");
+
+    var diag: AirLintDiagnostic = .{};
+    try std.testing.expectError(
+        error.ScratchCoopTensorInLoop,
+        lintShaderAir("demo_unrolled_nax", "qs_fus__demo_unrolled_nax", .mlx_safe, bad.items, &diag),
+    );
+    try std.testing.expectEqualStrings("%ct_scratch", diag.detail());
+}
+
+test "turbonax-air-check: cooperative_tensor analysis fails closed on MAX_CTS, MAX_BBS, and MAX_HW_TOKENS overflow" {
+    const allocator = std.testing.allocator;
+
+    // Control: the same scratch tensor inside a small function is rejected as ScratchCoopTensorInLoop.
+    {
+        const ctrl_ir =
+            \\define void @qs_fus__demo_cap_ctrl(i8 addrspace(1)* %x) #0 {
+            \\  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch)
+            \\  br label %loop
+            \\loop:
+            \\  %ps = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch, i16 0)
+            \\  br label %loop
+            \\}
+            \\
+        ;
+        try std.testing.expectError(
+            error.ScratchCoopTensorInLoop,
+            lintShaderAir("demo_cap_ctrl", "qs_fus__demo_cap_ctrl", .mlx_safe, ctrl_ir, null),
+        );
+    }
+
+    // 1. 513th cooperative_tensor (> MAX_CTS = 512) with an in-loop scratch access must fail closed.
+    {
+        var ir: std.ArrayList(u8) = .empty;
+        defer ir.deinit(allocator);
+        try ir.appendSlice(allocator, "define void @qs_fus__demo_ct_cap(i8 addrspace(1)* %x) #0 {\n");
+        for (0..513) |i| {
+            try ir.print(
+                allocator,
+                "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_{d})\n",
+                .{i},
+            );
+        }
+        try ir.appendSlice(allocator, "  br label %loop\nloop:\n");
+        try ir.appendSlice(allocator, "  %ps = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_512, i16 0)\n");
+        try ir.appendSlice(allocator, "  br label %loop\n}\n");
+
+        var diag: AirLintDiagnostic = .{};
+        try std.testing.expectError(
+            error.CoopTensorAnalysisCapacityExceeded,
+            lintShaderAir("demo_ct_cap", "qs_fus__demo_ct_cap", .mlx_safe, ir.items, &diag),
+        );
+        try std.testing.expectEqualStrings("MAX_CTS", diag.detail());
+    }
+
+    // 2. Loop placed after 2048 basic blocks (> MAX_BBS = 2048) with a scratch tensor must fail closed.
+    {
+        var ir: std.ArrayList(u8) = .empty;
+        defer ir.deinit(allocator);
+        try ir.appendSlice(allocator, "define void @qs_fus__demo_bb_cap(i8 addrspace(1)* %x) #0 {\n");
+        try ir.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch)\n");
+        try ir.appendSlice(allocator, "  br label %bb0\n");
+        for (0..2048) |i| {
+            try ir.print(allocator, "bb{d}:\n  br label %bb{d}\n", .{ i, i + 1 });
+        }
+        try ir.appendSlice(allocator, "bb2048:\n");
+        try ir.appendSlice(allocator, "  %ps = call i8* @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_scratch, i16 0)\n");
+        try ir.appendSlice(allocator, "  br label %bb2048\n}\n");
+
+        var diag: AirLintDiagnostic = .{};
+        try std.testing.expectError(
+            error.CoopTensorAnalysisCapacityExceeded,
+            lintShaderAir("demo_bb_cap", "qs_fus__demo_bb_cap", .mlx_safe, ir.items, &diag),
+        );
+        try std.testing.expectEqualStrings("MAX_BBS", diag.detail());
+    }
+
+    // 3. > MAX_HW_TOKENS (2048) distinct SSA operands on run_cooperative lines must fail closed.
+    {
+        var ir: std.ArrayList(u8) = .empty;
+        defer ir.deinit(allocator);
+        try ir.appendSlice(allocator, "define void @qs_fus__demo_hw_cap(i8 addrspace(1)* %x) #0 {\n");
+        try ir.appendSlice(allocator, "  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 16, i32 32, i32 16, i8 0, i8 1, i8 1, i32 1, i8* nonnull %ct_0)\n");
+        for (0..2049) |i| {
+            try ir.print(
+                allocator,
+                "  call void @__tensorops_impl_matmul2d_op_run_cooperative_b16_b16_f32_v2(i8* %hw_{d})\n",
+                .{i},
+            );
+        }
+        try ir.appendSlice(allocator, "  ret void\n}\n");
+
+        var diag: AirLintDiagnostic = .{};
+        try std.testing.expectError(
+            error.CoopTensorAnalysisCapacityExceeded,
+            lintShaderAir("demo_hw_cap", "qs_fus__demo_hw_cap", .mlx_safe, ir.items, &diag),
+        );
+        try std.testing.expectEqualStrings("MAX_HW_TOKENS", diag.detail());
+    }
+}
+
 test "turbonax-air-check: allows Metal function_constant air.static_init stub and rejects non-static-init _GLOBAL__sub_I_" {
     const ok_fc_ir =
         \\define void @qs_fus__demo_fc(i8 addrspace(1)* %x) #0 {
@@ -4347,6 +4831,10 @@ test "turbonax-air-check: allows Metal function_constant air.static_init stub an
         error.UnintendedOutlinedFunction,
         lintShaderAir("demo_fc", "qs_fus__demo_fc", .mlx_safe, bad_outlined_ir, null),
     );
+}
+
+test {
+    _ = fn_const_check;
 }
 
 test "turbonax-air-check: NONFINITE_ALLOWLIST is sorted, unique, and enforces red-first lint" {

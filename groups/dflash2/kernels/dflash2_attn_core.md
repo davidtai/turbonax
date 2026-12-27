@@ -81,7 +81,7 @@ Slot contracts are in `makeSimpleMapGraph` in `groups/dflash2/src/graphs.zig`: r
 ## Limits
 
 - `q_len` must be `1..8` (`SUPPORTED_ATTN_MAX_Q_LEN`); `cap` must be positive; `is_causal` must be true. A non-causal spec or `q_len > 8` is refused.
-- Split mode requires `splits >= 2` (`error.InvalidSplits`); single-pass requires `splits == 1`.
+- Split mode requires `splits >= 1` (`splits == 0` returns `error.InvalidSplits`); single-pass requires `splits == 1`.
 - Buffers must hold at least the recorded elements: `q` `HQ * Q_LEN * 128`, `kb`/`vb` `HKV * Q_LEN * 128`, `k_ctx`/`v_ctx` `HKV * cap * 128`, `meta` 5, `part` `splits * Q_LEN * HQ * 128`, `ml` `splits * Q_LEN * HQ * 2` (all count in elements of their dtype). `kb`, `vb`, `k_ctx`, `v_ctx` must be 8-byte aligned, `q` 2-byte aligned, `meta` 4-byte aligned; outputs must not alias inputs.
 - Only `D = 128`, `HQ = 16`, `HKV = 2` are supported.
 - Only causal windowed attention; sliding-window masking assumes `window > 0`.

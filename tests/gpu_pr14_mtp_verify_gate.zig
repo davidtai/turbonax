@@ -406,8 +406,8 @@ fn verifyGdnVerify1Disp(
                 .patch = .{
                     .name = "gdn_verify_1disp_delta_sign",
                     .site_class = .sign_or_scale,
-                    .needle = "const float delta = (vt_r - kv_mem) * beta;",
-                    .replacement = "const float delta = (vt_r + kv_mem) * beta;",
+                    .needle = "kv_mem = simd_sum(kv_mem);\n                    const float delta = (vt_r - kv_mem) * beta;",
+                    .replacement = "kv_mem = simd_sum(kv_mem);\n                    const float delta = (vt_r + kv_mem) * beta;",
                 },
                 .killed_outputs = &.{
                     .{ .output_idx = 0, .min_kills = 64 },
