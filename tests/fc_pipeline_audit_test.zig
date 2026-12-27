@@ -1,18 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Permanent CI guard enforcing single-owner function-constant pipeline binding across `groups/**/*.zig`:
-//!   1. Single owner: no file under `groups/` outside `groups/common/fc_pipeline.zig` may call
-//!      `.getOrCompileStaticFc(` or `.bindSpecializedPipeline(` directly.
-//!   2. No FC pipeline bound via unspecialized `.bindPipeline(` inside the same function: any
-//!      non-test function touching function constants (`FnConstants`, `compileStaticFc`,
-//!      `compilePipelineFc`, `compileAndValidatePipelineFc`, `getOrCompileBundleFc`,
-//!      `requireBundleFc`) may only contain `.bindPipeline(` inside an explicit
-//!      `comptime require_fc` dual-mode dispatcher alongside `requireAndBindSpecialized(` and
-//!      `getOrCompileBundle(`.
-//!   3. Cross-function static-FC guard: in any file that compiles static-FC pipelines
-//!      (`compileStaticFc`, `compilePipelineFc`, `compileAndValidatePipelineFc`), any non-test
-//!      function calling `.bindPipeline(` must obtain an unspecialized pipeline in that same
-//!      function (catching split helper/caller bugs where a helper compiles with FCs and callers
-//!      bind with `enc.bindPipeline`).
+//! Permanent CI guard enforcing single-owner function-constant pipeline binding across `groups/**/*.zig`.
+//!
+//! New-port ownership rule:
+//!   - Static/explicit `qs.FnConstants` ports (including `WithPso` / prewarmed helpers) use
+//!     `groups/common/fc_pipeline.zig` (`compileStaticFc` + `bindChecked`, or `compileAndBind`).
+//!   - Graph-param-derived `fn_const_params` ports use `fusion.params.requireAndBindSpecialized`
+//!     (or `fusion.params.bindSpecialized` for a prewarmed PSO).
+//!
+//! Enforced rules:
+//!   1. Single owner: no file under `groups/` outside `groups/common/fc_pipeline.zig` (plus two
+//!      audited legacy wrappers) may call `.getOrCompileStaticFc(` or `.bindSpecializedPipeline(`.
+//!   2. Same-function guard: any non-test function touching function constants (`FnConstants`,
+//!      `compileStaticFc`, `compilePipelineFc`, `compileAndValidatePipelineFc`,
+//!      `getOrCompileStaticFc`, `getOrCompileBundleFc`, `requireBundleFc`) may only contain
+//!      `.bindPipeline(` inside an explicit `comptime require_fc` dual-mode dispatcher alongside
+//!      `requireAndBindSpecialized(` and `getOrCompileBundle(`.
+//!   3. Cross-function guard (triggered on ANY FC signal in the file):
+//!      - If any FC-touching function in the file calls a helper function `f` that binds via
+//!        `.bindPipeline(`, `f` must perform a specialized bind (`fc_pipeline.bindChecked` or
+//!        `fusion.params.bindSpecialized`), catching `#185`'s two-function `getOrCompileBundleFc`
+//!        + `*WithPso -> bindPipeline` bug.
+//!      - More generally, in any file containing any FC signal, any non-test function calling
+//!        `.bindPipeline(` without a local unspecialized compile or specialized bind must be
+//!        exclusively called by local unspecialized compilers (or be one of the audited legacy
+//!        non-FC pass-1 helpers in `q2_lm_head.zig` / `attn/common.zig`).
 
 const std = @import("std");
 
@@ -20,7 +31,7 @@ const AuditError = error{
     DirectStaticFcCompileOutsideOwner,
     DirectBindSpecializedOutsideOwner,
     FcPipelineBoundWithUnspecializedBindPipeline,
-    StaticFcFileUncheckedBindPipeline,
+    FcFileUncheckedBindPipeline,
 };
 
 fn isIdentChar(ch: u8) bool {
@@ -125,15 +136,6 @@ fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
     return false;
 }
 
-fn containsStaticFcCompile(haystack: []const u8) bool {
-    return containsAny(haystack, &.{
-        "compileStaticFc(",
-        "compilePipelineFc(",
-        "compileAndValidatePipelineFc(",
-        "getOrCompileStaticFc(",
-    });
-}
-
 fn containsAnyFcSignal(haystack: []const u8) bool {
     return containsAny(haystack, &.{
         "FnConstants",
@@ -154,12 +156,49 @@ fn containsUnspecializedCompile(haystack: []const u8) bool {
     });
 }
 
+fn containsSpecializedBind(haystack: []const u8) bool {
+    return containsAny(haystack, &.{
+        "bindChecked(",
+        "compileAndBind(",
+        "bindSpecialized(",
+        "requireAndBindSpecialized(",
+    });
+}
+
+fn callsIdent(haystack: []const u8, fn_name: []const u8) bool {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, pos, fn_name)) |idx| {
+        const prev_ok = (idx == 0) or !isIdentChar(haystack[idx - 1]);
+        const after = idx + fn_name.len;
+        if (prev_ok and after < haystack.len and haystack[after] == '(') return true;
+        pos = idx + 1;
+    }
+    return false;
+}
+
 /// Legacy pre-`fc_pipeline` thin wrappers already audited on `main` to route static FCs
 /// strictly through `bindSpecializedPipeline` (zero new files may be added here).
 fn isLegacyStaticFcWrapper(rel: []const u8) bool {
     return std.mem.eql(u8, rel, "groups/attn/src/common.zig") or
         std.mem.eql(u8, rel, "groups/gemm_gather/src/common.zig");
 }
+
+/// Audited legacy non-FC `*WithPso` / wrapper helpers that live in a multi-kernel file whose
+/// other functions use function constants (zero new entries may be added here).
+fn isLegacyNonFcHelper(rel: []const u8, fn_name: []const u8) bool {
+    if (std.mem.eql(u8, rel, "groups/attn/src/common.zig") and std.mem.eql(u8, fn_name, "bindPipeline")) return true;
+    if (std.mem.eql(u8, rel, "groups/nax_int8/src/q2_lm_head.zig")) {
+        return std.mem.eql(u8, fn_name, "encodeHint8ToQ2WithPso") or
+            std.mem.eql(u8, fn_name, "encodeQ2NaxSmallMWithPso") or
+            std.mem.eql(u8, fn_name, "encodeQ2GemvTop32WithPso");
+    }
+    return false;
+}
+
+const FnEntry = struct {
+    name: []const u8,
+    body: []const u8,
+};
 
 fn auditSource(allocator: std.mem.Allocator, rel: []const u8, src: []const u8) !void {
     if (std.mem.eql(u8, rel, "groups/common/fc_pipeline.zig")) return;
@@ -186,9 +225,12 @@ fn auditSource(allocator: std.mem.Allocator, rel: []const u8, src: []const u8) !
         }
     }
 
-    const file_has_static_fc = containsStaticFcCompile(code);
+    const file_has_fc = containsAnyFcSignal(code);
 
-    // Scan each `fn <name>(...) ... { ... }` body.
+    // Collect every non-test `fn <name>(...) ... { ... }` in the file.
+    var fns: std.ArrayList(FnEntry) = .empty;
+    defer fns.deinit(allocator);
+
     var i: usize = 0;
     while (i + 2 < code.len) : (i += 1) {
         if (!(code[i] == 'f' and code[i + 1] == 'n')) continue;
@@ -196,7 +238,6 @@ fn auditSource(allocator: std.mem.Allocator, rel: []const u8, src: []const u8) !
         const next_ok = !isIdentChar(code[i + 2]);
         if (!prev_ok or !next_ok) continue;
 
-        // Parse optional function name (skip anonymous function types like `fn (...) ...`).
         var p = i + 2;
         while (p < code.len and (code[p] == ' ' or code[p] == '\t' or code[p] == '\n' or code[p] == '\r')) : (p += 1) {}
         if (p >= code.len or !isIdentChar(code[p])) continue;
@@ -204,7 +245,6 @@ fn auditSource(allocator: std.mem.Allocator, rel: []const u8, src: []const u8) !
         while (p < code.len and isIdentChar(code[p])) : (p += 1) {}
         const fn_name = code[name_start..p];
 
-        // Find the opening `{` of the function body (before any `;` declaration terminator).
         var q = p;
         var paren_depth: usize = 0;
         var open_idx: ?usize = null;
@@ -223,42 +263,51 @@ fn auditSource(allocator: std.mem.Allocator, rel: []const u8, src: []const u8) !
         }
         const body_open = open_idx orelse continue;
         const body_close = findMatchingBrace(code, body_open) orelse continue;
-        const body = code[body_open .. body_close + 1];
+        try fns.append(allocator, .{ .name = fn_name, .body = code[body_open .. body_close + 1] });
+        i = body_close;
+    }
 
-        if (std.mem.indexOf(u8, body, ".bindPipeline(") != null) {
-            // Rule 2: Function mixes FC APIs with unspecialized `.bindPipeline(`.
-            if (containsAnyFcSignal(body)) {
-                const is_dual_mode =
-                    std.mem.indexOf(u8, body, "require_fc") != null and
-                    std.mem.indexOf(u8, body, "requireAndBindSpecialized(") != null and
-                    std.mem.indexOf(u8, body, "getOrCompileBundle(") != null;
-                if (!is_dual_mode) {
-                    std.debug.print(
-                        "FAIL: FC pipeline bound via unspecialized `.bindPipeline(` in {s} fn `{s}`\n",
-                        .{ rel, fn_name },
-                    );
-                    return error.FcPipelineBoundWithUnspecializedBindPipeline;
-                }
-            }
+    for (fns.items) |f| {
+        if (std.mem.indexOf(u8, f.body, ".bindPipeline(") == null) continue;
 
-            // Rule 3: In a file that compiles static-FC pipelines, any function calling
-            // `.bindPipeline(` must compile an unspecialized pipeline in that same function
-            // (except `groups/attn/src/common.zig`'s thin `bindPipeline` wrapper for non-FC kernels).
-            if (file_has_static_fc) {
-                const is_attn_wrapper =
-                    std.mem.eql(u8, rel, "groups/attn/src/common.zig") and
-                    std.mem.eql(u8, fn_name, "bindPipeline");
-                if (!is_attn_wrapper and !containsUnspecializedCompile(body)) {
-                    std.debug.print(
-                        "FAIL: static-FC file calls `.bindPipeline(` without local unspecialized compile in {s} fn `{s}`\n",
-                        .{ rel, fn_name },
-                    );
-                    return error.StaticFcFileUncheckedBindPipeline;
-                }
+        // Rule 2: Function mixes FC APIs with unspecialized `.bindPipeline(`.
+        if (containsAnyFcSignal(f.body)) {
+            const is_dual_mode =
+                std.mem.indexOf(u8, f.body, "require_fc") != null and
+                std.mem.indexOf(u8, f.body, "requireAndBindSpecialized(") != null and
+                std.mem.indexOf(u8, f.body, "getOrCompileBundle(") != null;
+            if (!is_dual_mode) {
+                std.debug.print(
+                    "FAIL: FC pipeline bound via unspecialized `.bindPipeline(` in {s} fn `{s}`\n",
+                    .{ rel, f.name },
+                );
+                return error.FcPipelineBoundWithUnspecializedBindPipeline;
             }
         }
 
-        i = body_close;
+        // Rule 3: Cross-function guard triggered on ANY FC signal in the file.
+        if (file_has_fc and !containsUnspecializedCompile(f.body) and !containsSpecializedBind(f.body)) {
+            var called_by_fc = false;
+            var called_by_unspec_only = false;
+            for (fns.items) |caller| {
+                if (std.mem.eql(u8, caller.name, f.name)) continue;
+                if (!callsIdent(caller.body, f.name)) continue;
+                if (containsAnyFcSignal(caller.body)) {
+                    called_by_fc = true;
+                    break;
+                }
+                if (containsUnspecializedCompile(caller.body)) {
+                    called_by_unspec_only = true;
+                }
+            }
+            if (called_by_fc or (!called_by_unspec_only and !isLegacyNonFcHelper(rel, f.name))) {
+                std.debug.print(
+                    "FAIL: FC file calls `.bindPipeline(` without specialized bind or local unspecialized compile in {s} fn `{s}`\n",
+                    .{ rel, f.name },
+                );
+                return error.FcFileUncheckedBindPipeline;
+            }
+        }
     }
 }
 
@@ -325,7 +374,7 @@ test "audit: self-tests catch every forbidden FC pipeline binding pattern" {
 
     // Mutant 4 (#182 helper-split pattern): helper calls compileStaticFc, caller calls enc.bindPipeline.
     try std.testing.expectError(
-        error.StaticFcFileUncheckedBindPipeline,
+        error.FcFileUncheckedBindPipeline,
         auditSource(allocator, "groups/fake/src/dispatch.zig",
             \\fn compileHelper(dev: anytype, cache: anytype, fc: anytype) !qs.Pipeline {
             \\    return fc_pipeline.compileStaticFc(dev, cache, bundle, fc);
@@ -343,6 +392,26 @@ test "audit: self-tests catch every forbidden FC pipeline binding pattern" {
             \\fn encodeBad(dev: anytype, cache: anytype, enc: anytype) !void {
             \\    const pso = try cache.requireBundleFc(dev, bundle, &fc);
             \\    try enc.bindPipeline(v.ticket(), pso);
+            \\}
+        ),
+    );
+
+    // Mutant 6 (#185 two-function pattern): encodeGemmMode01 calls getOrCompileBundleFc and
+    // delegates to encodeGemmMode01WithPso which calls enc.bindPipeline without specialized bind.
+    try std.testing.expectError(
+        error.FcFileUncheckedBindPipeline,
+        auditSource(allocator, "groups/fake/src/rf_dispatch.zig",
+            \\pub fn makeGemmMode01FnConstants() qs.Error!qs.FnConstants {
+            \\    var fc: qs.FnConstants = .none;
+            \\    return fc;
+            \\}
+            \\pub fn encodeGemmMode01WithPso(enc: anytype, pso: qs.Pipeline) !void {
+            \\    try enc.bindPipeline(v.ticket(), pso);
+            \\}
+            \\pub fn encodeGemmMode01(dev: anytype, cache: anytype, enc: anytype) !void {
+            \\    const fc = try makeGemmMode01FnConstants();
+            \\    const pso = try cache.getOrCompileBundleFc(dev, row.bundle, &fc);
+            \\    return encodeGemmMode01WithPso(enc, pso);
             \\}
         ),
     );
