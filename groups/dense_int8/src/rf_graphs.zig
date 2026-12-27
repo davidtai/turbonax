@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Caller-backed `DenseInt8RfGemmCore` KGDAG graph registrations (`gemm.metal` MODE 0/1, 32 graphs):
-//!   - 24 unsplit `int8` RF graphs (8 tiles x `{bf16, f16, f32}`) covering all `tune.rows` + batched draft tiles
-//!   - 5 split-K `int8` RF graphs (`i32` partials, paired with `DenseSplitKReduce` `{bf16, f16, f32}`)
+//! Caller-backed `DenseInt8RfGemmCore` KGDAG graph registrations (`gemm.metal` MODE 0/1, 30 graphs):
+//!   - 24 unsplit `int8` RF graphs (8 tiles x `{bf16, f16, f32}`) covering all live caller `tune.rows` + batched draft tiles
+//!   - 3 split-K `int8` RF graphs (`i32` partials, paired with `DenseSplitKReduce` `{bf16, f16, f32}`)
 //!   - 3 `bf16 -> f32` graphs covering router (`64x128_sg4` unsplit/split + `32x32_sg4` split-K)
 
 const std = @import("std");
@@ -242,13 +242,11 @@ const ld_gemm_i8_128x256 = makeLoader("dense_gemm_i8_128x256_ld", "DenseGemmI8_1
 const ld_gemm_i8_32x128_sp = makeLoader("dense_gemm_i8_32x128_sp_ld", "DenseGemmI8_32x128Sg4SpLoader", VT_I8, &OPS_I8_RAW);
 const ld_gemm_i8_64x128_sp = makeLoader("dense_gemm_i8_64x128_sp_ld", "DenseGemmI8_64x128Sg4SpLoader", VT_I8, &OPS_I8_RAW);
 const ld_gemm_i8_128x64_sp = makeLoader("dense_gemm_i8_128x64_sp_ld", "DenseGemmI8_128x64Sg8SpLoader", VT_I8, &OPS_I8_RAW);
-const ld_gemm_i8_128x128_sp = makeLoader("dense_gemm_i8_128x128_sp_ld", "DenseGemmI8_128x128Sg8SpLoader", VT_I8, &OPS_I8_RAW);
-const ld_gemm_i8_256x128_sp = makeLoader("dense_gemm_i8_256x128_sp_ld", "DenseGemmI8_256x128Sg16SpLoader", VT_I8, &OPS_I8_RAW);
 const ld_gemm_bf16_32x32_sp = makeLoader("dense_gemm_bf16_32x32_sp_ld", "DenseGemmBf16_32x32Sg4SpLoader", VT_BF16, &OPS_BF16_RAW);
 const ld_gemm_bf16_64x128 = makeLoader("dense_gemm_bf16_64x128_ld", "DenseGemmBf16_64x128Sg4Loader", VT_BF16, &OPS_BF16_RAW);
 const ld_gemm_bf16_64x128_sp = makeLoader("dense_gemm_bf16_64x128_sp_ld", "DenseGemmBf16_64x128Sg4SpLoader", VT_BF16, &OPS_BF16_RAW);
 
-// 29 INT8 RF graphs (8 unsplit tiles x {bf16, f16, f32} + 5 split-K i32)
+// 27 INT8 RF graphs (8 unsplit tiles x {bf16, f16, f32} + 3 split-K i32)
 pub const g_gemm_i8_32x128_bf16 = makeRfGraph("dense_gemm_i8_32x128_bf16", VT_I8, VT_BF16, &ld_gemm_i8_32x128, &st_rf_plain_bf16);
 pub const g_gemm_i8_32x128_f16 = makeRfGraph("dense_gemm_i8_32x128_f16", VT_I8, VT_F16, &ld_gemm_i8_32x128, &st_rf_plain_f16);
 pub const g_gemm_i8_32x128_f32 = makeRfGraph("dense_gemm_i8_32x128_f32", VT_I8, VT_F32, &ld_gemm_i8_32x128, &st_rf_plain_f32);
@@ -267,14 +265,12 @@ pub const g_gemm_i8_128x64_sp = makeRfGraph("dense_gemm_i8_128x64_sp", VT_I8, VT
 pub const g_gemm_i8_128x128_bf16 = makeRfGraph("dense_gemm_i8_128x128_bf16", VT_I8, VT_BF16, &ld_gemm_i8_128x128, &st_rf_plain_bf16);
 pub const g_gemm_i8_128x128_f16 = makeRfGraph("dense_gemm_i8_128x128_f16", VT_I8, VT_F16, &ld_gemm_i8_128x128, &st_rf_plain_f16);
 pub const g_gemm_i8_128x128_f32 = makeRfGraph("dense_gemm_i8_128x128_f32", VT_I8, VT_F32, &ld_gemm_i8_128x128, &st_rf_plain_f32);
-pub const g_gemm_i8_128x128_sp = makeRfGraph("dense_gemm_i8_128x128_sp", VT_I8, VT_I32, &ld_gemm_i8_128x128_sp, &st_rf_split_i32);
 pub const g_gemm_i8_256x64_bf16 = makeRfGraph("dense_gemm_i8_256x64_bf16", VT_I8, VT_BF16, &ld_gemm_i8_256x64, &st_rf_plain_bf16);
 pub const g_gemm_i8_256x64_f16 = makeRfGraph("dense_gemm_i8_256x64_f16", VT_I8, VT_F16, &ld_gemm_i8_256x64, &st_rf_plain_f16);
 pub const g_gemm_i8_256x64_f32 = makeRfGraph("dense_gemm_i8_256x64_f32", VT_I8, VT_F32, &ld_gemm_i8_256x64, &st_rf_plain_f32);
 pub const g_gemm_i8_256x128_bf16 = makeRfGraph("dense_gemm_i8_256x128_bf16", VT_I8, VT_BF16, &ld_gemm_i8_256x128, &st_rf_plain_bf16);
 pub const g_gemm_i8_256x128_f16 = makeRfGraph("dense_gemm_i8_256x128_f16", VT_I8, VT_F16, &ld_gemm_i8_256x128, &st_rf_plain_f16);
 pub const g_gemm_i8_256x128_f32 = makeRfGraph("dense_gemm_i8_256x128_f32", VT_I8, VT_F32, &ld_gemm_i8_256x128, &st_rf_plain_f32);
-pub const g_gemm_i8_256x128_sp = makeRfGraph("dense_gemm_i8_256x128_sp", VT_I8, VT_I32, &ld_gemm_i8_256x128_sp, &st_rf_split_i32);
 pub const g_gemm_i8_128x256_bf16 = makeRfGraph("dense_gemm_i8_128x256_bf16", VT_I8, VT_BF16, &ld_gemm_i8_128x256, &st_rf_plain_bf16);
 pub const g_gemm_i8_128x256_f16 = makeRfGraph("dense_gemm_i8_128x256_f16", VT_I8, VT_F16, &ld_gemm_i8_128x256, &st_rf_plain_f16);
 pub const g_gemm_i8_128x256_f32 = makeRfGraph("dense_gemm_i8_128x256_f32", VT_I8, VT_F32, &ld_gemm_i8_128x256, &st_rf_plain_f32);
@@ -305,14 +301,12 @@ pub const GRAPHS = [_]graphs.GraphEntry{
     .{ .graph = g_gemm_i8_128x128_bf16 },
     .{ .graph = g_gemm_i8_128x128_f16 },
     .{ .graph = g_gemm_i8_128x128_f32 },
-    .{ .graph = g_gemm_i8_128x128_sp },
     .{ .graph = g_gemm_i8_256x64_bf16 },
     .{ .graph = g_gemm_i8_256x64_f16 },
     .{ .graph = g_gemm_i8_256x64_f32 },
     .{ .graph = g_gemm_i8_256x128_bf16 },
     .{ .graph = g_gemm_i8_256x128_f16 },
     .{ .graph = g_gemm_i8_256x128_f32 },
-    .{ .graph = g_gemm_i8_256x128_sp },
     .{ .graph = g_gemm_i8_128x256_bf16 },
     .{ .graph = g_gemm_i8_128x256_f16 },
     .{ .graph = g_gemm_i8_128x256_f32 },
@@ -321,7 +315,7 @@ pub const GRAPHS = [_]graphs.GraphEntry{
     .{ .graph = g_gemm_bf16_64x128_sp },
 };
 
-test "dense_int8/rf_graphs: all 32 RF graphs validate comptime ABI layout" {
+test "dense_int8/rf_graphs: all 30 RF graphs validate comptime ABI layout" {
     @setEvalBranchQuota(200_000);
     inline for (GRAPHS) |entry| {
         const root = entry.graph.single;

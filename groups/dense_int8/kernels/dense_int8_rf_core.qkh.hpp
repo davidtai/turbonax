@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Unified Dense-Int8 & BF16 Row-Factor (RF) NAX GEMM Core (`DenseInt8RfGemmCore`, `groups/dense_int8/`):
 //   - Covers `src/kernels/gemm.metal` MODE 0 (whole-K `matmul2d`) and MODE 1 (BK=64 loop)
-//     for `INT8=0|1`, `SPLIT=1|>1`, `NO_DEAD_TG`, `SWZ`, `ORDER2D`, `N`, `K` via Metal function
-//     constants (indices 100..105, 111; disjoint from `quant_h256_hooks` 0..5).
+//     for `INT8=0|1`, `SPLIT=1|>1`, `SWZ`, `ORDER2D`, `N`, `K` via Metal function constants
+//     (indices 100..104, 111; disjoint from `quant_h256_hooks` 0..5). `no_dead_tg` is dropped
+//     (no served engine or plugin sets `TNX_GEMM_NO_DEAD_TG`).
 //   - Supports `bf16`, `f16`, and `f32` outputs for unsplit `int8` RF tiles, `i32` partials for
 //     split-K `int8` RF tiles, and `f32` outputs/partials for `bf16` router tiles.
 //   - Shares `qs_di8_decode_tile_common` with `dense_int8_hooks.qkh.hpp` and a single `store_tile`
@@ -18,13 +19,12 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
 // Fail-closed Metal function constants for extended `dense_int8` RF cores
-// (indices 100..105, 111, disjoint from `quant_h256_hooks.qkh.hpp` indices 0..5).
+// (indices 100..104, 111, disjoint from `quant_h256_hooks.qkh.hpp` indices 0..5).
 constant int  tnx_fc_di8_k          [[function_constant(100)]];
 constant int  tnx_fc_di8_n          [[function_constant(101)]];
 constant int  tnx_fc_di8_swz        [[function_constant(102)]];
 constant bool tnx_fc_di8_order2d    [[function_constant(103)]];
 constant int  tnx_fc_di8_split      [[function_constant(104)]];
-constant bool tnx_fc_di8_no_dead_tg [[function_constant(105)]];
 constant int  tnx_fc_di8_mode       [[function_constant(111)]];
 #endif
 
@@ -51,7 +51,7 @@ struct NAME { \
     } \
 };
 
-// Caller-backed Option-B tile loaders (`int8` RF: 8 unsplit + 5 split; `bf16`: 1 unsplit + 2 split)
+// Caller-backed Option-B tile loaders (`int8` RF: 8 unsplit + 3 split; `bf16`: 1 unsplit + 2 split)
 QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_32x128Sg4Loader,     32, 128,  4, true,  false)
 QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_64x128Sg4Loader,     64, 128,  4, true,  false)
 QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_64x128Sg8Loader,     64, 128,  8, true,  false)
@@ -63,8 +63,6 @@ QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x256Sg16Loader,  128, 256, 16, true,  fa
 QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_32x128Sg4SpLoader,   32, 128,  4, true,  true)
 QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_64x128Sg4SpLoader,   64, 128,  4, true,  true)
 QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x64Sg8SpLoader,  128,  64,  8, true,  true)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_128x128Sg8SpLoader, 128, 128,  8, true,  true)
-QS_DEFINE_RF_GEMM_LOADER(DenseGemmI8_256x128Sg16SpLoader,256, 128, 16, true,  true)
 QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_32x32Sg4SpLoader,  32,  32,  4, false, true)
 QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_64x128Sg4Loader,   64, 128,  4, false, false)
 QS_DEFINE_RF_GEMM_LOADER(DenseGemmBf16_64x128Sg4SpLoader, 64, 128,  4, false, true)
@@ -209,7 +207,7 @@ struct DenseInt8RfGemmCore {
         int ks = 0, tm = 0, tn = 0;
         if (!::qs_hooks::qs_di8_decode_tile_common(
                 int(QS_BLOCK_IDX_X()), tm_tot, tn_tot, swz_span, grp,
-                tnx_fc_di8_order2d, tnx_fc_di8_no_dead_tg,
+                tnx_fc_di8_order2d, false,
                 Loader::kSplitGt1, tnx_fc_di8_split, ks, tm, tn))
         {
             return;

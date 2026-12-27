@@ -2,19 +2,22 @@
 //! Host v1-vs-v2 refusal-parity grid test for F4-A (`DenseInt8RfGemmCore`, `gemm.metal` MODE 0/1).
 //!
 //! Calls the real v1 host predicate (`src/dense_rf_v1_refusal.zig`, delegated directly by
-//! `src/root.zig:refusal`) and checks every boundary against `GEMM_MODE01_CONTRACT` (paired with
-//! `DENSE_SPLITK_REDUCE_CONTRACT` on split-K rows so `xs`/`ws` are validated end-to-end) using
-//! the shared `groups/common/refusal_grid.zig` helper. Every control row asserts `v1_ok and v2_ok`,
-//! and every zero-caller dropped or stricter v2 variant is named explicitly in `AllowedDiff`.
+//! `src/root.zig:refusal`) with schedules derived from the single shared owner
+//! (`src/dense_rf_rules.zig:rfConfigFor`), and checks every boundary against
+//! `GEMM_MODE01_CONTRACT` (paired with `DENSE_SPLITK_REDUCE_CONTRACT` on split-K rows so
+//! `xs`/`ws` are validated end-to-end) using the shared `groups/common/refusal_grid.zig`
+//! helper. Every control row asserts `v1_ok and v2_ok`, and every zero-caller dropped
+//! GLM shape, dropped `no_dead_tg` setting, or stricter v2 check is named in `AllowedDiff`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
 const oc = qs.op_contract;
 const rg = @import("refusal_grid");
-const v1 = @import("dense_rf_v1_refusal");
 const dense = @import("turbonax_dense_int8");
 
 const rf = dense.rf_dispatch;
+const rules = dense.rf_rules;
+const v1 = rules.refusal;
 const splitk = dense.dense_splitk;
 
 fn toOcDType(dt: v1.DType) oc.DType {
@@ -49,32 +52,15 @@ fn makeFacts(shape: []const i32, dt: v1.DType, buf_id: usize, byte_offset: u64) 
     };
 }
 
-fn tileDims(tile: rf.GemmMode01Tile) struct { bm: i32, bn: i32, nsg: i32 } {
-    return switch (tile) {
-        .t32x32_sg4 => .{ .bm = 32, .bn = 32, .nsg = 4 },
-        .t32x128_sg4 => .{ .bm = 32, .bn = 128, .nsg = 4 },
-        .t64x128_sg4 => .{ .bm = 64, .bn = 128, .nsg = 4 },
-        .t64x128_sg8 => .{ .bm = 64, .bn = 128, .nsg = 8 },
-        .t128x64_sg8 => .{ .bm = 128, .bn = 64, .nsg = 8 },
-        .t128x128_sg8 => .{ .bm = 128, .bn = 128, .nsg = 8 },
-        .t256x64_sg8 => .{ .bm = 256, .bn = 64, .nsg = 8 },
-        .t256x128_sg16 => .{ .bm = 256, .bn = 128, .nsg = 16 },
-        .t128x256_sg16 => .{ .bm = 128, .bn = 256, .nsg = 16 },
-    };
-}
-
 const CaseSpec = struct {
     name: []const u8,
-    kind: v1.GemmKind = .int8,
-    tile: rf.GemmMode01Tile = .t64x128_sg4,
-    mode: u8 = 0,
+    kind: rules.tune.Kind = .int8,
+    route: rules.RfRoute = .default,
+    arch: []const u8 = "applegpu_g17d",
     m: i32 = 64,
     n: i32 = 128,
     k: i32 = 256,
-    swz: u8 = 3,
-    order2d: bool = false,
-    no_dead_tg: bool = false,
-    split: u8 = 1,
+    v1_no_dead_tg: bool = false,
     v1_out: v1.DType = .bfloat16,
     v2_out: ?v1.DType = null,
     x_dt: ?v1.DType = null,
@@ -89,7 +75,8 @@ const CaseSpec = struct {
 };
 
 fn evalCase(s: CaseSpec) rg.GridOutcome {
-    const td = tileDims(s.tile);
+    const cfg_opt = rules.rfConfigFor(s.arch, s.kind, @intCast(s.m), @intCast(s.n), @intCast(s.k), s.route);
+    const cfg = cfg_opt orelse rules.tune.fallback;
     const x_dt = s.x_dt orelse (if (s.kind == .int8) v1.DType.int8 else v1.DType.bfloat16);
     const w_dt = s.w_dt orelse (if (s.kind == .int8) v1.DType.int8 else v1.DType.bfloat16);
     const x_sh = [_]i32{ s.m, s.k };
@@ -97,41 +84,31 @@ fn evalCase(s: CaseSpec) rg.GridOutcome {
     const xs_sh = [_]i32{s.xs_len orelse s.m};
     const ws_sh = [_]i32{s.ws_len orelse s.n};
 
-    const cfg: v1.GemmConfig = .{
-        .mode = s.mode,
-        .fold = 0,
-        .bm = td.bm,
-        .bn = td.bn,
-        .nsg = td.nsg,
-        .bk = 64,
-        .swz = s.swz,
-        .two = s.order2d,
-        .split = s.split,
-    };
     const give_scales = (s.kind == .int8 and !s.omit_scales) or (s.kind == .bf16 and s.pass_scales_on_bf16);
     const v1_xs: ?v1.ArrayDesc = if (give_scales) .{ .shape = &xs_sh, .dtype = s.xs_dt } else null;
     const v1_ws: ?v1.ArrayDesc = if (give_scales) .{ .shape = &ws_sh, .dtype = s.ws_dt } else null;
-    const v1_why = v1.refusalGemmMode01(
-        s.kind,
-        cfg,
+    const v1_ok = if (cfg_opt == null) false else (v1.refusalGemmMode01(
+        if (s.kind == .int8) .int8 else .bf16,
+        rules.toRefusalConfig(cfg),
         .{ .shape = &x_sh, .dtype = x_dt },
         .{ .shape = &w_sh, .dtype = w_dt },
         v1_xs,
         v1_ws,
         s.v1_out,
-        s.no_dead_tg,
-    );
+        s.v1_no_dead_tg,
+    ) == null);
 
-    const v2_stage1_out_dt = s.v2_out orelse (if (s.split > 1)
+    const split_u8: u8 = @intCast(cfg.split);
+    const v2_stage1_out_dt = s.v2_out orelse (if (cfg.split > 1)
         (if (s.kind == .int8) v1.DType.int32 else v1.DType.float32)
     else
         s.v1_out);
-    const y_m_i64 = @as(i64, s.m) * @as(i64, s.split);
+    const y_m_i64 = @as(i64, s.m) * @as(i64, cfg.split);
     const y_m: i32 = if (y_m_i64 <= std.math.maxInt(i32) and y_m_i64 >= std.math.minInt(i32)) @intCast(y_m_i64) else std.math.maxInt(i32);
     const stage1_y_sh = [_]i32{ y_m, s.n };
     const final_y_sh = [_]i32{ s.m, s.n };
 
-    const stage1_has_scales = ((s.kind == .int8) and (s.split == 1) and !s.omit_scales) or
+    const stage1_has_scales = ((s.kind == .int8) and (cfg.split == 1) and !s.omit_scales) or
         ((s.kind == .bf16) and s.pass_scales_on_bf16);
 
     const facts: oc.Facts(rf.GemmMode01Arg) = .init(.{
@@ -142,18 +119,14 @@ fn evalCase(s: CaseSpec) rg.GridOutcome {
         .y = makeFacts(&stage1_y_sh, v2_stage1_out_dt, 5, 0),
     });
     const stage1_ok = if (oc.validate(&rf.GEMM_MODE01_CONTRACT, .metal, &facts, .{
-        .mode = s.mode,
-        .tile = s.tile,
-        .swz = s.swz,
-        .order2d = s.order2d,
-        .no_dead_tg = s.no_dead_tg,
-        .split = s.split,
+        .route = s.route,
+        .arch = s.arch,
     })) |_| true else |_| false;
 
     // For split-K calls, pair GEMM_MODE01_CONTRACT with DENSE_SPLITK_REDUCE_CONTRACT so
     // `xs`/`ws` (on int8) and final output dtype (`bf16`/`f16`/`f32`) are validated together.
     var v2_ok = stage1_ok;
-    if (v2_ok and s.split > 1) {
+    if (v2_ok and cfg.split > 1) {
         const red_mode: splitk.SplitKReduceMode = if (s.kind == .int8) .i32_scale else .plain_f32;
         const red_has_scales = (s.kind == .int8 and !s.omit_scales);
         const red_facts: oc.Facts(splitk.DenseSplitKReduceArg) = .init(.{
@@ -164,87 +137,84 @@ fn evalCase(s: CaseSpec) rg.GridOutcome {
         });
         v2_ok = if (oc.validate(&splitk.DENSE_SPLITK_REDUCE_CONTRACT, .metal, &red_facts, .{
             .mode = red_mode,
-            .n_splits = s.split,
+            .n_splits = split_u8,
         })) |_| true else |_| false;
     }
 
     return .{
         .name = s.name,
-        .v1_ok = (v1_why == null),
+        .v1_ok = v1_ok,
         .v2_ok = v2_ok,
     };
 }
 
 test "refusal-parity: F4-A GemmMode01 v1-vs-v2 boundary grid" {
     const specs = [_]CaseSpec{
-        // Accepted caller-backed INT8 RF tiles (unsplit bf16/f16/f32 + split)
-        .{ .name = "i8_32x128_ok", .tile = .t32x128_sg4 },
-        .{ .name = "i8_32x128_f16_ok", .tile = .t32x128_sg4, .v1_out = .float16 },
-        .{ .name = "i8_32x128_f32_ok", .tile = .t32x128_sg4, .v1_out = .float32 },
-        .{ .name = "i8_32x128_sp4_ok", .tile = .t32x128_sg4, .k = 4096, .split = 4 },
-        .{ .name = "i8_64x128_sg4_ok", .tile = .t64x128_sg4 },
-        .{ .name = "i8_64x128_sg4_f16_ok", .tile = .t64x128_sg4, .v1_out = .float16 },
-        .{ .name = "i8_64x128_sg4_f32_ok", .tile = .t64x128_sg4, .v1_out = .float32 },
-        .{ .name = "i8_64x128_sg4_m1_ok", .tile = .t64x128_sg4, .mode = 1, .k = 512 },
-        .{ .name = "i8_64x128_sg4_sp2_ok", .tile = .t64x128_sg4, .k = 256, .split = 2 },
-        .{ .name = "i8_64x128_sg4_sp2_f16_ok", .tile = .t64x128_sg4, .k = 256, .split = 2, .v1_out = .float16 },
-        .{ .name = "i8_64x128_sg4_sp2_f32_ok", .tile = .t64x128_sg4, .k = 256, .split = 2, .v1_out = .float32 },
-        .{ .name = "i8_64x128_sg8_ok", .tile = .t64x128_sg8 },
-        .{ .name = "i8_64x128_sg8_f16_ok", .tile = .t64x128_sg8, .v1_out = .float16 },
-        .{ .name = "i8_64x128_sg8_f32_ok", .tile = .t64x128_sg8, .v1_out = .float32 },
-        .{ .name = "i8_128x64_sg8_ok", .tile = .t128x64_sg8 },
-        .{ .name = "i8_128x64_sg8_f16_ok", .tile = .t128x64_sg8, .v1_out = .float16 },
-        .{ .name = "i8_128x64_sg8_f32_ok", .tile = .t128x64_sg8, .v1_out = .float32 },
-        .{ .name = "i8_128x64_sg8_sp4_ok", .tile = .t128x64_sg8, .k = 512, .split = 4 },
-        .{ .name = "i8_128x128_sg8_ok", .tile = .t128x128_sg8 },
-        .{ .name = "i8_128x128_sg8_f16_ok", .tile = .t128x128_sg8, .v1_out = .float16 },
-        .{ .name = "i8_128x128_sg8_f32_ok", .tile = .t128x128_sg8, .v1_out = .float32 },
-        .{ .name = "i8_128x128_sg8_sp2_ok", .tile = .t128x128_sg8, .k = 256, .split = 2 },
-        .{ .name = "i8_256x64_sg8_ok", .tile = .t256x64_sg8, .k = 5120, .n = 4608 },
-        .{ .name = "i8_256x64_sg8_f16_ok", .tile = .t256x64_sg8, .k = 5120, .n = 4608, .v1_out = .float16 },
-        .{ .name = "i8_256x64_sg8_f32_ok", .tile = .t256x64_sg8, .k = 5120, .n = 4608, .v1_out = .float32 },
-        .{ .name = "i8_256x128_sg16_ok", .tile = .t256x128_sg16, .k = 8192, .n = 5120 },
-        .{ .name = "i8_256x128_sg16_f16_ok", .tile = .t256x128_sg16, .k = 8192, .n = 5120, .v1_out = .float16 },
-        .{ .name = "i8_256x128_sg16_f32_ok", .tile = .t256x128_sg16, .k = 8192, .n = 5120, .v1_out = .float32 },
-        .{ .name = "i8_256x128_sg16_sp2_ok", .tile = .t256x128_sg16, .k = 6144, .split = 2 },
-        .{ .name = "i8_128x256_sg16_ok", .tile = .t128x256_sg16, .k = 2304, .n = 1088 },
-        .{ .name = "i8_128x256_sg16_f16_ok", .tile = .t128x256_sg16, .k = 2304, .n = 1088, .v1_out = .float16 },
-        .{ .name = "i8_128x256_sg16_f32_ok", .tile = .t128x256_sg16, .k = 2304, .n = 1088, .v1_out = .float32 },
+        // Accepted live-caller INT8 RF tiles via rfConfigFor (all 8 unsplit tiles x {bf16,f16,f32} + 3 split-K)
+        .{ .name = "i8_32x128_bf16_ok", .route = .dflash_batch, .m = 24, .n = 40960, .k = 256 },
+        .{ .name = "i8_32x128_f16_ok", .route = .dflash_batch, .m = 24, .n = 40960, .k = 256, .v1_out = .float16 },
+        .{ .name = "i8_32x128_f32_ok", .route = .dflash_batch, .m = 24, .n = 40960, .k = 256, .v1_out = .float32 },
+        .{ .name = "i8_32x128_sp4_ok", .route = .dflash_batch, .m = 24, .n = 2304, .k = 4096 },
+        .{ .name = "i8_64x128_sg4_bf16_ok", .m = 73, .n = 8640, .k = 2304 },
+        .{ .name = "i8_64x128_sg4_f16_ok", .m = 73, .n = 8640, .k = 2304, .v1_out = .float16 },
+        .{ .name = "i8_64x128_sg4_f32_ok", .m = 73, .n = 8640, .k = 2304, .v1_out = .float32 },
+        .{ .name = "i8_64x128_sg4_sp4_m1_ok", .m = 16, .n = 64, .k = 2304 },
+        .{ .name = "i8_64x128_sg4_sp2_bf16_ok", .m = 16, .n = 1024, .k = 2304 },
+        .{ .name = "i8_64x128_sg4_sp2_f16_ok", .m = 16, .n = 1024, .k = 2304, .v1_out = .float16 },
+        .{ .name = "i8_64x128_sg4_sp2_f32_ok", .m = 16, .n = 1024, .k = 2304, .v1_out = .float32 },
+        .{ .name = "i8_64x128_sg8_bf16_ok", .m = 256, .n = 2048, .k = 2304 },
+        .{ .name = "i8_64x128_sg8_f16_ok", .m = 256, .n = 2048, .k = 2304, .v1_out = .float16 },
+        .{ .name = "i8_64x128_sg8_f32_ok", .m = 256, .n = 2048, .k = 2304, .v1_out = .float32 },
+        .{ .name = "i8_128x64_sg8_bf16_ok", .m = 256, .n = 2304, .k = 3072 },
+        .{ .name = "i8_128x64_sg8_f16_ok", .m = 256, .n = 2304, .k = 3072, .v1_out = .float16 },
+        .{ .name = "i8_128x64_sg8_f32_ok", .m = 256, .n = 2304, .k = 3072, .v1_out = .float32 },
+        .{ .name = "i8_128x64_sg8_sp2_ok", .m = 256, .n = 2304, .k = 9216 },
+        .{ .name = "i8_128x128_sg8_bf16_ok", .m = 512, .n = 8640, .k = 2304 },
+        .{ .name = "i8_128x128_sg8_f16_ok", .m = 512, .n = 8640, .k = 2304, .v1_out = .float16 },
+        .{ .name = "i8_128x128_sg8_f32_ok", .m = 512, .n = 8640, .k = 2304, .v1_out = .float32 },
+        .{ .name = "i8_128x128_fallback_ok", .arch = "", .m = 64, .n = 128, .k = 256 },
+        .{ .name = "i8_256x64_sg8_bf16_ok", .m = 1024, .n = 4608, .k = 5120 },
+        .{ .name = "i8_256x64_sg8_f16_ok", .m = 1024, .n = 4608, .k = 5120, .v1_out = .float16 },
+        .{ .name = "i8_256x64_sg8_f32_ok", .m = 1024, .n = 4608, .k = 5120, .v1_out = .float32 },
+        .{ .name = "i8_256x128_sg16_bf16_ok", .m = 2048, .n = 5120, .k = 8192 },
+        .{ .name = "i8_256x128_sg16_f16_ok", .m = 2048, .n = 5120, .k = 8192, .v1_out = .float16 },
+        .{ .name = "i8_256x128_sg16_f32_ok", .m = 2048, .n = 5120, .k = 8192, .v1_out = .float32 },
+        .{ .name = "i8_128x256_sg16_bf16_ok", .m = 4096, .n = 1088, .k = 2304 },
+        .{ .name = "i8_128x256_sg16_f16_ok", .m = 4096, .n = 1088, .k = 2304, .v1_out = .float16 },
+        .{ .name = "i8_128x256_sg16_f32_ok", .m = 4096, .n = 1088, .k = 2304, .v1_out = .float32 },
 
-        // Accepted caller-backed BF16 -> F32 router tiles
-        .{ .name = "bf16_32x32_sp9_router_ok", .kind = .bf16, .tile = .t32x32_sg4, .m = 16, .n = 128, .k = 2304, .swz = 0, .split = 9, .v1_out = .float32 },
-        .{ .name = "bf16_64x128_f32_ok", .kind = .bf16, .tile = .t64x128_sg4, .m = 512, .n = 128, .k = 2304, .swz = 3, .order2d = true, .v1_out = .float32 },
-        .{ .name = "bf16_64x128_sp2_m1_ok", .kind = .bf16, .tile = .t64x128_sg4, .mode = 1, .m = 1024, .n = 128, .k = 2304, .swz = 3, .split = 2, .v1_out = .float32 },
+        // Accepted live-caller BF16 -> F32 router tiles via rfConfigFor
+        .{ .name = "bf16_32x32_sp9_router_ok", .kind = .bf16, .route = .router_small_m, .m = 16, .n = 128, .k = 2304, .v1_out = .float32 },
+        .{ .name = "bf16_64x128_f32_ok", .kind = .bf16, .m = 512, .n = 128, .k = 2304, .v1_out = .float32 },
+        .{ .name = "bf16_64x128_sp2_m1_ok", .kind = .bf16, .m = 1024, .n = 128, .k = 2304, .v1_out = .float32 },
 
         // Exact v1 boundary checks (at, under, over)
-        .{ .name = "m1_n1_k64_min_ok", .m = 1, .n = 1, .k = 64, .swz = 0 },
-        .{ .name = "k65536_max_ok", .m = 1, .n = 1, .k = 65536, .swz = 0 },
-        .{ .name = "swz8_max_ok", .m = 64, .n = 128, .k = 64, .swz = 8 },
-        .{ .name = "split16_max_ok", .tile = .t64x128_sg4, .m = 64, .n = 128, .k = 1024, .split = 16 },
-        // Crossing 65535 / 65536 threadgroups (64x128_sg4, swz=0, split=1)
-        .{ .name = "tgs_65535_ok", .tile = .t64x128_sg4, .m = 64 * 255, .n = 128 * 257, .k = 64, .swz = 0, .split = 1 },
-        .{ .name = "tgs_65536_ok", .tile = .t64x128_sg4, .m = 64 * 256, .n = 128 * 256, .k = 64, .swz = 0, .split = 1 },
-        // Exact thread-count boundary: 3 * 5592405 = 16777215 TGs -> 2147483520 <= maxInt(i32) OK;
-        // n+1 -> tn=5592406 -> 3 * 5592406 = 16777218 TGs -> 2147483904 > maxInt(i32) REFUSED.
-        .{ .name = "threads_at_limit_ok", .tile = .t64x128_sg4, .m = 192, .n = 715_827_840, .k = 64, .swz = 0, .split = 1 },
-        .{ .name = "threads_over_limit_bad", .tile = .t64x128_sg4, .m = 192, .n = 715_827_841, .k = 64, .swz = 0, .split = 1 },
-        // Exact split M*N limit: maxInt(i32) - 256 = 2147483391 -> 3 * 715827797 == 2147483391 OK;
-        // 3 * 715827798 == 2147483394 > 2147483391 REFUSED.
-        .{ .name = "split_mn_at_limit_ok", .tile = .t64x128_sg4, .m = 3, .n = 715_827_797, .k = 128, .swz = 0, .split = 2 },
-        .{ .name = "split_mn_over_limit_bad", .tile = .t64x128_sg4, .m = 3, .n = 715_827_798, .k = 128, .swz = 0, .split = 2 },
+        .{ .name = "m1_n1_k64_min_ok", .m = 1, .n = 1, .k = 64 },
+        .{ .name = "k65536_max_ok", .m = 1, .n = 1, .k = 65536 },
+        // Crossing 65535 / 65536 threadgroups (bf16 default 64x128_sg4, m>=8192 -> swz=3, two=false)
+        .{ .name = "tgs_65408_ok", .kind = .bf16, .m = 8192, .n = 128 * 511, .k = 64, .v1_out = .float32 },
+        .{ .name = "tgs_65536_ok", .kind = .bf16, .m = 8192, .n = 128 * 512, .k = 64, .v1_out = .float32 },
+        // Exact thread-count boundary (bf16 default 64x128_sg4, swz=3, two=true):
+        // m=192 -> tm=3, g=3; n=715_827_200 -> tn=5_592_400 (divisible by gc=8) -> tg=16_777_200 -> 2_147_481_600 <= maxInt(i32) OK;
+        // n=715_827_201 -> tn=5_592_401 -> padded to 5_592_408 -> tg=16_777_224 -> 2_147_484_672 > maxInt(i32) REFUSED.
+        .{ .name = "threads_at_limit_ok", .kind = .bf16, .m = 192, .n = 715_827_200, .k = 64, .v1_out = .float32 },
+        .{ .name = "threads_over_limit_bad", .kind = .bf16, .m = 192, .n = 715_827_201, .k = 64, .v1_out = .float32 },
+        // Exact split M*N limit (bf16 router n=128, k=2304, m>=1024 -> split=2, mode=1):
+        // 16_777_213 * 128 = 2_147_483_264 <= maxInt(i32)-256 (2_147_483_391) OK;
+        // 16_777_214 * 128 = 2_147_483_392 > 2_147_483_391 REFUSED.
+        .{ .name = "split_mn_at_limit_ok", .kind = .bf16, .m = 16_777_213, .n = 128, .k = 2304, .v1_out = .float32 },
+        .{ .name = "split_mn_over_limit_bad", .kind = .bf16, .m = 16_777_214, .n = 128, .k = 2304, .v1_out = .float32 },
 
         .{ .name = "m0_bad", .m = 0 },
         .{ .name = "n0_bad", .n = 0 },
         .{ .name = "k63_under", .k = 63 },
         .{ .name = "k96_not_mult64", .k = 96 },
         .{ .name = "k65600_over_max", .k = 65600 },
-        .{ .name = "mode2_bad", .mode = 2 },
-        .{ .name = "swz9_over_max", .swz = 9 },
-        .{ .name = "split0_under", .split = 0 },
-        .{ .name = "split17_over_max", .split = 17 },
-        .{ .name = "k_not_div_split", .k = 192, .split = 2 },
-        .{ .name = "k_div_split_not_mult64", .k = 128, .split = 4 },
-        .{ .name = "grid_overflow", .m = 1_000_000, .n = 1_000_000, .k = 256, .swz = 0, .split = 1 },
+        .{ .name = "k_not_div_split", .kind = .bf16, .route = .router_small_m, .m = 16, .n = 128, .k = 256, .v1_out = .float32 },
+        .{ .name = "k_div_split_not_mult64", .route = .dflash_batch, .m = 24, .n = 128, .k = 4160 },
+        .{ .name = "route_kind_mismatch_router", .kind = .int8, .route = .router_small_m, .m = 16, .n = 128, .k = 2304 },
+        .{ .name = "route_kind_mismatch_dflash", .kind = .bf16, .route = .dflash_batch, .m = 24, .n = 2304, .k = 4096, .v1_out = .float32 },
+        .{ .name = "grid_overflow", .m = 1_000_000, .n = 1_000_000, .k = 256 },
         .{ .name = "x_w_dtype_mismatch", .x_dt = .int8, .w_dt = .bfloat16 },
         .{ .name = "i8_missing_scales", .omit_scales = true },
         .{ .name = "i8_bad_xs_len", .xs_len = 63 },
@@ -252,21 +222,26 @@ test "refusal-parity: F4-A GemmMode01 v1-vs-v2 boundary grid" {
         .{ .name = "i8_bad_xs_dtype", .xs_dt = .bfloat16 },
         .{ .name = "i8_bad_ws_dtype", .ws_dt = .float16 },
         // Split-K int8 xs/ws validation (paired with DENSE_SPLITK_REDUCE_CONTRACT)
-        .{ .name = "split_i8_missing_scales", .k = 256, .split = 2, .omit_scales = true },
-        .{ .name = "split_i8_bad_xs_len", .k = 256, .split = 2, .xs_len = 63 },
-        .{ .name = "split_i8_bad_ws_len", .k = 256, .split = 2, .ws_len = 127 },
-        .{ .name = "split_i8_bad_xs_dtype", .k = 256, .split = 2, .xs_dt = .bfloat16 },
-        .{ .name = "split_i8_bad_ws_dtype", .k = 256, .split = 2, .ws_dt = .float16 },
+        .{ .name = "split_i8_missing_scales", .m = 16, .n = 1024, .k = 2304, .omit_scales = true },
+        .{ .name = "split_i8_bad_xs_len", .m = 16, .n = 1024, .k = 2304, .xs_len = 15 },
+        .{ .name = "split_i8_bad_ws_len", .m = 16, .n = 1024, .k = 2304, .ws_len = 1023 },
+        .{ .name = "split_i8_bad_xs_dtype", .m = 16, .n = 1024, .k = 2304, .xs_dt = .bfloat16 },
+        .{ .name = "split_i8_bad_ws_dtype", .m = 16, .n = 1024, .k = 2304, .ws_dt = .float16 },
 
-        // Named stricter v2 refusals (zero-caller dropped variants + byte-offset alignment + bf16 extra scales)
-        .{ .name = "drop_bf16_bf16_out", .kind = .bf16, .tile = .t64x128_sg4, .v1_out = .bfloat16 },
-        .{ .name = "drop_bf16_f16_out", .kind = .bf16, .tile = .t64x128_sg4, .v1_out = .float16 },
-        .{ .name = "drop_bf16_128x64_f32", .kind = .bf16, .tile = .t128x64_sg8, .v1_out = .float32 },
-        .{ .name = "drop_bf16_32x32_unsplit", .kind = .bf16, .tile = .t32x32_sg4, .v1_out = .float32 },
-        .{ .name = "drop_i8_256x64_sp", .tile = .t256x64_sg8, .k = 256, .split = 2 },
-        .{ .name = "drop_i8_64x128_sg8_sp", .tile = .t64x128_sg8, .k = 256, .split = 2 },
-        .{ .name = "drop_i8_128x256_sp", .tile = .t128x256_sg16, .k = 256, .split = 2 },
-        .{ .name = "bf16_extra_scales_refused", .kind = .bf16, .tile = .t64x128_sg4, .v1_out = .float32, .pass_scales_on_bf16 = true },
+        // Named stricter v2 refusals: zero-caller GLM rows (`tune.zig:75-124`, `:135-136`, `:147-148`),
+        // dropped `no_dead_tg` setting, bf16 non-f32 outputs, bf16 extra scales, and alignment.
+        .{ .name = "drop_glm_bf16_qa_256x64", .kind = .bf16, .m = 8192, .n = 2048, .k = 6144, .v1_out = .float32 },
+        .{ .name = "drop_glm_bf16_qb_128x256", .kind = .bf16, .m = 2048, .n = 16384, .k = 2048, .v1_out = .float32 },
+        .{ .name = "drop_glm_bf16_kva_128x128_sg16", .kind = .bf16, .m = 2048, .n = 576, .k = 6144, .v1_out = .float32 },
+        .{ .name = "drop_glm_bf16_wk_256x128_sp4", .kind = .bf16, .m = 4096, .n = 128, .k = 6144, .v1_out = .float32 },
+        .{ .name = "drop_glm_bf16_dn_128x128_sp2", .kind = .bf16, .m = 1024, .n = 6144, .k = 12288, .v1_out = .float32 },
+        .{ .name = "drop_glm_i8_kva_256x128_sp4", .kind = .int8, .m = 1024, .n = 576, .k = 6144, .v1_out = .bfloat16 },
+        .{ .name = "drop_glm_i8_kva_128x128_sg16", .kind = .int8, .m = 2048, .n = 576, .k = 6144, .v1_out = .bfloat16 },
+        .{ .name = "drop_glm_i8_wk_128x128_sp2", .kind = .int8, .m = 8192, .n = 128, .k = 6144, .v1_out = .bfloat16 },
+        .{ .name = "drop_no_dead_tg_grid_diff", .kind = .bf16, .m = 192, .n = 715_827_201, .k = 64, .v1_no_dead_tg = true, .v1_out = .float32 },
+        .{ .name = "drop_bf16_bf16_out", .kind = .bf16, .m = 64, .n = 128, .k = 2304, .v1_out = .bfloat16 },
+        .{ .name = "drop_bf16_f16_out", .kind = .bf16, .m = 64, .n = 128, .k = 2304, .v1_out = .float16 },
+        .{ .name = "bf16_extra_scales_refused", .kind = .bf16, .m = 64, .n = 128, .k = 2304, .v1_out = .float32, .pass_scales_on_bf16 = true },
         .{ .name = "v2_xs_unaligned_2b", .xs_offset = 2 },
     };
 
@@ -285,13 +260,17 @@ test "refusal-parity: F4-A GemmMode01 v1-vs-v2 boundary grid" {
     }
 
     const allowed = [_]rg.AllowedDiff{
-        .{ .name = "drop_bf16_bf16_out", .v1_ok = true, .v2_ok = false, .reason = "zero-caller bf16->bf16 dropped under Option B (router uses f32 only)" },
-        .{ .name = "drop_bf16_f16_out", .v1_ok = true, .v2_ok = false, .reason = "zero-caller bf16->f16 dropped under Option B (router uses f32 only)" },
-        .{ .name = "drop_bf16_128x64_f32", .v1_ok = true, .v2_ok = false, .reason = "zero-caller bf16 128x64 tile dropped under Option B" },
-        .{ .name = "drop_bf16_32x32_unsplit", .v1_ok = true, .v2_ok = false, .reason = "zero-caller bf16 32x32 unsplit dropped (router_small_m uses split=9 only)" },
-        .{ .name = "drop_i8_256x64_sp", .v1_ok = true, .v2_ok = false, .reason = "zero-caller int8 256x64 split-K dropped (tune.rows never splits 256x64)" },
-        .{ .name = "drop_i8_64x128_sg8_sp", .v1_ok = true, .v2_ok = false, .reason = "zero-caller int8 64x128_sg8 split-K dropped (tune.rows default is split=1)" },
-        .{ .name = "drop_i8_128x256_sp", .v1_ok = true, .v2_ok = false, .reason = "zero-caller int8 128x256 split-K dropped (tune.rows never splits 128x256)" },
+        .{ .name = "drop_glm_bf16_qa_256x64", .v1_ok = true, .v2_ok = false, .reason = "zero-caller GLM bf16 tune.zig:78 dropped (v1 stays in tag v1.0.1)" },
+        .{ .name = "drop_glm_bf16_qb_128x256", .v1_ok = true, .v2_ok = false, .reason = "zero-caller GLM bf16 tune.zig:81 dropped (v1 stays in tag v1.0.1)" },
+        .{ .name = "drop_glm_bf16_kva_128x128_sg16", .v1_ok = true, .v2_ok = false, .reason = "zero-caller GLM bf16 tune.zig:86 dropped (v1 stays in tag v1.0.1)" },
+        .{ .name = "drop_glm_bf16_wk_256x128_sp4", .v1_ok = true, .v2_ok = false, .reason = "zero-caller GLM bf16 tune.zig:97 dropped (v1 stays in tag v1.0.1)" },
+        .{ .name = "drop_glm_bf16_dn_128x128_sp2", .v1_ok = true, .v2_ok = false, .reason = "zero-caller GLM bf16 tune.zig:115 dropped (v1 stays in tag v1.0.1)" },
+        .{ .name = "drop_glm_i8_kva_256x128_sp4", .v1_ok = true, .v2_ok = false, .reason = "zero-caller GLM int8 tune.zig:135 256x128_sp dropped (v1 stays in tag v1.0.1)" },
+        .{ .name = "drop_glm_i8_kva_128x128_sg16", .v1_ok = true, .v2_ok = false, .reason = "zero-caller GLM int8 tune.zig:136 128x128_sg16 dropped (v1 stays in tag v1.0.1)" },
+        .{ .name = "drop_glm_i8_wk_128x128_sp2", .v1_ok = true, .v2_ok = false, .reason = "zero-caller GLM int8 tune.zig:148 128x128_sp dropped (v1 stays in tag v1.0.1)" },
+        .{ .name = "drop_no_dead_tg_grid_diff", .v1_ok = true, .v2_ok = false, .reason = "no_dead_tg dropped from v2 (no served engine/plugin sets TNX_GEMM_NO_DEAD_TG)" },
+        .{ .name = "drop_bf16_bf16_out", .v1_ok = true, .v2_ok = false, .reason = "zero-caller bf16->bf16 dropped (router uses f32 only)" },
+        .{ .name = "drop_bf16_f16_out", .v1_ok = true, .v2_ok = false, .reason = "zero-caller bf16->f16 dropped (router uses f32 only)" },
         .{ .name = "bf16_extra_scales_refused", .v1_ok = true, .v2_ok = false, .reason = "v2 stricter: refuses non-null xs/ws on bf16 calls (v1 ignores them)" },
         .{ .name = "v2_xs_unaligned_2b", .v1_ok = true, .v2_ok = false, .reason = "v2 stricter: enforces 4-byte f32 buffer offset alignment" },
     };
@@ -304,11 +283,11 @@ test "refusal-parity: F4-A rf_dispatch fc_pipeline mismatch and cache-miss refus
     var dummy_raw: u8 = 0;
     var dummy_storage: [16]u8 = @splat(0);
 
-    const meta: rf.GemmMode01Meta = .{ .tile = .t64x128_sg4 };
-    const ridx = rf.lookupRowIndex(true, .t64x128_sg4, false, .bfloat16).?;
+    const cfg_right = rules.rfConfigFor("applegpu_g17d", .int8, 64, 2048, 256, .default).?;
+    const ridx = rf.lookupRowIndex(true, rf.tileFromConfig(cfg_right).?, false, .bfloat16).?;
     const bundle = rf.GEMM_MODE01_TABLE[ridx].bundle;
-    const fc_wrong_n = try rf.makeGemmMode01FnConstants(4096, 256, meta);
-    const fc_right_n = try rf.makeGemmMode01FnConstants(2048, 256, meta);
+    const fc_wrong_n = try rf.makeGemmMode01FnConstants(4096, 256, cfg_right);
+    const fc_right_n = try rf.makeGemmMode01FnConstants(2048, 256, cfg_right);
 
     const pso_wrong_n: qs.Pipeline = .{
         .vt = &dummy_vt,
@@ -347,7 +326,6 @@ test "refusal-parity: F4-A rf_dispatch fc_pipeline mismatch and cache-miss refus
         .xs = try qs.Tensor.initContiguous(@ptrFromInt(0x3000), 0, &dummy_storage, &.{64}, .float32),
         .ws = try qs.Tensor.initContiguous(@ptrFromInt(0x4000), 0, &dummy_storage, &.{2048}, .float32),
         .y = try qs.Tensor.initContiguous(@ptrFromInt(0x5000), 0, &dummy_storage, &.{ 64, 2048 }, .bfloat16),
-        .meta = meta,
     };
 
     try std.testing.expectError(error.FnConstParamMismatch, rf.encodeGemmMode01WithPso(&enc, pso_wrong_n, spec));

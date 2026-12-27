@@ -80,6 +80,7 @@ pub const pack = struct {
 /// quantizer, the R, B and B/R folds, the arm list), and their float64 study with planted controls (src/w8a8/).
 pub const w8a8_block_f64 = @import("w8a8_block_f64");
 pub const dense_rf_v1_refusal = @import("dense_rf_v1_refusal.zig");
+pub const dense_rf_rules = @import("dense_rf_rules.zig");
 /// MLX's fused NAX GEMM at a tile of the caller's, with MLX's words (src/mlx_gemm/).
 pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
 /// The 32-column GEMM (src/narrow/).
@@ -152,7 +153,7 @@ pub fn machine() []const u8 {
 
 /// The config `gemmI8` / `gemmBf16` take for this machine and shape.
 pub fn configFor(kind: Kind, m: c_int, n: c_int, k: c_int) Config {
-    return tune.pick(&tune.rows, machine(), kind, m, n, k);
+    return dense_rf_rules.rfConfigFor(machine(), kind, m, n, k, .default).?;
 }
 
 /// y[M, N] = T(float(sum_k xq[m, k] * wq[n, k]) * xs[m] * ws[n]): `xq` int8 [M, K], `xs` f32 [M], `wq` int8 [N, K],
@@ -199,17 +200,7 @@ fn mlxArrayToRfDesc(arr: mlx.mlx_array, buf: *[8]i32) dense_rf_v1_refusal.ArrayD
 }
 
 fn toRfCfg(cfg: Config) dense_rf_v1_refusal.GemmConfig {
-    return .{
-        .mode = @intCast(cfg.mode),
-        .fold = @intCast(cfg.fold),
-        .bm = @intCast(cfg.bm),
-        .bn = @intCast(cfg.bn),
-        .nsg = @intCast(cfg.nsg),
-        .bk = @intCast(cfg.bk),
-        .swz = @intCast(cfg.swz),
-        .two = cfg.two,
-        .split = @intCast(cfg.split),
-    };
+    return dense_rf_rules.toRefusalConfig(cfg);
 }
 
 /// Why `gemmWith` refuses a call, or null when it takes it.

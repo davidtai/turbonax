@@ -364,6 +364,12 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
+    const dense_rf_rules_mod = b.createModule(.{
+        .root_source_file = b.path("src/dense_rf_rules.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod }},
+    });
     const dense_int8_mod = b.addModule("turbonax_dense_int8", .{
         .root_source_file = b.path("groups/dense_int8/src/root.zig"),
         .target = target,
@@ -373,6 +379,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
+            .{ .name = "dense_rf_rules", .module = dense_rf_rules_mod },
         },
     });
     const pack_mod = b.addModule("turbonax_pack", .{
@@ -449,6 +456,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         .{ "sign_lut", sign_lut_mod },
         .{ "fc_pipeline", fc_pipeline_mod },
+        .{ "dense_rf_rules", dense_rf_rules_mod },
         .{ "hint8_format", hint8_format_mod },
         .{ "w8a8_block_f64", w8a8_block_f64_mod },
         .{ "retrofit", retrofit_mod },
@@ -705,11 +713,6 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_f5a_refusal.step);
     step.dependOn(&run_f5a_refusal.step);
 
-    const f4_rf_v1_refusal_mod = b.createModule(.{
-        .root_source_file = b.path("src/dense_rf_v1_refusal.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
     const f4_rf_refusal_parity_mod = b.createModule(.{
         .root_source_file = b.path("tests/f4_rf_refusal_parity_test.zig"),
         .target = target,
@@ -717,7 +720,6 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "refusal_grid", .module = refusal_grid_mod },
-            .{ .name = "dense_rf_v1_refusal", .module = f4_rf_v1_refusal_mod },
             .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
         },
     });
@@ -1321,11 +1323,6 @@ pub fn build(b: *std.Build) void {
     run_dense_int8_gpu.has_side_effects = true;
     gpu_dense_int8_gate_step.dependOn(&run_dense_int8_gpu.step);
 
-    const f4_rf_tune_mod = b.createModule(.{
-        .root_source_file = b.path("src/tune.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
     const f4_rf_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_f4_rf_gate.zig"),
         .target = target,
@@ -1335,7 +1332,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
             .{ .name = "microbench_core", .module = mb_core_mod },
-            .{ .name = "tune", .module = f4_rf_tune_mod },
         },
     });
     f4_rf_gate_mod.addAnonymousImport("v1_gemm_metal", .{
@@ -1360,7 +1356,7 @@ pub fn build(b: *std.Build) void {
     gpu_f4_rf_compile_step.dependOn(&install_f4_rf_parity.step);
     gpu_f4_rf_compile_step.dependOn(&install_f4_rf_abba.step);
 
-    const gpu_f4_rf_parity_step = b.step("gpu-f4-rf-parity", "Run F4-A dense_int8 RF 16-graph GPU 0-ULP parity + code mutants (no timing)");
+    const gpu_f4_rf_parity_step = b.step("gpu-f4-rf-parity", "Run F4-A dense_int8 RF 30-graph GPU 0-ULP parity + code mutants (no timing)");
     const run_f4_rf_parity = b.addRunArtifact(f4_rf_gpu_parity_test);
     run_f4_rf_parity.has_side_effects = true;
     gpu_f4_rf_parity_step.dependOn(&run_f4_rf_parity.step);
