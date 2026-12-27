@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed Quicksilver Metal 4.0 OpContract dispatchers for all 11 DFlash2 graphs (`groups/dflash2/`).
+//! Fail-closed Quicksilver Metal 4.0 OpContract dispatchers for all 10 DFlash2 graphs (`groups/dflash2/`).
 //!
 //! Mirrors every host refusal and split-K planning rule in v1 `dflash2.zig`:
 //!   - `planAttnSplits(total_keys, splits_cfg)` matches `computeSplitsAndKps` line-for-line
@@ -62,7 +62,6 @@ comptime {
     assertParamsAbiMatches(KvNormRopeParams, graphs.graph_dflash2_kv_norm_rope_bf16.single);
     assertParamsAbiMatches(KvNormRopeRingParams, graphs.graph_dflash2_kv_norm_rope_ring_bf16.single);
     assertParamsAbiMatches(AttnPartParams, graphs.graph_dflash2_attn_part_bf16.single);
-    assertParamsAbiMatches(AttnPartParams, graphs.graph_dflash2_attn_part_sp_bf16.single);
     assertParamsAbiMatches(EdgesProbsParams, graphs.graph_dflash2_edges_probs_bf16.single);
     assertParamsAbiMatches(ScatterProbsParams, graphs.graph_dflash2_scatter_probs_f32.single);
     assertParamsAbiMatches(SampledSelectParams, graphs.graph_dflash2_sampled_select_bf16.single);
@@ -186,11 +185,6 @@ pub const attn_part_bundle: qs.KernelBundle = .{
     .fn_name_z = gen.dflash2_attn_part_bf16_metal_fn,
     .msl_source = gen.dflash2_attn_part_bf16_metal_msl,
     .math_mode = gen.dflash2_attn_part_bf16_metal_math_mode,
-};
-pub const attn_part_sp_bundle: qs.KernelBundle = .{
-    .fn_name_z = gen.dflash2_attn_part_sp_bf16_metal_fn,
-    .msl_source = gen.dflash2_attn_part_sp_bf16_metal_msl,
-    .math_mode = gen.dflash2_attn_part_sp_bf16_metal_math_mode,
 };
 pub const attn_merge_bundle: qs.KernelBundle = .{
     .fn_name_z = gen.dflash2_attn_merge_bf16_metal_fn,
@@ -669,20 +663,15 @@ pub fn encodeSwigluWithPso(enc: *qs.Encoder, pso: qs.Pipeline, b_len: u32, gu: T
     try enc.launchThreadgroups(v.ticket(), .{ (total + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
 }
 
-// ── 5. Split-K Attention Part (L64 + Single-Pass) & Merge (L63) ──
+// ── 5. Split-K Attention Part (L64) & Merge (L63) ──
 
 pub const AttnPartSpec = struct { q_len: u32, cap: u32, splits: u32, is_causal: bool };
 const AttnPartArg = enum { q, kb, vb, k_ctx, v_ctx, meta, part, ml };
-const AttnPartSpArg = enum { q, kb, vb, k_ctx, v_ctx, meta, out };
 const AttnMergeArg = enum { part, ml, out };
 
 const ATTN_PART_CONTRACT = makeDummyContract(AttnPartArg, gen.dflash2_attn_part_bf16_metal_fn, .init(.{
     .q = roArg(.bfloat16), .kb = roArg(.bfloat16), .vb = roArg(.bfloat16), .k_ctx = roArg(.bfloat16),
     .v_ctx = roArg(.bfloat16), .meta = roArg(.int32), .part = woArg(.float32), .ml = woArg(.float32),
-}));
-const ATTN_PART_SP_CONTRACT = makeDummyContract(AttnPartSpArg, gen.dflash2_attn_part_sp_bf16_metal_fn, .init(.{
-    .q = roArg(.bfloat16), .kb = roArg(.bfloat16), .vb = roArg(.bfloat16), .k_ctx = roArg(.bfloat16),
-    .v_ctx = roArg(.bfloat16), .meta = roArg(.int32), .out = woArg(.bfloat16),
 }));
 const ATTN_MERGE_CONTRACT = makeDummyContract(AttnMergeArg, gen.dflash2_attn_merge_bf16_metal_fn, .init(.{
     .part = roArg(.float32), .ml = roArg(.float32), .out = woArg(.bfloat16),
@@ -728,43 +717,6 @@ pub fn encodeAttnPartWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: AttnPartS
     try enc.setTensor(ml, comptime bufSlot(root, "ml"));
     try enc.setValue(AttnPartParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), .{ spec.splits, graphs.SUPPORTED_HKV, 1 }, .{ 256, 1, 1 });
-}
-
-pub fn validateAttnPartSp(spec: AttnPartSpec, q: Tensor, kb: Tensor, vb: Tensor, k_ctx: Tensor, v_ctx: Tensor, meta: Tensor, out: Tensor) Error!void {
-    if (spec.q_len == 0 or spec.q_len > graphs.SUPPORTED_ATTN_MAX_Q_LEN or spec.cap == 0 or !spec.is_causal) return error.InvalidShape;
-    if (spec.splits != 1) return error.InvalidSplits;
-    const hq: usize = graphs.SUPPORTED_HQ;
-    const hkv: usize = graphs.SUPPORTED_HKV;
-    const d: usize = graphs.SUPPORTED_HEAD_DIM;
-    const ql: usize = spec.q_len;
-    const out_bytes = ql * hq * d * 2;
-    try checkBuf(q, .bfloat16, hq * ql * d * 2, 2);
-    try checkBuf(kb, .bfloat16, hkv * ql * d * 2, 8);
-    try checkBuf(vb, .bfloat16, hkv * ql * d * 2, 8);
-    try checkBuf(k_ctx, .bfloat16, hkv * @as(usize, spec.cap) * d * 2, 8);
-    try checkBuf(v_ctx, .bfloat16, hkv * @as(usize, spec.cap) * d * 2, 8);
-    try checkBuf(meta, .int32, 5 * 4, 4);
-    try checkBuf(out, .bfloat16, out_bytes, 2);
-    try checkNoAlias(out, out_bytes, &.{ q, kb, vb, k_ctx, v_ctx, meta });
-}
-
-pub fn encodeAttnPartSpWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: AttnPartSpec, q: Tensor, kb: Tensor, vb: Tensor, k_ctx: Tensor, v_ctx: Tensor, meta: Tensor, out: Tensor) Error!void {
-    try validateAttnPartSp(spec, q, kb, vb, k_ctx, v_ctx, meta, out);
-    try checkPso(pso, attn_part_sp_bundle, 256);
-    const facts: op_contract.Facts(AttnPartSpArg) = .init(.{ .q = q.facts(), .kb = kb.facts(), .vb = vb.facts(), .k_ctx = k_ctx.facts(), .v_ctx = v_ctx.facts(), .meta = meta.facts(), .out = out.facts() });
-    const v = try op_contract.validate(&ATTN_PART_SP_CONTRACT, .metal, &facts, {});
-    const p: AttnPartParams = .{ .q_len = spec.q_len, .is_causal = @intFromBool(spec.is_causal) };
-    const root = graphs.graph_dflash2_attn_part_sp_bf16.single;
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(q, comptime bufSlot(root, "q"));
-    try enc.setTensorReadOnly(kb, comptime bufSlot(root, "kb"));
-    try enc.setTensorReadOnly(vb, comptime bufSlot(root, "vb"));
-    try enc.setTensorReadOnly(k_ctx, comptime bufSlot(root, "k_ctx"));
-    try enc.setTensorReadOnly(v_ctx, comptime bufSlot(root, "v_ctx"));
-    try enc.setTensorReadOnly(meta, comptime bufSlot(root, "meta"));
-    try enc.setTensor(out, comptime bufSlot(root, "out"));
-    try enc.setValue(AttnPartParams, &p, comptime paramsSlot(root));
-    try enc.launchThreadgroups(v.ticket(), .{ 1, graphs.SUPPORTED_HKV, 1 }, .{ 256, 1, 1 });
 }
 
 pub const AttnMergeSpec = struct { splits: u32, rows: u32 };
@@ -1101,7 +1053,6 @@ test "dflash2: fail-closed domain, alignment, and alias checks" {
     try std.testing.expectError(error.InvalidSplits, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 0, .is_causal = true }, q, kb, vb, k_ctx, v_ctx, meta, part, ml));
     try validateAttnMerge(.{ .splits = 1, .rows = 128 }, part, ml, y);
     try std.testing.expectError(error.InvalidSplits, validateAttnMerge(.{ .splits = 0, .rows = 128 }, part, ml, y));
-    try std.testing.expectError(error.InvalidShape, validateAttnPartSp(.{ .q_len = 8, .cap = 64, .splits = 1, .is_causal = false }, q, kb, vb, k_ctx, v_ctx, meta, y));
     try std.testing.expectError(error.UnalignedBuffer, validateAttnPart(.{ .q_len = 8, .cap = 64, .splits = 2, .is_causal = true }, q, kb, vb, dummyTensor(13, 4, 2 * 64 * 128, .bfloat16), v_ctx, meta, part, ml));
 
     const cands = dummyTensor(20, 0, 2 * 7 * 16, .int32);

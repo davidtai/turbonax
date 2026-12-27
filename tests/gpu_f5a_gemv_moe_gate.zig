@@ -828,6 +828,7 @@ test "gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-c
         const ws = try allocZero(&arena, &.{ 1, 128, 1 }, .float32);
         const tiles = try allocZero(&arena, &.{ 1, 4 }, .uint32);
         const tcount = try allocZero(&arena, &.{1}, .uint32);
+        const rmap = try allocZero(&arena, &.{16}, .uint32);
         const y_ok = try allocSentinel(&arena, &.{ 16, 128 }, .bfloat16, 0xA5);
         const y_mut = try allocSentinel(&arena, &.{ 16, 128 }, .bfloat16, 0x5A);
         fillI8Rand(xq, 6800);
@@ -837,12 +838,13 @@ test "gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-c
         const ts = tiles.hostSlice(u32).?;
         ts[0] = 0; ts[1] = 0; ts[2] = 16; ts[3] = 0;
         tcount.hostSlice(u32).?[0] = 1;
-        const sp: pd.MoeCoopSpec = .{ .fg = 256, .mapped = false, .n = 128, .k = 256, .max_tiles = 1, .xs_rows = 16 };
+        for (rmap.hostSlice(u32).?, 0..) |*rv, i| rv.* = @intCast(i);
+        const sp: pd.MoeCoopSpec = .{ .fg = 256, .mapped = true, .n = 128, .k = 256, .max_tiles = 1, .xs_rows = 16 };
         try runOne(&ctx, struct {
-            fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.MoeCoopSpec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor, a6: qs.Tensor) !void {
-                _ = try pd.encodeMoeCoop(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3, a4, a5, null, a6);
+            fn go(enc: *qs.Encoder, c: *qs.Context, s: pd.MoeCoopSpec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor, a6: qs.Tensor, a7: qs.Tensor) !void {
+                _ = try pd.encodeMoeCoop(c.dev, &c.pipelines, enc, s, a0, a1, a2, a3, a4, a5, a6, a7);
             }
-        }.go, .{ &ctx, sp, xq, xs, w, ws, tiles, tcount, y_ok });
+        }.go, .{ &ctx, sp, xq, xs, w, ws, tiles, tcount, rmap, y_ok });
         var fc: qs.FnConstants = .none;
         try fc.putUint32(200, 128);
         try fc.putUint32(201, 256);
@@ -852,10 +854,10 @@ test "gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-c
             "-xs_t[int(idx[1]) * KG + g] * ws_t[int(idx[0]) * KG + g]",
         );
         try runOne(&ctx, struct {
-            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.MoeCoopSpec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor, a6: qs.Tensor) !void {
-                _ = try pd.encodeMoeCoopWithPso(enc, pso, s, a0, a1, a2, a3, a4, a5, null, a6);
+            fn go(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.MoeCoopSpec, a0: qs.Tensor, a1: qs.Tensor, a2: qs.Tensor, a3: qs.Tensor, a4: qs.Tensor, a5: qs.Tensor, a6: qs.Tensor, a7: qs.Tensor) !void {
+                _ = try pd.encodeMoeCoopWithPso(enc, pso, s, a0, a1, a2, a3, a4, a5, a6, a7);
             }
-        }.go, .{ pso_mut, sp, xq, xs, w, ws, tiles, tcount, y_mut });
+        }.go, .{ pso_mut, sp, xq, xs, w, ws, tiles, tcount, rmap, y_mut });
         try expectNotEqualBytes("moe_coop_code_mutant", y_ok, y_mut);
     }
 
@@ -1128,9 +1130,8 @@ test "gpu-f5a-abba: standard -Dmicrobench paired speed gate (14 served/model row
     var gate: harness.SpeedGate = .{};
     const cfg: harness.GateConfig = .{};
 
-    // Rows 1-2: MOE_COOP (`dir` S1 K=2048 N=1024, `map` S2 K=512 N=2048) — Qwen4 MoE prefill shapes
+    // Row 1: MOE_COOP (`map` S2 K=512 N=2048) — Qwen4 MoE prefill shape (dir retired)
     for ([_]struct { label: []const u8, mapped: bool, k: u32, n: u32, seed: u64 }{
-        .{ .label = "01_moe_coop_dir_s1_k2048_n1024_bf16", .mapped = false, .k = 2048, .n = 1024, .seed = 9100 },
         .{ .label = "02_moe_coop_map_s2_k512_n2048_bf16", .mapped = true, .k = 512, .n = 2048, .seed = 9120 },
     }) |row| {
         try arena.reset();

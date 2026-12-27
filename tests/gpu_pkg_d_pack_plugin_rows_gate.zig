@@ -1282,7 +1282,7 @@ fn runHcUpMixPrefillFromHDbRule7(
         .norm_w = norm_w,
         .inv_rms = inv_rms,
         .mixed = mix_v2.view,
-        .variant = .bn32_swz0,
+        .variant = .bn128_swz1,
     };
     {
         var cb = try ctx.beginCommandBuffer(false);
@@ -1312,7 +1312,7 @@ fn runHcUpMixPrefillFromHDbRule7(
         .{ .name = "UP_EXP2", .value = .{ .int = 0 } },
         .{ .name = "UP_VEC4", .value = .{ .int = 0 } },
     };
-    const math_mode = try servedMathModeChecked("tnx_hc_up_mix_prefill_from_h_db", fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_math_mode);
+    const math_mode = try servedMathModeChecked("tnx_hc_up_mix_prefill_from_h_db", fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_math_mode);
     var v1 = try compileV1(allocator, ctx, "tnx_hc_up_mix_prefill_from_h_db", math_mode, &.{ "act_q", "act_s", "up_q", "up_s", "h_cur", "norm_w", "inv_rms" }, &.{"mixed"}, v1_hc_src, hdr, &ins, &outs, &targs);
     defer v1.deinit(allocator);
 
@@ -3692,12 +3692,12 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
                 .norm_w = norm_w,
                 .inv_rms = inv_rms,
                 .mixed = mix_ref.view,
-                .variant = .bn32_swz0,
+                .variant = .bn128_swz1,
             });
             enc.end();
             _ = try cb.commitAndWait();
         }
-        const root = hc.graphs.graph_hc_up_mix_prefill_from_h_bn32_swz0.single;
+        const root = hc.graphs.graph_hc_up_mix_prefill_from_h_bn128_swz1.single;
         const Ctx6 = struct { aq: qs.Tensor, as: qs.Tensor, uq: qs.Tensor, us: qs.Tensor, hc: qs.Tensor, nw: qs.Tensor, ir: qs.Tensor, mx: qs.Tensor, swap: bool };
         const disp = struct {
             fn f(c: *qs.Context, pso: qs.Pipeline, x: Ctx6) !void {
@@ -3711,7 +3711,7 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
                     .inv_rms = x.ir.facts(),
                     .mixed = x.mx.facts(),
                 });
-                const ticket = (try qs.op_contract.validate(&hc.up_mix_prefill.HC_UP_MIX_PREFILL_CONTRACT, .metal, &facts, .bn32_swz0)).ticket();
+                const ticket = (try qs.op_contract.validate(&hc.up_mix_prefill.HC_UP_MIX_PREFILL_CONTRACT, .metal, &facts, .bn128_swz1)).ticket();
                 var cb = try c.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
                 try enc.bindPipeline(ticket, pso);
@@ -3725,15 +3725,15 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
                 try enc.setTensor(x.mx, comptime hc.common.bufSlot(root, "mixed"));
                 const prm: hc.graphs.HcUpMixPrefillParams = .{ .m_rows = m_rows };
                 try enc.setValue(hc.graphs.HcUpMixPrefillParams, &prm, comptime hc.common.paramsSlot(root));
-                try enc.launchThreadgroups(ticket, .{ 64, 2, 1 }, .{ 128, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ 16, 2, 1 }, .{ 128, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
         }.f;
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_fn,
-            .msl_source = fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_msl,
-            .math_mode = try servedMathModeChecked("tnx_hc_up_mix_prefill_from_h_db", fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_math_mode),
+            .fn_name_z = fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_fn,
+            .msl_source = fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_msl,
+            .math_mode = try servedMathModeChecked("tnx_hc_up_mix_prefill_from_h_db", fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_math_mode),
         });
         try disp(&ctx, pso, .{ .aq = act_q, .as = act_s, .uq = up_q, .us = up_s, .hc = h_cur, .nw = norm_w, .ir = inv_rms, .mx = mix_m.view, .swap = true });
         try std.testing.expect((try harness.assertGuardedEqualAndUntouched(mix_ref, mix_m, "c06.swap")) > 0);
@@ -3742,9 +3742,9 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             allocator,
             &ctx,
             "c06_drop_last_row",
-            fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_fn,
-            fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_msl,
-            try servedMathModeChecked("tnx_hc_up_mix_prefill_from_h_db", fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_math_mode),
+            fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_fn,
+            fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_msl,
+            try servedMathModeChecked("tnx_hc_up_mix_prefill_from_h_db", fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_math_mode),
             "if (m0 >= M || d0 >= HIDDEN) return;",
             "if (m0 + BM >= M || d0 >= HIDDEN) return;",
             mix_ref,
@@ -3758,14 +3758,14 @@ test "gpu-pkg-d-parity: per-core swapped-slot and dropped-last-row/col mutants a
             allocator,
             &ctx,
             "c06_drop_last_cols",
-            fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_fn,
-            fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_msl,
-            try servedMathModeChecked("tnx_hc_up_mix_prefill_from_h_db", fusion_gen.hc_up_mix_prefill_from_h_bn32_swz0_metal_math_mode),
+            fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_fn,
+            fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_msl,
+            try servedMathModeChecked("tnx_hc_up_mix_prefill_from_h_db", fusion_gen.hc_up_mix_prefill_from_h_bn128_swz1_metal_math_mode),
             "if (m0 >= M || d0 >= HIDDEN) return;",
             "if (m0 >= M || d0 + BN >= HIDDEN) return;",
             mix_ref,
             mix_m,
-            m_rows * 32,
+            m_rows * 128,
             .{ .aq = act_q, .as = act_s, .uq = up_q, .us = up_s, .hc = h_cur, .nw = norm_w, .ir = inv_rms, .mx = mix_m.view, .swap = false },
             disp,
         );

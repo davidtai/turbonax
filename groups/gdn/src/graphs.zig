@@ -1578,106 +1578,8 @@ pub const graph_gdn_verify_1disp_split4_tl8_bf16 =
     makeV1dSplit4Graph("gdn_verify_1disp_split4_tl8_bf16", &node_gdn_v1d_split4_bf16_tl8_loader, 8, VERIFY_1DISP_SPLIT4_TL8_SMEM_BYTES);
 
 // ============================================================================
-// 9. Runtime-Shape GDN Generic Cores (`norm_gate_quant_generic`, `bf16_norm_gate`, `chunk_inplace`)
+// 9. Runtime-Shape GDN Generic Cores (`bf16_norm_gate`, `chunk_inplace`)
 // ============================================================================
-
-pub const node_gdn_ngq_generic_loader: tree.KernelNode = tree.KernelNode.init(
-    "gdn_ngq_generic_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_NGQ,
-        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            roBuf("y_in", VT_BF16),
-            roBuf("z_buf", VT_BF16),
-            roBuf("norm_w", VT_BF16),
-        },
-        .needs_context = ROW_COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = SUPPORTED_FWHT_BLOCK,
-        .cpp_symbol = "GdnNormGateQuantGenericBf16Loader",
-        .cpp_header = "gdn/gdn_norm_gate_quant_generic_core.qkh.hpp",
-    },
-    refStub("gdn_ngq_generic_loader"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
-
-pub const node_gdn_ngq_generic_store: tree.KernelNode = tree.KernelNode.init(
-    "gdn_ngq_generic_store",
-    .{
-        .role = .hook_epilogue,
-        .in_arity = 1,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILES_NGQ,
-        .type_pairs = &.{.{ .in = VT_F32, .out = VT_I8 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            woBuf("q_out", VT_I8),
-            woBuf("s_out", VT_F32),
-        },
-        .needs_context = ROW_COL_CONTEXT,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = SUPPORTED_FWHT_BLOCK,
-        .cpp_symbol = "GdnNormGateQuantGenericI8Store",
-        .cpp_header = "gdn/gdn_norm_gate_quant_generic_core.qkh.hpp",
-    },
-    refStub("gdn_ngq_generic_store"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
-
-pub const graph_gdn_norm_gate_quant_generic_bf16: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "gdn_norm_gate_quant_generic_bf16",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILES_NGQ,
-                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &.{
-                    .{ .name = "hv", .spec = .scalar_u32, .required = true },
-                    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
-                    .{ .name = "z_stride", .spec = .scalar_u32, .required = true },
-                    .{ .name = "z_off", .spec = .scalar_u32, .required = true },
-                    .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
-                    .{ .name = "floor_s", .spec = .scalar_f32, .required = true },
-                },
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = SUPPORTED_FWHT_BLOCK,
-                .cpp_symbol = "GdnNormGateQuantGenericCore",
-                .cpp_header = "gdn/gdn_norm_gate_quant_generic_core.qkh.hpp",
-            },
-            ROOT_OPERAND_CONSTRAINTS,
-            0,
-            refStub("gdn_norm_gate_quant_generic_core"),
-            METAL_ONLY_BACKEND,
-            .{
-                .in = &node_gdn_ngq_generic_loader,
-                .store = &node_gdn_ngq_generic_store,
-            },
-            makeMapSlots(&TILES_NGQ, VT_BF16, VT_I8),
-        ),
-    },
-};
 
 pub const node_gdn_bf16_norm_gate_loader: tree.KernelNode = tree.KernelNode.init(
     "gdn_bf16_norm_gate_loader",
@@ -2064,7 +1966,6 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_verify_1disp_split4_tl6_bf16 },
     .{ .graph = graph_gdn_verify_1disp_split4_tl7_bf16 },
     .{ .graph = graph_gdn_verify_1disp_split4_tl8_bf16 },
-    .{ .graph = graph_gdn_norm_gate_quant_generic_bf16 },
     .{ .graph = graph_gdn_bf16_norm_gate_bf16 },
     .{ .graph = graph_gdn_chunk_inplace_bf16, .unserved_math_mode = "fast" },
 };
@@ -2074,8 +1975,6 @@ pub const RotAndAbParams = params.HostParamsType(graph_gdn_rot_and_ab_2048_32_bf
 pub const NormGateQuantParams = params.HostParamsType(graph_gdn_norm_gate_quant_prefill_rps1_bf16.single);
 
 pub const WyPrepParams = params.HostParamsType(graph_gdn_wy_prep_v6_bf16.single);
-
-pub const NormGateQuantGenericParams = params.HostParamsType(graph_gdn_norm_gate_quant_generic_bf16.single);
 
 pub const Bf16GdnNormGateParams = params.HostParamsType(graph_gdn_bf16_norm_gate_bf16.single);
 
@@ -2107,8 +2006,6 @@ comptime {
             @sizeOf(WyStateOutParams)
         else if (std.mem.eql(u8, rid, "gdn_norm_gate_rot_bf16"))
             @sizeOf(NormGateRotParams)
-        else if (std.mem.eql(u8, rid, "gdn_norm_gate_quant_generic_bf16"))
-            @sizeOf(NormGateQuantGenericParams)
         else if (std.mem.eql(u8, rid, "gdn_bf16_norm_gate_bf16"))
             @sizeOf(Bf16GdnNormGateParams)
         else if (std.mem.eql(u8, rid, "gdn_chunk_inplace_bf16"))
