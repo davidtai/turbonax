@@ -1,6 +1,6 @@
 # mlx_gemm_nt_core
 
-`MlxGemmNtCore` is the MLX-exact NAX NT matrix multiply core ported from `src/mlx_gemm/mlx_gemm_{loop,nt}.metal`. It computes `y [M, N] (f32) = a [M, K] (TA) . b [N, K]^T (TB)` with MMA dtype `T` (`bf16`, `f16`, or `f32`), optional BK-block accumulation (`KBLK`), and post-loop accumulator rounding to `out_round_mode` (`f32`, `bf16`, or `f16`) widened back to `f32`. It targets DeepSeek-V4.1's router GEMM (`N = 384, K = 5120`) and `wo_a` group GEMM (`N = 1024, K = 4096`).
+`MlxGemmNtCore` is the MLX-exact NAX NT matrix multiply core ported from v1's `mlx_gemm_{loop,nt}.metal`. It computes `y [M, N] (f32) = a [M, K] (TA) . b [N, K]^T (TB)` with MMA dtype `T` (`bf16`, `f16`, or `f32`), optional BK-block accumulation (`KBLK`), and post-loop accumulator rounding to `out_round_mode` (`f32`, `bf16`, or `f16`) widened back to `f32`. It targets DeepSeek-V4.1's router GEMM (`N = 384, K = 5120`) and `wo_a` group GEMM (`N = 1024, K = 4096`).
 
 ## Graph
 
@@ -47,7 +47,7 @@ flowchart LR
 ## Exactness
 
 - Math mode: `mlx_safe`.
-- Matches MLX v0.32.3 `steel_gemm_fused_nax.h` `nt` tile order (`SK = 32`, `16x32x16` NAX MMA), with optional BK-256 blocked accumulation (`KBLK = true`) and post-loop `static_cast<OUT_R>` widened to `f32` — bit-identical to `src/mlx_gemm/mlx_gemm_{loop,nt}.metal`.
+- Matches MLX v0.32.3 `steel_gemm_fused_nax.h` `nt` tile order (`SK = 32`, `16x32x16` NAX MMA), with optional BK-256 blocked accumulation (`KBLK = true`) and post-loop `static_cast<OUT_R>` widened to `f32` — bit-identical to v1's `mlx_gemm_{loop,nt}.metal`.
 
 ## Limits
 

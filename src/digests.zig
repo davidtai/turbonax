@@ -78,14 +78,9 @@ const MlxClassEntry = struct {
 /// Single-owner classification table across BOTH `src/` and `groups/`.
 /// Any `.metal` or `.qkh.hpp` file naming MLX code/concepts must be classified here.
 const mlx_classification_table = [_]MlxClassEntry{
-    // MLX-derived files under src/ (7 files)
-    .{ .path = "src/mlx_gemm/mlx_gemm_loop.metal", .class = .mlx_derived },
-    .{ .path = "src/mlx_gemm/mlx_gemm_nt.metal", .class = .mlx_derived },
+    // MLX-derived files under src/ (2 files)
     .{ .path = "src/attention/nax_attention.metal", .class = .mlx_derived },
     .{ .path = "src/attention/nax_tiles.metal", .class = .mlx_derived },
-    .{ .path = "src/gather/gather_qmm_nax_header.metal", .class = .mlx_derived },
-    .{ .path = "src/gather/gather_qmm_nax_mapped_header.metal", .class = .mlx_derived },
-    .{ .path = "src/gather/gather_qmm_nax_staged_header.metal", .class = .mlx_derived },
     // MLX-derived files under groups/ (9 files)
     .{ .path = "groups/attn/kernels/attn_dense_nax_256q8_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/attn/kernels/attn_dense_nax_core.qkh.hpp", .class = .mlx_derived },
@@ -101,11 +96,6 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "src/attention/nax_attention_entry.metal", .class = .original_matches_order },
     .{ .path = "src/attention/qsa.metal", .class = .original_matches_order },
     .{ .path = "src/dit/int8_attn.metal", .class = .original_matches_order },
-    .{ .path = "src/gather/gather_qmm_nax.metal", .class = .original_matches_order },
-    .{ .path = "src/gather/gather_qmm_nax_mapped.metal", .class = .original_matches_order },
-    .{ .path = "src/gather/gather_qmm_nax_scan.metal", .class = .original_matches_order },
-    .{ .path = "src/gather/gather_qmm_nax_staged.metal", .class = .original_matches_order },
-    .{ .path = "src/gather/swiglu_ref.metal", .class = .original_matches_order },
     .{ .path = "src/hint4l/moe.metal", .class = .original_matches_order },
     .{ .path = "src/kernels/gemm.metal", .class = .original_matches_order },
     .{ .path = "src/qwen4/q4_gemv.metal", .class = .original_matches_order },
@@ -253,7 +243,7 @@ test "src/ and groups/ kernels obey single MLX attribution classification table"
     // Red-first mutant 1: removing the Apple Inc. MIT header from a classified mlx_derived file fails per-file.
     try std.testing.expectError(
         error.MissingMlxAttributionHeader,
-        checkKernelMlxAttribution("src/mlx_gemm/mlx_gemm_nt.metal", "kernel void k() {}\n", notice),
+        checkKernelMlxAttribution("src/attention/nax_attention.metal", "kernel void k() {}\n", notice),
     );
     try std.testing.expectError(
         error.MissingMlxAttributionHeader,
