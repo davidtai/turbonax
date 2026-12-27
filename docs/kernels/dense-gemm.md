@@ -2,6 +2,8 @@
 
 [Kernel catalog](README.md) · [Scale layouts](../README.md#scale-layouts) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
+> **v1 paths:** paths that start with `src/`, and the tests in them, are v1. They are on tag `v1.0.0`, not on `main`. The [kernel catalog](README.md) lists the kernel groups on `main`.
+
 ## What problem it solves
 
 A linear layer at prefill width multiplies many activation rows by one weight, and the matrix units do this work. The

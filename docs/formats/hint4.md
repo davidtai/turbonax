@@ -5,6 +5,8 @@
 Date: 2026-12-08. Source: TurboNAX `main` at 563004a for the format and the kernels, and this repository's
 [`tools/quantize/`](../../tools/quantize/README.md) for the quantizer. "We" are the TurboNAX maintainers.
 
+> **v1 paths:** paths that start with `src/`, and the tests in them, are v1. They are on tag `v1.0.0`, not on `main`. The [kernel catalog](../kernels/README.md) lists the kernel groups on `main`.
+
 ## Summary
 
 HINT4 stands for Hadamard int4 with a lookup table. It is a family of three weight formats, HINT4M, HINT4L and HINT4XL

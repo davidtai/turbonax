@@ -2,6 +2,8 @@
 
 [Kernel catalog](README.md) · [HINT4 modes](modes.md#hint4-expert-pipeline) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
+> **v1 paths:** paths that start with `src/`, and the tests in them, are v1. They are on tag `v1.0.0`, not on `main`. The [kernel catalog](README.md) lists the kernel groups on `main`.
+
 ## What problem it solves
 
 In a large MoE model, the expert weights are most of the bytes. Storing them in 4 bits instead of 8 roughly halves the

@@ -154,4 +154,4 @@ These files support several families.
 
 ## Maintaining this catalog
 
-When adding a source, link it here and update the digest list (`src/digests.txt` on `v1.0.0`). When adding a specialization, record the family, selector, input layout, output contract and a test that actually reaches the branch. Keep benchmark claims tied to a named workload and configuration. See the [research report](../paper/README.md) for measured results.
+When adding a source, link it here and add its `.md` page beside it. When adding a specialization, record the family, selector, input layout, output contract and a test that actually reaches the branch. Keep benchmark claims tied to a named workload and configuration. See the [research report](../paper/README.md) for measured results.

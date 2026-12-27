@@ -5,6 +5,8 @@
 The arithmetic and dispatch tables follow [TurboNAX 6f4bd68](https://github.com/davidtai/turbonax/commit/6f4bd6857d694e8d254c5226c093a8c663e118f4).
 Historical measurements refer to the revisions named alongside them. See the [mode reference](kernels/modes.md).
 
+> **v1 paths:** paths that start with `src/`, and the tests in them, are v1. They are on tag `v1.0.0`, not on `main`. The [kernel catalog](kernels/README.md) lists the kernel groups on `main`.
+
 ## Summary
 
 A mixture-of-experts (MoE) layer adds the outputs of several experts into each token's row. TurboNAX's prefill kernels
@@ -122,7 +124,7 @@ that two runs of mode 5 give the same bits. It covers both Stage-2 kernels, with
 with weights scaled by 200 so that values of 32 and more occur. The prewarm test builds the mode-2 kernels but does
 not check their output (`hint8_moe_fused.zig`).
 
-The following are not tested in this repository. Mode 1 and mode 4 have no output test. No test compares outputs
+The v1 suite does not test the following. Mode 1 and mode 4 have no output test. No test compares outputs
 across batch sizes or machines. The mode-5 test is a `test` block inside `hint8_moe_fused.zig`, and `src/tests.zig`
 does not call it, so the suite binary (`zig build suite`) does not run it.
 

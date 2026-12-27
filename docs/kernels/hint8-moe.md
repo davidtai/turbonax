@@ -2,6 +2,8 @@
 
 [Kernel catalog](README.md) · [HINT8 modes](modes.md#hint8-expert-pipeline) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
+> **v1 paths:** paths that start with `src/`, and the tests in them, are v1. They are on tag `v1.0.0`, not on `main`. The [kernel catalog](README.md) lists the kernel groups on `main`.
+
 These kernels were written
 for Qwen4-35B-A3B (`src/qwen4/`), but their shapes are template arguments.
 

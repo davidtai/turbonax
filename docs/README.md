@@ -87,8 +87,8 @@ A model layer runs as follows. The kernel that produces an activation rotates it
 epilogue or a MoE Stage 1, which is a MoE layer's gate-and-up projection with SwiGLU. At prefill width the producer also
 quantizes the activation to int8. At decode width the W8A16 GEMVs take the rotated activation in float, while the narrow
 int8 kernels and the W8A8 decode GEMVs quantize it. The weight was rotated and quantized once, before the run. The host
-oracle `w8a8_block_f64` defines every format's bits. The GPU tests in `src/tests.zig` check the kernels against it,
-against float64, or against the kernel they replace.
+oracle `w8a8_block_f64` defines every format's bits. The GPU gates (`tests/gpu_*.zig`) check the kernels against it,
+against float64, against stock MLX, or against the kernel they replace.
 
 The output projection of a Qwen4 full-attention layer shows each format by name. The quantizer
 [`tools/quantize/quantize_hint4l.py`](../tools/quantize/quantize_hint4l.py) writes the Qwen4 packs. In those packs this weight is
@@ -182,7 +182,7 @@ order of the adds. [integer-math.md](integer-math.md) describes each technique w
 
 | Gap | What closes it |
 |---|---|
-| Several entry points have no test in the repository; each kernel page lists them. | A test for each, called from `src/tests.zig`. |
+| Several entry points have no test in the repository; each kernel page lists them. | A GPU gate for each in `tests/`, with a `gpu-*-parity` step in `build.zig`. |
 
 ## Terms
 
