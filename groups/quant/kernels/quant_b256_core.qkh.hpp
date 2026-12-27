@@ -280,49 +280,24 @@ struct QuantB256FastCore {
         typename InT::RawT next_raw = InT::load_raw(b, row_off, (size_t)col_off);
         float sv_lanes = 0.0f;
 
-        if constexpr (RotT::kDim != 0u) {
-            // Preserve served fixed-K=2048 (`quant_b256_fast_bf16`, L128) byte-identical AIR.
-            #pragma clang loop unroll(full)
-            for (qs_u32 r = 0u; r < RPT; ++r) {
-                const qs_u32 m = m_base + r;
-                if (m >= m_rows) break;
-                const typename InT::RawT cur_raw = next_raw;
-                const size_t next_row_off = row_off + (size_t)k_dim;
-                if (r + 1u < RPT && m + 1u < m_rows) {
-                    next_raw = InT::load_raw(b, next_row_off, (size_t)col_off);
-                }
-                float v0, v1, v2, v3, v4, v5, v6, v7;
-                InT::unpack_raw(cur_raw, v0, v1, v2, v3, v4, v5, v6, v7);
-                const float sv = quant_b256_detail::transform_and_quant_b256<RotT, StoreT>(
-                    b, row_off, col_off, mask8, 1e-20f, lane,
-                    v0, v1, v2, v3, v4, v5, v6, v7
-                );
-                if (lane == r) sv_lanes = sv;
-                row_off = next_row_off;
+        // Unpack `next_raw` before the load of row `r + 1`, so that two raw rows are never live together, and use
+        // `kRecipMul = true` (`precise::divide(1, sv) * 0.0625f`, the same bits).
+        const qs_u32 n_iter = metal::min(RPT, m_rows - m_base);
+        for (qs_u32 r = 0u; r < n_iter; ++r) {
+            float v0, v1, v2, v3, v4, v5, v6, v7;
+            InT::unpack_raw(next_raw, v0, v1, v2, v3, v4, v5, v6, v7);
+            const size_t next_row_off = row_off + (size_t)k_dim;
+            if (r + 1u < n_iter) {
+                next_raw = InT::load_raw(b, next_row_off, (size_t)col_off);
             }
-        } else {
-            // Runtime-K F3 fast path: unpack `next_raw` before prefetching row `r+1` (eliminates
-            // live-range overlap of `cur_raw` + `next_raw` and the per-row `m >= m_rows` break)
-            // and use `kRecipMul = true` (`precise::divide(1, sv) * 0.0625f`, 0-ULP identical).
-            const qs_u32 rem_rows = m_rows - m_base;
-            const qs_u32 n_iter = (rem_rows < RPT) ? rem_rows : RPT;
-            for (qs_u32 r = 0u; r < n_iter; ++r) {
-                float v0, v1, v2, v3, v4, v5, v6, v7;
-                InT::unpack_raw(next_raw, v0, v1, v2, v3, v4, v5, v6, v7);
-                const size_t next_row_off = row_off + (size_t)k_dim;
-                if (r + 1u < n_iter) {
-                    next_raw = InT::load_raw(b, next_row_off, (size_t)col_off);
-                }
-                const float sv = quant_b256_detail::transform_and_quant_b256<RotT, StoreT, true, true>(
-                    b, row_off, col_off, mask8, 1e-20f, lane,
-                    v0, v1, v2, v3, v4, v5, v6, v7
-                );
-                if (lane == r) sv_lanes = sv;
-                row_off = next_row_off;
-            }
+            const float sv = quant_b256_detail::transform_and_quant_b256<RotT, StoreT, true, true>(
+                b, row_off, col_off, mask8, 1e-20f, lane,
+                v0, v1, v2, v3, v4, v5, v6, v7
+            );
+            if (lane == r) sv_lanes = sv;
+            row_off = next_row_off;
         }
-        const qs_u32 n_valid = metal::min(RPT, m_rows - m_base);
-        if (lane < n_valid) {
+        if (lane < n_iter) {
             StoreT::store_scale(b, seg, m_base + lane, m_rows, n_blocks, sv_lanes);
         }
 #else

@@ -4,7 +4,7 @@
 // Shared across `groups/nax_int8/` (`Fwht256RowCore`, `Hint8FusedRotGemvCore`) and `groups/quant/`.
 // Supports `H in {32, 64, 128, 256}` with `RR = H / 32` scalar SSA registers (zero stack allocas):
 //   - `qs_fwht::butterfly_unscaled<RR, kFixedH>`: 3 local + 5 shuffle stages.
-//   - `qs_fwht::apply_sign_mask8` / `apply_sign_mask8_neg` / `apply_sign_mask2`: sign-bit flips.
+//   - `qs_fwht::apply_sign_mask8` / `apply_sign_mask2`: sign-bit flips.
 //   - `qs_fwht::scale_vec8` / `scale_vec2`: 1/sqrt(H) scaling loop (single owner).
 //   - `qs_fwht::absmax8_bits`: lane max-abs reduction on the bits, keeps NaN and Inf (single owner).
 //   - `qs_fwht::compute_quant_scale`: symmetric `sv = max(a/127, floor)` + `inv`.
@@ -29,30 +29,9 @@ QS_DEVICE QS_FORCEINLINE void apply_sign_mask2(
     v1 = as_type<float>(as_type<uint>(v1) ^ (((mask2 >> 1u) & 1u) << 31u));
 }
 
+/// Negates the values whose bit is set in `mask8`. A select per value: an XOR of the shifted mask bits gives the same
+/// result with 23 integer operations, which made the served 8-row quantizer 5 to 7 % slower.
 QS_DEVICE QS_FORCEINLINE void apply_sign_mask8(
-    uint mask8,
-    thread float& v0,
-    thread float& v1,
-    thread float& v2,
-    thread float& v3,
-    thread float& v4,
-    thread float& v5,
-    thread float& v6,
-    thread float& v7
-) {
-    v0 = as_type<float>(as_type<uint>(v0) ^ ((mask8 & 1u) << 31u));
-    v1 = as_type<float>(as_type<uint>(v1) ^ (((mask8 >> 1u) & 1u) << 31u));
-    v2 = as_type<float>(as_type<uint>(v2) ^ (((mask8 >> 2u) & 1u) << 31u));
-    v3 = as_type<float>(as_type<uint>(v3) ^ (((mask8 >> 3u) & 1u) << 31u));
-    v4 = as_type<float>(as_type<uint>(v4) ^ (((mask8 >> 4u) & 1u) << 31u));
-    v5 = as_type<float>(as_type<uint>(v5) ^ (((mask8 >> 5u) & 1u) << 31u));
-    v6 = as_type<float>(as_type<uint>(v6) ^ (((mask8 >> 6u) & 1u) << 31u));
-    v7 = as_type<float>(as_type<uint>(v7) ^ (((mask8 >> 7u) & 1u) << 31u));
-}
-
-/// Predicated IEEE-754 sign-bit flip (`fneg`) for F3 runtime-K LUT kernels: bit-identical to
-/// `apply_sign_mask8` on all finite, +/-0, Inf, and NaN inputs without 23 scalar shift/and/xor ops.
-QS_DEVICE QS_FORCEINLINE void apply_sign_mask8_neg(
     uint mask8,
     thread float& v0,
     thread float& v1,

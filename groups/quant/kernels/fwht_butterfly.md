@@ -30,7 +30,7 @@ flowchart LR
 | Function | Parameters | Role |
 |---|---|---|
 | `qs_fwht::apply_sign_mask2` | `mask2`, `v0..v1` | Branchless sign-bit XOR for 2 elements (`RR = 2`, `H = 64`). |
-| `qs_fwht::apply_sign_mask8` | `mask8`, `v0..v7` | Branchless sign-bit XOR for 8 elements (`RR = 8`, `H = 256`). |
+| `qs_fwht::apply_sign_mask8` | `mask8`, `v0..v7` | Negates the elements whose mask bit is set, one select each, for 8 elements (`RR = 8`, `H = 256`). |
 | `qs_fwht::butterfly_unscaled<RR, kFixedH>` | `v0..v7`, `lane`, `h_val` | Unscaled radix-2 FWHT: local stages (`bit = 1, 2, 4`) + 5 `simd_shuffle_xor` stages (`lb = 1, 2, 4, 8, 16`). Compile-time `kFixedH` (`64` or `256`) folds every stage guard. |
 | `qs_fwht::butterfly_unscaled_r2<kFixedH>` | `v0..v1`, `lane` | Thin `RR = 2` forwarding wrapper around `butterfly_unscaled<2, kFixedH>`. |
 | `qs_fwht::scale_vec2` / `scale_vec8` | `v...`, `s` | Single-owner `1/sqrt(H)` register scaling loop. |

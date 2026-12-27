@@ -194,8 +194,7 @@ struct QuantFwht256RuntimeKHook {
 };
 
 /// Runtime-K FWHT-256 hook for F3 contracts enforcing `K <= 16384` (`kDim == 0`, `K % 256 == 0`).
-/// Uses direct `tnx_sign_mask8_lut(col_off)` (no dead `k >= 16384` 64-bit SplitMix64 fallback loop)
-/// and predicated `apply_sign_mask8_neg`, keeping existing served `QuantFwht256RuntimeKHook` AIR untouched.
+/// Uses direct `tnx_sign_mask8_lut(col_off)` (no dead `k >= 16384` 64-bit SplitMix64 fallback loop).
 struct QuantFwht256LutRuntimeKHook {
     using Impl = QuantFwht256FixedKHook<256u>;
     enum : qs_u32 {
@@ -222,7 +221,7 @@ struct QuantFwht256LutRuntimeKHook {
         thread float& v0, thread float& v1, thread float& v2, thread float& v3,
         thread float& v4, thread float& v5, thread float& v6, thread float& v7
     ) {
-        ::qs_fwht::apply_sign_mask8_neg(mask8, v0, v1, v2, v3, v4, v5, v6, v7);
+        Impl::apply_sign_mask8(mask8, v0, v1, v2, v3, v4, v5, v6, v7);
     }
 
     static QS_DEVICE QS_FORCEINLINE void fwht256_unscaled(
