@@ -52,7 +52,7 @@ The graph has no scalar operands and no params binding (`assertZeroParams`). `ma
 | `in` | A source loader of BF16 for this map core; the core does not call the loader | Node declarations in `groups/nax_int8/src/graphs.zig` (`node_h4_hot_s2_loader`) |
 | `store` | A hook with `apply(v, ctx)`; the core does not call it | Same file (`node_h4_hot_s2_store`) |
 
-`MAP_SLOTS_H4_GROUPED_S2` gives the slot contracts: `in` and `store` are BF16 to BF16 at row-segment granularity with the tile `m = 1, n = 2048, k = 512` (`TILES_H4_GROUPED_S2`). The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_H4_GROUPED_S2` gives the slot contracts: `in` and `store` are BF16 to BF16 at row-segment granularity with the tile `m = 1, n = 2048, k = 512` (`TILES_H4_GROUPED_S2`). `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

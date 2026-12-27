@@ -69,7 +69,7 @@ Slot contracts are `EMBED_MAP_SLOTS` in `groups/nax_bf16/src/graphs.zig`: row-se
 
 - `host: embed_gather valid plans and fail-closed refusals` in `groups/nax_bf16/src/embed_gather.zig` (valid Q8 G64 and Q6 G64 plans, grid counts, unsupported format, dtype, shape, alignment and alias refusals).
 - Comptime ABI assertions in `groups/nax_bf16/src/embed_gather.zig` (`comptime { ... }` block: buffer order, params slot and size).
-- `gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, and embed GPU mutants` and `gpu-nax-bf16-affine-abba: M5 Ultra paired A/B/B/A speed gate vs MLX 0.33.0` in `tests/gpu_nax_bf16_affine_gate.zig`.
+- `gpu-nax-bf16-affine-parity: 0-ULP vs MLX 0.33.0, f64 oracle, rt_jit==0, and embed GPU mutants` and `gpu-nax-bf16-affine-abba: standard speed gate vs MLX 0.33.0` in `tests/gpu_nax_bf16_affine_gate.zig`.
 - Graph validation runs at comptime in `groups/nax_bf16/src/graphs.zig` (`comptime` block calling `tree.validateGraph` and `params.deriveRootAbiLayout`).
 
 ## Limits

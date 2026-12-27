@@ -47,7 +47,7 @@ Params, per graph: `Hint8ToQ2Params { n_rows, k_dim }`; `Q2NaxSmallMParams { m_r
 | `in` | Marker type; for the pass-1 and rerank cores a member alias `Impl` with `kNeedLse` (`kBm` for GEMV, `kRerankK` 16 or 32 for rerank) | `makeQ2MapGraph` in `groups/nax_int8/src/graphs.zig` |
 | `store` | Marker type; output buffers declared by node operands | Same file |
 
-The graph list is the `makeQ2MapGraph` calls in `groups/nax_int8/src/graphs.zig`. The source unit list is `v2_kernel_units` in `build.zig`. The host dispatchers live in `groups/nax_int8/src/q2_lm_head.zig` (`validateHint8ToQ2`, `validateQ2NaxSmallM`, `validateQ2GemvTop32`, `validateQ2RerankBlk`; `encode*WithPso`).
+The graph list is the `makeQ2MapGraph` calls in `groups/nax_int8/src/graphs.zig`. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator. The host dispatchers live in `groups/nax_int8/src/q2_lm_head.zig` (`validateHint8ToQ2`, `validateQ2NaxSmallM`, `validateQ2GemvTop32`, `validateQ2RerankBlk`; `encode*WithPso`).
 
 ## Dispatch
 

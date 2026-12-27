@@ -85,7 +85,7 @@ Finalize shared BF16 graph (8 buffers, params `MoeRotRouterGateParams { m_rows }
 | `in` epilogue | `kWithShared` | Same file |
 | `store` (finalize) | `kOutIsBf16` | Same file |
 
-`MAP_SLOTS_DET5_BUILD`, `MAP_SLOTS_DET5_FIN_BF16` and `MAP_SLOTS_DET5_FIN_F32` in `src/graphs.zig` give the slot contracts; operand constraint sets `DET5_OPERAND_CONSTRAINTS` allow up to 12 buffers. The constants `TNX_DET5_*` default in the header and match `graphs.zig` (`DET5_HT_SIZE = 524288`, `DET5_MAX_OVF = 262144`, `DET5_BLOOM_WORDS = 4096`, `DET5_MAX_PROBE = 128`, `DET5_HASH_MUL = 2654435761`, `DET5_K_OUT = 2048`, `DET5_VEC_W = 8`). The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_DET5_BUILD`, `MAP_SLOTS_DET5_FIN_BF16` and `MAP_SLOTS_DET5_FIN_F32` in `src/graphs.zig` give the slot contracts; operand constraint sets `DET5_OPERAND_CONSTRAINTS` allow up to 12 buffers. The constants `TNX_DET5_*` default in the header and match `graphs.zig` (`DET5_HT_SIZE = 524288`, `DET5_MAX_OVF = 262144`, `DET5_BLOOM_WORDS = 4096`, `DET5_MAX_PROBE = 128`, `DET5_HASH_MUL = 2654435761`, `DET5_K_OUT = 2048`, `DET5_VEC_W = 8`). `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

@@ -58,7 +58,7 @@ The three graphs declare no scalar operands and have no params binding (`assertZ
 | `in` epilogue | A policy struct with `kMTok` in 1 to 3 | Same file (`makeH4DecodeS2PolicyHook`) |
 | `store` | A struct with `out_ptr(b)` returning a `device bfloat*` | Same file (`node_h4_decode_s2_store`) |
 
-`MAP_SLOTS_H4_DECODE_S2` in `src/graphs.zig` gives the slot contracts: `in` and `store` are BF16 to BF16 at row-segment granularity, with tiles `m = 1, 2, 3`, `n = 8`, `k = 512` (`TILES_H4_DECODE_S2`). The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_H4_DECODE_S2` in `src/graphs.zig` gives the slot contracts: `in` and `store` are BF16 to BF16 at row-segment granularity, with tiles `m = 1, 2, 3`, `n = 8`, `k = 512` (`TILES_H4_DECODE_S2`). `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

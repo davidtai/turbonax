@@ -90,7 +90,7 @@ All cores take `MoeGroupSmallMParams { total_pairs }`. Core tile in all three gr
 | `in` epilogue | `kSinglePass` (`RouteParSinglePassHook` = true, `RouteParTwoPassHook` = false) | Same file |
 | `store` | Empty marker; output buffers are declared by the node operands | Same file |
 
-`MAP_SLOTS_ROUTE_PAR` in `src/graphs.zig` holds the U32 slot contracts. Defines from `graphs.zig`: `TNX_SUPPORTED_EXPERTS = 256`, `TNX_PREFILL_ROUTER_TOPK = 8`, `TNX_ROUTE_PAR_TILE_BM = 32`, `TNX_ROUTE_PAR_HOT_MIN_M = 17`. `makeRouteParGraph` builds the two scatter graphs from a loader node and an SMEM size. The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_ROUTE_PAR` in `src/graphs.zig` holds the U32 slot contracts. Defines from `graphs.zig`: `TNX_SUPPORTED_EXPERTS = 256`, `TNX_PREFILL_ROUTER_TOPK = 8`, `TNX_ROUTE_PAR_TILE_BM = 32`, `TNX_ROUTE_PAR_HOT_MIN_M = 17`. `makeRouteParGraph` builds the two scatter graphs from a loader node and an SMEM size. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 
