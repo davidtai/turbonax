@@ -25,14 +25,8 @@ slice order and applies the scales. Int32 slices add exactly, so a split-K `gemm
 `gemmI8Block` computes the block folds `B<b>F` and `B<b>F/RF` for b of 32, 64, 128 or 256. Its caller passes a config,
 usually from `blockConfigFor(format, M, N, K)`, which takes the tile from the table `tune.block_rows`. `blockConfigFor`
 returns null for a row-scaled format, which goes through `gemmI8` instead. It sums each K-block in int32 and folds it
-into an f32 accumulator with `fma`, in block order. It has two layouts. Layout C (config mode 2) runs the cooperative
-tile of `gemm.metal`, stages the block scales in threadgroup memory, and supports split-K. Layout S (config mode 3,
-`src/w8a8/w8a8_fold.metal`) gives each of 8 SIMD groups its own 16 × 64 × 32 int8 MMA, so one SIMD group can fold while
-the others multiply. Layout S needs N to be a multiple of 64.
-
-`src/w8a8/w8a8.zig` holds a second int8 tile GEMM, the W8A8 tile that mlx-serve used for its linears. It uses the
-`gemmI8` formula and order, so it gives the same bits, and it has a SwiGLU epilogue. It uses one tile shape per
-row count: BM 128 × BN 64 below 8,192 rows, and 64 × 128 from 8,192 rows.
+into an f32 accumulator with `fma`, in block order. It runs the cooperative tile of `gemm.metal` (config mode 2), stages
+the block scales in threadgroup memory, and supports split-K.
 
 `quantizeI8` makes the int8 operands. It applies the `H<h>` rotation and the `F` quantizer to a bf16 or f32 operand,
 one row per threadgroup (`src/w8a8/w8a8_quant.metal`). `src/w8a8/rq.metal` holds the same quantizer for `I8-H256-RF`
@@ -50,8 +44,7 @@ The table lists the main operands. T is bf16, f16 or f32.
 |---|---|---|---|---|
 | `gemmI8` | int8 [M, K] | int8 [N, K] | f32 `xs` [M], `ws` [N] | K a multiple of 64, 64 to 65,536 |
 | `gemmBf16` | bf16 [M, K] | bf16 [N, K] | none | as above |
-| `gemmI8Block` | int8 [M, K] | int8 [N, K] | f32 block-major [K/b, M] and [K/b, N], or `ws` [N] for `/RF` | b of 32 to 256; layout S needs N a multiple of 64 |
-| `w8a8.gemm` | int8 [M, K] | int8 [N, K] | f32 [M] and [N] | N even with the SwiGLU epilogue |
+| `gemmI8Block` | int8 [M, K] | int8 [N, K] | f32 block-major [K/b, M] and [K/b, N], or `ws` [N] for `/RF` | b of 32 to 256 |
 | `quantizeI8` | bf16 or f32 [rows, K] | | writes `gemmI8Block` or `gemmI8` layouts | the format must be valid for K |
 
 A call outside the limits fails with `error.TurboNaxBadShape`. Each entry point has a refusal function that returns
@@ -71,10 +64,9 @@ against exact integer sums. The tests are in `src/suite.zig` and run from `src/t
 | Test | What it checks |
 |---|---|
 | `gpu-nax: gemm int8 correct` (`suite.correctness`, `suite.zig`) | Every candidate config, full and edge tiles. With unit scales every f32 output equals its int32 sum. A planted shifted row fails. |
-| `gpu-nax: gemmI8Block: ...` (`suite.zig`) | Every B and B/R fold on layouts C and S, split-K and one row, against the oracle's bits. Planted late rows and wrong block scales fail. |
+| `gpu-nax: gemmI8Block: ...` (`suite.zig`) | Every B and B/R fold, split-K and one row, against the oracle's bits. Planted late rows and wrong block scales fail. |
 | `gpu-nax: quantizeI8: ...` (`suite.zig`) | Codes and scales against the oracle bit for bit at K 1,152, 2,304 and 3,072. An unrotated reference fails. |
 | `gpu-nax: rq reference: ...` (`suite.zig`) | `rq.metal`, `quantizeI8` and `quantizeActSmallM` give the same bits. |
-| `gpu-nax: w8a8 tile matches gemmI8` (`suite.zig`) | The W8A8 tile gives `gemmI8`'s bits at both tile heights. |
 | `gpu-nax: mpp layout: ...` | The destination layout of every launched `matmul2d` op on the running OS. |
 
 The correctness tests of `gemmI8` and `gemmBf16` use three bounds. With unit scales, each f32 output of `gemmI8` must
@@ -92,6 +84,5 @@ float64 product, plus the output type's own rounding.
 | `blockConfigFor` | [`src/root.zig`](../../src/root.zig) |
 | `gemmI8Block` | [`src/root.zig`](../../src/root.zig) |
 | `quantizeI8` | [`src/root.zig`](../../src/root.zig) |
-| `w8a8.gemm` | [`src/w8a8/w8a8.zig`](../../src/w8a8/w8a8.zig) |
 | `tune.pick`, `tune.candidates` | [`src/tune.zig`](../../src/tune.zig) |
 | `w8a8_block_f64.fold`, `.quantize` | [`src/w8a8/w8a8_block_f64.zig`](../../src/w8a8/w8a8_block_f64.zig) |

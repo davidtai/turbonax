@@ -618,14 +618,14 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
                 .patch = .{
                     .name = "hint8_rot_inv_scale",
                     .site_class = .sign_or_scale,
-                    .needle = "// Exact 1 / sqrt(256) = 0.0625f (`0x3D800000u`)\n        const float inv_s256 = as_type<float>(0x3D800000u);",
-                    .replacement = "// Exact 1 / sqrt(256) = 0.0625f (`0x3D800000u`)\n        const float inv_s256 = as_type<float>(0x3E000000u);",
+                    .needle = "::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3D800000u));",
+                    .replacement = "::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, as_type<float>(0x3E000000u));",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1024 }},
                 .min_total_kills = 1024,
             },
             .{
-                .patch = .{ .name = "hint8_rot_fwht_shuf16", .site_class = .reduction, .needle = "shuf_stage(16u);", .replacement = "shuf_stage(8u);" },
+                .patch = .{ .name = "hint8_rot_fwht_shuf16", .site_class = .reduction, .needle = "shuf(16u);", .replacement = "shuf(8u);" },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1024 }},
                 .min_total_kills = 1024,
             },
@@ -702,8 +702,8 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
             .p_slot = comptime quant.common.paramsSlot(r1_root),
             .grid = .{ 32, 1, 1 },
             .tg = .{ 256, 1, 1 },
-            .scale_needle = "// QuantB256R1Core symmetric scale\n        const float sv = metal::max(metal::precise::divide(a, 127.0f), FLOOR_S);",
-            .scale_repl = "// QuantB256R1Core symmetric scale\n        const float sv = metal::max(metal::precise::divide(a, 126.0f), FLOOR_S);",
+            .scale_needle = "out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);",
+            .scale_repl = "out.sv = metal::max(metal::precise::divide(a, 126.0f), floor_s);",
         },
         .{
             .label = "[QUANT-MUTANT 3/5] QuantB256FastCore",
@@ -722,8 +722,8 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
             .p_slot = comptime quant.common.paramsSlot(fast_root),
             .grid = .{ 5, 1, 1 },
             .tg = .{ 256, 1, 1 },
-            .scale_needle = "// QuantB256FastCore symmetric scale\n            const float sv = metal::max(metal::precise::divide(a, 127.0f), FLOOR_S);",
-            .scale_repl = "// QuantB256FastCore symmetric scale\n            const float sv = metal::max(metal::precise::divide(a, 126.0f), FLOOR_S);",
+            .scale_needle = "out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);",
+            .scale_repl = "out.sv = metal::max(metal::precise::divide(a, 126.0f), floor_s);",
         },
         .{
             .label = "[QUANT-MUTANT 4/5] QuantSmallMB256Core",
@@ -742,8 +742,8 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
             .p_slot = comptime quant.common.paramsSlot(sm_root),
             .grid = .{ 8, 16, 1 },
             .tg = .{ 32, 1, 1 },
-            .scale_needle = "// QuantSmallMB256Core symmetric scale\n        const float sv = metal::max(metal::precise::divide(a, 127.0f), FLOOR_S);",
-            .scale_repl = "// QuantSmallMB256Core symmetric scale\n        const float sv = metal::max(metal::precise::divide(a, 126.0f), FLOOR_S);",
+            .scale_needle = "out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);",
+            .scale_repl = "out.sv = metal::max(metal::precise::divide(a, 126.0f), floor_s);",
         },
         .{
             .label = "[QUANT-MUTANT 5/5] QuantMoeRot256Fast2Core",
@@ -762,8 +762,8 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
             .p_slot = comptime quant.common.paramsSlot(moe_root),
             .grid = .{ 2, 2, 1 },
             .tg = .{ 256, 1, 1 },
-            .scale_needle = "cur4 = nxt4;\n\n            const float a = metal::simd_max(quant_b256_detail::max_abs8(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;\n            const float sv = metal::max(metal::precise::divide(a, 127.0f), FLOOR_S);\n            const float inv = metal::precise::divide(0.0625f, sv);",
-            .scale_repl = "cur4 = nxt4;\n\n            const float a = metal::simd_max(quant_b256_detail::max_abs8(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;\n            const float sv = metal::max(metal::precise::divide(a, 127.0f), FLOOR_S);\n            const float inv = metal::precise::divide(0.125f, sv);",
+            .scale_needle = "const float a = metal::simd_max(::qs_fwht::max_abs8<false>(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;\n            const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 0.0625f);",
+            .scale_repl = "const float a = metal::simd_max(::qs_fwht::max_abs8<false>(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;\n            const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 0.125f);",
         },
     };
 
@@ -817,7 +817,7 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
                 .min_total_kills = 64,
             },
             .{
-                .patch = .{ .name = "quant_fwht_shuf16", .site_class = .reduction, .needle = "shuf_stage(16u);", .replacement = "shuf_stage(8u);" },
+                .patch = .{ .name = "quant_fwht_shuf16", .site_class = .reduction, .needle = "shuf(16u);", .replacement = "shuf(8u);" },
                 .killed_outputs = &.{
                     .{ .output_idx = 0, .min_kills = 64 },
                     .{ .output_idx = 1, .min_kills = 4 },

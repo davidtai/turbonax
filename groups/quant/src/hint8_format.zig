@@ -10,6 +10,9 @@ const std = @import("std");
 /// The scale term's kind: one f32 scale per row over all of K (`R`), or one f32 scale per row per K-block (`B`).
 pub const Scale = enum { row, block };
 
+/// Operand side for split formats (`B<b>F/RF`): activations (`.x`) take block scales, weights (`.w`) take per-row scales.
+pub const Side = enum { x, w };
+
 /// Largest power-of-two Hadamard block size in 32 .. 256 that divides `k`, or null.
 pub fn maxHad(k: usize) ?u32 {
     if (k < 32) return null;

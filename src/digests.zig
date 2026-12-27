@@ -113,7 +113,6 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "src/w8a8/hint8_decode_narrow.metal", .class = .original_matches_order },
     .{ .path = "src/w8a8/hint8_gemv.metal", .class = .original_matches_order },
     .{ .path = "src/w8a8/hint8_moe_fused.metal", .class = .original_matches_order },
-    .{ .path = "src/w8a8/w8a8_fold.metal", .class = .original_matches_order },
     // Original kernels under groups/ mentioning MLX only for `.mlx_safe`, packing format, or matching order
     .{ .path = "groups/attn/kernels/attn_flash_int8_d128_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/attn/kernels/attn_int8_quant_core.qkh.hpp", .class = .original_matches_order },
