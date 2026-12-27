@@ -76,8 +76,8 @@ struct DenseFoldB256LoaderImpl {
         thread int& tm_out,
         thread int& tn_out
     ) {
-        const int tn_tot = (n_cols + kBn - 1) / kBn;
-        const int tm_tot = (m_rows + kBm - 1) / kBm;
+        const int tn_tot = int((uint(n_cols) + uint(kBn - 1)) / uint(kBn));
+        const int tm_tot = int((uint(m_rows) + uint(kBm - 1)) / uint(kBm));
         const int grp = metal::min(1 << kSwz, tm_tot);
         int tm;
         int tn;
@@ -109,8 +109,8 @@ struct DenseFoldB256LoaderImpl {
         thread int& tm_out,
         thread int& tn_out
     ) {
-        const int tn_tot = (n_cols + kBn - 1) / kBn;
-        const int tm_tot = (m_rows + kBm - 1) / kBm;
+        const int tn_tot = int((uint(n_cols) + uint(kBn - 1)) / uint(kBn));
+        const int tm_tot = int((uint(m_rows) + uint(kBm - 1)) / uint(kBm));
         const int grp = metal::min(1 << kSwz, tm_tot);
         int ks;
         int tm;
@@ -144,7 +144,7 @@ struct DenseFoldB256LoaderImpl {
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void stage_scales(
         QS_CONST_REF(Bindings) b,
-        int tid,
+        uint tid,
         int m0,
         int n0,
         int m_rows,
@@ -152,38 +152,38 @@ struct DenseFoldB256LoaderImpl {
         threadgroup float* sx,
         threadgroup float* sw
     ) {
-        constexpr int NT = kNsg * 32;
-        if constexpr (kNb * kBm <= NT) {
-            if (tid < kNb * kBm) {
-                const int bi = tid / kBm;
-                const int r = tid % kBm;
+        constexpr uint NT = uint(kNsg * 32);
+        if constexpr (kNb * kBm <= kNsg * 32) {
+            if (tid < uint(kNb * kBm)) {
+                const int bi = int(tid / uint(kBm));
+                const int r = int(tid % uint(kBm));
                 sx[tid] = float(b.qs__op_xs[size_t(bi) * size_t(m_rows) + size_t(metal::min(m0 + r, m_rows - 1))]);
             }
         } else {
-            static_assert((kNb * kBm) % NT == 0, "kNb * kBm must divide NT");
-            constexpr int ITERS_X = (kNb * kBm) / NT;
+            static_assert((kNb * kBm) % (kNsg * 32) == 0, "kNb * kBm must divide NT");
+            constexpr uint ITERS_X = uint(kNb * kBm) / NT;
 #pragma clang loop unroll(full)
-            for (int it = 0; it < ITERS_X; ++it) {
-                const int idx = it * NT + tid;
-                const int bi = idx / kBm;
-                const int r = idx % kBm;
+            for (uint it = 0u; it < ITERS_X; ++it) {
+                const uint idx = it * NT + tid;
+                const int bi = int(idx / uint(kBm));
+                const int r = int(idx % uint(kBm));
                 sx[idx] = float(b.qs__op_xs[size_t(bi) * size_t(m_rows) + size_t(metal::min(m0 + r, m_rows - 1))]);
             }
         }
-        if constexpr (kNb * kBn <= NT) {
-            if (tid < kNb * kBn) {
-                const int bi = tid / kBn;
-                const int col = tid % kBn;
+        if constexpr (kNb * kBn <= kNsg * 32) {
+            if (tid < uint(kNb * kBn)) {
+                const int bi = int(tid / uint(kBn));
+                const int col = int(tid % uint(kBn));
                 sw[tid] = float(b.qs__op_ws[size_t(bi) * size_t(n_cols) + size_t(metal::min(n0 + col, n_cols - 1))]);
             }
         } else {
-            static_assert((kNb * kBn) % NT == 0, "kNb * kBn must divide NT");
-            constexpr int ITERS_W = (kNb * kBn) / NT;
+            static_assert((kNb * kBn) % (kNsg * 32) == 0, "kNb * kBn must divide NT");
+            constexpr uint ITERS_W = uint(kNb * kBn) / NT;
 #pragma clang loop unroll(full)
-            for (int it = 0; it < ITERS_W; ++it) {
-                const int idx = it * NT + tid;
-                const int bi = idx / kBn;
-                const int col = idx % kBn;
+            for (uint it = 0u; it < ITERS_W; ++it) {
+                const uint idx = it * NT + tid;
+                const int bi = int(idx / uint(kBn));
+                const int col = int(idx % uint(kBn));
                 sw[idx] = float(b.qs__op_ws[size_t(bi) * size_t(n_cols) + size_t(metal::min(n0 + col, n_cols - 1))]);
             }
         }
@@ -192,7 +192,7 @@ struct DenseFoldB256LoaderImpl {
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void stage_scales_split(
         QS_CONST_REF(Bindings) b,
-        int tid,
+        uint tid,
         int ks,
         int m0,
         int n0,
@@ -201,39 +201,39 @@ struct DenseFoldB256LoaderImpl {
         threadgroup float* sx,
         threadgroup float* sw
     ) {
-        constexpr int NT = kNsg * 32;
+        constexpr uint NT = uint(kNsg * 32);
         const size_t kb0 = size_t(ks) * size_t(kNb);
-        if constexpr (kNb * kBm <= NT) {
-            if (tid < kNb * kBm) {
-                const int bi = tid / kBm;
-                const int r = tid % kBm;
+        if constexpr (kNb * kBm <= kNsg * 32) {
+            if (tid < uint(kNb * kBm)) {
+                const int bi = int(tid / uint(kBm));
+                const int r = int(tid % uint(kBm));
                 sx[tid] = float(b.qs__op_xs[(kb0 + size_t(bi)) * size_t(m_rows) + size_t(metal::min(m0 + r, m_rows - 1))]);
             }
         } else {
-            static_assert((kNb * kBm) % NT == 0, "kNb * kBm must divide NT");
-            constexpr int ITERS_X = (kNb * kBm) / NT;
+            static_assert((kNb * kBm) % (kNsg * 32) == 0, "kNb * kBm must divide NT");
+            constexpr uint ITERS_X = uint(kNb * kBm) / NT;
 #pragma clang loop unroll(full)
-            for (int it = 0; it < ITERS_X; ++it) {
-                const int idx = it * NT + tid;
-                const int bi = idx / kBm;
-                const int r = idx % kBm;
+            for (uint it = 0u; it < ITERS_X; ++it) {
+                const uint idx = it * NT + tid;
+                const int bi = int(idx / uint(kBm));
+                const int r = int(idx % uint(kBm));
                 sx[idx] = float(b.qs__op_xs[(kb0 + size_t(bi)) * size_t(m_rows) + size_t(metal::min(m0 + r, m_rows - 1))]);
             }
         }
-        if constexpr (kNb * kBn <= NT) {
-            if (tid < kNb * kBn) {
-                const int bi = tid / kBn;
-                const int col = tid % kBn;
+        if constexpr (kNb * kBn <= kNsg * 32) {
+            if (tid < uint(kNb * kBn)) {
+                const int bi = int(tid / uint(kBn));
+                const int col = int(tid % uint(kBn));
                 sw[tid] = float(b.qs__op_ws[(kb0 + size_t(bi)) * size_t(n_cols) + size_t(metal::min(n0 + col, n_cols - 1))]);
             }
         } else {
-            static_assert((kNb * kBn) % NT == 0, "kNb * kBn must divide NT");
-            constexpr int ITERS_W = (kNb * kBn) / NT;
+            static_assert((kNb * kBn) % (kNsg * 32) == 0, "kNb * kBn must divide NT");
+            constexpr uint ITERS_W = uint(kNb * kBn) / NT;
 #pragma clang loop unroll(full)
-            for (int it = 0; it < ITERS_W; ++it) {
-                const int idx = it * NT + tid;
-                const int bi = idx / kBn;
-                const int col = idx % kBn;
+            for (uint it = 0u; it < ITERS_W; ++it) {
+                const uint idx = it * NT + tid;
+                const int bi = int(idx / uint(kBn));
+                const int col = int(idx % uint(kBn));
                 sw[idx] = float(b.qs__op_ws[(kb0 + size_t(bi)) * size_t(n_cols) + size_t(metal::min(n0 + col, n_cols - 1))]);
             }
         }

@@ -231,20 +231,21 @@ struct GdnWyStateOutV6Dv8Core {
         constexpr int TG_THREADS = NSG * 32; // 128
         constexpr int QK_ROW_STRIDE = HK * DK;
 
-        const int gx = (int)QS_BLOCK_IDX_X();
+        const uint gx = QS_BLOCK_IDX_X();
         const int b = (int)QS_BLOCK_IDX_Y();
         const uint sg = QS_HW_WARP_ID();
         const uint lane = QS_HW_LANE_ID();
-        const int tid = int(sg * 32u + lane);
+        const uint tid = sg * 32u + lane;
 
         const int n_chunks = (int)p.qs__op_n_chunks;
         const int S_qk = n_chunks * BT;
         const int S_out = Store::kSOutTail ? (int)p.qs__op_seq_len : S_qk;
 
-        const int hv = gx / DV_SPLIT;
-        const int dv_blk = gx % DV_SPLIT;
-        const int dv0 = dv_blk * DV_ROWS;
-        const int hk = hv / (HV / HK);
+        const uint hv_u = gx >> 3; // DV_SPLIT == 8 (static_asserted above)
+        const uint dv_blk_u = gx & 7u;
+        const int hv = int(hv_u);
+        const int dv0 = int(dv_blk_u) * DV_ROWS;
+        const int hk = int(hv_u / uint(HV / HK));
 
         const size_t st_base = ((size_t(b) * size_t(HV) + size_t(hv)) * size_t(DV) + size_t(dv0)) * size_t(DK);
         const size_t wuk_head = (size_t(b) * size_t(HV) + size_t(hv)) * size_t(n_chunks) * size_t(BT) * size_t(DK);
@@ -343,11 +344,11 @@ struct GdnWyStateOutV6Dv8Core {
             }
         };
 
-        const int u_r = tid / 2;
-        const int u_c8 = (tid % 2) * 8;
+        const uint u_r = tid >> 1;
+        const uint u_c8 = (tid & 1u) << 3;
         uint4 u_pref = uint4(0u);
         if (0 < n_chunks) {
-            u_pref = *reinterpret_cast<const device uint4*>(u + wuk_head + size_t(u_r) * 128u + size_t(dv0 + u_c8));
+            u_pref = *reinterpret_cast<const device uint4*>(u + wuk_head + size_t(u_r) * 128u + size_t(dv0) + size_t(u_c8));
         }
 
         for (int c = 0; c < n_chunks; ++c) {
@@ -443,7 +444,7 @@ struct GdnWyStateOutV6Dv8Core {
             if (c + 1 < n_chunks) {
                 const int nc = c + 1;
                 u_pref = *reinterpret_cast<const device uint4*>(
-                    u + wuk_head + size_t(nc) * 64u * 128u + size_t(u_r) * 128u + size_t(dv0 + u_c8));
+                    u + wuk_head + size_t(nc) * 64u * 128u + size_t(u_r) * 128u + size_t(dv0) + size_t(u_c8));
             }
             op_av.run(tA, tVN_tg, c_av);
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);

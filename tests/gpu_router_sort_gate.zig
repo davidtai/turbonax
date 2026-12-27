@@ -519,13 +519,12 @@ fn dispatchMutatedRouterSoftmax(
         const v = try qs.op_contract.validate(&rg.ROUTER_SOFTMAX_GATE_CONTRACT, .metal, &facts, {});
         const root = nax_int8.graphs.graph_nax_int8_moe_router_softmax_gate_k2048_e256_k8_bf16.single;
         try enc.bindPipeline(v.ticket(), pso);
-        try enc.setTensorReadOnly(logits, 0);
-        try enc.setTensorReadOnly(gx.?, 1);
-        try enc.setTensorReadOnly(gw.?, 2);
-        try enc.setTensor(inds, 3);
-        try enc.setTensor(scores, 4);
-        try enc.setTensor(glogit.?, 5);
-        _ = root;
+        try enc.setTensorReadOnly(logits, comptime nax_int8.dispatch.bufSlot(root, "logits"));
+        try enc.setTensorReadOnly(gx.?, comptime nax_int8.dispatch.bufSlot(root, "gx"));
+        try enc.setTensorReadOnly(gw.?, comptime nax_int8.dispatch.bufSlot(root, "gw"));
+        try enc.setTensor(inds, comptime nax_int8.dispatch.bufSlot(root, "inds"));
+        try enc.setTensor(scores, comptime nax_int8.dispatch.bufSlot(root, "scores"));
+        try enc.setTensor(glogit.?, comptime nax_int8.dispatch.bufSlot(root, "glogit"));
         try enc.launchThreadgroups(v.ticket(), .{ 1, v.dims.m_rows, 1 }, .{ 256, 1, 1 });
     } else {
         const facts: qs.op_contract.Facts(rg.RouterSoftmaxArg) = .init(.{
@@ -535,9 +534,10 @@ fn dispatchMutatedRouterSoftmax(
         });
         const v = try qs.op_contract.validate(&rg.ROUTER_SOFTMAX_CONTRACT, .metal, &facts, {});
         try enc.bindPipeline(v.ticket(), pso);
-        try enc.setTensorReadOnly(logits, 0);
-        try enc.setTensor(inds, 1);
-        try enc.setTensor(scores, 2);
+        const root = nax_int8.graphs.graph_nax_int8_moe_router_softmax_e256_k8_bf16.single;
+        try enc.setTensorReadOnly(logits, comptime nax_int8.dispatch.bufSlot(root, "logits"));
+        try enc.setTensor(inds, comptime nax_int8.dispatch.bufSlot(root, "inds"));
+        try enc.setTensor(scores, comptime nax_int8.dispatch.bufSlot(root, "scores"));
         try enc.launchThreadgroups(v.ticket(), .{ 1, v.dims.m_rows, 1 }, .{ 256, 1, 1 });
     }
     enc.end();
@@ -1032,15 +1032,16 @@ fn dispatchMutatedGroupHybrid(
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(spec.inds, 0);
-    try enc.setTensor(spec.active_exp, 1);
-    try enc.setTensor(spec.exp_off, 2);
-    try enc.setTensor(spec.num_active, 3);
-    try enc.setTensor(spec.sorted_pair, 4);
-    try enc.setTensor(spec.inv_pair, 5);
-    try enc.setTensor(spec.hot_tiles, 6);
-    try enc.setTensor(spec.hot_meta, 7);
-    try enc.setValue(nax_int8.graphs.MoeGroupSmallMParams, &p, 8);
+    const root = nax_int8.graphs.graph_nax_int8_moe_group_small_m_hybrid_e256_th4.single;
+    try enc.setTensorReadOnly(spec.inds, comptime nax_int8.dispatch.bufSlot(root, "inds"));
+    try enc.setTensor(spec.active_exp, comptime nax_int8.dispatch.bufSlot(root, "active_exp"));
+    try enc.setTensor(spec.exp_off, comptime nax_int8.dispatch.bufSlot(root, "exp_off"));
+    try enc.setTensor(spec.num_active, comptime nax_int8.dispatch.bufSlot(root, "num_active"));
+    try enc.setTensor(spec.sorted_pair, comptime nax_int8.dispatch.bufSlot(root, "sorted_pair"));
+    try enc.setTensor(spec.inv_pair, comptime nax_int8.dispatch.bufSlot(root, "inv_pair"));
+    try enc.setTensor(spec.hot_tiles, comptime nax_int8.dispatch.bufSlot(root, "hot_tiles"));
+    try enc.setTensor(spec.hot_meta, comptime nax_int8.dispatch.bufSlot(root, "hot_meta"));
+    try enc.setValue(nax_int8.graphs.MoeGroupSmallMParams, &p, comptime nax_int8.dispatch.paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), .{ 1, 1, 1 }, .{ 256, 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
