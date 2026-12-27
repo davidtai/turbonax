@@ -809,17 +809,18 @@ fn applyUniqueMutation(
     return out;
 }
 
-fn compileMutatedV2Pso(
+fn compileMutatedV2PsoWithFc(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
     fn_name_z: [:0]const u8,
     msl_source: []const u8,
     math_mode: qs.MathMode,
+    fc: *const qs.FnConstants,
     patch: MutantPatch,
 ) !qs.Pipeline {
     const mutated = try applyUniqueMutation(allocator, msl_source, patch);
     defer allocator.free(mutated);
-    return ctx.pipelines.getOrCompile(ctx.dev, mutated, fn_name_z, math_mode);
+    return ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, mutated, fn_name_z, math_mode, fc);
 }
 
 /// Counts kills strictly on cells written by BOTH v1 (`va != v1_sentinel`) and the mutant
@@ -1098,11 +1099,41 @@ pub fn runGpuMutantSuite(
     user_ctx: UserCtx,
     dispatch_fn: *const fn (*qs.Context, qs.Pipeline, UserCtx) anyerror!void,
 ) !void {
+    return runGpuMutantSuiteWithFc(
+        UserCtx,
+        allocator,
+        ctx,
+        label,
+        fn_name_z,
+        msl_source,
+        math_mode,
+        &.none,
+        outputs,
+        cases,
+        user_ctx,
+        dispatch_fn,
+    );
+}
+
+pub fn runGpuMutantSuiteWithFc(
+    comptime UserCtx: type,
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    label: []const u8,
+    fn_name_z: [:0]const u8,
+    msl_source: []const u8,
+    math_mode: qs.MathMode,
+    fc: *const qs.FnConstants,
+    outputs: []const OutputPair,
+    cases: []const MutantExpectation,
+    user_ctx: UserCtx,
+    dispatch_fn: *const fn (*qs.Context, qs.Pipeline, UserCtx) anyerror!void,
+) !void {
     try validateMutantSuiteSpecs(outputs, cases);
 
     // 1. Mandatory dual-fill all-output positive controls with the unmutated v2 PSO
     //    (proves both sentinel independence and deterministic repeated execution).
-    const ctrl_pso = try ctx.pipelines.getOrCompile(ctx.dev, msl_source, fn_name_z, math_mode);
+    const ctrl_pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, msl_source, fn_name_z, math_mode, fc);
     for ([_]SentinelKind{ .primary, .alt }) |skind| {
         try resetAllV2OutputsWith(outputs, skind);
         try dispatch_fn(ctx, ctrl_pso, user_ctx);
@@ -1111,7 +1142,7 @@ pub fn runGpuMutantSuite(
 
     // 2. Compiled core-math GPU mutants (unique needle, strict non-sentinel kills).
     for (cases) |c| {
-        const mut_pso = try compileMutatedV2Pso(allocator, ctx, fn_name_z, msl_source, math_mode, c.patch);
+        const mut_pso = try compileMutatedV2PsoWithFc(allocator, ctx, fn_name_z, msl_source, math_mode, fc, c.patch);
         try resetAllV2OutputsWith(outputs, .primary);
         try dispatch_fn(ctx, mut_pso, user_ctx);
         _ = try evaluateMutantOutputs(outputs, c);
