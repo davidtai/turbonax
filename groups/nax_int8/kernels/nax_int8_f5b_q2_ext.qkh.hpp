@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Extended Q2-G64 LM-head loaders and single-owner extended implementations (`groups/nax_int8/`):
 //   - 6x `Q2G64NaxSmallMCore` extended W2A16 NAX (`smallm_bn64`, `m128_bn64`, `bn128` x `nolse`/`lse`)
-//     all backed by ONE parameterized NAX K-loop + epilogue (`q2_nax_ext_run`).
-//   - 6x `Q2G64GemvTop32Core` extended SIMT GEMV & WideGemv (`tm1`/`tm8`/`widereg` x `nolse`/`lse`, 0 allocas)
+//     all backed by ONE parameterized NAX K-loop + epilogue (`tnx_q2_nax_ext_run`).
+//   - 4x `Q2G64GemvTop32Core` extended SIMT GEMV & WideGemv (`tm1`/`tm8` x `nolse`/`lse`, 0 allocas)
 //     all sharing `tnx_q2_decode16`, `tnx_q2_dot32_dev`, `tnx_q2_x_sum64_row`, `tnx_q2_bitonic_merge`,
 //     and `tnx_lmh_lse_merge` / `tnx_lmh_simd_*`.
 //   - 3x `Q2Top32RerankBlkCore` extended `f16` rerank (`greedy`, `topk_nolse`, `topk_lse`).
@@ -516,8 +516,7 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_nax_ext_run(
     }
 }
 
-/// Single-owner scalarized extended STEP 15 SIMT GEMV (`TM=1/8`, `M=1..1024`, `TOP_K_P1=1..32`)
-/// & WideGemv (`WIDE_REG_W`, `TM=8`, `M=17..128`, `K<=2048`, `TOP_K_P1=1..8`) -> 0 stack allocas.
+/// Single-owner scalarized extended STEP 15 SIMT GEMV (`TM=1/8`, `M=1..1024`, `TOP_K_P1=1..32`) -> 0 stack allocas.
 template <typename Loader, typename Bindings, typename Params>
 static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
     QS_CONST_REF(Bindings) b,
@@ -529,7 +528,6 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
 ) {
     using namespace metal;
     constexpr int TM = Loader::kBm;
-    constexpr bool WIDE_REG_W = Loader::kWideRegW;
     constexpr bool NEED_LSE = Loader::kNeedLse;
     constexpr int NSG = 8, LPR = 8, ROWS_SG = 4, ROWS_PASS = 32, N_PASSES = 4, BN = 128;
 
@@ -553,21 +551,38 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
     const device half* ws_q2 = reinterpret_cast<const device half*>(b.qs__op_ws_q2);
     const device half* wb_q2 = reinterpret_cast<const device half*>(b.qs__op_wb_q2);
 
-    if constexpr (WIDE_REG_W) {
-        constexpr int WIDE_CAP = 128;
-        constexpr int MAX_TOPK = 8;
-        threadgroup float* x_sum64 = reinterpret_cast<threadgroup float*>(smem_raw);
-        threadgroup float* tg_v = x_sum64 + WIDE_CAP * 32;
-        threadgroup int* tg_i = reinterpret_cast<threadgroup int*>(tg_v + TM * ROWS_PASS);
-        threadgroup float* run_v = reinterpret_cast<threadgroup float*>(tg_i + TM * ROWS_PASS);
-        threadgroup int* run_i = reinterpret_cast<threadgroup int*>(run_v + WIDE_CAP * MAX_TOPK);
-        threadgroup float* run_max = reinterpret_cast<threadgroup float*>(run_i + WIDE_CAP * MAX_TOPK);
-        threadgroup float* run_sum = run_max + WIDE_CAP;
+    threadgroup float* x_sum64 = reinterpret_cast<threadgroup float*>(smem_raw);
+    threadgroup float* tg_v = x_sum64 + TM * 32;
+    threadgroup int* tg_i = reinterpret_cast<threadgroup int*>(tg_v + TM * ROWS_PASS);
 
-        for (int m = 0; m < M; ++m) {
-            tnx_q2_x_sum64_row(x_rot + size_t(m) * size_t(K), K, ng64, tid, x_sum64 + m * 32);
+    const int m_limit = (TM == 1) ? 1 : M;
+    for (int m_base = 0; m_base < m_limit; m_base += TM) {
+        if (m_base > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        Q2SsaBank<TM, int> m_idx;
+        q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
+            constexpr int ml = decltype(ic)::value;
+            m_idx.template at<ml>() = tnx_lmh_imin(m_base + ml, M - 1);
+        });
+
+        if (sum64_tg) {
+            q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
+                constexpr int ml = decltype(ic)::value;
+                tnx_q2_x_sum64_row(x_rot + size_t(m_idx.template at<ml>()) * size_t(K), K, ng64, tid, x_sum64 + ml * 32);
+            });
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        Q2SsaBank<TM, float> best_v;
+        Q2SsaBank<TM, int> best_i;
+        q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
+            constexpr int ml = decltype(ic)::value;
+            best_v.template at<ml>() = -INFINITY;
+            best_i.template at<ml>() = VOCAB;
+        });
+        float acc_max = -INFINITY;
+        float acc_sum = 0.0f;
+        float top_v = -INFINITY;
+        int top_i = VOCAB;
 
         for (int pass = 0; pass < N_PASSES; ++pass) {
             const int n = n0 + pass * ROWS_PASS + tg_row32;
@@ -577,74 +592,78 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
             const device half* ws_row = ws_q2 + size_t(n_safe) * size_t(ng64);
             const device half* wb_row = wb_q2 + size_t(n_safe) * size_t(ng64);
 
-            Q2Reg4 reg4;
-            auto load_reg = [&](int it, thread uint4* pw, thread half* qs, thread half* qb) __attribute__((always_inline)) {
-                const int g = lk + it * LPR;
-                if (g < ng64) {
-                    *pw = *reinterpret_cast<const device uint4*>(w_row + size_t(g) * 16u);
-                    *qs = ws_row[g];
-                    *qb = wb_row[g];
-                } else {
-                    *pw = uint4(0); *qs = 0.0h; *qb = 0.0h;
+            Q2SsaBank<TM, float> acc;
+            q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
+                acc.template at<decltype(ic)::value>() = 0.0f;
+            });
+
+            if (lk < ng64) {
+                uint4 pw_cur = *reinterpret_cast<const device uint4*>(w_row + size_t(lk) * 16u);
+                half qs_cur = ws_row[lk];
+                half qb_cur = wb_row[lk];
+                for (int g = lk; g < ng64; g += LPR) {
+                    uint4 pw_nxt = uint4(0);
+                    half qs_nxt = 0.0h, qb_nxt = 0.0h;
+                    const int g_nxt = g + LPR;
+                    if (g_nxt < ng64) {
+                        pw_nxt = *reinterpret_cast<const device uint4*>(w_row + size_t(g_nxt) * 16u);
+                        qs_nxt = ws_row[g_nxt];
+                        qb_nxt = wb_row[g_nxt];
+                    }
+                    const float qs_f = float(qs_cur);
+                    const float qb_f = float(qb_cur);
+
+                    half4 h0, h1, h2, h3, h4, h5, h6, h7;
+                    tnx_q2_decode16(pw_cur.x, h0, h1, h2, h3);
+                    tnx_q2_decode16(pw_cur.y, h4, h5, h6, h7);
+                    Q2SsaBank<TM, float> d_grp;
+                    Q2SsaBank<TM, float> s_grp;
+                    q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
+                        constexpr int ml = decltype(ic)::value;
+                        const device half4* xp = reinterpret_cast<const device half4*>(x_rot + size_t(m_idx.template at<ml>()) * size_t(K) + size_t(g) * 64u);
+                        s_grp.template at<ml>() = 0.0f;
+                        d_grp.template at<ml>() = tnx_q2_dot32_dev(xp, h0, h1, h2, h3, h4, h5, h6, h7, !sum64_tg, s_grp.template at<ml>());
+                    });
+                    tnx_q2_decode16(pw_cur.z, h0, h1, h2, h3);
+                    tnx_q2_decode16(pw_cur.w, h4, h5, h6, h7);
+                    q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
+                        constexpr int ml = decltype(ic)::value;
+                        const device half4* xp = reinterpret_cast<const device half4*>(x_rot + size_t(m_idx.template at<ml>()) * size_t(K) + size_t(g) * 64u + 32u);
+                        float s_hi = 0.0f;
+                        const float d = d_grp.template at<ml>() + tnx_q2_dot32_dev(xp, h0, h1, h2, h3, h4, h5, h6, h7, !sum64_tg, s_hi);
+                        const float sx = sum64_tg ? x_sum64[ml * 32 + g] : (s_grp.template at<ml>() + s_hi);
+                        acc.template at<ml>() = fma(d, qs_f, fma(sx, qb_f, acc.template at<ml>()));
+                    });
+                    pw_cur = pw_nxt; qs_cur = qs_nxt; qb_cur = qb_nxt;
                 }
-            };
-            load_reg(0, &reg4.pw0, &reg4.qs0, &reg4.qb0);
-            load_reg(1, &reg4.pw1, &reg4.qs1, &reg4.qb1);
-            load_reg(2, &reg4.pw2, &reg4.qs2, &reg4.qb2);
-            load_reg(3, &reg4.pw3, &reg4.qs3, &reg4.qb3);
+            }
+
+            q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
+                thread float& a = acc.template at<decltype(ic)::value>();
+                a += simd_shuffle_xor(a, ushort(1));
+                a += simd_shuffle_xor(a, ushort(2));
+                a += simd_shuffle_xor(a, ushort(4));
+            });
 
             bool masked = false;
             if (lk == 0 && live_n && has_mask) masked = (b.qs__op_mask[n] != 0u);
             const bool active = (lk == 0) && live_n && !masked;
 
-            for (int m_base = 0; m_base < M; m_base += TM) {
-                Q2SsaBank<TM, int> m_idx;
-                Q2SsaBank<TM, float> acc;
-                q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                    constexpr int ml = decltype(ic)::value;
-                    m_idx.template at<ml>() = tnx_lmh_imin(m_base + ml, M - 1);
-                    acc.template at<ml>() = 0.0f;
-                });
-
-                auto step_reg = [&](int it, uint4 pw, half qs, half qb) __attribute__((always_inline)) {
-                    const int g = lk + it * LPR;
-                    if (g < ng64) {
-                        const float qs_f = float(qs);
-                        const float qb_f = float(qb);
-                        half4 h0, h1, h2, h3, h4, h5, h6, h7;
-                        tnx_q2_decode16(pw.x, h0, h1, h2, h3);
-                        tnx_q2_decode16(pw.y, h4, h5, h6, h7);
-                        Q2SsaBank<TM, float> d_grp;
-                        float dummy_s = 0.0f;
-                        q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                            constexpr int ml = decltype(ic)::value;
-                            const device half4* xp = reinterpret_cast<const device half4*>(x_rot + size_t(m_idx.template at<ml>()) * size_t(K) + size_t(g) * 64u);
-                            d_grp.template at<ml>() = tnx_q2_dot32_dev(xp, h0, h1, h2, h3, h4, h5, h6, h7, false, dummy_s);
-                        });
-                        tnx_q2_decode16(pw.z, h0, h1, h2, h3);
-                        tnx_q2_decode16(pw.w, h4, h5, h6, h7);
-                        q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                            constexpr int ml = decltype(ic)::value;
-                            const int mi = m_idx.template at<ml>();
-                            const device half4* xp = reinterpret_cast<const device half4*>(x_rot + size_t(mi) * size_t(K) + size_t(g) * 64u + 32u);
-                            const float d = d_grp.template at<ml>() + tnx_q2_dot32_dev(xp, h0, h1, h2, h3, h4, h5, h6, h7, false, dummy_s);
-                            const float sx = x_sum64[mi * 32 + g];
-                            acc.template at<ml>() = fma(d, qs_f, fma(sx, qb_f, acc.template at<ml>()));
-                        });
-                    }
-                };
-                step_reg(0, reg4.pw0, reg4.qs0, reg4.qb0);
-                step_reg(1, reg4.pw1, reg4.qs1, reg4.qb1);
-                step_reg(2, reg4.pw2, reg4.qs2, reg4.qb2);
-                step_reg(3, reg4.pw3, reg4.qs3, reg4.qb3);
-
-                q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                    thread float& a = acc.template at<decltype(ic)::value>();
-                    a += simd_shuffle_xor(a, ushort(1));
-                    a += simd_shuffle_xor(a, ushort(2));
-                    a += simd_shuffle_xor(a, ushort(4));
-                });
-
+            if (topk1) {
+                if (lk == 0) {
+                    q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
+                        constexpr int ml = decltype(ic)::value;
+                        if (active) {
+                            const float cval = Loader::round_score(acc.template at<ml>(), p);
+                            if (tnx_lmh_isfinite(cval)) {
+                                thread float& bv = best_v.template at<ml>();
+                                thread int& bi = best_i.template at<ml>();
+                                if (cval > bv || (cval == bv && n < bi)) { bv = cval; bi = n; }
+                            }
+                        }
+                    });
+                }
+            } else {
                 if (lk == 0) {
                     q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
                         constexpr int ml = decltype(ic)::value;
@@ -661,305 +680,69 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 const int m_sg = m_base + int(sgi);
-                if (m_sg < M) {
-                    float v = tg_v[int(sgi) * ROWS_PASS + int(lane)];
-                    int id = tg_i[int(sgi) * ROWS_PASS + int(lane)];
-                    if (topk1) {
+                if (int(sgi) < TM && m_sg < M) {
+                    const float v = tg_v[int(sgi) * ROWS_PASS + int(lane)];
+                    const int id = tg_i[int(sgi) * ROWS_PASS + int(lane)];
+                    if constexpr (NEED_LSE) {
                         const float pmax = tnx_lmh_simd_fmax(v);
-                        const uint pidu = tnx_lmh_simd_umin((v == pmax) ? uint(id) : 0xFFFFFFFFu);
-                        if (lane == 0u) {
-                            const int pid = tnx_lmh_isfinite(pmax) ? int(pidu) : VOCAB;
-                            if (pass == 0) {
-                                run_v[m_sg] = pmax;
-                                run_i[m_sg] = pid;
-                            } else {
-                                const float prev_v = run_v[m_sg];
-                                const int prev_i = run_i[m_sg];
-                                if (pmax > prev_v || (pmax == prev_v && pid < prev_i)) {
-                                    run_v[m_sg] = pmax;
-                                    run_i[m_sg] = pid;
-                                }
-                            }
-                        }
-                    } else {
-                        if constexpr (NEED_LSE) {
-                            const float pmax = tnx_lmh_simd_fmax(v);
-                            const float psum = simd_sum((tnx_lmh_isfinite(v) && tnx_lmh_isfinite(pmax)) ? exp(v - pmax) : 0.0f);
-                            if (lane == 0u) {
-                                if (pass == 0) {
-                                    run_max[m_sg] = (tnx_lmh_isfinite(pmax) && psum > 0.0f) ? pmax : -INFINITY;
-                                    run_sum[m_sg] = (tnx_lmh_isfinite(pmax) && psum > 0.0f) ? psum : 0.0f;
-                                } else if (tnx_lmh_isfinite(pmax) && psum > 0.0f) {
-                                    float pm = run_max[m_sg];
-                                    float ps = run_sum[m_sg];
-                                    tnx_lmh_lse_merge(pm, ps, pmax, psum);
-                                    run_max[m_sg] = pm;
-                                    run_sum[m_sg] = ps;
-                                }
-                            }
-                        }
-                        const int run_base = m_sg * TOP_K_P1;
-                        if (pass == 0) {
-                            for (int r = 0; r < TOP_K_P1; ++r) {
-                                const float best = tnx_lmh_simd_fmax(v);
-                                const uint best_idu = tnx_lmh_simd_umin((v == best) ? uint(id) : 0xFFFFFFFFu);
-                                const uint win = tnx_lmh_simd_umin((v == best && uint(id) == best_idu) ? lane : 64u);
-                                if (lane == 0u) {
-                                    run_v[run_base + r] = best;
-                                    run_i[run_base + r] = tnx_lmh_isfinite(best) ? int(best_idu) : VOCAB;
-                                }
-                                if (lane == win) { v = -INFINITY; id = VOCAB; }
-                            }
-                        } else {
-                            const float thresh_v = run_v[run_base + (TOP_K_P1 - 1)];
-                            const int thresh_i = run_i[run_base + (TOP_K_P1 - 1)];
-                            const float pass_max = tnx_lmh_simd_fmax(v);
-                            const uint pass_idu = tnx_lmh_simd_umin((v == pass_max) ? uint(id) : 0xFFFFFFFFu);
-                            if (pass_max > thresh_v || (pass_max == thresh_v && pass_idu < uint(thresh_i))) {
-                                float mv = (lane < uint(TOP_K_P1)) ? run_v[run_base + int(lane)] : -INFINITY;
-                                int mi = (lane < uint(TOP_K_P1)) ? run_i[run_base + int(lane)] : VOCAB;
-                                for (int r = 0; r < TOP_K_P1; ++r) {
-                                    const float best = tnx_lmh_simd_fmax(v);
-                                    const uint best_idu = tnx_lmh_simd_umin((v == best) ? uint(id) : 0xFFFFFFFFu);
-                                    const uint win = tnx_lmh_simd_umin((v == best && uint(id) == best_idu) ? lane : 64u);
-                                    if (lane == uint(TOP_K_P1 + r)) {
-                                        mv = best; mi = tnx_lmh_isfinite(best) ? int(best_idu) : VOCAB;
-                                    }
-                                    if (lane == win) { v = -INFINITY; id = VOCAB; }
-                                }
-                                for (int r = 0; r < TOP_K_P1; ++r) {
-                                    const float best = tnx_lmh_simd_fmax(mv);
-                                    const uint best_idu = tnx_lmh_simd_umin((mv == best) ? uint(mi) : 0xFFFFFFFFu);
-                                    const uint win = tnx_lmh_simd_umin((mv == best && uint(mi) == best_idu) ? lane : 64u);
-                                    if (lane == 0u) {
-                                        run_v[run_base + r] = best;
-                                        run_i[run_base + r] = tnx_lmh_isfinite(best) ? int(best_idu) : VOCAB;
-                                    }
-                                    if (lane == win) { mv = -INFINITY; mi = VOCAB; }
-                                }
-                            }
+                        const float psum = simd_sum((tnx_lmh_isfinite(v) && tnx_lmh_isfinite(pmax)) ? exp(v - pmax) : 0.0f);
+                        if (tnx_lmh_isfinite(pmax) && psum > 0.0f) {
+                            tnx_lmh_lse_merge(acc_max, acc_sum, pmax, psum);
                         }
                     }
+                    tnx_q2_bitonic_merge(pass, lane, v, id, top_v, top_i);
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (pass + 1 < N_PASSES) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
 
-        for (int m = int(sgi); m < M; m += NSG) {
-            const size_t ms_idx = size_t(m) * size_t(NUM_TGS) + size_t(tgid);
-            if (topk1) {
+        if (topk1) {
+            q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
+                constexpr int ml = decltype(ic)::value;
+                float bv = best_v.template at<ml>();
+                int bi = best_i.template at<ml>();
+                const float ov8 = simd_shuffle_xor(bv, ushort(8));
+                const int oi8 = simd_shuffle_xor(bi, ushort(8));
+                if (ov8 > bv || (ov8 == bv && oi8 < bi)) { bv = ov8; bi = oi8; }
+                const float ov16 = simd_shuffle_xor(bv, ushort(16));
+                const int oi16 = simd_shuffle_xor(bi, ushort(16));
+                if (ov16 > bv || (ov16 == bv && oi16 < bi)) { bv = ov16; bi = oi16; }
                 if (lane == 0u) {
-                    b.qs__op_out_v[ms_idx] = run_v[m];
-                    b.qs__op_out_i[ms_idx] = run_i[m];
+                    tg_v[ml * NSG + int(sgi)] = bv;
+                    tg_i[ml * NSG + int(sgi)] = bi;
                 }
-            } else {
+            });
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int m_sg = m_base + int(sgi);
+            if (int(sgi) < TM && m_sg < M) {
+                float bv = (lane < uint(NSG)) ? tg_v[int(sgi) * NSG + int(lane)] : -INFINITY;
+                int bi = (lane < uint(NSG)) ? tg_i[int(sgi) * NSG + int(lane)] : VOCAB;
+#pragma clang loop unroll(full)
+                for (ushort off = 1u; off < ushort(NSG); off <<= 1) {
+                    const float ov = simd_shuffle_xor(bv, off);
+                    const int oi = simd_shuffle_xor(bi, off);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0u) {
+                    const size_t ms_idx = size_t(m_sg) * size_t(NUM_TGS) + size_t(tgid);
+                    b.qs__op_out_v[ms_idx] = bv;
+                    b.qs__op_out_i[ms_idx] = tnx_lmh_isfinite(bv) ? bi : VOCAB;
+                }
+            }
+        } else {
+            const int m_sg = m_base + int(sgi);
+            if (int(sgi) < TM && m_sg < M) {
+                const size_t ms_idx = size_t(m_sg) * size_t(NUM_TGS) + size_t(tgid);
                 if constexpr (NEED_LSE) {
                     if (lane == 0u) {
-                        b.qs__op_out_max[ms_idx] = run_max[m];
-                        b.qs__op_out_sum[ms_idx] = run_sum[m];
+                        b.qs__op_out_max[ms_idx] = acc_max;
+                        b.qs__op_out_sum[ms_idx] = acc_sum;
                     }
                 }
                 if (lane < uint(TOP_K_P1)) {
                     const size_t base_k = ms_idx * size_t(TOP_K_P1);
-                    b.qs__op_out_v[base_k + size_t(lane)] = run_v[m * TOP_K_P1 + int(lane)];
-                    b.qs__op_out_i[base_k + size_t(lane)] = run_i[m * TOP_K_P1 + int(lane)];
-                }
-            }
-        }
-    } else {
-        threadgroup float* x_sum64 = reinterpret_cast<threadgroup float*>(smem_raw);
-        threadgroup float* tg_v = x_sum64 + TM * 32;
-        threadgroup int* tg_i = reinterpret_cast<threadgroup int*>(tg_v + TM * ROWS_PASS);
-
-        const int m_limit = (TM == 1) ? 1 : M;
-        for (int m_base = 0; m_base < m_limit; m_base += TM) {
-            if (m_base > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-            Q2SsaBank<TM, int> m_idx;
-            q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                constexpr int ml = decltype(ic)::value;
-                m_idx.template at<ml>() = tnx_lmh_imin(m_base + ml, M - 1);
-            });
-
-            if (sum64_tg) {
-                q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                    constexpr int ml = decltype(ic)::value;
-                    tnx_q2_x_sum64_row(x_rot + size_t(m_idx.template at<ml>()) * size_t(K), K, ng64, tid, x_sum64 + ml * 32);
-                });
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-
-            Q2SsaBank<TM, float> best_v;
-            Q2SsaBank<TM, int> best_i;
-            q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                constexpr int ml = decltype(ic)::value;
-                best_v.template at<ml>() = -INFINITY;
-                best_i.template at<ml>() = VOCAB;
-            });
-            float acc_max = -INFINITY;
-            float acc_sum = 0.0f;
-            float top_v = -INFINITY;
-            int top_i = VOCAB;
-
-            for (int pass = 0; pass < N_PASSES; ++pass) {
-                const int n = n0 + pass * ROWS_PASS + tg_row32;
-                const bool live_n = (n < VOCAB);
-                const int n_safe = tnx_lmh_imin(n, VOCAB - 1);
-                const device uchar* w_row = b.qs__op_wq_q2 + size_t(n_safe) * size_t(K / 4);
-                const device half* ws_row = ws_q2 + size_t(n_safe) * size_t(ng64);
-                const device half* wb_row = wb_q2 + size_t(n_safe) * size_t(ng64);
-
-                Q2SsaBank<TM, float> acc;
-                q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                    acc.template at<decltype(ic)::value>() = 0.0f;
-                });
-
-                if (lk < ng64) {
-                    uint4 pw_cur = *reinterpret_cast<const device uint4*>(w_row + size_t(lk) * 16u);
-                    half qs_cur = ws_row[lk];
-                    half qb_cur = wb_row[lk];
-                    for (int g = lk; g < ng64; g += LPR) {
-                        uint4 pw_nxt = uint4(0);
-                        half qs_nxt = 0.0h, qb_nxt = 0.0h;
-                        const int g_nxt = g + LPR;
-                        if (g_nxt < ng64) {
-                            pw_nxt = *reinterpret_cast<const device uint4*>(w_row + size_t(g_nxt) * 16u);
-                            qs_nxt = ws_row[g_nxt];
-                            qb_nxt = wb_row[g_nxt];
-                        }
-                        const float qs_f = float(qs_cur);
-                        const float qb_f = float(qb_cur);
-
-                        half4 h0, h1, h2, h3, h4, h5, h6, h7;
-                        tnx_q2_decode16(pw_cur.x, h0, h1, h2, h3);
-                        tnx_q2_decode16(pw_cur.y, h4, h5, h6, h7);
-                        Q2SsaBank<TM, float> d_grp;
-                        Q2SsaBank<TM, float> s_grp;
-                        q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                            constexpr int ml = decltype(ic)::value;
-                            const device half4* xp = reinterpret_cast<const device half4*>(x_rot + size_t(m_idx.template at<ml>()) * size_t(K) + size_t(g) * 64u);
-                            s_grp.template at<ml>() = 0.0f;
-                            d_grp.template at<ml>() = tnx_q2_dot32_dev(xp, h0, h1, h2, h3, h4, h5, h6, h7, !sum64_tg, s_grp.template at<ml>());
-                        });
-                        tnx_q2_decode16(pw_cur.z, h0, h1, h2, h3);
-                        tnx_q2_decode16(pw_cur.w, h4, h5, h6, h7);
-                        q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                            constexpr int ml = decltype(ic)::value;
-                            const device half4* xp = reinterpret_cast<const device half4*>(x_rot + size_t(m_idx.template at<ml>()) * size_t(K) + size_t(g) * 64u + 32u);
-                            float s_hi = 0.0f;
-                            const float d = d_grp.template at<ml>() + tnx_q2_dot32_dev(xp, h0, h1, h2, h3, h4, h5, h6, h7, !sum64_tg, s_hi);
-                            const float sx = sum64_tg ? x_sum64[ml * 32 + g] : (s_grp.template at<ml>() + s_hi);
-                            acc.template at<ml>() = fma(d, qs_f, fma(sx, qb_f, acc.template at<ml>()));
-                        });
-                        pw_cur = pw_nxt; qs_cur = qs_nxt; qb_cur = qb_nxt;
-                    }
-                }
-
-                q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                    thread float& a = acc.template at<decltype(ic)::value>();
-                    a += simd_shuffle_xor(a, ushort(1));
-                    a += simd_shuffle_xor(a, ushort(2));
-                    a += simd_shuffle_xor(a, ushort(4));
-                });
-
-                bool masked = false;
-                if (lk == 0 && live_n && has_mask) masked = (b.qs__op_mask[n] != 0u);
-                const bool active = (lk == 0) && live_n && !masked;
-
-                if (topk1) {
-                    if (lk == 0) {
-                        q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                            constexpr int ml = decltype(ic)::value;
-                            if (active) {
-                                const float cval = Loader::round_score(acc.template at<ml>(), p);
-                                if (tnx_lmh_isfinite(cval)) {
-                                    thread float& bv = best_v.template at<ml>();
-                                    thread int& bi = best_i.template at<ml>();
-                                    if (cval > bv || (cval == bv && n < bi)) { bv = cval; bi = n; }
-                                }
-                            }
-                        });
-                    }
-                } else {
-                    if (lk == 0) {
-                        q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                            constexpr int ml = decltype(ic)::value;
-                            float val = -INFINITY;
-                            int idx = VOCAB;
-                            if (active) {
-                                const float cval = Loader::round_score(acc.template at<ml>(), p);
-                                if (tnx_lmh_isfinite(cval)) { val = cval; idx = n; }
-                            }
-                            tg_v[ml * ROWS_PASS + tg_row32] = val;
-                            tg_i[ml * ROWS_PASS + tg_row32] = idx;
-                        });
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                    const int m_sg = m_base + int(sgi);
-                    if (int(sgi) < TM && m_sg < M) {
-                        const float v = tg_v[int(sgi) * ROWS_PASS + int(lane)];
-                        const int id = tg_i[int(sgi) * ROWS_PASS + int(lane)];
-                        if constexpr (NEED_LSE) {
-                            const float pmax = tnx_lmh_simd_fmax(v);
-                            const float psum = simd_sum((tnx_lmh_isfinite(v) && tnx_lmh_isfinite(pmax)) ? exp(v - pmax) : 0.0f);
-                            if (tnx_lmh_isfinite(pmax) && psum > 0.0f) {
-                                tnx_lmh_lse_merge(acc_max, acc_sum, pmax, psum);
-                            }
-                        }
-                        tnx_q2_bitonic_merge(pass, lane, v, id, top_v, top_i);
-                    }
-                    if (pass + 1 < N_PASSES) threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-            }
-
-            if (topk1) {
-                q2_unroll_tm<TM>([&](auto ic) __attribute__((always_inline)) {
-                    constexpr int ml = decltype(ic)::value;
-                    float bv = best_v.template at<ml>();
-                    int bi = best_i.template at<ml>();
-                    const float ov8 = simd_shuffle_xor(bv, ushort(8));
-                    const int oi8 = simd_shuffle_xor(bi, ushort(8));
-                    if (ov8 > bv || (ov8 == bv && oi8 < bi)) { bv = ov8; bi = oi8; }
-                    const float ov16 = simd_shuffle_xor(bv, ushort(16));
-                    const int oi16 = simd_shuffle_xor(bi, ushort(16));
-                    if (ov16 > bv || (ov16 == bv && oi16 < bi)) { bv = ov16; bi = oi16; }
-                    if (lane == 0u) {
-                        tg_v[ml * NSG + int(sgi)] = bv;
-                        tg_i[ml * NSG + int(sgi)] = bi;
-                    }
-                });
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                const int m_sg = m_base + int(sgi);
-                if (int(sgi) < TM && m_sg < M) {
-                    float bv = (lane < uint(NSG)) ? tg_v[int(sgi) * NSG + int(lane)] : -INFINITY;
-                    int bi = (lane < uint(NSG)) ? tg_i[int(sgi) * NSG + int(lane)] : VOCAB;
-#pragma clang loop unroll(full)
-                    for (ushort off = 1u; off < ushort(NSG); off <<= 1) {
-                        const float ov = simd_shuffle_xor(bv, off);
-                        const int oi = simd_shuffle_xor(bi, off);
-                        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-                    }
-                    if (lane == 0u) {
-                        const size_t ms_idx = size_t(m_sg) * size_t(NUM_TGS) + size_t(tgid);
-                        b.qs__op_out_v[ms_idx] = bv;
-                        b.qs__op_out_i[ms_idx] = tnx_lmh_isfinite(bv) ? bi : VOCAB;
-                    }
-                }
-            } else {
-                const int m_sg = m_base + int(sgi);
-                if (int(sgi) < TM && m_sg < M) {
-                    const size_t ms_idx = size_t(m_sg) * size_t(NUM_TGS) + size_t(tgid);
-                    if constexpr (NEED_LSE) {
-                        if (lane == 0u) {
-                            b.qs__op_out_max[ms_idx] = acc_max;
-                            b.qs__op_out_sum[ms_idx] = acc_sum;
-                        }
-                    }
-                    if (lane < uint(TOP_K_P1)) {
-                        const size_t base_k = ms_idx * size_t(TOP_K_P1);
-                        b.qs__op_out_v[base_k + size_t(lane)] = top_v;
-                        b.qs__op_out_i[base_k + size_t(lane)] = tnx_lmh_isfinite(top_v) ? top_i : VOCAB;
-                    }
+                    b.qs__op_out_v[base_k + size_t(lane)] = top_v;
+                    b.qs__op_out_i[base_k + size_t(lane)] = tnx_lmh_isfinite(top_v) ? top_i : VOCAB;
                 }
             }
         }
@@ -1009,18 +792,15 @@ struct Q2NaxExtM128Bn64LseLoader   { typedef Q2G64NaxExtLoaderBase<64,  32, 2, 4
 struct Q2NaxExtBn128NoLseLoader    { typedef Q2G64NaxExtLoaderBase<128, 32, 1, 4, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
 struct Q2NaxExtBn128LseLoader      { typedef Q2G64NaxExtLoaderBase<128, 32, 1, 4, true>  Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
 
-// ── 2. Extended STEP 15 Q2-G64 SIMT GEMV & WideGemv loaders (6 graphs, 0 allocas) ──
-template <int kTmVal, bool kWideRegWVal, bool kNeedLseVal>
+// ── 2. Extended STEP 15 Q2-G64 SIMT GEMV & WideGemv loaders (4 graphs, 0 allocas) ──
+template <int kTmVal, bool kNeedLseVal>
 struct Q2G64GemvExtLoaderBase {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool kIsExt = true;
     QS_STATIC_CONSTEXPR int kBm = kTmVal;
-    QS_STATIC_CONSTEXPR bool kWideRegW = kWideRegWVal;
     QS_STATIC_CONSTEXPR bool kNeedLse = kNeedLseVal;
-    QS_STATIC_CONSTEXPR qs_u32 kSmemBytes = kWideRegWVal
-        ? (kNeedLseVal ? 27648u : 26624u)
-        : (qs_u32(kTmVal) * 384u);
+    QS_STATIC_CONSTEXPR qs_u32 kSmemBytes = qs_u32(kTmVal) * 384u;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) {
         return ctx.qs__op_x_rot[(size_t)ctx.row_idx * 2048u + (size_t)ctx.col_idx];
@@ -1031,10 +811,7 @@ struct Q2G64GemvExtLoaderBase {
     static QS_DEVICE QS_FORCEINLINE int num_tgs() { return int(tnx_fc_lmh_num_tgs); }
     static QS_DEVICE QS_FORCEINLINE int topk_p1() { return int(tnx_fc_lmh_topk_p1); }
     static QS_DEVICE QS_FORCEINLINE bool has_mask() { return tnx_fc_lmh_has_mask != 0u; }
-    static QS_DEVICE QS_FORCEINLINE bool sum64_tg() {
-        if constexpr (kWideRegWVal) return true;
-        else return tnx_fc_n8g_sum64 != 0u;
-    }
+    static QS_DEVICE QS_FORCEINLINE bool sum64_tg() { return tnx_fc_n8g_sum64 != 0u; }
     static QS_DEVICE QS_FORCEINLINE bool topk1() {
         if constexpr (kNeedLseVal) return false;
         else return tnx_fc_lmh_topk1 != 0u;
@@ -1052,12 +829,10 @@ struct Q2G64GemvExtLoaderBase {
 #endif
 };
 
-struct Q2GemvExtTm1NoLseLoader     { typedef Q2G64GemvExtLoaderBase<1, false, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
-struct Q2GemvExtTm1LseLoader       { typedef Q2G64GemvExtLoaderBase<1, false, true>  Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
-struct Q2GemvExtTm8NoLseLoader     { typedef Q2G64GemvExtLoaderBase<8, false, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
-struct Q2GemvExtTm8LseLoader       { typedef Q2G64GemvExtLoaderBase<8, false, true>  Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
-struct Q2GemvExtWideRegNoLseLoader { typedef Q2G64GemvExtLoaderBase<8, true,  false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
-struct Q2GemvExtWideRegLseLoader   { typedef Q2G64GemvExtLoaderBase<8, true,  true>  Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Q2GemvExtTm1NoLseLoader     { typedef Q2G64GemvExtLoaderBase<1, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Q2GemvExtTm1LseLoader       { typedef Q2G64GemvExtLoaderBase<1, true>  Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Q2GemvExtTm8NoLseLoader     { typedef Q2G64GemvExtLoaderBase<8, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+struct Q2GemvExtTm8LseLoader       { typedef Q2G64GemvExtLoaderBase<8, true>  Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
 
 // ── 3. Extended STEP 17 Q2-G64 rerank loaders (3 caller-backed f16 graphs) ──
 template <bool kNeedLseVal, bool kReturnTopKVal>

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Shared Metal 4.0 function constants (`217..225`), zero-nonfinite-lint math helpers,
-// scalar SSA register banks (`Q2SsaBank`, `Q2Reg4`), and shared TG argmax finalizer
-// (`tnx_lmh_tg_argmax_finalize`) for Package E F5b (`groups/nax_int8/` LM Head).
+// single-owner Q2 decode / online LSE merge helpers, and scalar SSA register banks (`Q2SsaBank`)
+// for Package E F5b (`groups/nax_int8/` Q2-G64 LM Head: STEP 15 & STEP 17).
 //
 // Disjoint from `quant` (`0..5`), `dense_int8` (`100..111`), `nax_int8_moe_core` (`200..204`),
 // and `nax_int8_f5a_common` (`205..216`).
@@ -17,7 +17,6 @@
 
 constant uint tnx_fc_lmh_vocab     [[function_constant(217)]];
 constant uint tnx_fc_lmh_num_tgs   [[function_constant(218)]];
-constant uint tnx_fc_lmh_shards    [[function_constant(219)]];
 constant uint tnx_fc_lmh_has_mask  [[function_constant(220)]];
 constant uint tnx_fc_lmh_out_dt    [[function_constant(221)]]; // 0=bf16, 1=f16, 2=f32
 constant uint tnx_fc_lmh_topk      [[function_constant(222)]];
@@ -31,15 +30,8 @@ namespace qs_hooks {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 static QS_DEVICE QS_FORCEINLINE int tnx_lmh_imin(int a, int b) { return (a < b) ? a : b; }
 static QS_DEVICE QS_FORCEINLINE int tnx_lmh_imax(int a, int b) { return (a > b) ? a : b; }
-static QS_DEVICE QS_FORCEINLINE uint tnx_lmh_umin(uint a, uint b) { return (a < b) ? a : b; }
-static QS_DEVICE QS_FORCEINLINE int tnx_lmh_clamp_i(int v, int lo, int hi) {
-    return (v < lo) ? lo : ((v > hi) ? hi : v);
-}
 static QS_DEVICE QS_FORCEINLINE bool tnx_lmh_isfinite(float x) {
     return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u;
-}
-static QS_DEVICE QS_FORCEINLINE bool tnx_lmh_isnan(float x) {
-    return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u;
 }
 static QS_DEVICE QS_FORCEINLINE float tnx_lmh_simd_fmax(float v) {
     using namespace metal;
@@ -62,7 +54,7 @@ static QS_DEVICE QS_FORCEINLINE uint tnx_lmh_simd_umin(uint v) {
     return v;
 }
 
-/// Single-owner online LogSumExp merge used by STEP 13, STEP 15 NAX, and STEP 15 SIMT/WideGemv.
+/// Single-owner online LogSumExp merge used by STEP 15 NAX and SIMT GEMV.
 static QS_DEVICE QS_FORCEINLINE void tnx_lmh_lse_merge(
     thread float& acc_m,
     thread float& acc_s,
@@ -81,7 +73,7 @@ static QS_DEVICE QS_FORCEINLINE void tnx_lmh_lse_merge(
     }
 }
 
-/// Single-owner 16-weight 2-bit unpack into 4 `half4` vectors (used by STEP 15 NAX and SIMT/WideGemv).
+/// Single-owner 16-weight 2-bit unpack into 4 `half4` vectors (used by STEP 15 NAX and SIMT GEMV).
 static QS_DEVICE QS_FORCEINLINE void tnx_q2_decode16(
     uint uv,
     thread half4& h0,
@@ -119,61 +111,6 @@ static QS_DEVICE QS_FORCEINLINE float tnx_lmh_round_cap(
         return cap * metal::precise::tanh(v * inv_cap);
     }
     return v;
-}
-
-/// Shared TG argmax reduction across simdgroups -> `out_v`/`out_i` (used by STEP 6 & STEP 10).
-/// `eval_row(int m, thread float* bv, thread int* bi)` populates per-thread `(bv, bi)` without
-/// allocating temporary C arrays (0 stack allocas for `kMaxM == 1`).
-template <int kMaxM, int LPR, typename Bindings, typename EvalRowFn>
-static QS_DEVICE QS_FORCEINLINE void tnx_lmh_tg_argmax_finalize(
-    QS_CONST_REF(Bindings) b,
-    QS_SHARED_PTR(qs_u8) smem,
-    int M,
-    int NSG,
-    int tgid,
-    uint sgi,
-    uint lane,
-    uint tid,
-    EvalRowFn eval_row
-) {
-    using namespace metal;
-    threadgroup float* tg_v = reinterpret_cast<threadgroup float*>(smem);
-    threadgroup int* tg_i = reinterpret_cast<threadgroup int*>(tg_v + M * NSG);
-    for (int m = 0; m < M; ++m) {
-        float bv = -INFINITY;
-        int bi = int(tnx_fc_lmh_vocab);
-        eval_row(m, &bv, &bi);
-#pragma clang loop unroll(full)
-        for (ushort off = ushort(LPR); off < 32u; off <<= 1u) {
-            const float ov = simd_shuffle_xor(bv, off);
-            const int oi = simd_shuffle_xor(bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-        }
-        if (lane == 0u) {
-            tg_v[m * NSG + int(sgi)] = bv;
-            tg_i[m * NSG + int(sgi)] = bi;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tid < uint(M)) {
-        const uint m = tid;
-        float gmx = tg_v[m * uint(NSG) + 0u];
-        int gid = tg_i[m * uint(NSG) + 0u];
-        for (uint s = 1u; s < uint(NSG); ++s) {
-            const float ov = tg_v[m * uint(NSG) + s];
-            const int oi = tg_i[m * uint(NSG) + s];
-            if (ov > gmx || (ov == gmx && oi < gid)) { gmx = ov; gid = oi; }
-        }
-        size_t at;
-        if constexpr (kMaxM == 1) {
-            at = size_t(tgid);
-        } else {
-            at = size_t(m) * size_t(tnx_fc_lmh_num_tgs) + size_t(tgid);
-        }
-        b.qs__op_out_v[at] = gmx;
-        b.qs__op_out_i[at] = gid;
-    }
 }
 
 /// Scalar-SSA register bank for `TM in {1, 8}` — zero C arrays, zero LLVM stack allocas!
@@ -228,17 +165,6 @@ struct Q2SsaBank<8, T> {
         else return v7;
     }
 };
-
-/// Scalar-SSA 4-iteration Q2 weight/scale/bias register cache for `WIDE_REG_W` (0 stack allocas).
-struct Q2Reg4 {
-    uint4 pw0, pw1, pw2, pw3;
-    half qs0, qs1, qs2, qs3;
-    half qb0, qb1, qb2, qb3;
-};
-
-static QS_DEVICE QS_FORCEINLINE float tnx_lmh_bank_get(const thread qs_cores::qs_gemv_ssa_bank<1>& a, int) { return a.v0; }
-template <int kMaxM>
-static QS_DEVICE QS_FORCEINLINE float tnx_lmh_bank_get(const thread qs_cores::qs_gemv_arr_view<kMaxM>& a, int m) { return a.arr[m]; }
 #endif
 
 } // namespace qs_hooks

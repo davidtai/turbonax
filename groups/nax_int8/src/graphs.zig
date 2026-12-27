@@ -5521,11 +5521,7 @@ comptime {
             std.mem.eql(u8, rid, "nax_int8_hint4l_moe_hot_s2_ws_bf16") or
             std.mem.eql(u8, rid, "nax_int8_moe_det5_build_table") or
             std.mem.eql(u8, rid, "nax_int8_moe_route_scan_b256_e256_bm64_ntg16") or
-            (std.mem.startsWith(u8, rid, "nax_int8_f5a_") and !std.mem.startsWith(u8, rid, "nax_int8_f5a_moe_coop_")) or
-            std.mem.eql(u8, rid, "nax_int8_f5b_s7_argmax_reduce") or
-            std.mem.eql(u8, rid, "nax_int8_f5b_s9_hint8_to_q4") or
-            std.mem.eql(u8, rid, "nax_int8_f5b_s13_q4_topk_p2") or
-            std.mem.eql(u8, rid, "nax_int8_f5b_s16_q2_fast_merge"))
+            (std.mem.startsWith(u8, rid, "nax_int8_f5a_") and !std.mem.startsWith(u8, rid, "nax_int8_f5a_moe_coop_")))
         {
             if (abi.hasParamsBinding()) {
                 @compileError("zero-param graphs must elide QS_PARAM binding");

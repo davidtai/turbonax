@@ -1219,7 +1219,10 @@ pub fn gemvHint8Fused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, ou
 
 /// Why `gemvHint8Argmax` refuses a call, or null when it takes it.
 pub fn refusalArgmax(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, vocab: c_int, shards: c_int) ?[]const u8 {
-    return f5b_refusal.refusalArgmax(toF5aDesc(x), toF5aDesc(wq), toF5aDesc(ws), toF5aDt(out), vocab, shards);
+    if (hint8_gemv.refusal(x, wq, ws, out)) |why| return why;
+    if (vocab < 1 or vocab > mlx.getShape(wq)[0]) return "vocab must be 1..N";
+    if (shards < 1 or shards > 4096) return "shards must be 1..4096";
+    return null;
 }
 
 fn runBlockArgmaxReduce(
@@ -1300,10 +1303,9 @@ pub fn gemvHint8BlockArgmaxWithFastMode(
     const xs = mlx.getShape(x);
     const m = xs[0];
     const k = xs[1];
+    const f = bf64.Format.hint8(@intCast(k)).?;
     const is_row = mlx.getShape(ws).len == 1;
-    const raw_mode: u8 = fast_mode_override orelse envArgmaxM1FastMode();
-    const s6_plan = f5a_rules.resolveS6ArgmaxPlan(@intCast(m), @intCast(k), @intCast(vocab), is_row, .{ .argmax_m1_fast = raw_mode }) orelse return error.TurboNaxBadShape;
-    const b_blk: c_int = @intCast(s6_plan.b_blk);
+    const b_blk = hint8_gemv.resolveRowBBlk(f, m, k, is_row);
     const x_rot = try hint8_gemv.rotateHint8XWithDtype(x, .float16, s);
     defer _ = mlx.mlx_array_free(x_rot);
 
@@ -1317,9 +1319,20 @@ pub fn gemvHint8BlockArgmaxWithFastMode(
         return error.TurboNaxBadShape;
     }
 
-    const fast_mode: u8 = s6_plan.fast_mode;
-    const tg_x: c_int = @intCast(s6_plan.tg_x);
-    const num_tgs: c_int = @intCast(s6_plan.num_tgs);
+    const raw_mode: u8 = fast_mode_override orelse envArgmaxM1FastMode();
+    const fast_mode: u8 = if (m == 1 and raw_mode >= 1 and raw_mode <= 3) raw_mode else 0;
+    const nsg: c_int = switch (fast_mode) {
+        1, 3 => 4,
+        else => 8,
+    };
+    const rpt: c_int = switch (fast_mode) {
+        1, 2 => 2,
+        else => 1,
+    };
+    const lpr = @divExact(b_blk, 16);
+    const bn = nsg * @divExact(32, lpr) * rpt;
+    const tg_x = nsg * 32;
+    const num_tgs = @divTrunc(vocab + bn - 1, bn);
 
     const kern1 = try blockArgmaxGemvKernel(is_row, fast_mode);
     const xrot_dt = mlx.mlx_array_dtype(x_rot);
@@ -1391,10 +1404,14 @@ pub fn quantizeHint8ToQ4G64(
     ws: mlx.mlx_array,
     s: mlx.mlx_stream,
 ) !Q4G64Weight {
-    if (f5b_refusal.refusalHint8ToQ4G64(toF5aDesc(wq), toF5aDesc(ws)) != null) return error.TurboNaxBadShape;
     const wqs = mlx.getShape(wq);
+    const wss = mlx.getShape(ws);
+    if (wqs.len != 2 or wss.len != 2) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(wq) != .int8 or mlx.mlx_array_dtype(ws) != .float32) return error.TurboNaxBadShape;
     const n = wqs[0];
     const k = wqs[1];
+    if (n < 1 or k < 256 or @rem(k, 256) != 0) return error.TurboNaxBadShape;
+    if (wss[0] != @divExact(k, 256) or wss[1] != n) return error.TurboNaxBadShape;
 
     const kern = try hint8ToQ4Kernel();
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -1436,9 +1453,16 @@ pub fn gemvQ4G64BlockArgmax(
     shards: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (f5b_refusal.refusalQ4G64BlockArgmax(toF5aDesc(x), toF5aDesc(wq_q4), toF5aDesc(ws_q4), vocab, shards, toF5bMask(mask_opt)) != null) return error.TurboNaxBadShape;
     const xs = mlx.getShape(x);
+    const wqs = mlx.getShape(wq_q4);
+    const wss = mlx.getShape(ws_q4);
+    if (xs.len != 2 or wqs.len != 2 or wss.len != 2) return error.TurboNaxBadShape;
     const m = xs[0];
+    const k = xs[1];
+    if (m < 1 or m > max_m or k < 256 or @rem(k, 256) != 0) return error.TurboNaxBadShape;
+    if (wqs[1] != @divExact(k, 2) or wss[0] != wqs[0] or wss[1] != @divExact(k, 64)) return error.TurboNaxBadShape;
+    if (vocab < 1 or vocab > wqs[0] or shards < 1) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(wq_q4) != .uint8 or mlx.mlx_array_dtype(ws_q4) != .float16) return error.TurboNaxBadShape;
 
     const x_rot = try hint8_gemv.rotateHint8XWithDtype(x, .float16, s);
     defer _ = mlx.mlx_array_free(x_rot);
@@ -1449,6 +1473,9 @@ pub fn gemvQ4G64BlockArgmax(
     defer if (!has_mask) {
         _ = mlx.mlx_array_free(mask_arr);
     };
+    if (has_mask and (mlx.mlx_array_dtype(mask_arr) != .bool_ or mlx.getShape(mask_arr).len != 1 or mlx.getShape(mask_arr)[0] < vocab)) {
+        return error.TurboNaxBadShape;
+    }
 
     const bn: c_int = 32; // NSG=8 * ROWS_SG=4
     const num_tgs = @divTrunc(vocab + bn - 1, bn);
@@ -1520,9 +1547,17 @@ pub fn gemvQ4G64TopK(
     suppress_mask_opt: ?mlx.mlx_array,
     s: mlx.mlx_stream,
 ) !TopKResult {
-    if (f5b_refusal.refusalQ4G64TopK(toF5aDesc(x), toF5aDesc(w_q4), toF5aDesc(s_q4), toF5aDt(out_dt), vocab, top_k, toF5bMask(suppress_mask_opt)) != null) return error.TurboNaxBadShape;
     const xs = mlx.getShape(x);
+    const wqs = mlx.getShape(w_q4);
+    const wss = mlx.getShape(s_q4);
+    if (xs.len != 2 or wqs.len != 2 or wss.len != 2) return error.TurboNaxBadShape;
     const m = xs[0];
+    const k = xs[1];
+    if (m < 1 or m > max_m or k < 256 or @rem(k, 256) != 0) return error.TurboNaxBadShape;
+    if (wqs[1] != @divExact(k, 2) or wss[0] != wqs[0] or wss[1] != @divExact(k, 64)) return error.TurboNaxBadShape;
+    if (vocab < 1 or vocab > wqs[0] or top_k < 1 or top_k > 8 or top_k > vocab) return error.TurboNaxBadShape;
+    if (mlx.mlx_array_dtype(w_q4) != .uint8 or mlx.mlx_array_dtype(s_q4) != .float16) return error.TurboNaxBadShape;
+    if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
 
     const x_rot = try hint8_gemv.rotateHint8XWithDtype(x, .float16, s);
     defer _ = mlx.mlx_array_free(x_rot);
@@ -1533,6 +1568,9 @@ pub fn gemvQ4G64TopK(
     defer if (!has_mask) {
         _ = mlx.mlx_array_free(mask_arr);
     };
+    if (has_mask and (mlx.mlx_array_dtype(mask_arr) != .bool_ or mlx.getShape(mask_arr).len != 1 or mlx.getShape(mask_arr)[0] < vocab)) {
+        return error.TurboNaxBadShape;
+    }
 
     const bn: c_int = 32;
     const num_tgs = @divTrunc(vocab + bn - 1, bn);
@@ -1853,14 +1891,13 @@ fn q2Pass1ScanImpl(
 
     const is_wide = (m > max_m);
     const nax_avail = sdk.mlx_device.naxAvailable();
-    const lmh_cfg: f5a_rules.LmhSettings = .{
+    const smallm_nax_mode = q2WideNaxSmallMMode();
+    const base_plan = f5a_rules.resolveQ2Pass1Plan(@intCast(m), @intCast(k), @intCast(vocab), if (top_k_p1_in) |tk| @intCast(tk) else null, .{
         .nax_available = nax_avail,
         .q2_wide_nax = q2WideNaxEnabled(),
-        .q2_wide_nax_smallm = q2WideNaxSmallMMode(),
+        .q2_wide_nax_smallm = (smallm_nax_mode == 1),
         .q2_wide_nax_m128_bn64 = q2WideNaxM128Bn64Enabled(),
-    };
-    const tk_in_u32: ?u32 = if (top_k_p1_in) |tk| @intCast(tk) else null;
-    const base_plan = f5a_rules.resolveQ2Pass1Plan(@intCast(m), @intCast(k), @intCast(vocab), tk_in_u32, lmh_cfg) orelse return error.TurboNaxBadShape;
+    }) orelse return error.TurboNaxBadShape;
     const x_in_dt = mlx.mlx_array_dtype(x);
     const x_rot_ok = (x_in_dt == .bfloat16 or x_in_dt == .float16 or x_in_dt == .float32);
     const want_wide_nax_i8_m128 = (m > 64) and q2WideNaxI8M128Enabled() and x_rot_ok and (@rem(k, 64) == 0) and nax_avail;
@@ -1909,20 +1946,14 @@ fn q2Pass1ScanImpl(
     defer if (!has_mask) {
         _ = mlx.mlx_array_free(mask_arr);
     };
-    if (has_mask and (mlx.mlx_array_dtype(mask_arr) != .bool_ or mlx.getShape(mask_arr).len != 1 or mlx.getShape(mask_arr)[0] < vocab)) {
-        return error.TurboNaxBadShape;
-    }
 
     const xrot_dt = mlx.mlx_array_dtype(x_rot);
     const use_wide_nax_smallm = use_smallm_nax64_pre and (xrot_dt == .float16);
     const use_wide_nax_m128_bn64 = use_m128_bn64_pre and (xrot_dt == .float16);
     const use_wide_nax_m128 = (m > 64) and !uses_nax_i8 and !use_wide_nax_m128_bn64 and q2WideNaxM128Enabled() and (@rem(k, 64) == 0) and (top_k_p1 <= 16) and (xrot_dt == .float16) and nax_avail;
-    const use_wide_nax = (base_plan.route == .nax_bn128) and !uses_nax_i8 and !use_wide_nax_m128_bn64 and !use_wide_nax_m128 and !use_wide_nax_smallm and (xrot_dt == .float16);
+    const use_wide_nax = ((base_plan.route == .nax_bn128) or ((!is_wide) and (m >= 4) and (smallm_nax_mode == 2) and (@rem(k, 64) == 0) and (top_k_p1 <= 16) and nax_avail)) and !uses_nax_i8 and !use_wide_nax_m128_bn64 and !use_wide_nax_m128 and !use_wide_nax_smallm and (xrot_dt == .float16);
     const uses_nax_p1 = uses_nax_i8 or use_wide_nax_m128_bn64 or use_wide_nax_m128 or use_wide_nax or use_wide_nax_smallm;
-    const wide_reg_w = if (!uses_nax_p1 and !uses_nax_i8 and !use_wide_nax_m128 and sum64_tg == base_plan.sum64_tg and top_k_p1 == @as(c_int, @intCast(base_plan.top_k_p1)))
-        base_plan.wide_reg_w
-    else
-        (is_wide and !uses_nax_p1 and m <= 128 and sum64_tg and k <= 2048 and top_k_p1 <= 8);
+    const wide_reg_w = is_wide and !uses_nax_p1 and m <= 128 and sum64_tg and k <= 2048 and top_k_p1 <= 8;
     const wide_cap: c_int = if (m <= 80) 80 else 128;
     const max_tiles_i8: u8 = if (use_wide_nax_i8) (if (m <= 32) 2 else if (m <= 48) 3 else 4) else 0;
     const tg_threads: c_int = if (use_wide_nax_m128) 256 else if (uses_nax_i8 or use_wide_nax_m128_bn64 or use_wide_nax or use_wide_nax_smallm) 128 else 256;

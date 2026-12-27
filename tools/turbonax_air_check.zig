@@ -282,11 +282,6 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", 1 },
     .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", 1 },
     .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", 1 },
-    // Package E F5b (`nax_int8` LM Head, 23 graphs): 20 graphs enforce 0 allocas;
-    // the 3 BM=16 dynamic-M graphs pin exact v1-matched `[16 x float]` accumulator arrays.
-    .{ "nax_int8_f5b_s6_blk_argmax_f16_bm16", 2 },
-    .{ "nax_int8_f5b_s10_q4_argmax_f16_bm16", 1 },
-    .{ "nax_int8_f5b_s12_q4_topk_p1_f16_bm16", 1 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
@@ -333,9 +328,6 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", " = alloca [16 x float]," },
     .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", " = alloca [16 x float]," },
     .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", " = alloca [16 x float]," },
-    .{ "nax_int8_f5b_s6_blk_argmax_f16_bm16", " = alloca [16 x float]," },
-    .{ "nax_int8_f5b_s10_q4_argmax_f16_bm16", " = alloca [16 x float]," },
-    .{ "nax_int8_f5b_s12_q4_topk_p1_f16_bm16", " = alloca [16 x float]," },
 });
 
 /// Shader families whose every variant keeps the same array: the decode Hyper-Connection cores run
