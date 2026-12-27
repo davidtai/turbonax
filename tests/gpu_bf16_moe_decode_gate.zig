@@ -14,7 +14,8 @@ const harness = @import("gpu_gate_harness.zig");
 const gen = @import("turbonax_fusion_generated");
 const nax_bf16 = @import("turbonax_nax_bf16");
 
-const v1_bf16_moe = @embedFile("v1_bf16_moe_metal");
+// v1's kernel text, kept unchanged as the bit reference (`ref/v1/ORIGIN.txt`, `v1_reference_test.zig`).
+const v1_bf16_moe = @embedFile("ref/v1/w8a8/bf16_moe.metal");
 
 const CompiledV1 = struct {
     gen: qmlx.custom_kernel.GeneratedKernel,

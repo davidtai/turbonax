@@ -26,8 +26,9 @@ const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
 const f64_ref = @import("w8a8_block_f64");
 const retrofit = @import("retrofit");
-const v1_convert_bank_src = @embedFile("v1_convert_bank_metal");
-const v1_convert_linear_src = @embedFile("v1_convert_linear_metal");
+// v1's kernel texts, kept unchanged as the bit reference (`ref/v1/ORIGIN.txt`, `v1_reference_test.zig`).
+const v1_convert_bank_src = @embedFile("ref/v1/w8a8/hint8_convert_bank.metal");
+const v1_convert_linear_src = @embedFile("ref/v1/w8a8/hint8_convert_linear.metal");
 
 const E2M1_HEADER =
     "constant constexpr float k_h8m_e2m1[16] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };\n";

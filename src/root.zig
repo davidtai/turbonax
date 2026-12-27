@@ -43,14 +43,8 @@ pub const hint8_gemv = @import("w8a8/hint8_gemv.zig");
 /// with their argmax and top-k (HINT8, Q4-G64, Q2-G64), the affine Q4-G64 GEMV, the hardware W8A16 GEMV, and the
 /// block-major B256F and fused narrow int8 GEMMs (src/w8a8/hint8_decode.zig).
 pub const hint8_decode = @import("w8a8/hint8_decode.zig");
-/// The retrofit converters: an NVFP4, MXFP8 or 8-bit affine expert bank or linear to `I8-H<h>-RF` on the GPU, in one
-/// pass (src/w8a8/hint8_convert.zig).
-pub const hint8_convert = @import("w8a8/hint8_convert.zig");
 /// HINT8 3D MoE kernels: the prefill cooperative NAX GEMM and the decode gather-GEMV (src/w8a8/hint8_moe.zig).
 pub const hint8_moe = @import("w8a8/hint8_moe.zig");
-/// Fused BF16 3D MoE decode gather-GEMV kernels (`M = 1..4`, Stage 1 + SwiGLU and the Stage 2 weighted sum)
-/// (src/w8a8/bf16_moe.zig).
-pub const bf16_moe = @import("w8a8/bf16_moe.zig");
 /// Fused HINT8 MoE prefill (Stage 1 SwiGLU + H256 quantizer, Stage 2 scatter-reduce) and the multi-row decode GEMVs
 /// (src/w8a8/hint8_moe_fused.zig).
 pub const hint8_moe_fused = @import("w8a8/hint8_moe_fused.zig");
@@ -64,31 +58,15 @@ pub const qwen4 = @import("qwen4/qwen4.zig");
 /// Query-sparse attention (QSA): the fused block score, the radix top-k select, and the sparse prefill and decode
 /// gather SDPA (src/attention/qsa.zig).
 pub const qsa = @import("attention/qsa.zig");
-/// The `hint8-rf` pack (README "The hint8-rf pack"), MLX-free: its reader (`rf`), safetensors files (`files`), writer
-/// (`writer`) and the retrofit sources' dequantize (`retrofit`) (src/pack/).
-pub const pack = struct {
-    pub const rf = @import("pack/rf.zig");
-    pub const files = @import("pack/files.zig");
-    pub const writer = @import("pack/writer.zig");
-    pub const retrofit = @import("retrofit");
-};
 /// The int8 GEMM formats of docs/int8-formats.md on the host, to the bit (`HINT8`, names, the H<h> rotation, the F
 /// quantizer, the R, B and B/R folds, the arm list), and their float64 study with planted controls (src/w8a8/).
 pub const w8a8_block_f64 = @import("w8a8_block_f64");
+pub const dense_rf_v1_refusal = @import("dense_rf_v1_refusal.zig");
+pub const dense_rf_rules = @import("dense_rf_rules.zig");
 /// The int8 attention against float64 over its own codes, with planted controls (src/dit/).
 pub const int8_attn_f64 = @import("dit/int8_attn_f64.zig");
-/// The NAX prefill attention against float64, with planted controls (src/attention/).
-pub const nax_attention_f64 = @import("attention/nax_attention_f64.zig");
-/// The lane decode attention against float64, with planted controls (src/attention/).
-pub const lane_attn_f64 = @import("attention/lane_attn_f64.zig");
-/// Packed-KV (affine 4/8-bit) attention through matmul2d, t_q 1..8, head dim 256 (src/attention/).
-pub const qkv_mpp = @import("attention/qkv_mpp.zig");
-/// The NAX prefill attention (q/k 192 or 128, v 128; hd-256 int8 QK), MLX's steel attention by way of oMLX (src/attention/).
-pub const nax_attention = @import("attention/nax_attention.zig");
 /// The media DiTs' int8 attention, SageAttention's recipe (src/dit/).
 pub const int8_attn = @import("dit/int8_attn.zig");
-/// Decode attention with the one-row step's bits on every row (src/attention/).
-pub const lane_attn = @import("attention/lane_attn.zig");
 
 pub const Kind = tune.Kind;
 pub const Config = tune.Config;
@@ -102,6 +80,11 @@ pub fn hint8Format(k: usize) ?w8a8_block_f64.Format {
 
 /// The deepest K taken: 65536 x 128^2 = 2^30, so no int32 sum can overflow, whatever the int8 values.
 pub const max_k: c_int = quant_refusal.max_k;
+comptime {
+    if (dense_rf_v1_refusal.max_k != quant_refusal.max_k) {
+        @compileError("dense_rf_v1_refusal.max_k and quant_refusal.max_k diverged");
+    }
+}
 
 /// Whether this machine has the matrix units these kernels are written for (the consumer's gate).
 pub fn nax() bool {
@@ -135,7 +118,7 @@ pub fn machine() []const u8 {
 
 /// The config `gemmI8` / `gemmBf16` take for this machine and shape.
 pub fn configFor(kind: Kind, m: c_int, n: c_int, k: c_int) Config {
-    return tune.pick(&tune.rows, machine(), kind, m, n, k);
+    return dense_rf_rules.rfConfigFor(machine(), kind, m, n, k, .default).?;
 }
 
 /// y[M, N] = T(float(sum_k xq[m, k] * wq[n, k]) * xs[m] * ws[n]): `xq` int8 [M, K], `xs` f32 [M], `wq` int8 [N, K],
@@ -160,49 +143,58 @@ fn dims(x: mlx.mlx_array, w: mlx.mlx_array) error{TurboNaxBadShape}!Dims {
     return .{ .m = xs[0], .n = ws[0], .k = xs[1] };
 }
 
+fn mlxDTypeToRfRefusal(dt: mlx.mlx_dtype) dense_rf_v1_refusal.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        .int8 => .int8,
+        .int32 => .int32,
+        else => .other,
+    };
+}
+
+fn mlxArrayToRfDesc(arr: mlx.mlx_array, buf: *[8]i32) dense_rf_v1_refusal.ArrayDesc {
+    const sh = mlx.getShape(arr);
+    const n = @min(sh.len, buf.len);
+    for (0..n) |i| buf[i] = @intCast(sh[i]);
+    return .{
+        .shape = buf[0..n],
+        .dtype = mlxDTypeToRfRefusal(mlx.mlx_array_dtype(arr)),
+    };
+}
+
+fn toRfCfg(cfg: Config) dense_rf_v1_refusal.GemmConfig {
+    return dense_rf_rules.toRefusalConfig(cfg);
+}
+
 /// Why `gemmWith` refuses a call, or null when it takes it.
+/// Delegates directly to `src/dense_rf_v1_refusal.zig` so v1 runtime and host refusal parity share one source.
 pub fn refusal(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: ?mlx.mlx_array, ws: ?mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    const d = dims(x, w) catch return "x and w must be [M, K] and [N, K]";
-    if (d.m < 1 or d.n < 1) return "M and N must be at least 1";
-    if (d.k < 64 or @rem(d.k, 64) != 0 or d.k > max_k) return "K must be a multiple of 64 from 64 to 65536";
-    if (cfg.mode != 0 and cfg.mode != 1) return "the config's mode must be 0 or 1";
-    if (cfg.fold != 0) return "a fold config goes through gemmI8Block";
-    if (cfg.bm < 16 or cfg.bn < 16 or cfg.nsg < 1 or cfg.swz < 0 or cfg.swz > 8 or cfg.bk < 16 or cfg.split < 1 or cfg.split > 16) return "the config is out of range";
-    if (@rem(d.k, cfg.split) != 0 or @rem(@divTrunc(d.k, cfg.split), 64) != 0) return "K / split must be a multiple of 64";
-    if (cfg.mode == 1 and @rem(@divTrunc(d.k, cfg.split), cfg.bk) != 0) return "K / split must be a multiple of the config's slice depth";
-    if (gemmThreadgroups(cfg, d.m, d.n, noDeadTgEnabled()) * cfg.split * cfg.nsg * 32 > std.math.maxInt(c_int)) return "the grid is too large";
-    if (@as(i64, d.m) * cfg.split > std.math.maxInt(c_int)) return "M x split is too large";
-    if (cfg.split > 1 and @as(i64, d.m) * d.n > std.math.maxInt(c_int) - 256) return "M x N is too large for split-K";
-    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
-    const want: mlx.mlx_dtype = if (kind == .int8) .int8 else .bfloat16;
-    if (mlx.mlx_array_dtype(x) != want or mlx.mlx_array_dtype(w) != want) return "x and w must be int8 (gemmI8) or bf16 (gemmBf16)";
-    if (kind == .int8) {
-        const a = xs orelse return "gemmI8 needs xs and ws";
-        const b = ws orelse return "gemmI8 needs xs and ws";
-        const sa = mlx.getShape(a);
-        const sb = mlx.getShape(b);
-        if (sa.len != 1 or sa[0] != d.m or sb.len != 1 or sb[0] != d.n) return "xs must be [M] and ws [N]";
-        if (mlx.mlx_array_dtype(a) != .float32 or mlx.mlx_array_dtype(b) != .float32) return "xs and ws must be f32";
-    }
-    return null;
+    var xb: [8]i32 = undefined;
+    var wb: [8]i32 = undefined;
+    var xsb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return dense_rf_v1_refusal.refusalGemmMode01Lazy(
+        if (kind == .int8) .int8 else .bf16,
+        toRfCfg(cfg),
+        mlxArrayToRfDesc(x, &xb),
+        mlxArrayToRfDesc(w, &wb),
+        if (xs) |a| mlxArrayToRfDesc(a, &xsb) else null,
+        if (ws) |b| mlxArrayToRfDesc(b, &wsb) else null,
+        mlxDTypeToRfRefusal(out),
+        &noDeadTgEnabled,
+    );
 }
 
 /// The threadgroups of one K slice of a launch (the grid padded to whole tile groups or blocks, as gemm.metal reads
 /// it), in i64 so that the refusal's size check cannot overflow.
 pub fn threadgroups(cfg: Config, m: c_int, n: c_int) i64 {
-    const tm = ceilDiv(m, cfg.bm);
-    const tn = ceilDiv(n, cfg.bn);
-    const g = @min(@as(i64, 1) << @intCast(cfg.swz), tm);
-    if (cfg.two) {
-        const gc = @min(@as(i64, 1) << @intCast(cfg.swz), tn);
-        return ceilDiv(tm, g) * g * ceilDiv(tn, gc) * gc;
-    }
-    return ceilDiv(tm, g) * g * tn;
+    return dense_rf_v1_refusal.gemmThreadgroups(toRfCfg(cfg), @intCast(m), @intCast(n), false);
 }
 
 fn gemmThreadgroups(cfg: Config, m: c_int, n: c_int, no_dead_tg: bool) i64 {
-    if (no_dead_tg) return ceilDiv(m, cfg.bm) * ceilDiv(n, cfg.bn);
-    return threadgroups(cfg, m, n);
+    return dense_rf_v1_refusal.gemmThreadgroups(toRfCfg(cfg), @intCast(m), @intCast(n), no_dead_tg);
 }
 
 fn ceilDiv(a: i64, b: i64) i64 {
@@ -335,7 +327,7 @@ var reduce_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 fn reduceKernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_kern_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
-    const slot = &reduce_kernels[@intFromEnum(kind)];
+    const slot = &reduce_kernels[@backingInt(kind)];
     if (slot.*) |kern| return kern;
     const a = std.heap.c_allocator;
     const i8k = kind == .int8;
