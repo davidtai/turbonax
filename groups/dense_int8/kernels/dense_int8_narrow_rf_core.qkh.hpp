@@ -2,14 +2,13 @@
 // Composable Apple Metal 4.0 Narrow Row-Factor (RF) Int8 NAX GEMM Core (`DenseInt8NarrowRfCore`,
 // `groups/dense_int8/`).
 //
-// Exact 0-ULP equivalence with `src/w8a8/hint8_nax_narrow.metal` (`NARROW_OP in {1, 3}`,
-// `IS_BLOCK == 0`, `BM in {16, 32, 64}`, `BN in {32, 64, 128}`, `NSG in {2, 4}`):
-//   - Serves Inkling 2 Mini's small-M RF trunk, LM-head, and DFlash2 narrow routes
-//     (`M = 1..64`, `K % 256 == 0`, `xs [M]`, `ws [N]`), both single-input (`NARROW_OP == 1`)
-//     and 3-input QKV (`NARROW_OP == 3`, `n0 < n0_end` / `n0 < n1_end` / else).
-//   - `BM == 16`: `execution_simdgroup` `matmul2d(16, BN, 32, multiply_accumulate)` splitting K
-//     across `NSG` simdgroups with `(NSG - 1) * 16 * BN * 4` bytes of `int32_t` TG SRAM reduction.
-//   - `BM == 32 | 64`: `execution_simdgroups<NSG>` `matmul2d(BM, BN, dynamic_extent, multiply)`
+// Exact 0-ULP equivalence with `src/w8a8/hint8_nax_narrow.metal` (`NARROW_OP == 1`, `IS_BLOCK == 0`,
+// `BM in {16, 32}`, `BN == 64`, `NSG == 4`, `T == bfloat`):
+//   - Serves Inkling 2 Mini's served small-M RF trunk and LM-head narrow routes
+//     (`M = 1..32`, `N % 64 == 0`, `K % 256 == 0`, `xs [M]`, `ws [N]`, `y [M, N] bf16`).
+//   - `BM == 16`: `execution_simdgroup` `matmul2d(16, 64, 32, multiply_accumulate)` splitting K
+//     across 4 simdgroups with `3 * 16 * 64 * 4` bytes of `int32_t` TG SRAM reduction.
+//   - `BM == 32`: `execution_simdgroups<4>` `matmul2d(32, 64, dynamic_extent, multiply)`
 //     with `0` TG SRAM and full-tile cooperative-tensor store (`dT.store(dS)`).
 //   - Zero private stack allocas, zero `min`/`max` calls (outside-loop integer clamp only),
 //     safe math with FMA contraction, and zero edits to any pre-existing `.qkh.hpp` file.
@@ -26,36 +25,16 @@
 
 namespace qs_hooks {
 
-template <int BM_V, int BN_V, int NSG_V, bool MULTI3_V>
+template <int BM_V>
 struct DenseNarrowRfLoaderImpl {
     QS_STATIC_CONSTEXPR int kBm = BM_V;
-    QS_STATIC_CONSTEXPR int kBn = BN_V;
-    QS_STATIC_CONSTEXPR int kNsg = NSG_V;
-    QS_STATIC_CONSTEXPR bool kMulti3 = MULTI3_V;
+    QS_STATIC_CONSTEXPR int kBn = 64;
+    QS_STATIC_CONSTEXPR int kNsg = 4;
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    template <typename Bindings, typename Params>
-    static QS_DEVICE QS_FORCEINLINE int select_seg(QS_CONST_REF(Bindings) b, QS_PARAM_REF(Params) p, int n0) {
-        (void)b;
-        if constexpr (MULTI3_V) {
-            const int n0_end = int(p.qs__op_n0_end);
-            const int n1_end = int(p.qs__op_n1_end);
-            return (n0 < n0_end) ? 0 : ((n0 < n1_end) ? 1 : 2);
-        } else {
-            (void)p;
-            (void)n0;
-            return 0;
-        }
-    }
-
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE const device int8_t* xq_ptr(QS_CONST_REF(Bindings) b, int seg) {
-        if constexpr (MULTI3_V) {
-            return (seg == 0) ? b.qs__op_xq0 : ((seg == 1) ? b.qs__op_xq1 : b.qs__op_xq2);
-        } else {
-            (void)seg;
-            return b.qs__op_xq;
-        }
+    static QS_DEVICE QS_FORCEINLINE const device int8_t* xq_ptr(QS_CONST_REF(Bindings) b) {
+        return b.qs__op_xq;
     }
 
     template <typename Bindings>
@@ -64,14 +43,8 @@ struct DenseNarrowRfLoaderImpl {
     }
 
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE float read_xs(QS_CONST_REF(Bindings) b, int seg, int row) {
-        if constexpr (MULTI3_V) {
-            return (seg == 0) ? float(b.qs__op_xs0[row])
-                              : ((seg == 1) ? float(b.qs__op_xs1[row]) : float(b.qs__op_xs2[row]));
-        } else {
-            (void)seg;
-            return float(b.qs__op_xs[row]);
-        }
+    static QS_DEVICE QS_FORCEINLINE float read_xs(QS_CONST_REF(Bindings) b, int row) {
+        return float(b.qs__op_xs[row]);
     }
 
     template <typename Bindings>
@@ -81,33 +54,20 @@ struct DenseNarrowRfLoaderImpl {
 #endif
 };
 
-#define QS_DEFINE_NARROW_RF_LOADER(NAME, BM_V, BN_V, NSG_V, MULTI3_V) \
+#define QS_DEFINE_NARROW_RF_LOADER(NAME, BM_V) \
 struct NAME { \
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false; \
-    typedef DenseNarrowRfLoaderImpl<BM_V, BN_V, NSG_V, MULTI3_V> Impl; \
+    typedef DenseNarrowRfLoaderImpl<BM_V> Impl; \
     template <typename CtxT> \
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { \
-        if constexpr (MULTI3_V) return float(ctx.qs__op_xq0[0]); \
-        else return float(ctx.qs__op_xq[0]); \
+        return float(ctx.qs__op_xq[0]); \
     } \
 };
 
-// Primary served Inkling 2 BN=64 NSG=4 loaders (M=1..16, 17..32, 33..64)
-QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRf16x64Sg4Loader,    16,  64, 4, false)
-QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRf32x64Sg4Loader,    32,  64, 4, false)
-QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRf64x64Sg4Loader,    64,  64, 4, false)
-// DFlash2 batched RF narrow loaders (BN=32 NSG=2, BN=128 NSG=2 / BM=64 NSG=4)
-QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRf16x32Sg2Loader,    16,  32, 2, false)
-QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRf32x32Sg2Loader,    32,  32, 2, false)
-QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRf64x32Sg2Loader,    64,  32, 2, false)
-QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRf16x128Sg2Loader,   16, 128, 2, false)
-QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRf32x128Sg2Loader,   32, 128, 2, false)
-QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRf64x128Sg4Loader,   64, 128, 4, false)
-// Multi-3 combined QKV RF narrow loaders (BN=64 NSG=4)
-QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRfM3_16x64Sg4Loader, 16,  64, 4, true)
-QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRfM3_32x64Sg4Loader, 32,  64, 4, true)
-QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRfM3_64x64Sg4Loader, 64,  64, 4, true)
+// Served Inkling 2 BN=64 NSG=4 loaders (M=1..16, 17..32)
+QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRf16x64Sg4Loader, 16)
+QS_DEFINE_NARROW_RF_LOADER(DenseNarrowRf32x64Sg4Loader, 32)
 #undef QS_DEFINE_NARROW_RF_LOADER
 
 template <typename OutMtlT>
@@ -122,27 +82,19 @@ struct DenseNarrowRfStoreImpl {
 #endif
 };
 
-#define QS_DEFINE_NARROW_RF_STORE(NAME, HOST_T, MTL_T) \
-struct NAME { \
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true; \
-    typedef DenseNarrowRfStoreImpl<MTL_T> Impl; \
-    template <typename CtxT> \
-    static QS_DEVICE QS_FORCEINLINE HOST_T apply(float v, QS_CONST_REF(CtxT) ctx) { \
-        (void)v; \
-        return ctx.qs__op_y[0]; \
-    } \
-};
-
+struct DenseNarrowRfBf16Store {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-QS_DEFINE_NARROW_RF_STORE(DenseNarrowRfBf16Store, qs_bf16, bfloat)
-QS_DEFINE_NARROW_RF_STORE(DenseNarrowRfF16Store,  qs_f16,  half)
-QS_DEFINE_NARROW_RF_STORE(DenseNarrowRfF32Store,  float,   float)
+    typedef DenseNarrowRfStoreImpl<bfloat> Impl;
 #else
-QS_DEFINE_NARROW_RF_STORE(DenseNarrowRfBf16Store, qs_bf16, qs_bf16)
-QS_DEFINE_NARROW_RF_STORE(DenseNarrowRfF16Store,  qs_f16,  qs_f16)
-QS_DEFINE_NARROW_RF_STORE(DenseNarrowRfF32Store,  float,   float)
+    typedef DenseNarrowRfStoreImpl<qs_bf16> Impl;
 #endif
-#undef QS_DEFINE_NARROW_RF_STORE
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        (void)v;
+        return ctx.qs__op_y[0];
+    }
+};
 
 } // namespace qs_hooks
 
@@ -192,11 +144,9 @@ struct DenseInt8NarrowRfCore {
         constexpr int BM = Loader::kBm;
         constexpr int BN = Loader::kBn;
         constexpr int NSG = Loader::kNsg;
-        static_assert(NSG == 2 || NSG == 4, "NSG must be 2 or 4");
-        static_assert(BM == 16 || BM == 32 || BM == 64, "BM must be 16, 32, or 64");
-        static_assert(BN == 32 || BN == 64 || BN == 128, "BN must be 32, 64, or 128");
-        static_assert(BM > 16 || BN != 128 || NSG <= 2, "BM=16 BN=128 requires NSG <= 2");
-        static_assert(BM == 16 || (BM * BN) <= (NSG * 32 * 64), "CAP <= 64");
+        static_assert(BM == 16 || BM == 32, "BM must be 16 or 32");
+        static_assert(BN == 64, "BN must be 64");
+        static_assert(NSG == 4, "NSG must be 4");
 
         const int m_rows = int(p.qs__op_m_rows);
         const int n_cols = int(p.qs__op_n_cols);
@@ -210,8 +160,7 @@ struct DenseInt8NarrowRfCore {
         const int n0 = tn * BN;
         if (m0 >= m_rows || n0 >= n_cols) return;
 
-        const int xs_seg = Loader::select_seg(b, p, n0);
-        const device int8_t* xq = Loader::xq_ptr(b, xs_seg);
+        const device int8_t* xq = Loader::xq_ptr(b);
         device int8_t* wq = Loader::wq_ptr(b);
         device OutT* y = Store::y_ptr(b);
 
@@ -250,12 +199,12 @@ struct DenseInt8NarrowRfCore {
                 if (all_held) {
 #pragma clang loop unroll(full)
                     TNX_FOR_ALL_IN(CAP, ct_c, idx_, row_, col_) {
-                        dT[idx_] = OutT((float(ct_c[idx_]) * Loader::read_xs(b, xs_seg, m0 + row_)) * Loader::read_ws(b, n0 + col_));
+                        dT[idx_] = OutT((float(ct_c[idx_]) * Loader::read_xs(b, m0 + row_)) * Loader::read_ws(b, n0 + col_));
                     }
                 } else {
 #pragma clang loop unroll(full)
                     TNX_FOR_HELD_IN(hm, CAP, ct_c, idx_, row_, col_) {
-                        dT[idx_] = OutT((float(ct_c[idx_]) * Loader::read_xs(b, xs_seg, m0 + row_)) * Loader::read_ws(b, n0 + col_));
+                        dT[idx_] = OutT((float(ct_c[idx_]) * Loader::read_xs(b, m0 + row_)) * Loader::read_ws(b, n0 + col_));
                     }
                 }
                 if (over) TNX_FOR_HELD_V(dT, idx_) dT[idx_] = OutT(TNX_NAN);
@@ -275,7 +224,7 @@ struct DenseInt8NarrowRfCore {
 #pragma clang loop unroll(full)
                 TNX_FOR_ALL_IN(CAP, ct_c, idx_, row_, col_) {
                     if (m0 + row_ < m_rows && n0 + col_ < n_cols) {
-                        const float val = (float(ct_c[idx_]) * Loader::read_xs(b, xs_seg, m0 + row_)) * Loader::read_ws(b, n0 + col_);
+                        const float val = (float(ct_c[idx_]) * Loader::read_xs(b, m0 + row_)) * Loader::read_ws(b, n0 + col_);
                         y[size_t(m0 + row_) * size_t(n_cols) + size_t(n0 + col_)] = OutT(val);
                     }
                 }
@@ -283,7 +232,7 @@ struct DenseInt8NarrowRfCore {
 #pragma clang loop unroll(full)
                 TNX_FOR_HELD_IN(hm, CAP, ct_c, idx_, row_, col_) {
                     if (m0 + row_ < m_rows && n0 + col_ < n_cols) {
-                        const float val = (float(ct_c[idx_]) * Loader::read_xs(b, xs_seg, m0 + row_)) * Loader::read_ws(b, n0 + col_);
+                        const float val = (float(ct_c[idx_]) * Loader::read_xs(b, m0 + row_)) * Loader::read_ws(b, n0 + col_);
                         y[size_t(m0 + row_) * size_t(n_cols) + size_t(n0 + col_)] = OutT(val);
                     }
                 }
@@ -376,7 +325,7 @@ struct DenseInt8NarrowRfCore {
 #pragma clang loop unroll(full)
                 TNX_FOR_ALL_IN(CAP, ct_c, idx_, row_, col_) {
                     if (m0 + row_ < m_rows && n0 + col_ < n_cols) {
-                        const float val = (float(ct_c[idx_]) * Loader::read_xs(b, xs_seg, m0 + row_)) * Loader::read_ws(b, n0 + col_);
+                        const float val = (float(ct_c[idx_]) * Loader::read_xs(b, m0 + row_)) * Loader::read_ws(b, n0 + col_);
                         y[size_t(m0 + row_) * size_t(n_cols) + size_t(n0 + col_)] = OutT(val);
                     }
                 }
@@ -384,7 +333,7 @@ struct DenseInt8NarrowRfCore {
 #pragma clang loop unroll(full)
                 TNX_FOR_HELD_IN(hm, CAP, ct_c, idx_, row_, col_) {
                     if (m0 + row_ < m_rows && n0 + col_ < n_cols) {
-                        const float val = (float(ct_c[idx_]) * Loader::read_xs(b, xs_seg, m0 + row_)) * Loader::read_ws(b, n0 + col_);
+                        const float val = (float(ct_c[idx_]) * Loader::read_xs(b, m0 + row_)) * Loader::read_ws(b, n0 + col_);
                         y[size_t(m0 + row_) * size_t(n_cols) + size_t(n0 + col_)] = OutT(val);
                     }
                 }
