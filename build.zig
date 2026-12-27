@@ -2135,6 +2135,29 @@ pub fn build(b: *std.Build) void {
     run_qsa_prefill_nonfinite.has_side_effects = true;
     gpu_qsa_prefill_nonfinite_parity_step.dependOn(&run_qsa_prefill_nonfinite.step);
 
+    // The installed macOS's matmul2d cooperative-tensor map against groups/common/mpp.metal's rule
+    const mpp_map_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_mpp_map_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    mpp_map_mod.addAnonymousImport("mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
+    const mpp_map_test = addStrictTest(b, .{
+        .name = "turbonax-mpp-map",
+        .root_module = mpp_map_mod,
+        .filters = &.{"gpu-mpp-map:"},
+    });
+    const gpu_mpp_map_compile_step = b.step("gpu-mpp-map-compile", "Compile the matmul2d cooperative-tensor map test without touching GPU");
+    gpu_mpp_map_compile_step.dependOn(&b.addInstallArtifact(mpp_map_test, .{}).step);
+    const gpu_mpp_map_parity_step = b.step("gpu-mpp-map-parity", "Check this macOS's matmul2d cooperative-tensor map (run once per macOS version)");
+    const run_mpp_map = b.addRunArtifact(mpp_map_test);
+    run_mpp_map.has_side_effects = true;
+    gpu_mpp_map_parity_step.dependOn(&run_mpp_map.step);
+
     // 16-Way Split Radix QSA Select 0-ULP Parity, Auto-Routing & Live Shader Mutant Gate
     const qsa_split_select_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qsa_split_select_parity.zig"),
@@ -2618,6 +2641,7 @@ pub fn build(b: *std.Build) void {
         .{ "turbonax-nax-bf16-affine-host-test", nax_bf16_affine_gate_mod },
         .{ "turbonax-bf16-moe-det-host-test", bf16_moe_det_gate_mod },
         .{ "turbonax-nax-bf16-moe-prefill-host-test", nax_bf16_moe_prefill_gate_mod },
+        .{ "turbonax-mpp-map-host-test", mpp_map_mod },
     }) |entry| {
         const ref_host_test = addStrictTest(b, .{
             .name = entry[0],
