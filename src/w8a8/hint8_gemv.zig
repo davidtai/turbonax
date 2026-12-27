@@ -233,6 +233,7 @@ fn gemvKernel(multi3: bool, is_row: bool, nsg: c_int) !mlx.mlx_fast_metal_kernel
 /// Clears cached `TNX_H8_GEMV_FAST` env mode so unit tests calling `setenv` take effect immediately.
 pub fn reloadGemvFastEnv() void {
     g_gemv_fast_mode_atomic.store(-1, .monotonic);
+    f5a_rules.resetEnvCacheForTest();
 }
 
 fn envGemvFastMode() u8 {
