@@ -282,6 +282,19 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "attn_dense_nax_dk192_dv128_wn2_f16", 7 },
     .{ "attn_dense_nax_256q8_wm4_bf16", 8 },
     .{ "attn_dense_nax_256q8_wm4_f16", 8 },
+    // Package E F5a (`nax_int8` GEMV & MoE, 21 graphs): 10 graphs enforce 0 allocas;
+    // the 11 multi-M/MPP graphs below pin exact v1-matched accumulator arrays.
+    .{ "nax_int8_f5a_moe_coop_dir_bf16", 1 },
+    .{ "nax_int8_f5a_moe_coop_map_bf16", 1 },
+    .{ "nax_int8_f5a_gemv_s2_bf16_bf16_bm16", 2 },
+    .{ "nax_int8_f5a_gemv_s2_bf16_f32_bm16", 2 },
+    .{ "nax_int8_f5a_gemv_s2_f32_bf16_bm16", 2 },
+    .{ "nax_int8_f5a_gemv_s2_f32_f32_bm16", 2 },
+    .{ "nax_int8_f5a_gemv_smemx_bf16_f32_bm8", 1 },
+    .{ "nax_int8_f5a_gemv_m3_bf16_bf16_bm16", 1 },
+    .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", 1 },
+    .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", 1 },
+    .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", 1 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
@@ -319,6 +332,17 @@ const STACK_ALLOCA_PINNED_TYPES = std.StaticStringMap([]const u8).initComptime(.
     .{ "dense_i8_fold_64x128_sg8_s0_k2048_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_narrow_16x64_sg4_bf16", " = alloca [32 x float]," },
     .{ "dense_i8_narrow_16x64_sg4_xsbm_bf16", " = alloca [32 x float]," },
+    .{ "nax_int8_f5a_moe_coop_dir_bf16", " = alloca [32 x float]," },
+    .{ "nax_int8_f5a_moe_coop_map_bf16", " = alloca [32 x float]," },
+    .{ "nax_int8_f5a_gemv_s2_bf16_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_gemv_s2_bf16_f32_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_gemv_s2_f32_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_gemv_s2_f32_f32_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_gemv_smemx_bf16_f32_bm8", " = alloca [8 x float]," },
+    .{ "nax_int8_f5a_gemv_m3_bf16_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", " = alloca [16 x float]," },
+    .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", " = alloca [16 x float]," },
 });
 
 /// Shader families whose every variant keeps the same array.
