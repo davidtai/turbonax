@@ -1214,8 +1214,8 @@ fn runOneGdnVerify(
                     .patch = .{
                         .name = "gdn_lin_qk_scale",
                         .site_class = .sign_or_scale,
-                        .needle = "const float inv = precise::rsqrt(sumsq / 128.0f + 1e-6f);",
-                        .replacement = "const float inv = precise::rsqrt(sumsq / 128.0f + 1e-6f) * 0.5f;",
+                        .needle = "const float inv = precise::rsqrt(sumsq / 128.0f + 1e-6f);\n                const bfloat scale = (comp == 0) ? q_scale : k_scale;",
+                        .replacement = "const float inv = precise::rsqrt(sumsq / 128.0f + 1e-6f) * 0.5f;\n                const bfloat scale = (comp == 0) ? q_scale : k_scale;",
                     },
                     .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 }},
                 }},
