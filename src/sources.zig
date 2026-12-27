@@ -9,7 +9,3 @@ pub const gemm = @embedFile("kernels/gemm.metal");
 pub const reduce = @embedFile("kernels/reduce.metal");
 /// The int8 formats' quantizer (src/root.zig `quantizeI8`).
 pub const quant = @embedFile("w8a8/w8a8_quant.metal");
-/// The retrofit converter of expert banks (src/w8a8/hint8_convert.zig `convertBank`).
-pub const convert_bank = @embedFile("w8a8/hint8_convert_bank.metal");
-/// The retrofit converter of linears (src/w8a8/hint8_convert.zig `convertLinear`).
-pub const convert_linear = @embedFile("w8a8/hint8_convert_linear.metal");

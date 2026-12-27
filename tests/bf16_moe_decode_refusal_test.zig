@@ -1,31 +1,53 @@
 // SPDX-License-Identifier: Apache-2.0
 //! BF16 MoE Decode v1-vs-v2 Refusal Parity Host Test (`tests/bf16_moe_decode_refusal_test.zig`).
 //!
-//! Calls v1's split pure-Zig refusal functions (`src/w8a8/bf16_moe_refusal.zig`, called
-//! directly by `src/w8a8/bf16_moe.zig`) and v2's `op_contract.validate()` over identical
-//! boundary grids using the shared `groups/common/refusal_grid.zig` helper.
+//! Compares v2's `op_contract.validate()` against v1's frozen refusal answers (captured from
+//! `src/w8a8/bf16_moe_refusal.zig` at `main` `82634d5c` via `refusal_grid.writeFrozenTable`)
+//! over identical boundary grids using the shared `groups/common/refusal_grid.zig` helper.
 
 const std = @import("std");
 const qs = @import("quicksilver");
 const oc = qs.op_contract;
-const v1 = @import("v1_bf16_moe_refusal");
 const rg = @import("refusal_grid");
 const nax_bf16 = @import("turbonax_nax_bf16");
 
-fn toOcDt(dt: v1.DType) oc.DType {
-    return switch (dt) {
-        .bfloat16 => .bfloat16,
-        .float16 => .float16,
-        .float32 => .float32,
-        .int8 => .int8,
-        .uint8 => .uint8,
-        .int32 => .int32,
-        .uint32 => .uint32,
-        .other => unreachable,
-    };
+/// Frozen live answers of `src/w8a8/bf16_moe_refusal.zig` at `main` `82634d5c`.
+/// Never edit a row to make a test pass: deliberate v2 differences belong in `allowed` below.
+const BF16_MOE_DECODE_FROZEN = [_]rg.FrozenRow{
+    .{ .name = "s1_k256_ok", .v1_ok = true },
+    .{ .name = "s1_k255_under", .v1_ok = false },
+    .{ .name = "s1_k257_over", .v1_ok = false },
+    .{ .name = "s1_k512_u32_ok", .v1_ok = true },
+    .{ .name = "s1_ind_i32_uncalled", .v1_ok = true },
+    .{ .name = "s1_inter0_under", .v1_ok = false },
+    .{ .name = "s1_ind_i8_bad", .v1_ok = false },
+    .{ .name = "s1_pairs_65535_ok", .v1_ok = true },
+    .{ .name = "s1_pairs_65536_grid_y_limit", .v1_ok = true },
+    .{ .name = "s2_inter256_ok", .v1_ok = true },
+    .{ .name = "s2_topk17_shared_ok", .v1_ok = true },
+    .{ .name = "s2_inter255_under", .v1_ok = false },
+    .{ .name = "s2_inter257_over", .v1_ok = false },
+    .{ .name = "s2_ko0_under", .v1_ok = false },
+    .{ .name = "s2_half_shared_bad", .v1_ok = false },
+    .{ .name = "s2_sc_i32_bad", .v1_ok = false },
+    .{ .name = "s2_ind_i32_uncalled", .v1_ok = true },
+    .{ .name = "s2_sc_f32_uncalled", .v1_ok = true },
+    .{ .name = "s2_sc_f16_uncalled", .v1_ok = true },
+    .{ .name = "s2_gate_f32_uncalled", .v1_ok = true },
+    .{ .name = "s2_gate_f16_uncalled", .v1_ok = true },
+    .{ .name = "s2_m_65535_ok", .v1_ok = true },
+    .{ .name = "s2_m_65536_grid_y_limit", .v1_ok = true },
+    .{ .name = "s1_unaligned_x_offset2", .v1_ok = true },
+};
+
+fn frozenV1Ok(name: []const u8) bool {
+    for (BF16_MOE_DECODE_FROZEN) |row| {
+        if (std.mem.eql(u8, row.name, name)) return row.v1_ok;
+    }
+    @panic("missing frozen v1 refusal row");
 }
 
-fn makeFacts(shape: []const i32, dt: v1.DType, handle: usize) oc.ArgFacts {
+fn makeFacts(shape: []const i32, dt: oc.DType, handle: usize) oc.ArgFacts {
     var dims: [oc.MAX_DIMS]i32 = @splat(0);
     var strides: [oc.MAX_DIMS]i64 = @splat(0);
     for (shape, 0..) |d, i| dims[i] = d;
@@ -38,7 +60,7 @@ fn makeFacts(shape: []const i32, dt: v1.DType, handle: usize) oc.ArgFacts {
         }
     }
     return .{
-        .dtype = toOcDt(dt),
+        .dtype = dt,
         .ndim = @intCast(shape.len),
         .shape = dims,
         .strides = strides,
@@ -47,9 +69,9 @@ fn makeFacts(shape: []const i32, dt: v1.DType, handle: usize) oc.ArgFacts {
     };
 }
 
-fn mkCase(name: []const u8, v1_why: ?[]const u8, v2_res: anytype) rg.GridOutcome {
+fn mkCase(name: []const u8, v2_res: anytype) rg.GridOutcome {
     const v2_ok = if (v2_res) |_| true else |_| false;
-    return .{ .name = name, .v1_ok = (v1_why == null), .v2_ok = v2_ok };
+    return .{ .name = name, .v1_ok = frozenV1Ok(name), .v2_ok = v2_ok };
 }
 
 test "refusal-parity: bf16_moe S1 & S2 boundary grid" {
@@ -58,7 +80,7 @@ test "refusal-parity: bf16_moe S1 & S2 boundary grid" {
     var n: usize = 0;
 
     // S1: K at/under/over 256 multiple, inter=1/0, inds u32/i32(uncalled)/i8, grid-y 65535/65536
-    const s1_specs = [_]struct { name: []const u8, m: i32, k: i32, inter: i32, topk: i32, ind_dt: v1.DType }{
+    const s1_specs = [_]struct { name: []const u8, m: i32, k: i32, inter: i32, topk: i32, ind_dt: oc.DType }{
         .{ .name = "s1_k256_ok", .m = 1, .k = 256, .inter = 1, .topk = 1, .ind_dt = .uint32 },
         .{ .name = "s1_k255_under", .m = 1, .k = 255, .inter = 8, .topk = 2, .ind_dt = .uint32 },
         .{ .name = "s1_k257_over", .m = 1, .k = 257, .inter = 8, .topk = 2, .ind_dt = .uint32 },
@@ -74,12 +96,6 @@ test "refusal-parity: bf16_moe S1 & S2 boundary grid" {
         const w_sh = [_]i32{ 4, s.inter * 2, s.k };
         const i_sh = [_]i32{ s.m, s.topk };
         const a_sh = [_]i32{ s.m * s.topk, s.inter };
-        const v1_why = v1.refusalS1(
-            .{ .shape = &x_sh, .dtype = .bfloat16 },
-            .{ .shape = &w_sh, .dtype = .bfloat16 },
-            .{ .shape = &i_sh, .dtype = s.ind_dt },
-            s.m * s.topk, s.inter, s.k, s.topk,
-        );
         const f: oc.Facts(bm.S1Arg) = .init(.{
             .x = makeFacts(&x_sh, .bfloat16, 1),
             .w = makeFacts(&w_sh, .bfloat16, 2),
@@ -87,15 +103,17 @@ test "refusal-parity: bf16_moe S1 & S2 boundary grid" {
             .act = makeFacts(&a_sh, .bfloat16, 4),
         });
         const v2_res = oc.validate(&bm.S1_CONTRACT, .metal, &f, .{
-            .num_experts = 4, .inter = @intCast(@max(s.inter, 0)), .topk = @intCast(@max(s.topk, 0)),
+            .num_experts = 4,
+            .inter = @intCast(@max(s.inter, 0)),
+            .topk = @intCast(@max(s.topk, 0)),
         });
-        cases[n] = mkCase(s.name, v1_why, v2_res);
+        cases[n] = mkCase(s.name, v2_res);
         n += 1;
     }
 
     // S2: inter at/under/over 256 multiple, shared/gate pairing, k_out=1/0, topk=16/17,
     //     uncalled i32/f32/f16 dtypes, and grid-y M=65535/65536
-    const s2_specs = [_]struct { name: []const u8, m: i32, ko: i32, inter: i32, topk: i32, sh: bool, gt: bool, ind_dt: v1.DType, sc_dt: v1.DType, gt_dt: v1.DType }{
+    const s2_specs = [_]struct { name: []const u8, m: i32, ko: i32, inter: i32, topk: i32, sh: bool, gt: bool, ind_dt: oc.DType, sc_dt: oc.DType, gt_dt: oc.DType }{
         .{ .name = "s2_inter256_ok", .m = 1, .ko = 1, .inter = 256, .topk = 16, .sh = false, .gt = false, .ind_dt = .uint32, .sc_dt = .bfloat16, .gt_dt = .bfloat16 },
         .{ .name = "s2_topk17_shared_ok", .m = 2, .ko = 64, .inter = 256, .topk = 17, .sh = true, .gt = true, .ind_dt = .uint32, .sc_dt = .bfloat16, .gt_dt = .bfloat16 },
         .{ .name = "s2_inter255_under", .m = 1, .ko = 64, .inter = 255, .topk = 4, .sh = false, .gt = false, .ind_dt = .uint32, .sc_dt = .bfloat16, .gt_dt = .bfloat16 },
@@ -119,15 +137,6 @@ test "refusal-parity: bf16_moe S1 & S2 boundary grid" {
         const sc_sh = [_]i32{p};
         const sh_sh = [_]i32{ s.m, s.ko };
         const gt_sh = [_]i32{s.m};
-        const v1_why = v1.refusalS2(
-            .{ .shape = &act_sh, .dtype = .bfloat16 },
-            .{ .shape = &w_sh, .dtype = .bfloat16 },
-            .{ .shape = &i_sh, .dtype = s.ind_dt },
-            .{ .shape = &sc_sh, .dtype = s.sc_dt },
-            if (s.sh) .{ .shape = &sh_sh, .dtype = .bfloat16 } else null,
-            if (s.gt) .{ .shape = &gt_sh, .dtype = s.gt_dt } else null,
-            s.m, s.ko, s.inter, s.topk,
-        );
         const f: oc.Facts(bm.S2Arg) = .init(.{
             .act = makeFacts(&act_sh, .bfloat16, 1),
             .w_dn = makeFacts(&w_sh, .bfloat16, 2),
@@ -138,9 +147,10 @@ test "refusal-parity: bf16_moe S1 & S2 boundary grid" {
             .out = makeFacts(&sh_sh, .bfloat16, 7),
         });
         const v2_res = oc.validate(&bm.S2_CONTRACT, .metal, &f, .{
-            .num_experts = 20, .topk = @intCast(@max(s.topk, 0)),
+            .num_experts = 20,
+            .topk = @intCast(@max(s.topk, 0)),
         });
-        cases[n] = mkCase(s.name, v1_why, v2_res);
+        cases[n] = mkCase(s.name, v2_res);
         n += 1;
     }
 
@@ -158,17 +168,15 @@ test "refusal-parity: bf16_moe S1 & S2 boundary grid" {
             .inds = makeFacts(&i_sh, .uint32, 3),
             .act = makeFacts(&a_sh, .bfloat16, 4),
         });
-        const v1_why = v1.refusalS1(
-            .{ .shape = &x_sh, .dtype = .bfloat16 },
-            .{ .shape = &w_sh, .dtype = .bfloat16 },
-            .{ .shape = &i_sh, .dtype = .uint32 },
-            2, 8, 256, 2,
-        );
-        cases[n] = mkCase("s1_unaligned_x_offset2", v1_why, oc.validate(&bm.S1_CONTRACT, .metal, &f, .{
-            .num_experts = 4, .inter = 8, .topk = 2,
+        cases[n] = mkCase("s1_unaligned_x_offset2", oc.validate(&bm.S1_CONTRACT, .metal, &f, .{
+            .num_experts = 4,
+            .inter = 8,
+            .topk = 2,
         }));
         n += 1;
     }
+
+    try std.testing.expectEqual(BF16_MOE_DECODE_FROZEN.len, n);
 
     const allowed = [_]rg.AllowedDiff{
         .{
@@ -227,12 +235,4 @@ test "refusal-parity: bf16_moe S1 & S2 boundary grid" {
         },
     };
     try rg.checkRefusalGrid(cases[0..n], &allowed);
-
-    // Verify deterministic frozen table generation from live v1 answers for #79.
-    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer aw.deinit();
-    try rg.writeFrozenTable(&aw.writer, "BF16_MOE_DECODE_FROZEN", cases[0..n]);
-    const rendered = aw.written();
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "s1_k255_under") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "s2_inter255_under") != null);
 }

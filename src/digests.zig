@@ -78,9 +78,6 @@ const MlxClassEntry = struct {
 /// Single-owner classification table across BOTH `src/` and `groups/`.
 /// Any `.metal` or `.qkh.hpp` file naming MLX code/concepts must be classified here.
 const mlx_classification_table = [_]MlxClassEntry{
-    // MLX-derived files under src/ (2 files)
-    .{ .path = "src/attention/nax_attention.metal", .class = .mlx_derived },
-    .{ .path = "src/attention/nax_tiles.metal", .class = .mlx_derived },
     // MLX-derived files under groups/ (9 files)
     .{ .path = "groups/attn/kernels/attn_dense_nax_256q8_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/attn/kernels/attn_dense_nax_core.qkh.hpp", .class = .mlx_derived },
@@ -92,13 +89,10 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "groups/gemm_gather/kernels/mlx_gemm_nt_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/gemm_gather/kernels/gather_qmm_nax_core.qkh.hpp", .class = .mlx_derived },
     // Original kernels under src/ mentioning MLX only for runtime binding, oMLX namespace, or matching order
-    .{ .path = "src/attention/nax_attention_256q8_entry.metal", .class = .original_matches_order },
-    .{ .path = "src/attention/nax_attention_entry.metal", .class = .original_matches_order },
     .{ .path = "src/attention/qsa.metal", .class = .original_matches_order },
     .{ .path = "src/dit/int8_attn.metal", .class = .original_matches_order },
     .{ .path = "src/hint4l/moe.metal", .class = .original_matches_order },
     .{ .path = "src/kernels/gemm.metal", .class = .original_matches_order },
-    .{ .path = "src/qwen4/q4_gemv.metal", .class = .original_matches_order },
     .{ .path = "src/w8a8/hint8_decode.metal", .class = .original_matches_order },
     .{ .path = "src/w8a8/hint8_decode_narrow.metal", .class = .original_matches_order },
     .{ .path = "src/w8a8/hint8_gemv.metal", .class = .original_matches_order },
@@ -243,7 +237,7 @@ test "src/ and groups/ kernels obey single MLX attribution classification table"
     // Red-first mutant 1: removing the Apple Inc. MIT header from a classified mlx_derived file fails per-file.
     try std.testing.expectError(
         error.MissingMlxAttributionHeader,
-        checkKernelMlxAttribution("src/attention/nax_attention.metal", "kernel void k() {}\n", notice),
+        checkKernelMlxAttribution("groups/attn/kernels/attn_dense_nax_core.qkh.hpp", "struct S {};\n", notice),
     );
     try std.testing.expectError(
         error.MissingMlxAttributionHeader,
