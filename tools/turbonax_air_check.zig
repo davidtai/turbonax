@@ -4622,6 +4622,10 @@ test "turbonax-air-check: allows Metal function_constant air.static_init stub an
     );
 }
 
+test {
+    _ = fn_const_check;
+}
+
 test "turbonax-air-check: NONFINITE_ALLOWLIST is sorted, unique, and enforces red-first lint" {
     for (1..NONFINITE_ALLOWLIST.len) |i| {
         try std.testing.expect(std.mem.order(u8, NONFINITE_ALLOWLIST[i - 1].rel_path, NONFINITE_ALLOWLIST[i].rel_path) == .lt);
