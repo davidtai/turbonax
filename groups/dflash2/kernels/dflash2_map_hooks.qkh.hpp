@@ -118,10 +118,14 @@ struct Dflash2AttnMergeLoader {
         const qs_u32 rows = ctx.qs__op_rows;
 
         float gmax = -1e38f;
+        bool bad = false;
         for (qs_u32 sp = 0u; sp < splits; ++sp) {
             const qs_u64 ml_idx = ((qs_u64)sp * (qs_u64)rows + (qs_u64)row) * 2ull;
-            if (ctx.qs__op_ml[ml_idx + 1ull] > 0.0f) {
-                gmax = qs_max_f32(gmax, ctx.qs__op_ml[ml_idx]);
+            const float m_sp = ctx.qs__op_ml[ml_idx];
+            const float s_sp = ctx.qs__op_ml[ml_idx + 1ull];
+            bad |= qs_is_nonfinite_f32(s_sp) | qs_isnan_f32(m_sp) | ((s_sp > 0.0f) & qs_is_nonfinite_f32(m_sp));
+            if (s_sp > 0.0f && m_sp > gmax) {
+                gmax = m_sp;
             }
         }
         float num = 0.0f;
@@ -139,7 +143,8 @@ struct Dflash2AttnMergeLoader {
                 den += s_sp * w;
             }
         }
-        return (den > 0.0f) ? (num / den) : 0.0f;
+        if (bad || qs_is_nonfinite_f32(den)) return qs_qnan_f32();
+        return qs_safe_div_or_zero_f32(num, (den > 0.0f) ? den : 0.0f);
     }
 };
 

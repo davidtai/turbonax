@@ -16,6 +16,8 @@ pub const bf16 = @import("bf16_qsa.zig");
 pub const int8 = @import("int8_row_quant.zig");
 pub const oq4e_attn_graphs = @import("oq4e_attn_graphs.zig");
 pub const oq4e_attn_decode = @import("oq4e_attn_decode.zig");
+pub const legacy_qsa_graphs = @import("legacy_qsa_graphs.zig");
+pub const legacy_qsa = @import("legacy_qsa.zig");
 
 pub const encodePrepIdxQ = prep.encodePrepIdxQ;
 pub const PrepIdxQSpec = prep.PrepIdxQSpec;
@@ -123,6 +125,15 @@ pub const Oq4eAttnGateMulSpec = oq4e_attn_decode.AttnGateMulSpec;
 pub const Oq4eDenseSdpaScratch = oq4e_attn_decode.DenseSdpaScratch;
 pub const Oq4eDenseSdpaPlan = oq4e_attn_decode.DenseSdpaPlan;
 
+pub const encodeAttnPrefillQkvPrepBf16 = legacy_qsa.encodeAttnPrefillQkvPrepBf16;
+pub const AttnPrefillQkvPrepBf16Spec = legacy_qsa.AttnPrefillQkvPrepBf16Spec;
+pub const encodeSmallSParts = legacy_qsa.encodeSmallSParts;
+pub const SmallSPartsSpec = legacy_qsa.SmallSPartsSpec;
+pub const encodeTreeDecodeParts = legacy_qsa.encodeTreeDecodeParts;
+pub const TreeDecodePartsSpec = legacy_qsa.TreeDecodePartsSpec;
+pub const encodeDenseCausalNaxI8Paired = legacy_qsa.encodeDenseCausalNaxI8Paired;
+pub const DenseCausalNaxI8PairedSpec = legacy_qsa.DenseCausalNaxI8PairedSpec;
+
 test {
     _ = graphs;
     _ = prep;
@@ -139,4 +150,6 @@ test {
     _ = int8;
     _ = oq4e_attn_graphs;
     _ = oq4e_attn_decode;
+    _ = legacy_qsa_graphs;
+    _ = legacy_qsa;
 }
