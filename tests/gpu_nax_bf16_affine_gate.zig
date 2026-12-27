@@ -221,7 +221,7 @@ fn encodeStockMatmulWithPso(
 
 fn compileStockMatmulPso(ctx: *qs.Context, spec: *const StockKernelSpec) !qs.Pipeline {
     const src = qs.metal_units.get(spec.unit).source;
-    return ctx.pipelines.getOrCompile(ctx.dev, src, spec.fnNameZ(), .mlx_safe) catch |err| {
+    return qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, src, spec.fnNameZ(), .mlx_safe) catch |err| {
         std.debug.print("[STOCK-COMPILE-FAIL] unit={s} fn={s}: {s}\n", .{ @tagName(spec.unit), spec.fnNameZ(), qs.lastError() });
         return err;
     };
@@ -229,14 +229,29 @@ fn compileStockMatmulPso(ctx: *qs.Context, spec: *const StockKernelSpec) !qs.Pip
 
 fn compileStockAccumPso(ctx: *qs.Context) !qs.Pipeline {
     const src = qs.metal_units.get(.qs_mlx_nax_splitk_accum).source;
-    return ctx.pipelines.getOrCompile(ctx.dev, src, "qs_mlx_gemm_splitk_accum_bf16_f32", .mlx_safe) catch |err| {
+    return qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, src, "qs_mlx_gemm_splitk_accum_bf16_f32", .mlx_safe) catch |err| {
         std.debug.print("[STOCK-ACCUM-COMPILE-FAIL]: {s}\n", .{qs.lastError()});
         return err;
     };
 }
 
+const STOCK_DEQUANT_FN_FMT = "affine_dequantize_bfloat16_t_gs_{d}_b_{d}_hgs_0";
+
+const STOCK_DEQUANT_FN_NAMES = names: {
+    @setEvalBranchQuota(100_000);
+    const group_sizes = [_]u32{ 32, 64, 128 };
+    const bit_widths = [_]u32{ 2, 3, 4, 5, 6, 8 };
+    var out: [group_sizes.len * bit_widths.len][:0]const u8 = undefined;
+    for (group_sizes, 0..) |gs, i| {
+        for (bit_widths, 0..) |bits, j| {
+            out[i * bit_widths.len + j] = std.fmt.comptimePrint(STOCK_DEQUANT_FN_FMT, .{ gs, bits });
+        }
+    }
+    break :names out;
+};
+
 fn stockDequantFnName(fmt: AffineFormat, buf: *[96]u8) [:0]const u8 {
-    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], "affine_dequantize_bfloat16_t_gs_{d}_b_{d}_hgs_0", .{ fmt.group_size, fmt.bits }) catch unreachable;
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], STOCK_DEQUANT_FN_FMT, .{ fmt.group_size, fmt.bits }) catch unreachable;
     buf[s.len] = 0;
     return buf[0..s.len :0];
 }
@@ -245,7 +260,7 @@ fn compileStockDequantPso(ctx: *qs.Context, fmt: AffineFormat) !qs.Pipeline {
     var buf: [96]u8 = undefined;
     const fn_z = stockDequantFnName(fmt, &buf);
     const src = qs.metal_units.get(.kg_ops_dequantize_mlx).source;
-    return ctx.pipelines.getOrCompile(ctx.dev, src, fn_z, .mlx_safe) catch |err| {
+    return qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, src, fn_z, .mlx_safe) catch |err| {
         std.debug.print("[STOCK-DEQUANT-COMPILE-FAIL] fn={s}: {s}\n", .{ fn_z, qs.lastError() });
         return err;
     };
@@ -260,26 +275,7 @@ const STOCK_DEQUANT_CONTRACT: qs.op_contract.OpContract(StockDequantArg, StockDe
         .w_biases = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
         .out = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
     }),
-    .kernels = .init(.{ .metal = &.{
-        "affine_dequantize_bfloat16_t_gs_32_b_2_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_32_b_3_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_32_b_4_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_32_b_5_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_32_b_6_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_32_b_8_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_64_b_2_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_64_b_3_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_64_b_4_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_64_b_5_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_64_b_6_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_64_b_8_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_128_b_2_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_128_b_3_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_128_b_4_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_128_b_5_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_128_b_6_hgs_0",
-        "affine_dequantize_bfloat16_t_gs_128_b_8_hgs_0",
-    } }),
+    .kernels = .init(.{ .metal = &STOCK_DEQUANT_FN_NAMES }),
     .dims = struct {
         fn run(facts: *const qs.op_contract.Facts(StockDequantArg), _: void) qs.op_contract.Error!qs.op_contract.Need(StockDequantArg, void) {
             var elems: std.EnumArray(StockDequantArg, u64) = std.EnumArray(StockDequantArg, u64).initFill(0);
