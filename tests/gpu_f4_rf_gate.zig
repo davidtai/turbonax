@@ -187,12 +187,12 @@ fn runCaseOpts(
     n: u32,
     k: u32,
     route: rules.RfRoute,
-    arch: []const u8,
     seed: u64,
     fill: InputFill,
     speed_gate: ?*harness.SpeedGate,
+    speed_cfg: harness.GateConfig,
 ) !usize {
-    const cfg = rules.rfConfigFor(arch, kind, @intCast(m), @intCast(n), @intCast(k), route) orelse return error.UnsupportedRoute;
+    const cfg = rules.rfConfigFor(ctx.dev.info.archName(), kind, @intCast(m), @intCast(n), @intCast(k), route) orelse return error.UnsupportedRoute;
     if (cfg.bk != 64 or cfg.fold != 0) return error.UnsupportedTuneConfig;
     const tile = rf.tileFromConfig(cfg) orelse return error.UnsupportedTuneTile;
     const is_int8 = (kind == .int8);
@@ -307,9 +307,8 @@ fn runCaseOpts(
         .ws = ws,
         .y = y2,
         .route = route,
-        .arch = arch,
     };
-    const pso_v2 = try rf.prewarmGemmMode01(ctx.dev, &ctx.pipelines, row.is_int8, row.out_dt, m, n, k, route, arch);
+    const pso_v2 = try rf.prewarmGemmMode01(ctx.dev, &ctx.pipelines, row.is_int8, row.out_dt, m, n, k, route);
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
@@ -335,7 +334,7 @@ fn runCaseOpts(
                 try qmlx.custom_kernel.dispatchPsoRw(a.ctx.dev, &a.ctx.pipelines, enc, a.v1.pso, a.v1.gen.shape_infos, a.ins, &a_outs, a.grid_th, a.tg_th, null);
             }
             fn encNew(a: @This(), enc: *qs.Encoder) anyerror!void {
-                _ = try rf.encodeGemmMode01WithPso(enc, a.pso_v2, a.spec);
+                _ = try rf.encodeGemmMode01WithPso(a.ctx.dev, enc, a.pso_v2, a.spec);
             }
         };
         const pbufs = [_]harness.ParityBuffer{harness.parityBuffer("rf.y", y2)};
@@ -356,7 +355,7 @@ fn runCaseOpts(
             Arm.encOld,
             Arm.encNew,
             &pbufs,
-            .{},
+            speed_cfg,
         );
     }
     return ridx;
@@ -393,11 +392,10 @@ test "gpu-f4-rf-parity: all 30 GemmMode01 graphs 0-ULP + MODE0/1 + K=64/192/6553
         n: u32,
         k: u32,
         route: rules.RfRoute = .default,
-        arch: []const u8 = "applegpu_g17d",
     };
 
     // Real shapes covering every one of the 30 live-caller graphs in GEMM_MODE01_TABLE through rfConfigFor
-    // (with non-multiple edge M/N, MODE 0/1, swz, and order2d).
+    // (with non-multiple edge M/N, MODE 0/1, swz, and order2d; device arch derived from ctx.dev.info).
     const all_30_cases = [_]ParityCase{
         // i8 32x128_sg4 (dflash_batch: edge M=25, edge N=32833)
         .{ .label = "rf_32x128_bf16", .kind = .int8, .out_dt = .bfloat16, .m = 25, .n = 32833, .k = 128, .route = .dflash_batch },
@@ -418,10 +416,10 @@ test "gpu-f4-rf-parity: all 30 GemmMode01 graphs 0-ULP + MODE0/1 + K=64/192/6553
         .{ .label = "rf_128x64_sg8_f16", .kind = .int8, .out_dt = .float16, .m = 277, .n = 1056, .k = 2304 },
         .{ .label = "rf_128x64_sg8_f32", .kind = .int8, .out_dt = .float32, .m = 277, .n = 1056, .k = 2304 },
         .{ .label = "rf_128x64_sg8_sp2", .kind = .int8, .out_dt = .int32, .m = 2061, .n = 32, .k = 2304 },
-        // i8 128x128_sg8 (fallback arch="" -> swz=3, edge M=141, edge N=143)
-        .{ .label = "rf_128x128_sg8_bf16", .kind = .int8, .out_dt = .bfloat16, .m = 141, .n = 143, .k = 128, .arch = "" },
-        .{ .label = "rf_128x128_sg8_f16", .kind = .int8, .out_dt = .float16, .m = 141, .n = 143, .k = 128, .arch = "" },
-        .{ .label = "rf_128x128_sg8_f32", .kind = .int8, .out_dt = .float32, .m = 141, .n = 143, .k = 128, .arch = "" },
+        // i8 128x128_sg8 (inkling2 w6 unpadded N=8600 % 128 = 24, edge M=525 % 128 = 13)
+        .{ .label = "rf_128x128_sg8_bf16", .kind = .int8, .out_dt = .bfloat16, .m = 525, .n = 8600, .k = 2304 },
+        .{ .label = "rf_128x128_sg8_f16", .kind = .int8, .out_dt = .float16, .m = 525, .n = 8600, .k = 2304 },
+        .{ .label = "rf_128x128_sg8_f32", .kind = .int8, .out_dt = .float32, .m = 525, .n = 8600, .k = 2304 },
         // i8 256x64_sg8 (qwen4 hc_up N=8192, K=256, edge M=1037)
         .{ .label = "rf_256x64_sg8_bf16", .kind = .int8, .out_dt = .bfloat16, .m = 1037, .n = 8192, .k = 256 },
         .{ .label = "rf_256x64_sg8_f16", .kind = .int8, .out_dt = .float16, .m = 1037, .n = 8192, .k = 256 },
@@ -434,8 +432,8 @@ test "gpu-f4-rf-parity: all 30 GemmMode01 graphs 0-ULP + MODE0/1 + K=64/192/6553
         .{ .label = "rf_128x256_sg16_bf16", .kind = .int8, .out_dt = .bfloat16, .m = 4109, .n = 1088, .k = 2304 },
         .{ .label = "rf_128x256_sg16_f16", .kind = .int8, .out_dt = .float16, .m = 4109, .n = 1088, .k = 2304 },
         .{ .label = "rf_128x256_sg16_f32", .kind = .int8, .out_dt = .float32, .m = 4109, .n = 1088, .k = 2304 },
-        // bf16 -> f32 router (32x32_sg4_sp9, 64x128_sg4 unsplit, 64x128_sg4_sp2 MODE 1)
-        .{ .label = "rf_bf16_32x32_sp9", .kind = .bf16, .out_dt = .float32, .m = 37, .n = 45, .k = 2304, .route = .router_small_m },
+        // bf16 -> f32 router (32x32_sg4_sp9 fixed N=128 with edge M=37, 64x128_sg4 unsplit, 64x128_sg4_sp2 MODE 1)
+        .{ .label = "rf_bf16_32x32_sp9", .kind = .bf16, .out_dt = .float32, .m = 37, .n = 128, .k = 2304, .route = .router_small_m },
         .{ .label = "rf_bf16_64x128_f32", .kind = .bf16, .out_dt = .float32, .m = 73, .n = 143, .k = 128 },
         .{ .label = "rf_bf16_64x128_sp2_m1", .kind = .bf16, .out_dt = .float32, .m = 1037, .n = 128, .k = 2304 },
     };
@@ -453,10 +451,10 @@ test "gpu-f4-rf-parity: all 30 GemmMode01 graphs 0-ULP + MODE0/1 + K=64/192/6553
             tc.n,
             tc.k,
             tc.route,
-            tc.arch,
             0xF400 + idx * 31,
             .random,
             null,
+            .{},
         );
         covered[ridx] = true;
     }
@@ -471,16 +469,69 @@ test "gpu-f4-rf-parity: all 30 GemmMode01 graphs 0-ULP + MODE0/1 + K=64/192/6553
 
     // 2. K=64 (single slice), odd slice count (K=192 = 3*64), MODE 0/1 extremes at K=65536
     //    including both x and w all -128 (dot sum reaches 65536 * 16384 = 2^30), and BF16 IEEE edges.
-    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_k64_single_slice", .int8, .bfloat16, 73, 143, 64, .default, "applegpu_g17d", 0xE101, .random, null);
-    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_k192_odd_slices_default", .int8, .bfloat16, 73, 143, 192, .default, "applegpu_g17d", 0xE102, .random, null);
-    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_k192_odd_slices_128x128", .int8, .bfloat16, 141, 143, 192, .default, "", 0xE103, .random, null);
-    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_64x128_sp2_mode0", .int8, .int32, 73, 1024, 2304, .default, "applegpu_g17d", 0xE104, .random, null);
-    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_k65536_extreme_bf16", .int8, .bfloat16, 32, 64, rf.MAX_K, .default, "applegpu_g17d", 0xE105, .i8_extreme, null);
-    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_k65536_all_neg128_bf16", .int8, .bfloat16, 16, 32, rf.MAX_K, .default, "applegpu_g17d", 0xE106, .i8_all_neg128, null);
-    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_k65536_all_neg128_f32", .int8, .float32, 16, 32, rf.MAX_K, .default, "applegpu_g17d", 0xE107, .i8_all_neg128, null);
-    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_bf16_64x128_ieee_edges", .bf16, .float32, 64, 128, 192, .default, "applegpu_g17d", 0xE108, .bf16_edges, null);
-    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_bf16_32x32_sp9_ieee_edges", .bf16, .float32, 16, 128, 2304, .router_small_m, "applegpu_g17d", 0xE109, .bf16_edges, null);
-    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_bf16_64x128_sp2_m1_ieee_edges", .bf16, .float32, 1024, 128, 2304, .default, "applegpu_g17d", 0xE10A, .bf16_edges, null);
+    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_k64_single_slice", .int8, .bfloat16, 73, 143, 64, .default, 0xE101, .random, null, .{});
+    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_k192_odd_slices_default", .int8, .bfloat16, 73, 143, 192, .default, 0xE102, .random, null, .{});
+    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_64x128_sp2_mode0", .int8, .int32, 73, 1024, 2304, .default, 0xE104, .random, null, .{});
+    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_k65536_extreme_bf16", .int8, .bfloat16, 32, 64, rf.MAX_K, .default, 0xE105, .i8_extreme, null, .{});
+    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_k65536_all_neg128_bf16", .int8, .bfloat16, 16, 32, rf.MAX_K, .default, 0xE106, .i8_all_neg128, null, .{});
+    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_k65536_all_neg128_f32", .int8, .float32, 16, 32, rf.MAX_K, .default, 0xE107, .i8_all_neg128, null, .{});
+    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_bf16_64x128_ieee_edges", .bf16, .float32, 64, 128, 192, .default, 0xE108, .bf16_edges, null, .{});
+    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_bf16_32x32_sp9_ieee_edges", .bf16, .float32, 16, 128, 2304, .router_small_m, 0xE109, .bf16_edges, null, .{});
+    _ = try runCaseOpts(allocator, &ctx, &arena, "rf_bf16_64x128_sp2_m1_ieee_edges", .bf16, .float32, 1024, 128, 2304, .default, 0xE10A, .bf16_edges, null, .{});
+
+    // Direct MODE 1 (BK=64 loop) K=65536 all-neg128 parity check (exercises 1024 BK=64 slices summing to 2^30)
+    {
+        try arena.reset();
+        const m_m1: u32 = 16;
+        const n_m1: u32 = 32;
+        const k_m1: u32 = rf.MAX_K;
+        const cfg_m1: tune.Config = .{ .mode = 1, .bm = 64, .bn = 128, .nsg = 8, .bk = 64, .swz = 3, .two = true, .split = 1 };
+        const row_m1 = rf.GEMM_MODE01_TABLE[rf.lookupRowIndex(true, .t64x128_sg8, false, .bfloat16).?];
+        const x = try arena.allocTensor(&.{ @intCast(m_m1), @intCast(k_m1) }, .int8);
+        const w = try arena.allocTensor(&.{ @intCast(n_m1), @intCast(k_m1) }, .int8);
+        const xs = try arena.allocTensor(&.{@intCast(m_m1)}, .float32);
+        const ws = try arena.allocTensor(&.{@intCast(n_m1)}, .float32);
+        const y1 = try arena.allocTensor(&.{ @intCast(m_m1), @intCast(n_m1) }, .bfloat16);
+        const y2 = try arena.allocTensor(&.{ @intCast(m_m1), @intCast(n_m1) }, .bfloat16);
+        fillI8Extreme(x, true);
+        fillI8Extreme(w, true);
+        for (xs.hostSlice(f32).?) |*s| s.* = 1.0 / 1024.0;
+        for (ws.hostSlice(f32).?) |*s| s.* = 1.0 / 1024.0;
+        @memset(@constCast(rawBytes(y1)), 0xA5);
+        @memset(@constCast(rawBytes(y2)), 0x5A);
+        const ins_m1 = [_]qs.Tensor{ x, w, xs, ws };
+        const outs_m1 = [_]qs.Tensor{y1};
+        var v1_m1 = try compileV1GemmMode01(allocator, &ctx, row_m1, cfg_m1, n_m1, k_m1, &ins_m1, &outs_m1);
+        defer v1_m1.deinit(allocator);
+        const tgs_m1 = rules.sliceThreadgroups(cfg_m1, m_m1, n_m1);
+        const tg_m1 = row_m1.nsg * 32;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1_m1.pso, v1_m1.gen.shape_infos, &ins_m1, &outs_m1, .{ tgs_m1 * tg_m1, 1, 1 }, .{ tg_m1, 1, 1 }, null);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const fc_m1 = try rf.makeGemmMode01FnConstants(&row_m1, n_m1, k_m1, cfg_m1);
+        const pso_m1 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, row_m1.bundle.msl_source.?, row_m1.bundle.fn_name_z, row_m1.bundle.math_mode, &fc_m1);
+        const tt = qs.op_contract.mintTestTicket();
+        const p_m1: dense.rf_graphs.MParams = .{ .m_rows = m_m1 };
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try enc.bindSpecializedPipeline(tt, pso_m1, &fc_m1);
+            try enc.setTensorReadOnly(x, 0);
+            try enc.setTensorReadOnly(w, 1);
+            try enc.setTensorReadOnly(xs, 2);
+            try enc.setTensorReadOnly(ws, 3);
+            try enc.setTensor(y2, 4);
+            try enc.setValue(dense.rf_graphs.MParams, &p_m1, 5);
+            try enc.launchThreadgroups(tt, .{ tgs_m1, 1, 1 }, .{ tg_m1, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try expectBitExact("rf_k65536_mode1_all_neg128_bf16", y1, y2);
+    }
 
     // 3. Real compiled GPU code mutants (INT8 bf16/f16/f32 scale mutants + BF16 router mutant)
     {
@@ -488,7 +539,7 @@ test "gpu-f4-rf-parity: all 30 GemmMode01 graphs 0-ULP + MODE0/1 + K=64/192/6553
         var mut_cache = qs.PipelineCache.init(allocator);
         defer mut_cache.deinit();
 
-        const cfg_i8 = rules.rfConfigFor("applegpu_g17d", .int8, 73, 143, 128, .default).?;
+        const cfg_i8 = rules.rfConfigFor(ctx.dev.info.archName(), .int8, 73, 143, 128, .default).?;
         const tile_i8 = rf.tileFromConfig(cfg_i8).?;
         for ([_]qs.op_contract.DType{ .bfloat16, .float16, .float32 }) |out_dt| {
             try arena.reset();
@@ -518,7 +569,7 @@ test "gpu-f4-rf-parity: all 30 GemmMode01 graphs 0-ULP + MODE0/1 + K=64/192/6553
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            const fc_i8 = try rf.makeGemmMode01FnConstants(143, 128, cfg_i8);
+            const fc_i8 = try rf.makeGemmMode01FnConstants(&row_i8, 143, 128, cfg_i8);
             const pso_i8_mut = try compileMutatedKernel(
                 allocator,
                 ctx.dev,
@@ -533,7 +584,7 @@ test "gpu-f4-rf-parity: all 30 GemmMode01 graphs 0-ULP + MODE0/1 + K=64/192/6553
             {
                 var cb = try ctx.beginCommandBuffer(false);
                 var enc = try cb.beginCompute();
-                _ = try rf.encodeGemmMode01WithPso(&enc, pso_i8_mut, sp_i8_mut);
+                _ = try rf.encodeGemmMode01WithPso(ctx.dev, &enc, pso_i8_mut, sp_i8_mut);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -542,7 +593,7 @@ test "gpu-f4-rf-parity: all 30 GemmMode01 graphs 0-ULP + MODE0/1 + K=64/192/6553
 
         // BF16 router output mutant
         try arena.reset();
-        const cfg_bf = rules.rfConfigFor("applegpu_g17d", .bf16, 64, 128, 256, .default).?;
+        const cfg_bf = rules.rfConfigFor(ctx.dev.info.archName(), .bf16, 64, 128, 256, .default).?;
         const row_bf = rf.GEMM_MODE01_TABLE[rf.lookupRowIndex(false, rf.tileFromConfig(cfg_bf).?, false, .float32).?];
         const bx = try arena.allocTensor(&.{ 64, 256 }, .bfloat16);
         const bw = try arena.allocTensor(&.{ 128, 256 }, .bfloat16);
@@ -562,7 +613,7 @@ test "gpu-f4-rf-parity: all 30 GemmMode01 graphs 0-ULP + MODE0/1 + K=64/192/6553
             enc.end();
             _ = try cb.commitAndWait();
         }
-        const fc_bf = try rf.makeGemmMode01FnConstants(128, 256, cfg_bf);
+        const fc_bf = try rf.makeGemmMode01FnConstants(&row_bf, 128, 256, cfg_bf);
         const pso_bf_mut = try compileMutatedKernel(
             allocator,
             ctx.dev,
@@ -577,7 +628,7 @@ test "gpu-f4-rf-parity: all 30 GemmMode01 graphs 0-ULP + MODE0/1 + K=64/192/6553
         {
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try rf.encodeGemmMode01WithPso(&enc, pso_bf_mut, sp_bf_mut);
+            _ = try rf.encodeGemmMode01WithPso(ctx.dev, &enc, pso_bf_mut, sp_bf_mut);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -597,8 +648,6 @@ test "gpu-f4-rf-abba: real caller shapes paired A/B/B/A speed gate" {
     var arena = try ctx.createArena(640 * 1024 * 1024);
     defer arena.deinit();
 
-    const arch = "applegpu_g17d";
-
     const SpeedRow = struct {
         label: []const u8,
         kind: tune.Kind,
@@ -607,9 +656,11 @@ test "gpu-f4-rf-abba: real caller shapes paired A/B/B/A speed gate" {
         n: u32,
         k: u32,
         route: rules.RfRoute = .default,
+        rounds: usize = 7,
     };
 
-    // Every row is a live engine/plugin caller routed exclusively through `dense_rf_rules.rfConfigFor`:
+    // Every row is a live engine/plugin caller routed exclusively through `dense_rf_rules.rfConfigFor`
+    // using `ctx.dev.info.archName()`:
     //   - DeepSeek-V4.1-Flash RF trunk (`plugins/inkling2_hint8` / `quicksilver-deepseek41`)
     //   - Qwen4-35B-A3B hyper-connection up (`qwen4` / `plugins/qwen4_hint8`: N=8192, K=256)
     //   - Inkling 2 Mini trunk + DFlash2 + lm_head (`plugins/inkling2_hint8/src/inkling2/{hint8_trunk,dflash2,pf_int8,hint8}.zig`:
@@ -618,14 +669,14 @@ test "gpu-f4-rf-abba: real caller shapes paired A/B/B/A speed gate" {
     //     batched DFlash2 32x128 & 32x128_sp4 in dflash2.zig:324-332,341,370)
     //   - Inkling 2 BF16 router (`plugins/inkling2_hint8/src/inkling2/kernels.zig:4346-4348`)
     const rows = [_]SpeedRow{
-        // DeepSeek-V4.1-Flash trunk
+        // DeepSeek-V4.1-Flash trunk (more rounds on the two 350-900 us rows that exceeded 0.5% noise at 7 rounds)
         .{ .label = "ds41_wqb_1024x32768x1280", .kind = .int8, .out_dt = .bfloat16, .m = 1024, .n = 32768, .k = 1280 },
         .{ .label = "ds41_wob_1024x5120x8192", .kind = .int8, .out_dt = .bfloat16, .m = 1024, .n = 5120, .k = 8192 },
-        .{ .label = "ds41_wob_2048x5120x8192", .kind = .int8, .out_dt = .bfloat16, .m = 2048, .n = 5120, .k = 8192 },
+        .{ .label = "ds41_wob_2048x5120x8192", .kind = .int8, .out_dt = .bfloat16, .m = 2048, .n = 5120, .k = 8192, .rounds = 15 },
         .{ .label = "ds41_sh_gu_1024x4608x5120", .kind = .int8, .out_dt = .bfloat16, .m = 1024, .n = 4608, .k = 5120 },
         .{ .label = "ds41_sh_dn_1024x5120x2304", .kind = .int8, .out_dt = .bfloat16, .m = 1024, .n = 5120, .k = 2304 },
         .{ .label = "ds41_wqa_1024x1792x5120", .kind = .int8, .out_dt = .bfloat16, .m = 1024, .n = 1792, .k = 5120 },
-        .{ .label = "ds41_wqa_4096x1792x5120", .kind = .int8, .out_dt = .bfloat16, .m = 4096, .n = 1792, .k = 5120 },
+        .{ .label = "ds41_wqa_4096x1792x5120", .kind = .int8, .out_dt = .bfloat16, .m = 4096, .n = 1792, .k = 5120, .rounds = 15 },
         // Qwen4-35B-A3B hyper-connection up (RF, K=256)
         .{ .label = "q4_hcup_16x8192x256_128x64", .kind = .int8, .out_dt = .bfloat16, .m = 16, .n = 8192, .k = 256 },
         // Inkling 2 Mini + DFlash2 + lm_head (all live tiles, MODE 1 split-K, f16 & f32 outputs)
@@ -661,10 +712,10 @@ test "gpu-f4-rf-abba: real caller shapes paired A/B/B/A speed gate" {
             r.n,
             r.k,
             r.route,
-            arch,
             0xA400 + i * 19,
             .random,
             &gate,
+            .{ .rounds = r.rounds },
         );
     }
     try gate.finish(rows.len, "f4_rf");

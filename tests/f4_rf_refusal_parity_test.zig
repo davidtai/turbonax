@@ -242,6 +242,7 @@ test "refusal-parity: F4-A GemmMode01 v1-vs-v2 boundary grid" {
         .{ .name = "drop_bf16_bf16_out", .kind = .bf16, .m = 64, .n = 128, .k = 2304, .v1_out = .bfloat16 },
         .{ .name = "drop_bf16_f16_out", .kind = .bf16, .m = 64, .n = 128, .k = 2304, .v1_out = .float16 },
         .{ .name = "bf16_extra_scales_refused", .kind = .bf16, .m = 64, .n = 128, .k = 2304, .v1_out = .float32, .pass_scales_on_bf16 = true },
+        .{ .name = "bf16_32x32_sp9_n_not_128_bad", .kind = .bf16, .route = .router_small_m, .m = 16, .n = 64, .k = 2304, .v1_out = .float32 },
         .{ .name = "v2_xs_unaligned_2b", .xs_offset = 2 },
     };
 
@@ -272,6 +273,7 @@ test "refusal-parity: F4-A GemmMode01 v1-vs-v2 boundary grid" {
         .{ .name = "drop_bf16_bf16_out", .v1_ok = true, .v2_ok = false, .reason = "zero-caller bf16->bf16 dropped (router uses f32 only)" },
         .{ .name = "drop_bf16_f16_out", .v1_ok = true, .v2_ok = false, .reason = "zero-caller bf16->f16 dropped (router uses f32 only)" },
         .{ .name = "bf16_extra_scales_refused", .v1_ok = true, .v2_ok = false, .reason = "v2 stricter: refuses non-null xs/ws on bf16 calls (v1 ignores them)" },
+        .{ .name = "bf16_32x32_sp9_n_not_128_bad", .v1_ok = true, .v2_ok = false, .reason = "g_gemm_bf16_32x32_sp fixes N=128 at compile time for its only caller (Inkling 2 step router)" },
         .{ .name = "v2_xs_unaligned_2b", .v1_ok = true, .v2_ok = false, .reason = "v2 stricter: enforces 4-byte f32 buffer offset alignment" },
     };
 
@@ -285,9 +287,10 @@ test "refusal-parity: F4-A rf_dispatch fc_pipeline mismatch and cache-miss refus
 
     const cfg_right = rules.rfConfigFor("applegpu_g17d", .int8, 64, 2048, 256, .default).?;
     const ridx = rf.lookupRowIndex(true, rf.tileFromConfig(cfg_right).?, false, .bfloat16).?;
-    const bundle = rf.GEMM_MODE01_TABLE[ridx].bundle;
-    const fc_wrong_n = try rf.makeGemmMode01FnConstants(4096, 256, cfg_right);
-    const fc_right_n = try rf.makeGemmMode01FnConstants(2048, 256, cfg_right);
+    const row = &rf.GEMM_MODE01_TABLE[ridx];
+    const bundle = row.bundle;
+    const fc_wrong_n = try rf.makeGemmMode01FnConstants(row, 4096, 256, cfg_right);
+    const fc_right_n = try rf.makeGemmMode01FnConstants(row, 2048, 256, cfg_right);
 
     const pso_wrong_n: qs.Pipeline = .{
         .vt = &dummy_vt,
@@ -328,12 +331,17 @@ test "refusal-parity: F4-A rf_dispatch fc_pipeline mismatch and cache-miss refus
         .y = try qs.Tensor.initContiguous(@ptrFromInt(0x5000), 0, &dummy_storage, &.{ 64, 2048 }, .bfloat16),
     };
 
-    try std.testing.expectError(error.FnConstParamMismatch, rf.encodeGemmMode01WithPso(&enc, pso_wrong_n, spec));
-    _ = try rf.encodeGemmMode01WithPso(&enc, pso_right_n, spec);
-
     var dev_vt: std.meta.Child(@FieldType(qs.Device, "vt")) = undefined;
     dev_vt.kind = .metal;
-    const dummy_dev: qs.Device = .{ .vt = &dev_vt, .raw = &dummy_raw, .info = undefined, .env = undefined };
+    var dev_info: qs.DeviceInfo = .{};
+    const dev_arch = "applegpu_g17d";
+    @memcpy(dev_info.arch_name_buf[0..dev_arch.len], dev_arch);
+    dev_info.arch_name_len = dev_arch.len;
+    const dummy_dev: qs.Device = .{ .vt = &dev_vt, .raw = &dummy_raw, .info = dev_info, .env = undefined };
+
+    try std.testing.expectError(error.FnConstParamMismatch, rf.encodeGemmMode01WithPso(dummy_dev, &enc, pso_wrong_n, spec));
+    _ = try rf.encodeGemmMode01WithPso(dummy_dev, &enc, pso_right_n, spec);
+
     var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
     try std.testing.expectError(error.PipelineNotPrepared, rf.encodeGemmMode01Fc(dummy_dev, &cache, &enc, spec));

@@ -1,15 +1,15 @@
 # `DenseInt8RfGemmCore` (`groups/dense_int8/kernels/dense_int8_rf_core.qkh.hpp`)
 
-Unified Apple Metal 4.0 row-factor (RF) INT8 and BF16 NAX GEMM core covering `src/kernels/gemm.metal` MODE 0 (whole-K `matmul2d`) and MODE 1 (`BK=64` slice loop), with compile-time Metal function constants (`k`, `n`, `swz`, `order2d`, `split`, `no_dead_tg`, `mode` at indices `100..105, 111`).
+Unified Apple Metal 4.0 row-factor (RF) INT8 and BF16 NAX GEMM core covering `src/kernels/gemm.metal` MODE 0 (whole-K `matmul2d`) and MODE 1 (`BK=64` slice loop), with compile-time Metal function constants (`k`, `n`, `swz`, `order2d`, `split`, `mode` at indices `100..104, 111`; `no_dead_tg` is dropped since no served engine or plugin sets it).
 
 ## Composition
 
-- Shares `qs_di8_decode_tile_common` from `dense_int8_hooks.qkh.hpp` with `DenseInt8FoldCore`.
-- `DenseInt8RfGemmCore::store_tile` and `DenseInt8RfGemmCore::emit_out`: single full-tile / edge-tile store and epilogue for split-K raw partials (`kStoreKind == 2`) and plain scaled INT8 (`bf16`, `f16`, `f32`) or BF16 (`f32`) outputs (`kStoreKind == 0`).
-- Runtime dispatch (`groups/dense_int8/src/rf_dispatch.zig`) binds every specialized pipeline through `groups/common/fc_pipeline.zig` (`compileStaticFc`, `compileAndBind`, `bindChecked`), with `prewarmGemmMode01` and strict `encodeGemmMode01Fc`.
+- `DenseInt8RfGemmCore::decode_tile_u32`: unsigned 1D threadgroup-index decoder with a `swz_span == 1` fast path and `metal::min`, eliminating signed `sdiv`/`srem` and keeping `DenseInt8FoldCore` AIR unchanged.
+- `DenseInt8RfGemmCore::store_tile` and `DenseInt8RfGemmCore::emit_out`: single full-tile / edge-tile store and epilogue for split-K raw partials (`kStoreKind == 2`) and plain scaled INT8 (`bf16`, `f16`, `f32`) or BF16 (`f32`) outputs (`kStoreKind == 0`), using `metal::min` (`@air.min.s.i32`) and unsigned widening pointer offsets (`size_t(uint(...))`).
+- Runtime dispatch (`groups/dense_int8/src/rf_dispatch.zig`) derives device architecture from `dev.info.archName()` via `tune.machineKey` and binds every specialized pipeline through `groups/common/fc_pipeline.zig` (`compileStaticFc`, `compileAndBind`, `bindChecked`), with `prewarmGemmMode01` and strict `encodeGemmMode01Fc`.
 
-## Registered Caller-Backed Graphs (32)
+## Registered Caller-Backed Graphs (30)
 
 - **INT8 RF unsplit (`bf16`, `f16`, `f32`, 24 graphs):** `32x128_sg4`, `64x128_sg4`, `64x128_sg8`, `128x64_sg8`, `128x128_sg8`, `256x64_sg8`, `256x128_sg16`, `128x256_sg16`.
-- **INT8 RF split-K (`i32` partials, 5 graphs):** `32x128_sg4_sp`, `64x128_sg4_sp`, `128x64_sg8_sp`, `128x128_sg8_sp`, `256x128_sg16_sp`.
-- **BF16 router (`f32` + split-K `f32`, 3 graphs):** `32x32_sg4_sp`, `64x128_sg4_f32`, `64x128_sg4_sp`.
+- **INT8 RF split-K (`i32` partials, 3 graphs):** `32x128_sg4_sp`, `64x128_sg4_sp`, `128x64_sg8_sp`.
+- **BF16 router (`f32` + split-K `f32`, 3 graphs):** `32x32_sg4_sp` (`N = 128` fixed at compile time for its sole caller, omitting FC 101), `64x128_sg4_f32`, `64x128_sg4_sp`.

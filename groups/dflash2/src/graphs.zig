@@ -38,7 +38,7 @@ pub const SUPPORTED_WINDOW: u32 = 2048;
 pub const ATTN_PART_SMEM_BYTES: u32 = 10496;
 pub const EDGES_PROBS_SMEM_BYTES: u32 = 256;
 pub const SCATTER_PROBS_SMEM_BYTES: u32 = 528;
-pub const SAMPLED_SELECT_SMEM_BYTES: u32 = 2064;
+pub const SAMPLED_SELECT_SMEM_BYTES: u32 = 1040;
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
@@ -505,7 +505,7 @@ pub const graph_dflash2_edges_probs_bf16 = makeSimpleMapGraph(
     "Dflash2EdgesProbsCore",
     &.{ roBuf("cands", VT_I32), roBuf("unary", VT_F32), roBuf("hp", VT_BF16), roBuf("pred", VT_BF16), roBuf("succ", VT_BF16), roBuf("anchor", VT_I32) },
     &.{woBuf("probs", VT_F32)},
-    &.{ scalarU32("k_sel"), scalarU32("true_mass") },
+    &.{ scalarU32("k_sel"), scalarU32("true_mass"), scalarU32("vocab_size") },
     EDGES_PROBS_SMEM_BYTES,
     SUPPORTED_SELECTOR_MAX_K,
     SUPPORTED_SELECTOR_RANK,
@@ -547,7 +547,7 @@ pub const graph_dflash2_sampled_select_bf16 = makeSimpleMapGraph(
         roBuf("seeds", VT_U32),
     },
     &.{ woBuf("picks", VT_I32), woBuf("out_probs", VT_F32), woBuf("chosen_q", VT_F32) },
-    &.{ scalarU32("eff"), scalarU32("k_sel"), scalarU32("top_k"), scalarU32("true_mass") },
+    &.{ scalarU32("eff"), scalarU32("k_sel"), scalarU32("top_k"), scalarU32("true_mass"), scalarU32("vocab_size") },
     SAMPLED_SELECT_SMEM_BYTES,
     SUPPORTED_SELECTOR_MAX_K,
     SUPPORTED_SELECTOR_RANK,

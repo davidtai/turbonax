@@ -28,6 +28,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const nonfinite_lint = @import("qs_nonfinite_lint");
+const fn_const_check = @import("air_fn_const_check.zig");
 
 const MAX_SRC_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IR_BYTES: usize = 16 * 1024 * 1024;
@@ -295,6 +296,9 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", 1 },
     .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", 1 },
     .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", 1 },
+    // DFlash2 sampled_select keeps the 4 verbatim-v1 `tid == 0` thread-local `[64]` sort/filter
+    // staging arrays (`ord`, `sv`, `sp_e`, `kept`) off threadgroup SRAM.
+    .{ "dflash2_sampled_select_bf16", 4 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
@@ -371,6 +375,45 @@ fn stackAllocaBudget(id: []const u8) usize {
 fn stackAllocaPinnedType(id: []const u8) ?[]const u8 {
     if (prefixAllocaBudget(id)) |p| return p.pinned_type;
     return STACK_ALLOCA_PINNED_TYPES.get(id);
+}
+
+/// Served QSA kernels whose #146 nondeterministic stack-spill fix is proven statically by
+/// Metal 4.0 AIR having zero stack `alloca`s (must stay in the compiled manifest and never
+/// enter `STACK_ALLOCA_BUDGETS` / `PREFIX_ALLOCA_BUDGETS`).
+const REQUIRED_ZERO_ALLOCA_SHADERS = [_][]const u8{
+    "qsa_tree_dec_solo_multiq_w2_bf16",
+    "qsa_tree_dec_solo_multiq_w3_bf16",
+    "qsa_tree_dec_solo_multiq_w4_bf16",
+    "qsa_tree_dec_solo_multiq_w5_bf16",
+    "qsa_tree_dec_solo_multiq_w6_bf16",
+    "qsa_tree_dec_solo_multiq_w8_bf16",
+    "qsa_decode_parts_tree_gqa8_ch32_bf16",
+};
+
+fn verifyRequiredZeroAllocaShaders(specs: []const ShaderSpec) !void {
+    for (REQUIRED_ZERO_ALLOCA_SHADERS) |req| {
+        if (stackAllocaBudget(req) != 0) {
+            std.debug.print(
+                "[turbonax-air-check] FAIL (required-zero-alloca): '{s}' must have budget 0 (got {d})\n",
+                .{ req, stackAllocaBudget(req) },
+            );
+            return error.RequiredZeroAllocaShaderAllowlisted;
+        }
+        var found = false;
+        for (specs) |s| {
+            if (std.mem.eql(u8, s.id, req)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std.debug.print(
+                "[turbonax-air-check] FAIL (required-zero-alloca): '{s}' missing from generated shader manifest\n",
+                .{req},
+            );
+            return error.RequiredZeroAllocaShaderMissing;
+        }
+    }
 }
 
 const AirProof = struct {
@@ -1513,8 +1556,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "metal::clamp(metal::rint(v0 * inv), -127.0f, 127.0f)",
-        .mut_replacement = "metal::clamp(metal::rint((v0 + 1.0f) * inv), -127.0f, 127.0f)",
+        .mut_needle = "metal::clamp(metal::rint(v * inv), -127.0f, 127.0f)",
+        .mut_replacement = "metal::clamp(metal::rint((v + 1.0f) * inv), -127.0f, 127.0f)",
         .file_gen = "air_quant_b256_fast_gen.metal",
         .file_dir = "air_quant_b256_fast_dir.metal",
         .file_mut = "air_quant_b256_fast_mut.metal",
@@ -3789,6 +3832,9 @@ fn lintWorkerCaptured(ctx: *ParallelLintCtx) void {
             ctx.outcomes[idx] = outcome;
             continue;
         };
+        fn_const_check.checkShader(ctx.allocator, ctx.io, src_path, ir_stdout) catch |err| {
+            outcome.err = err;
+        };
 
         ctx.outcomes[idx] = outcome;
     }
@@ -3818,6 +3864,7 @@ fn runAllShaderAirLint(
         for (specs) |*s| s.deinit(allocator);
         allocator.free(specs);
     }
+    try verifyRequiredZeroAllocaShaders(specs);
 
     const outcomes = try allocator.alloc(ShaderLintOutcome, specs.len);
     for (outcomes) |*o| o.* = .{};
@@ -3989,6 +4036,7 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_fold_core.qkh.hpp", .max_calls = 4, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_hooks.qkh.hpp", .max_calls = 10, .reason = "existing integer min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/dense_int8/kernels/dense_int8_narrow_core.qkh.hpp", .max_calls = 1, .reason = "existing integer min; migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/dense_int8/kernels/dense_int8_rf_core.qkh.hpp", .max_calls = 2, .reason = "integer-only int/uint rf_imin/rf_umin over metal::min (no float overloads); emits @air.min.{s,u}.i32 instead of @llvm.smin.i32" },
     .{ .rel_path = "groups/dflash2/kernels/dflash2_attn_core.qkh.hpp", .max_calls = 5, .reason = "Family 4 fixed: 1 int min + 4 softmax max guarded by per-row poison" },
     .{ .rel_path = "groups/dflash2/kernels/dflash2_selector_core.qkh.hpp", .max_calls = 15, .reason = "existing selector isfinite/max/min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/gdn/kernels/gdn_norm_gate_quant_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
@@ -4048,9 +4096,9 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_small_s_parts_core.qkh.hpp", .max_calls = 10, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_tree_decode_parts_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/quant/kernels/fwht_butterfly.qkh.hpp", .max_calls = 11, .reason = "Family 6: symmetric INT8 quantizers (single-owner max_abs8 + compute_quant_scale + pack_q8_elem)" },
     .{ .rel_path = "groups/quant/kernels/hint8_convert_core.qkh.hpp", .max_calls = 21, .reason = "Family 6: symmetric INT8 quantizers" },
-    .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
-    .{ .rel_path = "groups/quant/kernels/quant_h256_hooks.qkh.hpp", .max_calls = 8, .reason = "Family 6: symmetric INT8 quantizers" },
+    .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 10, .reason = "Family 6: symmetric INT8 quantizers" },
 };
 
 const NonFiniteLintSummary = struct {
@@ -4409,6 +4457,36 @@ test "turbonax-air-check: red-first mutant catches unintended outlined helper" {
         lintShaderAir("demo_clean", "qs_fus__demo_clean", .fast, mutant_ir, &diag),
     );
     try std.testing.expectEqualStrings("_ZZN8qs_cores7QsaCore3runEvENK3$_0clEf", diag.detail());
+}
+
+test "turbonax-air-check: #146 served QSA tree/decode kernels are named zero-alloca and fail if missing or spilled" {
+    var specs: [REQUIRED_ZERO_ALLOCA_SHADERS.len]ShaderSpec = undefined;
+    for (REQUIRED_ZERO_ALLOCA_SHADERS, 0..) |id, i| {
+        try std.testing.expectEqual(@as(usize, 0), stackAllocaBudget(id));
+        specs[i] = .{
+            .id = @constCast(id),
+            .fn_name = @constCast(""),
+            .msl_file = @constCast(""),
+            .math_mode = .mlx_safe,
+        };
+        const spilled_ir =
+            \\define void @qs_fus__qsa_146_probe(ptr addrspace(1) %x) #0 {
+            \\  %1 = alloca [16 x float], align 4
+            \\  %2 = fadd contract float 1.0, 2.0
+            \\  ret void
+            \\}
+            \\
+        ;
+        try std.testing.expectError(
+            error.StackAllocaBudgetExceeded,
+            lintShaderAir(id, "qs_fus__qsa_146_probe", .mlx_safe, spilled_ir, null),
+        );
+    }
+    try verifyRequiredZeroAllocaShaders(&specs);
+    try std.testing.expectError(
+        error.RequiredZeroAllocaShaderMissing,
+        verifyRequiredZeroAllocaShaders(specs[0 .. specs.len - 1]),
+    );
 }
 
 test "turbonax-air-check: red-first mutant catches unallowlisted stack alloca" {
@@ -4827,6 +4905,10 @@ test "turbonax-air-check: allows Metal function_constant air.static_init stub an
         error.UnintendedOutlinedFunction,
         lintShaderAir("demo_fc", "qs_fus__demo_fc", .mlx_safe, bad_outlined_ir, null),
     );
+}
+
+test {
+    _ = fn_const_check;
 }
 
 test "turbonax-air-check: NONFINITE_ALLOWLIST is sorted, unique, and enforces red-first lint" {

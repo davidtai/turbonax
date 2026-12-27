@@ -21,9 +21,7 @@ TurboNAX shares its package layout with [TurboEXL3](https://github.com/davidtai/
 
 ## Why int8
 
-On the M5 Ultra, the compute ceiling of int8 × int8 is 260.2 TOP/s, about twice the 130.6 TFLOP/s of bf16. The ceilings of
-fp8 and fp4 are at the bf16 rate or below. So TurboNAX has int8 and bf16 GEMMs, and no fp8 or fp4 GEMM. "Measured
-format rates" below gives the measurements and their sources.
+TurboNAX has int8 and bf16 GEMMs, and no fp8 or fp4 GEMM. The [research report](docs/paper/README.md) explains that choice.
 
 To keep int8 accurate, the `HINT8` format rotates both operands with a signed block Hadamard transform, then quantizes
 them with one f32 scale per 256-value block or per row. The int32 sums are exact and the f32 steps after them run in a

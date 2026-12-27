@@ -1,6 +1,6 @@
 # hint8_rot_core
 
-`Hint8RotCore` is the H=256 signed FWHT (Fast Walsh-Hadamard Transform) rotation core. It reads a BF16 row `x [M, K]`, applies the SplitMix64 sign pattern, runs a 256-point radix-2 FWHT across one simdgroup of 32 lanes (8 floats per lane), scales by `1/16`, and writes `x_rot [M, K]` as BF16, F16 or F32. It is used for the `tnx_hint8_rot_bf16` rotation step served with `K = 2048` for three output types (BF16, F16, F32).
+`Hint8RotCore` is the signed FWHT (Fast Walsh-Hadamard Transform) rotation core supporting both `H = 256` (`RR = 8`, 8 floats/lane) and `H = 64` (`RR = 2`, 2 floats/lane) in one parameterized body over `RR = RotT::kRr`. It reads a BF16 row `x [M, K]`, applies the SplitMix64 sign pattern, runs an `H`-point radix-2 FWHT via `fwht_butterfly.qkh.hpp`, scales by `1/sqrt(H)`, and writes `x_rot [M, K]` as BF16, F16 or F32. It covers served `K = 2048` (`L5`, `L90`, `L194`), runtime-K `H = 256` (`quant_hint8_rot_generic_*`), and runtime-K `H = 64` (`quant_hint8_rot_h64_*`, Inkling 2).
 
 ## Graph
 

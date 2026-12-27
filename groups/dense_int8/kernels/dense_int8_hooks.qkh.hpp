@@ -46,98 +46,6 @@ static QS_DEVICE QS_FORCEINLINE void qs_dense_i8_acc_zero(thread qs_dense_i8_acc
 #pragma clang loop unroll(full)
     for (short i = 0; i < CAP; ++i) acc[i] = 0.0f;
 }
-
-static QS_DEVICE QS_FORCEINLINE int qs_di8_imin(int a, int b) {
-    return (a < b) ? a : b;
-}
-
-/// Shared 1D threadgroup-index decoder (`(ks, tm, tn)`) for `DenseInt8FoldCore` (`NO_DEAD_TG=false`)
-/// and `DenseInt8RfGemmCore` (`SWZ`, `ORDER2D`, `NO_DEAD_TG`, `SPLIT`).
-/// Takes precomputed `tm_tot`, `tn_tot`, and `grp` so served `DenseInt8FoldCore` preserves
-/// byte-identical LLVM AIR (`@air.min.s.i32`) while sharing the full tile-decode body.
-static QS_DEVICE QS_FORCEINLINE bool qs_di8_decode_tile_common(
-    int tg_x,
-    int tm_tot,
-    int tn_tot,
-    int swz_span,
-    int grp,
-    bool order2d,
-    bool no_dead_tg,
-    bool is_split,
-    int split,
-    thread int& ks_out,
-    thread int& tm_out,
-    thread int& tn_out
-) {
-    int ks = 0;
-    int tm;
-    int tn;
-    if (no_dead_tg) {
-        const int per_slice = tm_tot * tn_tot;
-        ks = is_split ? (tg_x / per_slice) : 0;
-        const int t = is_split ? (tg_x % per_slice) : tg_x;
-        const int full_m_tiles = (tm_tot / grp) * grp * tn_tot;
-        int tm_base, band_h, t_band;
-        if (t < full_m_tiles) {
-            const int row_band = t / (grp * tn_tot);
-            tm_base = row_band * grp;
-            band_h = grp;
-            t_band = t % (grp * tn_tot);
-        } else {
-            tm_base = (tm_tot / grp) * grp;
-            band_h = tm_tot - tm_base;
-            t_band = t - full_m_tiles;
-        }
-        if (order2d) {
-            const int gc = qs_di8_imin(swz_span, tn_tot);
-            const int bc_full = tn_tot / gc;
-            const int full_n_tiles = band_h * (bc_full * gc);
-            int tn_base, w_;
-            if (t_band < full_n_tiles) {
-                const int col_blk = t_band / (band_h * gc);
-                tn_base = col_blk * gc;
-                w_ = t_band % (band_h * gc);
-            } else {
-                tn_base = bc_full * gc;
-                w_ = t_band - full_n_tiles;
-            }
-            tm = tm_base + (w_ % band_h);
-            tn = tn_base + (w_ / band_h);
-        } else {
-            tm = tm_base + (t_band % band_h);
-            tn = t_band / band_h;
-        }
-    } else if (order2d) {
-        const int gc = qs_di8_imin(swz_span, tn_tot);
-        const int bc = (tn_tot + gc - 1) / gc;
-        int t = tg_x;
-        if (is_split) {
-            const int per_slice = ((tm_tot + grp - 1) / grp) * grp * bc * gc;
-            ks = tg_x / per_slice;
-            t = tg_x % per_slice;
-        }
-        const int blk = t / (grp * gc);
-        const int w_ = t % (grp * gc);
-        tm = (blk / bc) * grp + (w_ % grp);
-        tn = (blk % bc) * gc + (w_ / grp);
-    } else {
-        int t = tg_x;
-        if (is_split) {
-            const int per_slice = ((tm_tot + grp - 1) / grp) * grp * tn_tot;
-            ks = tg_x / per_slice;
-            t = tg_x % per_slice;
-        }
-        const int gi = t / (grp * tn_tot);
-        const int rr = t % (grp * tn_tot);
-        tm = gi * grp + (rr % grp);
-        tn = rr / grp;
-    }
-    if ((is_split && ks >= split) || tm >= tm_tot || tn >= tn_tot) return false;
-    ks_out = ks;
-    tm_out = tm;
-    tn_out = tn;
-    return true;
-}
 #endif
 
 /// Parameterized B256F block-major fold schedule & loader policy for `DenseInt8FoldCore`.
@@ -168,13 +76,28 @@ struct DenseFoldB256LoaderImpl {
         thread int& tm_out,
         thread int& tn_out
     ) {
-        const int tn_tot = (n_cols + kBn - 1) / kBn;
-        const int tm_tot = (m_rows + kBm - 1) / kBm;
+        const int tn_tot = int((uint(n_cols) + uint(kBn - 1)) / uint(kBn));
+        const int tm_tot = int((uint(m_rows) + uint(kBm - 1)) / uint(kBm));
         const int grp = metal::min(1 << kSwz, tm_tot);
-        int ks_unused = 0;
-        return qs_di8_decode_tile_common(
-            tg_x, tm_tot, tn_tot, 1 << kSwz, grp, kOrder2d, false, false, 1,
-            ks_unused, tm_out, tn_out);
+        int tm;
+        int tn;
+        if constexpr (kOrder2d) {
+            const int gc = ((1 << kSwz) < tn_tot) ? (1 << kSwz) : tn_tot;
+            const int bc = (tn_tot + gc - 1) / gc;
+            const int blk = tg_x / (grp * gc);
+            const int w_ = tg_x % (grp * gc);
+            tm = (blk / bc) * grp + (w_ % grp);
+            tn = (blk % bc) * gc + (w_ / grp);
+        } else {
+            const int gi = tg_x / (grp * tn_tot);
+            const int rr = tg_x % (grp * tn_tot);
+            tm = gi * grp + (rr % grp);
+            tn = rr / grp;
+        }
+        if (tm >= tm_tot || tn >= tn_tot) return false;
+        tm_out = tm;
+        tn_out = tn;
+        return true;
     }
 
     /// Decodes `tg_x` into `(ks, tm, tn)` matching `src/kernels/gemm.metal` (`NO_DEAD_TG == 0`, `SPLIT > 1`).
@@ -186,18 +109,42 @@ struct DenseFoldB256LoaderImpl {
         thread int& tm_out,
         thread int& tn_out
     ) {
-        const int tn_tot = (n_cols + kBn - 1) / kBn;
-        const int tm_tot = (m_rows + kBm - 1) / kBm;
+        const int tn_tot = int((uint(n_cols) + uint(kBn - 1)) / uint(kBn));
+        const int tm_tot = int((uint(m_rows) + uint(kBm - 1)) / uint(kBm));
         const int grp = metal::min(1 << kSwz, tm_tot);
-        return qs_di8_decode_tile_common(
-            tg_x, tm_tot, tn_tot, 1 << kSwz, grp, kOrder2d, false, true, kSplit,
-            ks_out, tm_out, tn_out);
+        int ks;
+        int tm;
+        int tn;
+        if constexpr (kOrder2d) {
+            const int gc = ((1 << kSwz) < tn_tot) ? (1 << kSwz) : tn_tot;
+            const int bc = (tn_tot + gc - 1) / gc;
+            const int per_slice = ((tm_tot + grp - 1) / grp) * grp * bc * gc;
+            ks = tg_x / per_slice;
+            const int t = tg_x % per_slice;
+            const int blk = t / (grp * gc);
+            const int w_ = t % (grp * gc);
+            tm = (blk / bc) * grp + (w_ % grp);
+            tn = (blk % bc) * gc + (w_ / grp);
+        } else {
+            const int per_slice = ((tm_tot + grp - 1) / grp) * grp * tn_tot;
+            ks = tg_x / per_slice;
+            const int t = tg_x % per_slice;
+            const int gi = t / (grp * tn_tot);
+            const int rr = t % (grp * tn_tot);
+            tm = gi * grp + (rr % grp);
+            tn = rr / grp;
+        }
+        if (ks >= kSplit || tm >= tm_tot || tn >= tn_tot) return false;
+        ks_out = ks;
+        tm_out = tm;
+        tn_out = tn;
+        return true;
     }
 
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void stage_scales(
         QS_CONST_REF(Bindings) b,
-        int tid,
+        uint tid,
         int m0,
         int n0,
         int m_rows,
@@ -205,38 +152,38 @@ struct DenseFoldB256LoaderImpl {
         threadgroup float* sx,
         threadgroup float* sw
     ) {
-        constexpr int NT = kNsg * 32;
-        if constexpr (kNb * kBm <= NT) {
-            if (tid < kNb * kBm) {
-                const int bi = tid / kBm;
-                const int r = tid % kBm;
+        constexpr uint NT = uint(kNsg * 32);
+        if constexpr (kNb * kBm <= kNsg * 32) {
+            if (tid < uint(kNb * kBm)) {
+                const int bi = int(tid / uint(kBm));
+                const int r = int(tid % uint(kBm));
                 sx[tid] = float(b.qs__op_xs[size_t(bi) * size_t(m_rows) + size_t(metal::min(m0 + r, m_rows - 1))]);
             }
         } else {
-            static_assert((kNb * kBm) % NT == 0, "kNb * kBm must divide NT");
-            constexpr int ITERS_X = (kNb * kBm) / NT;
+            static_assert((kNb * kBm) % (kNsg * 32) == 0, "kNb * kBm must divide NT");
+            constexpr uint ITERS_X = uint(kNb * kBm) / NT;
 #pragma clang loop unroll(full)
-            for (int it = 0; it < ITERS_X; ++it) {
-                const int idx = it * NT + tid;
-                const int bi = idx / kBm;
-                const int r = idx % kBm;
+            for (uint it = 0u; it < ITERS_X; ++it) {
+                const uint idx = it * NT + tid;
+                const int bi = int(idx / uint(kBm));
+                const int r = int(idx % uint(kBm));
                 sx[idx] = float(b.qs__op_xs[size_t(bi) * size_t(m_rows) + size_t(metal::min(m0 + r, m_rows - 1))]);
             }
         }
-        if constexpr (kNb * kBn <= NT) {
-            if (tid < kNb * kBn) {
-                const int bi = tid / kBn;
-                const int col = tid % kBn;
+        if constexpr (kNb * kBn <= kNsg * 32) {
+            if (tid < uint(kNb * kBn)) {
+                const int bi = int(tid / uint(kBn));
+                const int col = int(tid % uint(kBn));
                 sw[tid] = float(b.qs__op_ws[size_t(bi) * size_t(n_cols) + size_t(metal::min(n0 + col, n_cols - 1))]);
             }
         } else {
-            static_assert((kNb * kBn) % NT == 0, "kNb * kBn must divide NT");
-            constexpr int ITERS_W = (kNb * kBn) / NT;
+            static_assert((kNb * kBn) % (kNsg * 32) == 0, "kNb * kBn must divide NT");
+            constexpr uint ITERS_W = uint(kNb * kBn) / NT;
 #pragma clang loop unroll(full)
-            for (int it = 0; it < ITERS_W; ++it) {
-                const int idx = it * NT + tid;
-                const int bi = idx / kBn;
-                const int col = idx % kBn;
+            for (uint it = 0u; it < ITERS_W; ++it) {
+                const uint idx = it * NT + tid;
+                const int bi = int(idx / uint(kBn));
+                const int col = int(idx % uint(kBn));
                 sw[idx] = float(b.qs__op_ws[size_t(bi) * size_t(n_cols) + size_t(metal::min(n0 + col, n_cols - 1))]);
             }
         }
@@ -245,7 +192,7 @@ struct DenseFoldB256LoaderImpl {
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void stage_scales_split(
         QS_CONST_REF(Bindings) b,
-        int tid,
+        uint tid,
         int ks,
         int m0,
         int n0,
@@ -254,39 +201,39 @@ struct DenseFoldB256LoaderImpl {
         threadgroup float* sx,
         threadgroup float* sw
     ) {
-        constexpr int NT = kNsg * 32;
+        constexpr uint NT = uint(kNsg * 32);
         const size_t kb0 = size_t(ks) * size_t(kNb);
-        if constexpr (kNb * kBm <= NT) {
-            if (tid < kNb * kBm) {
-                const int bi = tid / kBm;
-                const int r = tid % kBm;
+        if constexpr (kNb * kBm <= kNsg * 32) {
+            if (tid < uint(kNb * kBm)) {
+                const int bi = int(tid / uint(kBm));
+                const int r = int(tid % uint(kBm));
                 sx[tid] = float(b.qs__op_xs[(kb0 + size_t(bi)) * size_t(m_rows) + size_t(metal::min(m0 + r, m_rows - 1))]);
             }
         } else {
-            static_assert((kNb * kBm) % NT == 0, "kNb * kBm must divide NT");
-            constexpr int ITERS_X = (kNb * kBm) / NT;
+            static_assert((kNb * kBm) % (kNsg * 32) == 0, "kNb * kBm must divide NT");
+            constexpr uint ITERS_X = uint(kNb * kBm) / NT;
 #pragma clang loop unroll(full)
-            for (int it = 0; it < ITERS_X; ++it) {
-                const int idx = it * NT + tid;
-                const int bi = idx / kBm;
-                const int r = idx % kBm;
+            for (uint it = 0u; it < ITERS_X; ++it) {
+                const uint idx = it * NT + tid;
+                const int bi = int(idx / uint(kBm));
+                const int r = int(idx % uint(kBm));
                 sx[idx] = float(b.qs__op_xs[(kb0 + size_t(bi)) * size_t(m_rows) + size_t(metal::min(m0 + r, m_rows - 1))]);
             }
         }
-        if constexpr (kNb * kBn <= NT) {
-            if (tid < kNb * kBn) {
-                const int bi = tid / kBn;
-                const int col = tid % kBn;
+        if constexpr (kNb * kBn <= kNsg * 32) {
+            if (tid < uint(kNb * kBn)) {
+                const int bi = int(tid / uint(kBn));
+                const int col = int(tid % uint(kBn));
                 sw[tid] = float(b.qs__op_ws[(kb0 + size_t(bi)) * size_t(n_cols) + size_t(metal::min(n0 + col, n_cols - 1))]);
             }
         } else {
-            static_assert((kNb * kBn) % NT == 0, "kNb * kBn must divide NT");
-            constexpr int ITERS_W = (kNb * kBn) / NT;
+            static_assert((kNb * kBn) % (kNsg * 32) == 0, "kNb * kBn must divide NT");
+            constexpr uint ITERS_W = uint(kNb * kBn) / NT;
 #pragma clang loop unroll(full)
-            for (int it = 0; it < ITERS_W; ++it) {
-                const int idx = it * NT + tid;
-                const int bi = idx / kBn;
-                const int col = idx % kBn;
+            for (uint it = 0u; it < ITERS_W; ++it) {
+                const uint idx = it * NT + tid;
+                const int bi = int(idx / uint(kBn));
+                const int col = int(idx % uint(kBn));
                 sw[idx] = float(b.qs__op_ws[(kb0 + size_t(bi)) * size_t(n_cols) + size_t(metal::min(n0 + col, n_cols - 1))]);
             }
         }
