@@ -2,8 +2,9 @@
 // Composable Apple Metal 4.0 DFlash2 Selector Cores:
 //   - `msv_q4dflash2_edges_probs`    (`L117`, 369 calls): `RANK=256, K<=64`, SMEM `256 B`, TG `(32, 1, 1)`
 //   - `msv_q4dflash2_scatter_probs`  (`L172`, 112 calls): `K<=64`, SMEM `512 B`, TG `(256, 1, 1)`
-//   - `msv_q4dflash2_sampled_select` (`L174`, 110 calls): `RANK=256, K<=64`, SMEM `2,064 B`, TG `(256, 1, 1)`
-// Zero user stack allocas (sampled_select keeps sort/scratch arrays in threadgroup SMEM).
+//   - `msv_q4dflash2_sampled_select` (`L174`, 110 calls): `RANK=256, K<=64`, SMEM `1,040 B`, TG `(256, 1, 1)`
+// `sampled_select` specializes `(K, TOP_K, TRUE_MASS)` via `[[function_constant(0..2)]]` and keeps
+// the `tid == 0` sort/filter scratch arrays thread-local (4 `[64]` arrays) to match v1's staging.
 
 #ifndef QS_DFLASH2_SELECTOR_CORE_QKH_HPP
 #define QS_DFLASH2_SELECTOR_CORE_QKH_HPP
@@ -11,6 +12,15 @@
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
 #include <metal_simdgroup>
+
+// Optional Metal 4.0 function constants for `Dflash2SampledSelectCore` (specialized via
+// `fc_pipeline`, with `is_function_constant_defined` fallback to `Params` for unspecialized warm-up).
+constant uint tnx_fc_df2_sel_k             [[function_constant(0)]];
+constant bool tnx_fc_df2_sel_k_set         = is_function_constant_defined(tnx_fc_df2_sel_k);
+constant uint tnx_fc_df2_sel_top_k         [[function_constant(1)]];
+constant bool tnx_fc_df2_sel_top_k_set     = is_function_constant_defined(tnx_fc_df2_sel_top_k);
+constant bool tnx_fc_df2_sel_true_mass     [[function_constant(2)]];
+constant bool tnx_fc_df2_sel_true_mass_set = is_function_constant_defined(tnx_fc_df2_sel_true_mass);
 #endif
 
 namespace qs_hooks {
@@ -269,8 +279,8 @@ struct Dflash2ScatterProbsCore {
 };
 
 struct Dflash2SampledSelectCore {
-    // 8 x 64 x 4 B + 16 B aligned chosen_tok = 2,064 B (zero thread-private stack allocas)
-    QS_STATIC_CONSTEXPR qs_u32 kSmemBytes = 2064u;
+    // 4 x 64 x 4 B + 16 B aligned chosen_tok = 1,040 B (`tid == 0` sort/filter arrays are thread-local like v1)
+    QS_STATIC_CONSTEXPR qs_u32 kSmemBytes = 1040u;
 
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() { return kSmemBytes; }
@@ -286,9 +296,9 @@ struct Dflash2SampledSelectCore {
         using namespace metal;
         constexpr int RANK = 256;
         const int EFF = int(p.qs__op_eff);
-        const int K = int(p.qs__op_k_sel);
-        const int TOP_K = int(p.qs__op_top_k);
-        const bool true_mass = (p.qs__op_true_mass != 0u);
+        const int K = tnx_fc_df2_sel_k_set ? int(tnx_fc_df2_sel_k) : int(p.qs__op_k_sel);
+        const int TOP_K = tnx_fc_df2_sel_top_k_set ? int(tnx_fc_df2_sel_top_k) : int(p.qs__op_top_k);
+        const bool true_mass = tnx_fc_df2_sel_true_mass_set ? tnx_fc_df2_sel_true_mass : (p.qs__op_true_mass != 0u);
         const uint vocab_size = p.qs__op_vocab_size;
 
         const uint tid = uint(QS_HW_WARP_ID()) * 32u + uint(QS_HW_LANE_ID());
@@ -308,10 +318,6 @@ struct Dflash2SampledSelectCore {
             float tg_probs[64];
             float tg_unary[64];
             int tg_cands[64];
-            int ord[64];
-            float sv[64];
-            float sp_e[64];
-            float kept[64];
             int tg_chosen_tok;
             int pad[3];
         };
@@ -331,16 +337,32 @@ struct Dflash2SampledSelectCore {
             const device bfloat* p_row = pred + size_t(prev_row) * size_t(RANK);
             const device bfloat* h_row = hp + (size_t(bi) * size_t(EFF) + size_t(t)) * size_t(RANK);
             const size_t step_off = (size_t(bi) * size_t(EFF) + size_t(t)) * size_t(K);
+
+            // Hoist j-invariant `ph = float(bfloat(float(p_row[r]) * float(h_row[r])))` once for all 8 elements per lane
+            // (cuts p_row/h_row loads 2x at K=16 while preserving exact lane-wise accumulation order and 0-ULP parity).
+            const float ph0 = float(bfloat(float(p_row[lane + 0u]) * float(h_row[lane + 0u])));
+            const float ph1 = float(bfloat(float(p_row[lane + 32u]) * float(h_row[lane + 32u])));
+            const float ph2 = float(bfloat(float(p_row[lane + 64u]) * float(h_row[lane + 64u])));
+            const float ph3 = float(bfloat(float(p_row[lane + 96u]) * float(h_row[lane + 96u])));
+            const float ph4 = float(bfloat(float(p_row[lane + 128u]) * float(h_row[lane + 128u])));
+            const float ph5 = float(bfloat(float(p_row[lane + 160u]) * float(h_row[lane + 160u])));
+            const float ph6 = float(bfloat(float(p_row[lane + 192u]) * float(h_row[lane + 192u])));
+            const float ph7 = float(bfloat(float(p_row[lane + 224u]) * float(h_row[lane + 224u])));
+
             for (int j = int(sg); j < K; j += 8) {
                 const int cand_tok = b.qs__op_cands[step_off + size_t(j)];
                 const float u_j = b.qs__op_unary[step_off + size_t(j)];
                 const uint cand_row = Dflash2SelectorHelpers::boundCodebookRow(cand_tok, vocab_size);
                 const device bfloat* s_row = succ + size_t(cand_row) * size_t(RANK);
                 float acc = 0.0f;
-                for (int r = int(lane); r < RANK; r += 32) {
-                    const float ph = float(bfloat(float(p_row[r]) * float(h_row[r])));
-                    acc += ph * float(s_row[r]);
-                }
+                acc += ph0 * float(s_row[lane + 0u]);
+                acc += ph1 * float(s_row[lane + 32u]);
+                acc += ph2 * float(s_row[lane + 64u]);
+                acc += ph3 * float(s_row[lane + 96u]);
+                acc += ph4 * float(s_row[lane + 128u]);
+                acc += ph5 * float(s_row[lane + 160u]);
+                acc += ph6 * float(s_row[lane + 192u]);
+                acc += ph7 * float(s_row[lane + 224u]);
                 const float edge = simd_sum(acc);
                 if (lane == 0u) {
                     float sc = u_j + edge;
@@ -352,31 +374,34 @@ struct Dflash2SampledSelectCore {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid == 0u) {
+                int ord[64];
+                float sv[64];
                 for (int j = 0; j < K; ++j) {
-                    sm.ord[j] = j;
-                    sm.sv[j] = sm.tg_scores[j];
+                    ord[j] = j;
+                    sv[j] = sm.tg_scores[j];
                 }
                 for (int i = 1; i < K; ++i) {
-                    const float kv = sm.sv[i];
-                    const int ki = sm.ord[i];
+                    const float kv = sv[i];
+                    const int ki = ord[i];
                     int pos = i - 1;
-                    while (pos >= 0 && (kv > sm.sv[pos] || (kv == sm.sv[pos] && ki < sm.ord[pos]))) {
-                        sm.sv[pos + 1] = sm.sv[pos];
-                        sm.ord[pos + 1] = sm.ord[pos];
+                    while (pos >= 0 && (kv > sv[pos] || (kv == sv[pos] && ki < ord[pos]))) {
+                        sv[pos + 1] = sv[pos];
+                        ord[pos + 1] = ord[pos];
                         pos -= 1;
                     }
-                    sm.sv[pos + 1] = kv;
-                    sm.ord[pos + 1] = ki;
+                    sv[pos + 1] = kv;
+                    ord[pos + 1] = ki;
                 }
                 const int n_keep_k = (TOP_K > 0 && TOP_K < K) ? TOP_K : K;
                 int n_keep = n_keep_k;
                 if (top_p < 1.0f && n_keep_k > 1) {
-                    const float mx = sm.sv[0];
+                    const float mx = sv[0];
                     if (isfinite(mx)) {
                         float sp_sum = 0.0f;
+                        float sp_e[64];
                         for (int i = 0; i < n_keep_k; ++i) {
-                            const float e = isfinite(sm.sv[i]) ? exp(sm.sv[i] - mx) : 0.0f;
-                            sm.sp_e[i] = e;
+                            const float e = isfinite(sv[i]) ? exp(sv[i] - mx) : 0.0f;
+                            sp_e[i] = e;
                             sp_sum += e;
                         }
                         if (sp_sum > 0.0f) {
@@ -389,21 +414,22 @@ struct Dflash2SampledSelectCore {
                                 } else {
                                     break;
                                 }
-                                cum += sm.sp_e[i] * inv_sp;
+                                cum += sp_e[i] * inv_sp;
                             }
                             n_keep = max(1, cut);
                         }
                     }
                 }
-                const float mx_keep = sm.sv[0];
+                const float mx_keep = sv[0];
                 const float min_thresh = (min_p > 0.0f && isfinite(mx_keep)) ? (mx_keep + log(min_p)) : -INFINITY;
-                for (int j = 0; j < K; ++j) sm.kept[j] = 0.0f;
+                float kept[64];
+                for (int j = 0; j < K; ++j) kept[j] = 0.0f;
                 float sum_e = 0.0f;
                 if (isfinite(mx_keep)) {
                     for (int i = 0; i < n_keep; ++i) {
-                        if (isfinite(sm.sv[i]) && sm.sv[i] >= min_thresh) {
-                            const float e = exp(sm.sv[i] - mx_keep);
-                            sm.kept[sm.ord[i]] = e;
+                        if (isfinite(sv[i]) && sv[i] >= min_thresh) {
+                            const float e = exp(sv[i] - mx_keep);
+                            kept[ord[i]] = e;
                             sum_e += e;
                         }
                     }
@@ -419,7 +445,7 @@ struct Dflash2SampledSelectCore {
                 }
                 const float inv_s = (sum_e > 0.0f && isfinite(sum_e)) ? (1.0f / sum_e) : 0.0f;
                 for (int j = 0; j < K; ++j) {
-                    sm.tg_probs[j] = (inv_s > 0.0f) ? (sm.kept[j] * inv_s) : (j == sm.ord[0] ? 1.0f : 0.0f);
+                    sm.tg_probs[j] = (inv_s > 0.0f) ? (kept[j] * inv_s) : (j == ord[0] ? 1.0f : 0.0f);
                 }
                 ulong z = (base_seed + ulong(t) * 0x9E3779B97F4A7C15UL) ^ (ulong(bi) * 0xD2B74407B1CE6E93UL);
                 z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
@@ -427,7 +453,7 @@ struct Dflash2SampledSelectCore {
                 z = z ^ (z >> 31);
                 const float u_draw = float(z >> 40) * (1.0f / 16777216.0f);
                 float cdf = 0.0f;
-                int last_nz = sm.ord[0];
+                int last_nz = ord[0];
                 int picked_j = -1;
                 for (int j = 0; j < K; ++j) {
                     const float pj = sm.tg_probs[j];

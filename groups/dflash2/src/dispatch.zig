@@ -11,6 +11,7 @@ const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const gen = @import("turbonax_fusion_generated");
 const graphs = @import("graphs.zig");
+const sampled_select_dispatch = @import("sampled_select_dispatch.zig");
 
 const op_contract = qs.op_contract;
 const Tensor = qs.Tensor;
@@ -29,7 +30,7 @@ pub const Error = error{
     UnsupportedSimdWidth,
     ThreadgroupTooLarge,
     UnvalidatedDispatch,
-} || op_contract.Error || qs.Error;
+} || op_contract.Error || sampled_select_dispatch.BindError;
 
 pub const DynConvParams = graphs.DynConvGenericParams;
 pub const DynConvFixedParams = graphs.DynConvFixedParams;
@@ -217,7 +218,7 @@ pub const overlap_verdict_bundle: qs.KernelBundle = .{
     .math_mode = gen.dflash2_overlap_verdict_i32_metal_math_mode,
 };
 
-fn bufSlot(comptime root: fusion.tree.Root, comptime name: []const u8) u32 {
+pub fn bufSlot(comptime root: fusion.tree.Root, comptime name: []const u8) u32 {
     const abi = comptime blk: {
         @setEvalBranchQuota(200_000);
         break :blk fusion.params.deriveRootAbiLayout(root, .metal);
@@ -228,7 +229,7 @@ fn bufSlot(comptime root: fusion.tree.Root, comptime name: []const u8) u32 {
     @compileError("missing buffer slot: " ++ name);
 }
 
-fn paramsSlot(comptime root: fusion.tree.Root) u32 {
+pub fn paramsSlot(comptime root: fusion.tree.Root) u32 {
     const abi = comptime blk: {
         @setEvalBranchQuota(200_000);
         break :blk fusion.params.deriveRootAbiLayout(root, .metal);
@@ -875,8 +876,8 @@ pub fn encodeScatterProbsWithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: Scatt
 }
 
 pub const SampledSelectSpec = struct { batch: u32, eff: u32, k_sel: u32, top_k: u32, vocab_size: u32, true_mass: bool };
-const SampledSelectArg = enum { cands, unary, hp, pred, succ, anchor, inv_temps, fmeta, seeds, picks, out_probs, chosen_q };
-const SAMPLED_SELECT_CONTRACT = makeDummyContract(SampledSelectArg, gen.dflash2_sampled_select_bf16_metal_fn, .init(.{
+pub const SampledSelectArg = enum { cands, unary, hp, pred, succ, anchor, inv_temps, fmeta, seeds, picks, out_probs, chosen_q };
+pub const SAMPLED_SELECT_CONTRACT = makeDummyContract(SampledSelectArg, gen.dflash2_sampled_select_bf16_metal_fn, .init(.{
     .cands = roArg(.int32), .unary = roArg(.float32), .hp = roArg(.bfloat16), .pred = roArg(.bfloat16),
     .succ = roArg(.bfloat16), .anchor = roArg(.int32), .inv_temps = roArg(.float32), .fmeta = roArg(.float32),
     .seeds = roArg(.uint32), .picks = woArg(.int32), .out_probs = woArg(.float32), .chosen_q = woArg(.float32),
@@ -917,39 +918,9 @@ pub fn validateSampledSelect(
     try checkNoAlias(chosen_q, be * 4, &.{ picks, out_probs });
 }
 
-pub fn encodeSampledSelectWithPso(
-    enc: *qs.Encoder, pso: qs.Pipeline, spec: SampledSelectSpec,
-    cands: Tensor, unary: Tensor, hp: Tensor, pred: Tensor, succ: Tensor,
-    anchor: Tensor, inv_temps: Tensor, fmeta: Tensor, seeds: Tensor,
-    picks: Tensor, out_probs: Tensor, chosen_q: Tensor,
-) Error!void {
-    try validateSampledSelect(spec, cands, unary, hp, pred, succ, anchor, inv_temps, fmeta, seeds, picks, out_probs, chosen_q);
-    try checkPso(pso, sampled_select_bundle, 256);
-    const facts: op_contract.Facts(SampledSelectArg) = .init(.{
-        .cands = cands.facts(), .unary = unary.facts(), .hp = hp.facts(), .pred = pred.facts(),
-        .succ = succ.facts(), .anchor = anchor.facts(), .inv_temps = inv_temps.facts(), .fmeta = fmeta.facts(),
-        .seeds = seeds.facts(), .picks = picks.facts(), .out_probs = out_probs.facts(), .chosen_q = chosen_q.facts(),
-    });
-    const v = try op_contract.validate(&SAMPLED_SELECT_CONTRACT, .metal, &facts, {});
-    const eff_top_k: u32 = if (spec.top_k > 0 and spec.top_k < spec.k_sel) spec.top_k else 0;
-    const p: SampledSelectParams = .{ .eff = spec.eff, .k_sel = spec.k_sel, .top_k = eff_top_k, .true_mass = @intFromBool(spec.true_mass), .vocab_size = spec.vocab_size };
-    const root = graphs.graph_dflash2_sampled_select_bf16.single;
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(cands, comptime bufSlot(root, "cands"));
-    try enc.setTensorReadOnly(unary, comptime bufSlot(root, "unary"));
-    try enc.setTensorReadOnly(hp, comptime bufSlot(root, "hp"));
-    try enc.setTensorReadOnly(pred, comptime bufSlot(root, "pred"));
-    try enc.setTensorReadOnly(succ, comptime bufSlot(root, "succ"));
-    try enc.setTensorReadOnly(anchor, comptime bufSlot(root, "anchor"));
-    try enc.setTensorReadOnly(inv_temps, comptime bufSlot(root, "inv_temps"));
-    try enc.setTensorReadOnly(fmeta, comptime bufSlot(root, "fmeta"));
-    try enc.setTensorReadOnly(seeds, comptime bufSlot(root, "seeds"));
-    try enc.setTensor(picks, comptime bufSlot(root, "picks"));
-    try enc.setTensor(out_probs, comptime bufSlot(root, "out_probs"));
-    try enc.setTensor(chosen_q, comptime bufSlot(root, "chosen_q"));
-    try enc.setValue(SampledSelectParams, &p, comptime paramsSlot(root));
-    try enc.launchThreadgroups(v.ticket(), .{ 1, spec.batch, 1 }, .{ 256, 1, 1 });
-}
+pub const compileSampledSelectPipeline = sampled_select_dispatch.compileSampledSelectPipeline;
+pub const encodeSampledSelectWithPso = sampled_select_dispatch.encodeSampledSelectWithPso;
+pub const encodeSampledSelect = sampled_select_dispatch.encodeSampledSelect;
 
 // ── 7. Overlap Greedy Verdict (`msv_q4dflash2_overlap_verdict`, 1,021 served calls) ──
 

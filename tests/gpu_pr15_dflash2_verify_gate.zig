@@ -1973,16 +1973,20 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
         }
 
         // 5a-split1. Split-K (`splits == 1`: `encodeAttnPartWithPso` + `encodeAttnMergeWithPso`) vs
-        // single-pass (`encodeAttnPartSpWithPso`) 0-ULP bit-exact parity across `total_keys in {1,8,16,24,31,32}`.
+        // single-pass (`encodeAttnPartSpWithPso`) 0-ULP bit-exact parity across `total_keys in {1..32}`
+        // including `q_len in {1, 2, 3, 4, 8}` (`row_ok == false` lanes for `q_len < 8`).
         {
             const Split1Case = struct { q_len: u32, ctx_len: u32, cap: u32, ctx_start: i32, tag: []const u8 };
             const split1_cases = [_]Split1Case{
-                .{ .q_len = 1, .ctx_len = 0, .cap = 1, .ctx_start = 0, .tag = "attn_split1_tk1" },
-                .{ .q_len = 8, .ctx_len = 0, .cap = 8, .ctx_start = 0, .tag = "attn_split1_tk8" },
-                .{ .q_len = 8, .ctx_len = 8, .cap = 32, .ctx_start = 28, .tag = "attn_split1_tk16" },
-                .{ .q_len = 8, .ctx_len = 16, .cap = 32, .ctx_start = 20, .tag = "attn_split1_tk24" },
-                .{ .q_len = 8, .ctx_len = 23, .cap = 32, .ctx_start = 15, .tag = "attn_split1_tk31" },
-                .{ .q_len = 8, .ctx_len = 24, .cap = 32, .ctx_start = 12, .tag = "attn_split1_tk32" },
+                .{ .q_len = 1, .ctx_len = 0, .cap = 1, .ctx_start = 0, .tag = "attn_split1_q1_tk1" },
+                .{ .q_len = 2, .ctx_len = 6, .cap = 32, .ctx_start = 29, .tag = "attn_split1_q2_tk8" },
+                .{ .q_len = 3, .ctx_len = 13, .cap = 32, .ctx_start = 24, .tag = "attn_split1_q3_tk16" },
+                .{ .q_len = 4, .ctx_len = 20, .cap = 32, .ctx_start = 18, .tag = "attn_split1_q4_tk24" },
+                .{ .q_len = 8, .ctx_len = 0, .cap = 8, .ctx_start = 0, .tag = "attn_split1_q8_tk8" },
+                .{ .q_len = 8, .ctx_len = 8, .cap = 32, .ctx_start = 28, .tag = "attn_split1_q8_tk16" },
+                .{ .q_len = 8, .ctx_len = 16, .cap = 32, .ctx_start = 20, .tag = "attn_split1_q8_tk24" },
+                .{ .q_len = 8, .ctx_len = 23, .cap = 32, .ctx_start = 15, .tag = "attn_split1_q8_tk31" },
+                .{ .q_len = 8, .ctx_len = 24, .cap = 32, .ctx_start = 12, .tag = "attn_split1_q8_tk32" },
             };
             for (split1_cases, 0..) |sc, si| {
                 const sk = try dflash2.planAttnSplits(sc.ctx_len + sc.q_len, 0);
@@ -2041,7 +2045,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 }
                 try harness.verifyAllOutputsExact(&.{.{ .name = sc.tag, .v1 = out_sp.gt, .v2 = out_split1.gt }}, sc.tag);
             }
-            std.debug.print("[PR15-C] attn splits=1 (part+merge vs attn_part_sp) 0-ULP PASS (total_keys=1,8,16,24,31,32)\n", .{});
+            std.debug.print("[PR15-C] attn splits=1 (part+merge vs attn_part_sp) 0-ULP PASS (q_len=1,2,3,4,8; total_keys=1,8,16,24,31,32)\n", .{});
         }
 
         // 5b. ALL 10 served (Q, splits) pairs for L64 attn_part & L63 attn_merge (sum = 2,389 each)
@@ -2473,7 +2477,9 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
         // 6c. L174 sampled_select: ALL 3 served EFF values {3, 1, 2} (sum = 110) + batch=2 per-row seeds + all filters
         {
             const src = v1_df_sampled_select;
-            const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.sampled_select_bundle);
+            // Verify unspecialized warm-up (`FnConstants.none`) compiles cleanly for AOT warmers,
+            // while `encodeSampledSelectWithPso` binds strictly via `fc_pipeline` specialized PSOs.
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.sampled_select_bundle);
 
             const SelCase = struct { batch: u32, eff: u32, top_k: u32, top_p: f32, min_p: f32, softcap: f32, tm: bool, calls: u64, tag: []const u8 };
             const sel_cases = [_]SelCase{
@@ -2545,6 +2551,8 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 defer v1.deinit(allocator);
 
                 const spec: dflash2.SampledSelectSpec = .{ .batch = b, .eff = eff, .k_sel = k_sel, .top_k = cs.top_k, .vocab_size = cb_vocab, .true_mass = cs.tm };
+                const pso_v2 = try dflash2.compileSampledSelectPipeline(ctx.dev, &ctx.pipelines, spec);
+                const fc_v2 = try dflash2.sampledSelectFnConstants(spec);
                 try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 256, b, 1 }, .{ 256, 1, 1 });
                 {
                     var cb = try ctx.beginCommandBuffer(false);
@@ -2562,7 +2570,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
 
                 if (ci == 0) {
                     const MCtx = struct { spec: dflash2.SampledSelectSpec, ins: [9]qs.Tensor, outs: [3]qs.Tensor };
-                    try harness.runGpuMutantSuite(
+                    try harness.runGpuMutantSuiteWithFc(
                         MCtx,
                         allocator,
                         ctx,
@@ -2570,6 +2578,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                         dflash2.sampled_select_bundle.fn_name_z,
                         dflash2.sampled_select_bundle.msl_source.?,
                         dflash2.sampled_select_bundle.math_mode,
+                        &fc_v2,
                         &pairs,
                         &.{
                             .{
@@ -2673,11 +2682,13 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 defer v1.deinit(allocator);
 
                 const spec: dflash2.SampledSelectSpec = .{ .batch = 1, .eff = 1, .k_sel = k_sel, .top_k = 0, .vocab_size = cb_vocab, .true_mass = false };
+                const pso_tie = try dflash2.compileSampledSelectPipeline(ctx.dev, &ctx.pipelines, spec);
+                const fc_tie = try dflash2.sampledSelectFnConstants(spec);
                 try dispatchV1Custom(ctx, &v1, &ins, &outs, .{ 256, 1, 1 }, .{ 256, 1, 1 });
                 {
                     var cb = try ctx.beginCommandBuffer(false);
                     var enc = try cb.beginCompute();
-                    try dflash2.encodeSampledSelectWithPso(&enc, pso_v2, spec, cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t, inv_t.t, fmeta.t, seeds.t, pk_v2.t, op_v2.t, cq_v2.t);
+                    try dflash2.encodeSampledSelectWithPso(&enc, pso_tie, spec, cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t, inv_t.t, fmeta.t, seeds.t, pk_v2.t, op_v2.t, cq_v2.t);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -2690,7 +2701,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 try std.testing.expectEqual(@as(i32, 11), pk_v2.slice(i32)[0]);
 
                 const MCtx = struct { spec: dflash2.SampledSelectSpec, ins: [9]qs.Tensor, outs: [3]qs.Tensor };
-                try harness.runGpuMutantSuite(
+                try harness.runGpuMutantSuiteWithFc(
                     MCtx,
                     allocator,
                     ctx,
@@ -2698,6 +2709,7 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                     dflash2.sampled_select_bundle.fn_name_z,
                     dflash2.sampled_select_bundle.msl_source.?,
                     dflash2.sampled_select_bundle.math_mode,
+                    &fc_tie,
                     &tie_pairs,
                     &.{.{
                         .patch = .{
@@ -3805,8 +3817,8 @@ fn runSelectorOobBoundChecks(ctx: *qs.Context) !void {
     //    so host refuses the round!), then carried into `prev_tok == VOCAB` at t=1 (pred OOB) alongside
     //    `cand_tok == VOCAB` and `-1` at t=1 (succ OOB).
     {
-        const pso_sel = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.sampled_select_bundle);
         const eff: u32 = 2;
+        const pso_sel = try dflash2.compileSampledSelectPipeline(ctx.dev, &ctx.pipelines, .{ .batch = 1, .eff = eff, .k_sel = k_sel, .top_k = 0, .vocab_size = cb_vocab, .true_mass = false });
         var cands_oob = try allocInput(ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .int32);
         defer cands_oob.deinit();
         var cands_ref = try allocInput(ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .int32);
@@ -4046,7 +4058,7 @@ fn runDflash2SelectorGate() !void {
 
     // 2b. L174 sampled_select (3 served rows: eff = 3, 1, 2)
     {
-        const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.sampled_select_bundle);
+        const pso_v2 = try dflash2.compileSampledSelectPipeline(ctx.dev, &ctx.pipelines, .{ .batch = 1, .eff = 3, .k_sel = k_sel, .top_k = 0, .vocab_size = cb_vocab, .true_mass = false });
         const SelCase = struct { eff: u32, tag: []const u8 };
         const sel_cases = [_]SelCase{
             .{ .eff = 3, .tag = "L174_sampled_eff3" },
