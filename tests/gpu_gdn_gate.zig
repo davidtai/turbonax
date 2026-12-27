@@ -382,11 +382,7 @@ fn compileV1DecodeReplay(
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
     errdefer gen.deinit(allocator);
     if (check_pipeline_name) try assertPipelineMatches(row.pipeline, gen.fn_name_z);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -801,11 +797,7 @@ fn compileV1RotAndAb(
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, &ins, &outs, &targs);
     errdefer gen.deinit(allocator);
     try assertPipelineMatches(row.pipeline, gen.fn_name_z);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -1104,11 +1096,7 @@ fn compileV1NormGateQuant(
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, &ins, &outs, &targs);
     errdefer gen.deinit(allocator);
     try assertPipelineMatches(row.pipeline, gen.fn_name_z);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -1466,11 +1454,7 @@ fn compileV1WyPrep(
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
     errdefer gen.deinit(allocator);
     try assertPipelineMatches(row.pipeline, gen.fn_name_z);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -1903,11 +1887,7 @@ fn compileV1WyStateOut(
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
     errdefer gen.deinit(allocator);
     try assertPipelineMatches(row.pipeline, gen.fn_name_z);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -2279,11 +2259,7 @@ fn compileV1WyStateOutDirect(
     };
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -2450,11 +2426,7 @@ fn verifyAllBf16WyStateOutAndPrepInit(allocator: std.mem.Allocator, ctx: *qs.Con
             .math_mode = wp_mm,
         }, &v1_ins, &v1_outs, &targs);
         defer gen.deinit(allocator);
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = gen.fn_name_z,
-            .msl_source = gen.source,
-            .math_mode = wp_mm,
-        });
+        const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, wp_mm);
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
@@ -2535,11 +2507,7 @@ fn compileV1NormGateRot(
         .math_mode = ngr_mm,
     }, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = ngr_mm,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, ngr_mm);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -2840,11 +2808,7 @@ fn compileV1Decode1Disp(
     if (expected_pipeline) |pipe| {
         try assertPipelineMatches(pipe, gen.fn_name_z);
     }
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = d1d_mm,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, d1d_mm);
     return .{ .gen = gen, .pso = pso };
 }
 
