@@ -211,11 +211,20 @@ pub fn build(b: *std.Build) void {
     });
     const fusion_host_mod = qs_host_dep.module("quickgroup_fusion");
 
+    const quant_decoder_hooks_host_mod = b.createModule(.{
+        .root_source_file = b.path("groups/quant/src/decoder_hooks.zig"),
+        .target = host_target,
+        .optimize = .debug,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
     const nax_int8_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/nax_int8/src/graphs.zig"),
         .target = host_target,
         .optimize = .debug,
-        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_host_mod },
+        },
     });
     const qsa_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/qsa/src/graphs.zig"),
@@ -245,7 +254,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("groups/quant/src/graphs.zig"),
         .target = host_target,
         .optimize = .debug,
-        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_host_mod },
+        },
     });
     const dflash2_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/dflash2/src/graphs.zig"),
@@ -333,6 +345,12 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
 
+    const quant_decoder_hooks_mod = b.createModule(.{
+        .root_source_file = b.path("groups/quant/src/decoder_hooks.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_mod }},
+    });
     const nax_int8_mod = b.addModule("turbonax_nax_int8", .{
         .root_source_file = b.path("groups/nax_int8/src/root.zig"),
         .target = target,
@@ -343,6 +361,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "hint8_format", .module = hint8_format_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
         },
     });
     const qsa_mod = b.addModule("turbonax_qsa", .{
@@ -412,6 +431,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "turbonax_pack", .module = pack_mod },
             .{ .name = "hint8_format", .module = hint8_format_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
             .{ .name = "sign_lut", .module = sign_lut_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
@@ -473,6 +493,7 @@ pub fn build(b: *std.Build) void {
         .{ "fc_pipeline", fc_pipeline_mod },
         .{ "dense_rf_rules", dense_rf_rules_mod },
         .{ "hint8_format", hint8_format_mod },
+        .{ "quant_decoder_hooks", quant_decoder_hooks_mod },
         .{ "w8a8_block_f64", w8a8_block_f64_mod },
         .{ "retrofit", retrofit_mod },
     }) |ref_entry| {
@@ -2103,6 +2124,30 @@ pub fn build(b: *std.Build) void {
     const run_oq4e_moe_decode_speed = b.addRunArtifact(oq4e_moe_decode_speed_test);
     run_oq4e_moe_decode_speed.has_side_effects = true;
     gpu_oq4e_moe_decode_speed_step.dependOn(&run_oq4e_moe_decode_speed.step);
+
+    // Epic qwen4#208 Slice 4: Unified MoE Decode (M=1) + Verify Dedup (M=2..8) 0-ULP Parity Gate (HINT8, HINT4L, oQ4e)
+    const moe_unified_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_moe_unified_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+        },
+    });
+    const moe_unified_parity_test = addStrictTest(b, .{
+        .name = "turbonax-moe-unified-parity",
+        .root_module = moe_unified_parity_mod,
+        .filters = &.{"moe unified parity:"},
+    });
+    const gpu_moe_unified_parity_compile_step = b.step("gpu-moe-unified-compile", "Compile Unified MoE Decode (M=1) + Verify Dedup (M=2..8) 0-ULP parity gate without touching GPU");
+    gpu_moe_unified_parity_compile_step.dependOn(&b.addInstallArtifact(moe_unified_parity_test, .{}).step);
+
+    const gpu_moe_unified_parity_step = b.step("gpu-moe-unified-parity", "Run Unified MoE Decode (M=1) + Verify Dedup (M=2..8) 0-ULP parity gate across HINT8, HINT4L, and oQ4e");
+    const run_moe_unified_parity = b.addRunArtifact(moe_unified_parity_test);
+    run_moe_unified_parity.has_side_effects = true;
+    gpu_moe_unified_parity_step.dependOn(&run_moe_unified_parity.step);
 
     // Split-K dense_int8 + NaxW8A16Core GPU Parity, Mutant & Paired A/B/B/A Gate
     const splitk_w8a16_gate_mod = b.createModule(.{

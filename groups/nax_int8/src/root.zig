@@ -24,6 +24,8 @@ pub const legacy_moe = @import("legacy_moe.zig");
 pub const f5a_graphs = @import("f5a_graphs.zig");
 pub const f5a_rules = @import("f5a_rules.zig");
 pub const f5a_dispatch = @import("f5a_dispatch.zig");
+pub const moe_unified_graphs = @import("moe_unified_graphs.zig");
+pub const moe_unified = @import("moe_unified.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
 pub const encodeGemvFc = dispatch.encodeGemvFc;
@@ -150,6 +152,28 @@ pub const encodeHint4lMoeRegdirectS1 = legacy_moe.encodeHint4lMoeRegdirectS1;
 pub const Hint4lMoeRegdirectS1Spec = legacy_moe.Hint4lMoeRegdirectS1Spec;
 pub const encodeHint4lMoeRegdirectS2 = legacy_moe.encodeHint4lMoeRegdirectS2;
 pub const Hint4lMoeRegdirectS2Spec = legacy_moe.Hint4lMoeRegdirectS2Spec;
+pub const MoeUnifiedPack = moe_unified.Pack;
+pub const MoeUnifiedS1Spec = moe_unified.MoeUnifiedS1Spec;
+pub const MoeUnifiedMidFwhtSpec = moe_unified.MoeUnifiedMidFwhtSpec;
+pub const MoeUnifiedS2Spec = moe_unified.MoeUnifiedS2Spec;
+pub const MoeUnifiedVerifySpec = moe_unified.MoeUnifiedVerifySpec;
+pub const VerifySlicePlan = moe_unified.VerifySlicePlan;
+pub const planVerifySlices = moe_unified.planVerifySlices;
+pub const verifyS2UseP24 = moe_unified.verifyS2UseP24;
+pub const MoeUnifiedStage = moe_unified.MoeUnifiedStage;
+pub const MoeUnifiedPrewarmEntry = moe_unified.MoeUnifiedPrewarmEntry;
+pub const MoeUnifiedPrewarmSpec = moe_unified.MoeUnifiedPrewarmSpec;
+pub const MOE_UNIFIED_PREWARM_LIST = moe_unified.MOE_UNIFIED_PREWARM_LIST;
+pub const encodeMoeUnifiedDecodeS1 = moe_unified.encodeMoeUnifiedDecodeS1;
+pub const encodeMoeUnifiedMidFwht256 = moe_unified.encodeMoeUnifiedMidFwht256;
+pub const encodeMoeUnifiedDecodeS2 = moe_unified.encodeMoeUnifiedDecodeS2;
+pub const encodeMoeUnifiedVerify = moe_unified.encodeMoeUnifiedVerify;
+pub const prewarmMoeVerifyRoutePack = moe_unified.prewarmMoeVerifyRoutePack;
+pub const prewarmMoeUnifiedS1Fc = moe_unified.prewarmMoeUnifiedS1Fc;
+pub const prewarmMoeUnifiedMidFwht256Fc = moe_unified.prewarmMoeUnifiedMidFwht256Fc;
+pub const prewarmMoeUnifiedS2Fc = moe_unified.prewarmMoeUnifiedS2Fc;
+pub const prewarmMoeUnifiedPack = moe_unified.prewarmMoeUnifiedPack;
+pub const prewarmMoeUnifiedAll = moe_unified.prewarmMoeUnifiedAll;
 pub const DispatchResult = dispatch.DispatchResult;
 pub const DispatchError = dispatch.DispatchError;
 
@@ -176,4 +200,6 @@ test {
     _ = f5a_graphs;
     _ = f5a_rules;
     _ = f5a_dispatch;
+    _ = moe_unified_graphs;
+    _ = moe_unified;
 }

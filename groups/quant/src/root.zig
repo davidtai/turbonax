@@ -9,6 +9,7 @@ pub const common = @import("common.zig");
 pub const hint8_rot = @import("hint8_rot.zig");
 pub const quant_b256 = @import("quant_b256.zig");
 pub const hint8_convert = @import("hint8_convert.zig");
+pub const decoder_hooks = @import("quant_decoder_hooks");
 pub const pack = @import("turbonax_pack");
 pub const hint8_format = @import("hint8_format");
 pub const sign_lut = @import("sign_lut");
@@ -61,6 +62,18 @@ pub const linearFormat = hint8_convert.linearFormat;
 pub const DispatchResult = common.DispatchResult;
 pub const DispatchError = common.DispatchError;
 
+pub const ReductionOrder = decoder_hooks.ReductionOrder;
+pub const WeightDecoderKind = decoder_hooks.WeightDecoderKind;
+pub const WeightDecoderDescriptor = decoder_hooks.WeightDecoderDescriptor;
+pub const ScaleLayout = decoder_hooks.ScaleLayout;
+pub const OutEpilogueKind = decoder_hooks.OutEpilogueKind;
+pub const OutEpilogueDescriptor = decoder_hooks.OutEpilogueDescriptor;
+pub const weightDecoder = decoder_hooks.weightDecoder;
+pub const assertRowInvariantOrder = decoder_hooks.assertRowInvariantOrder;
+pub const isRowInvariantOrder = decoder_hooks.isRowInvariantOrder;
+pub const outEpilogue = decoder_hooks.outEpilogue;
+pub const decodeVerifyMValid = decoder_hooks.decodeVerifyMValid;
+
 test {
     _ = graphs;
     _ = f3_graphs;
@@ -70,6 +83,7 @@ test {
     _ = hint8_rot;
     _ = quant_b256;
     _ = hint8_convert;
+    _ = decoder_hooks;
 }
 
 test "turbonax_quant exports Format, RetrofitSource, and sign_lut" {
