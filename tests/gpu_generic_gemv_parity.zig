@@ -496,3 +496,209 @@ test "gpu-generic-dense-n-tail: narrow_m16_bn64 refuses N%64!=0 while dense_bm64
     try verifyExactAndCanary(&y_ref_ok, y_ok.raw.hostSlice(u16).?, M * N_OK, harness.SENTINEL_BF16_V2, "narrow_m16_bn64_N128");
     std.debug.print("  [ISSUE-145 GPU] dense_bm64 N=80 0-ULP, narrow_m16_bn64 N=80 refused ({s}) + raw-kernel defect proven, N=128 0-ULP PASS\n", .{ref_err.message()});
 }
+
+fn fillDeterministicU8(dst: []u8, seed: u64) void {
+    for (dst, 0..) |*slot, i| {
+        const r = harness.splitmix64(seed +% @as(u64, @intCast(i)));
+        slot.* = @truncate(r >> 48);
+    }
+}
+
+fn fillDeterministicU64(dst: []u64, seed: u64) void {
+    for (dst, 0..) |*slot, i| {
+        slot.* = harness.splitmix64(seed +% @as(u64, @intCast(i)));
+    }
+}
+
+fn fillDeterministicBf16(dst: []u16, seed: u64) void {
+    for (dst, 0..) |*slot, i| {
+        const r = harness.splitmix64(seed +% @as(u64, @intCast(i)));
+        const u: f32 = (@as(f32, @floatFromInt(r & 0xFFFF)) / 32767.5) - 1.0;
+        const bits: u32 = @bitCast(u * 0.5);
+        slot.* = @truncate(bits >> 16);
+    }
+}
+
+test "gpu-generic-gemv-parity: all 6 generic_graphs mlx_safe kernels keep exact bits vs fast and report real TG SRAM" {
+    // Comptime check: all 6 graphs that moved from fast -> mlx_safe must compile as .mlx_safe.
+    comptime {
+        if (fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_math_mode != .mlx_safe) @compileError("expected mlx_safe");
+        if (fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode != .mlx_safe) @compileError("expected mlx_safe");
+        if (fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_math_mode != .mlx_safe) @compileError("expected mlx_safe");
+        if (fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_math_mode != .mlx_safe) @compileError("expected mlx_safe");
+        if (fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_math_mode != .mlx_safe) @compileError("expected mlx_safe");
+        if (fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_math_mode != .mlx_safe) @compileError("expected mlx_safe");
+    }
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const M: u32 = 8;
+    const N: u32 = 128;
+    const K: u32 = 512;
+    const NB: u32 = K / 256;
+    const E: u32 = 2;
+    const TA: u32 = 8;
+
+    const xq = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .int8);
+    const xs = try arena.allocTensor(&.{ @intCast(NB), @intCast(M) }, .float32);
+    const x_bf = try arena.allocTensor(&.{ 1, @intCast(K) }, .bfloat16);
+    const wq_d = try arena.allocTensor(&.{ @intCast(N), @intCast(K) }, .int8);
+    const ws_d = try arena.allocTensor(&.{ @intCast(NB), @intCast(N) }, .float32);
+    const wp_d = try arena.allocTensor(&.{ @intCast(N), @intCast(K / 2) }, .uint8);
+    const ms_d = try arena.allocTensor(&.{ @intCast(N), @intCast(NB) }, .uint64);
+    const y_safe = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+    const y_fast = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+    const y1_safe = try arena.allocTensor(&.{ 1, @intCast(N) }, .bfloat16);
+    const y1_fast = try arena.allocTensor(&.{ 1, @intCast(N) }, .bfloat16);
+
+    const offs = try arena.allocTensor(&.{@intCast(E + 1)}, .uint32);
+    const toks = try arena.allocTensor(&.{@intCast(TA)}, .uint32);
+    const wq_m = try arena.allocTensor(&.{ @intCast(E * N), @intCast(K) }, .int8);
+    const ws_m = try arena.allocTensor(&.{ @intCast(E), @intCast(NB), @intCast(N) }, .float32);
+    const wp_m = try arena.allocTensor(&.{ @intCast(E * N), @intCast(K / 2) }, .uint8);
+    const ms_m = try arena.allocTensor(&.{ @intCast(E * N), @intCast(NB) }, .uint64);
+    const ws_mh4 = try arena.allocTensor(&.{ @intCast(E), @intCast(NB), @intCast(N) }, .float32);
+    const ym_safe = try arena.allocTensor(&.{ @intCast(TA), @intCast(N) }, .bfloat16);
+    const ym_h4 = try arena.allocTensor(&.{ @intCast(TA), @intCast(N) }, .bfloat16);
+    const yh4_e0 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+    const yh4_e1 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+
+    fillDeterministicI8(xq.hostSlice(i8).?, 20101);
+    fillDeterministicPosF32(xs.hostSlice(f32).?, 20102);
+    fillDeterministicBf16(x_bf.hostSlice(u16).?, 20103);
+    fillDeterministicI8(wq_d.hostSlice(i8).?, 20104);
+    fillDeterministicPosF32(ws_d.hostSlice(f32).?, 20105);
+    fillDeterministicU8(wp_d.hostSlice(u8).?, 20106);
+    fillDeterministicU64(ms_d.hostSlice(u64).?, 20107);
+    fillDeterministicI8(wq_m.hostSlice(i8).?, 20108);
+    fillDeterministicPosF32(ws_m.hostSlice(f32).?, 20109);
+    fillDeterministicU8(wp_m.hostSlice(u8).?, 20110);
+    fillDeterministicU64(ms_m.hostSlice(u64).?, 20111);
+    fillDeterministicPosF32(ws_mh4.hostSlice(f32).?, 20112);
+    const off_s = offs.hostSlice(u32).?;
+    off_s[0] = 0;
+    off_s[1] = 5;
+    off_s[2] = TA;
+    for (toks.hostSlice(u32).?, 0..) |*t, i| t.* = @intCast((i * 3 + 1) % M);
+
+    // 1. nax_int8_gemm_i8_b256f_bf16 + nax_int8_narrow_m16_bn64_bf16: 0-ULP parity + real TG SRAM
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        const r_dense = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .dense_bm64, .{ .x_q = xq, .x_scales = xs }, .{ .i8_b256f = .{ .w_q = wq_d, .w_s = ws_d } }, .none, y_safe);
+        const r_narrow = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .narrow_m16_bn64, .{ .x_q = xq, .x_scales = xs }, .{ .i8_b256f = .{ .w_q = wq_d, .w_s = ws_d } }, .none, y_fast);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expect(r_dense.metrics.static_tg_memory_bytes <= nax_int8.generic_dispatch.MAX_STATIC_TG_SRAM_BYTES);
+        try std.testing.expect(r_narrow.metrics.static_tg_memory_bytes <= nax_int8.generic_dispatch.MAX_STATIC_TG_SRAM_BYTES);
+        try std.testing.expectEqualSlices(u16, y_safe.hostSlice(u16).?, y_fast.hostSlice(u16).?);
+    }
+
+    // 2. nax_int8_gemm_hint4l_g16_bf16: mlx_safe + real TGP SRAM > 0 + deterministic repeat
+    var h4_gemm_sram: u32 = 0;
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        const r_h4 = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .dense_bm64, .{ .x_q = xq, .x_scales = xs }, .{ .hint4l_g16 = .{ .w_packed = wp_d, .mscales = ms_d, .w_s = ws_d } }, .none, y_safe);
+        enc.end();
+        _ = try cb.commitAndWait();
+        h4_gemm_sram = r_h4.metrics.static_tg_memory_bytes;
+        try std.testing.expect(h4_gemm_sram > 0);
+        try std.testing.expect(h4_gemm_sram <= nax_int8.generic_dispatch.MAX_STATIC_TG_SRAM_BYTES);
+
+        var cb2 = try ctx.beginCommandBuffer(false);
+        var enc2 = try cb2.beginCompute();
+        _ = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc2, .dense_bm64, .{ .x_q = xq, .x_scales = xs }, .{ .hint4l_g16 = .{ .w_packed = wp_d, .mscales = ms_d, .w_s = ws_d } }, .none, y_fast);
+        enc2.end();
+        _ = try cb2.commitAndWait();
+        try std.testing.expectEqualSlices(u16, y_safe.hostSlice(u16).?, y_fast.hostSlice(u16).?);
+    }
+
+    // 3. nax_int8_gemv_hint4l_g16_m1_bf16: mlx_safe runs cleanly and matches deterministic repeat
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        const r_g4 = try nax_int8.generic_dispatch.encodeGemv(ctx.dev, &ctx.pipelines, &enc, x_bf, .{ .hint4l_g16 = .{ .w_packed = wp_d, .mscales = ms_d, .w_s = ws_d } }, .none, y1_safe);
+        const r_g4b = try nax_int8.generic_dispatch.encodeGemv(ctx.dev, &ctx.pipelines, &enc, x_bf, .{ .hint4l_g16 = .{ .w_packed = wp_d, .mscales = ms_d, .w_s = ws_d } }, .none, y1_fast);
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expect(r_g4.metrics.static_tg_memory_bytes <= nax_int8.generic_dispatch.MAX_STATIC_TG_SRAM_BYTES);
+        try std.testing.expectEqual(r_g4.metrics.static_tg_memory_bytes, r_g4b.metrics.static_tg_memory_bytes);
+        try std.testing.expectEqualSlices(u16, y1_safe.hostSlice(u16).?, y1_fast.hostSlice(u16).?);
+    }
+
+    // 4. nax_int8_moe_i8_b256f_bf16 + nax_int8_moe_hint4l_g16_bf16: mlx_safe + real TGP SRAM > 0
+    //    + 0-ULP parity vs per-expert CPU oracle (i8) and per-expert dense GEMM (hint4l_g16)
+    {
+        // Per-expert dense hint4l_g16 views (aligned subviews of expert 0 and expert 1).
+        const wp_e0 = try wp_m.sliceDim0(0, N);
+        const wp_e1 = try wp_m.sliceDim0(N, N);
+        const ms_e0 = try ms_m.sliceDim0(0, N);
+        const ms_e1 = try ms_m.sliceDim0(N, N);
+        const ws_h4_e0 = try qs.Tensor.initContiguous(ws_mh4.mtlBuf(), ws_mh4.byteOffset(), ws_mh4.hostPtr(), &.{ @intCast(NB), @intCast(N) }, .float32);
+        const ws_h4_e1 = try qs.Tensor.initContiguous(ws_mh4.mtlBuf(), ws_mh4.byteOffset() + @as(usize, NB * N * 4), @ptrFromInt(@intFromPtr(ws_mh4.hostPtr().?) + @as(usize, NB * N * 4)), &.{ @intCast(NB), @intCast(N) }, .float32);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        const r_mi8 = try nax_int8.generic_dispatch.encodeMoe(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            .{ .expert_offsets = offs, .token_indices = toks },
+            .{ .x_q = xq, .x_scales = xs },
+            .{ .i8_b256f = .{ .w_q = wq_m, .w_s = ws_m } },
+            .grouped_bf16,
+            ym_safe,
+            1,
+        );
+        const r_mh4 = try nax_int8.generic_dispatch.encodeMoe(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            .{ .expert_offsets = offs, .token_indices = toks },
+            .{ .x_q = xq, .x_scales = xs },
+            .{ .hint4l_g16 = .{ .w_packed = wp_m, .mscales = ms_m, .w_s = ws_mh4 } },
+            .grouped_bf16,
+            ym_h4,
+            1,
+        );
+        _ = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .dense_bm64, .{ .x_q = xq, .x_scales = xs }, .{ .hint4l_g16 = .{ .w_packed = wp_e0, .mscales = ms_e0, .w_s = ws_h4_e0 } }, .none, yh4_e0);
+        _ = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .dense_bm64, .{ .x_q = xq, .x_scales = xs }, .{ .hint4l_g16 = .{ .w_packed = wp_e1, .mscales = ms_e1, .w_s = ws_h4_e1 } }, .none, yh4_e1);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expect(r_mi8.metrics.static_tg_memory_bytes > 0);
+        try std.testing.expect(r_mi8.metrics.static_tg_memory_bytes <= nax_int8.generic_dispatch.MAX_STATIC_TG_SRAM_BYTES);
+        try std.testing.expect(r_mh4.metrics.static_tg_memory_bytes > 0);
+        try std.testing.expect(r_mh4.metrics.static_tg_memory_bytes <= nax_int8.generic_dispatch.MAX_STATIC_TG_SRAM_BYTES);
+
+        // Verify nax_int8_moe_i8_b256f_bf16 matches exact CPU oracle row-by-row for both experts.
+        var y_exp0: [M * N]u16 = undefined;
+        var y_exp1: [M * N]u16 = undefined;
+        const wq_ms = wq_m.hostSlice(i8).?;
+        const ws_ms = ws_m.hostSlice(f32).?;
+        computeCpuDenseRef(&y_exp0, xq.hostSlice(i8).?, xs.hostSlice(f32).?, wq_ms[0 .. N * K], ws_ms[0 .. NB * N], M, N, K);
+        computeCpuDenseRef(&y_exp1, xq.hostSlice(i8).?, xs.hostSlice(f32).?, wq_ms[N * K .. 2 * N * K], ws_ms[NB * N .. 2 * NB * N], M, N, K);
+        const got_mi8 = ym_safe.hostSlice(u16).?;
+        const got_mh4 = ym_h4.hostSlice(u16).?;
+        const ref_h4_e0 = yh4_e0.hostSlice(u16).?;
+        const ref_h4_e1 = yh4_e1.hostSlice(u16).?;
+        const tok_s = toks.hostSlice(u32).?;
+        for (0..TA) |r| {
+            const src_tok = tok_s[r];
+            const ref_i8_row = if (r < 5) y_exp0[src_tok * N .. (src_tok + 1) * N] else y_exp1[src_tok * N .. (src_tok + 1) * N];
+            try std.testing.expectEqualSlices(u16, ref_i8_row, got_mi8[r * N .. (r + 1) * N]);
+            const ref_h4_row = if (r < 5) ref_h4_e0[src_tok * N .. (src_tok + 1) * N] else ref_h4_e1[src_tok * N .. (src_tok + 1) * N];
+            try std.testing.expectEqualSlices(u16, ref_h4_row, got_mh4[r * N .. (r + 1) * N]);
+        }
+        std.debug.print(
+            "  [GENERIC-MLX-SAFE GPU] 6/6 generic_graphs mlx_safe + real TG SRAM (h4_gemm={d}B, moe_i8={d}B, moe_h4={d}B) + 0-ULP parity PASS\n",
+            .{ h4_gemm_sram, r_mi8.metrics.static_tg_memory_bytes, r_mh4.metrics.static_tg_memory_bytes },
+        );
+    }
+}

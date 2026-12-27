@@ -5,7 +5,7 @@
 //! Design invariants:
 //! - Zero default field values on all public descriptor and contract structs.
 //! - Exhaustive `(CoreKind, WeightFormat, EpilogueKind)` selection table covering
-//!   all 20 dense + narrow generated graphs; unsupported compositions fail closed
+//!   all 3 dense + narrow generated graphs; unsupported compositions fail closed
 //!   with `error.UnsupportedComposition` (zero silent fallback).
 //! - Live Metal PSO occupancy-floor gate validates `maxTotalThreadsPerThreadgroup`,
 //!   `threadExecutionWidth`, and `staticThreadgroupMemoryLength <= 16384` before
@@ -302,7 +302,7 @@ pub fn psoMetrics(pso: qs.Pipeline) PsoMetrics {
     return .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = 0,
+        .static_tg_memory_bytes = pso.staticThreadgroupMemoryLength() orelse std.math.maxInt(u32),
     };
 }
 
@@ -1196,6 +1196,17 @@ test "nax_bf16 dispatch: validatePsoOccupancy positive and negative boundary cas
         .thread_execution_width = 64,
         .static_tg_memory_bytes = 10240,
     }, contract));
+
+    var dummy: u8 = 0;
+    const pso_ok: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = 10240, .math_mode = .mlx_safe };
+    try std.testing.expectEqual(@as(u32, 10240), psoMetrics(pso_ok).static_tg_memory_bytes);
+    try validatePsoOccupancy(psoMetrics(pso_ok), contract);
+
+    const pso_over: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = 16385, .math_mode = .mlx_safe };
+    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_over), contract));
+
+    const pso_null: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .mlx_safe };
+    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_null), contract));
 }
 
 test "nax_bf16 dispatch: op_contract validates shapes, dtypes, contiguity, and aliasing headlessly" {

@@ -70,6 +70,15 @@ fn validatePlainDims(facts: *const op_contract.Facts(PlainArg), _: void) op_cont
     if (of.shape[0] != 1) return error.InvalidShape;
     const row_words: u32 = (m_rows + 31) / 32;
     if (rf.shape[0] < row_words) return error.InvalidShape;
+    // `MoeDetI32FinalizeCore` uses `int4` loads on `y_acc`/`y_hi` and `uint4` stores on `y_out`.
+    if (!op_contract.isByteOffsetAligned(af, 16) or
+        !op_contract.isByteOffsetAligned(hf, 16) or
+        !op_contract.isByteOffsetAligned(yf, 16) or
+        !op_contract.isByteOffsetAligned(of, 4) or
+        !op_contract.isByteOffsetAligned(rf, 4))
+    {
+        return error.InvalidShape;
+    }
 
     const mk = try op_contract.checkedMulU64(m_rows, k_out);
     return .{
@@ -166,6 +175,17 @@ fn validateSharedDims(facts: *const op_contract.Facts(SharedArg), _: void) op_co
     if (of.shape[0] != 1) return error.InvalidShape;
     const row_words: u32 = (m_rows + 31) / 32;
     if (rf.shape[0] < row_words) return error.InvalidShape;
+    // `MoeDetI32FinalizeCore` uses `int4` loads on `y_acc`/`y_hi` and `uint4` loads/stores on `shared`/`y_out`.
+    if (!op_contract.isByteOffsetAligned(af, 16) or
+        !op_contract.isByteOffsetAligned(hf, 16) or
+        !op_contract.isByteOffsetAligned(sf, 16) or
+        !op_contract.isByteOffsetAligned(yf, 16) or
+        !op_contract.isByteOffsetAligned(of, 4) or
+        !op_contract.isByteOffsetAligned(rf, 4) or
+        !op_contract.isByteOffsetAligned(gf, 2))
+    {
+        return error.InvalidShape;
+    }
 
     const mk = try op_contract.checkedMulU64(m_rows, k_out);
     return .{
@@ -265,6 +285,16 @@ fn validateDet5BuildDims(facts: *const op_contract.Facts(Det5BuildArg), _: void)
     if (cntf.shape[0] < 1 or stf.shape[0] < 1) return error.InvalidShape;
     if (keyf.shape[0] != DET5_HT_SIZE or hvf.shape[0] != DET5_HT_SIZE) return error.InvalidShape;
     if (blf.shape[0] != DET5_BLOOM_WORDS) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(idxf, 4) or
+        !op_contract.isByteOffsetAligned(valf, 4) or
+        !op_contract.isByteOffsetAligned(cntf, 4) or
+        !op_contract.isByteOffsetAligned(keyf, 4) or
+        !op_contract.isByteOffsetAligned(hvf, 4) or
+        !op_contract.isByteOffsetAligned(blf, 4) or
+        !op_contract.isByteOffsetAligned(stf, 4))
+    {
+        return error.InvalidShape;
+    }
 
     return .{
         .dims = .{ .max_log = DET5_LOG_CAP },
@@ -361,6 +391,16 @@ fn validateDet5PlainDims(facts: *const op_contract.Facts(Det5PlainArg), _: void)
     if (yf.shape[0] != m_rows or yf.shape[1] != k_out) return error.InvalidShape;
     if (kf.shape[0] != DET5_HT_SIZE or vf.shape[0] != DET5_HT_SIZE) return error.InvalidShape;
     if (bf.shape[0] != DET5_BLOOM_WORDS or sf.shape[0] < 1) return error.InvalidShape;
+    // `MoeDet5AccLoader` uses `int4` loads on `y_acc` and `MoeDetI32PlainBf16Store` uses `uint4` stores on `y_out`.
+    if (!op_contract.isByteOffsetAligned(af, 16) or
+        !op_contract.isByteOffsetAligned(yf, 16) or
+        !op_contract.isByteOffsetAligned(kf, 4) or
+        !op_contract.isByteOffsetAligned(vf, 4) or
+        !op_contract.isByteOffsetAligned(bf, 4) or
+        !op_contract.isByteOffsetAligned(sf, 4))
+    {
+        return error.InvalidShape;
+    }
 
     const mk = try op_contract.checkedMulU64(m_rows, k_out);
     return .{
@@ -461,6 +501,18 @@ fn validateDet5SharedDims(facts: *const op_contract.Facts(Det5SharedArg), _: voi
     if (gf.shape[0] != m_rows) return error.InvalidShape;
     if (kf.shape[0] != DET5_HT_SIZE or vf.shape[0] != DET5_HT_SIZE) return error.InvalidShape;
     if (bf.shape[0] != DET5_BLOOM_WORDS or stf.shape[0] < 1) return error.InvalidShape;
+    // `MoeDet5AccLoader` + `MoeDetI32SharedGateBf16Store` use `int4`/`uint4` loads/stores on `y_acc`, `shared`, `y_out`.
+    if (!op_contract.isByteOffsetAligned(af, 16) or
+        !op_contract.isByteOffsetAligned(shf, 16) or
+        !op_contract.isByteOffsetAligned(yf, 16) or
+        !op_contract.isByteOffsetAligned(kf, 4) or
+        !op_contract.isByteOffsetAligned(vf, 4) or
+        !op_contract.isByteOffsetAligned(bf, 4) or
+        !op_contract.isByteOffsetAligned(stf, 4) or
+        !op_contract.isByteOffsetAligned(gf, 2))
+    {
+        return error.InvalidShape;
+    }
 
     const mk = try op_contract.checkedMulU64(m_rows, k_out);
     return .{
@@ -544,7 +596,91 @@ comptime {
     op_contract.assertValidDecl(&DET5_SHARED_CONTRACT);
 }
 
-test "turbonax-nax-int8 moe_det_i32_dispatch: parameter size" {
+test "turbonax-nax-int8 moe_det_i32_dispatch: parameter size and 16B vector alignment refusals" {
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(MoeDetI32FinalizeParams));
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(MoeDet5HashBuildParams));
+
+    const mk2d = struct {
+        fn f(dt: op_contract.DType, r: i32, c: i32, id: usize, off: u64) op_contract.ArgFacts {
+            return .{ .dtype = dt, .ndim = 2, .shape = .{ r, c, 0, 0, 0, 0, 0, 0 }, .strides = .{ c, 1, 0, 0, 0, 0, 0, 0 }, .buffer_id = id, .byte_offset = off };
+        }
+    }.f;
+    const mk1d = struct {
+        fn f(dt: op_contract.DType, n: i32, id: usize, off: u64) op_contract.ArgFacts {
+            return .{ .dtype = dt, .ndim = 1, .shape = .{ n, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .buffer_id = id, .byte_offset = off };
+        }
+    }.f;
+
+    // Plain DET_I32=2: 16B-aligned accepted; 4B/8B-aligned y_acc/y_hi/y_out refused.
+    const plain_ok: op_contract.Facts(PlainArg) = .init(.{
+        .y_acc = mk2d(.int32, 4, 16, 1, 16),
+        .y_hi = mk2d(.int32, 4, 16, 2, 32),
+        .y_ovf = mk1d(.uint32, 1, 3, 4),
+        .y_row_ovf = mk1d(.uint32, 1, 4, 4),
+        .y_out = mk2d(.bfloat16, 4, 16, 5, 16),
+    });
+    _ = try op_contract.validate(&PLAIN_CONTRACT, .metal, &plain_ok, {});
+    for ([_]PlainArg{ .y_acc, .y_hi, .y_out }) |arg| {
+        var bad = plain_ok;
+        var af = plain_ok.get(arg).?;
+        af.byte_offset = 8;
+        bad.set(arg, af);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLAIN_CONTRACT, .metal, &bad, {}));
+    }
+
+    // Shared DET_I32=2: 16B-aligned accepted; 8B-aligned shared/y_out refused.
+    const shared_ok: op_contract.Facts(SharedArg) = .init(.{
+        .y_acc = mk2d(.int32, 4, 16, 1, 0),
+        .y_hi = mk2d(.int32, 4, 16, 2, 0),
+        .y_ovf = mk1d(.uint32, 1, 3, 0),
+        .y_row_ovf = mk1d(.uint32, 1, 4, 0),
+        .shared = mk2d(.bfloat16, 4, 16, 5, 16),
+        .gate = mk1d(.bfloat16, 4, 6, 2),
+        .y_out = mk2d(.bfloat16, 4, 16, 7, 16),
+    });
+    _ = try op_contract.validate(&SHARED_CONTRACT, .metal, &shared_ok, {});
+    for ([_]SharedArg{ .y_acc, .y_hi, .shared, .y_out }) |arg| {
+        var bad = shared_ok;
+        var af = shared_ok.get(arg).?;
+        af.byte_offset = 8;
+        bad.set(arg, af);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SHARED_CONTRACT, .metal, &bad, {}));
+    }
+
+    // DET5 plain & shared: 16B-aligned accepted; 4B/8B-aligned y_acc/shared/y_out refused.
+    const d5_plain_ok: op_contract.Facts(Det5PlainArg) = .init(.{
+        .y_acc = mk2d(.int32, 4, 16, 1, 16),
+        .ht_key = mk1d(.uint32, DET5_HT_SIZE, 2, 0),
+        .ht_val = mk1d(.int32, DET5_HT_SIZE, 3, 0),
+        .ovf_bloom = mk1d(.uint32, DET5_BLOOM_WORDS, 4, 0),
+        .ht_stat = mk1d(.uint32, 1, 5, 0),
+        .y_out = mk2d(.bfloat16, 4, 16, 6, 16),
+    });
+    _ = try op_contract.validate(&DET5_PLAIN_CONTRACT, .metal, &d5_plain_ok, {});
+    for ([_]Det5PlainArg{ .y_acc, .y_out }) |arg| {
+        var bad = d5_plain_ok;
+        var af = d5_plain_ok.get(arg).?;
+        af.byte_offset = 4;
+        bad.set(arg, af);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DET5_PLAIN_CONTRACT, .metal, &bad, {}));
+    }
+
+    const d5_shared_ok: op_contract.Facts(Det5SharedArg) = .init(.{
+        .y_acc = mk2d(.int32, 4, 16, 1, 16),
+        .ht_key = mk1d(.uint32, DET5_HT_SIZE, 2, 0),
+        .ht_val = mk1d(.int32, DET5_HT_SIZE, 3, 0),
+        .ovf_bloom = mk1d(.uint32, DET5_BLOOM_WORDS, 4, 0),
+        .ht_stat = mk1d(.uint32, 1, 5, 0),
+        .shared = mk2d(.bfloat16, 4, 16, 6, 16),
+        .gate = mk1d(.bfloat16, 4, 7, 2),
+        .y_out = mk2d(.bfloat16, 4, 16, 8, 16),
+    });
+    _ = try op_contract.validate(&DET5_SHARED_CONTRACT, .metal, &d5_shared_ok, {});
+    for ([_]Det5SharedArg{ .y_acc, .shared, .y_out }) |arg| {
+        var bad = d5_shared_ok;
+        var af = d5_shared_ok.get(arg).?;
+        af.byte_offset = 8;
+        bad.set(arg, af);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DET5_SHARED_CONTRACT, .metal, &bad, {}));
+    }
 }

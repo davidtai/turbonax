@@ -116,8 +116,18 @@ fn findC2Row(has_prev: bool, has_map: bool, has_fork: bool) ?usize {
 
 pub const C2Arg = enum(u8) { prev_state, gvn, gv, stream_in, conv_w, row_map, lane_modes, out };
 pub const C2Meta = struct { k_size: u32, dilation: u32 };
-const C2Dims = struct { batch: u32, seq_len: u32, c_tot: u32, state_len: u32, k_size: u32, dilation: u32, table_idx: usize };
+const C2Dims = struct { batch: u32, p_batch: u32, seq_len: u32, c_tot: u32, state_len: u32, k_size: u32, dilation: u32, table_idx: usize };
 const C2_KERNELS = kernelsFrom(C2Row, &C2_TABLE);
+
+/// Host-side validation of `row_map[0..batch]`: every entry must index an in-bounds state row
+/// `0 <= r < row_cap` so `PleC2ExtLoaderImpl` / `PleC6LoaderImpl` never read or write OOB.
+pub fn validateRowMap(row_map: Tensor, batch: u32, row_cap: u32) op_contract.Error!void {
+    const vals = row_map.hostSlice(i32) orelse return error.InvalidShape;
+    if (vals.len < batch) return error.InvalidShape;
+    for (vals[0..batch]) |r| {
+        if (r < 0 or @as(u32, @intCast(r)) >= row_cap) return error.InvalidShape;
+    }
+}
 
 pub const C2_CONTRACT: op_contract.OpContract(C2Arg, Route, C2Meta, C2Dims) = .{
     .args = .init(.{
@@ -171,8 +181,9 @@ fn checkC2(f: *const op_contract.Facts(C2Arg), meta: C2Meta) op_contract.Error!o
         !op_contract.isByteOffsetAligned(of, 8)) return error.InvalidShape;
 
     var prev_elems: u64 = 0;
+    var p_batch: u32 = 0;
     if (pf_opt) |pf| {
-        const p_batch = try op_contract.checkedPosDimU32(pf.shape[0]);
+        p_batch = try op_contract.checkedPosDimU32(pf.shape[0]);
         if (rmf_opt == null and p_batch != batch) return error.InvalidShape;
         if (try op_contract.checkedPosDimU32(pf.shape[1]) != state_len or
             try op_contract.checkedPosDimU32(pf.shape[2]) != c_tot) return error.InvalidShape;
@@ -192,7 +203,7 @@ fn checkC2(f: *const op_contract.Facts(C2Arg), meta: C2Meta) op_contract.Error!o
 
     const bs_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(batch, seq_len), c_tot);
     return .{
-        .dims = .{ .batch = batch, .seq_len = seq_len, .c_tot = c_tot, .state_len = state_len, .k_size = meta.k_size, .dilation = meta.dilation, .table_idx = tidx },
+        .dims = .{ .batch = batch, .p_batch = p_batch, .seq_len = seq_len, .c_tot = c_tot, .state_len = state_len, .k_size = meta.k_size, .dilation = meta.dilation, .table_idx = tidx },
         .elems = .init(.{
             .prev_state = prev_elems, .gvn = bs_elems, .gv = bs_elems, .stream_in = bs_elems,
             .conv_w = try op_contract.checkedMulU64(c_tot, meta.k_size),
@@ -237,6 +248,7 @@ pub fn encodePleDilatedConvOutOnlyWithPso(
     });
     const v = try op_contract.validate(&C2_CONTRACT, .metal, &facts, .{ .k_size = spec.k_size, .dilation = spec.dilation });
     const d = v.dims;
+    if (spec.row_map) |rm| try validateRowMap(rm, d.batch, d.p_batch);
     const row = C2_TABLE[d.table_idx];
     const expected_fc = try convFnConstants(d.c_tot, d.state_len, d.k_size, d.dilation);
     try fc_pipeline.bindChecked(enc, v.ticket(), row.bundle, pso, &expected_fc, TG_THREADS);
@@ -278,6 +290,7 @@ pub fn encodePleDilatedConvOutOnly(
     });
     const v = try op_contract.validate(&C2_CONTRACT, .metal, &facts, .{ .k_size = spec.k_size, .dilation = spec.dilation });
     const d = v.dims;
+    if (spec.row_map) |rm| try validateRowMap(rm, d.batch, d.p_batch);
     const fc = try convFnConstants(d.c_tot, d.state_len, d.k_size, d.dilation);
     const row = C2_TABLE[d.table_idx];
     const pso = try fc_pipeline.compileStaticFc(dev, cache, row.bundle, &fc);
@@ -433,6 +446,7 @@ pub fn encodePleCommitBatchWithPso(
     });
     const v = try op_contract.validate(&C6_CONTRACT, .metal, &facts, .{ .path_pack = spec.path_pack });
     const d = v.dims;
+    if (spec.row_map) |rm| try validateRowMap(rm, d.batch, d.state_cap);
     const row = C6_TABLE[d.table_idx];
     const expected_fc = try commitFnConstants(d.c_tot, d.state_len);
     try fc_pipeline.bindChecked(enc, v.ticket(), row.bundle, pso, &expected_fc, TG_THREADS);
@@ -473,6 +487,7 @@ pub fn encodePleCommitBatch(
     });
     const v = try op_contract.validate(&C6_CONTRACT, .metal, &facts, .{ .path_pack = spec.path_pack });
     const d = v.dims;
+    if (spec.row_map) |rm| try validateRowMap(rm, d.batch, d.state_cap);
     const fc = try commitFnConstants(d.c_tot, d.state_len);
     const row = C6_TABLE[d.table_idx];
     const pso = try fc_pipeline.compileStaticFc(dev, cache, row.bundle, &fc);
@@ -548,4 +563,24 @@ test "ple_ext: table-driven contracts, prev_state batch, c6 state_cap != batch, 
     });
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&C2_CONTRACT, .metal, &c2_bad_dil, .{ .k_size = 4, .dilation = 0x8000_0000 }));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&C2_CONTRACT, .metal, &c2_bad_dil, .{ .k_size = 4, .dilation = 0x4000_0000 }));
+
+    // Host row_map bounds check accepts [0, cap) and refuses negative, == cap, > cap, and null hostSlice.
+    var rm_ok = [_]i32{ 4, 0, 2 };
+    const t_rm_ok = try Tensor.initContiguous(@ptrFromInt(0x1000), 0, @ptrCast(&rm_ok), &.{3}, .int32);
+    try validateRowMap(t_rm_ok, 3, 5);
+
+    var rm_neg = [_]i32{ 0, -1, 2 };
+    const t_rm_neg = try Tensor.initContiguous(@ptrFromInt(0x1000), 0, @ptrCast(&rm_neg), &.{3}, .int32);
+    try std.testing.expectError(error.InvalidShape, validateRowMap(t_rm_neg, 3, 5));
+
+    var rm_eq = [_]i32{ 0, 5, 2 };
+    const t_rm_eq = try Tensor.initContiguous(@ptrFromInt(0x1000), 0, @ptrCast(&rm_eq), &.{3}, .int32);
+    try std.testing.expectError(error.InvalidShape, validateRowMap(t_rm_eq, 3, 5));
+
+    var rm_hi = [_]i32{ 0, 99, 2 };
+    const t_rm_hi = try Tensor.initContiguous(@ptrFromInt(0x1000), 0, @ptrCast(&rm_hi), &.{3}, .int32);
+    try std.testing.expectError(error.InvalidShape, validateRowMap(t_rm_hi, 3, 5));
+
+    const t_rm_null = try Tensor.initContiguous(@ptrFromInt(0x1000), 0, null, &.{3}, .int32);
+    try std.testing.expectError(error.InvalidShape, validateRowMap(t_rm_null, 3, 5));
 }

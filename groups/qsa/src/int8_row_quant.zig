@@ -121,7 +121,7 @@ pub fn psoMetrics(pso: qs.Pipeline) PsoMetrics {
     return .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = 0,
+        .static_tg_memory_bytes = pso.staticThreadgroupMemoryLength() orelse std.math.maxInt(u32),
     };
 }
 
@@ -329,4 +329,16 @@ test "qsa int8_row_quant: occupancy gate" {
             .{ .required_tg_threads = 4 * SIMD_WIDTH, .required_simdgroups = 4, .max_static_tg_sram_bytes = MAX_STATIC_TG_SRAM_BYTES },
         ),
     );
+
+    var dummy: u8 = 0;
+    const occ: OccupancyContract = .{ .required_tg_threads = 8 * SIMD_WIDTH, .required_simdgroups = 8, .max_static_tg_sram_bytes = MAX_STATIC_TG_SRAM_BYTES };
+    const pso_ok: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = 0, .math_mode = .mlx_safe };
+    try std.testing.expectEqual(@as(u32, 0), psoMetrics(pso_ok).static_tg_memory_bytes);
+    try validatePsoOccupancy(psoMetrics(pso_ok), occ);
+
+    const pso_over: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = 16385, .math_mode = .mlx_safe };
+    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_over), occ));
+
+    const pso_null: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .mlx_safe };
+    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_null), occ));
 }

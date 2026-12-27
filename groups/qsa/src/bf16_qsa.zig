@@ -29,6 +29,7 @@ pub const MAX_STATIC_TG_SRAM_TREE_BYTES: u32 = 32768;
 pub const QSA_IDX_DIM: u32 = 128;
 pub const QSA_MAX_HEAD_DIM: u32 = 256;
 pub const QSA_SELECT_K: u32 = 512;
+pub const QSA_DECODE_CH: u32 = 32;
 pub const QSA_DECODE_MERGE_NS: u32 = 65;
 pub const QSA_TREE_DECODE_NS: u32 = 40;
 pub const QSA_TREE_DECODE_MAX_W: u32 = 8;
@@ -157,7 +158,7 @@ pub fn psoMetrics(pso: qs.Pipeline) PsoMetrics {
     return .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = 0,
+        .static_tg_memory_bytes = pso.staticThreadgroupMemoryLength() orelse std.math.maxInt(u32),
     };
 }
 
@@ -650,6 +651,9 @@ fn qsaGatherDecodePartialDims(
     const vf = facts.get(.v) orelse return error.InvalidShape;
     const bf = facts.get(.blocks) orelse return error.InvalidShape;
     if (opts.n_splits == 0 or opts.ratio == 0 or opts.k_len == 0) return error.InvalidShape;
+    // `SparseDecodePartsCore` (`CH=32, RATIO_DIV_CH=1`) fills `nbp = CH / ratio` entries in `bp[]`
+    // and indexes `bp[jj / ratio]` for `jj in 0..31`; non-divisors of 32 read unfilled slots.
+    if ((QSA_DECODE_CH % opts.ratio) != 0) return error.InvalidShape;
 
     const qd = try parse3Or4HeadTensor(qf);
     const kd = try parse3Or4HeadTensor(kf);
@@ -670,6 +674,14 @@ fn qsaGatherDecodePartialDims(
         },
         else => return error.InvalidShape,
     };
+
+    // Worst-case `L = nsel * ratio + (k_len % ratio)` with `nsel <= kb` must be covered by
+    // `n_splits * CH` splits so no selected or tail KV positions are silently dropped.
+    const max_sel_len = try op_contract.checkedMulU64(kb, opts.ratio);
+    const max_l = try op_contract.checkedAddU64(max_sel_len, opts.k_len % opts.ratio);
+    if (max_l > std.math.maxInt(i32)) return error.InvalidShape;
+    const split_cap = try op_contract.checkedMulU64(opts.n_splits, QSA_DECODE_CH);
+    if (split_cap < max_l) return error.InvalidShape;
 
     const qs_st = try headTensorStrides(qf);
     const ks_st = try headTensorStrides(kf);
@@ -893,6 +905,56 @@ test "attn bf16: occupancy gate and zero-default contracts" {
             .{ .required_tg_threads = 256, .required_simdgroups = 8, .max_static_tg_sram_bytes = MAX_STATIC_TG_SRAM_STD_BYTES },
         ),
     );
+
+    var dummy: u8 = 0;
+    const occ: OccupancyContract = .{ .required_tg_threads = 256, .required_simdgroups = 8, .max_static_tg_sram_bytes = MAX_STATIC_TG_SRAM_STD_BYTES };
+    const pso_ok: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = 8352, .math_mode = .mlx_safe };
+    try std.testing.expectEqual(@as(u32, 8352), psoMetrics(pso_ok).static_tg_memory_bytes);
+    try validatePsoOccupancy(psoMetrics(pso_ok), occ);
+
+    const pso_over: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = 16385, .math_mode = .mlx_safe };
+    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_over), occ));
+
+    const pso_null: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .mlx_safe };
+    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_null), occ));
+}
+
+test "attn bf16: qsa_gather_decode_partial_bf16 refuses non-divisor ratio and under-provisioned n_splits" {
+    const prep = @import("prep.zig");
+    const mkFacts = struct {
+        fn build(k_len: usize, kb: usize, ns: usize) op_contract.Facts(QsaGatherDecodePartialArg) {
+            return .init(.{
+                .q = prep.makeFakeFacts(&.{ 1, 16, 1, QSA_MAX_HEAD_DIM }, .bfloat16, 1),
+                .k = prep.makeFakeFacts(&.{ 1, 2, k_len, QSA_MAX_HEAD_DIM }, .bfloat16, 2),
+                .v = prep.makeFakeFacts(&.{ 1, 2, k_len, QSA_MAX_HEAD_DIM }, .bfloat16, 3),
+                .blocks = prep.makeFakeFacts(&.{ 1, 1, kb }, .int32, 4),
+                .pacc = prep.makeFakeFacts(&.{ 16, ns, QSA_MAX_HEAD_DIM }, .float32, 5),
+                .pml = prep.makeFakeFacts(&.{ 16, ns, 2 }, .float32, 6),
+            });
+        }
+    }.build;
+
+    // Exact boundary: k_len=2048, kb=512, ratio=4 -> max_l=2048 -> n_splits=64 passes, 63 fails.
+    const f_2048_64 = mkFacts(2048, 512, 64);
+    _ = try op_contract.validate(&QSA_GATHER_DECODE_PARTIAL_CONTRACT, .metal, &f_2048_64, .{ .ratio = 4, .k_len = 2048, .n_splits = 64, .scale = 0.0625 });
+    const f_2048_63 = mkFacts(2048, 512, 63);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_GATHER_DECODE_PARTIAL_CONTRACT, .metal, &f_2048_63, .{ .ratio = 4, .k_len = 2048, .n_splits = 63, .scale = 0.0625 }));
+
+    // Tail boundary: k_len=2049, kb=512, ratio=4 -> max_l=2049 -> n_splits=64 fails, 65 passes.
+    const f_2049_64 = mkFacts(2049, 512, 64);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_GATHER_DECODE_PARTIAL_CONTRACT, .metal, &f_2049_64, .{ .ratio = 4, .k_len = 2049, .n_splits = 64, .scale = 0.0625 }));
+    const f_2049_65 = mkFacts(2049, 512, 65);
+    _ = try op_contract.validate(&QSA_GATHER_DECODE_PARTIAL_CONTRACT, .metal, &f_2049_65, .{ .ratio = 4, .k_len = 2049, .n_splits = 65, .scale = 0.0625 });
+
+    // Valid divisors of 32 accepted; non-divisors refused.
+    for ([_]u32{ 1, 2, 4, 8, 16, 32 }) |ok_ratio| {
+        const f_ok = mkFacts(128, 4, 5);
+        _ = try op_contract.validate(&QSA_GATHER_DECODE_PARTIAL_CONTRACT, .metal, &f_ok, .{ .ratio = ok_ratio, .k_len = 128, .n_splits = 5, .scale = 0.0625 });
+    }
+    for ([_]u32{ 3, 5, 6, 7, 12, 24, 64 }) |bad_ratio| {
+        const f_bad = mkFacts(256, 4, 16);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_GATHER_DECODE_PARTIAL_CONTRACT, .metal, &f_bad, .{ .ratio = bad_ratio, .k_len = 256, .n_splits = 16, .scale = 0.0625 }));
+    }
 }
 
 test "attn bf16: qsa_score_bf16 contract refuses 32-bit score-grid and causal overflow" {

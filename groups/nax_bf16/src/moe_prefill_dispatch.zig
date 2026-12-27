@@ -205,6 +205,7 @@ fn routeDims(
     if (tiles_cap < tiles_u32) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(tiles_f, 16)) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(tc_f.shape[0]) < 1) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(r_inds_f, 4)) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(inv_f.shape[0]) < ta) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(rmap_f.shape[0]) < ta) return error.InvalidShape;
 
@@ -315,6 +316,21 @@ comptime {
     op_contract.assertValidDecl(&ROUTE_CONTRACT);
 }
 
+/// Host-side validation of `r_inds[0..total_assignments]`: every expert ID must be strictly
+/// less than `num_experts`, because `NaxBf16MoePrefillRouteHistCore` / `ScatterCore` skip
+/// `e >= num_experts` and would otherwise leave `inv_order` entries stale.
+pub fn validateRouteExpertIds(
+    r_inds: qs.Tensor,
+    total_assignments: u32,
+    num_experts: u32,
+) op_contract.Error!void {
+    const inds = r_inds.hostSlice(u32) orelse return error.InvalidShape;
+    if (inds.len < total_assignments) return error.InvalidShape;
+    for (inds[0..total_assignments]) |e| {
+        if (e >= num_experts) return error.InvalidShape;
+    }
+}
+
 pub fn encodeMoePrefillRoutePack(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -334,6 +350,7 @@ pub fn encodeMoePrefillRoutePack(
         .num_experts = spec.num_experts,
         .topk = spec.topk,
     });
+    try validateRouteExpertIds(spec.r_inds, v.dims.ta, v.dims.num_experts);
     const ticket = v.ticket();
 
     const pso_hist = try compileAndCheckPso(dev, cache, .{
@@ -1217,4 +1234,20 @@ test "moe_prefill_dispatch: negative contract tests fail closed" {
     var unaligned_red = good_red;
     unaligned_red.set(.down_out, try fakeFactsOffset(.bfloat16, &.{ 128, 64 }, 20, 2));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&REDUCE_SHARED_CONTRACT, .metal, &unaligned_red, .{ .plan = good_plan, .with_shared = true }));
+
+    // 4. Route expert-ID host check refuses e >= E before launch (and null hostSlice).
+    var ids_ok = [_]u32{ 0, 1, 7, 15 };
+    const t_ok = try qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, @ptrCast(&ids_ok), &.{4}, .uint32);
+    try validateRouteExpertIds(t_ok, 4, 16);
+
+    var ids_oob_eq = [_]u32{ 0, 16, 2, 3 };
+    const t_oob_eq = try qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, @ptrCast(&ids_oob_eq), &.{4}, .uint32);
+    try std.testing.expectError(error.InvalidShape, validateRouteExpertIds(t_oob_eq, 4, 16));
+
+    var ids_oob_hi = [_]u32{ 0, 1, 255, 3 };
+    const t_oob_hi = try qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, @ptrCast(&ids_oob_hi), &.{4}, .uint32);
+    try std.testing.expectError(error.InvalidShape, validateRouteExpertIds(t_oob_hi, 4, 16));
+
+    const t_no_host = try qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, null, &.{4}, .uint32);
+    try std.testing.expectError(error.InvalidShape, validateRouteExpertIds(t_no_host, 4, 16));
 }
