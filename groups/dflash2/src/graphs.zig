@@ -396,7 +396,7 @@ pub const graph_dflash2_dyn_conv_v2_s1_lb3_bf16 = makeDynConvFixedGraph("dflash2
 pub const graph_dflash2_dyn_conv_v2_s1_lb4_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s1_lb4_bf16", "Dflash2DynConvV2S1Lb4Loader", 1);
 pub const graph_dflash2_dyn_conv_v2_s1_lb8_bf16 = makeDynConvFixedGraph("dflash2_dyn_conv_v2_s1_lb8_bf16", "Dflash2DynConvV2S1Lb8Loader", 1);
 
-// ── 2. KV Norm+RoPE (L24) on dedicated Dflash2KvNormRopeCore (thin 4-SG grid avoids HeadNormRopeCore overhead) ──
+// ── 2. KV Norm+RoPE (L24 contiguous + circular-ring store hook) on dedicated Dflash2KvNormRopeCore ──
 pub const graph_dflash2_kv_norm_rope_bf16 = makeSimpleMapGraph(
     "dflash2_kv_norm_rope_bf16",
     "dflash2/dflash2_kv_norm_rope_core.qkh.hpp",
@@ -405,6 +405,22 @@ pub const graph_dflash2_kv_norm_rope_bf16 = makeSimpleMapGraph(
     "Dflash2KvNormRopeCore",
     &.{ roBuf("kv", VT_BF16), roBuf("k_norm", VT_BF16), roBuf("pos_arr", VT_I32) },
     &.{ woBuf("k_out", VT_BF16), woBuf("v_out", VT_BF16) },
+    &.{ scalarU32("eps_bits"), scalarU32("log_theta_bits") },
+    0,
+    SUPPORTED_HEAD_DIM,
+    2 * SUPPORTED_HKV * SUPPORTED_HEAD_DIM,
+    VT_BF16,
+    VT_BF16,
+);
+
+pub const graph_dflash2_kv_norm_rope_ring_bf16 = makeSimpleMapGraph(
+    "dflash2_kv_norm_rope_ring_bf16",
+    "dflash2/dflash2_kv_norm_rope_core.qkh.hpp",
+    "Dflash2KvNormRopeLoader",
+    "Dflash2KvNormRopeRingStore",
+    "Dflash2KvNormRopeCore",
+    &.{ roBuf("kv", VT_BF16), roBuf("k_norm", VT_BF16), roBuf("pos_arr", VT_I32) },
+    &.{ woBuf("k_ring", VT_BF16), woBuf("v_ring", VT_BF16), scalarU32("write_start"), scalarU32("ring_cap") },
     &.{ scalarU32("eps_bits"), scalarU32("log_theta_bits") },
     0,
     SUPPORTED_HEAD_DIM,
@@ -470,6 +486,7 @@ pub const graph_dflash2_attn_merge_bf16 = makeSharedMapGraph(
 pub const DynConvGenericParams = params.HostParamsType(graph_dflash2_dyn_conv_v2_s0_bf16.single);
 pub const DynConvFixedParams = params.HostParamsType(graph_dflash2_dyn_conv_v2_s0_lb2_bf16.single);
 pub const KvNormRopeHostParams = params.HostParamsType(graph_dflash2_kv_norm_rope_bf16.single);
+pub const KvNormRopeRingHostParams = params.HostParamsType(graph_dflash2_kv_norm_rope_ring_bf16.single);
 pub const QkvNormRopeHostParams = params.HostParamsType(graph_dflash2_qkv_norm_rope_bf16.single);
 pub const SwigluHostParams = params.HostParamsType(graph_dflash2_swiglu_bf16.single);
 pub const AttnPartHostParams = params.HostParamsType(graph_dflash2_attn_part_bf16.single);
@@ -580,6 +597,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb4_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
     .{ .graph = graph_dflash2_dyn_conv_v2_s1_lb8_bf16, .served_base_name = "msv_q4dflash2_dyn_conv_v2" },
     .{ .graph = graph_dflash2_kv_norm_rope_bf16, .served_base_name = "msv_q4dflash2_kv_norm_rope" },
+    .{ .graph = graph_dflash2_kv_norm_rope_ring_bf16 },
     .{ .graph = graph_dflash2_qkv_norm_rope_bf16, .served_base_name = "msv_q4dflash2_qkv_norm_rope" },
     .{ .graph = graph_dflash2_swiglu_bf16, .served_base_name = "msv_q4dflash2_swiglu" },
     .{ .graph = graph_dflash2_attn_part_bf16, .served_base_name = "msv_q4dflash2_attn_part" },
