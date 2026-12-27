@@ -596,7 +596,9 @@ pub const graph_quant_convert_affine8_f16_row_h64 = makeConvertGraph("quant_conv
 pub const graph_quant_convert_affine8_f16_row_h128 = makeConvertGraph("quant_convert_affine8_f16_row_h128", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_a8_f16_h128, &node_store_convert_row);
 pub const graph_quant_convert_affine8_f16_row_h256 = makeConvertGraph("quant_convert_affine8_f16_row_h256", "Hint8ConvertRowCore", CONVERT_ROW_SMEM_BYTES, &node_conv_a8_f16_h256, &node_store_convert_row);
 
-pub const GRAPHS = [_]GraphEntry{
+pub const f3 = @import("f3_graphs.zig");
+
+const BASE_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_quant_hint8_rot_bf16 },
     .{ .graph = graph_quant_hint8_rot_f16 },
     .{ .graph = graph_quant_hint8_rot_f32 },
@@ -634,14 +636,26 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_quant_convert_affine8_f16_row_h256 },
 };
 
-test "quant/graphs: all 36 graphs validate comptime ABI layout" {
+pub const GRAPHS = BASE_GRAPHS ++ f3.F3_GRAPHS;
+
+test "quant/graphs: all 65 graphs validate comptime ABI layout" {
     @setEvalBranchQuota(200_000);
+    try std.testing.expectEqual(@as(usize, 65), GRAPHS.len);
     inline for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = comptime params.deriveRootAbiLayout(root, .metal);
         try std.testing.expect(abi.params_buffer_index >= 2);
         const rid = root.id();
-        const expected_sz: usize = if (std.mem.startsWith(u8, rid, "quant_hint8_rot_generic_"))
+        const expected_sz: usize = if (std.mem.startsWith(u8, rid, "quant_hint8_rot_generic_") or
+            std.mem.startsWith(u8, rid, "quant_hint8_rot_h64_") or
+            std.mem.startsWith(u8, rid, "quant_hint8_rot_h256_") or
+            std.mem.startsWith(u8, rid, "quant_smallm_b256_generic_") or
+            std.mem.startsWith(u8, rid, "quant_smallm_rf_") or
+            std.mem.startsWith(u8, rid, "quant_b256_r1_") or
+            std.mem.startsWith(u8, rid, "quant_b256_fast_gen_") or
+            std.mem.startsWith(u8, rid, "quant_b256_fast_rot_") or
+            std.mem.startsWith(u8, rid, "quant_r0_b256_") or
+            std.mem.startsWith(u8, rid, "quant_rf_"))
             @sizeOf(QuantRotGenericParams)
         else if (std.mem.eql(u8, rid, "quant_b256_generic_bf16"))
             @sizeOf(QuantB256GenericParams)

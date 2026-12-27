@@ -1,10 +1,13 @@
 # quant_b256_core
 
-`quant_b256_core.qkh.hpp` holds three related H=256 block-256 symmetric INT8 quantization cores. Each reads BF16 rows `x [M, K]`, applies the SplitMix64 sign pattern and an unscaled 256-point FWHT per 256-element block, computes the block scale `sv` from the largest absolute transformed value, quantizes every value to INT8 as `clamp(rint(v * inv), -127, 127)`, and writes the INT8 codes `q [M, K]` plus the F32 scales `s`. They differ only in how rows map to threadgroups:
+`quant_b256_core.qkh.hpp` holds six related symmetric INT8 quantization cores built on a single shared arithmetic helper (`quant_b256_detail::transform_and_quant_b256` + `quant_b256_block`) and the single-owner butterfly header `fwht_butterfly.qkh.hpp`:
 
-- `QuantB256R1Core`: one row per threadgroup, block-major scales `s [K/256, M]`, `K` in `{1024, 2048}`.
-- `QuantB256FastCore`: eight rows per threadgroup with a pipelined next-row load, block-major scales, `K = 2048`.
-- `QuantMoeRot256Fast2Core`: 64 rows per threadgroup (8 simdgroups x 8 rows), block-major scales, `K = 512`.
+- `QuantB256R1Core`: one row per threadgroup, block-major scales `s [K/256, M]`, compile-time `K in {1024, 2048}` (served L127/L782) plus runtime-K `fn_const_params` (`H in {0, 256}`, `bf16`/`f32`, optional `x_rot` BF16/F32).
+- `QuantB256FastCore`: eight rows per threadgroup with a pipelined next-row load, block-major scales, compile-time `K = 2048` (served L128) plus runtime-K `fn_const_params` and optional `x_rot` BF16/F32.
+- `QuantSmallMB256Core`: one simdgroup per (block, row), row-major scales `s [M, K/256]`, `M <= 64`, runtime-K `fn_const_params` (`K <= 16384`).
+- `QuantMoeRot256Fast2Core`: 64 rows per threadgroup (8 simdgroups x 8 rows), block-major scales, `K = 512` (served L149).
+- `QuantB256GenericCore`: 4 simdgroups/TG runtime-K helper with configurable `floor_s`.
+- `QuantRowRfCore`: single-pass register-buffered (`static_for` over `RfRegSlot<RR>`, 0 stack allocas up to `K = 16384`) row-scaled (`B = 0`, `s [M]`) core serving both `w8a8_quant` (`NSG = 8`, `H in {0, 64, 256}`, `bf16`/`f32`, optional `x_rot` BF16/F32) and `SmallMRf` (`NSG = min(K / 256, 16)`, `H = 256`, `bf16`, `M <= 64`).
 
 ## Graph
 
@@ -61,6 +64,8 @@ Slot contracts are in `makeMapSlots` in `groups/quant/src/graphs.zig`: row-segme
 | `QuantB256R1Core` | `(M, ceil(N_BLOCKS / 8), 1)` | 256 (`QUANT_TG_THREADS = 8 * 32`) | 0 bytes |
 | `QuantB256FastCore` | `(ceil(M / 8), ceil(N_BLOCKS / 8), 1)` | 256 | 0 bytes |
 | `QuantMoeRot256Fast2Core` | `(ceil(M / 64), N_BLOCKS, 1)` | 256 | 0 bytes |
+| `QuantRowRfCore` (`w8a8_quant B=0`) | `(M, 1, 1)` | 256 (`8 * 32`) | 32 bytes (`red[8]`) |
+| `QuantRowRfCore` (`SmallMRf`) | `(M, 1, 1)` | `min(K/256, 16) * 32` | 64 bytes (`red[16]`) |
 
 - `N_BLOCKS = K / 256`; `QUANT_NSG = 8`, `QUANT_FAST_RPT = 8`, `MOE_ROT_QUANT_RPS = 8`, `MOE_ROT_QUANT_TG_ROWS = 64` are constants in `groups/quant/src/graphs.zig` checked at comptime against the cores.
 - Template arguments: compile-time `K` from the FWHT hook (`512`, `1024` or `2048`); `FLOOR_S = 1e-20f` is fixed in each core.
@@ -75,7 +80,7 @@ Slot contracts are in `makeMapSlots` in `groups/quant/src/graphs.zig`: row-segme
 - Codes: `char(metal::clamp(metal::rint(v_i * inv), -127.0f, 127.0f))` for each of the 8 values; scales are the `sv` of that block.
 - `QuantB256FastCore` stores `sv` for its 8 rows through lane `r` (`if (lane == r) sv_lanes = sv`) and writes `n_valid = min(8, m_rows - m_base)` scales from lanes below `n_valid`. `QuantMoeRot256Fast2Core` uses the same 8-rows-per-simdgroup idea with `sgi` choosing the 8-row group and no cross-lane scale gather (lane 0 writes each scale).
 - `QuantSmallMB256Core` uses `simd_max` across the single 32-lane simdgroup; it has no `sgi` component and all lanes compute the same segment.
-- The file header states 0-ULP bit-exact match with `w8a8_quant.metal` and `w8a8_block_f64`, using the folded scale (`fwht256_unscaled` + `a * 0.0625f` + `precise::divide(0.0625f, sv)`).
+- `R1`, `Fast`, `SmallM`, and `MoeRot256Fast2` use `kFoldScale = true` (`fwht256_unscaled` + `a * 0.0625f` + `precise::divide(0.0625f, sv)`), matching `w8a8_quant.metal` and `w8a8_block_f64` 0-ULP. `QuantB256GenericCore` uses `kFoldScale = false` (multiplies by `0.0625f` before `max_abs8` and divides `1.0f / sv`) so extreme runtime `floor_s` values stay exact without subnormal underflow in `0.0625f / sv`.
 
 ## Tests
 
