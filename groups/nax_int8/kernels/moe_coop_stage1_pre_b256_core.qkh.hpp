@@ -20,6 +20,7 @@
 
 #include "nax_int8/moe_coop_stage1_b256_core.qkh.hpp"
 #include "hc/hc_fwht256.qkh.hpp"
+#include "quant/fwht_butterfly.qkh.hpp"
 
 namespace qs_hooks {
 
@@ -339,15 +340,9 @@ struct MoeCoopStage1PreB256Core {
                             v1[r] = ((smask >> uint(4 + r)) & 1u) != 0u ? -x1 : x1;
                         }
                         ::qs_hooks::tnx_hc_fwht256_scaled_f4(v0, v1, lane);
-                        const float t = metal::fast::max(
-                            metal::fast::max(
-                                metal::fast::max(metal::fast::abs(v0.x), metal::fast::abs(v0.y)),
-                                metal::fast::max(metal::fast::abs(v0.z), metal::fast::abs(v0.w))),
-                            metal::fast::max(
-                                metal::fast::max(metal::fast::abs(v1.x), metal::fast::abs(v1.y)),
-                                metal::fast::max(metal::fast::abs(v1.z), metal::fast::abs(v1.w))));
-                        const float a = metal::simd_max(t);
-                        const float sv = hover ? QNAN_F : metal::fast::max(metal::precise::divide(a, 127.0f), FLOOR_S);
+                        const float a = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<true>(
+                            v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w));
+                        const float sv = hover ? QNAN_F : qs_floor_scale_f32(metal::precise::divide(a, 127.0f), FLOOR_S);
                         const float inv = metal::precise::divide(1.0f, sv);
                         char4 q0, q1;
                         #pragma clang loop unroll(full)

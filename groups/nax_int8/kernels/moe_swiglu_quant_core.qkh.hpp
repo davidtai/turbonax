@@ -20,6 +20,8 @@
 #include <metal_simdgroup>
 #endif
 
+#include "quant/fwht_butterfly.qkh.hpp"
+
 #ifndef TNX_SUPPORTED_INTER
 #error "TNX_SUPPORTED_INTER must be defined by turbonax-fusion-gen"
 #endif
@@ -172,11 +174,10 @@ struct MoeSwigluQuantCore {
 
         ::qs_moe_swq_detail::fwht256_scaled_f4(v0, v1, lane);
 
-        const float4 am = metal::max(metal::abs(v0), metal::abs(v1));
-        const float t = metal::max(metal::max(am.x, am.y), metal::max(am.z, am.w));
-        const float a = metal::simd_max(t);
-        const float sv = metal::max(metal::precise::divide(a, 127.0f), FLOOR_S);
-        const float inv = metal::precise::divide(1.0f, sv);
+        const float a = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<true>(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w));
+        const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 1.0f);
+        const float sv = sc.sv;
+        const float inv = sc.inv;
         const float4 s0 = metal::clamp(metal::rint(v0 * inv), float4(-127.0f), float4(127.0f));
         const float4 s1 = metal::clamp(metal::rint(v1 * inv), float4(-127.0f), float4(127.0f));
         const char4 q0 = char4(char(s0.x), char(s0.y), char(s0.z), char(s0.w));

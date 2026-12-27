@@ -51,6 +51,11 @@ so the result is correctly rounded under any compiler math mode (`src/w8a8/w8a8_
 codes and scales equal to the host oracle's bit for bit. `src/w8a8/rq.metal` holds this rule as shared Metal functions
 (`RQ_HEADER`), and a test binds `quantizeI8` and `quantizeActSmallM` to it.
 
+A NaN or an Inf in a group stays in its scale, so it shows in every later result. `max` and `simd_max` on floats drop a
+NaN, so the kernels in `groups/` take the maximum and the floor on the bits (`qs_nonfinite.h`,
+`groups/quant/kernels/fwht_butterfly.qkh.hpp`). The v1 kernels do not: they give a group with a NaN a finite scale.
+`tests/gpu_quantizer_nonfinite_test.zig` checks the quantizers outside `groups/quant`.
+
 Some opt-in fast paths do not follow this rule. With `TNX_GDN_NGQ_FAST=1` or `TNX_ATTN_EPIQ_FAST=1`, the Qwen4
 epilogues compute the scale as a product with `1/127` and the inverse with `fast::divide`
 (`src/qwen4/epilogue.metal:261` and `:426`). With `TNX_MOE_SWQ_FAST=1`, the standalone SwiGLU quantizer

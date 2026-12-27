@@ -151,18 +151,10 @@ struct QsaAttnGateMulQuantPrefillCore {
         FwhtHook::template apply_sign_mask8<4096>(int(k_global), v0, v1, v2, v3, v4, v5, v6, v7);
         FwhtHook::fwht256_scaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
 
-        float amax = metal::fast::max(
-            metal::fast::max(metal::fast::abs(v0), metal::fast::abs(v1)),
-            metal::fast::max(metal::fast::abs(v2), metal::fast::abs(v3)));
-        amax = metal::fast::max(
-            amax,
-            metal::fast::max(
-                metal::fast::max(metal::fast::abs(v4), metal::fast::abs(v5)),
-                metal::fast::max(metal::fast::abs(v6), metal::fast::abs(v7))));
-        amax = metal::simd_max(amax);
-
-        const float sv = metal::fast::max(metal::precise::divide(amax, 127.0f), 1e-20f);
-        const float inv = metal::precise::divide(1.0f, sv);
+        const float amax = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<true>(v0, v1, v2, v3, v4, v5, v6, v7));
+        const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(amax, 1e-20f, 1.0f);
+        const float sv = sc.sv;
+        const float inv = sc.inv;
         const char4 q0(
             char(metal::fast::clamp(metal::fast::rint(v0 * inv), -127.0f, 127.0f)),
             char(metal::fast::clamp(metal::fast::rint(v1 * inv), -127.0f, 127.0f)),

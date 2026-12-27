@@ -449,10 +449,10 @@ struct QsaDenseCausalNaxI8PairedCore {
                 const int col_ = (ch_) * 16 + int(fn);                                             \
                 const float4 ov_ = (ov_val_);                                                      \
                 const metal::vec<bfloat, 4> w_out_ = metal::vec<bfloat, 4>(                        \
-                    bfloat(ov_.x * (metal::max(vm_ptr[(size_t)(col_ + 0) * vm_s2], 1e-20f) * (rr_))), \
-                    bfloat(ov_.y * (metal::max(vm_ptr[(size_t)(col_ + 1) * vm_s2], 1e-20f) * (rr_))), \
-                    bfloat(ov_.z * (metal::max(vm_ptr[(size_t)(col_ + 2) * vm_s2], 1e-20f) * (rr_))), \
-                    bfloat(ov_.w * (metal::max(vm_ptr[(size_t)(col_ + 3) * vm_s2], 1e-20f) * (rr_)))); \
+                    bfloat(ov_.x * (qs_floor_nonfinite_f32(vm_ptr[(size_t)(col_ + 0) * vm_s2], 1e-20f) * (rr_))), \
+                    bfloat(ov_.y * (qs_floor_nonfinite_f32(vm_ptr[(size_t)(col_ + 1) * vm_s2], 1e-20f) * (rr_))), \
+                    bfloat(ov_.z * (qs_floor_nonfinite_f32(vm_ptr[(size_t)(col_ + 2) * vm_s2], 1e-20f) * (rr_))), \
+                    bfloat(ov_.w * (qs_floor_nonfinite_f32(vm_ptr[(size_t)(col_ + 3) * vm_s2], 1e-20f) * (rr_)))); \
                 StoreT::store_out4(b, (o_base_) + (long)col_, w_out_);                             \
             } while (0)
         {

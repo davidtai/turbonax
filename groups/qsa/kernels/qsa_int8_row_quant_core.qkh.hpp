@@ -6,6 +6,8 @@
 #ifndef QS_ATTN_INT8_ATTN_QKH_HPP
 #define QS_ATTN_INT8_ATTN_QKH_HPP
 
+#include "quant/fwht_butterfly.qkh.hpp"
+
 namespace qs_hooks {
 
 struct Int8RowQuantLoader {
@@ -68,10 +70,11 @@ struct Int8RowQuantCore {
 
         const size_t off = size_t(row) * 128u + size_t(lane) * 4u;
         const float4 xf = InHook::load_vec4(b, off);
-        float amax = metal::max(metal::max(metal::fabs(xf.x), metal::fabs(xf.y)),
-                                metal::max(metal::fabs(xf.z), metal::fabs(xf.w)));
-        amax = metal::simd_max(amax);
-        const float scale = metal::max(amax, 1e-20f) / 127.0f;
+        uint m = qs_abs_bits_f32(xf.x);
+        m = qs_absmax_bits_f32(m, xf.y);
+        m = qs_absmax_bits_f32(m, xf.z);
+        m = qs_absmax_bits_f32(m, xf.w);
+        const float scale = qs_floor_scale_f32(qs_simd_absmax_f32(m), 1e-20f) / 127.0f;
 
         if (lane == 0u) s_out[row] = scale;
         const char4 qv = char4(metal::clamp(int4(metal::rint(xf / scale)), int4(-127), int4(127)));
@@ -109,13 +112,9 @@ struct Int8RowQuant256Core {
         const size_t off1 = off0 + 4u;
         const float4 xf0 = InHook::load_vec4(b, off0);
         const float4 xf1 = InHook::load_vec4(b, off1);
-        float amax = metal::max(
-            metal::max(metal::max(metal::fabs(xf0.x), metal::fabs(xf0.y)),
-                       metal::max(metal::fabs(xf0.z), metal::fabs(xf0.w))),
-            metal::max(metal::max(metal::fabs(xf1.x), metal::fabs(xf1.y)),
-                       metal::max(metal::fabs(xf1.z), metal::fabs(xf1.w))));
-        amax = metal::simd_max(amax);
-        const float scale = metal::max(amax, 1e-20f) / 127.0f;
+        const float amax = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<false>(
+            xf0.x, xf0.y, xf0.z, xf0.w, xf1.x, xf1.y, xf1.z, xf1.w));
+        const float scale = qs_floor_scale_f32(amax, 1e-20f) / 127.0f;
 
         if (lane == 0u) s_out[row] = scale;
         const char4 qv0 = char4(metal::clamp(int4(metal::rint(xf0 / scale)), int4(-127), int4(127)));

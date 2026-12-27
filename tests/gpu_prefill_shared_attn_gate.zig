@@ -1048,8 +1048,8 @@ fn verifyAttnPrefillQkvPrepQuant(
                 .patch = .{
                     .name = "L267_q_scale_perturb",
                     .site_class = .quantization,
-                    .needle = "const float qsc = metal::max(amax, 1e-20f) / 127.0f;",
-                    .replacement = "const float qsc = (metal::max(amax, 1e-20f) + 1.0f) / 127.0f;",
+                    .needle = "const float qsc = qs_floor_scale_f32(amax, 1e-20f) / 127.0f;",
+                    .replacement = "const float qsc = (qs_floor_scale_f32(amax, 1e-20f) + 1.0f) / 127.0f;",
                 },
                 .killed_outputs = &.{ .{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 } },
             },

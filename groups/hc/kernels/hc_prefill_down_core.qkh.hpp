@@ -35,6 +35,7 @@
 static_assert(TNX_HC_COUNT == 4 && TNX_HC_HIDDEN == 2048 && TNX_HC_N_DOWN == 256, "HcPrefillDownCore serves HC=4, HIDDEN=2048, N_DOWN=256");
 
 #include "hc/hc_fwht256.qkh.hpp"
+#include "quant/fwht_butterfly.qkh.hpp"
 
 namespace qs_hooks {
 
@@ -257,20 +258,12 @@ struct HcPrefillDownCore {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    static QS_DEVICE QS_FORCEINLINE float absmax_step(float t, float x) {
-        return metal::max(t, metal::abs(x));
-    }
-
     static QS_DEVICE QS_FORCEINLINE char quant_i8(float x, float inv) {
         return char(metal::clamp(metal::rint(x * inv), -127.0f, 127.0f));
     }
 
     static QS_DEVICE QS_FORCEINLINE int min_i32(int a, int b) {
         return metal::min(a, b);
-    }
-
-    static QS_DEVICE QS_FORCEINLINE float floor_scale(float a, float floor_s) {
-        return metal::max(a, floor_s);
     }
 
     template <typename Binding, typename Bindings, typename Params>
@@ -411,11 +404,9 @@ struct HcPrefillDownCore {
                         inj_s[r][3] = ia[3];
                     }
                     qs_hooks::tnx_hc_fwht256_scaled(rot_v, lane);
-                    float t = 0.0f;
-                    #pragma clang loop unroll(full)
-                    for (int i = 0; i < 8; ++i) t = absmax_step(t, rot_v[i]);
-                    const float a = metal::simd_max(t);
-                    const float sv = floor_scale(a * INV_127, FLOOR_S);
+                    const float a = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<true>(
+                        rot_v[0], rot_v[1], rot_v[2], rot_v[3], rot_v[4], rot_v[5], rot_v[6], rot_v[7]));
+                    const float sv = qs_floor_scale_f32(a * INV_127, FLOOR_S);
                     const float inv = metal::fast::divide(1.0f, sv);
                     char4 q0, q1;
                     #pragma clang loop unroll(full)
@@ -684,17 +675,9 @@ struct HcPrefillDownCore {
                         (inj_r_) = ia_;                                                             \
                     }                                                                               \
                     qs_hooks::tnx_hc_fwht256_scaled(rv0_, rv1_, rv2_, rv3_, rv4_, rv5_, rv6_, rv7_, lane); \
-                    float t_ = 0.0f;                                                                \
-                    t_ = absmax_step(t_, rv0_);                                                     \
-                    t_ = absmax_step(t_, rv1_);                                                     \
-                    t_ = absmax_step(t_, rv2_);                                                     \
-                    t_ = absmax_step(t_, rv3_);                                                     \
-                    t_ = absmax_step(t_, rv4_);                                                     \
-                    t_ = absmax_step(t_, rv5_);                                                     \
-                    t_ = absmax_step(t_, rv6_);                                                     \
-                    t_ = absmax_step(t_, rv7_);                                                     \
-                    const float a_ = metal::simd_max(t_);                                           \
-                    const float sv_ = floor_scale(a_ * INV_127, FLOOR_S);                           \
+                    const float a_ = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<true>(              \
+                        rv0_, rv1_, rv2_, rv3_, rv4_, rv5_, rv6_, rv7_));                           \
+                    const float sv_ = qs_floor_scale_f32(a_ * INV_127, FLOOR_S);                    \
                     const float inv_ = metal::fast::divide(1.0f, sv_);                              \
                     const char4 q0_ = char4(                                                        \
                         quant_i8(rv0_, inv_), quant_i8(rv1_, inv_),                                 \
