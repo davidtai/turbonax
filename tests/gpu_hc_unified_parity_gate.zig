@@ -859,3 +859,1071 @@ test "gpu-hc-unified-parity: HINT8 + HINT4L-G16 + oQ4e 0-ULP parity vs dedicated
         }
     }
 }
+
+// ============================================================================
+// Independent High-Depth Verification Gate (>= 1,000,000 outputs per case)
+// against main's 1-row (M = 1) decode across all 3 packs, M = 1..8, L1 & L2,
+// with/without deferred write and with/without injection, plus compiled GPU
+// shader mutants across all 3 packs, L1 & L2, and all multi-row schedules.
+// ============================================================================
+
+const SENTINEL_BF16_ALT: u16 = 0x3C3C;
+const SENTINEL_F32_ALT: u32 = 0x3C3C3C3C;
+
+fn resetGuardedBf16Val(t: qs.Tensor, sentinel: u16) void {
+    const n: usize = @intCast(t.elemCount());
+    const p: [*]u16 = @ptrCast(@alignCast(t.hostPtr().?));
+    @memset(p[0 .. n + GUARD_ELEMS], sentinel);
+}
+
+fn resetGuardedF32Val(t: qs.Tensor, sentinel: u32) void {
+    const n: usize = @intCast(t.elemCount());
+    const p: [*]u32 = @ptrCast(@alignCast(t.hostPtr().?));
+    @memset(p[0 .. n + GUARD_ELEMS], sentinel);
+}
+
+fn checkTailAndUnwrittenBf16(
+    ctx: CheckCtx,
+    t: qs.Tensor,
+    written_elems: usize,
+    sentinel: u16,
+) !void {
+    const n: usize = @intCast(t.elemCount());
+    const p: [*]const u16 = @ptrCast(@alignCast(t.hostPtr().?));
+    for (p[written_elems .. n + GUARD_ELEMS], written_elems..) |v, idx| {
+        if (v != sentinel) {
+            std.debug.print(
+                "FAIL [{s}] pack={s} M={d} write={} inj={} output={s}: unwritten/guard BF16 modified at idx={d} (written={d}, n={d}, got=0x{x:0>4} want=0x{x:0>4})\n",
+                .{ ctx.phase, @tagName(ctx.quant), ctx.m, ctx.with_write, ctx.with_inj, ctx.output, idx, written_elems, n, v, sentinel },
+            );
+            return error.GuardTailCorrupted;
+        }
+    }
+}
+
+fn checkTailAndUnwrittenF32(
+    ctx: CheckCtx,
+    t: qs.Tensor,
+    written_elems: usize,
+    sentinel: u32,
+) !void {
+    const n: usize = @intCast(t.elemCount());
+    const p: [*]const u32 = @ptrCast(@alignCast(t.hostPtr().?));
+    for (p[written_elems .. n + GUARD_ELEMS], written_elems..) |v, idx| {
+        if (v != sentinel) {
+            std.debug.print(
+                "FAIL [{s}] pack={s} M={d} write={} inj={} output={s}: unwritten/guard F32 modified at idx={d} (written={d}, n={d}, got=0x{x:0>8} want=0x{x:0>8})\n",
+                .{ ctx.phase, @tagName(ctx.quant), ctx.m, ctx.with_write, ctx.with_inj, ctx.output, idx, written_elems, n, v, sentinel },
+            );
+            return error.GuardTailCorrupted;
+        }
+    }
+}
+
+fn viewRowSliceF32(t: qs.Tensor, row: usize, row_elems: usize, shape: []const i32) !qs.Tensor {
+    const byte_off = t.byteOffset() + row * row_elems * 4;
+    const base_p: [*]u8 = @ptrCast(t.hostPtr().?);
+    return qs.Tensor.initContiguous(t.mtlBuf(), byte_off, base_p + row * row_elems * 4, shape, .float32);
+}
+
+fn plantEdgeRows(
+    h_in: []u16,
+    prev_out: []u16,
+    prev_inj: []u16,
+    n_rows: usize,
+    seed: u64,
+) void {
+    std.debug.assert(n_rows >= 4);
+    fillBf16(h_in, seed +% 0x11, 1.5);
+    fillBf16(prev_out, seed +% 0x22, 0.75);
+    fillBf16(prev_inj, seed +% 0x33, 0.5);
+
+    // Row 0: tiny magnitude near RMSNorm eps (1e-6).
+    fillBf16(h_in[0..K], seed +% 0x101, 1e-3);
+    fillBf16(prev_out[0..H], seed +% 0x102, 1e-3);
+    fillBf16(prev_inj[0..HC], seed +% 0x103, 0.25);
+
+    // Row 1: large magnitude near nonlinear/BF16 rounding regimes.
+    fillBf16(h_in[K .. 2 * K], seed +% 0x201, 12.0);
+    fillBf16(prev_out[H .. 2 * H], seed +% 0x202, 4.0);
+    for (0..HC) |s| prev_inj[HC + s] = f32ToBf16Bits(if ((s & 1) == 0) -1.5 else 1.75);
+
+    // Row 2: alternating-sign cancelling pattern with small jitter.
+    for (0..K) |i| {
+        const base_v: f32 = if ((i & 1) == 0) 2.0 else -2.0;
+        const r = splitmix64Next(seed +% 0x301, @as(u64, @intCast(i)) + 1);
+        const jit: f32 = (@as(f32, @floatFromInt(r & 0xFF)) / 256.0 - 0.5) * 0.1;
+        h_in[2 * K + i] = f32ToBf16Bits(base_v + jit);
+    }
+
+    // Row 3: zero prev_out + negative prev_inj.
+    @memset(prev_out[3 * H .. 4 * H], 0);
+    for (0..HC) |s| prev_inj[3 * HC + s] = f32ToBf16Bits(-2.0);
+}
+
+fn verifyAffinePartsExactAndUnwritten(
+    ctx: CheckCtx,
+    uni_parts: qs.Tensor,
+    ref_parts: qs.Tensor,
+    written_rows: usize,
+    with_inj: bool,
+    sentinel: u32,
+) !void {
+    const cols: usize = R + HC; // 260
+    const u_p = uni_parts.hostSlice(u32).?;
+    const r_p = ref_parts.hostSlice(u32).?;
+    for (0..written_rows) |row| {
+        for (0..HC) |s| {
+            const base = (row * HC + s) * cols;
+            const active_cols: usize = if (with_inj) cols else R;
+            for (0..active_cols) |c| {
+                if (u_p[base + c] != r_p[base + c]) {
+                    const got_f: f32 = @bitCast(u_p[base + c]);
+                    const ref_f: f32 = @bitCast(r_p[base + c]);
+                    std.debug.print(
+                        "FAIL [{s}] pack={s} M={d} write={} inj={} output=parts: row={d} s={d} c={d} got=0x{x:0>8} ({d:.6}) ref=0x{x:0>8} ({d:.6})\n",
+                        .{ ctx.phase, @tagName(ctx.quant), ctx.m, ctx.with_write, ctx.with_inj, row, s, c, u_p[base + c], got_f, r_p[base + c], ref_f },
+                    );
+                    return error.BitMismatch;
+                }
+            }
+            if (!with_inj) {
+                for (R..cols) |c| {
+                    if (u_p[base + c] != sentinel) {
+                        std.debug.print(
+                            "FAIL [{s}] pack={s} M={d} write={} inj={} output=parts_unwritten_inj: row={d} s={d} c={d} got=0x{x:0>8} want=0x{x:0>8}\n",
+                            .{ ctx.phase, @tagName(ctx.quant), ctx.m, ctx.with_write, ctx.with_inj, row, s, c, u_p[base + c], sentinel },
+                        );
+                        return error.GuardTailCorrupted;
+                    }
+                }
+            }
+        }
+    }
+    try checkTailAndUnwrittenF32(ctx, uni_parts, written_rows * HC * cols, sentinel);
+}
+
+test "gpu-hc-unified-parity: independent >1M-output/case check vs main 1-row decode (all 3 packs, M=1..8, L1+L2, write/no_write x inj/no_inj)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(96 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 4 distinct weight seeds x 264 rows -> >= 1,036 distinct rows for every M in 1..8:
+    //   - L1 n4 (and h_next): >= 8,486,912 BF16 outputs per case (> 8.4M)
+    //   - L1 down_part/parts: >= 1,060,864 F32  outputs per case (> 1.06M)
+    //   - L2 mixed:           >= 2,121,728 BF16 outputs per case (> 2.12M)
+    const N_WEIGHT_SEEDS: usize = 4;
+    const N_ROWS: usize = 264;
+    const MIN_DENSE_OUTPUTS: u64 = 1_000_000;
+
+    const h_in_all = try arena.allocTensor(&.{ N_ROWS, HC, H }, .bfloat16);
+    const norm_w = try arena.allocTensor(&.{ HC, H }, .bfloat16);
+    const prev_out_all = try arena.allocTensor(&.{ N_ROWS, H }, .bfloat16);
+    const prev_inj_all = try arena.allocTensor(&.{ N_ROWS, HC }, .bfloat16);
+
+    // Weights for all 3 packs (refilled for every weight seed).
+    const h8_down_q = try arena.allocTensor(&.{ R, K }, .int8);
+    const h8_down_s = try arena.allocTensor(&.{ K / 256, R }, .float32);
+    const h8_up_q = try arena.allocTensor(&.{ H, HC, R }, .int8);
+    const h8_up_s = try arena.allocTensor(&.{ H, HC }, .float32);
+    const h8_inj_w = try arena.allocTensor(&.{ K, HC }, .bfloat16);
+
+    const h4_down_w = try arena.allocTensor(&.{ R, K / 2 }, .uint8);
+    const h4_down_m = try arena.allocTensor(&.{ R, K / 256 }, .uint64);
+    const h4_down_q_ref = try arena.allocTensor(&.{ R, K }, .int8);
+    const h4_up_w = try arena.allocTensor(&.{ H, HC, R / 2 }, .uint8);
+    const h4_up_m = try arena.allocTensor(&.{ H, HC }, .uint64);
+    const h4_up_q_ref = try arena.allocTensor(&.{ H, HC, R }, .int8);
+
+    const q8_down_w = try arena.allocTensor(&.{ R, K / 4 }, .uint32);
+    const q8_down_s = try arena.allocTensor(&.{ R, K / 64 }, .bfloat16);
+    const q8_down_b = try arena.allocTensor(&.{ R, K / 64 }, .bfloat16);
+    const q8_inj_w = try arena.allocTensor(&.{ HC, K / 4 }, .uint32);
+    const q8_inj_s = try arena.allocTensor(&.{ HC, K / 64 }, .bfloat16);
+    const q8_inj_b = try arena.allocTensor(&.{ HC, K / 64 }, .bfloat16);
+    const q8_up_w = try arena.allocTensor(&.{ K, R / 4 }, .uint32);
+    const q8_up_s = try arena.allocTensor(&.{ K, R / 64 }, .bfloat16);
+    const q8_up_b = try arena.allocTensor(&.{ K, R / 64 }, .bfloat16);
+
+    // Main 1-row (M=1) reference outputs + unified outputs (all guarded).
+    const ref_h_next = try allocGuardedBf16(&arena, &.{ N_ROWS, HC, H });
+    const ref_n4 = try allocGuardedBf16(&arena, &.{ N_ROWS, HC, H });
+    const ref_dp_hint = try allocGuardedF32(&arena, &.{ N_ROWS, HC, R });
+    const ref_ip_hint = try allocGuardedF32(&arena, &.{ N_ROWS, HC, HC });
+    const ref_parts_q8 = try allocGuardedF32(&arena, &.{ N_ROWS, HC, R + HC });
+    const ref_mixed = try allocGuardedBf16(&arena, &.{ N_ROWS, H });
+    const ref_inj = try allocGuardedBf16(&arena, &.{ N_ROWS, HC });
+
+    const uni_h_next = try allocGuardedBf16(&arena, &.{ N_ROWS, HC, H });
+    const uni_n4 = try allocGuardedBf16(&arena, &.{ N_ROWS, HC, H });
+    const uni_dp_hint = try allocGuardedF32(&arena, &.{ N_ROWS, HC, R });
+    const uni_ip_hint = try allocGuardedF32(&arena, &.{ N_ROWS, HC, HC });
+    const uni_parts_q8 = try allocGuardedF32(&arena, &.{ N_ROWS, HC, R + HC });
+    const uni_mixed = try allocGuardedBf16(&arena, &.{ N_ROWS, H });
+    const uni_inj = try allocGuardedBf16(&arena, &.{ N_ROWS, HC });
+
+    // Per-case compared output ledgers: [pack][write][inj][m-1]
+    var l1_n4_counts = std.mem.zeroes([3][2][2][MAX_M]u64);
+    var l1_dp_counts = std.mem.zeroes([3][2][2][MAX_M]u64);
+    var l2_mx_counts = std.mem.zeroes([3][2][2][MAX_M]u64);
+    var grand_total_outputs: u64 = 0;
+
+    for (0..N_WEIGHT_SEEDS) |wseed_idx| {
+        const s_base: u64 = 0xA0000 +% @as(u64, @intCast(wseed_idx)) *% 0x10000;
+        const sent_bf16: u16 = if ((wseed_idx & 1) == 0) SENTINEL_BF16 else SENTINEL_BF16_ALT;
+        const sent_f32: u32 = if ((wseed_idx & 1) == 0) SENTINEL_F32 else SENTINEL_F32_ALT;
+
+        plantEdgeRows(h_in_all.hostSlice(u16).?, prev_out_all.hostSlice(u16).?, prev_inj_all.hostSlice(u16).?, N_ROWS, s_base);
+        fillBf16(norm_w.hostSlice(u16).?, s_base +% 0x44, 1.0);
+
+        fillI8(h8_down_q.hostSlice(i8).?, s_base +% 0x1001);
+        fillF32(h8_down_s.hostSlice(f32).?, s_base +% 0x1002, 0.0005);
+        fillI8(h8_up_q.hostSlice(i8).?, s_base +% 0x1003);
+        fillF32(h8_up_s.hostSlice(f32).?, s_base +% 0x1004, 0.0025);
+        fillBf16(h8_inj_w.hostSlice(u16).?, s_base +% 0x1005, 0.05);
+
+        fillU8(h4_down_w.hostSlice(u8).?, s_base +% 0x2001);
+        fillU64(h4_down_m.hostSlice(u64).?, s_base +% 0x2002);
+        unpackHint4lRowsToI8(h4_down_w.hostSlice(u8).?, h4_down_m.hostSlice(u64).?, h4_down_q_ref.hostSlice(i8).?, R, K);
+        fillU8(h4_up_w.hostSlice(u8).?, s_base +% 0x2003);
+        fillU64(h4_up_m.hostSlice(u64).?, s_base +% 0x2004);
+        unpackHint4lRowsToI8(h4_up_w.hostSlice(u8).?, h4_up_m.hostSlice(u64).?, h4_up_q_ref.hostSlice(i8).?, H * HC, R);
+
+        fillU32(q8_down_w.hostSlice(u32).?, s_base +% 0x3001);
+        fillBf16(q8_down_s.hostSlice(u16).?, s_base +% 0x3002, 0.002);
+        fillBf16BiasCentered(q8_down_b.hostSlice(u16).?, q8_down_s.hostSlice(u16).?, s_base +% 0x3003, 0.0005);
+        fillU32(q8_inj_w.hostSlice(u32).?, s_base +% 0x3004);
+        fillBf16(q8_inj_s.hostSlice(u16).?, s_base +% 0x3005, 0.002);
+        fillBf16BiasCentered(q8_inj_b.hostSlice(u16).?, q8_inj_s.hostSlice(u16).?, s_base +% 0x3006, 0.0005);
+        fillU32(q8_up_w.hostSlice(u32).?, s_base +% 0x3007);
+        fillBf16(q8_up_s.hostSlice(u16).?, s_base +% 0x3008, 0.002);
+        fillBf16BiasCentered(q8_up_b.hostSlice(u16).?, q8_up_s.hostSlice(u16).?, s_base +% 0x3009, 0.0005);
+
+        for ([_]hc.HcQuant{ .hint8, .hint4l, .q8g64 }, 0..) |quant, q_idx| {
+            for ([_]bool{ false, true }, 0..) |with_write, w_idx| {
+                for ([_]bool{ false, true }, 0..) |with_inj, i_idx| {
+                    // Step 1: Compute main's 1-row (M = 1) decode oracle across all N_ROWS in one CommandBuffer.
+                    resetGuardedBf16Val(ref_h_next, 0x5A5A);
+                    resetGuardedBf16Val(ref_n4, 0x5A5A);
+                    resetGuardedF32Val(ref_dp_hint, 0x5A5A5A5A);
+                    resetGuardedF32Val(ref_ip_hint, 0x5A5A5A5A);
+                    resetGuardedF32Val(ref_parts_q8, 0x5A5A5A5A);
+                    resetGuardedBf16Val(ref_mixed, 0x5A5A);
+                    resetGuardedBf16Val(ref_inj, 0x5A5A);
+
+                    {
+                        var cmd_ref = try ctx.beginCommandBuffer(false);
+                        defer cmd_ref.release();
+                        var enc_ref = try cmd_ref.beginCompute();
+                        for (0..N_ROWS) |r| {
+                            const h_r = try viewRowSliceBf16(h_in_all, r, K, &.{ 1, HC, H });
+                            const po_r = try viewRowSliceBf16(prev_out_all, r, H, &.{ 1, H });
+                            const pi_r = try viewRowSliceBf16(prev_inj_all, r, HC, &.{ 1, HC });
+                            const hn_r = try viewRowSliceBf16(ref_h_next, r, K, &.{ 1, HC, H });
+                            const n4_r = try viewRowSliceBf16(ref_n4, r, K, &.{ 1, HC, H });
+                            if (quant == .q8g64) {
+                                const pt_r = try viewRowSliceF32(ref_parts_q8, r, HC * (R + HC), &.{ 1, HC, R + HC });
+                                _ = try hc.encodeHcAffineQ8G64L1(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                                    .h_in = h_r,
+                                    .norm_w = norm_w,
+                                    .down_w = q8_down_w,
+                                    .down_s = q8_down_s,
+                                    .down_b = q8_down_b,
+                                    .inject_w = if (with_inj) q8_inj_w else null,
+                                    .inject_s = if (with_inj) q8_inj_s else null,
+                                    .inject_b = if (with_inj) q8_inj_b else null,
+                                    .prev_out = if (with_write) po_r else null,
+                                    .prev_inj = if (with_write) pi_r else null,
+                                    .h_next = if (with_write) hn_r else null,
+                                    .xn = n4_r,
+                                    .parts = pt_r,
+                                });
+                            } else {
+                                const dp_r = try viewRowSliceF32(ref_dp_hint, r, HC * R, &.{ 1, HC, R });
+                                const ip_r = try viewRowSliceF32(ref_ip_hint, r, HC * HC, &.{ 1, HC, HC });
+                                _ = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                                    .h_in = h_r,
+                                    .norm_w = norm_w,
+                                    .down_q = if (quant == .hint8) h8_down_q else h4_down_q_ref,
+                                    .down_s = h8_down_s,
+                                    .inj_w = if (with_inj) h8_inj_w else null,
+                                    .prev_out = if (with_write) po_r else null,
+                                    .prev_inj = if (with_write) pi_r else null,
+                                    .h_next = if (with_write) hn_r else null,
+                                    .n4 = n4_r,
+                                    .down_part = dp_r,
+                                    .inj_part = ip_r,
+                                });
+                            }
+                        }
+                        enc_ref.memoryBarrierBuffers();
+                        for (0..N_ROWS) |r| {
+                            const n4_r = try viewRowSliceBf16(ref_n4, r, K, &.{ 1, HC, H });
+                            const mx_r = try viewRowSliceBf16(ref_mixed, r, H, &.{ 1, H });
+                            const ij_r = try viewRowSliceBf16(ref_inj, r, HC, &.{ 1, HC });
+                            if (quant == .q8g64) {
+                                const pt_r = try viewRowSliceF32(ref_parts_q8, r, HC * (R + HC), &.{ 1, HC, R + HC });
+                                _ = try hc.encodeHcAffineQ8G64L2(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                                    .xn = n4_r,
+                                    .parts = pt_r,
+                                    .up_w = q8_up_w,
+                                    .up_s = q8_up_s,
+                                    .up_b = q8_up_b,
+                                    .mixed = mx_r,
+                                    .inj = if (with_inj) ij_r else null,
+                                });
+                            } else {
+                                const dp_r = try viewRowSliceF32(ref_dp_hint, r, HC * R, &.{ 1, HC, R });
+                                const ip_r = try viewRowSliceF32(ref_ip_hint, r, HC * HC, &.{ 1, HC, HC });
+                                _ = try hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                                    .down_part = dp_r,
+                                    .up_q = if (quant == .hint8) h8_up_q else h4_up_q_ref,
+                                    .up_s = h8_up_s,
+                                    .n4 = n4_r,
+                                    .inj_part = if (with_inj) ip_r else null,
+                                    .mixed = mx_r,
+                                    .inj = if (with_inj) ij_r else null,
+                                });
+                            }
+                        }
+                        enc_ref.end();
+                        _ = try cmd_ref.commitAndWait();
+                    }
+
+                    // Step 2: Compare unified L1 + L2 across EVERY row count M = 1..8 against main's 1-row oracle!
+                    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 }) |m| {
+                        const m_us: usize = @intCast(m);
+                        const mi: i32 = @intCast(m);
+                        const n_chunks = N_ROWS / m_us;
+                        const written_rows = n_chunks * m_us;
+
+                        resetGuardedBf16Val(uni_h_next, sent_bf16);
+                        resetGuardedBf16Val(uni_n4, sent_bf16);
+                        resetGuardedF32Val(uni_dp_hint, sent_f32);
+                        resetGuardedF32Val(uni_ip_hint, sent_f32);
+                        resetGuardedF32Val(uni_parts_q8, sent_f32);
+                        resetGuardedBf16Val(uni_mixed, sent_bf16);
+                        resetGuardedBf16Val(uni_inj, sent_bf16);
+
+                        var cmd_u = try ctx.beginCommandBuffer(false);
+                        defer cmd_u.release();
+                        var enc_u = try cmd_u.beginCompute();
+                        for (0..n_chunks) |ci| {
+                            const r0 = ci * m_us;
+                            const h_c = try viewRowSliceBf16(h_in_all, r0, K, &.{ mi, HC, H });
+                            const po_c = try viewRowSliceBf16(prev_out_all, r0, H, &.{ mi, H });
+                            const pi_c = try viewRowSliceBf16(prev_inj_all, r0, HC, &.{ mi, HC });
+                            const hn_c = try viewRowSliceBf16(uni_h_next, r0, K, &.{ mi, HC, H });
+                            const n4_c = try viewRowSliceBf16(uni_n4, r0, K, &.{ mi, HC, H });
+                            const dp_c = if (quant == .q8g64)
+                                try viewRowSliceF32(uni_parts_q8, r0, HC * (R + HC), &.{ mi, HC, R + HC })
+                            else
+                                try viewRowSliceF32(uni_dp_hint, r0, HC * R, &.{ mi, HC, R });
+                            const ip_c = try viewRowSliceF32(uni_ip_hint, r0, HC * HC, &.{ mi, HC, HC });
+
+                            _ = try hc.encodeHcL1Unified(ctx.dev, &ctx.pipelines, &enc_u, .{
+                                .quant = quant,
+                                .h_in = h_c,
+                                .norm_w = norm_w,
+                                .down_w = switch (quant) { .hint8 => h8_down_q, .hint4l => h4_down_w, .q8g64 => q8_down_w },
+                                .down_m = if (quant == .hint4l) h4_down_m else null,
+                                .down_s = if (quant == .q8g64) q8_down_s else h8_down_s,
+                                .down_b = if (quant == .q8g64) q8_down_b else null,
+                                .inj_w = if (with_inj) (if (quant == .q8g64) q8_inj_w else h8_inj_w) else null,
+                                .inj_s = if (with_inj and quant == .q8g64) q8_inj_s else null,
+                                .inj_b = if (with_inj and quant == .q8g64) q8_inj_b else null,
+                                .prev_out = if (with_write) po_c else null,
+                                .prev_inj = if (with_write) pi_c else null,
+                                .h_next = if (with_write) hn_c else null,
+                                .n4_out = n4_c,
+                                .down_part = dp_c,
+                                .inj_part = if (quant == .q8g64) null else ip_c,
+                            });
+                        }
+                        enc_u.memoryBarrierBuffers();
+                        for (0..n_chunks) |ci| {
+                            const r0 = ci * m_us;
+                            const n4_c = try viewRowSliceBf16(uni_n4, r0, K, &.{ mi, HC, H });
+                            const mx_c = try viewRowSliceBf16(uni_mixed, r0, H, &.{ mi, H });
+                            const ij_c = try viewRowSliceBf16(uni_inj, r0, HC, &.{ mi, HC });
+                            const dp_c = if (quant == .q8g64)
+                                try viewRowSliceF32(uni_parts_q8, r0, HC * (R + HC), &.{ mi, HC, R + HC })
+                            else
+                                try viewRowSliceF32(uni_dp_hint, r0, HC * R, &.{ mi, HC, R });
+                            const ip_c = try viewRowSliceF32(uni_ip_hint, r0, HC * HC, &.{ mi, HC, HC });
+
+                            _ = try hc.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc_u, .{
+                                .quant = quant,
+                                .down_part = dp_c,
+                                .up_w = switch (quant) { .hint8 => h8_up_q, .hint4l => h4_up_w, .q8g64 => q8_up_w },
+                                .up_m = if (quant == .hint4l) h4_up_m else null,
+                                .up_s = if (quant == .q8g64) q8_up_s else h8_up_s,
+                                .up_b = if (quant == .q8g64) q8_up_b else null,
+                                .n4 = n4_c,
+                                .inj_part = if (with_inj and quant != .q8g64) ip_c else null,
+                                .mixed = mx_c,
+                                .inj = if (with_inj) ij_c else null,
+                            });
+                        }
+                        enc_u.end();
+                        _ = try cmd_u.commitAndWait();
+
+                        const c_l1 = CheckCtx{ .phase = "indep-L1-vs-main-M1", .quant = quant, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "n4" };
+                        const c_l2 = CheckCtx{ .phase = "indep-L2-vs-main-M1", .quant = quant, .m = m, .with_write = with_write, .with_inj = with_inj, .output = "mixed" };
+
+                        // L1 exact 0-ULP checks + unwritten trailing rows & guard tails.
+                        if (with_write) {
+                            var chn = c_l1;
+                            chn.output = "h_next";
+                            try expectBitsEqU16(chn, uni_h_next.hostSlice(u16).?[0 .. written_rows * K], ref_h_next.hostSlice(u16).?[0 .. written_rows * K]);
+                            try checkTailAndUnwrittenBf16(chn, uni_h_next, written_rows * K, sent_bf16);
+                            grand_total_outputs += @as(u64, written_rows * K);
+                        } else {
+                            var chn = c_l1;
+                            chn.output = "h_next_unwritten";
+                            try checkTailAndUnwrittenBf16(chn, uni_h_next, 0, sent_bf16);
+                        }
+                        try expectBitsEqU16(c_l1, uni_n4.hostSlice(u16).?[0 .. written_rows * K], ref_n4.hostSlice(u16).?[0 .. written_rows * K]);
+                        try checkTailAndUnwrittenBf16(c_l1, uni_n4, written_rows * K, sent_bf16);
+                        l1_n4_counts[q_idx][w_idx][i_idx][m_us - 1] += @as(u64, written_rows * K);
+                        grand_total_outputs += @as(u64, written_rows * K);
+
+                        if (quant == .q8g64) {
+                            var cpt = c_l1;
+                            cpt.output = "parts";
+                            try verifyAffinePartsExactAndUnwritten(cpt, uni_parts_q8, ref_parts_q8, written_rows, with_inj, sent_f32);
+                            const dp_n: u64 = @as(u64, written_rows * HC * (if (with_inj) R + HC else R));
+                            l1_dp_counts[q_idx][w_idx][i_idx][m_us - 1] += dp_n;
+                            grand_total_outputs += dp_n;
+                        } else {
+                            var cdp = c_l1;
+                            cdp.output = "down_part";
+                            try expectBitsEqU32(cdp, uni_dp_hint.hostSlice(u32).?[0 .. written_rows * HC * R], ref_dp_hint.hostSlice(u32).?[0 .. written_rows * HC * R]);
+                            try checkTailAndUnwrittenF32(cdp, uni_dp_hint, written_rows * HC * R, sent_f32);
+                            const dp_n: u64 = @as(u64, written_rows * HC * R);
+                            l1_dp_counts[q_idx][w_idx][i_idx][m_us - 1] += dp_n;
+                            grand_total_outputs += dp_n;
+
+                            var cip = c_l1;
+                            cip.output = "inj_part";
+                            try expectBitsEqU32(cip, uni_ip_hint.hostSlice(u32).?[0 .. written_rows * HC * HC], ref_ip_hint.hostSlice(u32).?[0 .. written_rows * HC * HC]);
+                            try checkTailAndUnwrittenF32(cip, uni_ip_hint, written_rows * HC * HC, sent_f32);
+                            grand_total_outputs += @as(u64, written_rows * HC * HC);
+                        }
+
+                        // L2 exact 0-ULP checks + unwritten trailing rows & guard tails.
+                        try expectBitsEqU16(c_l2, uni_mixed.hostSlice(u16).?[0 .. written_rows * H], ref_mixed.hostSlice(u16).?[0 .. written_rows * H]);
+                        try checkTailAndUnwrittenBf16(c_l2, uni_mixed, written_rows * H, sent_bf16);
+                        l2_mx_counts[q_idx][w_idx][i_idx][m_us - 1] += @as(u64, written_rows * H);
+                        grand_total_outputs += @as(u64, written_rows * H);
+
+                        if (with_inj) {
+                            var cij = c_l2;
+                            cij.output = "inj";
+                            try expectBitsEqU16(cij, uni_inj.hostSlice(u16).?[0 .. written_rows * HC], ref_inj.hostSlice(u16).?[0 .. written_rows * HC]);
+                            try checkTailAndUnwrittenBf16(cij, uni_inj, written_rows * HC, sent_bf16);
+                            grand_total_outputs += @as(u64, written_rows * HC);
+                        } else {
+                            var cij = c_l2;
+                            cij.output = "inj_unwritten";
+                            try checkTailAndUnwrittenBf16(cij, uni_inj, 0, sent_bf16);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fail-closed depth proof: EVERY single (pack, write, inj, M in 1..8) case compared >= 1,000,000
+    // outputs on L1 n4, L1 down_part/parts, AND L2 mixed!
+    var min_l1_n4: u64 = std.math.maxInt(u64);
+    var min_l1_dp: u64 = std.math.maxInt(u64);
+    var min_l2_mx: u64 = std.math.maxInt(u64);
+    for (0..3) |q_idx| {
+        for (0..2) |w_idx| {
+            for (0..2) |i_idx| {
+                for (0..MAX_M) |m_idx| {
+                    const n4c = l1_n4_counts[q_idx][w_idx][i_idx][m_idx];
+                    const dpc = l1_dp_counts[q_idx][w_idx][i_idx][m_idx];
+                    const mxc = l2_mx_counts[q_idx][w_idx][i_idx][m_idx];
+                    try std.testing.expect(n4c >= MIN_DENSE_OUTPUTS);
+                    try std.testing.expect(dpc >= MIN_DENSE_OUTPUTS);
+                    try std.testing.expect(mxc >= MIN_DENSE_OUTPUTS);
+                    if (n4c < min_l1_n4) min_l1_n4 = n4c;
+                    if (dpc < min_l1_dp) min_l1_dp = dpc;
+                    if (mxc < min_l2_mx) min_l2_mx = mxc;
+                }
+            }
+        }
+    }
+    std.debug.print(
+        "[HC-UNIFIED-INDEP] PASS 96x(L1+L2)=192 cases vs main M=1 decode (0 diffs, 0 OOB): min_case_outputs L1.n4={d} L1.down_part={d} L2.mixed={d} grand_total={d}\n",
+        .{ min_l1_n4, min_l1_dp, min_l2_mx, grand_total_outputs },
+    );
+}
+
+fn countOverlapping(haystack: []const u8, needle: []const u8) usize {
+    if (needle.len == 0 or needle.len > haystack.len) return 0;
+    var hits: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, pos, needle)) |found| {
+        hits += 1;
+        pos = found + 1;
+    }
+    return hits;
+}
+
+fn applyUniqueMslPatch(
+    allocator: std.mem.Allocator,
+    msl_source: []const u8,
+    name: []const u8,
+    needle: []const u8,
+    replacement: []const u8,
+) ![]u8 {
+    if (needle.len == 0) return error.EmptyMutantNeedle;
+    if (std.mem.eql(u8, needle, replacement)) return error.MutantNoOpReplacement;
+    const hits = countOverlapping(msl_source, needle);
+    if (hits != 1) {
+        std.debug.print("[HC-MUTANT {s}] FAIL: needle matched {d} times (must be 1)\n", .{ name, hits });
+        return if (hits == 0) error.MutantNeedleNotFound else error.MutantNeedleAmbiguous;
+    }
+    const pos = std.mem.indexOf(u8, msl_source, needle).?;
+    const out = try allocator.alloc(u8, msl_source.len - needle.len + replacement.len);
+    @memcpy(out[0..pos], msl_source[0..pos]);
+    @memcpy(out[pos .. pos + replacement.len], replacement);
+    @memcpy(out[pos + replacement.len ..], msl_source[pos + needle.len ..]);
+    return out;
+}
+
+fn countStrictKillsU16(ref: []const u16, mut: []const u16, sentinel: u16) usize {
+    var kills: usize = 0;
+    for (ref, mut) |a, b| {
+        if (b != sentinel and a != b) kills += 1;
+    }
+    return kills;
+}
+
+fn countStrictKillsU32(ref: []const u32, mut: []const u32, sentinel: u32) usize {
+    var kills: usize = 0;
+    for (ref, mut) |a, b| {
+        if (b != sentinel and a != b) kills += 1;
+    }
+    return kills;
+}
+
+const HcShaderMutant = struct {
+    name: []const u8,
+    needle: []const u8,
+    replacement: []const u8,
+    // Expected kills mask (bit 0 = h_next/mixed, bit 1 = n4/inj, bit 2 = down_part/parts, bit 3 = inj_part)
+    expect_killed_mask: u4,
+    // Expected unchanged mask (must remain 0-ULP identical to reference)
+    expect_unchanged_mask: u4,
+};
+
+fn l1BundleFor(quant: hc.HcQuant, with_write: bool, with_inj: bool) qs.KernelBundle {
+    for (hc.hc_unified.L1_TABLE) |row| {
+        if (row.quant == quant and row.with_write == with_write and row.with_inj == with_inj) return row.bundle;
+    }
+    unreachable;
+}
+
+fn l2BundleFor(quant: hc.HcQuant, with_inj: bool) qs.KernelBundle {
+    for (hc.hc_unified.L2_TABLE) |row| {
+        if (row.quant == quant and row.with_inj == with_inj) return row.bundle;
+    }
+    unreachable;
+}
+
+test "gpu-hc-unified-parity: compiled GPU shader mutants across all 3 packs (L1 & L2, all schedules, dual-sentinel positive control)" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const h_in_full = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16);
+    const norm_w = try arena.allocTensor(&.{ HC, H }, .bfloat16);
+    const prev_out_full = try arena.allocTensor(&.{ MAX_M, H }, .bfloat16);
+    const prev_inj_full = try arena.allocTensor(&.{ MAX_M, HC }, .bfloat16);
+    plantEdgeRows(h_in_full.hostSlice(u16).?, prev_out_full.hostSlice(u16).?, prev_inj_full.hostSlice(u16).?, MAX_M, 0xD0000);
+    fillBf16(norm_w.hostSlice(u16).?, 0xD0001, 1.0);
+
+    const h8_down_q = try arena.allocTensor(&.{ R, K }, .int8);
+    const h8_down_s = try arena.allocTensor(&.{ K / 256, R }, .float32);
+    const h8_up_q = try arena.allocTensor(&.{ H, HC, R }, .int8);
+    const h8_up_s = try arena.allocTensor(&.{ H, HC }, .float32);
+    const h8_inj_w = try arena.allocTensor(&.{ K, HC }, .bfloat16);
+    fillI8(h8_down_q.hostSlice(i8).?, 0xD1001);
+    fillF32(h8_down_s.hostSlice(f32).?, 0xD1002, 0.0005);
+    fillI8(h8_up_q.hostSlice(i8).?, 0xD1003);
+    fillF32(h8_up_s.hostSlice(f32).?, 0xD1004, 0.0025);
+    fillBf16(h8_inj_w.hostSlice(u16).?, 0xD1005, 0.05);
+
+    const h4_down_w = try arena.allocTensor(&.{ R, K / 2 }, .uint8);
+    const h4_down_m = try arena.allocTensor(&.{ R, K / 256 }, .uint64);
+    const h4_down_q_ref = try arena.allocTensor(&.{ R, K }, .int8);
+    const h4_up_w = try arena.allocTensor(&.{ H, HC, R / 2 }, .uint8);
+    const h4_up_m = try arena.allocTensor(&.{ H, HC }, .uint64);
+    const h4_up_q_ref = try arena.allocTensor(&.{ H, HC, R }, .int8);
+    fillU8(h4_down_w.hostSlice(u8).?, 0xD2001);
+    fillU64(h4_down_m.hostSlice(u64).?, 0xD2002);
+    unpackHint4lRowsToI8(h4_down_w.hostSlice(u8).?, h4_down_m.hostSlice(u64).?, h4_down_q_ref.hostSlice(i8).?, R, K);
+    fillU8(h4_up_w.hostSlice(u8).?, 0xD2003);
+    fillU64(h4_up_m.hostSlice(u64).?, 0xD2004);
+    unpackHint4lRowsToI8(h4_up_w.hostSlice(u8).?, h4_up_m.hostSlice(u64).?, h4_up_q_ref.hostSlice(i8).?, H * HC, R);
+
+    const q8_down_w = try arena.allocTensor(&.{ R, K / 4 }, .uint32);
+    const q8_down_s = try arena.allocTensor(&.{ R, K / 64 }, .bfloat16);
+    const q8_down_b = try arena.allocTensor(&.{ R, K / 64 }, .bfloat16);
+    const q8_inj_w = try arena.allocTensor(&.{ HC, K / 4 }, .uint32);
+    const q8_inj_s = try arena.allocTensor(&.{ HC, K / 64 }, .bfloat16);
+    const q8_inj_b = try arena.allocTensor(&.{ HC, K / 64 }, .bfloat16);
+    const q8_up_w = try arena.allocTensor(&.{ K, R / 4 }, .uint32);
+    const q8_up_s = try arena.allocTensor(&.{ K, R / 64 }, .bfloat16);
+    const q8_up_b = try arena.allocTensor(&.{ K, R / 64 }, .bfloat16);
+    fillU32(q8_down_w.hostSlice(u32).?, 0xD3001);
+    fillBf16(q8_down_s.hostSlice(u16).?, 0xD3002, 0.002);
+    fillBf16BiasCentered(q8_down_b.hostSlice(u16).?, q8_down_s.hostSlice(u16).?, 0xD3003, 0.0005);
+    fillU32(q8_inj_w.hostSlice(u32).?, 0xD3004);
+    fillBf16(q8_inj_s.hostSlice(u16).?, 0xD3005, 0.002);
+    fillBf16BiasCentered(q8_inj_b.hostSlice(u16).?, q8_inj_s.hostSlice(u16).?, 0xD3006, 0.0005);
+    fillU32(q8_up_w.hostSlice(u32).?, 0xD3007);
+    fillBf16(q8_up_s.hostSlice(u16).?, 0xD3008, 0.002);
+    fillBf16BiasCentered(q8_up_b.hostSlice(u16).?, q8_up_s.hostSlice(u16).?, 0xD3009, 0.0005);
+
+    const ref_hn = try allocGuardedBf16(&arena, &.{ MAX_M, HC, H });
+    const ref_n4 = try allocGuardedBf16(&arena, &.{ MAX_M, HC, H });
+    const ref_dp = try allocGuardedF32(&arena, &.{ MAX_M, HC, R });
+    const ref_ip = try allocGuardedF32(&arena, &.{ MAX_M, HC, HC });
+    const ref_pt = try allocGuardedF32(&arena, &.{ MAX_M, HC, R + HC });
+    const ref_mx = try allocGuardedBf16(&arena, &.{ MAX_M, H });
+    const ref_ij = try allocGuardedBf16(&arena, &.{ MAX_M, HC });
+
+    const mut_hn = try allocGuardedBf16(&arena, &.{ MAX_M, HC, H });
+    const mut_n4 = try allocGuardedBf16(&arena, &.{ MAX_M, HC, H });
+    const mut_dp = try allocGuardedF32(&arena, &.{ MAX_M, HC, R });
+    const mut_ip = try allocGuardedF32(&arena, &.{ MAX_M, HC, HC });
+    const mut_pt = try allocGuardedF32(&arena, &.{ MAX_M, HC, R + HC });
+    const mut_mx = try allocGuardedBf16(&arena, &.{ MAX_M, H });
+    const mut_ij = try allocGuardedBf16(&arena, &.{ MAX_M, HC });
+
+    const L1Suite = struct { quant: hc.HcQuant, m: u32, mutants: []const HcShaderMutant };
+    const l1_hint8_mutants = [_]HcShaderMutant{
+        .{
+            .name = "l1_hint8_wrong_write_round",
+            .needle = "const bfloat bf0 = bfloat(float(h0[r]) + float(p0[r]) * inj_s);",
+            .replacement = "const bfloat bf0 = bfloat(float(h0[r]) + float(bfloat(float(p0[r]) * inj_s)));",
+            .expect_killed_mask = 0b1111, // h_next, n4, down_part, inj_part
+            .expect_unchanged_mask = 0b0000,
+        },
+        .{
+            .name = "l1_hint8_drop_norm_bf16_round",
+            .needle = "const bfloat bf0 = bfloat(float(bfloat(float(x0[0]) * inv_rms)) * float(nw0[0]));",
+            .replacement = "const bfloat bf0 = bfloat(float(x0[0]) * inv_rms * float(nw0[0]));",
+            .expect_killed_mask = 0b0100, // down_part
+            .expect_unchanged_mask = 0b1011, // h_next, n4, inj_part
+        },
+        .{
+            .name = "l1_hint8_fwht_bfly_swap",
+            .needle = "a = p + q;\n        b = p - q;",
+            .replacement = "a = p - q;\n        b = p + q;",
+            .expect_killed_mask = 0b0100, // down_part
+            .expect_unchanged_mask = 0b1011, // h_next, n4, inj_part
+        },
+        .{
+            .name = "l1_hint8_drop_inj_fma",
+            .needle = "ia = metal::fma(float4(float(out0[0])), float4(as_type<metal::vec<bfloat, 4>>(ic.iw0.xy)), ia);",
+            .replacement = "ia = metal::fma(float4(0.0f), float4(as_type<metal::vec<bfloat, 4>>(ic.iw0.xy)), ia);",
+            .expect_killed_mask = 0b1000, // inj_part
+            .expect_unchanged_mask = 0b0111, // h_next, n4, down_part
+        },
+    };
+    const l1_hint4l_mutants = [_]HcShaderMutant{
+        .{
+            .name = "l1_hint4l_bad_mscale_shift",
+            .needle = "const uint m_shift = sub << 2u;",
+            .replacement = "const uint m_shift = sub << 1u;",
+            .expect_killed_mask = 0b0100, // down_part
+            .expect_unchanged_mask = 0b1011, // h_next, n4, inj_part
+        },
+    };
+    const l1_q8_mutants = [_]HcShaderMutant{
+        .{
+            .name = "l1_q8g64_drop_write_bf16_round",
+            .needle = "const bfloat y0 = bfloat(float(xp[t + 0u * 256u]) + float(bfloat(float(bq[t + 0u * 256u]) * g_s)));",
+            .replacement = "const bfloat y0 = bfloat(float(xp[t + 0u * 256u]) + float(bq[t + 0u * 256u]) * g_s);",
+            .expect_killed_mask = 0b0111, // h_next, xn, parts
+            .expect_unchanged_mask = 0b0000,
+        },
+        .{
+            .name = "l1_q8g64_drop_affine_bias",
+            .needle = "accum += x1.w * float(c1.w);\n        return scale * accum + sum * bias;",
+            .replacement = "accum += x1.w * float(c1.w);\n        return scale * accum;",
+            .expect_killed_mask = 0b0100, // parts
+            .expect_unchanged_mask = 0b0011, // h_next, xn
+        },
+    };
+
+    // Exercise BOTH weight-hoist and row-par / RPS schedules for L1 across all 3 packs!
+    const l1_suites = [_]L1Suite{
+        .{ .quant = .hint8, .m = 4, .mutants = &l1_hint8_mutants },  // weight-hoist (k_row_par=0)
+        .{ .quant = .hint8, .m = 5, .mutants = &l1_hint8_mutants },  // row-par (k_row_par=1)
+        .{ .quant = .hint4l, .m = 2, .mutants = &l1_hint4l_mutants }, // weight-hoist (k_row_par=0)
+        .{ .quant = .hint4l, .m = 3, .mutants = &l1_hint4l_mutants }, // row-par (k_row_par=1)
+        .{ .quant = .q8g64, .m = 2, .mutants = &l1_q8_mutants },      // k_rps=1 weight-hoist
+        .{ .quant = .q8g64, .m = 4, .mutants = &l1_q8_mutants },      // k_rps=4 multi-row
+    };
+
+    var total_l1_kills: usize = 0;
+    for (l1_suites) |suite| {
+        const m = suite.m;
+        const m_us: usize = @intCast(m);
+        const mi: i32 = @intCast(m);
+
+        // Main M=1 L1 reference across rows 0..m-1.
+        resetGuardedBf16Val(ref_hn, 0x5A5A);
+        resetGuardedBf16Val(ref_n4, 0x5A5A);
+        resetGuardedF32Val(ref_dp, 0x5A5A5A5A);
+        resetGuardedF32Val(ref_ip, 0x5A5A5A5A);
+        resetGuardedF32Val(ref_pt, 0x5A5A5A5A);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            for (0..m_us) |r| {
+                const h_r = try viewRowSliceBf16(h_in_full, r, K, &.{ 1, HC, H });
+                const po_r = try viewRowSliceBf16(prev_out_full, r, H, &.{ 1, H });
+                const pi_r = try viewRowSliceBf16(prev_inj_full, r, HC, &.{ 1, HC });
+                const hn_r = try viewRowSliceBf16(ref_hn, r, K, &.{ 1, HC, H });
+                const n4_r = try viewRowSliceBf16(ref_n4, r, K, &.{ 1, HC, H });
+                if (suite.quant == .q8g64) {
+                    const pt_r = try viewRowSliceF32(ref_pt, r, HC * (R + HC), &.{ 1, HC, R + HC });
+                    _ = try hc.encodeHcAffineQ8G64L1(ctx.dev, &ctx.pipelines, &enc, .{
+                        .h_in = h_r, .norm_w = norm_w, .down_w = q8_down_w, .down_s = q8_down_s, .down_b = q8_down_b,
+                        .inject_w = q8_inj_w, .inject_s = q8_inj_s, .inject_b = q8_inj_b,
+                        .prev_out = po_r, .prev_inj = pi_r, .h_next = hn_r, .xn = n4_r, .parts = pt_r,
+                    });
+                } else {
+                    const dp_r = try viewRowSliceF32(ref_dp, r, HC * R, &.{ 1, HC, R });
+                    const ip_r = try viewRowSliceF32(ref_ip, r, HC * HC, &.{ 1, HC, HC });
+                    _ = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
+                        .h_in = h_r, .norm_w = norm_w,
+                        .down_q = if (suite.quant == .hint8) h8_down_q else h4_down_q_ref,
+                        .down_s = h8_down_s, .inj_w = h8_inj_w,
+                        .prev_out = po_r, .prev_inj = pi_r, .h_next = hn_r, .n4 = n4_r, .down_part = dp_r, .inj_part = ip_r,
+                    });
+                }
+            }
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const bundle = l1BundleFor(suite.quant, true, true);
+        const fc = try hc.hc_unified.buildL1FnConstants(suite.quant, m);
+        const l1_spec: hc.HcL1UnifiedSpec = .{
+            .quant = suite.quant,
+            .h_in = try viewSlice(h_in_full, &.{ mi, HC, H }, .bfloat16),
+            .norm_w = norm_w,
+            .down_w = switch (suite.quant) { .hint8 => h8_down_q, .hint4l => h4_down_w, .q8g64 => q8_down_w },
+            .down_m = if (suite.quant == .hint4l) h4_down_m else null,
+            .down_s = if (suite.quant == .q8g64) q8_down_s else h8_down_s,
+            .down_b = if (suite.quant == .q8g64) q8_down_b else null,
+            .inj_w = if (suite.quant == .q8g64) q8_inj_w else h8_inj_w,
+            .inj_s = if (suite.quant == .q8g64) q8_inj_s else null,
+            .inj_b = if (suite.quant == .q8g64) q8_inj_b else null,
+            .prev_out = try viewSlice(prev_out_full, &.{ mi, H }, .bfloat16),
+            .prev_inj = try viewSlice(prev_inj_full, &.{ mi, HC }, .bfloat16),
+            .h_next = try viewSlice(mut_hn, &.{ mi, HC, H }, .bfloat16),
+            .n4_out = try viewSlice(mut_n4, &.{ mi, HC, H }, .bfloat16),
+            .down_part = if (suite.quant == .q8g64) try viewSlice(mut_pt, &.{ mi, HC, R + HC }, .float32) else try viewSlice(mut_dp, &.{ mi, HC, R }, .float32),
+            .inj_part = if (suite.quant == .q8g64) null else try viewSlice(mut_ip, &.{ mi, HC, HC }, .float32),
+        };
+
+        // Mandatory dual-sentinel unmutated positive control via content-hashed getOrCompileLangFc.
+        const ctrl_pso = try ctx.pipelines.getOrCompileLangFc(ctx.dev, .msl, bundle.msl_source.?, bundle.fn_name_z, bundle.math_mode, &fc);
+        for ([_]struct { bf: u16, f: u32 }{
+            .{ .bf = SENTINEL_BF16, .f = SENTINEL_F32 },
+            .{ .bf = SENTINEL_BF16_ALT, .f = SENTINEL_F32_ALT },
+        }) |sent| {
+            resetGuardedBf16Val(mut_hn, sent.bf);
+            resetGuardedBf16Val(mut_n4, sent.bf);
+            resetGuardedF32Val(mut_dp, sent.f);
+            resetGuardedF32Val(mut_ip, sent.f);
+            resetGuardedF32Val(mut_pt, sent.f);
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            _ = try hc.hc_unified.encodeHcL1UnifiedWithPso(&enc, ctrl_pso, l1_spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const c = CheckCtx{ .phase = "L1-mut-ctrl", .quant = suite.quant, .m = m, .with_write = true, .with_inj = true, .output = "ctrl" };
+            try expectBitsEqU16(c, mut_hn.hostSlice(u16).?[0 .. m_us * K], ref_hn.hostSlice(u16).?[0 .. m_us * K]);
+            try expectBitsEqU16(c, mut_n4.hostSlice(u16).?[0 .. m_us * K], ref_n4.hostSlice(u16).?[0 .. m_us * K]);
+            try checkTailAndUnwrittenBf16(c, mut_hn, m_us * K, sent.bf);
+            try checkTailAndUnwrittenBf16(c, mut_n4, m_us * K, sent.bf);
+            if (suite.quant == .q8g64) {
+                try expectBitsEqU32(c, mut_pt.hostSlice(u32).?[0 .. m_us * HC * (R + HC)], ref_pt.hostSlice(u32).?[0 .. m_us * HC * (R + HC)]);
+                try checkTailAndUnwrittenF32(c, mut_pt, m_us * HC * (R + HC), sent.f);
+            } else {
+                try expectBitsEqU32(c, mut_dp.hostSlice(u32).?[0 .. m_us * HC * R], ref_dp.hostSlice(u32).?[0 .. m_us * HC * R]);
+                try expectBitsEqU32(c, mut_ip.hostSlice(u32).?[0 .. m_us * HC * HC], ref_ip.hostSlice(u32).?[0 .. m_us * HC * HC]);
+                try checkTailAndUnwrittenF32(c, mut_dp, m_us * HC * R, sent.f);
+                try checkTailAndUnwrittenF32(c, mut_ip, m_us * HC * HC, sent.f);
+            }
+        }
+
+        // Compiled core-math GPU mutants for this L1 schedule.
+        for (suite.mutants) |mut| {
+            const patched = try applyUniqueMslPatch(allocator, bundle.msl_source.?, mut.name, mut.needle, mut.replacement);
+            defer allocator.free(patched);
+            const mut_pso = try ctx.pipelines.getOrCompileLangFc(ctx.dev, .msl, patched, bundle.fn_name_z, bundle.math_mode, &fc);
+
+            resetGuardedBf16Val(mut_hn, SENTINEL_BF16);
+            resetGuardedBf16Val(mut_n4, SENTINEL_BF16);
+            resetGuardedF32Val(mut_dp, SENTINEL_F32);
+            resetGuardedF32Val(mut_ip, SENTINEL_F32);
+            resetGuardedF32Val(mut_pt, SENTINEL_F32);
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            _ = try hc.hc_unified.encodeHcL1UnifiedWithPso(&enc, mut_pso, l1_spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const c = CheckCtx{ .phase = mut.name, .quant = suite.quant, .m = m, .with_write = true, .with_inj = true, .output = "guard" };
+            try checkTailAndUnwrittenBf16(c, mut_hn, m_us * K, SENTINEL_BF16);
+            try checkTailAndUnwrittenBf16(c, mut_n4, m_us * K, SENTINEL_BF16);
+            if (suite.quant == .q8g64) {
+                try checkTailAndUnwrittenF32(c, mut_pt, m_us * HC * (R + HC), SENTINEL_F32);
+            } else {
+                try checkTailAndUnwrittenF32(c, mut_dp, m_us * HC * R, SENTINEL_F32);
+                try checkTailAndUnwrittenF32(c, mut_ip, m_us * HC * HC, SENTINEL_F32);
+            }
+
+            const k_hn = countStrictKillsU16(ref_hn.hostSlice(u16).?[0 .. m_us * K], mut_hn.hostSlice(u16).?[0 .. m_us * K], SENTINEL_BF16);
+            const k_n4 = countStrictKillsU16(ref_n4.hostSlice(u16).?[0 .. m_us * K], mut_n4.hostSlice(u16).?[0 .. m_us * K], SENTINEL_BF16);
+            const k_dp = if (suite.quant == .q8g64)
+                countStrictKillsU32(ref_pt.hostSlice(u32).?[0 .. m_us * HC * (R + HC)], mut_pt.hostSlice(u32).?[0 .. m_us * HC * (R + HC)], SENTINEL_F32)
+            else
+                countStrictKillsU32(ref_dp.hostSlice(u32).?[0 .. m_us * HC * R], mut_dp.hostSlice(u32).?[0 .. m_us * HC * R], SENTINEL_F32);
+            const k_ip = if (suite.quant == .q8g64) 0 else countStrictKillsU32(ref_ip.hostSlice(u32).?[0 .. m_us * HC * HC], mut_ip.hostSlice(u32).?[0 .. m_us * HC * HC], SENTINEL_F32);
+
+            const kills = [4]usize{ k_hn, k_n4, k_dp, k_ip };
+            for (0..4) |bi| {
+                const bit = @as(u4, 1) << @intCast(bi);
+                if ((mut.expect_killed_mask & bit) != 0 and kills[bi] == 0) {
+                    std.debug.print("FAIL [HC-MUTANT {s}] pack={s} M={d}: output slot {d} had 0 strict kills\n", .{ mut.name, @tagName(suite.quant), m, bi });
+                    return error.MutantSurvived;
+                }
+                if ((mut.expect_unchanged_mask & bit) != 0 and kills[bi] != 0) {
+                    std.debug.print("FAIL [HC-MUTANT {s}] pack={s} M={d}: expected-unchanged output slot {d} had {d} diffs\n", .{ mut.name, @tagName(suite.quant), m, bi, kills[bi] });
+                    return error.UnexpectedMutantSideEffect;
+                }
+            }
+            total_l1_kills += 1;
+        }
+    }
+
+    // ── L2 Shader Mutants across all 3 packs & both schedule regimes ──
+    const L2Suite = struct { quant: hc.HcQuant, m: u32, mutants: []const HcShaderMutant };
+    const l2_hint8_mutants = [_]HcShaderMutant{
+        .{
+            .name = "l2_hint8_silu_sign_flip",
+            .needle = "const float sw0 = a0 / (1.0f + metal::fast::exp(-a0));",
+            .replacement = "const float sw0 = a0 / (1.0f + metal::fast::exp(a0));",
+            .expect_killed_mask = 0b0001, // mixed
+            .expect_unchanged_mask = 0b0010, // inj
+        },
+        .{
+            .name = "l2_hint8_wrong_mixed_scale",
+            .needle = "Store::storeMixed(b, (r_), j, bfloat(mv_ * 0.25f));",
+            .replacement = "Store::storeMixed(b, (r_), j, bfloat(mv_ * 0.5f));",
+            .expect_killed_mask = 0b0001, // mixed
+            .expect_unchanged_mask = 0b0010, // inj
+        },
+        .{
+            .name = "l2_hint8_inj_sigmoid_sign_flip",
+            .needle = "Store::storeInj(b, m_row, o, bfloat(2.0f / (1.0f + metal::fast::exp(-raw_bf))));",
+            .replacement = "Store::storeInj(b, m_row, o, bfloat(2.0f / (1.0f + metal::fast::exp(raw_bf))));",
+            .expect_killed_mask = 0b0010, // inj
+            .expect_unchanged_mask = 0b0001, // mixed
+        },
+    };
+    const l2_hint4l_mutants = [_]HcShaderMutant{
+        .{
+            .name = "l2_hint4l_bad_jhs_mscale_shift",
+            .needle = "wv1 = HcUnifiedHint4lG16::unpackChunk16(pw2[1], uint((m64 >> (base_shift +  4u)) & 0xFu));",
+            .replacement = "wv1 = HcUnifiedHint4lG16::unpackChunk16(pw2[1], uint((m64 >> (base_shift +  0u)) & 0xFu));",
+            .expect_killed_mask = 0b0001, // mixed
+            .expect_unchanged_mask = 0b0010, // inj
+        },
+    };
+    const l2_q8_mutants = [_]HcShaderMutant{
+        .{
+            .name = "l2_q8g64_drop_inv_hc",
+            .needle = "const float v = Decoder::sumPart(b, r, tid) * inv_hc;",
+            .replacement = "const float v = Decoder::sumPart(b, r, tid);",
+            .expect_killed_mask = 0b0001, // mixed
+            .expect_unchanged_mask = 0b0010, // inj
+        },
+        .{
+            .name = "l2_q8g64_drop_up_bias",
+            .needle = "accum += x1.w * float(c1.w);\n        return sc * accum + sum * bi;",
+            .replacement = "accum += x1.w * float(c1.w);\n        return sc * accum;",
+            .expect_killed_mask = 0b0001, // mixed
+            .expect_unchanged_mask = 0b0010, // inj
+        },
+        .{
+            .name = "l2_q8g64_wrong_inj_scale",
+            .needle = "injv = bfloat(2.0f / (1.0f + metal::exp(-v)));",
+            .replacement = "injv = bfloat(1.0f / (1.0f + metal::exp(-v)));",
+            .expect_killed_mask = 0b0010, // inj
+            .expect_unchanged_mask = 0b0001, // mixed
+        },
+    };
+
+    const l2_suites = [_]L2Suite{
+        .{ .quant = .hint8, .m = 4, .mutants = &l2_hint8_mutants },  // pre-barrier n4 prefetch (k_rows<=4)
+        .{ .quant = .hint8, .m = 8, .mutants = &l2_hint8_mutants },  // on-demand n4 (k_rows>4)
+        .{ .quant = .hint4l, .m = 8, .mutants = &l2_hint4l_mutants }, // HINT4L JHS unpack
+        .{ .quant = .q8g64, .m = 1, .mutants = &l2_q8_mutants },      // NO=32
+        .{ .quant = .q8g64, .m = 4, .mutants = &l2_q8_mutants },      // NO=128
+    };
+
+    var total_l2_kills: usize = 0;
+    for (l2_suites) |suite| {
+        const m = suite.m;
+        const m_us: usize = @intCast(m);
+        const mi: i32 = @intCast(m);
+
+        // Produce clean L1 inputs & main M=1 L2 reference across rows 0..m-1.
+        resetGuardedBf16Val(ref_mx, 0x5A5A);
+        resetGuardedBf16Val(ref_ij, 0x5A5A);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            for (0..m_us) |r| {
+                const h_r = try viewRowSliceBf16(h_in_full, r, K, &.{ 1, HC, H });
+                const n4_r = try viewRowSliceBf16(ref_n4, r, K, &.{ 1, HC, H });
+                if (suite.quant == .q8g64) {
+                    const pt_r = try viewRowSliceF32(ref_pt, r, HC * (R + HC), &.{ 1, HC, R + HC });
+                    _ = try hc.encodeHcAffineQ8G64L1(ctx.dev, &ctx.pipelines, &enc, .{
+                        .h_in = h_r, .norm_w = norm_w, .down_w = q8_down_w, .down_s = q8_down_s, .down_b = q8_down_b,
+                        .inject_w = q8_inj_w, .inject_s = q8_inj_s, .inject_b = q8_inj_b,
+                        .xn = n4_r, .parts = pt_r,
+                    });
+                } else {
+                    const dp_r = try viewRowSliceF32(ref_dp, r, HC * R, &.{ 1, HC, R });
+                    const ip_r = try viewRowSliceF32(ref_ip, r, HC * HC, &.{ 1, HC, HC });
+                    _ = try hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
+                        .h_in = h_r, .norm_w = norm_w,
+                        .down_q = if (suite.quant == .hint8) h8_down_q else h4_down_q_ref,
+                        .down_s = h8_down_s, .inj_w = h8_inj_w,
+                        .n4 = n4_r, .down_part = dp_r, .inj_part = ip_r,
+                    });
+                }
+            }
+            enc.memoryBarrierBuffers();
+            for (0..m_us) |r| {
+                const n4_r = try viewRowSliceBf16(ref_n4, r, K, &.{ 1, HC, H });
+                const mx_r = try viewRowSliceBf16(ref_mx, r, H, &.{ 1, H });
+                const ij_r = try viewRowSliceBf16(ref_ij, r, HC, &.{ 1, HC });
+                if (suite.quant == .q8g64) {
+                    const pt_r = try viewRowSliceF32(ref_pt, r, HC * (R + HC), &.{ 1, HC, R + HC });
+                    _ = try hc.encodeHcAffineQ8G64L2(ctx.dev, &ctx.pipelines, &enc, .{
+                        .xn = n4_r, .parts = pt_r, .up_w = q8_up_w, .up_s = q8_up_s, .up_b = q8_up_b,
+                        .mixed = mx_r, .inj = ij_r,
+                    });
+                } else {
+                    const dp_r = try viewRowSliceF32(ref_dp, r, HC * R, &.{ 1, HC, R });
+                    const ip_r = try viewRowSliceF32(ref_ip, r, HC * HC, &.{ 1, HC, HC });
+                    _ = try hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, .{
+                        .down_part = dp_r,
+                        .up_q = if (suite.quant == .hint8) h8_up_q else h4_up_q_ref,
+                        .up_s = h8_up_s, .n4 = n4_r, .inj_part = ip_r, .mixed = mx_r, .inj = ij_r,
+                    });
+                }
+            }
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const bundle = l2BundleFor(suite.quant, true);
+        const fc = try hc.hc_unified.buildL2FnConstants(suite.quant, m);
+        const l2_spec: hc.HcL2UnifiedSpec = .{
+            .quant = suite.quant,
+            .down_part = if (suite.quant == .q8g64) try viewSlice(ref_pt, &.{ mi, HC, R + HC }, .float32) else try viewSlice(ref_dp, &.{ mi, HC, R }, .float32),
+            .up_w = switch (suite.quant) { .hint8 => h8_up_q, .hint4l => h4_up_w, .q8g64 => q8_up_w },
+            .up_m = if (suite.quant == .hint4l) h4_up_m else null,
+            .up_s = if (suite.quant == .q8g64) q8_up_s else h8_up_s,
+            .up_b = if (suite.quant == .q8g64) q8_up_b else null,
+            .n4 = try viewSlice(ref_n4, &.{ mi, HC, H }, .bfloat16),
+            .inj_part = if (suite.quant == .q8g64) null else try viewSlice(ref_ip, &.{ mi, HC, HC }, .float32),
+            .mixed = try viewSlice(mut_mx, &.{ mi, H }, .bfloat16),
+            .inj = try viewSlice(mut_ij, &.{ mi, HC }, .bfloat16),
+        };
+
+        // Mandatory dual-sentinel unmutated positive control via content-hashed getOrCompileLangFc.
+        const ctrl_pso = try ctx.pipelines.getOrCompileLangFc(ctx.dev, .msl, bundle.msl_source.?, bundle.fn_name_z, bundle.math_mode, &fc);
+        for ([_]u16{ SENTINEL_BF16, SENTINEL_BF16_ALT }) |sent_bf| {
+            resetGuardedBf16Val(mut_mx, sent_bf);
+            resetGuardedBf16Val(mut_ij, sent_bf);
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            _ = try hc.hc_unified.encodeHcL2UnifiedWithPso(&enc, ctrl_pso, l2_spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const c = CheckCtx{ .phase = "L2-mut-ctrl", .quant = suite.quant, .m = m, .with_write = false, .with_inj = true, .output = "ctrl" };
+            try expectBitsEqU16(c, mut_mx.hostSlice(u16).?[0 .. m_us * H], ref_mx.hostSlice(u16).?[0 .. m_us * H]);
+            try expectBitsEqU16(c, mut_ij.hostSlice(u16).?[0 .. m_us * HC], ref_ij.hostSlice(u16).?[0 .. m_us * HC]);
+            try checkTailAndUnwrittenBf16(c, mut_mx, m_us * H, sent_bf);
+            try checkTailAndUnwrittenBf16(c, mut_ij, m_us * HC, sent_bf);
+        }
+
+        for (suite.mutants) |mut| {
+            const patched = try applyUniqueMslPatch(allocator, bundle.msl_source.?, mut.name, mut.needle, mut.replacement);
+            defer allocator.free(patched);
+            const mut_pso = try ctx.pipelines.getOrCompileLangFc(ctx.dev, .msl, patched, bundle.fn_name_z, bundle.math_mode, &fc);
+
+            resetGuardedBf16Val(mut_mx, SENTINEL_BF16);
+            resetGuardedBf16Val(mut_ij, SENTINEL_BF16);
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            _ = try hc.hc_unified.encodeHcL2UnifiedWithPso(&enc, mut_pso, l2_spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const c = CheckCtx{ .phase = mut.name, .quant = suite.quant, .m = m, .with_write = false, .with_inj = true, .output = "guard" };
+            try checkTailAndUnwrittenBf16(c, mut_mx, m_us * H, SENTINEL_BF16);
+            try checkTailAndUnwrittenBf16(c, mut_ij, m_us * HC, SENTINEL_BF16);
+
+            const k_mx = countStrictKillsU16(ref_mx.hostSlice(u16).?[0 .. m_us * H], mut_mx.hostSlice(u16).?[0 .. m_us * H], SENTINEL_BF16);
+            const k_ij = countStrictKillsU16(ref_ij.hostSlice(u16).?[0 .. m_us * HC], mut_ij.hostSlice(u16).?[0 .. m_us * HC], SENTINEL_BF16);
+            const kills = [2]usize{ k_mx, k_ij };
+            for (0..2) |bi| {
+                const bit = @as(u4, 1) << @intCast(bi);
+                if ((mut.expect_killed_mask & bit) != 0 and kills[bi] == 0) {
+                    std.debug.print("FAIL [HC-MUTANT {s}] pack={s} M={d}: L2 output slot {d} had 0 strict kills\n", .{ mut.name, @tagName(suite.quant), m, bi });
+                    return error.MutantSurvived;
+                }
+                if ((mut.expect_unchanged_mask & bit) != 0 and kills[bi] != 0) {
+                    std.debug.print("FAIL [HC-MUTANT {s}] pack={s} M={d}: L2 expected-unchanged slot {d} had {d} diffs\n", .{ mut.name, @tagName(suite.quant), m, bi, kills[bi] });
+                    return error.UnexpectedMutantSideEffect;
+                }
+            }
+            total_l2_kills += 1;
+        }
+    }
+
+    std.debug.print(
+        "[HC-UNIFIED-MUTANTS] PASS {d} L1 + {d} L2 = {d} compiled GPU shader mutants killed across HINT8, HINT4L, and oQ4e (dual-sentinel positive control 0-ULP)\n",
+        .{ total_l1_kills, total_l2_kills, total_l1_kills + total_l2_kills },
+    );
+}
