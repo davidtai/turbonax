@@ -58,6 +58,39 @@ static QS_DEVICE QS_FORCEINLINE uint4 tnx_hint4l_g16_unpack_chunk16(uint2 pw, ui
     return uint4(p0, p1, p2, p3);
 }
 
+/// Decodes 4 packed 4-bit weights (`w16`, bits `0..15`) from HINT4L-G16 LUT row `m4` (`0..15`)
+/// into 4 packed `int8_t` bytes in a `uint32_t`.
+static QS_DEVICE QS_FORCEINLINE uint tnx_hint4l_g16_decode4(uint m4, uint w16) {
+    const constant int8_t* lut = ::TNX_HINT4_LUT_G16_I8 + (m4 << 4);
+    return uint(uchar(lut[w16 & 0xFu])) |
+           (uint(uchar(lut[(w16 >> 4) & 0xFu])) << 8) |
+           (uint(uchar(lut[(w16 >> 8) & 0xFu])) << 16) |
+           (uint(uchar(lut[(w16 >> 12) & 0xFu])) << 24);
+}
+
+/// 4-shuffle (`XOR 8` + `XOR 1`) register-direct transpose of 4 coalesced `uint4` loads
+/// (`64 B = 128` 4-bit weights = 4 `BK=32` slices) across the 4 lanes sharing `fm`.
+static QS_DEVICE QS_FORCEINLINE uint4 tnx_hint4l_regdir_transpose4(uint4 pw, bool b3, bool b0) {
+    const uint ex_lo = metal::simd_shuffle_xor(b3 ? pw.x : pw.y, ushort(8));
+    const uint ex_hi = metal::simd_shuffle_xor(b3 ? pw.z : pw.w, ushort(8));
+    const uint p01_lo = b3 ? ex_lo : pw.x;
+    const uint p01_hi = b3 ? ex_hi : pw.z;
+    const uint p23_lo = b3 ? pw.y : ex_lo;
+    const uint p23_hi = b3 ? pw.w : ex_hi;
+    const uint own01 = b0 ? ((p01_lo >> 16) | (p01_hi & 0xFFFF0000u))
+                          : ((p01_lo & 0xFFFFu) | (p01_hi << 16));
+    const uint snd01 = b0 ? ((p01_lo & 0xFFFFu) | (p01_hi << 16))
+                          : ((p01_lo >> 16) | (p01_hi & 0xFFFF0000u));
+    const uint rcv01 = metal::simd_shuffle_xor(snd01, ushort(1));
+    const uint own23 = b0 ? ((p23_lo >> 16) | (p23_hi & 0xFFFF0000u))
+                          : ((p23_lo & 0xFFFFu) | (p23_hi << 16));
+    const uint snd23 = b0 ? ((p23_lo & 0xFFFFu) | (p23_hi << 16))
+                          : ((p23_lo >> 16) | (p23_hi & 0xFFFF0000u));
+    const uint rcv23 = metal::simd_shuffle_xor(snd23, ushort(1));
+    return uint4(b0 ? rcv01 : own01, b0 ? own01 : rcv01,
+                 b0 ? rcv23 : own23, b0 ? own23 : rcv23);
+}
+
 } // namespace qs_hooks
 #endif
 
