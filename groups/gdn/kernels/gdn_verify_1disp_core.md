@@ -100,5 +100,5 @@ The launch has four stages. Stage 0 runs the fused `a`/`b` dot product over `TL 
 - Alignment: `x_in`, `pk`, `pv` 16-byte; `qkv`, `conv_state`, `state_in`, `conv_w`, `z_buf`, `norm_w`, `x_rot`, `conv_in`, `conv_out`, `state_out` 8-byte; `w_ab`, `pg`, `parents` 4-byte; `a_log`, `dt_bias`, `q_scale`, `k_scale` 2-byte.
 - The store hook `GdnVerify1DispBf16Store` only writes `x_rot` via `apply`; all other outputs (`pk`, `pv`, `pg`, `conv_in`, `conv_out`, `state_out`) are written directly by the core through its `Bindings`.
 - Outputs may alias no input, and may not overlap `conv_state` or `state_in`. `z_buf` may alias `qkv`.
-- Tree mode keeps `float st[8][4]` and `vec<bfloat,4> kept[TL][8]` in private memory (`gdn_verify_1disp_core.qkh.hpp:431, 441`); the AIR lint allows 3 allocas for the six tree graphs (`tools/turbonax_air_check.zig:197-202`).
+- Tree mode keeps `float st[8][4]` and `vec<bfloat,4> kept[TL][8]` in private memory (`gdn_verify_1disp_core.qkh.hpp:431, 441`); the AIR lint allows 3 allocas for the six tree graphs (`tools/turbonax_air_check.zig:214-219`).
 - Metal only; no CUDA, HIP or RDNA 4 implementation.

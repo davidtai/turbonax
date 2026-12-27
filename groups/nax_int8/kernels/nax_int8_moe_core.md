@@ -104,7 +104,7 @@ The two `*_scatter_det5` graphs have no production caller.
 ## Tests
 
 - Turbonax: `turbonax-nax-int8 generic_dispatch: every fusion_gen symbol comes from its single-owner graphs.GRAPHS entry` and `turbonax-nax-int8 dispatch: Stage-2 scatter contracts accept y_rows = M <= ta (num_tokens) without 8x over-allocation` in `groups/nax_int8/src/generic_dispatch.zig`. These are host tests; turbonax has no GPU test of these six graphs.
-- AIR lint in `tools/turbonax_air_check.zig`: each of the six graphs has exactly two stack arrays (`STACK_ALLOCA_BUDGETS`).
+- AIR lint in `tools/turbonax_air_check.zig`: each of the six graphs may have at most two stack arrays (`STACK_ALLOCA_BUDGETS` is an upper limit; the check fails only when the count is above the budget).
 - qwen4 GPU tests: `qwen4 MoE Stage-2 DET_I32=2 vs bounded det5 overflow: >262144 Q22 overflows poison det5 with NaN while unbounded DET_I32=2 stays exact`, `qwen4 Stage 3 + #54 Decode MoE live GPU: StepScope.flushAsync + HINT4L-G16 inline-shared (M=1,2)` and `qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e (cmd_bufs==1, drains==0, CallTelemetry)` in `tests/gpu_qwen4_model_parity_test.zig`; `qwen4 #51 GPU: encodeMoeM1 generic .hint8 branch matches F64 CPU oracle` in `tests/gpu_issue51_coverage_test.zig`.
 
 ## Limits

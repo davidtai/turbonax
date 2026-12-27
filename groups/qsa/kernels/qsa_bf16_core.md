@@ -91,7 +91,7 @@ Tests:
 - `gpu-attn-nonfinite: SparseGatherSdpaPrefillCore propagates K=NaN and Q=-Inf all-scores -Inf` in `tests/gpu_attn_nonfinite_test.zig`.
 - `qsa-1m: encodeQsaScore BF16 at nb=262144 and KvStats+KvPrep256+Prefill >256K` in `tests/qsa_1m_context_gate.zig` (Part A runs the score core at `nb = 262144`).
 - qwen4: `qwen4 Step 3 live GPU: turbonax_qsa NAX INT8 prefill + split-KV decode (NS=64 & NS=65) parity vs BF16 QSA` uses the gather core as a reference (tolerance `3e-2`); `qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16 fallback paths` covers the score core.
-- `tools/turbonax_air_check.zig`: `STACK_ALLOCA_BUDGETS` allows 2 stack allocas for `qsa_gather_prefill_bf16`; the comment above that list states that `qsa_score_bf16` is held to 0. `NONFINITE_ALLOWLIST` allows 4 min/max calls in this file.
+- `tools/turbonax_air_check.zig`: `STACK_ALLOCA_BUDGETS` allows 2 stack allocas for `qsa_gather_prefill_bf16`; a comment inside that list states that `qsa_score_bf16` is held to 0. `NONFINITE_ALLOWLIST` allows 4 min/max calls in this file.
 
 ## Limits
 

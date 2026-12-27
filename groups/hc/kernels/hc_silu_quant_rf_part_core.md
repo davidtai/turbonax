@@ -59,8 +59,9 @@ The variants are inj on or off.
 | Threadgroup memory | 0 B. No barriers. |
 | Template arguments | `HcSiluQuantRfPartLoader<WithInj>`, `HcSiluQuantRfPartStore<WithInj>`. |
 | Macros | `TNX_HC_COUNT=4`. |
+| Function constants | `sk_cnt` (`makeHcSiluQuantGraph`, `groups/hc/src/graphs.zig:720`). `m_rows` stays in the params. |
 | Chips | Metal 4.0, 32-lane simdgroups. |
-| Zig function | `encodeHcSiluQuantRfPart` in `groups/hc/src/silu_quant_rf_part.zig`. |
+| Zig function | In `groups/hc/src/silu_quant_rf_part.zig`: `encodeHcSiluQuantRfPart` (`:233`, unspecialized pipeline) and `encodeHcSiluQuantRfPartFc` (`:243`, specialized pipeline; it refuses when `prewarmHcSiluQuantRfPartFc` (`:146`) has not compiled it). |
 
 `encodeHcSiluQuantRfPart` picks the bundle from `with_inj` and checks the pipeline's SIMD width and thread limit.
 

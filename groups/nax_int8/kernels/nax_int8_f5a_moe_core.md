@@ -57,12 +57,12 @@ Slot contracts come from `makeSlots`: row-segment granularity, tile `{ m = 1, n 
 
 ## Callers
 
-No caller outside tests in turbonax main 7ce97898 or qwen4 e7d3741f.
+No caller outside tests in turbonax main 9bf0231f or qwen4 e7d3741f.
 
 Tests in turbonax, `tests/gpu_f5a_gemv_moe_gate.zig`:
 - Parity: `:298` (`encodeMoeCoop`), `:345` (`encodeMoeGemv`).
-- Mutants: `:845`, `:858` (`encodeMoeCoop`, `encodeMoeCoopWithPso`), `:880`, `:895` (`encodeMoeGemv`, `encodeMoeGemvWithPso`).
-- Speed gate: `:1186` (`encodeMoeCoop`), `:1231` (`encodeMoeGemv`).
+- Mutants: `:806`, `:819` (`encodeMoeCoop`, `encodeMoeCoopWithPso`), `:841`, `:856` (`encodeMoeGemv`, `encodeMoeGemvWithPso`).
+- Speed gate: `:1112` (`encodeMoeCoop`), `:1157` (`encodeMoeGemv`).
 
 ## Exactness
 
@@ -75,10 +75,10 @@ Tests in turbonax, `tests/gpu_f5a_gemv_moe_gate.zig`:
 
 ## Tests
 
-- `gpu-f5a-parity: 1. hint8_moe modes 3 & 4 (all 3 graphs)` in `tests/gpu_f5a_gemv_moe_gate.zig`: coop at `E = 3, N = 128, K = 512` with one full and one partial tile (64 + 45 rows); GEMV at `N = 20` (column tail) for stage 1 and stage 2.
-- `gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-code mutants`: mutant 1 negates the coop scale product, mutant 2 negates the GEMV `dot_val`.
-- `gpu-f5a-abba: standard -Dmicrobench paired speed gate (14 served/model rows)`: rows `02_moe_coop_map_s2_k512_n2048_bf16`, `03_moe_gemv_s1_k2048_n1024_bf16`, `04_moe_gemv_s2_k512_n2048_bf16`.
-- `refusal-parity: family 5a nax_int8 GEMV & MoE (20 caller-backed graphs) boundary grid` in `tests/f5a_gemv_moe_refusal_test.zig`.
+- `gpu-f5a-parity: 1. hint8_moe modes 3 & 4 (all 3 graphs)` in `tests/gpu_f5a_gemv_moe_gate.zig`: it runs the 2 MoE graphs. Coop at `E = 3, N = 128, K = 512` with one full and one partial tile (64 + 45 rows); GEMV at `N = 20` (column tail) for stage 1 and stage 2.
+- `gpu-f5a-parity: 4. FnConstants.none fail-closed & 7 real compiled kernel-code mutants`: mutant 1 negates the coop scale product, mutant 2 negates the GEMV `dot_val`.
+- `gpu-f5a-abba: standard -Dmicrobench paired speed gate (13 served/model rows)`: rows `02_moe_coop_map_s2_k512_n2048_bf16`, `03_moe_gemv_s1_k2048_n1024_bf16`, `04_moe_gemv_s2_k512_n2048_bf16`.
+- `refusal-parity: family 5a nax_int8 GEMV & MoE (17 shipped graphs) boundary grid` in `tests/f5a_gemv_moe_refusal_test.zig`. `f5a-served-plan: public encode matches every #182 served speed row (shape + env)` in the same file checks that the contract refuses `mapped = false`.
 - AIR lint in `tools/turbonax_air_check.zig`: `nax_int8_f5a_moe_coop_map_bf16` has a budget of one `[32 x float]` stack array (`acc[CAP]`); `nax_int8_f5a_moe_gemv_bf16` has a budget of none. The lint fails only above the budget.
 
 ## Limits

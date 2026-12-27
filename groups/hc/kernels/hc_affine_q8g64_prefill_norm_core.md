@@ -101,9 +101,11 @@ There is no production caller in turbonax.
   per inject row. The sums reduce by `simd_sum` and then across the 16 simdgroups. The result is rounded to BF16, looked
   up in `sigtab`, and multiplied by `bfloat(2.0f)`.
 - The GPU gate checks `xn` and `h_next` 0-ULP against an unfused GPU reference: `elemwiseBroadcast(.mul)`, `elemwiseBf16(.add)`, `rmsNorm(.mlx)`, then `elemwiseBroadcast(.mul)`. It checks `inj`
-  with `verifyInjExactMidpoint` against an FP64 CPU sum: the `sigtab` index must equal the round-to-nearest-even of the
-  sum, or a neighbour when the sum lies within the stated F32 reduction error bound of the midpoint. `inj` is therefore
-  not a 0-ULP match to a GPU reference.
+  with `verifyInjExactMidpoint` against an FP64 CPU sum. The test rounds the sum twice, FP64 to F32 to BF16, to get the
+  `sigtab` index (`tests/gpu_hc_affine_prefill_gate.zig:239`). It then compares the output bits with `2 * sigtab[index]`,
+  or with the value of a neighbouring index when the sum lies within the stated F32 reduction error bound of the
+  midpoint. It compares output bits, not indices, so a different index with the same table value passes. `inj` is
+  therefore not a 0-ULP match to a GPU reference.
 
 ## Tests
 

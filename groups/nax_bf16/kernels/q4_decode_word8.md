@@ -53,9 +53,9 @@ None. `OutVecT` is a template parameter; it must be constructible from `half4`.
   - turbonax production: none. `groups/nax_bf16/src/root.zig:23`, `:24` re-export `prewarmQ4RowInvFc` and `encodeQ4RowInvFc`.
   - qwen4 production: `src/shared/fc_dispatch.zig:123`, `:124`, `:130`, `:131` in `encodeQ4RowInv`, which `src/shared/linear_dispatch.zig:250` and `:283` call from `encodeLinear`; `src/metal_executor.zig:570` (`warmModelFixedFcPipelines`, prewarm).
   - qwen4 `src/routes/gpu_step.zig:617`, `:699` are in `executeOq4eSingleCmdBufStep`, which only `tests/gpu_qwen4_model_parity_test.zig:1009` calls.
-  - turbonax tests: `tests/gpu_fn_const_parity.zig:563`, `:571`, `:576`, `:583`.
+  - turbonax tests: `tests/gpu_fn_const_parity.zig:596`, `:604`, `:609`, `:616`.
   - qwen4 tests: `tests/gpu_fc_prewarm_test.zig:596` (`encodeFc`) and `tests/gpu_qwen4_model_parity_test.zig:6216` (`encode`).
-- `Hint8Q4G64AffineGemvCore` (dispatchers `encodeQ4AffineS18` `groups/nax_int8/src/f5a_dispatch.zig:1221`, `encodeQ4AffineS18WithPso` `:1187`): No caller outside tests in turbonax main 7ce97898 or qwen4 e7d3741f. turbonax tests: `tests/gpu_f5a_gemv_moe_gate.zig:790`, `:1093`, `:1109`, `:1479`.
+- `Hint8Q4G64AffineGemvCore` (dispatchers `encodeQ4AffineS18` `groups/nax_int8/src/f5a_dispatch.zig:1168`, `encodeQ4AffineS18WithPso` `:1134`): No caller outside tests in turbonax main 9bf0231f or qwen4 e7d3741f. turbonax tests: `tests/gpu_f5a_gemv_moe_gate.zig:752`, `:1019`, `:1035`, `:1368`.
 
 ## Exactness
 
@@ -67,7 +67,7 @@ None. `OutVecT` is a template parameter; it must be constructible from `half4`.
 No test of its own. The cores that use it are tested by:
 
 - `gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zero request compile (Tier 1 + Tier 2)` in `tests/gpu_fn_const_parity.zig` (`Q4G64RowInvariantGemvCore` at `M = 1` and `M = 8`, per the file header).
-- `gpu-f5a-parity: 3. hint8_decode STEP 3, 8, 11, 18 (all 6 graphs)` in `tests/gpu_f5a_gemv_moe_gate.zig` (STEP 18 is `Hint8Q4G64AffineGemvCore`).
+- `gpu-f5a-parity: 3. hint8_decode STEP 3, 11, 18 (all 4 shipped graphs)` in `tests/gpu_f5a_gemv_moe_gate.zig` (STEP 18 is `Hint8Q4G64AffineGemvCore`).
 
 ## Limits
 

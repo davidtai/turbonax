@@ -47,9 +47,10 @@ The core reads its parts through `qs_qsa_prep_idx_q_unwrap_in` (`qsa_prep_idx_q_
 
 - Grid: `(n_q, 1, 1)` threadgroups. Threadgroup: `(128, 1, 1)` threads (4 simdgroups, one per indexer head, 4 elements per lane).
 - Threadgroup memory: 0 bytes. No stack allocas.
-- Template and compile-time constants: `TNX_QSA_IDX_HEADS` (4) and `TNX_QSA_IDX_DIM` (128), generated from `groups/qsa/src/graphs.zig` and asserted by the core. No function constants.
+- Template and compile-time constants: `TNX_QSA_IDX_HEADS` (4) and `TNX_QSA_IDX_DIM` (128), generated from `groups/qsa/src/graphs.zig` and asserted by the core.
+- Function constants: the graph declares `rope_dims`, `use_offset`, `qk_s1`, `qk_s2` and `pos_s0` as function constants (`groups/qsa/src/graphs.zig:330`). A specialized pipeline reads them from the constants; an unspecialized pipeline reads them from `PrepIdxQParams`.
 - Chips: Metal 4.0 (`__METAL_VERSION__ >= 400`). The dispatch checks the device is Metal, the SIMD width is 32 and the threadgroup limit is at least 128.
-- Zig dispatch: `encodePrepIdxQ` in `groups/qsa/src/prep.zig:181`.
+- Zig dispatch in `groups/qsa/src/prep.zig`: `encodePrepIdxQ` (`:285`, unspecialized pipeline), `encodePrepIdxQFc` (`:295`, specialized pipeline; it refuses when `prewarmPrepIdxQFc` (`:207`) has not compiled it) and `buildPrepIdxQFnConstants` (`:179`).
 
 ## Exactness
 
@@ -63,7 +64,7 @@ The core reads its parts through `qs_qsa_prep_idx_q_unwrap_in` (`qsa_prep_idx_q_
 
 - `qsa/prep: comptime ABI slots and fail-closed contracts` in `groups/qsa/src/prep.zig`.
 - `runQsaRow` (the `.qsa_prep_idx_q` branch), `runQsaSyntheticAndOracleTests` and mutant M1 (`QsaPrepIdxQCore`, rsqrt divisor) in `runQsaKernelMutantTests`, all in `tests/qsa_served_gate.zig`. They run from the tests `gpu-parity: served-dispatch PR1 per-row bit-exact (distinct sentinels + guard) + derived f64 oracle` and `gpu-abba: served-dispatch PR1 per-row bit-exact + count-weighted A/B/B/A` in `tests/gpu_served_dispatch_gate.zig`.
-- Zero-overhead proof `qsa_prep_idx_q_bf16` (proof 8, `tools/turbonax_air_check.zig:534`): the AIR of the generated kernel must equal that of a direct kernel calling `QsaPrepIdxQCore` with `QsaIdxQSliceLoader` and `QsaRmsNormRope64Hook`, and a `+ 1.0f` mutant must differ. It runs as part of `zig build v2-test` and `zig build test` (`run_air_check` in `build.zig`).
+- Zero-overhead proof `qsa_prep_idx_q_bf16` (proof 8, `tools/turbonax_air_check.zig:680`): the AIR of the generated kernel must equal that of a direct kernel calling `QsaPrepIdxQCore` with `QsaIdxQSliceLoader` and `QsaRmsNormRope64Hook`, and a `+ 1.0f` mutant must differ. It runs as part of `zig build v2-test` and `zig build test` (`run_air_check` in `build.zig`).
 
 ## Limits
 

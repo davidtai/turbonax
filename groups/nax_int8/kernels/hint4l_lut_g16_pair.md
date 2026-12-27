@@ -55,7 +55,7 @@ There is no slot. The file is shared support code for the two register-direct co
 
 ## Callers
 
-Dispatchers: `encodeHint4lMoeRegdirectS1` (`groups/nax_int8/src/legacy_moe.zig:560`) and `encodeHint4lMoeRegdirectS2` (`groups/nax_int8/src/legacy_moe.zig:698`), exported at `groups/nax_int8/src/root.zig:149` and `:151`.
+Dispatchers: `encodeHint4lMoeRegdirectS1` (`groups/nax_int8/src/legacy_moe.zig:560`) and `encodeHint4lMoeRegdirectS2` (`groups/nax_int8/src/legacy_moe.zig:698`), exported at `groups/nax_int8/src/root.zig:151` and `:153`.
 
 - turbonax tests: `tests/gpu_pkg_d_pack_plugin_rows_gate.zig:2552`, `:2587`, `:4734` (S1) and `:2662`, `:2698`, `:4847` (S2).
 - turbonax production and qwen4: none.

@@ -69,7 +69,7 @@ The slot contracts come from `makeSlots(out_vt)` (one tile, `{1, 8, 256}`). `VEC
   - Callers of those wrappers: `src/routes/forward_dataflow.zig:929`, `:958` (`encodeOq4eGdnDecodeBlock`), `:1017` (`encodeOq4eFullAttnPrep`), `:1073` (`encodeOq4eFullAttnDenseSdpaAndOProj`), `:6499`, `:7278`, `:8115` (`encodeForwardStepIntoEncoder`); `src/shared/drafter_mtp.zig:1615`, `:1762`, `:1817`, `:1993`.
   - Direct calls: `src/routes/forward_dataflow.zig:1085` (`encodeQ6G64`, `encodeOq4eLmHeadDecode`), `:6170`, `:6177` (`encodeQ8G64`), `:6458` (`encodeGroup4Q8G64`).
   - Prewarm at model load: `src/metal_executor.zig:568` (`prewarmQ8G64Fc`) and `:569` (`prewarmGroup4Q8G64M1Fc`).
-- turbonax tests: `tests/gpu_oq4e_gdn_attn_lm_gate.zig` (many sites, for example `:227`, `:256`, `:516`), `tests/gpu_oq4e_verify_parity_gate.zig:674`, `:692`, `tests/gpu_fn_const_parity.zig:321` to `:425`.
+- turbonax tests: `tests/gpu_oq4e_gdn_attn_lm_gate.zig` (many sites, for example `:227`, `:256`, `:516`), `tests/gpu_oq4e_verify_parity_gate.zig:674`, `:692`, `tests/gpu_fn_const_parity.zig:354` to `:458`.
 - qwen4 tests: `tests/gpu_fc_prewarm_test.zig:1026` to `:1059`.
 
 ## Exactness
@@ -94,5 +94,5 @@ The slot contracts come from `makeSlots(out_vt)` (one tile, `{1, 8, 256}`). `VEC
 - `1 <= M <= 16`, `K >= 256`, `K % 256 == 0`, group size 64 only.
 - Q8 for the single and group4 forms; Q6 for the single form only. F32 output only for Q6.
 - The alignment rules in the table above are enforced by the contract (`InvalidShape`).
-- `prewarmQ8G64Fc` and `prewarmGroup4Q8G64M1Fc` refuse a non-Metal device, a zero dimension, or a `k_dim` that is not a multiple of 256, with `UnsupportedShape`. `prewarmQ8G64Fc` also refuses `m_rows` of 0 or above 16. `encodeQ8G64Fc` and `encodeGroup4Q8G64Fc` (at `M = 1`) return `PipelineNotPrepared` without a prewarm; they do not fall back.
+- `prewarmQ8G64Fc` and `prewarmGroup4Q8G64M1Fc` refuse a non-Metal device with `UnsupportedOperation` (`groups/nax_bf16/src/row_exact_qmv_dispatch.zig:220`, `:562`). They refuse a zero dimension, or a `k_dim` that is not a multiple of 256, with `UnsupportedShape`. `prewarmQ8G64Fc` also refuses `m_rows` of 0 or above 16. `encodeQ8G64Fc` and `encodeGroup4Q8G64Fc` (at `M = 1`) return `PipelineNotPrepared` without a prewarm; they do not fall back.
 - Metal only.

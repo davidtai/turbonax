@@ -1,10 +1,10 @@
 # nax_int8_f5a_common
 
-`nax_int8_f5a_common.qkh.hpp` is a shared header for the F5a cores, not a kernel with its own launch. It declares the twelve F5a GEMV function constants `tnx_fc_n8g_*` (indices 205 to 216). It holds the HINT8 16-element activation load helper `tnx_h8_load_x16` and the dot helper `tnx_h8_dot_x16_w4`. It holds two accumulator banks, `qs_gemv_ssa_bank<kMaxM>` and `qs_gemv_arr_view<kMaxM>`, and the two store hooks `H8GemvExtStoreBf16` and `H8GemvExtStoreF32`. `nax_int8_f5a_gemv_core.qkh.hpp` and `nax_int8_f5a_moe_core.qkh.hpp` include it, and `nax_int8_f5a_decode_core.qkh.hpp` gets it through the GEMV header.
+`nax_int8_f5a_common.qkh.hpp` is a shared header for the F5a cores, not a kernel with its own launch. It declares the twelve F5a GEMV function constants `tnx_fc_n8g_*` (indices 205 to 216). It holds the HINT8 16-element activation load helper `tnx_h8_load_x16` and the dot helper `tnx_h8_dot_x16_w4`. It holds two accumulator banks, `qs_gemv_ssa_bank<kMaxM>` and `qs_gemv_arr_view<kMaxM>`, and the two store hooks `H8GemvExtStoreBf16` and `H8GemvExtStoreF32`. `nax_int8_f5a_gemv_core.qkh.hpp`, `nax_int8_f5a_moe_core.qkh.hpp` and `nax_int8_f5b_common.qkh.hpp` include it, and `nax_int8_f5a_decode_core.qkh.hpp` gets it through the GEMV header.
 
 ## Graphs and cores that include it
 
-All 20 graphs in `GRAPHS` in `groups/nax_int8/src/f5a_graphs.zig` use one of the two store hooks in their `store` slot (`gemvStoreSym` and the `makeMapGraph` calls). 14 graphs use `H8GemvExtStoreBf16` and 6 use `H8GemvExtStoreF32`. Example, `nax_int8_f5a_gemv_s2_bf16_f32_bm1`:
+All 17 graphs in `GRAPHS` in `groups/nax_int8/src/f5a_graphs.zig` use one of the two store hooks in their `store` slot (`gemvStoreSym` and the `makeMapGraph` calls). 12 graphs use `H8GemvExtStoreBf16` and 5 use `H8GemvExtStoreF32`. Example, `nax_int8_f5a_gemv_s2_bf16_f32_bm1`:
 
 ```mermaid
 flowchart LR
@@ -20,13 +20,13 @@ flowchart LR
 
 | Part | Used by |
 |---|---|
-| `tnx_fc_n8g_n`, `_k`, `_m`, `_bblk`, `_row`, `_nsg`, `_fast`, `_n0`, `_n01`, `_invb`, `_stage_x`, `_sum64` (FC 205 to 216) | `Hint8F5aGemvCore`, `Hint8FusedRotGemvCore`, `Hint8I8SmallMGemvCore`, `Hint8SwigluRotGemvCore`, `Hint8Q4G64AffineGemvCore`. The MoE cores in `nax_int8_f5a_moe_core.qkh.hpp` declare their own FCs 200, 201, 203 and 204. |
+| `tnx_fc_n8g_n`, `_k`, `_m`, `_bblk`, `_row`, `_nsg`, `_fast`, `_n0`, `_n01`, `_invb`, `_stage_x`, `_sum64` (FC 205 to 216) | `Hint8F5aGemvCore`, `Hint8FusedRotGemvCore`, `Hint8SwigluRotGemvCore`, `Hint8Q4G64AffineGemvCore`. The F5b loaders in `nax_int8_f5b_q2_ext.qkh.hpp` also read 205, 206, 209 and 216. The MoE cores in `nax_int8_f5a_moe_core.qkh.hpp` declare their own FCs 200, 201, 203 and 204. |
 | `tnx_h8_load_x16<XT>` | `H8DeviceActSrc<XT>::load16` in `nax_int8_f5a_gemv_core.qkh.hpp` (STEP 2 and Multi3 paths of `Hint8F5aGemvCore`). |
-| `tnx_h8_dot_x16_w4<XT>` | No user in turbonax main 7ce97898. |
-| `qs_gemv_ssa_bank<1>` | `M = 1` graphs of `Hint8F5aGemvCore`, `Hint8FusedRotGemvCore`, `Hint8I8SmallMGemvCore`. |
+| `tnx_h8_dot_x16_w4<XT>` | No user in turbonax main 9bf0231f. |
+| `qs_gemv_ssa_bank<1>` | `M = 1` graphs of `Hint8F5aGemvCore` and `Hint8FusedRotGemvCore`. |
 | `qs_gemv_ssa_bank<4>` | `Hint8SwigluRotGemvCore`. |
 | `qs_gemv_arr_view<kMaxM>` | The multi-row (`bm8`, `bm16`) graphs of the same cores, over a caller `float buf[kMaxM]`. |
-| `H8GemvExtStoreBf16`, `H8GemvExtStoreF32` | `store` slot of all 20 F5a graphs. The cores read only `Binding::store_t::OutT`. |
+| `H8GemvExtStoreBf16`, `H8GemvExtStoreF32` | `store` slot of all 17 F5a graphs. The cores read only `Binding::store_t::OutT`. |
 
 ## Inputs and outputs
 
@@ -57,15 +57,15 @@ None of these parts has its own launch. Grid, threadgroup size and threadgroup m
 | Function constants | 205 `n`, 206 `k`, 207 `m`, 208 `bblk`, 209 `row`, 210 `nsg`, 211 `fast`, 212 `n0`, 213 `n01`, 214 `invb` (FP32 bits), 215 `stage_x`, 216 `sum64`. Each `*FnConstants` function in `f5a_dispatch.zig` sets the subset its core reads, and `fc_pipeline.bindChecked` compares them with the bound pipeline. |
 | Threadgroup memory | None in this header. |
 | Chips | Metal 4.0 (`__METAL_VERSION__ >= 400`) for the FCs, helpers, banks and `OutT`; the store hooks' `apply` compiles for any target. |
-| Zig dispatchers | The 16 `encode*` and `encode*WithPso` functions in `groups/nax_int8/src/f5a_dispatch.zig`. |
+| Zig dispatchers | The 16 `encode*` functions in `groups/nax_int8/src/f5a_dispatch.zig`. `encodeGemvStep2WithMode` and `encodeGemvStep2WithPsoMode` are for tests only. |
 
 ## Callers
 
-No caller outside tests in turbonax main 7ce97898 or qwen4 e7d3741f. All callers of the F5a dispatchers are in `tests/gpu_f5a_gemv_moe_gate.zig` (see the pages of the three F5a core headers).
+No caller outside tests in turbonax main 9bf0231f or qwen4 e7d3741f. All callers of the F5a dispatchers are in `tests/gpu_f5a_gemv_moe_gate.zig` (see the pages of the three F5a core headers).
 
 ## Exactness
 
-- Math mode: `mlx_safe` for all 20 F5a graphs. They are not in the served dispatch table, and `resolveGraphMathMode` in `tools/turbonax_fusion_gen.zig` defaults unlisted graphs to `mlx_safe`.
+- Math mode: `mlx_safe` for all 17 F5a graphs. They are not in the served dispatch table, and `resolveGraphMathMode` in `tools/turbonax_fusion_gen.zig` defaults unlisted graphs to `mlx_safe`.
 - `tnx_h8_load_x16` converts BF16 to FP32 exactly. The dot is four `metal::dot` of `float4` added left to right in FP32.
 - `qs_gemv_ssa_bank` keeps up to six scalar fields `v0` to `v5`, so it adds no stack array. `qs_gemv_arr_view` is a pointer to one caller array, so one array serves all three `B_BLK` branches of a core.
 - The store hooks do not round on the GPU path. The cores convert with `OutT(value)`; for BF16 this is round to nearest even.
@@ -74,9 +74,9 @@ No caller outside tests in turbonax main 7ce97898 or qwen4 e7d3741f. All callers
 
 No direct test. The header is covered through its cores:
 
-- `gpu-f5a-parity: 1. hint8_moe modes 3 & 4 (all 3 graphs)`, `gpu-f5a-parity: 2. hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 12 graphs)`, `gpu-f5a-parity: 3. hint8_decode STEP 3, 8, 11, 18 (all 6 graphs)`, `gpu-f5a-parity: 4. FnConstants.none fail-closed & 8 real compiled kernel-code mutants`, and `gpu-f5a-abba: standard -Dmicrobench paired speed gate (14 served/model rows)` in `tests/gpu_f5a_gemv_moe_gate.zig`.
-- `refusal-parity: family 5a nax_int8 GEMV & MoE (20 caller-backed graphs) boundary grid` in `tests/f5a_gemv_moe_refusal_test.zig`.
-- The all-shader AIR lint in `tools/turbonax_air_check.zig` pins the stack arrays of 10 F5a graphs in `STACK_ALLOCA_BUDGETS` and `STACK_ALLOCA_PINNED_TYPES`; the other 10 must have none.
+- `gpu-f5a-parity: 1. hint8_moe modes 3 & 4 (all 3 graphs)`, `gpu-f5a-parity: 2. hint8_gemv STEP 2, SMEM_X, STEP 5 Multi3 (all 11 shipped graphs)`, `gpu-f5a-parity: 3. hint8_decode STEP 3, 11, 18 (all 4 shipped graphs)`, `gpu-f5a-parity: 4. FnConstants.none fail-closed & 7 real compiled kernel-code mutants`, and `gpu-f5a-abba: standard -Dmicrobench paired speed gate (13 served/model rows)` in `tests/gpu_f5a_gemv_moe_gate.zig`. The MoE test name says 3 graphs; the code has 2 MoE graphs.
+- `refusal-parity: family 5a nax_int8 GEMV & MoE (17 shipped graphs) boundary grid` and `f5a-served-plan: public encode matches every #182 served speed row (shape + env)` in `tests/f5a_gemv_moe_refusal_test.zig`.
+- The all-shader AIR lint in `tools/turbonax_air_check.zig` pins the stack arrays of 9 F5a graphs in `STACK_ALLOCA_BUDGETS` and `STACK_ALLOCA_PINNED_TYPES`; the other 8 must have none.
 
 ## Limits
 

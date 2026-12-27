@@ -54,7 +54,7 @@ The slot contracts in `makeQ4RowInvGraph` accept one tile, `{1, 8, 64}`, and the
 - turbonax production: none. `groups/nax_bf16/src/root.zig:91` to `:93` list the three bundles in `OQ4E_BUNDLES` for AOT capture.
 - qwen4 production: `src/shared/fc_dispatch.zig:116` (`encodeQ4RowInv`) calls `encode` at `:123` when FC is not required, otherwise `encodeFc` at `:124`; on `PipelineNotPrepared` it calls `prewarmQ4RowInvFc` at `:130` and retries `encodeFc` at `:131`. `encodeQ4RowInv` is called by `src/shared/linear_dispatch.zig:250` (`.q4_g64` linears at `M == 1`) and `:283` (`M` 2 to 16 when the MLX Q4 GEMM cannot run, or always when `scratch.q4_force_row_inv` is set, see `:255`). `src/metal_executor.zig:570` prewarms the BF16 pipeline at model load.
 - qwen4 test-only paths: `src/routes/gpu_step.zig:617` and `:699` call `encode` inside `executeOq4eSingleCmdBufStep`, which is called only by `tests/gpu_qwen4_model_parity_test.zig:1009`.
-- turbonax tests: `tests/gpu_fn_const_parity.zig:563`, `:571`, `:576`, `:583`.
+- turbonax tests: `tests/gpu_fn_const_parity.zig:596`, `:604`, `:609`, `:616`.
 - qwen4 tests: `tests/gpu_qwen4_model_parity_test.zig:6216`, `tests/gpu_fc_prewarm_test.zig:596`.
 
 ## Exactness

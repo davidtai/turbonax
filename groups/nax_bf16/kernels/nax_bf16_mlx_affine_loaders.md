@@ -8,7 +8,7 @@ Built from the KGDAG. The file holds hooks only. The graphs of the `nax_bf16` gr
 
 - The epilogue of the `in` chain in the four `MlxAffineEmbedGatherCore` graphs (`groups/nax_bf16/src/graphs.zig`, `makeEmbedGatherGraph`): `MlxAffineQ8G64WeightLoader`, `MlxAffineQ8G128WeightLoader`, `MlxAffineQ6G64WeightLoader` and `MlxAffineQ4G32WeightLoader` (`graph_embed_q8_g64_bf16`, `graph_embed_q8_g128_bf16`, `graph_embed_q6_g64_bf16`, `graph_embed_q4_g32_bf16`).
 - The `in` source loader of the two affine dequant graphs in the same file (`MlxAffineQ8G64WeightLoader`, `MlxAffineQ8G128WeightLoader`, through `loaderCppSymbol`).
-- The `weight` slot of `nax_bf16_gemm_q4_g64_bf16`, `nax_bf16_moe_q4_g64_bf16` and `nax_bf16_moe_q4_g64_scatter_det_i32` in `groups/nax_bf16/src/oq4e_graphs.zig`, and two graphs in `groups/nax_bf16/src/moe_decode_graphs.zig` (all `MlxAffineQ4G64WeightLoader`).
+- The `weight` slot of `nax_bf16_gemm_q4_g64_bf16`, `nax_bf16_moe_q4_g64_bf16` and `nax_bf16_moe_q4_g64_scatter_det_i32` in `groups/nax_bf16/src/oq4e_graphs.zig`, and nine graphs in `groups/nax_bf16/src/moe_decode_graphs.zig` through two node builders: the three `makeGateUpGraph` graphs (`:406`, `:412`, `:418`) and the six `makeDownCombineGraph` graphs (`:596` to `:636`) (all `MlxAffineQ4G64WeightLoader`).
 
 Most affine matmuls do not use these hooks: `src/affine_matmul.zig` routes them to Apple MLX 0.33.0's own vendored Metal kernels through the `op_contract` dispatcher.
 
