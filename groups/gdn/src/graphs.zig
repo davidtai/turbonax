@@ -1922,7 +1922,9 @@ pub const graph_gdn_oq4e_decode_step_s16_f32 = makeOq4eStepGraph("gdn_oq4e_decod
 
 pub const Oq4eDecodeStepParams = params.HostParamsType(graph_gdn_oq4e_decode_step_s1_f32.single);
 
-pub const GRAPHS = [_]GraphEntry{
+pub const unified = @import("unified_graphs.zig");
+
+const LEGACY_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_decode_replay_bf16 },
     .{ .graph = graph_gdn_decode_1disp_strided_tl1_bf16, .served_pipeline_prefix = "qs_ck_tnx_gdn_decode_1disp_strided_" },
     .{ .graph = graph_gdn_decode_1disp_strided_tl8_bf16, .served_pipeline_prefix = "qs_ck_tnx_gdn_decode_1disp_strided_" },
@@ -1970,6 +1972,18 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_chunk_inplace_bf16, .unserved_math_mode = "fast" },
 };
 
+pub const GRAPHS = LEGACY_GRAPHS ++ blk: {
+    var ext: [unified.GRAPHS.len]GraphEntry = undefined;
+    for (unified.GRAPHS, 0..) |e, i| {
+        ext[i] = .{
+            .graph = e.graph,
+            .served_pipeline_prefix = e.served_pipeline_prefix,
+            .unserved_math_mode = e.unserved_math_mode,
+        };
+    }
+    break :blk ext;
+};
+
 pub const RotAndAbParams = params.HostParamsType(graph_gdn_rot_and_ab_2048_32_bf16.single);
 
 pub const NormGateQuantParams = params.HostParamsType(graph_gdn_norm_gate_quant_prefill_rps1_bf16.single);
@@ -1991,7 +2005,7 @@ pub const Verify1DispParams = params.HostParamsType(graph_gdn_verify_1disp_fused
 pub const Verify1DispSplitParams = params.HostParamsType(graph_gdn_verify_1disp_split4_tl2_bf16.single);
 
 comptime {
-    @setEvalBranchQuota(500_000);
+    @setEvalBranchQuota(1_000_000);
     for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = params.deriveRootAbiLayout(root, .metal);
@@ -2018,6 +2032,16 @@ comptime {
             @sizeOf(Verify1DispSplitParams)
         else if (std.mem.startsWith(u8, rid, "gdn_oq4e_decode_step_"))
             @sizeOf(Oq4eDecodeStepParams)
+        else if (std.mem.eql(u8, rid, "gdn_norm_gate_unified_bf16"))
+            @sizeOf(unified.NormGateUnifiedBf16Params)
+        else if (std.mem.eql(u8, rid, "gdn_norm_gate_unified_fwht256_rot_bf16"))
+            @sizeOf(unified.NormGateUnifiedRotParams)
+        else if (std.mem.startsWith(u8, rid, "gdn_norm_gate_unified_fwht256_quant_"))
+            @sizeOf(unified.NormGateUnifiedQuantParams)
+        else if (std.mem.startsWith(u8, rid, "gdn_step_split4_dec_"))
+            @sizeOf(unified.StepSplit4DecParams)
+        else if (std.mem.startsWith(u8, rid, "gdn_step_split4_ver_"))
+            @sizeOf(unified.StepSplit4VerParams)
         else
             @sizeOf(u32);
         if (abi.params_size != expected_size) {
