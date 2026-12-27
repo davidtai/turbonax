@@ -2,6 +2,9 @@
 //! Public root module for `turbonax_quant` (composable H=256 FWHT rotation + block-256 symmetric int8 quantizers).
 
 pub const graphs = @import("graphs.zig");
+pub const f3_graphs = @import("f3_graphs.zig");
+pub const f3_rules = @import("f3_rules.zig");
+pub const f3_dispatch = @import("f3_dispatch.zig");
 pub const common = @import("common.zig");
 pub const hint8_rot = @import("hint8_rot.zig");
 pub const quant_b256 = @import("quant_b256.zig");
@@ -12,6 +15,7 @@ pub const sign_lut = @import("sign_lut");
 
 pub const Format = hint8_format.Format;
 pub const Scale = hint8_format.Scale;
+pub const Side = hint8_format.Side;
 pub const maxHad = hint8_format.maxHad;
 pub const parseFormat = hint8_format.parse;
 pub const armsFor = hint8_format.armsFor;
@@ -30,6 +34,23 @@ pub const QuantB256Spec = quant_b256.QuantB256Spec;
 pub const QuantB256Variant = quant_b256.QuantB256Variant;
 pub const encodeQuantSmallMB256 = quant_b256.encodeQuantSmallMB256;
 pub const QuantSmallMB256Spec = quant_b256.QuantSmallMB256Spec;
+pub const encodeQuantSmallMRf = f3_dispatch.encodeQuantSmallMRf;
+pub const encodeQuantSmallMRfFc = f3_dispatch.encodeQuantSmallMRfFc;
+pub const prewarmQuantSmallMRfFc = f3_dispatch.prewarmQuantSmallMRfFc;
+pub const QuantSmallMRfSpec = f3_dispatch.QuantSmallMRfSpec;
+pub const encodeQuantSmallMB256Generic = f3_dispatch.encodeQuantSmallMB256Generic;
+pub const encodeQuantSmallMB256GenericFc = f3_dispatch.encodeQuantSmallMB256GenericFc;
+pub const prewarmQuantSmallMB256GenericFc = f3_dispatch.prewarmQuantSmallMB256GenericFc;
+pub const QuantSmallMB256GenericSpec = f3_dispatch.QuantSmallMB256GenericSpec;
+pub const encodeQuantI8 = f3_dispatch.encodeQuantI8;
+pub const encodeQuantI8Fc = f3_dispatch.encodeQuantI8Fc;
+pub const prewarmQuantI8Fc = f3_dispatch.prewarmQuantI8Fc;
+pub const QuantF3Spec = f3_dispatch.QuantF3Spec;
+pub const encodeHint8RotH = f3_dispatch.encodeHint8RotH;
+pub const encodeHint8RotHFc = f3_dispatch.encodeHint8RotHFc;
+pub const prewarmHint8RotH64Fc = f3_dispatch.prewarmHint8RotH64Fc;
+pub const prewarmHint8RotHFc = f3_dispatch.prewarmHint8RotHFc;
+pub const Hint8RotHSpec = f3_dispatch.Hint8RotHSpec;
 pub const encodeConvertBank = hint8_convert.encodeConvertBank;
 pub const ConvertBankSpec = hint8_convert.ConvertBankSpec;
 pub const ConvertBankSource = hint8_convert.ConvertBankSource;
@@ -44,6 +65,9 @@ pub const DispatchError = common.DispatchError;
 
 test {
     _ = graphs;
+    _ = f3_graphs;
+    _ = f3_rules;
+    _ = f3_dispatch;
     _ = common;
     _ = hint8_rot;
     _ = quant_b256;
