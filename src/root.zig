@@ -77,6 +77,8 @@ pub const pack = struct {
 pub const w8a8_block_f64 = @import("w8a8_block_f64");
 pub const dense_rf_v1_refusal = @import("dense_rf_v1_refusal.zig");
 pub const dense_rf_rules = @import("dense_rf_rules.zig");
+pub const dense_ext_v1_refusal = @import("dense_ext_v1_refusal.zig");
+pub const dense_ext_rules = @import("dense_ext_rules.zig");
 /// The int8 attention against float64 over its own codes, with planted controls (src/dit/).
 pub const int8_attn_f64 = @import("dit/int8_attn_f64.zig");
 /// The NAX prefill attention against float64, with planted controls (src/attention/).
@@ -185,6 +187,28 @@ fn mlxArrayToRfDesc(arr: mlx.mlx_array, buf: *[8]i32) dense_rf_v1_refusal.ArrayD
     return .{
         .shape = buf[0..n],
         .dtype = mlxDTypeToRfRefusal(mlx.mlx_array_dtype(arr)),
+    };
+}
+
+pub fn mlxDTypeToExtRefusal(dt: mlx.mlx_dtype) dense_ext_v1_refusal.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        .int8 => .int8,
+        .int32 => .int32,
+        .uint32 => .uint32,
+        else => .other,
+    };
+}
+
+pub fn mlxArrayToExtDesc(arr: mlx.mlx_array, buf: *[8]i32) dense_ext_v1_refusal.ArrayDesc {
+    const sh = mlx.getShape(arr);
+    const n = @min(sh.len, buf.len);
+    for (0..n) |i| buf[i] = @intCast(sh[i]);
+    return .{
+        .shape = buf[0..n],
+        .dtype = mlxDTypeToExtRefusal(mlx.mlx_array_dtype(arr)),
     };
 }
 
@@ -497,13 +521,12 @@ fn w17hPreset(mode: u8, m: c_int, n: c_int, k: c_int) ?Config {
 /// the block table's tile (tune.block_rows) with the format's fold, or null for a format with no fold (`R`).
 pub fn blockConfigFor(f: w8a8_block_f64.Format, m: c_int, n: c_int, k: c_int) ?Config {
     const arch = machine();
-    const t_base = tune.pick(&tune.block_rows, arch, .int8, m, n, k);
-    var t = t_base;
+    var out = dense_ext_rules.blockBaseConfigFor(arch, f, m, n, k) orelse return null;
     if (m >= 2048 and std.mem.eql(u8, arch, "applegpu_g17d") and f.scale == .block and f.h == 256 and f.b == 256 and !f.wrow) {
-        if (w17hPreset(w17hTuneMode(), m, n, k)) |cfg_preset| t = cfg_preset;
-        if (w17hOverride(n, k)) |cfg_ovr| t = cfg_ovr;
+        if (w17hPreset(w17hTuneMode(), m, n, k)) |cfg_preset| out = tune.withFormat(cfg_preset, f).?;
+        if (w17hOverride(n, k)) |cfg_ovr| out = tune.withFormat(cfg_ovr, f).?;
     }
-    return tune.withFormat(if (t.mode == 2) t else tune.block_fallback, f);
+    return out;
 }
 
 /// The block-scaled int8 GEMM: y = x . w^T over int8 `x` [M, K] and int8 `w` [N, K] with the fold of `cfg` (set by
@@ -620,33 +643,21 @@ pub fn gemmI8BlockImpl(x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws
 }
 
 /// Why `gemmI8Block` refuses a call, or null when it takes it.
+/// Delegates directly to `src/dense_ext_v1_refusal.zig` so v1 runtime and host refusal parity share one source.
 pub fn refusalBlock(cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    const d = dims(x, w) catch return "x and w must be [M, K] and [N, K]";
-    if (d.m < 1 or d.n < 1) return "M and N must be at least 1";
-    if (d.k < 64 or @rem(d.k, 64) != 0 or d.k > max_k) return "K must be a multiple of 64 from 64 to 65536";
-    if (mlx.mlx_array_dtype(x) != .int8 or mlx.mlx_array_dtype(w) != .int8) return "x and w must be int8";
-    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
-    if (cfg.mode != 2) return "a fold config's mode must be 2";
-    if (cfg.fold != 1) return "the fold must be 1 (B or B/R)";
-    if (cfg.fb != 32 and cfg.fb != 64 and cfg.fb != 128 and cfg.fb != 256) return "the K-block must be 32, 64, 128 or 256";
-    if (cfg.split < 1 or cfg.split > 16) return "the split must be 1 to 16";
-    if (@rem(d.k, cfg.split) != 0 or @rem(@divTrunc(d.k, cfg.split), cfg.fb) != 0) return "K / split must be a multiple of the K-block";
-    if (cfg.bm < 16 or cfg.bn < 16 or cfg.nsg < 1 or cfg.swz < 0 or cfg.swz > 8 or cfg.split < 1 or cfg.split > 16) return "the config is out of range";
-    if (@rem(cfg.bm * cfg.bn, 32 * cfg.nsg) != 0) return "the tile must split evenly over the threads";
-    const cap = @divTrunc(cfg.bm * cfg.bn, 32 * cfg.nsg);
-    if (cap > 64) return "too many sums a thread for the fold (64 at most)";
-    if (gemmThreadgroups(cfg, d.m, d.n, noDeadTgEnabled()) * cfg.split * cfg.nsg * 32 > std.math.maxInt(c_int)) return "the grid is too large";
-    if (@as(i64, d.m) * cfg.split > std.math.maxInt(c_int)) return "M x split is too large";
-    if (cfg.split > 1 and @as(i64, d.m) * d.n > std.math.maxInt(c_int) - 256) return "M x N is too large for split-K";
-    const nb = @divExact(d.k, cfg.fb);
-    const sx = mlx.getShape(xs);
-    const sw = mlx.getShape(ws);
-    if (mlx.mlx_array_dtype(xs) != .float32 or mlx.mlx_array_dtype(ws) != .float32) return "B's scales must be f32";
-    if (sx.len != 2 or sx[0] != nb or sx[1] != d.m) return "B's xs must be [K / fb, M]";
-    if (cfg.wrow) {
-        if (sw.len != 1 or sw[0] != d.n) return "B/R's ws must be [N]";
-    } else if (sw.len != 2 or sw[0] != nb or sw[1] != d.n) return "B's ws must be [K / fb, N]";
-    return null;
+    var xb: [8]i32 = undefined;
+    var wb: [8]i32 = undefined;
+    var xsb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return dense_ext_v1_refusal.refusalBlock(
+        dense_ext_rules.toBlockRefusalConfig(cfg),
+        mlxArrayToExtDesc(x, &xb),
+        mlxArrayToExtDesc(w, &wb),
+        mlxArrayToExtDesc(xs, &xsb),
+        mlxArrayToExtDesc(ws, &wsb),
+        mlxDTypeToExtRefusal(out),
+        noDeadTgEnabled(),
+    );
 }
 
 var reduce_wrow: ?mlx.mlx_fast_metal_kernel = null;

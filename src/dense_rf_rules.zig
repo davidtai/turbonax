@@ -10,6 +10,7 @@
 const std = @import("std");
 pub const tune = @import("tune.zig");
 pub const refusal = @import("dense_rf_v1_refusal.zig");
+pub const ext = @import("dense_ext_rules.zig");
 
 /// Model-level caller routing for `gemm.metal` MODE 0/1 (`DenseInt8RfGemmCore`).
 pub const RfRoute = enum(u8) {
@@ -117,4 +118,8 @@ test "dense_rf_rules: all tune.rows, router_small_m, dflashBatchConfig, and fall
         rfConfigFor("applegpu_g17s", .int8, 256, 2304, 3072, .default).?,
     );
     try std.testing.expectEqualDeep(tune.fallback, rfConfigFor("", .int8, 64, 128, 256, .default).?);
+}
+
+test {
+    _ = ext;
 }

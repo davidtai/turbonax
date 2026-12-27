@@ -9,6 +9,9 @@ pub const dense_splitk = @import("dense_splitk.zig");
 pub const rf_graphs = @import("rf_graphs.zig");
 pub const rf_dispatch = @import("rf_dispatch.zig");
 pub const rf_rules = rf_dispatch.rf_rules;
+pub const f4_ext_graphs = @import("f4_ext_graphs.zig");
+pub const f4_ext_dispatch = @import("f4_ext_dispatch.zig");
+pub const ext_rules = f4_ext_dispatch.ext_rules;
 
 pub const DenseFoldSchedule = dense_fold.DenseFoldSchedule;
 pub const DenseFoldSpec = dense_fold.DenseFoldSpec;
@@ -39,6 +42,34 @@ pub const encodeGemmMode01Fc = rf_dispatch.encodeGemmMode01Fc;
 pub const encodeGemmMode01WithPso = rf_dispatch.encodeGemmMode01WithPso;
 pub const makeGemmMode01FnConstants = rf_dispatch.makeGemmMode01FnConstants;
 
+pub const FoldRoute = ext_rules.FoldRoute;
+pub const NarrowRoute = ext_rules.NarrowRoute;
+pub const NarrowSchedule = ext_rules.NarrowSchedule;
+pub const FoldExtTile = f4_ext_dispatch.FoldExtTile;
+pub const FoldExtSpec = f4_ext_dispatch.FoldExtSpec;
+pub const prewarmFoldExt = f4_ext_dispatch.prewarmFoldExt;
+pub const encodeFoldExt = f4_ext_dispatch.encodeFoldExt;
+pub const encodeFoldExtFc = f4_ext_dispatch.encodeFoldExtFc;
+pub const encodeFoldExtWithPso = f4_ext_dispatch.encodeFoldExtWithPso;
+pub const FoldDet5Spec = f4_ext_dispatch.FoldDet5Spec;
+pub const prewarmFoldDet5 = f4_ext_dispatch.prewarmFoldDet5;
+pub const encodeFoldDet5 = f4_ext_dispatch.encodeFoldDet5;
+pub const encodeFoldDet5Fc = f4_ext_dispatch.encodeFoldDet5Fc;
+pub const encodeFoldDet5WithPso = f4_ext_dispatch.encodeFoldDet5WithPso;
+pub const NarrowExtSpec = f4_ext_dispatch.NarrowExtSpec;
+pub const prewarmNarrowExt = f4_ext_dispatch.prewarmNarrowExt;
+pub const encodeNarrowExt = f4_ext_dispatch.encodeNarrowExt;
+pub const encodeNarrowExtFc = f4_ext_dispatch.encodeNarrowExtFc;
+pub const encodeNarrowExtWithPso = f4_ext_dispatch.encodeNarrowExtWithPso;
+pub const NarrowM3Spec = f4_ext_dispatch.NarrowM3Spec;
+pub const prewarmNarrowM3 = f4_ext_dispatch.prewarmNarrowM3;
+pub const encodeNarrowM3 = f4_ext_dispatch.encodeNarrowM3;
+pub const encodeNarrowM3Fc = f4_ext_dispatch.encodeNarrowM3Fc;
+pub const encodeNarrowM3WithPso = f4_ext_dispatch.encodeNarrowM3WithPso;
+pub const NarrowFusedSpec = f4_ext_dispatch.NarrowFusedSpec;
+pub const encodeNarrowFused = f4_ext_dispatch.encodeNarrowFused;
+pub const encodeNarrowFusedWithPso = f4_ext_dispatch.encodeNarrowFusedWithPso;
+
 test {
     _ = graphs;
     _ = dense_fold;
@@ -46,4 +77,6 @@ test {
     _ = dense_splitk;
     _ = rf_graphs;
     _ = rf_dispatch;
+    _ = f4_ext_graphs;
+    _ = f4_ext_dispatch;
 }

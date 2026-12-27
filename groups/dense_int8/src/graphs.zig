@@ -762,6 +762,7 @@ pub const graph_dense_splitk_reduce_i32_scale_f16 = makeSplitKReduceGraph("dense
 pub const graph_dense_splitk_reduce_i32_scale_f32 = makeSplitKReduceGraph("dense_splitk_reduce_i32_scale_f32", VT_I32, &node_splitk_part_i32_loader, &node_splitk_i32_scale_f32_store, SPLITK_REDUCE_I32_SLOTS);
 
 pub const rf_graphs = @import("rf_graphs.zig");
+pub const f4_ext_graphs = @import("f4_ext_graphs.zig");
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dense_i8_fold_128x64_sg8_s3_k512_bf16 },
@@ -797,15 +798,21 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dense_splitk_reduce_i32_scale_bf16 },
     .{ .graph = graph_dense_splitk_reduce_i32_scale_f16 },
     .{ .graph = graph_dense_splitk_reduce_i32_scale_f32 },
-} ++ rf_graphs.GRAPHS;
+} ++ rf_graphs.GRAPHS ++ f4_ext_graphs.GRAPHS;
 
-test "dense_int8/graphs: all 49 graphs validate comptime ABI layout" {
-    @setEvalBranchQuota(200_000);
+test "dense_int8/graphs: all 95 graphs validate comptime ABI layout" {
+    @setEvalBranchQuota(500_000);
     inline for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = comptime params.deriveRootAbiLayout(root, .metal);
         const rid = root.id();
-        const expected_slot: u32 = if (std.mem.startsWith(u8, rid, "dense_splitk_reduce_i32_scale_"))
+        const expected_slot: u32 = if (std.mem.indexOf(u8, rid, "_det5_") != null)
+            11
+        else if (std.mem.indexOf(u8, rid, "_m3_") != null)
+            9
+        else if (std.mem.startsWith(u8, rid, "dense_narrow_fused_"))
+            4
+        else if (std.mem.startsWith(u8, rid, "dense_splitk_reduce_i32_scale_"))
             4
         else if (std.mem.startsWith(u8, rid, "dense_splitk_reduce_wrow_"))
             3

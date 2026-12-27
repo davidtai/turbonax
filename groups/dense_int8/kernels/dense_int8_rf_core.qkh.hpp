@@ -123,6 +123,14 @@ struct DenseInt8RfGemmCore {
         return metal::min(a, b);
     }
 
+    /// Direct activation row-scale reader for `DenseInt8RfGemmCore::run`.
+    struct DirectRfXsLoader {
+        template <typename Bindings>
+        static QS_DEVICE QS_FORCEINLINE float read_xs(QS_CONST_REF(Bindings) b, int, int m) {
+            return float(b.qs__op_xs[m]);
+        }
+    };
+
     /// Single full-tile / edge-tile store helper shared by split-K partials and plain outputs.
     template <int BM, int BN, typename OutT, typename TileT>
     static QS_DEVICE QS_FORCEINLINE void store_tile(
@@ -154,8 +162,11 @@ struct DenseInt8RfGemmCore {
     }
 
     /// Epilogue for split-K raw partials and plain (scaled INT8 or BF16) outputs.
+    /// `XsLoader::read_xs(b, xs_seg, m)` parameterizes direct vs Multi3 activation scales.
+    /// When `kCheckOver` is true (Narrow BM=32/64 RF), poisons elements with `TNX_NAN` on capacity overflow.
     template <
-        int BM, int BN, bool IS_INT8, int kStoreKind, typename OutT,
+        int BM, int BN, int NSG, bool IS_INT8, int kStoreKind, typename OutT,
+        typename XsLoader, bool kCheckOver,
         typename Bindings, typename OpT, typename AT, typename BT, typename CT>
     static QS_DEVICE QS_FORCEINLINE void emit_out(
         QS_CONST_REF(Bindings) b,
@@ -169,10 +180,12 @@ struct DenseInt8RfGemmCore {
         int rows,
         int cols,
         int m_rows,
-        int n_cols
+        int n_cols,
+        int xs_seg
     ) {
         (void)tA;
         (void)tB;
+        (void)xs_seg;
         device OutT* dst = reinterpret_cast<device OutT*>(b.qs__op_y);
         if constexpr (kStoreKind == 2) {
             // Fold power-of-2 narrow split-K output strides (router N=128, kd/vd N=64/32)
@@ -192,17 +205,65 @@ struct DenseInt8RfGemmCore {
             }
         } else {
             auto dT = op.template get_destination_cooperative_tensor<AT, BT, OutT>();
+            bool over = false;
+            if constexpr (kCheckOver) {
+                constexpr int CAP = (BM * BN) / (NSG * 32);
+                (void)::qs_hooks::qs_dense_i8_held_mask<CAP>(cT, over);
+            }
             if constexpr (IS_INT8) {
-                TNX_FOR_HELD(cT, i_, r_, c_) {
-                    const int n = rf_imin(n0 + c_, n_cols - 1);
-                    const int m = rf_imin(m0 + r_, m_rows - 1);
-                    dT[i_] = OutT((float(cT[i_]) * float(b.qs__op_xs[m])) * float(b.qs__op_ws[n]));
+                if constexpr (kCheckOver) {
+                    if (over) {
+                        TNX_FOR_HELD_V(dT, i_) dT[i_] = OutT(TNX_NAN);
+                    } else {
+                        TNX_FOR_HELD(cT, i_, r_, c_) {
+                            const int n = rf_imin(n0 + c_, n_cols - 1);
+                            const int m = rf_imin(m0 + r_, m_rows - 1);
+                            dT[i_] = OutT((float(cT[i_]) * XsLoader::read_xs(b, xs_seg, m)) * float(b.qs__op_ws[n]));
+                        }
+                    }
+                } else {
+                    TNX_FOR_HELD(cT, i_, r_, c_) {
+                        const int n = rf_imin(n0 + c_, n_cols - 1);
+                        const int m = rf_imin(m0 + r_, m_rows - 1);
+                        dT[i_] = OutT((float(cT[i_]) * XsLoader::read_xs(b, xs_seg, m)) * float(b.qs__op_ws[n]));
+                    }
                 }
             } else {
                 TNX_FOR_HELD_V(cT, i_) dT[i_] = OutT(cT[i_]);
             }
             store_tile<BM, BN, OutT>(dst, 0u, dT, m0, n0, rows, cols, m_rows, n_cols);
         }
+    }
+
+    /// Unified whole-K `matmul2d(BM, BN, dynamic_extent, multiply)` + `emit_out`.
+    /// Called by both `DenseInt8RfGemmCore::run` (MODE 0) and `DenseInt8NarrowExtCore` BM=32/64 RF.
+    template <
+        int BM, int BN, int NSG, bool IS_INT8, int kStoreKind, typename OutT,
+        typename XsLoader, bool kCheckOver,
+        typename Bindings, typename AT, typename BT>
+    static QS_DEVICE QS_FORCEINLINE void run_whole_k(
+        QS_CONST_REF(Bindings) b,
+        thread AT& tA,
+        thread BT& tB,
+        int ks,
+        int m0,
+        int n0,
+        int rows,
+        int cols,
+        int m_rows,
+        int n_cols,
+        int xs_seg
+    ) {
+        using namespace mpp::tensor_ops;
+        typedef metal::conditional_t<IS_INT8, int32_t, float> TACC;
+        constexpr auto desc = matmul2d_descriptor(
+            BM, BN, static_cast<int>(dynamic_extent), false, true, false,
+            matmul2d_descriptor::mode::multiply);
+        matmul2d<desc, execution_simdgroups<NSG>> op;
+        auto cT = op.template get_destination_cooperative_tensor<AT, BT, TACC>();
+        op.run(tA, tB, cT);
+        emit_out<BM, BN, NSG, IS_INT8, kStoreKind, OutT, XsLoader, kCheckOver>(
+            b, op, tA, tB, cT, ks, m0, n0, rows, cols, m_rows, n_cols, xs_seg);
     }
 #endif
 
@@ -277,8 +338,8 @@ struct DenseInt8RfGemmCore {
             matmul2d<desc, execution_simdgroups<NSG>> op;
             auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), TACC>();
             op.run(tA, tB, cT);
-            emit_out<BM, BN, IS_INT8, Store::kStoreKind, OutT>(
-                b, op, tA, tB, cT, ks, m0, n0, rows, cols, m_rows, n_cols);
+            emit_out<BM, BN, NSG, IS_INT8, Store::kStoreKind, OutT, DirectRfXsLoader, false>(
+                b, op, tA, tB, cT, ks, m0, n0, rows, cols, m_rows, n_cols, 0);
         } else {
             constexpr auto desc = matmul2d_descriptor(
                 BM, BN, 64, false, true, false,
@@ -293,8 +354,8 @@ struct DenseInt8RfGemmCore {
                 auto sb = tB.template slice<64, BN>(kb * 64, 0);
                 op.run(sa, sb, cT);
             }
-            emit_out<BM, BN, IS_INT8, Store::kStoreKind, OutT>(
-                b, op, a0, b0, cT, ks, m0, n0, rows, cols, m_rows, n_cols);
+            emit_out<BM, BN, NSG, IS_INT8, Store::kStoreKind, OutT, DirectRfXsLoader, false>(
+                b, op, a0, b0, cT, ks, m0, n0, rows, cols, m_rows, n_cols, 0);
         }
 #else
         (void)b;

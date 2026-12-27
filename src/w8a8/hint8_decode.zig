@@ -2549,33 +2549,22 @@ pub fn gemvHint8W8a16HwPreRotated(
 }
 
 fn refusalGemmI8NarrowB256FImpl(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int, xs_blk_major: bool) ?[]const u8 {
-    if (bn != 32 and bn != 64) return "BN must be 32 or 64";
-    if (nsg != 2 and nsg != 4) return "NSG must be 2 or 4";
-    const xqs = mlx.getShape(xq);
-    const wqs = mlx.getShape(wq);
-    if (xqs.len != 2 or wqs.len != 2 or xqs[1] != wqs[1]) return "xq and wq must be [M, K] and [N, K]";
-    const m = xqs[0];
-    const n = wqs[0];
-    const k = xqs[1];
-    if (m < 1 or m > narrow_max_m) return "M must be 1 to 32";
-    if (n < bn or @rem(n, bn) != 0) return "N must be a positive multiple of BN";
-    if (k < 256 or @rem(k, 256) != 0 or k > max_k) return "K must be a multiple of 256 from 256 to 65536";
-    if (mlx.mlx_array_dtype(xq) != .int8 or mlx.mlx_array_dtype(wq) != .int8) return "xq and wq must be int8";
-    if (mlx.mlx_array_dtype(xs) != .float32 or mlx.mlx_array_dtype(ws) != .float32) return "xs and ws must be f32";
-    const xss = mlx.getShape(xs);
-    const wss = mlx.getShape(ws);
-    const nb = @divExact(k, 256);
-    if (xs_blk_major) {
-        if (xss.len != 2 or xss[0] != nb or xss[1] != m) return "xs must be [K/256, M]";
-    } else {
-        if (xss.len != 2 or xss[0] != m or xss[1] != nb) return "xs must be [M, K/256]";
-    }
-    if (wss.len != 2 or wss[0] != nb or wss[1] != n) return "ws must be [K/256, N]";
-    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
-    const tm: i64 = @divTrunc(m + 15, 16);
-    const tn: i64 = @divExact(n, bn);
-    if (tm * tn * @as(i64, nsg) * 32 > std.math.maxInt(c_int)) return "the grid is too large";
-    return null;
+    const ext_v1 = @import("../dense_ext_v1_refusal.zig");
+    const root_mod = @import("../root.zig");
+    var xqb: [8]i32 = undefined;
+    var xsb: [8]i32 = undefined;
+    var wqb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return ext_v1.refusalGemmI8NarrowB256F(
+        root_mod.mlxArrayToExtDesc(xq, &xqb),
+        root_mod.mlxArrayToExtDesc(xs, &xsb),
+        root_mod.mlxArrayToExtDesc(wq, &wqb),
+        root_mod.mlxArrayToExtDesc(ws, &wsb),
+        root_mod.mlxDTypeToExtRefusal(out),
+        @intCast(bn),
+        @intCast(nsg),
+        xs_blk_major,
+    );
 }
 
 /// Why `gemmI8NarrowB256F` refuses a call, or null when it takes it.
@@ -2747,25 +2736,17 @@ fn narrowFusedKernel(in_dt: mlx.mlx_dtype) !mlx.mlx_fast_metal_kernel {
 
 /// Why `gemmI8NarrowFused` refuses a call, or null when it takes it.
 pub fn refusalGemmI8NarrowFused(x: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
-    const xsh = mlx.getShape(x);
-    const wqs = mlx.getShape(wq);
-    if (xsh.len != 2 or wqs.len != 2 or xsh[1] != wqs[1]) return "x and wq must be [M, K] and [N, K]";
-    const m = xsh[0];
-    const n = wqs[0];
-    const k = xsh[1];
-    if (m < 1 or m > narrow_fused_max_m) return "M must be 1 to 16";
-    if (n < 64 or @rem(n, 64) != 0) return "N must be a positive multiple of 64";
-    if (k < 256 or @rem(k, 256) != 0 or k > narrow_fused_max_k) return "K must be a multiple of 256 from 256 to 65536";
-    const xdt = mlx.mlx_array_dtype(x);
-    if (xdt != .bfloat16 and xdt != .float16 and xdt != .float32) return "x must be bf16, f16 or f32";
-    if (mlx.mlx_array_dtype(wq) != .int8) return "wq must be int8";
-    if (mlx.mlx_array_dtype(ws) != .float32) return "ws must be f32";
-    const wss = mlx.getShape(ws);
-    if (wss.len != 1 or wss[0] != n) return "ws must be [N]";
-    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
-    const tn: i64 = @divExact(n, 64);
-    if (tn * narrow_fused_nsg * 32 > std.math.maxInt(c_int)) return "the grid is too large";
-    return null;
+    const ext_v1 = @import("../dense_ext_v1_refusal.zig");
+    const root_mod = @import("../root.zig");
+    var xb: [8]i32 = undefined;
+    var wqb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return ext_v1.refusalGemmI8NarrowFused(
+        root_mod.mlxArrayToExtDesc(x, &xb),
+        root_mod.mlxArrayToExtDesc(wq, &wqb),
+        root_mod.mlxArrayToExtDesc(ws, &wsb),
+        root_mod.mlxDTypeToExtRefusal(out),
+    );
 }
 
 /// Single-launch fused H=256 rotation + per-256-block INT8 activation quantization + `16 x 64` NAX GEMM

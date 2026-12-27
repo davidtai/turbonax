@@ -313,9 +313,7 @@ fn gemvFastKernel(is_row: bool, fast_mode: u8) !mlx.mlx_fast_metal_kernel {
 /// `B256F` folds NSG slices apart at `BM=16` and one block after another at `BM=32/64`, so its bits at M 17..32 differ
 /// from the `BM=16` kernel's.
 pub fn selectNarrowBmFor(m: c_int, _: c_int, _: c_int, _: c_int) c_int {
-    if (m <= 16) return 16;
-    if (m <= 32) return 32;
-    return 64;
+    return @intCast(@import("../dense_ext_v1_refusal.zig").selectNarrowBm(@intCast(m)));
 }
 
 fn narrowGemmKernelWithMulti3(multi3: bool, is_block: bool, bm: c_int, bn: c_int, nsg: c_int) !mlx.mlx_fast_metal_kernel {
@@ -743,44 +741,21 @@ pub fn quantizeActSmallM(x: mlx.mlx_array, block_scaled: bool, s: mlx.mlx_stream
 
 /// Why `gemmI8NarrowWithOpts` refuses a call, or null when it takes it.
 pub fn refusalGemmI8NarrowWithOpts(xq: mlx.mlx_array, xs: mlx.mlx_array, wq: mlx.mlx_array, ws: mlx.mlx_array, out: mlx.mlx_dtype, bn: c_int, nsg: c_int) ?[]const u8 {
-    if (bn != 32 and bn != 64 and bn != 128) return "BN must be 32, 64, or 128";
-    if (nsg != 2 and nsg != 4) return "NSG must be 2 or 4";
-    const xqs = mlx.getShape(xq);
-    const wqs = mlx.getShape(wq);
-    if (xqs.len != 2 or wqs.len != 2 or xqs[1] != wqs[1]) return "xq and wq must be [M, K] and [N, K]";
-    const m = xqs[0];
-    const n = wqs[0];
-    const k = xqs[1];
-    if (m < 1 or m > narrow_max_m) return "M must be 1 to 64";
-    const bm = selectNarrowBmFor(m, n, bn, nsg);
-    if (bn == 128 and nsg > 2 and bm == 16) return "BN=128 requires NSG == 2";
-    if (bm == 16) {
-        if (n < bn or @rem(n, bn) != 0) return "N must be a positive multiple of BN";
-    } else {
-        if (n < bn or (@rem(n, bn) != 0 and (bn != 128 or @rem(n, 64) != 0))) {
-            return "N must be a positive multiple of BN (or 64 when BN=128 and M>16)";
-        }
-    }
-    if (k < 256 or @rem(k, 256) != 0 or k > max_k) return "K must be a multiple of 256 from 256 to 65536";
-    if (mlx.mlx_array_dtype(xq) != .int8 or mlx.mlx_array_dtype(wq) != .int8) return "xq and wq must be int8";
-    if (mlx.mlx_array_dtype(xs) != .float32 or mlx.mlx_array_dtype(ws) != .float32) return "xs and ws must be f32";
-    const xss = mlx.getShape(xs);
-    const wss = mlx.getShape(ws);
-    if (xss.len != wss.len) return "xs and ws must both be 1D (RF) or 2D (B256F)";
-    if (xss.len == 1) {
-        if (xss[0] != m or wss[0] != n) return "RF scales must be xs [M] and ws [N]";
-    } else if (xss.len == 2) {
-        const nb = @divExact(k, 256);
-        if (xss[0] != m or xss[1] != nb or wss[0] != n or wss[1] != nb) return "B256F scales must be xs [M, K/256] and ws [N, K/256]";
-    } else {
-        return "xs and ws must be [M]/[N] or [M, K/256]/[N, K/256]";
-    }
-    if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
-    const eff_nsg: c_int = if (bm == 64 and bn == 128) 4 else nsg;
-    const tm: i64 = @divTrunc(m + bm - 1, bm);
-    const tn: i64 = if (bm == 16) @divExact(n, bn) else @divTrunc(@as(i64, n) + bn - 1, bn);
-    if (tm * tn * @as(i64, eff_nsg) * 32 > std.math.maxInt(c_int)) return "the grid is too large";
-    return null;
+    const ext_v1 = @import("../dense_ext_v1_refusal.zig");
+    const root_mod = @import("../root.zig");
+    var xqb: [8]i32 = undefined;
+    var xsb: [8]i32 = undefined;
+    var wqb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return ext_v1.refusalGemmI8NarrowWithOpts(
+        root_mod.mlxArrayToExtDesc(xq, &xqb),
+        root_mod.mlxArrayToExtDesc(xs, &xsb),
+        root_mod.mlxArrayToExtDesc(wq, &wqb),
+        root_mod.mlxArrayToExtDesc(ws, &wsb),
+        root_mod.mlxDTypeToExtRefusal(out),
+        @intCast(bn),
+        @intCast(nsg),
+    );
 }
 
 /// Narrow M=1..64 INT8xINT8 NAX GEMM (`BM x BN`, `BM=16` for `M<=16`, `BM=32` for `M=17..32`, `BM=64` for `M=33..64`;
@@ -839,21 +814,31 @@ pub fn refusalGemmI8NarrowMulti3WithOpts(
     bn: c_int,
     nsg: c_int,
 ) ?[]const u8 {
-    if (refusalGemmI8NarrowWithOpts(xq0, xs0, wq, ws, out, bn, nsg)) |why| return why;
-    const x0s = mlx.getShape(xq0);
-    const xs0s = mlx.getShape(xs0);
-    for ([_]mlx.mlx_array{ xq1, xq2 }) |xq_i| {
-        if (mlx.mlx_array_dtype(xq_i) != .int8) return "xq1/xq2 must be int8";
-        if (!std.mem.eql(c_int, x0s, mlx.getShape(xq_i))) return "xq0/xq1/xq2 must have identical shape";
-    }
-    for ([_]mlx.mlx_array{ xs1, xs2 }) |xs_i| {
-        if (mlx.mlx_array_dtype(xs_i) != .float32) return "xs1/xs2 must be f32";
-        if (!std.mem.eql(c_int, xs0s, mlx.getShape(xs_i))) return "xs0/xs1/xs2 must have identical shape";
-    }
-    const n = mlx.getShape(wq)[0];
-    if (n0 <= 0 or n01 <= n0 or n01 >= n) return "multi3 split points must satisfy 0 < n0 < n01 < N";
-    if (@rem(n0, bn) != 0 or @rem(n01, bn) != 0) return "multi3 split points n0 and n01 must be multiples of BN";
-    return null;
+    const ext_v1 = @import("../dense_ext_v1_refusal.zig");
+    const root_mod = @import("../root.zig");
+    var xq0b: [8]i32 = undefined;
+    var xs0b: [8]i32 = undefined;
+    var xq1b: [8]i32 = undefined;
+    var xs1b: [8]i32 = undefined;
+    var xq2b: [8]i32 = undefined;
+    var xs2b: [8]i32 = undefined;
+    var wqb: [8]i32 = undefined;
+    var wsb: [8]i32 = undefined;
+    return ext_v1.refusalGemmI8NarrowMulti3WithOpts(
+        root_mod.mlxArrayToExtDesc(xq0, &xq0b),
+        root_mod.mlxArrayToExtDesc(xs0, &xs0b),
+        root_mod.mlxArrayToExtDesc(xq1, &xq1b),
+        root_mod.mlxArrayToExtDesc(xs1, &xs1b),
+        root_mod.mlxArrayToExtDesc(xq2, &xq2b),
+        root_mod.mlxArrayToExtDesc(xs2, &xs2b),
+        root_mod.mlxArrayToExtDesc(wq, &wqb),
+        root_mod.mlxArrayToExtDesc(ws, &wsb),
+        @intCast(n0),
+        @intCast(n01),
+        root_mod.mlxDTypeToExtRefusal(out),
+        @intCast(bn),
+        @intCast(nsg),
+    );
 }
 
 /// Why `gemmI8NarrowMulti3` refuses a call, or null when it takes it.
