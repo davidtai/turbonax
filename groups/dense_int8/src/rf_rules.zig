@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single-owner pure-Zig parameter and schedule derivation rules shared by BOTH
-//! v1 (`src/root.zig:configFor`, `src/root.zig:refusal`, `src/root.zig:gemmWith`)
-//! and v2 (`groups/dense_int8/src/rf_dispatch.zig`).
+//! Single-owner pure-Zig parameter and schedule derivation rules for
+//! `DenseInt8RfGemmCore` (`groups/dense_int8/src/rf_dispatch.zig`).
 //!
 //! Every tile, split-K factor, swizzle, 2D-order, mode, grid size, and refusal check
 //! for `gemm.metal` MODE 0/1 comes from this module so callers pass only tensors and
@@ -37,8 +36,7 @@ pub fn dflashBatchConfig(m: c_int, n: c_int, k: c_int) ?tune.Config {
     return null;
 }
 
-/// Single-owner MODE 0/1 schedule selector called by both v1 (`src/root.zig:configFor`)
-/// and v2 (`groups/dense_int8/src/rf_dispatch.zig`).
+/// Single-owner MODE 0/1 schedule selector (`groups/dense_int8/src/rf_dispatch.zig`).
 /// Returns `null` only when `route` is incompatible with `kind` (e.g. `.router_small_m`
 /// with `.int8`, or `.dflash_batch` with `.bf16`).
 pub fn rfConfigFor(arch: []const u8, kind: tune.Kind, m: c_int, n: c_int, k: c_int, route: RfRoute) ?tune.Config {
@@ -53,7 +51,7 @@ pub fn rfConfigFor(arch: []const u8, kind: tune.Kind, m: c_int, n: c_int, k: c_i
     };
 }
 
-/// Convert `tune.Config` into the MLX-free refusal/grid config struct (`dense_rf_v1_refusal.GemmConfig`).
+/// Convert `tune.Config` into the MLX-free refusal/grid config struct (`rf_refusal.GemmConfig`).
 pub fn toRefusalConfig(cfg: tune.Config) refusal.GemmConfig {
     return .{
         .mode = @intCast(cfg.mode),
@@ -69,7 +67,7 @@ pub fn toRefusalConfig(cfg: tune.Config) refusal.GemmConfig {
 }
 
 /// Single-owner per-slice threadgroup count for `gemm.metal` MODE 0/1 (`no_dead_tg = false`),
-/// delegating directly to `dense_rf_v1_refusal.gemmThreadgroups`.
+/// delegating directly to `rf_refusal.gemmThreadgroups`.
 pub fn sliceThreadgroups64(cfg: tune.Config, m: u32, n: u32) u64 {
     const tgs = refusal.gemmThreadgroups(toRefusalConfig(cfg), @intCast(m), @intCast(n), false);
     return @intCast(tgs);
