@@ -248,7 +248,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("groups/hc/src/graphs.zig"),
         .target = host_target,
         .optimize = .debug,
-        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_host_mod },
+        },
     });
     const dense_int8_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/dense_int8/src/graphs.zig"),
@@ -416,6 +419,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
         },
     });
     const dense_rf_rules_mod = b.createModule(.{
@@ -1223,6 +1227,29 @@ pub fn build(b: *std.Build) void {
     const run_hc_affine_q8g64_gate = b.addRunArtifact(hc_affine_q8g64_gate_test);
     run_hc_affine_q8g64_gate.has_side_effects = true;
     gpu_hc_affine_q8g64_gate_step.dependOn(&run_hc_affine_q8g64_gate.step);
+
+    const hc_unified_parity_test = addStrictTest(b, .{
+        .name = "turbonax-hc-unified-parity-gate",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_hc_unified_parity_gate.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_hc", .module = hc_mod },
+                .{ .name = "sign_lut", .module = sign_lut_mod },
+                .{ .name = "turbonax_quant", .module = quant_mod },
+                .{ .name = "microbench_core", .module = mb_core_mod },
+            },
+        }),
+    });
+    const gpu_hc_unified_parity_compile_step = b.step("gpu-hc-unified-compile", "Compile Unified HC (HINT8/HINT4L/oQ4e, BM=1..8) 0-ULP parity gate without touching GPU");
+    gpu_hc_unified_parity_compile_step.dependOn(&b.addInstallArtifact(hc_unified_parity_test, .{}).step);
+
+    const gpu_hc_unified_parity_step = b.step("gpu-hc-unified-parity", "Run Unified HC (HINT8/HINT4L/oQ4e, BM=1..8) 0-ULP parity and row-invariance GPU gate");
+    const run_hc_unified_parity = b.addRunArtifact(hc_unified_parity_test);
+    run_hc_unified_parity.has_side_effects = true;
+    gpu_hc_unified_parity_step.dependOn(&run_hc_unified_parity.step);
 
     const hc_affine_prefill_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_hc_affine_prefill_gate.zig"),
