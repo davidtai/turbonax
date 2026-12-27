@@ -236,7 +236,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("groups/gdn/src/graphs.zig"),
         .target = host_target,
         .optimize = .debug,
-        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_host_mod },
+        },
     });
     const hc_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/hc/src/graphs.zig"),
@@ -397,6 +400,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
         },
     });
     const hc_mod = b.addModule("turbonax_hc", .{
@@ -2560,6 +2564,29 @@ pub fn build(b: *std.Build) void {
     const run_gdn_1disp_grid_gate = b.addRunArtifact(gdn_1disp_grid_gate_test);
     run_gdn_1disp_grid_gate.has_side_effects = true;
     gpu_gdn_1disp_grid_gate_step.dependOn(&run_gdn_1disp_grid_gate.step);
+
+    // Unified GDN NormGate + Split-4 Step/Tree-Verify 0-ULP Parity & Row-Invariance Gate (qwen4#208 Slice 3a)
+    const gdn_unified_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_gdn_unified_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+        },
+    });
+    const gdn_unified_parity_test = addStrictTest(b, .{
+        .name = "turbonax-gdn-unified-parity",
+        .root_module = gdn_unified_parity_mod,
+        .filters = &.{"gpu-gdn-unified-parity:"},
+    });
+    const gpu_gdn_unified_compile_step = b.step("gpu-gdn-unified-compile", "Compile unified GDN NormGate + Split-4 Step/Tree-Verify parity gate");
+    gpu_gdn_unified_compile_step.dependOn(&b.addInstallArtifact(gdn_unified_parity_test, .{}).step);
+
+    const gpu_gdn_unified_parity_step = b.step("gpu-gdn-unified-parity", "Run unified GDN NormGate + Split-4 Step/Tree-Verify 0-ULP parity and row-invariance gate");
+    const run_gdn_unified_parity = b.addRunArtifact(gdn_unified_parity_test);
+    run_gdn_unified_parity.has_side_effects = true;
+    gpu_gdn_unified_parity_step.dependOn(&run_gdn_unified_parity.step);
 
     // Qwen4 Staging-Retirement Ports GPU Parity, Oracle & Core-Math Mutant Gate (8 functions + generic DET5)
     const staging_ports_gate_mod = b.createModule(.{
