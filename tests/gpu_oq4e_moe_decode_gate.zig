@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const bf16 = @import("turbonax_nax_bf16");
 const int8 = @import("turbonax_nax_int8");
 const stock_fx = @import("oq4e_decode_fixture.zig");
@@ -343,7 +344,7 @@ fn runStockMlxReference(
             try encodeStockQmv1Row(&enc, psos, .q8_g128_fast, fix.su_q, fix.su_s, fix.su_b, x_row, sh_u_tmp, h, ns);
             switch (gate_mode) {
                 .q8_g64 => try encodeStockQmv1Row(&enc, psos, .q8_g64_fast_pr1, fix.g_q, fix.g_s, fix.g_b, x_row, g_tmp, h, 1),
-                .bf16_split8 => try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_row, fix.g_bf16, g_tmp, .mlx),
+                .bf16_split8 => try qs_ops.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_row, fix.g_bf16, g_tmp, .mlx),
             }
             enc.end();
             _ = try cb.commitAndWait();
@@ -1266,16 +1267,16 @@ test "oq4e moe decode speed: standard speed gate M=1..16 vs old NAX BF16 MoE pat
                 _ = try bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.q8_g128, self.xm, self.fx.sg_q, self.fx.sg_s, self.fx.sg_b, self.shgm, self.sksc);
                 _ = try bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.q8_g128, self.xm, self.fx.su_q, self.fx.su_s, self.fx.su_b, self.shum, self.sksc);
                 enc.memoryBarrierBuffers();
-                try qs.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.shgm, self.shum, self.sham, .silu_mul);
+                try qs_ops.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.shgm, self.shum, self.sham, .silu_mul);
                 enc.memoryBarrierBuffers();
                 _ = try bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.q8_g128, self.sham, self.fx.sd_q, self.fx.sd_s, self.fx.sd_b, self.shdm, self.sksc);
                 _ = try bf16.moe_dispatch.encodeMoe(self.ctx.dev, &self.ctx.pipelines, enc, .{ .expert_offsets = self.of, .token_indices = self.tk }, self.xm, .{ .mlx_q4_g64 = .{ .qweight = self.w1f, .scales = self.s1f, .biases = self.b1f } }, .grouped_bf16, self.y1m, self.mt);
                 enc.memoryBarrierBuffers();
                 _ = try sigtab.encodeSwigluJoined(self.ctx.dev, &self.ctx.pipelines, enc, .{ .both = self.y1m, .sigtab = self.st, .y_out = self.midm });
-                try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2au, 0);
-                try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2hu, 0);
-                try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2o, 0);
-                try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2ro, 0);
+                try qs_ops.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2au, 0);
+                try qs_ops.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2hu, 0);
+                try qs_ops.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2o, 0);
+                try qs_ops.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2ro, 0);
                 enc.memoryBarrierBuffers();
                 _ = try bf16.moe_dispatch.encodeMoe(self.ctx.dev, &self.ctx.pipelines, enc, .{ .expert_offsets = self.of, .token_indices = self.itk }, self.midm, .{ .mlx_q4_g64 = .{ .qweight = self.w2f, .scales = self.s2f, .biases = self.b2f } }, .{ .det_i32_scatter = .{
                     .scatter_indices = self.tk,
@@ -1292,11 +1293,11 @@ test "oq4e moe decode speed: standard speed gate M=1..16 vs old NAX BF16 MoE pat
                     .y_row_ovf = self.y2ro,
                     .y_out = self.y2b,
                 });
-                try qs.ops.sigmoid(self.ctx.dev, &self.ctx.pipelines, enc, self.sg1m, self.sgsig, .mlx);
+                try qs_ops.ops.sigmoid(self.ctx.dev, &self.ctx.pipelines, enc, self.sg1m, self.sgsig, .mlx);
                 enc.memoryBarrierBuffers();
-                try qs.ops.elemwiseBroadcast(self.ctx.dev, &self.ctx.pipelines, enc, self.shdm, self.sgsig2, self.shgat, .mul);
+                try qs_ops.ops.elemwiseBroadcast(self.ctx.dev, &self.ctx.pipelines, enc, self.shdm, self.sgsig2, self.shgat, .mul);
                 enc.memoryBarrierBuffers();
-                try qs.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.y2b, self.shgat, self.yom, .add);
+                try qs_ops.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.y2b, self.shgat, self.yom, .add);
             }
             fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                 _ = try moe_dec.encodeGateUp(self.ctx.dev, &self.ctx.pipelines, enc, .{

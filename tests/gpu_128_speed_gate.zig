@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const gdn = @import("turbonax_gdn");
 const qsa = @import("turbonax_qsa");
 const dflash2 = @import("turbonax_dflash2");
@@ -762,18 +763,18 @@ fn runAllWinnerRows(allocator: std.mem.Allocator, ctx: *qs.Context, smoke_only: 
                 ov_m: qs.Tensor,
                 fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                     const mi2: i32 = @intCast(self.m);
-                    try qs.ops.stridedSliceCopyBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.qkvi_m, viewContig(self.qr_m, &.{ mi2, 4096 }), self.m, 77, 0, 32, 128);
-                    try qs.ops.stridedSliceCopyBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.qkvi_m, viewContig(self.kr_m, &.{ mi2, 512 }), self.m, 77, 64, 4, 128);
-                    try qs.ops.stridedSliceCopyBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.qkvi_m, viewContig(self.vr_m, &.{ mi2, 512 }), self.m, 77, 68, 4, 128);
+                    try qs_ops.ops.stridedSliceCopyBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.qkvi_m, viewContig(self.qr_m, &.{ mi2, 4096 }), self.m, 77, 0, 32, 128);
+                    try qs_ops.ops.stridedSliceCopyBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.qkvi_m, viewContig(self.kr_m, &.{ mi2, 512 }), self.m, 77, 64, 4, 128);
+                    try qs_ops.ops.stridedSliceCopyBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.qkvi_m, viewContig(self.vr_m, &.{ mi2, 512 }), self.m, 77, 68, 4, 128);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, enc, viewContig(self.qr_m, &.{ mi2 * HQ, HD }), self.q_norm, viewContig(self.qn_m, &.{ mi2 * HQ, HD }), 1e-6, .fast_lossless);
-                    try qs.ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, enc, viewContig(self.kr_m, &.{ mi2 * HKV, HD }), self.k_norm, viewContig(self.kn_m, &.{ mi2 * HKV, HD }), 1e-6, .fast_lossless);
+                    try qs_ops.ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, enc, viewContig(self.qr_m, &.{ mi2 * HQ, HD }), self.q_norm, viewContig(self.qn_m, &.{ mi2 * HQ, HD }), 1e-6, .fast_lossless);
+                    try qs_ops.ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, enc, viewContig(self.kr_m, &.{ mi2 * HKV, HD }), self.k_norm, viewContig(self.kn_m, &.{ mi2 * HKV, HD }), 1e-6, .fast_lossless);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.rope(self.ctx.dev, &self.ctx.pipelines, enc, viewBhsdFromMhd(self.qn_m, mi2, HQ, HD), self.oq_m, 64, false, 10_000_000.0, 1.0, 0, .mlx);
-                    try qs.ops.rope(self.ctx.dev, &self.ctx.pipelines, enc, viewBhsdFromMhd(self.kn_m, mi2, HKV, HD), self.krot_m, 64, false, 10_000_000.0, 1.0, 0, .mlx);
-                    try qs.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, viewBhsdFromMhd(self.vr_m, mi2, HKV, HD), self.vb_m);
+                    try qs_ops.ops.rope(self.ctx.dev, &self.ctx.pipelines, enc, viewBhsdFromMhd(self.qn_m, mi2, HQ, HD), self.oq_m, 64, false, 10_000_000.0, 1.0, 0, .mlx);
+                    try qs_ops.ops.rope(self.ctx.dev, &self.ctx.pipelines, enc, viewBhsdFromMhd(self.kn_m, mi2, HKV, HD), self.krot_m, 64, false, 10_000_000.0, 1.0, 0, .mlx);
+                    try qs_ops.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, viewBhsdFromMhd(self.vr_m, mi2, HKV, HD), self.vb_m);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.kvAppendPairBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.krot_m, self.vb_m, self.ok_m, self.ov_m, 0);
+                    try qs_ops.ops.kvAppendPairBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.krot_m, self.vb_m, self.ok_m, self.ov_m, 0);
                 }
                 fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                     _ = try qsa.encodeAttnPrefillQkvPrepKvBf16(self.ctx.dev, &self.ctx.pipelines, enc, .{
@@ -881,20 +882,20 @@ fn runAllWinnerRows(allocator: std.mem.Allocator, ctx: *qs.Context, smoke_only: 
                             const fl: i32 = @intCast(self.first_len);
                             const sk1 = viewContig(try self.kt_b.advanceBytes(src_hb), &.{ fl, 128 });
                             const dk1 = viewContig(try self.k_ring.advanceBytes(dst_hb + @as(usize, self.write_start) * D * 2), &.{ fl, 128 });
-                            try qs.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, sk1, dk1);
+                            try qs_ops.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, sk1, dk1);
                             const sv1 = viewContig(try self.vt_b.advanceBytes(src_hb), &.{ fl, 128 });
                             const dv1 = viewContig(try self.v_ring.advanceBytes(dst_hb + @as(usize, self.write_start) * D * 2), &.{ fl, 128 });
-                            try qs.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, sv1, dv1);
+                            try qs_ops.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, sv1, dv1);
                         }
                         if (self.wrap_len > 0) {
                             const wl: i32 = @intCast(self.wrap_len);
                             const woff = src_hb + @as(usize, self.first_len) * D * 2;
                             const sk2 = viewContig(try self.kt_b.advanceBytes(woff), &.{ wl, 128 });
                             const dk2 = viewContig(try self.k_ring.advanceBytes(dst_hb), &.{ wl, 128 });
-                            try qs.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, sk2, dk2);
+                            try qs_ops.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, sk2, dk2);
                             const sv2 = viewContig(try self.vt_b.advanceBytes(woff), &.{ wl, 128 });
                             const dv2 = viewContig(try self.v_ring.advanceBytes(dst_hb), &.{ wl, 128 });
-                            try qs.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, sv2, dv2);
+                            try qs_ops.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, sv2, dv2);
                         }
                     }
                 }
