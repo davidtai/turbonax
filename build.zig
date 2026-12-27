@@ -312,6 +312,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
+    const fc_pipeline_mod = b.createModule(.{
+        .root_source_file = b.path("groups/common/fc_pipeline.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+    });
 
     const nax_int8_mod = b.addModule("turbonax_nax_int8", .{
         .root_source_file = b.path("groups/nax_int8/src/root.zig"),
@@ -321,6 +327,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const qsa_mod = b.addModule("turbonax_qsa", .{
@@ -351,6 +358,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const dense_int8_mod = b.addModule("turbonax_dense_int8", .{
@@ -361,6 +369,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const pack_mod = b.addModule("turbonax_pack", .{
@@ -380,6 +389,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_pack", .module = pack_mod },
             .{ .name = "hint8_format", .module = hint8_format_mod },
             .{ .name = "sign_lut", .module = sign_lut_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const dflash2_mod = b.addModule("turbonax_dflash2", .{
@@ -400,6 +410,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const gemm_gather_mod = b.addModule("turbonax_gemm_gather", .{
@@ -431,6 +442,7 @@ pub fn build(b: *std.Build) void {
     const v2_step = b.step("v2-test", "Run PR 1 host tests, served-dispatch table check/self-test, and Metal 4.0 AIR lint");
     inline for (.{
         .{ "sign_lut", sign_lut_mod },
+        .{ "fc_pipeline", fc_pipeline_mod },
         .{ "hint8_format", hint8_format_mod },
         .{ "w8a8_block_f64", w8a8_block_f64_mod },
         .{ "retrofit", retrofit_mod },
@@ -623,6 +635,32 @@ pub fn build(b: *std.Build) void {
     pkg_d_refusal_parity_step.dependOn(&run_pkg_d_refusal_parity.step);
     v2_step.dependOn(&run_pkg_d_refusal_parity.step);
     step.dependOn(&run_pkg_d_refusal_parity.step);
+
+    // Pure-Zig BF16 MoE Decode v1-vs-v2 refusal-parity host test (uses shared `groups/common/refusal_grid.zig`).
+    const v1_bf16_moe_refusal_mod = b.createModule(.{
+        .root_source_file = b.path("src/w8a8/bf16_moe_refusal.zig"),
+        .target = host_target,
+        .optimize = optimize,
+    });
+    const bf16_moe_decode_refusal_test = addStrictTest(b, .{
+        .name = "turbonax-bf16-moe-decode-refusal-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/bf16_moe_decode_refusal_test.zig"),
+            .target = host_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "refusal_grid", .module = refusal_grid_mod },
+                .{ .name = "v1_bf16_moe_refusal", .module = v1_bf16_moe_refusal_mod },
+                .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            },
+        }),
+    });
+    const run_bf16_moe_decode_refusal = b.addRunArtifact(bf16_moe_decode_refusal_test);
+    const bf16_moe_decode_refusal_step = b.step("bf16-moe-decode-refusal-test", "Run BF16 MoE decode v1-vs-v2 refusal parity host test");
+    bf16_moe_decode_refusal_step.dependOn(&run_bf16_moe_decode_refusal.step);
+    v2_step.dependOn(&run_bf16_moe_decode_refusal.step);
+    step.dependOn(&run_bf16_moe_decode_refusal.step);
 
     // Generated served-dispatch table freshness + negative mutant self-test (wrong define & dropped row).
     const table_check_cmd = b.addSystemCommand(&.{
@@ -1735,6 +1773,44 @@ pub fn build(b: *std.Build) void {
     run_bf16_moe_det_gate.has_side_effects = true;
     gpu_bf16_moe_det_gate_step.dependOn(&run_bf16_moe_det_gate.step);
 
+    // BF16 MoE Decode (`src/w8a8/bf16_moe.metal`, all 26 S1/S2 graphs) GPU 0-ULP Parity, Mutants & `-Dmicrobench` Speed Gate
+    const bf16_moe_decode_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_bf16_moe_decode_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+            .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    bf16_moe_decode_gate_mod.addAnonymousImport("v1_bf16_moe_metal", .{ .root_source_file = b.path("src/w8a8/bf16_moe.metal") });
+    const bf16_moe_decode_parity_test = addStrictTest(b, .{
+        .name = "turbonax-bf16-moe-decode-parity",
+        .root_module = bf16_moe_decode_gate_mod,
+        .filters = &.{"gpu-bf16-moe-decode-parity:"},
+    });
+    const bf16_moe_decode_gate_test = addStrictTest(b, .{
+        .name = "turbonax-bf16-moe-decode-gate",
+        .root_module = bf16_moe_decode_gate_mod,
+        .filters = &.{"gpu-bf16-moe-decode-abba:"},
+    });
+    const gpu_bf16_moe_decode_compile_step = b.step("gpu-bf16-moe-decode-compile", "Compile BF16 MoE decode GPU parity and speed gate binaries");
+    gpu_bf16_moe_decode_compile_step.dependOn(&b.addInstallArtifact(bf16_moe_decode_parity_test, .{}).step);
+    gpu_bf16_moe_decode_compile_step.dependOn(&b.addInstallArtifact(bf16_moe_decode_gate_test, .{}).step);
+
+    const gpu_bf16_moe_decode_parity_step = b.step("gpu-bf16-moe-decode-parity", "Run BF16 MoE decode GPU 0-ULP parity across all 3 served graphs + 2 kernel mutants");
+    const run_bf16_moe_decode_parity = b.addRunArtifact(bf16_moe_decode_parity_test);
+    run_bf16_moe_decode_parity.has_side_effects = true;
+    gpu_bf16_moe_decode_parity_step.dependOn(&run_bf16_moe_decode_parity.step);
+
+    const gpu_bf16_moe_decode_gate_step = b.step("gpu-bf16-moe-decode-gate", "Run BF16 MoE decode standard -Dmicrobench paired speed gate");
+    const run_bf16_moe_decode_gate = b.addRunArtifact(bf16_moe_decode_gate_test);
+    run_bf16_moe_decode_gate.has_side_effects = true;
+    gpu_bf16_moe_decode_gate_step.dependOn(&run_bf16_moe_decode_gate.step);
+
     // MLX-Exact Two-Launch oQ4e MoE Decode (`M = 1..16`) GPU 0-ULP Parity, 6 Mutants & M5 Ultra Speed Gate
     const oq4e_moe_decode_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_oq4e_moe_decode_gate.zig"),
@@ -2257,6 +2333,29 @@ pub fn build(b: *std.Build) void {
     run_pkg_c_staged_mxfp4.has_side_effects = true;
     gpu_pkg_c_staged_mxfp4_gate_step.dependOn(&run_pkg_c_staged_mxfp4.step);
 
+    // Q2-G64 LM-Head & HINT8 Rerank Non-Finite Propagation Gate (#127)
+    const q2_nonfinite_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_q2_lm_head_nonfinite_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    const q2_nonfinite_test = addStrictTest(b, .{
+        .name = "turbonax-q2-nonfinite-parity",
+        .root_module = q2_nonfinite_gate_mod,
+        .filters = &.{v2_filter orelse "gpu-q2-nonfinite:"},
+    });
+    const gpu_q2_nonfinite_compile_step = b.step("gpu-q2-nonfinite-compile", "Compile Q2 LM-head non-finite propagation GPU gate without running");
+    gpu_q2_nonfinite_compile_step.dependOn(&q2_nonfinite_test.step);
+
+    const gpu_q2_nonfinite_parity_step = b.step("gpu-q2-nonfinite-parity", "Run Q2 LM-head non-finite propagation & revert-mutant GPU gate (#127)");
+    const run_q2_nonfinite_parity = b.addRunArtifact(q2_nonfinite_test);
+    run_q2_nonfinite_parity.has_side_effects = true;
+    gpu_q2_nonfinite_parity_step.dependOn(&run_q2_nonfinite_parity.step);
+
     // Attach canonical `microbench_core` (or fail-closed stub when `-Dmicrobench` is omitted)
     // to every GPU gate test module so all speed gates share one timer interface.
     for ([_]*std.Build.Module{
@@ -2286,6 +2385,7 @@ pub fn build(b: *std.Build) void {
         oq4e_verify_parity_mod,
         pkg_d_gate_mod,
         pkg_c_gate_mod,
+        q2_nonfinite_gate_mod,
     }) |gate_mod| {
         gate_mod.addImport("microbench_core", mb_core_mod);
     }
