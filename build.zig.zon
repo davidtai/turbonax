@@ -25,11 +25,11 @@
             .lazy = true,
         },
         // Pinned Quicksilver runtime, op_contract (CBC), quickgroup_fusion DAG compiler,
-        // single-owner `qs_nonfinite.h` / `qs_nonfinite_lint` (#1749), Batches 28-41 (1ba9d4ff) with the int8 scale
+        // single-owner `qs_nonfinite.h` / `qs_nonfinite_lint` (#1749), Batches 28-44 (d430a27c) with the int8 scale
         // helpers (#1944).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#1ba9d4ffaf8955fcb8f2413dfec87e16fa5e8de2",
-            .hash = "quicksilver-0.1.0-v3PSM2Sq1AJeHhPzlIsDX5d_Vk3S19EFFGQYrQXqfE_l",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#d430a27ce666aa0f5d4a937a037c6ed3dd2aec98",
+            .hash = "quicksilver-0.1.0-v3PSM2cmAQNBwpnAYwOtxHmYXWC8x8E0G8NkZtfSNaRy",
         },
     },
 }

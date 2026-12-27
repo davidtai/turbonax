@@ -485,28 +485,11 @@ fn compileVerbatimV1RotRouterGateViaCustomKernel(
 }
 
 test "host: generated served-dispatch table invariants and coverage accounting" {
-    // Every surviving v2_graph mapped in the TSV-generated table must match turbonax_fusion_generated's
-    // emitted math_mode (single source of truth: tests/data/qwen4-served-dispatches.tsv).
-    // Legacy families retired in epic #208 (superseded by unified KGDAGs) are explicitly allowlisted
-    // here so any accidental deletion of a surviving graph still fails closed.
+    // Every v2_graph mapped in the TSV-generated table must be a live graph in
+    // turbonax_fusion_generated with matching math_mode (retired legacy rows map to `null`).
     var mapped_mm_checked: usize = 0;
     for (table.ROWS) |row| {
         const gid = row.v2_graph orelse continue;
-        const retired_legacy = switch (row.family) {
-            .moe_group_small_m_desc,
-            .hint4l_moe_decode,
-            .gdn_decode_1disp_strided,
-            .gdn_norm_gate_quant,
-            .hc_l1_fast,
-            .hc_l2_u2v,
-            => true,
-            .moe_sum_topk_shared => !(row.sum_topk.?.use_inv_pair),
-            else => false,
-        };
-        if (retired_legacy) {
-            try std.testing.expectEqual(@as(?qs.MathMode, null), fusion_gen.mathModeForGraph(gid));
-            continue;
-        }
         const got = fusion_gen.mathModeForGraph(gid) orelse return error.MissingGeneratedGraphMathMode;
         try std.testing.expectEqual(toQsMathMode(row.math_mode), got);
         mapped_mm_checked += 1;
@@ -612,7 +595,6 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(table.SUPPORTED_INTER, nax_int8.swiglu_rot.SUPPORTED_INTER);
     try std.testing.expectEqual(table.SUPPORTED_K_OUT, nax_int8.sum_topk_shared.SUPPORTED_K_OUT);
     try std.testing.expectEqual(table.SUPPORTED_EXPERTS, nax_int8.moe_route_gate.MAX_EXPERTS);
-    try std.testing.expectEqual(table.ROUTE_SMALL_M_MAX_PAIRS, nax_int8.moe_route_gate.MAX_SMALL_M_PAIRS);
     try std.testing.expectEqual(table.ROUTE_HYBRID_MAX_PAIRS, nax_int8.moe_route_gate.MAX_HYBRID_PAIRS);
     try std.testing.expectEqual(table.ROUTE_HYBRID_T_HOT, nax_int8.moe_route_gate.HYBRID_T_HOT);
     try std.testing.expectEqual(table.SUPPORTED_TOPK, nax_int8.moe_route_gate.SUPPORTED_TOPK);
@@ -636,9 +618,9 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try std.testing.expectEqual(@as(usize, 2), swrot_rows);
     try std.testing.expectEqual(@as(usize, 2), covered_swrot_rows);
     try std.testing.expectEqual(@as(usize, 4), sum_topk_rows);
-    try std.testing.expectEqual(@as(usize, 4), covered_sum_topk_rows);
+    try std.testing.expectEqual(@as(usize, 2), covered_sum_topk_rows);
     try std.testing.expectEqual(@as(usize, 1), group_sm_rows);
-    try std.testing.expectEqual(@as(usize, 1), covered_group_sm_rows);
+    try std.testing.expectEqual(@as(usize, 0), covered_group_sm_rows);
     try std.testing.expectEqual(@as(usize, 1), rot_rg_rows);
     try std.testing.expectEqual(@as(usize, 1), covered_rot_rg_rows);
     try std.testing.expectEqual(@as(usize, 15), qsa_rows);
@@ -652,7 +634,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try coop_b256_gate.runCoopB256HostContractTests();
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 14 + 3 + 29 + 12 + 17 + 7 + 3 + 4 + 6 + 3 + 5,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 10 + 3 + 5 + 12 + 17 + 7 + 3 + 4 + 3 + 5,
     );
 }
 

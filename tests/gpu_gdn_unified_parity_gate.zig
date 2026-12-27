@@ -484,7 +484,23 @@ test "gpu-gdn-unified-parity: step_split4_verify_tree & linear (128 TGs) 0-ULP v
         const pg_new = try harness.allocGuardedTensor(&arena, &.{ 1, tl_i, @intCast(HV), 2 }, .float32, true);
         const ci_new = try harness.allocGuardedTensor(&arena, &.{ 1, 3 + tl_i, @intCast(C_DIM) }, .bfloat16, true);
 
+        // At TL=3 there is only one non-linear rooted tree (`[-1, 0, 0]`), so `br` and `hb`
+        // produce the exact same parent table; pin that algebraically and skip redundant `hb` at TL=3,
+        // while pinning that `br` and `hb` are distinct topologies for every TL in 4..8.
+        {
+            var br_chk: [6 * 8]i32 = undefined;
+            var hb_chk: [6 * 8]i32 = undefined;
+            buildBranchingParents(br_chk[0 .. 6 * tl], tl);
+            buildHighestBankParents(hb_chk[0 .. 6 * tl], tl);
+            if (tl == 3) {
+                try std.testing.expectEqualSlices(i32, br_chk[0 .. 6 * tl], hb_chk[0 .. 6 * tl]);
+            } else {
+                try std.testing.expect(!std.mem.eql(i32, br_chk[0 .. 6 * tl], hb_chk[0 .. 6 * tl]));
+            }
+        }
+
         for ([_]bool{ false, true }) |highest_bank| {
+            if (highest_bank and tl == 3) continue;
             const p_slice = parents.hostSlice(i32).?;
             if (highest_bank) {
                 buildHighestBankParents(p_slice, tl);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed Quicksilver CBC runtime dispatch for `hint8_moe_sum_topk_shared_v4`
-//! (`ContigTopk8Bf16Loader`) and `hint8_moe_sum_topk_shared_inv_v4` (`InvPairTopk8Bf16Loader`)
-//! over the decomposed KGDAG `Loader -> MoeSumTopkCore -> SharedSigmoidGateAddHook -> Bf16Vec8Store`.
+//! Fail-closed Quicksilver CBC runtime dispatch for `hint8_moe_sum_topk_shared_inv_v4`
+//! (`InvPairTopk8Bf16Loader`) over the decomposed KGDAG
+//! `InvPairTopk8Bf16Loader -> MoeSumTopkCore -> SharedSigmoidGateAddHook -> Bf16Vec8Store`.
 //!
 //! ## Ordering contract (`hint8_moe_sum_topk_shared_inv_dep_v4` replacement)
 //! Both `hint8_moe_sum_topk_shared_inv_v4` and `hint8_moe_sum_topk_shared_inv_dep_v4` map to the

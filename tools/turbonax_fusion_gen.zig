@@ -367,7 +367,6 @@ noinline fn emitOneGraph(
             "#define TNX_SUPPORTED_K_OUT {d}\n" ++
             "#define TNX_SUPPORTED_EXPERTS {d}\n" ++
             "#define TNX_SUPPORTED_TOPK {d}\n" ++
-            "#define TNX_ROUTE_SMALL_M_MAX_PAIRS {d}\n" ++
             "#define TNX_ROUTE_HYBRID_MAX_PAIRS {d}\n" ++
             "#define TNX_ROUTE_HYBRID_T_HOT {d}\n" ++
             "#define TNX_ROUTE_HYBRID_SMEM_BYTES {d}u\n" ++
@@ -399,7 +398,6 @@ noinline fn emitOneGraph(
             nax_int8_graphs.SUPPORTED_K_OUT,
             nax_int8_graphs.SUPPORTED_EXPERTS,
             nax_int8_graphs.SUPPORTED_TOPK,
-            nax_int8_graphs.ROUTE_SMALL_M_MAX_PAIRS,
             nax_int8_graphs.ROUTE_HYBRID_MAX_PAIRS,
             nax_int8_graphs.ROUTE_HYBRID_T_HOT,
             nax_int8_graphs.ROUTE_HYBRID_SMEM_BYTES,

@@ -18,17 +18,17 @@
 //          Zero extra branches inside the 4-key prefetched history loop, and 0-ULP identical to
 //          contiguous KV cache!
 //
-//   2. `AttnDenseSdpaUnifiedCombineCore` (swappable `Plan1`/`Plan2` x 3 Slice-1 `OutEpilogue` stores):
+//   2. `AttnDenseSdpaUnifiedCombineCore` (swappable `Plan1`/`Plan2` x 2 Slice-1 `OutEpilogue` stores):
 //        - `AttnOutBf16Store` (`!kNeedsWarp0Fwht`, oQ4e):
 //          Verbatim 4-way D-split swizzled combine (`Grid = (16, 4, M)` = `64 * M` TGs,
 //          `TG = 256`, `8,192 B` zero-bank-conflict SMEM, 1 barrier) + configurable gate
-//          (`gate_mode in {0..3}`), 0-ULP bit-exact vs `AttnOq4eDenseSdpaP{1,2}CombineCore`.
-//        - `AttnOutFwht256RotStore` & `AttnOutFwht256QuantI8Store` (`kNeedsWarp0Fwht`, HINT8/HINT4L):
+//          (`gate_mode in {0..2}`), 0-ULP bit-exact vs `AttnOq4eDenseSdpaP{1,2}CombineCore`.
+//        - `AttnOutFwht256RotStore` (`kNeedsWarp0Fwht`, HINT8/HINT4L):
 //          Full-head D=256 combine (`Grid = (16, 1, M)` = `16 * M` TGs, `TG = 256`, `8,704 B` SMEM:
 //          `8,192 B` zero-bank-conflict swizzled transpose + `512 B` BF16 stage) executing the
 //          EXACT same 4-slice `metal::simd_sum` reduction tree & coalesced `float4`/`bfloat2` loads
 //          as `AttnOq4eDenseSdpaCombineCore` (0-ULP match!) + BF16 boundary rounding + Warp-0 gate
-//          + SplitMix64 sign flip + FWHT-256 (+ B256F INT8 quant).
+//          + SplitMix64 sign flip + FWHT-256.
 //
 // Zero C arrays, zero LLVM AIR private stack allocas, zero runtime `sdiv`/`udiv`, Rule O4 NaN propagation.
 
