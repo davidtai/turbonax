@@ -26,6 +26,8 @@ pub const f5a_rules = @import("f5a_rules.zig");
 pub const f5a_dispatch = @import("f5a_dispatch.zig");
 pub const f5b_graphs = @import("f5b_graphs.zig");
 pub const f5b_dispatch = @import("f5b_dispatch.zig");
+pub const moe_unified_graphs = @import("moe_unified_graphs.zig");
+pub const moe_unified = @import("moe_unified.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
 pub const encodeGemvFc = dispatch.encodeGemvFc;
@@ -152,6 +154,21 @@ pub const encodeHint4lMoeRegdirectS1 = legacy_moe.encodeHint4lMoeRegdirectS1;
 pub const Hint4lMoeRegdirectS1Spec = legacy_moe.Hint4lMoeRegdirectS1Spec;
 pub const encodeHint4lMoeRegdirectS2 = legacy_moe.encodeHint4lMoeRegdirectS2;
 pub const Hint4lMoeRegdirectS2Spec = legacy_moe.Hint4lMoeRegdirectS2Spec;
+pub const MoeUnifiedPack = moe_unified.Pack;
+pub const MoeUnifiedS1Spec = moe_unified.MoeUnifiedS1Spec;
+pub const MoeUnifiedS2Spec = moe_unified.MoeUnifiedS2Spec;
+pub const MoeUnifiedVerifySpec = moe_unified.MoeUnifiedVerifySpec;
+pub const MoeUnifiedStage = moe_unified.MoeUnifiedStage;
+pub const MoeUnifiedPrewarmEntry = moe_unified.MoeUnifiedPrewarmEntry;
+pub const MoeUnifiedPrewarmSpec = moe_unified.MoeUnifiedPrewarmSpec;
+pub const MOE_UNIFIED_PREWARM_LIST = moe_unified.MOE_UNIFIED_PREWARM_LIST;
+pub const encodeMoeUnifiedDecodeS1 = moe_unified.encodeMoeUnifiedDecodeS1;
+pub const encodeMoeUnifiedDecodeS2 = moe_unified.encodeMoeUnifiedDecodeS2;
+pub const encodeMoeUnifiedVerify = moe_unified.encodeMoeUnifiedVerify;
+pub const prewarmMoeUnifiedPack = moe_unified.prewarmMoeUnifiedPack;
+pub const prewarmMoeUnifiedAll = moe_unified.prewarmMoeUnifiedAll;
+pub const verifyActScratchElems = moe_unified.verifyActScratchElems;
+pub const verifySwScratchElems = moe_unified.verifySwScratchElems;
 pub const DispatchResult = dispatch.DispatchResult;
 pub const DispatchError = dispatch.DispatchError;
 
@@ -180,4 +197,6 @@ test {
     _ = f5a_dispatch;
     _ = f5b_graphs;
     _ = f5b_dispatch;
+    _ = moe_unified_graphs;
+    _ = moe_unified;
 }

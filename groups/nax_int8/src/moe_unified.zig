@@ -1,0 +1,2199 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Epic `quicksilver-ai/qwen4#208` Slice 4: Fail-Closed Metal 4.0 `op_contract` Dispatchers
+//! for Unified MoE Decode (`M = 1`) and Verify (`M = 2..16`):
+//!   - **Form 2 (HINT8 & HINT4L, `M = 1..16`):** adjacent-row single-launch kernels across all `M = 1..16`
+//!     in 3 launches total (`Form-2 S1 -> barrier -> MidFwht -> barrier -> Form-2 S2`).
+//!   - **Form 1 (oQ4e):**
+//!     * `M = 1` decode: unified `MoeUnifiedDecodeS1Core -> barrier -> MoeUnifiedDecodeS2WsumCore` (2 launches).
+//!     * `M = 2..16` verify: verbatim `turbonax_nax_bf16.moe_decode` (`GateUp -> barrier -> DownCombine`,
+//!       2 launches total, 0-byte AIR diff vs `main`, supporting both quantized Q8-G64 and dense BF16 gates).
+//!
+//! Caller barrier contract:
+//!   - `M = 1` decode: call `encodeMoeUnifiedDecodeS1` -> `enc.memoryBarrierBuffers()` ->
+//!     `encodeMoeUnifiedDecodeS2`.
+//!   - `M = 2..16` verify: call `encodeMoeUnifiedVerify` ONCE; all internal barriers are owned internally.
+//!
+//! All static-FC pipelines compile and bind strictly through `@import("fc_pipeline")` (`turbonax#188`).
+
+const std = @import("std");
+const qs = @import("quicksilver");
+// Move-C layout: all `quickgroup_fusion` imports grouped in ONE block.
+const fusion = @import("quickgroup_fusion");
+const fusion_tree = fusion.tree;
+const fusion_params = fusion.params;
+const fusion_gen = @import("turbonax_fusion_generated");
+const fc_pipeline = @import("fc_pipeline");
+const nax_bf16 = @import("turbonax_nax_bf16");
+const bf16_md = nax_bf16.moe_decode;
+const g = @import("moe_unified_graphs.zig");
+const base_dispatch = @import("dispatch.zig");
+
+const op_contract = qs.op_contract;
+pub const DispatchError = base_dispatch.DispatchError;
+pub const DispatchResult = base_dispatch.DispatchResult;
+pub const Route = base_dispatch.Route;
+pub const Pack = g.Pack;
+
+pub const TOPK: u32 = g.TOPK;
+pub const VERIFY_MIN_M: u32 = g.VERIFY_MIN_M;
+/// Max rows accepted by single-owner `encodeMoeUnifiedVerify` (`2..16`, native single-launch).
+pub const VERIFY_DISPATCH_MAX_M: u32 = g.VERIFY_DISPATCH_MAX_M;
+pub const MAX_EXPERTS: u32 = g.MAX_EXPERTS;
+
+const BF16_ONLY = op_contract.DTypeSet.only(.bfloat16);
+const F32_ONLY = op_contract.DTypeSet.only(.float32);
+const I8_ONLY = op_contract.DTypeSet.only(.int8);
+const U32_ONLY = op_contract.DTypeSet.only(.uint32);
+const U64_ONLY = op_contract.DTypeSet.only(.uint64);
+const WQ_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .int8, .uint8, .uint32 });
+
+fn ceilDiv(a: u32, b: u32) u32 {
+    return (a + b - 1) / b;
+}
+
+fn makeBundle(comptime id: []const u8) qs.KernelBundle {
+    return .{
+        .fn_name_z = @field(fusion_gen, id ++ "_metal_fn"),
+        .msl_source = @field(fusion_gen, id ++ "_metal_msl"),
+        .math_mode = @field(fusion_gen, id ++ "_metal_math_mode"),
+    };
+}
+
+fn bufSlot(comptime root: fusion_tree.Root, comptime name: []const u8) u32 {
+    @setEvalBranchQuota(500_000);
+    const abi = comptime fusion_params.deriveRootAbiLayout(root, .metal);
+    for (abi.buffers) |b| {
+        if (std.mem.eql(u8, b.name, name)) return b.index;
+    }
+    @compileError("missing buffer slot: " ++ name);
+}
+
+fn paramsSlot(comptime root: fusion_tree.Root) u32 {
+    @setEvalBranchQuota(500_000);
+    const abi = comptime fusion_params.deriveRootAbiLayout(root, .metal);
+    return abi.params_buffer_index;
+}
+
+fn assertZeroParams(comptime root: fusion_tree.Root) void {
+    @setEvalBranchQuota(500_000);
+    const abi = comptime fusion_params.deriveRootAbiLayout(root, .metal);
+    if (abi.hasParamsBinding()) @compileError("decode graph must have zero scalar params");
+}
+
+fn roArg(comptime rank: op_contract.Rank, comptime dtypes: op_contract.DTypeSet, comptime required: bool) op_contract.ArgContract(Route) {
+    return .{
+        .role = .buffer_ro,
+        .required = required,
+        .rank = rank,
+        .dtypes = dtypes,
+        .dtype_as = null,
+        .layout = .init(.{ .metal = .row_contiguous }),
+        .extent = .at_least,
+        .in_place_with = null,
+    };
+}
+
+fn woArg(comptime rank: op_contract.Rank, comptime dtypes: op_contract.DTypeSet, comptime required: bool) op_contract.ArgContract(Route) {
+    return .{
+        .role = .buffer_wo,
+        .required = required,
+        .rank = rank,
+        .dtypes = dtypes,
+        .dtype_as = null,
+        .layout = .init(.{ .metal = .row_contiguous }),
+        .extent = .at_least,
+        .in_place_with = null,
+    };
+}
+
+fn makeResult(id: []const u8, grid: [3]u32, tg: [3]u32, pso: qs.Pipeline, smem: u32) DispatchResult {
+    return .{
+        .graph_name = id,
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = smem,
+        },
+    };
+}
+
+// =============================================================================
+// Function-Constant Builders & Prewarm Helpers (bound via `fc_pipeline`)
+// =============================================================================
+
+const S1FcKey = struct {
+    k_dim: u32,
+    inter: u32,
+    ns: u32,
+    e_dim: u32,
+    m_rows: u32 = 1,
+    /// Bind `FC_S1_M` (`tnx_fc_moeu_s1_m`): true for HINT8/HINT4L Form 2 (`M = 1..16`);
+    /// false ONLY for oQ4e `M = 1` decode (which does not read `FC_S1_M`).
+    bind_m: bool = true,
+};
+
+const S2FcKey = struct {
+    h_dim: u32,
+    inter: u32,
+    ns: u32,
+    e_dim: u32,
+    m_rows: u32 = 1,
+    /// Bind `FC_S2_M` (`tnx_fc_moeu_s2_m`): true for HINT8/HINT4L Form 2 (`M = 1..16`);
+    /// false ONLY for oQ4e `M = 1` decode (which does not read `FC_S2_M`).
+    bind_m: bool = true,
+};
+
+const MidFwhtFcKey = struct {
+    inter: u32,
+    ns: u32,
+};
+
+fn buildS1FnConstants(key: S1FcKey) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putUint32(g.FC_S1_K, key.k_dim);
+    try fc.putUint32(g.FC_S1_INTER, key.inter);
+    try fc.putUint32(g.FC_S1_NS, key.ns);
+    try fc.putUint32(g.FC_S1_E, key.e_dim);
+    if (key.bind_m or key.m_rows >= VERIFY_MIN_M) {
+        try fc.putUint32(g.FC_S1_M, key.m_rows);
+    }
+    return fc;
+}
+
+fn buildS2FnConstants(key: S2FcKey) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putUint32(g.FC_S2_H, key.h_dim);
+    try fc.putUint32(g.FC_S2_INTER, key.inter);
+    try fc.putUint32(g.FC_S2_NS, key.ns);
+    try fc.putUint32(g.FC_S2_E, key.e_dim);
+    if (key.bind_m or key.m_rows >= VERIFY_MIN_M) {
+        try fc.putUint32(g.FC_S2_M, key.m_rows);
+    }
+    return fc;
+}
+
+fn buildMidFwhtFnConstants(key: MidFwhtFcKey) qs.Error!qs.FnConstants {
+    var fc: qs.FnConstants = .none;
+    try fc.putUint32(g.FC_MID_INTER, key.inter);
+    try fc.putUint32(g.FC_MID_NS, key.ns);
+    return fc;
+}
+
+const DECODE_S1_BUNDLES = [3]qs.KernelBundle{
+    makeBundle("nax_int8_moe_unified_decode_s1_hint8_bf16"),
+    makeBundle("nax_int8_moe_unified_decode_s1_hint4l_bf16"),
+    makeBundle("nax_int8_moe_unified_decode_s1_oq4e_bf16"),
+};
+const MID_FWHT256_BUNDLE = makeBundle("nax_int8_moe_unified_mid_fwht256_bf16");
+const DECODE_S2_BUNDLES = [3]qs.KernelBundle{
+    makeBundle("nax_int8_moe_unified_decode_s2_hint8_bf16"),
+    makeBundle("nax_int8_moe_unified_decode_s2_hint4l_bf16"),
+    makeBundle("nax_int8_moe_unified_decode_s2_oq4e_bf16"),
+};
+
+fn compileAndCheckOccupancy(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    bundle: qs.KernelBundle,
+    fc: *const qs.FnConstants,
+    min_tg_threads: u32,
+) DispatchError!qs.Pipeline {
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, bundle, fc);
+    if (pso.kernel_id != op_contract.kernelId(bundle.fn_name_z)) return error.UnvalidatedDispatch;
+    if (pso.simd_width != 32 or pso.max_tg_threads < min_tg_threads) return error.OccupancyFloorFailed;
+    return pso;
+}
+
+fn prewarmMoeUnifiedMidFwht256Fc(dev: qs.Device, cache: *qs.PipelineCache, key: MidFwhtFcKey) qs.Error!qs.Pipeline {
+    const fc = try buildMidFwhtFnConstants(key);
+    return fc_pipeline.compileStaticFc(dev, cache, MID_FWHT256_BUNDLE, &fc);
+}
+
+pub const MoeUnifiedStage = enum(u8) {
+    mid_fwht256,
+    decode_s1,
+    decode_s2,
+    oq4e_form1_gu_q8g64,
+    oq4e_form1_gu_bf16,
+    oq4e_form1_dn_fast_rps4,
+    oq4e_form1_dn_gen_rps4,
+};
+
+pub const MoeUnifiedPrewarmEntry = struct {
+    /// `null` for pack-shared pipelines (`mid_fwht256`).
+    pack: ?Pack,
+    stage: MoeUnifiedStage,
+    /// `0` for M-independent stages, `1..16` for Form 2 HINT8/HINT4L, `1` for Form 1 oQ4e decode.
+    m_rows: u32,
+};
+
+pub const MoeUnifiedPrewarmSpec = struct {
+    k_dim: u32,
+    h_dim: u32,
+    inter: u32,
+    ns: u32,
+    e_dim: u32,
+    /// Maximum `M` width (`1..VERIFY_DISPATCH_MAX_M`) to prewarm for Form-2 packs (HINT8/HINT4L).
+    /// Defaults to `VERIFY_DISPATCH_MAX_M` (16); callers can pass e.g. `4` for HINT8 and `16` for HINT4L.
+    max_m: u32 = VERIFY_DISPATCH_MAX_M,
+};
+
+/// Complete comptime prewarm list covering ALL MoE unified pipelines across all 3 packs (`M = 1..16`):
+///   - 1 `mid_fwht256` (shared by HINT8 & HINT4L)
+///   - HINT8 & HINT4L (Form 2): 16 `decode_s1` (`M = 1..16`) + 16 `decode_s2` (`M = 1..16`) = 32 each
+///   - oQ4e (Form 1): 2 `M = 1` unified (`decode_s1`, `decode_s2`) + 4 verbatim `nax_bf16.moe_decode`
+///     (`gu_q8g64`, `gu_bf16`, `dn_fast_rps4`, `dn_gen_rps4`) covering ALL `M = 2..16` = 6 total.
+///   Total = 1 + 32 + 32 + 6 = 71 entries.
+pub const MOE_UNIFIED_PREWARM_LIST: [71]MoeUnifiedPrewarmEntry = blk: {
+    var list: [71]MoeUnifiedPrewarmEntry = undefined;
+    var idx: usize = 0;
+    list[idx] = .{ .pack = null, .stage = .mid_fwht256, .m_rows = 0 };
+    idx += 1;
+    for ([_]Pack{ .hint8, .hint4l }) |pk| {
+        var m: u32 = 1;
+        while (m <= VERIFY_DISPATCH_MAX_M) : (m += 1) {
+            list[idx] = .{ .pack = pk, .stage = .decode_s1, .m_rows = m };
+            idx += 1;
+        }
+        m = 1;
+        while (m <= VERIFY_DISPATCH_MAX_M) : (m += 1) {
+            list[idx] = .{ .pack = pk, .stage = .decode_s2, .m_rows = m };
+            idx += 1;
+        }
+    }
+    list[idx] = .{ .pack = .oq4e, .stage = .decode_s1, .m_rows = 1 };
+    idx += 1;
+    list[idx] = .{ .pack = .oq4e, .stage = .decode_s2, .m_rows = 1 };
+    idx += 1;
+    list[idx] = .{ .pack = .oq4e, .stage = .oq4e_form1_gu_q8g64, .m_rows = 0 };
+    idx += 1;
+    list[idx] = .{ .pack = .oq4e, .stage = .oq4e_form1_gu_bf16, .m_rows = 0 };
+    idx += 1;
+    list[idx] = .{ .pack = .oq4e, .stage = .oq4e_form1_dn_fast_rps4, .m_rows = 0 };
+    idx += 1;
+    list[idx] = .{ .pack = .oq4e, .stage = .oq4e_form1_dn_gen_rps4, .m_rows = 0 };
+    idx += 1;
+    if (idx != 71) @compileError("MOE_UNIFIED_PREWARM_LIST size mismatch");
+    break :blk list;
+};
+
+fn prewarmEntry(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    entry: MoeUnifiedPrewarmEntry,
+    spec: MoeUnifiedPrewarmSpec,
+) qs.Error!void {
+    switch (entry.stage) {
+        .mid_fwht256 => _ = try prewarmMoeUnifiedMidFwht256Fc(dev, cache, .{ .inter = spec.inter, .ns = spec.ns }),
+        .decode_s1 => {
+            const pk = entry.pack.?;
+            const fc = try buildS1FnConstants(.{
+                .k_dim = spec.k_dim,
+                .inter = spec.inter,
+                .ns = spec.ns,
+                .e_dim = spec.e_dim,
+                .m_rows = entry.m_rows,
+                .bind_m = (pk != .oq4e),
+            });
+            _ = try fc_pipeline.compileStaticFc(dev, cache, DECODE_S1_BUNDLES[@intFromEnum(pk)], &fc);
+        },
+        .decode_s2 => {
+            const pk = entry.pack.?;
+            const fc = try buildS2FnConstants(.{
+                .h_dim = spec.h_dim,
+                .inter = spec.inter,
+                .ns = spec.ns,
+                .e_dim = spec.e_dim,
+                .m_rows = entry.m_rows,
+                .bind_m = (pk != .oq4e),
+            });
+            _ = try fc_pipeline.compileStaticFc(dev, cache, DECODE_S2_BUNDLES[@intFromEnum(pk)], &fc);
+        },
+        .oq4e_form1_gu_q8g64 => _ = try cache.getOrCompileBundle(dev, bf16_md.bundle_gu_q8g128_g_q8g64),
+        .oq4e_form1_gu_bf16 => _ = try cache.getOrCompileBundle(dev, bf16_md.bundle_gu_q8g128_g_bf16),
+        .oq4e_form1_dn_fast_rps4 => _ = try cache.getOrCompileBundle(dev, bf16_md.bundle_dn_fast_sh_rps4),
+        .oq4e_form1_dn_gen_rps4 => _ = try cache.getOrCompileBundle(dev, bf16_md.bundle_dn_gen_sh_rps4),
+    }
+}
+
+fn validatePrewarmMaxM(max_m: u32) qs.Error!void {
+    if (max_m < 1 or max_m > VERIFY_DISPATCH_MAX_M) return error.InvalidShape;
+}
+
+fn shouldPrewarmForPack(pack: Pack, entry: MoeUnifiedPrewarmEntry, max_m: u32) bool {
+    if (entry.pack) |ep| {
+        if (ep != pack) return false;
+    } else if (entry.stage == .mid_fwht256 and pack == .oq4e) {
+        return false;
+    }
+    if (entry.m_rows > max_m) return false;
+    return true;
+}
+
+fn collectPackPrewarmEntries(
+    pack: Pack,
+    max_m: u32,
+    out: *[MOE_UNIFIED_PREWARM_LIST.len]MoeUnifiedPrewarmEntry,
+) qs.Error![]const MoeUnifiedPrewarmEntry {
+    try validatePrewarmMaxM(max_m);
+    var n: usize = 0;
+    for (MOE_UNIFIED_PREWARM_LIST) |entry| {
+        if (!shouldPrewarmForPack(pack, entry, max_m)) continue;
+        out[n] = entry;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// Prewarm every unified MoE pipeline needed by `pack` across `M = 1..spec.max_m`
+/// so steady-state execution achieves `rt_jit == 0` (`1 + 2 * spec.max_m` pipelines for
+/// Form-2 HINT8/HINT4L — e.g., 9 for `max_m = 4`, 33 for `max_m = 16` — and 6 for Form-1 oQ4e).
+/// Fails closed with `error.InvalidShape` if `spec.max_m < 1 or spec.max_m > VERIFY_DISPATCH_MAX_M`.
+pub fn prewarmMoeUnifiedPack(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    pack: Pack,
+    spec: MoeUnifiedPrewarmSpec,
+) qs.Error!u32 {
+    var selected_buf: [MOE_UNIFIED_PREWARM_LIST.len]MoeUnifiedPrewarmEntry = undefined;
+    const selected = try collectPackPrewarmEntries(pack, spec.max_m, &selected_buf);
+    for (selected) |entry| {
+        try prewarmEntry(dev, cache, entry, spec);
+    }
+    return @intCast(selected.len);
+}
+
+/// Prewarm the entire `MOE_UNIFIED_PREWARM_LIST` up to `spec.max_m` across HINT8, HINT4L, and oQ4e
+/// (all 71 pipelines when `spec.max_m == VERIFY_DISPATCH_MAX_M`).
+/// Fails closed with `error.InvalidShape` if `spec.max_m < 1 or spec.max_m > VERIFY_DISPATCH_MAX_M`.
+pub fn prewarmMoeUnifiedAll(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    spec: MoeUnifiedPrewarmSpec,
+) qs.Error!u32 {
+    try validatePrewarmMaxM(spec.max_m);
+    var count: u32 = 0;
+    for (MOE_UNIFIED_PREWARM_LIST) |entry| {
+        if (entry.m_rows > spec.max_m) continue;
+        try prewarmEntry(dev, cache, entry, spec);
+        count += 1;
+    }
+    return count;
+}
+
+// =============================================================================
+// 1. Unified Stage-1 Decode (`M = 1`) & Form-2 Verify (`M = 1..16`) Contract
+// =============================================================================
+
+pub const MoeUnifiedS1Spec = struct {
+    pack: Pack,
+    k_dim: u32,
+    inter: u32,
+    ns: u32,
+    e_dim: u32,
+    /// `[M, K]` bf16 (pre-rotated for HINT8/HINT4L; plain bf16 for oQ4e).
+    x_in: qs.Tensor,
+    /// `[M * 8]` u32 top-k expert indices.
+    inds: qs.Tensor,
+    /// Routed gate+up weights:
+    /// - HINT8 : `[E, 2*INTER, K]` i8
+    /// - HINT4L: `[E, 2*INTER, K/2]` u8
+    /// - oQ4e  : `[E, 2*INTER, K/8]` u32
+    w_q: qs.Tensor,
+    /// HINT4L only: `[E, 2*INTER, K/256]` u64 micro-scales.
+    w_ms: ?qs.Tensor = null,
+    /// HINT8 (`[E, K/256, 2*INTER]` f32) / HINT4L (`[E, 2*INTER, K/256]` f32).
+    w_s: ?qs.Tensor = null,
+    /// oQ4e only: `[E, 2*INTER, K/64]` bf16 scales & biases.
+    w_scales: ?qs.Tensor = null,
+    w_biases: ?qs.Tensor = null,
+    /// HINT8 / HINT4L shared gate+up: `[2*NS, K]` i8 + `[K/256, 2*NS]` f32.
+    w_sgu: ?qs.Tensor = null,
+    ws_sgu: ?qs.Tensor = null,
+    /// oQ4e shared gate (`sg_*`), up (`su_*`), and folded `shared_expert_gate` (`g_*` Q8-G64):
+    /// - `sg_*`/`su_*`: `[NS, K/4]` u32 + `[NS, K/128]` bf16
+    /// - `g_*`: `[1, K/4]` u32 + `[1, K/64]` bf16 -> writes `gate_out [1]` bf16 in the same dispatch.
+    ///   oQ4e `M = 1` decode strictly requires the quantized Q8-G64 gate (`g_w_q`/`g_w_scales`/`g_w_biases`);
+    ///   no served oQ4e pack uses a dense BF16 gate at `M = 1`.
+    sg_w_q: ?qs.Tensor = null,
+    sg_w_scales: ?qs.Tensor = null,
+    sg_w_biases: ?qs.Tensor = null,
+    su_w_q: ?qs.Tensor = null,
+    su_w_scales: ?qs.Tensor = null,
+    su_w_biases: ?qs.Tensor = null,
+    g_w_q: ?qs.Tensor = null,
+    g_w_scales: ?qs.Tensor = null,
+    g_w_biases: ?qs.Tensor = null,
+    /// Dense BF16 shared-expert gate is unsupported at `M = 1` decode (pass quantized Q8-G64
+    /// `g_w_q`/`g_w_scales`/`g_w_biases` instead). Non-null `g_w_bf16` fails closed before launch.
+    g_w_bf16: ?qs.Tensor = null,
+    /// oQ4e only: folded `shared_expert_gate` output `[1]` bf16 (non-aliasing `act_out`).
+    gate_out: ?qs.Tensor = null,
+    /// HINT8 / HINT4L only: SLC-resident f32 intermediate SwiGLU scratch `[M * (8 * INTER + NS)]`
+    /// or `[M * 9, INTER]` f32 (18 KiB * M, 16-byte aligned). Must be non-null for HINT8/HINT4L
+    /// (and non-aliasing `act_out`); ignored for oQ4e (which writes `act_out` directly in 1 dispatch).
+    sw_scratch_f32: ?qs.Tensor = null,
+    /// Output activations: flat `[M * (8 * INTER + NS)]` or `[M * 9, INTER]` bf16 (when `NS == INTER`).
+    act_out: qs.Tensor,
+};
+
+const MoeUnifiedS1Arg = enum {
+    x_in,
+    inds,
+    w_q,
+    w_ms,
+    w_s,
+    w_scales,
+    w_biases,
+    w_sgu,
+    ws_sgu,
+    sg_w_q,
+    sg_w_scales,
+    sg_w_biases,
+    su_w_q,
+    su_w_scales,
+    su_w_biases,
+    g_w_q,
+    g_w_scales,
+    g_w_biases,
+    g_w_bf16,
+    gate_out,
+    sw_scratch_f32,
+    act_out,
+};
+
+const MoeUnifiedS1Mode = enum(u8) {
+    decode_m1,
+    form2_m1_16,
+};
+
+const MoeUnifiedS1Cfg = struct {
+    pack: Pack,
+    mode: MoeUnifiedS1Mode,
+    k_dim: u32,
+    inter: u32,
+    ns: u32,
+    e_dim: u32,
+};
+
+const MoeUnifiedS1Dims = struct {
+    pack: Pack,
+    mode: MoeUnifiedS1Mode,
+    m_rows: u32,
+    k_dim: u32,
+    inter: u32,
+    ns: u32,
+    e_dim: u32,
+};
+
+fn validateMoeUnifiedS1Dims(
+    facts: *const op_contract.Facts(MoeUnifiedS1Arg),
+    cfg: MoeUnifiedS1Cfg,
+) op_contract.Error!op_contract.Need(MoeUnifiedS1Arg, MoeUnifiedS1Dims) {
+    if (cfg.e_dim == 0 or cfg.e_dim > MAX_EXPERTS) return error.InvalidShape;
+    if (cfg.k_dim == 0 or (cfg.k_dim % 256) != 0) return error.InvalidShape;
+    if (cfg.inter == 0 or cfg.ns == 0) return error.InvalidShape;
+    if (cfg.mode == .form2_m1_16 and cfg.pack == .oq4e) return error.InvalidShape;
+    // N17: Dense BF16 shared-expert gate (`g_w_bf16`) is unsupported at M = 1 decode; fail closed before launch.
+    if (facts.get(.g_w_bf16) != null) return error.InvalidShape;
+
+    switch (cfg.pack) {
+        .hint8, .hint4l => {
+            // FWHT-256 epilogue requires 256-multiple INTER and NS <= 16384 (tnx_sign_mask8_lut bound).
+            if ((cfg.inter % 256) != 0 or cfg.inter > 16384) return error.InvalidShape;
+            if ((cfg.ns % 256) != 0 or cfg.ns > 16384) return error.InvalidShape;
+            if (cfg.pack == .hint4l and (cfg.k_dim % 1024) != 0) return error.InvalidShape;
+        },
+        .oq4e => {
+            // Q4-G64 FAST requires K % 512 == 0, INTER % 8 == 0; Q8-G128 FAST requires K % 256 == 0, NS % 8 == 0.
+            if ((cfg.k_dim % 512) != 0) return error.InvalidShape;
+            if ((cfg.inter % 8) != 0 or (cfg.ns % 8) != 0) return error.InvalidShape;
+        },
+    }
+
+    const xf = facts.get(.x_in) orelse return error.InvalidShape;
+    const indf = facts.get(.inds) orelse return error.InvalidShape;
+    const wf = facts.get(.w_q) orelse return error.InvalidShape;
+    const af = facts.get(.act_out) orelse return error.InvalidShape;
+
+    const m_rows = try op_contract.checkedPosDimU32(xf.shape[0]);
+    switch (cfg.mode) {
+        .decode_m1 => if (m_rows != 1) return error.InvalidShape,
+        .form2_m1_16 => if (m_rows == 0 or m_rows > VERIFY_DISPATCH_MAX_M) return error.InvalidShape,
+    }
+    if (try op_contract.checkedPosDimU32(xf.shape[1]) != cfg.k_dim) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(xf, 16) or !op_contract.isByteOffsetAligned(af, 16) or !op_contract.isByteOffsetAligned(indf, 4))
+        return error.InvalidShape;
+
+    const n_pairs = m_rows * TOPK;
+    if (try op_contract.checkedPosDimU32(indf.shape[0]) < n_pairs) return error.InvalidShape;
+
+    const act_need = try op_contract.checkedMulU64(m_rows, @as(u64, TOPK) * cfg.inter + cfg.ns);
+    var elems = std.EnumArray(MoeUnifiedS1Arg, u64).initFill(0);
+    elems.set(.x_in, try op_contract.checkedMulU64(m_rows, cfg.k_dim));
+    elems.set(.inds, n_pairs);
+    elems.set(.act_out, act_need);
+
+    if (af.ndim == 1) {
+        if (@as(u64, try op_contract.checkedPosDimU32(af.shape[0])) < act_need) return error.InvalidShape;
+    } else if (af.ndim == 2) {
+        const ar = try op_contract.checkedPosDimU32(af.shape[0]);
+        const ac = try op_contract.checkedPosDimU32(af.shape[1]);
+        if (try op_contract.checkedMulU64(ar, ac) < act_need) return error.InvalidShape;
+    } else return error.InvalidShape;
+
+    if (cfg.pack != .oq4e) {
+        const swf = facts.get(.sw_scratch_f32) orelse return error.InvalidShape;
+        if (swf.dtype != .float32) return error.InvalidDType;
+        if (!op_contract.isByteOffsetAligned(swf, 16)) return error.InvalidShape;
+        if (swf.ndim == 1) {
+            if (@as(u64, try op_contract.checkedPosDimU32(swf.shape[0])) < act_need) return error.InvalidShape;
+        } else if (swf.ndim == 2) {
+            const sr = try op_contract.checkedPosDimU32(swf.shape[0]);
+            const sc = try op_contract.checkedPosDimU32(swf.shape[1]);
+            if (try op_contract.checkedMulU64(sr, sc) < act_need) return error.InvalidShape;
+        } else return error.InvalidShape;
+        elems.set(.sw_scratch_f32, act_need);
+    }
+
+    const two_inter = std.math.mul(u32, cfg.inter, 2) catch return error.InvalidShape;
+    const two_ns = std.math.mul(u32, cfg.ns, 2) catch return error.InvalidShape;
+    const nb = cfg.k_dim / 256;
+
+    switch (cfg.pack) {
+        .hint8 => {
+            if (wf.dtype != .int8) return error.InvalidDType;
+            if (!op_contract.isByteOffsetAligned(wf, 16)) return error.InvalidShape;
+            if (wf.shape[0] != cfg.e_dim or wf.shape[1] != two_inter or wf.shape[2] != cfg.k_dim) return error.InvalidShape;
+            const wsf = facts.get(.w_s) orelse return error.InvalidShape;
+            const wsgu = facts.get(.w_sgu) orelse return error.InvalidShape;
+            const wssgu = facts.get(.ws_sgu) orelse return error.InvalidShape;
+            if (!op_contract.isByteOffsetAligned(wsf, 4) or !op_contract.isByteOffsetAligned(wsgu, 16) or !op_contract.isByteOffsetAligned(wssgu, 4))
+                return error.InvalidShape;
+            if (wsf.shape[0] != cfg.e_dim or wsf.shape[1] != nb or wsf.shape[2] != two_inter) return error.InvalidShape;
+            if (wsgu.shape[0] != two_ns or wsgu.shape[1] != cfg.k_dim) return error.InvalidShape;
+            if (wssgu.shape[0] != nb or wssgu.shape[1] != two_ns) return error.InvalidShape;
+            elems.set(.w_q, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, two_inter), cfg.k_dim));
+            elems.set(.w_s, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, nb), two_inter));
+            elems.set(.w_sgu, try op_contract.checkedMulU64(two_ns, cfg.k_dim));
+            elems.set(.ws_sgu, try op_contract.checkedMulU64(nb, two_ns));
+        },
+        .hint4l => {
+            if (wf.dtype != .uint8) return error.InvalidDType;
+            if (!op_contract.isByteOffsetAligned(wf, 16)) return error.InvalidShape;
+            if (wf.shape[0] != cfg.e_dim or wf.shape[1] != two_inter or wf.shape[2] != cfg.k_dim / 2) return error.InvalidShape;
+            const msf = facts.get(.w_ms) orelse return error.InvalidShape;
+            const wsf = facts.get(.w_s) orelse return error.InvalidShape;
+            const wsgu = facts.get(.w_sgu) orelse return error.InvalidShape;
+            const wssgu = facts.get(.ws_sgu) orelse return error.InvalidShape;
+            if (!op_contract.isByteOffsetAligned(msf, 8) or !op_contract.isByteOffsetAligned(wsf, 4) or
+                !op_contract.isByteOffsetAligned(wsgu, 16) or !op_contract.isByteOffsetAligned(wssgu, 4))
+                return error.InvalidShape;
+            if (msf.shape[0] != cfg.e_dim or msf.shape[1] != two_inter or msf.shape[2] != nb) return error.InvalidShape;
+            if (wsf.shape[0] != cfg.e_dim or wsf.shape[1] != two_inter or wsf.shape[2] != nb) return error.InvalidShape;
+            if (wsgu.shape[0] != two_ns or wsgu.shape[1] != cfg.k_dim) return error.InvalidShape;
+            if (wssgu.shape[0] != nb or wssgu.shape[1] != two_ns) return error.InvalidShape;
+            elems.set(.w_q, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, two_inter), cfg.k_dim / 2));
+            elems.set(.w_ms, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, two_inter), nb));
+            elems.set(.w_s, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, two_inter), nb));
+            elems.set(.w_sgu, try op_contract.checkedMulU64(two_ns, cfg.k_dim));
+            elems.set(.ws_sgu, try op_contract.checkedMulU64(nb, two_ns));
+        },
+        .oq4e => {
+            if (wf.dtype != .uint32) return error.InvalidDType;
+            if (!op_contract.isByteOffsetAligned(wf, 8)) return error.InvalidShape;
+            if (wf.shape[0] != cfg.e_dim or wf.shape[1] != two_inter or wf.shape[2] != cfg.k_dim / 8) return error.InvalidShape;
+            const wsc = facts.get(.w_scales) orelse return error.InvalidShape;
+            const wbi = facts.get(.w_biases) orelse return error.InvalidShape;
+            const sgq = facts.get(.sg_w_q) orelse return error.InvalidShape;
+            const sgs = facts.get(.sg_w_scales) orelse return error.InvalidShape;
+            const sgb = facts.get(.sg_w_biases) orelse return error.InvalidShape;
+            const suq = facts.get(.su_w_q) orelse return error.InvalidShape;
+            const sus = facts.get(.su_w_scales) orelse return error.InvalidShape;
+            const sub = facts.get(.su_w_biases) orelse return error.InvalidShape;
+            // oQ4e M = 1 decode strictly requires the quantized Q8-G64 shared-expert gate
+            // (`g_w_q`/`g_w_scales`/`g_w_biases`); missing tensors fail closed before launch.
+            const gq = facts.get(.g_w_q) orelse return error.InvalidShape;
+            const gs = facts.get(.g_w_scales) orelse return error.InvalidShape;
+            const gb = facts.get(.g_w_biases) orelse return error.InvalidShape;
+            const gout = facts.get(.gate_out) orelse return error.InvalidShape;
+            if (!op_contract.isByteOffsetAligned(sgq, 8) or !op_contract.isByteOffsetAligned(suq, 8) or
+                !op_contract.isByteOffsetAligned(gq, 8))
+                return error.InvalidShape;
+            const g64 = cfg.k_dim / 64;
+            const g128 = cfg.k_dim / 128;
+            if (wsc.shape[0] != cfg.e_dim or wsc.shape[1] != two_inter or wsc.shape[2] != g64) return error.InvalidShape;
+            if (wbi.shape[0] != cfg.e_dim or wbi.shape[1] != two_inter or wbi.shape[2] != g64) return error.InvalidShape;
+            if (sgq.shape[0] != cfg.ns or sgq.shape[1] != cfg.k_dim / 4) return error.InvalidShape;
+            if (sgs.shape[0] != cfg.ns or sgs.shape[1] != g128 or sgb.shape[0] != cfg.ns or sgb.shape[1] != g128) return error.InvalidShape;
+            if (suq.shape[0] != cfg.ns or suq.shape[1] != cfg.k_dim / 4) return error.InvalidShape;
+            if (sus.shape[0] != cfg.ns or sus.shape[1] != g128 or sub.shape[0] != cfg.ns or sub.shape[1] != g128) return error.InvalidShape;
+            if (gq.shape[0] != 1 or gq.shape[1] != cfg.k_dim / 4) return error.InvalidShape;
+            if (gs.shape[0] != 1 or gs.shape[1] != g64 or gb.shape[0] != 1 or gb.shape[1] != g64) return error.InvalidShape;
+            if (try op_contract.checkedPosDimU32(gout.shape[0]) < m_rows) return error.InvalidShape;
+            elems.set(.w_q, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, two_inter), cfg.k_dim / 8));
+            elems.set(.w_scales, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, two_inter), g64));
+            elems.set(.w_biases, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, two_inter), g64));
+            elems.set(.sg_w_q, try op_contract.checkedMulU64(cfg.ns, cfg.k_dim / 4));
+            elems.set(.sg_w_scales, try op_contract.checkedMulU64(cfg.ns, g128));
+            elems.set(.sg_w_biases, try op_contract.checkedMulU64(cfg.ns, g128));
+            elems.set(.su_w_q, try op_contract.checkedMulU64(cfg.ns, cfg.k_dim / 4));
+            elems.set(.su_w_scales, try op_contract.checkedMulU64(cfg.ns, g128));
+            elems.set(.su_w_biases, try op_contract.checkedMulU64(cfg.ns, g128));
+            elems.set(.g_w_q, cfg.k_dim / 4);
+            elems.set(.g_w_scales, g64);
+            elems.set(.g_w_biases, g64);
+            elems.set(.gate_out, m_rows);
+        },
+    }
+
+    return .{
+        .dims = .{
+            .pack = cfg.pack,
+            .mode = cfg.mode,
+            .m_rows = m_rows,
+            .k_dim = cfg.k_dim,
+            .inter = cfg.inter,
+            .ns = cfg.ns,
+            .e_dim = cfg.e_dim,
+        },
+        .elems = elems,
+    };
+}
+
+const S1_KERNELS = [_][:0]const u8{
+    fusion_gen.nax_int8_moe_unified_decode_s1_hint8_bf16_metal_fn,
+    fusion_gen.nax_int8_moe_unified_decode_s1_hint4l_bf16_metal_fn,
+    fusion_gen.nax_int8_moe_unified_decode_s1_oq4e_bf16_metal_fn,
+};
+
+const MOE_UNIFIED_S1_CONTRACT: op_contract.OpContract(MoeUnifiedS1Arg, Route, MoeUnifiedS1Cfg, MoeUnifiedS1Dims) = .{
+    .args = .init(.{
+        .x_in = roArg(op_contract.Rank.exact(2), BF16_ONLY, true),
+        .inds = roArg(op_contract.Rank.exact(1), U32_ONLY, true),
+        .w_q = roArg(op_contract.Rank.exact(3), WQ_DTYPES, true),
+        .w_ms = roArg(op_contract.Rank.exact(3), U64_ONLY, false),
+        .w_s = roArg(op_contract.Rank.exact(3), F32_ONLY, false),
+        .w_scales = roArg(op_contract.Rank.exact(3), BF16_ONLY, false),
+        .w_biases = roArg(op_contract.Rank.exact(3), BF16_ONLY, false),
+        .w_sgu = roArg(op_contract.Rank.exact(2), I8_ONLY, false),
+        .ws_sgu = roArg(op_contract.Rank.exact(2), F32_ONLY, false),
+        .sg_w_q = roArg(op_contract.Rank.exact(2), U32_ONLY, false),
+        .sg_w_scales = roArg(op_contract.Rank.exact(2), BF16_ONLY, false),
+        .sg_w_biases = roArg(op_contract.Rank.exact(2), BF16_ONLY, false),
+        .su_w_q = roArg(op_contract.Rank.exact(2), U32_ONLY, false),
+        .su_w_scales = roArg(op_contract.Rank.exact(2), BF16_ONLY, false),
+        .su_w_biases = roArg(op_contract.Rank.exact(2), BF16_ONLY, false),
+        .g_w_q = roArg(op_contract.Rank.exact(2), U32_ONLY, false),
+        .g_w_scales = roArg(op_contract.Rank.exact(2), BF16_ONLY, false),
+        .g_w_biases = roArg(op_contract.Rank.exact(2), BF16_ONLY, false),
+        .g_w_bf16 = roArg(op_contract.Rank.range(1, 2), BF16_ONLY, false),
+        .gate_out = woArg(op_contract.Rank.exact(1), BF16_ONLY, false),
+        .sw_scratch_f32 = woArg(op_contract.Rank.range(1, 2), F32_ONLY, false),
+        .act_out = woArg(op_contract.Rank.range(1, 2), BF16_ONLY, true),
+    }),
+    .kernels = .init(.{ .metal = &S1_KERNELS }),
+    .dims = validateMoeUnifiedS1Dims,
+};
+
+fn buildS1Facts(spec: MoeUnifiedS1Spec) op_contract.Facts(MoeUnifiedS1Arg) {
+    return .init(.{
+        .x_in = spec.x_in.facts(),
+        .inds = spec.inds.facts(),
+        .w_q = spec.w_q.facts(),
+        .w_ms = if (spec.w_ms) |t| t.facts() else null,
+        .w_s = if (spec.w_s) |t| t.facts() else null,
+        .w_scales = if (spec.w_scales) |t| t.facts() else null,
+        .w_biases = if (spec.w_biases) |t| t.facts() else null,
+        .w_sgu = if (spec.w_sgu) |t| t.facts() else null,
+        .ws_sgu = if (spec.ws_sgu) |t| t.facts() else null,
+        .sg_w_q = if (spec.sg_w_q) |t| t.facts() else null,
+        .sg_w_scales = if (spec.sg_w_scales) |t| t.facts() else null,
+        .sg_w_biases = if (spec.sg_w_biases) |t| t.facts() else null,
+        .su_w_q = if (spec.su_w_q) |t| t.facts() else null,
+        .su_w_scales = if (spec.su_w_scales) |t| t.facts() else null,
+        .su_w_biases = if (spec.su_w_biases) |t| t.facts() else null,
+        .g_w_q = if (spec.g_w_q) |t| t.facts() else null,
+        .g_w_scales = if (spec.g_w_scales) |t| t.facts() else null,
+        .g_w_biases = if (spec.g_w_biases) |t| t.facts() else null,
+        .g_w_bf16 = if (spec.g_w_bf16) |t| t.facts() else null,
+        .gate_out = if (spec.gate_out) |t| t.facts() else null,
+        .sw_scratch_f32 = if (spec.sw_scratch_f32) |t| t.facts() else null,
+        .act_out = spec.act_out.facts(),
+    });
+}
+
+// =============================================================================
+// 1b. Register-Only SLC Mid-FWHT256 (`M = 1..16`, HINT8 & HINT4L ONLY)
+// =============================================================================
+
+const MoeUnifiedMidFwhtSpec = struct {
+    m_rows: u32,
+    inter: u32,
+    ns: u32,
+    /// `[M * (8 * INTER + NS)]` or `[M * 9, INTER]` f32 (16-byte aligned).
+    sw_in: qs.Tensor,
+    /// `[M * (8 * INTER + NS)]` or `[M * 9, INTER]` bf16 (16-byte aligned, non-aliasing `sw_in`).
+    act_out: qs.Tensor,
+};
+
+const MoeUnifiedMidFwhtArg = enum { sw_in, act_out };
+
+const MoeUnifiedMidFwhtCfg = struct {
+    m_rows: u32,
+    inter: u32,
+    ns: u32,
+};
+
+const MoeUnifiedMidFwhtDims = struct {
+    m_rows: u32,
+    inter: u32,
+    ns: u32,
+};
+
+fn validateMoeUnifiedMidFwhtDims(
+    facts: *const op_contract.Facts(MoeUnifiedMidFwhtArg),
+    cfg: MoeUnifiedMidFwhtCfg,
+) op_contract.Error!op_contract.Need(MoeUnifiedMidFwhtArg, MoeUnifiedMidFwhtDims) {
+    if (cfg.m_rows == 0 or cfg.m_rows > VERIFY_DISPATCH_MAX_M) return error.InvalidShape;
+    if (cfg.inter == 0 or (cfg.inter % 256) != 0 or cfg.inter > 16384) return error.InvalidShape;
+    if (cfg.ns == 0 or (cfg.ns % 256) != 0 or cfg.ns > 16384) return error.InvalidShape;
+    const swf = facts.get(.sw_in) orelse return error.InvalidShape;
+    const af = facts.get(.act_out) orelse return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(swf, 16) or !op_contract.isByteOffsetAligned(af, 16)) return error.InvalidShape;
+    const need = try op_contract.checkedMulU64(cfg.m_rows, @as(u64, TOPK) * cfg.inter + cfg.ns);
+    if (swf.ndim == 1) {
+        if (@as(u64, try op_contract.checkedPosDimU32(swf.shape[0])) < need) return error.InvalidShape;
+    } else if (swf.ndim == 2) {
+        const r = try op_contract.checkedPosDimU32(swf.shape[0]);
+        const c = try op_contract.checkedPosDimU32(swf.shape[1]);
+        if (try op_contract.checkedMulU64(r, c) < need) return error.InvalidShape;
+    } else return error.InvalidShape;
+    if (af.ndim == 1) {
+        if (@as(u64, try op_contract.checkedPosDimU32(af.shape[0])) < need) return error.InvalidShape;
+    } else if (af.ndim == 2) {
+        const r = try op_contract.checkedPosDimU32(af.shape[0]);
+        const c = try op_contract.checkedPosDimU32(af.shape[1]);
+        if (try op_contract.checkedMulU64(r, c) < need) return error.InvalidShape;
+    } else return error.InvalidShape;
+
+    return .{
+        .dims = .{ .m_rows = cfg.m_rows, .inter = cfg.inter, .ns = cfg.ns },
+        .elems = .init(.{ .sw_in = need, .act_out = need }),
+    };
+}
+
+const MOE_UNIFIED_MID_FWHT_CONTRACT: op_contract.OpContract(MoeUnifiedMidFwhtArg, Route, MoeUnifiedMidFwhtCfg, MoeUnifiedMidFwhtDims) = .{
+    .args = .init(.{
+        .sw_in = roArg(op_contract.Rank.range(1, 2), F32_ONLY, true),
+        .act_out = woArg(op_contract.Rank.range(1, 2), BF16_ONLY, true),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.nax_int8_moe_unified_mid_fwht256_bf16_metal_fn} }),
+    .dims = validateMoeUnifiedMidFwhtDims,
+};
+
+fn launchMidFwhtWithPso(
+    enc: *qs.Encoder,
+    ticket: op_contract.DispatchTicket,
+    pso: qs.Pipeline,
+    fc: *const qs.FnConstants,
+    spec: MoeUnifiedMidFwhtSpec,
+    dims: MoeUnifiedMidFwhtDims,
+) DispatchError!DispatchResult {
+    try fc_pipeline.bindChecked(enc, ticket, MID_FWHT256_BUNDLE, pso, fc, g.MID_FWHT_TG);
+    const root = g.graph_mid_fwht256.single;
+    const vp: g.MoeUnifiedMidFwhtParams = .{ .m_rows = dims.m_rows };
+    try enc.setTensorReadOnly(spec.sw_in, comptime bufSlot(root, "sw_in"));
+    try enc.setTensor(spec.act_out, comptime bufSlot(root, "act_out"));
+    try enc.setValue(g.MoeUnifiedMidFwhtParams, &vp, comptime paramsSlot(root));
+
+    const max_n = @max(dims.inter, dims.ns);
+    const grid: [3]u32 = .{ ceilDiv(max_n, g.MID_FWHT_N_TILE), dims.m_rows * (TOPK + 1), 1 };
+    const tg: [3]u32 = .{ g.MID_FWHT_TG, 1, 1 };
+    try enc.launchThreadgroups(ticket, grid, tg);
+    return makeResult(MID_FWHT256_BUNDLE.fn_name_z, grid, tg, pso, g.SMEM_MID_FWHT);
+}
+
+fn s1Geometry(pack: Pack, dims: MoeUnifiedS1Dims) struct {
+    grid: [3]u32,
+    tg: [3]u32,
+    tg_threads: u32,
+    smem: u32,
+} {
+    const max_n = @max(dims.inter, dims.ns);
+    const n_tile: u32 = switch (pack) {
+        .hint4l => g.S1_HINT4L_N_TILE,
+        .hint8 => g.S1_HINT8_N_TILE,
+        .oq4e => g.S1_OQ4E_N_TILE,
+    };
+    const tg_threads: u32 = switch (pack) {
+        .hint4l => g.S1_HINT4L_TG,
+        .hint8 => g.S1_HINT8_TG,
+        .oq4e => g.S1_OQ4E_TG,
+    };
+    const smem: u32 = if (pack == .oq4e) g.SMEM_DECODE_S1_OQ4E else g.SMEM_DECODE_S1_HINT;
+    if (pack != .oq4e) {
+        // Form 2 (`HINT8` & `HINT4L`, `M = 1..16`): adjacent-row 3D grid `(M, n_blocks, TOPK + 1)`.
+        return .{
+            .grid = .{ dims.m_rows, ceilDiv(max_n, n_tile), TOPK + 1 },
+            .tg = .{ 32, tg_threads / 32, 1 },
+            .tg_threads = tg_threads,
+            .smem = smem,
+        };
+    }
+    return .{
+        .grid = .{ ceilDiv(max_n, n_tile) + 1, TOPK + 1, 1 },
+        .tg = .{ 32, tg_threads / 32, 1 },
+        .tg_threads = tg_threads,
+        .smem = smem,
+    };
+}
+
+fn launchS1WithPso(
+    enc: *qs.Encoder,
+    ticket: op_contract.DispatchTicket,
+    pso: qs.Pipeline,
+    fc: *const qs.FnConstants,
+    spec: MoeUnifiedS1Spec,
+    dims: MoeUnifiedS1Dims,
+) DispatchError!DispatchResult {
+    const geom = s1Geometry(spec.pack, dims);
+    const bundle = DECODE_S1_BUNDLES[@intFromEnum(spec.pack)];
+    try fc_pipeline.bindChecked(enc, ticket, bundle, pso, fc, geom.tg_threads);
+
+    switch (spec.pack) {
+        .hint8 => {
+            const root = g.graph_decode_s1_hint8.single;
+            comptime assertZeroParams(root);
+            try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
+            try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
+            try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
+            try enc.setTensorReadOnly(spec.w_s.?, comptime bufSlot(root, "w_s"));
+            try enc.setTensorReadOnly(spec.w_sgu.?, comptime bufSlot(root, "w_sgu"));
+            try enc.setTensorReadOnly(spec.ws_sgu.?, comptime bufSlot(root, "ws_sgu"));
+            try enc.setTensor(spec.sw_scratch_f32.?, comptime bufSlot(root, "sw_out"));
+        },
+        .hint4l => {
+            const root = g.graph_decode_s1_hint4l.single;
+            comptime assertZeroParams(root);
+            try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
+            try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
+            try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
+            try enc.setTensorReadOnly(spec.w_ms.?, comptime bufSlot(root, "w_ms"));
+            try enc.setTensorReadOnly(spec.w_s.?, comptime bufSlot(root, "w_s"));
+            try enc.setTensorReadOnly(spec.w_sgu.?, comptime bufSlot(root, "w_sgu"));
+            try enc.setTensorReadOnly(spec.ws_sgu.?, comptime bufSlot(root, "ws_sgu"));
+            try enc.setTensor(spec.sw_scratch_f32.?, comptime bufSlot(root, "sw_out"));
+        },
+        .oq4e => {
+            const root = g.graph_decode_s1_oq4e.single;
+            comptime assertZeroParams(root);
+            try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
+            try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
+            try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
+            try enc.setTensorReadOnly(spec.w_scales.?, comptime bufSlot(root, "w_scales"));
+            try enc.setTensorReadOnly(spec.w_biases.?, comptime bufSlot(root, "w_biases"));
+            try enc.setTensorReadOnly(spec.sg_w_q.?, comptime bufSlot(root, "sg_w_q"));
+            try enc.setTensorReadOnly(spec.sg_w_scales.?, comptime bufSlot(root, "sg_w_scales"));
+            try enc.setTensorReadOnly(spec.sg_w_biases.?, comptime bufSlot(root, "sg_w_biases"));
+            try enc.setTensorReadOnly(spec.su_w_q.?, comptime bufSlot(root, "su_w_q"));
+            try enc.setTensorReadOnly(spec.su_w_scales.?, comptime bufSlot(root, "su_w_scales"));
+            try enc.setTensorReadOnly(spec.su_w_biases.?, comptime bufSlot(root, "su_w_biases"));
+            try enc.setTensorReadOnly(spec.g_w_q.?, comptime bufSlot(root, "g_w_q"));
+            try enc.setTensorReadOnly(spec.g_w_scales.?, comptime bufSlot(root, "g_w_scales"));
+            try enc.setTensorReadOnly(spec.g_w_biases.?, comptime bufSlot(root, "g_w_biases"));
+            try enc.setTensor(spec.act_out, comptime bufSlot(root, "act_out"));
+            try enc.setTensor(spec.gate_out.?, comptime bufSlot(root, "gate_out"));
+        },
+    }
+
+    try enc.launchThreadgroups(ticket, geom.grid, geom.tg);
+    return makeResult(bundle.fn_name_z, geom.grid, geom.tg, pso, geom.smem);
+}
+
+/// Encode `M = 1` unified MoE Stage-1 (and MidFwht256 with internal barrier for HINT8/HINT4L).
+/// Validates BOTH S1 and MidFwht contracts and compiles BOTH pipelines BEFORE launching S1.
+///
+/// Caller barrier contract: issue `enc.memoryBarrierBuffers()` after `encodeMoeUnifiedDecodeS1`
+/// before calling `encodeMoeUnifiedDecodeS2`.
+pub fn encodeMoeUnifiedDecodeS1(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, spec: MoeUnifiedS1Spec) DispatchError!DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts = buildS1Facts(spec);
+    const cfg: MoeUnifiedS1Cfg = .{
+        .pack = spec.pack,
+        .mode = .decode_m1,
+        .k_dim = spec.k_dim,
+        .inter = spec.inter,
+        .ns = spec.ns,
+        .e_dim = spec.e_dim,
+    };
+    const v = try op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &facts, cfg);
+    const s1_fc = try buildS1FnConstants(.{
+        .k_dim = v.dims.k_dim,
+        .inter = v.dims.inter,
+        .ns = v.dims.ns,
+        .e_dim = v.dims.e_dim,
+        .m_rows = 1,
+        .bind_m = (spec.pack != .oq4e),
+    });
+    const geom = s1Geometry(spec.pack, v.dims);
+    const s1_bundle = DECODE_S1_BUNDLES[@intFromEnum(spec.pack)];
+
+    // N4: Validate and compile MidFwht BEFORE launching S1 so any error returns with 0 GPU dispatches.
+    var mid_spec: MoeUnifiedMidFwhtSpec = undefined;
+    var mid_v: op_contract.Validated(Route, MoeUnifiedMidFwhtDims) = undefined;
+    var mid_fc: qs.FnConstants = .none;
+    var mid_pso: qs.Pipeline = undefined;
+    if (spec.pack != .oq4e) {
+        mid_spec = .{
+            .m_rows = v.dims.m_rows,
+            .inter = v.dims.inter,
+            .ns = v.dims.ns,
+            .sw_in = spec.sw_scratch_f32.?,
+            .act_out = spec.act_out,
+        };
+        const mid_facts: op_contract.Facts(MoeUnifiedMidFwhtArg) = .init(.{
+            .sw_in = mid_spec.sw_in.facts(),
+            .act_out = mid_spec.act_out.facts(),
+        });
+        mid_v = try op_contract.validate(&MOE_UNIFIED_MID_FWHT_CONTRACT, .metal, &mid_facts, .{
+            .m_rows = mid_spec.m_rows,
+            .inter = mid_spec.inter,
+            .ns = mid_spec.ns,
+        });
+        mid_fc = try buildMidFwhtFnConstants(.{ .inter = mid_v.dims.inter, .ns = mid_v.dims.ns });
+    }
+
+    const s1_pso = try compileAndCheckOccupancy(dev, cache, s1_bundle, &s1_fc, geom.tg_threads);
+    if (spec.pack != .oq4e) {
+        mid_pso = try compileAndCheckOccupancy(dev, cache, MID_FWHT256_BUNDLE, &mid_fc, g.MID_FWHT_TG);
+    }
+
+    const res = try launchS1WithPso(enc, v.ticket(), s1_pso, &s1_fc, spec, v.dims);
+    if (spec.pack != .oq4e) {
+        enc.memoryBarrierBuffers();
+        _ = try launchMidFwhtWithPso(enc, mid_v.ticket(), mid_pso, &mid_fc, mid_spec, mid_v.dims);
+    }
+    return res;
+}
+
+// =============================================================================
+// 2. Unified Stage-2 Decode (`M = 1`) & Form-2 Verify (`M = 1..16`) Contract
+// =============================================================================
+
+pub const MoeUnifiedS2Spec = struct {
+    pack: Pack,
+    h_dim: u32,
+    inter: u32,
+    ns: u32,
+    e_dim: u32,
+    /// S1 output activations `[M * (8 * INTER + NS)]` or `[M * 9, INTER]` bf16.
+    act_in: qs.Tensor,
+    /// `[M * 8]` u32 routed expert indices.
+    inds: qs.Tensor,
+    /// `[M * 8]` bf16 routing scores.
+    scores: qs.Tensor,
+    /// `[M]` bf16 shared-expert sigmoid gate logits.
+    gate: qs.Tensor,
+    /// Routed down weights:
+    /// - HINT8 : `[E, H, INTER]` i8
+    /// - HINT4L: `[E, H, INTER/2]` u8
+    /// - oQ4e  : `[E, H, INTER/8]` u32
+    w_q: qs.Tensor,
+    /// HINT4L only: `[E, H, INTER/256]` u64 micro-scales.
+    w_ms: ?qs.Tensor = null,
+    /// HINT8 (`[E, INTER/256, H]` f32) / HINT4L (`[E, H, INTER/256]` f32).
+    w_s: ?qs.Tensor = null,
+    /// oQ4e only: `[E, H, INTER/64]` bf16 scales & biases.
+    w_scales: ?qs.Tensor = null,
+    w_biases: ?qs.Tensor = null,
+    /// HINT8 / HINT4L shared down: `[H, NS]` i8 + `[NS/256, H]` f32.
+    w_sdn: ?qs.Tensor = null,
+    ws_sdn: ?qs.Tensor = null,
+    /// oQ4e shared down: `[H, NS/4]` u32 + `[H, NS/128]` bf16.
+    sd_w_q: ?qs.Tensor = null,
+    sd_w_scales: ?qs.Tensor = null,
+    sd_w_biases: ?qs.Tensor = null,
+    /// Output `[M, H]` bf16.
+    out: qs.Tensor,
+};
+
+const MoeUnifiedS2Arg = enum {
+    act_in,
+    inds,
+    scores,
+    gate,
+    w_q,
+    w_ms,
+    w_s,
+    w_scales,
+    w_biases,
+    w_sdn,
+    ws_sdn,
+    sd_w_q,
+    sd_w_scales,
+    sd_w_biases,
+    out,
+};
+
+const MoeUnifiedS2Mode = enum(u8) {
+    decode_m1,
+    form2_m1_16,
+};
+
+const MoeUnifiedS2Cfg = struct {
+    pack: Pack,
+    mode: MoeUnifiedS2Mode,
+    h_dim: u32,
+    inter: u32,
+    ns: u32,
+    e_dim: u32,
+};
+
+const MoeUnifiedS2Dims = struct {
+    pack: Pack,
+    mode: MoeUnifiedS2Mode,
+    m_rows: u32,
+    h_dim: u32,
+    inter: u32,
+    ns: u32,
+    e_dim: u32,
+};
+
+fn validateMoeUnifiedS2Dims(
+    facts: *const op_contract.Facts(MoeUnifiedS2Arg),
+    cfg: MoeUnifiedS2Cfg,
+) op_contract.Error!op_contract.Need(MoeUnifiedS2Arg, MoeUnifiedS2Dims) {
+    if (cfg.e_dim == 0 or cfg.e_dim > MAX_EXPERTS) return error.InvalidShape;
+    if (cfg.h_dim == 0 or cfg.inter == 0 or cfg.ns == 0) return error.InvalidShape;
+    if (cfg.mode == .form2_m1_16 and cfg.pack == .oq4e) return error.InvalidShape;
+
+    switch (cfg.pack) {
+        .hint8, .hint4l => {
+            if ((cfg.h_dim % 8) != 0 or (cfg.inter % 256) != 0 or (cfg.ns % 256) != 0) return error.InvalidShape;
+        },
+        .oq4e => {
+            if ((cfg.h_dim % 2) != 0 or (cfg.inter % 512) != 0 or (cfg.ns % 256) != 0) return error.InvalidShape;
+        },
+    }
+
+    const af = facts.get(.act_in) orelse return error.InvalidShape;
+    const indf = facts.get(.inds) orelse return error.InvalidShape;
+    const scf = facts.get(.scores) orelse return error.InvalidShape;
+    const gf = facts.get(.gate) orelse return error.InvalidShape;
+    const wf = facts.get(.w_q) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+
+    const m_rows = try op_contract.checkedPosDimU32(of.shape[0]);
+    switch (cfg.mode) {
+        .decode_m1 => if (m_rows != 1) return error.InvalidShape,
+        .form2_m1_16 => if (m_rows == 0 or m_rows > VERIFY_DISPATCH_MAX_M) return error.InvalidShape,
+    }
+    if (try op_contract.checkedPosDimU32(of.shape[1]) != cfg.h_dim) return error.InvalidShape;
+    if (!op_contract.isByteOffsetAligned(af, 16) or !op_contract.isByteOffsetAligned(of, 4) or !op_contract.isByteOffsetAligned(indf, 4))
+        return error.InvalidShape;
+
+    const n_pairs = m_rows * TOPK;
+    if (try op_contract.checkedPosDimU32(indf.shape[0]) < n_pairs) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(scf.shape[0]) < n_pairs) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(gf.shape[0]) < m_rows) return error.InvalidShape;
+
+    const act_need = try op_contract.checkedMulU64(m_rows, @as(u64, TOPK) * cfg.inter + cfg.ns);
+    if (af.ndim == 1) {
+        if (@as(u64, try op_contract.checkedPosDimU32(af.shape[0])) < act_need) return error.InvalidShape;
+    } else if (af.ndim == 2) {
+        const ar = try op_contract.checkedPosDimU32(af.shape[0]);
+        const ac = try op_contract.checkedPosDimU32(af.shape[1]);
+        if (try op_contract.checkedMulU64(ar, ac) < act_need) return error.InvalidShape;
+    } else return error.InvalidShape;
+
+    var elems = std.EnumArray(MoeUnifiedS2Arg, u64).initFill(0);
+    elems.set(.act_in, act_need);
+    elems.set(.inds, n_pairs);
+    elems.set(.scores, n_pairs);
+    elems.set(.gate, m_rows);
+    elems.set(.out, try op_contract.checkedMulU64(m_rows, cfg.h_dim));
+
+    const nb = cfg.inter / 256;
+    const nb_s = cfg.ns / 256;
+
+    switch (cfg.pack) {
+        .hint8 => {
+            if (wf.dtype != .int8) return error.InvalidDType;
+            if (!op_contract.isByteOffsetAligned(wf, 16)) return error.InvalidShape;
+            if (wf.shape[0] != cfg.e_dim or wf.shape[1] != cfg.h_dim or wf.shape[2] != cfg.inter) return error.InvalidShape;
+            const wsf = facts.get(.w_s) orelse return error.InvalidShape;
+            const wsdn = facts.get(.w_sdn) orelse return error.InvalidShape;
+            const wssdn = facts.get(.ws_sdn) orelse return error.InvalidShape;
+            if (!op_contract.isByteOffsetAligned(wsf, 4) or !op_contract.isByteOffsetAligned(wsdn, 16) or !op_contract.isByteOffsetAligned(wssdn, 4))
+                return error.InvalidShape;
+            if (wsf.shape[0] != cfg.e_dim or wsf.shape[1] != nb or wsf.shape[2] != cfg.h_dim) return error.InvalidShape;
+            if (wsdn.shape[0] != cfg.h_dim or wsdn.shape[1] != cfg.ns) return error.InvalidShape;
+            if (wssdn.shape[0] != nb_s or wssdn.shape[1] != cfg.h_dim) return error.InvalidShape;
+            elems.set(.w_q, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, cfg.h_dim), cfg.inter));
+            elems.set(.w_s, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, nb), cfg.h_dim));
+            elems.set(.w_sdn, try op_contract.checkedMulU64(cfg.h_dim, cfg.ns));
+            elems.set(.ws_sdn, try op_contract.checkedMulU64(nb_s, cfg.h_dim));
+        },
+        .hint4l => {
+            if (wf.dtype != .uint8) return error.InvalidDType;
+            if (!op_contract.isByteOffsetAligned(wf, 8)) return error.InvalidShape;
+            if (wf.shape[0] != cfg.e_dim or wf.shape[1] != cfg.h_dim or wf.shape[2] != cfg.inter / 2) return error.InvalidShape;
+            const msf = facts.get(.w_ms) orelse return error.InvalidShape;
+            const wsf = facts.get(.w_s) orelse return error.InvalidShape;
+            const wsdn = facts.get(.w_sdn) orelse return error.InvalidShape;
+            const wssdn = facts.get(.ws_sdn) orelse return error.InvalidShape;
+            if (!op_contract.isByteOffsetAligned(msf, 8) or !op_contract.isByteOffsetAligned(wsf, 4) or
+                !op_contract.isByteOffsetAligned(wsdn, 16) or !op_contract.isByteOffsetAligned(wssdn, 4))
+                return error.InvalidShape;
+            if (msf.shape[0] != cfg.e_dim or msf.shape[1] != cfg.h_dim or msf.shape[2] != nb) return error.InvalidShape;
+            if (wsf.shape[0] != cfg.e_dim or wsf.shape[1] != cfg.h_dim or wsf.shape[2] != nb) return error.InvalidShape;
+            if (wsdn.shape[0] != cfg.h_dim or wsdn.shape[1] != cfg.ns) return error.InvalidShape;
+            if (wssdn.shape[0] != nb_s or wssdn.shape[1] != cfg.h_dim) return error.InvalidShape;
+            elems.set(.w_q, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, cfg.h_dim), cfg.inter / 2));
+            elems.set(.w_ms, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, cfg.h_dim), nb));
+            elems.set(.w_s, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, cfg.h_dim), nb));
+            elems.set(.w_sdn, try op_contract.checkedMulU64(cfg.h_dim, cfg.ns));
+            elems.set(.ws_sdn, try op_contract.checkedMulU64(nb_s, cfg.h_dim));
+        },
+        .oq4e => {
+            if (wf.dtype != .uint32) return error.InvalidDType;
+            if (!op_contract.isByteOffsetAligned(wf, 8)) return error.InvalidShape;
+            if (wf.shape[0] != cfg.e_dim or wf.shape[1] != cfg.h_dim or wf.shape[2] != cfg.inter / 8) return error.InvalidShape;
+            const wsc = facts.get(.w_scales) orelse return error.InvalidShape;
+            const wbi = facts.get(.w_biases) orelse return error.InvalidShape;
+            const sdq = facts.get(.sd_w_q) orelse return error.InvalidShape;
+            const sds = facts.get(.sd_w_scales) orelse return error.InvalidShape;
+            const sdb = facts.get(.sd_w_biases) orelse return error.InvalidShape;
+            if (!op_contract.isByteOffsetAligned(sdq, 8)) return error.InvalidShape;
+            const g64 = cfg.inter / 64;
+            const g128 = cfg.ns / 128;
+            if (wsc.shape[0] != cfg.e_dim or wsc.shape[1] != cfg.h_dim or wsc.shape[2] != g64) return error.InvalidShape;
+            if (wbi.shape[0] != cfg.e_dim or wbi.shape[1] != cfg.h_dim or wbi.shape[2] != g64) return error.InvalidShape;
+            if (sdq.shape[0] != cfg.h_dim or sdq.shape[1] != cfg.ns / 4) return error.InvalidShape;
+            if (sds.shape[0] != cfg.h_dim or sds.shape[1] != g128 or sdb.shape[0] != cfg.h_dim or sdb.shape[1] != g128) return error.InvalidShape;
+            elems.set(.w_q, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, cfg.h_dim), cfg.inter / 8));
+            elems.set(.w_scales, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, cfg.h_dim), g64));
+            elems.set(.w_biases, try op_contract.checkedMulU64(try op_contract.checkedMulU64(cfg.e_dim, cfg.h_dim), g64));
+            elems.set(.sd_w_q, try op_contract.checkedMulU64(cfg.h_dim, cfg.ns / 4));
+            elems.set(.sd_w_scales, try op_contract.checkedMulU64(cfg.h_dim, g128));
+            elems.set(.sd_w_biases, try op_contract.checkedMulU64(cfg.h_dim, g128));
+        },
+    }
+
+    return .{
+        .dims = .{
+            .pack = cfg.pack,
+            .mode = cfg.mode,
+            .m_rows = m_rows,
+            .h_dim = cfg.h_dim,
+            .inter = cfg.inter,
+            .ns = cfg.ns,
+            .e_dim = cfg.e_dim,
+        },
+        .elems = elems,
+    };
+}
+
+const S2_KERNELS = [_][:0]const u8{
+    fusion_gen.nax_int8_moe_unified_decode_s2_hint8_bf16_metal_fn,
+    fusion_gen.nax_int8_moe_unified_decode_s2_hint4l_bf16_metal_fn,
+    fusion_gen.nax_int8_moe_unified_decode_s2_oq4e_bf16_metal_fn,
+};
+
+const MOE_UNIFIED_S2_CONTRACT: op_contract.OpContract(MoeUnifiedS2Arg, Route, MoeUnifiedS2Cfg, MoeUnifiedS2Dims) = .{
+    .args = .init(.{
+        .act_in = roArg(op_contract.Rank.range(1, 2), BF16_ONLY, true),
+        .inds = roArg(op_contract.Rank.exact(1), U32_ONLY, true),
+        .scores = roArg(op_contract.Rank.exact(1), BF16_ONLY, true),
+        .gate = roArg(op_contract.Rank.exact(1), BF16_ONLY, true),
+        .w_q = roArg(op_contract.Rank.exact(3), WQ_DTYPES, true),
+        .w_ms = roArg(op_contract.Rank.exact(3), U64_ONLY, false),
+        .w_s = roArg(op_contract.Rank.exact(3), F32_ONLY, false),
+        .w_scales = roArg(op_contract.Rank.exact(3), BF16_ONLY, false),
+        .w_biases = roArg(op_contract.Rank.exact(3), BF16_ONLY, false),
+        .w_sdn = roArg(op_contract.Rank.exact(2), I8_ONLY, false),
+        .ws_sdn = roArg(op_contract.Rank.exact(2), F32_ONLY, false),
+        .sd_w_q = roArg(op_contract.Rank.exact(2), U32_ONLY, false),
+        .sd_w_scales = roArg(op_contract.Rank.exact(2), BF16_ONLY, false),
+        .sd_w_biases = roArg(op_contract.Rank.exact(2), BF16_ONLY, false),
+        .out = woArg(op_contract.Rank.exact(2), BF16_ONLY, true),
+    }),
+    .kernels = .init(.{ .metal = &S2_KERNELS }),
+    .dims = validateMoeUnifiedS2Dims,
+};
+
+fn buildS2Facts(spec: MoeUnifiedS2Spec) op_contract.Facts(MoeUnifiedS2Arg) {
+    return .init(.{
+        .act_in = spec.act_in.facts(),
+        .inds = spec.inds.facts(),
+        .scores = spec.scores.facts(),
+        .gate = spec.gate.facts(),
+        .w_q = spec.w_q.facts(),
+        .w_ms = if (spec.w_ms) |t| t.facts() else null,
+        .w_s = if (spec.w_s) |t| t.facts() else null,
+        .w_scales = if (spec.w_scales) |t| t.facts() else null,
+        .w_biases = if (spec.w_biases) |t| t.facts() else null,
+        .w_sdn = if (spec.w_sdn) |t| t.facts() else null,
+        .ws_sdn = if (spec.ws_sdn) |t| t.facts() else null,
+        .sd_w_q = if (spec.sd_w_q) |t| t.facts() else null,
+        .sd_w_scales = if (spec.sd_w_scales) |t| t.facts() else null,
+        .sd_w_biases = if (spec.sd_w_biases) |t| t.facts() else null,
+        .out = spec.out.facts(),
+    });
+}
+
+fn s2Geometry(pack: Pack, dims: MoeUnifiedS2Dims) struct {
+    grid: [3]u32,
+    tg: [3]u32,
+    tg_threads: u32,
+    smem: u32,
+} {
+    if (pack != .oq4e) {
+        // Form 2 (`HINT8` & `HINT4L`, `M = 1..16`): adjacent-row 2D grid `(M, ceilDiv(H, 8), 1)`.
+        const tg_threads: u32 = if (pack == .hint8) g.S2_HINT8_DECODE_TG else g.S2_HINT4L_DECODE_TG;
+        const smem: u32 = if (pack == .hint8) g.SMEM_DECODE_S2_HINT8 else g.SMEM_DECODE_S2_HINT4L;
+        return .{
+            .grid = .{ dims.m_rows, ceilDiv(dims.h_dim, g.S2_HINT8_COLS_PER_TG), 1 },
+            .tg = .{ 32, tg_threads / 32, 1 },
+            .tg_threads = tg_threads,
+            .smem = smem,
+        };
+    }
+    return .{
+        .grid = .{ ceilDiv(dims.h_dim, g.S2_OQ4E_COLS_PER_TG), 1, 1 },
+        .tg = .{ 32, g.S2_OQ4E_TG / 32, 1 },
+        .tg_threads = g.S2_OQ4E_TG,
+        .smem = g.SMEM_DECODE_S2_OQ4E,
+    };
+}
+
+fn launchS2WithPso(
+    enc: *qs.Encoder,
+    ticket: op_contract.DispatchTicket,
+    pso: qs.Pipeline,
+    fc: *const qs.FnConstants,
+    spec: MoeUnifiedS2Spec,
+    dims: MoeUnifiedS2Dims,
+) DispatchError!DispatchResult {
+    const geom = s2Geometry(spec.pack, dims);
+    const bundle = DECODE_S2_BUNDLES[@intFromEnum(spec.pack)];
+    try fc_pipeline.bindChecked(enc, ticket, bundle, pso, fc, geom.tg_threads);
+
+    switch (spec.pack) {
+        .hint8 => {
+            const root = g.graph_decode_s2_hint8.single;
+            comptime assertZeroParams(root);
+            try enc.setTensorReadOnly(spec.act_in, comptime bufSlot(root, "act_in"));
+            try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
+            try enc.setTensorReadOnly(spec.scores, comptime bufSlot(root, "scores"));
+            try enc.setTensorReadOnly(spec.gate, comptime bufSlot(root, "gate"));
+            try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
+            try enc.setTensorReadOnly(spec.w_s.?, comptime bufSlot(root, "w_s"));
+            try enc.setTensorReadOnly(spec.w_sdn.?, comptime bufSlot(root, "w_sdn"));
+            try enc.setTensorReadOnly(spec.ws_sdn.?, comptime bufSlot(root, "ws_sdn"));
+            try enc.setTensor(spec.out, comptime bufSlot(root, "out"));
+        },
+        .hint4l => {
+            const root = g.graph_decode_s2_hint4l.single;
+            comptime assertZeroParams(root);
+            try enc.setTensorReadOnly(spec.act_in, comptime bufSlot(root, "act_in"));
+            try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
+            try enc.setTensorReadOnly(spec.scores, comptime bufSlot(root, "scores"));
+            try enc.setTensorReadOnly(spec.gate, comptime bufSlot(root, "gate"));
+            try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
+            try enc.setTensorReadOnly(spec.w_ms.?, comptime bufSlot(root, "w_ms"));
+            try enc.setTensorReadOnly(spec.w_s.?, comptime bufSlot(root, "w_s"));
+            try enc.setTensorReadOnly(spec.w_sdn.?, comptime bufSlot(root, "w_sdn"));
+            try enc.setTensorReadOnly(spec.ws_sdn.?, comptime bufSlot(root, "ws_sdn"));
+            try enc.setTensor(spec.out, comptime bufSlot(root, "out"));
+        },
+        .oq4e => {
+            const root = g.graph_decode_s2_oq4e.single;
+            comptime assertZeroParams(root);
+            try enc.setTensorReadOnly(spec.act_in, comptime bufSlot(root, "act_in"));
+            try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
+            try enc.setTensorReadOnly(spec.scores, comptime bufSlot(root, "scores"));
+            try enc.setTensorReadOnly(spec.gate, comptime bufSlot(root, "gate"));
+            try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
+            try enc.setTensorReadOnly(spec.w_scales.?, comptime bufSlot(root, "w_scales"));
+            try enc.setTensorReadOnly(spec.w_biases.?, comptime bufSlot(root, "w_biases"));
+            try enc.setTensorReadOnly(spec.sd_w_q.?, comptime bufSlot(root, "sd_w_q"));
+            try enc.setTensorReadOnly(spec.sd_w_scales.?, comptime bufSlot(root, "sd_w_scales"));
+            try enc.setTensorReadOnly(spec.sd_w_biases.?, comptime bufSlot(root, "sd_w_biases"));
+            try enc.setTensor(spec.out, comptime bufSlot(root, "out"));
+        },
+    }
+
+    try enc.launchThreadgroups(ticket, geom.grid, geom.tg);
+    return makeResult(bundle.fn_name_z, geom.grid, geom.tg, pso, geom.smem);
+}
+
+/// Encode `M = 1` unified MoE Stage-2 (fused Routed+Shared Down + Weighted Sum + Sigmoid Gate).
+/// Caller barrier contract: issue `enc.memoryBarrierBuffers()` after `encodeMoeUnifiedDecodeS1`
+/// before calling `encodeMoeUnifiedDecodeS2`.
+pub fn encodeMoeUnifiedDecodeS2(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, spec: MoeUnifiedS2Spec) DispatchError!DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts = buildS2Facts(spec);
+    const cfg: MoeUnifiedS2Cfg = .{
+        .pack = spec.pack,
+        .mode = .decode_m1,
+        .h_dim = spec.h_dim,
+        .inter = spec.inter,
+        .ns = spec.ns,
+        .e_dim = spec.e_dim,
+    };
+    const v = try op_contract.validate(&MOE_UNIFIED_S2_CONTRACT, .metal, &facts, cfg);
+    const fc = try buildS2FnConstants(.{
+        .h_dim = v.dims.h_dim,
+        .inter = v.dims.inter,
+        .ns = v.dims.ns,
+        .e_dim = v.dims.e_dim,
+        .m_rows = 1,
+        .bind_m = (spec.pack != .oq4e),
+    });
+    const geom = s2Geometry(spec.pack, v.dims);
+    const bundle = DECODE_S2_BUNDLES[@intFromEnum(spec.pack)];
+    const pso = try compileAndCheckOccupancy(dev, cache, bundle, &fc, geom.tg_threads);
+    return launchS2WithPso(enc, v.ticket(), pso, &fc, spec, v.dims);
+}
+
+// =============================================================================
+// 3. Single-Owner Unified Verify Dispatch (`M = 2..16`)
+// =============================================================================
+
+/// Minimum BF16 element count for `act_scratch` in `encodeMoeUnifiedVerify`.
+pub fn verifyActScratchElems(pack: Pack, m_rows: u32, inter: u32, ns: u32) u64 {
+    const per_tok: u64 = @as(u64, TOPK) * inter + ns + @as(u64, if (pack == .oq4e) 1 else 0);
+    return @as(u64, m_rows) * per_tok;
+}
+
+/// Minimum F32 element count for `sw_scratch_f32` in `encodeMoeUnifiedVerify`.
+pub fn verifySwScratchElems(pack: Pack, m_rows: u32, inter: u32, ns: u32) u64 {
+    if (pack == .oq4e) return 0;
+    return @as(u64, m_rows) * (@as(u64, TOPK) * inter + ns);
+}
+
+pub const MoeUnifiedVerifySpec = struct {
+    pack: Pack,
+    /// Number of verify tokens (`2..16`).
+    m_rows: u32,
+    k_dim: u32,
+    h_dim: u32,
+    inter: u32,
+    ns: u32,
+    e_dim: u32,
+    /// `[>= M, K]` bf16 (pre-rotated for HINT8/HINT4L; plain bf16 for oQ4e).
+    x_in: qs.Tensor,
+    /// `[>= M * 8]` u32 flat top-8 routed expert indices.
+    inds: qs.Tensor,
+    /// `[>= M * 8]` bf16 routing scores.
+    scores: qs.Tensor,
+    /// `[>= M]` bf16 shared-expert sigmoid gate logits:
+    /// - HINT8 / HINT4L: required input precomputed gate logits
+    /// - oQ4e          : optional/unused (Form 1 `nax_bf16.moe_decode` folds gate inline into
+    ///                   `act_scratch[m, 8 * inter + ns]`)
+    gate: ?qs.Tensor = null,
+    /// Stage-1 routed gate+up weights:
+    /// - HINT8 : `[E, 2*INTER, K]` i8
+    /// - HINT4L: `[E, 2*INTER, K/2]` u8
+    /// - oQ4e  : `[E, 2*INTER, K/8]` u32
+    w_gu_q: qs.Tensor,
+    /// HINT4L only: `[E, 2*INTER, K/256]` u64 micro-scales.
+    w_gu_ms: ?qs.Tensor = null,
+    /// HINT8 (`[E, K/256, 2*INTER]` f32) / HINT4L (`[E, 2*INTER, K/256]` f32).
+    w_gu_s: ?qs.Tensor = null,
+    /// oQ4e only: `[E, 2*INTER, K/64]` bf16 scales & biases.
+    w_gu_scales: ?qs.Tensor = null,
+    w_gu_biases: ?qs.Tensor = null,
+    /// HINT8 / HINT4L shared gate+up: `[2*NS, K]` i8 + `[K/256, 2*NS]` f32.
+    w_sgu: ?qs.Tensor = null,
+    ws_sgu: ?qs.Tensor = null,
+    /// oQ4e shared gate (`sg_*`), up (`su_*`), and folded `shared_expert_gate` (`g_*` Q8-G64 or `g_w_bf16`).
+    sg_w_q: ?qs.Tensor = null,
+    sg_w_scales: ?qs.Tensor = null,
+    sg_w_biases: ?qs.Tensor = null,
+    su_w_q: ?qs.Tensor = null,
+    su_w_scales: ?qs.Tensor = null,
+    su_w_biases: ?qs.Tensor = null,
+    g_w_q: ?qs.Tensor = null,
+    g_w_scales: ?qs.Tensor = null,
+    g_w_biases: ?qs.Tensor = null,
+    /// oQ4e optional dense BF16 split-8 `shared_expert_gate` (`[1, K]` bf16; mutually exclusive with `g_w_q`).
+    g_w_bf16: ?qs.Tensor = null,
+    /// Stage-2 routed down weights:
+    /// - HINT8 : `[E, H, INTER]` i8
+    /// - HINT4L: `[E, H, INTER/2]` u8
+    /// - oQ4e  : `[E, H, INTER/8]` u32
+    w_dn_q: qs.Tensor,
+    /// HINT4L only: `[E, H, INTER/256]` u64 micro-scales.
+    w_dn_ms: ?qs.Tensor = null,
+    /// HINT8 (`[E, INTER/256, H]` f32) / HINT4L (`[E, H, INTER/256]` f32).
+    w_dn_s: ?qs.Tensor = null,
+    /// oQ4e only: `[E, H, INTER/64]` bf16 scales & biases.
+    w_dn_scales: ?qs.Tensor = null,
+    w_dn_biases: ?qs.Tensor = null,
+    /// HINT8 / HINT4L shared down: `[H, NS]` i8 + `[NS/256, H]` f32.
+    w_sdn: ?qs.Tensor = null,
+    ws_sdn: ?qs.Tensor = null,
+    /// oQ4e shared down: `[H, NS/4]` u32 + `[H, NS/128]` bf16.
+    sd_w_q: ?qs.Tensor = null,
+    sd_w_scales: ?qs.Tensor = null,
+    sd_w_biases: ?qs.Tensor = null,
+    /// HINT8 / HINT4L only: SLC-resident f32 intermediate SwiGLU scratch sized for `M * (8 * INTER + NS)` f32 (16B aligned).
+    sw_scratch_f32: ?qs.Tensor = null,
+    /// Intermediate S1->S2 activation scratch sized for `verifyActScratchElems(pack, M, INTER, NS)` bf16 (16B aligned).
+    act_scratch: qs.Tensor,
+    /// Output `[>= M, H]` bf16.
+    out: qs.Tensor,
+};
+
+fn sliceTensorDim0Checked(t: qs.Tensor, expected_ndim: u8, start: u32, count: u32) op_contract.Error!qs.Tensor {
+    if (t.ndim != expected_ndim) return error.InvalidShape;
+    if (!t.isRowContiguous()) return error.InvalidShape;
+    const dim0 = try op_contract.checkedPosDimU32(t.shape[0]);
+    if (start > dim0 or count > dim0 - start) return error.InvalidShape;
+    return t.sliceDim0(start, count) catch return error.InvalidShape;
+}
+
+fn viewContiguous2d(t: qs.Tensor, rows: u32, cols: u32, dt: qs.DType) op_contract.Error!qs.Tensor {
+    if (t.dtype != dt or !t.isRowContiguous()) return error.InvalidShape;
+    const need = try op_contract.checkedMulU64(rows, cols);
+    const have: u64 = if (t.ndim == 1)
+        try op_contract.checkedPosDimU32(t.shape[0])
+    else if (t.ndim == 2)
+        try op_contract.checkedMulU64(try op_contract.checkedPosDimU32(t.shape[0]), try op_contract.checkedPosDimU32(t.shape[1]))
+    else
+        return error.InvalidShape;
+    if (have < need) return error.InvalidShape;
+    var v = qs.Tensor.initContiguous(t.mtlBuf(), t.byteOffset(), t.hostPtr(), &.{ @intCast(rows), @intCast(cols) }, dt) catch return error.InvalidShape;
+    v.owner = t.owner;
+    return v;
+}
+
+fn mapBf16MdError(err: bf16_md.DispatchError) DispatchError {
+    return switch (err) {
+        error.OccupancyFloorViolated => error.OccupancyFloorFailed,
+        error.InvalidKernelId => error.UnvalidatedDispatch,
+        error.UnsupportedComposition => error.UnsupportedOperation,
+        error.UnalignedBuffer, error.BufferTooSmall, error.AliasedOutput => error.InvalidShape,
+        else => |e| e,
+    };
+}
+
+fn checkNoOverlap(a: qs.Tensor, b: qs.Tensor) op_contract.Error!void {
+    if (a.mtlBuf() == b.mtlBuf()) {
+        const a_lo = a.byteOffset();
+        const a_hi = a_lo + a.nbytes();
+        const b_lo = b.byteOffset();
+        const b_hi = b_lo + b.nbytes();
+        if (a_lo < b_hi and b_lo < a_hi) return error.InvalidShape;
+    }
+}
+
+fn checkStacked3dOr2d(t: qs.Tensor, dt: qs.DType, e_dim: u32, d1: u32, d2: u32) op_contract.Error!void {
+    if (t.dtype != dt) return error.InvalidDType;
+    if (!t.isRowContiguous()) return error.InvalidShape;
+    if (t.ndim == 3) {
+        if (try op_contract.checkedPosDimU32(t.shape[0]) != e_dim or
+            try op_contract.checkedPosDimU32(t.shape[1]) != d1 or
+            try op_contract.checkedPosDimU32(t.shape[2]) != d2) return error.InvalidShape;
+    } else if (t.ndim == 2) {
+        const ed1 = try op_contract.checkedMulU64(e_dim, d1);
+        if (@as(u64, try op_contract.checkedPosDimU32(t.shape[0])) != ed1 or
+            try op_contract.checkedPosDimU32(t.shape[1]) != d2) return error.InvalidShape;
+    } else return error.InvalidShape;
+}
+
+fn checkMatrix2d(t: qs.Tensor, dt: qs.DType, rows: u32, cols: u32) op_contract.Error!void {
+    if (t.dtype != dt) return error.InvalidDType;
+    if (!t.isRowContiguous()) return error.InvalidShape;
+    if (t.ndim == 2) {
+        if (try op_contract.checkedPosDimU32(t.shape[0]) != rows or
+            try op_contract.checkedPosDimU32(t.shape[1]) != cols) return error.InvalidShape;
+    } else if (rows == 1 and t.ndim == 1) {
+        if (try op_contract.checkedPosDimU32(t.shape[0]) != cols) return error.InvalidShape;
+    } else return error.InvalidShape;
+}
+
+/// Form 2 single-launch verify for HINT8 & HINT4L (`M = 2..16`):
+///   `Form-2 S1 -> barrier -> MidFwht -> barrier -> Form-2 S2` (3 launches total).
+fn encodeHintForm2Verify(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: MoeUnifiedVerifySpec,
+) DispatchError!DispatchResult {
+    if (spec.m_rows < VERIFY_MIN_M or spec.m_rows > VERIFY_DISPATCH_MAX_M) return error.InvalidShape;
+    const gate_in = spec.gate orelse return error.InvalidShape;
+    const x_m = try sliceTensorDim0Checked(spec.x_in, 2, 0, spec.m_rows);
+    const inds_m = try sliceTensorDim0Checked(spec.inds, 1, 0, spec.m_rows * TOPK);
+    const scores_m = try sliceTensorDim0Checked(spec.scores, 1, 0, spec.m_rows * TOPK);
+    const gate_m = try sliceTensorDim0Checked(gate_in, 1, 0, spec.m_rows);
+    const out_m = try sliceTensorDim0Checked(spec.out, 2, 0, spec.m_rows);
+
+    const s1_spec: MoeUnifiedS1Spec = .{
+        .pack = spec.pack,
+        .k_dim = spec.k_dim,
+        .inter = spec.inter,
+        .ns = spec.ns,
+        .e_dim = spec.e_dim,
+        .x_in = x_m,
+        .inds = inds_m,
+        .w_q = spec.w_gu_q,
+        .w_ms = spec.w_gu_ms,
+        .w_s = spec.w_gu_s,
+        .w_sgu = spec.w_sgu,
+        .ws_sgu = spec.ws_sgu,
+        .sw_scratch_f32 = spec.sw_scratch_f32,
+        .act_out = spec.act_scratch,
+    };
+    const s1_facts = buildS1Facts(s1_spec);
+    const s1_v = try op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &s1_facts, .{
+        .pack = spec.pack,
+        .mode = .form2_m1_16,
+        .k_dim = spec.k_dim,
+        .inter = spec.inter,
+        .ns = spec.ns,
+        .e_dim = spec.e_dim,
+    });
+
+    const mid_spec: MoeUnifiedMidFwhtSpec = .{
+        .m_rows = spec.m_rows,
+        .inter = spec.inter,
+        .ns = spec.ns,
+        .sw_in = spec.sw_scratch_f32.?,
+        .act_out = spec.act_scratch,
+    };
+    const mid_facts: op_contract.Facts(MoeUnifiedMidFwhtArg) = .init(.{
+        .sw_in = mid_spec.sw_in.facts(),
+        .act_out = mid_spec.act_out.facts(),
+    });
+    const mid_v = try op_contract.validate(&MOE_UNIFIED_MID_FWHT_CONTRACT, .metal, &mid_facts, .{
+        .m_rows = spec.m_rows,
+        .inter = spec.inter,
+        .ns = spec.ns,
+    });
+
+    const s2_spec: MoeUnifiedS2Spec = .{
+        .pack = spec.pack,
+        .h_dim = spec.h_dim,
+        .inter = spec.inter,
+        .ns = spec.ns,
+        .e_dim = spec.e_dim,
+        .act_in = spec.act_scratch,
+        .inds = inds_m,
+        .scores = scores_m,
+        .gate = gate_m,
+        .w_q = spec.w_dn_q,
+        .w_ms = spec.w_dn_ms,
+        .w_s = spec.w_dn_s,
+        .w_sdn = spec.w_sdn,
+        .ws_sdn = spec.ws_sdn,
+        .out = out_m,
+    };
+    const s2_facts = buildS2Facts(s2_spec);
+    const s2_v = try op_contract.validate(&MOE_UNIFIED_S2_CONTRACT, .metal, &s2_facts, .{
+        .pack = spec.pack,
+        .mode = .form2_m1_16,
+        .h_dim = spec.h_dim,
+        .inter = spec.inter,
+        .ns = spec.ns,
+        .e_dim = spec.e_dim,
+    });
+
+    const s1_fc = try buildS1FnConstants(.{
+        .k_dim = s1_v.dims.k_dim,
+        .inter = s1_v.dims.inter,
+        .ns = s1_v.dims.ns,
+        .e_dim = s1_v.dims.e_dim,
+        .m_rows = spec.m_rows,
+        .bind_m = true,
+    });
+    const mid_fc = try buildMidFwhtFnConstants(.{ .inter = spec.inter, .ns = spec.ns });
+    const s2_fc = try buildS2FnConstants(.{
+        .h_dim = s2_v.dims.h_dim,
+        .inter = s2_v.dims.inter,
+        .ns = s2_v.dims.ns,
+        .e_dim = s2_v.dims.e_dim,
+        .m_rows = spec.m_rows,
+        .bind_m = true,
+    });
+
+    // Compile & occupancy-check ALL 3 pipelines BEFORE launching S1 (strict N4).
+    const s1_geom = s1Geometry(spec.pack, s1_v.dims);
+    const s1_pso = try compileAndCheckOccupancy(dev, cache, DECODE_S1_BUNDLES[@intFromEnum(spec.pack)], &s1_fc, s1_geom.tg_threads);
+    const mid_pso = try compileAndCheckOccupancy(dev, cache, MID_FWHT256_BUNDLE, &mid_fc, g.MID_FWHT_TG);
+    const s2_geom = s2Geometry(spec.pack, s2_v.dims);
+    const s2_pso = try compileAndCheckOccupancy(dev, cache, DECODE_S2_BUNDLES[@intFromEnum(spec.pack)], &s2_fc, s2_geom.tg_threads);
+
+    _ = try launchS1WithPso(enc, s1_v.ticket(), s1_pso, &s1_fc, s1_spec, s1_v.dims);
+    enc.memoryBarrierBuffers();
+    _ = try launchMidFwhtWithPso(enc, mid_v.ticket(), mid_pso, &mid_fc, mid_spec, mid_v.dims);
+    enc.memoryBarrierBuffers();
+    return launchS2WithPso(enc, s2_v.ticket(), s2_pso, &s2_fc, s2_spec, s2_v.dims);
+}
+
+/// Form 1 oQ4e verify (`M = 2..16`): verbatim `nax_bf16.moe_decode`
+/// (`MlxAffineMoeDecodeGateUpCore` + `MlxAffineMoeDecodeDownCombineCore`, 2 launches total,
+/// 0-byte AIR diff vs `main`, native `M = 2..16`).
+/// Supports EITHER quantized Q8-G64 gate (`g_w_q`/`g_w_scales`/`g_w_biases`) OR dense BF16 gate
+/// (`g_w_bf16`); refuses fail-closed before launch if neither or both are supplied.
+fn encodeOq4eForm1Verify(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: MoeUnifiedVerifySpec,
+) DispatchError!DispatchResult {
+    if (spec.m_rows < VERIFY_MIN_M or spec.m_rows > VERIFY_DISPATCH_MAX_M) return error.InvalidShape;
+    if (spec.e_dim == 0 or spec.e_dim > MAX_EXPERTS) return error.InvalidShape;
+    if (spec.k_dim < 512 or (spec.k_dim % 512) != 0) return error.InvalidShape;
+    if (spec.inter == 0 or (spec.inter % 64) != 0) return error.InvalidShape;
+    if (spec.ns < 256 or (spec.ns % 256) != 0) return error.InvalidShape;
+    if (spec.h_dim == 0 or (spec.h_dim % 8) != 0) return error.InvalidShape;
+
+    const x_m = try sliceTensorDim0Checked(spec.x_in, 2, 0, spec.m_rows);
+    const inds_m = try sliceTensorDim0Checked(spec.inds, 1, 0, spec.m_rows * TOPK);
+    const scores_m = try sliceTensorDim0Checked(spec.scores, 1, 0, spec.m_rows * TOPK);
+    const out_m = try sliceTensorDim0Checked(spec.out, 2, 0, spec.m_rows);
+    if (x_m.dtype != .bfloat16 or inds_m.dtype != .uint32 or scores_m.dtype != .bfloat16 or out_m.dtype != .bfloat16)
+        return error.InvalidDType;
+    if (try op_contract.checkedPosDimU32(x_m.shape[1]) != spec.k_dim) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(out_m.shape[1]) != spec.h_dim) return error.InvalidShape;
+    const stride = bf16_md.scratchStride(TOPK, spec.inter, spec.ns, true);
+    const moe_h = try viewContiguous2d(spec.act_scratch, spec.m_rows, stride, .bfloat16);
+
+    const w_gu_scales = spec.w_gu_scales orelse return error.InvalidShape;
+    const w_gu_biases = spec.w_gu_biases orelse return error.InvalidShape;
+    const sg_w_q = spec.sg_w_q orelse return error.InvalidShape;
+    const sg_w_scales = spec.sg_w_scales orelse return error.InvalidShape;
+    const sg_w_biases = spec.sg_w_biases orelse return error.InvalidShape;
+    const su_w_q = spec.su_w_q orelse return error.InvalidShape;
+    const su_w_scales = spec.su_w_scales orelse return error.InvalidShape;
+    const su_w_biases = spec.su_w_biases orelse return error.InvalidShape;
+    const w_dn_scales = spec.w_dn_scales orelse return error.InvalidShape;
+    const w_dn_biases = spec.w_dn_biases orelse return error.InvalidShape;
+    const sd_w_q = spec.sd_w_q orelse return error.InvalidShape;
+    const sd_w_scales = spec.sd_w_scales orelse return error.InvalidShape;
+    const sd_w_biases = spec.sd_w_biases orelse return error.InvalidShape;
+
+    const shared_gu: bf16_md.SharedGateUpSpec = if (spec.g_w_bf16) |g_bf16| blk: {
+        if (spec.g_w_q != null or spec.g_w_scales != null or spec.g_w_biases != null) return error.InvalidShape;
+        if ((spec.k_dim % 1024) != 0) return error.InvalidShape;
+        try checkMatrix2d(g_bf16, .bfloat16, 1, spec.k_dim);
+        break :blk .{ .folded_q8g128_gate_bf16 = .{
+            .shared_gate = .{ .w_q = sg_w_q, .scales = sg_w_scales, .biases = sg_w_biases },
+            .shared_up = .{ .w_q = su_w_q, .scales = su_w_scales, .biases = su_w_biases },
+            .shared_expert_gate_bf16 = g_bf16,
+        } };
+    } else blk: {
+        const gq = spec.g_w_q orelse return error.InvalidShape;
+        const gs = spec.g_w_scales orelse return error.InvalidShape;
+        const gb = spec.g_w_biases orelse return error.InvalidShape;
+        try checkMatrix2d(gq, .uint32, 1, spec.k_dim / 4);
+        try checkMatrix2d(gs, .bfloat16, 1, spec.k_dim / 64);
+        try checkMatrix2d(gb, .bfloat16, 1, spec.k_dim / 64);
+        break :blk .{ .folded_q8g128_gate_q8g64 = .{
+            .shared_gate = .{ .w_q = sg_w_q, .scales = sg_w_scales, .biases = sg_w_biases },
+            .shared_up = .{ .w_q = su_w_q, .scales = su_w_scales, .biases = su_w_biases },
+            .shared_expert_gate = .{ .w_q = gq, .scales = gs, .biases = gb },
+        } };
+    };
+
+    // Strict N4 pre-check on Launch-2 shapes, dtypes & aliasing BEFORE launching Launch-1!
+    try checkStacked3dOr2d(spec.w_dn_q, .uint32, spec.e_dim, spec.h_dim, spec.inter / 8);
+    try checkStacked3dOr2d(w_dn_scales, .bfloat16, spec.e_dim, spec.h_dim, spec.inter / 64);
+    try checkStacked3dOr2d(w_dn_biases, .bfloat16, spec.e_dim, spec.h_dim, spec.inter / 64);
+    try checkMatrix2d(sd_w_q, .uint32, spec.h_dim, spec.ns / 4);
+    try checkMatrix2d(sd_w_scales, .bfloat16, spec.h_dim, spec.ns / 128);
+    try checkMatrix2d(sd_w_biases, .bfloat16, spec.h_dim, spec.ns / 128);
+    try checkNoOverlap(out_m, moe_h);
+    try checkNoOverlap(out_m, inds_m);
+    try checkNoOverlap(out_m, scores_m);
+    try checkNoOverlap(out_m, spec.w_dn_q);
+    try checkNoOverlap(out_m, w_dn_scales);
+    try checkNoOverlap(out_m, w_dn_biases);
+    try checkNoOverlap(out_m, sd_w_q);
+    try checkNoOverlap(out_m, sd_w_scales);
+    try checkNoOverlap(out_m, sd_w_biases);
+
+    const gu_variant: bf16_md.GateUpVariant = if (spec.g_w_bf16 != null) .folded_q8g128_gate_bf16 else .folded_q8g128_gate_q8g64;
+    const dn_variant: bf16_md.DownVariant = if ((spec.inter % 512) == 0) .fast_folded_rps4 else .gen_folded_rps4;
+    const gu_bundle = bf16_md.gateUpBundle(gu_variant);
+    const dn_bundle = bf16_md.downBundle(dn_variant);
+
+    // Compile BOTH Launch-1 & Launch-2 verbatim `nax_bf16.moe_decode` pipelines AND verify
+    // BOTH kernel IDs & occupancy floors BEFORE launching Launch-1 (strict N4 / N18).
+    const gu_pso = try cache.getOrCompileBundle(dev, gu_bundle);
+    const dn_pso = try cache.getOrCompileBundle(dev, dn_bundle);
+    if (gu_pso.kernel_id != op_contract.kernelId(gu_bundle.fn_name_z)) return error.UnvalidatedDispatch;
+    if (gu_pso.simd_width != 32 or gu_pso.max_tg_threads < bf16_md.GU_NSG * 32) return error.OccupancyFloorFailed;
+    if (dn_pso.kernel_id != op_contract.kernelId(dn_bundle.fn_name_z)) return error.UnvalidatedDispatch;
+    if (dn_pso.simd_width != 32 or dn_pso.max_tg_threads < (TOPK + 1) * 32) return error.OccupancyFloorFailed;
+
+    _ = bf16_md.encodeGateUpWithPso(enc, gu_pso, .{
+        .x_in = x_m,
+        .rhs = inds_m,
+        .routed_gu = .{ .w_q = spec.w_gu_q, .scales = w_gu_scales, .biases = w_gu_biases },
+        .shared = shared_gu,
+        .y_out = moe_h,
+        .num_experts = spec.e_dim,
+        .ni_dim = spec.inter,
+        .ns_dim = spec.ns,
+        .topk = TOPK,
+    }) catch |err| return mapBf16MdError(err);
+
+    enc.memoryBarrierBuffers();
+
+    const dn_res = bf16_md.encodeDownCombineWithPso(enc, dn_pso, .{
+        .x_in = moe_h,
+        .rhs = inds_m,
+        .scores = scores_m,
+        .routed_dn = .{ .w_q = spec.w_dn_q, .scales = w_dn_scales, .biases = w_dn_biases },
+        .shared = .{ .folded_q8g128 = .{ .w_q = sd_w_q, .scales = sd_w_scales, .biases = sd_w_biases } },
+        .y_out = out_m,
+        .num_experts = spec.e_dim,
+        .ni_dim = spec.inter,
+        .ns_dim = spec.ns,
+        .topk = TOPK,
+    }) catch |err| return mapBf16MdError(err);
+
+    return .{
+        .graph_name = dn_bundle.fn_name_z,
+        .grid = dn_res.grid,
+        .tg = dn_res.tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = dn_res.max_tg_threads,
+            .thread_execution_width = 32,
+            .static_tg_memory_bytes = 80,
+        },
+    };
+}
+
+/// Single-owner verify entry point (`M = 2..16`):
+///   - HINT8 & HINT4L: **Form 2** single-launch (`Form-2 S1 -> barrier -> MidFwht -> barrier -> Form-2 S2`,
+///     3 launches total for ALL `M = 2..16`).
+///   - oQ4e: **Form 1** verbatim `nax_bf16.moe_decode` (`MlxAffineMoeDecodeGateUpCore` -> barrier ->
+///     `MlxAffineMoeDecodeDownCombineCore`, 2 launches total for ALL `M = 2..16`, 0-byte AIR diff vs `main`).
+pub fn encodeMoeUnifiedVerify(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: MoeUnifiedVerifySpec,
+) DispatchError!DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (spec.pack == .oq4e) {
+        return encodeOq4eForm1Verify(dev, cache, enc, spec);
+    }
+    return encodeHintForm2Verify(dev, cache, enc, spec);
+}
+
+// =============================================================================
+// Host Unit & Fail-Closed Negative Contract Tests
+// =============================================================================
+
+test "nax_int8/moe_unified: comptime ABI slots across all 7 surviving graphs" {
+    comptime {
+        assertZeroParams(g.graph_decode_s1_hint8.single);
+        assertZeroParams(g.graph_decode_s1_hint4l.single);
+        assertZeroParams(g.graph_decode_s1_oq4e.single);
+        assertZeroParams(g.graph_decode_s2_hint8.single);
+        assertZeroParams(g.graph_decode_s2_hint4l.single);
+        assertZeroParams(g.graph_decode_s2_oq4e.single);
+        if (@sizeOf(g.MoeUnifiedMidFwhtParams) != 4) @compileError("MoeUnifiedMidFwhtParams must be 4 bytes");
+        if (g.GRAPHS.len != 7) @compileError("moe_unified_graphs must expose exactly 7 graphs");
+    }
+    try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(g.graph_mid_fwht256.single, "sw_in"));
+    try std.testing.expectEqual(@as(u32, 1), comptime bufSlot(g.graph_mid_fwht256.single, "act_out"));
+    try std.testing.expectEqual(@as(u32, 2), comptime paramsSlot(g.graph_mid_fwht256.single));
+}
+
+test "nax_int8/moe_unified: prewarm list completeness (71 entries) and scratch sizing" {
+    // 1 mid_fwht256 + 2 * 32 (Form 2 HINT8/HINT4L M=1..16) + 6 (Form 1 oQ4e M=1..16) = 71.
+    try std.testing.expectEqual(@as(usize, 71), MOE_UNIFIED_PREWARM_LIST.len);
+    var mid_cnt: usize = 0;
+    var pack_cnt = [3]usize{ 0, 0, 0 };
+    for (MOE_UNIFIED_PREWARM_LIST) |e| {
+        if (e.pack) |pk| {
+            pack_cnt[@intFromEnum(pk)] += 1;
+        } else if (e.stage == .mid_fwht256) {
+            mid_cnt += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), mid_cnt);
+    try std.testing.expectEqual(@as(usize, 32), pack_cnt[@intFromEnum(Pack.hint8)]);
+    try std.testing.expectEqual(@as(usize, 32), pack_cnt[@intFromEnum(Pack.hint4l)]);
+    try std.testing.expectEqual(@as(usize, 6), pack_cnt[@intFromEnum(Pack.oq4e)]);
+
+    try std.testing.expectEqual(@as(u64, 16 * (8 * 512 + 512)), verifyActScratchElems(.hint8, 16, 512, 512));
+    try std.testing.expectEqual(@as(u64, 16 * (8 * 512 + 512)), verifyActScratchElems(.hint4l, 16, 512, 512));
+    try std.testing.expectEqual(@as(u64, 16 * (8 * 512 + 512 + 1)), verifyActScratchElems(.oq4e, 16, 512, 512));
+    try std.testing.expectEqual(@as(u64, 16 * (8 * 512 + 512)), verifySwScratchElems(.hint8, 16, 512, 512));
+    try std.testing.expectEqual(@as(u64, 0), verifySwScratchElems(.oq4e, 16, 512, 512));
+}
+
+test "nax_int8/moe_unified: MoeUnifiedPrewarmSpec.max_m caps HINT8/HINT4L to 1..max_m and fails closed on 0/17" {
+    const default_spec: MoeUnifiedPrewarmSpec = .{ .k_dim = 2048, .h_dim = 2048, .inter = 512, .ns = 512, .e_dim = 256 };
+    try std.testing.expectEqual(VERIFY_DISPATCH_MAX_M, default_spec.max_m);
+
+    var buf: [MOE_UNIFIED_PREWARM_LIST.len]MoeUnifiedPrewarmEntry = undefined;
+
+    // HINT8 with max_m = 4 selects strictly mid_fwht256 + decode_s1(1..4) + decode_s2(1..4) = 9 entries.
+    const h8_m4 = try collectPackPrewarmEntries(.hint8, 4, &buf);
+    try std.testing.expectEqual(@as(usize, 9), h8_m4.len);
+    var s1_mask: u32 = 0;
+    var s2_mask: u32 = 0;
+    var mid_seen: u32 = 0;
+    for (h8_m4) |e| {
+        try std.testing.expect(e.m_rows <= 4);
+        switch (e.stage) {
+            .mid_fwht256 => {
+                try std.testing.expect(e.pack == null);
+                try std.testing.expectEqual(@as(u32, 0), e.m_rows);
+                mid_seen += 1;
+            },
+            .decode_s1 => {
+                try std.testing.expectEqual(@as(?Pack, .hint8), e.pack);
+                try std.testing.expect(e.m_rows >= 1 and e.m_rows <= 4);
+                s1_mask |= (@as(u32, 1) << @intCast(e.m_rows));
+            },
+            .decode_s2 => {
+                try std.testing.expectEqual(@as(?Pack, .hint8), e.pack);
+                try std.testing.expect(e.m_rows >= 1 and e.m_rows <= 4);
+                s2_mask |= (@as(u32, 1) << @intCast(e.m_rows));
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 1), mid_seen);
+    try std.testing.expectEqual(@as(u32, 0b11110), s1_mask); // exactly M = 1, 2, 3, 4
+    try std.testing.expectEqual(@as(u32, 0b11110), s2_mask); // exactly M = 1, 2, 3, 4
+
+    // HINT4L with max_m = 16 selects all 33 entries (1 + 16 + 16).
+    const h4_m16 = try collectPackPrewarmEntries(.hint4l, 16, &buf);
+    try std.testing.expectEqual(@as(usize, 33), h4_m16.len);
+
+    // oQ4e with max_m = 4 still selects all 6 Form-1 entries (m_rows in {0, 1}).
+    const oq_m4 = try collectPackPrewarmEntries(.oq4e, 4, &buf);
+    try std.testing.expectEqual(@as(usize, 6), oq_m4.len);
+
+    // Fail-closed on max_m == 0 and max_m == 17 (both helper and public prewarm entry points).
+    for ([_]u32{ 0, VERIFY_DISPATCH_MAX_M + 1 }) |bad_m| {
+        try std.testing.expectError(error.InvalidShape, collectPackPrewarmEntries(.hint8, bad_m, &buf));
+        var bad_spec = default_spec;
+        bad_spec.max_m = bad_m;
+        var dummy_cache: qs.PipelineCache = undefined;
+        try std.testing.expectError(error.InvalidShape, prewarmMoeUnifiedPack(undefined, &dummy_cache, .hint8, bad_spec));
+        try std.testing.expectError(error.InvalidShape, prewarmMoeUnifiedAll(undefined, &dummy_cache, bad_spec));
+    }
+}
+
+test "nax_int8/moe_unified: SMEM < 16 KiB, Form-2 TG geometry (M=1..16), and FC lengths" {
+    const h_dim: u32 = 2048;
+    const inter: u32 = 512;
+    const ns: u32 = 512;
+
+    // 1. SMEM < 16 KiB across ALL 7 surviving unified MoE graphs.
+    for (g.GRAPHS) |entry| {
+        const smem = entry.graph.single.map.smem_bytes;
+        try std.testing.expect(smem < 16384);
+    }
+
+    // 2. Form-2 Stage-1 & Stage-2 geometry and FC lengths across M = 1..16.
+    var m: u32 = 1;
+    while (m <= VERIFY_DISPATCH_MAX_M) : (m += 1) {
+        const h4_s1 = s1Geometry(.hint4l, .{ .pack = .hint4l, .mode = .form2_m1_16, .m_rows = m, .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256 });
+        try std.testing.expectEqual([3]u32{ m, 256, 9 }, h4_s1.grid);
+
+        const h8_s1 = s1Geometry(.hint8, .{ .pack = .hint8, .mode = .form2_m1_16, .m_rows = m, .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256 });
+        try std.testing.expectEqual([3]u32{ m, 64, 9 }, h8_s1.grid);
+
+        const h4_s2 = s2Geometry(.hint4l, .{ .pack = .hint4l, .mode = .form2_m1_16, .m_rows = m, .h_dim = h_dim, .inter = inter, .ns = ns, .e_dim = 256 });
+        try std.testing.expectEqual([3]u32{ m, 256, 1 }, h4_s2.grid);
+
+        const h8_s2 = s2Geometry(.hint8, .{ .pack = .hint8, .mode = .form2_m1_16, .m_rows = m, .h_dim = h_dim, .inter = inter, .ns = ns, .e_dim = 256 });
+        try std.testing.expectEqual([3]u32{ m, 256, 1 }, h8_s2.grid);
+
+        const fc_s1 = try buildS1FnConstants(.{ .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256, .m_rows = m, .bind_m = true });
+        const fc_s2 = try buildS2FnConstants(.{ .h_dim = h_dim, .inter = inter, .ns = ns, .e_dim = 256, .m_rows = m, .bind_m = true });
+        try std.testing.expectEqual(@as(usize, 5), fc_s1.len);
+        try std.testing.expectEqual(@as(usize, 5), fc_s2.len);
+    }
+
+    // oQ4e M=1 decode binds 4 FCs (does not read FC_S1_M / FC_S2_M).
+    const fc_oq_s1 = try buildS1FnConstants(.{ .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256, .bind_m = false });
+    const fc_oq_s2 = try buildS2FnConstants(.{ .h_dim = h_dim, .inter = inter, .ns = ns, .e_dim = 256, .bind_m = false });
+    try std.testing.expectEqual(@as(usize, 4), fc_oq_s1.len);
+    try std.testing.expectEqual(@as(usize, 4), fc_oq_s2.len);
+}
+
+test "nax_int8/moe_unified: fail-closed Form-2 & decode contracts" {
+    const mk = base_dispatch.makeFakeFacts;
+
+    // 1. Decode S1 (HINT8, M=1) valid + M=2 refused + missing sw_scratch refused + Form-2 M=1..16 valid & M=17 refused.
+    {
+        const f_ok: op_contract.Facts(MoeUnifiedS1Arg) = .init(.{
+            .x_in = mk(&.{ 1, 2048 }, .bfloat16, 1),
+            .inds = mk(&.{8}, .uint32, 2),
+            .w_q = mk(&.{ 256, 1024, 2048 }, .int8, 3),
+            .w_ms = null,
+            .w_s = mk(&.{ 256, 8, 1024 }, .float32, 4),
+            .w_scales = null,
+            .w_biases = null,
+            .w_sgu = mk(&.{ 1024, 2048 }, .int8, 5),
+            .ws_sgu = mk(&.{ 8, 1024 }, .float32, 6),
+            .sg_w_q = null,
+            .sg_w_scales = null,
+            .sg_w_biases = null,
+            .su_w_q = null,
+            .su_w_scales = null,
+            .su_w_biases = null,
+            .g_w_q = null,
+            .g_w_scales = null,
+            .g_w_biases = null,
+            .g_w_bf16 = null,
+            .gate_out = null,
+            .sw_scratch_f32 = mk(&.{ 9, 512 }, .float32, 8),
+            .act_out = mk(&.{ 9, 512 }, .bfloat16, 7),
+        });
+        _ = try op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_ok, .{
+            .pack = .hint8,
+            .mode = .decode_m1,
+            .k_dim = 2048,
+            .inter = 512,
+            .ns = 512,
+            .e_dim = 256,
+        });
+
+        var f_no_sw = f_ok;
+        f_no_sw.set(.sw_scratch_f32, null);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_no_sw, .{
+            .pack = .hint8,
+            .mode = .decode_m1,
+            .k_dim = 2048,
+            .inter = 512,
+            .ns = 512,
+            .e_dim = 256,
+        }));
+
+        var f_m2 = f_ok;
+        f_m2.set(.x_in, mk(&.{ 2, 2048 }, .bfloat16, 1));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_m2, .{
+            .pack = .hint8,
+            .mode = .decode_m1,
+            .k_dim = 2048,
+            .inter = 512,
+            .ns = 512,
+            .e_dim = 256,
+        }));
+
+        // Form 2 accepts M=1..16 with inds[M*8] and rejects M=17.
+        var f_m16 = f_ok;
+        f_m16.set(.x_in, mk(&.{ 16, 2048 }, .bfloat16, 1));
+        f_m16.set(.inds, mk(&.{16 * 8}, .uint32, 2));
+        f_m16.set(.sw_scratch_f32, mk(&.{ 16 * 9, 512 }, .float32, 8));
+        f_m16.set(.act_out, mk(&.{ 16 * 9, 512 }, .bfloat16, 7));
+        _ = try op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_m16, .{
+            .pack = .hint8,
+            .mode = .form2_m1_16,
+            .k_dim = 2048,
+            .inter = 512,
+            .ns = 512,
+            .e_dim = 256,
+        });
+        var f_m17 = f_m16;
+        f_m17.set(.x_in, mk(&.{ 17, 2048 }, .bfloat16, 1));
+        f_m17.set(.inds, mk(&.{17 * 8}, .uint32, 2));
+        f_m17.set(.sw_scratch_f32, mk(&.{ 17 * 9, 512 }, .float32, 8));
+        f_m17.set(.act_out, mk(&.{ 17 * 9, 512 }, .bfloat16, 7));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_m17, .{
+            .pack = .hint8,
+            .mode = .form2_m1_16,
+            .k_dim = 2048,
+            .inter = 512,
+            .ns = 512,
+            .e_dim = 256,
+        }));
+    }
+
+    // 2. Form-2 S2 (HINT4L): M=1..16 valid, M=17 refused, missing w_ms refused, unaligned w_q refused.
+    {
+        const f_h4_ok: op_contract.Facts(MoeUnifiedS2Arg) = .init(.{
+            .act_in = mk(&.{ 9 * 9, 512 }, .bfloat16, 1),
+            .inds = mk(&.{72}, .uint32, 2),
+            .scores = mk(&.{72}, .bfloat16, 3),
+            .gate = mk(&.{9}, .bfloat16, 4),
+            .w_q = mk(&.{ 256, 2048, 256 }, .uint8, 5),
+            .w_ms = mk(&.{ 256, 2048, 2 }, .uint64, 6),
+            .w_s = mk(&.{ 256, 2048, 2 }, .float32, 7),
+            .w_scales = null,
+            .w_biases = null,
+            .w_sdn = mk(&.{ 2048, 512 }, .int8, 8),
+            .ws_sdn = mk(&.{ 2, 2048 }, .float32, 9),
+            .sd_w_q = null,
+            .sd_w_scales = null,
+            .sd_w_biases = null,
+            .out = mk(&.{ 9, 2048 }, .bfloat16, 10),
+        });
+        _ = try op_contract.validate(&MOE_UNIFIED_S2_CONTRACT, .metal, &f_h4_ok, .{
+            .pack = .hint4l,
+            .mode = .form2_m1_16,
+            .h_dim = 2048,
+            .inter = 512,
+            .ns = 512,
+            .e_dim = 256,
+        });
+
+        var f_h4_no_ms = f_h4_ok;
+        f_h4_no_ms.set(.w_ms, null);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_UNIFIED_S2_CONTRACT, .metal, &f_h4_no_ms, .{
+            .pack = .hint4l,
+            .mode = .form2_m1_16,
+            .h_dim = 2048,
+            .inter = 512,
+            .ns = 512,
+            .e_dim = 256,
+        }));
+
+        var f_h4_unaligned = f_h4_ok;
+        var wq_bad = mk(&.{ 256, 2048, 256 }, .uint8, 5);
+        wq_bad.byte_offset = 4;
+        f_h4_unaligned.set(.w_q, wq_bad);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_UNIFIED_S2_CONTRACT, .metal, &f_h4_unaligned, .{
+            .pack = .hint4l,
+            .mode = .form2_m1_16,
+            .h_dim = 2048,
+            .inter = 512,
+            .ns = 512,
+            .e_dim = 256,
+        }));
+    }
+
+    // 3. HINT4L S1 refuses k_dim % 1024 != 0 (`k_dim = 512`) and unaligned `w_q`.
+    {
+        const f_h4_k512: op_contract.Facts(MoeUnifiedS1Arg) = .init(.{
+            .x_in = mk(&.{ 4, 512 }, .bfloat16, 1),
+            .inds = mk(&.{32}, .uint32, 2),
+            .w_q = mk(&.{ 32, 1024, 256 }, .uint8, 3),
+            .w_ms = mk(&.{ 32, 1024, 2 }, .uint64, 4),
+            .w_s = mk(&.{ 32, 1024, 2 }, .float32, 5),
+            .w_scales = null,
+            .w_biases = null,
+            .w_sgu = mk(&.{ 1024, 512 }, .int8, 6),
+            .ws_sgu = mk(&.{ 2, 1024 }, .float32, 7),
+            .sg_w_q = null,
+            .sg_w_scales = null,
+            .sg_w_biases = null,
+            .su_w_q = null,
+            .su_w_scales = null,
+            .su_w_biases = null,
+            .g_w_q = null,
+            .g_w_scales = null,
+            .g_w_biases = null,
+            .g_w_bf16 = null,
+            .gate_out = null,
+            .sw_scratch_f32 = mk(&.{ 4 * 9, 512 }, .float32, 8),
+            .act_out = mk(&.{ 4 * 9, 512 }, .bfloat16, 9),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_h4_k512, .{
+            .pack = .hint4l,
+            .mode = .form2_m1_16,
+            .k_dim = 512,
+            .inter = 512,
+            .ns = 512,
+            .e_dim = 32,
+        }));
+
+        var wq_h8_bad = mk(&.{ 32, 1024, 2048 }, .int8, 3);
+        wq_h8_bad.byte_offset = 8;
+        const f_h8_s1_unaligned: op_contract.Facts(MoeUnifiedS1Arg) = .init(.{
+            .x_in = mk(&.{ 1, 2048 }, .bfloat16, 1),
+            .inds = mk(&.{8}, .uint32, 2),
+            .w_q = wq_h8_bad,
+            .w_ms = null,
+            .w_s = mk(&.{ 32, 8, 1024 }, .float32, 4),
+            .w_scales = null,
+            .w_biases = null,
+            .w_sgu = mk(&.{ 1024, 2048 }, .int8, 5),
+            .ws_sgu = mk(&.{ 8, 1024 }, .float32, 6),
+            .sg_w_q = null,
+            .sg_w_scales = null,
+            .sg_w_biases = null,
+            .su_w_q = null,
+            .su_w_scales = null,
+            .su_w_biases = null,
+            .g_w_q = null,
+            .g_w_scales = null,
+            .g_w_biases = null,
+            .g_w_bf16 = null,
+            .gate_out = null,
+            .sw_scratch_f32 = mk(&.{ 9, 512 }, .float32, 8),
+            .act_out = mk(&.{ 9, 512 }, .bfloat16, 7),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_h8_s1_unaligned, .{
+            .pack = .hint8,
+            .mode = .decode_m1,
+            .k_dim = 2048,
+            .inter = 512,
+            .ns = 512,
+            .e_dim = 32,
+        }));
+    }
+
+    // 4. N17: oQ4e M=1 decode requires quantized Q8-G64 gate and refuses dense BF16 gate (`g_w_bf16`).
+    {
+        const f_oq_ok: op_contract.Facts(MoeUnifiedS1Arg) = .init(.{
+            .x_in = mk(&.{ 1, 2048 }, .bfloat16, 1),
+            .inds = mk(&.{8}, .uint32, 2),
+            .w_q = mk(&.{ 32, 1024, 256 }, .uint32, 3),
+            .w_ms = null,
+            .w_s = null,
+            .w_scales = mk(&.{ 32, 1024, 32 }, .bfloat16, 4),
+            .w_biases = mk(&.{ 32, 1024, 32 }, .bfloat16, 5),
+            .w_sgu = null,
+            .ws_sgu = null,
+            .sg_w_q = mk(&.{ 512, 512 }, .uint32, 6),
+            .sg_w_scales = mk(&.{ 512, 16 }, .bfloat16, 7),
+            .sg_w_biases = mk(&.{ 512, 16 }, .bfloat16, 8),
+            .su_w_q = mk(&.{ 512, 512 }, .uint32, 9),
+            .su_w_scales = mk(&.{ 512, 16 }, .bfloat16, 10),
+            .su_w_biases = mk(&.{ 512, 16 }, .bfloat16, 11),
+            .g_w_q = mk(&.{ 1, 512 }, .uint32, 12),
+            .g_w_scales = mk(&.{ 1, 32 }, .bfloat16, 13),
+            .g_w_biases = mk(&.{ 1, 32 }, .bfloat16, 14),
+            .g_w_bf16 = null,
+            .gate_out = mk(&.{1}, .bfloat16, 15),
+            .sw_scratch_f32 = null,
+            .act_out = mk(&.{ 9, 512 }, .bfloat16, 16),
+        });
+        const oq_cfg: MoeUnifiedS1Cfg = .{
+            .pack = .oq4e,
+            .mode = .decode_m1,
+            .k_dim = 2048,
+            .inter = 512,
+            .ns = 512,
+            .e_dim = 32,
+        };
+        _ = try op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_oq_ok, oq_cfg);
+
+        // Missing quantized Q8-G64 gate -> fail-closed InvalidShape.
+        var f_no_gate = f_oq_ok;
+        f_no_gate.set(.g_w_q, null);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_no_gate, oq_cfg));
+
+        // Dense BF16 gate supplied (instead of Q8-G64) -> fail-closed InvalidShape.
+        var f_bf16_only = f_oq_ok;
+        f_bf16_only.set(.g_w_q, null);
+        f_bf16_only.set(.g_w_scales, null);
+        f_bf16_only.set(.g_w_biases, null);
+        f_bf16_only.set(.g_w_bf16, mk(&.{ 1, 2048 }, .bfloat16, 17));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_bf16_only, oq_cfg));
+
+        // Dense BF16 gate supplied alongside Q8-G64 -> fail-closed InvalidShape.
+        var f_both_gates = f_oq_ok;
+        f_both_gates.set(.g_w_bf16, mk(&.{ 1, 2048 }, .bfloat16, 17));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_UNIFIED_S1_CONTRACT, .metal, &f_both_gates, oq_cfg));
+    }
+}
