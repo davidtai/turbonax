@@ -166,11 +166,7 @@ fn compileV1GemmMode01(
     };
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, &targs);
     errdefer gen.deinit(allocator);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = .mlx_safe,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, .mlx_safe);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -371,10 +367,12 @@ fn compileMutatedKernel(
     repl: []const u8,
 ) !qs.Pipeline {
     const src = bundle.msl_source orelse return error.MissingSource;
-    const pos = std.mem.indexOf(u8, src, needle) orelse return error.MutantNeedleNotFound;
-    const mut_src = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ src[0..pos], repl, src[pos + needle.len ..] });
-    defer allocator.free(mut_src);
-    return cache.getOrCompileStaticFc(dev, .msl, mut_src, bundle.fn_name_z, bundle.math_mode, fc);
+    return harness.compileMutatedMslWithCache(allocator, dev, cache, bundle.fn_name_z, src, bundle.math_mode, fc, .{
+        .name = "f4_rf_mutant",
+        .site_class = .sign_or_scale,
+        .needle = needle,
+        .replacement = repl,
+    });
 }
 
 test "gpu-f4-rf-parity: all 30 GemmMode01 graphs 0-ULP + MODE0/1 + K=64/192/65536 all-neg128 + IEEE edges + mutants" {
@@ -513,7 +511,7 @@ test "gpu-f4-rf-parity: all 30 GemmMode01 graphs 0-ULP + MODE0/1 + K=64/192/6553
             _ = try cb.commitAndWait();
         }
         const fc_m1 = try rf.makeGemmMode01FnConstants(&row_m1, n_m1, k_m1, cfg_m1);
-        const pso_m1 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, row_m1.bundle.msl_source.?, row_m1.bundle.fn_name_z, row_m1.bundle.math_mode, &fc_m1);
+        const pso_m1 = try harness.compileRuntimeMslFc(&ctx, row_m1.bundle.msl_source.?, row_m1.bundle.fn_name_z, row_m1.bundle.math_mode, &fc_m1);
         const tt = qs.op_contract.mintTestTicket();
         const p_m1: dense.rf_graphs.MParams = .{ .m_rows = m_m1 };
         {

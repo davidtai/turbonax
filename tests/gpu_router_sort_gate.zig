@@ -404,11 +404,7 @@ fn compileV1RouterSoftmax(
     if (check_pipeline_name) try assertPipelineMatches(row.pipeline, gen.fn_name_z);
     const msl = try tiesToHighestIndex(allocator, gen.source);
     defer allocator.free(msl);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = msl,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, msl, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -934,11 +930,7 @@ fn compileV1GroupSmallMHybrid(
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
     errdefer gen.deinit(allocator);
     if (assert_pipeline) try assertPipelineMatches(row.pipeline, gen.fn_name_z);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
