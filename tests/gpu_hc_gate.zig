@@ -568,7 +568,7 @@ pub fn runHcHostContractTests() !void {
     try std.testing.expectEqual(@as(usize, 1), sq_rows);
     try std.testing.expectEqual(@as(usize, 2), um_rows);
     try std.testing.expectEqual(@as(usize, 29), hc_rows);
-    try std.testing.expectEqual(@as(usize, 28), covered_hc_rows);
+    try std.testing.expectEqual(@as(usize, 29), covered_hc_rows);
 }
 
 // =============================================================================
@@ -1783,7 +1783,10 @@ fn runHcEdgeCaseV1Comparisons(allocator: std.mem.Allocator, ctx: *qs.Context, ar
         const s_um = row.hc_up_mix_prefill_from_h orelse return error.MissingHcSpec;
         const m_tiles: u32 = (@as(u32, @intCast(uc.m)) + 31) / 32;
         const d_tiles: u32 = 2048 / s_um.bn;
-        const grid_th: [3]u32 = .{ d_tiles * 128, m_tiles, 1 };
+        const grid_th: [3]u32 = if (s_um.hc6_swz != 0)
+            .{ d_tiles * m_tiles * 128, 1, 1 }
+        else
+            .{ d_tiles * 128, m_tiles, 1 };
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
@@ -2331,7 +2334,8 @@ pub fn runHcPerRowVerification(run_timing: bool) !void {
                         try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &ins, &outs, shape.grid, shape.tg, null);
                         const res = try hc.encodeHcUpMixPrefillFromH(ctx.dev, &ctx.pipelines, &enc, v2_spec);
                         try std.testing.expectEqualStrings(v2_id, res.graph_name);
-                        const exp_v2_grid: [3]u32 = .{ 2048 / 128, shape.grid[1] / shape.tg[1], shape.grid[2] / shape.tg[2] };
+                        const m_u: u32 = @intCast(m_i);
+                        const exp_v2_grid: [3]u32 = .{ (2048 / 128) * ((m_u + 31) / 32), 1, 1 };
                         try std.testing.expectEqual(exp_v2_grid, res.grid);
                         try std.testing.expectEqual(shape.tg, res.tg);
                         enc.end();

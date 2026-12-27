@@ -730,7 +730,7 @@ test "host: generated served-dispatch table invariants and coverage accounting" 
     try hint4l_dec_gate.runHint4lDecodeHostContractTests();
     try std.testing.expectEqual(
         covered_rows,
-        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 14 + 3 + 28 + 12 + 17 + 7 + 3 + 4 + 6 + 3 + 5,
+        covered_gemv_rows + covered_swrot_rows + covered_sum_topk_rows + covered_group_sm_rows + covered_rot_rg_rows + covered_qsa_rows + 14 + 3 + 29 + 12 + 17 + 7 + 3 + 4 + 6 + 3 + 5,
     );
 }
 
