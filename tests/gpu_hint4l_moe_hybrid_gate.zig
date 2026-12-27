@@ -18,9 +18,9 @@ const hyb = nax_int8.hint4l_moe_hybrid;
 const route = nax_int8.moe_route_gate;
 const harness = @import("gpu_gate_harness.zig");
 
-const v1_hint4l_moe_src = @embedFile("v1_hint4l_moe_metal");
-const v1_hint4l_moe_zig = @embedFile("v1_hint4l_moe_zig");
-const v1_hint4l_lut_src = @embedFile("v1_hint4l_lut_metal");
+const v1_hint4l_moe_src = @embedFile("ref/v1/hint4l/moe.metal");
+const v1_hint4l_moe_zig = @embedFile("ref/v1/hint4l/moe.zig");
+const v1_hint4l_lut_src = @embedFile("ref/v1/hint4l/lut.metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
 const v1_sign_lut = @import("v1_sign_lut");
 

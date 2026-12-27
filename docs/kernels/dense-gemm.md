@@ -78,11 +78,11 @@ float64 product, plus the output type's own rounding.
 
 | Function | Location |
 |---|---|
-| `gemmI8` | [`src/root.zig`](../../src/root.zig) |
-| `gemmBf16` | [`src/root.zig`](../../src/root.zig) |
-| `gemmWith` (explicit config) | [`src/root.zig`](../../src/root.zig) |
-| `blockConfigFor` | [`src/root.zig`](../../src/root.zig) |
-| `gemmI8Block` | [`src/root.zig`](../../src/root.zig) |
-| `quantizeI8` | [`src/root.zig`](../../src/root.zig) |
-| `tune.pick`, `tune.candidates` | [`src/tune.zig`](../../src/tune.zig) |
+| `gemmI8` | `src/root.zig` |
+| `gemmBf16` | `src/root.zig` |
+| `gemmWith` (explicit config) | `src/root.zig` |
+| `blockConfigFor` | `src/root.zig` |
+| `gemmI8Block` | `src/root.zig` |
+| `quantizeI8` | `src/root.zig` |
+| `tune.pick`, `tune.candidates` | [`src/tune.zig`](../../groups/dense_int8/src/tune.zig) |
 | `w8a8_block_f64.fold`, `.quantize` | [`tests/ref/w8a8_block_f64.zig`](../../tests/ref/w8a8_block_f64.zig) |

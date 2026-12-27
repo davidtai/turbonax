@@ -18,7 +18,7 @@ const nax_int8 = @import("turbonax_nax_int8");
 const pd = nax_int8.f5b_dispatch;
 const rules = nax_int8.f5a_rules;
 
-const v1_hint8_decode = @embedFile("v1_hint8_decode_metal");
+const v1_hint8_decode = @embedFile("ref/v1/w8a8/hint8_decode.metal");
 
 const CompiledV1 = struct {
     gen: qmlx.custom_kernel.GeneratedKernel,

@@ -53,9 +53,9 @@ const ScopedQuantFast = struct {
     }
 };
 
-const v1_w8a8_quant_src = @embedFile("v1_w8a8_quant_metal");
-const v1_hint8_nax_narrow_src = @embedFile("v1_hint8_nax_narrow_metal");
-const v1_hint8_gemv_src = @embedFile("v1_hint8_gemv_metal");
+const v1_w8a8_quant_src = @embedFile("ref/v1/w8a8/w8a8_quant.metal");
+const v1_hint8_nax_narrow_src = @embedFile("ref/v1/w8a8/hint8_nax_narrow.metal");
+const v1_hint8_gemv_src = @embedFile("ref/v1/w8a8/hint8_gemv.metal");
 const v1_mpp_header = @embedFile("v1_mpp_metal");
 
 const V1Compiled = struct {

@@ -25,9 +25,9 @@ const fillDeterministicBf16 = harness.fillDeterministicBf16;
 const fillDeterministicF32 = harness.fillDeterministicF32;
 const splitmix64 = harness.splitmix64;
 
-const v1_hint8_moe_fused_src = @embedFile("v1_hint8_moe_fused_metal");
-const v1_epilogue_src = @embedFile("v1_epilogue_metal");
-const v1_qsa_src = @embedFile("v1_qsa_metal");
+const v1_hint8_moe_fused_src = @embedFile("ref/v1/w8a8/hint8_moe_fused.metal");
+const v1_epilogue_src = @embedFile("ref/v1/qwen4/epilogue.metal");
+const v1_qsa_src = @embedFile("ref/v1/attention/qsa.metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
 
 const V1_DENSE_STAGE1_FN: [:0]const u8 = "v1_dense_stage1";

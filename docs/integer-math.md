@@ -40,8 +40,8 @@ A SIMD group of 32 lanes rotates a 256-value block with 8 values per lane (`TNX_
 `src/w8a8/hint8_moe_fused.metal:48`). The first three butterfly stages run inside each lane's registers, and the next
 five exchange values with `simd_shuffle_xor`. Each value goes through the same additions as in the reference, so the
 result has the reference's bits. A 512-word table holds the sign bits for k below 16,384, so a kernel needs no 64-bit
-multiply there (`src/w8a8/sign_lut.zig`); a test checks the table against `splitmix64` (`sign_lut.zig:99`). The host
-reference is `w8a8_block_f64.rotateRow` (`src/w8a8/w8a8_block_f64.zig:211`).
+multiply there (`groups/common/sign_lut.zig`); a test checks the table against `splitmix64` (`sign_lut.zig:99`). The host
+reference is `w8a8_block_f64.rotateRow` (`tests/ref/w8a8_block_f64.zig:211`).
 
 ## 3. One quantizer rule, with correctly rounded division
 
@@ -72,7 +72,7 @@ After the integer sums, a kernel does a few f32 operations, and their order sets
 fixes that order. The block fold is `acc = fma(float(C_g), xs[g, m] × ws[g, n], acc)` for g = 0, 1, 2, and so on,
 starting from +0.0. Under split-K, each K slice folds its own blocks in order from +0.0, and the reduce pass adds the
 slices in slice order (`src/kernels/reduce.metal`). Int32 slice sums add exactly, so a split-K `gemmI8` gives the bits
-of the unsplit GEMM. The host oracle `w8a8_block_f64.fold` computes the same order (`src/w8a8/w8a8_block_f64.zig:408`),
+of the unsplit GEMM. The host oracle `w8a8_block_f64.fold` computes the same order (`tests/ref/w8a8_block_f64.zig:408`),
 and the GPU tests compare against it bit for bit.
 
 Where a kernel needs another order, its documentation states the order. Examples are the GEMV's lane split, the

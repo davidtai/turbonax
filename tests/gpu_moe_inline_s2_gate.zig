@@ -24,8 +24,8 @@ const nax_int8 = @import("turbonax_nax_int8");
 const harness = @import("gpu_gate_harness.zig");
 const sign_lut = @import("sign_lut");
 
-const v1_hint4l_moe_src = @embedFile("v1_hint4l_moe_metal");
-const v1_hint4l_lut_src = @embedFile("v1_hint4l_lut_metal");
+const v1_hint4l_moe_src = @embedFile("ref/v1/hint4l/moe.metal");
+const v1_hint4l_lut_src = @embedFile("ref/v1/hint4l/lut.metal");
 
 const coop = nax_int8.moe_coop_b256;
 

@@ -72,17 +72,17 @@ to isolate the first difference.
 
 | Function | Location |
 |---|---|
-| `unpackHint4lMoeToI8` | [`src/hint4l/moe.zig`](../../src/hint4l/moe.zig) |
-| `moeGemvHint4lB256`, `moeGemvHint4lB256WithShared` | [`src/hint4l/moe.zig`](../../src/hint4l/moe.zig) |
-| `moeGemvHint4lStage1Swiglu` | [`src/hint4l/moe.zig`](../../src/hint4l/moe.zig) |
-| `moeGroupedGemvHint4lB256` | [`src/hint4l/moe.zig`](../../src/hint4l/moe.zig) |
-| `moeGemvHint4lStage2WeightedSum` and its shared and rotating forms | [`src/hint4l/moe.zig`](../../src/hint4l/moe.zig) |
-| `moeGemvHint4lB256I8`, `moeGemvHint4lStage2WeightedSumI8` | [`src/hint4l/moe.zig`](../../src/hint4l/moe.zig) |
-| `coopGemmHint4lB256` | [`src/hint4l/moe.zig`](../../src/hint4l/moe.zig) |
-| `coopGemmHint4lStage1SwigluQuantB256` | [`src/hint4l/moe.zig`](../../src/hint4l/moe.zig) |
-| `coopGemmHint4lStage2ScatterB256` | [`src/hint4l/moe.zig`](../../src/hint4l/moe.zig) |
-| `routePairTilesHint4l`, `...Stage1SwigluQuantPairM`, `...Stage2ScatterPairM` | [`src/hint4l/moe.zig`](../../src/hint4l/moe.zig) |
-| Tables and decode helpers | [`src/hint4l/lut.metal`](../../src/hint4l/lut.metal) |
-| `moeGroupSmallMHybrid`, `moeRouteNaxV2` | [`src/hint4l/moe.zig`](../../src/hint4l/moe.zig) |
-| `moeInlineI8NaxForward`, `moeInlineI8NaxStage1SwigluQuant`, `moeInlineI8NaxStage2Det2` | [`src/hint4l/moe.zig`](../../src/hint4l/moe.zig) |
-| `coopGemmHint4lStage2Det5InlineB256`, `coopGemmHint4lStage2Det5InlineQuadB256` | [`src/hint4l/moe.zig`](../../src/hint4l/moe.zig) |
+| `unpackHint4lMoeToI8` | `src/hint4l/moe.zig` |
+| `moeGemvHint4lB256`, `moeGemvHint4lB256WithShared` | `src/hint4l/moe.zig` |
+| `moeGemvHint4lStage1Swiglu` | `src/hint4l/moe.zig` |
+| `moeGroupedGemvHint4lB256` | `src/hint4l/moe.zig` |
+| `moeGemvHint4lStage2WeightedSum` and its shared and rotating forms | `src/hint4l/moe.zig` |
+| `moeGemvHint4lB256I8`, `moeGemvHint4lStage2WeightedSumI8` | `src/hint4l/moe.zig` |
+| `coopGemmHint4lB256` | `src/hint4l/moe.zig` |
+| `coopGemmHint4lStage1SwigluQuantB256` | `src/hint4l/moe.zig` |
+| `coopGemmHint4lStage2ScatterB256` | `src/hint4l/moe.zig` |
+| `routePairTilesHint4l`, `...Stage1SwigluQuantPairM`, `...Stage2ScatterPairM` | `src/hint4l/moe.zig` |
+| Tables and decode helpers | `src/hint4l/lut.metal` |
+| `moeGroupSmallMHybrid`, `moeRouteNaxV2` | `src/hint4l/moe.zig` |
+| `moeInlineI8NaxForward`, `moeInlineI8NaxStage1SwigluQuant`, `moeInlineI8NaxStage2Det2` | `src/hint4l/moe.zig` |
+| `coopGemmHint4lStage2Det5InlineB256`, `coopGemmHint4lStage2Det5InlineQuadB256` | `src/hint4l/moe.zig` |

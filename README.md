@@ -4,9 +4,8 @@
 
 [Start here](docs/README.md#start-here) · [Kernel catalog](docs/kernels/README.md) · [Mode reference](docs/kernels/modes.md) · [Format specifications](docs/README.md#the-formats) · [Research report](docs/paper/README.md) · [Contributing](CONTRIBUTING.md)
 
-TurboNAX is a Zig library that runs parts of a neural network on Apple's M5-class GPUs. A host application
-such as mlx-serve supplies the model and the SDK. TurboNAX chooses specialized GPU functions called kernels.
-MLX launches them through Metal. MLX calls the GPU's matrix units NAX.
+TurboNAX is a Zig library of composable Metal 4.0 kernel groups (`groups/`) for Apple's M5-class GPUs
+(NAX matrix units), built on Quicksilver. Existing v1 MLX-array consumers stay on tag `v1.0.0` (or their pinned v1 commit).
 
 A prompt gives the GPU many rows of data to multiply by the same weights. Generating one token often gives
 it just one row. This difference shapes the choice between matrix multiplication (GEMM) and matrix-vector
@@ -32,24 +31,16 @@ under [docs/kernels/](docs/kernels/) says what its tests compare bit for bit.
 
 ## Requirements
 
-- Zig 0.17.
-- An M5-class GPU (GPU generation 17) with macOS 26.2 or later. `nax()` is true only there.
-- MLX and mlx-c, linked by the consumer.
-- libc.
-- The `sdk` module (see "Using it").
+- Zig 0.17.1.
+- An M5-class GPU (GPU generation 17) with macOS 26.2 or later for NAX Metal 4.0 kernels.
+- Quicksilver (pinned in `build.zig.zon`).
 
 ## Using it
 
-TurboNAX is migrating from its v1 MLX-array API (`src/`) to v2 Quicksilver kernel groups (`groups/`); existing v1 consumers stay on `v1.0.0` (or their pinned v1 commit).
-
-TurboNAX's v1 Zig module, `turbonax`, has its root at `src/root.zig`. Besides `std`, it imports one module that the
-consumer supplies, `sdk`. The `sdk` that TurboNAX is tested against is the module of the mlx-serve plugin kit pinned
-in `build.zig.zon` as `mlx_serve_kit`: what that kit's `src/kit.zig` exports (`mlx`, `mlx_device`, `log`, `nax_host`,
-`blocks`, `system`) is the contract, and `zig build suite-check -Dsuite` compiles every use of it. A change that uses
-a new `sdk` member moves that pin, in the same change, to a kit that has the member.
-
-This repository does not ship an `sdk` module. The consumer passes one with the members TurboNAX uses; mlx-serve
-defines `nax_host` in `src/sdk/nax_host.zig`. Pin the package by commit and hash in `build.zig.zon`.
+`main` exports the v2 Quicksilver kernel-group modules (`turbonax_nax_int8`, `turbonax_nax_bf16`, `turbonax_dense_int8`,
+`turbonax_qsa`, `turbonax_gdn`, `turbonax_hc`, `turbonax_quant`, `turbonax_pack`, `turbonax_dflash2`,
+`turbonax_gemm_gather`, `turbonax_attn`) from `build.zig`. The legacy v1 MLX-array API (`src/root.zig`) was removed
+from `main` after v2 parity; consumers that still need v1 stay on tag `v1.0.0`.
 
 ```zig
 .turbonax = .{
@@ -58,54 +49,18 @@ defines `nax_host` in `src/sdk/nax_host.zig`. Pin the package by commit and hash
 },
 ```
 
-Then create the module in `build.zig`, over your `sdk`. The package exports no module, because only the consumer has an
-`sdk`. Here `sdk_root` is the module that you pass as `sdk`, and `consumer` is your module.
-
-```zig
-const dep = b.dependency("turbonax", .{ .target = target, .optimize = optimize });
-const nax = b.createModule(.{
-    .root_source_file = dep.path("src/root.zig"),
-    .target = target,
-    .optimize = optimize,
-    .link_libc = true,
-    .imports = &.{.{ .name = "sdk", .module = sdk_root }},
-});
-consumer.addImport("turbonax", nax);
-```
-
-A call on an MLX stream `s` looks like this. The arguments are x, its scales, w, and its scales. `xq` is int8 [M, K],
-`xs` is f32 [M], `wq` is int8 [N, K] and `ws` is f32 [N]. The caller frees `y` with `mlx_array_free`.
-
-```zig
-const turbonax = @import("turbonax");
-
-if (!turbonax.nax()) return error.NoNax; // the kernels need the matrix units
-const y = try turbonax.gemmI8(xq, xs, wq, ws, .bfloat16, s); // [M, N] bf16
-```
-
-Most entry points fail a call outside their limits with `error.TurboNaxBadShape`, and the entry point's refusal function
-returns the reason in words. The `gather` entry points return null instead, and the caller then runs MLX's own gather. A
-few checks return other named errors; for example, an invalid DET_I32 call returns `error.TurboNaxSlotScatterRefused`.
-The first call for each config, N, K and output type compiles a Metal pipeline, and later calls with any M reuse it. The
-dense GEMM's kernel cache holds 1,024 kernels, and one more fails with `error.TurboNaxTooManyKernels`.
-
-Several modules take a mutex around their kernel caches. They are `root.zig` (the dense GEMMs, the split-K pass, the
-quantizer, the sign tables and the machine key), `w8a8`, `hint8_gemv`, `hint8_decode`, `hint8_w8a16_b256`,
-`hint8_moe_fused`, `hint4l.moe`, the `qwen4` modules and `qsa`. The other modules,
-`gather`, `hint8_moe` and the modules moved from mlx-serve, have no lock. Call those from one thread.
-
 ## The tuning table
 
-`src/tune.zig` holds the table. Each row has a machine, an operand kind, N, K and `m_min`. `m_min` is the smallest M
+`groups/dense_int8/src/tune.zig` holds the table. Each row has a machine, an operand kind, N, K and `m_min`. `m_min` is the smallest M
 that the row applies to. The row gives one kernel config. A call uses the first match in this order:
 
 1. the row for its machine, kind, N and K with the largest `m_min` that is not above its M;
 2. the machine's default row for the kind (N = K = 0), chosen the same way;
 3. a fallback config (128 × 128 tiles, 8 SIMD groups).
 
-The machine key is the GPU architecture string that MLX reports (`applegpu_g17d` on the M5 Ultra). All rows are for that
+The machine key is the GPU architecture string (`applegpu_g17d` on the M5 Ultra). All rows are for that
 key. The 102 Inkling 2 rows of `rows` are 65 rows for the Inkling 2 Mini model's projections, 12 for its vision encoder,
-23 for its DFlash2 and LM-head projections, and 2 for its bf16 router. The comments in `src/tune.zig` name each shape.
+23 for its DFlash2 and LM-head projections, and 2 for its bf16 router. The comments in `groups/dense_int8/src/tune.zig` name each shape.
 The router rows have `m_min` 512 (generic) and 1024 (split-K 2). The small-M router config, split-K 9, is the named
 config `router_small_m`, outside the table.
 
@@ -140,22 +95,14 @@ from standard harness runs.
 
 ## Tests
 
-`zig build test` in this repository runs the tests that need no MLX. They cover the table's choice rule, the host
-references, the kernel digests, the `hint8-rf` pack (`groups/quant/src/pack/`), the int8 formats' oracle (`w8a8_block_f64`), and
-the HINT8 GEMV's float64 reference (`hint8_gemv_f64`). The digest test checks `src/digests.txt`, the sha256 of every
-.metal file under `src/`. It fails when a kernel text changes without its line, or when a .metal file has no line.
+`zig build test` runs the MLX-free host tests: kernel-group contract and refusal-parity tests, the tuning table
+(`groups/dense_int8/src/tune.zig`), the `hint8-rf` pack (`groups/quant/src/pack/`), the int8 formats' oracle
+(`tests/ref/w8a8_block_f64.zig`), the HINT8 GEMV float64 reference (`tests/ref/hint8_gemv_f64.zig`), MLX attribution
+checks (`tests/mlx_attribution_test.zig`), frozen v1 reference integrity (`tests/v1_reference_test.zig`), the generated
+served-dispatch table self-test, and the Metal 4.0 AIR zero-overhead and non-finite lint (`turbonax-air-check`).
 
-The GPU tests need a NAX GPU and MLX linked into the test binary. `zig build suite -Dsuite -Dmlx-lib=<dir>` builds
-them over the pinned kit (`src/tests.zig` over the `turbonax` module, and the kit's module made by the kit's own
-`kitModule` over this tree) and runs them. `<dir>` holds `libmlx` and `libmlxc`. The step refuses an MLX build whose
-stamp (`<dir>/../.version`) differs from the kit's `mlx.version` in `mlx`, `mlxc` or `patch`. `-Dsuite-filter=<text>`
-keeps only the tests whose names hold <text>.
-`zig build suite-check -Dsuite` compiles the suite without MLX, and CI runs it on each pull request. A consumer's
-build gets the same graph from `suiteModule` in `build.zig`.
-
-Zig runs only the tests of a binary's root module, so a consumer can also call the functions of `turbonax.suite` from
-its own tests. Each GPU test's name starts with `gpu-nax:`, and each one skips on a machine without NAX. Each kernel page
-under [docs/kernels/](docs/kernels/) names the tests of its family and the entry points that have none.
+`zig build gpu-gates-compile` compiles every GPU parity and speed gate binary registered in `build.zig` offline. Individual
+`zig build gpu-*-parity` and `zig build gpu-*-gate -Dmicrobench=<dir>` steps run on a NAX GPU.
 
 Type any @min/@max result before arithmetic: a comptime bound narrows it.
 
@@ -164,7 +111,7 @@ Type any @min/@max result before arithmetic: a comptime bound narrows it.
 | item | what closes it |
 |---|---|
 | The converters have no check against a real model layer in this repository. | A consumer test that compares `groups/quant/src/hint8_convert.zig` against `tests/ref/retrofit.zig` on one real layer of each converter, with a logged run. |
-| Table rows in `src/tune.zig` only cover `applegpu_g17d`; other M5-class GPUs use the fallback config. | Standard harness tile races on those GPUs, adding rows to `src/tune.zig`. |
+| Table rows in `groups/dense_int8/src/tune.zig` only cover `applegpu_g17d`; other M5-class GPUs use the fallback config. | Standard harness tile races on those GPUs, adding rows to `groups/dense_int8/src/tune.zig`. |
 
 ## Credits
 

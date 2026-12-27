@@ -25,7 +25,7 @@ const splitmix64 = harness.splitmix64;
 
 const v1_qk256_src = @embedFile("v1_qk_norm_rope_256_metal");
 const v1_kit_digests_txt = @embedFile("v1_kit_digests_txt");
-const v1_ple_src = @embedFile("v1_ple_metal");
+const v1_ple_src = @embedFile("ref/v1/qwen4/ple.metal");
 
 // Pinned mlx_serve_kit-26.11.4 SHA-256 digest from src/kernels/digests.txt.
 const PINNED_QK256_SHA256 = "b796ce135b8d63666a8896ffbf85ef82feb6628d09f6bc216fc2db2e21aed931";

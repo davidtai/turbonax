@@ -19,10 +19,10 @@ const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
 const sign_lut = @import("v1_sign_lut");
 
-const v1_gemm_src = @embedFile("v1_gemm_metal");
-const v1_reduce_src = @embedFile("v1_reduce_metal");
-const v1_w8a16_b256_src = @embedFile("v1_w8a16_b256_metal");
-const v1_w8a16_hw_src = @embedFile("v1_w8a16_hw_metal");
+const v1_gemm_src = @embedFile("ref/v1/kernels/gemm.metal");
+const v1_reduce_src = @embedFile("ref/v1/kernels/reduce.metal");
+const v1_w8a16_b256_src = @embedFile("ref/v1/w8a8/hint8_w8a16_b256.metal");
+const v1_w8a16_hw_src = @embedFile("ref/v1/w8a8/hint8_w8a16_hw.metal");
 const v1_mpp_header = @embedFile("v1_mpp_metal");
 
 fn bf16BitsToF32(b: u16) f32 {

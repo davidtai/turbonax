@@ -79,16 +79,16 @@ does not call them.
 
 | Function | Location |
 |---|---|
-| `moeRouterTopKGate`, `moeRouterTopKGatePrefill`, `moeRouterTopKGatePrefillI8` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
-| `moeRouteTilesB256`, `moeRouteTilesB256Bm` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
-| `coopGemmStage1SwigluQuantB256` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
-| `swigluQuantHint8` (standalone SwiGLU, rotation and quantizer) | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
-| `coopGemmStage2ScatterB256Bm`, `...WithShared` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
-| `moeGemvStage1SwigluRot`, `moeGemvStage2WeightedSum` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
-| `moeGroupedGemvB256`, `moeSumTopK` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
-| `gemmI8BlockSwigluQuant` (dense Stage 1 for a 2-D weight) | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
-| `prewarmPrefillPsos` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
-| `coopGemmB256`, `moeGemvB256` (unfused reference) | [`src/w8a8/hint8_moe.zig`](../../src/w8a8/hint8_moe.zig) |
+| `moeRouterTopKGate`, `moeRouterTopKGatePrefill`, `moeRouterTopKGatePrefillI8` | `src/w8a8/hint8_moe_fused.zig` |
+| `moeRouteTilesB256`, `moeRouteTilesB256Bm` | `src/w8a8/hint8_moe_fused.zig` |
+| `coopGemmStage1SwigluQuantB256` | `src/w8a8/hint8_moe_fused.zig` |
+| `swigluQuantHint8` (standalone SwiGLU, rotation and quantizer) | `src/w8a8/hint8_moe_fused.zig` |
+| `coopGemmStage2ScatterB256Bm`, `...WithShared` | `src/w8a8/hint8_moe_fused.zig` |
+| `moeGemvStage1SwigluRot`, `moeGemvStage2WeightedSum` | `src/w8a8/hint8_moe_fused.zig` |
+| `moeGroupedGemvB256`, `moeSumTopK` | `src/w8a8/hint8_moe_fused.zig` |
+| `gemmI8BlockSwigluQuant` (dense Stage 1 for a 2-D weight) | `src/w8a8/hint8_moe_fused.zig` |
+| `prewarmPrefillPsos` | `src/w8a8/hint8_moe_fused.zig` |
+| `coopGemmB256`, `moeGemvB256` (unfused reference) | `src/w8a8/hint8_moe.zig` |
 | `encodeBf16MoeS1Swiglu`, `encodeBf16MoeS2Wsum` | [`groups/nax_bf16/src/bf16_moe_decode.zig`](../../groups/nax_bf16/src/bf16_moe_decode.zig) |
-| `moeRouteTilesB256Bm`, `buildPairTiles`, `rotQuant256` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
-| `coopGemmStage2Det5DeferredB256Bm`, `dispatchDetI32Finalize` | [`src/w8a8/hint8_moe_fused.zig`](../../src/w8a8/hint8_moe_fused.zig) |
+| `moeRouteTilesB256Bm`, `buildPairTiles`, `rotQuant256` | `src/w8a8/hint8_moe_fused.zig` |
+| `coopGemmStage2Det5DeferredB256Bm`, `dispatchDetI32Finalize` | `src/w8a8/hint8_moe_fused.zig` |

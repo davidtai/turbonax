@@ -26,7 +26,7 @@ Moved from mlx-serve (MIT), unchanged but for their imports:
     (Copyright (c) 2023-2025 Apple Inc., MIT License) by way of TurboEXL3's copy.
   * tests/ref/v1/narrow/: deepseek_v41's indexer head-weight GEMM (from
     src/plugins/deepseek_v41/kernels/idx_wproj.metal), its K a template argument.
-  * src/dit/int8_attn.zig: the media DiTs' int8 attention (from
+  * tests/ref/v1/dit/ and groups/attn/: the media DiTs' int8 attention (from
     src/sdk/blocks/dit/int8_attn.zig). Its recipe follows the SageAttention papers
     (https://github.com/thu-ml/SageAttention, Apache-2.0); the kernels are mlx-serve's own.
   * tests/ref/v1/attention/qkv_mpp.metal (and qsa_score_header.metal) and groups/attn/:
@@ -65,8 +65,7 @@ https://github.com/ml-explore/mlx
 Copyright (c) 2023-2026 Apple Inc.
 Licensed under the MIT License (see LICENSE-MIT).
 
-MLX compiles and launches v1 custom Metal kernels here. The following files
-under `src/`, `groups/` and `tests/` incorporate or adapt MLX Metal kernel code:
+The following files under `groups/` and `tests/` incorporate or adapt MLX Metal kernel code:
   * tests/ref/v1/mlx_gemm/mlx_gemm_loop.metal, tests/ref/v1/mlx_gemm/mlx_gemm_nt.metal
     (from steel/gemm/gemm_nax.h and steel/gemm/kernels/steel_gemm_fused_nax.h).
   * tests/ref/v1/attention/nax_attention.metal, tests/ref/v1/attention/nax_tiles.metal

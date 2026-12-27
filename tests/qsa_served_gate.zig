@@ -13,7 +13,7 @@ const qmlx = @import("quickmlx");
 const qsa = @import("turbonax_qsa");
 const table = @import("generated_served_dispatch_table.zig");
 const harness = @import("gpu_gate_harness.zig");
-const v1_qsa_src = @embedFile("v1_qsa_metal");
+const v1_qsa_src = @embedFile("ref/v1/attention/qsa.metal");
 
 const QSA_SENTINEL: i32 = 0x7fffffff;
 const toQsMathMode = harness.toQsMathMode;

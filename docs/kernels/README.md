@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) · [Numbered kernel modes](modes.md) · [HINT8](../formats/hint8.md) · [HINT4](../formats/hint4.md) · [Integer math](../integer-math.md) · [Deterministic scatter](../det-i32.md)
 
-Start with the operation below. Each family guide explains the algorithm, shapes and checks. The source tables pair the Zig dispatch code with its Metal implementation. They cover the files in [digests.txt](../../src/digests.txt), including headers and shared fragments, and name the kernel group of a family that has left `src/`. Several files can form one launch, and one file can supply many kernels.
+Start with the operation below. Each family guide explains the algorithm, shapes and checks. The source tables pair the Zig dispatch code with its Metal implementation. They cover the files in digests.txt (`src/digests.txt` on `v1.0.0`), including headers and shared fragments, and name the kernel group of a family that has left `src/`. Several files can form one launch, and one file can supply many kernels.
 
 ## Table of contents
 
@@ -32,83 +32,83 @@ Start with the operation below. Each family guide explains the algorithm, shapes
 
 Choose the scale layout first. A row scale can be applied after a dot product. Block scales must be folded before combining the blocks.
 
-[Dense projections and quantization guide](dense-gemm.md) · [root.zig](../../src/root.zig) · [tune.zig](../../src/tune.zig) · [w8a8.zig](../../src/w8a8/w8a8.zig)
+[Dense projections and quantization guide](dense-gemm.md) · root.zig (`src/root.zig` on `v1.0.0`) · [tune.zig](../../groups/dense_int8/src/tune.zig) · w8a8.zig (`src/w8a8/w8a8.zig` on `v1.0.0`)
 
 | Metal source | Responsibility |
 |---|---|
-| [`gemm.metal`](../../src/kernels/gemm.metal), [`reduce.metal`](../../src/kernels/reduce.metal) | Compute output tiles, then combine split-K partials when different groups own slices of the same dot product. |
-| [`w8a8_quant.metal`](../../src/w8a8/w8a8_quant.metal), [`rq.metal`](../../src/w8a8/rq.metal) | Create activation codes and scales. Check whether the caller already supplied rotated inputs before scheduling a rotation. |
+| `gemm.metal`, `reduce.metal` | Compute output tiles, then combine split-K partials when different groups own slices of the same dot product. |
+| `w8a8_quant.metal`, `rq.metal` | Create activation codes and scales. Check whether the caller already supplied rotated inputs before scheduling a rotation. |
 
 ## Token decode and LM heads
 
 For several projections of the same hidden state, check whether a pre-rotated input can be reused. For token selection, decide whether the caller needs full logits, a winner or normalized candidates.
 
-[Token decode and LM heads guide](hint8-decode.md) · [hint8_gemv.zig](../../src/w8a8/hint8_gemv.zig) · [hint8_decode.zig](../../src/w8a8/hint8_decode.zig) · [hint8_w8a16_b256.zig](../../src/w8a8/hint8_w8a16_b256.zig)
+[Token decode and LM heads guide](hint8-decode.md) · hint8_gemv.zig (`src/w8a8/hint8_gemv.zig` on `v1.0.0`) · hint8_decode.zig (`src/w8a8/hint8_decode.zig` on `v1.0.0`) · hint8_w8a16_b256.zig (`src/w8a8/hint8_w8a16_b256.zig` on `v1.0.0`)
 
 | Metal source | Responsibility |
 |---|---|
-| [`hint8_gemv.metal`](../../src/w8a8/hint8_gemv.metal), [`hint8_decode.metal`](../../src/w8a8/hint8_decode.metal) | Rotate inputs, evaluate small batches and reduce vocabulary scores. See [decode steps](modes.md#decode-and-token-selection). |
-| [`hint8_w8a16_b256.metal`](../../src/w8a8/hint8_w8a16_b256.metal), [`hint8_w8a16_hw.metal`](../../src/w8a8/hint8_w8a16_hw.metal) | Use floating activations with int8 weights. The B256 and hardware row-scale paths consume different scale layouts. |
+| `hint8_gemv.metal`, `hint8_decode.metal` | Rotate inputs, evaluate small batches and reduce vocabulary scores. See [decode steps](modes.md#decode-and-token-selection). |
+| `hint8_w8a16_b256.metal`, `hint8_w8a16_hw.metal` | Use floating activations with int8 weights. The B256 and hardware row-scale paths consume different scale layouts. |
 
 ## Small batches and verification
 
 Use the wrapper's shape checks to distinguish a small-M SIMD product from a tensor tile. The activation quantizer and the product must agree on scale orientation.
 
-[Small batches and verification guide](narrow.md) · [hint8_gemv.zig](../../src/w8a8/hint8_gemv.zig) · [hint8_decode.zig](../../src/w8a8/hint8_decode.zig)
+[Small batches and verification guide](narrow.md) · hint8_gemv.zig (`src/w8a8/hint8_gemv.zig` on `v1.0.0`) · hint8_decode.zig (`src/w8a8/hint8_decode.zig` on `v1.0.0`)
 
 | Metal source | Responsibility |
 |---|---|
-| [`hint8_nax_narrow.metal`](../../src/w8a8/hint8_nax_narrow.metal), [`hint8_decode_narrow.metal`](../../src/w8a8/hint8_decode_narrow.metal) | Quantize narrow activations and evaluate int8 tiles, separately or through a fused specialization. |
+| `hint8_nax_narrow.metal`, `hint8_decode_narrow.metal` | Quantize narrow activations and evaluate int8 tiles, separately or through a fused specialization. |
 
 ## Routed and shared experts
 
 Follow a pair from token order into expert order and back. The reduction must apply the routing score once and include the shared contribution once.
 
-[Routed and shared experts guide](hint8-moe.md) · [hint8_moe.zig](../../src/w8a8/hint8_moe.zig) · [hint8_moe_fused.zig](../../src/w8a8/hint8_moe_fused.zig) · [bf16_moe_decode.zig](../../groups/nax_bf16/src/bf16_moe_decode.zig)
+[Routed and shared experts guide](hint8-moe.md) · hint8_moe.zig (`src/w8a8/hint8_moe.zig` on `v1.0.0`) · hint8_moe_fused.zig (`src/w8a8/hint8_moe_fused.zig` on `v1.0.0`) · [bf16_moe_decode.zig](../../groups/nax_bf16/src/bf16_moe_decode.zig)
 
 | Kernel source | Responsibility |
 |---|---|
-| [`hint8_moe.metal`](../../src/w8a8/hint8_moe.metal), [`bf16_moe_decode_gemv_core.qkh.hpp`](../../groups/nax_bf16/kernels/bf16_moe_decode_gemv_core.qkh.hpp) | Execute grouped expert projections with int8 or bf16 banks. |
-| [`hint8_moe_fused.metal`](../../src/w8a8/hint8_moe_fused.metal) | Route tokens, schedule tiles, project gate/up, transform activations, project down and reduce. See [fused MoE modes](modes.md#hint8-expert-pipeline). |
+| `hint8_moe.metal`, [`bf16_moe_decode_gemv_core.qkh.hpp`](../../groups/nax_bf16/kernels/bf16_moe_decode_gemv_core.qkh.hpp) | Execute grouped expert projections with int8 or bf16 banks. |
+| `hint8_moe_fused.metal` | Route tokens, schedule tiles, project gate/up, transform activations, project down and reduce. See [fused MoE modes](modes.md#hint8-expert-pipeline). |
 
 ## Packed lookup-table experts
 
 Read the selector width from the format before choosing a decoder. The source directory name covers all three HINT4 formats.
 
-[Packed lookup-table experts guide](hint4-moe.md) · [hint4l.zig](../../src/hint4l/hint4l.zig) · [moe.zig](../../src/hint4l/moe.zig)
+[Packed lookup-table experts guide](hint4-moe.md) · hint4l.zig (`src/hint4l/hint4l.zig` on `v1.0.0`) · moe.zig (`src/hint4l/moe.zig` on `v1.0.0`)
 
 | Metal source | Responsibility |
 |---|---|
-| [`lut.metal`](../../src/hint4l/lut.metal) | Map packed nibbles and group selectors to signed codes. Constant and threadgroup lookup helpers have different address spaces. |
-| [`moe.metal`](../../src/hint4l/moe.metal) | Unpack a bank or decode weights during projection. See [HINT4 modes](modes.md#hint4-expert-pipeline) for paired tiles, hot experts and the direct int8 path. |
+| `lut.metal` | Map packed nibbles and group selectors to signed codes. Constant and threadgroup lookup helpers have different address spaces. |
+| `moe.metal` | Unpack a bank or decode weights during projection. See [HINT4 modes](modes.md#hint4-expert-pipeline) for paired tiles, hot experts and the direct int8 path. |
 
 ## Qwen4 layer operations
 
 Identify the state being updated before choosing between prompt processing, one-token updates and speculative verification.
 
-[Qwen4 layer operations guide](qwen4.md) · [hc.zig](../../src/qwen4/hc.zig) · [epilogue.zig](../../src/qwen4/epilogue.zig) · [gdn_chunk.zig](../../src/qwen4/gdn_chunk.zig) · [ple.zig](../../src/qwen4/ple.zig)
+[Qwen4 layer operations guide](qwen4.md) · hc.zig (`src/qwen4/hc.zig` on `v1.0.0`) · epilogue.zig (`src/qwen4/epilogue.zig` on `v1.0.0`) · gdn_chunk.zig (`src/qwen4/gdn_chunk.zig` on `v1.0.0`) · ple.zig (`src/qwen4/ple.zig` on `v1.0.0`)
 
 | Metal source | Responsibility |
 |---|---|
-| [`hc.metal`](../../src/qwen4/hc.metal) | Mix residual streams and form inputs for the next projection. A deferred write can be consumed at the next site. |
-| [`epilogue.metal`](../../src/qwen4/epilogue.metal) | Combine gates, normalization, rotary or Hadamard transforms and quantization. Verify paths also produce state for subsequent commits. |
-| [`gdn_chunk.metal`](../../src/qwen4/gdn_chunk.metal) | Prepare chunk-local WY factors, propagate state between chunks and produce prompt outputs. |
-| [`ple.metal`](../../src/qwen4/ple.metal) | Gate per-layer embeddings, apply dilated convolution and maintain history across calls. See [Qwen4 modes](modes.md#qwen4-layer-operations). |
+| `hc.metal` | Mix residual streams and form inputs for the next projection. A deferred write can be consumed at the next site. |
+| `epilogue.metal` | Combine gates, normalization, rotary or Hadamard transforms and quantization. Verify paths also produce state for subsequent commits. |
+| `gdn_chunk.metal` | Prepare chunk-local WY factors, propagate state between chunks and produce prompt outputs. |
+| `ple.metal` | Gate per-layer embeddings, apply dilated convolution and maintain history across calls. See [Qwen4 modes](modes.md#qwen4-layer-operations). |
 
 ## Attention and KV state
 
 Choose by KV representation, causal or tree semantics and whether all keys or only selected blocks are visible to each query.
 
-[Attention and KV state guide](attention.md) · [qsa.zig](../../src/attention/qsa.zig) · [nax_attention.zig](../../groups/attn/src/nax_attention.zig) · [lane_attn.zig](../../groups/attn/src/lane_attn.zig) · [qkv_mpp.zig](../../groups/attn/src/qkv_mpp.zig) · [int8_attn.zig](../../src/dit/int8_attn.zig)
+[Attention and KV state guide](attention.md) · qsa.zig (`src/attention/qsa.zig` on `v1.0.0`) · [nax_attention.zig](../../groups/attn/src/nax_attention.zig) · [lane_attn.zig](../../groups/attn/src/lane_attn.zig) · [qkv_mpp.zig](../../groups/attn/src/qkv_mpp.zig) · int8_attn.zig (`src/dit/int8_attn.zig` on `v1.0.0`)
 
 | Kernel source | Responsibility |
 |---|---|
-| [`qsa.metal`](../../src/attention/qsa.metal), [`attn_score_hooks.qkh.hpp`](../../groups/attn/kernels/attn_score_hooks.qkh.hpp) | Score pooled keys, select blocks and attend over the selected history. See [QSA modes](modes.md#query-sparse-attention). |
+| `qsa.metal`, [`attn_score_hooks.qkh.hpp`](../../groups/attn/kernels/attn_score_hooks.qkh.hpp) | Score pooled keys, select blocks and attend over the selected history. See [QSA modes](modes.md#query-sparse-attention). |
 | [`attn_dense_nax_core.qkh.hpp`](../../groups/attn/kernels/attn_dense_nax_core.qkh.hpp), [`attn_tiles.qkh.hpp`](../../groups/attn/kernels/attn_tiles.qkh.hpp) | Implement tiled attention and the matrix fragments used by the entry points. |
 | [`attn_dense_nax_256q8_core.qkh.hpp`](../../groups/attn/kernels/attn_dense_nax_256q8_core.qkh.hpp) | Bind 256-wide quantized attention entry points to the shared computation. |
 | [`attn_lane_bf16_core.qkh.hpp`](../../groups/attn/kernels/attn_lane_bf16_core.qkh.hpp) | Compute lane partials, combine their softmax statistics and handle the tail. |
 | [`attn_qkv_mpp_core.qkh.hpp`](../../groups/attn/kernels/attn_qkv_mpp_core.qkh.hpp) | Read packed KV pages for QK and PV matrix operations without expanding the entire cache. |
-| [`int8_attn_quant.metal`](../../src/dit/int8_attn_quant.metal), [`int8_attn_vprep.metal`](../../src/dit/int8_attn_vprep.metal), [`int8_attn.metal`](../../src/dit/int8_attn.metal) | Prepare quantized inputs and values for diffusion-transformer attention, then compute attention. |
+| `int8_attn_quant.metal`, `int8_attn_vprep.metal`, `int8_attn.metal` | Prepare quantized inputs and values for diffusion-transformer attention, then compute attention. |
 
 ## Gathered expert matmuls
 
@@ -146,7 +146,7 @@ Conversion changes the stored representation. Keep its cost and accuracy measure
 
 These files support several families.
 
-[Shared Metal support guide](../../README.md#tests) · [sources.zig](../../src/sources.zig) · [digests.zig](../../src/digests.zig)
+[Shared Metal support guide](../../README.md#tests) · sources.zig (`src/sources.zig` on `v1.0.0`) · [`tests/mlx_attribution_test.zig`](../../tests/mlx_attribution_test.zig)
 
 | Metal source | Responsibility |
 |---|---|
@@ -154,4 +154,4 @@ These files support several families.
 
 ## Maintaining this catalog
 
-When adding a source, link it here and update [the digest list](../../src/digests.txt). When adding a specialization, record the family, selector, input layout, output contract and a test that actually reaches the branch. Keep benchmark claims tied to a named workload and configuration. See the [research report](../paper/README.md) for measured results.
+When adding a source, link it here and update the digest list (`src/digests.txt` on `v1.0.0`). When adding a specialization, record the family, selector, input layout, output contract and a test that actually reaches the branch. Keep benchmark claims tied to a named workload and configuration. See the [research report](../paper/README.md) for measured results.

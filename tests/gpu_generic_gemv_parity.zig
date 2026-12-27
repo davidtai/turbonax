@@ -1019,3 +1019,38 @@ test "gpu-generic-gemv-parity: all 6 generic_graphs mlx_safe vs fast on served s
         try compareSafeVsFastRows("nax_int8_moe_hint4l_g16_bf16(E=16,TA=128,1024x2048)", y_h4_safe.hostSlice(u16).?, y_h4_fast.hostSlice(u16).?, TA, N, 125);
     }
 }
+
+test "gpu-generic-gemv-parity: every generic_dispatch staticSmemBytes matches live Metal PSO" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    const graph_ids = [_][]const u8{
+        "nax_int8_gemm_i8_b256f_bf16",
+        "nax_int8_gemm_hint4l_g16_bf16",
+        "nax_int8_narrow_m16_bn64_bf16",
+        "nax_int8_gemv_hint4l_g16_m1_bf16",
+        "nax_int8_moe_i8_b256f_bf16",
+        "nax_int8_moe_hint4l_g16_bf16",
+        "nax_int8_moe_i8_b256f_scatter_det_i32",
+        "nax_int8_moe_hint4l_g16_scatter_det_i32",
+        "nax_int8_moe_i8_b256f_scatter_det5",
+        "nax_int8_moe_hint4l_g16_scatter_det5",
+    };
+
+    inline for (graph_ids) |id| {
+        const pso = try harness.compileRuntimeMsl(
+            &ctx,
+            @field(fusion_gen, id ++ "_metal_msl"),
+            @field(fusion_gen, id ++ "_metal_fn"),
+            @field(fusion_gen, id ++ "_metal_math_mode"),
+        );
+        if (pso.staticThreadgroupMemoryLength()) |reported| {
+            const want = comptime nax_int8.generic_dispatch.staticSmemBytes(id);
+            if (reported != want) {
+                std.debug.print("FAIL staticSmemBytes mismatch for {s}: table={d} reported={d}\n", .{ id, want, reported });
+                return error.StaticSmemMismatch;
+            }
+        }
+    }
+}

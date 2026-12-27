@@ -72,12 +72,12 @@ depend on the number of rows or passes (section 10).
 
 | Function | Location |
 |---|---|
-| `qsaScoreFused`, `qsaScoreFusedI8`, `qsaScoreSelectFusedI8` | [`src/attention/qsa.zig`](../../src/attention/qsa.zig) |
-| `qsaSelectTopBlocks` | [`src/attention/qsa.zig`](../../src/attention/qsa.zig) |
-| `qsaGatherSdpaPrefill`, `qsaGatherSdpaPrefillI8`, `qsaGatherSdpaDecode` | [`src/attention/qsa.zig`](../../src/attention/qsa.zig) |
+| `qsaScoreFused`, `qsaScoreFusedI8`, `qsaScoreSelectFusedI8` | `src/attention/qsa.zig` |
+| `qsaSelectTopBlocks` | `src/attention/qsa.zig` |
+| `qsaGatherSdpaPrefill`, `qsaGatherSdpaPrefillI8`, `qsaGatherSdpaDecode` | `src/attention/qsa.zig` |
 | `nax_attention.encodeDenseNax`, `.encodeDenseNax256Q8` | [`groups/attn/src/nax_attention.zig`](../../groups/attn/src/nax_attention.zig) |
 | `lane_attn.encodeLanePartial`, `.encodeLaneTail`, `.encodeLaneMerge` | [`groups/attn/src/lane_attn.zig`](../../groups/attn/src/lane_attn.zig) |
 | `qkv_mpp.encodeQkvMpp` | [`groups/attn/src/qkv_mpp.zig`](../../groups/attn/src/qkv_mpp.zig) |
-| `int8_attn.attention`, `.attentionHeads` | [`src/dit/int8_attn.zig`](../../src/dit/int8_attn.zig) |
-| `qsaPoolNormRopeQuant`, `qsaTailCommitBatch`, `qsaRingAppendSlots` | [`src/attention/qsa.zig`](../../src/attention/qsa.zig) |
-| `qsaGatherSdpaTreePooled`, `qsaKvPoolAppendBatch`, `qsaPoolCommitTailsAndBlocks` | [`src/attention/qsa.zig`](../../src/attention/qsa.zig) |
+| `int8_attn.attention`, `.attentionHeads` | `src/dit/int8_attn.zig` |
+| `qsaPoolNormRopeQuant`, `qsaTailCommitBatch`, `qsaRingAppendSlots` | `src/attention/qsa.zig` |
+| `qsaGatherSdpaTreePooled`, `qsaKvPoolAppendBatch`, `qsaPoolCommitTailsAndBlocks` | `src/attention/qsa.zig` |
