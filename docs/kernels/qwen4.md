@@ -2,6 +2,8 @@
 
 [Kernel catalog](README.md) · [Layer modes](modes.md#qwen4-layer-operations) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
+> **v1 paths:** paths that start with `src/`, and the tests in them, are v1. They are on tag `v1.0.0`, not on `main`. The [kernel catalog](README.md) lists the kernel groups on `main`.
+
 These kernels serve
 Qwen4-35B-A3B with HINT8 weights; their shapes are that model's (for example 4 hyper-connection streams, head dims of
 128 and 256).

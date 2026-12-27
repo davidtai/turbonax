@@ -2,6 +2,8 @@
 
 [Kernel catalog](README.md) · [QSA modes](modes.md#query-sparse-attention) · [Example](#worked-example) · [Checks](#how-we-know-it-is-right) · [Entry points](#entry-points)
 
+> **v1 paths:** paths that start with `src/`, and the tests in them, are v1. They are on tag `v1.0.0`, not on `main`. The [kernel catalog](README.md) lists the kernel groups on `main`.
+
 ## What problem it solves
 
 Attention multiplies queries by keys, takes a softmax, and multiplies by values. Five modules run parts of it on the

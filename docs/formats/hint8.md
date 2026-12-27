@@ -6,6 +6,8 @@ This document specifies TurboNAX's int8 GEMM formats and their exact numerics on
 It is the normative specification. It was `docs/int8-formats.md` until 2026-12-08, and that path now points here.
 "We" are the TurboNAX maintainers. Source: TurboNAX `main` at 563004a. The [kernel catalog](../kernels/README.md) maps operations to source, and [integer-math.md](../integer-math.md) explains why each rule exists.
 
+> **v1 paths:** paths that start with `src/`, and the tests in them, are v1. They are on tag `v1.0.0`, not on `main`. The [kernel catalog](../kernels/README.md) lists the kernel groups on `main`.
+
 ## Summary
 
 We name an int8 GEMM format with three terms, `<element>-<rotation>-<scale>`. `HINT8` stands for Hadamard int8. It is

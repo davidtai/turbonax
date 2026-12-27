@@ -5,6 +5,8 @@
 Date: 2026-12-08. Source: TurboNAX `main` at 563004a. "We" are the TurboNAX maintainers. This page explains the
 numeric techniques that the kernels use, with the kernels that use each one. It describes only what the code does.
 
+> **v1 paths:** paths that start with `src/`, and the tests in them, are v1. They are on tag `v1.0.0`, not on `main`. The [kernel catalog](kernels/README.md) lists the kernel groups on `main`.
+
 ## Summary
 
 TurboNAX does most of its matrix work as int8 × int8 products on the M5 matrix units, which add into exact int32 sums. A
