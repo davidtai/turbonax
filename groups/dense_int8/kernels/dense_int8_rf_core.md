@@ -7,7 +7,7 @@ Unified Apple Metal 4.0 row-factor (RF) INT8 and BF16 NAX GEMM core covering `sr
 ```mermaid
 flowchart LR
     in["A (I8 or BF16), B (I8 or BF16)<br/>+ optional xs/ws F32 scales<br/>FCs: k, n, swz, order2d, split, mode"] --> C["DenseInt8RfGemmCore<br/>MODE 0 whole-K or MODE 1 BK=64 loop<br/>NAX matmul2d (24 INT8 unsplit / 3 INT8 split-K / 3 BF16 router)"]
-    C --> S1["Plain Store (kStoreKind=0)<br/>bf16 / f16 / f32 scaled output"]
+    C --> S1["Plain Store (kStoreKind=0)<br/>INT8 scaled (bf16/f16/f32) or unscaled BF16 router (f32)"]
     C --> S2["Split-K Store (kStoreKind=2)<br/>raw i32 or f32 partials"]
     S1 --> y1["y [M, N]"]
     S2 --> y2["partials [split, M, N]"]

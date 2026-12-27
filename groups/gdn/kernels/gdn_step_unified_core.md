@@ -32,7 +32,7 @@ flowchart LR
 
 | Item | Value |
 |---|---|
-| Dispatcher | `groups/gdn/src/gdn_unified.zig`: `encodeStepSplit4{Decode,VerifyLinear,VerifyTree}{,Fc,WithPso,2Disp}`, `prewarmStepSplit4DecFc` |
+| Dispatcher | `groups/gdn/src/gdn_unified.zig`: `encodeStepSplit4Decode{,Fc,WithPso,2Disp}`, `encodeStepSplit4{VerifyLinear,VerifyTree}{,WithPso,2Disp}`, `prewarmStepSplit4DecFc` |
 | Contracts | `STEP_SPLIT4_DEC_CONTRACT`, `STEP_SPLIT4_VER_LIN_CONTRACT`, `STEP_SPLIT4_VER_TREE_CONTRACT` |
 | Grid | `(4, 32, B)` (`DV_SPLIT = 4, HV = 32` -> 128 TGs for `B = 1`) |
 | Threadgroup | `(32, 8, 1)` = 256 threads (8 simdgroups, 4 DV rows/SG) |

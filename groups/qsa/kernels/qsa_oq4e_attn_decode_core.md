@@ -10,7 +10,7 @@ Dense SDPA chains/combine and unrotated gate-mul are served by the unified cores
 
 ```mermaid
 flowchart LR
-    in["q_proj, k_proj, v_proj (BF16)<br/>q_scale, k_scale (BF16), inv_freq (F32)"] --> L["AttnOq4ePrepQkLoader"]
+    in["q_proj, k_proj, v_proj (BF16)<br/>q_scale, k_scale, inv_freq (F32)"] --> L["AttnOq4ePrepQkLoader"]
     L --> C["AttnOq4ePrepQkCore<br/>F32 (1 + w) Q/K RMSNorm + MRoPE (ROT=64)<br/>exact BF16 sigmoid(gate)"]
     C --> S["AttnOq4ePrepQkStore"]
     S --> q["queries BF16 [1, 16, M, 256]"]

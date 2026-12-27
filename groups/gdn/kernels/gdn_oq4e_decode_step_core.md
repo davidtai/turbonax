@@ -60,11 +60,11 @@ flowchart LR
 ## Exactness and limits
 
 - Math mode: `mlx_safe`. Zero LLVM AIR stack allocas (`allocas = 0`).
-- Fixed geometry (`static_assert`): `HK = 16, HV = 32, DK = 128, DV = 128, CONV_DIM = 8192`, `1 <= S <= 16`.
+- Fixed geometry (`static_assert`): `HK = 16, HV = 32, DK = 128, DV = 128, CONV_DIM = 8192`; runtime contract checks `1 <= S <= 16`.
 - Uses packed-btree FP32 recurrence (`lanes_per_row = 4`, 8x `float4` SSA state registers), BF16 butterfly L2 Q/K norm (`dk^-0.5`), exact BF16 softplus + FP32 `exp` decay, BF16 `sigmoid(b)`, and per-head RMSNorm(128) * `norm_w` * FP32 `sigmoid(z)` -> BF16.
 - Metal 4.0 only.
 
 ## Tests
 
-- GPU parity & speed gate: `tests/gpu_oq4e_gdn_attn_lm_gate.zig` (`zig build gpu-oq4e-gdn-attn-lm-parity`, `zig build gpu-oq4e-gdn-attn-lm-gate`).
+- GPU parity: `tests/gpu_oq4e_gdn_attn_lm_gate.zig` (`zig build gpu-oq4e-gdn-attn-lm-parity`).
 - AIR lint: `tools/turbonax_air_check.zig`.

@@ -4,9 +4,9 @@ Shared Slice-1 header defining row-invariant reduction-order contracts, quantize
 
 ## Overview
 
-- **Consumers**: `hc_unified_core.qkh.hpp`, `gdn_norm_gate_unified_core.qkh.hpp`, `gdn_step_unified_core.qkh.hpp`, `qsa_merge_gate_unified_core.qkh.hpp`, `qsa_dense_sdpa_unified_core.qkh.hpp`, `moe_unified_decode_core.qkh.hpp`.
+- **Consumers**: `hc_unified_core.qkh.hpp`, `gdn_norm_gate_unified_core.qkh.hpp`, `gdn_step_unified_core.qkh.hpp`, `qsa_merge_gate_unified_core.qkh.hpp` (transitively included by `qsa_dense_sdpa_unified_core.qkh.hpp`), `moe_unified_decode_core.qkh.hpp`.
 - **Companion Zig registry**: `groups/quant/src/decoder_hooks.zig` (`WeightDecoderKind` — 7 variants, `OutEpilogueKind` — 2 variants, `ReductionOrder` — 13 variants).
-- **Numeric invariants**: `mlx_safe`, 0 private stack allocas, 0 integer div/rem. Compile-time `QS_ASSERT_ROW_INVARIANT_ORDER` enforces that every decode/verify unified core declares a deterministic reduction order across `M = 1..8` (`QS_QUANT_MAX_DECODE_VERIFY_M = 8u`).
+- **Numeric invariants**: `mlx_safe`, 0 private stack allocas, 0 integer div/rem. `QsAssertRowInvariantOrder<>` (and the `QS_ASSERT_ROW_INVARIANT_ORDER` macro used in `gdn_step_unified_core.qkh.hpp`) provides a compile-time check that `BM = 1` and `BM = 2..8` share the same `QsReductionOrder` (`QS_QUANT_MAX_DECODE_VERIFY_M = 8u`).
 
 ## Dataflow
 

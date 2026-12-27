@@ -16,13 +16,13 @@ Single-dispatch fused key-pooling, RMSNorm, partial RoPE, and in-place rolling-t
 
 ```mermaid
 flowchart LR
-    tail_in["raw_tail BF16 [>= ratio-1, 128] (RW)"] --> L["QsaPoolKPrepWithTailLoader"]
+    tail_in["raw_tail BF16 [>= ratio, 128] (RW)"] --> L["QsaPoolKPrepWithTailLoader"]
     kraw["k_raw BF16 [k_commit, 128] (RO)"] --> L
     nw["norm_w BF16 [128] (RO)"] --> L
     L --> C["QsaPoolKPrepWithTailCore<br/>Grid (max(1, n_blocks), 1, 1), TG (32, 1, 1)<br/>SMEM 0 B, 0 barriers"]
     C --> S["QsaPoolKPrepWithTailStore"]
     S --> kpool["k_pool BF16 [>= nb_cached + n_blocks, 128] (RW)"]
-    S --> tail_out["raw_tail[0..rem) updated in-place by TG 0"]
+    C --> tail_out["raw_tail[0..rem) updated in-place by TG 0"]
 ```
 
 ## Contract & ABI
@@ -31,7 +31,7 @@ flowchart LR
 
 | Slot | Name | Type / Shape | Access | Role |
 |---:|---|---|---|---|
-| 0 | `raw_tail` | `bfloat [>= ratio-1, 128]` | RW | Previous unpooled remainder on input; updated remainder `[0..rem)` on output (TG 0 only) |
+| 0 | `raw_tail` | `bfloat [>= ratio, 128]` | RW | Previous unpooled remainder on input; updated remainder `[0..rem)` on output (TG 0 only) |
 | 1 | `k_raw` | `bfloat [k_commit, 128]` | RO | Newly committed raw indexer keys |
 | 2 | `norm_w` | `bfloat [128]` | RO | Indexer K RMSNorm weight |
 | 3 | `k_pool` | `bfloat [>= nb_cached + n_blocks, 128]` | RW | Pooled, normalized, RoPE-rotated indexer K cache |
@@ -48,5 +48,5 @@ flowchart LR
 
 ## Verification
 
-- Contract, edge-case (`n_blocks == 0`, tail rollover), and dispatch tests in `groups/qsa/src/qsa_unified.zig`.
-- Bit-exact GPU parity against the unfused 3-wave reference in `gpu-qsa-unified-parity`.
+- Host contract validation (`n_blocks = 2, rem = 0`) and `t_len >= ratio` refusal tests in `groups/qsa/src/qsa_unified.zig`.
+- Bit-exact GPU parity (including `n_blocks == 0` and tail rollover) against a host 4-row mean followed by GPU `qs_fus__ops_rms_norm_bf16` and `qs_fus__ops_rope_mlx_bf16` in `gpu-qsa-unified-parity`.

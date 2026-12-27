@@ -38,7 +38,8 @@ flowchart LR
     y2["out BF16 [M, H]"]
     x2 --> in2 --> c2 --> st2 --> y2
   end
-  y1 --> m1 --> x2
+  y1 -->|HINT8/4L| m1 --> x2
+  y1 -->|oQ4e direct| x2
 ```
 
 ## Inputs, outputs, and function constants

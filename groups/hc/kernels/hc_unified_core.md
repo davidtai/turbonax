@@ -1,6 +1,6 @@
 # hc_unified_core
 
-`HcL1UnifiedCore` and `HcL2UnifiedCore` are the unified Metal 4.0 Hyper-Connection (HC) decode/verify cores (`HC = 4, HIDDEN = 2048, K = 8192, N_DOWN = 256`, `M = 1..16` via `<= 8`-row chunks). They serve both HINT8 (`b256f` + `HcUnifiedFwht256`) and oQ4e (`Q8_G64` affine) packs across optional previous-output residual write (`NoWrite` / `Write`) and optional PLE injection (`NoInj` / `WithInj`), preserving 0-ULP row invariance (`M = 2..8 == M = 1`).
+`HcL1UnifiedCore` and `HcL2UnifiedCore` are the unified Metal 4.0 Hyper-Connection (HC) decode/verify cores (`HC = 4, HIDDEN = 2048, K = 8192, N_DOWN = 256`, `M = 1..16` via `<= 8`-row chunks). They serve both HINT8 (`b256f` + `HcUnifiedFwht256`) and oQ4e (`Q8-G64` affine) packs across optional previous-output residual write (`NoWrite` / `Write`) and optional hyper-connection branch inject (`NoInj` / `WithInj`), preserving 0-ULP row invariance (`M = 2..8 == M = 1`).
 
 ## Graphs
 
@@ -20,7 +20,7 @@ flowchart LR
     d1["in slot<br/>Hc{Hint8,AffineQ8G64}L1*Decoder"]
     c1["HcL1UnifiedCore<br/>TG (256, 1, 1)"]
     s1["store slot<br/>HcUnified{Hint,Affine}L1*Store"]
-    o1["[h_next,] n4/xn, down_part/parts [, inj_part]"]
+    o1["[h_next,] n4/xn, down_part/parts<br/>(HINT8 also writes inj_part; Q8-G64 omits it)"]
     h1 --> d1 --> c1 --> s1 --> o1
   end
   subgraph L2["HcL2UnifiedCore (4 graphs)"]

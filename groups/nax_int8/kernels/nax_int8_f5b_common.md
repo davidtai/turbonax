@@ -1,6 +1,6 @@
 # nax_int8_f5b_common
 
-Shared Metal 4.0 header for Package E F5b DeepSeek Q2-G64 LM-head kernels (no standalone core or graph of its own). It includes `nax_int8/nax_int8_f5a_common.qkh.hpp` and is included by `nax_int8/nax_int8_f5b_q2_ext.qkh.hpp`, which supplies the hooks for all 10 F5b graphs in `groups/nax_int8/src/f5b_graphs.zig`.
+Shared Metal 4.0 header for Package E F5b DeepSeek Q2-G64 LM-head kernels (no standalone core or graph of its own). It includes `nax_int8/nax_int8_f5a_common.qkh.hpp` and is included by `nax_int8/nax_int8_f5b_q2_ext.qkh.hpp`, which supplies the `.in`-slot loaders for all 10 F5b graphs in `groups/nax_int8/src/f5b_graphs.zig` (stores and cores come from `q2_lm_head_core.qkh.hpp`).
 
 ## Graph relationship
 

@@ -6,7 +6,7 @@ Unified two-stage dense scaled dot-product attention (SDPA) for Qwen 4 decode an
 
 - **Cores**:
   - `AttnDenseSdpaUnifiedChainsCore` (Stage 1: split-K partial attention chains over KV cache)
-  - `AttnDenseSdpaUnifiedCombineCore` (Stage 2: merges partial chains, applies sigmoid gate, and optionally applies FWHT-256 rotation)
+  - `AttnDenseSdpaUnifiedCombineCore` (Stage 2: merges partial chains, applies the output gate — multiply by pre-sigmoided gate in mode `0`, or sigmoid+multiply in modes `1`/`2` — and optionally applies FWHT-256 rotation)
 - **Graphs** (`groups/qsa/src/unified_graphs.zig`):
   - **Stage 1 Chains (0 B SMEM, 0 barriers)**:
     - `qsa_dense_sdpa_u_p1_chains_bf16` (`AttnDenseSdpaUnifiedP1ChainsHook` -> `AttnDenseSdpaUnifiedP1ChainsStore`)
@@ -41,8 +41,8 @@ flowchart LR
 
 | Stage / Variant | Condition | Grid | Threadgroup | Static SMEM |
 |---|---|---|---|---:|
-| P1 Chains (`p1`, `p1_sep`, `p1_sep_tree`) | `n_keys < 1024` | `(32, 2, slice_rows)` | `(128, 1, 1)` | `0 B` |
-| P2 Chains (`p2`) | `1024 <= n_keys < 16384` | `(2, 128, slice_rows)` | `(256, 1, 1)` | `0 B` |
+| P1 Chains (`p1`, `p1_sep`, `p1_sep_tree`) | `n_keys < 1024` for contiguous `.bf16`, or any `n_keys` in `1..16383` for `.fwht256_rot`, `sep_cand`, or `tree` | `(32, 2, slice_rows)` | `(128, 1, 1)` | `0 B` |
+| P2 Chains (`p2`) | `1024 <= n_keys < 16384` (contiguous linear `.bf16` only; refuses `sep_cand`, `tree`, and `.fwht256_rot`) | `(2, 128, slice_rows)` | `(256, 1, 1)` | `0 B` |
 | Combine BF16 (`p1_combine_bf16`, `p2_combine_bf16`) | Plain BF16 store | `(16, 4, slice_rows)` | `(256, 1, 1)` | `8192 B` |
 | Combine Rot (`p1_combine_rot_bf16`) | Fused FWHT-256 rotation | `(16, 1, slice_rows)` | `(256, 1, 1)` | `8704 B` |
 
@@ -52,7 +52,7 @@ flowchart LR
 - **Combine params**: `DenseSdpaUnifiedCombineParams { h_total, out_row_off, out_total_rows }`.
 - **Combine function constants**:
   - Slot `0`: `q_stride` (source stride for packed gate extraction)
-  - Slot `1`: `gate_mode` (`0` = none, `1` = separate gate tensor, `2` = packed gate inside joined projection)
+  - Slot `1`: `gate_mode` (`0` = `pre_sigmoid_bf16` multiply by pre-sigmoided gate, `1` = `raw_exact_exp` exact sigmoid, `2` = `raw_fast_exp` fast sigmoid)
 - **Shared output stores**: `AttnOutBf16Store` and `AttnOutFwht256RotStore` are imported from `qsa_merge_gate_unified_core.qkh.hpp`.
 
 ## Verification

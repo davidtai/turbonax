@@ -1,6 +1,6 @@
 # gdn_norm_gate_unified_core
 
-`GdnNormGateUnifiedCore` is the unified Metal 4.0 KGDAG core for GatedDeltaNet (GDN) gated RMSNorm (`RMSNorm(y) * norm_w * SiLU(z)`) across decode, verify, and prefill. It handles both standalone `z` (`z_off = 0`) and strided joined `qkvz` (`z_off = 8192, z_stride = 12288`) in one core, with three swappable output stores: plain BF16 (`GdnOutBf16Store`), FWHT256-rotated BF16 (`GdnOutFwht256RotStore`), and FWHT256 + per-256 INT8 quantized (`GdnOutFwht256QuantI8Rps1Store` / `Rps4Store`).
+`GdnNormGateUnifiedCore` is the unified Metal 4.0 KGDAG core for GatedDeltaNet (GDN) gated RMSNorm (`RMSNorm(y) * norm_w * sigmoid(z)`) across decode, verify, and prefill. It handles both standalone `z` (`z_off = 0`) and strided joined `qkvz` (`z_off = 8192, z_stride = 12288`) in one core, with three swappable output stores: plain BF16 (`GdnOutBf16Store`), FWHT256-rotated BF16 (`GdnOutFwht256RotStore`), and FWHT256 + per-256 INT8 quantized (`GdnOutFwht256QuantI8Rps1Store` / `Rps4Store`).
 
 ## Graphs
 
