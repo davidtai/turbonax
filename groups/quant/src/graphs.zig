@@ -638,9 +638,9 @@ const BASE_GRAPHS = [_]GraphEntry{
 
 pub const GRAPHS = BASE_GRAPHS ++ f3.F3_GRAPHS;
 
-test "quant/graphs: all 65 graphs validate comptime ABI layout" {
+test "quant/graphs: all 64 graphs validate comptime ABI layout" {
     @setEvalBranchQuota(200_000);
-    try std.testing.expectEqual(@as(usize, 65), GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 64), GRAPHS.len);
     inline for (GRAPHS) |entry| {
         const root = entry.graph.single;
         const abi = comptime params.deriveRootAbiLayout(root, .metal);
