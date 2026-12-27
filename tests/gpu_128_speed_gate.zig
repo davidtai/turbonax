@@ -220,22 +220,22 @@ const MainSdpaPsos = struct {
 
     fn compile(allocator: std.mem.Allocator, ctx: *qs.Context) !MainSdpaPsos {
         const gen_msl = fusion_gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_msl;
-        const cut_marker = "// Inlined KGDAG core/hook headers:";
+        const cut_marker = "#endif // QS_KERNEL_H\n";
         const cut_idx = std.mem.indexOf(u8, gen_msl, cut_marker) orelse return error.MissingPrelude;
-        const prelude = gen_msl[0..cut_idx];
+        const prelude = gen_msl[0 .. cut_idx + cut_marker.len];
         const wrappers =
             \\struct MainRefChainsParams {
-            \\    uint32_t rows;
-            \\    uint32_t n_keys;
-            \\    uint32_t kv_max_seq;
-            \\    uint32_t h_total;
-            \\    float scale;
-            \\    uint32_t q_row_off;
-            \\    uint32_t q_total_rows;
+            \\    uint32_t qs__op_rows;
+            \\    uint32_t qs__op_n_keys;
+            \\    uint32_t qs__op_kv_max_seq;
+            \\    uint32_t qs__op_h_total;
+            \\    float qs__op_scale;
+            \\    uint32_t qs__op_q_row_off;
+            \\    uint32_t qs__op_q_total_rows;
             \\};
             \\struct MainRefCombineParams {
-            \\    uint32_t h_total;
-            \\    uint32_t out_row_off;
+            \\    uint32_t qs__op_h_total;
+            \\    uint32_t qs__op_out_row_off;
             \\};
             \\struct MainRefP1ChainsB {
             \\    const device qs_bf16* qs__op_queries;
@@ -981,6 +981,7 @@ test "gpu-128-speed-gate: smoke_then_full_19_rows" {
 
     // Phase 1: 1-round smoke & same-buffer 0-ULP parity across all 19 winning rows.
     try runAllWinnerRows(allocator, &ctx, true);
+    if (std.c.getenv("TNX_128_SMOKE_ONLY") != null) return;
     // Phase 2: Full multi-round `-Dmicrobench` speed gate across all 19 winning rows (strict <= 0.25% ceiling).
     try runAllWinnerRows(allocator, &ctx, false);
 
