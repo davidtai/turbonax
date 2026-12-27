@@ -964,7 +964,7 @@ pub fn encodeAffineMatmul(
     const dims = try validateOperands(fmt, x, w_q, w_scales, w_biases, y);
     const plan = try planAffineMatmul(DeviceProfile.fromDevice(dev), fmt, dims.m, dims.n, dims.k, x.byteOffset(), w_q.byteOffset());
     try validatePlanAndScratch(plan, x, w_q, w_scales, w_biases, y, scratch);
-    const pso = try pipelines.getOrCompileBundle(dev.*, plan.bundle);
+    const pso = try qs.precompiled_catalog.compileUnitBundle(pipelines, dev.*, plan.bundle);
     if (plan.kind == .qmm_dq_thin) {
         const sc = scratch orelse return error.InsufficientScratch;
         var w_bf16 = try Tensor.initContiguous(
@@ -980,7 +980,7 @@ pub fn encodeAffineMatmul(
         try qs.mlx_nax_gemm.bf16GemmMlxNax(dev.*, pipelines, enc, x, w_bf16, y, null, true, .mlx);
         return plan;
     }
-    const accum_pso: ?qs.Pipeline = if (plan.accum_bundle) |ab| try pipelines.getOrCompileBundle(dev.*, ab) else null;
+    const accum_pso: ?qs.Pipeline = if (plan.accum_bundle) |ab| try qs.precompiled_catalog.compileUnitBundle(pipelines, dev.*, ab) else null;
     try dispatchPlanWithPso(enc, plan, pso, accum_pso, x, w_q, w_scales, w_biases, y, scratch);
     return plan;
 }
@@ -1010,6 +1010,10 @@ pub fn encodeAffineMatmulWithPlanAndPso(
 fn dummyTensor2d(buf_id: usize, byte_offset: usize, r: i32, c_dim: i32, dt: qs.DType) Tensor {
     const shape = [_]i32{ r, c_dim };
     return Tensor.initContiguous(@ptrFromInt(buf_id * 0x10000), byte_offset, null, &shape, dt) catch unreachable;
+}
+
+test "host: affine_matmul compiles catalog units only through precompiled_catalog" {
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("affine_matmul.zig"), "getOr" ++ "Compile") == null);
 }
 
 test "host: affine_matmul MLX 0.33.0 routing covers all oQ4e shapes & regimes" {

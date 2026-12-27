@@ -31,6 +31,9 @@ pub const ROTARY_DIM: u32 = 64;
 pub const TWO_PASS_KEYS: u32 = 1024;
 pub const TWO_PASS_MAX_KEYS: u32 = 16384;
 pub const TWO_PASS_BLOCKS: u32 = 128;
+pub const COMBINE_D_SPLITS: u32 = 4;
+pub const COMBINE_D_SLICE: u32 = HEAD_DIM / COMBINE_D_SPLITS; // 64
+pub const COMBINE_TG_THREADS: u32 = 256; // 8 SGs x 32 lanes
 
 pub const PrepQkSpec = struct {
     q_proj: qs.Tensor, // [R, HQ * 2 * D] bf16
@@ -52,9 +55,9 @@ pub const DenseSdpaScratch = struct {
     maxs: qs.Tensor,
     /// Plan 1: `[R * HQ * 32]` f32; Plan 2: `[R * HQ * 128]` f32.
     sums: qs.Tensor,
-    /// Plan 1: `[R * HQ * D * 32]` f32 (unused in Plan 2).
+    /// Plan 1: `[R * HQ * 32 * D]` f32, 16-byte aligned for coalesced `float4` stores/loads (unused in Plan 2).
     p1_outs: ?qs.Tensor = null,
-    /// Plan 2: `[R * HQ * 128 * D]` bf16 (unused in Plan 1).
+    /// Plan 2: `[R * HQ * 128 * D]` bf16, 4-byte aligned for coalesced `bfloat2` loads (unused in Plan 1).
     p2_partials: ?qs.Tensor = null,
 };
 
@@ -254,12 +257,15 @@ fn validateChains(comptime plan: DenseSdpaPlan) fn (*const op_contract.Facts(Cha
             const qf = facts.get(.queries) orelse return error.InvalidShape;
             const kf = facts.get(.keys) orelse return error.InvalidShape;
             const vf = facts.get(.values) orelse return error.InvalidShape;
+            const tf = facts.get(.third) orelse return error.InvalidShape;
             const rows = try op_contract.checkedPosDimU32(qf.shape[2]);
             if (rows > 16 or qf.shape[0] != 1 or qf.shape[1] != HQ or qf.shape[3] != HEAD_DIM) return error.InvalidShape;
             const kv_max_seq = try op_contract.checkedPosDimU32(kf.shape[2]);
             if (kf.shape[0] != 1 or kf.shape[1] != KH or kf.shape[3] != HEAD_DIM) return error.InvalidShape;
             if (vf.shape[0] != 1 or vf.shape[1] != KH or vf.shape[2] != kv_max_seq or vf.shape[3] != HEAD_DIM) return error.InvalidShape;
             if (n_keys < rows or n_keys > kv_max_seq) return error.InvalidShape;
+            const third_align: usize = if (plan == .plan1) 16 else 4;
+            if (!op_contract.isByteOffsetAligned(tf, third_align)) return error.InvalidShape;
 
             const blocks: u64 = if (plan == .plan1) 32 else TWO_PASS_BLOCKS;
             const ms_need: u64 = @as(u64, rows) * HQ * blocks;
@@ -319,11 +325,16 @@ const CombineDims = struct { rows: u32 };
 fn validateCombine(comptime plan: DenseSdpaPlan) fn (*const op_contract.Facts(CombineArg), void) op_contract.Error!op_contract.Need(CombineArg, CombineDims) {
     return struct {
         fn run(facts: *const op_contract.Facts(CombineArg), _: void) op_contract.Error!op_contract.Need(CombineArg, CombineDims) {
+            const tf = facts.get(.third) orelse return error.InvalidShape;
             const gf = facts.get(.gate_sig) orelse return error.InvalidShape;
             const of = facts.get(.out) orelse return error.InvalidShape;
             const rows = try op_contract.checkedPosDimU32(gf.shape[0]);
             if (rows > 16 or gf.shape[1] != HQ * HEAD_DIM) return error.InvalidShape;
             if (of.shape[0] != rows or of.shape[1] != HQ * HEAD_DIM) return error.InvalidShape;
+            const third_align: usize = if (plan == .plan1) 16 else 4;
+            if (!op_contract.isByteOffsetAligned(tf, third_align)) return error.InvalidShape;
+            // Combine loads `gate_sig` and stores `out` via `vec<bfloat, 4>` (8-byte aligned).
+            if (!op_contract.isByteOffsetAligned(gf, 8) or !op_contract.isByteOffsetAligned(of, 8)) return error.InvalidShape;
             const blocks: u64 = if (plan == .plan1) 32 else TWO_PASS_BLOCKS;
             const ms_need: u64 = @as(u64, rows) * HQ * blocks;
             return .{
@@ -364,16 +375,19 @@ const P2_COMBINE_CONTRACT: op_contract.OpContract(CombineArg, Route, void, Combi
     .dims = validateCombine(.plan2),
 };
 
-fn encodePlan1Slice(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: DenseSdpaGateSpec,
-    slice_rows: u32,
-    slice_n_keys: u32,
-    row_off: u32,
-    total_rows: u32,
-) DispatchError!DispatchResult {
+const Plan1Validated = struct {
+    outs: qs.Tensor,
+    vc: op_contract.Validated(Route, ChainsDims),
+    vm: op_contract.Validated(Route, CombineDims),
+};
+
+const Plan2Validated = struct {
+    partials: qs.Tensor,
+    vc: op_contract.Validated(Route, ChainsDims),
+    vm: op_contract.Validated(Route, CombineDims),
+};
+
+fn validatePlan1Slice(spec: DenseSdpaGateSpec) op_contract.Error!Plan1Validated {
     const outs = spec.scratch.p1_outs orelse return error.InvalidShape;
     const c_facts: op_contract.Facts(ChainsArg) = .init(.{
         .queries = spec.queries.facts(),
@@ -384,36 +398,6 @@ fn encodePlan1Slice(
         .third = outs.facts(),
     });
     const vc = try op_contract.validate(&P1_CHAINS_CONTRACT, .metal, &c_facts, spec.n_keys);
-    const pso_c = try cache.getOrCompileBundle(dev, .{
-        .fn_name_z = gen.qsa_oq4e_dense_sdpa_p1_chains_bf16_metal_fn,
-        .msl_source = gen.qsa_oq4e_dense_sdpa_p1_chains_bf16_metal_msl,
-        .math_mode = gen.qsa_oq4e_dense_sdpa_p1_chains_bf16_metal_math_mode,
-    });
-    if (pso_c.max_tg_threads < 128) return error.OccupancyFloorViolated;
-
-    const c_root = og.graph_qsa_oq4e_dense_sdpa_p1_chains_bf16.single;
-    const cp: og.AttnOq4eDenseSdpaChainsParams = .{
-        .rows = slice_rows,
-        .n_keys = slice_n_keys,
-        .kv_max_seq = vc.dims.kv_max_seq,
-        .h_total = HQ,
-        .scale = spec.scale,
-        .q_row_off = row_off,
-        .q_total_rows = total_rows,
-    };
-    const c_grid: [3]u32 = .{ 32, KH, slice_rows };
-    const c_tg: [3]u32 = .{ 128, 1, 1 };
-    try enc.bindPipeline(vc.ticket(), pso_c);
-    try enc.setTensorReadOnly(spec.queries, comptime bufSlot(c_root, "queries"));
-    try enc.setTensorReadOnly(spec.kv_k_cache, comptime bufSlot(c_root, "keys"));
-    try enc.setTensorReadOnly(spec.kv_v_cache, comptime bufSlot(c_root, "values"));
-    try enc.setTensor(spec.scratch.maxs, comptime bufSlot(c_root, "maxs"));
-    try enc.setTensor(spec.scratch.sums, comptime bufSlot(c_root, "sums"));
-    try enc.setTensor(outs, comptime bufSlot(c_root, "outs"));
-    try enc.setValue(og.AttnOq4eDenseSdpaChainsParams, &cp, comptime paramsSlot(c_root));
-    try enc.launchThreadgroups(vc.ticket(), c_grid, c_tg);
-    enc.memoryBarrierBuffers();
-
     const m_facts: op_contract.Facts(CombineArg) = .init(.{
         .maxs = spec.scratch.maxs.facts(),
         .sums = spec.scratch.sums.facts(),
@@ -422,38 +406,10 @@ fn encodePlan1Slice(
         .out = spec.out.facts(),
     });
     const vm = try op_contract.validate(&P1_COMBINE_CONTRACT, .metal, &m_facts, {});
-    const pso_m = try cache.getOrCompileBundle(dev, .{
-        .fn_name_z = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_fn,
-        .msl_source = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_msl,
-        .math_mode = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_math_mode,
-    });
-    if (pso_m.max_tg_threads < 1024) return error.OccupancyFloorViolated;
-
-    const m_root = og.graph_qsa_oq4e_dense_sdpa_p1_combine_bf16.single;
-    const mp: og.AttnOq4eDenseSdpaCombineParams = .{ .h_total = HQ, .out_row_off = row_off };
-    const m_grid: [3]u32 = .{ HQ, slice_rows, 1 };
-    const m_tg: [3]u32 = .{ 1024, 1, 1 };
-    try enc.bindPipeline(vm.ticket(), pso_m);
-    try enc.setTensorReadOnly(spec.scratch.maxs, comptime bufSlot(m_root, "maxs"));
-    try enc.setTensorReadOnly(spec.scratch.sums, comptime bufSlot(m_root, "sums"));
-    try enc.setTensorReadOnly(outs, comptime bufSlot(m_root, "outs"));
-    try enc.setTensorReadOnly(spec.gate_sig, comptime bufSlot(m_root, "gate_sig"));
-    try enc.setTensor(spec.out, comptime bufSlot(m_root, "out"));
-    try enc.setValue(og.AttnOq4eDenseSdpaCombineParams, &mp, comptime paramsSlot(m_root));
-    try enc.launchThreadgroups(vm.ticket(), m_grid, m_tg);
-    return .{ .grid = m_grid, .tg = m_tg, .max_tg_threads = @min(pso_c.max_tg_threads, pso_m.max_tg_threads) };
+    return .{ .outs = outs, .vc = vc, .vm = vm };
 }
 
-fn encodePlan2Slice(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: DenseSdpaGateSpec,
-    slice_rows: u32,
-    slice_n_keys: u32,
-    row_off: u32,
-    total_rows: u32,
-) DispatchError!DispatchResult {
+fn validatePlan2Slice(spec: DenseSdpaGateSpec) op_contract.Error!Plan2Validated {
     const partials = spec.scratch.p2_partials orelse return error.InvalidShape;
     const c_facts: op_contract.Facts(ChainsArg) = .init(.{
         .queries = spec.queries.facts(),
@@ -464,36 +420,6 @@ fn encodePlan2Slice(
         .third = partials.facts(),
     });
     const vc = try op_contract.validate(&P2_CHAINS_CONTRACT, .metal, &c_facts, spec.n_keys);
-    const pso_c = try cache.getOrCompileBundle(dev, .{
-        .fn_name_z = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_fn,
-        .msl_source = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_msl,
-        .math_mode = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_math_mode,
-    });
-    if (pso_c.max_tg_threads < 32 * GQA) return error.OccupancyFloorViolated;
-
-    const c_root = og.graph_qsa_oq4e_dense_sdpa_p2_chains_bf16.single;
-    const cp: og.AttnOq4eDenseSdpaChainsParams = .{
-        .rows = slice_rows,
-        .n_keys = slice_n_keys,
-        .kv_max_seq = vc.dims.kv_max_seq,
-        .h_total = HQ,
-        .scale = spec.scale,
-        .q_row_off = row_off,
-        .q_total_rows = total_rows,
-    };
-    const c_grid: [3]u32 = .{ KH, 1, TWO_PASS_BLOCKS * slice_rows };
-    const c_tg: [3]u32 = .{ 32, GQA, 1 };
-    try enc.bindPipeline(vc.ticket(), pso_c);
-    try enc.setTensorReadOnly(spec.queries, comptime bufSlot(c_root, "queries"));
-    try enc.setTensorReadOnly(spec.kv_k_cache, comptime bufSlot(c_root, "keys"));
-    try enc.setTensorReadOnly(spec.kv_v_cache, comptime bufSlot(c_root, "values"));
-    try enc.setTensor(partials, comptime bufSlot(c_root, "partials"));
-    try enc.setTensor(spec.scratch.sums, comptime bufSlot(c_root, "sums"));
-    try enc.setTensor(spec.scratch.maxs, comptime bufSlot(c_root, "maxs"));
-    try enc.setValue(og.AttnOq4eDenseSdpaChainsParams, &cp, comptime paramsSlot(c_root));
-    try enc.launchThreadgroups(vc.ticket(), c_grid, c_tg);
-    enc.memoryBarrierBuffers();
-
     const m_facts: op_contract.Facts(CombineArg) = .init(.{
         .maxs = spec.scratch.maxs.facts(),
         .sums = spec.scratch.sums.facts(),
@@ -502,29 +428,136 @@ fn encodePlan2Slice(
         .out = spec.out.facts(),
     });
     const vm = try op_contract.validate(&P2_COMBINE_CONTRACT, .metal, &m_facts, {});
+    return .{ .partials = partials, .vc = vc, .vm = vm };
+}
+
+fn encodePlan1Slice(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: DenseSdpaGateSpec,
+    v: Plan1Validated,
+    slice_rows: u32,
+    slice_n_keys: u32,
+    row_off: u32,
+    total_rows: u32,
+) DispatchError!DispatchResult {
+    const pso_c = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = gen.qsa_oq4e_dense_sdpa_p1_chains_bf16_metal_fn,
+        .msl_source = gen.qsa_oq4e_dense_sdpa_p1_chains_bf16_metal_msl,
+        .math_mode = gen.qsa_oq4e_dense_sdpa_p1_chains_bf16_metal_math_mode,
+    });
+    if (pso_c.max_tg_threads < 128) return error.OccupancyFloorViolated;
+    const pso_m = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_fn,
+        .msl_source = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_msl,
+        .math_mode = gen.qsa_oq4e_dense_sdpa_p1_combine_bf16_metal_math_mode,
+    });
+    if (pso_m.simd_width != 32 or pso_m.max_tg_threads < COMBINE_TG_THREADS) return error.OccupancyFloorViolated;
+
+    const c_root = og.graph_qsa_oq4e_dense_sdpa_p1_chains_bf16.single;
+    const cp: og.AttnOq4eDenseSdpaChainsParams = .{
+        .rows = slice_rows,
+        .n_keys = slice_n_keys,
+        .kv_max_seq = v.vc.dims.kv_max_seq,
+        .h_total = HQ,
+        .scale = spec.scale,
+        .q_row_off = row_off,
+        .q_total_rows = total_rows,
+    };
+    const c_grid: [3]u32 = .{ 32, KH, slice_rows };
+    const c_tg: [3]u32 = .{ 128, 1, 1 };
+    try enc.bindPipeline(v.vc.ticket(), pso_c);
+    try enc.setTensorReadOnly(spec.queries, comptime bufSlot(c_root, "queries"));
+    try enc.setTensorReadOnly(spec.kv_k_cache, comptime bufSlot(c_root, "keys"));
+    try enc.setTensorReadOnly(spec.kv_v_cache, comptime bufSlot(c_root, "values"));
+    try enc.setTensor(spec.scratch.maxs, comptime bufSlot(c_root, "maxs"));
+    try enc.setTensor(spec.scratch.sums, comptime bufSlot(c_root, "sums"));
+    try enc.setTensor(v.outs, comptime bufSlot(c_root, "outs"));
+    try enc.setValue(og.AttnOq4eDenseSdpaChainsParams, &cp, comptime paramsSlot(c_root));
+    try enc.launchThreadgroups(v.vc.ticket(), c_grid, c_tg);
+    enc.memoryBarrierBuffers();
+
+    const m_root = og.graph_qsa_oq4e_dense_sdpa_p1_combine_bf16.single;
+    const mp: og.AttnOq4eDenseSdpaCombineParams = .{ .h_total = HQ, .out_row_off = row_off };
+    const m_grid: [3]u32 = .{ HQ, COMBINE_D_SPLITS, slice_rows };
+    const m_tg: [3]u32 = .{ COMBINE_TG_THREADS, 1, 1 };
+    try enc.bindPipeline(v.vm.ticket(), pso_m);
+    try enc.setTensorReadOnly(spec.scratch.maxs, comptime bufSlot(m_root, "maxs"));
+    try enc.setTensorReadOnly(spec.scratch.sums, comptime bufSlot(m_root, "sums"));
+    try enc.setTensorReadOnly(v.outs, comptime bufSlot(m_root, "outs"));
+    try enc.setTensorReadOnly(spec.gate_sig, comptime bufSlot(m_root, "gate_sig"));
+    try enc.setTensor(spec.out, comptime bufSlot(m_root, "out"));
+    try enc.setValue(og.AttnOq4eDenseSdpaCombineParams, &mp, comptime paramsSlot(m_root));
+    try enc.launchThreadgroups(v.vm.ticket(), m_grid, m_tg);
+    return .{ .grid = m_grid, .tg = m_tg, .max_tg_threads = @min(pso_c.max_tg_threads, pso_m.max_tg_threads) };
+}
+
+fn encodePlan2Slice(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: DenseSdpaGateSpec,
+    v: Plan2Validated,
+    slice_rows: u32,
+    slice_n_keys: u32,
+    row_off: u32,
+    total_rows: u32,
+) DispatchError!DispatchResult {
+    const pso_c = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_fn,
+        .msl_source = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_msl,
+        .math_mode = gen.qsa_oq4e_dense_sdpa_p2_chains_bf16_metal_math_mode,
+    });
+    if (pso_c.max_tg_threads < 32 * GQA) return error.OccupancyFloorViolated;
     const pso_m = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = gen.qsa_oq4e_dense_sdpa_p2_combine_bf16_metal_fn,
         .msl_source = gen.qsa_oq4e_dense_sdpa_p2_combine_bf16_metal_msl,
         .math_mode = gen.qsa_oq4e_dense_sdpa_p2_combine_bf16_metal_math_mode,
     });
-    if (pso_m.max_tg_threads < 1024) return error.OccupancyFloorViolated;
+    if (pso_m.simd_width != 32 or pso_m.max_tg_threads < COMBINE_TG_THREADS) return error.OccupancyFloorViolated;
+
+    const c_root = og.graph_qsa_oq4e_dense_sdpa_p2_chains_bf16.single;
+    const cp: og.AttnOq4eDenseSdpaChainsParams = .{
+        .rows = slice_rows,
+        .n_keys = slice_n_keys,
+        .kv_max_seq = v.vc.dims.kv_max_seq,
+        .h_total = HQ,
+        .scale = spec.scale,
+        .q_row_off = row_off,
+        .q_total_rows = total_rows,
+    };
+    const c_grid: [3]u32 = .{ KH, 1, TWO_PASS_BLOCKS * slice_rows };
+    const c_tg: [3]u32 = .{ 32, GQA, 1 };
+    try enc.bindPipeline(v.vc.ticket(), pso_c);
+    try enc.setTensorReadOnly(spec.queries, comptime bufSlot(c_root, "queries"));
+    try enc.setTensorReadOnly(spec.kv_k_cache, comptime bufSlot(c_root, "keys"));
+    try enc.setTensorReadOnly(spec.kv_v_cache, comptime bufSlot(c_root, "values"));
+    try enc.setTensor(v.partials, comptime bufSlot(c_root, "partials"));
+    try enc.setTensor(spec.scratch.sums, comptime bufSlot(c_root, "sums"));
+    try enc.setTensor(spec.scratch.maxs, comptime bufSlot(c_root, "maxs"));
+    try enc.setValue(og.AttnOq4eDenseSdpaChainsParams, &cp, comptime paramsSlot(c_root));
+    try enc.launchThreadgroups(v.vc.ticket(), c_grid, c_tg);
+    enc.memoryBarrierBuffers();
 
     const m_root = og.graph_qsa_oq4e_dense_sdpa_p2_combine_bf16.single;
     const mp: og.AttnOq4eDenseSdpaCombineParams = .{ .h_total = HQ, .out_row_off = row_off };
-    const m_grid: [3]u32 = .{ HQ, slice_rows, 1 };
-    const m_tg: [3]u32 = .{ 1024, 1, 1 };
-    try enc.bindPipeline(vm.ticket(), pso_m);
-    try enc.setTensorReadOnly(partials, comptime bufSlot(m_root, "partials"));
+    const m_grid: [3]u32 = .{ HQ, COMBINE_D_SPLITS, slice_rows };
+    const m_tg: [3]u32 = .{ COMBINE_TG_THREADS, 1, 1 };
+    try enc.bindPipeline(v.vm.ticket(), pso_m);
+    try enc.setTensorReadOnly(v.partials, comptime bufSlot(m_root, "partials"));
     try enc.setTensorReadOnly(spec.scratch.sums, comptime bufSlot(m_root, "sums"));
     try enc.setTensorReadOnly(spec.scratch.maxs, comptime bufSlot(m_root, "maxs"));
     try enc.setTensorReadOnly(spec.gate_sig, comptime bufSlot(m_root, "gate_sig"));
     try enc.setTensor(spec.out, comptime bufSlot(m_root, "out"));
     try enc.setValue(og.AttnOq4eDenseSdpaCombineParams, &mp, comptime paramsSlot(m_root));
-    try enc.launchThreadgroups(vm.ticket(), m_grid, m_tg);
+    try enc.launchThreadgroups(v.vm.ticket(), m_grid, m_tg);
     return .{ .grid = m_grid, .tg = m_tg, .max_tg_threads = @min(pso_c.max_tg_threads, pso_m.max_tg_threads) };
 }
 
 /// Encodes Plan 1, Plan 2, or straddle-split Plan 1+2 dense SDPA + BF16 gate multiply.
+/// Validates all required slices (chains + combine, and both Plan 1 and Plan 2 on straddle)
+/// up front so any contract/alignment refusal leaves zero dispatches encoded.
 pub fn encodeOq4eDenseSdpaGate(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -538,14 +571,22 @@ pub fn encodeOq4eDenseSdpaGate(
     const plan = selectDenseSdpaPlan(first_keys, spec.n_keys) orelse return error.UnsupportedPlan;
 
     return switch (plan) {
-        .plan1 => encodePlan1Slice(dev, cache, enc, spec, rows, spec.n_keys, 0, rows),
-        .plan2 => encodePlan2Slice(dev, cache, enc, spec, rows, spec.n_keys, 0, rows),
+        .plan1 => blk: {
+            const v1 = try validatePlan1Slice(spec);
+            break :blk encodePlan1Slice(dev, cache, enc, spec, v1, rows, spec.n_keys, 0, rows);
+        },
+        .plan2 => blk: {
+            const v2 = try validatePlan2Slice(spec);
+            break :blk encodePlan2Slice(dev, cache, enc, spec, v2, rows, spec.n_keys, 0, rows);
+        },
         .split_p1_p2 => blk: {
+            const v1 = try validatePlan1Slice(spec);
+            const v2 = try validatePlan2Slice(spec);
             const n_p1: u32 = TWO_PASS_KEYS - first_keys;
             const n_p2: u32 = rows - n_p1;
-            const r1 = try encodePlan1Slice(dev, cache, enc, spec, n_p1, TWO_PASS_KEYS - 1, 0, rows);
+            const r1 = try encodePlan1Slice(dev, cache, enc, spec, v1, n_p1, TWO_PASS_KEYS - 1, 0, rows);
             enc.memoryBarrierBuffers();
-            const r2 = try encodePlan2Slice(dev, cache, enc, spec, n_p2, spec.n_keys, n_p1, rows);
+            const r2 = try encodePlan2Slice(dev, cache, enc, spec, v2, n_p2, spec.n_keys, n_p1, rows);
             break :blk .{ .grid = r2.grid, .tg = r2.tg, .max_tg_threads = @min(r1.max_tg_threads, r2.max_tg_threads) };
         },
     };
@@ -612,4 +653,115 @@ pub fn encodeOq4eAttnGateMul(
     try enc.setValue(og.AttnOq4eGateMulParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+test "oq4e_attn_decode: combine D=256 split geometry, SMEM, and ABI slots" {
+    try std.testing.expectEqual(@as(u32, 4), COMBINE_D_SPLITS);
+    try std.testing.expectEqual(@as(u32, 64), COMBINE_D_SLICE);
+    try std.testing.expectEqual(HEAD_DIM, COMBINE_D_SPLITS * COMBINE_D_SLICE);
+    try std.testing.expectEqual(@as(u32, 64), HQ * COMBINE_D_SPLITS);
+    try std.testing.expectEqual(@as(u32, 256), COMBINE_TG_THREADS);
+    try std.testing.expectEqual(@as(u32, 8192), og.P1_COMBINE_SMEM_BYTES);
+    try std.testing.expectEqual(@as(u32, 8192), og.P2_COMBINE_SMEM_BYTES);
+
+    const p1_root = og.graph_qsa_oq4e_dense_sdpa_p1_combine_bf16.single;
+    const p2_root = og.graph_qsa_oq4e_dense_sdpa_p2_combine_bf16.single;
+    try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(p1_root, "maxs"));
+    try std.testing.expectEqual(@as(u32, 1), comptime bufSlot(p1_root, "sums"));
+    try std.testing.expectEqual(@as(u32, 2), comptime bufSlot(p1_root, "outs"));
+    try std.testing.expectEqual(@as(u32, 3), comptime bufSlot(p1_root, "gate_sig"));
+    try std.testing.expectEqual(@as(u32, 4), comptime bufSlot(p1_root, "out"));
+    try std.testing.expectEqual(@as(u32, 5), comptime paramsSlot(p1_root));
+
+    try std.testing.expectEqual(@as(u32, 0), comptime bufSlot(p2_root, "partials"));
+    try std.testing.expectEqual(@as(u32, 1), comptime bufSlot(p2_root, "sums"));
+    try std.testing.expectEqual(@as(u32, 2), comptime bufSlot(p2_root, "maxs"));
+    try std.testing.expectEqual(@as(u32, 3), comptime bufSlot(p2_root, "gate_sig"));
+    try std.testing.expectEqual(@as(u32, 4), comptime bufSlot(p2_root, "out"));
+    try std.testing.expectEqual(@as(u32, 5), comptime paramsSlot(p2_root));
+}
+
+fn makeDummyTensorOff(shape: []const i32, dtype: qs.DType, buf_id: usize, byte_off: usize) qs.Tensor {
+    return qs.Tensor.initContiguous(
+        @ptrFromInt(buf_id * 4096),
+        byte_off,
+        null,
+        shape,
+        dtype,
+    ) catch unreachable;
+}
+
+test "oq4e_attn_decode: validator alignment checks (gate_sig/out 8B, outs 16B, partials 4B) and upfront straddle refusal" {
+    const rows: i32 = 4;
+    const kv_seq: i32 = 1025;
+    const q = makeDummyTensorOff(&.{ 1, HQ, rows, HEAD_DIM }, .bfloat16, 1, 0);
+    const k = makeDummyTensorOff(&.{ 1, KH, kv_seq, HEAD_DIM }, .bfloat16, 2, 0);
+    const v = makeDummyTensorOff(&.{ 1, KH, kv_seq, HEAD_DIM }, .bfloat16, 3, 0);
+    const maxs = makeDummyTensorOff(&.{ rows * HQ * TWO_PASS_BLOCKS }, .float32, 4, 0);
+    const sums = makeDummyTensorOff(&.{ rows * HQ * TWO_PASS_BLOCKS }, .float32, 5, 0);
+    const p1_outs = makeDummyTensorOff(&.{ rows * HQ * 32 * HEAD_DIM }, .float32, 6, 0);
+    const p2_partials = makeDummyTensorOff(&.{ rows * HQ * TWO_PASS_BLOCKS * HEAD_DIM }, .bfloat16, 7, 0);
+    const gate_sig = makeDummyTensorOff(&.{ rows, HQ * HEAD_DIM }, .bfloat16, 8, 0);
+    const out = makeDummyTensorOff(&.{ rows, HQ * HEAD_DIM }, .bfloat16, 9, 0);
+
+    const base_spec: DenseSdpaGateSpec = .{
+        .queries = q,
+        .kv_k_cache = k,
+        .kv_v_cache = v,
+        .gate_sig = gate_sig,
+        .out = out,
+        .n_keys = 1025, // rows=4 -> first_keys=1022 < 1024 <= 1025 -> .split_p1_p2
+        .scale = 0.0625,
+        .scratch = .{ .maxs = maxs, .sums = sums, .p1_outs = p1_outs, .p2_partials = p2_partials },
+    };
+
+    // Baseline valid for both slices.
+    _ = try validatePlan1Slice(base_spec);
+    _ = try validatePlan2Slice(base_spec);
+
+    // Passing undefined dev/cache/enc proves every refusal happens BEFORE any PSO compile or dispatch encode.
+    const dummy_dev: qs.Device = undefined;
+    var dummy_cache: qs.PipelineCache = undefined;
+    var dummy_enc: qs.Encoder = undefined;
+
+    // 1. gate_sig at a 2-byte offset -> refused on Plan 1, Plan 2, and straddle before encoding anything.
+    const gate_unaligned = makeDummyTensorOff(&.{ rows, HQ * HEAD_DIM }, .bfloat16, 8, 2);
+    var s_gate_p1 = base_spec;
+    s_gate_p1.n_keys = 128;
+    s_gate_p1.gate_sig = gate_unaligned;
+    try std.testing.expectError(error.InvalidShape, encodeOq4eDenseSdpaGate(dummy_dev, &dummy_cache, &dummy_enc, s_gate_p1));
+
+    var s_gate_p2 = base_spec;
+    s_gate_p2.n_keys = 1025;
+    s_gate_p2.queries = makeDummyTensorOff(&.{ 1, HQ, 1, HEAD_DIM }, .bfloat16, 1, 0);
+    s_gate_p2.gate_sig = makeDummyTensorOff(&.{ 1, HQ * HEAD_DIM }, .bfloat16, 8, 2);
+    s_gate_p2.out = makeDummyTensorOff(&.{ 1, HQ * HEAD_DIM }, .bfloat16, 9, 0);
+    try std.testing.expectError(error.InvalidShape, encodeOq4eDenseSdpaGate(dummy_dev, &dummy_cache, &dummy_enc, s_gate_p2));
+
+    // 2. out at a 2-byte offset -> refused on Plan 1 and Plan 2 before encoding anything.
+    var s_out_p1 = base_spec;
+    s_out_p1.n_keys = 128;
+    s_out_p1.out = makeDummyTensorOff(&.{ rows, HQ * HEAD_DIM }, .bfloat16, 9, 2);
+    try std.testing.expectError(error.InvalidShape, encodeOq4eDenseSdpaGate(dummy_dev, &dummy_cache, &dummy_enc, s_out_p1));
+
+    var s_out_p2 = s_gate_p2;
+    s_out_p2.gate_sig = makeDummyTensorOff(&.{ 1, HQ * HEAD_DIM }, .bfloat16, 8, 0);
+    s_out_p2.out = makeDummyTensorOff(&.{ 1, HQ * HEAD_DIM }, .bfloat16, 9, 2);
+    try std.testing.expectError(error.InvalidShape, encodeOq4eDenseSdpaGate(dummy_dev, &dummy_cache, &dummy_enc, s_out_p2));
+
+    // 3. p1_outs at a 4-byte offset (not 16B) -> refused by validator before encoding anything.
+    var s_p1_unaligned = base_spec;
+    s_p1_unaligned.n_keys = 128;
+    s_p1_unaligned.scratch.p1_outs = makeDummyTensorOff(&.{ rows * HQ * 32 * HEAD_DIM }, .float32, 6, 4);
+    try std.testing.expectError(error.InvalidShape, encodeOq4eDenseSdpaGate(dummy_dev, &dummy_cache, &dummy_enc, s_p1_unaligned));
+
+    // 4. Straddle (.split_p1_p2) with valid Plan 1 and misaligned (2B) or missing p2_partials
+    //    -> refuses up front before encoding Plan 1 (zero dispatches encoded).
+    var s_straddle_bad_p2 = base_spec;
+    s_straddle_bad_p2.scratch.p2_partials = makeDummyTensorOff(&.{ rows * HQ * TWO_PASS_BLOCKS * HEAD_DIM }, .bfloat16, 7, 2);
+    try std.testing.expectError(error.InvalidShape, encodeOq4eDenseSdpaGate(dummy_dev, &dummy_cache, &dummy_enc, s_straddle_bad_p2));
+
+    var s_straddle_null_p2 = base_spec;
+    s_straddle_null_p2.scratch.p2_partials = null;
+    try std.testing.expectError(error.InvalidShape, encodeOq4eDenseSdpaGate(dummy_dev, &dummy_cache, &dummy_enc, s_straddle_null_p2));
 }

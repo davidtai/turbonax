@@ -231,6 +231,78 @@ struct AttnRmsNormRope64Hook {
     }
 
     template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 norm_rope_q_bf16(
+        QS_CONST_REF(Bindings) b,
+        float4 xlo,
+        float4 xhi,
+        float acc,
+        float eps,
+        uint lane,
+        uint base,
+        const threadgroup float* cs_row,
+        const threadgroup float* sn_row
+    ) {
+        const float inv = metal::precise::rsqrt(metal::simd_sum(acc) / 256.0f + eps);
+        const device bfloat* qw = reinterpret_cast<const device bfloat*>(b.qs__op_q_norm);
+        const uint4 wu = *(const device uint4*)(qw + base);
+        const float4 w0 = float4(as_type<bfloat4>(wu.xy));
+        const float4 w1 = float4(as_type<bfloat4>(wu.zw));
+
+        // Exact f32 product -> bfloat cast -> f32 (matches norm_rope_quant_q and rmsNorm .fast_lossless)
+        const float4 nlo(
+            float(bfloat((xlo.x * inv) * w0.x)),
+            float(bfloat((xlo.y * inv) * w0.y)),
+            float(bfloat((xlo.z * inv) * w0.z)),
+            float(bfloat((xlo.w * inv) * w0.w)));
+        const float4 nhi(
+            float(bfloat((xhi.x * inv) * w1.x)),
+            float(bfloat((xhi.y * inv) * w1.y)),
+            float(bfloat((xhi.z * inv) * w1.z)),
+            float(bfloat((xhi.w * inv) * w1.w)));
+
+        const float4 plo = shuffle_xor_f4(nlo, 4u);
+        const float4 phi = shuffle_xor_f4(nhi, 4u);
+
+        bfloat4 q0_bf, q1_bf;
+        if (lane < 4u) {
+            const float4 c0(cs_row[base + 0u], cs_row[base + 1u], cs_row[base + 2u], cs_row[base + 3u]);
+            const float4 s0(sn_row[base + 0u], sn_row[base + 1u], sn_row[base + 2u], sn_row[base + 3u]);
+            const float4 c1(cs_row[base + 4u], cs_row[base + 5u], cs_row[base + 6u], cs_row[base + 7u]);
+            const float4 s1(sn_row[base + 4u], sn_row[base + 5u], sn_row[base + 6u], sn_row[base + 7u]);
+            q0_bf = bfloat4(
+                bfloat(nlo.x * c0.x - plo.x * s0.x),
+                bfloat(nlo.y * c0.y - plo.y * s0.y),
+                bfloat(nlo.z * c0.z - plo.z * s0.z),
+                bfloat(nlo.w * c0.w - plo.w * s0.w));
+            q1_bf = bfloat4(
+                bfloat(nhi.x * c1.x - phi.x * s1.x),
+                bfloat(nhi.y * c1.y - phi.y * s1.y),
+                bfloat(nhi.z * c1.z - phi.z * s1.z),
+                bfloat(nhi.w * c1.w - phi.w * s1.w));
+        } else if (lane < 8u) {
+            const uint b0 = base - 32u;
+            const float4 c0(cs_row[b0 + 0u], cs_row[b0 + 1u], cs_row[b0 + 2u], cs_row[b0 + 3u]);
+            const float4 s0(sn_row[b0 + 0u], sn_row[b0 + 1u], sn_row[b0 + 2u], sn_row[b0 + 3u]);
+            const float4 c1(cs_row[b0 + 4u], cs_row[b0 + 5u], cs_row[b0 + 6u], cs_row[b0 + 7u]);
+            const float4 s1(sn_row[b0 + 4u], sn_row[b0 + 5u], sn_row[b0 + 6u], sn_row[b0 + 7u]);
+            q0_bf = bfloat4(
+                bfloat(plo.x * s0.x + nlo.x * c0.x),
+                bfloat(plo.y * s0.y + nlo.y * c0.y),
+                bfloat(plo.z * s0.z + nlo.z * c0.z),
+                bfloat(plo.w * s0.w + nlo.w * c0.w));
+            q1_bf = bfloat4(
+                bfloat(phi.x * s1.x + nhi.x * c1.x),
+                bfloat(phi.y * s1.y + nhi.y * c1.y),
+                bfloat(phi.z * s1.z + nhi.z * c1.z),
+                bfloat(phi.w * s1.w + nhi.w * c1.w));
+        } else {
+            q0_bf = bfloat4(bfloat(nlo.x), bfloat(nlo.y), bfloat(nlo.z), bfloat(nlo.w));
+            q1_bf = bfloat4(bfloat(nhi.x), bfloat(nhi.y), bfloat(nhi.z), bfloat(nhi.w));
+        }
+        return uint4(as_type<uint2>(q0_bf), as_type<uint2>(q1_bf));
+    }
+
+    template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE uint4 norm_rope_k(
         QS_CONST_REF(Bindings) b,
         float4 xlo,
@@ -305,6 +377,8 @@ struct AttnRmsNormRope64Hook {
 };
 
 struct AttnQkvPrepStore {
+    QS_STATIC_CONSTEXPR bool quantize_q = true;
+
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(qs_i8 v, QS_CONST_REF(CtxT) ctx) {
         ctx.qs__op_q_q[(size_t)ctx.col_idx] = v;
@@ -324,6 +398,61 @@ struct AttnQkvPrepStore {
         device int8_t* q_dst = b.qs__op_q_q + (size_t)local_row * 256ul + (size_t)base;
         *(device uint2*)q_dst = q8;
         if (lane == 0u) b.qs__op_q_s[local_row] = qsc;
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_k(
+        QS_CONST_REF(Bindings) b,
+        uint hk_idx,
+        uint tok_abs,
+        uint kv_cap,
+        uint kv_write_off,
+        uint base,
+        uint4 k8
+    ) {
+        const size_t dst_row = (size_t)hk_idx * (size_t)kv_cap + (size_t)(kv_write_off + tok_abs);
+        device bfloat* dst = reinterpret_cast<device bfloat*>(b.qs__op_ok) + dst_row * 256ul;
+        *(device uint4*)(dst + base) = k8;
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_v(
+        QS_CONST_REF(Bindings) b,
+        uint hk_idx,
+        uint tok_abs,
+        uint kv_cap,
+        uint kv_write_off,
+        uint base,
+        uint4 v8
+    ) {
+        const size_t dst_row = (size_t)hk_idx * (size_t)kv_cap + (size_t)(kv_write_off + tok_abs);
+        device bfloat* dst = reinterpret_cast<device bfloat*>(b.qs__op_ov) + dst_row * 256ul;
+        *(device uint4*)(dst + base) = v8;
+    }
+#endif
+};
+
+struct AttnQkvPrepBf16Store {
+    QS_STATIC_CONSTEXPR bool quantize_q = false;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_oq[(size_t)ctx.col_idx] = v;
+        return v;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_q(
+        QS_CONST_REF(Bindings) b,
+        uint local_row,
+        uint base,
+        uint lane,
+        uint4 q8_bf
+    ) {
+        (void)lane;
+        device bfloat* q_bf_dst = reinterpret_cast<device bfloat*>(b.qs__op_oq) + (size_t)local_row * 256ul;
+        *(device uint4*)(q_bf_dst + base) = q8_bf;
     }
 
     template <typename Bindings>
@@ -434,10 +563,15 @@ struct QsaAttnPrefillQkvPrepQuantCore {
 
             float4 xlo, xhi;
             const float acc = Loader::load_q8_ss(b, t, head, base, p.qs__op_q_s1, p.qs__op_q_s2, xlo, xhi);
-            uint2 q8;
-            float qsc;
-            Hook::norm_rope_quant_q(b, xlo, xhi, acc, eps, lane, base, cs_s, sn_s, q8, qsc);
-            Store::store_q(b, local_row, base, lane, q8, qsc);
+            if constexpr (Store::quantize_q) {
+                uint2 q8;
+                float qsc;
+                Hook::norm_rope_quant_q(b, xlo, xhi, acc, eps, lane, base, cs_s, sn_s, q8, qsc);
+                Store::store_q(b, local_row, base, lane, q8, qsc);
+            } else {
+                const uint4 q8_bf = Hook::norm_rope_q_bf16(b, xlo, xhi, acc, eps, lane, base, cs_s, sn_s);
+                Store::store_q(b, local_row, base, lane, q8_bf);
+            }
         } else {
             const uint kv_tg = tg_id - q_tg_count;
             const uint t0 = kv_tg * 2u;

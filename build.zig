@@ -111,6 +111,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const pkg_d_v1_refusal_mod = b.createModule(.{
+        .root_source_file = b.path("src/pkg_d_v1_refusal.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const hint8_format_mod = b.createModule(.{
         .root_source_file = b.path("groups/quant/src/hint8_format.zig"),
         .target = target,
@@ -322,6 +327,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "hint8_format", .module = hint8_format_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
@@ -333,6 +339,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const gdn_mod = b.addModule("turbonax_gdn", .{
@@ -343,6 +350,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const hc_mod = b.addModule("turbonax_hc", .{
@@ -367,6 +375,12 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
+    const pack_mod = b.addModule("turbonax_pack", .{
+        .root_source_file = b.path("groups/quant/src/pack/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const quant_mod = b.addModule("turbonax_quant", .{
         .root_source_file = b.path("groups/quant/src/root.zig"),
         .target = target,
@@ -375,6 +389,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "turbonax_pack", .module = pack_mod },
             .{ .name = "hint8_format", .module = hint8_format_mod },
             .{ .name = "sign_lut", .module = sign_lut_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
@@ -388,6 +403,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const nax_bf16_mod = b.addModule("turbonax_nax_bf16", .{
@@ -409,6 +425,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
     const attn_mod = b.addModule("turbonax_attn", .{
@@ -419,6 +436,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
         },
     });
 
@@ -493,6 +511,17 @@ pub fn build(b: *std.Build) void {
     const run_quant_unit = b.addRunArtifact(quant_unit_test);
     v2_step.dependOn(&run_quant_unit.step);
     step.dependOn(&run_quant_unit.step);
+
+    const pack_unit_test = b.addTest(.{
+        .name = "turbonax-pack-test",
+        .root_module = pack_mod,
+        .filters = v2_filters,
+        .test_runner = group_test_runner,
+    });
+    const run_pack_unit = b.addRunArtifact(pack_unit_test);
+    run_pack_unit.setCwd(b.path("."));
+    v2_step.dependOn(&run_pack_unit.step);
+    step.dependOn(&run_pack_unit.step);
 
     const dense_int8_unit_test = b.addTest(.{
         .name = "turbonax-dense-int8-test",
@@ -590,6 +619,43 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_refusal_grid_test.step);
     step.dependOn(&run_refusal_grid_test.step);
 
+    const fc_pipeline_audit_test = addStrictTest(b, .{
+        .name = "turbonax-fc-pipeline-audit-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/fc_pipeline_audit_test.zig"),
+            .target = host_target,
+            .optimize = optimize,
+        }),
+    });
+    const run_fc_pipeline_audit_test = b.addRunArtifact(fc_pipeline_audit_test);
+    run_fc_pipeline_audit_test.setCwd(b.path("."));
+    addTrackedFileInputs(b, run_fc_pipeline_audit_test, groups_files, &.{".zig"});
+    v2_step.dependOn(&run_fc_pipeline_audit_test.step);
+    step.dependOn(&run_fc_pipeline_audit_test.step);
+
+    const pkg_d_refusal_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/pkg_d_refusal_parity_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "refusal_grid", .module = refusal_grid_mod },
+            .{ .name = "pkg_d_v1_refusal", .module = pkg_d_v1_refusal_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const run_pkg_d_refusal_parity = b.addRunArtifact(addStrictTest(b, .{
+        .name = "turbonax-pkg-d-refusal-parity-test",
+        .root_module = pkg_d_refusal_parity_mod,
+        .filters = v2_filters,
+    }));
+    const pkg_d_refusal_parity_step = b.step("pkg-d-refusal-parity-test", "Run Package D host v1-vs-v2 refusal-parity grid tests");
+    pkg_d_refusal_parity_step.dependOn(&run_pkg_d_refusal_parity.step);
+    v2_step.dependOn(&run_pkg_d_refusal_parity.step);
+    step.dependOn(&run_pkg_d_refusal_parity.step);
+
     // Pure-Zig BF16 MoE Decode v1-vs-v2 refusal-parity host test (uses shared `groups/common/refusal_grid.zig`).
     const v1_bf16_moe_refusal_mod = b.createModule(.{
         .root_source_file = b.path("src/w8a8/bf16_moe_refusal.zig"),
@@ -615,6 +681,29 @@ pub fn build(b: *std.Build) void {
     bf16_moe_decode_refusal_step.dependOn(&run_bf16_moe_decode_refusal.step);
     v2_step.dependOn(&run_bf16_moe_decode_refusal.step);
     step.dependOn(&run_bf16_moe_decode_refusal.step);
+    const f5a_refusal_test = addStrictTest(b, .{
+        .name = "turbonax-f5a-refusal-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/f5a_gemv_moe_refusal_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+                .{ .name = "refusal_grid", .module = refusal_grid_mod },
+                .{ .name = "v1_f5a_refusal", .module = b.createModule(.{
+                    .root_source_file = b.path("src/w8a8/f5a_refusal.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{.{ .name = "w8a8_block_f64", .module = w8a8_block_f64_mod }},
+                }) },
+            },
+        }),
+        .filters = v2_filters,
+    });
+    const run_f5a_refusal = b.addRunArtifact(f5a_refusal_test);
+    v2_step.dependOn(&run_f5a_refusal.step);
+    step.dependOn(&run_f5a_refusal.step);
 
     const f4_rf_v1_refusal_mod = b.createModule(.{
         .root_source_file = b.path("src/dense_rf_v1_refusal.zig"),
@@ -1415,7 +1504,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/attention/qsa.metal"),
     });
     pr14_gate_mod.addAnonymousImport("qs_kernel_h", .{
-        .root_source_file = qs_dep.path("packages/groups/common/include/qs_kernel.h"),
+        .root_source_file = qs_dep.namedLazyPath("qs_kernel_h"),
     });
     pr14_gate_mod.addAnonymousImport("qsa_146_positive_control_metal", .{
         .root_source_file = b.path("tests/fixtures/qsa_146_positive_control.metal"),
@@ -2170,6 +2259,40 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm_gate.has_side_effects = true;
     gpu_oq4e_gdn_attn_lm_gate_step.dependOn(&run_oq4e_gdn_attn_lm_gate.step);
 
+    // GDN 1-Dispatch 128-TG Split-DV Grid Parity, Mutant & Paired Speed Gate (Issue #128 Item 1)
+    const gdn_1disp_grid_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_gdn_1disp_grid_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+        },
+    });
+    const gdn_1disp_grid_parity_test = addStrictTest(b, .{
+        .name = "turbonax-gdn-1disp-grid-parity",
+        .root_module = gdn_1disp_grid_mod,
+        .filters = &.{"gpu-gdn-1disp-grid-parity:"},
+    });
+    const gdn_1disp_grid_gate_test = addStrictTest(b, .{
+        .name = "turbonax-gdn-1disp-grid-gate",
+        .root_module = gdn_1disp_grid_mod,
+        .filters = &.{"gpu-gdn-1disp-grid-gate:"},
+    });
+    const gpu_gdn_1disp_grid_compile_step = b.step("gpu-gdn-1disp-grid-compile", "Compile GDN 128-TG split-DV parity and paired speed gate");
+    gpu_gdn_1disp_grid_compile_step.dependOn(&b.addInstallArtifact(gdn_1disp_grid_parity_test, .{}).step);
+    gpu_gdn_1disp_grid_compile_step.dependOn(&b.addInstallArtifact(gdn_1disp_grid_gate_test, .{}).step);
+
+    const gpu_gdn_1disp_grid_parity_step = b.step("gpu-gdn-1disp-grid-parity", "Run GDN 128-TG split-DV 0-ULP parity + readonly + GPU mutant for verify_1disp_split4");
+    const run_gdn_1disp_grid_parity = b.addRunArtifact(gdn_1disp_grid_parity_test);
+    run_gdn_1disp_grid_parity.has_side_effects = true;
+    gpu_gdn_1disp_grid_parity_step.dependOn(&run_gdn_1disp_grid_parity.step);
+
+    const gpu_gdn_1disp_grid_gate_step = b.step("gpu-gdn-1disp-grid-gate", "Run GDN 128-TG split-DV paired speed gate vs 16/32-TG 1-dispatch (-Dmicrobench)");
+    const run_gdn_1disp_grid_gate = b.addRunArtifact(gdn_1disp_grid_gate_test);
+    run_gdn_1disp_grid_gate.has_side_effects = true;
+    gpu_gdn_1disp_grid_gate_step.dependOn(&run_gdn_1disp_grid_gate.step);
+
     // Qwen4 Staging-Retirement Ports GPU Parity, Oracle & Core-Math Mutant Gate (8 functions + generic DET5)
     const staging_ports_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qwen4_staging_ports_gate.zig"),
@@ -2248,6 +2371,94 @@ pub fn build(b: *std.Build) void {
     run_moe_det5_hover_guard_parity.has_side_effects = true;
     gpu_moe_det5_hover_guard_parity_step.dependOn(&run_moe_det5_hover_guard_parity.step);
 
+    // Package D: 29 legacy plugin rows (17 HC + 6 QSA + 6 MoE) 0-ULP parity, GPU mutants, & standard speed gate.
+    const pkg_d_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_pkg_d_pack_plugin_rows_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_hc", .module = hc_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "sign_lut", .module = sign_lut_mod },
+        },
+    });
+    pkg_d_gate_mod.addAnonymousImport("v1_hc_metal", .{ .root_source_file = b.path("src/qwen4/hc.metal") });
+    pkg_d_gate_mod.addAnonymousImport("v1_qsa_metal", .{ .root_source_file = b.path("src/attention/qsa.metal") });
+    pkg_d_gate_mod.addAnonymousImport("v1_hint8_moe_fused_metal", .{ .root_source_file = b.path("src/w8a8/hint8_moe_fused.metal") });
+    pkg_d_gate_mod.addAnonymousImport("v1_hint4l_moe_metal", .{ .root_source_file = b.path("src/hint4l/moe.metal") });
+    pkg_d_gate_mod.addAnonymousImport("v1_hint4l_moe_zig", .{ .root_source_file = b.path("src/hint4l/moe.zig") });
+    pkg_d_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
+
+    const pkg_d_parity_test = addStrictTest(b, .{
+        .name = "turbonax-pkg-d-parity",
+        .root_module = pkg_d_gate_mod,
+        .filters = &.{v2_filter orelse "gpu-pkg-d-parity:"},
+    });
+    const pkg_d_abba_test = addStrictTest(b, .{
+        .name = "turbonax-pkg-d-abba",
+        .root_module = pkg_d_gate_mod,
+        .filters = &.{v2_filter orelse "gpu-pkg-d-abba:"},
+    });
+    const gpu_pkg_d_compile_step = b.step("gpu-pkg-d-compile", "Compile Package D 29-row GPU parity & speed gate binaries without running");
+    gpu_pkg_d_compile_step.dependOn(&b.addInstallArtifact(pkg_d_parity_test, .{}).step);
+    gpu_pkg_d_compile_step.dependOn(&b.addInstallArtifact(pkg_d_abba_test, .{}).step);
+
+    const gpu_pkg_d_parity_step = b.step("gpu-pkg-d-parity", "Run Package D 29-row 0-ULP GPU parity & mutant suite");
+    const run_pkg_d_parity = b.addRunArtifact(pkg_d_parity_test);
+    run_pkg_d_parity.has_side_effects = true;
+    gpu_pkg_d_parity_step.dependOn(&run_pkg_d_parity.step);
+
+    const gpu_pkg_d_gate_step = b.step("gpu-pkg-d-gate", "Run Package D 29-row standard microbench GPU speed gate (-Dmicrobench=<dir>)");
+    const run_pkg_d_abba = b.addRunArtifact(pkg_d_abba_test);
+    run_pkg_d_abba.has_side_effects = true;
+    gpu_pkg_d_gate_step.dependOn(&run_pkg_d_abba.step);
+
+    // Package E F5a (`nax_int8` GEMV & MoE, 21 graphs) GPU 0-ULP Parity, Mutants, & Standard Speed Gate
+    const f5a_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_f5a_gemv_moe_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+            .{ .name = "v1_sign_lut", .module = sign_lut_mod },
+        },
+    });
+    f5a_gate_mod.addAnonymousImport("v1_mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
+    f5a_gate_mod.addAnonymousImport("v1_hint8_moe_metal", .{ .root_source_file = b.path("src/w8a8/hint8_moe.metal") });
+    f5a_gate_mod.addAnonymousImport("v1_hint8_gemv_metal", .{ .root_source_file = b.path("src/w8a8/hint8_gemv.metal") });
+    f5a_gate_mod.addAnonymousImport("v1_hint8_decode_metal", .{ .root_source_file = b.path("src/w8a8/hint8_decode.metal") });
+
+    const f5a_parity_test = addStrictTest(b, .{
+        .name = "turbonax-f5a-gemv-moe-parity",
+        .root_module = f5a_gate_mod,
+        .filters = &.{"gpu-f5a-parity:"},
+    });
+    const f5a_abba_test = addStrictTest(b, .{
+        .name = "turbonax-f5a-gemv-moe-gate",
+        .root_module = f5a_gate_mod,
+        .filters = &.{"gpu-f5a-abba:"},
+    });
+    const gpu_f5a_compile_step = b.step("gpu-f5a-gemv-moe-compile", "Compile Package E F5a (nax_int8 GEMV & MoE) GPU parity and standard speed gate");
+    gpu_f5a_compile_step.dependOn(&b.addInstallArtifact(f5a_parity_test, .{}).step);
+    gpu_f5a_compile_step.dependOn(&b.addInstallArtifact(f5a_abba_test, .{}).step);
+
+    const gpu_f5a_parity_step = b.step("gpu-f5a-gemv-moe-parity", "Run Package E F5a (nax_int8 GEMV & MoE) 21-graph 0-ULP parity + 8 GPU mutants");
+    const run_f5a_parity = b.addRunArtifact(f5a_parity_test);
+    run_f5a_parity.has_side_effects = true;
+    gpu_f5a_parity_step.dependOn(&run_f5a_parity.step);
+
+    const gpu_f5a_gate_step = b.step("gpu-f5a-gemv-moe-gate", "Run Package E F5a (nax_int8 GEMV & MoE) 14-row standard microbench speed gate vs verbatim v1");
+    const run_f5a_abba = b.addRunArtifact(f5a_abba_test);
+    run_f5a_abba.has_side_effects = true;
+    gpu_f5a_gate_step.dependOn(&run_f5a_abba.step);
+
     // Package C (`groups/gemm_gather/`) GPU 0-ULP Parity, f64 Oracle, GPU Mutants, & Standard Speed Gate
     const pkg_c_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_pkg_c_gemm_gather_gate.zig"),
@@ -2316,6 +2527,114 @@ pub fn build(b: *std.Build) void {
     run_pkg_c_staged_mxfp4.has_side_effects = true;
     gpu_pkg_c_staged_mxfp4_gate_step.dependOn(&run_pkg_c_staged_mxfp4.step);
 
+    // Q2-G64 LM-Head & HINT8 Rerank Non-Finite Propagation Gate (#127)
+    const q2_nonfinite_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_q2_lm_head_nonfinite_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
+        },
+    });
+    const q2_nonfinite_test = addStrictTest(b, .{
+        .name = "turbonax-q2-nonfinite-parity",
+        .root_module = q2_nonfinite_gate_mod,
+        .filters = &.{v2_filter orelse "gpu-q2-nonfinite:"},
+    });
+    const gpu_q2_nonfinite_compile_step = b.step("gpu-q2-nonfinite-compile", "Compile Q2 LM-head non-finite propagation GPU gate without running");
+    gpu_q2_nonfinite_compile_step.dependOn(&q2_nonfinite_test.step);
+
+    const gpu_q2_nonfinite_parity_step = b.step("gpu-q2-nonfinite-parity", "Run Q2 LM-head non-finite propagation & revert-mutant GPU gate (#127)");
+    const run_q2_nonfinite_parity = b.addRunArtifact(q2_nonfinite_test);
+    run_q2_nonfinite_parity.has_side_effects = true;
+    gpu_q2_nonfinite_parity_step.dependOn(&run_q2_nonfinite_parity.step);
+
+    // Family 4 (Attention split-merge & softmax) GPU Non-Finite Propagation & Finite-Isolation Test
+    const attn_nonfinite_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_attn_nonfinite_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_dflash2", .module = dflash2_mod },
+        },
+    });
+    const attn_nonfinite_test = addStrictTest(b, .{
+        .name = "turbonax-attn-nonfinite",
+        .root_module = attn_nonfinite_mod,
+    });
+    const gpu_attn_nonfinite_compile_step = b.step("gpu-attn-nonfinite-compile", "Compile Family 4 attention split-merge & softmax GPU non-finite test");
+    gpu_attn_nonfinite_compile_step.dependOn(&b.addInstallArtifact(attn_nonfinite_test, .{}).step);
+    const gpu_attn_nonfinite_parity_step = b.step("gpu-attn-nonfinite-parity", "Run Family 4 attention split-merge & softmax GPU non-finite propagation test");
+    const run_attn_nonfinite = b.addRunArtifact(attn_nonfinite_test);
+    run_attn_nonfinite.has_side_effects = true;
+    gpu_attn_nonfinite_parity_step.dependOn(&run_attn_nonfinite.step);
+
+    // Dense-prefill AttnPrefillQkvPrepKvBf16 + DFlash2 circular-ring kv_norm_rope 0-ULP parity & mutant gate
+    const qkv_df2_ring_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qkv_df2_ring_parity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_dflash2", .module = dflash2_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    const qkv_df2_ring_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qkv-df2-ring-parity",
+        .root_module = qkv_df2_ring_parity_mod,
+        .filters = &.{"gpu-qkv-df2-ring-parity:"},
+    });
+    const gpu_qkv_df2_ring_compile_step = b.step("gpu-qkv-df2-ring-compile", "Compile AttnPrefillQkvPrepKvBf16 + DFlash2 circular-ring kv_norm_rope GPU parity gate without running");
+    gpu_qkv_df2_ring_compile_step.dependOn(&b.addInstallArtifact(qkv_df2_ring_parity_test, .{}).step);
+
+    const gpu_qkv_df2_ring_parity_step = b.step("gpu-qkv-df2-ring-parity", "Run AttnPrefillQkvPrepKvBf16 + DFlash2 circular-ring kv_norm_rope 0-ULP GPU parity + 5 live shader mutants");
+    const run_qkv_df2_ring_parity = b.addRunArtifact(qkv_df2_ring_parity_test);
+    run_qkv_df2_ring_parity.has_side_effects = true;
+    gpu_qkv_df2_ring_parity_step.dependOn(&run_qkv_df2_ring_parity.step);
+
+    // Unified #128 Standard `-Dmicrobench` 19-Row Winners Speed Gate + Combined Parity/Compile Steps
+    const speed_128_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_128_speed_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_gdn", .module = gdn_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+            .{ .name = "turbonax_dflash2", .module = dflash2_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
+    const speed_128_gate_test = addStrictTest(b, .{
+        .name = "turbonax-128-speed-gate",
+        .root_module = speed_128_gate_mod,
+        .filters = &.{"gpu-128-speed-gate:"},
+    });
+    const install_128_gate = b.addInstallArtifact(speed_128_gate_test, .{});
+    const gpu_128_gate_compile_step = b.step("gpu-128-gate-compile", "Compile only the unified #128 19-row winners -Dmicrobench speed gate binary");
+    gpu_128_gate_compile_step.dependOn(&install_128_gate.step);
+
+    const gpu_128_compile_step = b.step("gpu-128-compile", "Compile all #128 Part 1 winners GPU parity suites and the 19-row -Dmicrobench speed gate");
+    gpu_128_compile_step.dependOn(&install_128_gate.step);
+    gpu_128_compile_step.dependOn(&gdn_1disp_grid_parity_test.step);
+    gpu_128_compile_step.dependOn(&oq4e_gdn_attn_lm_parity_test.step);
+    gpu_128_compile_step.dependOn(&qkv_df2_ring_parity_test.step);
+
+    const gpu_128_parity_step = b.step("gpu-128-parity", "Run all three #128 Part 1 winners GPU 0-ULP parity and live shader mutant suites");
+    gpu_128_parity_step.dependOn(&run_gdn_1disp_grid_parity.step);
+    gpu_128_parity_step.dependOn(&run_oq4e_gdn_attn_lm_parity.step);
+    gpu_128_parity_step.dependOn(&run_qkv_df2_ring_parity.step);
+
+    const gpu_128_gate_step = b.step("gpu-128-gate", "Run unified #128 19-row winners -Dmicrobench speed gate (enforcing <= 0.25% max loss)");
+    const run_128_gate = b.addRunArtifact(speed_128_gate_test);
+    run_128_gate.has_side_effects = true;
+    gpu_128_gate_step.dependOn(&run_128_gate.step);
+
     // Attach canonical `microbench_core` (or fail-closed stub when `-Dmicrobench` is omitted)
     // to every GPU gate test module so all speed gates share one timer interface.
     for ([_]*std.Build.Module{
@@ -2342,8 +2661,14 @@ pub fn build(b: *std.Build) void {
         qsa_decode_batched_mod,
         qsa_decode_tree_mod,
         oq4e_gdn_attn_lm_mod,
+        gdn_1disp_grid_mod,
         oq4e_verify_parity_mod,
+        pkg_d_gate_mod,
+        f5a_gate_mod,
         pkg_c_gate_mod,
+        q2_nonfinite_gate_mod,
+        qkv_df2_ring_parity_mod,
+        speed_128_gate_mod,
     }) |gate_mod| {
         gate_mod.addImport("microbench_core", mb_core_mod);
     }
@@ -2529,6 +2854,12 @@ fn suiteOf(b: *std.Build, owner: *std.Build, opts: SuiteOptions) ?*std.Build.Mod
             .{ .name = "w8a8_block_f64", .module = suite_w8a8_block_f64_mod },
         },
     });
+    const suite_f5a_rules_mod = b.createModule(.{
+        .root_source_file = owner.path("groups/nax_int8/src/f5a_rules.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+        .imports = &.{.{ .name = "hint8_format", .module = suite_hint8_format_mod }},
+    });
     const nax = b.createModule(.{
         .root_source_file = owner.path("src/root.zig"),
         .target = opts.target,
@@ -2539,6 +2870,7 @@ fn suiteOf(b: *std.Build, owner: *std.Build, opts: SuiteOptions) ?*std.Build.Mod
             .{ .name = "sign_lut", .module = suite_sign_lut_mod },
             .{ .name = "w8a8_block_f64", .module = suite_w8a8_block_f64_mod },
             .{ .name = "retrofit", .module = suite_retrofit_mod },
+            .{ .name = "f5a_rules", .module = suite_f5a_rules_mod },
         },
     });
     nax.addAnonymousImport("mpp_metal", .{ .root_source_file = owner.path("groups/common/mpp.metal") });
@@ -2582,10 +2914,19 @@ fn stampField(stamp: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
-const MICROBENCH_PINNED_FILES = [_]struct { name: []const u8, sha256: [64]u8 }{
-    .{ .name = "core.zig", .sha256 = "248f3f08e2e1f92210fe1c154cc0d8e57716669bac23ec61f6b6637cd3739c1a".* },
-    .{ .name = "gputime.zig", .sha256 = "298b0a49c659761041c9e207cc6bcf299718457aad68cd6301387ab398e18d81".* },
-    .{ .name = "pipeinfo_core.zig", .sha256 = "9ce42f42d19d875032d125f7d18ccced6c8e36ca09931daf948b8064723d1e76".* },
+const MICROBENCH_PINNED_FILES = [_]struct { name: []const u8, sha256s: []const [64]u8 }{
+    // Accepts both `llm-test-infra` `deab0fa3` (#82, +0.25% regression ceiling) and
+    // `6e368ab2` (in-flight gate scripts).
+    .{ .name = "core.zig", .sha256s = &.{
+        "94f79772acc5326c6f9b576890dd4c2deb52d811ab58cbb7ae45cebadb5f3760".*,
+        "248f3f08e2e1f92210fe1c154cc0d8e57716669bac23ec61f6b6637cd3739c1a".*,
+    } },
+    .{ .name = "gputime.zig", .sha256s = &.{
+        "298b0a49c659761041c9e207cc6bcf299718457aad68cd6301387ab398e18d81".*,
+    } },
+    .{ .name = "pipeinfo_core.zig", .sha256s = &.{
+        "9ce42f42d19d875032d125f7d18ccced6c8e36ca09931daf948b8064723d1e76".*,
+    } },
 };
 
 fn microbenchPinRefusal(b: *std.Build, mb_dir: []const u8) ?[]const u8 {
@@ -2598,9 +2939,16 @@ fn microbenchPinRefusal(b: *std.Build, mb_dir: []const u8) ?[]const u8 {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         const got_hex = std.fmt.bytesToHex(digest, .lower);
-        if (!std.mem.eql(u8, &got_hex, &entry.sha256)) {
+        var matched = false;
+        for (entry.sha256s) |expected| {
+            if (std.mem.eql(u8, &got_hex, &expected)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
             return b.fmt("-Dmicrobench={s}: SHA-256 mismatch for {s}: got {s}, expected {s}", .{
-                mb_dir, entry.name, &got_hex, &entry.sha256,
+                mb_dir, entry.name, &got_hex, &entry.sha256s[0],
             });
         }
     }
