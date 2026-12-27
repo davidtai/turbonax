@@ -748,20 +748,12 @@ struct QsaPrefillNaxI8PairedCore {
                     const uint b1 = (as_type<uint>(kv4.y) & 0x7FFFFFFFu) >> 16u;
                     const uint b2 = (as_type<uint>(kv4.z) & 0x7FFFFFFFu) >> 16u;
                     const uint b3 = (as_type<uint>(kv4.w) & 0x7FFFFFFFu) >> 16u;
-                    if (n0_v != 0u) {
-                        uint m = b0;
-                        if (n0_v > 1u) m = metal::max(m, b1);
-                        if (n0_v > 2u) m = metal::max(m, b2);
-                        if (n0_v > 3u) m = metal::max(m, b3);
-                        ks_hi0_local = metal::max(ks_hi0_local, m);
-                    }
-                    if (n1_v != 0u) {
-                        uint m = b0;
-                        if (n1_v > 1u) m = metal::max(m, b1);
-                        if (n1_v > 2u) m = metal::max(m, b2);
-                        if (n1_v > 3u) m = metal::max(m, b3);
-                        ks_hi1_local = metal::max(ks_hi1_local, m);
-                    }
+                    const uint m0_01 = metal::max((n0_v > 0u) ? b0 : 0u, (n0_v > 1u) ? b1 : 0u);
+                    const uint m0_23 = metal::max((n0_v > 2u) ? b2 : 0u, (n0_v > 3u) ? b3 : 0u);
+                    ks_hi0_local = metal::max(ks_hi0_local, metal::max(m0_01, m0_23));
+                    const uint m1_01 = metal::max((n1_v > 0u) ? b0 : 0u, (n1_v > 1u) ? b1 : 0u);
+                    const uint m1_23 = metal::max((n1_v > 2u) ? b2 : 0u, (n1_v > 3u) ? b3 : 0u);
+                    ks_hi1_local = metal::max(ks_hi1_local, metal::max(m1_01, m1_23));
                 }
                 const uint sg_hi0 = metal::simd_max(ks_hi0_local);
                 const uint sg_hi1 = metal::simd_max(ks_hi1_local);
