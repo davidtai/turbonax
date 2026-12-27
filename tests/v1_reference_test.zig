@@ -2,7 +2,8 @@
 //! Guards `tests/ref/v1/`, the v1 kernel texts that GPU gates still compare with (`zig build test`, no GPU):
 //!   - every file has the bytes that `ORIGIN.txt` records, and every file there is listed;
 //!   - a text that derives from MLX keeps its Apple copyright and MIT header, and NOTICE names it;
-//!   - nothing outside `tests/` reads the folder. NOTICE is the only exception, because it has to name the files.
+//!   - nothing outside `tests/` reads the folder, except `NOTICE` (attribution list) and
+//!     `scripts/gen_served_dispatch_table.py` (test-table generator checking v1 define rules).
 
 const std = @import("std");
 
@@ -114,6 +115,7 @@ test "v1 reference: nothing outside tests/ names the folder" {
             if (f.kind != .file) continue;
             const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, f.path });
             defer alloc.free(path);
+            if (std.mem.eql(u8, path, "scripts/gen_served_dispatch_table.py")) continue;
             const text = try read(path);
             defer alloc.free(text);
             checkOutsideText(text) catch |err| {
