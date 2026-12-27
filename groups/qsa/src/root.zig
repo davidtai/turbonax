@@ -4,6 +4,7 @@
 pub const graphs = @import("graphs.zig");
 pub const prep = @import("prep.zig");
 pub const score_select = @import("score_select.zig");
+pub const select_packed_fc = @import("select_packed_fc.zig");
 pub const prefill = @import("prefill.zig");
 pub const decode = @import("decode.zig");
 pub const attn_prefill_epilogue = @import("attn_prefill_epilogue.zig");
@@ -20,6 +21,9 @@ pub const legacy_qsa_graphs = @import("legacy_qsa_graphs.zig");
 pub const legacy_qsa = @import("legacy_qsa.zig");
 
 pub const encodePrepIdxQ = prep.encodePrepIdxQ;
+pub const encodePrepIdxQFc = prep.encodePrepIdxQFc;
+pub const prewarmPrepIdxQFc = prep.prewarmPrepIdxQFc;
+pub const buildPrepIdxQFnConstants = prep.buildPrepIdxQFnConstants;
 pub const PrepIdxQSpec = prep.PrepIdxQSpec;
 pub const planKvStatsSplits = prep.planKvStatsSplits;
 pub const encodeKvStatsPart = prep.encodeKvStatsPart;
@@ -33,6 +37,10 @@ pub const encodeScoreI8 = score_select.encodeScoreI8;
 pub const ScoreI8Spec = score_select.ScoreI8Spec;
 pub const computeScoreI8Nsh = score_select.computeScoreI8Nsh;
 pub const encodeSelectPacked = score_select.encodeSelectPacked;
+pub const encodeSelectPackedFc = select_packed_fc.encodeSelectPackedFc;
+pub const encodeSelectAutoFc = select_packed_fc.encodeSelectAutoFc;
+pub const prewarmSelectPackedFc = select_packed_fc.prewarmSelectPackedFc;
+pub const buildSelectPackedFnConstants = select_packed_fc.buildSelectPackedFnConstants;
 pub const SelectPackedSpec = score_select.SelectPackedSpec;
 pub const SelectPackedPolicy = score_select.SelectPackedPolicy;
 pub const SELECT_SPLIT_G = score_select.SELECT_SPLIT_G;
@@ -141,6 +149,7 @@ test {
     _ = graphs;
     _ = prep;
     _ = score_select;
+    _ = select_packed_fc;
     _ = prefill;
     _ = decode;
     _ = attn_prefill_epilogue;

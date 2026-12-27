@@ -176,9 +176,55 @@ pub const PREP_IDX_Q_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.qsa_prep_idx_q_bf16_metal_math_mode,
 };
 
-/// Encodes `qsa_prep_idx_q_bf16`. Caller MUST issue `enc.memoryBarrierBuffers()` before this
-/// call whenever `qk` or `pos` was written earlier in the same compute encoder.
-pub fn encodePrepIdxQ(
+pub fn buildPrepIdxQFnConstants(
+    rope_dims: u32,
+    use_offset: bool,
+    qk_s1: u32,
+    qk_s2: u32,
+    pos_s0: u32,
+) qs.Error!qs.FnConstants {
+    const root = graphs.graph_qsa_prep_idx_q_bf16.single;
+    comptime {
+        if (fusion.params.fnConstSlot(root, "rope_dims") != 0 or
+            fusion.params.fnConstSlot(root, "use_offset") != 1 or
+            fusion.params.fnConstSlot(root, "qk_s1") != 2 or
+            fusion.params.fnConstSlot(root, "qk_s2") != 3 or
+            fusion.params.fnConstSlot(root, "pos_s0") != 4)
+        {
+            @compileError("QsaPrepIdxQCore fn_const_params slot mismatch");
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "rope_dims", &fc, rope_dims);
+    try fusion.params.putFnConst(root, "use_offset", &fc, @as(u32, @intFromBool(use_offset)));
+    try fusion.params.putFnConst(root, "qk_s1", &fc, qk_s1);
+    try fusion.params.putFnConst(root, "qk_s2", &fc, qk_s2);
+    try fusion.params.putFnConst(root, "pos_s0", &fc, pos_s0);
+    return fc;
+}
+
+/// Pre-compiles and caches the specialized `QsaPrepIdxQCore` Metal pipeline.
+pub fn prewarmPrepIdxQFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    rope_dims: u32,
+    use_offset: bool,
+    qk_s1: u32,
+    qk_s2: u32,
+    pos_s0: u32,
+) DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if ((rope_dims != 0 and rope_dims != 64) or qk_s1 < 512 or qk_s2 == 0 or pos_s0 == 0) {
+        return error.InvalidShape;
+    }
+    const fc = try buildPrepIdxQFnConstants(rope_dims, use_offset, qk_s1, qk_s2, pos_s0);
+    const pso = try cache.getOrCompileBundleFc(dev, PREP_IDX_Q_BUNDLE, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
+    return pso;
+}
+
+fn encodePrepIdxQImpl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -195,8 +241,6 @@ pub fn encodePrepIdxQ(
         .rope_dims = spec.rope_dims,
         .use_offset = spec.use_offset,
     });
-    const pso = try cache.getOrCompileBundle(dev, PREP_IDX_Q_BUNDLE);
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
 
     const root = graphs.graph_qsa_prep_idx_q_bf16.single;
     const p: graphs.PrepIdxQParams = .{
@@ -213,12 +257,20 @@ pub fn encodePrepIdxQ(
     const grid = [3]u32{ v.dims.n_q, 1, 1 };
     const tg = [3]u32{ 128, 1, 1 };
 
-    try enc.bindPipeline(v.ticket(), pso);
+    const pso = if (comptime require_fc) fc_blk: {
+        const fc = try buildPrepIdxQFnConstants(spec.rope_dims, spec.use_offset, v.dims.qk_s1, v.dims.qk_s2, v.dims.pos_s0);
+        break :fc_blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), PREP_IDX_Q_BUNDLE, &fc, &p);
+    } else rt_blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, PREP_IDX_Q_BUNDLE);
+        try enc.bindPipeline(v.ticket(), pso_rt);
+        try enc.setValue(graphs.PrepIdxQParams, &p, comptime paramsSlot(root));
+        break :rt_blk pso_rt;
+    };
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
     try enc.setTensorReadOnly(spec.qk, comptime bufSlot(root, "qk"));
     try enc.setTensorReadOnly(spec.q_norm, comptime bufSlot(root, "q_norm"));
     try enc.setTensorReadOnly(spec.pos, comptime bufSlot(root, "pos"));
     try enc.setTensor(spec.out, comptime bufSlot(root, "out"));
-    try enc.setValue(graphs.PrepIdxQParams, &p, comptime paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{
         .graph_name = graphNameFromBundle(PREP_IDX_Q_BUNDLE),
@@ -226,6 +278,27 @@ pub fn encodePrepIdxQ(
         .tg = tg,
         .metrics = .{ .max_total_threads_per_threadgroup = pso.max_tg_threads, .thread_execution_width = pso.simd_width, .static_tg_memory_bytes = 0 },
     };
+}
+
+/// Encodes `qsa_prep_idx_q_bf16`. Caller MUST issue `enc.memoryBarrierBuffers()` before this
+/// call whenever `qk` or `pos` was written earlier in the same compute encoder.
+pub fn encodePrepIdxQ(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PrepIdxQSpec,
+) DispatchError!DispatchResult {
+    return encodePrepIdxQImpl(false, dev, cache, enc, spec);
+}
+
+/// Encodes specialized `qsa_prep_idx_q_bf16` (`requireBundleFc` fail-closed).
+pub fn encodePrepIdxQFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PrepIdxQSpec,
+) DispatchError!DispatchResult {
+    return encodePrepIdxQImpl(true, dev, cache, enc, spec);
 }
 
 // ── 2. `QsaKvStatsPartCore` (L254) & `QsaKvStatsMergeCore` (L253) ────────────
