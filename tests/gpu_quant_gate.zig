@@ -625,7 +625,7 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
                 .min_total_kills = 1024,
             },
             .{
-                .patch = .{ .name = "hint8_rot_fwht_shuf16", .site_class = .reduction, .needle = "shuf_stage(16u);", .replacement = "shuf_stage(8u);" },
+                .patch = .{ .name = "hint8_rot_fwht_shuf16", .site_class = .reduction, .needle = "shuf(16u);", .replacement = "shuf(8u);" },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1024 }},
                 .min_total_kills = 1024,
             },
@@ -817,7 +817,7 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
                 .min_total_kills = 64,
             },
             .{
-                .patch = .{ .name = "quant_fwht_shuf16", .site_class = .reduction, .needle = "shuf_stage(16u);", .replacement = "shuf_stage(8u);" },
+                .patch = .{ .name = "quant_fwht_shuf16", .site_class = .reduction, .needle = "shuf(16u);", .replacement = "shuf(8u);" },
                 .killed_outputs = &.{
                     .{ .output_idx = 0, .min_kills = 64 },
                     .{ .output_idx = 1, .min_kills = 4 },

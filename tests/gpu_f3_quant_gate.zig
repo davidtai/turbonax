@@ -699,8 +699,8 @@ fn runF3Mutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena
                 .patch = .{
                     .name = "rf_h256_shuf16_to_8",
                     .site_class = .reduction,
-                    .needle = "if ((kFixedH >= RR * 32) || (RR * 16 < H)) shuf_stage(16u);",
-                    .replacement = "if ((kFixedH >= RR * 32) || (RR * 16 < H)) shuf_stage(8u);",
+                    .needle = "if ((kFixedH >= RR * 32) || (RR * 16 < H)) shuf(16u);",
+                    .replacement = "if ((kFixedH >= RR * 32) || (RR * 16 < H)) shuf(8u);",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1000 }},
                 .min_total_kills = 1000,
