@@ -278,11 +278,7 @@ fn compileV1(
 ) !V1Compiled {
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, targs);
     errdefer gen.deinit(allocator);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -2476,11 +2472,7 @@ fn compileUniqueMutantPso(
     @memcpy(patched[0..at], msl_src[0..at]);
     @memcpy(patched[at .. at + replacement.len], replacement);
     @memcpy(patched[at + replacement.len ..], msl_src[at + needle.len ..]);
-    return ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = fn_name_z,
-        .msl_source = patched,
-        .math_mode = math_mode,
-    });
+    return harness.compileRuntimeMsl(ctx, patched, fn_name_z, math_mode);
 }
 
 /// Proves a dropped-last-row mutant actually executed (matching ref on kept cells) while

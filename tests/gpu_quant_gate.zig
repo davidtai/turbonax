@@ -101,11 +101,7 @@ fn compileV1QuantRot(
             var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
             errdefer gen.deinit(allocator);
             if (recorded_pipeline) |rp| try std.testing.expectEqualStrings(rp, gen.fn_name_z);
-            const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-                .fn_name_z = gen.fn_name_z,
-                .msl_source = gen.source,
-                .math_mode = desc.math_mode,
-            });
+            const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
             return .{ .gen = gen, .pso = pso };
         },
         .quant_b256_r1, .quant_b256_fast => {
@@ -131,11 +127,7 @@ fn compileV1QuantRot(
             var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
             errdefer gen.deinit(allocator);
             if (recorded_pipeline) |rp| try std.testing.expectEqualStrings(rp, gen.fn_name_z);
-            const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-                .fn_name_z = gen.fn_name_z,
-                .msl_source = gen.source,
-                .math_mode = desc.math_mode,
-            });
+            const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
             return .{ .gen = gen, .pso = pso };
         },
         .quant_smallm_b256 => {
@@ -153,11 +145,7 @@ fn compileV1QuantRot(
             var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &.{});
             errdefer gen.deinit(allocator);
             if (recorded_pipeline) |rp| try std.testing.expectEqualStrings(rp, gen.fn_name_z);
-            const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-                .fn_name_z = gen.fn_name_z,
-                .msl_source = gen.source,
-                .math_mode = desc.math_mode,
-            });
+            const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
             return .{ .gen = gen, .pso = pso };
         },
         .quant_moe_rot256_fast2 => {
@@ -181,11 +169,7 @@ fn compileV1QuantRot(
             var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
             errdefer gen.deinit(allocator);
             if (recorded_pipeline) |rp| try std.testing.expectEqualStrings(rp, gen.fn_name_z);
-            const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-                .fn_name_z = gen.fn_name_z,
-                .msl_source = gen.source,
-                .math_mode = desc.math_mode,
-            });
+            const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
             return .{ .gen = gen, .pso = pso };
         },
     }

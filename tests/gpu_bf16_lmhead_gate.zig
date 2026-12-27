@@ -89,11 +89,7 @@ fn compileV1GemvRow(
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, &ins, &outs, &targs);
     errdefer gen.deinit(allocator);
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 

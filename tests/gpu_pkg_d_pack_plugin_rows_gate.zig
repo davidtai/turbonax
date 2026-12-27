@@ -117,11 +117,7 @@ fn compileV1(
     };
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, targs);
     errdefer gen.deinit(allocator);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 

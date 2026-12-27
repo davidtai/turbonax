@@ -215,7 +215,7 @@ fn verifyDenseStage1(
 ) !void {
     const v1_msl = try buildV1DenseStage1Msl(allocator);
     defer allocator.free(v1_msl);
-    const v1_pso = try ctx.pipelines.getOrCompileLang(ctx.dev, .msl, v1_msl, V1_DENSE_STAGE1_FN, try harness.servedMathModeForBaseName("hint8_moe_dense_stage1_swiglu_quant_b256"));
+    const v1_pso = try harness.compileRuntimeMsl(ctx, v1_msl, V1_DENSE_STAGE1_FN, try harness.servedMathModeForBaseName("hint8_moe_dense_stage1_swiglu_quant_b256"));
 
     const Shape1 = struct { m: u32, calls: usize };
     const shapes: []const Shape1 = if (run_abba)
@@ -463,7 +463,7 @@ fn verifyAttnGateMulQuant(
     }) |cfg| {
         const v1_msl = try buildV1AttnGateMulQuantMsl(allocator, cfg.q_stride);
         defer allocator.free(v1_msl);
-        const v1_pso = try ctx.pipelines.getOrCompileLang(ctx.dev, .msl, v1_msl, V1_ATTN_EPI_FN, try harness.servedMathModeForBaseName("tnx_attn_gate_mul_quant_prefill"));
+        const v1_pso = try harness.compileRuntimeMsl(ctx, v1_msl, V1_ATTN_EPI_FN, try harness.servedMathModeForBaseName("tnx_attn_gate_mul_quant_prefill"));
 
         const Shape2 = struct { m: u32, calls: usize };
         const shapes: []const Shape2 = if (run_abba)
@@ -596,7 +596,7 @@ fn verifyAttnGateMulQuant(
         try arena.reset();
         const v1_msl = try buildV1AttnGateMulQuantMsl(allocator, 9856);
         defer allocator.free(v1_msl);
-        const v1_pso = try ctx.pipelines.getOrCompileLang(ctx.dev, .msl, v1_msl, V1_ATTN_EPI_FN, try harness.servedMathModeForBaseName("tnx_attn_gate_mul_quant_prefill"));
+        const v1_pso = try harness.compileRuntimeMsl(ctx, v1_msl, V1_ATTN_EPI_FN, try harness.servedMathModeForBaseName("tnx_attn_gate_mul_quant_prefill"));
 
         const attn_out = try arena.allocTensor(&.{ 1, 16, 16, 256 }, .bfloat16);
         const q_proj = try arena.allocTensor(&.{ 16, 9856 }, .bfloat16);
@@ -692,7 +692,7 @@ fn verifyAttnPrefillQkvPrepQuant(
 ) !void {
     const v1_msl = try buildV1AttnQkvPrepQuantFastMsl(allocator);
     defer allocator.free(v1_msl);
-    const v1_pso = try ctx.pipelines.getOrCompileLang(ctx.dev, .msl, v1_msl, V1_QKV_PREP_FN, try harness.servedMathModeForBaseName("tnx_attn_prefill_qkv_prep_quant_fast"));
+    const v1_pso = try harness.compileRuntimeMsl(ctx, v1_msl, V1_QKV_PREP_FN, try harness.servedMathModeForBaseName("tnx_attn_prefill_qkv_prep_quant_fast"));
 
     const Shape3 = struct { s: u32, off: i32, joined: bool, kv_off: u32, calls: usize };
     const shapes: []const Shape3 = if (run_abba)
