@@ -296,6 +296,9 @@ const STACK_ALLOCA_BUDGETS = std.StaticStringMap(usize).initComptime(.{
     .{ "nax_int8_f5a_s3_frot_bf16_bf16_bm16", 1 },
     .{ "nax_int8_f5a_s8_i8sm_bf16_bm16", 1 },
     .{ "nax_int8_f5a_s18_q4aff_stg_bf16_bf16_bf16", 1 },
+    // DFlash2 sampled_select keeps the 4 verbatim-v1 `tid == 0` thread-local `[64]` sort/filter
+    // staging arrays (`ord`, `sv`, `sp_e`, `kept`) off threadgroup SRAM.
+    .{ "dflash2_sampled_select_bf16", 4 },
 });
 
 /// Optional exact LLVM IR alloca type pin (`= alloca <type>,`) for allowlisted shaders so a
