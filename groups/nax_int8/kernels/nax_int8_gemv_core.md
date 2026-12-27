@@ -56,7 +56,7 @@ Buffer slots are 0 `x_in`, 1 `w_q`, 2 `w_s`, 3 `y_out`. They are the same for al
 | `k_fold` | A fold with `fold_gemv(acc, d, ws)` | Same file |
 | `store` | A store hook with `store_gemv_elem(b, m, n_row, N, val)`, output BF16 or FP32 | Same file |
 
-The six rules check each slot at compile time. `makeGemvGraph` builds each of the 25 graphs in `GRAPHS`: 12 BF16 `m1..m12` (`BN=8`, `RPT=1`, `PAIR` only when `BM=1`), `fast1_m1_bf16` (`BN=16`, `RPT=2`), `fast1_m1..m6_f32` (`BN=16`, `RPT=2`) and `m7..m12_f32` (`BN=8`, `RPT=1`). The list of source units is `v2_kernel_units` in `build.zig`.
+The six rules check each slot at compile time. `makeGemvGraph` builds each of the 25 graphs in `GRAPHS`: 12 BF16 `m1..m12` (`BN=8`, `RPT=1`, `PAIR` only when `BM=1`), `fast1_m1_bf16` (`BN=16`, `RPT=2`), `fast1_m1..m6_f32` (`BN=16`, `RPT=2`) and `m7..m12_f32` (`BN=8`, `RPT=1`). `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

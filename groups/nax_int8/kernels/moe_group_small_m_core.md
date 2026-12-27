@@ -52,7 +52,7 @@ Buffer slots: 0 `inds`, 1 `active_exp`, 2 `exp_off`, 3 `num_active`, 4 `sorted_p
 | `in` epilogue | `SORT_DESC` and `sort_experts(tid, cnt, ex, s_cnt, s_ex)` | Same file |
 | `store` | `emit_active(b, u_idx, ex_id, p_base)`, `emit_totals(b, tot_u, max_u, tot_p)`, `emit_pair(b, wp, p)` | Same file |
 
-`MAP_SLOTS_GROUP_SMALL_M` in `src/graphs.zig` gives the slot contracts (U32 to U32, row segment). Defines come from `graphs.zig`: `TNX_SUPPORTED_EXPERTS = 256`, `TNX_ROUTE_SMALL_M_MAX_PAIRS = 1024`. The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_GROUP_SMALL_M` in `src/graphs.zig` gives the slot contracts (U32 to U32, row segment). Defines come from `graphs.zig`: `TNX_SUPPORTED_EXPERTS = 256`, `TNX_ROUTE_SMALL_M_MAX_PAIRS = 1024`. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

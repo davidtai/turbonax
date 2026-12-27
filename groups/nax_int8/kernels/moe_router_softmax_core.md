@@ -59,7 +59,7 @@ Neither graph declares scalar operands (`.operands = &.{}`), and the dispatchers
 | `in` epilogue | `HAS_GATE`, `compute_gate_partial`, `finalize_gate`, `apply` | Same file |
 | `store` | `store_topk(b, row, lane, myidx, w_bf)` and `store_gate(b, row, g_bf)` | Same file |
 
-`MAP_SLOTS_ROUTER_SOFTMAX` in `src/graphs.zig` gives the slot contracts: `in` returns FP32 from BF16 (or FP32), `store` returns BF16, both at row-segment granularity. The two graphs are declared directly, not through a helper; adding a third hook means adding a node and a graph there. The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_ROUTER_SOFTMAX` in `src/graphs.zig` gives the slot contracts: `in` returns FP32 from BF16 (or FP32), `store` returns BF16, both at row-segment granularity. The two graphs are declared directly, not through a helper; adding a third hook means adding a node and a graph there. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

@@ -53,7 +53,7 @@ Buffer slots are 0 `xq`, 1 `w_gu`, 2 `xs`, 3 `ws_gu`, 4 `act_q`, 5 `act_s`, 6 pa
 | `in` epilogue | A hook with `apply_sign_mask8<kMaxK>(k0, v0..v7)`, `fwht256_scaled(v0..v7, lane)` and `apply(v, ctx)`; the graph uses `Fwht256TransformHook` | `nax_int8_fwht256_transform_hook` in the same file; the hook is owned by `nax_int8/kernels/fwht256_row_core.qkh.hpp` |
 | `store` | A store with `store_q8_and_scale(b, out_row, g_inter, k0, m_rows, lane, q2, sv)` | `node_dense_s1_quant_store` and `MAP_SLOTS_DENSE_S1` in `groups/nax_int8/src/graphs.zig` |
 
-The slot contracts accept `in` types INT8 to FP32 or FP32 to FP32 and `store` FP32 to INT8, at row-segment granularity with the tile `m = 1, n = 2048, k = 2048` (`TILES_ROT_ROUTER_GATE`, reused by `graphs.zig`). The source unit list is `v2_kernel_units` in `build.zig`.
+The slot contracts accept `in` types INT8 to FP32 or FP32 to FP32 and `store` FP32 to INT8, at row-segment granularity with the tile `m = 1, n = 2048, k = 2048` (`TILES_ROT_ROUTER_GATE`, reused by `graphs.zig`). `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

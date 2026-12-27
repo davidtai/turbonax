@@ -67,7 +67,7 @@ The core uses `groups/common/mpp.metal`, which the generator prepends to the gen
 - `qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K/window refusals` in `groups/qsa/src/score_select.zig` (covers the score contract, `q_row_off` tiling bounds, and the select policies).
 - `qsa-1m: tiled encodeScoreI8 (q_row_off>0) + encodeSelectPacked 0-ULP parity and nb=262144 (1M)` in `tests/qsa_1m_context_gate.zig`.
 - `runQsaRow` (`.qsa_score_i8` branch) and mutant M5 (`QsaScoreI8NaxCore`, NAX FMA scale) in `tests/qsa_served_gate.zig`, reached through `gpu-parity: served-dispatch PR1 ...` and `gpu-abba: served-dispatch PR1 ...` in `tests/gpu_served_dispatch_gate.zig`.
-- Zero-overhead proof `qsa_score_i8_nax_nsg4_f16` (proof 10, `tools/turbonax_air_check.zig:599`): the AIR of the generated kernel must equal that of a direct kernel calling `QsaScoreI8NaxCore` with `QsaScoreI8Loader` and `QsaScoreHalfStore`, and a `+ 1.0f` mutant on the half store must differ. It runs as part of `zig build v2-test` and `zig build test` (`run_air_check` in `build.zig`).
+- Zero-overhead proof `qsa_score_i8_nax_nsg4_f16` (proof 10, `tools/turbonax_air_check.zig:756`): the AIR of the generated kernel must equal that of a direct kernel calling `QsaScoreI8NaxCore` with `QsaScoreI8Loader` and `QsaScoreHalfStore`, and a `+ 1.0f` mutant on the half store must differ. It runs as part of `zig build v2-test` and `zig build test` (`run_air_check` in `build.zig`).
 
 ## Limits
 

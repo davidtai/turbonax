@@ -98,7 +98,7 @@ Params: tiles, hist and scatter take `MoeGroupSmallMParams { total_pairs }`. Sca
 | `in` | For tiles and hist: `kE`, `kTopK`, `kBM`, `kNTG`. For scan: `kE`, `kBM`, `kNTG`. For scatter: `kE`, `kTopK`, `kNTG`. | `groups/nax_int8/src/graphs.zig` |
 | `store` | Empty marker; output buffers are declared by the node operands | Same file |
 
-`MAP_SLOTS_ROUTE_B256` in `src/graphs.zig` holds the U32 slot contracts. Defines from `graphs.zig`: `TNX_SUPPORTED_EXPERTS = 256`, `TNX_PREFILL_ROUTER_TOPK = 8`, `TNX_ROUTE_B256_BM = 64`, `TNX_ROUTE_B256_NTG = 16`. The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_ROUTE_B256` in `src/graphs.zig` holds the U32 slot contracts. Defines from `graphs.zig`: `TNX_SUPPORTED_EXPERTS = 256`, `TNX_PREFILL_ROUTER_TOPK = 8`, `TNX_ROUTE_B256_BM = 64`, `TNX_ROUTE_B256_NTG = 16`. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

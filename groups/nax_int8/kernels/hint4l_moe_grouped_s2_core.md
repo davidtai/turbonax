@@ -54,7 +54,7 @@ The graph declares no scalar operands and has no params binding (`assertZeroPara
 | `in` | A loader struct with `expert_u(b, z)`, `is_cold_offset` and `is_sorted_x` | Node declarations in `groups/nax_int8/src/graphs.zig` (`node_h4_grouped_s2_loader`, `node_h4_cold_s2_loader`) |
 | `store` | A store struct with `is_out_sorted` | Same file (`node_h4_grouped_s2_store`, `node_h4_cold_s2_store`) |
 
-`MAP_SLOTS_H4_GROUPED_S2` in `src/graphs.zig` gives the slot contracts: `in` and `store` are BF16 to BF16 at row-segment granularity with the tile `m = 1, n = 2048, k = 512` (`TILES_H4_GROUPED_S2`). In the cold form `Store::is_out_sorted` is true, so the output rows are written in sorted position order and hold two adjacent output columns per 32-bit store. The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_H4_GROUPED_S2` in `src/graphs.zig` gives the slot contracts: `in` and `store` are BF16 to BF16 at row-segment granularity with the tile `m = 1, n = 2048, k = 512` (`TILES_H4_GROUPED_S2`). In the cold form `Store::is_out_sorted` is true, so the output rows are written in sorted position order and hold two adjacent output columns per 32-bit store. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

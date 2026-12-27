@@ -64,7 +64,7 @@ Scalar parameters: the single-W and hint4l graphs take one `u32` `m_rows` (`MoeR
 | `in` epilogue | A weight hook: `uses_tgp_b`, `weight_base_for_expert`, `weight_type_ptr`, and for threadgroup staging `unpack_tile` | Same file |
 | `store` | A struct with `act_sw_ptr(b)` | Same file (`node_coop_s1_store`) |
 
-`MAP_SLOTS_COOP_S1` in `src/graphs.zig` gives the slot contracts: `in` is INT8 to INT8 and `store` BF16 to BF16 at row-segment granularity with tiles `m = 64, n = 64, k = 256` (`TILES_COOP_S1`). The weight hook and loader select the SMEM size in `smem_bytes()`: `14592` bytes for single-W/split-W, `14848` bytes for `ko32_f2`, and `18944` bytes for `ko64_f1`. The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_COOP_S1` in `src/graphs.zig` gives the slot contracts: `in` is INT8 to INT8 and `store` BF16 to BF16 at row-segment granularity with tiles `m = 64, n = 64, k = 256` (`TILES_COOP_S1`). The weight hook and loader select the SMEM size in `smem_bytes()`: `14592` bytes for single-W/split-W, `14848` bytes for `ko32_f2`, and `18944` bytes for `ko64_f1`. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

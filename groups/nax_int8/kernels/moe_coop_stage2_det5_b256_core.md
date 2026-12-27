@@ -67,7 +67,7 @@ Scalar parameters: one `u32` `total_pairs` (`MoeGroupSmallMParams` in `graphs.zi
 | `in` epilogue | A policy with `kBM`, `kBMIn`, `kSubN` and `typedef weight_t`; the weight hook provides `uses_tgp_b`, `kBK`, and for threadgroup staging `unpack_tile` | Same file |
 | `store` | A store with `y_atomic_ptr(b)` and `det5_atomic_scatter(b, y_ptr, fv, hover)` | Same file (`node_coop_s2_store`) |
 
-`MAP_SLOTS_COOP_S2` in `src/graphs.zig` gives the slot contracts: `in` INT8 to INT8 and `store` INT32 to INT32 at row-segment granularity with tiles `m = 32` and `m = 64`, `n = 128`, `k = 256` (`TILES_COOP_S2`). `smem_bytes()` picks the budget from the weight hook: `16768` bytes (`BM = 32`) or `17024` bytes (`BM = 64`) for int8 weights; `17920` or `18432` bytes for hint4l weights. The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_COOP_S2` in `src/graphs.zig` gives the slot contracts: `in` INT8 to INT8 and `store` INT32 to INT32 at row-segment granularity with tiles `m = 32` and `m = 64`, `n = 128`, `k = 256` (`TILES_COOP_S2`). `smem_bytes()` picks the budget from the weight hook: `16768` bytes (`BM = 32`) or `17024` bytes (`BM = 64`) for int8 weights; `17920` or `18432` bytes for hint4l weights. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 
