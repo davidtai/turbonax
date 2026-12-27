@@ -9,16 +9,16 @@ const std = @import("std");
 const dispatch_env = @import("../dispatch_env.zig");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
-const bf64 = @import("w8a8_block_f64.zig");
+const bf64 = @import("w8a8_block_f64");
 const host = @import("../host.zig");
 const arrays = @import("../arrays.zig");
 const hint8_gemv = @import("hint8_gemv.zig");
 const hint8_moe = @import("hint8_moe.zig");
-const SIGN_LUT_HEADER = @import("sign_lut.zig").SIGN_LUT_HEADER;
+const SIGN_LUT_HEADER = @import("sign_lut").SIGN_LUT_HEADER;
 const H4L_LUT_HEADER = @embedFile("../hint4l/lut.metal");
 
 pub const FUSED_SRC = @embedFile("hint8_moe_fused.metal");
-pub const MPP_HEADER = @embedFile("../mpp.metal");
+pub const MPP_HEADER = @embedFile("mpp_metal");
 
 pub const QuantI8 = struct {
     q: mlx.mlx_array,

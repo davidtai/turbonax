@@ -9,14 +9,14 @@ const std = @import("std");
 const dispatch_env = @import("../dispatch_env.zig");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
-const bf64 = @import("../w8a8/w8a8_block_f64.zig");
+const bf64 = @import("w8a8_block_f64");
 const host = @import("../host.zig");
 const arrays = @import("../arrays.zig");
 const hint8_gemv = @import("../w8a8/hint8_gemv.zig");
-const SIGN_LUT_HEADER = @import("../w8a8/sign_lut.zig").SIGN_LUT_HEADER;
+const SIGN_LUT_HEADER = @import("sign_lut").SIGN_LUT_HEADER;
 
 pub const SOURCE = @embedFile("hc.metal");
-pub const MPP_HEADER = @embedFile("../mpp.metal");
+pub const MPP_HEADER = @embedFile("mpp_metal");
 
 var g_hc_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 const NormRotCfgKey = struct { m_rows: c_int, hc: c_int, hidden: c_int, with_write: bool, with_inj: bool, eps_bits: u32, rot_dt: mlx.mlx_dtype, par_stream: bool };
