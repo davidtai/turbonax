@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const nax_bf16 = @import("turbonax_nax_bf16");
 const harness = @import("gpu_gate_harness.zig");
 
@@ -89,8 +90,8 @@ fn assertBf16AltSentinelEqual(v1: harness.GuardedTensor, v2: harness.GuardedTens
 
 // ── Stock MLX 0.33.0 Reference Arm (`qs.metal_units`, `.mlx_safe`) ──
 
-const StockSplitKAccumParams = if (@hasDecl(qs.mlx_nax_gemm, "QsMlxSplitKAccumParams"))
-    qs.mlx_nax_gemm.QsMlxSplitKAccumParams
+const StockSplitKAccumParams = if (@hasDecl(qs_ops.mlx_nax_gemm, "QsMlxSplitKAccumParams"))
+    qs_ops.mlx_nax_gemm.QsMlxSplitKAccumParams
 else
     extern struct {
         k_partitions: i32,
@@ -842,7 +843,7 @@ fn runDqThinParityCase(ctx: *qs.Context, label: []const u8, fmt: AffineFormat, m
         var enc = try cb.beginCompute();
         try encodeStockDequantWithPso(&enc, dq_pso, fmt, w_q.t, w_s.t, w_b.t, dq_ref.t, n, k);
         enc.memoryBarrierBuffers();
-        try qs.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, x.t, dq_ref.t, y_v1.t, null, true, .mlx);
+        try qs_ops.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, x.t, dq_ref.t, y_v1.t, null, true, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
     }

@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const hc = @import("turbonax_hc");
 const nax_bf16 = @import("turbonax_nax_bf16");
 const ref = @import("hc_affine_q8g64_mlx_ref.zig");
@@ -201,44 +202,44 @@ fn encodeUnfusedBaseline(
     const h_next_3d = try viewSlice(h_next, &.{ mi, 4, 2048 }, .bfloat16);
     const br_3d = try viewSlice(prev_out, &.{ mi, 1, 2048 }, .bfloat16);
     const inj_3d = try viewSlice(prev_inj, &.{ mi, 4, 1 }, .bfloat16);
-    try qs.ops.elemwiseBroadcast(dev, cache, enc, br_3d, inj_3d, add4, .mul);
+    try qs_ops.ops.elemwiseBroadcast(dev, cache, enc, br_3d, inj_3d, add4, .mul);
     enc.memoryBarrierBuffers();
-    try qs.ops.elemwiseBf16(dev, cache, enc, h_in_3d, add4, h_next_3d, .add);
+    try qs_ops.ops.elemwiseBf16(dev, cache, enc, h_in_3d, add4, h_next_3d, .add);
     enc.memoryBarrierBuffers();
 
     // 2. Per-stream RMSNorm + scale by (1 + norm_w) (2 dispatches)
     const h_2d = try viewSlice(h_next, &.{ mi * 4, 2048 }, .bfloat16);
     const n4u_2d = try viewSlice(n4_unit, &.{ mi * 4, 2048 }, .bfloat16);
-    try qs.ops.rmsNorm(dev, cache, enc, h_2d, null, n4u_2d, ref.EPS_F32, .mlx);
+    try qs_ops.ops.rmsNorm(dev, cache, enc, h_2d, null, n4u_2d, ref.EPS_F32, .mlx);
     enc.memoryBarrierBuffers();
     const norm_3d = try viewSlice(sc.norm_plus1, &.{ 1, 4, 2048 }, .bfloat16);
-    try qs.ops.elemwiseBroadcast(dev, cache, enc, n4_unit, norm_3d, n4, .mul);
+    try qs_ops.ops.elemwiseBroadcast(dev, cache, enc, n4_unit, norm_3d, n4, .mul);
     enc.memoryBarrierBuffers();
 
     // 3. down = silu(n4 @ W_down^T) (2 dispatches)
     const n_flat = try viewSlice(n4, &.{ mi, 8192 }, .bfloat16);
     _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&dev, cache, enc, fmt, n_flat, down_w, sc.down_s_scaled, sc.down_b_scaled, down, sc.splitk_scratch);
     enc.memoryBarrierBuffers();
-    try qs.ops.elemwiseBf16(dev, cache, enc, down, ones_lr, act, .silu_mul);
+    try qs_ops.ops.elemwiseBf16(dev, cache, enc, down, ones_lr, act, .silu_mul);
     enc.memoryBarrierBuffers();
 
     // 4. up -> sigmoid -> mul -> mean (4 dispatches)
     _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&dev, cache, enc, fmt, act, up_w, up_s, up_b, up, sc.splitk_scratch);
     enc.memoryBarrierBuffers();
     const up_3d = try viewSlice(up, &.{ mi, 4, 2048 }, .bfloat16);
-    try qs.ops.sigmoid(dev, cache, enc, up_3d, mix, .mlx);
+    try qs_ops.ops.sigmoid(dev, cache, enc, up_3d, mix, .mlx);
     enc.memoryBarrierBuffers();
-    try qs.ops.elemwiseBf16(dev, cache, enc, mix, n4, prod, .mul);
+    try qs_ops.ops.elemwiseBf16(dev, cache, enc, mix, n4, prod, .mul);
     enc.memoryBarrierBuffers();
-    try qs.ops.reduceAxis(dev, cache, enc, prod, mixed_out, 1, .mean, .mlx);
+    try qs_ops.ops.reduceAxis(dev, cache, enc, prod, mixed_out, 1, .mean, .mlx);
     enc.memoryBarrierBuffers();
 
     // 5. inj = 2 * sigmoid(n4 @ W_inj^T) (3 dispatches)
     _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&dev, cache, enc, fmt, n_flat, inj_w, sc.inj_s_scaled, sc.inj_b_scaled, raw_inj, sc.splitk_scratch);
     enc.memoryBarrierBuffers();
-    try qs.ops.sigmoid(dev, cache, enc, raw_inj, sig_inj, .mlx);
+    try qs_ops.ops.sigmoid(dev, cache, enc, raw_inj, sig_inj, .mlx);
     enc.memoryBarrierBuffers();
-    try qs.ops.elemwiseBroadcast(dev, cache, enc, sig_inj, sc.two_s, inj_out, .mul);
+    try qs_ops.ops.elemwiseBroadcast(dev, cache, enc, sig_inj, sc.two_s, inj_out, .mul);
     enc.memoryBarrierBuffers();
 }
 

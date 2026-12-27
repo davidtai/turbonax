@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const graphs = @import("graphs.zig");
 const affine_dequant = @import("affine_dequant.zig");
 
@@ -126,8 +127,8 @@ pub const splitk_accum_bundle: qs.KernelBundle = .{
     .math_mode = .mlx_safe,
 };
 
-const StockSplitKAccumParams = if (@hasDecl(qs.mlx_nax_gemm, "QsMlxSplitKAccumParams"))
-    qs.mlx_nax_gemm.QsMlxSplitKAccumParams
+const StockSplitKAccumParams = if (@hasDecl(qs_ops.mlx_nax_gemm, "QsMlxSplitKAccumParams"))
+    qs_ops.mlx_nax_gemm.QsMlxSplitKAccumParams
 else
     extern struct {
         k_partitions: i32,
@@ -360,8 +361,8 @@ pub fn allServedBundles() []const qs.KernelBundle {
             BUNDLES_Q4_G32.qmv_wide[2].?,
             BUNDLES_Q4_G32.qmv_nax,
             splitk_accum_bundle,
-            qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.THIN_SOURCE, "qs_mlx_gemm_thin_nax_nt_sn2_bf16", .mlx, .native),
-            qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.THIN_SOURCE, "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16", .mlx, .native),
+            qs_ops.mlx_nax_gemm.bundle(qs_ops.mlx_nax_gemm.THIN_SOURCE, "qs_mlx_gemm_thin_nax_nt_sn2_bf16", .mlx, .native),
+            qs_ops.mlx_nax_gemm.bundle(qs_ops.mlx_nax_gemm.THIN_SOURCE, "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16", .mlx, .native),
         };
     };
     return &S.list;
@@ -640,7 +641,7 @@ pub fn planAffineMatmul(
     // `bf16GemmMlxNax`.
     if (fmt.bits == 8 and (fmt.group_size == 64 or fmt.group_size == 128) and
         m >= DQ_THIN_MIN_M and n <= DQ_THIN_MAX_N and (w_offset % 16) == 0 and
-        qs.mlx_nax_gemm.selectKind(m, n, k, true) == .thin)
+        qs_ops.mlx_nax_gemm.selectKind(m, n, k, true) == .thin)
     {
         const w_elems = std.math.mul(usize, @as(usize, n), @as(usize, k)) catch return error.InvalidShape;
         const scratch_bytes = std.math.mul(usize, w_elems, 2) catch return error.InvalidShape;
@@ -977,7 +978,7 @@ pub fn encodeAffineMatmul(
         w_bf16.owner = sc.owner;
         _ = try affine_dequant.encodeAffineDequantWithPso(enc, pso, plan.format, w_q, w_scales, w_biases, w_bf16);
         enc.memoryBarrierBuffers();
-        try qs.mlx_nax_gemm.bf16GemmMlxNax(dev.*, pipelines, enc, x, w_bf16, y, null, true, .mlx);
+        try qs_ops.mlx_nax_gemm.bf16GemmMlxNax(dev.*, pipelines, enc, x, w_bf16, y, null, true, .mlx);
         return plan;
     }
     const accum_pso: ?qs.Pipeline = if (plan.accum_bundle) |ab| try qs.precompiled_catalog.compileUnitBundle(pipelines, dev.*, ab) else null;

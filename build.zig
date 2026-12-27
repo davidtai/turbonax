@@ -186,6 +186,7 @@ pub fn build(b: *std.Build) void {
     const qs_mod = qs_dep.module("quicksilver");
     const qmlx_mod = qs_dep.module("quickmlx");
     const fusion_mod = qs_dep.module("quickgroup_fusion");
+    const ops_host_mod = qs_dep.module("quickgroup_ops_host");
 
     const host_target = b.graph.host;
     // Build turbonax-fusion-gen and its graph modules in debug mode: it runs once for <1s,
@@ -412,6 +413,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
@@ -1073,6 +1075,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_hc", .module = hc_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
@@ -1108,6 +1111,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_hc", .module = hc_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
@@ -1143,6 +1147,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
@@ -1416,6 +1421,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
@@ -1492,6 +1498,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
@@ -1763,6 +1770,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
         },
@@ -1873,6 +1881,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
@@ -2189,6 +2198,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
@@ -2289,6 +2299,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
@@ -2564,6 +2575,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
             .{ .name = "turbonax_dflash2", .module = dflash2_mod },
