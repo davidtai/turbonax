@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
 const graphs = @import("graphs.zig");
 const common = @import("common.zig");
@@ -113,7 +114,52 @@ pub const HC_SILU_QUANT_RF_PART_CONTRACT: op_contract.OpContract(HcSiluQuantArg,
     .dims = validateHcSiluQuantDims,
 };
 
-pub fn encodeHcSiluQuantRfPart(
+fn bundleFor(with_inj: bool) qs.KernelBundle {
+    return if (with_inj) .{
+        .fn_name_z = fusion_gen.hc_silu_quant_rf_part_inj_f16_metal_fn,
+        .msl_source = fusion_gen.hc_silu_quant_rf_part_inj_f16_metal_msl,
+        .math_mode = fusion_gen.hc_silu_quant_rf_part_inj_f16_metal_math_mode,
+    } else .{
+        .fn_name_z = fusion_gen.hc_silu_quant_rf_part_f16_metal_fn,
+        .msl_source = fusion_gen.hc_silu_quant_rf_part_f16_metal_msl,
+        .math_mode = fusion_gen.hc_silu_quant_rf_part_f16_metal_math_mode,
+    };
+}
+
+pub fn buildHcSiluQuantRfPartFnConstants(sk_cnt: u32) qs.Error!qs.FnConstants {
+    comptime {
+        for ([_]fusion.tree.Root{
+            graphs.graph_hc_silu_quant_rf_part_f16.single,
+            graphs.graph_hc_silu_quant_rf_part_inj_f16.single,
+        }) |r| {
+            if (fusion.params.fnConstSlot(r, "sk_cnt") != 0) {
+                @compileError("HcSiluQuantRfPartCore fn_const_params slot mismatch");
+            }
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(graphs.graph_hc_silu_quant_rf_part_f16.single, "sk_cnt", &fc, sk_cnt);
+    return fc;
+}
+
+/// Pre-compiles and caches the `sk_cnt`-specialized `HcSiluQuantRfPartCore` pipeline.
+pub fn prewarmHcSiluQuantRfPartFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    with_inj: bool,
+    sk_cnt: u32,
+) common.DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (sk_cnt == 0) return error.InvalidShape;
+    const bundle = bundleFor(with_inj);
+    const fc = try buildHcSiluQuantRfPartFnConstants(sk_cnt);
+    const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < TG_THREADS) return error.OccupancyFloorFailed;
+    return pso;
+}
+
+fn encodeHcSiluQuantRfPartImpl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -129,16 +175,44 @@ pub fn encodeHcSiluQuantRfPart(
     });
     const v = try op_contract.validate(&HC_SILU_QUANT_RF_PART_CONTRACT, .metal, &facts, {});
     const d = v.dims;
-    const bundle: qs.KernelBundle = if (d.with_inj) .{
-        .fn_name_z = fusion_gen.hc_silu_quant_rf_part_inj_f16_metal_fn,
-        .msl_source = fusion_gen.hc_silu_quant_rf_part_inj_f16_metal_msl,
-        .math_mode = fusion_gen.hc_silu_quant_rf_part_inj_f16_metal_math_mode,
-    } else .{
-        .fn_name_z = fusion_gen.hc_silu_quant_rf_part_f16_metal_fn,
-        .msl_source = fusion_gen.hc_silu_quant_rf_part_f16_metal_msl,
-        .math_mode = fusion_gen.hc_silu_quant_rf_part_f16_metal_math_mode,
+    const bundle = bundleFor(d.with_inj);
+    const p: graphs.HcSiluQuantRfPartParams = .{ .m_rows = d.m_rows, .sk_cnt = d.sk_cnt };
+    const grid: [3]u32 = .{ common.ceilDiv(d.m_rows, 4), 1, 1 };
+    const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
+
+    const pso = if (d.with_inj) blk: {
+        const root = graphs.graph_hc_silu_quant_rf_part_inj_f16.single;
+        const pso_sel = if (comptime require_fc) fc_blk: {
+            const fc = try buildHcSiluQuantRfPartFnConstants(d.sk_cnt);
+            break :fc_blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
+        } else rt_blk: {
+            const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+            try enc.bindPipeline(v.ticket(), pso_rt);
+            try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime common.paramsSlot(root));
+            break :rt_blk pso_rt;
+        };
+        try enc.setTensorReadOnly(spec.down_part, comptime common.bufSlot(root, "down_part"));
+        try enc.setTensorReadOnly(spec.inj_part.?, comptime common.bufSlot(root, "inj_part"));
+        try enc.setTensor(spec.act_q, comptime common.bufSlot(root, "act_q"));
+        try enc.setTensor(spec.act_s, comptime common.bufSlot(root, "act_s"));
+        try enc.setTensor(spec.inj.?, comptime common.bufSlot(root, "inj"));
+        break :blk pso_sel;
+    } else blk: {
+        const root = graphs.graph_hc_silu_quant_rf_part_f16.single;
+        const pso_sel = if (comptime require_fc) fc_blk: {
+            const fc = try buildHcSiluQuantRfPartFnConstants(d.sk_cnt);
+            break :fc_blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), bundle, &fc, &p);
+        } else rt_blk: {
+            const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+            try enc.bindPipeline(v.ticket(), pso_rt);
+            try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime common.paramsSlot(root));
+            break :rt_blk pso_rt;
+        };
+        try enc.setTensorReadOnly(spec.down_part, comptime common.bufSlot(root, "down_part"));
+        try enc.setTensor(spec.act_q, comptime common.bufSlot(root, "act_q"));
+        try enc.setTensor(spec.act_s, comptime common.bufSlot(root, "act_s"));
+        break :blk pso_sel;
     };
-    const pso = try cache.getOrCompileBundle(dev, bundle);
     const metrics: common.PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
@@ -146,27 +220,6 @@ pub fn encodeHcSiluQuantRfPart(
     };
     if (metrics.thread_execution_width != SIMD_WIDTH) return error.OccupancyFloorFailed;
     if (metrics.max_total_threads_per_threadgroup < TG_THREADS) return error.OccupancyFloorFailed;
-
-    const p: graphs.HcSiluQuantRfPartParams = .{ .m_rows = d.m_rows, .sk_cnt = d.sk_cnt };
-    const grid: [3]u32 = .{ common.ceilDiv(d.m_rows, 4), 1, 1 };
-    const tg: [3]u32 = .{ TG_THREADS, 1, 1 };
-
-    try enc.bindPipeline(v.ticket(), pso);
-    if (d.with_inj) {
-        const root = graphs.graph_hc_silu_quant_rf_part_inj_f16.single;
-        try enc.setTensorReadOnly(spec.down_part, comptime common.bufSlot(root, "down_part"));
-        try enc.setTensorReadOnly(spec.inj_part.?, comptime common.bufSlot(root, "inj_part"));
-        try enc.setTensor(spec.act_q, comptime common.bufSlot(root, "act_q"));
-        try enc.setTensor(spec.act_s, comptime common.bufSlot(root, "act_s"));
-        try enc.setTensor(spec.inj.?, comptime common.bufSlot(root, "inj"));
-        try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime common.paramsSlot(root));
-    } else {
-        const root = graphs.graph_hc_silu_quant_rf_part_f16.single;
-        try enc.setTensorReadOnly(spec.down_part, comptime common.bufSlot(root, "down_part"));
-        try enc.setTensor(spec.act_q, comptime common.bufSlot(root, "act_q"));
-        try enc.setTensor(spec.act_s, comptime common.bufSlot(root, "act_s"));
-        try enc.setBytes(&p, @sizeOf(@TypeOf(p)), comptime common.paramsSlot(root));
-    }
     try enc.launchThreadgroups(v.ticket(), grid, tg);
 
     return .{
@@ -175,6 +228,25 @@ pub fn encodeHcSiluQuantRfPart(
         .tg = tg,
         .metrics = metrics,
     };
+}
+
+pub fn encodeHcSiluQuantRfPart(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: HcSiluQuantRfPartSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeHcSiluQuantRfPartImpl(false, dev, cache, enc, spec);
+}
+
+/// Encodes `sk_cnt`-specialized `HcSiluQuantRfPartCore` (`requireBundleFc` fail-closed).
+pub fn encodeHcSiluQuantRfPartFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: HcSiluQuantRfPartSpec,
+) common.DispatchError!common.DispatchResult {
+    return encodeHcSiluQuantRfPartImpl(true, dev, cache, enc, spec);
 }
 
 test "hc silu_quant_rf_part contract: validates inj/no_inj and rejects sk mismatch" {

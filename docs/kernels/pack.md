@@ -14,10 +14,10 @@ write and read the `hint8-rf` pack, a model release whose converted tensors are 
 The converters read a packed source row, rebuild its f32 values by the formulas of
 [HINT8, "Retrofit sources"](../formats/hint8.md#retrofit-sources), multiply by the splitmix64 signs, run the radix-2
 Hadamard transform, and quantize with the `F` rule, all in one pass with no dequantized copy in device memory.
-`convertBank` takes an expert bank [E, N, K] in NVFP4, MXFP8 or 8-bit affine, one SIMD group per row. `convertLinear`
+`encodeConvertBank` takes an expert bank [E, N, K] in NVFP4, MXFP8 or 8-bit affine, one SIMD group per row. `encodeConvertLinear`
 takes a linear [N, K] in 8-bit affine or MXFP8 and writes `I8-H<h>-RF` or the HINT8 block format. The source values
 are exact in f32 for NVFP4 and MXFP8, and need one rounding for 8-bit affine with 16-bit scales. So the converters'
-codes and scales equal the host reference `pack/retrofit.zig` `reference` bit for bit.
+codes and scales equal the host reference `tests/ref/retrofit.zig` `reference` bit for bit.
 
 The pack modules are MLX-free. `pack.rf` is the reader: it parses the `hint8_quant` marker in `config.json`, gives the
 h of each tensor by the longest name suffix that matches at a `.` boundary, and decides from dtypes and shapes alone
@@ -55,18 +55,17 @@ reproducible.
 
 | Test | What it checks |
 |---|---|
-| `gpu-nax: hint8_convert: ...` (`src/tests.zig`) | `convertBank` on NVFP4, MXFP8 and 8-bit affine banks at h 256 and 64, and `convertLinear` on 8-bit affine and MXFP8 linears, give the reference's codes and scales bit for bit; a bank against the wrong h fails; the refusals. |
-| `zig build test` (`src/pack_test.zig`) | The reader's refusals; a small source written as a pack and read back; the `I8-H256-RF` and `I8-H64-RF` test vectors and their digest against the retrofit reference. |
+| `zig build gpu-hint8-convert-parity` (`tests/gpu_hint8_convert_gate.zig`) | `encodeConvertBank` on NVFP4, MXFP8 and 8-bit affine banks at h 256 and 64, and `encodeConvertLinear` on 8-bit affine and MXFP8 linears, match `tests/ref/retrofit.zig` and the frozen v1 shaders bit for bit; a bank against the wrong h fails; the refusals. |
+| `zig build test` (`turbonax-pack-test`, `groups/quant/src/pack/`) | The reader's refusals; a small source written as a pack and read back; the `I8-H256-RF` and `I8-H64-RF` test vectors and their digest against the retrofit reference. |
 
-No test in the repository runs the converters on a real model layer. `suite.retrofitDiff` lets a consumer do it.
+No test in the repository runs the converters on a real model layer; a consumer can check one real layer against `tests/ref/retrofit.zig` (`reference`).
 
 ## Entry points
 
 | Function | Location |
 |---|---|
-| `hint8_convert.convertBank`, `.refusalBank` | [`src/w8a8/hint8_convert.zig`](../../src/w8a8/hint8_convert.zig) |
-| `hint8_convert.convertLinear`, `.linearFormat` | [`src/w8a8/hint8_convert.zig`](../../src/w8a8/hint8_convert.zig) |
-| `pack.rf.parse`, `.check` | [`src/pack/rf.zig`](../../src/pack/rf.zig) |
-| `pack.writer.Writer.init`, `.replaceLinear`, `.addShard`, `.finish` | [`src/pack/writer.zig`](../../src/pack/writer.zig) |
-| `pack.retrofit.reference` | [`src/pack/retrofit.zig`](../../src/pack/retrofit.zig) |
-| `suite.retrofitDiff` | [`src/suite.zig`](../../src/suite.zig) |
+| `hint8_convert.encodeConvertBank` | [`groups/quant/src/hint8_convert.zig`](../../groups/quant/src/hint8_convert.zig) |
+| `hint8_convert.encodeConvertLinear`, `.linearFormat` | [`groups/quant/src/hint8_convert.zig`](../../groups/quant/src/hint8_convert.zig) |
+| `pack.rf.parse`, `.check` | [`groups/quant/src/pack/rf.zig`](../../groups/quant/src/pack/rf.zig) |
+| `pack.writer.Writer.init`, `.replaceLinear`, `.addShard`, `.finish` | [`groups/quant/src/pack/writer.zig`](../../groups/quant/src/pack/writer.zig) |
+| `retrofit.reference` | [`tests/ref/retrofit.zig`](../../tests/ref/retrofit.zig) |

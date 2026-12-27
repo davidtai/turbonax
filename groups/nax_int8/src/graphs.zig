@@ -179,6 +179,7 @@ const generic_graphs = @import("generic_graphs.zig");
 const w8a16_graphs = @import("w8a16_graphs.zig");
 pub const legacy_moe_graphs = @import("legacy_moe_graphs.zig");
 const f5a_graphs = @import("f5a_graphs.zig");
+const f5b_graphs = @import("f5b_graphs.zig");
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
@@ -5386,8 +5387,8 @@ const EXTRA_GRAPHS = [_]ExtraGraphSpec{
     .{ .graph = graph_nax_int8_q2_top32_rerank_blk_nolse_k16_bf16 },
 };
 
-pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len]GraphEntry = blk: {
-    var entries: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len]GraphEntry = undefined;
+pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len + f5b_graphs.GRAPHS.len]GraphEntry = blk: {
+    var entries: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.len + w8a16_graphs.GRAPHS.len + legacy_moe_graphs.GRAPHS.len + f5a_graphs.GRAPHS.len + f5b_graphs.GRAPHS.len]GraphEntry = undefined;
     var idx: usize = 0;
     // 1..12: small/medium-N BF16 (`BM=1` fast3 PAIR=true, `BM=2..12` nsg4 RPT=1)
     for (0..MAX_COMPILED_BM) |i| {
@@ -5475,6 +5476,15 @@ pub const GRAPHS: [TOTAL_GEMV_GRAPHS + EXTRA_GRAPHS.len + generic_graphs.GRAPHS.
         };
         idx += 1;
     }
+    for (f5b_graphs.GRAPHS) |fg| {
+        entries[idx] = .{
+            .graph = fg.graph,
+            .gemv_tile = null,
+            .served_base_name = null,
+            .unserved_math_mode = fg.unserved_math_mode,
+        };
+        idx += 1;
+    }
     if (idx != entries.len) @compileError("GRAPHS entry count mismatch");
     break :blk entries;
 };
@@ -5522,6 +5532,10 @@ comptime {
         }
         const expected_size: usize = if (std.mem.startsWith(u8, rid, "nax_int8_f5a_moe_coop_"))
             @sizeOf(f5a_graphs.F5aXsRowsParams)
+        else if (std.mem.startsWith(u8, rid, "nax_int8_f5b_s15_"))
+            @sizeOf(f5b_graphs.F5bMRowsSoftcapParams)
+        else if (std.mem.startsWith(u8, rid, "nax_int8_f5b_"))
+            @sizeOf(f5b_graphs.F5bSoftcapParams)
         else if (std.mem.eql(u8, rid, "nax_int8_moe_coop_stage1_direct_b256_splitw_bf16"))
             @sizeOf(MoeCoopStage1SplitWParams)
         else if (std.mem.eql(u8, rid, "nax_int8_hint8_to_q2_g64"))

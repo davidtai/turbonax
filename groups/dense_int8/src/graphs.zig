@@ -761,6 +761,8 @@ pub const graph_dense_splitk_reduce_i32_scale_bf16 = makeSplitKReduceGraph("dens
 pub const graph_dense_splitk_reduce_i32_scale_f16 = makeSplitKReduceGraph("dense_splitk_reduce_i32_scale_f16", VT_I32, &node_splitk_part_i32_loader, &node_splitk_i32_scale_f16_store, SPLITK_REDUCE_I32_SLOTS);
 pub const graph_dense_splitk_reduce_i32_scale_f32 = makeSplitKReduceGraph("dense_splitk_reduce_i32_scale_f32", VT_I32, &node_splitk_part_i32_loader, &node_splitk_i32_scale_f32_store, SPLITK_REDUCE_I32_SLOTS);
 
+pub const rf_graphs = @import("rf_graphs.zig");
+
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dense_i8_fold_128x64_sg8_s3_k512_bf16 },
     .{ .graph = graph_dense_i8_fold_128x64_sg8_s3_k2048_bf16 },
@@ -795,9 +797,9 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dense_splitk_reduce_i32_scale_bf16 },
     .{ .graph = graph_dense_splitk_reduce_i32_scale_f16 },
     .{ .graph = graph_dense_splitk_reduce_i32_scale_f32 },
-};
+} ++ rf_graphs.GRAPHS;
 
-test "dense_int8/graphs: all 33 graphs validate comptime ABI layout" {
+test "dense_int8/graphs: all 49 graphs validate comptime ABI layout" {
     @setEvalBranchQuota(200_000);
     inline for (GRAPHS) |entry| {
         const root = entry.graph.single;
@@ -809,6 +811,8 @@ test "dense_int8/graphs: all 33 graphs validate comptime ABI layout" {
             3
         else if (std.mem.startsWith(u8, rid, "dense_splitk_reduce_f32_"))
             2
+        else if (std.mem.startsWith(u8, rid, "dense_gemm_bf16_") or std.mem.endsWith(u8, rid, "_sp"))
+            3
         else
             5;
         try std.testing.expectEqual(expected_slot, abi.params_buffer_index);

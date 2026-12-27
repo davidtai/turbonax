@@ -76,5 +76,5 @@ GEMM's own launch (section 6).
 | `gemmI8NarrowB256F` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
 | `gemvI8B256SmallM` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
 | `gemmI8NarrowFused` | [`src/w8a8/hint8_decode.zig`](../../src/w8a8/hint8_decode.zig) |
-| `quantizeActSmallMOracle`, `foldNarrowRowMajor` | [`src/w8a8/w8a8_block_f64.zig`](../../src/w8a8/w8a8_block_f64.zig) |
+| `quantizeActSmallMOracle`, `foldNarrowRowMajor` | [`tests/ref/w8a8_block_f64.zig`](../../tests/ref/w8a8_block_f64.zig) |
 | Kernel text | [`src/w8a8/hint8_nax_narrow.metal`](../../src/w8a8/hint8_nax_narrow.metal), [`src/w8a8/hint8_decode_narrow.metal`](../../src/w8a8/hint8_decode_narrow.metal) |

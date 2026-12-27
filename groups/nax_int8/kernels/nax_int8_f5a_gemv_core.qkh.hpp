@@ -64,7 +64,6 @@ QS_DEF_H8_F5A_GEMV_LOADER(H8GemvExtF32Bm1Loader, 1, 1, false, false)
 QS_DEF_H8_F5A_GEMV_LOADER(H8GemvExtF32Bm16Loader, 1, 16, false, false)
 QS_DEF_H8_F5A_GEMV_LOADER(H8GemvM3Bf16Bm1Loader, 0, 1, true, false)
 QS_DEF_H8_F5A_GEMV_LOADER(H8GemvM3Bf16Bm16Loader, 0, 16, true, false)
-QS_DEF_H8_F5A_GEMV_LOADER(H8GemvSmemXBf16Bm1Loader, 0, 1, false, true)
 QS_DEF_H8_F5A_GEMV_LOADER(H8GemvSmemXBf16Bm8Loader, 0, 8, false, true)
 #undef QS_DEF_H8_F5A_GEMV_LOADER
 

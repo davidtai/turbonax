@@ -151,10 +151,10 @@ the blocks into NSG contiguous slices, folds each slice from `+0.0f` in order, t
 
 ## Retrofit sources
 
-The retrofit converters (`hint8_convert.convertBank` and `convertLinear`) quantize a weight that is already packed in
+The retrofit converters (`groups/quant/src/hint8_convert.zig`: `encodeConvertBank` and `encodeConvertLinear`) quantize a weight that is already packed in
 another format. Each converter first makes the row's f32 values by one of the formulas below. Then it applies the steps
 of "Numerics" (the `H<h>` rotation and the `F` quantizer, side w). Its codes and scales are therefore the oracle's codes
-and scales of those f32 values (`pack/retrofit.zig` `reference`).
+and scales of those f32 values (`tests/ref/retrofit.zig` `reference`).
 
 | Source | Packed row | x[k] in f32 |
 |---|---|---|

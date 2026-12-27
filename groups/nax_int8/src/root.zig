@@ -24,6 +24,8 @@ pub const legacy_moe = @import("legacy_moe.zig");
 pub const f5a_graphs = @import("f5a_graphs.zig");
 pub const f5a_rules = @import("f5a_rules.zig");
 pub const f5a_dispatch = @import("f5a_dispatch.zig");
+pub const f5b_graphs = @import("f5b_graphs.zig");
+pub const f5b_dispatch = @import("f5b_dispatch.zig");
 
 pub const encodeGemv = dispatch.encodeGemv;
 pub const encodeGemvFc = dispatch.encodeGemvFc;
@@ -176,4 +178,6 @@ test {
     _ = f5a_graphs;
     _ = f5a_rules;
     _ = f5a_dispatch;
+    _ = f5b_graphs;
+    _ = f5b_dispatch;
 }

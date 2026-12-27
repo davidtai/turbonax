@@ -26,11 +26,11 @@
             .lazy = true,
         },
         // Pinned Quicksilver runtime, op_contract (CBC), quickgroup_fusion DAG compiler,
-        // single-owner `qs_nonfinite.h` / `qs_nonfinite_lint` (#1749), Batches 28-40 (5c5d0417) and the int8 scale
-        // helpers (#1944). TEMPORARY: the head of #1944; must become its merge commit before this lands.
+        // single-owner `qs_nonfinite.h` / `qs_nonfinite_lint` (#1749), Batches 28-41 (1ba9d4ff) with the int8 scale
+        // helpers (#1944).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#0dbd51683e11361499ad5137fe33013599314445",
-            .hash = "quicksilver-0.1.0-v3PSMxgK0ALSICRlu6nn7Ak0vZQNrVCxu8wD-E1VeTr8",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#1ba9d4ffaf8955fcb8f2413dfec87e16fa5e8de2",
+            .hash = "quicksilver-0.1.0-v3PSM2Sq1AJeHhPzlIsDX5d_Vk3S19EFFGQYrQXqfE_l",
         },
     },
 }

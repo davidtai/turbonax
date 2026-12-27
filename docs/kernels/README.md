@@ -64,11 +64,11 @@ Use the wrapper's shape checks to distinguish a small-M SIMD product from a tens
 
 Follow a pair from token order into expert order and back. The reduction must apply the routing score once and include the shared contribution once.
 
-[Routed and shared experts guide](hint8-moe.md) · [hint8_moe.zig](../../src/w8a8/hint8_moe.zig) · [hint8_moe_fused.zig](../../src/w8a8/hint8_moe_fused.zig) · [bf16_moe.zig](../../src/w8a8/bf16_moe.zig)
+[Routed and shared experts guide](hint8-moe.md) · [hint8_moe.zig](../../src/w8a8/hint8_moe.zig) · [hint8_moe_fused.zig](../../src/w8a8/hint8_moe_fused.zig) · [bf16_moe_decode.zig](../../groups/nax_bf16/src/bf16_moe_decode.zig)
 
-| Metal source | Responsibility |
+| Kernel source | Responsibility |
 |---|---|
-| [`hint8_moe.metal`](../../src/w8a8/hint8_moe.metal), [`bf16_moe.metal`](../../src/w8a8/bf16_moe.metal) | Execute grouped expert projections with int8 or bf16 banks. |
+| [`hint8_moe.metal`](../../src/w8a8/hint8_moe.metal), [`bf16_moe_decode_gemv_core.qkh.hpp`](../../groups/nax_bf16/kernels/bf16_moe_decode_gemv_core.qkh.hpp) | Execute grouped expert projections with int8 or bf16 banks. |
 | [`hint8_moe_fused.metal`](../../src/w8a8/hint8_moe_fused.metal) | Route tokens, schedule tiles, project gate/up, transform activations, project down and reduce. See [fused MoE modes](modes.md#hint8-expert-pipeline). |
 
 ## Packed lookup-table experts
@@ -99,15 +99,15 @@ Identify the state being updated before choosing between prompt processing, one-
 
 Choose by KV representation, causal or tree semantics and whether all keys or only selected blocks are visible to each query.
 
-[Attention and KV state guide](attention.md) · [qsa.zig](../../src/attention/qsa.zig) · [nax_attention.zig](../../src/attention/nax_attention.zig) · [lane_attn.zig](../../src/attention/lane_attn.zig) · [qkv_mpp.zig](../../src/attention/qkv_mpp.zig) · [int8_attn.zig](../../src/dit/int8_attn.zig)
+[Attention and KV state guide](attention.md) · [qsa.zig](../../src/attention/qsa.zig) · [nax_attention.zig](../../groups/attn/src/nax_attention.zig) · [lane_attn.zig](../../groups/attn/src/lane_attn.zig) · [qkv_mpp.zig](../../groups/attn/src/qkv_mpp.zig) · [int8_attn.zig](../../src/dit/int8_attn.zig)
 
-| Metal source | Responsibility |
+| Kernel source | Responsibility |
 |---|---|
-| [`qsa.metal`](../../src/attention/qsa.metal), [`qsa_score_header.metal`](../../src/attention/qsa_score_header.metal) | Score pooled keys, select blocks and attend over the selected history. See [QSA modes](modes.md#query-sparse-attention). |
-| [`nax_attention.metal`](../../src/attention/nax_attention.metal), [`nax_tiles.metal`](../../src/attention/nax_tiles.metal) | Implement tiled attention and the matrix fragments used by the entry points. |
-| [`nax_attention_entry.metal`](../../src/attention/nax_attention_entry.metal), [`nax_attention_256q8_entry.metal`](../../src/attention/nax_attention_256q8_entry.metal) | Bind standard and 256-wide quantized attention entry points to the shared computation. |
-| [`lane_attn_partial.metal`](../../src/attention/lane_attn_partial.metal), [`lane_attn_merge.metal`](../../src/attention/lane_attn_merge.metal), [`lane_attn_tail.metal`](../../src/attention/lane_attn_tail.metal) | Compute lane partials, combine their softmax statistics and handle the tail. |
-| [`qkv_mpp.metal`](../../src/attention/qkv_mpp.metal) | Read packed KV pages for QK and PV matrix operations without expanding the entire cache. |
+| [`qsa.metal`](../../src/attention/qsa.metal), [`attn_score_hooks.qkh.hpp`](../../groups/attn/kernels/attn_score_hooks.qkh.hpp) | Score pooled keys, select blocks and attend over the selected history. See [QSA modes](modes.md#query-sparse-attention). |
+| [`attn_dense_nax_core.qkh.hpp`](../../groups/attn/kernels/attn_dense_nax_core.qkh.hpp), [`attn_tiles.qkh.hpp`](../../groups/attn/kernels/attn_tiles.qkh.hpp) | Implement tiled attention and the matrix fragments used by the entry points. |
+| [`attn_dense_nax_256q8_core.qkh.hpp`](../../groups/attn/kernels/attn_dense_nax_256q8_core.qkh.hpp) | Bind 256-wide quantized attention entry points to the shared computation. |
+| [`attn_lane_bf16_core.qkh.hpp`](../../groups/attn/kernels/attn_lane_bf16_core.qkh.hpp) | Compute lane partials, combine their softmax statistics and handle the tail. |
+| [`attn_qkv_mpp_core.qkh.hpp`](../../groups/attn/kernels/attn_qkv_mpp_core.qkh.hpp) | Read packed KV pages for QK and PV matrix operations without expanding the entire cache. |
 | [`int8_attn_quant.metal`](../../src/dit/int8_attn_quant.metal), [`int8_attn_vprep.metal`](../../src/dit/int8_attn_vprep.metal), [`int8_attn.metal`](../../src/dit/int8_attn.metal) | Prepare quantized inputs and values for diffusion-transformer attention, then compute attention. |
 
 ## Gathered expert matmuls
@@ -136,11 +136,11 @@ Use these paths when operands are floating point. Accumulation order matters whe
 
 Conversion changes the stored representation. Keep its cost and accuracy measurements separate from inference.
 
-[Conversion and pack preparation guide](pack.md) · [hint8_convert.zig](../../src/w8a8/hint8_convert.zig) · [retrofit.zig](../../src/pack/retrofit.zig) · [writer.zig](../../src/pack/writer.zig)
+[Conversion and pack preparation guide](pack.md) · [hint8_convert.zig](../../groups/quant/src/hint8_convert.zig) · [retrofit.zig](../../tests/ref/retrofit.zig) · [writer.zig](../../groups/quant/src/pack/writer.zig)
 
-| Metal source | Responsibility |
+| Kernel source | Responsibility |
 |---|---|
-| [`hint8_convert_bank.metal`](../../src/w8a8/hint8_convert_bank.metal), [`hint8_convert_linear.metal`](../../src/w8a8/hint8_convert_linear.metal) | Convert expert banks and individual linear layers into HINT8 operands. |
+| [`hint8_convert_core.qkh.hpp`](../../groups/quant/kernels/hint8_convert_core.qkh.hpp) | Convert expert banks and individual linear layers into HINT8 operands. |
 
 ## Shared Metal support
 
@@ -150,7 +150,7 @@ These files support several families.
 
 | Metal source | Responsibility |
 |---|---|
-| [`mpp.metal`](../../src/mpp.metal) | Provide tensor-operation definitions. |
+| [`mpp.metal`](../../groups/common/mpp.metal) | Provide tensor-operation definitions. |
 
 ## Maintaining this catalog
 
