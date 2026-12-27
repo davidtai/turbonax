@@ -1517,6 +1517,49 @@ pub fn build(b: *std.Build) void {
     run_f4_rf_abba.has_side_effects = true;
     gpu_f4_rf_gate_step.dependOn(&run_f4_rf_abba.step);
 
+    const narrow_rf_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_narrow_rf_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    narrow_rf_gate_mod.addAnonymousImport("v1_hint8_nax_narrow_metal", .{
+        .root_source_file = b.path("src/w8a8/hint8_nax_narrow.metal"),
+    });
+    narrow_rf_gate_mod.addAnonymousImport("v1_mpp_metal", .{
+        .root_source_file = b.path("groups/common/mpp.metal"),
+    });
+    const narrow_rf_gpu_parity_test = addStrictTest(b, .{
+        .name = "turbonax-narrow-rf-parity",
+        .root_module = narrow_rf_gate_mod,
+        .filters = &.{"gpu-narrow-rf-parity:"},
+    });
+    const narrow_rf_gpu_paired_test = addStrictTest(b, .{
+        .name = "turbonax-narrow-rf-paired",
+        .root_module = narrow_rf_gate_mod,
+        .filters = &.{"gpu-narrow-rf-paired:"},
+    });
+    const install_narrow_rf_parity = b.addInstallArtifact(narrow_rf_gpu_parity_test, .{});
+    const install_narrow_rf_paired = b.addInstallArtifact(narrow_rf_gpu_paired_test, .{});
+    const gpu_narrow_rf_compile_step = b.step("gpu-narrow-rf-compile", "Compile dense_int8 narrow RF GPU parity and PairedGate");
+    gpu_narrow_rf_compile_step.dependOn(&install_narrow_rf_parity.step);
+    gpu_narrow_rf_compile_step.dependOn(&install_narrow_rf_paired.step);
+
+    const gpu_narrow_rf_parity_step = b.step("gpu-narrow-rf-parity", "Run dense_int8 narrow RF 2-graph GPU 0-ULP parity + oracle + 3 GPU mutants (no timing)");
+    const run_narrow_rf_parity = b.addRunArtifact(narrow_rf_gpu_parity_test);
+    run_narrow_rf_parity.has_side_effects = true;
+    gpu_narrow_rf_parity_step.dependOn(&run_narrow_rf_parity.step);
+
+    const gpu_narrow_rf_gate_step = b.step("gpu-narrow-rf-gate", "Run dense_int8 narrow RF Inkling 2 PairedGate speed gate (invoke via paired.py)");
+    const run_narrow_rf_paired = b.addRunArtifact(narrow_rf_gpu_paired_test);
+    run_narrow_rf_paired.has_side_effects = true;
+    gpu_narrow_rf_gate_step.dependOn(&run_narrow_rf_paired.step);
+
     const bf16_lmhead_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_bf16_lmhead_gate.zig"),
         .target = target,
