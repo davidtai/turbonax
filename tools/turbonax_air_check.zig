@@ -4095,9 +4095,9 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_small_s_parts_core.qkh.hpp", .max_calls = 10, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_tree_decode_parts_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/quant/kernels/fwht_butterfly.qkh.hpp", .max_calls = 1, .reason = "Family 6 fixed: the clamp of the int8 codes; a non-finite block has a non-finite scale" },
+    .{ .rel_path = "groups/quant/kernels/fwht_butterfly.qkh.hpp", .max_calls = 8, .reason = "Family 6 fixed: 7 float max after the rotation, where one NaN makes every value NaN, + the clamp of the int8 codes" },
     .{ .rel_path = "groups/quant/kernels/hint8_convert_core.qkh.hpp", .max_calls = 21, .reason = "Family 6: symmetric INT8 quantizers" },
-    .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 2, .reason = "Family 6 fixed: 1 integer min + 1 uint max over the bits of |x|" },
+    .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 3, .reason = "Family 6 fixed: 1 integer min + 1 uint max over the bits of |x| + 1 float max after the rotation" },
 };
 
 const NonFiniteLintSummary = struct {

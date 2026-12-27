@@ -76,7 +76,7 @@ QS_DEVICE QS_FORCEINLINE float transform_and_quant_b256(
         StoreT::store_rot8(b, row_off, (size_t)col_off, v0, v1, v2, v3, v4, v5, v6, v7);
     }
     constexpr float kPostScale = (kScaleEarly || RotT::kHasRot == 0u) ? 1.0f : RotT::kInvSqrtH;
-    const float block_max = qs_simd_absmax_f32(::qs_fwht::absmax8_bits(v0, v1, v2, v3, v4, v5, v6, v7));
+    const float block_max = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<RotT::kHasRot != 0u>(v0, v1, v2, v3, v4, v5, v6, v7));
     const float a = (kPostScale == 1.0f) ? block_max : (block_max * kPostScale);
     // QuantB256 symmetric scale
     const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale<kRecipMul>(a, floor_s, kPostScale);
@@ -138,7 +138,7 @@ struct RfRegSlot<8u> {
         }
         lo = float4(v0, v1, v2, v3);
         hi = float4(v4, v5, v6, v7);
-        return ::qs_fwht::absmax8_bits(v0, v1, v2, v3, v4, v5, v6, v7);
+        return ::qs_fwht::absmax8_bits<RotT::kHasRot != 0u>(v0, v1, v2, v3, v4, v5, v6, v7);
     }
 
     template <typename StoreT, typename Bindings>
@@ -177,6 +177,7 @@ struct RfRegSlot<2u> {
             }
         }
         v = float2(v0, v1);
+        if constexpr (RotT::kHasRot != 0u) return as_type<uint>(metal::max(metal::abs(v0), metal::abs(v1)));
         return qs_absmax_bits_f32(qs_abs_bits_f32(v0), v1);
     }
 
@@ -420,7 +421,7 @@ struct QuantMoeRot256Fast2Core {
             RotT::fwht256_unscaled(v0, v1, v2, v3, v4, v5, v6, v7, lane);
             cur4 = nxt4;
 
-            const float a = qs_simd_absmax_f32(::qs_fwht::absmax8_bits(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;
+            const float a = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<true>(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;
             const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 0.0625f);
             StoreT::store_q8(b, row_off, (size_t)col_off, sc.inv, v0, v1, v2, v3, v4, v5, v6, v7);
             if (lane == 0u) {

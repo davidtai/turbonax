@@ -762,8 +762,8 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
             .p_slot = comptime quant.common.paramsSlot(moe_root),
             .grid = .{ 2, 2, 1 },
             .tg = .{ 256, 1, 1 },
-            .scale_needle = "const float a = qs_simd_absmax_f32(::qs_fwht::absmax8_bits(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;\n            const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 0.0625f);",
-            .scale_repl = "const float a = qs_simd_absmax_f32(::qs_fwht::absmax8_bits(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;\n            const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 0.125f);",
+            .scale_needle = "const float a = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<true>(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;\n            const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 0.0625f);",
+            .scale_repl = "const float a = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<true>(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;\n            const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 0.125f);",
         },
     };
 

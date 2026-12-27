@@ -193,10 +193,24 @@ QS_DEVICE QS_FORCEINLINE void scale_vec8(
 }
 
 /// Bits of `max |v|` over the lane's 8 values (`qs_nonfinite.h`): a NaN or an Inf in any of them wins.
+/// `kRotated`: the values come out of the Hadamard rotation, which adds and subtracts every value of the block. One
+/// NaN there makes all of them NaN, so the float max has nothing finite to prefer; it must not start at 0. An Inf
+/// leaves only Inf and NaN. The float max takes `|v|` for free, the uint max needs a mask for each value.
+template <bool kRotated>
 QS_DEVICE QS_FORCEINLINE uint absmax8_bits(
     float v0, float v1, float v2, float v3,
     float v4, float v5, float v6, float v7
 ) {
+    if constexpr (kRotated) {
+        float f = metal::max(metal::abs(v0), metal::abs(v1));
+        f = metal::max(f, metal::abs(v2));
+        f = metal::max(f, metal::abs(v3));
+        f = metal::max(f, metal::abs(v4));
+        f = metal::max(f, metal::abs(v5));
+        f = metal::max(f, metal::abs(v6));
+        f = metal::max(f, metal::abs(v7));
+        return as_type<uint>(f);
+    }
     uint t = qs_abs_bits_f32(v0);
     t = qs_absmax_bits_f32(t, v1);
     t = qs_absmax_bits_f32(t, v2);
