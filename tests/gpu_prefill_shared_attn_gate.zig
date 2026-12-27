@@ -30,66 +30,40 @@ const v1_epilogue_src = @embedFile("v1_epilogue_metal");
 const v1_qsa_src = @embedFile("v1_qsa_metal");
 const v1_mpp_src = @embedFile("v1_mpp_metal");
 
-const V1Route = enum { metal };
-
-fn v1ElemsDims(comptime Arg: type) fn (*const qs.op_contract.Facts(Arg), void) qs.op_contract.Error!qs.op_contract.Need(Arg, void) {
-    return struct {
-        fn run(facts: *const qs.op_contract.Facts(Arg), _: void) qs.op_contract.Error!qs.op_contract.Need(Arg, void) {
-            var elems: std.EnumArray(Arg, u64) = std.EnumArray(Arg, u64).initFill(0);
-            inline for (std.enums.values(Arg)) |tag| {
-                const af = facts.get(tag) orelse return error.InvalidShape;
-                var n: u64 = 1;
-                for (0..af.ndim) |di| n = try qs.op_contract.checkedMulU64(n, try qs.op_contract.checkedPosDimU32(af.shape[di]));
-                elems.set(tag, n);
-            }
-            return .{ .dims = {}, .elems = elems };
-        }
-    }.run;
-}
-
+const V1_DENSE_STAGE1_FN: [:0]const u8 = "v1_dense_stage1";
 const V1DenseStage1Arg = enum { xq, w_gu, xs, ws_gu, act_q, act_s };
-const V1_DENSE_STAGE1_CONTRACT: qs.op_contract.OpContract(V1DenseStage1Arg, V1Route, void, void) = .{
-    .args = .init(.{
-        .xq = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .w_gu = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .xs = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .ws_gu = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .act_q = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .act_s = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-    }),
-    .kernels = .init(.{ .metal = &.{"v1_dense_stage1"} }),
-    .dims = v1ElemsDims(V1DenseStage1Arg),
-};
+const V1DenseStage1 = harness.RefLauncher(V1DenseStage1Arg, void, &.{V1_DENSE_STAGE1_FN}, .init(.{
+    .xq = .{ .slot = 0, .ro = true, .rank = 2, .dtype = .int8, .metal_type = "int8_t" },
+    .w_gu = .{ .slot = 2, .ro = true, .rank = 2, .dtype = .int8, .metal_type = "int8_t" },
+    .xs = .{ .slot = 3, .ro = true, .rank = 2, .dtype = .float32, .metal_type = "float" },
+    .ws_gu = .{ .slot = 4, .ro = true, .rank = 2, .dtype = .float32, .metal_type = "float" },
+    .act_q = .{ .slot = 5, .ro = false, .rank = 2, .dtype = .int8, .metal_type = "int8_t" },
+    .act_s = .{ .slot = 6, .ro = false, .rank = 2, .dtype = .float32, .metal_type = "float" },
+}), harness.refShapeElems(V1DenseStage1Arg));
 
+const V1_ATTN_EPI_FN: [:0]const u8 = "v1_attn_epi4";
 const V1AttnEpiArg = enum { attn_out, q_proj, xq, xs };
-const V1_ATTN_EPI_CONTRACT: qs.op_contract.OpContract(V1AttnEpiArg, V1Route, void, void) = .{
-    .args = .init(.{
-        .attn_out = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(4), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .q_proj = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .xq = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .xs = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-    }),
-    .kernels = .init(.{ .metal = &.{"v1_attn_epi4"} }),
-    .dims = v1ElemsDims(V1AttnEpiArg),
-};
+const V1AttnEpi = harness.RefLauncher(V1AttnEpiArg, void, &.{V1_ATTN_EPI_FN}, .init(.{
+    .attn_out = .{ .slot = 0, .ro = true, .rank = 4, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .q_proj = .{ .slot = 2, .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .xq = .{ .slot = 3, .ro = false, .rank = 2, .dtype = .int8, .metal_type = "int8_t" },
+    .xs = .{ .slot = 4, .ro = false, .rank = 2, .dtype = .float32, .metal_type = "float" },
+}), harness.refShapeElems(V1AttnEpiArg));
 
+const V1_QKV_PREP_FN: [:0]const u8 = "v1_attn_qkv_prep31";
 const V1QkvPrepArg = enum { tq, tk, tv, tqn, tkn, tp, oqq, oqs, ook, oov };
-const V1_QKV_PREP_CONTRACT: qs.op_contract.OpContract(V1QkvPrepArg, V1Route, void, void) = .{
-    .args = .init(.{
-        .tq = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .tk = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .inner_unit }), .extent = .at_least, .in_place_with = null },
-        .tv = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .inner_unit }), .extent = .at_least, .in_place_with = null },
-        .tqn = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(1), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .tkn = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(1), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .tp = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(1), .dtypes = qs.op_contract.DTypeSet.only(.int32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .oqq = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(4), .dtypes = qs.op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .oqs = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(1), .dtypes = qs.op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .ook = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(4), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .oov = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(4), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-    }),
-    .kernels = .init(.{ .metal = &.{"v1_attn_qkv_prep31"} }),
-    .dims = v1ElemsDims(V1QkvPrepArg),
-};
+const V1QkvPrep = harness.RefLauncher(V1QkvPrepArg, void, &.{V1_QKV_PREP_FN}, .init(.{
+    .tq = .{ .slot = 0, .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .tk = .{ .slot = 2, .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat", .strided_rows = true },
+    .tv = .{ .slot = 4, .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat", .strided_rows = true },
+    .tqn = .{ .slot = 6, .ro = true, .rank = 1, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .tkn = .{ .slot = 8, .ro = true, .rank = 1, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .tp = .{ .slot = 10, .ro = true, .rank = 1, .dtype = .int32, .metal_type = "int" },
+    .oqq = .{ .slot = 11, .ro = false, .rank = 4, .dtype = .int8, .metal_type = "int8_t" },
+    .oqs = .{ .slot = 12, .ro = false, .rank = 1, .dtype = .float32, .metal_type = "float" },
+    .ook = .{ .slot = 13, .ro = false, .rank = 4, .dtype = .bfloat16, .metal_type = "bfloat" },
+    .oov = .{ .slot = 14, .ro = false, .rank = 4, .dtype = .bfloat16, .metal_type = "bfloat" },
+}), harness.refShapeElems(V1QkvPrepArg));
 
 /// Shared single-owner column-slice geometry helper (`ArgFacts` + `Tensor`) for joined `[s, row_stride]`
 /// 2D views so both runtime launches and CPU host tests exercise the exact same view derivation.
@@ -142,7 +116,7 @@ fn buildV1DenseStage1Msl(allocator: std.mem.Allocator) ![]u8 {
             "constexpr constant int BN_T = 256;\n" ++
             "constexpr constant int NSG_T = 8;\n" ++
             "constexpr constant int SGB_T = 4;\n" ++
-            "kernel void v1_dense_stage1(\n" ++
+            "kernel void " ++ V1_DENSE_STAGE1_FN ++ "(\n" ++
             "    const device int8_t* XQ [[buffer(0)]],\n" ++
             "    constant int* XQ_shape [[buffer(1)]],\n" ++
             "    const device int8_t* W_GU [[buffer(2)]],\n" ++
@@ -174,7 +148,7 @@ fn buildV1AttnGateMulQuantMsl(allocator: std.mem.Allocator, q_stride: u32) ![]u8
             "constexpr constant int Q_STRIDE = {d};\n" ++
             "constexpr constant int ROWS_PER_SG = 1;\n" ++
             "constexpr constant int EPIQ_FAST = 0;\n" ++
-            "kernel void v1_attn_epi4(\n" ++
+            "kernel void " ++ V1_ATTN_EPI_FN ++ "(\n" ++
             "    const device bfloat* attn_out [[buffer(0)]],\n" ++
             "    constant int* attn_out_shape [[buffer(1)]],\n" ++
             "    const device bfloat* q_proj [[buffer(2)]],\n" ++
@@ -204,7 +178,7 @@ fn buildV1AttnQkvPrepQuantFastMsl(allocator: std.mem.Allocator) ![]u8 {
             "using T = bfloat;\n" ++
             "using QT = bfloat;\n" ++
             "using KT = bfloat;\n" ++
-            "kernel void v1_attn_qkv_prep31(\n" ++
+            "kernel void " ++ V1_QKV_PREP_FN ++ "(\n" ++
             "    const device bfloat* q_proj [[buffer(0)]],\n" ++
             "    constant int64_t* q_proj_strides [[buffer(1)]],\n" ++
             "    const device bfloat* k_proj [[buffer(2)]],\n" ++
@@ -241,7 +215,7 @@ fn verifyDenseStage1(
 ) !void {
     const v1_msl = try buildV1DenseStage1Msl(allocator);
     defer allocator.free(v1_msl);
-    const v1_pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, v1_msl, "v1_dense_stage1", try harness.servedMathModeForBaseName("hint8_moe_dense_stage1_swiglu_quant_b256"));
+    const v1_pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, v1_msl, V1_DENSE_STAGE1_FN, try harness.servedMathModeForBaseName("hint8_moe_dense_stage1_swiglu_quant_b256"));
 
     const Shape1 = struct { m: u32, calls: usize };
     const shapes: []const Shape1 = if (run_abba)
@@ -287,22 +261,15 @@ fn verifyDenseStage1(
 
         const runV1 = struct {
             fn f(c: *qs.Context, pso: qs.Pipeline, t_xq: qs.Tensor, sh_p: *const [2]i32, t_w: qs.Tensor, t_xs: qs.Tensor, t_ws: qs.Tensor, t_aq: qs.Tensor, t_as: qs.Tensor, g: [3]u32, b: [3]u32) !void {
-                const v1_facts: qs.op_contract.Facts(V1DenseStage1Arg) = .init(.{
-                    .xq = t_xq.facts(), .w_gu = t_w.facts(), .xs = t_xs.facts(), .ws_gu = t_ws.facts(), .act_q = t_aq.facts(), .act_s = t_as.facts(),
-                });
-                const v1_v = try qs.op_contract.validate(&V1_DENSE_STAGE1_CONTRACT, .metal, &v1_facts, {});
+                const tensors: V1DenseStage1.Tensors = .init(.{ .xq = t_xq, .w_gu = t_w, .xs = t_xs, .ws_gu = t_ws, .act_q = t_aq, .act_s = t_as });
+                const ticket = try V1DenseStage1.ticketForTensors(tensors, {});
                 var cb = try c.beginCommandBuffer(false);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
-                try enc.bindPipeline(v1_v.ticket(), pso);
-                try enc.setTensor(t_xq, 0);
+                try enc.bindPipeline(ticket, pso);
+                try V1DenseStage1.bindTensors(&enc, tensors);
                 try enc.setValue([2]i32, sh_p, 1);
-                try enc.setTensor(t_w, 2);
-                try enc.setTensor(t_xs, 3);
-                try enc.setTensor(t_ws, 4);
-                try enc.setTensor(t_aq, 5);
-                try enc.setTensor(t_as, 6);
-                try enc.launchThreadgroups(v1_v.ticket(), g, b);
+                try enc.launchThreadgroups(ticket, g, b);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -362,13 +329,8 @@ fn verifyDenseStage1(
             const encOld = struct {
                 fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
                     enc.setPipeline(s.v1_pso);
-                    try enc.setTensor(s.xq, 0);
+                    try V1DenseStage1.bindTensors(enc, .init(.{ .xq = s.xq, .w_gu = s.w_gu, .xs = s.xs, .ws_gu = s.ws_gu, .act_q = s.aq, .act_s = s.as_t }));
                     try enc.setValue([2]i32, &s.xq_shape, 1);
-                    try enc.setTensor(s.w_gu, 2);
-                    try enc.setTensor(s.xs, 3);
-                    try enc.setTensor(s.ws_gu, 4);
-                    try enc.setTensor(s.aq, 5);
-                    try enc.setTensor(s.as_t, 6);
                     try enc.dispatchThreadgroups(s.grid, s.tg);
                 }
             }.f;
@@ -410,22 +372,15 @@ fn verifyDenseStage1(
 
         const xq_shape = [2]i32{ m_i, 2048 };
         {
-            const v1_facts: qs.op_contract.Facts(V1DenseStage1Arg) = .init(.{
-                .xq = xq.facts(), .w_gu = w_gu.facts(), .xs = xs.facts(), .ws_gu = ws_gu.facts(), .act_q = aq_v1.view.facts(), .act_s = as_v1.view.facts(),
-            });
-            const v1_v = try qs.op_contract.validate(&V1_DENSE_STAGE1_CONTRACT, .metal, &v1_facts, {});
+            const tensors: V1DenseStage1.Tensors = .init(.{ .xq = xq, .w_gu = w_gu, .xs = xs, .ws_gu = ws_gu, .act_q = aq_v1.view, .act_s = as_v1.view });
+            const ticket = try V1DenseStage1.ticketForTensors(tensors, {});
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            try enc.bindPipeline(v1_v.ticket(), v1_pso);
-            try enc.setTensor(xq, 0);
+            try enc.bindPipeline(ticket, v1_pso);
+            try V1DenseStage1.bindTensors(&enc, tensors);
             try enc.setValue([2]i32, &xq_shape, 1);
-            try enc.setTensor(w_gu, 2);
-            try enc.setTensor(xs, 3);
-            try enc.setTensor(ws_gu, 4);
-            try enc.setTensor(aq_v1.view, 5);
-            try enc.setTensor(as_v1.view, 6);
-            try enc.launchThreadgroups(v1_v.ticket(), .{ 2, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ 2, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -507,7 +462,7 @@ fn verifyAttnGateMulQuant(
     }) |cfg| {
         const v1_msl = try buildV1AttnGateMulQuantMsl(allocator, cfg.q_stride);
         defer allocator.free(v1_msl);
-        const v1_pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, v1_msl, "v1_attn_epi4", try harness.servedMathModeForBaseName("tnx_attn_gate_mul_quant_prefill"));
+        const v1_pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, v1_msl, V1_ATTN_EPI_FN, try harness.servedMathModeForBaseName("tnx_attn_gate_mul_quant_prefill"));
 
         const Shape2 = struct { m: u32, calls: usize };
         const shapes: []const Shape2 = if (run_abba)
@@ -551,20 +506,15 @@ fn verifyAttnGateMulQuant(
 
             const runV1 = struct {
                 fn f(c: *qs.Context, pso: qs.Pipeline, t_a: qs.Tensor, sh_p: *const [4]i32, t_q: qs.Tensor, t_xq: qs.Tensor, t_xs: qs.Tensor, g: [3]u32, b: [3]u32) !void {
-                    const v1_facts: qs.op_contract.Facts(V1AttnEpiArg) = .init(.{
-                        .attn_out = t_a.facts(), .q_proj = t_q.facts(), .xq = t_xq.facts(), .xs = t_xs.facts(),
-                    });
-                    const v1_v = try qs.op_contract.validate(&V1_ATTN_EPI_CONTRACT, .metal, &v1_facts, {});
+                    const tensors: V1AttnEpi.Tensors = .init(.{ .attn_out = t_a, .q_proj = t_q, .xq = t_xq, .xs = t_xs });
+                    const ticket = try V1AttnEpi.ticketForTensors(tensors, {});
                     var cb = try c.beginCommandBuffer(false);
                     defer cb.release();
                     var enc = try cb.beginComputeConcurrent();
-                    try enc.bindPipeline(v1_v.ticket(), pso);
-                    try enc.setTensor(t_a, 0);
+                    try enc.bindPipeline(ticket, pso);
+                    try V1AttnEpi.bindTensors(&enc, tensors);
                     try enc.setValue([4]i32, sh_p, 1);
-                    try enc.setTensor(t_q, 2);
-                    try enc.setTensor(t_xq, 3);
-                    try enc.setTensor(t_xs, 4);
-                    try enc.launchThreadgroups(v1_v.ticket(), g, b);
+                    try enc.launchThreadgroups(ticket, g, b);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -618,11 +568,8 @@ fn verifyAttnGateMulQuant(
                 const encOld = struct {
                     fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
                         enc.setPipeline(s.v1_pso);
-                        try enc.setTensor(s.attn_out, 0);
+                        try V1AttnEpi.bindTensors(enc, .init(.{ .attn_out = s.attn_out, .q_proj = s.q_proj, .xq = s.xq, .xs = s.xs }));
                         try enc.setValue([4]i32, &s.attn_shape, 1);
-                        try enc.setTensor(s.q_proj, 2);
-                        try enc.setTensor(s.xq, 3);
-                        try enc.setTensor(s.xs, 4);
                         try enc.dispatchThreadgroups(s.grid, s.tg);
                     }
                 }.f;
@@ -648,7 +595,7 @@ fn verifyAttnGateMulQuant(
         try arena.reset();
         const v1_msl = try buildV1AttnGateMulQuantMsl(allocator, 9856);
         defer allocator.free(v1_msl);
-        const v1_pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, v1_msl, "v1_attn_epi4", try harness.servedMathModeForBaseName("tnx_attn_gate_mul_quant_prefill"));
+        const v1_pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, v1_msl, V1_ATTN_EPI_FN, try harness.servedMathModeForBaseName("tnx_attn_gate_mul_quant_prefill"));
 
         const attn_out = try arena.allocTensor(&.{ 1, 16, 16, 256 }, .bfloat16);
         const q_proj = try arena.allocTensor(&.{ 16, 9856 }, .bfloat16);
@@ -661,20 +608,15 @@ fn verifyAttnGateMulQuant(
 
         const attn_shape = [4]i32{ 1, 16, 16, 256 };
         {
-            const v1_facts: qs.op_contract.Facts(V1AttnEpiArg) = .init(.{
-                .attn_out = attn_out.facts(), .q_proj = q_proj.facts(), .xq = xq_v1.view.facts(), .xs = xs_v1.view.facts(),
-            });
-            const v1_v = try qs.op_contract.validate(&V1_ATTN_EPI_CONTRACT, .metal, &v1_facts, {});
+            const tensors: V1AttnEpi.Tensors = .init(.{ .attn_out = attn_out, .q_proj = q_proj, .xq = xq_v1.view, .xs = xs_v1.view });
+            const ticket = try V1AttnEpi.ticketForTensors(tensors, {});
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            try enc.bindPipeline(v1_v.ticket(), v1_pso);
-            try enc.setTensor(attn_out, 0);
+            try enc.bindPipeline(ticket, v1_pso);
+            try V1AttnEpi.bindTensors(&enc, tensors);
             try enc.setValue([4]i32, &attn_shape, 1);
-            try enc.setTensor(q_proj, 2);
-            try enc.setTensor(xq_v1.view, 3);
-            try enc.setTensor(xs_v1.view, 4);
-            try enc.launchThreadgroups(v1_v.ticket(), .{ 16, 2, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ 16, 2, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -748,7 +690,7 @@ fn verifyAttnPrefillQkvPrepQuant(
 ) !void {
     const v1_msl = try buildV1AttnQkvPrepQuantFastMsl(allocator);
     defer allocator.free(v1_msl);
-    const v1_pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, v1_msl, "v1_attn_qkv_prep31", try harness.servedMathModeForBaseName("tnx_attn_prefill_qkv_prep_quant_fast"));
+    const v1_pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, v1_msl, V1_QKV_PREP_FN, try harness.servedMathModeForBaseName("tnx_attn_prefill_qkv_prep_quant_fast"));
 
     const Shape3 = struct { s: u32, off: i32, joined: bool, kv_off: u32, calls: usize };
     const shapes: []const Shape3 = if (run_abba)
@@ -826,31 +768,22 @@ fn verifyAttnPrefillQkvPrepQuant(
 
         const runV1 = struct {
             fn f(c: *qs.Context, pso: qs.Pipeline, tq: qs.Tensor, sq: *const [3]i64, tk: qs.Tensor, sk: *const [3]i64, tv: qs.Tensor, sv: *const [3]i64, tqn: qs.Tensor, tkn: qs.Tensor, sw: *const [1]i64, tp: qs.Tensor, oqq: qs.Tensor, oqs: qs.Tensor, ook: qs.Tensor, oov: qs.Tensor, g: [3]u32, b: [3]u32) !void {
-                const v1_facts: qs.op_contract.Facts(V1QkvPrepArg) = .init(.{
-                    .tq = tq.facts(), .tk = tk.facts(), .tv = tv.facts(), .tqn = tqn.facts(), .tkn = tkn.facts(),
-                    .tp = tp.facts(), .oqq = oqq.facts(), .oqs = oqs.facts(), .ook = ook.facts(), .oov = oov.facts(),
+                const tensors: V1QkvPrep.Tensors = .init(.{
+                    .tq = tq, .tk = tk, .tv = tv, .tqn = tqn, .tkn = tkn,
+                    .tp = tp, .oqq = oqq, .oqs = oqs, .ook = ook, .oov = oov,
                 });
-                const v1_v = try qs.op_contract.validate(&V1_QKV_PREP_CONTRACT, .metal, &v1_facts, {});
+                const ticket = try V1QkvPrep.ticketForTensors(tensors, {});
                 var cb = try c.beginCommandBuffer(false);
                 defer cb.release();
                 var enc = try cb.beginComputeConcurrent();
-                try enc.bindPipeline(v1_v.ticket(), pso);
-                try enc.setTensor(tq, 0);
+                try enc.bindPipeline(ticket, pso);
+                try V1QkvPrep.bindTensors(&enc, tensors);
                 try enc.setValue([3]i64, sq, 1);
-                try enc.setTensor(tk, 2);
                 try enc.setValue([3]i64, sk, 3);
-                try enc.setTensor(tv, 4);
                 try enc.setValue([3]i64, sv, 5);
-                try enc.setTensor(tqn, 6);
                 try enc.setValue([1]i64, sw, 7);
-                try enc.setTensor(tkn, 8);
                 try enc.setValue([1]i64, sw, 9);
-                try enc.setTensor(tp, 10);
-                try enc.setTensor(oqq, 11);
-                try enc.setTensor(oqs, 12);
-                try enc.setTensor(ook, 13);
-                try enc.setTensor(oov, 14);
-                try enc.launchThreadgroups(v1_v.ticket(), g, b);
+                try enc.launchThreadgroups(ticket, g, b);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -972,21 +905,15 @@ fn verifyAttnPrefillQkvPrepQuant(
             const encOld = struct {
                 fn f(s: *Ctx, enc: *qs.Encoder) anyerror!void {
                     enc.setPipeline(s.v1_pso);
-                    try enc.setTensor(s.q_proj, 0);
+                    try V1QkvPrep.bindTensors(enc, .init(.{
+                        .tq = s.q_proj, .tk = s.v1_k_view, .tv = s.v1_v_view, .tqn = s.q_norm, .tkn = s.k_norm,
+                        .tp = s.params_buf, .oqq = s.qq, .oqs = s.qs_t, .ook = s.ok, .oov = s.ov,
+                    }));
                     try enc.setValue([3]i64, &s.q_st, 1);
-                    try enc.setTensor(s.v1_k_view, 2);
                     try enc.setValue([3]i64, &s.k_st, 3);
-                    try enc.setTensor(s.v1_v_view, 4);
                     try enc.setValue([3]i64, &s.v_st, 5);
-                    try enc.setTensor(s.q_norm, 6);
                     try enc.setValue([1]i64, &s.w_st, 7);
-                    try enc.setTensor(s.k_norm, 8);
                     try enc.setValue([1]i64, &s.w_st, 9);
-                    try enc.setTensor(s.params_buf, 10);
-                    try enc.setTensor(s.qq, 11);
-                    try enc.setTensor(s.qs_t, 12);
-                    try enc.setTensor(s.ok, 13);
-                    try enc.setTensor(s.ov, 14);
                     try enc.dispatchThreadgroups(s.grid, s.tg);
                 }
             }.f;
@@ -1043,31 +970,22 @@ fn verifyAttnPrefillQkvPrepQuant(
         const w_st = [1]i64{1};
         const total_tgs: u32 = 2 * 64 + 32;
         {
-            const v1_facts: qs.op_contract.Facts(V1QkvPrepArg) = .init(.{
-                .tq = qkvi.facts(), .tk = v1_k_view.facts(), .tv = v1_v_view.facts(), .tqn = qn.facts(), .tkn = kn.facts(),
-                .tp = params_buf.facts(), .oqq = qq_v1.view.facts(), .oqs = qs_v1.view.facts(), .ook = ok_v1.view.facts(), .oov = ov_v1.view.facts(),
+            const tensors: V1QkvPrep.Tensors = .init(.{
+                .tq = qkvi, .tk = v1_k_view, .tv = v1_v_view, .tqn = qn, .tkn = kn,
+                .tp = params_buf, .oqq = qq_v1.view, .oqs = qs_v1.view, .ook = ok_v1.view, .oov = ov_v1.view,
             });
-            const v1_v = try qs.op_contract.validate(&V1_QKV_PREP_CONTRACT, .metal, &v1_facts, {});
+            const ticket = try V1QkvPrep.ticketForTensors(tensors, {});
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            try enc.bindPipeline(v1_v.ticket(), v1_pso);
-            try enc.setTensor(qkvi, 0);
+            try enc.bindPipeline(ticket, v1_pso);
+            try V1QkvPrep.bindTensors(&enc, tensors);
             try enc.setValue([3]i64, &q_st, 1);
-            try enc.setTensor(v1_k_view, 2);
             try enc.setValue([3]i64, &q_st, 3);
-            try enc.setTensor(v1_v_view, 4);
             try enc.setValue([3]i64, &q_st, 5);
-            try enc.setTensor(qn, 6);
             try enc.setValue([1]i64, &w_st, 7);
-            try enc.setTensor(kn, 8);
             try enc.setValue([1]i64, &w_st, 9);
-            try enc.setTensor(params_buf, 10);
-            try enc.setTensor(qq_v1.view, 11);
-            try enc.setTensor(qs_v1.view, 12);
-            try enc.setTensor(ok_v1.view, 13);
-            try enc.setTensor(ov_v1.view, 14);
-            try enc.launchThreadgroups(v1_v.ticket(), .{ total_tgs, 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ total_tgs, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1196,20 +1114,13 @@ test "gpu-prefill-shared-attn-abba: L129 + L215/L729 + L267 0-ULP + paired A/B/B
 test "host: v1 reference contracts match MSL signatures, tickets, and joined arena layout" {
     const alloc = std.testing.allocator;
 
-    // 1. V1_DENSE_STAGE1_CONTRACT vs generated MSL + simulated single-arena facts.
+    // 1. V1DenseStage1 vs generated MSL + simulated single-arena facts.
     const ds1_msl = try buildV1DenseStage1Msl(alloc);
     defer alloc.free(ds1_msl);
-    try harness.expectMslBufferSlots(ds1_msl, "v1_dense_stage1", &.{
-        .{ .slot = 0, .const_ro = true, .metal_type = "int8_t" },
-        .{ .slot = 2, .const_ro = true, .metal_type = "int8_t" },
-        .{ .slot = 3, .const_ro = true, .metal_type = "float" },
-        .{ .slot = 4, .const_ro = true, .metal_type = "float" },
-        .{ .slot = 5, .const_ro = false, .metal_type = "int8_t" },
-        .{ .slot = 6, .const_ro = false, .metal_type = "float" },
-    });
+    try V1DenseStage1.expectMslSignature(ds1_msl);
     {
         var a: harness.HostArena = .{};
-        const facts: qs.op_contract.Facts(V1DenseStage1Arg) = .init(.{
+        const facts: V1DenseStage1.Facts = .init(.{
             .xq = a.allocFacts(&.{ 64, 2048 }, .int8),
             .w_gu = a.allocFacts(&.{ 1024, 2048 }, .int8),
             .xs = a.allocFacts(&.{ 64, 8 }, .float32),
@@ -1217,47 +1128,31 @@ test "host: v1 reference contracts match MSL signatures, tickets, and joined are
             .act_q = a.allocFacts(&.{ 64, 512 }, .int8),
             .act_s = a.allocFacts(&.{ 64, 2 }, .float32),
         });
-        const v = try qs.op_contract.validate(&V1_DENSE_STAGE1_CONTRACT, .metal, &facts, {});
-        try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("v1_dense_stage1"));
-        try std.testing.expectError(error.UnvalidatedDispatch, qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("v1_attn_epi4")));
+        const ticket = try V1DenseStage1.ticketFor(&facts, {});
+        try qs.op_contract.checkBind(ticket, qs.op_contract.kernelId(V1_DENSE_STAGE1_FN));
+        try std.testing.expectError(error.UnvalidatedDispatch, qs.op_contract.checkBind(ticket, qs.op_contract.kernelId(V1_ATTN_EPI_FN)));
     }
 
-    // 2. V1_ATTN_EPI_CONTRACT vs generated MSL + simulated single-arena facts.
+    // 2. V1AttnEpi vs generated MSL + simulated single-arena facts.
     const epi_msl = try buildV1AttnGateMulQuantMsl(alloc, 9856);
     defer alloc.free(epi_msl);
-    try harness.expectMslBufferSlots(epi_msl, "v1_attn_epi4", &.{
-        .{ .slot = 0, .const_ro = true, .metal_type = "bfloat" },
-        .{ .slot = 2, .const_ro = true, .metal_type = "bfloat" },
-        .{ .slot = 3, .const_ro = false, .metal_type = "int8_t" },
-        .{ .slot = 4, .const_ro = false, .metal_type = "float" },
-    });
+    try V1AttnEpi.expectMslSignature(epi_msl);
     {
         var a: harness.HostArena = .{};
-        const facts: qs.op_contract.Facts(V1AttnEpiArg) = .init(.{
+        const facts: V1AttnEpi.Facts = .init(.{
             .attn_out = a.allocFacts(&.{ 1, 16, 64, 256 }, .bfloat16),
             .q_proj = a.allocFacts(&.{ 64, 9856 }, .bfloat16),
             .xq = a.allocFacts(&.{ 64, 4096 }, .int8),
             .xs = a.allocFacts(&.{ 64, 16 }, .float32),
         });
-        const v = try qs.op_contract.validate(&V1_ATTN_EPI_CONTRACT, .metal, &facts, {});
-        try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("v1_attn_epi4"));
+        const ticket = try V1AttnEpi.ticketFor(&facts, {});
+        try qs.op_contract.checkBind(ticket, qs.op_contract.kernelId(V1_ATTN_EPI_FN));
     }
 
-    // 3. V1_QKV_PREP_CONTRACT vs generated MSL + joined QKVI single-arena layout + overlap negative.
+    // 3. V1QkvPrep vs generated MSL + joined QKVI single-arena layout + overlap negative.
     const qkv_msl = try buildV1AttnQkvPrepQuantFastMsl(alloc);
     defer alloc.free(qkv_msl);
-    try harness.expectMslBufferSlots(qkv_msl, "v1_attn_qkv_prep31", &.{
-        .{ .slot = 0, .const_ro = true, .metal_type = "bfloat" },
-        .{ .slot = 2, .const_ro = true, .metal_type = "bfloat" },
-        .{ .slot = 4, .const_ro = true, .metal_type = "bfloat" },
-        .{ .slot = 6, .const_ro = true, .metal_type = "bfloat" },
-        .{ .slot = 8, .const_ro = true, .metal_type = "bfloat" },
-        .{ .slot = 10, .const_ro = true, .metal_type = "int" },
-        .{ .slot = 11, .const_ro = false, .metal_type = "int8_t" },
-        .{ .slot = 12, .const_ro = false, .metal_type = "float" },
-        .{ .slot = 13, .const_ro = false, .metal_type = "bfloat" },
-        .{ .slot = 14, .const_ro = false, .metal_type = "bfloat" },
-    });
+    try V1QkvPrep.expectMslSignature(qkv_msl);
     {
         var a: harness.HostArena = .{};
         const q_proj = a.allocFacts(&.{ 64, 9856 }, .bfloat16);
@@ -1270,18 +1165,18 @@ test "host: v1 reference contracts match MSL signatures, tickets, and joined are
         const ok = a.allocFacts(&.{ 1, 2, 64, 256 }, .bfloat16);
         const ov = a.allocFacts(&.{ 1, 2, 64, 256 }, .bfloat16);
         const params_f = a.allocFacts(&.{8}, .int32);
-        const good: qs.op_contract.Facts(V1QkvPrepArg) = .init(.{
+        const good: V1QkvPrep.Facts = .init(.{
             .tq = q_proj, .tk = k_view, .tv = v_view, .tqn = q_norm, .tkn = k_norm,
             .tp = params_f, .oqq = qq, .oqs = qs_t, .ook = ok, .oov = ov,
         });
-        const v = try qs.op_contract.validate(&V1_QKV_PREP_CONTRACT, .metal, &good, {});
-        try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("v1_attn_qkv_prep31"));
+        const ticket = try V1QkvPrep.ticketFor(&good, {});
+        try qs.op_contract.checkBind(ticket, qs.op_contract.kernelId(V1_QKV_PREP_FN));
 
         // Negative: WO buffer overlapping RO v1_k_view's actual span MUST still be refused.
         var bad = good;
         var bad_qq = qq;
         bad_qq.byte_offset = k_view.byte_offset + 512;
         bad.set(.oqq, bad_qq);
-        try std.testing.expectError(error.InvalidShape, qs.op_contract.validate(&V1_QKV_PREP_CONTRACT, .metal, &bad, {}));
+        try std.testing.expectError(error.InvalidShape, V1QkvPrep.ticketFor(&bad, {}));
     }
 }
