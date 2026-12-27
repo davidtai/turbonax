@@ -820,7 +820,7 @@ fn compileMutatedV2PsoWithFc(
 ) !qs.Pipeline {
     const mutated = try applyUniqueMutation(allocator, msl_source, patch);
     defer allocator.free(mutated);
-    return ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, mutated, fn_name_z, math_mode, fc);
+    return ctx.pipelines.getOrCompileLangFc(ctx.dev, .msl, mutated, fn_name_z, math_mode, fc);
 }
 
 /// Counts kills strictly on cells written by BOTH v1 (`va != v1_sentinel`) and the mutant
@@ -1133,7 +1133,8 @@ pub fn runGpuMutantSuiteWithFc(
 
     // 1. Mandatory dual-fill all-output positive controls with the unmutated v2 PSO
     //    (proves both sentinel independence and deterministic repeated execution).
-    const ctrl_pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, msl_source, fn_name_z, math_mode, fc);
+    //    Content-hash `msl_source` (`getOrCompileLangFc`) because callers may pass heap slices.
+    const ctrl_pso = try ctx.pipelines.getOrCompileLangFc(ctx.dev, .msl, msl_source, fn_name_z, math_mode, fc);
     for ([_]SentinelKind{ .primary, .alt }) |skind| {
         try resetAllV2OutputsWith(outputs, skind);
         try dispatch_fn(ctx, ctrl_pso, user_ctx);
@@ -1844,6 +1845,159 @@ test "host: applyUniqueMutation enforces overlapping count == 1 and rejects empt
         .needle = "z * 2u",
         .replacement = "z * 2u",
     }));
+}
+
+test "host: compileMutatedV2PsoWithFc and runGpuMutantSuiteWithFc content-hash heap sources across reused addresses" {
+    // Regression test for address-based `getOrCompileStaticFc` aliasing on freed heap buffers:
+    // two equal-length mutants allocated at the exact same address MUST compile distinct PSOs,
+    // and two distinct heap-allocated control sources at the same address MUST also compile
+    // distinct PSOs (both with `fc == .none` and with non-empty `FnConstants`).
+    const StubCompile = struct {
+        var next_id: usize = 0;
+
+        fn makeKernel() qs.backend.CompiledKernel {
+            next_id += 1;
+            return .{
+                .raw = @ptrFromInt(0x10000 + next_id * 16),
+                .max_threads_per_block = 1024,
+                .warp_size = 32,
+                .static_tg_memory_bytes = 0,
+            };
+        }
+
+        fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return makeKernel();
+        }
+
+        fn compileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            return makeKernel();
+        }
+    };
+    StubCompile.next_id = 0;
+
+    var vt = qs.backend.stubVTable(.metal);
+    vt.kernelCompile = StubCompile.compile;
+    vt.kernelCompileFc = StubCompile.compileFc;
+
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    defer prof.deinit(std.testing.allocator);
+    try prof.setField(std.testing.allocator, .os, .macos, .host);
+    try prof.setField(std.testing.allocator, .unified_memory, true, .host);
+    try prof.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof.setField(std.testing.allocator, .max_buffer_bytes, 1 << 30, .host);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    var ctx = try qs.Context.initForTest(std.testing.allocator, &vt, facts);
+    defer ctx.deinit();
+
+    // FixedBufferAllocator rewinds end_index to 0 on free of the top allocation, deterministically
+    // handing consecutive same-length mutant buffers the exact same base address.
+    var slot_buf: [512]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&slot_buf);
+    const reusing_alloc = fba.allocator();
+
+    // Sanity check that `reusing_alloc` truly reuses the exact same address.
+    const probe1 = try reusing_alloc.alloc(u8, 64);
+    const probe1_addr = @intFromPtr(probe1.ptr);
+    reusing_alloc.free(probe1);
+    const probe2 = try reusing_alloc.alloc(u8, 64);
+    const probe2_addr = @intFromPtr(probe2.ptr);
+    reusing_alloc.free(probe2);
+    try std.testing.expectEqual(probe1_addr, probe2_addr);
+
+    const base_src = "kernel void k(device uint* y [[buffer(0)]]) { y[0] = 1u + 2u; }";
+    const patch_a: MutantPatch = .{
+        .name = "mut_a",
+        .site_class = .rounding,
+        .needle = "1u + 2u",
+        .replacement = "1u - 2u",
+    };
+    const patch_b: MutantPatch = .{
+        .name = "mut_b",
+        .site_class = .indexing,
+        .needle = "1u + 2u",
+        .replacement = "1u * 2u",
+    };
+
+    // 1. Direct `compileMutatedV2PsoWithFc` (both `fc = .none` and specialized `fc`).
+    var fc_spec: qs.FnConstants = .none;
+    try fc_spec.putUint32(0, 16);
+    for ([_]*const qs.FnConstants{ &.none, &fc_spec }) |fc| {
+        const pso_a = try compileMutatedV2PsoWithFc(reusing_alloc, &ctx, "k", base_src, .mlx_safe, fc, patch_a);
+        const pso_b = try compileMutatedV2PsoWithFc(reusing_alloc, &ctx, "k", base_src, .mlx_safe, fc, patch_b);
+        try std.testing.expect(pso_a.raw != pso_b.raw);
+    }
+
+    // 2. Full `runGpuMutantSuiteWithFc`: heap-allocated control source + two equal-length mutants
+    //    on `reusing_alloc`. Each mutant must receive a distinct PSO from control and from the
+    //    previous mutant, and a second heap control source of the same length at the same address
+    //    must also compile a distinct control PSO.
+    const Rec = struct {
+        psos: [8]?*anyopaque = @splat(null),
+        count: usize = 0,
+        v2_buf: *[6]u32,
+        ctrl_raw: ?*anyopaque = null,
+    };
+    const Dispatch = struct {
+        fn run(_: *qs.Context, pso: qs.Pipeline, rec: *Rec) anyerror!void {
+            rec.psos[rec.count] = pso.raw;
+            rec.count += 1;
+            const is_ctrl = if (rec.ctrl_raw) |cr| cr == pso.raw else blk: {
+                rec.ctrl_raw = pso.raw;
+                break :blk true;
+            };
+            const val: u32 = if (is_ctrl) 10 else @intCast(100 + rec.count);
+            rec.v2_buf[0] = val;
+            rec.v2_buf[1] = val + 1;
+            rec.v2_buf[2] = val + 2;
+            rec.v2_buf[3] = val + 3;
+        }
+    };
+
+    var v1_buf = [_]u32{ 10, 11, 12, 13, SENTINEL_U32_V1, SENTINEL_U32_V1 };
+    var v2_buf = [_]u32{ 0, 0, 0, 0, SENTINEL_U32_V2, SENTINEL_U32_V2 };
+    const outs = [_]OutputPair{.{
+        .name = "y",
+        .v1 = makeHostGuardedU32(&v1_buf, 4, false),
+        .v2 = makeHostGuardedU32(&v2_buf, 4, true),
+    }};
+    const cases = [_]MutantExpectation{
+        .{ .patch = patch_a, .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }} },
+        .{ .patch = patch_b, .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }} },
+    };
+
+    // Separate FixedBufferAllocator for the heap control sources so we reuse their address too.
+    var ctrl_slot: [256]u8 = undefined;
+    var ctrl_fba = std.heap.FixedBufferAllocator.init(&ctrl_slot);
+    const ctrl_alloc = ctrl_fba.allocator();
+
+    const ctrl_src_1 = try ctrl_alloc.dupe(u8, base_src);
+    const ctrl_src_1_addr = @intFromPtr(ctrl_src_1.ptr);
+    var rec1: Rec = .{ .v2_buf = &v2_buf };
+    try runGpuMutantSuiteWithFc(*Rec, reusing_alloc, &ctx, "reuse_ctrl_1", "k", ctrl_src_1, .mlx_safe, &fc_spec, &outs, &cases, &rec1, Dispatch.run);
+    ctrl_alloc.free(ctrl_src_1);
+    // 2 control runs (primary + alt sentinel) + 2 mutant runs = 4 dispatches.
+    try std.testing.expectEqual(@as(usize, 4), rec1.count);
+    try std.testing.expectEqual(rec1.psos[0].?, rec1.psos[1].?);
+    try std.testing.expect(rec1.psos[2].? != rec1.psos[0].?);
+    try std.testing.expect(rec1.psos[3].? != rec1.psos[0].?);
+    try std.testing.expect(rec1.psos[3].? != rec1.psos[2].?);
+
+    // Second heap control source at the exact same address and length, different body (`1u + 3u`).
+    const ctrl_src_2 = try ctrl_alloc.dupe(u8, "kernel void k(device uint* y [[buffer(0)]]) { y[0] = 1u + 3u; }");
+    defer ctrl_alloc.free(ctrl_src_2);
+    try std.testing.expectEqual(ctrl_src_1_addr, @intFromPtr(ctrl_src_2.ptr));
+    try std.testing.expectEqual(base_src.len, ctrl_src_2.len);
+    const cases_2 = [_]MutantExpectation{
+        .{
+            .patch = .{ .name = "mut_c", .site_class = .rounding, .needle = "1u + 3u", .replacement = "1u - 3u" },
+            .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
+        },
+    };
+    var rec2: Rec = .{ .v2_buf = &v2_buf };
+    try runGpuMutantSuiteWithFc(*Rec, reusing_alloc, &ctx, "reuse_ctrl_2", "k", ctrl_src_2, .mlx_safe, &fc_spec, &outs, &cases_2, &rec2, Dispatch.run);
+    try std.testing.expect(rec2.psos[0].? != rec1.psos[0].?);
 }
 
 test "host: evaluateMutantOutputs and control checks refuse MutantSurvived, mismatches, guards, duplicates, and ambiguous specs" {
