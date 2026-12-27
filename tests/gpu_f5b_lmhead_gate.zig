@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Package E F5b (`nax_int8` Q2-G64 LM Head, 14 shipped caller-backed graphs) GPU 0-ULP Parity,
+//! Package E F5b (`nax_int8` Q2-G64 LM Head, 28 shipped caller-backed graphs) GPU 0-ULP Parity,
 //! Mutant & `-Dmicrobench` Speed Gate.
 //!
-//! Verifies 0-ULP bit-for-bit parity against verbatim v1 `src/w8a8/hint8_decode.metal` across all 14 F5b
-//! graphs (STEP 15 NAX `smallm_bn64` / `m128_bn64` / `bn128` x `{nolse, lse}`, STEP 15 SIMT `tm1` / `tm8`
+//! Verifies 0-ULP bit-for-bit parity against verbatim v1 `src/w8a8/hint8_decode.metal` across F5b
+//! graphs (STEP 15 NAX `smallm_bn64` / `m128_bn64` / `bn128` x `{nolse, lse}`, STEP 15 SIMT `bm1..bm8` / `wide`
 //! x `{nolse, lse}`, and STEP 17 `f16_{greedy_k16, greedy_k32, topk_nolse, topk_lse}`), using dual non-zero sentinels,
 //! exact v1 launch grids/macros, non-aligned vocab tails, `has_mask`/`softcap`, DeepSeek V4.1 `K=5120`
 //! (`sum64_tg=0, out_dt=f32`), STEP 17 `K_LOC=8` eviction, `FnConstants` fail-closed checks, and 4 compiled
@@ -339,12 +339,15 @@ test "gpu-f5b-parity: 2. STEP 15 Q2-G64 Pass1 SIMT GEMV (4 graphs incl. DeepSeek
         seed: u64,
     };
     for ([_]GemvCase{
-        .{ .label = "s15_tm1_nolse_tk1", .m = 1, .k = 512, .tk_p1 = 1, .need_lse = false, .has_mask = false, .want_route = .simt_tm1, .seed = 340 },
-        .{ .label = "s15_tm1_lse_tk32_k2304", .m = 1, .k = 2304, .tk_p1 = 32, .need_lse = true, .has_mask = true, .want_route = .simt_tm1, .seed = 350 },
-        .{ .label = "s15_tm1_ds41_k5120_f32", .m = 1, .k = 5120, .tk_p1 = 4, .need_lse = false, .has_mask = true, .out_dt = .float32, .want_route = .simt_tm1, .seed = 355 },
-        .{ .label = "s15_tm8_nolse_m5_tk1", .m = 5, .k = 512, .tk_p1 = 1, .need_lse = false, .has_mask = false, .want_route = .simt_tm8, .seed = 360 },
-        .{ .label = "s15_tm8_ds41_m20_k5120_f32", .m = 20, .k = 5120, .tk_p1 = 4, .need_lse = false, .has_mask = false, .out_dt = .float32, .want_route = .simt_tm8, .seed = 370 },
-        .{ .label = "s15_tm8_lse_m5_mask", .m = 5, .k = 512, .tk_p1 = 8, .need_lse = true, .has_mask = true, .want_route = .simt_tm8, .seed = 380 },
+        .{ .label = "s15_bm1_nolse_tk1", .m = 1, .k = 512, .tk_p1 = 1, .need_lse = false, .has_mask = false, .want_route = .simt_tm1, .seed = 340 },
+        .{ .label = "s15_bm1_lse_tk32_k2304", .m = 1, .k = 2304, .tk_p1 = 32, .need_lse = true, .has_mask = true, .want_route = .simt_tm1, .seed = 350 },
+        .{ .label = "s15_bm1_ds41_k5120_f32", .m = 1, .k = 5120, .tk_p1 = 4, .need_lse = false, .has_mask = true, .out_dt = .float32, .want_route = .simt_tm1, .seed = 355 },
+        .{ .label = "s15_bm2_nolse_m2_k512", .m = 2, .k = 512, .tk_p1 = 4, .need_lse = false, .has_mask = false, .want_route = .simt_tm8, .seed = 356 },
+        .{ .label = "s15_bm3_nolse_m3_k2048", .m = 3, .k = 2048, .tk_p1 = 4, .need_lse = false, .has_mask = false, .want_route = .simt_tm8, .seed = 358 },
+        .{ .label = "s15_bm5_nolse_m5_tk1", .m = 5, .k = 512, .tk_p1 = 1, .need_lse = false, .has_mask = false, .want_route = .simt_tm8, .seed = 360 },
+        .{ .label = "s15_bm8_ds41_m8_k5120_f32", .m = 8, .k = 5120, .tk_p1 = 4, .need_lse = false, .has_mask = false, .out_dt = .float32, .want_route = .simt_tm8, .seed = 365 },
+        .{ .label = "s15_wide_ds41_m20_k5120_f32", .m = 20, .k = 5120, .tk_p1 = 4, .need_lse = false, .has_mask = false, .out_dt = .float32, .want_route = .simt_tm8, .seed = 370 },
+        .{ .label = "s15_bm5_lse_m5_mask", .m = 5, .k = 512, .tk_p1 = 8, .need_lse = true, .has_mask = true, .want_route = .simt_tm8, .seed = 380 },
     }) |c| {
         try arena.reset();
         const N: u32 = 384;
@@ -742,8 +745,7 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         try fc.putUint32(223, 4);
         try fc.putUint32(224, 0);
         try fc.putUint32(226, 0);
-        try fc.putUint32(227, 3);
-        const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S15_BUNDLES[8], &fc, "acc[ml] = fma(d, qs_f, fma(sx, qb_f, acc[ml]));", "acc[ml] = fma(-d, qs_f, fma(sx, qb_f, acc[ml]));");
+        const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S15_BUNDLES[10], &fc, "acc[ml] = fma(d, qs_f, fma(sx, qb_f, acc[ml]));", "acc[ml] = fma(-d, qs_f, fma(sx, qb_f, acc[ml]));");
         try runOne(&ctx, struct {
             fn f(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
                 _ = try pd.encodeLmhS15WithPsoSettings(enc, pso, s, cfg_s, a, b, c, d, m, ov, oi, null, null);
@@ -827,8 +829,10 @@ test "gpu-f5b-parity: 5. #131 Non-finite propagation (NaN/+Inf -> VOCAB across P
         .{ .label = "nf_nax_smallm_bn64", .m = 4, .need_lse = false, .settings = .{ .q2_wide_nax_smallm = true } },
         .{ .label = "nf_nax_bn128_lse", .m = 20, .need_lse = true, .settings = .{ .q2_wide_nax = true } },
         .{ .label = "nf_nax_m128_bn64", .m = 65, .need_lse = false, .settings = .{ .q2_wide_nax_m128_bn64 = true } },
-        .{ .label = "nf_simt_tm1", .m = 1, .need_lse = true, .settings = .{ .nax_available = false } },
-        .{ .label = "nf_simt_tm8", .m = 3, .need_lse = true, .settings = .{ .nax_available = false } },
+        .{ .label = "nf_simt_bm1", .m = 1, .need_lse = true, .settings = .{ .nax_available = false } },
+        .{ .label = "nf_simt_bm3", .m = 3, .need_lse = true, .settings = .{ .nax_available = false } },
+        .{ .label = "nf_simt_bm8", .m = 8, .need_lse = false, .settings = .{ .nax_available = false } },
+        .{ .label = "nf_simt_wide", .m = 17, .need_lse = true, .settings = .{ .nax_available = false } },
     }) |c| {
         try arena.reset();
         const plan = rules.resolveQ2Pass1Plan(c.m, K, V, 4, c.settings).?;
@@ -976,44 +980,48 @@ test "gpu-f5b-parity: 5. #131 Non-finite propagation (NaN/+Inf -> VOCAB across P
 }
 
 // =============================================================================
-// Test 6: Standard `-Dmicrobench` Speed Gate (12 real shipped Qwen4 & DeepSeek V4.1 rows)
+// Shared Speed-Gate Row Runners (used by both 12-row `gpu-f5b-abba:` and 5-row `gpu-f5b-abba-focus:`)
 // =============================================================================
-test "gpu-f5b-abba: 6. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSeek V4.1 LM-head rows)" {
-    try harness.initSpeedGate();
-    errdefer harness.unwindSpeedGate();
-    const alloc = std.testing.allocator;
-    var ctx = try qs.Context.init(alloc);
-    defer ctx.deinit();
-    var arena = try ctx.createArena(768 * 1024 * 1024);
-    defer arena.deinit();
+const NaxSpeedRow = struct {
+    label: []const u8,
+    m: u32,
+    bn: u32,
+    need_lse: bool,
+    macro: []const u8,
+    settings: rules.LmhSettings,
+    seed: u64,
+    noisy: bool,
+};
 
-    var gate: harness.SpeedGate = .{};
+const GemvSpeedRow = struct {
+    label: []const u8,
+    m: u32,
+    k: u32,
+    v: u32,
+    out_dt: pd.OutLogitDType,
+    seed: u64,
+    noisy: bool,
+};
+
+fn runNaxSpeedRows(alloc: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena, gate: *harness.SpeedGate, rows: []const NaxSpeedRow) !void {
     const cfg: harness.GateConfig = .{};
     const cfg_noisy: harness.GateConfig = .{ .rounds = 15, .max_noise_retries = 4 };
     const V_Q4: u32 = 248320;
     const K_Q4: u32 = 2048;
 
-    // Rows 1-6: STEP 15 NAX (`smallm_bn64` M=8, `bn128` M=32, `m128_bn64` M=128 x `{nolse, lse}`)
-    for ([_]struct { label: []const u8, m: u32, bn: u32, need_lse: bool, macro: []const u8, settings: rules.LmhSettings, seed: u64, noisy: bool }{
-        .{ .label = "01_s15_nax_smallm_bn64_nolse_m8_v248320", .m = 8, .bn = 64, .need_lse = false, .macro = "Q2_WIDE_NAX_SMALLM", .settings = .{ .q2_wide_nax_smallm = true }, .seed = 9000, .noisy = true },
-        .{ .label = "02_s15_nax_smallm_bn64_lse_m8_v248320", .m = 8, .bn = 64, .need_lse = true, .macro = "Q2_WIDE_NAX_SMALLM", .settings = .{ .q2_wide_nax_smallm = true }, .seed = 9010, .noisy = true },
-        .{ .label = "03_s15_nax_bn128_nolse_m32_v248320", .m = 32, .bn = 128, .need_lse = false, .macro = "Q2_WIDE_NAX", .settings = .{ .q2_wide_nax = true }, .seed = 9020, .noisy = false },
-        .{ .label = "04_s15_nax_bn128_lse_m32_v248320", .m = 32, .bn = 128, .need_lse = true, .macro = "Q2_WIDE_NAX", .settings = .{ .q2_wide_nax = true }, .seed = 9030, .noisy = false },
-        .{ .label = "05_s15_nax_m128_bn64_nolse_m128_v248320", .m = 128, .bn = 64, .need_lse = false, .macro = "Q2_WIDE_NAX_M128_BN64", .settings = .{ .q2_wide_nax_m128_bn64 = true }, .seed = 9040, .noisy = false },
-        .{ .label = "06_s15_nax_m128_bn64_lse_m128_v248320", .m = 128, .bn = 64, .need_lse = true, .macro = "Q2_WIDE_NAX_M128_BN64", .settings = .{ .q2_wide_nax_m128_bn64 = true }, .seed = 9050, .noisy = false },
-    }) |row| {
+    for (rows) |row| {
         try arena.reset();
         const ntgs = ceilDiv(V_Q4, row.bn);
         const tk_p1: u32 = 4;
-        const xr = try allocZero(&arena, &.{ row.m, K_Q4 }, .float16);
-        const q2 = try allocZero(&arena, &.{ V_Q4, K_Q4 / 4 }, .uint8);
-        const s2 = try allocZero(&arena, &.{ V_Q4, K_Q4 / 64 }, .float16);
-        const b2 = try allocZero(&arena, &.{ V_Q4, K_Q4 / 64 }, .float16);
-        const mk = try allocZero(&arena, &.{1}, .uint8);
-        const ov = try allocZero(&arena, &.{ row.m, ntgs, tk_p1 }, .float32);
-        const oi = try allocZero(&arena, &.{ row.m, ntgs, tk_p1 }, .int32);
-        const om: ?qs.Tensor = if (row.need_lse) try allocZero(&arena, &.{ row.m, ntgs }, .float32) else null;
-        const os: ?qs.Tensor = if (row.need_lse) try allocZero(&arena, &.{ row.m, ntgs }, .float32) else null;
+        const xr = try allocZero(arena, &.{ row.m, K_Q4 }, .float16);
+        const q2 = try allocZero(arena, &.{ V_Q4, K_Q4 / 4 }, .uint8);
+        const s2 = try allocZero(arena, &.{ V_Q4, K_Q4 / 64 }, .float16);
+        const b2 = try allocZero(arena, &.{ V_Q4, K_Q4 / 64 }, .float16);
+        const mk = try allocZero(arena, &.{1}, .uint8);
+        const ov = try allocZero(arena, &.{ row.m, ntgs, tk_p1 }, .float32);
+        const oi = try allocZero(arena, &.{ row.m, ntgs, tk_p1 }, .int32);
+        const om: ?qs.Tensor = if (row.need_lse) try allocZero(arena, &.{ row.m, ntgs }, .float32) else null;
+        const os: ?qs.Tensor = if (row.need_lse) try allocZero(arena, &.{ row.m, ntgs }, .float32) else null;
         fillF16Rand(xr, row.seed, 1.0);
         fillU8Rand(q2, row.seed + 1);
         fillPosF16Rand(s2, row.seed + 2, 0.03);
@@ -1038,14 +1046,14 @@ test "gpu-f5b-abba: 6. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSe
             .{ .name = "TY", .value = .{ .dtype = .bfloat16 } },
         };
         const v1_outs: []const qs.Tensor = if (row.need_lse) &outs4 else &outs2;
-        var c1 = try compileV1(alloc, &ctx, row.label, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, if (row.need_lse) &onames4 else &onames2, hdr, v1_hint8_decode, &ins, v1_outs, &targs);
+        var c1 = try compileV1(alloc, ctx, row.label, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, if (row.need_lse) &onames4 else &onames2, hdr, v1_hint8_decode, &ins, v1_outs, &targs);
         defer c1.deinit(alloc);
         const sp: pd.LmhS15Spec = .{ .vocab = V_Q4, .top_k_p1 = tk_p1, .need_lse = row.need_lse };
         const Ctx = struct { ctx: *qs.Context, c1: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: pd.LmhS15Spec, settings: rules.LmhSettings, xr: qs.Tensor, q2: qs.Tensor, s2: qs.Tensor, b2: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
-        const rctx = Ctx{ .ctx = &ctx, .c1 = c1, .ins = &ins, .outs = v1_outs, .grid = .{ ntgs * 128, 1, 1 }, .sp = sp, .settings = row.settings, .xr = xr, .q2 = q2, .s2 = s2, .b2 = b2, .mk = mk, .ov = ov, .oi = oi, .om = om, .os = os };
+        const rctx = Ctx{ .ctx = ctx, .c1 = c1, .ins = &ins, .outs = v1_outs, .grid = .{ ntgs * 128, 1, 1 }, .sp = sp, .settings = row.settings, .xr = xr, .q2 = q2, .s2 = s2, .b2 = b2, .mk = mk, .ov = ov, .oi = oi, .om = om, .os = os };
         const pbufs2 = [_]harness.ParityBuffer{ harness.parityBuffer("ov", ov), harness.parityBuffer("oi", oi) };
         const pbufs4 = [_]harness.ParityBuffer{ harness.parityBuffer("ov", ov), harness.parityBuffer("oi", oi), harness.parityBuffer("om", om orelse ov), harness.parityBuffer("os", os orelse ov) };
-        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row.label, rctx, struct {
+        _ = try harness.runStandardSpeedRow(alloc, gate, ctx, row.label, rctx, struct {
             fn f(a: Ctx, enc: *qs.Encoder) !void {
                 try dispatchV1(enc, a.ctx, a.c1, a.ins, a.outs, a.grid, .{ 128, 1, 1 });
             }
@@ -1055,24 +1063,24 @@ test "gpu-f5b-abba: 6. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSe
             }
         }.f, if (row.need_lse) &pbufs4 else &pbufs2, if (row.noisy) cfg_noisy else cfg);
     }
+}
 
-    // Rows 7-9: STEP 15 SIMT GEMV (Qwen4 `M=1` & `M=3` `K=2048` + DeepSeek V4.1 `M=8` `K=5120, V=129280, f32`)
-    for ([_]struct { label: []const u8, m: u32, k: u32, v: u32, out_dt: pd.OutLogitDType, seed: u64, noisy: bool }{
-        .{ .label = "07_s15_gemv_tm1_nolse_m1_k2048_v248320", .m = 1, .k = 2048, .v = 248320, .out_dt = .bfloat16, .seed = 9060, .noisy = false },
-        .{ .label = "08_s15_gemv_tm8_nolse_m3_k2048_v248320", .m = 3, .k = 2048, .v = 248320, .out_dt = .bfloat16, .seed = 9070, .noisy = false },
-        .{ .label = "09_s15_gemv_tm8_nolse_m8_k5120_v129280_ds41", .m = 8, .k = 5120, .v = 129280, .out_dt = .float32, .seed = 9080, .noisy = true },
-    }) |row| {
+fn runGemvSpeedRows(alloc: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena, gate: *harness.SpeedGate, rows: []const GemvSpeedRow) !void {
+    const cfg: harness.GateConfig = .{};
+    const cfg_noisy: harness.GateConfig = .{ .rounds = 15, .max_noise_retries = 4 };
+
+    for (rows) |row| {
         try arena.reset();
         const ntgs = ceilDiv(row.v, 128);
         const tk_p1: u32 = 4;
         const sum64 = rules.resolveQ2Sum64Tg(row.k);
-        const xr = try allocZero(&arena, &.{ row.m, row.k }, .float16);
-        const q2 = try allocZero(&arena, &.{ row.v, row.k / 4 }, .uint8);
-        const s2 = try allocZero(&arena, &.{ row.v, row.k / 64 }, .float16);
-        const b2 = try allocZero(&arena, &.{ row.v, row.k / 64 }, .float16);
-        const mk = try allocZero(&arena, &.{1}, .uint8);
-        const ov = try allocZero(&arena, &.{ row.m, ntgs, tk_p1 }, .float32);
-        const oi = try allocZero(&arena, &.{ row.m, ntgs, tk_p1 }, .int32);
+        const xr = try allocZero(arena, &.{ row.m, row.k }, .float16);
+        const q2 = try allocZero(arena, &.{ row.v, row.k / 4 }, .uint8);
+        const s2 = try allocZero(arena, &.{ row.v, row.k / 64 }, .float16);
+        const b2 = try allocZero(arena, &.{ row.v, row.k / 64 }, .float16);
+        const mk = try allocZero(arena, &.{1}, .uint8);
+        const ov = try allocZero(arena, &.{ row.m, ntgs, tk_p1 }, .float32);
+        const oi = try allocZero(arena, &.{ row.m, ntgs, tk_p1 }, .int32);
         fillF16Rand(xr, row.seed, 1.0);
         fillU8Rand(q2, row.seed + 1);
         fillPosF16Rand(s2, row.seed + 2, 0.03);
@@ -1094,13 +1102,13 @@ test "gpu-f5b-abba: 6. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSe
             .{ .name = "XT", .value = .{ .dtype = .float16 } },
             .{ .name = "TY", .value = .{ .dtype = outDtToQs(row.out_dt) } },
         };
-        var c1 = try compileV1(alloc, &ctx, row.label, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, &.{ "out_v", "out_i" }, hdr, v1_hint8_decode, &ins, &outs, &targs);
+        var c1 = try compileV1(alloc, ctx, row.label, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, &.{ "out_v", "out_i" }, hdr, v1_hint8_decode, &ins, &outs, &targs);
         defer c1.deinit(alloc);
         const sp: pd.LmhS15Spec = .{ .vocab = row.v, .top_k_p1 = tk_p1, .out_dt = row.out_dt };
         const simt_s: rules.LmhSettings = .{ .nax_available = false };
         const Ctx = struct { ctx: *qs.Context, c1: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: pd.LmhS15Spec, settings: rules.LmhSettings, xr: qs.Tensor, q2: qs.Tensor, s2: qs.Tensor, b2: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor };
-        const rctx = Ctx{ .ctx = &ctx, .c1 = c1, .ins = &ins, .outs = &outs, .grid = .{ ntgs * 256, 1, 1 }, .sp = sp, .settings = simt_s, .xr = xr, .q2 = q2, .s2 = s2, .b2 = b2, .mk = mk, .ov = ov, .oi = oi };
-        _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row.label, rctx, struct {
+        const rctx = Ctx{ .ctx = ctx, .c1 = c1, .ins = &ins, .outs = &outs, .grid = .{ ntgs * 256, 1, 1 }, .sp = sp, .settings = simt_s, .xr = xr, .q2 = q2, .s2 = s2, .b2 = b2, .mk = mk, .ov = ov, .oi = oi };
+        _ = try harness.runStandardSpeedRow(alloc, gate, ctx, row.label, rctx, struct {
             fn f(a: Ctx, enc: *qs.Encoder) !void {
                 try dispatchV1(enc, a.ctx, a.c1, a.ins, a.outs, a.grid, .{ 256, 1, 1 });
             }
@@ -1110,6 +1118,42 @@ test "gpu-f5b-abba: 6. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSe
             }
         }.f, &.{ harness.parityBuffer("ov", ov), harness.parityBuffer("oi", oi) }, if (row.noisy) cfg_noisy else cfg);
     }
+}
+
+const ALL_NAX_SPEED_ROWS = [_]NaxSpeedRow{
+    .{ .label = "01_s15_nax_smallm_bn64_nolse_m8_v248320", .m = 8, .bn = 64, .need_lse = false, .macro = "Q2_WIDE_NAX_SMALLM", .settings = .{ .q2_wide_nax_smallm = true }, .seed = 9000, .noisy = true },
+    .{ .label = "02_s15_nax_smallm_bn64_lse_m8_v248320", .m = 8, .bn = 64, .need_lse = true, .macro = "Q2_WIDE_NAX_SMALLM", .settings = .{ .q2_wide_nax_smallm = true }, .seed = 9010, .noisy = true },
+    .{ .label = "03_s15_nax_bn128_nolse_m32_v248320", .m = 32, .bn = 128, .need_lse = false, .macro = "Q2_WIDE_NAX", .settings = .{ .q2_wide_nax = true }, .seed = 9020, .noisy = false },
+    .{ .label = "04_s15_nax_bn128_lse_m32_v248320", .m = 32, .bn = 128, .need_lse = true, .macro = "Q2_WIDE_NAX", .settings = .{ .q2_wide_nax = true }, .seed = 9030, .noisy = false },
+    .{ .label = "05_s15_nax_m128_bn64_nolse_m128_v248320", .m = 128, .bn = 64, .need_lse = false, .macro = "Q2_WIDE_NAX_M128_BN64", .settings = .{ .q2_wide_nax_m128_bn64 = true }, .seed = 9040, .noisy = false },
+    .{ .label = "06_s15_nax_m128_bn64_lse_m128_v248320", .m = 128, .bn = 64, .need_lse = true, .macro = "Q2_WIDE_NAX_M128_BN64", .settings = .{ .q2_wide_nax_m128_bn64 = true }, .seed = 9050, .noisy = false },
+};
+
+const ALL_GEMV_SPEED_ROWS = [_]GemvSpeedRow{
+    .{ .label = "07_s15_gemv_bm1_nolse_m1_k2048_v248320", .m = 1, .k = 2048, .v = 248320, .out_dt = .bfloat16, .seed = 9060, .noisy = false },
+    .{ .label = "08_s15_gemv_bm3_nolse_m3_k2048_v248320", .m = 3, .k = 2048, .v = 248320, .out_dt = .bfloat16, .seed = 9070, .noisy = false },
+    .{ .label = "09_s15_gemv_bm8_nolse_m8_k5120_v129280_ds41", .m = 8, .k = 5120, .v = 129280, .out_dt = .float32, .seed = 9080, .noisy = true },
+};
+
+// =============================================================================
+// Test 6: Standard `-Dmicrobench` Speed Gate (12 real shipped Qwen4 & DeepSeek V4.1 rows)
+// =============================================================================
+test "gpu-f5b-abba: 6. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSeek V4.1 LM-head rows)" {
+    try harness.initSpeedGate();
+    errdefer harness.unwindSpeedGate();
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(768 * 1024 * 1024);
+    defer arena.deinit();
+
+    var gate: harness.SpeedGate = .{};
+    const cfg: harness.GateConfig = .{};
+    const V_Q4: u32 = 248320;
+    const K_Q4: u32 = 2048;
+
+    try runNaxSpeedRows(alloc, &ctx, &arena, &gate, &ALL_NAX_SPEED_ROWS);
+    try runGemvSpeedRows(alloc, &ctx, &arena, &gate, &ALL_GEMV_SPEED_ROWS);
 
     // Rows 10-12: STEP 17 f16 rerank (Qwen4 `greedy k=16 M=8`, `topk_nolse M=32 tk=16`, `topk_lse M=8 tk=16`)
     for ([_]struct { label: []const u8, m: u32, tk: u32, need_lse: bool, ret_tk: bool, rerank_k: u8, seed: u64 }{
@@ -1188,5 +1232,25 @@ test "gpu-f5b-abba: 6. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSe
     }
 
     try gate.finish(12, "gpu-f5b-lmhead");
+    try harness.doneSpeedGate();
+}
+
+// =============================================================================
+// Test 7: Gate 3 Focused 5-Row Speed Gate (Rows 01, 02, 07, 08, 09 via `-Dfilter=gpu-f5b-abba-focus:`)
+// =============================================================================
+test "gpu-f5b-abba-focus: 7. Focused speed gate vs v1 (Rows 01, 02, 07, 08, 09)" {
+    try harness.initSpeedGate();
+    errdefer harness.unwindSpeedGate();
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(768 * 1024 * 1024);
+    defer arena.deinit();
+
+    var gate: harness.SpeedGate = .{};
+    try runNaxSpeedRows(alloc, &ctx, &arena, &gate, ALL_NAX_SPEED_ROWS[0..2]);
+    try runGemvSpeedRows(alloc, &ctx, &arena, &gate, &ALL_GEMV_SPEED_ROWS);
+
+    try gate.finish(5, "gpu-f5b-lmhead-focus");
     try harness.doneSpeedGate();
 }

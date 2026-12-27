@@ -23,7 +23,6 @@ constant uint tnx_fc_lmh_topk        [[function_constant(222)]];
 constant uint tnx_fc_lmh_topk_p1     [[function_constant(223)]];
 constant uint tnx_fc_lmh_topk1       [[function_constant(224)]];
 constant uint tnx_fc_lmh_has_softcap [[function_constant(226)]]; // 0=none (eliminates tanh), 1=softcap
-constant uint tnx_fc_lmh_bm          [[function_constant(227)]]; // SIMT GEMV rows/chunk (1..8)
 #endif
 
 namespace qs_hooks {
@@ -34,9 +33,11 @@ static QS_DEVICE QS_FORCEINLINE int tnx_lmh_imax(int a, int b) { return (a > b) 
 static QS_DEVICE QS_FORCEINLINE bool tnx_lmh_isfinite(float x) {
     return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u;
 }
-/// Hardware NaN-propagating 32-lane f32 max (`qs_nonfinite.h`, single `air.simd_max.f32`).
+/// Hardware 32-lane f32 max on values already filtered by `tnx_lmh_isfinite` (zero NaNs reach this
+/// call; non-finite rows are tracked via `row_nf` / `+INFINITY` poison per `#131`, matching
+/// `q2_lm_head_core.qkh.hpp`).
 static QS_DEVICE QS_FORCEINLINE float tnx_lmh_simd_fmax(float v) {
-    return qs_simd_max_nan_f32(v);
+    return metal::simd_max(v);
 }
 /// Hardware 32-lane unsigned integer min (indices/lanes only — never float logits).
 static QS_DEVICE QS_FORCEINLINE uint tnx_lmh_simd_umin(uint v) {

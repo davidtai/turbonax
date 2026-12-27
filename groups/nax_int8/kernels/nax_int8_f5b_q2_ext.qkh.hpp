@@ -225,6 +225,7 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_nax_reduce_band(
                     }
                 }
                 if (c32 == 0) {
+#pragma clang loop unroll(full)
                     for (int kr = 0; kr < TOP_K_P1; ++kr) {
                         const float bval = tnx_lmh_simd_fmax(val);
                         const uint bidu = tnx_lmh_simd_umin((val == bval) ? uint(idx) : 0xFFFFFFFFu);
@@ -243,6 +244,7 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_nax_reduce_band(
                     if (cmax > thresh_v || (cmax == thresh_v && cidu < uint(thresh_i))) {
                         float mv = (lane < uint(TOP_K_P1)) ? top_v : -INFINITY;
                         int mi = (lane < uint(TOP_K_P1)) ? top_i : VOCAB;
+#pragma clang loop unroll(full)
                         for (int kr = 0; kr < TOP_K_P1; ++kr) {
                             const float bval = tnx_lmh_simd_fmax(val);
                             const uint bidu = tnx_lmh_simd_umin((val == bval) ? uint(idx) : 0xFFFFFFFFu);
@@ -253,6 +255,7 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_nax_reduce_band(
                             }
                             if (lane == win) { val = -INFINITY; idx = VOCAB; }
                         }
+#pragma clang loop unroll(full)
                         for (int kr = 0; kr < TOP_K_P1; ++kr) {
                             const float bval = tnx_lmh_simd_fmax(mv);
                             const uint bidu = tnx_lmh_simd_umin((mv == bval) ? uint(mi) : 0xFFFFFFFFu);
@@ -543,9 +546,10 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_nax_ext_run(
     }
 }
 
-/// Single-owner extended STEP 15 SIMT GEMV (`TM=1` 0-alloca scalar; `TM=8` v1-matched rolled
-/// loop over `bm_cur = min(FC_BM, M - m_base)` so `M=3` runs 3 rows and `M=8` matches v1's
-/// compact rolled K-loop with AGX-promoted `[8 x float]` accumulators) + `#131` non-finite poison.
+/// Single-owner extended STEP 15 SIMT GEMV (`BM = 1..8` single-chunk exact match to v1
+/// `Q2_WIDE_M == 0`, plus `kMultiChunk = true` `TM = 8` for `M = 9..1024` matching v1
+/// `Q2_WIDE_M == 1, WIDE_REG_W == 0`) with compile-time `BM` + `#pragma clang loop unroll(full)`
+/// so AGX promotes `[BM x float]` accumulators into registers (0 stack traffic) + `#131` poison.
 template <typename Loader, typename Bindings, typename Params>
 static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
     QS_CONST_REF(Bindings) b,
@@ -556,12 +560,12 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
     uint lane
 ) {
     using namespace metal;
-    constexpr int TM = Loader::kBm;
+    constexpr int BM = Loader::kBm;
     constexpr bool NEED_LSE = Loader::kNeedLse;
+    constexpr bool MULTI_CHUNK = Loader::kMultiChunk;
     constexpr int NSG = 8, LPR = 8, ROWS_SG = 4, ROWS_PASS = 32, N_PASSES = 4, BN = 128;
 
     const int M = int(p.qs__op_m_rows);
-    const int BM = (TM == 1) ? 1 : Loader::bm();
     const int K = Loader::k_dim();
     const int ng64 = K / 64;
     const int VOCAB = Loader::vocab();
@@ -582,26 +586,31 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
     const device half* wb_q2 = reinterpret_cast<const device half*>(b.qs__op_wb_q2);
 
     threadgroup float* x_sum64 = reinterpret_cast<threadgroup float*>(smem_raw);
-    threadgroup float* tg_v = x_sum64 + TM * 32;
-    threadgroup int* tg_i = reinterpret_cast<threadgroup int*>(tg_v + TM * ROWS_PASS);
+    threadgroup float* tg_v = x_sum64 + BM * 32;
+    threadgroup int* tg_i = reinterpret_cast<threadgroup int*>(tg_v + BM * ROWS_PASS);
 
-    const int m_limit = (TM == 1) ? 1 : M;
-    for (int m_base = 0; m_base < m_limit; m_base += BM) {
-        if (TM > 1 && m_base > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-        const int bm_cur = (TM == 1) ? 1 : tnx_lmh_imin(BM, M - m_base);
-        const device half* x_chunk = (TM == 1) ? x_rot : (x_rot + size_t(m_base) * size_t(K));
+    const auto run_chunk = [&](int m_base) __attribute__((always_inline)) {
+        int m_idx[BM];
+        if constexpr (MULTI_CHUNK) {
+#pragma clang loop unroll(full)
+            for (int ml = 0; ml < BM; ++ml) {
+                m_idx[ml] = tnx_lmh_imin(m_base + ml, M - 1);
+            }
+        }
 
         if (sum64_tg) {
-            for (int ml = 0; ml < bm_cur; ++ml) {
-                tnx_q2_x_sum64_row(x_chunk + size_t(ml) * size_t(K), K, ng64, tid, x_sum64 + ml * 32);
+            for (int ml = 0; ml < BM; ++ml) {
+                const int m_row = MULTI_CHUNK ? m_idx[ml] : ml;
+                tnx_q2_x_sum64_row(x_rot + size_t(m_row) * size_t(K), K, ng64, tid, x_sum64 + ml * 32);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        float best_v[TM];
-        int best_i[TM];
+        float best_v[BM];
+        int best_i[BM];
         if (!NEED_LSE && topk1) {
-            for (int ml = 0; ml < bm_cur; ++ml) {
+#pragma clang loop unroll(full)
+            for (int ml = 0; ml < BM; ++ml) {
                 best_v[ml] = -INFINITY;
                 best_i[ml] = VOCAB;
             }
@@ -619,8 +628,9 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
             const device half* ws_row = ws_q2 + size_t(n_safe) * size_t(ng64);
             const device half* wb_row = wb_q2 + size_t(n_safe) * size_t(ng64);
 
-            float acc[TM];
-            for (int ml = 0; ml < bm_cur; ++ml) acc[ml] = 0.0f;
+            float acc[BM];
+#pragma clang loop unroll(full)
+            for (int ml = 0; ml < BM; ++ml) acc[ml] = 0.0f;
 
             if (lk < ng64) {
                 uint4 pw_cur = *reinterpret_cast<const device uint4*>(w_row + size_t(lk) * 16u);
@@ -641,18 +651,22 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
                     half4 h0, h1, h2, h3, h4, h5, h6, h7;
                     tnx_q2_decode16(pw_cur.x, h0, h1, h2, h3);
                     tnx_q2_decode16(pw_cur.y, h4, h5, h6, h7);
-                    float d_grp[TM];
-                    float s_grp[TM];
-                    for (int ml = 0; ml < bm_cur; ++ml) {
-                        const device half4* xp = reinterpret_cast<const device half4*>(x_chunk + size_t(ml) * size_t(K) + size_t(g) * 64u);
+                    float d_grp[BM];
+                    float s_grp[BM];
+#pragma clang loop unroll(full)
+                    for (int ml = 0; ml < BM; ++ml) {
+                        const int m_row = MULTI_CHUNK ? m_idx[ml] : ml;
+                        const device half4* xp = reinterpret_cast<const device half4*>(x_rot + size_t(m_row) * size_t(K) + size_t(g) * 64u);
                         float s_lo = 0.0f;
                         d_grp[ml] = tnx_q2_dot32_dev(xp, h0, h1, h2, h3, h4, h5, h6, h7, !sum64_tg, s_lo);
                         if (!sum64_tg) s_grp[ml] = s_lo;
                     }
                     tnx_q2_decode16(pw_cur.z, h0, h1, h2, h3);
                     tnx_q2_decode16(pw_cur.w, h4, h5, h6, h7);
-                    for (int ml = 0; ml < bm_cur; ++ml) {
-                        const device half4* xp = reinterpret_cast<const device half4*>(x_chunk + size_t(ml) * size_t(K) + size_t(g) * 64u + 32u);
+#pragma clang loop unroll(full)
+                    for (int ml = 0; ml < BM; ++ml) {
+                        const int m_row = MULTI_CHUNK ? m_idx[ml] : ml;
+                        const device half4* xp = reinterpret_cast<const device half4*>(x_rot + size_t(m_row) * size_t(K) + size_t(g) * 64u + 32u);
                         float s_hi = 0.0f;
                         const float d = d_grp[ml] + tnx_q2_dot32_dev(xp, h0, h1, h2, h3, h4, h5, h6, h7, !sum64_tg, s_hi);
                         const float sx = sum64_tg ? x_sum64[ml * 32 + g] : (s_grp[ml] + s_hi);
@@ -662,7 +676,8 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
                 }
             }
 
-            for (int ml = 0; ml < bm_cur; ++ml) {
+#pragma clang loop unroll(full)
+            for (int ml = 0; ml < BM; ++ml) {
                 float a = acc[ml];
                 a += simd_shuffle_xor(a, ushort(1));
                 a += simd_shuffle_xor(a, ushort(2));
@@ -676,7 +691,8 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
 
             if (!NEED_LSE && topk1) {
                 if (lk == 0) {
-                    for (int ml = 0; ml < bm_cur; ++ml) {
+#pragma clang loop unroll(full)
+                    for (int ml = 0; ml < BM; ++ml) {
                         if (active) {
                             const float cval = Loader::round_score(acc[ml], p);
                             if (tnx_lmh_isfinite(cval)) {
@@ -693,7 +709,8 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
                 }
             } else {
                 if (lk == 0) {
-                    for (int ml = 0; ml < bm_cur; ++ml) {
+#pragma clang loop unroll(full)
+                    for (int ml = 0; ml < BM; ++ml) {
                         float val = -INFINITY;
                         int idx = VOCAB;
                         if (active) {
@@ -708,7 +725,8 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                if (int(sgi) < bm_cur) {
+                const int m_sg = MULTI_CHUNK ? (m_base + int(sgi)) : int(sgi);
+                if (int(sgi) < BM && (!MULTI_CHUNK || m_sg < M)) {
                     const float v = tg_v[int(sgi) * ROWS_PASS + int(lane)];
                     const int id = tg_i[int(sgi) * ROWS_PASS + int(lane)];
                     if constexpr (NEED_LSE) {
@@ -725,7 +743,8 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
         }
 
         if (!NEED_LSE && topk1) {
-            for (int ml = 0; ml < bm_cur; ++ml) {
+#pragma clang loop unroll(full)
+            for (int ml = 0; ml < BM; ++ml) {
                 float bv = best_v[ml];
                 int bi = best_i[ml];
                 const float ov8 = simd_shuffle_xor(bv, ushort(8));
@@ -740,8 +759,8 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (int(sgi) < bm_cur) {
-                const int m_sg = m_base + int(sgi);
+            const int m_sg = MULTI_CHUNK ? (m_base + int(sgi)) : int(sgi);
+            if (int(sgi) < BM && (!MULTI_CHUNK || m_sg < M)) {
                 float bv = (lane < uint(NSG)) ? tg_v[int(sgi) * NSG + int(lane)] : -INFINITY;
                 int bi = (lane < uint(NSG)) ? tg_i[int(sgi) * NSG + int(lane)] : VOCAB;
 #pragma clang loop unroll(full)
@@ -758,8 +777,8 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
                 }
             }
         } else {
-            if (int(sgi) < bm_cur) {
-                const int m_sg = m_base + int(sgi);
+            const int m_sg = MULTI_CHUNK ? (m_base + int(sgi)) : int(sgi);
+            if (int(sgi) < BM && (!MULTI_CHUNK || m_sg < M)) {
                 const size_t ms_idx = size_t(m_sg) * size_t(NUM_TGS) + size_t(tgid);
                 const bool is_nf = (as_type<uint>(top_v) == 0x7F800000u);
                 if constexpr (NEED_LSE) {
@@ -774,6 +793,15 @@ static QS_DEVICE QS_FORCEINLINE void tnx_q2_gemv_ext_run(
                     b.qs__op_out_i[base_k + size_t(lane)] = (!is_nf && tnx_lmh_isfinite(top_v)) ? top_i : VOCAB;
                 }
             }
+        }
+    };
+
+    if constexpr (!MULTI_CHUNK) {
+        run_chunk(0);
+    } else {
+        for (int m_base = 0; m_base < M; m_base += BM) {
+            if (m_base > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            run_chunk(m_base);
         }
     }
 }
@@ -821,21 +849,21 @@ struct Q2NaxExtM128Bn64LseLoader   { typedef Q2G64NaxExtLoaderBase<64,  32, 2, 4
 struct Q2NaxExtBn128NoLseLoader    { typedef Q2G64NaxExtLoaderBase<128, 32, 1, 4, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
 struct Q2NaxExtBn128LseLoader      { typedef Q2G64NaxExtLoaderBase<128, 32, 1, 4, true>  Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
 
-// ── 2. Extended STEP 15 Q2-G64 SIMT GEMV & WideGemv loaders (4 graphs) ──
-template <int kTmVal, bool kNeedLseVal>
+// ── 2. Extended STEP 15 Q2-G64 SIMT GEMV (`BM=1..8`) & WideGemv (`M>8`) loaders (18 graphs) ──
+template <int kBmVal, bool kNeedLseVal, bool kMultiChunkVal = false>
 struct Q2G64GemvExtLoaderBase {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR bool kIsExt = true;
-    QS_STATIC_CONSTEXPR int kBm = kTmVal;
+    QS_STATIC_CONSTEXPR int kBm = kBmVal;
     QS_STATIC_CONSTEXPR bool kNeedLse = kNeedLseVal;
-    QS_STATIC_CONSTEXPR qs_u32 kSmemBytes = qs_u32(kTmVal) * 384u;
+    QS_STATIC_CONSTEXPR bool kMultiChunk = kMultiChunkVal;
+    QS_STATIC_CONSTEXPR qs_u32 kSmemBytes = qs_u32(kBmVal) * 384u;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) {
         return ctx.qs__op_x_rot[(size_t)ctx.row_idx * 2048u + (size_t)ctx.col_idx];
     }
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    static QS_DEVICE QS_FORCEINLINE int bm() { return (kTmVal == 1) ? 1 : int(tnx_fc_lmh_bm); }
     static QS_DEVICE QS_FORCEINLINE int k_dim() { return int(tnx_fc_n8g_k); }
     static QS_DEVICE QS_FORCEINLINE int vocab() { return int(tnx_fc_lmh_vocab); }
     static QS_DEVICE QS_FORCEINLINE int num_tgs() { return int(tnx_fc_lmh_num_tgs); }
@@ -859,10 +887,27 @@ struct Q2G64GemvExtLoaderBase {
 #endif
 };
 
-struct Q2GemvExtTm1NoLseLoader     { typedef Q2G64GemvExtLoaderBase<1, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
-struct Q2GemvExtTm1LseLoader       { typedef Q2G64GemvExtLoaderBase<1, true>  Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
-struct Q2GemvExtTm8NoLseLoader     { typedef Q2G64GemvExtLoaderBase<8, false> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
-struct Q2GemvExtTm8LseLoader       { typedef Q2G64GemvExtLoaderBase<8, true>  Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } };
+#define TNX_Q2_GEMV_EXT_LOADER(NAME_, BM_, LSE_, MC_) \
+    struct NAME_ { typedef Q2G64GemvExtLoaderBase<BM_, LSE_, MC_> Impl; template <typename CtxT> static QS_DEVICE QS_FORCEINLINE qs_f16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } }
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm1NoLseLoader,  1, false, false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm1LseLoader,    1, true,  false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm2NoLseLoader,  2, false, false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm2LseLoader,    2, true,  false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm3NoLseLoader,  3, false, false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm3LseLoader,    3, true,  false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm4NoLseLoader,  4, false, false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm4LseLoader,    4, true,  false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm5NoLseLoader,  5, false, false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm5LseLoader,    5, true,  false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm6NoLseLoader,  6, false, false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm6LseLoader,    6, true,  false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm7NoLseLoader,  7, false, false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm7LseLoader,    7, true,  false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm8NoLseLoader,  8, false, false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtBm8LseLoader,    8, true,  false);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtWideNoLseLoader, 8, false, true);
+TNX_Q2_GEMV_EXT_LOADER(Q2GemvExtWideLseLoader,   8, true,  true);
+#undef TNX_Q2_GEMV_EXT_LOADER
 
 // ── 3. Extended STEP 17 Q2-G64 rerank loaders (4 caller-backed f16 graphs: greedy_k16, greedy_k32, topk_nolse, topk_lse) ──
 template <bool kNeedLseVal, bool kReturnTopKVal, int kRerankKVal = 32>

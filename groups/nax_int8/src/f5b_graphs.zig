@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Package E F5b KGDAG graphs for `groups/nax_int8/` Q2-G64 LM Head (exact 14 shipped caller-backed graphs):
+//! Package E F5b KGDAG graphs for `groups/nax_int8/` Q2-G64 LM Head (28 shipped caller-backed graphs):
 //!   - STEP 15 NAX (`Q2G64NaxSmallMCore` ext, 6 graphs): `{bn64,m128_bn64,bn128} x {nolse,lse}` (`M <= 1024`, 0 allocas)
-//!   - STEP 15 GEMV (`Q2G64GemvTop32Core` ext, 4 graphs): `{tm1,tm8} x {nolse,lse}` (`tm1` 0 allocas; `tm8` v1-matched rolled arrays)
+//!   - STEP 15 GEMV (`Q2G64GemvTop32Core` ext, 18 graphs): `{bm1..bm8,wide} x {nolse,lse}` (compile-time BM matching v1)
 //!   - STEP 17 (`Q2Top32RerankBlkCore` ext, 4 graphs): `f16_{greedy_k16,greedy_k32,topk_nolse,topk_lse}` (`0 allocas`, exact v1 SMEM)
 
 const std = @import("std");
@@ -233,7 +233,6 @@ pub const LmhS15Entry = struct {
     id: [:0]const u8,
     uses_nax: bool,
     uses_sum64_fc: bool,
-    uses_bm_fc: bool,
     need_lse: bool,
     smem: u32,
     graph: tree.Graph,
@@ -245,7 +244,6 @@ fn makeS15NaxEntry(comptime tag: []const u8, comptime loader: []const u8, compti
         .id = id,
         .uses_nax = true,
         .uses_sum64_fc = false,
-        .uses_bm_fc = false,
         .need_lse = need_lse,
         .smem = smem,
         .graph = makeMapGraph(
@@ -255,19 +253,14 @@ fn makeS15NaxEntry(comptime tag: []const u8, comptime loader: []const u8, compti
     };
 }
 
-fn makeS15GemvEntry(comptime tm: u32, comptime need_lse: bool) LmhS15Entry {
-    const mtag = if (tm == 1) "tm1_" else "tm8_";
-    const id = "nax_int8_f5b_s15_gemv_" ++ mtag ++ (if (need_lse) "lse" else "nolse");
-    const loader = if (tm == 1)
-        (if (need_lse) "Q2GemvExtTm1LseLoader" else "Q2GemvExtTm1NoLseLoader")
-    else
-        (if (need_lse) "Q2GemvExtTm8LseLoader" else "Q2GemvExtTm8NoLseLoader");
-    const smem: u32 = tm * 384;
+fn makeS15GemvEntry(comptime tag: []const u8, comptime loader_base: []const u8, comptime bm: u32, comptime need_lse: bool) LmhS15Entry {
+    const id = "nax_int8_f5b_s15_gemv_" ++ tag ++ "_" ++ (if (need_lse) "lse" else "nolse");
+    const loader = loader_base ++ (if (need_lse) "LseLoader" else "NoLseLoader");
+    const smem: u32 = bm * 384;
     return .{
         .id = id,
         .uses_nax = false,
         .uses_sum64_fc = true,
-        .uses_bm_fc = (tm > 1),
         .need_lse = need_lse,
         .smem = smem,
         .graph = makeMapGraph(
@@ -277,8 +270,10 @@ fn makeS15GemvEntry(comptime tm: u32, comptime need_lse: bool) LmhS15Entry {
     };
 }
 
-/// Ordered identically to `f5a_rules.Q2Pass1Route` (`@intFromEnum(route) * 2 + @intFromBool(need_lse)`):
-///   0..1: `nax_smallm_bn64`, 2..3: `nax_m128_bn64`, 4..5: `nax_bn128`, 6..7: `simt_tm1`, 8..9: `simt_tm8`.
+/// STEP 15 table (24 graphs):
+///   0..1: `nax_smallm_bn64`, 2..3: `nax_m128_bn64`, 4..5: `nax_bn128`,
+///   6..21: `gemv_bm1..bm8` (`M = 1..8`, exact v1 single-chunk `Q2_WIDE_M == 0`),
+///   22..23: `gemv_wide` (`M = 9..1024`, `TM = 8`, exact v1 `Q2_WIDE_M == 1`).
 pub const LMH_S15_TABLE = [_]LmhS15Entry{
     makeS15NaxEntry("bn64", "Q2NaxExtBn64NoLseLoader", 9216, false),
     makeS15NaxEntry("bn64", "Q2NaxExtBn64LseLoader", 9216, true),
@@ -286,10 +281,24 @@ pub const LMH_S15_TABLE = [_]LmhS15Entry{
     makeS15NaxEntry("m128_bn64", "Q2NaxExtM128Bn64LseLoader", 9216, true),
     makeS15NaxEntry("bn128", "Q2NaxExtBn128NoLseLoader", 18432, false),
     makeS15NaxEntry("bn128", "Q2NaxExtBn128LseLoader", 18432, true),
-    makeS15GemvEntry(1, false),
-    makeS15GemvEntry(1, true),
-    makeS15GemvEntry(8, false),
-    makeS15GemvEntry(8, true),
+    makeS15GemvEntry("bm1", "Q2GemvExtBm1", 1, false),
+    makeS15GemvEntry("bm1", "Q2GemvExtBm1", 1, true),
+    makeS15GemvEntry("bm2", "Q2GemvExtBm2", 2, false),
+    makeS15GemvEntry("bm2", "Q2GemvExtBm2", 2, true),
+    makeS15GemvEntry("bm3", "Q2GemvExtBm3", 3, false),
+    makeS15GemvEntry("bm3", "Q2GemvExtBm3", 3, true),
+    makeS15GemvEntry("bm4", "Q2GemvExtBm4", 4, false),
+    makeS15GemvEntry("bm4", "Q2GemvExtBm4", 4, true),
+    makeS15GemvEntry("bm5", "Q2GemvExtBm5", 5, false),
+    makeS15GemvEntry("bm5", "Q2GemvExtBm5", 5, true),
+    makeS15GemvEntry("bm6", "Q2GemvExtBm6", 6, false),
+    makeS15GemvEntry("bm6", "Q2GemvExtBm6", 6, true),
+    makeS15GemvEntry("bm7", "Q2GemvExtBm7", 7, false),
+    makeS15GemvEntry("bm7", "Q2GemvExtBm7", 7, true),
+    makeS15GemvEntry("bm8", "Q2GemvExtBm8", 8, false),
+    makeS15GemvEntry("bm8", "Q2GemvExtBm8", 8, true),
+    makeS15GemvEntry("wide", "Q2GemvExtWide", 8, false),
+    makeS15GemvEntry("wide", "Q2GemvExtWide", 8, true),
 };
 
 // =============================================================================
@@ -365,7 +374,7 @@ pub const GRAPHS: [TOTAL_GRAPHS]GraphEntry = blk: {
 };
 
 comptime {
-    if (TOTAL_GRAPHS != 14) @compileError("f5b_graphs must contain exact 14 shipped caller-backed Q2 LM-head graphs");
+    if (TOTAL_GRAPHS != 28) @compileError("f5b_graphs must contain exact 28 shipped caller-backed Q2 LM-head graphs");
     if (@sizeOf(F5bSoftcapParams) != 8) @compileError("F5bSoftcapParams must be 8 bytes");
     if (@sizeOf(F5bMRowsSoftcapParams) != 12) @compileError("F5bMRowsSoftcapParams must be 12 bytes");
 }

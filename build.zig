@@ -2618,7 +2618,7 @@ pub fn build(b: *std.Build) void {
     const f5b_abba_test = addStrictTest(b, .{
         .name = "turbonax-f5b-lmhead-gate",
         .root_module = f5b_gate_mod,
-        .filters = &.{"gpu-f5b-abba:"},
+        .filters = if (v2_filters.len > 0) v2_filters else &.{"gpu-f5b-abba:"},
     });
     const gpu_f5b_compile_step = b.step("gpu-f5b-lmhead-compile", "Compile Package E F5b (nax_int8 LM Head) GPU parity and standard speed gate");
     gpu_f5b_compile_step.dependOn(&b.addInstallArtifact(f5b_parity_test, .{}).step);
