@@ -97,7 +97,7 @@ Scalar parameters: the single-W and hint4l graphs take one `u32` `m_rows` (`MoeR
 
 - `gpu-coop-b256-parity: served-dispatch PR10 Coop B256 Stage 1+2 4-row bit-exact + GPU mutants` and `gpu-coop-b256-abba: served-dispatch PR10 Coop B256 Stage 1+2 4-row bit-exact + paired A/B/B/A` in `tests/gpu_served_dispatch_gate.zig`, through `tests/gpu_moe_coop_b256_gate.zig` (the per-row gate against verbatim v1 for `L157`, `L315`, `L187` and `L213`, with GPU mutants).
 - `gpu-moe-inline-s1-parity` and `gpu-moe-inline-s1-gate` in `tests/gpu_moe_inline_s1_gate.zig`.
-- `gpu-moe-inline-crossover-parity: 0-ULP S1 (ko32_f2 + ko64_f1) & S2 (bm64) parity + boundaries + 4 S1 mutants` and `gpu-moe-inline-crossover-gate: M5 Ultra Stage-1 K-outer crossover ladder (512..8192 + 17724 L157 grid-swap)` in `tests/gpu_moe_inline_crossover_gate.zig`.
+- `gpu-moe-inline-crossover-parity: 0-ULP S1 (ko32_f2 + ko64_f1) & S2 (bm64) parity + boundaries + 4 S1 mutants` in `tests/gpu_moe_inline_crossover_gate.zig`.
 - `host: Coop Stage-1 contracts accept min/max domain bounds and refuse one-past + alignment` and `host: Coop Stage-1 HINT4L inline contract accepts min/max bounds and refuses one-past, alignment, dtype, aliasing` in `groups/nax_int8/src/moe_coop_b256.zig`.
 - The all-shader AIR lint in `tools/turbonax_air_check.zig` compiles and checks all four generated shaders.
 

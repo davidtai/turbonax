@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const nax_bf16 = @import("turbonax_nax_bf16");
 const gdn = @import("turbonax_gdn");
 const qsa = @import("turbonax_qsa");
@@ -1604,29 +1605,29 @@ test "gpu-oq4e-gdn-attn-lm-gate: standard micro-speed gate across 1..16 rows" {
                     _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 8, .group_size = 64 }, firstRows(self.x_h, self.m), self.w_av.w_q, self.w_av.scales, self.w_av.biases, firstRows(self.a_v_raw, self.m), null);
                     _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 8, .group_size = 64 }, firstRows(self.x_h, self.m), self.w_ai.w_q, self.w_ai.scales, self.w_ai.biases, firstRows(self.a_idx, self.m), null);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.stridedSliceCopyBf16(self.ctx.dev, &self.ctx.pipelines, enc, firstRows(self.a_q_full, self.m), firstRows(self.a_q_raw, self.m), self.m_u32 * fx.ATTN_HQ, 2, 0, 1, fx.ATTN_HD);
-                    try qs.ops.stridedSliceCopyBf16(self.ctx.dev, &self.ctx.pipelines, enc, firstRows(self.a_q_full, self.m), firstRows(self.a_q_gate, self.m), self.m_u32 * fx.ATTN_HQ, 2, 1, 1, fx.ATTN_HD);
+                    try qs_ops.ops.stridedSliceCopyBf16(self.ctx.dev, &self.ctx.pipelines, enc, firstRows(self.a_q_full, self.m), firstRows(self.a_q_raw, self.m), self.m_u32 * fx.ATTN_HQ, 2, 0, 1, fx.ATTN_HD);
+                    try qs_ops.ops.stridedSliceCopyBf16(self.ctx.dev, &self.ctx.pipelines, enc, firstRows(self.a_q_full, self.m), firstRows(self.a_q_gate, self.m), self.m_u32 * fx.ATTN_HQ, 2, 1, 1, fx.ATTN_HD);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, enc, try viewAs(self.a_q_raw, &.{ self.mi * fx.ATTN_HQ, fx.ATTN_HD }, .bfloat16), self.q_norm_bf16, try viewAs(self.a_q_norm, &.{ self.mi * fx.ATTN_HQ, fx.ATTN_HD }, .bfloat16), fx.EPS, .fast_lossless);
-                    try qs.ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, enc, try viewAs(self.a_k_raw, &.{ self.mi * fx.ATTN_HKV, fx.ATTN_HD }, .bfloat16), self.k_norm_bf16, try viewAs(self.a_k_norm, &.{ self.mi * fx.ATTN_HKV, fx.ATTN_HD }, .bfloat16), fx.EPS, .fast_lossless);
+                    try qs_ops.ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, enc, try viewAs(self.a_q_raw, &.{ self.mi * fx.ATTN_HQ, fx.ATTN_HD }, .bfloat16), self.q_norm_bf16, try viewAs(self.a_q_norm, &.{ self.mi * fx.ATTN_HQ, fx.ATTN_HD }, .bfloat16), fx.EPS, .fast_lossless);
+                    try qs_ops.ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, enc, try viewAs(self.a_k_raw, &.{ self.mi * fx.ATTN_HKV, fx.ATTN_HD }, .bfloat16), self.k_norm_bf16, try viewAs(self.a_k_norm, &.{ self.mi * fx.ATTN_HKV, fx.ATTN_HD }, .bfloat16), fx.EPS, .fast_lossless);
                     enc.memoryBarrierBuffers();
                     const q_bhsd = viewBhsdFromMhd(firstRows(self.a_q_norm, self.m), self.mi, fx.ATTN_HQ, fx.ATTN_HD);
                     const k_bhsd = viewBhsdFromMhd(firstRows(self.a_k_norm, self.m), self.mi, fx.ATTN_HKV, fx.ATTN_HD);
                     const v_bhsd = viewBhsdFromMhd(try viewAs(self.a_v_raw, &.{ self.mi, fx.ATTN_HKV, fx.ATTN_HD }, .bfloat16), self.mi, fx.ATTN_HKV, fx.ATTN_HD);
-                    try qs.ops.rope(self.ctx.dev, &self.ctx.pipelines, enc, q_bhsd, self.q_rot, fx.ATTN_ROT, false, fx.ROPE_THETA, 1.0, @intCast(self.past_u32), .mlx);
-                    try qs.ops.rope(self.ctx.dev, &self.ctx.pipelines, enc, k_bhsd, self.k_rot, fx.ATTN_ROT, false, fx.ROPE_THETA, 1.0, @intCast(self.past_u32), .mlx);
+                    try qs_ops.ops.rope(self.ctx.dev, &self.ctx.pipelines, enc, q_bhsd, self.q_rot, fx.ATTN_ROT, false, fx.ROPE_THETA, 1.0, @intCast(self.past_u32), .mlx);
+                    try qs_ops.ops.rope(self.ctx.dev, &self.ctx.pipelines, enc, k_bhsd, self.k_rot, fx.ATTN_ROT, false, fx.ROPE_THETA, 1.0, @intCast(self.past_u32), .mlx);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.kvAppendPairBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.k_rot, v_bhsd, self.kv_k_cache, self.kv_v_cache, self.past_u32);
+                    try qs_ops.ops.kvAppendPairBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.k_rot, v_bhsd, self.kv_k_cache, self.kv_v_cache, self.past_u32);
                     enc.memoryBarrierBuffers();
                     const kv_k_act = sliceKvActive(self.kv_k_cache, self.total_kv_i);
                     const kv_v_act = sliceKvActive(self.kv_v_cache, self.total_kv_i);
                     if (self.m_u32 >= 9) {
-                        try qs.mlx_sdpa_stock.dispatchFull(self.ctx.dev, &self.ctx.pipelines, enc, self.q_rot, kv_k_act, kv_v_act, null, .{ 0, 0, 0 }, null, self.a_sdpa_bhsd, self.sdpa_scale, true, -1, true, 64, 32, 4, 2, .mlx_abi);
+                        try qs_ops.mlx_sdpa_stock.dispatchFull(self.ctx.dev, &self.ctx.pipelines, enc, self.q_rot, kv_k_act, kv_v_act, null, .{ 0, 0, 0 }, null, self.a_sdpa_bhsd, self.sdpa_scale, true, -1, true, 64, 32, 4, 2, .mlx_abi);
                     } else {
-                        try qs.ops.sdpa(self.ctx.dev, &self.ctx.pipelines, enc, self.q_rot, kv_k_act, kv_v_act, self.a_sdpa_bhsd, self.sdpa_scale, true, self.past_u32, .mlx);
+                        try qs_ops.ops.sdpa(self.ctx.dev, &self.ctx.pipelines, enc, self.q_rot, kv_k_act, kv_v_act, self.a_sdpa_bhsd, self.sdpa_scale, true, self.past_u32, .mlx);
                     }
                     enc.memoryBarrierBuffers();
-                    try qs.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, viewMhdFromBhsd(self.a_sdpa_bhsd, self.mi, fx.ATTN_HQ, fx.ATTN_HD), firstRows(self.a_mhd, self.m));
+                    try qs_ops.ops.copyStrided(self.ctx.dev, &self.ctx.pipelines, enc, viewMhdFromBhsd(self.a_sdpa_bhsd, self.mi, fx.ATTN_HQ, fx.ATTN_HD), firstRows(self.a_mhd, self.m));
                     enc.memoryBarrierBuffers();
                     _ = try nax_bf16.sigtab_gates.encodeSigmoidGateMul(self.ctx.dev, &self.ctx.pipelines, enc, .{
                         .x = try viewAs(self.a_mhd, &.{ self.mi, fx.ATTN_HQ * fx.ATTN_HD }, .bfloat16),
@@ -1714,7 +1715,7 @@ test "gpu-oq4e-gdn-attn-lm-gate: standard micro-speed gate across 1..16 rows" {
                 fn runOld(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                     _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, .{ .bits = 6, .group_size = 64 }, firstRows(self.x_h, self.m), self.w_lm.w_q, self.w_lm.scales, self.w_lm.biases, firstRows(self.y_lm_bf16, self.m), null);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.cast(self.ctx.dev, &self.ctx.pipelines, enc, firstRows(self.y_lm_bf16, self.m), firstRows(self.y_lm_f32, self.m));
+                    try qs_ops.ops.cast(self.ctx.dev, &self.ctx.pipelines, enc, firstRows(self.y_lm_bf16, self.m), firstRows(self.y_lm_f32, self.m));
                 }
                 fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                     _ = try rq.encodeQ6G64(self.ctx.dev, &self.ctx.pipelines, enc, .{
