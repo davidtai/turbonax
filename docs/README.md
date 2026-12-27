@@ -220,4 +220,4 @@ The old specification path [int8-formats.md](int8-formats.md) now points to the 
 | `src/tune.zig` | The tuning tables, their choice rule and the candidate configs | repository [README](../README.md#the-tuning-table) |
 | `src/digests.txt`, `src/digests.zig` | The sha256 of every .metal file and its test | repository [README](../README.md#tests) |
 | `tools/quantize/` | The HINT4 quantizer, which also writes the HINT8 trunk and HINT8 expert banks | [tools/quantize/README.md](../tools/quantize/README.md), [formats/hint4.md](formats/hint4.md#the-quantizer) |
-| `src/suite.zig`, `src/tests.zig`, `src/pack_test.zig`, `src/host.zig`, `src/arrays.zig` | The tests as functions, the GPU test root, the MLX-free pack test root, and the CPU references and operands | repository [README](../README.md#tests) |
+| `src/suite.zig`, `src/tests.zig`, `src/host.zig`, `src/arrays.zig` | The v1 tests as functions, the v1 GPU test root, and the CPU references and operands (MLX-free pack tests live in `groups/quant/src/pack/`) | repository [README](../README.md#tests) |
