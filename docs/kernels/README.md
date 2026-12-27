@@ -38,8 +38,6 @@ Choose the scale layout first. A row scale can be applied after a dot product. B
 |---|---|
 | [`gemm.metal`](../../src/kernels/gemm.metal), [`reduce.metal`](../../src/kernels/reduce.metal) | Compute output tiles, then combine split-K partials when different groups own slices of the same dot product. |
 | [`w8a8_quant.metal`](../../src/w8a8/w8a8_quant.metal), [`rq.metal`](../../src/w8a8/rq.metal) | Create activation codes and scales. Check whether the caller already supplied rotated inputs before scheduling a rotation. |
-| [`w8a8_gemm_body.metal`](../../src/w8a8/w8a8_gemm_body.metal), [`w8a8_fold.metal`](../../src/w8a8/w8a8_fold.metal) | Multiply int8 tiles and apply the activation and weight scales to each integer partial. |
-| [`w8a8_epi_plain.metal`](../../src/w8a8/w8a8_epi_plain.metal), [`w8a8_epi_swiglu.metal`](../../src/w8a8/w8a8_epi_swiglu.metal) | Store a projection directly or combine paired gate and up outputs with SwiGLU. |
 
 ## Token decode and LM heads
 

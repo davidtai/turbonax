@@ -13,11 +13,10 @@ const builtin = @import("builtin");
 /// The operand kinds of the library's GEMM.
 pub const Kind = enum { int8, bf16 };
 
-/// One kernel config (src/kernels/gemm.metal's defines; modes 2 and 3 also src/w8a8/w8a8_fold.metal's).
+/// One kernel config (src/kernels/gemm.metal's defines).
 pub const Config = struct {
     /// 0: device tensors with the library's K loop; 1: a K loop of `bk`-deep slices; 2: a block fold (`gemmI8Block`)
-    /// on gemm.metal's cooperative tile, one `fb`-deep multiply a K-block (layout C); 3: a block fold on
-    /// w8a8_fold.metal's per-SIMD-group MMAs, a 64 x 128 tile of 8 SIMD groups (layout S).
+    /// on gemm.metal's cooperative tile, one `fb`-deep multiply a K-block.
     mode: c_int = 0,
     bm: c_int,
     bn: c_int,
@@ -32,7 +31,7 @@ pub const Config = struct {
     /// each slice's sums stored apart, then one pass adds the slices and applies the epilogue. int8 sums add exactly in
     /// int32, so the bits do not change; bf16's f32 sums change order. 1: no split.
     split: c_int = 1,
-    /// Modes 2 and 3, the format's fold (docs/int8-formats.md; set from the format by `withFormat`): 1 `B` / `B/R`
+    /// Mode 2, the format's fold (docs/int8-formats.md; set from the format by `withFormat`): 1 `B` / `B/R`
     /// (an f32 fold a K-block); 0 for modes 0 and 1.
     fold: c_int = 0,
     /// The K-block b of the fold (32, 64, 128 or 256).
@@ -693,10 +692,9 @@ pub fn qwen4SmallMBlockConfig(mode: u8, f: @import("w8a8_block_f64").Format, m: 
 /// The fold tile of a NAX machine with no block rows: 32 accumulators a thread, room for the f32 sums beside them.
 pub const block_fallback: Config = .{ .mode = 2, .bm = 128, .bn = 64, .nsg = 8, .swz = 3 };
 
-/// The fold tiles the race and the suite run (`withFormat` adds the fold). Layout C (mode 2) on the cooperative tile
-/// shapes at 32 or 64 accumulators a thread (including 128 x 64 at 8 simdgroups = 32 accumulators a thread), plus
-/// split-K; layout S (mode 3). The fold-free arm of each is mode 1 with bk = fb on the same tile (the same MMA stream,
-/// one int32 sum: `gemmWith`).
+/// The fold tiles the race and the suite run (`withFormat` adds the fold): the cooperative tile shapes at 32 or 64
+/// accumulators a thread (including 128 x 64 at 8 simdgroups = 32 accumulators a thread), plus split-K. The fold-free
+/// arm of each is mode 1 with bk = fb on the same tile (the same MMA stream, one int32 sum: `gemmWith`).
 pub const block_candidates = [_]Config{
     .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 4, .swz = 3 }, // 64 a thread
     .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3 }, // 32
@@ -709,7 +707,6 @@ pub const block_candidates = [_]Config{
     .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 8, .swz = 3 }, // 64
     .{ .mode = 2, .bm = 256, .bn = 64, .nsg = 16, .swz = 3 }, // 32
     .{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .swz = 3, .split = 2 }, // 32
-    .{ .mode = 3, .bm = 64, .bn = 128, .nsg = 8, .swz = 0 },
 };
 
 /// One per-shape block-fold tile from `TNX_GEMM_W17H_OVR` (root.blockConfigFor): the mode-2 tile an N x K call takes.
@@ -877,7 +874,7 @@ test "turbonax tune: a fold tile takes its format's fold (HINT8 B256F, B and B/R
     for (block_candidates) |c| {
         const cap = @divExact(c.bm * c.bn, 32 * c.nsg);
         try std.testing.expect(cap <= 64);
-        try std.testing.expect(c.mode == 2 or c.mode == 3);
+        try std.testing.expectEqual(@as(c_int, 2), c.mode);
     }
 }
 
@@ -898,7 +895,7 @@ test "turbonax tune: every row in rows and block_rows keeps K/split alignment an
         }
     }
     for (block_rows) |blk_entry| {
-        try std.testing.expect(blk_entry.cfg.mode == 2 or blk_entry.cfg.mode == 3);
+        try std.testing.expectEqual(@as(c_int, 2), blk_entry.cfg.mode);
         const cap = @divExact(blk_entry.cfg.bm * blk_entry.cfg.bn, 32 * blk_entry.cfg.nsg);
         try std.testing.expect(cap <= 64);
         const fmt = if (blk_entry.k > 0) F.hint8(@intCast(blk_entry.k)).? else F{ .h = 256, .scale = .block, .b = 256 };
