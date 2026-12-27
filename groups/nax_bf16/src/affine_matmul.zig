@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const graphs = @import("graphs.zig");
 const affine_dequant = @import("affine_dequant.zig");
 
@@ -126,8 +127,8 @@ pub const splitk_accum_bundle: qs.KernelBundle = .{
     .math_mode = .mlx_safe,
 };
 
-const StockSplitKAccumParams = if (@hasDecl(qs.mlx_nax_gemm, "QsMlxSplitKAccumParams"))
-    qs.mlx_nax_gemm.QsMlxSplitKAccumParams
+const StockSplitKAccumParams = if (@hasDecl(qs_ops.mlx_nax_gemm, "QsMlxSplitKAccumParams"))
+    qs_ops.mlx_nax_gemm.QsMlxSplitKAccumParams
 else
     extern struct {
         k_partitions: i32,
@@ -360,8 +361,8 @@ pub fn allServedBundles() []const qs.KernelBundle {
             BUNDLES_Q4_G32.qmv_wide[2].?,
             BUNDLES_Q4_G32.qmv_nax,
             splitk_accum_bundle,
-            qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.THIN_SOURCE, "qs_mlx_gemm_thin_nax_nt_sn2_bf16", .mlx, .native),
-            qs.mlx_nax_gemm.bundle(qs.mlx_nax_gemm.THIN_SOURCE, "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16", .mlx, .native),
+            qs_ops.mlx_nax_gemm.bundle(qs_ops.mlx_nax_gemm.THIN_SOURCE, "qs_mlx_gemm_thin_nax_nt_sn2_bf16", .mlx, .native),
+            qs_ops.mlx_nax_gemm.bundle(qs_ops.mlx_nax_gemm.THIN_SOURCE, "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16", .mlx, .native),
         };
     };
     return &S.list;
@@ -640,7 +641,7 @@ pub fn planAffineMatmul(
     // `bf16GemmMlxNax`.
     if (fmt.bits == 8 and (fmt.group_size == 64 or fmt.group_size == 128) and
         m >= DQ_THIN_MIN_M and n <= DQ_THIN_MAX_N and (w_offset % 16) == 0 and
-        qs.mlx_nax_gemm.selectKind(m, n, k, true) == .thin)
+        qs_ops.mlx_nax_gemm.selectKind(m, n, k, true) == .thin)
     {
         const w_elems = std.math.mul(usize, @as(usize, n), @as(usize, k)) catch return error.InvalidShape;
         const scratch_bytes = std.math.mul(usize, w_elems, 2) catch return error.InvalidShape;
@@ -964,7 +965,7 @@ pub fn encodeAffineMatmul(
     const dims = try validateOperands(fmt, x, w_q, w_scales, w_biases, y);
     const plan = try planAffineMatmul(DeviceProfile.fromDevice(dev), fmt, dims.m, dims.n, dims.k, x.byteOffset(), w_q.byteOffset());
     try validatePlanAndScratch(plan, x, w_q, w_scales, w_biases, y, scratch);
-    const pso = try pipelines.getOrCompileBundle(dev.*, plan.bundle);
+    const pso = try qs.precompiled_catalog.compileUnitBundle(pipelines, dev.*, plan.bundle);
     if (plan.kind == .qmm_dq_thin) {
         const sc = scratch orelse return error.InsufficientScratch;
         var w_bf16 = try Tensor.initContiguous(
@@ -977,10 +978,10 @@ pub fn encodeAffineMatmul(
         w_bf16.owner = sc.owner;
         _ = try affine_dequant.encodeAffineDequantWithPso(enc, pso, plan.format, w_q, w_scales, w_biases, w_bf16);
         enc.memoryBarrierBuffers();
-        try qs.mlx_nax_gemm.bf16GemmMlxNax(dev.*, pipelines, enc, x, w_bf16, y, null, true, .mlx);
+        try qs_ops.mlx_nax_gemm.bf16GemmMlxNax(dev.*, pipelines, enc, x, w_bf16, y, null, true, .mlx);
         return plan;
     }
-    const accum_pso: ?qs.Pipeline = if (plan.accum_bundle) |ab| try pipelines.getOrCompileBundle(dev.*, ab) else null;
+    const accum_pso: ?qs.Pipeline = if (plan.accum_bundle) |ab| try qs.precompiled_catalog.compileUnitBundle(pipelines, dev.*, ab) else null;
     try dispatchPlanWithPso(enc, plan, pso, accum_pso, x, w_q, w_scales, w_biases, y, scratch);
     return plan;
 }
@@ -1010,6 +1011,10 @@ pub fn encodeAffineMatmulWithPlanAndPso(
 fn dummyTensor2d(buf_id: usize, byte_offset: usize, r: i32, c_dim: i32, dt: qs.DType) Tensor {
     const shape = [_]i32{ r, c_dim };
     return Tensor.initContiguous(@ptrFromInt(buf_id * 0x10000), byte_offset, null, &shape, dt) catch unreachable;
+}
+
+test "host: affine_matmul compiles catalog units only through precompiled_catalog" {
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("affine_matmul.zig"), "getOr" ++ "Compile") == null);
 }
 
 test "host: affine_matmul MLX 0.33.0 routing covers all oQ4e shapes & regimes" {

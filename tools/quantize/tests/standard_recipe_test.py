@@ -32,7 +32,7 @@ through the tool's own owner, then compares them field by field to RECIPE below.
 R0's argv below is copied from its records (collect.watchdog.json, build.watchdog.json; standard-recipe/r0-records),
 with the box paths replaced by placeholders and R0's --gpu left out (the flag is gone: the GPU is the only path; the
 parser refuses it, tests/round_tensor_test.py). No placeholder path is read: the collect, quantize, hessians and
-ngram checks stop before the file system. The ngram case reads the repository's own table, src/hint4l/lut_g16_m8_v1.npy
+ngram checks stop before the file system. The ngram case reads the repository's own table, tools/quantize/data/lut_g16_m8_v1.npy
 (fmt_of); the build, rtn-record and ngram-sha cases write and read only their own temporary directories.
 
 Run on a box with the quantizer venv (MLX 0.33, Python 3.12), never on the laptop:

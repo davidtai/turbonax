@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const qmlx = @import("quickmlx");
 const gdn = @import("turbonax_gdn");
 const qsa = @import("turbonax_qsa");
@@ -406,8 +407,8 @@ fn verifyGdnVerify1Disp(
                 .patch = .{
                     .name = "gdn_verify_1disp_delta_sign",
                     .site_class = .sign_or_scale,
-                    .needle = "const float delta = (vt_r - kv_mem) * beta;",
-                    .replacement = "const float delta = (vt_r + kv_mem) * beta;",
+                    .needle = "kv_mem = simd_sum(kv_mem);\n                    const float delta = (vt_r - kv_mem) * beta;",
+                    .replacement = "kv_mem = simd_sum(kv_mem);\n                    const float delta = (vt_r + kv_mem) * beta;",
                 },
                 .killed_outputs = &.{
                     .{ .output_idx = 0, .min_kills = 64 },
@@ -1065,8 +1066,8 @@ fn verifyScoreDecode(
                 .patch = .{
                     .name = "score_decode_relu_sign",
                     .site_class = .sign_or_scale,
-                    .needle = "return max(d, 0.0f);",
-                    .replacement = "return -max(d, 0.0f);",
+                    .needle = "return qs_relu_nan_f32(d);",
+                    .replacement = "return -qs_relu_nan_f32(d);",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 64 }},
             }};
@@ -1224,22 +1225,22 @@ fn verifyScoreDecode(
             }
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginComputeConcurrent();
-            try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, blk_raw, blk_f32);
+            try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, blk_raw, blk_f32);
             enc.memoryBarrierBuffers();
-            try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, blk_f32, blk_mean_f32, 1, .mean, .mlx);
+            try qs_ops.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, blk_f32, blk_mean_f32, 1, .mean, .mlx);
             enc.memoryBarrierBuffers();
-            try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, blk_mean_f32, blk_mean_bf16);
+            try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, blk_mean_f32, blk_mean_bf16);
             enc.memoryBarrierBuffers();
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, blk_mean_bf16, knorm_t, blk_norm_bf16, eps, .fast_lossless);
+            try qs_ops.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, blk_mean_bf16, knorm_t, blk_norm_bf16, eps, .fast_lossless);
             enc.memoryBarrierBuffers();
             if (tc.rope_dims > 0) {
                 var norm_4d = try qs.Tensor.initContiguous(blk_norm_bf16.mtlBuf(), blk_norm_bf16.byteOffset(), blk_norm_bf16.hostPtr(), &.{ 1, @intCast(tc.n_q), @intCast(tc.n_extra), 128 }, .bfloat16);
                 norm_4d.owner = blk_norm_bf16.owner;
-                try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, blk_rot_bf16, tc.rope_dims, false, rope_theta, 4.0, @intCast(tc.nb), .mlx);
+                try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, blk_rot_bf16, tc.rope_dims, false, rope_theta, 4.0, @intCast(tc.nb), .mlx);
             } else {
                 var rot_2d = try qs.Tensor.initContiguous(blk_rot_bf16.mtlBuf(), blk_rot_bf16.byteOffset(), blk_rot_bf16.hostPtr(), &.{ @intCast(n_pairs), 128 }, .bfloat16);
                 rot_2d.owner = blk_rot_bf16.owner;
-                try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, blk_norm_bf16, rot_2d);
+                try qs_ops.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, blk_norm_bf16, rot_2d);
             }
             enc.memoryBarrierBuffers();
             var pool_extra = try qs.Tensor.initContiguous(blk_rot_bf16.mtlBuf(), blk_rot_bf16.byteOffset(), blk_rot_bf16.hostPtr(), &.{ 1, @intCast(n_pairs), 128 }, .bfloat16);
@@ -1368,8 +1369,8 @@ fn verifyScoreDecode(
                 .patch = .{
                     .name = "score_decode_extra_relu_sign",
                     .site_class = .sign_or_scale,
-                    .needle = "total += max(0.0f, dh);",
-                    .replacement = "total -= max(0.0f, dh);",
+                    .needle = "total += qs_relu_nan_f32(dh);",
+                    .replacement = "total -= qs_relu_nan_f32(dh);",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
             }};

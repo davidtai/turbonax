@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const bf16 = @import("turbonax_nax_bf16");
 const int8 = @import("turbonax_nax_int8");
 const stock_fx = @import("oq4e_decode_fixture.zig");
@@ -117,39 +118,78 @@ fn sliceRow(t: qs.Tensor, row: usize, row_elems: usize, new_shape: []const i32) 
 }
 
 const StockQmvArg = bf16.affine_matmul.MatmulArg;
-const StockQmvRoute = enum { metal };
-const STOCK_QMV_1ROW_CONTRACT: qs.op_contract.OpContract(StockQmvArg, StockQmvRoute, void, void) = .{
-    .args = .init(.{
-        .x_in = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .w_q = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .w_scales = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .w_biases = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .y_out = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-    }),
-    .kernels = .init(.{ .metal = &.{
-        "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4",
-        "affine_qmv_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4",
-        "affine_qmv_fast_bfloat16_t_gs_128_b_8_hgs_0_batch_0_pr_0_r_4",
-        "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_1_r_4",
-    } }),
-    .dims = struct {
-        fn run(facts: *const qs.op_contract.Facts(StockQmvArg), _: void) qs.op_contract.Error!qs.op_contract.Need(StockQmvArg, void) {
-            var elems: std.EnumArray(StockQmvArg, u64) = std.EnumArray(StockQmvArg, u64).initFill(0);
-            inline for (std.enums.values(StockQmvArg)) |tag| {
-                const af = facts.get(tag) orelse return error.InvalidShape;
-                var n: u64 = 1;
-                for (0..af.ndim) |di| n = try qs.op_contract.checkedMulU64(n, try qs.op_contract.checkedPosDimU32(af.shape[di]));
-                elems.set(tag, n);
-            }
-            return .{ .dims = {}, .elems = elems };
-        }
-    }.run,
+
+/// The stock MLX one-row kernels this gate dispatches: single owner of each name and its format.
+const StockQmvKernel = enum {
+    q4_g64_fast,
+    q4_g64_gen,
+    q8_g128_fast,
+    q8_g64_fast_pr1,
+
+    fn format(self: StockQmvKernel) bf16.affine_matmul.AffineFormat {
+        return switch (self) {
+            .q4_g64_fast, .q4_g64_gen => .{ .bits = 4, .group_size = 64 },
+            .q8_g128_fast => .{ .bits = 8, .group_size = 128 },
+            .q8_g64_fast_pr1 => .{ .bits = 8, .group_size = 64 },
+        };
+    }
+
+    fn fnName(self: StockQmvKernel) [:0]const u8 {
+        return switch (self) {
+            .q4_g64_fast => "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4",
+            .q4_g64_gen => "affine_qmv_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4",
+            .q8_g128_fast => "affine_qmv_fast_bfloat16_t_gs_128_b_8_hgs_0_batch_0_pr_0_r_4",
+            .q8_g64_fast_pr1 => "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_1_r_4",
+        };
+    }
+
+    const FN_NAMES = names: {
+        const kernels = std.enums.values(StockQmvKernel);
+        var out: [kernels.len][:0]const u8 = undefined;
+        for (kernels, &out) |kernel, *name| name.* = kernel.fnName();
+        break :names out;
+    };
 };
+
+const StockQmvLaunch = struct { kernel: StockQmvKernel, k: u32, n: u32 };
+
+fn stockQmvElems(_: *const qs.op_contract.Facts(StockQmvArg), p: StockQmvLaunch) qs.op_contract.Error!std.EnumArray(StockQmvArg, u64) {
+    const fmt = p.kernel.format();
+    if (p.n == 0 or p.k == 0 or p.k % fmt.group_size != 0) return error.InvalidShape;
+    const groups = @as(u64, p.n) * (p.k / fmt.group_size);
+    return .init(.{
+        .x_in = p.k,
+        .w_q = groups * (fmt.group_size * fmt.bits / 32),
+        .w_scales = groups,
+        .w_biases = groups,
+        .y_out = p.n,
+    });
+}
+
+const StockQmv = harness.RefLauncher(StockQmvArg, StockQmvLaunch, &StockQmvKernel.FN_NAMES, .init(.{
+    .x_in = .{ .slot = 3, .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat16_t" },
+    .w_q = .{ .slot = 0, .ro = true, .rank = 2, .dtype = .uint32, .metal_type = "uint32_t" },
+    .w_scales = .{ .slot = 1, .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat16_t" },
+    .w_biases = .{ .slot = 2, .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat16_t" },
+    .y_out = .{ .slot = 4, .ro = false, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat16_t" },
+}), stockQmvElems);
+
+const StockQmvPsos = std.EnumArray(StockQmvKernel, qs.Pipeline);
+
+fn compileStockQmvPsos(ctx: *qs.Context) !StockQmvPsos {
+    const src = qs.metal_units.get(.kg_gather_quantized_qmv_bf16).source;
+    var psos: StockQmvPsos = undefined;
+    for (std.enums.values(StockQmvKernel)) |kernel| {
+        psos.set(kernel, try qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, src, kernel.fnName(), .mlx_safe));
+    }
+    return psos;
+}
 
 /// Dispatch Apple MLX 0.33.0's own vendored `affine_qmv_fast` / `affine_qmv` kernel for 1 row.
 fn encodeStockQmv1Row(
     enc: *qs.Encoder,
-    pso: qs.Pipeline,
+    psos: *const StockQmvPsos,
+    kernel: StockQmvKernel,
     w_q: qs.Tensor,
     w_s: qs.Tensor,
     w_b: qs.Tensor,
@@ -158,44 +198,17 @@ fn encodeStockQmv1Row(
     k: u32,
     n: u32,
 ) !void {
-    const facts: qs.op_contract.Facts(StockQmvArg) = .init(.{
-        .x_in = x.facts(),
-        .w_q = w_q.facts(),
-        .w_scales = w_s.facts(),
-        .w_biases = w_b.facts(),
-        .y_out = y.facts(),
-    });
-    const v = try qs.op_contract.validate(&STOCK_QMV_1ROW_CONTRACT, .metal, &facts, {});
+    const tensors: StockQmv.Tensors = .init(.{ .x_in = x, .w_q = w_q, .w_scales = w_s, .w_biases = w_b, .y_out = y });
+    const ticket = try StockQmv.ticketForTensors(tensors, .{ .kernel = kernel, .k = k, .n = n });
     const k_i32: i32 = @intCast(k);
     const n_i32: i32 = @intCast(n);
     const grid_y: u32 = (n + 7) / 8;
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(w_q, 0);
-    try enc.setTensorReadOnly(w_s, 1);
-    try enc.setTensorReadOnly(w_b, 2);
-    try enc.setTensorReadOnly(x, 3);
-    try enc.setTensor(y, 4);
+    try enc.bindPipeline(ticket, psos.get(kernel));
+    try StockQmv.bindTensors(enc, tensors);
     try enc.setValue(i32, &k_i32, 5);
     try enc.setValue(i32, &n_i32, 6);
-    try enc.launchThreadgroups(v.ticket(), .{ 1, grid_y, 1 }, .{ 32, 2, 1 });
+    try enc.launchThreadgroups(ticket, .{ 1, grid_y, 1 }, .{ 32, 2, 1 });
 }
-
-const StockQmvPsos = struct {
-    q4_g64_fast: qs.Pipeline,
-    q4_g64_gen: qs.Pipeline,
-    q8_g128_fast: qs.Pipeline,
-    q8_g64_fast_pr1: qs.Pipeline,
-
-    fn init(ctx: *qs.Context) !StockQmvPsos {
-        const src = qs.metal_units.get(.kg_gather_quantized_qmv_bf16).source;
-        return .{
-            .q4_g64_fast = try ctx.pipelines.getOrCompile(ctx.dev, src, "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4", .mlx_safe),
-            .q4_g64_gen = try ctx.pipelines.getOrCompile(ctx.dev, src, "affine_qmv_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4", .mlx_safe),
-            .q8_g128_fast = try ctx.pipelines.getOrCompile(ctx.dev, src, "affine_qmv_fast_bfloat16_t_gs_128_b_8_hgs_0_batch_0_pr_0_r_4", .mlx_safe),
-            .q8_g64_fast_pr1 = try ctx.pipelines.getOrCompile(ctx.dev, src, "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_1_r_4", .mlx_safe),
-        };
-    }
-};
 
 const MoeFixture = struct {
     e: u32,
@@ -280,7 +293,7 @@ const GateMode = enum { q8_g64, bf16_split8 };
 fn runStockMlxReference(
     ctx: *qs.Context,
     scratch: *qs.Arena,
-    psos: StockQmvPsos,
+    psos: *const StockQmvPsos,
     fix: MoeFixture,
     x: qs.Tensor,
     rhs: qs.Tensor,
@@ -297,7 +310,7 @@ fn runStockMlxReference(
     const ni = fix.ni;
     const ns = fix.ns;
     const stride = moe_dec.scratchStride(topk, ni, ns, true);
-    const dn_pso = if ((ni % 512) == 0) psos.q4_g64_fast else psos.q4_g64_gen;
+    const dn_kernel: StockQmvKernel = if ((ni % 512) == 0) .q4_g64_fast else .q4_g64_gen;
 
     try scratch.reset();
     const gu_tmp = try scratch.allocTensor(&.{ @intCast(topk), @intCast(2 * ni) }, .bfloat16);
@@ -325,13 +338,13 @@ fn runStockMlxReference(
                 const w_s_e = try sliceRow(fix.w_gu_s, ex, 2 * ni * (h / 64), &.{ @intCast(2 * ni), @intCast(h / 64) });
                 const w_b_e = try sliceRow(fix.w_gu_b, ex, 2 * ni * (h / 64), &.{ @intCast(2 * ni), @intCast(h / 64) });
                 const y_e = try sliceRow(gu_tmp, slot, 2 * ni, &.{ 1, @intCast(2 * ni) });
-                try encodeStockQmv1Row(&enc, psos.q4_g64_fast, w_q_e, w_s_e, w_b_e, x_row, y_e, h, 2 * ni);
+                try encodeStockQmv1Row(&enc, psos, .q4_g64_fast, w_q_e, w_s_e, w_b_e, x_row, y_e, h, 2 * ni);
             }
-            try encodeStockQmv1Row(&enc, psos.q8_g128_fast, fix.sg_q, fix.sg_s, fix.sg_b, x_row, sh_g_tmp, h, ns);
-            try encodeStockQmv1Row(&enc, psos.q8_g128_fast, fix.su_q, fix.su_s, fix.su_b, x_row, sh_u_tmp, h, ns);
+            try encodeStockQmv1Row(&enc, psos, .q8_g128_fast, fix.sg_q, fix.sg_s, fix.sg_b, x_row, sh_g_tmp, h, ns);
+            try encodeStockQmv1Row(&enc, psos, .q8_g128_fast, fix.su_q, fix.su_s, fix.su_b, x_row, sh_u_tmp, h, ns);
             switch (gate_mode) {
-                .q8_g64 => try encodeStockQmv1Row(&enc, psos.q8_g64_fast_pr1, fix.g_q, fix.g_s, fix.g_b, x_row, g_tmp, h, 1),
-                .bf16_split8 => try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_row, fix.g_bf16, g_tmp, .mlx),
+                .q8_g64 => try encodeStockQmv1Row(&enc, psos, .q8_g64_fast_pr1, fix.g_q, fix.g_s, fix.g_b, x_row, g_tmp, h, 1),
+                .bf16_split8 => try qs_ops.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_row, fix.g_bf16, g_tmp, .mlx),
             }
             enc.end();
             _ = try cb.commitAndWait();
@@ -372,9 +385,9 @@ fn runStockMlxReference(
                 const w_b_e = try sliceRow(fix.w_dn_b, ex, h * (ni / 64), &.{ @intCast(h), @intCast(ni / 64) });
                 const a_e = try sliceRow(act_tmp, slot, ni, &.{ 1, @intCast(ni) });
                 const y_e = try sliceRow(dn_tmp, slot, h, &.{ 1, @intCast(h) });
-                try encodeStockQmv1Row(&enc, dn_pso, w_q_e, w_s_e, w_b_e, a_e, y_e, ni, h);
+                try encodeStockQmv1Row(&enc, psos, dn_kernel, w_q_e, w_s_e, w_b_e, a_e, y_e, ni, h);
             }
-            try encodeStockQmv1Row(&enc, psos.q8_g128_fast, fix.sd_q, fix.sd_s, fix.sd_b, sh_act_tmp, sh_dn_tmp, ns, h);
+            try encodeStockQmv1Row(&enc, psos, .q8_g128_fast, fix.sd_q, fix.sd_s, fix.sd_b, sh_act_tmp, sh_dn_tmp, ns, h);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -453,7 +466,7 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, b);
     }
 
-    const psos = try StockQmvPsos.init(&ctx);
+    const psos = try compileStockQmvPsos(&ctx);
 
     // 1. Real oQ4e geometry: E=256, H=2048, NI=512, NS=512, TOPK=8
     {
@@ -489,7 +502,7 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
         const y_ref = try alloc.alloc(u16, max_m * 2048);
         defer alloc.free(y_ref);
 
-        try runStockMlxReference(&ctx, &ref_arena, psos, fix, x_all, rhs_all, sc_all, max_m, .q8_g64, h_ref, sh_dn_ref, sg_ref, y_ref);
+        try runStockMlxReference(&ctx, &ref_arena, &psos, fix, x_all, rhs_all, sc_all, max_m, .q8_g64, h_ref, sh_dn_ref, sg_ref, y_ref);
         @memcpy(sh_ext_t.hostSlice(u16).?, sh_dn_ref);
         @memcpy(sg_ext_t.hostSlice(u16).?, sg_ref);
 
@@ -641,7 +654,7 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
 
         // 1c. Folded Q8-G128 shared + BF16 split-8 gate (parity test Run 2/3 layout) at M=1 and M=4
         {
-            try runStockMlxReference(&ctx, &ref_arena, psos, fix, x_all, rhs_all, sc_all, 4, .bf16_split8, h_ref, sh_dn_ref, sg_ref, y_ref);
+            try runStockMlxReference(&ctx, &ref_arena, &psos, fix, x_all, rhs_all, sc_all, 4, .bf16_split8, h_ref, sh_dn_ref, sg_ref, y_ref);
             for ([_]u32{ 1, 4 }) |m| {
                 const x_m = try sliceRow(x_all, 0, 0, &.{ @intCast(m), 2048 });
                 const rhs_m = try sliceRow(rhs_all, 0, 0, &.{@intCast(m * 8)});
@@ -694,7 +707,7 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
 
         // 1d. Unfolded external shared + gate mode at M=1 and M=4
         {
-            try runStockMlxReference(&ctx, &ref_arena, psos, fix, x_all, rhs_all, sc_all, 4, .q8_g64, h_ref, sh_dn_ref, sg_ref, y_ref);
+            try runStockMlxReference(&ctx, &ref_arena, &psos, fix, x_all, rhs_all, sc_all, 4, .q8_g64, h_ref, sh_dn_ref, sg_ref, y_ref);
             @memcpy(sh_ext_t.hostSlice(u16).?[0 .. 4 * 2048], sh_dn_ref[0 .. 4 * 2048]);
             @memcpy(sg_ext_t.hostSlice(u16).?[0..4], sg_ref[0..4]);
             for ([_]u32{ 1, 4 }) |m| {
@@ -917,7 +930,7 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
         const y_ref = try alloc.alloc(u16, 4 * 1024);
         defer alloc.free(y_ref);
 
-        try runStockMlxReference(&ctx, &ref_arena, psos, fix, x_all, rhs_all, sc_all, 4, .q8_g64, h_ref, sh_dn_ref, sg_ref, y_ref);
+        try runStockMlxReference(&ctx, &ref_arena, &psos, fix, x_all, rhs_all, sc_all, 4, .q8_g64, h_ref, sh_dn_ref, sg_ref, y_ref);
 
         for ([_]u32{ 1, 4 }) |m| {
             const x_m = try sliceRow(x_all, 0, 0, &.{ @intCast(m), 1024 });
@@ -1254,16 +1267,16 @@ test "oq4e moe decode speed: standard speed gate M=1..16 vs old NAX BF16 MoE pat
                 _ = try bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.q8_g128, self.xm, self.fx.sg_q, self.fx.sg_s, self.fx.sg_b, self.shgm, self.sksc);
                 _ = try bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.q8_g128, self.xm, self.fx.su_q, self.fx.su_s, self.fx.su_b, self.shum, self.sksc);
                 enc.memoryBarrierBuffers();
-                try qs.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.shgm, self.shum, self.sham, .silu_mul);
+                try qs_ops.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.shgm, self.shum, self.sham, .silu_mul);
                 enc.memoryBarrierBuffers();
                 _ = try bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.q8_g128, self.sham, self.fx.sd_q, self.fx.sd_s, self.fx.sd_b, self.shdm, self.sksc);
                 _ = try bf16.moe_dispatch.encodeMoe(self.ctx.dev, &self.ctx.pipelines, enc, .{ .expert_offsets = self.of, .token_indices = self.tk }, self.xm, .{ .mlx_q4_g64 = .{ .qweight = self.w1f, .scales = self.s1f, .biases = self.b1f } }, .grouped_bf16, self.y1m, self.mt);
                 enc.memoryBarrierBuffers();
                 _ = try sigtab.encodeSwigluJoined(self.ctx.dev, &self.ctx.pipelines, enc, .{ .both = self.y1m, .sigtab = self.st, .y_out = self.midm });
-                try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2au, 0);
-                try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2hu, 0);
-                try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2o, 0);
-                try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2ro, 0);
+                try qs_ops.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2au, 0);
+                try qs_ops.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2hu, 0);
+                try qs_ops.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2o, 0);
+                try qs_ops.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2ro, 0);
                 enc.memoryBarrierBuffers();
                 _ = try bf16.moe_dispatch.encodeMoe(self.ctx.dev, &self.ctx.pipelines, enc, .{ .expert_offsets = self.of, .token_indices = self.itk }, self.midm, .{ .mlx_q4_g64 = .{ .qweight = self.w2f, .scales = self.s2f, .biases = self.b2f } }, .{ .det_i32_scatter = .{
                     .scatter_indices = self.tk,
@@ -1280,11 +1293,11 @@ test "oq4e moe decode speed: standard speed gate M=1..16 vs old NAX BF16 MoE pat
                     .y_row_ovf = self.y2ro,
                     .y_out = self.y2b,
                 });
-                try qs.ops.sigmoid(self.ctx.dev, &self.ctx.pipelines, enc, self.sg1m, self.sgsig, .mlx);
+                try qs_ops.ops.sigmoid(self.ctx.dev, &self.ctx.pipelines, enc, self.sg1m, self.sgsig, .mlx);
                 enc.memoryBarrierBuffers();
-                try qs.ops.elemwiseBroadcast(self.ctx.dev, &self.ctx.pipelines, enc, self.shdm, self.sgsig2, self.shgat, .mul);
+                try qs_ops.ops.elemwiseBroadcast(self.ctx.dev, &self.ctx.pipelines, enc, self.shdm, self.sgsig2, self.shgat, .mul);
                 enc.memoryBarrierBuffers();
-                try qs.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.y2b, self.shgat, self.yom, .add);
+                try qs_ops.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.y2b, self.shgat, self.yom, .add);
             }
             fn runNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {
                 _ = try moe_dec.encodeGateUp(self.ctx.dev, &self.ctx.pipelines, enc, .{
@@ -1337,31 +1350,52 @@ test "oq4e moe decode speed: standard speed gate M=1..16 vs old NAX BF16 MoE pat
     speed_done = true;
 }
 
-test "host: STOCK_QMV_1ROW_CONTRACT authorizes all 4 stock MLX kernels and rejects others" {
+test "host: StockQmv authorizes all 4 stock MLX kernels and refuses wrong dtype, kernel or launch dims" {
     const src = qs.metal_units.get(.kg_gather_quantized_qmv_bf16).source;
     try std.testing.expect(std.mem.indexOf(u8, src, "instantiate_qmv_fast") != null or std.mem.indexOf(u8, src, "affine_qmv_fast") != null);
     var a: harness.HostArena = .{};
-    const good: qs.op_contract.Facts(StockQmvArg) = .init(.{
-        .x_in = a.allocFacts(&.{ 1, 2048 }, .bfloat16),
-        .w_q = a.allocFacts(&.{ 1024, 256 }, .uint32),
-        .w_scales = a.allocFacts(&.{ 1024, 32 }, .bfloat16),
-        .w_biases = a.allocFacts(&.{ 1024, 32 }, .bfloat16),
-        .y_out = a.allocFacts(&.{ 1, 1024 }, .bfloat16),
-    });
-    const v = try qs.op_contract.validate(&STOCK_QMV_1ROW_CONTRACT, .metal, &good, {});
-    for ([_][]const u8{
-        "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4",
-        "affine_qmv_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4",
-        "affine_qmv_fast_bfloat16_t_gs_128_b_8_hgs_0_batch_0_pr_0_r_4",
-        "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_1_r_4",
-    }) |fn_name| {
-        try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId(fn_name));
+    for (std.enums.values(StockQmvKernel)) |kernel| {
+        const fmt = kernel.format();
+        const words: i32 = @intCast(2048 * fmt.bits / 32);
+        const groups: i32 = @intCast(2048 / fmt.group_size);
+        const good: StockQmv.Facts = .init(.{
+            .x_in = a.allocFacts(&.{ 1, 2048 }, .bfloat16),
+            .w_q = a.allocFacts(&.{ 1024, words }, .uint32),
+            .w_scales = a.allocFacts(&.{ 1024, groups }, .bfloat16),
+            .w_biases = a.allocFacts(&.{ 1024, groups }, .bfloat16),
+            .y_out = a.allocFacts(&.{ 1, 1024 }, .bfloat16),
+        });
+        const launch: StockQmvLaunch = .{ .kernel = kernel, .k = 2048, .n = 1024 };
+        const ticket = try StockQmv.ticketFor(&good, launch);
+        try qs.op_contract.checkBind(ticket, qs.op_contract.kernelId(kernel.fnName()));
+        try std.testing.expectError(
+            error.UnvalidatedDispatch,
+            qs.op_contract.checkBind(ticket, qs.op_contract.kernelId("unknown_stock_qmv_kernel")),
+        );
+
+        for ([_]StockQmvLaunch{
+            .{ .kernel = kernel, .k = 2048 + fmt.group_size, .n = 1024 },
+            .{ .kernel = kernel, .k = 2048, .n = 1025 },
+            .{ .kernel = kernel, .k = 2047, .n = 1024 },
+            .{ .kernel = kernel, .k = 2048, .n = 0 },
+        }) |bad_launch| {
+            try std.testing.expectError(error.InvalidShape, StockQmv.ticketFor(&good, bad_launch));
+        }
+        // Each buffer one element or row short on its own.
+        for ([_]struct { arg: StockQmvArg, shape: [2]i32, dtype: qs.DType }{
+            .{ .arg = .x_in, .shape = .{ 1, 2047 }, .dtype = .bfloat16 },
+            .{ .arg = .w_q, .shape = .{ 1023, words }, .dtype = .uint32 },
+            .{ .arg = .w_scales, .shape = .{ 1023, groups }, .dtype = .bfloat16 },
+            .{ .arg = .w_biases, .shape = .{ 1023, groups }, .dtype = .bfloat16 },
+            .{ .arg = .y_out, .shape = .{ 1, 1023 }, .dtype = .bfloat16 },
+        }) |c| {
+            var short = good;
+            short.set(c.arg, a.allocFacts(&c.shape, c.dtype));
+            try std.testing.expectError(error.InvalidShape, StockQmv.ticketFor(&short, launch));
+        }
+
+        var bad_dt = good;
+        bad_dt.set(.w_q, a.allocFacts(&.{ 1024, words }, .uint8));
+        try std.testing.expectError(error.InvalidDType, StockQmv.ticketFor(&bad_dt, launch));
     }
-    try std.testing.expectError(
-        error.UnvalidatedDispatch,
-        qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("unknown_stock_qmv_kernel")),
-    );
-    var bad_dt = good;
-    bad_dt.set(.w_q, a.allocFacts(&.{ 1024, 256 }, .uint8));
-    try std.testing.expectError(error.InvalidDType, qs.op_contract.validate(&STOCK_QMV_1ROW_CONTRACT, .metal, &bad_dt, {}));
 }

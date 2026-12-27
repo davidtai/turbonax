@@ -1,6 +1,9 @@
 # quant_h256_hooks
 
-`quant_h256_hooks.qkh.hpp` is a header of hooks and loaders, not a kernel with its own launch. It holds the shared FWHT-256 transform hook (`QuantFwht256FixedKHook`, instantiated for `K = 512`, `1024`, `2048`), the BF16 vector loader `QuantBf16Vec8Loader`, three rotation stores (`RotOutBf16Store`, `RotOutF16Store`, `RotOutF32Store`) and two quantization stores (`QuantBlockMajorStore`, `QuantRowMajorStore`). They fill the `in` and `store` slots of the five cores in `hint8_rot_core.qkh.hpp` and `quant_b256_core.qkh.hpp`.
+`quant_h256_hooks.qkh.hpp` is a header of composable KGDAG hooks and loaders, not a kernel with its own launch. All radix-2 FWHT butterfly stages and symmetric INT8 packing delegate to the single owner `fwht_butterfly.qkh.hpp`. It supplies:
+- Rotation hooks: `QuantFwht256FixedKHook` (`K = 512, 1024, 2048`), `QuantFwht256RuntimeKHook`, `QuantFwht64RuntimeKHook` (`H = 64, RR = 2`), and identity hooks `QuantIdentityRuntimeKHook` (`RR = 8`) / `QuantIdentityR2RuntimeKHook` (`RR = 2`).
+- Input loaders: `QuantBf16Vec8Loader`, `QuantF32Vec8Loader`, `QuantBf16Vec2Loader`, `QuantF32Vec2Loader`.
+- Output stores: `RotOut{Bf16,F16,F32}Store` (`store8` and `store2`), `QuantBlockMajorStore`, `QuantBlockMajorRot{Bf16,F32}Store`, `QuantRowMajorStore`, `QuantRowRfStore`, `QuantRowRfRot{Bf16,F32}Store`, and `QuantSmallMRfStore`.
 
 ## Graph
 

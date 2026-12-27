@@ -13,7 +13,7 @@
 The checks follow the standard's rules (draft hint8-hint4l-standard.md, Section 6), from its text, not from the
 quantizer: the rotation and HINT8 quantizer come from hint_spec.py (TurboNAX's host-oracle rules), and the HINT4L
 decode below reads the bits by Section 4.2 itself. The 16-row tables come from formats/block_lut.py (the standard's
-Appendix A.1 source) and the M8 table from TurboNAX src/hint4l/lut_g16_m8_v1.npy, refused unless its sha256 is
+Appendix A.1 source) and the M8 table from TurboNAX tools/quantize/data/lut_g16_m8_v1.npy, refused unless its sha256 is
 g16-m8-v1's. Exit 0 when the pack passes; every failure is printed by name.
 """
 
@@ -36,7 +36,7 @@ sys.path.insert(0, str(QDIR))
 import hint_spec as spec  # noqa: E402
 from formats.block_lut import HINT4_LUT_G8, HINT4_LUT_G16, HINT4_LUT_G32  # noqa: E402
 
-M8_LUT_PATH = QDIR.parent.parent / "src" / "hint4l" / "lut_g16_m8_v1.npy"
+M8_LUT_PATH = QDIR / "data" / "lut_g16_m8_v1.npy"
 NP_DTYPE = {"I8": np.int8, "U8": np.uint8, "U32": np.uint32, "U64": np.uint64, "F32": np.float32, "BF16": np.uint16, "F16": np.float16}
 
 # Section 5.1's marker table: value -> (code dtype, selector dtype, U as a function of K, has .mbiases)

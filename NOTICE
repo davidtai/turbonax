@@ -19,11 +19,7 @@ tensor) follow mlx-serve's W8A8 GEMM, so that the two give the same bits.
 `sdk.mlx` follows the shape of mlx-serve's mlx-c bindings (src/mlx/ffi.zig);
 the consumer supplies them.
 
-Moved from mlx-serve (MIT), unchanged but for their imports (src/w8a8/'s zero fill
-and epilogues also read cooperative destinations through src/mpp.metal since the move;
-their arithmetic and its order are unchanged):
-  * src/w8a8/: the W8A8 int8 tile GEMM and its plain and SwiGLU epilogues
-    (from src/sdk/blocks/dit/w8a8.zig and src/kernels/dit/w8a8_*.metal).
+Moved from mlx-serve (MIT), unchanged but for their imports:
   * src/mlx_gemm/: deepseek_v41's router GEMM, MLX's fused NAX GEMM as one custom
     kernel (from src/plugins/deepseek_v41/prompt/gate_gemm.zig and its kernels),
     whose .metal texts port MLX's steel_gemm_fused_nax.h and gemm_nax.h
@@ -89,6 +85,11 @@ under `src/` and `groups/` incorporate or adapt MLX Metal kernel code:
     groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp
     (from quantized.h load_vector / qdot / qmv_fast_impl / qmv_loop /
     affine_dequantize and col_reduce_small).
+  * groups/gemm_gather/kernels/gemm_gather_nax_common.qkh.hpp,
+    groups/gemm_gather/kernels/mlx_gemm_nt_core.qkh.hpp,
+    groups/gemm_gather/kernels/gather_qmm_nax_core.qkh.hpp
+    (from steel/gemm/nax.h, steel/gemm/gemm_nax.h, steel_gemm_fused_nax.h,
+    fp_quantized_nax.h, fp8.h, and fp4.h, via oMLX/mlx-serve).
 
 --------------------------------------------------------------------------------
 TensorFold

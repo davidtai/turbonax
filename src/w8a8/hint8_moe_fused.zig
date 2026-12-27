@@ -9,16 +9,17 @@ const std = @import("std");
 const dispatch_env = @import("../dispatch_env.zig");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
-const bf64 = @import("w8a8_block_f64.zig");
+const bf64 = @import("w8a8_block_f64");
 const host = @import("../host.zig");
 const arrays = @import("../arrays.zig");
 const hint8_gemv = @import("hint8_gemv.zig");
 const hint8_moe = @import("hint8_moe.zig");
-const SIGN_LUT_HEADER = @import("sign_lut.zig").SIGN_LUT_HEADER;
+const pkg_d_v1_refusal = @import("../pkg_d_v1_refusal.zig");
+const SIGN_LUT_HEADER = @import("sign_lut").SIGN_LUT_HEADER;
 const H4L_LUT_HEADER = @embedFile("../hint4l/lut.metal");
 
 pub const FUSED_SRC = @embedFile("hint8_moe_fused.metal");
-pub const MPP_HEADER = @embedFile("../mpp.metal");
+pub const MPP_HEADER = @embedFile("mpp_metal");
 
 pub const QuantI8 = struct {
     q: mlx.mlx_array,
@@ -2627,15 +2628,14 @@ pub fn moeAddSharedGate(
     out_dt: mlx.mlx_dtype,
     st: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    if (m_rows < 1 or k_dim < 4 or @rem(k_dim, 4) != 0) return error.TurboNaxBadShape;
     const rt_dt = mlx.mlx_array_dtype(routed);
     const sh_dt = mlx.mlx_array_dtype(shared_down);
     const gt_dt = mlx.mlx_array_dtype(gate_logit);
-    if ((rt_dt != .float32 and rt_dt != .bfloat16 and rt_dt != .float16) or
-        (sh_dt != .float32 and sh_dt != .bfloat16 and sh_dt != .float16) or
-        (gt_dt != .float32 and gt_dt != .bfloat16 and gt_dt != .float16) or
-        (out_dt != .float32 and out_dt != .bfloat16 and out_dt != .float16))
-    {
+    const dtypes_ok = (rt_dt == .float32 or rt_dt == .bfloat16 or rt_dt == .float16) and
+        (sh_dt == .float32 or sh_dt == .bfloat16 or sh_dt == .float16) and
+        (gt_dt == .float32 or gt_dt == .bfloat16 or gt_dt == .float16) and
+        (out_dt == .float32 or out_dt == .bfloat16 or out_dt == .float16);
+    if (!pkg_d_v1_refusal.moeAddSharedGateOk(m_rows, k_dim, dtypes_ok)) {
         return error.TurboNaxBadShape;
     }
 
@@ -3999,10 +3999,9 @@ fn coopGemmStage1SwigluQuantB256BmOpts(
     opts: Stage1Opts,
     st: mlx.mlx_stream,
 ) !QuantI8 {
-    if (total_pairs < 1 or max_tiles < 1 or inter < 256 or @rem(inter, 256) != 0 or k_dim < 256 or @rem(k_dim, 256) != 0) {
+    if (!pkg_d_v1_refusal.moeCoopStage1PreOk(total_pairs, max_tiles, inter, k_dim, bm_tile)) {
         return error.TurboNaxBadShape;
     }
-    if (bm_tile != 32 and bm_tile != 64 and bm_tile != 128) return error.TurboNaxBadShape;
     const can_pre = !is_mapped or (mlx.mlx_array_ndim(xq) == 2 and mlx.mlx_array_ndim(xs) == 2 and mlx.mlx_array_shape(xq)[0] == mlx.mlx_array_shape(xs)[1]);
     if (bm_tile == 128 and !can_pre) return error.TurboNaxBadShape;
     const split_w = (opts.w_hi != null);
@@ -4672,12 +4671,12 @@ pub fn swigluQuantHint8(
     st: mlx.mlx_stream,
 ) !QuantI8 {
     const sh = mlx.getShape(y1);
-    if (sh.len != 2 or sh[0] < 1 or sh[1] < 64 or @rem(sh[1], 2) != 0) return error.TurboNaxBadShape;
     const in_dt = mlx.mlx_array_dtype(y1);
-    if (in_dt != .bfloat16 and in_dt != .float16 and in_dt != .float32) return error.TurboNaxBadShape;
+    const in_dt_ok = in_dt == .bfloat16 or in_dt == .float16 or in_dt == .float32;
+    const inter_ok = sh.len == 2 and sh[1] >= 64 and @rem(sh[1], 2) == 0 and fmt_i.invalid(@intCast(@divExact(sh[1], 2))) == null;
+    if (!pkg_d_v1_refusal.moeSwigluQuantOk(sh, in_dt_ok, inter_ok)) return error.TurboNaxBadShape;
     const total_pairs = sh[0];
     const inter = @divExact(sh[1], 2);
-    if (fmt_i.invalid(@intCast(inter)) != null) return error.TurboNaxBadShape;
     const b_blk: c_int = if (fmt_i.scale == .row) 0 else @intCast(fmt_i.b);
 
     const h_val: c_int = @intCast(fmt_i.h);
@@ -9263,7 +9262,7 @@ pub fn tieExperts(w_r: *mlx.mlx_array, st: mlx.mlx_stream) !void {
     w_r.* = tied;
 }
 
-fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
+fn checkPrefillLargeCosine(st: mlx.mlx_stream) !bool {
     const root = @import("../root.zig");
     const alloc = std.heap.c_allocator;
     const m_rows: usize = 8192;
@@ -9273,7 +9272,7 @@ fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
     const topk: usize = 8;
     const total_pairs = m_rows * topk;
 
-    // Fast GPU-generated random weights/inputs for S=8192 parity & quick bench
+    // Fast GPU-generated random weights/inputs for S=8192 parity
     var prng = std.Random.DefaultPrng.init(0x59A8192);
     const rng = prng.random();
     const gu_q_buf = try alloc.alloc(i8, n_exp * 2 * inter * k_dim);
@@ -9455,7 +9454,7 @@ fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
                 std.debug.print("hint8_moe_fused S=8192 skew cos={d:.6} -> FAIL\n", .{cos_sk});
                 ok = false;
             }
-            // Restore rand inds_buf for bench below
+            // Restore rand inds_buf for the next tile size
             for (0..m_rows) |tok| {
                 for (0..topk) |ti| inds_buf[tok * topk + ti] = @intCast((tok * 19 + ti * 31) % n_exp);
             }
@@ -9530,7 +9529,7 @@ fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
 
     }
 
-    // Also verify & benchmark dense Shared Stage-1 (gemmI8BlockSwigluQuant) at S=8192, K=2048, inter=512
+    // Also verify dense Shared Stage-1 (gemmI8BlockSwigluQuant) at S=8192, K=2048, inter=512
     {
         var sh_wgu_sl = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sh_wgu_sl);
@@ -9607,7 +9606,7 @@ fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
         }
 
 
-        // Dense S1 FAST (FUSED_MOE_MODE == 33) parity & S=8192 benchmark
+        // Dense S1 FAST (FUSED_MOE_MODE == 33) parity at S=8192
         {
             const fast_envs = [_][*:0]const u8{
                 "TNX_DENSE_S1_FAST",
@@ -9652,7 +9651,7 @@ fn checkPrefillLargeCosineAndBench(st: mlx.mlx_stream) !bool {
         }
     }
 
-    // Also verify & benchmark prefill fused router (FUSED_MOE_MODE == 34) at S=8192, K=2048, E=256, topk=8
+    // Also verify prefill fused router (FUSED_MOE_MODE == 34) at S=8192, K=2048, E=256, topk=8
     {
         const rtr_envs = [_][*:0]const u8{
             "TNX_MOE_ROUTER_PF_BM",
@@ -11448,7 +11447,7 @@ pub fn runParityTests(st: mlx.mlx_stream) !void {
     ok = (try checkS1SplitFastSiluPairAndS2Ot64Parity(st)) and ok;
     ok = (try checkS1SplitDirectParity(st)) and ok;
     ok = (try checkS1SplitMaxPairsAndPrewarm(st)) and ok;
-    ok = (try checkPrefillLargeCosineAndBench(st)) and ok;
+    ok = (try checkPrefillLargeCosine(st)) and ok;
 
     std.debug.print("gpu-nax hint8_moe_fused: parity (decode M=1,4,8 + odd-256 tail + prefill M=1,4,8,17,32,64,256,1024,8192 rand/skew BM=32/64/128 + S1_FAST/S1_RESIDENT/S2_FAST/S2_FUSE_SHARED/S2_NREP) -> {s}\n", .{
         if (ok) "ok" else "FAIL",
@@ -13887,7 +13886,7 @@ pub fn runWave5yMoeParityAndBench(st: mlx.mlx_stream) !bool {
 
     var ok = true;
 
-    // 1. E=256, K=2048, INTER=512, M=8192, topk=8 parity + 40L isolated microbench
+    // 1. E=256, K=2048, INTER=512, M=8192, topk=8 parity
     {
         const m_rows: usize = 8192;
         const n_exp: usize = 256;
@@ -13949,7 +13948,7 @@ pub fn runWave5yMoeParityAndBench(st: mlx.mlx_stream) !bool {
         defer rt.deinit();
         try evalSlice(&[_]mlx.mlx_array{ xq.q, xq.s, weights.w_gu, weights.ws_gu, weights.w_dn, weights.ws_dn, sh_bf16, gate_bf16, scores_bf16, rt.tiles, rt.count, rt.rmap, rt.order });
 
-        // Stage-1 MODE 36 PIPE_T=0 & PIPE_T=1 M36_OVERLAP parity & 40L timing
+        // Stage-1 MODE 36 PIPE_T=0 & PIPE_T=1 M36_OVERLAP parity
         _ = setenv("TNX_MOE_S1_M36_OVERLAP", "0", 1);
         var qa_ref = try coopGemmStage1SwigluQuantB256Bm(xq.q, weights.w_gu, xq.s, weights.ws_gu, rt.tiles, rt.count, rt.rmap, @intCast(total_pairs), rt.max_tiles, @intCast(inter), @intCast(k_dim), true, 64, st);
         defer qa_ref.deinit();
@@ -13996,7 +13995,7 @@ pub fn runWave5yMoeParityAndBench(st: mlx.mlx_stream) !bool {
         _ = setenv("TNX_MOE_S1_DIRECT_PIPE", "1", 1);
         _ = setenv("TNX_MOE_S1_M36_OVERLAP", "0", 1);
 
-        // Stage-2 MODE 2 DET5 (TILE_PAIR=1 & TILE_PAIR=2) KG2_OVERLAP parity & 40L timing
+        // Stage-2 MODE 2 DET5 (TILE_PAIR=1 & TILE_PAIR=2) KG2_OVERLAP parity
         _ = setenv("TNX_MOE_S2_COMPACT_SMEM", "0", 1);
         _ = setenv("TNX_MOE_S2_KG2_OVERLAP", "0", 1);
         _ = setenv("TNX_MOE_S2_PAIR", "1", 1);
@@ -14328,7 +14327,7 @@ test "gpu-nax: hint8_moe_fused Wave 2C bugfix parity" {
 
 /// DIRECT=1 regression: explicit DET5 and default DET2 against an exact host oracle.
 /// Includes repeated dispatches and overflow beyond DET5's log capacity under default DET2.
-/// Kept separate so callers can run this without the broader MoE parity/benchmark helpers.
+/// Kept separate so callers can run this without the broader MoE parity helpers.
 pub fn runDirectScatterDet5Regression(s: mlx.mlx_stream) !void {
     if (!mlx.streamIsGpu(s) or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -14476,10 +14475,10 @@ test "gpu-nax: hint8_moe_fused DIRECT=1 DET5 regression" {
     try runDirectScatterDet5Regression(mlx.gpuStream());
 }
 
-/// Wave 7B MoE front-end & grouping GPU parity + 40L microbench helper at Qwen4 small-M (`M=64, K=2048, E=256, topk=8`):
-///   1. `quantizeI8WithRot` vs separate `quantizeI8` + `rotateHint8` (exact 0-ULP parity on q, s, x_rot + 40L timing),
+/// Wave 7B MoE front-end & grouping GPU parity at Qwen4 small-M (`M=64, K=2048, E=256, topk=8`):
+///   1. `quantizeI8WithRot` vs separate `quantizeI8` + `rotateHint8` (exact 0-ULP parity on q, s, x_rot),
 ///   2. Small-M 1-TG router (`TNX_ROUTER_SMALLM_1TG=1`, MODE 50) vs `FUSED_MOE_MODE == 35` (exact top-8 index match,
-///      score & sg_logit `max_abs <= 1e-4`, 0-ULP repeat exact, + 40L timing),
+///      score & sg_logit `max_abs <= 1e-4`, 0-ULP repeat exact),
 ///   3. `moeGroupSmallM` with `TNX_MOE_GROUP_DESC=1` (`SORT_DESC=1`) (non-increasing counts, exact permutation of `0..pairs-1`,
 ///      every pair maps to its expert, 0-ULP repeat exact).
 pub fn runWave7BMoeFrontendParity(st: mlx.mlx_stream) !void {
@@ -14729,12 +14728,11 @@ test "gpu-nax: hint8_moe_fused Wave 7B MoE frontend parity" {
     try runWave7BMoeFrontendParity(mlx.gpuStream());
 }
 
-/// Wave 8B NAX Split-N Router & Coalesced MoE-Sum GPU parity + 40L microbench at Qwen4 small-M (`M=64, K=2048, E=256, topk=8`):
+/// Wave 8B NAX Split-N Router & Coalesced MoE-Sum GPU parity at Qwen4 small-M (`M=64, K=2048, E=256, topk=8`):
 ///   1. `moeGroupSmallMWithInv` + `moeSumTopKWithSharedInv` / `moeSumTopKInv` 0-ULP bit-exact parity vs
 ///      `moeSumTopKWithShared` / `moeSumTopK` at `M=64` under Zipf skewed routing (`SORT_DESC=0` and `SORT_DESC=1`),
 ///   2. `TNX_ROUTER_NAX_SPLITN=1` (`BN=64`, 8 NAX TGs) and `=2` (`BN=32`, 16 NAX TGs) vs `FUSED_MOE_MODE == 35`:
-///      0 top-8 index mismatches, `scores`/`sg_logit` `max_abs <= 1e-4`, 0-ULP repeat exact (at `M=64` and `M=48`),
-///      plus 40L warm timing at `M=64`: `MODE35` vs `SPLITN=1 (BN=64)` vs `SPLITN=2 (BN=32)`.
+///      0 top-8 index mismatches, `scores`/`sg_logit` `max_abs <= 1e-4`, 0-ULP repeat exact (at `M=64` and `M=48`).
 pub fn runWave8BRouterSplitNParity(st: mlx.mlx_stream) !void {
     if (!mlx.streamIsGpu(st) or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -15013,11 +15011,10 @@ test "gpu-nax: hint8_moe_fused Wave 8B Router Split-N & InvPair parity" {
     try runWave8BRouterSplitNParity(mlx.gpuStream());
 }
 
-/// Wave 10B Split-K Router (`FUSED_MOE_MODE == 51` + `MODE 52` fixed-order fold) GPU parity & 40L async bench:
+/// Wave 10B Split-K Router (`FUSED_MOE_MODE == 51` + `MODE 52` fixed-order fold) GPU parity:
 ///   - Verifies parity (0 idx mismatches, `scores`/`sg_logit` `max_abs < 1e-4`, 4x 0-ULP repeat) across
 ///     `M in {16, 32, 64, 128, 256}` for `SK=4` and `SK=8` vs `SK=1` (`TNX_ROUTER_NAX_SPLITN=2`),
 ///     plus `allow_splitn=false` isolation.
-///   - Runs 40-layer pipelined async GPU benchmark at `M in {64, 128, 256}` (`MODE35` vs `SK=1` vs `SK=4` vs `SK=8`).
 pub fn runWave10RouterSplitKParity(st: mlx.mlx_stream) !void {
     if (!mlx.streamIsGpu(st) or !sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -15171,7 +15168,7 @@ test "gpu-nax: hint8_moe_fused Wave 10B Router Split-K parity" {
     try runWave10RouterSplitKParity(mlx.gpuStream());
 }
 
-/// Wave-13C parity, 0-ULP determinism, and 40-layer warm GPU microbench for fused Split-K Reduce + SwiGLU +
+/// Wave-13C parity and 0-ULP determinism for fused Split-K Reduce + SwiGLU +
 /// FWHT256 + B256F quantizer (`swigluQuantHint8FromSplitK`, `FUSED_MOE_MODE == 53`) vs exact sequential
 /// Split-K `reduce(partials) -> swigluQuantHint8` across `SK in {2, 4}`, `INTER in {512, 1024}`, `M in {16, 32, 64, 128, 256}`.
 pub fn runWave13FusedSkSwigluQuantParity(st: mlx.mlx_stream) !void {

@@ -13,7 +13,7 @@
 const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
-const bf64 = @import("w8a8_block_f64.zig");
+const bf64 = @import("w8a8_block_f64");
 const lib = @import("../root.zig");
 const sources = @import("../sources.zig");
 

@@ -9,18 +9,19 @@ const std = @import("std");
 const dispatch_env = @import("../dispatch_env.zig");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
-const bf64 = @import("../w8a8/w8a8_block_f64.zig");
+const bf64 = @import("w8a8_block_f64");
 const host = @import("../host.zig");
 const arrays = @import("../arrays.zig");
 const hint8_gemv = @import("../w8a8/hint8_gemv.zig");
 const hint8_moe = @import("../w8a8/hint8_moe.zig");
 const hint8_moe_fused = @import("../w8a8/hint8_moe_fused.zig");
+const pkg_d_v1_refusal = @import("../pkg_d_v1_refusal.zig");
 
-const SIGN_LUT_HEADER = @import("../w8a8/sign_lut.zig").SIGN_LUT_HEADER;
+const SIGN_LUT_HEADER = @import("sign_lut").SIGN_LUT_HEADER;
 
 pub const MOE_SRC = @embedFile("moe.metal");
 pub const LUT_HEADER = SIGN_LUT_HEADER ++ "\n" ++ @embedFile("lut.metal");
-pub const MPP_HEADER = @embedFile("../mpp.metal");
+pub const MPP_HEADER = @embedFile("mpp_metal");
 
 const H4L_NAX_V2_HEADER =
     \\inline short2 h4_nax_coord(uint lane) {
@@ -6688,11 +6689,6 @@ fn regDirectS1Dispatch(
 ) !mlx.mlx_array {
     const inter_tg: c_int = nsg * @divExact(bn_sg, 2);
     const tg_threads: c_int = nsg * 32;
-    if (total_pairs < 1 or grid_tiles < 1 or (tile_bm != 16 and tile_bm != 32) or
-        inter < inter_tg or @rem(inter, inter_tg) != 0 or k_dim < 256 or @rem(k_dim, 256) != 0)
-    {
-        return error.TurboNaxBadShape;
-    }
     if (mlx.mlx_array_dtype(xq) != .int8 or mlx.mlx_array_dtype(w_gu_q) != .uint8 or mlx.mlx_array_dtype(w_gu_m) != .uint64 or
         mlx.mlx_array_dtype(xs) != .float32 or mlx.mlx_array_dtype(ws_gu) != .float32)
     {
@@ -6701,19 +6697,12 @@ fn regDirectS1Dispatch(
     const wq_sh = mlx.getShape(w_gu_q);
     const wm_sh = mlx.getShape(w_gu_m);
     const ws_sh = mlx.getShape(ws_gu);
-    if (wq_sh.len != 3 or wq_sh[0] < 1 or wq_sh[1] != 2 * inter or wq_sh[2] != @divExact(k_dim, 2)) {
-        return error.TurboNaxBadShape;
-    }
-    const e_cnt = wq_sh[0];
-    const kg = @divExact(k_dim, 256);
-    if (wm_sh.len != 3 or wm_sh[0] != e_cnt or wm_sh[1] != 2 * inter or wm_sh[2] != kg) return error.TurboNaxBadShape;
-    if (ws_sh.len != 3 or ws_sh[0] != e_cnt or ws_sh[1] != 2 * inter or ws_sh[2] != kg) return error.TurboNaxBadShape;
     const xq_sh = mlx.getShape(xq);
     const xs_sh = mlx.getShape(xs);
-    if (xq_sh.len < 2 or xq_sh[xq_sh.len - 1] != k_dim) return error.TurboNaxBadShape;
-    if (xs_sh.len != 2 or xs_sh[0] != kg or xs_sh[1] < 1) return error.TurboNaxBadShape;
     const rmap_sh = mlx.getShape(route.rmap);
-    if (rmap_sh.len != 1 or rmap_sh[0] != total_pairs) return error.TurboNaxBadShape;
+    if (!pkg_d_v1_refusal.hint4lRegDirectS1Ok(total_pairs, grid_tiles, tile_bm, inter, k_dim, nsg, bn_sg, wq_sh, wm_sh, ws_sh, xq_sh, xs_sh, rmap_sh)) {
+        return error.TurboNaxBadShape;
+    }
 
     const inplace = (inplace_in_opt != null);
     const key = RegDirectS1CfgKey{
@@ -7030,11 +7019,6 @@ fn regDirectS2Dispatch(
 ) !mlx.mlx_array {
     const bn_tg: c_int = nsg * bn_sg;
     const tg_threads: c_int = nsg * 32;
-    if (total_pairs < 1 or grid_tiles < 1 or (tile_bm != 16 and tile_bm != 32) or
-        inter < 256 or @rem(inter, 256) != 0 or k_dim < bn_tg or @rem(k_dim, bn_tg) != 0)
-    {
-        return error.TurboNaxBadShape;
-    }
     if (mlx.mlx_array_dtype(act_q) != .int8 or mlx.mlx_array_dtype(w_dn_q) != .uint8 or mlx.mlx_array_dtype(w_dn_m) != .uint64 or
         mlx.mlx_array_dtype(act_s) != .float32 or mlx.mlx_array_dtype(ws_dn) != .float32)
     {
@@ -7045,21 +7029,28 @@ fn regDirectS2Dispatch(
     if (out_dt != .float32 and out_dt != .bfloat16 and out_dt != .float16) return error.TurboNaxBadShape;
 
     const wq_sh = mlx.getShape(w_dn_q);
-    if (wq_sh.len != 3 or wq_sh[0] < 1 or wq_sh[1] != k_dim or wq_sh[2] != @divExact(inter, 2)) {
-        return error.TurboNaxBadShape;
-    }
-    const e_cnt = wq_sh[0];
-    const kg_dn = @divExact(inter, 256);
     const wm_sh = mlx.getShape(w_dn_m);
     const ws_sh = mlx.getShape(ws_dn);
-    if (wm_sh.len != 3 or wm_sh[0] != e_cnt or wm_sh[1] != k_dim or wm_sh[2] != kg_dn) return error.TurboNaxBadShape;
-    if (ws_sh.len != 3 or ws_sh[0] != e_cnt or ws_sh[1] != k_dim or ws_sh[2] != kg_dn) return error.TurboNaxBadShape;
     const aq_sh = mlx.getShape(act_q);
     const as_sh = mlx.getShape(act_s);
-    if (aq_sh.len != 2 or aq_sh[0] < total_pairs or aq_sh[1] != inter) return error.TurboNaxBadShape;
-    if (as_sh.len != 2 or as_sh[0] != kg_dn or as_sh[1] < total_pairs) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_size(route.sorted_pair) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
-    if (mlx.mlx_array_size(scores) != @as(usize, @intCast(total_pairs))) return error.TurboNaxBadShape;
+    if (!pkg_d_v1_refusal.hint4lRegDirectS2Ok(
+        total_pairs,
+        grid_tiles,
+        tile_bm,
+        k_dim,
+        inter,
+        nsg,
+        bn_sg,
+        wq_sh,
+        wm_sh,
+        ws_sh,
+        aq_sh,
+        as_sh,
+        mlx.mlx_array_size(route.sorted_pair),
+        mlx.mlx_array_size(scores),
+    )) {
+        return error.TurboNaxBadShape;
+    }
 
     const inplace = (inplace_in_opt != null);
     const key = RegDirectS2CfgKey{
@@ -12569,7 +12560,7 @@ pub fn checkReuseS2(st: mlx.mlx_stream) !void {
     if (!ok) return error.ParityTestFailed;
 }
 /// Wave 3 HINT4L grouped MoE reuse parity (0-ULP repeat determinism + parity vs baseline)
-/// and 40x warm GPU microbenchmark at Qwen4-35B-A3B shapes (E=256, top_k=8, K=2048, I=512, M=48,64,80).
+/// at Qwen4-35B-A3B shapes (E=256, top_k=8, K=2048, I=512, M=48,64,80).
 pub fn runWave3MoeReuseParity(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -12803,7 +12794,7 @@ pub fn runWave3MoeReuseParity(st: mlx.mlx_stream) !void {
     if (!ok) return error.ParityTestFailed;
 }
 /// Wave 5 HINT4L grouped Reg-LUT V2 MoE parity (S1 fused SwiGLU+H256+sorted & S2 deterministic int32 scatter,
-/// 4x 0-ULP repeat determinism, cos > 0.9999, max_abs < 1e-2) and 40x warm GPU microbenchmark at Qwen4-35B-A3B
+/// 4x 0-ULP repeat determinism, cos > 0.9999, max_abs < 1e-2) at Qwen4-35B-A3B
 /// dims (E=256, topk=8, K=2048, I=512, M=48, 64, 80).
 pub fn runWave5MoeGrpV2Parity(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
@@ -13142,7 +13133,7 @@ pub fn runWave5MoeGrpV2Parity(st: mlx.mlx_stream) !void {
     if (!ok) return error.ParityTestFailed;
 }
 /// Wave 6 MODE 17 Reg-LUT parity (`H4_S1_REUSE=2` sorted/unsorted + `H4_S2_REUSE=3` sorted-X/unsorted,
-/// 4x 0-ULP repeat exact, cos > 0.9999, max_abs < 1e-3) and 40L warm GPU microbenchmark vs existing MODE 17
+/// 4x 0-ULP repeat exact, cos > 0.9999, max_abs < 1e-3) vs existing MODE 17
 /// on edge cases (`E=16`, `cnt=1..38`, `N=516` and odd `N=515`) and Qwen4-35B-A3B dims (`M=48, 64, 80`).
 pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
@@ -13553,11 +13544,10 @@ pub fn runWave6MoeM17RegLutParity(st: mlx.mlx_stream) !void {
 
     if (!ok) return error.ParityTestFailed;
 }
-/// Wave 8A Constant-LUT MODE 17 salvage parity and 40L warm GPU benchmark on BOTH uniform and Zipf-skewed (`cnt=1..25`)
+/// Wave 8A Constant-LUT MODE 17 salvage parity on BOTH uniform and Zipf-skewed (`cnt=1..25`)
 /// routing at Qwen4-35B-A3B dims (`M=64, E=256, topk=8, K=2048, I=512`):
 ///   1. 0-ULP bit-exact parity of `moeGroupedGemvM17S2Coalesced` & `moeGroupedGemvM17S2SortedInOut` vs baseline `H4_S2_REUSE=2`
 ///   2. `cos >= 0.9999` + 4x 0-ULP repeat exactness of `moeGroupedGemvM17S1SwigluSorted` -> `rotateHint8` vs baseline `S1` -> `swigluRotHint8`
-///   3. 40L warm timing: `baseline (S1+swigluRot+S2)` vs `coalesced-S2-only` vs `S1-SwiGLU+rot+S2-coalesced` (uniform & Zipf)
 pub fn runWave8AConstLutSalvageParity(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -13829,7 +13819,7 @@ pub fn runWave8AConstLutSalvageParity(st: mlx.mlx_stream) !void {
 
     if (!ok) return error.ParityTestFailed;
 }
-/// Wave-10C parity, 0-ULP determinism, and 40-layer Zipf GPU microbench at `M = 64, 128, 256` for:
+/// Wave-10C Zipf parity and 0-ULP determinism at `M = 64, 128, 256` for:
 ///   1. `TNX_H4L_S1_FIX57=1` (1-pass `cnt=5..7` Stage-1 fix) -> 0-ULP bit-exact vs baseline S1.
 ///   2. `S1_OUT_SORTED -> swigluRotHint8 -> S2_SORTED_IN_OUT -> moeSumTopKInv` (`MLX_SERVE_QWEN4_MOE_S12_SORTED=1`)
 ///      with and without `FIX57=1` -> 0-ULP bit-exact vs baseline S1+S2+moeSumTopK, plus 4x repeat 0-ULP check.
@@ -14092,7 +14082,7 @@ pub fn runWave10MoeFix57SortedParity(st: mlx.mlx_stream) !void {
     if (!ok) return error.ParityTestFailed;
 }
 /// Wave-11 Zero-Matrix-Materialization Weight-Stationary BF16 NAX Hybrid Hot/Cold Zipf MoE
-/// parity, edge-case coverage, 4x 0-ULP repeat determinism, and 40-layer pipelined async GPU benchmark (`M = 64, 128, 256, 512`).
+/// parity, edge-case coverage and 4x 0-ULP repeat determinism (`M = 64, 128, 256, 512`).
 pub fn runWave11HybridMoeParity(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     defer setH4lS1Fix57Override(null);
@@ -14490,7 +14480,7 @@ pub fn runWave11HybridMoeParity(st: mlx.mlx_stream) !void {
         });
     }
 
-    // --- Part B: Zipf M in {64, 128, 256, 512} parity + 4x 0-ULP + 40L pipelined async GPU bench ---
+    // --- Part B: Zipf M in {64, 128, 256, 512} parity + 4x 0-ULP ---
     const MCase = struct { m_cur: usize, target_act: usize };
     const cases = [_]MCase{
         .{ .m_cur = 64, .target_act = 153 },
@@ -14679,8 +14669,8 @@ pub fn runWave11HybridMoeParity(st: mlx.mlx_stream) !void {
 }
 
 /// Wave 12A NAX V2 MoE (`MODE 26` bitmask route + `MODE 27` fused Gate+Up+SwiGLU + `rotHint8Only` + `MODE 28` Down):
-/// edge-case parity (`cnt = 1, 9, 12, 31, 32, 33, 73`, `M = 17, 64, 128, 256`), 4x 0-ULP repeat determinism,
-/// and 40-layer pipelined async GPU microbench comparing `MODE 17 S12_SORTED` vs `Wave 11 MODE 24/25 (T_HOT=1)` vs `Wave 12A NAX V2`.
+/// edge-case parity (`cnt = 1, 9, 12, 31, 32, 33, 73`, `M = 17, 64, 128, 256`), 4x 0-ULP repeat determinism:
+/// `MODE 17 S12_SORTED` vs `Wave 11 MODE 24/25 (T_HOT=1)` vs `Wave 12A NAX V2`.
 pub fn runWave12NaxV2MoeParity(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     defer setH4lS1Fix57Override(null);
@@ -15021,7 +15011,7 @@ pub fn runWave12NaxV2MoeParity(st: mlx.mlx_stream) !void {
         });
     }
 
-    // --- Part B: Zipf M in {64, 128, 256, 512} parity + 4x 0-ULP + 40L pipelined async GPU bench ---
+    // --- Part B: Zipf M in {64, 128, 256, 512} parity + 4x 0-ULP ---
     const MCase = struct { m_cur: usize, target_act: usize };
     const cases = [_]MCase{
         .{ .m_cur = 64, .target_act = 153 },

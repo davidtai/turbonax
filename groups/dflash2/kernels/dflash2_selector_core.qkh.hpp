@@ -95,6 +95,16 @@ struct Dflash2OverlapVerdictStore {
 
 namespace qs_cores {
 
+struct Dflash2SelectorHelpers {
+    /// Bounds a token ID to a valid `[0, vocab_size)` codebook row index with a single unsigned
+    /// compare (handles both `>= vocab_size`, such as the `#131` `VOCAB` sentinel, and negative
+    /// IDs) while leaving the caller's original `tok_id` untouched for host refusal.
+    static QS_DEVICE QS_FORCEINLINE qs_u32 boundCodebookRow(qs_i32 tok_id, qs_u32 vocab_size) {
+        const qs_u32 u = (qs_u32)tok_id;
+        return (u < vocab_size) ? u : 0u;
+    }
+};
+
 struct Dflash2EdgesProbsCore {
     QS_STATIC_CONSTEXPR qs_u32 kSmemBytes = 256u; // float sc[64]
 
@@ -113,6 +123,7 @@ struct Dflash2EdgesProbsCore {
         constexpr int RANK = 256;
         const int K = int(p.qs__op_k_sel);
         const bool true_mass = (p.qs__op_true_mass != 0u);
+        const uint vocab_size = p.qs__op_vocab_size;
         const int lane = int(QS_HW_LANE_ID());
         const int i = int(QS_BLOCK_IDX_X());
         const int t = int(QS_BLOCK_IDX_Y());
@@ -124,7 +135,8 @@ struct Dflash2EdgesProbsCore {
             return;
         }
         const int prev_tok = (t == 0) ? b.qs__op_anchor[0] : b.qs__op_cands[(t - 1) * K + i];
-        const device bfloat* p_row = reinterpret_cast<const device bfloat*>(b.qs__op_pred) + size_t(prev_tok) * size_t(RANK);
+        const uint prev_row = Dflash2SelectorHelpers::boundCodebookRow(prev_tok, vocab_size);
+        const device bfloat* p_row = reinterpret_cast<const device bfloat*>(b.qs__op_pred) + size_t(prev_row) * size_t(RANK);
         const device bfloat* h_row = reinterpret_cast<const device bfloat*>(b.qs__op_hp) + size_t(t) * size_t(RANK);
         const device bfloat* succ = reinterpret_cast<const device bfloat*>(b.qs__op_succ);
         threadgroup float* sc = reinterpret_cast<threadgroup float*>(smem_raw);
@@ -142,7 +154,8 @@ struct Dflash2EdgesProbsCore {
 
         for (int j = 0; j < K; ++j) {
             const int cand_tok = b.qs__op_cands[t * K + j];
-            const device bfloat* s_row = succ + size_t(cand_tok) * size_t(RANK);
+            const uint cand_row = Dflash2SelectorHelpers::boundCodebookRow(cand_tok, vocab_size);
+            const device bfloat* s_row = succ + size_t(cand_row) * size_t(RANK);
             float acc = 0.0f;
             acc += ph0 * float(s_row[lane + 0]);
             acc += ph1 * float(s_row[lane + 32]);
@@ -276,6 +289,7 @@ struct Dflash2SampledSelectCore {
         const int K = int(p.qs__op_k_sel);
         const int TOP_K = int(p.qs__op_top_k);
         const bool true_mass = (p.qs__op_true_mass != 0u);
+        const uint vocab_size = p.qs__op_vocab_size;
 
         const uint tid = uint(QS_HW_WARP_ID()) * 32u + uint(QS_HW_LANE_ID());
         const uint sg = uint(QS_HW_WARP_ID());
@@ -313,13 +327,15 @@ struct Dflash2SampledSelectCore {
 
         for (int t = 0; t < EFF; ++t) {
             const int prev_tok = sm.tg_chosen_tok;
-            const device bfloat* p_row = pred + size_t(prev_tok) * size_t(RANK);
+            const uint prev_row = Dflash2SelectorHelpers::boundCodebookRow(prev_tok, vocab_size);
+            const device bfloat* p_row = pred + size_t(prev_row) * size_t(RANK);
             const device bfloat* h_row = hp + (size_t(bi) * size_t(EFF) + size_t(t)) * size_t(RANK);
             const size_t step_off = (size_t(bi) * size_t(EFF) + size_t(t)) * size_t(K);
             for (int j = int(sg); j < K; j += 8) {
                 const int cand_tok = b.qs__op_cands[step_off + size_t(j)];
                 const float u_j = b.qs__op_unary[step_off + size_t(j)];
-                const device bfloat* s_row = succ + size_t(cand_tok) * size_t(RANK);
+                const uint cand_row = Dflash2SelectorHelpers::boundCodebookRow(cand_tok, vocab_size);
+                const device bfloat* s_row = succ + size_t(cand_row) * size_t(RANK);
                 float acc = 0.0f;
                 for (int r = int(lane); r < RANK; r += 32) {
                     const float ph = float(bfloat(float(p_row[r]) * float(h_row[r])));

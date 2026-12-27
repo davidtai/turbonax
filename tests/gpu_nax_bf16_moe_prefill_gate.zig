@@ -30,6 +30,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const nax_bf16 = @import("turbonax_nax_bf16");
 const nax_int8 = @import("turbonax_nax_int8");
 const harness = @import("gpu_gate_harness.zig");
@@ -1075,10 +1076,10 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
                         .sigtab = self.sig_t,
                         .y_out = viewSlice(self.mid_t, &.{ ta_i, I_Q }, .bfloat16),
                     });
-                    try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, viewSlice(self.y2_acc_t, &.{@intCast(self.m_u * H_Q)}, .uint32), 0);
-                    try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, viewSlice(self.y2_hi_t, &.{@intCast(self.m_u * H_Q)}, .uint32), 0);
-                    try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2_ovf_t, 0);
-                    try qs.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, viewSlice(self.y2_rovf_t, &.{rw_words}, .uint32), 0);
+                    try qs_ops.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, viewSlice(self.y2_acc_t, &.{@intCast(self.m_u * H_Q)}, .uint32), 0);
+                    try qs_ops.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, viewSlice(self.y2_hi_t, &.{@intCast(self.m_u * H_Q)}, .uint32), 0);
+                    try qs_ops.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, self.y2_ovf_t, 0);
+                    try qs_ops.ops.fillU32(self.ctx.dev, &self.ctx.pipelines, enc, viewSlice(self.y2_rovf_t, &.{rw_words}, .uint32), 0);
                     enc.memoryBarrierBuffers();
                     _ = try nax_bf16.moe_dispatch.encodeMoe(self.ctx.dev, &self.ctx.pipelines, enc, .{ .expert_offsets = self.offs_t, .token_indices = viewSlice(self.id_toks_t, &.{ta_i}, .uint32) }, viewSlice(self.mid_t, &.{ ta_i, I_Q }, .bfloat16), self.w2, .{ .det_i32_scatter = .{
                         .scatter_indices = viewSlice(self.toks_t, &.{ta_i}, .uint32),
@@ -1095,11 +1096,11 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
                         .y_row_ovf = viewSlice(self.y2_rovf_t, &.{rw_words}, .uint32),
                         .y_out = viewSlice(self.y2_bf_t, &.{ m_i, H_Q }, .bfloat16),
                     });
-                    try qs.ops.sigmoid(self.ctx.dev, &self.ctx.pipelines, enc, self.glv, viewSlice(self.sg_sig_t, &.{m_i}, .bfloat16), .mlx);
+                    try qs_ops.ops.sigmoid(self.ctx.dev, &self.ctx.pipelines, enc, self.glv, viewSlice(self.sg_sig_t, &.{m_i}, .bfloat16), .mlx);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.elemwiseBroadcast(self.ctx.dev, &self.ctx.pipelines, enc, self.shv, viewSlice(self.sg_sig_t, &.{ m_i, 1 }, .bfloat16), viewSlice(self.sh_gated_t, &.{ m_i, H_Q }, .bfloat16), .mul);
+                    try qs_ops.ops.elemwiseBroadcast(self.ctx.dev, &self.ctx.pipelines, enc, self.shv, viewSlice(self.sg_sig_t, &.{ m_i, 1 }, .bfloat16), viewSlice(self.sh_gated_t, &.{ m_i, H_Q }, .bfloat16), .mul);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, viewSlice(self.y2_bf_t, &.{ m_i, H_Q }, .bfloat16), viewSlice(self.sh_gated_t, &.{ m_i, H_Q }, .bfloat16), viewSlice(self.a_y_t, &.{ m_i, H_Q }, .bfloat16), .add);
+                    try qs_ops.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, viewSlice(self.y2_bf_t, &.{ m_i, H_Q }, .bfloat16), viewSlice(self.sh_gated_t, &.{ m_i, H_Q }, .bfloat16), viewSlice(self.a_y_t, &.{ m_i, H_Q }, .bfloat16), .add);
                 }
 
                 fn encodeNew(self: *const @This(), enc: *qs.Encoder) anyerror!void {

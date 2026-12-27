@@ -37,6 +37,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const hc = @import("turbonax_hc");
 const nax_bf16 = @import("turbonax_nax_bf16");
 const harness = @import("gpu_gate_harness.zig");
@@ -160,7 +161,7 @@ fn buildSigtabGpu(ctx: *qs.Context, arena: *qs.Arena) !qs.Tensor {
     }
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, all_in, sigtab, .mlx);
+    try qs_ops.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, all_in, sigtab, .mlx);
     enc.end();
     _ = try cb.commitAndWait();
     return sigtab;
@@ -317,40 +318,40 @@ fn encodeUnfusedHc(
     const sig_inj = try viewSlice(sc.sig_inj, &.{ mi, 4 }, .bfloat16);
 
     // 1. encodeHcWrite (2 dispatches)
-    try qs.ops.elemwiseBroadcast(dev, cache, enc, try viewSlice(prev_out, &.{ mi, 1, 2048 }, .bfloat16), try viewSlice(prev_inj, &.{ mi, 4, 1 }, .bfloat16), add4, .mul);
+    try qs_ops.ops.elemwiseBroadcast(dev, cache, enc, try viewSlice(prev_out, &.{ mi, 1, 2048 }, .bfloat16), try viewSlice(prev_inj, &.{ mi, 4, 1 }, .bfloat16), add4, .mul);
     enc.memoryBarrierBuffers();
-    try qs.ops.elemwiseBf16(dev, cache, enc, try viewSlice(h_in, &.{ mi, 4, 2048 }, .bfloat16), add4, try viewSlice(h_next, &.{ mi, 4, 2048 }, .bfloat16), .add);
+    try qs_ops.ops.elemwiseBf16(dev, cache, enc, try viewSlice(h_in, &.{ mi, 4, 2048 }, .bfloat16), add4, try viewSlice(h_next, &.{ mi, 4, 2048 }, .bfloat16), .add);
     enc.memoryBarrierBuffers();
 
     // 2. Per-stream RMSNorm + scale by norm_w (2 dispatches)
-    try qs.ops.rmsNorm(dev, cache, enc, try viewSlice(h_next, &.{ mi * 4, 2048 }, .bfloat16), null, try viewSlice(n4_unit, &.{ mi * 4, 2048 }, .bfloat16), EPS_F32, .mlx);
+    try qs_ops.ops.rmsNorm(dev, cache, enc, try viewSlice(h_next, &.{ mi * 4, 2048 }, .bfloat16), null, try viewSlice(n4_unit, &.{ mi * 4, 2048 }, .bfloat16), EPS_F32, .mlx);
     enc.memoryBarrierBuffers();
-    try qs.ops.elemwiseBroadcast(dev, cache, enc, n4_unit, try viewSlice(norm_w, &.{ 1, 4, 2048 }, .bfloat16), n4, .mul);
+    try qs_ops.ops.elemwiseBroadcast(dev, cache, enc, n4_unit, try viewSlice(norm_w, &.{ 1, 4, 2048 }, .bfloat16), n4, .mul);
     enc.memoryBarrierBuffers();
 
     // 3. down + silu (2 dispatches)
     const n_flat = try viewSlice(n4, &.{ mi, 8192 }, .bfloat16);
     _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&dev, cache, enc, fmt, n_flat, down_w, down_s, down_b, down, sc.splitk);
     enc.memoryBarrierBuffers();
-    try qs.ops.elemwiseBf16(dev, cache, enc, down, ones_lr, act, .silu_mul);
+    try qs_ops.ops.elemwiseBf16(dev, cache, enc, down, ones_lr, act, .silu_mul);
     enc.memoryBarrierBuffers();
 
     // 4. up + sigmoid + mul + mean (4 dispatches)
     _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&dev, cache, enc, fmt, act, up_w, up_s, up_b, up, sc.splitk);
     enc.memoryBarrierBuffers();
-    try qs.ops.sigmoid(dev, cache, enc, try viewSlice(up, &.{ mi, 4, 2048 }, .bfloat16), mix, .mlx);
+    try qs_ops.ops.sigmoid(dev, cache, enc, try viewSlice(up, &.{ mi, 4, 2048 }, .bfloat16), mix, .mlx);
     enc.memoryBarrierBuffers();
-    try qs.ops.elemwiseBf16(dev, cache, enc, mix, n4, prod, .mul);
+    try qs_ops.ops.elemwiseBf16(dev, cache, enc, mix, n4, prod, .mul);
     enc.memoryBarrierBuffers();
-    try qs.ops.reduceAxis(dev, cache, enc, prod, try viewSlice(mixed_out, &.{ mi, 2048 }, .bfloat16), 1, .mean, .mlx);
+    try qs_ops.ops.reduceAxis(dev, cache, enc, prod, try viewSlice(mixed_out, &.{ mi, 2048 }, .bfloat16), 1, .mean, .mlx);
     enc.memoryBarrierBuffers();
 
     // 5. inject + sigmoid + *2 (3 dispatches)
     _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&dev, cache, enc, fmt, n_flat, inj_w, inj_s, inj_b, raw_inj, sc.splitk);
     enc.memoryBarrierBuffers();
-    try qs.ops.sigmoid(dev, cache, enc, raw_inj, sig_inj, .mlx);
+    try qs_ops.ops.sigmoid(dev, cache, enc, raw_inj, sig_inj, .mlx);
     enc.memoryBarrierBuffers();
-    try qs.ops.elemwiseBroadcast(dev, cache, enc, sig_inj, sc.two_s, try viewSlice(inj_out, &.{ mi, 4 }, .bfloat16), .mul);
+    try qs_ops.ops.elemwiseBroadcast(dev, cache, enc, sig_inj, sc.two_s, try viewSlice(inj_out, &.{ mi, 4 }, .bfloat16), .mul);
     enc.memoryBarrierBuffers();
 }
 
@@ -475,16 +476,16 @@ fn runHcAffinePrefillGate(comptime run_timing: bool) !void {
                 var enc_r = try cb_r.beginCompute();
                 const h_src = if (with_write) blk: {
                     const add4 = try viewSlice(sc.add4, &.{ mi, 4, 2048 }, .bfloat16);
-                    try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc_r, try viewSlice(prev_out_all, &.{ mi, 1, 2048 }, .bfloat16), try viewSlice(prev_inj_all, &.{ mi, 4, 1 }, .bfloat16), add4, .mul);
+                    try qs_ops.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc_r, try viewSlice(prev_out_all, &.{ mi, 1, 2048 }, .bfloat16), try viewSlice(prev_inj_all, &.{ mi, 4, 1 }, .bfloat16), add4, .mul);
                     enc_r.memoryBarrierBuffers();
                     const hn_v = try viewSlice(ref_h_next, &.{ mi, 4, 2048 }, .bfloat16);
-                    try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc_r, try viewSlice(h_in_all, &.{ mi, 4, 2048 }, .bfloat16), add4, hn_v, .add);
+                    try qs_ops.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc_r, try viewSlice(h_in_all, &.{ mi, 4, 2048 }, .bfloat16), add4, hn_v, .add);
                     enc_r.memoryBarrierBuffers();
                     break :blk try viewSlice(ref_h_next, &.{ mi * 4, 2048 }, .bfloat16);
                 } else try viewSlice(h_in_all, &.{ mi * 4, 2048 }, .bfloat16);
-                try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc_r, h_src, null, try viewSlice(sc.n4_unit, &.{ mi * 4, 2048 }, .bfloat16), EPS_F32, .mlx);
+                try qs_ops.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc_r, h_src, null, try viewSlice(sc.n4_unit, &.{ mi * 4, 2048 }, .bfloat16), EPS_F32, .mlx);
                 enc_r.memoryBarrierBuffers();
-                try qs.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc_r, try viewSlice(sc.n4_unit, &.{ mi, 4, 2048 }, .bfloat16), try viewSlice(norm_w, &.{ 1, 4, 2048 }, .bfloat16), try viewSlice(sc.n4, &.{ mi, 4, 2048 }, .bfloat16), .mul);
+                try qs_ops.ops.elemwiseBroadcast(ctx.dev, &ctx.pipelines, &enc_r, try viewSlice(sc.n4_unit, &.{ mi, 4, 2048 }, .bfloat16), try viewSlice(norm_w, &.{ 1, 4, 2048 }, .bfloat16), try viewSlice(sc.n4, &.{ mi, 4, 2048 }, .bfloat16), .mul);
                 enc_r.end();
                 _ = try cb_r.commitAndWait();
 
@@ -652,7 +653,7 @@ fn runHcAffinePrefillGate(comptime run_timing: bool) !void {
                 enc.memoryBarrierBuffers();
                 _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&c.dev, &c.pipelines, &enc, f, try viewSlice(xn, &.{ mi, K }, .bfloat16), dw, ds, db, dn, sk);
                 enc.memoryBarrierBuffers();
-                try qs.ops.elemwiseBf16(c.dev, &c.pipelines, &enc, dn, ol, ac, .silu_mul);
+                try qs_ops.ops.elemwiseBf16(c.dev, &c.pipelines, &enc, dn, ol, ac, .silu_mul);
                 enc.memoryBarrierBuffers();
                 _ = try hc.encodeHcAffineQ8G64PrefillUpMix(c.dev, &c.pipelines, &enc, .{
                     .act = ac,
@@ -975,7 +976,7 @@ fn runHcAffinePrefillGate(comptime run_timing: bool) !void {
                 enc.memoryBarrierBuffers();
                 _ = try nax_bf16.affine_matmul.encodeAffineMatmul(&self.ctx.dev, &self.ctx.pipelines, enc, self.fmt, self.xn_flat, self.dw, self.ds, self.db, self.dn, self.sc.splitk);
                 enc.memoryBarrierBuffers();
-                try qs.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.dn, self.ol, self.ac, .silu_mul);
+                try qs_ops.ops.elemwiseBf16(self.ctx.dev, &self.ctx.pipelines, enc, self.dn, self.ol, self.ac, .silu_mul);
                 enc.memoryBarrierBuffers();
                 _ = try hc.encodeHcAffineQ8G64PrefillUpMix(self.ctx.dev, &self.ctx.pipelines, enc, .{
                     .act = self.ac, .up_w = self.uw, .up_s = self.us, .up_b = self.ub, .xn = self.xn, .sigtab = self.sigtab, .mixed = self.mx,
