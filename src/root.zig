@@ -29,6 +29,7 @@ const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const sources = @import("sources.zig");
+const f3_rules = @import("f3_rules");
 
 pub const tune = @import("tune.zig");
 pub const host = @import("host.zig");
@@ -732,15 +733,6 @@ pub fn refusalQuant(x: mlx.mlx_array, f: w8a8_block_f64.Format) ?[]const u8 {
     return quant_refusal.refusalQuant(mlx.getShape(x), quant_refusal.fromMlxDType(mlx.mlx_array_dtype(x)), f);
 }
 
-fn quantFastMode() u8 {
-    if (std.c.getenv("TNX_QUANT_FAST")) |ptr| {
-        const val = std.mem.span(ptr);
-        if (std.mem.eql(u8, val, "2")) return 2;
-        if (std.mem.eql(u8, val, "1") or std.mem.eql(u8, val, "true")) return 1;
-    }
-    return 0;
-}
-
 const QuantCfgKey = struct {
     m: c_int,
     k: c_int,
@@ -770,10 +762,10 @@ pub fn quantizeI8(x: mlx.mlx_array, f: w8a8_block_f64.Format, side: w8a8_block_f
     const sh = mlx.getShape(x);
     const m = sh[0];
     const k = sh[1];
-    const per_row = f.scale == .row or (f.scale == .block and f.wrow and side == .w);
-    const b: c_int = if (per_row) 0 else @intCast(f.b);
-    const h_val: c_int = @intCast(f.h);
-    const fast_mode: u8 = if (b == 256 and h_val == 256 and @rem(k, 256) == 0 and m >= 512) quantFastMode() else 0;
+    const plan = f3_rules.resolveQuantPlan(@intCast(m), @intCast(k), f, side) orelse return error.TurboNaxBadShape;
+    const b: c_int = @intCast(plan.b_val);
+    const h_val: c_int = @intCast(plan.h_val);
+    const fast_mode: u8 = plan.fast_mode;
     const kern = try quantKernel(mlx.mlx_array_dtype(x) == .float32, fast_mode);
     const cfg_key = QuantCfgKey{ .m = m, .k = k, .h = h_val, .b = b, .fast_mode = fast_mode };
     _ = std.c.pthread_mutex_lock(&g_kern_mu);
@@ -789,17 +781,8 @@ pub fn quantizeI8(x: mlx.mlx_array, f: w8a8_block_f64.Format, side: w8a8_block_f
         const ssh_block = [_]c_int{ nb, m };
         const ssh_row = [_]c_int{m};
         if (b == 0) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ssh_row, ssh_row.len, .float32)) else try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ssh_block, ssh_block.len, .float32));
-        const sg0: c_int = if (h_val > 32) h_val else 32;
-        const sg: c_int = if (b > sg0) b else sg0;
-        const nseg: c_int = @divExact(k, sg);
-        const grid_x: c_int = switch (fast_mode) {
-            2 => @divTrunc(m + 3, 4) * 256,
-            1 => @divTrunc(m + 7, 8) * 256,
-            else => m * 256,
-        };
-        const grid_y: c_int = if (b > 0) @divTrunc(nseg + 7, 8) else 1;
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(plan.v1_grid_threads[0]), @intCast(plan.v1_grid_threads[1]), @intCast(plan.v1_grid_threads[2])));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(plan.tg_threads), 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", h_val));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "B", b));
@@ -838,10 +821,10 @@ pub fn quantizeI8WithRot(
     const sh = mlx.getShape(x);
     const m = sh[0];
     const k = sh[1];
-    const per_row = f.scale == .row or (f.scale == .block and f.wrow and side == .w);
-    const b: c_int = if (per_row) 0 else @intCast(f.b);
-    const h_val: c_int = @intCast(f.h);
-    const fast_mode: u8 = if (b == 256 and h_val == 256 and @rem(k, 256) == 0 and m >= 512) quantFastMode() else 0;
+    const plan = f3_rules.resolveQuantPlan(@intCast(m), @intCast(k), f, side) orelse return error.TurboNaxBadShape;
+    const b: c_int = @intCast(plan.b_val);
+    const h_val: c_int = @intCast(plan.h_val);
+    const fast_mode: u8 = plan.fast_mode;
     const kern = try quantRotKernel(mlx.mlx_array_dtype(x) == .float32, fast_mode);
     const cfg_key = QuantRotCfgKey{ .m = m, .k = k, .h = h_val, .b = b, .fast_mode = fast_mode, .rot_dt = rot_dt };
     _ = std.c.pthread_mutex_lock(&g_kern_mu);
@@ -858,17 +841,8 @@ pub fn quantizeI8WithRot(
         const ssh_row = [_]c_int{m};
         if (b == 0) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ssh_row, ssh_row.len, .float32)) else try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ssh_block, ssh_block.len, .float32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &qsh, qsh.len, rot_dt));
-        const sg0: c_int = if (h_val > 32) h_val else 32;
-        const sg: c_int = if (b > sg0) b else sg0;
-        const nseg: c_int = @divExact(k, sg);
-        const grid_x: c_int = switch (fast_mode) {
-            2 => @divTrunc(m + 3, 4) * 256,
-            1 => @divTrunc(m + 7, 8) * 256,
-            else => m * 256,
-        };
-        const grid_y: c_int = if (b > 0) @divTrunc(nseg + 7, 8) else 1;
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(plan.v1_grid_threads[0]), @intCast(plan.v1_grid_threads[1]), @intCast(plan.v1_grid_threads[2])));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(plan.tg_threads), 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", h_val));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "B", b));
@@ -897,13 +871,14 @@ pub fn quantizeI8WithRot(
     return out;
 }
 
-var quant_kernels: [6]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null, null, null };
-var quant_rot_kernels: [6]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null, null, null };
+var quant_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
+var quant_rot_kernels: [4]?mlx.mlx_fast_metal_kernel = .{ null, null, null, null };
 
 fn quantRotKernel(f32_in: bool, fast_mode: u8) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_kern_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
-    const idx: usize = (@as(usize, fast_mode) << 1) | @as(usize, @intFromBool(f32_in));
+    const is_fast = fast_mode == 1;
+    const idx: usize = (@as(usize, @intFromBool(is_fast)) << 1) | @as(usize, @intFromBool(f32_in));
     const slot = &quant_rot_kernels[idx];
     if (slot.*) |kern| return kern;
     const names = [_][*:0]const u8{ "x", "sgn" };
@@ -913,12 +888,10 @@ fn quantRotKernel(f32_in: bool, fast_mode: u8) !mlx.mlx_fast_metal_kernel {
     const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
     const kname: [*:0]const u8 = switch (fast_mode) {
-        2 => if (f32_in) "turbonax_quant_rot_fast2_f32" else "turbonax_quant_rot_fast2_bf16",
         1 => if (f32_in) "turbonax_quant_rot_fast_f32" else "turbonax_quant_rot_fast_bf16",
         else => if (f32_in) "turbonax_quant_rot_f32" else "turbonax_quant_rot_bf16",
     };
     const hdr: [*:0]const u8 = switch (fast_mode) {
-        2 => "#define EMIT_ROT 1\n#define QUANT_FAST 2\n" ++ w8a8.HEADER,
         1 => "#define EMIT_ROT 1\n#define QUANT_FAST 1\n" ++ w8a8.HEADER,
         else => "#define EMIT_ROT 1\n" ++ w8a8.HEADER,
     };
@@ -931,7 +904,8 @@ fn quantRotKernel(f32_in: bool, fast_mode: u8) !mlx.mlx_fast_metal_kernel {
 fn quantKernel(f32_in: bool, fast_mode: u8) !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_kern_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
-    const idx: usize = (@as(usize, fast_mode) << 1) | @as(usize, @intFromBool(f32_in));
+    const is_fast = fast_mode == 1;
+    const idx: usize = (@as(usize, @intFromBool(is_fast)) << 1) | @as(usize, @intFromBool(f32_in));
     const slot = &quant_kernels[idx];
     if (slot.*) |kern| return kern;
     const names = [_][*:0]const u8{ "x", "sgn" };
@@ -941,12 +915,10 @@ fn quantKernel(f32_in: bool, fast_mode: u8) !mlx.mlx_fast_metal_kernel {
     const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
     const kname: [*:0]const u8 = switch (fast_mode) {
-        2 => if (f32_in) "turbonax_quant_fast2_f32" else "turbonax_quant_fast2_bf16",
         1 => if (f32_in) "turbonax_quant_fast_f32" else "turbonax_quant_fast_bf16",
         else => if (f32_in) "turbonax_quant_f32" else "turbonax_quant_bf16",
     };
     const hdr: [*:0]const u8 = switch (fast_mode) {
-        2 => "#define QUANT_FAST 2\n" ++ w8a8.HEADER,
         1 => "#define QUANT_FAST 1\n" ++ w8a8.HEADER,
         else => w8a8.HEADER,
     };

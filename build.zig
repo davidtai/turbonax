@@ -2854,6 +2854,12 @@ fn suiteOf(b: *std.Build, owner: *std.Build, opts: SuiteOptions) ?*std.Build.Mod
         .optimize = opts.optimize,
         .imports = &.{.{ .name = "hint8_format", .module = suite_hint8_format_mod }},
     });
+    const suite_f3_rules_mod = b.createModule(.{
+        .root_source_file = owner.path("groups/quant/src/f3_rules.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+        .imports = &.{.{ .name = "hint8_format", .module = suite_hint8_format_mod }},
+    });
     const nax = b.createModule(.{
         .root_source_file = owner.path("src/root.zig"),
         .target = opts.target,
@@ -2865,6 +2871,7 @@ fn suiteOf(b: *std.Build, owner: *std.Build, opts: SuiteOptions) ?*std.Build.Mod
             .{ .name = "w8a8_block_f64", .module = suite_w8a8_block_f64_mod },
             .{ .name = "retrofit", .module = suite_retrofit_mod },
             .{ .name = "f5a_rules", .module = suite_f5a_rules_mod },
+            .{ .name = "f3_rules", .module = suite_f3_rules_mod },
         },
     });
     nax.addAnonymousImport("mpp_metal", .{ .root_source_file = owner.path("groups/common/mpp.metal") });

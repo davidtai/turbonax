@@ -54,6 +54,37 @@ fn makeFacts(shape: []const i32, dt: v1.DType, handle: usize, byte_offset: usize
     };
 }
 
+const ScopedQuantFast = struct {
+    prev_buf: [32]u8 = undefined,
+    had_prev: bool = false,
+
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    fn set(val: [*:0]const u8) ScopedQuantFast {
+        var self: ScopedQuantFast = .{};
+        if (std.c.getenv("TNX_QUANT_FAST")) |p| {
+            const s = std.mem.span(p);
+            const n = @min(s.len, self.prev_buf.len - 1);
+            @memcpy(self.prev_buf[0..n], s[0..n]);
+            self.prev_buf[n] = 0;
+            self.had_prev = true;
+        }
+        _ = c_env.setenv("TNX_QUANT_FAST", val, 1);
+        return self;
+    }
+
+    fn deinit(self: *ScopedQuantFast) void {
+        if (self.had_prev) {
+            _ = c_env.setenv("TNX_QUANT_FAST", @ptrCast(&self.prev_buf), 1);
+        } else {
+            _ = c_env.unsetenv("TNX_QUANT_FAST");
+        }
+    }
+};
+
 fn mkCase(name: []const u8, v1_why: ?[]const u8, v2_res: anytype) rg.GridOutcome {
     const v2_ok = if (v2_res) |_| true else |_| false;
     return .{ .name = name, .v1_ok = (v1_why == null), .v2_ok = v2_ok };
@@ -139,7 +170,10 @@ test "refusal-parity F3: QuantI8 and QuantI8WithRot boundary grid" {
         b: u32,
         dt: v1.DType,
         rot_dt: ?v1.DType = null,
-        fast_mode: u8 = 0,
+        side: bf64.Side = .x,
+        wrow: bool = false,
+        fast_env: u8 = 0,
+        expect_fast: ?u8 = null,
         x_off: usize = 0,
         expect_both_ok: bool = false,
     };
@@ -147,9 +181,11 @@ test "refusal-parity F3: QuantI8 and QuantI8WithRot boundary grid" {
         // Control rows (every Option-B caller-backed combo accepted by both v1 and v2)
         .{ .name = "q_h256_b256_bf16_k2048_ok", .m = 64, .k = 2048, .h = 256, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
         .{ .name = "q_h256_b256_bf16_k16384_ok", .m = 8, .k = 16384, .h = 256, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
-        .{ .name = "q_h256_b256_bf16_fast_ok", .m = 2048, .k = 2048, .h = 256, .b = 256, .dt = .bfloat16, .fast_mode = 1, .expect_both_ok = true },
-        .{ .name = "q_h256_b256_f32_fast_ok", .m = 512, .k = 5120, .h = 256, .b = 256, .dt = .float32, .fast_mode = 1, .expect_both_ok = true },
+        .{ .name = "q_h256_b256_bf16_fast_m511_r1_ok", .m = 511, .k = 2048, .h = 256, .b = 256, .dt = .bfloat16, .fast_env = 1, .expect_fast = 0, .expect_both_ok = true },
+        .{ .name = "q_h256_b256_bf16_fast_ok", .m = 2048, .k = 2048, .h = 256, .b = 256, .dt = .bfloat16, .fast_env = 1, .expect_fast = 1, .expect_both_ok = true },
+        .{ .name = "q_h256_b256_f32_fast_ok", .m = 512, .k = 5120, .h = 256, .b = 256, .dt = .float32, .fast_env = 1, .expect_fast = 1, .expect_both_ok = true },
         .{ .name = "q_h256_b256_f32_k2048_ok", .m = 64, .k = 2048, .h = 256, .b = 256, .dt = .float32, .expect_both_ok = true },
+        .{ .name = "q_split_wrow_w_side_ok", .m = 64, .k = 2048, .h = 256, .b = 256, .dt = .bfloat16, .side = .w, .wrow = true, .expect_both_ok = true },
         .{ .name = "q_r0_b256_bf16_k2048_ok", .m = 64, .k = 2048, .h = 0, .b = 256, .dt = .bfloat16, .expect_both_ok = true },
         .{ .name = "q_r0_b256_f32_k2048_ok", .m = 64, .k = 2048, .h = 0, .b = 256, .dt = .float32, .expect_both_ok = true },
         .{ .name = "q_h256_rf_bf16_k5120_ok", .m = 512, .k = 5120, .h = 256, .b = 0, .dt = .bfloat16, .expect_both_ok = true },
@@ -197,31 +233,38 @@ test "refusal-parity F3: QuantI8 and QuantI8WithRot boundary grid" {
 
     var outcomes: [specs.len]rg.GridOutcome = undefined;
     for (specs, 0..) |s, idx| {
+        var env_guard = ScopedQuantFast.set(if (s.fast_env == 1) "1" else "0");
+        defer env_guard.deinit();
+
         const x_sh = [_]i32{ s.m, s.k };
         const fmt: bf64.Format = .{
             .h = s.h,
             .scale = if (s.b == 0) .row else .block,
             .b = s.b,
-            .wrow = false,
+            .wrow = s.wrow,
         };
         const v1_why = if (s.rot_dt) |rdt|
             v1.refusalQuantWithRot(&x_sh, s.dt, fmt, rdt)
         else
             v1.refusalQuant(&x_sh, s.dt, fmt);
+        const per_row = fmt.scale == .row or (fmt.scale == .block and fmt.wrow and s.side == .w);
         const s_sh_rf = [_]i32{s.m};
-        const nb: i32 = if (s.b == 0) 1 else @max(@divTrunc(s.k, @as(i32, @intCast(s.b))), 1);
+        const nb: i32 = if (per_row) 1 else @max(@divTrunc(s.k, @as(i32, @intCast(s.b))), 1);
         const s_sh_blk = [_]i32{ nb, s.m };
         const facts: oc.Facts(f3.QuantF3Arg) = .init(.{
             .x = makeFacts(&x_sh, s.dt, 1, s.x_off),
             .q = makeFacts(&x_sh, .int8, 2, 0),
-            .s = makeFacts(if (s.b == 0) &s_sh_rf else &s_sh_blk, .float32, 3, 0),
+            .s = makeFacts(if (per_row) &s_sh_rf else &s_sh_blk, .float32, 3, 0),
             .x_rot = if (s.rot_dt) |rdt| makeFacts(&x_sh, rdt, 4, 0) else null,
         });
         const v2_res = oc.validate(&f3.QUANT_F3_CONTRACT, .metal, &facts, .{
-            .h_val = s.h,
-            .b_val = s.b,
-            .fast_mode = s.fast_mode,
+            .format = fmt,
+            .side = s.side,
         });
+        if (s.expect_fast) |ef| {
+            const v2_ok = try v2_res;
+            try std.testing.expectEqual(ef, v2_ok.dims.plan.fast_mode);
+        }
         outcomes[idx] = mkCase(s.name, v1_why, v2_res);
         if (s.expect_both_ok) {
             try std.testing.expect(outcomes[idx].v1_ok and outcomes[idx].v2_ok);
@@ -257,16 +300,19 @@ test "refusal-parity F3: RotateHint8 H=64 and H=256 boundary grid + frozen table
         h: i32,
         x_dt: v1.DType,
         o_dt: v1.DType,
+        use_auto_x: bool = false,
         x_off: usize = 0,
         expect_both_ok: bool = false,
     };
     const specs = [_]Case{
-        // Control rows
+        // Control rows (explicit weight Format + auto Format.hint8(K) via format==null)
         .{ .name = "rot_h64_k64_bf16_ok", .m = 1, .k = 64, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16, .expect_both_ok = true },
         .{ .name = "rot_h64_k1152_f16_ok", .m = 16, .k = 1152, .h = 64, .x_dt = .bfloat16, .o_dt = .float16, .expect_both_ok = true },
         .{ .name = "rot_h64_k16384_f32_ok", .m = 4, .k = 16384, .h = 64, .x_dt = .bfloat16, .o_dt = .float32, .expect_both_ok = true },
         .{ .name = "rot_h64_f16_f16_ok", .m = 16, .k = 1152, .h = 64, .x_dt = .float16, .o_dt = .float16, .expect_both_ok = true },
         .{ .name = "rot_h64_f32_f32_ok", .m = 16, .k = 1152, .h = 64, .x_dt = .float32, .o_dt = .float32, .expect_both_ok = true },
+        .{ .name = "rot_x_auto_k2048_ok", .m = 16, .k = 2048, .h = 256, .x_dt = .bfloat16, .o_dt = .bfloat16, .use_auto_x = true, .expect_both_ok = true },
+        .{ .name = "rot_x_auto_k64_ok", .m = 4, .k = 64, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16, .use_auto_x = true, .expect_both_ok = true },
         .{ .name = "rot_h256_k2048_bf16_ok", .m = 16, .k = 2048, .h = 256, .x_dt = .bfloat16, .o_dt = .bfloat16, .expect_both_ok = true },
         .{ .name = "rot_h256_f16_bf16_ok", .m = 16, .k = 2048, .h = 256, .x_dt = .float16, .o_dt = .bfloat16, .expect_both_ok = true },
         .{ .name = "rot_h256_f16_f16_ok", .m = 16, .k = 2304, .h = 256, .x_dt = .float16, .o_dt = .float16, .expect_both_ok = true },
@@ -284,8 +330,11 @@ test "refusal-parity F3: RotateHint8 H=64 and H=256 boundary grid + frozen table
         .{ .name = "rot_k65535_nonmul", .m = 1, .k = 65535, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16 },
         .{ .name = "rot_k65600_over", .m = 1, .k = 65600, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16 },
         .{ .name = "rot_i8_out_bad", .m = 1, .k = 64, .h = 64, .x_dt = .bfloat16, .o_dt = .int8 },
+        .{ .name = "rot_x_auto_i8_out_bad", .m = 1, .k = 256, .h = 256, .x_dt = .bfloat16, .o_dt = .int8, .use_auto_x = true },
+        .{ .name = "rot_x_auto_k63_bad", .m = 1, .k = 63, .h = 64, .x_dt = .bfloat16, .o_dt = .bfloat16, .use_auto_x = true },
         // Deliberate Option-B / K<=16384 / alignment differences
         .{ .name = "rot_h128_dropped", .m = 1, .k = 128, .h = 128, .x_dt = .bfloat16, .o_dt = .bfloat16 },
+        .{ .name = "rot_x_auto_k1152_h128_dropped", .m = 1, .k = 1152, .h = 128, .x_dt = .bfloat16, .o_dt = .bfloat16, .use_auto_x = true },
         .{ .name = "rot_h64_f16_bf16_dropped", .m = 1, .k = 64, .h = 64, .x_dt = .float16, .o_dt = .bfloat16 },
         .{ .name = "rot_h64_f16_f32_dropped", .m = 1, .k = 64, .h = 64, .x_dt = .float16, .o_dt = .float32 },
         .{ .name = "rot_h64_f32_bf16_dropped", .m = 1, .k = 64, .h = 64, .x_dt = .float32, .o_dt = .bfloat16 },
@@ -302,12 +351,16 @@ test "refusal-parity F3: RotateHint8 H=64 and H=256 boundary grid + frozen table
     var outcomes: [specs.len]rg.GridOutcome = undefined;
     for (specs, 0..) |s, idx| {
         const x_sh = [_]i32{ s.m, s.k };
-        const v1_why = v1.refusalRotateHint8(&x_sh, s.x_dt, s.h, s.o_dt);
+        const v1_why = if (s.use_auto_x)
+            v1.refusalRotate(&x_sh, s.x_dt, s.o_dt)
+        else
+            v1.refusalRotateHint8(&x_sh, s.x_dt, s.h, s.o_dt);
         const facts: oc.Facts(f3.RotHArg) = .init(.{
             .x = makeFacts(&x_sh, s.x_dt, 1, s.x_off),
             .x_rot = makeFacts(&x_sh, s.o_dt, 2, 0),
         });
-        const v2_res = oc.validate(&f3.HINT8_ROT_H_CONTRACT, .metal, &facts, @intCast(s.h));
+        const v2_fmt: ?bf64.Format = if (s.use_auto_x) null else .{ .h = @intCast(s.h), .scale = .row };
+        const v2_res = oc.validate(&f3.HINT8_ROT_H_CONTRACT, .metal, &facts, v2_fmt);
         outcomes[idx] = mkCase(s.name, v1_why, v2_res);
         if (s.expect_both_ok) {
             try std.testing.expect(outcomes[idx].v1_ok and outcomes[idx].v2_ok);
@@ -316,6 +369,7 @@ test "refusal-parity F3: RotateHint8 H=64 and H=256 boundary grid + frozen table
 
     const allowed = [_]rg.AllowedDiff{
         .{ .name = "rot_h128_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: H=128 has zero rotateHint8 callers" },
+        .{ .name = "rot_x_auto_k1152_h128_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: Format.hint8(1152) derives H=128 which has zero callers (Inkling 2 passes explicit I8-H64-RF)" },
         .{ .name = "rot_h64_f16_bf16_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: sole H=64 caller Inkling2 rotateHint8Arr (kernels.zig:4870-4880, 6 call sites :4936/:5493/:5531/:5695/:5697/:5814) passes out_dt == ops.dtype(x)" },
         .{ .name = "rot_h64_f16_f32_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: sole H=64 caller Inkling2 rotateHint8Arr passes out_dt == ops.dtype(x)" },
         .{ .name = "rot_h64_f32_bf16_dropped", .v1_ok = true, .v2_ok = false, .reason = "Option B: sole H=64 caller Inkling2 rotateHint8Arr passes out_dt == ops.dtype(x)" },

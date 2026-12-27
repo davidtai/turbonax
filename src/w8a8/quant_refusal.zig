@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const bf64 = @import("w8a8_block_f64");
+const f5a_refusal = @import("f5a_refusal.zig");
 
 pub const max_k: c_int = 65_536;
 pub const rot_max_m: c_int = 16;
@@ -80,16 +81,23 @@ pub fn refusalRotateHint8(x_shape: []const c_int, x_dt: DType, h_blk: c_int, out
     return null;
 }
 
-/// Host-only refusal predicate for `src/w8a8/hint8_gemv.zig:rotateHint8X*` (word-for-word v1 spec).
+fn toF5aDType(dt: DType) f5a_refusal.DType {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        .float32 => .float32,
+        .int8 => .int8,
+        .uint8 => .uint8,
+        .int32 => .int32,
+        .uint32 => .uint32,
+        .other => .other,
+    };
+}
+
+/// Host-only refusal predicate for `src/w8a8/hint8_gemv.zig:rotateHint8X*` (single owner:
+/// delegates input checks to `f5a_refusal.refusalRotateX`, then checks `out_dt`).
 pub fn refusalRotate(x_shape: []const c_int, x_dt: DType, out_dt: DType) ?[]const u8 {
-    if (x_shape.len != 2) return "x must be [M, K]";
-    const m = x_shape[0];
-    const k = x_shape[1];
-    if (m < 1 or m > rot_max_m) return "M must be 1 to 16";
-    if (k < 64 or @rem(k, 64) != 0 or k > max_k) return "K must be a multiple of 64 from 64 to 65536";
-    const f = bf64.Format.hint8(@intCast(k)) orelse return "K has no HINT8 format";
-    if (f.h != 64 and f.h != 128 and f.h != 256) return "HINT8 block size must be 64, 128 or 256";
-    if (x_dt != .bfloat16 and x_dt != .float32) return "x must be bf16 or f32";
+    if (f5a_refusal.refusalRotateX(.{ .shape = x_shape, .dtype = toF5aDType(x_dt) })) |why| return why;
     if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return "the output must be bf16, f16 or f32";
     return null;
 }

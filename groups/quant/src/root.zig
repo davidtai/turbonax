@@ -3,6 +3,7 @@
 
 pub const graphs = @import("graphs.zig");
 pub const f3_graphs = @import("f3_graphs.zig");
+pub const f3_rules = @import("f3_rules.zig");
 pub const f3_dispatch = @import("f3_dispatch.zig");
 pub const common = @import("common.zig");
 pub const hint8_rot = @import("hint8_rot.zig");
@@ -14,6 +15,7 @@ pub const sign_lut = @import("sign_lut");
 
 pub const Format = hint8_format.Format;
 pub const Scale = hint8_format.Scale;
+pub const Side = hint8_format.Side;
 pub const maxHad = hint8_format.maxHad;
 pub const parseFormat = hint8_format.parse;
 pub const armsFor = hint8_format.armsFor;
@@ -44,7 +46,6 @@ pub const encodeQuantI8 = f3_dispatch.encodeQuantI8;
 pub const encodeQuantI8Fc = f3_dispatch.encodeQuantI8Fc;
 pub const prewarmQuantI8Fc = f3_dispatch.prewarmQuantI8Fc;
 pub const QuantF3Spec = f3_dispatch.QuantF3Spec;
-pub const QuantF3Meta = f3_dispatch.QuantF3Meta;
 pub const encodeHint8RotH = f3_dispatch.encodeHint8RotH;
 pub const encodeHint8RotHFc = f3_dispatch.encodeHint8RotHFc;
 pub const prewarmHint8RotH64Fc = f3_dispatch.prewarmHint8RotH64Fc;
@@ -65,6 +66,7 @@ pub const DispatchError = common.DispatchError;
 test {
     _ = graphs;
     _ = f3_graphs;
+    _ = f3_rules;
     _ = f3_dispatch;
     _ = common;
     _ = hint8_rot;

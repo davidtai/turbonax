@@ -16,9 +16,13 @@ const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
 const graphs = @import("graphs.zig");
 const f3 = @import("f3_graphs.zig");
+const f3_rules = @import("f3_rules.zig");
 const common = @import("common.zig");
 const hint8_rot = @import("hint8_rot.zig");
 const quant_b256 = @import("quant_b256.zig");
+
+pub const Format = f3_rules.Format;
+pub const Side = f3_rules.Side;
 
 const op_contract = qs.op_contract;
 const SIMD_WIDTH: u32 = 32;
@@ -82,7 +86,7 @@ pub const SmallMArg = enum(u8) { x, q, s };
 pub const SmallMRfDims = struct {
     m_rows: u32,
     k_dim: u32,
-    nsg_q: u32,
+    plan: f3_rules.SmallMPlan,
 };
 
 fn validateSmallMRf(
@@ -96,7 +100,8 @@ fn validateSmallMRf(
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     if (m > SMALLM_MAX_M) return error.InvalidShape;
-    if (k < 256 or (k % 256) != 0 or k > F3_MAX_K) return error.InvalidShape;
+    if (k > F3_MAX_K) return error.InvalidShape;
+    const plan = f3_rules.resolveSmallMPlan(m, k, false) orelse return error.InvalidShape;
     if (qf.shape[0] != xf.shape[0] or qf.shape[1] != xf.shape[1]) return error.InvalidShape;
     if (sf.shape[0] != xf.shape[0]) return error.InvalidShape;
 
@@ -106,11 +111,9 @@ fn validateSmallMRf(
 
     const elems = try op_contract.checkedMulU64(m, k);
     if (elems > std.math.maxInt(u32)) return error.InvalidShape;
-    const nb = k / 256;
-    const nsg_q: u32 = if (nb <= 16) nb else 16;
 
     return .{
-        .dims = .{ .m_rows = m, .k_dim = k, .nsg_q = nsg_q },
+        .dims = .{ .m_rows = m, .k_dim = k, .plan = plan },
         .elems = .init(.{ .x = elems, .q = elems, .s = m }),
     };
 }
@@ -129,14 +132,13 @@ pub const SMALLM_RF_CONTRACT: op_contract.OpContract(SmallMArg, common.Route, vo
 
 pub fn prewarmQuantSmallMRfFc(dev: qs.Device, cache: *qs.PipelineCache, k_dim: u32) common.DispatchError!qs.Pipeline {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    if (k_dim < 256 or (k_dim % 256) != 0 or k_dim > F3_MAX_K) return error.InvalidShape;
+    if (k_dim > F3_MAX_K) return error.InvalidShape;
+    const plan = f3_rules.resolveSmallMPlan(1, k_dim, false) orelse return error.InvalidShape;
     const root = f3.graph_quant_smallm_rf_bf16.single;
     const bundle = makeBundle("quant_smallm_rf_bf16");
     const fc = try buildKDimFnConstants(root, k_dim);
     const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
-    const nb = k_dim / 256;
-    const tg_threads = (if (nb <= 16) nb else 16) * SIMD_WIDTH;
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < tg_threads) return error.OccupancyFloorFailed;
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < plan.tg_threads) return error.OccupancyFloorFailed;
     return pso;
 }
 
@@ -158,11 +160,10 @@ fn encodeQuantSmallMRfImpl(
     const bundle = makeBundle("quant_smallm_rf_bf16");
     const p: f3.F3QuantParams = .{ .m_rows = v.dims.m_rows, .k_dim = v.dims.k_dim };
     const pso = try bindSpecializedOrPrewarm(root, strict_fc, dev, cache, enc, v.ticket(), bundle, p);
-    const tg_threads = v.dims.nsg_q * SIMD_WIDTH;
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < tg_threads) return error.OccupancyFloorFailed;
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < v.dims.plan.tg_threads) return error.OccupancyFloorFailed;
 
-    const grid: [3]u32 = .{ v.dims.m_rows, 1, 1 };
-    const tg: [3]u32 = .{ tg_threads, 1, 1 };
+    const grid: [3]u32 = v.dims.plan.grid_tg;
+    const tg: [3]u32 = .{ v.dims.plan.tg_threads, 1, 1 };
     try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
     try enc.setTensor(spec.q, comptime common.bufSlot(root, "q"));
     try enc.setTensor(spec.s, comptime common.bufSlot(root, "s"));
@@ -199,7 +200,7 @@ pub const QuantSmallMB256GenericSpec = struct {
 pub const SmallMB256Dims = struct {
     m_rows: u32,
     k_dim: u32,
-    nb: u32,
+    plan: f3_rules.SmallMPlan,
 };
 
 fn validateSmallMB256Generic(
@@ -213,20 +214,20 @@ fn validateSmallMB256Generic(
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     if (m > SMALLM_MAX_M) return error.InvalidShape;
-    if (k < 256 or (k % 256) != 0 or k > F3_MAX_K) return error.InvalidShape;
-    const nb = k / 256;
+    if (k > F3_MAX_K) return error.InvalidShape;
+    const plan = f3_rules.resolveSmallMPlan(m, k, true) orelse return error.InvalidShape;
     if (qf.shape[0] != xf.shape[0] or qf.shape[1] != xf.shape[1]) return error.InvalidShape;
-    if (sf.shape[0] != xf.shape[0] or sf.shape[1] != @as(i32, @intCast(nb))) return error.InvalidShape;
+    if (sf.shape[0] != xf.shape[0] or sf.shape[1] != @as(i32, @intCast(plan.nb))) return error.InvalidShape;
 
     if (!op_contract.isByteOffsetAligned(xf, 16)) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(qf, 8)) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(sf, 4)) return error.InvalidShape;
 
     const elems = try op_contract.checkedMulU64(m, k);
-    const s_elems = try op_contract.checkedMulU64(m, nb);
+    const s_elems = try op_contract.checkedMulU64(m, plan.nb);
     if (elems > std.math.maxInt(u32)) return error.InvalidShape;
     return .{
-        .dims = .{ .m_rows = m, .k_dim = k, .nb = nb },
+        .dims = .{ .m_rows = m, .k_dim = k, .plan = plan },
         .elems = .init(.{ .x = elems, .q = elems, .s = s_elems }),
     };
 }
@@ -248,12 +249,13 @@ pub const SMALLM_B256_GENERIC_CONTRACT: op_contract.OpContract(SmallMArg, common
 
 pub fn prewarmQuantSmallMB256GenericFc(dev: qs.Device, cache: *qs.PipelineCache, k_dim: u32) common.DispatchError!qs.Pipeline {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    if (k_dim < 256 or (k_dim % 256) != 0 or k_dim > F3_MAX_K) return error.InvalidShape;
+    if (k_dim > F3_MAX_K) return error.InvalidShape;
+    const plan = f3_rules.resolveSmallMPlan(1, k_dim, true) orelse return error.InvalidShape;
     const root = f3.graph_quant_smallm_b256_generic_bf16.single;
     const bundle = makeBundle("quant_smallm_b256_generic_bf16");
     const fc = try buildKDimFnConstants(root, k_dim);
     const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < SIMD_WIDTH) return error.OccupancyFloorFailed;
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < plan.tg_threads) return error.OccupancyFloorFailed;
     return pso;
 }
 
@@ -278,10 +280,10 @@ fn encodeQuantSmallMB256GenericImpl(
     const bundle = makeBundle("quant_smallm_b256_generic_bf16");
     const p: f3.F3QuantParams = .{ .m_rows = v.dims.m_rows, .k_dim = v.dims.k_dim };
     const pso = try bindSpecializedOrPrewarm(root, strict_fc, dev, cache, enc, v.ticket(), bundle, p);
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < SIMD_WIDTH) return error.OccupancyFloorFailed;
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < v.dims.plan.tg_threads) return error.OccupancyFloorFailed;
 
-    const grid: [3]u32 = .{ v.dims.nb, v.dims.m_rows, 1 };
-    const tg: [3]u32 = .{ SIMD_WIDTH, 1, 1 };
+    const grid: [3]u32 = v.dims.plan.grid_tg;
+    const tg: [3]u32 = .{ v.dims.plan.tg_threads, 1, 1 };
     try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
     try enc.setTensor(spec.q, comptime common.bufSlot(root, "q"));
     try enc.setTensor(spec.s, comptime common.bufSlot(root, "s"));
@@ -336,10 +338,9 @@ pub const QuantF3RowKind = enum(u8) {
     rf_r0_f32_rr8,
 };
 
-pub const QuantF3Meta = struct {
-    h_val: u32, // 0, 64, 256
-    b_val: u32, // 0 (per-row), 256 (block-256)
-    fast_mode: u8 = 0, // 0 or 1 (RPT=8, valid when H=256, B=256; bf16 with/without rot, f32 without rot)
+pub const QuantF3ContractMeta = struct {
+    format: Format,
+    side: Side = .x,
 };
 
 pub const QuantF3Spec = struct {
@@ -347,7 +348,10 @@ pub const QuantF3Spec = struct {
     q: qs.Tensor,
     s: qs.Tensor,
     x_rot: ?qs.Tensor = null,
-    meta: QuantF3Meta,
+    /// Model-level quantization format (`I8-H256-B256F`, `I8-H256-RF`, `I8-H64-RF`, etc.).
+    /// `f3_rules.resolveQuantPlan` derives `(h_val, b_val, fast_mode, grid, tg)` internally.
+    format: Format,
+    side: Side = .x,
 };
 
 pub const QuantF3Arg = enum(u8) { x, q, s, x_rot };
@@ -355,10 +359,8 @@ pub const QuantF3Arg = enum(u8) { x, q, s, x_rot };
 pub const QuantF3Dims = struct {
     m_rows: u32,
     k_dim: u32,
-    h_val: u32,
-    b_val: u32,
+    plan: f3_rules.QuantPlan,
     rr: u32,
-    fast_mode: u8,
     has_rot: bool,
     kind: QuantF3RowKind,
 };
@@ -445,12 +447,8 @@ fn resolveQuantF3Kind(
 
 fn validateQuantF3(
     facts: *const op_contract.Facts(QuantF3Arg),
-    meta: QuantF3Meta,
+    meta: QuantF3ContractMeta,
 ) op_contract.Error!op_contract.Need(QuantF3Arg, QuantF3Dims) {
-    if (meta.h_val != 0 and meta.h_val != 64 and meta.h_val != 256) return error.InvalidShape;
-    if (meta.b_val != 0 and meta.b_val != 256) return error.InvalidShape;
-    if (meta.fast_mode > 1) return error.InvalidShape;
-
     const xf = facts.get(.x) orelse return error.InvalidShape;
     const qf = facts.get(.q) orelse return error.InvalidShape;
     const sf = facts.get(.s) orelse return error.InvalidShape;
@@ -459,13 +457,14 @@ fn validateQuantF3(
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     if (m > QUANT_MAX_M) return error.InvalidShape;
-    if (k < 64 or (k % 64) != 0 or k > F3_MAX_K) return error.InvalidShape;
-    if (meta.h_val > 0 and (k % meta.h_val) != 0) return error.InvalidShape;
-    if (meta.b_val > 0 and (k % meta.b_val) != 0) return error.InvalidShape;
+    if (k > F3_MAX_K) return error.InvalidShape;
+    const plan = f3_rules.resolveQuantPlan(m, k, meta.format, meta.side) orelse return error.InvalidShape;
+    if (plan.h_val != 0 and plan.h_val != 64 and plan.h_val != 256) return error.InvalidShape;
+    if (plan.b_val != 0 and plan.b_val != 256) return error.InvalidShape;
 
     if (qf.shape[0] != xf.shape[0] or qf.shape[1] != xf.shape[1]) return error.InvalidShape;
 
-    const s_elems: u64 = if (meta.b_val == 0) blk_s: {
+    const s_elems: u64 = if (plan.b_val == 0) blk_s: {
         if (sf.ndim != 1 or sf.shape[0] != xf.shape[0]) return error.InvalidShape;
         break :blk_s m;
     } else blk_s: {
@@ -480,7 +479,7 @@ fn validateQuantF3(
         rot_dt = rf.dtype;
     }
 
-    const kind = resolveQuantF3Kind(meta.h_val, meta.b_val, k, xf.dtype, rot_dt, meta.fast_mode) orelse return error.InvalidShape;
+    const kind = resolveQuantF3Kind(plan.h_val, plan.b_val, k, xf.dtype, rot_dt, plan.fast_mode) orelse return error.InvalidShape;
     const rr: u32 = switch (kind) {
         .rf_h64_f32 => 2,
         else => 8,
@@ -502,10 +501,8 @@ fn validateQuantF3(
         .dims = .{
             .m_rows = m,
             .k_dim = k,
-            .h_val = meta.h_val,
-            .b_val = meta.b_val,
+            .plan = plan,
             .rr = rr,
-            .fast_mode = meta.fast_mode,
             .has_rot = xrf != null,
             .kind = kind,
         },
@@ -520,7 +517,7 @@ fn validateQuantF3(
 
 const BF16_F32 = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 });
 
-pub const QUANT_F3_CONTRACT: op_contract.OpContract(QuantF3Arg, common.Route, QuantF3Meta, QuantF3Dims) = .{
+pub const QUANT_F3_CONTRACT: op_contract.OpContract(QuantF3Arg, common.Route, QuantF3ContractMeta, QuantF3Dims) = .{
     .args = .init(.{
         .x = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = BF16_F32, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .q = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -570,12 +567,10 @@ fn dispatchQuantF3Graph(
     const bundle = makeBundle(prefix);
     const p: f3.F3QuantParams = .{ .m_rows = dims.m_rows, .k_dim = dims.k_dim };
     const pso = try bindSpecializedOrPrewarm(root, strict_fc, dev, cache, enc, ticket, bundle, p);
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < graphs.QUANT_TG_THREADS) return error.OccupancyFloorFailed;
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < dims.plan.tg_threads) return error.OccupancyFloorFailed;
 
-    const grid_x: u32 = if (dims.fast_mode == 1) common.ceilDiv(dims.m_rows, 8) else dims.m_rows;
-    const grid_y: u32 = if (dims.b_val > 0) common.ceilDiv(dims.k_dim / 256, 8) else 1;
-    const grid: [3]u32 = .{ grid_x, grid_y, 1 };
-    const tg: [3]u32 = .{ graphs.QUANT_TG_THREADS, 1, 1 };
+    const grid: [3]u32 = dims.plan.grid_tg;
+    const tg: [3]u32 = .{ dims.plan.tg_threads, 1, 1 };
 
     try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
     try enc.setTensor(spec.q, comptime common.bufSlot(root, "q"));
@@ -599,14 +594,17 @@ fn dispatchQuantF3Graph(
 pub fn prewarmQuantI8Fc(
     dev: qs.Device,
     cache: *qs.PipelineCache,
-    meta: QuantF3Meta,
+    format: Format,
+    side: Side,
+    m_rows: u32,
     k_dim: u32,
     x_dt: op_contract.DType,
     rot_dt: ?op_contract.DType,
 ) common.DispatchError!qs.Pipeline {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    if (k_dim < 64 or (k_dim % 64) != 0 or k_dim > F3_MAX_K) return error.InvalidShape;
-    const kind = resolveQuantF3Kind(meta.h_val, meta.b_val, k_dim, x_dt, rot_dt, meta.fast_mode) orelse return error.InvalidShape;
+    if (m_rows > QUANT_MAX_M or k_dim > F3_MAX_K) return error.InvalidShape;
+    const plan = f3_rules.resolveQuantPlan(m_rows, k_dim, format, side) orelse return error.InvalidShape;
+    const kind = resolveQuantF3Kind(plan.h_val, plan.b_val, k_dim, x_dt, rot_dt, plan.fast_mode) orelse return error.InvalidShape;
     const pso = switch (kind) {
         .served_b256_k1024 => try cache.getOrCompileBundle(dev, makeBundle("quant_b256_k1024_bf16")),
         .served_b256_k2048 => try cache.getOrCompileBundle(dev, makeBundle("quant_b256_k2048_bf16")),
@@ -629,7 +627,7 @@ pub fn prewarmQuantI8Fc(
         .rf_r0_bf16_rr8 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_rf_r0_bf16_rr8"), &try buildKDimFnConstants(f3.graph_quant_rf_r0_bf16_rr8.single, k_dim)),
         .rf_r0_f32_rr8 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_rf_r0_f32_rr8"), &try buildKDimFnConstants(f3.graph_quant_rf_r0_f32_rr8.single, k_dim)),
     };
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < graphs.QUANT_TG_THREADS) return error.OccupancyFloorFailed;
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < plan.tg_threads) return error.OccupancyFloorFailed;
     return pso;
 }
 
@@ -647,7 +645,7 @@ fn encodeQuantI8Impl(
         .s = spec.s.facts(),
         .x_rot = if (spec.x_rot) |r| r.facts() else null,
     });
-    const v = try op_contract.validate(&QUANT_F3_CONTRACT, .metal, &facts, spec.meta);
+    const v = try op_contract.validate(&QUANT_F3_CONTRACT, .metal, &facts, .{ .format = spec.format, .side = spec.side });
     return switch (v.dims.kind) {
         .served_b256_k1024, .served_b256_k2048 => quant_b256.encodeQuantB256(dev, cache, enc, .{ .x = spec.x, .q = spec.q, .s = spec.s, .variant = .r1 }),
         .served_b256_fast_k2048 => quant_b256.encodeQuantB256(dev, cache, enc, .{ .x = spec.x, .q = spec.q, .s = spec.s, .variant = .fast }),
@@ -700,16 +698,16 @@ pub const Hint8RotHSpec = struct {
     x: qs.Tensor,
     /// `[M, K]`, bf16 / f16 / f32, row-contiguous (`16B` aligned for H=256, `2 * sizeof(OT)` for H=64).
     x_rot: qs.Tensor,
-    /// FWHT block size: `64` (Inkling 2) or `256` (Qwen4 / DeepSeek / Inkling 2).
-    h_blk: u32,
+    /// Optional model weight `Format` (e.g. Inkling 2 `I8-H64-RF` at `K=1152`).
+    /// When `null`, `f3_rules.resolveRotatePlan` derives `h_blk` via `Format.hint8(K)` (matching v1 `rotateHint8X*`).
+    format: ?Format = null,
 };
 
 pub const RotHArg = enum(u8) { x, x_rot };
 pub const RotHDims = struct {
     m_rows: u32,
     k_dim: u32,
-    h_blk: u32,
-    nb: u32,
+    plan: f3_rules.RotatePlan,
     in_dtype: op_contract.DType,
     out_dtype: op_contract.DType,
 };
@@ -734,20 +732,21 @@ fn rotDTypePairSupported(h_blk: u32, in_dt: op_contract.DType, out_dt: op_contra
 
 fn validateRotH(
     facts: *const op_contract.Facts(RotHArg),
-    h_blk: u32,
+    format: ?Format,
 ) op_contract.Error!op_contract.Need(RotHArg, RotHDims) {
-    if (h_blk != 64 and h_blk != 256) return error.InvalidShape;
     const xf = facts.get(.x) orelse return error.InvalidShape;
     const xrf = facts.get(.x_rot) orelse return error.InvalidShape;
-    if (!rotDTypePairSupported(h_blk, xf.dtype, xrf.dtype)) return error.InvalidDType;
 
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
-    if (k < h_blk or (k % h_blk) != 0 or k > F3_MAX_K) return error.InvalidShape;
+    if (k > F3_MAX_K) return error.InvalidShape;
+    const plan = f3_rules.resolveRotatePlan(m, k, format) orelse return error.InvalidShape;
+    if (plan.h_blk != 64 and plan.h_blk != 256) return error.InvalidShape;
+    if (!rotDTypePairSupported(plan.h_blk, xf.dtype, xrf.dtype)) return error.InvalidDType;
     if (xrf.shape[0] != xf.shape[0] or xrf.shape[1] != xf.shape[1]) return error.InvalidShape;
 
-    const x_align: usize = if (h_blk == 256) 16 else xf.dtype.byteSize() * 2;
-    const out_align: usize = if (h_blk == 256) 16 else xrf.dtype.byteSize() * 2;
+    const x_align: usize = if (plan.h_blk == 256) 16 else xf.dtype.byteSize() * 2;
+    const out_align: usize = if (plan.h_blk == 256) 16 else xrf.dtype.byteSize() * 2;
     if (!op_contract.isByteOffsetAligned(xf, x_align)) return error.InvalidShape;
     if (!op_contract.isByteOffsetAligned(xrf, out_align)) return error.InvalidShape;
 
@@ -755,12 +754,12 @@ fn validateRotH(
     if (elems > std.math.maxInt(u32)) return error.InvalidShape;
 
     return .{
-        .dims = .{ .m_rows = m, .k_dim = k, .h_blk = h_blk, .nb = k / h_blk, .in_dtype = xf.dtype, .out_dtype = xrf.dtype },
+        .dims = .{ .m_rows = m, .k_dim = k, .plan = plan, .in_dtype = xf.dtype, .out_dtype = xrf.dtype },
         .elems = .init(.{ .x = elems, .x_rot = elems }),
     };
 }
 
-pub const HINT8_ROT_H_CONTRACT: op_contract.OpContract(RotHArg, common.Route, u32, RotHDims) = .{
+pub const HINT8_ROT_H_CONTRACT: op_contract.OpContract(RotHArg, common.Route, ?Format, RotHDims) = .{
     .args = .init(.{
         .x = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = ROT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
         .x_rot = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(2), .dtypes = ROT_DTYPES, .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null },
@@ -795,20 +794,22 @@ pub fn prewarmHint8RotH64Fc(
     k_dim: u32,
     out_dtype: op_contract.DType,
 ) common.DispatchError!qs.Pipeline {
-    return prewarmHint8RotHFc(dev, cache, 64, k_dim, .bfloat16, out_dtype);
+    return prewarmHint8RotHFc(dev, cache, .{ .h = 64, .scale = .row }, k_dim, .bfloat16, out_dtype);
 }
 
 pub fn prewarmHint8RotHFc(
     dev: qs.Device,
     cache: *qs.PipelineCache,
-    h_blk: u32,
+    format: ?Format,
     k_dim: u32,
     in_dtype: op_contract.DType,
     out_dtype: op_contract.DType,
 ) common.DispatchError!qs.Pipeline {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (k_dim > F3_MAX_K) return error.InvalidShape;
+    const plan = f3_rules.resolveRotatePlan(1, k_dim, format) orelse return error.InvalidShape;
+    const h_blk = plan.h_blk;
     if (h_blk != 64 and h_blk != 256) return error.InvalidShape;
-    if (k_dim < h_blk or (k_dim % h_blk) != 0 or k_dim > F3_MAX_K) return error.InvalidShape;
     if (!rotDTypePairSupported(h_blk, in_dtype, out_dtype)) return error.UnsupportedDType;
     if (h_blk == 256 and in_dtype == .bfloat16) {
         if (k_dim == 2048) {
@@ -846,7 +847,7 @@ pub fn prewarmHint8RotHFc(
         .float32 => try cache.getOrCompileBundleFc(dev, makeBundle("quant_hint8_rot_h64_f32_f32"), &try buildKDimFnConstants(f3.graph_quant_hint8_rot_h64_f32_f32.single, k_dim)),
         else => return error.UnsupportedDType,
     };
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < graphs.ROT_TG_THREADS) return error.OccupancyFloorFailed;
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < plan.tg_threads) return error.OccupancyFloorFailed;
     return pso;
 }
 
@@ -864,10 +865,10 @@ fn dispatchRotH(
     const bundle = makeBundle(prefix);
     const p: f3.F3QuantParams = .{ .m_rows = dims.m_rows, .k_dim = dims.k_dim };
     const pso = try bindSpecializedOrPrewarm(root, strict_fc, dev, cache, enc, ticket, bundle, p);
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < graphs.ROT_TG_THREADS) return error.OccupancyFloorFailed;
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < dims.plan.tg_threads) return error.OccupancyFloorFailed;
 
-    const grid: [3]u32 = .{ common.ceilDiv(dims.nb, graphs.ROT_NSG), dims.m_rows, 1 };
-    const tg: [3]u32 = .{ graphs.ROT_TG_THREADS, 1, 1 };
+    const grid: [3]u32 = dims.plan.grid_tg;
+    const tg: [3]u32 = .{ dims.plan.tg_threads, 1, 1 };
     try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
     try enc.setTensor(spec.x_rot, comptime common.bufSlot(root, "x_rot"));
     try enc.launchThreadgroups(ticket, grid, tg);
@@ -895,8 +896,8 @@ fn encodeHint8RotHImpl(
         .x = spec.x.facts(),
         .x_rot = spec.x_rot.facts(),
     });
-    const v = try op_contract.validate(&HINT8_ROT_H_CONTRACT, .metal, &facts, spec.h_blk);
-    if (v.dims.h_blk == 256) {
+    const v = try op_contract.validate(&HINT8_ROT_H_CONTRACT, .metal, &facts, spec.format);
+    if (v.dims.plan.h_blk == 256) {
         return switch (v.dims.in_dtype) {
             .bfloat16 => blk_bf: {
                 if (v.dims.k_dim == 2048) {
@@ -943,7 +944,28 @@ pub fn encodeHint8RotHFc(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Enco
     return encodeHint8RotHImpl(true, dev, cache, enc, spec);
 }
 
-test "quant/f3_dispatch: Option-B contract domains, alignment, and K<=16384 limits" {
+test "quant/f3_dispatch: Option-B contract domains, f3_rules derivation, alignment, and K<=16384 limits" {
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    var prev_buf: [32]u8 = undefined;
+    var prev_len: ?usize = null;
+    if (std.c.getenv("TNX_QUANT_FAST")) |p| {
+        const s = std.mem.span(p);
+        const n = @min(s.len, prev_buf.len - 1);
+        @memcpy(prev_buf[0..n], s[0..n]);
+        prev_buf[n] = 0;
+        prev_len = n;
+    }
+    defer {
+        if (prev_len != null) {
+            _ = c_env.setenv("TNX_QUANT_FAST", @ptrCast(&prev_buf), 1);
+        } else {
+            _ = c_env.unsetenv("TNX_QUANT_FAST");
+        }
+    }
+
     // SmallMRf accepts bf16 M in 1..64, K in 256..16384; refuses f32, M=65, K=16640
     const sm_ok: op_contract.Facts(SmallMArg) = .init(.{
         .x = common.makeFakeFacts(&.{ 64, 2304 }, .bfloat16, 1),
@@ -951,7 +973,7 @@ test "quant/f3_dispatch: Option-B contract domains, alignment, and K<=16384 limi
         .s = common.makeFakeFacts(&.{64}, .float32, 3),
     });
     const v_sm = try op_contract.validate(&SMALLM_RF_CONTRACT, .metal, &sm_ok, {});
-    try std.testing.expectEqual(@as(u32, 9), v_sm.dims.nsg_q);
+    try std.testing.expectEqual(@as(u32, 9), v_sm.dims.plan.nsg_q);
 
     const sm_f32: op_contract.Facts(SmallMArg) = .init(.{
         .x = common.makeFakeFacts(&.{ 4, 2048 }, .float32, 1),
@@ -960,14 +982,15 @@ test "quant/f3_dispatch: Option-B contract domains, alignment, and K<=16384 limi
     });
     try std.testing.expectError(error.InvalidDType, op_contract.validate(&SMALLM_RF_CONTRACT, .metal, &sm_f32, {}));
 
-    // QuantF3 accepts DeepSeek K=5120/8192/16384 H256 RF bf16, Inkling2 H64 RF f32 K=1152, Qwen4 WithRot bf16
+    // QuantF3 derives (h_val, b_val, fast_mode, grid) from Format + Side + TNX_QUANT_FAST
+    _ = c_env.setenv("TNX_QUANT_FAST", "0", 1);
     const ds_ok: op_contract.Facts(QuantF3Arg) = .init(.{
         .x = common.makeFakeFacts(&.{ 512, 16384 }, .bfloat16, 1),
         .q = common.makeFakeFacts(&.{ 512, 16384 }, .int8, 2),
         .s = common.makeFakeFacts(&.{512}, .float32, 3),
         .x_rot = null,
     });
-    const v_ds = try op_contract.validate(&QUANT_F3_CONTRACT, .metal, &ds_ok, .{ .h_val = 256, .b_val = 0 });
+    const v_ds = try op_contract.validate(&QUANT_F3_CONTRACT, .metal, &ds_ok, .{ .format = .{ .h = 256, .scale = .row } });
     try std.testing.expectEqual(QuantF3RowKind.rf_h256_bf16, v_ds.dims.kind);
 
     const ink_ok: op_contract.Facts(QuantF3Arg) = .init(.{
@@ -976,18 +999,45 @@ test "quant/f3_dispatch: Option-B contract domains, alignment, and K<=16384 limi
         .s = common.makeFakeFacts(&.{128}, .float32, 3),
         .x_rot = null,
     });
-    const v_ink = try op_contract.validate(&QUANT_F3_CONTRACT, .metal, &ink_ok, .{ .h_val = 64, .b_val = 0 });
+    const v_ink = try op_contract.validate(&QUANT_F3_CONTRACT, .metal, &ink_ok, .{ .format = .{ .h = 64, .scale = .row } });
     try std.testing.expectEqual(QuantF3RowKind.rf_h64_f32, v_ink.dims.kind);
 
-    // QuantF3 routes H=256 B=256 bf16 non-served K to existing quant_b256_generic_bf16 and supports f32 fast_mode=1
+    // Split B256F/RF format with side=.w derives per-row b_val=0
+    const split_w_ok: op_contract.Facts(QuantF3Arg) = .init(.{
+        .x = common.makeFakeFacts(&.{ 64, 2048 }, .bfloat16, 1),
+        .q = common.makeFakeFacts(&.{ 64, 2048 }, .int8, 2),
+        .s = common.makeFakeFacts(&.{64}, .float32, 3),
+        .x_rot = null,
+    });
+    const v_split_w = try op_contract.validate(&QUANT_F3_CONTRACT, .metal, &split_w_ok, .{
+        .format = .{ .h = 256, .scale = .block, .b = 256, .wrow = true },
+        .side = .w,
+    });
+    try std.testing.expectEqual(@as(u32, 0), v_split_w.dims.plan.b_val);
+    try std.testing.expectEqual(QuantF3RowKind.rf_h256_bf16, v_split_w.dims.kind);
+
+    // QuantF3 routes H=256 B=256 bf16 non-served K to existing quant_b256_generic_bf16,
+    // and under TNX_QUANT_FAST=1 selects fast_mode=1 at M>=512 while keeping R1 at M=511.
+    const fmt_b256: Format = .{ .h = 256, .scale = .block, .b = 256 };
     const gen_bf_ok: op_contract.Facts(QuantF3Arg) = .init(.{
         .x = common.makeFakeFacts(&.{ 64, 5120 }, .bfloat16, 1),
         .q = common.makeFakeFacts(&.{ 64, 5120 }, .int8, 2),
         .s = common.makeFakeFacts(&.{ 20, 64 }, .float32, 3),
         .x_rot = null,
     });
-    const v_gen = try op_contract.validate(&QUANT_F3_CONTRACT, .metal, &gen_bf_ok, .{ .h_val = 256, .b_val = 256, .fast_mode = 0 });
+    const v_gen = try op_contract.validate(&QUANT_F3_CONTRACT, .metal, &gen_bf_ok, .{ .format = fmt_b256 });
     try std.testing.expectEqual(QuantF3RowKind.served_b256_generic_bf16, v_gen.dims.kind);
+
+    _ = c_env.setenv("TNX_QUANT_FAST", "1", 1);
+    const f32_m511: op_contract.Facts(QuantF3Arg) = .init(.{
+        .x = common.makeFakeFacts(&.{ 511, 2048 }, .float32, 1),
+        .q = common.makeFakeFacts(&.{ 511, 2048 }, .int8, 2),
+        .s = common.makeFakeFacts(&.{ 8, 511 }, .float32, 3),
+        .x_rot = null,
+    });
+    const v_f32_m511 = try op_contract.validate(&QUANT_F3_CONTRACT, .metal, &f32_m511, .{ .format = fmt_b256 });
+    try std.testing.expectEqual(@as(u8, 0), v_f32_m511.dims.plan.fast_mode);
+    try std.testing.expectEqual(QuantF3RowKind.b256_r1_gen_f32, v_f32_m511.dims.kind);
 
     const f32_fast_ok: op_contract.Facts(QuantF3Arg) = .init(.{
         .x = common.makeFakeFacts(&.{ 512, 2048 }, .float32, 1),
@@ -995,31 +1045,36 @@ test "quant/f3_dispatch: Option-B contract domains, alignment, and K<=16384 limi
         .s = common.makeFakeFacts(&.{ 8, 512 }, .float32, 3),
         .x_rot = null,
     });
-    const v_f32_fast = try op_contract.validate(&QUANT_F3_CONTRACT, .metal, &f32_fast_ok, .{ .h_val = 256, .b_val = 256, .fast_mode = 1 });
+    const v_f32_fast = try op_contract.validate(&QUANT_F3_CONTRACT, .metal, &f32_fast_ok, .{ .format = fmt_b256 });
+    try std.testing.expectEqual(@as(u8, 1), v_f32_fast.dims.plan.fast_mode);
     try std.testing.expectEqual(QuantF3RowKind.b256_fast_gen_f32, v_f32_fast.dims.kind);
 
-    // Hint8RotH accepts H in {64, 256} for bf16->{bf16,f16,f32}, f16->f16, f32->f32; refuses H=128 and mixed f16/f32
+    // Hint8RotH derives H from Format.hint8(K) when format==null, or uses explicit weight Format (Inkling 2 H=64 at K=1152)
+    const fmt_h64: Format = .{ .h = 64, .scale = .row };
+    const fmt_h128: Format = .{ .h = 128, .scale = .row };
     const rot64_ok: op_contract.Facts(RotHArg) = .init(.{
         .x = common.makeFakeFacts(&.{ 16, 1152 }, .bfloat16, 1),
         .x_rot = common.makeFakeFacts(&.{ 16, 1152 }, .bfloat16, 2),
     });
-    const v_rot64 = try op_contract.validate(&HINT8_ROT_H_CONTRACT, .metal, &rot64_ok, 64);
-    try std.testing.expectEqual(@as(u32, 18), v_rot64.dims.nb);
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_ROT_H_CONTRACT, .metal, &rot64_ok, 128));
+    const v_rot64 = try op_contract.validate(&HINT8_ROT_H_CONTRACT, .metal, &rot64_ok, fmt_h64);
+    try std.testing.expectEqual(@as(u32, 18), v_rot64.dims.plan.nb);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_ROT_H_CONTRACT, .metal, &rot64_ok, fmt_h128));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_ROT_H_CONTRACT, .metal, &rot64_ok, null));
 
     const rot64_f16_ok: op_contract.Facts(RotHArg) = .init(.{
         .x = common.makeFakeFacts(&.{ 16, 1152 }, .float16, 1),
         .x_rot = common.makeFakeFacts(&.{ 16, 1152 }, .float16, 2),
     });
-    _ = try op_contract.validate(&HINT8_ROT_H_CONTRACT, .metal, &rot64_f16_ok, 64);
+    _ = try op_contract.validate(&HINT8_ROT_H_CONTRACT, .metal, &rot64_f16_ok, fmt_h64);
     const rot256_f32_ok: op_contract.Facts(RotHArg) = .init(.{
         .x = common.makeFakeFacts(&.{ 16, 2304 }, .float32, 1),
         .x_rot = common.makeFakeFacts(&.{ 16, 2304 }, .float32, 2),
     });
-    _ = try op_contract.validate(&HINT8_ROT_H_CONTRACT, .metal, &rot256_f32_ok, 256);
+    const v_rot256_auto = try op_contract.validate(&HINT8_ROT_H_CONTRACT, .metal, &rot256_f32_ok, null);
+    try std.testing.expectEqual(@as(u32, 256), v_rot256_auto.dims.plan.h_blk);
     const rot64_mixed_bad: op_contract.Facts(RotHArg) = .init(.{
         .x = common.makeFakeFacts(&.{ 16, 1152 }, .float16, 1),
         .x_rot = common.makeFakeFacts(&.{ 16, 1152 }, .bfloat16, 2),
     });
-    try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT8_ROT_H_CONTRACT, .metal, &rot64_mixed_bad, 64));
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&HINT8_ROT_H_CONTRACT, .metal, &rot64_mixed_bad, fmt_h64));
 }

@@ -17,9 +17,41 @@ const qmlx = @import("quickmlx");
 const quant = @import("turbonax_quant");
 const f3 = quant.f3_dispatch;
 const f3g = quant.f3_graphs;
+const f3_rules = quant.f3_rules;
 const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
 const bf64 = @import("w8a8_block_f64");
+
+const ScopedQuantFast = struct {
+    prev_buf: [32]u8 = undefined,
+    had_prev: bool = false,
+
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    fn set(val: [*:0]const u8) ScopedQuantFast {
+        var self: ScopedQuantFast = .{};
+        if (std.c.getenv("TNX_QUANT_FAST")) |p| {
+            const s = std.mem.span(p);
+            const n = @min(s.len, self.prev_buf.len - 1);
+            @memcpy(self.prev_buf[0..n], s[0..n]);
+            self.prev_buf[n] = 0;
+            self.had_prev = true;
+        }
+        _ = c_env.setenv("TNX_QUANT_FAST", val, 1);
+        return self;
+    }
+
+    fn deinit(self: *ScopedQuantFast) void {
+        if (self.had_prev) {
+            _ = c_env.setenv("TNX_QUANT_FAST", @ptrCast(&self.prev_buf), 1);
+        } else {
+            _ = c_env.unsetenv("TNX_QUANT_FAST");
+        }
+    }
+};
 
 const v1_w8a8_quant_src = @embedFile("v1_w8a8_quant_metal");
 const v1_hint8_nax_narrow_src = @embedFile("v1_hint8_nax_narrow_metal");
@@ -391,25 +423,34 @@ fn checkQuantPair(
     var v1 = try compileV1Quant(allocator, ctx, k, h_val, b_val, fast_mode, x_dt, rot_dt, &.{ x, sgn }, outs1);
     defer v1.deinit(allocator);
 
-    const sg0: u32 = if (h_val > 32) h_val else 32;
-    const sg: u32 = if (b_val > sg0) b_val else sg0;
-    const nseg: u32 = k / sg;
-    const v1_grid_x: u32 = if (fast_mode == 1) ((m + 7) / 8) * 256 else m * 256;
-    const v1_grid_y: u32 = if (b_val > 0) (nseg + 7) / 8 else 1;
-    const v1_grid: [3]u32 = .{ v1_grid_x, v1_grid_y, 1 };
-    const v1_tg: [3]u32 = .{ 256, 1, 1 };
+    const fmt: f3.Format = .{
+        .h = h_val,
+        .scale = if (b_val == 0) .row else .block,
+        .b = b_val,
+    };
+    var env_guard = ScopedQuantFast.set(if (fast_mode == 1) "1" else "0");
+    defer env_guard.deinit();
+
+    const plan = f3_rules.resolveQuantPlan(m, k, fmt, .x) orelse return error.InvalidShape;
+    try std.testing.expectEqual(fast_mode, plan.fast_mode);
+    const v1_grid: [3]u32 = plan.v1_grid_threads;
+    const v1_tg: [3]u32 = .{ plan.tg_threads, 1, 1 };
 
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &.{ x, sgn }, outs1, v1_grid, v1_tg, null);
-        _ = try f3.encodeQuantI8(ctx.dev, &ctx.pipelines, &enc, .{
+        const dr = try f3.encodeQuantI8(ctx.dev, &ctx.pipelines, &enc, .{
             .x = x,
             .q = q2.view,
             .s = s2.view,
             .x_rot = if (xr2) |r2| r2.view else null,
-            .meta = .{ .h_val = h_val, .b_val = b_val, .fast_mode = fast_mode },
+            .format = fmt,
+            .side = .x,
         });
+        if (fast_mode == 1) {
+            try std.testing.expect(std.mem.indexOf(u8, dr.graph_name, "_fast_") != null);
+        }
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -445,7 +486,7 @@ fn checkQuantPair(
         q: qs.Tensor,
         s: qs.Tensor,
         xr: ?qs.Tensor,
-        meta: f3.QuantF3Meta,
+        format: f3.Format,
         grid: [3]u32,
         tg: [3]u32,
     };
@@ -457,7 +498,7 @@ fn checkQuantPair(
         .q = q2.view,
         .s = s2.view,
         .xr = if (xr2) |r2| r2.view else null,
-        .meta = .{ .h_val = h_val, .b_val = b_val, .fast_mode = fast_mode },
+        .format = fmt,
         .grid = v1_grid,
         .tg = v1_tg,
     };
@@ -482,7 +523,8 @@ fn checkQuantPair(
                 .q = c.q,
                 .s = c.s,
                 .x_rot = c.xr,
-                .meta = c.meta,
+                .format = c.format,
+                .side = .x,
             });
         }
     }.run;
@@ -521,15 +563,18 @@ fn checkRotPair(
 
     var v1 = try compileV1Rotate(allocator, ctx, h_blk, in_dt, out_dt, &.{x}, &.{y1.view});
     defer v1.deinit(allocator);
-    const nb: u32 = k / h_blk;
-    const v1_grid: [3]u32 = .{ ((nb + 3) / 4) * 128, m, 1 };
-    const v1_tg: [3]u32 = .{ 128, 1, 1 };
+    const auto_h: u32 = if (f3.Format.hint8(k)) |hf| hf.h else 0;
+    const rot_fmt: ?f3.Format = if (auto_h == h_blk) null else .{ .h = h_blk, .scale = .row };
+    const plan = f3_rules.resolveRotatePlan(m, k, rot_fmt) orelse return error.InvalidShape;
+    try std.testing.expectEqual(h_blk, plan.h_blk);
+    const v1_grid: [3]u32 = plan.v1_grid_threads;
+    const v1_tg: [3]u32 = .{ plan.tg_threads, 1, 1 };
 
     {
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &.{x}, &.{y1.view}, v1_grid, v1_tg, null);
-        _ = try f3.encodeHint8RotH(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .x_rot = y2.view, .h_blk = h_blk });
+        _ = try f3.encodeHint8RotH(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .x_rot = y2.view, .format = rot_fmt });
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -541,11 +586,11 @@ fn checkRotPair(
         v1: *const V1Compiled,
         x: qs.Tensor,
         y: qs.Tensor,
-        h_blk: u32,
+        format: ?f3.Format,
         grid: [3]u32,
         tg: [3]u32,
     };
-    var rc: Ctx = .{ .ctx = ctx, .v1 = &v1, .x = x, .y = y2.view, .h_blk = h_blk, .grid = v1_grid, .tg = v1_tg };
+    var rc: Ctx = .{ .ctx = ctx, .v1 = &v1, .x = x, .y = y2.view, .format = rot_fmt, .grid = v1_grid, .tg = v1_tg };
     const encOld = struct {
         fn run(c: *Ctx, enc: *qs.Encoder) anyerror!void {
             try qmlx.custom_kernel.dispatchPsoRw(c.ctx.dev, &c.ctx.pipelines, enc, c.v1.pso, c.v1.gen.shape_infos, &.{c.x}, &.{c.y}, c.grid, c.tg, null);
@@ -553,7 +598,7 @@ fn checkRotPair(
     }.run;
     const encNew = struct {
         fn run(c: *Ctx, enc: *qs.Encoder) anyerror!void {
-            _ = try f3.encodeHint8RotHFc(c.ctx.dev, &c.ctx.pipelines, enc, .{ .x = c.x, .x_rot = c.y, .h_blk = c.h_blk });
+            _ = try f3.encodeHint8RotHFc(c.ctx.dev, &c.ctx.pipelines, enc, .{ .x = c.x, .x_rot = c.y, .format = c.format });
         }
     }.run;
     const parity = [_]harness.ParityBuffer{harness.parityBuffer("x_rot", y2.view)};
@@ -586,7 +631,7 @@ fn runF3Mutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena
                     .x = u.x.facts(),
                     .x_rot = u.out0.facts(),
                 });
-                const v = try qs.op_contract.validate(&f3.HINT8_ROT_H_CONTRACT, .metal, &facts, 64);
+                const v = try qs.op_contract.validate(&f3.HINT8_ROT_H_CONTRACT, .metal, &facts, .{ .h = 64, .scale = .row });
                 try enc.bindPipeline(v.ticket(), pso);
                 try enc.setTensorReadOnly(u.x, u.x_slot);
                 try enc.setTensor(u.out0, u.o0_slot);
@@ -599,7 +644,7 @@ fn runF3Mutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena
                     .s = u.out1.?.facts(),
                     .x_rot = null,
                 });
-                const v = try qs.op_contract.validate(&f3.QUANT_F3_CONTRACT, .metal, &facts, .{ .h_val = 256, .b_val = 0 });
+                const v = try qs.op_contract.validate(&f3.QUANT_F3_CONTRACT, .metal, &facts, .{ .format = .{ .h = 256, .scale = .row } });
                 try enc.bindPipeline(v.ticket(), pso);
                 try enc.setTensorReadOnly(u.x, u.x_slot);
                 try enc.setTensor(u.out0, u.o0_slot);
@@ -756,7 +801,7 @@ test "gpu-f3-quant-parity: all 23 Option-B quant/rot graphs 0-ULP + tails + f64 
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(64 * 1024 * 1024);
+    var arena = try ctx.createArena(160 * 1024 * 1024);
     defer arena.deinit();
 
     // 0. Verify fail-closed encode*Fc refuses un-prewarmed pipeline (error.PipelineNotPrepared)
@@ -793,18 +838,18 @@ test "gpu-f3-quant-parity: all 23 Option-B quant/rot graphs 0-ULP + tails + f64 
     try checkQuantPair(allocator, &ctx, &arena, "b256_generic_bf16_k16384", 5, 16384, 256, 256, 0, .bfloat16, null, 0x202, false, null);
     try checkQuantPair(allocator, &ctx, &arena, "b256_r1_gen_f32_k2048", 17, 2048, 256, 256, 0, .float32, null, 0x203, true, null);
     try checkQuantPair(allocator, &ctx, &arena, "b256_r1_gen_f32_k16384", 5, 16384, 256, 256, 0, .float32, null, 0x213, false, null);
-    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_gen_bf16_m19_k512", 19, 512, 256, 256, 1, .bfloat16, null, 0x204, true, null);
-    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_gen_bf16_m11_k16384", 11, 16384, 256, 256, 1, .bfloat16, null, 0x214, false, null);
-    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_gen_f32_m19_k2048", 19, 2048, 256, 256, 1, .float32, null, 0x20B, true, null);
-    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_gen_f32_m11_k16384", 11, 16384, 256, 256, 1, .float32, null, 0x21B, false, null);
+    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_gen_bf16_m515_k512", 515, 512, 256, 256, 1, .bfloat16, null, 0x204, true, null);
+    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_gen_bf16_m515_k16384", 515, 16384, 256, 256, 1, .bfloat16, null, 0x214, false, null);
+    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_gen_f32_m515_k2048", 515, 2048, 256, 256, 1, .float32, null, 0x20B, true, null);
+    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_gen_f32_m515_k16384", 515, 16384, 256, 256, 1, .float32, null, 0x21B, false, null);
     try checkQuantPair(allocator, &ctx, &arena, "b256_r1_rot_bf16_bf16_k2048", 17, 2048, 256, 256, 0, .bfloat16, .bfloat16, 0x205, true, null);
     try checkQuantPair(allocator, &ctx, &arena, "b256_r1_rot_bf16_bf16_k16384", 5, 16384, 256, 256, 0, .bfloat16, .bfloat16, 0x215, false, null);
     try checkQuantPair(allocator, &ctx, &arena, "b256_r1_rot_bf16_f32_k2048", 17, 2048, 256, 256, 0, .bfloat16, .float32, 0x206, false, null);
     try checkQuantPair(allocator, &ctx, &arena, "b256_r1_rot_bf16_f32_k16384", 5, 16384, 256, 256, 0, .bfloat16, .float32, 0x216, false, null);
-    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_rot_bf16_bf16_m33", 33, 2048, 256, 256, 1, .bfloat16, .bfloat16, 0x207, true, null);
-    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_rot_bf16_bf16_k16384", 11, 16384, 256, 256, 1, .bfloat16, .bfloat16, 0x217, false, null);
-    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_rot_bf16_f32_m33", 33, 2048, 256, 256, 1, .bfloat16, .float32, 0x208, false, null);
-    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_rot_bf16_f32_k16384", 11, 16384, 256, 256, 1, .bfloat16, .float32, 0x218, false, null);
+    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_rot_bf16_bf16_m515", 515, 2048, 256, 256, 1, .bfloat16, .bfloat16, 0x207, true, null);
+    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_rot_bf16_bf16_k16384", 515, 16384, 256, 256, 1, .bfloat16, .bfloat16, 0x217, false, null);
+    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_rot_bf16_f32_m515", 515, 2048, 256, 256, 1, .bfloat16, .float32, 0x208, false, null);
+    try checkQuantPair(allocator, &ctx, &arena, "b256_fast_rot_bf16_f32_k16384", 515, 16384, 256, 256, 1, .bfloat16, .float32, 0x218, false, null);
     try checkQuantPair(allocator, &ctx, &arena, "r0_b256_r1_bf16_k2048", 17, 2048, 0, 256, 0, .bfloat16, null, 0x209, true, null);
     try checkQuantPair(allocator, &ctx, &arena, "r0_b256_r1_bf16_k16384", 5, 16384, 0, 256, 0, .bfloat16, null, 0x219, false, null);
     try checkQuantPair(allocator, &ctx, &arena, "r0_b256_r1_f32_k2048", 17, 2048, 0, 256, 0, .float32, null, 0x20A, true, null);
@@ -831,7 +876,7 @@ test "gpu-f3-quant-parity: all 23 Option-B quant/rot graphs 0-ULP + tails + f64 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
         try qmlx.custom_kernel.dispatchPsoRw(ctx.dev, &ctx.pipelines, &enc, v1.pso, v1.gen.shape_infos, &.{ x, sgn }, &.{ q1.view, s1.view }, .{ m * 256, 1, 1 }, .{ 256, 1, 1 }, null);
-        _ = try f3.encodeQuantI8(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q2.view, .s = s2.view, .meta = .{ .h_val = 0, .b_val = 256 } });
+        _ = try f3.encodeQuantI8(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q2.view, .s = s2.view, .format = .{ .h = 0, .scale = .block, .b = 256 } });
         enc.end();
         _ = try cb.commitAndWait();
         try harness.verifyAllOutputsExact(&.{
@@ -902,7 +947,7 @@ test "gpu-f3-quant-parity: all 23 Option-B quant/rot graphs 0-ULP + tails + f64 
         const sg = try harness.allocGuardedTensor(&arena, &.{@intCast(m)}, .float32, true);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try f3.encodeQuantI8(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = qg.view, .s = sg.view, .meta = .{ .h_val = 256, .b_val = 0 } });
+        _ = try f3.encodeQuantI8(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = qg.view, .s = sg.view, .format = .{ .h = 256, .scale = .row } });
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expectEqualSlices(i8, qref.q, qg.view.hostSlice(i8).?);
@@ -920,7 +965,7 @@ test "gpu-f3-quant-parity: all 23 Option-B quant/rot graphs 0-ULP + tails + f64 
         const sg = try harness.allocGuardedTensor(&arena, &.{@intCast(m)}, .float32, true);
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try f3.encodeQuantI8(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = qg.view, .s = sg.view, .meta = .{ .h_val = 64, .b_val = 0 } });
+        _ = try f3.encodeQuantI8(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = qg.view, .s = sg.view, .format = .{ .h = 64, .scale = .row } });
         enc.end();
         _ = try cb.commitAndWait();
         try std.testing.expectEqualSlices(i8, qref.q, qg.view.hostSlice(i8).?);
