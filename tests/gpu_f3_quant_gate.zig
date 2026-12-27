@@ -1057,8 +1057,7 @@ test "gpu-f3-quant-speed-changed: Option-B changed H=256 and noisy H=64 M5 Ultra
 }
 
 test "gpu-f3-quant-speed-fast: Option-B QuantB256FastCore 8-row re-gate" {
-    if (!harness.speedGateEnabled()) return;
-    try harness.beginSpeedGate("f3_quant_option_b_fast");
+    try harness.initSpeedGate();
     var speed_done = false;
     defer if (!speed_done) harness.unwindSpeedGate();
 
