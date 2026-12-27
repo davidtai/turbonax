@@ -41,7 +41,7 @@ flowchart LR
 
 | Stage / Variant | Condition | Grid | Threadgroup | Static SMEM |
 |---|---|---|---|---:|
-| P1 Chains (`p1`, `p1_sep`, `p1_sep_tree`) | `n_keys < 1024` for contiguous `.bf16`, or any `n_keys` in `1..16383` for `.fwht256_rot`, `sep_cand`, or `tree` | `(32, 2, slice_rows)` | `(128, 1, 1)` | `0 B` |
+| P1 Chains (`p1`, `p1_sep`, `p1_sep_tree`) | `n_keys < 1024` for `.bf16` (any KV form), or any `n_keys` in `1..16383` for `.fwht256_rot`; `.bf16` with `sep_cand` or `tree` at `1024` keys or more is refused | `(32, 2, slice_rows)` | `(128, 1, 1)` | `0 B` |
 | P2 Chains (`p2`) | `1024 <= n_keys < 16384` (contiguous linear `.bf16` only; refuses `sep_cand`, `tree`, and `.fwht256_rot`) | `(2, 128, slice_rows)` | `(256, 1, 1)` | `0 B` |
 | Combine BF16 (`p1_combine_bf16`, `p2_combine_bf16`) | Plain BF16 store | `(16, 4, slice_rows)` | `(256, 1, 1)` | `8192 B` |
 | Combine Rot (`p1_combine_rot_bf16`) | Fused FWHT-256 rotation | `(16, 1, slice_rows)` | `(256, 1, 1)` | `8704 B` |

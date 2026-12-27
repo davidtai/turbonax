@@ -1,6 +1,6 @@
 # nax_bf16_moe_decode_core
 
-`MlxAffineMoeDecodeGateUpCore` (Launch 1) and `MlxAffineMoeDecodeDownCombineCore` (Launch 2) implement 2-launch oQ4e MoE decode and verify (`M = 1..16`, `TOPK = 8`, routed `Q4_G64` + optional folded `Q8_G128` shared expert and `Q8_G64`/BF16 shared gate) with 0-ULP bit-exact parity against Stock MLX 0.33.0.
+`MlxAffineMoeDecodeGateUpCore` (Launch 1) and `MlxAffineMoeDecodeDownCombineCore` (Launch 2) implement 2-launch oQ4e MoE decode and verify (`M = 1..16`, `TOPK = 8`, routed `Q4-G64` + optional folded `Q8-G128` shared expert and `Q8-G64`/BF16 shared gate) with 0-ULP bit-exact parity against Stock MLX 0.33.0.
 
 ## Graphs
 
@@ -18,7 +18,7 @@ Nine graphs in `groups/nax_bf16/src/moe_decode_graphs.zig`:
 ```mermaid
 flowchart LR
   subgraph L1["Launch 1: MlxAffineMoeDecodeGateUpCore (3 graphs)"]
-    x1["x_in BF16 [M, K], rhs U32 [M, 8]<br/>routed Q4_G64 + optional shared Q8_G128 & gate"]
+    x1["x_in BF16 [M, K], rhs U32 [M, 8]<br/>routed Q4-G64 + optional shared Q8-G128 & gate"]
     in1["in slot<br/>MlxAffineQ4G64WeightLoader -> SharedLoader"]
     c1["MlxAffineMoeDecodeGateUpCore<br/>TG (32, 2, 1), 0 B SMEM"]
     st1["store slot<br/>MlxMoeDecodeSwigluStore -> GateLoader"]
@@ -26,7 +26,7 @@ flowchart LR
     x1 --> in1 --> c1 --> st1 --> y1
   end
   subgraph L2["Launch 2: MlxAffineMoeDecodeDownCombineCore (6 graphs)"]
-    x2["x_in BF16 [M, stride], rhs, scores<br/>routed Q4_G64 + shared down / external sh_in"]
+    x2["x_in BF16 [M, stride], rhs, scores<br/>routed Q4-G64 + shared down / external sh_in"]
     in2["in slot<br/>MlxAffineQ4G64WeightLoader -> SharedDownLoader"]
     c2["MlxAffineMoeDecodeDownCombineCore<br/>TG (32, 8 or 9, 1)"]
     st2["store slot<br/>CombineStore -> Policy (rps2/rps4)"]
