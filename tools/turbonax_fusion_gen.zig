@@ -338,24 +338,29 @@ noinline fn emitOneGraph(
         break :blk out;
     };
 
-    var needs_sign_lut = false;
-    var needs_mpp = false;
+    var emitted_includes: std.ArrayList([]const u8) = .empty;
+    defer emitted_includes.deinit(allocator);
+    var resolved_headers: std.ArrayList(u8) = .empty;
+    defer resolved_headers.deinit(allocator);
     inline for (unique_headers) |hname| {
-        if (findUnit(units, hname)) |unit_src| {
-            if (std.mem.indexOf(u8, unit_src, "tnx_splitmix_sign") != null or
-                std.mem.indexOf(u8, unit_src, "TNX_SIGN_BITS") != null or
-                std.mem.indexOf(u8, unit_src, "tnx_sign_mask8") != null)
-            {
-                needs_sign_lut = true;
-            }
-            if (std.mem.indexOf(u8, unit_src, "mpp::tensor_ops") != null or
-                std.mem.indexOf(u8, unit_src, "TNX_FOR_HELD") != null or
-                std.mem.indexOf(u8, unit_src, "matmul2d") != null)
-            {
-                needs_mpp = true;
-            }
-        }
+        const unit_src = findUnit(units, hname) orelse {
+            std.debug.print("turbonax-fusion-gen: missing kernel header '{s}'\n", .{hname});
+            return error.MissingKernelHeader;
+        };
+        const resolved = try resolveLocalIncludes(allocator, unit_src, units, &emitted_includes);
+        defer allocator.free(resolved);
+        try resolved_headers.appendSlice(allocator, resolved);
+        try resolved_headers.append(allocator, '\n');
     }
+
+    const needs_sign_lut =
+        std.mem.indexOf(u8, resolved_headers.items, "tnx_splitmix_sign") != null or
+        std.mem.indexOf(u8, resolved_headers.items, "TNX_SIGN_BITS") != null or
+        std.mem.indexOf(u8, resolved_headers.items, "tnx_sign_mask8") != null;
+    const needs_mpp =
+        std.mem.indexOf(u8, resolved_headers.items, "mpp::tensor_ops") != null or
+        std.mem.indexOf(u8, resolved_headers.items, "TNX_FOR_HELD") != null or
+        std.mem.indexOf(u8, resolved_headers.items, "matmul2d") != null;
 
     var msl: std.ArrayList(u8) = .empty;
     defer msl.deinit(allocator);
@@ -701,18 +706,7 @@ noinline fn emitOneGraph(
         try msl.appendSlice(allocator, sign_lut.SIGN_LUT_HEADER);
         try msl.append(allocator, '\n');
     }
-    var emitted_includes: std.ArrayList([]const u8) = .empty;
-    defer emitted_includes.deinit(allocator);
-    inline for (unique_headers) |hname| {
-        const unit_src = findUnit(units, hname) orelse {
-            std.debug.print("turbonax-fusion-gen: missing kernel header '{s}'\n", .{hname});
-            return error.MissingKernelHeader;
-        };
-        const resolved = try resolveLocalIncludes(allocator, unit_src, units, &emitted_includes);
-        defer allocator.free(resolved);
-        try msl.appendSlice(allocator, resolved);
-        try msl.append(allocator, '\n');
-    }
+    try msl.appendSlice(allocator, resolved_headers.items);
     try msl.appendSlice(allocator, hdr);
     try msl.append(allocator, '\n');
     try msl.appendSlice(allocator, kbody);

@@ -1,0 +1,1660 @@
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Portions adapted from Apple MLX quantized.h (load_vector / qdot / qmv_fast_impl) and
+// reduce/col_reduce_small, Copyright © 2023-2026 Apple Inc. (MIT License, see LICENSE-MIT).
+//
+// Epic quicksilver-ai/qwen4#208 Slice 4: Unified MoE Plain Decode (`M = 1`) KGDAG Cores.
+// Parameterizes ONE Stage-1 core, ONE register-only SLC Mid-FWHT core, and ONE Stage-2
+// weighted-sum + inline-shared core across all three Qwen4 packs (HINT8, HINT4L, oQ4e) via
+// zero-size compile-time hooks:
+//   - `MoeUnifiedDecodeS1Core` (`Binding::in_t` = `QsChain<Id, RoutedDecoder, SharedDecoder>`,
+//     `Binding::store_t` = `QsChain<Id, Store, MidEpilogue>`):
+//       ZERO SMEM (`0 B`), ZERO barriers across ALL 3 packs!
+//       * HINT4L: `TG = (32, 2, 1)`, 1 `(gate, up)` pair/SG = 2 cols/TG -> `2,304 TGs` at
+//         `INTER = 512`, exact double-buffered software prefetch matching `Hint4lMoeDecodeS1SharedFastCore`,
+//         writes exact `swiglu_f32_hint` to SLC-resident `sw_out` f32 (`18 KiB` at `M = 1`).
+//       * HINT8 : `TG = (32, 2, 1)`, 8 lanes/col -> 4 cols/SG = 8 cols/TG -> `576 TGs` at
+//         `INTER = 512`, double-buffered prefetch, writes `swiglu_f32_hint` to `sw_out` f32.
+//       * oQ4e  : `TG = (32, 2, 1)`, 2 cols/SG = 4 cols/TG -> `1,153` active TGs at `INTER = 512`,
+//         with folded `shared_expert_gate` (`[1, K]` Q8-G64 -> `gate_out`), writes `swiglu_bf16_mlx`
+//         directly to `act_out` bf16 (2 dispatches total for oQ4e MoE: S1 + S2!).
+//   - `MoeUnifiedMidFwht256Core` (HINT8 & HINT4L ONLY, right after S1):
+//       ZERO SMEM (`0 B`), ZERO barriers, `TG = (32, 1, 1)` (1 SG holds 256 floats in registers),
+//       reads SLC-resident `sw_in` f32 (`18 KiB * M`) and runs exact 0-ULP `Fwht256RotEpilogue`
+//       (`tnx_sign_mask8_lut` + 256-pt butterfly) -> writes `act_out` bf16 (`9 KiB * M`).
+//   - `MoeUnifiedDecodeS2WsumCore` (`Binding::in_t` = `QsChain<Id, RoutedDecoder, SharedDecoder>`,
+//     `Binding::store_t` = `MoeUnifiedBf16OutStore`):
+//       Fuses Routed Stage-2 (`down`) + top-k weighted sum + balanced Inline Shared Expert
+//       (`down * sigmoid(gate)`) in ONE dispatch (`TG = 64` / `256 TGs` HINT8 with SMEM `ex_tg`/`sc_tg`,
+//       `TG = 256` HINT4L with SMEM `ex_tg`/`sc_tg` + `NB = 2` straight-line unroll,
+//       `TG = 320` oQ4e with 2-warp K-split Q8-G128 rebalance; 0 allocas, 0 div).
+//
+// Arithmetic contract (`.mlx_safe`, 0-ULP bit-exact per pack):
+//   - HINT8 : exact 8-lane block-256 dot16 + `fma(d0+d1, ws, acc)` + `xor(1,2,4)` + BF16
+//             rounding before SwiGLU + SplitMix64 (`tnx_sign_mask8_lut`) + FWHT-256;
+//             S2 `bfloat(total + sg_w * float(bfloat(sh_tot)))`.
+//   - HINT4L: exact 32-lane G16 LUT dot16 + `fma(d0+d1, ws, acc)` + `simd_sum` (routed),
+//             32-lane block-256 INT8 shared, BF16 rounding before SwiGLU + FWHT-256;
+//             S2 exact `Hint4lMoeDecodeS2WsumInlineSharedCore` order.
+//   - oQ4e  : exact MLX `qmv_fast` Q4-G64 (routed) & Q8-G128 (shared, 2-warp K-split on S2),
+//             exact `Sigmoid<bfloat>` SwiGLU, exact `col_reduce_topk8` BF16 weighted combine.
+
+#ifndef QS_MOE_UNIFIED_DECODE_CORE_QKH_HPP
+#define QS_MOE_UNIFIED_DECODE_CORE_QKH_HPP
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#endif
+
+#include "quant/quant_decoder_hooks.qkh.hpp"
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+// Model-fixed shape function constants (bound via `@import("fc_pipeline")`).
+// Disjoint index ranges for Stage-1 (0..3), Stage-2 (10..13), and Mid-FWHT256 (20..21).
+constant uint tnx_fc_moeu_s1_k     [[function_constant(0)]];
+constant uint tnx_fc_moeu_s1_inter [[function_constant(1)]];
+constant uint tnx_fc_moeu_s1_ns    [[function_constant(2)]];
+constant uint tnx_fc_moeu_s1_e     [[function_constant(3)]];
+
+constant uint tnx_fc_moeu_s2_h     [[function_constant(10)]];
+constant uint tnx_fc_moeu_s2_inter [[function_constant(11)]];
+constant uint tnx_fc_moeu_s2_ns    [[function_constant(12)]];
+constant uint tnx_fc_moeu_s2_e     [[function_constant(13)]];
+
+constant uint tnx_fc_moeu_mid_inter [[function_constant(20)]];
+constant uint tnx_fc_moeu_mid_ns    [[function_constant(21)]];
+
+// Pre-cast float32 copy of `qs_hint4_lut_g16` (exact IEEE-754 integers in [-127, 127]),
+// avoiding 64 `sitofp i8 -> float` casts per HINT4L S1 iteration (0-ULP identical).
+QS_UNUSED constant float TNX_MOEU_HINT4_LUT_G16_F32[256] = {
+  -36.0f, -27.0f, -21.0f, -16.0f, -12.0f,  -9.0f,  -5.0f,  -2.0f,   2.0f,   5.0f,   9.0f,  12.0f,  16.0f,  21.0f,  27.0f,  36.0f,
+  -42.0f, -32.0f, -25.0f, -19.0f, -14.0f, -10.0f,  -6.0f,  -2.0f,   2.0f,   6.0f,  10.0f,  14.0f,  19.0f,  25.0f,  32.0f,  42.0f,
+  -48.0f, -36.0f, -28.0f, -22.0f, -16.0f, -11.0f,  -7.0f,  -2.0f,   2.0f,   7.0f,  11.0f,  16.0f,  22.0f,  28.0f,  36.0f,  48.0f,
+  -54.0f, -41.0f, -32.0f, -25.0f, -19.0f, -13.0f,  -8.0f,  -3.0f,   3.0f,   8.0f,  13.0f,  19.0f,  25.0f,  32.0f,  41.0f,  54.0f,
+  -60.0f, -45.0f, -35.0f, -28.0f, -21.0f, -14.0f,  -9.0f,  -3.0f,   3.0f,   9.0f,  14.0f,  21.0f,  28.0f,  35.0f,  45.0f,  60.0f,
+  -66.0f, -50.0f, -39.0f, -30.0f, -23.0f, -16.0f,  -9.0f,  -3.0f,   3.0f,   9.0f,  16.0f,  23.0f,  30.0f,  39.0f,  50.0f,  66.0f,
+  -72.0f, -55.0f, -43.0f, -33.0f, -25.0f, -17.0f, -10.0f,  -3.0f,   3.0f,  10.0f,  17.0f,  25.0f,  33.0f,  43.0f,  55.0f,  72.0f,
+  -78.0f, -59.0f, -46.0f, -36.0f, -27.0f, -19.0f, -11.0f,  -4.0f,   4.0f,  11.0f,  19.0f,  27.0f,  36.0f,  46.0f,  59.0f,  78.0f,
+  -83.0f, -64.0f, -50.0f, -39.0f, -29.0f, -20.0f, -12.0f,  -4.0f,   4.0f,  12.0f,  20.0f,  29.0f,  39.0f,  50.0f,  64.0f,  83.0f,
+  -90.0f, -68.0f, -54.0f, -42.0f, -31.0f, -22.0f, -13.0f,  -4.0f,   4.0f,  13.0f,  22.0f,  31.0f,  42.0f,  54.0f,  68.0f,  90.0f,
+ -100.0f, -71.0f, -57.0f, -44.0f, -33.0f, -23.0f, -14.0f,  -5.0f,   5.0f,  14.0f,  23.0f,  33.0f,  44.0f,  57.0f,  71.0f, 100.0f,
+  -94.0f, -78.0f, -61.0f, -47.0f, -35.0f, -25.0f, -15.0f,  -5.0f,   5.0f,  15.0f,  25.0f,  35.0f,  47.0f,  61.0f,  78.0f,  94.0f,
+ -110.0f, -76.0f, -64.0f, -50.0f, -37.0f, -26.0f, -15.0f,  -5.0f,   5.0f,  15.0f,  26.0f,  37.0f,  50.0f,  64.0f,  76.0f, 110.0f,
+ -104.0f, -84.0f, -68.0f, -53.0f, -40.0f, -28.0f, -16.0f,  -5.0f,   5.0f,  16.0f,  28.0f,  40.0f,  53.0f,  68.0f,  84.0f, 104.0f,
+ -117.0f, -88.0f, -73.0f, -56.0f, -42.0f, -29.0f, -17.0f,  -6.0f,   6.0f,  17.0f,  29.0f,  42.0f,  56.0f,  73.0f,  88.0f, 117.0f,
+ -127.0f, -91.0f, -75.0f, -58.0f, -44.0f, -31.0f, -18.0f,  -6.0f,   6.0f,  18.0f,  31.0f,  44.0f,  58.0f,  75.0f,  91.0f, 127.0f
+};
+#endif
+
+namespace qs_moeu_detail {
+
+enum PackKind : qs_u32 {
+    kPackHint8 = 0u,
+    kPackHint4l = 1u,
+    kPackOq4e = 2u,
+};
+
+struct CommonMath {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE void load_x16_bf16(
+        const device bfloat* xp,
+        thread metal::float4& x0,
+        thread metal::float4& x1,
+        thread metal::float4& x2,
+        thread metal::float4& x3
+    ) {
+        const device uint4* xu = reinterpret_cast<const device uint4*>(xp);
+        const uint4 u0 = xu[0];
+        const uint4 u1 = xu[1];
+        x0 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
+        x1 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.zw));
+        x2 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.xy));
+        x3 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float dot16_i8_u4(
+        uint4 w4,
+        metal::float4 x0,
+        metal::float4 x1,
+        metal::float4 x2,
+        metal::float4 x3
+    ) {
+        metal::float4 w0, w1, w2, w3;
+        ::qs_hooks::Hint8RowDecoder<256, true>::decode_u4_to_f4(w4, w0, w1, w2, w3);
+        return (metal::dot(x0, w0) + metal::dot(x1, w1)) + (metal::dot(x2, w2) + metal::dot(x3, w3));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float dot16_i8_lowreg_dev(uint4 wq, const device bfloat* xp) {
+        metal::float4 x0, x1, x2, x3;
+        load_x16_bf16(xp, x0, x1, x2, x3);
+        metal::float4 w0, w1, w2, w3;
+        ::qs_hooks::Hint8RowDecoder<256, true>::decode_u4_to_f4(wq, w0, w1, w2, w3);
+        float d = metal::dot(w0, x0) + metal::dot(w1, x1);
+        d += metal::dot(w2, x2) + metal::dot(w3, x3);
+        return d;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE metal::float4 decode_h4_tg_4(const threadgroup float* row, uint w16) {
+        return metal::float4(
+            row[(w16 >> 0) & 0xFu],
+            row[(w16 >> 4) & 0xFu],
+            row[(w16 >> 8) & 0xFu],
+            row[(w16 >> 12) & 0xFu]
+        );
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void decode_h4_tg_16(
+        uint2 pw,
+        ulong m64,
+        uint sub,
+        const threadgroup float* lut_tg,
+        thread metal::float4& w0,
+        thread metal::float4& w1,
+        thread metal::float4& w2,
+        thread metal::float4& w3
+    ) {
+        const uint m4 = uint((m64 >> (sub << 2u)) & 0xFul);
+        const threadgroup float* row = lut_tg + (m4 << 4);
+        w0 = decode_h4_tg_4(row, pw.x);
+        w1 = decode_h4_tg_4(row, pw.x >> 16);
+        w2 = decode_h4_tg_4(row, pw.y);
+        w3 = decode_h4_tg_4(row, pw.y >> 16);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void h4_s1_decode16_const_f32(
+        uint2 pw,
+        uint m4,
+        thread metal::float4& w0,
+        thread metal::float4& w1,
+        thread metal::float4& w2,
+        thread metal::float4& w3
+    ) {
+        constant float* row = TNX_MOEU_HINT4_LUT_G16_F32 + (m4 << 4u);
+        const uint u0 = pw.x;
+        const uint u1 = pw.y;
+        w0 = metal::float4(row[u0 & 0xFu], row[(u0 >> 4u) & 0xFu], row[(u0 >> 8u) & 0xFu], row[(u0 >> 12u) & 0xFu]);
+        w1 = metal::float4(row[(u0 >> 16u) & 0xFu], row[(u0 >> 20u) & 0xFu], row[(u0 >> 24u) & 0xFu], row[u0 >> 28u]);
+        w2 = metal::float4(row[u1 & 0xFu], row[(u1 >> 4u) & 0xFu], row[(u1 >> 8u) & 0xFu], row[(u1 >> 12u) & 0xFu]);
+        w3 = metal::float4(row[(u1 >> 16u) & 0xFu], row[(u1 >> 20u) & 0xFu], row[(u1 >> 24u) & 0xFu], row[u1 >> 28u]);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float h4_s1_dot16_wregs_f32(
+        metal::float4 w0, metal::float4 w1, metal::float4 w2, metal::float4 w3,
+        metal::float4 x0, metal::float4 x1, metal::float4 x2, metal::float4 x3
+    ) {
+        const float d0 = metal::dot(w0, x0) + metal::dot(w1, x1);
+        const float d1 = metal::dot(w2, x2) + metal::dot(w3, x3);
+        return d0 + d1;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float h4_s1_dot16_const_f32_regs(
+        uint2 pw,
+        uint m4,
+        metal::float4 x0,
+        metal::float4 x1,
+        metal::float4 x2,
+        metal::float4 x3
+    ) {
+        metal::float4 w0, w1, w2, w3;
+        h4_s1_decode16_const_f32(pw, m4, w0, w1, w2, w3);
+        return h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float h4_s2_dot16(
+        const device bfloat* x,
+        metal::float4 w0,
+        metal::float4 w1,
+        metal::float4 w2,
+        metal::float4 w3
+    ) {
+        metal::float4 x0, x1, x2, x3;
+        load_x16_bf16(x, x0, x1, x2, x3);
+        return metal::dot(w0, x0) + metal::dot(w1, x1) + metal::dot(w2, x2) + metal::dot(w3, x3);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float h4_s2_product(
+        const device bfloat* x,
+        metal::float4 w0,
+        metal::float4 w1,
+        metal::float4 w2,
+        metal::float4 w3,
+        float ws
+    ) {
+        return metal::fma(h4_s2_dot16(x, w0, w1, w2, w3), ws, 0.0f);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float sigmoid_f32(float g_val) {
+        return 1.0f / (1.0f + metal::exp(-g_val));
+    }
+
+    // Exact MLX 0.33.0 `Sigmoid<bfloat>` step-by-step rounding (under `.mlx_safe`).
+    static QS_DEVICE QS_FORCEINLINE bfloat sigmoid_bf16(bfloat x_bf) {
+        const float g = float(x_bf);
+        const bfloat e = bfloat(1.0f + float(bfloat(metal::precise::exp(metal::abs(g)))));
+        const bfloat sy = bfloat(metal::precise::divide(1.0f, float(e)));
+        return (g < 0.0f) ? sy : bfloat(1.0f - float(sy));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE bfloat swiglu_bf16_mlx(float gate_f32, float up_f32) {
+        const bfloat g = static_cast<bfloat>(gate_f32);
+        const bfloat u = static_cast<bfloat>(up_f32);
+        const bfloat t = bfloat(float(g) * float(sigmoid_bf16(g)));
+        return bfloat(float(t) * float(u));
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float swiglu_f32_hint(float gate_f32, float up_f32) {
+        const float gv = float(static_cast<bfloat>(gate_f32));
+        const float uv = float(static_cast<bfloat>(up_f32));
+        return (gv / (1.0f + metal::exp(-gv))) * uv;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float reduce_xor8(float v) {
+        v += metal::simd_shuffle_xor(v, ushort(1));
+        v += metal::simd_shuffle_xor(v, ushort(2));
+        v += metal::simd_shuffle_xor(v, ushort(4));
+        return v;
+    }
+
+    // Exact MLX `col_reduce_small` BF16 weighted sum across TOPK = 8 slots.
+    static QS_DEVICE QS_FORCEINLINE bfloat col_reduce_topk8_bf16(
+        const threadgroup bfloat* part,
+        const device bfloat* scores_row,
+        uint r_idx
+    ) {
+        const bfloat z = bfloat(0.0f);
+        const bfloat l0 = bfloat(float(bfloat(float(part[0u * 2u + r_idx]) * float(scores_row[0]))) + float(z));
+        const bfloat l1 = bfloat(float(bfloat(float(part[1u * 2u + r_idx]) * float(scores_row[1]))) + float(z));
+        const bfloat l2 = bfloat(float(bfloat(float(part[2u * 2u + r_idx]) * float(scores_row[2]))) + float(z));
+        const bfloat l3 = bfloat(float(bfloat(float(part[3u * 2u + r_idx]) * float(scores_row[3]))) + float(z));
+        const bfloat l4 = bfloat(float(bfloat(float(part[4u * 2u + r_idx]) * float(scores_row[4]))) + float(z));
+        const bfloat l5 = bfloat(float(bfloat(float(part[5u * 2u + r_idx]) * float(scores_row[5]))) + float(z));
+        const bfloat l6 = bfloat(float(bfloat(float(part[6u * 2u + r_idx]) * float(scores_row[6]))) + float(z));
+        const bfloat l7 = bfloat(float(bfloat(float(part[7u * 2u + r_idx]) * float(scores_row[7]))) + float(z));
+        bfloat acc = l0;
+        acc = bfloat(float(l1) + float(acc));
+        acc = bfloat(float(l2) + float(acc));
+        acc = bfloat(float(l3) + float(acc));
+        acc = bfloat(float(l4) + float(acc));
+        acc = bfloat(float(l5) + float(acc));
+        acc = bfloat(float(l6) + float(acc));
+        acc = bfloat(float(l7) + float(acc));
+        return acc;
+    }
+
+    // ── Exact MLX affine Q4-G64 & Q8-G128 primitives (zero runtime udiv/sdiv) ─
+
+    struct AffineQmvVec {
+        metal::float4 v0;
+        metal::float4 v1;
+        metal::float4 v2;
+        metal::float4 v3;
+    };
+
+    static QS_DEVICE QS_FORCEINLINE void q4_load_chunk4(
+        const device bfloat* x,
+        thread metal::float4& v,
+        thread float& sum
+    ) {
+        const float x0 = float(x[0]);
+        const float x1 = float(x[1]);
+        const float x2 = float(x[2]);
+        const float x3 = float(x[3]);
+        sum += x0 + x1 + x2 + x3;
+        v = metal::float4(x0, x1 / 16.0f, x2 / 256.0f, x3 / 4096.0f);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float q4_load_vec16(
+        const device bfloat* x,
+        thread AffineQmvVec& xv
+    ) {
+        float sum = 0.0f;
+        q4_load_chunk4(x + 0u, xv.v0, sum);
+        q4_load_chunk4(x + 4u, xv.v1, sum);
+        q4_load_chunk4(x + 8u, xv.v2, sum);
+        q4_load_chunk4(x + 12u, xv.v3, sum);
+        return sum;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float q4_qdot16_from_u2(
+        uint2 w_u2,
+        const thread AffineQmvVec& xv,
+        float scale,
+        float bias,
+        float sum
+    ) {
+        const uint w0 = w_u2.x & 0xFFFFu;
+        const uint w1 = w_u2.x >> 16u;
+        const uint w2 = w_u2.y & 0xFFFFu;
+        const uint w3 = w_u2.y >> 16u;
+        float accum = 0.0f;
+        accum += (xv.v0.x * float(w0 & 0x000fu) + xv.v0.y * float(w0 & 0x00f0u) +
+                  xv.v0.z * float(w0 & 0x0f00u) + xv.v0.w * float(w0 & 0xf000u));
+        accum += (xv.v1.x * float(w1 & 0x000fu) + xv.v1.y * float(w1 & 0x00f0u) +
+                  xv.v1.z * float(w1 & 0x0f00u) + xv.v1.w * float(w1 & 0xf000u));
+        accum += (xv.v2.x * float(w2 & 0x000fu) + xv.v2.y * float(w2 & 0x00f0u) +
+                  xv.v2.z * float(w2 & 0x0f00u) + xv.v2.w * float(w2 & 0xf000u));
+        accum += (xv.v3.x * float(w3 & 0x000fu) + xv.v3.y * float(w3 & 0x00f0u) +
+                  xv.v3.z * float(w3 & 0x0f00u) + xv.v3.w * float(w3 & 0xf000u));
+        return scale * accum + sum * bias;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void q8_load_chunk4(
+        const device bfloat* x,
+        thread metal::float4& v,
+        thread float& sum
+    ) {
+        const float x0 = float(x[0]);
+        const float x1 = float(x[1]);
+        const float x2 = float(x[2]);
+        const float x3 = float(x[3]);
+        sum += x0;
+        sum += x1;
+        sum += x2;
+        sum += x3;
+        v = metal::float4(x0, x1, x2, x3);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float q8_load_vec8(
+        const device bfloat* x,
+        thread AffineQmvVec& xv
+    ) {
+        float sum = 0.0f;
+        q8_load_chunk4(x + 0u, xv.v0, sum);
+        q8_load_chunk4(x + 4u, xv.v1, sum);
+        return sum;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float q8_qdot8_from_u2(
+        uint2 w_u2,
+        const thread AffineQmvVec& xv,
+        float scale,
+        float bias,
+        float sum
+    ) {
+        const uchar4 b0 = as_type<uchar4>(w_u2.x);
+        const uchar4 b1 = as_type<uchar4>(w_u2.y);
+        float accum = 0.0f;
+        accum += xv.v0.x * float(b0.x);
+        accum += xv.v0.y * float(b0.y);
+        accum += xv.v0.z * float(b0.z);
+        accum += xv.v0.w * float(b0.w);
+        accum += xv.v1.x * float(b1.x);
+        accum += xv.v1.y * float(b1.y);
+        accum += xv.v1.z * float(b1.z);
+        accum += xv.v1.w * float(b1.w);
+        return scale * accum + sum * bias;
+    }
+#endif
+};
+
+} // namespace qs_moeu_detail
+
+namespace qs_hooks {
+
+// =============================================================================
+// 1. Mid-Epilogue Helper (Directly Reuses Slice 1 `Fwht256RotEpilogue` & `Bf16IdentityEpilogue`)
+// =============================================================================
+// Zero duplicate epilogue structs: `MoeUnifiedDecodeS1Core` / `MoeUnifiedVerifyS1Core` bind
+// `::qs_hooks::Fwht256RotEpilogue` (HINT8/HINT4L) or `::qs_hooks::Bf16IdentityEpilogue` (oQ4e)
+// directly from `groups/quant/kernels/quant_decoder_hooks.qkh.hpp`.
+
+struct MoeMidEpilogueTraits {
+    template <typename MidEpilogue>
+    static constexpr qs_u32 decode_s1_smem_bytes() {
+        (void)MidEpilogue::kNeedsRot;
+        return 0u;
+    }
+
+    template <typename MidEpilogue>
+    static constexpr qs_u32 verify_s1_smem_bytes() {
+        (void)MidEpilogue::kNeedsRot;
+        return 0u;
+    }
+};
+
+// =============================================================================
+// 2. Routed Expert Decoder Hooks (HINT8, HINT4L, oQ4e Q4-G64)
+// =============================================================================
+
+/// HINT8 Block-256 Rotated INT8 Routed Expert Decoder (`[E, N, K] i8` + `[E, K/256, N] f32`).
+struct MoeHint8Decoder {
+    QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackHint8;
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = QsReductionOrder::kHint8B256Lane8F32;
+    QS_STATIC_CONSTEXPR QsReductionOrder kS2ReductionOrder = QsReductionOrder::kHint8B256Lane8F32;
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = 64u;   // 32 B ex_tg[8] + 32 B sc_tg[8]
+    QS_STATIC_CONSTEXPR qs_u32 kVerifyS2SmemBytes = 2560u; // 512 B meta + 8*64*4 B compact parked (TG=64)
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_in[ctx.col_idx];
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void s1_gate_up_1tok(
+        QS_CONST_REF(Bindings) b,
+        uint exp_id,
+        uint col,
+        uint inter,
+        uint k_dim,
+        const device bfloat* x_row,
+        uint lane_in_row,
+        thread float& out_g,
+        thread float& out_u
+    ) {
+        const uint nb = k_dim >> 8u;
+        const uint n_tot = inter << 1u;
+        const device int8_t* w_base = reinterpret_cast<const device int8_t*>(b.qs__op_w_q);
+        const device float* s_base = reinterpret_cast<const device float*>(b.qs__op_w_s);
+        const size_t exp_row_g = size_t(exp_id) * size_t(n_tot) + size_t(col);
+        const size_t exp_row_u = exp_row_g + size_t(inter);
+        const device int8_t* wg_row = w_base + exp_row_g * size_t(k_dim);
+        const device int8_t* wu_row = w_base + exp_row_u * size_t(k_dim);
+        const device float* sg_base = s_base + size_t(exp_id) * size_t(nb) * size_t(n_tot) + size_t(col);
+        const device float* su_base = sg_base + size_t(inter);
+
+        const uint lane_k = lane_in_row << 5u;
+        const device uint4* wgp0 = reinterpret_cast<const device uint4*>(wg_row + lane_k);
+        const device uint4* wup0 = reinterpret_cast<const device uint4*>(wu_row + lane_k);
+        uint4 wg0_cur = wgp0[0], wg1_cur = wgp0[1];
+        uint4 wu0_cur = wup0[0], wu1_cur = wup0[1];
+        float sg_cur = sg_base[0];
+        float su_cur = su_base[0];
+
+        float acc_g = 0.0f;
+        float acc_u = 0.0f;
+        for (uint blk = 0u; blk < nb; ++blk) {
+            uint4 wg0_nxt = uint4(0u), wg1_nxt = uint4(0u);
+            uint4 wu0_nxt = uint4(0u), wu1_nxt = uint4(0u);
+            float sg_nxt = 0.0f, su_nxt = 0.0f;
+            const uint blk_nxt = blk + 1u;
+            if (blk_nxt < nb) {
+                const uint k_nxt = (blk_nxt << 8u) + lane_k;
+                const device uint4* wgp_n = reinterpret_cast<const device uint4*>(wg_row + k_nxt);
+                const device uint4* wup_n = reinterpret_cast<const device uint4*>(wu_row + k_nxt);
+                wg0_nxt = wgp_n[0]; wg1_nxt = wgp_n[1];
+                wu0_nxt = wup_n[0]; wu1_nxt = wup_n[1];
+                const uint s_nxt = blk_nxt * n_tot;
+                sg_nxt = sg_base[s_nxt];
+                su_nxt = su_base[s_nxt];
+            }
+
+            const uint k_off = (blk << 8u) + lane_k;
+            metal::float4 x0, x1, x2, x3;
+            ::qs_moeu_detail::CommonMath::load_x16_bf16(x_row + k_off, x0, x1, x2, x3);
+            const float dg0 = ::qs_moeu_detail::CommonMath::dot16_i8_u4(wg0_cur, x0, x1, x2, x3);
+            const float du0 = ::qs_moeu_detail::CommonMath::dot16_i8_u4(wu0_cur, x0, x1, x2, x3);
+
+            ::qs_moeu_detail::CommonMath::load_x16_bf16(x_row + k_off + 16u, x0, x1, x2, x3);
+            const float dg1 = ::qs_moeu_detail::CommonMath::dot16_i8_u4(wg1_cur, x0, x1, x2, x3);
+            const float du1 = ::qs_moeu_detail::CommonMath::dot16_i8_u4(wu1_cur, x0, x1, x2, x3);
+
+            acc_g = metal::fma(dg0 + dg1, sg_cur, acc_g);
+            acc_u = metal::fma(du0 + du1, su_cur, acc_u);
+
+            wg0_cur = wg0_nxt; wg1_cur = wg1_nxt;
+            wu0_cur = wu0_nxt; wu1_cur = wu1_nxt;
+            sg_cur = sg_nxt; su_cur = su_nxt;
+        }
+        out_g = ::qs_moeu_detail::CommonMath::reduce_xor8(acc_g);
+        out_u = ::qs_moeu_detail::CommonMath::reduce_xor8(acc_u);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float s2_routed_lane_acc(
+        QS_CONST_REF(Bindings) b,
+        uint exp_id,
+        uint col,
+        uint h_dim,
+        uint inter,
+        const device bfloat* act_row,
+        uint lane_in_row
+    ) {
+        const uint nb = inter >> 8u;
+        const size_t global_row = size_t(exp_id) * size_t(h_dim) + size_t(col);
+        const device int8_t* w_row = reinterpret_cast<const device int8_t*>(b.qs__op_w_q) + global_row * size_t(inter);
+        const device float* s_base = reinterpret_cast<const device float*>(b.qs__op_w_s) +
+                                     size_t(exp_id) * size_t(nb) * size_t(h_dim) + size_t(col);
+        const uint lane_k = lane_in_row << 5u;
+        float acc = 0.0f;
+        for (uint blk = 0u; blk < nb; ++blk) {
+            const uint k_off = (blk << 8u) + lane_k;
+            const device uint4* wp = reinterpret_cast<const device uint4*>(w_row + k_off);
+            const uint4 w4_0 = wp[0];
+            const uint4 w4_1 = wp[1];
+            metal::float4 x0, x1, x2, x3;
+            ::qs_moeu_detail::CommonMath::load_x16_bf16(act_row + k_off, x0, x1, x2, x3);
+            const float d0 = ::qs_moeu_detail::CommonMath::dot16_i8_u4(w4_0, x0, x1, x2, x3);
+            ::qs_moeu_detail::CommonMath::load_x16_bf16(act_row + k_off + 16u, x0, x1, x2, x3);
+            const float d1 = ::qs_moeu_detail::CommonMath::dot16_i8_u4(w4_1, x0, x1, x2, x3);
+            acc = metal::fma(d0 + d1, s_base[blk * h_dim], acc);
+        }
+        return acc;
+    }
+#endif
+};
+
+/// HINT4L-G16 Packed 4-bit + LUT Routed Expert Decoder (`[E, N, K/2] u8`, `[E, N, NB] u64/f32`).
+struct MoeHint4lDecoder {
+    QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackHint4l;
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = ::qs_hooks::Hint4lRowDecoder<false>::kReductionOrder;
+    QS_STATIC_CONSTEXPR QsReductionOrder kS2ReductionOrder = ::qs_hooks::Hint4lRowDecoder<false>::kReductionOrder;
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = 1088u; // 1024 B lut_tg + 32 B ex_tg + 32 B sc_tg
+    QS_STATIC_CONSTEXPR qs_u32 kVerifyS2SmemBytes = 5632u; // 1024 B lut + 512 B meta + 8*128*4 B compact parked
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_in[ctx.col_idx];
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void s1_gate_up_1tok(
+        QS_CONST_REF(Bindings) b,
+        uint exp_id,
+        uint col,
+        uint inter,
+        uint k_dim,
+        const device bfloat* x_row,
+        uint lane,
+        thread float& out_g,
+        thread float& out_u
+    ) {
+        const uint nb = k_dim >> 8u;
+        const uint n_tot = inter << 1u;
+        const uint k_half = k_dim >> 1u;
+        const size_t row_g = size_t(exp_id) * size_t(n_tot) + size_t(col);
+        const size_t row_u = row_g + size_t(inter);
+        const device uchar* wg_row = reinterpret_cast<const device uchar*>(b.qs__op_w_q) + row_g * size_t(k_half);
+        const device uchar* wu_row = reinterpret_cast<const device uchar*>(b.qs__op_w_q) + row_u * size_t(k_half);
+        const device ulong* msg = reinterpret_cast<const device ulong*>(b.qs__op_w_ms) + row_g * size_t(nb);
+        const device ulong* msu = reinterpret_cast<const device ulong*>(b.qs__op_w_ms) + row_u * size_t(nb);
+        const device float* wsg = reinterpret_cast<const device float*>(b.qs__op_w_s) + row_g * size_t(nb);
+        const device float* wsu = reinterpret_cast<const device float*>(b.qs__op_w_s) + row_u * size_t(nb);
+
+        const uint blk4 = lane >> 3u;
+        const uint chunk32 = lane & 7u;
+        const uint w_lane_off = (blk4 << 7u) + (chunk32 << 4u);
+        const uint x_lane_off = (blk4 << 8u) + (chunk32 << 5u);
+        const uint m_sh0 = chunk32 << 3u;
+        const uint m_sh1 = m_sh0 + 4u;
+
+        // Exact software double-buffered prefetch matching `Hint4lMoeDecodeS1SharedFastCore`.
+        uint4 pwg_cur = *reinterpret_cast<const device uint4*>(wg_row + w_lane_off);
+        uint4 pwu_cur = *reinterpret_cast<const device uint4*>(wu_row + w_lane_off);
+        ulong msg_cur = msg[blk4];
+        ulong msu_cur = msu[blk4];
+        float wsg_cur = wsg[blk4];
+        float wsu_cur = wsu[blk4];
+
+        float acc_g = 0.0f;
+        float acc_u = 0.0f;
+        for (uint g0 = 0u; g0 < nb; g0 += 4u) {
+            uint4 pwg_nxt = uint4(0u);
+            uint4 pwu_nxt = uint4(0u);
+            ulong msg_nxt = 0ul;
+            ulong msu_nxt = 0ul;
+            float wsg_nxt = 0.0f;
+            float wsu_nxt = 0.0f;
+            const uint g0_nxt = g0 + 4u;
+            if (g0_nxt < nb) {
+                const uint g_nxt = g0_nxt + blk4;
+                const uint w_nxt = (g0_nxt << 7u) + w_lane_off;
+                pwg_nxt = *reinterpret_cast<const device uint4*>(wg_row + w_nxt);
+                pwu_nxt = *reinterpret_cast<const device uint4*>(wu_row + w_nxt);
+                msg_nxt = msg[g_nxt];
+                msu_nxt = msu[g_nxt];
+                wsg_nxt = wsg[g_nxt];
+                wsu_nxt = wsu[g_nxt];
+            }
+
+            const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
+            metal::float4 x0, x1, x2, x3;
+            ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
+            const float dg0 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_const_f32_regs(pwg_cur.xy, uint((msg_cur >> m_sh0) & 0xFul), x0, x1, x2, x3);
+            const float du0 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_const_f32_regs(pwu_cur.xy, uint((msu_cur >> m_sh0) & 0xFul), x0, x1, x2, x3);
+
+            ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
+            const float dg1 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_const_f32_regs(pwg_cur.zw, uint((msg_cur >> m_sh1) & 0xFul), x0, x1, x2, x3);
+            const float du1 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_const_f32_regs(pwu_cur.zw, uint((msu_cur >> m_sh1) & 0xFul), x0, x1, x2, x3);
+
+            acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
+            acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
+
+            pwg_cur = pwg_nxt;
+            pwu_cur = pwu_nxt;
+            msg_cur = msg_nxt;
+            msu_cur = msu_nxt;
+            wsg_cur = wsg_nxt;
+            wsu_cur = wsu_nxt;
+        }
+        out_g = metal::simd_sum(acc_g);
+        out_u = metal::simd_sum(acc_u);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float s2_routed_lane_acc(
+        QS_CONST_REF(Bindings) b,
+        uint exp_id,
+        uint col,
+        uint h_dim,
+        uint inter,
+        const device bfloat* act_row,
+        const threadgroup float* lut_tg,
+        uint half_sg,
+        uint sub
+    ) {
+        const uint nb = inter >> 8u;
+        const size_t row = size_t(exp_id) * size_t(h_dim) + size_t(col);
+        const device uchar* w_row = reinterpret_cast<const device uchar*>(b.qs__op_w_q) + row * size_t(inter >> 1u);
+        const device ulong* ms_row = reinterpret_cast<const device ulong*>(b.qs__op_w_ms) + row * size_t(nb);
+        const device float* ws_row = reinterpret_cast<const device float*>(b.qs__op_w_s) + row * size_t(nb);
+        if (nb == 2u) {
+            const uint k0 = (half_sg << 8u) + (sub << 4u);
+            const uint2 pw = *reinterpret_cast<const device uint2*>(w_row + (k0 >> 1u));
+            const ulong m64 = ms_row[half_sg];
+            metal::float4 w0, w1, w2, w3;
+            ::qs_moeu_detail::CommonMath::decode_h4_tg_16(pw, m64, sub, lut_tg, w0, w1, w2, w3);
+            return metal::fma(
+                ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3),
+                ws_row[half_sg],
+                0.0f
+            );
+        }
+        float expert_acc = 0.0f;
+        for (uint g = half_sg; g < nb; g += 2u) {
+            const uint k0 = (g << 8u) + (sub << 4u);
+            const uint2 pw = *reinterpret_cast<const device uint2*>(w_row + (k0 >> 1u));
+            const ulong m64 = ms_row[g];
+            metal::float4 w0, w1, w2, w3;
+            ::qs_moeu_detail::CommonMath::decode_h4_tg_16(pw, m64, sub, lut_tg, w0, w1, w2, w3);
+            expert_acc = metal::fma(
+                ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3),
+                ws_row[g],
+                expert_acc
+            );
+        }
+        return expert_acc;
+    }
+#endif
+};
+
+/// oQ4e Affine Q4-G64 Routed Expert Decoder (`[E, N, K/8] u32`, `[E, N, K/64] bf16` scales & biases).
+struct MoeAffineQ4G64Decoder {
+    QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackOq4e;
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = ::qs_hooks::AffineRowDecoder<4, 64>::kReductionOrder;
+    QS_STATIC_CONSTEXPR QsReductionOrder kS2ReductionOrder = ::qs_hooks::AffineRowDecoder<4, 64>::kReductionOrder;
+    // Decode S2: 32 B part (8*2 bf16) + 3 * 2 * 32 * 4 B (sh_lo, sh_hi0, sh_hi1) = 800 B.
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = 800u;
+    // Verify S2: 256 B part (64*2 bf16) + 3 * 8 * 2 * 32 * 4 B (sh_lo, sh_hi0, sh_hi1) = 6400 B.
+    QS_STATIC_CONSTEXPR qs_u32 kVerifyS2SmemBytes = 6400u;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_x_in[ctx.col_idx];
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::float4 s1_gate_up_2rows(
+        QS_CONST_REF(Bindings) b,
+        uint exp_id,
+        uint col0,
+        uint inter,
+        uint k_dim,
+        const device bfloat* x_row,
+        uint lane
+    ) {
+        const size_t w_stride = size_t(k_dim >> 1u);
+        const size_t g_stride = size_t(k_dim >> 6u);
+        const size_t n_tot = size_t(inter << 1u);
+        const size_t row_g0 = size_t(exp_id) * n_tot + size_t(col0);
+        const size_t row_u0 = row_g0 + size_t(inter);
+        const uint lane_w = lane << 3u; // 8 bytes = 16 Q4 weights per lane
+        const uint lane_g = lane >> 2u; // 4 lanes per group of 64
+
+        const device uint8_t* wb = reinterpret_cast<const device uint8_t*>(b.qs__op_w_q);
+        const device bfloat* sb = reinterpret_cast<const device bfloat*>(b.qs__op_w_scales);
+        const device bfloat* bb = reinterpret_cast<const device bfloat*>(b.qs__op_w_biases);
+
+        const device uint8_t* wg0 = wb + row_g0 * w_stride + lane_w;
+        const device uint8_t* wg1 = wg0 + w_stride;
+        const device uint8_t* wu0 = wb + row_u0 * w_stride + lane_w;
+        const device uint8_t* wu1 = wu0 + w_stride;
+
+        const device bfloat* sg0 = sb + row_g0 * g_stride + lane_g;
+        const device bfloat* sg1 = sg0 + g_stride;
+        const device bfloat* su0 = sb + row_u0 * g_stride + lane_g;
+        const device bfloat* su1 = su0 + g_stride;
+
+        const device bfloat* bg0 = bb + row_g0 * g_stride + lane_g;
+        const device bfloat* bg1 = bg0 + g_stride;
+        const device bfloat* bu0 = bb + row_u0 * g_stride + lane_g;
+        const device bfloat* bu1 = bu0 + g_stride;
+
+        const device bfloat* xp = x_row + (lane << 4u);
+        float rg0 = 0.0f, rg1 = 0.0f, ru0 = 0.0f, ru1 = 0.0f;
+        for (uint k = 0u; k < k_dim; k += 512u) {
+            ::qs_moeu_detail::CommonMath::AffineQmvVec xv;
+            const float sum = ::qs_moeu_detail::CommonMath::q4_load_vec16(xp, xv);
+            rg0 += ::qs_moeu_detail::CommonMath::q4_qdot16_from_u2(*reinterpret_cast<const device uint2*>(wg0), xv, float(sg0[0]), float(bg0[0]), sum);
+            rg1 += ::qs_moeu_detail::CommonMath::q4_qdot16_from_u2(*reinterpret_cast<const device uint2*>(wg1), xv, float(sg1[0]), float(bg1[0]), sum);
+            ru0 += ::qs_moeu_detail::CommonMath::q4_qdot16_from_u2(*reinterpret_cast<const device uint2*>(wu0), xv, float(su0[0]), float(bu0[0]), sum);
+            ru1 += ::qs_moeu_detail::CommonMath::q4_qdot16_from_u2(*reinterpret_cast<const device uint2*>(wu1), xv, float(su1[0]), float(bu1[0]), sum);
+            wg0 += 256u; wg1 += 256u; wu0 += 256u; wu1 += 256u;
+            sg0 += 8u;   sg1 += 8u;   su0 += 8u;   su1 += 8u;
+            bg0 += 8u;   bg1 += 8u;   bu0 += 8u;   bu1 += 8u;
+            xp += 512u;
+        }
+        return metal::float4(metal::simd_sum(rg0), metal::simd_sum(rg1), metal::simd_sum(ru0), metal::simd_sum(ru1));
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::float2 s2_down_2rows(
+        QS_CONST_REF(Bindings) b,
+        uint exp_id,
+        uint out_row,
+        uint h_dim,
+        uint inter,
+        const device bfloat* act_row,
+        uint lane
+    ) {
+        const size_t w_stride = size_t(inter >> 1u);
+        const size_t g_stride = size_t(inter >> 6u);
+        const size_t row0 = size_t(exp_id) * size_t(h_dim) + size_t(out_row);
+        const uint lane_w = lane << 3u;
+        const uint lane_g = lane >> 2u;
+
+        const device uint8_t* w0 = reinterpret_cast<const device uint8_t*>(b.qs__op_w_q) + row0 * w_stride + lane_w;
+        const device uint8_t* w1 = w0 + w_stride;
+        const device bfloat* s0 = reinterpret_cast<const device bfloat*>(b.qs__op_w_scales) + row0 * g_stride + lane_g;
+        const device bfloat* s1 = s0 + g_stride;
+        const device bfloat* b0 = reinterpret_cast<const device bfloat*>(b.qs__op_w_biases) + row0 * g_stride + lane_g;
+        const device bfloat* b1 = b0 + g_stride;
+        const device bfloat* xp = act_row + (lane << 4u);
+
+        float r0 = 0.0f, r1 = 0.0f;
+        for (uint k = 0u; k < inter; k += 512u) {
+            ::qs_moeu_detail::CommonMath::AffineQmvVec xv;
+            const float sum = ::qs_moeu_detail::CommonMath::q4_load_vec16(xp, xv);
+            r0 += ::qs_moeu_detail::CommonMath::q4_qdot16_from_u2(*reinterpret_cast<const device uint2*>(w0), xv, float(s0[0]), float(b0[0]), sum);
+            r1 += ::qs_moeu_detail::CommonMath::q4_qdot16_from_u2(*reinterpret_cast<const device uint2*>(w1), xv, float(s1[0]), float(b1[0]), sum);
+            w0 += 256u; w1 += 256u;
+            s0 += 8u;   s1 += 8u;
+            b0 += 8u;   b1 += 8u;
+            xp += 512u;
+        }
+        return metal::float2(metal::simd_sum(r0), metal::simd_sum(r1));
+    }
+#endif
+};
+
+// =============================================================================
+// 3. Shared Expert Decoder Hooks (HINT8, HINT4L INT8, oQ4e Q8-G128)
+// =============================================================================
+
+/// HINT8 Inline Shared Expert Decoder (exact 8-lane block-256 INT8 matching `MoeHint8Decoder`).
+struct MoeHint8SharedDecoder {
+    QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackHint8;
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = QsReductionOrder::kHint8B256Lane8F32;
+    QS_STATIC_CONSTEXPR QsReductionOrder kS2ReductionOrder = QsReductionOrder::kHint8B256Lane8F32;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        (void)ctx;
+        return v;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void s1_gate_up_1tok(
+        QS_CONST_REF(Bindings) b,
+        uint col,
+        uint ns,
+        uint k_dim,
+        const device bfloat* x_row,
+        uint lane_in_row,
+        thread float& out_g,
+        thread float& out_u
+    ) {
+        const uint nb = k_dim >> 8u;
+        const uint n_tot = ns << 1u;
+        const device int8_t* w_base = reinterpret_cast<const device int8_t*>(b.qs__op_w_sgu);
+        const device float* s_base = reinterpret_cast<const device float*>(b.qs__op_ws_sgu);
+        const device int8_t* wg_row = w_base + size_t(col) * size_t(k_dim);
+        const device int8_t* wu_row = wg_row + size_t(ns) * size_t(k_dim);
+        const device float* sg_base = s_base + size_t(col);
+        const device float* su_base = sg_base + size_t(ns);
+
+        const uint lane_k = lane_in_row << 5u;
+        const device uint4* wgp0 = reinterpret_cast<const device uint4*>(wg_row + lane_k);
+        const device uint4* wup0 = reinterpret_cast<const device uint4*>(wu_row + lane_k);
+        uint4 wg0_cur = wgp0[0], wg1_cur = wgp0[1];
+        uint4 wu0_cur = wup0[0], wu1_cur = wup0[1];
+        float sg_cur = sg_base[0];
+        float su_cur = su_base[0];
+
+        float acc_g = 0.0f;
+        float acc_u = 0.0f;
+        for (uint blk = 0u; blk < nb; ++blk) {
+            uint4 wg0_nxt = uint4(0u), wg1_nxt = uint4(0u);
+            uint4 wu0_nxt = uint4(0u), wu1_nxt = uint4(0u);
+            float sg_nxt = 0.0f, su_nxt = 0.0f;
+            const uint blk_nxt = blk + 1u;
+            if (blk_nxt < nb) {
+                const uint k_nxt = (blk_nxt << 8u) + lane_k;
+                const device uint4* wgp_n = reinterpret_cast<const device uint4*>(wg_row + k_nxt);
+                const device uint4* wup_n = reinterpret_cast<const device uint4*>(wu_row + k_nxt);
+                wg0_nxt = wgp_n[0]; wg1_nxt = wgp_n[1];
+                wu0_nxt = wup_n[0]; wu1_nxt = wup_n[1];
+                const uint s_nxt = blk_nxt * n_tot;
+                sg_nxt = sg_base[s_nxt];
+                su_nxt = su_base[s_nxt];
+            }
+
+            const uint k_off = (blk << 8u) + lane_k;
+            metal::float4 x0, x1, x2, x3;
+            ::qs_moeu_detail::CommonMath::load_x16_bf16(x_row + k_off, x0, x1, x2, x3);
+            const float dg0 = ::qs_moeu_detail::CommonMath::dot16_i8_u4(wg0_cur, x0, x1, x2, x3);
+            const float du0 = ::qs_moeu_detail::CommonMath::dot16_i8_u4(wu0_cur, x0, x1, x2, x3);
+
+            ::qs_moeu_detail::CommonMath::load_x16_bf16(x_row + k_off + 16u, x0, x1, x2, x3);
+            const float dg1 = ::qs_moeu_detail::CommonMath::dot16_i8_u4(wg1_cur, x0, x1, x2, x3);
+            const float du1 = ::qs_moeu_detail::CommonMath::dot16_i8_u4(wu1_cur, x0, x1, x2, x3);
+
+            acc_g = metal::fma(dg0 + dg1, sg_cur, acc_g);
+            acc_u = metal::fma(du0 + du1, su_cur, acc_u);
+
+            wg0_cur = wg0_nxt; wg1_cur = wg1_nxt;
+            wu0_cur = wu0_nxt; wu1_cur = wu1_nxt;
+            sg_cur = sg_nxt; su_cur = su_nxt;
+        }
+        out_g = ::qs_moeu_detail::CommonMath::reduce_xor8(acc_g);
+        out_u = ::qs_moeu_detail::CommonMath::reduce_xor8(acc_u);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float s2_shared_tot(
+        QS_CONST_REF(Bindings) b,
+        uint col,
+        uint h_dim,
+        uint ns,
+        const device bfloat* act_row,
+        uint lane_in_row
+    ) {
+        const uint nb = ns >> 8u;
+        const device int8_t* w_row = reinterpret_cast<const device int8_t*>(b.qs__op_w_sdn) + size_t(col) * size_t(ns);
+        const device float* s_base = reinterpret_cast<const device float*>(b.qs__op_ws_sdn) + size_t(col);
+        const uint lane_k = lane_in_row << 5u;
+        float acc = 0.0f;
+        for (uint blk = 0u; blk < nb; ++blk) {
+            const uint k_off = (blk << 8u) + lane_k;
+            const device uint4* wp = reinterpret_cast<const device uint4*>(w_row + k_off);
+            const uint4 w4_0 = wp[0];
+            const uint4 w4_1 = wp[1];
+            metal::float4 x0, x1, x2, x3;
+            ::qs_moeu_detail::CommonMath::load_x16_bf16(act_row + k_off, x0, x1, x2, x3);
+            const float d0 = ::qs_moeu_detail::CommonMath::dot16_i8_u4(w4_0, x0, x1, x2, x3);
+            ::qs_moeu_detail::CommonMath::load_x16_bf16(act_row + k_off + 16u, x0, x1, x2, x3);
+            const float d1 = ::qs_moeu_detail::CommonMath::dot16_i8_u4(w4_1, x0, x1, x2, x3);
+            acc = metal::fma(d0 + d1, s_base[blk * h_dim], acc);
+        }
+        return ::qs_moeu_detail::CommonMath::reduce_xor8(acc);
+    }
+#endif
+};
+
+/// HINT4L Inline Shared Expert INT8 Decoder (exact 32-lane `Hint4lDecodeS1SharedHook` &
+/// `Hint4lMoeDecodeS2WsumInlineSharedCore` arithmetic for 0-ULP parity).
+struct MoeHint4lSharedI8Decoder {
+    QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackHint4l;
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = QsReductionOrder::kHint4lSharedI8SimdSum;
+    QS_STATIC_CONSTEXPR QsReductionOrder kS2ReductionOrder = QsReductionOrder::kHint4lSharedI8SimdSum;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        (void)ctx;
+        return v;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void s1_gate_up_1tok(
+        QS_CONST_REF(Bindings) b,
+        uint col,
+        uint ns,
+        uint k_dim,
+        const device bfloat* x_row,
+        uint lane,
+        thread float& out_g,
+        thread float& out_u
+    ) {
+        const uint nb = k_dim >> 8u;
+        const uint n_tot = ns << 1u;
+        const uint half_sg = lane >> 4u;
+        const uint sub = lane & 15u;
+        const device int8_t* w_base = reinterpret_cast<const device int8_t*>(b.qs__op_w_sgu);
+        const device float* s_base = reinterpret_cast<const device float*>(b.qs__op_ws_sgu);
+        const device int8_t* wg_row = w_base + size_t(col) * size_t(k_dim);
+        const device int8_t* wu_row = wg_row + size_t(ns) * size_t(k_dim);
+        const device float* sg_col = s_base + size_t(col);
+        const device float* su_col = sg_col + size_t(ns);
+
+        const uint k0_init = (half_sg << 8u) + (sub << 4u);
+        uint4 wqg_cur = *reinterpret_cast<const device uint4*>(wg_row + k0_init);
+        uint4 wqu_cur = *reinterpret_cast<const device uint4*>(wu_row + k0_init);
+        float wsg_cur = sg_col[half_sg * n_tot];
+        float wsu_cur = su_col[half_sg * n_tot];
+
+        float acc_g = 0.0f;
+        float acc_u = 0.0f;
+        for (uint g = half_sg; g < nb; g += 2u) {
+            uint4 wqg_nxt = uint4(0u);
+            uint4 wqu_nxt = uint4(0u);
+            float wsg_nxt = 0.0f;
+            float wsu_nxt = 0.0f;
+            const uint g_nxt = g + 2u;
+            if (g_nxt < nb) {
+                const uint k0_nxt = (g_nxt << 8u) + (sub << 4u);
+                wqg_nxt = *reinterpret_cast<const device uint4*>(wg_row + k0_nxt);
+                wqu_nxt = *reinterpret_cast<const device uint4*>(wu_row + k0_nxt);
+                const uint s_nxt = g_nxt * n_tot;
+                wsg_nxt = sg_col[s_nxt];
+                wsu_nxt = su_col[s_nxt];
+            }
+
+            const uint k0 = (g << 8u) + (sub << 4u);
+            const device uint4* xu = reinterpret_cast<const device uint4*>(x_row + k0);
+            const uint4 u0 = xu[0];
+            const metal::float4 x0 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.xy));
+            const metal::float4 x1 = metal::float4(as_type<metal::vec<bfloat, 4>>(u0.zw));
+            float dg = metal::dot(metal::float4(as_type<char4>(wqg_cur.x)), x0) +
+                       metal::dot(metal::float4(as_type<char4>(wqg_cur.y)), x1);
+            float du = metal::dot(metal::float4(as_type<char4>(wqu_cur.x)), x0) +
+                       metal::dot(metal::float4(as_type<char4>(wqu_cur.y)), x1);
+            const uint4 u1 = xu[1];
+            const metal::float4 x2 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.xy));
+            const metal::float4 x3 = metal::float4(as_type<metal::vec<bfloat, 4>>(u1.zw));
+            dg += metal::dot(metal::float4(as_type<char4>(wqg_cur.z)), x2) +
+                  metal::dot(metal::float4(as_type<char4>(wqg_cur.w)), x3);
+            du += metal::dot(metal::float4(as_type<char4>(wqu_cur.z)), x2) +
+                  metal::dot(metal::float4(as_type<char4>(wqu_cur.w)), x3);
+            acc_g = metal::fma(dg, wsg_cur, acc_g);
+            acc_u = metal::fma(du, wsu_cur, acc_u);
+
+            wqg_cur = wqg_nxt;
+            wqu_cur = wqu_nxt;
+            wsg_cur = wsg_nxt;
+            wsu_cur = wsu_nxt;
+        }
+        out_g = metal::simd_sum(acc_g);
+        out_u = metal::simd_sum(acc_u);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float s2_shared_tot(
+        QS_CONST_REF(Bindings) b,
+        uint col,
+        uint h_dim,
+        uint ns,
+        const device bfloat* act_row,
+        uint half_sg,
+        uint sub
+    ) {
+        const uint nb = ns >> 8u;
+        const device int8_t* w_row = reinterpret_cast<const device int8_t*>(b.qs__op_w_sdn) + size_t(col) * size_t(ns);
+        const device float* s_col = reinterpret_cast<const device float*>(b.qs__op_ws_sdn) + size_t(col);
+        if (nb == 2u) {
+            const uint k0 = (half_sg << 8u) + (sub << 4u);
+            const uint4 wqs = *reinterpret_cast<const device uint4*>(w_row + k0);
+            const metal::float4 w0 = metal::float4(as_type<char4>(wqs.x));
+            const metal::float4 w1 = metal::float4(as_type<char4>(wqs.y));
+            const metal::float4 w2 = metal::float4(as_type<char4>(wqs.z));
+            const metal::float4 w3 = metal::float4(as_type<char4>(wqs.w));
+            const float ws_s = s_col[half_sg * h_dim];
+            const float d = ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
+            return metal::simd_sum(metal::fma(d, ws_s, 0.0f));
+        }
+        float sh_acc = 0.0f;
+        for (uint g = half_sg; g < nb; g += 2u) {
+            const uint k0 = (g << 8u) + (sub << 4u);
+            const uint4 wqs = *reinterpret_cast<const device uint4*>(w_row + k0);
+            const metal::float4 w0 = metal::float4(as_type<char4>(wqs.x));
+            const metal::float4 w1 = metal::float4(as_type<char4>(wqs.y));
+            const metal::float4 w2 = metal::float4(as_type<char4>(wqs.z));
+            const metal::float4 w3 = metal::float4(as_type<char4>(wqs.w));
+            const float ws_s = s_col[g * h_dim];
+            const float d = ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
+            sh_acc = metal::fma(d, ws_s, sh_acc);
+        }
+        return metal::simd_sum(sh_acc);
+    }
+#endif
+};
+
+/// oQ4e Affine Q8-G128 Shared Expert Decoder (`sg_w_*`/`su_w_*` on S1, `sd_w_*` with
+/// 2-warp K-split rebalance on S2).
+struct MoeAffineQ8G128SharedDecoder {
+    QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackOq4e;
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = ::qs_hooks::AffineRowDecoder<8, 128>::kReductionOrder;
+    QS_STATIC_CONSTEXPR QsReductionOrder kS2ReductionOrder = ::qs_hooks::AffineRowDecoder<8, 128>::kReductionOrder;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        (void)ctx;
+        return v;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::float4 s1_gate_up_2rows(
+        QS_CONST_REF(Bindings) b,
+        uint col0,
+        uint k_dim,
+        const device bfloat* x_row,
+        uint lane
+    ) {
+        const size_t w_stride = size_t(k_dim);
+        const size_t g_stride = size_t(k_dim >> 7u);
+        const uint lane_w = lane << 3u; // 8 bytes = 8 Q8 weights per lane
+        const uint lane_g = lane >> 4u; // 16 lanes per group of 128
+
+        const device uint8_t* wg0 = reinterpret_cast<const device uint8_t*>(b.qs__op_sg_w_q) + size_t(col0) * w_stride + lane_w;
+        const device uint8_t* wg1 = wg0 + w_stride;
+        const device uint8_t* wu0 = reinterpret_cast<const device uint8_t*>(b.qs__op_su_w_q) + size_t(col0) * w_stride + lane_w;
+        const device uint8_t* wu1 = wu0 + w_stride;
+
+        const device bfloat* sg0 = reinterpret_cast<const device bfloat*>(b.qs__op_sg_w_scales) + size_t(col0) * g_stride + lane_g;
+        const device bfloat* sg1 = sg0 + g_stride;
+        const device bfloat* su0 = reinterpret_cast<const device bfloat*>(b.qs__op_su_w_scales) + size_t(col0) * g_stride + lane_g;
+        const device bfloat* su1 = su0 + g_stride;
+
+        const device bfloat* bg0 = reinterpret_cast<const device bfloat*>(b.qs__op_sg_w_biases) + size_t(col0) * g_stride + lane_g;
+        const device bfloat* bg1 = bg0 + g_stride;
+        const device bfloat* bu0 = reinterpret_cast<const device bfloat*>(b.qs__op_su_w_biases) + size_t(col0) * g_stride + lane_g;
+        const device bfloat* bu1 = bu0 + g_stride;
+
+        const device bfloat* xp = x_row + (lane << 3u);
+        float rg0 = 0.0f, rg1 = 0.0f, ru0 = 0.0f, ru1 = 0.0f;
+        for (uint k = 0u; k < k_dim; k += 256u) {
+            ::qs_moeu_detail::CommonMath::AffineQmvVec xv;
+            const float sum = ::qs_moeu_detail::CommonMath::q8_load_vec8(xp, xv);
+            rg0 += ::qs_moeu_detail::CommonMath::q8_qdot8_from_u2(*reinterpret_cast<const device uint2*>(wg0), xv, float(sg0[0]), float(bg0[0]), sum);
+            rg1 += ::qs_moeu_detail::CommonMath::q8_qdot8_from_u2(*reinterpret_cast<const device uint2*>(wg1), xv, float(sg1[0]), float(bg1[0]), sum);
+            ru0 += ::qs_moeu_detail::CommonMath::q8_qdot8_from_u2(*reinterpret_cast<const device uint2*>(wu0), xv, float(su0[0]), float(bu0[0]), sum);
+            ru1 += ::qs_moeu_detail::CommonMath::q8_qdot8_from_u2(*reinterpret_cast<const device uint2*>(wu1), xv, float(su1[0]), float(bu1[0]), sum);
+            wg0 += 256u; wg1 += 256u; wu0 += 256u; wu1 += 256u;
+            sg0 += 2u;   sg1 += 2u;   su0 += 2u;   su1 += 2u;
+            bg0 += 2u;   bg1 += 2u;   bu0 += 2u;   bu1 += 2u;
+            xp += 256u;
+        }
+        return metal::float4(metal::simd_sum(rg0), metal::simd_sum(rg1), metal::simd_sum(ru0), metal::simd_sum(ru1));
+    }
+
+    // Exact MLX Q8-G64 1-row `shared_expert_gate` (`[1, K]` Q8-G64 dot -> f32) folded into S1!
+    // Matches `MlxAffineQ8G64GateLoader::run_gate` (VPT = 8, GS = 64 -> 8 lanes/group, step = 256).
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float s1_gate_q8g64_1tok(
+        QS_CONST_REF(Bindings) b,
+        uint k_dim,
+        const device bfloat* x_row,
+        uint lane
+    ) {
+        const uint lane_w = lane << 3u;
+        const uint lane_g = lane >> 3u; // 8 lanes per group of 64
+        const device uint8_t* gw = reinterpret_cast<const device uint8_t*>(b.qs__op_g_w_q) + lane_w;
+        const device bfloat* gs = reinterpret_cast<const device bfloat*>(b.qs__op_g_w_scales) + lane_g;
+        const device bfloat* gb = reinterpret_cast<const device bfloat*>(b.qs__op_g_w_biases) + lane_g;
+        const device bfloat* xp = x_row + (lane << 3u);
+        float acc = 0.0f;
+        for (uint k = 0u; k < k_dim; k += 256u) {
+            ::qs_moeu_detail::CommonMath::AffineQmvVec xv;
+            const float sum = ::qs_moeu_detail::CommonMath::q8_load_vec8(xp, xv);
+            acc += ::qs_moeu_detail::CommonMath::q8_qdot8_from_u2(*reinterpret_cast<const device uint2*>(gw), xv, float(gs[0]), float(gb[0]), sum);
+            gw += 256u;
+            gs += 4u;
+            gb += 4u;
+            xp += 256u;
+        }
+        return metal::simd_sum(acc);
+    }
+
+    // Per-lane partial accumulator over `[k_start, k_end)` WITHOUT `simd_sum`, enabling
+    // 2-warp K-split across Warps 8 & 9 with 0-ULP sequential lane order on Warp 0.
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE metal::float2 s2_down_2rows_range_lane(
+        QS_CONST_REF(Bindings) b,
+        uint out_row,
+        uint ns,
+        uint k_start,
+        uint k_end,
+        const device bfloat* act_row,
+        uint lane
+    ) {
+        const size_t w_stride = size_t(ns);
+        const size_t g_stride = size_t(ns >> 7u);
+        const uint lane_w = lane << 3u;
+        const uint lane_g = lane >> 4u;
+
+        const device uint8_t* w0 = reinterpret_cast<const device uint8_t*>(b.qs__op_sd_w_q) + size_t(out_row) * w_stride + k_start + lane_w;
+        const device uint8_t* w1 = w0 + w_stride;
+        const device bfloat* s0 = reinterpret_cast<const device bfloat*>(b.qs__op_sd_w_scales) + size_t(out_row) * g_stride + (k_start >> 7u) + lane_g;
+        const device bfloat* s1 = s0 + g_stride;
+        const device bfloat* b0 = reinterpret_cast<const device bfloat*>(b.qs__op_sd_w_biases) + size_t(out_row) * g_stride + (k_start >> 7u) + lane_g;
+        const device bfloat* b1 = b0 + g_stride;
+        const device bfloat* xp = act_row + k_start + (lane << 3u);
+
+        float r0 = 0.0f, r1 = 0.0f;
+        for (uint k = k_start; k < k_end; k += 256u) {
+            ::qs_moeu_detail::CommonMath::AffineQmvVec xv;
+            const float sum = ::qs_moeu_detail::CommonMath::q8_load_vec8(xp, xv);
+            r0 += ::qs_moeu_detail::CommonMath::q8_qdot8_from_u2(*reinterpret_cast<const device uint2*>(w0), xv, float(s0[0]), float(b0[0]), sum);
+            r1 += ::qs_moeu_detail::CommonMath::q8_qdot8_from_u2(*reinterpret_cast<const device uint2*>(w1), xv, float(s1[0]), float(b1[0]), sum);
+            w0 += 256u; w1 += 256u;
+            s0 += 2u;   s1 += 2u;
+            b0 += 2u;   b1 += 2u;
+            xp += 256u;
+        }
+        return metal::float2(r0, r1);
+    }
+#endif
+};
+
+// =============================================================================
+// 4. Output Store & Mid-FWHT Loader Hooks
+// =============================================================================
+
+struct MoeUnifiedS1ActStore {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_act_out[ctx.col_idx] = v;
+        return v;
+    }
+};
+
+struct MoeUnifiedS1Oq4eStore {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_act_out[ctx.col_idx] = v;
+        ctx.qs__op_gate_out[0] = v;
+        return v;
+    }
+};
+
+struct MoeUnifiedS1SwF32Store {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_sw_out[ctx.col_idx] = qs_bf16_to_f32(v);
+        return v;
+    }
+};
+
+struct MoeUnifiedMidSwF32Loader {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        return qs_f32_to_bf16_rne(ctx.qs__op_sw_in[ctx.col_idx]);
+    }
+};
+
+struct MoeUnifiedBf16OutStore {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_out[ctx.col_idx] = v;
+        return v;
+    }
+};
+
+} // namespace qs_hooks
+
+namespace qs_cores {
+
+// Unwrap `QsChain<Id, RoutedDecoder, SharedDecoder>` (`.in`) and
+// `QsChain<Id, Store, MidEpilogue>` (`.store`).
+template <typename T>
+struct qs_moeu_in_unwrap;
+
+template <typename Pro, typename RoutedT, typename SharedT>
+struct qs_moeu_in_unwrap<::QsChain<Pro, RoutedT, SharedT>> {
+    typedef RoutedT routed_t;
+    typedef SharedT shared_t;
+};
+
+template <typename T>
+struct qs_moeu_store_unwrap {
+    typedef T store_t;
+    typedef ::qs_hooks::Bf16IdentityEpilogue mid_t;
+};
+
+template <typename Pro, typename StoreT, typename MidT>
+struct qs_moeu_store_unwrap<::QsChain<Pro, StoreT, MidT>> {
+    typedef StoreT store_t;
+    typedef MidT mid_t;
+};
+
+// =============================================================================
+// Core 1: Unified MoE Plain Decode Stage-1 + Inline Shared (`M = 1`)
+// =============================================================================
+// ZERO SMEM (`0 B`), ZERO barriers for ALL 3 packs:
+//   - HINT4L: `TG = (32, 2, 1)` (2 cols/TG = 1 `(gate, up)` pair/SG), `grid = (INTER/2, 9, 1) = 2,304 TGs`
+//   - HINT8 : `TG = (32, 2, 1)` (8 cols/TG = 4 `(gate, up)` pairs/SG), `grid = (INTER/8, 9, 1) = 576 TGs`
+//   - oQ4e  : `TG = (32, 4, 1)` (8 cols/TG = 2 `(gate, up)` pairs/SG), `grid = (INTER/8, 9, 1) = 576 TGs`
+// Output:
+//   - HINT8 / HINT4L: `sw_out` f32 (`swiglu_f32_hint`, `18 KiB` SLC -> followed by `MoeUnifiedMidFwht256Core`)
+//   - oQ4e          : `act_out` bf16 (`swiglu_bf16_mlx` directly, 2 dispatches total!)
+struct MoeUnifiedDecodeS1Core {
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() {
+        return 0u;
+    }
+
+    template <typename Binding>
+    static constexpr ::qs_hooks::QsReductionOrder m1_routed_order() {
+        return qs_moeu_in_unwrap<typename Binding::in_t>::routed_t::kReductionOrder;
+    }
+
+    template <typename Binding>
+    static constexpr ::qs_hooks::QsReductionOrder m1_shared_order() {
+        return qs_moeu_in_unwrap<typename Binding::in_t>::shared_t::kReductionOrder;
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        #pragma clang fp reassociate(off)
+        (void)p;
+        typedef typename qs_moeu_in_unwrap<typename Binding::in_t>::routed_t RoutedDecoder;
+        typedef typename qs_moeu_in_unwrap<typename Binding::in_t>::shared_t SharedDecoder;
+        typedef typename qs_moeu_store_unwrap<typename Binding::store_t>::mid_t MidEpilogue;
+
+        constexpr uint TOPK = 8u;
+        const uint k_dim = tnx_fc_moeu_s1_k;
+        const uint inter = tnx_fc_moeu_s1_inter;
+        const uint ns = tnx_fc_moeu_s1_ns;
+        const uint e_dim = tnx_fc_moeu_s1_e;
+
+        const uint tile_x = QS_BLOCK_IDX_X();
+        const uint slot = QS_BLOCK_IDX_Y();
+        const uint sgid = QS_HW_WARP_ID();
+        const uint lane = QS_HW_LANE_ID();
+        const bool is_shared = (slot >= TOPK);
+
+        const device bfloat* x_row = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
+
+        if constexpr (MidEpilogue::kNeedsRot) {
+            device float* sw_out = reinterpret_cast<device float*>(b.qs__op_sw_out);
+            const size_t dst_row_off = is_shared ? (size_t(TOPK) * size_t(inter)) : (size_t(slot) * size_t(inter));
+            const uint dim_lim = is_shared ? ns : inter;
+
+            if constexpr (RoutedDecoder::kPack == ::qs_moeu_detail::kPackHint8) {
+                // HINT8: TG = (32, 2, 1), 8 lanes/col -> 4 cols/SG = 8 cols/TG (`576 TGs` at INTER=512).
+                const uint row_in_sg = lane >> 3u;
+                const uint lane_in_row = lane & 7u;
+                const uint col = (tile_x << 3u) + (sgid << 2u) + row_in_sg;
+                if (col >= dim_lim) return;
+
+                if (is_shared) {
+                    float g_val = 0.0f, u_val = 0.0f;
+                    SharedDecoder::s1_gate_up_1tok(b, col, ns, k_dim, x_row, lane_in_row, g_val, u_val);
+                    if (lane_in_row == 0u) {
+                        sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
+                    }
+                } else {
+                    const uint exp_id = b.qs__op_inds[slot];
+                    if (exp_id >= e_dim) {
+                        if (lane_in_row == 0u) sw_out[dst_row_off + size_t(col)] = 0.0f;
+                        return;
+                    }
+                    float g_val = 0.0f, u_val = 0.0f;
+                    RoutedDecoder::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lane_in_row, g_val, u_val);
+                    if (lane_in_row == 0u) {
+                        sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
+                    }
+                }
+            } else {
+                // HINT4L: TG = (32, 2, 1), 32 lanes/col -> 1 `(gate, up)` pair/SG = 2 cols/TG (`2,304 TGs` at INTER=512).
+                const uint col = (tile_x << 1u) + sgid;
+                if (col >= dim_lim) return;
+
+                if (is_shared) {
+                    float g_val = 0.0f, u_val = 0.0f;
+                    SharedDecoder::s1_gate_up_1tok(b, col, ns, k_dim, x_row, lane, g_val, u_val);
+                    if (lane == 0u) {
+                        sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
+                    }
+                } else {
+                    const uint exp_id = b.qs__op_inds[slot];
+                    if (exp_id >= e_dim) {
+                        if (lane == 0u) sw_out[dst_row_off + size_t(col)] = 0.0f;
+                        return;
+                    }
+                    float g_val = 0.0f, u_val = 0.0f;
+                    RoutedDecoder::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lane, g_val, u_val);
+                    if (lane == 0u) {
+                        sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
+                    }
+                }
+            }
+        } else {
+            // oQ4e (`Bf16IdentityEpilogue`): `TG = (32, 2, 1)` (2 SGs x 2 cols/SG = 4 cols/TG -> 1,153 active TGs
+            // at INTER=512, matching `MlxAffineMoeDecodeGateUpCore`), 0 B SMEM, 0 barriers, folded `shared_expert_gate`!
+            device bfloat* act_out = reinterpret_cast<device bfloat*>(b.qs__op_act_out);
+            const uint max_n = (inter > ns) ? inter : ns;
+            const uint n_col_tiles = (max_n + 3u) >> 2u;
+            if (tile_x == n_col_tiles) {
+                // Dedicated folded `shared_expert_gate` (`[1, K]` Q8-G64 dot -> `gate_out[0]` bf16).
+                if (is_shared && sgid == 0u) {
+                    const float g_val = SharedDecoder::s1_gate_q8g64_1tok(b, k_dim, x_row, lane);
+                    if (lane == 0u) {
+                        reinterpret_cast<device bfloat*>(b.qs__op_gate_out)[0] = static_cast<bfloat>(g_val);
+                    }
+                }
+                return;
+            }
+            const uint col0 = (tile_x << 2u) + (sgid << 1u);
+            if (is_shared) {
+                if (col0 >= ns) return;
+                const metal::float4 res = SharedDecoder::s1_gate_up_2rows(b, col0, k_dim, x_row, lane);
+                if (lane == 0u) {
+                    device bfloat* yp = act_out + size_t(TOPK) * size_t(inter) + size_t(col0);
+                    yp[0] = ::qs_moeu_detail::CommonMath::swiglu_bf16_mlx(res.x, res.z);
+                    yp[1] = ::qs_moeu_detail::CommonMath::swiglu_bf16_mlx(res.y, res.w);
+                }
+            } else {
+                if (col0 >= inter) return;
+                const uint exp_id = b.qs__op_inds[slot];
+                if (exp_id >= e_dim) {
+                    if (lane == 0u) {
+                        device bfloat* yp = act_out + size_t(slot) * size_t(inter) + size_t(col0);
+                        yp[0] = bfloat(0.0f);
+                        yp[1] = bfloat(0.0f);
+                    }
+                    return;
+                }
+                const metal::float4 res = RoutedDecoder::s1_gate_up_2rows(b, exp_id, col0, inter, k_dim, x_row, lane);
+                if (lane == 0u) {
+                    device bfloat* yp = act_out + size_t(slot) * size_t(inter) + size_t(col0);
+                    yp[0] = ::qs_moeu_detail::CommonMath::swiglu_bf16_mlx(res.x, res.z);
+                    yp[1] = ::qs_moeu_detail::CommonMath::swiglu_bf16_mlx(res.y, res.w);
+                }
+            }
+        }
+#else
+        (void)b;
+        (void)p;
+#endif
+    }
+};
+
+// =============================================================================
+// Core 1b: Register-Only SLC-Resident Mid-FWHT256 (`M = 1..8`, HINT8 & HINT4L)
+// =============================================================================
+// Grid: `(ceilDiv(max(INTER, NS), 256), M * 9, 1)`, TG: `(32, 1, 1)` (1 SG = 256 floats in regs).
+// ZERO SMEM (`0 B`), ZERO barriers, 0-ULP identical to `Fwht256RowCore` (`hint8_moe_swiglu_rot`).
+struct MoeUnifiedMidFwht256Core {
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() {
+        return 0u;
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        #pragma clang fp reassociate(off)
+        const uint inter = tnx_fc_moeu_mid_inter;
+        const uint ns = tnx_fc_moeu_mid_ns;
+        const uint m_rows = p.qs__op_m_rows;
+        const uint n_pairs = m_rows << 3u;
+        const uint g = QS_BLOCK_IDX_X();
+        const uint row = QS_BLOCK_IDX_Y();
+        const uint lane = QS_HW_LANE_ID();
+
+        const bool is_shared = (row >= n_pairs);
+        const uint dim = is_shared ? ns : inter;
+        const uint k0 = (g << 8u) + (lane << 3u);
+        if (k0 >= dim) return;
+
+        const size_t row_off = is_shared
+            ? (size_t(n_pairs) * size_t(inter) + size_t(row - n_pairs) * size_t(ns))
+            : (size_t(row) * size_t(inter));
+        const device float* src = reinterpret_cast<const device float*>(b.qs__op_sw_in) + row_off + size_t(k0);
+        const metal::float4 a0 = *reinterpret_cast<const device metal::float4*>(src);
+        const metal::float4 a1 = *reinterpret_cast<const device metal::float4*>(src + 4u);
+
+        device bfloat* act_out = reinterpret_cast<device bfloat*>(b.qs__op_act_out);
+        ::qs_hooks::Fwht256RotEpilogue::apply_and_store8_lut(
+            act_out,
+            row_off,
+            k0,
+            lane,
+            a0.x, a0.y, a0.z, a0.w,
+            a1.x, a1.y, a1.z, a1.w
+        );
+#else
+        (void)b;
+        (void)p;
+#endif
+    }
+};
+
+// =============================================================================
+// Core 2: Unified MoE Plain Decode Stage-2 Weighted Sum + Inline Shared (`M = 1`)
+// =============================================================================
+// - HINT8 : `TG = (32, 4, 1) = 128` (4 SGs x 4 cols = 16 cols/TG), `grid = (ceilDiv(H, 16), 1, 1)`, SMEM = 0 B
+// - HINT4L: `TG = (32, 8, 1) = 256` (8 SGs x 1 col  =  8 cols/TG), `grid = (ceilDiv(H, 8),  1, 1)`, SMEM = 1024 B
+// - oQ4e  : `TG = (32, 10, 1) = 320` (Warps 0..7 routed + Warps 8..9 2-warp K-split Q8-G128 shared),
+//           `grid = (ceilDiv(H, 2), 1, 1)`, SMEM = 800 B
+struct MoeUnifiedDecodeS2WsumCore {
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() {
+        return qs_moeu_in_unwrap<typename Binding::in_t>::routed_t::kDecodeS2SmemBytes;
+    }
+
+    template <typename Binding>
+    static constexpr ::qs_hooks::QsReductionOrder m1_routed_order() {
+        return qs_moeu_in_unwrap<typename Binding::in_t>::routed_t::kS2ReductionOrder;
+    }
+
+    template <typename Binding>
+    static constexpr ::qs_hooks::QsReductionOrder m1_shared_order() {
+        return qs_moeu_in_unwrap<typename Binding::in_t>::shared_t::kS2ReductionOrder;
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run_impl(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        #pragma clang fp reassociate(off)
+        (void)p;
+        typedef typename qs_moeu_in_unwrap<typename Binding::in_t>::routed_t RoutedDecoder;
+        typedef typename qs_moeu_in_unwrap<typename Binding::in_t>::shared_t SharedDecoder;
+
+        constexpr uint TOPK = 8u;
+        const uint h_dim = tnx_fc_moeu_s2_h;
+        const uint inter = tnx_fc_moeu_s2_inter;
+        const uint ns = tnx_fc_moeu_s2_ns;
+        const uint e_dim = tnx_fc_moeu_s2_e;
+
+        const uint sgid = QS_HW_WARP_ID();
+        const uint lane = QS_HW_LANE_ID();
+        const device bfloat* act_in = reinterpret_cast<const device bfloat*>(b.qs__op_act_in);
+        const device bfloat* scores = reinterpret_cast<const device bfloat*>(b.qs__op_scores);
+        const device bfloat* gate = reinterpret_cast<const device bfloat*>(b.qs__op_gate);
+        device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_out);
+
+        if constexpr (RoutedDecoder::kPack == ::qs_moeu_detail::kPackHint8) {
+            // HINT8: TG = 64 (2 SGs x 4 cols/SG = 8 cols/TG -> 256 TGs at H=2048), 64 B SMEM (`ex_tg` + `sc_tg`).
+            const uint tid = (sgid << 5u) + lane;
+            threadgroup uint* ex_tg = reinterpret_cast<threadgroup uint*>(smem);
+            threadgroup float* sc_tg = reinterpret_cast<threadgroup float*>(smem + 32u);
+            if (tid < TOPK) {
+                ex_tg[tid] = b.qs__op_inds[tid];
+                sc_tg[tid] = float(scores[tid]);
+            }
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            const uint row_in_sg = lane >> 3u;
+            const uint lane_in_row = lane & 7u;
+            const uint col = (QS_BLOCK_IDX_X() << 3u) + (sgid << 2u) + row_in_sg;
+            if (col >= h_dim) return;
+
+            float total = 0.0f;
+            for (uint s = 0u; s < TOPK; ++s) {
+                const uint exp_id = ex_tg[s];
+                if (exp_id >= e_dim) continue;
+                const float sc = sc_tg[s];
+                const float acc = RoutedDecoder::s2_routed_lane_acc(
+                    b, exp_id, col, h_dim, inter, act_in + size_t(s) * size_t(inter), lane_in_row
+                );
+                total = metal::fma(sc, acc, total);
+            }
+            total = ::qs_moeu_detail::CommonMath::reduce_xor8(total);
+
+            const float sh_tot = SharedDecoder::s2_shared_tot(
+                b, col, h_dim, ns, act_in + size_t(TOPK) * size_t(inter), lane_in_row
+            );
+            if (lane_in_row == 0u) {
+                const float sg_w = ::qs_moeu_detail::CommonMath::sigmoid_f32(float(gate[0]));
+                out[col] = bfloat(total + sg_w * float(bfloat(sh_tot)));
+            }
+        } else if constexpr (RoutedDecoder::kPack == ::qs_moeu_detail::kPackHint4l) {
+            // HINT4L: TG = 256 (8 SGs x 1 col/SG = 8 cols/TG, 32 lanes/col), 1088 B SMEM
+            // (`lut_tg[256]` + `ex_tg[8]` + `sc_tg[8]`, exact `Hint4lMoeDecodeS2WsumInlineSharedCore` layout).
+            const uint tid = (sgid << 5u) + lane;
+            threadgroup float* lut_tg = reinterpret_cast<threadgroup float*>(smem);
+            threadgroup uint* ex_tg = reinterpret_cast<threadgroup uint*>(smem + 1024u);
+            threadgroup float* sc_tg = reinterpret_cast<threadgroup float*>(smem + 1056u);
+            lut_tg[tid] = float(::qs_hint4_lut_g16[tid]);
+            if (tid < TOPK) {
+                ex_tg[tid] = b.qs__op_inds[tid];
+                sc_tg[tid] = float(scores[tid]);
+            }
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            const uint col = (QS_BLOCK_IDX_X() << 3u) + sgid;
+            if (col >= h_dim) return;
+            const uint half_sg = lane >> 4u;
+            const uint sub = lane & 15u;
+
+            const float sh_tot = SharedDecoder::s2_shared_tot(
+                b, col, h_dim, ns, act_in + size_t(TOPK) * size_t(inter), half_sg, sub
+            );
+
+            float tok_acc = 0.0f;
+            for (uint t = 0u; t < TOPK; ++t) {
+                const uint exp_id = ex_tg[t];
+                if (exp_id >= e_dim) continue;
+                const float w_score = sc_tg[t];
+                const float expert_acc = RoutedDecoder::s2_routed_lane_acc(
+                    b, exp_id, col, h_dim, inter, act_in + size_t(t) * size_t(inter), lut_tg, half_sg, sub
+                );
+                tok_acc = metal::fma(expert_acc, w_score, tok_acc);
+            }
+            const float total = metal::simd_sum(tok_acc);
+            if (lane == 0u) {
+                const float sg_w = ::qs_moeu_detail::CommonMath::sigmoid_f32(float(gate[0]));
+                out[col] = bfloat(metal::fma(float(bfloat(sh_tot)), sg_w, total));
+            }
+        } else {
+            // oQ4e: TG = 320 (10 SGs: Warps 0..7 routed Q4-G64, Warps 8..9 K-split Q8-G128 shared),
+            // RPS = 2 cols/TG, 800 B SMEM, 1 barrier, 0-ULP MLX `col_reduce_topk8` + `sigmoid_bf16`.
+            const uint out_row = QS_BLOCK_IDX_X() << 1u;
+            if (out_row >= h_dim) return;
+
+            threadgroup bfloat* part = reinterpret_cast<threadgroup bfloat*>(smem);
+            threadgroup float* sh_lo = reinterpret_cast<threadgroup float*>(smem + 32u);
+            threadgroup float* sh_hi0 = sh_lo + 64u;
+            threadgroup float* sh_hi1 = sh_hi0 + 64u;
+
+            if (sgid >= TOPK) {
+                const bool is_hi = (sgid == TOPK + 1u);
+                const uint n_passes = !is_hi ? 1u : ((ns == 512u) ? 1u : ((ns == 1024u) ? 2u : 0u));
+                const device bfloat* sh_act = act_in + size_t(TOPK) * size_t(inter);
+                for (uint pass = 0u; pass < n_passes; ++pass) {
+                    const uint k0 = !is_hi ? 0u : ((ns == 512u) ? 256u : (512u + (pass << 8u)));
+                    const uint k1 = !is_hi ? ((ns == 512u) ? 256u : ((ns == 1024u) ? 512u : ns)) : (k0 + 256u);
+                    threadgroup float* dst = !is_hi ? sh_lo : ((pass == 0u) ? sh_hi0 : sh_hi1);
+                    const metal::float2 sr = SharedDecoder::s2_down_2rows_range_lane(
+                        b, out_row, ns, k0, k1, sh_act, lane
+                    );
+                    dst[0u * 32u + lane] = sr.x;
+                    dst[1u * 32u + lane] = sr.y;
+                }
+            } else {
+                const uint exp_id = b.qs__op_inds[sgid];
+                metal::float2 rr = metal::float2(0.0f);
+                if (exp_id < e_dim) {
+                    rr = RoutedDecoder::s2_down_2rows(
+                        b, exp_id, out_row, h_dim, inter, act_in + size_t(sgid) * size_t(inter), lane
+                    );
+                }
+                if (lane == 0u) {
+                    part[sgid * 2u + 0u] = static_cast<bfloat>(rr.x);
+                    part[sgid * 2u + 1u] = static_cast<bfloat>(rr.y);
+                }
+            }
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            if (sgid == 0u) {
+                float sh_v0 = sh_lo[0u * 32u + lane];
+                float sh_v1 = sh_lo[1u * 32u + lane];
+                if (ns == 512u || ns == 1024u) {
+                    sh_v0 += sh_hi0[0u * 32u + lane];
+                    sh_v1 += sh_hi0[1u * 32u + lane];
+                    if (ns == 1024u) {
+                        sh_v0 += sh_hi1[0u * 32u + lane];
+                        sh_v1 += sh_hi1[1u * 32u + lane];
+                    }
+                }
+                const float sh_s0 = metal::simd_sum(sh_v0);
+                const float sh_s1 = metal::simd_sum(sh_v1);
+                if (lane < 2u) {
+                    const bfloat shared_val = (lane == 0u) ? static_cast<bfloat>(sh_s0) : static_cast<bfloat>(sh_s1);
+                    const bfloat acc = ::qs_moeu_detail::CommonMath::col_reduce_topk8_bf16(part, scores, lane);
+                    const bfloat sg = ::qs_moeu_detail::CommonMath::sigmoid_bf16(gate[0]);
+                    const bfloat sh = bfloat(float(sg) * float(shared_val));
+                    out[out_row + lane] = bfloat(float(acc) + float(sh));
+                }
+            }
+        }
+#else
+        (void)b;
+        (void)p;
+        (void)smem;
+#endif
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+        run_impl<Binding>(b, p, static_cast<QS_SHARED_PTR(qs_u8)>(nullptr) QS_METAL_MIN_PASS_ATTRS);
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem
+        QS_METAL_MIN_ATTRS
+    ) {
+        run_impl<Binding>(b, p, smem QS_METAL_MIN_PASS_ATTRS);
+    }
+};
+
+} // namespace qs_cores
+
+#endif // QS_MOE_UNIFIED_DECODE_CORE_QKH_HPP
