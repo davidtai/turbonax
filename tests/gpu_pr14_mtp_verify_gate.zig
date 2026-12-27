@@ -1066,8 +1066,8 @@ fn verifyScoreDecode(
                 .patch = .{
                     .name = "score_decode_relu_sign",
                     .site_class = .sign_or_scale,
-                    .needle = "return max(d, 0.0f);",
-                    .replacement = "return -max(d, 0.0f);",
+                    .needle = "return qs_relu_nan_f32(d);",
+                    .replacement = "return -qs_relu_nan_f32(d);",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 64 }},
             }};
@@ -1369,8 +1369,8 @@ fn verifyScoreDecode(
                 .patch = .{
                     .name = "score_decode_extra_relu_sign",
                     .site_class = .sign_or_scale,
-                    .needle = "total += max(0.0f, dh);",
-                    .replacement = "total -= max(0.0f, dh);",
+                    .needle = "total += qs_relu_nan_f32(dh);",
+                    .replacement = "total -= qs_relu_nan_f32(dh);",
                 },
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
             }};
