@@ -339,7 +339,8 @@ fn checkSmallMPair(
         }
     }.run;
     const parity = [_]harness.ParityBuffer{ harness.parityBuffer("q", q2.view), harness.parityBuffer("s", s2.view) };
-    _ = try harness.runStandardSpeedRow(allocator, g, ctx, label, &rc, encOld, encNew, &parity, .{});
+    const gate_cfg: harness.GateConfig = if (m <= 16) .{ .min_cb_ns = 3_000_000.0, .rounds = 9, .max_noise_retries = 4 } else .{};
+    _ = try harness.runStandardSpeedRow(allocator, g, ctx, label, &rc, encOld, encNew, &parity, gate_cfg);
 }
 
 fn checkQuantPair(
@@ -556,7 +557,8 @@ fn checkRotPair(
         }
     }.run;
     const parity = [_]harness.ParityBuffer{harness.parityBuffer("x_rot", y2.view)};
-    _ = try harness.runStandardSpeedRow(allocator, g, ctx, label, &rc, encOld, encNew, &parity, .{});
+    const gate_cfg: harness.GateConfig = if (m <= 16) .{ .min_cb_ns = 3_000_000.0, .rounds = 9, .max_noise_retries = 4 } else .{};
+    _ = try harness.runStandardSpeedRow(allocator, g, ctx, label, &rc, encOld, encNew, &parity, gate_cfg);
 }
 
 fn runF3Mutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena) !void {
@@ -942,38 +944,32 @@ test "gpu-f3-quant-speed: Option-B caller-shape M5 Ultra speed gate" {
     defer arena.deinit();
     var gate: harness.SpeedGate = .{};
 
-    // DeepSeek (`ds41_hint8`) I8-H256-RF bf16: decode M=1, MTP verify M=4, prefill M=256/512
-    // across wo_b/trunk K=5120/8192/16384, Engram K=2048, and wo_a/Engram K=1280 (15 rows)
-    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m1_k5120", 1, 5120, 256, 0, 0, .bfloat16, null, 0x501, false, &gate);
-    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m4_k5120", 4, 5120, 256, 0, 0, .bfloat16, null, 0x502, false, &gate);
+    // DeepSeek (`ds41_hint8`) I8-H256-RF bf16 wide prefill (`pf_int8.zig` TRUNK_ROWS=1024 for K=5120/8192/16384;
+    // `deepseek_v41.zig` wide prompt prefill wo_a & Engram wkv_h8 for K=1280/2048; decode M=1/4 never calls quantizeI8 RF) (5 rows)
     try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m512_k5120", 512, 5120, 256, 0, 0, .bfloat16, null, 0x503, false, &gate);
-    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m1_k8192", 1, 8192, 256, 0, 0, .bfloat16, null, 0x504, false, &gate);
-    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m4_k8192", 4, 8192, 256, 0, 0, .bfloat16, null, 0x505, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m512_k8192", 512, 8192, 256, 0, 0, .bfloat16, null, 0x506, false, &gate);
-    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m1_k16384", 1, 16384, 256, 0, 0, .bfloat16, null, 0x507, false, &gate);
-    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m4_k16384", 4, 16384, 256, 0, 0, .bfloat16, null, 0x508, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m256_k16384", 256, 16384, 256, 0, 0, .bfloat16, null, 0x509, false, &gate);
-    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m1_k2048", 1, 2048, 256, 0, 0, .bfloat16, null, 0x50A, false, &gate);
-    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m4_k2048", 4, 2048, 256, 0, 0, .bfloat16, null, 0x50B, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m256_k2048", 256, 2048, 256, 0, 0, .bfloat16, null, 0x50C, false, &gate);
-    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m1_k1280", 1, 1280, 256, 0, 0, .bfloat16, null, 0x52C, false, &gate);
-    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m4_k1280", 4, 1280, 256, 0, 0, .bfloat16, null, 0x52D, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m512_k1280", 512, 1280, 256, 0, 0, .bfloat16, null, 0x50D, false, &gate);
 
-    // DeepSeek (`ds41_hint8`) B=256 non-2048 K & head.w f32 under served TNX_QUANT_FAST=1 (3 rows)
+    // Non-2048 B=256 prefill & head.w f32 under served TNX_QUANT_FAST=1 (qwen4 ple/moe K=1024, ds41 K=5120) (4 rows)
     try checkQuantPair(allocator, &ctx, &arena, "ds41_b256_generic_bf16_m64_k5120", 64, 5120, 256, 256, 0, .bfloat16, null, 0x50E, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "ds41_b256_fast_bf16_m512_k5120", 512, 5120, 256, 256, 1, .bfloat16, null, 0x50F, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_bf16_m512_k1024", 512, 1024, 256, 256, 1, .bfloat16, null, 0x534, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "ds41_head_b256_fast_f32_m4096_k5120", 4096, 5120, 256, 256, 1, .float32, null, 0x510, false, &gate);
 
-    // Qwen4 (`qwen4_hint8`) shapes under served TNX_QUANT_FAST=1 (19 rows)
+    // Qwen4 (`qwen4_hint8`) shapes under served TNX_QUANT_FAST=1 & MOE_QUANT_WITH_ROT=1
+    // (`hint8_moe.zig:4388` requires m > 16 for quantizeI8WithRot; DEC_MAX_M=512; M=1 never reaches quantizeI8WithRot) (21 rows)
     try checkSmallMPair(allocator, &ctx, &arena, "qwen4_smallm_b256_bf16_m16_k512", true, 16, 512, 0x511, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_r1_f32_m64_k2048", 64, 2048, 256, 256, 0, .float32, null, 0x512, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_f32_m512_k2048", 512, 2048, 256, 256, 1, .float32, null, 0x513, false, &gate);
-    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_r1_rot_bf16_bf16_m1_k2048", 1, 2048, 256, 256, 0, .bfloat16, .bfloat16, 0x514, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_r1_rot_bf16_bf16_m32_k2048", 32, 2048, 256, 256, 0, .bfloat16, .bfloat16, 0x514, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_r1_rot_bf16_bf16_m64_k2048", 64, 2048, 256, 256, 0, .bfloat16, .bfloat16, 0x515, false, &gate);
-    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_r1_rot_bf16_f32_m1_k2048", 1, 2048, 256, 256, 0, .bfloat16, .float32, 0x516, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_r1_rot_bf16_f32_m32_k2048", 32, 2048, 256, 256, 0, .bfloat16, .float32, 0x516, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_r1_rot_bf16_f32_m64_k2048", 64, 2048, 256, 256, 0, .bfloat16, .float32, 0x517, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_rot_bf16_bf16_m512_k2048", 512, 2048, 256, 256, 1, .bfloat16, .bfloat16, 0x535, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_rot_bf16_bf16_m2048_k2048", 2048, 2048, 256, 256, 1, .bfloat16, .bfloat16, 0x518, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_rot_bf16_f32_m512_k2048", 512, 2048, 256, 256, 1, .bfloat16, .float32, 0x536, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_rot_bf16_f32_m2048_k2048", 2048, 2048, 256, 256, 1, .bfloat16, .float32, 0x519, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "qwen4_rf_h256_rot_bf16_bf16_m64_k2048", 64, 2048, 256, 0, 0, .bfloat16, .bfloat16, 0x51A, false, &gate);
     try checkQuantPair(allocator, &ctx, &arena, "qwen4_rf_h256_rot_bf16_f32_m64_k2048", 64, 2048, 256, 0, 0, .bfloat16, .float32, 0x51B, false, &gate);
@@ -998,7 +994,64 @@ test "gpu-f3-quant-speed: Option-B caller-shape M5 Ultra speed gate" {
     try checkRotPair(allocator, &ctx, &arena, "inkling2_rot_h256_f16_f16_m16_k2304", 16, 2304, 256, .float16, .float16, 0x52A, &gate);
     try checkRotPair(allocator, &ctx, &arena, "inkling2_rot_h256_f32_f32_m16_k2304", 16, 2304, 256, .float32, .float32, 0x52B, &gate);
 
-    try gate.finish(47, "f3_quant_option_b");
+    try gate.finish(40, "f3_quant_option_b");
+    try harness.doneSpeedGate();
+    speed_done = true;
+}
+
+test "gpu-f3-quant-speed-changed: Option-B changed H=256 and noisy H=64 M5 Ultra re-gate" {
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(256 * 1024 * 1024);
+    defer arena.deinit();
+    var gate: harness.SpeedGate = .{};
+
+    // Changed H=256 F3 graphs (`QuantFwht256LutRuntimeKHook` + `QuantRowRfCore` active_nsg) (29 rows)
+    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m512_k5120", 512, 5120, 256, 0, 0, .bfloat16, null, 0x503, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m512_k8192", 512, 8192, 256, 0, 0, .bfloat16, null, 0x506, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m256_k16384", 256, 16384, 256, 0, 0, .bfloat16, null, 0x509, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m256_k2048", 256, 2048, 256, 0, 0, .bfloat16, null, 0x50C, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "ds41_rf_h256_bf16_m512_k1280", 512, 1280, 256, 0, 0, .bfloat16, null, 0x50D, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "ds41_b256_fast_bf16_m512_k5120", 512, 5120, 256, 256, 1, .bfloat16, null, 0x50F, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_bf16_m512_k1024", 512, 1024, 256, 256, 1, .bfloat16, null, 0x534, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "ds41_head_b256_fast_f32_m4096_k5120", 4096, 5120, 256, 256, 1, .float32, null, 0x510, false, &gate);
+    try checkSmallMPair(allocator, &ctx, &arena, "qwen4_smallm_b256_bf16_m16_k512", true, 16, 512, 0x511, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_r1_f32_m64_k2048", 64, 2048, 256, 256, 0, .float32, null, 0x512, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_f32_m512_k2048", 512, 2048, 256, 256, 1, .float32, null, 0x513, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_r1_rot_bf16_bf16_m32_k2048", 32, 2048, 256, 256, 0, .bfloat16, .bfloat16, 0x514, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_r1_rot_bf16_bf16_m64_k2048", 64, 2048, 256, 256, 0, .bfloat16, .bfloat16, 0x515, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_r1_rot_bf16_f32_m32_k2048", 32, 2048, 256, 256, 0, .bfloat16, .float32, 0x516, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_r1_rot_bf16_f32_m64_k2048", 64, 2048, 256, 256, 0, .bfloat16, .float32, 0x517, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_rot_bf16_bf16_m512_k2048", 512, 2048, 256, 256, 1, .bfloat16, .bfloat16, 0x535, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_rot_bf16_bf16_m2048_k2048", 2048, 2048, 256, 256, 1, .bfloat16, .bfloat16, 0x518, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_rot_bf16_f32_m512_k2048", 512, 2048, 256, 256, 1, .bfloat16, .float32, 0x536, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_b256_fast_rot_bf16_f32_m2048_k2048", 2048, 2048, 256, 256, 1, .bfloat16, .float32, 0x519, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_rf_h256_rot_bf16_bf16_m64_k2048", 64, 2048, 256, 0, 0, .bfloat16, .bfloat16, 0x51A, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_rf_h256_rot_bf16_f32_m64_k2048", 64, 2048, 256, 0, 0, .bfloat16, .float32, 0x51B, false, &gate);
+    try checkRotPair(allocator, &ctx, &arena, "qwen4_rot_h256_f16_bf16_m16_k2048", 16, 2048, 256, .float16, .bfloat16, 0x530, &gate);
+    try checkRotPair(allocator, &ctx, &arena, "qwen4_rot_h256_f16_f32_m16_k2048", 16, 2048, 256, .float16, .float32, 0x531, &gate);
+    try checkRotPair(allocator, &ctx, &arena, "qwen4_rot_h256_f32_bf16_m16_k2048", 16, 2048, 256, .float32, .bfloat16, 0x532, &gate);
+    try checkRotPair(allocator, &ctx, &arena, "qwen4_rot_h256_f32_f16_m16_k2048", 16, 2048, 256, .float32, .float16, 0x533, &gate);
+    try checkSmallMPair(allocator, &ctx, &arena, "inkling2_smallm_rf_bf16_m8_k2304", false, 8, 2304, 0x522, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "inkling2_rf_h256_f32_m256_k2304", 256, 2304, 256, 0, 0, .float32, null, 0x523, false, &gate);
+    try checkRotPair(allocator, &ctx, &arena, "inkling2_rot_h256_f16_f16_m16_k2304", 16, 2304, 256, .float16, .float16, 0x52A, &gate);
+    try checkRotPair(allocator, &ctx, &arena, "inkling2_rot_h256_f32_f32_m16_k2304", 16, 2304, 256, .float32, .float32, 0x52B, &gate);
+
+    // Changed QuantRowRfCore H=0/H=64 rows (`active_nsg` guard) (3 rows)
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_rf_r0_bf16_rr8_m64_k4096", 64, 4096, 0, 0, 0, .bfloat16, null, 0x51E, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "qwen4_rf_r0_f32_rr8_m256_k4096", 256, 4096, 0, 0, 0, .float32, null, 0x520, false, &gate);
+    try checkQuantPair(allocator, &ctx, &arena, "inkling2_rf_h64_f32_m512_k1152", 512, 1152, 64, 0, 0, .float32, null, 0x524, false, &gate);
+
+    // Previously noisy H=64 rows from 1095582b (unchanged kernel, -9.7% / -10.4% faster) (2 rows)
+    try checkRotPair(allocator, &ctx, &arena, "inkling2_rot_h64_f16_m16_k1152", 16, 1152, 64, .bfloat16, .float16, 0x526, &gate);
+    try checkRotPair(allocator, &ctx, &arena, "inkling2_rot_h64_f16_f16_m16_k1152", 16, 1152, 64, .float16, .float16, 0x528, &gate);
+
+    try gate.finish(34, "f3_quant_option_b_changed");
     try harness.doneSpeedGate();
     speed_done = true;
 }

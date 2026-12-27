@@ -55,6 +55,29 @@ QS_DEVICE QS_FORCEINLINE void apply_sign_mask8(
     v7 = as_type<float>(as_type<uint>(v7) ^ (((mask8 >> 7u) & 1u) << 31u));
 }
 
+/// Predicated IEEE-754 sign-bit flip (`fneg`) for F3 runtime-K LUT kernels: bit-identical to
+/// `apply_sign_mask8` on all finite, +/-0, Inf, and NaN inputs without 23 scalar shift/and/xor ops.
+QS_DEVICE QS_FORCEINLINE void apply_sign_mask8_neg(
+    uint mask8,
+    thread float& v0,
+    thread float& v1,
+    thread float& v2,
+    thread float& v3,
+    thread float& v4,
+    thread float& v5,
+    thread float& v6,
+    thread float& v7
+) {
+    if (mask8 & 1u) v0 = -v0;
+    if (mask8 & 2u) v1 = -v1;
+    if (mask8 & 4u) v2 = -v2;
+    if (mask8 & 8u) v3 = -v3;
+    if (mask8 & 16u) v4 = -v4;
+    if (mask8 & 32u) v5 = -v5;
+    if (mask8 & 64u) v6 = -v6;
+    if (mask8 & 128u) v7 = -v7;
+}
+
 template <int RR, int kFixedH = 0>
 QS_DEVICE QS_FORCEINLINE void butterfly_unscaled(
     thread float& v0,

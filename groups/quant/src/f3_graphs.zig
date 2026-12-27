@@ -295,12 +295,14 @@ fn makeF3Graph(
 }
 
 // ── Rotation Hooks ──
+pub const node_fwht256_lut_runtime_k = makeRotHookNode("quant_fwht256_lut_runtime_k_hook", "QuantFwht256LutRuntimeKHook");
 pub const node_fwht64_runtime_k = makeRotHookNode("quant_fwht64_runtime_k_hook", "QuantFwht64RuntimeKHook");
 pub const node_id_rr8_runtime_k = makeRotHookNode("quant_id_rr8_runtime_k_hook", "QuantIdentityRuntimeKHook");
 
 // ── Loader Chains ──
-pub const node_in_f16_fwht256_rt = makeLoaderNode("quant_f16_vec8_fwht256_rt_loader", "QuantF16Vec8Loader", VT_F16, &graphs.node_fwht256_runtime_k);
-pub const node_in_f32_fwht256_rt = makeLoaderNode("quant_f32_vec8_fwht256_rt_loader", "QuantF32Vec8Loader", VT_F32, &graphs.node_fwht256_runtime_k);
+pub const node_in_bf16_fwht256_lut_rt = makeLoaderNode("quant_bf16_vec8_fwht256_lut_rt_loader", "QuantBf16Vec8Loader", VT_BF16, &node_fwht256_lut_runtime_k);
+pub const node_in_f16_fwht256_rt = makeLoaderNode("quant_f16_vec8_fwht256_rt_loader", "QuantF16Vec8Loader", VT_F16, &node_fwht256_lut_runtime_k);
+pub const node_in_f32_fwht256_rt = makeLoaderNode("quant_f32_vec8_fwht256_rt_loader", "QuantF32Vec8Loader", VT_F32, &node_fwht256_lut_runtime_k);
 pub const node_in_bf16_id_rr8_rt = makeLoaderNode("quant_bf16_vec8_id_rt_loader", "QuantBf16Vec8Loader", VT_BF16, &node_id_rr8_runtime_k);
 pub const node_in_f32_id_rr8_rt = makeLoaderNode("quant_f32_vec8_id_rt_loader", "QuantF32Vec8Loader", VT_F32, &node_id_rr8_runtime_k);
 pub const node_in_bf16_fwht64_rt = makeLoaderNode("quant_bf16_vec2_fwht64_rt_loader", "QuantBf16Vec2Loader", VT_BF16, &node_fwht64_runtime_k);
@@ -318,25 +320,25 @@ pub const node_store_smallm_rf = makeQuantStoreNode("quant_smallm_rf_store", "Qu
 pub const F3QuantParams = params.HostParamsType(graph_quant_smallm_b256_generic_bf16.single);
 
 // ── 1. Small-M (2 graphs) ──
-pub const graph_quant_smallm_b256_generic_bf16 = makeF3Graph("quant_smallm_b256_generic_bf16", "QuantSmallMB256Core", "quant/quant_b256_core.qkh.hpp", 0, &graphs.node_in_bf16_runtime_k, &graphs.node_store_quant_rm, VT_I8);
-pub const graph_quant_smallm_rf_bf16 = makeF3Graph("quant_smallm_rf_bf16", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", SMALLM_RF_SMEM_BYTES, &graphs.node_in_bf16_runtime_k, &node_store_smallm_rf, VT_I8);
+pub const graph_quant_smallm_b256_generic_bf16 = makeF3Graph("quant_smallm_b256_generic_bf16", "QuantSmallMB256Core", "quant/quant_b256_core.qkh.hpp", 0, &node_in_bf16_fwht256_lut_rt, &graphs.node_store_quant_rm, VT_I8);
+pub const graph_quant_smallm_rf_bf16 = makeF3Graph("quant_smallm_rf_bf16", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", SMALLM_RF_SMEM_BYTES, &node_in_bf16_fwht256_lut_rt, &node_store_smallm_rf, VT_I8);
 
 // ── 2. General B=256 (9 graphs; H=256 bf16 fast_mode=0 routes to existing `quant_b256_generic_bf16`) ──
 pub const graph_quant_b256_r1_gen_f32 = makeF3Graph("quant_b256_r1_gen_f32", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", 0, &node_in_f32_fwht256_rt, &graphs.node_store_quant_bm, VT_I8);
-pub const graph_quant_b256_fast_gen_bf16 = makeF3Graph("quant_b256_fast_gen_bf16", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", 0, &graphs.node_in_bf16_runtime_k, &graphs.node_store_quant_bm, VT_I8);
+pub const graph_quant_b256_fast_gen_bf16 = makeF3Graph("quant_b256_fast_gen_bf16", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", 0, &node_in_bf16_fwht256_lut_rt, &graphs.node_store_quant_bm, VT_I8);
 pub const graph_quant_b256_fast_gen_f32 = makeF3Graph("quant_b256_fast_gen_f32", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", 0, &node_in_f32_fwht256_rt, &graphs.node_store_quant_bm, VT_I8);
-pub const graph_quant_b256_r1_rot_bf16_bf16 = makeF3Graph("quant_b256_r1_rot_bf16_bf16", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", 0, &graphs.node_in_bf16_runtime_k, &node_store_bm_rot_bf16, VT_I8);
-pub const graph_quant_b256_r1_rot_bf16_f32 = makeF3Graph("quant_b256_r1_rot_bf16_f32", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", 0, &graphs.node_in_bf16_runtime_k, &node_store_bm_rot_f32, VT_I8);
-pub const graph_quant_b256_fast_rot_bf16_bf16 = makeF3Graph("quant_b256_fast_rot_bf16_bf16", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", 0, &graphs.node_in_bf16_runtime_k, &node_store_bm_rot_bf16, VT_I8);
-pub const graph_quant_b256_fast_rot_bf16_f32 = makeF3Graph("quant_b256_fast_rot_bf16_f32", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", 0, &graphs.node_in_bf16_runtime_k, &node_store_bm_rot_f32, VT_I8);
+pub const graph_quant_b256_r1_rot_bf16_bf16 = makeF3Graph("quant_b256_r1_rot_bf16_bf16", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", 0, &node_in_bf16_fwht256_lut_rt, &node_store_bm_rot_bf16, VT_I8);
+pub const graph_quant_b256_r1_rot_bf16_f32 = makeF3Graph("quant_b256_r1_rot_bf16_f32", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", 0, &node_in_bf16_fwht256_lut_rt, &node_store_bm_rot_f32, VT_I8);
+pub const graph_quant_b256_fast_rot_bf16_bf16 = makeF3Graph("quant_b256_fast_rot_bf16_bf16", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", 0, &node_in_bf16_fwht256_lut_rt, &node_store_bm_rot_bf16, VT_I8);
+pub const graph_quant_b256_fast_rot_bf16_f32 = makeF3Graph("quant_b256_fast_rot_bf16_f32", "QuantB256FastCore", "quant/quant_b256_core.qkh.hpp", 0, &node_in_bf16_fwht256_lut_rt, &node_store_bm_rot_f32, VT_I8);
 pub const graph_quant_r0_b256_r1_bf16 = makeF3Graph("quant_r0_b256_r1_bf16", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", 0, &node_in_bf16_id_rr8_rt, &graphs.node_store_quant_bm, VT_I8);
 pub const graph_quant_r0_b256_r1_f32 = makeF3Graph("quant_r0_b256_r1_f32", "QuantB256R1Core", "quant/quant_b256_core.qkh.hpp", 0, &node_in_f32_id_rr8_rt, &graphs.node_store_quant_bm, VT_I8);
 
 // ── 3. General B=0 Row-Scaled RF (7 graphs) ──
-pub const graph_quant_rf_h256_bf16 = makeF3Graph("quant_rf_h256_bf16", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", ROW_RF_SMEM_BYTES, &graphs.node_in_bf16_runtime_k, &node_store_row_rf, VT_I8);
+pub const graph_quant_rf_h256_bf16 = makeF3Graph("quant_rf_h256_bf16", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", ROW_RF_SMEM_BYTES, &node_in_bf16_fwht256_lut_rt, &node_store_row_rf, VT_I8);
 pub const graph_quant_rf_h256_f32 = makeF3Graph("quant_rf_h256_f32", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", ROW_RF_SMEM_BYTES, &node_in_f32_fwht256_rt, &node_store_row_rf, VT_I8);
-pub const graph_quant_rf_h256_rot_bf16_bf16 = makeF3Graph("quant_rf_h256_rot_bf16_bf16", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", ROW_RF_SMEM_BYTES, &graphs.node_in_bf16_runtime_k, &node_store_row_rf_rot_bf16, VT_I8);
-pub const graph_quant_rf_h256_rot_bf16_f32 = makeF3Graph("quant_rf_h256_rot_bf16_f32", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", ROW_RF_SMEM_BYTES, &graphs.node_in_bf16_runtime_k, &node_store_row_rf_rot_f32, VT_I8);
+pub const graph_quant_rf_h256_rot_bf16_bf16 = makeF3Graph("quant_rf_h256_rot_bf16_bf16", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", ROW_RF_SMEM_BYTES, &node_in_bf16_fwht256_lut_rt, &node_store_row_rf_rot_bf16, VT_I8);
+pub const graph_quant_rf_h256_rot_bf16_f32 = makeF3Graph("quant_rf_h256_rot_bf16_f32", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", ROW_RF_SMEM_BYTES, &node_in_bf16_fwht256_lut_rt, &node_store_row_rf_rot_f32, VT_I8);
 pub const graph_quant_rf_h64_f32 = makeF3Graph("quant_rf_h64_f32", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", ROW_RF_SMEM_BYTES, &node_in_f32_fwht64_rt, &node_store_row_rf, VT_I8);
 pub const graph_quant_rf_r0_bf16_rr8 = makeF3Graph("quant_rf_r0_bf16_rr8", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", ROW_RF_SMEM_BYTES, &node_in_bf16_id_rr8_rt, &node_store_row_rf, VT_I8);
 pub const graph_quant_rf_r0_f32_rr8 = makeF3Graph("quant_rf_r0_f32_rr8", "QuantRowRfCore", "quant/quant_b256_core.qkh.hpp", ROW_RF_SMEM_BYTES, &node_in_f32_id_rr8_rt, &node_store_row_rf, VT_I8);

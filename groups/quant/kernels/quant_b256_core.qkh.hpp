@@ -506,14 +506,18 @@ struct QuantRowRfCore {
         });
 
         constexpr float kPostScale = (StoreT::kEmitRot || RotT::kHasRot == 0u) ? 1.0f : RotT::kInvSqrtH;
-        const float sg_max = (kPostScale == 1.0f) ? metal::simd_max(t) : (metal::simd_max(t) * kPostScale);
+        const qs_u32 active_nsg = (nseg < nsg) ? nseg : nsg;
         threadgroup float* red = reinterpret_cast<threadgroup float*>(tg_smem);
-        if (lane == 0u) red[sgi] = sg_max;
+        if (sgi < active_nsg) {
+            const float sg_max = (kPostScale == 1.0f) ? metal::simd_max(t) : (metal::simd_max(t) * kPostScale);
+            if (lane == 0u) red[sgi] = sg_max;
+        }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        if (sgi >= active_nsg) return;
 
         float a_row = 0.0f;
         quant_b256_detail::static_for<0u, kMaxNsg>([&](qs_u32 i) __attribute__((always_inline)) {
-            if (!kDynNsg || i < nsg) a_row = metal::max(a_row, red[i]);
+            if (i < active_nsg) a_row = metal::max(a_row, red[i]);
         });
         // QuantRowRfCore symmetric scale
         const ::qs_fwht::ScaleInv sc_row = ::qs_fwht::compute_quant_scale(a_row, FLOOR_S, kPostScale);
