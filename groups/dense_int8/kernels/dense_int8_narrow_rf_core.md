@@ -7,6 +7,16 @@ Composable Apple Metal 4.0 INT8xINT8 row-factor (RF) narrow NAX GEMM core portin
 Inkling 2 Mini launches in its served config (`16x64_sg4_bf16` and `32x64_sg4_bf16`,
 `M = 1..32`, `N % 64 == 0`, `K % 256 == 0`, `bf16` output).
 
+## Dataflow
+
+```mermaid
+flowchart LR
+    in["xq I8 [M, K], wq I8 [N, K]<br/>xs F32 [M], ws F32 [N]"] --> L["DenseNarrowRf{16x64,32x64}Sg4Loader"]
+    L --> C["DenseInt8NarrowRfCore<br/>NAX matmul2d (i8 x i8 -> i32)<br/>BM=16: 4-SG K-split + SMEM reduce<br/>BM=32: coop 4-SG, 0 B SMEM"]
+    C --> S["DenseNarrowRfBf16Store<br/>(float(c) * xs) * ws -> BF16"]
+    S --> out["y BF16 [M, N]"]
+```
+
 ## Architecture & Hooks
 
 - **Core:** `qs_cores::DenseInt8NarrowRfCore`

@@ -1,0 +1,52 @@
+# `qsa_pool_k_prep_with_tail_core.qkh.hpp`
+
+Single-dispatch fused key-pooling, RMSNorm, partial RoPE, and in-place rolling-tail update for Qwen 4 Sparse Attention (QSA) indexer keys.
+
+## Overview
+
+- **Core**: `QsaPoolKPrepWithTailCore`
+- **Hooks**: `QsaPoolKPrepWithTailLoader`, `QsaPoolKPrepWithTailStore`
+- **Graphs** (`groups/qsa/src/unified_graphs.zig`):
+  - `qsa_pool_k_prep_with_tail_bf16`
+- **Dispatch** (`groups/qsa/src/qsa_unified.zig`): `encodePoolKPrepWithTail` (`POOL_K_PREP_WITH_TAIL_CONTRACT`)
+- **Numeric invariants**: `mlx_safe`, 0 private stack allocas, 0 bytes SMEM, 0 threadgroup barriers.
+- **Wave fusion**: Fuses 3 waves (`concatAxis2` of old tail + new `k_raw`, `PoolKPrepCore`, and `copyStrided` tail update) into one launch. Race-free in-place update on `raw_tail`: only TG `0` reads the previous `raw_tail[0..t_len)`, writes pooled block `0` (if `n_blocks > 0`), and overwrites `raw_tail[0..rem)` with the new remainder.
+
+## Dataflow
+
+```mermaid
+flowchart LR
+    tail_in["raw_tail BF16 [>= ratio-1, 128] (RW)"] --> L["QsaPoolKPrepWithTailLoader"]
+    kraw["k_raw BF16 [k_commit, 128] (RO)"] --> L
+    nw["norm_w BF16 [128] (RO)"] --> L
+    L --> C["QsaPoolKPrepWithTailCore<br/>Grid (max(1, n_blocks), 1, 1), TG (32, 1, 1)<br/>SMEM 0 B, 0 barriers"]
+    C --> S["QsaPoolKPrepWithTailStore"]
+    S --> kpool["k_pool BF16 [>= nb_cached + n_blocks, 128] (RW)"]
+    S --> tail_out["raw_tail[0..rem) updated in-place by TG 0"]
+```
+
+## Contract & ABI
+
+### Buffers & Params
+
+| Slot | Name | Type / Shape | Access | Role |
+|---:|---|---|---|---|
+| 0 | `raw_tail` | `bfloat [>= ratio-1, 128]` | RW | Previous unpooled remainder on input; updated remainder `[0..rem)` on output (TG 0 only) |
+| 1 | `k_raw` | `bfloat [k_commit, 128]` | RO | Newly committed raw indexer keys |
+| 2 | `norm_w` | `bfloat [128]` | RO | Indexer K RMSNorm weight |
+| 3 | `k_pool` | `bfloat [>= nb_cached + n_blocks, 128]` | RW | Pooled, normalized, RoPE-rotated indexer K cache |
+| 4 | `params` | `PoolKPrepWithTailParams` (`32 B`) | RO | `{ t_len, k_commit, n_blocks, rem, nb_cached, pos_base, eps_bits, log2_base_bits }` |
+
+### Function Constants
+
+| Slot | Name | Domain / Role |
+|---:|---|---|
+| 0 | `tnx_fc_qsa_pk_ratio` | Pooling ratio (block size) |
+| 1 | `tnx_fc_qsa_pk_rope_dims` | `0`, `64`, or `128` — partial RoPE dimensions |
+
+- **Launch geometry**: `grid = (max(1, n_blocks), 1, 1)`, `tg = (32, 1, 1)` (1 simdgroup), `SMEM = 0 B`.
+
+## Verification
+
+- Contract, edge-case (`n_blocks == 0`, tail rollover), and dispatch tests in `groups/qsa/src/qsa_unified.zig`.
+- Bit-exact GPU parity against the unfused 3-wave reference in `gpu-qsa-unified-parity`.

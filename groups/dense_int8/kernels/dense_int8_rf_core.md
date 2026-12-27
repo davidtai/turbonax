@@ -2,6 +2,17 @@
 
 Unified Apple Metal 4.0 row-factor (RF) INT8 and BF16 NAX GEMM core covering `src/kernels/gemm.metal` MODE 0 (whole-K `matmul2d`) and MODE 1 (`BK=64` slice loop), with compile-time Metal function constants (`k`, `n`, `swz`, `order2d`, `split`, `mode` at indices `100..104, 111`; `no_dead_tg` is dropped since no served engine or plugin sets it).
 
+## Dataflow
+
+```mermaid
+flowchart LR
+    in["A (I8 or BF16), B (I8 or BF16)<br/>+ optional xs/ws F32 scales<br/>FCs: k, n, swz, order2d, split, mode"] --> C["DenseInt8RfGemmCore<br/>MODE 0 whole-K or MODE 1 BK=64 loop<br/>NAX matmul2d (24 INT8 unsplit / 3 INT8 split-K / 3 BF16 router)"]
+    C --> S1["Plain Store (kStoreKind=0)<br/>bf16 / f16 / f32 scaled output"]
+    C --> S2["Split-K Store (kStoreKind=2)<br/>raw i32 or f32 partials"]
+    S1 --> y1["y [M, N]"]
+    S2 --> y2["partials [split, M, N]"]
+```
+
 ## Composition
 
 - `DenseInt8RfGemmCore::run`: inline signed 1D threadgroup-index decoder matching `src/kernels/gemm.metal` (`per_slice`/`ks`/`t` hoisted into the AGX constant program, no out-param helper overhead) with integer-only `rf_imin` (`metal::min` -> `@air.min.s.i32`), keeping `DenseInt8FoldCore` AIR unchanged.

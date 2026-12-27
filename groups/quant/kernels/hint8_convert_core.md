@@ -4,6 +4,19 @@
 
 Single-pass GPU converters from packed 4-bit or 8-bit model weights into HINT8 (`I8-H<H>-B<H>F` block-scaled or `I8-H<H>-RF` full-row-scaled, `H in {64, 128, 256}`) without materializing a dequantized copy in device memory. Replaces v1 `src/w8a8/hint8_convert_bank.metal` (3D MoE expert banks `[E, N, K]`) and `src/w8a8/hint8_convert_linear.metal` (2D linears `[N, K]`) with composable KGDAG map cores and swappable dequant loaders.
 
+## Dataflow
+
+```mermaid
+flowchart LR
+    in["Packed weights + scales (+ optional bias)<br/>NVFP4 / MXFP8 / Affine8-BF16 / Affine8-F16"] --> L["Convert{Nvfp4,Mxfp8,Affine8Bf16,Affine8F16}H{64,128,256}Loader<br/>inline dequant + sign-flip + FWHT-H"]
+    L --> B["Hint8ConvertBlockCore<br/>0 B SMEM, 0 barriers"]
+    L --> R["Hint8ConvertRowCore<br/>32 B SMEM, K up to 65536"]
+    B --> SB["ConvertBlockStore"]
+    R --> SR["ConvertRowStore"]
+    SB --> ob["q I8 [rows, K], s F32 [K/H, rows]"]
+    SR --> orow["q I8 [rows, K], s F32 [rows]"]
+```
+
 ## Composition
 
 - **Cores** (`groups/quant/kernels/hint8_convert_core.qkh.hpp`):

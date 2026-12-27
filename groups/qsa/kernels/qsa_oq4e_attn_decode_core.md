@@ -4,7 +4,19 @@ Composable Metal 4.0 KGDAG core for oQ4e full-attention decode Q/K prep (`HQ = 1
 
 - `AttnOq4ePrepQkCore` (`qsa_oq4e_prep_qk_bf16`): fused Q/K RMSNorm (F32 `1 + w` scale), MRoPE (`ROT = 64`), persistent KV-cache K/V append, and exact BF16 `sigmoid(gate)`.
 
-Dense SDPA chains/combine and unrotated gate-mul are served by the unified cores in `qsa_dense_sdpa_unified_core.qkh.hpp` and `qsa_attn_gate_epilogue_unified_core.qkh.hpp`.
+Dense SDPA chains/combine and unrotated gate-mul are served by the unified cores in `qsa_dense_sdpa_unified_core.qkh.hpp` and `qsa_merge_gate_unified_core.qkh.hpp`.
+
+## Dataflow
+
+```mermaid
+flowchart LR
+    in["q_proj, k_proj, v_proj (BF16)<br/>q_scale, k_scale (BF16), inv_freq (F32)"] --> L["AttnOq4ePrepQkLoader"]
+    L --> C["AttnOq4ePrepQkCore<br/>F32 (1 + w) Q/K RMSNorm + MRoPE (ROT=64)<br/>exact BF16 sigmoid(gate)"]
+    C --> S["AttnOq4ePrepQkStore"]
+    S --> q["queries BF16 [1, 16, M, 256]"]
+    S --> kv["kv_k_cache / kv_v_cache [1, 2, kv_max_seq, 256]"]
+    S --> g["gate_sig BF16 [M, 4096]"]
+```
 
 ## Exactness
 
