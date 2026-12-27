@@ -302,12 +302,12 @@ test "gpu-f5b-parity: 1. STEP 15 Q2-G64 Pass1 NAX (6 graphs incl. M128_BN64 M=65
         defer c1.deinit(alloc);
         try runOne(&ctx, dispatchV1, .{ &ctx, c1, &v1_ins, v1_outs, [3]u32{ ntgs * 128, 1, 1 }, [3]u32{ 128, 1, 1 } });
 
-        const sp: pd.LmhS15Spec = .{ .vocab = V, .top_k_p1 = c.tk_p1, .need_lse = c.need_lse, .has_mask = c.has_mask, .softcap = c.softcap, .settings = c.settings };
+        const sp: pd.LmhS15Spec = .{ .vocab = V, .top_k_p1 = c.tk_p1, .need_lse = c.need_lse, .has_mask = c.has_mask, .softcap = c.softcap };
         try runOne(&ctx, struct {
-            fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS15Spec, xr: qs.Tensor, q2: qs.Tensor, s2: qs.Tensor, b2: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor) !void {
-                _ = try pd.encodeLmhS15(cx.dev, &cx.pipelines, enc, s, xr, q2, s2, b2, mk, ov, oi, om, os);
+            fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, xr: qs.Tensor, q2: qs.Tensor, s2: qs.Tensor, b2: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor) !void {
+                _ = try pd.encodeLmhS15WithSettings(cx.dev, &cx.pipelines, enc, s, cfg_s, xr, q2, s2, b2, mk, ov, oi, om, os);
             }
-        }.f, .{ &ctx, sp, x_rot, wq2, ws2, wb2, mask, v2_ov, v2_oi, v2_om, v2_os });
+        }.f, .{ &ctx, sp, c.settings, x_rot, wq2, ws2, wb2, mask, v2_ov, v2_oi, v2_om, v2_os });
         try expectBytesExact(c.label, v1_ov, v2_ov);
         try expectBytesExact(c.label, v1_oi, v2_oi);
         if (c.need_lse) {
@@ -424,13 +424,21 @@ test "gpu-f5b-parity: 2. STEP 15 Q2-G64 Pass1 SIMT GEMV (4 graphs incl. DeepSeek
             .need_lse = c.need_lse,
             .has_mask = c.has_mask,
             .out_dt = c.out_dt,
-            .settings = simt_cfg,
         };
-        try runOne(&ctx, struct {
-            fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS15Spec, xr: qs.Tensor, q2: qs.Tensor, s2: qs.Tensor, b2: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor) !void {
-                _ = try pd.encodeLmhS15(cx.dev, &cx.pipelines, enc, s, xr, q2, s2, b2, mk, ov, oi, om, os);
-            }
-        }.f, .{ &ctx, sp, x_rot, wq2, ws2, wb2, mask, v2_ov, v2_oi, v2_om, v2_os });
+        if (c.m == 1 and c.k == 512 and c.tk_p1 == 1 and !c.need_lse) {
+            // Also exercise public `encodeLmhS15` (loads settings internally via `rules.loadLmhSettings`)
+            try runOne(&ctx, struct {
+                fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS15Spec, xr: qs.Tensor, q2: qs.Tensor, s2: qs.Tensor, b2: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor) !void {
+                    _ = try pd.encodeLmhS15(cx.dev, &cx.pipelines, enc, s, xr, q2, s2, b2, mk, ov, oi, om, os);
+                }
+            }.f, .{ &ctx, sp, x_rot, wq2, ws2, wb2, mask, v2_ov, v2_oi, v2_om, v2_os });
+        } else {
+            try runOne(&ctx, struct {
+                fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, xr: qs.Tensor, q2: qs.Tensor, s2: qs.Tensor, b2: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor) !void {
+                    _ = try pd.encodeLmhS15WithSettings(cx.dev, &cx.pipelines, enc, s, cfg_s, xr, q2, s2, b2, mk, ov, oi, om, os);
+                }
+            }.f, .{ &ctx, sp, simt_cfg, x_rot, wq2, ws2, wb2, mask, v2_ov, v2_oi, v2_om, v2_os });
+        }
         try expectBytesExact(c.label, v1_ov, v2_ov);
         try expectBytesExact(c.label, v1_oi, v2_oi);
         if (c.need_lse) {
@@ -547,13 +555,22 @@ test "gpu-f5b-parity: 3. STEP 17 Q2-G64 Pass2 Rerank (3 graphs incl. K_LOC=8 & D
             .return_topk = c.ret_tk,
             .out_dt = c.out_dt,
             .softcap = c.softcap,
-            .settings = .{ .q2_pass2_greedy_k = @intCast(c.rerank_k) },
         };
-        try runOne(&ctx, struct {
-            fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS17Spec, xr: qs.Tensor, wq_: qs.Tensor, ws_: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, ids: qs.Tensor, lps: ?qs.Tensor) !void {
-                _ = try pd.encodeLmhS17(cx.dev, &cx.pipelines, enc, s, xr, wq_, ws_, ov, oi, om, os, ids, lps);
-            }
-        }.f, .{ &ctx, sp17, x_rot, wq, ws, out_v, out_i, out_max, out_sum, v2_ids, v2_lps });
+        const s17_cfg: rules.LmhSettings = .{ .q2_pass2_greedy_k = @intCast(c.rerank_k) };
+        if (c.need_lse) {
+            // Also exercise public `encodeLmhS17` (loads settings internally; topk+lse ignores greedy_k)
+            try runOne(&ctx, struct {
+                fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS17Spec, xr: qs.Tensor, wq_: qs.Tensor, ws_: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, ids: qs.Tensor, lps: ?qs.Tensor) !void {
+                    _ = try pd.encodeLmhS17(cx.dev, &cx.pipelines, enc, s, xr, wq_, ws_, ov, oi, om, os, ids, lps);
+                }
+            }.f, .{ &ctx, sp17, x_rot, wq, ws, out_v, out_i, out_max, out_sum, v2_ids, v2_lps });
+        } else {
+            try runOne(&ctx, struct {
+                fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS17Spec, cfg_s: rules.LmhSettings, xr: qs.Tensor, wq_: qs.Tensor, ws_: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, ids: qs.Tensor, lps: ?qs.Tensor) !void {
+                    _ = try pd.encodeLmhS17WithSettings(cx.dev, &cx.pipelines, enc, s, cfg_s, xr, wq_, ws_, ov, oi, om, os, ids, lps);
+                }
+            }.f, .{ &ctx, sp17, s17_cfg, x_rot, wq, ws, out_v, out_i, out_max, out_sum, v2_ids, v2_lps });
+        }
         try expectBytesExact(c.label, v1_ids, v2_ids);
         if (eff_tk) try expectBytesExact(c.label, v1_lps.?, v2_lps.?);
     }
@@ -601,7 +618,7 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         var enc = try cb.beginCompute();
         try std.testing.expectError(
             error.FnConstParamMismatch,
-            pd.encodeLmhS17WithPso(&enc, bad_pso, .{ .vocab = 128, .top_k_p1 = 4 }, xr, wq, ws, ov, oi, null, null, ids, null),
+            pd.encodeLmhS17WithPsoSettings(&enc, bad_pso, .{ .vocab = 128, .top_k_p1 = 4 }, .{}, xr, wq, ws, ov, oi, null, null, ids, null),
         );
         enc.end();
         _ = try cb.commitAndWait();
@@ -623,12 +640,13 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         fillU8Rand(q2, 501);
         fillPosF16Rand(s2, 502, 0.05);
         fillF16Rand(b2, 503, 0.05);
-        const sp: pd.LmhS15Spec = .{ .vocab = 256, .top_k_p1 = 1, .settings = .{ .q2_wide_nax_smallm = true } };
+        const sp: pd.LmhS15Spec = .{ .vocab = 256, .top_k_p1 = 1 };
+        const m1_cfg: rules.LmhSettings = .{ .q2_wide_nax_smallm = true };
         try runOne(&ctx, struct {
-            fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS15Spec, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
-                _ = try pd.encodeLmhS15(cx.dev, &cx.pipelines, enc, s, a, b, c, d, m, ov, oi, null, null);
+            fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
+                _ = try pd.encodeLmhS15WithSettings(cx.dev, &cx.pipelines, enc, s, cfg_s, a, b, c, d, m, ov, oi, null, null);
             }
-        }.f, .{ &ctx, sp, xr, q2, s2, b2, mk, good_v, good_i });
+        }.f, .{ &ctx, sp, m1_cfg, xr, q2, s2, b2, mk, good_v, good_i });
 
         var fc: qs.FnConstants = .none;
         try fc.putUint32(206, 512);
@@ -640,10 +658,10 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         try fc.putUint32(224, 1);
         const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S15_BUNDLES[0], &fc, "if (cval > best_v || (cval == best_v && col_n < best_i))", "if (cval < best_v || (cval == best_v && col_n < best_i))");
         try runOne(&ctx, struct {
-            fn f(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS15Spec, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
-                _ = try pd.encodeLmhS15WithPso(enc, pso, s, a, b, c, d, m, ov, oi, null, null);
+            fn f(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
+                _ = try pd.encodeLmhS15WithPsoSettings(enc, pso, s, cfg_s, a, b, c, d, m, ov, oi, null, null);
             }
-        }.f, .{ mpso, sp, xr, q2, s2, b2, mk, mut_v, mut_i });
+        }.f, .{ mpso, sp, m1_cfg, xr, q2, s2, b2, mk, mut_v, mut_i });
         try std.testing.expect(bytesDiffer(good_v, mut_v) or bytesDiffer(good_i, mut_i));
     }
 
@@ -663,12 +681,13 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         fillU8Rand(q2, 511);
         fillPosF16Rand(s2, 512, 0.05);
         fillF16Rand(b2, 513, 0.05);
-        const sp: pd.LmhS15Spec = .{ .vocab = 256, .top_k_p1 = 1, .settings = .{ .q2_wide_nax_m128_bn64 = true } };
+        const sp: pd.LmhS15Spec = .{ .vocab = 256, .top_k_p1 = 1 };
+        const m2_cfg: rules.LmhSettings = .{ .q2_wide_nax_m128_bn64 = true };
         try runOne(&ctx, struct {
-            fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS15Spec, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
-                _ = try pd.encodeLmhS15(cx.dev, &cx.pipelines, enc, s, a, b, c, d, m, ov, oi, null, null);
+            fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
+                _ = try pd.encodeLmhS15WithSettings(cx.dev, &cx.pipelines, enc, s, cfg_s, a, b, c, d, m, ov, oi, null, null);
             }
-        }.f, .{ &ctx, sp, xr, q2, s2, b2, mk, good_v, good_i });
+        }.f, .{ &ctx, sp, m2_cfg, xr, q2, s2, b2, mk, good_v, good_i });
 
         var fc: qs.FnConstants = .none;
         try fc.putUint32(206, 512);
@@ -680,10 +699,10 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         try fc.putUint32(224, 1);
         const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S15_BUNDLES[2], &fc, "if (cval > best_v || (cval == best_v && col_n < best_i))", "if (cval < best_v || (cval == best_v && col_n < best_i))");
         try runOne(&ctx, struct {
-            fn f(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS15Spec, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
-                _ = try pd.encodeLmhS15WithPso(enc, pso, s, a, b, c, d, m, ov, oi, null, null);
+            fn f(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
+                _ = try pd.encodeLmhS15WithPsoSettings(enc, pso, s, cfg_s, a, b, c, d, m, ov, oi, null, null);
             }
-        }.f, .{ mpso, sp, xr, q2, s2, b2, mk, mut_v, mut_i });
+        }.f, .{ mpso, sp, m2_cfg, xr, q2, s2, b2, mk, mut_v, mut_i });
         try std.testing.expect(bytesDiffer(good_v, mut_v) or bytesDiffer(good_i, mut_i));
     }
 
@@ -703,12 +722,13 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         fillU8Rand(q2, 521);
         fillPosF16Rand(s2, 522, 0.05);
         fillF16Rand(b2, 523, 0.05);
-        const sp: pd.LmhS15Spec = .{ .vocab = 256, .top_k_p1 = 4, .settings = .{ .nax_available = false } };
+        const sp: pd.LmhS15Spec = .{ .vocab = 256, .top_k_p1 = 4 };
+        const m3_cfg: rules.LmhSettings = .{ .nax_available = false };
         try runOne(&ctx, struct {
-            fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS15Spec, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
-                _ = try pd.encodeLmhS15(cx.dev, &cx.pipelines, enc, s, a, b, c, d, m, ov, oi, null, null);
+            fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
+                _ = try pd.encodeLmhS15WithSettings(cx.dev, &cx.pipelines, enc, s, cfg_s, a, b, c, d, m, ov, oi, null, null);
             }
-        }.f, .{ &ctx, sp, xr, q2, s2, b2, mk, good_v, good_i });
+        }.f, .{ &ctx, sp, m3_cfg, xr, q2, s2, b2, mk, good_v, good_i });
 
         var fc: qs.FnConstants = .none;
         try fc.putUint32(206, 512);
@@ -721,10 +741,10 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         try fc.putUint32(224, 0);
         const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S15_BUNDLES[8], &fc, "acc.template at<ml>() = fma(d, qs_f, fma(sx, qb_f, acc.template at<ml>()));", "acc.template at<ml>() = fma(-d, qs_f, fma(sx, qb_f, acc.template at<ml>()));");
         try runOne(&ctx, struct {
-            fn f(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS15Spec, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
-                _ = try pd.encodeLmhS15WithPso(enc, pso, s, a, b, c, d, m, ov, oi, null, null);
+            fn f(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
+                _ = try pd.encodeLmhS15WithPsoSettings(enc, pso, s, cfg_s, a, b, c, d, m, ov, oi, null, null);
             }
-        }.f, .{ mpso, sp, xr, q2, s2, b2, mk, mut_v, mut_i });
+        }.f, .{ mpso, sp, m3_cfg, xr, q2, s2, b2, mk, mut_v, mut_i });
         try std.testing.expect(bytesDiffer(good_v, mut_v) or bytesDiffer(good_i, mut_i));
     }
 
@@ -767,10 +787,10 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         try fc.putUint32(223, 4);
         const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S17_BUNDLES[2], &fc, "b.qs__op_top_lps[out_at] = (best > -INFINITY && h8_max > -INFINITY) ? (best - lse) : -INFINITY;", "b.qs__op_top_lps[out_at] = (best > -INFINITY && h8_max > -INFINITY) ? (best + lse) : -INFINITY;");
         try runOne(&ctx, struct {
-            fn f(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS17Spec, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, e: qs.Tensor, om_: qs.Tensor, os_: qs.Tensor, ids: qs.Tensor, lps: qs.Tensor) !void {
-                _ = try pd.encodeLmhS17WithPso(enc, pso, s, a, b, c, d, e, om_, os_, ids, lps);
+            fn f(enc: *qs.Encoder, dev: qs.Device, pso: qs.Pipeline, s: pd.LmhS17Spec, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, e: qs.Tensor, om_: qs.Tensor, os_: qs.Tensor, ids: qs.Tensor, lps: qs.Tensor) !void {
+                _ = try pd.encodeLmhS17WithPso(dev, enc, pso, s, a, b, c, d, e, om_, os_, ids, lps);
             }
-        }.f, .{ mpso, sp, xr, wq, ws, ov, oi, om, os, mut_id, mut_lp });
+        }.f, .{ ctx.dev, mpso, sp, xr, wq, ws, ov, oi, om, os, mut_id, mut_lp });
         try std.testing.expect(bytesDiffer(good_lp, mut_lp));
     }
 }
@@ -839,9 +859,9 @@ test "gpu-f5b-abba: 5. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSe
         const v1_outs: []const qs.Tensor = if (row.need_lse) &outs4 else &outs2;
         var c1 = try compileV1(alloc, &ctx, row.label, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, if (row.need_lse) &onames4 else &onames2, hdr, v1_hint8_decode, &ins, v1_outs, &targs);
         defer c1.deinit(alloc);
-        const sp: pd.LmhS15Spec = .{ .vocab = V_Q4, .top_k_p1 = tk_p1, .need_lse = row.need_lse, .settings = row.settings };
-        const Ctx = struct { ctx: *qs.Context, c1: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: pd.LmhS15Spec, xr: qs.Tensor, q2: qs.Tensor, s2: qs.Tensor, b2: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
-        const rctx = Ctx{ .ctx = &ctx, .c1 = c1, .ins = &ins, .outs = v1_outs, .grid = .{ ntgs * 128, 1, 1 }, .sp = sp, .xr = xr, .q2 = q2, .s2 = s2, .b2 = b2, .mk = mk, .ov = ov, .oi = oi, .om = om, .os = os };
+        const sp: pd.LmhS15Spec = .{ .vocab = V_Q4, .top_k_p1 = tk_p1, .need_lse = row.need_lse };
+        const Ctx = struct { ctx: *qs.Context, c1: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: pd.LmhS15Spec, settings: rules.LmhSettings, xr: qs.Tensor, q2: qs.Tensor, s2: qs.Tensor, b2: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor };
+        const rctx = Ctx{ .ctx = &ctx, .c1 = c1, .ins = &ins, .outs = v1_outs, .grid = .{ ntgs * 128, 1, 1 }, .sp = sp, .settings = row.settings, .xr = xr, .q2 = q2, .s2 = s2, .b2 = b2, .mk = mk, .ov = ov, .oi = oi, .om = om, .os = os };
         const pbufs2 = [_]harness.ParityBuffer{ harness.parityBuffer("ov", ov), harness.parityBuffer("oi", oi) };
         const pbufs4 = [_]harness.ParityBuffer{ harness.parityBuffer("ov", ov), harness.parityBuffer("oi", oi), harness.parityBuffer("om", om orelse ov), harness.parityBuffer("os", os orelse ov) };
         _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row.label, rctx, struct {
@@ -850,7 +870,7 @@ test "gpu-f5b-abba: 5. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSe
             }
         }.f, struct {
             fn f(a: Ctx, enc: *qs.Encoder) !void {
-                _ = try pd.encodeLmhS15(a.ctx.dev, &a.ctx.pipelines, enc, a.sp, a.xr, a.q2, a.s2, a.b2, a.mk, a.ov, a.oi, a.om, a.os);
+                _ = try pd.encodeLmhS15WithSettings(a.ctx.dev, &a.ctx.pipelines, enc, a.sp, a.settings, a.xr, a.q2, a.s2, a.b2, a.mk, a.ov, a.oi, a.om, a.os);
             }
         }.f, if (row.need_lse) &pbufs4 else &pbufs2, cfg);
     }
@@ -895,16 +915,17 @@ test "gpu-f5b-abba: 5. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSe
         };
         var c1 = try compileV1(alloc, &ctx, row.label, &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" }, &.{ "out_v", "out_i" }, hdr, v1_hint8_decode, &ins, &outs, &targs);
         defer c1.deinit(alloc);
-        const sp: pd.LmhS15Spec = .{ .vocab = row.v, .top_k_p1 = tk_p1, .out_dt = row.out_dt, .settings = .{ .nax_available = false } };
-        const Ctx = struct { ctx: *qs.Context, c1: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: pd.LmhS15Spec, xr: qs.Tensor, q2: qs.Tensor, s2: qs.Tensor, b2: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor };
-        const rctx = Ctx{ .ctx = &ctx, .c1 = c1, .ins = &ins, .outs = &outs, .grid = .{ ntgs * 256, 1, 1 }, .sp = sp, .xr = xr, .q2 = q2, .s2 = s2, .b2 = b2, .mk = mk, .ov = ov, .oi = oi };
+        const sp: pd.LmhS15Spec = .{ .vocab = row.v, .top_k_p1 = tk_p1, .out_dt = row.out_dt };
+        const simt_s: rules.LmhSettings = .{ .nax_available = false };
+        const Ctx = struct { ctx: *qs.Context, c1: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: pd.LmhS15Spec, settings: rules.LmhSettings, xr: qs.Tensor, q2: qs.Tensor, s2: qs.Tensor, b2: qs.Tensor, mk: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor };
+        const rctx = Ctx{ .ctx = &ctx, .c1 = c1, .ins = &ins, .outs = &outs, .grid = .{ ntgs * 256, 1, 1 }, .sp = sp, .settings = simt_s, .xr = xr, .q2 = q2, .s2 = s2, .b2 = b2, .mk = mk, .ov = ov, .oi = oi };
         _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row.label, rctx, struct {
             fn f(a: Ctx, enc: *qs.Encoder) !void {
                 try dispatchV1(enc, a.ctx, a.c1, a.ins, a.outs, a.grid, .{ 256, 1, 1 });
             }
         }.f, struct {
             fn f(a: Ctx, enc: *qs.Encoder) !void {
-                _ = try pd.encodeLmhS15(a.ctx.dev, &a.ctx.pipelines, enc, a.sp, a.xr, a.q2, a.s2, a.b2, a.mk, a.ov, a.oi, null, null);
+                _ = try pd.encodeLmhS15WithSettings(a.ctx.dev, &a.ctx.pipelines, enc, a.sp, a.settings, a.xr, a.q2, a.s2, a.b2, a.mk, a.ov, a.oi, null, null);
             }
         }.f, &.{ harness.parityBuffer("ov", ov), harness.parityBuffer("oi", oi) }, cfg);
     }
@@ -968,9 +989,10 @@ test "gpu-f5b-abba: 5. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSe
         const v1_outs: []const qs.Tensor = if (eff_tk) &outs2 else &outs1;
         var c1 = try compileV1(alloc, &ctx, row.label, if (row.need_lse) &inames7 else &inames5, if (eff_tk) &onames2 else &onames1, hdr, v1_hint8_decode, v1_ins, v1_outs, &targs);
         defer c1.deinit(alloc);
-        const sp: pd.LmhS17Spec = .{ .vocab = V_Q4, .top_k_p1 = tk_p1, .top_k = row.tk, .need_lse = row.need_lse, .return_topk = row.ret_tk, .settings = .{ .q2_pass2_greedy_k = row.rerank_k } };
-        const Ctx = struct { ctx: *qs.Context, c1: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: pd.LmhS17Spec, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, ids: qs.Tensor, lps: ?qs.Tensor };
-        const rctx = Ctx{ .ctx = &ctx, .c1 = c1, .ins = v1_ins, .outs = v1_outs, .grid = .{ 256, row.m, 1 }, .sp = sp, .xr = xr, .wq = wq, .ws = ws, .ov = ov, .oi = oi, .om = om, .os = os, .ids = ids, .lps = lps };
+        const sp: pd.LmhS17Spec = .{ .vocab = V_Q4, .top_k_p1 = tk_p1, .top_k = row.tk, .need_lse = row.need_lse, .return_topk = row.ret_tk };
+        const s17_s: rules.LmhSettings = .{ .q2_pass2_greedy_k = row.rerank_k };
+        const Ctx = struct { ctx: *qs.Context, c1: CompiledV1, ins: []const qs.Tensor, outs: []const qs.Tensor, grid: [3]u32, sp: pd.LmhS17Spec, settings: rules.LmhSettings, xr: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: ?qs.Tensor, os: ?qs.Tensor, ids: qs.Tensor, lps: ?qs.Tensor };
+        const rctx = Ctx{ .ctx = &ctx, .c1 = c1, .ins = v1_ins, .outs = v1_outs, .grid = .{ 256, row.m, 1 }, .sp = sp, .settings = s17_s, .xr = xr, .wq = wq, .ws = ws, .ov = ov, .oi = oi, .om = om, .os = os, .ids = ids, .lps = lps };
         const pbufs1 = [_]harness.ParityBuffer{harness.parityBuffer("ids", ids)};
         const pbufs2 = [_]harness.ParityBuffer{ harness.parityBuffer("ids", ids), harness.parityBuffer("lps", lps orelse ids) };
         _ = try harness.runStandardSpeedRow(alloc, &gate, &ctx, row.label, rctx, struct {
@@ -979,7 +1001,7 @@ test "gpu-f5b-abba: 5. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSe
             }
         }.f, struct {
             fn f(a: Ctx, enc: *qs.Encoder) !void {
-                _ = try pd.encodeLmhS17(a.ctx.dev, &a.ctx.pipelines, enc, a.sp, a.xr, a.wq, a.ws, a.ov, a.oi, a.om, a.os, a.ids, a.lps);
+                _ = try pd.encodeLmhS17WithSettings(a.ctx.dev, &a.ctx.pipelines, enc, a.sp, a.settings, a.xr, a.wq, a.ws, a.ov, a.oi, a.om, a.os, a.ids, a.lps);
             }
         }.f, if (eff_tk) &pbufs2 else &pbufs1, cfg);
     }

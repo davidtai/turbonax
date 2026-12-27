@@ -139,7 +139,13 @@ pub const LmhS15Spec = struct {
     has_mask: bool = false,
     out_dt: OutLogitDType = .bfloat16,
     softcap: f32 = 0.0,
-    settings: rules.LmhSettings = .{},
+};
+
+/// Internal/test-only contract input binding `LmhS15Spec` with `rules.LmhSettings` loaded
+/// by `rules.loadLmhSettings(dev.info.supportsNax())` (public specs carry zero settings).
+pub const LmhS15ContractMeta = struct {
+    spec: LmhS15Spec,
+    settings: rules.LmhSettings,
 };
 
 pub const LmhS15Arg = enum(u8) { x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max, out_sum };
@@ -165,7 +171,7 @@ pub const LmhS15Dims = struct {
 pub const LMH_S15_BUNDLES = tableBundles(g.LMH_S15_TABLE);
 const LMH_S15_KERNELS = tableKernelNames(g.LMH_S15_TABLE);
 
-pub const LMH_S15_CONTRACT: op_contract.OpContract(LmhS15Arg, Route, LmhS15Spec, LmhS15Dims) = .{
+pub const LMH_S15_CONTRACT: op_contract.OpContract(LmhS15Arg, Route, LmhS15ContractMeta, LmhS15Dims) = .{
     .args = .init(.{
         .x_rot = argSpec(.buffer_ro, true, op_contract.Rank.exact(2), F16_ONLY),
         .wq_q2 = argSpec(.buffer_ro, true, op_contract.Rank.exact(2), U8_ONLY),
@@ -221,7 +227,8 @@ fn checkLmhS15OutShapes(
     };
 }
 
-fn checkLmhS15(f: *const op_contract.Facts(LmhS15Arg), sp: LmhS15Spec) op_contract.Error!op_contract.Need(LmhS15Arg, LmhS15Dims) {
+fn checkLmhS15(f: *const op_contract.Facts(LmhS15Arg), meta: LmhS15ContractMeta) op_contract.Error!op_contract.Need(LmhS15Arg, LmhS15Dims) {
+    const sp = meta.spec;
     const xf = f.get(.x_rot).?;
     const qf = f.get(.wq_q2).?;
     const sf = f.get(.ws_q2).?;
@@ -231,7 +238,7 @@ fn checkLmhS15(f: *const op_contract.Facts(LmhS15Arg), sp: LmhS15Spec) op_contra
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n_tot = try op_contract.checkedPosDimU32(qf.shape[0]);
     if (sp.vocab < 1 or sp.vocab > n_tot) return error.InvalidShape;
-    const plan = rules.resolveQ2Pass1Plan(m, k, sp.vocab, sp.top_k_p1, sp.settings) orelse return error.InvalidShape;
+    const plan = rules.resolveQ2Pass1Plan(m, k, sp.vocab, sp.top_k_p1, meta.settings) orelse return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(qf.shape[1]) != k / 4) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(sf.shape[0]) != n_tot or try op_contract.checkedPosDimU32(sf.shape[1]) != k / 64) return error.InvalidShape;
     if (try op_contract.checkedPosDimU32(bf.shape[0]) != n_tot or try op_contract.checkedPosDimU32(bf.shape[1]) != k / 64) return error.InvalidShape;
@@ -279,14 +286,15 @@ fn lmhS15FnConstants(d: LmhS15Dims) qs.Error!qs.FnConstants {
     return fc;
 }
 
-pub fn encodeLmhS15WithPso(enc: *qs.Encoder, pso: qs.Pipeline, sp: LmhS15Spec, x_rot: qs.Tensor, wq_q2: qs.Tensor, ws_q2: qs.Tensor, wb_q2: qs.Tensor, mask: qs.Tensor, out_v: qs.Tensor, out_i: qs.Tensor, out_max: ?qs.Tensor, out_sum: ?qs.Tensor) DispatchError!DispatchResult {
+/// Test-only entry with explicit `rules.LmhSettings` (production callers use `encodeLmhS15WithPso`).
+pub fn encodeLmhS15WithPsoSettings(enc: *qs.Encoder, pso: qs.Pipeline, sp: LmhS15Spec, settings: rules.LmhSettings, x_rot: qs.Tensor, wq_q2: qs.Tensor, ws_q2: qs.Tensor, wb_q2: qs.Tensor, mask: qs.Tensor, out_v: qs.Tensor, out_i: qs.Tensor, out_max: ?qs.Tensor, out_sum: ?qs.Tensor) DispatchError!DispatchResult {
     const facts: op_contract.Facts(LmhS15Arg) = .init(.{
         .x_rot = x_rot.facts(), .wq_q2 = wq_q2.facts(), .ws_q2 = ws_q2.facts(), .wb_q2 = wb_q2.facts(),
         .mask = mask.facts(), .out_v = out_v.facts(), .out_i = out_i.facts(),
         .out_max = if (out_max) |t| t.facts() else null,
         .out_sum = if (out_sum) |t| t.facts() else null,
     });
-    const v = try op_contract.validate(&LMH_S15_CONTRACT, .metal, &facts, sp);
+    const v = try op_contract.validate(&LMH_S15_CONTRACT, .metal, &facts, .{ .spec = sp, .settings = settings });
     const d = v.dims;
     const bundle = LMH_S15_BUNDLES[d.table_idx];
     const expected_fc = try lmhS15FnConstants(d);
@@ -321,18 +329,29 @@ pub fn encodeLmhS15WithPso(enc: *qs.Encoder, pso: qs.Pipeline, sp: LmhS15Spec, x
     return .{ .graph_name = bundle.fn_name_z, .grid = grid, .tg = tg, .metrics = .{ .max_total_threads_per_threadgroup = pso.max_tg_threads, .thread_execution_width = pso.simd_width, .static_tg_memory_bytes = g.LMH_S15_TABLE[d.table_idx].smem } };
 }
 
-pub fn encodeLmhS15(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, sp: LmhS15Spec, x_rot: qs.Tensor, wq_q2: qs.Tensor, ws_q2: qs.Tensor, wb_q2: qs.Tensor, mask: qs.Tensor, out_v: qs.Tensor, out_i: qs.Tensor, out_max: ?qs.Tensor, out_sum: ?qs.Tensor) DispatchError!DispatchResult {
+pub fn encodeLmhS15WithPso(dev: qs.Device, enc: *qs.Encoder, pso: qs.Pipeline, sp: LmhS15Spec, x_rot: qs.Tensor, wq_q2: qs.Tensor, ws_q2: qs.Tensor, wb_q2: qs.Tensor, mask: qs.Tensor, out_v: qs.Tensor, out_i: qs.Tensor, out_max: ?qs.Tensor, out_sum: ?qs.Tensor) DispatchError!DispatchResult {
+    const settings = rules.loadLmhSettings(dev.info.supportsNax());
+    return encodeLmhS15WithPsoSettings(enc, pso, sp, settings, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max, out_sum);
+}
+
+/// Test-only entry with explicit `rules.LmhSettings` (production callers use `encodeLmhS15`).
+pub fn encodeLmhS15WithSettings(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, sp: LmhS15Spec, settings: rules.LmhSettings, x_rot: qs.Tensor, wq_q2: qs.Tensor, ws_q2: qs.Tensor, wb_q2: qs.Tensor, mask: qs.Tensor, out_v: qs.Tensor, out_i: qs.Tensor, out_max: ?qs.Tensor, out_sum: ?qs.Tensor) DispatchError!DispatchResult {
     const facts: op_contract.Facts(LmhS15Arg) = .init(.{
         .x_rot = x_rot.facts(), .wq_q2 = wq_q2.facts(), .ws_q2 = ws_q2.facts(), .wb_q2 = wb_q2.facts(),
         .mask = mask.facts(), .out_v = out_v.facts(), .out_i = out_i.facts(),
         .out_max = if (out_max) |t| t.facts() else null,
         .out_sum = if (out_sum) |t| t.facts() else null,
     });
-    const v = try op_contract.validate(&LMH_S15_CONTRACT, .metal, &facts, sp);
+    const v = try op_contract.validate(&LMH_S15_CONTRACT, .metal, &facts, .{ .spec = sp, .settings = settings });
     const d = v.dims;
     const fc = try lmhS15FnConstants(d);
     const pso = try fc_pipeline.compileStaticFc(dev, cache, LMH_S15_BUNDLES[d.table_idx], &fc);
-    return encodeLmhS15WithPso(enc, pso, sp, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max, out_sum);
+    return encodeLmhS15WithPsoSettings(enc, pso, sp, settings, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max, out_sum);
+}
+
+pub fn encodeLmhS15(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, sp: LmhS15Spec, x_rot: qs.Tensor, wq_q2: qs.Tensor, ws_q2: qs.Tensor, wb_q2: qs.Tensor, mask: qs.Tensor, out_v: qs.Tensor, out_i: qs.Tensor, out_max: ?qs.Tensor, out_sum: ?qs.Tensor) DispatchError!DispatchResult {
+    const settings = rules.loadLmhSettings(dev.info.supportsNax());
+    return encodeLmhS15WithSettings(dev, cache, enc, sp, settings, x_rot, wq_q2, ws_q2, wb_q2, mask, out_v, out_i, out_max, out_sum);
 }
 
 // =============================================================================
@@ -346,7 +365,13 @@ pub const LmhS17Spec = struct {
     return_topk: bool = false,
     out_dt: OutLogitDType = .bfloat16,
     softcap: f32 = 0.0,
-    settings: rules.LmhSettings = .{},
+};
+
+/// Internal/test-only contract input binding `LmhS17Spec` with `rules.LmhSettings` loaded
+/// by `rules.loadLmhSettings(dev.info.supportsNax())` (public specs carry zero settings).
+pub const LmhS17ContractMeta = struct {
+    spec: LmhS17Spec,
+    settings: rules.LmhSettings,
 };
 pub const LmhS17Arg = enum(u8) { x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps };
 const LmhS17Dims = struct {
@@ -359,7 +384,7 @@ const LmhS17Dims = struct {
 pub const LMH_S17_BUNDLES = tableBundles(g.LMH_S17_TABLE);
 const LMH_S17_KERNELS = tableKernelNames(g.LMH_S17_TABLE);
 
-pub const LMH_S17_CONTRACT: op_contract.OpContract(LmhS17Arg, Route, LmhS17Spec, LmhS17Dims) = .{
+pub const LMH_S17_CONTRACT: op_contract.OpContract(LmhS17Arg, Route, LmhS17ContractMeta, LmhS17Dims) = .{
     .args = .init(.{
         .x_rot = argSpec(.buffer_ro, true, op_contract.Rank.exact(2), F16_ONLY),
         .wq = argSpec(.buffer_ro, true, op_contract.Rank.exact(2), I8_ONLY),
@@ -375,10 +400,11 @@ pub const LMH_S17_CONTRACT: op_contract.OpContract(LmhS17Arg, Route, LmhS17Spec,
     .dims = checkLmhS17,
 };
 
-fn checkLmhS17(f: *const op_contract.Facts(LmhS17Arg), sp: LmhS17Spec) op_contract.Error!op_contract.Need(LmhS17Arg, LmhS17Dims) {
+fn checkLmhS17(f: *const op_contract.Facts(LmhS17Arg), meta: LmhS17ContractMeta) op_contract.Error!op_contract.Need(LmhS17Arg, LmhS17Dims) {
+    const sp = meta.spec;
     if (sp.top_k_p1 < 1 or sp.top_k_p1 > 32) return error.InvalidShape;
     const eff_topk = sp.need_lse or sp.return_topk;
-    const rerank_k: u32 = rules.resolveQ2Pass2RerankK(sp.need_lse, sp.return_topk, sp.settings);
+    const rerank_k: u32 = rules.resolveQ2Pass2RerankK(sp.need_lse, sp.return_topk, meta.settings);
     if (eff_topk) {
         if (sp.top_k < 1 or sp.top_k > 32 or sp.top_k > sp.vocab) return error.InvalidShape;
     }
@@ -478,7 +504,8 @@ fn lmhS17FnConstants(d: LmhS17Dims) qs.Error!qs.FnConstants {
     return fc;
 }
 
-pub fn encodeLmhS17WithPso(enc: *qs.Encoder, pso: qs.Pipeline, sp: LmhS17Spec, x_rot: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, out_v: qs.Tensor, out_i: qs.Tensor, out_max: ?qs.Tensor, out_sum: ?qs.Tensor, top_ids: qs.Tensor, top_lps: ?qs.Tensor) DispatchError!DispatchResult {
+/// Test-only entry with explicit `rules.LmhSettings` (production callers use `encodeLmhS17WithPso`).
+pub fn encodeLmhS17WithPsoSettings(enc: *qs.Encoder, pso: qs.Pipeline, sp: LmhS17Spec, settings: rules.LmhSettings, x_rot: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, out_v: qs.Tensor, out_i: qs.Tensor, out_max: ?qs.Tensor, out_sum: ?qs.Tensor, top_ids: qs.Tensor, top_lps: ?qs.Tensor) DispatchError!DispatchResult {
     const facts: op_contract.Facts(LmhS17Arg) = .init(.{
         .x_rot = x_rot.facts(), .wq = wq.facts(), .ws = ws.facts(),
         .out_v = out_v.facts(), .out_i = out_i.facts(),
@@ -487,7 +514,7 @@ pub fn encodeLmhS17WithPso(enc: *qs.Encoder, pso: qs.Pipeline, sp: LmhS17Spec, x
         .top_ids = top_ids.facts(),
         .top_lps = if (top_lps) |t| t.facts() else null,
     });
-    const v = try op_contract.validate(&LMH_S17_CONTRACT, .metal, &facts, sp);
+    const v = try op_contract.validate(&LMH_S17_CONTRACT, .metal, &facts, .{ .spec = sp, .settings = settings });
     const d = v.dims;
     const bundle = LMH_S17_BUNDLES[d.table_idx];
     const expected_fc = try lmhS17FnConstants(d);
@@ -536,7 +563,13 @@ pub fn encodeLmhS17WithPso(enc: *qs.Encoder, pso: qs.Pipeline, sp: LmhS17Spec, x
     return .{ .graph_name = bundle.fn_name_z, .grid = grid, .tg = tg, .metrics = .{ .max_total_threads_per_threadgroup = pso.max_tg_threads, .thread_execution_width = pso.simd_width, .static_tg_memory_bytes = g.LMH_S17_TABLE[d.table_idx].smem } };
 }
 
-pub fn encodeLmhS17(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, sp: LmhS17Spec, x_rot: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, out_v: qs.Tensor, out_i: qs.Tensor, out_max: ?qs.Tensor, out_sum: ?qs.Tensor, top_ids: qs.Tensor, top_lps: ?qs.Tensor) DispatchError!DispatchResult {
+pub fn encodeLmhS17WithPso(dev: qs.Device, enc: *qs.Encoder, pso: qs.Pipeline, sp: LmhS17Spec, x_rot: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, out_v: qs.Tensor, out_i: qs.Tensor, out_max: ?qs.Tensor, out_sum: ?qs.Tensor, top_ids: qs.Tensor, top_lps: ?qs.Tensor) DispatchError!DispatchResult {
+    const settings = rules.loadLmhSettings(dev.info.supportsNax());
+    return encodeLmhS17WithPsoSettings(enc, pso, sp, settings, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
+}
+
+/// Test-only entry with explicit `rules.LmhSettings` (production callers use `encodeLmhS17`).
+pub fn encodeLmhS17WithSettings(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, sp: LmhS17Spec, settings: rules.LmhSettings, x_rot: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, out_v: qs.Tensor, out_i: qs.Tensor, out_max: ?qs.Tensor, out_sum: ?qs.Tensor, top_ids: qs.Tensor, top_lps: ?qs.Tensor) DispatchError!DispatchResult {
     const facts: op_contract.Facts(LmhS17Arg) = .init(.{
         .x_rot = x_rot.facts(), .wq = wq.facts(), .ws = ws.facts(),
         .out_v = out_v.facts(), .out_i = out_i.facts(),
@@ -545,11 +578,16 @@ pub fn encodeLmhS17(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, 
         .top_ids = top_ids.facts(),
         .top_lps = if (top_lps) |t| t.facts() else null,
     });
-    const v = try op_contract.validate(&LMH_S17_CONTRACT, .metal, &facts, sp);
+    const v = try op_contract.validate(&LMH_S17_CONTRACT, .metal, &facts, .{ .spec = sp, .settings = settings });
     const d = v.dims;
     const fc = try lmhS17FnConstants(d);
     const pso = try fc_pipeline.compileStaticFc(dev, cache, LMH_S17_BUNDLES[d.table_idx], &fc);
-    return encodeLmhS17WithPso(enc, pso, sp, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
+    return encodeLmhS17WithPsoSettings(enc, pso, sp, settings, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
+}
+
+pub fn encodeLmhS17(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, sp: LmhS17Spec, x_rot: qs.Tensor, wq: qs.Tensor, ws: qs.Tensor, out_v: qs.Tensor, out_i: qs.Tensor, out_max: ?qs.Tensor, out_sum: ?qs.Tensor, top_ids: qs.Tensor, top_lps: ?qs.Tensor) DispatchError!DispatchResult {
+    const settings = rules.loadLmhSettings(dev.info.supportsNax());
+    return encodeLmhS17WithSettings(dev, cache, enc, sp, settings, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
 }
 
 // =============================================================================

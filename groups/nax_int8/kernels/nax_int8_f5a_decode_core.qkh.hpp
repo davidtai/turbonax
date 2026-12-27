@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // F5a unique decode GEMV cores for `groups/nax_int8/` (caller-scoped):
 //   - `Hint8FusedRotGemvCore`   (`src/w8a8/hint8_decode.metal` STEP 3, single `RR = B_BLK / 32` FWHT loop via `qs_fwht::butterfly_unscaled`)
-//   - `Hint8I8SmallMGemvCore`   (`src/w8a8/hint8_decode.metal` STEP 8, W8A8 B256F small-M SIMD GEMV)
 //   - `Hint8SwigluRotGemvCore`  (`src/w8a8/hint8_decode.metal` STEP 11, reuses `Fwht256TransformHook`)
 //   - `Hint8Q4G64AffineGemvCore` (`src/w8a8/hint8_decode.metal` STEP 18, staged `STAGE_X=1`, `SUM64_TG in {0,1}`, bf16)
 
@@ -47,27 +46,6 @@ struct H8FusedRotBf16Bm16Loader {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         return H8FusedRotBf16LoaderImpl<16>::apply(ctx);
-    }
-};
-
-// ── STEP 8 (W8A8 B256F small-M SIMD GEMV, bf16 out) loaders ──
-struct H8I8SmallMBm1Loader {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR int kMaxM = 1;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        return (float)ctx.qs__op_xq[ctx.col_idx];
-    }
-};
-
-struct H8I8SmallMBm16Loader {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR int kMaxM = 16;
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        return (float)ctx.qs__op_xq[ctx.col_idx];
     }
 };
 
@@ -241,108 +219,7 @@ struct Hint8FusedRotGemvCore {
 };
 
 // =============================================================================
-// Core 2: Hint8I8SmallMGemvCore (`src/w8a8/hint8_decode.metal` STEP 8)
-// =============================================================================
-struct Hint8I8SmallMGemvCore {
-    template <typename Binding>
-    static constexpr qs_u32 smem_bytes() { return 0u; }
-
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    template <typename OutT, int kMaxM, typename AccBank, typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void run_impl(
-        QS_CONST_REF(Bindings) b,
-        thread AccBank& acc,
-        uint tgid_x,
-        uint sgi,
-        uint lane
-    ) {
-        constexpr int LPR = 16;
-        constexpr int ROWS_SG = 2;
-
-        const int N = int(tnx_fc_n8g_n);
-        const int K = int(tnx_fc_n8g_k);
-        int m_fc = 1;
-        if constexpr (kMaxM > 1) m_fc = int(tnx_fc_n8g_m);
-        const int M = (m_fc < kMaxM) ? m_fc : kMaxM;
-        const int NSG = int(tnx_fc_n8g_nsg);
-        const int BN = NSG * ROWS_SG;
-        const int nb = K / 256;
-
-        const int row_in_sg = int(lane) / LPR;
-        const int lk = int(lane) & (LPR - 1);
-        const int n = int(tgid_x) * BN + int(sgi) * ROWS_SG + row_in_sg;
-        const bool live_n = (n < N);
-        const int n_safe = live_n ? n : (N - 1);
-        const device int8_t* w_row = b.qs__op_wq + size_t(n_safe) * size_t(K);
-
-        acc.zero(M);
-
-        for (int blk = 0; blk < nb; ++blk) {
-            const int k = blk * 256 + lk * 16;
-            const uint4 w4 = *reinterpret_cast<const device uint4*>(w_row + k);
-            const char4 wc0 = as_type<char4>(w4.x);
-            const char4 wc1 = as_type<char4>(w4.y);
-            const char4 wc2 = as_type<char4>(w4.z);
-            const char4 wc3 = as_type<char4>(w4.w);
-            const float w_scale = float(b.qs__op_ws[size_t(blk) * size_t(N) + size_t(n_safe)]);
-
-            acc.for_each(M, [&](int m, thread float* a) __attribute__((always_inline)) {
-                const uint4 x4 = *reinterpret_cast<const device uint4*>(b.qs__op_xq + size_t(m) * size_t(K) + k);
-                const char4 xc0 = as_type<char4>(x4.x);
-                const char4 xc1 = as_type<char4>(x4.y);
-                const char4 xc2 = as_type<char4>(x4.z);
-                const char4 xc3 = as_type<char4>(x4.w);
-                int32_t d =
-                    int32_t(wc0.x) * int32_t(xc0.x) + int32_t(wc0.y) * int32_t(xc0.y) + int32_t(wc0.z) * int32_t(xc0.z) + int32_t(wc0.w) * int32_t(xc0.w) +
-                    int32_t(wc1.x) * int32_t(xc1.x) + int32_t(wc1.y) * int32_t(xc1.y) + int32_t(wc1.z) * int32_t(xc1.z) + int32_t(wc1.w) * int32_t(xc1.w) +
-                    int32_t(wc2.x) * int32_t(xc2.x) + int32_t(wc2.y) * int32_t(xc2.y) + int32_t(wc2.z) * int32_t(xc2.z) + int32_t(wc2.w) * int32_t(xc2.w) +
-                    int32_t(wc3.x) * int32_t(xc3.x) + int32_t(wc3.y) * int32_t(xc3.y) + int32_t(wc3.z) * int32_t(xc3.z) + int32_t(wc3.w) * int32_t(xc3.w);
-                d += metal::simd_shuffle_xor(d, ushort(1));
-                d += metal::simd_shuffle_xor(d, ushort(2));
-                d += metal::simd_shuffle_xor(d, ushort(4));
-                d += metal::simd_shuffle_xor(d, ushort(8));
-                const float xs_v = float(b.qs__op_xs[size_t(m) * size_t(nb) + size_t(blk)]);
-                *a = metal::fma(float(d), xs_v * w_scale, *a);
-            });
-        }
-        if (lk == 0 && live_n) {
-            device OutT* y = reinterpret_cast<device OutT*>(b.qs__op_y);
-            acc.for_each(M, [&](int m, thread float* a) __attribute__((always_inline)) {
-                y[size_t(m) * size_t(N) + size_t(n)] = OutT(*a);
-            });
-        }
-    }
-#endif
-
-    template <typename Binding, typename Bindings, typename Params>
-    static QS_DEVICE QS_FORCEINLINE void run(
-        QS_CONST_REF(Bindings) b,
-        QS_PARAM_REF(Params) p
-        QS_METAL_MIN_ATTRS
-    ) {
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-        typedef typename Binding::store_t::OutT OutT;
-        constexpr int kMaxM = Binding::in_t::kMaxM;
-        const uint tgid_x = uint(QS_BLOCK_IDX_X());
-        const uint sgi = uint(QS_HW_WARP_ID());
-        const uint lane = uint(QS_HW_LANE_ID());
-        if constexpr (kMaxM == 1) {
-            qs_gemv_ssa_bank<1> acc;
-            run_impl<OutT, 1>(b, acc, tgid_x, sgi, lane);
-        } else {
-            float buf[kMaxM];
-            qs_gemv_arr_view<kMaxM> acc{ buf };
-            run_impl<OutT, kMaxM>(b, acc, tgid_x, sgi, lane);
-        }
-        (void)p;
-#else
-        (void)b; (void)p;
-#endif
-    }
-};
-
-// =============================================================================
-// Core 3: Hint8SwigluRotGemvCore (`src/w8a8/hint8_decode.metal` STEP 11)
+// Core 2: Hint8SwigluRotGemvCore (`src/w8a8/hint8_decode.metal` STEP 11)
 // Reuses `Fwht256TransformHook` (0 allocas, scalar a0..a3 for M=1..4, K=512).
 // =============================================================================
 struct Hint8SwigluRotGemvCore {

@@ -130,9 +130,11 @@ test "f5b-refusal: 1. STEP 15 unified Q2 Pass 1 (0 routing diffs + alignment + M
         });
         const v2_ok = blk: {
             _ = op_contract.validate(&pd.LMH_S15_CONTRACT, .metal, &facts, .{
-                .vocab = @intCast(@max(c.vocab, 0)),
-                .top_k_p1 = tk_in_u32,
-                .need_lse = c.need_lse,
+                .spec = .{
+                    .vocab = @intCast(@max(c.vocab, 0)),
+                    .top_k_p1 = tk_in_u32,
+                    .need_lse = c.need_lse,
+                },
                 .settings = c.settings,
             }) catch break :blk false;
             break :blk true;
@@ -210,11 +212,13 @@ test "f5b-refusal: 2. STEP 17 Q2 Rerank Pass 2 (incl. alignment & MAX_GRID_Y 655
         });
         const v2_ok = blk: {
             _ = op_contract.validate(&pd.LMH_S17_CONTRACT, .metal, &facts, .{
-                .vocab = @intCast(@max(c.vocab, 0)),
-                .top_k_p1 = @intCast(@max(c.tk_p1, 0)),
-                .top_k = @intCast(@max(c.top_k, 0)),
-                .need_lse = c.need_lse,
-                .return_topk = c.ret_tk,
+                .spec = .{
+                    .vocab = @intCast(@max(c.vocab, 0)),
+                    .top_k_p1 = @intCast(@max(c.tk_p1, 0)),
+                    .top_k = @intCast(@max(c.top_k, 0)),
+                    .need_lse = c.need_lse,
+                    .return_topk = c.ret_tk,
+                },
                 .settings = c.settings,
             }) catch break :blk false;
             break :blk true;
@@ -271,4 +275,75 @@ test "f5b-refusal: 3. Single-owner f5a_rules Q2 routing derivations match shippe
     try std.testing.expectEqual(@as(u8, 32), rules.resolveQ2Pass2RerankK(false, true, hint4l_env));
     try std.testing.expectEqual(@as(u8, 32), rules.resolveQ2Pass2RerankK(true, false, hint4l_env));
     try std.testing.expectEqual(@as(u8, 32), rules.resolveQ2Pass2RerankK(false, false, hint8_env));
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+const ScopedEnv = struct {
+    name: [*:0]const u8,
+    prev: ?[:0]u8,
+    alloc: std.mem.Allocator,
+
+    fn save(alloc: std.mem.Allocator, name: [*:0]const u8) !ScopedEnv {
+        const prev: ?[:0]u8 = if (std.c.getenv(name)) |p| blk: {
+            const s = std.mem.sliceTo(p, 0);
+            const buf = try alloc.allocSentinel(u8, s.len, 0);
+            @memcpy(buf, s);
+            break :blk buf;
+        } else null;
+        return .{ .name = name, .prev = prev, .alloc = alloc };
+    }
+
+    fn restore(self: *ScopedEnv) void {
+        if (self.prev) |p| {
+            _ = setenv(self.name, p.ptr, 1);
+            self.alloc.free(p);
+            self.prev = null;
+        } else {
+            _ = unsetenv(self.name);
+        }
+    }
+};
+
+test "f5b-refusal: 4. Scoped-env single-owner loadLmhSettings and loadGemvFastEnv" {
+    const alloc = std.testing.allocator;
+    var e_wn = try ScopedEnv.save(alloc, "TNX_Q2_WIDE_NAX");
+    defer e_wn.restore();
+    var e_sm = try ScopedEnv.save(alloc, "TNX_Q2_WIDE_NAX_SMALLM");
+    defer e_sm.restore();
+    var e_m128 = try ScopedEnv.save(alloc, "TNX_Q2_WIDE_NAX_M128_BN64");
+    defer e_m128.restore();
+    var e_gk = try ScopedEnv.save(alloc, "TNX_Q2_PASS2_GREEDY_K");
+    defer e_gk.restore();
+    var e_gf = try ScopedEnv.save(alloc, "TNX_H8_GEMV_FAST");
+    defer e_gf.restore();
+
+    _ = unsetenv("TNX_Q2_WIDE_NAX");
+    _ = unsetenv("TNX_Q2_WIDE_NAX_SMALLM");
+    _ = unsetenv("TNX_Q2_WIDE_NAX_M128_BN64");
+    _ = unsetenv("TNX_Q2_PASS2_GREEDY_K");
+    _ = unsetenv("TNX_H8_GEMV_FAST");
+
+    const def_s = rules.loadLmhSettings(true);
+    try std.testing.expect(def_s.nax_available);
+    try std.testing.expect(!def_s.q2_wide_nax);
+    try std.testing.expect(!def_s.q2_wide_nax_smallm);
+    try std.testing.expect(!def_s.q2_wide_nax_m128_bn64);
+    try std.testing.expectEqual(@as(u8, 32), def_s.q2_pass2_greedy_k);
+    try std.testing.expectEqual(@as(u8, 0), rules.loadGemvFastEnv());
+
+    _ = setenv("TNX_Q2_WIDE_NAX", "1", 1);
+    _ = setenv("TNX_Q2_WIDE_NAX_SMALLM", "1", 1);
+    _ = setenv("TNX_Q2_WIDE_NAX_M128_BN64", "true", 1);
+    _ = setenv("TNX_Q2_PASS2_GREEDY_K", "16", 1);
+    _ = setenv("TNX_H8_GEMV_FAST", "4", 1);
+
+    const set_s = rules.loadLmhSettings(false);
+    try std.testing.expect(!set_s.nax_available);
+    try std.testing.expect(set_s.q2_wide_nax);
+    try std.testing.expect(set_s.q2_wide_nax_smallm);
+    try std.testing.expect(set_s.q2_wide_nax_m128_bn64);
+    try std.testing.expectEqual(@as(u8, 16), set_s.q2_pass2_greedy_k);
+    try std.testing.expectEqual(@as(u8, 4), rules.loadGemvFastEnv());
 }

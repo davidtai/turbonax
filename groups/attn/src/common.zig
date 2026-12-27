@@ -231,8 +231,7 @@ pub fn compileAndValidatePipelineFc(
 ) DispatchError!CompiledPipeline {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     if (require_nax and !dev.info.supportsNax()) return error.UnsupportedOperation;
-    const target = bundle.sourceFor(dev.vt.kind) orelse return error.UnsupportedOperation;
-    const pso = try cache.getOrCompileStaticFc(dev, target.lang, target.src, bundle.fn_name_z, bundle.math_mode, fc);
+    const pso = try qs.precompiled_catalog.compileUnitBundleFc(cache, dev, bundle, fc);
     const metrics: PsoMetrics = .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
@@ -256,4 +255,8 @@ pub fn bindPipelineFc(
     fc: *const qs.FnConstants,
 ) qs.Error!void {
     try enc.bindSpecializedPipeline(ticket, compiled.pso, fc);
+}
+
+test "host: attn pipelines compile only through precompiled_catalog" {
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("common.zig"), "getOr" ++ "Compile") == null);
 }

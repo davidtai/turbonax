@@ -1196,8 +1196,8 @@ fn runHcGpuKernelMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
             fusion_gen.hc_l1_fast_write_inj_row1_metal_fn,
             fusion_gen.hc_l1_fast_write_inj_row1_metal_msl,
             fusion_gen.hc_l1_fast_write_inj_row1_metal_math_mode,
-            "v[r + bit] = p - q;",
-            "v[r + bit] = p + q;",
+            "b = p - q;",
+            "b = p + q;",
         );
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
@@ -1393,8 +1393,8 @@ fn runHcGpuKernelMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: 
             fusion_gen.hc_prefill_write_down_split_inj_f16_metal_fn,
             fusion_gen.hc_prefill_write_down_split_inj_f16_metal_msl,
             fusion_gen.hc_prefill_write_down_split_inj_f16_metal_math_mode,
-            "q0[i] = char(metal::clamp(metal::rint(rot_v[i] * inv), -127.0f, 127.0f));",
-            "q0[i] = char(metal::clamp(metal::trunc(rot_v[i] * inv), -127.0f, 127.0f));",
+            "return char(metal::clamp(metal::rint(x * inv), -127.0f, 127.0f));",
+            "return char(metal::clamp(metal::trunc(x * inv), -127.0f, 127.0f));",
         );
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();

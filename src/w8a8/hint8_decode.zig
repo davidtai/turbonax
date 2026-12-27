@@ -119,7 +119,6 @@ const SRC_STEP17_ROW_NOLSE_TOPK: [*:0]const u8 = "#define HINT8_STEP 17\n#define
 const SRC_STEP18_DIRECT: [*:0]const u8 = "#define HINT8_STEP 18\n#define STAGE_X 0\n#define SUM64_TG 0\n" ++ SOURCE;
 const SRC_STEP18_STAGE_X: [*:0]const u8 = "#define HINT8_STEP 18\n#define STAGE_X 1\n#define SUM64_TG 0\n" ++ SOURCE;
 const SRC_STEP18_STAGE_SUM: [*:0]const u8 = "#define HINT8_STEP 18\n#define STAGE_X 1\n#define SUM64_TG 1\n" ++ SOURCE;
-const SRC_STEP19: [*:0]const u8 = "#define HINT8_STEP 19\n#define IS_ROW_MODE 0\n" ++ SOURCE;
 const SRC_NARROW_BLK_MAJ_64_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define BN 64\n#define NSG 4\n" ++ NARROW_SOURCE;
 const SRC_NARROW_BLK_MAJ_64_2: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define BN 64\n#define NSG 2\n" ++ NARROW_SOURCE;
 const SRC_NARROW_BLK_MAJ_32_4: [*:0]const u8 = "#define NARROW_OP 1\n#define IS_BLOCK 1\n#define WS_BLK_MAJOR 1\n#define BN 32\n#define NSG 4\n" ++ NARROW_SOURCE;
@@ -138,8 +137,7 @@ const BmaxH8CfgKey = struct { m: c_int, b_blk: c_int, vocab: c_int, num_tgs: c_i
 const BmaxQ4CfgKey = struct { m: c_int, vocab: c_int, num_tgs: c_int, has_mask: bool, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const TopKQ4CfgKey = struct { m: c_int, top_k: c_int, vocab: c_int, num_tgs: c_int, has_mask: bool, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const TopKQ4ReduceCfgKey = struct { m: c_int, top_k: c_int, vocab: c_int, num_tgs: c_int };
-const TopKQ2CfgKey = struct { m: c_int, vocab: c_int, num_tgs: c_int, top_k_p1: c_int, has_mask: bool, need_lse: bool, stage_x: u8, sum64_tg: bool, wide_reg_w: bool, wide_nax: bool = false, wide_nax_smallm: bool = false, wide_nax_m128: bool = false, wide_nax_m128_bn64: bool = false, wide_nax_i8: bool = false, wide_nax_i8_m128: bool = false, max_tiles: u8 = 0, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
-const RotQ2I8CfgKey = struct { m: c_int, k: c_int, h_blk: c_int, invb: u32, out_dt: mlx.mlx_dtype };
+const TopKQ2CfgKey = struct { m: c_int, vocab: c_int, num_tgs: c_int, top_k_p1: c_int, has_mask: bool, need_lse: bool, stage_x: u8, sum64_tg: bool, wide_reg_w: bool, wide_nax: bool = false, wide_nax_smallm: bool = false, wide_nax_m128_bn64: bool = false, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Top32RerankCfgKey = struct { m: c_int, top_k: c_int, vocab: c_int, num_tgs: c_int, top_k_p1: c_int, is_row: bool, need_lse: bool, return_topk: bool = false, rerank_k: u8 = 32, cap_bits: u32, inv_cap_bits: u32, x_dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype };
 const Q2FastReduceCfgKey = struct { m: c_int, vocab: c_int, num_tgs: c_int };
 const NarrowCfgKey = struct { m: c_int, n: c_int, bn: c_int, nsg: c_int, is_block: bool, out_dt: mlx.mlx_dtype };
@@ -154,7 +152,6 @@ var g_bmax_q4_cfgs: std.AutoHashMapUnmanaged(BmaxQ4CfgKey, mlx.mlx_fast_metal_ke
 var g_topk_q4_cfgs: std.AutoHashMapUnmanaged(TopKQ4CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_topk_q4_reduce_cfgs: std.AutoHashMapUnmanaged(TopKQ4ReduceCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_topk_q2_cfgs: std.AutoHashMapUnmanaged(TopKQ2CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
-var g_rot_q2_i8_cfgs: std.AutoHashMapUnmanaged(RotQ2I8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_top32_rerank_cfgs: std.AutoHashMapUnmanaged(Top32RerankCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_q2_fast_reduce_cfgs: std.AutoHashMapUnmanaged(Q2FastReduceCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_narrow_b256f_cfgs: std.AutoHashMapUnmanaged(NarrowCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
@@ -175,30 +172,19 @@ var q2_top32_gemv_kernels: [24]?mlx.mlx_fast_metal_kernel = @splat(null);
 var q2_top32_wide_gemv_kernels: [12]?mlx.mlx_fast_metal_kernel = @splat(null);
 var q2_top32_wide_nax_kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var q2_top32_wide_nax_smallm_kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
-var q2_top32_wide_nax_m128_kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var q2_top32_wide_nax_m128_bn64_kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
-var q2_top32_wide_nax_i8_kernels: [9]?mlx.mlx_fast_metal_kernel = @splat(null);
-var q2_top32_wide_nax_i8_m128_kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
-var rot_q2_i8_kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var q2_fast_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var q2_top32_rerank_kernels: [8]?mlx.mlx_fast_metal_kernel = @splat(null);
 var g_q2_wide_nax_state: std.atomic.Value(u8) = .init(255);
 var g_q2_wide_nax_smallm_state: std.atomic.Value(u8) = .init(255);
-var g_q2_wide_nax_m128_state: std.atomic.Value(u8) = .init(255);
 var g_q2_wide_nax_m128_bn64_state: std.atomic.Value(u8) = .init(255);
-var g_q2_wide_nax_i8_state: std.atomic.Value(u8) = .init(255);
-var g_q2_wide_nax_i8_m128_state: std.atomic.Value(u8) = .init(255);
 var g_q2_pass2_greedy_k_state: std.atomic.Value(u8) = .init(255);
 
 /// Runtime toggle for opt-in NAX Q2-G64 Pass 1 (`TNX_Q2_WIDE_NAX=1`, cached atomic, default OFF).
 pub fn q2WideNaxEnabled() bool {
     const cur = g_q2_wide_nax_state.load(.acquire);
     if (cur != 255) return cur != 0;
-    const raw = std.c.getenv("TNX_Q2_WIDE_NAX");
-    const on: u8 = if (raw) |p| blk: {
-        const s = std.mem.sliceTo(p, 0);
-        break :blk if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) 1 else 0;
-    } else 0;
+    const on: u8 = @intFromBool(f5a_rules.loadLmhSettings(true).q2_wide_nax);
     g_q2_wide_nax_state.store(on, .release);
     return on != 0;
 }
@@ -208,34 +194,12 @@ pub fn setQ2WideNaxOverride(enable: ?bool) void {
     g_q2_wide_nax_state.store(if (enable) |v| @intFromBool(v) else 255, .release);
 }
 
-/// Runtime toggle for opt-in weight-stationary BM=128 NAX Q2-G64 Pass 1 for M > 64 (`TNX_Q2_WIDE_NAX_M128=1`, cached atomic, default OFF).
-pub fn q2WideNaxM128Enabled() bool {
-    const cur = g_q2_wide_nax_m128_state.load(.acquire);
-    if (cur != 255) return cur != 0;
-    const raw = std.c.getenv("TNX_Q2_WIDE_NAX_M128");
-    const on: u8 = if (raw) |p| blk: {
-        const s = std.mem.sliceTo(p, 0);
-        break :blk if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) 1 else 0;
-    } else 0;
-    g_q2_wide_nax_m128_state.store(on, .release);
-    return on != 0;
-}
-
-/// Explicit override for BM=128 weight-stationary NAX parity/benchmark harnesses (`null` restores env-driven cache).
-pub fn setQ2WideNaxM128Override(enable: ?bool) void {
-    g_q2_wide_nax_m128_state.store(if (enable) |v| @intFromBool(v) else 255, .release);
-}
-
 /// Runtime toggle for opt-in compact NSG=4 BM=128 BN=64 NAX Q2-G64 Pass 1 for M > 64 (`TNX_Q2_WIDE_NAX_M128_BN64=1`,
 /// cached atomic, default OFF): 9 KB SMEM (3 TGs/core), 2x fewer Q2 reads/unpacks at M=128/256.
 pub fn q2WideNaxM128Bn64Enabled() bool {
     const cur = g_q2_wide_nax_m128_bn64_state.load(.acquire);
     if (cur != 255) return cur != 0;
-    const raw = std.c.getenv("TNX_Q2_WIDE_NAX_M128_BN64");
-    const on: u8 = if (raw) |p| blk: {
-        const s = std.mem.sliceTo(p, 0);
-        break :blk if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) 1 else 0;
-    } else 0;
+    const on: u8 = @intFromBool(f5a_rules.loadLmhSettings(true).q2_wide_nax_m128_bn64);
     g_q2_wide_nax_m128_bn64_state.store(on, .release);
     return on != 0;
 }
@@ -246,15 +210,11 @@ pub fn setQ2WideNaxM128Bn64Override(enable: ?bool) void {
 }
 
 /// Runtime toggle for opt-in Pass-2 greedy rerank candidate count (`TNX_Q2_PASS2_GREEDY_K=16`, cached atomic,
-/// default `0` = unchanged `32`; applies ONLY when `need_lse == false && return_topk == false`).
+/// default `32`; applies ONLY when `need_lse == false && return_topk == false`).
 pub fn q2Pass2GreedyK() u8 {
     const cur = g_q2_pass2_greedy_k_state.load(.acquire);
     if (cur != 255) return cur;
-    const raw = std.c.getenv("TNX_Q2_PASS2_GREEDY_K");
-    const k_val: u8 = if (raw) |p| blk: {
-        const s = std.mem.sliceTo(p, 0);
-        break :blk if (std.mem.eql(u8, s, "16")) 16 else 32;
-    } else 32;
+    const k_val: u8 = f5a_rules.loadLmhSettings(true).q2_pass2_greedy_k;
     g_q2_pass2_greedy_k_state.store(k_val, .release);
     return k_val;
 }
@@ -268,67 +228,38 @@ pub fn setQ2Pass2GreedyKOverride(k_opt: ?u8) void {
 /// Runtime toggle for opt-in small-M (`4 <= M <= 16`) NAX W2A16 Q2-G64 Pass 1 (`TNX_Q2_WIDE_NAX_SMALLM`, cached atomic, default OFF):
 ///   - `0` (default): OFF (uses SIMT `Q2_WIDE_M == 0`)
 ///   - `1` (or `"true"`): compact `BM=16, BN=64, NSG=4` (`BN_SG=16`, 9 KB SMEM -> 3 TGs/core, `NUM_TGS = ceil(VOCAB/64)`)
-///   - `2`: `Q2_WIDE_NAX` (`BM=16, BN=128, NSG=4`, `BN_SG=32`, 18 KB SMEM, `NUM_TGS = ceil(VOCAB/128)`)
 pub fn q2WideNaxSmallMMode() u8 {
     const cur = g_q2_wide_nax_smallm_state.load(.acquire);
     if (cur != 255) return cur;
-    const raw = std.c.getenv("TNX_Q2_WIDE_NAX_SMALLM");
-    const mode: u8 = if (raw) |p| blk: {
-        const s = std.mem.sliceTo(p, 0);
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) break :blk 1;
-        if (std.mem.eql(u8, s, "2")) break :blk 2;
-        break :blk 0;
-    } else 0;
+    const mode: u8 = @intFromBool(f5a_rules.loadLmhSettings(true).q2_wide_nax_smallm);
     g_q2_wide_nax_smallm_state.store(mode, .release);
     return mode;
 }
 
 /// Explicit override for small-M NAX Q2 Pass-1 parity/benchmark harnesses (`null` restores env-driven cache).
 pub fn setQ2WideNaxSmallMOverride(mode: ?u8) void {
-    g_q2_wide_nax_smallm_state.store(mode orelse 255, .release);
+    const v: u8 = if (mode) |m| (if (m != 0) 1 else 0) else 255;
+    g_q2_wide_nax_smallm_state.store(v, .release);
 }
 
-/// Effective max rows per Q2-G64 Pass-1 call: `q2_max_m` (`1024`) when NAX Q2 Pass-1 is enabled, else `128`
-/// (preserving 2-pass `WIDE_REG_W` chunking when NAX Q2 is disabled instead of `TM=8` fallback).
+/// Effective max rows per Q2-G64 Pass-1 call: `q2_max_m` (`1024`) when NAX Q2 Pass-1 is enabled, else `128`.
 pub fn q2MaxM() c_int {
-    return if (q2WideNaxM128Bn64Enabled() or q2WideNaxM128Enabled() or q2WideNaxEnabled() or q2WideNaxI8Enabled() or q2WideNaxI8M128Enabled()) q2_max_m else 128;
+    return if (q2WideNaxM128Bn64Enabled() or q2WideNaxEnabled()) q2_max_m else 128;
 }
 
-/// Runtime toggle for opt-in W2A8 INT8-NAX Q2-G64 Pass 1 (`TNX_Q2_WIDE_NAX_I8=1`, cached atomic, default OFF).
-pub fn q2WideNaxI8Enabled() bool {
-    const cur = g_q2_wide_nax_i8_state.load(.acquire);
-    if (cur != 255) return cur != 0;
-    const raw = std.c.getenv("TNX_Q2_WIDE_NAX_I8");
-    const on: u8 = if (raw) |p| blk: {
-        const s = std.mem.sliceTo(p, 0);
-        break :blk if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) 1 else 0;
-    } else 0;
-    g_q2_wide_nax_i8_state.store(on, .release);
-    return on != 0;
-}
-
-/// Explicit override for W2A8 parity/benchmark harnesses (`null` restores env-driven cache).
-pub fn setQ2WideNaxI8Override(enable: ?bool) void {
-    g_q2_wide_nax_i8_state.store(if (enable) |v| @intFromBool(v) else 255, .release);
-}
-
-/// Runtime toggle for opt-in W2A8 INT8-NAX BM=128 BN=64 (`BN_SG=16`, `NSG=4`, 5.25 KB SMEM) Q2-G64 Pass 1
-/// for `M > 64` (`TNX_Q2_WIDE_NAX_I8_M128=1`, cached atomic, default OFF): 236 TOP/s INT8 NAX + 2x fewer Q2 reads.
-pub fn q2WideNaxI8M128Enabled() bool {
-    const cur = g_q2_wide_nax_i8_m128_state.load(.acquire);
-    if (cur != 255) return cur != 0;
-    const raw = std.c.getenv("TNX_Q2_WIDE_NAX_I8_M128");
-    const on: u8 = if (raw) |p| blk: {
-        const s = std.mem.sliceTo(p, 0);
-        break :blk if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) 1 else 0;
-    } else 0;
-    g_q2_wide_nax_i8_m128_state.store(on, .release);
-    return on != 0;
-}
-
-/// Explicit override for W2A8 BM=128 BN=64 parity/benchmark harnesses (`null` restores env-driven cache).
-pub fn setQ2WideNaxI8M128Override(enable: ?bool) void {
-    g_q2_wide_nax_i8_m128_state.store(if (enable) |v| @intFromBool(v) else 255, .release);
+fn currentLmhSettings(nax_avail: bool) f5a_rules.LmhSettings {
+    const base = f5a_rules.loadLmhSettings(nax_avail);
+    const wn = g_q2_wide_nax_state.load(.acquire);
+    const sm = g_q2_wide_nax_smallm_state.load(.acquire);
+    const m128 = g_q2_wide_nax_m128_bn64_state.load(.acquire);
+    const gk = g_q2_pass2_greedy_k_state.load(.acquire);
+    return .{
+        .nax_available = nax_avail,
+        .q2_wide_nax = if (wn != 255) (wn != 0) else base.q2_wide_nax,
+        .q2_wide_nax_smallm = if (sm != 255) (sm != 0) else base.q2_wide_nax_smallm,
+        .q2_wide_nax_m128_bn64 = if (m128 != 255) (m128 != 0) else base.q2_wide_nax_m128_bn64,
+        .q2_pass2_greedy_k = if (gk != 255) gk else base.q2_pass2_greedy_k,
+    };
 }
 var swiglu_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var narrow_blk_maj_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
@@ -461,16 +392,13 @@ fn gemvKernelWithOpts(is_row: bool, nsg: c_int, pipe: bool) !mlx.mlx_fast_metal_
 }
 
 fn envGemvFastMode() u8 {
-    const raw = std.c.getenv("TNX_H8_GEMV_FAST") orelse return 0;
-    const parsed = std.fmt.parseInt(u8, std.mem.sliceTo(raw, 0), 10) catch 0;
+    const parsed = f5a_rules.loadGemvFastEnv();
     return if (parsed >= 1 and parsed <= 4) parsed else 0;
 }
 
-fn resolveGemvFastMode(raw_mode: u8, m: c_int, n: c_int) u8 {
-    if (raw_mode != 4) return raw_mode;
-    if (n >= 65536 and m <= 6) return 1;
-    if (m == 1 and n < 65536) return 3;
-    return 0;
+fn resolveGemvFastMode(raw_mode: u8, m: c_int, n: c_int, k: c_int, from_env: bool) u8 {
+    if (m < 0 or n < 0 or k < 0) return 0;
+    return f5a_rules.resolveGemvFastMode(raw_mode, @intCast(m), @intCast(n), @intCast(k), from_env);
 }
 
 fn envArgmaxM1FastMode() u8 {
@@ -804,40 +732,6 @@ fn q2Top32WideNaxSmallMKernel(need_lse: bool, top_k_p1_is_1: bool) !mlx.mlx_fast
     return kern;
 }
 
-fn q2Top32WideNaxM128Kernel(need_lse: bool, top_k_p1_is_1: bool) !mlx.mlx_fast_metal_kernel {
-    const eff_k1 = !need_lse and top_k_p1_is_1;
-    const slot_idx: usize = if (need_lse) 2 else @as(usize, @intFromBool(eff_k1));
-    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-    const slot = &q2_top32_wide_nax_m128_kernels[slot_idx];
-    if (slot.*) |kern| return kern;
-    const kname = try std.fmt.allocPrintSentinel(
-        std.heap.c_allocator,
-        "tnx_q2_g64_nax_wide_m128_lse{d}_k1{d}",
-        .{ @intFromBool(need_lse), @intFromBool(eff_k1) },
-        0,
-    );
-    defer std.heap.c_allocator.free(kname);
-    const hdr = try std.fmt.allocPrintSentinel(
-        std.heap.c_allocator,
-        "{s}\n#define Q2_WIDE_NAX_M128 1\n#define NEED_LSE {d}\n#define TOP_K_P1_IS_1 {d}\n",
-        .{ HEADER, @intFromBool(need_lse), @intFromBool(eff_k1) },
-        0,
-    );
-    defer std.heap.c_allocator.free(hdr);
-    const outs_lse = [_][*:0]const u8{ "out_v", "out_i", "out_max", "out_sum" };
-    const outs_nolse = [_][*:0]const u8{ "out_v", "out_i" };
-    const kern = try newKernelWithHeader(
-        kname.ptr,
-        &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" },
-        if (need_lse) &outs_lse else &outs_nolse,
-        SRC_STEP15,
-        hdr.ptr,
-    );
-    slot.* = kern;
-    return kern;
-}
-
 fn q2Top32WideNaxM128Bn64Kernel(need_lse: bool, top_k_p1_is_1: bool) !mlx.mlx_fast_metal_kernel {
     const eff_k1 = !need_lse and top_k_p1_is_1;
     const slot_idx: usize = if (need_lse) 2 else @as(usize, @intFromBool(eff_k1));
@@ -864,103 +758,6 @@ fn q2Top32WideNaxM128Bn64Kernel(need_lse: bool, top_k_p1_is_1: bool) !mlx.mlx_fa
     const kern = try newKernelWithHeader(
         kname.ptr,
         &.{ "x_rot", "wq_q2", "ws_q2", "wb_q2", "mask" },
-        if (need_lse) &outs_lse else &outs_nolse,
-        SRC_STEP15,
-        hdr.ptr,
-    );
-    slot.* = kern;
-    return kern;
-}
-
-fn rotQ2I8Kernel(in_dt: mlx.mlx_dtype) !mlx.mlx_fast_metal_kernel {
-    const dt_idx: usize = switch (in_dt) {
-        .bfloat16 => 0,
-        .float16 => 1,
-        .float32 => 2,
-        else => return error.TurboNaxBadShape,
-    };
-    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-    const slot = &rot_q2_i8_kernels[dt_idx];
-    if (slot.*) |kern| return kern;
-    const names = [3][*:0]const u8{
-        "tnx_hint8_rot_q2i8_bf16",
-        "tnx_hint8_rot_q2i8_f16",
-        "tnx_hint8_rot_q2i8_f32",
-    };
-    const kern = try newKernelWithHeader(
-        names[dt_idx],
-        &.{"x"},
-        &.{ "x_rot", "xq", "xs_sum" },
-        SRC_STEP19,
-        SIGN_LUT_HEADER,
-    );
-    slot.* = kern;
-    return kern;
-}
-
-fn q2Top32WideNaxI8Kernel(need_lse: bool, top_k_p1_is_1: bool, max_tiles: u8) !mlx.mlx_fast_metal_kernel {
-    if (max_tiles < 2 or max_tiles > 4) return error.TurboNaxBadShape;
-    const eff_k1 = !need_lse and top_k_p1_is_1;
-    const mode_idx: usize = if (need_lse) 2 else @as(usize, @intFromBool(eff_k1));
-    const slot_idx: usize = mode_idx * 3 + @as(usize, max_tiles - 2);
-    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-    const slot = &q2_top32_wide_nax_i8_kernels[slot_idx];
-    if (slot.*) |kern| return kern;
-    const kname = try std.fmt.allocPrintSentinel(
-        std.heap.c_allocator,
-        "tnx_q2_g64_nax_i8_wide_lse{d}_k1{d}_mt{d}",
-        .{ @intFromBool(need_lse), @intFromBool(eff_k1), max_tiles },
-        0,
-    );
-    defer std.heap.c_allocator.free(kname);
-    const hdr = try std.fmt.allocPrintSentinel(
-        std.heap.c_allocator,
-        "{s}\n#define Q2_WIDE_NAX_I8 1\n#define MAX_TILES {d}\n#define NEED_LSE {d}\n#define TOP_K_P1_IS_1 {d}\n",
-        .{ HEADER, max_tiles, @intFromBool(need_lse), @intFromBool(eff_k1) },
-        0,
-    );
-    defer std.heap.c_allocator.free(hdr);
-    const outs_lse = [_][*:0]const u8{ "out_v", "out_i", "out_max", "out_sum" };
-    const outs_nolse = [_][*:0]const u8{ "out_v", "out_i" };
-    const kern = try newKernelWithHeader(
-        kname.ptr,
-        &.{ "xq", "xs_sum", "wq_q2", "ws_q2", "wb_q2", "mask" },
-        if (need_lse) &outs_lse else &outs_nolse,
-        SRC_STEP15,
-        hdr.ptr,
-    );
-    slot.* = kern;
-    return kern;
-}
-
-fn q2Top32WideNaxI8M128Kernel(need_lse: bool, top_k_p1_is_1: bool) !mlx.mlx_fast_metal_kernel {
-    const eff_k1 = !need_lse and top_k_p1_is_1;
-    const slot_idx: usize = if (need_lse) 2 else @as(usize, @intFromBool(eff_k1));
-    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-    const slot = &q2_top32_wide_nax_i8_m128_kernels[slot_idx];
-    if (slot.*) |kern| return kern;
-    const kname = try std.fmt.allocPrintSentinel(
-        std.heap.c_allocator,
-        "tnx_q2_g64_nax_i8_m128_lse{d}_k1{d}",
-        .{ @intFromBool(need_lse), @intFromBool(eff_k1) },
-        0,
-    );
-    defer std.heap.c_allocator.free(kname);
-    const hdr = try std.fmt.allocPrintSentinel(
-        std.heap.c_allocator,
-        "{s}\n#define Q2_WIDE_NAX_I8_M128 1\n#define NEED_LSE {d}\n#define TOP_K_P1_IS_1 {d}\n",
-        .{ HEADER, @intFromBool(need_lse), @intFromBool(eff_k1) },
-        0,
-    );
-    defer std.heap.c_allocator.free(hdr);
-    const outs_lse = [_][*:0]const u8{ "out_v", "out_i", "out_max", "out_sum" };
-    const outs_nolse = [_][*:0]const u8{ "out_v", "out_i" };
-    const kern = try newKernelWithHeader(
-        kname.ptr,
-        &.{ "xq", "xs_sum", "wq_q2", "ws_q2", "wb_q2", "mask" },
         if (need_lse) &outs_lse else &outs_nolse,
         SRC_STEP15,
         hdr.ptr,
@@ -1137,8 +934,8 @@ pub fn gemvHint8PreRotatedWithPipe(x_rot: mlx.mlx_array, wq: mlx.mlx_array, ws: 
         2, 4, 8 => nsg,
         else => 4,
     };
-    const raw_fast_mode: u8 = if (m >= 1 and m <= 8 and n >= 2048 and k >= 2048) envGemvFastMode() else 0;
-    const fast_mode: u8 = resolveGemvFastMode(raw_fast_mode, m, n);
+    const raw_fast_mode: u8 = envGemvFastMode();
+    const fast_mode: u8 = resolveGemvFastMode(raw_fast_mode, m, n, k, true);
     return runGemvWithPipe(x_rot, wq, ws, m, n, b_blk, use_nsg, @intFromBool(is_row), (m > 1) and pipe, fast_mode, out, s);
 }
 
@@ -1158,7 +955,7 @@ pub fn gemvHint8PreRotatedWithFastMode(x_rot: mlx.mlx_array, wq: mlx.mlx_array, 
     const f = bf64.Format.hint8(@intCast(k)).?;
     const is_row = mlx.getShape(ws).len == 1;
     const b_blk = hint8_gemv.resolveRowBBlk(f, m, k, is_row);
-    const resolved_mode = resolveGemvFastMode(fast_mode, m, n);
+    const resolved_mode = resolveGemvFastMode(fast_mode, m, n, k, false);
     return runGemvWithPipe(x_rot, wq, ws, m, n, b_blk, 4, @intFromBool(is_row), m > 1, resolved_mode, out, s);
 }
 
@@ -1756,11 +1553,7 @@ pub const Q2Pass1Out = struct {
 
 fn q2StageXMode(m: c_int, k: c_int, mode_override: ?u8) u8 {
     if (k > 2048) return 0;
-    const mode: u8 = mode_override orelse blk_m: {
-        const raw = std.c.getenv("TNX_Q2_STAGE_X_MODE") orelse break :blk_m 0;
-        const parsed = std.fmt.parseInt(u8, std.mem.sliceTo(raw, 0), 10) catch 0;
-        break :blk_m parsed;
-    };
+    const mode: u8 = mode_override orelse 0;
     return switch (mode) {
         1 => if (m <= 7) 1 else if (m <= 8) 2 else 0,
         2 => if (m <= 3) 1 else if (m <= 8) 2 else 0,
@@ -1805,71 +1598,6 @@ pub fn q2Pass1ScanWithStageX(
     return q2Pass1ScanImpl(x, q2_w, q2_s, q2_b, out_dt, vocab, top_k_p1_in, need_lse, suppress_mask_opt, stage_x, sum64_tg, s);
 }
 
-const RotQ2I8Out = struct {
-    x_rot: mlx.mlx_array,
-    xq: mlx.mlx_array,
-    xs_sum: mlx.mlx_array,
-};
-
-fn rotateHint8WithQ2G64Quant(
-    x: mlx.mlx_array,
-    h_blk: c_int,
-    out_dt: mlx.mlx_dtype,
-    s: mlx.mlx_stream,
-) !RotQ2I8Out {
-    const xs = mlx.getShape(x);
-    if (xs.len != 2) return error.TurboNaxBadShape;
-    const m = xs[0];
-    const k = xs[1];
-    if (m < 1 or (h_blk != 64 and h_blk != 128 and h_blk != 256) or k < h_blk or @rem(k, h_blk) != 0 or k > max_k) {
-        return error.TurboNaxBadShape;
-    }
-    if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
-
-    const kern = try rotQ2I8Kernel(mlx.mlx_array_dtype(x));
-    const nb = @divExact(k, h_blk);
-    const ng64 = @divExact(k, 64);
-    const invb: u32 = @bitCast(bf64.invSqrt(@intCast(h_blk)));
-    const key = RotQ2I8CfgKey{ .m = m, .k = k, .h_blk = h_blk, .invb = invb, .out_dt = out_dt };
-    _ = std.c.pthread_mutex_lock(&g_gemv_mu);
-    const cfg = g_rot_q2_i8_cfgs.get(key) orelse blk_rc: {
-        const c = mlx.mlx_fast_metal_kernel_config_new();
-        errdefer {
-            _ = mlx.mlx_fast_metal_kernel_config_free(c);
-            _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-        }
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ m, k }, 2, out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ m, k }, 2, .int8));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ ng64, m, 2 }, 3, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divTrunc(nb + 3, 4) * 128, m, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H_BLK", h_blk));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INVB", @bitCast(invb)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OT", out_dt));
-        try g_rot_q2_i8_cfgs.put(std.heap.c_allocator, key, c);
-        break :blk_rc c;
-    };
-    _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-
-    const ins = [_]mlx.mlx_array{x};
-    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
-
-    var x_rot = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(x_rot);
-    var xq = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(xq);
-    var xs_sum = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(xs_sum);
-    try mlx.check(mlx.mlx_vector_array_get(&x_rot, ov, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&xq, ov, 1));
-    try mlx.check(mlx.mlx_vector_array_get(&xs_sum, ov, 2));
-    return .{ .x_rot = x_rot, .xq = xq, .xs_sum = xs_sum };
-}
-
 fn q2Pass1ScanImpl(
     x: mlx.mlx_array,
     q2_w: mlx.mlx_array,
@@ -1890,49 +1618,15 @@ fn q2Pass1ScanImpl(
     const k = xs[1];
 
     const is_wide = (m > max_m);
-    const nax_avail = sdk.mlx_device.naxAvailable();
-    const smallm_nax_mode = q2WideNaxSmallMMode();
-    const base_plan = f5a_rules.resolveQ2Pass1Plan(@intCast(m), @intCast(k), @intCast(vocab), if (top_k_p1_in) |tk| @intCast(tk) else null, .{
-        .nax_available = nax_avail,
-        .q2_wide_nax = q2WideNaxEnabled(),
-        .q2_wide_nax_smallm = (smallm_nax_mode == 1),
-        .q2_wide_nax_m128_bn64 = q2WideNaxM128Bn64Enabled(),
-    }) orelse return error.TurboNaxBadShape;
-    const x_in_dt = mlx.mlx_array_dtype(x);
-    const x_rot_ok = (x_in_dt == .bfloat16 or x_in_dt == .float16 or x_in_dt == .float32);
-    const want_wide_nax_i8_m128 = (m > 64) and q2WideNaxI8M128Enabled() and x_rot_ok and (@rem(k, 64) == 0) and nax_avail;
-    const want_wide_nax_i8 = is_wide and !want_wide_nax_i8_m128 and q2WideNaxI8Enabled() and x_rot_ok and (@rem(k, 64) == 0) and nax_avail;
-    const i8_m128_bn_cand: c_int = if (want_wide_nax_i8_m128) 64 else @intCast(base_plan.bn);
-    const i8_m128_ntgs_cand = @divTrunc(vocab + i8_m128_bn_cand - 1, i8_m128_bn_cand);
-    const i8_m128_tk_cand: c_int = top_k_p1_in orelse if (i8_m128_ntgs_cand >= 8) 4 else 32;
-    const use_wide_nax_i8_m128 = want_wide_nax_i8_m128 and (i8_m128_tk_cand <= 16);
-    const use_smallm_nax64_pre = (base_plan.route == .nax_smallm_bn64);
-    const use_m128_bn64_pre = (base_plan.route == .nax_m128_bn64) and !use_wide_nax_i8_m128 and !want_wide_nax_i8;
-    const bn: c_int = if (use_smallm_nax64_pre or use_m128_bn64_pre or use_wide_nax_i8_m128) 64 else 128;
-    const num_tgs: c_int = if (bn == @as(c_int, @intCast(base_plan.bn))) @intCast(base_plan.num_tgs) else @divTrunc(vocab + bn - 1, bn);
-    const top_k_p1: c_int = if (bn == @as(c_int, @intCast(base_plan.bn))) @intCast(base_plan.top_k_p1) else (top_k_p1_in orelse if (num_tgs >= 8) 4 else 32);
+    const settings = currentLmhSettings(sdk.mlx_device.naxAvailable());
+    const plan = f5a_rules.resolveQ2Pass1Plan(@intCast(m), @intCast(k), @intCast(vocab), if (top_k_p1_in) |tk| @intCast(tk) else null, settings) orelse return error.TurboNaxBadShape;
+    const num_tgs: c_int = @intCast(plan.num_tgs);
+    const top_k_p1: c_int = @intCast(plan.top_k_p1);
     const cap_bits: u32 = 0;
     const inv_cap_bits: u32 = 0;
     const top_k_p1_is_1 = (top_k_p1 == 1 and !need_lse);
-    const use_wide_nax_i8 = want_wide_nax_i8 and (top_k_p1 <= 16);
-    const uses_nax_i8 = use_wide_nax_i8_m128 or use_wide_nax_i8;
 
-    var xq_i8_opt: ?mlx.mlx_array = null;
-    defer if (xq_i8_opt) |arr| {
-        _ = mlx.mlx_array_free(arr);
-    };
-    var xs_sum_opt: ?mlx.mlx_array = null;
-    defer if (xs_sum_opt) |arr| {
-        _ = mlx.mlx_array_free(arr);
-    };
-
-    const x_rot = if (uses_nax_i8) blk_rot_i8: {
-        const f = bf64.Format.hint8(@intCast(k)) orelse return error.TurboNaxBadShape;
-        const rq = try rotateHint8WithQ2G64Quant(x, @intCast(f.h), .float16, s);
-        xq_i8_opt = rq.xq;
-        xs_sum_opt = rq.xs_sum;
-        break :blk_rot_i8 rq.x_rot;
-    } else if (m <= max_m)
+    const x_rot = if (m <= max_m)
         try hint8_gemv.rotateHint8XWithDtype(x, .float16, s)
     else blk_rot: {
         const f = bf64.Format.hint8(@intCast(k)) orelse return error.TurboNaxBadShape;
@@ -1948,24 +1642,16 @@ fn q2Pass1ScanImpl(
     };
 
     const xrot_dt = mlx.mlx_array_dtype(x_rot);
-    const use_wide_nax_smallm = use_smallm_nax64_pre and (xrot_dt == .float16);
-    const use_wide_nax_m128_bn64 = use_m128_bn64_pre and (xrot_dt == .float16);
-    const use_wide_nax_m128 = (m > 64) and !uses_nax_i8 and !use_wide_nax_m128_bn64 and q2WideNaxM128Enabled() and (@rem(k, 64) == 0) and (top_k_p1 <= 16) and (xrot_dt == .float16) and nax_avail;
-    const use_wide_nax = ((base_plan.route == .nax_bn128) or ((!is_wide) and (m >= 4) and (smallm_nax_mode == 2) and (@rem(k, 64) == 0) and (top_k_p1 <= 16) and nax_avail)) and !uses_nax_i8 and !use_wide_nax_m128_bn64 and !use_wide_nax_m128 and !use_wide_nax_smallm and (xrot_dt == .float16);
-    const uses_nax_p1 = uses_nax_i8 or use_wide_nax_m128_bn64 or use_wide_nax_m128 or use_wide_nax or use_wide_nax_smallm;
+    const use_wide_nax_smallm = (plan.route == .nax_smallm_bn64) and (xrot_dt == .float16);
+    const use_wide_nax_m128_bn64 = (plan.route == .nax_m128_bn64) and (xrot_dt == .float16);
+    const use_wide_nax = (plan.route == .nax_bn128) and (xrot_dt == .float16);
+    const uses_nax_p1 = use_wide_nax_m128_bn64 or use_wide_nax or use_wide_nax_smallm;
     const wide_reg_w = is_wide and !uses_nax_p1 and m <= 128 and sum64_tg and k <= 2048 and top_k_p1 <= 8;
     const wide_cap: c_int = if (m <= 80) 80 else 128;
-    const max_tiles_i8: u8 = if (use_wide_nax_i8) (if (m <= 32) 2 else if (m <= 48) 3 else 4) else 0;
-    const tg_threads: c_int = if (use_wide_nax_m128) 256 else if (uses_nax_i8 or use_wide_nax_m128_bn64 or use_wide_nax or use_wide_nax_smallm) 128 else 256;
+    const tg_threads: c_int = @intCast(plan.tg_x);
 
-    const kern1 = if (use_wide_nax_i8_m128)
-        try q2Top32WideNaxI8M128Kernel(need_lse, top_k_p1_is_1)
-    else if (use_wide_nax_i8)
-        try q2Top32WideNaxI8Kernel(need_lse, top_k_p1_is_1, max_tiles_i8)
-    else if (use_wide_nax_m128_bn64)
+    const kern1 = if (use_wide_nax_m128_bn64)
         try q2Top32WideNaxM128Bn64Kernel(need_lse, top_k_p1_is_1)
-    else if (use_wide_nax_m128)
-        try q2Top32WideNaxM128Kernel(need_lse, top_k_p1_is_1)
     else if (use_wide_nax_smallm)
         try q2Top32WideNaxSmallMKernel(need_lse, top_k_p1_is_1)
     else if (use_wide_nax)
@@ -1986,11 +1672,11 @@ fn q2Pass1ScanImpl(
         .wide_reg_w = wide_reg_w,
         .wide_nax = use_wide_nax,
         .wide_nax_smallm = use_wide_nax_smallm,
-        .wide_nax_m128 = use_wide_nax_m128,
+        .wide_nax_m128 = false,
         .wide_nax_m128_bn64 = use_wide_nax_m128_bn64,
-        .wide_nax_i8 = use_wide_nax_i8,
-        .wide_nax_i8_m128 = use_wide_nax_i8_m128,
-        .max_tiles = max_tiles_i8,
+        .wide_nax_i8 = false,
+        .wide_nax_i8_m128 = false,
+        .max_tiles = 0,
         .cap_bits = cap_bits,
         .inv_cap_bits = inv_cap_bits,
         .x_dt = xrot_dt,
@@ -2025,20 +1711,14 @@ fn q2Pass1ScanImpl(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TOP_K_P1", top_k_p1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SOFTCAP_BITS", @bitCast(cap_bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "INV_SOFTCAP_BITS", @bitCast(inv_cap_bits)));
-        if (!uses_nax_i8) {
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "XT", xrot_dt));
-        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "XT", xrot_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TY", out_dt));
         try g_topk_q2_cfgs.put(std.heap.c_allocator, key1, cfg);
         break :blk_cfg1 cfg;
     };
     _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
-    const ins1_i8 = [_]mlx.mlx_array{ xq_i8_opt orelse x_rot, xs_sum_opt orelse x_rot, q2_w, q2_s, q2_b, mask_arr };
     const ins1_f16 = [_]mlx.mlx_array{ x_rot, q2_w, q2_s, q2_b, mask_arr };
-    const iv1 = if (uses_nax_i8)
-        mlx.mlx_vector_array_new_data(&ins1_i8, ins1_i8.len)
-    else
-        mlx.mlx_vector_array_new_data(&ins1_f16, ins1_f16.len);
+    const iv1 = mlx.mlx_vector_array_new_data(&ins1_f16, ins1_f16.len);
     defer _ = mlx.mlx_vector_array_free(iv1);
     var ov1 = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov1);
@@ -2105,7 +1785,7 @@ pub fn q2Top32RerankPass2WithOpts(
 
     const cap_bits: u32 = 0;
     const inv_cap_bits: u32 = 0;
-    const rerank_k: u8 = f5a_rules.resolveQ2Pass2RerankK(need_lse, return_topk, .{ .q2_pass2_greedy_k = q2Pass2GreedyK() });
+    const rerank_k: u8 = f5a_rules.resolveQ2Pass2RerankK(need_lse, return_topk, currentLmhSettings(true));
     const kern2 = try q2Top32RerankKernelWithOpts(is_row, need_lse, eff_return_topk, rerank_k);
     const key2 = Top32RerankCfgKey{
         .m = p1.m,
@@ -3097,18 +2777,12 @@ fn checkQ2Pass1Parity(
 /// across `stage_x={0,1,2}`, `need_lse={false,true}`, `top_k_p1={1,4}`, `sum64_tg`, and `k={2048,2560}`.
 pub fn runBugfixQ2StageXParity(s: mlx.mlx_stream) !void {
     setQ2WideNaxOverride(false);
-    setQ2WideNaxM128Override(false);
     setQ2WideNaxM128Bn64Override(false);
-    setQ2WideNaxI8Override(false);
-    setQ2WideNaxI8M128Override(false);
     setQ2WideNaxSmallMOverride(0);
     setQ2Pass2GreedyKOverride(32);
     defer {
         setQ2WideNaxOverride(null);
-        setQ2WideNaxM128Override(null);
         setQ2WideNaxM128Bn64Override(null);
-        setQ2WideNaxI8Override(null);
-        setQ2WideNaxI8M128Override(null);
         setQ2WideNaxSmallMOverride(null);
         setQ2Pass2GreedyKOverride(null);
     }
@@ -3338,16 +3012,10 @@ pub fn runWave5Q2NaxParity(st: mlx.mlx_stream) !void {
     if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
     defer {
         setQ2WideNaxOverride(null);
-        setQ2WideNaxM128Override(null);
         setQ2WideNaxM128Bn64Override(null);
-        setQ2WideNaxI8Override(null);
-        setQ2WideNaxI8M128Override(null);
         setQ2Pass2GreedyKOverride(null);
     }
-    setQ2WideNaxM128Override(false);
     setQ2WideNaxM128Bn64Override(false);
-    setQ2WideNaxI8Override(false);
-    setQ2WideNaxI8M128Override(false);
     setQ2Pass2GreedyKOverride(32);
 
     const vocab: c_int = 248320;
@@ -3546,458 +3214,6 @@ pub fn runWave5Q2NaxParity(st: mlx.mlx_stream) !void {
     }
 
     std.debug.print("gpu-nax hint8_decode: wave5 Q2-G64 NAX wide-M parity -> {s}\n", .{
-        if (all_ok) "ok" else "FAIL",
-    });
-    if (!all_ok) return error.ParityTestFailed;
-}
-
-/// Wave-8C parity, 0-ULP determinism, and 20x warm GPU microbench for opt-in W2A8 INT8-NAX Q2-G64 Pass 1
-/// (`TNX_Q2_WIDE_NAX_I8=1`, `Q2_WIDE_NAX_I8 == 1`) vs W2A16 (`TNX_Q2_WIDE_NAX=1`) and SIMT `Q2_WIDE_M`
-/// at full Qwen4 LM-head shape (`M = 32, 48, 64, 80`, `K = 2048`, `V = 248320`).
-pub fn runWave8CQ2W2A8Parity(st: mlx.mlx_stream) !void {
-    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
-    defer {
-        setQ2WideNaxOverride(null);
-        setQ2WideNaxM128Override(null);
-        setQ2WideNaxM128Bn64Override(null);
-        setQ2WideNaxI8Override(null);
-        setQ2WideNaxI8M128Override(null);
-        setQ2Pass2GreedyKOverride(null);
-    }
-    setQ2WideNaxM128Override(false);
-    setQ2WideNaxM128Bn64Override(false);
-    setQ2WideNaxI8M128Override(false);
-    setQ2Pass2GreedyKOverride(32);
-
-    const vocab: c_int = 248320;
-    const k_dim: c_int = 2048;
-    const nb: c_int = @divExact(k_dim, 256);
-    const top_k_chk: c_int = 16;
-
-    var rk_q = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(rk_q);
-    try mlx.check(mlx.mlx_random_key(&rk_q, 0x8C01));
-    var rk_s = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(rk_s);
-    try mlx.check(mlx.mlx_random_key(&rk_s, 0x8C02));
-    const lo_q = mlx.mlx_array_new_int(-127);
-    defer _ = mlx.mlx_array_free(lo_q);
-    const hi_q = mlx.mlx_array_new_int(127);
-    defer _ = mlx.mlx_array_free(hi_q);
-    const lo_s = mlx.mlx_array_new_float(0.002);
-    defer _ = mlx.mlx_array_free(lo_s);
-    const hi_s = mlx.mlx_array_new_float(0.02);
-    defer _ = mlx.mlx_array_free(hi_s);
-
-    var h8_q = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(h8_q);
-    try mlx.check(mlx.mlx_random_randint(&h8_q, lo_q, hi_q, &[_]c_int{ vocab, k_dim }, 2, .int8, rk_q, st));
-    var h8_s = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(h8_s);
-    try mlx.check(mlx.mlx_random_uniform(&h8_s, lo_s, hi_s, &[_]c_int{ nb, vocab }, 2, .float32, rk_s, st));
-    {
-        const ev_w = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ h8_q, h8_s }, 2);
-        defer _ = mlx.mlx_vector_array_free(ev_w);
-        try mlx.check(mlx.mlx_eval(ev_w));
-    }
-
-    var q2w = try quantizeHint8ToQ2G64(h8_q, h8_s, st);
-    defer q2w.deinit();
-    {
-        const ev_q2 = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ q2w.q, q2w.s, q2w.b }, 3);
-        defer _ = mlx.mlx_vector_array_free(ev_q2);
-        try mlx.check(mlx.mlx_eval(ev_q2));
-    }
-
-    var all_ok = true;
-
-    for ([_]c_int{ 32, 48, 64, 80 }) |m_val| {
-        const m_u: usize = @intCast(m_val);
-        var rk_x = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(rk_x);
-        try mlx.check(mlx.mlx_random_key(&rk_x, 0x8D00 + @as(u64, @intCast(m_val))));
-        var x_bf16 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x_bf16);
-        try mlx.check(mlx.mlx_random_normal(&x_bf16, &[_]c_int{ m_val, k_dim }, 2, .bfloat16, 0.0, 0.3, rk_x, st));
-        try mlx.check(mlx.mlx_array_eval(x_bf16));
-
-        // 0) Reference SIMT Q2-G64 Pass 1
-        setQ2WideNaxOverride(false);
-        setQ2WideNaxI8Override(false);
-        var simt_p1 = try q2Pass1Scan(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, 4, true, null, st);
-        defer simt_p1.deinit();
-
-        // 1) Reference W2A16 NAX (`TNX_Q2_WIDE_NAX=1`)
-        setQ2WideNaxOverride(true);
-        setQ2WideNaxI8Override(false);
-        const w16_rr = try greedyArgmaxQ2G64RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, null, st);
-        defer _ = mlx.mlx_array_free(w16_rr);
-        var w16_tk = try gemvQ2G64Top32RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-        defer w16_tk.deinit();
-        var w16_p1 = try q2Pass1Scan(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, 4, true, null, st);
-        defer w16_p1.deinit();
-
-        // 2) Candidate W2A8 INT8-NAX (`TNX_Q2_WIDE_NAX_I8=1`, 2x repeated runs for 0-ULP determinism)
-        setQ2WideNaxOverride(false);
-        setQ2WideNaxI8Override(true);
-        const i8_rr_a = try greedyArgmaxQ2G64RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, null, st);
-        defer _ = mlx.mlx_array_free(i8_rr_a);
-        const i8_rr_b = try greedyArgmaxQ2G64RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, null, st);
-        defer _ = mlx.mlx_array_free(i8_rr_b);
-        var i8_tk_a = try gemvQ2G64Top32RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-        defer i8_tk_a.deinit();
-        var i8_tk_b = try gemvQ2G64Top32RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-        defer i8_tk_b.deinit();
-        var i8_nolse = try gemvQ2G64Top32RerankHint8NoLse(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-        defer i8_nolse.deinit();
-        var i8_p1_a = try q2Pass1Scan(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, 4, true, null, st);
-        defer i8_p1_a.deinit();
-        var i8_p1_b = try q2Pass1Scan(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, 4, true, null, st);
-        defer i8_p1_b.deinit();
-        const i8_fast_a = try greedyArgmaxQ2G64Fast(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, st);
-        defer _ = mlx.mlx_array_free(i8_fast_a);
-        const i8_fast_b = try greedyArgmaxQ2G64Fast(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, st);
-        defer _ = mlx.mlx_array_free(i8_fast_b);
-
-        {
-            const ev_all = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{
-                w16_rr, w16_tk.ids, w16_tk.logprobs,
-                i8_rr_a, i8_rr_b, i8_tk_a.ids, i8_tk_a.logprobs,
-                i8_tk_b.ids, i8_tk_b.logprobs, i8_nolse.ids, i8_nolse.logprobs,
-                i8_fast_a, i8_fast_b,
-            }, 13);
-            defer _ = mlx.mlx_vector_array_free(ev_all);
-            try mlx.check(mlx.mlx_eval(ev_all));
-        }
-        try evalQ2Pass1Out(&simt_p1, true);
-        try evalQ2Pass1Out(&w16_p1, true);
-        try evalQ2Pass1Out(&i8_p1_a, true);
-        try evalQ2Pass1Out(&i8_p1_b, true);
-
-        // 0-ULP repeat determinism checks
-        const n_tgs_u: usize = @intCast(i8_p1_a.num_tgs);
-        const p1_vi_len = m_u * n_tgs_u * 4;
-        const p1_ms_len = m_u * n_tgs_u;
-        const i8_va = (mlx.mlx_array_data_float32(i8_p1_a.out_v) orelse return error.NoHostData)[0..p1_vi_len];
-        const i8_vb = (mlx.mlx_array_data_float32(i8_p1_b.out_v) orelse return error.NoHostData)[0..p1_vi_len];
-        const i8_ia = (mlx.mlx_array_data_int32(i8_p1_a.out_i) orelse return error.NoHostData)[0..p1_vi_len];
-        const i8_ib = (mlx.mlx_array_data_int32(i8_p1_b.out_i) orelse return error.NoHostData)[0..p1_vi_len];
-        const i8_ma = (mlx.mlx_array_data_float32(i8_p1_a.out_max) orelse return error.NoHostData)[0..p1_ms_len];
-        const i8_mb = (mlx.mlx_array_data_float32(i8_p1_b.out_max) orelse return error.NoHostData)[0..p1_ms_len];
-        const i8_sa = (mlx.mlx_array_data_float32(i8_p1_a.out_sum) orelse return error.NoHostData)[0..p1_ms_len];
-        const i8_sb = (mlx.mlx_array_data_float32(i8_p1_b.out_sum) orelse return error.NoHostData)[0..p1_ms_len];
-        var det_ok = true;
-        for (0..p1_vi_len) |i| {
-            if (@as(u32, @bitCast(i8_va[i])) != @as(u32, @bitCast(i8_vb[i])) or i8_ia[i] != i8_ib[i]) {
-                det_ok = false;
-                break;
-            }
-        }
-        for (0..p1_ms_len) |i| {
-            if (@as(u32, @bitCast(i8_ma[i])) != @as(u32, @bitCast(i8_mb[i])) or @as(u32, @bitCast(i8_sa[i])) != @as(u32, @bitCast(i8_sb[i]))) {
-                det_ok = false;
-                break;
-            }
-        }
-        const rr_a = (mlx.mlx_array_data_int32(i8_rr_a) orelse return error.NoHostData)[0..m_u];
-        const rr_b = (mlx.mlx_array_data_int32(i8_rr_b) orelse return error.NoHostData)[0..m_u];
-        const fst_a = (mlx.mlx_array_data_int32(i8_fast_a) orelse return error.NoHostData)[0..m_u];
-        const fst_b = (mlx.mlx_array_data_int32(i8_fast_b) orelse return error.NoHostData)[0..m_u];
-        for (0..m_u) |r| {
-            if (rr_a[r] != rr_b[r] or fst_a[r] != fst_b[r]) det_ok = false;
-        }
-        const tk_len = m_u * @as(usize, @intCast(top_k_chk));
-        const tk_ia = (mlx.mlx_array_data_int32(i8_tk_a.ids) orelse return error.NoHostData)[0..tk_len];
-        const tk_ib = (mlx.mlx_array_data_int32(i8_tk_b.ids) orelse return error.NoHostData)[0..tk_len];
-        const tk_la = (mlx.mlx_array_data_float32(i8_tk_a.logprobs) orelse return error.NoHostData)[0..tk_len];
-        const tk_lb = (mlx.mlx_array_data_float32(i8_tk_b.logprobs) orelse return error.NoHostData)[0..tk_len];
-        for (0..tk_len) |i| {
-            if (tk_ia[i] != tk_ib[i] or @as(u32, @bitCast(tk_la[i])) != @as(u32, @bitCast(tk_lb[i]))) {
-                det_ok = false;
-                break;
-            }
-        }
-
-        // Parity vs W2A16 and SIMT Q2-G64
-        const ref_rr = (mlx.mlx_array_data_int32(w16_rr) orelse return error.NoHostData)[0..m_u];
-        const ref_tk_i = (mlx.mlx_array_data_int32(w16_tk.ids) orelse return error.NoHostData)[0..tk_len];
-        const ref_tk_l = (mlx.mlx_array_data_float32(w16_tk.logprobs) orelse return error.NoHostData)[0..tk_len];
-        const nl_i = (mlx.mlx_array_data_int32(i8_nolse.ids) orelse return error.NoHostData)[0..tk_len];
-        const nl_v = (mlx.mlx_array_data_float32(i8_nolse.logprobs) orelse return error.NoHostData)[0..tk_len];
-        const w16_v = (mlx.mlx_array_data_float32(w16_p1.out_v) orelse return error.NoHostData)[0..p1_vi_len];
-        const simt_v = (mlx.mlx_array_data_float32(simt_p1.out_v) orelse return error.NoHostData)[0..p1_vi_len];
-
-        var rr_top1_match: usize = 0;
-        var tk_top1_match: usize = 0;
-        var tk_top16_hits: usize = 0;
-        var max_lp_diff: f32 = 0.0;
-        var nolse_id_diffs: usize = 0;
-        var max_nolse_rel_diff: f32 = 0.0;
-        const tk_u: usize = @intCast(top_k_chk);
-        for (0..m_u) |r| {
-            if (rr_a[r] == ref_rr[r]) rr_top1_match += 1;
-            const base = r * tk_u;
-            if (tk_ia[base] == ref_tk_i[base]) tk_top1_match += 1;
-            for (0..tk_u) |j| {
-                const nid = tk_ia[base + j];
-                if (nl_i[base + j] != nid) nolse_id_diffs += 1;
-                const d_rel = @abs((nl_v[base + j] - nl_v[base]) - (tk_la[base + j] - tk_la[base]));
-                if (d_rel > max_nolse_rel_diff) max_nolse_rel_diff = d_rel;
-                for (0..tk_u) |k_idx| {
-                    if (ref_tk_i[base + k_idx] == nid) {
-                        tk_top16_hits += 1;
-                        const ld = @abs(tk_la[base + j] - ref_tk_l[base + k_idx]);
-                        if (ld > max_lp_diff) max_lp_diff = ld;
-                        break;
-                    }
-                }
-            }
-        }
-        const p1_cos_w16 = cosineF32(w16_v, i8_va);
-        const p1_cos_simt = cosineF32(simt_v, i8_va);
-
-        const case_ok = det_ok and
-            std.math.isFinite(p1_cos_w16) and p1_cos_w16 >= 0.999 and
-            std.math.isFinite(p1_cos_simt) and p1_cos_simt >= 0.999 and
-            rr_top1_match == m_u and
-            tk_top1_match == m_u and
-            nolse_id_diffs == 0 and
-            max_nolse_rel_diff <= 1e-4;
-        if (!case_ok) all_ok = false;
-
-        std.debug.print(
-            "[wave8c-q2-w2a8] M={d:2} K=2048 V=248320 det={s} p1_cos_w16={d:.6} p1_cos_simt={d:.6} rr_top1={d}/{d} tk_top1={d}/{d} tk_top16={d}/{d} max_lp_diff={d:.4} nolse_diffs={d} max_nolse_rel={e:.2}\n",
-            .{ m_val, if (det_ok) "0-ULP" else "FAIL", p1_cos_w16, p1_cos_simt, rr_top1_match, m_u, tk_top1_match, m_u, tk_top16_hits, tk_len, max_lp_diff, nolse_id_diffs, max_nolse_rel_diff },
-        );
-    }
-
-    std.debug.print("gpu-nax hint8_decode: wave8c Q2-G64 W2A8 INT8-NAX parity -> {s}\n", .{
-        if (all_ok) "ok" else "FAIL",
-    });
-    if (!all_ok) return error.ParityTestFailed;
-}
-
-/// Wave-10C parity, 0-ULP determinism, and 20x warm GPU microbench for opt-in weight-stationary BM=128
-/// NAX Q2-G64 Pass 1 (`TNX_Q2_WIDE_NAX_M128=1`, `NSG=8, BN_SG=16, BM_CHUNK=128`) vs BM=64 `Q2_WIDE_NAX`
-/// at full Qwen4 LM-head shape (`M = 64, 128, 192, 256`, `K = 2048`, `V = 248320`, `top_k = 32`).
-pub fn runWave10Q2WstatParity(st: mlx.mlx_stream) !void {
-    if (!sdk.mlx_device.naxAvailable()) return error.SkipZigTest;
-    defer {
-        setQ2WideNaxOverride(null);
-        setQ2WideNaxM128Override(null);
-        setQ2WideNaxM128Bn64Override(null);
-        setQ2WideNaxI8Override(null);
-        setQ2WideNaxI8M128Override(null);
-        setQ2Pass2GreedyKOverride(null);
-    }
-    setQ2WideNaxM128Bn64Override(false);
-    setQ2WideNaxI8M128Override(false);
-    setQ2Pass2GreedyKOverride(32);
-
-    const vocab: c_int = 248320;
-    const k_dim: c_int = 2048;
-    const nb: c_int = @divExact(k_dim, 256);
-    const top_k_chk: c_int = 32;
-
-    var rk_q = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(rk_q);
-    try mlx.check(mlx.mlx_random_key(&rk_q, 0x10C1));
-    var rk_s = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(rk_s);
-    try mlx.check(mlx.mlx_random_key(&rk_s, 0x10C2));
-    const lo_q = mlx.mlx_array_new_int(-127);
-    defer _ = mlx.mlx_array_free(lo_q);
-    const hi_q = mlx.mlx_array_new_int(127);
-    defer _ = mlx.mlx_array_free(hi_q);
-    const lo_s = mlx.mlx_array_new_float(0.002);
-    defer _ = mlx.mlx_array_free(lo_s);
-    const hi_s = mlx.mlx_array_new_float(0.02);
-    defer _ = mlx.mlx_array_free(hi_s);
-
-    var h8_q = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(h8_q);
-    try mlx.check(mlx.mlx_random_randint(&h8_q, lo_q, hi_q, &[_]c_int{ vocab, k_dim }, 2, .int8, rk_q, st));
-    var h8_s = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(h8_s);
-    try mlx.check(mlx.mlx_random_uniform(&h8_s, lo_s, hi_s, &[_]c_int{ nb, vocab }, 2, .float32, rk_s, st));
-    {
-        const ev_w = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ h8_q, h8_s }, 2);
-        defer _ = mlx.mlx_vector_array_free(ev_w);
-        try mlx.check(mlx.mlx_eval(ev_w));
-    }
-
-    var q2w = try quantizeHint8ToQ2G64(h8_q, h8_s, st);
-    defer q2w.deinit();
-    {
-        const ev_q2 = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ q2w.q, q2w.s, q2w.b }, 3);
-        defer _ = mlx.mlx_vector_array_free(ev_q2);
-        try mlx.check(mlx.mlx_eval(ev_q2));
-    }
-
-    var all_ok = true;
-
-    for ([_]c_int{ 64, 65, 128, 192, 193, 256 }) |m_val| {
-        const m_u: usize = @intCast(m_val);
-        var rk_x = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(rk_x);
-        try mlx.check(mlx.mlx_random_key(&rk_x, 0x10D0 + @as(u64, @intCast(m_val))));
-        var x_bf16 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x_bf16);
-        try mlx.check(mlx.mlx_random_normal(&x_bf16, &[_]c_int{ m_val, k_dim }, 2, .bfloat16, 0.0, 0.3, rk_x, st));
-        try mlx.check(mlx.mlx_array_eval(x_bf16));
-
-        // 1) Reference BM=64 W2A16 NAX (`TNX_Q2_WIDE_NAX=1`, `M128=0`)
-        setQ2WideNaxI8Override(false);
-        setQ2WideNaxOverride(true);
-        setQ2WideNaxM128Override(false);
-        const ref_rr_arr = try greedyArgmaxQ2G64RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, null, st);
-        defer _ = mlx.mlx_array_free(ref_rr_arr);
-        const ref_fast_arr = try greedyArgmaxQ2G64Fast(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, st);
-        defer _ = mlx.mlx_array_free(ref_fast_arr);
-        var ref_tk = try gemvQ2G64Top32RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-        defer ref_tk.deinit();
-        var ref_p1 = try q2Pass1Scan(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, 4, true, null, st);
-        defer ref_p1.deinit();
-
-        // 2) Candidate BM=128 weight-stationary NAX (`TNX_Q2_WIDE_NAX=1`, `TNX_Q2_WIDE_NAX_M128=1`, 2x repeated for 0-ULP det)
-        setQ2WideNaxOverride(true);
-        setQ2WideNaxM128Override(true);
-        const cand_rr_a = try greedyArgmaxQ2G64RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, null, st);
-        defer _ = mlx.mlx_array_free(cand_rr_a);
-        const cand_rr_b = try greedyArgmaxQ2G64RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, null, st);
-        defer _ = mlx.mlx_array_free(cand_rr_b);
-        const cand_fast_a = try greedyArgmaxQ2G64Fast(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, st);
-        defer _ = mlx.mlx_array_free(cand_fast_a);
-        const cand_fast_b = try greedyArgmaxQ2G64Fast(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, st);
-        defer _ = mlx.mlx_array_free(cand_fast_b);
-        var cand_tk_a = try gemvQ2G64Top32RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-        defer cand_tk_a.deinit();
-        var cand_tk_b = try gemvQ2G64Top32RerankHint8(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-        defer cand_tk_b.deinit();
-        var cand_nolse = try gemvQ2G64Top32RerankHint8NoLse(x_bf16, q2w.q, q2w.s, q2w.b, h8_q, h8_s, .bfloat16, vocab, top_k_chk, null, st);
-        defer cand_nolse.deinit();
-        var cand_p1_a = try q2Pass1Scan(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, 4, true, null, st);
-        defer cand_p1_a.deinit();
-        var cand_p1_b = try q2Pass1Scan(x_bf16, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, 4, true, null, st);
-        defer cand_p1_b.deinit();
-
-        {
-            const ev_all = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{
-                ref_rr_arr, ref_fast_arr, ref_tk.ids, ref_tk.logprobs,
-                cand_rr_a, cand_rr_b, cand_fast_a, cand_fast_b,
-                cand_tk_a.ids, cand_tk_a.logprobs, cand_tk_b.ids, cand_tk_b.logprobs,
-                cand_nolse.ids, cand_nolse.logprobs,
-            }, 14);
-            defer _ = mlx.mlx_vector_array_free(ev_all);
-            try mlx.check(mlx.mlx_eval(ev_all));
-        }
-        try evalQ2Pass1Out(&ref_p1, true);
-        try evalQ2Pass1Out(&cand_p1_a, true);
-        try evalQ2Pass1Out(&cand_p1_b, true);
-
-        const n_tgs_u: usize = @intCast(cand_p1_a.num_tgs);
-        const p1_vi_len = m_u * n_tgs_u * 4;
-        const p1_ms_len = m_u * n_tgs_u;
-        const ref_v = (mlx.mlx_array_data_float32(ref_p1.out_v) orelse return error.NoHostData)[0..p1_vi_len];
-        const ref_i = (mlx.mlx_array_data_int32(ref_p1.out_i) orelse return error.NoHostData)[0..p1_vi_len];
-        const cand_va = (mlx.mlx_array_data_float32(cand_p1_a.out_v) orelse return error.NoHostData)[0..p1_vi_len];
-        const cand_vb = (mlx.mlx_array_data_float32(cand_p1_b.out_v) orelse return error.NoHostData)[0..p1_vi_len];
-        const cand_ia = (mlx.mlx_array_data_int32(cand_p1_a.out_i) orelse return error.NoHostData)[0..p1_vi_len];
-        const cand_ib = (mlx.mlx_array_data_int32(cand_p1_b.out_i) orelse return error.NoHostData)[0..p1_vi_len];
-        const cand_ma = (mlx.mlx_array_data_float32(cand_p1_a.out_max) orelse return error.NoHostData)[0..p1_ms_len];
-        const cand_mb = (mlx.mlx_array_data_float32(cand_p1_b.out_max) orelse return error.NoHostData)[0..p1_ms_len];
-        const cand_sa = (mlx.mlx_array_data_float32(cand_p1_a.out_sum) orelse return error.NoHostData)[0..p1_ms_len];
-        const cand_sb = (mlx.mlx_array_data_float32(cand_p1_b.out_sum) orelse return error.NoHostData)[0..p1_ms_len];
-
-        var det_ok = true;
-        var p1_bit_diffs: usize = 0;
-        var max_p1_diff: f32 = 0.0;
-        for (0..p1_vi_len) |i| {
-            if (@as(u32, @bitCast(cand_va[i])) != @as(u32, @bitCast(cand_vb[i])) or cand_ia[i] != cand_ib[i]) {
-                det_ok = false;
-            }
-            if (@as(u32, @bitCast(cand_va[i])) != @as(u32, @bitCast(ref_v[i])) or cand_ia[i] != ref_i[i]) {
-                p1_bit_diffs += 1;
-            }
-            const dv = @abs(cand_va[i] - ref_v[i]);
-            if (dv > max_p1_diff) max_p1_diff = dv;
-        }
-        for (0..p1_ms_len) |i| {
-            if (@as(u32, @bitCast(cand_ma[i])) != @as(u32, @bitCast(cand_mb[i])) or @as(u32, @bitCast(cand_sa[i])) != @as(u32, @bitCast(cand_sb[i]))) {
-                det_ok = false;
-                break;
-            }
-        }
-        const rr_a = (mlx.mlx_array_data_int32(cand_rr_a) orelse return error.NoHostData)[0..m_u];
-        const rr_b = (mlx.mlx_array_data_int32(cand_rr_b) orelse return error.NoHostData)[0..m_u];
-        const ref_rr = (mlx.mlx_array_data_int32(ref_rr_arr) orelse return error.NoHostData)[0..m_u];
-        const fst_a = (mlx.mlx_array_data_int32(cand_fast_a) orelse return error.NoHostData)[0..m_u];
-        const fst_b = (mlx.mlx_array_data_int32(cand_fast_b) orelse return error.NoHostData)[0..m_u];
-        const ref_fst = (mlx.mlx_array_data_int32(ref_fast_arr) orelse return error.NoHostData)[0..m_u];
-        var fast_match: usize = 0;
-        for (0..m_u) |r| {
-            if (rr_a[r] != rr_b[r] or fst_a[r] != fst_b[r]) det_ok = false;
-            if (fst_a[r] == ref_fst[r]) fast_match += 1;
-        }
-
-        const tk_u: usize = @intCast(top_k_chk);
-        const tk_len = m_u * tk_u;
-        const tk_ia = (mlx.mlx_array_data_int32(cand_tk_a.ids) orelse return error.NoHostData)[0..tk_len];
-        const tk_ib = (mlx.mlx_array_data_int32(cand_tk_b.ids) orelse return error.NoHostData)[0..tk_len];
-        const tk_la = (mlx.mlx_array_data_float32(cand_tk_a.logprobs) orelse return error.NoHostData)[0..tk_len];
-        const tk_lb = (mlx.mlx_array_data_float32(cand_tk_b.logprobs) orelse return error.NoHostData)[0..tk_len];
-        const ref_tk_i = (mlx.mlx_array_data_int32(ref_tk.ids) orelse return error.NoHostData)[0..tk_len];
-        const ref_tk_l = (mlx.mlx_array_data_float32(ref_tk.logprobs) orelse return error.NoHostData)[0..tk_len];
-        const nl_i = (mlx.mlx_array_data_int32(cand_nolse.ids) orelse return error.NoHostData)[0..tk_len];
-        const nl_v = (mlx.mlx_array_data_float32(cand_nolse.logprobs) orelse return error.NoHostData)[0..tk_len];
-        for (0..tk_len) |i| {
-            if (tk_ia[i] != tk_ib[i] or @as(u32, @bitCast(tk_la[i])) != @as(u32, @bitCast(tk_lb[i]))) {
-                det_ok = false;
-                break;
-            }
-        }
-
-        var rr_top1_match: usize = 0;
-        var tk_top1_match: usize = 0;
-        var tk_top32_exact: usize = 0;
-        var max_lp_diff: f32 = 0.0;
-        var nolse_id_diffs: usize = 0;
-        var max_nolse_rel_diff: f32 = 0.0;
-        for (0..m_u) |r| {
-            if (rr_a[r] == ref_rr[r]) rr_top1_match += 1;
-            const base = r * tk_u;
-            if (tk_ia[base] == ref_tk_i[base]) tk_top1_match += 1;
-            for (0..tk_u) |j| {
-                const cid = tk_ia[base + j];
-                if (nl_i[base + j] != cid) nolse_id_diffs += 1;
-                const d_rel = @abs((nl_v[base + j] - nl_v[base]) - (tk_la[base + j] - tk_la[base]));
-                if (d_rel > max_nolse_rel_diff) max_nolse_rel_diff = d_rel;
-                if (cid == ref_tk_i[base + j]) {
-                    tk_top32_exact += 1;
-                    const ld = @abs(tk_la[base + j] - ref_tk_l[base + j]);
-                    if (ld > max_lp_diff) max_lp_diff = ld;
-                }
-            }
-        }
-        const p1_cos = cosineF32(ref_v, cand_va);
-
-        const m64_exact_ok = (m_val > 64) or (p1_bit_diffs == 0);
-        const case_ok = det_ok and m64_exact_ok and
-            std.math.isFinite(p1_cos) and p1_cos >= 0.99999 and
-            rr_top1_match == m_u and
-            tk_top1_match == m_u and
-            tk_top32_exact == tk_len and
-            nolse_id_diffs == 0 and
-            max_nolse_rel_diff <= 1e-4;
-        if (!case_ok) all_ok = false;
-
-        std.debug.print(
-            "[wave10c-q2-wstat] M={d:3} K=2048 V=248320 det={s} p1_bit_diffs={d} p1_cos={d:.7} max_p1_diff={e:.2} fast={d}/{d} rr_top1={d}/{d} tk_top32={d}/{d} max_lp_diff={e:.2} nolse_diffs={d}\n",
-            .{ m_val, if (det_ok) "0-ULP" else "FAIL", p1_bit_diffs, p1_cos, max_p1_diff, fast_match, m_u, rr_top1_match, m_u, tk_top32_exact, tk_len, max_lp_diff, nolse_id_diffs },
-        );
-    }
-
-    std.debug.print("gpu-nax hint8_decode: wave10c Q2-G64 weight-stationary BM=128 parity -> {s}\n", .{
         if (all_ok) "ok" else "FAIL",
     });
     if (!all_ok) return error.ParityTestFailed;

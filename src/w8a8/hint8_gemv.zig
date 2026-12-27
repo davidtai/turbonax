@@ -236,31 +236,14 @@ pub fn reloadGemvFastEnv() void {
 fn envGemvFastMode() u8 {
     const cached = g_gemv_fast_mode_atomic.load(.monotonic);
     if (cached >= 0) return @intCast(cached);
-    const val: u8 = if (std.c.getenv("TNX_H8_GEMV_FAST")) |raw| blk_m: {
-        const parsed = std.fmt.parseInt(u8, std.mem.sliceTo(raw, 0), 10) catch 0;
-        break :blk_m if (parsed >= 1 and parsed <= 5) parsed else 0;
-    } else 0;
+    const val: u8 = f5a_rules.loadGemvFastEnv();
     g_gemv_fast_mode_atomic.store(@intCast(val), .monotonic);
     return val;
 }
 
 fn resolveGemvFastMode(raw_mode: u8, m: c_int, n: c_int, k: c_int, from_env: bool) u8 {
-    if (raw_mode == 0) return 0;
-    if (raw_mode == 5) {
-        if (n >= 65536) {
-            if (from_env and k < 2048) return 0;
-            return if (m <= 6) 1 else 0;
-        }
-        if (m >= 2 and m <= 8 and n >= 512 and k >= 512 and @rem(k, 256) == 0) return 5;
-        if (from_env and (n < 2048 or k < 2048)) return 0;
-        if (m == 1) return 3;
-        return 0;
-    }
-    if (from_env and (m < 1 or m > 8 or n < 2048 or k < 2048)) return 0;
-    if (raw_mode != 4) return raw_mode;
-    if (n >= 65536 and m <= 6) return 1;
-    if (m == 1 and n < 65536) return 3;
-    return 0;
+    if (m < 0 or n < 0 or k < 0) return 0;
+    return f5a_rules.resolveGemvFastMode(raw_mode, @intCast(m), @intCast(n), @intCast(k), from_env);
 }
 
 fn gemvFastKernel(is_row: bool, fast_mode: u8) !mlx.mlx_fast_metal_kernel {
@@ -545,16 +528,19 @@ fn runGemvCommonWithFastMode(
         if (multi3 or m < 1 or m > 8) break :blk_fm 0;
         break :blk_fm envGemvFastMode();
     };
-    const fast_mode: u8 = resolveGemvFastMode(raw_fast_mode, m, n, k, from_env);
-    const eff_nsg: c_int = switch (fast_mode) {
-        1, 3, 5 => 4,
-        2 => 8,
-        else => nsg,
-    };
-    const eff_rpt: c_int = switch (fast_mode) {
-        1, 2 => 2,
-        else => 1,
-    };
+    const plan = f5a_rules.resolveGemvStep2Plan(
+        @intCast(m),
+        @intCast(n),
+        @intCast(k),
+        x_dt == .bfloat16,
+        out_dt == .float32,
+        raw_fast_mode,
+        from_env,
+        @intCast(nsg),
+    ) orelse return error.TurboNaxBadShape;
+    const fast_mode: u8 = plan.v1_fast_mode;
+    const eff_nsg: c_int = @intCast(plan.nsg);
+    const eff_rpt: c_int = @intCast(plan.rpt);
     const kern = if (fast_mode != 0)
         try gemvFastKernel(is_row, fast_mode)
     else

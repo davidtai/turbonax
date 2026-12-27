@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Caller-scoped Package E F5a KGDAG graphs for `groups/nax_int8/` (21 graphs, zero copied cores):
+//! Caller-scoped Package E F5a KGDAG graphs for `groups/nax_int8/` (18 graphs, zero copied cores):
 //!   1. `hint8_moe.metal` mode 3 (`NaxInt8MoeCore` ext, 2 graphs: `dir_bf16`, `map_bf16`)
 //!   2. `hint8_moe.metal` mode 4 (`Hint8MoeV1GemvCore`, 1 graph: `bf16`)
 //!   3. `hint8_gemv.metal` STEP 2 (`NaxInt8GemvCore` ext, 8 graphs: `{bf16,f32} x {bf16,f32} x {bm1,bm16}`)
-//!   4. `hint8_gemv.metal` `GEMV_SMEM_X` (`NaxInt8GenericGemvCore` ext, 2 graphs: `bf16_f32_{bm1,bm8}`)
+//!   4. `hint8_gemv.metal` `GEMV_SMEM_X` (`NaxInt8GenericGemvCore` ext, 1 graph: `bf16_f32_bm8`, M=2..8)
 //!   5. `hint8_gemv.metal` STEP 5 Multi3 (`NaxInt8GemvCore` ext, 2 graphs: `bf16_bf16_{bm1,bm16}`)
 //!   6. `hint8_decode.metal` STEP 3 (`Hint8FusedRotGemvCore`, 2 graphs: `bf16_bf16_{bm1,bm16}`)
-//!   7. `hint8_decode.metal` STEP 8 (`Hint8I8SmallMGemvCore`, 2 graphs: `bf16_{bm1,bm16}`)
-//!   8. `hint8_decode.metal` STEP 11 (`Hint8SwigluRotGemvCore`, 1 graph: `bf16_bf16`)
-//!   9. `hint8_decode.metal` STEP 18 (`Hint8Q4G64AffineGemvCore`, 1 graph: `stg_bf16_bf16_bf16`)
+//!   7. `hint8_decode.metal` STEP 11 (`Hint8SwigluRotGemvCore`, 1 graph: `bf16_bf16`)
+//!   8. `hint8_decode.metal` STEP 18 (`Hint8Q4G64AffineGemvCore`, 1 graph: `stg_bf16_bf16_bf16`)
 
 const fusion = @import("quickgroup_fusion");
 const c = fusion.contract;
@@ -383,35 +382,28 @@ pub const GEMV_STEP2_TABLE = [_]GemvExtEntry{
     makeGemvStep2Entry(.float32, .float32, false),
 };
 
-fn makeGemvSmemXEntry(comptime bm1: bool) GemvExtEntry {
-    const id = "nax_int8_f5a_gemv_smemx_bf16_f32_" ++ (if (bm1) "bm1" else "bm8");
-    const smem: u32 = 2 * (if (bm1) @as(u32, 1) else @as(u32, 8)) * 256 * 2;
-    return .{
-        .id = id,
+pub const GEMV_SMEMX_TABLE = [_]GemvExtEntry{
+    .{
+        .id = "nax_int8_f5a_gemv_smemx_bf16_f32_bm8",
         .x_dt = .bfloat16,
         .out_dt = .float32,
-        .min_m = if (bm1) 1 else 2,
-        .max_m = if (bm1) 1 else 8,
-        .smem = smem,
+        .min_m = 2,
+        .max_m = 8,
+        .smem = 2 * 8 * 256 * 2,
         .graph = makeMapGraph(
-            id,
+            "nax_int8_f5a_gemv_smemx_bf16_f32_bm8",
             HDR_GEMV,
             "Hint8F5aGemvCore",
-            if (bm1) "H8GemvSmemXBf16Bm1Loader" else "H8GemvSmemXBf16Bm8Loader",
+            "H8GemvSmemXBf16Bm8Loader",
             "H8GemvExtStoreF32",
             VT_BF16,
             VT_F32,
             &OPS_GEMV_BF16,
             &Y_F32,
             &PARAM_NONE,
-            smem,
+            2 * 8 * 256 * 2,
         ),
-    };
-}
-
-pub const GEMV_SMEMX_TABLE = [_]GemvExtEntry{
-    makeGemvSmemXEntry(true),
-    makeGemvSmemXEntry(false),
+    },
 };
 
 fn makeGemvMulti3Entry(comptime bm1: bool) GemvExtEntry {
@@ -445,10 +437,9 @@ pub const GEMV_MULTI3_TABLE = [_]GemvExtEntry{
 };
 
 // =============================================================================
-// 3. Unique Decode GEMV Cores (STEP 3: 2, STEP 8: 2, STEP 11: 1, STEP 18: 1)
+// 3. Unique Decode GEMV Cores (STEP 3: 2, STEP 11: 1, STEP 18: 1)
 // =============================================================================
 const OPS_S3_BF16 = [_]c.OperandDecl{ roBuf("x", VT_BF16), roBuf("wq", VT_I8), roBuf("ws", VT_F32) };
-const OPS_S8 = [_]c.OperandDecl{ roBuf("xq", VT_I8), roBuf("xs", VT_F32), roBuf("wq", VT_I8), roBuf("ws", VT_F32) };
 const OPS_S11_BF16 = [_]c.OperandDecl{ roBuf("x_gu", VT_BF16), roBuf("wq", VT_I8), roBuf("ws", VT_F32) };
 const OPS_S18_STG = [_]c.OperandDecl{
     roBuf("x_rot", VT_BF16), roBuf("w", VT_U32), roBuf("scales", VT_BF16), roBuf("biases", VT_BF16),
@@ -483,42 +474,6 @@ fn makeS3Entry(comptime bm1: bool) GemvExtEntry {
 pub const FUSED_ROT_S3_TABLE = [_]GemvExtEntry{
     makeS3Entry(true),
     makeS3Entry(false),
-};
-
-pub const I8SmallMEntry = struct {
-    id: [:0]const u8,
-    out_dt: c.DType,
-    min_m: u32,
-    max_m: u32,
-    graph: tree.Graph,
-};
-
-fn makeS8Entry(comptime bm1: bool) I8SmallMEntry {
-    const id = "nax_int8_f5a_s8_i8sm_bf16_" ++ (if (bm1) "bm1" else "bm16");
-    return .{
-        .id = id,
-        .out_dt = .bfloat16,
-        .min_m = if (bm1) 1 else 2,
-        .max_m = if (bm1) 1 else 16,
-        .graph = makeMapGraph(
-            id,
-            HDR_DEC,
-            "Hint8I8SmallMGemvCore",
-            if (bm1) "H8I8SmallMBm1Loader" else "H8I8SmallMBm16Loader",
-            "H8GemvExtStoreBf16",
-            VT_I8,
-            VT_BF16,
-            &OPS_S8,
-            &Y_BF16,
-            &PARAM_NONE,
-            0,
-        ),
-    };
-}
-
-pub const I8_SMALLM_S8_TABLE = [_]I8SmallMEntry{
-    makeS8Entry(true),
-    makeS8Entry(false),
 };
 
 pub const SWIGLU_ROT_S11_TABLE = [_]GemvExtEntry{
@@ -588,12 +543,11 @@ pub const TOTAL_GRAPHS: usize =
     GEMV_SMEMX_TABLE.len +
     GEMV_MULTI3_TABLE.len +
     FUSED_ROT_S3_TABLE.len +
-    I8_SMALLM_S8_TABLE.len +
     SWIGLU_ROT_S11_TABLE.len +
     Q4_AFFINE_S18_TABLE.len;
 
 comptime {
-    if (TOTAL_GRAPHS != 21) @compileError("F5a must register exactly 21 caller-backed graphs");
+    if (TOTAL_GRAPHS != 18) @compileError("F5a must register exactly 18 shipped-caller graphs");
 }
 
 pub const GRAPHS: [TOTAL_GRAPHS]GraphEntry = blk: {
@@ -621,10 +575,6 @@ pub const GRAPHS: [TOTAL_GRAPHS]GraphEntry = blk: {
         i += 1;
     }
     for (FUSED_ROT_S3_TABLE) |e| {
-        out[i] = .{ .graph = e.graph };
-        i += 1;
-    }
-    for (I8_SMALLM_S8_TABLE) |e| {
         out[i] = .{ .graph = e.graph };
         i += 1;
     }
