@@ -1182,7 +1182,7 @@ pub const graph_qsa_prefill_nax_i8_paired_m11_bf16: tree.Graph = .{
             METAL_ONLY_BACKEND,
             .{ .in = &node_qsa_paired_blk_kv_i8_loader, .store = &node_qsa_prefill_vm_scale_bf16_store },
             MAP_SLOTS_QSA,
-        ),
+        ).withFnConstParams(&.{ "kb", "bl_s1", "bl_s2", "vm_s1", "vm_s2" }),
     },
 };
 

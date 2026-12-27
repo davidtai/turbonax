@@ -907,7 +907,19 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\) {
         \\    alignas(16) threadgroup qs_u8 qs__tg_smem[::qs_cores::QsaPrefillNaxI8PairedCore::template smem_bytes<QsDirectQsaPrefillPairedBinding>()];
         \\    ::qs_gen__qsa_prefill_nax_i8_paired_m11_bf16__metal::Bindings qs__b = { qs__op_q_q, qs__op_q_s, qs__op_k_q, qs__op_k_s, qs__op_v_q, qs__op_blocks, qs__op_vm, qs__op_out };
-        \\    ::qs_cores::QsaPrefillNaxI8PairedCore::template run<QsDirectQsaPrefillPairedBinding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
+        \\    const ::qs_gen__qsa_prefill_nax_i8_paired_m11_bf16__metal::Params qs__p_eff = {
+        \\        qs__params.qs__op_q_len,
+        \\        qs__params.qs__op_offset,
+        \\        qs__params.qs__op_k_len,
+        \\        is_function_constant_defined(qs__fc__qsa_prefill_nax_i8_paired_m11_bf16__kb) ? qs__fc__qsa_prefill_nax_i8_paired_m11_bf16__kb : qs__params.qs__op_kb,
+        \\        qs__params.qs__op_scale,
+        \\        qs__params.qs__op_h_blk_stride,
+        \\        is_function_constant_defined(qs__fc__qsa_prefill_nax_i8_paired_m11_bf16__bl_s1) ? qs__fc__qsa_prefill_nax_i8_paired_m11_bf16__bl_s1 : qs__params.qs__op_bl_s1,
+        \\        is_function_constant_defined(qs__fc__qsa_prefill_nax_i8_paired_m11_bf16__bl_s2) ? qs__fc__qsa_prefill_nax_i8_paired_m11_bf16__bl_s2 : qs__params.qs__op_bl_s2,
+        \\        is_function_constant_defined(qs__fc__qsa_prefill_nax_i8_paired_m11_bf16__vm_s1) ? qs__fc__qsa_prefill_nax_i8_paired_m11_bf16__vm_s1 : qs__params.qs__op_vm_s1,
+        \\        is_function_constant_defined(qs__fc__qsa_prefill_nax_i8_paired_m11_bf16__vm_s2) ? qs__fc__qsa_prefill_nax_i8_paired_m11_bf16__vm_s2 : qs__params.qs__op_vm_s2
+        \\    };
+        \\    ::qs_cores::QsaPrefillNaxI8PairedCore::template run<QsDirectQsaPrefillPairedBinding>(qs__b, qs__p_eff, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
         \\}
         \\
         ,

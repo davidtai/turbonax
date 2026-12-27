@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("turbonax_fusion_generated");
 const graphs = @import("graphs.zig");
 const prep = @import("prep.zig");
@@ -172,19 +173,58 @@ pub const PREFILL_NAX_I8_PAIRED_BUNDLE: qs.KernelBundle = .{
     .math_mode = fusion_gen.qsa_prefill_nax_i8_paired_m11_bf16_metal_math_mode,
 };
 
-/// Encodes `qsa_prefill_nax_i8_paired_m11_bf16` (Apple Metal 4.0 NAX).
-///
-/// ## Ordering contract
-/// Caller MUST issue `enc.memoryBarrierBuffers()` before this call whenever `q_q`, `q_s`, `k_q`,
-/// `k_s`, `v_q`, `vm`, or `blocks` was written earlier in the same compute encoder, and before
-/// reusing `out` or overwriting inputs in a later layer (WAR hazard).
-///
-/// ## Precondition & documented deviation from v1
-/// `blocks` rows MUST be strictly ascending with every non-sentinel ID `< tail_block`.
-/// Unlike v1 (which reads out of bounds before `k_s` on negative block IDs), v2 masks negative
-/// block IDs to 0 valid tokens (`uint(bid) < uint(n_blk_k)`). For all valid non-negative block
-/// IDs `< tail_block`, v2 is 0-ULP identical to v1.
-pub fn encodePrefillNaxI8Paired(
+pub const PrefillNaxI8PairedFcKey = struct {
+    kb: u32 = graphs.PREFILL_TOPK_CAP,
+    bl_s1: u32 = graphs.PREFILL_TOPK_CAP,
+    bl_s2: u32 = 1,
+    vm_s1: u32 = graphs.HEAD_DIM,
+    vm_s2: u32 = 1,
+};
+
+pub fn buildPrefillNaxI8PairedFnConstants(key: PrefillNaxI8PairedFcKey) qs.Error!qs.FnConstants {
+    const root = graphs.graph_qsa_prefill_nax_i8_paired_m11_bf16.single;
+    comptime {
+        if (fusion.params.fnConstSlot(root, "kb") != 0 or
+            fusion.params.fnConstSlot(root, "bl_s1") != 1 or
+            fusion.params.fnConstSlot(root, "bl_s2") != 2 or
+            fusion.params.fnConstSlot(root, "vm_s1") != 3 or
+            fusion.params.fnConstSlot(root, "vm_s2") != 4)
+        {
+            @compileError("QsaPrefillNaxI8PairedCore fn_const_params slot mismatch");
+        }
+    }
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "kb", &fc, key.kb);
+    try fusion.params.putFnConst(root, "bl_s1", &fc, key.bl_s1);
+    try fusion.params.putFnConst(root, "bl_s2", &fc, key.bl_s2);
+    try fusion.params.putFnConst(root, "vm_s1", &fc, key.vm_s1);
+    try fusion.params.putFnConst(root, "vm_s2", &fc, key.vm_s2);
+    return fc;
+}
+
+/// Pre-compiles and caches the specialized `QsaPrefillNaxI8PairedCore` Metal pipeline.
+pub fn prewarmPrefillNaxI8PairedFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    key: PrefillNaxI8PairedFcKey,
+) prep.DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal or !dev.info.supportsNax()) return error.UnsupportedOperation;
+    if (key.kb != graphs.PREFILL_TOPK_CAP or
+        key.bl_s1 < key.kb or
+        key.bl_s2 == 0 or
+        key.vm_s1 < graphs.HEAD_DIM or
+        key.vm_s2 == 0)
+    {
+        return error.InvalidShape;
+    }
+    const fc = try buildPrefillNaxI8PairedFnConstants(key);
+    const pso = try cache.getOrCompileBundleFc(dev, PREFILL_NAX_I8_PAIRED_BUNDLE, &fc);
+    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
+    return pso;
+}
+
+fn encodePrefillNaxI8PairedImpl(
+    comptime require_fc: bool,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -206,8 +246,6 @@ pub fn encodePrefillNaxI8Paired(
         .k_len = spec.k_len,
         .h_blk_stride = spec.h_blk_stride,
     });
-    const pso = try cache.getOrCompileBundle(dev, PREFILL_NAX_I8_PAIRED_BUNDLE);
-    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
 
     const root = graphs.graph_qsa_prefill_nax_i8_paired_m11_bf16.single;
     const p: graphs.PrefillNaxI8PairedParams = .{
@@ -225,7 +263,24 @@ pub fn encodePrefillNaxI8Paired(
     const grid = [3]u32{ prep.ceilDiv(v.dims.q_len, 2), v.dims.hkv, 1 };
     const tg = [3]u32{ 128, 1, 1 };
 
-    try enc.bindPipeline(v.ticket(), pso);
+    const pso = if (comptime require_fc) fc_blk: {
+        const fc = try buildPrefillNaxI8PairedFnConstants(.{
+            .kb = v.dims.kb,
+            .bl_s1 = v.dims.bl_s1,
+            .bl_s2 = v.dims.bl_s2,
+            .vm_s1 = v.dims.vm_s1,
+            .vm_s2 = v.dims.vm_s2,
+        });
+        break :fc_blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, v.ticket(), PREFILL_NAX_I8_PAIRED_BUNDLE, &fc, &p);
+    } else rt_blk: {
+        const pso_rt = try cache.getOrCompileBundle(dev, PREFILL_NAX_I8_PAIRED_BUNDLE);
+        if (pso_rt.simd_width != prep.SIMD_WIDTH or pso_rt.max_tg_threads < 128) return error.OccupancyFloorFailed;
+        try enc.bindPipeline(v.ticket(), pso_rt);
+        try enc.setValue(graphs.PrefillNaxI8PairedParams, &p, comptime prep.paramsSlot(root));
+        break :rt_blk pso_rt;
+    };
+    if (pso.simd_width != prep.SIMD_WIDTH or pso.max_tg_threads < 128) return error.OccupancyFloorFailed;
+
     try enc.setTensorReadOnly(spec.q_q, comptime prep.bufSlot(root, "q_q"));
     try enc.setTensorReadOnly(spec.q_s, comptime prep.bufSlot(root, "q_s"));
     try enc.setTensorReadOnly(spec.k_q, comptime prep.bufSlot(root, "k_q"));
@@ -234,7 +289,6 @@ pub fn encodePrefillNaxI8Paired(
     try enc.setTensorReadOnly(spec.blocks, comptime prep.bufSlot(root, "blocks"));
     try enc.setTensorReadOnly(spec.vm, comptime prep.bufSlot(root, "vm"));
     try enc.setTensor(spec.out, comptime prep.bufSlot(root, "out"));
-    try enc.setValue(graphs.PrefillNaxI8PairedParams, &p, comptime prep.paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), grid, tg);
     return .{
         .graph_name = prep.graphNameFromBundle(PREFILL_NAX_I8_PAIRED_BUNDLE),
@@ -242,6 +296,37 @@ pub fn encodePrefillNaxI8Paired(
         .tg = tg,
         .metrics = .{ .max_total_threads_per_threadgroup = pso.max_tg_threads, .thread_execution_width = pso.simd_width, .static_tg_memory_bytes = 12592 },
     };
+}
+
+/// Encodes `qsa_prefill_nax_i8_paired_m11_bf16` (Apple Metal 4.0 NAX).
+///
+/// ## Ordering contract
+/// Caller MUST issue `enc.memoryBarrierBuffers()` before this call whenever `q_q`, `q_s`, `k_q`,
+/// `k_s`, `v_q`, `vm`, or `blocks` was written earlier in the same compute encoder, and before
+/// reusing `out` or overwriting inputs in a later layer (WAR hazard).
+///
+/// ## Precondition & documented deviation from v1
+/// `blocks` rows MUST be strictly ascending with every non-sentinel ID `< tail_block`.
+/// Unlike v1 (which reads out of bounds before `k_s` on negative block IDs), v2 masks negative
+/// block IDs to 0 valid tokens (`uint(bid) < uint(n_blk_k)`). For all valid non-negative block
+/// IDs `< tail_block`, v2 is 0-ULP identical to v1.
+pub fn encodePrefillNaxI8Paired(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PrefillNaxI8PairedSpec,
+) prep.DispatchError!prep.DispatchResult {
+    return encodePrefillNaxI8PairedImpl(false, dev, cache, enc, spec);
+}
+
+/// Encodes specialized `qsa_prefill_nax_i8_paired_m11_bf16` (`requireBundleFc` fail-closed).
+pub fn encodePrefillNaxI8PairedFc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PrefillNaxI8PairedSpec,
+) prep.DispatchError!prep.DispatchResult {
+    return encodePrefillNaxI8PairedImpl(true, dev, cache, enc, spec);
 }
 
 test "qsa/prefill: comptime ABI slots, GQA=8 / alignment / TOPK_CAP refusals" {

@@ -247,6 +247,20 @@ test "gpu-fn-const-parity: comptime contract for specialized vs runtime-kept gra
     try std.testing.expect(comptime fusion.params.hasFnConst(piq, "pos_s0"));
     try std.testing.expect(!comptime fusion.params.hasFnConst(piq, "n_q"));
     try std.testing.expect(!comptime fusion.params.hasFnConst(piq, "offset"));
+
+    // Rank 11: QsaPrefillNaxI8PairedCore specializes (kb, bl_s1, bl_s2, vm_s1, vm_s2);
+    // q_len/offset/k_len/scale/h_blk_stride stay runtime.
+    const qp11 = qsa.graphs.graph_qsa_prefill_nax_i8_paired_m11_bf16.single;
+    try std.testing.expect(comptime fusion.params.hasFnConst(qp11, "kb"));
+    try std.testing.expect(comptime fusion.params.hasFnConst(qp11, "bl_s1"));
+    try std.testing.expect(comptime fusion.params.hasFnConst(qp11, "bl_s2"));
+    try std.testing.expect(comptime fusion.params.hasFnConst(qp11, "vm_s1"));
+    try std.testing.expect(comptime fusion.params.hasFnConst(qp11, "vm_s2"));
+    try std.testing.expect(!comptime fusion.params.hasFnConst(qp11, "q_len"));
+    try std.testing.expect(!comptime fusion.params.hasFnConst(qp11, "offset"));
+    try std.testing.expect(!comptime fusion.params.hasFnConst(qp11, "k_len"));
+    try std.testing.expect(!comptime fusion.params.hasFnConst(qp11, "scale"));
+    try std.testing.expect(!comptime fusion.params.hasFnConst(qp11, "h_blk_stride"));
 }
 
 test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zero request compile (Tier 1 + Tier 2)" {
@@ -1154,6 +1168,84 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
             _ = try cb.commitAndWait();
         }
         try std.testing.expectEqual(expected_count, ctx.pipelines.count());
+        try expectBitsEqual(u16, out_base.hostSlice(u16).?, out_fc.hostSlice(u16).?);
+    }
+
+    // ── qwen4#73 Rank 11: QsaPrefillNaxI8PairedCore (q_len=64, k_len=2560, offset=2496) ──
+    {
+        try arena.reset();
+        const Q_LEN: i32 = 64;
+        const K_LEN: i32 = 2560;
+        const HQ: i32 = 16;
+        const HKV: i32 = 2;
+        const KB: i32 = 512;
+        const q_q = try arena.allocTensor(&.{ 1, HQ, Q_LEN, 256 }, .int8);
+        const q_s = try arena.allocTensor(&.{HQ * Q_LEN}, .float32);
+        const k_q = try arena.allocTensor(&.{ 1, HKV, K_LEN, 256 }, .int8);
+        const k_s = try arena.allocTensor(&.{HKV * K_LEN}, .float32);
+        const v_q = try arena.allocTensor(&.{ 1, HKV, K_LEN, 256 }, .int8);
+        const vm = try arena.allocTensor(&.{ 1, HKV, 256 }, .float32);
+        const blocks = try arena.allocTensor(&.{ 1, Q_LEN, KB }, .int32);
+        const out_base = try arena.allocTensor(&.{ 1, HQ, Q_LEN, 256 }, .bfloat16);
+        const out_fc = try arena.allocTensor(&.{ 1, HQ, Q_LEN, 256 }, .bfloat16);
+        fillI8(q_q.hostSlice(i8).?, 2101);
+        fillF32Range(q_s.hostSlice(f32).?, 2102, 0.005, 0.04);
+        fillI8(k_q.hostSlice(i8).?, 2103);
+        fillF32Range(k_s.hostSlice(f32).?, 2104, 0.005, 0.04);
+        fillI8(v_q.hostSlice(i8).?, 2105);
+        fillF32Range(vm.hostSlice(f32).?, 2106, 0.01, 0.25);
+        const bl = blocks.hostSlice(i32).?;
+        for (0..@as(usize, @intCast(Q_LEN))) |qi| {
+            const tail_blk = (2496 + qi) / 4;
+            const n_sel = @min(tail_blk, @as(usize, @intCast(KB)));
+            for (0..@as(usize, @intCast(KB))) |bi| {
+                bl[qi * @as(usize, @intCast(KB)) + bi] = if (bi < n_sel) @intCast(bi) else 0x7fffffff;
+            }
+        }
+        const base_spec: qsa.PrefillNaxI8PairedSpec = .{
+            .q_q = q_q,
+            .q_s = q_s,
+            .k_q = k_q,
+            .k_s = k_s,
+            .v_q = v_q,
+            .vm = vm,
+            .blocks = blocks,
+            .out = out_base,
+            .offset = 2496,
+            .k_len = @intCast(K_LEN),
+            .scale = 1.0 / 16.0,
+        };
+        var fc_spec = base_spec;
+        fc_spec.out = out_fc;
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(
+                qs.Error.PipelineNotPrepared,
+                qsa.encodePrefillNaxI8PairedFc(ctx.dev, &ctx.pipelines, &enc, fc_spec),
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.encodePrefillNaxI8Paired(ctx.dev, &ctx.pipelines, &enc, base_spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const count_after_base = ctx.pipelines.count();
+        _ = try qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &ctx.pipelines, .{});
+        try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.encodePrefillNaxI8PairedFc(ctx.dev, &ctx.pipelines, &enc, fc_spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(count_after_base + 1, ctx.pipelines.count());
         try expectBitsEqual(u16, out_base.hostSlice(u16).?, out_fc.hostSlice(u16).?);
     }
 }
