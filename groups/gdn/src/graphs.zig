@@ -562,6 +562,10 @@ pub const node_gdn_wy_prep_bf16_loader = makeWyPrepLoader("gdn_wy_prep_bf16_load
 pub const node_gdn_wy_prep_bf16_init_loader = makeWyPrepLoader("gdn_wy_prep_bf16_init_loader", "GdnWyPrepBf16InitLoader", VT_BF16, true);
 pub const node_gdn_wy_prep_f32_alog_loader = makeWyPrepLoader("gdn_wy_prep_f32_alog_loader", "GdnWyPrepF32ALogNoInitLoader", VT_F32, false);
 pub const node_gdn_wy_prep_f32_alog_init_loader = makeWyPrepLoader("gdn_wy_prep_f32_alog_init_loader", "GdnWyPrepF32ALogInitLoader", VT_F32, true);
+pub const node_gdn_wy_prep_bf16_f32_gate_loader = makeWyPrepLoader("gdn_wy_prep_bf16_f32_gate_loader", "GdnWyPrepBf16NoInitF32GateLoader", VT_BF16, false);
+pub const node_gdn_wy_prep_bf16_init_f32_gate_loader = makeWyPrepLoader("gdn_wy_prep_bf16_init_f32_gate_loader", "GdnWyPrepBf16InitF32GateLoader", VT_BF16, true);
+pub const node_gdn_wy_prep_f32_alog_f32_gate_loader = makeWyPrepLoader("gdn_wy_prep_f32_alog_f32_gate_loader", "GdnWyPrepF32ALogNoInitF32GateLoader", VT_F32, false);
+pub const node_gdn_wy_prep_f32_alog_init_f32_gate_loader = makeWyPrepLoader("gdn_wy_prep_f32_alog_init_f32_gate_loader", "GdnWyPrepF32ALogInitF32GateLoader", VT_F32, true);
 
 pub const node_gdn_wy_prep_store: tree.KernelNode = tree.KernelNode.init(
     "gdn_wy_prep_store",
@@ -638,6 +642,10 @@ pub const graph_gdn_wy_prep_v6_bf16 = makeWyPrepGraph("gdn_wy_prep_v6_bf16", &no
 pub const graph_gdn_wy_prep_v6_bf16_init = makeWyPrepGraph("gdn_wy_prep_v6_bf16_init", &node_gdn_wy_prep_bf16_init_loader);
 pub const graph_gdn_wy_prep_v6_f32_alog = makeWyPrepGraph("gdn_wy_prep_v6_f32_alog", &node_gdn_wy_prep_f32_alog_loader);
 pub const graph_gdn_wy_prep_v6_f32_alog_init = makeWyPrepGraph("gdn_wy_prep_v6_f32_alog_init", &node_gdn_wy_prep_f32_alog_init_loader);
+pub const graph_gdn_wy_prep_v6_bf16_f32_gate = makeWyPrepGraph("gdn_wy_prep_v6_bf16_f32_gate", &node_gdn_wy_prep_bf16_f32_gate_loader);
+pub const graph_gdn_wy_prep_v6_bf16_init_f32_gate = makeWyPrepGraph("gdn_wy_prep_v6_bf16_init_f32_gate", &node_gdn_wy_prep_bf16_init_f32_gate_loader);
+pub const graph_gdn_wy_prep_v6_f32_alog_f32_gate = makeWyPrepGraph("gdn_wy_prep_v6_f32_alog_f32_gate", &node_gdn_wy_prep_f32_alog_f32_gate_loader);
+pub const graph_gdn_wy_prep_v6_f32_alog_init_f32_gate = makeWyPrepGraph("gdn_wy_prep_v6_f32_alog_init_f32_gate", &node_gdn_wy_prep_f32_alog_init_f32_gate_loader);
 
 // ============================================================================
 // 5. GdnWyStateOutV6Dv8Core (`tnx_gdn_wy_state_out_fused_v6_dv8_smem`, 5 variants)
@@ -1082,6 +1090,10 @@ const LEGACY_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_gdn_wy_prep_v6_bf16_init },
     .{ .graph = graph_gdn_wy_prep_v6_f32_alog },
     .{ .graph = graph_gdn_wy_prep_v6_f32_alog_init },
+    .{ .graph = graph_gdn_wy_prep_v6_bf16_f32_gate },
+    .{ .graph = graph_gdn_wy_prep_v6_bf16_init_f32_gate },
+    .{ .graph = graph_gdn_wy_prep_v6_f32_alog_f32_gate },
+    .{ .graph = graph_gdn_wy_prep_v6_f32_alog_init_f32_gate },
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_bf16_aligned },
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_bf16_aligned_init },
     .{ .graph = graph_gdn_wy_state_out_v6_dv8_bf16_tail },

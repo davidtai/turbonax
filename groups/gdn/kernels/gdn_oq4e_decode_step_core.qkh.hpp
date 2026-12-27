@@ -4,7 +4,8 @@
 //
 // Fuses the full between-projections GDN step for `1 <= S <= 16` sequential tokens in one launch:
 //   1. 4-tap depthwise conv1d + SiLU + L2 Q/K normalization (exact BF16 butterfly + dk^-0.5)
-//   2. Decay `g` (exact BF16 softplus + F32 exp) and `beta` (exact BF16 sigmoid)
+//   2. Decay `g` (exact F32 gate: `exp(-(exp(a_log) * log1p_exact(exp(a + dt_bias))))`)
+//      and `beta` (exact BF16 sigmoid)
 //   3. Packed-btree F32 state recurrence (`lanes_per_row = 4`, 8 x `float4` SSA state registers)
 //   4. Per-head RMSNorm(128) * norm_w * FP32 sigmoid(z) -> BF16 gated output
 //
@@ -21,6 +22,7 @@
 #if defined(__METAL_VERSION__)
 #include <metal_stdlib>
 #endif
+#include "gdn/gdn_f32_gate.qkh.hpp"
 
 #if !defined(TNX_GDN_HK) || !defined(TNX_GDN_HV) || !defined(TNX_GDN_DK) || !defined(TNX_GDN_DV) || !defined(TNX_GDN_CONV_DIM)
 #error "TNX_GDN_* constants must be defined by turbonax-fusion-gen from groups/gdn/src/graphs.zig"
@@ -78,33 +80,6 @@ namespace qs_cores {
 
 struct GdnOq4eDecodeStepCore {
 #if defined(__METAL_VERSION__)
-    static QS_DEVICE QS_FORCEINLINE float log1p_exact(float x) {
-        const float xp1 = 1.0f + x;
-        if (xp1 == metal::numeric_limits<float>::max()) {
-            return metal::numeric_limits<float>::max();
-        }
-        if (xp1 == 1.0f) {
-            return x;
-        }
-        return x * (metal::log(xp1) / (xp1 - 1.0f));
-    }
-
-    static QS_DEVICE QS_FORCEINLINE bfloat sigmoid_mlx_bf16(bfloat x) {
-        const bfloat ax = bfloat(metal::fabs(float(x)));
-        const bfloat ex = bfloat(metal::precise::exp(float(ax)));
-        const bfloat den = bfloat(1.0f + float(ex));
-        const bfloat y = bfloat(1.0f / float(den));
-        return (float(x) < 0.0f) ? y : bfloat(1.0f - float(y));
-    }
-
-    static QS_DEVICE QS_FORCEINLINE bfloat softplus_bf16(bfloat x) {
-        const bfloat neg_abs = bfloat(-metal::fabs(float(x)));
-        const bfloat positive = (float(x) > 0.0f) ? x : bfloat(0.0f);
-        const bfloat exp_term = bfloat(metal::precise::exp(float(neg_abs)));
-        const bfloat log_term = bfloat(log1p_exact(float(exp_term)));
-        return bfloat(float(positive) + float(log_term));
-    }
-
     static QS_DEVICE QS_FORCEINLINE float l2_row_sum_bf16(bfloat partial) {
         float tv = float(partial);
         tv += metal::simd_shuffle_xor(tv, ushort(16));
@@ -200,7 +175,7 @@ struct GdnOq4eDecodeStepCore {
             }
         }
         const bfloat conv = bfloat(acc);
-        const bfloat act = bfloat(float(conv) * float(sigmoid_mlx_bf16(conv)));
+        const bfloat act = bfloat(float(conv) * float(::qs_gdn_f32_gate::Helpers::sigmoid_exact_bf16(conv)));
         const bfloat sqv = bfloat(float(act) * float(act));
         l2acc = bfloat(float(l2acc) + float(sqv));
         return act;
@@ -332,12 +307,13 @@ struct GdnOq4eDecodeStepCore {
         if (sg == (SIMDGPS - 1u) && lane < s_steps) {
             const uint t = lane;
             const bfloat bv = b_in[t * HV + hv];
-            tg_beta[t] = sigmoid_mlx_bf16(bv);
+            tg_beta[t] = ::qs_gdn_f32_gate::Helpers::sigmoid_exact_bf16(bv);
 
-            const bfloat apd = bfloat(float(a_in[t * HV + hv]) + float(dt_bias[hv]));
-            const bfloat sp_v = softplus_bf16(apd);
+            // Exact overflow-safe F32 gate g = exp(-(exp(a_log) * softplus_f32_exact(a + dt_bias))).
+            const float apd = float(a_in[t * HV + hv]) + float(dt_bias[hv]);
+            const float sp_v = ::qs_gdn_f32_gate::Helpers::softplus_f32_exact(apd);
             const float ea = metal::precise::exp(float(a_log[hv]));
-            tg_g[t] = metal::precise::exp(-(ea * float(sp_v)));
+            tg_g[t] = metal::precise::exp(-(ea * sp_v));
         }
 
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);

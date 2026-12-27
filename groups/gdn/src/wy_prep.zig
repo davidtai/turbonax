@@ -64,6 +64,10 @@ pub const WyPrepSpec = struct {
     k_out: qs.Tensor,
     /// Output trailing conv state `[B, 3, 8192]`, BF16, row-contiguous.
     conv_out: qs.Tensor,
+    /// Opt-in exact F32 gate `g = exp(-(exp(a_log) * log1p_exact(exp(a + dt_bias))))` + exact
+    /// BF16 sigmoid `beta` (oQ4e prefill; cumulative log-domain decay uses `fast::exp2`).
+    /// Defaults to `false` so HINT8/HINT4L callers keep 0-byte AIR parity with existing graphs.
+    gate_f32: bool = false,
 };
 
 pub const WyPrepArg = enum(u8) {
@@ -238,6 +242,10 @@ pub const WY_PREP_CONTRACT: op_contract.OpContract(WyPrepArg, common.Route, void
             fusion_gen.gdn_wy_prep_v6_bf16_init_metal_fn,
             fusion_gen.gdn_wy_prep_v6_f32_alog_metal_fn,
             fusion_gen.gdn_wy_prep_v6_f32_alog_init_metal_fn,
+            fusion_gen.gdn_wy_prep_v6_bf16_f32_gate_metal_fn,
+            fusion_gen.gdn_wy_prep_v6_bf16_init_f32_gate_metal_fn,
+            fusion_gen.gdn_wy_prep_v6_f32_alog_f32_gate_metal_fn,
+            fusion_gen.gdn_wy_prep_v6_f32_alog_init_f32_gate_metal_fn,
         },
     }),
     .dims = validateWyPrepDims,
@@ -273,7 +281,23 @@ pub fn encodeWyPrepV6(
         .conv_out = spec.conv_out.facts(),
     });
     const v = try op_contract.validate(&WY_PREP_CONTRACT, .metal, &facts, {});
-    const bundle: qs.KernelBundle = if (!v.dims.a_log_f32 and !v.dims.has_conv_init) .{
+    const bundle: qs.KernelBundle = if (spec.gate_f32) (if (!v.dims.a_log_f32 and !v.dims.has_conv_init) .{
+        .fn_name_z = fusion_gen.gdn_wy_prep_v6_bf16_f32_gate_metal_fn,
+        .msl_source = fusion_gen.gdn_wy_prep_v6_bf16_f32_gate_metal_msl,
+        .math_mode = fusion_gen.gdn_wy_prep_v6_bf16_f32_gate_metal_math_mode,
+    } else if (!v.dims.a_log_f32 and v.dims.has_conv_init) .{
+        .fn_name_z = fusion_gen.gdn_wy_prep_v6_bf16_init_f32_gate_metal_fn,
+        .msl_source = fusion_gen.gdn_wy_prep_v6_bf16_init_f32_gate_metal_msl,
+        .math_mode = fusion_gen.gdn_wy_prep_v6_bf16_init_f32_gate_metal_math_mode,
+    } else if (!v.dims.has_conv_init) .{
+        .fn_name_z = fusion_gen.gdn_wy_prep_v6_f32_alog_f32_gate_metal_fn,
+        .msl_source = fusion_gen.gdn_wy_prep_v6_f32_alog_f32_gate_metal_msl,
+        .math_mode = fusion_gen.gdn_wy_prep_v6_f32_alog_f32_gate_metal_math_mode,
+    } else .{
+        .fn_name_z = fusion_gen.gdn_wy_prep_v6_f32_alog_init_f32_gate_metal_fn,
+        .msl_source = fusion_gen.gdn_wy_prep_v6_f32_alog_init_f32_gate_metal_msl,
+        .math_mode = fusion_gen.gdn_wy_prep_v6_f32_alog_init_f32_gate_metal_math_mode,
+    }) else if (!v.dims.a_log_f32 and !v.dims.has_conv_init) .{
         .fn_name_z = fusion_gen.gdn_wy_prep_v6_bf16_metal_fn,
         .msl_source = fusion_gen.gdn_wy_prep_v6_bf16_metal_msl,
         .math_mode = fusion_gen.gdn_wy_prep_v6_bf16_metal_math_mode,
@@ -351,7 +375,11 @@ test "gdn/wy_prep: comptime ABI slots and fail-closed contract" {
     const r1 = graphs.graph_gdn_wy_prep_v6_f32_alog.single;
     const r2 = graphs.graph_gdn_wy_prep_v6_bf16_init.single;
     const r3 = graphs.graph_gdn_wy_prep_v6_f32_alog_init.single;
-    inline for (.{ r0, r1 }) |root| {
+    const r4 = graphs.graph_gdn_wy_prep_v6_bf16_f32_gate.single;
+    const r5 = graphs.graph_gdn_wy_prep_v6_f32_alog_f32_gate.single;
+    const r6 = graphs.graph_gdn_wy_prep_v6_bf16_init_f32_gate.single;
+    const r7 = graphs.graph_gdn_wy_prep_v6_f32_alog_init_f32_gate.single;
+    inline for (.{ r0, r1, r4, r5 }) |root| {
         try std.testing.expectEqual(@as(u32, 0), comptime common.bufSlot(root, "qkv"));
         try std.testing.expectEqual(@as(u32, 1), comptime common.bufSlot(root, "conv_w"));
         try std.testing.expectEqual(@as(u32, 2), comptime common.bufSlot(root, "a_in"));
@@ -369,11 +397,12 @@ test "gdn/wy_prep: comptime ABI slots and fail-closed contract" {
         try std.testing.expectEqual(@as(u32, 14), comptime common.bufSlot(root, "conv_out"));
         try std.testing.expectEqual(@as(u32, 15), comptime common.paramsSlot(root));
     }
-    inline for (.{ r2, r3 }) |root| {
+    inline for (.{ r2, r3, r6, r7 }) |root| {
         try std.testing.expectEqual(@as(u32, 1), comptime common.bufSlot(root, "conv_state"));
         try std.testing.expectEqual(@as(u32, 15), comptime common.bufSlot(root, "conv_out"));
         try std.testing.expectEqual(@as(u32, 16), comptime common.paramsSlot(root));
     }
+    try std.testing.expectEqual(@as(usize, 8), WY_PREP_CONTRACT.kernels.get(.metal).len);
 
     const ok: op_contract.Facts(WyPrepArg) = .init(.{
         .qkv = common.makeFakeFacts(&.{ 1, 1279, 12288 }, .bfloat16, 1),
