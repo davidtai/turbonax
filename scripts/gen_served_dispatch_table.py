@@ -1474,7 +1474,6 @@ class V2SupportedSizes:
     supported_k_out: int
     supported_experts: int
     supported_topk: int
-    route_small_m_max_pairs: int
     route_hybrid_max_pairs: int
     route_hybrid_t_hot: int
     router_max_m: int
@@ -1576,7 +1575,6 @@ def read_v2_supported_sizes(
         supported_k_out=extract(src, graphs_zig_path, "SUPPORTED_K_OUT"),
         supported_experts=extract(src, graphs_zig_path, "SUPPORTED_EXPERTS"),
         supported_topk=extract(src, graphs_zig_path, "SUPPORTED_TOPK"),
-        route_small_m_max_pairs=extract(src, graphs_zig_path, "ROUTE_SMALL_M_MAX_PAIRS"),
         route_hybrid_max_pairs=extract(src, graphs_zig_path, "ROUTE_HYBRID_MAX_PAIRS"),
         route_hybrid_t_hot=extract(src, graphs_zig_path, "ROUTE_HYBRID_T_HOT"),
         router_max_m=extract(src, graphs_zig_path, "ROUTER_MAX_M"),
@@ -1866,17 +1864,7 @@ def map_v2_graph(
             return "gdn_decode_replay_bf16"
         return None
     if gdn_decode_1disp_strided is not None:
-        if (
-            gdn_decode_1disp_strided.st_t == "bfloat16"
-            and gdn_decode_1disp_strided.hk == sizes.gdn_hk
-            and gdn_decode_1disp_strided.hv == sizes.gdn_hv
-            and gdn_decode_1disp_strided.dk == sizes.gdn_dk
-            and gdn_decode_1disp_strided.dv == sizes.gdn_dv
-            and gdn_decode_1disp_strided.conv_c == sizes.gdn_conv_c
-            and gdn_decode_1disp_strided.tl in (1, 8)
-            and gdn_decode_1disp_strided.linear == 1
-        ):
-            return f"gdn_decode_1disp_strided_tl{gdn_decode_1disp_strided.tl}_bf16"
+        # Retired in epic #208 (superseded by unified `gdn_step_split4_decode_bf16`).
         return None
     if gdn_rot_and_ab is not None:
         if (
@@ -1887,18 +1875,7 @@ def map_v2_graph(
             return f"gdn_rot_and_ab_{sizes.gdn_rot_k}_{sizes.gdn_hv}_bf16"
         return None
     if gdn_norm_gate_quant is not None:
-        if (
-            gdn_norm_gate_quant.yt == "bfloat16"
-            and gdn_norm_gate_quant.zt == "bfloat16"
-            and gdn_norm_gate_quant.nt == "bfloat16"
-            and gdn_norm_gate_quant.hv == sizes.gdn_hv
-            and gdn_norm_gate_quant.z_off == sizes.gdn_z_off
-            and gdn_norm_gate_quant.z_stride == sizes.gdn_z_stride
-            and gdn_norm_gate_quant.eps_bits == sizes.gdn_eps_bits
-            and gdn_norm_gate_quant.ngq_fast == 0
-            and gdn_norm_gate_quant.rows_per_sg in (1, 4)
-        ):
-            return f"gdn_norm_gate_quant_prefill_rps{gdn_norm_gate_quant.rows_per_sg}_bf16"
+        # Retired in epic #208 (superseded by unified `gdn_norm_gate_unified_quant_bf16`).
         return None
     if gdn_wy_prep is not None:
         if (
@@ -1941,31 +1918,10 @@ def map_v2_graph(
                 return f"gdn_wy_state_out_v6_dv8_{st_s}_{tail_s}{init_s}"
         return None
     if hc_l1_fast is not None:
-        if (
-            hc_l1_fast.hc == sizes.hc_count
-            and hc_l1_fast.hidden == sizes.hc_hidden
-            and hc_l1_fast.n_down == sizes.hc_n_down
-            and hc_l1_fast.bm == 1
-            and hc_l1_fast.nsg == sizes.hc_l1_nsg
-            and hc_l1_fast.eps_bits == sizes.hc_eps_bits
-            and hc_l1_fast.fast3 == 0
-        ):
-            wr_s = "_write" if hc_l1_fast.with_write else ""
-            inj_s = "_inj" if hc_l1_fast.with_inj else "_noinj"
-            rp_s = "_row1" if hc_l1_fast.row_par else "_row0"
-            return f"hc_l1_fast{wr_s}{inj_s}{rp_s}"
+        # Retired in epic #208 (superseded by unified `hc_l1_unified_*`).
         return None
     if hc_l2_u2v is not None:
-        if (
-            hc_l2_u2v.hc == sizes.hc_count
-            and hc_l2_u2v.hidden == sizes.hc_hidden
-            and 1 <= hc_l2_u2v.bm <= sizes.hc_l2_max_bm
-            and hc_l2_u2v.nsg == sizes.hc_l2_nsg
-            and hc_l2_u2v.up_jhs == 1
-            and hc_l2_u2v.u2v_mode == 3
-        ):
-            inj_s = "_inj" if hc_l2_u2v.with_inj else ""
-            return f"hc_l2_u2v_bm{hc_l2_u2v.bm}{inj_s}"
+        # Retired in epic #208 (superseded by unified `hc_l2_unified_*`).
         return None
     if hc_prefill_down is not None:
         if (
@@ -2062,14 +2018,13 @@ def map_v2_graph(
             and sum_topk.sh_t == "bfloat16"
             and sum_topk.gt_t == "bfloat16"
             and sum_topk.out_t == "bfloat16"
+            and sum_topk.use_inv_pair
         ):
-            if sum_topk.use_inv_pair:
-                return "nax_int8_moe_sum_topk_shared_inv_v4_bf16"
-            return "nax_int8_moe_sum_topk_shared_v4_bf16"
+            return "nax_int8_moe_sum_topk_shared_inv_v4_bf16"
+        # Non-inv `hint8_moe_sum_topk_shared_v4` retired in epic #208.
         return None
     if group_small_m is not None:
-        if group_small_m.e_cnt == sizes.supported_experts and group_small_m.sort_desc:
-            return f"nax_int8_moe_group_small_m_desc_e{sizes.supported_experts}"
+        # Retired in epic #208 (`nax_int8_moe_group_small_m_desc_e256` deleted).
         return None
     if group_small_m_hybrid is not None:
         if (
@@ -2211,22 +2166,7 @@ def map_v2_graph(
                 return f"nax_int8_moe_det_i32_fin_det5_k{sizes.det5_k_out}_v{sizes.det5_vec_w}_f32"
         return None
     if hint4l_decode is not None:
-        if hint4l_decode.kind == "s1_shared_fast":
-            if (
-                1 <= hint4l_decode.m_tok <= 3
-                and hint4l_decode.k_dim == 2048
-                and hint4l_decode.n_dim == 1024
-                and hint4l_decode.topk == 8
-            ):
-                return f"nax_int8_hint4l_moe_gemv_s1_shared_fast_sgs2_r2_m{hint4l_decode.m_tok}_bf16"
-        elif hint4l_decode.kind == "s2_wsum_inline_shared":
-            if (
-                1 <= hint4l_decode.m_tok <= 3
-                and hint4l_decode.k_dim == 2048
-                and hint4l_decode.n_dim == 512
-                and hint4l_decode.topk == 8
-            ):
-                return f"nax_int8_hint4l_moe_gemv_s2_wsum_inline_shared_m{hint4l_decode.m_tok}_bf16"
+        # Retired in epic #208 (superseded by unified `moe_unified_*_hint4l`).
         return None
     if qk_norm_rope_256 is not None:
         if (
@@ -2806,7 +2746,7 @@ def parse_recording_texts(
                         f"Detail line {dline_no} ({p}): missing c1:4=[pairs] or b0/b5 in '{bufs}' | '{cbytes}'"
                     )
                 pairs = int(mc.group(1))
-                if pairs <= 0 or pairs > sizes.route_small_m_max_pairs:
+                if pairs <= 0 or pairs > 1024:
                     raise ValueError(f"Detail line {dline_no} ({p}): out-of-range pairs={pairs}")
                 exp_b0 = max(4096, mlx_alloc_bucket(pairs * 4))
                 if int(mb0.group(1)) != exp_b0 or int(mb5.group(1)) != exp_b0:
@@ -4806,7 +4746,6 @@ def render_zig(runs_hdr: str, expected_unique: int, sizes: V2SupportedSizes, row
     out.append(f"pub const SUPPORTED_K_OUT: u32 = {sizes.supported_k_out};")
     out.append(f"pub const SUPPORTED_EXPERTS: u32 = {sizes.supported_experts};")
     out.append(f"pub const SUPPORTED_TOPK: u32 = {sizes.supported_topk};")
-    out.append(f"pub const ROUTE_SMALL_M_MAX_PAIRS: u32 = {sizes.route_small_m_max_pairs};")
     out.append(f"pub const ROUTE_HYBRID_MAX_PAIRS: u32 = {sizes.route_hybrid_max_pairs};")
     out.append(f"pub const ROUTE_HYBRID_T_HOT: u32 = {sizes.route_hybrid_t_hot};")
     out.append(f"pub const ROUTER_MAX_M: u32 = {sizes.router_max_m};")

@@ -2409,7 +2409,7 @@ test "host: standard speed gate interface fails closed without -Dmicrobench and 
 
 test "host: single TSV-generated MATH_MODE reader positive and negative cases" {
     // Positive: v2_graph, base_name, pipeline prefix (>255-char GDN), record_line, kernel name.
-    try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForV2Graph("hc_l1_fast_write_inj_row1"));
+    try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForV2Graph("hc_prefill_write_down_split_inj_f16"));
     try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForBaseName("hint4l_moe_hot_s1_ws_bf16"));
     try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForBaseName("msv_q4dflash2_dyn_conv_v2"));
     try std.testing.expectEqual(qs.MathMode.mlx_safe, try servedMathModeForPipelinePrefix("qs_ck_tnx_gdn_verify_1disp_fused_ab_final_"));

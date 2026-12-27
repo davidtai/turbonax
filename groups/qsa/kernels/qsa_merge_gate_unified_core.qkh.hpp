@@ -8,8 +8,8 @@
 //      Eliminates 10 separate gate/epilogue dispatches + 10 memory barriers per step across all 3 packs.
 //   2. `AttnGateEpilogueUnifiedCore`:
 //      Standalone gate + epilogue core for prefill / dense SDPA outputs `[1, 16, M, 256]` bf16
-//      reusing the swappable `Binding::store_t` hooks (`AttnOutBf16Store`, `AttnOutFwht256RotStore`,
-//      `AttnOutFwht256QuantI8Store`) and static function constants
+//      reusing the swappable `Binding::store_t` hooks (`AttnOutBf16Store`, `AttnOutFwht256RotStore`)
+//      and static function constants
 //      (`rows_per_tg = 1` at `TG = 32` for decode/verify, `rows_per_tg = 8` at `TG = 256` for prefill).
 //
 // Zero stack allocas, zero runtime sdiv/srem, 0-ULP bit-exact against unfused 2-dispatch paths.
@@ -210,94 +210,6 @@ struct AttnOutFwht256RotStore {
             metal::vec<bfloat, 4>(bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3));
         *reinterpret_cast<device metal::vec<bfloat, 4>*>(x_rot + out_off + 4u) =
             metal::vec<bfloat, 4>(bfloat(v4), bfloat(v5), bfloat(v6), bfloat(v7));
-    }
-#endif
-};
-
-/// Store 3: SplitMix64 sign flip (`tnx_sign_mask8_lut`) + scaled H=256 FWHT + B256F symmetric INT8 quant
-/// (`xq [M, 4096] i8`, `xs [16, M] f32`, HINT8/HINT4L prefill & medium-M).
-struct AttnOutFwht256QuantI8Store {
-    QS_STATIC_CONSTEXPR bool kNeedsWarp0Fwht = true;
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_i8 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_i8 q = (qs_i8)v;
-        ctx.qs__op_xq[(size_t)ctx.col_idx] = q;
-        return q;
-    }
-
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void apply_elem(
-        QS_CONST_REF(Bindings), uint, uint, uint, uint, int, bfloat
-    ) {}
-
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void apply_sg8(
-        QS_CONST_REF(Bindings) b,
-        uint head,
-        uint row,
-        uint m_rows,
-        uint lane,
-        uint q_stride,
-        int gate_mode,
-        metal::vec<bfloat, 4> a0,
-        metal::vec<bfloat, 4> a1
-    ) {
-        const uint k_local = lane * 8u;
-        const size_t k_global = size_t(head) * 256ul + size_t(k_local);
-        const device bfloat* gate = reinterpret_cast<const device bfloat*>(b.qs__op_gate_in);
-        const size_t g_off = QsaUnifiedGateHelper::gate_base_offset(head, row, q_stride, gate_mode) + size_t(k_local);
-
-        const metal::vec<bfloat, 4> g0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(gate + g_off);
-        const metal::vec<bfloat, 4> g1 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(gate + g_off + 4u);
-
-        const uint smask = tnx_sign_mask8_lut(k_global);
-        float v0 = QsaUnifiedGateHelper::apply_gate_f32(a0[0], g0[0], gate_mode);
-        float v1 = QsaUnifiedGateHelper::apply_gate_f32(a0[1], g0[1], gate_mode);
-        float v2 = QsaUnifiedGateHelper::apply_gate_f32(a0[2], g0[2], gate_mode);
-        float v3 = QsaUnifiedGateHelper::apply_gate_f32(a0[3], g0[3], gate_mode);
-        float v4 = QsaUnifiedGateHelper::apply_gate_f32(a1[0], g1[0], gate_mode);
-        float v5 = QsaUnifiedGateHelper::apply_gate_f32(a1[1], g1[1], gate_mode);
-        float v6 = QsaUnifiedGateHelper::apply_gate_f32(a1[2], g1[2], gate_mode);
-        float v7 = QsaUnifiedGateHelper::apply_gate_f32(a1[3], g1[3], gate_mode);
-        ::qs_fwht::apply_sign_mask8(smask, v0, v1, v2, v3, v4, v5, v6, v7);
-        ::qs_fwht::butterfly_unscaled<8, 256>(v0, v1, v2, v3, v4, v5, v6, v7, lane);
-
-        const float inv_s256 = as_type<float>(0x3D800000u);
-        ::qs_fwht::scale_vec8(v0, v1, v2, v3, v4, v5, v6, v7, inv_s256);
-
-        float amax = qs_max_nan_f32(
-            qs_max_nan_f32(metal::fast::abs(v0), metal::fast::abs(v1)),
-            qs_max_nan_f32(metal::fast::abs(v2), metal::fast::abs(v3)));
-        amax = qs_max_nan_f32(
-            amax,
-            qs_max_nan_f32(
-                qs_max_nan_f32(metal::fast::abs(v4), metal::fast::abs(v5)),
-                qs_max_nan_f32(metal::fast::abs(v6), metal::fast::abs(v7))));
-        amax = qs_simd_max_nan_f32(amax);
-
-        const float sv = qs_floor_nonfinite_f32(metal::precise::divide(amax, 127.0f), 1e-20f);
-        const float inv = metal::precise::divide(1.0f, sv);
-        const char4 q0(
-            char(qs_clamp_nan_f32(metal::fast::rint(v0 * inv), -127.0f, 127.0f)),
-            char(qs_clamp_nan_f32(metal::fast::rint(v1 * inv), -127.0f, 127.0f)),
-            char(qs_clamp_nan_f32(metal::fast::rint(v2 * inv), -127.0f, 127.0f)),
-            char(qs_clamp_nan_f32(metal::fast::rint(v3 * inv), -127.0f, 127.0f)));
-        const char4 q1(
-            char(qs_clamp_nan_f32(metal::fast::rint(v4 * inv), -127.0f, 127.0f)),
-            char(qs_clamp_nan_f32(metal::fast::rint(v5 * inv), -127.0f, 127.0f)),
-            char(qs_clamp_nan_f32(metal::fast::rint(v6 * inv), -127.0f, 127.0f)),
-            char(qs_clamp_nan_f32(metal::fast::rint(v7 * inv), -127.0f, 127.0f)));
-
-        const size_t out_off = size_t(row) * 4096ul + k_global;
-        *reinterpret_cast<device char4*>(b.qs__op_xq + out_off) = q0;
-        *reinterpret_cast<device char4*>(b.qs__op_xq + out_off + 4u) = q1;
-        if (lane == 0u) {
-            b.qs__op_xs[size_t(head) * size_t(m_rows) + size_t(row)] = sv;
-        }
     }
 #endif
 };

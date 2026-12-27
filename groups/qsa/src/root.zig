@@ -132,7 +132,6 @@ pub const DenseCausalNaxI8PairedSpec = legacy_qsa.DenseCausalNaxI8PairedSpec;
 pub const MAX_SLICED_PROMPT_M = qsa_unified.MAX_SLICED_PROMPT_M;
 pub const MAX_PREP_SEQ = qsa_unified.MAX_PREP_SEQ;
 pub const ATTN_PREP_JOINED_MAX_S = qsa_unified.ATTN_PREP_JOINED_MAX_S;
-pub const ATTN_GATE_EPI_MAX_M = qsa_unified.ATTN_GATE_EPI_MAX_M;
 pub const OutEpilogueKind = qsa_unified.OutEpilogueKind;
 pub const GateMode = qsa_unified.GateMode;
 pub const PartialSlotLayout = qsa_unified.PartialSlotLayout;
