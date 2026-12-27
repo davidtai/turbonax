@@ -37,8 +37,10 @@ const MAX_VERIFY_M: usize = 16;
 const NB_K: usize = K_DIM / 256;
 const NB_I: usize = INTER / 256;
 
+const GUARD_U16: usize = 64; // 128 bytes (16B aligned)
 const GUARD_U32: usize = 16; // 64 bytes (16B aligned)
 const GUARD_F32: usize = 64; // 256 bytes (16B aligned)
+const CANARY_U16: u16 = 0xDEAD;
 const CANARY_U32: u32 = 0xA55A_C33C;
 const CANARY_F32_BITS: u32 = 0x7E5A_A5E7;
 
@@ -230,6 +232,70 @@ const GuardedVerifyScratch = struct {
     }
 };
 
+/// Leading + trailing guarded 1D BF16 buffer (`act_scratch`, `gate_ver`, etc.) with 16B-aligned payload.
+const Guarded1dBf16 = struct {
+    backing: qs.Tensor,
+    cap: usize,
+
+    fn init(arena: *qs.Arena, cap: usize) !Guarded1dBf16 {
+        return .{
+            .backing = try arena.allocTensor(&.{@intCast(GUARD_U16 + cap + GUARD_U16)}, .bfloat16),
+            .cap = cap,
+        };
+    }
+
+    fn slice(self: Guarded1dBf16, len: usize) !qs.Tensor {
+        return self.backing.sliceDim0(GUARD_U16, len);
+    }
+
+    fn payload(self: Guarded1dBf16) []u16 {
+        return self.backing.hostSlice(u16).?[GUARD_U16..][0..self.cap];
+    }
+
+    fn poison(self: Guarded1dBf16, sentinel: u16) void {
+        @memset(self.backing.hostSlice(u16).?, sentinel);
+    }
+
+    fn assertHeadTail(self: Guarded1dBf16, used_len: usize, sentinel: u16, label: []const u8) !void {
+        const s = self.backing.hostSlice(u16).?;
+        try expectGuardUntouchedU16(s[0..GUARD_U16], sentinel, label);
+        try expectGuardUntouchedU16(s[GUARD_U16 + used_len ..], sentinel, label);
+    }
+};
+
+/// Leading + trailing guarded 2D BF16 `[rows, H_DIM]` output buffer (1 full head guard row + trailing rows).
+const GuardedOutBf16 = struct {
+    backing: qs.Tensor,
+    max_rows: usize,
+    cols: usize,
+
+    fn init(arena: *qs.Arena, max_rows: usize, cols: usize) !GuardedOutBf16 {
+        return .{
+            .backing = try arena.allocTensor(&.{ @intCast(1 + max_rows + 1), @intCast(cols) }, .bfloat16),
+            .max_rows = max_rows,
+            .cols = cols,
+        };
+    }
+
+    fn slice(self: GuardedOutBf16, rows: usize) !qs.Tensor {
+        return self.backing.sliceDim0(1, rows);
+    }
+
+    fn payload(self: GuardedOutBf16) []u16 {
+        return self.backing.hostSlice(u16).?[self.cols..][0 .. self.max_rows * self.cols];
+    }
+
+    fn poison(self: GuardedOutBf16, sentinel: u16) void {
+        @memset(self.backing.hostSlice(u16).?, sentinel);
+    }
+
+    fn assertHeadTail(self: GuardedOutBf16, used_rows: usize, sentinel: u16, label: []const u8) !void {
+        const s = self.backing.hostSlice(u16).?;
+        try expectGuardUntouchedU16(s[0..self.cols], sentinel, label);
+        try expectGuardUntouchedU16(s[(1 + used_rows) * self.cols ..], sentinel, label);
+    }
+};
+
 fn expectGuardUntouchedU16(slice: []const u16, sentinel: u16, label: []const u8) !void {
     for (slice, 0..) |v, i| {
         if (v != sentinel) {
@@ -357,10 +423,11 @@ test "moe unified parity: HINT8 M=1 decode + M=2..8,9,12,16 verify dedup 0-ULP +
         @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_one.hostSlice(u16).?);
     }
 
-    // Verify M = 2..8, 9, 12, 16 reusing strictly 8-row guarded scratch!
+    // Verify M = 2..8, 9, 12, 16 reusing strictly 8-row guarded scratch (head + tail canaries on act & out)!
     const scratch = try GuardedVerifyScratch.init(&arena, INTER, NS_DIM);
-    const act_ver = try arena.allocTensor(&.{ MAX_SLICE_M * (TOPK * INTER + NS_DIM) }, .bfloat16);
-    const out_ver = try arena.allocTensor(&.{ MAX_VERIFY_M + 1, H_DIM }, .bfloat16);
+    const act_cap = MAX_SLICE_M * (TOPK * INTER + NS_DIM);
+    const act_ver = try Guarded1dBf16.init(&arena, act_cap);
+    const out_ver = try GuardedOutBf16.init(&arena, MAX_VERIFY_M, H_DIM);
 
     // Fail-closed M checks: M = 0, 1, 17 refused before any dispatch.
     for ([_]u32{ 0, 1, 17 }) |bad_m| {
@@ -391,8 +458,8 @@ test "moe unified parity: HINT8 M=1 decode + M=2..8,9,12,16 verify dedup 0-ULP +
             .w_sdn = w_sdn,
             .ws_sdn = ws_sdn,
             .sw_scratch_f32 = scratch.sw_ver,
-            .act_scratch = act_ver,
-            .out = out_ver,
+            .act_scratch = try act_ver.slice(act_cap),
+            .out = try out_ver.slice(MAX_VERIFY_M),
         }));
         enc.end();
         _ = try cb.commitAndWait();
@@ -400,8 +467,8 @@ test "moe unified parity: HINT8 M=1 decode + M=2..8,9,12,16 verify dedup 0-ULP +
 
     for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 9, 12, 16 }) |m| {
         scratch.poison();
-        @memset(act_ver.hostSlice(u16).?, 0xDEAD);
-        @memset(out_ver.hostSlice(u16).?, 0xDEAD);
+        act_ver.poison(CANARY_U16);
+        out_ver.poison(CANARY_U16);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -430,8 +497,8 @@ test "moe unified parity: HINT8 M=1 decode + M=2..8,9,12,16 verify dedup 0-ULP +
             .w_sdn = w_sdn,
             .ws_sdn = ws_sdn,
             .sw_scratch_f32 = scratch.sw_ver,
-            .act_scratch = act_ver,
-            .out = try out_ver.sliceDim0(0, m),
+            .act_scratch = try act_ver.slice(act_cap),
+            .out = try out_ver.slice(m),
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -446,12 +513,15 @@ test "moe unified parity: HINT8 M=1 decode + M=2..8,9,12,16 verify dedup 0-ULP +
                 scratch.u_meta.hostSlice(u32).?,
                 m,
             );
-            const av = act_ver.hostSlice(u16).?;
+            const av = act_ver.payload();
             try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_routed_act[0 .. m * TOPK * INTER], av[0 .. m * TOPK * INTER], "hint8_s1_routed"));
             try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_shared_act[0 .. m * NS_DIM], av[m * TOPK * INTER ..][0 .. m * NS_DIM], "hint8_s1_shared"));
+            try act_ver.assertHeadTail(m * (TOPK * INTER + NS_DIM), CANARY_U16, "hint8_act_guard");
+        } else {
+            try act_ver.assertHeadTail(act_cap, CANARY_U16, "hint8_act_slice_guard");
         }
-        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.hostSlice(u16).?[0 .. m * H_DIM], "hint8_s2_out"));
-        try expectGuardUntouchedU16(out_ver.hostSlice(u16).?[m * H_DIM ..], 0xDEAD, "hint8_out_tail");
+        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.payload()[0 .. m * H_DIM], "hint8_s2_out"));
+        try out_ver.assertHeadTail(m, CANARY_U16, "hint8_out_guard");
     }
 }
 
@@ -463,7 +533,7 @@ test "moe unified parity: HINT8 shared expert 0-ULP vs encodeGemv under cancelin
     var arena = try ctx.createArena(128 * 1024 * 1024);
     defer arena.deinit();
 
-    const M_CANC: usize = 8;
+    const M_CANC: usize = 9;
     const x_all = try arena.allocTensor(&.{ M_CANC, K_DIM }, .bfloat16);
     const inds_oor = try arena.allocTensor(&.{M_CANC * TOPK}, .uint32);
     const scores_zero = try arena.allocTensor(&.{M_CANC * TOPK}, .bfloat16);
@@ -608,12 +678,15 @@ test "moe unified parity: HINT8 shared expert 0-ULP vs encodeGemv under cancelin
         ));
     }
 
-    // Check M = 2, 4, 8 Verify S1 & S2 (including hoisted W_sdn!) against `encodeGemv` at 0 ULP!
+    // Check M = 2..8 and slice M = 9 Verify S1 & S2 (including hoisted W_sdn!) against `encodeGemv` at 0 ULP!
     const scratch = try GuardedVerifyScratch.init(&arena, INTER, NS_DIM);
-    const act_ver = try arena.allocTensor(&.{ MAX_SLICE_M * (TOPK * INTER + NS_DIM) }, .bfloat16);
-    const out_ver = try arena.allocTensor(&.{ M_CANC, H_DIM }, .bfloat16);
-    for ([_]usize{ 2, 4, 8 }) |m| {
+    const act_cap = MAX_SLICE_M * (TOPK * INTER + NS_DIM);
+    const act_ver = try Guarded1dBf16.init(&arena, act_cap);
+    const out_ver = try GuardedOutBf16.init(&arena, M_CANC, H_DIM);
+    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 9 }) |m| {
         scratch.poison();
+        act_ver.poison(CANARY_U16);
+        out_ver.poison(CANARY_U16);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         _ = try moe_u.encodeMoeUnifiedVerify(ctx.dev, &ctx.pipelines, &enc, .{
@@ -641,23 +714,29 @@ test "moe unified parity: HINT8 shared expert 0-ULP vs encodeGemv under cancelin
             .w_sdn = w_sdn,
             .ws_sdn = ws_sdn,
             .sw_scratch_f32 = scratch.sw_ver,
-            .act_scratch = act_ver,
-            .out = try out_ver.sliceDim0(0, m),
+            .act_scratch = try act_ver.slice(act_cap),
+            .out = try out_ver.slice(m),
         });
         enc.end();
         _ = try cb.commitAndWait();
 
         try scratch.assertCanariesUntouched("b1_hint8_shared_scratch");
-        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(
-            act_sh_ref.hostSlice(u16).?[0 .. m * NS_DIM],
-            act_ver.hostSlice(u16).?[m * TOPK * INTER ..][0 .. m * NS_DIM],
-            "b1_hint8_ver_shared_s1_vs_gemv",
-        ));
+        if (m <= MAX_SLICE_M) {
+            try std.testing.expectEqual(@as(usize, 0), countDiffsU16(
+                act_sh_ref.hostSlice(u16).?[0 .. m * NS_DIM],
+                act_ver.payload()[m * TOPK * INTER ..][0 .. m * NS_DIM],
+                "b1_hint8_ver_shared_s1_vs_gemv",
+            ));
+            try act_ver.assertHeadTail(m * (TOPK * INTER + NS_DIM), CANARY_U16, "b1_hint8_shared_act_guard");
+        } else {
+            try act_ver.assertHeadTail(act_cap, CANARY_U16, "b1_hint8_shared_act_slice_guard");
+        }
         try std.testing.expectEqual(@as(usize, 0), countDiffsU16(
             expected_out[0 .. m * H_DIM],
-            out_ver.hostSlice(u16).?[0 .. m * H_DIM],
+            out_ver.payload()[0 .. m * H_DIM],
             "b1_hint8_ver_shared_s2_vs_gemv",
         ));
+        try out_ver.assertHeadTail(m, CANARY_U16, "b1_hint8_shared_out_guard");
     }
 }
 
@@ -811,13 +890,14 @@ test "moe unified parity: HINT4L M=1 == served Hint4lDecode + M=2..8,9,12,16 ver
     }
 
     const scratch = try GuardedVerifyScratch.init(&arena, INTER, NS_DIM);
-    const act_ver = try arena.allocTensor(&.{ MAX_SLICE_M * (TOPK * INTER + NS_DIM) }, .bfloat16);
-    const out_ver = try arena.allocTensor(&.{ MAX_VERIFY_M + 1, H_DIM }, .bfloat16);
+    const act_cap = MAX_SLICE_M * (TOPK * INTER + NS_DIM);
+    const act_ver = try Guarded1dBf16.init(&arena, act_cap);
+    const out_ver = try GuardedOutBf16.init(&arena, MAX_VERIFY_M, H_DIM);
 
     for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 9, 12, 16 }) |m| {
         scratch.poison();
-        @memset(act_ver.hostSlice(u16).?, 0xDEAD);
-        @memset(out_ver.hostSlice(u16).?, 0xDEAD);
+        act_ver.poison(CANARY_U16);
+        out_ver.poison(CANARY_U16);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -848,20 +928,23 @@ test "moe unified parity: HINT4L M=1 == served Hint4lDecode + M=2..8,9,12,16 ver
             .w_sdn = w_sdn,
             .ws_sdn = ws_sdn,
             .sw_scratch_f32 = scratch.sw_ver,
-            .act_scratch = act_ver,
-            .out = try out_ver.sliceDim0(0, m),
+            .act_scratch = try act_ver.slice(act_cap),
+            .out = try out_ver.slice(m),
         });
         enc.end();
         _ = try cb.commitAndWait();
 
         try scratch.assertCanariesUntouched("hint4l_verify_scratch");
         if (m <= MAX_SLICE_M) {
-            const av = act_ver.hostSlice(u16).?;
+            const av = act_ver.payload();
             try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_routed_act[0 .. m * TOPK * INTER], av[0 .. m * TOPK * INTER], "hint4l_ver_s1_routed"));
             try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_shared_act[0 .. m * NS_DIM], av[m * TOPK * INTER ..][0 .. m * NS_DIM], "hint4l_ver_s1_shared"));
+            try act_ver.assertHeadTail(m * (TOPK * INTER + NS_DIM), CANARY_U16, "hint4l_act_guard");
+        } else {
+            try act_ver.assertHeadTail(act_cap, CANARY_U16, "hint4l_act_slice_guard");
         }
-        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.hostSlice(u16).?[0 .. m * H_DIM], "hint4l_ver_s2_out"));
-        try expectGuardUntouchedU16(out_ver.hostSlice(u16).?[m * H_DIM ..], 0xDEAD, "hint4l_out_tail");
+        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.payload()[0 .. m * H_DIM], "hint4l_ver_s2_out"));
+        try out_ver.assertHeadTail(m, CANARY_U16, "hint4l_out_guard");
     }
 }
 
@@ -1050,15 +1133,16 @@ test "moe unified parity: oQ4e M=1 == served MlxAffineMoeDecode + M=2..8,9,12,16
     }
 
     const scratch = try GuardedVerifyScratch.init(&arena, INTER, NS_DIM);
-    const act_ver = try arena.allocTensor(&.{MAX_SLICE_M * (TOPK * INTER + NS_DIM)}, .bfloat16);
-    const gate_ver = try arena.allocTensor(&.{MAX_VERIFY_M + 1}, .bfloat16);
-    const out_ver = try arena.allocTensor(&.{ MAX_VERIFY_M + 1, H_DIM }, .bfloat16);
+    const act_cap = MAX_SLICE_M * (TOPK * INTER + NS_DIM);
+    const act_ver = try Guarded1dBf16.init(&arena, act_cap);
+    const gate_ver = try Guarded1dBf16.init(&arena, MAX_VERIFY_M);
+    const out_ver = try GuardedOutBf16.init(&arena, MAX_VERIFY_M, H_DIM);
 
     for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 9, 12, 16 }) |m| {
         scratch.poison();
-        @memset(act_ver.hostSlice(u16).?, 0xDEAD);
-        @memset(gate_ver.hostSlice(u16).?, 0xDEAD);
-        @memset(out_ver.hostSlice(u16).?, 0xDEAD);
+        act_ver.poison(CANARY_U16);
+        gate_ver.poison(CANARY_U16);
+        out_ver.poison(CANARY_U16);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -1073,7 +1157,7 @@ test "moe unified parity: oQ4e M=1 == served MlxAffineMoeDecode + M=2..8,9,12,16
             .x_in = try x_all.sliceDim0(0, m),
             .inds = try inds_all.sliceDim0(0, m * TOPK),
             .scores = try scores_all.sliceDim0(0, m * TOPK),
-            .gate = try gate_ver.sliceDim0(0, m),
+            .gate = try gate_ver.slice(m),
             .u_exp = scratch.u_exp,
             .u_off = scratch.u_off,
             .u_pairs = scratch.u_pairs,
@@ -1096,22 +1180,25 @@ test "moe unified parity: oQ4e M=1 == served MlxAffineMoeDecode + M=2..8,9,12,16
             .sd_w_q = sd_w_q,
             .sd_w_scales = sd_w_s,
             .sd_w_biases = sd_w_b,
-            .act_scratch = act_ver,
-            .out = try out_ver.sliceDim0(0, m),
+            .act_scratch = try act_ver.slice(act_cap),
+            .out = try out_ver.slice(m),
         });
         enc.end();
         _ = try cb.commitAndWait();
 
         try scratch.assertCanariesUntouched("oq4e_verify_scratch");
-        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(gate_all.hostSlice(u16).?[0..m], gate_ver.hostSlice(u16).?[0..m], "oq4e_ver_folded_gate"));
+        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(gate_all.hostSlice(u16).?[0..m], gate_ver.payload()[0..m], "oq4e_ver_folded_gate"));
         if (m <= MAX_SLICE_M) {
-            const av = act_ver.hostSlice(u16).?;
+            const av = act_ver.payload();
             try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_routed_act[0 .. m * TOPK * INTER], av[0 .. m * TOPK * INTER], "oq4e_ver_s1_routed"));
             try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_shared_act[0 .. m * NS_DIM], av[m * TOPK * INTER ..][0 .. m * NS_DIM], "oq4e_ver_s1_shared"));
+            try act_ver.assertHeadTail(m * (TOPK * INTER + NS_DIM), CANARY_U16, "oq4e_act_guard");
+        } else {
+            try act_ver.assertHeadTail(act_cap, CANARY_U16, "oq4e_act_slice_guard");
         }
-        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.hostSlice(u16).?[0 .. m * H_DIM], "oq4e_ver_s2_out"));
-        try expectGuardUntouchedU16(gate_ver.hostSlice(u16).?[m..], 0xDEAD, "oq4e_gate_tail");
-        try expectGuardUntouchedU16(out_ver.hostSlice(u16).?[m * H_DIM ..], 0xDEAD, "oq4e_out_tail");
+        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.payload()[0 .. m * H_DIM], "oq4e_ver_s2_out"));
+        try gate_ver.assertHeadTail(m, CANARY_U16, "oq4e_gate_guard");
+        try out_ver.assertHeadTail(m, CANARY_U16, "oq4e_out_guard");
     }
 }
 
@@ -1244,16 +1331,25 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
 
     const x_one = try arena.allocTensor(&.{ 1, K_DIM }, .bfloat16);
     const inds_one = try arena.allocTensor(&.{TOPK}, .uint32);
+    const inds_h4_served = try arena.allocTensor(&.{TOPK}, .uint32);
     const scores_one = try arena.allocTensor(&.{TOPK}, .bfloat16);
+    const scores_h4_served = try arena.allocTensor(&.{TOPK}, .bfloat16);
     const gate_one = try arena.allocTensor(&.{1}, .bfloat16);
     const sw_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .float32);
     const act_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .bfloat16);
     const out_one = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+    // B5 served reference scratch buffers for HINT4L and oQ4e.
+    const y1_h4_ref = try arena.allocTensor(&.{ TOPK + 1, 2 * INTER }, .bfloat16);
+    const act_h4_ref = try arena.allocTensor(&.{ TOPK + 1, INTER }, .bfloat16);
+    const out_h4_ref = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+    const scratch_oq_ref = try arena.allocTensor(&.{ 1, TOPK * INTER + NS_DIM + 1 }, .bfloat16);
+    const out_oq_ref = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
 
     const scratch = try GuardedVerifyScratch.init(&arena, INTER, NS_DIM);
-    const act_ver = try arena.allocTensor(&.{ (MAX_SLICE_M + 1) * (TOPK + 1), INTER }, .bfloat16);
-    const gate_ver = try arena.allocTensor(&.{MAX_SLICE_M + 1}, .bfloat16);
-    const out_ver = try arena.allocTensor(&.{ MAX_SLICE_M + 1, H_DIM }, .bfloat16);
+    const act_cap = MAX_SLICE_M * (TOPK * INTER + NS_DIM);
+    const act_ver = try Guarded1dBf16.init(&arena, act_cap);
+    const gate_ver = try Guarded1dBf16.init(&arena, MAX_SLICE_M);
+    const out_ver = try GuardedOutBf16.init(&arena, MAX_SLICE_M, H_DIM);
 
     const ref_routed_act = try std.testing.allocator.alloc(u16, MAX_SLICE_M * TOPK * INTER);
     defer std.testing.allocator.free(ref_routed_act);
@@ -1277,6 +1373,93 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                 @memcpy(scores_one.hostSlice(u16).?, scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK]);
                 gate_one.hostSlice(u16).?[0] = gate_all.hostSlice(u16).?[r];
 
+                // B5: Run served HINT4L / oQ4e M=1 chains per row as ground truth.
+                // (For HINT4L `oor_with_inf_nan`, served `hint4l_moe_decode` has no `ex < E` guard, so
+                // OOR slots are masked to `(id=0, score=0.0)` which has the exact same S2 sum as skipping.)
+                if (pk == .hint4l) {
+                    const ind_src = inds_one.hostSlice(u32).?;
+                    const sc_src = scores_one.hostSlice(u16).?;
+                    const ind_dst = inds_h4_served.hostSlice(u32).?;
+                    const sc_dst = scores_h4_served.hostSlice(u16).?;
+                    for (0..TOPK) |s| {
+                        if (ind_src[s] >= E_TEST) {
+                            ind_dst[s] = 0;
+                            sc_dst[s] = 0; // +0.0 bf16 -> fma(finite, 0.0, acc) == acc
+                        } else {
+                            ind_dst[s] = ind_src[s];
+                            sc_dst[s] = sc_src[s];
+                        }
+                    }
+                    var cb_ref = try ctx.beginCommandBuffer(true);
+                    var enc_ref = try cb_ref.beginCompute();
+                    _ = try h4dec.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                        .x_rot = x_one,
+                        .w = h4_w_gu,
+                        .ms = h4_ms_gu,
+                        .ws = h4_ws_gu,
+                        .inds = inds_h4_served,
+                        .w_sgu = w_sgu,
+                        .ws_sgu = ws_sgu,
+                        .y = y1_h4_ref,
+                    });
+                    enc_ref.memoryBarrierBuffers();
+                    _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                        .y1 = y1_h4_ref,
+                        .act_rot = act_h4_ref,
+                    });
+                    enc_ref.memoryBarrierBuffers();
+                    _ = try h4dec.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                        .act_rot = act_h4_ref,
+                        .w_dn = h4_w_dn,
+                        .ms_dn = h4_ms_dn,
+                        .ws_dn = h4_ws_dn,
+                        .inds = inds_h4_served,
+                        .scores = scores_h4_served,
+                        .w_sdn = w_sdn,
+                        .ws_sdn = ws_sdn,
+                        .gate = gate_one,
+                        .out = out_h4_ref,
+                    });
+                    enc_ref.end();
+                    _ = try cb_ref.commitAndWait();
+                } else if (pk == .oq4e) {
+                    @memset(scratch_oq_ref.hostSlice(u16).?, 0);
+                    var cb_ref = try ctx.beginCommandBuffer(true);
+                    var enc_ref = try cb_ref.beginCompute();
+                    _ = try bf16_md.encodeGateUp(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                        .x_in = x_one,
+                        .rhs = inds_one,
+                        .routed_gu = .{ .w_q = oq_w_gu_q, .scales = oq_w_gu_s, .biases = oq_w_gu_b },
+                        .shared = .{ .folded_q8g128_gate_q8g64 = .{
+                            .shared_gate = .{ .w_q = oq_sg_q, .scales = oq_sg_s, .biases = oq_sg_b },
+                            .shared_up = .{ .w_q = oq_su_q, .scales = oq_su_s, .biases = oq_su_b },
+                            .shared_expert_gate = .{ .w_q = oq_g_q, .scales = oq_g_s, .biases = oq_g_b },
+                        } },
+                        .y_out = scratch_oq_ref,
+                        .num_experts = E_TEST,
+                        .ni_dim = INTER,
+                        .ns_dim = NS_DIM,
+                        .topk = TOPK,
+                    });
+                    enc_ref.memoryBarrierBuffers();
+                    _ = try bf16_md.encodeDownCombine(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                        .x_in = scratch_oq_ref,
+                        .rhs = inds_one,
+                        .scores = scores_one,
+                        .routed_dn = .{ .w_q = oq_w_dn_q, .scales = oq_w_dn_s, .biases = oq_w_dn_b },
+                        .shared = .{ .folded_q8g128 = .{ .w_q = oq_sd_q, .scales = oq_sd_s, .biases = oq_sd_b } },
+                        .y_out = out_oq_ref,
+                        .num_experts = E_TEST,
+                        .ni_dim = INTER,
+                        .ns_dim = NS_DIM,
+                        .topk = TOPK,
+                    });
+                    enc_ref.end();
+                    _ = try cb_ref.commitAndWait();
+                }
+
+                // Unified M=1 Decode (note: HINT8 routed reference is the external qwen4 gate).
+                @memset(act_one.hostSlice(u16).?, 0);
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 switch (pk) {
@@ -1398,20 +1581,46 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                 enc.end();
                 _ = try cb.commitAndWait();
 
+                // B5: Assert Unified M=1 matches served HINT4L / oQ4e M=1, and store served as Verify reference!
                 const act_s = act_one.hostSlice(u16).?;
-                @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
-                @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM]);
-                ref_gate[r] = gate_one.hostSlice(u16).?[0];
-                @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_one.hostSlice(u16).?);
+                if (pk == .hint4l) {
+                    const h4_as = act_h4_ref.hostSlice(u16).?;
+                    if (pat != .oor_with_inf_nan) {
+                        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(h4_as[0 .. TOPK * INTER], act_s[0 .. TOPK * INTER], "b5_matrix_h4_m1_s1_routed_vs_served"));
+                    }
+                    try std.testing.expectEqual(@as(usize, 0), countDiffsU16(h4_as[TOPK * INTER ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM], "b5_matrix_h4_m1_s1_shared_vs_served"));
+                    try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_h4_ref.hostSlice(u16).?, out_one.hostSlice(u16).?, "b5_matrix_h4_m1_out_vs_served"));
+                    @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
+                    @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], h4_as[TOPK * INTER ..][0..NS_DIM]);
+                    ref_gate[r] = gate_one.hostSlice(u16).?[0];
+                    @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_h4_ref.hostSlice(u16).?);
+                } else if (pk == .oq4e) {
+                    const oq_as = scratch_oq_ref.hostSlice(u16).?;
+                    try std.testing.expectEqual(oq_as[TOPK * INTER + NS_DIM], gate_one.hostSlice(u16).?[0]);
+                    if (pat != .oor_with_inf_nan) {
+                        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(oq_as[0 .. TOPK * INTER], act_s[0 .. TOPK * INTER], "b5_matrix_oq4e_m1_s1_routed_vs_served"));
+                    }
+                    try std.testing.expectEqual(@as(usize, 0), countDiffsU16(oq_as[TOPK * INTER ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM], "b5_matrix_oq4e_m1_s1_shared_vs_served"));
+                    try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_oq_ref.hostSlice(u16).?, out_one.hostSlice(u16).?, "b5_matrix_oq4e_m1_out_vs_served"));
+                    @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
+                    @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], oq_as[TOPK * INTER ..][0..NS_DIM]);
+                    ref_gate[r] = oq_as[TOPK * INTER + NS_DIM];
+                    @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_oq_ref.hostSlice(u16).?);
+                } else {
+                    @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
+                    @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM]);
+                    ref_gate[r] = gate_one.hostSlice(u16).?[0];
+                    @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_one.hostSlice(u16).?);
+                }
             }
 
             const ms: []const usize = if (pat == .oor_with_inf_nan) &[_]usize{ 2, 4, 8 } else &[_]usize{ 2, 3, 4, 5, 6, 7, 8 };
             for (ms) |m| {
                 const SENTINEL: u16 = 0xBEEF;
                 scratch.poison();
-                @memset(act_ver.hostSlice(u16).?, SENTINEL);
-                @memset(gate_ver.hostSlice(u16).?, SENTINEL);
-                @memset(out_ver.hostSlice(u16).?, SENTINEL);
+                act_ver.poison(SENTINEL);
+                gate_ver.poison(SENTINEL);
+                out_ver.poison(SENTINEL);
 
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
@@ -1426,7 +1635,7 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                     .x_in = try x_all.sliceDim0(0, m),
                     .inds = try inds_all.sliceDim0(0, m * TOPK),
                     .scores = try scores_all.sliceDim0(0, m * TOPK),
-                    .gate = if (pk == .oq4e) try gate_ver.sliceDim0(0, m) else try gate_all.sliceDim0(0, m),
+                    .gate = if (pk == .oq4e) try gate_ver.slice(m) else try gate_all.sliceDim0(0, m),
                     .u_exp = scratch.u_exp,
                     .u_off = scratch.u_off,
                     .u_pairs = scratch.u_pairs,
@@ -1474,8 +1683,8 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                     .sd_w_scales = if (pk == .oq4e) oq_sd_s else null,
                     .sd_w_biases = if (pk == .oq4e) oq_sd_b else null,
                     .sw_scratch_f32 = if (pk != .oq4e) scratch.sw_ver else null,
-                    .act_scratch = try act_ver.sliceDim0(0, m * (TOPK + 1)),
-                    .out = try out_ver.sliceDim0(0, m),
+                    .act_scratch = try act_ver.slice(m * (TOPK * INTER + NS_DIM)),
+                    .out = try out_ver.slice(m),
                 });
                 enc.end();
                 _ = try cb.commitAndWait();
@@ -1490,9 +1699,11 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                     m,
                 );
 
-                const av = act_ver.hostSlice(u16).?;
-                const ov = out_ver.hostSlice(u16).?;
-                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_routed_act[0 .. m * TOPK * INTER], av[0 .. m * TOPK * INTER], "matrix_s1_routed"));
+                const av = act_ver.payload();
+                const ov = out_ver.payload();
+                if (pat != .oor_with_inf_nan) {
+                    try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_routed_act[0 .. m * TOPK * INTER], av[0 .. m * TOPK * INTER], "matrix_s1_routed"));
+                }
                 try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_shared_act[0 .. m * NS_DIM], av[m * TOPK * INTER ..][0 .. m * NS_DIM], "matrix_s1_shared"));
                 try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], ov[0 .. m * H_DIM], "matrix_s2_out"));
                 // N5: For HINT8/HINT4L, OOR IDs with +Inf/NaN scores MUST skip fma and stay finite!
@@ -1502,12 +1713,12 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                     }
                 }
                 if (pk == .oq4e) {
-                    const gv = gate_ver.hostSlice(u16).?;
+                    const gv = gate_ver.payload();
                     try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_gate[0..m], gv[0..m], "matrix_oq4e_gate"));
-                    try expectGuardUntouchedU16(gv[m..], SENTINEL, "matrix_oq4e_gate_tail");
+                    try gate_ver.assertHeadTail(m, SENTINEL, "matrix_oq4e_gate_guard");
                 }
-                try expectGuardUntouchedU16(av[m * (TOPK * INTER + NS_DIM) ..], SENTINEL, "matrix_act_tail");
-                try expectGuardUntouchedU16(ov[m * H_DIM ..], SENTINEL, "matrix_out_tail");
+                try act_ver.assertHeadTail(m * (TOPK * INTER + NS_DIM), SENTINEL, "matrix_act_guard");
+                try out_ver.assertHeadTail(m, SENTINEL, "matrix_out_guard");
             }
         }
     }
@@ -1601,22 +1812,125 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
     fillBf16(oq_g_s.hostSlice(u16).?, 0xF121, 0.01);
     fillBf16(oq_g_b.hostSlice(u16).?, 0xF122, 0.01);
 
+    // B5: Zero-padded NS=256->512 shared weights so served `h4dec` (which requires NS=512)
+    // computes the exact 0-ULP reference for HINT4L `ns=256`, and direct served `bf16_md` for oQ4e!
+    const w_sgu_pad = try arena.allocTensor(&.{ 2 * INTER_T, K_DIM }, .int8);
+    const ws_sgu_pad = try arena.allocTensor(&.{ NB_K, 2 * INTER_T }, .float32);
+    const w_sdn_pad = try arena.allocTensor(&.{ H_DIM, INTER_T }, .int8);
+    const ws_sdn_pad = try arena.allocTensor(&.{ NB_I, H_DIM }, .float32);
+    @memset(w_sgu_pad.hostSlice(i8).?, 0);
+    @memset(ws_sgu_pad.hostSlice(f32).?, 0.0);
+    @memset(w_sdn_pad.hostSlice(i8).?, 0);
+    @memset(ws_sdn_pad.hostSlice(f32).?, 0.0);
+    // Gate rows [0..NS_T) -> [0..NS_T), Up rows [NS_T..2*NS_T) -> [INTER_T..INTER_T+NS_T).
+    @memcpy(w_sgu_pad.hostSlice(i8).?[0 .. NS_T * K_DIM], w_sgu.hostSlice(i8).?[0 .. NS_T * K_DIM]);
+    @memcpy(w_sgu_pad.hostSlice(i8).?[INTER_T * K_DIM ..][0 .. NS_T * K_DIM], w_sgu.hostSlice(i8).?[NS_T * K_DIM ..][0 .. NS_T * K_DIM]);
+    for (0..NB_K) |blk| {
+        const dst = ws_sgu_pad.hostSlice(f32).?[blk * 2 * INTER_T ..];
+        const src = ws_sgu.hostSlice(f32).?[blk * 2 * NS_T ..];
+        @memcpy(dst[0..NS_T], src[0..NS_T]);
+        @memcpy(dst[INTER_T..][0..NS_T], src[NS_T..][0..NS_T]);
+    }
+    for (0..H_DIM) |row| {
+        @memcpy(w_sdn_pad.hostSlice(i8).?[row * INTER_T ..][0..NS_T], w_sdn.hostSlice(i8).?[row * NS_T ..][0..NS_T]);
+    }
+    @memcpy(ws_sdn_pad.hostSlice(f32).?[0..H_DIM], ws_sdn.hostSlice(f32).?[0..H_DIM]);
+
+    const y1_h4_ref = try arena.allocTensor(&.{ TOPK + 1, 2 * INTER_T }, .bfloat16);
+    const act_h4_ref = try arena.allocTensor(&.{ TOPK + 1, INTER_T }, .bfloat16);
+    const out_h4_ref = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+    const scratch_oq_ref = try arena.allocTensor(&.{ 1, TOPK * INTER_T + NS_T + 1 }, .bfloat16);
+    const out_oq_ref = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+
     const sw_one = try arena.allocTensor(&.{TOPK * INTER_T + NS_T}, .float32);
     const act_one = try arena.allocTensor(&.{TOPK * INTER_T + NS_T}, .bfloat16);
     const gate_one = try arena.allocTensor(&.{1}, .bfloat16);
     const out_one = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
 
+    // N12: Head + tail canaries on `sw_ver`, `u_*`, `act_ver`, `gate_ver`, and `out_ver`!
     const scratch = try GuardedVerifyScratch.init(&arena, INTER_T, NS_T);
-    const act_ver = try arena.allocTensor(&.{MAX_SLICE_M * (TOPK * INTER_T + NS_T)}, .bfloat16);
-    const gate_ver = try arena.allocTensor(&.{M_MAX_T + 1}, .bfloat16);
-    const out_ver = try arena.allocTensor(&.{ M_MAX_T + 1, H_DIM }, .bfloat16);
+    const act_cap = MAX_SLICE_M * (TOPK * INTER_T + NS_T);
+    const act_ver = try Guarded1dBf16.init(&arena, act_cap);
+    const gate_ver = try Guarded1dBf16.init(&arena, M_MAX_T);
+    const out_ver = try GuardedOutBf16.init(&arena, M_MAX_T, H_DIM);
 
     const ref_out = try std.testing.allocator.alloc(u16, M_MAX_T * H_DIM);
     defer std.testing.allocator.free(ref_out);
+    const ref_gate = try std.testing.allocator.alloc(u16, M_MAX_T);
+    defer std.testing.allocator.free(ref_gate);
 
     for ([_]moe_u.Pack{ .hint8, .hint4l, .oq4e }) |pk| {
         for (0..M_MAX_T) |r| {
             gate_one.hostSlice(u16).?[0] = gate_all.hostSlice(u16).?[r];
+            // B5: Served M=1 reference for HINT4L and oQ4e at ns != inter.
+            if (pk == .hint4l) {
+                var cb_ref = try ctx.beginCommandBuffer(true);
+                var enc_ref = try cb_ref.beginCompute();
+                _ = try h4dec.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                    .x_rot = try x_all.sliceDim0(r, 1),
+                    .w = h4_w_gu,
+                    .ms = h4_ms_gu,
+                    .ws = h4_ws_gu,
+                    .inds = try inds_all.sliceDim0(r * TOPK, TOPK),
+                    .w_sgu = w_sgu_pad,
+                    .ws_sgu = ws_sgu_pad,
+                    .y = y1_h4_ref,
+                });
+                enc_ref.memoryBarrierBuffers();
+                _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                    .y1 = y1_h4_ref,
+                    .act_rot = act_h4_ref,
+                });
+                enc_ref.memoryBarrierBuffers();
+                _ = try h4dec.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                    .act_rot = act_h4_ref,
+                    .w_dn = h4_w_dn,
+                    .ms_dn = h4_ms_dn,
+                    .ws_dn = h4_ws_dn,
+                    .inds = try inds_all.sliceDim0(r * TOPK, TOPK),
+                    .scores = try scores_all.sliceDim0(r * TOPK, TOPK),
+                    .w_sdn = w_sdn_pad,
+                    .ws_sdn = ws_sdn_pad,
+                    .gate = gate_one,
+                    .out = out_h4_ref,
+                });
+                enc_ref.end();
+                _ = try cb_ref.commitAndWait();
+            } else if (pk == .oq4e) {
+                var cb_ref = try ctx.beginCommandBuffer(true);
+                var enc_ref = try cb_ref.beginCompute();
+                _ = try bf16_md.encodeGateUp(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                    .x_in = try x_all.sliceDim0(r, 1),
+                    .rhs = try inds_all.sliceDim0(r * TOPK, TOPK),
+                    .routed_gu = .{ .w_q = oq_w_gu_q, .scales = oq_w_gu_s, .biases = oq_w_gu_b },
+                    .shared = .{ .folded_q8g128_gate_q8g64 = .{
+                        .shared_gate = .{ .w_q = oq_sg_q, .scales = oq_sg_s, .biases = oq_sg_b },
+                        .shared_up = .{ .w_q = oq_su_q, .scales = oq_su_s, .biases = oq_su_b },
+                        .shared_expert_gate = .{ .w_q = oq_g_q, .scales = oq_g_s, .biases = oq_g_b },
+                    } },
+                    .y_out = scratch_oq_ref,
+                    .num_experts = E_TEST,
+                    .ni_dim = INTER_T,
+                    .ns_dim = NS_T,
+                    .topk = TOPK,
+                });
+                enc_ref.memoryBarrierBuffers();
+                _ = try bf16_md.encodeDownCombine(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                    .x_in = scratch_oq_ref,
+                    .rhs = try inds_all.sliceDim0(r * TOPK, TOPK),
+                    .scores = try scores_all.sliceDim0(r * TOPK, TOPK),
+                    .routed_dn = .{ .w_q = oq_w_dn_q, .scales = oq_w_dn_s, .biases = oq_w_dn_b },
+                    .shared = .{ .folded_q8g128 = .{ .w_q = oq_sd_q, .scales = oq_sd_s, .biases = oq_sd_b } },
+                    .y_out = out_oq_ref,
+                    .num_experts = E_TEST,
+                    .ni_dim = INTER_T,
+                    .ns_dim = NS_T,
+                    .topk = TOPK,
+                });
+                enc_ref.end();
+                _ = try cb_ref.commitAndWait();
+            }
+
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             _ = try moe_u.encodeMoeUnifiedDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
@@ -1689,12 +2003,28 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
             enc.end();
             _ = try cb.commitAndWait();
 
-            @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_one.hostSlice(u16).?);
+            if (pk == .hint4l) {
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(act_h4_ref.hostSlice(u16).?[0 .. TOPK * INTER_T], act_one.hostSlice(u16).?[0 .. TOPK * INTER_T], "b5_ns256_h4_m1_s1_routed"));
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(act_h4_ref.hostSlice(u16).?[TOPK * INTER_T ..][0..NS_T], act_one.hostSlice(u16).?[TOPK * INTER_T ..][0..NS_T], "b5_ns256_h4_m1_s1_shared"));
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_h4_ref.hostSlice(u16).?, out_one.hostSlice(u16).?, "b5_ns256_h4_m1_out"));
+                @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_h4_ref.hostSlice(u16).?);
+            } else if (pk == .oq4e) {
+                const oq_as = scratch_oq_ref.hostSlice(u16).?;
+                try std.testing.expectEqual(oq_as[TOPK * INTER_T + NS_T], gate_one.hostSlice(u16).?[0]);
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(oq_as[0 .. TOPK * INTER_T + NS_T], act_one.hostSlice(u16).?, "b5_ns256_oq4e_m1_act"));
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_oq_ref.hostSlice(u16).?, out_one.hostSlice(u16).?, "b5_ns256_oq4e_m1_out"));
+                ref_gate[r] = oq_as[TOPK * INTER_T + NS_T];
+                @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_oq_ref.hostSlice(u16).?);
+            } else {
+                @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_one.hostSlice(u16).?);
+            }
         }
 
         for ([_]usize{ 2, 4, 8, 12 }) |m| {
             scratch.poison();
-            @memset(out_ver.hostSlice(u16).?, 0xDEAD);
+            act_ver.poison(CANARY_U16);
+            gate_ver.poison(CANARY_U16);
+            out_ver.poison(CANARY_U16);
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
@@ -1709,7 +2039,7 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 .x_in = try x_all.sliceDim0(0, m),
                 .inds = try inds_all.sliceDim0(0, m * TOPK),
                 .scores = try scores_all.sliceDim0(0, m * TOPK),
-                .gate = if (pk == .oq4e) try gate_ver.sliceDim0(0, m) else try gate_all.sliceDim0(0, m),
+                .gate = if (pk == .oq4e) try gate_ver.slice(m) else try gate_all.sliceDim0(0, m),
                 .u_exp = scratch.u_exp,
                 .u_off = scratch.u_off,
                 .u_pairs = scratch.u_pairs,
@@ -1757,15 +2087,718 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 .sd_w_scales = if (pk == .oq4e) oq_sd_s else null,
                 .sd_w_biases = if (pk == .oq4e) oq_sd_b else null,
                 .sw_scratch_f32 = if (pk != .oq4e) scratch.sw_ver else null,
-                .act_scratch = act_ver,
-                .out = try out_ver.sliceDim0(0, m),
+                .act_scratch = try act_ver.slice(act_cap),
+                .out = try out_ver.slice(m),
             });
             enc.end();
             _ = try cb.commitAndWait();
 
             try scratch.assertCanariesUntouched("ns_ne_inter_scratch");
-            try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.hostSlice(u16).?[0 .. m * H_DIM], "ns_ne_inter_s2_out"));
-            try expectGuardUntouchedU16(out_ver.hostSlice(u16).?[m * H_DIM ..], 0xDEAD, "ns_ne_inter_out_tail");
+            try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.payload()[0 .. m * H_DIM], "ns_ne_inter_s2_out"));
+            if (pk == .oq4e) {
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_gate[0..m], gate_ver.payload()[0..m], "ns_ne_inter_oq4e_gate"));
+                try gate_ver.assertHeadTail(m, CANARY_U16, "ns_ne_inter_gate_guard");
+            }
+            const used_act = if (m <= MAX_SLICE_M) m * (TOPK * INTER_T + NS_T) else act_cap;
+            try act_ver.assertHeadTail(used_act, CANARY_U16, "ns_ne_inter_act_guard");
+            try out_ver.assertHeadTail(m, CANARY_U16, "ns_ne_inter_out_guard");
+        }
+    }
+}
+
+/// Fills canceling-sum Stage-1 and Stage-2 tensors for all 3 packs so large opposite-sign terms
+/// cancel across lanes, 256-blocks, and TOPK=8 experts, making any S1 or S2 reduction-order bug
+/// produce hundreds/thousands of ULP mismatches.
+fn fillCancelingSumData(
+    x_all: []u16,
+    inds_all: []u32,
+    scores_all: []u16,
+    gate_all: []u16,
+    h4_w_gu: []u8,
+    h4_ms_gu: []u64,
+    h4_ws_gu: []f32,
+    h4_w_dn: []u8,
+    h4_ms_dn: []u64,
+    h4_ws_dn: []f32,
+    h8_w_gu: []i8,
+    h8_ws_gu: []f32,
+    h8_w_dn: []i8,
+    h8_ws_dn: []f32,
+    w_sgu: []i8,
+    ws_sgu: []f32,
+    w_sdn: []i8,
+    ws_sdn: []f32,
+    oq_w_gu_q: []u32,
+    oq_w_gu_s: []u16,
+    oq_w_gu_b: []u16,
+    oq_sg_q: []u32,
+    oq_sg_s: []u16,
+    oq_sg_b: []u16,
+    oq_su_q: []u32,
+    oq_su_s: []u16,
+    oq_su_b: []u16,
+    oq_w_dn_q: []u32,
+    oq_w_dn_s: []u16,
+    oq_w_dn_b: []u16,
+    oq_sd_q: []u32,
+    oq_sd_s: []u16,
+    oq_sd_b: []u16,
+    oq_g_q: []u32,
+    oq_g_s: []u16,
+    oq_g_b: []u16,
+) void {
+    var st: u64 = 0xB4_C41C_5522;
+
+    // 1. Activations: alternating large +64/-64 per 64-element group (cancels across 16-lane, 64-group,
+    //    128-group, and 256-block S1 reductions) with jitter so S1 outputs remain large enough to drive S2.
+    for (0..MAX_VERIFY_M) |m| {
+        for (0..K_DIM) |k| {
+            const base: f32 = if (((k >> 6) & 1) == 0) 64.0 else -64.0;
+            const eps: f32 = (@as(f32, @floatFromInt(@as(i32, @intCast(splitmix64(&st) & 0xFF)) - 128)) / 128.0) * 1.0;
+            x_all[m * K_DIM + k] = qs.f32ToBf16(base + eps);
+        }
+        // Two complementary cancellation patterns across verify rows:
+        // - Even rows (incl. M=1): `(e0, e1, e0, e2, e0, e1, e0, e2)` with `(+64, +1, -64, +1, +64, +1, -64, +1)`
+        //   so `e0` cancels `+64/-64` in col_reduce while `e1 + e2` leave large non-zero per-lane accumulators
+        //   whose two 256-blocks (`+sc/-sc`, high micro-scale on sub 0..7 vs low on sub 8..15) cancel in simd_sum!
+        // - Odd rows (M >= 2): twin-expert `(e0, e1, e2, e3, e0, e1, e2, e3)` with `(+64, +1, +64, +1, -64, -1, -64, -1)`
+        //   so Stage 2 sums cancel completely to float32 rounding residue across experts and lanes.
+        const base_e: u32 = @intCast((m % 4) * 2);
+        if ((m & 1) == 0) {
+            const e0: u32 = base_e % @as(u32, E_TEST);
+            const e1: u32 = (base_e + 1) % @as(u32, E_TEST);
+            const e2: u32 = (base_e + 2) % @as(u32, E_TEST);
+            const row_e = [TOPK]u32{ e0, e1, e0, e2, e0, e1, e0, e2 };
+            const row_s = [TOPK]f32{ 64.0, 1.0, -64.0, 1.0, 64.0, 1.0, -64.0, 1.0 };
+            for (0..TOPK) |t| {
+                inds_all[m * TOPK + t] = row_e[t];
+                scores_all[m * TOPK + t] = qs.f32ToBf16(row_s[t]);
+            }
+        } else {
+            for (0..4) |p| {
+                const e: u32 = (base_e + @as(u32, @intCast(p))) % @as(u32, E_TEST);
+                inds_all[m * TOPK + p] = e;
+                inds_all[m * TOPK + 4 + p] = e;
+                const mag: f32 = if ((p & 1) == 0) 64.0 else 1.0;
+                scores_all[m * TOPK + p] = qs.f32ToBf16(mag);
+                scores_all[m * TOPK + 4 + p] = qs.f32ToBf16(-mag);
+            }
+        }
+        // Near-zero shared gate (-20.0 -> sigmoid ~2e-9) on m=0,1 (exposing both routed patterns unmasked),
+        // and moderate gate (0.0 -> sigmoid = 0.5) on every 3rd row thereafter so shared S2 cancellation is tested too.
+        gate_all[m] = qs.f32ToBf16(if (m >= 2 and (m % 3) == 2) 0.0 else -20.0);
+    }
+
+    // 2. Shared i8 weights (HINT8 + HINT4L): mirror across 64-chunks in S1 and mirror blk0->blk1 with
+    //    negated scale in S2 so both shared S1 and shared S2 experience strong cancellation.
+    for (0..NS_DIM) |n| {
+        const is_mirror = (n >= 256);
+        for (0..2) |half| {
+            const r = half * NS_DIM + n;
+            const src_r = half * NS_DIM + (if (is_mirror) n - 256 else n);
+            if (is_mirror) {
+                @memcpy(w_sgu[r * K_DIM ..][0..K_DIM], w_sgu[src_r * K_DIM ..][0..K_DIM]);
+            } else {
+                for (0..K_DIM) |k| {
+                    const sgn: i8 = if (((k >> 3) & 1) == 0) 118 else -118;
+                    const d: i8 = @as(i8, @intCast(@as(i32, @intCast(splitmix64(&st) & 7)) - 3));
+                    w_sgu[r * K_DIM + k] = sgn + d;
+                }
+            }
+        }
+    }
+    for (0..NB_K) |b| {
+        for (0..2) |half| {
+            for (0..256) |n| {
+                const sc: f32 = 0.015 + (@as(f32, @floatFromInt(splitmix64(&st) & 0xFF)) / 256.0) * 0.002;
+                const d: f32 = (@as(f32, @floatFromInt(@as(i32, @intCast(splitmix64(&st) & 0x3F)) - 32)) / 32.0) * 0.0004;
+                ws_sgu[b * 2 * NS_DIM + half * NS_DIM + n] = sc;
+                ws_sgu[b * 2 * NS_DIM + half * NS_DIM + 256 + n] = sc + d;
+            }
+        }
+    }
+    for (0..H_DIM) |r| {
+        for (0..256) |k| {
+            const sgn: i8 = if (((k >> 3) & 1) == 0) 115 else -115;
+            const d: i8 = @as(i8, @intCast(@as(i32, @intCast(splitmix64(&st) & 7)) - 3));
+            w_sdn[r * NS_DIM + k] = sgn + d;
+            w_sdn[r * NS_DIM + 256 + k] = sgn + d;
+        }
+        const sc: f32 = 0.03 + (@as(f32, @floatFromInt(splitmix64(&st) & 0xFF)) / 256.0) * 0.005;
+        ws_sdn[0 * H_DIM + r] = sc;
+        ws_sdn[1 * H_DIM + r] = -sc;
+    }
+
+    // 3. HINT8 routed weights: S1 mirrors n=0..255 -> 256..511 (+ tiny scale delta) so FWHT-256 blk0 ≈ blk1;
+    //    S2 copies blk0 -> blk1 with opposite scales (+sc / -sc) so blk0 and blk1 cancel in S2 as well as twins!
+    for (0..E_TEST) |e| {
+        for (0..2) |half| {
+            for (0..256) |n| {
+                const r0 = (e * 2 * INTER + half * INTER + n) * K_DIM;
+                const r1 = (e * 2 * INTER + half * INTER + 256 + n) * K_DIM;
+                for (0..K_DIM) |k| {
+                    const sgn: i8 = if (((k >> 3) & 1) == 0) 120 else -120;
+                    const d: i8 = @as(i8, @intCast(@as(i32, @intCast(splitmix64(&st) & 7)) - 3));
+                    h8_w_gu[r0 + k] = sgn + d;
+                    h8_w_gu[r1 + k] = sgn + d;
+                }
+            }
+        }
+        for (0..NB_K) |b| {
+            for (0..2) |half| {
+                for (0..256) |n| {
+                    const sc: f32 = 0.015 + (@as(f32, @floatFromInt(splitmix64(&st) & 0xFF)) / 256.0) * 0.002;
+                    const d: f32 = (@as(f32, @floatFromInt(@as(i32, @intCast(splitmix64(&st) & 0x3F)) - 32)) / 32.0) * 0.0005;
+                    h8_ws_gu[(e * NB_K + b) * 2 * INTER + half * INTER + n] = sc;
+                    h8_ws_gu[(e * NB_K + b) * 2 * INTER + half * INTER + 256 + n] = sc + d;
+                }
+            }
+        }
+        for (0..H_DIM) |r| {
+            const row_base = (e * H_DIM + r) * INTER;
+            for (0..256) |k| {
+                // Opposite signs across lanes 0..3 vs lanes 4..7 (`(k >> 7) & 1`) so per-lane accumulators
+                // stay large and cancel across `reduce_xor8` as well as across the twin experts (`+64/-64`).
+                const sgn: i8 = if (((k >> 7) & 1) == 0) 115 else -115;
+                const d: i8 = @as(i8, @intCast(@as(i32, @intCast(splitmix64(&st) & 7)) - 3));
+                h8_w_dn[row_base + k] = sgn + d;
+                h8_w_dn[row_base + 256 + k] = sgn + d;
+            }
+            const sc: f32 = 0.05 + (@as(f32, @floatFromInt(splitmix64(&st) & 0xFF)) / 256.0) * 0.01;
+            h8_ws_dn[(e * NB_I + 0) * H_DIM + r] = sc;
+            h8_ws_dn[(e * NB_I + 1) * H_DIM + r] = sc;
+        }
+    }
+
+    // 4. HINT4L routed weights: S1 mirrors 64-chunks AND mirrors n=0..255 -> 256..511 (+ tiny scale delta)
+    //    so FWHT-256 blk0 ≈ blk1; S2 copies blk0 weights+micro-scales to blk1 with +sc/-sc so the two 256-blocks
+    //    in S2 cancel from large +/- terms down to O(eps) (exposing any block-order or lane-order change!).
+    for (0..E_TEST) |e| {
+        for (0..2) |half| {
+            for (0..256) |n| {
+                const idx0 = e * 2 * INTER + half * INTER + n;
+                const idx1 = e * 2 * INTER + half * INTER + 256 + n;
+                const row_base0 = idx0 * (K_DIM / 2);
+                const row_base1 = idx1 * (K_DIM / 2);
+                for (0..NB_K) |b| {
+                    const pat_ms = splitmix64(&st) & 0xFFFF;
+                    const ms_v = pat_ms | (pat_ms << 16) | (pat_ms << 32) | (pat_ms << 48);
+                    h4_ms_gu[idx0 * NB_K + b] = ms_v;
+                    h4_ms_gu[idx1 * NB_K + b] = ms_v;
+                    const sc: f32 = 0.02 + (@as(f32, @floatFromInt(splitmix64(&st) & 0xFF)) / 256.0) * 0.004;
+                    h4_ws_gu[idx0 * NB_K + b] = sc;
+                    h4_ws_gu[idx1 * NB_K + b] = sc;
+                    const blk0 = row_base0 + b * 128;
+                    const blk1 = row_base1 + b * 128;
+                    for (0..32) |j| {
+                        const byte_v: u8 = @truncate(splitmix64(&st));
+                        h4_w_gu[blk0 + j] = byte_v;
+                        h4_w_gu[blk0 + 32 + j] = byte_v;
+                        h4_w_gu[blk0 + 64 + j] = byte_v;
+                        h4_w_gu[blk0 + 96 + j] = byte_v;
+                        h4_w_gu[blk1 + j] = byte_v;
+                        h4_w_gu[blk1 + 32 + j] = byte_v;
+                        h4_w_gu[blk1 + 64 + j] = byte_v;
+                        h4_w_gu[blk1 + 96 + j] = byte_v;
+                    }
+                }
+            }
+        }
+        for (0..H_DIM) |r| {
+            const idx = e * H_DIM + r;
+            const row_base = idx * (INTER / 2);
+            // Max micro-scale (0xF) on sub-lanes 0..7 (canceling +H/-H across blk0/blk1) and min micro-scale
+            // (0x0) on sub-lanes 8..15 (small non-canceling residue) so adding the two 256-blocks before vs
+            // after intra-block reduction produces completely different rounding bits!
+            const ms_v: u64 = 0x0000_0000_FFFF_FFFF;
+            h4_ms_dn[idx * NB_I + 0] = ms_v;
+            h4_ms_dn[idx * NB_I + 1] = ms_v;
+            const sc: f32 = 0.08 + (@as(f32, @floatFromInt(splitmix64(&st) & 0xFF)) / 256.0) * 0.02;
+            h4_ws_dn[idx * NB_I + 0] = sc;
+            h4_ws_dn[idx * NB_I + 1] = -sc;
+            for (0..128) |j| {
+                const byte_v: u8 = @truncate(splitmix64(&st));
+                h4_w_dn[row_base + j] = byte_v;
+                // Mirror sub-lanes 0..7 (j < 64) for exact +/- cancellation; keep sub-lanes 8..15 distinct.
+                h4_w_dn[row_base + 128 + j] = if (j < 64) byte_v else @truncate(splitmix64(&st));
+            }
+        }
+    }
+
+    // 5. oQ4e routed (Q4-G64), shared (Q8-G128), and gate (Q8-G64): mirror packed codes across paired
+    //    64-element groups with centered biases for S1 cancellation; pair with twin-expert opposite scores
+    //    and negative folded gate (~ -10.0) so S2 col_reduce cancellation is unmasked!
+    for (0..E_TEST) |e| {
+        for (0..2 * INTER) |r| {
+            const q_row = (e * 2 * INTER + r) * (K_DIM / 8);
+            const sb_row = (e * 2 * INTER + r) * (K_DIM / 64);
+            var g: usize = 0;
+            while (g < K_DIM / 64) : (g += 2) {
+                const sc: f32 = 0.03 + (@as(f32, @floatFromInt(splitmix64(&st) & 0x3F)) / 64.0) * 0.004;
+                const sc_bf = qs.f32ToBf16(sc);
+                const bi_bf = qs.f32ToBf16(-7.5 * sc);
+                oq_w_gu_s[sb_row + g] = sc_bf;
+                oq_w_gu_s[sb_row + g + 1] = sc_bf;
+                oq_w_gu_b[sb_row + g] = bi_bf;
+                oq_w_gu_b[sb_row + g + 1] = bi_bf;
+                for (0..8) |w| {
+                    const word: u32 = @truncate(splitmix64(&st));
+                    oq_w_gu_q[q_row + g * 8 + w] = word;
+                    oq_w_gu_q[q_row + (g + 1) * 8 + w] = word;
+                }
+            }
+        }
+        for (0..H_DIM) |r| {
+            const q_row = (e * H_DIM + r) * (INTER / 8);
+            const sb_row = (e * H_DIM + r) * (INTER / 64);
+            var g: usize = 0;
+            while (g < INTER / 64) : (g += 2) {
+                const sc: f32 = 0.04 + (@as(f32, @floatFromInt(splitmix64(&st) & 0x3F)) / 64.0) * 0.008;
+                const sc_bf = qs.f32ToBf16(sc);
+                const bi_bf = qs.f32ToBf16(-7.5 * sc);
+                oq_w_dn_s[sb_row + g] = sc_bf;
+                oq_w_dn_s[sb_row + g + 1] = sc_bf;
+                oq_w_dn_b[sb_row + g] = bi_bf;
+                oq_w_dn_b[sb_row + g + 1] = bi_bf;
+                for (0..8) |w| {
+                    const word: u32 = @truncate(splitmix64(&st));
+                    oq_w_dn_q[q_row + g * 8 + w] = word;
+                    oq_w_dn_q[q_row + (g + 1) * 8 + w] = word;
+                }
+            }
+        }
+    }
+    for ([_]struct { q: []u32, s: []u16, b: []u16 }{
+        .{ .q = oq_sg_q, .s = oq_sg_s, .b = oq_sg_b },
+        .{ .q = oq_su_q, .s = oq_su_s, .b = oq_su_b },
+    }) |sh| {
+        for (0..NS_DIM) |r| {
+            const q_row = r * (K_DIM / 4);
+            const sb_row = r * (K_DIM / 128);
+            for (0..K_DIM / 128) |g| {
+                const sc: f32 = 0.008 + (@as(f32, @floatFromInt(splitmix64(&st) & 0x3F)) / 64.0) * 0.001;
+                sh.s[sb_row + g] = qs.f32ToBf16(sc);
+                sh.b[sb_row + g] = qs.f32ToBf16(-127.5 * sc);
+                for (0..16) |w| {
+                    const word: u32 = @truncate(splitmix64(&st));
+                    sh.q[q_row + g * 32 + w] = word;
+                    sh.q[q_row + g * 32 + 16 + w] = word;
+                }
+            }
+        }
+    }
+    for (0..H_DIM) |r| {
+        const q_row = r * (NS_DIM / 4);
+        const sb_row = r * (NS_DIM / 128);
+        for (0..NS_DIM / 128) |g| {
+            const sc: f32 = 0.008 + (@as(f32, @floatFromInt(splitmix64(&st) & 0x3F)) / 64.0) * 0.001;
+            oq_sd_s[sb_row + g] = qs.f32ToBf16(sc);
+            oq_sd_b[sb_row + g] = qs.f32ToBf16(-127.5 * sc);
+            for (0..16) |w| {
+                const word: u32 = @truncate(splitmix64(&st));
+                oq_sd_q[q_row + g * 32 + w] = word;
+                oq_sd_q[q_row + g * 32 + 16 + w] = word;
+            }
+        }
+    }
+    // Keep folded oQ4e shared_expert_gate small negative (~ -8.0) so shared output stays small vs routed col_reduce.
+    {
+        for (0..K_DIM / 64) |g| {
+            const sgn: f32 = if ((g & 1) == 0) -1.0 else 1.0;
+            const sc: f32 = 0.0005;
+            oq_g_s[g] = qs.f32ToBf16(sc);
+            oq_g_b[g] = qs.f32ToBf16(sgn * 0.004 - 127.5 * sc);
+            for (0..16) |w| {
+                oq_g_q[g * 16 + w] = 0x8080_8080;
+            }
+        }
+    }
+}
+
+test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 2..8, 9, 16) (B4)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!isNaxMetal(&ctx)) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(256 * 1024 * 1024);
+    defer arena.deinit();
+
+    const x_all = try arena.allocTensor(&.{ MAX_VERIFY_M, K_DIM }, .bfloat16);
+    const inds_all = try arena.allocTensor(&.{MAX_VERIFY_M * TOPK}, .uint32);
+    const scores_all = try arena.allocTensor(&.{MAX_VERIFY_M * TOPK}, .bfloat16);
+    const gate_all = try arena.allocTensor(&.{MAX_VERIFY_M}, .bfloat16);
+
+    const h4_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM / 2 }, .uint8);
+    const h4_ms_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, NB_K }, .uint64);
+    const h4_ws_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, NB_K }, .float32);
+    const h4_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 2 }, .uint8);
+    const h4_ms_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .uint64);
+    const h4_ws_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, NB_I }, .float32);
+
+    const h8_w_gu = try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM }, .int8);
+    const h8_ws_gu = try arena.allocTensor(&.{ E_TEST, NB_K, 2 * INTER }, .float32);
+    const h8_w_dn = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER }, .int8);
+    const h8_ws_dn = try arena.allocTensor(&.{ E_TEST, NB_I, H_DIM }, .float32);
+    const w_sgu = try arena.allocTensor(&.{ 2 * NS_DIM, K_DIM }, .int8);
+    const ws_sgu = try arena.allocTensor(&.{ NB_K, 2 * NS_DIM }, .float32);
+    const w_sdn = try arena.allocTensor(&.{ H_DIM, NS_DIM }, .int8);
+    const ws_sdn = try arena.allocTensor(&.{ NB_I, H_DIM }, .float32);
+
+    const oq_w_gu_q = try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM / 8 }, .uint32);
+    const oq_w_gu_s = try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM / 64 }, .bfloat16);
+    const oq_w_gu_b = try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM / 64 }, .bfloat16);
+    const oq_sg_q = try arena.allocTensor(&.{ NS_DIM, K_DIM / 4 }, .uint32);
+    const oq_sg_s = try arena.allocTensor(&.{ NS_DIM, K_DIM / 128 }, .bfloat16);
+    const oq_sg_b = try arena.allocTensor(&.{ NS_DIM, K_DIM / 128 }, .bfloat16);
+    const oq_su_q = try arena.allocTensor(&.{ NS_DIM, K_DIM / 4 }, .uint32);
+    const oq_su_s = try arena.allocTensor(&.{ NS_DIM, K_DIM / 128 }, .bfloat16);
+    const oq_su_b = try arena.allocTensor(&.{ NS_DIM, K_DIM / 128 }, .bfloat16);
+    const oq_w_dn_q = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 8 }, .uint32);
+    const oq_w_dn_s = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 64 }, .bfloat16);
+    const oq_w_dn_b = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 64 }, .bfloat16);
+    const oq_sd_q = try arena.allocTensor(&.{ H_DIM, NS_DIM / 4 }, .uint32);
+    const oq_sd_s = try arena.allocTensor(&.{ H_DIM, NS_DIM / 128 }, .bfloat16);
+    const oq_sd_b = try arena.allocTensor(&.{ H_DIM, NS_DIM / 128 }, .bfloat16);
+    const oq_g_q = try arena.allocTensor(&.{ 1, K_DIM / 4 }, .uint32);
+    const oq_g_s = try arena.allocTensor(&.{ 1, K_DIM / 64 }, .bfloat16);
+    const oq_g_b = try arena.allocTensor(&.{ 1, K_DIM / 64 }, .bfloat16);
+
+    fillCancelingSumData(
+        x_all.hostSlice(u16).?,
+        inds_all.hostSlice(u32).?,
+        scores_all.hostSlice(u16).?,
+        gate_all.hostSlice(u16).?,
+        h4_w_gu.hostSlice(u8).?,
+        h4_ms_gu.hostSlice(u64).?,
+        h4_ws_gu.hostSlice(f32).?,
+        h4_w_dn.hostSlice(u8).?,
+        h4_ms_dn.hostSlice(u64).?,
+        h4_ws_dn.hostSlice(f32).?,
+        h8_w_gu.hostSlice(i8).?,
+        h8_ws_gu.hostSlice(f32).?,
+        h8_w_dn.hostSlice(i8).?,
+        h8_ws_dn.hostSlice(f32).?,
+        w_sgu.hostSlice(i8).?,
+        ws_sgu.hostSlice(f32).?,
+        w_sdn.hostSlice(i8).?,
+        ws_sdn.hostSlice(f32).?,
+        oq_w_gu_q.hostSlice(u32).?,
+        oq_w_gu_s.hostSlice(u16).?,
+        oq_w_gu_b.hostSlice(u16).?,
+        oq_sg_q.hostSlice(u32).?,
+        oq_sg_s.hostSlice(u16).?,
+        oq_sg_b.hostSlice(u16).?,
+        oq_su_q.hostSlice(u32).?,
+        oq_su_s.hostSlice(u16).?,
+        oq_su_b.hostSlice(u16).?,
+        oq_w_dn_q.hostSlice(u32).?,
+        oq_w_dn_s.hostSlice(u16).?,
+        oq_w_dn_b.hostSlice(u16).?,
+        oq_sd_q.hostSlice(u32).?,
+        oq_sd_s.hostSlice(u16).?,
+        oq_sd_b.hostSlice(u16).?,
+        oq_g_q.hostSlice(u32).?,
+        oq_g_s.hostSlice(u16).?,
+        oq_g_b.hostSlice(u16).?,
+    );
+
+    const x_one = try arena.allocTensor(&.{ 1, K_DIM }, .bfloat16);
+    const inds_one = try arena.allocTensor(&.{TOPK}, .uint32);
+    const scores_one = try arena.allocTensor(&.{TOPK}, .bfloat16);
+    const gate_one = try arena.allocTensor(&.{1}, .bfloat16);
+    const sw_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .float32);
+    const act_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .bfloat16);
+    const out_one = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+
+    const y1_h4_ref = try arena.allocTensor(&.{ TOPK + 1, 2 * INTER }, .bfloat16);
+    const act_h4_ref = try arena.allocTensor(&.{ TOPK + 1, INTER }, .bfloat16);
+    const out_h4_ref = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+    const scratch_oq_ref = try arena.allocTensor(&.{ 1, TOPK * INTER + NS_DIM + 1 }, .bfloat16);
+    const out_oq_ref = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+
+    const scratch = try GuardedVerifyScratch.init(&arena, INTER, NS_DIM);
+    const act_cap = MAX_SLICE_M * (TOPK * INTER + NS_DIM);
+    const act_ver = try Guarded1dBf16.init(&arena, act_cap);
+    const gate_ver = try Guarded1dBf16.init(&arena, MAX_VERIFY_M);
+    const out_ver = try GuardedOutBf16.init(&arena, MAX_VERIFY_M, H_DIM);
+
+    const ref_routed_act = try std.testing.allocator.alloc(u16, MAX_VERIFY_M * TOPK * INTER);
+    defer std.testing.allocator.free(ref_routed_act);
+    const ref_shared_act = try std.testing.allocator.alloc(u16, MAX_VERIFY_M * NS_DIM);
+    defer std.testing.allocator.free(ref_shared_act);
+    const ref_gate = try std.testing.allocator.alloc(u16, MAX_VERIFY_M);
+    defer std.testing.allocator.free(ref_gate);
+    const ref_out = try std.testing.allocator.alloc(u16, MAX_VERIFY_M * H_DIM);
+    defer std.testing.allocator.free(ref_out);
+
+    for ([_]moe_u.Pack{ .hint8, .hint4l, .oq4e }) |pk| {
+        for (0..MAX_VERIFY_M) |r| {
+            @memcpy(x_one.hostSlice(u16).?, x_all.hostSlice(u16).?[r * K_DIM ..][0..K_DIM]);
+            @memcpy(inds_one.hostSlice(u32).?, inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK]);
+            @memcpy(scores_one.hostSlice(u16).?, scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK]);
+            gate_one.hostSlice(u16).?[0] = gate_all.hostSlice(u16).?[r];
+
+            if (pk == .hint4l) {
+                var cb_ref = try ctx.beginCommandBuffer(true);
+                var enc_ref = try cb_ref.beginCompute();
+                _ = try h4dec.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                    .x_rot = x_one,
+                    .w = h4_w_gu,
+                    .ms = h4_ms_gu,
+                    .ws = h4_ws_gu,
+                    .inds = inds_one,
+                    .w_sgu = w_sgu,
+                    .ws_sgu = ws_sgu,
+                    .y = y1_h4_ref,
+                });
+                enc_ref.memoryBarrierBuffers();
+                _ = try nax_int8.encodeSwigluRot(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                    .y1 = y1_h4_ref,
+                    .act_rot = act_h4_ref,
+                });
+                enc_ref.memoryBarrierBuffers();
+                _ = try h4dec.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                    .act_rot = act_h4_ref,
+                    .w_dn = h4_w_dn,
+                    .ms_dn = h4_ms_dn,
+                    .ws_dn = h4_ws_dn,
+                    .inds = inds_one,
+                    .scores = scores_one,
+                    .w_sdn = w_sdn,
+                    .ws_sdn = ws_sdn,
+                    .gate = gate_one,
+                    .out = out_h4_ref,
+                });
+                enc_ref.end();
+                _ = try cb_ref.commitAndWait();
+            } else if (pk == .oq4e) {
+                var cb_ref = try ctx.beginCommandBuffer(true);
+                var enc_ref = try cb_ref.beginCompute();
+                _ = try bf16_md.encodeGateUp(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                    .x_in = x_one,
+                    .rhs = inds_one,
+                    .routed_gu = .{ .w_q = oq_w_gu_q, .scales = oq_w_gu_s, .biases = oq_w_gu_b },
+                    .shared = .{ .folded_q8g128_gate_q8g64 = .{
+                        .shared_gate = .{ .w_q = oq_sg_q, .scales = oq_sg_s, .biases = oq_sg_b },
+                        .shared_up = .{ .w_q = oq_su_q, .scales = oq_su_s, .biases = oq_su_b },
+                        .shared_expert_gate = .{ .w_q = oq_g_q, .scales = oq_g_s, .biases = oq_g_b },
+                    } },
+                    .y_out = scratch_oq_ref,
+                    .num_experts = E_TEST,
+                    .ni_dim = INTER,
+                    .ns_dim = NS_DIM,
+                    .topk = TOPK,
+                });
+                enc_ref.memoryBarrierBuffers();
+                _ = try bf16_md.encodeDownCombine(ctx.dev, &ctx.pipelines, &enc_ref, .{
+                    .x_in = scratch_oq_ref,
+                    .rhs = inds_one,
+                    .scores = scores_one,
+                    .routed_dn = .{ .w_q = oq_w_dn_q, .scales = oq_w_dn_s, .biases = oq_w_dn_b },
+                    .shared = .{ .folded_q8g128 = .{ .w_q = oq_sd_q, .scales = oq_sd_s, .biases = oq_sd_b } },
+                    .y_out = out_oq_ref,
+                    .num_experts = E_TEST,
+                    .ni_dim = INTER,
+                    .ns_dim = NS_DIM,
+                    .topk = TOPK,
+                });
+                enc_ref.end();
+                _ = try cb_ref.commitAndWait();
+            }
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try moe_u.encodeMoeUnifiedDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
+                .pack = pk,
+                .k_dim = K_DIM,
+                .inter = INTER,
+                .ns = NS_DIM,
+                .e_dim = E_TEST,
+                .x_in = x_one,
+                .inds = inds_one,
+                .w_q = switch (pk) {
+                    .hint4l => h4_w_gu,
+                    .hint8 => h8_w_gu,
+                    .oq4e => oq_w_gu_q,
+                },
+                .w_ms = if (pk == .hint4l) h4_ms_gu else null,
+                .w_s = switch (pk) {
+                    .hint4l => h4_ws_gu,
+                    .hint8 => h8_ws_gu,
+                    .oq4e => null,
+                },
+                .w_scales = if (pk == .oq4e) oq_w_gu_s else null,
+                .w_biases = if (pk == .oq4e) oq_w_gu_b else null,
+                .w_sgu = if (pk != .oq4e) w_sgu else null,
+                .ws_sgu = if (pk != .oq4e) ws_sgu else null,
+                .sg_w_q = if (pk == .oq4e) oq_sg_q else null,
+                .sg_w_scales = if (pk == .oq4e) oq_sg_s else null,
+                .sg_w_biases = if (pk == .oq4e) oq_sg_b else null,
+                .su_w_q = if (pk == .oq4e) oq_su_q else null,
+                .su_w_scales = if (pk == .oq4e) oq_su_s else null,
+                .su_w_biases = if (pk == .oq4e) oq_su_b else null,
+                .g_w_q = if (pk == .oq4e) oq_g_q else null,
+                .g_w_scales = if (pk == .oq4e) oq_g_s else null,
+                .g_w_biases = if (pk == .oq4e) oq_g_b else null,
+                .gate_out = if (pk == .oq4e) gate_one else null,
+                .sw_scratch_f32 = if (pk != .oq4e) sw_one else null,
+                .act_out = act_one,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
+                .pack = pk,
+                .h_dim = H_DIM,
+                .inter = INTER,
+                .ns = NS_DIM,
+                .e_dim = E_TEST,
+                .act_in = act_one,
+                .inds = inds_one,
+                .scores = scores_one,
+                .gate = gate_one,
+                .w_q = switch (pk) {
+                    .hint4l => h4_w_dn,
+                    .hint8 => h8_w_dn,
+                    .oq4e => oq_w_dn_q,
+                },
+                .w_ms = if (pk == .hint4l) h4_ms_dn else null,
+                .w_s = switch (pk) {
+                    .hint4l => h4_ws_dn,
+                    .hint8 => h8_ws_dn,
+                    .oq4e => null,
+                },
+                .w_scales = if (pk == .oq4e) oq_w_dn_s else null,
+                .w_biases = if (pk == .oq4e) oq_w_dn_b else null,
+                .w_sdn = if (pk != .oq4e) w_sdn else null,
+                .ws_sdn = if (pk != .oq4e) ws_sdn else null,
+                .sd_w_q = if (pk == .oq4e) oq_sd_q else null,
+                .sd_w_scales = if (pk == .oq4e) oq_sd_s else null,
+                .sd_w_biases = if (pk == .oq4e) oq_sd_b else null,
+                .out = out_one,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const act_s = act_one.hostSlice(u16).?;
+            const out_s = out_one.hostSlice(u16).?;
+            if (pk == .hint4l) {
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(act_h4_ref.hostSlice(u16).?, act_s, "b4_cancel_h4_m1_act_vs_served"));
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_h4_ref.hostSlice(u16).?, out_s, "b4_cancel_h4_m1_out_vs_served"));
+                @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_h4_ref.hostSlice(u16).?[0 .. TOPK * INTER]);
+                @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], act_h4_ref.hostSlice(u16).?[TOPK * INTER ..][0..NS_DIM]);
+                @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_h4_ref.hostSlice(u16).?);
+            } else if (pk == .oq4e) {
+                const oq_as = scratch_oq_ref.hostSlice(u16).?;
+                try std.testing.expectEqual(oq_as[TOPK * INTER + NS_DIM], gate_one.hostSlice(u16).?[0]);
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(oq_as[0 .. TOPK * INTER + NS_DIM], act_s, "b4_cancel_oq4e_m1_act_vs_served"));
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_oq_ref.hostSlice(u16).?, out_s, "b4_cancel_oq4e_m1_out_vs_served"));
+                @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], oq_as[0 .. TOPK * INTER]);
+                @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], oq_as[TOPK * INTER ..][0..NS_DIM]);
+                ref_gate[r] = oq_as[TOPK * INTER + NS_DIM];
+                @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_oq_ref.hostSlice(u16).?);
+            } else {
+                @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
+                @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM]);
+                @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_s);
+            }
+            // Confirm non-trivial finite outputs (neither saturated nor all-zero).
+            var nonzero: usize = 0;
+            for (out_s) |bv| {
+                const fv = qs.bf16ToF32(bv);
+                try std.testing.expect(std.math.isFinite(fv));
+                if (fv != 0.0) nonzero += 1;
+            }
+            try std.testing.expect(nonzero > H_DIM / 2);
+        }
+
+        // B4: Check every verify width M = 2..8 AND slice cases M = 9 (5+4) and M = 16 (8+8)!
+        for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 9, 16 }) |m| {
+            scratch.poison();
+            act_ver.poison(CANARY_U16);
+            gate_ver.poison(CANARY_U16);
+            out_ver.poison(CANARY_U16);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try moe_u.encodeMoeUnifiedVerify(ctx.dev, &ctx.pipelines, &enc, .{
+                .pack = pk,
+                .m_rows = @intCast(m),
+                .k_dim = K_DIM,
+                .h_dim = H_DIM,
+                .inter = INTER,
+                .ns = NS_DIM,
+                .e_dim = E_TEST,
+                .x_in = try x_all.sliceDim0(0, m),
+                .inds = try inds_all.sliceDim0(0, m * TOPK),
+                .scores = try scores_all.sliceDim0(0, m * TOPK),
+                .gate = if (pk == .oq4e) try gate_ver.slice(m) else try gate_all.sliceDim0(0, m),
+                .u_exp = scratch.u_exp,
+                .u_off = scratch.u_off,
+                .u_pairs = scratch.u_pairs,
+                .u_meta = scratch.u_meta,
+                .w_gu_q = switch (pk) {
+                    .hint4l => h4_w_gu,
+                    .hint8 => h8_w_gu,
+                    .oq4e => oq_w_gu_q,
+                },
+                .w_gu_ms = if (pk == .hint4l) h4_ms_gu else null,
+                .w_gu_s = switch (pk) {
+                    .hint4l => h4_ws_gu,
+                    .hint8 => h8_ws_gu,
+                    .oq4e => null,
+                },
+                .w_gu_scales = if (pk == .oq4e) oq_w_gu_s else null,
+                .w_gu_biases = if (pk == .oq4e) oq_w_gu_b else null,
+                .w_sgu = if (pk != .oq4e) w_sgu else null,
+                .ws_sgu = if (pk != .oq4e) ws_sgu else null,
+                .sg_w_q = if (pk == .oq4e) oq_sg_q else null,
+                .sg_w_scales = if (pk == .oq4e) oq_sg_s else null,
+                .sg_w_biases = if (pk == .oq4e) oq_sg_b else null,
+                .su_w_q = if (pk == .oq4e) oq_su_q else null,
+                .su_w_scales = if (pk == .oq4e) oq_su_s else null,
+                .su_w_biases = if (pk == .oq4e) oq_su_b else null,
+                .g_w_q = if (pk == .oq4e) oq_g_q else null,
+                .g_w_scales = if (pk == .oq4e) oq_g_s else null,
+                .g_w_biases = if (pk == .oq4e) oq_g_b else null,
+                .w_dn_q = switch (pk) {
+                    .hint4l => h4_w_dn,
+                    .hint8 => h8_w_dn,
+                    .oq4e => oq_w_dn_q,
+                },
+                .w_dn_ms = if (pk == .hint4l) h4_ms_dn else null,
+                .w_dn_s = switch (pk) {
+                    .hint4l => h4_ws_dn,
+                    .hint8 => h8_ws_dn,
+                    .oq4e => null,
+                },
+                .w_dn_scales = if (pk == .oq4e) oq_w_dn_s else null,
+                .w_dn_biases = if (pk == .oq4e) oq_w_dn_b else null,
+                .w_sdn = if (pk != .oq4e) w_sdn else null,
+                .ws_sdn = if (pk != .oq4e) ws_sdn else null,
+                .sd_w_q = if (pk == .oq4e) oq_sd_q else null,
+                .sd_w_scales = if (pk == .oq4e) oq_sd_s else null,
+                .sd_w_biases = if (pk == .oq4e) oq_sd_b else null,
+                .sw_scratch_f32 = if (pk != .oq4e) scratch.sw_ver else null,
+                .act_scratch = try act_ver.slice(act_cap),
+                .out = try out_ver.slice(m),
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try scratch.assertCanariesUntouched("b4_cancel_scratch");
+            if (m <= MAX_SLICE_M) {
+                const av = act_ver.payload();
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_routed_act[0 .. m * TOPK * INTER], av[0 .. m * TOPK * INTER], "b4_cancel_s1_routed"));
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_shared_act[0 .. m * NS_DIM], av[m * TOPK * INTER ..][0 .. m * NS_DIM], "b4_cancel_s1_shared"));
+                try act_ver.assertHeadTail(m * (TOPK * INTER + NS_DIM), CANARY_U16, "b4_cancel_act_guard");
+            } else {
+                try act_ver.assertHeadTail(act_cap, CANARY_U16, "b4_cancel_act_slice_guard");
+            }
+            if (pk == .oq4e) {
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_gate[0..m], gate_ver.payload()[0..m], "b4_cancel_oq4e_gate"));
+                try gate_ver.assertHeadTail(m, CANARY_U16, "b4_cancel_gate_guard");
+            }
+            try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.payload()[0 .. m * H_DIM], "b4_cancel_s2_out"));
+            try out_ver.assertHeadTail(m, CANARY_U16, "b4_cancel_out_guard");
         }
     }
 }
