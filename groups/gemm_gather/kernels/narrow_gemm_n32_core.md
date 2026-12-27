@@ -1,6 +1,6 @@
 # narrow_gemm_n32_core
 
-`NarrowGemmN32Core` is the 32-column BF16 NAX matrix multiply core ported from `src/narrow/gemm_n32.metal`. It multiplies row-contiguous BF16 activations `x [L, K]` by row-contiguous BF16 weights `w [32, K]^T` (`K % 256 == 0`, any `L >= 1`) in FP32 with an explicit 8-way binary-tree reduction, rounding once to `y [L, 32]` (`bf16`, `f16`, or `f32`). It targets DeepSeek-V4.1's 32-head indexer head-weight projection (`N = 32, K = 5120`).
+`NarrowGemmN32Core` is the 32-column BF16 NAX matrix multiply core ported from v1's `gemm_n32.metal`. It multiplies row-contiguous BF16 activations `x [L, K]` by row-contiguous BF16 weights `w [32, K]^T` (`K % 256 == 0`, any `L >= 1`) in FP32 with an explicit 8-way binary-tree reduction, rounding once to `y [L, 32]` (`bf16`, `f16`, or `f32`). It targets DeepSeek-V4.1's 32-head indexer head-weight projection (`N = 32, K = 5120`).
 
 ## Graph
 
@@ -46,7 +46,7 @@ flowchart LR
 ## Exactness
 
 - Math mode: `mlx_safe`.
-- Each simdgroup splits `K` into an eighth (`KQ = K / 8`, step 32), feeds two 16x32x16 NAX `matmul2d` accumulators (`ca`, `cb`), stores `ca + cb` to threadgroup memory, and reduces across the 8 simdgroups in fixed binary-tree order `((s0+s1)+(s2+s3))+((s4+s5)+(s6+s7))`, rounding once on store — bit-identical to `src/narrow/gemm_n32.metal`.
+- Each simdgroup splits `K` into an eighth (`KQ = K / 8`, step 32), feeds two 16x32x16 NAX `matmul2d` accumulators (`ca`, `cb`), stores `ca + cb` to threadgroup memory, and reduces across the 8 simdgroups in fixed binary-tree order `((s0+s1)+(s2+s3))+((s4+s5)+(s6+s7))`, rounding once on store — bit-identical to v1's `gemm_n32.metal`.
 
 ## Limits
 
