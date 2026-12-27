@@ -262,7 +262,7 @@ fn launchGateNorm(
     st: mlx.mlx_stream,
 ) !GateNormOut {
     const m_rows = batch * seq_len;
-    if (ple_refusal.refusalGateNorm(m_rows, hc, hidden) != null) {
+    if (m_rows < 1 or hc < 1 or hc > 8 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0) {
         return error.TurboNaxBadShape;
     }
     const has_joined = j_out_opt != null;
@@ -666,7 +666,10 @@ pub fn pleGateNormJoinedV2(
     st: mlx.mlx_stream,
 ) !GateNormOut {
     const m_rows = batch * seq_len;
-    if (ple_refusal.refusalGateNormV2(m_rows, hc, hidden, prev_out_opt != null, prev_inj_opt != null) != null) {
+    if (m_rows < 1 or hc < 1 or hc > 8 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0) {
+        return error.TurboNaxBadShape;
+    }
+    if ((prev_out_opt != null) != (prev_inj_opt != null)) {
         return error.TurboNaxBadShape;
     }
     const has_write = prev_out_opt != null;
@@ -727,10 +730,11 @@ pub fn pleDilatedConvAddV2(
     dilation: c_int,
     st: mlx.mlx_stream,
 ) !ConvAddOut {
-    if (ple_refusal.refusalDilatedConvV2(batch, seq_len, c_tot, k_size, dilation) != null) {
+    if (batch < 1 or seq_len < 1 or c_tot < 4 or @rem(c_tot, 4) != 0 or k_size < 2 or k_size > 8 or dilation < 1) {
         return error.TurboNaxBadShape;
     }
     const state_len: c_int = (k_size - 1) * dilation;
+    if (seq_len < state_len) return error.TurboNaxBadShape;
     const has_prev = prev_state_opt != null;
     const kern = try getConvAddV2Kernel(has_prev);
     const key = ConvAddV2CfgKey{

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! KGDAG graphs for caller-backed extended PLE modes (`src/qwen4/ple.metal` modes 1 unjoined,
-//! 2 out-only/row-map/fork-tree, 3 V2 gate-norm, 4 V2 dilated conv, 6 batched commit).
+//! KGDAG graphs for shipped-caller extended PLE modes (`src/qwen4/ple.metal` modes 2
+//! out-only/row-map/fork-tree and 6 batched commit/path-pack).
 //!
-//! Only the 17 graphs with active callers (`plugins/qwen4_hint8/src/{ple,mtp}.zig`) are
-//! instantiated; uncalled `C_BLK=2` (`hidden > 2048`), `noprev + row_map`, and Mode 4 `K=5..8`
-//! combinations are omitted and documented as named `AllowedDiff`s in `tests/ple_ext_refusal_test.zig`:
-//!   - 3x `PleGateNormJoinedCore`: mode 1 unjoined (`c1`) + mode 3 V2 (`nw_c1`, `wr_c1`)
+//! Only the 12 graphs with shipped-recipe callers (`plugins/qwen4_hint8/src/mtp.zig`) are
+//! instantiated; unreached Mode 1 unjoined (`joined_kv` always populated at load), Mode 3 V2
+//! GateNorm & Mode 4 V2 DilatedConv (unreachable under shipped `TNX_PLE_FUSE_CONV=1`, which
+//! takes served Mode 5), and `noprev + row_map` are omitted and documented as named
+//! `AllowedDiff`s in `tests/ple_ext_refusal_test.zig`:
 //!   - 6x `PleDilatedConvAddCore`: mode 2 out-only (`np_nm`, `p_nm`, `p_m` x `lin`, `fork`)
-//!   - 2x `PleDilatedConvV2Core`:  mode 4 V2 conv (`np_k4`, `p_k4`, K in 2..4)
 //!   - 6x `PleCommitBatchCore`:    mode 6 commit (`np_nm`, `p_nm`, `p_m` x `lin`, `pack`)
 
 const std = @import("std");
@@ -17,7 +17,6 @@ const tree = fusion.tree;
 const params = fusion.params;
 
 pub const PLE_EXT_TG_THREADS: u32 = 256;
-pub const PLE_EXT_GN_SMEM_BYTES: u32 = 128;
 
 pub const GraphEntry = struct {
     graph: tree.Graph,
@@ -217,25 +216,7 @@ fn makePleGraph(
     };
 }
 
-// ── 1. GateNorm Mode 1 unjoined & Mode 3 V2 (`C_BLK=1` only; `C_BLK=2` uncalled) ──
-const OPS_GN_SEP = [_]c.OperandDecl{
-    roBuf("key_in", VT_BF16), roBuf("val_in", VT_BF16), roBuf("stream_in", VT_BF16),
-    roBuf("norm_key", VT_BF16), roBuf("norm_query", VT_BF16), roBuf("norm_conv", VT_BF16),
-};
-const OPS_GN_V2_NW = [_]c.OperandDecl{
-    roBuf("j_out", VT_BF16), roBuf("stream_in", VT_BF16),
-    roBuf("norm_key", VT_BF16), roBuf("norm_query", VT_BF16), roBuf("norm_conv", VT_BF16),
-};
-const OPS_GN_V2_WR = OPS_GN_V2_NW ++ [_]c.OperandDecl{ roBuf("prev_out", VT_BF16), roBuf("prev_inj", VT_BF16) };
-const OUT_GN_M1 = [_]c.OperandDecl{ woBuf("gv", VT_BF16), woBuf("gvn", VT_BF16) };
-const OUT_GN_M3 = [_]c.OperandDecl{ woBuf("stream_gv", VT_BF16), woBuf("gvn", VT_BF16) };
-const PARAM_MROWS = [_]c.OperandDecl{scalarU32("m_rows")};
-
-pub const graph_ple_gn_unjoined_c1 = makePleGraph("ple_ext_gn_unjoined_c1", "PleGateNormJoinedCore", "PleGnSepC1Loader", "PleGateNormJoinedStore", &OPS_GN_SEP, &OUT_GN_M1, &PARAM_MROWS, PLE_EXT_GN_SMEM_BYTES);
-pub const graph_ple_gn_v2_nw_c1 = makePleGraph("ple_ext_gn_v2_nw_c1", "PleGateNormJoinedCore", "PleGnV2NoWriteC1Loader", "PleGateNormV2Store", &OPS_GN_V2_NW, &OUT_GN_M3, &PARAM_MROWS, PLE_EXT_GN_SMEM_BYTES);
-pub const graph_ple_gn_v2_wr_c1 = makePleGraph("ple_ext_gn_v2_wr_c1", "PleGateNormJoinedCore", "PleGnV2WriteC1Loader", "PleGateNormV2Store", &OPS_GN_V2_WR, &OUT_GN_M3, &PARAM_MROWS, PLE_EXT_GN_SMEM_BYTES);
-
-// ── 2. DilatedConv Mode 2 out-only / row-map / fork-tree (6 served; `noprev+row_map` uncalled) ──
+// ── 1. DilatedConv Mode 2 out-only / row-map / fork-tree (6 shipped; `noprev+row_map` uncalled) ──
 const OPS_C2_BASE = [_]c.OperandDecl{ roBuf("gvn", VT_BF16), roBuf("gv", VT_BF16), roBuf("stream_in", VT_BF16), roBuf("conv_w", VT_BF16) };
 const OPS_C2_PREV = OPS_C2_BASE ++ [_]c.OperandDecl{roBuf("prev_state", VT_BF16)};
 const OPS_C2_PM = OPS_C2_PREV ++ [_]c.OperandDecl{roBuf("row_map", VT_I32)};
@@ -252,15 +233,7 @@ pub const graph_ple_c2_np_nm_fork = makePleGraph("ple_ext_c2_np_nm_fork", "PleDi
 pub const graph_ple_c2_p_nm_fork = makePleGraph("ple_ext_c2_p_nm_fork", "PleDilatedConvAddCore", "PleC2PrevNoMapForkLoader", "PleDilatedConvAddStore", &OPS_C2_PF, &OUT_C2, &PARAM_SEQLEN, 0);
 pub const graph_ple_c2_p_m_fork = makePleGraph("ple_ext_c2_p_m_fork", "PleDilatedConvAddCore", "PleC2PrevMapForkLoader", "PleDilatedConvAddStore", &OPS_C2_PMF, &OUT_C2, &PARAM_SEQLEN, 0);
 
-// ── 3. DilatedConv Mode 4 V2 (`PleDilatedConvV2Core`, 2 served: K in 2..4; K=5..8 uncalled) ──
-const OPS_C4_BASE = [_]c.OperandDecl{ roBuf("gvn", VT_BF16), roBuf("stream_gv", VT_BF16), roBuf("conv_w", VT_BF16) };
-const OPS_C4_PREV = OPS_C4_BASE ++ [_]c.OperandDecl{roBuf("prev_state", VT_BF16)};
-const OUT_C4 = [_]c.OperandDecl{ woBuf("out", VT_BF16), woBuf("new_state", VT_BF16) };
-
-pub const graph_ple_c4_np_k4 = makePleGraph("ple_ext_c4_np_k4", "PleDilatedConvV2Core", "PleC4NoPrevK4Loader", "PleDilatedConvAddStore", &OPS_C4_BASE, &OUT_C4, &PARAM_SEQLEN, 0);
-pub const graph_ple_c4_p_k4 = makePleGraph("ple_ext_c4_p_k4", "PleDilatedConvV2Core", "PleC4PrevK4Loader", "PleDilatedConvAddStore", &OPS_C4_PREV, &OUT_C4, &PARAM_SEQLEN, 0);
-
-// ── 4. CommitBatch Mode 6 (`PleCommitBatchCore`, 6 served; `noprev+row_map` uncalled) ──
+// ── 2. CommitBatch Mode 6 (`PleCommitBatchCore`, 6 shipped; `noprev+row_map` uncalled) ──
 const OPS_C6_BASE = [_]c.OperandDecl{ roBuf("gvn", VT_BF16), roBuf("path_lens", VT_I32) };
 const OPS_C6_PREV = OPS_C6_BASE ++ [_]c.OperandDecl{roBuf("prev_conv", VT_BF16)};
 const OPS_C6_PM = OPS_C6_PREV ++ [_]c.OperandDecl{roBuf("row_map", VT_I32)};
@@ -274,22 +247,16 @@ pub const graph_ple_c6_np_nm_pack = makePleGraph("ple_ext_c6_np_nm_pack", "PleCo
 pub const graph_ple_c6_p_nm_pack = makePleGraph("ple_ext_c6_p_nm_pack", "PleCommitBatchCore", "PleC6PrevNoMapPackLoader", "PleDilatedConvAddStore", &OPS_C6_PREV, &OUT_C6, &PARAM_WLEN, 0);
 pub const graph_ple_c6_p_m_pack = makePleGraph("ple_ext_c6_p_m_pack", "PleCommitBatchCore", "PleC6PrevMapPackLoader", "PleDilatedConvAddStore", &OPS_C6_PM, &OUT_C6, &PARAM_WLEN, 0);
 
-pub const PleExtMRowsParams = params.HostParamsType(graph_ple_gn_unjoined_c1.single);
 pub const PleExtSeqLenParams = params.HostParamsType(graph_ple_c2_np_nm_lin.single);
 pub const PleExtWLenParams = params.HostParamsType(graph_ple_c6_np_nm_lin.single);
 
 pub const GRAPHS = [_]GraphEntry{
-    .{ .graph = graph_ple_gn_unjoined_c1 },
-    .{ .graph = graph_ple_gn_v2_nw_c1 },
-    .{ .graph = graph_ple_gn_v2_wr_c1 },
     .{ .graph = graph_ple_c2_np_nm_lin },
     .{ .graph = graph_ple_c2_p_nm_lin },
     .{ .graph = graph_ple_c2_p_m_lin },
     .{ .graph = graph_ple_c2_np_nm_fork },
     .{ .graph = graph_ple_c2_p_nm_fork },
     .{ .graph = graph_ple_c2_p_m_fork },
-    .{ .graph = graph_ple_c4_np_k4 },
-    .{ .graph = graph_ple_c4_p_k4 },
     .{ .graph = graph_ple_c6_np_nm_lin },
     .{ .graph = graph_ple_c6_p_nm_lin },
     .{ .graph = graph_ple_c6_p_m_lin },
@@ -300,7 +267,7 @@ pub const GRAPHS = [_]GraphEntry{
 
 comptime {
     @setEvalBranchQuota(300_000);
-    if (GRAPHS.len != 17) @compileError("ple_ext_graphs.GRAPHS must contain exactly 17 caller-backed graphs");
+    if (GRAPHS.len != 12) @compileError("ple_ext_graphs.GRAPHS must contain exactly 12 shipped-caller graphs");
     for (GRAPHS) |entry| {
         const abi = params.deriveRootAbiLayout(entry.graph.single, .metal);
         if (abi.params_size != 4) @compileError("PLE ext graphs must have 4-byte params struct");

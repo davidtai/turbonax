@@ -21,21 +21,6 @@ pub const ArrayDesc = struct {
     dtype: DType,
 };
 
-/// Exact v1 Mode 1 GateNorm refusal (`src/qwen4/ple.zig:launchGateNorm`).
-pub fn refusalGateNorm(m_rows: i32, hc: i32, hidden: i32) ?[]const u8 {
-    if (m_rows < 1 or hc < 1 or hc > 8 or hidden < 256 or hidden > 4096 or @rem(hidden, 256) != 0) {
-        return "bad PLE GateNorm dims";
-    }
-    return null;
-}
-
-/// Exact v1 Mode 3 V2 GateNorm refusal (`src/qwen4/ple.zig:pleGateNormJoinedV2`).
-pub fn refusalGateNormV2(m_rows: i32, hc: i32, hidden: i32, has_prev_out: bool, has_prev_inj: bool) ?[]const u8 {
-    if (refusalGateNorm(m_rows, hc, hidden)) |why| return why;
-    if (has_prev_out != has_prev_inj) return "prev_out and prev_inj must both be present or null";
-    return null;
-}
-
 /// Exact v1 Mode 2 OutOnly / ForkTree refusal (`src/qwen4/ple.zig:pleDilatedConvAddOutOnlyImpl`).
 /// Note: adds a checked i64 overflow guard on `(k_size - 1) * dilation` before i32 cast.
 pub fn refusalDilatedConvOutOnly(
@@ -59,18 +44,6 @@ pub fn refusalDilatedConvOutOnly(
     if (lane_modes_opt) |lm| {
         if (lm.shape.len != 1 or lm.shape[0] != batch or lm.dtype != .int32) return "lane_modes must be [batch] i32";
     }
-    return null;
-}
-
-/// Exact v1 Mode 4 V2 DilatedConv refusal (`src/qwen4/ple.zig:pleDilatedConvAddV2`).
-/// Note: adds a checked i64 overflow guard on `(k_size - 1) * dilation` before i32 cast.
-pub fn refusalDilatedConvV2(batch: i32, seq_len: i32, c_tot: i32, k_size: i32, dilation: i32) ?[]const u8 {
-    if (batch < 1 or seq_len < 1 or c_tot < 4 or @rem(c_tot, 4) != 0 or k_size < 2 or k_size > 8 or dilation < 1) {
-        return "bad PLE C4 dims";
-    }
-    const state_len = @as(i64, k_size - 1) * @as(i64, dilation);
-    if (state_len > std.math.maxInt(i32)) return "state_len overflows i32";
-    if (seq_len < state_len) return "seq_len must be >= state_len";
     return null;
 }
 

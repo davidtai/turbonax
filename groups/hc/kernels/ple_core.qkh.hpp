@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Composable Metal 4.0 Per-Layer Embedding (PLE) Layer-2 cores (`turbonax_hc`).
 //
-// Single-owner bodies for served Qwen4 PLE rows (`1,218 / 1,218` calls) and the shared
-// GateNorm / DilatedConv cores reused by `hc/ple_ext_core.qkh.hpp`:
-//   1. `PleGateNormJoinedCore`    (`PLE_MODE 1` joined/unjoined, `PLE_MODE 3` V2 write={0,1}).
-//   2. `PleDilatedConvAddCore`    (`PLE_MODE 2` served + out-only/row-map/fork-tree).
-//   3. `PleGateNormConvAddV2Core` (`PLE_MODE 5` served L311 & L753, untouched).
+// Exact 0-ULP port of all 5 served Qwen4 PLE rows (`1,218 / 1,218` calls across decode + prefill)
+// plus the shared `PleDilatedConvAddCore` reused by `hc/ple_ext_core.qkh.hpp`:
+//   1. `PleGateNormJoinedCore`    (`PLE_MODE == 1`, `HAS_JOINED == 1`): L103 (`M=1..12, 32, 49, 64`).
+//   2. `PleDilatedConvAddCore`    (`PLE_MODE == 2`, served + out-only/row-map/fork-tree).
+//   3. `PleGateNormConvAddV2Core` (`PLE_MODE == 5`, `HAS_WRITE={0,1}`): L311 (`S=64,1279,17724`), L753 (`S=64`).
 //
 // Function constants for extended PLE modes live exclusively in `hc/ple_ext_core.qkh.hpp`
 // so the 5 served fixed-shape graphs never declare any function constants.
@@ -36,38 +36,14 @@
 
 namespace qs_hooks {
 
-// ── GateNorm Loaders & Stores (Mode 1 joined/unjoined, Mode 3 V2) ────────────
-
 struct PleGateNormJoinedLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR bool kDynamicShapes = false;
-    QS_STATIC_CONSTEXPR bool kHasJoined = true;
-    QS_STATIC_CONSTEXPR bool kHasWrite = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
         return qs_bf16_to_f32(ctx.qs__op_j_out[(size_t)ctx.col_idx]);
     }
-
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    static QS_DEVICE QS_FORCEINLINE constexpr qs_u32 hc() { return (qs_u32)TNX_HC_COUNT; }
-    static QS_DEVICE QS_FORCEINLINE constexpr qs_u32 hidden() { return (qs_u32)TNX_HC_HIDDEN; }
-    static QS_DEVICE QS_FORCEINLINE constexpr uint eps_bits() { return (uint)TNX_HC_EPS_BITS; }
-
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE const device qs_bf16* keyBase(QS_CONST_REF(Bindings) b) {
-        return b.qs__op_j_out;
-    }
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE const device qs_bf16* valBase(QS_CONST_REF(Bindings) b) {
-        return b.qs__op_j_out;
-    }
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE float loadPrevInj(QS_CONST_REF(Bindings), size_t) { return 0.0f; }
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> applyWrite(QS_CONST_REF(Bindings), size_t, metal::vec<bfloat, 4> s, float) { return s; }
-#endif
 };
 
 struct PleGateNormJoinedStore {
@@ -79,22 +55,6 @@ struct PleGateNormJoinedStore {
         (void)ctx;
         return v;
     }
-
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void storeGvPair(
-        QS_CONST_REF(Bindings) b,
-        size_t stream_off,
-        size_t k_loc,
-        metal::vec<bfloat, 4> gv0,
-        metal::vec<bfloat, 4> gv1,
-        const thread float4&,
-        const thread float4&
-    ) {
-        *(device metal::vec<bfloat, 4>*)(b.qs__op_gv + stream_off + k_loc) = gv0;
-        *(device metal::vec<bfloat, 4>*)(b.qs__op_gv + stream_off + k_loc + 4ul) = gv1;
-    }
-#endif
 };
 
 // ── DilatedConv Mode 2 Served Loaders & Store ────────────────────────────────
@@ -268,7 +228,7 @@ struct PleConvWeightCache<4u> {
 };
 #endif
 
-// ── 1. PleGateNormJoinedCore (`PLE_MODE 1` joined/unjoined & `PLE_MODE 3` V2) ──
+// ── 1. PleGateNormJoinedCore (`PLE_MODE == 1`, `HAS_JOINED == 1`, L103) ──────
 
 struct PleGateNormJoinedCore {
     template <typename Binding>
@@ -285,69 +245,46 @@ struct PleGateNormJoinedCore {
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace metal;
-        typedef typename qs_ple_unwrap<typename Binding::in_t>::type Loader;
-        typedef typename Binding::store_t Store;
+        static_assert(TNX_HC_COUNT == 4, "PleGateNormJoinedCore requires HC == 4");
+        static_assert(TNX_HC_HIDDEN == 2048, "PleGateNormJoinedCore requires HIDDEN == 2048");
         static_assert(TNX_PLE_NSG == 8, "PleGateNormJoinedCore requires NSG == 8");
-        if constexpr (!Loader::kDynamicShapes) {
-            static_assert(TNX_HC_COUNT == 4, "PleGateNormJoinedCore requires HC == 4");
-            static_assert(TNX_HC_HIDDEN == 2048, "PleGateNormJoinedCore requires HIDDEN == 2048");
-        }
-
-        const qs_u32 hc_cnt = Loader::hc();
-        const qs_u32 hidden = Loader::hidden();
-        const qs_u32 nb_stream = hidden / 256u;
-        const float eps = as_type<float>(Loader::eps_bits());
 
         const qs_u32 s_idx = QS_BLOCK_IDX_X();
         const qs_u32 m_idx = QS_BLOCK_IDX_Y();
-        if (s_idx >= hc_cnt || m_idx >= p.qs__op_m_rows) return;
+        if (s_idx >= (qs_u32)TNX_HC_COUNT || m_idx >= p.qs__op_m_rows) return;
 
         const qs_u32 sgid = QS_HW_WARP_ID();
         const qs_u32 lane = QS_HW_LANE_ID();
         const size_t k_loc = (size_t)sgid * 256ul + (size_t)lane * 8ul;
-        const size_t stream_off = ((size_t)m_idx * (size_t)hc_cnt + (size_t)s_idx) * (size_t)hidden;
-        const size_t nw_off = (size_t)s_idx * (size_t)hidden;
-        const size_t j_row = (size_t)m_idx * (size_t)((hc_cnt + 1u) * hidden);
-        const size_t key_off = Loader::kHasJoined
-            ? (j_row + (size_t)s_idx * (size_t)hidden)
-            : stream_off;
-        const size_t val_off = Loader::kHasJoined
-            ? (j_row + (size_t)hc_cnt * (size_t)hidden)
-            : ((size_t)m_idx * (size_t)hidden);
+        const size_t stream_off = ((size_t)m_idx * (size_t)TNX_HC_COUNT + (size_t)s_idx) * (size_t)TNX_HC_HIDDEN;
+        const size_t nw_off = (size_t)s_idx * (size_t)TNX_HC_HIDDEN;
+        const size_t j_row = (size_t)m_idx * (size_t)((TNX_HC_COUNT + 1) * TNX_HC_HIDDEN);
+        const size_t key_off = j_row + (size_t)s_idx * (size_t)TNX_HC_HIDDEN;
+        const size_t val_off = j_row + (size_t)TNX_HC_COUNT * (size_t)TNX_HC_HIDDEN;
 
         threadgroup float* red_k = (threadgroup float*)smem_raw;
         threadgroup float* red_q = red_k + TNX_PLE_NSG;
         threadgroup float* red_dot = red_q + TNX_PLE_NSG;
         threadgroup float* red_gv = red_dot + TNX_PLE_NSG;
 
-        const bool live = !Loader::kDynamicShapes || (sgid < nb_stream);
+        const vec<bfloat, 4> k0 = *(const device vec<bfloat, 4>*)(b.qs__op_j_out + key_off + k_loc);
+        const vec<bfloat, 4> k1 = *(const device vec<bfloat, 4>*)(b.qs__op_j_out + key_off + k_loc + 4ul);
+        const vec<bfloat, 4> s0 = *(const device vec<bfloat, 4>*)(b.qs__op_stream_in + stream_off + k_loc);
+        const vec<bfloat, 4> s1 = *(const device vec<bfloat, 4>*)(b.qs__op_stream_in + stream_off + k_loc + 4ul);
 
-        float4 kf0 = float4(0.0f), kf1 = float4(0.0f);
-        float4 qf0 = float4(0.0f), qf1 = float4(0.0f);
+        const float4 kf0 = float4(k0);
+        const float4 kf1 = float4(k1);
+        const float4 qf0 = float4(s0);
+        const float4 qf1 = float4(s1);
+
         float sum_sq_k = 0.0f;
         float sum_sq_q = 0.0f;
-        if (live) {
-            const vec<bfloat, 4> k0 = *(const device vec<bfloat, 4>*)(Loader::keyBase(b) + key_off + k_loc);
-            const vec<bfloat, 4> k1 = *(const device vec<bfloat, 4>*)(Loader::keyBase(b) + key_off + k_loc + 4ul);
-            vec<bfloat, 4> s0 = *(const device vec<bfloat, 4>*)(b.qs__op_stream_in + stream_off + k_loc);
-            vec<bfloat, 4> s1 = *(const device vec<bfloat, 4>*)(b.qs__op_stream_in + stream_off + k_loc + 4ul);
-            if constexpr (Loader::kHasWrite) {
-                const float pinj_s = Loader::loadPrevInj(b, (size_t)m_idx * (size_t)hc_cnt + (size_t)s_idx);
-                const size_t po_off = (size_t)m_idx * (size_t)hidden;
-                s0 = Loader::applyWrite(b, po_off + k_loc, s0, pinj_s);
-                s1 = Loader::applyWrite(b, po_off + k_loc + 4ul, s1, pinj_s);
-            }
-            kf0 = float4(k0);
-            kf1 = float4(k1);
-            qf0 = float4(s0);
-            qf1 = float4(s1);
 #pragma clang loop unroll(full)
-            for (int r = 0; r < 4; ++r) {
-                sum_sq_k = metal::fma(kf0[r], kf0[r], sum_sq_k);
-                sum_sq_k = metal::fma(kf1[r], kf1[r], sum_sq_k);
-                sum_sq_q = metal::fma(qf0[r], qf0[r], sum_sq_q);
-                sum_sq_q = metal::fma(qf1[r], qf1[r], sum_sq_q);
-            }
+        for (int r = 0; r < 4; ++r) {
+            sum_sq_k = metal::fma(kf0[r], kf0[r], sum_sq_k);
+            sum_sq_k = metal::fma(kf1[r], kf1[r], sum_sq_k);
+            sum_sq_q = metal::fma(qf0[r], qf0[r], sum_sq_q);
+            sum_sq_q = metal::fma(qf1[r], qf1[r], sum_sq_q);
         }
 
         sum_sq_k = simd_sum(sum_sq_k);
@@ -365,24 +302,24 @@ struct PleGateNormJoinedCore {
             tot_k += red_k[i];
             tot_q += red_q[i];
         }
-        const float inv_rms_k = metal::rsqrt(tot_k / float(hidden) + eps);
-        const float inv_rms_q = metal::rsqrt(tot_q / float(hidden) + eps);
+        const float eps = as_type<float>((uint)TNX_HC_EPS_BITS);
+        const float inv_rms_k = metal::rsqrt(tot_k / float(TNX_HC_HIDDEN) + eps);
+        const float inv_rms_q = metal::rsqrt(tot_q / float(TNX_HC_HIDDEN) + eps);
+
+        const vec<bfloat, 4> nkw0 = *(const device vec<bfloat, 4>*)(b.qs__op_norm_key + nw_off + k_loc);
+        const vec<bfloat, 4> nkw1 = *(const device vec<bfloat, 4>*)(b.qs__op_norm_key + nw_off + k_loc + 4ul);
+        const vec<bfloat, 4> nqw0 = *(const device vec<bfloat, 4>*)(b.qs__op_norm_query + nw_off + k_loc);
+        const vec<bfloat, 4> nqw1 = *(const device vec<bfloat, 4>*)(b.qs__op_norm_query + nw_off + k_loc + 4ul);
 
         float kq_dot = 0.0f;
-        if (live) {
-            const vec<bfloat, 4> nkw0 = *(const device vec<bfloat, 4>*)(b.qs__op_norm_key + nw_off + k_loc);
-            const vec<bfloat, 4> nkw1 = *(const device vec<bfloat, 4>*)(b.qs__op_norm_key + nw_off + k_loc + 4ul);
-            const vec<bfloat, 4> nqw0 = *(const device vec<bfloat, 4>*)(b.qs__op_norm_query + nw_off + k_loc);
-            const vec<bfloat, 4> nqw1 = *(const device vec<bfloat, 4>*)(b.qs__op_norm_query + nw_off + k_loc + 4ul);
 #pragma clang loop unroll(full)
-            for (int r = 0; r < 4; ++r) {
-                const bfloat kk0 = bfloat(float(bfloat(kf0[r] * inv_rms_k)) * float(nkw0[r]));
-                const bfloat kk1 = bfloat(float(bfloat(kf1[r] * inv_rms_k)) * float(nkw1[r]));
-                const bfloat qq0 = bfloat(float(bfloat(qf0[r] * inv_rms_q)) * float(nqw0[r]));
-                const bfloat qq1 = bfloat(float(bfloat(qf1[r] * inv_rms_q)) * float(nqw1[r]));
-                kq_dot += float(bfloat(float(kk0) * float(qq0)));
-                kq_dot += float(bfloat(float(kk1) * float(qq1)));
-            }
+        for (int r = 0; r < 4; ++r) {
+            const bfloat kk0 = bfloat(float(bfloat(kf0[r] * inv_rms_k)) * float(nkw0[r]));
+            const bfloat kk1 = bfloat(float(bfloat(kf1[r] * inv_rms_k)) * float(nkw1[r]));
+            const bfloat qq0 = bfloat(float(bfloat(qf0[r] * inv_rms_q)) * float(nqw0[r]));
+            const bfloat qq1 = bfloat(float(bfloat(qf1[r] * inv_rms_q)) * float(nqw1[r]));
+            kq_dot += float(bfloat(float(kk0) * float(qq0)));
+            kq_dot += float(bfloat(float(kk1) * float(qq1)));
         }
 
         kq_dot = simd_sum(kq_dot);
@@ -393,29 +330,29 @@ struct PleGateNormJoinedCore {
 #pragma clang loop unroll(full)
         for (int i = 0; i < TNX_PLE_NSG; ++i) tot_dot += red_dot[i];
 
-        const float gate_sc = float(bfloat(tot_dot)) * (1.0f / metal::sqrt(float(hidden)));
+        const float gate_sc = float(bfloat(tot_dot)) * (1.0f / metal::sqrt(float(TNX_HC_HIDDEN)));
         const float g_abs = metal::max(metal::abs(gate_sc), 1e-6f);
         const float g_sgn = (gate_sc > 0.0f) ? 1.0f : ((gate_sc < 0.0f) ? -1.0f : 0.0f);
         const float g_signed = metal::sqrt(g_abs) * g_sgn;
         const float g_sig = float(bfloat(1.0f / (1.0f + metal::exp(-g_signed))));
 
-        float sum_sq_gv = 0.0f;
-        vec<bfloat, 4> gv1;
+        const vec<bfloat, 4> v0 = *(const device vec<bfloat, 4>*)(b.qs__op_j_out + val_off + k_loc);
+        const vec<bfloat, 4> v1 = *(const device vec<bfloat, 4>*)(b.qs__op_j_out + val_off + k_loc + 4ul);
+
         vec<bfloat, 4> gv0;
-        if (live) {
-            const vec<bfloat, 4> v0 = *(const device vec<bfloat, 4>*)(Loader::valBase(b) + val_off + k_loc);
-            const vec<bfloat, 4> v1 = *(const device vec<bfloat, 4>*)(Loader::valBase(b) + val_off + k_loc + 4ul);
+        vec<bfloat, 4> gv1;
+        float sum_sq_gv = 0.0f;
 #pragma clang loop unroll(full)
-            for (int r = 0; r < 4; ++r) {
-                const bfloat b0 = bfloat(g_sig * float(v0[r]));
-                const bfloat b1 = bfloat(g_sig * float(v1[r]));
-                gv0[r] = b0;
-                gv1[r] = b1;
-                sum_sq_gv = metal::fma(float(b0), float(b0), sum_sq_gv);
-                sum_sq_gv = metal::fma(float(b1), float(b1), sum_sq_gv);
-            }
-            Store::storeGvPair(b, stream_off, k_loc, gv0, gv1, qf0, qf1);
+        for (int r = 0; r < 4; ++r) {
+            const bfloat b0 = bfloat(g_sig * float(v0[r]));
+            const bfloat b1 = bfloat(g_sig * float(v1[r]));
+            gv0[r] = b0;
+            gv1[r] = b1;
+            sum_sq_gv = metal::fma(float(b0), float(b0), sum_sq_gv);
+            sum_sq_gv = metal::fma(float(b1), float(b1), sum_sq_gv);
         }
+        *(device vec<bfloat, 4>*)(b.qs__op_gv + stream_off + k_loc) = gv0;
+        *(device vec<bfloat, 4>*)(b.qs__op_gv + stream_off + k_loc + 4ul) = gv1;
 
         sum_sq_gv = simd_sum(sum_sq_gv);
         if (lane == 0u) red_gv[sgid] = sum_sq_gv;
@@ -424,21 +361,19 @@ struct PleGateNormJoinedCore {
         float tot_gv = 0.0f;
 #pragma clang loop unroll(full)
         for (int i = 0; i < TNX_PLE_NSG; ++i) tot_gv += red_gv[i];
-        const float inv_rms_gv = metal::rsqrt(tot_gv / float(hidden) + eps);
+        const float inv_rms_gv = metal::rsqrt(tot_gv / float(TNX_HC_HIDDEN) + eps);
 
-        if (live) {
-            const vec<bfloat, 4> ncw0 = *(const device vec<bfloat, 4>*)(b.qs__op_norm_conv + nw_off + k_loc);
-            const vec<bfloat, 4> ncw1 = *(const device vec<bfloat, 4>*)(b.qs__op_norm_conv + nw_off + k_loc + 4ul);
-            vec<bfloat, 4> out0;
-            vec<bfloat, 4> out1;
+        const vec<bfloat, 4> ncw0 = *(const device vec<bfloat, 4>*)(b.qs__op_norm_conv + nw_off + k_loc);
+        const vec<bfloat, 4> ncw1 = *(const device vec<bfloat, 4>*)(b.qs__op_norm_conv + nw_off + k_loc + 4ul);
+        vec<bfloat, 4> out0;
+        vec<bfloat, 4> out1;
 #pragma clang loop unroll(full)
-            for (int r = 0; r < 4; ++r) {
-                out0[r] = bfloat(float(bfloat(float(gv0[r]) * inv_rms_gv)) * float(ncw0[r]));
-                out1[r] = bfloat(float(bfloat(float(gv1[r]) * inv_rms_gv)) * float(ncw1[r]));
-            }
-            *(device vec<bfloat, 4>*)(b.qs__op_gvn + stream_off + k_loc) = out0;
-            *(device vec<bfloat, 4>*)(b.qs__op_gvn + stream_off + k_loc + 4ul) = out1;
+        for (int r = 0; r < 4; ++r) {
+            out0[r] = bfloat(float(bfloat(float(gv0[r]) * inv_rms_gv)) * float(ncw0[r]));
+            out1[r] = bfloat(float(bfloat(float(gv1[r]) * inv_rms_gv)) * float(ncw1[r]));
         }
+        *(device vec<bfloat, 4>*)(b.qs__op_gvn + stream_off + k_loc) = out0;
+        *(device vec<bfloat, 4>*)(b.qs__op_gvn + stream_off + k_loc + 4ul) = out1;
 #else
         (void)b;
         (void)p;

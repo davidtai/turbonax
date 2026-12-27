@@ -12,7 +12,8 @@ const tree = fusion.tree;
 const params = fusion.params;
 
 pub const PREP_QK_SMEM_BYTES: u32 = 656; // 16 + 128 + 512 (16B aligned)
-pub const P2_COMBINE_SMEM_BYTES: u32 = 32 * 32 * 4; // 4096 B
+pub const P1_COMBINE_SMEM_BYTES: u32 = 64 * 32 * 4; // 8192 B (D=256 split 4x64, 0-bank-conflict transpose)
+pub const P2_COMBINE_SMEM_BYTES: u32 = 64 * 32 * 4; // 8192 B (D=256 split 4x64, 0-bank-conflict transpose)
 
 pub const AttnOq4ePrepQkParams = params.HostParamsType(graph_qsa_oq4e_prep_qk_bf16.single);
 
@@ -497,7 +498,7 @@ fn makeCombineGraph(
     };
 }
 
-pub const graph_qsa_oq4e_dense_sdpa_p1_combine_bf16 = makeCombineGraph("qsa_oq4e_dense_sdpa_p1_combine_bf16", &node_p1_combine_in, 0);
+pub const graph_qsa_oq4e_dense_sdpa_p1_combine_bf16 = makeCombineGraph("qsa_oq4e_dense_sdpa_p1_combine_bf16", &node_p1_combine_in, P1_COMBINE_SMEM_BYTES);
 pub const graph_qsa_oq4e_dense_sdpa_p2_combine_bf16 = makeCombineGraph("qsa_oq4e_dense_sdpa_p2_combine_bf16", &node_p2_combine_in, P2_COMBINE_SMEM_BYTES);
 
 // ── Unrotated BF16 Attention Transpose + Sigmoid-Gate Graph (Sparse QSA / MTP) ─

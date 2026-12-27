@@ -5,10 +5,13 @@
 //      Replaces 9 dispatches and 4 barriers in 1 launch (grid `(QH+KH, rows, 1)`, tg `(64, 1, 1)`).
 //   2. `AttnOq4eDenseSdpaChainsCore` (swappable `Plan1` / `Plan2` hooks):
 //      4-key register-prefetched online-softmax key chains matching stock MLX `sdpa_vector`
-//      (Plan 1: `< 1024` keys, 32 chains, `HPT=2, SG=4`; Plan 2: `1024..16383` keys, 128 partitions).
+//      (Plan 1: `< 1024` keys, 32 chains, `HPT=2, SG=4`, coalesced `float4` `outs` layout
+//      `[row * HQ + head, chain=32, D=256]`; Plan 2: `1024..16383` keys, 128 partitions).
 //   3. `AttnOq4eDenseSdpaCombineCore` (swappable `Plan1` / `Plan2` hooks):
-//      Exact `sdpa_vector` / `sdpa_vector_2pass_2` closing reduction fused with BF16 `* gate_sig`
-//      directly into `[rows, HQ * D]`, eliminating BHSD->MHD transpose and separate gate multiply.
+//      Exact `sdpa_vector` / `sdpa_vector_2pass_2` closing reduction split 4-way along `D = 256`
+//      (`Grid = (16, 4, rows)` = `64 * rows` TGs, `TG = 256` = 8 SGs, `64` D-elements/TG,
+//      `8192 B` zero-bank-conflict SMEM, 1 barrier) fused with BF16 `* gate_sig` directly into
+//      `[rows, HQ * D]`, eliminating BHSD->MHD transpose and separate gate multiply.
 //
 // Zero C arrays / zero LLVM AIR stack allocas: all registers are scalar/vector SSA values.
 
@@ -494,27 +497,16 @@ struct AttnOq4eDenseSdpaChainsCore {
             device float* outs = reinterpret_cast<device float*>(b.qs__op_outs);
             const size_t c0 = size_t(row * h_total + head0) * size_t(kStride) + size_t(first);
             if (lane == 0u) { maxs[c0] = max0; sums[c0] = sum0; }
-            const size_t ob0 = (size_t(row * h_total + head0) * size_t(kD) + size_t(lane) * size_t(kPt)) * size_t(kStride) + size_t(first);
-            outs[ob0 + 0u * size_t(kStride)] = o0.lo.x;
-            outs[ob0 + 1u * size_t(kStride)] = o0.lo.y;
-            outs[ob0 + 2u * size_t(kStride)] = o0.lo.z;
-            outs[ob0 + 3u * size_t(kStride)] = o0.lo.w;
-            outs[ob0 + 4u * size_t(kStride)] = o0.hi.x;
-            outs[ob0 + 5u * size_t(kStride)] = o0.hi.y;
-            outs[ob0 + 6u * size_t(kStride)] = o0.hi.z;
-            outs[ob0 + 7u * size_t(kStride)] = o0.hi.w;
+            const uint l2 = lane << 1;
+            device float4* outs4_0 = reinterpret_cast<device float4*>(outs + c0 * size_t(kD));
+            outs4_0[l2 + 0u] = o0.lo;
+            outs4_0[l2 + 1u] = o0.hi;
             if constexpr (kHpt == 2) {
                 const size_t c1 = size_t(row * h_total + head0 + 1) * size_t(kStride) + size_t(first);
                 if (lane == 0u) { maxs[c1] = max1; sums[c1] = sum1; }
-                const size_t ob1 = (size_t(row * h_total + head0 + 1) * size_t(kD) + size_t(lane) * size_t(kPt)) * size_t(kStride) + size_t(first);
-                outs[ob1 + 0u * size_t(kStride)] = o1.lo.x;
-                outs[ob1 + 1u * size_t(kStride)] = o1.lo.y;
-                outs[ob1 + 2u * size_t(kStride)] = o1.lo.z;
-                outs[ob1 + 3u * size_t(kStride)] = o1.lo.w;
-                outs[ob1 + 4u * size_t(kStride)] = o1.hi.x;
-                outs[ob1 + 5u * size_t(kStride)] = o1.hi.y;
-                outs[ob1 + 6u * size_t(kStride)] = o1.hi.z;
-                outs[ob1 + 7u * size_t(kStride)] = o1.hi.w;
+                device float4* outs4_1 = reinterpret_cast<device float4*>(outs + c1 * size_t(kD));
+                outs4_1[l2 + 0u] = o1.lo;
+                outs4_1[l2 + 1u] = o1.hi;
             }
         } else {
             device bfloat* partials = reinterpret_cast<device bfloat*>(b.qs__op_partials);
@@ -549,6 +541,9 @@ namespace qs_hooks {
 struct AttnDenseSdpaPlan1CombineHook {
     QS_STATIC_CONSTEXPR int kPlan = 1;
     QS_STATIC_CONSTEXPR int kD = 256;
+    QS_STATIC_CONSTEXPR int kDSplits = 4;
+    QS_STATIC_CONSTEXPR int kDSlice = kD / kDSplits;
+    QS_STATIC_CONSTEXPR int kSg = 8;
     QS_STATIC_CONSTEXPR int kBlocks = 32;
 
     template <typename CtxT>
@@ -560,6 +555,9 @@ struct AttnDenseSdpaPlan1CombineHook {
 struct AttnDenseSdpaPlan2CombineHook {
     QS_STATIC_CONSTEXPR int kPlan = 2;
     QS_STATIC_CONSTEXPR int kD = 256;
+    QS_STATIC_CONSTEXPR int kDSplits = 4;
+    QS_STATIC_CONSTEXPR int kDSlice = kD / kDSplits;
+    QS_STATIC_CONSTEXPR int kSg = 8;
     QS_STATIC_CONSTEXPR int kBlocks = 128;
 
     template <typename CtxT>
@@ -581,55 +579,44 @@ struct AttnDenseSdpaCombineStore {
 namespace qs_cores {
 
 struct AttnOq4eDenseSdpaCombineCore {
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() {
+        return qs_u32(Binding::in_t::kDSlice * 32 * 4);
+    }
+
 #if defined(__METAL_VERSION__)
-    static QS_DEVICE QS_FORCEINLINE float combine_p1_elem(
-        const device float* outs,
-        size_t ob_base,
+    static QS_DEVICE QS_FORCEINLINE uint p1_swz_bank(uint d_local, uint ch) {
+        return ch ^ (d_local & 31u) ^ ((d_local >> 5) << 1);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE uint p2_swz_bank(uint d_local, uint b0) {
+        return b0 ^ (d_local & 31u) ^ (d_local >> 5);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float combine_p1_smem(
+        const threadgroup float* smem,
+        uint d_local,
         uint simd_lid,
         float factor,
         float sum_exp
     ) {
-        const float v = metal::simd_sum(outs[ob_base + size_t(simd_lid)] * factor);
+        const float v = metal::simd_sum(smem[d_local * 32u + p1_swz_bank(d_local, simd_lid)] * factor);
         return (sum_exp == 0.0f) ? v : (v / sum_exp);
     }
 
-    static QS_DEVICE QS_FORCEINLINE float combine_p2_elem(
-        threadgroup float* outputs,
-        uint simd_gid,
+    static QS_DEVICE QS_FORCEINLINE float combine_p2_smem(
+        const threadgroup float* smem,
+        uint d_local,
         uint simd_lid,
-        float v,
         float sum_exp
     ) {
-        outputs[simd_lid * 32u + simd_gid] = v;
-        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        float s = metal::simd_sum(outputs[simd_gid * 32u + simd_lid]);
-        s = (sum_exp == 0.0f) ? s : (s / sum_exp);
-        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        return s;
+        const float v = metal::simd_sum(smem[d_local * 32u + p2_swz_bank(d_local, simd_lid)]);
+        return (sum_exp == 0.0f) ? v : (v / sum_exp);
     }
 #endif
 
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
-        QS_CONST_REF(Bindings) b,
-        QS_PARAM_REF(Params) p
-        QS_METAL_MIN_ATTRS
-    ) {
-        runImpl<Binding>(b, p, static_cast<QS_SHARED_PTR(qs_u8)>(nullptr) QS_METAL_MIN_PASS_ATTRS);
-    }
-
-    template <typename Binding, typename Bindings, typename Params>
-    static QS_DEVICE QS_FORCEINLINE void run(
-        QS_CONST_REF(Bindings) b,
-        QS_PARAM_REF(Params) p,
-        QS_SHARED_PTR(qs_u8) qs_smem
-        QS_METAL_MIN_ATTRS
-    ) {
-        runImpl<Binding>(b, p, qs_smem QS_METAL_MIN_PASS_ATTRS);
-    }
-
-    template <typename Binding, typename Bindings, typename Params>
-    static QS_DEVICE QS_FORCEINLINE void runImpl(
         QS_CONST_REF(Bindings) b,
         QS_PARAM_REF(Params) p,
         QS_SHARED_PTR(qs_u8) qs_smem
@@ -639,15 +626,23 @@ struct AttnOq4eDenseSdpaCombineCore {
         typedef typename Binding::in_t Plan;
         constexpr int kPlan = Plan::kPlan;
         constexpr int kD = Plan::kD;
-        constexpr int kBlocks = Plan::kBlocks;
-        constexpr int kPt = kD / 32; // 8
+        constexpr int kDSplits = Plan::kDSplits;
+        constexpr int kDSlice = Plan::kDSlice;
+        constexpr int kSg = Plan::kSg;
+        constexpr int kPt = kDSlice / kSg; // 8
         constexpr int BN = 32;
+        static_assert(kD == kDSplits * kDSlice, "kD must be divisible by kDSplits");
+        static_assert(kDSlice == 64 && kSg == 8 && kPt == 8, "combine slice expects DSlice=64, Sg=8, Pt=8");
+
         const uint simd_gid = QS_HW_WARP_ID();
         const uint simd_lid = QS_HW_LANE_ID();
         const int head = int(QS_BLOCK_IDX_X());
-        const int row = int(QS_BLOCK_IDX_Y());
+        const int d_slice = int(QS_BLOCK_IDX_Y());
+        const int row = int(QS_BLOCK_IDX_Z());
         const int h_total = int(p.qs__op_h_total);
+        const int d_base = d_slice * kDSlice;
 
+        threadgroup float* smem = reinterpret_cast<threadgroup float*>(qs_smem);
         const device float* maxs = reinterpret_cast<const device float*>(b.qs__op_maxs);
         const device float* sums = reinterpret_cast<const device float*>(b.qs__op_sums);
         const device bfloat* gate = reinterpret_cast<const device bfloat*>(b.qs__op_gate_sig);
@@ -657,31 +652,55 @@ struct AttnOq4eDenseSdpaCombineCore {
         float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
 
         if constexpr (kPlan == 1) {
-            (void)qs_smem;
             const device float* outs = reinterpret_cast<const device float*>(b.qs__op_outs);
-            const size_t c0 = size_t(row * h_total + head) * size_t(BN);
+            const size_t q_offset = size_t(row * h_total + head);
+            const size_t c0 = q_offset * size_t(BN);
+
+            // Coalesced float4 loads + maxs/sums loads issued before simd_max / fast::exp (S9).
+            const uint lane_hi = simd_lid >> 4;
+            const uint d4 = simd_lid & 15u;
+            const uint ch0 = simd_gid * 2u + lane_hi;
+            const uint ch1 = 16u + simd_gid * 2u + lane_hi;
+            const device float4* outs4 = reinterpret_cast<const device float4*>(
+                outs + q_offset * size_t(BN * kD) + size_t(d_base));
+            const float4 v0 = outs4[ch0 * uint(kD / 4) + d4];
+            const float4 v1 = outs4[ch1 * uint(kD / 4) + d4];
+
             const float max_score = maxs[c0 + simd_lid];
+            const float sum_lane = sums[c0 + simd_lid];
             const float new_max = metal::simd_max(max_score);
             const float factor = metal::fast::exp(max_score - new_max);
-            const float sum_exp = metal::simd_sum(sums[c0 + simd_lid] * factor);
-            const size_t ob = (size_t(row * h_total + head) * size_t(kD) + size_t(simd_gid) * size_t(kPt)) * size_t(BN);
-            o0 = combine_p1_elem(outs, ob + 0u * size_t(BN), simd_lid, factor, sum_exp);
-            o1 = combine_p1_elem(outs, ob + 1u * size_t(BN), simd_lid, factor, sum_exp);
-            o2 = combine_p1_elem(outs, ob + 2u * size_t(BN), simd_lid, factor, sum_exp);
-            o3 = combine_p1_elem(outs, ob + 3u * size_t(BN), simd_lid, factor, sum_exp);
-            o4 = combine_p1_elem(outs, ob + 4u * size_t(BN), simd_lid, factor, sum_exp);
-            o5 = combine_p1_elem(outs, ob + 5u * size_t(BN), simd_lid, factor, sum_exp);
-            o6 = combine_p1_elem(outs, ob + 6u * size_t(BN), simd_lid, factor, sum_exp);
-            o7 = combine_p1_elem(outs, ob + 7u * size_t(BN), simd_lid, factor, sum_exp);
+            const float sum_exp = metal::simd_sum(sum_lane * factor);
+
+            const uint dl0 = d4 * 4u;
+            smem[(dl0 + 0u) * 32u + p1_swz_bank(dl0 + 0u, ch0)] = v0.x;
+            smem[(dl0 + 1u) * 32u + p1_swz_bank(dl0 + 1u, ch0)] = v0.y;
+            smem[(dl0 + 2u) * 32u + p1_swz_bank(dl0 + 2u, ch0)] = v0.z;
+            smem[(dl0 + 3u) * 32u + p1_swz_bank(dl0 + 3u, ch0)] = v0.w;
+            smem[(dl0 + 0u) * 32u + p1_swz_bank(dl0 + 0u, ch1)] = v1.x;
+            smem[(dl0 + 1u) * 32u + p1_swz_bank(dl0 + 1u, ch1)] = v1.y;
+            smem[(dl0 + 2u) * 32u + p1_swz_bank(dl0 + 2u, ch1)] = v1.z;
+            smem[(dl0 + 3u) * 32u + p1_swz_bank(dl0 + 3u, ch1)] = v1.w;
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            const uint d_sg = simd_gid * uint(kPt);
+            o0 = combine_p1_smem(smem, d_sg + 0u, simd_lid, factor, sum_exp);
+            o1 = combine_p1_smem(smem, d_sg + 1u, simd_lid, factor, sum_exp);
+            o2 = combine_p1_smem(smem, d_sg + 2u, simd_lid, factor, sum_exp);
+            o3 = combine_p1_smem(smem, d_sg + 3u, simd_lid, factor, sum_exp);
+            o4 = combine_p1_smem(smem, d_sg + 4u, simd_lid, factor, sum_exp);
+            o5 = combine_p1_smem(smem, d_sg + 5u, simd_lid, factor, sum_exp);
+            o6 = combine_p1_smem(smem, d_sg + 6u, simd_lid, factor, sum_exp);
+            o7 = combine_p1_smem(smem, d_sg + 7u, simd_lid, factor, sum_exp);
         } else {
-            threadgroup float* outputs = reinterpret_cast<threadgroup float*>(qs_smem);
+            constexpr int kBlocks = Plan::kBlocks;
+            static_assert(kBlocks == 4 * BN, "Plan 2 combine expects kBlocks == 128");
             const device bfloat* partials = reinterpret_cast<const device bfloat*>(b.qs__op_partials);
             const size_t q_offset = size_t(row * h_total + head);
-            const device bfloat* pp = partials + q_offset * size_t(kBlocks * kD) + size_t(simd_gid * kD) + size_t(simd_lid * kPt);
+            const device bfloat* partials_base = partials + q_offset * size_t(kBlocks * kD) + size_t(d_base);
             const device float* sp = sums + q_offset * size_t(kBlocks);
             const device float* mp = maxs + q_offset * size_t(kBlocks);
 
-            float sum_exp = 0.0f;
             float max_score = -metal::numeric_limits<float>::max();
             #pragma clang loop unroll(full)
             for (int bi = 0; bi < kBlocks / BN; ++bi) {
@@ -689,48 +708,69 @@ struct AttnOq4eDenseSdpaCombineCore {
             }
             max_score = metal::simd_max(max_score);
 
-            #pragma clang loop unroll(full)
-            for (int bi = 0; bi < kBlocks / BN; ++bi) {
-                const float factor = metal::fast::exp(mp[simd_lid + uint(BN * bi)] - max_score);
-                sum_exp += factor * sp[simd_lid + uint(BN * bi)];
-            }
+            const float f0 = metal::fast::exp(mp[simd_lid + 0u * uint(BN)] - max_score);
+            const float f1 = metal::fast::exp(mp[simd_lid + 1u * uint(BN)] - max_score);
+            const float f2 = metal::fast::exp(mp[simd_lid + 2u * uint(BN)] - max_score);
+            const float f3 = metal::fast::exp(mp[simd_lid + 3u * uint(BN)] - max_score);
+            float sum_exp = 0.0f;
+            sum_exp += f0 * sp[simd_lid + 0u * uint(BN)];
+            sum_exp += f1 * sp[simd_lid + 1u * uint(BN)];
+            sum_exp += f2 * sp[simd_lid + 2u * uint(BN)];
+            sum_exp += f3 * sp[simd_lid + 3u * uint(BN)];
             sum_exp = metal::simd_sum(sum_exp);
 
+            // 8 SGs each accumulate 4 of the 32 block-chains across the 4 strides (bi=0..3),
+            // reading 64 contiguous bfloats (128B) per block via coalesced bfloat2 loads.
+            const uint d0 = simd_lid * 2u;
+            const uint d1 = d0 + 1u;
             #pragma clang loop unroll(full)
-            for (int bi = 0; bi < kBlocks / BN; ++bi) {
-                const float factor = metal::fast::exp(mp[simd_gid + uint(BN * bi)] - max_score);
-                const device bfloat* ppb = pp + size_t(bi) * size_t(BN * kD);
-                o0 += factor * float(ppb[0]);
-                o1 += factor * float(ppb[1]);
-                o2 += factor * float(ppb[2]);
-                o3 += factor * float(ppb[3]);
-                o4 += factor * float(ppb[4]);
-                o5 += factor * float(ppb[5]);
-                o6 += factor * float(ppb[6]);
-                o7 += factor * float(ppb[7]);
+            for (uint u = 0u; u < 4u; ++u) {
+                const uint b0 = simd_gid + 8u * u;
+                const ushort b0_u16 = ushort(b0);
+                const float fu0 = metal::simd_shuffle(f0, b0_u16);
+                const float fu1 = metal::simd_shuffle(f1, b0_u16);
+                const float fu2 = metal::simd_shuffle(f2, b0_u16);
+                const float fu3 = metal::simd_shuffle(f3, b0_u16);
+                const device bfloat* pp = partials_base + (b0 * uint(kD) + d0);
+                const bfloat2 v0 = *reinterpret_cast<const device bfloat2*>(pp + uint(0 * BN * kD));
+                const bfloat2 v1 = *reinterpret_cast<const device bfloat2*>(pp + uint(1 * BN * kD));
+                const bfloat2 v2 = *reinterpret_cast<const device bfloat2*>(pp + uint(2 * BN * kD));
+                const bfloat2 v3 = *reinterpret_cast<const device bfloat2*>(pp + uint(3 * BN * kD));
+                float a0 = 0.0f;
+                float a1 = 0.0f;
+                a0 += fu0 * float(v0.x);
+                a1 += fu0 * float(v0.y);
+                a0 += fu1 * float(v1.x);
+                a1 += fu1 * float(v1.y);
+                a0 += fu2 * float(v2.x);
+                a1 += fu2 * float(v2.y);
+                a0 += fu3 * float(v3.x);
+                a1 += fu3 * float(v3.y);
+                smem[d0 * 32u + p2_swz_bank(d0, b0)] = a0;
+                smem[d1 * 32u + p2_swz_bank(d1, b0)] = a1;
             }
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            o0 = combine_p2_elem(outputs, simd_gid, simd_lid, o0, sum_exp);
-            o1 = combine_p2_elem(outputs, simd_gid, simd_lid, o1, sum_exp);
-            o2 = combine_p2_elem(outputs, simd_gid, simd_lid, o2, sum_exp);
-            o3 = combine_p2_elem(outputs, simd_gid, simd_lid, o3, sum_exp);
-            o4 = combine_p2_elem(outputs, simd_gid, simd_lid, o4, sum_exp);
-            o5 = combine_p2_elem(outputs, simd_gid, simd_lid, o5, sum_exp);
-            o6 = combine_p2_elem(outputs, simd_gid, simd_lid, o6, sum_exp);
-            o7 = combine_p2_elem(outputs, simd_gid, simd_lid, o7, sum_exp);
+            const uint d_sg = simd_gid * uint(kPt);
+            o0 = combine_p2_smem(smem, d_sg + 0u, simd_lid, sum_exp);
+            o1 = combine_p2_smem(smem, d_sg + 1u, simd_lid, sum_exp);
+            o2 = combine_p2_smem(smem, d_sg + 2u, simd_lid, sum_exp);
+            o3 = combine_p2_smem(smem, d_sg + 3u, simd_lid, sum_exp);
+            o4 = combine_p2_smem(smem, d_sg + 4u, simd_lid, sum_exp);
+            o5 = combine_p2_smem(smem, d_sg + 5u, simd_lid, sum_exp);
+            o6 = combine_p2_smem(smem, d_sg + 6u, simd_lid, sum_exp);
+            o7 = combine_p2_smem(smem, d_sg + 7u, simd_lid, sum_exp);
         }
 
         if (simd_lid == 0u) {
             const int out_row = int(p.qs__op_out_row_off) + row;
-            const size_t base = size_t(out_row) * size_t(h_total * kD) + size_t(head * kD) + size_t(simd_gid * kPt);
-            out[base + 0u] = bfloat(o0) * gate[base + 0u];
-            out[base + 1u] = bfloat(o1) * gate[base + 1u];
-            out[base + 2u] = bfloat(o2) * gate[base + 2u];
-            out[base + 3u] = bfloat(o3) * gate[base + 3u];
-            out[base + 4u] = bfloat(o4) * gate[base + 4u];
-            out[base + 5u] = bfloat(o5) * gate[base + 5u];
-            out[base + 6u] = bfloat(o6) * gate[base + 6u];
-            out[base + 7u] = bfloat(o7) * gate[base + 7u];
+            const size_t base = size_t(out_row) * size_t(h_total * kD) + size_t(head * kD) + size_t(d_base) + size_t(simd_gid * uint(kPt));
+            const metal::vec<bfloat, 4> g0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(gate + base);
+            const metal::vec<bfloat, 4> g1 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(gate + base + 4u);
+            *reinterpret_cast<device metal::vec<bfloat, 4>*>(out + base) = metal::vec<bfloat, 4>(
+                bfloat(o0) * g0[0], bfloat(o1) * g0[1], bfloat(o2) * g0[2], bfloat(o3) * g0[3]);
+            *reinterpret_cast<device metal::vec<bfloat, 4>*>(out + base + 4u) = metal::vec<bfloat, 4>(
+                bfloat(o4) * g1[0], bfloat(o5) * g1[1], bfloat(o6) * g1[2], bfloat(o7) * g1[3]);
         }
 #else
         (void)b;
