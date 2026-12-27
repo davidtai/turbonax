@@ -826,7 +826,7 @@ struct Q2Top32RerankBlkCore {
     static constexpr qs_u32 smem_bytes() {
         typedef typename Binding::in_t::Impl Loader;
         if constexpr (Loader::kIsExt) {
-            return Loader::kNeedLse ? 2512u : 2304u;
+            return Loader::kSmemBytes;
         } else {
             return Loader::kNeedLse ? 2512u : 1152u;
         }
@@ -1179,15 +1179,7 @@ struct Q2Top32RerankBlkCore {
         static_assert(sizeof(RerankLseSmem) == 2512u, "RerankLseSmem size");
         static_assert(sizeof(RerankNoLseK16Smem) == 1152u, "RerankNoLseK16Smem size");
 
-        if constexpr (Loader::kIsExt && !Loader::kNeedLse && !Loader::kReturnTopK) {
-            if (Loader::rerank_k() == 16u) {
-                run_rerank_body<Loader, 16u, RerankLseSmem>(b, p, smem_raw QS_METAL_MIN_PASS_ATTRS);
-            } else {
-                run_rerank_body<Loader, 32u, RerankLseSmem>(b, p, smem_raw QS_METAL_MIN_PASS_ATTRS);
-            }
-        } else {
-            run_rerank_body<Loader, uint(Loader::kRerankK), RerankLseSmem>(b, p, smem_raw QS_METAL_MIN_PASS_ATTRS);
-        }
+        run_rerank_body<Loader, uint(Loader::kRerankK), RerankLseSmem>(b, p, smem_raw QS_METAL_MIN_PASS_ATTRS);
 #else
         (void)b;
         (void)p;

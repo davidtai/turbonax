@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-Closed `op_contract` + `fc_pipeline` Dispatch for Package E F5b (`groups/nax_int8/` Q2-G64 LM Head, 13 graphs).
+//! Fail-Closed `op_contract` + `fc_pipeline` Dispatch for Package E F5b (`groups/nax_int8/` Q2-G64 LM Head, 14 graphs).
 //!
-//! Covers all 13 shipped caller-backed Q2-G64 LM-head graphs (`src/w8a8/hint8_decode.metal` STEP 15 & STEP 17):
+//! Covers all 14 shipped caller-backed Q2-G64 LM-head graphs (`src/w8a8/hint8_decode.metal` STEP 15 & STEP 17):
 //!   - STEP 15 (`LMH_S15_CONTRACT`, 10 graphs): `Q2G64NaxSmallMCore` ext (`nax_smallm_bn64`, `nax_m128_bn64`, `nax_bn128`)
 //!     + `Q2G64GemvTop32Core` ext (`simt_tm1`, `simt_tm8`) x `{nolse, lse}`
-//!   - STEP 17 (`LMH_S17_CONTRACT`, 3 graphs): `Q2Top32RerankBlkCore` ext `f16_{greedy, topk_nolse, topk_lse}`
+//!   - STEP 17 (`LMH_S17_CONTRACT`, 4 graphs): `Q2Top32RerankBlkCore` ext `f16_{greedy_k16, greedy_k32, topk_nolse, topk_lse}`
 //!
 //! All routing, tile, and Pass-2 candidate choices are derived from shapes + `f5a_rules.LmhSettings`
 //! (shared with v1 `src/w8a8/hint8_decode.zig`) — zero caller-chosen tuning knobs in any spec.
@@ -29,8 +29,8 @@ pub const SIMD_WIDTH: u32 = base_dispatch.SIMD_WIDTH;
 pub const MAX_GRID_X: u32 = 65535;
 pub const MAX_GRID_Y: u32 = 65535;
 
-// Named Metal 4.0 function-constant indices matching `nax_int8_f5a_common.qkh.hpp` (205..212)
-// and `nax_int8_f5b_common.qkh.hpp` (217..225).
+// Named Metal 4.0 function-constant indices matching `nax_int8_f5a_common.qkh.hpp` (205..216)
+// and `nax_int8_f5b_common.qkh.hpp` (217..227).
 const FC_N: u32 = 205;
 const FC_K: u32 = 206;
 const FC_ROW: u32 = 209;
@@ -42,7 +42,8 @@ const FC_OUT_DT: u32 = 221;
 const FC_TOPK: u32 = 222;
 const FC_TOPK_P1: u32 = 223;
 const FC_TOPK1: u32 = 224;
-const FC_RERANK_K: u32 = 225;
+const FC_HAS_SOFTCAP: u32 = 226;
+const FC_BM: u32 = 227;
 
 const F16_ONLY = op_contract.DTypeSet.only(.float16);
 const F32_ONLY = op_contract.DTypeSet.only(.float32);
@@ -158,6 +159,7 @@ pub const LmhS15Dims = struct {
     top_k_p1: u32,
     tg_x: u32,
     uses_sum64_fc: bool,
+    uses_bm_fc: bool,
     sum64_tg: bool,
     need_lse: bool,
     topk1: bool,
@@ -256,7 +258,7 @@ fn checkLmhS15(f: *const op_contract.Facts(LmhS15Arg), meta: LmhS15ContractMeta)
         .dims = .{
             .m = m, .k = k, .vocab = sp.vocab, .bn = plan.bn, .num_tgs = plan.num_tgs,
             .top_k_p1 = plan.top_k_p1, .tg_x = plan.tg_x,
-            .uses_sum64_fc = g.LMH_S15_TABLE[tidx].uses_sum64_fc, .sum64_tg = plan.sum64_tg,
+            .uses_sum64_fc = g.LMH_S15_TABLE[tidx].uses_sum64_fc, .uses_bm_fc = g.LMH_S15_TABLE[tidx].uses_bm_fc, .sum64_tg = plan.sum64_tg,
             .need_lse = sp.need_lse, .topk1 = out_chk.topk1,
             .has_mask = sp.has_mask, .out_dt = sp.out_dt, .cap_bits = sc.cap, .inv_cap_bits = sc.inv,
             .table_idx = tidx,
@@ -283,6 +285,8 @@ fn lmhS15FnConstants(d: LmhS15Dims) qs.Error!qs.FnConstants {
     try fc.putUint32(FC_OUT_DT, @intFromEnum(d.out_dt));
     try fc.putUint32(FC_TOPK_P1, d.top_k_p1);
     if (!d.need_lse) try fc.putUint32(FC_TOPK1, @intFromBool(d.topk1));
+    try fc.putUint32(FC_HAS_SOFTCAP, @intFromBool(d.cap_bits != 0));
+    if (d.uses_bm_fc) try fc.putUint32(FC_BM, @min(d.m, 8));
     return fc;
 }
 
@@ -466,7 +470,7 @@ fn checkLmhS17(f: *const op_contract.Facts(LmhS17Arg), meta: LmhS17ContractMeta)
     try checkAligned(idf, 4);
 
     const sc = softcapBits(sp.softcap);
-    const tidx: usize = if (sp.need_lse) 2 else if (eff_topk) 1 else 0;
+    const tidx: usize = if (sp.need_lse) 3 else if (eff_topk) 2 else if (rerank_k == 16) 0 else 1;
     const cand_e = try op_contract.checkedMulU64(ms_e, sp.top_k_p1);
     return .{
         .dims = .{
@@ -497,10 +501,9 @@ fn lmhS17FnConstants(d: LmhS17Dims) qs.Error!qs.FnConstants {
     try fc.putUint32(FC_OUT_DT, @intFromEnum(d.out_dt));
     if (d.need_lse or d.return_topk) {
         try fc.putUint32(FC_TOPK, d.top_k);
-    } else {
-        try fc.putUint32(FC_RERANK_K, d.rerank_k);
     }
     try fc.putUint32(FC_TOPK_P1, d.top_k_p1);
+    try fc.putUint32(FC_HAS_SOFTCAP, @intFromBool(d.cap_bits != 0));
     return fc;
 }
 
@@ -523,7 +526,7 @@ pub fn encodeLmhS17WithPsoSettings(enc: *qs.Encoder, pso: qs.Pipeline, sp: LmhS1
     const grid = [3]u32{ 1, d.m, 1 };
     const tg = [3]u32{ 256, 1, 1 };
     switch (d.table_idx) {
-        0 => {
+        0, 1 => {
             const root = g.LMH_S17_TABLE[0].graph.single;
             try enc.setTensorReadOnly(x_rot, comptime bufSlot(root, "x_rot"));
             try enc.setTensorReadOnly(wq, comptime bufSlot(root, "wq"));
@@ -533,8 +536,8 @@ pub fn encodeLmhS17WithPsoSettings(enc: *qs.Encoder, pso: qs.Pipeline, sp: LmhS1
             try enc.setTensor(top_ids, comptime bufSlot(root, "top_ids"));
             try enc.setValue(g.F5bSoftcapParams, &p, comptime paramsSlot(root));
         },
-        1 => {
-            const root = g.LMH_S17_TABLE[1].graph.single;
+        2 => {
+            const root = g.LMH_S17_TABLE[2].graph.single;
             try enc.setTensorReadOnly(x_rot, comptime bufSlot(root, "x_rot"));
             try enc.setTensorReadOnly(wq, comptime bufSlot(root, "wq"));
             try enc.setTensorReadOnly(ws, comptime bufSlot(root, "ws"));
@@ -544,8 +547,8 @@ pub fn encodeLmhS17WithPsoSettings(enc: *qs.Encoder, pso: qs.Pipeline, sp: LmhS1
             try enc.setTensor(top_lps.?, comptime bufSlot(root, "top_lps"));
             try enc.setValue(g.F5bSoftcapParams, &p, comptime paramsSlot(root));
         },
-        2 => {
-            const root = g.LMH_S17_TABLE[2].graph.single;
+        3 => {
+            const root = g.LMH_S17_TABLE[3].graph.single;
             try enc.setTensorReadOnly(x_rot, comptime bufSlot(root, "x_rot"));
             try enc.setTensorReadOnly(wq, comptime bufSlot(root, "wq"));
             try enc.setTensorReadOnly(ws, comptime bufSlot(root, "ws"));
@@ -604,5 +607,10 @@ comptime {
         const r0 = g.LMH_S15_TABLE[1].graph.single;
         const r = g.LMH_S15_TABLE[i].graph.single;
         if (bufSlot(r, "out_sum") != bufSlot(r0, "out_sum") or paramsSlot(r) != paramsSlot(r0)) @compileError("S15 lse ABI mismatch");
+    }
+    {
+        const g0 = g.LMH_S17_TABLE[0].graph.single;
+        const g1 = g.LMH_S17_TABLE[1].graph.single;
+        if (bufSlot(g1, "top_ids") != bufSlot(g0, "top_ids") or paramsSlot(g1) != paramsSlot(g0)) @compileError("S17 greedy ABI mismatch");
     }
 }

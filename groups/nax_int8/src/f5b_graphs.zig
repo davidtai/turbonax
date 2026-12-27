@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Package E F5b KGDAG graphs for `groups/nax_int8/` Q2-G64 LM Head (exact 13 shipped caller-backed graphs):
+//! Package E F5b KGDAG graphs for `groups/nax_int8/` Q2-G64 LM Head (exact 14 shipped caller-backed graphs):
 //!   - STEP 15 NAX (`Q2G64NaxSmallMCore` ext, 6 graphs): `{bn64,m128_bn64,bn128} x {nolse,lse}` (`M <= 1024`, 0 allocas)
-//!   - STEP 15 GEMV (`Q2G64GemvTop32Core` ext, 4 graphs): `{tm1,tm8} x {nolse,lse}` (`0 allocas`)
-//!   - STEP 17 (`Q2Top32RerankBlkCore` ext, 3 graphs): `f16_{greedy,topk_nolse,topk_lse}` (`0 allocas`)
+//!   - STEP 15 GEMV (`Q2G64GemvTop32Core` ext, 4 graphs): `{tm1,tm8} x {nolse,lse}` (`tm1` 0 allocas; `tm8` v1-matched rolled arrays)
+//!   - STEP 17 (`Q2Top32RerankBlkCore` ext, 4 graphs): `f16_{greedy_k16,greedy_k32,topk_nolse,topk_lse}` (`0 allocas`, exact v1 SMEM)
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
@@ -233,6 +233,7 @@ pub const LmhS15Entry = struct {
     id: [:0]const u8,
     uses_nax: bool,
     uses_sum64_fc: bool,
+    uses_bm_fc: bool,
     need_lse: bool,
     smem: u32,
     graph: tree.Graph,
@@ -244,6 +245,7 @@ fn makeS15NaxEntry(comptime tag: []const u8, comptime loader: []const u8, compti
         .id = id,
         .uses_nax = true,
         .uses_sum64_fc = false,
+        .uses_bm_fc = false,
         .need_lse = need_lse,
         .smem = smem,
         .graph = makeMapGraph(
@@ -265,6 +267,7 @@ fn makeS15GemvEntry(comptime tm: u32, comptime need_lse: bool) LmhS15Entry {
         .id = id,
         .uses_nax = false,
         .uses_sum64_fc = true,
+        .uses_bm_fc = (tm > 1),
         .need_lse = need_lse,
         .smem = smem,
         .graph = makeMapGraph(
@@ -290,7 +293,7 @@ pub const LMH_S15_TABLE = [_]LmhS15Entry{
 };
 
 // =============================================================================
-// 2. STEP 17 (`Q2Top32RerankBlkCore` ext: 3 caller-backed f16 graphs)
+// 2. STEP 17 (`Q2Top32RerankBlkCore` ext: 4 caller-backed f16 graphs)
 // =============================================================================
 const OUT_TOPIDS = [_]c.OperandDecl{woBuf("top_ids", VT_I32)};
 
@@ -303,24 +306,28 @@ pub const LmhS17Entry = struct {
     id: [:0]const u8,
     need_lse: bool,
     return_topk: bool,
+    rerank_k: u32,
     smem: u32,
     graph: tree.Graph,
 };
 
-fn makeS17Entry(comptime need_lse: bool, comptime return_topk: bool) LmhS17Entry {
-    const tag = if (need_lse) "topk_lse" else if (return_topk) "topk_nolse" else "greedy";
+fn makeS17Entry(comptime need_lse: bool, comptime return_topk: bool, comptime rerank_k: u32) LmhS17Entry {
+    const tag = if (need_lse) "topk_lse" else if (return_topk) "topk_nolse" else if (rerank_k == 16) "greedy_k16" else "greedy_k32";
     const id = "nax_int8_f5b_s17_rerank_f16_" ++ tag;
     const loader = if (need_lse)
         "Q2RerankExtF16TopKLseLoader"
     else if (return_topk)
         "Q2RerankExtF16TopKNoLseLoader"
+    else if (rerank_k == 16)
+        "Q2RerankExtF16GreedyK16Loader"
     else
-        "Q2RerankExtF16GreedyLoader";
-    const smem: u32 = if (need_lse) 2512 else 2304;
+        "Q2RerankExtF16GreedyK32Loader";
+    const smem: u32 = if (need_lse) 2512 else if (rerank_k == 16) 1152 else 2304;
     return .{
         .id = id,
         .need_lse = need_lse,
         .return_topk = return_topk,
+        .rerank_k = rerank_k,
         .smem = smem,
         .graph = makeMapGraph(
             id, HDR_Q2_EXT, "Q2Top32RerankBlkCore", loader, "Q2Top32RerankStore",
@@ -333,13 +340,14 @@ fn makeS17Entry(comptime need_lse: bool, comptime return_topk: bool) LmhS17Entry
 }
 
 pub const LMH_S17_TABLE = [_]LmhS17Entry{
-    makeS17Entry(false, false),
-    makeS17Entry(false, true),
-    makeS17Entry(true, true),
+    makeS17Entry(false, false, 16),
+    makeS17Entry(false, false, 32),
+    makeS17Entry(false, true, 32),
+    makeS17Entry(true, true, 32),
 };
 
 // =============================================================================
-// Host Params Types & Aggregate F5b Graph Table (Exact 13 shipped caller-backed graphs)
+// Host Params Types & Aggregate F5b Graph Table (Exact 14 shipped caller-backed graphs)
 // =============================================================================
 pub const F5bSoftcapParams = params.HostParamsType(LMH_S17_TABLE[0].graph.single);
 pub const F5bMRowsSoftcapParams = params.HostParamsType(LMH_S15_TABLE[0].graph.single);
@@ -357,7 +365,7 @@ pub const GRAPHS: [TOTAL_GRAPHS]GraphEntry = blk: {
 };
 
 comptime {
-    if (TOTAL_GRAPHS != 13) @compileError("f5b_graphs must contain exact 13 shipped caller-backed Q2 LM-head graphs");
+    if (TOTAL_GRAPHS != 14) @compileError("f5b_graphs must contain exact 14 shipped caller-backed Q2 LM-head graphs");
     if (@sizeOf(F5bSoftcapParams) != 8) @compileError("F5bSoftcapParams must be 8 bytes");
     if (@sizeOf(F5bMRowsSoftcapParams) != 12) @compileError("F5bMRowsSoftcapParams must be 12 bytes");
 }

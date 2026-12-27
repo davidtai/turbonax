@@ -317,13 +317,17 @@ test "f5b-refusal: 4. Scoped-env single-owner loadLmhSettings and loadGemvFastEn
     var e_gk = try ScopedEnv.save(alloc, "TNX_Q2_PASS2_GREEDY_K");
     defer e_gk.restore();
     var e_gf = try ScopedEnv.save(alloc, "TNX_H8_GEMV_FAST");
-    defer e_gf.restore();
+    defer {
+        e_gf.restore();
+        rules.resetEnvCacheForTest();
+    }
 
     _ = unsetenv("TNX_Q2_WIDE_NAX");
     _ = unsetenv("TNX_Q2_WIDE_NAX_SMALLM");
     _ = unsetenv("TNX_Q2_WIDE_NAX_M128_BN64");
     _ = unsetenv("TNX_Q2_PASS2_GREEDY_K");
     _ = unsetenv("TNX_H8_GEMV_FAST");
+    rules.resetEnvCacheForTest();
 
     const def_s = rules.loadLmhSettings(true);
     try std.testing.expect(def_s.nax_available);
@@ -333,11 +337,16 @@ test "f5b-refusal: 4. Scoped-env single-owner loadLmhSettings and loadGemvFastEn
     try std.testing.expectEqual(@as(u8, 32), def_s.q2_pass2_greedy_k);
     try std.testing.expectEqual(@as(u8, 0), rules.loadGemvFastEnv());
 
+    // Mutate env WITHOUT resetting cache -> atomic cache serves previous values (0 getenv calls per encode)
     _ = setenv("TNX_Q2_WIDE_NAX", "1", 1);
+    _ = setenv("TNX_H8_GEMV_FAST", "4", 1);
+    try std.testing.expect(!rules.loadLmhSettings(true).q2_wide_nax);
+    try std.testing.expectEqual(@as(u8, 0), rules.loadGemvFastEnv());
+
     _ = setenv("TNX_Q2_WIDE_NAX_SMALLM", "1", 1);
     _ = setenv("TNX_Q2_WIDE_NAX_M128_BN64", "true", 1);
     _ = setenv("TNX_Q2_PASS2_GREEDY_K", "16", 1);
-    _ = setenv("TNX_H8_GEMV_FAST", "4", 1);
+    rules.resetEnvCacheForTest();
 
     const set_s = rules.loadLmhSettings(false);
     try std.testing.expect(!set_s.nax_available);

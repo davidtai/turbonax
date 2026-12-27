@@ -56,11 +56,27 @@ pub fn resolveQ4G64Mode(m: u32, k: u32, x_is_f32: bool) u8 {
 // F5a STEP 2 & Multi3 Single-Owner Fast-Mode, NSG, and RPT Rules
 // =============================================================================
 
-/// Reads `TNX_H8_GEMV_FAST` (`0..5`, default `0`; shipped Qwen4 envs set `4`).
+var g_gemv_fast_env: std.atomic.Value(i8) = .init(-1);
+var g_lmh_env_cache: std.atomic.Value(u32) = .init(0);
+
+/// Test-only helper to clear cached process-wide env flags after mutating env vars in unit tests.
+pub fn resetEnvCacheForTest() void {
+    g_gemv_fast_env.store(-1, .release);
+    g_lmh_env_cache.store(0, .release);
+}
+
+/// Reads `TNX_H8_GEMV_FAST` (`0..5`, default `0`; shipped Qwen4 envs set `4`) once and caches
+/// the parsed value in an atomic (matching v1 `hint8_gemv.zig` zero-`getenv` per-encode path).
 pub fn loadGemvFastEnv() u8 {
-    const raw = std.c.getenv("TNX_H8_GEMV_FAST") orelse return 0;
-    const parsed = std.fmt.parseInt(u8, std.mem.sliceTo(raw, 0), 10) catch 0;
-    return if (parsed >= 1 and parsed <= 5) parsed else 0;
+    const cached = g_gemv_fast_env.load(.acquire);
+    if (cached >= 0) return @intCast(cached);
+    const val: u8 = blk: {
+        const raw = std.c.getenv("TNX_H8_GEMV_FAST") orelse break :blk 0;
+        const parsed = std.fmt.parseInt(u8, std.mem.sliceTo(raw, 0), 10) catch 0;
+        break :blk if (parsed >= 1 and parsed <= 5) parsed else 0;
+    };
+    g_gemv_fast_env.store(@intCast(val), .release);
+    return val;
 }
 
 /// Single-owner HINT8 GEMV fast-mode resolver shared by v1 (`src/w8a8/hint8_gemv.zig`,
@@ -197,15 +213,25 @@ fn envGreedyK() u8 {
 }
 
 /// Single-owner loader for shipped Q2-G64 LM-head settings (`env` + device NAX capability).
-/// Called directly by both v1 (`q2Pass1ScanImpl`, `q2Top32RerankPass2WithOpts`) and v2
-/// (`encodeLmhS15`, `encodeLmhS17`).
+/// Reads the four `TNX_Q2_*` environment flags once and caches them in an atomic (zero `getenv`
+/// calls per encode, matching v1 `hint8_decode.zig`). Called directly by both v1
+/// (`q2Pass1ScanImpl`, `q2Top32RerankPass2WithOpts`) and v2 (`encodeLmhS15`, `encodeLmhS17`).
 pub fn loadLmhSettings(nax_available: bool) LmhSettings {
+    var packed_bits = g_lmh_env_cache.load(.acquire);
+    if (packed_bits == 0) {
+        const b_wn: u32 = if (envBoolTrue("TNX_Q2_WIDE_NAX")) 1 << 1 else 0;
+        const b_sm: u32 = if (envBoolTrue("TNX_Q2_WIDE_NAX_SMALLM")) 1 << 2 else 0;
+        const b_m128: u32 = if (envBoolTrue("TNX_Q2_WIDE_NAX_M128_BN64")) 1 << 3 else 0;
+        const b_gk16: u32 = if (envGreedyK() == 16) 1 << 4 else 0;
+        packed_bits = 1 | b_wn | b_sm | b_m128 | b_gk16;
+        g_lmh_env_cache.store(packed_bits, .release);
+    }
     return .{
         .nax_available = nax_available,
-        .q2_wide_nax = envBoolTrue("TNX_Q2_WIDE_NAX"),
-        .q2_wide_nax_smallm = envBoolTrue("TNX_Q2_WIDE_NAX_SMALLM"),
-        .q2_wide_nax_m128_bn64 = envBoolTrue("TNX_Q2_WIDE_NAX_M128_BN64"),
-        .q2_pass2_greedy_k = envGreedyK(),
+        .q2_wide_nax = (packed_bits & (1 << 1)) != 0,
+        .q2_wide_nax_smallm = (packed_bits & (1 << 2)) != 0,
+        .q2_wide_nax_m128_bn64 = (packed_bits & (1 << 3)) != 0,
+        .q2_pass2_greedy_k = if ((packed_bits & (1 << 4)) != 0) 16 else 32,
     };
 }
 

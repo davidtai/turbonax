@@ -405,7 +405,10 @@ test "f5a-served-plan: public encode matches every #182 served speed row (shape 
     const rules = nax_int8.f5a_rules;
 
     var e_gf = try ScopedEnv.save(alloc, "TNX_H8_GEMV_FAST");
-    defer e_gf.restore();
+    defer {
+        e_gf.restore();
+        rules.resetEnvCacheForTest();
+    }
 
     // Rows 1-2: MOE_COOP dir (K=2048, N=1024) & map (K=512, N=2048)
     for ([_]struct { mapped: bool, k: i32, n: i32 }{
@@ -479,6 +482,7 @@ test "f5a-served-plan: public encode matches every #182 served speed row (shape 
         } else {
             _ = unsetenv("TNX_H8_GEMV_FAST");
         }
+        rules.resetEnvCacheForTest();
         const plan = rules.resolveServedGemvStep2Plan(r.m, r.n, r.k, r.x_bf16, r.out_f32);
         try std.testing.expectEqual(r.want_fm, plan.v1_fast_mode);
         try std.testing.expectEqual(r.want_nsg, plan.nsg);

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Package E F5b (`nax_int8` Q2-G64 LM Head, 13 shipped caller-backed graphs) GPU 0-ULP Parity,
+//! Package E F5b (`nax_int8` Q2-G64 LM Head, 14 shipped caller-backed graphs) GPU 0-ULP Parity,
 //! Mutant & `-Dmicrobench` Speed Gate.
 //!
-//! Verifies 0-ULP bit-for-bit parity against verbatim v1 `src/w8a8/hint8_decode.metal` across all 13 F5b
+//! Verifies 0-ULP bit-for-bit parity against verbatim v1 `src/w8a8/hint8_decode.metal` across all 14 F5b
 //! graphs (STEP 15 NAX `smallm_bn64` / `m128_bn64` / `bn128` x `{nolse, lse}`, STEP 15 SIMT `tm1` / `tm8`
-//! x `{nolse, lse}`, and STEP 17 `f16_{greedy, topk_nolse, topk_lse}`), using dual non-zero sentinels,
+//! x `{nolse, lse}`, and STEP 17 `f16_{greedy_k16, greedy_k32, topk_nolse, topk_lse}`), using dual non-zero sentinels,
 //! exact v1 launch grids/macros, non-aligned vocab tails, `has_mask`/`softcap`, DeepSeek V4.1 `K=5120`
 //! (`sum64_tg=0, out_dt=f32`), STEP 17 `K_LOC=8` eviction, `FnConstants` fail-closed checks, and 4 compiled
 //! GPU mutants across all 3 cores, plus 12 standard `-Dmicrobench` paired A/B/B/A speed rows at real
@@ -605,7 +605,7 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         try bad_fc.putUint32(218, 8);
         try bad_fc.putUint32(221, 0);
         try bad_fc.putUint32(223, 4);
-        try bad_fc.putUint32(225, 16); // wrong rerank_k (spec defaults to 32)
+        try bad_fc.putUint32(226, 1); // wrong has_softcap (spec has softcap=0.0)
         const bad_pso = try ctx.pipelines.getOrCompileStaticFc(
             ctx.dev,
             .msl,
@@ -618,7 +618,7 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         var enc = try cb.beginCompute();
         try std.testing.expectError(
             error.FnConstParamMismatch,
-            pd.encodeLmhS17WithPsoSettings(&enc, bad_pso, .{ .vocab = 128, .top_k_p1 = 4 }, .{}, xr, wq, ws, ov, oi, null, null, ids, null),
+            pd.encodeLmhS17WithPsoSettings(&enc, bad_pso, .{ .vocab = 128, .top_k_p1 = 4 }, .{ .q2_pass2_greedy_k = 16 }, xr, wq, ws, ov, oi, null, null, ids, null),
         );
         enc.end();
         _ = try cb.commitAndWait();
@@ -656,6 +656,7 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         try fc.putUint32(221, 0);
         try fc.putUint32(223, 1);
         try fc.putUint32(224, 1);
+        try fc.putUint32(226, 0);
         const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S15_BUNDLES[0], &fc, "if (cval > best_v || (cval == best_v && col_n < best_i))", "if (cval < best_v || (cval == best_v && col_n < best_i))");
         try runOne(&ctx, struct {
             fn f(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
@@ -697,6 +698,7 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         try fc.putUint32(221, 0);
         try fc.putUint32(223, 1);
         try fc.putUint32(224, 1);
+        try fc.putUint32(226, 0);
         const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S15_BUNDLES[2], &fc, "if (cval > best_v || (cval == best_v && col_n < best_i))", "if (cval < best_v || (cval == best_v && col_n < best_i))");
         try runOne(&ctx, struct {
             fn f(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
@@ -739,7 +741,9 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         try fc.putUint32(221, 0);
         try fc.putUint32(223, 4);
         try fc.putUint32(224, 0);
-        const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S15_BUNDLES[8], &fc, "acc.template at<ml>() = fma(d, qs_f, fma(sx, qb_f, acc.template at<ml>()));", "acc.template at<ml>() = fma(-d, qs_f, fma(sx, qb_f, acc.template at<ml>()));");
+        try fc.putUint32(226, 0);
+        try fc.putUint32(227, 3);
+        const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S15_BUNDLES[8], &fc, "acc[ml] = fma(d, qs_f, fma(sx, qb_f, acc[ml]));", "acc[ml] = fma(-d, qs_f, fma(sx, qb_f, acc[ml]));");
         try runOne(&ctx, struct {
             fn f(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor) !void {
                 _ = try pd.encodeLmhS15WithPsoSettings(enc, pso, s, cfg_s, a, b, c, d, m, ov, oi, null, null);
@@ -785,7 +789,8 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         try fc.putUint32(221, 0);
         try fc.putUint32(222, 4);
         try fc.putUint32(223, 4);
-        const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S17_BUNDLES[2], &fc, "b.qs__op_top_lps[out_at] = (best > -INFINITY && h8_max > -INFINITY) ? (best - lse) : -INFINITY;", "b.qs__op_top_lps[out_at] = (best > -INFINITY && h8_max > -INFINITY) ? (best + lse) : -INFINITY;");
+        try fc.putUint32(226, 0);
+        const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S17_BUNDLES[3], &fc, "b.qs__op_top_lps[out_at] = (best > -INFINITY && h8_max > -INFINITY) ? (best - lse) : -INFINITY;", "b.qs__op_top_lps[out_at] = (best > -INFINITY && h8_max > -INFINITY) ? (best + lse) : -INFINITY;");
         try runOne(&ctx, struct {
             fn f(enc: *qs.Encoder, dev: qs.Device, pso: qs.Pipeline, s: pd.LmhS17Spec, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, e: qs.Tensor, om_: qs.Tensor, os_: qs.Tensor, ids: qs.Tensor, lps: qs.Tensor) !void {
                 _ = try pd.encodeLmhS17WithPso(dev, enc, pso, s, a, b, c, d, e, om_, os_, ids, lps);
@@ -796,9 +801,184 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
 }
 
 // =============================================================================
-// Test 5: Standard `-Dmicrobench` Speed Gate (12 real shipped Qwen4 & DeepSeek V4.1 rows)
+// Test 5: `#131` Non-Finite Propagation (NaN & +Inf rows yield VOCAB / NAN, finite rows untouched)
 // =============================================================================
-test "gpu-f5b-abba: 5. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSeek V4.1 LM-head rows)" {
+test "gpu-f5b-parity: 5. #131 Non-finite propagation (NaN/+Inf -> VOCAB across Pass 1 NAX/SIMT & Pass 2)" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const K: u32 = 512;
+    const N: u32 = 256;
+    const V: u32 = 243;
+    const f16_qnan: u16 = 0x7E00;
+    const f16_pinf: u16 = 0x7C00;
+
+    // 5a. Pass 1 NAX (smallm_bn64, bn128_lse, m128_bn64) + SIMT (tm1, tm8) non-finite row poisoning
+    const P1NfCase = struct {
+        label: []const u8,
+        m: u32,
+        need_lse: bool,
+        settings: rules.LmhSettings,
+    };
+    for ([_]P1NfCase{
+        .{ .label = "nf_nax_smallm_bn64", .m = 4, .need_lse = false, .settings = .{ .q2_wide_nax_smallm = true } },
+        .{ .label = "nf_nax_bn128_lse", .m = 20, .need_lse = true, .settings = .{ .q2_wide_nax = true } },
+        .{ .label = "nf_nax_m128_bn64", .m = 65, .need_lse = false, .settings = .{ .q2_wide_nax_m128_bn64 = true } },
+        .{ .label = "nf_simt_tm1", .m = 1, .need_lse = true, .settings = .{ .nax_available = false } },
+        .{ .label = "nf_simt_tm8", .m = 3, .need_lse = true, .settings = .{ .nax_available = false } },
+    }) |c| {
+        try arena.reset();
+        const plan = rules.resolveQ2Pass1Plan(c.m, K, V, 4, c.settings).?;
+        const ntgs = plan.num_tgs;
+        const xr = try allocZero(&arena, &.{ c.m, K }, .float16);
+        const q2 = try allocZero(&arena, &.{ N, K / 4 }, .uint8);
+        const s2 = try allocZero(&arena, &.{ N, K / 64 }, .float16);
+        const b2 = try allocZero(&arena, &.{ N, K / 64 }, .float16);
+        const mk = try allocZero(&arena, &.{1}, .uint8);
+        const ov = try allocSentinel(&arena, &.{ c.m, ntgs, 4 }, .float32, 0x5A);
+        const oi = try allocSentinel(&arena, &.{ c.m, ntgs, 4 }, .int32, 0x5A);
+        const om: ?qs.Tensor = if (c.need_lse) try allocSentinel(&arena, &.{ c.m, ntgs }, .float32, 0x5A) else null;
+        const os: ?qs.Tensor = if (c.need_lse) try allocSentinel(&arena, &.{ c.m, ntgs }, .float32, 0x5A) else null;
+
+        fillF16Rand(xr, 710, 0.5);
+        fillU8Rand(q2, 711);
+        fillPosF16Rand(s2, 712, 0.05);
+        fillF16Rand(b2, 713, 0.05);
+        const xr_u16 = xr.hostSlice(u16).?;
+        if (c.m == 1) {
+            xr_u16[0] = f16_qnan;
+        } else {
+            xr_u16[1 * K] = f16_qnan;
+            if (c.m >= 3) xr_u16[2 * K] = f16_pinf;
+        }
+
+        const sp: pd.LmhS15Spec = .{ .vocab = V, .top_k_p1 = 4, .need_lse = c.need_lse };
+        try runOne(&ctx, struct {
+            fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, a: qs.Tensor, b: qs.Tensor, sc: qs.Tensor, bi: qs.Tensor, m_: qs.Tensor, v_: qs.Tensor, i_: qs.Tensor, om_: ?qs.Tensor, os_: ?qs.Tensor) !void {
+                _ = try pd.encodeLmhS15WithSettings(cx.dev, &cx.pipelines, enc, s, cfg_s, a, b, sc, bi, m_, v_, i_, om_, os_);
+            }
+        }.f, .{ &ctx, sp, c.settings, xr, q2, s2, b2, mk, ov, oi, om, os });
+
+        const ov_s = ov.hostSlice(f32).?;
+        const oi_s = oi.hostSlice(i32).?;
+        if (c.m == 1) {
+            try std.testing.expect(std.math.isNan(ov_s[0]));
+            try std.testing.expectEqual(@as(i32, @intCast(V)), oi_s[0]);
+            if (c.need_lse) {
+                try std.testing.expect(std.math.isNan(om.?.hostSlice(f32).?[0]));
+                try std.testing.expect(std.math.isNan(os.?.hostSlice(f32).?[0]));
+            }
+        } else {
+            // Row 0 stays finite and valid
+            try std.testing.expect(std.math.isFinite(ov_s[0]));
+            try std.testing.expect(oi_s[0] >= 0 and oi_s[0] < @as(i32, @intCast(V)));
+            // Row 1 (NaN) -> slot 0 poisoned to NAN / VOCAB
+            const r1 = 1 * ntgs * 4;
+            try std.testing.expect(std.math.isNan(ov_s[r1]));
+            try std.testing.expectEqual(@as(i32, @intCast(V)), oi_s[r1]);
+            if (c.need_lse) {
+                try std.testing.expect(std.math.isNan(om.?.hostSlice(f32).?[1 * ntgs]));
+                try std.testing.expect(std.math.isNan(os.?.hostSlice(f32).?[1 * ntgs]));
+            }
+            // Row 2 (+Inf) -> slot 0 poisoned to NAN / VOCAB
+            if (c.m >= 3) {
+                const r2 = 2 * ntgs * 4;
+                try std.testing.expect(std.math.isNan(ov_s[r2]));
+                try std.testing.expectEqual(@as(i32, @intCast(V)), oi_s[r2]);
+            }
+        }
+    }
+
+    // 5b. End-to-end Pass 1 (NAX smallm_bn64) -> Pass 2 (all 4 STEP 17 graphs: greedy_k16, greedy_k32, topk_nolse, topk_lse)
+    const P2NfCase = struct {
+        need_lse: bool,
+        ret_tk: bool,
+        greedy_k: u8,
+    };
+    for ([_]P2NfCase{
+        .{ .need_lse = false, .ret_tk = false, .greedy_k = 16 },
+        .{ .need_lse = false, .ret_tk = false, .greedy_k = 32 },
+        .{ .need_lse = false, .ret_tk = true, .greedy_k = 32 },
+        .{ .need_lse = true, .ret_tk = true, .greedy_k = 32 },
+    }) |c| {
+        try arena.reset();
+        const M: u32 = 4;
+        const ntgs: u32 = ceilDiv(V, 64);
+        const tk: u32 = 4;
+        const eff_tk = c.need_lse or c.ret_tk;
+        const xr = try allocZero(&arena, &.{ M, K }, .float16);
+        const q2 = try allocZero(&arena, &.{ N, K / 4 }, .uint8);
+        const s2 = try allocZero(&arena, &.{ N, K / 64 }, .float16);
+        const b2 = try allocZero(&arena, &.{ N, K / 64 }, .float16);
+        const mk = try allocZero(&arena, &.{1}, .uint8);
+        const wq = try allocZero(&arena, &.{ N, K }, .int8);
+        const ws = try allocZero(&arena, &.{ K / 256, N }, .float32);
+        const ov = try allocZero(&arena, &.{ M, ntgs, 4 }, .float32);
+        const oi = try allocZero(&arena, &.{ M, ntgs, 4 }, .int32);
+        const om: ?qs.Tensor = if (c.need_lse) try allocZero(&arena, &.{ M, ntgs }, .float32) else null;
+        const os: ?qs.Tensor = if (c.need_lse) try allocZero(&arena, &.{ M, ntgs }, .float32) else null;
+        const id_sh1 = [_]usize{M};
+        const id_sh2 = [_]usize{ M, tk };
+        const ids = try allocSentinel(&arena, if (eff_tk) &id_sh2 else &id_sh1, .int32, 0x5A);
+        const lps: ?qs.Tensor = if (eff_tk) try allocSentinel(&arena, &id_sh2, .float32, 0x5A) else null;
+
+        fillF16Rand(xr, 730, 0.5);
+        fillU8Rand(q2, 731);
+        fillPosF16Rand(s2, 732, 0.05);
+        fillF16Rand(b2, 733, 0.05);
+        fillI8Rand(wq, 734);
+        fillPosF32Rand(ws, 735, 0.05);
+        // Row 0 & Row 3 finite; Row 1 NaN; Row 2 +Inf
+        const xr_u16 = xr.hostSlice(u16).?;
+        xr_u16[1 * K] = f16_qnan;
+        xr_u16[2 * K] = f16_pinf;
+
+        const s15_cfg: rules.LmhSettings = .{ .q2_wide_nax_smallm = true, .q2_pass2_greedy_k = c.greedy_k };
+        try runOne(&ctx, struct {
+            fn f(enc: *qs.Encoder, cx: *qs.Context, s15: pd.LmhS15Spec, s17: pd.LmhS17Spec, cfg_s: rules.LmhSettings, xr_: qs.Tensor, q2_: qs.Tensor, s2_: qs.Tensor, b2_: qs.Tensor, mk_: qs.Tensor, wq_: qs.Tensor, ws_: qs.Tensor, ov_: qs.Tensor, oi_: qs.Tensor, om_: ?qs.Tensor, os_: ?qs.Tensor, ids_: qs.Tensor, lps_: ?qs.Tensor) !void {
+                _ = try pd.encodeLmhS15WithSettings(cx.dev, &cx.pipelines, enc, s15, cfg_s, xr_, q2_, s2_, b2_, mk_, ov_, oi_, om_, os_);
+                enc.memoryBarrierBuffers();
+                _ = try pd.encodeLmhS17WithSettings(cx.dev, &cx.pipelines, enc, s17, cfg_s, xr_, wq_, ws_, ov_, oi_, om_, os_, ids_, lps_);
+            }
+        }.f, .{
+            &ctx,
+            pd.LmhS15Spec{ .vocab = V, .top_k_p1 = 4, .need_lse = c.need_lse },
+            pd.LmhS17Spec{ .vocab = V, .top_k_p1 = 4, .top_k = if (eff_tk) tk else 1, .need_lse = c.need_lse, .return_topk = c.ret_tk },
+            s15_cfg,
+            xr, q2, s2, b2, mk, wq, ws, ov, oi, om, os, ids, lps,
+        });
+
+        const ids_s = ids.hostSlice(i32).?;
+        if (eff_tk) {
+            const lps_s = lps.?.hostSlice(f32).?;
+            // Rows 0 & 3: finite valid tokens
+            try std.testing.expect(ids_s[0] >= 0 and ids_s[0] < @as(i32, @intCast(V)));
+            try std.testing.expect(std.math.isFinite(lps_s[0]));
+            try std.testing.expect(ids_s[3 * tk] >= 0 and ids_s[3 * tk] < @as(i32, @intCast(V)));
+            try std.testing.expect(std.math.isFinite(lps_s[3 * tk]));
+            // Rows 1 (NaN) & 2 (+Inf): all top-K slots poisoned to VOCAB / NAN
+            for ([_]usize{ 1, 2 }) |bad_m| {
+                for (0..tk) |r| {
+                    try std.testing.expectEqual(@as(i32, @intCast(V)), ids_s[bad_m * tk + r]);
+                    try std.testing.expect(std.math.isNan(lps_s[bad_m * tk + r]));
+                }
+            }
+        } else {
+            try std.testing.expect(ids_s[0] >= 0 and ids_s[0] < @as(i32, @intCast(V)));
+            try std.testing.expectEqual(@as(i32, @intCast(V)), ids_s[1]);
+            try std.testing.expectEqual(@as(i32, @intCast(V)), ids_s[2]);
+            try std.testing.expect(ids_s[3] >= 0 and ids_s[3] < @as(i32, @intCast(V)));
+        }
+    }
+}
+
+// =============================================================================
+// Test 6: Standard `-Dmicrobench` Speed Gate (12 real shipped Qwen4 & DeepSeek V4.1 rows)
+// =============================================================================
+test "gpu-f5b-abba: 6. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSeek V4.1 LM-head rows)" {
     try harness.initSpeedGate();
     errdefer harness.unwindSpeedGate();
     const alloc = std.testing.allocator;
@@ -809,17 +989,18 @@ test "gpu-f5b-abba: 5. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSe
 
     var gate: harness.SpeedGate = .{};
     const cfg: harness.GateConfig = .{};
+    const cfg_noisy: harness.GateConfig = .{ .rounds = 15, .max_noise_retries = 4 };
     const V_Q4: u32 = 248320;
     const K_Q4: u32 = 2048;
 
     // Rows 1-6: STEP 15 NAX (`smallm_bn64` M=8, `bn128` M=32, `m128_bn64` M=128 x `{nolse, lse}`)
-    for ([_]struct { label: []const u8, m: u32, bn: u32, need_lse: bool, macro: []const u8, settings: rules.LmhSettings, seed: u64 }{
-        .{ .label = "01_s15_nax_smallm_bn64_nolse_m8_v248320", .m = 8, .bn = 64, .need_lse = false, .macro = "Q2_WIDE_NAX_SMALLM", .settings = .{ .q2_wide_nax_smallm = true }, .seed = 9000 },
-        .{ .label = "02_s15_nax_smallm_bn64_lse_m8_v248320", .m = 8, .bn = 64, .need_lse = true, .macro = "Q2_WIDE_NAX_SMALLM", .settings = .{ .q2_wide_nax_smallm = true }, .seed = 9010 },
-        .{ .label = "03_s15_nax_bn128_nolse_m32_v248320", .m = 32, .bn = 128, .need_lse = false, .macro = "Q2_WIDE_NAX", .settings = .{ .q2_wide_nax = true }, .seed = 9020 },
-        .{ .label = "04_s15_nax_bn128_lse_m32_v248320", .m = 32, .bn = 128, .need_lse = true, .macro = "Q2_WIDE_NAX", .settings = .{ .q2_wide_nax = true }, .seed = 9030 },
-        .{ .label = "05_s15_nax_m128_bn64_nolse_m128_v248320", .m = 128, .bn = 64, .need_lse = false, .macro = "Q2_WIDE_NAX_M128_BN64", .settings = .{ .q2_wide_nax_m128_bn64 = true }, .seed = 9040 },
-        .{ .label = "06_s15_nax_m128_bn64_lse_m128_v248320", .m = 128, .bn = 64, .need_lse = true, .macro = "Q2_WIDE_NAX_M128_BN64", .settings = .{ .q2_wide_nax_m128_bn64 = true }, .seed = 9050 },
+    for ([_]struct { label: []const u8, m: u32, bn: u32, need_lse: bool, macro: []const u8, settings: rules.LmhSettings, seed: u64, noisy: bool }{
+        .{ .label = "01_s15_nax_smallm_bn64_nolse_m8_v248320", .m = 8, .bn = 64, .need_lse = false, .macro = "Q2_WIDE_NAX_SMALLM", .settings = .{ .q2_wide_nax_smallm = true }, .seed = 9000, .noisy = true },
+        .{ .label = "02_s15_nax_smallm_bn64_lse_m8_v248320", .m = 8, .bn = 64, .need_lse = true, .macro = "Q2_WIDE_NAX_SMALLM", .settings = .{ .q2_wide_nax_smallm = true }, .seed = 9010, .noisy = true },
+        .{ .label = "03_s15_nax_bn128_nolse_m32_v248320", .m = 32, .bn = 128, .need_lse = false, .macro = "Q2_WIDE_NAX", .settings = .{ .q2_wide_nax = true }, .seed = 9020, .noisy = false },
+        .{ .label = "04_s15_nax_bn128_lse_m32_v248320", .m = 32, .bn = 128, .need_lse = true, .macro = "Q2_WIDE_NAX", .settings = .{ .q2_wide_nax = true }, .seed = 9030, .noisy = false },
+        .{ .label = "05_s15_nax_m128_bn64_nolse_m128_v248320", .m = 128, .bn = 64, .need_lse = false, .macro = "Q2_WIDE_NAX_M128_BN64", .settings = .{ .q2_wide_nax_m128_bn64 = true }, .seed = 9040, .noisy = false },
+        .{ .label = "06_s15_nax_m128_bn64_lse_m128_v248320", .m = 128, .bn = 64, .need_lse = true, .macro = "Q2_WIDE_NAX_M128_BN64", .settings = .{ .q2_wide_nax_m128_bn64 = true }, .seed = 9050, .noisy = false },
     }) |row| {
         try arena.reset();
         const ntgs = ceilDiv(V_Q4, row.bn);
@@ -872,14 +1053,14 @@ test "gpu-f5b-abba: 5. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSe
             fn f(a: Ctx, enc: *qs.Encoder) !void {
                 _ = try pd.encodeLmhS15WithSettings(a.ctx.dev, &a.ctx.pipelines, enc, a.sp, a.settings, a.xr, a.q2, a.s2, a.b2, a.mk, a.ov, a.oi, a.om, a.os);
             }
-        }.f, if (row.need_lse) &pbufs4 else &pbufs2, cfg);
+        }.f, if (row.need_lse) &pbufs4 else &pbufs2, if (row.noisy) cfg_noisy else cfg);
     }
 
     // Rows 7-9: STEP 15 SIMT GEMV (Qwen4 `M=1` & `M=3` `K=2048` + DeepSeek V4.1 `M=8` `K=5120, V=129280, f32`)
-    for ([_]struct { label: []const u8, m: u32, k: u32, v: u32, out_dt: pd.OutLogitDType, seed: u64 }{
-        .{ .label = "07_s15_gemv_tm1_nolse_m1_k2048_v248320", .m = 1, .k = 2048, .v = 248320, .out_dt = .bfloat16, .seed = 9060 },
-        .{ .label = "08_s15_gemv_tm8_nolse_m3_k2048_v248320", .m = 3, .k = 2048, .v = 248320, .out_dt = .bfloat16, .seed = 9070 },
-        .{ .label = "09_s15_gemv_tm8_nolse_m8_k5120_v129280_ds41", .m = 8, .k = 5120, .v = 129280, .out_dt = .float32, .seed = 9080 },
+    for ([_]struct { label: []const u8, m: u32, k: u32, v: u32, out_dt: pd.OutLogitDType, seed: u64, noisy: bool }{
+        .{ .label = "07_s15_gemv_tm1_nolse_m1_k2048_v248320", .m = 1, .k = 2048, .v = 248320, .out_dt = .bfloat16, .seed = 9060, .noisy = false },
+        .{ .label = "08_s15_gemv_tm8_nolse_m3_k2048_v248320", .m = 3, .k = 2048, .v = 248320, .out_dt = .bfloat16, .seed = 9070, .noisy = false },
+        .{ .label = "09_s15_gemv_tm8_nolse_m8_k5120_v129280_ds41", .m = 8, .k = 5120, .v = 129280, .out_dt = .float32, .seed = 9080, .noisy = true },
     }) |row| {
         try arena.reset();
         const ntgs = ceilDiv(row.v, 128);
@@ -927,7 +1108,7 @@ test "gpu-f5b-abba: 5. Speed gate vs v1 (-Dmicrobench, 12 shipped Qwen4 & DeepSe
             fn f(a: Ctx, enc: *qs.Encoder) !void {
                 _ = try pd.encodeLmhS15WithSettings(a.ctx.dev, &a.ctx.pipelines, enc, a.sp, a.settings, a.xr, a.q2, a.s2, a.b2, a.mk, a.ov, a.oi, null, null);
             }
-        }.f, &.{ harness.parityBuffer("ov", ov), harness.parityBuffer("oi", oi) }, cfg);
+        }.f, &.{ harness.parityBuffer("ov", ov), harness.parityBuffer("oi", oi) }, if (row.noisy) cfg_noisy else cfg);
     }
 
     // Rows 10-12: STEP 17 f16 rerank (Qwen4 `greedy k=16 M=8`, `topk_nolse M=32 tk=16`, `topk_lse M=8 tk=16`)
