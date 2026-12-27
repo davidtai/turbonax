@@ -107,7 +107,7 @@ pub fn quantGroupF(v: []const f32, q: []i8) f32 {
 // ── quantized operands ──
 
 /// Which operand a quantizer serves: the activations x [M, K] or the weights w [N, K] (rows = output columns).
-pub const Side = enum { x, w };
+pub const Side = hint8_format.Side;
 
 /// One quantized operand, in the kernels' layouts (file comment).
 pub const Quant = struct {
