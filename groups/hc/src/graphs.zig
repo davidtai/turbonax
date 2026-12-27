@@ -717,7 +717,7 @@ fn makeHcSiluQuantGraph(comptime id: []const u8, comptime with_inj: bool) tree.G
                 METAL_ONLY_BACKEND,
                 .{ .in = &loader_node, .store = &store_node },
                 makeMapSlots(&TILES_SILU_QUANT, VT_F16, VT_I8),
-            ),
+            ).withFnConstParams(&.{"sk_cnt"}),
         },
     };
 }

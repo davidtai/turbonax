@@ -327,7 +327,7 @@ pub const graph_qsa_prep_idx_q_bf16: tree.Graph = .{
             METAL_ONLY_BACKEND,
             .{ .in = &node_qsa_idx_q_slice_loader, .store = &node_qsa_idx_q_transpose_store },
             MAP_SLOTS_QSA,
-        ),
+        ).withFnConstParams(&.{ "rope_dims", "use_offset", "qk_s1", "qk_s2", "pos_s0" }),
     },
 };
 
@@ -838,7 +838,7 @@ fn makeSelectGraph(
                 METAL_ONLY_BACKEND,
                 .{ .in = loader, .store = &node_qsa_select_id_store },
                 MAP_SLOTS_QSA,
-            ),
+            ).withFnConstParams(&.{"ratio"}),
         },
     };
 }
