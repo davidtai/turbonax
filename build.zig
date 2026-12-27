@@ -1580,6 +1580,18 @@ pub fn build(b: *std.Build) void {
     run_dflash2_kgdag_gpu.has_side_effects = true;
     gpu_dflash2_kgdag_gate_step.dependOn(&run_dflash2_kgdag_gpu.step);
 
+    const dflash2_selector_abba_test = addStrictTest(b, .{
+        .name = "turbonax-dflash2-selector-gate",
+        .root_module = pr15_gate_mod,
+        .filters = &.{"gpu-dflash2-selector-abba:"},
+    });
+    const gpu_dflash2_selector_compile_step = b.step("gpu-dflash2-selector-compile", "Compile 7-row DFlash2 selector (L117 edges_probs + L174 sampled_select) GPU speed gate");
+    gpu_dflash2_selector_compile_step.dependOn(&b.addInstallArtifact(dflash2_selector_abba_test, .{}).step);
+    const gpu_dflash2_selector_gate_step = b.step("gpu-dflash2-selector-gate", "Run 7-row DFlash2 selector M5 Ultra speed gate + OOB bound checks");
+    const run_dflash2_selector_gpu = b.addRunArtifact(dflash2_selector_abba_test);
+    run_dflash2_selector_gpu.has_side_effects = true;
+    gpu_dflash2_selector_gate_step.dependOn(&run_dflash2_selector_gpu.step);
+
     // Wave 11 Hybrid Hot/Cold BF16 NAX HINT4L MoE GPU parity & A/B/B/A gate (`1 <= M <= 511`, `T_HOT=4`)
     const hybrid_moe_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_hint4l_moe_hybrid_gate.zig"),

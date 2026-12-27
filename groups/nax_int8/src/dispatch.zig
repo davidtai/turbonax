@@ -78,7 +78,7 @@ fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;
 }
 
-fn bufSlot(comptime root: fusion.tree.Root, comptime name: []const u8) u32 {
+pub fn bufSlot(comptime root: fusion.tree.Root, comptime name: []const u8) u32 {
     return comptime blk: {
         const abi = fusion.params.deriveRootAbiLayout(root, .metal);
         for (abi.buffers) |b| {
@@ -88,7 +88,7 @@ fn bufSlot(comptime root: fusion.tree.Root, comptime name: []const u8) u32 {
     };
 }
 
-fn paramsSlot(comptime root: fusion.tree.Root) u32 {
+pub fn paramsSlot(comptime root: fusion.tree.Root) u32 {
     return comptime fusion.params.deriveRootAbiLayout(root, .metal).params_buffer_index;
 }
 
