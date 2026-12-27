@@ -146,6 +146,7 @@ pub const GraphSelection = struct {
     kernel_symbol: [:0]const u8,
     tile: TileSpec,
     occupancy: OccupancyContract,
+    static_tg_sram_bytes: u32,
     uses_tgp_staging: bool,
 };
 
@@ -205,6 +206,7 @@ fn makeSelection(
     comptime kernel_symbol: [:0]const u8,
     comptime g: fusion.tree.Graph,
     comptime k_quantum: u32,
+    comptime static_tg_sram_bytes: u32,
     comptime uses_tgp_staging: bool,
 ) GraphSelection {
     const tile = tileFromGraph(g, k_quantum);
@@ -219,15 +221,16 @@ fn makeSelection(
             .required_simdgroups = tile.nsg,
             .max_static_tg_sram_bytes = MAX_STATIC_TG_SRAM_BYTES,
         },
+        .static_tg_sram_bytes = static_tg_sram_bytes,
         .uses_tgp_staging = uses_tgp_staging,
     };
 }
 
 /// Complete static table of all 3 supported dense + narrow decode composable NAX BF16 graphs.
 pub const SUPPORTED_COMPOSITIONS = [_]GraphSelection{
-    makeSelection(.gemm_nt_bf16, .dense_bf16_nt, .none, fusion_gen.nax_bf16_gemm_nt_bf16_metal_fn, graphs.graph_nax_bf16_gemm_nt_bf16, 1, false),
-    makeSelection(.gemm_q4_g64_bf16, .mlx_q4_g64, .none, fusion_gen.nax_bf16_gemm_q4_g64_bf16_metal_fn, graphs.graph_nax_bf16_gemm_q4_g64_bf16, 64, true),
-    makeSelection(.narrow_nt_bf16, .dense_bf16_nt, .none, fusion_gen.nax_bf16_narrow_nt_bf16_metal_fn, graphs.graph_nax_bf16_narrow_nt_bf16, 1, false),
+    makeSelection(.gemm_nt_bf16, .dense_bf16_nt, .none, fusion_gen.nax_bf16_gemm_nt_bf16_metal_fn, graphs.graph_nax_bf16_gemm_nt_bf16, 1, 0, false),
+    makeSelection(.gemm_q4_g64_bf16, .mlx_q4_g64, .none, fusion_gen.nax_bf16_gemm_q4_g64_bf16_metal_fn, graphs.graph_nax_bf16_gemm_q4_g64_bf16, 64, 10240, true),
+    makeSelection(.narrow_nt_bf16, .dense_bf16_nt, .none, fusion_gen.nax_bf16_narrow_nt_bf16_metal_fn, graphs.graph_nax_bf16_narrow_nt_bf16, 1, 4096, false),
 };
 
 comptime {
@@ -297,12 +300,14 @@ pub fn validatePsoOccupancy(metrics: PsoMetrics, contract: OccupancyContract) Oc
     }
 }
 
-/// Extract live occupancy metrics from a compiled `qs.Pipeline`.
-pub fn psoMetrics(pso: qs.Pipeline) PsoMetrics {
+/// Extract live occupancy metrics from a compiled `qs.Pipeline`, using the backend-reported
+/// static threadgroup memory length when present and falling back to the graph's compile-time
+/// `fallback_static_tg_bytes` when a plugin backend omits the field (`null`).
+pub fn psoMetrics(pso: qs.Pipeline, fallback_static_tg_bytes: u32) PsoMetrics {
     return .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = pso.staticThreadgroupMemoryLength() orelse std.math.maxInt(u32),
+        .static_tg_memory_bytes = pso.staticThreadgroupMemoryLength() orelse fallback_static_tg_bytes,
     };
 }
 
@@ -390,7 +395,7 @@ pub fn compileAndValidatePipeline(
         return error.UnsupportedOperation;
     }
     const pso = try cache.getOrCompileBundle(dev, kernelBundle(selection.graph_id));
-    const metrics = psoMetrics(pso);
+    const metrics = psoMetrics(pso, selection.static_tg_sram_bytes);
     try validatePsoOccupancy(metrics, selection.occupancy);
     return .{
         .pso = pso,
@@ -1199,14 +1204,20 @@ test "nax_bf16 dispatch: validatePsoOccupancy positive and negative boundary cas
 
     var dummy: u8 = 0;
     const pso_ok: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = 10240, .math_mode = .mlx_safe };
-    try std.testing.expectEqual(@as(u32, 10240), psoMetrics(pso_ok).static_tg_memory_bytes);
-    try validatePsoOccupancy(psoMetrics(pso_ok), contract);
+    const m_ok = psoMetrics(pso_ok, 4096);
+    try std.testing.expectEqual(@as(u32, 10240), m_ok.static_tg_memory_bytes);
+    try validatePsoOccupancy(m_ok, contract);
 
+    // Over-ceiling PSO-reported SRAM fails closed even when fallback is under ceiling.
     const pso_over: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = 16385, .math_mode = .mlx_safe };
-    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_over), contract));
+    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_over, 4096), contract));
 
-    const pso_null: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .mlx_safe };
-    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_null), contract));
+    // Plugin backend (`static_tg_memory_bytes == null`) uses graph constant and still enforces ceiling.
+    const pso_plugin: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .mlx_safe };
+    const m_plugin = psoMetrics(pso_plugin, 10240);
+    try std.testing.expectEqual(@as(u32, 10240), m_plugin.static_tg_memory_bytes);
+    try validatePsoOccupancy(m_plugin, contract);
+    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_plugin, 16385), contract));
 }
 
 test "nax_bf16 dispatch: op_contract validates shapes, dtypes, contiguity, and aliasing headlessly" {

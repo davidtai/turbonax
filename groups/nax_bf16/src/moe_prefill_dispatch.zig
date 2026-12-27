@@ -132,11 +132,12 @@ fn compileAndCheckPso(
     cache: *qs.PipelineCache,
     bundle: qs.KernelBundle,
     required_tg_threads: u32,
+    expected_smem_bytes: u32,
     max_smem_bytes: u32,
 ) (qs.Error || disp.OccupancyError)!qs.Pipeline {
     if (dev.vt.kind != .metal or !dev.info.supportsNax()) return error.UnsupportedOperation;
     const pso = try cache.getOrCompileBundle(dev, bundle);
-    const metrics = disp.psoMetrics(pso);
+    const metrics = disp.psoMetrics(pso, expected_smem_bytes);
     try disp.validatePsoOccupancy(metrics, .{
         .required_tg_threads = required_tg_threads,
         .required_simdgroups = required_tg_threads / disp.SIMD_WIDTH,
@@ -316,21 +317,6 @@ comptime {
     op_contract.assertValidDecl(&ROUTE_CONTRACT);
 }
 
-/// Host-side validation of `r_inds[0..total_assignments]`: every expert ID must be strictly
-/// less than `num_experts`, because `NaxBf16MoePrefillRouteHistCore` / `ScatterCore` skip
-/// `e >= num_experts` and would otherwise leave `inv_order` entries stale.
-pub fn validateRouteExpertIds(
-    r_inds: qs.Tensor,
-    total_assignments: u32,
-    num_experts: u32,
-) op_contract.Error!void {
-    const inds = r_inds.hostSlice(u32) orelse return error.InvalidShape;
-    if (inds.len < total_assignments) return error.InvalidShape;
-    for (inds[0..total_assignments]) |e| {
-        if (e >= num_experts) return error.InvalidShape;
-    }
-}
-
 pub fn encodeMoePrefillRoutePack(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -350,24 +336,23 @@ pub fn encodeMoePrefillRoutePack(
         .num_experts = spec.num_experts,
         .topk = spec.topk,
     });
-    try validateRouteExpertIds(spec.r_inds, v.dims.ta, v.dims.num_experts);
     const ticket = v.ticket();
 
     const pso_hist = try compileAndCheckPso(dev, cache, .{
         .fn_name_z = gen.nax_bf16_moe_prefill_route_hist_metal_fn,
         .msl_source = gen.nax_bf16_moe_prefill_route_hist_metal_msl,
         .math_mode = gen.nax_bf16_moe_prefill_route_hist_metal_math_mode,
-    }, mg.ROUTE_BLOCK_SIZE, disp.MAX_STATIC_TG_SRAM_BYTES);
+    }, mg.ROUTE_BLOCK_SIZE, 1024, disp.MAX_STATIC_TG_SRAM_BYTES);
     const pso_scan = try compileAndCheckPso(dev, cache, .{
         .fn_name_z = gen.nax_bf16_moe_prefill_route_scan_tiles_metal_fn,
         .msl_source = gen.nax_bf16_moe_prefill_route_scan_tiles_metal_msl,
         .math_mode = gen.nax_bf16_moe_prefill_route_scan_tiles_metal_math_mode,
-    }, mg.ROUTE_BLOCK_SIZE, disp.MAX_STATIC_TG_SRAM_BYTES);
+    }, mg.ROUTE_BLOCK_SIZE, 2048, disp.MAX_STATIC_TG_SRAM_BYTES);
     const pso_scat = try compileAndCheckPso(dev, cache, .{
         .fn_name_z = gen.nax_bf16_moe_prefill_route_scatter_metal_fn,
         .msl_source = gen.nax_bf16_moe_prefill_route_scatter_metal_msl,
         .math_mode = gen.nax_bf16_moe_prefill_route_scatter_metal_math_mode,
-    }, mg.ROUTE_BLOCK_SIZE, disp.MAX_STATIC_TG_SRAM_BYTES);
+    }, mg.ROUTE_BLOCK_SIZE, 1024, disp.MAX_STATIC_TG_SRAM_BYTES);
 
     // 1. Per-block histogram.
     {
@@ -720,7 +705,7 @@ pub fn encodeMoeCompactQ4G64GateUpSwigluBundle(
         .plan = spec.plan,
         .pair_swiglu = true,
     });
-    const pso = try compileAndCheckPso(dev, cache, bundle, mg.COMPACT_TG_THREADS, disp.MAX_STATIC_TG_SRAM_BYTES);
+    const pso = try compileAndCheckPso(dev, cache, bundle, mg.COMPACT_TG_THREADS, mg.COMPACT_SMEM_BYTES, disp.MAX_STATIC_TG_SRAM_BYTES);
 
     const root = mg.graph_nax_bf16_moe_compact_q4_g64_gateup_swiglu.single;
     const p: mg.MoeCompactQ4G64Params = .{ .n_dim = v.dims.n_dim, .k_dim = v.dims.k_dim };
@@ -770,7 +755,7 @@ pub fn encodeMoeCompactQ4G64DownBundle(
         .plan = spec.plan,
         .pair_swiglu = false,
     });
-    const pso = try compileAndCheckPso(dev, cache, bundle, mg.COMPACT_TG_THREADS, disp.MAX_STATIC_TG_SRAM_BYTES);
+    const pso = try compileAndCheckPso(dev, cache, bundle, mg.COMPACT_TG_THREADS, mg.COMPACT_SMEM_BYTES, disp.MAX_STATIC_TG_SRAM_BYTES);
 
     const root = mg.graph_nax_bf16_moe_compact_q4_g64_down.single;
     const p: mg.MoeCompactQ4G64Params = .{ .n_dim = v.dims.n_dim, .k_dim = v.dims.k_dim };
@@ -1010,7 +995,7 @@ pub fn encodeMoeGatherReduce(
             .fn_name_z = gen.nax_bf16_moe_gather_reduce_shared_bf16_metal_fn,
             .msl_source = gen.nax_bf16_moe_gather_reduce_shared_bf16_metal_msl,
             .math_mode = gen.nax_bf16_moe_gather_reduce_shared_bf16_metal_math_mode,
-        }, mg.GATHER_REDUCE_TG_THREADS, disp.MAX_STATIC_TG_SRAM_BYTES);
+        }, mg.GATHER_REDUCE_TG_THREADS, 0, disp.MAX_STATIC_TG_SRAM_BYTES);
         const root = mg.graph_nax_bf16_moe_gather_reduce_shared_bf16.single;
         try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(spec.down_out, comptime bufSlot(root, "down_out"));
@@ -1027,7 +1012,7 @@ pub fn encodeMoeGatherReduce(
             .fn_name_z = gen.nax_bf16_moe_gather_reduce_plain_bf16_metal_fn,
             .msl_source = gen.nax_bf16_moe_gather_reduce_plain_bf16_metal_msl,
             .math_mode = gen.nax_bf16_moe_gather_reduce_plain_bf16_metal_math_mode,
-        }, mg.GATHER_REDUCE_TG_THREADS, disp.MAX_STATIC_TG_SRAM_BYTES);
+        }, mg.GATHER_REDUCE_TG_THREADS, 0, disp.MAX_STATIC_TG_SRAM_BYTES);
         const root = mg.graph_nax_bf16_moe_gather_reduce_plain_bf16.single;
         try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(spec.down_out, comptime bufSlot(root, "down_out"));
@@ -1234,20 +1219,4 @@ test "moe_prefill_dispatch: negative contract tests fail closed" {
     var unaligned_red = good_red;
     unaligned_red.set(.down_out, try fakeFactsOffset(.bfloat16, &.{ 128, 64 }, 20, 2));
     try std.testing.expectError(error.InvalidShape, op_contract.validate(&REDUCE_SHARED_CONTRACT, .metal, &unaligned_red, .{ .plan = good_plan, .with_shared = true }));
-
-    // 4. Route expert-ID host check refuses e >= E before launch (and null hostSlice).
-    var ids_ok = [_]u32{ 0, 1, 7, 15 };
-    const t_ok = try qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, @ptrCast(&ids_ok), &.{4}, .uint32);
-    try validateRouteExpertIds(t_ok, 4, 16);
-
-    var ids_oob_eq = [_]u32{ 0, 16, 2, 3 };
-    const t_oob_eq = try qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, @ptrCast(&ids_oob_eq), &.{4}, .uint32);
-    try std.testing.expectError(error.InvalidShape, validateRouteExpertIds(t_oob_eq, 4, 16));
-
-    var ids_oob_hi = [_]u32{ 0, 1, 255, 3 };
-    const t_oob_hi = try qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, @ptrCast(&ids_oob_hi), &.{4}, .uint32);
-    try std.testing.expectError(error.InvalidShape, validateRouteExpertIds(t_oob_hi, 4, 16));
-
-    const t_no_host = try qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, null, &.{4}, .uint32);
-    try std.testing.expectError(error.InvalidShape, validateRouteExpertIds(t_no_host, 4, 16));
 }

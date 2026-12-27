@@ -519,8 +519,114 @@ fn fillDeterministicBf16(dst: []u16, seed: u64) void {
     }
 }
 
-test "gpu-generic-gemv-parity: all 6 generic_graphs mlx_safe kernels keep exact bits vs fast and report real TG SRAM" {
-    // Comptime check: all 6 graphs that moved from fast -> mlx_safe must compile as .mlx_safe.
+fn isBf16NonFinite(bits: u16) bool {
+    return (bits & 0x7F80) == 0x7F80;
+}
+
+const FastProbeRoute = enum(u8) { metal = 0 };
+const FastGemmI8Arg = enum(u8) { x_in, w_q, x_s, w_s, y_out };
+const FastGemmH4Arg = enum(u8) { x_in, w_packed, mscales, x_s, w_s, y_out };
+const FastGemvH4Arg = enum(u8) { x_in, w_packed, mscales, w_s, y_out };
+const FastMoeI8Arg = enum(u8) { expert_offsets, token_indices, x_in, w_q, x_s, w_s, y_out };
+const FastMoeH4Arg = enum(u8) { expert_offsets, token_indices, x_in, w_packed, mscales, x_s, w_s, y_out };
+
+fn factsCountElems(f: qs.op_contract.ArgFacts) u64 {
+    var n: u64 = 1;
+    for (0..f.ndim) |i| n *= @as(u64, @intCast(f.shape[i]));
+    return n;
+}
+
+fn makeFastProbeContract(comptime ArgT: type, comptime syms: []const [:0]const u8, comptime y_arg: ArgT) qs.op_contract.OpContract(ArgT, FastProbeRoute, void, void) {
+    @setEvalBranchQuota(20000);
+    const probe_dtypes = qs.op_contract.DTypeSet.fromSlice(&.{ .int8, .uint8, .uint32, .uint64, .float32, .bfloat16 });
+    var args: std.enums.EnumArray(ArgT, qs.op_contract.ArgContract(FastProbeRoute)) = undefined;
+    inline for (std.enums.values(ArgT)) |tag| {
+        args.set(tag, .{
+            .role = if (tag == y_arg) .buffer_wo else .buffer_ro,
+            .required = true,
+            .rank = qs.op_contract.Rank.range(1, 3),
+            .dtypes = probe_dtypes,
+            .dtype_as = null,
+            .layout = .init(.{ .metal = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        });
+    }
+    const DimsFn = struct {
+        fn check(facts: *const qs.op_contract.Facts(ArgT), _: void) qs.op_contract.Error!qs.op_contract.Need(ArgT, void) {
+            var elems = std.enums.EnumArray(ArgT, u64).initFill(0);
+            inline for (std.enums.values(ArgT)) |tag| {
+                const af = facts.get(tag) orelse return error.InvalidShape;
+                elems.set(tag, factsCountElems(af));
+            }
+            return .{ .dims = {}, .elems = elems };
+        }
+    };
+    return .{
+        .args = args,
+        .kernels = .init(.{ .metal = syms }),
+        .dims = DimsFn.check,
+    };
+}
+
+const FAST_GEMM_I8_CONTRACT = makeFastProbeContract(FastGemmI8Arg, &.{
+    fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_fn,
+    fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_fn,
+}, .y_out);
+const FAST_GEMM_H4_CONTRACT = makeFastProbeContract(FastGemmH4Arg, &.{fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_fn}, .y_out);
+const FAST_GEMV_H4_CONTRACT = makeFastProbeContract(FastGemvH4Arg, &.{fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_fn}, .y_out);
+const FAST_MOE_I8_CONTRACT = makeFastProbeContract(FastMoeI8Arg, &.{fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_fn}, .y_out);
+const FAST_MOE_H4_CONTRACT = makeFastProbeContract(FastMoeH4Arg, &.{fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_fn}, .y_out);
+
+fn compareSafeVsFastRows(
+    label: []const u8,
+    safe_u16: []const u16,
+    fast_u16: []const u16,
+    m_rows: u32,
+    n_cols: u32,
+    first_nonfinite_row: u32,
+) !void {
+    try std.testing.expectEqual(@as(usize, m_rows) * @as(usize, n_cols), safe_u16.len);
+    try std.testing.expectEqual(safe_u16.len, fast_u16.len);
+
+    // Every finite row (normal + canceling sums) MUST have 0 differing bits between .fast and .mlx_safe.
+    for (0..first_nonfinite_row) |r| {
+        const base = r * n_cols;
+        for (0..n_cols) |c| {
+            const sv = safe_u16[base + c];
+            const fv = fast_u16[base + c];
+            if (sv != fv) {
+                std.debug.print("  [FAIL {s}] finite row={d} col={d}: mlx_safe=0x{x:0>4} fast=0x{x:0>4}\n", .{ label, r, c, sv, fv });
+                return error.TestExpectedEqual;
+            }
+            try std.testing.expect(!isBf16NonFinite(sv));
+        }
+    }
+
+    // Non-finite rows (NaN, +Inf, -Inf): record exact differences and non-finite propagation counts.
+    var nf_safe_nonfin: usize = 0;
+    var nf_fast_nonfin: usize = 0;
+    var nf_diffs: usize = 0;
+    const nf_total: usize = @as(usize, m_rows - first_nonfinite_row) * @as(usize, n_cols);
+    for (first_nonfinite_row..m_rows) |r| {
+        const base = r * n_cols;
+        for (0..n_cols) |c| {
+            const sv = safe_u16[base + c];
+            const fv = fast_u16[base + c];
+            if (isBf16NonFinite(sv)) nf_safe_nonfin += 1;
+            if (isBf16NonFinite(fv)) nf_fast_nonfin += 1;
+            if (sv != fv) nf_diffs += 1;
+        }
+    }
+    // Under mlx_safe every element of the NaN / +Inf / -Inf rows must stay non-finite.
+    try std.testing.expectEqual(nf_total, nf_safe_nonfin);
+    std.debug.print(
+        "  [MLX-SAFE vs FAST] {s}: finite={d}x{d} 0-ULP (0 diffs), nonfinite_rows={d}x{d} (mlx_safe_nf={d}/{d}, fast_nf={d}/{d}, bit_diffs={d})\n",
+        .{ label, first_nonfinite_row, n_cols, m_rows - first_nonfinite_row, n_cols, nf_safe_nonfin, nf_total, nf_fast_nonfin, nf_total, nf_diffs },
+    );
+}
+
+test "gpu-generic-gemv-parity: all 6 generic_graphs mlx_safe vs fast on served shapes (finite, canceling, NaN, +/-Inf) + real TG SRAM" {
     comptime {
         if (fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_math_mode != .mlx_safe) @compileError("expected mlx_safe");
         if (fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode != .mlx_safe) @compileError("expected mlx_safe");
@@ -534,171 +640,382 @@ test "gpu-generic-gemv-parity: all 6 generic_graphs mlx_safe kernels keep exact 
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
-    var arena = try ctx.createArena(32 * 1024 * 1024);
+    var arena = try ctx.createArena(128 * 1024 * 1024);
     defer arena.deinit();
 
-    const M: u32 = 8;
-    const N: u32 = 128;
-    const K: u32 = 512;
-    const NB: u32 = K / 256;
-    const E: u32 = 2;
-    const TA: u32 = 8;
-
-    const xq = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-    const xs = try arena.allocTensor(&.{ @intCast(NB), @intCast(M) }, .float32);
-    const x_bf = try arena.allocTensor(&.{ 1, @intCast(K) }, .bfloat16);
-    const wq_d = try arena.allocTensor(&.{ @intCast(N), @intCast(K) }, .int8);
-    const ws_d = try arena.allocTensor(&.{ @intCast(NB), @intCast(N) }, .float32);
-    const wp_d = try arena.allocTensor(&.{ @intCast(N), @intCast(K / 2) }, .uint8);
-    const ms_d = try arena.allocTensor(&.{ @intCast(N), @intCast(NB) }, .uint64);
-    const y_safe = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-    const y_fast = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-    const y1_safe = try arena.allocTensor(&.{ 1, @intCast(N) }, .bfloat16);
-    const y1_fast = try arena.allocTensor(&.{ 1, @intCast(N) }, .bfloat16);
-
-    const offs = try arena.allocTensor(&.{@intCast(E + 1)}, .uint32);
-    const toks = try arena.allocTensor(&.{@intCast(TA)}, .uint32);
-    const wq_m = try arena.allocTensor(&.{ @intCast(E * N), @intCast(K) }, .int8);
-    const ws_m = try arena.allocTensor(&.{ @intCast(E), @intCast(NB), @intCast(N) }, .float32);
-    const wp_m = try arena.allocTensor(&.{ @intCast(E * N), @intCast(K / 2) }, .uint8);
-    const ms_m = try arena.allocTensor(&.{ @intCast(E * N), @intCast(NB) }, .uint64);
-    const ws_mh4 = try arena.allocTensor(&.{ @intCast(E), @intCast(NB), @intCast(N) }, .float32);
-    const ym_safe = try arena.allocTensor(&.{ @intCast(TA), @intCast(N) }, .bfloat16);
-    const ym_h4 = try arena.allocTensor(&.{ @intCast(TA), @intCast(N) }, .bfloat16);
-    const yh4_e0 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-    const yh4_e1 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-
-    fillDeterministicI8(xq.hostSlice(i8).?, 20101);
-    fillDeterministicPosF32(xs.hostSlice(f32).?, 20102);
-    fillDeterministicBf16(x_bf.hostSlice(u16).?, 20103);
-    fillDeterministicI8(wq_d.hostSlice(i8).?, 20104);
-    fillDeterministicPosF32(ws_d.hostSlice(f32).?, 20105);
-    fillDeterministicU8(wp_d.hostSlice(u8).?, 20106);
-    fillDeterministicU64(ms_d.hostSlice(u64).?, 20107);
-    fillDeterministicI8(wq_m.hostSlice(i8).?, 20108);
-    fillDeterministicPosF32(ws_m.hostSlice(f32).?, 20109);
-    fillDeterministicU8(wp_m.hostSlice(u8).?, 20110);
-    fillDeterministicU64(ms_m.hostSlice(u64).?, 20111);
-    fillDeterministicPosF32(ws_mh4.hostSlice(f32).?, 20112);
-    const off_s = offs.hostSlice(u32).?;
-    off_s[0] = 0;
-    off_s[1] = 5;
-    off_s[2] = TA;
-    for (toks.hostSlice(u32).?, 0..) |*t, i| t.* = @intCast((i * 3 + 1) % M);
-
-    // 1. nax_int8_gemm_i8_b256f_bf16 + nax_int8_narrow_m16_bn64_bf16: 0-ULP parity + real TG SRAM
+    // 1. Served dense_bm64 i8_b256f (GDN out_proj: M=64, N=2048, K=4096) — rows 0..58 finite random,
+    //    rows 59..60 canceling sums (+127/-127), row 61 NaN scale, row 62 +Inf scale, row 63 -Inf scale.
     {
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        const r_dense = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .dense_bm64, .{ .x_q = xq, .x_scales = xs }, .{ .i8_b256f = .{ .w_q = wq_d, .w_s = ws_d } }, .none, y_safe);
-        const r_narrow = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .narrow_m16_bn64, .{ .x_q = xq, .x_scales = xs }, .{ .i8_b256f = .{ .w_q = wq_d, .w_s = ws_d } }, .none, y_fast);
-        enc.end();
-        _ = try cb.commitAndWait();
-        try std.testing.expect(r_dense.metrics.static_tg_memory_bytes <= nax_int8.generic_dispatch.MAX_STATIC_TG_SRAM_BYTES);
-        try std.testing.expect(r_narrow.metrics.static_tg_memory_bytes <= nax_int8.generic_dispatch.MAX_STATIC_TG_SRAM_BYTES);
-        try std.testing.expectEqualSlices(u16, y_safe.hostSlice(u16).?, y_fast.hostSlice(u16).?);
-    }
+        const M: u32 = 64;
+        const N: u32 = 2048;
+        const K: u32 = 4096;
+        const NB: u32 = K / 256;
+        const xq = try arena.allocTensor(&.{ M, K }, .int8);
+        const xs = try arena.allocTensor(&.{ NB, M }, .float32);
+        const wq = try arena.allocTensor(&.{ N, K }, .int8);
+        const ws = try arena.allocTensor(&.{ NB, N }, .float32);
+        const y_safe = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        const y_fast = try arena.allocTensor(&.{ M, N }, .bfloat16);
 
-    // 2. nax_int8_gemm_hint4l_g16_bf16: mlx_safe + real TGP SRAM > 0 + deterministic repeat
-    var h4_gemm_sram: u32 = 0;
-    {
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        const r_h4 = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .dense_bm64, .{ .x_q = xq, .x_scales = xs }, .{ .hint4l_g16 = .{ .w_packed = wp_d, .mscales = ms_d, .w_s = ws_d } }, .none, y_safe);
-        enc.end();
-        _ = try cb.commitAndWait();
-        h4_gemm_sram = r_h4.metrics.static_tg_memory_bytes;
-        try std.testing.expect(h4_gemm_sram > 0);
-        try std.testing.expect(h4_gemm_sram <= nax_int8.generic_dispatch.MAX_STATIC_TG_SRAM_BYTES);
-
-        var cb2 = try ctx.beginCommandBuffer(false);
-        var enc2 = try cb2.beginCompute();
-        _ = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc2, .dense_bm64, .{ .x_q = xq, .x_scales = xs }, .{ .hint4l_g16 = .{ .w_packed = wp_d, .mscales = ms_d, .w_s = ws_d } }, .none, y_fast);
-        enc2.end();
-        _ = try cb2.commitAndWait();
-        try std.testing.expectEqualSlices(u16, y_safe.hostSlice(u16).?, y_fast.hostSlice(u16).?);
-    }
-
-    // 3. nax_int8_gemv_hint4l_g16_m1_bf16: mlx_safe runs cleanly and matches deterministic repeat
-    {
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        const r_g4 = try nax_int8.generic_dispatch.encodeGemv(ctx.dev, &ctx.pipelines, &enc, x_bf, .{ .hint4l_g16 = .{ .w_packed = wp_d, .mscales = ms_d, .w_s = ws_d } }, .none, y1_safe);
-        const r_g4b = try nax_int8.generic_dispatch.encodeGemv(ctx.dev, &ctx.pipelines, &enc, x_bf, .{ .hint4l_g16 = .{ .w_packed = wp_d, .mscales = ms_d, .w_s = ws_d } }, .none, y1_fast);
-        enc.end();
-        _ = try cb.commitAndWait();
-        try std.testing.expect(r_g4.metrics.static_tg_memory_bytes <= nax_int8.generic_dispatch.MAX_STATIC_TG_SRAM_BYTES);
-        try std.testing.expectEqual(r_g4.metrics.static_tg_memory_bytes, r_g4b.metrics.static_tg_memory_bytes);
-        try std.testing.expectEqualSlices(u16, y1_safe.hostSlice(u16).?, y1_fast.hostSlice(u16).?);
-    }
-
-    // 4. nax_int8_moe_i8_b256f_bf16 + nax_int8_moe_hint4l_g16_bf16: mlx_safe + real TGP SRAM > 0
-    //    + 0-ULP parity vs per-expert CPU oracle (i8) and per-expert dense GEMM (hint4l_g16)
-    {
-        // Per-expert dense hint4l_g16 views (aligned subviews of expert 0 and expert 1).
-        const wp_e0 = try wp_m.sliceDim0(0, N);
-        const wp_e1 = try wp_m.sliceDim0(N, N);
-        const ms_e0 = try ms_m.sliceDim0(0, N);
-        const ms_e1 = try ms_m.sliceDim0(N, N);
-        const ws_h4_e0 = try qs.Tensor.initContiguous(ws_mh4.mtlBuf(), ws_mh4.byteOffset(), ws_mh4.hostPtr(), &.{ @intCast(NB), @intCast(N) }, .float32);
-        const ws_h4_e1 = try qs.Tensor.initContiguous(ws_mh4.mtlBuf(), ws_mh4.byteOffset() + @as(usize, NB * N * 4), @ptrFromInt(@intFromPtr(ws_mh4.hostPtr().?) + @as(usize, NB * N * 4)), &.{ @intCast(NB), @intCast(N) }, .float32);
-
-        var cb = try ctx.beginCommandBuffer(false);
-        var enc = try cb.beginCompute();
-        const r_mi8 = try nax_int8.generic_dispatch.encodeMoe(
-            ctx.dev,
-            &ctx.pipelines,
-            &enc,
-            .{ .expert_offsets = offs, .token_indices = toks },
-            .{ .x_q = xq, .x_scales = xs },
-            .{ .i8_b256f = .{ .w_q = wq_m, .w_s = ws_m } },
-            .grouped_bf16,
-            ym_safe,
-            1,
-        );
-        const r_mh4 = try nax_int8.generic_dispatch.encodeMoe(
-            ctx.dev,
-            &ctx.pipelines,
-            &enc,
-            .{ .expert_offsets = offs, .token_indices = toks },
-            .{ .x_q = xq, .x_scales = xs },
-            .{ .hint4l_g16 = .{ .w_packed = wp_m, .mscales = ms_m, .w_s = ws_mh4 } },
-            .grouped_bf16,
-            ym_h4,
-            1,
-        );
-        _ = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .dense_bm64, .{ .x_q = xq, .x_scales = xs }, .{ .hint4l_g16 = .{ .w_packed = wp_e0, .mscales = ms_e0, .w_s = ws_h4_e0 } }, .none, yh4_e0);
-        _ = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .dense_bm64, .{ .x_q = xq, .x_scales = xs }, .{ .hint4l_g16 = .{ .w_packed = wp_e1, .mscales = ms_e1, .w_s = ws_h4_e1 } }, .none, yh4_e1);
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        try std.testing.expect(r_mi8.metrics.static_tg_memory_bytes > 0);
-        try std.testing.expect(r_mi8.metrics.static_tg_memory_bytes <= nax_int8.generic_dispatch.MAX_STATIC_TG_SRAM_BYTES);
-        try std.testing.expect(r_mh4.metrics.static_tg_memory_bytes > 0);
-        try std.testing.expect(r_mh4.metrics.static_tg_memory_bytes <= nax_int8.generic_dispatch.MAX_STATIC_TG_SRAM_BYTES);
-
-        // Verify nax_int8_moe_i8_b256f_bf16 matches exact CPU oracle row-by-row for both experts.
-        var y_exp0: [M * N]u16 = undefined;
-        var y_exp1: [M * N]u16 = undefined;
-        const wq_ms = wq_m.hostSlice(i8).?;
-        const ws_ms = ws_m.hostSlice(f32).?;
-        computeCpuDenseRef(&y_exp0, xq.hostSlice(i8).?, xs.hostSlice(f32).?, wq_ms[0 .. N * K], ws_ms[0 .. NB * N], M, N, K);
-        computeCpuDenseRef(&y_exp1, xq.hostSlice(i8).?, xs.hostSlice(f32).?, wq_ms[N * K .. 2 * N * K], ws_ms[NB * N .. 2 * NB * N], M, N, K);
-        const got_mi8 = ym_safe.hostSlice(u16).?;
-        const got_mh4 = ym_h4.hostSlice(u16).?;
-        const ref_h4_e0 = yh4_e0.hostSlice(u16).?;
-        const ref_h4_e1 = yh4_e1.hostSlice(u16).?;
-        const tok_s = toks.hostSlice(u32).?;
-        for (0..TA) |r| {
-            const src_tok = tok_s[r];
-            const ref_i8_row = if (r < 5) y_exp0[src_tok * N .. (src_tok + 1) * N] else y_exp1[src_tok * N .. (src_tok + 1) * N];
-            try std.testing.expectEqualSlices(u16, ref_i8_row, got_mi8[r * N .. (r + 1) * N]);
-            const ref_h4_row = if (r < 5) ref_h4_e0[src_tok * N .. (src_tok + 1) * N] else ref_h4_e1[src_tok * N .. (src_tok + 1) * N];
-            try std.testing.expectEqualSlices(u16, ref_h4_row, got_mh4[r * N .. (r + 1) * N]);
+        fillDeterministicI8(xq.hostSlice(i8).?, 30101);
+        fillDeterministicPosF32(xs.hostSlice(f32).?, 30102);
+        fillDeterministicI8(wq.hostSlice(i8).?, 30103);
+        fillDeterministicPosF32(ws.hostSlice(f32).?, 30104);
+        // Canceling sum rows (59, 60): identical opposite-sign blocks cancel to 0.
+        const xqs = xq.hostSlice(i8).?;
+        const xss = xs.hostSlice(f32).?;
+        for ([_]usize{ 59, 60 }) |r| {
+            for (0..NB) |g| {
+                const v: i8 = if ((g & 1) == 0) 127 else -127;
+                @memset(xqs[r * K + g * 256 .. r * K + (g + 1) * 256], v);
+                xss[g * M + r] = 0.05;
+            }
         }
-        std.debug.print(
-            "  [GENERIC-MLX-SAFE GPU] 6/6 generic_graphs mlx_safe + real TG SRAM (h4_gemm={d}B, moe_i8={d}B, moe_h4={d}B) + 0-ULP parity PASS\n",
-            .{ h4_gemm_sram, r_mi8.metrics.static_tg_memory_bytes, r_mh4.metrics.static_tg_memory_bytes },
-        );
+        // Make even/odd weight blocks equal on col 0..63 so canceling rows cancel to exact 0.
+        const wqs = wq.hostSlice(i8).?;
+        const wss = ws.hostSlice(f32).?;
+        for (0..64) |c| {
+            for (0..NB) |g| {
+                if ((g & 1) == 1) {
+                    @memcpy(wqs[c * K + g * 256 .. c * K + (g + 1) * 256], wqs[c * K + (g - 1) * 256 .. c * K + g * 256]);
+                    wss[g * N + c] = wss[(g - 1) * N + c];
+                }
+            }
+        }
+        // Non-finite rows: 61 = NaN, 62 = +Inf, 63 = -Inf (set on block 0; make xq non-zero so dot != 0).
+        @memset(xqs[61 * K .. 64 * K], 1);
+        xss[0 * M + 61] = std.math.nan(f32);
+        xss[0 * M + 62] = std.math.inf(f32);
+        xss[0 * M + 63] = -std.math.inf(f32);
+        // Ensure w_q block 0 has non-zero sum on every col for non-finite propagation.
+        for (0..N) |c| wqs[c * K + 0] = 64;
+
+        const pso_fast = try harness.compileRuntimeMsl(&ctx, fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_msl, fusion_gen.nax_int8_gemm_i8_b256f_bf16_metal_fn, .fast);
+        const f_facts: qs.op_contract.Facts(FastGemmI8Arg) = .init(.{ .x_in = xq.facts(), .w_q = wq.facts(), .x_s = xs.facts(), .w_s = ws.facts(), .y_out = y_fast.facts() });
+        const fv = try qs.op_contract.validate(&FAST_GEMM_I8_CONTRACT, .metal, &f_facts, {});
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        const r_safe = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .dense_bm64, .{ .x_q = xq, .x_scales = xs }, .{ .i8_b256f = .{ .w_q = wq, .w_s = ws } }, .none, y_safe);
+        const p: nax_int8.generic_dispatch.NaxInt8GemmParams = .{ .m_dim = M, .n_dim = N, .k_dim = K };
+        try enc.bindPipeline(fv.ticket(), pso_fast);
+        try enc.setTensorReadOnly(xq, 0);
+        try enc.setTensorReadOnly(wq, 1);
+        try enc.setTensorReadOnly(xs, 2);
+        try enc.setTensorReadOnly(ws, 3);
+        try enc.setTensor(y_fast, 4);
+        try enc.setValue(nax_int8.generic_dispatch.NaxInt8GemmParams, &p, 5);
+        try enc.launchThreadgroups(fv.ticket(), r_safe.grid, r_safe.tg);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 4096), r_safe.metrics.static_tg_memory_bytes);
+        try compareSafeVsFastRows("nax_int8_gemm_i8_b256f_bf16(64x2048x4096)", y_safe.hostSlice(u16).?, y_fast.hostSlice(u16).?, M, N, 61);
+    }
+
+    // 2. nax_int8_narrow_m16_bn64_bf16 (M=16, N=2048, K=2048) — rows 0..12 finite+canceling, 13=NaN, 14=+Inf, 15=-Inf.
+    try arena.reset();
+    {
+        const M: u32 = 16;
+        const N: u32 = 2048;
+        const K: u32 = 2048;
+        const NB: u32 = K / 256;
+        const xq = try arena.allocTensor(&.{ M, K }, .int8);
+        const xs = try arena.allocTensor(&.{ NB, M }, .float32);
+        const wq = try arena.allocTensor(&.{ N, K }, .int8);
+        const ws = try arena.allocTensor(&.{ NB, N }, .float32);
+        const y_safe = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        const y_fast = try arena.allocTensor(&.{ M, N }, .bfloat16);
+
+        fillDeterministicI8(xq.hostSlice(i8).?, 30201);
+        fillDeterministicPosF32(xs.hostSlice(f32).?, 30202);
+        fillDeterministicI8(wq.hostSlice(i8).?, 30203);
+        fillDeterministicPosF32(ws.hostSlice(f32).?, 30204);
+        const xqs = xq.hostSlice(i8).?;
+        const xss = xs.hostSlice(f32).?;
+        const wqs = wq.hostSlice(i8).?;
+        const wss = ws.hostSlice(f32).?;
+        for (0..NB) |g| {
+            @memset(xqs[12 * K + g * 256 .. 12 * K + (g + 1) * 256], if ((g & 1) == 0) 127 else -127);
+            xss[g * M + 12] = 0.05;
+        }
+        for (0..64) |c| {
+            for (0..NB) |g| {
+                if ((g & 1) == 1) {
+                    @memcpy(wqs[c * K + g * 256 .. c * K + (g + 1) * 256], wqs[c * K + (g - 1) * 256 .. c * K + g * 256]);
+                    wss[g * N + c] = wss[(g - 1) * N + c];
+                }
+            }
+        }
+        @memset(xqs[13 * K .. 16 * K], 1);
+        for (0..N) |c| wqs[c * K + 0] = 64;
+        xss[0 * M + 13] = std.math.nan(f32);
+        xss[0 * M + 14] = std.math.inf(f32);
+        xss[0 * M + 15] = -std.math.inf(f32);
+
+        const pso_fast = try harness.compileRuntimeMsl(&ctx, fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_msl, fusion_gen.nax_int8_narrow_m16_bn64_bf16_metal_fn, .fast);
+        const f_facts: qs.op_contract.Facts(FastGemmI8Arg) = .init(.{ .x_in = xq.facts(), .w_q = wq.facts(), .x_s = xs.facts(), .w_s = ws.facts(), .y_out = y_fast.facts() });
+        const fv = try qs.op_contract.validate(&FAST_GEMM_I8_CONTRACT, .metal, &f_facts, {});
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        const r_safe = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .narrow_m16_bn64, .{ .x_q = xq, .x_scales = xs }, .{ .i8_b256f = .{ .w_q = wq, .w_s = ws } }, .none, y_safe);
+        const p: nax_int8.generic_dispatch.NaxInt8GemmParams = .{ .m_dim = M, .n_dim = N, .k_dim = K };
+        try enc.bindPipeline(fv.ticket(), pso_fast);
+        try enc.setTensorReadOnly(xq, 0);
+        try enc.setTensorReadOnly(wq, 1);
+        try enc.setTensorReadOnly(xs, 2);
+        try enc.setTensorReadOnly(ws, 3);
+        try enc.setTensor(y_fast, 4);
+        try enc.setValue(nax_int8.generic_dispatch.NaxInt8GemmParams, &p, 5);
+        try enc.launchThreadgroups(fv.ticket(), r_safe.grid, r_safe.tg);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 12288), r_safe.metrics.static_tg_memory_bytes);
+        try compareSafeVsFastRows("nax_int8_narrow_m16_bn64_bf16(16x2048x2048)", y_safe.hostSlice(u16).?, y_fast.hostSlice(u16).?, M, N, 13);
+    }
+
+    // 3. nax_int8_gemm_hint4l_g16_bf16 (M=64, N=2048, K=2048) — finite + canceling + NaN/+Inf/-Inf.
+    try arena.reset();
+    {
+        const M: u32 = 64;
+        const N: u32 = 2048;
+        const K: u32 = 2048;
+        const NB: u32 = K / 256;
+        const xq = try arena.allocTensor(&.{ M, K }, .int8);
+        const xs = try arena.allocTensor(&.{ NB, M }, .float32);
+        const wp = try arena.allocTensor(&.{ N, K / 2 }, .uint8);
+        const ms = try arena.allocTensor(&.{ N, NB }, .uint64);
+        const ws = try arena.allocTensor(&.{ NB, N }, .float32);
+        const y_safe = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        const y_fast = try arena.allocTensor(&.{ M, N }, .bfloat16);
+
+        fillDeterministicI8(xq.hostSlice(i8).?, 30301);
+        fillDeterministicPosF32(xs.hostSlice(f32).?, 30302);
+        fillDeterministicU8(wp.hostSlice(u8).?, 30303);
+        fillDeterministicU64(ms.hostSlice(u64).?, 30304);
+        fillDeterministicPosF32(ws.hostSlice(f32).?, 30305);
+        const xqs = xq.hostSlice(i8).?;
+        const xss = xs.hostSlice(f32).?;
+        const wps = wp.hostSlice(u8).?;
+        const mss = ms.hostSlice(u64).?;
+        const wss = ws.hostSlice(f32).?;
+        for (0..NB) |g| {
+            @memset(xqs[60 * K + g * 256 .. 60 * K + (g + 1) * 256], if ((g & 1) == 0) 127 else -127);
+            xss[g * M + 60] = 0.05;
+        }
+        for (0..64) |c| {
+            for (0..NB) |g| {
+                if ((g & 1) == 1) {
+                    @memcpy(wps[c * (K / 2) + g * 128 .. c * (K / 2) + (g + 1) * 128], wps[c * (K / 2) + (g - 1) * 128 .. c * (K / 2) + g * 128]);
+                    mss[c * NB + g] = mss[c * NB + (g - 1)];
+                    wss[g * N + c] = wss[(g - 1) * N + c];
+                }
+            }
+        }
+        // Make block 0 all positive LUT nibble 0xFF so dot != 0 on non-finite rows 61..63.
+        @memset(xqs[61 * K .. 64 * K], 1);
+        for (0..N) |c| @memset(wps[c * (K / 2) .. c * (K / 2) + 128], 0xFF);
+        xss[0 * M + 61] = std.math.nan(f32);
+        xss[0 * M + 62] = std.math.inf(f32);
+        xss[0 * M + 63] = -std.math.inf(f32);
+
+        const pso_fast = try harness.compileRuntimeMsl(&ctx, fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl, fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_fn, .fast);
+        const f_facts: qs.op_contract.Facts(FastGemmH4Arg) = .init(.{ .x_in = xq.facts(), .w_packed = wp.facts(), .mscales = ms.facts(), .x_s = xs.facts(), .w_s = ws.facts(), .y_out = y_fast.facts() });
+        const fv = try qs.op_contract.validate(&FAST_GEMM_H4_CONTRACT, .metal, &f_facts, {});
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        const r_safe = try nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, .dense_bm64, .{ .x_q = xq, .x_scales = xs }, .{ .hint4l_g16 = .{ .w_packed = wp, .mscales = ms, .w_s = ws } }, .none, y_safe);
+        const p: nax_int8.generic_dispatch.NaxInt8GemmParams = .{ .m_dim = M, .n_dim = N, .k_dim = K };
+        try enc.bindPipeline(fv.ticket(), pso_fast);
+        try enc.setTensorReadOnly(xq, 0);
+        try enc.setTensorReadOnly(wp, 1);
+        try enc.setTensorReadOnly(ms, 2);
+        try enc.setTensorReadOnly(xs, 3);
+        try enc.setTensorReadOnly(ws, 4);
+        try enc.setTensor(y_fast, 5);
+        try enc.setValue(nax_int8.generic_dispatch.NaxInt8GemmParams, &p, 6);
+        try enc.launchThreadgroups(fv.ticket(), r_safe.grid, r_safe.tg);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 14336), r_safe.metrics.static_tg_memory_bytes);
+        try compareSafeVsFastRows("nax_int8_gemm_hint4l_g16_bf16(64x2048x2048)", y_safe.hostSlice(u16).?, y_fast.hostSlice(u16).?, M, N, 61);
+    }
+
+    // 4. nax_int8_gemv_hint4l_g16_m1_bf16 (M=1, N=2048, K=2048) — finite, canceling, NaN, +Inf, -Inf runs.
+    try arena.reset();
+    {
+        const N: u32 = 2048;
+        const K: u32 = 2048;
+        const NB: u32 = K / 256;
+        const x_bf = try arena.allocTensor(&.{ 1, K }, .bfloat16);
+        const wp = try arena.allocTensor(&.{ N, K / 2 }, .uint8);
+        const ms = try arena.allocTensor(&.{ N, NB }, .uint64);
+        const ws = try arena.allocTensor(&.{ NB, N }, .float32);
+        const y_safe = try arena.allocTensor(&.{ 1, N }, .bfloat16);
+        const y_fast = try arena.allocTensor(&.{ 1, N }, .bfloat16);
+
+        fillDeterministicU8(wp.hostSlice(u8).?, 30401);
+        fillDeterministicU64(ms.hostSlice(u64).?, 30402);
+        fillDeterministicPosF32(ws.hostSlice(f32).?, 30403);
+        const wps = wp.hostSlice(u8).?;
+        for (0..N) |c| @memset(wps[c * (K / 2) .. c * (K / 2) + 128], 0xFF);
+
+        const pso_fast = try harness.compileRuntimeMsl(&ctx, fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_msl, fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_fn, .fast);
+        const f_facts: qs.op_contract.Facts(FastGemvH4Arg) = .init(.{ .x_in = x_bf.facts(), .w_packed = wp.facts(), .mscales = ms.facts(), .w_s = ws.facts(), .y_out = y_fast.facts() });
+        const fv = try qs.op_contract.validate(&FAST_GEMV_H4_CONTRACT, .metal, &f_facts, {});
+
+        const cases = [_]struct { name: []const u8, kind: enum { finite, canceling, nan, pos_inf, neg_inf } }{
+            .{ .name = "nax_int8_gemv_hint4l_g16_m1_bf16(1x2048x2048,finite)", .kind = .finite },
+            .{ .name = "nax_int8_gemv_hint4l_g16_m1_bf16(1x2048x2048,canceling)", .kind = .canceling },
+            .{ .name = "nax_int8_gemv_hint4l_g16_m1_bf16(1x2048x2048,nan)", .kind = .nan },
+            .{ .name = "nax_int8_gemv_hint4l_g16_m1_bf16(1x2048x2048,pos_inf)", .kind = .pos_inf },
+            .{ .name = "nax_int8_gemv_hint4l_g16_m1_bf16(1x2048x2048,neg_inf)", .kind = .neg_inf },
+        };
+        for (cases) |cs| {
+            const xbs = x_bf.hostSlice(u16).?;
+            switch (cs.kind) {
+                .finite => fillDeterministicBf16(xbs, 30410),
+                .canceling => {
+                    for (0..K) |k| xbs[k] = if ((k & 1) == 0) 0x3F80 else 0xBF80; // +1.0 / -1.0
+                },
+                .nan => {
+                    @memset(xbs, 0x3F80);
+                    xbs[0] = 0x7FC0; // qNaN
+                },
+                .pos_inf => {
+                    @memset(xbs, 0x3F80);
+                    xbs[0] = 0x7F80; // +Inf
+                },
+                .neg_inf => {
+                    @memset(xbs, 0x3F80);
+                    xbs[0] = 0xFF80; // -Inf
+                },
+            }
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            const r_safe = try nax_int8.generic_dispatch.encodeGemv(ctx.dev, &ctx.pipelines, &enc, x_bf, .{ .hint4l_g16 = .{ .w_packed = wp, .mscales = ms, .w_s = ws } }, .none, y_safe);
+            const p: nax_int8.generic_dispatch.NaxInt8GemmParams = .{ .m_dim = 1, .n_dim = N, .k_dim = K };
+            try enc.bindPipeline(fv.ticket(), pso_fast);
+            try enc.setTensorReadOnly(x_bf, 0);
+            try enc.setTensorReadOnly(wp, 1);
+            try enc.setTensorReadOnly(ms, 2);
+            try enc.setTensorReadOnly(ws, 3);
+            try enc.setTensor(y_fast, 4);
+            try enc.setValue(nax_int8.generic_dispatch.NaxInt8GemmParams, &p, 5);
+            try enc.launchThreadgroups(fv.ticket(), r_safe.grid, r_safe.tg);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqual(@as(u32, 1024), r_safe.metrics.static_tg_memory_bytes);
+            if (cs.kind == .finite or cs.kind == .canceling) {
+                try compareSafeVsFastRows(cs.name, y_safe.hostSlice(u16).?, y_fast.hostSlice(u16).?, 1, N, 1);
+            } else {
+                try compareSafeVsFastRows(cs.name, y_safe.hostSlice(u16).?, y_fast.hostSlice(u16).?, 1, N, 0);
+            }
+        }
+    }
+
+    // 5. Served MoE i8_b256f + hint4l_g16 (E=16, TA=128, N=1024, K=2048) — finite, canceling, NaN/+Inf/-Inf.
+    try arena.reset();
+    {
+        const E: u32 = 16;
+        const M_TOK: u32 = 16;
+        const TA: u32 = 128; // 8 assignments per expert
+        const N: u32 = 1024;
+        const K: u32 = 2048;
+        const NB: u32 = K / 256;
+        const offs = try arena.allocTensor(&.{E + 1}, .uint32);
+        const toks = try arena.allocTensor(&.{TA}, .uint32);
+        const xq = try arena.allocTensor(&.{ M_TOK, K }, .int8);
+        const xs = try arena.allocTensor(&.{ NB, M_TOK }, .float32);
+        const wq_m = try arena.allocTensor(&.{ E * N, K }, .int8);
+        const ws_m = try arena.allocTensor(&.{ E, NB, N }, .float32);
+        const wp_m = try arena.allocTensor(&.{ E * N, K / 2 }, .uint8);
+        const ms_m = try arena.allocTensor(&.{ E * N, NB }, .uint64);
+        const y_i8_safe = try arena.allocTensor(&.{ TA, N }, .bfloat16);
+        const y_i8_fast = try arena.allocTensor(&.{ TA, N }, .bfloat16);
+        const y_h4_safe = try arena.allocTensor(&.{ TA, N }, .bfloat16);
+        const y_h4_fast = try arena.allocTensor(&.{ TA, N }, .bfloat16);
+
+        fillDeterministicI8(xq.hostSlice(i8).?, 30501);
+        fillDeterministicPosF32(xs.hostSlice(f32).?, 30502);
+        fillDeterministicI8(wq_m.hostSlice(i8).?, 30503);
+        fillDeterministicPosF32(ws_m.hostSlice(f32).?, 30504);
+        fillDeterministicU8(wp_m.hostSlice(u8).?, 30505);
+        fillDeterministicU64(ms_m.hostSlice(u64).?, 30506);
+
+        // Token 12 = canceling, tokens 13/14/15 = NaN/+Inf/-Inf; route them strictly into the last expert (rows 120..127).
+        const xqs = xq.hostSlice(i8).?;
+        const xss = xs.hostSlice(f32).?;
+        for (0..NB) |g| {
+            @memset(xqs[12 * K + g * 256 .. 12 * K + (g + 1) * 256], if ((g & 1) == 0) 127 else -127);
+            xss[g * M_TOK + 12] = 0.05;
+        }
+        @memset(xqs[13 * K .. 16 * K], 1);
+        xss[0 * M_TOK + 13] = std.math.nan(f32);
+        xss[0 * M_TOK + 14] = std.math.inf(f32);
+        xss[0 * M_TOK + 15] = -std.math.inf(f32);
+        const wqms = wq_m.hostSlice(i8).?;
+        const wpms = wp_m.hostSlice(u8).?;
+        for (0..E * N) |c| {
+            wqms[c * K + 0] = 64;
+            @memset(wpms[c * (K / 2) .. c * (K / 2) + 128], 0xFF);
+        }
+
+        const off_s = offs.hostSlice(u32).?;
+        for (0..E + 1) |e| off_s[e] = @intCast(e * 8);
+        const tok_s = toks.hostSlice(u32).?;
+        for (0..120) |i| tok_s[i] = @intCast(i % 13); // tokens 0..12 (all finite + canceling)
+        for (120..125) |i| tok_s[i] = @intCast(i % 13);
+        tok_s[125] = 13; // NaN
+        tok_s[126] = 14; // +Inf
+        tok_s[127] = 15; // -Inf
+
+        const pso_i8_fast = try harness.compileRuntimeMsl(&ctx, fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_msl, fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_fn, .fast);
+        const pso_h4_fast = try harness.compileRuntimeMsl(&ctx, fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_msl, fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_fn, .fast);
+        const fi8: qs.op_contract.Facts(FastMoeI8Arg) = .init(.{ .expert_offsets = offs.facts(), .token_indices = toks.facts(), .x_in = xq.facts(), .w_q = wq_m.facts(), .x_s = xs.facts(), .w_s = ws_m.facts(), .y_out = y_i8_fast.facts() });
+        const fh4: qs.op_contract.Facts(FastMoeH4Arg) = .init(.{ .expert_offsets = offs.facts(), .token_indices = toks.facts(), .x_in = xq.facts(), .w_packed = wp_m.facts(), .mscales = ms_m.facts(), .x_s = xs.facts(), .w_s = ws_m.facts(), .y_out = y_h4_fast.facts() });
+        const vi8 = try qs.op_contract.validate(&FAST_MOE_I8_CONTRACT, .metal, &fi8, {});
+        const vh4 = try qs.op_contract.validate(&FAST_MOE_H4_CONTRACT, .metal, &fh4, {});
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        const r_mi8 = try nax_int8.generic_dispatch.encodeMoe(ctx.dev, &ctx.pipelines, &enc, .{ .expert_offsets = offs, .token_indices = toks }, .{ .x_q = xq, .x_scales = xs }, .{ .i8_b256f = .{ .w_q = wq_m, .w_s = ws_m } }, .grouped_bf16, y_i8_safe, 1);
+        const r_mh4 = try nax_int8.generic_dispatch.encodeMoe(ctx.dev, &ctx.pipelines, &enc, .{ .expert_offsets = offs, .token_indices = toks }, .{ .x_q = xq, .x_scales = xs }, .{ .hint4l_g16 = .{ .w_packed = wp_m, .mscales = ms_m, .w_s = ws_m } }, .grouped_bf16, y_h4_safe, 1);
+
+        const mp: nax_int8.generic_dispatch.NaxInt8MoeParams = .{ .num_experts = E, .num_tokens = M_TOK, .total_assignments = TA, .n_dim = N, .k_dim = K };
+        try enc.bindPipeline(vi8.ticket(), pso_i8_fast);
+        try enc.setTensorReadOnly(offs, 0);
+        try enc.setTensorReadOnly(toks, 1);
+        try enc.setTensorReadOnly(xq, 2);
+        try enc.setTensorReadOnly(wq_m, 3);
+        try enc.setTensorReadOnly(xs, 4);
+        try enc.setTensorReadOnly(ws_m, 5);
+        try enc.setTensor(y_i8_fast, 6);
+        try enc.setValue(nax_int8.generic_dispatch.NaxInt8MoeParams, &mp, 7);
+        try enc.launchThreadgroups(vi8.ticket(), r_mi8.grid, r_mi8.tg);
+
+        try enc.bindPipeline(vh4.ticket(), pso_h4_fast);
+        try enc.setTensorReadOnly(offs, 0);
+        try enc.setTensorReadOnly(toks, 1);
+        try enc.setTensorReadOnly(xq, 2);
+        try enc.setTensorReadOnly(wp_m, 3);
+        try enc.setTensorReadOnly(ms_m, 4);
+        try enc.setTensorReadOnly(xs, 5);
+        try enc.setTensorReadOnly(ws_m, 6);
+        try enc.setTensor(y_h4_fast, 7);
+        try enc.setValue(nax_int8.generic_dispatch.NaxInt8MoeParams, &mp, 8);
+        try enc.launchThreadgroups(vh4.ticket(), r_mh4.grid, r_mh4.tg);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 10752), r_mi8.metrics.static_tg_memory_bytes);
+        try std.testing.expectEqual(@as(u32, 10752), r_mh4.metrics.static_tg_memory_bytes);
+        try compareSafeVsFastRows("nax_int8_moe_i8_b256f_bf16(E=16,TA=128,1024x2048)", y_i8_safe.hostSlice(u16).?, y_i8_fast.hostSlice(u16).?, TA, N, 125);
+        try compareSafeVsFastRows("nax_int8_moe_hint4l_g16_bf16(E=16,TA=128,1024x2048)", y_h4_safe.hostSlice(u16).?, y_h4_fast.hostSlice(u16).?, TA, N, 125);
     }
 }

@@ -165,11 +165,21 @@ pub const DispatchResult = struct {
     metrics: PsoMetrics,
 };
 
-pub fn psoMetrics(pso: qs.Pipeline) PsoMetrics {
+pub fn staticSmemBytes(comptime id: []const u8) u32 {
+    if (std.mem.eql(u8, id, "nax_int8_gemm_i8_b256f_bf16")) return 4096;
+    if (std.mem.eql(u8, id, "nax_int8_gemm_hint4l_g16_bf16")) return 14336;
+    if (std.mem.eql(u8, id, "nax_int8_narrow_m16_bn64_bf16")) return 12288;
+    if (std.mem.eql(u8, id, "nax_int8_gemv_hint4l_g16_m1_bf16")) return 1024;
+    if (std.mem.startsWith(u8, id, "nax_int8_gemv_i8_b256f_m")) return 0;
+    if (std.mem.startsWith(u8, id, "nax_int8_moe_")) return 10752;
+    @compileError("missing staticSmemBytes entry for generic_dispatch graph: " ++ id);
+}
+
+pub fn psoMetrics(pso: qs.Pipeline, fallback_static_tg_bytes: u32) PsoMetrics {
     return .{
         .max_total_threads_per_threadgroup = pso.max_tg_threads,
         .thread_execution_width = pso.simd_width,
-        .static_tg_memory_bytes = pso.staticThreadgroupMemoryLength() orelse std.math.maxInt(u32),
+        .static_tg_memory_bytes = pso.staticThreadgroupMemoryLength() orelse fallback_static_tg_bytes,
     };
 }
 
@@ -284,10 +294,11 @@ fn compileAndValidate(
     cache: *qs.PipelineCache,
     bundle: qs.KernelBundle,
     nsg: u32,
+    expected_static_tg_bytes: u32,
 ) (qs.Error || OccupancyError)!struct { pso: qs.Pipeline, metrics: PsoMetrics } {
     if (dev.vt.kind != .metal or !dev.info.supportsNax()) return error.UnsupportedOperation;
     const pso = try cache.getOrCompileBundle(dev, bundle);
-    const metrics = psoMetrics(pso);
+    const metrics = psoMetrics(pso, expected_static_tg_bytes);
     try validatePsoOccupancy(metrics, .{
         .required_tg_threads = nsg * SIMD_WIDTH,
         .required_simdgroups = nsg,
@@ -572,7 +583,7 @@ fn encodeMatmulCommon(
         .n_multiple = tc_n_multiple,
     });
 
-    const compiled = try compileAndValidate(dev, cache, bundle, tc_nsg);
+    const compiled = try compileAndValidate(dev, cache, bundle, tc_nsg, comptime staticSmemBytes(root.id()));
     const p: NaxInt8GemmParams = .{ .m_dim = v.dims.m, .n_dim = v.dims.n, .k_dim = v.dims.k };
     const tm = ceilDiv(v.dims.m, tc_bm);
     const tn = ceilDiv(v.dims.n, tc_bn);
@@ -965,7 +976,7 @@ fn encodeMoeCommon(
         .max_m_tiles_per_expert = max_m_tiles_per_expert,
     });
 
-    const compiled = try compileAndValidate(dev, cache, bundle, tc_nsg);
+    const compiled = try compileAndValidate(dev, cache, bundle, tc_nsg, comptime staticSmemBytes(root.id()));
     const p: NaxInt8MoeParams = .{
         .num_experts = v.dims.num_experts,
         .num_tokens = v.dims.num_tokens,
@@ -1139,15 +1150,20 @@ test "turbonax-nax-int8 dispatch: validatePsoOccupancy and psoMetrics real stati
 
     var dummy: u8 = 0;
     const pso_ok: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = 10752, .math_mode = .mlx_safe };
-    const m_ok = psoMetrics(pso_ok);
+    const m_ok = psoMetrics(pso_ok, 4096);
     try std.testing.expectEqual(@as(u32, 10752), m_ok.static_tg_memory_bytes);
     try validatePsoOccupancy(m_ok, c4);
 
+    // Over-ceiling PSO-reported SRAM fails closed even when fallback is under ceiling.
     const pso_over: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = 16385, .math_mode = .mlx_safe };
-    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_over), c4));
+    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_over, 4096), c4));
 
-    const pso_null: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .mlx_safe };
-    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_null), c4));
+    // Plugin backend (`static_tg_memory_bytes == null`) uses graph constant and still enforces ceiling.
+    const pso_plugin: qs.Pipeline = .{ .vt = undefined, .raw = @ptrCast(&dummy), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .mlx_safe };
+    const m_plugin = psoMetrics(pso_plugin, 10752);
+    try std.testing.expectEqual(@as(u32, 10752), m_plugin.static_tg_memory_bytes);
+    try validatePsoOccupancy(m_plugin, c4);
+    try std.testing.expectError(error.ThreadgroupSramExceeded, validatePsoOccupancy(psoMetrics(pso_plugin, 16385), c4));
 }
 
 test "turbonax-nax-int8 generic_dispatch: validateMoeDims refuses misaligned uint4/uint2 byte offsets" {

@@ -92,6 +92,7 @@ pub const MoeGraphSelection = struct {
     kernel_symbol: [:0]const u8,
     tile: disp.TileSpec,
     occupancy: disp.OccupancyContract,
+    static_tg_sram_bytes: u32,
     uses_tgp_staging: bool,
 };
 
@@ -125,6 +126,7 @@ fn makeMoeSelection(
     comptime kernel_symbol: [:0]const u8,
     comptime g: fusion.tree.Graph,
     comptime k_quantum: u32,
+    comptime static_tg_sram_bytes: u32,
     comptime uses_tgp_staging: bool,
 ) MoeGraphSelection {
     const tile = tileFromGraph(g, k_quantum);
@@ -139,16 +141,17 @@ fn makeMoeSelection(
             .required_simdgroups = tile.nsg,
             .max_static_tg_sram_bytes = disp.MAX_STATIC_TG_SRAM_BYTES,
         },
+        .static_tg_sram_bytes = static_tg_sram_bytes,
         .uses_tgp_staging = uses_tgp_staging,
     };
 }
 
 /// Complete static table of all 4 supported composable NAX BF16 MoE grouped-GEMM graphs.
 pub const SUPPORTED_MOE_COMPOSITIONS = [_]MoeGraphSelection{
-    makeMoeSelection(.moe_nt_bf16, .dense_bf16_nt, .grouped_bf16, fusion_gen.nax_bf16_moe_nt_bf16_metal_fn, graphs.graph_nax_bf16_moe_nt_bf16, 1, false),
-    makeMoeSelection(.moe_nt_scatter_det_i32, .dense_bf16_nt, .det_i32_scatter, fusion_gen.nax_bf16_moe_nt_scatter_det_i32_metal_fn, graphs.graph_nax_bf16_moe_nt_scatter_det_i32, 1, false),
-    makeMoeSelection(.moe_q4_g64_bf16, .mlx_q4_g64, .grouped_bf16, fusion_gen.nax_bf16_moe_q4_g64_bf16_metal_fn, graphs.graph_nax_bf16_moe_q4_g64_bf16, 64, true),
-    makeMoeSelection(.moe_q4_g64_scatter_det_i32, .mlx_q4_g64, .det_i32_scatter, fusion_gen.nax_bf16_moe_q4_g64_scatter_det_i32_metal_fn, graphs.graph_nax_bf16_moe_q4_g64_scatter_det_i32, 64, true),
+    makeMoeSelection(.moe_nt_bf16, .dense_bf16_nt, .grouped_bf16, fusion_gen.nax_bf16_moe_nt_bf16_metal_fn, graphs.graph_nax_bf16_moe_nt_bf16, 1, 5120, false),
+    makeMoeSelection(.moe_nt_scatter_det_i32, .dense_bf16_nt, .det_i32_scatter, fusion_gen.nax_bf16_moe_nt_scatter_det_i32_metal_fn, graphs.graph_nax_bf16_moe_nt_scatter_det_i32, 1, 5120, false),
+    makeMoeSelection(.moe_q4_g64_bf16, .mlx_q4_g64, .grouped_bf16, fusion_gen.nax_bf16_moe_q4_g64_bf16_metal_fn, graphs.graph_nax_bf16_moe_q4_g64_bf16, 64, 15360, true),
+    makeMoeSelection(.moe_q4_g64_scatter_det_i32, .mlx_q4_g64, .det_i32_scatter, fusion_gen.nax_bf16_moe_q4_g64_scatter_det_i32_metal_fn, graphs.graph_nax_bf16_moe_q4_g64_scatter_det_i32, 64, 15360, true),
 };
 
 comptime {
@@ -264,7 +267,7 @@ pub fn compileAndValidateMoePipeline(
         return error.UnsupportedOperation;
     }
     const pso = try cache.getOrCompileBundle(dev, moeKernelBundle(selection.graph_id));
-    const metrics = disp.psoMetrics(pso);
+    const metrics = disp.psoMetrics(pso, selection.static_tg_sram_bytes);
     try disp.validatePsoOccupancy(metrics, selection.occupancy);
     return .{
         .pso = pso,
