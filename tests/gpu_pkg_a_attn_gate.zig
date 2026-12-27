@@ -17,15 +17,16 @@ const fusion_gen = @import("turbonax_fusion_generated");
 const harness = @import("gpu_gate_harness.zig");
 
 const v1_mpp = @embedFile("v1_mpp_metal");
-const v1_nax_tiles = @embedFile("v1_nax_tiles_metal");
-const v1_nax_attn = @embedFile("v1_nax_attention_metal");
-const v1_nax_entry = @embedFile("v1_nax_attention_entry_metal");
-const v1_nax_256q8_entry = @embedFile("v1_nax_attention_256q8_entry_metal");
-const v1_lane_partial = @embedFile("v1_lane_attn_partial_metal");
-const v1_lane_tail = @embedFile("v1_lane_attn_tail_metal");
-const v1_lane_merge = @embedFile("v1_lane_attn_merge_metal");
-const v1_qsa_score_hdr = @embedFile("v1_qsa_score_header_metal");
-const v1_qkv_mpp = @embedFile("v1_qkv_mpp_metal");
+// v1's kernel texts, kept unchanged as the bit reference (`ref/v1/ORIGIN.txt`, `v1_reference_test.zig`).
+const v1_nax_tiles = @embedFile("ref/v1/attention/nax_tiles.metal");
+const v1_nax_attn = @embedFile("ref/v1/attention/nax_attention.metal");
+const v1_nax_entry = @embedFile("ref/v1/attention/nax_attention_entry.metal");
+const v1_nax_256q8_entry = @embedFile("ref/v1/attention/nax_attention_256q8_entry.metal");
+const v1_lane_partial = @embedFile("ref/v1/attention/lane_attn_partial.metal");
+const v1_lane_tail = @embedFile("ref/v1/attention/lane_attn_tail.metal");
+const v1_lane_merge = @embedFile("ref/v1/attention/lane_attn_merge.metal");
+const v1_qsa_score_hdr = @embedFile("ref/v1/attention/qsa_score_header.metal");
+const v1_qkv_mpp = @embedFile("ref/v1/attention/qkv_mpp.metal");
 const v1_i8_quant = @embedFile("v1_int8_attn_quant_metal");
 const v1_i8_vprep = @embedFile("v1_int8_attn_vprep_metal");
 const v1_i8_attn = @embedFile("v1_int8_attn_metal");

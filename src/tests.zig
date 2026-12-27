@@ -28,9 +28,6 @@ test "gpu-nax: hint8_gemv: Wave 31B TNX_H8_GEMV_FAST=5 0-ULP parity and repeat d
 test "gpu-nax: rotateHint8 (H=64, 256; M=1, 8, 64; bf16 and f32)" {
     try nax.suite.rotateHint8Correctness();
 }
-test "gpu-nax: hint8_convert: the retrofit converters (NVFP4, MXFP8 and affine-8 expert banks at h 256 and 64; affine-8 and MXFP8 linears at I8-H<h>-RF and the HINT8 block format) give the retrofit reference's codes and scales bit for bit; a bank against the wrong h fails; the refusals" {
-    try nax.suite.convertCorrectness();
-}
 test "gpu-nax: rq reference: the reference HINT8 row quantizer (rq.metal) equals quantizeI8 I8-H256-RF, quantizeActSmallM and the oracle bit for bit" {
     try nax.suite.rqReferenceCorrectness();
 }
@@ -83,19 +80,8 @@ test "gpu-nax: qwen4/ple: fused gate-norm (modes 1 and 3) matches unfused MLX re
 test "gpu-nax: qwen4/epilogue: Wave 28C solo lazy-commit in-place GDN parity" {
     try nax.qwen4.epilogue.suiteWave28SoloLazyParity();
 }
-test "gpu-nax: qwen4/q4_gemv: row-invariant Q4-G64 GEMV 0-ULP parity across M=1..16" {
-    try nax.qwen4.q4_gemv.suiteParity();
-}
 test "gpu-nax: qsa: QSA score, select, prefill NAX SDPA, decode split-KV parity" {
     try nax.qsa.suiteParity();
-}
-
-// lane_attn's tests (attention/lane_attn.zig, by name).
-test "gpu-nax: lane_attn: lane_attn: every window row equals the one-row step at its position, and matches MLX's sdpa" {
-    try nax.lane_attn.suite.testWindowRowsEqualOneRow();
-}
-test "gpu-nax: lane_attn: lane_attn: a tree node equals the one-row step over its own path's keys" {
-    try nax.lane_attn.suite.testTreeNodeEqualsPath();
 }
 
 // int8_attn's tests (dit/int8_attn.zig, by name).
@@ -116,41 +102,6 @@ test "gpu-nax: int8_attn: int8 attention heads: a batch of f16 rows equals sdpa 
 }
 test "gpu-nax: int8_attn: int8 attention declines where the matrix unit is absent, so a default-on machine without NAX keeps sdpa" {
     try nax.int8_attn.suite.testDeclinesWithoutNax();
-}
-
-// nax_attention's tests (attention/nax_attention.zig, by name).
-test "gpu-nax: nax_attention: nax attention q/k 192 (MiMo) or 128 (Flint), v 128: causal, windowed and sunk prefill track fp32 attention" {
-    try nax.nax_attention.suite.testTracksFp32();
-}
-test "gpu-nax: nax_attention: nax attention 192/128: key-range passes reproduce one dispatch bit for bit" {
-    try nax.nax_attention.suite.testPassesBits();
-}
-test "gpu-nax: nax_attention: nax attention: a long causal prefill splits into ~8k-key passes, a window never does" {
-    try nax.nax_attention.suite.testPassSplit();
-}
-test "gpu-nax: nax_attention: nax attention 256 int8 QK: causal prefill tracks fp32 attention, tails and offset keys included" {
-    try nax.nax_attention.suite.testInt8QkTracksFp32();
-}
-test "gpu-nax: nax_attention: nax attention 256 int8 QK: verify widths decline" {
-    try nax.nax_attention.suite.testInt8QkVerifyDeclines();
-}
-test "gpu-nax: nax_attention: int8 Q/K quantizers: codes and scales of both attention kernels are pinned bit for bit" {
-    try nax.nax_attention.suite.testQuantizersPinned();
-}
-
-// qkv_mpp's tests (attention/qkv_mpp.zig, by name).
-test "gpu-nax: qkv_mpp: the packed-KV matmul2d attention matches float64 at kv8 and kv4 (t_q 1, 4, 8; 2 to 11 splits; a short cache); the next head, a dropped page and no causal limit fail" {
-    try nax.qkv_mpp.suite.testFloat64();
-}
-
-// lane_attn_f64's tests (attention/lane_attn_f64.zig, by name).
-test "gpu-nax: lane_attn_f64: the lane decode attention matches float64 on chains (600 keys through strided views, 24 keys) and a tree (150 and 10 committed keys); the next kv head, a row without its newest key and a node without its own row fail" {
-    try nax.lane_attn_f64.suite.testFloat64();
-}
-
-// nax_attention_f64's tests (attention/nax_attention_f64.zig, by name).
-test "gpu-nax: nax_attention_f64: the NAX prefill attention matches float64 at 192/128 and 128/128 (causal with a cached prefix, a band of 8 with sinks, a band of 128 with sinks at GQA 4); the next kv head, a band one key wider and dropped sinks fail" {
-    try nax.nax_attention_f64.suite.testFloat64();
 }
 
 // int8_attn_f64's tests (dit/int8_attn_f64.zig, by name).
