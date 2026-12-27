@@ -2227,7 +2227,7 @@ pub const QSRV_UNPACK_MSL: [:0]const u8 =
     \\    -127,  -91,  -75,  -58,  -44,  -31,  -18,   -6,    6,   18,   31,   44,   58,   75,   91,  127
     \\};
     \\struct QsrvUnpackParams { uint total_rows; uint k_dim; };
-    \\kernel void qs_fus__qwen4_hint4l_unpack_g16_u64(
+++ "\nkernel void " ++ QSRV_UNPACK_FN_NAME ++ "(\n" ++
     \\    const device uint2* w_pack [[buffer(0)]],
     \\    const device ulong* m_scales [[buffer(1)]],
     \\    device uint4* q_out [[buffer(2)]],
@@ -2307,28 +2307,126 @@ pub const QSRV_UNPACK_MSL: [:0]const u8 =
     \\}
 ;
 
-pub const QsrvUnpackArg = enum { w_pack, ms, q_out };
-pub const QsrvUnpackRoute = enum { metal };
-pub const QSRV_UNPACK_CONTRACT: qs.op_contract.OpContract(QsrvUnpackArg, QsrvUnpackRoute, void, void) = .{
-    .args = .init(.{
-        .w_pack = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(3), .dtypes = qs.op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .ms = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(3), .dtypes = qs.op_contract.DTypeSet.only(.uint64), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .q_out = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(3), .dtypes = qs.op_contract.DTypeSet.only(.int8), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-    }),
-    .kernels = .init(.{ .metal = &.{QSRV_UNPACK_FN_NAME} }),
-    .dims = struct {
-        fn run(facts: *const qs.op_contract.Facts(QsrvUnpackArg), _: void) qs.op_contract.Error!qs.op_contract.Need(QsrvUnpackArg, void) {
-            var elems: std.EnumArray(QsrvUnpackArg, u64) = std.EnumArray(QsrvUnpackArg, u64).initFill(0);
-            inline for (std.enums.values(QsrvUnpackArg)) |tag| {
+/// One buffer of a hand-written reference kernel: the single owner of its slot, access, dtype,
+/// rank and MSL pointer type.
+pub const RefArg = struct {
+    slot: u32,
+    ro: bool,
+    rank: u8,
+    dtype: qs.DType,
+    metal_type: []const u8,
+    /// `true` accepts a view whose rows are longer than its width.
+    strided_rows: bool = false,
+};
+
+pub const RefRoute = enum { metal };
+
+/// Needed elements = the full extent of every tensor, for kernels launched from tensor shapes alone.
+pub fn refShapeElems(comptime Arg: type) fn (*const qs.op_contract.Facts(Arg), void) qs.op_contract.Error!std.EnumArray(Arg, u64) {
+    return struct {
+        fn run(facts: *const qs.op_contract.Facts(Arg), _: void) qs.op_contract.Error!std.EnumArray(Arg, u64) {
+            var elems: std.EnumArray(Arg, u64) = .initFill(0);
+            for (std.enums.values(Arg)) |tag| {
                 const af = facts.get(tag) orelse return error.InvalidShape;
                 var n: u64 = 1;
                 for (0..af.ndim) |di| n = try qs.op_contract.checkedMulU64(n, try qs.op_contract.checkedPosDimU32(af.shape[di]));
                 elems.set(tag, n);
             }
-            return .{ .dims = {}, .elems = elems };
+            return elems;
         }
-    }.run,
-};
+    }.run;
+}
+
+/// Contract, buffer binds and MSL signature check of one reference launcher, all derived from
+/// `fn_names` and `table` so they cannot drift. `neededElems` maps the launch parameters to the
+/// elements the kernel touches; validation refuses a launch that exceeds a buffer.
+pub fn RefLauncher(
+    comptime Arg: type,
+    comptime Launch: type,
+    comptime fn_names: []const [:0]const u8,
+    comptime table: std.EnumArray(Arg, RefArg),
+    comptime neededElems: fn (*const qs.op_contract.Facts(Arg), Launch) qs.op_contract.Error!std.EnumArray(Arg, u64),
+) type {
+    return struct {
+        pub const Facts = qs.op_contract.Facts(Arg);
+        pub const Tensors = std.EnumArray(Arg, qs.Tensor);
+
+        const CONTRACT: qs.op_contract.OpContract(Arg, RefRoute, Launch, void) = .{
+            .args = args: {
+                var out: std.EnumArray(Arg, qs.op_contract.ArgContract(RefRoute)) = undefined;
+                for (std.enums.values(Arg)) |tag| {
+                    const a = table.get(tag);
+                    out.set(tag, .{
+                        .role = if (a.ro) .buffer_ro else .buffer_wo,
+                        .required = true,
+                        .rank = qs.op_contract.Rank.exact(a.rank),
+                        .dtypes = qs.op_contract.DTypeSet.only(a.dtype),
+                        .dtype_as = null,
+                        .layout = .init(.{ .metal = if (a.strided_rows) .inner_unit else .row_contiguous }),
+                        .extent = .at_least,
+                        .in_place_with = null,
+                    });
+                }
+                break :args out;
+            },
+            .kernels = .init(.{ .metal = fn_names }),
+            .dims = struct {
+                fn run(facts: *const Facts, launch: Launch) qs.op_contract.Error!qs.op_contract.Need(Arg, void) {
+                    return .{ .dims = {}, .elems = try neededElems(facts, launch) };
+                }
+            }.run,
+        };
+
+        pub fn ticketFor(facts: *const Facts, launch: Launch) !qs.op_contract.DispatchTicket {
+            const v = try qs.op_contract.validate(&CONTRACT, .metal, facts, launch);
+            return v.ticket();
+        }
+
+        pub fn ticketForTensors(tensors: Tensors, launch: Launch) !qs.op_contract.DispatchTicket {
+            var facts: Facts = undefined;
+            for (std.enums.values(Arg)) |tag| facts.set(tag, tensors.get(tag).facts());
+            return ticketFor(&facts, launch);
+        }
+
+        pub fn bindTensors(enc: *qs.Encoder, tensors: Tensors) !void {
+            for (std.enums.values(Arg)) |tag| {
+                const a = table.get(tag);
+                if (a.ro) {
+                    try enc.setTensorReadOnly(tensors.get(tag), a.slot);
+                } else {
+                    try enc.setTensor(tensors.get(tag), a.slot);
+                }
+            }
+        }
+
+        pub fn expectMslSignature(msl_src: []const u8) !void {
+            for (fn_names) |fn_name| {
+                for (table.values) |a| try expectMslBufferSlot(msl_src, fn_name, a);
+            }
+        }
+    };
+}
+
+pub const QsrvUnpackArg = enum { w_pack, ms, q_out };
+pub const QsrvUnpackLaunch = struct { total_rows: u32, k_dim: u32 };
+
+/// The kernel reads 8 packed bytes and writes 16 codes per chunk of 16, and reads one 64-bit
+/// scale word per 16 chunks.
+fn qsrvUnpackElems(_: *const qs.op_contract.Facts(QsrvUnpackArg), p: QsrvUnpackLaunch) qs.op_contract.Error!std.EnumArray(QsrvUnpackArg, u64) {
+    if (p.total_rows == 0 or p.k_dim == 0 or p.k_dim % 16 != 0) return error.InvalidShape;
+    const chunks16 = @as(u64, p.total_rows) * (p.k_dim / 16);
+    return .init(.{
+        .w_pack = chunks16 * 8,
+        .ms = (chunks16 + 15) / 16,
+        .q_out = chunks16 * 16,
+    });
+}
+
+pub const QsrvUnpack = RefLauncher(QsrvUnpackArg, QsrvUnpackLaunch, &.{QSRV_UNPACK_FN_NAME}, .init(.{
+    .w_pack = .{ .slot = 0, .ro = true, .rank = 3, .dtype = .uint8, .metal_type = "uint2" },
+    .ms = .{ .slot = 1, .ro = true, .rank = 3, .dtype = .uint64, .metal_type = "ulong" },
+    .q_out = .{ .slot = 2, .ro = false, .rank = 3, .dtype = .int8, .metal_type = "uint4" },
+}), qsrvUnpackElems);
 
 pub fn encodeQsrvUnpack(
     enc: *qs.Encoder,
@@ -2339,22 +2437,16 @@ pub fn encodeQsrvUnpack(
     total_rows: u32,
     k_dim: u32,
 ) !void {
-    const facts: qs.op_contract.Facts(QsrvUnpackArg) = .init(.{
-        .w_pack = w_pack.facts(),
-        .ms = ms.facts(),
-        .q_out = q_out.facts(),
-    });
-    const v = try qs.op_contract.validate(&QSRV_UNPACK_CONTRACT, .metal, &facts, {});
+    const tensors: QsrvUnpack.Tensors = .init(.{ .w_pack = w_pack, .ms = ms, .q_out = q_out });
+    const ticket = try QsrvUnpack.ticketForTensors(tensors, .{ .total_rows = total_rows, .k_dim = k_dim });
     const p: [2]u32 = .{ total_rows, k_dim };
     const total_chunks16: u64 = @as(u64, total_rows) * @as(u64, k_dim / 16);
     const chunks_per_tg: u64 = 256 * 32;
     const n_tg: u32 = @intCast((total_chunks16 + chunks_per_tg - 1) / chunks_per_tg);
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(w_pack, 0);
-    try enc.setTensorReadOnly(ms, 1);
-    try enc.setTensor(q_out, 2);
+    try enc.bindPipeline(ticket, pso);
+    try QsrvUnpack.bindTensors(enc, tensors);
     try enc.setValue([2]u32, &p, 3);
-    try enc.launchThreadgroups(v.ticket(), .{ n_tg, 1, 1 }, .{ 256, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ n_tg, 1, 1 }, .{ 256, 1, 1 });
 }
 
 /// CPU-only simulated single-buffer arena matching `qs.Arena` (256-byte aligned sub-allocations
@@ -2397,20 +2489,10 @@ pub fn makeContiguousArgFacts(
     return af;
 }
 
-pub const MslBufferSlotSpec = struct {
-    slot: u32,
-    const_ro: bool,
-    metal_type: []const u8,
-};
-
 /// Host-only signature verifier: parses `kernel void <fn_name>(...)` in `msl_src` and asserts
-/// that every listed `[[buffer(slot)]]` parameter matches its expected `const device`/`device`
-/// qualifier and Metal pointer element type.
-pub fn expectMslBufferSlots(
-    msl_src: []const u8,
-    fn_name: []const u8,
-    expected: []const MslBufferSlotSpec,
-) !void {
+/// that the `[[buffer(slot)]]` parameter matches its expected `const device`/`device` qualifier
+/// and Metal pointer element type.
+fn expectMslBufferSlot(msl_src: []const u8, fn_name: []const u8, expected: RefArg) !void {
     var sig_buf: [160]u8 = undefined;
     const prefix = try std.fmt.bufPrint(&sig_buf, "kernel void {s}(", .{fn_name});
     const start = std.mem.indexOf(u8, msl_src, prefix) orelse return error.MslKernelNotFound;
@@ -2427,46 +2509,55 @@ pub fn expectMslBufferSlots(
     if (depth != 0) return error.MslKernelMalformed;
     const params = msl_src[params_start .. pos - 1];
 
-    for (expected) |spec| {
-        var tag_buf: [32]u8 = undefined;
-        const tag = try std.fmt.bufPrint(&tag_buf, "[[buffer({d})]]", .{spec.slot});
-        const tag_pos = std.mem.indexOf(u8, params, tag) orelse return error.MslBufferSlotMissing;
-        const param_start = if (std.mem.lastIndexOfScalar(u8, params[0..tag_pos], ',')) |c| c + 1 else 0;
-        const decl = std.mem.trim(u8, params[param_start..tag_pos], " \t\r\n");
-        var want_buf: [96]u8 = undefined;
-        const want = if (spec.const_ro)
-            try std.fmt.bufPrint(&want_buf, "const device {s}*", .{spec.metal_type})
-        else
-            try std.fmt.bufPrint(&want_buf, "device {s}*", .{spec.metal_type});
-        if (!std.mem.startsWith(u8, decl, want)) return error.MslBufferSlotTypeMismatch;
-    }
+    var tag_buf: [32]u8 = undefined;
+    const tag = try std.fmt.bufPrint(&tag_buf, "[[buffer({d})]]", .{expected.slot});
+    const tag_pos = std.mem.indexOf(u8, params, tag) orelse return error.MslBufferSlotMissing;
+    const param_start = if (std.mem.lastIndexOfScalar(u8, params[0..tag_pos], ',')) |c| c + 1 else 0;
+    const decl = std.mem.trim(u8, params[param_start..tag_pos], " \t\r\n");
+    var want_buf: [96]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "{s}device {s}*", .{ if (expected.ro) "const " else "", expected.metal_type });
+    if (!std.mem.startsWith(u8, decl, want)) return error.MslBufferSlotTypeMismatch;
 }
 
-test "host: QSRV_UNPACK_CONTRACT matches MSL signature, ticket, and refuses wrong dtype or kernel" {
-    try expectMslBufferSlots(QSRV_UNPACK_MSL, QSRV_UNPACK_FN_NAME, &.{
-        .{ .slot = 0, .const_ro = true, .metal_type = "uint2" },
-        .{ .slot = 1, .const_ro = true, .metal_type = "ulong" },
-        .{ .slot = 2, .const_ro = false, .metal_type = "uint4" },
-    });
+test "host: QsrvUnpack matches its MSL signature and refuses wrong dtype, kernel or launch dims" {
+    try QsrvUnpack.expectMslSignature(QSRV_UNPACK_MSL);
 
     var arena: HostArena = .{};
-    const w_pack = arena.allocFacts(&.{ 4, 16, 1024 }, .uint8);
-    const ms = arena.allocFacts(&.{ 4, 16, 128 }, .uint64);
-    const q_out = arena.allocFacts(&.{ 4, 16, 2048 }, .int8);
-    const good: qs.op_contract.Facts(QsrvUnpackArg) = .init(.{
-        .w_pack = w_pack,
-        .ms = ms,
-        .q_out = q_out,
+    const launch: QsrvUnpackLaunch = .{ .total_rows = 64, .k_dim = 2048 };
+    const good: QsrvUnpack.Facts = .init(.{
+        .w_pack = arena.allocFacts(&.{ 4, 16, 1024 }, .uint8),
+        .ms = arena.allocFacts(&.{ 4, 16, 8 }, .uint64),
+        .q_out = arena.allocFacts(&.{ 4, 16, 2048 }, .int8),
     });
-    const v = try qs.op_contract.validate(&QSRV_UNPACK_CONTRACT, .metal, &good, {});
-    try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId(QSRV_UNPACK_FN_NAME));
+    const ticket = try QsrvUnpack.ticketFor(&good, launch);
+    try qs.op_contract.checkBind(ticket, qs.op_contract.kernelId(QSRV_UNPACK_FN_NAME));
     try std.testing.expectError(
         error.UnvalidatedDispatch,
-        qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("wrong_unpack_kernel")),
+        qs.op_contract.checkBind(ticket, qs.op_contract.kernelId("wrong_unpack_kernel")),
     );
+
+    for ([_]QsrvUnpackLaunch{
+        .{ .total_rows = 65, .k_dim = 2048 },
+        .{ .total_rows = 64, .k_dim = 2064 },
+        .{ .total_rows = 64, .k_dim = 2040 },
+        .{ .total_rows = 0, .k_dim = 2048 },
+        .{ .total_rows = std.math.maxInt(u32), .k_dim = std.math.maxInt(u32) - 15 },
+    }) |bad_launch| {
+        try std.testing.expectError(error.InvalidShape, QsrvUnpack.ticketFor(&good, bad_launch));
+    }
+    // Each buffer one row short on its own.
+    for ([_]struct { arg: QsrvUnpackArg, width: i32, dtype: qs.DType }{
+        .{ .arg = .w_pack, .width = 1024, .dtype = .uint8 },
+        .{ .arg = .ms, .width = 8, .dtype = .uint64 },
+        .{ .arg = .q_out, .width = 2048, .dtype = .int8 },
+    }) |c| {
+        var short = good;
+        short.set(c.arg, arena.allocFacts(&.{ 1, 63, c.width }, c.dtype));
+        try std.testing.expectError(error.InvalidShape, QsrvUnpack.ticketFor(&short, launch));
+    }
 
     // Negative: `.uint8` for `ms` MUST fail closed on CPU.
     var bad_ms = good;
-    bad_ms.set(.ms, arena.allocFacts(&.{ 4, 16, 128 }, .uint8));
-    try std.testing.expectError(error.InvalidDType, qs.op_contract.validate(&QSRV_UNPACK_CONTRACT, .metal, &bad_ms, {}));
+    bad_ms.set(.ms, arena.allocFacts(&.{ 4, 16, 8 }, .uint8));
+    try std.testing.expectError(error.InvalidDType, QsrvUnpack.ticketFor(&bad_ms, launch));
 }

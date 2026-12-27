@@ -84,6 +84,9 @@ pub const encodeAttnGateMulQuantPrefill = attn_prefill_epilogue.encodeAttnGateMu
 pub const AttnGateMulQuantPrefillSpec = attn_prefill_epilogue.AttnGateMulQuantPrefillSpec;
 pub const encodeAttnPrefillQkvPrepQuant = attn_prefill_qkv_prep.encodeAttnPrefillQkvPrepQuant;
 pub const AttnPrefillQkvPrepSpec = attn_prefill_qkv_prep.AttnPrefillQkvPrepSpec;
+pub const ATTN_PREFILL_QKV_PREP_BF16_BUNDLE = attn_prefill_qkv_prep.ATTN_PREFILL_QKV_PREP_BF16_BUNDLE;
+pub const encodeAttnPrefillQkvPrepKvBf16 = attn_prefill_qkv_prep.encodeAttnPrefillQkvPrepKvBf16;
+pub const AttnPrefillQkvPrepKvBf16Spec = attn_prefill_qkv_prep.AttnPrefillQkvPrepKvBf16Spec;
 
 pub const qkNormRope256Bundle = qk_norm_rope_256.qkNormRope256Bundle;
 pub const encodeQkNormRope256 = qk_norm_rope_256.encodeQkNormRope256;
