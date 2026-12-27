@@ -779,8 +779,11 @@ struct QsaPrefillNaxI8PairedCore {
         const uint u1 = s11.uni[2 * CAP_R + 1];
         const uint u2 = s11.uni[2 * CAP_R + 2];
         const uint u3 = s11.uni[2 * CAP_R + 3];
-        const uint ks_hi0 = metal::max(metal::max(u0 & 0xFFFFu, u1 & 0xFFFFu), metal::max(u2 & 0xFFFFu, u3 & 0xFFFFu));
-        const uint ks_hi1 = metal::max(metal::max(u0 >> 16u, u1 >> 16u), metal::max(u2 >> 16u, u3 >> 16u));
+        auto umax4_u32 = [](uint a, uint b, uint c, uint d) __attribute__((always_inline)) -> uint {
+            return metal::max(metal::max(a, b), metal::max(c, d));
+        };
+        const uint ks_hi0 = umax4_u32(u0 & 0xFFFFu, u1 & 0xFFFFu, u2 & 0xFFFFu, u3 & 0xFFFFu);
+        const uint ks_hi1 = umax4_u32(u0 >> 16u, u1 >> 16u, u2 >> 16u, u3 >> 16u);
         const float ks_mag0 = as_type<float>(ks_hi0 << 16u);
         const float ks_mag1 = as_type<float>(ks_hi1 << 16u);
         if (qs_is_nonfinite_f32(qs0_sc * ks_mag0) || qs_is_nonfinite_f32(max_s.x)) sum_s.x = qs_qnan_f32();

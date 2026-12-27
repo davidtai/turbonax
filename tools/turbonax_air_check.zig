@@ -4086,7 +4086,7 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_int8_row_quant_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp", .max_calls = 33, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_oq4e_attn_decode_core.qkh.hpp", .max_calls = 4, .reason = "existing integer/float max/min; migrate per kernel-nonfinite" },
-    .{ .rel_path = "groups/qsa/kernels/qsa_prefill_nax_i8_paired_core.qkh.hpp", .max_calls = 42, .reason = "Family 3 fixed: 32 int min/max/clamp/simd_max (incl. u32 ks_hi scan) + 10 softmax max guarded by per-row poison_0/1" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_prefill_nax_i8_paired_core.qkh.hpp", .max_calls = 39, .reason = "Family 3 fixed: 29 int min/max/clamp/simd_max (incl. u32 ks_hi scan) + 10 softmax max guarded by per-row poison_0/1" },
     .{ .rel_path = "groups/qsa/kernels/qsa_score_decode_core.qkh.hpp", .max_calls = 3, .reason = "Family 5: QSA indexer ReLU" },
     .{ .rel_path = "groups/qsa/kernels/qsa_score_i8_core.qkh.hpp", .max_calls = 4, .reason = "existing integer/float max/min; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_select_packed_core.qkh.hpp", .max_calls = 6, .reason = "existing select isnan/min/max; migrate per kernel-nonfinite" },
