@@ -4,8 +4,8 @@ Unified Apple Metal 4.0 row-factor (RF) INT8 and BF16 NAX GEMM core covering `sr
 
 ## Composition
 
-- `DenseInt8RfGemmCore::decode_tile_u32`: unsigned 1D threadgroup-index decoder with a `swz_span == 1` fast path and `metal::min`, eliminating signed `sdiv`/`srem` and keeping `DenseInt8FoldCore` AIR unchanged.
-- `DenseInt8RfGemmCore::store_tile` and `DenseInt8RfGemmCore::emit_out`: single full-tile / edge-tile store and epilogue for split-K raw partials (`kStoreKind == 2`) and plain scaled INT8 (`bf16`, `f16`, `f32`) or BF16 (`f32`) outputs (`kStoreKind == 0`), using `metal::min` (`@air.min.s.i32`) and unsigned widening pointer offsets (`size_t(uint(...))`).
+- `DenseInt8RfGemmCore::run`: inline signed 1D threadgroup-index decoder matching `src/kernels/gemm.metal` (`per_slice`/`ks`/`t` hoisted into the AGX constant program, no out-param helper overhead) with integer-only `rf_imin` (`metal::min` -> `@air.min.s.i32`), keeping `DenseInt8FoldCore` AIR unchanged.
+- `DenseInt8RfGemmCore::store_tile` and `DenseInt8RfGemmCore::emit_out`: single full-tile / edge-tile store and epilogue for split-K raw partials (`kStoreKind == 2`, with compile-time power-of-2 `N` stride folding for `N = 128, 64, 32`) and plain scaled INT8 (`bf16`, `f16`, `f32`) or BF16 (`f32`) outputs (`kStoreKind == 0`).
 - Runtime dispatch (`groups/dense_int8/src/rf_dispatch.zig`) derives device architecture from `dev.info.archName()` via `tune.machineKey` and binds every specialized pipeline through `groups/common/fc_pipeline.zig` (`compileStaticFc`, `compileAndBind`, `bindChecked`), with `prewarmGemmMode01` and strict `encodeGemmMode01Fc`.
 
 ## Registered Caller-Backed Graphs (30)

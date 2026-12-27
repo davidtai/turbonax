@@ -657,6 +657,8 @@ test "gpu-f4-rf-abba: real caller shapes paired A/B/B/A speed gate" {
         k: u32,
         route: rules.RfRoute = .default,
         rounds: usize = 7,
+        min_cb_ns: f64 = 1_000_000.0,
+        max_noise_retries: usize = 2,
     };
 
     // Every row is a live engine/plugin caller routed exclusively through `dense_rf_rules.rfConfigFor`
@@ -669,16 +671,16 @@ test "gpu-f4-rf-abba: real caller shapes paired A/B/B/A speed gate" {
     //     batched DFlash2 32x128 & 32x128_sp4 in dflash2.zig:324-332,341,370)
     //   - Inkling 2 BF16 router (`plugins/inkling2_hint8/src/inkling2/kernels.zig:4346-4348`)
     const rows = [_]SpeedRow{
-        // DeepSeek-V4.1-Flash trunk (more rounds on the two 350-900 us rows that exceeded 0.5% noise at 7 rounds)
+        // DeepSeek-V4.1-Flash trunk (longer CB window + retries on 350-900 us rows that exceeded 0.5% noise at 1 ms)
         .{ .label = "ds41_wqb_1024x32768x1280", .kind = .int8, .out_dt = .bfloat16, .m = 1024, .n = 32768, .k = 1280 },
         .{ .label = "ds41_wob_1024x5120x8192", .kind = .int8, .out_dt = .bfloat16, .m = 1024, .n = 5120, .k = 8192 },
-        .{ .label = "ds41_wob_2048x5120x8192", .kind = .int8, .out_dt = .bfloat16, .m = 2048, .n = 5120, .k = 8192, .rounds = 15 },
+        .{ .label = "ds41_wob_2048x5120x8192", .kind = .int8, .out_dt = .bfloat16, .m = 2048, .n = 5120, .k = 8192, .rounds = 15, .min_cb_ns = 4_000_000.0, .max_noise_retries = 4 },
         .{ .label = "ds41_sh_gu_1024x4608x5120", .kind = .int8, .out_dt = .bfloat16, .m = 1024, .n = 4608, .k = 5120 },
         .{ .label = "ds41_sh_dn_1024x5120x2304", .kind = .int8, .out_dt = .bfloat16, .m = 1024, .n = 5120, .k = 2304 },
         .{ .label = "ds41_wqa_1024x1792x5120", .kind = .int8, .out_dt = .bfloat16, .m = 1024, .n = 1792, .k = 5120 },
-        .{ .label = "ds41_wqa_4096x1792x5120", .kind = .int8, .out_dt = .bfloat16, .m = 4096, .n = 1792, .k = 5120, .rounds = 15 },
+        .{ .label = "ds41_wqa_4096x1792x5120", .kind = .int8, .out_dt = .bfloat16, .m = 4096, .n = 1792, .k = 5120, .rounds = 15, .min_cb_ns = 4_000_000.0, .max_noise_retries = 4 },
         // Qwen4-35B-A3B hyper-connection up (RF, K=256)
-        .{ .label = "q4_hcup_16x8192x256_128x64", .kind = .int8, .out_dt = .bfloat16, .m = 16, .n = 8192, .k = 256 },
+        .{ .label = "q4_hcup_16x8192x256_128x64", .kind = .int8, .out_dt = .bfloat16, .m = 16, .n = 8192, .k = 256, .rounds = 15, .min_cb_ns = 2_000_000.0, .max_noise_retries = 4 },
         // Inkling 2 Mini + DFlash2 + lm_head (all live tiles, MODE 1 split-K, f16 & f32 outputs)
         .{ .label = "ink2_kd_16x64x2304_64x128_sp4_m1", .kind = .int8, .out_dt = .int32, .m = 16, .n = 64, .k = 2304 },
         .{ .label = "ink2_w6_512x8640x2304_128x128", .kind = .int8, .out_dt = .bfloat16, .m = 512, .n = 8640, .k = 2304 },
@@ -687,7 +689,7 @@ test "gpu-f4-rf-abba: real caller shapes paired A/B/B/A speed gate" {
         .{ .label = "ink2_df_fc_256x2304x9216_128x64_sp2", .kind = .int8, .out_dt = .int32, .m = 256, .n = 2304, .k = 9216 },
         .{ .label = "ink2_df_fc_64x2304x9216_64x128_sp4", .kind = .int8, .out_dt = .int32, .m = 64, .n = 2304, .k = 9216 },
         .{ .label = "ink2_kvd_4096x1088x2304_128x256", .kind = .int8, .out_dt = .bfloat16, .m = 4096, .n = 1088, .k = 2304 },
-        .{ .label = "ink2_df_lmhead_32x201024x2304_32x128", .kind = .int8, .out_dt = .bfloat16, .m = 32, .n = 201024, .k = 2304, .route = .dflash_batch },
+        .{ .label = "ink2_df_lmhead_32x201024x2304_32x128", .kind = .int8, .out_dt = .bfloat16, .m = 32, .n = 201024, .k = 2304, .route = .dflash_batch, .rounds = 15, .min_cb_ns = 4_000_000.0, .max_noise_retries = 4 },
         .{ .label = "ink2_df_32x2304x4096_32x128_sp4", .kind = .int8, .out_dt = .int32, .m = 32, .n = 2304, .k = 4096, .route = .dflash_batch },
         .{ .label = "ink2_o_256x2304x3072_128x64_f16", .kind = .int8, .out_dt = .float16, .m = 256, .n = 2304, .k = 3072 },
         .{ .label = "ink2_kv_256x2048x2304_64x128_sg8_f32", .kind = .int8, .out_dt = .float32, .m = 256, .n = 2048, .k = 2304 },
@@ -715,7 +717,7 @@ test "gpu-f4-rf-abba: real caller shapes paired A/B/B/A speed gate" {
             0xA400 + i * 19,
             .random,
             &gate,
-            .{ .rounds = r.rounds },
+            .{ .rounds = r.rounds, .min_cb_ns = r.min_cb_ns, .max_noise_retries = r.max_noise_retries },
         );
     }
     try gate.finish(rows.len, "f4_rf");

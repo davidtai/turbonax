@@ -6,8 +6,9 @@
 //     (no served engine or plugin sets `TNX_GEMM_NO_DEAD_TG`).
 //   - Supports `bf16`, `f16`, and `f32` outputs for unsplit `int8` RF tiles, `i32` partials for
 //     split-K `int8` RF tiles, and `f32` outputs/partials for `bf16` router tiles.
-//   - Uses unsigned `decode_tile_u32`, integer-only `rf_imin`/`rf_umin` (`metal::min` -> `@air.min.{s,u}.i32`),
-//     and a single `store_tile` epilogue body. Zero stack arrays, IEEE-safe arithmetic.
+//   - Uses inline signed tile decode matching `gemm.metal` (`per_slice`/`ks`/`t` hoisted into AGX constant
+//     program), integer-only `rf_imin` (`metal::min` -> `@air.min.s.i32`), split-K narrow power-of-2
+//     `N` stride specialization, and a single `store_tile` epilogue body. Zero stack arrays, IEEE-safe.
 
 #ifndef QS_DENSE_INT8_RF_CORE_QKH_HPP
 #define QS_DENSE_INT8_RF_CORE_QKH_HPP
@@ -115,76 +116,11 @@ struct DenseInt8RfGemmCore {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    /// Integer-only `metal::min` wrappers: emit `@air.min.{s,u}.i32` (ternary `(a < b) ? a : b`
+    /// Integer-only `metal::min` wrapper: emits `@air.min.s.i32` (ternary `(a < b) ? a : b`
     /// lowers to `@llvm.smin.i32` and costs +2..3 AGX uniform/register slots inside `TNX_FOR_HELD`).
-    /// Overloaded on `int` and `uint` only so floating-point values cannot call them.
+    /// Overloaded on `int` only so floating-point values cannot call it.
     static QS_DEVICE QS_FORCEINLINE int rf_imin(int a, int b) {
         return metal::min(a, b);
-    }
-    static QS_DEVICE QS_FORCEINLINE uint rf_umin(uint a, uint b) {
-        return metal::min(a, b);
-    }
-
-    /// Unsigned 1D threadgroup-index decoder (`(ks, tm, tn)`) for `DenseInt8RfGemmCore`.
-    /// Uses unsigned division/remainder (eliminating signed `sdiv`/`srem`, S2), a `swz_span == 1`
-    /// fast path for unswizzled `SWZ == 0` tiles, and `rf_umin` (`@air.min.u.i32`).
-    static QS_DEVICE QS_FORCEINLINE bool decode_tile_u32(
-        uint tg_x,
-        uint tm_tot,
-        uint tn_tot,
-        uint swz_span,
-        uint grp,
-        bool order2d,
-        bool is_split,
-        uint split,
-        thread uint& ks_out,
-        thread uint& tm_out,
-        thread uint& tn_out
-    ) {
-        uint ks = 0u;
-        uint tm;
-        uint tn;
-        if (order2d) {
-            const uint gc = rf_umin(swz_span, tn_tot);
-            const uint bc = (tn_tot + gc - 1u) / gc;
-            uint t = tg_x;
-            if (is_split) {
-                const uint per_slice = ((tm_tot + grp - 1u) / grp) * grp * bc * gc;
-                ks = t / per_slice;
-                t = t % per_slice;
-            }
-            const uint gg = grp * gc;
-            const uint blk = t / gg;
-            const uint w_ = t % gg;
-            tm = (blk / bc) * grp + (w_ % grp);
-            tn = (blk % bc) * gc + (w_ / grp);
-        } else if (swz_span == 1u) {
-            uint t = tg_x;
-            if (is_split) {
-                const uint per_slice = tm_tot * tn_tot;
-                ks = t / per_slice;
-                t = t % per_slice;
-            }
-            tm = t / tn_tot;
-            tn = t % tn_tot;
-        } else {
-            uint t = tg_x;
-            if (is_split) {
-                const uint per_slice = ((tm_tot + grp - 1u) / grp) * grp * tn_tot;
-                ks = t / per_slice;
-                t = t % per_slice;
-            }
-            const uint gt = grp * tn_tot;
-            const uint gi = t / gt;
-            const uint rr = t % gt;
-            tm = gi * grp + (rr % grp);
-            tn = rr / grp;
-        }
-        if ((is_split && ks >= split) || tm >= tm_tot || tn >= tn_tot) return false;
-        ks_out = ks;
-        tm_out = tm;
-        tn_out = tn;
-        return true;
     }
 
     /// Single full-tile / edge-tile store helper shared by split-K partials and plain outputs.
@@ -203,7 +139,7 @@ struct DenseInt8RfGemmCore {
         using namespace mpp::tensor_ops;
         if (rows == BM && cols == BN) {
             tensor<device OutT, dextents<int32_t, 2>, tensor_inline> tOut(
-                dst + base + size_t(uint(m0)) * size_t(uint(n_cols)) + size_t(uint(n0)),
+                dst + base + size_t(m0) * size_t(n_cols) + size_t(n0),
                 dextents<int32_t, 2>(BN, BM),
                 array<int32_t, 2>({1, n_cols})
             );
@@ -212,7 +148,7 @@ struct DenseInt8RfGemmCore {
             TNX_FOR_HELD(tile, i_, r_, c_) {
                 const int n = n0 + c_;
                 const int m = m0 + r_;
-                if (m < m_rows && n < n_cols) dst[base + size_t(uint(m)) * size_t(uint(n_cols)) + size_t(uint(n))] = tile[i_];
+                if (m < m_rows && n < n_cols) dst[base + size_t(m) * size_t(n_cols) + size_t(n)] = tile[i_];
             }
         }
     }
@@ -239,8 +175,21 @@ struct DenseInt8RfGemmCore {
         (void)tB;
         device OutT* dst = reinterpret_cast<device OutT*>(b.qs__op_y);
         if constexpr (kStoreKind == 2) {
-            const size_t base = size_t(uint(ks)) * size_t(uint(m_rows)) * size_t(uint(n_cols));
-            store_tile<BM, BN, OutT>(dst, base, cT, m0, n0, rows, cols, m_rows, n_cols);
+            // Fold power-of-2 narrow split-K output strides (router N=128, kd/vd N=64/32)
+            // into compile-time shifts on the function-constant `n_cols`; untaken branches DCE.
+            if (n_cols == 128) {
+                const size_t base = size_t(ks) * size_t(m_rows) * 128u;
+                store_tile<BM, BN, OutT>(dst, base, cT, m0, n0, rows, cols, m_rows, 128);
+            } else if (n_cols == 64) {
+                const size_t base = size_t(ks) * size_t(m_rows) * 64u;
+                store_tile<BM, BN, OutT>(dst, base, cT, m0, n0, rows, cols, m_rows, 64);
+            } else if (n_cols == 32) {
+                const size_t base = size_t(ks) * size_t(m_rows) * 32u;
+                store_tile<BM, BN, OutT>(dst, base, cT, m0, n0, rows, cols, m_rows, 32);
+            } else {
+                const size_t base = size_t(ks) * size_t(m_rows) * size_t(n_cols);
+                store_tile<BM, BN, OutT>(dst, base, cT, m0, n0, rows, cols, m_rows, n_cols);
+            }
         } else {
             auto dT = op.template get_destination_cooperative_tensor<AT, BT, OutT>();
             if constexpr (IS_INT8) {
@@ -276,33 +225,48 @@ struct DenseInt8RfGemmCore {
         typedef typename Store::OutT OutT;
 
         constexpr int FIXED_N = Loader::kFixedN;
-        const uint u_m = p.qs__op_m_rows;
+        const int m_rows = int(p.qs__op_m_rows);
         const int n_cols = (FIXED_N > 0) ? FIXED_N : tnx_fc_di8_n;
-        const uint u_n = (FIXED_N > 0) ? uint(FIXED_N) : uint(tnx_fc_di8_n);
-        const int m_rows = int(u_m);
-        const uint tn_tot = (u_n + uint(BN - 1)) / uint(BN);
-        const uint tm_tot = (u_m + uint(BM - 1)) / uint(BM);
-        const uint swz_span = 1u << uint(tnx_fc_di8_swz);
-        const uint grp = rf_umin(swz_span, tm_tot);
-        uint u_ks = 0u, u_tm = 0u, u_tn = 0u;
-        if (!decode_tile_u32(
-                QS_BLOCK_IDX_X(), tm_tot, tn_tot, swz_span, grp,
-                tnx_fc_di8_order2d,
-                Loader::kSplitGt1, uint(tnx_fc_di8_split), u_ks, u_tm, u_tn))
-        {
-            return;
-        }
-        const int ks = int(u_ks);
-        const int m0 = int(u_tm) * BM;
-        const int n0 = int(u_tn) * BN;
         const int k_dim = tnx_fc_di8_k;
-        const uint u_kl = uint(k_dim) / uint(tnx_fc_di8_split);
-        const int kl = int(u_kl);
-
+        const int split = tnx_fc_di8_split;
+        const int kl = k_dim / split;
+        const int tn_tot = (n_cols + BN - 1) / BN;
+        const int tm_tot = (m_rows + BM - 1) / BM;
+        const int swz_span = 1 << tnx_fc_di8_swz;
+        const int grp = rf_imin(swz_span, tm_tot);
+        const int tg_x = int(QS_BLOCK_IDX_X());
+        // Signed 1D tile decode matching `src/kernels/gemm.metal` (`NO_DEAD_TG == 0`):
+        // inline (no out-param helper) with unconditional `per_slice`/`ks`/`t` so Metal 4.0
+        // hoists reciprocals into `_agc.main.constant_program` with zero prologue bloat.
+        int ks = 0;
+        int tm;
+        int tn;
+        if (tnx_fc_di8_order2d) {
+            const int gc = rf_imin(swz_span, tn_tot);
+            const int bc = (tn_tot + gc - 1) / gc;
+            const int per_slice = ((tm_tot + grp - 1) / grp) * grp * bc * gc;
+            ks = tg_x / per_slice;
+            const int t = tg_x % per_slice;
+            const int blk = t / (grp * gc);
+            const int w_ = t % (grp * gc);
+            tm = (blk / bc) * grp + (w_ % grp);
+            tn = (blk % bc) * gc + (w_ / grp);
+        } else {
+            const int per_slice = ((tm_tot + grp - 1) / grp) * grp * tn_tot;
+            ks = tg_x / per_slice;
+            const int t = tg_x % per_slice;
+            const int gi = t / (grp * tn_tot);
+            const int rr = t % (grp * tn_tot);
+            tm = gi * grp + (rr % grp);
+            tn = rr / grp;
+        }
+        if ((Loader::kSplitGt1 && ks >= split) || tm >= tm_tot || tn >= tn_tot) return;
+        const int m0 = tm * BM;
+        const int n0 = tn * BN;
         const int rows = rf_imin(BM, m_rows - m0);
         const int cols = rf_imin(BN, n_cols - n0);
-        device TX* x_ptr = const_cast<device TX*>(reinterpret_cast<const device TX*>(b.qs__op_x)) + size_t(uint(m0)) * size_t(uint(k_dim)) + size_t(u_ks) * size_t(u_kl);
-        device TX* w_ptr = const_cast<device TX*>(reinterpret_cast<const device TX*>(b.qs__op_w)) + size_t(uint(n0)) * size_t(uint(k_dim)) + size_t(u_ks) * size_t(u_kl);
+        device TX* x_ptr = const_cast<device TX*>(reinterpret_cast<const device TX*>(b.qs__op_x)) + size_t(m0) * size_t(k_dim) + size_t(ks) * size_t(kl);
+        device TX* w_ptr = const_cast<device TX*>(reinterpret_cast<const device TX*>(b.qs__op_w)) + size_t(n0) * size_t(k_dim) + size_t(ks) * size_t(kl);
         tensor<device TX, dextents<int32_t, 2>, tensor_inline> tA(x_ptr, dextents<int32_t, 2>(kl, rows), array<int32_t, 2>({1, k_dim}));
         tensor<device TX, dextents<int32_t, 2>, tensor_inline> tB(w_ptr, dextents<int32_t, 2>(kl, cols), array<int32_t, 2>({1, k_dim}));
 
@@ -324,10 +288,9 @@ struct DenseInt8RfGemmCore {
             auto b0 = tB.template slice<64, BN>(0, 0);
             auto cT = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), TACC>();
             TNX_FOR_HELD_V(cT, i_) cT[i_] = 0;
-            const uint k_blocks = u_kl / 64u;
-            for (uint kb = 0u; kb < k_blocks; ++kb) {
-                auto sa = tA.template slice<64, BM>(int(kb * 64u), 0);
-                auto sb = tB.template slice<64, BN>(int(kb * 64u), 0);
+            for (int kb = 0; kb < kl / 64; ++kb) {
+                auto sa = tA.template slice<64, BM>(kb * 64, 0);
+                auto sb = tB.template slice<64, BN>(kb * 64, 0);
                 op.run(sa, sb, cT);
             }
             emit_out<BM, BN, IS_INT8, Store::kStoreKind, OutT>(
