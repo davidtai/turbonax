@@ -692,6 +692,79 @@ test "gpu-hint8-convert-parity: 2/3 linear converters (MXFP8, affine8 bf16/f16 x
     std.debug.print("[HINT8-CONVERT] 2/3 linear converters ({d} cases across MXFP8/affine8 x block/row x K=64..16640 + zero-row): PASS\n", .{cases.len});
 }
 
+/// Rows of the non-finite test: 1 NaN group, 2 +Inf group, 3 -Inf group, 4 all groups NaN; 0 and 5 stay finite.
+const NF_ROWS = 6;
+
+/// Converts `[NF_ROWS, k]` twice, clean and with a NaN or an Inf in the scale of the last group of a row. The scale of
+/// every block that holds such a group must not be finite; all other scales and codes must stay as they are.
+fn checkNonFiniteLinear(ctx: *qs.Context, arena: *qs.Arena, rnd: std.Random, layout: quant.ConvertLayout, k: u32) !void {
+    errdefer std.debug.print("[HINT8-CONVERT] non-finite scale, {s} K={d} FAIL\n", .{ @tagName(layout), k });
+    try arena.reset();
+    const n: usize = NF_ROWS;
+    const ki: i32 = @intCast(k);
+    const fmt = quant.linearFormat(k, layout) orelse return error.InvalidShape;
+    const g_dim: u32 = 32;
+    const groups: usize = k / g_dim;
+    const nseg: usize = if (fmt.scale == .row) 1 else k / fmt.h;
+    const width: usize = k / nseg;
+
+    const w = try arena.allocTensor(&.{ NF_ROWS, @divExact(ki, 4) }, .uint32);
+    for (w.hostSlice(u32).?) |*x| x.* = rnd.int(u32);
+    var sc: [2]qs.Tensor = undefined;
+    for (&sc) |*t| t.* = try arena.allocTensor(&.{ NF_ROWS, @intCast(groups) }, .bfloat16);
+    for (sc[0].hostSlice(u16).?) |*x| x.* = f32ToBf16U16(0.01 + 0.1 * rnd.float(f32));
+    @memcpy(sc[1].hostSlice(u16).?, sc[0].hostSlice(u16).?);
+    const planted = sc[1].hostSlice(u16).?;
+    planted[1 * groups + groups - 1] = 0x7FC0;
+    planted[2 * groups + groups - 1] = 0x7F80;
+    planted[3 * groups + groups - 1] = 0xFF80;
+    @memset(planted[4 * groups ..][0..groups], 0x7FC0);
+
+    var q: [2][]const i8 = undefined;
+    var s: [2][]const f32 = undefined;
+    for (0..2) |i| {
+        const q_g = try harness.allocGuardedTensor(arena, &.{ NF_ROWS, ki }, .int8, true);
+        const s_g = if (fmt.scale == .row)
+            try harness.allocGuardedTensor(arena, &.{NF_ROWS}, .float32, true)
+        else
+            try harness.allocGuardedTensor(arena, &.{ @intCast(nseg), NF_ROWS }, .float32, true);
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try quant.encodeConvertLinear(ctx.dev, &ctx.pipelines, &enc, .{ .source = .affine8, .layout = layout, .w = w, .sc = sc[i], .q = q_g.view, .s = s_g.view, .group_size = g_dim });
+        enc.end();
+        _ = try cb.commitAndWait();
+        q[i] = q_g.view.hostSlice(i8).?;
+        s[i] = s_g.view.hostSlice(f32).?;
+    }
+    for (0..n) |r| for (0..nseg) |seg| {
+        const at = seg * n + r;
+        errdefer std.debug.print("[HINT8-CONVERT] row {d} block {d}: scale {e}, without the plant {e}\n", .{ r, seg, s[1][at], s[0][at] });
+        try std.testing.expect(std.math.isFinite(s[0][at]));
+        if (r == 4 or (r >= 1 and r <= 3 and seg == nseg - 1)) {
+            if (r == 1 or r == 4) try std.testing.expect(std.math.isNan(s[1][at])) else try std.testing.expect(!std.math.isFinite(s[1][at]));
+            continue;
+        }
+        try std.testing.expectEqual(@as(u32, @bitCast(s[0][at])), @as(u32, @bitCast(s[1][at])));
+        const col = r * k + seg * width;
+        try std.testing.expectEqualSlices(i8, q[0][col..][0..width], q[1][col..][0..width]);
+    };
+}
+
+test "gpu-hint8-convert-parity: a NaN or Inf in one block stays in the int8 scale" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x7480_c0a1_4004);
+    const rnd = prng.random();
+    // Row scales: every number of simdgroups per row (1, 2, 4, 8), H of 64, 128 and 256, and the two-pass path.
+    const row_ks = [_]u32{ 192, 512, 896, 1664, 2048, 4096, 8192 };
+    const block_ks = [_]u32{ 192, 384, 2048 };
+    for (row_ks) |k| try checkNonFiniteLinear(&ctx, &arena, rnd, .row, k);
+    for (block_ks) |k| try checkNonFiniteLinear(&ctx, &arena, rnd, .block, k);
+    std.debug.print("[HINT8-CONVERT] NaN and Inf stay in the scale ({d} row and {d} block layouts): PASS\n", .{ row_ks.len, block_ks.len });
+}
+
 test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (9/9)" {
     const allocator = std.testing.allocator;
     var ctx = try qs.Context.init(allocator);
@@ -791,7 +864,7 @@ test "gpu-hint8-convert-parity: 3/3 compiled core-math GPU mutants killed (9/9)"
                 .killed_outputs = &.{.{ .output_idx = 0, .min_kills = 1 }},
             },
             .{
-                .patch = .{ .name = "quant_scale_div", .site_class = .quantization, .needle = "metal::precise::divide(row_amax, 127.0f)", .replacement = "metal::precise::divide(row_amax, 63.0f)" },
+                .patch = .{ .name = "quant_scale_div", .site_class = .quantization, .needle = "metal::precise::divide(amax, 127.0f)", .replacement = "metal::precise::divide(amax, 63.0f)" },
                 .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 1 }},
             },
         };

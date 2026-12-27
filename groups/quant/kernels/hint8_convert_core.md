@@ -31,6 +31,7 @@ Single-pass GPU converters from packed 4-bit or 8-bit model weights into HINT8 (
   - `e4m3` and `ue8m0` (with `e = 0 -> 2^-127 = 0x00400000`) match `retrofit.zig`.
   - Affine-8 scales are restricted to 16-bit (`bfloat16` / `float16`); `float32` scales are refused fail-closed by `op_contract`.
   - Scale quantization uses `sv = max(precise::divide(amax, 127.0f), 1e-20f)`, `inv = precise::divide(1.0f, sv)`, `char(int(clamp(rint(v * inv), -127.0f, 127.0f)))`.
+- **NaN and Inf stay in the scale.** The rotation spreads a NaN over its whole block, so inside a block a float max of `|v|` keeps it. Between the blocks of a row, and for the floor, the max runs on the bits of `|v|` (`qs_nonfinite.h`), where a NaN is larger than every number. For finite weights the result has the same bits as the float max.
 - **AIR Budget:** 0 stack allocas, 0 unintended outlines, 0 warnings across all 24 graphs.
 
 ## Verification
