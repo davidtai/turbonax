@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const nax_bf16 = @import("turbonax_nax_bf16");
 const harness = @import("gpu_gate_harness.zig");
 
@@ -89,8 +90,8 @@ fn assertBf16AltSentinelEqual(v1: harness.GuardedTensor, v2: harness.GuardedTens
 
 // ── Stock MLX 0.33.0 Reference Arm (`qs.metal_units`, `.mlx_safe`) ──
 
-const StockSplitKAccumParams = if (@hasDecl(qs.mlx_nax_gemm, "QsMlxSplitKAccumParams"))
-    qs.mlx_nax_gemm.QsMlxSplitKAccumParams
+const StockSplitKAccumParams = if (@hasDecl(qs_ops.mlx_nax_gemm, "QsMlxSplitKAccumParams"))
+    qs_ops.mlx_nax_gemm.QsMlxSplitKAccumParams
 else
     extern struct {
         k_partitions: i32,
@@ -267,28 +268,25 @@ fn compileStockDequantPso(ctx: *qs.Context, fmt: AffineFormat) !qs.Pipeline {
 }
 
 const StockDequantArg = enum { w_q, w_scales, w_biases, out };
-const StockDequantRoute = enum { metal };
-const STOCK_DEQUANT_CONTRACT: qs.op_contract.OpContract(StockDequantArg, StockDequantRoute, void, void) = .{
-    .args = .init(.{
-        .w_q = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .w_scales = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .w_biases = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-        .out = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .at_least, .in_place_with = null },
-    }),
-    .kernels = .init(.{ .metal = &STOCK_DEQUANT_FN_NAMES }),
-    .dims = struct {
-        fn run(facts: *const qs.op_contract.Facts(StockDequantArg), _: void) qs.op_contract.Error!qs.op_contract.Need(StockDequantArg, void) {
-            var elems: std.EnumArray(StockDequantArg, u64) = std.EnumArray(StockDequantArg, u64).initFill(0);
-            inline for (std.enums.values(StockDequantArg)) |tag| {
-                const af = facts.get(tag) orelse return error.InvalidShape;
-                var n: u64 = 1;
-                for (0..af.ndim) |di| n = try qs.op_contract.checkedMulU64(n, try qs.op_contract.checkedPosDimU32(af.shape[di]));
-                elems.set(tag, n);
-            }
-            return .{ .dims = {}, .elems = elems };
-        }
-    }.run,
-};
+const StockDequantLaunch = struct { fmt: AffineFormat, rows: u32, k: u32 };
+
+fn stockDequantElems(_: *const qs.op_contract.Facts(StockDequantArg), p: StockDequantLaunch) qs.op_contract.Error!std.EnumArray(StockDequantArg, u64) {
+    if (p.rows == 0 or p.k == 0 or p.k % p.fmt.group_size != 0) return error.InvalidShape;
+    const groups = @as(u64, p.rows) * (p.k / p.fmt.group_size);
+    return .init(.{
+        .w_q = groups * (p.fmt.group_size * p.fmt.bits / 32),
+        .w_scales = groups,
+        .w_biases = groups,
+        .out = @as(u64, p.rows) * p.k,
+    });
+}
+
+const StockDequant = harness.RefLauncher(StockDequantArg, StockDequantLaunch, &STOCK_DEQUANT_FN_NAMES, .init(.{
+    .w_q = .{ .slot = 0, .ro = true, .rank = 2, .dtype = .uint32, .metal_type = "uint32_t" },
+    .w_scales = .{ .slot = 1, .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat16_t" },
+    .w_biases = .{ .slot = 2, .ro = true, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat16_t" },
+    .out = .{ .slot = 3, .ro = false, .rank = 2, .dtype = .bfloat16, .metal_type = "bfloat16_t" },
+}), stockDequantElems);
 
 fn encodeStockDequantWithPso(
     enc: *qs.Encoder,
@@ -301,28 +299,20 @@ fn encodeStockDequantWithPso(
     rows: u32,
     k: u32,
 ) !void {
-    const facts: qs.op_contract.Facts(StockDequantArg) = .init(.{
-        .w_q = w_q.facts(),
-        .w_scales = w_scales.facts(),
-        .w_biases = w_biases.facts(),
-        .out = out.facts(),
-    });
-    const v = try qs.op_contract.validate(&STOCK_DEQUANT_CONTRACT, .metal, &facts, {});
+    const tensors: StockDequant.Tensors = .init(.{ .w_q = w_q, .w_scales = w_scales, .w_biases = w_biases, .out = out });
+    const ticket = try StockDequant.ticketForTensors(tensors, .{ .fmt = fmt, .rows = rows, .k = k });
     const pf: u32 = fmt.packFactor8();
     const nt_total: u64 = (@as(u64, rows) * @as(u64, k)) / pf;
     const gx: u32 = k / pf;
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(w_q, 0);
-    try enc.setTensorReadOnly(w_scales, 1);
-    try enc.setTensorReadOnly(w_biases, 2);
-    try enc.setTensor(out, 3);
+    try enc.bindPipeline(ticket, pso);
+    try StockDequant.bindTensors(enc, tensors);
     if (nt_total <= std.math.maxInt(u32)) {
         const nt: u32 = @intCast(nt_total);
         const tg_x: u32 = @min(pso.max_tg_threads, nt);
-        try enc.launchThreads(v.ticket(), .{ nt, 1, 1 }, .{ tg_x, 1, 1 });
+        try enc.launchThreads(ticket, .{ nt, 1, 1 }, .{ tg_x, 1, 1 });
     } else {
         const tg_x: u32 = @min(pso.max_tg_threads, gx);
-        try enc.launchThreads(v.ticket(), .{ gx, rows, 1 }, .{ tg_x, 1, 1 });
+        try enc.launchThreads(ticket, .{ gx, rows, 1 }, .{ tg_x, 1, 1 });
     }
 }
 
@@ -853,7 +843,7 @@ fn runDqThinParityCase(ctx: *qs.Context, label: []const u8, fmt: AffineFormat, m
         var enc = try cb.beginCompute();
         try encodeStockDequantWithPso(&enc, dq_pso, fmt, w_q.t, w_s.t, w_b.t, dq_ref.t, n, k);
         enc.memoryBarrierBuffers();
-        try qs.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, x.t, dq_ref.t, y_v1.t, null, true, .mlx);
+        try qs_ops.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, x.t, dq_ref.t, y_v1.t, null, true, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -1310,29 +1300,53 @@ test "gpu-nax-bf16-affine-abba: standard speed gate vs MLX 0.33.0" {
     try speed_result;
 }
 
-test "host: STOCK_DEQUANT_CONTRACT authorizes all 18 affine_dequantize kernels and rejects wrong dtype or kernel" {
+test "host: StockDequant authorizes all 18 affine_dequantize kernels and refuses wrong dtype, kernel or launch dims" {
     const src = qs.metal_units.get(.kg_ops_dequantize_mlx).source;
     try std.testing.expect(std.mem.indexOf(u8, src, "affine_dequantize") != null);
     var a: harness.HostArena = .{};
-    const good: qs.op_contract.Facts(StockDequantArg) = .init(.{
-        .w_q = a.allocFacts(&.{ 512, 256 }, .uint32),
-        .w_scales = a.allocFacts(&.{ 512, 32 }, .bfloat16),
-        .w_biases = a.allocFacts(&.{ 512, 32 }, .bfloat16),
-        .out = a.allocFacts(&.{ 512, 2048 }, .bfloat16),
-    });
-    const v = try qs.op_contract.validate(&STOCK_DEQUANT_CONTRACT, .metal, &good, {});
     for ([_]u32{ 32, 64, 128 }) |gs| {
         for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |bits| {
+            const fmt: AffineFormat = .{ .group_size = gs, .bits = bits };
+            const words: i32 = @intCast(2048 * bits / 32);
+            const groups: i32 = @intCast(2048 / gs);
+            const good: StockDequant.Facts = .init(.{
+                .w_q = a.allocFacts(&.{ 512, words }, .uint32),
+                .w_scales = a.allocFacts(&.{ 512, groups }, .bfloat16),
+                .w_biases = a.allocFacts(&.{ 512, groups }, .bfloat16),
+                .out = a.allocFacts(&.{ 512, 2048 }, .bfloat16),
+            });
+            const launch: StockDequantLaunch = .{ .fmt = fmt, .rows = 512, .k = 2048 };
+            const ticket = try StockDequant.ticketFor(&good, launch);
             var buf: [96]u8 = undefined;
-            const fn_z = stockDequantFnName(.{ .group_size = gs, .bits = bits }, &buf);
-            try qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId(fn_z));
+            try qs.op_contract.checkBind(ticket, qs.op_contract.kernelId(stockDequantFnName(fmt, &buf)));
+            try std.testing.expectError(
+                error.UnvalidatedDispatch,
+                qs.op_contract.checkBind(ticket, qs.op_contract.kernelId("affine_dequantize_unknown")),
+            );
+
+            for ([_]StockDequantLaunch{
+                .{ .fmt = fmt, .rows = 513, .k = 2048 },
+                .{ .fmt = fmt, .rows = 512, .k = 2048 + gs },
+                .{ .fmt = fmt, .rows = 512, .k = 2047 },
+                .{ .fmt = fmt, .rows = 0, .k = 2048 },
+            }) |bad_launch| {
+                try std.testing.expectError(error.InvalidShape, StockDequant.ticketFor(&good, bad_launch));
+            }
+            // Each buffer one row short on its own.
+            for ([_]struct { arg: StockDequantArg, width: i32, dtype: qs.DType }{
+                .{ .arg = .w_q, .width = words, .dtype = .uint32 },
+                .{ .arg = .w_scales, .width = groups, .dtype = .bfloat16 },
+                .{ .arg = .w_biases, .width = groups, .dtype = .bfloat16 },
+                .{ .arg = .out, .width = 2048, .dtype = .bfloat16 },
+            }) |c| {
+                var short = good;
+                short.set(c.arg, a.allocFacts(&.{ 511, c.width }, c.dtype));
+                try std.testing.expectError(error.InvalidShape, StockDequant.ticketFor(&short, launch));
+            }
+
+            var bad_dt = good;
+            bad_dt.set(.w_scales, a.allocFacts(&.{ 512, groups }, .float32));
+            try std.testing.expectError(error.InvalidDType, StockDequant.ticketFor(&bad_dt, launch));
         }
     }
-    try std.testing.expectError(
-        error.UnvalidatedDispatch,
-        qs.op_contract.checkBind(v.ticket(), qs.op_contract.kernelId("affine_dequantize_unknown")),
-    );
-    var bad_dt = good;
-    bad_dt.set(.w_scales, a.allocFacts(&.{ 512, 32 }, .float32));
-    try std.testing.expectError(error.InvalidDType, qs.op_contract.validate(&STOCK_DEQUANT_CONTRACT, .metal, &bad_dt, {}));
 }

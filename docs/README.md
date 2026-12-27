@@ -22,10 +22,9 @@ Use the [glossary](#terms) for notation, [source map](#source-map) for project f
 
 ## The problem
 
-In the [M5 Ultra measurements](../README.md#measured-format-rates), an 8192³ matrix multiply ran at
-236.0 TOP/s with int8 inputs and 128.9 TFLOP/s with bf16 inputs. The [serving results](paper/README.md#summary)
-also include time spent moving data, routing tokens and running other kernels. The challenge is to put weights and activations into int8 with little loss of accuracy. A second goal is that a kernel
-gives the same bits as a reference that anyone can run.
+The challenge is to put weights and activations into int8 with little loss of accuracy. A second goal is that a kernel
+gives the same bits as a reference that anyone can run. The [research report](paper/README.md#summary) covers serving,
+which also spends time moving data, routing tokens and running other kernels.
 
 ## The idea
 

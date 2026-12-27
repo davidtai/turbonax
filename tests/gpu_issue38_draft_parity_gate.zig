@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const gdn = @import("turbonax_gdn");
 const qsa = @import("turbonax_qsa");
 const nax_int8 = @import("turbonax_nax_int8");
@@ -552,22 +553,22 @@ test "gpu-issue38-parity: QsaScoreDecodeExtra matches Metal-pooled QsaScoreDecod
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, blk_raw, blk_f32);
+            try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, blk_raw, blk_f32);
             enc.memoryBarrierBuffers();
-            try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, blk_f32, blk_mean_f32, 1, .mean, .mlx);
+            try qs_ops.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, blk_f32, blk_mean_f32, 1, .mean, .mlx);
             enc.memoryBarrierBuffers();
-            try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, blk_mean_f32, blk_mean_bf16);
+            try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, blk_mean_f32, blk_mean_bf16);
             enc.memoryBarrierBuffers();
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, blk_mean_bf16, knorm_t, blk_norm_bf16, eps, .fast_lossless);
+            try qs_ops.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, blk_mean_bf16, knorm_t, blk_norm_bf16, eps, .fast_lossless);
             enc.memoryBarrierBuffers();
             if (tc.rope_dims > 0) {
                 var norm_4d = try qs.Tensor.initContiguous(blk_norm_bf16.mtlBuf(), blk_norm_bf16.byteOffset(), blk_norm_bf16.hostPtr(), &.{ 1, 1, @intCast(tc.n_extra), 128 }, .bfloat16);
                 norm_4d.owner = blk_norm_bf16.owner;
-                try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, blk_rot_bf16, tc.rope_dims, false, theta, @floatFromInt(ratio), @intCast(tc.abs_blk0 / ratio), .mlx);
+                try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, blk_rot_bf16, tc.rope_dims, false, theta, @floatFromInt(ratio), @intCast(tc.abs_blk0 / ratio), .mlx);
             } else {
                 var rot_2d = try qs.Tensor.initContiguous(blk_rot_bf16.mtlBuf(), blk_rot_bf16.byteOffset(), blk_rot_bf16.hostPtr(), &.{ @intCast(tc.n_extra), 128 }, .bfloat16);
                 rot_2d.owner = blk_rot_bf16.owner;
-                try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, blk_norm_bf16, rot_2d);
+                try qs_ops.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, blk_norm_bf16, rot_2d);
             }
             enc.end();
             _ = try cb.commitAndWait();

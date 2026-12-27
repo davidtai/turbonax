@@ -118,11 +118,12 @@ fn dispatchGemvMut(ctx: *qs.Context, pso: qs.Pipeline, u: GemvMutCtx) !void {
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(u.x_rot, 0);
-    try enc.setTensorReadOnly(u.wq, 1);
-    try enc.setTensorReadOnly(u.ws, 2);
-    try enc.setTensor(u.y_v2, 3);
-    try enc.setValue(nax_int8.graphs.GemvParams, &u.params, 4);
+    const root = nax_int8.graphs.graph_nax_int8_gemv_i8_b256f_m1_bf16.single;
+    try enc.setTensorReadOnly(u.x_rot, comptime nax_int8.dispatch.bufSlot(root, "x_in"));
+    try enc.setTensorReadOnly(u.wq, comptime nax_int8.dispatch.bufSlot(root, "w_q"));
+    try enc.setTensorReadOnly(u.ws, comptime nax_int8.dispatch.bufSlot(root, "w_s"));
+    try enc.setTensor(u.y_v2, comptime nax_int8.dispatch.bufSlot(root, "y_out"));
+    try enc.setValue(nax_int8.graphs.GemvParams, &u.params, comptime nax_int8.dispatch.paramsSlot(root));
     try enc.launchThreadgroups(v.ticket(), u.grid, u.tg);
     enc.end();
     _ = try cb.commitAndWait();

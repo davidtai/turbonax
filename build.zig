@@ -186,6 +186,7 @@ pub fn build(b: *std.Build) void {
     const qs_mod = qs_dep.module("quicksilver");
     const qmlx_mod = qs_dep.module("quickmlx");
     const fusion_mod = qs_dep.module("quickgroup_fusion");
+    const ops_host_mod = qs_dep.module("quickgroup_ops_host");
 
     const host_target = b.graph.host;
     // Build turbonax-fusion-gen and its graph modules in debug mode: it runs once for <1s,
@@ -412,6 +413,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
@@ -1097,6 +1099,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_hc", .module = hc_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
@@ -1132,6 +1135,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_hc", .module = hc_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
@@ -1167,6 +1171,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
@@ -1440,6 +1445,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
@@ -1516,6 +1522,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
@@ -1603,6 +1610,18 @@ pub fn build(b: *std.Build) void {
     const run_dflash2_kgdag_gpu = b.addRunArtifact(dflash2_kgdag_abba_test);
     run_dflash2_kgdag_gpu.has_side_effects = true;
     gpu_dflash2_kgdag_gate_step.dependOn(&run_dflash2_kgdag_gpu.step);
+
+    const dflash2_selector_abba_test = addStrictTest(b, .{
+        .name = "turbonax-dflash2-selector-gate",
+        .root_module = pr15_gate_mod,
+        .filters = &.{"gpu-dflash2-selector-abba:"},
+    });
+    const gpu_dflash2_selector_compile_step = b.step("gpu-dflash2-selector-compile", "Compile 7-row DFlash2 selector (L117 edges_probs + L174 sampled_select) GPU speed gate");
+    gpu_dflash2_selector_compile_step.dependOn(&b.addInstallArtifact(dflash2_selector_abba_test, .{}).step);
+    const gpu_dflash2_selector_gate_step = b.step("gpu-dflash2-selector-gate", "Run 7-row DFlash2 selector M5 Ultra speed gate + OOB bound checks");
+    const run_dflash2_selector_gpu = b.addRunArtifact(dflash2_selector_abba_test);
+    run_dflash2_selector_gpu.has_side_effects = true;
+    gpu_dflash2_selector_gate_step.dependOn(&run_dflash2_selector_gpu.step);
 
     // Wave 11 Hybrid Hot/Cold BF16 NAX HINT4L MoE GPU parity & A/B/B/A gate (`1 <= M <= 511`, `T_HOT=4`)
     const hybrid_moe_gate_mod = b.createModule(.{
@@ -1775,6 +1794,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
         },
@@ -1885,6 +1905,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_nax_int8", .module = nax_int8_mod },
@@ -2147,6 +2168,29 @@ pub fn build(b: *std.Build) void {
     run_qsa_prefill_nonfinite.has_side_effects = true;
     gpu_qsa_prefill_nonfinite_parity_step.dependOn(&run_qsa_prefill_nonfinite.step);
 
+    // The installed macOS's matmul2d cooperative-tensor map against groups/common/mpp.metal's rule
+    const mpp_map_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_mpp_map_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    mpp_map_mod.addAnonymousImport("mpp_metal", .{ .root_source_file = b.path("groups/common/mpp.metal") });
+    const mpp_map_test = addStrictTest(b, .{
+        .name = "turbonax-mpp-map",
+        .root_module = mpp_map_mod,
+        .filters = &.{"gpu-mpp-map:"},
+    });
+    const gpu_mpp_map_compile_step = b.step("gpu-mpp-map-compile", "Compile the matmul2d cooperative-tensor map test without touching GPU");
+    gpu_mpp_map_compile_step.dependOn(&b.addInstallArtifact(mpp_map_test, .{}).step);
+    const gpu_mpp_map_parity_step = b.step("gpu-mpp-map-parity", "Check this macOS's matmul2d cooperative-tensor map (run once per macOS version)");
+    const run_mpp_map = b.addRunArtifact(mpp_map_test);
+    run_mpp_map.has_side_effects = true;
+    gpu_mpp_map_parity_step.dependOn(&run_mpp_map.step);
+
     // 16-Way Split Radix QSA Select 0-ULP Parity, Auto-Routing & Live Shader Mutant Gate
     const qsa_split_select_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_qsa_split_select_parity.zig"),
@@ -2178,6 +2222,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
@@ -2278,6 +2323,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickmlx", .module = qmlx_mod },
             .{ .name = "turbonax_nax_bf16", .module = nax_bf16_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
@@ -2592,6 +2638,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "turbonax_gdn", .module = gdn_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
             .{ .name = "turbonax_dflash2", .module = dflash2_mod },
@@ -2670,6 +2717,7 @@ pub fn build(b: *std.Build) void {
         .{ "turbonax-nax-bf16-affine-host-test", nax_bf16_affine_gate_mod },
         .{ "turbonax-bf16-moe-det-host-test", bf16_moe_det_gate_mod },
         .{ "turbonax-nax-bf16-moe-prefill-host-test", nax_bf16_moe_prefill_gate_mod },
+        .{ "turbonax-mpp-map-host-test", mpp_map_mod },
     }) |entry| {
         const ref_host_test = addStrictTest(b, .{
             .name = entry[0],

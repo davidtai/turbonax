@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const nax_bf16 = @import("turbonax_nax_bf16");
 const gdn = @import("turbonax_gdn");
 const qsa = @import("turbonax_qsa");
@@ -153,7 +154,7 @@ test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..8 ==
         @memcpy(x_one.hostSlice(u16).?, x_all.hostSlice(u16).?[r * K ..][0..K]);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_one, w_nk, y_one_stock, .mlx);
+        try qs_ops.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_one, w_nk, y_one_stock, .mlx);
         _ = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
             .x_in = x_one,
             .w_nk = w_nk,
@@ -179,7 +180,7 @@ test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..8 ==
     for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, firstRows(x_all, m), w_nk, firstRows(y_batch_old, m), splitk_sc, true, .mlx);
+        try qs_ops.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, firstRows(x_all, m), w_nk, firstRows(y_batch_old, m), splitk_sc, true, .mlx);
         _ = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
             .x_in = firstRows(x_all, m),
             .w_nk = w_nk,
@@ -230,7 +231,7 @@ test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..8 ==
         @memcpy(x_one.hostSlice(u16).?, x_gate.hostSlice(u16).?[r * K ..][0..K]);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_one, w_gate, g_one_stock, .mlx);
+        try qs_ops.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_one, w_gate, g_one_stock, .mlx);
         _ = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
             .x_in = x_one,
             .w_nk = w_gate,
@@ -252,7 +253,7 @@ test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..8 ==
     for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, firstRows(x_gate, m), w_gate, firstRows(g_batch_old, m), .mlx);
+        try qs_ops.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, firstRows(x_gate, m), w_gate, firstRows(g_batch_old, m), .mlx);
         _ = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
             .x_in = firstRows(x_gate, m),
             .w_nk = w_gate,
@@ -289,7 +290,7 @@ test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..8 ==
         @memcpy(x_one.hostSlice(u16).?, x_gate.hostSlice(u16).?[r * K ..][0..K]);
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_one, w_n4, y4_stock, .mlx);
+        try qs_ops.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_one, w_n4, y4_stock, .mlx);
         _ = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
             .x_in = x_one,
             .w_nk = w_n4,
