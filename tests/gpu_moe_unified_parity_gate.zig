@@ -314,6 +314,110 @@ fn expectGuardUntouchedU32(slice: []const u32, sentinel: u32, label: []const u8)
     }
 }
 
+/// N13: Head + tail guarded scratch/output buffers for `M = 1` unified decode launches
+/// (`sw_one`, `act_one`, `gate_one`, `out_one`).
+const GuardedDecodeBufs = struct {
+    sw_backing: qs.Tensor,
+    sw_view: qs.Tensor,
+    sw_len: usize,
+    act: Guarded1dBf16,
+    act_view: qs.Tensor,
+    act_len: usize,
+    gate: Guarded1dBf16,
+    gate_view: qs.Tensor,
+    out: GuardedOutBf16,
+    out_view: qs.Tensor,
+
+    fn init(arena: *qs.Arena, inter: usize, ns: usize, h_dim: usize) !GuardedDecodeBufs {
+        const act_len = TOPK * inter + ns;
+        const sw_backing = try arena.allocTensor(&.{@intCast(GUARD_F32 + act_len + GUARD_F32)}, .float32);
+        const act = try Guarded1dBf16.init(arena, act_len);
+        const gate = try Guarded1dBf16.init(arena, 1);
+        const out = try GuardedOutBf16.init(arena, 1, h_dim);
+        return .{
+            .sw_backing = sw_backing,
+            .sw_view = try sw_backing.sliceDim0(GUARD_F32, @intCast(act_len)),
+            .sw_len = act_len,
+            .act = act,
+            .act_view = try act.slice(act_len),
+            .act_len = act_len,
+            .gate = gate,
+            .gate_view = try gate.slice(1),
+            .out = out,
+            .out_view = try out.slice(1),
+        };
+    }
+
+    fn poison(self: GuardedDecodeBufs, sentinel: u16) void {
+        const sw_u32: []u32 = @alignCast(std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(self.sw_backing.hostSlice(f32).?)));
+        @memset(sw_u32, CANARY_F32_BITS);
+        self.act.poison(sentinel);
+        self.gate.poison(sentinel);
+        self.out.poison(sentinel);
+    }
+
+    fn assertUntouched(self: GuardedDecodeBufs, sentinel: u16, label: []const u8) !void {
+        const sw_u32: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(self.sw_backing.hostSlice(f32).?)));
+        try expectGuardUntouchedU32(sw_u32[0..GUARD_F32], CANARY_F32_BITS, label);
+        try expectGuardUntouchedU32(sw_u32[GUARD_F32 + self.sw_len ..], CANARY_F32_BITS, label);
+        try self.act.assertHeadTail(self.act_len, sentinel, label);
+        try self.gate.assertHeadTail(1, sentinel, label);
+        try self.out.assertHeadTail(1, sentinel, label);
+    }
+};
+
+/// N14: Compare every in-range routed S1 slot (`inds[tok*TOPK + s] < e_dim`) bit-for-bit,
+/// skipping only out-of-range expert slots (`>= e_dim`).
+fn expectInRangeRoutedActEqual(
+    inds: []const u32,
+    ref_act: []const u16,
+    got_act: []const u16,
+    m: usize,
+    inter: usize,
+    e_dim: u32,
+    label: []const u8,
+) !void {
+    for (0..m) |tok| {
+        for (0..TOPK) |s| {
+            const pair = tok * TOPK + s;
+            if (inds[pair] < e_dim) {
+                const off = pair * inter;
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(
+                    ref_act[off..][0..inter],
+                    got_act[off..][0..inter],
+                    label,
+                ));
+            }
+        }
+    }
+}
+
+/// N14: Compare the last verify slice's S1 routed & shared activations left in `act_ver` after `M > 8`.
+fn expectLastSliceActEqual(
+    m: usize,
+    ref_routed_act: []const u16,
+    ref_shared_act: []const u16,
+    act_payload: []const u16,
+    inter: usize,
+    ns: usize,
+    routed_label: []const u8,
+    shared_label: []const u8,
+) !void {
+    const plan = try moe_u.planVerifySlices(@intCast(m));
+    const last_off: usize = plan.offsets[plan.count - 1];
+    const last_m: usize = plan.lengths[plan.count - 1];
+    try std.testing.expectEqual(@as(usize, 0), countDiffsU16(
+        ref_routed_act[last_off * TOPK * inter ..][0 .. last_m * TOPK * inter],
+        act_payload[0 .. last_m * TOPK * inter],
+        routed_label,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), countDiffsU16(
+        ref_shared_act[last_off * ns ..][0 .. last_m * ns],
+        act_payload[last_m * TOPK * inter ..][0 .. last_m * ns],
+        shared_label,
+    ));
+}
+
 test "moe unified parity: HINT8 M=1 decode + M=2..8,9,12,16 verify dedup 0-ULP + prewarm + fail-closed M" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -358,14 +462,11 @@ test "moe unified parity: HINT8 M=1 decode + M=2..8,9,12,16 verify dedup 0-ULP +
     fillI8(w_sdn.hostSlice(i8).?, 0xA109);
     fillF32(ws_sdn.hostSlice(f32).?, 0xA10A, 0.01);
 
-    // Scratch buffers for M=1 sequential ground truth (0..15).
+    // Scratch buffers for M=1 sequential ground truth (0..15), with N13 head/tail canaries.
     const x_one = try arena.allocTensor(&.{ 1, K_DIM }, .bfloat16);
     const inds_one = try arena.allocTensor(&.{TOPK}, .uint32);
     const scores_one = try arena.allocTensor(&.{TOPK}, .bfloat16);
-    const gate_one = try arena.allocTensor(&.{1}, .bfloat16);
-    const act_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .bfloat16);
-    const sw_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .float32);
-    const out_one = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+    const dec = try GuardedDecodeBufs.init(&arena, INTER, NS_DIM, H_DIM);
 
     const ref_routed_act = try std.testing.allocator.alloc(u16, MAX_VERIFY_M * TOPK * INTER);
     defer std.testing.allocator.free(ref_routed_act);
@@ -378,7 +479,8 @@ test "moe unified parity: HINT8 M=1 decode + M=2..8,9,12,16 verify dedup 0-ULP +
         @memcpy(x_one.hostSlice(u16).?, x_all.hostSlice(u16).?[r * K_DIM ..][0..K_DIM]);
         @memcpy(inds_one.hostSlice(u32).?, inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK]);
         @memcpy(scores_one.hostSlice(u16).?, scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK]);
-        gate_one.hostSlice(u16).?[0] = gate_all.hostSlice(u16).?[r];
+        dec.poison(CANARY_U16);
+        dec.gate.payload()[0] = gate_all.hostSlice(u16).?[r];
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -394,8 +496,8 @@ test "moe unified parity: HINT8 M=1 decode + M=2..8,9,12,16 verify dedup 0-ULP +
             .w_s = ws_gu,
             .w_sgu = w_sgu,
             .ws_sgu = ws_sgu,
-            .sw_scratch_f32 = sw_one,
-            .act_out = act_one,
+            .sw_scratch_f32 = dec.sw_view,
+            .act_out = dec.act_view,
         });
         enc.memoryBarrierBuffers();
         _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
@@ -404,23 +506,24 @@ test "moe unified parity: HINT8 M=1 decode + M=2..8,9,12,16 verify dedup 0-ULP +
             .inter = INTER,
             .ns = NS_DIM,
             .e_dim = E_TEST,
-            .act_in = act_one,
+            .act_in = dec.act_view,
             .inds = inds_one,
             .scores = scores_one,
-            .gate = gate_one,
+            .gate = dec.gate_view,
             .w_q = w_dn,
             .w_s = ws_dn,
             .w_sdn = w_sdn,
             .ws_sdn = ws_sdn,
-            .out = out_one,
+            .out = dec.out_view,
         });
         enc.end();
         _ = try cb.commitAndWait();
 
-        const act_s = act_one.hostSlice(u16).?;
+        try dec.assertUntouched(CANARY_U16, "hint8_m1_decode_guard");
+        const act_s = dec.act.payload();
         @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
         @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM]);
-        @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_one.hostSlice(u16).?);
+        @memcpy(ref_out[r * H_DIM ..][0..H_DIM], dec.out.payload());
     }
 
     // Verify M = 2..8, 9, 12, 16 reusing strictly 8-row guarded scratch (head + tail canaries on act & out)!
@@ -518,6 +621,7 @@ test "moe unified parity: HINT8 M=1 decode + M=2..8,9,12,16 verify dedup 0-ULP +
             try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_shared_act[0 .. m * NS_DIM], av[m * TOPK * INTER ..][0 .. m * NS_DIM], "hint8_s1_shared"));
             try act_ver.assertHeadTail(m * (TOPK * INTER + NS_DIM), CANARY_U16, "hint8_act_guard");
         } else {
+            try expectLastSliceActEqual(m, ref_routed_act, ref_shared_act, act_ver.payload(), INTER, NS_DIM, "hint8_last_slice_s1_routed", "hint8_last_slice_s1_shared");
             try act_ver.assertHeadTail(act_cap, CANARY_U16, "hint8_act_slice_guard");
         }
         try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.payload()[0 .. m * H_DIM], "hint8_s2_out"));
@@ -624,11 +728,11 @@ test "moe unified parity: HINT8 shared expert 0-ULP vs encodeGemv under cancelin
         expected_out[i] = qs.f32ToBf16(0.5 * qs.bf16ToF32(bval));
     }
 
-    // Check M = 1 Decode S1 & S2 against `encodeGemv` at 0 ULP!
-    const act_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .bfloat16);
-    const sw_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .float32);
-    const out_one = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+    // Check M = 1 Decode S1 & S2 against `encodeGemv` at 0 ULP (with N13 head/tail canaries)!
+    const dec = try GuardedDecodeBufs.init(&arena, INTER, NS_DIM, H_DIM);
     for (0..M_CANC) |r| {
+        dec.poison(CANARY_U16);
+        dec.gate.payload()[0] = gate_zero.hostSlice(u16).?[r];
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         _ = try moe_u.encodeMoeUnifiedDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
@@ -643,8 +747,8 @@ test "moe unified parity: HINT8 shared expert 0-ULP vs encodeGemv under cancelin
             .w_s = ws_gu,
             .w_sgu = w_sgu,
             .ws_sgu = ws_sgu,
-            .sw_scratch_f32 = sw_one,
-            .act_out = act_one,
+            .sw_scratch_f32 = dec.sw_view,
+            .act_out = dec.act_view,
         });
         enc.memoryBarrierBuffers();
         _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
@@ -653,27 +757,28 @@ test "moe unified parity: HINT8 shared expert 0-ULP vs encodeGemv under cancelin
             .inter = INTER,
             .ns = NS_DIM,
             .e_dim = E_TEST,
-            .act_in = act_one,
+            .act_in = dec.act_view,
             .inds = try inds_oor.sliceDim0(r * TOPK, TOPK),
             .scores = try scores_zero.sliceDim0(r * TOPK, TOPK),
-            .gate = try gate_zero.sliceDim0(r, 1),
+            .gate = dec.gate_view,
             .w_q = w_dn,
             .w_s = ws_dn,
             .w_sdn = w_sdn,
             .ws_sdn = ws_sdn,
-            .out = out_one,
+            .out = dec.out_view,
         });
         enc.end();
         _ = try cb.commitAndWait();
 
+        try dec.assertUntouched(CANARY_U16, "b1_hint8_m1_decode_guard");
         try std.testing.expectEqual(@as(usize, 0), countDiffsU16(
             act_sh_ref.hostSlice(u16).?[r * NS_DIM ..][0..NS_DIM],
-            act_one.hostSlice(u16).?[TOPK * INTER ..][0..NS_DIM],
+            dec.act.payload()[TOPK * INTER ..][0..NS_DIM],
             "b1_hint8_m1_shared_s1_vs_gemv",
         ));
         try std.testing.expectEqual(@as(usize, 0), countDiffsU16(
             expected_out[r * H_DIM ..][0..H_DIM],
-            out_one.hostSlice(u16).?,
+            dec.out.payload(),
             "b1_hint8_m1_shared_s2_vs_gemv",
         ));
     }
@@ -729,6 +834,14 @@ test "moe unified parity: HINT8 shared expert 0-ULP vs encodeGemv under cancelin
             ));
             try act_ver.assertHeadTail(m * (TOPK * INTER + NS_DIM), CANARY_U16, "b1_hint8_shared_act_guard");
         } else {
+            const plan = try moe_u.planVerifySlices(@intCast(m));
+            const last_off: usize = plan.offsets[plan.count - 1];
+            const last_m: usize = plan.lengths[plan.count - 1];
+            try std.testing.expectEqual(@as(usize, 0), countDiffsU16(
+                act_sh_ref.hostSlice(u16).?[last_off * NS_DIM ..][0 .. last_m * NS_DIM],
+                act_ver.payload()[last_m * TOPK * INTER ..][0 .. last_m * NS_DIM],
+                "b1_hint8_last_slice_shared_s1_vs_gemv",
+            ));
             try act_ver.assertHeadTail(act_cap, CANARY_U16, "b1_hint8_shared_act_slice_guard");
         }
         try std.testing.expectEqual(@as(usize, 0), countDiffsU16(
@@ -796,9 +909,7 @@ test "moe unified parity: HINT4L M=1 == served Hint4lDecode + M=2..8,9,12,16 ver
     const act_ref_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .bfloat16);
     const out_ref_one = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
 
-    const sw_u_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .float32);
-    const act_u_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .bfloat16);
-    const out_u_one = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+    const dec = try GuardedDecodeBufs.init(&arena, INTER, NS_DIM, H_DIM);
 
     const ref_routed_act = try std.testing.allocator.alloc(u16, MAX_VERIFY_M * TOPK * INTER);
     defer std.testing.allocator.free(ref_routed_act);
@@ -812,6 +923,8 @@ test "moe unified parity: HINT4L M=1 == served Hint4lDecode + M=2..8,9,12,16 ver
         @memcpy(inds_one.hostSlice(u32).?, inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK]);
         @memcpy(scores_one.hostSlice(u16).?, scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK]);
         gate_one.hostSlice(u16).?[0] = gate_all.hostSlice(u16).?[r];
+        dec.poison(CANARY_U16);
+        dec.gate.payload()[0] = gate_all.hostSlice(u16).?[r];
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -856,8 +969,8 @@ test "moe unified parity: HINT4L M=1 == served Hint4lDecode + M=2..8,9,12,16 ver
             .w_s = ws_gu,
             .w_sgu = w_sgu,
             .ws_sgu = ws_sgu,
-            .sw_scratch_f32 = sw_u_one,
-            .act_out = act_u_one,
+            .sw_scratch_f32 = dec.sw_view,
+            .act_out = dec.act_view,
         });
         enc.memoryBarrierBuffers();
         _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
@@ -866,27 +979,28 @@ test "moe unified parity: HINT4L M=1 == served Hint4lDecode + M=2..8,9,12,16 ver
             .inter = INTER,
             .ns = NS_DIM,
             .e_dim = E_TEST,
-            .act_in = act_u_one,
+            .act_in = dec.act_view,
             .inds = inds_one,
             .scores = scores_one,
-            .gate = gate_one,
+            .gate = dec.gate_view,
             .w_q = w_dn,
             .w_ms = ms_dn,
             .w_s = ws_dn,
             .w_sdn = w_sdn,
             .ws_sdn = ws_sdn,
-            .out = out_u_one,
+            .out = dec.out_view,
         });
         enc.end();
         _ = try cb.commitAndWait();
 
-        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(act_ref_one.hostSlice(u16).?, act_u_one.hostSlice(u16).?, "hint4l_m1_act_vs_served"));
-        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_ref_one.hostSlice(u16).?, out_u_one.hostSlice(u16).?, "hint4l_m1_out_vs_served"));
+        try dec.assertUntouched(CANARY_U16, "hint4l_m1_decode_guard");
+        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(act_ref_one.hostSlice(u16).?, dec.act.payload(), "hint4l_m1_act_vs_served"));
+        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_ref_one.hostSlice(u16).?, dec.out.payload(), "hint4l_m1_out_vs_served"));
 
-        const act_s = act_u_one.hostSlice(u16).?;
+        const act_s = dec.act.payload();
         @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
         @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM]);
-        @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_u_one.hostSlice(u16).?);
+        @memcpy(ref_out[r * H_DIM ..][0..H_DIM], dec.out.payload());
     }
 
     const scratch = try GuardedVerifyScratch.init(&arena, INTER, NS_DIM);
@@ -941,6 +1055,7 @@ test "moe unified parity: HINT4L M=1 == served Hint4lDecode + M=2..8,9,12,16 ver
             try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_shared_act[0 .. m * NS_DIM], av[m * TOPK * INTER ..][0 .. m * NS_DIM], "hint4l_ver_s1_shared"));
             try act_ver.assertHeadTail(m * (TOPK * INTER + NS_DIM), CANARY_U16, "hint4l_act_guard");
         } else {
+            try expectLastSliceActEqual(m, ref_routed_act, ref_shared_act, act_ver.payload(), INTER, NS_DIM, "hint4l_last_slice_s1_routed", "hint4l_last_slice_s1_shared");
             try act_ver.assertHeadTail(act_cap, CANARY_U16, "hint4l_act_slice_guard");
         }
         try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.payload()[0 .. m * H_DIM], "hint4l_ver_s2_out"));
@@ -1017,12 +1132,10 @@ test "moe unified parity: oQ4e M=1 == served MlxAffineMoeDecode + M=2..8,9,12,16
     const x_one = try arena.allocTensor(&.{ 1, K_DIM }, .bfloat16);
     const inds_one = try arena.allocTensor(&.{TOPK}, .uint32);
     const scores_one = try arena.allocTensor(&.{TOPK}, .bfloat16);
-    const gate_one = try arena.allocTensor(&.{1}, .bfloat16);
 
     const scratch_ref_one = try arena.allocTensor(&.{ 1, TOPK * INTER + NS_DIM + 1 }, .bfloat16);
     const out_ref_one = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
-    const act_u_one = try arena.allocTensor(&.{ TOPK * INTER + NS_DIM }, .bfloat16);
-    const out_u_one = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+    const dec = try GuardedDecodeBufs.init(&arena, INTER, NS_DIM, H_DIM);
 
     const ref_routed_act = try std.testing.allocator.alloc(u16, MAX_VERIFY_M * TOPK * INTER);
     defer std.testing.allocator.free(ref_routed_act);
@@ -1071,7 +1184,7 @@ test "moe unified parity: oQ4e M=1 == served MlxAffineMoeDecode + M=2..8,9,12,16
             _ = try cb.commitAndWait();
         }
 
-        gate_one.hostSlice(u16).?[0] = 0xDEAD;
+        dec.poison(CANARY_U16);
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
@@ -1095,8 +1208,8 @@ test "moe unified parity: oQ4e M=1 == served MlxAffineMoeDecode + M=2..8,9,12,16
                 .g_w_q = g_w_q,
                 .g_w_scales = g_w_s,
                 .g_w_biases = g_w_b,
-                .gate_out = gate_one,
-                .act_out = act_u_one,
+                .gate_out = dec.gate_view,
+                .act_out = dec.act_view,
             });
             enc.memoryBarrierBuffers();
             _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
@@ -1105,31 +1218,32 @@ test "moe unified parity: oQ4e M=1 == served MlxAffineMoeDecode + M=2..8,9,12,16
                 .inter = INTER,
                 .ns = NS_DIM,
                 .e_dim = E_TEST,
-                .act_in = act_u_one,
+                .act_in = dec.act_view,
                 .inds = inds_one,
                 .scores = scores_one,
-                .gate = gate_one,
+                .gate = dec.gate_view,
                 .w_q = w_dn_q,
                 .w_scales = w_dn_s,
                 .w_biases = w_dn_b,
                 .sd_w_q = sd_w_q,
                 .sd_w_scales = sd_w_s,
                 .sd_w_biases = sd_w_b,
-                .out = out_u_one,
+                .out = dec.out_view,
             });
             enc.end();
             _ = try cb.commitAndWait();
         }
 
-        try std.testing.expectEqual(scratch_ref_one.hostSlice(u16).?[TOPK * INTER + NS_DIM], gate_one.hostSlice(u16).?[0]);
-        gate_all.hostSlice(u16).?[r] = gate_one.hostSlice(u16).?[0];
-        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(scratch_ref_one.hostSlice(u16).?[0 .. TOPK * INTER + NS_DIM], act_u_one.hostSlice(u16).?, "oq4e_m1_act_vs_served"));
-        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_ref_one.hostSlice(u16).?, out_u_one.hostSlice(u16).?, "oq4e_m1_out_vs_served"));
+        try dec.assertUntouched(CANARY_U16, "oq4e_m1_decode_guard");
+        try std.testing.expectEqual(scratch_ref_one.hostSlice(u16).?[TOPK * INTER + NS_DIM], dec.gate.payload()[0]);
+        gate_all.hostSlice(u16).?[r] = dec.gate.payload()[0];
+        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(scratch_ref_one.hostSlice(u16).?[0 .. TOPK * INTER + NS_DIM], dec.act.payload(), "oq4e_m1_act_vs_served"));
+        try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_ref_one.hostSlice(u16).?, dec.out.payload(), "oq4e_m1_out_vs_served"));
 
-        const act_s = act_u_one.hostSlice(u16).?;
+        const act_s = dec.act.payload();
         @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
         @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM]);
-        @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_u_one.hostSlice(u16).?);
+        @memcpy(ref_out[r * H_DIM ..][0..H_DIM], dec.out.payload());
     }
 
     const scratch = try GuardedVerifyScratch.init(&arena, INTER, NS_DIM);
@@ -1194,6 +1308,7 @@ test "moe unified parity: oQ4e M=1 == served MlxAffineMoeDecode + M=2..8,9,12,16
             try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_shared_act[0 .. m * NS_DIM], av[m * TOPK * INTER ..][0 .. m * NS_DIM], "oq4e_ver_s1_shared"));
             try act_ver.assertHeadTail(m * (TOPK * INTER + NS_DIM), CANARY_U16, "oq4e_act_guard");
         } else {
+            try expectLastSliceActEqual(m, ref_routed_act, ref_shared_act, act_ver.payload(), INTER, NS_DIM, "oq4e_last_slice_s1_routed", "oq4e_last_slice_s1_shared");
             try act_ver.assertHeadTail(act_cap, CANARY_U16, "oq4e_act_slice_guard");
         }
         try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.payload()[0 .. m * H_DIM], "oq4e_ver_s2_out"));
@@ -1208,6 +1323,7 @@ const RoutePattern = enum {
     eight_shared,
     all_equal_7,
     oor_with_inf_nan,
+    oor_finite_scores,
 };
 
 fn fillRoutePattern(pattern: RoutePattern, inds: []u32, scores: []u16, gate: []u16, seed: u64) void {
@@ -1220,9 +1336,10 @@ fn fillRoutePattern(pattern: RoutePattern, inds: []u32, scores: []u16, gate: []u
                 .four_shared => if (s < 4) @intCast(s * 3 + 1) else @intCast((16 + m * 4 + (s - 4)) % E_TEST),
                 .eight_shared => @intCast(s * 3 + 2),
                 .all_equal_7 => 7,
-                // N5: Out-of-range expert IDs (both unique & colliding across tokens, including parked followers!)
-                // paired with finite, +Inf (0x7F80), -Inf (0xFF80), and qNaN (0x7FC0) scores!
-                .oor_with_inf_nan => if (s == 1)
+                // N5 / B6: Out-of-range expert IDs (both unique & colliding across tokens, including parked followers!)
+                // paired with Inf/NaN scores (`oor_with_inf_nan`) OR finite scores (`oor_finite_scores`, testing
+                // oQ4e S2 with finite outputs rather than NaN==NaN).
+                .oor_with_inf_nan, .oor_finite_scores => if (s == 1)
                     @intCast(E_TEST) // colliding OOR ID across all tokens -> parked follower!
                 else if (s == 5)
                     @intCast(E_TEST + 10 + m) // distinct OOR ID per token
@@ -1335,9 +1452,7 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
     const scores_one = try arena.allocTensor(&.{TOPK}, .bfloat16);
     const scores_h4_served = try arena.allocTensor(&.{TOPK}, .bfloat16);
     const gate_one = try arena.allocTensor(&.{1}, .bfloat16);
-    const sw_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .float32);
-    const act_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .bfloat16);
-    const out_one = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+    const dec = try GuardedDecodeBufs.init(&arena, INTER, NS_DIM, H_DIM);
     // B5 served reference scratch buffers for HINT4L and oQ4e.
     const y1_h4_ref = try arena.allocTensor(&.{ TOPK + 1, 2 * INTER }, .bfloat16);
     const act_h4_ref = try arena.allocTensor(&.{ TOPK + 1, INTER }, .bfloat16);
@@ -1360,11 +1475,12 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
     const ref_out = try std.testing.allocator.alloc(u16, MAX_SLICE_M * H_DIM);
     defer std.testing.allocator.free(ref_out);
 
-    const patterns = [_]RoutePattern{ .all_equal_7, .zero_shared, .four_shared, .eight_shared, .oor_with_inf_nan };
+    const patterns = [_]RoutePattern{ .all_equal_7, .zero_shared, .four_shared, .eight_shared, .oor_with_inf_nan, .oor_finite_scores };
     const packs = [_]moe_u.Pack{ .hint4l, .hint8, .oq4e };
 
     for (patterns, 0..) |pat, pi| {
         fillRoutePattern(pat, inds_all.hostSlice(u32).?, scores_all.hostSlice(u16).?, gate_all.hostSlice(u16).?, 0xE500 + @as(u64, pi));
+        const is_oor_pat = (pat == .oor_with_inf_nan or pat == .oor_finite_scores);
 
         for (packs) |pk| {
             for (0..MAX_SLICE_M) |r| {
@@ -1372,6 +1488,8 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                 @memcpy(inds_one.hostSlice(u32).?, inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK]);
                 @memcpy(scores_one.hostSlice(u16).?, scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK]);
                 gate_one.hostSlice(u16).?[0] = gate_all.hostSlice(u16).?[r];
+                dec.poison(CANARY_U16);
+                dec.gate.payload()[0] = gate_all.hostSlice(u16).?[r];
 
                 // B5: Run served HINT4L / oQ4e M=1 chains per row as ground truth.
                 // (For HINT4L `oor_with_inf_nan`, served `hint4l_moe_decode` has no `ex < E` guard, so
@@ -1459,7 +1577,7 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                 }
 
                 // Unified M=1 Decode (note: HINT8 routed reference is the external qwen4 gate).
-                @memset(act_one.hostSlice(u16).?, 0);
+                @memset(dec.act.payload(), 0);
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 switch (pk) {
@@ -1477,8 +1595,8 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                             .w_s = h4_ws_gu,
                             .w_sgu = w_sgu,
                             .ws_sgu = ws_sgu,
-                            .sw_scratch_f32 = sw_one,
-                            .act_out = act_one,
+                            .sw_scratch_f32 = dec.sw_view,
+                            .act_out = dec.act_view,
                         });
                         enc.memoryBarrierBuffers();
                         _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
@@ -1487,16 +1605,16 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                             .inter = INTER,
                             .ns = NS_DIM,
                             .e_dim = E_TEST,
-                            .act_in = act_one,
+                            .act_in = dec.act_view,
                             .inds = inds_one,
                             .scores = scores_one,
-                            .gate = gate_one,
+                            .gate = dec.gate_view,
                             .w_q = h4_w_dn,
                             .w_ms = h4_ms_dn,
                             .w_s = h4_ws_dn,
                             .w_sdn = w_sdn,
                             .ws_sdn = ws_sdn,
-                            .out = out_one,
+                            .out = dec.out_view,
                         });
                     },
                     .hint8 => {
@@ -1512,8 +1630,8 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                             .w_s = h8_ws_gu,
                             .w_sgu = w_sgu,
                             .ws_sgu = ws_sgu,
-                            .sw_scratch_f32 = sw_one,
-                            .act_out = act_one,
+                            .sw_scratch_f32 = dec.sw_view,
+                            .act_out = dec.act_view,
                         });
                         enc.memoryBarrierBuffers();
                         _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
@@ -1522,15 +1640,15 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                             .inter = INTER,
                             .ns = NS_DIM,
                             .e_dim = E_TEST,
-                            .act_in = act_one,
+                            .act_in = dec.act_view,
                             .inds = inds_one,
                             .scores = scores_one,
-                            .gate = gate_one,
+                            .gate = dec.gate_view,
                             .w_q = h8_w_dn,
                             .w_s = h8_ws_dn,
                             .w_sdn = w_sdn,
                             .ws_sdn = ws_sdn,
-                            .out = out_one,
+                            .out = dec.out_view,
                         });
                     },
                     .oq4e => {
@@ -1554,8 +1672,8 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                             .g_w_q = oq_g_q,
                             .g_w_scales = oq_g_s,
                             .g_w_biases = oq_g_b,
-                            .gate_out = gate_one,
-                            .act_out = act_one,
+                            .gate_out = dec.gate_view,
+                            .act_out = dec.act_view,
                         });
                         enc.memoryBarrierBuffers();
                         _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
@@ -1564,44 +1682,52 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                             .inter = INTER,
                             .ns = NS_DIM,
                             .e_dim = E_TEST,
-                            .act_in = act_one,
+                            .act_in = dec.act_view,
                             .inds = inds_one,
                             .scores = scores_one,
-                            .gate = gate_one,
+                            .gate = dec.gate_view,
                             .w_q = oq_w_dn_q,
                             .w_scales = oq_w_dn_s,
                             .w_biases = oq_w_dn_b,
                             .sd_w_q = oq_sd_q,
                             .sd_w_scales = oq_sd_s,
                             .sd_w_biases = oq_sd_b,
-                            .out = out_one,
+                            .out = dec.out_view,
                         });
                     },
                 }
                 enc.end();
                 _ = try cb.commitAndWait();
 
-                // B5: Assert Unified M=1 matches served HINT4L / oQ4e M=1, and store served as Verify reference!
-                const act_s = act_one.hostSlice(u16).?;
+                try dec.assertUntouched(CANARY_U16, "matrix_m1_decode_guard");
+
+                // B5 + N14: Assert Unified M=1 matches served HINT4L / oQ4e M=1 (including in-range routed S1
+                // slots on OOR patterns), and store served as Verify reference!
+                const act_s = dec.act.payload();
+                const out_s = dec.out.payload();
                 if (pk == .hint4l) {
                     const h4_as = act_h4_ref.hostSlice(u16).?;
-                    if (pat != .oor_with_inf_nan) {
+                    if (!is_oor_pat) {
                         try std.testing.expectEqual(@as(usize, 0), countDiffsU16(h4_as[0 .. TOPK * INTER], act_s[0 .. TOPK * INTER], "b5_matrix_h4_m1_s1_routed_vs_served"));
+                    } else {
+                        try expectInRangeRoutedActEqual(inds_one.hostSlice(u32).?, h4_as[0 .. TOPK * INTER], act_s[0 .. TOPK * INTER], 1, INTER, E_TEST, "n14_matrix_h4_m1_oor_inrange_s1");
                     }
                     try std.testing.expectEqual(@as(usize, 0), countDiffsU16(h4_as[TOPK * INTER ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM], "b5_matrix_h4_m1_s1_shared_vs_served"));
-                    try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_h4_ref.hostSlice(u16).?, out_one.hostSlice(u16).?, "b5_matrix_h4_m1_out_vs_served"));
+                    try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_h4_ref.hostSlice(u16).?, out_s, "b5_matrix_h4_m1_out_vs_served"));
                     @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
                     @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], h4_as[TOPK * INTER ..][0..NS_DIM]);
-                    ref_gate[r] = gate_one.hostSlice(u16).?[0];
+                    ref_gate[r] = dec.gate.payload()[0];
                     @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_h4_ref.hostSlice(u16).?);
                 } else if (pk == .oq4e) {
                     const oq_as = scratch_oq_ref.hostSlice(u16).?;
-                    try std.testing.expectEqual(oq_as[TOPK * INTER + NS_DIM], gate_one.hostSlice(u16).?[0]);
-                    if (pat != .oor_with_inf_nan) {
+                    try std.testing.expectEqual(oq_as[TOPK * INTER + NS_DIM], dec.gate.payload()[0]);
+                    if (!is_oor_pat) {
                         try std.testing.expectEqual(@as(usize, 0), countDiffsU16(oq_as[0 .. TOPK * INTER], act_s[0 .. TOPK * INTER], "b5_matrix_oq4e_m1_s1_routed_vs_served"));
+                    } else {
+                        try expectInRangeRoutedActEqual(inds_one.hostSlice(u32).?, oq_as[0 .. TOPK * INTER], act_s[0 .. TOPK * INTER], 1, INTER, E_TEST, "n14_matrix_oq4e_m1_oor_inrange_s1");
                     }
                     try std.testing.expectEqual(@as(usize, 0), countDiffsU16(oq_as[TOPK * INTER ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM], "b5_matrix_oq4e_m1_s1_shared_vs_served"));
-                    try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_oq_ref.hostSlice(u16).?, out_one.hostSlice(u16).?, "b5_matrix_oq4e_m1_out_vs_served"));
+                    try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_oq_ref.hostSlice(u16).?, out_s, "b5_matrix_oq4e_m1_out_vs_served"));
                     @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
                     @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], oq_as[TOPK * INTER ..][0..NS_DIM]);
                     ref_gate[r] = oq_as[TOPK * INTER + NS_DIM];
@@ -1609,12 +1735,12 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
                 } else {
                     @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
                     @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM]);
-                    ref_gate[r] = gate_one.hostSlice(u16).?[0];
-                    @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_one.hostSlice(u16).?);
+                    ref_gate[r] = dec.gate.payload()[0];
+                    @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_s);
                 }
             }
 
-            const ms: []const usize = if (pat == .oor_with_inf_nan) &[_]usize{ 2, 4, 8 } else &[_]usize{ 2, 3, 4, 5, 6, 7, 8 };
+            const ms: []const usize = if (is_oor_pat) &[_]usize{ 2, 4, 8 } else &[_]usize{ 2, 3, 4, 5, 6, 7, 8 };
             for (ms) |m| {
                 const SENTINEL: u16 = 0xBEEF;
                 scratch.poison();
@@ -1701,15 +1827,27 @@ test "moe unified parity: 0/4/8-shared, overflow, OOR+Inf/NaN (N5), and guard ca
 
                 const av = act_ver.payload();
                 const ov = out_ver.payload();
-                if (pat != .oor_with_inf_nan) {
+                if (!is_oor_pat) {
                     try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_routed_act[0 .. m * TOPK * INTER], av[0 .. m * TOPK * INTER], "matrix_s1_routed"));
+                } else {
+                    // N14: Even with OOR slots, every in-range routed slot's S1 act MUST match bit-for-bit!
+                    try expectInRangeRoutedActEqual(inds_all.hostSlice(u32).?[0 .. m * TOPK], ref_routed_act[0 .. m * TOPK * INTER], av[0 .. m * TOPK * INTER], m, INTER, E_TEST, "n14_matrix_oor_inrange_s1");
                 }
                 try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_shared_act[0 .. m * NS_DIM], av[m * TOPK * INTER ..][0 .. m * NS_DIM], "matrix_s1_shared"));
                 try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], ov[0 .. m * H_DIM], "matrix_s2_out"));
-                // N5: For HINT8/HINT4L, OOR IDs with +Inf/NaN scores MUST skip fma and stay finite!
-                if (pat == .oor_with_inf_nan and pk != .oq4e) {
+                // N5 / B6:
+                // - `oor_with_inf_nan`: HINT8/HINT4L skip fma on OOR+Inf/NaN and stay finite.
+                // - `oor_finite_scores`: ALL 3 packs INCLUDING oQ4e produce finite, non-trivial outputs
+                //   (proving oQ4e S2 with `part=0 * finite_score` matches served on real values, not NaN==NaN!).
+                if ((pat == .oor_with_inf_nan and pk != .oq4e) or pat == .oor_finite_scores) {
+                    var nonzero: usize = 0;
                     for (ov[0 .. m * H_DIM]) |bval| {
-                        try std.testing.expect(std.math.isFinite(qs.bf16ToF32(bval)));
+                        const fv = qs.bf16ToF32(bval);
+                        try std.testing.expect(std.math.isFinite(fv));
+                        if (fv != 0.0) nonzero += 1;
+                    }
+                    if (pat == .oor_finite_scores) {
+                        try std.testing.expect(nonzero > (m * H_DIM) / 2);
                     }
                 }
                 if (pk == .oq4e) {
@@ -1842,10 +1980,8 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
     const scratch_oq_ref = try arena.allocTensor(&.{ 1, TOPK * INTER_T + NS_T + 1 }, .bfloat16);
     const out_oq_ref = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
 
-    const sw_one = try arena.allocTensor(&.{TOPK * INTER_T + NS_T}, .float32);
-    const act_one = try arena.allocTensor(&.{TOPK * INTER_T + NS_T}, .bfloat16);
     const gate_one = try arena.allocTensor(&.{1}, .bfloat16);
-    const out_one = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+    const dec = try GuardedDecodeBufs.init(&arena, INTER_T, NS_T, H_DIM);
 
     // N12: Head + tail canaries on `sw_ver`, `u_*`, `act_ver`, `gate_ver`, and `out_ver`!
     const scratch = try GuardedVerifyScratch.init(&arena, INTER_T, NS_T);
@@ -1862,6 +1998,8 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
     for ([_]moe_u.Pack{ .hint8, .hint4l, .oq4e }) |pk| {
         for (0..M_MAX_T) |r| {
             gate_one.hostSlice(u16).?[0] = gate_all.hostSlice(u16).?[r];
+            dec.poison(CANARY_U16);
+            dec.gate.payload()[0] = gate_all.hostSlice(u16).?[r];
             // B5: Served M=1 reference for HINT4L and oQ4e at ns != inter.
             if (pk == .hint4l) {
                 var cb_ref = try ctx.beginCommandBuffer(true);
@@ -1965,9 +2103,9 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 .g_w_q = if (pk == .oq4e) oq_g_q else null,
                 .g_w_scales = if (pk == .oq4e) oq_g_s else null,
                 .g_w_biases = if (pk == .oq4e) oq_g_b else null,
-                .gate_out = if (pk == .oq4e) gate_one else null,
-                .sw_scratch_f32 = if (pk != .oq4e) sw_one else null,
-                .act_out = act_one,
+                .gate_out = if (pk == .oq4e) dec.gate_view else null,
+                .sw_scratch_f32 = if (pk != .oq4e) dec.sw_view else null,
+                .act_out = dec.act_view,
             });
             enc.memoryBarrierBuffers();
             _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
@@ -1976,10 +2114,10 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 .inter = INTER_T,
                 .ns = NS_T,
                 .e_dim = E_TEST,
-                .act_in = act_one,
+                .act_in = dec.act_view,
                 .inds = try inds_all.sliceDim0(r * TOPK, TOPK),
                 .scores = try scores_all.sliceDim0(r * TOPK, TOPK),
-                .gate = gate_one,
+                .gate = dec.gate_view,
                 .w_q = switch (pk) {
                     .hint4l => h4_w_dn,
                     .hint8 => h8_w_dn,
@@ -1998,25 +2136,26 @@ test "moe unified parity: ns != inter (inter=512, ns=256) 0-ULP across HINT8, HI
                 .sd_w_q = if (pk == .oq4e) oq_sd_q else null,
                 .sd_w_scales = if (pk == .oq4e) oq_sd_s else null,
                 .sd_w_biases = if (pk == .oq4e) oq_sd_b else null,
-                .out = out_one,
+                .out = dec.out_view,
             });
             enc.end();
             _ = try cb.commitAndWait();
 
+            try dec.assertUntouched(CANARY_U16, "ns_ne_inter_m1_decode_guard");
             if (pk == .hint4l) {
-                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(act_h4_ref.hostSlice(u16).?[0 .. TOPK * INTER_T], act_one.hostSlice(u16).?[0 .. TOPK * INTER_T], "b5_ns256_h4_m1_s1_routed"));
-                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(act_h4_ref.hostSlice(u16).?[TOPK * INTER_T ..][0..NS_T], act_one.hostSlice(u16).?[TOPK * INTER_T ..][0..NS_T], "b5_ns256_h4_m1_s1_shared"));
-                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_h4_ref.hostSlice(u16).?, out_one.hostSlice(u16).?, "b5_ns256_h4_m1_out"));
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(act_h4_ref.hostSlice(u16).?[0 .. TOPK * INTER_T], dec.act.payload()[0 .. TOPK * INTER_T], "b5_ns256_h4_m1_s1_routed"));
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(act_h4_ref.hostSlice(u16).?[TOPK * INTER_T ..][0..NS_T], dec.act.payload()[TOPK * INTER_T ..][0..NS_T], "b5_ns256_h4_m1_s1_shared"));
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_h4_ref.hostSlice(u16).?, dec.out.payload(), "b5_ns256_h4_m1_out"));
                 @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_h4_ref.hostSlice(u16).?);
             } else if (pk == .oq4e) {
                 const oq_as = scratch_oq_ref.hostSlice(u16).?;
-                try std.testing.expectEqual(oq_as[TOPK * INTER_T + NS_T], gate_one.hostSlice(u16).?[0]);
-                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(oq_as[0 .. TOPK * INTER_T + NS_T], act_one.hostSlice(u16).?, "b5_ns256_oq4e_m1_act"));
-                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_oq_ref.hostSlice(u16).?, out_one.hostSlice(u16).?, "b5_ns256_oq4e_m1_out"));
+                try std.testing.expectEqual(oq_as[TOPK * INTER_T + NS_T], dec.gate.payload()[0]);
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(oq_as[0 .. TOPK * INTER_T + NS_T], dec.act.payload(), "b5_ns256_oq4e_m1_act"));
+                try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_oq_ref.hostSlice(u16).?, dec.out.payload(), "b5_ns256_oq4e_m1_out"));
                 ref_gate[r] = oq_as[TOPK * INTER_T + NS_T];
                 @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_oq_ref.hostSlice(u16).?);
             } else {
-                @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_one.hostSlice(u16).?);
+                @memcpy(ref_out[r * H_DIM ..][0..H_DIM], dec.out.payload());
             }
         }
 
@@ -2327,7 +2466,7 @@ fn fillCancelingSumData(
 
     // 5. oQ4e routed (Q4-G64), shared (Q8-G128), and gate (Q8-G64): mirror packed codes across paired
     //    64-element groups with centered biases for S1 cancellation; pair with twin-expert opposite scores
-    //    and negative folded gate (~ -10.0) so S2 col_reduce cancellation is unmasked!
+    //    and a canceling folded gate near 0.0 (sigmoid ~0.5) so both routed col_reduce and shared S2 are live!
     for (0..E_TEST) |e| {
         for (0..2 * INTER) |r| {
             const q_row = (e * 2 * INTER + r) * (K_DIM / 8);
@@ -2401,13 +2540,14 @@ fn fillCancelingSumData(
             }
         }
     }
-    // Keep folded oQ4e shared_expert_gate small negative (~ -8.0) so shared output stays small vs routed col_reduce.
+    // B7: Keep folded oQ4e shared_expert_gate near 0.0 (constant positive weight +0.00025 cancels
+    // +64/-64 across even/odd 64-element groups in `x_all`) so `sigmoid_bf16(gate) ~ 0.5 != 0` and
+    // the oQ4e shared Stage-2 down projection is live and verified in the B4 canceling round!
     {
         for (0..K_DIM / 64) |g| {
-            const sgn: f32 = if ((g & 1) == 0) -1.0 else 1.0;
             const sc: f32 = 0.0005;
             oq_g_s[g] = qs.f32ToBf16(sc);
-            oq_g_b[g] = qs.f32ToBf16(sgn * 0.004 - 127.5 * sc);
+            oq_g_b[g] = qs.f32ToBf16(-127.5 * sc);
             for (0..16) |w| {
                 oq_g_q[g * 16 + w] = 0x8080_8080;
             }
@@ -2506,9 +2646,7 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
     const inds_one = try arena.allocTensor(&.{TOPK}, .uint32);
     const scores_one = try arena.allocTensor(&.{TOPK}, .bfloat16);
     const gate_one = try arena.allocTensor(&.{1}, .bfloat16);
-    const sw_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .float32);
-    const act_one = try arena.allocTensor(&.{ TOPK + 1, INTER }, .bfloat16);
-    const out_one = try arena.allocTensor(&.{ 1, H_DIM }, .bfloat16);
+    const dec = try GuardedDecodeBufs.init(&arena, INTER, NS_DIM, H_DIM);
 
     const y1_h4_ref = try arena.allocTensor(&.{ TOPK + 1, 2 * INTER }, .bfloat16);
     const act_h4_ref = try arena.allocTensor(&.{ TOPK + 1, INTER }, .bfloat16);
@@ -2537,6 +2675,8 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
             @memcpy(inds_one.hostSlice(u32).?, inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK]);
             @memcpy(scores_one.hostSlice(u16).?, scores_all.hostSlice(u16).?[r * TOPK ..][0..TOPK]);
             gate_one.hostSlice(u16).?[0] = gate_all.hostSlice(u16).?[r];
+            dec.poison(CANARY_U16);
+            dec.gate.payload()[0] = gate_all.hostSlice(u16).?[r];
 
             if (pk == .hint4l) {
                 var cb_ref = try ctx.beginCommandBuffer(true);
@@ -2640,9 +2780,9 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
                 .g_w_q = if (pk == .oq4e) oq_g_q else null,
                 .g_w_scales = if (pk == .oq4e) oq_g_s else null,
                 .g_w_biases = if (pk == .oq4e) oq_g_b else null,
-                .gate_out = if (pk == .oq4e) gate_one else null,
-                .sw_scratch_f32 = if (pk != .oq4e) sw_one else null,
-                .act_out = act_one,
+                .gate_out = if (pk == .oq4e) dec.gate_view else null,
+                .sw_scratch_f32 = if (pk != .oq4e) dec.sw_view else null,
+                .act_out = dec.act_view,
             });
             enc.memoryBarrierBuffers();
             _ = try moe_u.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, &enc, .{
@@ -2651,10 +2791,10 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
                 .inter = INTER,
                 .ns = NS_DIM,
                 .e_dim = E_TEST,
-                .act_in = act_one,
+                .act_in = dec.act_view,
                 .inds = inds_one,
                 .scores = scores_one,
-                .gate = gate_one,
+                .gate = dec.gate_view,
                 .w_q = switch (pk) {
                     .hint4l => h4_w_dn,
                     .hint8 => h8_w_dn,
@@ -2673,13 +2813,14 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
                 .sd_w_q = if (pk == .oq4e) oq_sd_q else null,
                 .sd_w_scales = if (pk == .oq4e) oq_sd_s else null,
                 .sd_w_biases = if (pk == .oq4e) oq_sd_b else null,
-                .out = out_one,
+                .out = dec.out_view,
             });
             enc.end();
             _ = try cb.commitAndWait();
 
-            const act_s = act_one.hostSlice(u16).?;
-            const out_s = out_one.hostSlice(u16).?;
+            try dec.assertUntouched(CANARY_U16, "b4_cancel_m1_decode_guard");
+            const act_s = dec.act.payload();
+            const out_s = dec.out.payload();
             if (pk == .hint4l) {
                 try std.testing.expectEqual(@as(usize, 0), countDiffsU16(act_h4_ref.hostSlice(u16).?, act_s, "b4_cancel_h4_m1_act_vs_served"));
                 try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_h4_ref.hostSlice(u16).?, out_s, "b4_cancel_h4_m1_out_vs_served"));
@@ -2688,7 +2829,12 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
                 @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_h4_ref.hostSlice(u16).?);
             } else if (pk == .oq4e) {
                 const oq_as = scratch_oq_ref.hostSlice(u16).?;
-                try std.testing.expectEqual(oq_as[TOPK * INTER + NS_DIM], gate_one.hostSlice(u16).?[0]);
+                try std.testing.expectEqual(oq_as[TOPK * INTER + NS_DIM], dec.gate.payload()[0]);
+                // B7: Assert folded gate lands near 0 so sigmoid_bf16(gate) != 0 and shared S2 is never hidden!
+                const g_f32 = qs.bf16ToF32(dec.gate.payload()[0]);
+                try std.testing.expect(std.math.isFinite(g_f32));
+                const sig_bf = qs.bf16ToF32(qs.f32ToBf16(1.0 / (1.0 + @exp(-g_f32))));
+                try std.testing.expect(sig_bf > 0.05);
                 try std.testing.expectEqual(@as(usize, 0), countDiffsU16(oq_as[0 .. TOPK * INTER + NS_DIM], act_s, "b4_cancel_oq4e_m1_act_vs_served"));
                 try std.testing.expectEqual(@as(usize, 0), countDiffsU16(out_oq_ref.hostSlice(u16).?, out_s, "b4_cancel_oq4e_m1_out_vs_served"));
                 @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], oq_as[0 .. TOPK * INTER]);
@@ -2791,6 +2937,7 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
                 try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_shared_act[0 .. m * NS_DIM], av[m * TOPK * INTER ..][0 .. m * NS_DIM], "b4_cancel_s1_shared"));
                 try act_ver.assertHeadTail(m * (TOPK * INTER + NS_DIM), CANARY_U16, "b4_cancel_act_guard");
             } else {
+                try expectLastSliceActEqual(m, ref_routed_act, ref_shared_act, act_ver.payload(), INTER, NS_DIM, "b4_cancel_last_slice_s1_routed", "b4_cancel_last_slice_s1_shared");
                 try act_ver.assertHeadTail(act_cap, CANARY_U16, "b4_cancel_act_slice_guard");
             }
             if (pk == .oq4e) {
