@@ -750,6 +750,10 @@ test "moe unified parity: HINT8 M=1 decode + M=2..16 verify Form-2 0-ULP + prewa
         @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM]);
         @memcpy(ref_out[r * H_DIM ..][0..H_DIM], dec.out.payload());
     }
+    // The routed HINT8 path has no second kernel to compare with, so its M = 1 bits are pinned here.
+    try n4.expectSliceKey(u16, "moe_h8_main_routed_act", ref_routed_act);
+    try n4.expectSliceKey(u16, "moe_h8_main_shared_act", ref_shared_act);
+    try n4.expectSliceKey(u16, "moe_h8_main_out", ref_out);
 
     // Verify M = 2..8, 9, 12, 16 natively in ONE Form-2 launch per stage (head + tail canaries on sw, act, out)!
     const scratch = try GuardedVerifyScratch.init(&arena, INTER, NS_DIM);
@@ -2908,7 +2912,7 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
     defer std.testing.allocator.free(ref_out);
 
     for ([_]moe_u.Pack{ .hint8, .hint4l, .oq4e }) |pk| {
-        var h4_cancel_stream: n4.Stream = .{};
+        var cancel_stream: n4.Stream = .{};
         for (0..MAX_VERIFY_M) |r| {
             @memcpy(x_one.hostSlice(u16).?, x_all.hostSlice(u16).?[r * K_DIM ..][0..K_DIM]);
             @memcpy(inds_one.hostSlice(u32).?, inds_all.hostSlice(u32).?[r * TOPK ..][0..TOPK]);
@@ -3026,13 +3030,7 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
             try dec.assertUntouched(CANARY_U16, "b4_cancel_m1_decode_guard");
             const act_s = dec.act.payload();
             const out_s = dec.out.payload();
-            if (pk == .hint4l) {
-                h4_cancel_stream.updateSlice(u16, act_s);
-                h4_cancel_stream.updateSlice(u16, out_s);
-                @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
-                @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM]);
-                @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_s);
-            } else if (pk == .oq4e) {
+            if (pk == .oq4e) {
                 const oq_as = scratch_oq_ref.hostSlice(u16).?;
                 try std.testing.expectEqual(oq_as[TOPK * INTER + NS_DIM], dec.gate.payload()[0]);
                 // B7: Assert folded gate lands near 0 so sigmoid_bf16(gate) != 0 and shared S2 is never hidden!
@@ -3047,6 +3045,8 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
                 ref_gate[r] = oq_as[TOPK * INTER + NS_DIM];
                 @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_oq_ref.hostSlice(u16).?);
             } else {
+                cancel_stream.updateSlice(u16, act_s);
+                cancel_stream.updateSlice(u16, out_s);
                 @memcpy(ref_routed_act[r * TOPK * INTER ..][0 .. TOPK * INTER], act_s[0 .. TOPK * INTER]);
                 @memcpy(ref_shared_act[r * NS_DIM ..][0..NS_DIM], act_s[TOPK * INTER ..][0..NS_DIM]);
                 @memcpy(ref_out[r * H_DIM ..][0..H_DIM], out_s);
@@ -3060,8 +3060,10 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
             }
             try std.testing.expect(nonzero > H_DIM / 2);
         }
-        if (pk == .hint4l) {
-            try n4.expectHexKey("moe_h4_cancel", h4_cancel_stream.finalHex());
+        switch (pk) {
+            .hint4l => try n4.expectHexKey("moe_h4_cancel", cancel_stream.finalHex()),
+            .hint8 => try n4.expectHexKey("moe_h8_cancel", cancel_stream.finalHex()),
+            .oq4e => {},
         }
 
         // B4: Check every verify width M = 2..8, 9, 16 natively (Form 2 HINT8/HINT4L & Form 1 oQ4e)!

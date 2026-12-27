@@ -4,6 +4,8 @@
 //! Every digest below was recorded directly on Commit 4 (`14aacf5b`) on an Apple M5 Max
 //! Metal 4.0 GPU from the exact pre-cutover legacy kernels (prior to Commit 5 deletion of
 //! the 95 superseded legacy graphs) on identical deterministic test inputs.
+//! Exception: `moe_h8_*` had no legacy kernel to record. They come from the unified kernels at
+//! `0b4ec703`, the commit that qwen4 pinned after its own HINT8 MoE gate had passed, on an M5 Max.
 //!
 //! Note on cross-chip provenance: these SHA-256 digests pin exact bit-level output on the
 //! recording Apple M5 Max Metal 4.0 GPU. If another GPU chip ever reports an N4 digest
@@ -71,6 +73,10 @@ pub const GOLDEN = [_]Entry{
     .{ .key = "moe_h4_matrix_oor_finite_scores", .sha256 = "9567f9df2c8e7c64f869ffb73e2d32428b5e22f659a2d2e0312c03f1c1fb9296" },
     .{ .key = "moe_h4_ns256", .sha256 = "7def6489576a1505db959ed066475cef68c79296b0aeda7631c3d9612ff5377c" },
     .{ .key = "moe_h4_cancel", .sha256 = "e59024b39816722a60e21fe9a6d7a1ab0eea2a561121b2685d0628ffaaa14d02" },
+    .{ .key = "moe_h8_main_routed_act", .sha256 = "882eeecb64884e34ee0add51e3fbf73f9e9dbf64c8086482e05767e9ed36a5fc" },
+    .{ .key = "moe_h8_main_shared_act", .sha256 = "2b9614d306a4610a2549de05e9488533438ce1138e592a12574040ee2d0e3793" },
+    .{ .key = "moe_h8_main_out", .sha256 = "cdb037c6246a5c5c5f6ecb3f264bacac0c23fe227c8248a517897484131b81e2" },
+    .{ .key = "moe_h8_cancel", .sha256 = "8fe1e87bbca4bdce1786c75597454914f560aa42b50847cd6e45153bc7893d95" },
     .{ .key = "gdn_ng_bf16_m1", .sha256 = "c247965a48ca6a1bfe0d3713f936b35cf1a6598503917f25b62702bff730700e" },
     .{ .key = "gdn_ng_bf16_m7", .sha256 = "aeb7a46ae49f642f976e0a7b3a46399369cb5f9c0782e16cdd1a20c6d80f0936" },
     .{ .key = "gdn_ng_bf16_m64", .sha256 = "17f3ed7d611c6f0bc74625880bd43e15c31aa221a9446525e48efacaad2266d0" },
