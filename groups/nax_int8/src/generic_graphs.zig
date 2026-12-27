@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Composable Fast 8-bit NAX kernel-group DAG graphs (`turbonax-nax-int8`).
 //!
-//! 26 composable graphs covering:
-//! - Dense INT8 NAX (`Int8B256`, `Int8RowScale`, `Hint4lG16`, `Hint4mG32`, `Hint8Packed`,
-//!   `GgufQ80`, lossless FTZ-safe `Mxfp4Int8`, plus Residual/Bias epilogues)
-//! - Narrow `BM=16` INT8 NAX decode (`BN=64`, `BN=32`)
-//! - Wave-31B 0-ULP ping-pong `x_smem` Decode GEMV (`NaxInt8GemvCore`) across all 5 formats
-//! - Composable MoE Grouped-GEMM (`NaxInt8MoeCore`) + weighted atomic f32 scatter-add across all 5 formats.
+//! 15 composable graphs covering:
+//! - Dense & narrow INT8 NAX (`NaxInt8MatmulCore`: `i8_b256f`, `hint4l_g16`, narrow `BM=16 BN=64`)
+//! - Wave-31B 0-ULP ping-pong `x_smem` Decode GEMV (`NaxInt8GemvCore`: `hint4l_g16` `M=1`)
+//! - Composable MoE Grouped-GEMM (`NaxInt8MoeCore`: `i8_b256f`, `hint4l_g16`, grouped BF16 + `DET_I32`/`DET5` scatter)
+//! - Deterministic `DET_I32=2` / `DET_I32=5` hash-build & finalizer graphs (`MoeDetI32FinalizeCore`, `MoeDet5HashBuildCore`).
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
@@ -48,7 +47,7 @@ pub const GemvTileSpec = struct {
 pub const GraphEntry = struct {
     graph: tree.Graph,
     gemv_tile: ?GemvTileSpec,
-    math_mode: []const u8 = "fast",
+    math_mode: []const u8 = "mlx_safe",
 };
 
 const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .uint8, .int32, .uint32, .uint64 };
@@ -1253,7 +1252,13 @@ pub const GRAPHS = [_]GraphEntry{
 
 comptime {
     @setEvalBranchQuota(200_000);
+    if (GRAPHS.len != 15) {
+        @compileError("generic_graphs.GRAPHS count drifted from header comment (expected 15)");
+    }
     for (GRAPHS) |entry| {
         _ = tree.assertValidGraph(entry.graph, .fast_lossless, .metal);
+        if (!std.mem.eql(u8, entry.math_mode, "mlx_safe")) {
+            @compileError("generic_graphs entry must use mlx_safe math_mode: " ++ entry.graph.single.id());
+        }
     }
 }
