@@ -155,11 +155,13 @@ test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..8 ==
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try qs_ops.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_one, w_nk, y_one_stock, .mlx);
-        _ = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
+        const re_m1 = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
             .x_in = x_one,
             .w_nk = w_nk,
             .y_out = y_one_re,
         });
+        try std.testing.expectEqual([3]u32{ N, 1, 1 }, re_m1.grid);
+        try std.testing.expectEqual([3]u32{ 32, 1, 1 }, re_m1.tg);
         enc.end();
         _ = try cb.commitAndWait();
         @memcpy(y_ref_stock_m1[r * N ..][0..N], y_one_stock.hostSlice(u16).?);
@@ -318,6 +320,74 @@ test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..8 ==
         const d4 = diffSummaryU16(y4_batch.hostSlice(u16).?[0 .. m * N4], y4_ref[0 .. m * N4]);
         if (m == 8) logDiff("splitk8_n4_M8_vs_stock", "8x4", d4);
         try std.testing.expectEqual(@as(usize, 0), d4.diffs);
+    }
+
+    // 5. R1Rps1 boundary shapes (N in {255, 512, 513} at M=1, K=2048), unaligned fallback,
+    //    and 1-bit GPU mutant check.
+    for ([_]usize{ 255, 512, 513 }) |nb| {
+        const wb = try arena.allocTensor(&.{ @intCast(nb), K }, .bfloat16);
+        fillBf16Random(wb.hostSlice(u16).?, 0x3400 + nb, 0.25);
+        const yb_stock = try arena.allocTensor(&.{ 1, @intCast(nb) }, .bfloat16);
+        const yb_re = try arena.allocTensor(&.{ 1, @intCast(nb) }, .bfloat16);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs_ops.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_one, wb, yb_stock, .mlx);
+        const res = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_one,
+            .w_nk = wb,
+            .y_out = yb_re,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        if (nb <= 512) {
+            try std.testing.expectEqual([3]u32{ @intCast(nb), 1, 1 }, res.grid);
+            try std.testing.expectEqual([3]u32{ 32, 1, 1 }, res.tg);
+        } else {
+            try std.testing.expectEqual([3]u32{ 1, 1, @intCast((nb + 7) / 8) }, res.grid);
+            try std.testing.expectEqual([3]u32{ 32, 2, 1 }, res.tg);
+        }
+        const db = diffSummaryU16(yb_re.hostSlice(u16).?, yb_stock.hostSlice(u16).?);
+        try std.testing.expectEqual(@as(usize, 0), db.diffs);
+    }
+
+    // Unaligned byte_offset (2B) at M=1, N=256 safely falls back to R1Rps4 (0-ULP).
+    {
+        const x_pad = try arena.allocTensor(&.{ K + 4 }, .bfloat16);
+        const adv = try x_pad.advanceBytes(2);
+        var x_unaligned = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), &.{ 1, K }, .bfloat16);
+        x_unaligned.owner = x_pad.owner;
+        @memcpy(x_unaligned.hostSlice(u16).?, x_all.hostSlice(u16).?[0..K]);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const res = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_unaligned,
+            .w_nk = w_nk,
+            .y_out = y_one_re,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual([3]u32{ 32, 2, 1 }, res.tg);
+        try std.testing.expectEqual(@as(usize, 0), diffCountU16(y_one_re.hostSlice(u16).?, y_ref_stock_m1[0..N]));
+    }
+
+    // GPU mutant check: perturbing 1 weight element in row 137 must change R1Rps1 output at col 137.
+    {
+        @memcpy(x_one.hostSlice(u16).?, x_all.hostSlice(u16).?[0..K]);
+        const w_mut = try arena.allocTensor(&.{ N, K }, .bfloat16);
+        @memcpy(w_mut.hostSlice(u16).?, w_nk.hostSlice(u16).?);
+        w_mut.hostSlice(u16).?[137 * K + 0] = qs.f32ToBf16(qs.bf16ToF32(w_mut.hostSlice(u16).?[137 * K + 0]) + 4.0);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const res = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_one,
+            .w_nk = w_mut,
+            .y_out = y_one_re,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual([3]u32{ N, 1, 1 }, res.grid);
+        try std.testing.expectEqual([3]u32{ 32, 1, 1 }, res.tg);
+        try std.testing.expect(diffCountU16(y_one_re.hostSlice(u16).?, y_ref_stock_m1[0..N]) > 0);
     }
 }
 
@@ -560,7 +630,7 @@ test "gpu-oq4e-verify-parity: GDN F32 linear verify + non-aliasing partial-accep
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeOq4eDecodeStep(ctx.dev, &ctx.pipelines, &enc, .{
+        const gdn_m1 = try gdn.encodeOq4eDecodeStep(ctx.dev, &ctx.pipelines, &enc, .{
             .qkv = qkv1,
             .z_in = z1,
             .b_in = b1,
@@ -576,6 +646,9 @@ test "gpu-oq4e-verify-parity: GDN F32 linear verify + non-aliasing partial-accep
             .out = out1,
             .eps = 1e-6,
         });
+        try std.testing.expectEqual([3]u32{ 1, 1, GDN_HV }, gdn_m1.grid);
+        try std.testing.expectEqual([3]u32{ 32, 32, 1 }, gdn_m1.tg);
+        try std.testing.expect(gdn_m1.metrics.max_total_threads_per_threadgroup >= 1024);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -594,7 +667,7 @@ test "gpu-oq4e-verify-parity: GDN F32 linear verify + non-aliasing partial-accep
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeOq4eDecodeStep(ctx.dev, &ctx.pipelines, &enc, .{
+        const gdn_m8 = try gdn.encodeOq4eDecodeStep(ctx.dev, &ctx.pipelines, &enc, .{
             .qkv = qkv,
             .z_in = z_in,
             .b_in = b_in,
@@ -610,6 +683,9 @@ test "gpu-oq4e-verify-parity: GDN F32 linear verify + non-aliasing partial-accep
             .out = out_batch,
             .eps = 1e-6,
         });
+        try std.testing.expectEqual([3]u32{ 1, 1, GDN_HV }, gdn_m8.grid);
+        try std.testing.expectEqual([3]u32{ 32, 16, 1 }, gdn_m8.tg);
+        try std.testing.expect(gdn_m8.metrics.max_total_threads_per_threadgroup >= 512);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -624,7 +700,7 @@ test "gpu-oq4e-verify-parity: GDN F32 linear verify + non-aliasing partial-accep
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try gdn.encodeOq4eDecodeStep(ctx.dev, &ctx.pipelines, &enc, .{
+        const gdn_k3 = try gdn.encodeOq4eDecodeStep(ctx.dev, &ctx.pipelines, &enc, .{
             .qkv = firstRows(qkv, 3),
             .z_in = firstRows(z_in, 3),
             .b_in = firstRows(b_in, 3),
@@ -640,6 +716,8 @@ test "gpu-oq4e-verify-parity: GDN F32 linear verify + non-aliasing partial-accep
             .out = firstRows(out_batch, 3),
             .eps = 1e-6,
         });
+        try std.testing.expectEqual([3]u32{ 1, 1, GDN_HV }, gdn_k3.grid);
+        try std.testing.expectEqual([3]u32{ 32, 16, 1 }, gdn_k3.tg);
         enc.end();
         _ = try cb.commitAndWait();
     }

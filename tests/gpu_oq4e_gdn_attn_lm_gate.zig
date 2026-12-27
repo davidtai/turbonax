@@ -773,7 +773,16 @@ test "gpu-oq4e-gdn-attn-lm-parity: GDN recurrent block 0-ULP vs stock MLX 0.33.0
                 .out = firstRows(y_gated, m),
                 .eps = fx.EPS,
             });
-            if (m == 1) gdn_m1_tg = gdn_step_res.tg;
+            if (m == 1) {
+                gdn_m1_tg = gdn_step_res.tg;
+                try std.testing.expectEqual([3]u32{ 1, 1, fx.GDN_HV }, gdn_step_res.grid);
+                try std.testing.expectEqual([3]u32{ 32, 32, 1 }, gdn_step_res.tg);
+                try std.testing.expect(gdn_step_res.metrics.max_total_threads_per_threadgroup >= 1024);
+            } else {
+                try std.testing.expectEqual([3]u32{ 1, 1, fx.GDN_HV }, gdn_step_res.grid);
+                try std.testing.expectEqual([3]u32{ 32, 16, 1 }, gdn_step_res.tg);
+                try std.testing.expect(gdn_step_res.metrics.max_total_threads_per_threadgroup >= 512);
+            }
             enc.memoryBarrierBuffers();
             _ = try rq.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
                 .x_in = firstRows(y_gated, m),
@@ -2176,6 +2185,65 @@ test "gpu-oq4e-gdn-attn-lm-parity: negative OpContract guards fail closed" {
         .state_out = g_st,
         .out = g_out,
     }));
+    {
+        const g_st_pad = try arena.allocTensor(&.{ fx.GDN_HV * fx.GDN_DV * fx.GDN_DK + 4 }, .float32);
+        const adv = try g_st_pad.advanceBytes(4);
+        var g_st_unaligned = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), &.{ fx.GDN_HV, fx.GDN_DV, fx.GDN_DK }, .float32);
+        g_st_unaligned.owner = g_st_pad.owner;
+        try std.testing.expectError(error.InvalidShape, gdn.encodeOq4eDecodeStep(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = g_qkv,
+            .z_in = g_z,
+            .b_in = g_b,
+            .a_in = g_a,
+            .conv_state = g_cs,
+            .conv_w = g_cw,
+            .a_log = g_al,
+            .dt_bias = g_dt,
+            .state_in = g_st_unaligned,
+            .norm_w = g_nw,
+            .conv_out = g_co,
+            .state_out = g_st,
+            .out = g_out,
+        }));
+        try std.testing.expectError(error.InvalidShape, gdn.encodeOq4eDecodeStep(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkv = g_qkv,
+            .z_in = g_z,
+            .b_in = g_b,
+            .a_in = g_a,
+            .conv_state = g_cs,
+            .conv_w = g_cw,
+            .a_log = g_al,
+            .dt_bias = g_dt,
+            .state_in = g_st,
+            .norm_w = g_nw,
+            .conv_out = g_co,
+            .state_out = g_st_unaligned,
+            .out = g_out,
+        }));
+    }
+
+    // 4b. encodeRowExactBf16Gemv: M=17, K not multiple of 128, and wrong dtype (.float32)
+    {
+        const rb_w = try arena.allocTensor(&.{ 256, 256 }, .bfloat16);
+        const rb_y_bad = try arena.allocTensor(&.{ 17, 256 }, .bfloat16);
+        const rb_y_ok = try arena.allocTensor(&.{ 1, 256 }, .bfloat16);
+        const rb_y_f32 = try arena.allocTensor(&.{ 1, 256 }, .float32);
+        try std.testing.expectError(error.InvalidShape, nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_bad_m,
+            .w_nk = rb_w,
+            .y_out = rb_y_bad,
+        }));
+        try std.testing.expectError(error.InvalidShape, nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_bad_k,
+            .w_nk = rb_w,
+            .y_out = rb_y_ok,
+        }));
+        try std.testing.expectError(error.InvalidDType, nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_ok,
+            .w_nk = rb_w,
+            .y_out = rb_y_f32,
+        }));
+    }
 
     // 5. encodeOq4ePrepQk: kv_pos + rows > kv_max_seq and wrong q_scale dtype (.bfloat16)
     const p_qp = try arena.allocTensor(&.{ 2, fx.ATTN_HQ * 2 * fx.ATTN_HD }, .bfloat16);

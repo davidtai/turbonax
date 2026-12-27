@@ -203,12 +203,14 @@ fn makeGraph(comptime id: []const u8, comptime loader: *const tree.KernelNode, c
 
 const node_dot1 = makeLoader("re_bf16_dot1", "RowExactBf16Dot1Loader");
 const node_splitk8 = makeLoader("re_bf16_splitk8", "RowExactBf16SplitK8Loader");
+const node_r1_rps1 = makeLoader("re_bf16_r1_rps1", "RowExactBf16R1Rps1Loader");
 const node_r1_rps4 = makeLoader("re_bf16_r1_rps4", "RowExactBf16R1Rps4Loader");
 const node_r2_rps4 = makeLoader("re_bf16_r2_rps4", "RowExactBf16R2Rps4Loader");
 const node_r4_rps4 = makeLoader("re_bf16_r4_rps4", "RowExactBf16R4Rps4Loader");
 
 pub const graph_bf16_dot1 = makeGraph("nax_bf16_row_exact_bf16_dot1_bf16", &node_dot1, DOT1_SMEM_BYTES);
 pub const graph_bf16_splitk8 = makeGraph("nax_bf16_row_exact_bf16_splitk8_bf16", &node_splitk8, SPLITK8_SMEM_BYTES);
+pub const graph_bf16_r1_rps1 = makeGraph("nax_bf16_row_exact_bf16_r1_rps1_bf16", &node_r1_rps1, 0);
 pub const graph_bf16_r1_rps4 = makeGraph("nax_bf16_row_exact_bf16_r1_rps4_bf16", &node_r1_rps4, 0);
 pub const graph_bf16_r2_rps4 = makeGraph("nax_bf16_row_exact_bf16_r2_rps4_bf16", &node_r2_rps4, 0);
 pub const graph_bf16_r4_rps4 = makeGraph("nax_bf16_row_exact_bf16_r4_rps4_bf16", &node_r4_rps4, 0);
@@ -216,6 +218,7 @@ pub const graph_bf16_r4_rps4 = makeGraph("nax_bf16_row_exact_bf16_r4_rps4_bf16",
 pub const ALL_GRAPHS = [_]tree.Graph{
     graph_bf16_dot1,
     graph_bf16_splitk8,
+    graph_bf16_r1_rps1,
     graph_bf16_r1_rps4,
     graph_bf16_r2_rps4,
     graph_bf16_r4_rps4,

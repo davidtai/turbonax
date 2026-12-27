@@ -2,11 +2,19 @@
 // Composable Apple Metal 4.0 Single-Dispatch oQ4e GDN Decode/Verify Step Core
 // (`GdnOq4eDecodeStepCore`) and hooks.
 //
-// Fuses the full between-projections GDN step for `1 <= S <= 16` sequential tokens in one launch:
+// Fuses the full between-projections GDN step for `1 <= S <= 16` sequential tokens in one launch
+// (reached 30x on EVERY oQ4e plain decode `M=1` and MTP verify `M=2..16` step across all 30 GDN
+// layers of Qwen4-35B-A3B-oQ4e, streaming 120 MiB/tok of F32 recurrent state):
 //   1. 4-tap depthwise conv1d + SiLU + L2 Q/K normalization (exact BF16 butterfly + dk^-0.5)
-//   2. Decay `g` (exact F32 gate: `exp(-(exp(a_log) * log1p_exact(exp(a + dt_bias))))`)
+//   2. Decay `g` (exact overflow-safe F32 gate: `exp(-(exp(a_log) * softplus_f32_exact(a + dt_bias)))`)
 //      and `beta` (exact BF16 sigmoid)
-//   3. Packed-btree F32 state recurrence (`lanes_per_row = 4`, 8 x `float4` SSA state registers)
+//   3. F32 state recurrence:
+//        - `kMaxS == 1` (`M = 1` decode only): 32-lane coalesced `float4` state loads/stores
+//          (`SIMDGPS = 32`, `TG = (32, 32, 1)`, `NT = 1024`, 4 `dv` rows/SG, 4 cache lines/row,
+//          exact 5-level `btree_sum32`, 0-ULP identical to 16-SG packed-btree).
+//        - `kMaxS > 1` (`M = 2..16` verify): verbatim 16-SG packed-btree F32 state recurrence
+//          (`SIMDGPS = 16`, `TG = (32, 16, 1)`, `NT = 512`, `lanes_per_row = 4`, 8 x `float4`
+//          SSA state registers; 0-byte AIR change vs baseline).
 //   4. Per-head RMSNorm(128) * norm_w * FP32 sigmoid(z) -> BF16 gated output
 //
 // Zero C arrays / zero LLVM AIR stack allocas. `state_out == state_in` is in-place safe
@@ -14,7 +22,8 @@
 // because paired TGs `2*hk` and `2*hk+1` both read the same `hk` conv-state channels
 // (enforced fail-closed by `oq4e_decode_step.zig` OpContract).
 //
-// Grid: `(1, 1, HV)` = `(1, 1, 32)`, Threadgroup: `(32, 16, 1)` (16 SGs = DV / 8).
+// Grid: `(1, 1, HV)` = `(1, 1, 32)`,
+// Threadgroup: `(32, 32, 1)` (`NT = 1024`) for `kMaxS == 1`, `(32, 16, 1)` (`NT = 512`) for `kMaxS > 1`.
 
 #ifndef QS_GDN_OQ4E_DECODE_STEP_CORE_QKH_HPP
 #define QS_GDN_OQ4E_DECODE_STEP_CORE_QKH_HPP
@@ -88,6 +97,99 @@ struct GdnOq4eDecodeStepCore {
         tv += metal::simd_shuffle_xor(tv, ushort(2));
         tv += metal::simd_shuffle_xor(tv, ushort(1));
         return tv;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float btree_sum32(float v) {
+        // Exact 5-level binary tree across 32 lanes: ((c0+c1)+(c2+c3))+((c4+c5)+(c6+c7)) + ...
+        // Mathematically 0-ULP identical to the 4-lane packed-btree ((p0+p1)+(p2+p3))+((p4+p5)+(p6+p7))
+        // followed by xor(1) + xor(2).
+        v += metal::simd_shuffle_xor(v, ushort(1));
+        v += metal::simd_shuffle_xor(v, ushort(2));
+        v += metal::simd_shuffle_xor(v, ushort(4));
+        v += metal::simd_shuffle_xor(v, ushort(8));
+        v += metal::simd_shuffle_xor(v, ushort(16));
+        return v;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float4 load_f4_vec(const device float* p) {
+        return *reinterpret_cast<const device float4*>(p);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void store_f4_vec(device float* p, float4 v) {
+        *reinterpret_cast<device float4*>(p) = v;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float decay_dot4_vec(thread float4& st, float gt, float4 kv) {
+        float acc = 0.0f;
+        st.x = st.x * gt; acc += st.x * kv.x;
+        st.y = st.y * gt; acc += st.y * kv.y;
+        st.z = st.z * gt; acc += st.z * kv.z;
+        st.w = st.w * gt; acc += st.w * kv.w;
+        return acc;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float update_dot4_vec(
+        thread float4& st,
+        float delta,
+        float4 kv,
+        float4 qv
+    ) {
+        float acc = 0.0f;
+        st.x = st.x + kv.x * delta; acc += st.x * qv.x;
+        st.y = st.y + kv.y * delta; acc += st.y * qv.y;
+        st.z = st.z + kv.z * delta; acc += st.z * qv.z;
+        st.w = st.w + kv.w * delta; acc += st.w * qv.w;
+        return acc;
+    }
+
+    static QS_DEVICE QS_FORCEINLINE void step_row_s1(
+        thread float4& st,
+        float gt,
+        float beta_t,
+        float v_val,
+        float4 kv,
+        float4 qv,
+        uint lane,
+        threadgroup bfloat* ty_dst
+    ) {
+        const float kv_mem = btree_sum32(decay_dot4_vec(st, gt, kv));
+        const float delta = (v_val - kv_mem) * beta_t;
+        const float row_out = btree_sum32(update_dot4_vec(st, delta, kv, qv));
+        if (lane == 0u) {
+            *ty_dst = bfloat(row_out);
+        }
+    }
+
+    static QS_DEVICE QS_FORCEINLINE bfloat conv_silu_ch_s1(
+        uint ch,
+        bool write_conv,
+        const device bfloat* conv_state,
+        const device bfloat* conv_w,
+        const device bfloat* qkv,
+        device bfloat* conv_out,
+        thread bfloat& l2acc
+    ) {
+        constexpr uint C = uint(TNX_GDN_CONV_DIM);
+        const bfloat cs0 = conv_state[ch];
+        const bfloat cs1 = conv_state[C + ch];
+        const bfloat cs2 = conv_state[2u * C + ch];
+        float acc = 0.0f;
+        acc += float(cs0) * float(conv_w[ch * 4u + 0u]);
+        acc += float(cs1) * float(conv_w[ch * 4u + 1u]);
+        acc += float(cs2) * float(conv_w[ch * 4u + 2u]);
+        const bfloat xt = qkv[ch];
+        acc += float(xt) * float(conv_w[ch * 4u + 3u]);
+        if (write_conv) {
+            // `conv_out` is strictly disjoint from `conv_state` & `qkv` (enforced by OpContract).
+            conv_out[ch] = cs1;
+            conv_out[C + ch] = cs2;
+            conv_out[2u * C + ch] = xt;
+        }
+        const bfloat conv = bfloat(acc);
+        const bfloat act = bfloat(float(conv) * float(::qs_gdn_f32_gate::Helpers::sigmoid_exact_bf16(conv)));
+        const bfloat sqv = bfloat(float(act) * float(act));
+        l2acc = bfloat(float(l2acc) + float(sqv));
+        return act;
     }
 
     static QS_DEVICE QS_FORCEINLINE float4 load_f4(const device float* p) {
@@ -228,6 +330,140 @@ struct GdnOq4eDecodeStepCore {
 
         const bfloat q_scale = bfloat(p.qs__op_q_scale);
         const float eps = p.qs__op_eps;
+
+        if constexpr (kMaxS == 1) {
+            // M = 1 decode path ONLY: 32-SG (NT = 1024, TG = (32, 32, 1)) coalesced 128-bit
+            // `float4` state loads/stores (4 cache lines/row at 100% utilization vs 32 before).
+            // Kept strictly off `kMaxS > 1` (M = 2..16) where 16-SG wins on register reuse.
+            constexpr uint SIMDGPS_S1 = DV / 4u; // 32 SGs -> NT = 1024, 4 dv rows/SG, 32 lanes/row
+            const uint dv0 = sg * 4u;
+            const size_t state_base = (size_t(hv) * size_t(DV) + size_t(dv0)) * size_t(DK) + size_t(lane * 4u);
+            const device float* sp = state_in + state_base;
+            float4 st0 = load_f4_vec(sp + 0u * DK);
+            float4 st1 = load_f4_vec(sp + 1u * DK);
+            float4 st2 = load_f4_vec(sp + 2u * DK);
+            float4 st3 = load_f4_vec(sp + 3u * DK);
+
+            // Stage 1: conv1d(k=4) + SiLU + L2 Q/K norm + decay/beta -> threadgroup memory.
+            if (sg < 3u) {
+                const bool is_q = (sg == 0u);
+                const bool is_k = (sg == 1u);
+                const uint head = (is_q || is_k) ? hk : hv;
+                const uint channel_base = is_q ? (head * DK)
+                    : (is_k ? (HK * DK + head * DK) : (2u * HK * DK + head * DV));
+                const bool write_conv = !(is_q || is_k) || ((hv % (HV / HK)) == 0u);
+                const uint ch0 = channel_base + lane * 4u;
+
+                bfloat l2acc = bfloat(0.0f);
+                const bfloat a0 = conv_silu_ch_s1(ch0 + 0u, write_conv, conv_state, conv_w, qkv, conv_out, l2acc);
+                const bfloat a1 = conv_silu_ch_s1(ch0 + 1u, write_conv, conv_state, conv_w, qkv, conv_out, l2acc);
+                const bfloat a2 = conv_silu_ch_s1(ch0 + 2u, write_conv, conv_state, conv_w, qkv, conv_out, l2acc);
+                const bfloat a3 = conv_silu_ch_s1(ch0 + 3u, write_conv, conv_state, conv_w, qkv, conv_out, l2acc);
+
+                if (is_q || is_k) {
+                    const float tv_sum = l2_row_sum_bf16(l2acc);
+                    const bfloat eps_l2 = bfloat(float(bfloat(tv_sum)) + float(bfloat(1e-6f)));
+                    const bfloat inv = bfloat(metal::precise::rsqrt(float(eps_l2)));
+                    const bfloat l0 = bfloat(float(a0) * float(inv));
+                    const bfloat l1 = bfloat(float(a1) * float(inv));
+                    const bfloat l2 = bfloat(float(a2) * float(inv));
+                    const bfloat l3 = bfloat(float(a3) * float(inv));
+                    const uint dst = lane * 4u;
+                    if (is_q) {
+                        *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(tq + dst) = metal::vec<bfloat, 4>(
+                            bfloat(float(l0) * float(q_scale)),
+                            bfloat(float(l1) * float(q_scale)),
+                            bfloat(float(l2) * float(q_scale)),
+                            bfloat(float(l3) * float(q_scale)));
+                    } else {
+                        *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(tk + dst) =
+                            metal::vec<bfloat, 4>(l0, l1, l2, l3);
+                    }
+                } else {
+                    const uint dst = lane * 4u;
+                    *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(tv + dst) =
+                        metal::vec<bfloat, 4>(a0, a1, a2, a3);
+                }
+            }
+
+            if (sg == (SIMDGPS_S1 - 1u) && lane == 0u) {
+                const bfloat bv = b_in[hv];
+                tg_beta[0] = ::qs_gdn_f32_gate::Helpers::sigmoid_exact_bf16(bv);
+
+                // Exact overflow-safe F32 gate g = exp(-(exp(a_log) * softplus_f32_exact(a + dt_bias))).
+                const float apd = float(a_in[hv]) + float(dt_bias[hv]);
+                const float sp_v = ::qs_gdn_f32_gate::Helpers::softplus_f32_exact(apd);
+                const float ea = metal::precise::exp(float(a_log[hv]));
+                tg_g[0] = metal::precise::exp(-(ea * sp_v));
+            }
+
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            // Stage 2: 32-lane coalesced F32 state recurrence with exact 5-level `btree_sum32`.
+            device float* so = state_out + state_base;
+            const float gt = tg_g[0];
+            const float beta_t = float(tg_beta[0]);
+            const metal::vec<bfloat, 4> kb = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(tk + lane * 4u);
+            const metal::vec<bfloat, 4> qb = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(tq + lane * 4u);
+            const float4 kv = float4(float(kb[0]), float(kb[1]), float(kb[2]), float(kb[3]));
+            const float4 qv = float4(float(qb[0]), float(qb[1]), float(qb[2]), float(qb[3]));
+            const metal::vec<bfloat, 4> vb = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(tv + dv0);
+
+            step_row_s1(st0, gt, beta_t, float(vb[0]), kv, qv, lane, ty + dv0 + 0u);
+            store_f4_vec(so + 0u * DK, st0);
+            step_row_s1(st1, gt, beta_t, float(vb[1]), kv, qv, lane, ty + dv0 + 1u);
+            store_f4_vec(so + 1u * DK, st1);
+            step_row_s1(st2, gt, beta_t, float(vb[2]), kv, qv, lane, ty + dv0 + 2u);
+            store_f4_vec(so + 2u * DK, st2);
+            step_row_s1(st3, gt, beta_t, float(vb[3]), kv, qv, lane, ty + dv0 + 3u);
+            store_f4_vec(so + 3u * DK, st3);
+
+            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            // Stage 3: per-head RMSNorm(128) * norm_w * FP32 sigmoid(z) -> BF16 gated output.
+            if (sg == 0u) {
+                const size_t base = size_t(hv) * DV + lane * 4u;
+                const metal::vec<bfloat, 4> xv = *reinterpret_cast<const threadgroup metal::vec<bfloat, 4>*>(ty + lane * 4u);
+                const float x0 = float(xv[0]);
+                const float x1 = float(xv[1]);
+                const float x2 = float(xv[2]);
+                const float x3 = float(xv[3]);
+                float sumsq = 0.0f;
+                sumsq += x0 * x0;
+                sumsq += x1 * x1;
+                sumsq += x2 * x2;
+                sumsq += x3 * x3;
+                sumsq = metal::simd_sum(sumsq);
+                const float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
+                const uint nw_off = lane * 4u;
+
+                {
+                    const bfloat n0 = norm_w[nw_off + 0u] * bfloat(x0 * inv);
+                    const float z0 = float(z_in[base + 0u]);
+                    const float s0 = 1.0f / (1.0f + metal::precise::exp(metal::fabs(z0)));
+                    out[base + 0u] = bfloat(float(n0) * ((z0 < 0.0f) ? s0 : (1.0f - s0)));
+                }
+                {
+                    const bfloat n1 = norm_w[nw_off + 1u] * bfloat(x1 * inv);
+                    const float z1 = float(z_in[base + 1u]);
+                    const float s1 = 1.0f / (1.0f + metal::precise::exp(metal::fabs(z1)));
+                    out[base + 1u] = bfloat(float(n1) * ((z1 < 0.0f) ? s1 : (1.0f - s1)));
+                }
+                {
+                    const bfloat n2 = norm_w[nw_off + 2u] * bfloat(x2 * inv);
+                    const float z2 = float(z_in[base + 2u]);
+                    const float s2 = 1.0f / (1.0f + metal::precise::exp(metal::fabs(z2)));
+                    out[base + 2u] = bfloat(float(n2) * ((z2 < 0.0f) ? s2 : (1.0f - s2)));
+                }
+                {
+                    const bfloat n3 = norm_w[nw_off + 3u] * bfloat(x3 * inv);
+                    const float z3 = float(z_in[base + 3u]);
+                    const float s3 = 1.0f / (1.0f + metal::precise::exp(metal::fabs(z3)));
+                    out[base + 3u] = bfloat(float(n3) * ((z3 < 0.0f) ? s3 : (1.0f - s3)));
+                }
+            }
+            return;
+        }
 
         constexpr int lanes_per_row = 4;
         constexpr int rows_per_sg = 8;
