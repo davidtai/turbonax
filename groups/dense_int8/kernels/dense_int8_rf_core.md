@@ -4,11 +4,12 @@ Unified Apple Metal 4.0 row-factor (RF) INT8 and BF16 NAX GEMM core covering `sr
 
 ## Composition
 
-- `DenseInt8RfGemmCore::emit_out<BM, BN, NSG, IS_INT8, kStoreKind, OutT, XsLoader, kCheckOver>`: single epilogue for split-K partials (`kStoreKind == 2`) and plain scaled INT8 / BF16 stores (`kStoreKind == 0`), parameterized on `XsLoader::read_xs(b, xs_seg, m)`.
-- `DenseInt8RfGemmCore::run_whole_k<...>`: shared whole-K `matmul2d(BM, BN, dynamic_extent, multiply)` + `emit_out`, invoked by `DenseInt8RfGemmCore::run` (MODE 0) and reused by `DenseInt8NarrowCore` BM=32/64 RF.
-- Kept in its own header so served `dense_int8` graphs on `main` do not include it and retain byte-identical LLVM AIR.
+- Shares `qs_di8_decode_tile_common` from `dense_int8_hooks.qkh.hpp` with `DenseInt8FoldCore`.
+- `DenseInt8RfGemmCore::store_tile` and `DenseInt8RfGemmCore::emit_out`: single full-tile / edge-tile store and epilogue for split-K raw partials (`kStoreKind == 2`) and plain scaled INT8 (`bf16`, `f16`, `f32`) or BF16 (`f32`) outputs (`kStoreKind == 0`).
+- Runtime dispatch (`groups/dense_int8/src/rf_dispatch.zig`) binds every specialized pipeline through `groups/common/fc_pipeline.zig` (`compileStaticFc`, `compileAndBind`, `bindChecked`), with `prewarmGemmMode01` and strict `encodeGemmMode01Fc`.
 
-## Registered Caller-Backed Graphs (16)
+## Registered Caller-Backed Graphs (32)
 
-- **INT8 RF (`bf16` + split-K `i32`, 13 graphs):** `32x128_sg4` (bf16, sp), `64x128_sg4` (bf16, sp), `64x128_sg8` (bf16), `128x64_sg8` (bf16, sp), `128x128_sg8` (bf16, sp), `256x64_sg8` (bf16), `256x128_sg16` (bf16, sp), `128x256_sg16` (bf16).
-- **BF16 router (`f32` + split-K `f32`, 3 graphs):** `32x32_sg4` (sp), `64x128_sg4` (f32, sp).
+- **INT8 RF unsplit (`bf16`, `f16`, `f32`, 24 graphs):** `32x128_sg4`, `64x128_sg4`, `64x128_sg8`, `128x64_sg8`, `128x128_sg8`, `256x64_sg8`, `256x128_sg16`, `128x256_sg16`.
+- **INT8 RF split-K (`i32` partials, 5 graphs):** `32x128_sg4_sp`, `64x128_sg4_sp`, `128x64_sg8_sp`, `128x128_sg8_sp`, `256x128_sg16_sp`.
+- **BF16 router (`f32` + split-K `f32`, 3 graphs):** `32x32_sg4_sp`, `64x128_sg4_f32`, `64x128_sg4_sp`.

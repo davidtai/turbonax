@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Caller-backed `DenseInt8RfGemmCore` KGDAG graph registrations (`gemm.metal` MODE 0/1, 16 graphs):
-//!   - 13 `int8` RF graphs (`bf16` + split-K `i32`) covering all `tune.rows` + batched draft tiles
+//! Caller-backed `DenseInt8RfGemmCore` KGDAG graph registrations (`gemm.metal` MODE 0/1, 32 graphs):
+//!   - 24 unsplit `int8` RF graphs (8 tiles x `{bf16, f16, f32}`) covering all `tune.rows` + batched draft tiles
+//!   - 5 split-K `int8` RF graphs (`i32` partials, paired with `DenseSplitKReduce` `{bf16, f16, f32}`)
 //!   - 3 `bf16 -> f32` graphs covering router (`64x128_sg4` unsplit/split + `32x32_sg4` split-K)
 
 const std = @import("std");
@@ -12,11 +13,12 @@ const graphs = @import("graphs.zig");
 
 const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
+const VT_F16: c.ValueType = .{ .dtype = .float16 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
 const VT_I8: c.ValueType = .{ .dtype = .int8 };
 const VT_I32: c.ValueType = .{ .dtype = .int32 };
 
-const RF_DTYPES = [_]c.DType{ .float32, .bfloat16, .int8, .int32 };
+const RF_DTYPES = [_]c.DType{ .float32, .float16, .bfloat16, .int8, .int32 };
 const RF_QUANTS = [_]c.QuantFormat{.bf16};
 
 const RF_CONSTRAINTS: c.OperandConstraints = .{
@@ -224,6 +226,7 @@ const OPS_I8_RAW = [_]c.OperandDecl{ roBuf("x", VT_I8), roBuf("w", VT_I8) };
 const OPS_BF16_RAW = [_]c.OperandDecl{ roBuf("x", VT_BF16), roBuf("w", VT_BF16) };
 
 const st_rf_plain_bf16 = makeStore("dense_rf_plain_bf16_store", "DenseRfPlainBf16Store", VT_BF16, &.{woBuf("y", VT_BF16)});
+const st_rf_plain_f16 = makeStore("dense_rf_plain_f16_store", "DenseRfPlainF16Store", VT_F16, &.{woBuf("y", VT_F16)});
 const st_rf_plain_f32 = makeStore("dense_rf_plain_f32_store", "DenseRfPlainF32Store", VT_F32, &.{woBuf("y", VT_F32)});
 const st_rf_split_i32 = makeStore("dense_rf_split_i32_store", "DenseRfSplitI32Store", VT_I32, &.{woBuf("y", VT_I32)});
 const st_rf_split_f32 = makeStore("dense_rf_split_f32_store", "DenseRfSplitF32Store", VT_F32, &.{woBuf("y", VT_F32)});
@@ -245,20 +248,36 @@ const ld_gemm_bf16_32x32_sp = makeLoader("dense_gemm_bf16_32x32_sp_ld", "DenseGe
 const ld_gemm_bf16_64x128 = makeLoader("dense_gemm_bf16_64x128_ld", "DenseGemmBf16_64x128Sg4Loader", VT_BF16, &OPS_BF16_RAW);
 const ld_gemm_bf16_64x128_sp = makeLoader("dense_gemm_bf16_64x128_sp_ld", "DenseGemmBf16_64x128Sg4SpLoader", VT_BF16, &OPS_BF16_RAW);
 
-// 13 INT8 RF graphs
+// 29 INT8 RF graphs (8 unsplit tiles x {bf16, f16, f32} + 5 split-K i32)
 pub const g_gemm_i8_32x128_bf16 = makeRfGraph("dense_gemm_i8_32x128_bf16", VT_I8, VT_BF16, &ld_gemm_i8_32x128, &st_rf_plain_bf16);
+pub const g_gemm_i8_32x128_f16 = makeRfGraph("dense_gemm_i8_32x128_f16", VT_I8, VT_F16, &ld_gemm_i8_32x128, &st_rf_plain_f16);
+pub const g_gemm_i8_32x128_f32 = makeRfGraph("dense_gemm_i8_32x128_f32", VT_I8, VT_F32, &ld_gemm_i8_32x128, &st_rf_plain_f32);
 pub const g_gemm_i8_32x128_sp = makeRfGraph("dense_gemm_i8_32x128_sp", VT_I8, VT_I32, &ld_gemm_i8_32x128_sp, &st_rf_split_i32);
 pub const g_gemm_i8_64x128_bf16 = makeRfGraph("dense_gemm_i8_64x128_bf16", VT_I8, VT_BF16, &ld_gemm_i8_64x128, &st_rf_plain_bf16);
+pub const g_gemm_i8_64x128_f16 = makeRfGraph("dense_gemm_i8_64x128_f16", VT_I8, VT_F16, &ld_gemm_i8_64x128, &st_rf_plain_f16);
+pub const g_gemm_i8_64x128_f32 = makeRfGraph("dense_gemm_i8_64x128_f32", VT_I8, VT_F32, &ld_gemm_i8_64x128, &st_rf_plain_f32);
 pub const g_gemm_i8_64x128_sp = makeRfGraph("dense_gemm_i8_64x128_sp", VT_I8, VT_I32, &ld_gemm_i8_64x128_sp, &st_rf_split_i32);
 pub const g_gemm_i8_64x128_sg8_bf16 = makeRfGraph("dense_gemm_i8_64x128_sg8_bf16", VT_I8, VT_BF16, &ld_gemm_i8_64x128_sg8, &st_rf_plain_bf16);
+pub const g_gemm_i8_64x128_sg8_f16 = makeRfGraph("dense_gemm_i8_64x128_sg8_f16", VT_I8, VT_F16, &ld_gemm_i8_64x128_sg8, &st_rf_plain_f16);
+pub const g_gemm_i8_64x128_sg8_f32 = makeRfGraph("dense_gemm_i8_64x128_sg8_f32", VT_I8, VT_F32, &ld_gemm_i8_64x128_sg8, &st_rf_plain_f32);
 pub const g_gemm_i8_128x64_bf16 = makeRfGraph("dense_gemm_i8_128x64_bf16", VT_I8, VT_BF16, &ld_gemm_i8_128x64, &st_rf_plain_bf16);
+pub const g_gemm_i8_128x64_f16 = makeRfGraph("dense_gemm_i8_128x64_f16", VT_I8, VT_F16, &ld_gemm_i8_128x64, &st_rf_plain_f16);
+pub const g_gemm_i8_128x64_f32 = makeRfGraph("dense_gemm_i8_128x64_f32", VT_I8, VT_F32, &ld_gemm_i8_128x64, &st_rf_plain_f32);
 pub const g_gemm_i8_128x64_sp = makeRfGraph("dense_gemm_i8_128x64_sp", VT_I8, VT_I32, &ld_gemm_i8_128x64_sp, &st_rf_split_i32);
 pub const g_gemm_i8_128x128_bf16 = makeRfGraph("dense_gemm_i8_128x128_bf16", VT_I8, VT_BF16, &ld_gemm_i8_128x128, &st_rf_plain_bf16);
+pub const g_gemm_i8_128x128_f16 = makeRfGraph("dense_gemm_i8_128x128_f16", VT_I8, VT_F16, &ld_gemm_i8_128x128, &st_rf_plain_f16);
+pub const g_gemm_i8_128x128_f32 = makeRfGraph("dense_gemm_i8_128x128_f32", VT_I8, VT_F32, &ld_gemm_i8_128x128, &st_rf_plain_f32);
 pub const g_gemm_i8_128x128_sp = makeRfGraph("dense_gemm_i8_128x128_sp", VT_I8, VT_I32, &ld_gemm_i8_128x128_sp, &st_rf_split_i32);
 pub const g_gemm_i8_256x64_bf16 = makeRfGraph("dense_gemm_i8_256x64_bf16", VT_I8, VT_BF16, &ld_gemm_i8_256x64, &st_rf_plain_bf16);
+pub const g_gemm_i8_256x64_f16 = makeRfGraph("dense_gemm_i8_256x64_f16", VT_I8, VT_F16, &ld_gemm_i8_256x64, &st_rf_plain_f16);
+pub const g_gemm_i8_256x64_f32 = makeRfGraph("dense_gemm_i8_256x64_f32", VT_I8, VT_F32, &ld_gemm_i8_256x64, &st_rf_plain_f32);
 pub const g_gemm_i8_256x128_bf16 = makeRfGraph("dense_gemm_i8_256x128_bf16", VT_I8, VT_BF16, &ld_gemm_i8_256x128, &st_rf_plain_bf16);
+pub const g_gemm_i8_256x128_f16 = makeRfGraph("dense_gemm_i8_256x128_f16", VT_I8, VT_F16, &ld_gemm_i8_256x128, &st_rf_plain_f16);
+pub const g_gemm_i8_256x128_f32 = makeRfGraph("dense_gemm_i8_256x128_f32", VT_I8, VT_F32, &ld_gemm_i8_256x128, &st_rf_plain_f32);
 pub const g_gemm_i8_256x128_sp = makeRfGraph("dense_gemm_i8_256x128_sp", VT_I8, VT_I32, &ld_gemm_i8_256x128_sp, &st_rf_split_i32);
 pub const g_gemm_i8_128x256_bf16 = makeRfGraph("dense_gemm_i8_128x256_bf16", VT_I8, VT_BF16, &ld_gemm_i8_128x256, &st_rf_plain_bf16);
+pub const g_gemm_i8_128x256_f16 = makeRfGraph("dense_gemm_i8_128x256_f16", VT_I8, VT_F16, &ld_gemm_i8_128x256, &st_rf_plain_f16);
+pub const g_gemm_i8_128x256_f32 = makeRfGraph("dense_gemm_i8_128x256_f32", VT_I8, VT_F32, &ld_gemm_i8_128x256, &st_rf_plain_f32);
 
 // 3 BF16 -> F32 router graphs
 pub const g_gemm_bf16_32x32_sp = makeRfGraph("dense_gemm_bf16_32x32_sp", VT_BF16, VT_F32, &ld_gemm_bf16_32x32_sp, &st_rf_split_f32);
@@ -269,24 +288,40 @@ pub const MParams = params.HostParamsType(g_gemm_i8_64x128_bf16.single);
 
 pub const GRAPHS = [_]graphs.GraphEntry{
     .{ .graph = g_gemm_i8_32x128_bf16 },
+    .{ .graph = g_gemm_i8_32x128_f16 },
+    .{ .graph = g_gemm_i8_32x128_f32 },
     .{ .graph = g_gemm_i8_32x128_sp },
     .{ .graph = g_gemm_i8_64x128_bf16 },
+    .{ .graph = g_gemm_i8_64x128_f16 },
+    .{ .graph = g_gemm_i8_64x128_f32 },
     .{ .graph = g_gemm_i8_64x128_sp },
     .{ .graph = g_gemm_i8_64x128_sg8_bf16 },
+    .{ .graph = g_gemm_i8_64x128_sg8_f16 },
+    .{ .graph = g_gemm_i8_64x128_sg8_f32 },
     .{ .graph = g_gemm_i8_128x64_bf16 },
+    .{ .graph = g_gemm_i8_128x64_f16 },
+    .{ .graph = g_gemm_i8_128x64_f32 },
     .{ .graph = g_gemm_i8_128x64_sp },
     .{ .graph = g_gemm_i8_128x128_bf16 },
+    .{ .graph = g_gemm_i8_128x128_f16 },
+    .{ .graph = g_gemm_i8_128x128_f32 },
     .{ .graph = g_gemm_i8_128x128_sp },
     .{ .graph = g_gemm_i8_256x64_bf16 },
+    .{ .graph = g_gemm_i8_256x64_f16 },
+    .{ .graph = g_gemm_i8_256x64_f32 },
     .{ .graph = g_gemm_i8_256x128_bf16 },
+    .{ .graph = g_gemm_i8_256x128_f16 },
+    .{ .graph = g_gemm_i8_256x128_f32 },
     .{ .graph = g_gemm_i8_256x128_sp },
     .{ .graph = g_gemm_i8_128x256_bf16 },
+    .{ .graph = g_gemm_i8_128x256_f16 },
+    .{ .graph = g_gemm_i8_128x256_f32 },
     .{ .graph = g_gemm_bf16_32x32_sp },
     .{ .graph = g_gemm_bf16_64x128_f32 },
     .{ .graph = g_gemm_bf16_64x128_sp },
 };
 
-test "dense_int8/rf_graphs: all 16 RF graphs validate comptime ABI layout" {
+test "dense_int8/rf_graphs: all 32 RF graphs validate comptime ABI layout" {
     @setEvalBranchQuota(200_000);
     inline for (GRAPHS) |entry| {
         const root = entry.graph.single;

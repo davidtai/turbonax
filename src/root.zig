@@ -118,7 +118,7 @@ pub fn hint8Format(k: usize) ?w8a8_block_f64.Format {
 }
 
 /// The deepest K taken: 65536 x 128^2 = 2^30, so no int32 sum can overflow, whatever the int8 values.
-pub const max_k: c_int = 65536;
+pub const max_k: c_int = dense_rf_v1_refusal.max_k;
 
 /// Whether this machine has the matrix units these kernels are written for (the consumer's gate).
 pub fn nax() bool {
@@ -198,6 +198,20 @@ fn mlxArrayToRfDesc(arr: mlx.mlx_array, buf: *[8]i32) dense_rf_v1_refusal.ArrayD
     };
 }
 
+fn toRfCfg(cfg: Config) dense_rf_v1_refusal.GemmConfig {
+    return .{
+        .mode = @intCast(cfg.mode),
+        .fold = @intCast(cfg.fold),
+        .bm = @intCast(cfg.bm),
+        .bn = @intCast(cfg.bn),
+        .nsg = @intCast(cfg.nsg),
+        .bk = @intCast(cfg.bk),
+        .swz = @intCast(cfg.swz),
+        .two = cfg.two,
+        .split = @intCast(cfg.split),
+    };
+}
+
 /// Why `gemmWith` refuses a call, or null when it takes it.
 /// Delegates directly to `src/dense_rf_v1_refusal.zig` so v1 runtime and host refusal parity share one source.
 pub fn refusal(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: ?mlx.mlx_array, ws: ?mlx.mlx_array, out: mlx.mlx_dtype) ?[]const u8 {
@@ -205,44 +219,26 @@ pub fn refusal(kind: Kind, cfg: Config, x: mlx.mlx_array, w: mlx.mlx_array, xs: 
     var wb: [8]i32 = undefined;
     var xsb: [8]i32 = undefined;
     var wsb: [8]i32 = undefined;
-    return dense_rf_v1_refusal.refusalGemmMode01(
+    return dense_rf_v1_refusal.refusalGemmMode01Lazy(
         if (kind == .int8) .int8 else .bf16,
-        .{
-            .mode = @intCast(cfg.mode),
-            .fold = @intCast(cfg.fold),
-            .bm = @intCast(cfg.bm),
-            .bn = @intCast(cfg.bn),
-            .nsg = @intCast(cfg.nsg),
-            .bk = @intCast(cfg.bk),
-            .swz = @intCast(cfg.swz),
-            .two = cfg.two,
-            .split = @intCast(cfg.split),
-        },
+        toRfCfg(cfg),
         mlxArrayToRfDesc(x, &xb),
         mlxArrayToRfDesc(w, &wb),
         if (xs) |a| mlxArrayToRfDesc(a, &xsb) else null,
         if (ws) |b| mlxArrayToRfDesc(b, &wsb) else null,
         mlxDTypeToRfRefusal(out),
-        noDeadTgEnabled(),
+        &noDeadTgEnabled,
     );
 }
 
 /// The threadgroups of one K slice of a launch (the grid padded to whole tile groups or blocks, as gemm.metal reads
 /// it), in i64 so that the refusal's size check cannot overflow.
 pub fn threadgroups(cfg: Config, m: c_int, n: c_int) i64 {
-    const tm = ceilDiv(m, cfg.bm);
-    const tn = ceilDiv(n, cfg.bn);
-    const g = @min(@as(i64, 1) << @intCast(cfg.swz), tm);
-    if (cfg.two) {
-        const gc = @min(@as(i64, 1) << @intCast(cfg.swz), tn);
-        return ceilDiv(tm, g) * g * ceilDiv(tn, gc) * gc;
-    }
-    return ceilDiv(tm, g) * g * tn;
+    return dense_rf_v1_refusal.gemmThreadgroups(toRfCfg(cfg), @intCast(m), @intCast(n), false);
 }
 
 fn gemmThreadgroups(cfg: Config, m: c_int, n: c_int, no_dead_tg: bool) i64 {
-    if (no_dead_tg) return ceilDiv(m, cfg.bm) * ceilDiv(n, cfg.bn);
-    return threadgroups(cfg, m, n);
+    return dense_rf_v1_refusal.gemmThreadgroups(toRfCfg(cfg), @intCast(m), @intCast(n), no_dead_tg);
 }
 
 fn ceilDiv(a: i64, b: i64) i64 {

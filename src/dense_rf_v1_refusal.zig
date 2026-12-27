@@ -6,6 +6,7 @@
 
 const std = @import("std");
 
+/// Single-owner maximum K for `gemm.metal` MODE 0/1 (shared by `src/root.zig` and host tests).
 pub const max_k: i32 = 65536;
 
 pub const DType = enum {
@@ -52,8 +53,9 @@ pub fn gemmThreadgroups(cfg: GemmConfig, m: i32, n: i32, no_dead_tg: bool) i64 {
     return ceilDiv(tm, g) * g * tn;
 }
 
-/// Verbatim from `src/root.zig:refusal`.
-pub fn refusalGemmMode01(
+/// Verbatim from `src/root.zig:refusal`, taking a lazy `no_dead_tg` provider so env-var validation
+/// runs only at the grid check (matching base `src/root.zig` evaluation order).
+pub fn refusalGemmMode01Lazy(
     kind: GemmKind,
     cfg: GemmConfig,
     x: ArrayDesc,
@@ -61,7 +63,7 @@ pub fn refusalGemmMode01(
     xs: ?ArrayDesc,
     ws: ?ArrayDesc,
     out: DType,
-    no_dead_tg: bool,
+    no_dead_tg_fn: *const fn () bool,
 ) ?[]const u8 {
     if (x.shape.len != 2 or w.shape.len != 2 or x.shape[1] != w.shape[1]) return "x and w must be [M, K] and [N, K]";
     const m = x.shape[0];
@@ -74,7 +76,7 @@ pub fn refusalGemmMode01(
     if (cfg.bm < 16 or cfg.bn < 16 or cfg.nsg < 1 or cfg.swz < 0 or cfg.swz > 8 or cfg.bk < 16 or cfg.split < 1 or cfg.split > 16) return "the config is out of range";
     if (@rem(k, cfg.split) != 0 or @rem(@divTrunc(k, cfg.split), 64) != 0) return "K / split must be a multiple of 64";
     if (cfg.mode == 1 and @rem(@divTrunc(k, cfg.split), cfg.bk) != 0) return "K / split must be a multiple of the config's slice depth";
-    if (gemmThreadgroups(cfg, m, n, no_dead_tg) * cfg.split * cfg.nsg * 32 > std.math.maxInt(i32)) return "the grid is too large";
+    if (gemmThreadgroups(cfg, m, n, no_dead_tg_fn()) * cfg.split * cfg.nsg * 32 > std.math.maxInt(i32)) return "the grid is too large";
     if (@as(i64, m) * cfg.split > std.math.maxInt(i32)) return "M x split is too large";
     if (cfg.split > 1 and @as(i64, m) * n > std.math.maxInt(i32) - 256) return "M x N is too large for split-K";
     if (out != .bfloat16 and out != .float16 and out != .float32) return "the output must be bf16, f16 or f32";
@@ -87,4 +89,26 @@ pub fn refusalGemmMode01(
         if (a.dtype != .float32 or b.dtype != .float32) return "xs and ws must be f32";
     }
     return null;
+}
+
+fn returnFalse() bool {
+    return false;
+}
+
+fn returnTrue() bool {
+    return true;
+}
+
+/// Convenience host-only entry point with an explicit `no_dead_tg` boolean.
+pub fn refusalGemmMode01(
+    kind: GemmKind,
+    cfg: GemmConfig,
+    x: ArrayDesc,
+    w: ArrayDesc,
+    xs: ?ArrayDesc,
+    ws: ?ArrayDesc,
+    out: DType,
+    no_dead_tg: bool,
+) ?[]const u8 {
+    return refusalGemmMode01Lazy(kind, cfg, x, w, xs, ws, out, if (no_dead_tg) &returnTrue else &returnFalse);
 }

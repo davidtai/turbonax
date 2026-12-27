@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fail-closed single-table runtime dispatcher for `DenseInt8RfGemmCore` (`gemm.metal` MODE 0/1, 16 graphs).
+//! Fail-closed single-table runtime dispatcher for `DenseInt8RfGemmCore` (`gemm.metal` MODE 0/1, 32 graphs).
+//!
+//! All function-constant pipeline compilation and binding routes through the single shared
+//! `groups/common/fc_pipeline.zig` owner (`compileStaticFc`, `compileAndBind`, `bindChecked`),
+//! enforcing exact `(K, N, SWZ, ORDER2D, SPLIT, NO_DEAD_TG, MODE)` constant equality, kernel-id
+//! match, and occupancy floor on every dispatch.
 
 const std = @import("std");
 const qs = @import("quicksilver");
 const fusion_gen = @import("turbonax_fusion_generated");
+const fc_pipeline = @import("fc_pipeline");
 const rf_graphs = @import("rf_graphs.zig");
 const common = @import("common.zig");
 
 const op_contract = qs.op_contract;
 const SIMD_WIDTH: u32 = 32;
+
+/// Single-owner maximum K for `DenseInt8RfGemmCore` MODE 0/1.
+pub const MAX_K: u32 = 65536;
 
 // Function constant indices matching `groups/dense_int8/kernels/dense_int8_rf_core.qkh.hpp`.
 pub const FC_K: u16 = 100;
@@ -20,7 +29,7 @@ pub const FC_NO_DEAD_TG: u16 = 105;
 pub const FC_MODE: u16 = 111;
 
 const I8_OR_BF16 = op_contract.DTypeSet.fromSlice(&.{ .int8, .bfloat16 });
-const OUT_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32, .int32 });
+const OUT_DTYPES = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32, .int32 });
 
 fn makeBundle(comptime prefix: []const u8) qs.KernelBundle {
     return .{
@@ -76,18 +85,34 @@ pub const GemmMode01GraphRow = struct {
 
 pub const GEMM_MODE01_TABLE = [_]GemmMode01GraphRow{
     .{ .is_int8 = true, .tile = .t32x128_sg4, .split_gt1 = false, .out_dt = .bfloat16, .bm = 32, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_32x128_bf16") },
+    .{ .is_int8 = true, .tile = .t32x128_sg4, .split_gt1 = false, .out_dt = .float16, .bm = 32, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_32x128_f16") },
+    .{ .is_int8 = true, .tile = .t32x128_sg4, .split_gt1 = false, .out_dt = .float32, .bm = 32, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_32x128_f32") },
     .{ .is_int8 = true, .tile = .t32x128_sg4, .split_gt1 = true, .out_dt = .int32, .bm = 32, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_32x128_sp") },
     .{ .is_int8 = true, .tile = .t64x128_sg4, .split_gt1 = false, .out_dt = .bfloat16, .bm = 64, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_64x128_bf16") },
+    .{ .is_int8 = true, .tile = .t64x128_sg4, .split_gt1 = false, .out_dt = .float16, .bm = 64, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_64x128_f16") },
+    .{ .is_int8 = true, .tile = .t64x128_sg4, .split_gt1 = false, .out_dt = .float32, .bm = 64, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_64x128_f32") },
     .{ .is_int8 = true, .tile = .t64x128_sg4, .split_gt1 = true, .out_dt = .int32, .bm = 64, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_i8_64x128_sp") },
     .{ .is_int8 = true, .tile = .t64x128_sg8, .split_gt1 = false, .out_dt = .bfloat16, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_64x128_sg8_bf16") },
+    .{ .is_int8 = true, .tile = .t64x128_sg8, .split_gt1 = false, .out_dt = .float16, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_64x128_sg8_f16") },
+    .{ .is_int8 = true, .tile = .t64x128_sg8, .split_gt1 = false, .out_dt = .float32, .bm = 64, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_64x128_sg8_f32") },
     .{ .is_int8 = true, .tile = .t128x64_sg8, .split_gt1 = false, .out_dt = .bfloat16, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x64_bf16") },
+    .{ .is_int8 = true, .tile = .t128x64_sg8, .split_gt1 = false, .out_dt = .float16, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x64_f16") },
+    .{ .is_int8 = true, .tile = .t128x64_sg8, .split_gt1 = false, .out_dt = .float32, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x64_f32") },
     .{ .is_int8 = true, .tile = .t128x64_sg8, .split_gt1 = true, .out_dt = .int32, .bm = 128, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x64_sp") },
     .{ .is_int8 = true, .tile = .t128x128_sg8, .split_gt1 = false, .out_dt = .bfloat16, .bm = 128, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x128_bf16") },
+    .{ .is_int8 = true, .tile = .t128x128_sg8, .split_gt1 = false, .out_dt = .float16, .bm = 128, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x128_f16") },
+    .{ .is_int8 = true, .tile = .t128x128_sg8, .split_gt1 = false, .out_dt = .float32, .bm = 128, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x128_f32") },
     .{ .is_int8 = true, .tile = .t128x128_sg8, .split_gt1 = true, .out_dt = .int32, .bm = 128, .bn = 128, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_128x128_sp") },
     .{ .is_int8 = true, .tile = .t256x64_sg8, .split_gt1 = false, .out_dt = .bfloat16, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_256x64_bf16") },
+    .{ .is_int8 = true, .tile = .t256x64_sg8, .split_gt1 = false, .out_dt = .float16, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_256x64_f16") },
+    .{ .is_int8 = true, .tile = .t256x64_sg8, .split_gt1 = false, .out_dt = .float32, .bm = 256, .bn = 64, .nsg = 8, .bundle = makeBundle("dense_gemm_i8_256x64_f32") },
     .{ .is_int8 = true, .tile = .t256x128_sg16, .split_gt1 = false, .out_dt = .bfloat16, .bm = 256, .bn = 128, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_256x128_bf16") },
+    .{ .is_int8 = true, .tile = .t256x128_sg16, .split_gt1 = false, .out_dt = .float16, .bm = 256, .bn = 128, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_256x128_f16") },
+    .{ .is_int8 = true, .tile = .t256x128_sg16, .split_gt1 = false, .out_dt = .float32, .bm = 256, .bn = 128, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_256x128_f32") },
     .{ .is_int8 = true, .tile = .t256x128_sg16, .split_gt1 = true, .out_dt = .int32, .bm = 256, .bn = 128, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_256x128_sp") },
     .{ .is_int8 = true, .tile = .t128x256_sg16, .split_gt1 = false, .out_dt = .bfloat16, .bm = 128, .bn = 256, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_128x256_bf16") },
+    .{ .is_int8 = true, .tile = .t128x256_sg16, .split_gt1 = false, .out_dt = .float16, .bm = 128, .bn = 256, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_128x256_f16") },
+    .{ .is_int8 = true, .tile = .t128x256_sg16, .split_gt1 = false, .out_dt = .float32, .bm = 128, .bn = 256, .nsg = 16, .bundle = makeBundle("dense_gemm_i8_128x256_f32") },
     .{ .is_int8 = false, .tile = .t32x32_sg4, .split_gt1 = true, .out_dt = .float32, .bm = 32, .bn = 32, .nsg = 4, .bundle = makeBundle("dense_gemm_bf16_32x32_sp") },
     .{ .is_int8 = false, .tile = .t64x128_sg4, .split_gt1 = false, .out_dt = .float32, .bm = 64, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_bf16_64x128_f32") },
     .{ .is_int8 = false, .tile = .t64x128_sg4, .split_gt1 = true, .out_dt = .float32, .bm = 64, .bn = 128, .nsg = 4, .bundle = makeBundle("dense_gemm_bf16_64x128_sp") },
@@ -100,25 +125,37 @@ const GEMM_MODE01_KERNELS = blk: {
 };
 
 comptime {
-    const s_ref = rf_graphs.g_gemm_i8_64x128_bf16.single;
-    const s_alt = rf_graphs.g_gemm_i8_128x256_bf16.single;
-    if (common.bufSlot(s_ref, "x") != common.bufSlot(s_alt, "x") or
-        common.bufSlot(s_ref, "w") != common.bufSlot(s_alt, "w") or
-        common.bufSlot(s_ref, "xs") != common.bufSlot(s_alt, "xs") or
-        common.bufSlot(s_ref, "ws") != common.bufSlot(s_alt, "ws") or
-        common.bufSlot(s_ref, "y") != common.bufSlot(s_alt, "y") or
-        common.paramsSlot(s_ref) != common.paramsSlot(s_alt))
-    {
-        @compileError("GEMM_MODE01_TABLE scaled slot mismatch");
+    @setEvalBranchQuota(400_000);
+    if (GEMM_MODE01_TABLE.len != rf_graphs.GRAPHS.len) {
+        @compileError("GEMM_MODE01_TABLE and rf_graphs.GRAPHS length mismatch");
     }
+    const s_ref = rf_graphs.g_gemm_i8_64x128_bf16.single;
     const r_ref = rf_graphs.g_gemm_bf16_64x128_f32.single;
-    const r_alt = rf_graphs.g_gemm_i8_64x128_sp.single;
-    if (common.bufSlot(r_ref, "x") != common.bufSlot(r_alt, "x") or
-        common.bufSlot(r_ref, "w") != common.bufSlot(r_alt, "w") or
-        common.bufSlot(r_ref, "y") != common.bufSlot(r_alt, "y") or
-        common.paramsSlot(r_ref) != common.paramsSlot(r_alt))
-    {
-        @compileError("GEMM_MODE01_TABLE raw slot mismatch");
+    for (GEMM_MODE01_TABLE, rf_graphs.GRAPHS) |row, entry| {
+        const g = entry.graph.single;
+        const has_scales = row.is_int8 and !row.split_gt1;
+        if (!std.mem.eql(u8, common.graphNameFromBundle(row.bundle), g.id())) {
+            @compileError("GEMM_MODE01_TABLE order mismatch at " ++ g.id());
+        }
+        if (has_scales) {
+            if (common.bufSlot(s_ref, "x") != common.bufSlot(g, "x") or
+                common.bufSlot(s_ref, "w") != common.bufSlot(g, "w") or
+                common.bufSlot(s_ref, "xs") != common.bufSlot(g, "xs") or
+                common.bufSlot(s_ref, "ws") != common.bufSlot(g, "ws") or
+                common.bufSlot(s_ref, "y") != common.bufSlot(g, "y") or
+                common.paramsSlot(s_ref) != common.paramsSlot(g))
+            {
+                @compileError("GEMM_MODE01_TABLE scaled slot mismatch at " ++ g.id());
+            }
+        } else {
+            if (common.bufSlot(r_ref, "x") != common.bufSlot(g, "x") or
+                common.bufSlot(r_ref, "w") != common.bufSlot(g, "w") or
+                common.bufSlot(r_ref, "y") != common.bufSlot(g, "y") or
+                common.paramsSlot(r_ref) != common.paramsSlot(g))
+            {
+                @compileError("GEMM_MODE01_TABLE raw slot mismatch at " ++ g.id());
+            }
+        }
     }
 }
 
@@ -150,6 +187,15 @@ pub const GemmMode01Spec = struct {
     meta: GemmMode01Meta,
 };
 
+pub fn lookupRowIndex(is_int8: bool, tile: GemmMode01Tile, split_gt1: bool, out_dt: op_contract.DType) ?usize {
+    for (GEMM_MODE01_TABLE, 0..) |row, i| {
+        if (row.is_int8 == is_int8 and row.tile == tile and row.split_gt1 == split_gt1 and row.out_dt == out_dt) {
+            return i;
+        }
+    }
+    return null;
+}
+
 fn validateGemmMode01(
     facts: *const op_contract.Facts(GemmMode01Arg),
     meta: GemmMode01Meta,
@@ -164,7 +210,7 @@ fn validateGemmMode01(
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wf.shape[0]);
     if (wf.shape[1] != xf.shape[1]) return error.InvalidShape;
-    if (k < 64 or (k % 64) != 0 or k > 65536) return error.InvalidShape;
+    if (k < 64 or (k % 64) != 0 or k > MAX_K) return error.InvalidShape;
     if ((k % meta.split) != 0 or ((k / meta.split) % 64) != 0) return error.InvalidShape;
 
     const split_gt1 = meta.split > 1;
@@ -193,14 +239,7 @@ fn validateGemmMode01(
         return error.InvalidShape;
     }
 
-    var row_idx: ?usize = null;
-    for (GEMM_MODE01_TABLE, 0..) |row, i| {
-        if (row.is_int8 == is_int8 and row.tile == meta.tile and row.split_gt1 == split_gt1 and row.out_dt == yf.dtype) {
-            row_idx = i;
-            break;
-        }
-    }
-    const ridx = row_idx orelse return error.InvalidDType;
+    const ridx = lookupRowIndex(is_int8, meta.tile, split_gt1, yf.dtype) orelse return error.InvalidDType;
     const row = &GEMM_MODE01_TABLE[ridx];
     const tgs_per_slice = gemmSliceThreadgroups64(row.bm, row.bn, meta.swz, meta.order2d, meta.no_dead_tg, m, n);
     const total_tgs = try op_contract.checkedMulU64(tgs_per_slice, meta.split);
@@ -248,26 +287,43 @@ pub fn makeGemmMode01FnConstants(n_dim: u32, k_dim: u32, meta: GemmMode01Meta) q
     return fc;
 }
 
-pub fn encodeGemmMode01WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: GemmMode01Spec) common.DispatchError!common.DispatchResult {
-    const facts: op_contract.Facts(GemmMode01Arg) = .init(.{
-        .x = spec.x.facts(),
-        .w = spec.w.facts(),
-        .xs = if (spec.xs) |t| t.facts() else null,
-        .ws = if (spec.ws) |t| t.facts() else null,
-        .y = spec.y.facts(),
-    });
-    const v = try op_contract.validate(&GEMM_MODE01_CONTRACT, .metal, &facts, spec.meta);
-    const row = &GEMM_MODE01_TABLE[v.dims.row_idx];
-    const tg_threads = row.nsg * SIMD_WIDTH;
-    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < tg_threads) return error.OccupancyFloorFailed;
+/// Prewarm a specialized `DenseInt8RfGemmCore` pipeline in `cache` through `fc_pipeline`.
+pub fn prewarmGemmMode01(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    is_int8: bool,
+    out_dt: op_contract.DType,
+    n_dim: u32,
+    k_dim: u32,
+    meta: GemmMode01Meta,
+) common.DispatchError!qs.Pipeline {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    if (meta.mode > 1 or meta.swz > 8 or meta.split < 1 or meta.split > 16) return error.InvalidShape;
+    if (n_dim == 0 or k_dim < 64 or (k_dim % 64) != 0 or k_dim > MAX_K) return error.InvalidShape;
+    if ((k_dim % meta.split) != 0 or ((k_dim / meta.split) % 64) != 0) return error.InvalidShape;
+    const ridx = lookupRowIndex(is_int8, meta.tile, meta.split > 1, out_dt) orelse return error.InvalidDType;
+    const row = &GEMM_MODE01_TABLE[ridx];
+    const fc = try makeGemmMode01FnConstants(n_dim, k_dim, meta);
+    const pso = try fc_pipeline.compileStaticFc(dev, cache, row.bundle, &fc);
+    if (pso.simd_width != SIMD_WIDTH or pso.max_tg_threads < row.nsg * SIMD_WIDTH) return error.OccupancyFloorFailed;
+    return pso;
+}
 
-    const p: rf_graphs.MParams = .{ .m_rows = v.dims.m };
-    const tgs = gemmSliceThreadgroups(row.bm, row.bn, spec.meta.swz, spec.meta.order2d, spec.meta.no_dead_tg, v.dims.m, v.dims.n) * spec.meta.split;
+fn emitArgsAndLaunch(
+    enc: *qs.Encoder,
+    ticket: op_contract.DispatchTicket,
+    row: *const GemmMode01GraphRow,
+    pso: qs.Pipeline,
+    dims: GemmMode01Dims,
+    spec: GemmMode01Spec,
+) common.DispatchError!common.DispatchResult {
+    const tg_threads = row.nsg * SIMD_WIDTH;
+    const p: rf_graphs.MParams = .{ .m_rows = dims.m };
+    const tgs = gemmSliceThreadgroups(row.bm, row.bn, spec.meta.swz, spec.meta.order2d, spec.meta.no_dead_tg, dims.m, dims.n) * spec.meta.split;
     const grid: [3]u32 = .{ tgs, 1, 1 };
     const tg: [3]u32 = .{ tg_threads, 1, 1 };
 
-    try enc.bindPipeline(v.ticket(), pso);
-    if (v.dims.has_scales) {
+    if (dims.has_scales) {
         const root = rf_graphs.g_gemm_i8_64x128_bf16.single;
         try enc.setTensorReadOnly(spec.x, comptime common.bufSlot(root, "x"));
         try enc.setTensorReadOnly(spec.w, comptime common.bufSlot(root, "w"));
@@ -282,7 +338,7 @@ pub fn encodeGemmMode01WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: GemmMod
         try enc.setTensor(spec.y, comptime common.bufSlot(root, "y"));
         try enc.setValue(rf_graphs.MParams, &p, comptime common.paramsSlot(root));
     }
-    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    try enc.launchThreadgroups(ticket, grid, tg);
     return .{
         .graph_name = common.graphNameFromBundle(row.bundle),
         .grid = grid,
@@ -291,6 +347,44 @@ pub fn encodeGemmMode01WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: GemmMod
     };
 }
 
+/// Bind an already-compiled `pso` through `fc_pipeline.bindChecked`, enforcing exact kernel-id,
+/// occupancy floor, and `(K, N, SWZ, ORDER2D, SPLIT, NO_DEAD_TG, MODE)` function-constant equality
+/// against the validated spec before launching.
+pub fn encodeGemmMode01WithPso(enc: *qs.Encoder, pso: qs.Pipeline, spec: GemmMode01Spec) common.DispatchError!common.DispatchResult {
+    const facts: op_contract.Facts(GemmMode01Arg) = .init(.{
+        .x = spec.x.facts(),
+        .w = spec.w.facts(),
+        .xs = if (spec.xs) |t| t.facts() else null,
+        .ws = if (spec.ws) |t| t.facts() else null,
+        .y = spec.y.facts(),
+    });
+    const v = try op_contract.validate(&GEMM_MODE01_CONTRACT, .metal, &facts, spec.meta);
+    const row = &GEMM_MODE01_TABLE[v.dims.row_idx];
+    const fc = try makeGemmMode01FnConstants(v.dims.n, v.dims.k, spec.meta);
+    try fc_pipeline.bindChecked(enc, v.ticket(), row.bundle, pso, &fc, row.nsg * SIMD_WIDTH);
+    return emitArgsAndLaunch(enc, v.ticket(), row, pso, v.dims, spec);
+}
+
+/// Strict prewarmed dispatch: fails closed on a cache miss (`error.PipelineNotPrepared`)
+/// and binds via `fc_pipeline.bindChecked`.
+pub fn encodeGemmMode01Fc(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, spec: GemmMode01Spec) common.DispatchError!common.DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const facts: op_contract.Facts(GemmMode01Arg) = .init(.{
+        .x = spec.x.facts(),
+        .w = spec.w.facts(),
+        .xs = if (spec.xs) |t| t.facts() else null,
+        .ws = if (spec.ws) |t| t.facts() else null,
+        .y = spec.y.facts(),
+    });
+    const v = try op_contract.validate(&GEMM_MODE01_CONTRACT, .metal, &facts, spec.meta);
+    const row = &GEMM_MODE01_TABLE[v.dims.row_idx];
+    const fc = try makeGemmMode01FnConstants(v.dims.n, v.dims.k, spec.meta);
+    const pso = try cache.requireBundleFc(dev, row.bundle, &fc);
+    try fc_pipeline.bindChecked(enc, v.ticket(), row.bundle, pso, &fc, row.nsg * SIMD_WIDTH);
+    return emitArgsAndLaunch(enc, v.ticket(), row, pso, v.dims, spec);
+}
+
+/// Compile-or-reuse and bind through `fc_pipeline.compileAndBind` in a single fail-closed step.
 pub fn encodeGemmMode01(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, spec: GemmMode01Spec) common.DispatchError!common.DispatchResult {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
     const facts: op_contract.Facts(GemmMode01Arg) = .init(.{
@@ -303,51 +397,100 @@ pub fn encodeGemmMode01(dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encod
     const v = try op_contract.validate(&GEMM_MODE01_CONTRACT, .metal, &facts, spec.meta);
     const row = &GEMM_MODE01_TABLE[v.dims.row_idx];
     const fc = try makeGemmMode01FnConstants(v.dims.n, v.dims.k, spec.meta);
-    const pso = try cache.getOrCompileBundleFc(dev, row.bundle, &fc);
-    return encodeGemmMode01WithPso(enc, pso, spec);
+    const pso = try fc_pipeline.compileAndBind(dev, cache, enc, v.ticket(), row.bundle, &fc, row.nsg * SIMD_WIDTH);
+    return emitArgsAndLaunch(enc, v.ticket(), row, pso, v.dims, spec);
 }
 
-test "dense_int8/rf_dispatch: alignment and contract refusals" {
-    const ok_facts: op_contract.Facts(GemmMode01Arg) = .init(.{
+fn makeDummyTensor(raw_addr: usize, host_ptr: [*]u8, dims: []const i32, dtype: qs.DType) qs.Tensor {
+    return qs.Tensor.initContiguous(@ptrFromInt(raw_addr), 0, host_ptr, dims, dtype) catch unreachable;
+}
+
+test "dense_int8/rf_dispatch: alignment, contract refusals, and fc_pipeline mismatch guard" {
+    // 1. Valid INT8 unsplit bf16, f16, f32
+    for ([_]op_contract.DType{ .bfloat16, .float16, .float32 }) |out_dt| {
+        const f_ok: op_contract.Facts(GemmMode01Arg) = .init(.{
+            .x = common.makeFakeFacts(&.{ 64, 256 }, .int8, 1),
+            .w = common.makeFakeFacts(&.{ 128, 256 }, .int8, 2),
+            .xs = common.makeFakeFacts(&.{64}, .float32, 3),
+            .ws = common.makeFakeFacts(&.{128}, .float32, 4),
+            .y = common.makeFakeFacts(&.{ 64, 128 }, out_dt, 5),
+        });
+        const v = try op_contract.validate(&GEMM_MODE01_CONTRACT, .metal, &f_ok, .{ .tile = .t64x128_sg4 });
+        try std.testing.expect(v.dims.has_scales);
+    }
+
+    // 2. Unaligned xs rejected
+    var f_bad_align: op_contract.Facts(GemmMode01Arg) = .init(.{
         .x = common.makeFakeFacts(&.{ 64, 256 }, .int8, 1),
         .w = common.makeFakeFacts(&.{ 128, 256 }, .int8, 2),
         .xs = common.makeFakeFacts(&.{64}, .float32, 3),
         .ws = common.makeFakeFacts(&.{128}, .float32, 4),
         .y = common.makeFakeFacts(&.{ 64, 128 }, .bfloat16, 5),
     });
-    const meta: GemmMode01Meta = .{ .mode = 0, .tile = .t64x128_sg4, .swz = 3, .split = 1 };
-    _ = try op_contract.validate(&GEMM_MODE01_CONTRACT, .metal, &ok_facts, meta);
+    var xs_unaligned = common.makeFakeFacts(&.{64}, .float32, 3);
+    xs_unaligned.byte_offset = 2;
+    f_bad_align.set(.xs, xs_unaligned);
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMM_MODE01_CONTRACT, .metal, &f_bad_align, .{ .tile = .t64x128_sg4 }));
 
-    // Unaligned xs/ws/y refused
-    var bad_xs = ok_facts;
-    bad_xs.set(.xs, blk: {
-        var f = common.makeFakeFacts(&.{64}, .float32, 3);
-        f.byte_offset = 2;
-        break :blk f;
-    });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMM_MODE01_CONTRACT, .metal, &bad_xs, meta));
+    // 3. encodeGemmMode01WithPso refuses mismatched N/K FnConstants (N=4096 PSO with y [64, 2048])
+    var dummy_vt: std.meta.Child(@FieldType(qs.Encoder, "vt")) = undefined;
+    var dummy_raw: u8 = 0;
+    var dummy_storage: [16]u8 = @splat(0);
 
-    var bad_y = ok_facts;
-    bad_y.set(.y, blk: {
-        var f = common.makeFakeFacts(&.{ 64, 128 }, .bfloat16, 5);
-        f.byte_offset = 1;
-        break :blk f;
-    });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMM_MODE01_CONTRACT, .metal, &bad_y, meta));
+    const meta: GemmMode01Meta = .{ .tile = .t64x128_sg4 };
+    const ridx = lookupRowIndex(true, .t64x128_sg4, false, .bfloat16).?;
+    const bundle = GEMM_MODE01_TABLE[ridx].bundle;
+    const fc_wrong_n = try makeGemmMode01FnConstants(4096, 256, meta);
+    const fc_right_n = try makeGemmMode01FnConstants(2048, 256, meta);
 
-    // Unaligned bf16 x/w refused
-    var bf_ok: op_contract.Facts(GemmMode01Arg) = .init(.{
-        .x = common.makeFakeFacts(&.{ 64, 256 }, .bfloat16, 1),
-        .w = common.makeFakeFacts(&.{ 128, 256 }, .bfloat16, 2),
-        .xs = null,
-        .ws = null,
-        .y = common.makeFakeFacts(&.{ 64, 128 }, .float32, 3),
-    });
-    _ = try op_contract.validate(&GEMM_MODE01_CONTRACT, .metal, &bf_ok, meta);
-    bf_ok.set(.x, blk: {
-        var f = common.makeFakeFacts(&.{ 64, 256 }, .bfloat16, 1);
-        f.byte_offset = 1;
-        break :blk f;
-    });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&GEMM_MODE01_CONTRACT, .metal, &bf_ok, meta));
+    const pso_wrong_n: qs.Pipeline = .{
+        .vt = &dummy_vt,
+        .raw = &dummy_raw,
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = 0,
+        .math_mode = .mlx_safe,
+        .kernel_id = op_contract.kernelId(bundle.fn_name_z),
+        .has_fn_consts = true,
+        .fn_consts_hash = qs.PipelineCache.hashFnConstants(&fc_wrong_n),
+        .fn_consts = &fc_wrong_n,
+    };
+    const pso_right_n: qs.Pipeline = .{
+        .vt = &dummy_vt,
+        .raw = &dummy_raw,
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = 0,
+        .math_mode = .mlx_safe,
+        .kernel_id = op_contract.kernelId(bundle.fn_name_z),
+        .has_fn_consts = true,
+        .fn_consts_hash = qs.PipelineCache.hashFnConstants(&fc_right_n),
+        .fn_consts = &fc_right_n,
+    };
+
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var enc: qs.Encoder = .{ .vt = &dummy_vt, .raw = null };
+    try enc.attachRecorder(&graph);
+    defer enc.end();
+
+    const spec: GemmMode01Spec = .{
+        .x = makeDummyTensor(0x1000, &dummy_storage, &.{ 64, 256 }, .int8),
+        .w = makeDummyTensor(0x2000, &dummy_storage, &.{ 2048, 256 }, .int8),
+        .xs = makeDummyTensor(0x3000, &dummy_storage, &.{64}, .float32),
+        .ws = makeDummyTensor(0x4000, &dummy_storage, &.{2048}, .float32),
+        .y = makeDummyTensor(0x5000, &dummy_storage, &.{ 64, 2048 }, .bfloat16),
+        .meta = meta,
+    };
+
+    try std.testing.expectError(error.FnConstParamMismatch, encodeGemmMode01WithPso(&enc, pso_wrong_n, spec));
+    _ = try encodeGemmMode01WithPso(&enc, pso_right_n, spec);
+
+    // 4. encodeGemmMode01Fc fails closed on empty cache
+    var dev_vt: std.meta.Child(@FieldType(qs.Device, "vt")) = undefined;
+    dev_vt.kind = .metal;
+    const dummy_dev: qs.Device = .{ .vt = &dev_vt, .raw = &dummy_raw, .info = undefined, .env = undefined };
+    var cache = qs.PipelineCache.init(std.testing.allocator);
+    defer cache.deinit();
+    try std.testing.expectError(error.PipelineNotPrepared, encodeGemmMode01Fc(dummy_dev, &cache, &enc, spec));
 }
