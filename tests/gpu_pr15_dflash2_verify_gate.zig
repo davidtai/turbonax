@@ -1972,6 +1972,78 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
             }
         }
 
+        // 5a-split1. Split-K (`splits == 1`: `encodeAttnPartWithPso` + `encodeAttnMergeWithPso`) vs
+        // single-pass (`encodeAttnPartSpWithPso`) 0-ULP bit-exact parity across `total_keys in {1,8,16,24,31,32}`.
+        {
+            const Split1Case = struct { q_len: u32, ctx_len: u32, cap: u32, ctx_start: i32, tag: []const u8 };
+            const split1_cases = [_]Split1Case{
+                .{ .q_len = 1, .ctx_len = 0, .cap = 1, .ctx_start = 0, .tag = "attn_split1_tk1" },
+                .{ .q_len = 8, .ctx_len = 0, .cap = 8, .ctx_start = 0, .tag = "attn_split1_tk8" },
+                .{ .q_len = 8, .ctx_len = 8, .cap = 32, .ctx_start = 28, .tag = "attn_split1_tk16" },
+                .{ .q_len = 8, .ctx_len = 16, .cap = 32, .ctx_start = 20, .tag = "attn_split1_tk24" },
+                .{ .q_len = 8, .ctx_len = 23, .cap = 32, .ctx_start = 15, .tag = "attn_split1_tk31" },
+                .{ .q_len = 8, .ctx_len = 24, .cap = 32, .ctx_start = 12, .tag = "attn_split1_tk32" },
+            };
+            for (split1_cases, 0..) |sc, si| {
+                const sk = try dflash2.planAttnSplits(sc.ctx_len + sc.q_len, 0);
+                try std.testing.expectEqual(@as(u32, 1), sk.splits);
+                const rows: u32 = sc.q_len * 16;
+
+                var q = try allocInput(ctx, &.{ 1, 16, @intCast(sc.q_len), 128 }, .bfloat16);
+                defer q.deinit();
+                var kb = try allocInput(ctx, &.{ 1, 2, @intCast(sc.q_len), 128 }, .bfloat16);
+                defer kb.deinit();
+                var vb = try allocInput(ctx, &.{ 1, 2, @intCast(sc.q_len), 128 }, .bfloat16);
+                defer vb.deinit();
+                var k_ctx = try allocInput(ctx, &.{ 1, 2, @intCast(sc.cap), 128 }, .bfloat16);
+                defer k_ctx.deinit();
+                var v_ctx = try allocInput(ctx, &.{ 1, 2, @intCast(sc.cap), 128 }, .bfloat16);
+                defer v_ctx.deinit();
+                var meta = try allocInput(ctx, &.{5}, .int32);
+                defer meta.deinit();
+                var part_v2 = try allocGuarded(ctx, &.{ 1, @intCast(rows), 128 }, .float32, true);
+                defer part_v2.deinit();
+                var ml_v2 = try allocGuarded(ctx, &.{ 1, @intCast(rows), 2 }, .float32, true);
+                defer ml_v2.deinit();
+                var out_sp = try allocGuarded(ctx, &.{ 1, @intCast(sc.q_len), 2048 }, .bfloat16, false);
+                defer out_sp.deinit();
+                var out_split1 = try allocGuarded(ctx, &.{ 1, @intCast(sc.q_len), 2048 }, .bfloat16, true);
+                defer out_split1.deinit();
+
+                const seed_base: u64 = 0xC550 + @as(u64, si) * 16;
+                fillBf16(q.slice(u16), seed_base + 1, 0.3);
+                fillBf16(kb.slice(u16), seed_base + 2, 0.3);
+                fillBf16(vb.slice(u16), seed_base + 3, 0.3);
+                fillBf16(k_ctx.slice(u16), seed_base + 4, 0.3);
+                fillBf16(v_ctx.slice(u16), seed_base + 5, 0.3);
+                meta.slice(i32)[0] = sc.ctx_start;
+                meta.slice(i32)[1] = @intCast(sc.ctx_len);
+                meta.slice(i32)[2] = @intCast(sc.cap);
+                meta.slice(i32)[3] = @intCast(sk.kps);
+                meta.slice(i32)[4] = 2048;
+
+                const p_spec: dflash2.AttnPartSpec = .{ .q_len = sc.q_len, .cap = sc.cap, .splits = 1, .is_causal = true };
+                const m_spec: dflash2.AttnMergeSpec = .{ .splits = 1, .rows = rows };
+                try out_sp.gt.resetSentinel();
+                try out_split1.gt.resetSentinel();
+                try part_v2.gt.resetSentinel();
+                try ml_v2.gt.resetSentinel();
+                {
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    try dflash2.encodeAttnPartSpWithPso(&enc, pso_sp, p_spec, q.t, kb.t, vb.t, k_ctx.t, v_ctx.t, meta.t, out_sp.t);
+                    enc.memoryBarrierBuffers();
+                    try dflash2.encodeAttnPartWithPso(&enc, pso_part, p_spec, q.t, kb.t, vb.t, k_ctx.t, v_ctx.t, meta.t, part_v2.t, ml_v2.t);
+                    enc.memoryBarrierBuffers();
+                    try dflash2.encodeAttnMergeWithPso(&enc, pso_merge, m_spec, part_v2.t, ml_v2.t, out_split1.t);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                try harness.verifyAllOutputsExact(&.{.{ .name = sc.tag, .v1 = out_sp.gt, .v2 = out_split1.gt }}, sc.tag);
+            }
+            std.debug.print("[PR15-C] attn splits=1 (part+merge vs attn_part_sp) 0-ULP PASS (total_keys=1,8,16,24,31,32)\n", .{});
+        }
+
         // 5b. ALL 10 served (Q, splits) pairs for L64 attn_part & L63 attn_merge (sum = 2,389 each)
         // Includes Q=2,3,4 (row_ok=false lanes), splits=2..4 (start of req), and splits=44,45 (n>2048 window-mask + merge s_sp==0 skip!)
         const AttnCase = struct { q: u32, ctx_len: u32, cap: u32, want_splits: u32, calls: u64, p_tag: []const u8, m_tag: []const u8 };
@@ -2649,6 +2721,10 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 );
             }
         }
+
+        // 6c-oob. Candidate/anchor ID out-of-bounds guard (`id == VOCAB` from #131 and negative IDs)
+        // on L117 edges_probs and L174 sampled_select (poisoned row at index `cb_vocab` catches OOB reads).
+        try runSelectorOobBoundChecks(ctx);
 
         // 6d. Overlap Verdict (`msv_q4dflash2_overlap_verdict`, ALL 330 served (W,P,Q) tuples from TSV, 1,021 calls)
         {
@@ -3630,6 +3706,205 @@ fn runAll(do_timing: bool) !void {
     if (first_err) |err| return err;
 }
 
+fn runSelectorOobBoundChecks(ctx: *qs.Context) !void {
+    const k_sel: u32 = 16;
+    const cb_vocab: u32 = 1024;
+    const oob_id: i32 = @intCast(cb_vocab);
+
+    // Allocate [cb_vocab + 1, 256] backing tables, fill valid rows [0..cb_vocab) with finite bf16,
+    // and poison the +1 OOB row at index `cb_vocab` with bf16 qNaN (0x7FC0). Any unbounded read
+    // of `pred[VOCAB]` or `succ[VOCAB]` turns `edge` into NaN and diverges from bounded row 0.
+    var pred_backing = try allocInput(ctx, &.{ @intCast(cb_vocab + 1), 256 }, .bfloat16);
+    defer pred_backing.deinit();
+    var succ_backing = try allocInput(ctx, &.{ @intCast(cb_vocab + 1), 256 }, .bfloat16);
+    defer succ_backing.deinit();
+    const valid_elems: usize = @as(usize, cb_vocab) * 256;
+    fillBf16(pred_backing.slice(u16)[0..valid_elems], 0xD131_0001, 0.35);
+    fillBf16(succ_backing.slice(u16)[0..valid_elems], 0xD131_0002, 0.35);
+    @memset(pred_backing.slice(u16)[valid_elems .. valid_elems + 256], 0x7FC0);
+    @memset(succ_backing.slice(u16)[valid_elems .. valid_elems + 256], 0x7FC0);
+
+    var pred_t = try qs.Tensor.initContiguous(pred_backing.t.mtlBuf(), pred_backing.t.byteOffset(), pred_backing.t.hostPtr(), &.{ @intCast(cb_vocab), 256 }, .bfloat16);
+    pred_t.owner = pred_backing.t.owner;
+    var succ_t = try qs.Tensor.initContiguous(succ_backing.t.mtlBuf(), succ_backing.t.byteOffset(), succ_backing.t.hostPtr(), &.{ @intCast(cb_vocab), 256 }, .bfloat16);
+    succ_t.owner = succ_backing.t.owner;
+
+    // 1. L117 edges_probs: `cand_tok == VOCAB` (succ OOB at t=0, pred OOB as prev_tok at t=1)
+    //    and `anchor[0] == VOCAB` (pred OOB at t=0), then negative candidate id (-1).
+    {
+        const pso_edges = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.edges_probs_bundle);
+        const r: u32 = 2;
+        var cands_oob = try allocInput(ctx, &.{@intCast(r * k_sel)}, .int32);
+        defer cands_oob.deinit();
+        var cands_ref = try allocInput(ctx, &.{@intCast(r * k_sel)}, .int32);
+        defer cands_ref.deinit();
+        var unary = try allocInput(ctx, &.{@intCast(r * k_sel)}, .float32);
+        defer unary.deinit();
+        var hp = try allocInput(ctx, &.{ 1, @intCast(r), 256 }, .bfloat16);
+        defer hp.deinit();
+        var anchor_oob = try allocInput(ctx, &.{1}, .int32);
+        defer anchor_oob.deinit();
+        var anchor_ref = try allocInput(ctx, &.{1}, .int32);
+        defer anchor_ref.deinit();
+        var probs_ref = try allocGuarded(ctx, &.{ @intCast(r), @intCast(k_sel), @intCast(k_sel) }, .float32, false);
+        defer probs_ref.deinit();
+        var probs_oob = try allocGuarded(ctx, &.{ @intCast(r), @intCast(k_sel), @intCast(k_sel) }, .float32, true);
+        defer probs_oob.deinit();
+
+        var s: u64 = 0xD131_1000;
+        for (cands_oob.slice(i32), cands_ref.slice(i32)) |*co, *cr| {
+            s = splitmix64(s +% 0x9E3779B97F4A7C15);
+            const v: i32 = @intCast(1 + (s % (cb_vocab - 1)));
+            co.* = v;
+            cr.* = v;
+        }
+        fillF32(unary.slice(f32), 0xD131_1001, 1.5);
+        fillBf16(hp.slice(u16), 0xD131_1002, 0.4);
+
+        const spec: dflash2.EdgesProbsSpec = .{ .r = r, .k_sel = k_sel, .vocab_size = cb_vocab, .true_mass = false };
+
+        // 1a. `cand_tok == VOCAB` at (t=0, j=3) -> hits succ[VOCAB] at t=0 AND pred[VOCAB] at (t=1, i=3).
+        cands_oob.slice(i32)[3] = oob_id;
+        cands_ref.slice(i32)[3] = 0;
+        anchor_oob.slice(i32)[0] = 7;
+        anchor_ref.slice(i32)[0] = 7;
+        try probs_ref.gt.resetSentinel();
+        try probs_oob.gt.resetSentinel();
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try dflash2.encodeEdgesProbsWithPso(&enc, pso_edges, spec, cands_ref.t, unary.t, hp.t, pred_t, succ_t, anchor_ref.t, probs_ref.t);
+            enc.memoryBarrierBuffers();
+            try dflash2.encodeEdgesProbsWithPso(&enc, pso_edges, spec, cands_oob.t, unary.t, hp.t, pred_t, succ_t, anchor_oob.t, probs_oob.t);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try harness.verifyAllOutputsExact(&.{.{ .name = "L117_edges_cand_vocab_oob", .v1 = probs_ref.gt, .v2 = probs_oob.gt }}, "L117_edges_cand_vocab_oob");
+        try std.testing.expect(probs_oob.slice(f32)[3] > 0.0);
+
+        // 1b. `anchor[0] == VOCAB` -> hits pred[VOCAB] at t=0, plus negative `cand_tok == -1` at (t=1, j=5).
+        cands_oob.slice(i32)[k_sel + 5] = -1;
+        cands_ref.slice(i32)[k_sel + 5] = 0;
+        anchor_oob.slice(i32)[0] = oob_id;
+        anchor_ref.slice(i32)[0] = 0;
+        try probs_ref.gt.resetSentinel();
+        try probs_oob.gt.resetSentinel();
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try dflash2.encodeEdgesProbsWithPso(&enc, pso_edges, spec, cands_ref.t, unary.t, hp.t, pred_t, succ_t, anchor_ref.t, probs_ref.t);
+            enc.memoryBarrierBuffers();
+            try dflash2.encodeEdgesProbsWithPso(&enc, pso_edges, spec, cands_oob.t, unary.t, hp.t, pred_t, succ_t, anchor_oob.t, probs_oob.t);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try harness.verifyAllOutputsExact(&.{.{ .name = "L117_edges_anchor_neg_oob", .v1 = probs_ref.gt, .v2 = probs_oob.gt }}, "L117_edges_anchor_neg_oob");
+    }
+
+    // 2. L174 sampled_select: `cand_tok == VOCAB` picked at t=0 (raw `VOCAB` preserved in `picks[0]`
+    //    so host refuses the round!), then carried into `prev_tok == VOCAB` at t=1 (pred OOB) alongside
+    //    `cand_tok == VOCAB` and `-1` at t=1 (succ OOB).
+    {
+        const pso_sel = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.sampled_select_bundle);
+        const eff: u32 = 2;
+        var cands_oob = try allocInput(ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .int32);
+        defer cands_oob.deinit();
+        var cands_ref = try allocInput(ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .int32);
+        defer cands_ref.deinit();
+        var unary = try allocInput(ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .float32);
+        defer unary.deinit();
+        var hp = try allocInput(ctx, &.{ 1, @intCast(eff), 256 }, .bfloat16);
+        defer hp.deinit();
+        var anchor = try allocInput(ctx, &.{1}, .int32);
+        defer anchor.deinit();
+        var inv_t = try allocInput(ctx, &.{1}, .float32);
+        defer inv_t.deinit();
+        var fmeta = try allocInput(ctx, &.{4}, .float32);
+        defer fmeta.deinit();
+        var seeds = try allocInput(ctx, &.{2}, .uint32);
+        defer seeds.deinit();
+        var pk_ref = try allocGuarded(ctx, &.{ 1, @intCast(eff) }, .int32, false);
+        defer pk_ref.deinit();
+        var op_ref = try allocGuarded(ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .float32, false);
+        defer op_ref.deinit();
+        var cq_ref = try allocGuarded(ctx, &.{ 1, @intCast(eff) }, .float32, false);
+        defer cq_ref.deinit();
+        var pk_oob = try allocGuarded(ctx, &.{ 1, @intCast(eff) }, .int32, true);
+        defer pk_oob.deinit();
+        var op_oob = try allocGuarded(ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .float32, true);
+        defer op_oob.deinit();
+        var cq_oob = try allocGuarded(ctx, &.{ 1, @intCast(eff) }, .float32, true);
+        defer cq_oob.deinit();
+
+        var s: u64 = 0xD131_2000;
+        for (cands_oob.slice(i32), cands_ref.slice(i32)) |*co, *cr| {
+            s = splitmix64(s +% 0x9E3779B97F4A7C15);
+            const v: i32 = @intCast(1 + (s % (cb_vocab - 1)));
+            co.* = v;
+            cr.* = v;
+        }
+        // Step 0: make candidate j=0 (`VOCAB`) dominant so it is picked into `picks[0]` AND `prev_tok` for step 1.
+        cands_oob.slice(i32)[0] = oob_id;
+        cands_ref.slice(i32)[0] = 0;
+        for (0..k_sel) |j| unary.slice(f32)[j] = if (j == 0) 20.0 else -20.0;
+        // Step 1: finite unary + `VOCAB` at j=2 (and `-1` in sub-case 2b).
+        fillF32(unary.slice(f32)[k_sel .. 2 * k_sel], 0xD131_2001, 1.5);
+        cands_oob.slice(i32)[k_sel + 2] = oob_id;
+        cands_ref.slice(i32)[k_sel + 2] = 0;
+        fillBf16(hp.slice(u16), 0xD131_2002, 0.4);
+        anchor.slice(i32)[0] = 11;
+        inv_t.slice(f32)[0] = 1.0;
+        fmeta.slice(f32)[0] = 0.0;
+        fmeta.slice(f32)[1] = 1.0;
+        fmeta.slice(f32)[2] = 0.0;
+        fmeta.slice(f32)[3] = 1.0;
+        seeds.slice(u32)[0] = 0x1357_2468;
+        seeds.slice(u32)[1] = 0x2468_1357;
+
+        const spec: dflash2.SampledSelectSpec = .{ .batch = 1, .eff = eff, .k_sel = k_sel, .top_k = 0, .vocab_size = cb_vocab, .true_mass = false };
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try dflash2.encodeSampledSelectWithPso(&enc, pso_sel, spec, cands_ref.t, unary.t, hp.t, pred_t, succ_t, anchor.t, inv_t.t, fmeta.t, seeds.t, pk_ref.t, op_ref.t, cq_ref.t);
+            enc.memoryBarrierBuffers();
+            try dflash2.encodeSampledSelectWithPso(&enc, pso_sel, spec, cands_oob.t, unary.t, hp.t, pred_t, succ_t, anchor.t, inv_t.t, fmeta.t, seeds.t, pk_oob.t, op_oob.t, cq_oob.t);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try harness.verifyAllOutputsExact(&.{
+            .{ .name = "L174_sampled_vocab_oob_probs", .v1 = op_ref.gt, .v2 = op_oob.gt },
+            .{ .name = "L174_sampled_vocab_oob_chosen_q", .v1 = cq_ref.gt, .v2 = cq_oob.gt },
+        }, "L174_sampled_vocab_oob");
+        // Raw bad ID `VOCAB` MUST be preserved in `picks[0]` so the host refuses the round!
+        try std.testing.expectEqual(oob_id, pk_oob.slice(i32)[0]);
+
+        // Sub-case 2b: negative candidate id (-1) at step 1, j=4.
+        cands_oob.slice(i32)[k_sel + 4] = -1;
+        cands_ref.slice(i32)[k_sel + 4] = 0;
+        try pk_ref.gt.resetSentinel();
+        try op_ref.gt.resetSentinel();
+        try cq_ref.gt.resetSentinel();
+        try pk_oob.gt.resetSentinel();
+        try op_oob.gt.resetSentinel();
+        try cq_oob.gt.resetSentinel();
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try dflash2.encodeSampledSelectWithPso(&enc, pso_sel, spec, cands_ref.t, unary.t, hp.t, pred_t, succ_t, anchor.t, inv_t.t, fmeta.t, seeds.t, pk_ref.t, op_ref.t, cq_ref.t);
+            enc.memoryBarrierBuffers();
+            try dflash2.encodeSampledSelectWithPso(&enc, pso_sel, spec, cands_oob.t, unary.t, hp.t, pred_t, succ_t, anchor.t, inv_t.t, fmeta.t, seeds.t, pk_oob.t, op_oob.t, cq_oob.t);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try harness.verifyAllOutputsExact(&.{
+            .{ .name = "L174_sampled_neg_oob_probs", .v1 = op_ref.gt, .v2 = op_oob.gt },
+            .{ .name = "L174_sampled_neg_oob_chosen_q", .v1 = cq_ref.gt, .v2 = cq_oob.gt },
+        }, "L174_sampled_neg_oob");
+        try std.testing.expectEqual(oob_id, pk_oob.slice(i32)[0]);
+    }
+    std.debug.print("[PR15-C] selector OOB bound checks PASS (edges_probs + sampled_select: id==VOCAB, anchor==VOCAB, id==-1, raw VOCAB preserved)\n", .{});
+}
+
 fn runFamilyCOnly(do_timing: bool) !void {
     try verifyServedPluginDigests();
     if (do_timing) try harness.initSpeedGate();
@@ -3649,6 +3924,249 @@ fn runFamilyCOnly(do_timing: bool) !void {
         try harness.doneSpeedGate();
         speed_done = true;
     }
+}
+
+fn runDflash2SelectorGate() !void {
+    try verifyServedPluginDigests();
+    try harness.initSpeedGate();
+    var speed_done = false;
+    defer if (!speed_done) harness.unwindSpeedGate();
+
+    const allocator = std.heap.c_allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    // 1. OOB candidate/anchor bound checks (`id == VOCAB`, `anchor == VOCAB`, `id == -1`, raw `VOCAB` preserved).
+    try runSelectorOobBoundChecks(&ctx);
+
+    // 2. Full served 248,320-row codebook timing across all 7 served selector rows (L117 r=7,1,2,3 + L174 eff=3,1,2).
+    const simd_hdr = "#include <metal_simdgroup>\n";
+    const k_sel: u32 = 16;
+    const cb_vocab: u32 = 248320;
+    var pred = try allocInput(&ctx, &.{ @intCast(cb_vocab), 256 }, .bfloat16);
+    defer pred.deinit();
+    var succ = try allocInput(&ctx, &.{ @intCast(cb_vocab), 256 }, .bfloat16);
+    defer succ.deinit();
+    fillBf16(pred.slice(u16), 0xC704, 0.3);
+    fillBf16(succ.slice(u16), 0xC705, 0.3);
+
+    var tracker: harness.SpeedGate = .{};
+    var over_025pct: usize = 0;
+
+    // 2a. L117 edges_probs (4 served rows: r = 7, 1, 2, 3)
+    {
+        const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.edges_probs_bundle);
+        const EdgeCase = struct { r: u32, tag: []const u8 };
+        const edge_cases = [_]EdgeCase{
+            .{ .r = 7, .tag = "L117_edges_r7" },
+            .{ .r = 1, .tag = "L117_edges_r1" },
+            .{ .r = 2, .tag = "L117_edges_r2" },
+            .{ .r = 3, .tag = "L117_edges_r3" },
+        };
+        var anchor = try allocInput(&ctx, &.{1}, .int32);
+        defer anchor.deinit();
+        anchor.slice(i32)[0] = 42;
+
+        for (edge_cases) |ec| {
+            var cands = try allocInput(&ctx, &.{@intCast(ec.r * k_sel)}, .int32);
+            defer cands.deinit();
+            var unary = try allocInput(&ctx, &.{@intCast(ec.r * k_sel)}, .float32);
+            defer unary.deinit();
+            var hp = try allocInput(&ctx, &.{ 1, @intCast(ec.r), 256 }, .bfloat16);
+            defer hp.deinit();
+            var probs_v1 = try allocGuarded(&ctx, &.{ @intCast(ec.r), @intCast(k_sel), @intCast(k_sel) }, .float32, false);
+            defer probs_v1.deinit();
+            var probs_v2 = try allocGuarded(&ctx, &.{ @intCast(ec.r), @intCast(k_sel), @intCast(k_sel) }, .float32, true);
+            defer probs_v2.deinit();
+
+            var s: u64 = 0xC701 + ec.r;
+            for (cands.slice(i32)) |*cid| {
+                s = splitmix64(s +% 0x9E3779B97F4A7C15);
+                cid.* = @intCast(s % cb_vocab);
+            }
+            fillF32(unary.slice(f32), 0xC702 + ec.r, 2.5);
+            for (unary.slice(f32)) |*uv| uv.* -= 3.5;
+            fillBf16(hp.slice(u16), 0xC703 + ec.r, 0.4);
+
+            const ins = [_]qs.Tensor{ cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t };
+            const outs = [_]qs.Tensor{probs_v1.t};
+            var v1 = try compileV1Custom(allocator, &ctx, "msv_q4dflash2_edges_probs", simd_hdr, v1_df_edges_probs, &.{ "cands", "unary", "hp", "pred", "succ", "anchor" }, &.{"probs"}, &.{
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "K", .value = .{ .int = k_sel } },
+                .{ .name = "RANK", .value = .{ .int = 256 } },
+                .{ .name = "TRUE_MASS", .value = .{ .int = 0 } },
+            }, &ins, &outs);
+            defer v1.deinit(allocator);
+
+            const spec: dflash2.EdgesProbsSpec = .{ .r = ec.r, .k_sel = k_sel, .vocab_size = cb_vocab, .true_mass = false };
+            try probs_v1.gt.resetSentinel();
+            try probs_v2.gt.resetSentinel();
+            try dispatchV1Custom(&ctx, &v1, &ins, &outs, .{ k_sel * 32, ec.r, 1 }, .{ 32, 1, 1 });
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try dflash2.encodeEdgesProbsWithPso(&enc, pso_v2, spec, cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t, probs_v2.t);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try harness.verifyAllOutputsExact(&.{.{ .name = ec.tag, .v1 = probs_v1.gt, .v2 = probs_v2.gt }}, ec.tag);
+
+            const Pair = struct {
+                ctx: *qs.Context,
+                v1: *const CompiledV1,
+                ins: []const qs.Tensor,
+                outs: []const qs.Tensor,
+                pso: qs.Pipeline,
+                spec: dflash2.EdgesProbsSpec,
+                out_v2: qs.Tensor,
+            };
+            var pair: Pair = .{ .ctx = &ctx, .v1 = &v1, .ins = &ins, .outs = &outs, .pso = pso_v2, .spec = spec, .out_v2 = probs_v2.t };
+            const row = try harness.runStandardSpeedRow(
+                allocator,
+                &tracker,
+                &ctx,
+                ec.tag,
+                &pair,
+                struct {
+                    fn f(p: *Pair, enc: *qs.Encoder) anyerror!void {
+                        return encodeV1Custom(p.ctx, enc, p.v1, p.ins, p.outs, .{ 16 * 32, p.spec.r, 1 }, .{ 32, 1, 1 });
+                    }
+                }.f,
+                struct {
+                    fn f(p: *Pair, enc: *qs.Encoder) anyerror!void {
+                        try dflash2.encodeEdgesProbsWithPso(enc, p.pso, p.spec, p.ins[0], p.ins[1], p.ins[2], p.ins[3], p.ins[4], p.ins[5], p.out_v2);
+                    }
+                }.f,
+                &.{},
+                .{},
+            );
+            if (row.median_loss > 0.0025) over_025pct += 1;
+        }
+    }
+
+    // 2b. L174 sampled_select (3 served rows: eff = 3, 1, 2)
+    {
+        const pso_v2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.sampled_select_bundle);
+        const SelCase = struct { eff: u32, tag: []const u8 };
+        const sel_cases = [_]SelCase{
+            .{ .eff = 3, .tag = "L174_sampled_eff3" },
+            .{ .eff = 1, .tag = "L174_sampled_eff1" },
+            .{ .eff = 2, .tag = "L174_sampled_eff2" },
+        };
+        for (sel_cases, 0..) |cs, ci| {
+            const eff = cs.eff;
+            var cands = try allocInput(&ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .int32);
+            defer cands.deinit();
+            var unary = try allocInput(&ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .float32);
+            defer unary.deinit();
+            var hp = try allocInput(&ctx, &.{ 1, @intCast(eff), 256 }, .bfloat16);
+            defer hp.deinit();
+            var anchor = try allocInput(&ctx, &.{1}, .int32);
+            defer anchor.deinit();
+            var inv_t = try allocInput(&ctx, &.{1}, .float32);
+            defer inv_t.deinit();
+            var fmeta = try allocInput(&ctx, &.{4}, .float32);
+            defer fmeta.deinit();
+            var seeds = try allocInput(&ctx, &.{2}, .uint32);
+            defer seeds.deinit();
+            var pk_v1 = try allocGuarded(&ctx, &.{ 1, @intCast(eff) }, .int32, false);
+            defer pk_v1.deinit();
+            var op_v1 = try allocGuarded(&ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .float32, false);
+            defer op_v1.deinit();
+            var cq_v1 = try allocGuarded(&ctx, &.{ 1, @intCast(eff) }, .float32, false);
+            defer cq_v1.deinit();
+            var pk_v2 = try allocGuarded(&ctx, &.{ 1, @intCast(eff) }, .int32, true);
+            defer pk_v2.deinit();
+            var op_v2 = try allocGuarded(&ctx, &.{ 1, @intCast(eff), @intCast(k_sel) }, .float32, true);
+            defer op_v2.deinit();
+            var cq_v2 = try allocGuarded(&ctx, &.{ 1, @intCast(eff) }, .float32, true);
+            defer cq_v2.deinit();
+
+            var s: u64 = 0xC800 + ci * 17;
+            for (cands.slice(i32)) |*cid| {
+                s = splitmix64(s +% 0x9E3779B97F4A7C15);
+                cid.* = @intCast(s % cb_vocab);
+            }
+            fillF32(unary.slice(f32), 0xC810 + ci, 2.5);
+            for (unary.slice(f32)) |*uv| uv.* -= 3.5;
+            fillBf16(hp.slice(u16), 0xC820 + ci, 0.4);
+            anchor.slice(i32)[0] = 42;
+            inv_t.slice(f32)[0] = 1.25;
+            fmeta.slice(f32)[0] = 0.0;
+            fmeta.slice(f32)[1] = 1.0;
+            fmeta.slice(f32)[2] = 0.0;
+            fmeta.slice(f32)[3] = 1.0;
+            seeds.slice(u32)[0] = 0x12345678;
+            seeds.slice(u32)[1] = 0x9ABCDEF0;
+
+            const ins = [_]qs.Tensor{ cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t, inv_t.t, fmeta.t, seeds.t };
+            const outs = [_]qs.Tensor{ pk_v1.t, op_v1.t, cq_v1.t };
+            var v1 = try compileV1Custom(allocator, &ctx, "msv_q4dflash2_sampled_select", simd_hdr, v1_df_sampled_select, &.{ "cands", "unary", "hp", "pred", "succ", "anchor", "inv_temps", "fmeta", "seeds" }, &.{ "picks", "out_probs", "chosen_q" }, &.{
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "K", .value = .{ .int = k_sel } },
+                .{ .name = "RANK", .value = .{ .int = 256 } },
+                .{ .name = "TOP_K", .value = .{ .int = 0 } },
+                .{ .name = "TRUE_MASS", .value = .{ .int = 0 } },
+            }, &ins, &outs);
+            defer v1.deinit(allocator);
+
+            const spec: dflash2.SampledSelectSpec = .{ .batch = 1, .eff = eff, .k_sel = k_sel, .top_k = 0, .vocab_size = cb_vocab, .true_mass = false };
+            try dispatchV1Custom(&ctx, &v1, &ins, &outs, .{ 256, 1, 1 }, .{ 256, 1, 1 });
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                try dflash2.encodeSampledSelectWithPso(&enc, pso_v2, spec, cands.t, unary.t, hp.t, pred.t, succ.t, anchor.t, inv_t.t, fmeta.t, seeds.t, pk_v2.t, op_v2.t, cq_v2.t);
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            try harness.verifyAllOutputsExact(&.{
+                .{ .name = "picks", .v1 = pk_v1.gt, .v2 = pk_v2.gt },
+                .{ .name = "out_probs", .v1 = op_v1.gt, .v2 = op_v2.gt },
+                .{ .name = "chosen_q", .v1 = cq_v1.gt, .v2 = cq_v2.gt },
+            }, cs.tag);
+
+            const Pair = struct {
+                ctx: *qs.Context,
+                v1: *const CompiledV1,
+                ins: [9]qs.Tensor,
+                outs_v1: [3]qs.Tensor,
+                outs_v2: [3]qs.Tensor,
+                pso: qs.Pipeline,
+                spec: dflash2.SampledSelectSpec,
+            };
+            var pair: Pair = .{ .ctx = &ctx, .v1 = &v1, .ins = ins, .outs_v1 = outs, .outs_v2 = .{ pk_v2.t, op_v2.t, cq_v2.t }, .pso = pso_v2, .spec = spec };
+            const row = try harness.runStandardSpeedRow(
+                allocator,
+                &tracker,
+                &ctx,
+                cs.tag,
+                &pair,
+                struct {
+                    fn f(p: *Pair, enc: *qs.Encoder) anyerror!void {
+                        return encodeV1Custom(p.ctx, enc, p.v1, &p.ins, &p.outs_v1, .{ 256, 1, 1 }, .{ 256, 1, 1 });
+                    }
+                }.f,
+                struct {
+                    fn f(p: *Pair, enc: *qs.Encoder) anyerror!void {
+                        try dflash2.encodeSampledSelectWithPso(enc, p.pso, p.spec, p.ins[0], p.ins[1], p.ins[2], p.ins[3], p.ins[4], p.ins[5], p.ins[6], p.ins[7], p.ins[8], p.outs_v2[0], p.outs_v2[1], p.outs_v2[2]);
+                    }
+                }.f,
+                &.{},
+                .{},
+            );
+            if (row.median_loss > 0.0025) over_025pct += 1;
+        }
+    }
+
+    std.debug.print("[SELECTOR-QUARTER-PCT] over_025pct={d}/7\n", .{over_025pct});
+    try tracker.finish(7, "dflash2_selector");
+    try harness.doneSpeedGate();
+    speed_done = true;
+    if (over_025pct > 0) return error.SelectorQuarterPctRegression;
+}
+
+test "gpu-dflash2-selector-abba: 0-ULP + OOB bound + 1-process M5 Ultra speed gate across 7 served selector rows" {
+    try runDflash2SelectorGate();
 }
 
 test "gpu-pr15-dflash2-verify-parity: 0-ULP + oracles + 28 sentinel GPU mutants across all 4 families" {
