@@ -88,6 +88,8 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_row_exact_qmv_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/nax_bf16/kernels/nax_bf16_moe_decode_core.qkh.hpp", .class = .mlx_derived },
+    .{ .path = "groups/nax_int8/kernels/moe_unified_decode_core.qkh.hpp", .class = .mlx_derived },
+    .{ .path = "groups/nax_int8/kernels/moe_unified_verify_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/gemm_gather/kernels/gemm_gather_nax_common.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/gemm_gather/kernels/mlx_gemm_nt_core.qkh.hpp", .class = .mlx_derived },
     .{ .path = "groups/gemm_gather/kernels/gather_qmm_nax_core.qkh.hpp", .class = .mlx_derived },
