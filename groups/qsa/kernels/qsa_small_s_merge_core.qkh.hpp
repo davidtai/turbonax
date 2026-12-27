@@ -112,7 +112,7 @@ struct QsaSmallSMergeCore {
                 Z += w2 * l2;
                 Z += w3 * l3;
                 Z = simd_sum(Z);
-                if (lane == 0u) zsum[0] = Z;
+                if (lane == 0u) zsum[0] = (fabs(Z) <= 3.402823466e+38f) ? Z : qs_qnan_f32();
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -133,13 +133,17 @@ struct QsaSmallSMergeCore {
             if (j < NS) { a2 = fma(wts[j], pa[(long)j * BD], a2); }
             const float denom = zsum[0];
             out[((long)hq * (long)qL + (long)s) * BD + d] =
-                (denom > 0.0f) ? bfloat(((a0 + a1) + (a2 + a3)) / denom) : bfloat(0.0f);
+                (denom == 0.0f) ? bfloat(0.0f) : bfloat(((a0 + a1) + (a2 + a3)) / denom);
             return;
         }
 
         float M = -INFINITY;
+        bool bad = false;
         for (int j = 0; j < NS; ++j) {
-            if (pml[(pbase + j) * 2 + 1] > 0.0f) M = max(M, pml[(pbase + j) * 2]);
+            const float mj = pml[(pbase + j) * 2];
+            const float lj = pml[(pbase + j) * 2 + 1];
+            bad |= qs_is_nonfinite_f32(lj) | qs_isnan_f32(mj) | ((lj > 0.0f) & qs_is_nonfinite_f32(mj));
+            if (lj > 0.0f && mj > M) M = mj;
         }
         float Z = 0.0f;
         float acc = 0.0f;
@@ -150,7 +154,10 @@ struct QsaSmallSMergeCore {
             Z += w * lj;
             acc += w * pacc[(pbase + j) * BD + d];
         }
-        out[((long)hq * (long)qL + (long)s) * BD + d] = (Z > 0.0f) ? bfloat(acc / Z) : bfloat(0.0f);
+        out[((long)hq * (long)qL + (long)s) * BD + d] = bfloat(
+            (bad || qs_is_nonfinite_f32(Z))
+                ? qs_qnan_f32()
+                : qs_safe_div_or_zero_f32(acc, (Z > 0.0f) ? Z : 0.0f));
 #else
         (void)b;
         (void)p;
