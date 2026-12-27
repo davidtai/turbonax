@@ -52,7 +52,7 @@ Buffer slots for the contig graph: 0 `y_pairs`, 1 `shared`, 2 `gate`, 3 `out`, p
 | `in` | `kOut`, `RowState`, `preload_indices`, `load_topk8`, `apply`; BF16 in, FP32 out | `groups/nax_int8/src/graphs.zig` |
 | `store` | `store8(b, tok, col8, k_out, out0, out1)`; an optional prologue hook with `preload_gate`, `preload_shared`, `apply8` | Same file |
 
-`MAP_SLOTS_SUM_TOPK` in `src/graphs.zig` holds the slot contracts: `in` maps BF16 to FP32 and `store` maps FP32 to BF16 or FP32 at row-segment granularity. The bound `kOut` comes from `TNX_SUPPORTED_K_OUT`, passed to the core header by the generator from `SUPPORTED_K_OUT = 2048`. The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_SUM_TOPK` in `src/graphs.zig` holds the slot contracts: `in` maps BF16 to FP32 and `store` maps FP32 to BF16 or FP32 at row-segment granularity. The bound `kOut` comes from `TNX_SUPPORTED_K_OUT`, passed to the core header by the generator from `SUPPORTED_K_OUT = 2048`. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

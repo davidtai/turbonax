@@ -43,7 +43,7 @@ Buffer slots are 0 `y1`, 1 `act_rot`, 2 params (`swiglu_rot.zig` test). The comp
 | `in` | A source loader with `kInter`, `load8(b, m, k0, inter, v0..v7)` returning FP32 from BF16 | `MAP_SLOTS_SWIGLU_ROT` and the `node_*` declarations in `groups/nax_int8/src/graphs.zig` |
 | `store` | A store hook with `store8(b, m, k0, inter, v0..v7)` and `apply(v, ctx)` | Same file |
 
-`SwigluBf16PairLoader` (node `nax_int8_swiglu_bf16_pair_loader`) fills `in`. Its `load8` reads two 16-byte `uint4` vectors and computes `(g / (1 + exp(-g))) * u` in FP32. `Bf16Vec4PairStore` (node `nax_int8_bf16_vec4_pair_store`) fills `store`; its `store8` writes one `uint4` of eight BF16 values. The source unit list is `v2_kernel_units` in `build.zig`.
+`SwigluBf16PairLoader` (node `nax_int8_swiglu_bf16_pair_loader`) fills `in`. Its `load8` reads two 16-byte `uint4` vectors and computes `(g / (1 + exp(-g))) * u` in FP32. `Bf16Vec4PairStore` (node `nax_int8_bf16_vec4_pair_store`) fills `store`; its `store8` writes one `uint4` of eight BF16 values. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

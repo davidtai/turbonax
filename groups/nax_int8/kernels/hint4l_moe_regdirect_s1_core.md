@@ -4,7 +4,7 @@
 
 ## Graph
 
-Built from the KGDAG as a `MapCore` root (`tree.MapCore.initMinimalMetal`) with `Hint4lMoeRegdirectS1Loader` and `Hint4lMoeRegdirectS1Bf16Store` from `groups/nax_int8/kernels/hint4l_moe_regdirect_s1_core.qkh.hpp`, reusing `nax_int8/hint4l_lut_g16.qkh.hpp`.
+Built from the KGDAG as a `MapCore` root (`tree.MapCore.initMinimalMetal`) with `Hint4lMoeRegdirectS1Loader` and `Hint4lMoeRegdirectS1Bf16Store` from `groups/nax_int8/kernels/hint4l_moe_regdirect_s1_core.qkh.hpp`, reusing `nax_int8/hint4l_lut_g16.qkh.hpp` and `nax_int8/hint4l_lut_g16_pair.qkh.hpp` (the core decodes with `tnx_hint4l_g16_decode4_pair`).
 
 ```mermaid
 flowchart LR

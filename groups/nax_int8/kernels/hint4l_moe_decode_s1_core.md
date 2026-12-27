@@ -56,7 +56,7 @@ Neither the graph nor the contract has scalar parameters: the three graphs have 
 | `in` epilogue | A policy struct with `kMTok` in 1 to 3 | Same file (`makeH4DecodeS1SharedHook`) |
 | `store` | A struct with `y_ptr(b)` returning a `device bfloat*` | Same file (`node_h4_decode_s1_store`) |
 
-`MAP_SLOTS_H4_DECODE_S1` in `src/graphs.zig` gives the slot contracts: `in` and `store` are BF16 to BF16 at row-segment granularity, with the tile heights `m = 1, 2, 3` and `n = 4`, `k = 2048` (`TILES_H4_DECODE_S1`). Only the three M graphs exist; a new M needs a new hook, loader, graph and bundle. The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_H4_DECODE_S1` in `src/graphs.zig` gives the slot contracts: `in` and `store` are BF16 to BF16 at row-segment granularity, with the tile heights `m = 1, 2, 3` and `n = 4`, `k = 2048` (`TILES_H4_DECODE_S1`). Only the three M graphs exist; a new M needs a new hook, loader, graph and bundle. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

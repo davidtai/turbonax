@@ -58,7 +58,7 @@ flowchart LR
 | `in` | `kExperts`, `load_ind(b, p)` | `groups/nax_int8/src/graphs.zig` |
 | `store` | `kTHot`, `kMaxPairs`, and the `emit_*` functions listed above | Same file |
 
-`MAP_SLOTS_GROUP_SMALL_M_HYBRID` in `src/graphs.zig` gives the slot contracts (U32 to U32, row segment). Defines from `graphs.zig`: `TNX_SUPPORTED_EXPERTS = 256`, `TNX_ROUTE_HYBRID_MAX_PAIRS = 8192`, `TNX_ROUTE_HYBRID_T_HOT = 4`, `TNX_ROUTE_HYBRID_SMEM_BYTES = 16384`. The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_GROUP_SMALL_M_HYBRID` in `src/graphs.zig` gives the slot contracts (U32 to U32, row segment). Defines from `graphs.zig`: `TNX_SUPPORTED_EXPERTS = 256`, `TNX_ROUTE_HYBRID_MAX_PAIRS = 8192`, `TNX_ROUTE_HYBRID_T_HOT = 4`, `TNX_ROUTE_HYBRID_SMEM_BYTES = 16384`. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

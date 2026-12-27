@@ -95,7 +95,7 @@ All graphs take `MoeRotRouterGateParams { m_rows }`. Core tile: `m = 32, n = 256
 | `in` epilogue | `kSplitK` (1 or 4) | Same file |
 | `store` | `store_logit(b, off, v)` or `store_topk(b, off, idx, bf)` and `store_sg_logit(b, row, bf)` | Same file |
 
-`MAP_SLOTS_PREFILL_ROUTER` in `src/graphs.zig` gives the slot contracts. Defines from `graphs.zig`: `TNX_SUPPORTED_K_OUT`, `TNX_SUPPORTED_EXPERTS`, `TNX_PREFILL_ROUTER_TOPK`, `TNX_PREFILL_ROUTER_FG`. The source unit list is `v2_kernel_units` in `build.zig`. The top-K and softmax helper `qs_prefill_router_topk8_softmax_sg` is shared between the fused and split-softmax cores; the Split-K hook is shared between the GEMM and softmax graphs.
+`MAP_SLOTS_PREFILL_ROUTER` in `src/graphs.zig` gives the slot contracts. Defines from `graphs.zig`: `TNX_SUPPORTED_K_OUT`, `TNX_SUPPORTED_EXPERTS`, `TNX_PREFILL_ROUTER_TOPK`, `TNX_PREFILL_ROUTER_FG`. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator. The top-K and softmax helper `qs_prefill_router_topk8_softmax_sg` is shared between the fused and split-softmax cores; the Split-K hook is shared between the GEMM and softmax graphs.
 
 ## Dispatch
 

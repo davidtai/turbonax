@@ -59,7 +59,7 @@ The core tile is `m = 1, n = 256, k = 2048` (`TILES_ROT_ROUTER_GATE`). Constants
 | `in` epilogue | `apply_sign_mask8<K>` and `fwht256_scaled` over 8 values per lane | `fwht256_row_core.qkh.hpp`; node declared in `src/graphs.zig` |
 | `store` | `store_sg(b, m, val)`, `store_rlogit(b, m, e_dim, col, val)`, `store_xrot_8(b, x_row, k_local, v0..v7)` | `groups/nax_int8/src/graphs.zig` |
 
-`MAP_SLOTS_ROT_ROUTER_GATE` in `src/graphs.zig` gives the slot contracts. The sign table is included as `SIGN_LUT_HEADER` by the generated source. The source unit list is `v2_kernel_units` in `build.zig`.
+`MAP_SLOTS_ROT_ROUTER_GATE` in `src/graphs.zig` gives the slot contracts. The sign table is included as `SIGN_LUT_HEADER` by the generated source. `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 

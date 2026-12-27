@@ -43,9 +43,10 @@ A new policy is a new `SelectPolicyConfig` and loader struct; the core body need
 
 - Grid: `(1, seq_len, 1)`. Threadgroup: `(kTgs, 1, 1)` (128 or 512 threads, 4 or 16 simdgroups).
 - Threadgroup memory: `selectSmemBytes(tgs, digits)` in `groups/qsa/src/graphs.zig:789`: histogram `hist_db * banks * bins * 4` bytes (bins 256 and 2 banks for 8 digits; 2048 bins and 1 bank for 11 digits; double-buffered when 8 digits and `tgs >= 64`), plus `((2 * nsimd * 4) + 15) & ~15` bytes of simdgroup totals, plus 32 bytes of shared selected-digit slots.
-- Template constants: the loader-held `kTgs`, `kTopK`, `kDigits`, `kIsHalf`, `kItemsThr`; radix level widths are 8,8,... for 8 digits, 11,11,10 for float32 or 11,5 for float16 with 11 digits. No function constants.
+- Template constants: the loader-held `kTgs`, `kTopK`, `kDigits`, `kIsHalf`, `kItemsThr`; radix level widths are 8,8,... for 8 digits, 11,11,10 for float32 or 11,5 for float16 with 11 digits.
+- Function constants: all four graphs declare `ratio` as a function constant (`makeSelectGraph`, `groups/qsa/src/graphs.zig:841`). `seq_len`, `nb` and `q_offset` stay in `SelectPackedParams`.
 - Chips: Metal 4.0 only (it uses `metal::atomic_uint` in threadgroup memory and `simd_prefix_exclusive_sum`). The dispatch checks the device is Metal, the SIMD width is 32 and the threadgroup limit is at least `tgs`.
-- Zig dispatch: `encodeSelectPacked` in `groups/qsa/src/score_select.zig:349`.
+- Zig dispatch: `encodeSelectPacked` in `groups/qsa/src/score_select.zig:349` (unspecialized pipeline). `groups/qsa/src/select_packed_fc.zig` holds the specialized forms: `encodeSelectPackedFc` (`:51`; it refuses when `prewarmSelectPackedFc` (`:34`) has not compiled the pipeline), `encodeSelectAutoFc` (`:112`) and `buildSelectPackedFnConstants` (`:14`).
 
 ## Exactness
 
@@ -59,7 +60,7 @@ A new policy is a new `SelectPolicyConfig` and loader struct; the core body need
 
 - `qsa/score_select: ABI slots, odd nb=4431 acceptance, and policy dtype/K/window refusals` in `groups/qsa/src/score_select.zig:410`.
 - `runQsaRow` (the `.qsa_select_packed` branch) and mutant M6 (`QsaSelectPackedCore`, radix digit shift) in `tests/qsa_served_gate.zig`, reached through `gpu-parity: served-dispatch PR1 ...` and `gpu-abba: served-dispatch PR1 ...` in `tests/gpu_served_dispatch_gate.zig`.
-- Zero-overhead proof `qsa_select_packed_f16_t512_k512_d8` (proof 11, `tools/turbonax_air_check.zig:632`): the AIR of the generated kernel must equal that of a direct kernel calling `QsaSelectPackedCore` with `QsaSelectHalf512K512D8Loader` and `QsaSelectIdStore`, and a `+ 1` mutant on the id store must differ. It runs as part of `zig build v2-test` and `zig build test` (`run_air_check` in `build.zig`).
+- Zero-overhead proof `qsa_select_packed_f16_t512_k512_d8` (proof 11, `tools/turbonax_air_check.zig:789`): the AIR of the generated kernel must equal that of a direct kernel calling `QsaSelectPackedCore` with `QsaSelectHalf512K512D8Loader` and `QsaSelectIdStore`, and a `+ 1` mutant on the id store must differ. It runs as part of `zig build v2-test` and `zig build test` (`run_air_check` in `build.zig`).
 
 ## Limits
 
