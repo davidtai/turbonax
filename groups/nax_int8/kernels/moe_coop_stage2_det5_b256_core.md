@@ -98,7 +98,7 @@ Scalar parameters: one `u32` `total_pairs` (`MoeGroupSmallMParams` in `graphs.zi
 
 - `gpu-coop-b256-parity: served-dispatch PR10 Coop B256 Stage 1+2 4-row bit-exact + GPU mutants` and `gpu-coop-b256-abba: served-dispatch PR10 Coop B256 Stage 1+2 4-row bit-exact + paired A/B/B/A` in `tests/gpu_served_dispatch_gate.zig`, through `tests/gpu_moe_coop_b256_gate.zig` (the per-row gate against verbatim v1 for `L157`, `L315`, `L187`, `L213` with GPU mutants).
 - `gpu-moe-inline-s2-parity: 0-ULP inline 4-bit Coop Stage-2 DET5 (bm32 & bm64) + edge rows + boundaries + 3 GPU mutants` and `gpu-moe-inline-s2-gate: M5 Ultra paired A/B/B/A inline 4-bit Coop Stage-2 DET5 (bm32 + bm64) M in 512..4096 gate` in `tests/gpu_moe_inline_s2_gate.zig`.
-- `gpu-moe-inline-crossover-parity: 0-ULP S1 (dual-wb) & S2 (bm64) parity + boundaries + 3 S1 mutants` and `gpu-moe-inline-crossover-gate: M5 Ultra crossover sweep for S1 (dual-wb) & S2 (bm64) across 3402..8192` in `tests/gpu_moe_inline_crossover_gate.zig`.
+- `gpu-moe-inline-crossover-parity: 0-ULP S1 (ko32_f2 + ko64_f1) & S2 (bm64) parity + boundaries + 4 S1 mutants` in `tests/gpu_moe_inline_crossover_gate.zig`.
 - `host: Coop Stage-2 DET5 contracts accept min/max bounds for BM32 & BM64 and refuse one-past + alignment` and `host: Coop Stage-2 DET5 HINT4L inline contract accepts min/max bounds for BM32 & BM64 and refuses one-past, alignment, dtype, aliasing` in `groups/nax_int8/src/moe_coop_b256.zig`.
 - The all-shader AIR lint in `tools/turbonax_air_check.zig` compiles and checks the four generated shaders.
 
