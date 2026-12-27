@@ -2194,9 +2194,11 @@ pub fn build(b: *std.Build) void {
     gpu_qsa_1m_compile_step.dependOn(&install_qsa_1m_test.step);
 
     const gpu_qsa_1m_test_step = b.step("gpu-qsa-1m-test", "Run 1M-context QSA synthetic GPU overflow & parity gate");
+    const gpu_qsa_1m_parity_step = b.step("gpu-qsa-1m-parity", "Alias of gpu-qsa-1m-test so batch gpu-*-parity sweeps include 1M QSA");
     const run_qsa_1m_test = b.addRunArtifact(qsa_1m_test);
     run_qsa_1m_test.has_side_effects = true;
     gpu_qsa_1m_test_step.dependOn(&run_qsa_1m_test.step);
+    gpu_qsa_1m_parity_step.dependOn(&run_qsa_1m_test.step);
 
     // Batched linear-verify sparse QSA decode (M=1..8) 0-ULP parity & paired A/B/B/A speed gate
     const qsa_decode_batched_mod = b.createModule(.{

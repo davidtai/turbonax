@@ -9223,24 +9223,76 @@ fn evalSlice(arrs: []const mlx.mlx_array) !void {
     try mlx.check(mlx.mlx_eval(v));
 }
 
-/// The kit's router with equal logits given to the highest expert index, as in stock MLX and in this file's
-/// routers. The kit gives them to the lowest, so it runs on the reversed experts.
+var stock_router_ref_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+/// The kit's softmax router with stock MLX's ranking, which this file's routers follow too: the BF16-rounded
+/// probabilities in descending order, equal ones to the highest expert index. The kit ranks the logits and gives
+/// equal ones to the lowest index. Unequal logits can round to equal probabilities, so no order of the logits
+/// gives stock's experts. Only the ranking lines differ from the kit's text; each must be there exactly once.
+fn stockRouterRefKernel() !mlx.mlx_fast_metal_kernel {
+    if (stock_router_ref_kernel) |k| return k;
+    const alloc = std.heap.c_allocator;
+    const edits = [_][2][]const u8{
+        .{ "mine[i] = (e < NE) ? rk[e] : -INFINITY;", "mine[i] = (e < NE) ? float(bfloat(fast::exp(rk[e] - smax) * snorm)) : -INFINITY;" },
+        .{ "if (mine[i] > best)", "if (mine[i] >= best)" },
+        .{ "(best == gmax) ? lane + 32 * bslot : 0xFFFFFFFFu", "(best == gmax) ? lane + 32 * bslot : 0u" },
+        .{ "metal::min(simd_min(cand), uint(NE - 1))", "metal::min(simd_max(cand), uint(NE - 1))" },
+    };
+    const router = sdk.blocks.moe.router_kernel;
+    var text = try alloc.dupe(u8, router.ROUTER_SOURCES[@backingInt(router.RouterMode.softmax)]);
+    defer alloc.free(text);
+    for (edits) |e| {
+        if (std.mem.count(u8, text, e[0]) != 1) return error.RouterRankRuleNotFound;
+        const next = try std.mem.replaceOwned(u8, alloc, text, e[0], e[1]);
+        alloc.free(text);
+        text = next;
+    }
+    const src = try alloc.dupeSentinel(u8, text, 0);
+    defer alloc.free(src);
+    const in_vec = mlx.mlx_vector_string_new_data(&[_][*:0]const u8{"logits"}, 1);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&[_][*:0]const u8{ "inds", "scores" }, 2);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kern = mlx.mlx_fast_metal_kernel_new("tnx_test_stock_router_ref", in_vec, out_vec, src.ptr, "", true, false);
+    if (kern.ctx == null) return error.MetalKernelCompileFailed;
+    stock_router_ref_kernel = kern;
+    return kern;
+}
+
+/// Stock MLX's experts and weights for logits `[rows, E]`, by `stockRouterRefKernel`.
 pub fn stockRouterRef(st: mlx.mlx_stream, logits: mlx.mlx_array, topk: c_int, out_dt: mlx.mlx_dtype) !sdk.blocks.moe.routing.MoeRouting {
     const shape = mlx.getShape(logits);
-    const last = shape[shape.len - 1] - 1;
-    var order = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(order);
-    try mlx.check(mlx.mlx_arange(&order, @floatFromInt(last), -1.0, -1.0, .int32, st));
-    var flipped = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flipped);
-    try mlx.check(mlx.mlx_take_axis(&flipped, logits, order, -1, st));
-    var out = (try sdk.blocks.moe.router_kernel.moeRouterTopK(st, flipped, .{ .ctx = null }, topk, .softmax, true, 1.0, out_dt, 0, 0, null)) orelse return error.FusedRouterDeclined;
+    if (shape.len != 2) return error.InvalidShape;
+    const rows = shape[0];
+    const e_cnt = shape[1];
+    const tg = sdk.blocks.moe.router_kernel.moeRouterThreadGroup(e_cnt);
+    const kern = try stockRouterRefKernel();
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const out_shape = [_]c_int{ rows, topk };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 2, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 2, out_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tg, rows, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TOUT", out_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NE", e_cnt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NK", topk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", tg));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NORM", 1));
+
+    const ins = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{logits}, 1);
+    defer _ = mlx.mlx_vector_array_free(ins);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kern, ins, cfg, st));
     var inds = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(inds);
-    try mlx.check(mlx.mlx_take(&inds, order, out.inds, st));
-    _ = mlx.mlx_array_free(out.inds);
-    out.inds = inds;
-    return out;
+    try mlx.check(mlx.mlx_vector_array_get(&inds, outs, 0));
+    var scores = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(scores);
+    try mlx.check(mlx.mlx_vector_array_get(&scores, outs, 1));
+    return .{ .inds = inds, .norm_scores = scores, .gate_logit = .{ .ctx = null } };
 }
 
 /// Gives the experts of a router `[K, E]` equal weights in threes (`e`, `e + E/3`, `e + 2 (E/3)`), so that their
