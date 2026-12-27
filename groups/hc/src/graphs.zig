@@ -1916,6 +1916,7 @@ pub const graph_hc_affine_q8g64_prefill_norm_write_inj = makeHcAffineQ8G64Prefil
 pub const graph_hc_affine_q8g64_prefill_upmix = makeHcAffineQ8G64PrefillUpMixGraph();
 
 pub const ple_ext_graphs = @import("ple_ext_graphs.zig");
+pub const unified_graphs = @import("unified_graphs.zig");
 
 // ── Package D legacy HC plugin cores (`HC_MODE 21, 22, 23, 8, 3`) ─────────
 pub const SMALLM_NORM_QUANT_NOINJ_SMEM_BYTES: u32 = 32;
@@ -2545,9 +2546,12 @@ const SERVED_GRAPHS = [_]GraphEntry{
 };
 
 pub const GRAPHS = SERVED_GRAPHS ++ blk: {
-    var ext: [ple_ext_graphs.GRAPHS.len]GraphEntry = undefined;
+    var ext: [ple_ext_graphs.GRAPHS.len + unified_graphs.GRAPHS.len]GraphEntry = undefined;
     for (ple_ext_graphs.GRAPHS, 0..) |e, i| {
         ext[i] = .{ .graph = e.graph, .unserved_math_mode = e.unserved_math_mode };
+    }
+    for (unified_graphs.GRAPHS, 0..) |e, i| {
+        ext[ple_ext_graphs.GRAPHS.len + i] = .{ .graph = e.graph, .unserved_math_mode = e.unserved_math_mode };
     }
     break :blk ext;
 };
@@ -2614,7 +2618,7 @@ comptime {
     }
 }
 
-test "hc graphs: all 93 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
+test "hc graphs: all 115 composable KGDAG graphs derive valid Metal 4.0 ABI layouts" {
     inline for (GRAPHS) |entry| {
         const abi = comptime blk: {
             @setEvalBranchQuota(200_000);
