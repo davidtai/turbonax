@@ -12,9 +12,11 @@ const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
 const bf64 = @import("w8a8_block_f64");
+const quant_refusal = @import("quant_refusal.zig");
 const lib = @import("../root.zig");
 const f5a_refusal = @import("f5a_refusal.zig");
 const f5a_rules = @import("f5a_rules");
+const f3_rules = @import("f3_rules");
 
 fn toRefusalDt(dt: mlx.mlx_dtype) f5a_refusal.DType {
     return switch (dt) {
@@ -38,8 +40,8 @@ pub const HEADER = @embedFile("mpp_metal");
 pub const NARROW_SOURCE = @embedFile("hint8_nax_narrow.metal");
 pub const suite = @import("hint8_gemv_test.zig");
 
-pub const max_m: c_int = 16;
-pub const narrow_max_m: c_int = 64;
+pub const max_m: c_int = quant_refusal.rot_max_m;
+pub const narrow_max_m: c_int = quant_refusal.narrow_max_m;
 pub const narrow_nsg: c_int = 4;
 const max_k = lib.max_k;
 
@@ -427,40 +429,25 @@ pub fn refusalPreRotatedMulti3Nsg(
         nsg,
     );
 }
-fn refusalRotateHint8(x: mlx.mlx_array, h_blk: c_int) ?[]const u8 {
-    const xs = mlx.getShape(x);
-    if (xs.len != 2) return "x must be [M, K]";
-    if (xs[0] < 1) return "M must be at least 1";
-    if (h_blk != 64 and h_blk != 128 and h_blk != 256) return "HINT8 block size must be 64, 128 or 256";
-    if (xs[1] < h_blk or @rem(xs[1], h_blk) != 0 or xs[1] > max_k) return "K must be a multiple of h_blk up to 65536";
-    const xdt = mlx.mlx_array_dtype(x);
-    if (xdt != .bfloat16 and xdt != .float16 and xdt != .float32) return "x must be bf16, f16 or f32";
-    return null;
-}
-
-// ── Vector Hadamard Rotation & W8A16 Decode GEMV ──
-
 /// Rotates `x [M, K]` in f32 via `splitmix64` signs + FWHT(`h_blk`) -> `x_rot [M, K]` in `out_dt`.
 pub fn rotateHint8(x: mlx.mlx_array, h_blk: c_int, out_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (refusalRotateHint8(x, h_blk)) |why| {
+    if (quant_refusal.refusalRotateHint8(mlx.getShape(x), quant_refusal.fromMlxDType(mlx.mlx_array_dtype(x)), h_blk, quant_refusal.fromMlxDType(out_dt))) |why| {
         std.debug.print("turbonax: rotateHint8 refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }
-    if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
     const xs = mlx.getShape(x);
     return rotateX(x, xs[0], xs[1], h_blk, out_dt, s);
 }
 
 /// Pre-rotates `x [M, K]` (bf16 or f32) -> `x_rot [M, K]` in `out_dt` so shared-input projections rotate once.
 pub fn rotateHint8XWithDtype(x: mlx.mlx_array, out_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (refusalRotate(x)) |why| {
+    if (quant_refusal.refusalRotate(mlx.getShape(x), quant_refusal.fromMlxDType(mlx.mlx_array_dtype(x)), quant_refusal.fromMlxDType(out_dt))) |why| {
         std.debug.print("turbonax: rotateHint8X refused: {s}\n", .{why});
         return error.TurboNaxBadShape;
     }
-    if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return error.TurboNaxBadShape;
     const xs = mlx.getShape(x);
-    const f = bf64.Format.hint8(@intCast(xs[1])).?;
-    return rotateX(x, xs[0], xs[1], @intCast(f.h), out_dt, s);
+    const plan = f3_rules.resolveRotateXPlan(@intCast(xs[0]), @intCast(xs[1])).?;
+    return rotateX(x, xs[0], xs[1], @intCast(plan.h_blk), out_dt, s);
 }
 
 /// Pre-rotates `x [M, K]` (bf16 or f32) -> `x_rot [M, K]` (bf16) so shared-input projections rotate once.
@@ -470,7 +457,7 @@ pub fn rotateHint8X(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
 
 fn rotateX(x: mlx.mlx_array, m: c_int, k: c_int, h_blk: c_int, out_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     const kern = try rotKernel(mlx.mlx_array_dtype(x));
-    const nb = @divExact(k, h_blk);
+    const plan = f3_rules.resolveRotateHPlan(@intCast(m), @intCast(k), @intCast(h_blk)).?;
     const invb: u32 = @bitCast(bf64.invSqrt(@intCast(h_blk)));
     const key = RotCfgKey{ .m = m, .k = k, .h_blk = h_blk, .invb = invb, .out_dt = out_dt };
     _ = std.c.pthread_mutex_lock(&g_gemv_mu);
@@ -481,8 +468,8 @@ fn rotateX(x: mlx.mlx_array, m: c_int, k: c_int, h_blk: c_int, out_dt: mlx.mlx_d
             _ = std.c.pthread_mutex_unlock(&g_gemv_mu);
         }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ m, k }, 2, out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divTrunc(nb + 3, 4) * 128, m, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @intCast(plan.v1_grid_threads[0]), @intCast(plan.v1_grid_threads[1]), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, @intCast(plan.tg_threads), 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H_BLK", h_blk));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INVB", @bitCast(invb)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OT", out_dt));
@@ -700,15 +687,7 @@ pub const QuantSmallM = struct {
 
 /// Why `quantizeActSmallM` refuses a call, or null when it takes it.
 pub fn refusalQuantActSmallM(x: mlx.mlx_array) ?[]const u8 {
-    const xsh = mlx.getShape(x);
-    if (xsh.len != 2) return "x must be [M, K]";
-    const m = xsh[0];
-    const k = xsh[1];
-    if (m < 1 or m > narrow_max_m) return "M must be 1 to 64";
-    if (k < 256 or @rem(k, 256) != 0 or k > max_k) return "K must be a multiple of 256 from 256 to 65536";
-    const xdt = mlx.mlx_array_dtype(x);
-    if (xdt != .bfloat16 and xdt != .float32) return "x must be bf16 or f32";
-    return null;
+    return quant_refusal.refusalQuantActSmallM(mlx.getShape(x), quant_refusal.fromMlxDType(mlx.mlx_array_dtype(x)));
 }
 
 /// Fused single-pass H=256 activation rotation + quantization for `M <= 64` (`x` `[M, K]` bf16 or f32 ->
@@ -722,8 +701,9 @@ pub fn quantizeActSmallM(x: mlx.mlx_array, block_scaled: bool, s: mlx.mlx_stream
     const xsh = mlx.getShape(x);
     const m = xsh[0];
     const k = xsh[1];
-    const nb = @divExact(k, 256);
-    const nsg_q: c_int = if (nb <= 16) nb else 16;
+    const plan = f3_rules.resolveSmallMPlan(@intCast(m), @intCast(k), block_scaled).?;
+    const nb: c_int = @intCast(plan.nb);
+    const nsg_q: c_int = @intCast(plan.nsg_q);
     const kern = try narrowQuantKernel(block_scaled, mlx.mlx_array_dtype(x) == .float32);
     const qsh = [_]c_int{ m, k };
     const ssh_blk = [_]c_int{ m, nb };
@@ -738,8 +718,8 @@ pub fn quantizeActSmallM(x: mlx.mlx_array, block_scaled: bool, s: mlx.mlx_stream
         &.{x},
         .{ &qsh, if (block_scaled) &ssh_blk else &ssh_row },
         .{ .int8, .float32 },
-        if (block_scaled) .{ nb * 32, m, 1 } else .{ m * nsg_q * 32, 1, 1 },
-        if (block_scaled) .{ 32, 1, 1 } else .{ nsg_q * 32, 1, 1 },
+        .{ @intCast(plan.v1_grid_threads[0]), @intCast(plan.v1_grid_threads[1]), 1 },
+        .{ @intCast(plan.tg_threads), 1, 1 },
         if (block_scaled) &[_]IntTArg{} else &int_targs,
         &.{},
         s,

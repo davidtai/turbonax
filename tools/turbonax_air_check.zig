@@ -1517,8 +1517,8 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         \\}
         \\
         ,
-        .mut_needle = "metal::clamp(metal::rint(v0 * inv), -127.0f, 127.0f)",
-        .mut_replacement = "metal::clamp(metal::rint((v0 + 1.0f) * inv), -127.0f, 127.0f)",
+        .mut_needle = "metal::clamp(metal::rint(v * inv), -127.0f, 127.0f)",
+        .mut_replacement = "metal::clamp(metal::rint((v + 1.0f) * inv), -127.0f, 127.0f)",
         .file_gen = "air_quant_b256_fast_gen.metal",
         .file_dir = "air_quant_b256_fast_dir.metal",
         .file_mut = "air_quant_b256_fast_mut.metal",
@@ -4056,9 +4056,9 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_small_s_parts_core.qkh.hpp", .max_calls = 10, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_tree_dec_solo_multiq_core.qkh.hpp", .max_calls = 15, .reason = "existing integer/float min/max; migrate per kernel-nonfinite" },
     .{ .rel_path = "groups/qsa/kernels/qsa_tree_decode_parts_core.qkh.hpp", .max_calls = 8, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/quant/kernels/fwht_butterfly.qkh.hpp", .max_calls = 11, .reason = "Family 6: symmetric INT8 quantizers (single-owner max_abs8 + compute_quant_scale + pack_q8_elem)" },
     .{ .rel_path = "groups/quant/kernels/hint8_convert_core.qkh.hpp", .max_calls = 21, .reason = "Family 6: symmetric INT8 quantizers" },
-    .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 18, .reason = "Family 6: symmetric INT8 quantizers" },
-    .{ .rel_path = "groups/quant/kernels/quant_h256_hooks.qkh.hpp", .max_calls = 8, .reason = "Family 6: symmetric INT8 quantizers" },
+    .{ .rel_path = "groups/quant/kernels/quant_b256_core.qkh.hpp", .max_calls = 10, .reason = "Family 6: symmetric INT8 quantizers" },
 };
 
 const NonFiniteLintSummary = struct {

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Composable Metal 4.0 Per-Layer Embedding (PLE) Layer-2 cores (`turbonax_hc`).
 //
-// Exact 0-ULP port of all 5 served Qwen4 PLE rows (`1,218 / 1,218` calls across decode + prefill):
+// Exact 0-ULP port of all 5 served Qwen4 PLE rows (`1,218 / 1,218` calls across decode + prefill)
+// plus the shared `PleDilatedConvAddCore` reused by `hc/ple_ext_core.qkh.hpp`:
 //   1. `PleGateNormJoinedCore`    (`PLE_MODE == 1`, `HAS_JOINED == 1`): L103 (`M=1..12, 32, 49, 64`).
-//   2. `PleDilatedConvAddCore`    (`PLE_MODE == 2`, `HAS_PREV={0,1}`): L110 (`S=1..12`), L296 (`S=1,8,32,49,64`).
+//   2. `PleDilatedConvAddCore`    (`PLE_MODE == 2`, served + out-only/row-map/fork-tree).
 //   3. `PleGateNormConvAddV2Core` (`PLE_MODE == 5`, `HAS_WRITE={0,1}`): L311 (`S=64,1279,17724`), L753 (`S=64`).
 //
-// All local state lives in scalar/vector SSA registers (zero dynamic array indexing, zero stack allocas).
-// `PleGateNormJoinedCore` and `PleGateNormConvAddV2Core` use 128 B (`32 x float`) SMEM scratch.
+// Function constants for extended PLE modes live exclusively in `hc/ple_ext_core.qkh.hpp`
+// so the 5 served fixed-shape graphs never declare any function constants.
+// All local state lives in scalar/vector SSA registers (zero stack allocas).
 
 #ifndef TURBONAX_HC_PLE_CORE_QKH_HPP
 #define TURBONAX_HC_PLE_CORE_QKH_HPP
@@ -55,10 +57,18 @@ struct PleGateNormJoinedStore {
     }
 };
 
-struct PleDilatedConvAddPrevLoader {
+// ── DilatedConv Mode 2 Served Loaders & Store ────────────────────────────────
+
+template <bool kPrev>
+struct PleDilatedConvAddServedLoaderImpl {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR bool kHasPrev = true;
+    QS_STATIC_CONSTEXPR bool kDynamicShapes = false;
+    QS_STATIC_CONSTEXPR qs_u32 kFixedK = (qs_u32)TNX_PLE_K_SIZE;
+    QS_STATIC_CONSTEXPR bool kHasPrev = kPrev;
+    QS_STATIC_CONSTEXPR bool kRowMap = false;
+    QS_STATIC_CONSTEXPR bool kSkipNewState = false;
+    QS_STATIC_CONSTEXPR bool kForkTree = false;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -66,30 +76,30 @@ struct PleDilatedConvAddPrevLoader {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    static QS_DEVICE QS_FORCEINLINE constexpr qs_u32 c_tot() { return (qs_u32)(TNX_HC_COUNT * TNX_HC_HIDDEN); }
+    static QS_DEVICE QS_FORCEINLINE constexpr qs_u32 state_len() { return (qs_u32)TNX_PLE_STATE_LEN; }
+    static QS_DEVICE QS_FORCEINLINE constexpr qs_u32 k_size() { return (qs_u32)TNX_PLE_K_SIZE; }
+    static QS_DEVICE QS_FORCEINLINE constexpr qs_u32 dilation() { return (qs_u32)TNX_PLE_DILATION; }
+
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> loadPrev(QS_CONST_REF(Bindings) b, size_t off) {
-        return *(const device metal::vec<bfloat, 4>*)(b.qs__op_prev_state + off);
+        if constexpr (kPrev) {
+            return *(const device metal::vec<bfloat, 4>*)(b.qs__op_prev_state + off);
+        } else {
+            (void)b;
+            (void)off;
+            return metal::vec<bfloat, 4>(bfloat(0.0f));
+        }
     }
-#endif
-};
-
-struct PleDilatedConvAddNoPrevLoader {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-    QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
-    QS_STATIC_CONSTEXPR bool kHasPrev = false;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        return qs_bf16_to_f32(ctx.qs__op_gvn[(size_t)ctx.col_idx]);
-    }
-
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE metal::vec<bfloat, 4> loadPrev(QS_CONST_REF(Bindings), size_t) {
-        return metal::vec<bfloat, 4>(bfloat(0.0f));
-    }
+    static QS_DEVICE QS_FORCEINLINE qs_u32 mapRow(QS_CONST_REF(Bindings), qs_u32 b_idx) { return b_idx; }
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 forkBaseT(QS_CONST_REF(Bindings), qs_u32, qs_u32 t) { return t; }
 #endif
 };
+
+struct PleDilatedConvAddPrevLoader { using Impl = PleDilatedConvAddServedLoaderImpl<true>; };
+struct PleDilatedConvAddNoPrevLoader { using Impl = PleDilatedConvAddServedLoaderImpl<false>; };
 
 struct PleDilatedConvAddStore {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
@@ -101,6 +111,8 @@ struct PleDilatedConvAddStore {
         return v;
     }
 };
+
+// ── Served Mode 5 V2 Loaders & Store (untouched) ─────────────────────────────
 
 struct PleV2NoWriteLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
@@ -157,6 +169,64 @@ struct PleV2Store {
 } // namespace qs_hooks
 
 namespace qs_cores {
+
+template <typename...>
+struct qs_ple_void { using type = void; };
+
+template <typename T, typename = void>
+struct qs_ple_unwrap { using type = T; };
+
+template <typename T>
+struct qs_ple_unwrap<T, typename qs_ple_void<typename T::Impl>::type> {
+    using type = typename T::Impl;
+};
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+// Single-owner shared PLE helpers (scoped inside structs so sibling graphs never trigger
+// `-Wunneeded-internal-declaration`).
+struct PleMath {
+    static QS_DEVICE QS_FORCEINLINE bfloat silu_bf16(float acc_r) {
+        const float c_f = float(bfloat(acc_r));
+        const bfloat sig_bf = bfloat(1.0f / (1.0f + metal::exp(-c_f)));
+        return bfloat(c_f * float(sig_bf));
+    }
+};
+
+template <qs_u32 kFixedK>
+struct PleConvWeightCache {
+    template <typename Bindings>
+    QS_DEVICE QS_FORCEINLINE void preload(QS_CONST_REF(Bindings), qs_u32) {}
+
+    template <int R, typename Bindings>
+    QS_DEVICE QS_FORCEINLINE float tap(QS_CONST_REF(Bindings) b, qs_u32 c0, qs_u32 k_size, qs_u32 k) const {
+        return qs_bf16_to_f32(b.qs__op_conv_w[((size_t)c0 + (size_t)R) * (size_t)k_size + (size_t)k]);
+    }
+};
+
+template <>
+struct PleConvWeightCache<4u> {
+    float4 cw0;
+    float4 cw1;
+    float4 cw2;
+    float4 cw3;
+
+    template <typename Bindings>
+    QS_DEVICE QS_FORCEINLINE void preload(QS_CONST_REF(Bindings) b, qs_u32 c0) {
+        cw0 = float4(*(const device metal::vec<bfloat, 4>*)(b.qs__op_conv_w + ((size_t)c0 + 0ul) * 4ul));
+        cw1 = float4(*(const device metal::vec<bfloat, 4>*)(b.qs__op_conv_w + ((size_t)c0 + 1ul) * 4ul));
+        cw2 = float4(*(const device metal::vec<bfloat, 4>*)(b.qs__op_conv_w + ((size_t)c0 + 2ul) * 4ul));
+        cw3 = float4(*(const device metal::vec<bfloat, 4>*)(b.qs__op_conv_w + ((size_t)c0 + 3ul) * 4ul));
+    }
+
+    template <int R, typename Bindings>
+    QS_DEVICE QS_FORCEINLINE float tap(QS_CONST_REF(Bindings), qs_u32, qs_u32, qs_u32 k) const {
+        if constexpr (R == 0) return cw0[k];
+        else if constexpr (R == 1) return cw1[k];
+        else if constexpr (R == 2) return cw2[k];
+        else return cw3[k];
+    }
+};
+#endif
 
 // ── 1. PleGateNormJoinedCore (`PLE_MODE == 1`, `HAS_JOINED == 1`, L103) ──────
 
@@ -312,7 +382,7 @@ struct PleGateNormJoinedCore {
     }
 };
 
-// ── 2. PleDilatedConvAddCore (`PLE_MODE == 2`, L110 & L296) ──────────────────
+// ── 2. PleDilatedConvAddCore (`PLE_MODE 2`: served + out-only/row-map/fork) ──
 
 struct PleDilatedConvAddCore {
     template <typename Binding>
@@ -328,68 +398,92 @@ struct PleDilatedConvAddCore {
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         using namespace metal;
-        typedef typename Binding::in_t Loader;
-        static_assert(TNX_HC_COUNT * TNX_HC_HIDDEN == 8192, "PleDilatedConvAddCore requires C_TOT == 8192");
-        static_assert(TNX_PLE_K_SIZE == 4, "PleDilatedConvAddCore requires K_SIZE == 4");
-        static_assert(TNX_PLE_DILATION == 3, "PleDilatedConvAddCore requires DILATION == 3");
-        static_assert(TNX_PLE_STATE_LEN == 9, "PleDilatedConvAddCore requires STATE_LEN == 9");
+        typedef typename qs_ple_unwrap<typename Binding::in_t>::type Loader;
+        if constexpr (!Loader::kDynamicShapes) {
+            static_assert(TNX_HC_COUNT * TNX_HC_HIDDEN == 8192, "PleDilatedConvAddCore requires C_TOT == 8192");
+            static_assert(TNX_PLE_K_SIZE == 4, "PleDilatedConvAddCore requires K_SIZE == 4");
+            static_assert(TNX_PLE_DILATION == 3, "PleDilatedConvAddCore requires DILATION == 3");
+            static_assert(TNX_PLE_STATE_LEN == 9, "PleDilatedConvAddCore requires STATE_LEN == 9");
+        }
 
-        constexpr qs_u32 C_TOT = (qs_u32)(TNX_HC_COUNT * TNX_HC_HIDDEN);
+        const qs_u32 c_tot = Loader::c_tot();
+        const qs_u32 state_len = Loader::state_len();
+        const qs_u32 k_size = Loader::k_size();
+        const qs_u32 dilation = Loader::dilation();
+
         const qs_u32 tid = QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID();
         const qs_u32 c0 = (QS_BLOCK_IDX_X() * 256u + tid) * 4u;
-        if (c0 >= C_TOT) return;
+        if (c0 >= c_tot) return;
 
         const qs_u32 t = QS_BLOCK_IDX_Y();
+        qs_u32 b_idx = 0u;
+        if constexpr (Loader::kDynamicShapes) {
+            b_idx = QS_BLOCK_IDX_Z();
+        }
+        const qs_u32 s_row = Loader::mapRow(b, b_idx);
         const qs_u32 s_len = p.qs__op_seq_len;
 
         if (t < s_len) {
-            const float4 cw0 = float4(*(const device vec<bfloat, 4>*)(b.qs__op_conv_w + ((size_t)c0 + 0ul) * 4ul));
-            const float4 cw1 = float4(*(const device vec<bfloat, 4>*)(b.qs__op_conv_w + ((size_t)c0 + 1ul) * 4ul));
-            const float4 cw2 = float4(*(const device vec<bfloat, 4>*)(b.qs__op_conv_w + ((size_t)c0 + 2ul) * 4ul));
-            const float4 cw3 = float4(*(const device vec<bfloat, 4>*)(b.qs__op_conv_w + ((size_t)c0 + 3ul) * 4ul));
+            PleConvWeightCache<Loader::kFixedK> wcache;
+            wcache.preload(b, c0);
+            const qs_u32 dr = Loader::forkBaseT(b, b_idx, t);
 
             float4 acc = float4(0.0f);
+            if constexpr (Loader::kFixedK > 0u) {
 #pragma clang loop unroll(full)
-            for (qs_u32 k = 0u; k < (qs_u32)TNX_PLE_K_SIZE; ++k) {
-                const qs_u32 idx = t + k * (qs_u32)TNX_PLE_DILATION;
-                vec<bfloat, 4> xv;
-                if (idx < (qs_u32)TNX_PLE_STATE_LEN) {
-                    xv = Loader::loadPrev(b, (size_t)idx * (size_t)C_TOT + (size_t)c0);
-                } else {
-                    const qs_u32 g_t = idx - (qs_u32)TNX_PLE_STATE_LEN;
-                    xv = *(const device vec<bfloat, 4>*)(b.qs__op_gvn + (size_t)g_t * (size_t)C_TOT + (size_t)c0);
+                for (qs_u32 k = 0u; k < Loader::kFixedK; ++k) {
+                    vec<bfloat, 4> xv;
+                    if constexpr (!Loader::kDynamicShapes) {
+                        const qs_u32 idx = t + k * dilation;
+                        if (idx < state_len) {
+                            xv = Loader::loadPrev(b, (size_t)idx * (size_t)c_tot + (size_t)c0);
+                        } else {
+                            const qs_u32 g_t = idx - state_len;
+                            xv = *(const device vec<bfloat, 4>*)(b.qs__op_gvn + (size_t)g_t * (size_t)c_tot + (size_t)c0);
+                        }
+                    } else {
+                        xv = Loader::loadTap(b, b_idx, s_row, s_len, c_tot, state_len, k_size, dilation, c0, t, dr, k);
+                    }
+                    acc[0] = metal::fma(float(xv[0]), wcache.template tap<0>(b, c0, k_size, k), acc[0]);
+                    acc[1] = metal::fma(float(xv[1]), wcache.template tap<1>(b, c0, k_size, k), acc[1]);
+                    acc[2] = metal::fma(float(xv[2]), wcache.template tap<2>(b, c0, k_size, k), acc[2]);
+                    acc[3] = metal::fma(float(xv[3]), wcache.template tap<3>(b, c0, k_size, k), acc[3]);
                 }
-                acc[0] = metal::fma(float(xv[0]), cw0[k], acc[0]);
-                acc[1] = metal::fma(float(xv[1]), cw1[k], acc[1]);
-                acc[2] = metal::fma(float(xv[2]), cw2[k], acc[2]);
-                acc[3] = metal::fma(float(xv[3]), cw3[k], acc[3]);
+            } else {
+                for (qs_u32 k = 0u; k < k_size; ++k) {
+                    const vec<bfloat, 4> xv = Loader::loadTap(b, b_idx, s_row, s_len, c_tot, state_len, k_size, dilation, c0, t, dr, k);
+                    acc[0] = metal::fma(float(xv[0]), wcache.template tap<0>(b, c0, k_size, k), acc[0]);
+                    acc[1] = metal::fma(float(xv[1]), wcache.template tap<1>(b, c0, k_size, k), acc[1]);
+                    acc[2] = metal::fma(float(xv[2]), wcache.template tap<2>(b, c0, k_size, k), acc[2]);
+                    acc[3] = metal::fma(float(xv[3]), wcache.template tap<3>(b, c0, k_size, k), acc[3]);
+                }
             }
 
-            const size_t row_off = (size_t)t * (size_t)C_TOT + (size_t)c0;
+            const size_t row_off = ((size_t)b_idx * (size_t)s_len + (size_t)t) * (size_t)c_tot + (size_t)c0;
             const vec<bfloat, 4> gv4 = *(const device vec<bfloat, 4>*)(b.qs__op_gv + row_off);
             const vec<bfloat, 4> st4 = *(const device vec<bfloat, 4>*)(b.qs__op_stream_in + row_off);
             vec<bfloat, 4> res4;
 #pragma clang loop unroll(full)
             for (int r = 0; r < 4; ++r) {
-                const float c_f = float(bfloat(acc[r]));
-                const bfloat sig_bf = bfloat(1.0f / (1.0f + metal::exp(-c_f)));
-                const bfloat c_act = bfloat(c_f * float(sig_bf));
+                const bfloat c_act = PleMath::silu_bf16(acc[r]);
                 const bfloat addend = bfloat(float(gv4[r]) + float(c_act));
                 res4[r] = bfloat(float(st4[r]) + float(addend));
             }
             *(device vec<bfloat, 4>*)(b.qs__op_out + row_off) = res4;
         }
 
-        if (t < (qs_u32)TNX_PLE_STATE_LEN) {
-            const qs_u32 src_idx = s_len + t;
-            vec<bfloat, 4> sv;
-            if (src_idx < (qs_u32)TNX_PLE_STATE_LEN) {
-                sv = Loader::loadPrev(b, (size_t)src_idx * (size_t)C_TOT + (size_t)c0);
-            } else {
-                const qs_u32 g_t = src_idx - (qs_u32)TNX_PLE_STATE_LEN;
-                sv = *(const device vec<bfloat, 4>*)(b.qs__op_gvn + (size_t)g_t * (size_t)C_TOT + (size_t)c0);
+        if constexpr (!Loader::kSkipNewState) {
+            if (t < state_len) {
+                const qs_u32 src_idx = s_len + t;
+                vec<bfloat, 4> sv;
+                if (src_idx < state_len) {
+                    sv = Loader::loadPrev(b, ((size_t)s_row * (size_t)state_len + (size_t)src_idx) * (size_t)c_tot + (size_t)c0);
+                } else {
+                    const qs_u32 g_t = src_idx - state_len;
+                    sv = *(const device vec<bfloat, 4>*)(b.qs__op_gvn + ((size_t)b_idx * (size_t)s_len + (size_t)g_t) * (size_t)c_tot + (size_t)c0);
+                }
+                *(device vec<bfloat, 4>*)(b.qs__op_new_state + ((size_t)b_idx * (size_t)state_len + (size_t)t) * (size_t)c_tot + (size_t)c0) = sv;
             }
-            *(device vec<bfloat, 4>*)(b.qs__op_new_state + (size_t)t * (size_t)C_TOT + (size_t)c0) = sv;
         }
 #else
         (void)b;

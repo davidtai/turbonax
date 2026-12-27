@@ -2081,7 +2081,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         enc.end();
             _ = try cb_enc.commitAndWait();
 
-        const mut_msl = try runMutatedPatch(allocator, fusion_gen.quant_b256_generic_bf16_metal_msl, "metal::precise::divide(a, 127.0f), p.qs__op_floor_s", "metal::precise::divide(a, 63.0f), p.qs__op_floor_s");
+        const mut_msl = try runMutatedPatch(allocator, fusion_gen.quant_b256_generic_bf16_metal_msl, "out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);", "out.sv = metal::max(metal::precise::divide(a, 63.0f), floor_s);");
         defer allocator.free(mut_msl);
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.quant_b256_generic_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.quant_b256_generic_bf16_metal_math_mode });
         const root = quant.graphs.graph_quant_b256_generic_bf16.single;
@@ -2378,8 +2378,8 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         const mut_msl = try runMutatedPatch(
             allocator,
             fusion_gen.quant_hint8_rot_generic_bf16_metal_msl,
-            "metal::vec<bfloat, 2>(bfloat(v0), bfloat(v1));",
-            "metal::vec<bfloat, 2>(as_type<bfloat>(ushort(as_type<uint>(v0) >> 16u)), as_type<bfloat>(ushort(as_type<uint>(v1) >> 16u)));",
+            "(out + 0u) = metal::vec<bfloat, 2>(bfloat(v0), bfloat(v1));",
+            "(out + 0u) = metal::vec<bfloat, 2>(as_type<bfloat>(ushort(as_type<uint>(v0) >> 16u)), as_type<bfloat>(ushort(as_type<uint>(v1) >> 16u)));",
         );
         defer allocator.free(mut_msl);
         const pso_m = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.quant_hint8_rot_generic_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.quant_hint8_rot_generic_bf16_metal_math_mode });
