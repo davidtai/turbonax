@@ -30,13 +30,17 @@ namespace qs_hooks {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 static QS_DEVICE QS_FORCEINLINE int tnx_lmh_imin(int a, int b) { return (a < b) ? a : b; }
 static QS_DEVICE QS_FORCEINLINE int tnx_lmh_imax(int a, int b) { return (a > b) ? a : b; }
+static QS_DEVICE QS_FORCEINLINE int tnx_lmh_imin_v1(int a, int b) { return metal::min(a, b); }
 static QS_DEVICE QS_FORCEINLINE bool tnx_lmh_isfinite(float x) {
     return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u;
 }
-/// Hardware 32-lane f32 max on values already filtered by `tnx_lmh_isfinite` (zero NaNs reach this
-/// call; non-finite rows are tracked via `row_nf` / `+INFINITY` poison per `#131`, matching
-/// `q2_lm_head_core.qkh.hpp`).
+/// Hardware NaN-propagating 32-lane f32 max (`qs_nonfinite.h`, exact `3fe8db09` form).
 static QS_DEVICE QS_FORCEINLINE float tnx_lmh_simd_fmax(float v) {
+    return qs_simd_max_nan_f32(v);
+}
+/// Hardware 32-lane f32 max on values pre-filtered by `tnx_lmh_isfinite` and guarded by `#131`
+/// `row_nf` poison (used only by the verbatim-v1 `Q2G64NaxSmallMLseCore`).
+static QS_DEVICE QS_FORCEINLINE float tnx_lmh_simd_fmax_v1(float v) {
     return metal::simd_max(v);
 }
 /// Hardware 32-lane unsigned integer min (indices/lanes only — never float logits).

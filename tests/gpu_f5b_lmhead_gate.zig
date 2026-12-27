@@ -800,6 +800,51 @@ test "gpu-f5b-parity: 4. Compiled GPU mutants (4/4 killed) + fail-closed FnConst
         }.f, .{ ctx.dev, mpso, sp, xr, wq, ws, ov, oi, om, os, mut_id, mut_lp });
         try std.testing.expect(bytesDiffer(good_lp, mut_lp));
     }
+
+    // Mutant 5: Dedicated verbatim-v1 `Q2G64NaxSmallMLseCore` (`LMH_S15_BUNDLES[1]`) flip LSE exp sign
+    {
+        try arena.reset();
+        const xr = try allocZero(&arena, &.{ 8, 512 }, .float16);
+        const q2 = try allocZero(&arena, &.{ 256, 128 }, .uint8);
+        const s2 = try allocZero(&arena, &.{ 256, 8 }, .float16);
+        const b2 = try allocZero(&arena, &.{ 256, 8 }, .float16);
+        const mk = try allocZero(&arena, &.{1}, .uint8);
+        const good_v = try allocSentinel(&arena, &.{ 8, 4, 4 }, .float32, 0xA5);
+        const good_i = try allocSentinel(&arena, &.{ 8, 4, 4 }, .int32, 0xA5);
+        const good_m = try allocSentinel(&arena, &.{ 8, 4 }, .float32, 0xA5);
+        const good_s = try allocSentinel(&arena, &.{ 8, 4 }, .float32, 0xA5);
+        const mut_v = try allocSentinel(&arena, &.{ 8, 4, 4 }, .float32, 0xA5);
+        const mut_i = try allocSentinel(&arena, &.{ 8, 4, 4 }, .int32, 0xA5);
+        const mut_m = try allocSentinel(&arena, &.{ 8, 4 }, .float32, 0xA5);
+        const mut_s = try allocSentinel(&arena, &.{ 8, 4 }, .float32, 0xA5);
+        fillF16Rand(xr, 540, 1.0);
+        fillU8Rand(q2, 541);
+        fillPosF16Rand(s2, 542, 0.05);
+        fillF16Rand(b2, 543, 0.05);
+        const sp: pd.LmhS15Spec = .{ .vocab = 256, .top_k_p1 = 4, .need_lse = true };
+        const m5_cfg: rules.LmhSettings = .{ .q2_wide_nax_smallm = true };
+        try runOne(&ctx, struct {
+            fn f(enc: *qs.Encoder, cx: *qs.Context, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: qs.Tensor, os: qs.Tensor) !void {
+                _ = try pd.encodeLmhS15WithSettings(cx.dev, &cx.pipelines, enc, s, cfg_s, a, b, c, d, m, ov, oi, om, os);
+            }
+        }.f, .{ &ctx, sp, m5_cfg, xr, q2, s2, b2, mk, good_v, good_i, good_m, good_s });
+
+        var fc: qs.FnConstants = .none;
+        try fc.putUint32(206, 512);
+        try fc.putUint32(217, 256);
+        try fc.putUint32(218, 4);
+        try fc.putUint32(220, 0);
+        try fc.putUint32(221, 0);
+        try fc.putUint32(223, 4);
+        try fc.putUint32(226, 0);
+        const mpso = try compileMutated(alloc, ctx.dev, &mut_cache, pd.LMH_S15_BUNDLES[1], &fc, "acc_sum = acc_sum * metal::exp(acc_max - lmax) + lsum;", "acc_sum = acc_sum * metal::exp(lmax - acc_max) + lsum;");
+        try runOne(&ctx, struct {
+            fn f(enc: *qs.Encoder, pso: qs.Pipeline, s: pd.LmhS15Spec, cfg_s: rules.LmhSettings, a: qs.Tensor, b: qs.Tensor, c: qs.Tensor, d: qs.Tensor, m: qs.Tensor, ov: qs.Tensor, oi: qs.Tensor, om: qs.Tensor, os: qs.Tensor) !void {
+                _ = try pd.encodeLmhS15WithPsoSettings(enc, pso, s, cfg_s, a, b, c, d, m, ov, oi, om, os);
+            }
+        }.f, .{ mpso, sp, m5_cfg, xr, q2, s2, b2, mk, mut_v, mut_i, mut_m, mut_s });
+        try std.testing.expect(bytesDiffer(good_s, mut_s));
+    }
 }
 
 // =============================================================================
@@ -827,6 +872,7 @@ test "gpu-f5b-parity: 5. #131 Non-finite propagation (NaN/+Inf -> VOCAB across P
     };
     for ([_]P1NfCase{
         .{ .label = "nf_nax_smallm_bn64", .m = 4, .need_lse = false, .settings = .{ .q2_wide_nax_smallm = true } },
+        .{ .label = "nf_nax_smallm_bn64_lse", .m = 4, .need_lse = true, .settings = .{ .q2_wide_nax_smallm = true } },
         .{ .label = "nf_nax_bn128_lse", .m = 20, .need_lse = true, .settings = .{ .q2_wide_nax = true } },
         .{ .label = "nf_nax_m128_bn64", .m = 65, .need_lse = false, .settings = .{ .q2_wide_nax_m128_bn64 = true } },
         .{ .label = "nf_simt_bm1", .m = 1, .need_lse = true, .settings = .{ .nax_available = false } },
@@ -1005,7 +1051,7 @@ const GemvSpeedRow = struct {
 
 fn runNaxSpeedRows(alloc: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena, gate: *harness.SpeedGate, rows: []const NaxSpeedRow) !void {
     const cfg: harness.GateConfig = .{};
-    const cfg_noisy: harness.GateConfig = .{ .rounds = 15, .max_noise_retries = 4 };
+    const cfg_noisy: harness.GateConfig = .{ .rounds = 25, .min_cb_ns = 4_000_000.0, .max_noise_retries = 6 };
     const V_Q4: u32 = 248320;
     const K_Q4: u32 = 2048;
 
@@ -1067,7 +1113,7 @@ fn runNaxSpeedRows(alloc: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena,
 
 fn runGemvSpeedRows(alloc: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena, gate: *harness.SpeedGate, rows: []const GemvSpeedRow) !void {
     const cfg: harness.GateConfig = .{};
-    const cfg_noisy: harness.GateConfig = .{ .rounds = 15, .max_noise_retries = 4 };
+    const cfg_noisy: harness.GateConfig = .{ .rounds = 25, .min_cb_ns = 4_000_000.0, .max_noise_retries = 6 };
 
     for (rows) |row| {
         try arena.reset();

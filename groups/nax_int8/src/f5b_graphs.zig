@@ -173,7 +173,7 @@ fn makeMapGraph(
                 .block_m = 1,
                 .block_k = 256,
                 .cpp_symbol = store_sym,
-                .cpp_header = hdr,
+                .cpp_header = if (std.mem.eql(u8, hdr, HDR_Q2_EXT)) HDR_Q2_CORE else hdr,
             },
             refStub(id ++ "_store"),
             METAL_ONLY,
@@ -181,7 +181,7 @@ fn makeMapGraph(
             null,
         );
     };
-    const core_hdr = if (std.mem.eql(u8, hdr, HDR_Q2_EXT)) HDR_Q2_CORE else hdr;
+    const core_hdr = if (std.mem.eql(u8, core_sym, "Q2G64NaxSmallMLseCore")) HDR_Q2_EXT else if (std.mem.eql(u8, hdr, HDR_Q2_EXT)) HDR_Q2_CORE else hdr;
     return .{ .single = .{ .map = tree.MapCore.initMinimalMetal(
         id,
         .{
@@ -238,7 +238,7 @@ pub const LmhS15Entry = struct {
     graph: tree.Graph,
 };
 
-fn makeS15NaxEntry(comptime tag: []const u8, comptime loader: []const u8, comptime smem: u32, comptime need_lse: bool) LmhS15Entry {
+fn makeS15NaxEntry(comptime tag: []const u8, comptime core_sym: []const u8, comptime loader: []const u8, comptime smem: u32, comptime need_lse: bool) LmhS15Entry {
     const id = "nax_int8_f5b_s15_nax_" ++ tag ++ "_" ++ (if (need_lse) "lse" else "nolse");
     return .{
         .id = id,
@@ -247,7 +247,7 @@ fn makeS15NaxEntry(comptime tag: []const u8, comptime loader: []const u8, compti
         .need_lse = need_lse,
         .smem = smem,
         .graph = makeMapGraph(
-            id, HDR_Q2_EXT, "Q2G64NaxSmallMCore", loader, "Q2G64Pass1Store",
+            id, HDR_Q2_EXT, core_sym, loader, "Q2G64Pass1Store",
             VT_F16, VT_F32, &OPS_S15, if (need_lse) &OUT_VIMS else &OUT_VI, &PARAM_MROWS_SOFTCAP, smem,
         ),
     };
@@ -275,12 +275,12 @@ fn makeS15GemvEntry(comptime tag: []const u8, comptime loader_base: []const u8, 
 ///   6..21: `gemv_bm1..bm8` (`M = 1..8`, exact v1 single-chunk `Q2_WIDE_M == 0`),
 ///   22..23: `gemv_wide` (`M = 9..1024`, `TM = 8`, exact v1 `Q2_WIDE_M == 1`).
 pub const LMH_S15_TABLE = [_]LmhS15Entry{
-    makeS15NaxEntry("bn64", "Q2NaxExtBn64NoLseLoader", 9216, false),
-    makeS15NaxEntry("bn64", "Q2NaxExtBn64LseLoader", 9216, true),
-    makeS15NaxEntry("m128_bn64", "Q2NaxExtM128Bn64NoLseLoader", 9216, false),
-    makeS15NaxEntry("m128_bn64", "Q2NaxExtM128Bn64LseLoader", 9216, true),
-    makeS15NaxEntry("bn128", "Q2NaxExtBn128NoLseLoader", 18432, false),
-    makeS15NaxEntry("bn128", "Q2NaxExtBn128LseLoader", 18432, true),
+    makeS15NaxEntry("bn64", "Q2G64NaxSmallMCore", "Q2NaxExtBn64NoLseLoader", 9216, false),
+    makeS15NaxEntry("bn64", "Q2G64NaxSmallMLseCore", "Q2NaxExtBn64LseLoader", 9216, true),
+    makeS15NaxEntry("m128_bn64", "Q2G64NaxSmallMCore", "Q2NaxExtM128Bn64NoLseLoader", 9216, false),
+    makeS15NaxEntry("m128_bn64", "Q2G64NaxSmallMCore", "Q2NaxExtM128Bn64LseLoader", 9216, true),
+    makeS15NaxEntry("bn128", "Q2G64NaxSmallMCore", "Q2NaxExtBn128NoLseLoader", 18432, false),
+    makeS15NaxEntry("bn128", "Q2G64NaxSmallMCore", "Q2NaxExtBn128LseLoader", 18432, true),
     makeS15GemvEntry("bm1", "Q2GemvExtBm1", 1, false),
     makeS15GemvEntry("bm1", "Q2GemvExtBm1", 1, true),
     makeS15GemvEntry("bm2", "Q2GemvExtBm2", 2, false),
