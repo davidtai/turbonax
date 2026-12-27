@@ -180,6 +180,8 @@ pub fn selectMoeCoopIndex(mapped: bool, out_dt: op_contract.DType) ?usize {
 }
 
 fn validateMoeCoopDims(facts: *const op_contract.Facts(MoeCoopArg), spec: MoeCoopSpec) op_contract.Error!op_contract.Need(MoeCoopArg, MoeCoopDims) {
+    // Only the mapped (`rmap != null`) bf16 coop graph is retained; direct (`mapped == false`) is retired.
+    if (!spec.mapped) return error.InvalidShape;
     if (spec.fg != 256) return error.InvalidShape;
     if (spec.k < spec.fg or (spec.k % spec.fg) != 0) return error.InvalidShape;
     if (spec.n < 128 or (spec.n % 128) != 0 or spec.max_tiles == 0 or spec.max_tiles > MAX_GRID_Y or spec.xs_rows == 0) return error.InvalidShape;

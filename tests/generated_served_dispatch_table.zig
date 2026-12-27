@@ -13343,7 +13343,7 @@ pub const ROWS = [_]DispatchRow{
             .{ .kind = .th, .grid = .{ 8192, 2, 1 }, .tg = .{ 128, 1, 1 }, .p01_cnt = 3, .short_cnt = 3, .count = 6, .n_dim = 64, .k_dim = 32 },
         },
         .shape_count_remainder = 0,
-        .v2_graph = null,
+        .v2_graph = "hc_up_mix_prefill_from_h_bn128_swz1",
     },
     .{
         .record_line = 253,
