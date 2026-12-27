@@ -2624,10 +2624,19 @@ fn stampField(stamp: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
-const MICROBENCH_PINNED_FILES = [_]struct { name: []const u8, sha256: [64]u8 }{
-    .{ .name = "core.zig", .sha256 = "248f3f08e2e1f92210fe1c154cc0d8e57716669bac23ec61f6b6637cd3739c1a".* },
-    .{ .name = "gputime.zig", .sha256 = "298b0a49c659761041c9e207cc6bcf299718457aad68cd6301387ab398e18d81".* },
-    .{ .name = "pipeinfo_core.zig", .sha256 = "9ce42f42d19d875032d125f7d18ccced6c8e36ca09931daf948b8064723d1e76".* },
+const MICROBENCH_PINNED_FILES = [_]struct { name: []const u8, sha256s: []const [64]u8 }{
+    // Accepts both `llm-test-infra` `deab0fa3` (#82, +0.25% regression ceiling) and
+    // `6e368ab2` (in-flight gate scripts).
+    .{ .name = "core.zig", .sha256s = &.{
+        "94f79772acc5326c6f9b576890dd4c2deb52d811ab58cbb7ae45cebadb5f3760".*,
+        "248f3f08e2e1f92210fe1c154cc0d8e57716669bac23ec61f6b6637cd3739c1a".*,
+    } },
+    .{ .name = "gputime.zig", .sha256s = &.{
+        "298b0a49c659761041c9e207cc6bcf299718457aad68cd6301387ab398e18d81".*,
+    } },
+    .{ .name = "pipeinfo_core.zig", .sha256s = &.{
+        "9ce42f42d19d875032d125f7d18ccced6c8e36ca09931daf948b8064723d1e76".*,
+    } },
 };
 
 fn microbenchPinRefusal(b: *std.Build, mb_dir: []const u8) ?[]const u8 {
@@ -2640,9 +2649,16 @@ fn microbenchPinRefusal(b: *std.Build, mb_dir: []const u8) ?[]const u8 {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         const got_hex = std.fmt.bytesToHex(digest, .lower);
-        if (!std.mem.eql(u8, &got_hex, &entry.sha256)) {
+        var matched = false;
+        for (entry.sha256s) |expected| {
+            if (std.mem.eql(u8, &got_hex, &expected)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
             return b.fmt("-Dmicrobench={s}: SHA-256 mismatch for {s}: got {s}, expected {s}", .{
-                mb_dir, entry.name, &got_hex, &entry.sha256,
+                mb_dir, entry.name, &got_hex, &entry.sha256s[0],
             });
         }
     }
