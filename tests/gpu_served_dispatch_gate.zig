@@ -272,11 +272,7 @@ fn compileVerbatimV1SumTopkViaCustomKernel(
 
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
 
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -334,11 +330,7 @@ fn compileVerbatimV1ViaCustomKernel(
     // Tying invariant: generated Metal kernel function name MUST match the recorded pipeline name!
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
 
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -392,11 +384,7 @@ fn compileVerbatimV1SwigluRotViaCustomKernel(
 
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
 
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -526,11 +514,7 @@ fn compileVerbatimV1GroupSmallMViaCustomKernel(
     if (inds.shape[0] > 1) {
         try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
     }
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -570,11 +554,7 @@ fn compileVerbatimV1RotRouterGateViaCustomKernel(
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, &inputs, &outputs, &targs);
     errdefer gen.deinit(allocator);
     try std.testing.expectEqualStrings(row.pipeline, gen.fn_name_z);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = desc.math_mode,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, desc.math_mode);
     return .{ .gen = gen, .pso = pso };
 }
 

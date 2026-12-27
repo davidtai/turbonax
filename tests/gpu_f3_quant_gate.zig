@@ -169,11 +169,7 @@ fn compileV1SmallM(
         if (is_block) &.{} else &rf_targs,
     );
     errdefer gen.deinit(allocator);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = .mlx_safe,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, .mlx_safe);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -237,11 +233,7 @@ fn compileV1Quant(
         if (rot_dt != null) &t5 else &t4,
     );
     errdefer gen.deinit(allocator);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = .mlx_safe,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, .mlx_safe);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -279,11 +271,7 @@ fn compileV1Rotate(
     };
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, ins, outs, &targs);
     errdefer gen.deinit(allocator);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = .mlx_safe,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, .mlx_safe);
     return .{ .gen = gen, .pso = pso };
 }
 

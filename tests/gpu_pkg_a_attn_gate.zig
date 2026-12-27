@@ -238,11 +238,7 @@ fn compileV1(
     };
     var gen = try qmlx.custom_kernel.generateSource(allocator, desc, inputs, outputs, targs);
     errdefer gen.deinit(allocator);
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = gen.fn_name_z,
-        .msl_source = gen.source,
-        .math_mode = .mlx_safe,
-    });
+    const pso = try harness.compileRuntimeMsl(ctx, gen.source, gen.fn_name_z, .mlx_safe);
     return .{ .gen = gen, .pso = pso };
 }
 
@@ -1157,7 +1153,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
         // Mutant 3a: lane_partial drops a key -> writes ONLY to poa_m/pma_m/pla_m
         const mp_src = try patchSingleOccurrence(alloc, fusion_gen.attn_lane_partial_d256_bf16_metal_msl, "const float s0 = (base_key + 0 < n0) ? (S[base_i + 0] * p.qs__op_scale) : -INFINITY;", "const float s0 = (base_key + 16 < n0) ? (S[base_i + 0] * p.qs__op_scale) : -INFINITY;");
         defer alloc.free(mp_src);
-        const mp_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_lane_partial_d256_bf16_metal_fn, .msl_source = mp_src, .math_mode = .mlx_safe });
+        const mp_pso = try harness.compileRuntimeMsl(&ctx, mp_src, fusion_gen.attn_lane_partial_d256_bf16_metal_fn, .mlx_safe);
         const pp_base: attn.AttnLanePartialParams = .{
             .gqa = @intCast(plan.gqa), .nq = @intCast(plan.w), .L = @intCast(plan.pt), .nch = @intCast(plan.ca),
             .sga = @intCast(plan.sga), .sg = @intCast(plan.sg), .scale = 1.0 / 16.0,
@@ -1198,7 +1194,7 @@ test "gpu-pkg-a-attn-parity: 3. lane_attn partial+tail+merge (W=1 + chains + tre
             "const int64_t v_sh = k_sh;\n        const int64_t v_ss = TileOps::unpack_i64(p.qs__op_v_ss_lo, p.qs__op_v_ss_hi);\n\n        const short qid = short(lane >> 2);",
         );
         defer alloc.free(mp_vsh_src);
-        const mp_vsh_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_lane_partial_d256_bf16_metal_fn, .msl_source = mp_vsh_src, .math_mode = .mlx_safe });
+        const mp_vsh_pso = try harness.compileRuntimeMsl(&ctx, mp_vsh_src, fusion_gen.attn_lane_partial_d256_bf16_metal_fn, .mlx_safe);
         {
             const m_facts: qs.op_contract.Facts(attn.lane_attn.LanePartialArg) = .init(.{
                 .q = q.facts(), .k = k.facts(), .v = v.facts(), .po = poa_vsh_m.facts(), .pm = pma_m.facts(), .pl = pla_m.facts(),
@@ -2243,7 +2239,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
         }
         const m_v_src = try patchSingleOccurrence(alloc, fusion_gen.attn_int8_vprep_d128_bf16_metal_msl, "*(device char4*)(vi + (size_t)r * (size_t)D + (size_t)lane * 4ul) = char4(rint(x / sc));", "*(device char4*)(vi + (size_t)r * (size_t)D + (size_t)lane * 4ul) = char4(trunc(x / sc));");
         defer alloc.free(m_v_src);
-        const m_v_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_int8_vprep_d128_bf16_metal_fn, .msl_source = m_v_src, .math_mode = .mlx_safe });
+        const m_v_pso = try harness.compileRuntimeMsl(&ctx, m_v_src, fusion_gen.attn_int8_vprep_d128_bf16_metal_fn, .mlx_safe);
         {
             const m_facts: qs.op_contract.Facts(attn.int8_attn.Int8VprepArg) = .init(.{
                 .v = x.facts(), .vm = vm.facts(), .vi = vp_mut_g.view.facts(),
@@ -2299,7 +2295,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
             "const float4 sc = (*(const device float4*)(vm + (size_t)(r / L) * (size_t)D + (size_t)lane * 4ul)) / 127.0f;",
         );
         defer alloc.free(m_v_fl_src);
-        const m_v_fl_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_int8_vprep_d128_bf16_metal_fn, .msl_source = m_v_fl_src, .math_mode = .mlx_safe });
+        const m_v_fl_pso = try harness.compileRuntimeMsl(&ctx, m_v_fl_src, fusion_gen.attn_int8_vprep_d128_bf16_metal_fn, .mlx_safe);
         {
             const m_facts: qs.op_contract.Facts(attn.int8_attn.Int8VprepArg) = .init(.{
                 .v = v_fl.facts(), .vm = vm_fl.facts(), .vi = vp_fl_mut_g.view.facts(),
@@ -2344,7 +2340,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
         }
         const m_f_src = try patchSingleOccurrence(alloc, fusion_gen.attn_flash_int8_d128_bf16_metal_msl, "for (int kb = 0; kb < NB; ++kb)", "for (int kb = 0; kb + 1 < NB; ++kb)");
         defer alloc.free(m_f_src);
-        const m_f_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_flash_int8_d128_bf16_metal_fn, .msl_source = m_f_src, .math_mode = .mlx_safe });
+        const m_f_pso = try harness.compileRuntimeMsl(&ctx, m_f_src, fusion_gen.attn_flash_int8_d128_bf16_metal_fn, .mlx_safe);
         {
             const m_facts: qs.op_contract.Facts(attn.int8_attn.FlashInt8Arg) = .init(.{
                 .qi = qi.facts(), .ki = ki.facts(), .vi = vi.facts(), .qs_buf = qs_b.facts(),
@@ -2402,7 +2398,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
             "const float4 vc = (*(const device float4*)(vm + (size_t)kvh * (size_t)D + (size_t)col)) * inv_l;",
         );
         defer alloc.free(m_f_fl_src);
-        const m_f_fl_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.attn_flash_int8_d128_bf16_metal_fn, .msl_source = m_f_fl_src, .math_mode = .mlx_safe });
+        const m_f_fl_pso = try harness.compileRuntimeMsl(&ctx, m_f_fl_src, fusion_gen.attn_flash_int8_d128_bf16_metal_fn, .mlx_safe);
         {
             const m_facts: qs.op_contract.Facts(attn.int8_attn.FlashInt8Arg) = .init(.{
                 .qi = qi.facts(), .ki = ki.facts(), .vi = vi_fl.facts(), .qs_buf = qs_b.facts(),

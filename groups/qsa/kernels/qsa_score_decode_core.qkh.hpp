@@ -122,7 +122,7 @@ struct QsaScoreDecodeCore {
                 d += simd_shuffle_xor(d, ushort(2));
                 d += simd_shuffle_xor(d, ushort(4));
                 d += simd_shuffle_xor(d, ushort(8));
-                return max(d, 0.0f);
+                return qs_relu_nan_f32(d);
             };
 
             const bool q_vec = (reinterpret_cast<ulong>(q_buf) & 15ul) == 0ul;
@@ -133,6 +133,8 @@ struct QsaScoreDecodeCore {
             device float* out_p = out_buf + ulong(blk);
 
             if (q_vec) {
+                // The ReLU never gives -0.0, so the first head starts each row sum: `0.0f + relu` has the same
+                // bits, and safe math cannot fold that add.
                 if (n_q == 3u) {
                     // Specialized unrolled n_q=3 (L113/L101) fast path: compile-time head strides,
                     // 4 pipelined uint4 loads per row, zero loop overhead.
@@ -140,8 +142,7 @@ struct QsaScoreDecodeCore {
                     const uint4 r0h1 = *reinterpret_cast<const device uint4*>(q_r + 384ul);
                     const uint4 r0h2 = *reinterpret_cast<const device uint4*>(q_r + 768ul);
                     const uint4 r0h3 = *reinterpret_cast<const device uint4*>(q_r + 1152ul);
-                    float s0 = 0.0f;
-                    s0 += reduce_dot_u4(r0h0);
+                    float s0 = reduce_dot_u4(r0h0);
                     s0 += reduce_dot_u4(r0h1);
                     s0 += reduce_dot_u4(r0h2);
                     s0 += reduce_dot_u4(r0h3);
@@ -151,8 +152,7 @@ struct QsaScoreDecodeCore {
                     const uint4 r1h1 = *reinterpret_cast<const device uint4*>(q_r + 512ul);
                     const uint4 r1h2 = *reinterpret_cast<const device uint4*>(q_r + 896ul);
                     const uint4 r1h3 = *reinterpret_cast<const device uint4*>(q_r + 1280ul);
-                    float s1 = 0.0f;
-                    s1 += reduce_dot_u4(r1h0);
+                    float s1 = reduce_dot_u4(r1h0);
                     s1 += reduce_dot_u4(r1h1);
                     s1 += reduce_dot_u4(r1h2);
                     s1 += reduce_dot_u4(r1h3);
@@ -162,8 +162,7 @@ struct QsaScoreDecodeCore {
                     const uint4 r2h1 = *reinterpret_cast<const device uint4*>(q_r + 640ul);
                     const uint4 r2h2 = *reinterpret_cast<const device uint4*>(q_r + 1024ul);
                     const uint4 r2h3 = *reinterpret_cast<const device uint4*>(q_r + 1408ul);
-                    float s2 = 0.0f;
-                    s2 += reduce_dot_u4(r2h0);
+                    float s2 = reduce_dot_u4(r2h0);
                     s2 += reduce_dot_u4(r2h1);
                     s2 += reduce_dot_u4(r2h2);
                     s2 += reduce_dot_u4(r2h3);
@@ -177,8 +176,7 @@ struct QsaScoreDecodeCore {
                         const uint4 q1 = *reinterpret_cast<const device uint4*>(qr_b + 512ul);
                         const uint4 q2 = *reinterpret_cast<const device uint4*>(qr_b + 1024ul);
                         const uint4 q3 = *reinterpret_cast<const device uint4*>(qr_b + 1536ul);
-                        float sr = 0.0f;
-                        sr += reduce_dot_u4(q0);
+                        float sr = reduce_dot_u4(q0);
                         sr += reduce_dot_u4(q1);
                         sr += reduce_dot_u4(q2);
                         sr += reduce_dot_u4(q3);
@@ -190,8 +188,7 @@ struct QsaScoreDecodeCore {
                         const uint4 qr1 = *reinterpret_cast<const device uint4*>(q_r + h_stride);
                         const uint4 qr2 = *reinterpret_cast<const device uint4*>(q_r + h_stride2);
                         const uint4 qr3 = *reinterpret_cast<const device uint4*>(q_r + h_stride3);
-                        float sum_r = 0.0f;
-                        sum_r += reduce_dot_u4(qr0);
+                        float sum_r = reduce_dot_u4(qr0);
                         sum_r += reduce_dot_u4(qr1);
                         sum_r += reduce_dot_u4(qr2);
                         sum_r += reduce_dot_u4(qr3);
@@ -215,7 +212,7 @@ struct QsaScoreDecodeCore {
                         d += simd_shuffle_xor(d, ushort(2));
                         d += simd_shuffle_xor(d, ushort(4));
                         d += simd_shuffle_xor(d, ushort(8));
-                        sum_r += max(d, 0.0f);
+                        sum_r += qs_relu_nan_f32(d);
                     }
                     if (lk == 0u) *out_p = sum_r;
                     q_r += 128ul;
@@ -362,7 +359,7 @@ struct QsaScoreDecodeCore {
                     dh += simd_shuffle_xor(dh, ushort(2));
                     dh += simd_shuffle_xor(dh, ushort(4));
                     dh += simd_shuffle_xor(dh, ushort(8));
-                    total += max(0.0f, dh);
+                    total += qs_relu_nan_f32(dh);
                 };
                 accum_head(q_h0);
                 accum_head(q_h0 + h_stride);
