@@ -4115,6 +4115,7 @@ pub const NONFINITE_ALLOWLIST = [_]nonfinite_lint.AllowlistEntry{
     .{ .rel_path = "groups/qsa/kernels/qsa_bf16_decode_select_core.qkh.hpp", .max_calls = 14, .reason = "Family 4 fixed: 8 int min/clamp + 4 partial softmax max + 2 merge max/simd_max guarded by Z/m_ok" },
     .{ .rel_path = "groups/qsa/kernels/qsa_decode_core.qkh.hpp", .max_calls = 30, .reason = "Family 4 fixed: 12 int min/clamp + 16 partial softmax max + 2 merge max/simd_max guarded by Z/m_ok" },
     .{ .rel_path = "groups/qsa/kernels/qsa_dense_causal_nax_i8_paired_core.qkh.hpp", .max_calls = 40, .reason = "Package D v1-exact port (integer min/max + Family 4 softmax); migrate per kernel-nonfinite" },
+    .{ .rel_path = "groups/qsa/kernels/qsa_dense_sdpa_unified_core.qkh.hpp", .max_calls = 1, .reason = "online softmax max in K-loop (exp(score - new_max) propagates NaN into sum_e and o)" },
     .{ .rel_path = "groups/qsa/kernels/qsa_int8_row_quant_core.qkh.hpp", .max_calls = 17, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_kvprep_core.qkh.hpp", .max_calls = 33, .reason = "Family 6: symmetric INT8 quantizers" },
     .{ .rel_path = "groups/qsa/kernels/qsa_oq4e_attn_decode_core.qkh.hpp", .max_calls = 4, .reason = "existing integer/float max/min; migrate per kernel-nonfinite" },

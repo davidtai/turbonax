@@ -230,7 +230,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("groups/qsa/src/graphs.zig"),
         .target = host_target,
         .optimize = .debug,
-        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_host_mod },
+        },
     });
     const gdn_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/gdn/src/graphs.zig"),
@@ -389,6 +392,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
             .{ .name = "fc_pipeline", .module = fc_pipeline_mod },
+            .{ .name = "quant_decoder_hooks", .module = quant_decoder_hooks_mod },
         },
     });
     const gdn_mod = b.addModule("turbonax_gdn", .{
@@ -2423,6 +2427,29 @@ pub fn build(b: *std.Build) void {
     const run_qsa_decode_tree_parity = b.addRunArtifact(qsa_decode_tree_parity_test);
     run_qsa_decode_tree_parity.has_side_effects = true;
     gpu_qsa_decode_tree_parity_step.dependOn(&run_qsa_decode_tree_parity.step);
+
+    // Unified QSA (Epic qwen4#208 Slice 3b: MergeGate + GateEpi + DenseVerifyCoop + PoolKWithTail + DirectKvPrep) 0-ULP Parity Gate
+    const qsa_unified_parity_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_qsa_unified_parity_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax_qsa", .module = qsa_mod },
+        },
+    });
+    const qsa_unified_parity_test = addStrictTest(b, .{
+        .name = "turbonax-qsa-unified-parity",
+        .root_module = qsa_unified_parity_mod,
+        .filters = &.{"gpu-qsa-unified-parity:"},
+    });
+    const gpu_qsa_unified_compile_step = b.step("gpu-qsa-unified-compile", "Compile unified QSA 0-ULP parity gate without touching GPU");
+    gpu_qsa_unified_compile_step.dependOn(&b.addInstallArtifact(qsa_unified_parity_test, .{}).step);
+
+    const gpu_qsa_unified_parity_step = b.step("gpu-qsa-unified-parity", "Run unified QSA 0-ULP parity and Rule 1 row-invariance gate");
+    const run_qsa_unified_parity = b.addRunArtifact(qsa_unified_parity_test);
+    run_qsa_unified_parity.has_side_effects = true;
+    gpu_qsa_unified_parity_step.dependOn(&run_qsa_unified_parity.step);
 
     // Family 3 Non-Finite Propagation Gate (`QsaPrefillNaxI8PairedCore`)
     const qsa_prefill_nonfinite_mod = b.createModule(.{

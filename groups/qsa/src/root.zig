@@ -19,6 +19,8 @@ pub const oq4e_attn_graphs = @import("oq4e_attn_graphs.zig");
 pub const oq4e_attn_decode = @import("oq4e_attn_decode.zig");
 pub const legacy_qsa_graphs = @import("legacy_qsa_graphs.zig");
 pub const legacy_qsa = @import("legacy_qsa.zig");
+pub const unified_graphs = @import("unified_graphs.zig");
+pub const qsa_unified = @import("qsa_unified.zig");
 
 pub const encodePrepIdxQ = prep.encodePrepIdxQ;
 pub const encodePrepIdxQFc = prep.encodePrepIdxQFc;
@@ -149,6 +151,35 @@ pub const TreeDecodePartsSpec = legacy_qsa.TreeDecodePartsSpec;
 pub const encodeDenseCausalNaxI8Paired = legacy_qsa.encodeDenseCausalNaxI8Paired;
 pub const DenseCausalNaxI8PairedSpec = legacy_qsa.DenseCausalNaxI8PairedSpec;
 
+pub const MAX_SLICED_PROMPT_M = qsa_unified.MAX_SLICED_PROMPT_M;
+pub const OutEpilogueKind = qsa_unified.OutEpilogueKind;
+pub const GateMode = qsa_unified.GateMode;
+pub const PartialSlotLayout = qsa_unified.PartialSlotLayout;
+pub const DecodeMergeGateSpec = qsa_unified.DecodeMergeGateSpec;
+pub const prewarmDecodeMergeGate = qsa_unified.prewarmDecodeMergeGate;
+pub const encodeDecodeMergeGate = qsa_unified.encodeDecodeMergeGate;
+pub const encodeDecodeMergeGateWithPso = qsa_unified.encodeDecodeMergeGateWithPso;
+pub const AttnGateEpilogueSpec = qsa_unified.AttnGateEpilogueSpec;
+pub const prewarmAttnGateEpilogue = qsa_unified.prewarmAttnGateEpilogue;
+pub const encodeAttnGateEpilogue = qsa_unified.encodeAttnGateEpilogue;
+pub const encodeAttnGateEpilogueWithPso = qsa_unified.encodeAttnGateEpilogueWithPso;
+pub const DenseSdpaUnifiedPlan = qsa_unified.DenseSdpaUnifiedPlan;
+pub const DenseSdpaRowRun = qsa_unified.DenseSdpaRowRun;
+pub const DenseSdpaRowSchedule = qsa_unified.DenseSdpaRowSchedule;
+pub const DenseSdpaUnifiedScratch = qsa_unified.DenseSdpaUnifiedScratch;
+pub const DenseSdpaUnifiedSpec = qsa_unified.DenseSdpaUnifiedSpec;
+pub const selectDenseSdpaUnifiedPlan = qsa_unified.selectDenseSdpaUnifiedPlan;
+pub const planDenseSdpaRowRuns = qsa_unified.planDenseSdpaRowRuns;
+pub const prewarmDenseSdpaUnifiedChains = qsa_unified.prewarmDenseSdpaUnifiedChains;
+pub const prewarmDenseSdpaUnifiedCombine = qsa_unified.prewarmDenseSdpaUnifiedCombine;
+pub const encodeDenseSdpaUnified = qsa_unified.encodeDenseSdpaUnified;
+pub const PoolKPrepWithTailSpec = qsa_unified.PoolKPrepWithTailSpec;
+pub const prewarmPoolKPrepWithTail = qsa_unified.prewarmPoolKPrepWithTail;
+pub const encodePoolKPrepWithTail = qsa_unified.encodePoolKPrepWithTail;
+pub const encodePoolKPrepWithTailWithPso = qsa_unified.encodePoolKPrepWithTailWithPso;
+pub const AttnPrepJoinedDirectKvSpec = qsa_unified.AttnPrepJoinedDirectKvSpec;
+pub const encodeAttnPrepJoinedDirectKv = qsa_unified.encodeAttnPrepJoinedDirectKv;
+
 test {
     _ = graphs;
     _ = prep;
@@ -168,4 +199,6 @@ test {
     _ = oq4e_attn_decode;
     _ = legacy_qsa_graphs;
     _ = legacy_qsa;
+    _ = unified_graphs;
+    _ = qsa_unified;
 }
