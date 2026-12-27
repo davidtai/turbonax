@@ -611,7 +611,7 @@ const BASE_GRAPHS = [_]GraphEntry{
     .{ .graph = graph_quant_hint8_rot_generic_bf16 },
     .{ .graph = graph_quant_hint8_rot_generic_f16 },
     .{ .graph = graph_quant_hint8_rot_generic_f32 },
-    .{ .graph = graph_quant_b256_generic_bf16, .unserved_math_mode = "fast" },
+    .{ .graph = graph_quant_b256_generic_bf16 },
     .{ .graph = graph_quant_convert_nvfp4_block_h64 },
     .{ .graph = graph_quant_convert_nvfp4_block_h128 },
     .{ .graph = graph_quant_convert_nvfp4_block_h256 },

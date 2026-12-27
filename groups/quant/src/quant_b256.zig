@@ -114,7 +114,7 @@ pub const QuantB256Spec = struct {
     s: qs.Tensor,
     /// Scheduling core selector.
     variant: QuantB256Variant = .auto,
-    /// Scale floor (`> 0`, finite; default `1e-20` matches served compile-time cores).
+    /// Scale floor (positive and normal; default `1e-20` matches served compile-time cores).
     floor_s: f32 = graphs.FLOOR_S,
 };
 
@@ -165,7 +165,8 @@ fn validateQuantBlockMajorDims(
     facts: *const op_contract.Facts(QuantArg),
     cfg: QuantB256Config,
 ) op_contract.Error!op_contract.Need(QuantArg, QuantDims) {
-    if (!std.math.isFinite(cfg.floor_s) or !(cfg.floor_s > 0.0)) return error.InvalidShape;
+    // `qs_floor_scale_f32` needs a normal floor: a subnormal scale would pass a floor of 0 or a subnormal one.
+    if (!std.math.isNormal(cfg.floor_s) or !(cfg.floor_s > 0.0)) return error.InvalidShape;
     const xf = facts.get(.x) orelse return error.InvalidShape;
     const qf = facts.get(.q) orelse return error.InvalidShape;
     const sf = facts.get(.s) orelse return error.InvalidShape;
@@ -582,7 +583,7 @@ test "quant/quant_b256: single-owner domains (min/max/one-past, served K, generi
         try std.testing.expectEqual(QuantB256Variant.generic, v_auto.dims.resolved_variant);
     }
 
-    // Refuse non-256 K and non-positive/NaN floor_s
+    // Refuse non-256 K and a floor_s that is not a positive normal number
     const bad_k_gen: op_contract.Facts(QuantArg) = .init(.{
         .x = common.makeFakeFacts(&.{ 4, 384 }, .bfloat16, 1),
         .q = common.makeFakeFacts(&.{ 4, 384 }, .int8, 2),
@@ -594,9 +595,11 @@ test "quant/quant_b256: single-owner domains (min/max/one-past, served K, generi
         .q = common.makeFakeFacts(&.{ 4, 256 }, .int8, 2),
         .s = common.makeFakeFacts(&.{ 1, 4 }, .float32, 3),
     });
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &ok_256, .{ .variant = .auto, .floor_s = 0.0 }));
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &ok_256, .{ .variant = .auto, .floor_s = -1e-20 }));
-    try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &ok_256, .{ .variant = .auto, .floor_s = std.math.nan(f32) }));
+    const min_normal = std.math.floatMin(f32);
+    _ = try op_contract.validate(&QUANT_B256_CONTRACT, .metal, &ok_256, .{ .variant = .auto, .floor_s = min_normal });
+    for ([_]f32{ 0.0, -0.0, -1e-20, std.math.floatTrueMin(f32), std.math.nextAfter(f32, min_normal, 0.0), std.math.inf(f32), std.math.nan(f32) }) |bad_floor| {
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_B256_CONTRACT, .metal, &ok_256, .{ .variant = .auto, .floor_s = bad_floor }));
+    }
 
     // SmallM row-major domain: min_m, max_m=64 accepted; max_m+1=65 and unserved K refused
     const sm_k: usize = SMALLM_DOMAIN.allowed_ks[0];

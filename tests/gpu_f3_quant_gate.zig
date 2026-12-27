@@ -132,6 +132,108 @@ fn plantAllNanLane(x: qs.Tensor, row: u32, k: u32, lane: u32) void {
     }
 }
 
+/// Rows of the non-finite test: 0 and 7 stay finite, 1 to 6 get one kind of plant each.
+const NF_ROWS = 8;
+
+/// Plants the kind of row `row` into the 256 values from `col`.
+fn plantNonFinite(x: qs.Tensor, row: u32, k: u32, col: u32) void {
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const base = @as(usize, row) * k + col;
+    switch (row) {
+        1 => setValue(x, base + 37, nan),
+        2 => setValue(x, base + 255, nan),
+        3 => for (0..256) |i| setValue(x, base + i, nan),
+        4 => setValue(x, base, inf),
+        5 => setValue(x, base + 130, -inf),
+        6 => {
+            setValue(x, base + 3, inf);
+            setValue(x, base + 200, -inf);
+        },
+        else => {},
+    }
+}
+
+fn setValue(x: qs.Tensor, at: usize, v: f32) void {
+    switch (x.dtype) {
+        .bfloat16 => x.hostSlice(u16).?[at] = @intCast(@as(u32, @bitCast(v)) >> 16),
+        .float32 => x.hostSlice(f32).?[at] = v,
+        else => unreachable,
+    }
+}
+
+/// Every quantizer: a block (or a row, for row scales) with a NaN gets a NaN scale, one with an Inf a non-finite
+/// scale. All other scales and codes keep the bits of the same call without the plants.
+fn checkNonFinite(ctx: *qs.Context, arena: *qs.Arena) !void {
+    const Scales = enum { block_major, row_major, per_row };
+    const Call = union(enum) { b256: quant.QuantB256Variant, smallm_b256, smallm_rf, i8: quant.f3_rules.Format };
+    const Case = struct { name: []const u8, call: Call, dt: qs.DType = .bfloat16, k: u32, scales: Scales };
+    const cases = [_]Case{
+        .{ .name = "r1 K=2048", .call = .{ .b256 = .r1 }, .k = 2048, .scales = .block_major },
+        .{ .name = "r1 K=1024", .call = .{ .b256 = .r1 }, .k = 1024, .scales = .block_major },
+        .{ .name = "fast K=2048", .call = .{ .b256 = .fast }, .k = 2048, .scales = .block_major },
+        .{ .name = "moe_fast2 K=512", .call = .{ .b256 = .moe_fast2 }, .k = 512, .scales = .block_major },
+        .{ .name = "generic K=512", .call = .{ .b256 = .generic }, .k = 512, .scales = .block_major },
+        .{ .name = "smallm b256 K=2048", .call = .smallm_b256, .k = 2048, .scales = .row_major },
+        .{ .name = "smallm rf K=2304", .call = .smallm_rf, .k = 2304, .scales = .per_row },
+        .{ .name = "h256 b256 f32 K=2048", .call = .{ .i8 = .{ .h = 256, .scale = .block, .b = 256 } }, .dt = .float32, .k = 2048, .scales = .block_major },
+        .{ .name = "h0 b256 bf16 K=512", .call = .{ .i8 = .{ .h = 0, .scale = .block, .b = 256 } }, .k = 512, .scales = .block_major },
+        .{ .name = "h0 b256 f32 K=512", .call = .{ .i8 = .{ .h = 0, .scale = .block, .b = 256 } }, .dt = .float32, .k = 512, .scales = .block_major },
+        .{ .name = "h256 rf bf16 K=5120", .call = .{ .i8 = .{ .h = 256, .scale = .row } }, .k = 5120, .scales = .per_row },
+        .{ .name = "h64 rf f32 K=1152", .call = .{ .i8 = .{ .h = 64, .scale = .row } }, .dt = .float32, .k = 1152, .scales = .per_row },
+        .{ .name = "h0 rf bf16 K=2048", .call = .{ .i8 = .{ .h = 0, .scale = .row } }, .k = 2048, .scales = .per_row },
+    };
+    const m = NF_ROWS;
+    for (cases, 0..) |c, ci| {
+        errdefer std.debug.print("[F3-NONFINITE] {s} FAIL\n", .{c.name});
+        try arena.reset();
+        const nb = if (c.scales == .per_row) 1 else c.k / 256;
+        const s_dims: [2]i32 = switch (c.scales) {
+            .block_major => .{ @intCast(nb), m },
+            .row_major => .{ m, @intCast(nb) },
+            .per_row => .{ m, 1 },
+        };
+        const s_shape = s_dims[0..if (c.scales == .per_row) 1 else 2];
+        // The last 256 values of the row: for a block scale all other blocks of the row must stay as they are.
+        const col = c.k - 256;
+        var q: [2]qs.Tensor = undefined;
+        var s: [2]qs.Tensor = undefined;
+        for (0..2) |planted| {
+            const x = try arena.allocTensor(&.{ m, @intCast(c.k) }, c.dt);
+            fillInput(x, 0x0F17 + ci, 1.5, false, c.k);
+            if (planted == 1) for (0..m) |r| plantNonFinite(x, @intCast(r), c.k, col);
+            q[planted] = (try harness.allocGuardedTensor(arena, &.{ m, @intCast(c.k) }, .int8, planted == 1)).view;
+            s[planted] = (try harness.allocGuardedTensor(arena, s_shape, .float32, planted == 1)).view;
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = switch (c.call) {
+                .b256 => |v| try quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q[planted], .s = s[planted], .variant = v }),
+                .smallm_b256 => try quant.encodeQuantSmallMB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q[planted], .s = s[planted] }),
+                .smallm_rf => try f3.encodeQuantSmallMRf(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q[planted], .s = s[planted] }),
+                .i8 => |f| try f3.encodeQuantI8(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q[planted], .s = s[planted], .format = f }),
+            };
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const clean_s = s[0].hostSlice(f32).?;
+        const got_s = s[1].hostSlice(f32).?;
+        const width: usize = c.k / nb;
+        for (0..m) |r| for (0..nb) |b| {
+            const i = if (c.scales == .block_major) b * m + r else r * nb + b;
+            errdefer std.debug.print("[F3-NONFINITE] row {d} block {d}: scale {e}, without the plant {e}\n", .{ r, b, got_s[i], clean_s[i] });
+            try std.testing.expect(std.math.isFinite(clean_s[i]));
+            if (b == nb - 1 and r >= 1 and r <= 6) {
+                if (r <= 3) try std.testing.expect(std.math.isNan(got_s[i])) else try std.testing.expect(!std.math.isFinite(got_s[i]));
+                continue;
+            }
+            try std.testing.expectEqual(@as(u32, @bitCast(clean_s[i])), @as(u32, @bitCast(got_s[i])));
+            const at = r * c.k + b * width;
+            try std.testing.expectEqualSlices(i8, q[0].hostSlice(i8).?[at..][0..width], q[1].hostSlice(i8).?[at..][0..width]);
+        };
+    }
+    std.debug.print("[F3-NONFINITE] {d} quantizers keep NaN and Inf in the scale PASS\n", .{cases.len});
+}
+
 fn compileV1SmallM(
     allocator: std.mem.Allocator,
     ctx: *qs.Context,
@@ -689,8 +791,8 @@ fn runF3Mutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena
                 .patch = .{
                     .name = "rf_h256_scale_div_126",
                     .site_class = .sign_or_scale,
-                    .needle = "out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);",
-                    .replacement = "out.sv = metal::max(metal::precise::divide(a, 126.0f), floor_s);",
+                    .needle = "out.sv = qs_floor_scale_f32(metal::precise::divide(a, 127.0f), floor_s);",
+                    .replacement = "out.sv = qs_floor_scale_f32(metal::precise::divide(a, 126.0f), floor_s);",
                 },
                 .killed_outputs = &.{ .{ .output_idx = 0, .min_kills = 100 }, .{ .output_idx = 1, .min_kills = 4 } },
                 .min_total_kills = 104,
@@ -733,6 +835,66 @@ fn runF3Mutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Arena
             dispatchMut,
         );
         std.debug.print("[F3-MUTANT 1/2] QuantRowRfCore H=256 K=5120 (2/2 mutants + dual controls) PASS\n", .{});
+
+        // The two places where v1 loses a NaN. The reference is this kernel's own output, which `checkNonFinite`
+        // checks; v1 has no right answer here.
+        for (0..NF_ROWS) |r| plantNonFinite(x, @intCast(r), k, k - 256);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try f3.encodeQuantI8(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q1.view, .s = s1.view, .format = .{ .h = 256, .scale = .row } });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const nan_cases = [_]harness.MutantExpectation{
+            .{
+                .patch = .{
+                    .name = "rf_h256_float_floor_drops_nan",
+                    .site_class = .sign_or_scale,
+                    .needle = "out.sv = qs_floor_scale_f32(metal::precise::divide(a, 127.0f), floor_s);",
+                    .replacement = "out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);",
+                },
+                .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 3 }},
+                .min_total_kills = 3,
+            },
+            .{
+                .patch = .{
+                    .name = "rf_h256_max_drops_nan",
+                    .site_class = .reduction,
+                    .needle = "return metal::max(acc, u);",
+                    .replacement = "return (u > 0x7F800000u) ? acc : metal::max(acc, u);",
+                },
+                .killed_outputs = &.{.{ .output_idx = 1, .min_kills = 3 }},
+                .min_total_kills = 3,
+            },
+        };
+        try harness.runGpuMutantSuite(
+            MutCtx,
+            allocator,
+            ctx,
+            "QuantRowRfCore_H256_NaN",
+            fusion_gen.quant_rf_h256_bf16_metal_fn,
+            fusion_gen.quant_rf_h256_bf16_metal_msl,
+            fusion_gen.quant_rf_h256_bf16_metal_math_mode,
+            &outputs,
+            &nan_cases,
+            .{
+                .x = x,
+                .out0 = q2.view,
+                .out1 = s2.view,
+                .k_dim = k,
+                .m_rows = m,
+                .x_slot = comptime quant.common.bufSlot(root, "x"),
+                .o0_slot = comptime quant.common.bufSlot(root, "q"),
+                .o1_slot = comptime quant.common.bufSlot(root, "s"),
+                .p_slot = comptime quant.common.paramsSlot(root),
+                .grid = .{ m, 1, 1 },
+                .tg = .{ 256, 1, 1 },
+                .is_rot64 = false,
+            },
+            dispatchMut,
+        );
+        std.debug.print("[F3-MUTANT NaN] QuantRowRfCore H=256 K=5120 (2/2 NaN-dropping mutants) PASS\n", .{});
     }
 
     // 2. Hint8RotCore H=64 mutant (`inv_s64` scale at Inkling 2 K=1152)
@@ -855,7 +1017,9 @@ test "gpu-f3-quant-parity: all 23 Option-B quant/rot graphs 0-ULP + tails + f64 
     try checkQuantPair(allocator, &ctx, &arena, "r0_b256_r1_f32_k2048", 17, 2048, 0, 256, 0, .float32, null, 0x20A, true, null);
     try checkQuantPair(allocator, &ctx, &arena, "r0_b256_r1_f32_k16384", 5, 16384, 0, 256, 0, .float32, null, 0x21A, false, null);
 
-    // 2b. All-NaN-lane parity for `r0_b256` (`bf16` & `f32`: proves `max_abs8<true>` starts from 0.0f matching v1)
+    // 2b. Non-finite input: every quantizer keeps it in the scale
+    try checkNonFinite(&ctx, &arena);
+    // v1 gives a NaN block a finite scale: the wrong result that these kernels must not have. Its other blocks match.
     for ([_]qs.DType{ .bfloat16, .float32 }) |dt| {
         try arena.reset();
         const m: u32 = 4;
@@ -879,12 +1043,20 @@ test "gpu-f3-quant-parity: all 23 Option-B quant/rot graphs 0-ULP + tails + f64 
         _ = try f3.encodeQuantI8(ctx.dev, &ctx.pipelines, &enc, .{ .x = x, .q = q2.view, .s = s2.view, .format = .{ .h = 0, .scale = .block, .b = 256 } });
         enc.end();
         _ = try cb.commitAndWait();
-        try harness.verifyAllOutputsExact(&.{
-            .{ .name = "q", .v1 = q1, .v2 = q2 },
-            .{ .name = "s", .v1 = s1, .v2 = s2 },
-        }, if (dt == .bfloat16) "r0_b256_nan_lane_bf16" else "r0_b256_nan_lane_f32");
-        // Entire all-NaN block on row 2 must floor to 1e-20f (not NaN)
-        try std.testing.expectEqual(@as(f32, 1e-20), s2.view.hostSlice(f32).?[2]);
+        const v1_s = s1.view.hostSlice(f32).?;
+        const v2_s = s2.view.hostSlice(f32).?;
+        for (0..2 * m) |i| {
+            const planted = i == 1 or i == 2; // block 0 of rows 1 and 2 (scales are [K / 256, M])
+            if (planted) {
+                try std.testing.expect(std.math.isFinite(v1_s[i]));
+                try std.testing.expect(std.math.isNan(v2_s[i]));
+                continue;
+            }
+            try std.testing.expectEqual(@as(u32, @bitCast(v1_s[i])), @as(u32, @bitCast(v2_s[i])));
+            const row = i % m;
+            const at = row * k + (i / m) * 256;
+            try std.testing.expectEqualSlices(i8, q1.view.hostSlice(i8).?[at..][0..256], q2.view.hostSlice(i8).?[at..][0..256]);
+        }
     }
 
     // 3. General B=0 RF (all 7 new RF graphs, incl. K=16384 for EVERY graph)

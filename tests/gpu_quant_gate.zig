@@ -702,8 +702,8 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
             .p_slot = comptime quant.common.paramsSlot(r1_root),
             .grid = .{ 32, 1, 1 },
             .tg = .{ 256, 1, 1 },
-            .scale_needle = "out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);",
-            .scale_repl = "out.sv = metal::max(metal::precise::divide(a, 126.0f), floor_s);",
+            .scale_needle = "out.sv = qs_floor_scale_f32(metal::precise::divide(a, 127.0f), floor_s);",
+            .scale_repl = "out.sv = qs_floor_scale_f32(metal::precise::divide(a, 126.0f), floor_s);",
         },
         .{
             .label = "[QUANT-MUTANT 3/5] QuantB256FastCore",
@@ -722,8 +722,8 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
             .p_slot = comptime quant.common.paramsSlot(fast_root),
             .grid = .{ 5, 1, 1 },
             .tg = .{ 256, 1, 1 },
-            .scale_needle = "out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);",
-            .scale_repl = "out.sv = metal::max(metal::precise::divide(a, 126.0f), floor_s);",
+            .scale_needle = "out.sv = qs_floor_scale_f32(metal::precise::divide(a, 127.0f), floor_s);",
+            .scale_repl = "out.sv = qs_floor_scale_f32(metal::precise::divide(a, 126.0f), floor_s);",
         },
         .{
             .label = "[QUANT-MUTANT 4/5] QuantSmallMB256Core",
@@ -742,8 +742,8 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
             .p_slot = comptime quant.common.paramsSlot(sm_root),
             .grid = .{ 8, 16, 1 },
             .tg = .{ 32, 1, 1 },
-            .scale_needle = "out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);",
-            .scale_repl = "out.sv = metal::max(metal::precise::divide(a, 126.0f), floor_s);",
+            .scale_needle = "out.sv = qs_floor_scale_f32(metal::precise::divide(a, 127.0f), floor_s);",
+            .scale_repl = "out.sv = qs_floor_scale_f32(metal::precise::divide(a, 126.0f), floor_s);",
         },
         .{
             .label = "[QUANT-MUTANT 5/5] QuantMoeRot256Fast2Core",
@@ -762,8 +762,8 @@ fn runGpuMutants(allocator: std.mem.Allocator, ctx: *qs.Context, arena: *qs.Aren
             .p_slot = comptime quant.common.paramsSlot(moe_root),
             .grid = .{ 2, 2, 1 },
             .tg = .{ 256, 1, 1 },
-            .scale_needle = "const float a = metal::simd_max(::qs_fwht::max_abs8<false>(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;\n            const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 0.0625f);",
-            .scale_repl = "const float a = metal::simd_max(::qs_fwht::max_abs8<false>(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;\n            const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 0.125f);",
+            .scale_needle = "const float a = qs_simd_absmax_f32(::qs_fwht::absmax8_bits(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;\n            const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 0.0625f);",
+            .scale_repl = "const float a = qs_simd_absmax_f32(::qs_fwht::absmax8_bits(v0, v1, v2, v3, v4, v5, v6, v7)) * 0.0625f;\n            const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a, FLOOR_S, 0.125f);",
         },
     };
 

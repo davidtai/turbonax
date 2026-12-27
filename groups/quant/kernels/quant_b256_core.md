@@ -78,11 +78,13 @@ Slot contracts are in `makeMapSlots` in `groups/quant/src/graphs.zig`: row-segme
 
 - Math mode: `mlx_safe` for all served rows (and the default for unserved helper graphs).
 - Each lane handles 8 elements at `col_off = seg * 256 + lane * 8`. Signs come from `tnx_sign_mask8_lut(col_off)` applied as float sign-bit XOR; `fwht256_unscaled` does 3 local butterfly stages and 5 `simd_shuffle_xor` stages with no scaling.
-- `a = metal::simd_max(max_abs8(v0..v7)) * 0.0625f`; `sv = metal::max(metal::precise::divide(a, 127.0f), 1e-20f)`; `inv = metal::precise::divide(0.0625f, sv)`.
+- `a = qs_simd_absmax_f32(absmax8_bits(v0..v7)) * 0.0625f`; `sv = qs_floor_scale_f32(metal::precise::divide(a, 127.0f), 1e-20f)`; `inv = metal::precise::divide(0.0625f, sv)`.
+- Non-finite input: the maximum and the floor are taken on the bits as `uint`, where NaN sorts above Inf and Inf above every finite value. So a block (or a row for `QuantRowRfCore`) with a NaN gets a NaN scale, and one with an Inf gets an Inf or NaN scale. v1 gave such a NaN block the floor. Finite blocks have v1's bits.
+- `floor_s` must be a positive normal number; the contract refuses 0, negative, subnormal and non-finite floors.
 - Codes: `char(metal::clamp(metal::rint(v_i * inv), -127.0f, 127.0f))` for each of the 8 values; scales are the `sv` of that block.
 - `QuantB256FastCore` stores `sv` for its 8 rows through lane `r` (`if (lane == r) sv_lanes = sv`) and writes `n_valid = min(8, m_rows - m_base)` scales from lanes below `n_valid`. `QuantMoeRot256Fast2Core` uses the same 8-rows-per-simdgroup idea with `sgi` choosing the 8-row group and no cross-lane scale gather (lane 0 writes each scale).
 - `QuantSmallMB256Core` uses `simd_max` across the single 32-lane simdgroup; it has no `sgi` component and all lanes compute the same segment.
-- `R1`, `Fast`, `SmallM`, and `MoeRot256Fast2` use `kFoldScale = true` (`fwht256_unscaled` + `a * 0.0625f` + `precise::divide(0.0625f, sv)`), matching `w8a8_quant.metal` and `w8a8_block_f64` 0-ULP. `QuantB256GenericCore` uses `kFoldScale = false` (multiplies by `0.0625f` before `max_abs8` and divides `1.0f / sv`) so extreme runtime `floor_s` values stay exact without subnormal underflow in `0.0625f / sv`.
+- `R1`, `Fast`, `SmallM`, and `MoeRot256Fast2` use `kFoldScale = true` (`fwht256_unscaled` + `a * 0.0625f` + `precise::divide(0.0625f, sv)`), matching `w8a8_quant.metal` and `w8a8_block_f64` 0-ULP. `QuantB256GenericCore` uses `kFoldScale = false` (multiplies by `0.0625f` before `absmax8_bits` and divides `1.0f / sv`) so extreme runtime `floor_s` values stay exact without subnormal underflow in `0.0625f / sv`.
 
 ## Tests
 

@@ -2081,7 +2081,7 @@ test "gpu-qwen4-staging-ports-parity: 12 compiled GPU mutants killed (7 core-mat
         enc.end();
             _ = try cb_enc.commitAndWait();
 
-        const mut_msl = try runMutatedPatch(allocator, fusion_gen.quant_b256_generic_bf16_metal_msl, "out.sv = metal::max(metal::precise::divide(a, 127.0f), floor_s);", "out.sv = metal::max(metal::precise::divide(a, 63.0f), floor_s);");
+        const mut_msl = try runMutatedPatch(allocator, fusion_gen.quant_b256_generic_bf16_metal_msl, "out.sv = qs_floor_scale_f32(metal::precise::divide(a, 127.0f), floor_s);", "out.sv = qs_floor_scale_f32(metal::precise::divide(a, 63.0f), floor_s);");
         defer allocator.free(mut_msl);
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = fusion_gen.quant_b256_generic_bf16_metal_fn, .msl_source = mut_msl, .math_mode = fusion_gen.quant_b256_generic_bf16_metal_math_mode });
         const root = quant.graphs.graph_quant_b256_generic_bf16.single;
