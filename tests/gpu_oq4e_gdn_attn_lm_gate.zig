@@ -2,7 +2,8 @@
 //! Stock MLX 0.33.0 0-ULP parity + negative contract + standard speed gate for the
 //! oQ4e decode KGDAG kernels (`groups/nax_bf16`, `groups/gdn`, `groups/qsa`):
 //!   - `RowExactAffineQmvCore` (Q8-G64 single & group4, Q6-G64 BF16 & F32-direct)
-//!   - `GdnOq4eDecodeStepCore` (single-dispatch conv+L2+decay/beta+F32-state+norm-gate)
+//!   - `GdnOq4eDecodeStepCore` (single-dispatch conv+L2+decay/beta+F32-state+norm-gate), against
+//!     oMLX's step with mlx-serve's decay gate (ref/oq4e_gdn/ORIGIN.txt)
 //!   - `AttnOq4ePrepQkCore` + `AttnOq4eDenseSdpa{Chains,Combine}Core` (Plan 1 & Plan 2)
 
 const std = @import("std");
