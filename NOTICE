@@ -41,6 +41,8 @@ Moved from mlx-serve (MIT), unchanged but for their imports:
     exact mat-vec path (`r1_rps4` single and group4) ports `rq_load`, `rq_qdot`, and `rq_rowdot`
     (per-simdgroup math, MLX `qmv_fast` grid) from `src/kernels/qmm/rowqmv_header.metal` and
     `rowqmv_qmv.metal` (Copyright (c) 2026 David Dalcu, MIT License).
+  * tests/ref/oq4e_gdn/*.metal: the GatedDeltaNet prework and its log1p, unchanged (from
+    src/kernels/gdn/), run by tools/gen_oq4e_gdn_attn_lm_reference.py.
 groups/gemm_gather/ ports the four tests/ref/v1/ entries to kernel graphs.
 
 --------------------------------------------------------------------------------

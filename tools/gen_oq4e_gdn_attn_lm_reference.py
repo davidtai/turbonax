@@ -3,10 +3,16 @@
 """Reference values for the oQ4e GDN, full attention, and LM head decode kernels,
 from oMLX's Qwen4 on stock MLX 0.33.0.
 
-    python -B tools/gen_oq4e_gdn_attn_lm_reference.py <oMLX source tree> tests/data [--attn-only]
+    python -B tools/gen_oq4e_gdn_attn_lm_reference.py <oMLX source tree> tests/data \
+        [--attn-only | --gdn-only] --omlx-commit <sha> --mlx-lm-commit <sha>
+
+The commits are recorded for the GDN reference; --attn-only does not need them.
 
 Writes:
-  - oq4e_decode_gdn.bin     (30-layer GDN block geometry, 1..16 rows, Q8-G64 + F32 state)
+  - oq4e_decode_gdn.bin     (30-layer GDN block geometry, 1..16 rows, Q8-G64 + F32 state);
+                             the served step is oMLX's with mlx-serve's F32 decay gate, so the
+                             reference chains their unchanged kernels
+  - ../ref/oq4e_gdn/ORIGIN.txt (source, commit and hashes of the kernel texts of that chain)
   - oq4e_decode_attn.bin    (10-layer dense full-attn geometry, 1..16 rows:
                              short context past=5 [<32 keys], Plan 1 past=65,
                              1024-key straddle past=1020 [M=8], Plan 2 past=1040;
@@ -17,6 +23,7 @@ Weights and inputs are invented (SplitMix64 PRNG); tests/oq4e_gdn_attn_lm_fixtur
 builds the exact same inputs and verifies the trailing u64 checksum.
 """
 
+import argparse
 import hashlib
 import math
 import sys
@@ -34,6 +41,15 @@ apply_mlx_vlm_qwen4_exp_compat_patch()
 from mlx_vlm.models.qwen4_exp import attn_fused, language as L  # noqa: E402
 from omlx.patches import qwen35_gdn_prework as gdn_pw  # noqa: E402
 from omlx.patches import row_exact_qmv  # noqa: E402
+from mlx_lm.models import gated_delta  # noqa: E402
+
+GDN_REF_DIR = Path(__file__).resolve().parent.parent / "tests/ref/oq4e_gdn"
+MLX_SERVE_COMMIT = "22aff56d1b93977a0e9df19c7b7681f4598f1280"
+# Git blob ids of src/kernels/gdn/<name> at MLX_SERVE_COMMIT.
+MLX_SERVE_BLOBS = {
+    "gdn_prework.metal": "d5a7a442ccd0548ae2afd171cb03a65f40d2da51",
+    "log1p.metal": "3a3b22146cbad33116372f937baef6f3b413ab70",
+}
 
 ROWS = 16
 H = 2048
@@ -111,12 +127,6 @@ def same(a, b):
     return bool((raw(a) == raw(b)).all())
 
 
-def same_f32(a, b):
-    aa = np.array(a.astype(mx.float32)).view(np.uint32)
-    bb = np.array(b.astype(mx.float32)).view(np.uint32)
-    return bool((aa == bb).all())
-
-
 def sha256_bytes(arr):
     return hashlib.sha256(arr.tobytes()).digest()
 
@@ -130,7 +140,8 @@ def checksum(*arrays):
             v = np.array(a).view(np.uint32).reshape(-1).astype(np.uint64)
         else:
             v = raw(a).reshape(-1).astype(np.uint64)
-        total += (v * np.arange(1, v.size + 1, dtype=np.uint64)).sum(dtype=np.uint64)
+        with np.errstate(over="ignore"):  # wraps in u64, as the fixture's checksum does
+            total += (v * np.arange(1, v.size + 1, dtype=np.uint64)).sum(dtype=np.uint64)
     return np.array([total], dtype="<u8").tobytes()
 
 
@@ -174,7 +185,81 @@ def check_bf16_sigmoid_exact():
     print(f"BF16 mx.sigmoid audit (65536 encodings): precise::exp diffs={diff_prec}, metal::exp diffs={diff_fast}")
 
 
-def gen_gdn(out_dir: Path):
+def git_blob(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def write_gdn_origin(omlx_commit, mlx_lm_commit):
+    """Record the kernel texts of the GDN chain in ORIGIN.txt; returns the file's sha256."""
+    for name, blob in MLX_SERVE_BLOBS.items():
+        got = git_blob((GDN_REF_DIR / name).read_bytes())
+        if got != blob:
+            raise SystemExit(f"{name}: git blob {got}, mlx-serve has {blob}")
+    serve = f"ddalcu/mlx-serve {MLX_SERVE_COMMIT} src/kernels/gdn"
+    texts = [
+        (Path(gdn_pw.__file__), f"quicksilver-ai/omlx {omlx_commit} omlx/patches/qwen35_gdn_prework.py", "q, k, v, beta, conv state; gated output"),
+        (GDN_REF_DIR / "gdn_prework.metal", f"{serve}/gdn_prework.metal", "decay gate g"),
+        (GDN_REF_DIR / "log1p.metal", f"{serve}/log1p.metal", "header of gdn_prework.metal"),
+        (Path(gated_delta.__file__), f"ml-explore/mlx-lm {mlx_lm_commit} mlx_lm/models/gated_delta.py", "recurrence"),
+    ]
+    lines = [
+        "# The kernel texts behind tests/data/oq4e_decode_gdn.bin, launched unchanged by",
+        "# tools/gen_oq4e_gdn_attn_lm_reference.py, which writes this file.",
+        f"# MLX {mx.__version__}, {mx.device_info().get('architecture')}",
+        "# sha256  git blob  repository, commit, path  what the chain takes from it",
+    ]
+    for path, origin, use in texts:
+        data = path.read_bytes()
+        lines.append(f"{hashlib.sha256(data).hexdigest()}  {git_blob(data)}  {origin}  {use}")
+    record = ("\n".join(lines) + "\n").encode()
+    (GDN_REF_DIR / "ORIGIN.txt").write_bytes(record)
+    return hashlib.sha256(record).digest()
+
+
+def mlx_serve_gate_kernel():
+    """mlx-serve's prework kernel, bound as gdnPreworkFused binds it (src/sdk/blocks/gdn/decode_fused.zig)."""
+    return mx.fast.metal_kernel(
+        name="mlxserve_gdn_prework2",
+        input_names=["qkv", "conv_state", "conv_w", "q_scale", "k_scale", "b_in", "a_in", "A_log", "dt_bias", "sigtab", "seq", "qk_eps"],
+        output_names=["q_out", "k_out", "v_out", "conv_out", "g_out", "beta_out"],
+        header=(GDN_REF_DIR / "log1p.metal").read_text(),
+        source=(GDN_REF_DIR / "gdn_prework.metal").read_text(),
+    )
+
+
+def mlx_serve_gate(kernel, qkv, conv_state, conv_w, b, a, a_log, dt_bias):
+    """The decay gate g of one row, in the F32 dtype of the recurrent state (mlx-serve's gateDtype)."""
+    q_shape, v_shape, g_shape = (1, 1, GDN_HK, GDN_DK), (1, 1, GDN_HV, GDN_DV), (1, 1, GDN_HV)
+    outputs = kernel(
+        inputs=[
+            qkv,
+            conv_state,
+            conv_w,
+            mx.array(1.0 / GDN_DK, dtype=mx.bfloat16),
+            mx.array(GDN_DK**-0.5, dtype=mx.bfloat16),
+            b,
+            a,
+            a_log,
+            dt_bias,
+            qkv,  # sigtab: not read when TAB is 0
+            mx.array(1, dtype=mx.int32),
+            mx.array(1e-6, dtype=mx.float32),
+        ],
+        template=[
+            ("T", mx.bfloat16), ("GT", mx.float32),
+            ("HK", GDN_HK), ("HV", GDN_HV), ("DK", GDN_DK), ("DV", GDN_DV), ("NKEEP", 3), ("C", GDN_C), ("TAB", 0),
+            ("QSTRIDE", GDN_C), ("QOFF", 0), ("BSTRIDE", GDN_HV), ("BOFF", 0), ("ASTRIDE", GDN_HV), ("AOFF", 0), ("GATE", 1),
+        ],
+        grid=(32, 1, 2 * GDN_HK + GDN_HV),
+        threadgroup=(32, 1, 1),
+        output_shapes=[q_shape, q_shape, v_shape, (1, 3, GDN_C), g_shape, g_shape],
+        output_dtypes=[mx.bfloat16] * 4 + [mx.float32, mx.bfloat16],
+    )
+    return outputs[4]
+
+
+def gen_gdn(out_dir: Path, omlx_commit, mlx_lm_commit):
+    origin_sha = write_gdn_origin(omlx_commit, mlx_lm_commit)
     in_qkv = linear(200, 8, 64, 2.0**-10, GDN_C, H)
     in_z = linear(210, 8, 64, 2.0**-10, GDN_HV * GDN_DV, H)
     in_b = linear(220, 8, 64, 2.0**-10, GDN_HV, H)
@@ -210,9 +295,10 @@ def gen_gdn(out_dir: Path):
     gated_rows = []
     conv_after = {}
     state_after = {}
+    gate_kernel = mlx_serve_gate_kernel()
+    gate_diffs = 0
     for r in range(ROWS):
-        # Reference 3-launch stock path
-        q, k, v, cs_ref, g, beta = gdn_pw.qwen4_decode_prework_fused(
+        q, k, v, cs_ref, g_omlx, beta = gdn_pw.qwen4_decode_prework_fused(
             qkv_ref[r : r + 1][None],
             cs,
             conv_w,
@@ -226,32 +312,13 @@ def gen_gdn(out_dir: Path):
             GDN_DK,
             GDN_DV,
         )
-        y_rec, st_ref = gdn_pw._qwen4_decode_recurrence(q, k, v, g, beta, st)
+        g = mlx_serve_gate(
+            gate_kernel, qkv_ref[r : r + 1][None], cs, conv_w, b_ref[r : r + 1][None], a_ref[r : r + 1][None], a_log, dt_bias
+        )
+        y_rec, st_ref = gated_delta.gated_delta_kernel(q, k, v, g, beta, st, None)
         gated_ref = gdn_pw._qwen4_norm_gate(y_rec, z_ref[r : r + 1][None], norm_w, eps_arr, GDN_HV, GDN_DV)
-
-        # Fused 1-dispatch decode step must match 3-launch stock bit-for-bit
-        cs_f, st_f, gated_f = gdn_pw.qwen4_decode_step_fused(
-            qkv_ref[r : r + 1][None],
-            z_ref[r : r + 1][None],
-            b_ref[r : r + 1][None],
-            a_ref[r : r + 1][None],
-            cs,
-            conv_w,
-            q_scale,
-            a_log,
-            dt_bias,
-            st,
-            norm_w,
-            eps_arr,
-            GDN_HK,
-            GDN_HV,
-            GDN_DK,
-            GDN_DV,
-        )
-        mx.eval(cs_ref, st_ref, gated_ref, cs_f, st_f, gated_f)
-        assert same(cs_ref, cs_f), f"GDN step {r}: conv_out mismatch"
-        assert same_f32(st_ref, st_f), f"GDN step {r}: state_out mismatch"
-        assert same(gated_ref, gated_f), f"GDN step {r}: gated mismatch"
+        mx.eval(cs_ref, st_ref, gated_ref, g, g_omlx)
+        gate_diffs += int((raw_f32(g) != raw_f32(g_omlx)).sum())
 
         cs, st = cs_ref, st_ref
         gated_rows.append(gated_ref.reshape(1, GDN_HV * GDN_DV))
@@ -263,34 +330,13 @@ def gen_gdn(out_dir: Path):
     gated_all = mx.concatenate(gated_rows, axis=0)
     mx.eval(gated_all)
 
-    # Verify multi-row fused verify step matches chained 1-token stock bit-for-bit for every row count
-    ba_ref = mx.concatenate([b_ref, a_ref], axis=-1)
-    for m in (1, 2, 3, 4, 8, 15, 16):
-        cs_v, _, _, st_v, gated_v = gdn_pw.qwen4_verify_step_fused(
-            (qkv_ref[:m][None], z_ref[:m][None], ba_ref[:m][None]),
-            conv_state0,
-            conv_w,
-            q_scale,
-            a_log,
-            dt_bias,
-            state0,
-            norm_w,
-            eps_arr,
-            GDN_HK,
-            GDN_HV,
-            GDN_DK,
-            GDN_DV,
-            history=False,
-        )
-        mx.eval(cs_v, st_v, gated_v)
-        assert same(cs_v, conv_after[m]), f"GDN verify m={m}: conv_out mismatch"
-        assert same_f32(st_v, state_after[m]), f"GDN verify m={m}: state_out mismatch"
-        assert same(gated_v.reshape(m, -1), gated_all[:m]), f"GDN verify m={m}: gated mismatch"
-
     # 3. Exact 1-row out_proj
     out_all = mx.concatenate([out_proj(gated_all[r : r + 1]) for r in range(ROWS)], axis=0)
     mx.eval(out_all)
-    print(f"GDN reference verified 0-ULP (1..16 rows): out std={float(mx.std(out_all.astype(mx.float32))):.4f}")
+    print(
+        f"GDN reference (1..16 rows): g differs from oMLX's in {gate_diffs}/{ROWS * GDN_HV} values, "
+        f"out std={float(mx.std(out_all.astype(mx.float32))):.4f}"
+    )
 
     # Binary layout:
     # - qkv_ref [16, 8192] bf16
@@ -302,6 +348,7 @@ def gen_gdn(out_dir: Path):
     # - for m in (1, 2, 3, 4, 8, 15, 16):
     #     sha256(conv_after[m] u16 LE) [32 B]
     #     sha256(state_after[m] f32 LE) [32 B]
+    # - sha256(tests/ref/oq4e_gdn/ORIGIN.txt) [32 B]
     # - trailing u64 inputs checksum
     chunks = [
         raw(qkv_ref).tobytes(),
@@ -314,6 +361,7 @@ def gen_gdn(out_dir: Path):
     for m in (1, 2, 3, 4, 8, 15, 16):
         chunks.append(sha256_bytes(raw(conv_after[m])))
         chunks.append(sha256_bytes(raw_f32(state_after[m])))
+    chunks.append(origin_sha)
     chunks.append(
         checksum(
             *parts_of(in_qkv),
@@ -530,10 +578,19 @@ if __name__ == "__main__":
     print("MLX", mx.__version__, mx.device_info().get("architecture"))
     out_dir = Path(sys.argv[2])
     out_dir.mkdir(parents=True, exist_ok=True)
-    attn_only = "--attn-only" in sys.argv[3:]
-    if not attn_only:
+    options = argparse.ArgumentParser()
+    only = options.add_mutually_exclusive_group()
+    only.add_argument("--attn-only", action="store_true")
+    only.add_argument("--gdn-only", action="store_true")
+    options.add_argument("--omlx-commit")
+    options.add_argument("--mlx-lm-commit")
+    args = options.parse_args(sys.argv[3:])
+    if not args.attn_only:
+        if not (args.omlx_commit and args.mlx_lm_commit):
+            options.error("the GDN reference needs --omlx-commit and --mlx-lm-commit")
         check_bf16_sigmoid_exact()
-        gen_gdn(out_dir)
-    gen_attn(out_dir)
-    if not attn_only:
+        gen_gdn(out_dir, args.omlx_commit, args.mlx_lm_commit)
+    if not args.gdn_only:
+        gen_attn(out_dir)
+    if not (args.attn_only or args.gdn_only):
         gen_lm_head(out_dir)
