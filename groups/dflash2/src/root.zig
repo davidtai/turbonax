@@ -7,6 +7,7 @@ pub const sampled_select_dispatch = @import("sampled_select_dispatch.zig");
 
 pub const Error = dispatch.Error;
 pub const AttnSplitPlan = dispatch.AttnSplitPlan;
+pub const DEFAULT_ATTN_SPLIT_WANT = dispatch.DEFAULT_ATTN_SPLIT_WANT;
 pub const planAttnSplits = dispatch.planAttnSplits;
 
 pub const dyn_conv_s0_bundle = dispatch.dyn_conv_s0_bundle;
