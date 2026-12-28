@@ -243,8 +243,8 @@ pub fn buildQ8G64FnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
 /// count runs `prewarmQ8G64Fc` for each of these at load.
 pub const Q8G64_KERNEL_ROWS = [_]u32{ 1, 2, 4, 5, 6, 7, 8 };
 
-/// Rows per threadgroup of the kernel that serves `m_rows` (`1..16`).
-fn kernelRowsForM(m_rows: u32) u32 {
+/// Rows per threadgroup of the row-exact kernel that serves `m_rows` (`1..16`).
+pub fn kernelRowsForM(m_rows: u32) u32 {
     return switch (m_rows) {
         1 => 1,
         2 => 2,

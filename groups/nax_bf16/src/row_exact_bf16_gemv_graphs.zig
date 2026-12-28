@@ -207,6 +207,10 @@ const node_r1_rps1 = makeLoader("re_bf16_r1_rps1", "RowExactBf16R1Rps1Loader");
 const node_r1_rps4 = makeLoader("re_bf16_r1_rps4", "RowExactBf16R1Rps4Loader");
 const node_r2_rps4 = makeLoader("re_bf16_r2_rps4", "RowExactBf16R2Rps4Loader");
 const node_r4_rps4 = makeLoader("re_bf16_r4_rps4", "RowExactBf16R4Rps4Loader");
+const node_r5_rps2 = makeLoader("re_bf16_r5_rps2", "RowExactBf16R5Rps2Loader");
+const node_r6_rps2 = makeLoader("re_bf16_r6_rps2", "RowExactBf16R6Rps2Loader");
+const node_r7_rps2 = makeLoader("re_bf16_r7_rps2", "RowExactBf16R7Rps2Loader");
+const node_r8_rps2 = makeLoader("re_bf16_r8_rps2", "RowExactBf16R8Rps2Loader");
 
 pub const graph_bf16_dot1 = makeGraph("nax_bf16_row_exact_bf16_dot1_bf16", &node_dot1, DOT1_SMEM_BYTES);
 pub const graph_bf16_splitk8 = makeGraph("nax_bf16_row_exact_bf16_splitk8_bf16", &node_splitk8, SPLITK8_SMEM_BYTES);
@@ -214,6 +218,10 @@ pub const graph_bf16_r1_rps1 = makeGraph("nax_bf16_row_exact_bf16_r1_rps1_bf16",
 pub const graph_bf16_r1_rps4 = makeGraph("nax_bf16_row_exact_bf16_r1_rps4_bf16", &node_r1_rps4, 0);
 pub const graph_bf16_r2_rps4 = makeGraph("nax_bf16_row_exact_bf16_r2_rps4_bf16", &node_r2_rps4, 0);
 pub const graph_bf16_r4_rps4 = makeGraph("nax_bf16_row_exact_bf16_r4_rps4_bf16", &node_r4_rps4, 0);
+pub const graph_bf16_r5_rps2 = makeGraph("nax_bf16_row_exact_bf16_r5_rps2_bf16", &node_r5_rps2, 0);
+pub const graph_bf16_r6_rps2 = makeGraph("nax_bf16_row_exact_bf16_r6_rps2_bf16", &node_r6_rps2, 0);
+pub const graph_bf16_r7_rps2 = makeGraph("nax_bf16_row_exact_bf16_r7_rps2_bf16", &node_r7_rps2, 0);
+pub const graph_bf16_r8_rps2 = makeGraph("nax_bf16_row_exact_bf16_r8_rps2_bf16", &node_r8_rps2, 0);
 
 pub const ALL_GRAPHS = [_]tree.Graph{
     graph_bf16_dot1,
@@ -222,4 +230,8 @@ pub const ALL_GRAPHS = [_]tree.Graph{
     graph_bf16_r1_rps4,
     graph_bf16_r2_rps4,
     graph_bf16_r4_rps4,
+    graph_bf16_r5_rps2,
+    graph_bf16_r6_rps2,
+    graph_bf16_r7_rps2,
+    graph_bf16_r8_rps2,
 };

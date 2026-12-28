@@ -183,13 +183,25 @@ test "gpu-oq4e-verify-parity: MoE router & shared-gate BF16 GEMV 0-ULP M=1..8 ==
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try qs_ops.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, firstRows(x_all, m), w_nk, firstRows(y_batch_old, m), splitk_sc, true, .mlx);
-        _ = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
+        const res = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
             .x_in = firstRows(x_all, m),
             .w_nk = w_nk,
             .y_out = firstRows(y_batch_new, m),
         });
+        try std.testing.expectEqual(@as(u32, 1), res.grid[1]);
+        // An odd N leaves the last simdgroup with one column.
+        const y_odd = try arena.allocTensor(&.{ @intCast(m), N - 1 }, .bfloat16);
+        _ = try nax_bf16.encodeRowExactBf16Gemv(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = firstRows(x_all, m),
+            .w_nk = firstRows(w_nk, N - 1),
+            .y_out = y_odd,
+        });
         enc.end();
         _ = try cb.commitAndWait();
+        for (0..m) |r| {
+            const got = y_odd.hostSlice(u16).?[r * (N - 1) ..][0 .. N - 1];
+            try std.testing.expectEqual(@as(usize, 0), diffCountU16(got, y_ref_stock_m1[r * N ..][0 .. N - 1]));
+        }
 
         const od = diffSummaryU16(y_batch_old.hostSlice(u16).?[0 .. m * N], y_ref_stock_m1[0 .. m * N]);
         const nd = diffSummaryU16(y_batch_new.hostSlice(u16).?[0 .. m * N], y_ref_stock_m1[0 .. m * N]);
