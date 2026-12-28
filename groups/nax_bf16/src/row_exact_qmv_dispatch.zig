@@ -239,22 +239,33 @@ pub fn buildQ8G64FnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
     return fc;
 }
 
-/// The row counts of the single Q8-G64 kernels. A model that calls `encodeQ8G64Fc` with any row
-/// count runs `prewarmQ8G64Fc` for each of these at load.
-pub const Q8G64_KERNEL_ROWS = [_]u32{ 1, 2, 4, 5, 6, 7, 8 };
+pub const RowFamily = enum { q8_single, q8_group4, q6_single, bf16 };
 
-/// Rows per threadgroup of the row-exact kernel that serves `m_rows` (`1..16`).
-pub fn kernelRowsForM(m_rows: u32) u32 {
+/// Rows per threadgroup of the row-exact kernel that serves `m_rows` (`1..16`): the faster form in
+/// paired timing on an M5 Ultra with weights larger than the cache. Kernels of 5 rows and more read
+/// each weight once per pass but own 2 columns instead of 4, so two full passes of 4 rows beat one
+/// of 8, except for the LM head (Q6), which is limited by memory. Row counts without a time use 4.
+pub fn kernelRowsForM(family: RowFamily, m_rows: u32) u32 {
     return switch (m_rows) {
-        1 => 1,
-        2 => 2,
-        3, 4 => 4,
-        5, 9, 10 => 5,
-        6, 11, 12 => 6,
-        7, 13, 14 => 7,
-        else => 8,
+        1, 2, 5, 6 => m_rows,
+        3 => if (family == .q6_single) 3 else 4,
+        7 => if (family == .bf16) 4 else 7,
+        8 => if (family == .q6_single) 8 else 4,
+        9 => if (family == .q6_single or family == .q8_group4) 5 else 4,
+        else => 4,
     };
 }
+
+/// The row counts of the single Q8-G64 kernels. A model that calls `encodeQ8G64Fc` with any row
+/// count runs `prewarmQ8G64Fc` for each of these at load.
+pub const Q8G64_KERNEL_ROWS = blk: {
+    var rows: []const u32 = &.{};
+    for (1..17) |m| {
+        const r = kernelRowsForM(.q8_single, m);
+        if (std.mem.indexOfScalar(u32, rows, r) == null) rows = rows ++ &[_]u32{r};
+    }
+    break :blk rows[0..rows.len].*;
+};
 
 /// Pre-compiles and caches the `(n_dim, k_dim)`-specialized single Q8-G64 Metal pipeline for
 /// `m_rows` at model load so `encodeQ8G64Fc` binds via `requireAndBindSpecialized` with zero
@@ -270,7 +281,7 @@ pub fn prewarmQ8G64Fc(
     if (m_rows == 0 or m_rows > 16 or n_dim == 0 or k_dim == 0 or (k_dim % 256) != 0 or k_dim > (1 << 27)) {
         return error.UnsupportedShape;
     }
-    const bundle: qs.KernelBundle = switch (kernelRowsForM(m_rows)) {
+    const bundle: qs.KernelBundle = switch (kernelRowsForM(.q8_single, m_rows)) {
         1 => .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_msl,
@@ -362,7 +373,7 @@ fn encodeQ8G64Impl(
         .y_out = spec.y_out.facts(),
     });
     const v = try op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &facts, {});
-    return switch (kernelRowsForM(v.dims.m)) {
+    return switch (kernelRowsForM(.q8_single, v.dims.m)) {
         1 => launchSingle(rq.graph_q8_g64_r1_rps1_bf16.single, 1, 1, require_fc, .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_msl,
@@ -438,37 +449,37 @@ pub fn encodeQ6G64(
         .y_out = spec.y_out.facts(),
     });
     const v = try op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &facts, {});
-    const m = v.dims.m;
+    const rows = kernelRowsForM(.q6_single, v.dims.m);
     if (v.dims.f32_out) {
-        if (m == 1) {
+        if (rows == 1) {
             return launchSingle(rq.graph_q6_g64_r1_rps4_f32.single, 1, 4, false, .{
                 .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r1_rps4_f32_metal_fn,
                 .msl_source = gen.nax_bf16_row_exact_q6_g64_r1_rps4_f32_metal_msl,
                 .math_mode = gen.nax_bf16_row_exact_q6_g64_r1_rps4_f32_metal_math_mode,
             }, dev, cache, enc, v, spec);
         }
-        if (m == 2) {
+        if (rows == 2) {
             return launchSingle(rq.graph_q6_g64_r2_rps4_f32.single, 2, 4, false, .{
                 .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_fn,
                 .msl_source = gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_msl,
                 .math_mode = gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_math_mode,
             }, dev, cache, enc, v, spec);
         }
-        if (m == 3) {
+        if (rows == 3) {
             return launchSingle(rq.graph_q6_g64_r3_rps4_f32.single, 3, 4, false, .{
                 .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_fn,
                 .msl_source = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_msl,
                 .math_mode = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_math_mode,
             }, dev, cache, enc, v, spec);
         }
-        if (m == 4) {
+        if (rows == 4) {
             return launchSingle(rq.graph_q6_g64_r4_rps4_f32.single, 4, 4, false, .{
                 .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_fn,
                 .msl_source = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_msl,
                 .math_mode = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_math_mode,
             }, dev, cache, enc, v, spec);
         }
-        return switch (kernelRowsForM(m)) {
+        return switch (rows) {
             5 => launchSingle(rq.graph_q6_g64_r5_rps2_f32.single, 5, 2, false, .{
                 .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r5_rps2_f32_metal_fn,
                 .msl_source = gen.nax_bf16_row_exact_q6_g64_r5_rps2_f32_metal_msl,
@@ -491,35 +502,35 @@ pub fn encodeQ6G64(
             }, dev, cache, enc, v, spec),
         };
     }
-    if (m == 1) {
+    if (rows == 1) {
         return launchSingle(rq.graph_q6_g64_r1_rps4_bf16.single, 1, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    if (m == 2) {
+    if (rows == 2) {
         return launchSingle(rq.graph_q6_g64_r2_rps4_bf16.single, 2, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    if (m == 3) {
+    if (rows == 3) {
         return launchSingle(rq.graph_q6_g64_r3_rps4_bf16.single, 3, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    if (m == 4) {
+    if (rows == 4) {
         return launchSingle(rq.graph_q6_g64_r4_rps4_bf16.single, 4, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    return switch (kernelRowsForM(m)) {
+    return switch (rows) {
         5 => launchSingle(rq.graph_q6_g64_r5_rps2_bf16.single, 5, 2, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r5_rps2_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r5_rps2_bf16_metal_msl,
@@ -822,7 +833,12 @@ fn encodeGroup4Q8G64Impl(
             .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    return switch (kernelRowsForM(m)) {
+    return switch (kernelRowsForM(.q8_group4, m)) {
+        4 => launchGroup4(rq.graph_group4_q8_g64_r4_rps4_bf16.single, 4, 4, false, .{
+            .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
         5 => launchGroup4(rq.graph_group4_q8_g64_r5_rps2_bf16.single, 5, 2, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r5_rps2_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r5_rps2_bf16_metal_msl,
@@ -889,12 +905,19 @@ fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize, 
     };
 }
 
-test "row_exact_qmv: 1 to 8 rows take one weight pass, 9 to 16 take two, all with a listed kernel" {
-    for (1..17) |m| {
-        const rows = kernelRowsForM(@intCast(m));
-        try std.testing.expect(std.mem.indexOfScalar(u32, &Q8G64_KERNEL_ROWS, rows) != null);
-        try std.testing.expectEqual(@as(u32, if (m <= 8) 1 else 2), ceilDiv(@intCast(m), rows));
+test "row_exact_qmv: kernel rows of every family for 1 to 16 rows, and the Q8 list that a model prepares" {
+    const want = std.EnumArray(RowFamily, [16]u32).init(.{
+        .q8_single = .{ 1, 2, 4, 4, 5, 6, 7, 4, 4, 4, 4, 4, 4, 4, 4, 4 },
+        .q8_group4 = .{ 1, 2, 4, 4, 5, 6, 7, 4, 5, 4, 4, 4, 4, 4, 4, 4 },
+        .q6_single = .{ 1, 2, 3, 4, 5, 6, 7, 8, 5, 4, 4, 4, 4, 4, 4, 4 },
+        .bf16 = .{ 1, 2, 4, 4, 5, 6, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4 },
+    });
+    for (std.enums.values(RowFamily)) |family| {
+        for (want.get(family), 1..) |rows, m| {
+            try std.testing.expectEqual(rows, kernelRowsForM(family, @intCast(m)));
+        }
     }
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 4, 5, 6, 7 }, &Q8G64_KERNEL_ROWS);
 }
 
 test "row_exact_qmv: fail-closed byte_offset alignment validation" {

@@ -236,7 +236,7 @@ pub fn encodeRowExactBf16Gemv(
     //   - `N > 1 && K < 16 * N`: exact `bm4_bn1` reduction:
     //       * `M == 1 && N <= 512` (8B-aligned `x_in`/`w_nk`): `R1Rps1` (1 SG, 32 threads,
     //         `grid = (N, 1, 1)` -> 256 TGs for `N = 256` MoE router).
-    //       * Otherwise: `R{1,2,4}Rps4` for `M <= 4`, `R{5..8}Rps2` above (2 SGs, 64 threads).
+    //       * Otherwise: the kernel of `kernelRowsForM(.bf16, M)` (2 SGs, 64 threads).
     if (v.dims.n == 1) {
         return launchDot1(dev, cache, enc, v, spec);
     }
@@ -260,7 +260,7 @@ pub fn encodeRowExactBf16Gemv(
             .math_mode = gen.nax_bf16_row_exact_bf16_r2_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    return switch (kernelRowsForM(v.dims.m)) {
+    return switch (kernelRowsForM(.bf16, v.dims.m)) {
         4 => launch(rg.graph_bf16_r4_rps4.single, 4, 4, .{
             .fn_name_z = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_msl,
