@@ -28,7 +28,7 @@ const v1_hint4l_moe_src = @embedFile("ref/v1/hint4l/moe.metal");
 const v1_hint4l_moe_zig = @embedFile("ref/v1/hint4l/moe.zig");
 const v1_hint4l_lut_src = @embedFile("ref/v1/hint4l/lut.metal");
 const v1_hint8_moe_fused_src = @embedFile("ref/v1/w8a8/hint8_moe_fused.metal");
-const v1_mpp_src =@embedFile("v1_mpp_metal");
+const v1_mpp_src = @embedFile("v1_mpp_metal");
 const v1_sign_lut = @import("v1_sign_lut");
 
 const ServedMathModes = struct {
