@@ -59,10 +59,12 @@ static_assert(QS_QUANT_MAX_DECODE_VERIFY_M == 8u, "Rule 2: HcUnified cores stric
 //   - slot 0: `tnx_fc_hc_unified_rows`    (L1: rows_per_tg in 1..8; L2 HINT8: m_rows in 1..8)
 //   - slot 1: `tnx_fc_hc_unified_row_par` (L1 HINT8: 0 => grid=(132,1,1), 1 => grid=(M,132,1))
 //   - slot 2: `tnx_fc_hc_unified_rps`     (L1 q8g64: 1 => weight-hoist M=1..2, 2 => RPS=2 M=3, 4 => RPS=4 M=4..8)
+//   - slot 3: `tnx_fc_hc_unified_no`      (L2 q8g64: NO in {32, 64, 128} => k_passes in {1, 2, 4}, TG=256, 4736 B SMEM)
 // When undefined (e.g. unspecialized AIR verification), cores fall back safely without runtime div/rem.
 constant int tnx_fc_hc_unified_rows    [[function_constant(0)]];
 constant int tnx_fc_hc_unified_row_par [[function_constant(1)]];
 constant int tnx_fc_hc_unified_rps     [[function_constant(2)]];
+constant int tnx_fc_hc_unified_no      [[function_constant(3)]];
 #endif
 
 namespace qs_hooks {
@@ -1655,26 +1657,35 @@ struct HcL2UnifiedCore {
 
         if constexpr (Decoder::kQuant == ::qs_hooks::QS_HC_L2_AFFINE_Q8G64) {
             // ── oQ4e Affine Q8-G64 right-sized `q[32 * 33]` path (`4736 B` SMEM, `TG = 256`, 0-ULP exact) ──
-            // Grid: `(1, 256, M)`, TG: `(256, 1, 1)` (8 warps, 0 idle threads in prepActs, 1 hidden col / warp,
-            // 4-way parallel stream loads, single unspecialized pipeline across all M = 1..16).
+            // Single-owner `l2Schedule(.q8g64, M)` selects `NO in {32, 64, 128}` (`k_passes = NO / 32`):
+            //   - `NO = 32`  (`k_passes = 1`, `grid=(1, 256, M)`): M = 1, 2, 4, 5, 7, 8
+            //   - `NO = 64`  (`k_passes = 2`, `grid=(1, 128, M)`): M = 3 (`384` TGs, 2x `prepActs` reuse)
+            //   - `NO = 128` (`k_passes = 4`, `grid=(1,  64, M)`): M = 6 (`384` TGs, 4x `prepActs` reuse)
+            // Each warp owns 1 hidden col per pass (`4` streams) in its exclusive `q_warp[4 * 33]` slice
+            // (`4736 B` SMEM across all `NO`), syncing only via warp-local `simdgroup_barrier` (1 TG barrier total).
             constexpr uint HC = uint(TNX_HC_COUNT);
             constexpr uint R = uint(TNX_HC_N_DOWN);
             const uint tg_y = QS_BLOCK_IDX_Y();
             const uint r = QS_BLOCK_IDX_Z();
             if (r >= params.qs__op_m_rows) return;
 
+            const uint k_no = is_function_constant_defined(tnx_fc_hc_unified_no)
+                ? uint(tnx_fc_hc_unified_no)
+                : 32u;
+            const uint k_passes = k_no >> 5u;
+
             const uint sgid = QS_HW_WARP_ID();
             const uint lane = QS_HW_LANE_ID();
             const uint tid = (sgid << 5u) + lane;
-            const uint h0 = tg_y << 3u;
+            const uint h0 = tg_y * (k_no >> 2u);
             const float inv_hc = params.qs__op_inv_hc;
 
             threadgroup bfloat* acts = reinterpret_cast<threadgroup bfloat*>(smem_raw);
             threadgroup float* q = reinterpret_cast<threadgroup float*>(smem_raw + 512u);
 
-            // Epilogue warp prefetches normed elements before Barrier 1.
-            const float xnv = (tid < 32u)
-                ? Decoder::loadXnAt(b, r, ((tid & 3u) << 11u) + h0 + (tid >> 2u))
+            // Pass-0 epilogue lanes prefetch normed elements before Barrier 1.
+            const float xnv0 = (lane < 4u)
+                ? Decoder::loadXnAt(b, r, (lane << 11u) + h0 + sgid)
                 : 0.0f;
 
             {
@@ -1692,33 +1703,44 @@ struct HcL2UnifiedCore {
             }
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            {
-                const uint c = lane;
-                const uint gq = c >> 3u;
-                const uint4 xw = *reinterpret_cast<const threadgroup uint4*>(acts + (c << 3u));
-                const metal::vec<bfloat, 4> b0 = as_type<metal::vec<bfloat, 4>>(xw.xy);
-                const metal::vec<bfloat, 4> b1 = as_type<metal::vec<bfloat, 4>>(xw.zw);
-                const float4 x0 = float4(float(b0[0]), float(b0[1]), float(b0[2]), float(b0[3]));
-                const float4 x1 = float4(float(b1[0]), float(b1[1]), float(b1[2]), float(b1[3]));
-                float sum = 0.0f;
-                sum += x0.x; sum += x0.y; sum += x0.z; sum += x0.w;
-                sum += x1.x; sum += x1.y; sum += x1.z; sum += x1.w;
-                Decoder::dot4StreamsToQ(b, h0 + sgid, c, gq, x0, x1, sum, q + (sgid << 2u) * 33u);
-            }
-            metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            const uint c = lane;
+            const uint gq = c >> 3u;
+            const uint4 xw = *reinterpret_cast<const threadgroup uint4*>(acts + (c << 3u));
+            const metal::vec<bfloat, 4> b0 = as_type<metal::vec<bfloat, 4>>(xw.xy);
+            const metal::vec<bfloat, 4> b1 = as_type<metal::vec<bfloat, 4>>(xw.zw);
+            const float4 x0 = float4(float(b0[0]), float(b0[1]), float(b0[2]), float(b0[3]));
+            const float4 x1 = float4(float(b1[0]), float(b1[1]), float(b1[2]), float(b1[3]));
+            float sum = 0.0f;
+            sum += x0.x; sum += x0.y; sum += x0.z; sum += x0.w;
+            sum += x1.x; sum += x1.y; sum += x1.z; sum += x1.w;
+            threadgroup float* q_warp = q + (sgid << 2u) * 33u;
 
-            if (tid >= 32u) return;
-            const threadgroup float* qp = q + tid * 33u;
-            float acc = 0.0f;
-            #pragma clang loop unroll(full)
-            for (uint c_i = 0u; c_i < 32u; ++c_i) {
-                acc += qp[c_i];
+            for (uint p = 0u; p < k_passes; ++p) {
+                const uint h = h0 + (p << 3u) + sgid;
+                const float xnv = (p == 0u)
+                    ? xnv0
+                    : ((lane < 4u) ? Decoder::loadXnAt(b, r, (lane << 11u) + h) : 0.0f);
+                Decoder::dot4StreamsToQ(b, h, c, gq, x0, x1, sum, q_warp);
+                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+                float v = 0.0f;
+                if (lane < 4u) {
+                    const threadgroup float* qp = q_warp + lane * 33u;
+                    float acc = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (uint c_i = 0u; c_i < 32u; ++c_i) {
+                        acc += qp[c_i];
+                    }
+                    const float gate = 1.0f / (1.0f + metal::exp(-acc));
+                    v = gate * xnv;
+                }
+                v += metal::simd_shuffle_down(v, ushort(1));
+                v += metal::simd_shuffle_down(v, ushort(2));
+                if (lane == 0u) Store::storeMixed(b, r, h, bfloat(v * 0.25f));
+                if (p + 1u < k_passes) {
+                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                }
             }
-            const float gate = 1.0f / (1.0f + metal::exp(-acc));
-            float v = gate * xnv;
-            v += metal::simd_shuffle_down(v, ushort(1));
-            v += metal::simd_shuffle_down(v, ushort(2));
-            if ((tid & 3u) == 0u) Store::storeMixed(b, r, h0 + (tid >> 2u), bfloat(v * 0.25f));
             if constexpr (Decoder::kWithInj) {
                 if (inj_thread) Store::storeInj(b, r, tid, injv);
             }

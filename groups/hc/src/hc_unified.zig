@@ -156,6 +156,7 @@ pub fn l1Schedule(quant: HcQuant, with_inj: bool, m_rows: u32) L1Schedule {
 }
 
 pub const L2Schedule = struct {
+    no: u32,
     grid: [3]u32,
     tg: [3]u32,
     smem_bytes: u32,
@@ -168,14 +169,27 @@ pub const L2Schedule = struct {
 pub fn l2Schedule(quant: HcQuant, m_rows: u32) L2Schedule {
     switch (quant) {
         .hint8 => return .{
+            .no = 0,
             .grid = .{ ugraphs.L2_ID_TGS, 1, 1 },
             .tg = .{ TG_THREADS, 1, 1 },
             .smem_bytes = ugraphs.L2_ID_SMEM_BYTES,
         },
-        .q8g64 => return .{
-            .grid = .{ 1, ugraphs.L2_AFFINE_TGS_PER_ROW, m_rows },
-            .tg = .{ TG_THREADS, 1, 1 },
-            .smem_bytes = ugraphs.L2_AFFINE_SMEM_BYTES,
+        .q8g64 => {
+            // Single owner for dispatch, prewarm, and FC specialization across M = 1..8:
+            //   - M = 3: NO = 64  (`384` TGs, 2x `prepActs` reuse, 4736 B SMEM, TG=256)
+            //   - M = 6: NO = 128 (`384` TGs, 4x `prepActs` reuse, 4736 B SMEM, TG=256)
+            //   - M in {1,2,4,5,7,8}: NO = 32 (`256*M` TGs, 4736 B SMEM, TG=256)
+            const no: u32 = switch (m_rows) {
+                3 => 64,
+                6 => 128,
+                else => 32,
+            };
+            return .{
+                .no = no,
+                .grid = .{ 1, SUPPORTED_K / no, m_rows },
+                .tg = .{ TG_THREADS, 1, 1 },
+                .smem_bytes = ugraphs.L2_AFFINE_SMEM_BYTES,
+            };
         },
     }
 }
@@ -194,10 +208,11 @@ pub fn buildL1FnConstants(quant: HcQuant, m_rows: u32) DispatchError!qs.FnConsta
 
 pub fn buildL2FnConstants(quant: HcQuant, m_rows: u32) DispatchError!qs.FnConstants {
     if (m_rows == 0 or m_rows > MAX_KERNEL_M_ROWS) return error.InvalidShape;
+    const sched = l2Schedule(quant, m_rows);
     var fc: qs.FnConstants = .none;
     switch (quant) {
         .hint8 => try fc.putInt32(ugraphs.FC_SLOT_ROWS, @intCast(m_rows)),
-        .q8g64 => {},
+        .q8g64 => try fc.putInt32(ugraphs.FC_SLOT_NO, @intCast(sched.no)),
     }
     return fc;
 }
@@ -1516,5 +1531,25 @@ test "hc_unified TG floor: unified_tgs >= main_tgs across every (pack, stage, M 
                 try std.testing.expect(uni_l2_tgs >= main_l2_tgs);
             }
         }
+    }
+}
+
+test "hc_unified L2 q8g64 single-owner NO schedule pins M=1..8 and FC_SLOT_NO" {
+    const exp_no = [_]u32{ 32, 32, 64, 32, 32, 128, 32, 32 };
+    for (exp_no, 0..) |want_no, idx| {
+        const m: u32 = @intCast(idx + 1);
+        const sched = l2Schedule(.q8g64, m);
+        try std.testing.expectEqual(want_no, sched.no);
+        try std.testing.expectEqual([3]u32{ 1, SUPPORTED_K / want_no, m }, sched.grid);
+        try std.testing.expectEqual([3]u32{ TG_THREADS, 1, 1 }, sched.tg);
+        try std.testing.expectEqual(ugraphs.L2_AFFINE_SMEM_BYTES, sched.smem_bytes);
+
+        const fc = try buildL2FnConstants(.q8g64, m);
+        var exp_fc: qs.FnConstants = .none;
+        try exp_fc.putInt32(ugraphs.FC_SLOT_NO, @intCast(want_no));
+        try std.testing.expectEqual(
+            qs.PipelineCache.hashFnConstants(&exp_fc),
+            qs.PipelineCache.hashFnConstants(&fc),
+        );
     }
 }

@@ -33,11 +33,10 @@ pub const L1_HINT_TGS: u32 = 132;
 pub const L1_AFFINE_NOINJ_TGS: u32 = 128;
 pub const L1_AFFINE_INJ_TGS: u32 = 132;
 pub const L2_ID_TGS: u32 = 128;
-pub const L2_AFFINE_TGS_PER_ROW: u32 = SUPPORTED_K / 32; // 256 (8 hidden cols x 4 streams per TG)
 
 pub const L1_SMEM_BYTES: u32 = 4160; // red[16] f32 (64 B) + stage[2048] bf16 (4096 B)
 pub const L2_ID_SMEM_BYTES: u32 = 4096; // act_tg[8 * 256] bf16 (ZERO qw SMEM for HINT8!)
-pub const L2_AFFINE_SMEM_BYTES: u32 = 512 + 32 * 33 * 4; // 4736 (acts[256] bf16 + q[32 * 33] f32; 3.7x smaller than 17408 B)
+pub const L2_AFFINE_SMEM_BYTES: u32 = 512 + 32 * 33 * 4; // 4736 (acts[256] bf16 + q[32 * 33] f32; reused across k_passes=NO/32)
 
 pub const AFFINE_GROUP_SIZE: u32 = 64;
 pub const AFFINE_PACK_FACTOR: u32 = 4;
@@ -46,6 +45,7 @@ pub const AFFINE_PARTS_COLS: u32 = SUPPORTED_N_DOWN + SUPPORTED_HC; // 260
 pub const FC_SLOT_ROWS: u32 = 0;
 pub const FC_SLOT_ROW_PAR: u32 = 1;
 pub const FC_SLOT_RPS: u32 = 2;
+pub const FC_SLOT_NO: u32 = 3;
 
 pub const GraphEntry = struct {
     graph: tree.Graph,

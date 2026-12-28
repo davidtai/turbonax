@@ -44,7 +44,7 @@ Static Metal function constants (`fc_pipeline`):
 - Slot 0 `tnx_fc_hc_unified_rows` (L1 `rows_per_tg` or L2 HINT8 `m_rows` in `1..8`)
 - Slot 1 `tnx_fc_hc_unified_row_par` (L1 HINT8: `0` -> `(132,1,1)` for `M <= 4`, `1` -> `(M,132,1)` for `M = 5..8`)
 - Slot 2 `tnx_fc_hc_unified_rps` (L1 Q8G64: `1` for `M <= 2`, `2` for `M = 3`, `4` for `M = 4..8`)
-- L2 Q8G64 uses an unspecialized single pipeline (`FnConstants.none`) across all `M = 1..16`.
+- Slot 3 `tnx_fc_hc_unified_no` (L2 Q8G64: `64` for `M = 3`, `128` for `M = 6`, `32` for `M in {1,2,4,5,7,8}`; `k_passes = NO / 32`)
 
 ## Dispatch
 
@@ -52,7 +52,7 @@ Static Metal function constants (`fc_pipeline`):
 - L1 HINT8: TG `(256,1,1)`, grid `(132,1,1)` (`M <= 4`) or `(M,132,1)` (`M = 5..8`), SMEM `4160 B`.
 - L1 Q8G64: TG `(256,1,1)`, grid `(128 or 132, 1, 1)` (`M <= 2`) or `(1, 4 * (256 / (8 * rps) + inj), M)` (`M = 3..8`), SMEM `4160 B`.
 - L2 HINT8: TG `(256,1,1)`, grid `(128,1,1)`, SMEM `4096 B` (zero `qw` SMEM via `u2v` shuffle).
-- L2 Q8G64: TG `(256,1,1)`, grid `(1, 256, M)`, SMEM `4736 B` (right-sized `q[32 * 33]`, 1 hidden col / warp, 4-way parallel stream loads).
+- L2 Q8G64: TG `(256,1,1)`, grid `(1, 8192 / NO, M)`, SMEM `4736 B` (right-sized `q[32 * 33]` reused across `NO / 32` passes via warp-local `simdgroup_barrier`, 1 hidden col / warp / pass, 4-way parallel stream loads).
 - For `M = 9..16`, the outer dispatcher chunks into `<= 8`-row slices reusing the `1..8` pipelines.
 
 ## Exactness and limits

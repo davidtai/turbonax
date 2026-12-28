@@ -2140,8 +2140,8 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
         },
         .{
             .name = "l2_q8g64_wrong_mixed_scale",
-            .needle = "if ((tid & 3u) == 0u) Store::storeMixed(b, r, h0 + (tid >> 2u), bfloat(v * 0.25f));",
-            .replacement = "if ((tid & 3u) == 0u) Store::storeMixed(b, r, h0 + (tid >> 2u), bfloat(v * 0.5f));",
+            .needle = "if (lane == 0u) Store::storeMixed(b, r, h, bfloat(v * 0.25f));",
+            .replacement = "if (lane == 0u) Store::storeMixed(b, r, h, bfloat(v * 0.5f));",
             .expect_killed_mask = 0b0001, // mixed
             .expect_unchanged_mask = 0b0010, // inj
         },
@@ -2150,9 +2150,11 @@ test "gpu-hc-unified-parity: compiled GPU shader mutants across HINT8 and oQ4e (
     const l2_suites = [_]L2Suite{
         .{ .quant = .hint8, .m = 4, .mutants = &l2_hint8_mutants },  // pre-barrier n4 prefetch (k_rows<=4)
         .{ .quant = .hint8, .m = 8, .mutants = &l2_hint8_mutants },  // on-demand n4 (k_rows>4)
-        .{ .quant = .q8g64, .m = 1, .mutants = &l2_q8_mutants },      // M=1 single pipeline
-        .{ .quant = .q8g64, .m = 4, .mutants = &l2_q8_mutants },      // M=4 single pipeline
-        .{ .quant = .q8g64, .m = 8, .mutants = &l2_q8_mutants, .check_n4 = false }, // M=8 single pipeline
+        .{ .quant = .q8g64, .m = 1, .mutants = &l2_q8_mutants },      // NO=32 (k_passes=1)
+        .{ .quant = .q8g64, .m = 3, .mutants = &l2_q8_mutants, .check_n4 = false }, // NO=64 (k_passes=2)
+        .{ .quant = .q8g64, .m = 4, .mutants = &l2_q8_mutants },      // NO=32 (k_passes=1)
+        .{ .quant = .q8g64, .m = 6, .mutants = &l2_q8_mutants, .check_n4 = false }, // NO=128 (k_passes=4)
+        .{ .quant = .q8g64, .m = 8, .mutants = &l2_q8_mutants, .check_n4 = false }, // NO=32 (k_passes=1)
     };
 
     var total_l2_kills: usize = 0;
