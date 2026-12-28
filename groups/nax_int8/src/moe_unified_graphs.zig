@@ -55,7 +55,8 @@ pub const S2_HINT4L_DECODE_COLS_PER_TG: u32 = 8;
 pub const S2_OQ4E_TG: u32 = 320;
 pub const S2_OQ4E_COLS_PER_TG: u32 = 2;
 
-pub const SMEM_DECODE_S1_HINT: u32 = 0;
+pub const SMEM_DECODE_S1_HINT8: u32 = 0;
+pub const SMEM_DECODE_S1_HINT4L: u32 = 1024;
 pub const SMEM_DECODE_S1_OQ4E: u32 = 0;
 pub const SMEM_MID_FWHT: u32 = 0;
 pub const SMEM_DECODE_S2_HINT8: u32 = 64;
@@ -848,7 +849,7 @@ pub const graph_decode_s1_hint8 = makeUnifiedS1Graph(
     "MoeHint8SharedDecoder",
     &OPS_SHARED_S1_I8,
     .fwht256_rot_bf16,
-    SMEM_DECODE_S1_HINT,
+    SMEM_DECODE_S1_HINT8,
 );
 pub const graph_decode_s1_hint4l = makeUnifiedS1Graph(
     "nax_int8_moe_unified_decode_s1_hint4l_bf16",
@@ -857,7 +858,7 @@ pub const graph_decode_s1_hint4l = makeUnifiedS1Graph(
     "MoeHint4lSharedI8Decoder",
     &OPS_SHARED_S1_I8,
     .fwht256_rot_bf16,
-    SMEM_DECODE_S1_HINT,
+    SMEM_DECODE_S1_HINT4L,
 );
 pub const graph_decode_s1_oq4e = makeUnifiedS1Graph(
     "nax_int8_moe_unified_decode_s1_oq4e_bf16",
@@ -877,7 +878,7 @@ pub const graph_decode_s1_router_hint8 = makeUnifiedS1FusedRouterGraph(
     &OPS_SHARED_S1_I8,
     "MoeS1RouterHintPrologue",
     .fwht256_rot_bf16,
-    SMEM_DECODE_S1_HINT,
+    SMEM_DECODE_S1_HINT8,
 );
 pub const graph_decode_s1_router_hint4l = makeUnifiedS1FusedRouterGraph(
     "nax_int8_moe_unified_decode_s1_router_hint4l_bf16",
@@ -887,7 +888,7 @@ pub const graph_decode_s1_router_hint4l = makeUnifiedS1FusedRouterGraph(
     &OPS_SHARED_S1_I8,
     "MoeS1RouterHintPrologue",
     .fwht256_rot_bf16,
-    SMEM_DECODE_S1_HINT,
+    SMEM_DECODE_S1_HINT4L,
 );
 pub const graph_decode_s1_router_oq4e = makeUnifiedS1FusedRouterGraph(
     "nax_int8_moe_unified_decode_s1_router_oq4e_bf16",

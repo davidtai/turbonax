@@ -890,7 +890,11 @@ fn s1Geometry(pack: Pack, dims: MoeUnifiedS1Dims) struct {
         .hint8 => g.S1_HINT8_TG,
         .oq4e => g.S1_OQ4E_TG,
     };
-    const smem: u32 = if (pack == .oq4e) g.SMEM_DECODE_S1_OQ4E else g.SMEM_DECODE_S1_HINT;
+    const smem: u32 = switch (pack) {
+        .hint8 => g.SMEM_DECODE_S1_HINT8,
+        .hint4l => g.SMEM_DECODE_S1_HINT4L,
+        .oq4e => g.SMEM_DECODE_S1_OQ4E,
+    };
     if (pack != .oq4e) {
         // Form 2 (`HINT8` & `HINT4L`, `M = 1..16`): adjacent-row 3D grid `(M, n_blocks, TOPK + 1)`.
         return .{
@@ -2531,20 +2535,28 @@ test "nax_int8/moe_unified: SMEM < 16 KiB, Form-2 TG geometry (M=1..16), and FC 
     const inter: u32 = 512;
     const ns: u32 = 512;
 
-    // 1. SMEM < 16 KiB across ALL 7 surviving unified MoE graphs.
+    // 1. SMEM < 16 KiB across ALL 10 unified MoE graphs; HINT4L S1 stages 1 KiB LUT while HINT8/oQ4e stay 0 B.
     for (g.GRAPHS) |entry| {
         const smem = entry.graph.single.map.smem_bytes;
         try std.testing.expect(smem < 16384);
     }
+    try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_hint8.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 1024), g.graph_decode_s1_hint4l.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_oq4e.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_router_hint8.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 1024), g.graph_decode_s1_router_hint4l.single.map.smem_bytes);
+    try std.testing.expectEqual(@as(u32, 0), g.graph_decode_s1_router_oq4e.single.map.smem_bytes);
 
     // 2. Form-2 Stage-1 & Stage-2 geometry and FC lengths across M = 1..16.
     var m: u32 = 1;
     while (m <= VERIFY_DISPATCH_MAX_M) : (m += 1) {
         const h4_s1 = s1Geometry(.hint4l, .{ .pack = .hint4l, .mode = .form2_m1_16, .m_rows = m, .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256 });
         try std.testing.expectEqual([3]u32{ m, 256, 9 }, h4_s1.grid);
+        try std.testing.expectEqual(@as(u32, 1024), h4_s1.smem);
 
         const h8_s1 = s1Geometry(.hint8, .{ .pack = .hint8, .mode = .form2_m1_16, .m_rows = m, .k_dim = 2048, .inter = inter, .ns = ns, .e_dim = 256 });
         try std.testing.expectEqual([3]u32{ m, 64, 9 }, h8_s1.grid);
+        try std.testing.expectEqual(@as(u32, 0), h8_s1.smem);
 
         const h4_s2 = s2Geometry(.hint4l, .{ .pack = .hint4l, .mode = .form2_m1_16, .m_rows = m, .h_dim = h_dim, .inter = inter, .ns = ns, .e_dim = 256 });
         try std.testing.expectEqual([3]u32{ m, 256, 1 }, h4_s2.grid);
