@@ -1065,28 +1065,25 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
 
 fn fillNearCancelX(dst: []u16, k_dim: usize) void {
     // Near-canceling activations:
-    // - Inside each 8-element lane chunk: x[0]=+16, x[1]=-16 (with w[0]=w[1]=250 -> +4000 - 4000 = 0),
-    //   and x[2..7] = ±2^-13 (below the 2^-11 ULP of 4000 so reversing xt0..xt7 -> xt7..xt0 changes rounding).
-    // - Second half of K (k >= k_dim/2) cancels the first half on odd chunks with slight perturbation.
-    const pos16 = f32ToBf16(16.0);
-    const neg16 = f32ToBf16(-16.0);
-    const tiny_pos = f32ToBf16(1.0 / 8192.0); // 2^-13
-    const tiny_neg = f32ToBf16(-1.0 / 8192.0);
+    // - Inside each 8-element lane chunk: x[0]=+1024, x[1]=-1024 (with w[0]=w[1]=250 -> +256000 - 256000 = 0,
+    //   ULP(256000) = 2^-6 = 0.015625), and x[2..7] = +2^-12 (sum of 6 * (1..5) * 2^-12 <= 0.0073 < 0.5 * ULP).
+    //   Forward order (0..7) cancels +-256000 first and preserves the residual; reverse order (7..0) adds
+    //   the residual into -256000 where it rounds away to 0.0 -> massive BF16 divergence.
+    // - Second half of K (k >= k_dim/2) flips sign on every 4th chunk for cross-block cancellation too.
+    const pos1024 = f32ToBf16(1024.0);
+    const neg1024 = f32ToBf16(-1024.0);
+    const tiny_pos = f32ToBf16(1.0 / 4096.0); // 2^-12
+    const tiny_neg = f32ToBf16(-1.0 / 4096.0);
     const half_k = k_dim / 2;
     var chunk: usize = 0;
     while (chunk * 8 < k_dim) : (chunk += 1) {
         const base = chunk * 8;
         const second_half = base >= half_k;
-        const flip = second_half and ((chunk & 1) == 1);
-        dst[base + 0] = if (flip) neg16 else pos16;
-        dst[base + 1] = if (flip) pos16 else neg16;
+        const flip = second_half and ((chunk & 3) == 1);
+        dst[base + 0] = if (flip) neg1024 else pos1024;
+        dst[base + 1] = if (flip) pos1024 else neg1024;
         for (2..8) |j| {
-            const odd_lane = ((chunk + j) & 1) == 1;
-            const use_neg = if (flip) !odd_lane else odd_lane;
-            dst[base + j] = if (use_neg) tiny_neg else tiny_pos;
-        }
-        if (second_half and ((chunk & 7) == 0)) {
-            dst[base + 2] = tiny_pos;
+            dst[base + j] = if (flip) tiny_neg else tiny_pos;
         }
     }
 }
@@ -1101,14 +1098,14 @@ fn fillNearCancelW(dst: []u32, n_dim: usize, k_dim: usize, seed: u64) void {
             state ^= state >> 12;
             state ^= state << 25;
             state ^= state >> 27;
-            // Bytes 0,1 = 250 so xt0*w0 + xt1*w1 = +4000 - 4000 = 0 in forward order;
-            // Bytes 2..7 = row/chunk-varying odd values in [1..15] for small non-zero residual.
-            const b2: u32 = @intCast(((state >> 0) & 7) * 2 + 1);
-            const b3: u32 = @intCast(((state >> 3) & 7) * 2 + 1);
-            const b4: u32 = @intCast(((state >> 6) & 7) * 2 + 1);
-            const b5: u32 = @intCast(((state >> 9) & 7) * 2 + 1);
-            const b6: u32 = @intCast(((state >> 12) & 7) * 2 + 1);
-            const b7: u32 = @intCast(((state >> 15) & 7) * 2 + 1);
+            // Bytes 0,1 = 250 so xt0*w0 + xt1*w1 = +256000 - 256000 = 0 in forward order;
+            // Bytes 2..7 in [1..4] so 6 * avg(2.5) * 2^-12 = 0.00366 < 0.5 * ULP(256000).
+            const b2: u32 = @intCast(((state >> 0) & 3) + 1);
+            const b3: u32 = @intCast(((state >> 2) & 3) + 1);
+            const b4: u32 = @intCast(((state >> 4) & 3) + 1);
+            const b5: u32 = @intCast(((state >> 6) & 3) + 1);
+            const b6: u32 = @intCast(((state >> 8) & 3) + 1);
+            const b7: u32 = @intCast(((state >> 10) & 3) + 1);
             dst[row_base + c + 0] = 250 | (250 << 8) | (b2 << 16) | (b3 << 24);
             dst[row_base + c + 1] = b4 | (b5 << 8) | (b6 << 16) | (b7 << 24);
         }
@@ -1148,6 +1145,24 @@ fn validateMutantRps4(
         }),
     };
 }
+
+const R1_RPS4_ORIG_BUNDLE: qs.KernelBundle = blk: {
+    for (nax_bf16.row_exact_qmv.allServedBundles()) |b| {
+        if (std.mem.endsWith(u8, std.mem.sliceTo(b.fn_name_z, 0), "row_exact_q8_g64_r1_rps4_bf16")) {
+            break :blk b;
+        }
+    }
+    @compileError("missing row_exact_q8_g64_r1_rps4_bf16 bundle");
+};
+
+const MUTANT_RO_BF16: qs.op_contract.ArgContract(MutantRps4Route) = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
+const MUTANT_RO_U32: qs.op_contract.ArgContract(MutantRps4Route) = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
+const MUTANT_WO_BF16: qs.op_contract.ArgContract(MutantRps4Route) = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
+const MUTANT_RPS4_CONTRACT: qs.op_contract.OpContract(MutantRps4Arg, MutantRps4Route, void, MutantRps4Dims) = .{
+    .args = .init(.{ .x_in = MUTANT_RO_BF16, .w_q = MUTANT_RO_U32, .scales = MUTANT_RO_BF16, .biases = MUTANT_RO_BF16, .y_out = MUTANT_WO_BF16 }),
+    .kernels = .init(.{ .metal = &.{R1_RPS4_ORIG_BUNDLE.fn_name_z} }),
+    .dims = validateMutantRps4,
+};
 
 test "gpu-fn-const-parity: r1_rps4 M=1 0-ULP vs stock MLX affine_qmv_fast on all 4 served shapes (near-canceling) + value mutant" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
@@ -1227,14 +1242,7 @@ test "gpu-fn-const-parity: r1_rps4 M=1 0-ULP vs stock MLX affine_qmv_fast on all
         // Self-proving value mutant on 9856x2048: reversing xt0..xt7 -> xt7..xt0 in msv_rq_qdot8
         // MUST turn the parity check RED against stock MLX affine_qmv_fast.
         if (sh.n == 9856) {
-            const orig_bundle = comptime blk: {
-                for (nax_bf16.row_exact_qmv.allServedBundles()) |b| {
-                    if (std.mem.endsWith(u8, std.mem.sliceTo(b.fn_name_z, 0), "row_exact_q8_g64_r1_rps4_bf16")) {
-                        break :blk b;
-                    }
-                }
-                @compileError("missing row_exact_q8_g64_r1_rps4_bf16 bundle");
-            };
+            const orig_bundle = R1_RPS4_ORIG_BUNDLE;
             const fwd_needle =
                 "        accum += xt0 * w[0];\n" ++
                 "        accum += xt1 * w[1];\n" ++
@@ -1272,14 +1280,6 @@ test "gpu-fn-const-parity: r1_rps4 M=1 0-ULP vs stock MLX affine_qmv_fast on all
 
             const root = nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r1_rps4_bf16.single;
             const abi = comptime fusion.params.deriveRootAbiLayout(root, .metal);
-            const ro_bf16: qs.op_contract.ArgContract(MutantRps4Route) = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
-            const ro_u32: qs.op_contract.ArgContract(MutantRps4Route) = .{ .role = .buffer_ro, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
-            const wo_bf16: qs.op_contract.ArgContract(MutantRps4Route) = .{ .role = .buffer_wo, .required = true, .rank = qs.op_contract.Rank.exact(2), .dtypes = qs.op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
-            const mut_contract: qs.op_contract.OpContract(MutantRps4Arg, MutantRps4Route, void, MutantRps4Dims) = .{
-                .args = .init(.{ .x_in = ro_bf16, .w_q = ro_u32, .scales = ro_bf16, .biases = ro_bf16, .y_out = wo_bf16 }),
-                .kernels = .init(.{ .metal = &.{orig_bundle.fn_name_z} }),
-                .dims = validateMutantRps4,
-            };
             const mf: qs.op_contract.Facts(MutantRps4Arg) = .init(.{
                 .x_in = x.facts(),
                 .w_q = wq.facts(),
@@ -1287,7 +1287,7 @@ test "gpu-fn-const-parity: r1_rps4 M=1 0-ULP vs stock MLX affine_qmv_fast on all
                 .biases = bi.facts(),
                 .y_out = y_mut.facts(),
             });
-            const mv = try qs.op_contract.validate(&mut_contract, .metal, &mf, {});
+            const mv = try qs.op_contract.validate(&MUTANT_RPS4_CONTRACT, .metal, &mf, {});
             const mp: nax_bf16.row_exact_qmv.RowExactSingleParams = .{ .m_dim = 1, .n_dim = sh.n, .k_dim = K };
             {
                 var cb = try ctx.beginCommandBuffer(false);
