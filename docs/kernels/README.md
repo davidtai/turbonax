@@ -4,7 +4,7 @@
 
 Start with the operation below. Each family guide explains the algorithm, shapes and checks. The source tables pair the Zig dispatch code with its Metal implementation. They cover the files in digests.txt (`src/digests.txt` on `v1.0.0`), including headers and shared fragments, and name the kernel group of a family that has left `src/`. Several files can form one launch, and one file can supply many kernels.
 
-A `.metal` file without a link is v1 and on tag `v1.0.0`. The column "On `main`" names the functions that do its work now. They cover the forms that are served, not every mode of the v1 file.
+A `.metal` file without a link is v1 and on tag `v1.0.0`. The column "On `main`" names the main functions that do its work now. It is not a complete list, and not every mode of a v1 file has a function on `main`.
 
 ## Table of contents
 
@@ -71,7 +71,7 @@ Follow a pair from token order into expert order and back. The reduction must ap
 | Kernel source | Responsibility | On `main` |
 |---|---|---|
 | `hint8_moe.metal`, [`bf16_moe_decode_gemv_core.qkh.hpp`](../../groups/nax_bf16/kernels/bf16_moe_decode_gemv_core.qkh.hpp) | Execute grouped expert projections with int8 or bf16 banks. | [f5a_dispatch.zig](../../groups/nax_int8/src/f5a_dispatch.zig): `encodeMoeCoop`, `encodeMoeGemv` |
-| `hint8_moe_fused.metal` | Route tokens, schedule tiles, project gate/up, transform activations, project down and reduce. See [fused MoE modes](modes.md#hint8-expert-pipeline). | [`groups/nax_int8`](../../groups/nax_int8/src/root.zig): `encodeMoeRotRouterGate`, `encodeMoeRouteTilesB256`, `encodeMoeCoopStage1DirectB256`, `encodeMoeCoopStage2Det5B256`, `encodeMoeDetI32FinDet5SharedBf16`, `encodeSwigluRot`, `encodeSumTopkSharedInv` |
+| `hint8_moe_fused.metal` | Route tokens, schedule tiles, project gate/up, transform activations, project down and reduce. See [fused MoE modes](modes.md#hint8-expert-pipeline). | [`groups/nax_int8`](../../groups/nax_int8/src/root.zig). Decode and verify: `encodeMoeRotRouterGate`, `encodeMoeUnifiedDecodeS1`, `encodeMoeUnifiedDecodeS2`, `encodeMoeUnifiedVerify`, `encodeSwigluRot`, `encodeSumTopkSharedInv`. Prompt: `encodeMoeRouterTopkGatePrefillI8`, `encodeMoeRouteTilesB256`, `encodeMoeCoopStage1DirectB256`, `encodeMoeDenseStage1SwigluQuantB256`, `encodeMoeCoopStage2Det5B256`, `encodeMoeDetI32FinDet5SharedBf16` |
 
 ## Packed lookup-table experts
 
@@ -82,7 +82,7 @@ Read the selector width from the format before choosing a decoder. The source di
 | Metal source | Responsibility | On `main` |
 |---|---|---|
 | `lut.metal` | Map packed nibbles and group selectors to signed codes. Constant and threadgroup lookup helpers have different address spaces. | [`hint4l_lut_g16.qkh.hpp`](../../groups/nax_int8/kernels/hint4l_lut_g16.qkh.hpp), [`hint4l_lut_g16_pair.qkh.hpp`](../../groups/nax_int8/kernels/hint4l_lut_g16_pair.qkh.hpp) |
-| `moe.metal` | Unpack a bank or decode weights during projection. See [HINT4 modes](modes.md#hint4-expert-pipeline) for paired tiles, hot experts and the direct int8 path. | [`groups/nax_int8`](../../groups/nax_int8/src/root.zig): `encodeMoeGroupSmallMHybrid`, `encodeHint4lMoeColdS1`, `encodeHint4lMoeColdS2`, `encodeHint4lMoeHotS1`, `encodeHint4lMoeHotS2`, `encodeMoeCoopStage1Hint4lB256`, `encodeMoeCoopStage2Det5Hint4lB256` |
+| `moe.metal` | Unpack a bank or decode weights during projection. See [HINT4 modes](modes.md#hint4-expert-pipeline) for paired tiles, hot experts and the direct int8 path. | [`groups/nax_int8`](../../groups/nax_int8/src/root.zig). Decode and verify: `encodeMoeUnifiedDecodeS1`, `encodeMoeUnifiedDecodeS2`, `encodeMoeUnifiedVerify`. Small batches with hot experts: `encodeMoeGroupSmallMHybrid`, `encodeHint4lMoeColdS1`, `encodeHint4lMoeColdS2`, `encodeHint4lMoeHotS1`, `encodeHint4lMoeHotS2`. Prompt: `encodeMoeCoopStage1Hint4lB256`, `encodeMoeCoopStage2Det5Hint4lB256` |
 
 ## Qwen4 layer operations
 
@@ -93,7 +93,7 @@ Identify the state being updated before choosing between prompt processing, one-
 | Metal source | Responsibility | On `main` |
 |---|---|---|
 | `hc.metal` | Mix residual streams and form inputs for the next projection. A deferred write can be consumed at the next site. | [`groups/hc`](../../groups/hc/src/root.zig): `encodeHcL1Unified`, `encodeHcL2Unified`, `encodeHcPrefillDown`, `encodeHcSiluQuantRfPart`, `encodeHcUpMixPrefillFromH` |
-| `epilogue.metal` | Combine gates, normalization, rotary or Hadamard transforms and quantization. Verify paths also produce state for subsequent commits. | [`groups/gdn`](../../groups/gdn/src/root.zig): `encodeNormGateUnifiedBf16`, `encodeNormGateUnifiedRot`, `encodeNormGateUnifiedQuant`, `encodeRotAndAb`, `encodeDecodeReplay`. Attention gates: [`groups/qsa`](../../groups/qsa/src/root.zig), `encodeAttnGateEpilogue`, `encodeAttnGateMulQuantPrefill` |
+| `epilogue.metal` | Combine gates, normalization, rotary or Hadamard transforms and quantization. Verify paths also produce state for subsequent commits. | GDN steps: [`groups/gdn`](../../groups/gdn/src/root.zig), `encodeStepSplit4Decode`, `encodeStepSplit4VerifyLinear`, `encodeStepSplit4VerifyTree`, `encodeOq4eDecodeStep`, `encodeDecodeReplay`. Gates and inputs: `encodeNormGateUnifiedBf16`, `encodeNormGateUnifiedRot`, `encodeNormGateUnifiedQuant`, `encodeRotAndAb`. Attention gates: [`groups/qsa`](../../groups/qsa/src/root.zig), `encodeAttnGateEpilogue`, `encodeAttnGateMulQuantPrefill` |
 | `gdn_chunk.metal` | Prepare chunk-local WY factors, propagate state between chunks and produce prompt outputs. | [`groups/gdn`](../../groups/gdn/src/root.zig): `encodeWyPrepV6`, `encodeWyStateOutV6Dv8`, `encodeGdnChunk` |
 | `ple.metal` | Gate per-layer embeddings, apply dilated convolution and maintain history across calls. See [Qwen4 modes](modes.md#qwen4-layer-operations). | [`groups/hc`](../../groups/hc/src/root.zig): `encodePleGateNormJoined`, `encodePleDilatedConvAdd`, `encodePleGateNormConvAddV2`, `encodePleCommitBatch` |
 
@@ -105,7 +105,7 @@ Choose by KV representation, causal or tree semantics and whether all keys or on
 
 | Kernel source | Responsibility |
 |---|---|
-| `qsa.metal`, [`attn_score_hooks.qkh.hpp`](../../groups/attn/kernels/attn_score_hooks.qkh.hpp) | Score pooled keys, select blocks and attend over the selected history. See [QSA modes](modes.md#query-sparse-attention). On `main`: [`groups/qsa`](../../groups/qsa/src/root.zig), `encodeScoreI8`, `encodeScoreDecode`, `encodeSelectAuto`, `encodePrefillNaxI8Paired`, `encodeDecodeParts`, `encodeDecodeMergeGate`. |
+| `qsa.metal`, [`attn_score_hooks.qkh.hpp`](../../groups/attn/kernels/attn_score_hooks.qkh.hpp) | Score pooled keys, select blocks and attend over the selected history. See [QSA modes](modes.md#query-sparse-attention). On `main`: [`groups/qsa`](../../groups/qsa/src/root.zig), `encodeScoreI8`, `encodeScoreDecode`, `encodeSelectAuto`, `encodeKvPrep256`, `encodePrefillNaxI8Paired`, `encodeDecodeParts`, `encodeDecodeMergeGate`. |
 | [`attn_dense_nax_core.qkh.hpp`](../../groups/attn/kernels/attn_dense_nax_core.qkh.hpp), [`attn_tiles.qkh.hpp`](../../groups/attn/kernels/attn_tiles.qkh.hpp) | Implement tiled attention and the matrix fragments used by the entry points. |
 | [`attn_dense_nax_256q8_core.qkh.hpp`](../../groups/attn/kernels/attn_dense_nax_256q8_core.qkh.hpp) | Bind 256-wide quantized attention entry points to the shared computation. |
 | [`attn_lane_bf16_core.qkh.hpp`](../../groups/attn/kernels/attn_lane_bf16_core.qkh.hpp) | Compute lane partials, combine their softmax statistics and handle the tail. |
