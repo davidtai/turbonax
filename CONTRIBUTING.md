@@ -13,7 +13,7 @@ For documentation, put family behavior and examples in the family guide, file ma
 ## Verify on an authorized runner
 
 1. During iteration, run the smallest relevant check. For an exact path, compare against the named oracle and repeat the candidate. Matching repeated runs alone cannot establish reference parity.
-2. At the code commit gate or before benchmarking, run the full applicable suite. `zig build test` covers the MLX-free tests. For GPU coverage, run the `gpu-*-parity` steps of the changed kernels ([tests](README.md#tests)). Report skipped tests separately.
+2. At the code commit gate or before benchmarking, run the full applicable suite. `zig build test` covers the MLX-free tests. For GPU coverage, run the `gpu-*` steps of the changed kernels ([tests](README.md#tests)). The `-parity` steps compare bits, and `gpu-bf16-moe-det-gate` checks that repeated runs agree. Report skipped tests separately.
 3. Benchmark only after targeted and full checks pass. Use the standard external benchmark harness (`-Dmicrobench=<dir>` for per-kernel speed gates, standard A/B harness for end-to-end serving) rather than hand-written timing loops or clocks inside this repository.
 
 ## Submit for review
