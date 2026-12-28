@@ -8,13 +8,13 @@
 // zero-size compile-time hooks:
 //   - `MoeUnifiedDecodeS1Core` (`Binding::in_t` = `QsChain<Id, RoutedDecoder, SharedDecoder>`,
 //     `Binding::store_t` = `QsChain<Id, Store, MidEpilogue>`):
-//       ZERO SMEM (`0 B`), ZERO barriers across ALL 3 packs!
 //       * HINT4L: `TG = (32, 2, 1)`, 1 `(gate, up)` pair/SG = 2 cols/TG -> `2,304 TGs` at
-//         `INTER = 512`, exact double-buffered software prefetch matching `Hint4lMoeDecodeS1SharedFastCore`,
+//         `INTER = 512`, `1024 B` SMEM (`lut_tg[256]`, 1 barrier on routed TGs matching S2),
+//         exact double-buffered software prefetch matching `Hint4lMoeDecodeS1SharedFastCore`,
 //         writes exact `swiglu_f32_hint` to SLC-resident `sw_out` f32 (`18 KiB` at `M = 1`).
-//       * HINT8 : `TG = (32, 2, 1)`, 8 lanes/col -> 4 cols/SG = 8 cols/TG -> `576 TGs` at
+//       * HINT8 : `TG = (32, 2, 1)`, `0 B` SMEM, `0` barriers, 8 lanes/col -> 4 cols/SG = 8 cols/TG -> `576 TGs` at
 //         `INTER = 512`, double-buffered prefetch, writes `swiglu_f32_hint` to `sw_out` f32.
-//       * oQ4e  : `TG = (32, 2, 1)`, 2 cols/SG = 4 cols/TG -> `1,153` active TGs at `INTER = 512`,
+//       * oQ4e  : `TG = (32, 2, 1)`, `0 B` SMEM, `0` barriers, 2 cols/SG = 4 cols/TG -> `1,153` active TGs at `INTER = 512`,
 //         with folded `shared_expert_gate` (`[1, K]` Q8-G64 -> `gate_out`), writes `swiglu_bf16_mlx`
 //         directly to `act_out` bf16 (2 dispatches total for oQ4e MoE: S1 + S2!).
 //   - `MoeUnifiedMidFwht256Core` (HINT8 & HINT4L ONLY, right after S1):
@@ -168,23 +168,6 @@ struct CommonMath {
         w3 = decode_h4_tg_4(row, pw.y >> 16);
     }
 
-    static QS_DEVICE QS_FORCEINLINE void h4_s1_decode16_const_f32(
-        uint2 pw,
-        uint m4,
-        thread metal::float4& w0,
-        thread metal::float4& w1,
-        thread metal::float4& w2,
-        thread metal::float4& w3
-    ) {
-        constant float* row = TNX_MOEU_HINT4_LUT_G16_F32 + (m4 << 4u);
-        const uint u0 = pw.x;
-        const uint u1 = pw.y;
-        w0 = metal::float4(row[u0 & 0xFu], row[(u0 >> 4u) & 0xFu], row[(u0 >> 8u) & 0xFu], row[(u0 >> 12u) & 0xFu]);
-        w1 = metal::float4(row[(u0 >> 16u) & 0xFu], row[(u0 >> 20u) & 0xFu], row[(u0 >> 24u) & 0xFu], row[u0 >> 28u]);
-        w2 = metal::float4(row[u1 & 0xFu], row[(u1 >> 4u) & 0xFu], row[(u1 >> 8u) & 0xFu], row[(u1 >> 12u) & 0xFu]);
-        w3 = metal::float4(row[(u1 >> 16u) & 0xFu], row[(u1 >> 20u) & 0xFu], row[(u1 >> 24u) & 0xFu], row[u1 >> 28u]);
-    }
-
     static QS_DEVICE QS_FORCEINLINE float h4_s1_dot16_wregs_f32(
         metal::float4 w0, metal::float4 w1, metal::float4 w2, metal::float4 w3,
         metal::float4 x0, metal::float4 x1, metal::float4 x2, metal::float4 x3
@@ -194,16 +177,18 @@ struct CommonMath {
         return d0 + d1;
     }
 
-    static QS_DEVICE QS_FORCEINLINE float h4_s1_dot16_const_f32_regs(
+    static QS_DEVICE QS_FORCEINLINE float h4_s1_dot16_tg_f32_regs(
         uint2 pw,
-        uint m4,
+        ulong m64,
+        uint sub,
+        const threadgroup float* lut_tg,
         metal::float4 x0,
         metal::float4 x1,
         metal::float4 x2,
         metal::float4 x3
     ) {
         metal::float4 w0, w1, w2, w3;
-        h4_s1_decode16_const_f32(pw, m4, w0, w1, w2, w3);
+        decode_h4_tg_16(pw, m64, sub, lut_tg, w0, w1, w2, w3);
         return h4_s1_dot16_wregs_f32(w0, w1, w2, w3, x0, x1, x2, x3);
     }
 
@@ -398,6 +383,7 @@ namespace qs_hooks {
 struct MoeHint8Decoder {
     QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackHint8;
     QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = QsReductionOrder::kHint8B256Lane8F32;
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS1SmemBytes = 0u;
     QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = 64u;   // 32 B ex_tg[8] + 32 B sc_tg[8]
 
     template <typename CtxT>
@@ -514,6 +500,7 @@ struct MoeHint8Decoder {
 struct MoeHint4lDecoder {
     QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackHint4l;
     QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = QsReductionOrder::kHint4lG16B256F32;
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS1SmemBytes = 1024u; // 1024 B lut_tg[256]
     QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = 1088u; // 1024 B lut_tg + 32 B ex_tg + 32 B sc_tg
 
     template <typename CtxT>
@@ -530,6 +517,7 @@ struct MoeHint4lDecoder {
         uint inter,
         uint k_dim,
         const device bfloat* x_row,
+        const threadgroup float* lut_tg,
         uint lane,
         thread float& out_g,
         thread float& out_u
@@ -550,8 +538,8 @@ struct MoeHint4lDecoder {
         const uint chunk32 = lane & 7u;
         const uint w_lane_off = (blk4 << 7u) + (chunk32 << 4u);
         const uint x_lane_off = (blk4 << 8u) + (chunk32 << 5u);
-        const uint m_sh0 = chunk32 << 3u;
-        const uint m_sh1 = m_sh0 + 4u;
+        const uint sub0 = chunk32 << 1u;
+        const uint sub1 = sub0 + 1u;
 
         // Exact software double-buffered prefetch matching `Hint4lMoeDecodeS1SharedFastCore`.
         uint4 pwg_cur = *reinterpret_cast<const device uint4*>(wg_row + w_lane_off);
@@ -585,12 +573,12 @@ struct MoeHint4lDecoder {
             const device bfloat* xp = x_row + (g0 << 8u) + x_lane_off;
             metal::float4 x0, x1, x2, x3;
             ::qs_moeu_detail::CommonMath::load_x16_bf16(xp, x0, x1, x2, x3);
-            const float dg0 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_const_f32_regs(pwg_cur.xy, uint((msg_cur >> m_sh0) & 0xFul), x0, x1, x2, x3);
-            const float du0 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_const_f32_regs(pwu_cur.xy, uint((msu_cur >> m_sh0) & 0xFul), x0, x1, x2, x3);
+            const float dg0 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_tg_f32_regs(pwg_cur.xy, msg_cur, sub0, lut_tg, x0, x1, x2, x3);
+            const float du0 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_tg_f32_regs(pwu_cur.xy, msu_cur, sub0, lut_tg, x0, x1, x2, x3);
 
             ::qs_moeu_detail::CommonMath::load_x16_bf16(xp + 16u, x0, x1, x2, x3);
-            const float dg1 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_const_f32_regs(pwg_cur.zw, uint((msg_cur >> m_sh1) & 0xFul), x0, x1, x2, x3);
-            const float du1 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_const_f32_regs(pwu_cur.zw, uint((msu_cur >> m_sh1) & 0xFul), x0, x1, x2, x3);
+            const float dg1 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_tg_f32_regs(pwg_cur.zw, msg_cur, sub1, lut_tg, x0, x1, x2, x3);
+            const float du1 = ::qs_moeu_detail::CommonMath::h4_s1_dot16_tg_f32_regs(pwu_cur.zw, msu_cur, sub1, lut_tg, x0, x1, x2, x3);
 
             acc_g = metal::fma(dg0 + dg1, wsg_cur, acc_g);
             acc_u = metal::fma(du0 + du1, wsu_cur, acc_u);
@@ -657,6 +645,7 @@ struct MoeHint4lDecoder {
 struct MoeAffineQ4G64Decoder {
     QS_STATIC_CONSTEXPR qs_u32 kPack = ::qs_moeu_detail::kPackOq4e;
     QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = QsReductionOrder::kAffineG64Quad32;
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS1SmemBytes = 0u;
     // Decode S2: 32 B part (8*2 bf16) + 3 * 2 * 32 * 4 B (sh_lo, sh_hi0, sh_hi1) = 800 B.
     QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = 800u;
 
@@ -1251,31 +1240,34 @@ struct qs_moeu_router_dispatch<::QsIdentityHook> {
 // =============================================================================
 // Core 1: Unified MoE Decode / Form-2 Verify Stage-1 + Inline Shared
 // =============================================================================
-// ZERO SMEM (`0 B`), ZERO barriers for ALL 3 packs:
 //   - HINT4L (Form 2, `M = 1..16`): `TG = (32, 2, 1)` = 64 threads (2 cols/TG = 1 `(gate, up)` pair/SG),
-//             adjacent-row grid `(M, ceilDiv(max(INTER, NS), 2), 9)` (`tok = blockIdx.x`, zero div/mod)
+//             adjacent-row grid `(M, ceilDiv(max(INTER, NS), 2), 9)` (`tok = blockIdx.x`, zero div/mod),
+//             `1024 B` SMEM (`lut_tg[256]`, 1 barrier on routed TGs matching S2)
 //   - HINT8  (Form 2, `M = 1..16`): `TG = (32, 2, 1)` = 64 threads (8 cols/TG = 4 `(gate, up)` pairs/SG),
-//             adjacent-row grid `(M, ceilDiv(max(INTER, NS), 8), 9)` (`tok = blockIdx.x`, zero div/mod)
+//             adjacent-row grid `(M, ceilDiv(max(INTER, NS), 8), 9)` (`tok = blockIdx.x`, zero div/mod),
+//             `0 B` SMEM, `0` barriers
 //   - oQ4e   (Form 1, `M = 1` ONLY): `TG = (32, 2, 1)` = 64 threads (4 cols/TG = 2 `(gate, up)` pairs/SG),
-//             `grid = (ceilDiv(max(INTER, NS), 4) + 1, 9, 1)`
+//             `grid = (ceilDiv(max(INTER, NS), 4) + 1, 9, 1)`, `0 B` SMEM, `0` barriers
 // Output:
 //   - HINT8 / HINT4L: `sw_out` f32 (`swiglu_f32_hint`, `18 KiB * M` SLC -> followed by `MoeUnifiedMidFwht256Core`)
 //   - oQ4e          : `act_out` bf16 (`swiglu_bf16_mlx` directly, 2 dispatches total!)
 struct MoeUnifiedDecodeS1Core {
     template <typename Binding>
     static constexpr qs_u32 smem_bytes() {
-        return 0u;
+        return qs_moeu_in_unwrap<typename Binding::in_t>::routed_t::kDecodeS1SmemBytes;
     }
 
     template <typename Binding, typename Bindings, typename Params>
-    static QS_DEVICE QS_FORCEINLINE void run(
+    static QS_DEVICE QS_FORCEINLINE void run_impl(
         QS_CONST_REF(Bindings) b,
-        QS_PARAM_REF(Params) p
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem
         QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
         #pragma clang fp reassociate(off)
         (void)p;
+        (void)smem;
         typedef typename qs_moeu_in_unwrap<typename Binding::in_t>::routed_t RoutedDecoder;
         typedef typename qs_moeu_in_unwrap<typename Binding::in_t>::shared_t SharedDecoder;
         typedef typename qs_moeu_store_unwrap<typename Binding::store_t>::router_t RouterPrologue;
@@ -1338,16 +1330,27 @@ struct MoeUnifiedDecodeS1Core {
                 }
             } else {
                 // HINT4L: TG = (32, 2, 1), 32 lanes/col -> 1 `(gate, up)` pair/SG = 2 cols/TG (`2,304 * M` TGs at INTER=512).
+                // Stage the 1 KiB G16 LUT once into threadgroup SMEM (`lut_tg[256]`) on routed TGs
+                // (exact S2 pattern) before any per-SG early return or router prologue.
                 const uint col = (tile_x << 1u) + sgid;
-                if (col >= dim_lim) return;
 
                 if (is_shared) {
+                    if (col >= dim_lim) return;
                     float g_val = 0.0f, u_val = 0.0f;
                     SharedDecoder::s1_gate_up_1tok(b, col, ns, k_dim, x_row, lane, g_val, u_val);
                     if (lane == 0u) {
                         sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
                     }
                 } else {
+                    const uint tid = (sgid << 5u) + lane;
+                    threadgroup float* lut_tg = reinterpret_cast<threadgroup float*>(smem);
+                    lut_tg[tid] = TNX_MOEU_HINT4_LUT_G16_F32[tid];
+                    lut_tg[tid + 64u] = TNX_MOEU_HINT4_LUT_G16_F32[tid + 64u];
+                    lut_tg[tid + 128u] = TNX_MOEU_HINT4_LUT_G16_F32[tid + 128u];
+                    lut_tg[tid + 192u] = TNX_MOEU_HINT4_LUT_G16_F32[tid + 192u];
+                    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+                    if (col >= dim_lim) return;
                     const uint exp_id = qs_moeu_router_dispatch<RouterPrologue>::resolve_exp_id(
                         b, tok, slot, pair, e_dim, lane, (tile_x == 0u && slot == 0u && sgid == 0u)
                     );
@@ -1356,7 +1359,7 @@ struct MoeUnifiedDecodeS1Core {
                         return;
                     }
                     float g_val = 0.0f, u_val = 0.0f;
-                    RoutedDecoder::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lane, g_val, u_val);
+                    RoutedDecoder::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lut_tg, lane, g_val, u_val);
                     if (lane == 0u) {
                         sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
                     }
@@ -1415,7 +1418,27 @@ struct MoeUnifiedDecodeS1Core {
 #else
         (void)b;
         (void)p;
+        (void)smem;
 #endif
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+        run_impl<Binding>(b, p, static_cast<QS_SHARED_PTR(qs_u8)>(nullptr) QS_METAL_MIN_PASS_ATTRS);
+    }
+
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem
+        QS_METAL_MIN_ATTRS
+    ) {
+        run_impl<Binding>(b, p, smem QS_METAL_MIN_PASS_ATTRS);
     }
 };
 
