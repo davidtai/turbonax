@@ -43,7 +43,8 @@ struct QsBf16F4 {
 
 template <int kRowsVal, int kRpsVal, int kSplitKVal = 1, int kNsgVal = 2>
 struct RowExactBf16Traits {
-    static_assert(kRowsVal >= 1 && kRowsVal <= 4, "RowExactBf16GemvCore requires ROWS in 1..4");
+    static_assert(kRowsVal >= 1 && kRowsVal <= 8, "RowExactBf16GemvCore requires ROWS in 1..8");
+    static_assert(kRowsVal <= 4 || (kRpsVal == 2 && kSplitKVal == 1 && kNsgVal == 2), "ROWS in 5..8 requires RPS == 2, SPLIT_K == 1, NSG == 2");
     static_assert(kRpsVal == 1 || kRpsVal == 2 || kRpsVal == 4, "RowExactBf16GemvCore requires RPS in {1, 2, 4}");
     static_assert(kSplitKVal == 1 || kSplitKVal == 8 || kSplitKVal == 16, "RowExactBf16GemvCore requires SPLIT_K in {1, 8, 16}");
     static_assert(kNsgVal == 1 || kNsgVal == 2, "RowExactBf16GemvCore requires NSG in {1, 2}");
@@ -114,6 +115,10 @@ QS_DEF_ROW_EXACT_BF16_LOADER_NSG(RowExactBf16R1Rps1Loader, 1, 1, 1, 1)
 QS_DEF_ROW_EXACT_BF16_LOADER(RowExactBf16R1Rps4Loader, 1, 4, 1)
 QS_DEF_ROW_EXACT_BF16_LOADER(RowExactBf16R2Rps4Loader, 2, 4, 1)
 QS_DEF_ROW_EXACT_BF16_LOADER(RowExactBf16R4Rps4Loader, 4, 4, 1)
+QS_DEF_ROW_EXACT_BF16_LOADER(RowExactBf16R5Rps2Loader, 5, 2, 1)
+QS_DEF_ROW_EXACT_BF16_LOADER(RowExactBf16R6Rps2Loader, 6, 2, 1)
+QS_DEF_ROW_EXACT_BF16_LOADER(RowExactBf16R7Rps2Loader, 7, 2, 1)
+QS_DEF_ROW_EXACT_BF16_LOADER(RowExactBf16R8Rps2Loader, 8, 2, 1)
 
 #undef QS_DEF_ROW_EXACT_BF16_LOADER
 #undef QS_DEF_ROW_EXACT_BF16_LOADER_NSG
@@ -190,6 +195,95 @@ struct RowExactBf16GemvCore {
         if (simd_lid == 0u && row < m_dim && col < n_out) {
             y_out[size_t(row) * size_t(n_out) + size_t(col)] = static_cast<bfloat>(v);
         }
+    }
+
+    template <typename Traits>
+    static QS_DEVICE QS_FORCEINLINE void step_row_2col(
+        const device bfloat* xp,
+        qs_hooks::QsBf16F4 w0,
+        qs_hooks::QsBf16F4 w1,
+        thread float& a0,
+        thread float& a1
+    ) {
+        const qs_hooks::QsBf16F4 xr = Traits::load_x4(xp);
+        a0 = Traits::mac4_w(a0, w0, xr);
+        a1 = Traits::mac4_w(a1, w1, xr);
+    }
+
+    template <typename Traits>
+    static QS_DEVICE QS_FORCEINLINE void emit_row2(
+        device bfloat* y_out,
+        int row,
+        int out_row,
+        int m_dim,
+        int n_out,
+        uint simd_lid,
+        float a0, float a1
+    ) {
+        emit_elem<Traits>(y_out, row, out_row + 0, m_dim, n_out, simd_lid, a0);
+        emit_elem<Traits>(y_out, row, out_row + 1, m_dim, n_out, simd_lid, a1);
+    }
+
+    // `ROWS in 5..8, RPS == 2`: reads 2 weight rows once per block and streams one activation row
+    // at a time, so 4 activation values are live instead of `4 * ROWS`.
+    template <typename Traits>
+    static QS_DEVICE QS_FORCEINLINE void run_tile_wide_rows(
+        const device bfloat* x,
+        const device bfloat* w,
+        device bfloat* y_out,
+        int m_dim,
+        int n_out,
+        int k_dim,
+        int row0,
+        int out_row,
+        uint simd_lid
+    ) {
+        constexpr int kRows = Traits::kRows;
+        constexpr int kBlockK = Traits::kBlockK;
+
+        const size_t x_off = size_t(simd_lid) * size_t(Traits::kTn);
+        const device bfloat* xp = x + size_t(row0) * size_t(k_dim) + x_off;
+        const int rem_rows = m_dim - row0;
+        const int ro1 = (rem_rows > 1) ? k_dim : 0;
+        const int ro2 = (rem_rows > 2) ? 2 * k_dim : 0;
+        const int ro3 = (rem_rows > 3) ? 3 * k_dim : 0;
+        const int ro4 = (rem_rows > 4) ? 4 * k_dim : 0;
+        const int ro5 = (rem_rows > 5) ? 5 * k_dim : 0;
+        const int ro6 = (rem_rows > 6) ? 6 * k_dim : 0;
+        const int ro7 = (rem_rows > 7) ? 7 * k_dim : 0;
+
+        const device bfloat* wp0 = w + size_t(out_row) * size_t(k_dim) + x_off;
+        const device bfloat* wp1 = (out_row + 1 < n_out) ? (wp0 + k_dim) : wp0;
+
+        float r00 = 0.0f, r01 = 0.0f, r10 = 0.0f, r11 = 0.0f;
+        float r20 = 0.0f, r21 = 0.0f, r30 = 0.0f, r31 = 0.0f;
+        float r40 = 0.0f, r41 = 0.0f, r50 = 0.0f, r51 = 0.0f;
+        float r60 = 0.0f, r61 = 0.0f, r70 = 0.0f, r71 = 0.0f;
+
+        for (int k = 0; k < k_dim; k += kBlockK) {
+            const qs_hooks::QsBf16F4 w0 = Traits::load_x4(wp0);
+            const qs_hooks::QsBf16F4 w1 = Traits::load_x4(wp1);
+            step_row_2col<Traits>(xp, w0, w1, r00, r01);
+            step_row_2col<Traits>(xp + ro1, w0, w1, r10, r11);
+            step_row_2col<Traits>(xp + ro2, w0, w1, r20, r21);
+            step_row_2col<Traits>(xp + ro3, w0, w1, r30, r31);
+            step_row_2col<Traits>(xp + ro4, w0, w1, r40, r41);
+            if constexpr (kRows > 5) step_row_2col<Traits>(xp + ro5, w0, w1, r50, r51);
+            if constexpr (kRows > 6) step_row_2col<Traits>(xp + ro6, w0, w1, r60, r61);
+            if constexpr (kRows > 7) step_row_2col<Traits>(xp + ro7, w0, w1, r70, r71);
+            xp += kBlockK;
+            wp0 += kBlockK;
+            wp1 += kBlockK;
+        }
+
+        emit_row2<Traits>(y_out, row0 + 0, out_row, m_dim, n_out, simd_lid, r00, r01);
+        emit_row2<Traits>(y_out, row0 + 1, out_row, m_dim, n_out, simd_lid, r10, r11);
+        emit_row2<Traits>(y_out, row0 + 2, out_row, m_dim, n_out, simd_lid, r20, r21);
+        emit_row2<Traits>(y_out, row0 + 3, out_row, m_dim, n_out, simd_lid, r30, r31);
+        emit_row2<Traits>(y_out, row0 + 4, out_row, m_dim, n_out, simd_lid, r40, r41);
+        if constexpr (kRows > 5) emit_row2<Traits>(y_out, row0 + 5, out_row, m_dim, n_out, simd_lid, r50, r51);
+        if constexpr (kRows > 6) emit_row2<Traits>(y_out, row0 + 6, out_row, m_dim, n_out, simd_lid, r60, r61);
+        if constexpr (kRows > 7) emit_row2<Traits>(y_out, row0 + 7, out_row, m_dim, n_out, simd_lid, r70, r71);
     }
 #endif
 
@@ -381,6 +475,11 @@ struct RowExactBf16GemvCore {
 
         const int out_row = tile * (2 * kRps) + int(simd_gid) * kRps;
         if (out_row >= n_out) return;
+
+        if constexpr (kRows > 4) {
+            run_tile_wide_rows<Traits>(x, w, y_out, m_dim, n_out, k_dim, row0, out_row, simd_lid);
+            return;
+        }
 
         const size_t x_off = size_t(simd_lid) * size_t(kTn);
         const device bfloat* xp0 = x + size_t(row0) * size_t(k_dim) + x_off;

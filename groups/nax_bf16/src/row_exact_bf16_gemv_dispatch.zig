@@ -8,6 +8,7 @@ const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const gen = @import("turbonax_fusion_generated");
 const rg = @import("row_exact_bf16_gemv_graphs.zig");
+const kernelRowsForM = @import("row_exact_qmv_dispatch.zig").kernelRowsForM;
 
 const op_contract = qs.op_contract;
 
@@ -58,6 +59,10 @@ pub fn allServedBundles() []const qs.KernelBundle {
             .{ .fn_name_z = gen.nax_bf16_row_exact_bf16_r1_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_bf16_r1_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_bf16_r1_rps4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_bf16_r2_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_bf16_r2_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_bf16_r2_rps4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_bf16_r5_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_bf16_r5_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_bf16_r5_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_bf16_r6_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_bf16_r6_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_bf16_r6_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_bf16_r7_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_bf16_r7_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_bf16_r7_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_bf16_r8_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_bf16_r8_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_bf16_r8_rps2_bf16_metal_math_mode },
         };
     };
     return &S.list;
@@ -74,7 +79,7 @@ fn validateDims(facts: *const op_contract.Facts(Arg), _: void) op_contract.Error
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
     const n = try op_contract.checkedPosDimU32(wf.shape[0]);
-    if (m > 16 or k < 128 or (k % 128) != 0) return error.InvalidShape;
+    if (m > 16 or k < 128 or (k % 128) != 0 or k > (1 << 27)) return error.InvalidShape;
     if (wf.shape[1] != k) return error.InvalidShape;
     if (yf.shape[0] != m or yf.shape[1] != n) return error.InvalidShape;
 
@@ -100,6 +105,10 @@ const CONTRACT: op_contract.OpContract(Arg, Route, void, Dims) = .{
         gen.nax_bf16_row_exact_bf16_r1_rps4_bf16_metal_fn,
         gen.nax_bf16_row_exact_bf16_r2_rps4_bf16_metal_fn,
         gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_fn,
+        gen.nax_bf16_row_exact_bf16_r5_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_bf16_r6_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_bf16_r7_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_bf16_r8_rps2_bf16_metal_fn,
     } }),
     .dims = validateDims,
 };
@@ -227,7 +236,7 @@ pub fn encodeRowExactBf16Gemv(
     //   - `N > 1 && K < 16 * N`: exact `bm4_bn1` reduction:
     //       * `M == 1 && N <= 512` (8B-aligned `x_in`/`w_nk`): `R1Rps1` (1 SG, 32 threads,
     //         `grid = (N, 1, 1)` -> 256 TGs for `N = 256` MoE router).
-    //       * Otherwise: `R{1,2,4}Rps4` (2 SGs, 64 threads).
+    //       * Otherwise: `R{1,2,4}Rps4` for `M <= 4`, `R{5..8}Rps2` above (2 SGs, 64 threads).
     if (v.dims.n == 1) {
         return launchDot1(dev, cache, enc, v, spec);
     }
@@ -251,11 +260,33 @@ pub fn encodeRowExactBf16Gemv(
             .math_mode = gen.nax_bf16_row_exact_bf16_r2_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    return launch(rg.graph_bf16_r4_rps4.single, 4, 4, .{
-        .fn_name_z = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_fn,
-        .msl_source = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_msl,
-        .math_mode = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_math_mode,
-    }, dev, cache, enc, v, spec);
+    return switch (kernelRowsForM(v.dims.m)) {
+        4 => launch(rg.graph_bf16_r4_rps4.single, 4, 4, .{
+            .fn_name_z = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        5 => launch(rg.graph_bf16_r5_rps2.single, 5, 2, .{
+            .fn_name_z = gen.nax_bf16_row_exact_bf16_r5_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_bf16_r5_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_bf16_r5_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        6 => launch(rg.graph_bf16_r6_rps2.single, 6, 2, .{
+            .fn_name_z = gen.nax_bf16_row_exact_bf16_r6_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_bf16_r6_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_bf16_r6_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        7 => launch(rg.graph_bf16_r7_rps2.single, 7, 2, .{
+            .fn_name_z = gen.nax_bf16_row_exact_bf16_r7_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_bf16_r7_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_bf16_r7_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        else => launch(rg.graph_bf16_r8_rps2.single, 8, 2, .{
+            .fn_name_z = gen.nax_bf16_row_exact_bf16_r8_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_bf16_r8_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_bf16_r8_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+    };
 }
 
 comptime {

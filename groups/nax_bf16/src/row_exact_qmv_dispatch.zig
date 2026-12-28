@@ -80,18 +80,34 @@ pub fn allServedBundles() []const qs.KernelBundle {
             .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r6_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r6_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r6_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r7_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r7_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r7_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r8_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q8_g64_r8_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q8_g64_r8_rps2_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r5_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r5_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r5_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r6_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r6_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r6_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r7_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r7_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r7_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r8_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r8_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r8_rps2_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r1_rps4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r5_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r5_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r5_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r6_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r6_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r6_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r7_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r7_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r7_rps2_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r8_rps2_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r8_rps2_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r8_rps2_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r1_rps4_f32_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r1_rps4_f32_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r1_rps4_f32_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r5_rps2_f32_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r5_rps2_f32_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r5_rps2_f32_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r6_rps2_f32_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r6_rps2_f32_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r6_rps2_f32_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r7_rps2_f32_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r7_rps2_f32_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r7_rps2_f32_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r8_rps2_f32_metal_fn, .msl_source = gen.nax_bf16_row_exact_q6_g64_r8_rps2_f32_metal_msl, .math_mode = gen.nax_bf16_row_exact_q6_g64_r8_rps2_f32_metal_math_mode },
         };
     };
     return &S.list;
@@ -114,7 +130,7 @@ fn validateSingle(comptime bits: u32) fn (*const op_contract.Facts(SingleArg), v
             const m = try op_contract.checkedPosDimU32(xf.shape[0]);
             const k = try op_contract.checkedPosDimU32(xf.shape[1]);
             const n = try op_contract.checkedPosDimU32(wf.shape[0]);
-            if (m > 16 or k < 256 or (k % 256) != 0) return error.InvalidShape;
+            if (m > 16 or k < 256 or (k % 256) != 0 or k > (1 << 27)) return error.InvalidShape;
             const w_cols: u32 = (k * bits) / 32;
             if (wf.shape[1] != w_cols) return error.InvalidShape;
             if (sf.shape[0] != n or sf.shape[1] != k / 64) return error.InvalidShape;
@@ -157,6 +173,10 @@ const SINGLE_Q8_CONTRACT: op_contract.OpContract(SingleArg, Route, void, SingleD
         gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn,
         gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_fn,
         gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_q8_g64_r6_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_q8_g64_r7_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_q8_g64_r8_rps2_bf16_metal_fn,
     } }),
     .dims = validateSingle(8),
 };
@@ -176,10 +196,18 @@ const SINGLE_Q6_CONTRACT: op_contract.OpContract(SingleArg, Route, void, SingleD
         gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_fn,
         gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_fn,
         gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_fn,
+        gen.nax_bf16_row_exact_q6_g64_r5_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_q6_g64_r6_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_q6_g64_r7_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_q6_g64_r8_rps2_bf16_metal_fn,
         gen.nax_bf16_row_exact_q6_g64_r1_rps4_f32_metal_fn,
         gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_fn,
         gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_fn,
         gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_fn,
+        gen.nax_bf16_row_exact_q6_g64_r5_rps2_f32_metal_fn,
+        gen.nax_bf16_row_exact_q6_g64_r6_rps2_f32_metal_fn,
+        gen.nax_bf16_row_exact_q6_g64_r7_rps2_f32_metal_fn,
+        gen.nax_bf16_row_exact_q6_g64_r8_rps2_f32_metal_fn,
     } }),
     .dims = validateSingle(6),
 };
@@ -191,6 +219,10 @@ pub fn buildQ8G64FnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
             rq.graph_q8_g64_r1_rps1_bf16.single,
             rq.graph_q8_g64_r2_rps2_bf16.single,
             rq.graph_q8_g64_r4_rps2_bf16.single,
+            rq.graph_q8_g64_r5_rps2_bf16.single,
+            rq.graph_q8_g64_r6_rps2_bf16.single,
+            rq.graph_q8_g64_r7_rps2_bf16.single,
+            rq.graph_q8_g64_r8_rps2_bf16.single,
         };
         for (roots) |r| {
             if (fusion.params.hasFnConst(r, "m_dim")) {
@@ -207,6 +239,23 @@ pub fn buildQ8G64FnConstants(n_dim: u32, k_dim: u32) qs.Error!qs.FnConstants {
     return fc;
 }
 
+/// The row counts of the single Q8-G64 kernels. A model that calls `encodeQ8G64Fc` with any row
+/// count runs `prewarmQ8G64Fc` for each of these at load.
+pub const Q8G64_KERNEL_ROWS = [_]u32{ 1, 2, 4, 5, 6, 7, 8 };
+
+/// Rows per threadgroup of the row-exact kernel that serves `m_rows` (`1..16`).
+pub fn kernelRowsForM(m_rows: u32) u32 {
+    return switch (m_rows) {
+        1 => 1,
+        2 => 2,
+        3, 4 => 4,
+        5, 9, 10 => 5,
+        6, 11, 12 => 6,
+        7, 13, 14 => 7,
+        else => 8,
+    };
+}
+
 /// Pre-compiles and caches the `(n_dim, k_dim)`-specialized single Q8-G64 Metal pipeline for
 /// `m_rows` at model load so `encodeQ8G64Fc` binds via `requireAndBindSpecialized` with zero
 /// request-time compilation.
@@ -218,27 +267,46 @@ pub fn prewarmQ8G64Fc(
     k_dim: u32,
 ) DispatchError!qs.Pipeline {
     if (dev.vt.kind != .metal) return error.UnsupportedOperation;
-    if (m_rows == 0 or m_rows > 16 or n_dim == 0 or k_dim == 0 or (k_dim % 256) != 0) {
+    if (m_rows == 0 or m_rows > 16 or n_dim == 0 or k_dim == 0 or (k_dim % 256) != 0 or k_dim > (1 << 27)) {
         return error.UnsupportedShape;
     }
-    const bundle: qs.KernelBundle = if (m_rows == 1)
-        .{
+    const bundle: qs.KernelBundle = switch (kernelRowsForM(m_rows)) {
+        1 => .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_math_mode,
-        }
-    else if (m_rows == 2)
-        .{
+        },
+        2 => .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_math_mode,
-        }
-    else
-        .{
+        },
+        4 => .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_math_mode,
-        };
+        },
+        5 => .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_math_mode,
+        },
+        6 => .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r6_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r6_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r6_rps2_bf16_metal_math_mode,
+        },
+        7 => .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r7_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r7_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r7_rps2_bf16_metal_math_mode,
+        },
+        else => .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r8_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r8_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r8_rps2_bf16_metal_math_mode,
+        },
+    };
     const fc = try buildQ8G64FnConstants(n_dim, k_dim);
     const pso = try cache.getOrCompileBundleFc(dev, bundle, &fc);
     if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
@@ -294,26 +362,43 @@ fn encodeQ8G64Impl(
         .y_out = spec.y_out.facts(),
     });
     const v = try op_contract.validate(&SINGLE_Q8_CONTRACT, .metal, &facts, {});
-    const m = v.dims.m;
-    if (m == 1) {
-        return launchSingle(rq.graph_q8_g64_r1_rps1_bf16.single, 1, 1, require_fc, .{
+    return switch (kernelRowsForM(v.dims.m)) {
+        1 => launchSingle(rq.graph_q8_g64_r1_rps1_bf16.single, 1, 1, require_fc, .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q8_g64_r1_rps1_bf16_metal_math_mode,
-        }, dev, cache, enc, v, spec);
-    }
-    if (m == 2) {
-        return launchSingle(rq.graph_q8_g64_r2_rps2_bf16.single, 2, 2, require_fc, .{
+        }, dev, cache, enc, v, spec),
+        2 => launchSingle(rq.graph_q8_g64_r2_rps2_bf16.single, 2, 2, require_fc, .{
             .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q8_g64_r2_rps2_bf16_metal_math_mode,
-        }, dev, cache, enc, v, spec);
-    }
-    return launchSingle(rq.graph_q8_g64_r4_rps2_bf16.single, 4, 2, require_fc, .{
-        .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_fn,
-        .msl_source = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_msl,
-        .math_mode = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_math_mode,
-    }, dev, cache, enc, v, spec);
+        }, dev, cache, enc, v, spec),
+        4 => launchSingle(rq.graph_q8_g64_r4_rps2_bf16.single, 4, 2, require_fc, .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r4_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        5 => launchSingle(rq.graph_q8_g64_r5_rps2_bf16.single, 5, 2, require_fc, .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r5_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        6 => launchSingle(rq.graph_q8_g64_r6_rps2_bf16.single, 6, 2, require_fc, .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r6_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r6_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r6_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        7 => launchSingle(rq.graph_q8_g64_r7_rps2_bf16.single, 7, 2, require_fc, .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r7_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r7_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r7_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        else => launchSingle(rq.graph_q8_g64_r8_rps2_bf16.single, 8, 2, require_fc, .{
+            .fn_name_z = gen.nax_bf16_row_exact_q8_g64_r8_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q8_g64_r8_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q8_g64_r8_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+    };
 }
 
 /// Encodes unspecialized runtime-Params single-matrix row-exact Q8-G64 mat-vec (`1..16` rows, `K % 256 == 0`).
@@ -369,18 +454,42 @@ pub fn encodeQ6G64(
                 .math_mode = gen.nax_bf16_row_exact_q6_g64_r2_rps4_f32_metal_math_mode,
             }, dev, cache, enc, v, spec);
         }
-        if (m == 3 or m == 6 or m == 9) {
+        if (m == 3) {
             return launchSingle(rq.graph_q6_g64_r3_rps4_f32.single, 3, 4, false, .{
                 .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_fn,
                 .msl_source = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_msl,
                 .math_mode = gen.nax_bf16_row_exact_q6_g64_r3_rps4_f32_metal_math_mode,
             }, dev, cache, enc, v, spec);
         }
-        return launchSingle(rq.graph_q6_g64_r4_rps4_f32.single, 4, 4, false, .{
-            .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_fn,
-            .msl_source = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_msl,
-            .math_mode = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_math_mode,
-        }, dev, cache, enc, v, spec);
+        if (m == 4) {
+            return launchSingle(rq.graph_q6_g64_r4_rps4_f32.single, 4, 4, false, .{
+                .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_fn,
+                .msl_source = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_msl,
+                .math_mode = gen.nax_bf16_row_exact_q6_g64_r4_rps4_f32_metal_math_mode,
+            }, dev, cache, enc, v, spec);
+        }
+        return switch (kernelRowsForM(m)) {
+            5 => launchSingle(rq.graph_q6_g64_r5_rps2_f32.single, 5, 2, false, .{
+                .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r5_rps2_f32_metal_fn,
+                .msl_source = gen.nax_bf16_row_exact_q6_g64_r5_rps2_f32_metal_msl,
+                .math_mode = gen.nax_bf16_row_exact_q6_g64_r5_rps2_f32_metal_math_mode,
+            }, dev, cache, enc, v, spec),
+            6 => launchSingle(rq.graph_q6_g64_r6_rps2_f32.single, 6, 2, false, .{
+                .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r6_rps2_f32_metal_fn,
+                .msl_source = gen.nax_bf16_row_exact_q6_g64_r6_rps2_f32_metal_msl,
+                .math_mode = gen.nax_bf16_row_exact_q6_g64_r6_rps2_f32_metal_math_mode,
+            }, dev, cache, enc, v, spec),
+            7 => launchSingle(rq.graph_q6_g64_r7_rps2_f32.single, 7, 2, false, .{
+                .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r7_rps2_f32_metal_fn,
+                .msl_source = gen.nax_bf16_row_exact_q6_g64_r7_rps2_f32_metal_msl,
+                .math_mode = gen.nax_bf16_row_exact_q6_g64_r7_rps2_f32_metal_math_mode,
+            }, dev, cache, enc, v, spec),
+            else => launchSingle(rq.graph_q6_g64_r8_rps2_f32.single, 8, 2, false, .{
+                .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r8_rps2_f32_metal_fn,
+                .msl_source = gen.nax_bf16_row_exact_q6_g64_r8_rps2_f32_metal_msl,
+                .math_mode = gen.nax_bf16_row_exact_q6_g64_r8_rps2_f32_metal_math_mode,
+            }, dev, cache, enc, v, spec),
+        };
     }
     if (m == 1) {
         return launchSingle(rq.graph_q6_g64_r1_rps4_bf16.single, 1, 4, false, .{
@@ -396,18 +505,42 @@ pub fn encodeQ6G64(
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r2_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    if (m == 3 or m == 6 or m == 9) {
+    if (m == 3) {
         return launchSingle(rq.graph_q6_g64_r3_rps4_bf16.single, 3, 4, false, .{
             .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_msl,
             .math_mode = gen.nax_bf16_row_exact_q6_g64_r3_rps4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    return launchSingle(rq.graph_q6_g64_r4_rps4_bf16.single, 4, 4, false, .{
-        .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_fn,
-        .msl_source = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_msl,
-        .math_mode = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_math_mode,
-    }, dev, cache, enc, v, spec);
+    if (m == 4) {
+        return launchSingle(rq.graph_q6_g64_r4_rps4_bf16.single, 4, 4, false, .{
+            .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q6_g64_r4_rps4_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec);
+    }
+    return switch (kernelRowsForM(m)) {
+        5 => launchSingle(rq.graph_q6_g64_r5_rps2_bf16.single, 5, 2, false, .{
+            .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r5_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q6_g64_r5_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q6_g64_r5_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        6 => launchSingle(rq.graph_q6_g64_r6_rps2_bf16.single, 6, 2, false, .{
+            .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r6_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q6_g64_r6_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q6_g64_r6_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        7 => launchSingle(rq.graph_q6_g64_r7_rps2_bf16.single, 7, 2, false, .{
+            .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r7_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q6_g64_r7_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q6_g64_r7_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        else => launchSingle(rq.graph_q6_g64_r8_rps2_bf16.single, 8, 2, false, .{
+            .fn_name_z = gen.nax_bf16_row_exact_q6_g64_r8_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_q6_g64_r8_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_q6_g64_r8_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+    };
 }
 
 // ── Group4 Q8-G64 OpContract ────────────────────────────────────────────────
@@ -438,7 +571,7 @@ fn validateGroup4(facts: *const op_contract.Facts(Group4Arg), _: void) op_contra
     const xf = facts.get(.x_in) orelse return error.InvalidShape;
     const m = try op_contract.checkedPosDimU32(xf.shape[0]);
     const k = try op_contract.checkedPosDimU32(xf.shape[1]);
-    if (m > 16 or k < 256 or (k % 256) != 0) return error.InvalidShape;
+    if (m > 16 or k < 256 or (k % 256) != 0 or k > (1 << 27)) return error.InvalidShape;
     if ((xf.byte_offset % 16) != 0) return error.InvalidShape;
     const w_cols: u32 = k / 4;
     const g_cols: u32 = k / 64;
@@ -523,6 +656,10 @@ const GROUP4_Q8_CONTRACT: op_contract.OpContract(Group4Arg, Route, void, Group4D
         gen.nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16_metal_fn,
         gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_fn,
         gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_fn,
+        gen.nax_bf16_row_exact_group4_q8_g64_r5_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_group4_q8_g64_r6_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_group4_q8_g64_r7_rps2_bf16_metal_fn,
+        gen.nax_bf16_row_exact_group4_q8_g64_r8_rps2_bf16_metal_fn,
     } }),
     .dims = validateGroup4,
 };
@@ -533,10 +670,18 @@ pub fn buildGroup4M1FnConstants(k_dim: u32, n0: u32, n1: u32, n2: u32, n3: u32) 
         if (fusion.params.hasFnConst(root, "m_dim")) {
             @compileError("RowExactAffineQmvCore Group4 must never mark m_dim as a function constant");
         }
-        if (fusion.params.hasFnConst(rq.graph_group4_q8_g64_r2_rps4_bf16.single, "k_dim") or
-            fusion.params.hasFnConst(rq.graph_group4_q8_g64_r4_rps4_bf16.single, "k_dim"))
-        {
-            @compileError("RowExactAffineQmvCore Group4 r2/r4 must stay runtime params");
+        const rt_roots = [_]fusion.tree.Root{
+            rq.graph_group4_q8_g64_r2_rps4_bf16.single,
+            rq.graph_group4_q8_g64_r4_rps4_bf16.single,
+            rq.graph_group4_q8_g64_r5_rps2_bf16.single,
+            rq.graph_group4_q8_g64_r6_rps2_bf16.single,
+            rq.graph_group4_q8_g64_r7_rps2_bf16.single,
+            rq.graph_group4_q8_g64_r8_rps2_bf16.single,
+        };
+        for (rt_roots) |rr| {
+            if (fusion.params.hasFnConst(rr, "k_dim")) {
+                @compileError("RowExactAffineQmvCore Group4 r2..r8 must stay runtime params");
+            }
         }
     }
     var fc: qs.FnConstants = .{};
@@ -677,11 +822,28 @@ fn encodeGroup4Q8G64Impl(
             .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16_metal_math_mode,
         }, dev, cache, enc, v, spec);
     }
-    return launchGroup4(rq.graph_group4_q8_g64_r4_rps4_bf16.single, 4, 4, false, .{
-        .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_fn,
-        .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_msl,
-        .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16_metal_math_mode,
-    }, dev, cache, enc, v, spec);
+    return switch (kernelRowsForM(m)) {
+        5 => launchGroup4(rq.graph_group4_q8_g64_r5_rps2_bf16.single, 5, 2, false, .{
+            .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r5_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r5_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r5_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        6 => launchGroup4(rq.graph_group4_q8_g64_r6_rps2_bf16.single, 6, 2, false, .{
+            .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r6_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r6_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r6_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        7 => launchGroup4(rq.graph_group4_q8_g64_r7_rps2_bf16.single, 7, 2, false, .{
+            .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r7_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r7_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r7_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+        else => launchGroup4(rq.graph_group4_q8_g64_r8_rps2_bf16.single, 8, 2, false, .{
+            .fn_name_z = gen.nax_bf16_row_exact_group4_q8_g64_r8_rps2_bf16_metal_fn,
+            .msl_source = gen.nax_bf16_row_exact_group4_q8_g64_r8_rps2_bf16_metal_msl,
+            .math_mode = gen.nax_bf16_row_exact_group4_q8_g64_r8_rps2_bf16_metal_math_mode,
+        }, dev, cache, enc, v, spec),
+    };
 }
 
 /// Encodes unspecialized runtime-Params 4-matrix Q8-G64 projection (`1..16` rows, `K % 256 == 0`).
@@ -725,6 +887,14 @@ fn makeFakeFacts(shape: []const usize, dtype: op_contract.DType, buf_id: usize, 
         .buffer_id = buf_id,
         .byte_offset = byte_offset,
     };
+}
+
+test "row_exact_qmv: 1 to 8 rows take one weight pass, 9 to 16 take two, all with a listed kernel" {
+    for (1..17) |m| {
+        const rows = kernelRowsForM(@intCast(m));
+        try std.testing.expect(std.mem.indexOfScalar(u32, &Q8G64_KERNEL_ROWS, rows) != null);
+        try std.testing.expectEqual(@as(u32, if (m <= 8) 1 else 2), ceilDiv(@intCast(m), rows));
+    }
 }
 
 test "row_exact_qmv: fail-closed byte_offset alignment validation" {

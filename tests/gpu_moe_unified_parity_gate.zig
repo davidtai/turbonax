@@ -1417,7 +1417,7 @@ test "moe unified parity: oQ4e M=1 == served MlxAffineMoeDecode + M=2..16 verify
         .ns = NS_DIM,
         .e_dim = E_TEST,
     });
-    try std.testing.expectEqual(@as(u32, 7), warmed);
+    try std.testing.expectEqual(@as(u32, 9), warmed);
 
     var arena = try ctx.createArena(192 * 1024 * 1024);
     defer arena.deinit();
@@ -1637,6 +1637,8 @@ test "moe unified parity: oQ4e M=1 == served MlxAffineMoeDecode + M=2..16 verify
         try out_ver.assertHeadTail(0, CANARY_U16, "oq4e_bad_m_out");
     }
 
+    const cache_cnt_before_verify = ctx.pipelines.map.count();
+    const rt_before_verify = ctx.dev.runtimeCompileCount();
     for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }) |m| {
         act_ver.poison(CANARY_U16);
         out_ver.poison(CANARY_U16);
@@ -1683,6 +1685,8 @@ test "moe unified parity: oQ4e M=1 == served MlxAffineMoeDecode + M=2..16 verify
         try std.testing.expectEqual(@as(usize, 0), countDiffsU16(ref_out[0 .. m * H_DIM], out_ver.payload()[0 .. m * H_DIM], "oq4e_ver_s2_out"));
         try out_ver.assertHeadTail(m, CANARY_U16, "oq4e_out_guard");
     }
+    try std.testing.expectEqual(cache_cnt_before_verify, ctx.pipelines.map.count());
+    try std.testing.expectEqual(rt_before_verify, ctx.dev.runtimeCompileCount());
 }
 
 const RoutePattern = enum {
@@ -3146,7 +3150,156 @@ test "moe unified parity: canceling sums S1+S2 across HINT8, HINT4L, oQ4e (M=1, 
     }
 }
 
-test "moe unified parity: oQ4e Form-1 dense BF16 gate (g_w_bf16) M=2,4,8,9,16 0-ULP + fail-closed contract" {
+test "moe unified parity: oQ4e prewarm completeness (max_m=1 warms all 8 Form-1 PSOs -> 0 late compiles across M=2..16)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!isNaxMetal(&ctx)) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(192 * 1024 * 1024);
+    defer arena.deinit();
+
+    const x_all = try arena.allocTensor(&.{ MAX_VERIFY_M, K_DIM }, .bfloat16);
+    const inds_all = try arena.allocTensor(&.{MAX_VERIFY_M * TOPK}, .uint32);
+    const scores_all = try arena.allocTensor(&.{MAX_VERIFY_M * TOPK}, .bfloat16);
+    const gate_dummy = try arena.allocTensor(&.{MAX_VERIFY_M}, .bfloat16);
+    const w_gu_q = try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM / 8 }, .uint32);
+    const w_gu_s = try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM / 64 }, .bfloat16);
+    const w_gu_b = try arena.allocTensor(&.{ E_TEST, 2 * INTER, K_DIM / 64 }, .bfloat16);
+    const sg_w_q = try arena.allocTensor(&.{ NS_DIM, K_DIM / 4 }, .uint32);
+    const sg_w_s = try arena.allocTensor(&.{ NS_DIM, K_DIM / 128 }, .bfloat16);
+    const sg_w_b = try arena.allocTensor(&.{ NS_DIM, K_DIM / 128 }, .bfloat16);
+    const su_w_q = try arena.allocTensor(&.{ NS_DIM, K_DIM / 4 }, .uint32);
+    const su_w_s = try arena.allocTensor(&.{ NS_DIM, K_DIM / 128 }, .bfloat16);
+    const su_w_b = try arena.allocTensor(&.{ NS_DIM, K_DIM / 128 }, .bfloat16);
+    const g_w_q = try arena.allocTensor(&.{ 1, K_DIM / 4 }, .uint32);
+    const g_w_s = try arena.allocTensor(&.{ 1, K_DIM / 64 }, .bfloat16);
+    const g_w_b = try arena.allocTensor(&.{ 1, K_DIM / 64 }, .bfloat16);
+    const g_w_bf16 = try arena.allocTensor(&.{ 1, K_DIM }, .bfloat16);
+    const w_dn_q = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 8 }, .uint32);
+    const w_dn_s = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 64 }, .bfloat16);
+    const w_dn_b = try arena.allocTensor(&.{ E_TEST, H_DIM, INTER / 64 }, .bfloat16);
+    const sd_w_q = try arena.allocTensor(&.{ H_DIM, NS_DIM / 4 }, .uint32);
+    const sd_w_s = try arena.allocTensor(&.{ H_DIM, NS_DIM / 128 }, .bfloat16);
+    const sd_w_b = try arena.allocTensor(&.{ H_DIM, NS_DIM / 128 }, .bfloat16);
+    const oq_stride = TOPK * INTER + NS_DIM + 1;
+    const act_buf = try arena.allocTensor(&.{MAX_VERIFY_M * oq_stride}, .bfloat16);
+    const out_buf = try arena.allocTensor(&.{ MAX_VERIFY_M, H_DIM }, .bfloat16);
+
+    fillBf16(x_all.hostSlice(u16).?, 0xD101, 0.5);
+    fillCollidingRoutes(inds_all.hostSlice(u32).?, scores_all.hostSlice(u16).?, gate_dummy.hostSlice(u16).?, MAX_VERIFY_M, 0xD102);
+
+    // 1. max_m = 1 (matching qwen4's maxUnifiedM(.oq4e) == 1) warms all 9 oQ4e pipelines (including
+    //    fused-router S1 and both _m4 GateUp PSOs); running M = 2, 3, 4, 5, 8, 16 (both Q8-G64 and BF16 gates) must
+    //    compile ZERO late pipelines in a dedicated cache.
+    {
+        var pc16: qs.PipelineCache = .init(std.testing.allocator);
+        defer pc16.deinit();
+        const warmed16 = try moe_u.prewarmMoeUnifiedPack(ctx.dev, &pc16, .oq4e, .{
+            .k_dim = K_DIM,
+            .h_dim = H_DIM,
+            .inter = INTER,
+            .ns = NS_DIM,
+            .e_dim = E_TEST,
+            .max_m = 1,
+        });
+        try std.testing.expectEqual(@as(u32, 9), warmed16);
+        try std.testing.expectEqual(@as(usize, 9), pc16.map.count());
+        const rt_after_prewarm = ctx.dev.runtimeCompileCount();
+
+        for ([_]usize{ 2, 3, 4, 5, 8, 16 }) |m| {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try moe_u.encodeMoeUnifiedVerify(ctx.dev, &pc16, &enc, .{
+                .pack = .oq4e,
+                .m_rows = @intCast(m),
+                .k_dim = K_DIM,
+                .h_dim = H_DIM,
+                .inter = INTER,
+                .ns = NS_DIM,
+                .e_dim = E_TEST,
+                .x_in = try x_all.sliceDim0(0, m),
+                .inds = try inds_all.sliceDim0(0, m * TOPK),
+                .scores = try scores_all.sliceDim0(0, m * TOPK),
+                .w_gu_q = w_gu_q,
+                .w_gu_scales = w_gu_s,
+                .w_gu_biases = w_gu_b,
+                .sg_w_q = sg_w_q,
+                .sg_w_scales = sg_w_s,
+                .sg_w_biases = sg_w_b,
+                .su_w_q = su_w_q,
+                .su_w_scales = su_w_s,
+                .su_w_biases = su_w_b,
+                .g_w_q = g_w_q,
+                .g_w_scales = g_w_s,
+                .g_w_biases = g_w_b,
+                .w_dn_q = w_dn_q,
+                .w_dn_scales = w_dn_s,
+                .w_dn_biases = w_dn_b,
+                .sd_w_q = sd_w_q,
+                .sd_w_scales = sd_w_s,
+                .sd_w_biases = sd_w_b,
+                .act_scratch = act_buf,
+                .out = try out_buf.sliceDim0(0, m),
+            });
+            enc.memoryBarrierBuffers();
+            _ = try moe_u.encodeMoeUnifiedVerify(ctx.dev, &pc16, &enc, .{
+                .pack = .oq4e,
+                .m_rows = @intCast(m),
+                .k_dim = K_DIM,
+                .h_dim = H_DIM,
+                .inter = INTER,
+                .ns = NS_DIM,
+                .e_dim = E_TEST,
+                .x_in = try x_all.sliceDim0(0, m),
+                .inds = try inds_all.sliceDim0(0, m * TOPK),
+                .scores = try scores_all.sliceDim0(0, m * TOPK),
+                .w_gu_q = w_gu_q,
+                .w_gu_scales = w_gu_s,
+                .w_gu_biases = w_gu_b,
+                .sg_w_q = sg_w_q,
+                .sg_w_scales = sg_w_s,
+                .sg_w_biases = sg_w_b,
+                .su_w_q = su_w_q,
+                .su_w_scales = su_w_s,
+                .su_w_biases = su_w_b,
+                .g_w_bf16 = g_w_bf16,
+                .w_dn_q = w_dn_q,
+                .w_dn_scales = w_dn_s,
+                .w_dn_biases = w_dn_b,
+                .sd_w_q = sd_w_q,
+                .sd_w_scales = sd_w_s,
+                .sd_w_biases = sd_w_b,
+                .act_scratch = act_buf,
+                .out = try out_buf.sliceDim0(0, m),
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(@as(usize, 9), pc16.map.count());
+        try std.testing.expectEqual(rt_after_prewarm, ctx.dev.runtimeCompileCount());
+    }
+
+    // 2. max_m = 16 also warms exactly the same 9 Form-1 oQ4e pipelines (including both _m4 bundles).
+    {
+        var pc_full: qs.PipelineCache = .init(std.testing.allocator);
+        defer pc_full.deinit();
+        const warmed_full = try moe_u.prewarmMoeUnifiedPack(ctx.dev, &pc_full, .oq4e, .{
+            .k_dim = K_DIM,
+            .h_dim = H_DIM,
+            .inter = INTER,
+            .ns = NS_DIM,
+            .e_dim = E_TEST,
+            .max_m = 16,
+        });
+        try std.testing.expectEqual(@as(u32, 9), warmed_full);
+        try std.testing.expectEqual(@as(usize, 9), pc_full.map.count());
+        _ = try pc_full.getOrCompileBundle(ctx.dev, bf16_md.bundle_gu_q8g128_g_q8g64_m4);
+        _ = try pc_full.getOrCompileBundle(ctx.dev, bf16_md.bundle_gu_q8g128_g_bf16_m4);
+        try std.testing.expectEqual(@as(usize, 9), pc_full.map.count());
+    }
+}
+
+test "moe unified parity: oQ4e Form-1 dense BF16 gate (g_w_bf16) M=2,3,4,5,8,9,16 0-ULP + fail-closed contract" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (!isNaxMetal(&ctx)) return error.SkipZigTest;
@@ -3158,7 +3311,7 @@ test "moe unified parity: oQ4e Form-1 dense BF16 gate (g_w_bf16) M=2,4,8,9,16 0-
         .ns = NS_DIM,
         .e_dim = E_TEST,
     });
-    try std.testing.expectEqual(@as(u32, 7), warmed);
+    try std.testing.expectEqual(@as(u32, 9), warmed);
 
     var arena = try ctx.createArena(192 * 1024 * 1024);
     defer arena.deinit();
@@ -3287,8 +3440,10 @@ test "moe unified parity: oQ4e Form-1 dense BF16 gate (g_w_bf16) M=2,4,8,9,16 0-
         try out_ver.assertHeadTail(0, CANARY_U16, "oq4e_bf16_gate_refused_out");
     }
 
-    // 2. 0-ULP parity across M = 2, 4, 8, 9, 16 against served `nax_bf16.moe_decode` with `g_w_bf16`.
-    for ([_]usize{ 2, 4, 8, 9, 16 }) |m| {
+    // 2. 0-ULP parity across M = 2, 3, 4, 5, 8, 9, 16 against served `nax_bf16.moe_decode` with `g_w_bf16`.
+    const bf16_cache_cnt_before = ctx.pipelines.map.count();
+    const bf16_rt_before = ctx.dev.runtimeCompileCount();
+    for ([_]usize{ 2, 3, 4, 5, 8, 9, 16 }) |m| {
         const x_m = try x_all.sliceDim0(0, m);
         const inds_m = try inds_all.sliceDim0(0, m * TOPK);
         const scores_m = try scores_all.sliceDim0(0, m * TOPK);
@@ -3394,6 +3549,8 @@ test "moe unified parity: oQ4e Form-1 dense BF16 gate (g_w_bf16) M=2,4,8,9,16 0-
         try act_ver.assertHeadTail(m * oq_stride, CANARY_U16, "oq4e_bf16_gate_act_guard");
         try out_ver.assertHeadTail(m, CANARY_U16, "oq4e_bf16_gate_out_guard");
     }
+    try std.testing.expectEqual(bf16_cache_cnt_before, ctx.pipelines.map.count());
+    try std.testing.expectEqual(bf16_rt_before, ctx.dev.runtimeCompileCount());
 }
 
 // =============================================================================
@@ -3538,7 +3695,7 @@ fn countDiffsU32(a: []const u32, b: []const u32, label: []const u8) usize {
 test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across HINT8 (M=1..4), HINT4L (M=1..8), oQ4e (M=1)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!isNaxMetal(&ctx)) return;
+    if (!isNaxMetal(&ctx)) return error.SkipZigTest;
 
     const E_FULL: usize = 256;
 
@@ -4263,7 +4420,7 @@ test "moe unified parity: fused-router S1 prologue 0-ULP whole MoE step across H
 test "moe unified parity: fused-router S1 adversarial ties, stock MLX ties, and NaN/+Inf/-Inf exact 0-ULP parity" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!isNaxMetal(&ctx)) return;
+    if (!isNaxMetal(&ctx)) return error.SkipZigTest;
 
     const E_FULL: usize = 256;
     const N_ADV: usize = 10;

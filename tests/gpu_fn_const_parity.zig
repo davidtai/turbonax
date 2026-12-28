@@ -135,6 +135,10 @@ test "gpu-fn-const-parity: comptime contract for specialized vs runtime-kept gra
         nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r1_rps1_bf16.single,
         nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r2_rps2_bf16.single,
         nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r4_rps2_bf16.single,
+        nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r5_rps2_bf16.single,
+        nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r6_rps2_bf16.single,
+        nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r7_rps2_bf16.single,
+        nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r8_rps2_bf16.single,
     }) |r| {
         try std.testing.expect(!comptime fusion.params.hasFnConst(r, "m_dim"));
         try std.testing.expect(comptime fusion.params.hasFnConst(r, "n_dim"));
