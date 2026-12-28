@@ -19,6 +19,8 @@
 #include <metal_stdlib>
 #endif
 
+#include "common/split_attn_nonfinite.qkh.hpp"
+
 namespace qs_hooks {
 
 template <int kMaxWVal>
@@ -564,11 +566,11 @@ struct QsaTreeDecSoloMultiqCore {
         static_assert(K37_PASS_W <= 5, "K37_PASS_W must stay <= 5 to keep 0 B stack");
 
         auto run_kv_pass = [&](int w_base) __attribute__((always_inline)) {
-            WAcc s0 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s1 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s2 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s3 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
-            WAcc s4 = { -3.0e38f, 0.0f, float4(0.0f), float4(0.0f) };
+            WAcc s0 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
+            WAcc s1 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
+            WAcc s2 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
+            WAcc s3 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
+            WAcc s4 = { -INFINITY, 0.0f, float4(0.0f), float4(0.0f) };
 
             bool ran_tile = false;
             for (int ti = 0; ti < n_tiles_tot; ++ti) {
@@ -675,8 +677,8 @@ struct QsaTreeDecSoloMultiqCore {
                     bm = max(bm, simd_shuffle_xor(bm, ushort(8)));
                     bm = max(bm, simd_shuffle_xor(bm, ushort(16)));
                     const float m_new = max(st.m, bm);
-                    const float factor = (st.m == -3.0e38f) ? 0.0f : exp2(st.m - m_new);
-                    const float p_wt = (m_new == -INFINITY) ? 0.0f : exp2(y - m_new);
+                    const float factor = (st.m == -INFINITY) ? 0.0f : exp2(st.m - m_new);
+                    const float p_wt = (y == -INFINITY) ? 0.0f : exp2(y - m_new);
                     float lb = p_wt + simd_shuffle_xor(p_wt, ushort(4));
                     lb += simd_shuffle_xor(lb, ushort(8));
                     lb += simd_shuffle_xor(lb, ushort(16));
@@ -716,9 +718,10 @@ struct QsaTreeDecSoloMultiqCore {
                 *reinterpret_cast<device float4*>(pa) = st.a0;
                 *reinterpret_cast<device float4*>(pa + 4) = st.a1;
                 if (lane == 0u) {
-                    const bool empty = (st.l <= 0.0f);
-                    pml[pidx * 2] = empty ? -INFINITY : st.m;
-                    pml[pidx * 2 + 1] = empty ? 0.0f : st.l;
+                    const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+                        ::qs_hooks::QsSplitAttnRule::canonical_ml(st.m, st.l);
+                    pml[pidx * 2] = ml.m;
+                    pml[pidx * 2 + 1] = ml.l;
                 }
             };
             if constexpr (K37_PASS_W > 0) store_w(w_base + 0, s0);

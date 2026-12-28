@@ -15,6 +15,7 @@
 #define QS_QSA_TREE_DECODE_PARTS_CORE_QKH_HPP
 
 #include "qsa/qsa_decode_core.qkh.hpp"
+#include "common/split_attn_nonfinite.qkh.hpp"
 
 namespace qs_qsa_tree_dec_detail {
 
@@ -289,7 +290,7 @@ struct QsaTreeDecodePartsCore {
         const int j_lo = split * CH;
         const int j_hi = metal::min(j_lo + CH, L);
 
-        float m_acc = -3.0e38f;
+        float m_acc = -INFINITY;
         float l_acc = 0.0f;
         float4 acc_lo = float4(0.0f);
         float4 acc_hi = float4(0.0f);
@@ -406,8 +407,8 @@ struct QsaTreeDecodePartsCore {
                 bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                 bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
                 const float m_new = metal::max(m_acc, bm);
-                const float factor = (m_acc == -3.0e38f) ? 0.0f : metal::exp2(m_acc - m_new);
-                const float p_wt = (m_new == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
+                const float factor = (m_acc == -INFINITY) ? 0.0f : metal::exp2(m_acc - m_new);
+                const float p_wt = (y == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
                 float lb = p_wt + metal::simd_shuffle_xor(p_wt, ushort(4));
                 lb += metal::simd_shuffle_xor(lb, ushort(8));
                 lb += metal::simd_shuffle_xor(lb, ushort(16));
@@ -428,8 +429,9 @@ struct QsaTreeDecodePartsCore {
         const long pidx = ((long)head * (long)qL + (long)s) * (long)NS + (long)split;
         StoreT::store_pacc8(b, pidx, lane, acc_lo, acc_hi);
         if (lane == 0u) {
-            const bool empty = (j_lo >= j_hi) || (l_acc <= 0.0f);
-            StoreT::store_pml(b, pidx, empty ? -INFINITY : m_acc, empty ? 0.0f : l_acc);
+            const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+                ::qs_hooks::QsSplitAttnRule::canonical_ml(m_acc, l_acc);
+            StoreT::store_pml(b, pidx, ml.m, ml.l);
         }
 #else
         (void)b;

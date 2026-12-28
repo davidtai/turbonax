@@ -12,6 +12,8 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #endif
 
+#include "common/split_attn_nonfinite.qkh.hpp"
+
 namespace qs_qsa_served_detail {
 
 #if defined(__METAL_VERSION__)
@@ -242,8 +244,10 @@ struct SparseDecodePartsStore {
         *reinterpret_cast<device float4*>(pa) = float4(acc[0], acc[1], acc[2], acc[3]);
         *reinterpret_cast<device float4*>(pa + 4) = float4(acc[4], acc[5], acc[6], acc[7]);
         if (lane == 0u) {
-            pml[row_out * 2l] = (l_acc > 0.0f) ? m_acc : -INFINITY;
-            pml[row_out * 2l + 1l] = l_acc;
+            const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+                ::qs_hooks::QsSplitAttnRule::canonical_ml(m_acc, l_acc);
+            pml[row_out * 2l] = ml.m;
+            pml[row_out * 2l + 1l] = ml.l;
         }
     }
 #endif
@@ -777,7 +781,7 @@ struct SparseDecodePartsCore {
 #pragma clang loop unroll(full)
         for (int d = 0; d < 8; ++d) qf[d] *= scale_log2e;
 
-        float m_acc = -3.0e38f;
+        float m_acc = -INFINITY;
         float l_acc = 0.0f;
         float acc[8];
 #pragma clang loop unroll(full)
@@ -843,8 +847,8 @@ struct SparseDecodePartsCore {
                 bm = metal::max(bm, simd_shuffle_xor(bm, 8));
                 bm = metal::max(bm, simd_shuffle_xor(bm, 16));
                 const float m_new = metal::max(m_acc, bm);
-                const float factor = (m_acc == -3.0e38f) ? 0.0f : metal::exp2(m_acc - m_new);
-                const float p_wt = (m_new == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
+                const float factor = (m_acc == -INFINITY) ? 0.0f : metal::exp2(m_acc - m_new);
+                const float p_wt = (y == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
                 float lb = p_wt + simd_shuffle_xor(p_wt, 4);
                 lb += simd_shuffle_xor(lb, 8);
                 lb += simd_shuffle_xor(lb, 16);
@@ -863,13 +867,6 @@ struct SparseDecodePartsCore {
             }
         }
 
-        bool q_nf = false;
-#pragma clang loop unroll(full)
-        for (int d = 0; d < 8; ++d) q_nf |= qs_is_nonfinite_f32(qf[d]);
-        if (metal::simd_any(q_nf) || qs_is_nonfinite_f32(m_acc) || qs_is_nonfinite_f32(l_acc)) {
-            m_acc = qs_qnan_f32();
-            l_acc = qs_qnan_f32();
-        }
         const long row_out = long(head) * long(NS) + long(split);
         Store::store_partial(b, row_out, lane, acc, m_acc, l_acc);
 #else
@@ -913,13 +910,15 @@ struct SparseDecodeMergeCore {
         if (sg == 0u) {
             constexpr int SLOTS = (NS + 31) / 32;
             float ms[SLOTS], ls[SLOTS];
-            float M = -3.0e38f;
+            float M = -INFINITY;
+            bool m_ok = true;
 #pragma clang loop unroll(full)
             for (int s_i = 0; s_i < SLOTS; ++s_i) {
                 const int j = int(lane) + s_i * 32;
                 const long r_i = long(head) * long(NS) + long(j);
-                ms[s_i] = (j < NS) ? Loader::load_pml(b, r_i * 2l) : -3.0e38f;
+                ms[s_i] = (j < NS) ? Loader::load_pml(b, r_i * 2l) : -INFINITY;
                 ls[s_i] = (j < NS) ? Loader::load_pml(b, r_i * 2l + 1l) : 0.0f;
+                m_ok &= ::qs_hooks::QsSplitAttnRule::ml_ok(ms[s_i], ls[s_i]);
                 if (ls[s_i] > 0.0f) M = metal::max(M, ms[s_i]);
             }
             M = simd_max(M);
@@ -931,8 +930,8 @@ struct SparseDecodeMergeCore {
                 if (j < NS) wts[j] = w;
                 Z += w * ls[s_i];
             }
-            Z = simd_sum(Z);
-            if (lane == 0u) zsum[0] = (metal::fabs(Z) <= 3.402823466e+38f) ? Z : qs_qnan_f32();
+            Z = simd_sum(m_ok ? Z : qs_qnan_f32());
+            if (lane == 0u) zsum[0] = ::qs_hooks::QsSplitAttnRule::merge_denom(Z, true);
         }
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -943,7 +942,7 @@ struct SparseDecodeMergeCore {
             a[j & 3] = metal::fma(wts[j], pa[long(j) * 256l], a[j & 3]);
         }
         const float denom = zsum[0];
-        const float val = (denom == 0.0f) ? 0.0f : (((a[0] + a[1]) + (a[2] + a[3])) / denom);
+        const float val = ::qs_hooks::QsSplitAttnRule::finish((a[0] + a[1]) + (a[2] + a[3]), denom);
         Store::store_elem(b, long(head) * 256l + long(d), val);
         (void)p;
 #else

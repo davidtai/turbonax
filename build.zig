@@ -2872,6 +2872,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax_qsa", .module = qsa_mod },
             .{ .name = "turbonax_dflash2", .module = dflash2_mod },
+            .{ .name = "turbonax_attn", .module = attn_mod },
         },
     });
     const attn_nonfinite_test = addStrictTest(b, .{

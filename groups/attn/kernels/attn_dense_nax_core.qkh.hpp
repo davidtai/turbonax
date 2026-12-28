@@ -25,6 +25,8 @@ constant bool tnx_fc_dense_align_k    [[function_constant(5)]];
 constant bool tnx_fc_dense_has_window [[function_constant(6)]];
 #endif
 
+#include "common/split_attn_nonfinite.qkh.hpp"
+
 namespace qs_hooks {
 
 template <int DK_VAL, int DV_VAL, int WM_VAL, int WN_VAL, bool IS_F16>
@@ -567,8 +569,10 @@ struct AttnDenseNaxCore {
                 _Pragma("clang loop unroll(full)")
                 for (short i = 0; i < kRowsPT; ++i) {
                     const int64_t r = srow0 + sm + i * otile_t::kFragRowsJump;
-                    state_out[r * kSW + DV] = max_score[i];
-                    state_out[r * kSW + DV + 1] = sum_score[i];
+                    const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+                        ::qs_hooks::QsSplitAttnRule::canonical_ml(max_score[i], sum_score[i]);
+                    state_out[r * kSW + DV] = ml.m;
+                    state_out[r * kSW + DV + 1] = ml.l;
                 }
             }
             return;
@@ -577,7 +581,9 @@ struct AttnDenseNaxCore {
         metal::vec<float, kRowsPT> rcp;
         _Pragma("clang loop unroll(full)")
         for (short i = 0; i < kRowsPT; ++i) {
-            rcp[i] = (sum_score[i] > 0.0f) ? (1.0f / sum_score[i]) : 0.0f;
+            const float denom = ::qs_hooks::QsSplitAttnRule::merge_denom(
+                sum_score[i], ::qs_hooks::QsSplitAttnRule::ml_ok(max_score[i], sum_score[i]));
+            rcp[i] = ::qs_hooks::QsSplitAttnRule::finish_rcp(denom);
         }
         Otile.template row_bin_op<MulOpT>(rcp);
 

@@ -67,7 +67,7 @@ Slot contracts are in `makeSimpleMapGraph` in `groups/dflash2/src/graphs.zig`: r
 - QK is `simdgroup_multiply_accumulate` in `half` with `float` accumulators; scores are scaled by `qscale = rsqrt(128.0f) * LOG2E`.
 - Visibility: `diff = (n + row) - key`; visible when `diff >= 0 && diff < window` (causal). Masked elements get `-INFINITY`.
 - Online softmax uses `fast::exp2`, `row_max` updated per tile, `factor = fast::exp2(row_max - new_max)`, `row_sum = row_sum * factor + tile_sum`; probabilities are converted to `half` before the PV multiply. PV accumulates into `float` 8x8 fragments, rescaled by `factor` per tile.
-- Output: raw `acc` values plus `ml[at*2] = row_max`, `ml[at*2 + 1] = row_sum` written by `fn == 0`.
+- Output: raw `acc` values plus `ml` canonicalized via `QsSplitAttnRule::canonical_ml` (`(-INFINITY, 0)` when empty, `(-INFINITY, qNaN)` when non-finite), written by `fn == 0`.
 - The file header states exact 0-ULP equivalence with `msv_q4dflash2_attn_part`.
 
 ## Tests

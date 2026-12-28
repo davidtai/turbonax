@@ -15,6 +15,8 @@
 #include <metal_stdlib>
 #endif
 
+#include "common/split_attn_nonfinite.qkh.hpp"
+
 #ifndef TNX_QSA_HEAD_DIM
 #error "TNX_QSA_HEAD_DIM must be defined by turbonax-fusion-gen from groups/qsa/src/graphs.zig"
 #endif
@@ -456,8 +458,10 @@ struct QsaDecodePartialStore {
         *reinterpret_cast<device float4*>(pa) = acc_lo;
         *reinterpret_cast<device float4*>(pa + 4) = acc_hi;
         if (lane == 0u) {
-            pml[row_out * 2l] = (l_acc > 0.0f) ? m_acc : -INFINITY;
-            pml[row_out * 2l + 1l] = l_acc;
+            const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+                ::qs_hooks::QsSplitAttnRule::canonical_ml(m_acc, l_acc);
+            pml[row_out * 2l] = ml.m;
+            pml[row_out * 2l + 1l] = ml.l;
         }
     }
 #endif
@@ -591,7 +595,7 @@ struct QsaDecodePartsCore {
         const float4 qf_lo = q_raw.lo * scale_log2e;
         const float4 qf_hi = q_raw.hi * scale_log2e;
 
-        float m_acc = -3.0e38f;
+        float m_acc = -INFINITY;
         float l_acc = 0.0f;
         float4 acc_lo = float4(0.0f);
         float4 acc_hi = float4(0.0f);
@@ -662,8 +666,8 @@ struct QsaDecodePartsCore {
                     bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                     bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
                     const float m_new = metal::max(m_acc, bm);
-                    const float factor = (m_acc == -3.0e38f) ? 0.0f : metal::exp2(m_acc - m_new);
-                    const float p_wt = (m_new == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
+                    const float factor = (m_acc == -INFINITY) ? 0.0f : metal::exp2(m_acc - m_new);
+                    const float p_wt = (y == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
                     float lb = p_wt + metal::simd_shuffle_xor(p_wt, ushort(4));
                     lb += metal::simd_shuffle_xor(lb, ushort(8));
                     lb += metal::simd_shuffle_xor(lb, ushort(16));
@@ -728,8 +732,8 @@ struct QsaDecodePartsCore {
                     bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                     bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
                     const float m_new = metal::max(m_acc, bm);
-                    const float factor = (m_acc == -3.0e38f) ? 0.0f : metal::exp2(m_acc - m_new);
-                    const float p_wt = (m_new == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
+                    const float factor = (m_acc == -INFINITY) ? 0.0f : metal::exp2(m_acc - m_new);
+                    const float p_wt = (y == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
                     float lb = p_wt + metal::simd_shuffle_xor(p_wt, ushort(4));
                     lb += metal::simd_shuffle_xor(lb, ushort(8));
                     lb += metal::simd_shuffle_xor(lb, ushort(16));
@@ -938,8 +942,8 @@ struct QsaDecodePartsCore {
                         bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                         bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
                         const float m_new = metal::max(m_acc, bm);
-                        const float factor = (m_acc == -3.0e38f) ? 0.0f : metal::exp2(m_acc - m_new);
-                        const float p_wt = (m_new == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
+                        const float factor = (m_acc == -INFINITY) ? 0.0f : metal::exp2(m_acc - m_new);
+                        const float p_wt = (y == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
                         float lb = p_wt + metal::simd_shuffle_xor(p_wt, ushort(4));
                         lb += metal::simd_shuffle_xor(lb, ushort(8));
                         lb += metal::simd_shuffle_xor(lb, ushort(16));
@@ -990,8 +994,8 @@ struct QsaDecodePartsCore {
                         bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(8)));
                         bm = metal::max(bm, metal::simd_shuffle_xor(bm, ushort(16)));
                         const float m_new = metal::max(m_acc, bm);
-                        const float factor = (m_acc == -3.0e38f) ? 0.0f : metal::exp2(m_acc - m_new);
-                        const float p_wt = (m_new == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
+                        const float factor = (m_acc == -INFINITY) ? 0.0f : metal::exp2(m_acc - m_new);
+                        const float p_wt = (y == -INFINITY) ? 0.0f : metal::exp2(y - m_new);
                         float lb = p_wt + metal::simd_shuffle_xor(p_wt, ushort(4));
                         lb += metal::simd_shuffle_xor(lb, ushort(8));
                         lb += metal::simd_shuffle_xor(lb, ushort(16));
@@ -1019,15 +1023,6 @@ struct QsaDecodePartsCore {
             }
         }
 
-        const bool q_nf =
-            qs_is_nonfinite_f32(qf_lo.x) | qs_is_nonfinite_f32(qf_lo.y) |
-            qs_is_nonfinite_f32(qf_lo.z) | qs_is_nonfinite_f32(qf_lo.w) |
-            qs_is_nonfinite_f32(qf_hi.x) | qs_is_nonfinite_f32(qf_hi.y) |
-            qs_is_nonfinite_f32(qf_hi.z) | qs_is_nonfinite_f32(qf_hi.w);
-        if (metal::simd_any(q_nf) || qs_is_nonfinite_f32(m_acc) || qs_is_nonfinite_f32(l_acc)) {
-            m_acc = qs_qnan_f32();
-            l_acc = qs_qnan_f32();
-        }
         const long row_out = Loader::out_row_idx(p, row, head, NS, split);
         Store::store_partial(b, row_out, lane, acc_lo, acc_hi, m_acc, l_acc);
 #else
@@ -1070,17 +1065,19 @@ struct QsaDecodeMergeCore {
 
         static_assert(SLOTS >= 1 && SLOTS <= 4, "QsaDecodeMergeCore supports NS <= 128");
         if (QS_HW_WARP_ID() == 0u) {
-            float4 ms = float4(-3.0e38f);
+            float4 ms = float4(-INFINITY);
             float4 ls = float4(0.0f);
-            float M = -3.0e38f;
+            float M = -INFINITY;
+            bool m_ok = true;
 #pragma clang loop unroll(full)
             for (int s_i = 0; s_i < SLOTS; ++s_i) {
                 const int j = (int)lane + s_i * 32;
                 const long r_i = (long)slot * (long)NS + (long)j;
-                const float mv = (j < NS) ? Loader::load_pml(b, r_i * 2l) : -3.0e38f;
+                const float mv = (j < NS) ? Loader::load_pml(b, r_i * 2l) : -INFINITY;
                 const float lv = (j < NS) ? Loader::load_pml(b, r_i * 2l + 1l) : 0.0f;
                 ms[s_i] = mv;
                 ls[s_i] = lv;
+                m_ok &= ::qs_hooks::QsSplitAttnRule::ml_ok(mv, lv);
                 if (lv > 0.0f) M = metal::max(M, mv);
             }
             M = metal::simd_max(M);
@@ -1093,8 +1090,8 @@ struct QsaDecodeMergeCore {
                 if (j < NS) wts[j] = w;
                 Z += w * lv;
             }
-            Z = metal::simd_sum(Z);
-            if (lane == 0u) zsum[0] = (metal::fabs(Z) <= 3.402823466e+38f) ? Z : qs_qnan_f32();
+            Z = metal::simd_sum(m_ok ? Z : qs_qnan_f32());
+            if (lane == 0u) zsum[0] = ::qs_hooks::QsSplitAttnRule::merge_denom(Z, true);
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -1111,7 +1108,7 @@ struct QsaDecodeMergeCore {
             else a3 = metal::fma(w, pv, a3);
         }
         const float denom = zsum[0];
-        const float out_val = (denom == 0.0f) ? 0.0f : (((a0 + a1) + (a2 + a3)) / denom);
+        const float out_val = ::qs_hooks::QsSplitAttnRule::finish((a0 + a1) + (a2 + a3), denom);
         Store::store_elem(b, Loader::out_elem_idx(p, head, row, d), out_val);
 #else
         (void)b;

@@ -16,6 +16,8 @@
 #include <metal_simdgroup_matrix>
 #endif
 
+#include "common/split_attn_nonfinite.qkh.hpp"
+
 namespace qs_hooks {
 
 struct Dflash2AttnPartLoader {
@@ -237,27 +239,7 @@ struct Dflash2AttnPartCore {
 #undef DF2_PV_MMA
         }
 
-        if (simd_any(row_ok && row_sum == 0.0f)) {
-            uint q_nf = 0u;
-            if (row_ok && row_sum == 0.0f) {
-                const device bfloat* qb_ = reinterpret_cast<const device bfloat*>(b.qs__op_q)
-                    + (size_t(head) * size_t(Q_LEN) + size_t(fm)) * size_t(D) + size_t(fn);
-                for (int db_ = 0; db_ < 16; ++db_) {
-                    const float f0_ = float(qb_[size_t(db_ * 8)]);
-                    const float f1_ = float(qb_[size_t(db_ * 8 + 1)]);
-                    q_nf |= (uint)(!(metal::fabs(f0_) <= 3.402823466e+38f)) | (uint)(!(metal::fabs(f1_) <= 3.402823466e+38f));
-                }
-            }
-            q_nf |= simd_shuffle_xor(q_nf, ushort(1));
-            q_nf |= simd_shuffle_xor(q_nf, ushort(8));
-            if (row_ok && row_sum == 0.0f && q_nf != 0u) row_sum = qs_qnan_f32();
-        }
-
         if (row_ok) {
-            if (!(metal::fabs(row_max) <= 3.402823466e+38f) || !(metal::fabs(row_sum) <= 3.402823466e+38f)) {
-                row_max = qs_qnan_f32();
-                row_sum = qs_qnan_f32();
-            }
             const size_t at = (size_t(split) * size_t(Q_LEN) + size_t(fm)) * size_t(HQ) + size_t(head);
 #define DF2_STORE_PART(DB_)                                                              \
             b.qs__op_part[at * size_t(D) + size_t((DB_) * 8) + size_t(fn)] = acc_##DB_.thread_elements()[0]; \
@@ -265,8 +247,10 @@ struct Dflash2AttnPartCore {
             DF2_FOR_DB16(DF2_STORE_PART)
 #undef DF2_STORE_PART
             if (fn == 0) {
-                b.qs__op_ml[at * 2u] = row_max;
-                b.qs__op_ml[at * 2u + 1u] = row_sum;
+                const ::qs_hooks::QsSplitAttnRule::MlPair ml =
+                    ::qs_hooks::QsSplitAttnRule::canonical_ml(row_max, row_sum);
+                b.qs__op_ml[at * 2u] = ml.m;
+                b.qs__op_ml[at * 2u + 1u] = ml.l;
             }
         }
 #undef DF2_FOR_DB16

@@ -1133,6 +1133,26 @@ fn runFamilyC(allocator: std.mem.Allocator, ctx: *qs.Context, do_timing: bool, t
                 enc.end();
                 _ = try cb.commitAndWait();
             }
+            // v1 `msv_q4dflash2_attn_part` writes its `-1e30f` start sentinel on empty splits (`l == 0`),
+            // whereas v2 `Dflash2AttnPartCore` canonicalizes empty splits to `(-INFINITY, 0.0f)` via
+            // `QsSplitAttnRule::canonical_ml`. Verify that exact Rule 1 encoding on every empty split and
+            // normalize v1's empty sentinel before running 0-ULP + mutant checks over all active splits.
+            {
+                const ml1 = ml_v1.slice(f32);
+                const ml2 = ml_v2.slice(f32);
+                var empty_splits: usize = 0;
+                var si: usize = 0;
+                while (si < ml1.len) : (si += 2) {
+                    if (ml1[si + 1] == 0.0) {
+                        try std.testing.expectEqual(@as(f32, -1.0e30), ml1[si]);
+                        try std.testing.expectEqual(-std.math.inf(f32), ml2[si]);
+                        try std.testing.expectEqual(@as(f32, 0.0), ml2[si + 1]);
+                        ml1[si] = -std.math.inf(f32);
+                        empty_splits += 1;
+                    }
+                }
+                if (sk.splits == 45) try std.testing.expect(empty_splits > 0);
+            }
             const p_pairs = [_]harness.OutputPair{
                 .{ .name = "part", .v1 = part_v1.gt, .v2 = part_v2.gt },
                 .{ .name = "ml", .v1 = ml_v1.gt, .v2 = ml_v2.gt },

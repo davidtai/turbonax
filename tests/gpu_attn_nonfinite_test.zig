@@ -16,12 +16,17 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const qsa = @import("turbonax_qsa");
 const dflash2 = @import("turbonax_dflash2");
+const attn = @import("turbonax_attn");
 
 const BF16_QNAN: u16 = 0x7FC0;
 const BF16_POS_INF: u16 = 0x7F80;
 const BF16_NEG_INF: u16 = 0xFF80;
 const BF16_POS_QUARTER: u16 = 0x3E80; // +0.25
 const BF16_POS_ONE: u16 = 0x3F80; // +1.0
+const BF16_NEG_ONE: u16 = 0xBF80; // -1.0
+const BF16_HUGE_POS: u16 = 0x7F71; // ~3.20416e38f (> 3.0e38f sentinel)
+const BF16_TWO: u16 = 0x4000; // +2.0
+const BF16_THREE: u16 = 0x4040; // +3.0
 
 fn isBf16NonFinite(bits: u16) bool {
     return (bits & 0x7F80) == 0x7F80;
@@ -52,12 +57,75 @@ fn fillPaccPml(pacc: []f32, pml: []f32, rows: usize, ns: usize, d: usize, seed: 
                 pml[off * 2 + 1] = 0.5 + r.float(f32) * 3.0;
                 for (0..d) |c| pacc[off * d + c] = (r.float(f32) - 0.5) * 2.0;
             } else {
-                pml[off * 2 + 0] = -3.0e38;
+                // Canonical empty split matching QsSplitAttnRule::canonical_ml (-Inf, 0.0f).
+                pml[off * 2 + 0] = -std.math.inf(f32);
                 pml[off * 2 + 1] = 0.0;
                 for (0..d) |c| pacc[off * d + c] = 0.0;
             }
         }
     }
+}
+
+fn applyUniquePatch(
+    allocator: std.mem.Allocator,
+    src: []const u8,
+    label: []const u8,
+    needle: []const u8,
+    replacement: []const u8,
+) ![]u8 {
+    const first = std.mem.indexOf(u8, src, needle) orelse {
+        std.debug.print("[MUTANT {s}] FAIL: needle not found\n", .{label});
+        return error.MutantNeedleNotFound;
+    };
+    if (std.mem.indexOfPos(u8, src, first + 1, needle) != null) {
+        std.debug.print("[MUTANT {s}] FAIL: needle ambiguous (>1 match)\n", .{label});
+        return error.MutantNeedleAmbiguous;
+    }
+    const out = try allocator.alloc(u8, src.len - needle.len + replacement.len);
+    @memcpy(out[0..first], src[0..first]);
+    @memcpy(out[first .. first + replacement.len], replacement);
+    @memcpy(out[first + replacement.len ..], src[first + needle.len ..]);
+    return out;
+}
+
+fn compilePatchedBundleFc(
+    allocator: std.mem.Allocator,
+    ctx: *qs.Context,
+    bundle: qs.KernelBundle,
+    fc: *const qs.FnConstants,
+    label: []const u8,
+    needle: []const u8,
+    replacement: []const u8,
+) !qs.Pipeline {
+    const src = bundle.msl_source orelse return error.MissingMslSource;
+    const patched = try applyUniquePatch(allocator, src, label, needle, replacement);
+    defer allocator.free(patched);
+    return ctx.pipelines.getOrCompileLangFc(ctx.dev, .msl, patched, bundle.fn_name_z, bundle.math_mode, fc);
+}
+
+fn dispatchRawPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    ro_bufs: []const qs.Tensor,
+    rw_bufs: []const qs.Tensor,
+    comptime ParamsT: type,
+    params: *const ParamsT,
+    grid: [3]u32,
+    tg: [3]u32,
+) !void {
+    const ticket = qs.op_contract.mintTestTicket();
+    try enc.bindPipeline(ticket, pso);
+    var slot: u32 = 0;
+    for (ro_bufs) |t| {
+        try enc.setTensorReadOnly(t, slot);
+        slot += 1;
+    }
+    for (rw_bufs) |t| {
+        try enc.setTensor(t, slot);
+        slot += 1;
+    }
+    try enc.setValue(ParamsT, params, slot);
+    try enc.launchThreadgroups(ticket, grid, tg);
 }
 
 fn expectRowNonFinite(buf: []const u16, row_off: usize, d: usize, label: []const u8) !void {
@@ -67,6 +135,69 @@ fn expectRowNonFinite(buf: []const u16, row_off: usize, d: usize, label: []const
             return error.TestUnexpectedResult;
         }
     }
+}
+
+fn expectRowAnyFinite(buf: []const u16, row_off: usize, d: usize, label: []const u8) !void {
+    for (buf[row_off .. row_off + d]) |bits| {
+        if (!isBf16NonFinite(bits)) return;
+    }
+    std.debug.print("[MUTANT FAIL {s}] revert mutant still produced non-finite (did not catch!)\n", .{label});
+    return error.TestUnexpectedResult;
+}
+
+test "gpu-attn-nonfinite: FP primitive pin under mlx_safe (fast::exp2/exp NaN & -Inf, 0/0=NaN)" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void fp_pin_mlx_safe(
+        \\    device const float* inp [[buffer(0)]],
+        \\    device float* outp [[buffer(1)]],
+        \\    uint tid [[thread_position_in_grid]])
+        \\{
+        \\    if (tid != 0u) return;
+        \\    const float nan_v = inp[0];
+        \\    const float ninf_v = inp[1];
+        \\    const float zero_v = inp[2];
+        \\    outp[0] = fast::exp2(nan_v);
+        \\    outp[1] = fast::exp2(ninf_v);
+        \\    outp[2] = fast::exp(nan_v);
+        \\    outp[3] = fast::exp(ninf_v);
+        \\    outp[4] = zero_v / zero_v;
+        \\    outp[5] = 0.0f * nan_v;
+        \\}
+    ;
+    const pso = try ctx.pipelines.getOrCompileLangFc(ctx.dev, .msl, msl, "fp_pin_mlx_safe", .mlx_safe, &.none);
+    const inp = try arena.allocTensor(&.{3}, .float32);
+    const outp = try arena.allocTensor(&.{6}, .float32);
+    inp.hostSlice(f32).?[0] = std.math.nan(f32);
+    inp.hostSlice(f32).?[1] = -std.math.inf(f32);
+    inp.hostSlice(f32).?[2] = 0.0;
+    @memset(outp.hostSlice(f32).?, 123.0);
+
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    const ticket = qs.op_contract.mintTestTicket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(inp, 0);
+    try enc.setTensor(outp, 1);
+    try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const o = outp.hostSlice(f32).?;
+    try std.testing.expect(std.math.isNan(o[0])); // fast::exp2(NaN) == NaN
+    try std.testing.expectEqual(@as(f32, 0.0), o[1]); // fast::exp2(-Inf) == 0.0
+    try std.testing.expect(std.math.isNan(o[2])); // fast::exp(NaN) == NaN
+    try std.testing.expectEqual(@as(f32, 0.0), o[3]); // fast::exp(-Inf) == 0.0
+    try std.testing.expect(std.math.isNan(o[4])); // 0.0 / 0.0 == NaN under mlx_safe
+    try std.testing.expect(std.math.isNan(o[5])); // 0.0 * NaN == NaN
 }
 
 const BAD_PML_CASES = [_]struct { label: []const u8, slot: usize, val: f32 }{
@@ -659,4 +790,1575 @@ test "gpu-attn-nonfinite: Dflash2AttnPartCore split-K + Merge propagates kb=NaN 
             }
         }
     }
+}
+
+// =============================================================================
+// Extended Split-Attention Non-Finite Contract Suite (MAP.md Tests 1..7 + #259)
+// =============================================================================
+
+test "gpu-attn-nonfinite: QsaSmallSMergeCore NS<=128 empty-split stale NaN/Inf in pacc does not poison valid output and all-empty returns NaN" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.verify_tree_sdpa.SMALL_S_MERGE_BUNDLE);
+    const hq: usize = 16;
+    const ql: usize = 2;
+    const d: usize = 256;
+
+    for ([_]usize{ 8, 32, 64, 65 }) |ns| {
+        try arena.reset();
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+
+        fillPaccPml(pacc.hostSlice(f32).?, pml.hostSlice(f32).?, hq * ql, ns, d, 0xF4_9000 + ns);
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+        defer allocator.free(base);
+        for (base) |b| try std.testing.expect(!isBf16NonFinite(b));
+
+        // Poison pacc of empty splits (`l == 0`) with stale NaN, +Inf, and -Inf.
+        const pml_s = pml.hostSlice(f32).?;
+        const pacc_s = pacc.hostSlice(f32).?;
+        const stale_vals = [_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) };
+        for (0..(hq * ql)) |r| {
+            for (0..ns) |sp| {
+                const off = r * ns + sp;
+                if (pml_s[off * 2 + 1] == 0.0) {
+                    const poison = stale_vals[(r + sp) % stale_vals.len];
+                    for (0..d) |c| pacc_s[off * d + c] = poison;
+                }
+            }
+        }
+        // Make row 0 completely empty (`l == 0, m == -Inf` on every split) -> Rule 3: MUST return NaN (`0/0`), NOT 0!
+        for (0..ns) |sp| {
+            pml_s[sp * 2 + 0] = -std.math.inf(f32);
+            pml_s[sp * 2 + 1] = 0.0;
+            for (0..d) |c| pacc_s[sp * d + c] = 0.0;
+        }
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const got = out.hostSlice(u16).?;
+        try expectRowNonFinite(got, 0, d, "QsaSmallSMerge all-empty -> NaN (Rule 3)");
+        for (1..(hq * ql)) |r| {
+            try std.testing.expectEqualSlices(u16, base[r * d .. (r + 1) * d], got[r * d .. (r + 1) * d]);
+        }
+    }
+}
+
+test "gpu-attn-nonfinite: Merge contract (L1) across QsaDecodeMerge, MergeGate, SparseDecodeMerge, SmallSMerge, and Dflash2AttnMerge (+ Rule 3 mutant)" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const L1Case = struct { label: []const u8, m: f32, l: f32, clear_row: bool };
+    const l1_cases = [_]L1Case{
+        .{ .label = "m=NaN,l=0 (L1)", .m = std.math.nan(f32), .l = 0.0, .clear_row = false },
+        .{ .label = "m=-Inf,l=1 (L1)", .m = -std.math.inf(f32), .l = 1.0, .clear_row = false },
+        .{ .label = "l=-Inf (L1)", .m = 0.25, .l = -std.math.inf(f32), .clear_row = false },
+        .{ .label = "all-empty (F1/Rule3)", .m = -std.math.inf(f32), .l = 0.0, .clear_row = true },
+    };
+
+    // 1) QsaDecodeMergeCore (NS=64)
+    {
+        try arena.reset();
+        const plan = try qsa.decode.QsaDecodeSplitPlan.init(2048, 512, 4);
+        const hq: usize = 16;
+        const ns: usize = plan.n_splits;
+        const d: usize = 256;
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        fillPaccPml(pacc.hostSlice(f32).?, pml.hostSlice(f32).?, hq, ns, d, 0xF4_7001);
+        const pml_clean = try allocator.dupe(f32, pml.hostSlice(f32).?);
+        defer allocator.free(pml_clean);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.decode.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out, .plan = plan });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+        defer allocator.free(base);
+
+        for (l1_cases) |tc| {
+            for ([_]usize{ 1, ns - 1 }) |sp| {
+                @memcpy(pml.hostSlice(f32).?, pml_clean);
+                const ps = pml.hostSlice(f32).?;
+                if (tc.clear_row) {
+                    for (0..ns) |s| {
+                        ps[(4 * ns + s) * 2 + 0] = -std.math.inf(f32);
+                        ps[(4 * ns + s) * 2 + 1] = 0.0;
+                    }
+                }
+                ps[(4 * ns + sp) * 2 + 0] = tc.m;
+                ps[(4 * ns + sp) * 2 + 1] = tc.l;
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try qsa.decode.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out, .plan = plan });
+                enc.end();
+                _ = try cb.commitAndWait();
+                const got = out.hostSlice(u16).?;
+                for (0..hq) |h| {
+                    if (h == 4) try expectRowNonFinite(got, h * d, d, tc.label) else try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
+                }
+            }
+        }
+    }
+
+    // 2) QsaDecodeMergeGateCore (both .bf16 and .fwht256_rot stores, NS=65)
+    for ([_]qsa.qsa_unified.OutEpilogueKind{ .bf16, .fwht256_rot }) |epi| {
+        try arena.reset();
+        const m_rows: usize = 2;
+        const hq: usize = 16;
+        const ns: usize = 65;
+        const d: usize = 256;
+        const pacc = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(ns), 2 }, .float32);
+        const gate_in = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
+        const out = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
+        fillPaccPml(pacc.hostSlice(f32).?, pml.hostSlice(f32).?, m_rows * hq, ns, d, @as(u64, 0xF4_7100) + @intFromEnum(epi));
+        @memset(gate_in.hostSlice(u16).?, BF16_POS_ONE);
+        const pml_clean = try allocator.dupe(f32, pml.hostSlice(f32).?);
+        defer allocator.free(pml_clean);
+
+        const spec: qsa.qsa_unified.DecodeMergeGateSpec = .{
+            .pacc = pacc,
+            .pml = pml,
+            .gate_in = gate_in,
+            .out = if (epi == .bf16) out else null,
+            .x_rot = if (epi == .fwht256_rot) out else null,
+            .epilogue = epi,
+            .gate_mode = .pre_sigmoid_bf16,
+        };
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+        defer allocator.free(base);
+
+        const tgt_slot: usize = 1 * hq + 5;
+        for (l1_cases) |tc| {
+            for ([_]usize{ 1, ns - 1 }) |sp| {
+                @memcpy(pml.hostSlice(f32).?, pml_clean);
+                const ps = pml.hostSlice(f32).?;
+                if (tc.clear_row) {
+                    for (0..ns) |s| {
+                        ps[(tgt_slot * ns + s) * 2 + 0] = -std.math.inf(f32);
+                        ps[(tgt_slot * ns + s) * 2 + 1] = 0.0;
+                    }
+                }
+                ps[(tgt_slot * ns + sp) * 2 + 0] = tc.m;
+                ps[(tgt_slot * ns + sp) * 2 + 1] = tc.l;
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, spec);
+                enc.end();
+                _ = try cb.commitAndWait();
+                const got = out.hostSlice(u16).?;
+                for (0..(m_rows * hq)) |slot| {
+                    if (slot == tgt_slot) {
+                        try expectRowNonFinite(got, slot * d, d, tc.label);
+                    } else {
+                        try std.testing.expectEqualSlices(u16, base[slot * d .. (slot + 1) * d], got[slot * d .. (slot + 1) * d]);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) SparseDecodeMergeCore (NS=65)
+    {
+        try arena.reset();
+        const hq: usize = 16;
+        const ns: usize = qsa.bf16.QSA_DECODE_MERGE_NS;
+        const d: usize = 256;
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        fillPaccPml(pacc.hostSlice(f32).?, pml.hostSlice(f32).?, hq, ns, d, 0xF4_7200);
+        const pml_clean = try allocator.dupe(f32, pml.hostSlice(f32).?);
+        defer allocator.free(pml_clean);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.bf16.encodeQsaGatherDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+        defer allocator.free(base);
+
+        for (l1_cases) |tc| {
+            @memcpy(pml.hostSlice(f32).?, pml_clean);
+            const ps = pml.hostSlice(f32).?;
+            if (tc.clear_row) {
+                for (0..ns) |s| {
+                    ps[(6 * ns + s) * 2 + 0] = -std.math.inf(f32);
+                    ps[(6 * ns + s) * 2 + 1] = 0.0;
+                }
+            }
+            ps[(6 * ns + ns - 1) * 2 + 0] = tc.m;
+            ps[(6 * ns + ns - 1) * 2 + 1] = tc.l;
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.bf16.encodeQsaGatherDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out.hostSlice(u16).?;
+            for (0..hq) |h| {
+                if (h == 6) try expectRowNonFinite(got, h * d, d, tc.label) else try std.testing.expectEqualSlices(u16, base[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
+            }
+        }
+    }
+
+    // 4) QsaSmallSMergeCore (NS = 8, 32, 64, 128, 136 including sp = ns - 1 and sp = ns / 2)
+    {
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.verify_tree_sdpa.SMALL_S_MERGE_BUNDLE);
+        const hq: usize = 16;
+        const ql: usize = 2;
+        const d: usize = 256;
+        for ([_]usize{ 8, 32, 64, 128, 136 }) |ns| {
+            try arena.reset();
+            const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+            const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+            const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+            fillPaccPml(pacc.hostSlice(f32).?, pml.hostSlice(f32).?, hq * ql, ns, d, 0xF4_7300 + ns);
+            const pml_clean = try allocator.dupe(f32, pml.hostSlice(f32).?);
+            defer allocator.free(pml_clean);
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso, .{ .pacc = pacc, .pml = pml, .out = out });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+            defer allocator.free(base);
+            const target_row: usize = 5 * ql + 1;
+            for (l1_cases) |tc| {
+                for ([_]usize{ 1, ns / 2, ns - 1 }) |sp| {
+                    @memcpy(pml.hostSlice(f32).?, pml_clean);
+                    const ps = pml.hostSlice(f32).?;
+                    if (tc.clear_row) {
+                        for (0..ns) |s| {
+                            ps[(target_row * ns + s) * 2 + 0] = -std.math.inf(f32);
+                            ps[(target_row * ns + s) * 2 + 1] = 0.0;
+                        }
+                    }
+                    ps[(target_row * ns + sp) * 2 + 0] = tc.m;
+                    ps[(target_row * ns + sp) * 2 + 1] = tc.l;
+                    var cb = try ctx.beginCommandBuffer(false);
+                    var enc = try cb.beginCompute();
+                    _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso, .{ .pacc = pacc, .pml = pml, .out = out });
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                    const got = out.hostSlice(u16).?;
+                    for (0..(hq * ql)) |r| {
+                        if (r == target_row) try expectRowNonFinite(got, r * d, d, tc.label) else try std.testing.expectEqualSlices(u16, base[r * d .. (r + 1) * d], got[r * d .. (r + 1) * d]);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5) Dflash2AttnMergeLoader: L1 contract + Rule 3 natural-NaN proof (all_ok deleted mutant still propagates l=NaN!)
+    {
+        try arena.reset();
+        const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.dispatch.attn_merge_bundle);
+        const splits: usize = 4;
+        const rows: usize = 8;
+        const d: usize = 128;
+        const part = try arena.allocTensor(&.{ @intCast(splits), @intCast(rows), @intCast(d) }, .float32);
+        const ml = try arena.allocTensor(&.{ @intCast(splits), @intCast(rows), 2 }, .float32);
+        const out_m = try arena.allocTensor(&.{ @intCast(rows), @intCast(d) }, .bfloat16);
+        {
+            var rng = std.Random.DefaultPrng.init(0xF4_7401);
+            const r = rng.random();
+            for (0..splits) |sp| {
+                for (0..rows) |row| {
+                    const off = sp * rows + row;
+                    if (sp == 0 or sp == 2) {
+                        ml.hostSlice(f32).?[off * 2 + 0] = -1.0 + r.float(f32) * 2.0;
+                        ml.hostSlice(f32).?[off * 2 + 1] = 0.5 + r.float(f32) * 2.0;
+                        for (0..d) |c| part.hostSlice(f32).?[off * d + c] = (r.float(f32) - 0.5) * 2.0;
+                    } else {
+                        ml.hostSlice(f32).?[off * 2 + 0] = -std.math.inf(f32);
+                        ml.hostSlice(f32).?[off * 2 + 1] = 0.0;
+                        for (0..d) |c| part.hostSlice(f32).?[off * d + c] = 0.0;
+                    }
+                }
+            }
+        }
+        const ml_clean = try allocator.dupe(f32, ml.hostSlice(f32).?);
+        defer allocator.free(ml_clean);
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try dflash2.dispatch.encodeAttnMergeWithPso(&enc, pso_merge, .{ .splits = splits, .rows = rows }, part, ml, out_m);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        const base = try allocator.dupe(u16, out_m.hostSlice(u16).?);
+        defer allocator.free(base);
+
+        for (l1_cases) |tc| {
+            @memcpy(ml.hostSlice(f32).?, ml_clean);
+            const ms = ml.hostSlice(f32).?;
+            if (tc.clear_row) {
+                for (0..splits) |sp| {
+                    ms[(sp * rows + 3) * 2 + 0] = -std.math.inf(f32);
+                    ms[(sp * rows + 3) * 2 + 1] = 0.0;
+                }
+            }
+            ms[(3 * rows + 3) * 2 + 0] = tc.m;
+            ms[(3 * rows + 3) * 2 + 1] = tc.l;
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try dflash2.dispatch.encodeAttnMergeWithPso(&enc, pso_merge, .{ .splits = splits, .rows = rows }, part, ml, out_m);
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out_m.hostSlice(u16).?;
+            for (0..rows) |row| {
+                if (row == 3) try expectRowNonFinite(got, row * d, d, tc.label) else try std.testing.expectEqualSlices(u16, base[row * d .. (row + 1) * d], got[row * d .. (row + 1) * d]);
+            }
+        }
+
+        // Rule 3 mutant A: delete `all_ok` check in Dflash2AttnMergeLoader -> `l = NaN` MUST STILL give NaN via unconditional `den += s_sp * w`!
+        {
+            const pso_no_ok = try compilePatchedBundleFc(
+                allocator,
+                &ctx,
+                dflash2.dispatch.attn_merge_bundle,
+                &.none,
+                "df2_merge_no_all_ok",
+                "all_ok &= ::qs_hooks::QsSplitAttnRule::ml_ok(m_sp, s_sp);",
+                "(void)m_sp; (void)s_sp;",
+            );
+            @memcpy(ml.hostSlice(f32).?, ml_clean);
+            ml.hostSlice(f32).?[(1 * rows + 3) * 2 + 1] = std.math.nan(f32);
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try dflash2.dispatch.encodeAttnMergeWithPso(&enc, pso_no_ok, .{ .splits = splits, .rows = rows }, part, ml, out_m);
+            enc.end();
+            _ = try cb.commitAndWait();
+            try expectRowNonFinite(out_m.hostSlice(u16).?, 3 * d, d, "df2_merge Rule3 l=NaN with all_ok deleted");
+        }
+        // Rule 3 mutant B: revert `den += s_sp * w;` behind `if (s_sp > 0.0f)` + delete `all_ok` -> l=NaN turns finite (proves Rule 3 is tested!).
+        {
+            const src0 = dflash2.dispatch.attn_merge_bundle.msl_source.?;
+            const p1 = try applyUniquePatch(allocator, src0, "df2_r3_p1", "all_ok &= ::qs_hooks::QsSplitAttnRule::ml_ok(m_sp, s_sp);", "(void)m_sp; (void)s_sp;");
+            defer allocator.free(p1);
+            const p2 = try applyUniquePatch(allocator, p1, "df2_r3_p2", "den += s_sp * w;", "if (s_sp > 0.0f) den += s_sp * w;");
+            defer allocator.free(p2);
+            const mut_pso = try ctx.pipelines.getOrCompileLangFc(ctx.dev, .msl, p2, dflash2.dispatch.attn_merge_bundle.fn_name_z, dflash2.dispatch.attn_merge_bundle.math_mode, &.none);
+            @memcpy(ml.hostSlice(f32).?, ml_clean);
+            ml.hostSlice(f32).?[(1 * rows + 3) * 2 + 1] = std.math.nan(f32);
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try dflash2.dispatch.encodeAttnMergeWithPso(&enc, mut_pso, .{ .splits = splits, .rows = rows }, part, ml, out_m);
+            enc.end();
+            _ = try cb.commitAndWait();
+            try expectRowAnyFinite(out_m.hostSlice(u16).?, 3 * d, d, "df2_merge_skip_den_revert");
+        }
+    }
+}
+
+test "gpu-attn-nonfinite: F1 (K=-Inf, Q finite) across all served split-attention pairs + revert mutants" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const hq: usize = 16;
+    const hkv: usize = 2;
+    const d: usize = 256;
+
+    // 1) QsaDecodeParts (plain) -> QsaDecodeMerge (NS=64) + revert mutant
+    {
+        try arena.reset();
+        const k_len: u32 = 2048;
+        const kb: u32 = 512;
+        const plan = try qsa.decode.QsaDecodeSplitPlan.init(k_len, kb, 4);
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+        const blocks = try arena.allocTensor(&.{ 1, 1, @intCast(kb) }, .int32);
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(plan.n_splits), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(plan.n_splits), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        fillBf16Small(q.hostSlice(u16).?, 0xF1_1001);
+        fillBf16Small(k.hostSlice(u16).?, 0xF1_1002);
+        fillBf16Small(v.hostSlice(u16).?, 0xF1_1003);
+        for (0..hq) |h| q.hostSlice(u16).?[h * d + 3] = BF16_POS_QUARTER;
+        for (0..kb) |i| blocks.hostSlice(i32).?[i] = @intCast(i);
+        // Poison K[kvh=1, all visible, col=3] = -Inf while Q is finite!
+        for (0..k_len) |pos| k.hostSlice(u16).?[(1 * k_len + pos) * d + 3] = BF16_NEG_INF;
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try qsa.decode.encodeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks, .pacc = pacc, .pml = pml, .plan = plan, .scale = 1.0 / 16.0 });
+        enc.memoryBarrierBuffers();
+        _ = try qsa.decode.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out, .plan = plan });
+        enc.end();
+        _ = try cb.commitAndWait();
+        const got = out.hostSlice(u16).?;
+        for (0..8) |h| for (got[h * d .. (h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+        for (8..hq) |h| try expectRowNonFinite(got, h * d, d, "F1-K QsaDecodeParts+Merge");
+
+        // Revert mutant: restoring `(denom == 0.0f) ? 0.0f : ...` in QsaDecodeMergeCore returns finite 0!
+        const mut_pso = try compilePatchedBundleFc(
+            allocator,
+            &ctx,
+            try plan.mergeBundle(),
+            &.none,
+            "f1_decode_merge_zero_revert",
+            "const float out_val = ::qs_hooks::QsSplitAttnRule::finish((a0 + a1) + (a2 + a3), denom);",
+            "const float out_val = (denom == 0.0f) ? 0.0f : (((a0 + a1) + (a2 + a3)) / denom);",
+        );
+        const mp: qsa.graphs.DecodeMergeParams = .{ .hq = @intCast(hq) };
+        var cb_m = try ctx.beginCommandBuffer(false);
+        var enc_m = try cb_m.beginCompute();
+        try dispatchRawPso(&enc_m, mut_pso, &.{ pacc, pml }, &.{out}, qsa.graphs.DecodeMergeParams, &mp, .{ 16, 1, 1 }, .{ 256, 1, 1 });
+        enc_m.end();
+        _ = try cb_m.commitAndWait();
+        try expectRowAnyFinite(out.hostSlice(u16).?, 8 * d, d, "f1_decode_merge_zero_revert");
+    }
+
+    // 2) QsaDecodeParts (batched, M=3) -> QsaDecodeMergeGate (.bf16 & .fwht256_rot) + revert mutant
+    {
+        try arena.reset();
+        const m_rows: u32 = 3;
+        const kv_base: u32 = 2049;
+        const kv_cap: u32 = kv_base + m_rows - 1;
+        const kb: u32 = 512;
+        const plan = try qsa.decode.QsaDecodeBatchedSplitPlan.init(kv_base, m_rows, kb, 4);
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(m_rows), @intCast(d) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_cap), @intCast(d) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_cap), @intCast(d) }, .bfloat16);
+        const blocks = try arena.allocTensor(&.{ 1, @intCast(m_rows), @intCast(kb) }, .int32);
+        const pacc = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(plan.n_splits), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(plan.n_splits), 2 }, .float32);
+        const gate_in = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
+        const out = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
+        fillBf16Small(q.hostSlice(u16).?, 0xF1_2001);
+        fillBf16Small(k.hostSlice(u16).?, 0xF1_2002);
+        fillBf16Small(v.hostSlice(u16).?, 0xF1_2003);
+        @memset(gate_in.hostSlice(u16).?, BF16_POS_ONE);
+        for (0..(hq * m_rows)) |r| q.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..m_rows) |r| for (0..kb) |bi| {
+            blocks.hostSlice(i32).?[r * kb + bi] = @intCast(bi);
+        };
+        for (0..kv_cap) |pos| k.hostSlice(u16).?[(1 * kv_cap + pos) * d + 3] = BF16_NEG_INF;
+
+        for ([_]qsa.qsa_unified.OutEpilogueKind{ .bf16, .fwht256_rot }) |epi| {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.decode.encodeDecodePartsBatched(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks, .pacc = pacc, .pml = pml, .plan = plan, .scale = 1.0 / 16.0 });
+            enc.memoryBarrierBuffers();
+            _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{
+                .pacc = pacc,
+                .pml = pml,
+                .gate_in = gate_in,
+                .out = if (epi == .bf16) out else null,
+                .x_rot = if (epi == .fwht256_rot) out else null,
+                .epilogue = epi,
+                .gate_mode = .pre_sigmoid_bf16,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out.hostSlice(u16).?;
+            for (0..m_rows) |r| {
+                for (0..8) |h| for (got[(r * hq + h) * d .. (r * hq + h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+                for (8..hq) |h| try expectRowNonFinite(got, (r * hq + h) * d, d, "F1-K DecodePartsBatched+MergeGate");
+            }
+        }
+
+        // Revert mutant on MergeGate (.bf16)
+        const fc_mg = try qsa.qsa_unified.makeDecodeMergeGateFnConstants(4096, .pre_sigmoid_bf16, plan.n_splits);
+        const mut_mg = try compilePatchedBundleFc(
+            allocator,
+            &ctx,
+            qsa.qsa_unified.MERGE_GATE_BUNDLES[0],
+            &fc_mg,
+            "f1_merge_gate_zero_revert",
+            "const float out_f32 = ::qs_hooks::QsSplitAttnRule::finish((a0 + a1) + (a2 + a3), denom);",
+            "const float out_f32 = (denom == 0.0f) ? 0.0f : (((a0 + a1) + (a2 + a3)) / denom);",
+        );
+        var cb_m = try ctx.beginCommandBuffer(false);
+        var enc_m = try cb_m.beginCompute();
+        _ = try qsa.qsa_unified.encodeDecodeMergeGateWithPso(&enc_m, mut_mg, .{
+            .pacc = pacc,
+            .pml = pml,
+            .gate_in = gate_in,
+            .out = out,
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
+        });
+        enc_m.end();
+        _ = try cb_m.commitAndWait();
+        try expectRowAnyFinite(out.hostSlice(u16).?, 8 * d, d, "f1_merge_gate_zero_revert");
+    }
+
+    // 3) QsaDecodeParts (tree, M=4, branching tree) -> QsaDecodeMergeGate (.bf16 & .fwht256_rot)
+    {
+        try arena.reset();
+        const m_rows: u32 = 4;
+        const p0: u32 = 2049;
+        const kb: u32 = 512;
+        const plan = try qsa.decode.QsaDecodeTreeSplitPlan.init(p0, m_rows, m_rows, 513, true, kb, 4);
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(m_rows), @intCast(d) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+        const nk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(m_rows), @intCast(d) }, .bfloat16);
+        const nv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(m_rows), @intCast(d) }, .bfloat16);
+        const blocks = try arena.allocTensor(&.{ 1, @intCast(m_rows), @intCast(kb) }, .int32);
+        const ancb = try arena.allocTensor(&.{@intCast(m_rows)}, .uint32);
+        const pacc = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(plan.n_splits), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(m_rows), @intCast(hq), @intCast(plan.n_splits), 2 }, .float32);
+        const gate_in = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
+        const out = try arena.allocTensor(&.{ @intCast(m_rows), 4096 }, .bfloat16);
+        fillBf16Small(q.hostSlice(u16).?, 0xF1_3001);
+        fillBf16Small(k.hostSlice(u16).?, 0xF1_3002);
+        fillBf16Small(v.hostSlice(u16).?, 0xF1_3003);
+        fillBf16Small(nk.hostSlice(u16).?, 0xF1_3004);
+        fillBf16Small(nv.hostSlice(u16).?, 0xF1_3005);
+        @memset(gate_in.hostSlice(u16).?, BF16_POS_ONE);
+        for (0..(hq * m_rows)) |r| q.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..m_rows) |r| for (0..kb) |bi| {
+            blocks.hostSlice(i32).?[r * kb + bi] = @intCast(bi);
+        };
+        @memcpy(ancb.hostSlice(u32).?, &[_]u32{ 0b0001, 0b0011, 0b0101, 0b1101 });
+        for (0..p0) |pos| k.hostSlice(u16).?[(1 * p0 + pos) * d + 3] = BF16_NEG_INF;
+        for (0..m_rows) |u| nk.hostSlice(u16).?[(1 * m_rows + u) * d + 3] = BF16_NEG_INF;
+
+        for ([_]qsa.qsa_unified.OutEpilogueKind{ .bf16, .fwht256_rot }) |epi| {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.decode.encodeDecodePartsTree(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .nk = nk, .nv = nv, .blocks = blocks, .ancb = ancb, .pacc = pacc, .pml = pml, .plan = plan, .scale = 1.0 / 16.0 });
+            enc.memoryBarrierBuffers();
+            _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{
+                .pacc = pacc,
+                .pml = pml,
+                .gate_in = gate_in,
+                .out = if (epi == .bf16) out else null,
+                .x_rot = if (epi == .fwht256_rot) out else null,
+                .epilogue = epi,
+                .gate_mode = .pre_sigmoid_bf16,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out.hostSlice(u16).?;
+            for (0..m_rows) |r| {
+                for (0..8) |h| for (got[(r * hq + h) * d .. (r * hq + h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+                for (8..hq) |h| try expectRowNonFinite(got, (r * hq + h) * d, d, "F1-K DecodePartsTree+MergeGate");
+            }
+        }
+    }
+
+    // 4) Dflash2AttnPart (splits=2, q_len=4) -> Dflash2AttnMerge (F1 K=-Inf) + revert mutant
+    {
+        try arena.reset();
+        const pso_part = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.dispatch.attn_part_bundle);
+        const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.dispatch.attn_merge_bundle);
+        const ql: usize = 4;
+        const cap: usize = 64;
+        const dd: usize = 128;
+        const q = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(dd) }, .bfloat16);
+        const kb_t = try arena.allocTensor(&.{ @intCast(hkv), @intCast(ql), @intCast(dd) }, .bfloat16);
+        const vb_t = try arena.allocTensor(&.{ @intCast(hkv), @intCast(ql), @intCast(dd) }, .bfloat16);
+        const k_ctx = try arena.allocTensor(&.{ @intCast(hkv), @intCast(cap), @intCast(dd) }, .bfloat16);
+        const v_ctx = try arena.allocTensor(&.{ @intCast(hkv), @intCast(cap), @intCast(dd) }, .bfloat16);
+        const meta = try arena.allocTensor(&.{5}, .int32);
+        const part2 = try arena.allocTensor(&.{ 2, @intCast(ql * hq), @intCast(dd) }, .float32);
+        const ml2 = try arena.allocTensor(&.{ 2, @intCast(ql * hq), 2 }, .float32);
+        const out_sk = try arena.allocTensor(&.{ @intCast(ql * hq), @intCast(dd) }, .bfloat16);
+        fillBf16Small(q.hostSlice(u16).?, 0xF1_4001);
+        fillBf16Small(kb_t.hostSlice(u16).?, 0xF1_4002);
+        fillBf16Small(vb_t.hostSlice(u16).?, 0xF1_4003);
+        fillBf16Small(k_ctx.hostSlice(u16).?, 0xF1_4004);
+        fillBf16Small(v_ctx.hostSlice(u16).?, 0xF1_4005);
+        for (0..(hq * ql)) |r| q.hostSlice(u16).?[r * dd + 3] = BF16_POS_QUARTER;
+        for (0..ql) |u| kb_t.hostSlice(u16).?[(1 * ql + u) * dd + 3] = BF16_NEG_INF;
+        for (0..cap) |c| k_ctx.hostSlice(u16).?[(1 * cap + c) * dd + 3] = BF16_NEG_INF;
+        @memcpy(meta.hostSlice(i32).?, &[_]i32{ 0, 32, @intCast(cap), 32, 64 });
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try dflash2.dispatch.encodeAttnPartWithPso(&enc, pso_part, .{ .q_len = 4, .cap = 64, .splits = 2, .is_causal = true }, q, kb_t, vb_t, k_ctx, v_ctx, meta, part2, ml2);
+        enc.memoryBarrierBuffers();
+        try dflash2.dispatch.encodeAttnMergeWithPso(&enc, pso_merge, .{ .splits = 2, .rows = ql * hq }, part2, ml2, out_sk);
+        enc.end();
+        _ = try cb.commitAndWait();
+        const got = out_sk.hostSlice(u16).?;
+        for (0..ql) |fm| {
+            for (0..8) |h| for (got[(fm * hq + h) * dd .. (fm * hq + h + 1) * dd]) |b| try std.testing.expect(!isBf16NonFinite(b));
+            for (8..hq) |h| try expectRowNonFinite(got, (fm * hq + h) * dd, dd, "F1-K Dflash2AttnSplitK+Merge");
+        }
+
+        // Revert mutant restoring qs_safe_div_or_zero_f32 in Dflash2AttnMergeLoader
+        const mut_df2 = try compilePatchedBundleFc(
+            allocator,
+            &ctx,
+            dflash2.dispatch.attn_merge_bundle,
+            &.none,
+            "f1_df2_merge_zero_revert",
+            "return ::qs_hooks::QsSplitAttnRule::finish(num, denom);",
+            "return qs_safe_div_or_zero_f32(num, (denom > 0.0f) ? denom : 0.0f);",
+        );
+        var cb_m = try ctx.beginCommandBuffer(false);
+        var enc_m = try cb_m.beginCompute();
+        try dflash2.dispatch.encodeAttnMergeWithPso(&enc_m, mut_df2, .{ .splits = 2, .rows = ql * hq }, part2, ml2, out_sk);
+        enc_m.end();
+        _ = try cb_m.commitAndWait();
+        try expectRowAnyFinite(out_sk.hostSlice(u16).?, 8 * dd, dd, "f1_df2_merge_zero_revert");
+    }
+
+    // 5) SparseDecodeParts -> SparseDecodeMerge (NS=65, F1 K=-Inf) + revert mutant
+    {
+        try arena.reset();
+        const k_len: u32 = 2048;
+        const kb: u32 = 512;
+        const ns: u32 = qsa.bf16.QSA_DECODE_MERGE_NS;
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+        const blocks = try arena.allocTensor(&.{ 1, @intCast(kb) }, .int32);
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        fillBf16Small(q.hostSlice(u16).?, 0xF1_5001);
+        fillBf16Small(k.hostSlice(u16).?, 0xF1_5002);
+        fillBf16Small(v.hostSlice(u16).?, 0xF1_5003);
+        for (0..hq) |h| q.hostSlice(u16).?[h * d + 3] = BF16_POS_QUARTER;
+        for (0..kb) |i| blocks.hostSlice(i32).?[i] = @intCast(i);
+        for (0..k_len) |pos| k.hostSlice(u16).?[(1 * k_len + pos) * d + 3] = BF16_NEG_INF;
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try qsa.bf16.encodeQsaGatherDecodePartial(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks, .pacc = pacc, .pml = pml }, .{ .ratio = 4, .k_len = k_len, .n_splits = ns, .scale = 1.0 / 16.0 });
+        enc.memoryBarrierBuffers();
+        _ = try qsa.bf16.encodeQsaGatherDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out });
+        enc.end();
+        _ = try cb.commitAndWait();
+        const got = out.hostSlice(u16).?;
+        for (0..8) |h| for (got[h * d .. (h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+        for (8..hq) |h| try expectRowNonFinite(got, h * d, d, "F1-K SparseDecodeParts+Merge");
+
+        // Revert mutant on SparseDecodeMergeCore: restoring `(denom == 0.0f) ? 0.0f : ...` returns finite 0!
+        const sparse_merge_bundle = qsa.bf16.kernelBundle(.qsa_gather_decode_merge_bf16);
+        const mut_sp = try compilePatchedBundleFc(
+            allocator,
+            &ctx,
+            sparse_merge_bundle,
+            &.none,
+            "f1_sparse_decode_merge_zero_revert",
+            "const float val = ::qs_hooks::QsSplitAttnRule::finish((a[0] + a[1]) + (a[2] + a[3]), denom);",
+            "const float val = (denom == 0.0f) ? 0.0f : (((a[0] + a[1]) + (a[2] + a[3])) / denom);",
+        );
+        @memset(out.hostSlice(u16).?, BF16_POS_ONE);
+        var cb_m = try ctx.beginCommandBuffer(false);
+        var enc_m = try cb_m.beginCompute();
+        const ticket_m = qs.op_contract.mintTestTicket();
+        const sp_root = qsa.bf16.graphs.graph_qsa_gather_decode_merge_bf16.single;
+        try enc_m.bindPipeline(ticket_m, mut_sp);
+        try enc_m.setTensorReadOnly(pacc, comptime qsa.prep.bufSlot(sp_root, "pacc"));
+        try enc_m.setTensorReadOnly(pml, comptime qsa.prep.bufSlot(sp_root, "pml"));
+        try enc_m.setTensor(out, comptime qsa.prep.bufSlot(sp_root, "out"));
+        try enc_m.launchThreadgroups(ticket_m, .{ 16, 1, 1 }, .{ 256, 1, 1 });
+        enc_m.end();
+        _ = try cb_m.commitAndWait();
+        try expectRowAnyFinite(out.hostSlice(u16).?, 8 * d, d, "f1_sparse_decode_merge_zero_revert");
+    }
+}
+
+test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf) on AttnDenseSdpaUnified (Plan 1 & 2, both epilogues, linear/tree/sep-cand) + revert mutant" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const hq: usize = 16;
+    const hkv: usize = 2;
+    const d: usize = 256;
+    const rows: u32 = 4;
+
+    const Case = struct {
+        label: []const u8,
+        n_keys: u32,
+        epi: qsa.qsa_unified.OutEpilogueKind,
+        sep_cand: bool,
+        tree: bool,
+    };
+    const cases = [_]Case{
+        .{ .label = "P1 linear bf16", .n_keys = 64, .epi = .bf16, .sep_cand = false, .tree = false },
+        .{ .label = "P1 linear rot", .n_keys = 64, .epi = .fwht256_rot, .sep_cand = false, .tree = false },
+        .{ .label = "P1 sep-cand bf16", .n_keys = 64, .epi = .bf16, .sep_cand = true, .tree = false },
+        .{ .label = "P1 sep-cand rot", .n_keys = 64, .epi = .fwht256_rot, .sep_cand = true, .tree = false },
+        .{ .label = "P1 tree bf16", .n_keys = 64, .epi = .bf16, .sep_cand = true, .tree = true },
+        .{ .label = "P1 tree rot", .n_keys = 64, .epi = .fwht256_rot, .sep_cand = true, .tree = true },
+        .{ .label = "P2 linear bf16", .n_keys = 1028, .epi = .bf16, .sep_cand = false, .tree = false },
+    };
+
+    for (cases, 0..) |tc, ci| {
+        try arena.reset();
+        const kv_pos: u32 = tc.n_keys - rows;
+        const kv_seq: u32 = if (tc.sep_cand) kv_pos else tc.n_keys;
+        const is_p2 = tc.n_keys >= 1024 and tc.epi == .bf16;
+        const n_ch: u32 = if (is_p2) 128 else 32;
+
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(rows), @intCast(d) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_seq), @intCast(d) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_seq), @intCast(d) }, .bfloat16);
+        const k_cand = if (tc.sep_cand) try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(rows), @intCast(d) }, .bfloat16) else null;
+        const v_cand = if (tc.sep_cand) try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(rows), @intCast(d) }, .bfloat16) else null;
+        const tm = if (tc.tree) try arena.allocTensor(&.{@intCast(rows)}, .uint32) else null;
+        if (tm) |t| @memcpy(t.hostSlice(u32).?, &[_]u32{ 0b0001, 0b0011, 0b0101, 0b1101 });
+        const gate_in = try arena.allocTensor(&.{ @intCast(rows), 4096 }, .bfloat16);
+        const out = try arena.allocTensor(&.{ @intCast(rows), 4096 }, .bfloat16);
+        const maxs = try arena.allocTensor(&.{@intCast(rows * hq * n_ch)}, .float32);
+        const sums = try arena.allocTensor(&.{@intCast(rows * hq * n_ch)}, .float32);
+        const p1_outs = if (!is_p2) try arena.allocTensor(&.{@intCast(rows * hq * 32 * d)}, .float32) else null;
+        const p2_partials = if (is_p2) try arena.allocTensor(&.{@intCast(rows * hq * 128 * d)}, .bfloat16) else null;
+
+        fillBf16Small(q.hostSlice(u16).?, 0xF1_6000 + ci);
+        fillBf16Small(k.hostSlice(u16).?, 0xF1_6100 + ci);
+        fillBf16Small(v.hostSlice(u16).?, 0xF1_6200 + ci);
+        if (k_cand) |kc| fillBf16Small(kc.hostSlice(u16).?, 0xF1_6300 + ci);
+        if (v_cand) |vc| fillBf16Small(vc.hostSlice(u16).?, 0xF1_6400 + ci);
+        @memset(gate_in.hostSlice(u16).?, BF16_POS_ONE);
+        for (0..(hq * rows)) |r| q.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..(hkv * kv_seq)) |r| k.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        if (k_cand) |kc| for (0..(hkv * rows)) |r| {
+            kc.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        };
+
+        const spec: qsa.qsa_unified.DenseSdpaUnifiedSpec = .{
+            .queries = q,
+            .kv_k_cache = k,
+            .kv_v_cache = v,
+            .k_cand = k_cand,
+            .v_cand = v_cand,
+            .tree_mask = tm,
+            .gate_in = gate_in,
+            .out = if (tc.epi == .bf16) out else null,
+            .x_rot = if (tc.epi == .fwht256_rot) out else null,
+            .n_keys = tc.n_keys,
+            .kv_pos = kv_pos,
+            .scale = 1.0 / 16.0,
+            .epilogue = tc.epi,
+            .gate_mode = .pre_sigmoid_bf16,
+            .scratch = .{ .maxs = maxs, .sums = sums, .p1_outs = p1_outs, .p2_partials = p2_partials },
+        };
+
+        // Sub-case A (F1-Q): Q[h=1, row=2, col=3] = -Inf with K[..., col=3] > 0 -> non-finite!
+        {
+            const q_idx: usize = (1 * rows + 2) * d + 3;
+            const saved = q.hostSlice(u16).?[q_idx];
+            q.hostSlice(u16).?[q_idx] = BF16_NEG_INF;
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.qsa_unified.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+            q.hostSlice(u16).?[q_idx] = saved;
+            const got = out.hostSlice(u16).?;
+            try expectRowNonFinite(got, (2 * hq + 1) * d, d, tc.label);
+            for (got[(2 * hq + 0) * d .. (2 * hq + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+        }
+
+        // Sub-case B (F1-K): Q finite, K[kvh=1, all visible, col=3] = -Inf -> heads 8..15 non-finite!
+        {
+            for (0..kv_seq) |pos| k.hostSlice(u16).?[(1 * kv_seq + pos) * d + 3] = BF16_NEG_INF;
+            if (k_cand) |kc| for (0..rows) |u| {
+                kc.hostSlice(u16).?[(1 * rows + u) * d + 3] = BF16_NEG_INF;
+            };
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.qsa_unified.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, spec);
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = out.hostSlice(u16).?;
+            for (0..rows) |r| {
+                for (0..8) |h| for (got[(r * hq + h) * d .. (r * hq + h + 1) * d]) |b| try std.testing.expect(!isBf16NonFinite(b));
+                for (8..hq) |h| try expectRowNonFinite(got, (r * hq + h) * d, d, tc.label);
+            }
+        }
+
+        // Revert mutant on Plan 1 linear bf16 combine: restoring `(denom == 0.0f) ? v : ...` turns F1-K finite!
+        if (ci == 0) {
+            // Re-run with chains writing maxs/sums/p1_outs with all-empty sums (from F1-K above),
+            // but replace combine_p1_smem with the old zero-test guard AND raw -FLT_MAX sentinel.
+            @memset(maxs.hostSlice(f32).?, -std.math.floatMax(f32));
+            @memset(sums.hostSlice(f32).?, 0.0);
+            @memset(p1_outs.?.hostSlice(f32).?, 0.0);
+            const fc_c = try qsa.qsa_unified.makeDenseSdpaCombineFnConstants(4096, .pre_sigmoid_bf16);
+            const mut_c = try compilePatchedBundleFc(
+                allocator,
+                &ctx,
+                qsa.qsa_unified.DENSE_SDPA_COMBINE_BUNDLES[0],
+                &fc_c,
+                "f1_dense_sdpa_combine_zero_revert",
+                "const float v = metal::simd_sum(smem[d_local * 32u + p1_swz_bank(d_local, simd_lid)] * factor);\n        return ::qs_hooks::QsSplitAttnRule::finish(v, denom);",
+                "const float v = metal::simd_sum(smem[d_local * 32u + p1_swz_bank(d_local, simd_lid)] * factor);\n        return (denom == 0.0f) ? v : (v / denom);",
+            );
+            const mp: qsa.unified_graphs.DenseSdpaUnifiedCombineParams = .{ .h_total = @intCast(hq), .out_row_off = 0, .out_total_rows = rows };
+            const root_p1c = qsa.unified_graphs.graph_qsa_dense_sdpa_u_p1_combine_bf16.single;
+            var cb_m = try ctx.beginCommandBuffer(false);
+            var enc_m = try cb_m.beginCompute();
+            const tk_m = qs.op_contract.mintTestTicket();
+            try enc_m.bindSpecializedPipeline(tk_m, mut_c, &fc_c);
+            try enc_m.setTensorReadOnly(maxs, comptime qsa.prep.bufSlot(root_p1c, "maxs"));
+            try enc_m.setTensorReadOnly(sums, comptime qsa.prep.bufSlot(root_p1c, "sums"));
+            try enc_m.setTensorReadOnly(p1_outs.?, comptime qsa.prep.bufSlot(root_p1c, "outs"));
+            try enc_m.setTensorReadOnly(gate_in, comptime qsa.prep.bufSlot(root_p1c, "gate_in"));
+            try enc_m.setTensor(out, comptime qsa.prep.bufSlot(root_p1c, "out"));
+            try enc_m.setValue(qsa.unified_graphs.DenseSdpaUnifiedCombineParams, &mp, comptime qsa.prep.paramsSlot(root_p1c));
+            try enc_m.launchThreadgroups(tk_m, .{ 16, 4, rows }, .{ 256, 1, 1 });
+            enc_m.end();
+            _ = try cb_m.commitAndWait();
+            try expectRowAnyFinite(out.hostSlice(u16).?, 0, d, "f1_dense_sdpa_combine_zero_revert");
+        }
+    }
+}
+
+test "gpu-attn-nonfinite: F1 (Q=-Inf & K=-Inf) and F2 (-3.2e38 sentinel) on QsaSmallSParts and QsaTreeDecodeParts + SmallSMerge" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const hq: usize = 16;
+    const hkv: usize = 2;
+    const d: usize = 256;
+    const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, qsa.verify_tree_sdpa.SMALL_S_MERGE_BUNDLE);
+
+    // A) QsaSmallSPartsCore (F1-Q, F1-K, and F2 -3.2e38 sentinel)
+    {
+        const ql: u32 = 2;
+        const k_len: u32 = 32;
+        const kb: u32 = 8;
+        const ns: u32 = 16;
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+        const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+        const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+        const blocks = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(kb) }, .int32);
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+
+        fillBf16Small(q.hostSlice(u16).?, 0xF2_1001);
+        fillBf16Small(k.hostSlice(u16).?, 0xF2_1002);
+        fillBf16Small(v.hostSlice(u16).?, 0xF2_1003);
+        for (0..(hq * ql)) |r| q.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..(hkv * k_len)) |r| k.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..ql) |s| for (0..kb) |bi| {
+            blocks.hostSlice(i32).?[s * kb + bi] = @intCast(bi);
+        };
+
+        // F1-Q: Q[h=2, s=1, col=3] = -Inf
+        q.hostSlice(u16).?[(2 * ql + 1) * d + 3] = BF16_NEG_INF;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.legacy_qsa.encodeSmallSParts(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks, .pacc = pacc, .pml = pml, .offset = k_len - ql, .ratio = 4, .scale = 1.0 / 16.0 });
+            enc.memoryBarrierBuffers();
+            _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try expectRowNonFinite(out.hostSlice(u16).?, (2 * ql + 1) * d, d, "F1-Q QsaSmallSParts+SmallSMerge");
+
+        // F2: score = -3.204e38f (< -3.0e38f sentinel) -> exact V = 2.0f
+        @memset(q.hostSlice(u16).?, 0);
+        @memset(k.hostSlice(u16).?, 0);
+        @memset(v.hostSlice(u16).?, BF16_TWO);
+        for (0..(hq * ql)) |r| q.hostSlice(u16).?[r * d + 0] = BF16_NEG_ONE;
+        for (0..(hkv * k_len)) |r| k.hostSlice(u16).?[r * d + 0] = BF16_HUGE_POS;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.legacy_qsa.encodeSmallSParts(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks, .pacc = pacc, .pml = pml, .offset = k_len - ql, .ratio = 4, .scale = 0.6931471805599453 });
+            enc.memoryBarrierBuffers();
+            _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        for (out.hostSlice(u16).?) |bits| try std.testing.expectEqual(BF16_TWO, bits);
+    }
+
+    // B) QsaTreeDecodePartsCore (tree_mode=true & false: F1-Q + F2 -3.2e38 sentinel)
+    for ([_]bool{ false, true }) |tree_mode| {
+        try arena.reset();
+        const ql: u32 = 2;
+        const p0: u32 = 16;
+        const kb: u32 = 4;
+        const ns: u32 = 65;
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+        const hk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+        const hv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+        const nk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+        const nv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+        const blocks = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(kb) }, .int32);
+        const anc = try arena.allocTensor(&.{@intCast(ql)}, .uint32);
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+
+        fillBf16Small(q.hostSlice(u16).?, 0xF2_2001);
+        fillBf16Small(hk.hostSlice(u16).?, 0xF2_2002);
+        fillBf16Small(hv.hostSlice(u16).?, 0xF2_2003);
+        fillBf16Small(nk.hostSlice(u16).?, 0xF2_2004);
+        fillBf16Small(nv.hostSlice(u16).?, 0xF2_2005);
+        for (0..(hkv * p0)) |r| hk.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..(hkv * ql)) |r| nk.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+        for (0..ql) |s| {
+            for (0..kb) |bi| blocks.hostSlice(i32).?[s * kb + bi] = @intCast(bi);
+            anc.hostSlice(u32).?[s] = (@as(u32, 1) << @intCast(s + 1)) - 1;
+        }
+        q.hostSlice(u16).?[(3 * ql + 0) * d + 3] = BF16_NEG_INF;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.legacy_qsa.encodeTreeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{
+                .q = q, .hk = hk, .hv = hv, .nk = nk, .nv = nv, .blocks = blocks, .anc_mask = anc,
+                .pacc = pacc, .pml = pml, .p0 = p0, .ratio = 4, .scale = 1.0 / 16.0, .nb_blk_limit = 4,
+                .ns = ns, .ch = 32, .tree_mode = tree_mode,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try expectRowNonFinite(out.hostSlice(u16).?, (3 * ql + 0) * d, d, "F1-Q QsaTreeDecodeParts+SmallSMerge");
+
+        // F2: score = -3.204e38f -> exact V = 2.0f
+        @memset(q.hostSlice(u16).?, 0);
+        @memset(hk.hostSlice(u16).?, 0);
+        @memset(nk.hostSlice(u16).?, 0);
+        @memset(hv.hostSlice(u16).?, BF16_TWO);
+        @memset(nv.hostSlice(u16).?, BF16_TWO);
+        for (0..(hq * ql)) |r| q.hostSlice(u16).?[r * d + 0] = BF16_NEG_ONE;
+        for (0..(hkv * p0)) |r| hk.hostSlice(u16).?[r * d + 0] = BF16_HUGE_POS;
+        for (0..(hkv * ql)) |r| nk.hostSlice(u16).?[r * d + 0] = BF16_HUGE_POS;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try qsa.legacy_qsa.encodeTreeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{
+                .q = q, .hk = hk, .hv = hv, .nk = nk, .nv = nv, .blocks = blocks, .anc_mask = anc,
+                .pacc = pacc, .pml = pml, .p0 = p0, .ratio = 4, .scale = 0.6931471805599453, .nb_blk_limit = 4,
+                .ns = ns, .ch = 32, .tree_mode = tree_mode,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try qsa.verify_tree_sdpa.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        for (out.hostSlice(u16).?) |bits| try std.testing.expectEqual(BF16_TWO, bits);
+    }
+}
+
+test "gpu-attn-nonfinite: F2 (-3.2e38 sentinel) on QsaDecodeParts and SparseDecodeParts" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const hq: usize = 16;
+    const hkv: usize = 2;
+    const d: usize = 256;
+    const k_len: u32 = 2048;
+    const kb: u32 = 512;
+    const scale_ln2: f32 = 0.6931471805599453;
+
+    const q = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+    const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+    const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(k_len), @intCast(d) }, .bfloat16);
+    const blocks_3d = try arena.allocTensor(&.{ 1, 1, @intCast(kb) }, .int32);
+    const blocks_2d = try arena.allocTensor(&.{ 1, @intCast(kb) }, .int32);
+    @memset(q.hostSlice(u16).?, 0);
+    @memset(k.hostSlice(u16).?, 0);
+    @memset(v.hostSlice(u16).?, BF16_TWO);
+    for (0..hq) |h| q.hostSlice(u16).?[h * d + 0] = BF16_NEG_ONE;
+    for (0..(hkv * k_len)) |r| k.hostSlice(u16).?[r * d + 0] = BF16_HUGE_POS;
+    // Select only block 0 (4 tokens, rest sentinel 0x7fffffff) so single-split F2 is isolated.
+    @memset(blocks_3d.hostSlice(i32).?, 0x7fffffff);
+    @memset(blocks_2d.hostSlice(i32).?, 0x7fffffff);
+    blocks_3d.hostSlice(i32).?[0] = 0;
+    blocks_2d.hostSlice(i32).?[0] = 0;
+
+    // 1) QsaDecodeParts + QsaDecodeMerge
+    {
+        const plan = try qsa.decode.QsaDecodeSplitPlan.init(k_len, kb, 4);
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(plan.n_splits), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(plan.n_splits), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try qsa.decode.encodeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks_3d, .pacc = pacc, .pml = pml, .plan = plan, .scale = scale_ln2 });
+        enc.memoryBarrierBuffers();
+        _ = try qsa.decode.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out, .plan = plan });
+        enc.end();
+        _ = try cb.commitAndWait();
+        for (out.hostSlice(u16).?) |bits| try std.testing.expectEqual(BF16_TWO, bits);
+    }
+
+    // 2) SparseDecodeParts + SparseDecodeMerge
+    {
+        const ns: u32 = qsa.bf16.QSA_DECODE_MERGE_NS;
+        const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), @intCast(d) }, .float32);
+        const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ns), 2 }, .float32);
+        const out = try arena.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(d) }, .bfloat16);
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try qsa.bf16.encodeQsaGatherDecodePartial(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .blocks = blocks_2d, .pacc = pacc, .pml = pml }, .{ .ratio = 4, .k_len = k_len, .n_splits = ns, .scale = scale_ln2 });
+        enc.memoryBarrierBuffers();
+        _ = try qsa.bf16.encodeQsaGatherDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc, .pml = pml, .out = out });
+        enc.end();
+        _ = try cb.commitAndWait();
+        for (out.hostSlice(u16).?) |bits| try std.testing.expectEqual(BF16_TWO, bits);
+    }
+}
+
+test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore (q_len=2..8) K=NaN/+Inf, partial-tile all-NaN, F1-Q, F1-K, and F2 -3.2e38 sentinel" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const ts = qsa.verify_tree_sdpa;
+    const pso_merge = try ctx.pipelines.getOrCompileBundle(ctx.dev, ts.SMALL_S_MERGE_BUNDLE);
+    const hq: usize = 16;
+    const hkv: usize = 2;
+    const d: usize = 256;
+
+    for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |q_len| {
+        const ql: usize = q_len;
+        const pso_solo = try ctx.pipelines.getOrCompileBundle(ctx.dev, try ts.treeSoloBundleForQLen(q_len));
+
+        // 1) K=NaN, K=+Inf, F1-Q, and F1-K (canonical Rule 1: pml = (-Inf, NaN) for NaN/+Inf; (-Inf, 0) -> NaN out for F1)
+        {
+            try arena.reset();
+            const p0: u32 = 32;
+            const kb: u32 = 8;
+            const ns = try ts.planTreeDecSoloSplits(p0, q_len, q_len, kb, 4, 0);
+            const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+            const nk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+            const nv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+            const blk = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(kb) }, .int32);
+            const anc = try arena.allocTensor(&.{@intCast(ql)}, .uint32);
+            const hk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const hv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+            const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+            const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+
+            fillBf16Small(q.hostSlice(u16).?, 0xF4_A001 + q_len);
+            fillBf16Small(nk.hostSlice(u16).?, 0xF4_A002 + q_len);
+            fillBf16Small(nv.hostSlice(u16).?, 0xF4_A003 + q_len);
+            fillBf16Small(hk.hostSlice(u16).?, 0xF4_A004 + q_len);
+            fillBf16Small(hv.hostSlice(u16).?, 0xF4_A005 + q_len);
+            for (0..(hq * ql)) |r| q.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+            for (0..(hkv * p0)) |r| hk.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+            for (0..(hkv * ql)) |r| nk.hostSlice(u16).?[r * d + 3] = BF16_POS_QUARTER;
+            for (0..ql) |w| {
+                for (0..kb) |bi| blk.hostSlice(i32).?[w * kb + bi] = @intCast(bi);
+                anc.hostSlice(u32).?[w] = (@as(u32, 1) << @intCast(w + 1)) - 1;
+            }
+            const spec: ts.TreeDecSoloSpec = .{
+                .qb = q, .nkb = nk, .nvb = nv, .blkb = blk, .ancb = anc, .hk0 = hk, .hv0 = hv,
+                .pacc = pacc, .pml = pml, .ratio = 4, .scale = 1.0 / 16.0, .m_chunk = q_len,
+                .q_len = q_len, .p0 = p0, .nk_len = q_len, .tree_mode = false, .kb = kb,
+            };
+
+            // Baseline
+            {
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, spec);
+                enc.memoryBarrierBuffers();
+                _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+            const base_out = try allocator.dupe(u16, out.hostSlice(u16).?);
+            defer allocator.free(base_out);
+
+            // K=NaN and K=+Inf (col=3 has q=+0.25 > 0 pinned on every head/row)
+            for ([_]u16{ BF16_QNAN, BF16_POS_INF }) |k_bits| {
+                const k_idx: usize = (1 * p0 + 2) * d + 3;
+                const saved = hk.hostSlice(u16).?[k_idx];
+                hk.hostSlice(u16).?[k_idx] = k_bits;
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, spec);
+                enc.memoryBarrierBuffers();
+                _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+                enc.end();
+                _ = try cb.commitAndWait();
+                hk.hostSlice(u16).?[k_idx] = saved;
+
+                const pml_s = pml.hostSlice(f32).?;
+                for (8..hq) |h| {
+                    for (0..ql) |w| {
+                        const pidx = (h * ql + w) * ns + 0;
+                        try std.testing.expectEqual(-std.math.inf(f32), pml_s[pidx * 2 + 0]);
+                        try std.testing.expect(std.math.isNan(pml_s[pidx * 2 + 1]));
+                        try expectRowNonFinite(out.hostSlice(u16).?, (h * ql + w) * d, d, "TreeDecSolo K=NaN/+Inf");
+                    }
+                }
+            }
+
+            // F1-Q: Q[h=1, w=ql-1, col=3] = -Inf
+            {
+                const q_idx: usize = (1 * ql + (ql - 1)) * d + 3;
+                const saved = q.hostSlice(u16).?[q_idx];
+                q.hostSlice(u16).?[q_idx] = BF16_NEG_INF;
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, spec);
+                enc.memoryBarrierBuffers();
+                _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+                enc.end();
+                _ = try cb.commitAndWait();
+                q.hostSlice(u16).?[q_idx] = saved;
+                const got = out.hostSlice(u16).?;
+                for (0..hq) |h| for (0..ql) |w| {
+                    const off = (h * ql + w) * d;
+                    if (h == 1 and w == ql - 1) try expectRowNonFinite(got, off, d, "TreeDecSolo F1-Q") else try std.testing.expectEqualSlices(u16, base_out[off .. off + d], got[off .. off + d]);
+                };
+            }
+
+            // F1-K: K[kvh=1, all visible, col=3] = -Inf, Q finite
+            {
+                for (0..p0) |pos| hk.hostSlice(u16).?[(1 * p0 + pos) * d + 3] = BF16_NEG_INF;
+                for (0..ql) |u| nk.hostSlice(u16).?[(1 * ql + u) * d + 3] = BF16_NEG_INF;
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginCompute();
+                _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, spec);
+                enc.memoryBarrierBuffers();
+                _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+                enc.end();
+                _ = try cb.commitAndWait();
+                const got = out.hostSlice(u16).?;
+                for (0..hq) |h| for (0..ql) |w| {
+                    const off = (h * ql + w) * d;
+                    if (h >= 8) try expectRowNonFinite(got, off, d, "TreeDecSolo F1-K") else try std.testing.expectEqualSlices(u16, base_out[off .. off + d], got[off .. off + d]);
+                };
+            }
+        }
+
+        // 2) Partial-tile all-NaN (4 valid NaN tokens + 4 masked -Inf lanes)
+        {
+            try arena.reset();
+            const p0: u32 = 4;
+            const kb: u32 = 1;
+            const ns = try ts.planTreeDecSoloSplits(p0, q_len, q_len, kb, 4, 0);
+            const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+            const nk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+            const nv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+            const blk = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(kb) }, .int32);
+            const anc = try arena.allocTensor(&.{@intCast(ql)}, .uint32);
+            const hk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const hv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+            const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+            const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+            fillBf16Small(q.hostSlice(u16).?, 0xF4_A101 + q_len);
+            fillBf16Small(nk.hostSlice(u16).?, 0xF4_A102 + q_len);
+            fillBf16Small(nv.hostSlice(u16).?, 0xF4_A103 + q_len);
+            fillBf16Small(hk.hostSlice(u16).?, 0xF4_A104 + q_len);
+            fillBf16Small(hv.hostSlice(u16).?, 0xF4_A105 + q_len);
+            for (0..ql) |w| {
+                blk.hostSlice(i32).?[w] = 0;
+                anc.hostSlice(u32).?[w] = (@as(u32, 1) << @intCast(w + 1)) - 1;
+            }
+            for (0..4) |pos| hk.hostSlice(u16).?[pos * d + 1] = BF16_QNAN;
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, .{
+                .qb = q, .nkb = nk, .nvb = nv, .blkb = blk, .ancb = anc, .hk0 = hk, .hv0 = hv,
+                .pacc = pacc, .pml = pml, .ratio = 4, .scale = 1.0 / 16.0, .m_chunk = q_len,
+                .q_len = q_len, .p0 = p0, .nk_len = q_len, .tree_mode = false, .kb = kb,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const pml_s = pml.hostSlice(f32).?;
+            for (0..8) |h| for (0..ql) |w| {
+                const pidx = (h * ql + w) * ns + 0;
+                try std.testing.expectEqual(-std.math.inf(f32), pml_s[pidx * 2 + 0]);
+                try std.testing.expect(std.math.isNan(pml_s[pidx * 2 + 1]));
+                try expectRowNonFinite(out.hostSlice(u16).?, (h * ql + w) * d, d, "TreeDecSolo partial-tile all-NaN");
+            };
+        }
+
+        // 3) F2: <= -3.0e38 finite score sentinel across 2 tiles -> exact 2.0f average
+        {
+            try arena.reset();
+            const p0: u32 = 16;
+            const kb: u32 = 4;
+            const ns = try ts.planTreeDecSoloSplits(p0, q_len, q_len, kb, 4, 0);
+            const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+            const nk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+            const nv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(ql), @intCast(d) }, .bfloat16);
+            const blk = try arena.allocTensor(&.{ 1, @intCast(ql), @intCast(kb) }, .int32);
+            const anc = try arena.allocTensor(&.{@intCast(ql)}, .uint32);
+            const hk = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const hv = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(p0), @intCast(d) }, .bfloat16);
+            const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
+            const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
+            const out = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(ql), @intCast(d) }, .bfloat16);
+            @memset(q.hostSlice(u16).?, 0);
+            @memset(nk.hostSlice(u16).?, 0);
+            @memset(nv.hostSlice(u16).?, 0);
+            @memset(hk.hostSlice(u16).?, 0);
+            @memset(hv.hostSlice(u16).?, 0);
+            for (0..(hq * ql)) |r| q.hostSlice(u16).?[r * d + 0] = BF16_NEG_ONE;
+            for (0..hkv) |hkv_i| {
+                for (0..p0) |pos| {
+                    hk.hostSlice(u16).?[(hkv_i * p0 + pos) * d + 0] = BF16_HUGE_POS;
+                    const v_val: u16 = if (pos < 8) BF16_POS_ONE else BF16_THREE;
+                    for (0..d) |c| hv.hostSlice(u16).?[(hkv_i * p0 + pos) * d + c] = v_val;
+                }
+                for (0..ql) |u| {
+                    nk.hostSlice(u16).?[(hkv_i * ql + u) * d + 0] = BF16_HUGE_POS;
+                    for (0..d) |c| nv.hostSlice(u16).?[(hkv_i * ql + u) * d + c] = BF16_TWO;
+                }
+            }
+            for (0..ql) |w| {
+                for (0..kb) |bi| blk.hostSlice(i32).?[w * kb + bi] = @intCast(bi);
+                anc.hostSlice(u32).?[w] = (@as(u32, 1) << @intCast(w + 1)) - 1;
+            }
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try ts.encodeTreeDecSoloMultiqWithPso(&enc, pso_solo, .{
+                .qb = q, .nkb = nk, .nvb = nv, .blkb = blk, .ancb = anc, .hk0 = hk, .hv0 = hv,
+                .pacc = pacc, .pml = pml, .ratio = 4, .scale = 0.6931471805599453, .m_chunk = q_len,
+                .q_len = q_len, .p0 = p0, .nk_len = q_len, .tree_mode = false, .kb = kb,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try ts.encodeSmallSMergeWithPso(&enc, pso_merge, .{ .pacc = pacc, .pml = pml, .out = out });
+            enc.end();
+            _ = try cb.commitAndWait();
+            for (out.hostSlice(u16).?) |bits| try std.testing.expectEqual(BF16_TWO, bits);
+        }
+    }
+}
+
+test "gpu-attn-nonfinite: F4 MergeGate NS=65 underflowed tail w==0 with pacc=+Inf gives NaN (while empty tail l==0 keeps NS=64 bits) + revert mutant" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const hq: usize = 16;
+    const d: usize = 256;
+    const pacc64 = try arena.allocTensor(&.{ 1, @intCast(hq), 64, @intCast(d) }, .float32);
+    const pml64 = try arena.allocTensor(&.{ 1, @intCast(hq), 64, 2 }, .float32);
+    const pacc65 = try arena.allocTensor(&.{ 1, @intCast(hq), 65, @intCast(d) }, .float32);
+    const pml65 = try arena.allocTensor(&.{ 1, @intCast(hq), 65, 2 }, .float32);
+    const gate_in = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
+    const out64 = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
+    const out65 = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
+    fillPaccPml(pacc64.hostSlice(f32).?, pml64.hostSlice(f32).?, hq, 64, d, 0xF4_6500);
+    @memset(gate_in.hostSlice(u16).?, BF16_POS_ONE);
+
+    for (0..hq) |h| {
+        for (0..64) |sp| {
+            pml65.hostSlice(f32).?[(h * 65 + sp) * 2 + 0] = pml64.hostSlice(f32).?[(h * 64 + sp) * 2 + 0];
+            pml65.hostSlice(f32).?[(h * 65 + sp) * 2 + 1] = pml64.hostSlice(f32).?[(h * 64 + sp) * 2 + 1];
+            @memcpy(
+                pacc65.hostSlice(f32).?[(h * 65 + sp) * d .. (h * 65 + sp + 1) * d],
+                pacc64.hostSlice(f32).?[(h * 64 + sp) * d .. (h * 64 + sp + 1) * d],
+            );
+        }
+        // Empty tail split 64 (`l == 0`, `m == -Inf`) with stale `+Inf` in pacc[64] -> MUST match NS=64 bit-for-bit!
+        pml65.hostSlice(f32).?[(h * 65 + 64) * 2 + 0] = -std.math.inf(f32);
+        pml65.hostSlice(f32).?[(h * 65 + 64) * 2 + 1] = 0.0;
+        @memset(pacc65.hostSlice(f32).?[(h * 65 + 64) * d .. (h * 65 + 65) * d], std.math.inf(f32));
+    }
+
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc64, .pml = pml64, .gate_in = gate_in, .out = out64, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16 });
+        _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc65, .pml = pml65, .gate_in = gate_in, .out = out65, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqualSlices(u16, out64.hostSlice(u16).?, out65.hostSlice(u16).?);
+
+    // Now set head 3 split 64 to active (`l = 1.0`, `m = -200.0` so `w = exp2(-200 - M)` underflows to `0.0`) with `pacc = +Inf` -> MUST be NaN (F4)!
+    pml65.hostSlice(f32).?[(3 * 65 + 64) * 2 + 0] = -200.0;
+    pml65.hostSlice(f32).?[(3 * 65 + 64) * 2 + 1] = 1.0;
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try qsa.qsa_unified.encodeDecodeMergeGate(ctx.dev, &ctx.pipelines, &enc, .{ .pacc = pacc65, .pml = pml65, .gate_in = gate_in, .out = out65, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const got = out65.hostSlice(u16).?;
+    for (0..hq) |h| {
+        if (h == 3) {
+            try expectRowNonFinite(got, h * d, d, "F4 MergeGate NS=65 underflowed tail pacc=+Inf");
+        } else {
+            try std.testing.expectEqualSlices(u16, out64.hostSlice(u16).?[h * d .. (h + 1) * d], got[h * d .. (h + 1) * d]);
+        }
+    }
+
+    // Revert mutant restoring `tail_w == 0.0f` skip -> turns F4 finite!
+    const fc_mg = try qsa.qsa_unified.makeDecodeMergeGateFnConstants(4096, .pre_sigmoid_bf16, 65);
+    const mut_mg = try compilePatchedBundleFc(
+        allocator,
+        &ctx,
+        qsa.qsa_unified.MERGE_GATE_BUNDLES[0],
+        &fc_mg,
+        "f4_merge_gate_tail_w_revert",
+        "a0 = (zsum[1] == 0.0f) ? a0 : with_tail;",
+        "a0 = (tail_w == 0.0f) ? a0 : with_tail;",
+    );
+    var cb_m = try ctx.beginCommandBuffer(false);
+    var enc_m = try cb_m.beginCompute();
+    _ = try qsa.qsa_unified.encodeDecodeMergeGateWithPso(&enc_m, mut_mg, .{ .pacc = pacc65, .pml = pml65, .gate_in = gate_in, .out = out65, .epilogue = .bf16, .gate_mode = .pre_sigmoid_bf16 });
+    enc_m.end();
+    _ = try cb_m.commitAndWait();
+    try expectRowAnyFinite(out65.hostSlice(u16).?, 3 * d, d, "f4_merge_gate_tail_w_revert");
+}
+
+test "gpu-attn-nonfinite: F3 AttnLanePartial/Tail/Merge propagates full-chunk K=NaN (partial & tail) + revert mutant" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const h: u32 = 16;
+    const hkv: u32 = 2;
+    const w: u32 = 4;
+    const total_keys: u32 = 1028; // P=1024 (2 full 512-key chunks: [0..512), [512..1024)) + W=4 tail tokens!
+    const plan = try attn.lane_attn.LanePlan.init(h, hkv, w, total_keys, 3);
+    const d: usize = 256;
+    const scale: f32 = 1.0 / 16.0;
+
+    const q = try arena.allocTensor(&.{ 1, @intCast(h), @intCast(w), @intCast(d) }, .bfloat16);
+    const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(total_keys), @intCast(d) }, .bfloat16);
+    const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(total_keys), @intCast(d) }, .bfloat16);
+    const paths = try arena.allocTensor(&.{@intCast(w * plan.maxd)}, .int32);
+    const depths = try arena.allocTensor(&.{@intCast(w)}, .int32);
+    @memcpy(depths.hostSlice(i32).?, &[_]i32{ 0, 1, 2, 3 });
+    @memset(paths.hostSlice(i32).?, -1);
+    for (0..w) |r| for (0..(r + 1)) |dd| {
+        paths.hostSlice(i32).?[r * plan.maxd + dd] = @intCast(dd);
+    };
+
+    const pa_rows: usize = @as(usize, hkv) * @as(usize, plan.ca) * @as(usize, plan.rp);
+    const pb_rows: usize = @as(usize, hkv) * @as(usize, plan.ncb) * @as(usize, w) * 16;
+    const poa = try arena.allocTensor(&.{@intCast(pa_rows * d)}, .float32);
+    const pma = try arena.allocTensor(&.{@intCast(pa_rows)}, .float32);
+    const pla = try arena.allocTensor(&.{@intCast(pa_rows)}, .float32);
+    const pob = try arena.allocTensor(&.{@intCast(pb_rows * d)}, .float32);
+    const pmb = try arena.allocTensor(&.{@intCast(pb_rows)}, .float32);
+    const plb = try arena.allocTensor(&.{@intCast(pb_rows)}, .float32);
+    const out = try arena.allocTensor(&.{ 1, @intCast(h), @intCast(w), @intCast(d) }, .bfloat16);
+
+    fillBf16Small(q.hostSlice(u16).?, 0xF3_1001);
+    fillBf16Small(k.hostSlice(u16).?, 0xF3_1002);
+    fillBf16Small(v.hostSlice(u16).?, 0xF3_1003);
+    const k_clean = try allocator.dupe(u16, k.hostSlice(u16).?);
+    defer allocator.free(k_clean);
+
+    const k_sh: i64 = @intCast(@as(usize, total_keys) * d);
+    const k_ss: i64 = @intCast(d);
+
+    const runLane = struct {
+        fn go(
+            c: *qs.Context,
+            pl: attn.lane_attn.LanePlan,
+            sc: f32,
+            sh: i64,
+            ss: i64,
+            qt: qs.Tensor,
+            kt: qs.Tensor,
+            vt: qs.Tensor,
+            pt: qs.Tensor,
+            dt: qs.Tensor,
+            poat: qs.Tensor,
+            pmat: qs.Tensor,
+            plat: qs.Tensor,
+            pobt: qs.Tensor,
+            pmbt: qs.Tensor,
+            plbt: qs.Tensor,
+            ot: qs.Tensor,
+        ) !void {
+            var cb = try c.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try attn.lane_attn.encodeLanePartial(c.dev, &c.pipelines, &enc, .{ .q = qt, .k = kt, .v = vt, .po = poat, .pm = pmat, .pl = plat }, .{ .plan = pl, .scale = sc, .k_sh = sh, .k_ss = ss, .v_sh = sh, .v_ss = ss });
+            enc.memoryBarrierBuffers();
+            _ = try attn.lane_attn.encodeLaneTail(c.dev, &c.pipelines, &enc, .{ .q = qt, .k = kt, .v = vt, .paths = pt, .depths = dt, .poa = poat, .pma = pmat, .pla = plat, .po = pobt, .pm = pmbt, .pl = plbt }, .{ .plan = pl, .scale = sc, .k_sh = sh, .k_ss = ss, .v_sh = sh, .v_ss = ss });
+            enc.memoryBarrierBuffers();
+            _ = try attn.lane_attn.encodeLaneMerge(c.dev, &c.pipelines, &enc, .{ .poa = poat, .pma = pmat, .pla = plat, .pob = pobt, .pmb = pmbt, .plb = plbt, .out = ot }, pl);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+    }.go;
+
+    try runLane(&ctx, plan, scale, k_sh, k_ss, q, k, v, paths, depths, poa, pma, pla, pob, pmb, plb, out);
+    const base = try allocator.dupe(u16, out.hostSlice(u16).?);
+    defer allocator.free(base);
+    for (base) |b| try std.testing.expect(!isBf16NonFinite(b));
+
+    // Sub-case A (F3 partial chunk): NaN K in channel 5 across ALL 512 keys [512..1024) of kvh=1!
+    for (512..1024) |pos| k.hostSlice(u16).?[(1 * total_keys + pos) * d + 5] = BF16_QNAN;
+    try runLane(&ctx, plan, scale, k_sh, k_ss, q, k, v, paths, depths, poa, pma, pla, pob, pmb, plb, out);
+    {
+        const got = out.hostSlice(u16).?;
+        for (0..8) |hh| for (0..w) |rr| try std.testing.expectEqualSlices(u16, base[(hh * w + rr) * d .. (hh * w + rr + 1) * d], got[(hh * w + rr) * d .. (hh * w + rr + 1) * d]);
+        for (8..h) |hh| for (0..w) |rr| try expectRowNonFinite(got, (hh * w + rr) * d, d, "F3 LanePartial full-chunk NaN");
+    }
+
+    // Revert mutant on LaneMerge: skipping `mc == -INFINITY` drops the canonical `(-Inf, NaN)` chunk and returns finite!
+    {
+        const merge_bundle = attn.lane_attn.allServedBundles()[2];
+        var fc_m: qs.FnConstants = .{};
+        try fc_m.putInt32(0, @intCast(plan.gqa));
+        const src0 = merge_bundle.msl_source.?;
+        const p1 = try applyUniquePatch(
+            allocator,
+            src0,
+            "f3_lane_merge_r1",
+            "const float mc = pma[row_a];\n            const float lc = pla[row_a];\n            all_ok &= ::qs_hooks::QsSplitAttnRule::ml_ok(mc, lc);\n            if (lc == 0.0f) continue;",
+            "const float mc = pma[row_a];\n            if (mc == -INFINITY) continue;\n            const float lc = pla[row_a];",
+        );
+        defer allocator.free(p1);
+        const mut_pso = try ctx.pipelines.getOrCompileLangFc(ctx.dev, .msl, p1, merge_bundle.fn_name_z, merge_bundle.math_mode, &fc_m);
+        const mp: attn.graphs.AttnLaneMergeParams = .{ .w = @intCast(plan.w), .pt = @intCast(plan.pt), .ncb = @intCast(plan.ncb), .ca = @intCast(plan.ca), .rpa = @intCast(plan.rp) };
+        const root_lm = attn.graphs.graph_attn_lane_merge_d256_bf16.single;
+        var cb_m = try ctx.beginCommandBuffer(false);
+        var enc_m = try cb_m.beginCompute();
+        const tk_m = qs.op_contract.mintTestTicket();
+        try enc_m.bindSpecializedPipeline(tk_m, mut_pso, &fc_m);
+        try enc_m.setTensorReadOnly(poa, comptime attn.common.bufSlot(root_lm, "poa"));
+        try enc_m.setTensorReadOnly(pma, comptime attn.common.bufSlot(root_lm, "pma"));
+        try enc_m.setTensorReadOnly(pla, comptime attn.common.bufSlot(root_lm, "pla"));
+        try enc_m.setTensorReadOnly(pob, comptime attn.common.bufSlot(root_lm, "pob"));
+        try enc_m.setTensorReadOnly(pmb, comptime attn.common.bufSlot(root_lm, "pmb"));
+        try enc_m.setTensorReadOnly(plb, comptime attn.common.bufSlot(root_lm, "plb"));
+        try enc_m.setTensor(out, comptime attn.common.bufSlot(root_lm, "out"));
+        try enc_m.setValue(attn.graphs.AttnLaneMergeParams, &mp, comptime attn.common.paramsSlot(root_lm));
+        try enc_m.launchThreadgroups(tk_m, .{ plan.hkv, plan.w * plan.gqa, 1 }, .{ 32, 1, 1 });
+        enc_m.end();
+        _ = try cb_m.commitAndWait();
+        try expectRowAnyFinite(out.hostSlice(u16).?, (8 * w + 0) * d, d, "f3_lane_merge_skip_ninf_revert");
+    }
+
+    // Sub-case B (F3 tail chunk): NaN K in channel 5 across ALL tail tokens [1024..1028) of kvh=1!
+    @memcpy(k.hostSlice(u16).?, k_clean);
+    for (1024..1028) |pos| k.hostSlice(u16).?[(1 * total_keys + pos) * d + 5] = BF16_QNAN;
+    try runLane(&ctx, plan, scale, k_sh, k_ss, q, k, v, paths, depths, poa, pma, pla, pob, pmb, plb, out);
+    {
+        const got = out.hostSlice(u16).?;
+        for (0..8) |hh| for (0..w) |rr| try std.testing.expectEqualSlices(u16, base[(hh * w + rr) * d .. (hh * w + rr + 1) * d], got[(hh * w + rr) * d .. (hh * w + rr + 1) * d]);
+        for (8..h) |hh| for (0..w) |rr| try expectRowNonFinite(got, (hh * w + rr) * d, d, "F3 LaneTail full-chunk NaN");
+    }
+}
+
+test "gpu-attn-nonfinite: F1 (K=-Inf & Q=-Inf) on AttnDenseNaxCore (single-pass & 2-pass)" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const h: u32 = 4;
+    const hkv: u32 = 2;
+    const ql: u32 = 64;
+    const kl: u32 = 64;
+    const dk: u32 = 128;
+    const dv: u32 = 128;
+    const q = try arena.allocTensor(&.{ 1, @intCast(h), @intCast(ql), @intCast(dk) }, .bfloat16);
+    const k = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kl), @intCast(dk) }, .bfloat16);
+    const v = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kl), @intCast(dv) }, .bfloat16);
+    const sinks = try arena.allocTensor(&.{@intCast(h)}, .bfloat16);
+    const state_a = try arena.allocTensor(&.{@intCast(h * ql * (dv + 2))}, .float32);
+    const state_b = try arena.allocTensor(&.{@intCast(h * ql * (dv + 2))}, .float32);
+    const out = try arena.allocTensor(&.{ 1, @intCast(h), @intCast(ql), @intCast(dv) }, .bfloat16);
+    fillBf16Small(q.hostSlice(u16).?, 0xF1_8001);
+    fillBf16Small(k.hostSlice(u16).?, 0xF1_8002);
+    fillBf16Small(v.hostSlice(u16).?, 0xF1_8003);
+    @memset(sinks.hostSlice(u16).?, 0);
+    @memset(state_a.hostSlice(f32).?, 0.0);
+    @memset(state_b.hostSlice(f32).?, 0.0);
+    for (0..(h * ql)) |r| q.hostSlice(u16).?[r * dk + 3] = BF16_POS_QUARTER;
+    for (0..kl) |pos| k.hostSlice(u16).?[(1 * kl + pos) * dk + 3] = BF16_NEG_INF;
+
+    const meta1: attn.nax_attention.DenseNaxMeta = .{
+        .B = 1, .H = h, .HKV = hkv, .DK = dk, .qL = ql, .kL = kl, .wn = 1,
+        .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk))),
+        .window = 0,
+        .do_causal = true, .has_sinks = false, .first_pass = true, .last_pass = false,
+        .kb_begin = 0, .kb_end = 1,
+        .q_strides = .{ @intCast(h * ql * dk), @intCast(ql * dk), @intCast(dk) },
+        .k_strides = .{ @intCast(hkv * kl * dk), @intCast(kl * dk), @intCast(dk) },
+        .v_strides = .{ @intCast(hkv * kl * dv), @intCast(kl * dv), @intCast(dv) },
+        .o_strides = .{ @intCast(h * ql * dv), @intCast(ql * dv), @intCast(dv) },
+    };
+    var meta2 = meta1;
+    meta2.first_pass = false;
+    meta2.last_pass = true;
+    meta2.kb_begin = 1;
+    meta2.kb_end = 2;
+
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sinks, .state_in = state_a, .out = out, .state_out = state_b }, meta1);
+    enc.memoryBarrierBuffers();
+    _ = try attn.nax_attention.encodeDenseNax(ctx.dev, &ctx.pipelines, &enc, .{ .q = q, .k = k, .v = v, .sinks = sinks, .state_in = state_b, .out = out, .state_out = state_a }, meta2);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const got = out.hostSlice(u16).?;
+    for (0..2) |hh| for (got[hh * ql * dv .. (hh + 1) * ql * dv]) |b| try std.testing.expect(!isBf16NonFinite(b));
+    for (2..4) |hh| for (0..ql) |rr| try expectRowNonFinite(got, (hh * ql + rr) * dv, dv, "F1-K AttnDenseNax 2-pass");
 }
