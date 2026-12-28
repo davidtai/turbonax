@@ -1921,6 +1921,17 @@ pub fn build(b: *std.Build) void {
     run_hybrid_moe_gpu.has_side_effects = true;
     gpu_hybrid_moe_gate_step.dependOn(&run_hybrid_moe_gpu.step);
 
+    const hint4l_moe_decode_parity_test = addStrictTest(b, .{
+        .name = "turbonax-hint4l-moe-decode-parity",
+        .root_module = hybrid_moe_gate_mod,
+        .filters = &.{"gpu-hint4l-moe-decode-parity:"},
+    });
+    gpu_hybrid_moe_compile_step.dependOn(&hint4l_moe_decode_parity_test.step);
+    const gpu_hint4l_moe_decode_parity_step = b.step("gpu-hint4l-moe-decode-parity", "Compare the served HINT4L MoE step on 1 to 16 rows with v1's kernels bit for bit");
+    const run_hint4l_moe_decode_parity = b.addRunArtifact(hint4l_moe_decode_parity_test);
+    run_hint4l_moe_decode_parity.has_side_effects = true;
+    gpu_hint4l_moe_decode_parity_step.dependOn(&run_hint4l_moe_decode_parity.step);
+
     // Production Bit-Identical Inline 4-bit HINT4L-G16 Coop Stage-1 (`f1`, M in 512..4096)
     const moe_inline_s1_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_moe_inline_s1_gate.zig"),
