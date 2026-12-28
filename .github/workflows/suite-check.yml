@@ -34,6 +34,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # The format check needs the commit where the pull request left main; 0 is the whole history.
+          fetch-depth: ${{ matrix.part != 'tests' && 1 || 0 }}
       - name: Zig ${{ env.ZIG_VERSION }}
         run: |
           set -euo pipefail
@@ -42,6 +44,15 @@ jobs:
           tar xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/zig-x86_64-linux-$ZIG_VERSION" >> "$GITHUB_PATH"
       - run: test "$(zig version)" = "$ZIG_VERSION"
+      - name: Changed Zig files are formatted
+        if: matrix.part == 'tests' && github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          # A pull request from before this check does not have the script yet.
+          [ -f scripts/check-zig-fmt.sh ] || git show "$BASE:scripts/check-zig-fmt.sh" > scripts/check-zig-fmt.sh
+          bash scripts/check-zig-fmt.sh "$BASE"
       - name: Table check and host tests
         if: matrix.part == 'tests'
         run: |
