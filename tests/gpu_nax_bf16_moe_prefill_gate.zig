@@ -31,6 +31,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const qs_ops = @import("quickgroup_ops_host");
 const nax_bf16 = @import("turbonax_nax_bf16");
 const nax_int8 = @import("turbonax_nax_int8");
@@ -296,7 +297,7 @@ const StockQmmRef = struct {
         const v = try qs.op_contract.validate(&CONTRACT, .metal, &facts, .{ .m = m_i, .n = n_i, .k = k_i });
         const pso = try c.pipelines.getOrCompileBundle(c.dev, .{
             .fn_name_z = FN_NAME,
-            .msl_source = qs.metal_units.get(.kg_gather_quantized_qmm_nax).source,
+            .msl_source = catalog.metal_units.get(.kg_gather_quantized_qmm_nax).source,
             .math_mode = .mlx_safe,
         });
         try e.bindPipeline(v.ticket(), pso);
@@ -1309,7 +1310,7 @@ test "gpu-nax-bf16-moe-prefill-speed: Qwen4 M-sweep standard speed gate" {
 }
 
 test "host: StockQmmRef.CONTRACT authorizes stock NAX QMM kernel and enforces exact 2D facts" {
-    const src = qs.metal_units.get(.kg_gather_quantized_qmm_nax).source;
+    const src = catalog.metal_units.get(.kg_gather_quantized_qmm_nax).source;
     try std.testing.expect(std.mem.indexOf(u8, src, "affine_qmm_t_nax") != null);
     var a: harness.HostArena = .{};
     const good: qs.op_contract.Facts(StockQmmRef.Arg) = .init(.{

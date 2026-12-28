@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! GPU 0-ULP Parity, Independent f64 Oracle, Compiled GPU Mutants, AOT `rt_jit == 0` Check,
 //! and Standard Speed Gate for `turbonax_nax_bf16`
-//! against Apple MLX 0.33.0's own vendored affine kernels (`qs.metal_units`).
+//! against Apple MLX 0.33.0's own vendored affine kernels (`quickgroup_catalog.metal_units`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const catalog = @import("quickgroup_catalog");
 const qs_ops = @import("quickgroup_ops_host");
 const nax_bf16 = @import("turbonax_nax_bf16");
 const harness = @import("gpu_gate_harness.zig");
@@ -88,7 +89,7 @@ fn assertBf16AltSentinelEqual(v1: harness.GuardedTensor, v2: harness.GuardedTens
     }
 }
 
-// ── Stock MLX 0.33.0 Reference Arm (`qs.metal_units`, `.mlx_safe`) ──
+// ── Stock MLX 0.33.0 Reference Arm (`catalog.metal_units`, `.mlx_safe`) ──
 
 const StockSplitKAccumParams = if (@hasDecl(qs_ops.mlx_nax_gemm, "QsMlxSplitKAccumParams"))
     qs_ops.mlx_nax_gemm.QsMlxSplitKAccumParams
@@ -101,7 +102,7 @@ else
     };
 
 const StockKernelSpec = struct {
-    unit: qs.metal_units.UnitId,
+    unit: catalog.metal_units.UnitId,
     fn_name_buf: [128]u8 = undefined,
     fn_name_len: usize = 0,
     takes_m: bool = true,
@@ -221,16 +222,16 @@ fn encodeStockMatmulWithPso(
 }
 
 fn compileStockMatmulPso(ctx: *qs.Context, spec: *const StockKernelSpec) !qs.Pipeline {
-    const src = qs.metal_units.get(spec.unit).source;
-    return qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, src, spec.fnNameZ(), .mlx_safe) catch |err| {
+    const src = catalog.metal_units.get(spec.unit).source;
+    return catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, src, spec.fnNameZ(), .mlx_safe) catch |err| {
         std.debug.print("[STOCK-COMPILE-FAIL] unit={s} fn={s}: {s}\n", .{ @tagName(spec.unit), spec.fnNameZ(), qs.lastError() });
         return err;
     };
 }
 
 fn compileStockAccumPso(ctx: *qs.Context) !qs.Pipeline {
-    const src = qs.metal_units.get(.qs_mlx_nax_splitk_accum).source;
-    return qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, src, "qs_mlx_gemm_splitk_accum_bf16_f32", .mlx_safe) catch |err| {
+    const src = catalog.metal_units.get(.qs_mlx_nax_splitk_accum).source;
+    return catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, src, "qs_mlx_gemm_splitk_accum_bf16_f32", .mlx_safe) catch |err| {
         std.debug.print("[STOCK-ACCUM-COMPILE-FAIL]: {s}\n", .{qs.lastError()});
         return err;
     };
@@ -260,8 +261,8 @@ fn stockDequantFnName(fmt: AffineFormat, buf: *[96]u8) [:0]const u8 {
 fn compileStockDequantPso(ctx: *qs.Context, fmt: AffineFormat) !qs.Pipeline {
     var buf: [96]u8 = undefined;
     const fn_z = stockDequantFnName(fmt, &buf);
-    const src = qs.metal_units.get(.kg_ops_dequantize_mlx).source;
-    return qs.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, src, fn_z, .mlx_safe) catch |err| {
+    const src = catalog.metal_units.get(.kg_ops_dequantize_mlx).source;
+    return catalog.precompiled_catalog.compileUnit(&ctx.pipelines, ctx.dev, .msl, src, fn_z, .mlx_safe) catch |err| {
         std.debug.print("[STOCK-DEQUANT-COMPILE-FAIL] fn={s}: {s}\n", .{ fn_z, qs.lastError() });
         return err;
     };
@@ -1304,7 +1305,7 @@ test "gpu-nax-bf16-affine-abba: standard speed gate vs MLX 0.33.0" {
 }
 
 test "host: StockDequant authorizes all 18 affine_dequantize kernels and refuses wrong dtype, kernel or launch dims" {
-    const src = qs.metal_units.get(.kg_ops_dequantize_mlx).source;
+    const src = catalog.metal_units.get(.kg_ops_dequantize_mlx).source;
     try std.testing.expect(std.mem.indexOf(u8, src, "affine_dequantize") != null);
     var a: harness.HostArena = .{};
     for ([_]u32{ 32, 64, 128 }) |gs| {

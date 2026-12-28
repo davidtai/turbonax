@@ -3,7 +3,7 @@
 //! gather (`turbonax_nax_bf16`) and single-owner format geometry shared with `affine_matmul.zig`.
 //!
 //! Matmul schedules route directly to Apple MLX 0.33.0's own vendored Metal kernels
-//! (`qs.metal_units`) through `affine_matmul.zig`'s fail-closed `op_contract` dispatcher.
+//! (`quickgroup_catalog.metal_units`) through `affine_matmul.zig`'s fail-closed `op_contract` dispatcher.
 //! `MlxAffineEmbedGatherCore` is kept as a Metal 4.0 KGDAG kernel because it fuses row gather
 //! and `affine_dequantize` into one dispatch (reading only the `M` requested rows from `[V, K]`).
 

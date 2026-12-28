@@ -2884,7 +2884,8 @@ fn collectTopLevelStaticStringConsts(allocator: std.mem.Allocator, src: []const 
                 (src[rhs] == '\\' and rhs + 1 < src.len and src[rhs + 1] == '\\') or
                 std.mem.startsWith(u8, src[rhs..], "@embedFile(") or
                 std.mem.startsWith(u8, src[rhs..], "comptime ") or
-                std.mem.startsWith(u8, src[rhs..], "qs.metal_units."))
+                std.mem.startsWith(u8, src[rhs..], "catalog.metal_units.") or
+                std.mem.startsWith(u8, src[rhs..], "quickgroup_catalog.metal_units."))
             {
                 break :blk true;
             }
@@ -2984,7 +2985,8 @@ fn isProvenStaticMslExpr(
     const expr = std.mem.trim(u8, stripped[range_start..range_end], " \t\r\n");
     if (expr.len == 0) return false;
     if (std.mem.startsWith(u8, expr, "fusion_gen.")) return true;
-    if (std.mem.startsWith(u8, expr, "qs.metal_units.get(")) return true;
+    if (std.mem.startsWith(u8, expr, "catalog.metal_units.get(")) return true;
+    if (std.mem.startsWith(u8, expr, "quickgroup_catalog.metal_units.get(")) return true;
     if (std.mem.startsWith(u8, expr, "harness.")) return true;
     if (std.mem.startsWith(u8, expr, "comptime ")) return true;
     if (static_consts.contains(expr)) return true;
@@ -3214,7 +3216,7 @@ test "host: audit self-tests catch getOrCompileStatic* and runtime-source getOrC
         \\    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, dflash2.edges_probs_bundle);
         \\    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "k", .msl_source = fusion_gen.k_msl, .math_mode = .mlx_safe });
         \\    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "k", .msl_source = harness.QSRV_UNPACK_MSL, .math_mode = .fast });
-        \\    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "k", .msl_source = qs.metal_units.get(.k).source, .math_mode = .mlx_stock });
+        \\    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "k", .msl_source = catalog.metal_units.get(.k).source, .math_mode = .mlx_stock });
         \\    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "k", .msl_source = comptime op.msl(), .math_mode = .fast });
         \\    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "k", .msl_source = V1StaticMsl, .math_mode = .mlx_safe });
         \\}

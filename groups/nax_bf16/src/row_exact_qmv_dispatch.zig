@@ -139,10 +139,10 @@ fn validateSingle(comptime bits: u32) fn (*const op_contract.Facts(SingleArg), v
 
             // Fail-closed vector load/store alignment guards:
             //   - `x_in`: 16B (`uint4` in `load_x8`)
-            //   - `w_q`:  8B for Q8 (`uint2` in `decode_w8`), 2B for Q6 (`uint16_t` in `decode_w6`)
+            //   - `w_q`:  8B for Q8 (`uint2` in `decode_w8`), 4B for Q6 (`.uint32` element alignment via `op_contract` #2017)
             //   - `scales`/`biases`: 2B (`bfloat`)
             //   - `y_out`: 8B for BF16 (`vec<bfloat,2/4>`), 16B for F32 (`float4`)
-            const w_align: usize = if (bits == 8) 8 else 2;
+            const w_align: usize = if (bits == 8) 8 else 4;
             const y_align: usize = if (yf.dtype == .float32) 16 else 8;
             if ((xf.byte_offset % 16) != 0) return error.InvalidShape;
             if ((wf.byte_offset % w_align) != 0) return error.InvalidShape;
@@ -965,11 +965,11 @@ test "row_exact_qmv: fail-closed byte_offset alignment validation" {
         }
     }
 
-    // 2. Single Q6-G64: x_in % 16, w_q % 2, scales/biases % 2, y_out % 8 (BF16) / % 16 (F32)
+    // 2. Single Q6-G64: x_in % 16, w_q % 4 (`.uint32` element alignment), scales/biases % 2, y_out % 8 (BF16) / % 16 (F32)
     {
         const ok_bf16: op_contract.Facts(SingleArg) = .init(.{
             .x_in = makeFakeFacts(&.{ M, K }, .bfloat16, 1, 32),
-            .w_q = makeFakeFacts(&.{ N, (K * 6) / 32 }, .uint32, 2, 2),
+            .w_q = makeFakeFacts(&.{ N, (K * 6) / 32 }, .uint32, 2, 4),
             .scales = makeFakeFacts(&.{ N, K / 64 }, .bfloat16, 3, 2),
             .biases = makeFakeFacts(&.{ N, K / 64 }, .bfloat16, 4, 2),
             .y_out = makeFakeFacts(&.{ M, N }, .bfloat16, 5, 8),
@@ -980,9 +980,11 @@ test "row_exact_qmv: fail-closed byte_offset alignment validation" {
         bad_x.getPtr(.x_in).*.?.byte_offset = 8;
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &bad_x, {}));
 
-        var bad_w = ok_bf16;
-        bad_w.getPtr(.w_q).*.?.byte_offset = 1;
-        try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &bad_w, {}));
+        for ([_]usize{ 1, 2 }) |bad_w_off| {
+            var bad_w = ok_bf16;
+            bad_w.getPtr(.w_q).*.?.byte_offset = bad_w_off;
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&SINGLE_Q6_CONTRACT, .metal, &bad_w, {}));
+        }
 
         var bad_y_bf16 = ok_bf16;
         bad_y_bf16.getPtr(.y_out).*.?.byte_offset = 4;
