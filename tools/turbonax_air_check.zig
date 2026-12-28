@@ -23,7 +23,8 @@
 //!     e) Fast-math mode integrity (no `fast` FP ops in `.precise`/`.mlx_safe`; `.fast` must not emit `fp_fast == 0 && fp_nonfast > 2`).
 //!
 //! Usage:
-//!   turbonax-air-check [--require-metal4] <generated_dir> [out_ok_path]
+//!   turbonax-air-check [--groups-dir <dir>] [--metal4-state <file>] <generated_dir> [out_ok_path]
+//!   turbonax-air-check --probe-metal4 <state_file>
 
 const std = @import("std");
 const builtin = @import("builtin");
