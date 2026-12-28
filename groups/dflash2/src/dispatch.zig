@@ -73,14 +73,16 @@ pub const AttnSplitPlan = struct {
     splits: u32,
 };
 
+/// Single-owner default split-K target (`want`) for `planAttnSplits(total_keys, 0)` at `HKV = 2`.
+pub const DEFAULT_ATTN_SPLIT_WANT: u32 = (128 + graphs.SUPPORTED_HKV - 1) / graphs.SUPPORTED_HKV;
+
 /// Single-owner port of v1 `computeSplitsAndKps` (`dflash2.zig:6040-6050`) for `HKV = 2`.
 pub fn planAttnSplits(total_keys: u32, splits_cfg: u32) Error!AttnSplitPlan {
     if (total_keys == 0) return error.InvalidShape;
-    const hkv: u32 = graphs.SUPPORTED_HKV;
     const want: u32 = if (splits_cfg > 0)
         @min(splits_cfg, @max(@as(u32, 1), (total_keys + 31) / 32))
     else
-        (128 + hkv - 1) / hkv;
+        DEFAULT_ATTN_SPLIT_WANT;
     const per_want = (total_keys + want - 1) / want;
     const kps: u32 = @max(@as(u32, 32), ((per_want + 15) / 16) * 16);
     const splits: u32 = @max(@as(u32, 1), (total_keys + kps - 1) / kps);

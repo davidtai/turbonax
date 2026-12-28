@@ -1295,6 +1295,172 @@ test "gpu-qsa-unified-parity: QsaPoolKPrepWithTailCore in-place tail & k_pool pa
     }
 }
 
+test "gpu-qsa-unified-parity: QsaPoolKPrepWithTailCore dyn 0-ULP vs static (ratio 3 & 4, rope_dims 0/64/128, pool_cap clamp, abort zero-write)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const pool_sentinel: u16 = 0x5A5A;
+    const active_len: u32 = 8;
+
+    // 1. Exhaustive 0-ULP parity vs served `encodePoolKPrepWithTail` across `ratio in {3, 4}`,
+    //    `rope_dims in {0, 64, 128}`, `t_len in 0..ratio-1`, `k_commit in {0, 1, 2, 3, 4, 5, 7, 8}`,
+    //    plus `n_path[0] == -1` abort canary.
+    for ([_]u32{ 3, 4 }) |ratio| {
+        for ([_]u32{ 0, 64, 128 }) |rope_dims| {
+            const pso_static = try qsa_u.prewarmPoolKPrepWithTail(ctx.dev, &ctx.pipelines, ratio, rope_dims);
+            const pso_dyn = try qsa_u.prewarmPoolKPrepWithTailDyn(ctx.dev, &ctx.pipelines, ratio, rope_dims);
+            for (0..ratio) |t_len_u| {
+                const t_len: u32 = @intCast(t_len_u);
+                for ([_]i32{ -1, 0, 1, 2, 3, 4, 5, 7, 8 }) |kc| {
+                    try arena.reset();
+                    const pool_cap: u32 = 32;
+                    const nb_cached: u32 = 5;
+                    const tail_dyn = try arena.allocTensor(&.{ @intCast(ratio), @intCast(IDX_DIM) }, .bfloat16);
+                    const tail_ref = try arena.allocTensor(&.{ @intCast(ratio), @intCast(IDX_DIM) }, .bfloat16);
+                    const k_raw = try arena.allocTensor(&.{ @intCast(active_len), @intCast(IDX_DIM) }, .bfloat16);
+                    const norm_w = try arena.allocTensor(&.{@intCast(IDX_DIM)}, .bfloat16);
+                    const n_path = try arena.allocTensor(&.{1}, .int32);
+                    const pool_dyn = try arena.allocTensor(&.{ @intCast(pool_cap), @intCast(IDX_DIM) }, .bfloat16);
+                    const pool_ref = try arena.allocTensor(&.{ @intCast(pool_cap), @intCast(IDX_DIM) }, .bfloat16);
+
+                    const seed: u64 = 0x8100 + @as(u64, ratio) * 997 + @as(u64, rope_dims) * 31 + @as(u64, t_len) * 13 + @as(u64, @intCast(kc + 2));
+                    fillBf16Prng(tail_dyn.hostSlice(u16).?, seed, 1.3);
+                    @memcpy(tail_ref.hostSlice(u16).?, tail_dyn.hostSlice(u16).?);
+                    fillBf16Prng(k_raw.hostSlice(u16).?, seed + 1, 1.3);
+                    fillBf16Prng(norm_w.hostSlice(u16).?, seed + 2, 1.0);
+                    @memset(pool_dyn.hostSlice(u16).?, pool_sentinel);
+                    @memset(pool_ref.hostSlice(u16).?, pool_sentinel);
+                    n_path.hostSlice(i32).?[0] = kc;
+
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    _ = try qsa_u.encodePoolKPrepWithTailDynWithPso(&enc, pso_dyn, .{
+                        .raw_tail = tail_dyn,
+                        .k_raw = k_raw,
+                        .norm_w = norm_w,
+                        .n_path = n_path,
+                        .k_pool = pool_dyn,
+                        .t_len = t_len,
+                        .active_len = active_len,
+                        .ratio = ratio,
+                        .nb_cached = nb_cached,
+                        .pool_cap = pool_cap,
+                        .rope_dims = rope_dims,
+                        .pos_base = 0,
+                        .eps = 1e-6,
+                        .rope_theta = 10_000_000.0,
+                    });
+                    if (kc > 0) {
+                        _ = try qsa_u.encodePoolKPrepWithTailWithPso(&enc, pso_static, .{
+                            .raw_tail = tail_ref,
+                            .k_raw = k_raw,
+                            .norm_w = norm_w,
+                            .k_pool = pool_ref,
+                            .t_len = t_len,
+                            .k_commit = @intCast(kc),
+                            .ratio = ratio,
+                            .nb_cached = nb_cached,
+                            .rope_dims = rope_dims,
+                            .pos_base = 0,
+                            .eps = 1e-6,
+                            .rope_theta = 10_000_000.0,
+                        });
+                    }
+                    enc.end();
+                    _ = try cb.commitAndWait();
+
+                    try expectBitsExactU16("pool_k_dyn_k_pool", pool_ref.hostSlice(u16).?, pool_dyn.hostSlice(u16).?);
+                    const check_tail_rows: usize = if (kc <= 0)
+                        @as(usize, ratio)
+                    else
+                        @as(usize, (t_len + @as(u32, @intCast(kc))) % ratio);
+                    if (check_tail_rows > 0) {
+                        try expectBitsExactU16(
+                            "pool_k_dyn_raw_tail",
+                            tail_ref.hostSlice(u16).?[0 .. check_tail_rows * IDX_DIM],
+                            tail_dyn.hostSlice(u16).?[0 .. check_tail_rows * IDX_DIM],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pool-cap clamp test: `nb_cached = 7, pool_cap = 8, t_len = 3, k_commit = 8` (`n_blocks_raw = 2`,
+    //    `avail_pool = 1`): must write ONLY slot 7 (never OOB past pool_cap) and still update `raw_tail[0..3)`.
+    {
+        try arena.reset();
+        const ratio: u32 = 4;
+        const pool_cap: u32 = 8;
+        const nb_cached: u32 = 7;
+        const t_len: u32 = 3;
+        const tail_dyn = try arena.allocTensor(&.{ @intCast(ratio), @intCast(IDX_DIM) }, .bfloat16);
+        const tail_ref = try arena.allocTensor(&.{ @intCast(ratio), @intCast(IDX_DIM) }, .bfloat16);
+        const k_raw = try arena.allocTensor(&.{ @intCast(active_len), @intCast(IDX_DIM) }, .bfloat16);
+        const norm_w = try arena.allocTensor(&.{@intCast(IDX_DIM)}, .bfloat16);
+        const n_path = try arena.allocTensor(&.{1}, .int32);
+        const pool_dyn = try arena.allocTensor(&.{ @intCast(pool_cap), @intCast(IDX_DIM) }, .bfloat16);
+        const pool_ref = try arena.allocTensor(&.{ @intCast(pool_cap + 2), @intCast(IDX_DIM) }, .bfloat16);
+
+        fillBf16Prng(tail_dyn.hostSlice(u16).?, 0x9901, 1.0);
+        @memcpy(tail_ref.hostSlice(u16).?, tail_dyn.hostSlice(u16).?);
+        fillBf16Prng(k_raw.hostSlice(u16).?, 0x9902, 1.0);
+        fillBf16Prng(norm_w.hostSlice(u16).?, 0x9903, 1.0);
+        @memset(pool_dyn.hostSlice(u16).?, pool_sentinel);
+        @memset(pool_ref.hostSlice(u16).?, pool_sentinel);
+        n_path.hostSlice(i32).?[0] = 8;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qsa_u.encodePoolKPrepWithTailDyn(ctx.dev, &ctx.pipelines, &enc, .{
+            .raw_tail = tail_dyn,
+            .k_raw = k_raw,
+            .norm_w = norm_w,
+            .n_path = n_path,
+            .k_pool = pool_dyn,
+            .t_len = t_len,
+            .active_len = active_len,
+            .ratio = ratio,
+            .nb_cached = nb_cached,
+            .pool_cap = pool_cap,
+            .rope_dims = 64,
+            .pos_base = 0,
+            .eps = 1e-6,
+            .rope_theta = 10_000_000.0,
+        });
+        _ = try qsa_u.encodePoolKPrepWithTail(ctx.dev, &ctx.pipelines, &enc, .{
+            .raw_tail = tail_ref,
+            .k_raw = k_raw,
+            .norm_w = norm_w,
+            .k_pool = pool_ref,
+            .t_len = t_len,
+            .k_commit = 8,
+            .ratio = ratio,
+            .nb_cached = nb_cached,
+            .rope_dims = 64,
+            .pos_base = 0,
+            .eps = 1e-6,
+            .rope_theta = 10_000_000.0,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try expectBitsExactU16(
+            "pool_k_dyn_cap_clamp_pool",
+            pool_ref.hostSlice(u16).?[0 .. @as(usize, pool_cap) * IDX_DIM],
+            pool_dyn.hostSlice(u16).?,
+        );
+        try expectBitsExactU16(
+            "pool_k_dyn_cap_clamp_tail",
+            tail_ref.hostSlice(u16).?[0 .. 3 * IDX_DIM],
+            tail_dyn.hostSlice(u16).?[0 .. 3 * IDX_DIM],
+        );
+    }
+}
+
 // ── 6. Canceling-Sum Reduction-Order Round (0 ULP across MergeGate, GateEpi, DenseSDPA, PoolK) ──
 
 test "gpu-qsa-unified-parity: canceling-sum reduction-order round (0 ULP across MergeGate, GateEpi, DenseSDPA, PoolK)" {

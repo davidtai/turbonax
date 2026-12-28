@@ -5,10 +5,11 @@ Single-dispatch fused key-pooling, RMSNorm, partial RoPE, and in-place rolling-t
 ## Overview
 
 - **Core**: `QsaPoolKPrepWithTailCore`
-- **Hooks**: `QsaPoolKPrepWithTailLoader`, `QsaPoolKPrepWithTailStore`
+- **Hooks**: `QsaPoolKPrepWithTailLoader` (`device_k_commit = false`), `QsaPoolKPrepWithTailDynLoader` (`device_k_commit = true`), `QsaPoolKPrepWithTailStore`
 - **Graphs** (`groups/qsa/src/unified_graphs.zig`):
   - `qsa_pool_k_prep_with_tail_bf16`
-- **Dispatch** (`groups/qsa/src/qsa_unified.zig`): `encodePoolKPrepWithTail` (`POOL_K_PREP_WITH_TAIL_CONTRACT`)
+  - `qsa_pool_k_prep_with_tail_dyn_bf16` (device-driven `k_commit = n_path[0]`; `n_path[0] <= 0` returns immediately with zero writes; clamps written pool blocks against `pool_cap - nb_cached`)
+- **Dispatch** (`groups/qsa/src/qsa_unified.zig`): `encodePoolKPrepWithTail` (`POOL_K_PREP_WITH_TAIL_CONTRACT`), `encodePoolKPrepWithTailDyn` (`POOL_K_PREP_WITH_TAIL_DYN_CONTRACT`)
 - **Numeric invariants**: `mlx_safe`, 0 private stack allocas, 0 bytes SMEM, 0 threadgroup barriers.
 - **Wave fusion**: Fuses 3 waves (`concatAxis2` of old tail + new `k_raw`, `PoolKPrepCore`, and `copyStrided` tail update) into one launch. Race-free in-place update on `raw_tail`: only TG `0` reads the previous `raw_tail[0..t_len)`, writes pooled block `0` (if `n_blocks > 0`), and overwrites `raw_tail[0..rem)` with the new remainder.
 
