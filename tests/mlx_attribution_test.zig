@@ -76,6 +76,7 @@ const mlx_classification_table = [_]MlxClassEntry{
     .{ .path = "groups/nax_int8/kernels/moe_group_small_m_hybrid_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/moe_rot_router_gate_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/moe_router_softmax_core.qkh.hpp", .class = .original_matches_order },
+    .{ .path = "groups/nax_int8/kernels/moe_router_topk_inline.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/moe_swiglu_quant_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/nax_int8/kernels/nax_w8a16_core.qkh.hpp", .class = .original_matches_order },
     .{ .path = "groups/qsa/kernels/qsa_attn_gate_mul_quant_core.qkh.hpp", .class = .original_matches_order },

@@ -4,12 +4,16 @@
 
 ## Graphs
 
-Seven graphs in `groups/nax_int8/src/moe_unified_graphs.zig`:
+Ten graphs in `groups/nax_int8/src/moe_unified_graphs.zig` (7 base + 3 fused-router Stage 1):
 
 - **Stage 1 (`MoeUnifiedDecodeS1Core`, 0 B SMEM):**
   - `nax_int8_moe_unified_decode_s1_hint8_bf16` (`.in = MoeHint8Decoder -> MoeHint8SharedDecoder`, `.store = MoeUnifiedS1SwF32Store -> Fwht256RotEpilogue`)
   - `nax_int8_moe_unified_decode_s1_hint4l_bf16` (`.in = MoeHint4lDecoder -> MoeHint4lSharedI8Decoder`, `.store = MoeUnifiedS1SwF32Store -> Fwht256RotEpilogue`)
   - `nax_int8_moe_unified_decode_s1_oq4e_bf16` (`.in = MoeAffineQ4G64Decoder -> MoeAffineQ8G128SharedDecoder`, `.store = MoeUnifiedS1Oq4eStore -> Bf16IdentityEpilogue`)
+- **Stage 1 with folded 0-ULP Router Softmax + Top-8 prologue (`MoeUnifiedDecodeS1Core` + `moe_router_topk_inline.qkh.hpp`, 0 B SMEM, 0 barriers):**
+  - `nax_int8_moe_unified_decode_s1_router_hint8_bf16` (`MoeS1RouterHintPrologue`, descending order, exact match to `MoeRouterSoftmaxCore`)
+  - `nax_int8_moe_unified_decode_s1_router_hint4l_bf16` (`MoeS1RouterHintPrologue`, descending order, exact match to `MoeRouterSoftmaxCore`)
+  - `nax_int8_moe_unified_decode_s1_router_oq4e_bf16` (`MoeS1RouterOq4ePrologue`, ascending order, exact match to `MoeRouterTopkMlxCore`)
 - **Mid FWHT256 (`MoeUnifiedMidFwht256Core`, 0 B SMEM, HINT8/4L):**
   - `nax_int8_moe_unified_mid_fwht256_bf16` (`.in = MoeUnifiedMidSwF32Loader`, `.store = MoeUnifiedS1ActStore -> Fwht256RotEpilogue`)
 - **Stage 2 (`MoeUnifiedDecodeS2WsumCore`):**
@@ -50,7 +54,7 @@ flowchart LR
 
 ## Dispatch
 
-- Dispatcher (`groups/nax_int8/src/moe_unified.zig`): `encodeMoeUnifiedDecodeS1` (`MOE_UNIFIED_S1_CONTRACT`), `encodeMoeUnifiedDecodeS2` (`MOE_UNIFIED_S2_CONTRACT`), `encodeMoeUnifiedVerify`, `prewarmMoeUnifiedPack`, `prewarmMoeUnifiedAll` (`MOE_UNIFIED_PREWARM_LIST` = 73 entries).
+- Dispatcher (`groups/nax_int8/src/moe_unified.zig`): `encodeMoeUnifiedDecodeS1` (`MOE_UNIFIED_S1_CONTRACT`), `encodeMoeUnifiedDecodeS1FusedRouter`, `encodeMoeUnifiedDecodeS2` (`MOE_UNIFIED_S2_CONTRACT`), `encodeMoeUnifiedVerify`, `prewarmMoeUnifiedPack`, `prewarmMoeUnifiedAll` (`MOE_UNIFIED_PREWARM_LIST` = 106 entries).
 - S1 HINT8/4L (`M = 1..16`): grid `(M, ceilDiv(max(inter, ns), n_tile), 9)` (`n_tile = 8` HINT8, `2` HINT4L), TG `(32, 2, 1)`. S1 oQ4e (`M = 1`): grid `(ceilDiv(max(inter, ns), 4) + 1, 9, 1)`, TG `(32, 2, 1)`.
 - MidFwht256: grid `(ceilDiv(max(inter, ns), 256), M * 9, 1)`, TG `(32, 1, 1)`.
 - S2: HINT8 grid `(M, ceilDiv(H, 8), 1)`, TG `(32, 2, 1)`, SMEM `64 B`; HINT4L grid `(M, ceilDiv(H, 8), 1)`, TG `(32, 8, 1)`, SMEM `1088 B`; oQ4e grid `(ceilDiv(H, 2), 1, 1)`, TG `(32, 10, 1)` (8 routed + 2-warp K-split shared), SMEM `800 B`.

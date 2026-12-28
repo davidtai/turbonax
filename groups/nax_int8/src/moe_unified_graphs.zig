@@ -78,6 +78,7 @@ pub const FC_MID_INTER: u32 = 20;
 pub const FC_MID_NS: u32 = 21;
 
 const DECODE_HDR = "nax_int8/moe_unified_decode_core.qkh.hpp";
+const ROUTER_INLINE_HDR = "nax_int8/moe_router_topk_inline.qkh.hpp";
 
 const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .uint8, .int32, .uint32, .uint64 };
 const ALL_QUANTS = [_]c.QuantFormat{ .bf16, .fp16 };
@@ -238,6 +239,14 @@ const OPS_CORE_DECODE_S1 = [_]c.OperandDecl{
     roBuf("x_in", VT_BF16, .row),
     roBuf("inds", VT_U32, .indexed_list),
 };
+const OPS_CORE_DECODE_S1_FUSED_ROUTER = [_]c.OperandDecl{
+    roBuf("x_in", VT_BF16, .row),
+};
+const OPS_ROUTER_PROLOGUE = [_]c.OperandDecl{
+    .{ .name = "r_logits", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .constant, .index_domain = .row } }, .required = true },
+    woBuf("inds", VT_U32, .indexed_list),
+    woBuf("scores", VT_BF16, .row),
+};
 const OPS_CORE_DECODE_S2 = [_]c.OperandDecl{
     roBuf("act_in", VT_BF16, .row),
     roBuf("inds", VT_U32, .indexed_list),
@@ -390,6 +399,176 @@ fn makeUnifiedS1Graph(
                     .width_ratio = RATIO_1_1,
                     .output_transform = .none,
                     .operands = &OPS_CORE_DECODE_S1,
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = 256,
+                    .cpp_symbol = "MoeUnifiedDecodeS1Core",
+                    .cpp_header = DECODE_HDR,
+                },
+                ROOT_CONSTRAINTS,
+                smem,
+                refStub(id),
+                METAL_ONLY,
+                .{ .in = &Chain.routed_node, .store = &Chain.store_node },
+                SLOTS_BF16,
+            ),
+        },
+    };
+}
+
+fn makeUnifiedS1FusedRouterGraph(
+    comptime id: []const u8,
+    comptime routed_sym: []const u8,
+    comptime routed_ops: []const c.OperandDecl,
+    comptime shared_sym: []const u8,
+    comptime shared_ops: []const c.OperandDecl,
+    comptime router_sym: []const u8,
+    comptime mid_kind: decoder_hooks.OutEpilogueKind,
+    comptime smem: u32,
+) tree.Graph {
+    const mid_desc = comptime decoder_hooks.outEpilogue(mid_kind);
+    const Chain = struct {
+        const shared_node = tree.KernelNode.init(
+            id ++ "_shared",
+            .{
+                .role = .hook_epilogue,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = shared_ops,
+                .needs_context = COL_CONTEXT,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 256,
+                .cpp_symbol = shared_sym,
+                .cpp_header = DECODE_HDR,
+            },
+            refStub(id ++ "_shared"),
+            METAL_ONLY,
+            null,
+            null,
+        );
+
+        const routed_node = tree.KernelNode.init(
+            id ++ "_routed",
+            .{
+                .role = .source_loader,
+                .in_arity = 0,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = routed_ops,
+                .needs_context = COL_CONTEXT,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 256,
+                .cpp_symbol = routed_sym,
+                .cpp_header = DECODE_HDR,
+            },
+            refStub(id ++ "_routed"),
+            METAL_ONLY,
+            null,
+            &shared_node,
+        );
+
+        const router_node = tree.KernelNode.init(
+            id ++ "_router",
+            .{
+                .role = .hook_prologue,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &OPS_ROUTER_PROLOGUE,
+                .needs_context = COL_CONTEXT,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 256,
+                .cpp_symbol = router_sym,
+                .cpp_header = ROUTER_INLINE_HDR,
+            },
+            refStub(id ++ "_router"),
+            METAL_ONLY,
+            null,
+            null,
+        );
+
+        const mid_node = tree.KernelNode.init(
+            id ++ "_mid",
+            .{
+                .role = .hook_epilogue,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{},
+                .needs_context = COL_CONTEXT,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 256,
+                .cpp_symbol = mid_desc.cpp_symbol,
+                .cpp_header = mid_desc.header,
+            },
+            refStub(id ++ "_mid"),
+            METAL_ONLY,
+            null,
+            null,
+        );
+
+        const store_node = tree.KernelNode.init(
+            id ++ "_store",
+            .{
+                .role = .hook_epilogue,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = if (mid_kind == .fwht256_rot_bf16) &OPS_S1_SW_F32_STORE else &OPS_S1_OQ4E_STORE,
+                .needs_context = COL_CONTEXT,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 256,
+                .cpp_symbol = if (mid_kind == .fwht256_rot_bf16) "MoeUnifiedS1SwF32Store" else "MoeUnifiedS1Oq4eStore",
+                .cpp_header = DECODE_HDR,
+            },
+            refStub(id ++ "_store"),
+            METAL_ONLY,
+            &router_node,
+            &mid_node,
+        );
+    };
+
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILES,
+                    .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &OPS_CORE_DECODE_S1_FUSED_ROUTER,
                     .needs_context = c.ContextMask.empty,
                     .load_schedule = .default,
                     .block_m = 1,
@@ -660,7 +839,7 @@ fn makeMidFwht256Graph(comptime id: []const u8) tree.Graph {
     };
 }
 
-// ── Instantiated 7 Surviving Unified MoE Graphs ──────────────────────────────
+// ── Instantiated 10 Unified MoE Graphs (7 base + 3 fused-router S1) ──────────
 
 pub const graph_decode_s1_hint8 = makeUnifiedS1Graph(
     "nax_int8_moe_unified_decode_s1_hint8_bf16",
@@ -686,6 +865,37 @@ pub const graph_decode_s1_oq4e = makeUnifiedS1Graph(
     &OPS_ROUTED_OQ4E,
     "MoeAffineQ8G128SharedDecoder",
     &OPS_SHARED_S1_OQ4E,
+    .bf16_identity,
+    SMEM_DECODE_S1_OQ4E,
+);
+
+pub const graph_decode_s1_router_hint8 = makeUnifiedS1FusedRouterGraph(
+    "nax_int8_moe_unified_decode_s1_router_hint8_bf16",
+    "MoeHint8Decoder",
+    &OPS_ROUTED_HINT8,
+    "MoeHint8SharedDecoder",
+    &OPS_SHARED_S1_I8,
+    "MoeS1RouterHintPrologue",
+    .fwht256_rot_bf16,
+    SMEM_DECODE_S1_HINT,
+);
+pub const graph_decode_s1_router_hint4l = makeUnifiedS1FusedRouterGraph(
+    "nax_int8_moe_unified_decode_s1_router_hint4l_bf16",
+    "MoeHint4lDecoder",
+    &OPS_ROUTED_HINT4L,
+    "MoeHint4lSharedI8Decoder",
+    &OPS_SHARED_S1_I8,
+    "MoeS1RouterHintPrologue",
+    .fwht256_rot_bf16,
+    SMEM_DECODE_S1_HINT,
+);
+pub const graph_decode_s1_router_oq4e = makeUnifiedS1FusedRouterGraph(
+    "nax_int8_moe_unified_decode_s1_router_oq4e_bf16",
+    "MoeAffineQ4G64Decoder",
+    &OPS_ROUTED_OQ4E,
+    "MoeAffineQ8G128SharedDecoder",
+    &OPS_SHARED_S1_OQ4E,
+    "MoeS1RouterOq4ePrologue",
     .bf16_identity,
     SMEM_DECODE_S1_OQ4E,
 );
@@ -723,6 +933,9 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_decode_s1_hint8, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s1_hint4l, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s1_oq4e, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_decode_s1_router_hint8, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_decode_s1_router_hint4l, .unserved_math_mode = "mlx_safe" },
+    .{ .graph = graph_decode_s1_router_oq4e, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_mid_fwht256, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s2_hint8, .unserved_math_mode = "mlx_safe" },
     .{ .graph = graph_decode_s2_hint4l, .unserved_math_mode = "mlx_safe" },
@@ -730,5 +943,5 @@ pub const GRAPHS = [_]GraphEntry{
 };
 
 comptime {
-    if (GRAPHS.len != 7) @compileError("moe_unified_graphs must register exactly 7 graphs");
+    if (GRAPHS.len != 10) @compileError("moe_unified_graphs must register exactly 10 graphs");
 }
