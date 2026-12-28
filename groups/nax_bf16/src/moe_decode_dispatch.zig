@@ -107,9 +107,10 @@ pub fn scratchStride(topk: u32, ni_dim: u32, ns_dim: u32, folded: bool) u32 {
 
 /// Minimum row count `M` at which Launch-1 GateUp switches from the lean single-row PSO
 /// (`MlxAffineMoeDecodeGateUpCore`) to the 4-row weight-amortized shared PSO
-/// (`MlxAffineMoeDecodeGateUpM4Core`). Tentative until the M5 Ultra `M=2,3,4,5,6,8,16`
-/// PairedGate sweep confirms the exact crossover border.
-pub const MULTI_ROW_SHARED_MIN_M: u32 = 4;
+/// (`MlxAffineMoeDecodeGateUpM4Core`). Locked by the M5 Ultra `M=2,3,4,5,6,8,16`
+/// PairedGate sweep (`m2 +3.32%`, `m3 -1.50%`, `m4 -2.97%`, `m5 -1.06%`, `m6 -3.20%`,
+/// `m8 -1.58%`, `m16 -3.26%`, controls within `0.07%`).
+pub const MULTI_ROW_SHARED_MIN_M: u32 = 3;
 
 /// Single-owner border policy driving Launch-1 GateUp PSO selection, grid geometry,
 /// and AOT served-bundle prewarm (`allServedBundles()`).
@@ -1381,10 +1382,10 @@ test "host: moe_decode_dispatch valid plans and fail-closed refusals (M=1..16)" 
 }
 
 test "host: moe_decode_dispatch MULTI_ROW_SHARED_MIN_M border and served bundle registration" {
-    try std.testing.expectEqual(@as(u32, 4), MULTI_ROW_SHARED_MIN_M);
+    try std.testing.expectEqual(@as(u32, 3), MULTI_ROW_SHARED_MIN_M);
     try std.testing.expect(!useMultiRowSharedM4(1));
     try std.testing.expect(!useMultiRowSharedM4(2));
-    try std.testing.expect(!useMultiRowSharedM4(3));
+    try std.testing.expect(useMultiRowSharedM4(3));
     try std.testing.expect(useMultiRowSharedM4(4));
     try std.testing.expect(useMultiRowSharedM4(5));
     try std.testing.expect(useMultiRowSharedM4(8));

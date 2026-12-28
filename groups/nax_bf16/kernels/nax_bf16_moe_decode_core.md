@@ -45,7 +45,7 @@ flowchart LR
 ## Dispatch
 
 - Dispatcher (`groups/nax_bf16/src/moe_decode_dispatch.zig`): `useMultiRowSharedM4`, `encodeGateUp{,WithPso}` (`GATE_UP_CONTRACT`), `encodeDownCombine{,WithPso}` (`DOWN_CONTRACT`), `allServedBundles`, `scratchStride`, `downRowsPerSimdgroup`.
-- Launch 1: single-owner border `useMultiRowSharedM4(m)` (`m >= MULTI_ROW_SHARED_MIN_M`, default `4`). Below the border (or routed-only): grid `(1, total_blocks * M, 1)` where `total_blocks = (topk * ni) / 4 + (folded ? 1 + ns / 4 : 0)` on `MlxAffineMoeDecodeGateUpCore`. At or above the border (folded): grid `(1, shared_blocks * ceil(M / 4) + routed_blocks * M, 1)` on `MlxAffineMoeDecodeGateUpM4Core`. TG `(32, 2, 1)` (64 threads, `NSG = 2, RPS = 2`), SMEM `0 B`.
+- Launch 1: single-owner border `useMultiRowSharedM4(m)` (`m >= MULTI_ROW_SHARED_MIN_M`, `3`). Below the border (or routed-only): grid `(1, total_blocks * M, 1)` where `total_blocks = (topk * ni) / 4 + (folded ? 1 + ns / 4 : 0)` on `MlxAffineMoeDecodeGateUpCore`. At or above the border (folded): grid `(1, shared_blocks * ceil(M / 4) + routed_blocks * M, 1)` on `MlxAffineMoeDecodeGateUpM4Core`. TG `(32, 2, 1)` (64 threads, `NSG = 2, RPS = 2`), SMEM `0 B`.
 - Launch 2: grid `(1, (N / rps) * M, 1)` (`rps = 2` for `M = 1`, `rps = 4` for `M = 2..16`), TG `(32, npart, 1)` (`npart = 9` folded / `8` external -> `288 / 256` threads), SMEM `roundUp16(npart * rps * 2)` (`32..80 B`), 1 barrier.
 
 ## Exactness and limits

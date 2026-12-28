@@ -643,7 +643,8 @@ struct qs_moe_dec_store_unwrap<::QsChain<Pro, StoreT, AuxT>> {
 /// + optional Folded Shared-Expert Gate (`M = 1..16`, `NSG = 2, RPS = 2`, 0 B SMEM).
 ///
 /// Split into two separate Metal PSOs via `ENABLE_M4`:
-///   - `MlxAffineMoeDecodeGateUpCore` (`ENABLE_M4 = false`): verbatim single-row shared path
+///   - `MlxAffineMoeDecodeGateUpCore` (`ENABLE_M4 = false`): single-row shared control flow
+///     matching pre-#212 (`7799b9b1`) with Batch 16's vectorized `MlxAffineLoaderImpl` loads,
 ///     for `M < MULTI_ROW_SHARED_MIN_M` (and routed-only for all `M`). Zero `run_rows_m4` code
 ///     or 16-accumulator register bloat; grid `(1, total_blocks * M, 1)`.
 ///   - `MlxAffineMoeDecodeGateUpM4Core` (`ENABLE_M4 = true`): 4-row weight-amortized shared
@@ -766,7 +767,8 @@ struct MlxAffineMoeDecodeGateUpCoreImpl {
                 simd_lid
             );
         } else {
-            // Verbatim pre-#212 (7799b9b1) single-row shared path (zero m4 code / register pressure).
+            // Pre-#212 (`7799b9b1`) single-row shared control flow with Batch 16 vectorized loads
+            // (zero m4 code / register pressure).
             const uint window_row = (M == 1u) ? 0u : (tgy % M);
             int b_idx = static_cast<int>((M == 1u) ? tgy : (tgy / M));
 
