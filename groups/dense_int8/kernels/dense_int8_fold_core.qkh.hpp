@@ -8,6 +8,7 @@
 //       2. `64x128_sg8_s3_2d` (L214, L216, L276, L781)
 //       3. `64x128_sg8_s4_2d` (L228)
 //       4. `64x128_sg8_s0`    (L312, L778, L779, L780)
+//   - With `T == float`: DeepSeek's LM head and draft head (K 5120 and 7168) on schedules 1 and 4.
 //   - Zero direct buffer accesses in core: delegates swizzle/tile coords, device tensor pointers,
 //     scale staging, and cooperative-tensor/edge output stores to `Binding::in_t` and `Binding::store_t`.
 //   - Scale-fold accumulator is `qs_hooks::qs_dense_i8_acc<CAP>` (`float[CAP]`, as v1).
@@ -83,7 +84,72 @@ struct DenseInt8FoldCore {
             }
         }
 
-        Store::template store_tile<BM, BN, CAP>(b, op, a0, b0, hm, all_held, over, acc, m0, n0, rows, cols, m_rows, n_cols);
+        Store::Impl::template store_tile<BM, BN, CAP>(b, op, a0, b0, hm, all_held, over, acc, m0, n0, rows, cols, m_rows, n_cols);
+    }
+
+    /// `run_body` for more blocks than TG SRAM holds scales for: stages and folds `kSgB` blocks at a time.
+    /// A separate body because sharing the loops with `run_body` changes the compiled code of the K <= 4096 graphs.
+    template <int BM, int BN, int FB, int CAP, typename Loader, typename Store, typename Bindings, typename OpT, typename TA, typename TB>
+    static QS_DEVICE QS_FORCEINLINE void run_body_chunked(
+        QS_CONST_REF(Bindings) b,
+        thread OpT& op,
+        thread TA& tA,
+        thread TB& tB,
+        threadgroup float* sx,
+        threadgroup float* sw,
+        uint tid,
+        int m0,
+        int n0,
+        int rows,
+        int cols,
+        int m_rows,
+        int n_cols
+    ) {
+        auto a0 = tA.template slice<FB, BM>(0, 0);
+        auto b0 = tB.template slice<FB, BN>(0, 0);
+        auto c0 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
+
+        bool over = false;
+        const ulong hm = ::qs_hooks::qs_dense_i8_held_mask<CAP>(c0, over);
+        const bool all_held = (hm == TNX_FULL_MASK(CAP));
+
+        ::qs_hooks::qs_dense_i8_acc<CAP> acc;
+        ::qs_hooks::qs_dense_i8_acc_zero<CAP>(acc);
+
+        for (int g0 = 0; g0 < Loader::kNb; g0 += Loader::kSgB) {
+            const int left = Loader::kNb - g0;
+            const int cnt = (left < Loader::kSgB) ? left : Loader::kSgB;
+            if (g0 > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            Loader::stage_scales_chunk(b, tid, g0, cnt, m0, n0, m_rows, n_cols, sx, sw);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (all_held) {
+                for (int bi = 0; bi < cnt; ++bi) {
+                    auto sa = tA.template slice<FB, BM>((g0 + bi) * FB, 0);
+                    auto sb = tB.template slice<FB, BN>((g0 + bi) * FB, 0);
+                    op.run(sa, sb, c0);
+                    const threadgroup float* sxb = sx + bi * BM;
+                    const threadgroup float* swb = sw + bi * BN;
+#pragma clang loop unroll(full)
+                    TNX_FOR_ALL_IN(CAP, c0, i_, r_, n_) {
+                        acc[i_] = metal::fma(float(c0[i_]), sxb[r_] * swb[n_], acc[i_]);
+                    }
+                }
+            } else {
+                for (int bi = 0; bi < cnt; ++bi) {
+                    auto sa = tA.template slice<FB, BM>((g0 + bi) * FB, 0);
+                    auto sb = tB.template slice<FB, BN>((g0 + bi) * FB, 0);
+                    op.run(sa, sb, c0);
+                    const threadgroup float* sxb = sx + bi * BM;
+                    const threadgroup float* swb = sw + bi * BN;
+#pragma clang loop unroll(full)
+                    TNX_FOR_HELD_IN(hm, CAP, c0, i_, r_, n_) {
+                        acc[i_] = metal::fma(float(c0[i_]), sxb[r_] * swb[n_], acc[i_]);
+                    }
+                }
+            }
+        }
+
+        Store::Impl::template store_tile<BM, BN, CAP>(b, op, a0, b0, hm, all_held, over, acc, m0, n0, rows, cols, m_rows, n_cols);
     }
 
     template <int BM, int BN, int FB, int NB, int CAP, typename Store, typename Bindings, typename OpT, typename TA, typename TB>
@@ -162,8 +228,8 @@ struct DenseInt8FoldCore {
         constexpr int SPLIT = Loader::kSplit;
         constexpr int KL = Loader::kKl;
         constexpr int FB = Loader::kFb;     // 256
-        constexpr int NB = Loader::kNb;     // KL / 256 (always even: 2, 4, 8, 16)
-        constexpr int SG_B = Loader::kSgB;  // == NB
+        constexpr int NB = Loader::kNb;     // KL / 256 (always even)
+        constexpr int SG_B = Loader::kSgB;  // blocks whose scales TG SRAM holds
         constexpr int NT = NSG * 32;
         constexpr int CAP = (BM * BN) / NT; // 32
         static_assert(CAP <= 64, "DenseInt8FoldCore CAP must fit 64-bit held mask");
@@ -188,9 +254,11 @@ struct DenseInt8FoldCore {
             threadgroup float* sx = reinterpret_cast<threadgroup float*>(smem_raw);
             threadgroup float* sw = sx + SG_B * BM;
 
-            // Single prologue stage (SG_B == NB for all served K in {512, 1024, 2048, 4096}), 0 in-loop barriers.
-            Loader::stage_scales(b, tid, m0, n0, m_rows, n_cols, sx, sw);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // K <= 4096: one prologue stage, 0 in-loop barriers. Above that, `run_body_chunked` stages chunk by chunk.
+            if constexpr (SG_B == NB) {
+                Loader::stage_scales(b, tid, m0, n0, m_rows, n_cols, sx, sw);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
 
             constexpr auto desc = matmul2d_descriptor(
                 BM, BN, FB, false, true, false,
@@ -209,7 +277,11 @@ struct DenseInt8FoldCore {
                     extents<int32_t, K_DIM, BN>(),
                     array<int32_t, 2>({1, K_DIM})
                 );
-                run_body<BM, BN, FB, NB, CAP, Store>(b, op, tA, tB, sx, sw, m0, n0, BM, BN, m_rows, n_cols);
+                if constexpr (SG_B == NB) {
+                    run_body<BM, BN, FB, NB, CAP, Store>(b, op, tA, tB, sx, sw, m0, n0, BM, BN, m_rows, n_cols);
+                } else {
+                    run_body_chunked<BM, BN, FB, CAP, Loader, Store>(b, op, tA, tB, sx, sw, tid, m0, n0, BM, BN, m_rows, n_cols);
+                }
             } else {
                 tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
                     Loader::x_tile_ptr(b, m0),
@@ -221,7 +293,11 @@ struct DenseInt8FoldCore {
                     dextents<int32_t, 2>(K_DIM, cols),
                     array<int32_t, 2>({1, K_DIM})
                 );
-                run_body<BM, BN, FB, NB, CAP, Store>(b, op, tA, tB, sx, sw, m0, n0, rows, cols, m_rows, n_cols);
+                if constexpr (SG_B == NB) {
+                    run_body<BM, BN, FB, NB, CAP, Store>(b, op, tA, tB, sx, sw, m0, n0, rows, cols, m_rows, n_cols);
+                } else {
+                    run_body_chunked<BM, BN, FB, CAP, Loader, Store>(b, op, tA, tB, sx, sw, tid, m0, n0, rows, cols, m_rows, n_cols);
+                }
             }
         } else {
             int ks = 0;

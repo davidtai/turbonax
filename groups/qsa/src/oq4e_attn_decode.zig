@@ -39,7 +39,10 @@ pub const PrepQkSpec = struct {
     kv_k_cache: qs.Tensor, // [1, KH, kv_max_seq, D] bf16
     kv_v_cache: qs.Tensor, // [1, KH, kv_max_seq, D] bf16
     gate_sig: qs.Tensor, // [R, HQ * D] bf16
+    /// Position that Q and K are rotated for.
     kv_pos: u32,
+    /// First cache row that K and V are written to; null is `kv_pos`. An MTP head rotates for another position.
+    kv_write_pos: ?u32 = null,
     eps: f32 = 1e-6,
 };
 
@@ -69,9 +72,10 @@ fn paramsSlot(comptime root: fusion.tree.Root) u32 {
 // ── Prep Q/K OpContract ─────────────────────────────────────────────────────
 
 const PrepArg = enum(u8) { q_proj, k_proj, v_proj, q_scale, k_scale, inv_freq, queries, kv_k_cache, kv_v_cache, gate_sig };
+const PrepPositions = struct { rope: u32, write: u32 };
 const PrepDims = struct { rows: u32, kv_max_seq: u32 };
 
-fn validatePrep(facts: *const op_contract.Facts(PrepArg), kv_pos: u32) op_contract.Error!op_contract.Need(PrepArg, PrepDims) {
+fn validatePrep(facts: *const op_contract.Facts(PrepArg), pos: PrepPositions) op_contract.Error!op_contract.Need(PrepArg, PrepDims) {
     const qf = facts.get(.q_proj) orelse return error.InvalidShape;
     const kf = facts.get(.k_proj) orelse return error.InvalidShape;
     const vf = facts.get(.v_proj) orelse return error.InvalidShape;
@@ -94,7 +98,9 @@ fn validatePrep(facts: *const op_contract.Facts(PrepArg), kv_pos: u32) op_contra
     const kv_max_seq = try op_contract.checkedPosDimU32(kcf.shape[2]);
     if (kcf.shape[0] != 1 or kcf.shape[1] != KH or kcf.shape[3] != HEAD_DIM) return error.InvalidShape;
     if (vcf.shape[0] != 1 or vcf.shape[1] != KH or vcf.shape[2] != kv_max_seq or vcf.shape[3] != HEAD_DIM) return error.InvalidShape;
-    if (kv_pos + rows > kv_max_seq) return error.InvalidShape;
+    if (rows > kv_max_seq or pos.write > kv_max_seq - rows) return error.InvalidShape;
+    // The kernel adds the row to the position in an i32.
+    if (pos.rope > std.math.maxInt(i32) - rows) return error.InvalidShape;
     if (gf.shape[0] != rows or gf.shape[1] != HQ * HEAD_DIM) return error.InvalidShape;
 
     const kv_elems = try op_contract.checkedMulU64(KH * HEAD_DIM, kv_max_seq);
@@ -122,7 +128,7 @@ fn woArg(dt: op_contract.DType, rank: u8) op_contract.ArgContract(Route) {
     return .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.exact(rank), .dtypes = op_contract.DTypeSet.only(dt), .dtype_as = null, .layout = .init(.{ .metal = .row_contiguous }), .extent = .exact, .in_place_with = null };
 }
 
-const PREP_CONTRACT: op_contract.OpContract(PrepArg, Route, u32, PrepDims) = .{
+const PREP_CONTRACT: op_contract.OpContract(PrepArg, Route, PrepPositions, PrepDims) = .{
     .args = .init(.{
         .q_proj = roArg(.bfloat16, 2),
         .k_proj = roArg(.bfloat16, 2),
@@ -139,13 +145,8 @@ const PREP_CONTRACT: op_contract.OpContract(PrepArg, Route, u32, PrepDims) = .{
     .dims = validatePrep,
 };
 
-pub fn encodeOq4ePrepQk(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: PrepQkSpec,
-) DispatchError!DispatchResult {
-    const facts: op_contract.Facts(PrepArg) = .init(.{
+fn prepFacts(spec: PrepQkSpec) op_contract.Facts(PrepArg) {
+    return .init(.{
         .q_proj = spec.q_proj.facts(),
         .k_proj = spec.k_proj.facts(),
         .v_proj = spec.v_proj.facts(),
@@ -157,18 +158,43 @@ pub fn encodeOq4ePrepQk(
         .kv_v_cache = spec.kv_v_cache.facts(),
         .gate_sig = spec.gate_sig.facts(),
     });
-    const v = try op_contract.validate(&PREP_CONTRACT, .metal, &facts, spec.kv_pos);
+}
+
+fn prepPositions(spec: PrepQkSpec) PrepPositions {
+    return .{ .rope = spec.kv_pos, .write = spec.kv_write_pos orelse spec.kv_pos };
+}
+
+pub fn encodeOq4ePrepQk(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PrepQkSpec,
+) DispatchError!DispatchResult {
+    const v = try op_contract.validate(&PREP_CONTRACT, .metal, &prepFacts(spec), prepPositions(spec));
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = gen.qsa_oq4e_prep_qk_bf16_metal_fn,
         .msl_source = gen.qsa_oq4e_prep_qk_bf16_metal_msl,
         .math_mode = gen.qsa_oq4e_prep_qk_bf16_metal_math_mode,
     });
+    return launchPrepQk(enc, spec, v, pso);
+}
+
+/// `encodeOq4ePrepQk` with a given pipeline; the gate's mutants use it.
+pub fn encodeOq4ePrepQkPipeline(enc: *qs.Encoder, spec: PrepQkSpec, pso: qs.Pipeline) DispatchError!DispatchResult {
+    const v = try op_contract.validate(&PREP_CONTRACT, .metal, &prepFacts(spec), prepPositions(spec));
+    return launchPrepQk(enc, spec, v, pso);
+}
+
+/// `v` is the validated `PREP_CONTRACT` of `spec`.
+fn launchPrepQk(enc: *qs.Encoder, spec: PrepQkSpec, v: anytype, pso: qs.Pipeline) DispatchError!DispatchResult {
     if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
 
+    const pos = prepPositions(spec);
     const root = og.graph_qsa_oq4e_prep_qk_bf16.single;
     const p: og.AttnOq4ePrepQkParams = .{
         .q_len = v.dims.rows,
-        .kv_pos = spec.kv_pos,
+        .kv_pos = pos.rope,
+        .kv_write_pos = pos.write,
         .kv_max_seq = v.dims.kv_max_seq,
         .eps = spec.eps,
     };

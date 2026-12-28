@@ -26,8 +26,10 @@ pub const FOLD_NSG: u32 = 8;
 pub const FOLD_TG_THREADS: u32 = FOLD_NSG * 32; // 256
 pub const FOLD_MIN_M: u32 = 1;
 pub const FOLD_MAX_M: u32 = 70_892; // max recorded served M (L354)
+/// Scale staging of `DenseInt8FoldCore`: all K-blocks up to 16, else chunks of 8 (`kSgB`).
 pub fn foldSmemBytes(k_dim: u32) u32 {
-    return (k_dim / FB_BLOCK) * (128 + 64) * 4;
+    const n_blocks = k_dim / FB_BLOCK;
+    return (if (n_blocks <= 16) n_blocks else 8) * (128 + 64) * 4;
 }
 pub fn foldSplitSmemBytes(k_dim: u32, n_splits: u32) u32 {
     return ((k_dim / n_splits) / FB_BLOCK) * (128 + 64) * 4;
@@ -46,6 +48,8 @@ pub const FOLD_SUPPORTED_SHAPES = [_]DenseShapeNk{
     .{ .n = 10240, .k = 2048 },
     .{ .n = 12288, .k = 2048 },
 };
+/// K of DeepSeek's LM head and draft head: F32 output, any N (the draft vocabulary sets it).
+pub const FOLD_F32_K = [_]u32{ 5120, 7168 };
 
 pub const NARROW_BM: u32 = 16;
 pub const NARROW_BN: u32 = 64;
@@ -291,6 +295,7 @@ fn makeLoaderNode(
 fn makeStoreNode(
     comptime id: []const u8,
     comptime cpp_symbol: []const u8,
+    comptime out_vt: c.ValueType,
 ) tree.KernelNode {
     return tree.KernelNode.init(
         id,
@@ -300,10 +305,10 @@ fn makeStoreNode(
             .out_arity = 1,
             .granularity = .row_segment,
             .supported_tiles = &TILES_DENSE,
-            .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+            .type_pairs = &.{.{ .in = VT_F32, .out = out_vt }},
             .width_ratio = RATIO_1_1,
             .output_transform = .none,
-            .operands = &.{woBuf("y", VT_BF16)},
+            .operands = &.{woBuf("y", out_vt)},
             .needs_context = ROW_COL_CONTEXT,
             .load_schedule = .default,
             .block_m = 1,
@@ -342,7 +347,13 @@ pub const node_fold_64x128_s3_2d_k4096 = makeLoaderNode("dense_fold_64x128_s3_2d
 pub const node_fold_64x128_s4_2d_k2048 = makeLoaderNode("dense_fold_64x128_s4_2d_k2048_loader", "DenseFold64x128S4_2DK2048Loader", &FOLD_IN_OPS);
 pub const node_fold_64x128_s0_k1024 = makeLoaderNode("dense_fold_64x128_s0_k1024_loader", "DenseFold64x128S0K1024Loader", &FOLD_IN_OPS);
 pub const node_fold_64x128_s0_k2048 = makeLoaderNode("dense_fold_64x128_s0_k2048_loader", "DenseFold64x128S0K2048Loader", &FOLD_IN_OPS);
-pub const node_fold_store_bf16 = makeStoreNode("dense_fold_bf16_store", "DenseFoldBf16Store");
+pub const node_fold_store_bf16 = makeStoreNode("dense_fold_bf16_store", "DenseFoldBf16Store", VT_BF16);
+
+pub const node_fold_64x128_s0_k5120 = makeLoaderNode("dense_fold_64x128_s0_k5120_loader", "DenseFold64x128S0K5120Loader", &FOLD_IN_OPS);
+pub const node_fold_64x128_s0_k7168 = makeLoaderNode("dense_fold_64x128_s0_k7168_loader", "DenseFold64x128S0K7168Loader", &FOLD_IN_OPS);
+pub const node_fold_128x64_s3_k5120 = makeLoaderNode("dense_fold_128x64_s3_k5120_loader", "DenseFold128x64S3K5120Loader", &FOLD_IN_OPS);
+pub const node_fold_128x64_s3_k7168 = makeLoaderNode("dense_fold_128x64_s3_k7168_loader", "DenseFold128x64S3K7168Loader", &FOLD_IN_OPS);
+pub const node_fold_store_f32 = makeStoreNode("dense_fold_f32_store", "DenseFoldF32Store", VT_F32);
 
 pub const node_fold_128x64_s3_k2048_sp2 = makeLoaderNode("dense_fold_128x64_s3_k2048_sp2_loader", "DenseFold128x64S3K2048Sp2Loader", &FOLD_IN_OPS);
 pub const node_fold_128x64_s3_k4096_sp2 = makeLoaderNode("dense_fold_128x64_s3_k4096_sp2_loader", "DenseFold128x64S3K4096Sp2Loader", &FOLD_IN_OPS);
@@ -463,7 +474,7 @@ pub const node_splitk_i32_scale_f32_store = makeSplitKReduceStoreNode("dense_spl
 
 pub const node_narrow_row_xs = makeLoaderNode("dense_narrow_row_xs_loader", "DenseNarrowRowXsLoader", &NARROW_IN_OPS);
 pub const node_narrow_blk_xs = makeLoaderNode("dense_narrow_blk_xs_loader", "DenseNarrowBlkXsLoader", &NARROW_IN_OPS);
-pub const node_narrow_store_bf16 = makeStoreNode("dense_narrow_bf16_store", "DenseNarrowBf16Store");
+pub const node_narrow_store_bf16 = makeStoreNode("dense_narrow_bf16_store", "DenseNarrowBf16Store", VT_BF16);
 
 fn makeDenseGraph(
     comptime id: []const u8,
@@ -593,6 +604,42 @@ pub const graph_dense_i8_fold_64x128_sg8_s0_k2048_bf16 = makeDenseGraph(
     foldSmemBytes(2048),
     &node_fold_64x128_s0_k2048,
     &node_fold_store_bf16,
+);
+
+pub const graph_dense_i8_fold_64x128_sg8_s0_k5120_f32 = makeDenseGraph(
+    "dense_i8_fold_64x128_sg8_s0_k5120_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSmemBytes(5120),
+    &node_fold_64x128_s0_k5120,
+    &node_fold_store_f32,
+);
+
+pub const graph_dense_i8_fold_64x128_sg8_s0_k7168_f32 = makeDenseGraph(
+    "dense_i8_fold_64x128_sg8_s0_k7168_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSmemBytes(7168),
+    &node_fold_64x128_s0_k7168,
+    &node_fold_store_f32,
+);
+
+pub const graph_dense_i8_fold_128x64_sg8_s3_k5120_f32 = makeDenseGraph(
+    "dense_i8_fold_128x64_sg8_s3_k5120_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSmemBytes(5120),
+    &node_fold_128x64_s3_k5120,
+    &node_fold_store_f32,
+);
+
+pub const graph_dense_i8_fold_128x64_sg8_s3_k7168_f32 = makeDenseGraph(
+    "dense_i8_fold_128x64_sg8_s3_k7168_f32",
+    "DenseInt8FoldCore",
+    "dense_int8/dense_int8_fold_core.qkh.hpp",
+    foldSmemBytes(7168),
+    &node_fold_128x64_s3_k7168,
+    &node_fold_store_f32,
 );
 
 // Kept runtime params: M5 Ultra qwen4#73 proof measured +3.6% to +4.2% regression with compile-time N/K.
@@ -775,6 +822,10 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_dense_i8_fold_64x128_sg8_s4_2d_k2048_bf16 },
     .{ .graph = graph_dense_i8_fold_64x128_sg8_s0_k1024_bf16 },
     .{ .graph = graph_dense_i8_fold_64x128_sg8_s0_k2048_bf16 },
+    .{ .graph = graph_dense_i8_fold_64x128_sg8_s0_k5120_f32 },
+    .{ .graph = graph_dense_i8_fold_64x128_sg8_s0_k7168_f32 },
+    .{ .graph = graph_dense_i8_fold_128x64_sg8_s3_k5120_f32 },
+    .{ .graph = graph_dense_i8_fold_128x64_sg8_s3_k7168_f32 },
     .{ .graph = graph_dense_i8_narrow_16x64_sg4_bf16 },
     .{ .graph = graph_dense_i8_narrow_16x64_sg4_xsbm_bf16 },
     .{ .graph = graph_dense_i8_fold_128x64_sg8_s3_k2048_sp2_f32 },

@@ -706,12 +706,19 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_refusal_grid_test.step);
     step.dependOn(&run_refusal_grid_test.step);
 
+    // Also used by qwen4, with `tools/strict_test_runner.zig`.
+    const gate_audit_mod = b.addModule("gate_audit", .{
+        .root_source_file = b.path("tools/gate_audit.zig"),
+        .target = host_target,
+        .optimize = optimize,
+    });
     const fc_pipeline_audit_test = addStrictTest(b, .{
         .name = "turbonax-fc-pipeline-audit-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/fc_pipeline_audit_test.zig"),
             .target = host_target,
             .optimize = optimize,
+            .imports = &.{.{ .name = "gate_audit", .module = gate_audit_mod }},
         }),
     });
     const run_fc_pipeline_audit_test = b.addRunArtifact(fc_pipeline_audit_test);
@@ -726,15 +733,21 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tests/gate_audit_test.zig"),
             .target = host_target,
             .optimize = optimize,
+            .imports = &.{.{ .name = "gate_audit", .module = gate_audit_mod }},
         }),
+    }));
+    const run_gate_audit_self_test = b.addRunArtifact(addStrictTest(b, .{
+        .name = "turbonax-gate-audit-self-test",
+        .root_module = gate_audit_mod,
     }));
     run_gate_audit_test.setCwd(b.path("."));
     run_gate_audit_test.addFileInput(b.path("build.zig"));
     addTrackedFileInputs(b, run_gate_audit_test, tests_files, &.{".zig"});
     const gate_audit_step = b.step("gate-audit-test", "Refuse test binaries without a strict runner and tests that pass without a measurement");
     gate_audit_step.dependOn(&run_gate_audit_test.step);
-    v2_step.dependOn(&run_gate_audit_test.step);
-    step.dependOn(&run_gate_audit_test.step);
+    gate_audit_step.dependOn(&run_gate_audit_self_test.step);
+    v2_step.dependOn(gate_audit_step);
+    step.dependOn(gate_audit_step);
 
     const pkg_d_refusal_parity_mod = b.createModule(.{
         .root_source_file = b.path("tests/pkg_d_refusal_parity_test.zig"),
@@ -1549,6 +1562,45 @@ pub fn build(b: *std.Build) void {
     const run_narrow_rf_paired = b.addRunArtifact(narrow_rf_gpu_paired_test);
     run_narrow_rf_paired.has_side_effects = true;
     gpu_narrow_rf_gate_step.dependOn(&run_narrow_rf_paired.step);
+
+    const dense_fold_f32_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tests/gpu_dense_fold_f32_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickmlx", .module = qmlx_mod },
+            .{ .name = "turbonax_dense_int8", .module = dense_int8_mod },
+            .{ .name = "turbonax_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "microbench_core", .module = mb_core_mod },
+        },
+    });
+    dense_fold_f32_gate_mod.addAnonymousImport("v1_mpp_metal", .{
+        .root_source_file = b.path("groups/common/mpp.metal"),
+    });
+    const dense_fold_f32_parity_test = addStrictTest(b, .{
+        .name = "turbonax-dense-fold-f32-parity",
+        .root_module = dense_fold_f32_gate_mod,
+        .filters = &.{"gpu-dense-fold-f32-parity:"},
+    });
+    const dense_fold_f32_paired_test = addStrictTest(b, .{
+        .name = "turbonax-dense-fold-f32-paired",
+        .root_module = dense_fold_f32_gate_mod,
+        .filters = &.{"gpu-dense-fold-f32-paired:"},
+    });
+    const gpu_dense_fold_f32_compile_step = b.step("gpu-dense-fold-f32-compile", "Compile the DeepSeek F32 head fold GPU parity and PairedGate");
+    gpu_dense_fold_f32_compile_step.dependOn(&b.addInstallArtifact(dense_fold_f32_parity_test, .{}).step);
+    gpu_dense_fold_f32_compile_step.dependOn(&b.addInstallArtifact(dense_fold_f32_paired_test, .{}).step);
+
+    const gpu_dense_fold_f32_parity_step = b.step("gpu-dense-fold-f32-parity", "Run the DeepSeek F32 head fold GPU 0-ULP parity + host fold + 3 GPU mutants (no timing)");
+    const run_dense_fold_f32_parity = b.addRunArtifact(dense_fold_f32_parity_test);
+    run_dense_fold_f32_parity.has_side_effects = true;
+    gpu_dense_fold_f32_parity_step.dependOn(&run_dense_fold_f32_parity.step);
+
+    const gpu_dense_fold_f32_gate_step = b.step("gpu-dense-fold-f32-gate", "Run the DeepSeek F32 head fold PairedGate speed gate (invoke via paired.py)");
+    const run_dense_fold_f32_paired = b.addRunArtifact(dense_fold_f32_paired_test);
+    run_dense_fold_f32_paired.has_side_effects = true;
+    gpu_dense_fold_f32_gate_step.dependOn(&run_dense_fold_f32_paired.step);
 
     const bf16_lmhead_gate_mod = b.createModule(.{
         .root_source_file = b.path("tests/gpu_bf16_lmhead_gate.zig"),
@@ -3049,8 +3101,8 @@ fn collectGpuStepCompiles(
 }
 
 const MICROBENCH_PINNED_FILES = [_]struct { name: []const u8, sha256: [64]u8 }{
-    // Pinned to `llm-test-infra` `b0500edb` (#85, PairedGate).
-    .{ .name = "core.zig", .sha256 = "c4eb6c600cc0ca28ca69b84b53221bbce321fef56a8f3ca4305c71f0b31398ec".* },
+    // Pinned to `llm-test-infra` `3cc0f0b6` (#86, PairedGate takes its cost from time ratios).
+    .{ .name = "core.zig", .sha256 = "a92bc07a72e911cd11c752b88a727a5412d1d3a6e814885d276867a1afaba8a5".* },
     .{ .name = "gputime.zig", .sha256 = "298b0a49c659761041c9e207cc6bcf299718457aad68cd6301387ab398e18d81".* },
     .{ .name = "pipeinfo_core.zig", .sha256 = "9ce42f42d19d875032d125f7d18ccced6c8e36ca09931daf948b8064723d1e76".* },
 };

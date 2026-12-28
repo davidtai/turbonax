@@ -34,7 +34,7 @@ const AuditError = error{
     FcFileUncheckedBindPipeline,
 };
 
-const source_scan = @import("source_scan.zig");
+const source_scan = @import("gate_audit").source_scan;
 const isIdentChar = source_scan.isIdentChar;
 const stripCommentsAndStrings = source_scan.stripCommentsAndStrings;
 const findMatchingBrace = source_scan.findMatchingBrace;

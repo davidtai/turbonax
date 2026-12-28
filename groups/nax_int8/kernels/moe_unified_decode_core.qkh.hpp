@@ -1195,14 +1195,57 @@ struct qs_moeu_in_unwrap<::QsChain<Pro, RoutedT, SharedT>> {
 
 template <typename T>
 struct qs_moeu_store_unwrap {
+    typedef ::QsIdentityHook router_t;
     typedef T store_t;
     typedef ::qs_hooks::Bf16IdentityEpilogue mid_t;
 };
 
 template <typename Pro, typename StoreT, typename MidT>
 struct qs_moeu_store_unwrap<::QsChain<Pro, StoreT, MidT>> {
+    typedef Pro router_t;
     typedef StoreT store_t;
     typedef MidT mid_t;
+};
+
+template <typename RouterT>
+struct qs_moeu_router_dispatch {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint resolve_exp_id(
+        QS_CONST_REF(Bindings) b,
+        uint tok,
+        uint slot,
+        uint pair,
+        uint e_dim,
+        uint lane,
+        bool write_out
+    ) {
+        return RouterT::resolve_exp_id(b, tok, slot, pair, e_dim, lane, write_out);
+    }
+#endif
+};
+
+template <>
+struct qs_moeu_router_dispatch<::QsIdentityHook> {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint resolve_exp_id(
+        QS_CONST_REF(Bindings) b,
+        uint tok,
+        uint slot,
+        uint pair,
+        uint e_dim,
+        uint lane,
+        bool write_out
+    ) {
+        (void)tok;
+        (void)slot;
+        (void)e_dim;
+        (void)lane;
+        (void)write_out;
+        return b.qs__op_inds[pair];
+    }
+#endif
 };
 
 // =============================================================================
@@ -1235,6 +1278,7 @@ struct MoeUnifiedDecodeS1Core {
         (void)p;
         typedef typename qs_moeu_in_unwrap<typename Binding::in_t>::routed_t RoutedDecoder;
         typedef typename qs_moeu_in_unwrap<typename Binding::in_t>::shared_t SharedDecoder;
+        typedef typename qs_moeu_store_unwrap<typename Binding::store_t>::router_t RouterPrologue;
         typedef typename qs_moeu_store_unwrap<typename Binding::store_t>::mid_t MidEpilogue;
 
         constexpr uint TOPK = 8u;
@@ -1279,7 +1323,9 @@ struct MoeUnifiedDecodeS1Core {
                         sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
                     }
                 } else {
-                    const uint exp_id = b.qs__op_inds[pair];
+                    const uint exp_id = qs_moeu_router_dispatch<RouterPrologue>::resolve_exp_id(
+                        b, tok, slot, pair, e_dim, lane, (tile_x == 0u && slot == 0u && sgid == 0u)
+                    );
                     if (exp_id >= e_dim) {
                         if (lane_in_row == 0u) sw_out[dst_row_off + size_t(col)] = 0.0f;
                         return;
@@ -1302,7 +1348,9 @@ struct MoeUnifiedDecodeS1Core {
                         sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
                     }
                 } else {
-                    const uint exp_id = b.qs__op_inds[pair];
+                    const uint exp_id = qs_moeu_router_dispatch<RouterPrologue>::resolve_exp_id(
+                        b, tok, slot, pair, e_dim, lane, (tile_x == 0u && slot == 0u && sgid == 0u)
+                    );
                     if (exp_id >= e_dim) {
                         if (lane == 0u) sw_out[dst_row_off + size_t(col)] = 0.0f;
                         return;
@@ -1345,7 +1393,9 @@ struct MoeUnifiedDecodeS1Core {
                 }
             } else {
                 if (col0 >= inter) return;
-                const uint exp_id = b.qs__op_inds[slot];
+                const uint exp_id = qs_moeu_router_dispatch<RouterPrologue>::resolve_exp_id(
+                    b, 0u, slot, slot, e_dim, lane, (tile_x == 0u && slot == 0u && sgid == 0u)
+                );
                 if (exp_id >= e_dim) {
                     if (lane == 0u) {
                         device bfloat* yp = act_out + size_t(slot) * size_t(inter) + size_t(col0);

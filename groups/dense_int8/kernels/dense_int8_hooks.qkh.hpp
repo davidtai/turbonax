@@ -8,8 +8,8 @@
 //              `DenseNarrowRowXsLoader`, `DenseNarrowBlkXsLoader`):
 //              owns tile dimensions `(BM, BN, NSG, SWZ, ORDER2D)`, TG coordinate mapping,
 //              device `tA`/`tB` tensor views, and per-block scale staging/lookup.
-//   - `.store` (`DenseFoldBf16Store`, `DenseNarrowBf16Store`):
-//              owns output cooperative-tensor / edge-tile BF16 store (`0-ULP` bit-exact with
+//   - `.store` (`DenseFoldBf16Store`, `DenseFoldF32Store`, `DenseNarrowBf16Store`):
+//              owns output cooperative-tensor / edge-tile store (`0-ULP` bit-exact with
 //              `src/kernels/gemm.metal` MODE 2 and `src/w8a8/hint8_decode_narrow.metal` NARROW_OP 1).
 
 #ifndef QS_DENSE_INT8_HOOKS_QKH_HPP
@@ -51,7 +51,8 @@ static QS_DEVICE QS_FORCEINLINE void qs_dense_i8_acc_zero(thread qs_dense_i8_acc
 /// Parameterized B256F block-major fold schedule & loader policy for `DenseInt8FoldCore`.
 /// Matches `src/kernels/gemm.metal` (`MODE == 2, INT8 == 1, FB == 256, WROW == 0,
 /// SPLIT in {1, 2, 4}, NO_DEAD_TG == 0`) with compile-time `K_V` and `SPLIT_V`
-/// (`NB = (K_V / SPLIT_V) / 256`, exact `SG_B = NB` TG SRAM) and 0-ULP bit-exact arithmetic.
+/// (`NB = (K_V / SPLIT_V) / 256`) and 0-ULP bit-exact arithmetic. TG SRAM holds the scales of `SG_B`
+/// blocks: all `NB` up to 16, else chunks of 8, as in v1.
 template <int BM_V, int BN_V, int NSG_V, int SWZ_V, bool ORDER2D_V, int K_V, int SPLIT_V = 1>
 struct DenseFoldB256LoaderImpl {
     QS_STATIC_CONSTEXPR int kBm = BM_V;
@@ -64,7 +65,7 @@ struct DenseFoldB256LoaderImpl {
     QS_STATIC_CONSTEXPR int kKl = K_V / SPLIT_V;
     QS_STATIC_CONSTEXPR int kFb = 256;
     QS_STATIC_CONSTEXPR int kNb = (K_V / SPLIT_V) / 256;
-    QS_STATIC_CONSTEXPR int kSgB = (K_V / SPLIT_V) / 256;
+    QS_STATIC_CONSTEXPR int kSgB = (kNb <= 16) ? kNb : 8;
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     /// Decodes `tg_x` into `(tm, tn)` matching `src/kernels/gemm.metal` (`NO_DEAD_TG == 0`, `SPLIT == 1`).
@@ -189,6 +190,33 @@ struct DenseFoldB256LoaderImpl {
         }
     }
 
+    /// Stages the scales of blocks `[g0, g0 + cnt)`, for `kSgB < kNb`.
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void stage_scales_chunk(
+        QS_CONST_REF(Bindings) b,
+        uint tid,
+        int g0,
+        int cnt,
+        int m0,
+        int n0,
+        int m_rows,
+        int n_cols,
+        threadgroup float* sx,
+        threadgroup float* sw
+    ) {
+        constexpr int NT = kNsg * 32;
+        for (int idx = int(tid); idx < cnt * kBm; idx += NT) {
+            const int bi = idx / kBm;
+            const int m = m0 + idx % kBm;
+            sx[idx] = float(b.qs__op_xs[size_t(g0 + bi) * size_t(m_rows) + size_t(m < m_rows ? m : m_rows - 1)]);
+        }
+        for (int idx = int(tid); idx < cnt * kBn; idx += NT) {
+            const int bi = idx / kBn;
+            const int n = n0 + idx % kBn;
+            sw[idx] = float(b.qs__op_ws[size_t(g0 + bi) * size_t(n_cols) + size_t(n < n_cols ? n : n_cols - 1)]);
+        }
+    }
+
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void stage_scales_split(
         QS_CONST_REF(Bindings) b,
@@ -309,6 +337,11 @@ QS_DEFINE_DENSE_FOLD_LOADER(DenseFold64x128S3_2DK4096Loader, 64, 128, 8, 3, true
 QS_DEFINE_DENSE_FOLD_LOADER(DenseFold64x128S4_2DK2048Loader, 64, 128, 8, 4, true,  2048)
 QS_DEFINE_DENSE_FOLD_LOADER(DenseFold64x128S0K1024Loader,    64, 128, 8, 0, false, 1024)
 QS_DEFINE_DENSE_FOLD_LOADER(DenseFold64x128S0K2048Loader,    64, 128, 8, 0, false, 2048)
+// DeepSeek LM head and draft head
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold64x128S0K5120Loader,    64, 128, 8, 0, false, 5120)
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold64x128S0K7168Loader,    64, 128, 8, 0, false, 7168)
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold128x64S3K5120Loader,   128,  64, 8, 3, false, 5120)
+QS_DEFINE_DENSE_FOLD_LOADER(DenseFold128x64S3K7168Loader,   128,  64, 8, 3, false, 7168)
 
 QS_DEFINE_DENSE_FOLD_SPLIT_LOADER(DenseFold128x64S3K2048Sp2Loader,    128,  64, 8, 3, false, 2048, 2)
 QS_DEFINE_DENSE_FOLD_SPLIT_LOADER(DenseFold128x64S3K4096Sp2Loader,    128,  64, 8, 3, false, 4096, 2)
@@ -400,17 +433,9 @@ struct DenseFoldSplitF32Store {
 #endif
 };
 
-/// BF16 cooperative-tensor + edge-tile store for `DenseInt8FoldCore` (writes `qs__op_y`).
-struct DenseFoldBf16Store {
-    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
-        const qs_bf16 out = qs_f32_to_bf16_rne(v);
-        ctx.qs__op_y[0] = out;
-        return out;
-    }
-
+/// Cooperative-tensor + edge-tile store of `DenseInt8FoldCore` (writes `qs__op_y` as `OutT`).
+template <typename OutT>
+struct DenseFoldTileStore {
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
     template <int BM_V, int BN_V, int CAP_V, typename OpT, typename AT, typename BT, typename AccT, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void store_tile(
@@ -432,20 +457,20 @@ struct DenseFoldBf16Store {
         using namespace mpp::tensor_ops;
         (void)a0;
         (void)b0;
-        auto dT = op.template get_destination_cooperative_tensor<AT, BT, bfloat>();
-        device bfloat* y = reinterpret_cast<device bfloat*>(b.qs__op_y);
+        auto dT = op.template get_destination_cooperative_tensor<AT, BT, OutT>();
+        device OutT* y = reinterpret_cast<device OutT*>(b.qs__op_y);
         if (rows == BM_V && cols == BN_V) {
             if (all_held) {
 #pragma clang loop unroll(full)
-                for (short i_ = 0; i_ < CAP_V; ++i_) dT[i_] = bfloat(acc[i_]);
+                for (short i_ = 0; i_ < CAP_V; ++i_) dT[i_] = OutT(acc[i_]);
             } else {
 #pragma clang loop unroll(full)
-                TNX_FOR_HELD_IN_V(hm, CAP_V, i_) dT[i_] = bfloat(acc[i_]);
+                TNX_FOR_HELD_IN_V(hm, CAP_V, i_) dT[i_] = OutT(acc[i_]);
             }
             if (over) {
-                TNX_FOR_HELD_V(dT, i_) dT[i_] = bfloat(TNX_NAN);
+                TNX_FOR_HELD_V(dT, i_) dT[i_] = OutT(TNX_NAN);
             }
-            tensor<device bfloat, extents<int32_t, BN_V, BM_V>, tensor_inline> tC(
+            tensor<device OutT, extents<int32_t, BN_V, BM_V>, tensor_inline> tC(
                 y + size_t(m0) * size_t(n_cols) + size_t(n0),
                 extents<int32_t, BN_V, BM_V>(),
                 array<int32_t, 2>({1, n_cols})
@@ -457,7 +482,7 @@ struct DenseFoldBf16Store {
                 const int n = n0 + c_;
                 const int m = m0 + r_;
                 if (m < m_rows && n < n_cols) {
-                    y[size_t(m) * size_t(n_cols) + size_t(n)] = bfloat(TNX_NAN);
+                    y[size_t(m) * size_t(n_cols) + size_t(n)] = OutT(TNX_NAN);
                 }
             }
         } else {
@@ -466,12 +491,39 @@ struct DenseFoldBf16Store {
                 const int n = n0 + c_;
                 const int m = m0 + r_;
                 if (m < m_rows && n < n_cols) {
-                    y[size_t(m) * size_t(n_cols) + size_t(n)] = bfloat(acc[i_]);
+                    y[size_t(m) * size_t(n_cols) + size_t(n)] = OutT(acc[i_]);
                 }
             }
         }
     }
 #endif
+};
+
+struct DenseFoldBf16Store {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    typedef DenseFoldTileStore<bfloat> Impl;
+#else
+    typedef DenseFoldTileStore<qs_bf16> Impl;
+#endif
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        const qs_bf16 out = qs_f32_to_bf16_rne(v);
+        ctx.qs__op_y[0] = out;
+        return out;
+    }
+};
+
+struct DenseFoldF32Store {
+    QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
+    typedef DenseFoldTileStore<float> Impl;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_y[0] = v;
+        return v;
+    }
 };
 
 /// Parameterized narrow 16x64 B256F loader policy (`XS_BLK_MAJOR = false` for served `L188`
