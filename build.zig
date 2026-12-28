@@ -98,6 +98,7 @@ pub fn build(b: *std.Build) void {
     const v2_filters: []const []const u8 = if (v2_filter) |f| b.dupeStrings(&.{f}) else &.{};
 
     const groups_files = collectTrackedDirFiles(b, "groups");
+    const tests_files = collectTrackedDirFiles(b, "tests");
 
     const sign_lut_mod = b.createModule(.{
         .root_source_file = b.path("groups/common/sign_lut.zig"),
@@ -729,7 +730,7 @@ pub fn build(b: *std.Build) void {
     }));
     run_gate_audit_test.setCwd(b.path("."));
     run_gate_audit_test.addFileInput(b.path("build.zig"));
-    addTrackedFileInputs(b, run_gate_audit_test, collectTrackedDirFiles(b, "tests"), &.{".zig"});
+    addTrackedFileInputs(b, run_gate_audit_test, tests_files, &.{".zig"});
     const gate_audit_step = b.step("gate-audit-test", "Refuse test binaries without a strict runner and tests that pass without a measurement");
     gate_audit_step.dependOn(&run_gate_audit_test.step);
     v2_step.dependOn(&run_gate_audit_test.step);
@@ -890,8 +891,16 @@ pub fn build(b: *std.Build) void {
     v2_step.dependOn(&run_air_check_test.step);
     step.dependOn(&run_air_check_test.step);
 
+    const probe_metal4 = b.addRunArtifact(air_check_exe);
+    probe_metal4.setName("turbonax-metal4-probe");
+    probe_metal4.addArg("--probe-metal4");
+    const metal4_state = probe_metal4.addOutputFileArg("metal4_state.txt");
+    probe_metal4.has_side_effects = true;
+
     const run_air_check = b.addRunArtifact(air_check_exe);
     run_air_check.setName("turbonax-air-check");
+    run_air_check.addArg("--metal4-state");
+    run_air_check.addFileArg(metal4_state);
     run_air_check.addArg("--groups-dir");
     run_air_check.addDirectoryArg(b.path("groups"));
     run_air_check.addDirectoryArg(gen_out_dir);
@@ -899,6 +908,8 @@ pub fn build(b: *std.Build) void {
     addTrackedFileInputs(b, run_air_check, groups_files, &.{ ".qkh.hpp", ".qk.hpp", ".h", ".hpp", ".metal" });
     v2_step.dependOn(&run_air_check.step);
     step.dependOn(&run_air_check.step);
+    const air_check_step = b.step("air-check", "Run the Metal 4.0 AIR proofs and shader lint, and the non-finite lint");
+    air_check_step.dependOn(&run_air_check.step);
 
     const fetch = b.option(bool, "suite", "Fetch the pinned kit (build.zig.zon mlx_serve_kit) for the suite and GDN L16 gate steps") orelse false;
     const microbench_dir = b.option([]const u8, "microbench", "Path to external microbench core directory containing SHA-256 pinned core.zig, gputime.zig, pipeinfo_core.zig (required for GPU speed gates)");
@@ -1035,6 +1046,8 @@ pub fn build(b: *std.Build) void {
         .filters = &.{"host:"},
     });
     const run_gate_harness_test = b.addRunArtifact(gate_harness_test);
+    run_gate_harness_test.setCwd(b.path("."));
+    addTrackedFileInputs(b, run_gate_harness_test, tests_files, &.{".zig"});
     const gate_harness_step = b.step("gate-harness-test", "Run shared GPU gate harness host unit tests");
     gate_harness_step.dependOn(&run_gate_harness_test.step);
     v2_step.dependOn(&run_gate_harness_test.step);

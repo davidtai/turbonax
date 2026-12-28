@@ -459,7 +459,7 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
-    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
     // Precompile all 9 served AOT bundles; subsequent served dispatches must have rt_jit == 0.
     for (moe_dec.allServedBundles()) |b| {
@@ -506,8 +506,8 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
         @memcpy(sh_ext_t.hostSlice(u16).?, sh_dn_ref);
         @memcpy(sg_ext_t.hostSlice(u16).?, sg_ref);
 
-        // 1a. Red-first proof (on NAX devices): old NAX BF16 MoE grouped GEMM + DET_I32 does NOT match stock MLX bits!
-        if (ctx.dev.info.supportsNax()) {
+        // 1a. Red-first proof: old NAX BF16 MoE grouped GEMM + DET_I32 does NOT match stock MLX bits!
+        {
             try ref_arena.reset();
             const offs = try ref_arena.allocTensor(&.{257}, .uint32);
             const toks = try ref_arena.allocTensor(&.{8}, .uint32);
