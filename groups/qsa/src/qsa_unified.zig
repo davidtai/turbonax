@@ -52,6 +52,7 @@ pub const ATTN_PREP_JOINED_MAX_S: u32 = MAX_PREP_SEQ;
 
 const DT_BF16 = op_contract.DTypeSet.only(.bfloat16);
 const DT_F32 = op_contract.DTypeSet.only(.float32);
+const DT_I32 = op_contract.DTypeSet.only(.int32);
 const DT_U32 = op_contract.DTypeSet.only(.uint32);
 
 /// Swappable output epilogue mode across `QsaDecodeMergeGateCore`, `AttnGateEpilogueUnifiedCore`,
@@ -1772,6 +1773,221 @@ pub fn encodePoolKPrepWithTail(
     return encodePoolKPrepWithTailWithPso(enc, pso, spec);
 }
 
+// ── 4b. Device-driven `k_commit` (`qsa_pool_k_prep_with_tail_dyn_bf16`) ──────
+
+pub const POOL_K_TAIL_DYN_BUNDLE = bundleFor("qsa_pool_k_prep_with_tail_dyn_bf16");
+const POOL_K_TAIL_DYN_ROOT = ug.graph_qsa_pool_k_prep_with_tail_dyn_bf16.single;
+
+pub const PoolKPrepWithTailDynSpec = struct {
+    /// Persistent in-place unpooled raw tail `[tail_cap, 128]` bf16 (`tail_cap >= ratio`).
+    raw_tail: Tensor,
+    /// Candidate raw indexer keys `[>= active_len, 128]` (or `[1, >= active_len, 128]`) bf16.
+    k_raw: Tensor,
+    /// `[128]` bf16 indexer K RMSNorm weight.
+    norm_w: Tensor,
+    /// `[>= 1]` i32 device buffer holding `k_commit` (`<= 0` performs zero writes).
+    n_path: Tensor,
+    /// Persistent pooled keys `[pool_cap, 128]` bf16.
+    k_pool: Tensor,
+    t_len: u32,
+    active_len: u32,
+    ratio: u32 = 4,
+    nb_cached: u32,
+    pool_cap: u32,
+    rope_dims: u32 = 64,
+    pos_base: u32 = 0,
+    eps: f32 = 1e-6,
+    rope_theta: f32 = 10_000_000.0,
+};
+
+pub const PoolKPrepWithTailDynArg = enum(u8) { raw_tail, k_raw, norm_w, n_path, k_pool };
+pub const PoolKPrepWithTailDynMeta = struct {
+    t_len: u32,
+    active_len: u32,
+    ratio: u32,
+    nb_cached: u32,
+    pool_cap: u32,
+    rope_dims: u32,
+    pos_base: u32,
+    eps: f32,
+    rope_theta: f32,
+};
+pub const PoolKPrepWithTailDynDims = struct {
+    t_len: u32,
+    active_len: u32,
+    max_blocks: u32,
+    ratio: u32,
+    rope_dims: u32,
+    nb_cached: u32,
+    pool_cap: u32,
+    pos_base: u32,
+    eps_bits: u32,
+    log2_base_bits: u32,
+};
+
+fn validatePoolKPrepWithTailDynDims(
+    facts: *const op_contract.Facts(PoolKPrepWithTailDynArg),
+    meta: PoolKPrepWithTailDynMeta,
+) op_contract.Error!op_contract.Need(PoolKPrepWithTailDynArg, PoolKPrepWithTailDynDims) {
+    if (meta.ratio == 0 or meta.ratio > 64) return error.InvalidShape;
+    if (meta.t_len >= meta.ratio) return error.InvalidShape;
+    if (meta.active_len == 0 or meta.pool_cap == 0) return error.InvalidShape;
+    if (meta.rope_dims != 0 and meta.rope_dims != 64 and meta.rope_dims != 128) return error.InvalidShape;
+    if (!std.math.isFinite(meta.eps) or meta.eps < 0.0) return error.InvalidShape;
+    if (!std.math.isFinite(meta.rope_theta) or meta.rope_theta <= 0.0) return error.InvalidShape;
+
+    const total_max = std.math.add(u32, meta.t_len, meta.active_len) catch return error.InvalidShape;
+    const max_blocks_raw = total_max / meta.ratio;
+    const avail_pool: u32 = if (meta.nb_cached < meta.pool_cap) meta.pool_cap - meta.nb_cached else 0;
+    const max_blocks = @min(max_blocks_raw, avail_pool);
+    const end_blocks = std.math.add(u32, meta.nb_cached, max_blocks) catch return error.InvalidShape;
+    const max_scaled = std.math.mul(u32, end_blocks, meta.ratio) catch return error.InvalidShape;
+    _ = std.math.add(u32, meta.pos_base, max_scaled) catch return error.InvalidShape;
+
+    const tf = facts.get(.raw_tail) orelse return error.InvalidShape;
+    const kf = facts.get(.k_raw) orelse return error.InvalidShape;
+    const wf = facts.get(.norm_w) orelse return error.InvalidShape;
+    const pf = facts.get(.k_pool) orelse return error.InvalidShape;
+
+    if (try op_contract.checkedPosDimU32(tf.shape[0]) < meta.ratio or
+        try op_contract.checkedPosDimU32(tf.shape[1]) != IDX_DIM) return error.InvalidShape;
+    if (kf.ndim == 2) {
+        if (try op_contract.checkedPosDimU32(kf.shape[0]) < meta.active_len or
+            try op_contract.checkedPosDimU32(kf.shape[1]) != IDX_DIM) return error.InvalidShape;
+    } else if (kf.ndim == 3) {
+        if (kf.shape[0] != 1 or
+            try op_contract.checkedPosDimU32(kf.shape[1]) < meta.active_len or
+            try op_contract.checkedPosDimU32(kf.shape[2]) != IDX_DIM) return error.InvalidShape;
+    } else {
+        return error.InvalidShape;
+    }
+    if (try op_contract.checkedPosDimU32(wf.shape[0]) != IDX_DIM) return error.InvalidShape;
+    if (try op_contract.checkedPosDimU32(pf.shape[0]) < @max(end_blocks, 1) or
+        try op_contract.checkedPosDimU32(pf.shape[1]) != IDX_DIM) return error.InvalidShape;
+
+    const log2_base: f32 = std.math.log2(meta.rope_theta);
+    return .{
+        .dims = .{
+            .t_len = meta.t_len,
+            .active_len = meta.active_len,
+            .max_blocks = max_blocks,
+            .ratio = meta.ratio,
+            .rope_dims = meta.rope_dims,
+            .nb_cached = meta.nb_cached,
+            .pool_cap = meta.pool_cap,
+            .pos_base = meta.pos_base,
+            .eps_bits = @bitCast(meta.eps),
+            .log2_base_bits = @bitCast(log2_base),
+        },
+        .elems = .init(.{
+            .raw_tail = try op_contract.checkedMulU64(meta.ratio, IDX_DIM),
+            .k_raw = try op_contract.checkedMulU64(meta.active_len, IDX_DIM),
+            .norm_w = IDX_DIM,
+            .n_path = 1,
+            .k_pool = try op_contract.checkedMulU64(@max(end_blocks, 1), IDX_DIM),
+        }),
+    };
+}
+
+pub const POOL_K_PREP_WITH_TAIL_DYN_CONTRACT: op_contract.OpContract(
+    PoolKPrepWithTailDynArg,
+    Route,
+    PoolKPrepWithTailDynMeta,
+    PoolKPrepWithTailDynDims,
+) = .{
+    .args = .init(.{
+        .raw_tail = argSpec(.buffer_rw, true, op_contract.Rank.exact(2), DT_BF16, .at_least),
+        .k_raw = argSpec(.buffer_ro, true, op_contract.Rank.range(2, 3), DT_BF16, .at_least),
+        .norm_w = argSpec(.buffer_ro, true, op_contract.Rank.exact(1), DT_BF16, .exact),
+        .n_path = argSpec(.buffer_ro, true, op_contract.Rank.range(1, 2), DT_I32, .at_least),
+        .k_pool = argSpec(.buffer_rw, true, op_contract.Rank.exact(2), DT_BF16, .at_least),
+    }),
+    .kernels = .init(.{ .metal = &.{POOL_K_TAIL_DYN_BUNDLE.fn_name_z} }),
+    .dims = validatePoolKPrepWithTailDynDims,
+};
+
+pub fn prewarmPoolKPrepWithTailDyn(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    ratio: u32,
+    rope_dims: u32,
+) DispatchError!qs.Pipeline {
+    if (ratio == 0 or ratio > 64) return error.InvalidShape;
+    if (rope_dims != 0 and rope_dims != 64 and rope_dims != 128) return error.InvalidShape;
+    const fc = try makePoolKPrepFnConstants(ratio, rope_dims);
+    return fc_pipeline.compileStaticFc(dev, cache, POOL_K_TAIL_DYN_BUNDLE, &fc);
+}
+
+pub fn encodePoolKPrepWithTailDynWithPso(
+    enc: *qs.Encoder,
+    pso: qs.Pipeline,
+    spec: PoolKPrepWithTailDynSpec,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(PoolKPrepWithTailDynArg) = .init(.{
+        .raw_tail = spec.raw_tail.facts(),
+        .k_raw = spec.k_raw.facts(),
+        .norm_w = spec.norm_w.facts(),
+        .n_path = spec.n_path.facts(),
+        .k_pool = spec.k_pool.facts(),
+    });
+    const v = try op_contract.validate(&POOL_K_PREP_WITH_TAIL_DYN_CONTRACT, .metal, &facts, .{
+        .t_len = spec.t_len,
+        .active_len = spec.active_len,
+        .ratio = spec.ratio,
+        .nb_cached = spec.nb_cached,
+        .pool_cap = spec.pool_cap,
+        .rope_dims = spec.rope_dims,
+        .pos_base = spec.pos_base,
+        .eps = spec.eps,
+        .rope_theta = spec.rope_theta,
+    });
+    const d = v.dims;
+    const expected_fc = try makePoolKPrepFnConstants(d.ratio, d.rope_dims);
+    try fc_pipeline.bindChecked(enc, v.ticket(), POOL_K_TAIL_DYN_BUNDLE, pso, &expected_fc, POOL_K_TAIL_TG_THREADS);
+
+    const p: ug.PoolKPrepWithTailDynParams = .{
+        .t_len = d.t_len,
+        .active_len = d.active_len,
+        .nb_cached = d.nb_cached,
+        .pool_cap = d.pool_cap,
+        .pos_base = d.pos_base,
+        .eps_bits = d.eps_bits,
+        .log2_base_bits = d.log2_base_bits,
+    };
+    const gx: u32 = if (d.max_blocks == 0) 1 else d.max_blocks;
+    const grid = [3]u32{ gx, 1, 1 };
+    const tg = [3]u32{ POOL_K_TAIL_TG_THREADS, 1, 1 };
+
+    try enc.setTensor(spec.raw_tail, comptime prep.bufSlot(POOL_K_TAIL_DYN_ROOT, "raw_tail"));
+    try enc.setTensorReadOnly(spec.k_raw, comptime prep.bufSlot(POOL_K_TAIL_DYN_ROOT, "k_raw"));
+    try enc.setTensorReadOnly(spec.norm_w, comptime prep.bufSlot(POOL_K_TAIL_DYN_ROOT, "norm_w"));
+    try enc.setTensorReadOnly(spec.n_path, comptime prep.bufSlot(POOL_K_TAIL_DYN_ROOT, "n_path"));
+    try enc.setTensor(spec.k_pool, comptime prep.bufSlot(POOL_K_TAIL_DYN_ROOT, "k_pool"));
+    try enc.setValue(ug.PoolKPrepWithTailDynParams, &p, comptime prep.paramsSlot(POOL_K_TAIL_DYN_ROOT));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{
+        .graph_name = prep.graphNameFromBundle(POOL_K_TAIL_DYN_BUNDLE),
+        .grid = grid,
+        .tg = tg,
+        .metrics = .{
+            .max_total_threads_per_threadgroup = pso.max_tg_threads,
+            .thread_execution_width = pso.simd_width,
+            .static_tg_memory_bytes = 0,
+        },
+    };
+}
+
+pub fn encodePoolKPrepWithTailDyn(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PoolKPrepWithTailDynSpec,
+) DispatchError!DispatchResult {
+    if (dev.vt.kind != .metal) return error.UnsupportedOperation;
+    const pso = try prewarmPoolKPrepWithTailDyn(dev, cache, spec.ratio, spec.rope_dims);
+    return encodePoolKPrepWithTailDynWithPso(enc, pso, spec);
+}
+
 // =============================================================================
 // 5. `QsaAttnPrepJoinedDirectKvCore` (2D grid + direct persistent KV write, `kraw_idxq` only)
 // =============================================================================
@@ -2001,8 +2217,8 @@ pub fn encodeAttnPrepJoinedDirectKv(
 // Host Unit & Negative-Contract Tests (zero GPU required)
 // =============================================================================
 
-test "qsa_unified: 13 served graphs registry, 2 dropped FC modes, and MergeGate M=1..16 + dropped-form refusals" {
-    try std.testing.expectEqual(@as(usize, 13), ug.GRAPHS.len);
+test "qsa_unified: 14 served graphs registry, 2 dropped FC modes, and MergeGate M=1..16 + dropped-form refusals" {
+    try std.testing.expectEqual(@as(usize, 14), ug.GRAPHS.len);
     try std.testing.expectEqual(@as(usize, 2), @typeInfo(OutEpilogueKind).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 3), @typeInfo(GateMode).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 1), @typeInfo(PartialSlotLayout).@"enum".field_names.len);
@@ -2486,6 +2702,98 @@ test "qsa_unified: QsaPoolKPrepWithTailCore and QsaAttnPrepJoinedDirectKvCore fa
         .k_commit = 1,
         .ratio = 4,
         .nb_cached = 0,
+        .rope_dims = 64,
+        .pos_base = 0,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    }));
+
+    // Device-driven `POOL_K_PREP_WITH_TAIL_DYN_CONTRACT` positive + negative coverage.
+    const pkd_ok: op_contract.Facts(PoolKPrepWithTailDynArg) = .init(.{
+        .raw_tail = prep.makeFakeFacts(&.{ 4, IDX_DIM }, .bfloat16, 1),
+        .k_raw = prep.makeFakeFacts(&.{ 8, IDX_DIM }, .bfloat16, 2),
+        .norm_w = prep.makeFakeFacts(&.{IDX_DIM}, .bfloat16, 3),
+        .n_path = prep.makeFakeFacts(&.{1}, .int32, 5),
+        .k_pool = prep.makeFakeFacts(&.{ 16, IDX_DIM }, .bfloat16, 4),
+    });
+    const pkdv = try op_contract.validate(&POOL_K_PREP_WITH_TAIL_DYN_CONTRACT, .metal, &pkd_ok, .{
+        .t_len = 3,
+        .active_len = 8,
+        .ratio = 4,
+        .nb_cached = 14,
+        .pool_cap = 16,
+        .rope_dims = 64,
+        .pos_base = 0,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    });
+    try std.testing.expectEqual(@as(u32, 2), pkdv.dims.max_blocks);
+    // Pool-cap clamp: nb_cached=15, pool_cap=16 -> max_blocks=1 even though (3+8)/4=2.
+    const pkdv_cap = try op_contract.validate(&POOL_K_PREP_WITH_TAIL_DYN_CONTRACT, .metal, &pkd_ok, .{
+        .t_len = 3,
+        .active_len = 8,
+        .ratio = 4,
+        .nb_cached = 15,
+        .pool_cap = 16,
+        .rope_dims = 64,
+        .pos_base = 0,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    });
+    try std.testing.expectEqual(@as(u32, 1), pkdv_cap.dims.max_blocks);
+    // Negatives: t_len >= ratio, active_len == 0, pool_cap == 0, negative eps, bad rope_dims, wrong n_path dtype.
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&POOL_K_PREP_WITH_TAIL_DYN_CONTRACT, .metal, &pkd_ok, .{
+        .t_len = 4,
+        .active_len = 8,
+        .ratio = 4,
+        .nb_cached = 0,
+        .pool_cap = 16,
+        .rope_dims = 64,
+        .pos_base = 0,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&POOL_K_PREP_WITH_TAIL_DYN_CONTRACT, .metal, &pkd_ok, .{
+        .t_len = 0,
+        .active_len = 0,
+        .ratio = 4,
+        .nb_cached = 0,
+        .pool_cap = 16,
+        .rope_dims = 64,
+        .pos_base = 0,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&POOL_K_PREP_WITH_TAIL_DYN_CONTRACT, .metal, &pkd_ok, .{
+        .t_len = 0,
+        .active_len = 8,
+        .ratio = 4,
+        .nb_cached = 0,
+        .pool_cap = 0,
+        .rope_dims = 64,
+        .pos_base = 0,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    }));
+    try std.testing.expectError(error.InvalidShape, op_contract.validate(&POOL_K_PREP_WITH_TAIL_DYN_CONTRACT, .metal, &pkd_ok, .{
+        .t_len = 0,
+        .active_len = 8,
+        .ratio = 4,
+        .nb_cached = 0,
+        .pool_cap = 16,
+        .rope_dims = 32,
+        .pos_base = 0,
+        .eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+    }));
+    var pkd_bad_dt = pkd_ok;
+    pkd_bad_dt.set(.n_path, prep.makeFakeFacts(&.{1}, .float32, 5));
+    try std.testing.expectError(error.InvalidDType, op_contract.validate(&POOL_K_PREP_WITH_TAIL_DYN_CONTRACT, .metal, &pkd_bad_dt, .{
+        .t_len = 0,
+        .active_len = 8,
+        .ratio = 4,
+        .nb_cached = 0,
+        .pool_cap = 16,
         .rope_dims = 64,
         .pos_base = 0,
         .eps = 1e-6,

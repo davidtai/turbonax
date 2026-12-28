@@ -364,6 +364,7 @@ fn makeGroup4Graph(
 
 // Loader instances
 const node_q8_r1_rps1 = makeSingleLoader("re_q8_g64_r1_rps1", "RowExactQ8G64R1Rps1Loader");
+const node_q8_r1_rps4 = makeSingleLoader("re_q8_g64_r1_rps4", "RowExactQ8G64R1Rps4Loader");
 const node_q8_r2_rps2 = makeSingleLoader("re_q8_g64_r2_rps2", "RowExactQ8G64R2Rps2Loader");
 const node_q8_r4_rps2 = makeSingleLoader("re_q8_g64_r4_rps2", "RowExactQ8G64R4Rps2Loader");
 const node_q8_r5_rps2 = makeSingleLoader("re_q8_g64_r5_rps2", "RowExactQ8G64R5Rps2Loader");
@@ -381,6 +382,7 @@ const node_q6_r7_rps2 = makeSingleLoader("re_q6_g64_r7_rps2", "RowExactQ6G64R7Rp
 const node_q6_r8_rps2 = makeSingleLoader("re_q6_g64_r8_rps2", "RowExactQ6G64R8Rps2Loader");
 
 const node_g4_q8_r1_rps2 = makeGroup4Loader("re_g4_q8_g64_r1_rps2", "RowExactGroup4Q8G64R1Rps2Loader");
+const node_g4_q8_r1_rps4 = makeGroup4Loader("re_g4_q8_g64_r1_rps4", "RowExactGroup4Q8G64R1Rps4Loader");
 const node_g4_q8_r2_rps4 = makeGroup4Loader("re_g4_q8_g64_r2_rps4", "RowExactGroup4Q8G64R2Rps4Loader");
 const node_g4_q8_r4_rps4_m4 = makeGroup4Loader("re_g4_q8_g64_r4_rps4_m4", "RowExactGroup4Q8G64R4Rps4M4Loader");
 const node_g4_q8_r4_rps4 = makeGroup4Loader("re_g4_q8_g64_r4_rps4", "RowExactGroup4Q8G64R4Rps4Loader");
@@ -394,6 +396,7 @@ const GROUP4_M1_FN_CONSTS = [_][]const u8{ "k_dim", "n0_dim", "n1_dim", "n2_dim"
 
 // Single Q8-G64 BF16 graphs (all widths specialized via optional Metal function constants; qwen4#73 proof: -17.9%/-2.0%/-1.4%).
 pub const graph_q8_g64_r1_rps1_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r1_rps1_bf16", &node_q8_r1_rps1, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
+pub const graph_q8_g64_r1_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r1_rps4_bf16", &node_q8_r1_rps4, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
 pub const graph_q8_g64_r2_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r2_rps2_bf16", &node_q8_r2_rps2, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
 pub const graph_q8_g64_r4_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r4_rps2_bf16", &node_q8_r4_rps2, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
 pub const graph_q8_g64_r5_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r5_rps2_bf16", &node_q8_r5_rps2, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
@@ -403,6 +406,7 @@ pub const graph_q8_g64_r8_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64
 
 // Group4 Q8-G64 BF16 graphs: M=1 pipeline specialized (-1.6%); M=2..16 kept runtime (M5 Ultra qwen4#73 proof measured +5.8% at M=4 / +2.4% at M=8 regression with compile-time dims).
 pub const graph_group4_q8_g64_r1_rps2_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16", &node_g4_q8_r1_rps2, &GROUP4_M1_FN_CONSTS);
+pub const graph_group4_q8_g64_r1_rps4_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r1_rps4_bf16", &node_g4_q8_r1_rps4, &GROUP4_M1_FN_CONSTS);
 pub const graph_group4_q8_g64_r2_rps4_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16", &node_g4_q8_r2_rps4, &.{});
 pub const graph_group4_q8_g64_r4_rps4_m4_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16", &node_g4_q8_r4_rps4_m4, &.{});
 pub const graph_group4_q8_g64_r4_rps4_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16", &node_g4_q8_r4_rps4, &.{});
@@ -434,6 +438,7 @@ pub const graph_q6_g64_r8_rps2_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_
 
 pub const ALL_GRAPHS = [_]tree.Graph{
     graph_q8_g64_r1_rps1_bf16,
+    graph_q8_g64_r1_rps4_bf16,
     graph_q8_g64_r2_rps2_bf16,
     graph_q8_g64_r4_rps2_bf16,
     graph_q8_g64_r5_rps2_bf16,
@@ -441,6 +446,7 @@ pub const ALL_GRAPHS = [_]tree.Graph{
     graph_q8_g64_r7_rps2_bf16,
     graph_q8_g64_r8_rps2_bf16,
     graph_group4_q8_g64_r1_rps2_bf16,
+    graph_group4_q8_g64_r1_rps4_bf16,
     graph_group4_q8_g64_r2_rps4_bf16,
     graph_group4_q8_g64_r4_rps4_m4_bf16,
     graph_group4_q8_g64_r4_rps4_bf16,

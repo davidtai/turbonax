@@ -58,10 +58,11 @@ pub const UnifiedGraphEntry = struct {
 
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
+const VT_I32: c.ValueType = .{ .dtype = .int32 };
 const VT_U32: c.ValueType = .{ .dtype = .uint32 };
 const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 
-const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .uint32 };
+const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .int32, .uint32 };
 const ALL_QUANTS = [_]c.QuantFormat{.bf16};
 const ALL_VT: c.ValueTypeSet = .{ .dtypes = &ALL_DTYPES, .quants = &ALL_QUANTS };
 const ALL_ADDR: c.AddrSpaceSet = .{ .device_global = true, .constant = true, .threadgroup = false };
@@ -772,6 +773,75 @@ pub const graph_qsa_pool_k_prep_with_tail_bf16: tree.Graph = .{
     },
 };
 
+pub const node_qsa_pool_k_tail_dyn_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_pool_k_tail_dyn_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILES,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            bufRw("raw_tail", VT_BF16),
+            bufRo("k_raw", VT_BF16),
+            bufRo("norm_w", VT_BF16),
+            bufRo("n_path", VT_I32),
+        },
+        .needs_context = COL_CTX,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = IDX_DIM,
+        .cpp_symbol = "QsaPoolKPrepWithTailDynLoader",
+        .cpp_header = POOL_K_TAIL_HDR,
+    },
+    refStub("QsaPoolKPrepWithTailDynLoader"),
+    METAL_ONLY,
+    null,
+    null,
+);
+
+pub const graph_qsa_pool_k_prep_with_tail_dyn_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qsa_pool_k_prep_with_tail_dyn_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILES,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "t_len", .spec = .scalar_u32, .required = true },
+                    .{ .name = "active_len", .spec = .scalar_u32, .required = true },
+                    .{ .name = "nb_cached", .spec = .scalar_u32, .required = true },
+                    .{ .name = "pool_cap", .spec = .scalar_u32, .required = true },
+                    .{ .name = "pos_base", .spec = .scalar_u32, .required = true },
+                    .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
+                    .{ .name = "log2_base_bits", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = IDX_DIM,
+                .cpp_symbol = "QsaPoolKPrepWithTailCore",
+                .cpp_header = POOL_K_TAIL_HDR,
+            },
+            CONSTRAINTS,
+            0,
+            refStub("QsaPoolKPrepWithTailCore"),
+            METAL_ONLY,
+            .{ .in = &node_qsa_pool_k_tail_dyn_loader, .store = &node_qsa_pool_k_tail_store },
+            MAP_SLOTS,
+        ),
+    },
+};
+
 // ── 5. `QsaAttnPrepJoinedDirectKvCore` Graph (`kraw_idxq`) ────────────────────
 
 pub const node_qsa_prep_direct_kv_kraw_idxq_loader: tree.KernelNode = tree.KernelNode.init(
@@ -899,6 +969,7 @@ pub const GRAPHS = [_]UnifiedGraphEntry{
     .{ .graph = graph_qsa_dense_sdpa_u_p1_combine_rot_bf16 },
     .{ .graph = graph_qsa_dense_sdpa_u_p2_combine_bf16 },
     .{ .graph = graph_qsa_pool_k_prep_with_tail_bf16 },
+    .{ .graph = graph_qsa_pool_k_prep_with_tail_dyn_bf16 },
     .{ .graph = graph_qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16 },
 };
 
@@ -907,10 +978,11 @@ pub const AttnGateEpiParams = params.HostParamsType(graph_qsa_attn_gate_epi_bf16
 pub const DenseSdpaUnifiedChainsParams = params.HostParamsType(graph_qsa_dense_sdpa_u_p1_chains_bf16.single);
 pub const DenseSdpaUnifiedCombineParams = params.HostParamsType(graph_qsa_dense_sdpa_u_p1_combine_bf16.single);
 pub const PoolKPrepWithTailParams = params.HostParamsType(graph_qsa_pool_k_prep_with_tail_bf16.single);
+pub const PoolKPrepWithTailDynParams = params.HostParamsType(graph_qsa_pool_k_prep_with_tail_dyn_bf16.single);
 pub const AttnPrepJoinedDirectKvParams = params.HostParamsType(graph_qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16.single);
 
 comptime {
-    if (GRAPHS.len != 13) @compileError("unified_graphs.GRAPHS must contain exactly 13 served unified QSA graphs");
+    if (GRAPHS.len != 14) @compileError("unified_graphs.GRAPHS must contain exactly 14 served unified QSA graphs");
     const checks = [_]struct { g: tree.Graph, sz: usize }{
         .{ .g = graph_qsa_decode_merge_gate_bf16, .sz = @sizeOf(DecodeMergeGateParams) },
         .{ .g = graph_qsa_decode_merge_gate_rot_bf16, .sz = @sizeOf(DecodeMergeGateParams) },
@@ -924,6 +996,7 @@ comptime {
         .{ .g = graph_qsa_dense_sdpa_u_p1_combine_rot_bf16, .sz = @sizeOf(DenseSdpaUnifiedCombineParams) },
         .{ .g = graph_qsa_dense_sdpa_u_p2_combine_bf16, .sz = @sizeOf(DenseSdpaUnifiedCombineParams) },
         .{ .g = graph_qsa_pool_k_prep_with_tail_bf16, .sz = @sizeOf(PoolKPrepWithTailParams) },
+        .{ .g = graph_qsa_pool_k_prep_with_tail_dyn_bf16, .sz = @sizeOf(PoolKPrepWithTailDynParams) },
         .{ .g = graph_qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16, .sz = @sizeOf(AttnPrepJoinedDirectKvParams) },
     };
     for (checks) |ck| {

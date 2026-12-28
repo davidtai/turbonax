@@ -157,6 +157,10 @@ pub const PoolKPrepWithTailSpec = qsa_unified.PoolKPrepWithTailSpec;
 pub const prewarmPoolKPrepWithTail = qsa_unified.prewarmPoolKPrepWithTail;
 pub const encodePoolKPrepWithTail = qsa_unified.encodePoolKPrepWithTail;
 pub const encodePoolKPrepWithTailWithPso = qsa_unified.encodePoolKPrepWithTailWithPso;
+pub const PoolKPrepWithTailDynSpec = qsa_unified.PoolKPrepWithTailDynSpec;
+pub const prewarmPoolKPrepWithTailDyn = qsa_unified.prewarmPoolKPrepWithTailDyn;
+pub const encodePoolKPrepWithTailDyn = qsa_unified.encodePoolKPrepWithTailDyn;
+pub const encodePoolKPrepWithTailDynWithPso = qsa_unified.encodePoolKPrepWithTailDynWithPso;
 pub const AttnPrepJoinedDirectKvSpec = qsa_unified.AttnPrepJoinedDirectKvSpec;
 pub const encodeAttnPrepJoinedDirectKv = qsa_unified.encodeAttnPrepJoinedDirectKv;
 
