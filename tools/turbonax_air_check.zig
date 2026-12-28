@@ -2168,6 +2168,38 @@ const TURBONAX_AIR_PROOFS = [_]AirProof{
         .file_dir = "air_df2_kv_norm_rope_ring_dir.metal",
         .file_mut = "air_df2_kv_norm_rope_ring_mut.metal",
     },
+    // Proof 49: Wide-Row RowExactAffineQmvCore ROWS=8, RPS=2 (`nax_bf16_row_exact_q6_g64_r8_rps2_f32`, 0 allocas).
+    .{
+        .name = "nax_bf16_row_exact_q6_g64_r8_rps2_f32",
+        .filename = "nax_bf16_row_exact_q6_g64_r8_rps2_f32_metal.metal",
+        .k_marker = "QS_KERNEL qs_fus__nax_bf16_row_exact_q6_g64_r8_rps2_f32(",
+        .gen_fn = "qs_fus__nax_bf16_row_exact_q6_g64_r8_rps2_f32",
+        .dir_fn = "qs_direct__nax_bf16_row_exact_q6_g64_r8_rps2_f32",
+        .direct_tail =
+        \\struct QsDirectRowExactQ6R8F32Binding {
+        \\    typedef ::qs_hooks::RowExactQ6G64R8Rps2Loader in_t;
+        \\    typedef ::qs_hooks::RowExactStoreBf16AsF32 store_t;
+        \\};
+        \\QS_KERNEL qs_direct__nax_bf16_row_exact_q6_g64_r8_rps2_f32(
+        \\    QS_BUF_IN(qs_u32, qs__op_w_q, 0),
+        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 1),
+        \\    QS_BUF_IN(qs_bf16, qs__op_scales, 2),
+        \\    QS_BUF_IN(qs_bf16, qs__op_biases, 3),
+        \\    QS_BUF_OUT(float, qs__op_y_out, 4),
+        \\    QS_PARAM(::qs_gen__nax_bf16_row_exact_q6_g64_r8_rps2_f32__metal::Params, qs__params, 5)
+        \\    QS_METAL_MIN_ATTRS
+        \\) {
+        \\    ::qs_gen__nax_bf16_row_exact_q6_g64_r8_rps2_f32__metal::Bindings qs__b = { qs__op_w_q, qs__op_x_in, qs__op_scales, qs__op_biases, qs__op_y_out };
+        \\    ::qs_cores::RowExactAffineQmvCore::template run<QsDirectRowExactQ6R8F32Binding>(qs__b, qs__params QS_METAL_MIN_PASS_ATTRS);
+        \\}
+        \\
+        ,
+        .mut_needle = "a0 += sv0 * Traits::wdot6(wq0, xr) + sum * bv0;",
+        .mut_replacement = "a0 += sv0 * Traits::wdot6(wq0, xr) + sum * bv0 + 1.0f;",
+        .file_gen = "air_row_exact_q6_r8_f32_gen.metal",
+        .file_dir = "air_row_exact_q6_r8_f32_dir.metal",
+        .file_mut = "air_row_exact_q6_r8_f32_mut.metal",
+    },
 };
 
 fn isAsciiDigit(ch: u8) bool {

@@ -45,7 +45,7 @@ struct QsRowExactW12 {
 template <int kBitsVal, int kRowsVal, int kRpsVal, bool kIsGroup4, bool kVecBodyVal = true>
 struct RowExactQmvTraits {
     static_assert(kBitsVal == 6 || kBitsVal == 8, "RowExactAffineQmvCore supports 6-bit and 8-bit G64");
-    static_assert(kRowsVal >= 1 && kRowsVal <= 4, "RowExactAffineQmvCore requires ROWS in 1..4");
+    static_assert(kRowsVal >= 1 && kRowsVal <= 8, "RowExactAffineQmvCore requires ROWS in 1..8");
     static_assert(kRpsVal == 1 || kRpsVal == 2 || kRpsVal == 4, "RowExactAffineQmvCore requires RPS in {1, 2, 4}");
     static_assert(kRowsVal * kRpsVal <= 16, "RowExactAffineQmvCore register envelope ROWS * RPS <= 16");
 
@@ -256,14 +256,23 @@ struct RowExactQmvTraits {
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ8G64R1Rps1Loader, 8, 1, 1, true)
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ8G64R2Rps2Loader, 8, 2, 2, true)
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ8G64R4Rps2Loader, 8, 4, 2, true)
+QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ8G64R5Rps2Loader, 8, 5, 2, true)
+QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ8G64R6Rps2Loader, 8, 6, 2, true)
+QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ8G64R7Rps2Loader, 8, 7, 2, true)
+QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ8G64R8Rps2Loader, 8, 8, 2, true)
 
 // Q6-G64 M<=2 (`r1`, `r2`) is 100% DRAM-BW bound (~1065 GB/s on M5 Ultra); keep the direct
 // byte-load/interleaved-epilogue body (zero extra `lshr` and zero batched-epilogue register
-// overhead) while M>=3 (`r3`, `r4`) uses the vectorized body (-3.8% to -6.6% faster).
+// overhead) while M>=3 (`r3..r8`) uses the vectorized body (`RPS=2` for `r5..r8` keeps
+// `ROWS * RPS <= 16` and reads Q6 weights once across M=5..8 with zero stack spills).
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R1Rps4Loader, 6, 1, 4, false)
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R2Rps4Loader, 6, 2, 4, false)
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R3Rps4Loader, 6, 3, 4, true)
 QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R4Rps4Loader, 6, 4, 4, true)
+QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R5Rps2Loader, 6, 5, 2, true)
+QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R6Rps2Loader, 6, 6, 2, true)
+QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R7Rps2Loader, 6, 7, 2, true)
+QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R8Rps2Loader, 6, 8, 2, true)
 
 #undef QS_DEF_ROW_EXACT_SINGLE_LOADER
 
@@ -280,11 +289,16 @@ QS_DEF_ROW_EXACT_SINGLE_LOADER(RowExactQ6G64R4Rps4Loader, 6, 4, 4, true)
 
 // Group4 Q8-G64 M<=4 (`grid.y == 1`, single weight pass from SLC) uses 4 direct-arg `run_tile`
 // bodies (single-buffer `!alias.scope`, zero 4-way pointer PHIs, zero live `yp`/`n_sel` across
-// the K-loop); M>=5 (`grid.y >= 2`, L1/LSU-bound) uses the single-tile vectorized body (-6.9%/-7.5%).
+// the K-loop); M>=5 uses the single-tile vectorized body (`r5..r8_rps2` reads weights ONCE for
+// M=5..8 with `ROWS * RPS <= 16` and zero stack spills).
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R1Rps2Loader, 8, 1, 2, false)
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R2Rps4Loader, 8, 2, 4, false)
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R4Rps4M4Loader, 8, 4, 4, false)
 QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R4Rps4Loader, 8, 4, 4, true)
+QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R5Rps2Loader, 8, 5, 2, true)
+QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R6Rps2Loader, 8, 6, 2, true)
+QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R7Rps2Loader, 8, 7, 2, true)
+QS_DEF_ROW_EXACT_GROUP4_LOADER(RowExactGroup4Q8G64R8Rps2Loader, 8, 8, 2, true)
 
 #undef QS_DEF_ROW_EXACT_GROUP4_LOADER
 
@@ -804,6 +818,196 @@ struct RowExactAffineQmvCore {
             }
         }
     }
+
+    template <typename Traits>
+    static QS_DEVICE QS_FORCEINLINE void step_row_2col_q8(
+        const device bfloat* xp,
+        qs_hooks::QsRowExactF8 wq0,
+        float sv0,
+        float bv0,
+        qs_hooks::QsRowExactF8 wq1,
+        float sv1,
+        float bv1,
+        thread float& a0,
+        thread float& a1
+    ) {
+        float sum = 0.0f;
+        const qs_hooks::QsRowExactF8 xr = Traits::load_x8(xp, sum);
+        a0 += sv0 * Traits::wdot8(wq0, xr) + sum * bv0;
+        a1 += sv1 * Traits::wdot8(wq1, xr) + sum * bv1;
+    }
+
+    template <typename Traits>
+    static QS_DEVICE QS_FORCEINLINE void step_row_2col_q6(
+        const device bfloat* xp,
+        qs_hooks::QsRowExactW12 wq0,
+        float sv0,
+        float bv0,
+        qs_hooks::QsRowExactW12 wq1,
+        float sv1,
+        float bv1,
+        thread float& a0,
+        thread float& a1
+    ) {
+        float sum = 0.0f;
+        const qs_hooks::QsRowExactF8 xr = Traits::load_x8(xp, sum);
+        a0 += sv0 * Traits::wdot6(wq0, xr) + sum * bv0;
+        a1 += sv1 * Traits::wdot6(wq1, xr) + sum * bv1;
+    }
+
+    // Streaming-row schedule for `ROWS in 5..8, RPS == 2`: decodes the 2 output columns ONCE
+    // per K-block and streams 1 activation row `xr` at a time so live `x` stays at 9 floats
+    // (instead of `9 * ROWS` = 72 floats), keeping register count low with 0 stack allocas
+    // and 0-ULP bit-exact parity vs `M = 1`.
+    template <typename Traits, typename StoreT>
+    static QS_DEVICE QS_FORCEINLINE void run_tile_wide_rows(
+        const device bfloat* x,
+        const device uint32_t* w,
+        const device bfloat* scales,
+        const device bfloat* biases,
+        device typename StoreT::out_t* y_ptr,
+        uint m_dim,
+        uint n_out,
+        uint k_dim,
+        uint tile,
+        uint row0,
+        uint simd_gid,
+        uint simd_lid
+    ) {
+        constexpr int kRows = Traits::kRows;
+        constexpr int kRps = Traits::kRps;
+        static_assert(kRows >= 5 && kRows <= 8 && kRps == 2, "run_tile_wide_rows serves ROWS in 5..8, RPS == 2");
+        constexpr int kGs = Traits::kGs;
+        constexpr int kPackFactor = Traits::kPackFactor;
+        constexpr int kBytesPerPack = Traits::kBytesPerPack;
+        constexpr int kPacksPerThread = Traits::kPacksPerThread;
+        constexpr int kBlockSize = Traits::kBlockSize;
+        constexpr uint kRpsShift = Traits::kRpsShift;
+        constexpr uint kTileNShift = Traits::kTileNShift;
+
+        const uint out_row = (tile << kTileNShift) + (simd_gid << kRpsShift);
+        if (out_row >= n_out) {
+            return;
+        }
+        const size_t k_stride = size_t(k_dim);
+        const size_t in_vec_size_g = size_t(k_dim >> 6);
+        const size_t in_vec_size_w = (Traits::kBits == 6)
+            ? ((in_vec_size_g << 5) + (in_vec_size_g << 4))
+            : (in_vec_size_g << 6);
+
+        const size_t g_lane = size_t(simd_lid >> 3);
+        const size_t w_lane = size_t(simd_lid * uint(kPacksPerThread * kBytesPerPack));
+        const size_t g_off0 = size_t(out_row) * in_vec_size_g;
+        const size_t w_off0 = (Traits::kBits == 6)
+            ? ((g_off0 << 5) + (g_off0 << 4))
+            : (g_off0 << 6);
+
+        const device bfloat* xp0 = x + size_t(row0) * k_stride + size_t(simd_lid << 3);
+        const uint rem_rows = m_dim - row0;
+        const uint ro1 = (1u < rem_rows) ? k_dim : 0u;
+        const uint ro2 = (2u < rem_rows) ? (2u * k_dim) : 0u;
+        const uint ro3 = (3u < rem_rows) ? (3u * k_dim) : 0u;
+        const uint ro4 = (4u < rem_rows) ? (4u * k_dim) : 0u;
+        const uint ro5 = (kRows > 5 && 5u < rem_rows) ? (5u * k_dim) : 0u;
+        const uint ro6 = (kRows > 6 && 6u < rem_rows) ? (6u * k_dim) : 0u;
+        const uint ro7 = (kRows > 7 && 7u < rem_rows) ? (7u * k_dim) : 0u;
+
+        const device uint8_t* ws0 = reinterpret_cast<const device uint8_t*>(w) + w_off0 + w_lane;
+        const device bfloat* sc0 = scales + g_off0 + g_lane;
+        const device bfloat* bs0 = biases + g_off0 + g_lane;
+
+        const bool c1_in = (out_row + 1u < n_out);
+        const device uint8_t* ws1 = c1_in ? (ws0 + in_vec_size_w) : ws0;
+        const device bfloat* sc1 = c1_in ? (sc0 + in_vec_size_g) : sc0;
+        const device bfloat* bs1 = c1_in ? (bs0 + in_vec_size_g) : bs0;
+
+        float r00 = 0.0f, r01 = 0.0f;
+        float r10 = 0.0f, r11 = 0.0f;
+        float r20 = 0.0f, r21 = 0.0f;
+        float r30 = 0.0f, r31 = 0.0f;
+        float r40 = 0.0f, r41 = 0.0f;
+        float r50 = 0.0f, r51 = 0.0f;
+        float r60 = 0.0f, r61 = 0.0f;
+        float r70 = 0.0f, r71 = 0.0f;
+
+        constexpr size_t w_step = size_t(kBlockSize) * size_t(kBytesPerPack) / size_t(kPackFactor);
+        constexpr size_t g_step = size_t(kBlockSize) / size_t(kGs);
+
+        for (uint k = 0u; k < k_dim; k += uint(kBlockSize)) {
+            const float sv0 = float(sc0[0]);
+            const float bv0 = float(bs0[0]);
+            const float sv1 = float(sc1[0]);
+            const float bv1 = float(bs1[0]);
+            if constexpr (Traits::kBits == 6) {
+                const qs_hooks::QsRowExactW12 wq0 = Traits::decode_w6(ws0);
+                const qs_hooks::QsRowExactW12 wq1 = Traits::decode_w6(ws1);
+                step_row_2col_q6<Traits>(xp0, wq0, sv0, bv0, wq1, sv1, bv1, r00, r01);
+                step_row_2col_q6<Traits>(xp0 + ro1, wq0, sv0, bv0, wq1, sv1, bv1, r10, r11);
+                step_row_2col_q6<Traits>(xp0 + ro2, wq0, sv0, bv0, wq1, sv1, bv1, r20, r21);
+                step_row_2col_q6<Traits>(xp0 + ro3, wq0, sv0, bv0, wq1, sv1, bv1, r30, r31);
+                step_row_2col_q6<Traits>(xp0 + ro4, wq0, sv0, bv0, wq1, sv1, bv1, r40, r41);
+                if constexpr (kRows > 5) step_row_2col_q6<Traits>(xp0 + ro5, wq0, sv0, bv0, wq1, sv1, bv1, r50, r51);
+                if constexpr (kRows > 6) step_row_2col_q6<Traits>(xp0 + ro6, wq0, sv0, bv0, wq1, sv1, bv1, r60, r61);
+                if constexpr (kRows > 7) step_row_2col_q6<Traits>(xp0 + ro7, wq0, sv0, bv0, wq1, sv1, bv1, r70, r71);
+            } else {
+                const qs_hooks::QsRowExactF8 wq0 = Traits::decode_w8(ws0);
+                const qs_hooks::QsRowExactF8 wq1 = Traits::decode_w8(ws1);
+                step_row_2col_q8<Traits>(xp0, wq0, sv0, bv0, wq1, sv1, bv1, r00, r01);
+                step_row_2col_q8<Traits>(xp0 + ro1, wq0, sv0, bv0, wq1, sv1, bv1, r10, r11);
+                step_row_2col_q8<Traits>(xp0 + ro2, wq0, sv0, bv0, wq1, sv1, bv1, r20, r21);
+                step_row_2col_q8<Traits>(xp0 + ro3, wq0, sv0, bv0, wq1, sv1, bv1, r30, r31);
+                step_row_2col_q8<Traits>(xp0 + ro4, wq0, sv0, bv0, wq1, sv1, bv1, r40, r41);
+                if constexpr (kRows > 5) step_row_2col_q8<Traits>(xp0 + ro5, wq0, sv0, bv0, wq1, sv1, bv1, r50, r51);
+                if constexpr (kRows > 6) step_row_2col_q8<Traits>(xp0 + ro6, wq0, sv0, bv0, wq1, sv1, bv1, r60, r61);
+                if constexpr (kRows > 7) step_row_2col_q8<Traits>(xp0 + ro7, wq0, sv0, bv0, wq1, sv1, bv1, r70, r71);
+            }
+            xp0 += kBlockSize;
+            ws0 += w_step; sc0 += g_step; bs0 += g_step;
+            ws1 += w_step; sc1 += g_step; bs1 += g_step;
+        }
+
+        const float v00 = metal::simd_sum(r00);
+        const float v01 = metal::simd_sum(r01);
+        const float v10 = metal::simd_sum(r10);
+        const float v11 = metal::simd_sum(r11);
+        const float v20 = metal::simd_sum(r20);
+        const float v21 = metal::simd_sum(r21);
+        const float v30 = metal::simd_sum(r30);
+        const float v31 = metal::simd_sum(r31);
+        const float v40 = metal::simd_sum(r40);
+        const float v41 = metal::simd_sum(r41);
+        float v50 = 0.0f, v51 = 0.0f;
+        float v60 = 0.0f, v61 = 0.0f;
+        float v70 = 0.0f, v71 = 0.0f;
+        if constexpr (kRows > 5) { v50 = metal::simd_sum(r50); v51 = metal::simd_sum(r51); }
+        if constexpr (kRows > 6) { v60 = metal::simd_sum(r60); v61 = metal::simd_sum(r61); }
+        if constexpr (kRows > 7) { v70 = metal::simd_sum(r70); v71 = metal::simd_sum(r71); }
+
+        if (simd_lid == 0u) {
+            const size_t n_stride = size_t(n_out);
+            device typename StoreT::out_t* y_row = y_ptr + size_t(row0) * n_stride + size_t(out_row);
+            const bool full_vec_n = (out_row + 2u <= n_out) && ((n_out & 1u) == 0u);
+            if (full_vec_n) {
+                StoreT::store2(y_row, v00, v01);
+                if (1u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v10, v11); }
+                if (2u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v20, v21); }
+                if (3u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v30, v31); }
+                if (4u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v40, v41); }
+                if constexpr (kRows > 5) if (5u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v50, v51); }
+                if constexpr (kRows > 6) if (6u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v60, v61); }
+                if constexpr (kRows > 7) if (7u < rem_rows) { y_row += n_stride; StoreT::store2(y_row, v70, v71); }
+            } else {
+                store_row_tail<StoreT, 2>(y_row, out_row, n_out, v00, v01, 0.0f, 0.0f);
+                if (1u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v10, v11, 0.0f, 0.0f); }
+                if (2u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v20, v21, 0.0f, 0.0f); }
+                if (3u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v30, v31, 0.0f, 0.0f); }
+                if (4u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v40, v41, 0.0f, 0.0f); }
+                if constexpr (kRows > 5) if (5u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v50, v51, 0.0f, 0.0f); }
+                if constexpr (kRows > 6) if (6u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v60, v61, 0.0f, 0.0f); }
+                if constexpr (kRows > 7) if (7u < rem_rows) { y_row += n_stride; store_row_tail<StoreT, 2>(y_row, out_row, n_out, v70, v71, 0.0f, 0.0f); }
+            }
+        }
+    }
 #endif
 
     template <typename Binding, typename Bindings, typename Params>
@@ -897,14 +1101,25 @@ struct RowExactAffineQmvCore {
             const device bfloat* x = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
 
             if constexpr (!Traits::is_group4) {
-                run_tile<Traits, StoreT>(
-                    x,
-                    reinterpret_cast<const device uint32_t*>(b.qs__op_w_q),
-                    reinterpret_cast<const device bfloat*>(b.qs__op_scales),
-                    reinterpret_cast<const device bfloat*>(b.qs__op_biases),
-                    reinterpret_cast<device typename StoreT::out_t*>(b.qs__op_y_out),
-                    m_dim, p.qs__op_n_dim, k_dim, tile, row0, sg, lane
-                );
+                if constexpr (Traits::kRows > 4) {
+                    run_tile_wide_rows<Traits, StoreT>(
+                        x,
+                        reinterpret_cast<const device uint32_t*>(b.qs__op_w_q),
+                        reinterpret_cast<const device bfloat*>(b.qs__op_scales),
+                        reinterpret_cast<const device bfloat*>(b.qs__op_biases),
+                        reinterpret_cast<device typename StoreT::out_t*>(b.qs__op_y_out),
+                        m_dim, p.qs__op_n_dim, k_dim, tile, row0, sg, lane
+                    );
+                } else {
+                    run_tile<Traits, StoreT>(
+                        x,
+                        reinterpret_cast<const device uint32_t*>(b.qs__op_w_q),
+                        reinterpret_cast<const device bfloat*>(b.qs__op_scales),
+                        reinterpret_cast<const device bfloat*>(b.qs__op_biases),
+                        reinterpret_cast<device typename StoreT::out_t*>(b.qs__op_y_out),
+                        m_dim, p.qs__op_n_dim, k_dim, tile, row0, sg, lane
+                    );
+                }
             } else {
                 const uint n0 = p.qs__op_n0_dim;
                 const uint n1 = p.qs__op_n1_dim;
@@ -951,10 +1166,17 @@ struct RowExactAffineQmvCore {
                     n_sel = n3;
                     ltile = tile - t012;
                 }
-                run_tile<Traits, StoreT>(
-                    x, wp, sp, bp, yp,
-                    m_dim, n_sel, k_dim, ltile, row0, sg, lane
-                );
+                if constexpr (Traits::kRows > 4) {
+                    run_tile_wide_rows<Traits, StoreT>(
+                        x, wp, sp, bp, yp,
+                        m_dim, n_sel, k_dim, ltile, row0, sg, lane
+                    );
+                } else {
+                    run_tile<Traits, StoreT>(
+                        x, wp, sp, bp, yp,
+                        m_dim, n_sel, k_dim, ltile, row0, sg, lane
+                    );
+                }
             }
         }
 #else

@@ -366,16 +366,28 @@ fn makeGroup4Graph(
 const node_q8_r1_rps1 = makeSingleLoader("re_q8_g64_r1_rps1", "RowExactQ8G64R1Rps1Loader");
 const node_q8_r2_rps2 = makeSingleLoader("re_q8_g64_r2_rps2", "RowExactQ8G64R2Rps2Loader");
 const node_q8_r4_rps2 = makeSingleLoader("re_q8_g64_r4_rps2", "RowExactQ8G64R4Rps2Loader");
+const node_q8_r5_rps2 = makeSingleLoader("re_q8_g64_r5_rps2", "RowExactQ8G64R5Rps2Loader");
+const node_q8_r6_rps2 = makeSingleLoader("re_q8_g64_r6_rps2", "RowExactQ8G64R6Rps2Loader");
+const node_q8_r7_rps2 = makeSingleLoader("re_q8_g64_r7_rps2", "RowExactQ8G64R7Rps2Loader");
+const node_q8_r8_rps2 = makeSingleLoader("re_q8_g64_r8_rps2", "RowExactQ8G64R8Rps2Loader");
 
 const node_q6_r1_rps4 = makeSingleLoader("re_q6_g64_r1_rps4", "RowExactQ6G64R1Rps4Loader");
 const node_q6_r2_rps4 = makeSingleLoader("re_q6_g64_r2_rps4", "RowExactQ6G64R2Rps4Loader");
 const node_q6_r3_rps4 = makeSingleLoader("re_q6_g64_r3_rps4", "RowExactQ6G64R3Rps4Loader");
 const node_q6_r4_rps4 = makeSingleLoader("re_q6_g64_r4_rps4", "RowExactQ6G64R4Rps4Loader");
+const node_q6_r5_rps2 = makeSingleLoader("re_q6_g64_r5_rps2", "RowExactQ6G64R5Rps2Loader");
+const node_q6_r6_rps2 = makeSingleLoader("re_q6_g64_r6_rps2", "RowExactQ6G64R6Rps2Loader");
+const node_q6_r7_rps2 = makeSingleLoader("re_q6_g64_r7_rps2", "RowExactQ6G64R7Rps2Loader");
+const node_q6_r8_rps2 = makeSingleLoader("re_q6_g64_r8_rps2", "RowExactQ6G64R8Rps2Loader");
 
 const node_g4_q8_r1_rps2 = makeGroup4Loader("re_g4_q8_g64_r1_rps2", "RowExactGroup4Q8G64R1Rps2Loader");
 const node_g4_q8_r2_rps4 = makeGroup4Loader("re_g4_q8_g64_r2_rps4", "RowExactGroup4Q8G64R2Rps4Loader");
 const node_g4_q8_r4_rps4_m4 = makeGroup4Loader("re_g4_q8_g64_r4_rps4_m4", "RowExactGroup4Q8G64R4Rps4M4Loader");
 const node_g4_q8_r4_rps4 = makeGroup4Loader("re_g4_q8_g64_r4_rps4", "RowExactGroup4Q8G64R4Rps4Loader");
+const node_g4_q8_r5_rps2 = makeGroup4Loader("re_g4_q8_g64_r5_rps2", "RowExactGroup4Q8G64R5Rps2Loader");
+const node_g4_q8_r6_rps2 = makeGroup4Loader("re_g4_q8_g64_r6_rps2", "RowExactGroup4Q8G64R6Rps2Loader");
+const node_g4_q8_r7_rps2 = makeGroup4Loader("re_g4_q8_g64_r7_rps2", "RowExactGroup4Q8G64R7Rps2Loader");
+const node_g4_q8_r8_rps2 = makeGroup4Loader("re_g4_q8_g64_r8_rps2", "RowExactGroup4Q8G64R8Rps2Loader");
 
 const SINGLE_Q8_FN_CONSTS = [_][]const u8{ "n_dim", "k_dim" };
 const GROUP4_M1_FN_CONSTS = [_][]const u8{ "k_dim", "n0_dim", "n1_dim", "n2_dim", "n3_dim" };
@@ -384,18 +396,30 @@ const GROUP4_M1_FN_CONSTS = [_][]const u8{ "k_dim", "n0_dim", "n1_dim", "n2_dim"
 pub const graph_q8_g64_r1_rps1_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r1_rps1_bf16", &node_q8_r1_rps1, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
 pub const graph_q8_g64_r2_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r2_rps2_bf16", &node_q8_r2_rps2, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
 pub const graph_q8_g64_r4_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r4_rps2_bf16", &node_q8_r4_rps2, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
+pub const graph_q8_g64_r5_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r5_rps2_bf16", &node_q8_r5_rps2, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
+pub const graph_q8_g64_r6_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r6_rps2_bf16", &node_q8_r6_rps2, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
+pub const graph_q8_g64_r7_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r7_rps2_bf16", &node_q8_r7_rps2, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
+pub const graph_q8_g64_r8_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q8_g64_r8_rps2_bf16", &node_q8_r8_rps2, &node_store_bf16, VT_BF16, &SINGLE_Q8_FN_CONSTS);
 
 // Group4 Q8-G64 BF16 graphs: M=1 pipeline specialized (-1.6%); M=2..16 kept runtime (M5 Ultra qwen4#73 proof measured +5.8% at M=4 / +2.4% at M=8 regression with compile-time dims).
 pub const graph_group4_q8_g64_r1_rps2_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r1_rps2_bf16", &node_g4_q8_r1_rps2, &GROUP4_M1_FN_CONSTS);
 pub const graph_group4_q8_g64_r2_rps4_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r2_rps4_bf16", &node_g4_q8_r2_rps4, &.{});
 pub const graph_group4_q8_g64_r4_rps4_m4_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r4_rps4_m4_bf16", &node_g4_q8_r4_rps4_m4, &.{});
 pub const graph_group4_q8_g64_r4_rps4_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r4_rps4_bf16", &node_g4_q8_r4_rps4, &.{});
+pub const graph_group4_q8_g64_r5_rps2_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r5_rps2_bf16", &node_g4_q8_r5_rps2, &.{});
+pub const graph_group4_q8_g64_r6_rps2_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r6_rps2_bf16", &node_g4_q8_r6_rps2, &.{});
+pub const graph_group4_q8_g64_r7_rps2_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r7_rps2_bf16", &node_g4_q8_r7_rps2, &.{});
+pub const graph_group4_q8_g64_r8_rps2_bf16 = makeGroup4Graph("nax_bf16_row_exact_group4_q8_g64_r8_rps2_bf16", &node_g4_q8_r8_rps2, &.{});
 
 // Single Q6-G64 BF16 graphs
 pub const graph_q6_g64_r1_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r1_rps4_bf16", &node_q6_r1_rps4, &node_store_bf16, VT_BF16, &.{});
 pub const graph_q6_g64_r2_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r2_rps4_bf16", &node_q6_r2_rps4, &node_store_bf16, VT_BF16, &.{});
 pub const graph_q6_g64_r3_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r3_rps4_bf16", &node_q6_r3_rps4, &node_store_bf16, VT_BF16, &.{});
 pub const graph_q6_g64_r4_rps4_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r4_rps4_bf16", &node_q6_r4_rps4, &node_store_bf16, VT_BF16, &.{});
+pub const graph_q6_g64_r5_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r5_rps2_bf16", &node_q6_r5_rps2, &node_store_bf16, VT_BF16, &.{});
+pub const graph_q6_g64_r6_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r6_rps2_bf16", &node_q6_r6_rps2, &node_store_bf16, VT_BF16, &.{});
+pub const graph_q6_g64_r7_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r7_rps2_bf16", &node_q6_r7_rps2, &node_store_bf16, VT_BF16, &.{});
+pub const graph_q6_g64_r8_rps2_bf16 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r8_rps2_bf16", &node_q6_r8_rps2, &node_store_bf16, VT_BF16, &.{});
 
 // Single Q6-G64 BF16-rounded F32 graphs (direct logits_f32 without separate cast).
 // Kept runtime-Params: M5 Ultra Tier-2 proof measured zero gain for Q6 lm_head (no constant without a gain).
@@ -403,21 +427,41 @@ pub const graph_q6_g64_r1_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_
 pub const graph_q6_g64_r2_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r2_rps4_f32", &node_q6_r2_rps4, &node_store_bf16_as_f32, VT_F32, &.{});
 pub const graph_q6_g64_r3_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r3_rps4_f32", &node_q6_r3_rps4, &node_store_bf16_as_f32, VT_F32, &.{});
 pub const graph_q6_g64_r4_rps4_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r4_rps4_f32", &node_q6_r4_rps4, &node_store_bf16_as_f32, VT_F32, &.{});
+pub const graph_q6_g64_r5_rps2_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r5_rps2_f32", &node_q6_r5_rps2, &node_store_bf16_as_f32, VT_F32, &.{});
+pub const graph_q6_g64_r6_rps2_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r6_rps2_f32", &node_q6_r6_rps2, &node_store_bf16_as_f32, VT_F32, &.{});
+pub const graph_q6_g64_r7_rps2_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r7_rps2_f32", &node_q6_r7_rps2, &node_store_bf16_as_f32, VT_F32, &.{});
+pub const graph_q6_g64_r8_rps2_f32 = makeSingleGraph("nax_bf16_row_exact_q6_g64_r8_rps2_f32", &node_q6_r8_rps2, &node_store_bf16_as_f32, VT_F32, &.{});
 
 pub const ALL_GRAPHS = [_]tree.Graph{
     graph_q8_g64_r1_rps1_bf16,
     graph_q8_g64_r2_rps2_bf16,
     graph_q8_g64_r4_rps2_bf16,
+    graph_q8_g64_r5_rps2_bf16,
+    graph_q8_g64_r6_rps2_bf16,
+    graph_q8_g64_r7_rps2_bf16,
+    graph_q8_g64_r8_rps2_bf16,
     graph_group4_q8_g64_r1_rps2_bf16,
     graph_group4_q8_g64_r2_rps4_bf16,
     graph_group4_q8_g64_r4_rps4_m4_bf16,
     graph_group4_q8_g64_r4_rps4_bf16,
+    graph_group4_q8_g64_r5_rps2_bf16,
+    graph_group4_q8_g64_r6_rps2_bf16,
+    graph_group4_q8_g64_r7_rps2_bf16,
+    graph_group4_q8_g64_r8_rps2_bf16,
     graph_q6_g64_r1_rps4_bf16,
     graph_q6_g64_r2_rps4_bf16,
     graph_q6_g64_r3_rps4_bf16,
     graph_q6_g64_r4_rps4_bf16,
+    graph_q6_g64_r5_rps2_bf16,
+    graph_q6_g64_r6_rps2_bf16,
+    graph_q6_g64_r7_rps2_bf16,
+    graph_q6_g64_r8_rps2_bf16,
     graph_q6_g64_r1_rps4_f32,
     graph_q6_g64_r2_rps4_f32,
     graph_q6_g64_r3_rps4_f32,
     graph_q6_g64_r4_rps4_f32,
+    graph_q6_g64_r5_rps2_f32,
+    graph_q6_g64_r6_rps2_f32,
+    graph_q6_g64_r7_rps2_f32,
+    graph_q6_g64_r8_rps2_f32,
 };
