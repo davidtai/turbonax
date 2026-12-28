@@ -750,7 +750,7 @@ test "gpu-attn-nonfinite: QsaSmallSMergeCore NS<=128 propagates m=NaN(l=0), m=-I
     const ql: usize = 2;
     const d: usize = 256;
 
-    for ([_]usize{ 8, 32, 64 }) |ns| {
+    for ([_]usize{ 8, 32, 64, 128 }) |ns| {
         try arena.reset();
         const pacc = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), @intCast(d) }, .float32);
         const pml = try arena.allocTensor(&.{ @intCast(hq), @intCast(ql), @intCast(ns), 2 }, .float32);
@@ -771,11 +771,16 @@ test "gpu-attn-nonfinite: QsaSmallSMergeCore NS<=128 propagates m=NaN(l=0), m=-I
         defer allocator.free(base);
 
         const target_row: usize = 5 * ql + 1;
+        // Include sp = ns - 1 (63 at ns=64 -> j1=lane+32; 127 at ns=128 -> j3=lane+96)
+        // and sp = ns / 2 (32 at ns=64 -> j1; 64 at ns=128 -> j2) alongside j0 splits.
         const cases = [_]struct { label: []const u8, sp: usize, m: f32, l: f32, clear_row: bool }{
-            .{ .label = "m=NaN,l=0 on empty split", .sp = 1, .m = std.math.nan(f32), .l = 0.0, .clear_row = false },
-            .{ .label = "m=-Inf,l=1.0 alongside finite split", .sp = 4, .m = -std.math.inf(f32), .l = 1.0, .clear_row = false },
+            .{ .label = "m=NaN,l=0 on empty split (j0)", .sp = 1, .m = std.math.nan(f32), .l = 0.0, .clear_row = false },
+            .{ .label = "m=NaN,l=0 on last split (sp=ns-1)", .sp = ns - 1, .m = std.math.nan(f32), .l = 0.0, .clear_row = false },
+            .{ .label = "m=-Inf,l=1.0 alongside finite split (j0)", .sp = 4, .m = -std.math.inf(f32), .l = 1.0, .clear_row = false },
+            .{ .label = "m=-Inf,l=1.0 on last split (sp=ns-1)", .sp = ns - 1, .m = -std.math.inf(f32), .l = 1.0, .clear_row = false },
+            .{ .label = "m=-Inf,l=1.0 on mid split (sp=ns/2)", .sp = ns / 2, .m = -std.math.inf(f32), .l = 1.0, .clear_row = false },
             .{ .label = "l=-Inf", .sp = 1, .m = 0.25, .l = -std.math.inf(f32), .clear_row = false },
-            .{ .label = "all-empty + m=NaN,l=0", .sp = 2, .m = std.math.nan(f32), .l = 0.0, .clear_row = true },
+            .{ .label = "all-empty + m=NaN,l=0 (sp=ns-1)", .sp = ns - 1, .m = std.math.nan(f32), .l = 0.0, .clear_row = true },
         };
         for (cases) |tc| {
             @memcpy(pml.hostSlice(f32).?, pml_clean);
@@ -820,7 +825,7 @@ test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore propagates K=NaN/+Inf and par
     const hkv: usize = 2;
     const d: usize = 256;
 
-    for ([_]u32{ 2, 4, 8 }) |q_len| {
+    for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |q_len| {
         // Sub-case 1: single visible key K=NaN and K=+Inf alongside finite keys in the same 8-token tile.
         {
             try arena.reset();
@@ -990,7 +995,7 @@ test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore propagates Q=-Inf all-scores 
     const p0: u32 = 32;
     const kb: u32 = 8;
 
-    for ([_]u32{ 2, 4, 8 }) |q_len| {
+    for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |q_len| {
         try arena.reset();
         const ns = try ts.planTreeDecSoloSplits(p0, q_len, q_len, kb, 4, 0);
         const ql: usize = q_len;
@@ -1085,7 +1090,7 @@ test "gpu-attn-nonfinite: QsaTreeDecSoloMultiqCore -INFINITY sentinel handles fi
     const bf16_two: u16 = 0x4000;
     const bf16_three: u16 = 0x4040;
 
-    for ([_]u32{ 2, 4, 8 }) |q_len| {
+    for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |q_len| {
         try arena.reset();
         const ns = try ts.planTreeDecSoloSplits(p0, q_len, q_len, kb, 4, 0);
         const ql: usize = q_len;
