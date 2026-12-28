@@ -297,17 +297,17 @@ pub const MoeUnifiedPrewarmSpec = struct {
 
 /// Complete comptime prewarm list covering ALL MoE unified pipelines across all 3 packs (`M = 1..16`):
 ///   - 1 `mid_fwht256` (shared by HINT8 & HINT4L)
-///   - HINT8 & HINT4L (Form 2): 16 `decode_s1` + 16 `decode_s1_router` + 16 `decode_s2` (`M = 1..16`) = 48 each
+///   - HINT8, HINT4L & HINT4v2 (Form 2): 16 `decode_s1` + 16 `decode_s1_router` + 16 `decode_s2` (`M = 1..16`) = 48 each
 ///   - oQ4e (Form 1): 3 `M = 1` unified (`decode_s1`, `decode_s1_router`, `decode_s2`) + 6 `nax_bf16.moe_decode`
 ///     (`gu_q8g64`, `gu_q8g64_m4`, `gu_bf16`, `gu_bf16_m4`, `dn_fast_rps4`, `dn_gen_rps4`)
 ///     covering ALL `M = 2..16` = 9 total.
-///   Total = 1 + 48 + 48 + 9 = 106 entries.
-pub const MOE_UNIFIED_PREWARM_LIST: [106]MoeUnifiedPrewarmEntry = blk: {
-    var list: [106]MoeUnifiedPrewarmEntry = undefined;
+///   Total = 1 + 48 + 48 + 48 + 9 = 154 entries.
+pub const MOE_UNIFIED_PREWARM_LIST: [154]MoeUnifiedPrewarmEntry = blk: {
+    var list: [154]MoeUnifiedPrewarmEntry = undefined;
     var idx: usize = 0;
     list[idx] = .{ .pack = null, .stage = .mid_fwht256, .m_rows = 0 };
     idx += 1;
-    for ([_]Pack{ .hint8, .hint4l }) |pk| {
+    for ([_]Pack{ .hint8, .hint4l, .hint4v2 }) |pk| {
         var m: u32 = 1;
         while (m <= VERIFY_DISPATCH_MAX_M) : (m += 1) {
             list[idx] = .{ .pack = pk, .stage = .decode_s1, .m_rows = m };
@@ -342,7 +342,7 @@ pub const MOE_UNIFIED_PREWARM_LIST: [106]MoeUnifiedPrewarmEntry = blk: {
     idx += 1;
     list[idx] = .{ .pack = .oq4e, .stage = .oq4e_form1_dn_gen_rps4, .m_rows = 0 };
     idx += 1;
-    if (idx != 106) @compileError("MOE_UNIFIED_PREWARM_LIST size mismatch");
+    if (idx != 154) @compileError("MOE_UNIFIED_PREWARM_LIST size mismatch");
     break :blk list;
 };
 
@@ -2451,9 +2451,9 @@ test "nax_int8/moe_unified: comptime ABI slots across all 10 unified graphs and 
     }
 }
 
-test "nax_int8/moe_unified: prewarm list completeness (106 entries) and scratch sizing" {
-    // 1 mid_fwht256 + 2 * 48 (Form 2 HINT8/HINT4L M=1..16 x {s1, s1_router, s2}) + 9 (Form 1 oQ4e M=1..16 incl. 2 m4 GateUp) = 106.
-    try std.testing.expectEqual(@as(usize, 106), MOE_UNIFIED_PREWARM_LIST.len);
+test "nax_int8/moe_unified: prewarm list completeness (154 entries) and scratch sizing" {
+    // 1 mid_fwht256 + 3 * 48 (Form 2 HINT8/HINT4L/HINT4v2 M=1..16 x {s1, s1_router, s2}) + 9 (Form 1 oQ4e M=1..16 incl. 2 m4 GateUp) = 154.
+    try std.testing.expectEqual(@as(usize, 154), MOE_UNIFIED_PREWARM_LIST.len);
     var mid_cnt: usize = 0;
     var pack_cnt: [4]usize = @splat(0);
     for (MOE_UNIFIED_PREWARM_LIST) |e| {
