@@ -1,0 +1,8 @@
+# The kernel texts behind tests/data/oq4e_decode_gdn.bin, launched unchanged by
+# tools/gen_oq4e_gdn_attn_lm_reference.py, which writes this file.
+# MLX 0.33.0, applegpu_g17d
+# sha256  git blob  repository, commit, path  what the chain takes from it
+1d19b8aeaa0085694ea0ad2cb6c758ae96dc32834d9b153c8d4d0d7ecce762f1  ee81e342870bf39725f2d0defa37460e506203e9  quicksilver-ai/omlx ec591097948e34869b53780fb5e17cd9944e843e omlx/patches/qwen35_gdn_prework.py  q, k, v, beta, conv state; gated output
+75ee2f07e23f0ada536d5364ac24bfe95572056f3a7d8c86c7f197c88eba5e79  d5a7a442ccd0548ae2afd171cb03a65f40d2da51  ddalcu/mlx-serve 22aff56d1b93977a0e9df19c7b7681f4598f1280 src/kernels/gdn/gdn_prework.metal  decay gate g
+d75a6d23e5d91f83a10edcdf255f6850316ec28e1e3f74e214d935ffc3dfe95c  3a3b22146cbad33116372f937baef6f3b413ab70  ddalcu/mlx-serve 22aff56d1b93977a0e9df19c7b7681f4598f1280 src/kernels/gdn/log1p.metal  header of gdn_prework.metal
+f69e837ea68641dbb06fdb5dcc024a9a7e1d9353f08ae58c05275253a0c39428  36391f09e472e1b03955cfacee4613aa81e05bea  ml-explore/mlx-lm 0d4d3d04f8ab7ce4a51e7209e8615755a48ba94d mlx_lm/models/gated_delta.py  recurrence
