@@ -508,11 +508,11 @@ struct Hint4TableLevels {
         return ::qs_moeu_detail::CommonMath::h4_s1_dot16_tg_f32_regs(pw, m64, sub, lut_tg, x0, x1, x2, x3);
     }
     static QS_DEVICE QS_FORCEINLINE float dot16_s2(
-        const device bfloat* x, uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg
+        const device bfloat* act_row, uint k0, uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg
     ) {
         metal::float4 w0, w1, w2, w3;
         ::qs_moeu_detail::CommonMath::decode_h4_tg_16(pw, m64, sub, lut_tg, w0, w1, w2, w3);
-        return ::qs_moeu_detail::CommonMath::h4_s2_dot16(x, w0, w1, w2, w3);
+        return ::qs_moeu_detail::CommonMath::h4_s2_dot16(act_row + k0, w0, w1, w2, w3);
     }
 #endif
 };
@@ -539,10 +539,10 @@ struct Hint4HalfBitsLevels {
         return (dot8(pw.x, x0, x1) + dot8(pw.y, x2, x3)) * s;
     }
     static QS_DEVICE QS_FORCEINLINE float dot16_s2(
-        const device bfloat* x, uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg
+        const device bfloat* act_row, uint k0, uint2 pw, ulong m64, uint sub, const threadgroup float* lut_tg
     ) {
         metal::float4 x0, x1, x2, x3;
-        ::qs_moeu_detail::CommonMath::load_x16_bf16(x, x0, x1, x2, x3);
+        ::qs_moeu_detail::CommonMath::load_x16_bf16(act_row + k0, x0, x1, x2, x3);
         return dot16_s1(pw, m64, sub, lut_tg, x0, x1, x2, x3);
     }
 #endif
@@ -670,7 +670,7 @@ struct MoeHint4G16Decoder {
             const uint2 pw = *reinterpret_cast<const device uint2*>(w_row + (k0 >> 1u));
             const ulong m64 = ms_row[half_sg];
             return metal::fma(
-                LevelsT::dot16_s2(act_row + k0, pw, m64, sub, lut_tg),
+                LevelsT::dot16_s2(act_row, k0, pw, m64, sub, lut_tg),
                 ws_row[half_sg],
                 0.0f
             );
@@ -681,7 +681,7 @@ struct MoeHint4G16Decoder {
             const uint2 pw = *reinterpret_cast<const device uint2*>(w_row + (k0 >> 1u));
             const ulong m64 = ms_row[g];
             expert_acc = metal::fma(
-                LevelsT::dot16_s2(act_row + k0, pw, m64, sub, lut_tg),
+                LevelsT::dot16_s2(act_row, k0, pw, m64, sub, lut_tg),
                 ws_row[g],
                 expert_acc
             );
@@ -691,8 +691,21 @@ struct MoeHint4G16Decoder {
 #endif
 };
 
-struct MoeHint4lDecoder : MoeHint4G16Decoder<Hint4TableLevels> {};
-struct MoeHint4v2Decoder : MoeHint4G16Decoder<Hint4HalfBitsLevels> {};
+// The generator declares each hook as a struct of its own, and Metal has no derived structs: a thin struct names the loop.
+#define QS_DEFINE_HINT4_DECODER(NAME, LEVELS) \
+struct NAME { \
+    typedef MoeHint4G16Decoder<LEVELS> Impl; \
+    typedef LEVELS Levels; \
+    QS_STATIC_CONSTEXPR qs_u32 kPack = Impl::kPack; \
+    QS_STATIC_CONSTEXPR QsReductionOrder kReductionOrder = Impl::kReductionOrder; \
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS1SmemBytes = Impl::kDecodeS1SmemBytes; \
+    QS_STATIC_CONSTEXPR qs_u32 kDecodeS2SmemBytes = Impl::kDecodeS2SmemBytes; \
+    template <typename CtxT> \
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); } \
+};
+
+QS_DEFINE_HINT4_DECODER(MoeHint4lDecoder, Hint4TableLevels)
+QS_DEFINE_HINT4_DECODER(MoeHint4v2Decoder, Hint4HalfBitsLevels)
 
 /// oQ4e Affine Q4-G64 Routed Expert Decoder (`[E, N, K/8] u32`, `[E, N, K/64] bf16` scales & biases).
 struct MoeAffineQ4G64Decoder {
@@ -1414,7 +1427,7 @@ struct MoeUnifiedDecodeS1Core {
                         return;
                     }
                     float g_val = 0.0f, u_val = 0.0f;
-                    RoutedDecoder::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lut_tg, lane, g_val, u_val);
+                    RoutedDecoder::Impl::s1_gate_up_1tok(b, exp_id, col, inter, k_dim, x_row, lut_tg, lane, g_val, u_val);
                     if (lane == 0u) {
                         sw_out[dst_row_off + size_t(col)] = ::qs_moeu_detail::CommonMath::swiglu_f32_hint(g_val, u_val);
                     }
@@ -1668,7 +1681,7 @@ struct MoeUnifiedDecodeS2WsumCore {
                 const uint exp_id = ex_tg[t];
                 if (exp_id >= e_dim) continue;
                 const float w_score = sc_tg[t];
-                const float expert_acc = RoutedDecoder::s2_routed_lane_acc(
+                const float expert_acc = RoutedDecoder::Impl::s2_routed_lane_acc(
                     b, exp_id, col, h_dim, inter, act_in + size_t(pair_base + t) * size_t(inter), lut_tg, half_sg, sub
                 );
                 tok_acc = metal::fma(expert_acc, w_score, tok_acc);
