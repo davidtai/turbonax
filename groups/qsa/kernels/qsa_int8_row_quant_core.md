@@ -64,7 +64,7 @@ Tests:
 ## Exactness
 
 - Math mode: `mlx_safe` for both graphs (`math_mode` in `INT8_GRAPHS`).
-- Per row: `amax` is the `max` of `fabs` over each lane's values, then `simd_max` over the 32 lanes. `scale = max(amax, 1e-20f) / 127.0f`. Lane 0 writes `s_out[row] = scale`.
+- Per row: `amax` is the largest `|x|`, taken as an integer maximum over the bits, so a NaN or an Inf stays in the scale. `scale = max(amax, 1e-20f) / 127.0f`. Lane 0 writes `s_out[row] = scale`.
 - Values: `char4(clamp(int4(rint(x / scale)), -127, 127))`. The core divides by `scale`; it does not multiply by a reciprocal. `rint` rounds half to even.
 - The header states that `Int8RowQuantCore` matches served v1 `qsa.zig` (`quantRows(x, 1, null, 1e-20, divide=true, contig=true)`, `SG=8`) and `Int8RowQuant256Core` matches v1 `msv_int8_quant_rows_contig` (`SG=8, D=256, ROWS=1, DIVIDE=1, CONTIG=1`).
 - `tests/gpu_pkg_a_attn_gate.zig` compares `encodeInt8RowQuant` with v1 `msv_int8_quant_rows_contig` on `(D=128, ROWS=1, bf16, contig)` with `verifyGuardedExact` on guarded tensors.
@@ -75,12 +75,13 @@ Tests:
 - `gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + B=2) + vprep + flash_int8 + Rule-7 + mutants` in `tests/gpu_pkg_a_attn_gate.zig` (the Rule-7 check above).
 - `qsa-1m: encodeQsaScore BF16 at nb=262144 and KvStats+KvPrep256+Prefill >256K` in `tests/qsa_1m_context_gate.zig` runs `encodeInt8RowQuantD256` before the NAX INT8 prefill.
 - qwen4: `qwen4 Step 3 live GPU: turbonax_qsa NAX INT8 prefill + split-KV decode (NS=64 & NS=65) parity vs BF16 QSA` and `qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16 fallback paths`.
-- `tools/turbonax_air_check.zig`: neither graph (`int8_row_quant`, `int8_row_quant_d256`) is in `STACK_ALLOCA_BUDGETS`, so both are held to the default of 0 stack allocas. A comment inside that list names `qsa_int8_row_quant*`, which matches no graph id. `NONFINITE_ALLOWLIST` allows 17 calls in this file that the non-finite lint counts (including 3 `clamp` and 2 `simd_max`) ("Family 6: symmetric INT8 quantizers").
+- `tools/turbonax_air_check.zig`: neither graph (`int8_row_quant`, `int8_row_quant_d256`) is in `STACK_ALLOCA_BUDGETS`, so both are held to the default of 0 stack allocas. A comment inside that list names `qsa_int8_row_quant*`, which matches no graph id. `NONFINITE_ALLOWLIST` allows the 3 `clamp` calls of the codes.
+- `gpu-quantizer-nonfinite:` in `tests/gpu_quantizer_nonfinite_test.zig`: a NaN or an Inf in one row stays in its scale and changes no other row.
 
 ## Limits
 
 - `src` must be BF16, `q_out` INT8 and `s_out` FP32, all row-contiguous. `src` and `q_out` must have the same rank and shape.
 - The last dim must be exactly 128 (`QSA_IDX_DIM`) or 256 (`QSA_HEAD_DIM`). `rows` must fit in u32.
-- The core has no special path for NaN or Inf input; this file is on `NONFINITE_ALLOWLIST` for its `max` and `clamp` calls.
+- The codes of a row with a NaN or an Inf have no meaning; only its scale shows the error.
 - `psoMetrics` sets `static_tg_memory_bytes` to 0, so the SRAM part of `validatePsoOccupancy` cannot fail on a real PSO.
 - Metal only.

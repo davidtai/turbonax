@@ -25,6 +25,8 @@
 #include <metal_stdlib>
 #endif
 
+#include "quant/fwht_butterfly.qkh.hpp"
+
 #ifndef TNX_QSA_HEAD_DIM
 #error "TNX_QSA_HEAD_DIM must be defined by turbonax-fusion-gen from groups/qsa/src/graphs.zig"
 #endif
@@ -144,12 +146,6 @@ struct AttnRmsNormRope64Hook {
             metal::simd_shuffle_xor(v.w, mask));
     }
 
-    static QS_DEVICE QS_FORCEINLINE float max_abs_f4(float4 a, float4 b) {
-        float m = metal::max(metal::max(metal::fabs(a.x), metal::fabs(a.y)), metal::max(metal::fabs(a.z), metal::fabs(a.w)));
-        m = metal::max(m, metal::max(metal::max(metal::fabs(b.x), metal::fabs(b.y)), metal::max(metal::fabs(b.z), metal::fabs(b.w))));
-        return m;
-    }
-
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void norm_rope_quant_q(
         QS_CONST_REF(Bindings) b,
@@ -222,8 +218,9 @@ struct AttnRmsNormRope64Hook {
             rhi = nhi;
         }
 
-        const float amax = metal::simd_max(max_abs_f4(rlo, rhi));
-        const float qsc = metal::max(amax, 1e-20f) / 127.0f;
+        const float amax = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<false>(
+            rlo.x, rlo.y, rlo.z, rlo.w, rhi.x, rhi.y, rhi.z, rhi.w));
+        const float qsc = qs_floor_scale_f32(amax, 1e-20f) / 127.0f;
         const char4 q0 = char4(metal::clamp(int4(metal::rint(rlo / qsc)), int4(-127), int4(127)));
         const char4 q1 = char4(metal::clamp(int4(metal::rint(rhi / qsc)), int4(-127), int4(127)));
         out_q8 = uint2(as_type<uint>(q0), as_type<uint>(q1));

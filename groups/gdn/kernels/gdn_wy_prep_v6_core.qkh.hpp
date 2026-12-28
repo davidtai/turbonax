@@ -16,10 +16,11 @@
 //
 // Swappable KGDAG slots (zero direct buffer accesses in core):
 //   - `Binding::in_t`:
-//       * `GdnWyPrepBf16NoInitLoader`     (`ALogT=bfloat, HasConvInit=false`, main served row)
-//       * `GdnWyPrepBf16InitLoader`       (`ALogT=bfloat, HasConvInit=true`)
-//       * `GdnWyPrepF32ALogNoInitLoader`  (`ALogT=float,  HasConvInit=false`)
-//       * `GdnWyPrepF32ALogInitLoader`    (`ALogT=float,  HasConvInit=true`)
+//       * `GdnWyPrepBf16NoInitLoader`          (`ALogT=bfloat, HasConvInit=false, GateF32=false`, main served row)
+//       * `GdnWyPrepBf16InitLoader`            (`ALogT=bfloat, HasConvInit=true,  GateF32=false`)
+//       * `GdnWyPrepF32ALogNoInitLoader`       (`ALogT=float,  HasConvInit=false, GateF32=false`)
+//       * `GdnWyPrepF32ALogInitLoader`         (`ALogT=float,  HasConvInit=true,  GateF32=false`)
+//       * `GdnWyPrep*F32GateLoader`            (opt-in `GateF32=true`: exact F32 gate `g = exp(-(exp(a_log) * log1p_exact(exp(a + dt_bias))))` & exact BF16 sigmoid `beta`; cumulative log-domain decay uses `fast::exp2`)
 //   - `Binding::store_t` (`GdnWyPrepStore`): writes `w, u, a, g_cum, q_out, k_out, conv_out`
 //
 // Grid: `(HK, ceilDiv(S, 64), B)` threadgroups, Threadgroup: `(256, 1, 1)`.
@@ -31,6 +32,7 @@
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_stdlib>
 #endif
+#include "gdn/gdn_f32_gate.qkh.hpp"
 
 #if !defined(TNX_GDN_HK) || !defined(TNX_GDN_HV) || !defined(TNX_GDN_DK) || !defined(TNX_GDN_DV) || !defined(TNX_GDN_CHUNK_BT) || !defined(TNX_GDN_CONV_DIM) || !defined(TNX_GDN_CONV_TAPS) || !defined(TNX_GDN_CONV_STATE_ROWS) || !defined(TNX_GDN_QKV_STRIDE) || !defined(TNX_GDN_QKV_OFF) || !defined(TNX_GDN_AB_STRIDE) || !defined(TNX_GDN_A_OFF) || !defined(TNX_GDN_B_OFF) || !defined(TNX_GDN_EPS_BITS) || !defined(TNX_GDN_WY_PREP_SMEM_BYTES)
 #error "TNX_GDN_* constants must be defined by turbonax-fusion-gen from groups/gdn/src/graphs.zig"
@@ -45,7 +47,7 @@ static_assert(TNX_GDN_A_OFF + TNX_GDN_HV <= TNX_GDN_AB_STRIDE && TNX_GDN_B_OFF +
 
 namespace qs_hooks {
 
-template <bool ALogIsF32, bool HasConvInit>
+template <bool ALogIsF32, bool HasConvInit, bool GateF32 = false>
 struct GdnWyPrepLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
@@ -59,6 +61,7 @@ struct GdnWyPrepLoader {
     QS_STATIC_CONSTEXPR int kBOff = TNX_GDN_B_OFF;
     QS_STATIC_CONSTEXPR qs_u32 kEpsBits = TNX_GDN_EPS_BITS;
     QS_STATIC_CONSTEXPR bool kHasConvInit = HasConvInit;
+    QS_STATIC_CONSTEXPR bool kGateF32 = GateF32;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
@@ -209,6 +212,30 @@ struct GdnWyPrepF32ALogNoInitLoader {
 
 struct GdnWyPrepF32ALogInitLoader {
     typedef GdnWyPrepLoader<true, true> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
+struct GdnWyPrepBf16NoInitF32GateLoader {
+    typedef GdnWyPrepLoader<false, false, true> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
+struct GdnWyPrepBf16InitF32GateLoader {
+    typedef GdnWyPrepLoader<false, true, true> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
+struct GdnWyPrepF32ALogNoInitF32GateLoader {
+    typedef GdnWyPrepLoader<true, false, true> Impl;
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
+};
+
+struct GdnWyPrepF32ALogInitF32GateLoader {
+    typedef GdnWyPrepLoader<true, true, true> Impl;
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) { return Impl::apply(ctx); }
 };
@@ -452,25 +479,39 @@ struct GdnWyPrepV6Core {
                 const size_t row0 = size_t(b) * size_t(S) + size_t(r0);
                 const size_t a_idx0 = row0 * size_t(InLoader::kAStride) + size_t(InLoader::kAOff) + size_t(hv_h);
                 const size_t b_idx0 = row0 * size_t(InLoader::kBStride) + size_t(InLoader::kBOff) + size_t(hv_h);
-                const float apd0 = float(bfloat(InLoader::loadAIn(b_args, a_idx0) + dtb));
-                const float sp0 = (apd0 > 20.0f) ? apd0 : ((apd0 < -20.0f) ? metal::fast::exp(apd0) : metal::fast::log(1.0f + metal::fast::exp(apd0)));
-                lg0 = -(ea * sp0);
-                const float bv0_f = InLoader::loadBIn(b_args, b_idx0);
-                const float em0 = metal::fast::exp(-metal::abs(bv0_f));
-                const float sy0 = metal::fast::divide(em0, 1.0f + em0);
-                b0 = (bv0_f < 0.0f) ? sy0 : (1.0f - sy0);
+                if constexpr (InLoader::kGateF32) {
+                    const float apd0 = InLoader::loadAIn(b_args, a_idx0) + dtb;
+                    const float sp0 = ::qs_gdn_f32_gate::Helpers::softplus_f32_exact(apd0);
+                    lg0 = -(ea * sp0);
+                    b0 = float(::qs_gdn_f32_gate::Helpers::sigmoid_exact_bf16(bfloat(InLoader::loadBIn(b_args, b_idx0))));
+                } else {
+                    const float apd0 = float(bfloat(InLoader::loadAIn(b_args, a_idx0) + dtb));
+                    const float sp0 = (apd0 > 20.0f) ? apd0 : ((apd0 < -20.0f) ? metal::fast::exp(apd0) : metal::fast::log(1.0f + metal::fast::exp(apd0)));
+                    lg0 = -(ea * sp0);
+                    const float bv0_f = InLoader::loadBIn(b_args, b_idx0);
+                    const float em0 = metal::fast::exp(-metal::abs(bv0_f));
+                    const float sy0 = metal::fast::divide(em0, 1.0f + em0);
+                    b0 = (bv0_f < 0.0f) ? sy0 : (1.0f - sy0);
+                }
             }
             if (r1 < S) {
                 const size_t row1 = size_t(b) * size_t(S) + size_t(r1);
                 const size_t a_idx1 = row1 * size_t(InLoader::kAStride) + size_t(InLoader::kAOff) + size_t(hv_h);
                 const size_t b_idx1 = row1 * size_t(InLoader::kBStride) + size_t(InLoader::kBOff) + size_t(hv_h);
-                const float apd1 = float(bfloat(InLoader::loadAIn(b_args, a_idx1) + dtb));
-                const float sp1 = (apd1 > 20.0f) ? apd1 : ((apd1 < -20.0f) ? metal::fast::exp(apd1) : metal::fast::log(1.0f + metal::fast::exp(apd1)));
-                lg1 = -(ea * sp1);
-                const float bv1_f = InLoader::loadBIn(b_args, b_idx1);
-                const float em1 = metal::fast::exp(-metal::abs(bv1_f));
-                const float sy1 = metal::fast::divide(em1, 1.0f + em1);
-                b1 = (bv1_f < 0.0f) ? sy1 : (1.0f - sy1);
+                if constexpr (InLoader::kGateF32) {
+                    const float apd1 = InLoader::loadAIn(b_args, a_idx1) + dtb;
+                    const float sp1 = ::qs_gdn_f32_gate::Helpers::softplus_f32_exact(apd1);
+                    lg1 = -(ea * sp1);
+                    b1 = float(::qs_gdn_f32_gate::Helpers::sigmoid_exact_bf16(bfloat(InLoader::loadBIn(b_args, b_idx1))));
+                } else {
+                    const float apd1 = float(bfloat(InLoader::loadAIn(b_args, a_idx1) + dtb));
+                    const float sp1 = (apd1 > 20.0f) ? apd1 : ((apd1 < -20.0f) ? metal::fast::exp(apd1) : metal::fast::log(1.0f + metal::fast::exp(apd1)));
+                    lg1 = -(ea * sp1);
+                    const float bv1_f = InLoader::loadBIn(b_args, b_idx1);
+                    const float em1 = metal::fast::exp(-metal::abs(bv1_f));
+                    const float sy1 = metal::fast::divide(em1, 1.0f + em1);
+                    b1 = (bv1_f < 0.0f) ? sy1 : (1.0f - sy1);
+                }
             }
             const float p0 = metal::simd_prefix_inclusive_sum(lg0);
             const float tot0 = metal::simd_broadcast(p0, ushort(31));

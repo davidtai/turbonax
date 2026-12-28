@@ -72,7 +72,7 @@ struct MlxAffineQ8G128SharedGateUpLoader {
         int K,
         uint simd_lid
     ) {
-        return ::qs_hooks::MlxAffineQ8G128WeightLoader::template qmv_rows<true, RPS, RPS>(
+        return ::qs_hooks::MlxAffineQ8G128WeightLoader::template qmv_rows<true, RPS, RPS, true>(
             reinterpret_cast<const device uint8_t*>(b.qs__op_sg_w_q),
             reinterpret_cast<const device bfloat*>(b.qs__op_sg_w_scales),
             reinterpret_cast<const device bfloat*>(b.qs__op_sg_w_biases),
@@ -84,6 +84,34 @@ struct MlxAffineQ8G128SharedGateUpLoader {
             x_row,
             K,
             simd_lid
+        );
+    }
+
+    template <int RPS, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void run_rows_m4(
+        QS_CONST_REF(Bindings) b,
+        int out_row,
+        const device bfloat* x0,
+        const device bfloat* x1,
+        const device bfloat* x2,
+        const device bfloat* x3,
+        int K,
+        uint simd_lid,
+        thread float4& out0,
+        thread float4& out1,
+        thread float4& out2,
+        thread float4& out3
+    ) {
+        ::qs_hooks::MlxAffineQ8G128WeightLoader::template qmv_rows_m4<true, RPS, RPS>(
+            reinterpret_cast<const device uint8_t*>(b.qs__op_sg_w_q),
+            reinterpret_cast<const device bfloat*>(b.qs__op_sg_w_scales),
+            reinterpret_cast<const device bfloat*>(b.qs__op_sg_w_biases),
+            static_cast<size_t>(out_row),
+            reinterpret_cast<const device uint8_t*>(b.qs__op_su_w_q),
+            reinterpret_cast<const device bfloat*>(b.qs__op_su_w_scales),
+            reinterpret_cast<const device bfloat*>(b.qs__op_su_w_biases),
+            static_cast<size_t>(out_row),
+            x0, x1, x2, x3, K, simd_lid, out0, out1, out2, out3
         );
     }
 #endif
@@ -108,6 +136,24 @@ struct NoSharedGateUpLoader {
         uint
     ) {
         return float4(0.0f);
+    }
+
+    template <int RPS, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void run_rows_m4(
+        QS_CONST_REF(Bindings),
+        int,
+        const device bfloat*,
+        const device bfloat*,
+        const device bfloat*,
+        const device bfloat*,
+        int,
+        uint,
+        thread float4& out0,
+        thread float4& out1,
+        thread float4& out2,
+        thread float4& out3
+    ) {
+        out0 = float4(0.0f); out1 = float4(0.0f); out2 = float4(0.0f); out3 = float4(0.0f);
     }
 #endif
 };
@@ -134,11 +180,32 @@ struct MlxAffineQ8G64GateLoader {
         const device uint8_t* gw = reinterpret_cast<const device uint8_t*>(b.qs__op_g_w_q);
         const device bfloat* gs = reinterpret_cast<const device bfloat*>(b.qs__op_g_w_scales);
         const device bfloat* gb = reinterpret_cast<const device bfloat*>(b.qs__op_g_w_biases);
-        return ::qs_hooks::MlxAffineQ8G64WeightLoader::template qmv_rows<true, 1, 0>(
+        return ::qs_hooks::MlxAffineQ8G64WeightLoader::template qmv_rows<true, 1, 0, true>(
             gw, gs, gb, 0u,
             gw, gs, gb, 0u,
             x_row, K, simd_lid
         ).x;
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float4 run_gate_m4(
+        QS_CONST_REF(Bindings) b,
+        const device bfloat* x0,
+        const device bfloat* x1,
+        const device bfloat* x2,
+        const device bfloat* x3,
+        int K,
+        uint simd_lid
+    ) {
+        const device uint8_t* gw = reinterpret_cast<const device uint8_t*>(b.qs__op_g_w_q);
+        const device bfloat* gs = reinterpret_cast<const device bfloat*>(b.qs__op_g_w_scales);
+        const device bfloat* gb = reinterpret_cast<const device bfloat*>(b.qs__op_g_w_biases);
+        float4 o0, o1, o2, o3;
+        ::qs_hooks::MlxAffineQ8G64WeightLoader::template qmv_rows_m4<true, 1, 0>(
+            gw, gs, gb, 0u, gw, gs, gb, 0u,
+            x0, x1, x2, x3, K, simd_lid, o0, o1, o2, o3
+        );
+        return float4(o0.x, o1.x, o2.x, o3.x);
     }
 #endif
 };
@@ -161,18 +228,12 @@ struct Bf16Split8GateLoader {
         int bn,
         thread float& acc
     ) {
-        const float x0 = static_cast<float>(x_row[bn + 0]);
-        const float x1 = static_cast<float>(x_row[bn + 1]);
-        const float x2 = static_cast<float>(x_row[bn + 2]);
-        const float x3 = static_cast<float>(x_row[bn + 3]);
-        const bfloat w0 = wl[bn + 0];
-        const bfloat w1 = wl[bn + 1];
-        const bfloat w2 = wl[bn + 2];
-        const bfloat w3 = wl[bn + 3];
-        acc += w0 * x0;
-        acc += w1 * x1;
-        acc += w2 * x2;
-        acc += w3 * x3;
+        const metal::vec<bfloat, 4> xv = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x_row + bn);
+        const metal::vec<bfloat, 4> wv = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(wl + bn);
+        acc += wv[0] * static_cast<float>(xv[0]);
+        acc += wv[1] * static_cast<float>(xv[1]);
+        acc += wv[2] * static_cast<float>(xv[2]);
+        acc += wv[3] * static_cast<float>(xv[3]);
     }
 
     static QS_DEVICE QS_FORCEINLINE float reduce_sg(float a) {
@@ -194,7 +255,7 @@ struct Bf16Split8GateLoader {
         const device bfloat* wl = reinterpret_cast<const device bfloat*>(b.qs__op_g_w);
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-        const int blocks = K / 1024;
+        const int blocks = int(uint(K) >> 10u);
         const int lane4 = static_cast<int>(simd_lid) * 4;
         for (int i = 0; i < blocks; ++i) {
             const int base = i * 1024 + lane4;
@@ -225,6 +286,52 @@ struct Bf16Split8GateLoader {
         total += a7;
         return total;
     }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float4 run_gate_m4(
+        QS_CONST_REF(Bindings) b,
+        const device bfloat* x0,
+        const device bfloat* x1,
+        const device bfloat* x2,
+        const device bfloat* x3,
+        int K,
+        uint simd_lid
+    ) {
+        const device bfloat* wl = reinterpret_cast<const device bfloat*>(b.qs__op_g_w);
+        const int blocks = int(uint(K) >> 10u);
+        const int lane4 = static_cast<int>(simd_lid) * 4;
+        float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
+#pragma clang loop unroll(disable)
+        for (int c = 0; c < 8; ++c) {
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            const int c_off = lane4 + c * 128;
+            for (int i = 0; i < blocks; ++i) {
+                const int bn = i * 1024 + c_off;
+                const metal::vec<bfloat, 4> wv = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(wl + bn);
+                const metal::vec<bfloat, 4> xv0 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x0 + bn);
+                const metal::vec<bfloat, 4> xv1 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x1 + bn);
+                const metal::vec<bfloat, 4> xv2 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x2 + bn);
+                const metal::vec<bfloat, 4> xv3 = *reinterpret_cast<const device metal::vec<bfloat, 4>*>(x3 + bn);
+                a0 += wv[0] * static_cast<float>(xv0[0]); a0 += wv[1] * static_cast<float>(xv0[1]);
+                a0 += wv[2] * static_cast<float>(xv0[2]); a0 += wv[3] * static_cast<float>(xv0[3]);
+                a1 += wv[0] * static_cast<float>(xv1[0]); a1 += wv[1] * static_cast<float>(xv1[1]);
+                a1 += wv[2] * static_cast<float>(xv1[2]); a1 += wv[3] * static_cast<float>(xv1[3]);
+                a2 += wv[0] * static_cast<float>(xv2[0]); a2 += wv[1] * static_cast<float>(xv2[1]);
+                a2 += wv[2] * static_cast<float>(xv2[2]); a2 += wv[3] * static_cast<float>(xv2[3]);
+                a3 += wv[0] * static_cast<float>(xv3[0]); a3 += wv[1] * static_cast<float>(xv3[1]);
+                a3 += wv[2] * static_cast<float>(xv3[2]); a3 += wv[3] * static_cast<float>(xv3[3]);
+            }
+            a0 = reduce_sg(a0);
+            a1 = reduce_sg(a1);
+            a2 = reduce_sg(a2);
+            a3 = reduce_sg(a3);
+            tot0 = (c == 0) ? a0 : (tot0 + a0);
+            tot1 = (c == 0) ? a1 : (tot1 + a1);
+            tot2 = (c == 0) ? a2 : (tot2 + a2);
+            tot3 = (c == 0) ? a3 : (tot3 + a3);
+        }
+        return float4(tot0, tot1, tot2, tot3);
+    }
 #endif
 };
 
@@ -246,6 +353,19 @@ struct NoGateLoader {
         uint
     ) {
         return 0.0f;
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float4 run_gate_m4(
+        QS_CONST_REF(Bindings),
+        const device bfloat*,
+        const device bfloat*,
+        const device bfloat*,
+        const device bfloat*,
+        int,
+        uint
+    ) {
+        return float4(0.0f);
     }
 #endif
 };
@@ -297,7 +417,7 @@ struct MlxAffineQ8G128SharedDownLoader {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    template <bool FAST, int RPS, typename Bindings>
+    template <bool FAST, int RPS, bool X_AL16 = false, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE float4 run_down(
         QS_CONST_REF(Bindings) b,
         int out_row,
@@ -308,7 +428,7 @@ struct MlxAffineQ8G128SharedDownLoader {
         const device uint8_t* sw = reinterpret_cast<const device uint8_t*>(b.qs__op_sd_w_q);
         const device bfloat* ss = reinterpret_cast<const device bfloat*>(b.qs__op_sd_w_scales);
         const device bfloat* sb = reinterpret_cast<const device bfloat*>(b.qs__op_sd_w_biases);
-        return ::qs_hooks::MlxAffineQ8G128WeightLoader::template qmv_rows<FAST, RPS, 0>(
+        return ::qs_hooks::MlxAffineQ8G128WeightLoader::template qmv_rows<FAST, RPS, 0, X_AL16>(
             sw, ss, sb, static_cast<size_t>(out_row),
             sw, ss, sb, static_cast<size_t>(out_row),
             x_row, KS, simd_lid
@@ -327,7 +447,7 @@ struct NoSharedDownLoader {
     }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    template <bool FAST, int RPS, typename Bindings>
+    template <bool FAST, int RPS, bool X_AL16 = false, typename Bindings>
     static QS_DEVICE QS_FORCEINLINE float4 run_down(
         QS_CONST_REF(Bindings),
         int,
@@ -556,47 +676,92 @@ struct MlxAffineMoeDecodeGateUpCore {
         const uint E = p.qs__op_num_experts;
 
         const uint tgy = QS_BLOCK_IDX_Y();
-        const uint window_row = (M == 1u) ? 0u : (tgy % M);
-        int b_idx = static_cast<int>((M == 1u) ? tgy : (tgy / M));
-
-        const device bfloat* x_row = reinterpret_cast<const device bfloat*>(b.qs__op_x_in) +
-            static_cast<size_t>(window_row) * static_cast<size_t>(K);
-        const device uint32_t* rhs_row = b.qs__op_rhs +
-            static_cast<size_t>(window_row) * static_cast<size_t>(TOPK);
+        const uint ns_blocks = SharedLoader::fold_shared ? (uint(NS) >> 2u) : 0u;
+        const uint shared_blocks = (GateLoader::fold_gate ? 1u : 0u) + ns_blocks;
+        const uint shared_row_tiles = (M == 1u) ? 1u : ((M + 3u) >> 2u);
+        const uint shared_tgs = shared_blocks * shared_row_tiles;
         const size_t y_stride = static_cast<size_t>(TOPK * NI) +
             (SharedLoader::fold_shared ? static_cast<size_t>(NS) : 0u) +
             (GateLoader::fold_gate ? 1u : 0u);
-        device bfloat* y_row = reinterpret_cast<device bfloat*>(b.qs__op_y_out) +
-            static_cast<size_t>(window_row) * y_stride;
+        const device bfloat* x_base = reinterpret_cast<const device bfloat*>(b.qs__op_x_in);
+        device bfloat* y_base = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
 
-        if constexpr (GateLoader::fold_gate) {
-            if (b_idx == 0) {
-                if (simd_gid == 0u) {
-                    const float g_val = GateLoader::run_gate(b, x_row, K, simd_lid);
-                    const size_t g_off = static_cast<size_t>(TOPK * NI) +
-                        (SharedLoader::fold_shared ? static_cast<size_t>(NS) : 0u);
-                    Store::store_scalar(g_val, y_row + g_off, simd_lid);
+        if constexpr (GateLoader::fold_gate || SharedLoader::fold_shared) {
+            if (tgy < shared_tgs) {
+                const uint r_tile = (M == 1u) ? 0u : (tgy % shared_row_tiles);
+                uint sb_idx = (M == 1u) ? tgy : (tgy / shared_row_tiles);
+                const uint row0 = r_tile << 2u;
+
+                if (M == 1u) {
+                    const device bfloat* x_row = x_base;
+                    device bfloat* y_row = y_base;
+                    if constexpr (GateLoader::fold_gate) {
+                        if (sb_idx == 0u) {
+                            if (simd_gid == 0u) {
+                                const float g_val = GateLoader::run_gate(b, x_row, K, simd_lid);
+                                const size_t g_off = static_cast<size_t>(TOPK * NI) +
+                                    (SharedLoader::fold_shared ? static_cast<size_t>(NS) : 0u);
+                                Store::store_scalar(g_val, y_row + g_off, simd_lid);
+                            }
+                            return;
+                        }
+                        sb_idx -= 1u;
+                    }
+                    if constexpr (SharedLoader::fold_shared) {
+                        const int out_row = int(sb_idx) * ROWS + static_cast<int>(simd_gid) * RPS;
+                        const float4 res = SharedLoader::template run_rows<RPS>(b, out_row, x_row, K, simd_lid);
+                        Store::template store_swiglu<RPS>(res, y_row + static_cast<size_t>(TOPK * NI + out_row), simd_lid);
+                    }
+                    return;
+                }
+
+                // Multi-row (M = 2..16): amortize shared weights across up to 4 rows per TG.
+                const size_t k_sz = static_cast<size_t>(uint(K));
+                const device bfloat* x0 = x_base + static_cast<size_t>(row0) * k_sz;
+                const device bfloat* x1 = (row0 + 1u < M) ? (x0 + k_sz) : x0;
+                const device bfloat* x2 = (row0 + 2u < M) ? (x1 + k_sz) : x0;
+                const device bfloat* x3 = (row0 + 3u < M) ? (x2 + k_sz) : x0;
+                if constexpr (GateLoader::fold_gate) {
+                    if (sb_idx == 0u) {
+                        if (simd_gid == 0u) {
+                            const float4 gv = GateLoader::run_gate_m4(b, x0, x1, x2, x3, K, simd_lid);
+                            const size_t g_off = static_cast<size_t>(TOPK * NI) +
+                                (SharedLoader::fold_shared ? static_cast<size_t>(NS) : 0u);
+                            Store::store_scalar(gv.x, y_base + static_cast<size_t>(row0 + 0u) * y_stride + g_off, simd_lid);
+                            if (row0 + 1u < M) Store::store_scalar(gv.y, y_base + static_cast<size_t>(row0 + 1u) * y_stride + g_off, simd_lid);
+                            if (row0 + 2u < M) Store::store_scalar(gv.z, y_base + static_cast<size_t>(row0 + 2u) * y_stride + g_off, simd_lid);
+                            if (row0 + 3u < M) Store::store_scalar(gv.w, y_base + static_cast<size_t>(row0 + 3u) * y_stride + g_off, simd_lid);
+                        }
+                        return;
+                    }
+                    sb_idx -= 1u;
+                }
+                if constexpr (SharedLoader::fold_shared) {
+                    const int out_row = int(sb_idx) * ROWS + static_cast<int>(simd_gid) * RPS;
+                    float4 o0, o1, o2, o3;
+                    SharedLoader::template run_rows_m4<RPS>(b, out_row, x0, x1, x2, x3, K, simd_lid, o0, o1, o2, o3);
+                    const size_t sh_off = static_cast<size_t>(TOPK * NI + out_row);
+                    Store::template store_swiglu<RPS>(o0, y_base + static_cast<size_t>(row0 + 0u) * y_stride + sh_off, simd_lid);
+                    if (row0 + 1u < M) Store::template store_swiglu<RPS>(o1, y_base + static_cast<size_t>(row0 + 1u) * y_stride + sh_off, simd_lid);
+                    if (row0 + 2u < M) Store::template store_swiglu<RPS>(o2, y_base + static_cast<size_t>(row0 + 2u) * y_stride + sh_off, simd_lid);
+                    if (row0 + 3u < M) Store::template store_swiglu<RPS>(o3, y_base + static_cast<size_t>(row0 + 3u) * y_stride + sh_off, simd_lid);
                 }
                 return;
             }
-            b_idx -= 1;
         }
 
-        if constexpr (SharedLoader::fold_shared) {
-            const int ns_blocks = NS / ROWS;
-            if (b_idx < ns_blocks) {
-                const int out_row = b_idx * ROWS + static_cast<int>(simd_gid) * RPS;
-                const float4 res = SharedLoader::template run_rows<RPS>(b, out_row, x_row, K, simd_lid);
-                Store::template store_swiglu<RPS>(res, y_row + static_cast<size_t>(TOPK * NI + out_row), simd_lid);
-                return;
-            }
-            b_idx -= ns_blocks;
-        }
+        const uint rt = tgy - shared_tgs;
+        const uint window_row = (M == 1u) ? 0u : (rt % M);
+        const uint b_idx = (M == 1u) ? rt : (rt / M);
 
-        const int ni_blocks = NI / ROWS;
-        const int slot = b_idx / ni_blocks;
+        const device bfloat* x_row = x_base + static_cast<size_t>(window_row) * static_cast<size_t>(uint(K));
+        const device uint32_t* rhs_row = b.qs__op_rhs + static_cast<size_t>(window_row) * static_cast<size_t>(uint(TOPK));
+        device bfloat* y_row = y_base + static_cast<size_t>(window_row) * y_stride;
+
+        const uint ni_blocks = uint(NI) >> 2u;
+        const int slot = int(b_idx / ni_blocks);
         if (slot >= TOPK) return;
-        const int out_row = (b_idx % ni_blocks) * ROWS + static_cast<int>(simd_gid) * RPS;
+        const int out_row = int(b_idx % ni_blocks) * ROWS + static_cast<int>(simd_gid) * RPS;
         const uint32_t expert_u = rhs_row[slot];
         if (expert_u >= E) return;
         const size_t expert = static_cast<size_t>(expert_u);
@@ -604,7 +769,7 @@ struct MlxAffineMoeDecodeGateUpCore {
         const device uint8_t* w_bytes = reinterpret_cast<const device uint8_t*>(b.qs__op_w_q);
         const device bfloat* w_s = reinterpret_cast<const device bfloat*>(b.qs__op_w_scales);
         const device bfloat* w_b = reinterpret_cast<const device bfloat*>(b.qs__op_w_biases);
-        const float4 res = RoutedLoader::template qmv_rows<true, RPS, RPS>(
+        const float4 res = RoutedLoader::template qmv_rows<true, RPS, RPS, true>(
             w_bytes, w_s, w_b, expert * static_cast<size_t>(2 * NI) + static_cast<size_t>(out_row),
             w_bytes, w_s, w_b, expert * static_cast<size_t>(2 * NI) + static_cast<size_t>(NI + out_row),
             x_row, K, simd_lid
@@ -686,9 +851,12 @@ struct MlxAffineMoeDecodeDownCombineCore {
         threadgroup bfloat* part = reinterpret_cast<threadgroup bfloat*>(smem);
         float4 result = float4(0.0f);
 
+        // `INLINE_GATE` makes `x_stride = TOPK * K + KS + 1` odd -> 2-byte aligned on odd rows
+        // when `M > 1` (`RPS == 4`); `M == 1` (`RPS == 2`) or `!INLINE_GATE` is 16-byte aligned!
+        constexpr bool X_AL16 = (!INLINE_GATE) || (RPS == 2);
         if constexpr (FOLD_SHARED) {
             if (slot == TOPK) {
-                result = SharedLoader::template run_down<SHARED_FAST, RPS>(
+                result = SharedLoader::template run_down<SHARED_FAST, RPS, X_AL16>(
                     b, out_row, x_row + static_cast<size_t>(TOPK * K), KS, simd_lid
                 );
             } else {
@@ -698,7 +866,7 @@ struct MlxAffineMoeDecodeDownCombineCore {
                     const device uint8_t* w_bytes = reinterpret_cast<const device uint8_t*>(b.qs__op_w_q);
                     const device bfloat* w_s = reinterpret_cast<const device bfloat*>(b.qs__op_w_scales);
                     const device bfloat* w_b = reinterpret_cast<const device bfloat*>(b.qs__op_w_biases);
-                    result = RoutedLoader::template qmv_rows<ROUTED_FAST, RPS, 0>(
+                    result = RoutedLoader::template qmv_rows<ROUTED_FAST, RPS, 0, X_AL16>(
                         w_bytes, w_s, w_b, expert * static_cast<size_t>(N) + static_cast<size_t>(out_row),
                         w_bytes, w_s, w_b, expert * static_cast<size_t>(N) + static_cast<size_t>(out_row),
                         x_row + static_cast<size_t>(slot * K), K, simd_lid
@@ -712,7 +880,7 @@ struct MlxAffineMoeDecodeDownCombineCore {
                 const device uint8_t* w_bytes = reinterpret_cast<const device uint8_t*>(b.qs__op_w_q);
                 const device bfloat* w_s = reinterpret_cast<const device bfloat*>(b.qs__op_w_scales);
                 const device bfloat* w_b = reinterpret_cast<const device bfloat*>(b.qs__op_w_biases);
-                result = RoutedLoader::template qmv_rows<ROUTED_FAST, RPS, 0>(
+                result = RoutedLoader::template qmv_rows<ROUTED_FAST, RPS, 0, X_AL16>(
                     w_bytes, w_s, w_b, expert * static_cast<size_t>(N) + static_cast<size_t>(out_row),
                     w_bytes, w_s, w_b, expert * static_cast<size_t>(N) + static_cast<size_t>(out_row),
                     x_row + static_cast<size_t>(slot * K), K, simd_lid

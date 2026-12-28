@@ -1101,6 +1101,160 @@ test "oq4e moe decode parity: 0-ULP vs stock MLX 0.33.0, red-first, row invarian
         }
         try std.testing.expectEqual(rt_before_fx, ctx.dev.runtimeCompileCount());
     }
+
+    // 7. Live GPU fail-closed byte-offset alignment refusals (one per vector-checked argument):
+    //    verifies every unaligned Metal tensor slice fails with `error.UnalignedBuffer` before launch.
+    {
+        const ShiftHelper = struct {
+            fn shifted(arena: *qs.Arena, shape: []const i32, dt: qs.DType, shift_bytes: usize) !qs.Tensor {
+                var elems: usize = 1;
+                for (shape) |d| elems *= @intCast(d);
+                const pad_elems = (shift_bytes + dt.byteSize() - 1) / dt.byteSize();
+                const backing = try arena.allocTensor(&.{@intCast(elems + pad_elems)}, dt);
+                const adv = try backing.advanceBytes(shift_bytes);
+                var v = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), shape, dt);
+                v.owner = backing.owner;
+                return v;
+            }
+        };
+        var a_align = try ctx.createArena(64 * 1024 * 1024);
+        defer a_align.deinit();
+
+        const E_A: u32 = 8;
+        const K_A: u32 = 1024;
+        const NI_A: u32 = 512;
+        const NS_A: u32 = 512;
+        const TOPK_A: u32 = 8;
+        const st_fold = moe_dec.scratchStride(TOPK_A, NI_A, NS_A, true);
+        const st_ext = moe_dec.scratchStride(TOPK_A, NI_A, 0, false);
+
+        const x1 = try a_align.allocTensor(&.{ 1, @intCast(K_A) }, .bfloat16);
+        const rhs1 = try a_align.allocTensor(&.{TOPK_A}, .uint32);
+        const sc1 = try a_align.allocTensor(&.{TOPK_A}, .bfloat16);
+        const h1 = try a_align.allocTensor(&.{ 1, @intCast(st_fold) }, .bfloat16);
+        const y1 = try a_align.allocTensor(&.{ 1, @intCast(K_A) }, .bfloat16);
+        const wgu_q = try a_align.allocTensor(&.{ @intCast(E_A), @intCast(2 * NI_A), @intCast(K_A / 8) }, .uint32);
+        const wgu_s = try a_align.allocTensor(&.{ @intCast(E_A), @intCast(2 * NI_A), @intCast(K_A / 64) }, .bfloat16);
+        const wgu_b = try a_align.allocTensor(&.{ @intCast(E_A), @intCast(2 * NI_A), @intCast(K_A / 64) }, .bfloat16);
+        const sg_q = try a_align.allocTensor(&.{ @intCast(NS_A), @intCast(K_A / 4) }, .uint32);
+        const sg_s = try a_align.allocTensor(&.{ @intCast(NS_A), @intCast(K_A / 128) }, .bfloat16);
+        const sg_b = try a_align.allocTensor(&.{ @intCast(NS_A), @intCast(K_A / 128) }, .bfloat16);
+        const su_q = try a_align.allocTensor(&.{ @intCast(NS_A), @intCast(K_A / 4) }, .uint32);
+        const su_s = try a_align.allocTensor(&.{ @intCast(NS_A), @intCast(K_A / 128) }, .bfloat16);
+        const su_b = try a_align.allocTensor(&.{ @intCast(NS_A), @intCast(K_A / 128) }, .bfloat16);
+        const gq_q = try a_align.allocTensor(&.{ 1, @intCast(K_A / 4) }, .uint32);
+        const gq_s = try a_align.allocTensor(&.{ 1, @intCast(K_A / 64) }, .bfloat16);
+        const gq_b = try a_align.allocTensor(&.{ 1, @intCast(K_A / 64) }, .bfloat16);
+        const wdn_q = try a_align.allocTensor(&.{ @intCast(E_A), @intCast(K_A), @intCast(NI_A / 8) }, .uint32);
+        const wdn_s = try a_align.allocTensor(&.{ @intCast(E_A), @intCast(K_A), @intCast(NI_A / 64) }, .bfloat16);
+        const wdn_b = try a_align.allocTensor(&.{ @intCast(E_A), @intCast(K_A), @intCast(NI_A / 64) }, .bfloat16);
+        const sd_q = try a_align.allocTensor(&.{ @intCast(K_A), @intCast(NS_A / 4) }, .uint32);
+        const sd_s = try a_align.allocTensor(&.{ @intCast(K_A), @intCast(NS_A / 128) }, .bfloat16);
+        const sd_b = try a_align.allocTensor(&.{ @intCast(K_A), @intCast(NS_A / 128) }, .bfloat16);
+
+        const x1_bad = try ShiftHelper.shifted(&a_align, &.{ 1, @intCast(K_A) }, .bfloat16, 8);
+        const wgu_bad = try ShiftHelper.shifted(&a_align, &.{ @intCast(E_A), @intCast(2 * NI_A), @intCast(K_A / 8) }, .uint32, 4);
+        const sg_bad = try ShiftHelper.shifted(&a_align, &.{ @intCast(NS_A), @intCast(K_A / 4) }, .uint32, 4);
+        const su_bad = try ShiftHelper.shifted(&a_align, &.{ @intCast(NS_A), @intCast(K_A / 4) }, .uint32, 4);
+        const gq_bad = try ShiftHelper.shifted(&a_align, &.{ 1, @intCast(K_A / 4) }, .uint32, 4);
+        const gw_bad = try ShiftHelper.shifted(&a_align, &.{ 1, @intCast(K_A) }, .bfloat16, 4);
+        const h1_bad = try ShiftHelper.shifted(&a_align, &.{ 1, @intCast(st_fold) }, .bfloat16, 8);
+        const wdn_bad = try ShiftHelper.shifted(&a_align, &.{ @intCast(E_A), @intCast(K_A), @intCast(NI_A / 8) }, .uint32, 4);
+        const sd_bad = try ShiftHelper.shifted(&a_align, &.{ @intCast(K_A), @intCast(NS_A / 4) }, .uint32, 4);
+
+        var cb_a = try ctx.beginCommandBuffer(true);
+        var enc_a = try cb_a.beginCompute();
+        const gu_base: moe_dec.GateUpSpec = .{
+            .x_in = x1,
+            .rhs = rhs1,
+            .routed_gu = .{ .w_q = wgu_q, .scales = wgu_s, .biases = wgu_b },
+            .shared = .{ .folded_q8g128_gate_q8g64 = .{
+                .shared_gate = .{ .w_q = sg_q, .scales = sg_s, .biases = sg_b },
+                .shared_up = .{ .w_q = su_q, .scales = su_s, .biases = su_b },
+                .shared_expert_gate = .{ .w_q = gq_q, .scales = gq_s, .biases = gq_b },
+            } },
+            .y_out = h1,
+            .num_experts = E_A,
+            .ni_dim = NI_A,
+            .ns_dim = NS_A,
+            .topk = TOPK_A,
+        };
+        var gspec = gu_base;
+        gspec.x_in = x1_bad;
+        try std.testing.expectError(error.UnalignedBuffer, moe_dec.encodeGateUp(ctx.dev, &ctx.pipelines, &enc_a, gspec));
+        gspec = gu_base;
+        gspec.routed_gu.w_q = wgu_bad;
+        try std.testing.expectError(error.UnalignedBuffer, moe_dec.encodeGateUp(ctx.dev, &ctx.pipelines, &enc_a, gspec));
+        gspec = gu_base;
+        gspec.shared.folded_q8g128_gate_q8g64.shared_gate.w_q = sg_bad;
+        try std.testing.expectError(error.UnalignedBuffer, moe_dec.encodeGateUp(ctx.dev, &ctx.pipelines, &enc_a, gspec));
+        gspec = gu_base;
+        gspec.shared.folded_q8g128_gate_q8g64.shared_up.w_q = su_bad;
+        try std.testing.expectError(error.UnalignedBuffer, moe_dec.encodeGateUp(ctx.dev, &ctx.pipelines, &enc_a, gspec));
+        gspec = gu_base;
+        gspec.shared.folded_q8g128_gate_q8g64.shared_expert_gate.w_q = gq_bad;
+        try std.testing.expectError(error.UnalignedBuffer, moe_dec.encodeGateUp(ctx.dev, &ctx.pipelines, &enc_a, gspec));
+        try std.testing.expectError(error.UnalignedBuffer, moe_dec.encodeGateUp(ctx.dev, &ctx.pipelines, &enc_a, .{
+            .x_in = x1,
+            .rhs = rhs1,
+            .routed_gu = .{ .w_q = wgu_q, .scales = wgu_s, .biases = wgu_b },
+            .shared = .{ .folded_q8g128_gate_bf16 = .{
+                .shared_gate = .{ .w_q = sg_q, .scales = sg_s, .biases = sg_b },
+                .shared_up = .{ .w_q = su_q, .scales = su_s, .biases = su_b },
+                .shared_expert_gate_bf16 = gw_bad,
+            } },
+            .y_out = h1,
+            .num_experts = E_A,
+            .ni_dim = NI_A,
+            .ns_dim = NS_A,
+            .topk = TOPK_A,
+        }));
+
+        const dn_base: moe_dec.DownCombineSpec = .{
+            .x_in = h1,
+            .rhs = rhs1,
+            .scores = sc1,
+            .routed_dn = .{ .w_q = wdn_q, .scales = wdn_s, .biases = wdn_b },
+            .shared = .{ .folded_q8g128 = .{ .w_q = sd_q, .scales = sd_s, .biases = sd_b } },
+            .y_out = y1,
+            .num_experts = E_A,
+            .ni_dim = NI_A,
+            .ns_dim = NS_A,
+            .topk = TOPK_A,
+        };
+        var dspec = dn_base;
+        dspec.x_in = h1_bad;
+        try std.testing.expectError(error.UnalignedBuffer, moe_dec.encodeDownCombine(ctx.dev, &ctx.pipelines, &enc_a, dspec));
+        dspec = dn_base;
+        dspec.routed_dn.w_q = wdn_bad;
+        try std.testing.expectError(error.UnalignedBuffer, moe_dec.encodeDownCombine(ctx.dev, &ctx.pipelines, &enc_a, dspec));
+        dspec = dn_base;
+        dspec.shared.folded_q8g128.w_q = sd_bad;
+        try std.testing.expectError(error.UnalignedBuffer, moe_dec.encodeDownCombine(ctx.dev, &ctx.pipelines, &enc_a, dspec));
+
+        // External shared M=4: X_AL16=true -> 8B offset on x_in refused with UnalignedBuffer.
+        const rhs4 = try a_align.allocTensor(&.{4 * TOPK_A}, .uint32);
+        const sc4 = try a_align.allocTensor(&.{4 * TOPK_A}, .bfloat16);
+        const y4 = try a_align.allocTensor(&.{ 4, @intCast(K_A) }, .bfloat16);
+        const sh4 = try a_align.allocTensor(&.{ 4, @intCast(K_A) }, .bfloat16);
+        const sg4 = try a_align.allocTensor(&.{4}, .bfloat16);
+        const h4_ext_bad = try ShiftHelper.shifted(&a_align, &.{ 4, @intCast(st_ext) }, .bfloat16, 8);
+        try std.testing.expectError(error.UnalignedBuffer, moe_dec.encodeDownCombine(ctx.dev, &ctx.pipelines, &enc_a, .{
+            .x_in = h4_ext_bad,
+            .rhs = rhs4,
+            .scores = sc4,
+            .routed_dn = .{ .w_q = wdn_q, .scales = wdn_s, .biases = wdn_b },
+            .shared = .{ .external = .{ .sh_in = sh4, .sg_logit = sg4 } },
+            .y_out = y4,
+            .num_experts = E_A,
+            .ni_dim = NI_A,
+            .ns_dim = 0,
+            .topk = TOPK_A,
+        }));
+        enc_a.end();
+        _ = try cb_a.commitAndWait();
+        std.debug.print("[ALIGN-CONTRACT] PASS: all 10 GateUp/DownCombine unaligned Metal slices refused with UnalignedBuffer\n", .{});
+    }
 }
 
 test "oq4e moe decode speed: standard speed gate M=1..16 vs old NAX BF16 MoE path" {

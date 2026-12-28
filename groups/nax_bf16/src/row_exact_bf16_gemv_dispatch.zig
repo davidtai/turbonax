@@ -54,6 +54,7 @@ pub fn allServedBundles() []const qs.KernelBundle {
         const list = [_]qs.KernelBundle{
             .{ .fn_name_z = gen.nax_bf16_row_exact_bf16_dot1_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_bf16_dot1_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_bf16_dot1_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_bf16_splitk8_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_bf16_splitk8_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_bf16_splitk8_bf16_metal_math_mode },
+            .{ .fn_name_z = gen.nax_bf16_row_exact_bf16_r1_rps1_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_bf16_r1_rps1_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_bf16_r1_rps1_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_bf16_r1_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_bf16_r1_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_bf16_r1_rps4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_bf16_r2_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_bf16_r2_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_bf16_r2_rps4_bf16_metal_math_mode },
             .{ .fn_name_z = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_fn, .msl_source = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_msl, .math_mode = gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_math_mode },
@@ -95,6 +96,7 @@ const CONTRACT: op_contract.OpContract(Arg, Route, void, Dims) = .{
     .kernels = .init(.{ .metal = &.{
         gen.nax_bf16_row_exact_bf16_dot1_bf16_metal_fn,
         gen.nax_bf16_row_exact_bf16_splitk8_bf16_metal_fn,
+        gen.nax_bf16_row_exact_bf16_r1_rps1_bf16_metal_fn,
         gen.nax_bf16_row_exact_bf16_r1_rps4_bf16_metal_fn,
         gen.nax_bf16_row_exact_bf16_r2_rps4_bf16_metal_fn,
         gen.nax_bf16_row_exact_bf16_r4_rps4_bf16_metal_fn,
@@ -179,6 +181,32 @@ fn launchSplitK8(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
+fn launchR1Rps1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    v: anytype,
+    spec: Spec,
+) DispatchError!DispatchResult {
+    const root = rg.graph_bf16_r1_rps1.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = gen.nax_bf16_row_exact_bf16_r1_rps1_bf16_metal_fn,
+        .msl_source = gen.nax_bf16_row_exact_bf16_r1_rps1_bf16_metal_msl,
+        .math_mode = gen.nax_bf16_row_exact_bf16_r1_rps1_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 32) return error.OccupancyFloorViolated;
+    const p: RowExactBf16Params = .{ .m_dim = v.dims.m, .n_dim = v.dims.n, .k_dim = v.dims.k };
+    const grid: [3]u32 = .{ v.dims.n, 1, 1 };
+    const tg: [3]u32 = .{ 32, 1, 1 };
+    try enc.bindPipeline(v.ticket(), pso);
+    try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
+    try enc.setTensorReadOnly(spec.w_nk, comptime bufSlot(root, "w_nk"));
+    try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
+    try enc.setValue(RowExactBf16Params, &p, comptime paramsSlot(root));
+    try enc.launchThreadgroups(v.ticket(), grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
 /// Encodes row-exact dense BF16 GEMV (`M = 1..16`, `K % 128 == 0`, 0-ULP across `M = 1..16`
 /// and 0-ULP vs Stock MLX `bf16GemmNt(M = 1)` for both `K >= 16 * N` and `K < 16 * N`).
 pub fn encodeRowExactBf16Gemv(
@@ -196,7 +224,10 @@ pub fn encodeRowExactBf16Gemv(
     // Match Stock MLX `bf16GemmNt(M = 1)` dispatch (`ops.zig:735,670`):
     //   - `N == 1`: exact `qs_bf16_mlx_dot_product_bf16` reduction (16 SGs, 512 threads).
     //   - `N > 1 && K >= 16 * N`: exact `bm1_bn8` split-K reduction (8 SGs, 256 threads).
-    //   - `N > 1 && K < 16 * N`: exact `bm4_bn1` reduction (2 SGs, 64 threads).
+    //   - `N > 1 && K < 16 * N`: exact `bm4_bn1` reduction:
+    //       * `M == 1 && N <= 512` (8B-aligned `x_in`/`w_nk`): `R1Rps1` (1 SG, 32 threads,
+    //         `grid = (N, 1, 1)` -> 256 TGs for `N = 256` MoE router).
+    //       * Otherwise: `R{1,2,4}Rps4` (2 SGs, 64 threads).
     if (v.dims.n == 1) {
         return launchDot1(dev, cache, enc, v, spec);
     }
@@ -204,6 +235,9 @@ pub fn encodeRowExactBf16Gemv(
         return launchSplitK8(dev, cache, enc, v, spec);
     }
     if (v.dims.m == 1) {
+        if (v.dims.n <= 512 and (spec.x_in.byteOffset() % 8) == 0 and (spec.w_nk.byteOffset() % 8) == 0) {
+            return launchR1Rps1(dev, cache, enc, v, spec);
+        }
         return launch(rg.graph_bf16_r1_rps4.single, 1, 4, .{
             .fn_name_z = gen.nax_bf16_row_exact_bf16_r1_rps4_bf16_metal_fn,
             .msl_source = gen.nax_bf16_row_exact_bf16_r1_rps4_bf16_metal_msl,

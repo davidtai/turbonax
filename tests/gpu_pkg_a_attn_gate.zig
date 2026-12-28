@@ -1997,7 +1997,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
             if (ai == 2) {
                 const q_fl_m = try harness.allocGuardedTensor(&arena, &.{ 1, @intCast(pa.h), @intCast(pa.l), @intCast(pa.d) }, .int8, true);
                 const s_fl_m = try harness.allocGuardedTensor(&arena, &.{@intCast(blocks)}, .float32, true);
-                const m_fl_src = try patchSingleOccurrence(alloc, fusion_gen.attn_int8_quant_q64_d256_bf16_metal_msl, "const float sc = max(amax, p.qs__op_eps) / 127.0f;", "const float sc = amax / 127.0f;");
+                const m_fl_src = try patchSingleOccurrence(alloc, fusion_gen.attn_int8_quant_q64_d256_bf16_metal_msl, "qs_floor_scale_f32(qs_simd_absmax_f32(amax_bits), p.qs__op_eps)", "qs_simd_absmax_f32(amax_bits)");
                 defer alloc.free(m_fl_src);
                 var q64_mut_fc: qs.FnConstants = .{};
                 try q64_mut_fc.putBool(0, false);
@@ -2261,7 +2261,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
         const k_v = try harness.assertGuardedEqualAndUntouched(vp_ok_g, vp_mut_g, "int8_vprep_mut");
         try std.testing.expect(k_v > 100);
 
-        // Mutant 5b2: int8_vprep removes `max(vm, float4(1e-20f))` floor on a planted bf16 sub-floor
+        // Mutant 5b2: int8_vprep removes the 1e-20 floor of channel 1 on a planted bf16 sub-floor
         // channel (`v[:, :, :, 1] = +-1e-24`, `0 < vm[:, 1] < 1e-20`): with floor every row quantizes to 0,
         // without floor every row quantizes to +-127 -> exact `kvh * L` (256) diffs.
         const v_fl = try arena.allocTensor(&.{ 1, 4, 64, 128 }, .bfloat16);
@@ -2291,8 +2291,8 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
         const m_v_fl_src = try patchSingleOccurrence(
             alloc,
             fusion_gen.attn_int8_vprep_d128_bf16_metal_msl,
-            "const float4 sc = max(*(const device float4*)(vm + (size_t)(r / L) * (size_t)D + (size_t)lane * 4ul), float4(1e-20f)) / 127.0f;",
-            "const float4 sc = (*(const device float4*)(vm + (size_t)(r / L) * (size_t)D + (size_t)lane * 4ul)) / 127.0f;",
+            "qs_floor_nonfinite_f32(vm4.y, 1e-20f)",
+            "vm4.y",
         );
         defer alloc.free(m_v_fl_src);
         const m_v_fl_pso = try harness.compileRuntimeMsl(&ctx, m_v_fl_src, fusion_gen.attn_int8_vprep_d128_bf16_metal_fn, .mlx_safe);
@@ -2367,7 +2367,7 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
         const k_f = try harness.assertGuardedEqualAndUntouched(fo_ok_g, fo_mut_g, "flash_int8_mut");
         try std.testing.expect(k_f > 100);
 
-        // Mutant 5c2: flash_int8 removes `max(vm, float4(1e-20f))` floor on a planted bf16 channel
+        // Mutant 5c2: flash_int8 removes the 1e-20 floor of channel 0 on a planted bf16 channel
         // (`vi[:, :, :, 0] = 100`, `vm[:, 0] = 0.0`): with floor output channel 0 is ~7.87e-21 (non-zero bf16),
         // without floor it collapses to 0.0 -> exact `LQ * H` (256) diffs.
         const vi_fl = try arena.allocTensor(&.{ 1, 4, 128, 128 }, .int8);
@@ -2394,8 +2394,8 @@ test "gpu-pkg-a-attn-parity: 5. dit/int8_attn quant (12/12 + pinned + strided + 
         const m_f_fl_src = try patchSingleOccurrence(
             alloc,
             fusion_gen.attn_flash_int8_d128_bf16_metal_msl,
-            "const float4 vc = max(*(const device float4*)(vm + (size_t)kvh * (size_t)D + (size_t)col), float4(1e-20f)) * inv_l;",
-            "const float4 vc = (*(const device float4*)(vm + (size_t)kvh * (size_t)D + (size_t)col)) * inv_l;",
+            "qs_floor_nonfinite_f32(vm4.x, 1e-20f)",
+            "vm4.x",
         );
         defer alloc.free(m_f_fl_src);
         const m_f_fl_pso = try harness.compileRuntimeMsl(&ctx, m_f_fl_src, fusion_gen.attn_flash_int8_d128_bf16_metal_fn, .mlx_safe);

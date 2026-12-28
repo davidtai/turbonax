@@ -16,6 +16,8 @@
 #include <metal_stdlib>
 #endif
 
+#include "quant/fwht_butterfly.qkh.hpp"
+
 #ifndef TNX_QSA_HEAD_DIM
 #error "TNX_QSA_HEAD_DIM must be defined by turbonax-fusion-gen from groups/qsa/src/graphs.zig"
 #endif
@@ -23,6 +25,14 @@
 static_assert(TNX_QSA_HEAD_DIM == 256, "QsaKvPrep cores require HEAD_DIM == 256");
 
 namespace qs_hooks {
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+/// `max(acc, |x|)` that keeps a NaN. It carries the max as a float, because the K sum uses the same registers and
+/// the same threadgroup memory.
+static QS_DEVICE QS_FORCEINLINE float qsa_kv_absmax_step(float acc, float x) {
+    return as_type<float>(qs_absmax_bits_f32(as_type<uint>(acc), x));
+}
+#endif
 
 // ── 1. Hooks for `QsaKvStatsPartCore` ────────────────────────────────────────
 
@@ -91,14 +101,14 @@ struct QsaKvStridedBf16Loader {
                 x7 = float(src[row_off + (size_t)(d0 + 7u) * s3]);
             }
             if (is_v) {
-                a0 = metal::max(a0, metal::fabs(x0));
-                a1 = metal::max(a1, metal::fabs(x1));
-                a2 = metal::max(a2, metal::fabs(x2));
-                a3 = metal::max(a3, metal::fabs(x3));
-                a4 = metal::max(a4, metal::fabs(x4));
-                a5 = metal::max(a5, metal::fabs(x5));
-                a6 = metal::max(a6, metal::fabs(x6));
-                a7 = metal::max(a7, metal::fabs(x7));
+                a0 = qsa_kv_absmax_step(a0, x0);
+                a1 = qsa_kv_absmax_step(a1, x1);
+                a2 = qsa_kv_absmax_step(a2, x2);
+                a3 = qsa_kv_absmax_step(a3, x3);
+                a4 = qsa_kv_absmax_step(a4, x4);
+                a5 = qsa_kv_absmax_step(a5, x5);
+                a6 = qsa_kv_absmax_step(a6, x6);
+                a7 = qsa_kv_absmax_step(a7, x7);
             } else {
                 a0 += x0; a1 += x1; a2 += x2; a3 += x3;
                 a4 += x4; a5 += x5; a6 += x6; a7 += x7;
@@ -160,7 +170,7 @@ struct QsaKvStatsPartLoader {
         v_mx = 0.0f;
         for (uint sp = 0u; sp < n_splits; ++sp) {
             k_sum += part[k_off + (size_t)sp * 256ul];
-            v_mx = metal::max(v_mx, part[v_off + (size_t)sp * 256ul]);
+            v_mx = qsa_kv_absmax_step(v_mx, part[v_off + (size_t)sp * 256ul]);
         }
     }
 #endif
@@ -265,15 +275,15 @@ struct QsaKvPrepBf16Loader {
         const device float* vm_ptr = reinterpret_cast<const device float*>(b.qs__op_vm) + (size_t)h * (size_t)vm_s1;
         const size_t vs2 = (size_t)vm_s2;
         sc0 = float4(
-            metal::max(vm_ptr[(size_t)(c0 + 0u) * vs2], 1e-20f),
-            metal::max(vm_ptr[(size_t)(c0 + 1u) * vs2], 1e-20f),
-            metal::max(vm_ptr[(size_t)(c0 + 2u) * vs2], 1e-20f),
-            metal::max(vm_ptr[(size_t)(c0 + 3u) * vs2], 1e-20f)) / 127.0f;
+            qs_floor_scale_f32(vm_ptr[(size_t)(c0 + 0u) * vs2], 1e-20f),
+            qs_floor_scale_f32(vm_ptr[(size_t)(c0 + 1u) * vs2], 1e-20f),
+            qs_floor_scale_f32(vm_ptr[(size_t)(c0 + 2u) * vs2], 1e-20f),
+            qs_floor_scale_f32(vm_ptr[(size_t)(c0 + 3u) * vs2], 1e-20f)) / 127.0f;
         sc1 = float4(
-            metal::max(vm_ptr[(size_t)(c0 + 4u) * vs2], 1e-20f),
-            metal::max(vm_ptr[(size_t)(c0 + 5u) * vs2], 1e-20f),
-            metal::max(vm_ptr[(size_t)(c0 + 6u) * vs2], 1e-20f),
-            metal::max(vm_ptr[(size_t)(c0 + 7u) * vs2], 1e-20f)) / 127.0f;
+            qs_floor_scale_f32(vm_ptr[(size_t)(c0 + 4u) * vs2], 1e-20f),
+            qs_floor_scale_f32(vm_ptr[(size_t)(c0 + 5u) * vs2], 1e-20f),
+            qs_floor_scale_f32(vm_ptr[(size_t)(c0 + 6u) * vs2], 1e-20f),
+            qs_floor_scale_f32(vm_ptr[(size_t)(c0 + 7u) * vs2], 1e-20f)) / 127.0f;
 
         const device bfloat* v = reinterpret_cast<const device bfloat*>(b.qs__op_v);
         const size_t v_off = (size_t)h * (size_t)v_s1 + (size_t)l * (size_t)v_s2;
@@ -449,7 +459,7 @@ struct QsaKvStatsPartCore {
         float res = sm[col];
         if (is_v) {
 #pragma clang loop unroll(full)
-            for (uint r = 1u; r < 8u; ++r) res = metal::max(res, sm[r * 256u + col]);
+            for (uint r = 1u; r < 8u; ++r) res = ::qs_hooks::qsa_kv_absmax_step(res, sm[r * 256u + col]);
         } else {
 #pragma clang loop unroll(full)
             for (uint r = 1u; r < 8u; ++r) res += sm[r * 256u + col];
@@ -541,13 +551,9 @@ struct QsaKvPrep256Core {
 
         const float4 ky0 = kx0 - mu0;
         const float4 ky1 = kx1 - mu1;
-        const float4 ka0 = metal::fabs(ky0);
-        const float4 ka1 = metal::fabs(ky1);
-        float amax = metal::max(
-            metal::max(metal::max(ka0.x, ka0.y), metal::max(ka0.z, ka0.w)),
-            metal::max(metal::max(ka1.x, ka1.y), metal::max(ka1.z, ka1.w)));
-        amax = metal::simd_max(amax);
-        const float ksc = metal::max(amax, 1e-20f) / 127.0f;
+        const float amax = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<false>(
+            ky0.x, ky0.y, ky0.z, ky0.w, ky1.x, ky1.y, ky1.z, ky1.w));
+        const float ksc = qs_floor_scale_f32(amax, 1e-20f) / 127.0f;
         const char4 kq0 = char4(metal::clamp(int4(metal::rint(ky0 / ksc)), int4(-127), int4(127)));
         const char4 kq1 = char4(metal::clamp(int4(metal::rint(ky1 / ksc)), int4(-127), int4(127)));
 

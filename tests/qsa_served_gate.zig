@@ -109,6 +109,12 @@ fn fillBf16(dst: []u16, seed: u64) void {
     }
 }
 
+/// The V half of the statistics partials `[2 (K, V), hkv, n_splits, 256]` holds maxima of `|x|`, never a negative value.
+fn absVHalf(part: qs.Tensor) void {
+    const s = part.hostSlice(f32).?;
+    for (s[s.len / 2 ..]) |*x| x.* = @abs(x.*);
+}
+
 fn fillF32(dst: []f32, seed: u64, scale: f32, bias: f32) void {
     var st = seed +% 0x94D049BB133111EB;
     for (dst) |*e| {
@@ -513,6 +519,7 @@ pub fn runQsaRow(
                     const part = try arena.allocTensor(&.{ 2, @intCast(hkv), @intCast(n_splits), 256 }, .float32);
                     const params = try arena.allocTensor(&.{8}, .int32);
                     fillF32(part.hostSlice(f32).?, @as(u64, row.record_line) * 1009 + n_splits + kv_len, 4.0, 2.0);
+                    absVHalf(part);
                     @memset(params.hostSlice(i32).?, 0);
                     params.hostSlice(i32).?[0] = @intCast(kv_len);
                     params.hostSlice(i32).?[1] = @intCast(n_splits);
@@ -2235,6 +2242,7 @@ fn runQsaKernelMutantTests(
         const part = try arena.allocTensor(&.{ 2, 2, 1, 256 }, .float32);
         const v1_params = try arena.allocTensor(&.{8}, .int32);
         fillF32(part.hostSlice(f32).?, 10301, 4.0, 2.0);
+        absVHalf(part);
         @memset(v1_params.hostSlice(i32).?, 0);
         v1_params.hostSlice(i32).?[0] = 64;
         v1_params.hostSlice(i32).?[1] = 1;
@@ -2322,8 +2330,8 @@ fn runQsaKernelMutantTests(
             .{
                 .name = "kvprep_ksc_div63",
                 .site_class = .quantization,
-                .needle = "const float ksc = metal::max(amax, 1e-20f) / 127.0f;",
-                .replacement = "const float ksc = metal::max(amax, 1e-20f) / 63.0f;",
+                .needle = "const float ksc = qs_floor_scale_f32(amax, 1e-20f) / 127.0f;",
+                .replacement = "const float ksc = qs_floor_scale_f32(amax, 1e-20f) / 63.0f;",
             },
             &.{ .{ .name = "kq", .v1 = kq_v1, .v2 = kq_v2 }, .{ .name = "ks", .v1 = ks_v1, .v2 = ks_v2 }, .{ .name = "vq", .v1 = vq_v1, .v2 = vq_v2 } },
             &.{ .{ .output_idx = 0, .min_kills = 1 }, .{ .output_idx = 1, .min_kills = 1 } },

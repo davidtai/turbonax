@@ -282,7 +282,10 @@ struct AttnFlashInt8D128Core {
         auto emit4 = [&](float4 ofv, int g, int row, float inv_l) __attribute__((always_inline)) {
             if (row < LQ) {
                 const int col = cb + 16 * ((g >> 3) & 7);
-                const float4 vc = max(*(const device float4*)(vm + (size_t)kvh * (size_t)D + (size_t)col), float4(1e-20f)) * inv_l;
+                const float4 vm4 = *(const device float4*)(vm + (size_t)kvh * (size_t)D + (size_t)col);
+                const float4 vc = float4(
+                    qs_floor_nonfinite_f32(vm4.x, 1e-20f), qs_floor_nonfinite_f32(vm4.y, 1e-20f),
+                    qs_floor_nonfinite_f32(vm4.z, 1e-20f), qs_floor_nonfinite_f32(vm4.w, 1e-20f)) * inv_l;
                 const size_t out_off = ((size_t)row * (size_t)H + (size_t)head) * (size_t)D + (size_t)col;
                 Store::store4(b, out_off, ofv * vc);
             }

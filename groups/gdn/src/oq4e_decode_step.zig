@@ -106,6 +106,9 @@ fn validateDims(facts: *const op_contract.Facts(Arg), _: void) op_contract.Error
     if ((try flatElems(so_f)) != st_need) return error.InvalidShape;
     if ((try flatElems(nw_f)) != graphs.SUPPORTED_DV) return error.InvalidShape;
 
+    // Fail-closed 16B alignment guard for coalesced `float4` state loads/stores (`M = 1` 32-SG path).
+    if ((si_f.byte_offset % 16) != 0 or (so_f.byte_offset % 16) != 0) return error.InvalidShape;
+
     return .{
         .dims = .{ .s = s },
         .elems = .init(.{
@@ -179,7 +182,12 @@ fn launch(
     spec: Oq4eDecodeStepSpec,
 ) DispatchError!DispatchResult {
     const pso = try cache.getOrCompileBundle(dev, bundle);
-    const tg: [3]u32 = .{ 32, graphs.SUPPORTED_DV / 8, 1 };
+    // Gate 32-SG coalesced float4 (NT = 1024) strictly to M = 1 (kMaxS == 1); keep 16-SG (NT = 512)
+    // verbatim for M = 2..16 (kMaxS = 4, 16).
+    const tg: [3]u32 = if (v.dims.s == 1)
+        .{ 32, graphs.SUPPORTED_DV / 4, 1 }
+    else
+        .{ 32, graphs.SUPPORTED_DV / 8, 1 };
     const tg_threads: u32 = tg[0] * tg[1];
     if (pso.max_tg_threads < tg_threads) return error.OccupancyFloorFailed;
 

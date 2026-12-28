@@ -27,6 +27,7 @@ static_assert(TNX_HC_COUNT == 4, "HcSmallMNormQuantCore serves HC == 4");
 static_assert(TNX_HC_HIDDEN == 2048, "HcSmallMNormQuantCore serves HIDDEN == 2048");
 
 #include "hc/hc_fwht256.qkh.hpp"
+#include "quant/fwht_butterfly.qkh.hpp"
 
 namespace qs_hooks {
 
@@ -275,13 +276,11 @@ struct HcSmallMNormQuantCore {
         }
 
         qs_hooks::tnx_hc_fwht256_scaled_f4(rv0, rv1, lane);
-        const float4 am0 = metal::fast::abs(rv0);
-        const float4 am1 = metal::fast::abs(rv1);
-        const float4 am = metal::fast::max(am0, am1);
-        const float t_max = metal::fast::max(metal::fast::max(am.x, am.y), metal::fast::max(am.z, am.w));
-        const float a_max = metal::simd_max(t_max);
-        const float sv = metal::fast::max(metal::precise::divide(a_max, 127.0f), FLOOR_S);
-        const float inv_s = metal::precise::divide(1.0f, sv);
+        const float a_max = qs_simd_absmax_f32(::qs_fwht::absmax8_bits<true>(
+            rv0.x, rv0.y, rv0.z, rv0.w, rv1.x, rv1.y, rv1.z, rv1.w));
+        const ::qs_fwht::ScaleInv sc = ::qs_fwht::compute_quant_scale(a_max, FLOOR_S, 1.0f);
+        const float sv = sc.sv;
+        const float inv_s = sc.inv;
         const float4 s0 = metal::fast::clamp(metal::fast::rint(rv0 * inv_s), float4(-127.0f), float4(127.0f));
         const float4 s1 = metal::fast::clamp(metal::fast::rint(rv1 * inv_s), float4(-127.0f), float4(127.0f));
         const char4 q0 = char4(char(s0.x), char(s0.y), char(s0.z), char(s0.w));

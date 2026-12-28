@@ -53,7 +53,7 @@ pub const S2_COLD_N_BLOCKS: u32 = (S2_N + S2_COLD_SGS * (2 * S2_COLD_ITERS) - 1)
 pub const S2_HOT_BN: u32 = 64;
 pub const S2_HOT_N_TILES: u32 = S2_N / S2_HOT_BN; // 32
 
-pub const HYBRID_MIN_M: u32 = 17; // plugin takes decode GEMV (1..3) / grouped (4..16) below 17
+pub const HYBRID_MIN_M: u32 = 17; // unified MoE decode (M=1) and verify (M=2..16) serve below 17
 pub const HYBRID_MAX_M: u32 = 511; // covers all 17..511 (total_pairs <= 4088 <= ROUTE_HYBRID_MAX_PAIRS)
 pub const HYBRID_T_HOT: u32 = graphs.ROUTE_HYBRID_T_HOT; // 4
 
