@@ -49,8 +49,8 @@ https://github.com/jundot/omlx
 Copyright oMLX contributors
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-tests/ref/v1/gather/ (each file marked SPDX-License-Identifier: Apache-2.0 where it
-carries the port) and its port in groups/gemm_gather/: the segmented sorted
+tests/ref/v1/gather/ (each file carrying the port uses an Apache-2.0 SPDX header)
+and its port in groups/gemm_gather/: the segmented sorted
 NAX gather_qmm tile scan and affine matmul schedules, with row-mapped inputs and the paired gate/up SwiGLU
 epilogue, ported by mlx-serve from `omlx/patches/m5_gather_qmm_nax.py` at
 d6b2b92. The fp4 formats, the per-expert scales, the routed epilogue and the
