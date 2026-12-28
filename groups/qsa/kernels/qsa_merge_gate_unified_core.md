@@ -61,3 +61,4 @@ flowchart LR
 
 - Contract, FC-domain, and dispatch tests in `groups/qsa/src/qsa_unified.zig`.
 - Bit-exact multi-M (`M = 1..16`) and cross-epilogue parity in `gpu-qsa-unified-parity`.
+- `QsaDecodeMergeGateCore` (`M = 1..16`) against the frozen v1 texts and stock MLX's multiply in `gpu-hint-verify-v1-parity`.

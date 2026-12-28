@@ -50,3 +50,4 @@ flowchart LR
 
 - Host contract and layout tests in `groups/qsa/src/qsa_unified.zig`.
 - Bit-exact GPU parity against digests (`qsa_dkv_s{1,4,8}` in `tests/n4_sha256_fixture.zig`) recorded from standalone `attn_prep` + `kv_append` in `gpu-qsa-unified-parity`.
+- Bit-exact GPU parity (`S = 1..8` and 32) against the frozen v1 text in `gpu-hint-verify-v1-parity`.
