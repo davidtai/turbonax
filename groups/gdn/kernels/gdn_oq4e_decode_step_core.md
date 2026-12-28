@@ -56,6 +56,7 @@ flowchart LR
 | Grid | `(1, 1, 32)` (`HV = 32` value heads) |
 | Threadgroup | `(32, 16, 1)` = 512 threads (16 simdgroups = `DV / 8`) |
 | Threadgroup memory | `roundUp16(kMaxS * 1030)` -> `1040 / 4128 / 16480 B`; 2 barriers |
+| `s8_f32` (`M = 5..8`, `8240 B`) | Tried, 0-ULP equal, `+0.23%..+0.27%` slower on M5 Ultra (cold DRAM and SLC, 4 processes, controls `0.00%`); not taken, `s16` stays for `5..16`. |
 
 ## Exactness and limits
 
