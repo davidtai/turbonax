@@ -331,6 +331,155 @@ test "gpu-bf16-lmhead-parity: 9 served lm_head rows 0-ULP parity + f64 oracles +
     try runGate(false);
 }
 
+test "gpu-bf16-lmhead-parity: LM-head N=248320 BM=1..8 BF16 matches f32ToBf16(F32) 0-ULP + prewarmGemvFc rt_jit == 0" {
+    const allocator = std.testing.allocator;
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    // 1 GiB arena accommodates N=248320, K=2048 weights (508 MB) + scales + per-BM BF16/F32 outputs.
+    var arena = try ctx.createArena(1024 * 1024 * 1024);
+    defer arena.deinit();
+
+    const lm0 = nax_int8.dispatch.LM_HEAD_SHAPES[0];
+    const N = lm0.n;
+    const K = lm0.k;
+    const nb = K / nax_int8.dispatch.ALIGN_GEMV_K;
+    const n_i: i32 = @intCast(N);
+    const k_i: i32 = @intCast(K);
+    const nb_i: i32 = @intCast(nb);
+
+    const wq = try arena.allocTensor(&.{ n_i, k_i }, .int8);
+    const ws = try arena.allocTensor(&.{ nb_i, n_i }, .float32);
+    fillDeterministicI8(wq.hostSlice(i8).?, 0x51A7_0001 + N);
+    fillDeterministicPosF32(ws.hostSlice(f32).?, 0x51A7_0002 + K);
+
+    // Fail-closed boundary refusal on prewarmGemvFc for BM=9 large-N BF16.
+    try std.testing.expectError(
+        error.InvalidShape,
+        nax_int8.prewarmGemvFc(ctx.dev, &ctx.pipelines, nax_int8.dispatch.MAX_COMPILED_F32_BM + 1, N, K, .bfloat16),
+    );
+
+    const expected_bf16_graphs = [_][]const u8{
+        "nax_int8_gemv_i8_b256f_fast1_m1_bf16",
+        "nax_int8_gemv_i8_b256f_fast1_m2_bf16",
+        "nax_int8_gemv_i8_b256f_fast1_m3_bf16",
+        "nax_int8_gemv_i8_b256f_fast1_m4_bf16",
+        "nax_int8_gemv_i8_b256f_fast1_m5_bf16",
+        "nax_int8_gemv_i8_b256f_fast1_m6_bf16",
+        "nax_int8_gemv_i8_b256f_m7_bf16",
+        "nax_int8_gemv_i8_b256f_m8_bf16",
+    };
+
+    for (1..nax_int8.dispatch.MAX_COMPILED_F32_BM + 1) |m_usize| {
+        const m: u32 = @intCast(m_usize);
+        const m_i: i32 = @intCast(m);
+        const expected_bn: u32 = if (m <= nax_int8.dispatch.FAST1_MAX_BM) nax_int8.dispatch.GEMV_FAST1_BN else nax_int8.dispatch.GEMV_BN;
+        const expected_grid: [3]u32 = .{ (N + expected_bn - 1) / expected_bn, 1, 1 };
+        const expected_tg: [3]u32 = .{ nax_int8.dispatch.SIMD_WIDTH, nax_int8.dispatch.GEMV_NSG, 1 };
+
+        const x_rot = try arena.allocTensor(&.{ m_i, k_i }, .bfloat16);
+        const y_f32 = try harness.allocGuardedTensor(&arena, &.{ m_i, n_i }, .float32, false);
+        const y_bf16 = try harness.allocGuardedTensor(&arena, &.{ m_i, n_i }, .bfloat16, true);
+        const y_bf16_fc = try harness.allocGuardedTensor(&arena, &.{ m_i, n_i }, .bfloat16, false);
+
+        harness.fillDeterministicBf16(x_rot.hostSlice(u16).?, 0x51A7_1000 + @as(u64, m) * 131, 0.75);
+
+        // 1. Fail-closed before prewarm: encodeGemvFc returns PipelineNotPrepared.
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(
+                qs.Error.PipelineNotPrepared,
+                nax_int8.encodeGemvFc(ctx.dev, &ctx.pipelines, &enc, .{
+                    .x_in = x_rot,
+                    .w_q = wq,
+                    .w_s = ws,
+                    .y_out = y_bf16_fc.view,
+                }),
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        // 2. Unspecialized encodeGemv: run NaxStoreF32 oracle and NaxStoreBf16 target.
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            const res_f32 = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = x_rot,
+                .w_q = wq,
+                .w_s = ws,
+                .y_out = y_f32.view,
+            });
+            try std.testing.expectEqual(expected_grid, res_f32.grid);
+            try std.testing.expectEqual(expected_tg, res_f32.tg);
+
+            const res_bf16 = try nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = x_rot,
+                .w_q = wq,
+                .w_s = ws,
+                .y_out = y_bf16.view,
+            });
+            try std.testing.expectEqualStrings(expected_bf16_graphs[m - 1], res_bf16.graph_name);
+            try std.testing.expectEqual(expected_grid, res_bf16.grid);
+            try std.testing.expectEqual(expected_tg, res_bf16.tg);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        try harness.assertGuardTailUntouched(y_f32);
+        try harness.assertGuardTailUntouched(y_bf16);
+
+        const f32_vals = y_f32.view.hostSlice(f32).?;
+        const bf16_vals = y_bf16.view.hostSlice(u16).?;
+        try std.testing.expectEqual(f32_vals.len, bf16_vals.len);
+        var diffs_unspec: usize = 0;
+        for (f32_vals, bf16_vals) |fv, bv| {
+            if (harness.f32ToBf16Bits(fv) != bv) diffs_unspec += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), diffs_unspec);
+
+        // 3. Load-time prewarm + request-path encodeGemvFc with rt_jit == 0 & 0-ULP parity.
+        const count_before_prewarm = ctx.pipelines.count();
+        _ = try nax_int8.prewarmGemvFc(ctx.dev, &ctx.pipelines, m, N, K, .bfloat16);
+        const count_after_prewarm = ctx.pipelines.count();
+        try std.testing.expectEqual(count_before_prewarm + 1, count_after_prewarm);
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            const res_fc = try nax_int8.encodeGemvFc(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = x_rot,
+                .w_q = wq,
+                .w_s = ws,
+                .y_out = y_bf16_fc.view,
+            });
+            try std.testing.expectEqualStrings(expected_bf16_graphs[m - 1], res_fc.graph_name);
+            try std.testing.expectEqual(expected_grid, res_fc.grid);
+            try std.testing.expectEqual(expected_tg, res_fc.tg);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        // Zero request-time compilation (`rt_jit == 0`).
+        try std.testing.expectEqual(count_after_prewarm, ctx.pipelines.count());
+        try harness.assertGuardTailUntouched(y_bf16_fc);
+
+        const bf16_fc_vals = y_bf16_fc.view.hostSlice(u16).?;
+        try std.testing.expectEqual(bf16_vals.len, bf16_fc_vals.len);
+        var diffs_fc: usize = 0;
+        for (bf16_vals, bf16_fc_vals) |b0, b1| {
+            if (b0 != b1) diffs_fc += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), diffs_fc);
+
+        std.debug.print("  [LMHEAD BF16 0-ULP+FC] BM={d} N={d} K={d} -> {s} (BN={d}, rt_jit=0) PASS\n", .{
+            m, N, K, expected_bf16_graphs[m - 1], expected_bn,
+        });
+    }
+}
+
 test "gpu-bf16-lmhead-abba: 9 served lm_head rows 0-ULP + standard speed gate" {
     try runGate(true);
 }

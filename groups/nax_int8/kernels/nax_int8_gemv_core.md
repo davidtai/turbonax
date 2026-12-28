@@ -4,7 +4,7 @@
 
 ## Graph
 
-This is the graph `nax_int8_gemv_i8_b256f_m4_bf16` from `GRAPHS` in `groups/nax_int8/src/graphs.zig` (`makeGemvGraph`). The other 24 GEMV graphs fill the same slots with the same hooks; only the store hook, the tile and the Mcount change.
+This is the graph `nax_int8_gemv_i8_b256f_m4_bf16` from `GRAPHS` in `groups/nax_int8/src/graphs.zig` (`makeGemvGraph`). The other 25 GEMV graphs fill the same slots with the same hooks; only the store hook, the tile and the Mcount change.
 
 ```mermaid
 flowchart LR
@@ -44,7 +44,7 @@ The core reads no buffer directly. Each hook is a struct in this file in namespa
 | `y_out` | `qs__op_y_out`, write only | BF16 or FP32 | `[M, N]` | Row-contiguous. |
 | Params | `GemvParams` | three `u32` | `m_dim`, `n_dim`, `k_dim` | Inline parameter buffer at slot 4. |
 
-Buffer slots are 0 `x_in`, 1 `w_q`, 2 `w_s`, 3 `y_out`. They are the same for all 25 GEMV graphs (`bufSlot` in `src/dispatch.zig`).
+Buffer slots are 0 `x_in`, 1 `w_q`, 2 `w_s`, 3 `y_out`. They are the same for all 26 GEMV graphs (`bufSlot` in `src/dispatch.zig`).
 
 ## Parts that can be swapped
 
@@ -56,7 +56,7 @@ Buffer slots are 0 `x_in`, 1 `w_q`, 2 `w_s`, 3 `y_out`. They are the same for al
 | `k_fold` | A fold with `fold_gemv(acc, d, ws)` | Same file |
 | `store` | A store hook with `store_gemv_elem(b, m, n_row, N, val)`, output BF16 or FP32 | Same file |
 
-The six rules check each slot at compile time. `makeGemvGraph` builds each of the 25 graphs in `GRAPHS`: 12 BF16 `m1..m12` (`BN=8`, `RPT=1`, `PAIR` only when `BM=1`), `fast1_m1_bf16` (`BN=16`, `RPT=2`), `fast1_m1..m6_f32` (`BN=16`, `RPT=2`) and `m7..m12_f32` (`BN=8`, `RPT=1`). `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
+The six rules check each slot at compile time. `makeGemvGraph` builds each of the 26 graphs in `GRAPHS`: 12 BF16 `m1..m12` (`BN=8`, `RPT=1`, `PAIR` only when `BM=1`), 6 large-N `fast1_m1..m6_bf16` (`BN=16`, `RPT=2`), 6 large-N `fast1_m1..m6_f32` (`BN=16`, `RPT=2`) and 2 large-N `m7..m8_f32` (`BN=8`, `RPT=1`). `build.zig` passes every `.qkh.hpp` file under `groups/` to the generator.
 
 ## Dispatch
 
@@ -75,7 +75,7 @@ The six rules check each slot at compile time. `makeGemvGraph` builds each of th
 
 ## Tests
 
-- `gpu-bf16-lmhead-parity: 13 served lm_head rows 0-ULP parity + f64 oracles + GPU mutants` and `gpu-bf16-lmhead-abba: 13 served lm_head rows 0-ULP + >=60ms warmup A/B/B/A speed gate` in `tests/gpu_bf16_lmhead_gate.zig`.
+- `gpu-bf16-lmhead-parity: 9 served lm_head rows 0-ULP parity + f64 oracles + GPU mutants`, `gpu-bf16-lmhead-parity: LM-head N=248320 BM=1..8 BF16 matches f32ToBf16(F32) 0-ULP + prewarmGemvFc rt_jit == 0`, and `gpu-bf16-lmhead-abba: 9 served lm_head rows 0-ULP + standard speed gate` in `tests/gpu_bf16_lmhead_gate.zig`.
 - `gpu-parity: served-dispatch PR1 per-row bit-exact (distinct sentinels + guard) + derived f64 oracle` and `gpu-abba: served-dispatch PR1 per-row bit-exact + count-weighted A/B/B/A` in `tests/gpu_served_dispatch_gate.zig`.
 - `host: GEMV_CONTRACT and SWIGLU_ROT_CONTRACT accept every covered row and refuse every uncovered row in table.ROWS` in `tests/gpu_served_dispatch_gate.zig`.
 - `nax_int8/dispatch: comptime ABI slots and fail-closed single-owner domain bounds` in `groups/nax_int8/src/dispatch.zig`.
@@ -84,7 +84,7 @@ The six rules check each slot at compile time. `makeGemvGraph` builds each of th
 ## Limits
 
 - `M` in 1 to 12. `K` in 256 to 4096 and a multiple of 256.
-- BF16 output: `N` in 1 to 65535, or the single large-N shape `N = 248320, K = 2048` at `M = 1` only. FP32 output is accepted only for `N = 248320, K = 2048` at `M` 1 to 12 (`isServedLmHeadPair` in `src/dispatch.zig`).
+- BF16 output: `N` in 1 to 65535 (`M` in 1 to 12), or the large-N shape `N = 248320, K = 2048` at `M` in 1 to 8 (`fast1` `BN=16` for `M = 1..6`, `nsg4` `BN=8` for `M = 7..8`). FP32 output is accepted only for `N = 248320, K = 2048` at `M` in 1 to 8 (`isServedLmHeadPair` in `src/dispatch.zig`).
 - `x_in` and `w_q` byte offsets must be 16-byte aligned; `w_s` 4-byte aligned; `y_out` aligned to its element size, 2 or 4 bytes (`dispatch.zig:134-138`).
 - The core asserts `NSG == 4`, `FG == 256`, `RPT` in {1, 2}, `BM <= 12`, `BM <= 6` when `RPT == 2`, and `BM == 1 && RPT == 1` when `PAIR`.
 - Metal only. CUDA, HIP and RDNA 4 have no implementation.
