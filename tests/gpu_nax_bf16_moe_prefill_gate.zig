@@ -26,7 +26,8 @@
 //!      (`E=256, K=2048, I=512, H=2048, TOPK=8`, `M in {64, 256, 512, 1024, 2048, 4096}`)
 //!      via `harness.SpeedGate` (`microbench_core`; requires `-Dmicrobench=<dir>`), comparing the
 //!      6-dispatch compact KGDAG pipeline against the 12-dispatch served `DET_I32=2` baseline,
-//!      plus exact per-`M` differing element counts and max BF16 ULP difference.
+//!      plus per-`M` differing element counts and max BF16 ULP difference. The two paths sum differently,
+//!      so that comparison has a tolerance; `M = 64` is also checked 0-ULP against the reference of item 3.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -346,6 +347,86 @@ fn cpuGatherReduceExact(
     }
 }
 
+const Q4Bank = struct { w: qs.Tensor, s: qs.Tensor, b: qs.Tensor };
+
+/// Exact reference for `act` and `down_out`: runs each active expert alone through Stock MLX's
+/// verbatim `affine_qmm_t_nax` and `encodeSwigluJoined`, its gathered rows padded to >= 65.
+fn stockPerExpertRef(
+    ctx: *qs.Context,
+    sigtab: qs.Tensor,
+    ref: *const CpuRouteRef,
+    x_host: []const u16,
+    gu: Q4Bank,
+    dn: Q4Bank,
+    k: usize,
+    inter: usize,
+    h: usize,
+    act_out: []u16,
+    dn_out: []u16,
+) !void {
+    const gu_w_host = gu.w.hostSlice(u32).?;
+    const gu_s_host = gu.s.hostSlice(u16).?;
+    const gu_b_host = gu.b.hostSlice(u16).?;
+    const dn_w_host = dn.w.hostSlice(u32).?;
+    const dn_s_host = dn.s.hostSlice(u16).?;
+    const dn_b_host = dn.b.hostSlice(u16).?;
+
+    const gu_wq_stride = (2 * inter) * (k / 8);
+    const gu_ws_stride = (2 * inter) * (k / 64);
+    const dn_wq_stride = h * (inter / 8);
+    const dn_ws_stride = h * (inter / 64);
+
+    for (0..ref.expert_offsets.len - 1) |e_idx| {
+        const start: usize = ref.expert_offsets[e_idx];
+        const end: usize = ref.expert_offsets[e_idx + 1];
+        const cnt = end - start;
+        if (cnt == 0) continue;
+        const padded_m = @max(@as(usize, 65), cnt);
+
+        var ref_arena = try ctx.createArena(16 * 1024 * 1024);
+        defer ref_arena.deinit();
+        const ex_x = try ref_arena.allocTensor(&.{ @intCast(padded_m), @intCast(k) }, .bfloat16);
+        const ex_gu_w = try ref_arena.allocTensor(&.{ @intCast(2 * inter), @intCast(k / 8) }, .uint32);
+        const ex_gu_s = try ref_arena.allocTensor(&.{ @intCast(2 * inter), @intCast(k / 64) }, .bfloat16);
+        const ex_gu_b = try ref_arena.allocTensor(&.{ @intCast(2 * inter), @intCast(k / 64) }, .bfloat16);
+        const ex_dn_w = try ref_arena.allocTensor(&.{ @intCast(h), @intCast(inter / 8) }, .uint32);
+        const ex_dn_s = try ref_arena.allocTensor(&.{ @intCast(h), @intCast(inter / 64) }, .bfloat16);
+        const ex_dn_b = try ref_arena.allocTensor(&.{ @intCast(h), @intCast(inter / 64) }, .bfloat16);
+        const ex_both = try ref_arena.allocTensor(&.{ @intCast(padded_m), @intCast(2 * inter) }, .bfloat16);
+        const ex_act = try ref_arena.allocTensor(&.{ @intCast(padded_m), @intCast(inter) }, .bfloat16);
+        const ex_dn = try ref_arena.allocTensor(&.{ @intCast(padded_m), @intCast(h) }, .bfloat16);
+
+        const ex_x_sl = ex_x.hostSlice(u16).?;
+        @memset(ex_x_sl, 0);
+        for (0..cnt) |r| {
+            const tok: usize = ref.row_map[start + r];
+            @memcpy(ex_x_sl[r * k .. (r + 1) * k], x_host[tok * k .. (tok + 1) * k]);
+        }
+        @memcpy(ex_gu_w.hostSlice(u32).?, gu_w_host[e_idx * gu_wq_stride .. (e_idx + 1) * gu_wq_stride]);
+        @memcpy(ex_gu_s.hostSlice(u16).?, gu_s_host[e_idx * gu_ws_stride .. (e_idx + 1) * gu_ws_stride]);
+        @memcpy(ex_gu_b.hostSlice(u16).?, gu_b_host[e_idx * gu_ws_stride .. (e_idx + 1) * gu_ws_stride]);
+        @memcpy(ex_dn_w.hostSlice(u32).?, dn_w_host[e_idx * dn_wq_stride .. (e_idx + 1) * dn_wq_stride]);
+        @memcpy(ex_dn_s.hostSlice(u16).?, dn_s_host[e_idx * dn_ws_stride .. (e_idx + 1) * dn_ws_stride]);
+        @memcpy(ex_dn_b.hostSlice(u16).?, dn_b_host[e_idx * dn_ws_stride .. (e_idx + 1) * dn_ws_stride]);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try StockQmmRef.encode(ctx, &enc, ex_x, ex_gu_w, ex_gu_s, ex_gu_b, ex_both, @intCast(padded_m), @intCast(2 * inter), @intCast(k));
+        enc.memoryBarrierBuffers();
+        _ = try nax_bf16.sigtab_gates.encodeSwigluJoined(ctx.dev, &ctx.pipelines, &enc, .{
+            .both = ex_both,
+            .sigtab = sigtab,
+            .y_out = ex_act,
+        });
+        enc.memoryBarrierBuffers();
+        try StockQmmRef.encode(ctx, &enc, ex_act, ex_dn_w, ex_dn_s, ex_dn_b, ex_dn, @intCast(padded_m), @intCast(h), @intCast(inter));
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        @memcpy(act_out[start * inter .. end * inter], ex_act.hostSlice(u16).?[0 .. cnt * inter]);
+        @memcpy(dn_out[start * h .. end * h], ex_dn.hostSlice(u16).?[0 .. cnt * h]);
+    }
+}
 
 fn runMoePrefillGate(comptime run_timing: bool) !void {
     const allocator = std.testing.allocator;
@@ -677,75 +758,11 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
             try checkGuardBf16(g_y_plain.backing, g_y_plain.elems);
             try checkGuardBf16(g_y_shared.backing, g_y_shared.elems);
 
-            // Build exact per-expert GPU reference via Stock MLX verbatim `affine_qmm_t_nax` + `encodeSwigluJoined`
-            // (each active expert's gathered rows padded to >= 65) and assert 0-ULP bit-identity on act & down_out!
             const gpu_ref_act = try allocator.alloc(u16, ta * I2);
             defer allocator.free(gpu_ref_act);
             const gpu_ref_dn = try allocator.alloc(u16, ta * H2);
             defer allocator.free(gpu_ref_dn);
-            const x_host = x.hostSlice(u16).?;
-            const gu_w_host = gu_w.hostSlice(u32).?;
-            const gu_s_host = gu_s.hostSlice(u16).?;
-            const gu_b_host = gu_b.hostSlice(u16).?;
-            const dn_w_host = dn_w.hostSlice(u32).?;
-            const dn_s_host = dn_s.hostSlice(u16).?;
-            const dn_b_host = dn_b.hostSlice(u16).?;
-
-            const gu_wq_stride = (2 * I2) * (K2 / 8);
-            const gu_ws_stride = (2 * I2) * (K2 / 64);
-            const dn_wq_stride = H2 * (I2 / 8);
-            const dn_ws_stride = H2 * (I2 / 64);
-
-            for (0..E2) |e_idx| {
-                const start: usize = ref.expert_offsets[e_idx];
-                const end: usize = ref.expert_offsets[e_idx + 1];
-                const cnt = end - start;
-                if (cnt == 0) continue;
-                const padded_m = @max(@as(usize, 65), cnt);
-
-                var ref_arena = try ctx.createArena(16 * 1024 * 1024);
-                defer ref_arena.deinit();
-                const ex_x = try ref_arena.allocTensor(&.{ @intCast(padded_m), K2 }, .bfloat16);
-                const ex_gu_w = try ref_arena.allocTensor(&.{ 2 * I2, K2 / 8 }, .uint32);
-                const ex_gu_s = try ref_arena.allocTensor(&.{ 2 * I2, K2 / 64 }, .bfloat16);
-                const ex_gu_b = try ref_arena.allocTensor(&.{ 2 * I2, K2 / 64 }, .bfloat16);
-                const ex_dn_w = try ref_arena.allocTensor(&.{ H2, I2 / 8 }, .uint32);
-                const ex_dn_s = try ref_arena.allocTensor(&.{ H2, I2 / 64 }, .bfloat16);
-                const ex_dn_b = try ref_arena.allocTensor(&.{ H2, I2 / 64 }, .bfloat16);
-                const ex_both = try ref_arena.allocTensor(&.{ @intCast(padded_m), 2 * I2 }, .bfloat16);
-                const ex_act = try ref_arena.allocTensor(&.{ @intCast(padded_m), I2 }, .bfloat16);
-                const ex_dn = try ref_arena.allocTensor(&.{ @intCast(padded_m), H2 }, .bfloat16);
-
-                const ex_x_sl = ex_x.hostSlice(u16).?;
-                @memset(ex_x_sl, 0);
-                for (0..cnt) |r| {
-                    const tok: usize = ref.row_map[start + r];
-                    @memcpy(ex_x_sl[r * K2 .. (r + 1) * K2], x_host[tok * K2 .. (tok + 1) * K2]);
-                }
-                @memcpy(ex_gu_w.hostSlice(u32).?, gu_w_host[e_idx * gu_wq_stride .. (e_idx + 1) * gu_wq_stride]);
-                @memcpy(ex_gu_s.hostSlice(u16).?, gu_s_host[e_idx * gu_ws_stride .. (e_idx + 1) * gu_ws_stride]);
-                @memcpy(ex_gu_b.hostSlice(u16).?, gu_b_host[e_idx * gu_ws_stride .. (e_idx + 1) * gu_ws_stride]);
-                @memcpy(ex_dn_w.hostSlice(u32).?, dn_w_host[e_idx * dn_wq_stride .. (e_idx + 1) * dn_wq_stride]);
-                @memcpy(ex_dn_s.hostSlice(u16).?, dn_s_host[e_idx * dn_ws_stride .. (e_idx + 1) * dn_ws_stride]);
-                @memcpy(ex_dn_b.hostSlice(u16).?, dn_b_host[e_idx * dn_ws_stride .. (e_idx + 1) * dn_ws_stride]);
-
-                var cb_r = try ctx.beginCommandBuffer(true);
-                var enc_r = try cb_r.beginCompute();
-                try StockQmmRef.encode(&ctx, &enc_r, ex_x, ex_gu_w, ex_gu_s, ex_gu_b, ex_both, @intCast(padded_m), 2 * I2, K2);
-                enc_r.memoryBarrierBuffers();
-                _ = try nax_bf16.sigtab_gates.encodeSwigluJoined(ctx.dev, &ctx.pipelines, &enc_r, .{
-                    .both = ex_both,
-                    .sigtab = sigtab,
-                    .y_out = ex_act,
-                });
-                enc_r.memoryBarrierBuffers();
-                try StockQmmRef.encode(&ctx, &enc_r, ex_act, ex_dn_w, ex_dn_s, ex_dn_b, ex_dn, @intCast(padded_m), H2, I2);
-                enc_r.end();
-                _ = try cb_r.commitAndWait();
-
-                @memcpy(gpu_ref_act[start * I2 .. end * I2], ex_act.hostSlice(u16).?[0 .. cnt * I2]);
-                @memcpy(gpu_ref_dn[start * H2 .. end * H2], ex_dn.hostSlice(u16).?[0 .. cnt * H2]);
-            }
+            try stockPerExpertRef(&ctx, sigtab, &ref, x.hostSlice(u16).?, .{ .w = gu_w, .s = gu_s, .b = gu_b }, .{ .w = dn_w, .s = dn_s, .b = dn_b }, K2, I2, H2, gpu_ref_act, gpu_ref_dn);
 
             const got_act = g_act.backing.hostSlice(u16).?[0 .. ta * I2];
             const got_dn = g_dn.backing.hostSlice(u16).?[0 .. ta * H2];
@@ -1221,6 +1238,22 @@ fn runMoePrefillGate(comptime run_timing: bool) !void {
                 try pctx.encodeNew(&enc_b);
                 enc_b.end();
                 _ = try cb_b.commitAndWait();
+            }
+
+            // The A/B comparison below allows some ULP, so M=64 also gets the exact reference at the served geometry.
+            if (m == 64) {
+                const ref_act = try allocator.alloc(u16, ta * I_Q);
+                defer allocator.free(ref_act);
+                const ref_dn = try allocator.alloc(u16, ta * H_Q);
+                defer allocator.free(ref_dn);
+                const ref_y = try allocator.alloc(u16, m * H_Q);
+                defer allocator.free(ref_y);
+                try stockPerExpertRef(&ctx, sigtab, &ref, x_v.hostSlice(u16).?, .{ .w = gu_w, .s = gu_s, .b = gu_b }, .{ .w = dn_w, .s = dn_s, .b = dn_b }, K_Q, I_Q, H_Q, ref_act, ref_dn);
+                try std.testing.expectEqualSlices(u16, ref_act, b_act.hostSlice(u16).?[0 .. ta * I_Q]);
+                try std.testing.expectEqualSlices(u16, ref_dn, b_dn.hostSlice(u16).?[0 .. ta * H_Q]);
+                cpuGatherReduceExact(ref_dn, ref.inv_order, sc_v.hostSlice(u16).?, sh_v.hostSlice(u16).?, gl_v.hostSlice(u16).?, sigtab_host, m, H_Q, TOPK_Q, ref_y);
+                try std.testing.expectEqualSlices(u16, ref_y, b_y.hostSlice(u16).?[0 .. m * H_Q]);
+                std.debug.print("  PASS: E=256 M=64 served geometry 0-ULP exact vs Stock qmm_t_nax (act, down, y)\n", .{});
             }
 
             const a_out_sl = a_y.hostSlice(u16).?[0 .. m * H_Q];
