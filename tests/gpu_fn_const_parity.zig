@@ -437,27 +437,31 @@ test "gpu-fn-const-parity: live Metal 0-ULP parity, fail-closed refusal, and zer
         const n1: u32 = g4_case.n1;
         const n2: u32 = g4_case.n2;
         const n3: u32 = g4_case.n3;
+        const n0_i: i32 = @intCast(n0);
+        const n1_i: i32 = @intCast(n1);
+        const n2_i: i32 = @intCast(n2);
+        const n3_i: i32 = @intCast(n3);
         const x = try arena.allocTensor(&.{ 1, K }, .bfloat16);
-        const w0 = try arena.allocTensor(&.{ n0, K / 4 }, .uint32);
-        const s0 = try arena.allocTensor(&.{ n0, K / 64 }, .bfloat16);
-        const b0 = try arena.allocTensor(&.{ n0, K / 64 }, .bfloat16);
-        const w1 = try arena.allocTensor(&.{ n1, K / 4 }, .uint32);
-        const s1 = try arena.allocTensor(&.{ n1, K / 64 }, .bfloat16);
-        const b1 = try arena.allocTensor(&.{ n1, K / 64 }, .bfloat16);
-        const w2 = try arena.allocTensor(&.{ n2, K / 4 }, .uint32);
-        const s2 = try arena.allocTensor(&.{ n2, K / 64 }, .bfloat16);
-        const b2 = try arena.allocTensor(&.{ n2, K / 64 }, .bfloat16);
-        const w3 = try arena.allocTensor(&.{ n3, K / 4 }, .uint32);
-        const s3 = try arena.allocTensor(&.{ n3, K / 64 }, .bfloat16);
-        const b3 = try arena.allocTensor(&.{ n3, K / 64 }, .bfloat16);
-        const y0_base = try arena.allocTensor(&.{ 1, n0 }, .bfloat16);
-        const y1_base = try arena.allocTensor(&.{ 1, n1 }, .bfloat16);
-        const y2_base = try arena.allocTensor(&.{ 1, n2 }, .bfloat16);
-        const y3_base = try arena.allocTensor(&.{ 1, n3 }, .bfloat16);
-        const y0_fc = try arena.allocTensor(&.{ 1, n0 }, .bfloat16);
-        const y1_fc = try arena.allocTensor(&.{ 1, n1 }, .bfloat16);
-        const y2_fc = try arena.allocTensor(&.{ 1, n2 }, .bfloat16);
-        const y3_fc = try arena.allocTensor(&.{ 1, n3 }, .bfloat16);
+        const w0 = try arena.allocTensor(&.{ n0_i, K / 4 }, .uint32);
+        const s0 = try arena.allocTensor(&.{ n0_i, K / 64 }, .bfloat16);
+        const b0 = try arena.allocTensor(&.{ n0_i, K / 64 }, .bfloat16);
+        const w1 = try arena.allocTensor(&.{ n1_i, K / 4 }, .uint32);
+        const s1 = try arena.allocTensor(&.{ n1_i, K / 64 }, .bfloat16);
+        const b1 = try arena.allocTensor(&.{ n1_i, K / 64 }, .bfloat16);
+        const w2 = try arena.allocTensor(&.{ n2_i, K / 4 }, .uint32);
+        const s2 = try arena.allocTensor(&.{ n2_i, K / 64 }, .bfloat16);
+        const b2 = try arena.allocTensor(&.{ n2_i, K / 64 }, .bfloat16);
+        const w3 = try arena.allocTensor(&.{ n3_i, K / 4 }, .uint32);
+        const s3 = try arena.allocTensor(&.{ n3_i, K / 64 }, .bfloat16);
+        const b3 = try arena.allocTensor(&.{ n3_i, K / 64 }, .bfloat16);
+        const y0_base = try arena.allocTensor(&.{ 1, n0_i }, .bfloat16);
+        const y1_base = try arena.allocTensor(&.{ 1, n1_i }, .bfloat16);
+        const y2_base = try arena.allocTensor(&.{ 1, n2_i }, .bfloat16);
+        const y3_base = try arena.allocTensor(&.{ 1, n3_i }, .bfloat16);
+        const y0_fc = try arena.allocTensor(&.{ 1, n0_i }, .bfloat16);
+        const y1_fc = try arena.allocTensor(&.{ 1, n1_i }, .bfloat16);
+        const y2_fc = try arena.allocTensor(&.{ 1, n2_i }, .bfloat16);
+        const y3_fc = try arena.allocTensor(&.{ 1, n3_i }, .bfloat16);
         fillBf16(x.hostSlice(u16).?, 800, 0.35);
         inline for (.{ .{ w0, s0, b0, 1 }, .{ w1, s1, b1, 2 }, .{ w2, s2, b2, 3 }, .{ w3, s3, b3, 4 } }) |mset| {
             fillU32(mset[0].hostSlice(u32).?, 800 + mset[3] * 10);
@@ -1162,13 +1166,14 @@ test "gpu-fn-const-parity: r1_rps4 M=1 0-ULP vs stock MLX affine_qmv_fast on all
         .{ .n = 9856, .seed = 9002 },
     }) |sh| {
         try arena.reset();
+        const n_i: i32 = @intCast(sh.n);
         const x = try arena.allocTensor(&.{ 1, K }, .bfloat16);
-        const wq = try arena.allocTensor(&.{ sh.n, K / 4 }, .uint32);
-        const sc = try arena.allocTensor(&.{ sh.n, K / 64 }, .bfloat16);
-        const bi = try arena.allocTensor(&.{ sh.n, K / 64 }, .bfloat16);
-        const y_ref = try arena.allocTensor(&.{ 1, sh.n }, .bfloat16);
-        const y_rt = try arena.allocTensor(&.{ 1, sh.n }, .bfloat16);
-        const y_fc = try arena.allocTensor(&.{ 1, sh.n }, .bfloat16);
+        const wq = try arena.allocTensor(&.{ n_i, K / 4 }, .uint32);
+        const sc = try arena.allocTensor(&.{ n_i, K / 64 }, .bfloat16);
+        const bi = try arena.allocTensor(&.{ n_i, K / 64 }, .bfloat16);
+        const y_ref = try arena.allocTensor(&.{ 1, n_i }, .bfloat16);
+        const y_rt = try arena.allocTensor(&.{ 1, n_i }, .bfloat16);
+        const y_fc = try arena.allocTensor(&.{ 1, n_i }, .bfloat16);
         fillNearCancelX(x.hostSlice(u16).?, K);
         fillNearCancelW(wq.hostSlice(u32).?, sh.n, K, sh.seed);
         fillBf16Range(sc.hostSlice(u16).?, sh.seed + 1, 0.5, 1.5);
@@ -1262,7 +1267,7 @@ test "gpu-fn-const-parity: r1_rps4 M=1 0-ULP vs stock MLX affine_qmv_fast on all
                 &.none,
             );
 
-            const y_mut = try arena.allocTensor(&.{ 1, sh.n }, .bfloat16);
+            const y_mut = try arena.allocTensor(&.{ 1, n_i }, .bfloat16);
             @memset(y_mut.hostSlice(u16).?, 0);
 
             const root = nax_bf16.row_exact_qmv_graphs.graph_q8_g64_r1_rps4_bf16.single;
@@ -1330,13 +1335,14 @@ test "gpu-fn-const-parity: r1_rps4 M=1 0-ULP vs stock MLX affine_qmv_fast on all
         var total_tiles: u32 = 0;
         for (0..4) |p| {
             const np = g4.ns[p];
+            const np_i: i32 = @intCast(np);
             total_tiles += (np + 7) / 8;
-            ws[p] = try arena.allocTensor(&.{ np, K / 4 }, .uint32);
-            ss[p] = try arena.allocTensor(&.{ np, K / 64 }, .bfloat16);
-            bs[p] = try arena.allocTensor(&.{ np, K / 64 }, .bfloat16);
-            y_refs[p] = try arena.allocTensor(&.{ 1, np }, .bfloat16);
-            y_rts[p] = try arena.allocTensor(&.{ 1, np }, .bfloat16);
-            y_fcs[p] = try arena.allocTensor(&.{ 1, np }, .bfloat16);
+            ws[p] = try arena.allocTensor(&.{ np_i, K / 4 }, .uint32);
+            ss[p] = try arena.allocTensor(&.{ np_i, K / 64 }, .bfloat16);
+            bs[p] = try arena.allocTensor(&.{ np_i, K / 64 }, .bfloat16);
+            y_refs[p] = try arena.allocTensor(&.{ 1, np_i }, .bfloat16);
+            y_rts[p] = try arena.allocTensor(&.{ 1, np_i }, .bfloat16);
+            y_fcs[p] = try arena.allocTensor(&.{ 1, np_i }, .bfloat16);
             fillNearCancelW(ws[p].hostSlice(u32).?, np, K, g4.seed + p * 17);
             fillBf16Range(ss[p].hostSlice(u16).?, g4.seed + p * 17 + 1, 0.5, 1.5);
             fillBf16(bs[p].hostSlice(u16).?, g4.seed + p * 17 + 2, 0.02);
