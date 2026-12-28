@@ -3101,8 +3101,8 @@ fn collectGpuStepCompiles(
 }
 
 const MICROBENCH_PINNED_FILES = [_]struct { name: []const u8, sha256: [64]u8 }{
-    // Pinned to `llm-test-infra` `b0500edb` (#85, PairedGate).
-    .{ .name = "core.zig", .sha256 = "c4eb6c600cc0ca28ca69b84b53221bbce321fef56a8f3ca4305c71f0b31398ec".* },
+    // Pinned to `llm-test-infra` `3cc0f0b6` (#86, PairedGate takes its cost from time ratios).
+    .{ .name = "core.zig", .sha256 = "a92bc07a72e911cd11c752b88a727a5412d1d3a6e814885d276867a1afaba8a5".* },
     .{ .name = "gputime.zig", .sha256 = "298b0a49c659761041c9e207cc6bcf299718457aad68cd6301387ab398e18d81".* },
     .{ .name = "pipeinfo_core.zig", .sha256 = "9ce42f42d19d875032d125f7d18ccced6c8e36ca09931daf948b8064723d1e76".* },
 };
